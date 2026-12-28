@@ -1,0 +1,218 @@
+/// Geometry in the source model's coordinates. Keep all corner attributes
+/// through clipping, including the sign of the tangent basis.
+namespace pe_destruction
+
+@derive(Copy)
+struct WCorner {
+    p: pe_math.Vec3
+    n: pe_math.Vec3
+    paint: [f32; 4]
+    uv: [f32; 2]
+    tangent: pe_math.Vec4
+}
+
+@derive(Copy)
+struct WTriangle {
+    corners: [WCorner; 3]
+    solid: u32
+    piece: u32
+    cell: u32
+}
+
+fn wr_normalize(a: pe_math.Vec3, fallback: pe_math.Vec3) -> pe_math.Vec3 {
+    let inv = 1.0f32 / a.length()
+    if std.f32.is_finite(inv) && inv > 0.0f32 { a.scale(inv) } else { fallback }
+}
+
+fn wr_ortho(a: pe_math.Vec3) -> pe_math.Vec3 {
+    let sign = if (std.f32.to_bits(a.z) >> 31u32) == 1u32 { -1.0f32 } else { 1.0f32 }
+    let f = -1.0f32 / (sign + a.z)
+    pe_math.Vec3.new(a.x * a.y * f, sign + a.y * a.y * f, -a.y)
+}
+
+fn wr_lerp(a: pe_math.Vec3, b: pe_math.Vec3, t: f32) -> pe_math.Vec3 {
+    a.scale(1.0f32 - t).add(b.scale(t))
+}
+
+fn wr_mix(a: f32, b: f32, t: f32) -> f32 {
+    if t == 0.5f32 { (a + b) * 0.5f32 } else { a + (b - a) * t }
+}
+
+fn WCorner.mix(a: WCorner, b: WCorner, t: f32) -> WCorner {
+    let p = if t == 0.5f32 { a.p.add(b.p).scale(0.5f32) } else { wr_lerp(a.p,b.p,t) }
+    let paint = [0.0f32; 4]
+    for k in 0u64..4u64 { paint[k] = wr_mix(a.paint[k],b.paint[k],t) }
+    WCorner {
+        p, n: wr_lerp(a.n,b.n,t), paint,
+        uv: [wr_mix(a.uv[0],b.uv[0],t), wr_mix(a.uv[1],b.uv[1],t)],
+        tangent: wr_lerp(a.tangent.truncate(),b.tangent.truncate(),t).extend(a.tangent.w)
+    }
+}
+
+fn WCorner.read(v: art.ModelVertex) -> WCorner {
+    let paint = [0.0f32; 4]
+    let tangent = [0.0f32; 4]
+    for i in 0u64..4u64 {
+        paint[i] = v.color[i].to_f32() / 255.0f32
+        tangent[i] = v.tangent[i].to_f32() / 127.0f32
+    }
+    WCorner {
+        p: pe_math.Vec3.from_array(v.pos),
+        n: pe_math.Vec3.new(v.normal[0].to_f32(),v.normal[1].to_f32(),v.normal[2].to_f32()).div(pe_math.Vec3.splat(127.0f32)),
+        paint, uv: v.uv, tangent: pe_math.Vec4.from_array(tangent)
+    }
+}
+
+fn wr_snorm(x: f32) -> i8 {
+    std.f32.clamp(std.f32.round(x * 127.0f32),-127.0f32,127.0f32).to_i8()
+}
+
+fn WCorner.vertex(c: WCorner, joint: u16) -> art.ModelVertex {
+    let v = art.ModelVertex.new(c.p,c.n,pe_math.Vec2.new(c.uv[0],c.uv[1]))
+    for i in 0u64..4u64 {
+        v.color[i] = std.f32.clamp(std.f32.round(c.paint[i] * 255.0f32),0.0f32,255.0f32).to_u8()
+    }
+    if c.tangent.w != 0.0f32 {
+        let t = wr_normalize(c.tangent.truncate(),pe_math.Vec3.unit_x())
+        v.tangent = [wr_snorm(t.x),wr_snorm(t.y),wr_snorm(t.z),if c.tangent.w < 0.0f32 { -127i8 } else { 127i8 }]
+    }
+    v.joints[0] = joint
+    v
+}
+
+/// Bake the node transforms of the finest LOD, reversing winding for
+/// mirrored nodes and transforming normals with the inverse transpose.
+fn wr_source(data: art.ModelFile) -> Vec<WTriangle> fails { DestructionError } {
+    let matrices = Vec.with_capacity<pe_math.Mat4>(data.model.rig.nodes.len())
+    for node in data.model.rig.nodes {
+        let own = node.matrix ?? node.rest.to_mat4()
+        let local = own
+        if node.parent is .Some(parent) {
+            if parent >= matrices.len() { fail destr_err("model node parent out of range") }
+            local = matrices[parent].mul_mat4(own)
+        }
+        matrices.push(local)
+    }
+    let out = Vec.new<WTriangle>()
+    let fine = data.model.detail is .Some(_)
+    let stream = if fine { data.detail } else { data.stream }
+    for piece in 0u64..data.model.pieces.len() {
+        let old = data.model.pieces[piece]
+        if old.skin is .Some(_) || old.morph is .Some(_) {
+            fail destr_err("a model with a skeleton or blend shapes cannot be broken into pieces")
+        }
+        let span = [old.first, old.count]
+        if data.model.detail is .Some(d) {
+            if piece >= d.ranges.len() { fail destr_err("model detail piece out of range") }
+            span = d.ranges[piece]
+        }
+        let first = span[0].to_u64()
+        let end = first + span[1].to_u64()
+        if end > stream.indices.len() { fail destr_err("model piece index range outside its stream") }
+        let place = pe_math.Mat4.identity()
+        if old.node is .Some(index) {
+            if index >= matrices.len() { fail destr_err("model piece node out of range") }
+            place = matrices[index]
+        }
+        let axis = pe_math.Mat3.from_cols(place.x_axis.truncate(),place.y_axis.truncate(),place.z_axis.truncate())
+        let normal = axis.inverse().transpose()
+        let turned = axis.determinant() < 0.0f32
+        let start = first
+        while start + 3u64 <= end {
+            let i = stream.indices[start].to_u64()
+            if i >= stream.vertices.len() { fail destr_err("model index out of range") }
+            let corners = [WCorner.read(stream.vertices[i]); 3]
+            for k in 0u64..3u64 {
+                let j = stream.indices[start+k].to_u64()
+                if j >= stream.vertices.len() { fail destr_err("model index out of range") }
+                let c = WCorner.read(stream.vertices[j])
+                if old.node is .Some(_) {
+                    c.p = place.transform_point3(c.p)
+                    c.n = wr_normalize(normal.mul_vec3(c.n),pe_math.Vec3.unit_y())
+                    c.tangent = place.transform_vector3(c.tangent.truncate()).normalize_or_zero().extend(c.tangent.w)
+                }
+                corners[if turned && k != 0u64 { 3u64 - k } else { k }] = c
+            }
+            let cross = corners[1].p.sub(corners[0].p).cross(corners[2].p.sub(corners[0].p))
+            if cross.length_squared() > 1.0e-14f32 {
+                out.push(WTriangle { corners, solid: 0u32, piece: piece.to_u32(), cell: 0u32 })
+            }
+            start += 3u64
+        }
+    }
+    if out.len() == 0u64 { fail destr_err("the model has no triangles") }
+    out
+}
+
+@derive(Copy, Eq, Hash)
+struct WVertexKey {
+    pos: [u32; 3]
+    normal: [i8; 4]
+    color: [u8; 4]
+    joint: u16
+    uv: [u32; 2]
+    tangent: [i8; 4]
+}
+
+/// Each output vertex is rigidly attached to one joint. Preserve signed
+/// zeros and seams, and share a vertex only for a byte-identical layout.
+fn wr_intern_vertex(mut known: Map<WVertexKey,u32>, mut vertices: Vec<art.ModelVertex>, v: art.ModelVertex) -> u32 {
+    let key = WVertexKey {
+        pos: pe_math.Vec3.from_array(v.pos).to_bits(), normal: v.normal, color: v.color,
+        joint: v.joints[0], uv: [std.f32.to_bits(v.uv[0]),std.f32.to_bits(v.uv[1])], tangent: v.tangent
+    }
+    if known.get_cloned(key) is .Some(found) { return found }
+    let slot = vertices.len().to_u32()
+    vertices.push(v)
+    known.insert(key,slot)
+    slot
+}
+
+fn wr_assemble(move data: art.ModelFile, triangles: [WTriangle], owners: [u32], joints: u64) -> art.ModelFile fails { DestructionError } {
+    let model = art.Model.none()
+    model.source = "${data.model.source}#pieces"
+    model.correction = data.model.correction
+    let stream = art.VisualStream.new()
+    let known = Map.new<WVertexKey,u32>()
+    // Stable grouping also keeps large, multi-material buildings linear in triangle count.
+    let groups = Vec.with_capacity<Vec<u64>>(data.model.pieces.len())
+    for _ in 0u64..data.model.pieces.len() { groups.push([]) }
+    for i in 0u64..triangles.len() { groups[triangles[i].piece.to_u64()].push(i) }
+    for i in 0u64..groups.len() {
+        let first = stream.indices.len()
+        let lo = pe_math.Vec3.splat(3.4028234663852886e38f32)
+        let hi = lo.neg()
+        for t in groups[i] {
+            let ids = [0u32; 3]
+            for k in 0u64..3u64 {
+                let v = triangles[t].corners[k].vertex(owners[t].to_u16())
+                ids[k] = wr_intern_vertex(mut known,mut stream.vertices,v)
+            }
+            if ids[0] == ids[1] || ids[1] == ids[2] || ids[2] == ids[0] { continue }
+            for id in ids {
+                let p = pe_math.Vec3.from_array(stream.vertices[id.to_u64()].pos)
+                lo = lo.min(p)
+                hi = hi.max(p)
+                stream.indices.push(id)
+            }
+        }
+        if stream.indices.len() > first {
+            let finish = std.mem.replace(mut data.model.pieces[i].material,art.Finish {})
+            let name = std.mem.replace(mut data.model.pieces[i].material_name,.None)
+            model.pieces.push(art.Piece {
+                first: first.to_u32(), count: (stream.indices.len()-first).to_u32(),
+                min: lo.to_array(), max: hi.to_array(), material: move finish,
+                material_name: move name, skin: .Some(0u64)
+            })
+        }
+    }
+    let skin = world.RigSkin { joints: [], inverse: [] }
+    for i in 0u64..joints {
+        model.rig.nodes.push(world.RigNode { name: "piece$i", parent: .None, rest: world.BoneTrs.identity(), matrix: .None })
+        skin.joints.push(i)
+        skin.inverse.push(pe_math.Mat4.identity())
+    }
+    model.rig.skins.push(move skin)
+    if model.pieces.len() == 0u64 || joints == 0u64 { fail destr_err("the pieces make no valid model") }
+    art.ModelFile { model: move model, stream: move stream, detail: art.VisualStream.new(), maps: move data.maps }
+}

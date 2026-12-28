@@ -1,0 +1,93 @@
+/// A read-only, per-view presentation controller. Read the verified page
+/// once, then query the committed world and the same geometry on every frame.
+namespace pe_player_web
+
+pub struct WebCameraArm {
+    pub state: pe_render.ArmController
+    pub last_out: str = "{}"
+    pub last_err: str = ""
+    renderer: u64 = 0u64
+    generation: u64 = 0u64
+    epoch: u32 = 0u32
+    scene: str = ""
+    index: Vec<pe_render.ArmIndex> = []
+    geometry_error: str = ""
+}
+
+pub fn WebCameraArm.new() -> WebCameraArm {
+    WebCameraArm { state: pe_render.ArmController.new() }
+}
+
+priv fn arm_foundation(game: WebGameSession, painter: WebScenePainter, bytes: [u8]) -> Result<pe_render.ArmIndex, str> {
+    if painter.pages_meta.is_empty() || painter.pages_meta[0u64].id != 0u32 { return .Err("missing camera foundation") }
+    let data = art.Geometry.decode_for(painter.pages_meta[0u64], bytes, true) catch {
+        e => return .Err("failed to decode camera foundation: ${e}")
+    }
+    let stage: view pe_stage.RunningScene = painter.running.view_of()[0u64]
+    let project = scoped_project_for_active_level(game)
+    if !stage.painter.scene.is_empty() && !stage.painter.scene[0u64].pages.is_empty() {
+        let catalogue: view art.Catalogue = stage.painter.scene[0u64].pages[0u64].catalogue
+        return pe_render.ArmIndex.build(project, stage.prototypes, catalogue.models, catalogue.slots, data)
+    }
+    pe_render.ArmIndex.build(project, stage.prototypes, [], [], data)
+}
+
+fn WebCameraArm.bind(mut a: WebCameraArm, game: WebGameSession, painter: WebScenePainter, renderer: u64, bytes: [u8]) {
+    a.scene = game.project.scene.scene.clone()
+    a.epoch = game.scene_epoch
+    a.generation = painter.model_generation
+    a.renderer = renderer
+    a.index.clear()
+    a.geometry_error = ""
+    match move arm_foundation(game, painter, bytes) {
+        .Ok(index) => a.index.push(move index)
+        .Err(why) => a.geometry_error = move why
+    }
+}
+
+priv fn WebCameraArm.solve_in(
+    mut a: WebCameraArm, physics: world.Physics, terrain: world.Terrain, shift: [f32; 3],
+    request_json: str, seconds: f64, cut: bool, aspect: f32,
+) -> Result<str, str> {
+    if !std.f64.is_finite(seconds) || request_json.len() > 16384u64 {
+        return .Err("invalid camera arm time or request exceeds 16 KiB")
+    }
+    let (lens, clip) = world.Lens.arm_request(request_json)?
+    let solved = if a.index.is_empty() {
+        a.state.solve(physics, terrain, .None, shift, lens, clip, seconds, cut, aspect)?
+    } else {
+        a.state.solve(physics, terrain, .Some(a.index[0u64]), shift, lens, clip, seconds, cut, aspect)?
+    }
+    let text = solved.to_json(a.geometry_error)
+    a.last_out = text.clone()
+    a.last_err = ""
+    .Ok(move text)
+}
+
+pub fn WebCameraArm.solve(
+    mut a: WebCameraArm, physics: Option<view world.Physics>, request_json: str, seconds: f64, cut: bool,
+) -> Result<str, str> {
+    let terrain = world.Terrain.default()
+    if physics is .Some(w) { return a.solve_in(w, terrain, [0.0f32; 3], request_json, seconds, cut, 1.0f32) }
+    a.solve_in(world.Physics.default(), terrain, [0.0f32; 3], request_json, seconds, cut, 1.0f32)
+}
+
+fn WebCameraArm.for_game(mut a: WebCameraArm, game: WebGameSession, request: str, seconds: f64, cut: bool) -> Result<str, str> {
+    let aspect = 1.0f32
+    let renderer = a.renderer
+    if renderer != 0u64 {
+        let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(renderer) else { return .Err("camera renderer was closed") }
+        defer { std.hot.box_put<std.Box<WebPlayerSession>>(renderer, move sb) }
+        let .Some(sp) = sb.view_of()[0u64].scene_painter else { return .Err("missing camera renderer") }
+        let painter: view WebScenePainter = sp.view_of()[0u64]
+        if game.project.scene.scene != a.scene || painter.model_generation != a.generation {
+            return .Err("camera scenery changed, rebuild the camera controller")
+        }
+        if painter.drawn[1u64] != 0u32 { aspect = painter.drawn[0u64].to_f32() / painter.drawn[1u64].to_f32() }
+    }
+    let play: view world.Arcade = game.run.state.play
+    let reset = cut || a.epoch != game.scene_epoch
+    let result = a.solve_in(play.physics, play.terrain, pe_render.ArmController.frame_shift(play), request, seconds, reset, aspect)?
+    a.epoch = game.scene_epoch
+    .Ok(move result)
+}

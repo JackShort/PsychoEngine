@@ -1,0 +1,240 @@
+/// Pure-Venom native tick-by-tick state ledger printer (`pe __trace <app-dir> <recording.json>`),
+/// porting `origin/main:crates/player/examples/trace.rs` 1:1 for `tests/plugins/trace.mjs`.
+namespace pe
+
+priv struct TraceGameplayModule {
+    inner: world.VenomScriptModule
+    prev_state_json: str
+}
+
+priv fn TraceGameplayModule.for_script(script_source: str, rules_id: str) -> TraceGameplayModule {
+    let inner = world.VenomScriptModule.for_script(script_source, rules_id)
+    let prev = inner.state_json.clone()
+    TraceGameplayModule { inner: move inner, prev_state_json: move prev }
+}
+
+impl world.GameplayModule for TraceGameplayModule {
+    fn abi_tag(m: TraceGameplayModule) -> world.ScriptAbiTag {
+        world.GameplayModule.abi_tag(m.inner)
+    }
+    fn module_id(m: TraceGameplayModule) -> str {
+        world.GameplayModule.module_id(m.inner)
+    }
+    fn bind_project(mut m: TraceGameplayModule, project: world.Project, orders: str) {
+        m.inner.load_behaviors(project, orders)
+    }
+    fn clone_module(m: TraceGameplayModule) -> TraceGameplayModule {
+        TraceGameplayModule {
+            inner: world.GameplayModule.clone_module(m.inner)
+            prev_state_json: m.prev_state_json.clone()
+        }
+    }
+    fn snapshot_state_json(m: TraceGameplayModule) -> str {
+        world.GameplayModule.snapshot_state_json(m.inner)
+    }
+    fn restore_state_json(mut m: TraceGameplayModule, json: str) -> Result<(), world.ScriptError> {
+        let res = world.GameplayModule.restore_state_json(mut m.inner, json)
+        m.prev_state_json = m.inner.state_json.clone()
+        res
+    }
+    fn step(mut m: TraceGameplayModule, mut ctx: world.HookCtx) -> Result<(), world.ScriptError> {
+        world.GameplayModule.step(mut m.inner, mut ctx)
+    }
+    fn on_world_timer(mut m: TraceGameplayModule, mut ctx: world.HookCtx, timer: world.TimerEvent) -> Result<(), world.ScriptError> {
+        world.GameplayModule.on_world_timer(mut m.inner, mut ctx, timer)
+    }
+    fn on_world_message(mut m: TraceGameplayModule, mut ctx: world.HookCtx, msg: world.MessageEvent) -> Result<(), world.ScriptError> {
+        world.GameplayModule.on_world_message(mut m.inner, mut ctx, msg)
+    }
+    fn on_behavior_spawn(mut m: TraceGameplayModule, mn: str, mut ctx: world.HookCtx, mut s: str, p: str) -> Result<(), world.ScriptError> {
+        world.GameplayModule.on_behavior_spawn(mut m.inner, mn, mut ctx, mut s, p)
+    }
+    fn on_behavior_tick(mut m: TraceGameplayModule, mn: str, mut ctx: world.HookCtx, mut s: str, p: str) -> Result<(), world.ScriptError> {
+        world.GameplayModule.on_behavior_tick(mut m.inner, mn, mut ctx, mut s, p)
+    }
+    fn on_behavior_trigger(mut m: TraceGameplayModule, mn: str, mut ctx: world.HookCtx, mut s: str, p: str, h: world.TriggerHit) -> Result<(), world.ScriptError> {
+        world.GameplayModule.on_behavior_trigger(mut m.inner, mn, mut ctx, mut s, p, h)
+    }
+    fn on_behavior_batch(mut m: TraceGameplayModule, mn: str, mut ctx: world.HookCtx, mut rows: [world.BehaviorRow]) -> Result<(), world.ScriptError> {
+        world.GameplayModule.on_behavior_batch(mut m.inner, mn, mut ctx, mut rows)
+    }
+    fn on_behavior_message(mut m: TraceGameplayModule, mn: str, mut ctx: world.HookCtx, mut s: str, p: str, msg: world.MessageEvent) -> Result<(), world.ScriptError> {
+        world.GameplayModule.on_behavior_message(mut m.inner, mn, mut ctx, mut s, p, msg)
+    }
+    fn on_behavior_timer(mut m: TraceGameplayModule, mn: str, mut ctx: world.HookCtx, mut s: str, p: str, timer: world.TimerEvent) -> Result<(), world.ScriptError> {
+        world.GameplayModule.on_behavior_timer(mut m.inner, mn, mut ctx, mut s, p, timer)
+    }
+    fn on_behavior_destroy(mut m: TraceGameplayModule, mn: str, mut ctx: world.HookCtx, mut s: str, p: str) -> Result<(), world.ScriptError> {
+        world.GameplayModule.on_behavior_destroy(mut m.inner, mn, mut ctx, mut s, p)
+    }
+    fn is_compiled_program(m: TraceGameplayModule) -> bool {
+        !m.inner.has_sdk_hooks()
+    }
+    fn step_compiled_program(
+        mut m: TraceGameplayModule,
+        mut a: world.Arcade,
+        tick: u32,
+        seat: u8,
+        seed: u32,
+        mut _events: Vec<world.SimEvent>,
+        mut finish_out: Option<world.MatchEnd>,
+    ) -> Result<bool, str> {
+        m.prev_state_json = m.inner.state_json.clone()
+        if m.inner.still { return .Ok(true) }
+        let view = a.make_world_view(tick, seat, seed, .None)
+        let me = world.ActorRef { world_id: a.sdk.world_id.clone(), id: "world", generation: 0u32 }
+        let budget = world.StepBudget.new(world.DEFAULT_GAMEPLAY_MAX_STEPS)
+        let ctx = world.HookCtx.new(move view, "", "", move me, budget)
+        if world.GameplayModule.step(mut m.inner, mut ctx) is .Err(e) {
+            m.inner.state_json = m.prev_state_json.clone()
+            return .Err(e.message())
+        }
+        a.apply_intents(ctx.intents.view_of(), tick, mut finish_out)?;
+        a.last_steps_used = ctx.budget.used
+        .Ok(true)
+    }
+    fn commit_compiled_program(mut m: TraceGameplayModule) {
+        m.prev_state_json = m.inner.state_json.clone()
+    }
+    fn rollback_compiled_program(mut m: TraceGameplayModule) {
+        m.inner.state_json = m.prev_state_json.clone()
+    }
+}
+
+priv fn trace_read_recording(route_text: str) -> Result<world.SavedRecording, str> {
+    let root = std.json.Value.parse(route_text) catch {
+        e => return .Err("invalid recording JSON: ${e.format()}")
+    }
+    let rec_str = match root.get_view("recording") {
+        .Some(rv) if rv.is_object() => std.json.Value.encode(rv.to_owned())
+        _ => route_text.clone()
+    }
+    world.read_recording(rec_str)
+}
+
+/// Runs `pe __trace <app-dir> <recording-or-evidence.json>`, printing one canonical JSON state
+/// ledger line per tick (`0..=recording.ticks`) to stdout for `tests/plugins/trace.mjs`.
+pub fn run_trace_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    run_trace_cli_with(args, |_project: world.Project, _seed: u32, _plugins: PeWorldPluginSet| -> Result<engine.EngineCompiledSession, str> {
+        .Err("typed trace needs the game compiler")
+    })
+}
+
+fn run_trace_cli_live(args: [str]) -> u8
+needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    run_trace_cli_with(args, |project: world.Project, seed: u32, plugins: PeWorldPluginSet| -> Result<engine.EngineCompiledSession, str> {
+        engine.EngineCompiledSession.open_with_methods(project, seed, world.plugin_script_methods(plugins))
+    })
+}
+
+priv fn trace_program(
+    played: engine.PlayedProject, rec: world.SavedRecording,
+    compile: |world.Project, u32, PeWorldPluginSet| -> Result<engine.EngineCompiledSession, str>,
+) -> Result<(), str> needs { std.sys.Stdio } {
+    let run = played.start_venom_with(PeWorldPluginSet.new(), rec.seed)?
+    run.reset(rec.seed, rec.seat)?
+    for i in 0u64..rec.inputs.len() { let _ = run.enqueue(rec.inputs[i].clone_cmd())? }
+    let sessions = Vec.new<engine.EngineCompiledSession>()
+    sessions.push(compile(played.reading.project, rec.seed, run.plugins)?)
+    engine.svc_sync_compiled_initial_state(mut run, mut sessions[0u64])
+    loop {
+        let line = "${run.snapshot_json()}\n"
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line))
+        if run.state.tick >= rec.ticks || !(run.state.result is .None) { break }
+        if engine.step_venom_session(mut run, mut sessions) is .Err(why) {
+            sessions[0u64].close()
+            return .Err("step failed at tick ${run.state.tick + 1u32}: ${why}")
+        }
+    }
+    sessions[0u64].close()
+    .Ok(())
+}
+
+priv fn run_trace_cli_with(
+    args: [str],
+    compile: |world.Project, u32, PeWorldPluginSet| -> Result<engine.EngineCompiledSession, str>,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("usage: pe __trace <app-dir> <recording-or-evidence.json>\n"))
+        return 2u8
+    }
+    let base = args[0u64]
+    let route_path = args[1u64]
+    let world_bytes = match try std.sys.Fs.read("${base}/world.json") {
+        .Ok(b) => move b
+        .Err(_) => {
+            let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("Error: failed to read ${base}/world.json\n"))
+            return 1u8
+        }
+    }
+    let world_text = std.text.from_utf8_lossy(world_bytes.view_of())
+    let code_bytes: Vec<u8> = match try std.sys.Fs.read("${base}/orders.venom") {
+        .Ok(b) => move b
+        .Err(_) => match try std.sys.Fs.read("${base}/orders.psbc") {
+            .Ok(b) => move b
+            .Err(_) => Vec.new<u8>()
+        }
+    }
+    let route_bytes = match try std.sys.Fs.read(route_path) {
+        .Ok(b) => move b
+        .Err(_) => {
+            let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("Error: failed to read ${route_path}\n"))
+            return 1u8
+        }
+    }
+    let route_text = std.text.from_utf8_lossy(route_bytes.view_of())
+    let rec = match trace_read_recording(route_text) {
+        .Ok(r) => move r
+        .Err(why) => {
+            let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("Error: ${why}\n"))
+            return 1u8
+        }
+    }
+    let reading = world.read_world(world_text)
+    if engine.project_uses_compiled_pe_frame(reading.project) {
+        let played = engine.PlayedProject { reading: move reading }
+        if trace_program(played, rec, compile) is .Err(why) {
+            let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("Error: ${why}\n"))
+            return 1u8
+        }
+        return 0u8
+    }
+    let project = move reading.project
+    let script_src = if !code_bytes.is_empty() {
+        std.text.from_utf8_lossy(code_bytes.view_of())
+    } else {
+        project.scripts.get_cloned(project.game.rules) ?? ""
+    }
+    let rules_id = project.game.rules.clone()
+    let module = TraceGameplayModule.for_script(script_src, rules_id)
+    let run = match world.Run.start_with(project, script_src, move module, PeWorldPluginSet.new(), rec.seed) {
+        .Ok(r) => move r
+        .Err(issues) => {
+            let msg = if !issues.is_empty() { "${issues[0u64].path}: ${issues[0u64].message}" } else { "run_start_failed" }
+            let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("Error: ${msg}\n"))
+            return 1u8
+        }
+    }
+    if run.reset(rec.seed, rec.seat) is .Err(why) {
+        let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("Error: reset failed: ${why}\n"))
+        return 1u8
+    }
+    for i in 0u64..rec.inputs.len() {
+        if run.enqueue(rec.inputs[i].clone_cmd()) is .Err(why) {
+            let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("Error: enqueue failed: ${why}\n"))
+            return 1u8
+        }
+    }
+    loop {
+        let line = "${run.snapshot_json()}\n"
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line))
+        if run.state.tick >= rec.ticks || !(run.state.result is .None) {
+            break
+        }
+        if run.step() is .Err(why) {
+            let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("Error: step failed at tick ${run.state.tick + 1u32}: ${why}\n"))
+            return 1u8
+        }
+    }
+    0u8
+}

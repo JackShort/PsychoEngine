@@ -1,0 +1,440 @@
+/// Runtime projected decals. One path for rules, compiled Frame.put and SDK
+/// payloads. The serial is part of the simulation even after the last expiry.
+namespace world
+
+pub const MAX_RUNTIME_DECALS: u64 = 2048u64
+pub const MAX_DECAL_OPS_PER_TICK: u64 = 4096u64
+
+fn decal_copy_string(v: Option<str>) -> Option<str> {
+    match v { .Some(s) => .Some(s.clone()), .None => .None }
+}
+
+pub fn RuntimeDecal.clone_decal(d: RuntimeDecal) -> RuntimeDecal {
+    RuntimeDecal {
+        id: d.id.clone(), position: d.position, normal: d.normal, size: d.size
+        material: d.material.clone(), opacity: d.opacity, remaining_ticks: d.remaining_ticks
+        rotation: d.rotation, color: d.color, shape: d.shape.clone(), edge: d.edge
+        roughness: d.roughness, metallic: d.metallic, normal_strength: d.normal_strength
+        emission: d.emission, texture: decal_copy_string(d.texture), emissive: decal_copy_string(d.emissive)
+        attach: decal_copy_string(d.attach), bone: decal_copy_string(d.bone)
+        target_only: d.target_only, local_space: d.local_space, born_tick: d.born_tick
+        ttl_ticks: d.ttl_ticks, fade_ticks: d.fade_ticks, serial: d.serial
+    }
+}
+
+fn RuntimeDecal.write_decal(d: RuntimeDecal, mut jb: JsonBuf) {
+    jb.push_raw("{\"translation\":")
+    jb.push_f32_3(d.position)
+    if d.rotation != [0.0f32, 0.0f32, 0.0f32, 1.0f32] {
+        jb.push_raw(",\"rotation\":")
+        jb.push_f32_4(d.rotation)
+    }
+    jb.push_raw(",\"size\":")
+    jb.push_f32_3(d.size)
+    jb.push_raw(",\"color\":")
+    jb.push_f32_3(d.color)
+    if d.opacity != 1.0f32 { jb.push_raw(",\"opacity\":"); jb.push_f32(d.opacity) }
+    if d.shape != "box" { jb.push_raw(",\"shape\":"); jb.push_str(d.shape) }
+    jb.push_raw(",\"edge\":")
+    jb.push_f32(d.edge)
+    if d.roughness is .Some(x) { jb.push_raw(",\"roughness\":"); jb.push_f32(x) }
+    if d.metallic is .Some(x) { jb.push_raw(",\"metallic\":"); jb.push_f32(x) }
+    if d.normal_strength != 1.0f32 { jb.push_raw(",\"normal\":"); jb.push_f32(d.normal_strength) }
+    if d.emission != 0.0f32 { jb.push_raw(",\"emission\":"); jb.push_f32(d.emission) }
+    if d.texture is .Some(x) { jb.push_raw(",\"texture\":"); jb.push_str(x) }
+    if d.emissive is .Some(x) { jb.push_raw(",\"emissive\":"); jb.push_str(x) }
+    if d.attach is .Some(x) { jb.push_raw(",\"attach\":"); jb.push_str(x) }
+    if d.bone is .Some(x) { jb.push_raw(",\"bone\":"); jb.push_str(x) }
+    if d.target_only { jb.push_raw(",\"targetOnly\":true") }
+    if d.local_space { jb.push_raw(",\"localSpace\":true") }
+    jb.push_raw(",\"bornTick\":")
+    jb.push_u32(d.born_tick)
+    if d.ttl_ticks is .Some(x) { jb.push_raw(",\"ttlTicks\":"); jb.push_u32(x) }
+    if d.fade_ticks is .Some(x) { jb.push_raw(",\"fadeTicks\":"); jb.push_u32(x) }
+    jb.push_raw(",\"serial\":")
+    jb.push_u32(d.serial)
+    jb.push_byte(125u8)
+}
+
+pub fn ArcadeRuntime.append_decals(rt: ArcadeRuntime, mut jb: JsonBuf) {
+    if rt.decals.is_empty() && rt.decal_serial == 0u32 { return }
+    jb.push_raw(",\"decals\":{")
+    if !rt.decals.is_empty() {
+        jb.push_raw("\"items\":{")
+        let order = [i for i in 0u64..rt.decals.len()]
+        order.sort_unstable_by(|a: u64, b: u64| { pe_codec.cmp_str_bytes(rt.decals[a].id, rt.decals[b].id) })
+        for i in 0u64..order.len() {
+            if i != 0u64 { jb.push_byte(44u8) }
+            jb.push_key(rt.decals[order[i]].id)
+            rt.decals[order[i]].write_decal(mut jb)
+        }
+        jb.push_byte(125u8)
+        if rt.decal_serial != 0u32 { jb.push_byte(44u8) }
+    }
+    if rt.decal_serial != 0u32 {
+        jb.push_raw("\"serial\":")
+        jb.push_u32(rt.decal_serial)
+    }
+    jb.push_byte(125u8)
+}
+
+/// This also retains the earlier Frame.put list form with a countdown.
+pub fn ArcadeRuntime.expire_decals(mut rt: ArcadeRuntime, tick: u32) {
+    let kept = 0u64
+    for i in 0u64..rt.decals.len() {
+        if rt.decals[i].ttl_ticks is .Some(ttl) {
+            let stop = std.num.min(rt.decals[i].born_tick.to_u64() + ttl.to_u64(), 4294967295u64)
+            if tick.to_u64() >= stop { continue }
+        } else {
+            let rem = rt.decals[i].remaining_ticks
+            if rem == 1u32 { continue }
+            if rem > 1u32 { rt.decals[i].remaining_ticks -= 1u32 }
+        }
+        if kept != i { rt.decals.swap(kept, i) }
+        kept += 1u64
+    }
+    if kept != rt.decals.len() { rt.decals.truncate(kept) }
+}
+
+pub fn ArcadeRuntime.shift_decals(mut rt: ArcadeRuntime, delta: [f32; 3]) {
+    for i in 0u64..rt.decals.len() {
+        if rt.decals[i].attach is .None {
+            for k in 0u64..3u64 { rt.decals[i].position[k] += delta[k] }
+        }
+    }
+}
+
+fn valid_decal_id(s: str) -> bool {
+    let bytes: [u8] = s
+    if bytes.len() == 0u64 || bytes.len() > 96u64 { return false }
+    for i in 0u64..bytes.len() {
+        let c = bytes[i]
+        if !(c >= 48u8 && c <= 57u8 || c >= 65u8 && c <= 90u8 ||
+             c >= 97u8 && c <= 122u8 || c == 95u8 || c == 45u8 || c == 46u8) { return false }
+    }
+    true
+}
+
+fn decal_number(v: std.json.Value) -> Result<f32, str> {
+    let .Some(x) = v.as_f64() else { return .Err("decals: expected number") }
+    if !std.f32.is_finite(x.to_f32()) { return .Err("decals: expected finite number") }
+    .Ok(x.to_f32())
+}
+
+fn decal_string(v: std.json.Value) -> Result<str, str> {
+    let .Some(x) = v.as_str() else { return .Err("decals: expected string") }
+    .Ok(x.clone())
+}
+
+fn decal_bool(v: std.json.Value) -> Result<bool, str> {
+    let .Some(x) = v.as_bool() else { return .Err("decals: expected boolean") }
+    .Ok(x)
+}
+
+fn decal_count(v: std.json.Value) -> Result<u32, str> {
+    let x = v.as_u64() ?? 4294967296u64
+    if x > 4294967295u64 { return .Err("decals: expected unsigned 32-bit integer") }
+    .Ok(x.to_u32())
+}
+
+fn decal_vector(v: std.json.Value) -> Result<[f32; 3], str> {
+    if v is .List { items } && items.len() == 3u64 {
+        return .Ok([decal_number(items[0u64])?, decal_number(items[1u64])?, decal_number(items[2u64])?])
+    }
+    .Err("decals: expected three coordinates")
+}
+
+fn decal_rotation(v: std.json.Value) -> Result<[f32; 4], str> {
+    if v is .List { items } && items.len() == 4u64 {
+        let q = [0.0f32; 4]
+        let len2 = 0.0f32
+        for k in 0u64..4u64 {
+            q[k] = decal_number(items[k])?
+            len2 += q[k] * q[k]
+        }
+        if len2 < 0.000001f32 || !std.f32.is_finite(len2) {
+            return .Err("decals: degenerate rotation quaternion")
+        }
+        let s = 1.0f32 / std.f32.sqrt(len2)
+        for k in 0u64..4u64 { q[k] *= s }
+        return .Ok(q)
+    }
+    .Err("decals: expected quaternion")
+}
+
+fn RuntimeDecal.validate_decal(d: RuntimeDecal) -> Result<(), str> {
+    for k in 0u64..3u64 {
+        if !(d.position[k] >= -100000.0f32 && d.position[k] <= 100000.0f32) {
+            return .Err("decals: translation out of bounds (±100000 m)")
+        }
+        if !(d.size[k] >= 0.01f32 && d.size[k] <= 64.0f32) { return .Err("decals: size axes must be within 0.01..=64 m") }
+        if !(d.color[k] >= 0.0f32 && d.color[k] <= 1.0f32) { return .Err("decals: color channels must be finite within 0..=1") }
+    }
+    if !(d.opacity >= 0.0f32 && d.opacity <= 1.0f32) { return .Err("decals: opacity must be within 0..=1") }
+    if d.shape != "box" && d.shape != "disc" { return .Err("decals: shape must be 'box' or 'disc'") }
+    if !(d.edge >= 0.0f32 && d.edge <= 1.0f32) { return .Err("decals: edge must be within 0..=1") }
+    if d.roughness is .Some(x) && !(x >= 0.0f32 && x <= 1.0f32) { return .Err("decals: roughness must be within 0..=1") }
+    if d.metallic is .Some(x) && !(x >= 0.0f32 && x <= 1.0f32) { return .Err("decals: metallic must be within 0..=1") }
+    if !(d.normal_strength >= 0.0f32 && d.normal_strength <= 2.0f32) { return .Err("decals: normal strength must be within 0..=2") }
+    if !(d.emission >= 0.0f32 && d.emission <= 128.0f32) { return .Err("decals: emission must be within 0..=128") }
+    if d.texture is .Some(s) && !valid_id(s) { return .Err("decals: invalid texture surface ID") }
+    if d.emissive is .Some(s) && !valid_id(s) { return .Err("decals: invalid emissive surface ID") }
+    if d.attach is .Some(s) && !valid_id(s) { return .Err("decals: invalid attach actor ID") }
+    if d.bone is .Some(s) {
+        if d.attach is .None { return .Err("decals: bone requires attach") }
+        if s.len() == 0u64 || s.len() > 128u64 { return .Err("decals: bone name must be 1..=128 bytes") }
+    }
+    if (d.target_only || d.local_space) && d.attach is .None {
+        return .Err("decals: targetOnly and localSpace require attach")
+    }
+    if d.ttl_ticks is .Some(n) && n == 0u32 { return .Err("decals: ttlTicks must be at least 1") }
+    .Ok(())
+}
+
+fn RuntimeDecal.change_decal(mut d: RuntimeDecal, spec: std.json.Value, spawn: bool, poses: Poses) -> Result<(), str> {
+    let .Object { keys, values } = spec else { return .Err("decals: expected decal object") }
+    if spawn && spec.get_view("size") is .None { return .Err("decals.spawn: size is required") }
+    for k in 0u64..keys.len() {
+        let key = keys[k]
+        let v = values[k]
+        if key == "id" && spawn { continue }
+        if key == "roughness" {
+            d.roughness = if v is .Null { .None } else { .Some(decal_number(v)?) }
+        } else if key == "metallic" {
+            d.metallic = if v is .Null { .None } else { .Some(decal_number(v)?) }
+        } else if key == "ttlTicks" {
+            d.ttl_ticks = if v is .Null { .None } else { .Some(decal_count(v)?) }
+        } else if key == "fadeTicks" {
+            d.fade_ticks = if v is .Null { .None } else { .Some(decal_count(v)?) }
+        } else if key == "texture" {
+            d.texture = if v is .Null { .None } else { .Some(decal_string(v)?) }
+        } else if key == "emissive" {
+            d.emissive = if v is .Null { .None } else { .Some(decal_string(v)?) }
+        } else if key == "attach" {
+            d.attach = if v is .Null { .None } else { .Some(decal_string(v)?) }
+            if d.attach is .Some(who) && !poses.contains(who) { return .Err("unknown attach actor ${who}") }
+        } else if key == "bone" {
+            d.bone = if v is .Null { .None } else { .Some(decal_string(v)?) }
+        } else {
+            let assign = spawn || !(v is .Null)
+            if key == "color" {
+                if assign {
+                    if v.as_str() is .Some(hex) { d.color = parse_hex_color_linear(hex)? }
+                    else { d.color = decal_vector(v)? }
+                }
+            } else if key == "translation" {
+                if assign { d.position = decal_vector(v)? }
+            } else if key == "rotation" {
+                if assign { d.rotation = decal_rotation(v)? }
+            } else if key == "size" {
+                if assign { d.size = decal_vector(v)? }
+            } else if key == "shape" {
+                if assign { d.shape = decal_string(v)? }
+            } else if key == "opacity" {
+                if assign { d.opacity = decal_number(v)? }
+            } else if key == "edge" {
+                if assign { d.edge = decal_number(v)? }
+            } else if key == "normal" {
+                if assign { d.normal_strength = decal_number(v)? }
+            } else if key == "emission" {
+                if assign { d.emission = decal_number(v)? }
+            } else if key == "targetOnly" {
+                if assign { d.target_only = decal_bool(v)? }
+            } else if key == "localSpace" {
+                if assign { d.local_space = decal_bool(v)? }
+            } else { return .Err("unknown decal field ${key}") }
+        }
+    }
+    d.validate_decal()
+}
+
+fn ArcadeRuntime.decal_at(rt: ArcadeRuntime, id: str) -> Option<u64> {
+    for i in 0u64..rt.decals.len() {
+        if rt.decals[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Log only the slots a change touches. A malformed late patch must not
+/// consume serials, evict an older projection or leak edits into a snapshot.
+struct DecalUndo {
+    index: u64
+    saved: Option<RuntimeDecal>
+    removed: bool
+}
+
+struct DecalEdits {
+    cleared: Option<Vec<RuntimeDecal>>
+    undo: Vec<DecalUndo>
+}
+
+fn ArcadeRuntime.delete_decal(mut rt: ArcadeRuntime, i: u64, mut edits: DecalEdits) {
+    let last = rt.decals.len() - 1u64
+    if i != last { rt.decals.swap(i, last) }
+    let item = rt.decals.pop() catch { _ => return }
+    edits.undo.push(DecalUndo { index: i, saved: .Some(move item), removed: true })
+}
+
+fn ArcadeRuntime.store_decal(mut rt: ArcadeRuntime, mut edits: DecalEdits, move d: RuntimeDecal) {
+    if rt.decal_at(d.id) is .Some(i) {
+        let item = std.mem.replace(mut rt.decals[i], move d)
+        edits.undo.push(DecalUndo { index: i, saved: .Some(move item), removed: false })
+    } else {
+        edits.undo.push(DecalUndo { index: rt.decals.len(), saved: .None, removed: false })
+        rt.decals.push(move d)
+        if rt.decals.len() > MAX_RUNTIME_DECALS {
+            let oldest = 0u64
+            for i in 1u64..rt.decals.len() {
+                if rt.decals[i].born_tick < rt.decals[oldest].born_tick ||
+                    (rt.decals[i].born_tick == rt.decals[oldest].born_tick && rt.decals[i].serial < rt.decals[oldest].serial) {
+                    oldest = i
+                }
+            }
+            rt.delete_decal(oldest, mut edits)
+        }
+    }
+}
+
+fn ArcadeRuntime.next_decal_serial(mut rt: ArcadeRuntime) -> Result<u32, str> {
+    if rt.decal_serial == 4294967295u32 { return .Err("decals: serial counter exhausted") }
+    let serial = rt.decal_serial
+    rt.decal_serial += 1u32
+    .Ok(serial)
+}
+
+fn ArcadeRuntime.spawn_decal(mut rt: ArcadeRuntime, mut edits: DecalEdits, spec: std.json.Value, tick: u32, poses: Poses) -> Result<(), str> {
+    let id = ""
+    if spec.get_view("id") is .Some(v) && !(v is .Null) {
+        id = decal_string(v)?
+        if !valid_decal_id(id) { return .Err("decals.spawn: invalid id ${id}") }
+    } else {
+        id = "_d${rt.decal_serial}"
+        while rt.decal_at(id) is .Some(_) {
+            let _ = rt.next_decal_serial()?
+            id = "_d${rt.decal_serial}"
+        }
+    }
+    let d = RuntimeDecal {
+        id: move id, position: [0.0f32; 3], size: [1.0f32; 3], normal: [0.0f32, 1.0f32, 0.0f32]
+        material: "", opacity: 1.0f32, remaining_ticks: 0u32, born_tick: tick, serial: rt.next_decal_serial()?
+    }
+    if d.change_decal(spec, true, poses) is .Err(e) { return .Err("decals.${d.id}: ${e}") }
+    rt.store_decal(mut edits, move d)
+    .Ok(())
+}
+
+fn ArcadeRuntime.legacy_decal(mut rt: ArcadeRuntime, mut edits: DecalEdits, dv: std.json.Value, tick: u32, di: u64) -> Result<(), str> {
+    let did = if dv.get_view("id") is .Some(x) { x.as_str() ?? "decal_${tick}_${di}" } else { "decal_${tick}_${di}" }
+    let mat = if dv.get_view("material") is .Some(x) { x.as_str() ?? "default" } else { "default" }
+    let op = if dv.get_view("opacity") is .Some(x) { (x.as_f64() ?? 1.0).to_f32() } else { 1.0f32 }
+    let rem = if dv.get_view("ticks") is .Some(x) { (x.as_f64() ?? 0.0).to_u32() } else { 0u32 }
+    let serial = rt.next_decal_serial()?
+    rt.store_decal(mut edits, RuntimeDecal {
+        id: move did
+        position: seq_json_f32_3(dv, "position", [0.0f32; 3])
+        normal: seq_json_f32_3(dv, "normal", [0.0f32, 1.0f32, 0.0f32])
+        size: seq_json_f32_3(dv, "size", [1.0f32; 3])
+        material: move mat, opacity: op, remaining_ticks: rem, born_tick: tick, serial
+    })
+    .Ok(())
+}
+
+pub fn ArcadeRuntime.apply_decal_json(mut rt: ArcadeRuntime, text: str, tick: u32, poses: Poses) -> Result<(), str> {
+    let serial = rt.decal_serial
+    let edits = DecalEdits { cleared: .None, undo: Vec.new<DecalUndo>() }
+    if rt.change_decals(mut edits, text, tick, poses) is .Err(e) {
+        rt.decal_serial = serial
+        if edits.cleared is .Some(_) {
+            if std.mem.replace(mut edits.cleared, Option<Vec<RuntimeDecal>>.None) is .Some(saved) {
+                rt.decals = move saved
+            }
+        } else {
+            while !edits.undo.is_empty() {
+                let row = edits.undo.pop() catch { _ => break }
+                let at = row.index
+                if row.saved is .Some(item) {
+                    if row.removed {
+                        let last = rt.decals.len()
+                        rt.decals.push(move item)
+                        if at != last { rt.decals.swap(at, last) }
+                    } else {
+                        rt.decals[at] = move item
+                    }
+                } else { rt.decals.truncate(at) }
+            }
+        }
+        return .Err(e)
+    }
+    .Ok(())
+}
+
+fn ArcadeRuntime.change_decals(mut rt: ArcadeRuntime, mut edits: DecalEdits, text: str, tick: u32, poses: Poses) -> Result<(), str> {
+    let changes = json_parse(text)?
+    if changes is .List { items } {
+        if items.len() > MAX_DECAL_OPS_PER_TICK { return .Err("decals: at most 4096 decal operations per tick") }
+        for i in 0u64..items.len() { rt.legacy_decal(mut edits, items[i], tick, i)? }
+        return .Ok(())
+    }
+    let .Object { keys, values } = changes else { return .Err("decals: expected changes object") }
+    let count = 0u64
+    let clear = false
+    for k in 0u64..keys.len() {
+        if keys[k] == "clear" {
+            clear = decal_bool(values[k])?
+            if clear { count += 1u64 }
+        } else if keys[k] == "remove" || keys[k] == "spawn" {
+            let .List { items } = values[k] else { return .Err("decals: spawn and remove expect a list") }
+            count += items.len()
+        } else if keys[k] == "set" {
+            let .Object { keys: names, values: patches } = values[k] else { return .Err("decals: set expects an object") }
+            count += names.len()
+        } else { return .Err("decals: unknown field ${keys[k]}") }
+    }
+    if count > MAX_DECAL_OPS_PER_TICK { return .Err("decals: at most 4096 decal operations per tick (got ${count})") }
+    if clear { edits.cleared = .Some(std.mem.replace(mut rt.decals, Vec.new<RuntimeDecal>())) }
+    if changes.get_view("remove") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let id = decal_string(items[i])?
+            if !valid_decal_id(id) { return .Err("decals.remove: invalid id ${id}") }
+            if rt.decal_at(id) is .Some(at) { rt.delete_decal(at, mut edits) }
+        }
+    }
+    if changes.get_view("spawn") is .Some(.List { items }) {
+        for i in 0u64..items.len() { rt.spawn_decal(mut edits, items[i], tick, poses)? }
+    }
+    if changes.get_view("set") is .Some(.Object { keys: names, values: patches }) {
+        let order = [i for i in 0u64..names.len()]
+        order.sort_unstable_by(|a: u64, b: u64| { pe_codec.cmp_str_bytes(names[a], names[b]) })
+        for j in 0u64..order.len() {
+            let i = order[j]
+            let id = names[i]
+            let .Some(at) = rt.decal_at(id) else { return .Err("decals.set.${id}: unknown runtime decal") }
+            edits.undo.push(DecalUndo { index: at, saved: .Some(rt.decals[at].clone_decal()), removed: false })
+            if rt.decals[at].change_decal(patches[i], false, poses) is .Err(e) { return .Err("decals.set.${id}: ${e}") }
+        }
+    }
+    .Ok(())
+}
+
+/// Parse an authored decal once when opening a level, through the same typed
+/// material/colour checks as its runtime counterpart.
+pub fn RuntimeDecal.authored(text: str) -> Result<RuntimeDecal, str> {
+    let spec = json_parse(text)?
+    let .Object { keys, values } = spec else { return .Err("Decal: expected component object") }
+    for i in 0u64..keys.len() {
+        match keys[i] {
+            "size" | "color" | "opacity" | "shape" | "edge" | "roughness" | "metallic" | "normal"
+            | "texture" | "emissive" | "emission" => {}
+            _ => return .Err("Decal: unknown field ${keys[i]}")
+        }
+    }
+    if !(spec.get_view("color") is .Some(c) && c.as_str() is .Some(_)) {
+        return .Err("Decal: color must be #RRGGBB")
+    }
+    let d = RuntimeDecal {
+        id: "", position: [0.0f32; 3], size: [1.0f32; 3], normal: [0.0f32, 1.0f32, 0.0f32]
+        material: "", opacity: 1.0f32, remaining_ticks: 0u32
+    }
+    d.change_decal(spec, true, Poses.new())?
+    .Ok(move d)
+}

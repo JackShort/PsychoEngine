@@ -1,0 +1,102 @@
+/// Convert authored geometry while preserving source vertex addresses for
+/// explicit skin weight copies. Only indexed meshes with unchanged indices
+/// and positions have addresses the author can refer to after generation.
+namespace pe_importers
+
+priv fn source_addresses(v: world.VisualSpec, pm: art.PrimitiveMesh) -> bool {
+    if v.kind != "mesh" || v.mesh.indices.is_empty() || v.mesh.indices.len() != pm.indices.len() ||
+        v.mesh.positions.len() != pm.vertices.len() { return false }
+    for i in 0u64..pm.indices.len() { if v.mesh.indices[i] != pm.indices[i] { return false } }
+    for i in 0u64..pm.vertices.len() { if v.mesh.positions[i] != pm.vertices[i].pos { return false } }
+    true
+}
+
+priv fn append_inline(
+    ctx: pe_plugin.AuthorCtx, mut scene: art.ModelFile, v: world.VisualSpec, parent: pe_math.Mat4,
+    opacity: f32, mut addresses: Vec<bool>,
+) fails { pe_plugin.PluginError } {
+    if v.asset is .Some(_) {
+        fail pe_plugin.refused("invalid_request", "inline geometry accepts primitives and indexed meshes. Assign a surface in settings", "{}")
+    }
+    if v.material is .Some(name) && (!world.valid_id(name) || (ctx.project_backed &&
+        ctx.material_masters.get_view(name) is .None && ctx.material_instances.get_view(name) is .None)) {
+        fail pe_plugin.refused("invalid_request", "inline geometry accepts primitives and indexed meshes. Assign a surface in settings", "{}")
+    }
+    if !v.visible { return }
+    let rot = pe_math.Quat.from_array(v.rotation).normalize_or_identity()
+    let local = parent.mul_mat4(pe_math.Mat4.from_scale_rotation_translation(
+        pe_math.Vec3.from_array(v.scale), rot, pe_math.Vec3.from_array(v.translation),
+    ))
+    let alpha = opacity * v.opacity
+    if v.kind != "group" {
+        let spec = art.VisualSpec {
+            kind: v.kind.clone(), size: v.size, segments: v.segments, tube: v.tube, bevel: v.bevel,
+            uv_meters: v.uv_meters, positions: v.mesh.positions.clone(), indices: v.mesh.indices.clone(),
+            normals: v.mesh.normals.clone(), uv: v.mesh.uv.clone()
+        }
+        let pm = art.build_primitive(spec) catch {
+            e => fail pe_plugin.refused("invalid_request", "invalid procedural geometry '${v.kind}': ${e}", "{}")
+        }
+        addresses.push(source_addresses(v, pm))
+        let xf = local.mul_mat4(pe_math.Mat4.from_scale(pe_math.Vec3.from_array(v.size)))
+        bake_piece_transform(mut pm.vertices, mut pm.indices, xf) catch {
+            e => fail pe_plugin.refused("invalid_request", e.message(), "{}")
+        }
+        let rgb = art.linear(art.to_rgb(v.color))
+        let material = art.Finish {
+            color: [rgb.x, rgb.y, rgb.z, alpha], roughness: v.roughness, metallic: v.metallic,
+            shading: v.shading, glow: rgb.scale(v.emission).to_array(), repeat: v.repeat, blend: alpha < 1.0f32,
+            wetness: v.wetness ?? 1.0f32, material_ref: v.material.clone()
+        }
+        let (lo, hi) = mo_piece_bounds(pm.vertices.view_of(), pm.indices.view_of())
+        let base = scene.stream.vertices.len().to_u32()
+        let first = scene.stream.indices.len().to_u32()
+        for vertex in move pm.vertices { scene.stream.vertices.push(vertex) }
+        for id in pm.indices { scene.stream.indices.push(id + base) }
+        scene.model.pieces.push(art.Piece {
+            first, count: pm.indices.len().to_u32(), min: lo, max: hi,
+            material: move material, material_name: v.material.clone()
+        })
+    }
+    for child in v.parts { append_inline(ctx, mut scene, child, local, alpha, mut addresses)? }
+}
+
+fn inline_model(
+    ctx: pe_plugin.AuthorCtx, move geometry: std.json.Value, mut addresses: Vec<bool>,
+) -> (art.ModelFile, str) fails { pe_plugin.PluginError } {
+    let visual = match world.read_inline_visual(move geometry) {
+        .Ok(v) => move v
+        .Err(message) => fail pe_plugin.refused("invalid_request", message, "{}")
+    }
+    let model = art.ModelFile { model: art.Model.none(), stream: art.VisualStream.new(), detail: art.VisualStream.new(), maps: [] }
+    append_inline(ctx, mut model, visual, pe_math.Mat4.identity(), 1.0f32, mut addresses)?
+    if model.model.pieces.is_empty() || model.stream.indices.is_empty() {
+        fail pe_plugin.refused("invalid_request", "derived geometry exceeds model capacity or has no triangles", "{}")
+    }
+    (move model, pe_codec.digest_str(visual.inline_json()))
+}
+
+fn check_inline_addresses(
+    copies: std.json.Value, addresses: [bool], has_source: bool,
+) fails { pe_plugin.PluginError } {
+    let .List { items } = copies else {
+        fail pe_plugin.refused("invalid_request", "rig.weightCopies must be an array of objects", "{}")
+    }
+    if items.len() == 0u64 || items.len() > 8192u64 {
+        fail pe_plugin.refused("invalid_request", "rig.weightCopies needs 1..8192 groups", "{}")
+    }
+    if has_source {
+        fail pe_plugin.refused("invalid_request", "rig.weightCopies requires directly authored indexed mesh geometry with a generated rig", "{}")
+    }
+    for i in 0u64..items.len() {
+        let .Some(piece) = input_field(items[i], "piece").as_u64() else {
+            fail pe_plugin.refused("invalid_request", "invalid rig with weightCopies. Expected groups of {piece,from,to}", "{}")
+        }
+        if piece >= addresses.len() {
+            fail pe_plugin.refused("invalid_request", "rig.weightCopies[${i}] has no piece ${piece}", "{}")
+        }
+        if !addresses[piece] {
+            fail pe_plugin.refused("invalid_request", "rig.weightCopies[${i}] piece ${piece} must preserve original mesh.positions and explicit mesh.indices", "{}")
+        }
+    }
+}

@@ -40,20 +40,34 @@ pub fn Project.from_texts(texts: ProjectTexts) -> Result<Project, Vec<Issue>> {
     if issues.is_empty() { .Ok(move project) } else { .Err(move issues) }
 }
 
+/// Full playable project reader that accepts `game.play.{sdk,levels,ui,npc,sequences,params,triggers,animation}`,
+/// `audio.{soundEvents,parameters,graphs.*.continuous}`, and object `clouds` without legacy refusal advisories.
+pub fn Project.from_texts_playable(texts: ProjectTexts) -> Result<Project, Vec<Issue>> {
+    let Reading { project, issues, .. } = read_project_playable(texts)
+    if issues.is_empty() { .Ok(move project) } else { .Err(move issues) }
+}
+
 pub fn read_project(texts: ProjectTexts) -> Reading {
+    read_project_mode(texts, true)
+}
+
+pub fn read_project_playable(texts: ProjectTexts) -> Reading {
+    read_project_mode(texts, false)
+}
+
+priv fn read_project_mode(texts: ProjectTexts, legacy_advisories: bool) -> Reading {
     let issues = Vec.new<Issue>()
     let .Some(f) = Fields.of_text(texts.game, "game", mut issues) else {
         // Nothing else means anything without it
         return Reading { project: Project.new(Game.default("", ""), SceneData.new("")), issues: move issues, library: MaterialLibrary {} }
     }
-    let g = read_game(move f, mut issues)
-    let scene = match texts.scenes.get_view(g.scene) {
+    let g = read_game_mode(move f, legacy_advisories, mut issues)
+    let scene = match texts.scenes.get_cloned(g.scene) {
         .Some(text) => {
             let path = "scenes/${g.scene}"
-            match move Fields.of_text(text, path, mut issues) {
-                .Some(f) => read_scene(move f, mut issues)
-                .None => SceneData.new(g.scene)
-            }
+            // The collision mesh of a landscape can occupy millions of numbers.
+            // Decode entities separately, never a DOM of the entire level.
+            read_scene_file(text, path, g.scene, legacy_advisories, mut issues)
         }
         .None => {
             issues.push(Issue { path: "game.scene", message: "there is no scene '${g.scene}'" })
@@ -71,24 +85,116 @@ pub fn read_project(texts: ProjectTexts) -> Reading {
     project.ui = texts.ui.clone()
     read_assets(texts.assets, false, mut project.assets, mut issues)
     let library = MaterialLibrary.from_texts(texts.material_functions, texts.materials, texts.material_instances, mut issues)
+    project.material_schema = MaterialSchema.of(library, project.assets)
     project.checked(library, mut issues)
     Reading { project: move project, issues: move issues, library: move library }
 }
 
+/// Extracts the ID of a file path inside `folder/` ending with `ending` (e.g. `scenes/main.scene.json` -> `main`).
+priv fn file_stem_in(path: str, folder: str, ending: str) -> Option<str> {
+    let prefix = "${folder}/"
+    if !path.starts_with(prefix) || !path.ends_with(ending) { return .None }
+    let pb: [u8] = path
+    let start = prefix.len()
+    let end = pb.len() - ending.len()
+    if end <= start { return .None }
+    let stem = std.text.from_utf8_lossy(pb[start..end])
+    if stem.contains("/") || !valid_id(stem) { return .None }
+    .Some(move stem)
+}
+
+/// Reads an exported `{"files": {"game.json": "...", "scenes/main.scene.json": "...", "scripts/game.venom": "...", ...}}`
+/// bundle (written by `Project.played_json()`) through `read_project_playable`, matching native project startup 1:1.
+pub fn read_world_files(files_obj: std.json.Value, primary: str = "") -> Reading {
+    let files = pe_codec.SortedMap.new<str>()
+    if files_obj is .Object { keys, values } {
+        let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+        for i in 0u64..n {
+            let text = match values[i] {
+                .Str { value } => value.clone()
+                _ => std.json.encode<std.json.Value>(values[i])
+            }
+            let _ = files.insert(keys[i].clone(), move text)
+        }
+    }
+    let game_text = files.get_cloned("game.json") ?? ""
+    let texts = ProjectTexts.new(game_text)
+    for i in 0u64..files.len() {
+        let .Some(path) = files.key_at(i) else { continue }
+        let .Some(text) = files.val_at_view(i) else { continue }
+        if file_stem_in(path, "scenes", ".scene.json") is .Some(id) {
+            let _ = texts.scenes.insert(move id, text.to_owned())
+        } else if file_stem_in(path, "scripts", ".venom") is .Some(id) {
+            let _ = texts.scripts.insert(move id, text.to_owned())
+        } else if file_stem_in(path, "assets", ".asset.json") is .Some(id) {
+            let _ = texts.assets.insert(move id, text.to_owned())
+        } else if file_stem_in(path, "material-functions", ".json") is .Some(id) {
+            let _ = texts.material_functions.insert(move id, text.to_owned())
+        } else if file_stem_in(path, "materials", ".json") is .Some(id) {
+            let _ = texts.materials.insert(move id, text.to_owned())
+        } else if file_stem_in(path, "material-instances", ".json") is .Some(id) {
+            let _ = texts.material_instances.insert(move id, text.to_owned())
+        }
+    }
+    if !primary.is_empty() && (try std.json.Value.parse(game_text)) is .Ok(game)
+        && game.get_view("scene") is .Some(.Str { value: id }) && !texts.scenes.contains(id) {
+        let _ = texts.scenes.insert(id.clone(), primary.clone())
+    }
+    if files.get_view("ui/config.json") is .Some(cfg_text) {
+        if (try std.json.Value.parse(cfg_text)) is .Ok(.Object { keys, values }) {
+            let all = std.json.object()
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                if keys[i] != "jsx" && keys[i] != "css" { all.push(keys[i], values[i]) }
+            }
+            all.push("jsx", std.json.Value.Str { value: files.get_cloned("ui/game.jsx") ?? "" })
+            all.push("css", std.json.Value.Str { value: files.get_cloned("ui/game.css") ?? "" })
+            texts.ui = std.json.encode<std.json.Value>(all.finish())
+        }
+    }
+    read_project_playable(texts)
+}
+
+/// Read the files of an export and its primary scene without building a second tree
+/// of scene data. Original multi-file exports have the scene in `files` already.
+pub fn read_played_bundle(text: str) -> Option<Reading> {
+    let bytes: [u8] = text
+    let cur = std.json.Cursor.new(bytes)
+    let primary = ""
+    let files = std.json.Value.Null
+    let ok = try {
+        while cur.next_field()? is .Some(field) {
+            let key = member_name(field)?
+            if key == "files" && field.value.kind()? is .Object {
+                files = std.json.Value.parse(std.text.from_utf8_lossy(field.value.raw()?))?
+            } else if key == "scene" && field.value.kind()? is .Object {
+                primary = std.text.from_utf8_lossy(field.value.raw()?)
+            }
+        }
+        cur.at_end()
+    } catch { _ => false }
+    if !ok || !files.is_object() { return .None }
+    .Some(read_world_files(files, primary))
+}
+
 /// The project of an export from its `world.json`, one text with all that takes part in a run. Its
 /// surfaces have `surface` only if the settings are there too.
+/// Accepts both `{"files": {"game.json": ..., "scenes/...": ...}}` (`Project.played_json()`) and
+/// `{"game": ..., "scene": ...}` exports, reading `game.play.sdk` and other playable blocks cleanly.
 pub fn read_world(text: str) -> Reading {
+    if read_played_bundle(text) is .Some(bundle) { return move bundle }
     let issues = Vec.new<Issue>()
     let project = Project.new(Game.default("", ""), SceneData.new(""))
     let .Some(f) = Fields.of_text(text, "world", mut issues) else {
         return Reading { project: move project, issues: move issues, library: MaterialLibrary {} }
     }
     f.needs(["game", "scene"])
-    if f.object("game") is .Some(g) { project.game = read_game(move g, mut issues) }
-    if f.object("scene") is .Some(s) { project.scene = read_scene(move s, mut issues) }
+    if f.object("game") is .Some(g) { project.game = read_game_mode(move g, false, mut issues) }
+    if f.object("scene") is .Some(s) { project.scene = read_scene_mode(move s, false, mut issues) }
     project.scripts = f.named_texts("scripts")
     read_assets(f.raw_texts("assets"), true, mut project.assets, mut issues)
     let library = MaterialLibrary.from_texts(f.raw_texts("materialFunctions"), f.raw_texts("materials"), f.raw_texts("materialInstances"), mut issues)
+    project.material_schema = MaterialSchema.of(library, project.assets)
     project.checked(library, mut issues)
     // The interface has a file of its own there.
     f.end(["routes", "kits", "ui"], mut issues)
@@ -115,6 +221,9 @@ priv fn Project.checked(project: Project, library: MaterialLibrary, mut issues: 
     }
     if project.game.terrain is .Some(t) { if t.surfaces is .Some(s) { check_ground(s, project.assets, library, mut issues) } }
     check_lights(project, list, mut issues)
+    if project.render_target_specs() is .Err(why) {
+        issues.push(Issue { path: list.clone(), message: why })
+    }
 }
 
 /// An export tells the slots of its surfaces in `scenery.json`, so there they may be missing.
@@ -201,6 +310,10 @@ fn MaterialLibrary.has_look(l: MaterialLibrary, assets: pe_codec.SortedMap<Asset
 }
 
 priv fn read_game(move f: Fields, mut issues: Vec<Issue>) -> Game {
+    read_game_mode(move f, true, mut issues)
+}
+
+priv fn read_game_mode(move f: Fields, legacy_advisories: bool, mut issues: Vec<Issue>) -> Game {
     f.needs(["schema", "id", "name", "scene", "seed", "tickLimit", "rules", "environment"])
     let g = Game.default(f.text("id", ""), f.text("name", ""))
     g.schema = f.count("schema", ENGINE_API)
@@ -212,22 +325,28 @@ priv fn read_game(move f: Fields, mut issues: Vec<Issue>) -> Game {
     g.seed = f.count("seed", g.seed)
     g.tick_limit = f.whole("tickLimit", g.tick_limit.to_i64(), 1i64, 2147483647i64).to_u32()
     g.rules = f.text("rules", "")
+    g.cache_seeks = f.maybe_flag("cacheSeeks")
     g.description = f.text("description", "")
     g.requirements = f.texts("requirements")
     g.plugin_configs = f.raw_texts("pluginConfigs")
-    if f.object("environment") is .Some(e) { g.environment = read_environment(move e, mut f.found) }
+    if f.object("environment") is .Some(e) { g.environment = read_environment_mode(move e, legacy_advisories, mut f.found) }
     if f.object("terrain") is .Some(t) { g.terrain = .Some(read_terrain(move t, mut f.found)) }
-    if f.object("play") is .Some(p) { g.play = .Some(read_play(move p, mut f.found)) }
+    if f.object("play") is .Some(p) { g.play = .Some(read_play_mode(move p, legacy_advisories, mut f.found)) }
     if f.object("budgets") is .Some(b) { g.budgets = .Some(read_budgets(move b, mut f.found)) }
     // What an export says about the game. No part of a run
     let _ = f.take("release")
     // From before the battle mode went. An empty list, or the project belongs to it
     if !f.list("armies").is_empty() { f.issue("armies", "belong to the battle mode, which the engine no longer has") }
-    f.end(["gpu"], mut issues)
+    if legacy_advisories {
+        f.end(["gpu"], mut issues)
+    } else {
+        if f.object("gpu") is .Some(gv) { g.gpu = .Some(read_screen_graph(move gv, mut f.found)) }
+        f.end([], mut issues)
+    }
     g
 }
 
-priv fn read_environment(move f: Fields, mut issues: Vec<Issue>) -> Environment {
+priv fn read_environment_mode(move f: Fields, legacy_advisories: bool, mut issues: Vec<Issue>) -> Environment {
     let e = Environment.default()
     e.sun = f.triple("sun", e.sun)
     let long = 0.0f32
@@ -237,9 +356,16 @@ priv fn read_environment(move f: Fields, mut issues: Vec<Issue>) -> Environment 
     e.fog = f.within("fog", e.fog, 0.0f32, 4.0f32)
     e.exposure = f.within("exposure", e.exposure, 0.1f32, 64.0f32)
     e.wind = f.within("wind", e.wind, -340.0f32, 340.0f32)
+    let layer: Option<Clouds> = .None
     if f.member_is_object("clouds") {
-        let _ = f.take("clouds")
-        f.issue("clouds", "this version reads their cover as a number, and cannot read more yet")
+        if legacy_advisories {
+            let _ = f.take("clouds")
+            f.issue("clouds", "this version reads their cover as a number, and cannot read more yet")
+        } else if f.object("clouds") is .Some(cf) {
+            let clouds = read_clouds(move cf, mut f.found, true)
+            e.clouds = clouds.coverage ?? e.clouds
+            layer = .Some(clouds)
+        }
     } else {
         e.clouds = f.within("clouds", e.clouds, 0.0f32, 1.0f32)
     }
@@ -250,6 +376,13 @@ priv fn read_environment(move f: Fields, mut issues: Vec<Issue>) -> Environment 
     e.terrain_seed = f.count("terrainSeed", e.terrain_seed)
     if f.object("sky") is .Some(s) { e.sky = .Some(read_sky(move s, mut f.found)) }
     if f.object("atmosphere") is .Some(a) { e.atmosphere = .Some(read_atmosphere(move a, mut f.found)) }
+    if layer is .Some(clouds) {
+        let air = e.atmosphere.take() ?? Atmosphere {}
+        if air.clouds is .Some(_) {
+            f.issue("clouds", "specify clouds either as an object on environment.clouds or on environment.atmosphere.clouds, not both")
+        } else { air.clouds = .Some(clouds) }
+        e.atmosphere = .Some(move air)
+    }
     if f.object("grade") is .Some(g) { e.grade = .Some(read_grade(move g, mut f.found)) }
     e.reflection_probes = f.reflection_probes()
     f.end([], mut issues)
@@ -266,7 +399,7 @@ priv fn Fields.tones(mut f: Fields, name: str, default: [f32; 3], lo: f32, hi: f
 }
 
 /// The lens of a camera whose angle of view is `fov` degrees.
-priv fn read_lens(move f: Fields, fov: f32, mut issues: Vec<Issue>) -> CameraOptics {
+fn read_lens(move f: Fields, fov: f32, mut issues: Vec<Issue>) -> CameraOptics {
     f.needs(["focusMeters", "aperture"])
     let o = CameraOptics {
         focus_meters: f.within("focusMeters", 10.0f32, 0.05f32, 10000.0f32)
@@ -367,10 +500,17 @@ priv fn read_terrain(move f: Fields, mut issues: Vec<Issue>) -> Terrain {
     t.shore = f.number("shore", t.shore)
     t.max_grade = f.number("maxGrade", t.max_grade)
     t.wade_depth = f.number("wadeDepth", t.wade_depth)
-    t.turf = f.color("turf", t.turf)
-    t.beach = f.color("beach", t.beach)
-    t.trail = f.color("trail", t.trail)
-    t.water_color = f.color("waterColor", t.water_color)
+    let colors = [
+        f.color_text("turf", terrain_tint(t.turf)),
+        f.color_text("beach", terrain_tint(t.beach)),
+        f.color_text("trail", terrain_tint(t.trail)),
+        f.color_text("waterColor", terrain_tint(t.water_color)),
+    ]
+    t.turf = color_of(colors[0u64]) ?? t.turf
+    t.beach = color_of(colors[1u64]) ?? t.beach
+    t.trail = color_of(colors[2u64]) ?? t.trail
+    t.water_color = color_of(colors[3u64]) ?? t.water_color
+    t.written_colors = .Some(move colors)
     for part in move f.objects("paths") {
         part.needs(["points", "width"])
         let points = part.pairs("points")
@@ -416,17 +556,70 @@ priv fn read_terrain(move f: Fields, mut issues: Vec<Issue>) -> Terrain {
 }
 
 priv fn read_scene(move f: Fields, mut issues: Vec<Issue>) -> SceneData {
+    read_scene_mode(move f, true, mut issues)
+}
+
+priv fn read_scene_file(text: str, path: str, scene: str, legacy_advisories: bool, mut issues: Vec<Issue>) -> SceneData {
+    read_scene_text(text, path, legacy_advisories, mut issues) catch {
+        _ => match move Fields.of_text(text, path, mut issues) {
+            .Some(f) => read_scene_mode(move f, legacy_advisories, mut issues)
+            .None => SceneData.new(scene)
+        }
+    }
+}
+
+/// Consume one entity at a time. Keep field order, duplicate-field errors, entity
+/// indices, and all checks that need the complete set of parents, bodies and prefabs.
+priv fn read_scene_text(text: str, path: str, legacy_advisories: bool, mut issues: Vec<Issue>) -> SceneData fails { std.json.Bad } {
+    let bytes: [u8] = text
+    let cur = std.json.Cursor.new(bytes)
+    let keys = Vec.new<str>()
+    let values = Vec.new<std.json.Value>()
+    let entities = Vec.new<Entity>()
+    let found = Vec.new<Issue>()
+    let list = "${path}: entities"
+    let first = true
+    while cur.next_field()? is .Some(field) {
+        let key = member_name(field)?
+        if key == "entities" && first && field.value.kind()? is .Array {
+            let items = field.value
+            let index = 0u64
+            while items.next_elem()? is .Some(item) {
+                let value = std.json.Value.parse(std.text.from_utf8_lossy(item.raw()?))?
+                if Fields.of(move value, "${list}[${index}]", mut found) is .Some(f) {
+                    entities.push(read_entity_mode(move f, list, legacy_advisories, mut found))
+                }
+                index += 1u64
+            }
+            values.push(std.json.Value.List { items: Vec.new<std.json.Value>().items })
+        } else {
+            values.push(std.json.Value.parse(std.text.from_utf8_lossy(field.value.raw()?))?)
+        }
+        if key == "entities" { first = false }
+        keys.push(move key)
+    }
+    if !cur.at_end() {
+        fail std.json.Bad { at: cur.offset(), expected: "end of scene", found: std.json.Token.Open }
+    }
+    let value = std.json.Value.Object { keys: move keys.items, values: move values.items }
+    let .Some(f) = Fields.of(move value, path, mut issues) else { return SceneData.new("") }
+    read_scene_mode(move f, legacy_advisories, mut issues, move entities, move found)
+}
+
+priv fn read_scene_mode(move f: Fields, legacy_advisories: bool, mut issues: Vec<Issue>, move entities: Vec<Entity> = [], move found: Vec<Issue> = []) -> SceneData {
     f.needs(["schema", "scene", "entities"])
     let s = SceneData.new(f.text("scene", ""))
     s.schema = f.count("schema", ENGINE_API)
     if s.schema != ENGINE_API { f.issue("schema", "needs to be ${ENGINE_API}") }
     let base = f.path.clone()
     f.path = "${base}: entities"
+    s.entities = move entities
+    for issue in move found { f.found.push(move issue) }
     let items = f.list("entities")
     for i in 0u64..items.len() {
         let v = std.mem.replace(mut items[i], std.json.Value.Null)
         if Fields.of(move v, "${f.path}[${i}]", mut f.found) is .Some(e) {
-            s.entities.push(read_entity(move e, f.path, mut f.found))
+            s.entities.push(read_entity_mode(move e, f.path, legacy_advisories, mut f.found))
         }
     }
     check_parents(s, f.path, mut f.found)
@@ -440,7 +633,7 @@ priv fn read_scene(move f: Fields, mut issues: Vec<Issue>) -> SceneData {
     s
 }
 
-priv fn read_entity(move f: Fields, list: str, mut issues: Vec<Issue>) -> Entity {
+priv fn read_entity_mode(move f: Fields, list: str, legacy_advisories: bool, mut issues: Vec<Issue>) -> Entity {
     f.needs(["id", "name", "components"])
     let named = f.has("id")
     let id = f.text("id", "")
@@ -449,12 +642,16 @@ priv fn read_entity(move f: Fields, list: str, mut issues: Vec<Issue>) -> Entity
     let e = Entity.new(id, f.text("name", ""))
     e.parent = f.maybe_text("parent")
     e.tags = f.texts("tags")
-    if f.object("components") is .Some(c) { read_components(move c, mut e, mut f.found) }
+    if f.object("components") is .Some(c) { read_components_mode(move c, legacy_advisories, mut e, mut f.found) }
     f.end([], mut issues)
     e
 }
 
 fn read_components(move c: Fields, mut e: Entity, mut issues: Vec<Issue>) {
+    read_components_mode(move c, true, mut e, mut issues)
+}
+
+priv fn read_components_mode(move c: Fields, legacy_advisories: bool, mut e: Entity, mut issues: Vec<Issue>) {
     if c.object("Transform") is .Some(t) {
         e.transform.translation = t.triple("translation", e.transform.translation)
         e.transform.rotation = t.unit("rotation", e.transform.rotation, 0.001f32)
@@ -468,31 +665,126 @@ fn read_components(move c: Fields, mut e: Entity, mut issues: Vec<Issue>) {
         let parts = 0u64
         e.visual = .Some(read_visual(move v, 0u64, false, mut parts, mut c.found))
     }
-    if c.object("Driver") is .Some(d) { e.driver = .Some(read_driver(move d, mut c.found)) }
+    e.plugin_data = c.raw_texts("PluginData")
+    e.custom_json = c.raw_texts("Custom")
+    if c.object("Driver") is .Some(d) { e.driver = .Some(read_driver(move d, mut e.plugin_data, mut c.found)) }
     if c.object("Light") is .Some(l) { e.light = .Some(read_light(move l, mut c.found)) }
     if c.object("Camera") is .Some(v) { e.camera = .Some(read_camera(move v, mut c.found)) }
     if c.maybe("Body") is .Some(v) {
         e.body = Body.from_json(move v, "${c.path}.Body", mut c.found)
     }
-    e.plugin_data = c.raw_texts("PluginData")
-    e.custom_json = c.raw_texts("Custom")
+    // Preserve top-level `Policy` and `Spot` components for `pe-npc` & `tests/e2e/npc_ai.py`!
+    if c.maybe("Policy") is .Some(pv) {
+        if pv.is_object() {
+            let _ = e.plugin_data.insert("npc.Policy", pv.encode())
+        } else {
+            c.issue("Policy", "needs an object")
+        }
+    }
+    if c.maybe("Spot") is .Some(sv) {
+        if sv.is_object() {
+            let _ = e.plugin_data.insert("npc.Spot", sv.encode())
+        } else {
+            c.issue("Spot", "needs an object")
+        }
+    }
     e.has_prop = c.has("Prop")
     e.has_torch = c.names_in("Prop", "kind", "torch")
+    e.has_water = c.names_in("Prop", "kind", "water")
     e.has_clearing = c.has("Clearing")
     e.has_render_target = c.has("RenderTarget")
     e.has_emitter = c.has("Emitter")
     if c.object("Emitter") is .Some(v) { e.emitter = .Some(read_emitter(move v, EMITTER_MAX_SOURCE, mut c.found)) }
     e.has_decal = c.has("Decal")
     e.has_bend_volume = c.has("BendVolume")
-    c.end([
-        "Prop", "Clearing", "RenderTarget", "Decal", "BendVolume",
-        "Ragdoll", "Collider", "Policy", "Spot", "Visibility", "visibility",
-    ], mut issues)
+    if legacy_advisories {
+        for cname in ["Prop", "Clearing", "RenderTarget", "Decal", "BendVolume"] {
+            if c.peek_object_json(cname) is .Some(raw_obj) {
+                let _ = e.plugin_data.insert("world.${cname}", raw_obj)
+            }
+        }
+        c.end([
+            "Prop", "Clearing", "RenderTarget", "Decal", "BendVolume",
+            "Ragdoll", "Collider", "Visibility", "visibility",
+        ], mut issues)
+    } else {
+        if c.maybe("Decal") is .Some(dv) {
+            if dv.is_object() {
+                let _ = e.plugin_data.insert("world.Decal", dv.encode())
+                if Fields.of(move dv, "${c.path}.Decal", mut c.found) is .Some(df) {
+                    df.needs(["size", "color"])
+                    let sz = df.triple("size", [1.0f32, 1.0f32, 1.0f32])
+                    for si in 0u64..3u64 {
+                        if !(sz[si] >= 0.01f32 && sz[si] <= 64.0f32) {
+                            df.issue("size", "needs 3 numbers from 0.01 to 64.0")
+                            break
+                        }
+                    }
+                    let _ = df.color_text("color", "#ffffff")
+                    let _ = df.within("opacity", 1.0f32, 0.0f32, 1.0f32)
+                    let _ = df.choice("shape", ["box", "disc"], 0u64)
+                    let _ = df.within("edge", 0.1f32, 0.0f32, 1.0f32)
+                    if df.has("roughness") { let _ = df.within("roughness", 0.5f32, 0.0f32, 1.0f32) }
+                    if df.has("metallic") { let _ = df.within("metallic", 0.0f32, 0.0f32, 1.0f32) }
+                    let _ = df.within("normal", 1.0f32, 0.0f32, 2.0f32)
+                    let _ = df.within("emission", 0.0f32, 0.0f32, 128.0f32)
+                    let _ = df.maybe_text("texture")
+                    let _ = df.maybe_text("emissive")
+                    df.end([], mut c.found)
+                }
+            } else {
+                c.issue("Decal", "needs an object")
+            }
+        }
+        if c.maybe("Prop") is .Some(pv) {
+            if pv.is_object() {
+                let _ = e.plugin_data.insert("world.Prop", pv.encode())
+                if Fields.of(move pv, "${c.path}.Prop", mut c.found) is .Some(pf) {
+                    let _ = pf.text("kind", "box")
+                    let _ = pf.color_text("tint", "#ffffff")
+                    let _ = pf.within("roughness", 0.72f32, 0.0f32, 1.0f32)
+                    let _ = pf.within("metallic", 0.0f32, 0.0f32, 1.0f32)
+                    let _ = pf.flag("castsShadow", true)
+                    let _ = pf.maybe_text("asset")
+                    let _ = pf.triple("size", [1.0f32, 1.0f32, 1.0f32])
+                    let _ = pf.count("variant", 0u32)
+                    pf.end([], mut c.found)
+                }
+            } else {
+                c.issue("Prop", "needs an object")
+            }
+        }
+        for cname in ["Clearing", "RenderTarget", "BendVolume", "Ragdoll", "Collider", "Visibility", "visibility"] {
+            if c.maybe(cname) is .Some(cv) {
+                if cv.is_object() {
+                    let _ = e.plugin_data.insert("world.${cname}", cv.encode())
+                } else {
+                    c.issue(cname, "needs an object")
+                }
+            }
+        }
+        c.end([], mut issues)
+    }
 }
 
-priv fn read_driver(move f: Fields, mut issues: Vec<Issue>) -> Driver {
+priv fn read_driver(move f: Fields, mut extra: pe_codec.SortedMap<str>, mut issues: Vec<Issue>) -> Driver {
     let d = Driver { data: f.raw_text("data"), hidden: f.flag("hidden", false), receive: f.maybe_flag("receive") }
-    f.end(["pool", "components", "bindings", "visibility", "componentVisibility"], mut issues)
+    if f.maybe("pool") is .Some(pv) {
+        let _ = extra.insert("driver.pool", pv.encode())
+    }
+    if f.maybe("components") is .Some(cv) {
+        let _ = extra.insert("driver.components", cv.encode())
+    }
+    if f.maybe("bindings") is .Some(bv) {
+        let _ = extra.insert("driver.bindings", bv.encode())
+    }
+    if f.maybe("visibility") is .Some(vv) {
+        let _ = extra.insert("driver.visibility", vv.encode())
+    }
+    if f.maybe("componentVisibility") is .Some(cv) {
+        let _ = extra.insert("driver.componentVisibility", cv.encode())
+    }
+    f.end([], mut issues)
     d
 }
 
@@ -635,6 +927,15 @@ priv fn read_mesh(mut f: Fields, wanted: bool) -> VisualMesh {
     m
 }
 
+/// Read a single Light from a cooked cell with the same validation as an authored one.
+pub fn LightSpec.from_payload(v: std.json.Value) -> Result<LightSpec, str> {
+    let issues = Vec.new<Issue>()
+    let .Some(f) = Fields.of(v.clone(), "Light", mut issues) else { return .Err("expected a Light object") }
+    let light = read_light(move f, mut issues)
+    if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+    .Ok(move light)
+}
+
 priv fn read_light(move f: Fields, mut issues: Vec<Issue>) -> LightSpec {
     f.needs(["color", "lumens", "radius"])
     let l = LightSpec.default()
@@ -717,24 +1018,22 @@ priv fn read_camera(move f: Fields, mut issues: Vec<Issue>) -> CameraSpec {
     if !(far >= near * 1.0001f32 && far <= near * 1000000000.0f32) { f.issue("farMeters", "needs to be past nearMeters") }
     if f.object("grade") is .Some(g) { c.grade = .Some(read_grade(move g, mut f.found)) }
     if f.object("optics") is .Some(o) { c.optics = .Some(read_lens(move o, c.fov, mut f.found)) }
-    f.end(["viewmodelFov", "viewmodelNearMeters", "viewmodel"], mut issues)
+    c.viewmodel_fov = f.maybe_within("viewmodelFov", 10.0f32, 120.0f32)
+    c.viewmodel_near_meters = f.maybe_within("viewmodelNearMeters", 0.002f32, 1.0f32)
+    c.viewmodel = f.maybe_flag("viewmodel")
+    f.end([], mut issues)
     c
 }
 
-/// What the bodies of a scene need from each other: nothing moves a child but its parent, and `ccd`
-/// is not there yet.
+/// What the bodies of a scene need from each other: nothing moves a child but its parent.
+/// Full CCD / shape / surface / plane / ragdoll / hitRegions validation is delegated to `Physics`.
 priv fn check_bodies(s: SceneData, path: str, mut issues: Vec<Issue>) {
-    let felt = false
-    for i in 0u64..s.entities.len() {
-        if s.entities[i].body is .Some(b) { if b.feels_contacts() { felt = true } }
-    }
     for i in 0u64..s.entities.len() {
         let e = s.entities[i]
         if e.body is .Some(b) {
             if !(e.parent is .None) && !(b.kind is .Static) {
                 issues.push(Issue { path: "${path}.${e.id}.components.Body", message: "Body belongs on scene roots" })
             }
-            if b.ccd && felt { issues.push(Issue { path: "${path}.${e.id}.components.Body.ccd", message: CCD_LATER.clone() }) }
         }
     }
 }
@@ -775,4 +1074,30 @@ priv fn check_parents(s: SceneData, path: str, mut issues: Vec<Issue>) {
         }
         for i in 0u64..way.len() { state[way[i]] = 2u8 }
     }
+}
+
+/// Extracts the raw JSON of `assets.<id>.settings.motion` when present on an asset record.
+pub fn Asset.motion_json(a: Asset) -> Option<str> {
+    if a.settings.trim().is_empty() { return .None }
+    let root = std.json.Value.parse(a.settings) catch { _ => return .None }
+    match root.get_view("motion") {
+        .Some(mv) if !(mv is .Null) => .Some(std.json.encode<std.json.Value>(mv))
+        _ => .None
+    }
+}
+
+test "from_texts preserves assets settings.motion and builds MotionIndex on Arcade" {
+    let db = test_motion_db()
+    let settings_json = test_motion_settings_json(db)
+    let texts = ProjectTexts.new(r##"{"schema":1,"id":"loco-ft","name":"LocoFT","scene":"main","seed":1,"tickLimit":60,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat"}}"##)
+    let _ = texts.scenes.insert("main", r##"{"schema":1,"scene":"main","entities":[{"id":"runner","name":"Runner","components":{"Transform":{"translation":[0,0,0]},"Driver":{},"Visual":{"kind":"model","asset":"walker","clip":"idle"}}}]}"##)
+    let _ = texts.scripts.insert("game", "pub fn step(s: str, _i: str) -> Result<str, str> { .Ok(s) }")
+    let asset_text = "{\"digest\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"format\":\"model\",\"source\":\"assets/walker.glb\",\"license\":\"CC0\",\"settings\":${settings_json}}"
+    let _ = texts.assets.insert("walker", move asset_text)
+    let .Ok(project) = Project.from_texts(texts) else { assert false; return }
+    let .Some(asset) = project.assets.get_view("walker") else { assert false; return }
+    assert asset.motion_json() is .Some(_)
+    let .Ok(arcade) = Arcade.from_project(project) else { assert false; return }
+    assert arcade.timelines.require_locomotion("runner") is .Ok(_)
+    assert arcade.timelines.indexes.contains("walker")
 }

@@ -60,6 +60,7 @@ pub fn QueryFilter.from_json(v: std.json.Value) -> QueryFilter fails { PcgError 
 
 pub enum PhysicsQuery {
     Ray { origin: [f32; 3], direction: [f32; 3], distance: f32, filter: QueryFilter }
+    Sweep { shape: Shape, origin: [f32; 3], rotation: [f32; 4], direction: [f32; 3], distance: f32, filter: QueryFilter }
     Overlap { shape: Shape, translation: [f32; 3], rotation: [f32; 4], filter: QueryFilter }
 }
 
@@ -73,6 +74,16 @@ pub fn PhysicsQuery.from_json(v: std.json.Value) -> PhysicsQuery fails { PcgErro
         let .Some(direction) = j_as_vec3_f32(dv) else { fail pcg_err("Invalid ray direction") }
         let distance = jget_f32(v, "distance") ?? 100.0f32
         return .Ray { origin, direction, distance, filter: move filter }
+    }
+    if ty == "sweep" {
+        let .Some(sv) = jget(v, "shape") else { fail pcg_err("Sweep requires shape") }
+        let .Some(ov) = jget(v, "origin") else { fail pcg_err("Sweep requires origin") }
+        let .Some(dv) = jget(v, "direction") else { fail pcg_err("Sweep requires direction") }
+        let .Some(origin) = j_as_vec3_f32(ov) else { fail pcg_err("Invalid sweep origin") }
+        let .Some(direction) = j_as_vec3_f32(dv) else { fail pcg_err("Invalid sweep direction") }
+        let rotation = match jget(v, "rotation") { .Some(rv) => j_as_vec4_f32(rv) ?? UNIT_QUAT_F32, .None => UNIT_QUAT_F32 }
+        let distance = jget_f32(v, "distance") ?? 100.0f32
+        return .Sweep { shape: Shape.from_json(sv)?, origin, rotation, direction, distance, filter: move filter }
     }
     if ty == "overlap" {
         let .Some(sv) = jget(v, "shape") else { fail pcg_err("Overlap requires shape") }
@@ -686,6 +697,48 @@ pub fn PhysicsWorld.query(pw: PhysicsWorld, terrain: Terrain, q: PhysicsQuery) -
             }
             if hits.len() > filter.limit { hits.truncate(filter.limit) }
         }
+        .Sweep { shape, origin, direction, distance, filter, .. } => {
+            let ro = vector(origin)
+            let .Some(rd) = dvec3_try_normalize(vector(direction)) else { fail pcg_err("Zero sweep direction") }
+            let max_d = distance.to_f64()
+            if !std.f64.is_finite(max_d) || max_d <= 0.0 { fail pcg_err("Invalid sweep distance") }
+            let rad = match shape {
+                .Sphere { radius } => radius.to_f64()
+                .Capsule { radius, half_height } => radius.to_f64() + half_height.to_f64()
+                .Box { half_extents } => pe_math.f64_max(half_extents[0u64].to_f64(), pe_math.f64_max(half_extents[1u64].to_f64(), half_extents[2u64].to_f64()))
+                _ => 0.5
+            }
+            let steps: u64 = 64u64
+            let seen_ids = pe_codec.SortedMap.new<bool>()
+            for s in 0u64..=steps {
+                let t = max_d * (s.to_f64() / steps.to_f64())
+                let cen = ro.add(rd.scale(t))
+                for i in 0u64..pw.entries.len() {
+                    let e = pw.entries[i]
+                    if seen_ids.contains(e.id) || !filter_matches_entry(filter, e) { continue }
+                    if sphere_overlap_shape(cen, rad, e) {
+                        let _ = seen_ids.insert(e.id.clone(), true)
+                        hits.push(Hit {
+                            id: e.id.clone(), point: xyz(cen), normal: xyz(rd.scale(-1.0)),
+                            distance: t.to_f32(), surface: .None, section: .None, triangle: .None, uv: .None,
+                        })
+                        if hits.len() >= filter.limit { break }
+                    }
+                }
+                if filter.terrain && terrain.has_ground() && !seen_ids.contains(GROUND_ID) {
+                    let gh = terrain.height(cen.x.to_f32(), cen.z.to_f32()).to_f64()
+                    if cen.y - rad <= gh {
+                        let _ = seen_ids.insert(GROUND_ID.clone(), true)
+                        let hn = terrain.normal(cen.x.to_f32(), cen.z.to_f32()).to_array()
+                        hits.push(Hit {
+                            id: GROUND_ID, point: [cen.x.to_f32(), gh.to_f32(), cen.z.to_f32()], normal: hn,
+                            distance: t.to_f32(), surface: .Some("turf"), section: .None, triangle: .None, uv: .None,
+                        })
+                    }
+                }
+                if hits.len() >= filter.limit { break }
+            }
+        }
         .Overlap { shape, translation, filter, .. } => {
             let rad = match shape { .Sphere { radius } => radius.to_f64(), _ => 0.5 }
             let cen = vector(translation)
@@ -778,7 +831,14 @@ priv fn append_unit_sphere(mut mesh: Mesh, mut sections: Vec<u16>, mat: pe_math.
 }
 
 @deterministic
-priv fn visit_visual_mesh(v: Visual, parent: pe_math.Mat4, mut mesh: Mesh, mut sections: Vec<u16>, mut next_sec: u16) fails { PcgError } {
+priv fn visit_visual_mesh(
+    v: Visual,
+    parent: pe_math.Mat4,
+    models: pe_codec.SortedMap<Mesh>,
+    mut mesh: Mesh,
+    mut sections: Vec<u16>,
+    mut next_sec: u16,
+) fails { PcgError } {
     let local = parent.mul_mat4(pe_math.Mat4.from_scale_rotation_translation(
         pe_math.Vec3.from_array(v.scale),
         pe_math.Quat.from_array(v.rotation).normalize(),
@@ -801,6 +861,17 @@ priv fn visit_visual_mesh(v: Visual, parent: pe_math.Mat4, mut mesh: Mesh, mut s
                 mesh.indices.push(base + idx)
             }
             for _ in 0u64..(n_idx / 3u64) { sections.push(sec) }
+        } else if v.kind == "model" && v.asset is .Some(aid) && models.get_view(aid) is .Some(am) {
+            let base = mesh.positions.len().to_u32()
+            for i in 0u64..am.positions.len() {
+                let wp = model.transform_point3(pe_math.Vec3.from_array(am.positions[i]))
+                mesh.positions.push([canonical_f32(wp.x), canonical_f32(wp.y), canonical_f32(wp.z)])
+                if i < am.uv.len() { mesh.uv.push(am.uv[i]) } else { mesh.uv.push([0.0f32, 0.0f32]) }
+            }
+            for i in 0u64..am.indices.len() {
+                mesh.indices.push(base + am.indices[i])
+            }
+            for _ in 0u64..(am.indices.len() / 3u64) { sections.push(sec) }
         } else if v.kind == "sphere" {
             append_unit_sphere(mut mesh, mut sections, model, sec)
         } else {
@@ -808,16 +879,21 @@ priv fn visit_visual_mesh(v: Visual, parent: pe_math.Mat4, mut mesh: Mesh, mut s
         }
     }
     for i in 0u64..v.parts.len() {
-        visit_visual_mesh(v.parts[i], local, mut mesh, mut sections, mut next_sec)?
+        visit_visual_mesh(v.parts[i], local, models, mut mesh, mut sections, mut next_sec)?
     }
 }
 
 @deterministic
 pub fn visual_to_mesh(v: Visual, origin: pe_math.Mat4) -> (Mesh, Vec<u16>) fails { PcgError } {
+    visual_to_mesh_with_models(v, origin, pe_codec.SortedMap.new<Mesh>())?
+}
+
+@deterministic
+pub fn visual_to_mesh_with_models(v: Visual, origin: pe_math.Mat4, models: pe_codec.SortedMap<Mesh>) -> (Mesh, Vec<u16>) fails { PcgError } {
     let mesh = Mesh.default()
     let sections = Vec.new<u16>()
     let sec: u16 = 0u16
-    visit_visual_mesh(v, origin, mut mesh, mut sections, mut sec)?
+    visit_visual_mesh(v, origin, models, mut mesh, mut sections, mut sec)?
     (move mesh, move sections)
 }
 
@@ -877,6 +953,7 @@ pub struct AuthoredSpace {
     pub physics: PhysicsWorld
     pub terrain: Terrain
     pub water_y: f32
+    pub ocean_water: OceanWaterField
     pub entities: Vec<AuthoredEntity>
 }
 
@@ -899,7 +976,15 @@ pub fn AuthoredSpace.new(p: PcgProject) -> AuthoredSpace fails { PcgError } {
         }
         ents.push(AuthoredEntity { entity: e.clone_entity(), world_pos: [canonical_f32(wp[0u64]), canonical_f32(wp[1u64]), canonical_f32(wp[2u64])] })
     }
-    AuthoredSpace { physics: move physics, terrain: p.terrain.clone_terrain(), water_y: p.water_y, entities: move ents }
+    let wf = if p.ocean_water.configured || p.ocean_water.disabled {
+        p.ocean_water.clone_field()
+    } else {
+        match p.plugin_configs.get_view("ocean") {
+            .Some(v) => OceanWaterField.from_plugin_config(.Some(jclone(v)), p.water_y)
+            .None => OceanWaterField.empty(p.water_y)
+        }
+    }
+    AuthoredSpace { physics: move physics, terrain: p.terrain.clone_terrain(), water_y: p.water_y, ocean_water: move wf, entities: move ents }
 }
 
 @deterministic
@@ -1039,11 +1124,21 @@ pub fn AuthoredSpace.sample_json(space: AuthoredSpace, item: std.json.Value) -> 
                     let n = space.terrain.normal(x, z)
                     let road = space.terrain.road(x, z)
                     let slope = f32_to_deg(std.f32.acos(pe_math.f32_clamp(n.y, -1.0f32, 1.0f32)))
+                    let water_h = space.ocean_water.rest_height(space.terrain, space.water_y, x, z)
+                    let water_depth = match water_h { .Some(wh) => pe_math.f32_max(wh - h, 0.0f32), .None => 0.0f32 }
+                    let sand = space.ocean_water.sand_fraction(space.terrain, space.water_y, x, z, h)
+                    let max_deg = f32_to_deg(std.f32.atan(space.terrain.max_grade))
+                    let walkable = slope <= max_deg + 1.0e-3f32 && water_depth <= space.terrain.wade_depth + 1.0e-4f32
+                    let surf = if road < 1.0f32 { "trail" } else if sand > 0.5f32 { "beach" } else { "turf" }
                     so.put("height", jf32(h))
                     so.put("normal", jvec3(n.to_array()))
                     so.put("slopeDegrees", jf32(slope))
                     so.put("road", jf32(road))
-                    so.put("surface", jstr(if road < 1.0f32 { "trail" } else { "turf" }))
+                    so.put("sand", jf32(sand))
+                    so.put("surface", jstr(surf))
+                    so.put("waterDepth", jf32(water_depth))
+                    if water_h is .Some(wh) { so.put("waterHeight", jf32(wh)) } else { so.put("waterHeight", jnull()) }
+                    so.put("walkable", jbool(walkable))
                     if overhead is .Some(oh) {
                         let f = QueryFilter.default()
                         f.terrain = false

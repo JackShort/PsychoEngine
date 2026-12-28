@@ -30,22 +30,54 @@ AUDIO = dict(
 # Every recorded command moves authoritative state, so a digest proves that
 # the window delivered the same inputs at the same ticks.
 CONTROLS = dict(move=True, actions=[dict(id="fire", label="Fire", mouse=0)])
-SCRIPT = """return {step(f){
-    const old=f.state||{}
-    let presses=old.presses||0, last=old.last||0
-    if(f.pressed.fire){ presses+=1; last=f.tick; f.sound("blip") }
-    if(f.tick===2) f.sound("bed")
-    return {state:{presses,last,travel:(old.travel||0)+(f.input.moveX||0)}}
-}}"""
+SCRIPT = r"""@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0i64) catch { _ => 0i64 }
+    let presses = cs.i64_or("presses", 0i64) catch { _ => 0i64 }
+    let last = cs.i64_or("last", 0i64) catch { _ => 0i64 }
+    let travel = cs.f64_or("travel", 0.0f64) catch { _ => 0.0f64 }
+    let prev_fire = cs.bool_or("prevFire", false) catch { _ => false }
+    let fire = ci.bool_or("fire", false) catch { _ => false }
+    let mx = ci.f64_or("move_x", 0.0f64) catch { _ => 0.0f64 }
+    let fired = fire && !prev_fire
+    if fired {
+        presses += 1i64
+        last = tick
+    }
+    travel += mx
+    let snd = std.bytes.Bytes.with_capacity(32u64)
+    let has_snd = false
+    if fired {
+        snd.push_str("\"blip\"")
+        has_snd = true
+    }
+    if tick == 2i64 {
+        if has_snd {
+            snd.push_str(",")
+        }
+        snd.push_str("\"bed\"")
+    }
+    let s_txt = snd.into_str_lossy()
+    .Ok("{\"state\":{\"presses\":${presses},\"last\":${last},\"travel\":${travel},\"prevFire\":${fire}},\"sounds\":[${s_txt}]}")
+}
+"""
 # Under graphMix.spatial the bank's stream returns five more lanes, for its 3D
 # voices, which the player adds after its room send.
 SPATIAL = dict(
     graphs={"hum": {"continuous": True, "gain": .3, "nodes": [dict(id="n", type="oscillator", hz=330)]}},
     graphMix={"spatial": {"distance": {"model": "linear", "min": 1, "max": 10000, "rolloff": 0}, "air": 0}})
-SPATIAL_SCRIPT = """return {step(f){
-    if(f.tick===2) f.sound("hum", {instance:"h", at:[0,2,0]})
-    return {state:{}}
-}}"""
+SPATIAL_SCRIPT = r"""@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0i64) catch { _ => 0i64 }
+    if tick == 2i64 {
+        return .Ok("{\"state\":{},\"sounds\":[{\"cue\":\"hum\",\"instance\":\"h\",\"at\":[0,2,0]}]}")
+    }
+    .Ok("{\"state\":{}}")
+}
+"""
 # Live occlusion: one clip
 # inside a shell of six static slabs, one mirrored across the view in the
 # open, one to the listener's right, a game event that play.audio.events maps
@@ -62,17 +94,31 @@ OCCLUDED = {
         "occlusion": {"default": {"transmission": 0.2, "lowpass": 1000}}}},
 }
 TICKS = {"boxed": 30, "open": 80, "side": 130, "knock": 180, "hum": 230, "stop": 280, "end": 295}
-OCCLUDED_SCRIPT = """
-function step(f) {
-  if (f.tick === %(boxed)d) f.sound("hiss", {id:"boxed", at:BOXED})
-  if (f.tick === %(open)d) f.sound("hiss", {id:"open", at:OPEN})
-  if (f.tick === %(side)d) f.sound("hiss", {id:"side", at:SIDE})
-  if (f.tick === %(knock)d) f.event("knock")
-  if (f.tick === %(hum)d) f.sound("hum", {instance:"h", at:BOXED})
-  if (f.tick === %(stop)d) f.stopSound("h")
+OCCLUDED_SCRIPT = r"""@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0i64) catch { _ => 0i64 }
+    if tick == %(boxed)di64 {
+        return .Ok("{\"sounds\":[{\"cue\":\"hiss\",\"id\":\"boxed\",\"at\":%(BOXED)s}]}")
+    }
+    if tick == %(open)di64 {
+        return .Ok("{\"sounds\":[{\"cue\":\"hiss\",\"id\":\"open\",\"at\":%(OPEN)s}]}")
+    }
+    if tick == %(side)di64 {
+        return .Ok("{\"sounds\":[{\"cue\":\"hiss\",\"id\":\"side\",\"at\":%(SIDE)s}]}")
+    }
+    if tick == %(knock)di64 {
+        return .Ok("{\"events\":[{\"kind\":\"knock\"}]}")
+    }
+    if tick == %(hum)di64 {
+        return .Ok("{\"sounds\":[{\"cue\":\"hum\",\"instance\":\"h\",\"at\":%(BOXED)s}]}")
+    }
+    if tick == %(stop)di64 {
+        return .Ok("{\"sounds\":[{\"stop\":\"h\"}]}")
+    }
+    .Ok("{}")
 }
-return {step}
-""" % TICKS
+"""
 BROWSER_ONLY = (".mjs", ".js", ".wasm", ".css", ".svg", ".html", ".woff2")
 
 
@@ -99,6 +145,36 @@ def icon_png(w, h):
     chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)) +
             chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+def check_menu_layer(menu, menu_path, playing_path):
+    """Bell Yard draws an amber Start button in points, then removes it during play."""
+    from output_switch import png
+
+    nodes = {e["id"]: e["bounds"] for e in menu["ui"]["semantics"]}
+    viewport, button = nodes["menu"], nodes["begin"]
+    assert viewport["width"] > 0 and viewport["height"] > 0
+    assert button["width"] > 0 and button["height"] > 0
+
+    def amber_samples(path):
+        w, h, n, rows = png(path)
+        # The script sizes the window in points. On a Retina display the PNG
+        # is twice as wide and tall. Ignore the focus outline and sample the
+        # interior, including the label so a blank rectangle cannot pass.
+        count = 0
+        for i in range(16):
+            y = int((button["y"] + button["height"] * (0.1 + 0.8 * i / 15)) * h / viewport["height"])
+            for j in range(16):
+                x = int((button["x"] + button["width"] * (0.1 + 0.8 * j / 15)) * w / viewport["width"])
+                r, g, b = rows[y][n*x:n*x+3]
+                if max(abs(r-224),abs(g-160),abs(b-64)) <= 4:
+                    count += 1
+        return count
+
+    shown, removed = amber_samples(menu_path), amber_samples(playing_path)
+    assert 150 < shown < 255, ("Start button pixels disagree with UI bounds", button, shown)
+    assert removed < 16, ("menu remained over the HUD", removed)
+    return dict(buttonSamples=shown,remainingSamples=removed)
 
 
 def inspect_menu(binary, work, name):
@@ -138,7 +214,7 @@ def exported(p, rev):
     manifest = json.loads((folder/"content/manifest.json").read_text())
     assert manifest["kind"] == "local-native" and manifest["build"] == p.build == web["build"]
     names = set(manifest["files"])
-    assert {"world.json", "orders.psbc", "interface.pui"} <= names, sorted(names)
+    assert {"world.json", "interface.pui"} <= names and ("orders.venom" in names or "orders.psbc" in names), sorted(names)
     assert not [n for n in names if n.endswith(BROWSER_ONLY)], sorted(names)
     assert names == {n for n in web["files"] if not n.endswith(BROWSER_ONLY)}
     for name, item in manifest["files"].items():
@@ -220,7 +296,7 @@ def example(p, window):
     work = p.temp/"bell-yard-window"
     work.mkdir()
     steps = [
-        {"wait": {"phase": "menu"}}, {"wait": {"frames": 10}}, {"inspect": "menu.json"},
+        {"wait": {"phase": "menu"}}, {"wait": {"frames": 10}}, {"inspect": "menu.json", "capture": "menu.png"},
         {"tap": "Enter"}, {"wait": {"phase": "playing"}},
         {"key": "Space", "down": True}, {"wait": {"tick": 43}}, {"key": "Space", "down": False},
         {"wait": {"tick": 120}}, {"wait": {"frames": 30}},
@@ -231,6 +307,7 @@ def example(p, window):
     assert not proc.returncode, proc.stderr[-4000:]
     menu, end = (json.loads((work/n).read_text()) for n in ("menu.json", "end.json"))
     assert menu["icon"] == "default" and not end["errors"], end["errors"]
+    report["menu"] = check_menu_layer(menu, work/"menu.png", work/"end.png")
     assert end["hud"]["play"]["attempts"] >= 1, end["hud"]
     assert end["audio"]["scheduled"] >= 2, end["audio"]
     with wave.open(str(work/"mix.wav")) as f:
@@ -430,8 +507,13 @@ def streamed(p):
         f.writeframes(raw)
     rev = p.call("asset.import", base=rev, path="assets/song.wav", id="song", settings={"stream": True},
                  author="local test", distribute=True, license="original generated tone", requestKey="song")["revision"]
+    streamed_script = r"""@deterministic
+pub fn step(_state: str, _input: str) -> Result<str, str> {
+    .Ok("{\"state\":{}}")
+}
+"""
     ops = [dict(op="game.set", field="play.audio", value={"music": {"file": "song", "pitch": 1.5}}),
-           dict(op="script.set", id="game", source="return {step(f){ return {state:{}} }}")]
+           dict(op="script.set", id="game", source=streamed_script)]
     rev = p.mcp("scene.patch", base=rev, ops=ops, requestKey="streamed")["revision"]
     build, work, samples = play_native(p, rev, "streamed", [{"wait": {"tick": 240}}, {"inspect": "streamed.json"}])
     audio = json.loads((work/"streamed.json").read_text())["audio"]
@@ -450,7 +532,15 @@ def streamed(p):
 def edited(p):
     """A live swap to a build without a parameter, taken back, applied again and taken back once more."""
     rev = p.call("session.attach")["revision"]
-    source = "return {step(f){ const glow=f.params?.glow??null; return {state:{},ui:{glow}} }}"
+    source = r"""@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let params_c = ci.field("params") catch { _ => std.json.Cursor.new("{}") }
+    let glow_c = params_c.field("glow") catch { _ => std.json.Cursor.new("null") }
+    let glow_raw = std.text.from_utf8_lossy(glow_c.raw() catch { _ => "null" })
+    .Ok("{\"state\":{},\"ui\":{\"glow\":${glow_raw}}}")
+}
+"""
     glow = {"glow": {"type": "number", "default": 1, "min": 0, "max": 10}}
     play = {"state": {}, "sdk": {"version": 1}, "controls": {"move": False, "actions": []}}
     ops = [dict(op="game.set", field="play", value=play), dict(op="script.set", id="game", source=source)]
@@ -496,7 +586,7 @@ def occluded(p):
     place = lambda ahead, across: [round(eye[i]+ahead*forward[i]+across*right[i], 4) for i in range(3)]
     a = math.radians(25)
     spots = {"BOXED": place(9*math.cos(a), 9*math.sin(a)), "OPEN": place(9*math.cos(a), -9*math.sin(a)), "SIDE": place(0, 7)}
-    source = "".join("const %s=%s\n" % (k, json.dumps(v)) for k, v in spots.items())+OCCLUDED_SCRIPT
+    source = OCCLUDED_SCRIPT % {**TICKS, **{k: json.dumps(v) for k, v in spots.items()}}
     ops = [{"op": "script.set", "id": "game", "source": source},
            {"op": "game.set", "field": "play.audio", "value": {**OCCLUDED, "events": {"game.knock": {"cue": "hiss", "at": spots["BOXED"]}}}}]
     for name, offset, half in SHELL:

@@ -7,9 +7,9 @@ priv const MOST_OPS: u64 = 65536u64
 priv const MOST_ANSWERS: u64 = 16u64
 
 /// What `game.json` may have at its top. A name that the file already has is as good.
-priv const GAME_FIELDS: [str; 14] = [
-    "name", "scene", "seed", "tickLimit", "rules", "environment", "gpu", "budgets", "play", "terrain", "pluginConfigs",
-    "requirements", "description", "release",
+priv const GAME_FIELDS: [str; 15] = [
+    "name", "scene", "seed", "tickLimit", "rules", "cacheSeeks", "environment", "gpu", "budgets", "play", "terrain",
+    "pluginConfigs", "requirements", "description", "release",
 ]
 
 /// Names from before the environment had its own object, and where their values are now.
@@ -74,8 +74,104 @@ priv fn failed_op(op: std.json.Value, index: u64, why: EngineFault) -> EngineFau
         }
         set_member(mut out, "fields", move fields)
         set_member(mut out, "example", object_value(spec.example_json))
+    } else if name == "npc.policy.set" {
+        let fields = empty_object()
+        set_member(mut fields, "id", text_value("string"))
+        set_member(mut fields, "value", text_value("object"))
+        set_member(mut out, "fields", move fields)
+        set_member(mut out, "example", object_value(NPC_POLICY_SET_EXAMPLE))
+    } else if name == "npc.policy.remove" {
+        let fields = empty_object()
+        set_member(mut fields, "id", text_value("string"))
+        set_member(mut out, "fields", move fields)
+        set_member(mut out, "example", object_value(NPC_POLICY_REMOVE_EXAMPLE))
+    } else if name == "water.configure" {
+        let fields = empty_object()
+        set_member(mut fields, "value", text_value("object"))
+        set_member(mut fields, "level?", text_value("string"))
+        set_member(mut out, "fields", move fields)
+        set_member(mut out, "example", object_value(WATER_CONFIGURE_EXAMPLE))
+    } else if name == "water.clear" {
+        let fields = empty_object()
+        set_member(mut fields, "level?", text_value("string"))
+        set_member(mut fields, "keepSpectral?", text_value("boolean"))
+        set_member(mut out, "fields", move fields)
+        set_member(mut out, "example", object_value(WATER_CLEAR_EXAMPLE))
+    } else if name == "navigation.configure" {
+        let fields = empty_object()
+        set_member(mut fields, "value", text_value("object"))
+        set_member(mut fields, "level?", text_value("string"))
+        set_member(mut out, "fields", move fields)
+        set_member(mut out, "example", object_value(NAV_CONFIGURE_EXAMPLE))
+    } else if name == "navigation.clear" {
+        let fields = empty_object()
+        set_member(mut fields, "level?", text_value("string"))
+        set_member(mut out, "fields", move fields)
+        set_member(mut out, "example", object_value(NAV_CLEAR_EXAMPLE))
+    } else if plugin_config_op_target(name) is .Some((_, is_clear)) {
+        let fields = empty_object()
+        if !is_clear { set_member(mut fields, "value", text_value("object")) }
+        set_member(mut fields, "level?", text_value("string"))
+        set_member(mut out, "fields", move fields)
+        let ex = empty_object()
+        set_member(mut ex, "op", text_value(name))
+        if !is_clear { set_member(mut ex, "value", empty_object()) }
+        set_member(mut out, "example", move ex)
     }
     EngineFault.with_detail("invalid_patch", "operation ${index} (${name}): ${why.message}", std.json.encode<std.json.Value>(out))
+}
+
+/// Maps a project validation issue's `path` and `message` to its canonical `origin/main` rule ID
+/// (`rule.explain` / `describe("rule.<id>")`).
+priv fn rule_for_issue(path: str, message: str) -> str {
+    if message.contains("leads back") || message.contains("cycle") { return "transform.cycle" }
+    if path.contains(".Body") || path.ends_with("Body") { return "physics.invalid" }
+    if path.contains(".Camera") || path.ends_with("Camera") {
+        if path.contains("nearMeters") || path.contains("farMeters") || message.contains("nearMeters") || message.contains("farMeters") {
+            return "camera.clip"
+        }
+        return "camera.bounds"
+    }
+    if path.contains(".Light") || path.ends_with("Light") {
+        if path.contains("spot") || message.contains("spot") { return "light.spot" }
+        if path.contains("scattering") || message.contains("scattering") { return "light.scattering" }
+        return "light.range"
+    }
+    if path.contains(".Transform") || path.ends_with("Transform") {
+        if message.contains("parent") && message.contains("scale") { return "transform.parent_scale" }
+        return "transform.bounds"
+    }
+    if path.contains(".Visual") || path.ends_with("Visual") { return "visual.invalid" }
+    if path.contains(".Driver") || path.ends_with("Driver") {
+        if path.contains(".data") || message.contains("Driver.data") { return "driver.data" }
+        return "sdk.required"
+    }
+    if path.contains(".Emitter") || path.ends_with("Emitter") {
+        if path.contains("sheet") || message.contains("sheet") { return "emitter.sheet" }
+        if path.contains("simulation") || message.contains("simulation") { return "emitter.simulation" }
+        return "emitter.bounds"
+    }
+    if path.contains(".Decal") || path.ends_with("Decal") { return "decal.bounds" }
+    if path.contains(".BendVolume") || path.ends_with("BendVolume") { return "bendVolume.bounds" }
+    if path.contains(".Clearing") || path.ends_with("Clearing") { return "clearing.bounds" }
+    if path.contains(".Collider") || path.ends_with("Collider") { return "collider.radius" }
+    if path.contains(".Policy") || path.ends_with("Policy") || path.contains(".Spot") || path.ends_with("Spot") {
+        return "npc.invalid"
+    }
+    if path.starts_with("materials") || path.starts_with("material-") { return "material.invalid" }
+    if path.starts_with("game.budgets") { return "game.budgets" }
+    if path.starts_with("game.release") { return "game.release" }
+    if path.starts_with("game.environment") { return "environment.range" }
+    if path.starts_with("game.terrain") {
+        if path.contains("surfaces") { return "terrain.surface" }
+        return "terrain.invalid"
+    }
+    if path.starts_with("game.play.levels") { return "level.invalid" }
+    if path.starts_with("game.play.sdk") { return "sdk.required" }
+    if path.starts_with("game.rules") { return "script.missing" }
+    if path.starts_with("assets") || path.contains(".Prop") { return "asset.reference" }
+    if path.contains("prefabs") || path.contains("instances") { return "prefab.binding" }
+    "schema.invalid"
 }
 
 /// A change may leave the faults that were there, so that a broken project can be repaired step by
@@ -84,7 +180,8 @@ priv fn refuse_new_faults(before: pe_project.ProjectFiles, after: pe_project.Pro
     let now = pe_project.game_project(after)
     let known = std.Set.new<str>()
     let read = false
-    let fresh = Vec.new<str>()
+    let fresh_lines = Vec.new<str>()
+    let fresh_items = Vec.new<std.json.Value>()
     for i in 0u64..now.issues.len() {
         if now.issues[i].is_later() { continue }
         if !read {
@@ -94,15 +191,23 @@ priv fn refuse_new_faults(before: pe_project.ProjectFiles, after: pe_project.Pro
             for k in 0u64..old.issues.len() { let _ = known.insert("${old.issues[k].path} ${old.issues[k].message}") }
         }
         let line = "${now.issues[i].path} ${now.issues[i].message}"
-        if !known.contains(line) { fresh.push(move line) }
+        if !known.contains(line) {
+            fresh_lines.push(move line)
+            if fresh_items.len() < MOST_ANSWERS {
+                let row = empty_object()
+                set_member(mut row, "rule", text_value(rule_for_issue(now.issues[i].path, now.issues[i].message)))
+                set_member(mut row, "path", text_value(now.issues[i].path))
+                set_member(mut row, "message", text_value(now.issues[i].message))
+                fresh_items.push(move row)
+            }
+        }
     }
-    if fresh.is_empty() { return .Ok(()) }
-    let count = fresh.len()
-    let first = fresh[0u64].clone()
-    fresh.truncate(MOST_ANSWERS)
+    if fresh_lines.is_empty() { return .Ok(()) }
+    let count = fresh_lines.len()
+    let first = fresh_lines[0u64].clone()
     let detail = empty_object()
     set_member(mut detail, "count", std.json.Value.from_u64(count))
-    set_member(mut detail, "issues", texts_value(fresh.view_of()))
+    set_member(mut detail, "issues", list_value(move fresh_items))
     .Err(EngineFault.with_detail("validation_failed", "the project would be wrong: ${first}", std.json.encode<std.json.Value>(detail)))
 }
 
@@ -121,8 +226,20 @@ priv fn answer_with(what: str, name: str, value: str) -> std.json.Value {
 
 /// One operation.
 fn Edit.apply(mut e: Edit, op: std.json.Value) -> Result<std.json.Value, EngineFault> {
-    validate_patch_op(op)?
     let what = j_req_str(op, "op")?
+    if what == "npc.policy.set" || what == "npc.policy.remove" {
+        return e.change_npc_policy(op, what)
+    }
+    if what == "water.configure" || what == "water.clear" {
+        return e.change_water(op, what)
+    }
+    if what == "navigation.configure" || what == "navigation.clear" {
+        return e.change_navigation(op, what)
+    }
+    if plugin_config_op_target(what) is .Some((plugin_id, is_clear)) {
+        return e.change_plugin_config(op, what, plugin_id, is_clear)
+    }
+    validate_patch_op(op)?
     if what.starts_with("prefab.") { return e.change_prefab(op, what) }
     if what.starts_with("level.") { return e.change_levels(op, what) }
     if what.starts_with("kit.") { return e.change_kit(op, what) }
@@ -287,6 +404,9 @@ priv fn Edit.set_game(mut e: Edit, op: std.json.Value) -> Result<std.json.Value,
     let .Some(value) = op.get_view("value") else { return .Err(EngineFault.new("invalid_request", "missing value")) }
     if top == "terrain" { e.ground = .None }
     assign_json(mut e.game, names.view_of(), value.to_owned())?
+    if top == "play" && (names.len() == 1 || names[1] == "physics") {
+        authored_physics_defaults(mut e.game)
+    }
     .Ok(answer_with("game.set", "field", field))
 }
 
@@ -389,10 +509,97 @@ priv fn Edit.set_grade(mut e: Edit, op: std.json.Value) -> Result<std.json.Value
     .Ok(op_answer("grading.set"))
 }
 
+/// Top-level fields accepted directly on `ui.set` or inside `source` / `ui` (`origin/main` parity).
+priv const UI_TOP_FIELDS: [str; 16] = [
+    "version", "jsx", "css", "style", "initial", "fonts", "images", "strings",
+    "themes", "theme", "locale", "entry", "hotKeys", "presentation", "controls", "plane",
+]
+
 /// The interface is three files: its code, its style, and everything else in `config.json`. Code and
-/// style stay unless the command names them.
+/// style stay unless the command names them. Accepts `origin/main` `source` (object), `ui` (object),
+/// and/or top-level UI fields (`jsx`, `css`, `style`, `presentation`, `controls`, etc.). An empty
+/// `source: {}` (or `ui: {}`) clears the interface.
 priv fn Edit.set_interface(mut e: Edit, op: std.json.Value) -> Result<std.json.Value, EngineFault> {
-    let config = object_of(op, "ui")?
+    let has_source = op.get_view("source") is .Some(_)
+    let has_ui = op.get_view("ui") is .Some(_)
+    let config = empty_object()
+    let explicit_empty = false
+
+    if has_source && has_ui {
+        let src_v = object_of(op, "source")?
+        let ui_v = object_of(op, "ui")?
+        if std.json.encode<std.json.Value>(src_v) != std.json.encode<std.json.Value>(ui_v) {
+            return .Err(EngineFault.new("invalid_request", "source and ui name different things, give only source"))
+        }
+        explicit_empty = src_v.len() == 0u64
+        config = move src_v
+    } else if has_source {
+        let src_v = object_of(op, "source")?
+        explicit_empty = src_v.len() == 0u64
+        config = move src_v
+    } else if has_ui {
+        let ui_v = object_of(op, "ui")?
+        explicit_empty = ui_v.len() == 0u64
+        config = move ui_v
+    }
+
+    // Merge any top-level UI fields supplied directly on the op object.
+    let had_top = false
+    for i in 0u64..UI_TOP_FIELDS.len() {
+        let field = UI_TOP_FIELDS[i]
+        if op.get_view(field) is .Some(val) {
+            had_top = true
+            set_member(mut config, field, val.to_owned())
+        }
+    }
+
+    if !has_source && !has_ui && !had_top {
+        return .Err(EngineFault.new("invalid_request", "ui.set needs source (object) or ui (object)"))
+    }
+
+    if explicit_empty && !had_top {
+        for path in ["ui/config.json", "ui/game.jsx", "ui/game.css"] {
+            if e.files.files.contains(path) { e.remove_file(path)? }
+        }
+        let out = op_answer("ui.set")
+        set_member(mut out, "cleared", std.json.Value.Bool { value: true })
+        set_member(mut out, "styleRules", std.json.Value.from_u64(0u64))
+        return .Ok(move out)
+    }
+
+    // Support `style` as an alias for `css`.
+    if take_member(mut config, "style") is .Some(style_v) {
+        let _ = drop_member(mut config, "style")
+        if config.get_view("css") is .None {
+            set_member(mut config, "css", move style_v)
+        }
+    }
+
+    // Support top-level `controls` by nesting into `presentation.controls`.
+    if take_member(mut config, "controls") is .Some(ctrl_v) {
+        let _ = drop_member(mut config, "controls")
+        if !ctrl_v.is_object() {
+            return .Err(EngineFault.new("invalid_request", "controls needs an object"))
+        }
+        let pres = match take_member(mut config, "presentation") {
+            .Some(pv) if pv.is_object() => move pv
+            .Some(_) => return .Err(EngineFault.new("invalid_request", "presentation needs an object"))
+            .None => empty_object()
+        }
+        set_member(mut pres, "controls", move ctrl_v)
+        set_member(mut config, "presentation", move pres)
+    }
+
+    // Default `version` to 1 when omitted or 0 (`origin/main` `interface::package::compiler::compile`).
+    let need_ver = match config.get_view("version") {
+        .None => true
+        .Some(.Null) => true
+        .Some(v) => (v.as_u64() ?? 1u64) == 0u64
+    }
+    if need_ver {
+        set_member(mut config, "version", std.json.Value.from_u64(1u64))
+    }
+
     let rules = 0u64
     for part in [("jsx", "ui/game.jsx"), ("css", "ui/game.css")] {
         let told = take_member(mut config, part.0)
@@ -458,13 +665,21 @@ priv fn Edit.change_file(mut e: Edit, op: std.json.Value, what: str) -> Result<s
     } else if what == "material.set" {
         let spec = object_of(op, "material")?
         check_material_fields("the material '${id}'", spec, false)?
+        if is_programmable(spec) {
+            let fns = edit_collect_material_functions(e.files)
+            let rep = validate_material_shaders(id, spec, fns)?
+            e.set_file("materials/${id}.json", spec)?
+            return .Ok(with_checked_shader(what, id, rep.fingerprint, rep.vertex_safe))
+        }
         e.set_file("materials/${id}.json", spec)?
-        if is_programmable(spec) { return .Ok(with_unchecked_shader(what, id)) }
     } else if what == "material.function" {
         let own = object_of(op, "function")?
         check_function_fields(id, own)?
+        let fns = edit_collect_material_functions(e.files)
+        let _ = fns.insert(id.clone(), std.json.encode<std.json.Value>(own))
+        let rep = validate_wgsl_function(id, own, fns)?
         e.set_file("material-functions/${id}.json", own)?
-        return .Ok(with_unchecked_shader(what, id))
+        return .Ok(with_checked_shader(what, id, rep.fingerprint, rep.vertex_safe))
     } else if what == "material.instance" {
         e.set_material_instance(id, object_of(op, "instance")?)?
     } else if what == "material.remove" {
@@ -483,10 +698,26 @@ fn Edit.set_script(mut e: Edit, id: str, move source: str) -> Result<(), EngineF
     e.set_text("scripts/${id}.venom", move source)
 }
 
-/// This version saves the code of a shader without compiling it.
-priv fn with_unchecked_shader(what: str, id: str) -> std.json.Value {
+/// Collects all material function JSON texts from `files` for WGSL validation.
+priv fn edit_collect_material_functions(files: pe_project.ProjectFiles) -> pe_codec.SortedMap<str> {
+    let out = pe_codec.SortedMap.new<str>()
+    for i in 0u64..files.files.len() {
+        let .Some(path) = files.files.key_at(i) else { continue }
+        let .Some(pf) = files.files.val_at_view(i) else { continue }
+        if path.starts_with("material-functions/") && path.ends_with(".json") {
+            let name = path[19u64..(path.len() - 5u64)].clone()
+            let _ = out.insert(name, pf.text.clone())
+        }
+    }
+    out
+}
+
+/// Answer for programmable materials and functions whose WGSL code passed validation.
+priv fn with_checked_shader(what: str, id: str, fingerprint: str, vertex_safe: bool) -> std.json.Value {
     let out = answer_with(what, "id", id)
-    set_member(mut out, "shaderChecked", std.json.Value.Bool { value: false })
+    set_member(mut out, "shaderChecked", std.json.Value.Bool { value: true })
+    set_member(mut out, "vertexSafe", std.json.Value.Bool { value: vertex_safe })
+    set_member(mut out, "shaderFingerprint", text_value(fingerprint))
     move out
 }
 
@@ -524,5 +755,1448 @@ priv fn Edit.remove_material(mut e: Edit, id: str, kind: Option<str>) -> Result<
     e.remove_file(path)?
     let out = answer_with("material.remove", "removed", id)
     set_member(mut out, "kind", text_value(what))
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// NPC Policy Patch Operations (`npc.policy.set` / `npc.policy.remove`, 1:1 `plugins/npc/src/author.rs`)
+// ---------------------------------------------------------------------------
+
+priv const NPC_POLICY_SET_EXAMPLE: str = r##"{"op":"npc.policy.set","id":"sentry","value":{"entry":"patrol","modes":{"patrol":{},"chase":{"minTicks":30,"cooldown":60},"search":{"timeout":180}},"transitions":[{"from":"patrol","to":"chase","when":[{"sensor":"hasVisible"}],"reason":"spotted"},{"from":"chase","to":"search","when":[{"sensor":"hasVisible","value":false}]},{"from":"search","to":"patrol","onTimeout":true}]}}"##
+priv const NPC_POLICY_REMOVE_EXAMPLE: str = r##"{"op":"npc.policy.remove","id":"sentry"}"##
+
+priv const NPC_MAX_MODES: u64 = 1024u64
+priv const NPC_MAX_TRANSITIONS: u64 = 4096u64
+priv const NPC_MAX_CONDITIONS: u64 = 64u64
+priv const NPC_MAX_SCORE_TERMS: u64 = 64u64
+priv const NPC_MAX_TICKS: u64 = 3600000u64
+priv const NPC_MAX_MODE_DATA_BYTES: u64 = 65536u64
+
+priv fn npc_fault(msg: str) -> EngineFault {
+    EngineFault.new("invalid_request", msg)
+}
+
+priv fn npc_is_known_sensor(s: str) -> bool {
+    s == "hasVisible" || s == "visibleCount" || s == "nearestVisibleDistance" || s == "maxVisibleExposure"
+        || s == "hasProximity" || s == "proximityCount" || s == "nearestProximityDistance"
+        || s == "hasHeard" || s == "heardCount" || s == "maxHeardIntensity" || s == "nearestHeardDistance"
+        || s == "hasClaim" || s == "claimCount" || s == "ticksInMode"
+}
+
+priv fn npc_sensor_is_bool(s: str) -> bool {
+    s == "hasVisible" || s == "hasProximity" || s == "hasHeard" || s == "hasClaim"
+}
+
+priv fn npc_sensor_is_heard(s: str) -> bool {
+    s == "hasHeard" || s == "heardCount" || s == "maxHeardIntensity" || s == "nearestHeardDistance"
+}
+
+priv fn npc_sensor_is_sight_or_prox(s: str) -> bool {
+    s == "hasVisible" || s == "visibleCount" || s == "nearestVisibleDistance" || s == "maxVisibleExposure"
+        || s == "hasProximity" || s == "proximityCount" || s == "nearestProximityDistance"
+}
+
+priv fn npc_sensor_is_claim(s: str) -> bool {
+    s == "hasClaim" || s == "claimCount"
+}
+
+priv fn npc_is_compare_op(s: str) -> bool {
+    s == ">" || s == ">=" || s == "<" || s == "<=" || s == "==" || s == "!="
+}
+
+priv fn npc_is_fact_field(s: str) -> bool {
+    s == "value" || s == "exists" || s == "confidence" || s == "age"
+}
+
+priv fn npc_is_curve(s: str) -> bool {
+    s == "linear" || s == "inverse" || s == "smooth" || s == "quadratic" || s == "step"
+}
+
+priv fn npc_valid_label(s: str) -> bool {
+    let b: [u8] = s
+    !s.trim().is_empty() && b.len() <= 128u64
+}
+
+priv fn npc_as_exact_i64(v: std.json.Value, field: str) -> Result<i64, EngineFault> {
+    if v.as_i64() is .Some(n) { return .Ok(n) }
+    if v.as_u64() is .Some(u) && u <= 9223372036854775807u64 { return .Ok(u.to_i64()) }
+    .Err(npc_fault("${field} expects an integer"))
+}
+
+priv fn npc_as_finite_f64(v: std.json.Value, field: str) -> Result<f64, EngineFault> {
+    let .Some(n) = v.as_f64() else { return .Err(npc_fault("${field} expects a number")) }
+    if !std.f64.is_finite(n) { return .Err(npc_fault("${field} expects a finite number")) }
+    .Ok(n)
+}
+
+priv fn npc_check_optional_filters(
+    sensor: Option<str>,
+    fact: Option<str>,
+    category: Option<str>,
+    target: Option<str>,
+    tag: Option<str>,
+) -> Result<(), EngineFault> {
+    let has_s = sensor is .Some(_)
+    let has_f = fact is .Some(_)
+    if has_s == has_f { return .Err(npc_fault("supply exactly one of sensor or fact")) }
+    if fact is .Some(k) { let _ = check_id(k)? }
+    if category is .Some(k) {
+        let _ = check_id(k)?
+        let ok = match sensor { .Some(s) => npc_sensor_is_heard(s), .None => false }
+        if !ok { return .Err(npc_fault("category applies only to heard sensors")) }
+    }
+    if target is .Some(k) {
+        let _ = check_id(k)?
+        let ok = match sensor { .Some(s) => npc_sensor_is_sight_or_prox(s), .None => false }
+        if !ok { return .Err(npc_fault("target applies only to visible or proximity sensors")) }
+    }
+    if tag is .Some(k) {
+        let _ = check_id(k)?
+        let ok = match sensor { .Some(s) => npc_sensor_is_claim(s), .None => false }
+        if !ok { return .Err(npc_fault("tag applies only to claim sensors")) }
+    }
+    .Ok(())
+}
+
+priv fn npc_validate_score_term(v: std.json.Value, mut facts: pe_codec.SortedMap<bool>) -> Result<(), EngineFault> {
+    let .Object { keys, values } = v else { return .Err(npc_fault("score term expects object")) }
+    let sensor: Option<str> = .None
+    let fact: Option<str> = .None
+    let field: Option<str> = .None
+    let category: Option<str> = .None
+    let target: Option<str> = .None
+    let tag: Option<str> = .None
+    let rmin = 0.0f64
+    let rmax = 1.0f64
+    let weight = 1.0f64
+    let missing = 0.0f64
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "name" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("score term name expects string")) }
+                if !npc_valid_label(s) { return .Err(npc_fault("score term name must be 1–128 non-blank bytes")) }
+            }
+        } else if k == "sensor" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("sensor expects string")) }
+                if !npc_is_known_sensor(s) { return .Err(npc_fault("unknown sensor '${s}'")) }
+                sensor = .Some(s)
+            }
+        } else if k == "fact" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("fact expects string")) }
+                fact = .Some(s)
+            }
+        } else if k == "field" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("field expects string")) }
+                if !npc_is_fact_field(s) { return .Err(npc_fault("unknown fact field '${s}'")) }
+                field = .Some(s)
+            }
+        } else if k == "category" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("category expects string")) }
+                category = .Some(s)
+            }
+        } else if k == "target" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("target expects string")) }
+                target = .Some(s)
+            }
+        } else if k == "tag" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("tag expects string")) }
+                tag = .Some(s)
+            }
+        } else if k == "range" {
+            let .List { items } = val else { return .Err(npc_fault("score.range expects [min,max]")) }
+            if items.len() != 2u64 { return .Err(npc_fault("score.range expects 2 elements")) }
+            rmin = npc_as_finite_f64(items[0u64], "range[0]")?
+            rmax = npc_as_finite_f64(items[1u64], "range[1]")?
+        } else if k == "curve" {
+            let .Some(s) = val.as_str() else { return .Err(npc_fault("curve expects string")) }
+            if !npc_is_curve(s) { return .Err(npc_fault("unknown response curve '${s}'")) }
+        } else if k == "weight" {
+            weight = npc_as_finite_f64(val, "weight")?
+        } else if k == "missing" {
+            missing = npc_as_finite_f64(val, "missing")?
+        } else {
+            return .Err(npc_fault("unknown score term field '${k}'"))
+        }
+    }
+    npc_check_optional_filters(sensor, fact, category, target, tag)?
+    if (sensor is .Some(_)) && (field is .Some(_)) {
+        return .Err(npc_fault("field applies only to fact score terms"))
+    }
+    if std.f64.abs(rmin) > 1.0e6 || std.f64.abs(rmax) > 1.0e6 || rmax <= rmin {
+        return .Err(npc_fault("score range requires [min, max] within ±1e6 with min < max"))
+    }
+    if std.f64.abs(weight) > 1000.0 || std.f64.abs(missing) > 1000.0 {
+        return .Err(npc_fault("score weight and missing fallback must be finite within ±1000"))
+    }
+    if fact is .Some(fk) { let _ = facts.insert(fk, true) }
+    .Ok(())
+}
+
+priv fn npc_validate_condition(v: std.json.Value, mut facts: pe_codec.SortedMap<bool>) -> Result<(), EngineFault> {
+    let .Object { keys, values } = v else { return .Err(npc_fault("policy condition expects object")) }
+    let sensor: Option<str> = .None
+    let fact: Option<str> = .None
+    let field: Option<str> = .None
+    let category: Option<str> = .None
+    let target: Option<str> = .None
+    let tag: Option<str> = .None
+    let cmp_op: Option<str> = .None
+    let has_value = false
+    let value_copy = std.json.Value.Null
+    let has_exists = false
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "name" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("condition name expects string")) }
+                if !npc_valid_label(s) { return .Err(npc_fault("condition name must be 1–128 non-blank bytes")) }
+            }
+        } else if k == "sensor" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("sensor expects string")) }
+                if !npc_is_known_sensor(s) { return .Err(npc_fault("unknown sensor '${s}'")) }
+                sensor = .Some(s)
+            }
+        } else if k == "fact" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("fact expects string")) }
+                fact = .Some(s)
+            }
+        } else if k == "field" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("field expects string")) }
+                if !npc_is_fact_field(s) { return .Err(npc_fault("unknown fact field '${s}'")) }
+                field = .Some(s)
+            }
+        } else if k == "category" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("category expects string")) }
+                category = .Some(s)
+            }
+        } else if k == "target" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("target expects string")) }
+                target = .Some(s)
+            }
+        } else if k == "tag" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("tag expects string")) }
+                tag = .Some(s)
+            }
+        } else if k == "op" {
+            if !val.is_null() {
+                let .Some(s) = val.as_str() else { return .Err(npc_fault("op expects string")) }
+                if !npc_is_compare_op(s) { return .Err(npc_fault("unknown comparison operator '${s}'")) }
+                cmp_op = .Some(s)
+            }
+        } else if k == "value" {
+            if !val.is_null() {
+                has_value = true
+                value_copy = val.clone()
+            }
+        } else if k == "exists" {
+            if !val.is_null() {
+                if !(val is .Bool { .. }) { return .Err(npc_fault("exists expects boolean")) }
+                has_exists = true
+            }
+        } else {
+            return .Err(npc_fault("unknown policy condition field '${k}'"))
+        }
+    }
+    npc_check_optional_filters(sensor, fact, category, target, tag)?
+    if (sensor is .Some(_)) && ((field is .Some(_)) || has_exists) {
+        return .Err(npc_fault("field and exists apply only to fact conditions"))
+    }
+    if sensor is .Some(s) {
+        if npc_sensor_is_bool(s) {
+            if cmp_op is .Some(co) && co != "==" && co != "!=" {
+                return .Err(npc_fault("boolean sensor only accepts == or !="))
+            }
+            if has_value && !(value_copy is .Bool { .. }) {
+                return .Err(npc_fault("boolean sensor expects a boolean value"))
+            }
+        } else {
+            if cmp_op is .None { return .Err(npc_fault("numeric sensor requires an op (>, >=, <, <=, ==, !=)")) }
+            if !has_value { return .Err(npc_fault("numeric sensor requires a finite numeric value")) }
+            let n = npc_as_finite_f64(value_copy, "value")?
+            if std.f64.abs(n) > 1.0e9 { return .Err(npc_fault("numeric sensor value outside ±1e9")) }
+        }
+    } else {
+        if has_exists {
+            if (cmp_op is .Some(_)) || has_value || (field is .Some(_)) {
+                return .Err(npc_fault("exists shorthand cannot be combined with op, value or field"))
+            }
+        } else {
+            let ff = field ?? "value"
+            if ff == "exists" {
+                if cmp_op is .Some(co) && co != "==" && co != "!=" {
+                    return .Err(npc_fault("fact exists only accepts == or !="))
+                }
+                if has_value && !(value_copy is .Bool { .. }) {
+                    return .Err(npc_fault("fact exists expects a boolean value"))
+                }
+            } else if ff == "confidence" || ff == "age" {
+                if cmp_op is .None { return .Err(npc_fault("fact confidence/age requires an op")) }
+                if !has_value { return .Err(npc_fault("fact confidence/age requires a finite numeric value")) }
+                let n = npc_as_finite_f64(value_copy, "value")?
+                if std.f64.abs(n) > 1.0e9 { return .Err(npc_fault("fact numeric comparison outside ±1e9")) }
+            } else if has_value {
+                match value_copy {
+                    .Number { .. } => {
+                        let n = npc_as_finite_f64(value_copy, "value")?
+                        if std.f64.abs(n) > 1.0e9 { return .Err(npc_fault("fact value outside ±1e9")) }
+                        if cmp_op is .None { return .Err(npc_fault("numeric fact comparison requires an op")) }
+                    }
+                    .Bool { .. } | .Str { .. } => {
+                        if cmp_op is .Some(co) && co != "==" && co != "!=" {
+                            return .Err(npc_fault("boolean/string fact comparison only accepts == or !="))
+                        }
+                    }
+                    _ => return .Err(npc_fault("fact value must be a boolean, finite number or string"))
+                }
+            } else if cmp_op is .Some(_) {
+                return .Err(npc_fault("op requires a value"))
+            }
+        }
+        if fact is .Some(fk) { let _ = facts.insert(fk, true) }
+    }
+    .Ok(())
+}
+
+/// Validates an NPC policy value and returns its canonical `describe()` JSON summary matching
+/// `origin/main:plugins/npc/src/author.rs::{parse_policy, describe}`.
+priv fn validate_and_describe_npc_policy(
+    name: str,
+    policy: std.json.Value,
+    declared_facts: pe_codec.SortedMap<bool>,
+) -> Result<std.json.Value, EngineFault> {
+    let .Object { keys: pkeys, values: pvals } = policy else {
+        return .Err(npc_fault("an NPC policy is an object with entry, modes and optional transitions"))
+    }
+    let entry_opt: Option<str> = .None
+    let modes_opt: Option<std.json.Value> = .None
+    let trans_opt: Option<std.json.Value> = .None
+    for i in 0u64..pkeys.len() {
+        let k = pkeys[i]
+        if k == "entry" {
+            let .Some(es) = pvals[i].as_str() else { return .Err(npc_fault("policy.entry expects string")) }
+            entry_opt = .Some(es)
+        } else if k == "modes" {
+            if !pvals[i].is_object() { return .Err(npc_fault("policy.modes expects object")) }
+            modes_opt = .Some(pvals[i].clone())
+        } else if k == "transitions" {
+            if !(pvals[i] is .List { .. }) { return .Err(npc_fault("policy.transitions expects array")) }
+            trans_opt = .Some(pvals[i].clone())
+        } else {
+            return .Err(npc_fault("unknown policy field '${k}'"))
+        }
+    }
+    let .Some(entry) = entry_opt else { return .Err(npc_fault("policy missing entry")) }
+    let .Some(modes_v) = modes_opt else { return .Err(npc_fault("policy missing modes")) }
+    let .Object { keys: mkeys, values: mvals } = modes_v else {
+        return .Err(npc_fault("policy.modes expects object"))
+    }
+    if mkeys.len() == 0u64 || mkeys.len() > NPC_MAX_MODES {
+        return .Err(npc_fault("expected 1 to ${NPC_MAX_MODES} modes"))
+    }
+
+    let mode_set = pe_codec.SortedMap.new<bool>()
+    let mode_has_timeout = pe_codec.SortedMap.new<bool>()
+    let mode_map = pe_codec.SortedMap.new<std.json.Value>()
+    let referenced_facts = pe_codec.SortedMap.new<bool>()
+
+    for i in 0u64..mkeys.len() {
+        let mk = check_id(mkeys[i])?
+        let .Object { keys: fkeys, values: fvals } = mvals[i] else {
+            return .Err(npc_fault("modes.${mk}: policy mode expects object"))
+        }
+        let has_to = false
+        for j in 0u64..fkeys.len() {
+            let fk = fkeys[j]
+            let fv = fvals[j]
+            if fk == "minTicks" || fk == "timeout" || fk == "cooldown" {
+                if !fv.is_null() {
+                    let n = npc_as_exact_i64(fv, "modes.${mk}.${fk}")?
+                    if n < 1i64 || n.to_u64() > NPC_MAX_TICKS {
+                        return .Err(npc_fault("modes.${mk}: ${fk} must be 1–${NPC_MAX_TICKS}"))
+                    }
+                    if fk == "timeout" { has_to = true }
+                }
+            } else if fk == "priority" {
+                let n = npc_as_exact_i64(fv, "modes.${mk}.priority")?
+                if n < -1000000i64 || n > 1000000i64 {
+                    return .Err(npc_fault("modes.${mk}: priority outside ±1,000,000"))
+                }
+            } else if fk == "interrupt" || fk == "interruptible" {
+                if !(fv is .Bool { .. }) { return .Err(npc_fault("modes.${mk}.${fk} expects boolean")) }
+            } else if fk == "baseScore" || fk == "stayBonus" {
+                let n = npc_as_finite_f64(fv, "modes.${mk}.${fk}")?
+                if std.f64.abs(n) > 1000.0 { return .Err(npc_fault("modes.${mk}.${fk} outside ±1000")) }
+            } else if fk == "score" {
+                let .List { items } = fv else { return .Err(npc_fault("modes.${mk}.score expects array")) }
+                if items.len() > NPC_MAX_SCORE_TERMS {
+                    return .Err(npc_fault("modes.${mk}: max ${NPC_MAX_SCORE_TERMS} score terms"))
+                }
+                for si in 0u64..items.len() { npc_validate_score_term(items[si], mut referenced_facts)? }
+            } else if fk == "data" {
+                if !fv.is_null() && std.json.encode<std.json.Value>(fv).len() > NPC_MAX_MODE_DATA_BYTES {
+                    return .Err(npc_fault("modes.${mk}: data exceeds ${NPC_MAX_MODE_DATA_BYTES} bytes"))
+                }
+            } else {
+                return .Err(npc_fault("modes.${mk}: unknown policy mode field '${fk}'"))
+            }
+        }
+        let _ = mode_set.insert(mk.clone(), true)
+        let _ = mode_has_timeout.insert(mk.clone(), has_to)
+        let _ = mode_map.insert(mk, mvals[i].clone())
+    }
+    if !mode_set.contains(entry) {
+        return .Err(npc_fault("entry names an unknown mode ${entry}"))
+    }
+
+    let trans_from = Vec.new<str>()
+    let trans_to = Vec.new<str>()
+    if trans_opt is .Some(.List { items: trs }) {
+        if trs.len() > NPC_MAX_TRANSITIONS {
+            return .Err(npc_fault("expected at most ${NPC_MAX_TRANSITIONS} transitions"))
+        }
+        for i in 0u64..trs.len() {
+            let .Object { keys: tkeys, values: tvals } = trs[i] else {
+                return .Err(npc_fault("transitions[${i}]: transition expects object"))
+            }
+            let from_opt: Option<str> = .None
+            let to_opt: Option<str> = .None
+            let when_count = 0u64
+            let on_timeout = false
+            for j in 0u64..tkeys.len() {
+                let tk = tkeys[j]
+                let tv = tvals[j]
+                if tk == "from" {
+                    let .Some(s) = tv.as_str() else { return .Err(npc_fault("transitions[${i}].from expects string")) }
+                    from_opt = .Some(s)
+                } else if tk == "to" {
+                    let .Some(s) = tv.as_str() else { return .Err(npc_fault("transitions[${i}].to expects string")) }
+                    to_opt = .Some(s)
+                } else if tk == "when" {
+                    let .List { items: conds } = tv else { return .Err(npc_fault("transitions[${i}].when expects array")) }
+                    if conds.len() > NPC_MAX_CONDITIONS {
+                        return .Err(npc_fault("transitions[${i}]: at most ${NPC_MAX_CONDITIONS} conditions per transition"))
+                    }
+                    when_count = conds.len()
+                    for ci in 0u64..conds.len() { npc_validate_condition(conds[ci], mut referenced_facts)? }
+                } else if tk == "onTimeout" {
+                    let .Some(b) = tv.as_bool() else { return .Err(npc_fault("transitions[${i}].onTimeout expects boolean")) }
+                    on_timeout = b
+                } else if tk == "interrupt" {
+                    if !(tv is .Bool { .. }) { return .Err(npc_fault("transitions[${i}].interrupt expects boolean")) }
+                } else if tk == "priority" {
+                    let n = npc_as_exact_i64(tv, "transitions[${i}].priority")?
+                    if n < -1000000i64 || n > 1000000i64 {
+                        return .Err(npc_fault("transitions[${i}]: priority outside ±1,000,000"))
+                    }
+                } else if tk == "reason" {
+                    if !tv.is_null() {
+                        let .Some(r) = tv.as_str() else { return .Err(npc_fault("transitions[${i}].reason expects string")) }
+                        let rb: [u8] = r
+                        if r.trim().is_empty() || rb.len() > 2048u64 {
+                            return .Err(npc_fault("transitions[${i}]: reason must be 1–2048 non-blank bytes"))
+                        }
+                    }
+                } else {
+                    return .Err(npc_fault("transitions[${i}]: unknown transition field '${tk}'"))
+                }
+            }
+            let .Some(from_m) = from_opt else { return .Err(npc_fault("transitions[${i}]: transition missing from")) }
+            let .Some(to_m) = to_opt else { return .Err(npc_fault("transitions[${i}]: transition missing to")) }
+            if from_m != "*" && !mode_set.contains(from_m) {
+                return .Err(npc_fault("transitions[${i}]: unknown source mode ${from_m}"))
+            }
+            if !mode_set.contains(to_m) {
+                return .Err(npc_fault("transitions[${i}]: unknown destination mode ${to_m}"))
+            }
+            if from_m == to_m {
+                return .Err(npc_fault("transitions[${i}]: transition cannot target itself"))
+            }
+            if when_count == 0u64 && !on_timeout {
+                return .Err(npc_fault("transitions[${i}]: supply at least one condition in when or set onTimeout:true"))
+            }
+            if on_timeout && from_m != "*" && !(mode_has_timeout.get_view(from_m) ?? false) {
+                return .Err(npc_fault("transitions[${i}]: onTimeout requires modes.${from_m}.timeout"))
+            }
+            trans_from.push(from_m)
+            trans_to.push(to_m)
+        }
+    }
+
+    // Build canonical `describe()` JSON matching `plugins/npc/src/author.rs::describe`.
+    let mode_rows = Vec.with_capacity<std.json.Value>(mode_map.len())
+    for i in 0u64..mode_map.len() {
+        let .Some(mk_v) = mode_map.key_at(i) else { continue }
+        let .Some(mv) = mode_map.val_at_view(i) else { continue }
+        let mk = mk_v.to_owned()
+        let leaving = Vec.new<str>()
+        for ti in 0u64..trans_from.len() {
+            if trans_from[ti] == mk || (trans_from[ti] == "*" && trans_to[ti] != mk) {
+                leaving.push(trans_to[ti].clone())
+            }
+        }
+        let row = empty_object()
+        set_member(mut row, "mode", text_value(mk))
+        set_member(mut row, "entry", std.json.Value.Bool { value: mk == entry })
+        set_member(mut row, "minTicks", match mv.get_view("minTicks") { .Some(v) => v.to_owned(), .None => std.json.Value.Null })
+        set_member(mut row, "timeout", match mv.get_view("timeout") { .Some(v) => v.to_owned(), .None => std.json.Value.Null })
+        set_member(mut row, "cooldown", match mv.get_view("cooldown") { .Some(v) => v.to_owned(), .None => std.json.Value.Null })
+        set_member(mut row, "priority", match mv.get_view("priority") { .Some(v) => v.to_owned(), .None => std.json.Value.from_u64(0u64) })
+        set_member(mut row, "interrupt", std.json.Value.Bool { value: j_opt_bool(mv, "interrupt", false) })
+        set_member(mut row, "interruptible", std.json.Value.Bool { value: j_opt_bool(mv, "interruptible", true) })
+        let score_terms = match mv.get_view("score") { .Some(.List { items }) => items.len(), _ => 0u64 }
+        set_member(mut row, "scoreTerms", std.json.Value.from_u64(score_terms))
+        set_member(mut row, "baseScore", match mv.get_view("baseScore") { .Some(v) => v.to_owned(), .None => std.json.Value.from_f64(0.0) })
+        set_member(mut row, "stayBonus", match mv.get_view("stayBonus") { .Some(v) => v.to_owned(), .None => std.json.Value.from_f64(0.0) })
+        set_member(mut row, "to", texts_value(leaving.view_of()))
+        mode_rows.push(move row)
+    }
+
+    let facts_list = referenced_facts.keys_cloned()
+    let missing_facts = Vec.new<str>()
+    for i in 0u64..facts_list.len() {
+        if !declared_facts.contains(facts_list[i]) {
+            missing_facts.push(facts_list[i].clone())
+        }
+    }
+    let summary = empty_object()
+    set_member(mut summary, "id", text_value(name))
+    set_member(mut summary, "entry", text_value(entry))
+    set_member(mut summary, "modes", list_value(move mode_rows))
+    set_member(mut summary, "transitions", std.json.Value.from_u64(trans_from.len()))
+    set_member(mut summary, "facts", texts_value(facts_list.view_of()))
+    set_member(mut summary, "missingFacts", texts_value(missing_facts.view_of()))
+    set_member(mut summary, "compatible", std.json.Value.Bool { value: missing_facts.is_empty() })
+    set_member(mut summary, "boundAgents", list_value(Vec.new<std.json.Value>()))
+    set_member(mut summary, "digest", text_value(json_digest(policy)))
+    .Ok(move summary)
+}
+
+/// Applies `npc.policy.set` or `npc.policy.remove` to `game.play.npc.policies` inside `scene.patch`
+/// (`origin/main:plugins/npc/src/author.rs::edit`).
+priv fn Edit.change_npc_policy(mut e: Edit, op: std.json.Value, what: str) -> Result<std.json.Value, EngineFault> {
+    if op is .Object { keys, .. } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let allowed = if what == "npc.policy.set" {
+                k == "op" || k == "id" || k == "value"
+            } else {
+                k == "op" || k == "id"
+            }
+            if !allowed {
+                return .Err(npc_fault("${what} does not take ${k}"))
+            }
+        }
+    }
+    let name = check_id(j_req_str(op, "id")?)?
+    match e.game.get_view("play") {
+        .Some(p) if p.is_object() => {}
+        _ => return .Err(npc_fault("set game.play before editing NPC policies"))
+    }
+    let play = take_object(mut e.game, "play") ?? empty_object()
+
+    if what == "npc.policy.set" {
+        let .Some(val_view) = op.get_view("value") else {
+            return .Err(npc_fault("an NPC policy is an object with entry, modes and optional transitions"))
+        }
+        let val = val_view.to_owned()
+        let declared = pe_codec.SortedMap.new<bool>()
+        if play.get_view("npc") is .Some(npc_v) && npc_v.get_view("facts") is .Some(.Object { keys: fkeys, .. }) {
+            for i in 0u64..fkeys.len() { let _ = declared.insert(fkeys[i].clone(), true) }
+        }
+        let summary = validate_and_describe_npc_policy(name, val, declared)?
+        let .Some(npc) = take_object(mut play, "npc") else {
+            return .Err(EngineFault.new("bad_json", "play.npc needs an object"))
+        }
+        let .Some(policies) = take_object(mut npc, "policies") else {
+            return .Err(EngineFault.new("bad_json", "play.npc.policies needs an object"))
+        }
+        let prev_digest = match take_member(mut policies, name) {
+            .Some(prev) if !prev.is_null() => text_value(json_digest(prev))
+            _ => std.json.Value.Null
+        }
+        set_member(mut policies, name, move val)
+        let count = policies.len()
+        set_member(mut npc, "policies", move policies)
+        set_member(mut play, "npc", move npc)
+        set_member(mut e.game, "play", move play)
+
+        let out = answer_with(what, "id", name)
+        set_member(mut out, "policies", std.json.Value.from_u64(count))
+        set_member(mut out, "policy", move summary)
+        set_member(mut out, "previous", move prev_digest)
+        return .Ok(move out)
+    }
+
+    // `npc.policy.remove`
+    match play.get_view("npc") {
+        .Some(nv) if nv.is_object() && match nv.get_view("policies") { .Some(pv) => pv.is_object(), .None => false } => {}
+        _ => return .Err(npc_fault("play.npc has no policies to remove"))
+    }
+    let .Some(npc) = take_object(mut play, "npc") else {
+        return .Err(npc_fault("play.npc has no policies to remove"))
+    }
+    let .Some(policies) = take_object(mut npc, "policies") else {
+        return .Err(npc_fault("play.npc has no policies to remove"))
+    }
+    let .Some(prev) = take_member(mut policies, name) else {
+        return .Err(EngineFault.new("not_found", "missing NPC policy ${name}"))
+    }
+    let _ = drop_member(mut policies, name)
+    let prev_digest = json_digest(prev)
+    let count = policies.len()
+    set_member(mut npc, "policies", move policies)
+    set_member(mut play, "npc", move npc)
+    set_member(mut e.game, "play", move play)
+
+    let out = answer_with(what, "id", name)
+    set_member(mut out, "policies", std.json.Value.from_u64(count))
+    set_member(mut out, "previous", text_value(prev_digest))
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Water, Navigation & Plugin Config Patch Operations (1:1 `origin/main` `in_patch`)
+// ---------------------------------------------------------------------------
+
+priv const WATER_CONFIGURE_EXAMPLE: str = r##"{"op":"water.configure","value":{"bodies":[{"id":"bay","kind":"lake","center":[0,0],"radius":[8,6],"height":0}]}}"##
+priv const WATER_CLEAR_EXAMPLE: str = r##"{"op":"water.clear"}"##
+priv const NAV_CONFIGURE_EXAMPLE: str = r##"{"op":"navigation.configure","value":{"bounds":[-8,-6,8,6],"cell":0.5}}"##
+priv const NAV_CLEAR_EXAMPLE: str = r##"{"op":"navigation.clear"}"##
+
+priv const WATER_MAX_COUNT: u64 = 16384u64
+priv const WATER_MAX_SPRAY_CAPACITY: u64 = 16777216u64
+priv const WATER_TAU: f64 = 6.28318530717958647692
+
+/// Maps Tier-1 `origin/main` `<plugin>.configure` / `<plugin>.clear` `scene.patch` ops to their
+/// `game.pluginConfigs` key and whether the op clears the config.
+fn plugin_config_op_target(what: str) -> Option<(str, bool)> {
+    if what == "atmosphere.configure" { return .Some(("atmosphere", false)) }
+    if what == "atmosphere.clear" { return .Some(("atmosphere", true)) }
+    if what == "audio.configure" { return .Some(("audio", false)) }
+    if what == "audio.clear" { return .Some(("audio", true)) }
+    if what == "animation.configure" { return .Some(("character-animation", false)) }
+    if what == "animation.clear" { return .Some(("character-animation", true)) }
+    if what == "cloth.configure" { return .Some(("cloth", false)) }
+    if what == "cloth.clear" { return .Some(("cloth", true)) }
+    if what == "crowds.configure" { return .Some(("crowds", false)) }
+    if what == "crowds.clear" { return .Some(("crowds", true)) }
+    if what == "destruction.configure" { return .Some(("destruction", false)) }
+    if what == "destruction.clear" { return .Some(("destruction", true)) }
+    if what == "fluids.configure" { return .Some(("fluids", false)) }
+    if what == "fluids.clear" { return .Some(("fluids", true)) }
+    if what == "vegetation.configure" { return .Some(("vegetation", false)) }
+    if what == "vegetation.clear" { return .Some(("vegetation", true)) }
+    if what == "vehicles.configure" { return .Some(("vehicles", false)) }
+    if what == "vehicles.clear" { return .Some(("vehicles", true)) }
+    if what == "vfx.configure" { return .Some(("vfx", false)) }
+    if what == "vfx.clear" { return .Some(("vfx", true)) }
+    .None
+}
+
+priv fn patch_req_f64(v: std.json.Value, what: str) -> Result<f64, EngineFault> {
+    let .Some(n) = v.as_f64() else { return .Err(EngineFault.new("invalid_request", "${what} expects a number")) }
+    if !std.f64.is_finite(n) { return .Err(EngineFault.new("invalid_request", "${what} expects a finite number")) }
+    .Ok(n)
+}
+
+priv fn patch_req_u64(v: std.json.Value, what: str) -> Result<u64, EngineFault> {
+    if v.as_u64() is .Some(u) { return .Ok(u) }
+    if v.as_i64() is .Some(n) && n >= 0i64 { return .Ok(n.to_u64()) }
+    .Err(EngineFault.new("invalid_request", "${what} expects a non-negative integer"))
+}
+
+priv fn patch_req_f64_2(v: std.json.Value, what: str) -> Result<[f64; 2], EngineFault> {
+    let .List { items } = v else { return .Err(EngineFault.new("invalid_request", "${what} expects [x,y]")) }
+    if items.len() != 2u64 { return .Err(EngineFault.new("invalid_request", "${what} expects 2 numbers")) }
+    .Ok([patch_req_f64(items[0u64], what)?, patch_req_f64(items[1u64], what)?])
+}
+
+priv fn patch_req_f64_3(v: std.json.Value, what: str) -> Result<[f64; 3], EngineFault> {
+    let .List { items } = v else { return .Err(EngineFault.new("invalid_request", "${what} expects [x,y,z]")) }
+    if items.len() != 3u64 { return .Err(EngineFault.new("invalid_request", "${what} expects 3 numbers")) }
+    .Ok([patch_req_f64(items[0u64], what)?, patch_req_f64(items[1u64], what)?, patch_req_f64(items[2u64], what)?])
+}
+
+priv fn patch_req_f64_4(v: std.json.Value, what: str) -> Result<[f64; 4], EngineFault> {
+    let .List { items } = v else { return .Err(EngineFault.new("invalid_request", "${what} expects 4 numbers")) }
+    if items.len() != 4u64 { return .Err(EngineFault.new("invalid_request", "${what} expects 4 numbers")) }
+    .Ok([
+        patch_req_f64(items[0u64], what)?,
+        patch_req_f64(items[1u64], what)?,
+        patch_req_f64(items[2u64], what)?,
+        patch_req_f64(items[3u64], what)?,
+    ])
+}
+
+priv fn water_valid_alt(v: f64) -> bool { std.f64.is_finite(v) && std.f64.abs(v) <= 100000.0 }
+priv fn water_valid_xy(p: [f64; 2]) -> bool { water_valid_alt(p[0u64]) && water_valid_alt(p[1u64]) }
+priv fn water_valid_size(v: f64) -> bool { std.f64.is_finite(v) && v >= 0.01 && v <= 100000.0 }
+
+/// Checks an optional `"level"` string field against `game.play.levels.scenes` (`origin/main` parity).
+priv fn Edit.check_optional_level(e: Edit, op: std.json.Value) -> Result<std.json.Value, EngineFault> {
+    let lvl_opt: Option<str> = match op.get_view("level") {
+        .None | .Some(.Null) => .None
+        .Some(.Str { value }) => .Some(value.clone())
+        .Some(_) => return .Err(EngineFault.new("invalid_request", "level expects a string"))
+    }
+    let .Some(level_id) = lvl_opt else { return .Ok(std.json.Value.Null) }
+    let ok = match e.game.get_view("play") {
+        .Some(play) => match play.get_view("levels") {
+            .Some(levels) => match levels.get_view("scenes") {
+                .Some(scenes) if scenes.is_object() => {
+                    if scenes.get_view(level_id) is .None {
+                        return .Err(EngineFault.new("not_found", "unknown level ${level_id}"))
+                    }
+                    true
+                }
+                _ => false
+            }
+            .None => false
+        }
+        .None => false
+    }
+    if !ok { return .Err(EngineFault.new("invalid_request", "set level.configure first")) }
+    .Ok(text_value(level_id))
+}
+
+priv fn validate_water_spectral(v: std.json.Value) -> Result<(), EngineFault> {
+    let .Object { keys, values } = v else {
+        return .Err(EngineFault.new("invalid_request", "ocean.spectral expects an object"))
+    }
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "level" {
+            let n = patch_req_f64(val, "ocean.spectral.level")?
+            if n < -9000.0 || n > 9000.0 {
+                return .Err(EngineFault.new("invalid_request", "ocean.spectral.level must be within [-9000, 9000] m"))
+            }
+        } else if k == "wind" {
+            let w = patch_req_f64_2(val, "ocean.spectral.wind")?
+            if w[0u64] < -50.0 || w[0u64] > 50.0 || w[1u64] < -50.0 || w[1u64] > 50.0 {
+                return .Err(EngineFault.new("invalid_request", "ocean.spectral.wind components must be within [-50, 50] m/s"))
+            }
+        } else if k == "fetch" {
+            let n = patch_req_f64(val, "ocean.spectral.fetch")?
+            if n < 1.0 || n > 10000000.0 {
+                return .Err(EngineFault.new("invalid_request", "ocean.spectral.fetch must be within [1, 10000000] m"))
+            }
+        } else if k == "current" {
+            let c = patch_req_f64_2(val, "ocean.spectral.current")?
+            if c[0u64] < -80.0 || c[0u64] > 80.0 || c[1u64] < -80.0 || c[1u64] > 80.0 {
+                return .Err(EngineFault.new("invalid_request", "ocean.spectral.current components must be within [-80, 80] m/s"))
+            }
+        } else if k == "swellA" || k == "swellB" {
+            let sw = patch_req_f64_4(val, "ocean.spectral.${k}")?
+            for j in 0u64..4u64 {
+                if sw[j] < -192.0 || sw[j] > 192.0 {
+                    return .Err(EngineFault.new("invalid_request", "ocean.spectral.${k} components must be finite within [-192, 192]"))
+                }
+            }
+        } else if k == "seed" {
+            let n = patch_req_u64(val, "ocean.spectral.seed")?
+            if n > 16777215u64 {
+                return .Err(EngineFault.new("invalid_request", "ocean.spectral.seed must be within [0, 16777215]"))
+            }
+        } else if k == "sources" {
+            let n = patch_req_u64(val, "ocean.spectral.sources")?
+            if n > 511u64 {
+                return .Err(EngineFault.new("invalid_request", "ocean.spectral.sources must be within [0, 511]"))
+            }
+        } else if k == "weather" {
+            let n = patch_req_f64(val, "ocean.spectral.weather")?
+            if n < 0.0 || n > 1.0 {
+                return .Err(EngineFault.new("invalid_request", "ocean.spectral.weather must be within [0, 1]"))
+            }
+        } else if k == "foamLife" {
+            let n = patch_req_f64(val, "ocean.spectral.foamLife")?
+            if n < 0.05 || n > 10.0 {
+                return .Err(EngineFault.new("invalid_request", "ocean.spectral.foamLife must be within [0.05, 10]"))
+            }
+        } else if k == "density" {
+            let n = patch_req_f64(val, "ocean.spectral.density")?
+            if n < 1.0 || n > 2000.0 {
+                return .Err(EngineFault.new("invalid_request", "ocean.spectral.density must be within [1, 2000] kg/m^3"))
+            }
+        } else if k == "sprayCapacity" {
+            let n = patch_req_u64(val, "ocean.spectral.sprayCapacity")?
+            if n < 64u64 || n > WATER_MAX_SPRAY_CAPACITY {
+                return .Err(EngineFault.new("invalid_request", "ocean.spectral.sprayCapacity must be within [64, ${WATER_MAX_SPRAY_CAPACITY}]"))
+            }
+        } else {
+            return .Err(EngineFault.new("invalid_request", "unknown ocean.spectral field '${k}'"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn validate_water_wave(id: str, v: std.json.Value) -> Result<f64, EngineFault> {
+    let .Object { keys, values } = v else {
+        return .Err(EngineFault.new("invalid_request", "water ${id}: wave expects an object"))
+    }
+    let has_amp = false
+    let amp = 0.0
+    let has_wl = false
+    let wl = 0.0
+    let has_dir = false
+    let dir: [f64; 2] = [0.0, 0.0]
+    let speed_ok = true
+    let phase = 0.0
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "amplitude" {
+            amp = patch_req_f64(val, "water ${id}: wave.amplitude")?
+            has_amp = true
+        } else if k == "wavelength" {
+            wl = patch_req_f64(val, "water ${id}: wave.wavelength")?
+            has_wl = true
+        } else if k == "direction" {
+            dir = patch_req_f64_2(val, "water ${id}: wave.direction")?
+            has_dir = true
+        } else if k == "speed" {
+            if !val.is_null() {
+                let s = patch_req_f64(val, "water ${id}: wave.speed")?
+                if std.f64.abs(s) > 100.0 { speed_ok = false }
+            }
+        } else if k == "phase" {
+            phase = patch_req_f64(val, "water ${id}: wave.phase")?
+        } else {
+            return .Err(EngineFault.new("invalid_request", "water ${id}: unknown wave field '${k}'"))
+        }
+    }
+    let dlen = std.f64.sqrt(dir[0u64] * dir[0u64] + dir[1u64] * dir[1u64])
+    if !has_amp || !has_wl || !has_dir
+        || amp < 0.0 || amp > 10.0
+        || wl < 0.1 || wl > 10000.0
+        || !water_valid_xy(dir) || dlen < 0.0001
+        || !speed_ok || std.f64.abs(phase) > 1000.0
+    {
+        return .Err(EngineFault.new("invalid_request", "water ${id}: invalid wave amplitude, direction, wavelength, phase or speed"))
+    }
+    .Ok(amp * WATER_TAU / wl)
+}
+
+priv fn Edit.validate_water_config(e: Edit, cfg: std.json.Value) -> Result<(bool, u64, u64, u64), EngineFault> {
+    let .Object { keys, values } = cfg else {
+        return .Err(EngineFault.new("invalid_request", "water.configure requires value: object"))
+    }
+    let has_spectral = false
+    let body_count = 0u64
+    let dry_count = 0u64
+    let ripple_count = 0u64
+    let bodies_opt: Option<std.json.Value> = .None
+    let dry_opt: Option<std.json.Value> = .None
+    let ripples_opt: Option<std.json.Value> = .None
+
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "spectral" {
+            if !val.is_null() {
+                validate_water_spectral(val)?
+                has_spectral = true
+            }
+        } else if k == "bodies" {
+            if !val.is_null() {
+                if !(val is .List { .. }) { return .Err(EngineFault.new("invalid_request", "ocean.bodies expects an array")) }
+                bodies_opt = .Some(val.clone())
+            }
+        } else if k == "dry" {
+            if !val.is_null() {
+                if !(val is .List { .. }) { return .Err(EngineFault.new("invalid_request", "ocean.dry expects an array")) }
+                dry_opt = .Some(val.clone())
+            }
+        } else if k == "ripples" {
+            if !val.is_null() {
+                if !(val is .List { .. }) { return .Err(EngineFault.new("invalid_request", "ocean.ripples expects an array")) }
+                ripples_opt = .Some(val.clone())
+            }
+        } else {
+            return .Err(EngineFault.new("invalid_request", "invalid ocean/hydrology config: unknown field '${k}'"))
+        }
+    }
+
+    if bodies_opt is .Some(.List { items: bodies }) {
+        body_count = bodies.len()
+        if body_count > WATER_MAX_COUNT {
+            return .Err(EngineFault.new("invalid_request", "hydrology supports at most ${WATER_MAX_COUNT} water bodies"))
+        }
+        let seen = std.Set.new<str>()
+        let tiles = 0u64
+        let waves_total = 0u64
+        for bi in 0u64..bodies.len() {
+            let .Object { keys: bk, values: bv } = bodies[bi] else {
+                return .Err(EngineFault.new("invalid_request", "ocean.bodies[${bi}] expects an object"))
+            }
+            let id = check_id(j_req_str(bodies[bi], "id")?)?
+            if !seen.insert(id.clone()) {
+                return .Err(EngineFault.new("invalid_request", "water ${id}: duplicate water body ID"))
+            }
+            let kind = j_req_str(bodies[bi], "kind")?
+            if kind != "ocean" && kind != "lake" && kind != "river" && kind != "waterfall" {
+                return .Err(EngineFault.new("invalid_request", "water ${id}: kind must be ocean, lake, river or waterfall"))
+            }
+            let flow: [f64; 2] = [0.0, 0.0]
+            let density = 1.0
+            let drag = 2.5
+            let shore_foam = 1.0
+            let wave_count = 0u64
+            let steepness = 0.0
+            let has_height = false
+            let height_v = 0.0
+            let has_center = false
+            let center: [f64; 2] = [0.0, 0.0]
+            let has_radius = false
+            let radius: [f64; 2] = [0.0, 0.0]
+            let yaw = 0.0
+            let points_opt: Option<std.json.Value> = .None
+            let has_width = false
+            let width = 0.0
+            let speed = if kind == "waterfall" { 4.0 } else { 1.0 }
+            let edge_opt: Option<std.json.Value> = .None
+            let has_top = false
+            let top_v = 0.0
+            let has_bottom = false
+            let bottom_v = 0.0
+            let thickness = 0.25
+
+            for j in 0u64..bk.len() {
+                let k = bk[j]
+                let val = bv[j]
+                if k == "id" || k == "kind" {
+                    // already checked
+                } else if k == "flow" {
+                    flow = patch_req_f64_2(val, "water ${id}.flow")?
+                } else if k == "density" {
+                    density = patch_req_f64(val, "water ${id}.density")?
+                } else if k == "drag" {
+                    drag = patch_req_f64(val, "water ${id}.drag")?
+                } else if k == "shoreFoam" {
+                    shore_foam = patch_req_f64(val, "water ${id}.shoreFoam")?
+                } else if k == "waves" {
+                    let .List { items: ws } = val else {
+                        return .Err(EngineFault.new("invalid_request", "water ${id}.waves expects an array"))
+                    }
+                    wave_count = ws.len()
+                    for wi in 0u64..ws.len() {
+                        steepness += validate_water_wave(id, ws[wi])?
+                    }
+                } else if k == "height" && (kind == "ocean" || kind == "lake") {
+                    if !val.is_null() {
+                        height_v = patch_req_f64(val, "water ${id}.height")?
+                        has_height = true
+                    }
+                } else if k == "center" && kind == "lake" {
+                    center = patch_req_f64_2(val, "water ${id}.center")?
+                    has_center = true
+                } else if k == "radius" && kind == "lake" {
+                    radius = patch_req_f64_2(val, "water ${id}.radius")?
+                    has_radius = true
+                } else if k == "yaw" && kind == "lake" {
+                    yaw = patch_req_f64(val, "water ${id}.yaw")?
+                } else if k == "points" && kind == "river" {
+                    if !(val is .List { .. }) { return .Err(EngineFault.new("invalid_request", "water ${id}.points expects an array")) }
+                    points_opt = .Some(val.clone())
+                } else if k == "width" && kind == "river" {
+                    width = patch_req_f64(val, "water ${id}.width")?
+                    has_width = true
+                } else if k == "speed" && (kind == "river" || kind == "waterfall") {
+                    speed = patch_req_f64(val, "water ${id}.speed")?
+                } else if k == "edge" && kind == "waterfall" {
+                    if !(val is .List { .. }) { return .Err(EngineFault.new("invalid_request", "water ${id}.edge expects [[x,z],[x,z]]")) }
+                    edge_opt = .Some(val.clone())
+                } else if k == "top" && kind == "waterfall" {
+                    top_v = patch_req_f64(val, "water ${id}.top")?
+                    has_top = true
+                } else if k == "bottom" && kind == "waterfall" {
+                    bottom_v = patch_req_f64(val, "water ${id}.bottom")?
+                    has_bottom = true
+                } else if k == "thickness" && kind == "waterfall" {
+                    thickness = patch_req_f64(val, "water ${id}.thickness")?
+                } else {
+                    return .Err(EngineFault.new("invalid_request", "water ${id}: unknown field '${k}' for kind '${kind}'"))
+                }
+            }
+
+            if std.f64.abs(flow[0u64]) > 100.0 || std.f64.abs(flow[1u64]) > 100.0
+                || density < 0.01 || density > 10.0
+                || drag < 0.0 || drag > 100.0
+                || shore_foam < 0.0 || shore_foam > 1.0
+            {
+                return .Err(EngineFault.new("invalid_request", "water ${id}: expected unique ID, flow within ±100 m/s, density 0.01–10, drag 0–100 and shoreFoam 0–1"))
+            }
+
+            let shape_ok = if kind == "ocean" {
+                !has_height || water_valid_alt(height_v)
+            } else if kind == "lake" {
+                has_center && has_radius
+                    && (!has_height || water_valid_alt(height_v))
+                    && water_valid_xy(center)
+                    && water_valid_size(radius[0u64]) && water_valid_size(radius[1u64])
+                    && std.f64.abs(yaw) <= 100.0
+            } else if kind == "river" {
+                let .Some(.List { items: pts }) = points_opt else {
+                    return .Err(EngineFault.new("invalid_request", "water ${id}: expected at least 2 river points"))
+                }
+                if pts.len() < 2u64 || pts.len() - 1u64 > WATER_MAX_COUNT {
+                    return .Err(EngineFault.new("invalid_request", "water ${id}: expected at least 2 river points"))
+                }
+                tiles += pts.len() - 2u64
+                let ok = has_width && water_valid_size(width) && std.f64.abs(speed) <= 100.0
+                let prev_p: [f64; 3] = [0.0, 0.0, 0.0]
+                for pi in 0u64..pts.len() {
+                    let pt = patch_req_f64_3(pts[pi], "water ${id}.points[${pi}]")?
+                    if !water_valid_alt(pt[0u64]) || !water_valid_alt(pt[1u64]) || !water_valid_alt(pt[2u64]) { ok = false }
+                    if pi > 0u64 {
+                        let dx = pt[0u64] - prev_p[0u64]
+                        let dy = pt[1u64] - prev_p[1u64]
+                        let dz = pt[2u64] - prev_p[2u64]
+                        let hlen = std.f64.sqrt(dx * dx + dz * dz)
+                        if hlen < 0.01 || std.f64.abs(dy) > hlen * 4.0 { ok = false }
+                    }
+                    prev_p = pt
+                }
+                ok
+            } else {
+                let .Some(.List { items: edge }) = edge_opt else {
+                    return .Err(EngineFault.new("invalid_request", "water ${id}: waterfall requires edge"))
+                }
+                if edge.len() != 2u64 {
+                    return .Err(EngineFault.new("invalid_request", "water ${id}: waterfall edge expects 2 points"))
+                }
+                let e0 = patch_req_f64_2(edge[0u64], "water ${id}.edge[0]")?
+                let e1 = patch_req_f64_2(edge[1u64], "water ${id}.edge[1]")?
+                let ex = e1[0u64] - e0[0u64]
+                let ez = e1[1u64] - e0[1u64]
+                let elen = std.f64.sqrt(ex * ex + ez * ez)
+                has_top && has_bottom
+                    && water_valid_xy(e0) && water_valid_xy(e1) && elen >= 0.01
+                    && water_valid_alt(top_v) && water_valid_alt(bottom_v) && (top_v - bottom_v) >= 0.01
+                    && thickness >= 0.01 && thickness <= 10.0
+                    && speed >= 0.0 && speed <= 100.0
+                    && wave_count == 0u64
+            }
+            if !shape_ok {
+                return .Err(EngineFault.new("invalid_request", "water ${id}: invalid finite geometry or flow. Use distinct horizontal points and waterfall top above bottom"))
+            }
+            tiles += 1u64
+            waves_total += wave_count
+            if tiles > WATER_MAX_COUNT || waves_total > WATER_MAX_COUNT || wave_count > WATER_MAX_COUNT {
+                return .Err(EngineFault.new("invalid_request", "hydrology exceeds overflow guard (patches=${tiles}, waves=${waves_total})"))
+            }
+            if steepness > 1.0 {
+                return .Err(EngineFault.new("invalid_request", "water ${id}: combined wave steepness exceeds one"))
+            }
+        }
+    }
+
+    if !has_spectral && body_count == 0u64 {
+        return .Err(EngineFault.new("invalid_request", "hydrology requires at least 1 water body or spectral ocean"))
+    }
+
+    if dry_opt is .Some(.List { items: drys }) {
+        dry_count = drys.len()
+        if dry_count > WATER_MAX_COUNT {
+            return .Err(EngineFault.new("invalid_request", "hydrology supports at most ${WATER_MAX_COUNT} dry boxes"))
+        }
+        for di in 0u64..drys.len() {
+            let .Object { keys: dk, values: dv } = drys[di] else {
+                return .Err(EngineFault.new("invalid_request", "hydrology.dry[${di}] expects an object"))
+            }
+            let has_center = false
+            let center: [f64; 3] = [0.0, 0.0, 0.0]
+            let has_size = false
+            let size: [f64; 3] = [0.0, 0.0, 0.0]
+            let yaw = 0.0
+            let follow_opt: Option<str> = .None
+            for j in 0u64..dk.len() {
+                let k = dk[j]
+                let val = dv[j]
+                if k == "center" {
+                    center = patch_req_f64_3(val, "hydrology.dry[${di}].center")?
+                    has_center = true
+                } else if k == "size" {
+                    size = patch_req_f64_3(val, "hydrology.dry[${di}].size")?
+                    has_size = true
+                } else if k == "yaw" {
+                    yaw = patch_req_f64(val, "hydrology.dry[${di}].yaw")?
+                } else if k == "follow" {
+                    if !val.is_null() {
+                        let .Some(fs) = val.as_str() else {
+                            return .Err(EngineFault.new("invalid_request", "hydrology.dry[${di}].follow expects a string"))
+                        }
+                        follow_opt = .Some(check_id(fs)?)
+                    }
+                } else {
+                    return .Err(EngineFault.new("invalid_request", "hydrology.dry[${di}]: unknown field '${k}'"))
+                }
+            }
+            if !has_center || !has_size
+                || !water_valid_alt(center[0u64]) || !water_valid_alt(center[1u64]) || !water_valid_alt(center[2u64])
+                || !water_valid_size(size[0u64]) || !water_valid_size(size[1u64]) || !water_valid_size(size[2u64])
+                || std.f64.abs(yaw) > 100.0
+            {
+                return .Err(EngineFault.new("invalid_request", "hydrology.dry[${di}]: expected finite center, positive size, yaw and an optional body ID"))
+            }
+            if follow_opt is .Some(fid) {
+                let has_body = match e.places.lookup(fid) {
+                    .Some(idx) => match e.entities[idx].get_view("components") {
+                        .Some(comps) => match comps.get_view("Body") { .Some(b) if !b.is_null() => true, _ => false }
+                        .None => false
+                    }
+                    .None => false
+                }
+                if !has_body {
+                    return .Err(EngineFault.new("invalid_request", "hydrology deck requires Body ${fid}"))
+                }
+            }
+        }
+    }
+
+    if ripples_opt is .Some(.List { items: rips }) {
+        ripple_count = rips.len()
+        if ripple_count > WATER_MAX_COUNT {
+            return .Err(EngineFault.new("invalid_request", "ocean.ripples supports at most ${WATER_MAX_COUNT} scheduled ripples"))
+        }
+        let prev_tick: Option<u64> = .None
+        for ri in 0u64..rips.len() {
+            let .Object { keys: rk, values: rv } = rips[ri] else {
+                return .Err(EngineFault.new("invalid_request", "ocean.ripples[${ri}] expects an object"))
+            }
+            let has_tick = false
+            let tick = 0u64
+            let has_pt = false
+            let pt: [f64; 2] = [0.0, 0.0]
+            let has_amp = false
+            let amp = 0.0
+            let has_rad = false
+            let rad = 0.0
+            for j in 0u64..rk.len() {
+                let k = rk[j]
+                let val = rv[j]
+                if k == "tick" {
+                    tick = patch_req_u64(val, "ocean.ripples[${ri}].tick")?
+                    has_tick = true
+                } else if k == "point" {
+                    pt = patch_req_f64_2(val, "ocean.ripples[${ri}].point")?
+                    has_pt = true
+                } else if k == "amplitude" {
+                    amp = patch_req_f64(val, "ocean.ripples[${ri}].amplitude")?
+                    has_amp = true
+                } else if k == "radius" {
+                    rad = patch_req_f64(val, "ocean.ripples[${ri}].radius")?
+                    has_rad = true
+                } else {
+                    return .Err(EngineFault.new("invalid_request", "ocean.ripples[${ri}]: unknown field '${k}'"))
+                }
+            }
+            if !has_tick || tick == 0u64 {
+                return .Err(EngineFault.new("invalid_request", "ocean.ripples[${ri}].tick must be >= 1"))
+            }
+            if prev_tick is .Some(ptk) && tick < ptk {
+                return .Err(EngineFault.new("invalid_request", "ocean.ripples[${ri}] precedes an earlier entry; sort by tick"))
+            }
+            prev_tick = .Some(tick)
+            if !has_pt || !has_amp || !has_rad
+                || !water_valid_xy(pt) || amp < -3.0 || amp > 3.0 || rad < 0.1 || rad > 16.0
+            {
+                return .Err(EngineFault.new("invalid_request", "ocean.ripples[${ri}]: expected point within ±100000 m, amplitude [-3, 3], radius [0.1, 16]"))
+            }
+        }
+    }
+
+    .Ok((has_spectral, body_count, dry_count, ripple_count))
+}
+
+/// Applies `water.configure` or `water.clear` to `game.pluginConfigs.ocean` inside `scene.patch`
+/// (`origin/main:plugins/ocean/src/author.rs::apply_water_edit`).
+priv fn Edit.change_water(mut e: Edit, op: std.json.Value, what: str) -> Result<std.json.Value, EngineFault> {
+    if op is .Object { keys, .. } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let allowed = if what == "water.configure" {
+                k == "op" || k == "value" || k == "level"
+            } else {
+                k == "op" || k == "level" || k == "keepSpectral"
+            }
+            if !allowed {
+                return .Err(EngineFault.new("invalid_request", "${what} does not take ${k}"))
+            }
+        }
+    }
+    let level_val = e.check_optional_level(op)?
+
+    if what == "water.configure" {
+        let cfg = object_of(op, "value")?
+        let (has_spectral, bodies, dry, ripples) = e.validate_water_config(cfg)?
+        let .Some(pcfgs) = take_object(mut e.game, "pluginConfigs") else {
+            return .Err(EngineFault.new("bad_json", "game.pluginConfigs needs an object"))
+        }
+        set_member(mut pcfgs, "ocean", move cfg)
+        set_member(mut e.game, "pluginConfigs", move pcfgs)
+        let out = op_answer(what)
+        set_member(mut out, "level", move level_val)
+        set_member(mut out, "spectral", std.json.Value.Bool { value: has_spectral })
+        set_member(mut out, "bodies", std.json.Value.from_u64(bodies))
+        set_member(mut out, "dry", std.json.Value.from_u64(dry))
+        set_member(mut out, "ripples", std.json.Value.from_u64(ripples))
+        return .Ok(move out)
+    }
+
+    // `water.clear`
+    let keep_spectral = match op.get_view("keepSpectral") {
+        .None | .Some(.Null) => false
+        .Some(.Bool { value }) => value
+        .Some(_) => return .Err(EngineFault.new("invalid_request", "keepSpectral expects a boolean"))
+    }
+    let .Some(pcfgs) = take_object(mut e.game, "pluginConfigs") else {
+        return .Err(EngineFault.new("bad_json", "game.pluginConfigs needs an object"))
+    }
+    let existing = match take_member(mut pcfgs, "ocean") {
+        .Some(.Bool { value: false }) | .None => {
+            return .Err(EngineFault.new("not_found", "no configured water to clear"))
+        }
+        .Some(v) => move v
+    }
+    if keep_spectral && existing.is_object() && match existing.get_view("spectral") { .Some(s) if !s.is_null() => true, _ => false } {
+        let had_bodies = match existing.get_view("bodies") { .Some(.List { items }) => items.len() > 0u64, _ => false }
+        let had_dry = match existing.get_view("dry") { .Some(.List { items }) => items.len() > 0u64, _ => false }
+        if !had_bodies && !had_dry {
+            return .Err(EngineFault.new("invalid_request", "no bounded water bodies to clear"))
+        }
+        let _ = drop_member(mut existing, "bodies")
+        let _ = drop_member(mut existing, "dry")
+        set_member(mut pcfgs, "ocean", move existing)
+        set_member(mut e.game, "pluginConfigs", move pcfgs)
+        let out = op_answer(what)
+        set_member(mut out, "level", move level_val)
+        set_member(mut out, "spectral", std.json.Value.Bool { value: true })
+        set_member(mut out, "bodies", std.json.Value.from_u64(0u64))
+        set_member(mut out, "dry", std.json.Value.from_u64(0u64))
+        return .Ok(move out)
+    }
+    let _ = drop_member(mut pcfgs, "ocean")
+    if pcfgs.len() == 0u64 {
+        let _ = drop_member(mut e.game, "pluginConfigs")
+    } else {
+        set_member(mut e.game, "pluginConfigs", move pcfgs)
+    }
+    let out = op_answer(what)
+    set_member(mut out, "level", move level_val)
+    set_member(mut out, "spectral", std.json.Value.Bool { value: false })
+    set_member(mut out, "bodies", std.json.Value.from_u64(0u64))
+    set_member(mut out, "dry", std.json.Value.from_u64(0u64))
+    .Ok(move out)
+}
+
+priv fn validate_nav_config(cfg: std.json.Value) -> Result<(), EngineFault> {
+    let .Object { keys, values } = cfg else {
+        return .Err(EngineFault.new("invalid_request", "invalid navigation configuration"))
+    }
+    let has_bounds = false
+    let bounds: [f64; 4] = [-8.0, -6.0, 8.0, 6.0]
+    let cell = 0.5
+    let expansions = 768u64
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "bounds" {
+            bounds = patch_req_f64_4(val, "navigation.bounds")?
+            has_bounds = true
+        } else if k == "cell" {
+            cell = patch_req_f64(val, "navigation.cell")?
+        } else if k == "expansionsPerTick" {
+            expansions = patch_req_u64(val, "navigation.expansionsPerTick")?
+        } else if k == "rebakePerTick" {
+            let _ = patch_req_u64(val, "navigation.rebakePerTick")?
+        } else if k == "avoidance" {
+            if !val.is_object() { return .Err(EngineFault.new("invalid_request", "navigation.avoidance expects an object")) }
+        } else if k == "profiles" {
+            let .Object { keys: pk, .. } = val else {
+                return .Err(EngineFault.new("invalid_request", "navigation.profiles expects an object"))
+            }
+            if pk.len() == 0u64 {
+                return .Err(EngineFault.new("invalid_request", "navigation requires at least 1 profile"))
+            }
+        } else if k == "blockers" {
+            if !(val is .List { .. }) { return .Err(EngineFault.new("invalid_request", "navigation.blockers expects an array")) }
+        } else if k == "links" {
+            if !(val is .List { .. }) { return .Err(EngineFault.new("invalid_request", "navigation.links expects an array")) }
+        } else {
+            return .Err(EngineFault.new("invalid_request", "unknown navigation config field '${k}'"))
+        }
+    }
+    if !has_bounds {
+        return .Err(EngineFault.new("invalid_request", "navigation config requires bounds"))
+    }
+    if cell < 0.05 || cell > 64.0 || expansions == 0u64
+        || (bounds[2u64] - bounds[0u64]) < cell || (bounds[3u64] - bounds[1u64]) < cell
+    {
+        return .Err(EngineFault.new("invalid_request", "navigation needs finite [minX,minZ,maxX,maxZ] bounds, cell 0.05-64 m, at least 1 profile, and expansionsPerTick >= 1"))
+    }
+    .Ok(())
+}
+
+/// Applies `navigation.configure` or `navigation.clear` to `game.play.navigation` (or
+/// `game.play.levels.scenes.<level>.navigation` when `level` is supplied), matching
+/// `origin/main:plugins/navigation/src/author.rs::edit`.
+priv fn Edit.change_navigation(mut e: Edit, op: std.json.Value, what: str) -> Result<std.json.Value, EngineFault> {
+    if op is .Object { keys, .. } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let allowed = if what == "navigation.configure" {
+                k == "op" || k == "value" || k == "level"
+            } else {
+                k == "op" || k == "level"
+            }
+            if !allowed {
+                return .Err(EngineFault.new("invalid_request", "${what} does not take ${k}"))
+            }
+        }
+    }
+    let next_nav: Option<std.json.Value> = if what == "navigation.configure" {
+        let cfg = object_of(op, "value")?
+        validate_nav_config(cfg)?
+        .Some(move cfg)
+    } else {
+        .None
+    }
+    match e.game.get_view("play") {
+        .Some(p) if p.is_object() => {}
+        _ => return .Err(EngineFault.new("invalid_request", "navigation meshes require game.play"))
+    }
+    let level_opt: Option<str> = match op.get_view("level") {
+        .None | .Some(.Null) => .None
+        .Some(.Str { value }) => .Some(value.clone())
+        .Some(_) => return .Err(EngineFault.new("invalid_request", "level expects a string"))
+    }
+    let play = take_object(mut e.game, "play") ?? empty_object()
+    let prev_digest: std.json.Value = std.json.Value.Null
+    let cur_digest: std.json.Value = std.json.Value.Null
+    let configured = next_nav is .Some(_)
+    let level_out: std.json.Value = match level_opt {
+        .Some(lid) => {
+            match play.get_view("levels") {
+                .Some(lv) if lv.is_object() => {}
+                _ => return .Err(EngineFault.new("invalid_request", "no levels configured"))
+            }
+            let levels = take_object(mut play, "levels") ?? empty_object()
+            let .Some(scenes) = take_object(mut levels, "scenes") else {
+                return .Err(EngineFault.new("invalid_request", "no levels configured"))
+            }
+            let .Some(scene_entry) = take_member(mut scenes, lid) else {
+                return .Err(EngineFault.new("not_found", "unknown navigation level"))
+            }
+            if !scene_entry.is_object() {
+                return .Err(EngineFault.new("bad_json", "play.levels.scenes.${lid} needs an object"))
+            }
+            if take_member(mut scene_entry, "navigation") is .Some(prev) && !prev.is_null() {
+                prev_digest = text_value(json_digest(prev))
+            }
+            match move next_nav {
+                .Some(nv) => {
+                    cur_digest = text_value(json_digest(nv))
+                    set_member(mut scene_entry, "navigation", move nv)
+                }
+                .None => {
+                    let _ = drop_member(mut scene_entry, "navigation")
+                }
+            }
+            set_member(mut scenes, lid, move scene_entry)
+            set_member(mut levels, "scenes", move scenes)
+            set_member(mut play, "levels", move levels)
+            text_value(lid)
+        }
+        .None => {
+            if take_member(mut play, "navigation") is .Some(prev) && !prev.is_null() {
+                prev_digest = text_value(json_digest(prev))
+            }
+            match move next_nav {
+                .Some(nv) => {
+                    cur_digest = text_value(json_digest(nv))
+                    set_member(mut play, "navigation", move nv)
+                }
+                .None => {
+                    let _ = drop_member(mut play, "navigation")
+                }
+            }
+            std.json.Value.Null
+        }
+    }
+    set_member(mut e.game, "play", move play)
+    let out = op_answer(what)
+    set_member(mut out, "level", move level_out)
+    set_member(mut out, "configured", std.json.Value.Bool { value: configured })
+    set_member(mut out, "previous", move prev_digest)
+    set_member(mut out, "configuration", move cur_digest)
+    .Ok(move out)
+}
+
+/// Applies Tier-1 `<plugin>.configure` / `<plugin>.clear` ops to `game.pluginConfigs.<plugin_id>`
+/// inside `scene.patch` (`origin/main` `in_patch` parity across all compiled plugins).
+priv fn Edit.change_plugin_config(
+    mut e: Edit,
+    op: std.json.Value,
+    what: str,
+    plugin_id: str,
+    is_clear: bool,
+) -> Result<std.json.Value, EngineFault> {
+    if op is .Object { keys, .. } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let allowed = if is_clear {
+                k == "op" || k == "level"
+            } else {
+                k == "op" || k == "value" || k == "level"
+            }
+            if !allowed {
+                return .Err(EngineFault.new("invalid_request", "${what} does not take ${k}"))
+            }
+        }
+    }
+    let level_val = e.check_optional_level(op)?
+    let .Some(pcfgs) = take_object(mut e.game, "pluginConfigs") else {
+        return .Err(EngineFault.new("bad_json", "game.pluginConfigs needs an object"))
+    }
+    if !is_clear {
+        let cfg = object_of(op, "value")?
+        set_member(mut pcfgs, plugin_id, move cfg)
+        set_member(mut e.game, "pluginConfigs", move pcfgs)
+        let out = op_answer(what)
+        set_member(mut out, "level", move level_val)
+        set_member(mut out, "plugin", text_value(plugin_id))
+        set_member(mut out, "configured", std.json.Value.Bool { value: true })
+        return .Ok(move out)
+    }
+    let existed = drop_member(mut pcfgs, plugin_id)
+    if !existed && plugin_id != "cloth" {
+        return .Err(EngineFault.new("not_found", "game.pluginConfigs.${plugin_id} is not configured"))
+    }
+    if pcfgs.len() == 0u64 {
+        let _ = drop_member(mut e.game, "pluginConfigs")
+    } else {
+        set_member(mut e.game, "pluginConfigs", move pcfgs)
+    }
+    let out = op_answer(what)
+    set_member(mut out, "level", move level_val)
+    set_member(mut out, "plugin", text_value(plugin_id))
+    set_member(mut out, "cleared", std.json.Value.Bool { value: existed })
+    set_member(mut out, "configured", std.json.Value.Bool { value: false })
     .Ok(move out)
 }

@@ -1,0 +1,133 @@
+/// Camera specifications follow scene entity order. A camera's slot and
+/// exclusions stay fixed when gameplay changes its pose or requests a refresh.
+namespace world
+
+pub const MAX_RENDER_TARGETS: u64 = 16u64
+
+@derive(Copy, Eq, Show)
+pub enum RttMode { Optical, Monitor }
+
+pub struct RenderTargetSpec {
+    pub id: str
+    pub state: RenderTargetState
+    pub size: [u32; 2] = [512u32; 2]
+    pub mode: RttMode = .Optical
+    pub taa: bool = false
+    pub hide_tags: Vec<u32> = []
+}
+
+priv fn RenderTargetSpec.read(p: Project, e: Entity) -> Result<RenderTargetSpec, str> {
+    let path = "${e.id}.RenderTarget"
+    let t = RenderTargetState { view: SeatView { lens: Lens.opening(p.position(e), [0.0f32, 0.0f32, -1.0f32], 50.0f32) } }
+    t.view.lens.cut = false
+    let spec = RenderTargetSpec { id: e.id.clone(), state: t }
+    if e.plugin_data.get_view("world.RenderTarget") is .Some(raw) {
+        let issues = Vec.new<Issue>()
+        if Fields.of_text(raw, path, mut issues) is .Some(open) {
+            let f = move open
+            t.view.lens.target = f.triple("target", t.view.lens.target)
+            t.view.lens.fov = f.number("fov", t.view.lens.fov)
+            t.view.lens.roll = f.number("roll", t.view.lens.roll)
+            t.view.near = f.maybe_number("nearMeters")
+            t.view.far = f.maybe_number("farMeters")
+            t.active = f.flag("active", t.active)
+            t.exposure = f.number("exposure", t.exposure)
+            t.every = f.count("every", t.every)
+            let sized = f.has("size")
+            let dims = f.counts("size")
+            let mode = f.text("mode", "optical")
+            spec.taa = f.flag("taa", false)
+            let hide = f.texts("hide")
+            f.end([], mut issues)
+            if sized {
+                if dims.len() != 2u64 { return .Err("${path}.size expects two even dimensions") }
+                for i in 0u64..2u64 {
+                    let side = dims[i]
+                    if side < 64u64 || side > 16384u64 || side % 2u64 != 0u64 {
+                        return .Err("${path}.size expects even dimensions from 64 to 16384")
+                    }
+                    spec.size[i] = side.to_u32()
+                }
+            }
+            spec.mode = match mode {
+                "optical" => RttMode.Optical
+                "monitor" => RttMode.Monitor
+                _ => return .Err("${path}.mode expects optical or monitor")
+            }
+            if hide.len() > 256u64 { return .Err("${path}.hide accepts up to 256 existing entity IDs") }
+            for id in hide {
+                let .Some(index) = p.find_entity(id) else { return .Err("${path}.hide has no entity '${id}'") }
+                let tag = 2000u32 + index.to_u32()
+                let known = false
+                for earlier in spec.hide_tags { if tag == earlier { known = true; break } }
+                if !known { spec.hide_tags.push(tag) }
+            }
+        }
+        if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+    }
+    if t.check() is .Err(why) { return .Err("${path}: ${why}") }
+    spec.state = t
+    .Ok(move spec)
+}
+
+pub fn Project.render_target_specs(p: Project) -> Result<Vec<RenderTargetSpec>, str> {
+    let out = Vec.new<RenderTargetSpec>()
+    for e in p.scene.entities {
+        if !e.has_render_target { continue }
+        if out.len() >= MAX_RENDER_TARGETS { return .Err("at most 16 render targets") }
+        out.push(RenderTargetSpec.read(p, e)?)
+    }
+    .Ok(move out)
+}
+
+/// A renderer camera can supply complete states for any subset of the
+/// scene's feeds. A missing field follows RenderTargetState defaults.
+pub fn RenderTargetState.read_overrides(text: str) -> Result<pe_codec.SortedMap<RenderTargetState>, str> {
+    let .Ok(.Object { keys, values }) = json_parse(text) else { return .Err("renderTargets requires an object") }
+    let result = pe_codec.SortedMap.new<RenderTargetState>()
+    let issues = Vec.new<Issue>()
+    for i in 0u64..keys.len() {
+        let id = keys[i]
+        let t = RenderTargetState { view: SeatView { lens: Lens.default() } }
+        if Fields.of_text(values[i].encode(), "renderTargets.${id}", mut issues) is .Some(open) {
+            let f = move open
+            f.needs(["eye", "target", "fov"])
+            read_view(mut f, mut t.view)
+            t.active = f.flag("active", t.active)
+            t.exposure = f.number("exposure", t.exposure)
+            t.every = f.count("every", t.every)
+            t.refresh_serial = f.count("refreshSerial", 0u32)
+            f.end([], mut issues)
+        }
+        if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+        if t.check() is .Err(why) { return .Err("renderTargets.${id}: ${why}") }
+        let _ = result.insert(id.clone(), t)
+    }
+    .Ok(move result)
+}
+
+test "seat views: extracted monitor positions, all exclusions, sizes and runtime overrides" {
+    let scene = SceneData.new("main")
+    for id in ["root", "object", "other", "feed"] { scene.entities.push(Entity.new(id, id)) }
+    scene.entities[0u64].transform.translation = [2.0f32, 0.0f32, 3.0f32]
+    scene.entities[3u64].parent = .Some("root")
+    scene.entities[3u64].transform.translation = [0.0f32, 1.0f32, 0.0f32]
+    scene.entities[3u64].has_render_target = true
+    let valid = r#"{"mode":"monitor","size":[2048,512],"every":0,"hide":["feed","object","other","object"],"taa":true}"#
+    let _ = scene.entities[3u64].plugin_data.insert("world.RenderTarget", valid)
+    let p = Project.new(Game.default("test", "Test"), move scene)
+    let .Ok(specs) = p.render_target_specs() else { assert false; return }
+    assert specs.len() == 1u64 && specs[0u64].state.view.lens.eye == [2.0f32, 1.0f32, 3.0f32]
+    assert specs[0u64].mode == .Monitor && specs[0u64].taa && specs[0u64].state.every == 0u32
+    assert specs[0u64].size == [2048u32, 512u32]
+    assert specs[0u64].hide_tags.len() == 3u64 && specs[0u64].hide_tags[2u64] == 2002u32
+    let run = ArcadeRuntime.empty()
+    assert run.open_targets(p) is .Ok(_)
+    let .Ok(overrides) = RenderTargetState.read_overrides(run.game_render_targets(0.5f32)) else { assert false; return }
+    assert overrides.val(0u64).view.lens.eye == [2.0f32, 1.0f32, 3.0f32]
+    assert RenderTargetState.read_overrides("{\"feed\":{\"eye\":[0,0,1]}}") is .Err(_)
+    for bad in [r#"{"size":[63,64]}"#, r#"{"size":[65,512]}"#, r#"{"size":[16386,512]}"#, r#"{"mode":"other"}"#, r#"{"hide":["unknown"]}"#] {
+        let _ = p.scene.entities[3u64].plugin_data.insert("world.RenderTarget", bad.clone())
+        assert p.render_target_specs() is .Err(_)
+    }
+}

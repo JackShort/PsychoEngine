@@ -1,0 +1,217 @@
+/// Desktop presentation follows the surface's supported modes. Changes in
+/// display brightness are sampled infrequently and eased over shown frames.
+namespace pe_player_desktop
+
+priv fn surface_present_mode(modes: u32, name: str) -> Option<u32> {
+    if name=="on" { return .Some(0u32) }
+    if name=="adaptive" && (modes & 8u32)!=0u32 { return .Some(3u32) }
+    if name=="off" {
+        if (modes & 2u32)!=0u32 { return .Some(1u32) }
+        if (modes & 4u32)!=0u32 { return .Some(2u32) }
+    }
+    .None
+}
+
+priv fn surface_targets_hdr(info: pe.ffi.wgpu.PeWgpuSurfaceInfo) -> Option<bool> {
+    let h = if info.potential>0.0f32 { info.potential } else { info.current }
+    if h>0.0f32 { return .Some(h>1.0f32) }
+    if info.coarse!=0u32 { return .Some(info.coarse==2u32) }
+    if info.peak>0.0f32 && info.white>0.0f32 { return .Some(info.peak>info.white) }
+    .None
+}
+
+struct SurfaceOutput {
+    requested: str = "sdr"
+    format: u32 = pe_gpu_abi.FMT_BGRA8UNORM
+    space: u32 = pe.ffi.wgpu.CS_SRGB
+    reason: str = "requested"
+    display_range: Option<bool> = .None
+    white: f32 = 1.0f32
+    headroom: f32 = 1.0f32
+    target: f32 = 1.0f32
+    source: str = "none"
+}
+
+fn SurfaceOutput.duplicate(o: SurfaceOutput) -> SurfaceOutput {
+    SurfaceOutput { requested: o.requested.clone(), format: o.format, space: o.space, reason: o.reason.clone(),
+        display_range: o.display_range, white: o.white, headroom: o.headroom, target: o.target, source: o.source.clone() }
+}
+
+fn SurfaceOutput.hdr(o: SurfaceOutput) -> bool { o.format==pe_gpu_abi.FMT_RGBA16FLOAT }
+
+fn SurfaceOutput.shader_white(o: SurfaceOutput) -> f32 {
+    if o.space==pe.ffi.wgpu.CS_EXTENDED_SRGB_LINEAR { o.white } else { 0.0f32 }
+}
+
+priv fn SurfaceOutput.brightness(mut o: SurfaceOutput, info: pe.ffi.wgpu.PeWgpuSurfaceInfo) {
+    if o.space==pe.ffi.wgpu.CS_EXTENDED_SRGB_LINEAR && std.os.target_os()==2u8 && info.white>0.0f32 && std.f32.is_finite(info.white) {
+        o.white = std.f32.clamp(info.white/80.0f32,0.25f32,16.0f32)
+    }
+    if std.f32.is_finite(info.headroom) && info.headroom>=1.0f32 {
+        o.target = std.f32.clamp(info.headroom,1.0f32,world.GRADE_MAX_HEADROOM)
+        o.source = "display"
+    }
+}
+
+fn SurfaceOutput.choose(request: str, info: pe.ffi.wgpu.PeWgpuSurfaceInfo, prefer_linear: bool) -> SurfaceOutput {
+    let out = SurfaceOutput { requested: request.clone() }
+    if request=="sdr" { return out }
+    if info.extended==0u32 {
+        out.reason = "the surface has no extended-range format"
+        return out
+    }
+    out.display_range = surface_targets_hdr(info)
+    if request=="auto" {
+        out.reason = match out.display_range {
+            .Some(true) => "the display reports a high dynamic range"
+            .Some(false) => "the display reports a standard range"
+            .None => "the display's range is unknown"
+        }
+        if out.display_range != .Some(true) { return out }
+    }
+    out.format = pe_gpu_abi.FMT_RGBA16FLOAT
+    let linear = (info.extended & 2u32)!=0u32 && ((info.extended & 1u32)==0u32 || prefer_linear)
+    out.space = if linear { pe.ffi.wgpu.CS_EXTENDED_SRGB_LINEAR } else { pe.ffi.wgpu.CS_EXTENDED_SRGB }
+    out.target = 3.0f32
+    out.source = "assumed"
+    out.brightness(info)
+    out.headroom = out.target
+    out
+}
+
+fn SurfaceOutput.follow(mut o: SurfaceOutput) {
+    o.headroom += (o.target - o.headroom) * 0.1f32
+    if std.f32.abs(o.target - o.headroom)<0.001f32 { o.headroom=o.target }
+}
+
+fn SurfaceOutput.report(o: SurfaceOutput) -> std.json.Value {
+    let out = std.json.object()
+    out.push("requested",interface.j_str(o.requested))
+    out.push("mode",interface.j_str(if o.hdr() { "hdr" } else { "sdr" }))
+    out.push("reason",interface.j_str(o.reason))
+    out.push("displayRange",interface.j_str(match o.display_range {
+        .Some(true) => "high", .Some(false) => "standard", .None => "unknown"
+    }))
+    out.push("format",interface.j_str(if o.hdr() { "Rgba16Float" } else { "Bgra8Unorm" }))
+    out.push("colorSpace",interface.j_str(if !o.hdr() { "srgb" } else if o.shader_white()>0.0f32 { "extended-srgb-linear" } else { "extended-srgb" }))
+    out.push("surfaceWhite",interface.j_f64(o.white.to_f64()))
+    out.push("headroom",interface.j_f64(o.headroom.to_f64()))
+    out.push("targetHeadroom",interface.j_f64(o.target.to_f64()))
+    out.push("headroomSource",interface.j_str(o.source))
+    out.finish()
+}
+
+fn DesktopVideo.request_display(mut v: DesktopVideo, name: str, value: std.json.Value) -> Result<(),str> {
+    if name=="shadowCache" {
+        if value.as_str()==.Some("auto") { v.shadow_cache=.None; return .Ok(()) }
+        let invalid = "Expected shadow cache auto or a whole MiB value"
+        let number = if value.as_str() is .Some(text) {
+            let parsed = std.json.Value.parse(text) catch { _ => return .Err(invalid) }
+            let .Some(n) = parsed.as_u64() else { return .Err(invalid) }
+            if "${n}"!=text { return .Err(invalid) }
+            n
+        } else {
+            let .Some(n) = value.as_u64() else { return .Err(invalid) }
+            n
+        }
+        if number>4294967295u64 { return .Err(invalid) }
+        v.shadow_cache = .Some(number.to_u32())
+        return .Ok(())
+    }
+    let mode = value.as_str() ?? ""
+    if name=="vsync" {
+        if mode!="on" && mode!="adaptive" && mode!="off" { return .Err("Expected vsync on, adaptive or off") }
+        if v.present_modes!=0u32 && surface_present_mode(v.present_modes,mode) is .None {
+            return .Err("VSync mode unavailable on this display")
+        }
+        v.vsync = mode.clone()
+    } else if name=="output" {
+        if mode!="auto" && mode!="sdr" && mode!="hdr" { return .Err("Expected output auto, sdr or hdr") }
+        v.requested_output = mode.clone()
+    }
+    .Ok(())
+}
+
+fn DesktopVideo.shadow_value(v: DesktopVideo) -> std.json.Value {
+    match v.shadow_cache { .Some(mib) => interface.j_u64(mib.to_u64()), .None => interface.j_str("auto") }
+}
+
+fn DesktopVideo.sync_modes(v: DesktopVideo) -> std.json.Value {
+    let modes = Vec.new<std.json.Value>()
+    for name in ["on","adaptive","off"] {
+        if surface_present_mode(v.present_modes,name) is .Some(_) { modes.push(interface.j_str(name)) }
+    }
+    interface.j_list(modes)
+}
+
+fn NativeGpuBackend.configure_display(mut b: NativeGpuBackend, mut video: DesktopVideo) -> Result<(),str> needs { pe.ffi.wgpu.WgpuRaw, std.sys.Env } {
+    let initial = b.present_modes==0u32
+    if initial || b.display.requested!=video.requested_output {
+        let info = pe.ffi.wgpu.PeWgpuSurfaceInfo {}
+        let query = if video.requested_output=="sdr" { 0u32 } else { 1u32 }
+        if pe.ffi.wgpu.WgpuRaw.context_surface_info(b.wgpu_ctx,query,mut info)!=0i32 {
+            info.present = 1u32
+        }
+        b.present_modes = info.present | 1u32
+        video.present_modes = b.present_modes
+        if surface_present_mode(b.present_modes,video.vsync) is .None { video.vsync="on" }
+        let requested = std.sys.Env.var("PSYCHOENGINE_HDR_ENCODING") ?? ""
+        let linear = requested=="linear" || requested=="LINEAR"
+        b.display = SurfaceOutput.choose(video.requested_output,info,linear)
+        b.display_age = 0u32
+    } else if b.display.hdr() {
+        b.display_age += 1u32
+        if b.display_age>=30u32 {
+            b.display_age=0u32
+            let info = pe.ffi.wgpu.PeWgpuSurfaceInfo {}
+            if pe.ffi.wgpu.WgpuRaw.context_surface_info(b.wgpu_ctx,1u32,mut info)==0i32 { b.display.brightness(info) }
+        }
+        b.display.follow()
+    }
+    let present = surface_present_mode(b.present_modes,video.vsync) ?? 0u32
+    if b.active_present!=present || b.active_format!=b.display.format || b.active_space!=b.display.space {
+        b.active_present=present
+        b.active_format=b.display.format
+        b.active_space=b.display.space
+        let width=b.width
+        let height=b.height
+        if !b.configure_swapchain(width,height) { return .Err("Could not configure the requested presentation mode") }
+    }
+    video.surface = b.display.duplicate()
+    .Ok(())
+}
+
+test "desktop output uses reported modes, display range and measured headroom" {
+    let info = pe.ffi.wgpu.PeWgpuSurfaceInfo { present:13u32, extended:3u32 }
+    assert !SurfaceOutput.choose("sdr",info,false).hdr()
+    assert !SurfaceOutput.choose("auto",info,false).hdr()
+    assert SurfaceOutput.choose("hdr",info,false).hdr()
+    info.potential=3.0f32
+    info.current=1.0f32
+    info.headroom=2.0f32
+    let chosen=SurfaceOutput.choose("auto",info,true)
+    assert chosen.hdr() && chosen.space==pe.ffi.wgpu.CS_EXTENDED_SRGB_LINEAR
+    assert chosen.shader_white()>0.0f32 && chosen.headroom==2.0f32
+    info.headroom=1.0f32
+    chosen.brightness(info)
+    chosen.follow()
+    assert chosen.target==1.0f32 && chosen.headroom<2.0f32 && chosen.headroom>1.0f32
+    let v=DesktopVideo { present_modes: info.present }
+    assert v.request_display("vsync",interface.j_str("adaptive")).is_ok()
+    assert surface_present_mode(v.present_modes,v.vsync)==.Some(3u32)
+    assert surface_present_mode(v.present_modes,"off")==.Some(2u32)
+    assert surface_present_mode(7u32,"off")==.Some(1u32)
+    v.present_modes=1u32
+    assert v.request_display("vsync",interface.j_str("off")).is_err()
+    assert v.request_display("shadowCache",interface.j_str("004")).is_err()
+    assert v.request_display("shadowCache",interface.j_u64(4294967296u64)).is_err()
+    assert v.request_display("shadowCache",interface.j_str("0")).is_ok()
+    assert v.shadow_cache==.Some(0u32)
+    assert v.request_display("shadowCache",interface.j_str("auto")).is_ok()
+    assert v.shadow_cache is .None
+    assert v.request_display("output",interface.j_str("hdr")).is_ok()
+    assert v.request_display("shadowCache",interface.j_u64(128u64)).is_ok()
+    let roundtrip=DesktopVideo {}
+    roundtrip.restore(v.saved())
+    assert roundtrip.vsync=="adaptive" && roundtrip.requested_output=="hdr" && roundtrip.shadow_cache==.Some(128u32)
+}

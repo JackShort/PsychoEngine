@@ -1,0 +1,58 @@
+/// Diagnostics and measurements from the shape steps used by this build.
+namespace pe_modeler
+
+priv fn added(area: kernel.check.Painted) -> u64 {
+    area.triangles[1].saturating_sub(area.triangles[0])
+}
+
+priv fn describe_regions(painted: Vec<kernel.check.Painted>) -> Vec<str> {
+    let shown = std.num.min(painted.len(), 8u64)
+    let lines = Vec.new<str>()
+    for i in 0u64..shown {
+        let p = painted[i]
+        lines.push("${p.line}`${p.part}` ${added(p)} triangles more, ${p.triangles[1]} in all")
+    }
+    if painted.len() > shown {
+        let count = 0u64
+        for i in shown..painted.len() { count += added(painted[i]) }
+        lines.push("${painted.len() - shown} more regions with $count triangles together")
+    }
+    move lines
+}
+
+priv fn add_build_findings(
+    mut report: kernel.check.Report, full: bool, doc: recipe.Doc, cache: kernel.eval.Cache,
+    notes: Vec<recipe.Note>, gone: Vec<kernel.check.Finding>, painted: Vec<kernel.check.Painted>,
+) {
+    let extra = 0u64
+    for area in painted { extra += added(area) }
+    if extra * 10u64 > report.triangles {
+        for i in 0u64..report.findings.len() {
+            if report.findings[i].code == "too_many_triangles" {
+                report.findings[i].message.push(" $extra came with painted regions, see `painted`.")
+                break
+            }
+        }
+    }
+    if !full { return }
+    for n in notes {
+        let start = if n.line is .Some(line) { "Line $line: " } else { "" }
+        report.findings.push(kernel.check.Finding.new(.Warning, n.code, "$start${n.message}")
+            .about(n.parts.view_of()).with_fix(n.fix))
+    }
+    for f in move kernel.check.notes(doc, cache) { report.findings.push(move f) }
+    for f in gone { report.findings.push(f.clone()) }
+    // Stable grouping keeps the kernel's ordering within each severity.
+    let sorted = Vec.new<kernel.check.Finding>()
+    for severity in [kernel.check.Level.Problem, .Warning, .Note] {
+        for f in report.findings {
+            if f.level == severity {
+                if severity == .Problem { report.ok = false }
+                sorted.push(f.clone())
+            }
+        }
+    }
+    report.findings = move sorted
+}
+
+priv fn measured_ms(ns: u64) -> f64 { kernel.round(ns.to_f64() / 100000.0) / 10.0 }

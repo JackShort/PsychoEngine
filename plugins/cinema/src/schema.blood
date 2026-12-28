@@ -1961,6 +1961,11 @@ pub struct SceneEntity {
     pub has_driver: bool
     pub has_body: bool
     pub body_sensor: bool
+    pub collider_sensor: bool
+    pub is_water_prop: bool
+    pub has_visual: bool
+    pub visual_color: [f32; 3]
+    pub visual_emission: f32
     pub local_bounds: Option<Box3>
     pub bounds_source: str
 }
@@ -1972,7 +1977,9 @@ pub fn SceneEntity.default_entity(id: str) -> SceneEntity {
         rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
         scale: [1.0f32, 1.0f32, 1.0f32],
         camera: .None, has_light: false, has_driver: false, has_body: false,
-        body_sensor: false, local_bounds: .None, bounds_source: "anchor"
+        body_sensor: false, collider_sensor: false, is_water_prop: false,
+        has_visual: false, visual_color: [0.75f32, 0.75f32, 0.75f32], visual_emission: 0.0f32,
+        local_bounds: .None, bounds_source: "anchor"
     }
 }
 
@@ -1983,12 +1990,16 @@ pub fn SceneEntity.clone_entity(e: SceneEntity) -> SceneEntity {
         translation: e.translation, rotation: e.rotation, scale: e.scale,
         camera: match e.camera { .Some(c) => .Some(c.clone_cam()), .None => .None }, has_light: e.has_light, has_driver: e.has_driver,
         has_body: e.has_body, body_sensor: e.body_sensor,
+        collider_sensor: e.collider_sensor, is_water_prop: e.is_water_prop,
+        has_visual: e.has_visual, visual_color: e.visual_color, visual_emission: e.visual_emission,
         local_bounds: e.local_bounds, bounds_source: e.bounds_source.clone()
     }
 }
 
 pub struct CinemaScene {
     pub name: str
+    pub scene_id: str
+    pub seed: u32
     pub tick_limit: u32
     pub has_play: bool
     pub terrain: CinemaTerrain
@@ -1996,6 +2007,7 @@ pub struct CinemaScene {
     pub default_grade: Grade
     pub entities: Vec<SceneEntity>
     pub params: pe_codec.SortedMap<ParamSpec>
+    pub play_audio_json: str
 }
 
 pub fn CinemaScene.blank() -> CinemaScene {
@@ -2011,6 +2023,8 @@ pub fn CinemaScene.blank() -> CinemaScene {
     ents.push(move cam)
     CinemaScene {
         name: "blank"
+        scene_id: "main"
+        seed: 1u32
         tick_limit: 36_000u32
         has_play: true
         terrain: CinemaTerrain.flat(0.0f32)
@@ -2018,6 +2032,7 @@ pub fn CinemaScene.blank() -> CinemaScene {
         default_grade: Grade.default()
         entities: move ents
         params: pe_codec.SortedMap.new<ParamSpec>()
+        play_audio_json: "null"
     }
 }
 
@@ -2032,9 +2047,230 @@ pub fn CinemaScene.clone_scene(s: CinemaScene) -> CinemaScene {
         }
     }
     CinemaScene {
-        name: s.name.clone(), tick_limit: s.tick_limit, has_play: s.has_play,
+        name: s.name.clone(), scene_id: s.scene_id.clone(), seed: s.seed,
+        tick_limit: s.tick_limit, has_play: s.has_play,
         terrain: s.terrain, weather: s.weather, default_grade: s.default_grade.clone_grade(),
-        entities: move ents, params: move ps
+        entities: move ents, params: move ps, play_audio_json: s.play_audio_json.clone()
+    }
+}
+
+priv fn parse_entity_bounds(comp: std.json.Value) -> (Option<Box3>, str, bool, [f32; 3], f32) {
+    let has_vis = false
+    let vis_col: [f32; 3] = [0.75f32, 0.75f32, 0.75f32]
+    let vis_em: f32 = 0.0f32
+    let bounds: Option<Box3> = .None
+    let src: str = "anchor"
+    if jget(comp, "Visual") is .Some(v) {
+        if v.is_object() {
+            has_vis = true
+            let hex_opt = jread_opt_str(v, "color", "Visual") catch { _ => .None }
+            if hex_opt is .Some(hex) {
+                let rgb = hex_color_to_linear_rgb(hex)
+                vis_col = [rgb.x, rgb.y, rgb.z]
+            }
+            vis_em = jread_f32(v, "emission", 0.0f32, "Visual") catch { _ => 0.0f32 }
+            let tr = jread_vec3_f64(v, "translation", [0.0f64, 0.0, 0.0], "Visual") catch { _ => [0.0f64, 0.0, 0.0] }
+            if jhas(v, "size") {
+                if (try jread_vec3_f64(v, "size", [1.0, 1.0, 1.0], "Visual")) is .Ok(sz) {
+                    let c = pe_math.DVec3.from_array(tr)
+                    let h = pe_math.DVec3.from_array(sz).scale(0.5)
+                    bounds = .Some(Box3 { lo: c.sub(h), hi: c.add(h) })
+                    src = "visual"
+                }
+            } else if jhas(v, "radius") {
+                let r = jread_f64(v, "radius", 0.5, "Visual") catch { _ => 0.5 }
+                let c = pe_math.DVec3.from_array(tr)
+                let h = pe_math.DVec3.splat(r)
+                bounds = .Some(Box3 { lo: c.sub(h), hi: c.add(h) })
+                src = "visual"
+            }
+        }
+    }
+    if bounds is .None {
+        if jget(comp, "Prop") is .Some(pv) {
+            if pv.is_object() {
+                if (try jread_vec3_f64(pv, "size", [1.0, 1.0, 1.0], "Prop")) is .Ok(sz) {
+                    if jhas(pv, "size") {
+                        let h = pe_math.DVec3.from_array(sz).scale(0.5)
+                        bounds = .Some(Box3 { lo: h.neg(), hi: h })
+                        src = "prop"
+                    }
+                }
+            }
+        }
+    }
+    if bounds is .None {
+        if jget(comp, "Body") is .Some(bv) {
+            if jget(bv, "shape") is .Some(sh) {
+                if jhas(sh, "halfExtents") {
+                    if (try jread_vec3_f64(sh, "halfExtents", [0.5, 0.5, 0.5], "Body.shape")) is .Ok(he) {
+                        let h = pe_math.DVec3.from_array(he)
+                        bounds = .Some(Box3 { lo: h.neg(), hi: h })
+                        src = "body"
+                    }
+                } else if jhas(sh, "radius") {
+                    let r = jread_f64(sh, "radius", 0.5, "Body.shape") catch { _ => 0.5 }
+                    let h = pe_math.DVec3.splat(r)
+                    bounds = .Some(Box3 { lo: h.neg(), hi: h })
+                    src = "body"
+                }
+            }
+        }
+    }
+    if bounds is .None {
+        if jget(comp, "Collider") is .Some(cv) {
+            if jhas(cv, "halfExtents") {
+                if (try jread_vec3_f64(cv, "halfExtents", [0.5, 0.5, 0.5], "Collider")) is .Ok(he) {
+                    let h = pe_math.DVec3.from_array(he)
+                    bounds = .Some(Box3 { lo: h.neg(), hi: h })
+                    src = "collider"
+                }
+            }
+        }
+    }
+    (bounds, src, has_vis, vis_col, vis_em)
+}
+
+/// Parses a real project's `game.json` and `scenes/<id>.scene.json` into a `CinemaScene`.
+pub fn CinemaScene.from_project_json(game: std.json.Value, scene: std.json.Value) -> CinemaScene fails { CinemaError } {
+    let name = jread_str(game, "name", jread_str(game, "id", "project", "game")?, "game")?
+    let scene_id = jread_str(game, "scene", "main", "game")?
+    let seed = jread_u32(game, "seed", 1u32, "game")?
+    let raw_limit = jread_u64(game, "tickLimit", 36_000u64, "game")?
+    let tick_limit = if raw_limit > MAX_PLAY_TICKS.to_u64() { MAX_PLAY_TICKS } else { raw_limit.to_u32() }
+    let has_play = match jget(game, "play") {
+        .Some(.Object { .. }) => true
+        _ => false
+    }
+    // Parse terrain (`void` vs `flat` with elevation)
+    let terrain = CinemaTerrain.flat(0.0f32)
+    if jget(game, "terrain") is .Some(tv) {
+        if tv.is_object() {
+            let form = jread_str(tv, "form", "flat", "game.terrain")?
+            if form == "void" {
+                terrain = CinemaTerrain.void_dry()
+            } else {
+                let elev = jread_f32(tv, "elevation", 0.0f32, "game.terrain")?
+                terrain = CinemaTerrain.flat(elev)
+            }
+        }
+    }
+    // Parse environment / weather / default grade
+    let weather = CinemaWeather.default()
+    let default_grade = Grade.default()
+    if jget(game, "environment") is .Some(ev) {
+        if ev.is_object() {
+            weather.sun = jread_vec3_f32(ev, "sun", weather.sun, "game.environment")?
+            weather.sun_strength = jread_f32(ev, "sunStrength", weather.sun_strength, "game.environment")?
+            weather.exposure = jread_f32(ev, "exposure", weather.exposure, "game.environment")?
+            weather.fog = jread_f32(ev, "fog", weather.fog, "game.environment")?
+            weather.wind = jread_f32(ev, "wind", weather.wind, "game.environment")?
+            weather.rain = jread_f32(ev, "rain", weather.rain, "game.environment")?
+            if jget(ev, "grade") is .Some(gv) {
+                if gv.is_object() { default_grade = Grade.from_json(gv)? }
+            }
+        }
+    }
+    // Parse runtime parameters and play.audio
+    let params = pe_codec.SortedMap.new<ParamSpec>()
+    let play_audio_json: str = "null"
+    if jget(game, "play") is .Some(pv) {
+        if jget(pv, "audio") is .Some(av) {
+            if !av.is_null() { play_audio_json = jencode_canonical(av) }
+        }
+        if jget(pv, "params") is .Some(.Object { keys, values }) {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                let spec_v = values[i]
+                let ty = jread_str(spec_v, "type", "number", "play.params")?
+                let dim: u8 = if ty == "vec2" { 2u8 } else if ty == "vec3" || ty == "color" { 3u8 } else if ty == "vec4" { 4u8 } else { 1u8 }
+                let mn = jread_f64(spec_v, "min", -1.0e9, "play.params")?
+                let mx = jread_f64(spec_v, "max", 1.0e9, "play.params")?
+                let allows = true
+                if jread_str_vec(spec_v, "writers", "play.params")? is .Some(ws) {
+                    allows = false
+                    for wi in 0u64..ws.len() {
+                        if ws[wi] == "sequence" { allows = true; break }
+                    }
+                }
+                let _ = params.insert(keys[i].clone(), ParamSpec { dim, min_val: mn, max_val: mx, allows_sequence: allows })
+            }
+        }
+    }
+    // Parse scene entities
+    let entities = Vec.new<SceneEntity>()
+    if jget(scene, "entities") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let item = items[i]
+            let eid = jread_req_str(item, "id", "scene.entity")?
+            let ent = SceneEntity.default_entity(eid)
+            ent.parent = jread_opt_str(item, "parent", "scene.entity")?
+            if jget(item, "components") is .Some(comp) {
+                if jget(comp, "Transform") is .Some(tr) {
+                    ent.translation = jread_vec3_f32(tr, "translation", ent.translation, "Transform")?
+                    let rot_d = jread_vec4_f64(tr, "rotation", [0.0, 0.0, 0.0, 1.0], "Transform")?
+                    ent.rotation = [rot_d[0u64].to_f32(), rot_d[1u64].to_f32(), rot_d[2u64].to_f32(), rot_d[3u64].to_f32()]
+                    ent.scale = jread_vec3_f32(tr, "scale", ent.scale, "Transform")?
+                }
+                if jget(comp, "Camera") is .Some(cv) {
+                    if cv.is_object() {
+                        let c_grade: Option<Grade> = match jget(cv, "grade") {
+                            .Some(gv) => if gv.is_object() { .Some(Grade.from_json(gv)?) } else { .None }
+                            .None => .None
+                        }
+                        let c_optics: Option<Optics> = match jget(cv, "optics") {
+                            .Some(ov) => if ov.is_object() {
+                                let d = Optics.default()
+                                .Some(Optics {
+                                    focus_meters: jread_f32(ov, "focusMeters", d.focus_meters, "Camera.optics")?
+                                    aperture: jread_f32(ov, "aperture", d.aperture, "Camera.optics")?
+                                    sensor_height_mm: jread_f32(ov, "sensorHeightMm", d.sensor_height_mm, "Camera.optics")?
+                                    max_radius_px: jread_f32(ov, "maxRadiusPx", d.max_radius_px, "Camera.optics")?
+                                    blades: jread_u32(ov, "blades", d.blades, "Camera.optics")?
+                                    shutter_angle: jread_f32(ov, "shutterAngle", d.shutter_angle, "Camera.optics")?
+                                })
+                            } else { .None }
+                            .None => .None
+                        }
+                        ent.camera = .Some(SceneCameraComponent {
+                            target: jread_vec3_f32(cv, "target", [0.0f32, 0.0f32, 0.0f32], "Camera")?
+                            fov: jread_f32(cv, "fov", 55.0f32, "Camera")?
+                            grade: move c_grade
+                            optics: c_optics
+                        })
+                    }
+                }
+                if jget(comp, "Light") is .Some(lv) { ent.has_light = lv.is_object() }
+                if jget(comp, "Driver") is .Some(dv) { ent.has_driver = dv.is_object() }
+                if jget(comp, "Body") is .Some(bv) {
+                    if bv.is_object() {
+                        ent.has_body = true
+                        ent.body_sensor = jread_bool(bv, "sensor", false, "Body")?
+                    }
+                }
+                if jget(comp, "Collider") is .Some(cv) {
+                    if cv.is_object() { ent.collider_sensor = jread_bool(cv, "sensor", false, "Collider")? }
+                }
+                if jget(comp, "Prop") is .Some(pv) {
+                    if pv.is_object() {
+                        let kind = jread_str(pv, "kind", "", "Prop")?
+                        ent.is_water_prop = kind == "water"
+                    }
+                }
+                let (lb, lsrc, hvis, vcol, vem) = parse_entity_bounds(comp)
+                ent.local_bounds = lb
+                ent.bounds_source = lsrc
+                ent.has_visual = hvis
+                ent.visual_color = vcol
+                ent.visual_emission = vem
+            }
+            entities.push(move ent)
+        }
+    }
+    CinemaScene {
+        name, scene_id, seed, tick_limit, has_play, terrain, weather,
+        default_grade: move default_grade, entities: move entities, params: move params,
+        play_audio_json
     }
 }
 

@@ -1,0 +1,87 @@
+/// Reduce only cut surfaces, preserving seams between different source
+/// materials and charging the same metre cost for each attribute channel.
+namespace pe_destruction
+
+@derive(Copy, Eq, Hash)
+struct WAppearance { values: [u32;12] }
+
+fn wr_appearance(c: WCorner) -> WAppearance {
+    let values = [c.p.x,c.p.y,c.p.z,c.n.x,c.n.y,c.n.z,c.uv[0],c.uv[1],c.paint[0],c.paint[1],c.paint[2],c.paint[3]]
+    let bits = [0u32;12]
+    for i in 0u64..12u64 { bits[i] = std.f32.to_bits(values[i]+0.0f32) }
+    WAppearance { values: bits }
+}
+
+@derive(Copy)
+struct WThinOrder { solid: u32, cell: u32, piece: u32, index: u64 }
+
+fn wr_thin_order(x: WThinOrder, y: WThinOrder) -> Ordering {
+    if x.solid != y.solid { return x.solid.cmp(y.solid) }
+    if x.cell != y.cell { return x.cell.cmp(y.cell) }
+    if x.piece != y.piece { return x.piece.cmp(y.piece) }
+    x.index.cmp(y.index)
+}
+
+fn wr_simplify(triangles: [WTriangle], order: [WThinOrder], mixed: bool, error: f32, mut out: Vec<WTriangle>) fails { DestructionError } {
+    let known = Map.new<WAppearance,u32>()
+    let corners = Vec.new<WCorner>()
+    let ids = Vec.with_capacity<u32>(order.len()*3u64)
+    let points = Vec.new<f32>()
+    let looks = Vec.new<f32>()
+    for item in order {
+        for c in triangles[item.index].corners {
+            let key = wr_appearance(c)
+            if known.get_cloned(key) is .Some(id) {
+                ids.push(id)
+            } else {
+                let id = corners.len().to_u32()
+                known.insert(key,id)
+                corners.push(c)
+                ids.push(id)
+                for v in c.p.to_array() { points.push(v) }
+                for v in c.n.to_array() { looks.push(v) }
+                for v in c.paint { looks.push(v) }
+                for v in c.uv { looks.push(v) }
+            }
+        }
+    }
+    let worth = [0.03f32,0.03f32,0.03f32,0.1f32,0.1f32,0.1f32,0.1f32,0.05f32,0.05f32]
+    let spec = art.MeshoptSimplifySpec {
+        vertex_stride: 12u32, vertex_count: corners.len().to_u32(), attribute_count: 9u32,
+        target_index_count: 0u32, target_error: error,
+        options: art.MESHOPT_OPT_ERROR_ABSOLUTE | (if mixed { art.MESHOPT_OPT_LOCK_BORDER } else { 0u32 })
+    }
+    let (left,result) = art.MeshoptSeam.simplify_with_attributes(
+        art.PureQemMeshopt {},ids.view_of(),points.view_of(),looks.view_of(),worth,[],spec)
+    if result.status != 0i32 { fail destr_err("simplifying the break surface failed") }
+    let first = order[0]
+    for i in 0u64..(left.len()/3u64) {
+        let j = i*3u64
+        let cs = [corners[left[j].to_u64()],corners[left[j+1u64].to_u64()],corners[left[j+2u64].to_u64()]]
+        out.push(WTriangle { corners: cs, solid: first.solid, piece: first.piece, cell: first.cell })
+    }
+}
+
+fn wr_thin(mut triangles: Vec<WTriangle>, whole: [Option<u32>], error: f32) fails { DestructionError } {
+    let order = Vec.with_capacity<WThinOrder>(triangles.len())
+    let out = Vec.new<WTriangle>()
+    for i in 0u64..triangles.len() {
+        let t = triangles[i]
+        if whole[t.solid.to_u64()] is .Some(_) { out.push(t) }
+        else { order.push(WThinOrder { solid: t.solid, cell: t.cell, piece: t.piece, index: i }) }
+    }
+    order.sort_by(wr_thin_order)
+    let start = 0u64
+    while start < order.len() {
+        let end = start+1u64
+        while end < order.len() && order[end].solid == order[start].solid && order[end].cell == order[start].cell { end += 1u64 }
+        let mixed = order[start].piece != order[end-1u64].piece
+        while start < end {
+            let next = start+1u64
+            while next < end && order[next].piece == order[start].piece { next += 1u64 }
+            wr_simplify(triangles.view_of(),order.view_of()[start..next],mixed,error,mut out)?
+            start = next
+        }
+    }
+    triangles = move out
+}

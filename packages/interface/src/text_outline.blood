@@ -47,6 +47,11 @@ pub struct SfntInfo {
     pub line_gap: i16
     pub num_hmetrics: u16
     pub index_to_loc_format: i16
+    pub face_offset: u64
+    pub weight_class: u16
+    pub typo_ascender: i16
+    pub typo_descender: i16
+    pub typo_line_gap: i16
     pub head: TableSpan
     pub hhea: TableSpan
     pub maxp: TableSpan
@@ -55,24 +60,68 @@ pub struct SfntInfo {
     pub glyf: TableSpan
     pub cmap: TableSpan
     pub kern: TableSpan
+    pub morx: TableSpan
+    pub os2: TableSpan
+    pub name_tbl: TableSpan
+    pub gdef: TableSpan
+    pub gsub: TableSpan
+    pub gpos: TableSpan
+    pub cff: TableSpan
+    pub cff2: TableSpan
+    pub colr: TableSpan
+    pub cpal: TableSpan
+    pub cbdt: TableSpan
+    pub cblc: TableSpan
+    pub sbix: TableSpan
 }
 
 priv fn tag_eq(bytes: [u8], off: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
     bytes[off] == a && bytes[off + 1u64] == b && bytes[off + 2u64] == c && bytes[off + 3u64] == d
 }
 
+/// Returns how many faces exist in an SFNT or TrueType Collection (`ttcf`) file (`0` if invalid).
+pub fn SfntInfo.collection_count(bytes: [u8]) -> u32 {
+    if bytes.len() < 12u64 { return 0u32 }
+    let magic = read_u32_be(bytes, 0u64)
+    if magic == 0x74746366u32 { // 'ttcf'
+        return read_u32_be(bytes, 8u64)
+    }
+    if magic == 0x00010000u32 || magic == 0x4f54544fu32 || magic == 0x74727565u32 || magic == 0x74797031u32 {
+        return 1u32
+    }
+    0u32
+}
+
 pub fn SfntInfo.parse(bytes: [u8], name: str) -> SfntInfo fails { UiError } {
+    SfntInfo.parse_face(bytes, name, 0u32)?
+}
+
+pub fn SfntInfo.parse_face(bytes: [u8], name: str, face_index: u32) -> SfntInfo fails { UiError } {
     if bytes.len() < 12u64 {
         fail UiError.Truncated("font ${name} truncated header")
     }
-    let sfnt_ver = read_u32_be(bytes, 0u64)
+    let first_magic = read_u32_be(bytes, 0u64)
+    let face_offset: u64 = if first_magic == 0x74746366u32 { // 'ttcf'
+        let n_faces = read_u32_be(bytes, 8u64)
+        if face_index >= n_faces || 12u64 + (face_index.to_u64() + 1u64) * 4u64 > bytes.len() {
+            fail UiError.Invalid("font ${name} collection face index out of range")
+        }
+        read_u32_be(bytes, 12u64 + face_index.to_u64() * 4u64).to_u64()
+    } else {
+        if face_index != 0u32 { fail UiError.Invalid("font ${name} has only one face") }
+        0u64
+    }
+    if face_offset + 12u64 > bytes.len() {
+        fail UiError.Truncated("font ${name} truncated face header")
+    }
+    let sfnt_ver = read_u32_be(bytes, face_offset)
     let valid_ver = sfnt_ver == 0x00010000u32 || sfnt_ver == 0x4f54544fu32 // 'OTTO'
         || sfnt_ver == 0x74727565u32 || sfnt_ver == 0x74797031u32 // 'true' | 'typ1'
     if !valid_ver {
         fail UiError.Invalid("font ${name} invalid sfnt magic")
     }
-    let num_tables = read_u16_be(bytes, 4u64).to_u64()
-    if num_tables == 0u64 || num_tables > 1024u64 || 12u64 + num_tables * 16u64 > bytes.len() {
+    let num_tables = read_u16_be(bytes, face_offset + 4u64).to_u64()
+    if num_tables == 0u64 || num_tables > 1024u64 || face_offset + 12u64 + num_tables * 16u64 > bytes.len() {
         fail UiError.Invalid("font ${name} invalid table directory")
     }
     let head = TableSpan.empty()
@@ -83,9 +132,22 @@ pub fn SfntInfo.parse(bytes: [u8], name: str) -> SfntInfo fails { UiError } {
     let glyf = TableSpan.empty()
     let cmap = TableSpan.empty()
     let kern = TableSpan.empty()
+    let morx = TableSpan.empty()
+    let os2 = TableSpan.empty()
+    let name_tbl = TableSpan.empty()
+    let gdef = TableSpan.empty()
+    let gsub = TableSpan.empty()
+    let gpos = TableSpan.empty()
+    let cff = TableSpan.empty()
+    let cff2 = TableSpan.empty()
+    let colr = TableSpan.empty()
+    let cpal = TableSpan.empty()
+    let cbdt = TableSpan.empty()
+    let cblc = TableSpan.empty()
+    let sbix = TableSpan.empty()
 
     for i in 0u64..num_tables {
-        let dir = 12u64 + i * 16u64
+        let dir = face_offset + 12u64 + i * 16u64
         let off = read_u32_be(bytes, dir + 8u64).to_u64()
         let len = read_u32_be(bytes, dir + 12u64).to_u64()
         if off > bytes.len() || len > bytes.len() - off { continue }
@@ -97,7 +159,20 @@ pub fn SfntInfo.parse(bytes: [u8], name: str) -> SfntInfo fails { UiError } {
         else if tag_eq(bytes, dir, 108u8, 111u8, 99u8, 97u8) { loca = span } // 'loca'
         else if tag_eq(bytes, dir, 103u8, 108u8, 121u8, 102u8) { glyf = span } // 'glyf'
         else if tag_eq(bytes, dir, 99u8, 109u8, 97u8, 112u8) { cmap = span } // 'cmap'
+        else if tag_eq(bytes, dir, 109u8, 111u8, 114u8, 120u8) { morx = span } // 'morx'
         else if tag_eq(bytes, dir, 107u8, 101u8, 114u8, 110u8) { kern = span } // 'kern'
+        else if tag_eq(bytes, dir, 79u8, 83u8, 47u8, 50u8) { os2 = span } // 'OS/2'
+        else if tag_eq(bytes, dir, 110u8, 97u8, 109u8, 101u8) { name_tbl = span } // 'name'
+        else if tag_eq(bytes, dir, 71u8, 68u8, 69u8, 70u8) { gdef = span } // 'GDEF'
+        else if tag_eq(bytes, dir, 71u8, 83u8, 85u8, 66u8) { gsub = span } // 'GSUB'
+        else if tag_eq(bytes, dir, 71u8, 80u8, 79u8, 83u8) { gpos = span } // 'GPOS'
+        else if tag_eq(bytes, dir, 67u8, 70u8, 70u8, 32u8) { cff = span } // 'CFF '
+        else if tag_eq(bytes, dir, 67u8, 70u8, 70u8, 50u8) { cff2 = span } // 'CFF2'
+        else if tag_eq(bytes, dir, 67u8, 79u8, 76u8, 82u8) { colr = span } // 'COLR'
+        else if tag_eq(bytes, dir, 67u8, 80u8, 65u8, 76u8) { cpal = span } // 'CPAL'
+        else if tag_eq(bytes, dir, 67u8, 66u8, 68u8, 84u8) { cbdt = span } // 'CBDT'
+        else if tag_eq(bytes, dir, 67u8, 66u8, 76u8, 67u8) { cblc = span } // 'CBLC'
+        else if tag_eq(bytes, dir, 115u8, 98u8, 105u8, 120u8) { sbix = span } // 'sbix'
     }
 
     if head.len < 54u64 || maxp.len < 6u64 || hhea.len < 36u64 {
@@ -116,6 +191,16 @@ pub fn SfntInfo.parse(bytes: [u8], name: str) -> SfntInfo fails { UiError } {
     if num_glyphs == 0u16 {
         fail UiError.Invalid("font ${name} has zero glyphs")
     }
+    let weight_class: u16 = 400u16
+    let typo_ascender = ascender
+    let typo_descender = descender
+    let typo_line_gap = line_gap
+    if os2.len >= 74u64 {
+        weight_class = read_u16_be(bytes, os2.offset + 4u64)
+        typo_ascender = read_i16_be(bytes, os2.offset + 68u64)
+        typo_descender = read_i16_be(bytes, os2.offset + 70u64)
+        typo_line_gap = read_i16_be(bytes, os2.offset + 72u64)
+    }
 
     SfntInfo {
         units_per_em
@@ -125,6 +210,11 @@ pub fn SfntInfo.parse(bytes: [u8], name: str) -> SfntInfo fails { UiError } {
         line_gap
         num_hmetrics
         index_to_loc_format
+        face_offset
+        weight_class
+        typo_ascender
+        typo_descender
+        typo_line_gap
         head
         hhea
         maxp
@@ -133,6 +223,88 @@ pub fn SfntInfo.parse(bytes: [u8], name: str) -> SfntInfo fails { UiError } {
         glyf
         cmap
         kern
+        morx
+        os2
+        name_tbl
+        gdef
+        gsub
+        gpos
+        cff
+        cff2
+        colr
+        cpal
+        cbdt
+        cblc
+        sbix
+    }
+}
+
+/// Extracts a string from the `name` table (e.g., `name_id = 1` Family, `2` Subfamily, `4` Full, `16` Typographic Family).
+pub fn SfntInfo.name_record(info: SfntInfo, bytes: [u8], wanted_id: u16) -> Option<str> {
+    if info.name_tbl.len < 6u64 { return .None }
+    let base = info.name_tbl.offset
+    let end = base + info.name_tbl.len
+    let count = read_u16_be(bytes, base + 2u64).to_u64()
+    let str_off = base + read_u16_be(bytes, base + 4u64).to_u64()
+    if base + 6u64 + count * 12u64 > end || str_off > end { return .None }
+    let fallback: Option<str> = .None
+    for i in 0u64..count {
+        let rec = base + 6u64 + i * 12u64
+        let plat = read_u16_be(bytes, rec)
+        let enc = read_u16_be(bytes, rec + 2u64)
+        let nid = read_u16_be(bytes, rec + 6u64)
+        if nid != wanted_id { continue }
+        let slen = read_u16_be(bytes, rec + 8u64).to_u64()
+        let soff = str_off + read_u16_be(bytes, rec + 10u64).to_u64()
+        if soff > end || slen > end - soff || slen == 0u64 { continue }
+        if (plat == 3u16 && (enc == 1u16 || enc == 10u16)) || plat == 0u16 {
+            // Decode UTF-16BE
+            let out = std.bytes.Bytes.with_capacity(slen)
+            let p: u64 = 0u64
+            while p + 1u64 < slen {
+                let u = read_u16_be(bytes, soff + p).to_u32()
+                p += 2u64
+                if u >= 0xd800u32 && u <= 0xdbffu32 && p + 1u64 < slen {
+                    let lo = read_u16_be(bytes, soff + p).to_u32()
+                    if lo >= 0xdc00u32 && lo <= 0xdfffu32 {
+                        p += 2u64
+                        let cp = 0x10000u32 + ((u - 0xd800u32) << 10u32) + (lo - 0xdc00u32)
+                        push_utf8_cp(mut out, cp)
+                        continue
+                    }
+                }
+                push_utf8_cp(mut out, u)
+            }
+            return .Some(std.text.from_utf8_lossy(out.view_of()))
+        } else if plat == 1u16 && enc == 0u16 && (fallback is .None) {
+            fallback = .Some(std.text.from_utf8_lossy(bytes[soff..(soff + slen)]))
+        }
+    }
+    fallback
+}
+
+pub fn SfntInfo.family_name(info: SfntInfo, bytes: [u8]) -> Option<str> {
+    match info.name_record(bytes, 16u16) {
+        .Some(s) => .Some(s)
+        .None => info.name_record(bytes, 1u16)
+    }
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp <= 0x10ffffu32 {
+        out.push_byte((0xf0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
     }
 }
 
@@ -306,32 +478,113 @@ pub fn SfntInfo.glyph_index(info: SfntInfo, bytes: [u8], cp: u32) -> u16 {
     0u16
 }
 
+priv fn read_u24_be(bytes: [u8], off: u64) -> u32 {
+    (bytes[off].to_u32() << 16u32) | (bytes[off + 1u64].to_u32() << 8u32) | bytes[off + 2u64].to_u32()
+}
+
+/// Looks up a Unicode Variation Sequence `(base_cp, selector_cp)` in `cmap` Format 14 subtables.
+/// Returns `.Some(gid)` for non-default UVS mapping or default UVS fallback, `.None` if not in UVS table.
+pub fn SfntInfo.glyph_index_variation(info: SfntInfo, bytes: [u8], cp: u32, selector: u32) -> Option<u16> {
+    if info.cmap.len < 4u64 { return .None }
+    let base = info.cmap.offset
+    let end = base + info.cmap.len
+    let num_tables = read_u16_be(bytes, base + 2u64).to_u64()
+    if 4u64 + num_tables * 8u64 > info.cmap.len { return .None }
+    for i in 0u64..num_tables {
+        let rec = base + 4u64 + i * 8u64
+        let sub_rel = read_u32_be(bytes, rec + 4u64).to_u64()
+        if sub_rel + 10u64 > info.cmap.len { continue }
+        let sub = base + sub_rel
+        if read_u16_be(bytes, sub) != 14u16 { continue }
+        let n_vars = read_u32_be(bytes, sub + 6u64).to_u64()
+        if sub + 10u64 + n_vars * 11u64 > end { continue }
+        // Binary search variation selector record
+        let lo: u64 = 0u64
+        let hi: u64 = n_vars
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            let vs = read_u24_be(bytes, sub + 10u64 + mid * 11u64)
+            if vs < selector { lo = mid + 1u64 } else { hi = mid }
+        }
+        if lo >= n_vars { continue }
+        let vrec = sub + 10u64 + lo * 11u64
+        if read_u24_be(bytes, vrec) != selector { continue }
+        let def_off = read_u32_be(bytes, vrec + 3u64).to_u64()
+        let nondef_off = read_u32_be(bytes, vrec + 7u64).to_u64()
+        if nondef_off != 0u64 && sub + nondef_off + 4u64 <= end {
+            let nd = sub + nondef_off
+            let n_map = read_u32_be(bytes, nd).to_u64()
+            if nd + 4u64 + n_map * 5u64 <= end {
+                let mlo: u64 = 0u64
+                let mhi: u64 = n_map
+                while mlo < mhi {
+                    let mm = mlo + (mhi - mlo) / 2u64
+                    let uv = read_u24_be(bytes, nd + 4u64 + mm * 5u64)
+                    if uv < cp { mlo = mm + 1u64 } else { mhi = mm }
+                }
+                if mlo < n_map {
+                    let me = nd + 4u64 + mlo * 5u64
+                    if read_u24_be(bytes, me) == cp {
+                        let gid = read_u16_be(bytes, me + 3u64)
+                        if gid < info.num_glyphs { return .Some(gid) }
+                    }
+                }
+            }
+        }
+        if def_off != 0u64 && sub + def_off + 4u64 <= end {
+            let dt = sub + def_off
+            let n_rng = read_u32_be(bytes, dt).to_u64()
+            if dt + 4u64 + n_rng * 4u64 <= end {
+                let rlo: u64 = 0u64
+                let rhi: u64 = n_rng
+                while rlo < rhi {
+                    let rm = rlo + (rhi - rlo) / 2u64
+                    let re = dt + 4u64 + rm * 4u64
+                    let s_cp = read_u24_be(bytes, re)
+                    let cnt = bytes[re + 3u64].to_u32()
+                    if s_cp + cnt < cp { rlo = rm + 1u64 } else { rhi = rm }
+                }
+                if rlo < n_rng {
+                    let re = dt + 4u64 + rlo * 4u64
+                    let s_cp = read_u24_be(bytes, re)
+                    let cnt = bytes[re + 3u64].to_u32()
+                    if cp >= s_cp && cp <= s_cp + cnt {
+                        let gid = info.glyph_index(bytes, cp)
+                        if gid != 0u16 { return .Some(gid) }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
 // ---------------------------------------------------------------------------
 // Exact `fontdue 0.9.5` Pen & Batch Analytical Rasterizer (`outline.rs`)
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Show)
-priv struct Place {
-    metrics: GlyphMetrics
-    scale: f32
-    offset: [f32; 2]
+pub struct Place {
+    pub metrics: GlyphMetrics
+    pub scale: f32
+    pub offset: [f32; 2]
 }
 
-priv struct Pen {
-    glyph: Option<u16>
-    upright: Vec<[f32; 4]>
-    slanted: Vec<[f32; 4]>
-    min_xy: [f32; 2]
-    max_xy: [f32; 2]
-    area: f32
-    max_area: f32
-    far: f32
-    start: [f32; 2]
-    at: [f32; 2]
-    canvas: Vec<f32>
+pub struct Pen {
+    pub glyph: Option<u16>
+    pub upright: Vec<[f32; 4]>
+    pub slanted: Vec<[f32; 4]>
+    pub min_xy: [f32; 2]
+    pub max_xy: [f32; 2]
+    pub area: f32
+    pub max_area: f32
+    pub far: f32
+    pub start: [f32; 2]
+    pub at: [f32; 2]
+    pub canvas: Vec<f32>
 }
 
-priv fn Pen.new(units: f32) -> Pen {
+pub fn Pen.new(units: f32) -> Pen {
     Pen {
         glyph: .None
         upright: Vec.new<[f32; 4]>()
@@ -369,12 +622,12 @@ priv fn Pen.push_line(mut pen: Pen, a: [f32; 2], b: [f32; 2]) {
     }
 }
 
-priv fn Pen.move_to(mut pen: Pen, x: f32, y: f32) {
+pub fn Pen.move_to(mut pen: Pen, x: f32, y: f32) {
     pen.start = [x, y]
     pen.at = [x, y]
 }
 
-priv fn Pen.line_to(mut pen: Pen, x: f32, y: f32) {
+pub fn Pen.line_to(mut pen: Pen, x: f32, y: f32) {
     pen.push_line(pen.at, [x, y])
     pen.at = [x, y]
 }
@@ -405,7 +658,7 @@ priv fn Pen.curve_quad(
     }
 }
 
-priv fn Pen.quad_to(mut pen: Pen, bx: f32, by: f32, cx: f32, cy: f32) {
+pub fn Pen.quad_to(mut pen: Pen, bx: f32, by: f32, cx: f32, cy: f32) {
     let ax = pen.at[0u64]
     let ay = pen.at[1u64]
     pen.at = [cx, cy]
@@ -465,14 +718,14 @@ priv fn Pen.curve_cubic(
     }
 }
 
-priv fn Pen.curve_to(mut pen: Pen, bx: f32, by: f32, cx: f32, cy: f32, dx: f32, dy: f32) {
+pub fn Pen.curve_to(mut pen: Pen, bx: f32, by: f32, cx: f32, cy: f32, dx: f32, dy: f32) {
     let ax = pen.at[0u64]
     let ay = pen.at[1u64]
     pen.curve_cubic(ax, ay, bx, by, cx, cy, dx, dy, [ax, ay], 0.0f32, [dx, dy], 1.0f32, 0u32)
     pen.at = [dx, dy]
 }
 
-priv fn Pen.close(mut pen: Pen) {
+pub fn Pen.close(mut pen: Pen) {
     if std.f32.to_bits(pen.start[0u64]) != std.f32.to_bits(pen.at[0u64])
         || std.f32.to_bits(pen.start[1u64]) != std.f32.to_bits(pen.at[1u64])
     {
@@ -481,7 +734,7 @@ priv fn Pen.close(mut pen: Pen) {
     pen.at = pen.start
 }
 
-priv fn Pen.measure(mut pen: Pen) {
+pub fn Pen.measure(mut pen: Pen) {
     let mn: [f32; 4] = [F32_INF, F32_INF, F32_INF, F32_INF]
     let mx: [f32; 4] = [-F32_INF, -F32_INF, -F32_INF, -F32_INF]
     for i in 0u64..pen.upright.len() {
@@ -507,7 +760,7 @@ priv fn Pen.measure(mut pen: Pen) {
     }
 }
 
-priv fn Pen.place(pen: Pen, scale: f32) -> Place {
+pub fn Pen.place(pen: Pen, scale: f32) -> Place {
     let sx = (pen.max_xy[0u64] - pen.min_xy[0u64]) * scale
     let sy = (pen.max_xy[1u64] - pen.min_xy[1u64]) * scale
     let x = pen.min_xy[0u64] * scale
@@ -695,7 +948,7 @@ priv fn Pen.draw_lines_group(lines: [ [f32; 4] ], upright: bool, corner: [f32; 2
     }
 }
 
-priv fn Pen.draw(mut pen: Pen, place: Place) -> Vec<u8> {
+pub fn Pen.draw(mut pen: Pen, place: Place) -> Vec<u8> {
     let w = place.metrics.width
     let h = place.metrics.height
     let total = w * h
@@ -736,24 +989,24 @@ priv fn Pen.draw(mut pen: Pen, place: Place) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Show)
-priv struct GlyfXform {
-    a: f32
-    b: f32
-    c: f32
-    d: f32
-    e: f32
-    f: f32
+pub struct GlyfXform {
+    pub a: f32
+    pub b: f32
+    pub c: f32
+    pub d: f32
+    pub e: f32
+    pub f: f32
 }
 
-priv fn GlyfXform.identity() -> GlyfXform {
+pub fn GlyfXform.identity() -> GlyfXform {
     GlyfXform { a: 1.0f32, b: 0.0f32, c: 0.0f32, d: 1.0f32, e: 0.0f32, f: 0.0f32 }
 }
 
-priv fn GlyfXform.apply(t: GlyfXform, x: f32, y: f32) -> [f32; 2] {
+pub fn GlyfXform.apply(t: GlyfXform, x: f32, y: f32) -> [f32; 2] {
     [t.a * x + t.c * y + t.e, t.b * x + t.d * y + t.f]
 }
 
-priv fn GlyfXform.combine(outer: GlyfXform, inner: GlyfXform) -> GlyfXform {
+pub fn GlyfXform.combine(outer: GlyfXform, inner: GlyfXform) -> GlyfXform {
     GlyfXform {
         a: outer.a * inner.a + outer.c * inner.b
         b: outer.b * inner.a + outer.d * inner.b
@@ -995,6 +1248,480 @@ priv fn read_glyf_outline(info: SfntInfo, bytes: [u8], gid: u16, xform: GlyfXfor
 }
 
 // ---------------------------------------------------------------------------
+// OpenType `CFF ` (PostScript Type 2 CharString) Outline Decoder
+// Supports both Name-keyed and CID-keyed (`FDArray`/`FDSelect`) `.otf` / `.ttc` fonts.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct CffIndex {
+    count: u64
+    off_size: u64
+    offsets_pos: u64
+    data_pos: u64
+    end_pos: u64
+}
+
+priv fn cff_read_offset(bytes: [u8], pos: u64, off_size: u64, limit: u64) -> u64 {
+    if pos + off_size > limit { return 0u64 }
+    let v: u64 = 0u64
+    for i in 0u64..off_size {
+        v = (v << 8u64) | bytes[pos + i].to_u64()
+    }
+    v
+}
+
+priv fn cff_parse_index(bytes: [u8], pos: u64, limit: u64) -> Option<CffIndex> {
+    if pos + 2u64 > limit { return .None }
+    let count = read_u16_be(bytes, pos).to_u64()
+    if count == 0u64 {
+        return .Some(CffIndex { count: 0u64, off_size: 0u64, offsets_pos: pos + 2u64, data_pos: pos + 2u64, end_pos: pos + 2u64 })
+    }
+    if pos + 3u64 > limit { return .None }
+    let off_size = bytes[pos + 2u64].to_u64()
+    if off_size < 1u64 || off_size > 4u64 { return .None }
+    let offsets_pos = pos + 3u64
+    let offsets_bytes = (count + 1u64) * off_size
+    if offsets_pos + offsets_bytes > limit { return .None }
+    let data_pos = offsets_pos + offsets_bytes
+    let last_off = cff_read_offset(bytes, offsets_pos + count * off_size, off_size, limit)
+    if last_off < 1u64 || data_pos + (last_off - 1u64) > limit { return .None }
+    .Some(CffIndex { count, off_size, offsets_pos, data_pos, end_pos: data_pos + (last_off - 1u64) })
+}
+
+priv fn cff_index_item(idx: CffIndex, bytes: [u8], i: u64, limit: u64) -> Option<TableSpan> {
+    if i >= idx.count { return .None }
+    let o0 = cff_read_offset(bytes, idx.offsets_pos + i * idx.off_size, idx.off_size, limit)
+    let o1 = cff_read_offset(bytes, idx.offsets_pos + (i + 1u64) * idx.off_size, idx.off_size, limit)
+    if o0 < 1u64 || o1 < o0 { return .None }
+    let s = idx.data_pos + (o0 - 1u64)
+    let len = o1 - o0
+    if s > limit || len > limit - s { return .None }
+    .Some(TableSpan { offset: s, len })
+}
+
+priv fn cff_dict_scan(
+    bytes: [u8],
+    span: TableSpan,
+    want_op: u16,
+) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    let stack = Vec.new<i64>()
+    let p = span.offset
+    let end = span.offset + span.len
+    while p < end {
+        let b0 = bytes[p]
+        if b0 <= 21u8 {
+            let op: u16 = b0.to_u16()
+            p += 1u64
+            if b0 == 12u8 && p < end {
+                op = 0x0c00u16 | bytes[p].to_u16()
+                p += 1u64
+            }
+            if op == want_op {
+                out.clear()
+                for k in 0u64..stack.len() { out.push(stack[k]) }
+            }
+            stack.clear()
+        } else if b0 == 28u8 {
+            if p + 3u64 > end { break }
+            stack.push(read_i16_be(bytes, p + 1u64).to_i64())
+            p += 3u64
+        } else if b0 == 29u8 {
+            if p + 5u64 > end { break }
+            let u = read_u32_be(bytes, p + 1u64)
+            stack.push(u.to_i32().to_i64())
+            p += 5u64
+        } else if b0 == 30u8 {
+            // Real number nibbles terminated by 0xF
+            p += 1u64
+            while p < end {
+                let nb = bytes[p]
+                p += 1u64
+                if (nb >> 4u8) == 0x0fu8 || (nb & 0x0fu8) == 0x0fu8 { break }
+            }
+            stack.push(0i64)
+        } else if b0 >= 32u8 && b0 <= 246u8 {
+            stack.push(b0.to_i64() - 139i64)
+            p += 1u64
+        } else if b0 >= 247u8 && b0 <= 250u8 {
+            if p + 2u64 > end { break }
+            stack.push((b0.to_i64() - 247i64) * 256i64 + bytes[p + 1u64].to_i64() + 108i64)
+            p += 2u64
+        } else if b0 >= 251u8 && b0 <= 254u8 {
+            if p + 2u64 > end { break }
+            stack.push(-(b0.to_i64() - 251i64) * 256i64 - bytes[p + 1u64].to_i64() - 108i64)
+            p += 2u64
+        } else {
+            p += 1u64
+        }
+    }
+    out
+}
+
+priv fn cff_fd_select(bytes: [u8], fd_sel_off: u64, limit: u64, gid: u16) -> Option<u64> {
+    if fd_sel_off >= limit { return .None }
+    let fmt = bytes[fd_sel_off]
+    if fmt == 0u8 {
+        let p = fd_sel_off + 1u64 + gid.to_u64()
+        if p >= limit { return .None }
+        return .Some(bytes[p].to_u64())
+    }
+    if fmt == 3u8 {
+        if fd_sel_off + 3u64 > limit { return .None }
+        let n_ranges = read_u16_be(bytes, fd_sel_off + 1u64).to_u64()
+        let arr = fd_sel_off + 3u64
+        if arr + n_ranges * 3u64 + 2u64 > limit { return .None }
+        let sentinel = read_u16_be(bytes, arr + n_ranges * 3u64)
+        if gid >= sentinel { return .None }
+        let lo: u64 = 0u64
+        let hi: u64 = n_ranges
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            let first = read_u16_be(bytes, arr + mid * 3u64)
+            if first <= gid { lo = mid + 1u64 } else { hi = mid }
+        }
+        if lo == 0u64 { return .None }
+        return .Some(bytes[arr + (lo - 1u64) * 3u64 + 2u64].to_u64())
+    }
+    .None
+}
+
+priv fn cff_subr_bias(count: u64) -> i32 {
+    if count < 1240u64 { 107i32 }
+    else if count < 33900u64 { 1131i32 }
+    else { 32768i32 }
+}
+
+priv struct T2State {
+    x: f32
+    y: f32
+    open: bool
+    has_width: bool
+    n_stems: u64
+    stack: Vec<f32>
+    xform: GlyfXform
+    ops_left: u32
+}
+
+priv fn T2State.emit_move(mut st: T2State, mut pen: Pen, dx: f32, dy: f32) {
+    if st.open { pen.close() }
+    st.x += dx
+    st.y += dy
+    let pt = st.xform.apply(st.x, st.y)
+    pen.move_to(pt[0u64], pt[1u64])
+    st.open = true
+}
+
+priv fn T2State.emit_line(mut st: T2State, mut pen: Pen, dx: f32, dy: f32) {
+    st.x += dx
+    st.y += dy
+    let pt = st.xform.apply(st.x, st.y)
+    pen.line_to(pt[0u64], pt[1u64])
+}
+
+priv fn T2State.emit_curve(mut st: T2State, mut pen: Pen, dx1: f32, dy1: f32, dx2: f32, dy2: f32, dx3: f32, dy3: f32) {
+    let x1 = st.x + dx1; let y1 = st.y + dy1
+    let x2 = x1 + dx2; let y2 = y1 + dy2
+    let x3 = x2 + dx3; let y3 = y2 + dy3
+    st.x = x3; st.y = y3
+    let p1 = st.xform.apply(x1, y1)
+    let p2 = st.xform.apply(x2, y2)
+    let p3 = st.xform.apply(x3, y3)
+    pen.curve_to(p1[0u64], p1[1u64], p2[0u64], p2[1u64], p3[0u64], p3[1u64])
+}
+
+priv fn t2_exec(
+    bytes: [u8],
+    span: TableSpan,
+    gsubrs: CffIndex,
+    lsubrs: CffIndex,
+    cff_end: u64,
+    depth: u32,
+    mut st: T2State,
+    mut pen: Pen,
+) -> bool {
+    if depth > 10u32 || st.ops_left == 0u32 { return false }
+    let p = span.offset
+    let end = span.offset + span.len
+    while p < end && st.ops_left > 0u32 {
+        st.ops_left -= 1u32
+        let b0 = bytes[p]
+        if b0 >= 32u8 {
+            if b0 <= 246u8 {
+                st.stack.push((b0.to_i32() - 139i32).to_f32())
+                p += 1u64
+            } else if b0 <= 250u8 {
+                if p + 2u64 > end { return false }
+                let v = (b0.to_i32() - 247i32) * 256i32 + bytes[p + 1u64].to_i32() + 108i32
+                st.stack.push(v.to_f32())
+                p += 2u64
+            } else if b0 <= 254u8 {
+                if p + 2u64 > end { return false }
+                let v = -(b0.to_i32() - 251i32) * 256i32 - bytes[p + 1u64].to_i32() - 108i32
+                st.stack.push(v.to_f32())
+                p += 2u64
+            } else {
+                // 255: 16.16 fixed
+                if p + 5u64 > end { return false }
+                let raw = read_u32_be(bytes, p + 1u64).to_i32()
+                st.stack.push(raw.to_f32() / 65536.0f32)
+                p += 5u64
+            }
+            continue
+        }
+        if b0 == 28u8 {
+            if p + 3u64 > end { return false }
+            st.stack.push(read_i16_be(bytes, p + 1u64).to_f32())
+            p += 3u64
+            continue
+        }
+        p += 1u64
+        let n = st.stack.len()
+        if b0 == 1u8 || b0 == 3u8 || b0 == 18u8 || b0 == 23u8 {
+            // hstem / vstem / hstemhm / vstemhm
+            if !st.has_width && (n & 1u64) == 1u64 { st.has_width = true }
+            st.n_stems += n / 2u64
+            st.stack.clear()
+        } else if b0 == 19u8 || b0 == 20u8 {
+            // hintmask / cntrmask
+            if !st.has_width && (n & 1u64) == 1u64 { st.has_width = true }
+            st.n_stems += n / 2u64
+            st.stack.clear()
+            let mask_bytes = (st.n_stems + 7u64) / 8u64
+            if p + mask_bytes > end { return false }
+            p += mask_bytes
+        } else if b0 == 4u8 {
+            // vmoveto
+            let off: u64 = if !st.has_width && n > 1u64 { st.has_width = true; 1u64 } else { 0u64 }
+            if off < n { st.emit_move(mut pen, 0.0f32, st.stack[off]) }
+            st.stack.clear()
+        } else if b0 == 22u8 {
+            // hmoveto
+            let off: u64 = if !st.has_width && n > 1u64 { st.has_width = true; 1u64 } else { 0u64 }
+            if off < n { st.emit_move(mut pen, st.stack[off], 0.0f32) }
+            st.stack.clear()
+        } else if b0 == 21u8 {
+            // rmoveto
+            let off: u64 = if !st.has_width && n > 2u64 { st.has_width = true; 1u64 } else { 0u64 }
+            if off + 1u64 < n { st.emit_move(mut pen, st.stack[off], st.stack[off + 1u64]) }
+            st.stack.clear()
+        } else if b0 == 5u8 {
+            // rlineto
+            let i: u64 = 0u64
+            while i + 1u64 < n {
+                st.emit_line(mut pen, st.stack[i], st.stack[i + 1u64])
+                i += 2u64
+            }
+            st.stack.clear()
+        } else if b0 == 6u8 || b0 == 7u8 {
+            // hlineto / vlineto
+            let horiz = b0 == 6u8
+            for i in 0u64..n {
+                if horiz { st.emit_line(mut pen, st.stack[i], 0.0f32) }
+                else { st.emit_line(mut pen, 0.0f32, st.stack[i]) }
+                horiz = !horiz
+            }
+            st.stack.clear()
+        } else if b0 == 8u8 {
+            // rrcurveto
+            let i: u64 = 0u64
+            while i + 5u64 < n {
+                st.emit_curve(mut pen, st.stack[i], st.stack[i + 1u64], st.stack[i + 2u64], st.stack[i + 3u64], st.stack[i + 4u64], st.stack[i + 5u64])
+                i += 6u64
+            }
+            st.stack.clear()
+        } else if b0 == 24u8 {
+            // rcurveline
+            let i: u64 = 0u64
+            while i + 7u64 < n {
+                st.emit_curve(mut pen, st.stack[i], st.stack[i + 1u64], st.stack[i + 2u64], st.stack[i + 3u64], st.stack[i + 4u64], st.stack[i + 5u64])
+                i += 6u64
+            }
+            if i + 1u64 < n { st.emit_line(mut pen, st.stack[i], st.stack[i + 1u64]) }
+            st.stack.clear()
+        } else if b0 == 25u8 {
+            // rlinecurve
+            let i: u64 = 0u64
+            while i + 7u64 < n {
+                st.emit_line(mut pen, st.stack[i], st.stack[i + 1u64])
+                i += 2u64
+            }
+            if i + 5u64 < n {
+                st.emit_curve(mut pen, st.stack[i], st.stack[i + 1u64], st.stack[i + 2u64], st.stack[i + 3u64], st.stack[i + 4u64], st.stack[i + 5u64])
+            }
+            st.stack.clear()
+        } else if b0 == 26u8 {
+            // vvcurveto
+            let i: u64 = 0u64
+            let dx1 = if (n & 1u64) == 1u64 { i = 1u64; st.stack[0u64] } else { 0.0f32 }
+            while i + 3u64 < n {
+                st.emit_curve(mut pen, dx1, st.stack[i], st.stack[i + 1u64], st.stack[i + 2u64], 0.0f32, st.stack[i + 3u64])
+                dx1 = 0.0f32
+                i += 4u64
+            }
+            st.stack.clear()
+        } else if b0 == 27u8 {
+            // hhcurveto
+            let i: u64 = 0u64
+            let dy1 = if (n & 1u64) == 1u64 { i = 1u64; st.stack[0u64] } else { 0.0f32 }
+            while i + 3u64 < n {
+                st.emit_curve(mut pen, st.stack[i], dy1, st.stack[i + 1u64], st.stack[i + 2u64], st.stack[i + 3u64], 0.0f32)
+                dy1 = 0.0f32
+                i += 4u64
+            }
+            st.stack.clear()
+        } else if b0 == 30u8 || b0 == 31u8 {
+            // vhcurveto / hvcurveto
+            let vert = b0 == 30u8
+            let i: u64 = 0u64
+            while i + 3u64 < n {
+                let last_extra = (n - i) == 5u64
+                if vert {
+                    let dx3 = if last_extra { st.stack[i + 4u64] } else { 0.0f32 }
+                    st.emit_curve(mut pen, 0.0f32, st.stack[i], st.stack[i + 1u64], st.stack[i + 2u64], st.stack[i + 3u64], dx3)
+                } else {
+                    let dy3 = if last_extra { st.stack[i + 4u64] } else { 0.0f32 }
+                    st.emit_curve(mut pen, st.stack[i], 0.0f32, st.stack[i + 1u64], st.stack[i + 2u64], dy3, st.stack[i + 3u64])
+                }
+                i += if last_extra { 5u64 } else { 4u64 }
+                vert = !vert
+            }
+            st.stack.clear()
+        } else if b0 == 10u8 || b0 == 29u8 {
+            // callsubr / callgsubr
+            if n == 0u64 { return false }
+            let raw_idx = st.stack.pop() catch { NotFound => return false }
+            let sub_idx_tbl = if b0 == 10u8 { lsubrs } else { gsubrs }
+            let idx_i = raw_idx.to_i32() + cff_subr_bias(sub_idx_tbl.count)
+            if idx_i < 0i32 { return false }
+            match cff_index_item(sub_idx_tbl, bytes, idx_i.to_u64(), cff_end) {
+                .Some(sub_span) => {
+                    if !t2_exec(bytes, sub_span, gsubrs, lsubrs, cff_end, depth + 1u32, mut st, mut pen) {
+                        return false
+                    }
+                }
+                .None => return false
+            }
+        } else if b0 == 11u8 {
+            // return
+            return true
+        } else if b0 == 14u8 {
+            // endchar
+            if st.open { pen.close(); st.open = false }
+            st.stack.clear()
+            return false
+        } else if b0 == 12u8 {
+            // Two-byte escape operator
+            if p >= end { return false }
+            let esc = bytes[p]
+            p += 1u64
+            if esc == 34u8 && n >= 7u64 {
+                // hflex
+                st.emit_curve(mut pen, st.stack[0u64], 0.0f32, st.stack[1u64], st.stack[2u64], st.stack[3u64], 0.0f32)
+                st.emit_curve(mut pen, st.stack[4u64], 0.0f32, st.stack[5u64], -st.stack[2u64], st.stack[6u64], 0.0f32)
+                st.stack.clear()
+            } else if esc == 35u8 && n >= 13u64 {
+                // flex
+                st.emit_curve(mut pen, st.stack[0u64], st.stack[1u64], st.stack[2u64], st.stack[3u64], st.stack[4u64], st.stack[5u64])
+                st.emit_curve(mut pen, st.stack[6u64], st.stack[7u64], st.stack[8u64], st.stack[9u64], st.stack[10u64], st.stack[11u64])
+                st.stack.clear()
+            } else if esc == 36u8 && n >= 9u64 {
+                // hflex1
+                let dy_sum = st.stack[1u64] + st.stack[3u64] + st.stack[7u64]
+                st.emit_curve(mut pen, st.stack[0u64], st.stack[1u64], st.stack[2u64], st.stack[3u64], st.stack[4u64], 0.0f32)
+                st.emit_curve(mut pen, st.stack[5u64], 0.0f32, st.stack[6u64], st.stack[7u64], st.stack[8u64], -dy_sum)
+                st.stack.clear()
+            } else if esc == 37u8 && n >= 11u64 {
+                // flex1
+                let dx_sum = st.stack[0u64] + st.stack[2u64] + st.stack[4u64] + st.stack[6u64] + st.stack[8u64]
+                let dy_sum = st.stack[1u64] + st.stack[3u64] + st.stack[5u64] + st.stack[7u64] + st.stack[9u64]
+                let (dx6, dy6) = if std.f32.abs(dx_sum) > std.f32.abs(dy_sum) {
+                    (st.stack[10u64], -dy_sum)
+                } else {
+                    (-dx_sum, st.stack[10u64])
+                }
+                st.emit_curve(mut pen, st.stack[0u64], st.stack[1u64], st.stack[2u64], st.stack[3u64], st.stack[4u64], st.stack[5u64])
+                st.emit_curve(mut pen, st.stack[6u64], st.stack[7u64], st.stack[8u64], st.stack[9u64], dx6, dy6)
+                st.stack.clear()
+            } else {
+                st.stack.clear()
+            }
+        } else {
+            st.stack.clear()
+        }
+    }
+    true
+}
+
+priv fn read_cff_outline(info: SfntInfo, bytes: [u8], gid: u16, xform: GlyfXform, mut pen: Pen) {
+    if info.cff.len < 4u64 { return }
+    let base = info.cff.offset
+    let end = base + info.cff.len
+    if bytes[base] != 1u8 { return }
+    let hdr_size = bytes[base + 2u64].to_u64()
+    if hdr_size < 4u64 || base + hdr_size > end { return }
+    let name_idx = match cff_parse_index(bytes, base + hdr_size, end) { .Some(v) => v, .None => return }
+    let top_idx = match cff_parse_index(bytes, name_idx.end_pos, end) { .Some(v) => v, .None => return }
+    let str_idx = match cff_parse_index(bytes, top_idx.end_pos, end) { .Some(v) => v, .None => return }
+    let gsubr_idx = match cff_parse_index(bytes, str_idx.end_pos, end) { .Some(v) => v, .None => return }
+    let top_span = match cff_index_item(top_idx, bytes, 0u64, end) { .Some(s) => s, .None => return }
+
+    let cs_ops = cff_dict_scan(bytes, top_span, 17u16) // CharStrings
+    if cs_ops.len() == 0u64 || cs_ops[0u64] < 0i64 { return }
+    let cs_off = base + cs_ops[0u64].to_u64()
+    let cs_idx = match cff_parse_index(bytes, cs_off, end) { .Some(v) => v, .None => return }
+    let glyph_cs = match cff_index_item(cs_idx, bytes, gid.to_u64(), end) { .Some(s) => s, .None => return }
+
+    // Locate Private DICT (either top-level Private or CID FDArray/FDSelect)
+    let priv_size: u64 = 0u64
+    let priv_off: u64 = 0u64
+    let fd_arr_ops = cff_dict_scan(bytes, top_span, 0x0c24u16) // 12 36 FDArray
+    let fd_sel_ops = cff_dict_scan(bytes, top_span, 0x0c25u16) // 12 37 FDSelect
+    if fd_arr_ops.len() > 0u64 && fd_sel_ops.len() > 0u64 && fd_arr_ops[0u64] >= 0i64 && fd_sel_ops[0u64] >= 0i64 {
+        if cff_fd_select(bytes, base + fd_sel_ops[0u64].to_u64(), end, gid) is .Some(fd_i) {
+            if cff_parse_index(bytes, base + fd_arr_ops[0u64].to_u64(), end) is .Some(fd_idx) {
+                if cff_index_item(fd_idx, bytes, fd_i, end) is .Some(fd_dict) {
+                    let p_ops = cff_dict_scan(bytes, fd_dict, 18u16)
+                    if p_ops.len() >= 2u64 && p_ops[0u64] > 0i64 && p_ops[1u64] >= 0i64 {
+                        priv_size = p_ops[0u64].to_u64()
+                        priv_off = base + p_ops[1u64].to_u64()
+                    }
+                }
+            }
+        }
+    } else {
+        let p_ops = cff_dict_scan(bytes, top_span, 18u16) // Private: size, offset
+        if p_ops.len() >= 2u64 && p_ops[0u64] > 0i64 && p_ops[1u64] >= 0i64 {
+            priv_size = p_ops[0u64].to_u64()
+            priv_off = base + p_ops[1u64].to_u64()
+        }
+    }
+
+    let lsubr_idx = CffIndex { count: 0u64, off_size: 0u64, offsets_pos: end, data_pos: end, end_pos: end }
+    if priv_size > 0u64 && priv_off + priv_size <= end {
+        let sub_ops = cff_dict_scan(bytes, TableSpan { offset: priv_off, len: priv_size }, 19u16) // Subrs
+        if sub_ops.len() > 0u64 && sub_ops[0u64] > 0i64 {
+            if cff_parse_index(bytes, priv_off + sub_ops[0u64].to_u64(), end) is .Some(ls) {
+                lsubr_idx = ls
+            }
+        }
+    }
+
+    let st = T2State {
+        x: 0.0f32
+        y: 0.0f32
+        open: false
+        has_width: false
+        n_stems: 0u64
+        stack: Vec.with_capacity<f32>(48u64)
+        xform
+        ops_left: 65536u32
+    }
+    let _ = t2_exec(bytes, glyph_cs, gsubr_idx, lsubr_idx, end, 0u32, mut st, mut pen)
+    if st.open { pen.close() }
+}
+
+// ---------------------------------------------------------------------------
 // Public `Outlines` Rasterizer Interface
 // ---------------------------------------------------------------------------
 
@@ -1005,7 +1732,11 @@ pub struct Outlines {
 }
 
 pub fn Outlines.new(move bytes: Vec<u8>, name: str) -> Outlines fails { UiError } {
-    let info = SfntInfo.parse(bytes.view_of(), name)?
+    Outlines.new_face(move bytes, name, 0u32)?
+}
+
+pub fn Outlines.new_face(move bytes: Vec<u8>, name: str, face_index: u32) -> Outlines fails { UiError } {
+    let info = SfntInfo.parse_face(bytes.view_of(), name, face_index)?
     let units = info.units_per_em.to_f32()
     Outlines {
         bytes
@@ -1022,12 +1753,24 @@ pub fn Outlines.index(o: Outlines, cp: u32) -> u16 {
     o.info.glyph_index(o.bytes.view_of(), cp)
 }
 
-priv fn Outlines.build_pen(o: Outlines, id: u16) -> Pen {
+pub fn Outlines.index_variation(o: Outlines, cp: u32, selector: u32) -> Option<u16> {
+    o.info.glyph_index_variation(o.bytes.view_of(), cp, selector)
+}
+
+priv fn Outlines.build_pen_xform(o: Outlines, id: u16, xform: GlyfXform) -> Pen {
     let pen = Pen.new(o.units)
     pen.glyph = .Some(id)
-    read_glyf_outline(o.info, o.bytes.view_of(), id, GlyfXform.identity(), 0u32, mut pen)
+    if o.info.glyf.len > 0u64 && o.info.loca.len > 0u64 {
+        read_glyf_outline(o.info, o.bytes.view_of(), id, xform, 0u32, mut pen)
+    } else if o.info.cff.len > 0u64 {
+        read_cff_outline(o.info, o.bytes.view_of(), id, xform, mut pen)
+    }
     pen.measure()
     pen
+}
+
+priv fn Outlines.build_pen(o: Outlines, id: u16) -> Pen {
+    o.build_pen_xform(id, GlyfXform.identity())
 }
 
 pub fn Outlines.metrics(o: Outlines, id: u16, px: f32) -> GlyphMetrics {
@@ -1039,6 +1782,14 @@ pub fn Outlines.metrics(o: Outlines, id: u16, px: f32) -> GlyphMetrics {
 pub fn Outlines.mask(o: Outlines, id: u16, px: f32) -> (GlyphMetrics, Vec<u8>) {
     if px <= 0.0f32 { return (GlyphMetrics.zero(), Vec.new<u8>()) }
     let pen = o.build_pen(id)
+    let place = pen.place(px / o.units)
+    let mask = pen.draw(place)
+    (place.metrics, mask)
+}
+
+pub fn Outlines.mask_xform(o: Outlines, id: u16, px: f32, xform: GlyfXform) -> (GlyphMetrics, Vec<u8>) {
+    if px <= 0.0f32 { return (GlyphMetrics.zero(), Vec.new<u8>()) }
+    let pen = o.build_pen_xform(id, xform)
     let place = pen.place(px / o.units)
     let mask = pen.draw(place)
     (place.metrics, mask)

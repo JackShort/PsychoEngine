@@ -9,8 +9,8 @@ export function connect(bindings){player=bindings}
 // then answer at once, without waiting for the worker.
 async function instantiate(module){
   const bindings=await import('./player.js')
-  if(typeof bindings.initSync==='function')bindings.initSync({module})
-  else await bindings.default({module})
+  if(typeof bindings.default==='function')await bindings.default({module})
+  else if(typeof bindings.initSync==='function')bindings.initSync({module})
   connect(bindings)
 }
 // Listen to a runtime worker. Its first `world` message carries the compiled
@@ -245,6 +245,8 @@ export class PlayCursor {
     this.lost=lost
     this.report=report
     this.mode='visible'
+    this.held=null
+    this.restore=null
     this.active=false
     this.armed=false
     this.acquired=false
@@ -263,8 +265,50 @@ export class PlayCursor {
     return {mode:this.mode,actual:this.locked?'captured':this.active&&this.mode!=='visible'?'hidden':'visible',
             supported:this.supported,locked:this.locked,pending:!!this.pending,error:this.error,attempts:this.attempts}
   }
-  set(mode){
+  // Unlike persistent FPS capture, a held UI drag needs its matching up
+  // event and a continuous position, even beyond a screen edge. Track the
+  // physical press before worker feedback so a late command after up is inert.
+  press(event){
+    if(event.pointerType!=='mouse'||this.locked)return
+    if(event.type==='pointerdown'){
+      this.held={id:event.pointerId,button:event.button,x:event.clientX,y:event.clientY}
+    }else if(this.held?.id===event.pointerId){
+      if(event.type==='pointermove'){
+        this.held.x=event.clientX
+        this.held.y=event.clientY
+      }else if(event.type==='pointercancel'||event.type==='pointerup'){
+        this.endDrag(this.held.button)
+      }
+    }
+  }
+  drag(button){
+    if(!this.active||this.held?.button!==button||this.mode==='captured')return
+    this.restore=this.mode
+    this.set('captured',true)
+    if(!this.pending&&!this.locked)this.restoreMode()
+  }
+  restoreMode(){
+    if(this.restore===null)return
+    const mode=this.restore
+    this.restore=null
+    this.set(mode)
+  }
+  dragBy(dx,dy){
+    if(!this.locked||this.restore===null||!this.held)return
+    this.held.x+=dx
+    this.held.y+=dy
+    return {...this.held}
+  }
+  endDrag(button){
+    if(!this.held||this.held.button!==button)return
+    const up=this.locked&&this.restore!==null?this.held:null
+    this.held=null
+    this.restoreMode()
+    return up
+  }
+  set(mode,temporary=false){
     if(!cursorModes.includes(mode))return false
+    if(!temporary)this.restore=null
     if(mode!==this.mode){
       if(this.mode==='captured')this.unlock()
       this.mode=mode
@@ -315,6 +359,7 @@ export class PlayCursor {
     if(request.generation!==this.generation)return
     this.error=name
     this.report(this.read())
+    this.restoreMode()
   }
   changed(){
     if(this.owns){
@@ -342,6 +387,9 @@ export class PlayCursor {
     if(this.owns)this.doc.exitPointerLock()
   }
   release(){
+    if(this.restore!==null)this.mode=this.restore
+    this.restore=null
+    this.held=null
     this.active=false
     this.armed=false
     this.error=null

@@ -1,47 +1,83 @@
-// Pure-Venom authoring script converted from `examples/programs/network-check.psy` (`caps: []`, `@deterministic`).
-// Two Periastron clients share one flight deck without editing game rules.
+// Pure-Venom two-client rollback & fault-injection network check (`examples/programs/network-check.venom`, `caps: []`, `@deterministic`).
+// Opens a 2-seat Periastron session (pilot + lossy systems peer), checks local prediction vs server state,
+// verifies rollback convergence after delayed input, injects a presentation fault at tick 18, and audits repair.
 
-@derive(Copy, Eq, Show)
-pub struct SceneRig {
-    pub eye: Vec3
-    pub target: Vec3
-    pub fov: f32
-    pub sun: Vec3
+@deterministic
+pub fn verify_prediction(pred_tick: u64, pred_digest: str, actual_digest: str, pred_move_x: i64, actual_status: str) -> Result<bool, str> {
+    if pred_tick != 1u64 || pred_digest == actual_digest || pred_move_x != 900i64 || actual_status != "missing" {
+        return .Err("Expected local prediction before the input reached the server")
+    }
+    .Ok(true)
 }
 
 @deterministic
-pub fn default_rig() -> SceneRig {
-    SceneRig {
-        eye: Vec3.new(0.0f32, 4.0f32, 10.0f32)
-        target: Vec3.new(0.0f32, 1.0f32, 0.0f32)
-        fov: 50.0f32
-        sun: Vec3.new(-0.5f32, 0.8f32, 0.4f32)
+pub fn verify_convergence(confirmed_tick: u64, converged: bool, rollbacks: u64, mismatches: u64) -> Result<bool, str> {
+    if confirmed_tick != 16u64 || !converged || rollbacks == 0u64 || mismatches != 0u64 {
+        return .Err("Clients did not converge after the delayed input")
     }
+    .Ok(true)
 }
 
-priv fn push_payload(mut out: std.bytes.Bytes) {
-    out.push_str("{\"script\":\"examples/programs/network-check.venom\",\"name\":\"network-check\",\"opCount\":8,\"entityCount\":0,\"routes\":[],\"calls\":[{\"op\":\"network.open\",\"args\":{\"build\":\"build_0\",\"seed\":41,\"snapshotTicks\":2,\"maxPrediction\":8,\"lagT")
-    out.push_str("icks\":30,\"seats\":[{\"axes\":[\"moveX\",\"moveY\",\"lookX\",\"lookY\",\"lift\",\"boost\"],\"entities\":[\"flight\"]},{\"axes\":[\"track\",\"fire\"]}],\"requestKey\":\"network-check/net/open\"}},{\"op\":\"network.join\",\"args\":{\"client\":\"pilot\",\"seat\":0,")
-    out.push_str("\"interest\":{\"ids\":[\"flight\",\"foe0\"]},\"requestKey\":\"network-check/net/pilot\"}},{\"op\":\"network.join\",\"args\":{\"client\":\"systems\",\"seat\":1,\"interest\":{\"ids\":[\"foe1\"]},\"link\":{\"seed\":127,\"latency\":1,\"jitter\":1,\"loss\":0.24,\"re")
-    out.push_str("try\":2},\"requestKey\":\"network-check/net/systems\"}},{\"op\":\"network.input\",\"args\":{\"client\":\"pilot\",\"tick\":1,\"sequence\":1,\"delayTicks\":9,\"input\":{\"moveX\":0.9,\"lift\":0.5},\"requestKey\":\"network-check/net/delay\"}},{\"op\":\"netw")
-    out.push_str("ork.input\",\"args\":{\"client\":\"systems\",\"tick\":1,\"sequence\":1,\"input\":{\"track\":1,\"fire\":1},\"requestKey\":\"network-check/net/remote\"}},{\"op\":\"network.advance\",\"args\":{\"ticks\":1,\"requestKey\":\"network-check/net/first\"}},{\"op\":")
-    out.push_str("\"network.inspect\",\"args\":{\"client\":\"pilot\",\"view\":\"predicted\",\"fields\":[\"/play/controls/moveX\",\"/play/poses/flight/translation\"]}},{\"op\":\"network.inspect\",\"args\":{\"fields\":[\"/play/controls/moveX\",\"/play/poses/flight/tran")
-    out.push_str("slation\"]}}]}")
+@deterministic
+pub fn verify_repair(
+    converged: bool,
+    mismatches: u64,
+    first_tick: u64,
+    first_entity: str,
+    first_system: str,
+    first_component: str,
+    first_field: str,
+    same_integrity: bool,
+    same_event_hash: bool,
+) -> Result<bool, str> {
+    if !converged
+        || mismatches != 1u64
+        || first_tick != 18u64
+        || first_entity != "flight"
+        || first_system != "presentation"
+        || first_component != "Transform"
+        || first_field != "translation.x"
+        || !same_integrity
+        || !same_event_hash
+    {
+        return .Err("First divergent field or repaired ledger differs")
+    }
+    .Ok(true)
 }
 
 @deterministic
 pub fn run(state: str, input: str) -> Result<str, str> {
     let _ = state
-    let cur = std.json.Cursor.new(input)
-    let seed = cur.u64_or("seed", 0u64) catch { _ => 0u64 }
-    let rig = default_rig()
-    let look = rig.target - rig.eye
-    let look_dist = look.length()
-    let sun_len = rig.sun.length()
-    let sun_dir = if sun_len > 0.0001f32 { rig.sun * (1.0f32 / sun_len) } else { Vec3.UP }
-    let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("{\"seed\":${seed},\"hasCamera\":false,\"camera\":{\"eye\":[${rig.eye.x},${rig.eye.y},${rig.eye.z}],\"target\":[${rig.target.x},${rig.target.y},${rig.target.z}],\"fov\":${rig.fov},\"distance\":${look_dist}},\"sunDir\":[${sun_dir.x},${sun_dir.y},${sun_dir.z}],\"plan\":")
-    push_payload(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+    let req = std.json.Value.parse(input) catch { _ => return .Err("invalid input JSON") }
+    let build = match req.get_view("build") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let task = match req.get_view("task") { .Some(v) => v.as_str() ?? "network-check", .None => "network-check" }
+    let keep_open = match req.get_view("keepOpen") { .Some(v) => v.as_bool() ?? false, .None => false }
+    let tag = "${task}/net/"
+    let fields = "[\"/play/controls/moveX\",\"/play/poses/flight/translation\"]"
+
+    let calls = std.bytes.Bytes.with_capacity(4096u64)
+    calls.push_str("[{\"op\":\"network.open\",\"args\":{\"build\":${std.json.encode(build)},\"seed\":41,\"snapshotTicks\":2,\"maxPrediction\":8,\"lagTicks\":30,\"seats\":[{\"axes\":[\"moveX\",\"moveY\",\"lookX\",\"lookY\",\"lift\",\"boost\"],\"entities\":[\"flight\"]},{\"axes\":[\"track\",\"fire\"]}],\"requestKey\":${std.json.encode("${tag}open")}}}")
+    calls.push_str(",{\"op\":\"network.join\",\"args\":{\"network\":\"$$room.network\",\"client\":\"pilot\",\"seat\":0,\"handshake\":\"$$room.handshake\",\"interest\":{\"ids\":[\"flight\",\"foe0\"]},\"requestKey\":${std.json.encode("${tag}pilot")}}}")
+    calls.push_str(",{\"op\":\"network.join\",\"args\":{\"network\":\"$$room.network\",\"client\":\"systems\",\"seat\":1,\"handshake\":\"$$room.handshake\",\"interest\":{\"ids\":[\"foe1\"]},\"link\":{\"seed\":127,\"latency\":1,\"jitter\":1,\"loss\":0.24,\"retry\":2},\"requestKey\":${std.json.encode("${tag}systems")}}}")
+    calls.push_str(",{\"op\":\"network.input\",\"args\":{\"network\":\"$$room.network\",\"client\":\"pilot\",\"tick\":1,\"sequence\":1,\"delayTicks\":9,\"input\":{\"moveX\":0.9,\"lift\":0.5},\"requestKey\":${std.json.encode("${tag}delay")}}}")
+    calls.push_str(",{\"op\":\"network.input\",\"args\":{\"network\":\"$$room.network\",\"client\":\"systems\",\"tick\":1,\"sequence\":1,\"input\":{\"track\":1,\"fire\":1},\"requestKey\":${std.json.encode("${tag}remote")}}}")
+    calls.push_str(",{\"op\":\"network.advance\",\"args\":{\"network\":\"$$room.network\",\"ticks\":1,\"requestKey\":${std.json.encode("${tag}first")}}}")
+    calls.push_str(",{\"op\":\"network.inspect\",\"args\":{\"network\":\"$$room.network\",\"client\":\"pilot\",\"view\":\"predicted\",\"fields\":${fields}}}")
+    calls.push_str(",{\"op\":\"network.inspect\",\"args\":{\"network\":\"$$room.network\",\"fields\":${fields}}}")
+    calls.push_str(",{\"op\":\"network.advance\",\"args\":{\"network\":\"$$room.network\",\"ticks\":15,\"settle\":true,\"requestKey\":${std.json.encode("${tag}sync")}}}")
+    calls.push_str(",{\"op\":\"network.history\",\"args\":{\"network\":\"$$room.network\",\"client\":\"pilot\",\"kind\":\"rollback\"}}")
+    calls.push_str(",{\"op\":\"network.compare\",\"args\":{\"network\":\"$$room.network\"}}")
+    calls.push_str(",{\"op\":\"network.recording\",\"args\":{\"network\":\"$$room.network\"}}")
+    calls.push_str(",{\"op\":\"network.input\",\"args\":{\"network\":\"$$room.network\",\"client\":\"pilot\",\"tick\":17,\"input\":{},\"requestKey\":${std.json.encode("${tag}release")}}}")
+    calls.push_str(",{\"op\":\"network.inject\",\"args\":{\"network\":\"$$room.network\",\"client\":\"pilot\",\"tick\":18,\"entity\":\"flight\",\"field\":\"translation.x\",\"add\":0.125,\"requestKey\":${std.json.encode("${tag}diagnostic")}}}")
+    calls.push_str(",{\"op\":\"network.advance\",\"args\":{\"network\":\"$$room.network\",\"ticks\":12,\"settle\":true,\"requestKey\":${std.json.encode("${tag}repair")}}}")
+    calls.push_str(",{\"op\":\"network.compare\",\"args\":{\"network\":\"$$room.network\"}}")
+    calls.push_str(",{\"op\":\"network.recording\",\"args\":{\"network\":\"$$room.network\"}}")
+    calls.push_str(",{\"op\":\"network.recording\",\"args\":{\"network\":\"$$room.network\",\"client\":\"pilot\"}}")
+    if !keep_open {
+        calls.push_str(",{\"op\":\"network.close\",\"args\":{\"network\":\"$$room.network\",\"requestKey\":${std.json.encode("${tag}close")}}}")
+    }
+    calls.push_byte(93u8)
+
+    .Ok("{\"script\":\"examples/programs/network-check.venom\",\"build\":${std.json.encode(build)},\"keepOpen\":${keep_open},\"calls\":${calls.into_str_lossy()}}")
 }

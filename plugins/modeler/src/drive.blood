@@ -1,0 +1,227 @@
+/// Fit the suspension and steering from the model's wheel positions. The
+/// simulation plugin receives wheel loads and dimensions in chassis space.
+namespace pe_modeler
+
+@derive(Copy)
+priv struct CarWheel {
+    group:u64
+    hub:Option<u64>
+    at:DVec3
+    axle:DVec3
+    radius:f64
+    width:f64
+}
+
+priv struct RunningGear {
+    wheels:Vec<CarWheel>=[]
+    helm:Option<u64>=.None
+    rides:Vec<bool>
+}
+
+priv fn axle_level(a:CarWheel,b:CarWheel)->bool {std.f64.abs(a.at.z-b.at.z)<=a.radius*0.2}
+priv fn chassis_of(model:kernel.Model,leads:[u64],group:[u64],g:u64,base:u64)->u64 {
+    if model.parts[leads[g]].parent is .Some(parent) {group[parent]} else {base}
+}
+
+priv fn running_gear(model:kernel.Model,leads:[u64],group:[u64],base:u64,world:[kernel.Affine],drive:bool)->RunningGear fails {pe_plugin.PluginError} {
+    let n=leads.len()
+    let gear=RunningGear {rides:Vec.filled<bool>(n,false)}
+    if !drive {return move gear}
+    for g in 0..n {
+        let part=model.parts[leads[g]]
+        let .Some(j)=part.joint else {continue}
+        let axle=j.axis.normalize()
+        let up=chassis_of(model,leads,group,g,base)
+        if up>=n || up==g {continue}
+        if gear.helm is .None && (j.kind==.Hinge || j.kind==.Spin) && std.f64.abs(axle.z)>0.5 && up==base {
+            let both=if j.limits is .Some(ends) {ends[0]< -0.2 && ends[1]>0.2} else {true}
+            let alone=true
+            for i in 0..group.len() {
+                if group[i]!=g && model.parts[i].parent is .Some(p) && group[p]==g {alone=false;break}
+            }
+            if both && alone {gear.helm=.Some(g);gear.rides[g]=true}
+        }
+        if j.kind!=.Spin || std.f64.abs(axle.x)<0.9 {continue}
+        let hub:Option<u64>=.None
+        if up!=base {
+            let .Some(pivot)=model.parts[leads[up]].joint else {continue}
+            if pivot.kind!=.Hinge || std.f64.abs(pivot.axis.normalize().y)<=0.9 || chassis_of(model,leads,group,up,base)!=base {continue}
+            hub=.Some(up)
+        }
+        let radius=0.0
+        let lo=kernel.INFINITY;let hi= -kernel.INFINITY
+        for p in part.solid.points {
+            let d=DVec3.dot(p,axle)
+            radius=kernel.max(radius,(p-axle*d).length())
+            lo=kernel.min(lo,d);hi=kernel.max(hi,d)
+        }
+        if radius<0.03 {continue}
+        gear.rides[g]=true
+        if hub is .Some(h) {gear.rides[h]=true}
+        gear.wheels.push(CarWheel {group:g,hub,at:world[leads[g]].translation,axle:if axle.x<0.0 {-axle} else {axle},radius,width:hi-lo})
+    }
+    let count=gear.wheels.len()
+    if count<2 || count>12 || base>=n {
+        fail pe_plugin.refused("invalid_request","`drive` needs 2 to 12 wheels at least 3 cm in radius, and this model has $count. A wheel has `joint: spin(RIGHT)` on the body or on an upright steering hinge.","{}")
+    }
+    gear.wheels.sort_by {a,b=>unwrap.f64_total_cmp(a.at.z,b.at.z)}
+    let start=0u64
+    while start<count {
+        let end=start+1
+        while end<count && axle_level(gear.wheels[end-1],gear.wheels[end]) {end+=1}
+        for i in start..end {for k in (i+1)..end {
+            if gear.wheels[k].at.x<gear.wheels[i].at.x {
+                let t=gear.wheels[i];gear.wheels[i]=gear.wheels[k];gear.wheels[k]=t
+            }
+        }}
+        start=end
+    }
+    move gear
+}
+
+priv fn wheel_loads(wheels:[CarWheel],mass:f64,center:DVec3)->Vec<f64> {
+    let even=mass/wheels.len().to_f64()
+    let x=DVec3.ZERO;let y=DVec3.ZERO;let z=DVec3.ZERO
+    let rows:Vec<DVec3>=[]
+    for w in wheels {
+        let r=DVec3.new(1.0,w.at.x-center.x,w.at.z-center.z)
+        x=x+r*r.x;y=y+r*r.y;z=z+r*r.z
+        rows.push(r)
+    }
+    let matrix=kernel.Mat3.from_cols(x,y,z)
+    if std.f64.abs(matrix.determinant())<1.0e-6 {return Vec.filled<f64>(wheels.len(),even)}
+    let share=matrix.inverse().vec(DVec3.new(mass,0.0,0.0))
+    [kernel.max(DVec3.dot(r,share),even*0.2) for r in rows]
+}
+
+priv fn wheel_steering(model:kernel.Model,leads:[u64],wheels:[CarWheel])->(Vec<f64>,f64,f64) {
+    let still=0.0;let total=0.0;let count=0u64
+    for w in wheels {
+        if w.hub is .None {still+=w.at.z;count+=1}
+        total+=w.at.z
+    }
+    let line=if count>0 {still/count.to_f64()} else {total/wheels.len().to_f64()}
+    let share:Vec<f64>=[]
+    let far=0.0
+    for w in wheels {
+        let arm=if w.hub is .Some(_) {line-w.at.z} else {0.0}
+        far=kernel.max(far,std.f64.abs(arm));share.push(arm)
+    }
+    if far<1.0e-3 {return (Vec.filled<f64>(wheels.len(),0.0),0.0,1.0)}
+    let lock=1.2
+    for i in 0..wheels.len() {
+        share[i]/=far
+        let .Some(hub)=wheels[i].hub else {continue}
+        let limit=if model.parts[leads[hub]].joint is .Some(j) && j.limits is .Some(ends) {
+            kernel.min(std.f64.abs(ends[0]),std.f64.abs(ends[1]))
+        } else {0.55}
+        lock=kernel.min(lock,limit/kernel.max(std.f64.abs(share[i]),0.05))
+    }
+    (move share,lock,far)
+}
+
+priv struct CarSettings {
+    data:Fields
+    car:Fields
+    doors:bool
+    size:DVec3
+}
+
+
+priv fn car_settings(
+    model:kernel.Model,leads:[u64],gear:RunningGear,names:[str],mass:[f64],centers:[DVec3],
+    world:[kernel.Affine],joints:[str],bounce:f64,
+)->CarSettings fails {pe_plugin.PluginError} {
+    let wheels=gear.wheels.view_of()
+    let n=wheels.len()
+    let kg=0.0;let moment=DVec3.ZERO
+    for i in 0..mass.len() {kg+=mass[i];moment=moment+centers[i]*mass[i]}
+    let center=moment/kg
+    let frequency=kernel.TAU*kernel.clamp(bounce,0.8,6.0)
+    let sag=9.81/(frequency*frequency)
+    let travel=sag*2.2;let rest=sag*2.6
+    let (share,lock,base)=wheel_steering(model,leads,wheels)
+    let loads=wheel_loads(wheels,kg,center)
+    let axles=Vec.filled<u32>(12,0)
+    let roll=Vec.filled<f64>(6,0.0)
+    let next=1u32
+    for i in 1..n {
+        if axles[i-1]==0 && axle_level(wheels[i-1],wheels[i]) && next<=6 {
+            axles[i-1]=next;axles[i]=next
+            roll[next.to_u64()-1]=kernel.min(kernel.round(loads[i-1]*9.81/sag*0.25),1.0e5)
+            next+=1
+        }
+    }
+    let mounts:Vec<[f64;4]>=[]
+    let struts:Vec<[f64;4]>=[]
+    let rubber:Vec<[f64;4]>=[]
+    let roles:Vec<[f64;4]>=[]
+    let widths:Vec<f64>=[]
+    let rows:Vec<str>=[]
+    let left=0.0;let right=0.0;let floor=kernel.INFINITY;let radii=0.0
+    for k in 0..12u64 {
+        let i=std.num.min(n-1,k)
+        let w=wheels[i];let at=w.at
+        let load=loads[i]
+        let stiffness=load*9.81/sag
+        mounts.push([tidy(at.x),tidy(at.y+rest-sag),tidy(at.z),tidy(w.radius)])
+        struts.push([tidy(rest),tidy(travel),kernel.round(stiffness),kernel.round(std.f64.sqrt(stiffness*load))])
+        rubber.push([tidy(kernel.clamp(load*0.04*w.radius*w.radius,0.01,300.0)),1.1,14.0,17.0])
+        roles.push([tidy(share[i]),1.0,tidy(load/kg*n.to_f64()),1.0])
+        widths.push(tidy(kernel.clamp(w.width,0.01,3.0)))
+        if k>=n {axles[k]=axles[i];continue}
+        left=kernel.max(left,center.x-at.x);right=kernel.max(right,at.x-center.x)
+        floor=kernel.min(floor,at.y-w.radius)
+        radii+=w.radius
+        let row=Fields.new()
+        row.put("id",names[w.group]);row.put("at",tidy3(at));row.put("axle",tidy3(w.axle));row.put("stand",tidy(rest-sag))
+        if w.hub is .Some(h) {row.put("hub",names[h]);row.put("pivot",tidy3(world[leads[h]].translation))}
+        rows.push(row.text())
+    }
+    let size=if model.bounds() is .Some(bounds) {bounds.size()} else {DVec3.ONE}
+    let tips=9.81*kernel.min(left,right)/kernel.max(center.y-floor,0.05)
+    let bend=if tips<1.0 {0.6*9.81} else {kernel.min(0.6*tips,0.75*9.81)}
+    let radius=radii/n.to_f64()
+    let speed=kg*10.0;let stop=kernel.round(kg*18.0*radius)
+    let vehicle=Fields.new()
+    vehicle.put("count",n);vehicle.put("mounts",mounts);vehicle.put("struts",struts)
+    vehicle.put("rubber",rubber);vehicle.put("roles",roles);vehicle.put("antiRoll",roll)
+    vehicle.put("steerLimit",tidy(lock));vehicle.put("speedFade",0u32)
+    vehicle.put("motorTorque",tidy(speed*radius/9.0));vehicle.put("reduction",9u32);vehicle.put("efficiency",1u32)
+    vehicle.put("powerKW",tidy(speed*14.0/1000.0));vehicle.put("rpmLimit",50000u32)
+    vehicle.put("brakeTorque",stop);vehicle.put("parkTorque",stop);vehicle.put("aero",[tidy(size.x*size.y*0.35),0.0])
+    let ground=Fields.new()
+    ground.put("widths",widths);ground.put("axle",axles)
+    let data=Fields.new()
+    data.raw("vehicles.Vehicle",vehicle.text());data.raw("vehicles.Ground",ground.text())
+    let car=Fields.new()
+    car.put("size",tidy3(size));car.put("lock",tidy(lock));car.put("base",tidy(base))
+    car.put("bend",tidy(bend));car.put("bounce",bounce)
+    car.raw("wheels","[${std.text.join(rows,",")}]")
+    if gear.helm is .Some(g) && model.parts[leads[g]].joint is .Some(j) {
+        let axis=j.axis.normalize()
+        let helm=Fields.new()
+        helm.put("id",names[g]);helm.put("at",tidy3(world[leads[g]].translation))
+        helm.put("axis",tidy3(if axis.z<0.0 {-axis} else {axis}))
+        let far=if j.limits is .Some(l) {kernel.min(2.4,kernel.min(std.f64.abs(l[0]),std.f64.abs(l[1])))} else {2.4}
+        helm.put("turn",tidy(far))
+        car.raw("helm",helm.text())
+    }
+    let doors:Vec<str>=[]
+    for g in 0..leads.len() {
+        let .Some(j)=model.parts[leads[g]].joint else {continue}
+        let .Some(l)=j.limits else {continue}
+        if j.kind!=.Hinge || std.f64.abs(j.axis.y)<=0.9 {continue}
+        let way=if l[1]>0.2 && l[0]> -0.05 {1.0f64} else if l[0]< -0.2 && l[1]<0.05 { -1.0f64} else {continue}
+        for raw in joints {
+            let joint=place_value(raw)?
+            if text_arg(joint,"id")!=.Some(names[g].clone()) {continue}
+            let door=Fields.new()
+            door.put("id",names[g]);door.put("way",way)
+            door.put("torque",f64_arg(place_child(joint,"kind"),"maxTorque",200.0))
+            doors.push(door.text());break
+        }
+    }
+    car.raw("doors","[${std.text.join(doors,",")}]")
+    CarSettings {data,car,doors:!doors.is_empty(),size}
+}

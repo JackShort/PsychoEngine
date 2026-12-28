@@ -202,16 +202,36 @@ pub fn Schema.value(s: Schema, path: str, move v: std.json.Value, names: pe_code
     }
 }
 
+/// JSON scripts keep public world/id/generation handles, including stale handles.
+/// Typed scripts use compact actor slots, so only they resolve names here.
+pub fn Schema.json_value(s: Schema, path: str, move v: std.json.Value) -> Result<std.json.Value, str> {
+    let start = if v.is_null() && s.kind == "object" && !s.nullable { s.default.clone() ?? json_object([]) } else { move v }
+    match s.check_mode(move start, pe_codec.SortedMap.new<u32>(), true) {
+        .Ok(x) => .Ok(move x)
+        .Err(e) => .Err(e.at(path))
+    }
+}
+
 pub fn Schema.check(s: Schema, move v: std.json.Value, names: pe_codec.SortedMap<u32>) -> Result<std.json.Value, Misfit> {
+    s.check_mode(move v, names, false)
+}
+
+priv fn Schema.check_mode(s: Schema, move v: std.json.Value, names: pe_codec.SortedMap<u32>, public_refs: bool) -> Result<std.json.Value, Misfit> {
     if v.is_null() && s.nullable { return .Ok(move v) }
     if s.choices.len() > 0u64 {
         let known = for c in s.choices { if json_same(c, v) { break true } } else { false }
         if !known { return .Err(misfit("value is not in the declared enum")) }
     }
-    if s.kind == "array" { return s.check_list(move v, names) }
-    if s.kind == "object" { return s.check_object(move v, names) }
+    if s.kind == "array" { return s.check_list(move v, names, public_refs) }
+    if s.kind == "object" { return s.check_object(move v, names, public_refs) }
     if s.kind == "ref" {
-        if reference_of(v, names) is .Some(r) { return .Ok(move r) }
+        if public_refs {
+            if v.len() == 3u64 && v.get_view("world") is .Some(.Str { value: world_id }) &&
+                v.get_view("id") is .Some(.Str { value: id }) && valid_id(world_id) && valid_id(id) &&
+                v.get_view("generation") is .Some(g) && g.as_u64() is .Some(n) && n > 0u64 && n <= 4294967295u64 {
+                return .Ok(move v)
+            }
+        } else if reference_of(v, names) is .Some(r) { return .Ok(move r) }
         return .Err(misfit("expected ref within declared bounds"))
     }
     if s.fits(v) { .Ok(move v) } else { .Err(misfit("expected ${s.kind} within declared bounds")) }
@@ -239,13 +259,13 @@ priv fn Schema.fits(s: Schema, v: std.json.Value) -> bool {
     size != 4u64 || std.f64.abs(sum - 1.0) < 0.001
 }
 
-priv fn Schema.check_list(s: Schema, move v: std.json.Value, names: pe_codec.SortedMap<u32>) -> Result<std.json.Value, Misfit> {
+priv fn Schema.check_list(s: Schema, move v: std.json.Value, names: pe_codec.SortedMap<u32>, public_refs: bool) -> Result<std.json.Value, Misfit> {
     match move v {
         .List { items } => {
             if items.len() > (s.max_items ?? 1024u64) { return .Err(misfit("too many items")) }
             if s.items.len() == 0u64 { return .Err(misfit("array needs item schema")) }
             for i in 0u64..items.len() {
-                match s.items[0].check(std.mem.replace(mut items[i], std.json.Value.Null), names) {
+                match s.items[0].check_mode(std.mem.replace(mut items[i], std.json.Value.Null), names, public_refs) {
                     .Ok(x) => { items[i] = move x }
                     .Err(e) => { return .Err(Misfit { inside: "[${i}]${e.inside}", why: e.why.clone() }) }
                 }
@@ -256,12 +276,12 @@ priv fn Schema.check_list(s: Schema, move v: std.json.Value, names: pe_codec.Sor
     }
 }
 
-priv fn Schema.check_object(s: Schema, move v: std.json.Value, names: pe_codec.SortedMap<u32>) -> Result<std.json.Value, Misfit> {
+priv fn Schema.check_object(s: Schema, move v: std.json.Value, names: pe_codec.SortedMap<u32>, public_refs: bool) -> Result<std.json.Value, Misfit> {
     let .Some(entries) = json_entries(move v) else { return .Err(misfit("expected object")) }
     let out = pe_codec.SortedMap.with_capacity<std.json.Value>(s.properties.len())
     for e in entries {
         let .Some(inner) = s.properties.get_view(e.0) else { return .Err(Misfit { inside: ".${e.0}", why: "undeclared property" }) }
-        match inner.check(e.1.clone(), names) {
+        match inner.check_mode(e.1.clone(), names, public_refs) {
             .Ok(x) => { let _ = out.insert(e.0.clone(), move x) }
             .Err(m) => { return .Err(Misfit { inside: ".${e.0}${m.inside}", why: m.why.clone() }) }
         }
@@ -272,7 +292,7 @@ priv fn Schema.check_object(s: Schema, move v: std.json.Value, names: pe_codec.S
             if s.properties.key_at(i) is .Some(k) && s.properties.val_at_view(i) is .Some(inner) {
                 if out.contains(k) { continue }
                 if inner.default is .Some(d) {
-                    match inner.check(d.clone(), names) {
+                    match inner.check_mode(d.clone(), names, public_refs) {
                         .Ok(x) => { let _ = out.insert(k.to_owned(), move x) }
                         .Err(m) => { return .Err(Misfit { inside: ".${k}${m.inside}", why: m.why.clone() }) }
                     }

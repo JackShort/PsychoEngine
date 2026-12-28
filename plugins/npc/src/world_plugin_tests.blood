@@ -1,0 +1,903 @@
+/// Real `world.Run.start_with` integration tests for `pe_npc.Sim<O>` on
+/// `packages/world/src/plugin_contract.blood`, including 1:1 port of Rust
+/// `world_run_executes_npc_after_navigation_deterministically` (with both `MockNavSim`
+/// and real `pe_navigation.Sim`), full perception/policy/claims/spots/traces gameplay,
+/// bit-exact snapshot/restore/seek/fork determinism, and real `AuthorCtx` project storage.
+namespace pe_npc
+
+// ============================================================================
+// MockNavPlugin (1:1 port of `origin/main:plugins/npc/src/sim.rs::MockNavPlugin`)
+// ============================================================================
+
+priv struct MockNavState {
+    max_z: f32
+}
+
+@derive(Copy)
+priv struct MockNavSim<O> {}
+
+impl pe_plugin.PluginState for MockNavState {
+    fn snapshot(s: MockNavState) -> Vec<u8> {
+        let bits = std.f32.to_bits(s.max_z)
+        let out = Vec.with_capacity<u8>(4u64)
+        out.push((bits & 255u32).to_u8())
+        out.push(((bits >> 8u32) & 255u32).to_u8())
+        out.push(((bits >> 16u32) & 255u32).to_u8())
+        out.push(((bits >> 24u32) & 255u32).to_u8())
+        out
+    }
+
+    fn restore(mut s: MockNavState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        if bytes.len() != 4u64 { fail pe_plugin.PluginError.RestoreFailed { reason: "mock nav expects 4 bytes" } }
+        let bits = bytes[0u64].to_u32() | (bytes[1u64].to_u32() << 8u32)
+            | (bytes[2u64].to_u32() << 16u32) | (bytes[3u64].to_u32() << 24u32)
+        s.max_z = std.f32.from_bits(bits)
+    }
+}
+
+impl world.PluginServices for MockNavState {
+    fn walkable(s: MockNavState, point: pe_math.Vec3) -> Option<bool> {
+        .Some(point.z <= s.max_z)
+    }
+}
+
+impl<O: world.PluginServices> world.WorldPlugin<MockNavState, O> for MockNavSim<O> {
+    fn id(_p: MockNavSim<O>) -> str { "navigation" }
+
+    fn start(
+        _p: MockNavSim<O>, _project: world.Project, config_json: str, _seed: u32, _terrain: world.Terrain,
+    ) -> MockNavState fails { pe_plugin.PluginError } {
+        let val = parse_json_str(config_json) catch { _ => return MockNavState { max_z: 2.0f32 } }
+        let max_z = match json_get_field(val, "maxZ") {
+            .Some(v) => (json_as_f32(v, "maxZ") catch { _ => 2.0f32 })
+            .None => 2.0f32
+        }
+        MockNavState { max_z }
+    }
+}
+
+// ============================================================================
+// PluginSet 1: `NpcPlugin` registered BEFORE `MockNavPlugin` to verify topo sort!
+// ============================================================================
+
+priv struct MockNavNpcOthers {
+    nav: Option<MockNavState>
+}
+
+impl world.PluginServices for MockNavNpcOthers {
+    fn walkable(s: MockNavNpcOthers, point: pe_math.Vec3) -> Option<bool> {
+        match s.nav { .Some(n) => world.PluginServices.walkable(n, point), .None => .None }
+    }
+}
+
+priv struct MockNavNpcSet {
+    order: Vec<u64>
+    npc: Option<SimState>
+    nav: Option<MockNavState>
+}
+
+priv fn MockNavNpcSet.new() -> MockNavNpcSet {
+    MockNavNpcSet { order: Vec.new<u64>(), npc: .None, nav: .None }
+}
+
+impl world.PluginSet for MockNavNpcSet {
+    fn start(
+        _like: MockNavNpcSet, project: world.Project, seed: u32, terrain: world.Terrain,
+    ) -> Result<MockNavNpcSet, Vec<world.Issue>> {
+        let issues = Vec.new<world.Issue>()
+        let roll = world.PluginRoll.new()
+        // Register NPC *before* MockNav — topological sort MUST run MockNav (slot 1) before NPC (slot 0)!
+        roll.enter(Sim<MockNavNpcOthers> {}, project, mut issues)
+        roll.enter(MockNavSim<MockNavNpcOthers> {}, project, mut issues)
+        let order = roll.order(project, mut issues)
+        let npc_st: Option<SimState> = if roll.active[0u64] { world.start_plugin(Sim<MockNavNpcOthers> {}, project, seed, terrain, mut issues) } else { .None }
+        let nav_st: Option<MockNavState> = if roll.active[1u64] { world.start_plugin(MockNavSim<MockNavNpcOthers> {}, project, seed, terrain, mut issues) } else { .None }
+        if !issues.is_empty() { return .Err(move issues) }
+        .Ok(MockNavNpcSet { order: move order, npc: move npc_st, nav: move nav_st })
+    }
+
+    fn duplicate(s: MockNavNpcSet) -> MockNavNpcSet {
+        let npc_copy: Option<SimState> = match s.npc {
+            .Some(st) => match world.PluginServices.without_tables(st) {
+                .Some(c) => { c.tables = st.tables.clone_tables(); .Some(move c) }
+                .None => .None
+            }
+            .None => .None
+        }
+        let nav_copy: Option<MockNavState> = match s.nav {
+            .Some(n) => .Some(MockNavState { max_z: n.max_z })
+            .None => .None
+        }
+        MockNavNpcSet { order: s.order.clone(), npc: move npc_copy, nav: move nav_copy }
+    }
+
+    fn copy_without_tables(s: MockNavNpcSet) -> MockNavNpcSet {
+        let npc_copy: Option<SimState> = match s.npc {
+            .Some(st) => world.PluginServices.without_tables(st)
+            .None => .None
+        }
+        let nav_copy: Option<MockNavState> = match s.nav {
+            .Some(n) => .Some(MockNavState { max_z: n.max_z })
+            .None => .None
+        }
+        MockNavNpcSet { order: s.order.clone(), npc: move npc_copy, nav: move nav_copy }
+    }
+
+    fn move_tables(mut s: MockNavNpcSet, mut from: MockNavNpcSet) {
+        if s.npc.take() is .Some(a) {
+            if from.npc.take() is .Some(b) {
+                world.PluginServices.take_tables(mut a, mut b)
+                from.npc = .Some(move b)
+            }
+            s.npc = .Some(move a)
+        }
+    }
+
+    fn run(
+        mut s: MockNavNpcSet, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<(), str> {
+        for i in 0u64..s.order.len() {
+            let slot = s.order[i]
+            if slot == 1u64 {
+                if s.nav.take() is .Some(st) {
+                    let others = MockNavNpcOthers { nav: .None }
+                    let r = world.run_plugin(MockNavSim<MockNavNpcOthers> {}, mut st, phase, at, terrain, others, mut physics, mut poses)
+                    s.nav = .Some(move st)
+                    r?
+                }
+            } else if slot == 0u64 {
+                if s.npc.take() is .Some(st) {
+                    let others = MockNavNpcOthers {
+                        nav: match s.nav { .Some(n) => .Some(MockNavState { max_z: n.max_z }), .None => .None }
+                    }
+                    let r = world.run_plugin(Sim<MockNavNpcOthers> {}, mut st, phase, at, terrain, others, mut physics, mut poses)
+                    s.npc = .Some(move st)
+                    r?
+                }
+            }
+        }
+        .Ok(())
+    }
+
+    fn refresh(mut s: MockNavNpcSet, terrain: world.Terrain, physics: world.Physics, poses: world.Poses) -> Result<(), str> {
+        for i in 0u64..s.order.len() {
+            let slot = s.order[i]
+            if slot == 0u64 {
+                if s.npc.take() is .Some(st) {
+                    let r = world.refresh_plugin(Sim<MockNavNpcOthers> {}, mut st, terrain, physics, poses)
+                    s.npc = .Some(move st)
+                    r?
+                }
+            }
+        }
+        .Ok(())
+    }
+
+    fn step_physics(_s: MockNavNpcSet, mut physics: world.Physics, terrain: world.Terrain, water_y: f32, tick: u32) -> Result<(), str> {
+        physics.step_at(terrain, water_y, tick)
+    }
+
+    fn states(s: MockNavNpcSet) -> pe_plugin.PluginStateStore {
+        let store = pe_plugin.PluginStateStore.new()
+        if s.nav is .Some(n) { store.put_bytes("navigation", pe_plugin.PluginState.snapshot(n)) }
+        if s.npc is .Some(n) { store.put_bytes("npc", pe_plugin.PluginState.snapshot(n)) }
+        store
+    }
+
+    fn query(
+        s: MockNavNpcSet, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        physics: world.Physics, poses: world.Poses,
+    ) -> Result<str, str> {
+        if id == "npc" {
+            let .Some(st) = s.npc else { return .Err("inactive plugin npc") }
+            let others = MockNavNpcOthers {
+                nav: match s.nav { .Some(n) => .Some(MockNavState { max_z: n.max_z }), .None => .None }
+            }
+            return world.ask_plugin(Sim<MockNavNpcOthers> {}, st, method, args_json, at, terrain, others, physics, poses)
+        }
+        .Err("inactive plugin ${id}")
+    }
+
+    fn query_rows(
+        _s: MockNavNpcSet, id: str, _method: str, _args_json: str, _at: world.PluginTick, _terrain: world.Terrain,
+        _physics: world.Physics, _poses: world.Poses,
+    ) -> Result<world.PluginRows, str> { .Err("inactive plugin ${id}") }
+
+    fn command(
+        mut s: MockNavNpcSet, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<str, str> {
+        if id == "npc" {
+            let .Some(st) = s.npc.take() else { return .Err("inactive plugin npc") }
+            let others = MockNavNpcOthers {
+                nav: match s.nav { .Some(n) => .Some(MockNavState { max_z: n.max_z }), .None => .None }
+            }
+            let r = world.tell_plugin(Sim<MockNavNpcOthers> {}, mut st, method, args_json, at, terrain, others, mut physics, mut poses)
+            s.npc = .Some(move st)
+            return r
+        }
+        .Err("inactive plugin ${id}")
+    }
+}
+
+// ============================================================================
+// PluginSet 2: REAL `pe_navigation.Sim` + REAL `pe_npc.Sim` co-executing!
+// ============================================================================
+
+priv struct RealNavNpcOthers {
+    nav: Option<pe_navigation.SimState>
+}
+
+impl world.PluginServices for RealNavNpcOthers {
+    fn walkable(s: RealNavNpcOthers, point: pe_math.Vec3) -> Option<bool> {
+        match s.nav { .Some(n) => world.PluginServices.walkable(n, point), .None => .None }
+    }
+    fn floor(s: RealNavNpcOthers, from: pe_math.Vec3, to: pe_math.Vec3) -> Option<f32> {
+        match s.nav { .Some(n) => world.PluginServices.floor(n, from, to), .None => .None }
+    }
+    fn has_profile(s: RealNavNpcOthers, profile: str) -> bool {
+        match s.nav { .Some(n) => world.PluginServices.has_profile(n, profile), .None => false }
+    }
+}
+
+priv struct RealNavNpcSet {
+    order: Vec<u64>
+    npc: Option<SimState>
+    nav: Option<pe_navigation.SimState>
+}
+
+priv fn RealNavNpcSet.new() -> RealNavNpcSet {
+    RealNavNpcSet { order: Vec.new<u64>(), npc: .None, nav: .None }
+}
+
+impl world.PluginServices for RealNavNpcSet {
+    fn current_walk(s: RealNavNpcSet) -> Option<world.WalkView> {
+        let .Some(n) = world.plugin_view(s.nav) else { return .None }
+        world.PluginServices.current_walk(n)
+    }
+}
+
+impl world.PluginSet for RealNavNpcSet {
+    fn require_npc_plan(_s: RealNavNpcSet) -> bool { true }
+
+    fn sense_npc(mut s: RealNavNpcSet, at: world.PluginTick, a: world.Arcade) -> Result<str, str> {
+        let .Some(st) = s.npc.take() else { return .Ok("") }
+        let result = sense_frame(mut st, at, a, s)
+        s.npc = .Some(move st)
+        result
+    }
+
+    fn start(
+        _like: RealNavNpcSet, project: world.Project, seed: u32, terrain: world.Terrain,
+    ) -> Result<RealNavNpcSet, Vec<world.Issue>> {
+        let issues = Vec.new<world.Issue>()
+        let roll = world.PluginRoll.new()
+        roll.enter(Sim<RealNavNpcOthers> {}, project, mut issues)
+        roll.enter(pe_navigation.Sim<RealNavNpcOthers> {}, project, mut issues)
+        let order = roll.order(project, mut issues)
+        let npc_st: Option<SimState> = if roll.active[0u64] { world.start_plugin(Sim<RealNavNpcOthers> {}, project, seed, terrain, mut issues) } else { .None }
+        let nav_st: Option<pe_navigation.SimState> = if roll.active[1u64] { world.start_plugin(pe_navigation.Sim<RealNavNpcOthers> {}, project, seed, terrain, mut issues) } else { .None }
+        if !issues.is_empty() { return .Err(move issues) }
+        .Ok(RealNavNpcSet { order: move order, npc: move npc_st, nav: move nav_st })
+    }
+
+    fn duplicate(s: RealNavNpcSet) -> RealNavNpcSet {
+        let npc_copy: Option<SimState> = match s.npc {
+            .Some(st) => match world.PluginServices.without_tables(st) {
+                .Some(c) => { c.tables = st.tables.clone_tables(); .Some(move c) }
+                .None => .None
+            }
+            .None => .None
+        }
+        let nav_copy: Option<pe_navigation.SimState> = match s.nav {
+            .Some(st) => match world.PluginServices.without_tables(st) {
+                .Some(c) => {
+                    if st.keeper is .Some(k) { c.keeper = .Some(pe_walk.MeshKeeper.new(k.mesh().clone_mesh())) }
+                    .Some(move c)
+                }
+                .None => .None
+            }
+            .None => .None
+        }
+        RealNavNpcSet { order: s.order.clone(), npc: move npc_copy, nav: move nav_copy }
+    }
+
+    fn copy_without_tables(s: RealNavNpcSet) -> RealNavNpcSet {
+        let npc_copy: Option<SimState> = match s.npc {
+            .Some(st) => world.PluginServices.without_tables(st)
+            .None => .None
+        }
+        let nav_copy: Option<pe_navigation.SimState> = match s.nav {
+            .Some(st) => world.PluginServices.without_tables(st)
+            .None => .None
+        }
+        RealNavNpcSet { order: s.order.clone(), npc: move npc_copy, nav: move nav_copy }
+    }
+
+    fn move_tables(mut s: RealNavNpcSet, mut from: RealNavNpcSet) {
+        if s.npc.take() is .Some(a) {
+            if from.npc.take() is .Some(b) {
+                world.PluginServices.take_tables(mut a, mut b)
+                from.npc = .Some(move b)
+            }
+            s.npc = .Some(move a)
+        }
+        if s.nav.take() is .Some(a) {
+            if from.nav.take() is .Some(b) {
+                world.PluginServices.take_tables(mut a, mut b)
+                from.nav = .Some(move b)
+            }
+            s.nav = .Some(move a)
+        }
+    }
+
+    fn run(
+        mut s: RealNavNpcSet, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<(), str> {
+        for i in 0u64..s.order.len() {
+            let slot = s.order[i]
+            if slot == 1u64 {
+                if s.nav.take() is .Some(st) {
+                    let others = RealNavNpcOthers { nav: .None }
+                    let r = world.run_plugin(pe_navigation.Sim<RealNavNpcOthers> {}, mut st, phase, at, terrain, others, mut physics, mut poses)
+                    s.nav = .Some(move st)
+                    r?
+                }
+            } else if slot == 0u64 {
+                if s.npc.take() is .Some(st) {
+                    let nav_snap: Option<pe_navigation.SimState> = match s.nav {
+                        .Some(n) => world.PluginServices.without_tables(n)
+                        .None => .None
+                    }
+                    let others = RealNavNpcOthers { nav: move nav_snap }
+                    let r = world.run_plugin(Sim<RealNavNpcOthers> {}, mut st, phase, at, terrain, others, mut physics, mut poses)
+                    s.npc = .Some(move st)
+                    r?
+                }
+            }
+        }
+        .Ok(())
+    }
+
+    fn refresh(mut s: RealNavNpcSet, terrain: world.Terrain, physics: world.Physics, poses: world.Poses) -> Result<(), str> {
+        for i in 0u64..s.order.len() {
+            let slot = s.order[i]
+            if slot == 1u64 {
+                if s.nav.take() is .Some(st) {
+                    let r = world.refresh_plugin(pe_navigation.Sim<RealNavNpcOthers> {}, mut st, terrain, physics, poses)
+                    s.nav = .Some(move st)
+                    r?
+                }
+            } else if slot == 0u64 {
+                if s.npc.take() is .Some(st) {
+                    let r = world.refresh_plugin(Sim<RealNavNpcOthers> {}, mut st, terrain, physics, poses)
+                    s.npc = .Some(move st)
+                    r?
+                }
+            }
+        }
+        .Ok(())
+    }
+
+    fn step_physics(_s: RealNavNpcSet, mut physics: world.Physics, terrain: world.Terrain, water_y: f32, tick: u32) -> Result<(), str> {
+        physics.step_at(terrain, water_y, tick)
+    }
+
+    fn states(s: RealNavNpcSet) -> pe_plugin.PluginStateStore {
+        let store = pe_plugin.PluginStateStore.new()
+        if s.nav is .Some(n) { store.put_bytes("navigation", pe_plugin.PluginState.snapshot(n)) }
+        if s.npc is .Some(n) { store.put_bytes("npc", pe_plugin.PluginState.snapshot(n)) }
+        store
+    }
+
+    fn query(
+        s: RealNavNpcSet, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        physics: world.Physics, poses: world.Poses,
+    ) -> Result<str, str> {
+        if id == "npc" {
+            let .Some(st) = s.npc else { return .Err("inactive plugin npc") }
+            return world.ask_plugin(Sim<RealNavNpcSet> {}, st, method, args_json, at, terrain, s, physics, poses)
+        }
+        if id == "navigation" {
+            let .Some(st) = s.nav else { return .Err("inactive plugin navigation") }
+            let others = RealNavNpcOthers { nav: .None }
+            return world.ask_plugin(pe_navigation.Sim<RealNavNpcOthers> {}, st, method, args_json, at, terrain, others, physics, poses)
+        }
+        .Err("inactive plugin ${id}")
+    }
+
+    fn query_rows(
+        _s: RealNavNpcSet, id: str, _method: str, _args_json: str, _at: world.PluginTick, _terrain: world.Terrain,
+        _physics: world.Physics, _poses: world.Poses,
+    ) -> Result<world.PluginRows, str> { .Err("inactive plugin ${id}") }
+
+    fn command(
+        mut s: RealNavNpcSet, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<str, str> {
+        if id == "npc" {
+            let .Some(st) = s.npc.take() else { return .Err("inactive plugin npc") }
+            let r = world.tell_plugin(Sim<RealNavNpcSet> {}, mut st, method, args_json, at, terrain, s, mut physics, mut poses)
+            s.npc = .Some(move st)
+            return r
+        }
+        if id == "navigation" {
+            let .Some(st) = s.nav.take() else { return .Err("inactive plugin navigation") }
+            let others = RealNavNpcOthers { nav: .None }
+            let r = world.tell_plugin(pe_navigation.Sim<RealNavNpcOthers> {}, mut st, method, args_json, at, terrain, others, mut physics, mut poses)
+            s.nav = .Some(move st)
+            return r
+        }
+        .Err("inactive plugin ${id}")
+    }
+}
+
+priv fn build_world_project(plugin_configs: str, nav_json: str, entities_json: str) -> world.Project {
+    let nav_part = if nav_json.is_empty() { "" } else { ",\"navigation\":${nav_json}" }
+    let game_json = "{\"schema\":1,\"id\":\"npc-world-test\",\"name\":\"NpcWorldTest\",\"scene\":\"main\",\"seed\":17,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{\"waterY\":-10},\"terrain\":{\"form\":\"flat\"},\"play\":{\"state\":{},\"controls\":{\"move\":false}${nav_part}},\"pluginConfigs\":${plugin_configs}}"
+    let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"camera\",\"components\":{\"Transform\":{\"translation\":[0,8,14]},\"Camera\":{\"target\":[0,0,0],\"fov\":50}}}${entities_json}]}"
+    let texts = world.ProjectTexts.new(game_json)
+    let _ = texts.scenes.insert("main", scene_json)
+    let _ = texts.scripts.insert("game", "")
+    let r = world.read_project(texts)
+    assert r.issues.is_empty()
+    r.project.clone_project()
+}
+
+// ============================================================================
+// 1. Exact 1:1 Port of `world_run_executes_npc_after_navigation_deterministically`
+// ============================================================================
+
+test "world_run_executes_npc_after_navigation_deterministically" {
+    let ents = ",{\"id\":\"guard\",\"name\":\"guard\",\"components\":{\"Transform\":{\"translation\":[0,0.9,1]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}}}},{\"id\":\"raider\",\"name\":\"raider\",\"components\":{\"Transform\":{\"translation\":[0,0.9,5]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}}}}"
+    let p = build_world_project("{\"navigation\":{\"maxZ\":2.0},\"npc\":{\"probeEvery\":2}}", "", ents)
+
+    let .Ok(run_a) = world.Run.start_with(p.clone_project(), "", world.StillModule.new(), MockNavNpcSet.new(), 17u32) else {
+        assert false; return
+    }
+    let .Ok(run_b) = world.Run.start_with(p, "", world.StillModule.new(), MockNavNpcSet.new(), 17u32) else {
+        assert false; return
+    }
+    // Verify topological sort placed navigation (slot 1) strictly before npc (slot 0)!
+    assert run_a.plugins.order.len() == 2u64
+    assert run_a.plugins.order[0u64] == 1u64 && run_a.plugins.order[1u64] == 0u64
+
+    for _ in 0u32..4u32 {
+        assert run_a.step() is .Ok(_)
+        assert run_b.step() is .Ok(_)
+    }
+    assert run_a.digest() == run_b.digest()
+
+    let .Some(npc_state) = run_a.plugins.npc else { assert false; return }
+    assert npc_state.npc.nav_available
+    assert npc_state.npc.ticks_processed == 4u64
+    // probeEvery=2 samples ticks 2 and 4 (2 ticks * 2 actors = 4 probes).
+    assert npc_state.npc.total_probes == 4u64
+    assert npc_state.npc.last_walkable_count == 1u32
+    assert npc_state.npc.last_blocked_count == 1u32
+    assert npc_state.npc.hint("guard") is .Some(gh) && gh.walkable
+    assert npc_state.npc.hint("raider") is .Some(rh) && !rh.walkable
+}
+
+// ============================================================================
+// 2. Real `pe_navigation.Sim` + Real `pe_npc.Sim` Co-Execution + Snapshot/Seek
+// ============================================================================
+
+test "real pe_navigation.Sim + pe_npc.Sim co-execution with wall blocker and snapshot/seek" {
+    let nav_cfg = "{\"cell\":0.5,\"bounds\":[-8,-8,8,8],\"profiles\":{\"walk\":{\"radius\":0.35,\"height\":1.8}}}"
+    let ents = ",{\"id\":\"wall\",\"name\":\"wall\",\"components\":{\"Transform\":{\"translation\":[0,1,5]},\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[3,1,0.5]}}}},{\"id\":\"guard\",\"name\":\"guard\",\"components\":{\"Transform\":{\"translation\":[0,0.9,1]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}}}},{\"id\":\"raider\",\"name\":\"raider\",\"components\":{\"Transform\":{\"translation\":[0,0.9,5]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}}}}"
+    let p = build_world_project("{\"navigation\":true,\"npc\":{\"probeEvery\":1}}", nav_cfg, ents)
+
+    let .Ok(run) = world.Run.start_with(p, "", world.StillModule.new(), RealNavNpcSet.new(), 42u32) else {
+        assert false; return
+    }
+    assert run.plugins.order[0u64] == 1u64 && run.plugins.order[1u64] == 0u64
+    assert run.step_n(3u32) is .Ok(_)
+
+    let .Some(npc_st) = run.plugins.npc else { assert false; return }
+    assert npc_st.npc.nav_available
+    assert npc_st.npc.ticks_processed == 3u64
+    assert npc_st.npc.hint("guard") is .Some(gh) && gh.walkable
+    let raider_feet = world_actor_feet(run.state.play.physics, "raider", [0.0f32, 0.9f32, 5.0f32])
+    let nav_w: Option<bool> = match run.plugins.nav {
+        .Some(n) => world.PluginServices.walkable(n, raider_feet)
+        .None => .None
+    }
+    std.test.assert_eq("raider walkable via nav", nav_w, Option<bool>.Some(false))
+    let .Some(rh) = npc_st.npc.hint("raider") else { assert false; return }
+    std.test.assert_eq("raider walkable", rh.walkable, false)
+    std.test.assert_eq("raider last_probe_tick", rh.last_probe_tick, 3u32)
+    std.test.assert_eq("raider consecutive_blocked", rh.consecutive_blocked, 3u32)
+    std.test.assert_eq("raider last_walkable_position", rh.last_walkable_position, Option<[f32; 3]>.None)
+
+    // Snapshot -> step -> restore -> re-step reproduces bit-exact world digest!
+    let snap3 = run.save_snapshot()
+    assert run.step_n(3u32) is .Ok(_)
+    let d6 = run.digest()
+    assert run.restore_snapshot(snap3) is .Ok(_)
+    assert run.step_n(3u32) is .Ok(_)
+    assert run.digest() == d6
+    assert run.seek(0u32) is .Ok(_)
+    assert run.seek(6u32) == .Ok(d6)
+}
+
+// ============================================================================
+// 3. Full AI Perception, Policy, Spot Claims, Live `npc.spots` & Traces in `world.Run`
+// ============================================================================
+
+test "full NPC AI policy, perception, spot claiming, live spots query & snapshot replay in world.Run" {
+    let nav_cfg = "{\"cell\":0.5,\"bounds\":[-10,-10,10,10],\"profiles\":{\"walk\":{\"radius\":0.35,\"height\":1.8}}}"
+    let ai_cfg = "{\"ambient\":0.2,\"lights\":{\"lamp\":{\"origin\":[4,2,0],\"radius\":8,\"intensity\":3.0,\"shadows\":false}},\"profiles\":{\"sentry\":{\"range\":20,\"fov\":120,\"eye\":[0,1.2,0],\"forward\":[0,0,-1],\"senseEvery\":1,\"decideEvery\":1}},\"agents\":{\"watcher\":{\"profile\":\"sentry\",\"targets\":[\"enemy\"],\"policy\":\"guard_ai\"}},\"targets\":{\"enemy\":{\"offset\":[0,1.0,0]}},\"policies\":{\"guard_ai\":{\"entry\":\"idle\",\"modes\":{\"idle\":{},\"engage\":{\"minTicks\":2},\"search\":{\"timeout\":5}},\"transitions\":[{\"from\":\"idle\",\"to\":\"engage\",\"when\":[{\"sensor\":\"hasVisible\"}],\"reason\":\"spotted\"},{\"from\":\"engage\",\"to\":\"search\",\"when\":[{\"sensor\":\"hasVisible\",\"value\":false}]},{\"from\":\"search\",\"to\":\"idle\",\"onTimeout\":true}]}},\"spots\":{\"cover_dark\":{\"position\":[-4,0,-2],\"tags\":[\"cover\"],\"capacity\":1},\"cover_lit\":{\"position\":[4,0,0],\"tags\":[\"cover\"],\"capacity\":1}}}"
+    let ents = ",{\"id\":\"wall\",\"name\":\"wall\",\"components\":{\"Transform\":{\"translation\":[-4,1,-4]},\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[2,1.5,0.4]}}}},{\"id\":\"watcher\",\"name\":\"watcher\",\"components\":{\"Transform\":{\"translation\":[0,0.9,2]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}}}},{\"id\":\"enemy\",\"name\":\"enemy\",\"components\":{\"Transform\":{\"translation\":[0,0.9,-6]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}}}}"
+    let p = build_world_project("{\"navigation\":true,\"npc\":{\"probeEvery\":1,\"ai\":${ai_cfg}}}", nav_cfg, ents)
+
+    let .Ok(run) = world.Run.start_with(p, "", world.StillModule.new(), RealNavNpcSet.new(), 99u32) else {
+        assert false; return
+    }
+    // Queue a spot claim for tick 1 via script plugin command channel!
+    assert run.state.play.wish_plugin("world", "claim1", "npc", "claimSpot", "{\"agent\":\"watcher\",\"spot\":\"cover_dark\"}") is .Ok(_)
+    assert run.step() is .Ok(_)
+
+    // After tick 1: watcher sees enemy -> policy transitions to engage, emits Trace, and holds cover_dark!
+    let at1 = world.PluginTick.at(1u32, 99u32, -10.0f32)
+    let flat_t = world.Terrain.flat(0.0f32)
+    let agent_res = world.PluginSet.query(
+        run.plugins, "npc", "agent", "{\"id\":\"watcher\"}", at1, flat_t, run.state.play.physics, run.state.play.poses,
+    )
+    let .Ok(agent_json) = agent_res else { assert false; return }
+    assert agent_json.contains("\"mode\":\"engage\"")
+    assert agent_json.contains("\"selected\":\"engage\"")
+    assert agent_json.contains("\"reason\":\"spotted\"")
+    assert agent_json.contains("\"spot\":\"cover_dark\"")
+
+    // Live `npc.spots` with unclaimed:true & includeOwned:false excludes cover_dark and returns cover_lit!
+    let spots_q = "{\"type\":\"spots\",\"actor\":\"watcher\",\"from\":{\"kind\":\"spots\",\"tags\":[\"cover\"],\"unclaimed\":true,\"includeOwned\":false},\"criteria\":[{\"kind\":\"reachable\",\"filter\":true}]}"
+    let spots_res = world.PluginSet.query(
+        run.plugins, "npc", "spots", spots_q, at1, flat_t, run.state.play.physics, run.state.play.poses,
+    )
+    let .Ok(spots_json) = spots_res else { assert false; return }
+    assert spots_json.contains("\"returned\":1") && spots_json.contains("\"id\":\"cover_lit\"")
+
+    // Verify lossless PNAI binary snapshot/restore round-trip!
+    let .Some(st_before) = run.plugins.npc else { assert false; return }
+    assert st_before.committed_tick == .Some(1u32)
+    assert run.state.play.runtime.npc_frame_json.is_empty()
+    assert run.state.play.runtime.npc_world_json.is_empty()
+    let bytes = pe_plugin.PluginState.snapshot(st_before)
+    let .Some(restored) = world.PluginServices.without_tables(st_before) else { assert false; return }
+    restored.tables = st_before.tables.clone_tables()
+    restored.storage = .None
+    assert (try pe_plugin.PluginState.restore(mut restored, bytes.view_of())).is_ok()
+    assert pe_plugin.PluginState.snapshot(restored) == bytes
+    assert restored.storage is .Some(rst) && rst.agents.get_view("watcher") is .Some(wag)
+        && wag.view.policy is .Some(pc) && pc.mode == "engage" && wag.view.claims.len() == 1u64
+}
+
+// ============================================================================
+// 4. Real `AuthorCtx` Project Storage (`game.json` + `scenes/main.scene.json`)
+// ============================================================================
+
+priv fn run_author_with_files(
+    author: NpcAuthorPlugin,
+    creg: pe_plugin.CommandRegistry,
+    mut ctx: pe_plugin.AuthorCtx,
+    files: pe_codec.SortedMap<str>,
+    cmd: str,
+    args: str,
+) -> Result<str, pe_plugin.PluginError> {
+    for _ in 0u32..16u32 {
+        let r = try pe_plugin.dispatch_author_command(author, creg, mut ctx, cmd, args)
+        if r is .Err(.Waiting) {
+            if ctx.take_open() is .Some(ask) {
+                let ans = match ask {
+                    .Record { path } => match files.get_cloned(path) {
+                        .Some(txt) => pe_plugin.Answer.Text { text: txt }
+                        .None => pe_plugin.Answer.Nothing
+                    }
+                    _ => pe_plugin.Answer.Nothing
+                }
+                ctx.answer(move ask, move ans)
+                continue
+            }
+        }
+        return r
+    }
+    .Err(.Waiting)
+}
+
+test "AuthorCtx real project storage: policy.set writes game.json, policy.inspect finds boundAgents, offline npc.spots picks cover_dark" {
+    let author = NpcAuthorPlugin {}
+    let creg = pe_plugin.CommandRegistry.new()
+    assert (try pe_plugin.AuthorPlugin.register_commands(author, mut creg)).is_ok()
+
+    let files = pe_codec.SortedMap.new<str>()
+    let game_json = "{\"schema\":1,\"id\":\"ai-demo\",\"scene\":\"main\",\"terrain\":{\"form\":\"flat\"},\"environment\":{\"waterY\":-10},\"play\":{\"navigation\":{\"cell\":0.5,\"bounds\":[-10,-10,10,10],\"profiles\":{\"walk\":{\"radius\":0.35,\"height\":1.8}}},\"npc\":{\"ambient\":0.1,\"lights\":{\"lamp\":{\"origin\":[4,2,0],\"radius\":8,\"intensity\":4.0,\"shadows\":false}},\"profiles\":{\"sentry\":{\"range\":20}},\"agents\":{\"watcher\":{\"profile\":\"sentry\",\"targets\":[\"enemy\"]}},\"targets\":{\"enemy\":{\"offset\":[0,1,0]}},\"spots\":{\"cover_dark\":{\"position\":[-4,0,-2],\"tags\":[\"cover\"]},\"cover_lit\":{\"position\":[4,0,0],\"tags\":[\"cover\"]}}}}}"
+    let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"wall\",\"components\":{\"Transform\":{\"translation\":[-4,1,-4]},\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[2,1.5,0.4]}}}},{\"id\":\"watcher\",\"components\":{\"Transform\":{\"translation\":[0,0.9,2]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}},\"Policy\":{\"policy\":\"guard_ai\"}}},{\"id\":\"enemy\",\"components\":{\"Transform\":{\"translation\":[0,0.9,-6]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}}}}]}"
+    let _ = files.insert("game.json", game_json)
+    let _ = files.insert("scenes/main.scene.json", scene_json)
+
+    // 1. npc.policy.set writes updated game.json via ctx.write!
+    let ctx1 = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r1")
+    let set_args = "{\"id\":\"guard_ai\",\"value\":{\"entry\":\"idle\",\"modes\":{\"idle\":{},\"engage\":{}},\"transitions\":[{\"from\":\"idle\",\"to\":\"engage\",\"when\":[{\"sensor\":\"hasVisible\"}]}]}}"
+    let .Ok(set_out) = run_author_with_files(author, creg, mut ctx1, files, "npc.policy.set", set_args) else {
+        assert false; return
+    }
+    assert set_out.contains("\"policies\":1")
+    assert ctx1.changed.len() == 1u64 && ctx1.changed[0u64].path == "game.json"
+    let .Some(updated_game) = ctx1.changed[0u64].text else { assert false; return }
+    let _ = files.insert("game.json", updated_game.clone())
+
+    // 2. npc.policy.inspect reads game.json + scenes/main.scene.json and finds watcher bound via Policy component!
+    let ctx2 = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r2")
+    let .Ok(insp_out) = run_author_with_files(author, creg, mut ctx2, files, "npc.policy.inspect", "{\"id\":\"guard_ai\"}") else {
+        assert false; return
+    }
+    assert insp_out.contains("\"verdict\":\"ok\"") && insp_out.contains("\"boundAgents\":[\"watcher\"]")
+
+    // 3. Offline npc.spots evaluates coverFrom wall + exposure away from lamp + baked navmesh reachability -> cover_dark #1!
+    let ctx3 = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r2")
+    let q_args = "{\"query\":{\"type\":\"spots\",\"actor\":\"watcher\",\"from\":{\"kind\":\"spots\",\"tags\":[\"cover\"],\"unclaimed\":true},\"criteria\":[{\"kind\":\"reachable\",\"filter\":true},{\"kind\":\"coverFrom\",\"from\":\"enemy\",\"weight\":2.0},{\"kind\":\"exposure\",\"max\":4.0,\"weight\":1.0}]}}"
+    let .Ok(sp_out) = run_author_with_files(author, creg, mut ctx3, files, "npc.spots", q_args) else {
+        assert false; return
+    }
+    assert sp_out.contains("\"source\":\"authored\"") && sp_out.contains("\"returned\":2")
+    assert sp_out.contains("\"level\":\"main\"")
+    // cover_dark MUST rank #0 (highest score: behind wall + dark vs cover_lit exposed + under lamp)!
+    assert sp_out.contains("\"candidates\":[{\"rank\":0,\"id\":\"cover_dark\"")
+}
+
+test "AuthorCtx exact npc_ai.py scenario: guard_policy inspect boundAgents and offline npc.spots picks cover_dark" {
+    let author = NpcAuthorPlugin {}
+    let creg = pe_plugin.CommandRegistry.new()
+    assert (try pe_plugin.AuthorPlugin.register_commands(author, mut creg)).is_ok()
+
+    let files = pe_codec.SortedMap.new<str>()
+    let game_json = r##"{"schema":1,"id":"npc-ai","scene":"main","terrain":{"form":"flat"},"environment":{"waterY":-10},"play":{"sdk":{"version":1},"navigation":{"bounds":[-8,-8,8,8],"cell":0.5},"npc":{"profiles":{"sentry":{"range":16,"fov":120}},"agents":{},"facts":{"alert":{"type":"boolean"}},"ambient":0.1,"lights":{"lamp":{"origin":[-4,2,-2],"radius":4.0,"intensity":4.0,"shadows":false}},"traceDepth":8,"policies":{"guard_policy":{"entry":"patrol","modes":{"patrol":{},"chase":{"minTicks":2,"cooldown":2},"search":{"timeout":2}},"transitions":[{"from":"patrol","to":"chase","when":[{"sensor":"hasVisible"}],"reason":"enemy_sighted"},{"from":"chase","to":"search","when":[{"sensor":"hasVisible","value":false}],"reason":"lost_enemy"},{"from":"search","to":"patrol","onTimeout":true}]}}}}}"##
+    let scene_json = r##"{"schema":1,"scene":"main","entities":[{"id":"watcher","components":{"Transform":{"translation":[-2,0.9,0]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}},"Policy":{"policy":"guard_policy","profile":"sentry","targets":["enemy"],"team":"blue"}}},{"id":"leader","components":{"Transform":{"translation":[0,0.9,1]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}}}},{"id":"slot_left","parent":"leader","components":{"Transform":{"translation":[-1.5,-0.9,1.0]},"Spot":{"tags":["formation"],"snapToNav":true,"leaseTicks":5}}},{"id":"enemy","components":{"Transform":{"translation":[0,0.9,-4]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}}}},{"id":"wall","components":{"Transform":{"translation":[-2.5,1.5,-1]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.3,1.5,3.0]}}}},{"id":"cover_dark","components":{"Transform":{"translation":[-4,0,1]},"Spot":{"tags":["cover"],"snapToNav":true}}},{"id":"cover_lit","components":{"Transform":{"translation":[-4,0,-2]},"Spot":{"tags":["cover"],"snapToNav":true}}}]}"##
+    let _ = files.insert("game.json", game_json)
+    let _ = files.insert("scenes/main.scene.json", scene_json)
+
+    // 1. npc.policy.inspect(id="guard_policy") -> verdict == "ok" and boundAgents == ["watcher"]
+    let ctx1 = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r1")
+    let .Ok(pol_out) = run_author_with_files(author, creg, mut ctx1, files, "npc.policy.inspect", "{\"id\":\"guard_policy\"}") else {
+        assert false; return
+    }
+    assert pol_out.contains("\"verdict\":\"ok\"") && pol_out.contains("\"boundAgents\":[\"watcher\"]")
+
+    // 2. Offline npc.spots -> source == "authored", level == "main", candidates[0].id == "cover_dark"
+    let ctx2 = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r1")
+    let q_args = r##"{"query":{"type":"spots","actor":"watcher","from":{"kind":"spots","tags":["cover"],"unclaimed":true,"includeOwned":false},"criteria":[{"kind":"reachable","filter":true},{"kind":"coverFrom","from":"enemy","filter":true,"weight":2.0},{"kind":"exposure","max":4.0,"weight":1.5}]}}"##
+    let .Ok(sp_out) = run_author_with_files(author, creg, mut ctx2, files, "npc.spots", q_args) else {
+        assert false; return
+    }
+    assert sp_out.contains("\"source\":\"authored\"") && sp_out.contains("\"level\":\"main\"")
+    assert sp_out.contains("\"candidates\":[{\"rank\":0,\"id\":\"cover_dark\"")
+}
+
+// ============================================================================
+// 5. Headless Runner `npc_headless_*` Exact `tests/e2e/npc_ai.py` 5-Tick Flow
+// ============================================================================
+
+test "npc_headless_* exact npc_ai.py 5-tick flow: coverPick, claims, patrol timeout, slot_left, traces, live spots, snapshot" {
+    let game_json = r##"{"schema":1,"id":"npc-ai","name":"NpcAi","scene":"main","seed":1,"tickLimit":600,"rules":"game","terrain":{"form":"flat"},"environment":{"waterY":-10},"play":{"state":{},"sdk":{"version":1},"navigation":{"bounds":[-8,-8,8,8],"cell":0.5},"npc":{"profiles":{"sentry":{"range":16,"fov":120}},"agents":{},"facts":{"alert":{"type":"boolean"}},"ambient":0.1,"lights":{"lamp":{"origin":[-4,2,-2],"radius":4.0,"intensity":4.0,"shadows":false}},"traceDepth":8,"policies":{"guard_policy":{"entry":"patrol","modes":{"patrol":{},"chase":{"minTicks":2,"cooldown":2},"search":{"timeout":2}},"transitions":[{"from":"patrol","to":"chase","when":[{"sensor":"hasVisible"}],"reason":"enemy_sighted"},{"from":"chase","to":"search","when":[{"sensor":"hasVisible","value":false}],"reason":"lost_enemy"},{"from":"search","to":"patrol","onTimeout":true}]}}}}}"##
+    let scene_json = r##"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,8,14]},"Camera":{"target":[0,0,0],"fov":50}}},{"id":"watcher","name":"watcher","components":{"Transform":{"translation":[-2,0.9,0]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}},"Policy":{"policy":"guard_policy","profile":"sentry","targets":["enemy"],"team":"blue"}}},{"id":"leader","name":"leader","components":{"Transform":{"translation":[0,0.9,1]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}}}},{"id":"slot_left","name":"slot_left","parent":"leader","components":{"Transform":{"translation":[-1.5,-0.9,1.0]},"Spot":{"tags":["formation"],"snapToNav":true,"leaseTicks":5}}},{"id":"enemy","name":"enemy","components":{"Transform":{"translation":[0,0.9,-4]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}}}},{"id":"wall","name":"wall","components":{"Transform":{"translation":[-2.5,1.5,-1]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.3,1.5,3.0]}}}},{"id":"cover_dark","name":"cover_dark","components":{"Transform":{"translation":[-4,0,1]},"Spot":{"tags":["cover"],"snapToNav":true}}},{"id":"cover_lit","name":"cover_lit","components":{"Transform":{"translation":[-4,0,-2]},"Spot":{"tags":["cover"],"snapToNav":true}}}]}"##
+    let script_src = r##"@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0i64) catch { _ => 0i64 }
+    let npc_in = ci.field("npc") catch { _ => std.json.Cursor.new("{}") }
+    let agents_c = npc_in.field("agents") catch { _ => std.json.Cursor.new("{}") }
+    let watcher_c = agents_c.field("watcher") catch { _ => std.json.Cursor.new("{}") }
+    let policy_c = watcher_c.field("policy") catch { _ => std.json.Cursor.new("{}") }
+    let mode = policy_c.str_or("mode", "") catch { _ => "" }
+    let reason_c = policy_c.field("reason") catch { _ => std.json.Cursor.new("null") }
+    let reason_json = std.text.from_utf8_lossy(reason_c.raw() catch { _ => "null" })
+    let spots_c = npc_in.field("spots") catch { _ => std.json.Cursor.new("{}") }
+    let slot_c = spots_c.field("slot_left") catch { _ => std.json.Cursor.new("{}") }
+    let slot_pos_c = slot_c.field("position") catch { _ => std.json.Cursor.new("[0,0,0]") }
+    let slot_pos_json = std.text.from_utf8_lossy(slot_pos_c.raw() catch { _ => "[0,0,0]" })
+    let claimed_buf = std.bytes.Bytes.with_capacity(128u64)
+    claimed_buf.push_str("[")
+    let first_cl = true
+    let claims_it = watcher_c.field("claims") catch { _ => std.json.Cursor.new("[]") }
+    while (claims_it.next_elem() catch { _ => .None }) is .Some(cl) {
+        let sp = cl.str_or("spot", "") catch { _ => "" }
+        if !first_cl { claimed_buf.push_str(",") }
+        claimed_buf.push_str("\"${sp}\"")
+        first_cl = false
+    }
+    claimed_buf.push_str("]")
+    let claimed_json = claimed_buf.into_str_lossy()
+    let res_c = ci.field("results") catch { _ => std.json.Cursor.new("{}") }
+    let best_c = res_c.field("bestCover") catch { _ => std.json.Cursor.new("{}") }
+    let cands_c = best_c.field("candidates") catch { _ => std.json.Cursor.new("[]") }
+    let cand0_c = cands_c.index(0u64) catch { _ => std.json.Cursor.new("{}") }
+    let cand_id = cand0_c.str_or("id", "") catch { _ => "" }
+    let prev_pick = cs.str_or("coverPick", "") catch { _ => "" }
+    let cover_pick_json = "null"
+    if !cand_id.is_empty() {
+        cover_pick_json = "\"${cand_id}\""
+    } else if !prev_pick.is_empty() {
+        cover_pick_json = "\"${prev_pick}\""
+    }
+    let actors_json = "{}"
+    let npc_out_json = "{}"
+    let req_json = "null"
+    if tick == 1i64 {
+        req_json = "{\"bestCover\":{\"type\":\"spots\",\"actor\":\"watcher\",\"from\":{\"kind\":\"spots\",\"tags\":[\"cover\"],\"unclaimed\":true},\"criteria\":[{\"kind\":\"reachable\",\"filter\":true},{\"kind\":\"coverFrom\",\"from\":\"enemy\",\"filter\":true,\"weight\":2.0},{\"kind\":\"exposure\",\"max\":4.0,\"weight\":1.5}]}}"
+        actors_json = "{\"leader\":{\"translation\":[2,0.9,1]}}"
+        npc_out_json = "{\"claims\":[{\"agent\":\"watcher\",\"spot\":\"slot_left\"}]}"
+    }
+    if tick == 2i64 && !cand_id.is_empty() {
+        npc_out_json = "{\"releases\":[{\"agent\":\"watcher\",\"spot\":\"slot_left\"}],\"claims\":[{\"agent\":\"watcher\",\"spot\":\"${cand_id}\"}]}"
+        actors_json = "{\"enemy\":{\"visible\":false}}"
+    }
+    .Ok("{\"actors\":${actors_json},\"npc\":${npc_out_json},\"requests\":${req_json},\"state\":{\"mode\":\"${mode}\",\"reason\":${reason_json},\"coverPick\":${cover_pick_json},\"claimed\":${claimed_json},\"slotPos\":${slot_pos_json}}}")
+}
+"##
+
+    let texts = world.ProjectTexts.new(game_json)
+    let _ = texts.scenes.insert("main", scene_json)
+    let _ = texts.scripts.insert("game", script_src.clone())
+    let r = world.read_project_playable(texts)
+    let first_issue = if r.issues.is_empty() { "" } else { "${r.issues[0u64].path}: ${r.issues[0u64].message}" }
+    std.test.assert_eq("read_project_playable issues", first_issue, "")
+    let proj = r.project.clone_project()
+    assert npc_project_is_active(proj)
+
+    let .Ok(run) = world.Run.start(proj.clone_project(), script_src, world.StillModule.new(), 1u32) else {
+        assert false; return
+    }
+    let npc_b64 = ""
+    let snap2_b64 = ""
+    let snap2_run: Option<world.RunSnapshot<world.NoPlugins>> = .None
+    for t in 1u32..6u32 {
+        let .Ok((sb64, frame_json)) = npc_headless_sense(proj, npc_b64, t, 1u32, run.state.play) else {
+            assert false; return
+        }
+        run.state.play.runtime.npc_world_json = frame_json
+        run.state.play.runtime.spots = pe_codec.SortedMap.new<str>()
+        let vmod = world.VenomScriptModule.for_script(script_src, "game")
+        assert vmod.restore_state_json(run.module.snapshot_state_json()) is .Ok(_)
+        let view = run.state.play.make_world_view(t, 0u8, 1u32, .None)
+        let me = world.ActorRef { world_id: run.state.play.sdk.world_id.clone(), id: "world", generation: 0u32 }
+        let ctx = world.HookCtx.new(move view, "", "", move me, world.StepBudget.new(run.step_budget))
+        assert vmod.step(mut ctx) is .Ok(_)
+        assert run.module.restore_state_json(vmod.snapshot_state_json()) is .Ok(_)
+        run.state.play.runtime.npc_world_json = ""
+        run.state.play.runtime.queries_json = ""
+        let fin: Option<world.MatchEnd> = .None
+        assert run.state.play.apply_intents(ctx.intents.view_of(), t, mut fin) is .Ok(_)
+        let ch_json = run.state.play.runtime.npc_world_json.clone()
+        let q_json = run.state.play.runtime.queries_json.clone()
+        run.state.play.runtime.npc_world_json = ""
+        run.state.play.runtime.queries_json = ""
+        assert run.step() is .Ok(_)
+        let .Ok((cb64, hits_json)) = npc_headless_commit_and_queries(proj, sb64, t, 1u32, ch_json, q_json, run.state.play) else {
+            assert false; return
+        }
+        run.state.play.hits_json = hits_json
+        npc_b64 = cb64
+        if t == 2u32 {
+            snap2_b64 = npc_b64.clone()
+            snap2_run = .Some(run.save_snapshot())
+        }
+    }
+
+    // Verify final tick-5 state matches npc_ai.py assertions 100%!
+    let final_st = run.module.snapshot_state_json()
+    assert final_st.contains("\"coverPick\":\"cover_dark\"")
+    assert final_st.contains("\"claimed\":[\"cover_dark\"]")
+    assert final_st.contains("\"mode\":\"patrol\"")
+    let .Ok(st_val) = (try std.json.Value.parse(final_st)) else { assert false; return }
+    let .Some(.List { items: sp }) = st_val.get_view("slotPos") else { assert false; return }
+    let sx = sp[0u64].as_f64() ?? -99.0f64
+    let sz = sp[2u64].as_f64() ?? -99.0f64
+    assert std.f64.abs(sx - 0.5f64) < 0.35f64 && std.f64.abs(sz - 2.0f64) < 0.35f64
+
+    // Verify live npc.spots excludes claimed cover_dark when includeOwned=false -> cover_lit #0!
+    let live_q = r##"{"type":"spots","actor":"watcher","from":{"kind":"spots","tags":["cover"],"unclaimed":true,"includeOwned":false},"criteria":[{"kind":"reachable","filter":true},{"kind":"coverFrom","from":"enemy","filter":true,"weight":2.0},{"kind":"exposure","max":4.0,"weight":1.5}]}"##
+    let .Ok(live_out) = npc_headless_live_spots(proj, npc_b64, 5u32, 1u32, run.state.play, live_q, "run_1", "r1") else {
+        assert false; return
+    }
+    assert live_out.contains("\"source\":\"live\"") && live_out.contains("\"tick\":5")
+    assert live_out.contains("\"candidates\":[{\"rank\":0,\"id\":\"cover_lit\"")
+
+    // Verify flattened actor inspection has traces == ["chase", "chase", "search", "search", "patrol"]!
+    let .Some(actor_npc_json) = npc_headless_inspect_actor(proj, npc_b64, "watcher") else {
+        assert false; return
+    }
+    let .Ok(an_val) = (try std.json.Value.parse(actor_npc_json)) else { assert false; return }
+    let .Some(.List { items: traces }) = an_val.get_view("traces") else { assert false; return }
+    std.test.assert_eq("trace count", traces.len(), 5u64)
+    let want: [str; 5] = ["chase", "chase", "search", "search", "patrol"]
+    for i in 0u64..5u64 {
+        let sel = match traces[i].get_view("selected") { .Some(.Str { value }) => value, _ => "" }
+        std.test.assert_eq("trace[${i}]", sel, want[i])
+    }
+
+    // Verify tick-2 snapshot/restore reproduces tick-5 NPC state bit-for-bit!
+    let .Some(s2) = snap2_run else { assert false; return }
+    assert run.restore_snapshot(s2) is .Ok(_)
+    let replay_b64 = snap2_b64
+    for t in 3u32..6u32 {
+        let .Ok((sb64, frame_json)) = npc_headless_sense(proj, replay_b64, t, 1u32, run.state.play) else {
+            assert false; return
+        }
+        run.state.play.runtime.npc_world_json = frame_json
+        run.state.play.runtime.spots = pe_codec.SortedMap.new<str>()
+        let vmod = world.VenomScriptModule.for_script(script_src, "game")
+        assert vmod.restore_state_json(run.module.snapshot_state_json()) is .Ok(_)
+        let view = run.state.play.make_world_view(t, 0u8, 1u32, .None)
+        let me = world.ActorRef { world_id: run.state.play.sdk.world_id.clone(), id: "world", generation: 0u32 }
+        let ctx = world.HookCtx.new(move view, "", "", move me, world.StepBudget.new(run.step_budget))
+        assert vmod.step(mut ctx) is .Ok(_)
+        assert run.module.restore_state_json(vmod.snapshot_state_json()) is .Ok(_)
+        run.state.play.runtime.npc_world_json = ""
+        run.state.play.runtime.queries_json = ""
+        let fin: Option<world.MatchEnd> = .None
+        assert run.state.play.apply_intents(ctx.intents.view_of(), t, mut fin) is .Ok(_)
+        let ch_json = run.state.play.runtime.npc_world_json.clone()
+        let q_json = run.state.play.runtime.queries_json.clone()
+        run.state.play.runtime.npc_world_json = ""
+        run.state.play.runtime.queries_json = ""
+        assert run.step() is .Ok(_)
+        let .Ok((cb64, hits_json)) = npc_headless_commit_and_queries(proj, sb64, t, 1u32, ch_json, q_json, run.state.play) else {
+            assert false; return
+        }
+        run.state.play.hits_json = hits_json
+        replay_b64 = cb64
+    }
+    std.test.assert_eq("snapshot restore bit-exact npc_b64", replay_b64, npc_b64)
+}
+
+priv fn live_ring(
+    run: world.Run<world.StillModule, RealNavNpcSet>, budget: u64, checks: str,
+) -> str needs { std.test.Asserts } {
+    let .Some(nav) = run.plugins.nav else { assert false; return "" }
+    let value = std.json.Value.parse("{\"type\":\"spots\",\"origin\":[-4.25,0,0.25],\"from\":{\"kind\":\"navRing\",\"center\":[4.25,0,0.25],\"minRadius\":1,\"maxRadius\":1,\"rings\":1,\"spokes\":4},\"criteria\":${checks},\"navBudget\":${budget}}") catch {
+        _ => { assert false; return "" }
+    }
+    let at = world.PluginTick.at(run.state.tick, 17u32, -10.0f32)
+    match scene_spots(nav, NpcWorldTables.empty(), .None, value, at, run.state.play, []) {
+        .Ok(answer) => move answer
+        .Err(why) => { std.test.assert_eq(why, true, false); "" }
+    }
+}
+
+test "spots without an NPC plan use the live mesh, ray index and shared expansion budget" {
+    let nav_cfg = r#"{"cell":0.5,"bounds":[-8,-8,8,8]}"#
+    let wall = r#",{"id":"wall","name":"wall","components":{"Transform":{"translation":[0,2,0]},"Body":{"kind":"kinematic","shape":{"type":"box","halfExtents":[0.5,2,9]}}}}"#
+    let project = build_world_project(r#"{"navigation":true}"#, nav_cfg, wall)
+    let .Ok(run) = world.Run.start_with(project, "", world.StillModule.new(), RealNavNpcSet.new(), 17u32) else { assert false; return }
+    assert run.plugins.npc is .None
+    assert run.step() is .Ok(_)
+    let checks = r#"[{"kind":"reachable","filter":true},{"kind":"pathCost","max":20,"weight":1}]"#
+    let sight = r#"[{"kind":"lineOfSight","to":[-4.25,1,0.25],"filter":true}]"#
+    let before = run.digest()
+    let closed = live_ring(run, 32768u64, checks)
+    std.test.assert_eq("barrier ${closed}", closed.contains("\"returned\":0"), true)
+    let hidden = live_ring(run, 32768u64, sight)
+    std.test.assert_eq("hidden ${hidden}", hidden.contains("\"returned\":0") && hidden.contains("\"rays\":4"), true)
+    assert run.digest() == before
+    let snap = run.save_snapshot()
+    let .Some(i) = run.state.play.sdk.find_actor("wall") else { assert false; return }
+    let lift = world.ActorChange.none()
+    lift.translation = .Some([0.0f32, 8.0f32, 0.0f32])
+    lift.snap = true
+    assert run.state.play.wish_actor(i, move lift) is .Ok(_)
+    assert run.step() is .Ok(_)
+    let limited = live_ring(run, 1u64, checks)
+    std.test.assert_eq("budget ${limited}", limited.contains("\"budgetExhausted\":true") && limited.contains("\"expansions\":1"), true)
+    let open = live_ring(run, 32768u64, checks)
+    std.test.assert_eq("open ${open}", open.contains("\"returned\":4"), true)
+    let shown = live_ring(run, 32768u64, sight)
+    std.test.assert_eq("visible ${shown}", shown.contains("\"returned\":4") && shown.contains("\"rays\":4"), true)
+    assert run.restore_snapshot(snap) is .Ok(_)
+    assert run.digest() == before
+    assert live_ring(run, 32768u64, checks) == closed
+    assert live_ring(run, 32768u64, sight) == hidden
+}

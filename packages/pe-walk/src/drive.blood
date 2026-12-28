@@ -280,7 +280,7 @@ priv fn avoid_cand_allowed(
     if !use_layer_bound { return true }
     if crossing && v.x == wish.x && v.y == wish.y { return true }
     match (layer_opt, here_opt) {
-        (.Some(layer), .Some(here)) => avoid_onto(layer, here, at, v.scale(SIM_DT))
+        (.Some(layer), .Some(here)) => avoid_onto(layer, here, at, v.div(pe_math.Vec2.new(SIM_HZ, SIM_HZ)))
         _ => true
     }
 }
@@ -1117,7 +1117,7 @@ fn NavAgent.shift(mut a: NavAgent, d: [f32; 3]) {
 /// Repairs the mesh where baked bodies moved, broke or went. The first change makes a copy of it, so whoever has
 /// a large one keeps it in a `MeshKeeper`.
 @deterministic
-fn NavAgents.sync_rebake<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(mut a: NavAgents, base: NavMesh, terrain: G, physics: B, water: NavWaterSource) fails { NavError } {
+fn NavAgents.sync_rebake<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(mut a: NavAgents, base: NavMesh, terrain: G, physics: B, water: W) fails { NavError } {
     if base.kept || base.config.rebake_per_tick == 0u64 || base.is_tiled { return }
     if a.rebake.of != base.revision {
         a.rebake = MeshRepair.new(base)
@@ -1135,7 +1135,7 @@ fn NavAgents.sync_rebake<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(mut 
 /// and simultaneous velocity-obstacle (ORCA) local avoidance (`drive.rs::Agents::travel_with_water`).
 /// The mesh, the bodies and the agents stay where they are; only a mesh that changes at runtime is a copy.
 @deterministic
-pub fn NavAgents.travel<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
+pub fn NavAgents.travel<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(
     mut a: NavAgents,
     base: NavMesh,
     terrain: G,
@@ -1143,7 +1143,7 @@ pub fn NavAgents.travel<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
     tick: u32,
     goals: pe_codec.SortedMap<Goal>,
     frame: LevelFrame,
-    water: NavWaterSource,
+    water: W,
 ) -> pe_codec.SortedMap<CharacterMove> fails { NavError } {
     a.begin(tick)
     a.sync_rebake(base, terrain, physics, water)?
@@ -1161,14 +1161,14 @@ pub fn NavAgents.travel<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
 /// those of `travel`. A body without a wish in a tick is forgotten. `out` holds the moves in the same order,
 /// or nothing after a failure. An agent that walks here is not one of `followers`.
 @deterministic
-pub fn NavAgents.travel_rows<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
+pub fn NavAgents.travel_rows<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(
     mut a: NavAgents,
     base: NavMesh,
     terrain: G,
     physics: B,
     tick: u32,
     wishes: [WalkWish],
-    water: NavWaterSource,
+    water: W,
     mut out: Vec<WalkStep>,
 ) fails { NavError } {
     out.clear()
@@ -1358,6 +1358,27 @@ fn NavAgent.lose_mesh(mut a: NavAgent) {
 /// The move of every goal, in the order of the goals
 @deterministic
 fn NavAgents.walk_goals<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
+    mut a: NavAgents,
+    mesh: NavMesh,
+    terrain: G,
+    physics: B,
+    goals: pe_codec.SortedMap<Goal>,
+    frame: LevelFrame,
+) -> Vec<CharacterMove> fails { NavError } {
+    if mesh.tiled_info is .Some(tiles) {
+        let routed = a.stream_goals(mesh, tiles, physics, goals, frame)?
+        return a.local_goals(mesh, terrain, physics, routed, frame)?
+    }
+    for i in 0u64..goals.len() {
+        if goals.val_at_view(i) is .Some(g) && g.cell is .Some(_) {
+            fail nav_err("navigate cell goals need a streamed world")
+        }
+    }
+    a.local_goals(mesh, terrain, physics, goals, frame)?
+}
+
+@deterministic
+fn NavAgents.local_goals<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
     mut a: NavAgents,
     mesh: NavMesh,
     terrain: G,
@@ -1645,7 +1666,7 @@ fn steer_all<B: WalkBodies>(
         let wish_len = movers[i].wish.length() / SIM_HZ
         list[i].steer.settle(ao, moved_len, wish_len)
         list[i].steer.nearest = if ao.nearest is .Some(nj) { .Some(physics.name(movers[nj].order.to_u64()).to_owned()) } else { .None }
-        let step = ao.velocity.scale(SIM_DT)
+        let step = ao.velocity.div(pe_math.Vec2.new(SIM_HZ, SIM_HZ))
         list[i].steer.sent = [step.x, step.y]
         if ao.pressed {
             moves[i].displacement[0u64] = step.x

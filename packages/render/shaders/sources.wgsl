@@ -13,7 +13,7 @@ fn oe_lamp_clip(i:u32)->mat4x4f{return f.shadow_clip[i];}
 fn oe_lamp_pitch()->vec4f{return f.shadow_pitch;}
 fn oe_tile_origin()->vec2f{return f.domain.xy;}
 fn oe_sample_lamp(uv:vec2f,layer:i32,z:f32)->f32{
-    if f.settings.x!=0u{return textureSampleCompareLevel(local_depth,local_filter,uv,layer,z);}
+    if oe_compact(){return textureSampleCompareLevel(local_depth,local_filter,uv,layer,z);}
     // 22.5-degree rotated 4-tap PCF clamped inside the face border (16 depth taps).
     let p=f.shadow_pitch.x;
     let r=1.1*p;
@@ -187,7 +187,7 @@ fn lamp_clip_depth(view:LampView,d:f32)->f32{
 fn lamp_pcf(view:LampView,at:vec2f,z:f32)->f32{
     let texel=view.rect.z/view.lens.x;
     let lo=view.rect.xy+.5*texel;let hi=view.rect.xy+view.rect.zw-.5*texel;
-    if f.settings.x!=0u{return textureSampleCompareLevel(local_depth,local_filter,clamp(at,lo,hi),0,z);}
+    if oe_compact(){return textureSampleCompareLevel(local_depth,local_filter,clamp(at,lo,hi),0,z);}
     let r=1.1*texel;
     let d0=vec2f(.3827,-.9239)*r;
     let d1=vec2f(.9239,.3827)*r;
@@ -472,7 +472,7 @@ fn lamp_unshaded(index:u32,light:OESceneLamp,p:vec3f,n:vec3f,soft:bool,allow_mes
             // its own.
             if pos.w>0.&&pos.z>=0.&&pos.z<=pos.w&&all(abs(ndc)<=vec2f(select(1.1,1.,spot))){
                 let radius=lamp_source_radius(light);
-                if known>0.||(soft&&radius>0.&&(f.shading.x&LOCAL_SOFT_BIT)!=0u&&f.settings.x==0u&&dot(n,n)>.5){
+                if known>0.||(soft&&radius>0.&&(f.shading.x&LOCAL_SOFT_BIT)!=0u&&!oe_compact()&&dot(n,n)>.5){
                     return lamp_soft(index,view,q,n,origin,ndc,pos.w,radius,spot,known);
                 }
                 return lamp_pcf(view,view.rect.xy+(ndc*vec2f(.5,-.5)+.5)*view.rect.zw,pos.z/pos.w);

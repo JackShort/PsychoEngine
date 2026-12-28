@@ -402,36 +402,83 @@ priv fn normalize_topic(raw: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
+priv fn find_substr_from(hay: str, needle: str, from: u64) -> Option<u64> {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    let hl = hb.len()
+    let nl = nb.len()
+    if nl == 0u64 { return .Some(from) }
+    if nl > hl || from + nl > hl { return .None }
+    let i = from
+    let end = hl - nl
+    while i <= end {
+        let ok = true
+        for k in 0u64..nl {
+            if hb[i + k] != nb[k] { ok = false; break }
+        }
+        if ok { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn trim_str(s: str) -> str {
+    let b: [u8] = s
+    let a: u64 = 0u64
+    let e = b.len()
+    while a < e && (b[a] == 32u8 || b[a] == 10u8 || b[a] == 13u8 || b[a] == 9u8) { a += 1u64 }
+    while e > a && (b[e - 1u64] == 32u8 || b[e - 1u64] == 10u8 || b[e - 1u64] == 13u8 || b[e - 1u64] == 9u8) { e -= 1u64 }
+    std.text.from_utf8_lossy(b[a..e])
+}
+
+/// Exact 1:1 port of `origin/main:plugins/fluid-studio/src/author/guide.rs::read`.
 pub fn lookup_fluid_guide(topic: str) -> Option<str> {
     let n = normalize_topic(topic)
     if n == "fluid" {
-        return .Some("Smoke, fire, explosions and steam from pure-Venom metered recipes (`RecipeBuilder` + `std.fuel`). Start with quality \"draft\", inspect notices, then switch to \"standard\". Topics: `fluid api`, `fluid smoke`, `fluid fire`, `fluid explosions`, `fluid loops`, `fluid models`, `fluid games`, `fluid checks`.")
+        let end = find_substr_from(GUIDE_MD_TEXT, "\n## ", 0u64) ?? GUIDE_MD_TEXT.len()
+        return .Some(trim_str(GUIDE_MD_TEXT[0u64..end].clone()))
     }
-    if n == "fluid api" {
-        return .Some("RecipeBuilder methods: fluid(), sphere()/box_shape()/capsule()/ring()/cone()/model_body(), source(), burst(), collider(), ground(), wind(), push()/vortex()/attract()/drag()/shock(), gas(), burning(), turbulence(), breakup(), detail(), look_hex(), repeat(), param_*(), RecipeRng. All recipes run under deterministic std.fuel and MemoryBudget limits.")
+    let matched = false
+    for i in 0u64..9u64 { if GUIDE_TOPICS[i] == n { matched = true; break } }
+    if !matched || !n.starts_with("fluid ") { return .None }
+    let sub = n[6u64..n.len()].clone()
+    let header = "\n## ${sub}\n"
+    let .Some(pos) = find_substr_from(GUIDE_MD_TEXT, header, 0u64) else { return .None }
+    let start = pos + header.len()
+    let end = find_substr_from(GUIDE_MD_TEXT, "\n## ", start) ?? GUIDE_MD_TEXT.len()
+    .Some(trim_str(GUIDE_MD_TEXT[start..end].clone()))
+}
+
+/// Exact 1:1 port of `origin/main:plugins/fluid-studio/src/author/guide.rs::example`.
+pub fn guide_example(op: str) -> std.json.Value {
+    let req = std.json.object()
+    if op == OP_FLUID_EXPORT {
+        req.push("asset", .Str { value: "chimney-film" })
+        req.push("path", .Str { value: "dist/chimney.png" })
+        return req.finish()
     }
-    if n == "fluid smoke" {
-        return .Some("Smoke recipes combine warm-up (warm: 1), cone/sphere sources with smoke + heat + upward velocity, turbulence + breakup curl noise, gas(fade), and high look(density: 40) with optional detail() Worley bumps.")
+    req.push("id", .Str { value: "chimney" })
+    if op == OP_FLUID_BAKE {
+        req.push("entity", .Str { value: "chimney-smoke" })
+        let pos = std.buf.new<std.json.Value>()
+        pos.push(std.json.Value.from_f64(2.0)); pos.push(std.json.Value.from_f64(5.5)); pos.push(std.json.Value.from_f64(0.0))
+        req.push("position", .List { items: move pos })
+        return req.finish()
     }
-    if n == "fluid fire" {
-        return .Some("Fire recipes emit fuel + heat >= ignition with burning(rate, heat, soot, expand, flame, glow, smother). Lower fuel or lift shortens flames; adjust look(warmer) or burning(heat) for orange vs white cores.")
+    if op == OP_FLUID_BUILD {
+        req.push("source", .Str { value: "fluid({ cell: 0.04, seconds: 3 })\nsource(\"smoke\", sphere(0.2).at(0, 0.3, 0), { smoke: 1, heat: 250, velocity: [0, 1.5, 0] })\nwind([0.4, 0, 0])" })
+        let moms = std.buf.new<std.json.Value>()
+        moms.push(std.json.Value.from_u64(1u64)); moms.push(std.json.Value.from_u64(2u64)); moms.push(std.json.Value.from_u64(3u64))
+        req.push("moments", .List { items: move moms })
+    } else {
+        let chs = std.buf.new<std.json.Value>()
+        chs.push(.Str { value: "temperature" }); chs.push(.Str { value: "velocity" })
+        req.push("channels", .List { items: move chs })
+        let moms = std.buf.new<std.json.Value>()
+        moms.push(std.json.Value.from_u64(1u64)); moms.push(std.json.Value.from_u64(2u64))
+        req.push("moments", .List { items: move moms })
     }
-    if n == "fluid explosions" {
-        return .Some("Explosions use burst() with high fuel, spread, and burning(expand: 6, soot: 1.2), gas(clear: 0.004), settling turbulence/breakup, detail(cracks: 0.7), and shock() impulses.")
-    }
-    if n == "fluid loops" {
-        return .Some("repeat({ seconds, blend }) warms up for seconds + blend before recording and blends the tail back into frame 0. Check seam.difference < seam.betweenFrames.")
-    }
-    if n == "fluid models" {
-        return .Some("model_body(id) uses PEMODEL1 triangle meshes as voxelized SDF colliders or surface-layer emitters. Thin walls are guaranteed at least 1 cell thick; hollow: true treats closed meshes as thin shells.")
-    }
-    if n == "fluid games" {
-        return .Some("fluid.bake renders a simulation into an art BC7 particle-sheet atlas + Emitter JSON + optional FilmLightController keyframes so runtime games carry zero volumetric solver overhead. The accompanying ENTITY-light gives the ground what the fire gives it past its own soot, smoke and solids; raise both fire and lamp brightness together with look({ glow }) and use look({ exposure: 1 / glow }) to keep studio previews unchanged. fluid.export writes PNG + JSON files beneath dist/.")
-    }
-    if n == "fluid checks" {
-        return .Some("Inspect divergence (keep share < 0.02), digest (deterministic on identical hardware), limited (memory cap), fluid.inspect what: \"numbers\", and channel \"slice\" to inspect active sparse 8x8x8 bricks.")
-    }
-    .None
+    req.finish()
 }
 
 pub fn fluid_search_words(phrase: str, words: [str]) -> Vec<str> {
@@ -1020,48 +1067,309 @@ pub fn export_film_files(baked: BakedFilm, path: str, sun_right: bool) -> Vec<Ex
 }
 
 // ============================================================================
-// `FluidStudioAuthorPlugin: pe_plugin.AuthorPlugin`
+// Surface Decode, Preview JPEG, Simulation Report, Bake Helpers & `AuthorPlugin`
+// (Exact 1:1 port of `origin/main:plugins/fluid-studio/src/author/{mod,bake}.rs`)
 // ============================================================================
 
-pub fn fluid_studio_command_defs() -> Vec<pe_plugin.CommandDef> {
-    let defs = Vec.with_capacity<pe_plugin.CommandDef>(4u64)
-    defs.push(pe_plugin.CommandDef {
-        name: OP_FLUID_BUILD
-        domain: "fluid"
-        grant: .Some(.Stage)
-        effect: .Edit
-        signature: "base id recipe? params?:object quality? views?:array moments? channels?:array waitMs?:integer background?:boolean"
-        result: "id revision digest quality cell seconds frames:integer bricks:integer job? state?"
-        summary: "Evaluate a pure-Venom fluid recipe under std.fuel metering and simulate sparse bricks."
-    })
-    defs.push(pe_plugin.CommandDef {
-        name: OP_FLUID_INSPECT
-        domain: "fluid"
-        grant: .Some(.Read)
-        effect: .Read
-        signature: "id revision? what? views?:array moments? channels?:array waitMs?:integer background?:boolean"
-        result: "id revision what digest recipe quality params:object shots:integer job? state?"
-        summary: "Inspect a simulated fluid's recipe, per-frame numbers, or contact-sheet view plan."
-    })
-    defs.push(pe_plugin.CommandDef {
-        name: OP_FLUID_BAKE
-        domain: "fluid"
-        grant: .Some(.Stage)
-        effect: .Edit
-        signature: "base id as? view? frames?:integer ease?:number size?:integer maxBytes?:integer waitMs?:integer background?:boolean"
-        result: "asset id revision edge:integer bytes:integer graphicsBytes:integer sharpFrom:number emitter:object phase? job? state?"
-        summary: "Bake a simulated fluid into an art BC7 particle sheet and Emitter JSON."
-    })
-    defs.push(pe_plugin.CommandDef {
-        name: OP_FLUID_EXPORT
-        domain: "fluid"
-        grant: .Some(.Execute)
-        effect: .Export
-        signature: "asset path revision? replace?:boolean"
-        result: "asset revision files:array"
-        summary: "Export a baked fluid film to deterministic PNG and JSON artifacts beneath dist/."
-    })
-    defs
+priv const MAX_THUMBNAIL_BYTES: u64 = 262_144u64
+priv const RECORD_KIND: str = "fluid-studio"
+priv const LIGHT_BEHAVIOR_ID: str = "film-light"
+
+/// Decodes the finest mip tile of a stored `MAT1`/`MLB1` surface stream into `(FilmSheet, motion_rgba)`
+/// (`origin/main:plugins/fluid-studio/src/author/bake.rs::largest`).
+@deterministic
+pub fn decode_largest_surface(content: [u8]) -> Result<(FilmSheet, Vec<u8>), str> {
+    let spans = art.parse_material_stream(content) catch { e => return .Err("${e}") }
+    if spans.is_empty() { return .Err("the surface is empty") }
+    let best_i: u64 = 0u64
+    for i in 1u64..spans.len() {
+        if spans[i].edge > spans[best_i].edge { best_i = i }
+    }
+    let tile = art.decode_material_tile(content, spans[best_i]) catch { e => return .Err("${e}") }
+    let n = tile.edge.to_u64() * tile.edge.to_u64()
+    let heat = Vec.with_capacity<u8>(n)
+    let bright = Vec.with_capacity<u8>(n)
+    let motion = Vec.with_capacity<u8>(n * 4u64)
+    for i in 0u64..n {
+        let base = i * 4u64
+        motion.push(tile.response[base])
+        motion.push(tile.response[base + 1u64])
+        motion.push(0u8)
+        motion.push(255u8)
+        bright.push(tile.response[base + 2u64])
+        heat.push(tile.response[base + 3u64])
+    }
+    .Ok((FilmSheet { edge: tile.edge, rgba: move tile.color, heat: move heat, bright: move bright }, move motion))
+}
+
+/// Encodes a contact sheet as an RGB8 JPEG `<= 256 KiB` (`origin/main:author/mod.rs::jpeg`).
+@deterministic
+pub fn encode_preview_jpeg(img: StudioImage) -> Result<Vec<u8>, str> {
+    let cur = StudioImage { width: img.width, height: img.height, pixels: img.pixels.clone() }
+    let qualities: [u32; 3] = [90u32, 80u32, 68u32]
+    loop {
+        let n = cur.width.to_u64() * cur.height.to_u64()
+        let rgb = Vec.with_capacity<u8>(n * 3u64)
+        for i in 0u64..n {
+            rgb.push(cur.pixels[4u64 * i])
+            rgb.push(cur.pixels[4u64 * i + 1u64])
+            rgb.push(cur.pixels[4u64 * i + 2u64])
+        }
+        for qi in 0u64..3u64 {
+            let enc = art.jpeg_encode_baseline(rgb.view_of(), cur.width, cur.height, 3u8, qualities[qi]) catch { e => return .Err("${e}") }
+            if enc.len() <= MAX_THUMBNAIL_BYTES { return .Ok(move enc) }
+        }
+        let nw = cur.width * 3u32 / 4u32
+        let nh = cur.height * 3u32 / 4u32
+        if nw <= 64u32 || nh <= 64u32 {
+            return .Err("the preview cannot be made small enough to send")
+        }
+        cur = cur.resize_bilinear(nw, nh)
+    }
+}
+
+priv fn json_f64_arr3(v: [f64; 3]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    b.push(std.json.Value.from_f64(v[0u64]))
+    b.push(std.json.Value.from_f64(v[1u64]))
+    b.push(std.json.Value.from_f64(v[2u64]))
+    .List { items: move b }
+}
+
+priv fn json_f32_arr2(v: [f32; 2]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    b.push(std.json.Value.from_f64(round_sig3(v[0u64].to_f64())))
+    b.push(std.json.Value.from_f64(round_sig3(v[1u64].to_f64())))
+    .List { items: move b }
+}
+
+priv fn json_f32_arr3(v: [f32; 3]) -> std.json.Value {
+    json_f64_arr3([round_sig3(v[0u64].to_f64()), round_sig3(v[1u64].to_f64()), round_sig3(v[2u64].to_f64())])
+}
+
+priv fn json_str_list(xs: [str]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for i in 0u64..xs.len() { b.push(.Str { value: xs[i].clone() }) }
+    .List { items: move b }
+}
+
+priv fn sorted_map_to_json(m: pe_codec.SortedMap<std.json.Value>) -> std.json.Value {
+    let o = std.json.object()
+    for i in 0u64..m.len() {
+        let k = (m.key_at(i) ?? "").to_owned()
+        if m.val_at_view(i) is .Some(v) { o.push(k, v.clone()) }
+    }
+    o.finish()
+}
+
+priv fn merge_param_values(declared: pe_codec.SortedMap<std.json.Value>, overrides: pe_codec.SortedMap<std.json.Value>) -> std.json.Value {
+    let out = declared.clone_map()
+    for i in 0u64..overrides.len() {
+        let k = (overrides.key_at(i) ?? "").to_owned()
+        if overrides.val_at_view(i) is .Some(v) { let _ = out.insert(k, v.to_owned()) }
+    }
+    sorted_map_to_json(out)
+}
+
+priv fn moment_to_json(m: Moment, fps: f32) -> std.json.Value {
+    let o = std.json.object()
+    o.push("frame", std.json.Value.from_u64(m.frame.to_u64()))
+    o.push("seconds", std.json.Value.from_f64(m.frame.to_f64() / fps.to_f64()))
+    o.push("bricks", std.json.Value.from_u64(m.bricks.to_u64()))
+    o.push("smoke", std.json.Value.from_f64(m.smoke))
+    o.push("hottest", std.json.Value.from_f64(m.hottest.to_f64()))
+    o.push("fastest", std.json.Value.from_f64(m.fastest.to_f64()))
+    o.push("fuel", std.json.Value.from_f64(m.fuel))
+    if m.visible is .Some(r) {
+        let pair = std.buf.new<std.json.Value>()
+        pair.push(json_f64_arr3([r.lo[0u64].to_f64(), r.lo[1u64].to_f64(), r.lo[2u64].to_f64()]))
+        pair.push(json_f64_arr3([r.hi[0u64].to_f64(), r.hi[1u64].to_f64(), r.hi[2u64].to_f64()]))
+        o.push("visible", .List { items: move pair })
+    } else {
+        o.push("visible", .Null)
+    }
+    if m.whole is .Some(r) {
+        let pair = std.buf.new<std.json.Value>()
+        pair.push(json_f64_arr3([r.lo[0u64].to_f64(), r.lo[1u64].to_f64(), r.lo[2u64].to_f64()]))
+        pair.push(json_f64_arr3([r.hi[0u64].to_f64(), r.hi[1u64].to_f64(), r.hi[2u64].to_f64()]))
+        o.push("whole", .List { items: move pair })
+    } else {
+        o.push("whole", .Null)
+    }
+    o.finish()
+}
+
+/// Checks whether a loop plume is still climbing (`origin/main:author/mod.rs::climbs`).
+priv fn run_climbs(run: SimRun) -> Option<(f32, f32)> {
+    if run.moments.is_empty() { return .None }
+    let begins = match run.moments[0u64].visible { .Some(r) => r.hi[1u64] - r.lo[1u64], .None => 0.0f32 }
+    let reaches = begins
+    for i in 1u64..run.moments.len() {
+        let h = match run.moments[i].visible { .Some(r) => r.hi[1u64] - r.lo[1u64], .None => 0.0f32 }
+        if h > reaches { reaches = h }
+    }
+    if reaches > 1.3f32 * begins { .Some((begins, reaches)) } else { .None }
+}
+
+/// Builds the full `origin/main:author/mod.rs::report` JSON fields + all physical notices.
+pub fn build_sim_report_pairs(doc: Doc, run: SimRun) -> Vec<(str, std.json.Value)> {
+    let pairs = Vec.new<(str, std.json.Value)>()
+    let t = run.tally
+    let hottest: f32 = 0.0f32
+    let fastest: f32 = 0.0f32
+    for i in 0u64..run.moments.len() {
+        if run.moments[i].hottest > hottest { hottest = run.moments[i].hottest }
+        if run.moments[i].fastest > fastest { fastest = run.moments[i].fastest }
+    }
+    let last_smoke = if run.moments.len() > 0u64 { run.moments[run.moments.len() - 1u64].smoke } else { 0.0 }
+    pairs.push(("digest", .Str { value: run.digest.clone() }))
+    pairs.push(("frames", std.json.Value.from_u64(run.moments.len())))
+    pairs.push(("bricks", std.json.Value.from_u64(t.bricks_most.to_u64())))
+    pairs.push(("cells", std.json.Value.from_u64(t.cells_most)))
+    pairs.push(("memoryMiB", std.json.Value.from_u64(t.bytes >> 20u64)))
+    pairs.push(("smoke", std.json.Value.from_f64(round_sig3(last_smoke))))
+    pairs.push(("hottest", std.json.Value.from_f64(std.f64.round(hottest.to_f64()))))
+    pairs.push(("fastest", std.json.Value.from_f64(round_sig3(fastest.to_f64()))))
+    match run.range {
+        .Some(r) => pairs.push(("size", json_f32_arr3([r.hi[0u64] - r.lo[0u64], r.hi[1u64] - r.lo[1u64], r.hi[2u64] - r.lo[2u64]])))
+        .None => pairs.push(("size", .Null))
+    }
+    let div_o = std.json.object()
+    div_o.push("mean", std.json.Value.from_f64(round_sig3(t.swelling_mean.to_f64())))
+    div_o.push("worst", std.json.Value.from_f64(round_sig3(t.swelling.to_f64())))
+    div_o.push("share", std.json.Value.from_f64(round_sig3(t.swelling_share.to_f64())))
+    pairs.push(("divergence", div_o.finish()))
+    pairs.push(("steps", std.json.Value.from_u64(t.steps.to_u64())))
+    pairs.push(("took", std.json.Value.from_f64(round_sig3(t.seconds))))
+    pairs.push(("card", .Str { value: run.card.clone() }))
+
+    let told = model_notices(doc)
+    if run.limited is .Some(l) {
+        let at = l.frame.to_f64() / doc.fps.to_f64()
+        let lo = std.json.object()
+        lo.push("at", std.json.Value.from_f64(round_sig3(at)))
+        lo.push("bricks", std.json.Value.from_u64(l.bricks))
+        lo.push("room", std.json.Value.from_u64(l.room))
+        lo.push("needsMiB", std.json.Value.from_u64(l.needs))
+        pairs.push(("limited", lo.finish()))
+        let rec_raw = l.needs * 3u64 / 2u64
+        let rem = rec_raw % 256u64
+        let rec = if rem == 0u64 { rec_raw } else { rec_raw + (256u64 - rem) }
+        told.push("The memory was full at ${round_sig3(at)} s, so the simulation ends there. This moment needs ${l.bricks} bricks and there is room for ${l.room}. Set fluid({ memory: ${rec} }) in MiB or more, use larger cells, or let smoke fade.")
+    }
+    if t.hurried > 0u32 {
+        told.push("${t.hurried} frames moved too fast for their steps and are less exact. Use larger cells, a higher fps, or less speed or pressure.")
+    }
+    if t.corrected > 0.03f32 {
+        told.push("A step changed the amount of smoke by ${round_sig3((t.corrected * 100.0f32).to_f64())} % before it was corrected. A finer cell keeps thin smoke better.")
+    }
+    if t.swelling_mean > 0.2f32 {
+        told.push("Gas is pressed into a place that it cannot leave, so it is squeezed. Give a closed room an opening, or its source no pressure and less heat.")
+    }
+    if run.seam is .Some(sm) {
+        let so = std.json.object()
+        so.push("difference", std.json.Value.from_f64(round_sig3(sm.seam.to_f64())))
+        so.push("betweenFrames", std.json.Value.from_f64(round_sig3(sm.step.to_f64())))
+        pairs.push(("seam", so.finish()))
+        if sm.seam > sm.step {
+            told.push("The end of the loop differs from its beginning by more than two frames that follow each other. Use a longer blend.")
+        }
+    }
+    if doc.repeat is .Some(r) {
+        let least: f64 = 1.0e30
+        let most: f64 = 0.0
+        for i in 0u64..run.moments.len() {
+            let sm = run.moments[i].smoke
+            if sm < least { least = sm }
+            if sm > most { most = sm }
+        }
+        let enough = pe_math.f32_max(r.seconds + r.blend, 2.0f32)
+        if doc.warm < enough && most > 1.4 * least {
+            let pct = std.f64.round((most / (if least > 1.0e-9 { least } else { 1.0e-9 }) - 1.0) * 100.0).to_i64()
+            told.push("The loop begins while the gas still grows, so it rises and starts over: ${pct} % more smoke at its height. Leave `warm` out of fluid(...), or give at least ${short_num(enough)} s.")
+        } else if run_climbs(run) is .Some((begins, reaches)) {
+            let warm_s = std.f32.ceil(pe_math.f32_min(doc.warm * 1.5f32 + r.seconds, 120.0f32)).to_u32()
+            told.push("The gas still climbs while the loop plays: it is ${short_num(begins)} m tall at the start and ${short_num(reaches)} m later, so it sinks back each time. fluid({ warm: ${warm_s} }) lets it come to rest first, and gas({ fade: ... }) keeps it lower.")
+        }
+    }
+    if run.range is .None {
+        told.push("Nothing is thick enough to be seen. Give the source more smoke, or look({ density: ... }) a higher value.")
+    }
+    if !told.is_empty() {
+        pairs.push(("notices", json_str_list(told.view_of())))
+    }
+    pairs
+}
+
+/// Computes emitter stand position (`origin/main:author/bake.rs::stand`).
+@deterministic
+pub fn emitter_stand(doc: Doc, film: Film, azimuth: f32, elevation: f32, hide: bool) -> [f32; 3] {
+    let at = pe_math.Vec3.from_array(film.lens.at)
+    if !hide { return film.lens.at }
+    let axes = lens_axes(azimuth, elevation)
+    let ahead = axes[2u64]
+    let horiz = pe_math.Vec3.new(-ahead.x, 0.0f32, -ahead.z)
+    let hl = horiz.length()
+    let toward = if hl > 1.0e-6f32 { horiz.scale(1.0f32 / hl) } else { pe_math.Vec3.zero() }
+    let near = at.dot(toward)
+    let top = at.y
+    for i in 0u64..doc.colliders.len() {
+        let (_, b_t) = doc.colliders[i].body.along(toward)
+        if b_t > near { near = b_t }
+        let (_, b_y) = doc.colliders[i].body.along(pe_math.Vec3.unit_y())
+        if b_y > top { top = b_y }
+    }
+    let out = at.add(toward.scale(near - at.dot(toward) + 0.02f32 + 0.1f32 * (top - at.y)))
+    [out.x, out.y, out.z]
+}
+
+priv struct FluidRecord {
+    source: str
+    params: pe_codec.SortedMap<std.json.Value>
+    quality: str
+}
+
+/// A document stores the exact source, independent of the filename chosen by
+/// its author. New Venom recipes and existing expressions use the same effects.
+priv fn author_recipe(mut ctx: pe_plugin.AuthorCtx, rec: FluidRecord, scale: f32) -> RecipeRun fails { pe_plugin.PluginError } {
+    let limits = RecipeLimits.default()
+    if rec.source.len() > MAX_RECIPE_SOURCE {
+        fail fault_to_plugin_error(Fault.new("recipe_too_long", "The recipe has ${rec.source.len()} bytes. It may have ${MAX_RECIPE_SOURCE}."))
+    }
+    for row in rec.source.split("\n") {
+        let line = row.trim()
+        if line.starts_with("pub fn run(") || line.starts_with("@deterministic pub fn run(") {
+            let text = ctx.script("fluid_recipe", rec.source, sorted_map_to_json(rec.params).encode())?
+            return read_compiled_recipe(text, rec.params, scale, limits) catch { f => fail fault_to_plugin_error(f) }
+        }
+    }
+    run_recipe_scaled(rec.source, rec.params.clone_map(), scale, limits) catch { f => fail fault_to_plugin_error(f) }
+}
+
+priv fn FluidRecord.to_json(r: FluidRecord) -> str {
+    let o = std.json.object()
+    o.push("kind", .Str { value: RECORD_KIND })
+    o.push("version", std.json.Value.from_u64(1u64))
+    o.push("source", .Str { value: r.source.clone() })
+    if r.params.len() > 0u64 {
+        o.push("params", sorted_map_to_json(r.params))
+    }
+    o.push("quality", .Str { value: r.quality.clone() })
+    o.finish().encode()
+}
+
+priv fn parse_fluid_record(text: str, id: str) -> Result<FluidRecord, pe_plugin.PluginError> {
+    let v = std.json.Value.parse(text) catch {
+        _ => return .Err(pe_plugin.refused("corrupt_fluid", "Fluid document `${id}` is not valid JSON.", "{}"))
+    }
+    let kind: str = match v.get_view("kind") { .Some(.Str { value }) => value.clone(), _ => "" }
+    if kind != RECORD_KIND {
+        return .Err(pe_plugin.refused("id_taken", "`${id}` is another document of this project.", "{\"fix\":\"id: \\\"${id}-smoke\\\"\"}"))
+    }
+    let source: str = match v.get_view("source") { .Some(.Str { value }) => value.clone(), _ => "" }
+    let quality: str = match v.get_view("quality") { .Some(.Str { value }) => value.clone(), _ => "standard" }
+    let params = extract_params_map(v)
+    .Ok(FluidRecord { source, params: move params, quality })
 }
 
 priv fn quality_scale(q: str) -> f32 fails { Fault } {
@@ -1084,6 +1392,553 @@ priv fn extract_params_map(args: std.json.Value) -> pe_codec.SortedMap<std.json.
         _ => {}
     }
     out
+}
+
+priv fn keep_preview_image(mut ctx: pe_plugin.AuthorCtx, img: StudioImage, mut previews: Vec<str>, mut thumbs: Vec<str>) {
+    let png = encode_png_rgba(img)
+    let png_dig = ctx.keep("png", move png)
+    previews.push(".engine/previews/${png_dig}.png")
+    match encode_preview_jpeg(img) {
+        .Ok(jpg) => {
+            let jpg_dig = ctx.keep("jpeg", move jpg)
+            thumbs.push(jpg_dig)
+        }
+        .Err(_) => {}
+    }
+}
+
+/// Dispatches a simulation + GPU painting `Order` through the `AuthorCtx.script`
+/// host errand (`FLUID_GPU_HOST_LIBRARY`), serviced by `targets/pe/src/fluid_gpu_host.blood`
+/// -> authoring `psychoengine-player --fluid-worker` running all 31 real WGSL shaders on `wgpu`.
+/// Refuses cleanly with `gpu_host_unavailable` if no GPU host is connected (ZERO silent CPU fallback).
+priv fn execute_order_via_gpu_host(
+    mut ctx: pe_plugin.AuthorCtx,
+    move order: Order,
+    sim_key: str,
+) -> Result<SimWorkResult, str> fails { pe_plugin.PluginError } {
+    let models = collect_doc_model_blobs(order.doc)
+    let env_json = encode_fluid_gpu_envelope(FluidGpuOrderEnvelope {
+        sim_key: sim_key.clone()
+        order: move order
+        models: move models
+    })
+    let reply_json = ctx.script(FLUID_GPU_HOST_LIBRARY, env_json, sim_key)?
+    if reply_json.is_empty() {
+        fail pe_plugin.refused(
+            "gpu_host_unavailable",
+            "Fluid GPU host is not connected; run fluid commands through `pe` with the authoring `wgpu` player.",
+            "{}",
+        )
+    }
+    let reply = match decode_fluid_gpu_reply(reply_json) {
+        .Ok(r) => r
+        .Err((code, message)) => {
+            if code == "gpu_host_unavailable" {
+                fail pe_plugin.refused(code, message, "{}")
+            }
+            return .Err(message)
+        }
+    }
+    let shot_n = reply.shots.len()
+    let pictures_rgba = Vec.with_capacity<Option<PaintPicture>>(shot_n)
+    let pictures_f16 = Vec.with_capacity<Option<Vec<u8>>>(shot_n)
+    for i in 0u64..shot_n {
+        match reply.shots[i] {
+            .Some(sh) => {
+                if sh.is_film {
+                    pictures_rgba.push(.None)
+                    pictures_f16.push(.Some(sh.bytes.clone()))
+                } else {
+                    pictures_rgba.push(.Some(PaintPicture {
+                        width: sh.width
+                        height: sh.height
+                        rgba: sh.bytes.clone()
+                        most: sh.most
+                    }))
+                    pictures_f16.push(.None)
+                }
+            }
+            .None => {
+                pictures_rgba.push(.None)
+                pictures_f16.push(.None)
+            }
+        }
+    }
+    .Ok(SimWorkResult {
+        run: move reply.run
+        volumes: Vec.new<(u32, Volume)>()
+        pictures_rgba: move pictures_rgba
+        pictures_f16: move pictures_f16
+        tops: move reply.tops
+    })
+}
+
+priv fn run_build_or_inspect_sheets(
+    mut ctx: pe_plugin.AuthorCtx,
+    doc: Doc,
+    sheets: [ViewSheet],
+) -> Result<(SimWorkResult, Vec<str>, Vec<str>), str> fails { pe_plugin.PluginError } {
+    let all_shots = Vec.new<Shot>()
+    for si in 0u64..sheets.len() {
+        for j in 0u64..sheets[si].shots.len() { all_shots.push(sheets[si].shots[j]) }
+    }
+    let keep = Vec.new<u32>()
+    for i in 0u64..all_shots.len() { keep.push(all_shots[i].frame) }
+    let sim_key = doc.sim_key()
+    let order = Order { doc: doc.clone_doc(), run_dir: "", keep: move keep, shots: move all_shots, passing: false }
+    let work = match execute_order_via_gpu_host(mut ctx, move order, sim_key)? {
+        .Ok(w) => w
+        .Err(e) => return .Err(e)
+    }
+    let previews = Vec.new<str>()
+    let thumbs = Vec.new<str>()
+    let cursor: u64 = 0u64
+    for si in 0u64..sheets.len() {
+        let sh = sheets[si]
+        let tiles = Vec.with_capacity<SheetTile>(sh.shots.len())
+        for j in 0u64..sh.shots.len() {
+            if cursor < work.pictures_rgba.len() {
+                if work.pictures_rgba[cursor] is .Some(pic) {
+                    let unit = sh.shots[j].channel.unit()
+                    let top_opt: Option<str> = if pic.most > 0.0f32 {
+                        .Some(if unit.is_empty() { short_num(pic.most) } else { "${short_num(pic.most)} ${unit}" })
+                    } else {
+                        .None
+                    }
+                    tiles.push(SheetTile {
+                        image: pic.to_studio_image()
+                        label: sh.labels[j].clone()
+                        top: move top_opt
+                    })
+                }
+            }
+            cursor += 1u64
+        }
+        if !tiles.is_empty() {
+            let sheet_img = compose_sheet(tiles.view_of(), sh.columns)
+            keep_preview_image(mut ctx, sheet_img, mut previews, mut thumbs)
+        }
+    }
+    .Ok((move work, move previews, move thumbs))
+}
+
+priv fn build_bake_lamp_json(film: Film, lights: [[f32; 3]], ground: GroundMeasure, up_off: f32) -> Option<std.json.Value> {
+    let up_world = film.lens.at[1u64] + up_off
+    let scaled = Vec.with_capacity<[f32; 3]>(lights.len())
+    let mean: [f32; 3] = [0.0f32; 3]
+    let course = Vec.with_capacity<FilmLightKey>(lights.len())
+    let peak: f64 = 0.0
+    let peak_idx: u64 = 0u64
+    for i in 0u64..lights.len() {
+        let sh = ground.share(i, up_world)
+        let l: [f32; 3] = [lights[i][0u64] * sh, lights[i][1u64] * sh, lights[i][2u64] * sh]
+        scaled.push(l)
+        mean[0u64] += l[0u64]; mean[1u64] += l[1u64]; mean[2u64] += l[2u64]
+        let most = pe_math.f32_max(pe_math.f32_max(l[0u64], l[1u64]), l[2u64])
+        let lumens = most.to_f64() / 0.0159
+        if lumens > peak { peak = lumens; peak_idx = i }
+        let d = pe_math.f32_max(most, 1.0e-9f32)
+        let col = rgb_hex(film_color([l[0u64] / d, l[1u64] / d, l[2u64] / d]))
+        course.push(FilmLightKey { at: film.time(i), lumens, color: move col })
+    }
+    if peak <= 0.0 || lights.is_empty() { return .None }
+    let n_f = lights.len().to_f32()
+    let (lumens, color) = if film.looped {
+        let m: [f32; 3] = [mean[0u64] / n_f, mean[1u64] / n_f, mean[2u64] / n_f]
+        let most = pe_math.f32_max(pe_math.f32_max(m[0u64], m[1u64]), m[2u64])
+        let d = pe_math.f32_max(most, 1.0e-9f32)
+        (most.to_f64() / 0.0159, rgb_hex(film_color([m[0u64] / d, m[1u64] / d, m[2u64] / d])))
+    } else {
+        (course[peak_idx].lumens, course[peak_idx].color.clone())
+    }
+    let reach = lamp_reach_m(lumens)
+    let lo = std.json.object()
+    lo.push("color", .Str { value: color })
+    lo.push("lumens", std.json.Value.from_f64(round_sig3(lumens)))
+    lo.push("radius", std.json.Value.from_f64(round_sig3(reach)))
+    let out = std.json.object()
+    out.push("Light", lo.finish())
+    out.push("place", json_f32_arr3([film.lens.at[0u64], film.lens.at[1u64] + up_off, film.lens.at[2u64]]))
+    if !film.looped {
+        let ks = simplify_light_keys(course.view_of(), peak, film.seconds)
+        let karr = std.buf.new<std.json.Value>()
+        for i in 0u64..ks.len() {
+            let ko = std.json.object()
+            ko.push("at", std.json.Value.from_f64(round_sig3(ks[i].at.to_f64())))
+            ko.push("lumens", std.json.Value.from_f64(round_sig3(ks[i].lumens)))
+            ko.push("color", .Str { value: ks[i].color.clone() })
+            karr.push(ko.finish())
+        }
+        out.push("keys", .List { items: move karr })
+    }
+    .Some(out.finish())
+}
+
+priv fn build_bake_notices(doc: Doc, run: SimRun, film: Film, az: f32, el: f32, hide: bool, right_sun: bool, edge: u32, wish_edge: u32, max_bytes: u32) -> Vec<str> {
+    let told = Vec.new<str>()
+    if std.f32.abs(el) < 50.0f32 {
+        told.push("The film is a picture from the side that turns with the camera. It looks wrong from straight above or below, when the camera flies through it, and nearer than sharpFrom it is soft.")
+    } else {
+        told.push("The film is taken from above or below and turns with the camera, so it looks wrong from the side.")
+    }
+    if run.limited is .Some(l) {
+        told.push("The memory was full at ${round_sig3((l.frame.to_f32() / doc.fps).to_f64())} s, so the film ends there. See fluid.build.")
+    }
+    let (same, fps) = film.twice()
+    if !film.looped && same > 2u64 {
+        told.push("${same} pictures show the same moment as the one before. fluid({ fps: ${fps} }) in the recipe gives each its own, or take fewer frames.")
+    }
+    let axes = lens_axes(az, el)
+    let right_v = axes[0u64]
+    let middle = right_v.dot(pe_math.Vec3.from_array(film.lens.at))
+    let sl: f32 = 0.0f32; let sr: f32 = 0.0f32
+    for i in 0u64..run.moments.len() {
+        if run.moments[i].visible is .Some(b) {
+            let (a_p, b_p) = lens_along(b, right_v)
+            if middle - a_p > sl { sl = middle - a_p }
+            if b_p - middle > sr { sr = b_p - middle }
+        }
+    }
+    if pe_math.f32_max(sl, sr) > 2.0f32 * pe_math.f32_min(sl, sr) {
+        let mirrored = if hide { "" } else { " The film is mirrored to agree with the sun, so it can lean either way in a game." }
+        told.push("The gas leans ${short_num(pe_math.f32_max(sl, sr))} m to one side, so much of every picture is empty.${mirrored} Less wind in the recipe suits a film better.")
+    }
+    if hide {
+        let side_s = if right_sun { "right" } else { "left" }
+        told.push("The film leaves out what the colliders hide from its side and stands before them, so it fits views from about there and no others. It is lit from the ${side_s}, where the sun of this game stands. Bake again if you move that to the other side.")
+    } else {
+        let found_in = false
+        for si in 0u64..doc.sources.len() {
+            if found_in { break }
+            let src = doc.sources[si]
+            if src.body.shape is .Model(_) { continue }
+            let at = pe_math.Vec3.from_array(src.body.at)
+            for ci in 0u64..doc.colliders.len() {
+                let col = doc.colliders[ci]
+                if !(col.body.shape is .Model(_)) { continue }
+                let (ax, bx) = col.body.along(pe_math.Vec3.unit_x())
+                let (ay, by) = col.body.along(pe_math.Vec3.unit_y())
+                let (az_b, bz_b) = col.body.along(pe_math.Vec3.unit_z())
+                if at.x >= ax && at.x <= bx && at.y >= ay && at.y <= by && at.z >= az_b && at.z <= bz_b {
+                    told.push("The source `${src.name}` is inside the model `${col.name}`, and the film shows the gas in there too. If walls hide it, hide: true films only what can be seen from `view`.")
+                    found_in = true
+                    break
+                }
+            }
+        }
+    }
+    if !film.looped && run.moments.len() > 0u64 && run.moments[0u64].visible is .Some(_) {
+        told.push("The recipe does not loop, so the emitter plays it once. repeat({ seconds, blend }) makes a fire or a plume that stays.")
+    }
+    let df = doc.frames()
+    let fl = film.frames.len().to_u32()
+    if film.looped && fl > 0u32 && df > fl && (df % fl) != 0u32 {
+        let fit_s = fl.to_f32() * std.f32.round(df.to_f32() / fl.to_f32()) / doc.fps
+        told.push("${df} moments go into ${fl} pictures unevenly. repeat({ seconds: ${short_num(fit_s)} }) makes them fit.")
+    }
+    if edge < wish_edge {
+        told.push("The sheet is ${edge} pixels wide, as a larger one takes more than maxBytes: ${max_bytes}.")
+    }
+    told
+}
+
+priv fn build_bake_strip(film: Film, planes: [Plane], stored_sheet: FilmSheet, fire: Fire, doc: Doc) -> StudioImage {
+    let count = film.frames.len()
+    let show_n = if count < 8u64 { count } else { 8u64 }
+    let w_tile = stored_sheet.edge / film.columns
+    let h_tile = stored_sheet.edge / film.rows
+    let (wide, tall) = if film.lens.aspect > 1.0f32 {
+        let ww = (256.0f32 / film.lens.aspect).to_u32()
+        (if ww < 8u32 { 8u32 } else { ww }, 256u32)
+    } else {
+        let hh = (256.0f32 * film.lens.aspect).to_u32()
+        (256u32, if hh < 8u32 { 8u32 } else { hh })
+    }
+    let sc_day = StudioScene.day()
+    let played_tiles = Vec.with_capacity<SheetTile>(show_n)
+    let drawn_tiles = Vec.with_capacity<SheetTile>(show_n)
+    let denom = if show_n > 1u64 { show_n - 1u64 } else { 1u64 }
+    for i in 0u64..show_n {
+        let n = (i * (count - 1u64) / denom)
+        let lbl = "${short_num(film.time(n))} s"
+        let p_cols = stored_sheet.play(film.columns, film.rows, n.to_u32(), fire, doc.look.smoke, sc_day)
+        let p_bytes = Vec.with_capacity<u8>(p_cols.len() * 4u64)
+        for k in 0u64..p_cols.len() {
+            let rgb = film_screen(p_cols[k])
+            p_bytes.push(rgb[0u64]); p_bytes.push(rgb[1u64]); p_bytes.push(rgb[2u64]); p_bytes.push(255u8)
+        }
+        let p_img = StudioImage.from_rgba(w_tile, h_tile, move p_bytes).resize_bilinear(wide, tall)
+        played_tiles.push(SheetTile { image: move p_img, label: move lbl, top: .None })
+
+        let d_cols = sc_day.studio(planes[n], doc.look.smoke)
+        let d_bytes = Vec.with_capacity<u8>(d_cols.len() * 4u64)
+        for k in 0u64..d_cols.len() {
+            let rgb = film_screen(d_cols[k])
+            d_bytes.push(rgb[0u64]); d_bytes.push(rgb[1u64]); d_bytes.push(rgb[2u64]); d_bytes.push(255u8)
+        }
+        let d_img = StudioImage.from_rgba(planes[n].width, planes[n].height, move d_bytes).resize_bilinear(wide, tall)
+        drawn_tiles.push(SheetTile { image: move d_img, label: "drawn", top: .None })
+    }
+    let all_tiles = Vec.with_capacity<SheetTile>(show_n * 2u64)
+    for i in 0u64..played_tiles.len() {
+        all_tiles.push(SheetTile { image: StudioImage { width: played_tiles[i].image.width, height: played_tiles[i].image.height, pixels: played_tiles[i].image.pixels.clone() }, label: played_tiles[i].label.clone(), top: .None })
+    }
+    for i in 0u64..drawn_tiles.len() {
+        all_tiles.push(SheetTile { image: StudioImage { width: drawn_tiles[i].image.width, height: drawn_tiles[i].image.height, pixels: drawn_tiles[i].image.pixels.clone() }, label: drawn_tiles[i].label.clone(), top: .None })
+    }
+    compose_sheet(all_tiles.view_of(), show_n)
+}
+
+priv fn json_f32_triple_or(v: std.json.Value, def: [f32; 3]) -> [f32; 3] {
+    match v {
+        .List { items } => {
+            if items.len() == 3u64 {
+                let x = (items[0u64].as_f64() ?? def[0u64].to_f64()).to_f32()
+                let y = (items[1u64].as_f64() ?? def[1u64].to_f64()).to_f32()
+                let z = (items[2u64].as_f64() ?? def[2u64].to_f64()).to_f32()
+                [x, y, z]
+            } else { def }
+        }
+        _ => def
+    }
+}
+
+priv fn find_rival_lamp(scene_val: std.json.Value, effect_id: str, at: [f32; 3], lift: f32, radius: f32) -> Option<str> {
+    let own = "${effect_id}-light"
+    let .Some(.List { items: ents }) = scene_val.get_view("entities") else { return .None }
+    let effect_parent: str = ""
+    for i in 0u64..ents.len() {
+        if ents[i].get_view("id") is .Some(.Str { value }) {
+            if value == effect_id {
+                if ents[i].get_view("parent") is .Some(.Str { value: pv }) { effect_parent = pv.clone() }
+                break
+            }
+        }
+    }
+    let thresh = pe_math.f32_max(radius * 0.25f32, 0.1f32)
+    for i in 0u64..ents.len() {
+        let e = ents[i]
+        let eid: str = match e.get_view("id") { .Some(.Str { value }) => value.clone(), _ => continue }
+        if eid == own { continue }
+        let epar: str = match e.get_view("parent") { .Some(.Str { value }) => value.clone(), _ => "" }
+        if epar != effect_parent { continue }
+        let .Some(comps) = e.get_view("components") else { continue }
+        if comps.get_view("Light") is .None { continue }
+        let tr = match comps.get_view("Transform") {
+            .Some(tv) => match tv.get_view("translation") { .Some(trv) => json_f32_triple_or(trv, [0.0f32; 3]), .None => [0.0f32; 3] }
+            .None => [0.0f32; 3]
+        }
+        let dx = tr[0u64] - at[0u64]; let dy = tr[1u64] - at[1u64]; let dz = tr[2u64] - at[2u64]
+        let d0 = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        let d1 = std.f32.sqrt(dx * dx + (dy + lift) * (dy + lift) + dz * dz)
+        if pe_math.f32_min(d0, d1) <= thresh { return .Some(eid) }
+    }
+    .None
+}
+
+priv const FILM_SLOTS_RECORD_PATH: str = "documents/film-slots.json"
+priv const MAX_FILM_SURFACE_SLOTS: u32 = 64u32
+
+priv fn allocate_film_surface_slot(
+    existing_asset: Option<str>,
+    slots_txt: Option<str>,
+    asset_id: str,
+) -> Result<(u32, Option<str>), pe_plugin.PluginError> {
+    // Reuse existing surface slot if updating an existing film asset
+    if existing_asset is .Some(atxt) {
+        let av = std.json.Value.parse(atxt) catch { _ => .Null }
+        if av.get_view("settings") is .Some(sv) {
+            if sv.get_view("flags") is .Some(fv) {
+                if fv.as_u64() is .Some(fl) && fl != FILM_MATERIAL_FLAGS.to_u64() {
+                    return .Err(pe_plugin.refused(
+                        "invalid_request",
+                        "`${asset_id}` is a surface with another use. Give the film a name of its own with `as`",
+                        "{\"fix\":\"as: \\\"${asset_id}-film\\\"\"}",
+                    ))
+                }
+            }
+            if sv.get_view("slot") is .Some(slv) {
+                if slv.as_u64() is .Some(s) && s < MAX_FILM_SURFACE_SLOTS.to_u64() {
+                    return .Ok((s.to_u32(), .None))
+                }
+            }
+        }
+    }
+
+    let map = pe_codec.SortedMap.new<u32>()
+    let used = Vec.filled<bool>(MAX_FILM_SURFACE_SLOTS.to_u64(), false)
+    if slots_txt is .Some(st) {
+        let sv = std.json.Value.parse(st) catch { _ => .Null }
+        if sv.get_view("slots") is .Some(.Object { keys, values }) {
+            for i in 0u64..keys.len() {
+                if values[i].as_u64() is .Some(sl) && sl < MAX_FILM_SURFACE_SLOTS.to_u64() {
+                    let _ = map.insert(keys[i].clone(), sl.to_u32())
+                    used[sl] = true
+                }
+            }
+        }
+    }
+    if map.get_cloned(asset_id) is .Some(prev) {
+        return .Ok((prev, .None))
+    }
+    let chosen_opt: Option<u32> = .None
+    for s in 0u32..MAX_FILM_SURFACE_SLOTS {
+        if !used[s.to_u64()] {
+            chosen_opt = .Some(s)
+            break
+        }
+    }
+    let .Some(chosen) = chosen_opt else {
+        return .Err(pe_plugin.refused("surface_slots_full", "All named surface slots are occupied.", "{}"))
+    }
+    let _ = map.insert(asset_id.clone(), chosen)
+    let so = std.json.object()
+    for i in 0u64..map.len() {
+        let k = (map.key_at(i) ?? "").to_owned()
+        if map.get_cloned(k) is .Some(v) {
+            so.push(k, std.json.Value.from_u64(v.to_u64()))
+        }
+    }
+    let root_o = std.json.object()
+    root_o.push("slots", so.finish())
+    .Ok((chosen, .Some(root_o.finish().encode())))
+}
+
+priv fn film_light_behavior_spec() -> std.json.Value {
+    let num_t = std.json.object(); num_t.push("type", .Str { value: "number" })
+    let str_t = std.json.object(); str_t.push("type", .Str { value: "string" })
+    let key_props = std.json.object()
+    key_props.push("at", num_t.finish())
+    let num_t2 = std.json.object(); num_t2.push("type", .Str { value: "number" })
+    key_props.push("lumens", num_t2.finish())
+    key_props.push("color", str_t.finish())
+    let key_item = std.json.object()
+    key_item.push("type", .Str { value: "object" })
+    key_item.push("properties", key_props.finish())
+    let keys_p = std.json.object()
+    keys_p.push("type", .Str { value: "array" })
+    keys_p.push("items", key_item.finish())
+    let eff_p = std.json.object()
+    eff_p.push("type", .Str { value: "string" })
+    eff_p.push("default", .Str { value: "" })
+    let p_props = std.json.object()
+    p_props.push("effect", eff_p.finish())
+    p_props.push("keys", keys_p.finish())
+    let params_s = std.json.object()
+    params_s.push("type", .Str { value: "object" })
+    params_s.push("properties", p_props.finish())
+
+    let from_p = std.json.object()
+    from_p.push("type", .Str { value: "integer" })
+    from_p.push("default", std.json.Value.from_i64(-1i64))
+    let on_p = std.json.object()
+    on_p.push("type", .Str { value: "boolean" })
+    on_p.push("default", .Bool { value: false })
+    let s_props = std.json.object()
+    s_props.push("from", from_p.finish())
+    s_props.push("on", on_p.finish())
+    let state_s = std.json.object()
+    state_s.push("type", .Str { value: "object" })
+    state_s.push("properties", s_props.finish())
+
+    let read_arr = std.buf.new<std.json.Value>(); read_arr.push(.Str { value: "Emitter" })
+    let write_arr = std.buf.new<std.json.Value>(); write_arr.push(.Str { value: "Light" })
+
+    let beh = std.json.object()
+    beh.push("script", .Str { value: LIGHT_BEHAVIOR_ID })
+    beh.push("read", .List { items: move read_arr })
+    beh.push("write", .List { items: move write_arr })
+    beh.push("params", params_s.finish())
+    beh.push("state", state_s.finish())
+    beh.finish()
+}
+
+priv fn with_film_light_behavior_in_game(game_val: std.json.Value) -> Option<str> {
+    let play_v: std.json.Value = match game_val.get_view("play") {
+        .Some(pv) if pv.is_object() => pv.to_owned()
+        _ => std.json.object().finish()
+    }
+    let sdk_v: std.json.Value = match play_v.get_view("sdk") {
+        .Some(sv) if sv.is_object() => sv.to_owned()
+        _ => {
+            let s = std.json.object()
+            s.push("version", std.json.Value.from_u64(1u64))
+            s.finish()
+        }
+    }
+    if sdk_v.get_view("version") is .None {
+        sdk_v = json_set_key(sdk_v, "version", std.json.Value.from_u64(1u64))
+    }
+    let behs_v: std.json.Value = match sdk_v.get_view("behaviors") {
+        .Some(bv) if bv.is_object() => bv.to_owned()
+        _ => std.json.object().finish()
+    }
+    if behs_v.get_view(LIGHT_BEHAVIOR_ID) is .Some(_) {
+        return .None
+    }
+    let behs2 = json_set_key(behs_v, LIGHT_BEHAVIOR_ID, film_light_behavior_spec())
+    let sdk2 = json_set_key(sdk_v, "behaviors", move behs2)
+    let play2 = json_set_key(play_v, "sdk", move sdk2)
+    let game2 = json_set_key(game_val, "play", move play2)
+    .Some(game2.encode())
+}
+
+priv fn json_set_key(obj: std.json.Value, key: str, move val: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    let replaced = false
+    if obj is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] == key {
+                o.push(key, val.clone())
+                replaced = true
+            } else {
+                o.push(keys[i], values[i].clone())
+            }
+        }
+    }
+    if !replaced { o.push(key, val) }
+    o.finish()
+}
+
+pub fn fluid_studio_command_defs() -> Vec<pe_plugin.CommandDef> {
+    let defs = Vec.with_capacity<pe_plugin.CommandDef>(4u64)
+    defs.push(pe_plugin.CommandDef {
+        name: OP_FLUID_BUILD
+        domain: "fluid"
+        grant: .Some(.Stage)
+        effect: .Edit
+        signature: "base id source? path? params?:object quality? views?:array moments? channels?:array waitMs?:integer background?:boolean"
+        result: "id revision digest frames:integer bricks:integer cells:integer memoryMiB:integer smoke:number hottest:number fastest:number size:array divergence:object took:number seam?:object limited?:object notices:array previews:array thumbnails:array job? state? failed?:object"
+        summary: "Simulate smoke, fire or an explosion from a recipe and see it: sources, burning, forces, wind and loops on sparse bricks. Returns a strip of moments, views from several sides and measured errors. Omit source to run the stored recipe with new params. Read guide fluid first."
+    })
+    defs.push(pe_plugin.CommandDef {
+        name: OP_FLUID_INSPECT
+        domain: "fluid"
+        grant: .Some(.Read)
+        effect: .Read
+        signature: "id revision? what? views?:array moments? channels?:array waitMs?:integer background?:boolean limit?:integer cursor? requestKey?"
+        result: "id revision what digest rows:array source params:object notices:array previews:array thumbnails:array job? state?"
+        summary: "Look at a simulated fluid at any revision: any views, moments and channels (beauty, density, temperature, fuel, velocity, vorticity, slice, gas) on one sheet, numbers for every frame, or its recipe."
+    })
+    defs.push(pe_plugin.CommandDef {
+        name: OP_FLUID_BAKE
+        domain: "fluid"
+        grant: .Some(.Stage)
+        effect: .Edit
+        signature: "base id as? entity? position?:array light?:boolean view? hide?:boolean frames?:integer ease?:number size?:integer maxBytes?:integer waitMs?:integer background?:boolean requestKey"
+        result: "asset id revision sheet:object emitter:object light?:object place:array size:array bytes:integer graphicsBytes:integer sharpFrom:number notices:array previews:array thumbnails:array job? state?"
+        summary: "Turn a simulated fluid into a film that particles play in a game: a surface with its frames, lit by the scene, and an Emitter that fits it. Name an entity to put it there. The game holds nothing of the simulation. See guide fluid games."
+    })
+    defs.push(pe_plugin.CommandDef {
+        name: OP_FLUID_EXPORT
+        domain: "fluid"
+        grant: .Some(.Execute)
+        effect: .Export
+        signature: "asset path revision? replace?:boolean requestKey"
+        result: "asset revision files:array"
+        summary: "Write a film that fluid.bake made beneath dist, for other programs: one PNG with a JSON description beside it."
+    })
+    defs
 }
 
 @derive(Copy, Eq, Show)
@@ -1121,195 +1976,947 @@ impl pe_plugin.AuthorPlugin for FluidStudioAuthorPlugin {
 
     fn execute_command(_p: Self, mut ctx: pe_plugin.AuthorCtx, cmd: str, args_json: str) -> str fails { pe_plugin.PluginError } {
         let args = std.json.Value.parse(args_json) catch {
-            std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON arguments" }
+            std.json.Bad { .. } => fail pe_plugin.refused("invalid_request", "Invalid JSON arguments.", "{}")
         }
         if cmd == OP_FLUID_BUILD {
-            ctx.require_grant(.Stage, cmd)?
-            let id = match args.get_view("id") {
-                .Some(.Str { value }) => value.clone()
-                _ => fail pe_plugin.PluginError.ValidationFailed { reason: "missing fluid id" }
-            }
-            if !pe_plugin.valid_id(id) { fail pe_plugin.PluginError.InvalidId { id: id.clone() } }
-            let recipe_name = match args.get_view("recipe") {
-                .Some(.Str { value }) => value.clone()
-                _ => match ctx.plugin_configs.get_cloned("fluid.${id}.recipe") {
-                    .Some(prev) => prev
-                    .None => fail pe_plugin.PluginError.ValidationFailed { reason: "new fluid requires `recipe` name" }
-                }
-            }
-            let quality = match args.get_view("quality") {
-                .Some(.Str { value }) => value.clone()
-                _ => "standard"
-            }
-            let scale = quality_scale(quality) catch { f => fail pe_plugin.PluginError.ValidationFailed { reason: f.format() } }
-            let run = run_stock_recipe(recipe_name, extract_params_map(args), RecipeLimits.default()) catch {
-                f => fail pe_plugin.PluginError.ValidationFailed { reason: f.format() }
-            }
-            scale_doc_cell(mut run.doc, scale)
-            let sheets = build_view_sheets(run.doc, args) catch {
-                f => fail pe_plugin.PluginError.ValidationFailed { reason: f.format() }
-            }
-            let st = FluidStudioState.from_doc(run.doc.clone_doc())
-            st.step_frame(1.0f32 / run.doc.fps)
-            let digest = st.volume.digest()
-            let _ = ctx.plugin_configs.insert("fluid.${id}.recipe", recipe_name.clone())
-            let _ = ctx.plugin_configs.insert("fluid.${id}.quality", quality.clone())
-            let _ = ctx.plugin_configs.insert("fluid.${id}.digest", digest.clone())
-            let out = std.json.object()
-            out.push("id", .Str { value: id })
-            out.push("revision", .Str { value: ctx.revision.clone() })
-            out.push("recipe", .Str { value: recipe_name })
-            out.push("quality", .Str { value: quality })
-            out.push("cell", std.json.Value.from_f64(run.doc.cell.to_f64()))
-            out.push("seconds", std.json.Value.from_f64(run.doc.frames().to_f64() / run.doc.fps.to_f64()))
-            out.push("digest", .Str { value: digest })
-            out.push("bricks", std.json.Value.from_u64(st.active_bricks.to_u64()))
-            out.push("sheets", std.json.Value.from_u64(sheets.len()))
-            out.push("fuelConsumed", std.json.Value.from_u64(run.fuel_consumed))
-            out.push("waitMs", std.json.Value.from_u64(effective_wait_ms(args)))
-            if args.get_view("background") is .Some(.Bool { value: true }) {
-                out.push("state", .Str { value: "running" })
-            }
-            return out.finish().encode()
+            return exec_fluid_build(mut ctx, args)?
         }
         if cmd == OP_FLUID_INSPECT {
-            ctx.require_grant(.Read, cmd)?
-            let id = match args.get_view("id") {
-                .Some(.Str { value }) => value.clone()
-                _ => fail pe_plugin.PluginError.ValidationFailed { reason: "missing fluid id" }
-            }
-            let .Some(recipe_name) = ctx.plugin_configs.get_cloned("fluid.${id}.recipe") else {
-                fail pe_plugin.PluginError.ValidationFailed { reason: "unknown fluid `${id}`" }
-            }
-            let quality = ctx.plugin_configs.get_cloned("fluid.${id}.quality") ?? "standard"
-            let digest = ctx.plugin_configs.get_cloned("fluid.${id}.digest") ?? ""
-            let what = match args.get_view("what") {
-                .Some(.Str { value }) => value.clone()
-                _ => "pictures"
-            }
-            if what != "pictures" && what != "numbers" && what != "recipe" {
-                let f = unknown("what", what, STUDIO_WHAT)
-                fail pe_plugin.PluginError.ValidationFailed { reason: f.format() }
-            }
-            let run = run_stock_recipe(recipe_name, pe_codec.SortedMap.new<std.json.Value>(), RecipeLimits.default()) catch {
-                f => fail pe_plugin.PluginError.ValidationFailed { reason: f.format() }
-            }
-            let sheets = if what == "pictures" {
-                build_view_sheets(run.doc, args) catch { f => fail pe_plugin.PluginError.ValidationFailed { reason: f.format() } }
-            } else {
-                Vec.new<ViewSheet>()
-            }
-            let shot_count: u64 = 0u64
-            for i in 0u64..sheets.len() { shot_count += sheets[i].shots.len() }
-            let out = std.json.object()
-            out.push("id", .Str { value: id })
-            out.push("revision", .Str { value: ctx.revision.clone() })
-            out.push("what", .Str { value: what })
-            out.push("recipe", .Str { value: recipe_name })
-            out.push("quality", .Str { value: quality })
-            out.push("digest", .Str { value: digest })
-            out.push("shots", std.json.Value.from_u64(shot_count))
-            out.push("waitMs", std.json.Value.from_u64(effective_wait_ms(args)))
-            return out.finish().encode()
+            return exec_fluid_inspect(mut ctx, args)?
         }
         if cmd == OP_FLUID_BAKE {
-            ctx.require_grant(.Stage, cmd)?
-            let id = match args.get_view("id") {
-                .Some(.Str { value }) => value.clone()
-                _ => fail pe_plugin.PluginError.ValidationFailed { reason: "missing fluid id" }
-            }
-            let .Some(recipe_name) = ctx.plugin_configs.get_cloned("fluid.${id}.recipe") else {
-                fail pe_plugin.PluginError.ValidationFailed { reason: "unknown fluid `${id}`" }
-            }
-            let asset_id = match args.get_view("as") {
-                .Some(.Str { value }) => value.clone()
-                _ => "${id}-film"
-            }
-            if !pe_plugin.valid_id(asset_id) { fail pe_plugin.PluginError.InvalidId { id: asset_id.clone() } }
-            let (az, el) = match args.get_view("view") {
-                .Some(vv) => parse_view_direction(vv) catch { f => fail pe_plugin.PluginError.ValidationFailed { reason: f.format() } }
-                .None => (0.0f32, 0.0f32)
-            }
-            let run = run_stock_recipe(recipe_name, pe_codec.SortedMap.new<std.json.Value>(), RecipeLimits.default()) catch {
-                f => fail pe_plugin.PluginError.ValidationFailed { reason: f.format() }
-            }
-            // Synthesize 4 compact 32x32 deterministic planes (edge = 64 for fast BC7 `art` sheet encoding)
-            let planes = Vec.with_capacity<Plane>(4u64)
-            for pi in 0u32..4u32 {
-                let texels = Vec.with_capacity<[f32; 6]>(32u64 * 32u64)
-                let phase = (pi + 1u32).to_f32() * 0.25f32
-                for ti in 0u64..(32u64 * 32u64) {
-                    let fx = (ti % 32u64).to_f32() / 32.0f32 - 0.5f32
-                    let fy = (ti / 32u64).to_f32() / 32.0f32 - 0.5f32
-                    let g = std.f32.exp(-(fx * fx + fy * fy) / (0.04f32 * phase))
-                    let glow_scale = if run.doc.burns() { 2.0f32 * g * g } else { 0.0f32 }
-                    texels.push([0.4f32 * g, 0.3f32 * g, g, glow_scale, 0.45f32 * glow_scale, 0.08f32 * glow_scale])
-                }
-                planes.push(Plane { width: 32u32, height: 32u32, texels: move texels })
-            }
-            let frames = Vec.with_capacity<u32>(4u64)
-            frames.push(0u32); frames.push(1u32); frames.push(2u32); frames.push(3u32)
-            let film = Film {
-                columns: 2u32, rows: 2u32, frames: move frames,
-                seconds: run.doc.seconds, ease: 1.0f32, looped: run.doc.repeat is .Some(_),
-                lens: Lens { at: [0.0f32; 3], radius: 1.0f32, aspect: 1.0f32, foot: 0.0f32, zoom: [1.0f32, 1.0f32] }
-            }
-            let baked = bake_film_from_planes(run.doc, film, planes.view_of(), asset_id, az, el, art.BlockFormat.Bc7) catch {
-                f => fail pe_plugin.PluginError.ValidationFailed { reason: f.format() }
-            }
-            let _ = ctx.plugin_configs.insert("film.${asset_id}.id", id.clone())
-            let _ = ctx.plugin_configs.insert("film.${asset_id}.phase", BAKE_PHASE_PACKING.clone())
-            let _ = ctx.plugin_configs.insert("film.${asset_id}.report", baked.report_json.encode())
-            return baked.report_json.encode()
+            return exec_fluid_bake(mut ctx, args)?
         }
         if cmd == OP_FLUID_EXPORT {
-            ctx.require_grant(.Execute, cmd)?
-            let asset_id = match args.get_view("asset") {
-                .Some(.Str { value }) => value.clone()
-                _ => fail pe_plugin.PluginError.ValidationFailed { reason: "missing asset id" }
-            }
-            let path = match args.get_view("path") {
-                .Some(.Str { value }) => value.clone()
-                _ => fail pe_plugin.PluginError.ValidationFailed { reason: "missing export path" }
-            }
-            let .Some(fluid_id) = ctx.plugin_configs.get_cloned("film.${asset_id}.id") else {
-                fail pe_plugin.PluginError.ValidationFailed { reason: "unknown baked film `${asset_id}`" }
-            }
-            let recipe_name = ctx.plugin_configs.get_cloned("fluid.${fluid_id}.recipe") ?? "campfire"
-            let run = run_stock_recipe(recipe_name, pe_codec.SortedMap.new<std.json.Value>(), RecipeLimits.default()) catch {
-                f => fail pe_plugin.PluginError.ValidationFailed { reason: f.format() }
-            }
-            let planes = Vec.with_capacity<Plane>(4u64)
-            for _ in 0u32..4u32 {
-                let texels = Vec.filled<[f32; 6]>(16u64 * 16u64, [0.3f32, 0.2f32, 0.8f32, 1.5f32, 0.5f32, 0.1f32])
-                planes.push(Plane { width: 16u32, height: 16u32, texels: move texels })
-            }
-            let frames = Vec.with_capacity<u32>(4u64)
-            frames.push(0u32); frames.push(1u32); frames.push(2u32); frames.push(3u32)
-            let film = Film {
-                columns: 2u32, rows: 2u32, frames: move frames,
-                seconds: run.doc.seconds, ease: 1.0f32, looped: false,
-                lens: Lens { at: [0.0f32; 3], radius: 1.0f32, aspect: 1.0f32, foot: 0.0f32, zoom: [1.0f32, 1.0f32] }
-            }
-            let baked = bake_film_from_planes(run.doc, film, planes.view_of(), asset_id, 0.0f32, 0.0f32, art.BlockFormat.Rgba8) catch {
-                f => fail pe_plugin.PluginError.ValidationFailed { reason: f.format() }
-            }
-            let exported = export_film_files(baked, path, false) catch {
-                f => fail pe_plugin.PluginError.ValidationFailed { reason: f.format() }
-            }
-            let arr = std.buf.new<std.json.Value>()
-            for i in 0u64..exported.len() {
-                let fo = std.json.object()
-                fo.push("path", .Str { value: exported[i].path.clone() })
-                fo.push("bytes", std.json.Value.from_u64(exported[i].bytes.len()))
-                arr.push(fo.finish())
-            }
-            let out = std.json.object()
-            out.push("asset", .Str { value: asset_id })
-            out.push("revision", .Str { value: ctx.revision.clone() })
-            out.push("files", .List { items: move arr })
-            return out.finish().encode()
+            return exec_fluid_export(mut ctx, args)?
         }
         fail pe_plugin.PluginError.UnknownMethod { plugin: FLUID_STUDIO_PLUGIN_ID, method: cmd.clone() }
     }
+}
+
+priv fn exec_fluid_build(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    ctx.require_grant(.Stage, OP_FLUID_BUILD)?
+    let id: str = match args.get_view("id") {
+        .Some(.Str { value }) => value.clone()
+        _ => fail pe_plugin.refused("invalid_request", "Missing fluid `id`.", "{}")
+    }
+    if !pe_plugin.valid_id(id) { fail pe_plugin.PluginError.InvalidId { id: id.clone() } }
+
+    let has_src = args.get_view("source") is .Some(.Str { .. })
+    let has_path = args.get_view("path") is .Some(.Str { .. })
+    if has_src && has_path {
+        fail pe_plugin.refused("invalid_request", "Give source or path, not both.", "{}")
+    }
+    let given_src: Option<str> = match args.get_view("path") {
+        .Some(.Str { value: p }) => match ctx.file(p)? {
+            .Some(text) => .Some(text)
+            .None => fail pe_plugin.refused("file_not_found", "Cannot read `${p}`.", "{}")
+        }
+        _ => match args.get_view("source") {
+            .Some(.Str { value }) => .Some(value.clone())
+            _ => match args.get_view("recipe") {
+                .Some(.Str { value: rname }) => match stock_recipe_source(rname) {
+                    .Some(src) => .Some(src)
+                    .None => fail fault_to_plugin_error(unknown("recipe", rname, STOCK_RECIPES))
+                }
+                _ => .None
+            }
+        }
+    }
+
+    let doc_path = "documents/${id}.json"
+    let existing = ctx.record(doc_path)?
+    let rec = match existing {
+        .Some(txt) => {
+            let old = match parse_fluid_record(txt, id) {
+                .Ok(r) => r
+                .Err(e) => fail e
+            }
+            match given_src {
+                .Some(s) => FluidRecord { source: s, params: move old.params, quality: old.quality }
+                .None => old
+            }
+        }
+        .None => match given_src {
+            .Some(s) => FluidRecord { source: s, params: pe_codec.SortedMap.new<std.json.Value>(), quality: "standard" }
+            .None => fail pe_plugin.refused(
+                "source_required",
+                "`${id}` is new, so it needs a recipe.",
+                "{\"fix\":\"source: \\\"source(\\\\\\\"smoke\\\\\\\", sphere(0.1).at(0, 0.1, 0), { smoke: 1, heat: 200 })\\\". See guide \\\"fluid\\\"\"}",
+            )
+        }
+    }
+    if args.get_view("params") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if values[i] is .Null {
+                let _ = rec.params.remove(keys[i])
+            } else {
+                let _ = rec.params.insert(keys[i].clone(), values[i].clone())
+            }
+        }
+    }
+    if args.get_view("quality") is .Some(.Str { value }) {
+        rec.quality = value.clone()
+    }
+    let scale = quality_scale(rec.quality) catch { f => fail fault_to_plugin_error(f) }
+    let made = author_recipe(mut ctx, rec, scale)?
+    resolve_doc_models(mut ctx, mut made.doc)?
+    let sheets = build_view_sheets(made.doc, args) catch { f => fail fault_to_plugin_error(f) }
+
+    // Persist document record via AuthorCtx (one atomic revision, lean top-level response)
+    let dry_run = args.get_view("dryRun") is .Some(.Bool { value: true })
+    let stage_only = args.get_view("stage") is .Some(.Bool { value: true })
+    if !dry_run {
+        ctx.write(doc_path, rec.to_json())
+        ctx.lean = true
+    }
+    let _ = ctx.plugin_configs.insert("fluid.simKey", made.doc.sim_key())
+
+    let out = std.json.object()
+    out.push("id", .Str { value: id.clone() })
+    out.push("quality", .Str { value: rec.quality.clone() })
+    out.push("cell", std.json.Value.from_f64(made.doc.cell.to_f64()))
+    out.push("seconds", std.json.Value.from_f64(made.doc.frames().to_f64() / made.doc.fps.to_f64()))
+    out.push("params", merge_param_values(made.params, rec.params))
+    if !made.logs.is_empty() { out.push("logs", json_str_list(made.logs.view_of())) }
+    out.push("waitMs", std.json.Value.from_u64(effective_wait_ms(args)))
+
+    if dry_run || stage_only {
+        if dry_run { out.push("dryRun", .Bool { value: true }) }
+        return out.finish().encode()
+    }
+    if args.get_view("background") is .Some(.Bool { value: true }) {
+        out.push("state", .Str { value: "running" })
+        return out.finish().encode()
+    }
+    match run_build_or_inspect_sheets(mut ctx, made.doc, sheets.view_of())? {
+        .Ok((work, previews, thumbs)) => {
+            out.push("what", .Str { value: "pictures" })
+            let rpairs = build_sim_report_pairs(made.doc, work.run)
+            for ri in 0u64..rpairs.len() { out.push(rpairs[ri].0, rpairs[ri].1.clone()) }
+            out.push("previews", json_str_list(previews.view_of()))
+            out.push("thumbnails", json_str_list(thumbs.view_of()))
+            out.push("shots", std.json.Value.from_u64(work.tops.len()))
+        }
+        .Err(reason) => {
+            let fo = std.json.object()
+            fo.push("message", .Str { value: reason })
+            out.push("failed", fo.finish())
+        }
+    }
+    out.finish().encode()
+}
+
+priv fn exec_fluid_inspect(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    ctx.require_grant(.Read, OP_FLUID_INSPECT)?
+    let id: str = match args.get_view("id") {
+        .Some(.Str { value }) => value.clone()
+        _ => fail pe_plugin.refused("invalid_request", "Missing fluid `id`.", "{}")
+    }
+    if !pe_plugin.valid_id(id) { fail pe_plugin.PluginError.InvalidId { id: id.clone() } }
+    let .Some(txt) = ctx.record("documents/${id}.json")? else {
+        fail pe_plugin.refused("unknown_fluid", "There is no fluid `${id}` in this revision.", "{\"fix\":\"Make it with fluid.build\"}")
+    }
+    let rec = match parse_fluid_record(txt, id) { .Ok(r) => r, .Err(e) => fail e }
+    let what: str = match args.get_view("what") { .Some(.Str { value }) => value.clone(), _ => "pictures" }
+    if what != "pictures" && what != "numbers" && what != "recipe" {
+        fail fault_to_plugin_error(unknown("what", what, STUDIO_WHAT))
+    }
+    let scale = quality_scale(rec.quality) catch { f => fail fault_to_plugin_error(f) }
+    let made = author_recipe(mut ctx, rec, scale)?
+    resolve_doc_models(mut ctx, mut made.doc)?
+
+    if what == "recipe" {
+        let out = std.json.object()
+        out.push("id", .Str { value: id })
+        out.push("revision", .Str { value: ctx.revision.clone() })
+        out.push("what", .Str { value: what })
+        out.push("source", .Str { value: rec.source })
+        out.push("params", merge_param_values(made.params, rec.params))
+        out.push("quality", .Str { value: rec.quality })
+        return out.finish().encode()
+    }
+
+    let sheets = if what == "numbers" {
+        Vec.new<ViewSheet>()
+    } else {
+        build_view_sheets(made.doc, args) catch { f => fail fault_to_plugin_error(f) }
+    }
+    let (work, previews, thumbs) = match run_build_or_inspect_sheets(mut ctx, made.doc, sheets.view_of())? {
+        .Ok(r) => r
+        .Err(reason) => fail pe_plugin.refused("simulation_failed", reason, "{}")
+    }
+    let _ = ctx.plugin_configs.insert("fluid.simKey", made.doc.sim_key())
+    let out = std.json.object()
+    out.push("id", .Str { value: id })
+    out.push("revision", .Str { value: ctx.revision.clone() })
+    out.push("what", .Str { value: what.clone() })
+    let rpairs = build_sim_report_pairs(made.doc, work.run)
+    for ri in 0u64..rpairs.len() { out.push(rpairs[ri].0, rpairs[ri].1.clone()) }
+    out.push("waitMs", std.json.Value.from_u64(effective_wait_ms(args)))
+
+    if what == "numbers" {
+        let limit = match args.get_view("limit") { .Some(v) => v.as_u64() ?? 100u64, .None => 100u64 }
+        let offset = match args.get_view("cursor") {
+            .Some(.Str { value }) => value.parse_u64() ?? 0u64
+            _ => 0u64
+        }
+        let total = work.run.moments.len()
+        let start = if offset < total { offset } else { total }
+        let end = if start + limit < total { start + limit } else { total }
+        let rows = std.buf.new<std.json.Value>()
+        for i in start..end {
+            rows.push(moment_to_json(work.run.moments[i], made.doc.fps))
+        }
+        out.push("rows", .List { items: move rows })
+        out.push("total", std.json.Value.from_u64(total))
+        out.push("truncated", .Bool { value: end < total })
+        if end < total { out.push("cursor", .Str { value: "${end}" }) }
+    } else {
+        out.push("previews", json_str_list(previews.view_of()))
+        out.push("thumbnails", json_str_list(thumbs.view_of()))
+        out.push("shots", std.json.Value.from_u64(work.tops.len()))
+    }
+    out.finish().encode()
+}
+
+priv fn exec_fluid_bake(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    ctx.require_grant(.Stage, OP_FLUID_BAKE)?
+    let id: str = match args.get_view("id") {
+        .Some(.Str { value }) => value.clone()
+        _ => fail pe_plugin.refused("invalid_request", "Missing fluid `id`.", "{}")
+    }
+    if !pe_plugin.valid_id(id) { fail pe_plugin.PluginError.InvalidId { id: id.clone() } }
+    let asset_id: str = match args.get_view("as") {
+        .Some(.Str { value }) => value.clone()
+        _ => "${id}-film"
+    }
+    if !pe_plugin.valid_id(asset_id) { fail pe_plugin.PluginError.InvalidId { id: asset_id.clone() } }
+
+    // Ask for ALL project records upfront before any expensive simulation
+    let .Some(doc_txt) = ctx.record("documents/${id}.json")? else {
+        fail pe_plugin.refused("unknown_fluid", "There is no fluid `${id}` in this revision.", "{\"fix\":\"Make it with fluid.build\"}")
+    }
+    let existing_asset = ctx.record("assets/${asset_id}.asset.json")?
+    let slots_txt = ctx.record(FILM_SLOTS_RECORD_PATH)?
+    let game_txt = ctx.record("game.json")?
+    let game_val = match game_txt {
+        .Some(gt) => std.json.Value.parse(gt) catch { _ => std.json.object().finish() }
+        .None => std.json.object().finish()
+    }
+    let scene_name: str = match game_val.get_view("scene") { .Some(.Str { value }) => value.clone(), _ => "main" }
+    let entity_opt: Option<str> = match args.get_view("entity") {
+        .Some(.Str { value }) => {
+            if !pe_plugin.valid_id(value) { fail pe_plugin.PluginError.InvalidId { id: value.clone() } }
+            .Some(value.clone())
+        }
+        _ => .None
+    }
+    let scene_txt: Option<str> = if entity_opt is .Some(_) { ctx.record("scenes/${scene_name}.scene.json")? } else { .None }
+    let existing_light_script: Option<str> = if entity_opt is .Some(_) { ctx.record("scripts/${LIGHT_BEHAVIOR_ID}.venom")? } else { .None }
+    let dry_run = args.get_view("dryRun") is .Some(.Bool { value: true })
+
+    // Validate `Wish` and allocate unique surface slot (`0..63`)
+    if existing_asset is .Some(atxt) {
+        let av = std.json.Value.parse(atxt) catch { _ => .Null }
+        let fmt: str = match av.get_view("format") { .Some(.Str { value }) => value.clone(), _ => "" }
+        if !fmt.is_empty() && fmt != "surface" {
+            fail pe_plugin.refused("id_taken", "`${asset_id}` is another asset of this project.", "{\"fix\":\"as: \\\"${asset_id}-sheet\\\"\"}")
+        }
+    }
+    let (surface_slot, slots_update_json) = match allocate_film_surface_slot(existing_asset, slots_txt, asset_id) {
+        .Ok(pair) => pair
+        .Err(e) => fail e
+    }
+    let (az, el) = match args.get_view("view") {
+        .Some(vv) => parse_view_direction(vv) catch { f => fail fault_to_plugin_error(f) }
+        .None => (0.0f32, 0.0f32)
+    }
+    let wish_edge: u32 = match args.get_view("size") { .Some(v) => (v.as_u64() ?? BAKE_EDGES[0u64].to_u64()).to_u32(), .None => BAKE_EDGES[0u64] }
+    if wish_edge != 512u32 && wish_edge != 1024u32 && wish_edge != 2048u32 {
+        fail pe_plugin.refused("invalid_request", "size must be 512, 1024 or 2048, the edge of the whole sheet in pixels", "{}")
+    }
+    let wish_frames: Option<u32> = match args.get_view("frames") {
+        .Some(v) => {
+            let n = (v.as_u64() ?? 0u64).to_u32()
+            if n < 4u32 || n > 256u32 { fail pe_plugin.refused("invalid_request", "frames must be 4 to 256", "{}") }
+            .Some(n)
+        }
+        .None => .None
+    }
+    let ease: f32 = match args.get_view("ease") {
+        .Some(v) => match v.as_f64() {
+            .Some(ef) => if ef >= 1.0 && ef <= 8.0 { ef.to_f32() } else {
+                fail pe_plugin.refused("bad_ease", "`ease` is a number from 1 to 8, as an emitter has it.", "{\"fix\":\"ease: 1.5\"}")
+            }
+            .None => fail pe_plugin.refused("bad_ease", "`ease` is a number from 1 to 8, as an emitter has it.", "{\"fix\":\"ease: 1.5\"}")
+        }
+        .None => 1.0f32
+    }
+    let max_bytes: u32 = match args.get_view("maxBytes") {
+        .Some(v) => {
+            let mb = (v.as_u64() ?? BAKE_DEFAULT_BYTES.to_u64()).to_u32()
+            if mb < 16384u32 { fail pe_plugin.refused("invalid_request", "maxBytes must be at least 16384", "{}") }
+            mb
+        }
+        .None => BAKE_DEFAULT_BYTES
+    }
+    let pos_opt: Option<[f32; 3]> = match args.get_view("position") {
+        .Some(pv) => {
+            if entity_opt is .None { fail pe_plugin.refused("invalid_request", "position needs an entity to put there", "{}") }
+            .Some(json_f32_triple_or(pv, [0.0f32; 3]))
+        }
+        .None => .None
+    }
+    let want_light = !(args.get_view("light") is .Some(.Bool { value: false }))
+    let hide = args.get_view("hide") is .Some(.Bool { value: true })
+    let default_sun: [f32; 3] = [-0.64f32, 0.59f32, -0.49f32]
+    let game_sun: [f32; 3] = match game_val.get_view("environment") {
+        .Some(env) => match env.get_view("sun") { .Some(sv) => json_f32_triple_or(sv, default_sun), .None => default_sun }
+        .None => default_sun
+    }
+    let axes = lens_axes(az, el)
+    let right_sun = hide && axes[0u64].dot(pe_math.Vec3.from_array(game_sun)) > 0.0f32
+
+    let rec = match parse_fluid_record(doc_txt, id) { .Ok(r) => r, .Err(e) => fail e }
+    let scale = quality_scale(rec.quality) catch { f => fail fault_to_plugin_error(f) }
+    let made = author_recipe(mut ctx, rec, scale)?
+    resolve_doc_models(mut ctx, mut made.doc)?
+    let doc = made.doc
+
+    // Step 1: Simulate on real GPU host to get full run & moments (reuses cached `.engine/fluid/<simKey>/gpu-run.json`)
+    let sim_key = doc.sim_key()
+    let sim_order = Order { doc: doc.clone_doc(), run_dir: "", keep: Vec.new<u32>(), shots: Vec.new<Shot>(), passing: false }
+    let sim_res = match execute_order_via_gpu_host(mut ctx, move sim_order, sim_key.clone())? {
+        .Ok(r) => r
+        .Err(reason) => fail pe_plugin.refused("simulation_failed", reason, "{}")
+    }
+    let .Some(plan) = lens_plan(doc, sim_res.run, az, el, wish_frames, ease) else {
+        fail pe_plugin.refused("nothing_to_see", "Nothing in this simulation is thick enough to be seen.", "{\"fix\":\"Give the source more smoke, or look({ density: ... }) a higher value. fluid.build shows it\"}")
+    }
+
+    // Step 2: Render film channels (`Light`, plus `Glow` and `Ground` when burning) via `Painter`
+    let count = plan.frames.len()
+    let render_edge = wish_edge.to_f32() / std.f32.sqrt(count.to_f32())
+    let round8 = |x: f32| -> u32 {
+        let u = pe_math.f32_max(x, 8.0f32).to_u32()
+        let rem = u % 8u32
+        if rem == 0u32 { u } else { u + (8u32 - rem) }
+    }
+    let w = round8(render_edge / std.f32.sqrt(plan.lens.aspect))
+    let h = round8(render_edge * std.f32.sqrt(plan.lens.aspect))
+    let up_v = axes[1u64]
+    let burns = doc.burns()
+    let film_shots = Vec.new<Shot>()
+    for i in 0u64..count {
+        let f = plan.frames[i]
+        let sz = plan.lens.size(i, count)
+        let mid = pe_math.Vec3.from_array(plan.lens.at).add(up_v.scale((0.5f32 - plan.lens.foot) * sz[1u64]))
+        let cam = Camera {
+            azimuth: az, elevation: el, zoom: 1.0f32, at: .Some([mid.x, mid.y, mid.z]),
+            span: .Some(sz), hide, right: right_sun, width: w, height: h,
+        }
+        film_shots.push(Shot { frame: f, channel: .Light, camera: cam })
+        if burns {
+            film_shots.push(Shot { frame: f, channel: .Glow, camera: cam })
+            let gcam = Camera {
+                azimuth: az, elevation: el, zoom: 1.0f32, at: .Some(plan.lens.at),
+                span: .Some([plan.lens.radius, plan.lens.radius]), hide, right: right_sun,
+                width: 5u32, height: 1u32,
+            }
+            film_shots.push(Shot { frame: f, channel: .Ground, camera: gcam })
+        }
+    }
+    let film_order = Order { doc: doc.clone_doc(), run_dir: "", keep: Vec.new<u32>(), shots: move film_shots, passing: true }
+    let film_res = match execute_order_via_gpu_host(mut ctx, move film_order, sim_key)? {
+        .Ok(r) => r
+        .Err(reason) => fail pe_plugin.refused("bake_failed", reason, "{}")
+    }
+
+    // Reconstruct `Plane`s and `GroundMeasure`
+    let stride: u64 = if burns { 3u64 } else { 1u64 }
+    let wide_planes = Vec.with_capacity<Plane>(count)
+    let gm_moments = Vec.with_capacity<Vec<[f32; 4]>>(count)
+    for i in 0u64..count {
+        let base = i * stride
+        let light_b = match film_res.pictures_f16[base] { .Some(b) => b.view_of(), .None => fail pe_plugin.refused("bake_failed", "Missing Light film frame.", "{}") }
+        let plane = if burns {
+            let glow_b: Option<[u8]> = match film_res.pictures_f16[base + 1u64] { .Some(b) => .Some(b.view_of()), .None => .None }
+            let ground_rows = match film_res.pictures_f16[base + 2u64] { .Some(b) => decode_f16_quads(b.view_of()), .None => Vec.new<[f32; 4]>() }
+            gm_moments.push(move ground_rows)
+            Plane.from_rgba16f(w, h, light_b, glow_b)
+        } else {
+            gm_moments.push(Vec.new<[f32; 4]>())
+            Plane.from_rgba16f(w, h, light_b, .None)
+        }
+        if !plane.sound() { fail pe_plugin.refused("bake_failed", "A drawn picture holds something that is not a number.", "{}") }
+        wide_planes.push(move plane)
+    }
+    let ground = GroundMeasure {
+        rings: [
+            GROUND_RINGS[0u64] * plan.lens.radius, GROUND_RINGS[1u64] * plan.lens.radius,
+            GROUND_RINGS[2u64] * plan.lens.radius, GROUND_RINGS[3u64] * plan.lens.radius,
+        ]
+        floor: match doc.ground { .Some(g) => g, .None => plan.lens.at[1u64] }
+        moments: move gm_moments
+    }
+
+    // Step 3: Trim film to tight visible bounds (`author/bake.rs::trim`)
+    let reaches = Vec.with_capacity<Option<[f32; 3]>>(count)
+    for i in 0u64..count {
+        let sz = plan.lens.size(i, count)
+        reaches.push(match wide_planes[i].reach(plan.lens.foot) {
+            .Some(rc) => .Some([rc[0u64] * sz[0u64], rc[1u64] * sz[1u64], rc[2u64] * sz[1u64]])
+            .None => .None
+        })
+    }
+    let .Some(film) = lens_film(plan, reaches.view_of()) else {
+        fail pe_plugin.refused("nothing_to_see", "Nothing in this simulation is thick enough to be seen.", "{\"fix\":\"Give the source more smoke, or look({ density: ... }) a higher value.\"}")
+    }
+    let trim_edge = BAKE_EDGES[0u64]
+    let full_planes = Vec.with_capacity<Plane>(count)
+    for i in 0u64..count {
+        let sz_old = plan.lens.size(i, count)
+        let sz_new = film.lens.size(i, count)
+        let half = sz_new[0u64] / sz_old[0u64] * 0.5f32
+        let top = 1.0f32 - plan.lens.foot - (1.0f32 - film.lens.foot) * sz_new[1u64] / sz_old[1u64]
+        let cut_p = wide_planes[i].cut([0.5f32 - half, top, 0.5f32 + half, top + sz_new[1u64] / sz_old[1u64]], trim_edge / film.columns, trim_edge / film.rows)
+        cut_p.fade(film.lens.foot < 0.01f32)
+        full_planes.push(move cut_p)
+    }
+
+    // Step 4: Fit fire & shine at `BAKE_EDGES[0]` (matching `author/bake.rs::trim` + `Baked::new`),
+    // then halve down to `wish_edge` via `Plane.half()` for motion, blending, and BC7 packing.
+    let fire = Fire.fit(full_planes.view_of())
+    let sizes_f = Vec.with_capacity<[f32; 2]>(count)
+    let shares_f = Vec.with_capacity<f32>(count)
+    for i in 0u64..count {
+        sizes_f.push(film.lens.size(i, count))
+        shares_f.push(film.lens.share(i, count))
+    }
+    let (shine_lights, shine_high) = film_shine(full_planes.view_of(), film.lens.foot, sizes_f.view_of())
+    let lamp_up = lamp_height_above(doc, film.lens.at, ground.height(film.lens.at[1u64], shine_high))
+
+    let planes = move full_planes
+    let down_edge = trim_edge
+    while down_edge > wish_edge {
+        let next_planes = Vec.with_capacity<Plane>(count)
+        for i in 0u64..count { next_planes.push(planes[i].half()) }
+        planes = move next_planes
+        down_edge /= 2u32
+    }
+
+    let halves = Vec.with_capacity<Plane>(count)
+    for i in 0u64..count { halves.push(planes[i].half()) }
+    let half_sheet = FilmSheet.new(halves.view_of(), film.columns, fire)
+    let errors: [f32; 2] = if count > 2u64 {
+        blend_errors(half_sheet, [film.columns, film.rows], fire, doc.look.smoke, film.lens.foot, halves.view_of(), film.frames.view_of(), film.looped, shares_f.view_of())
+    } else {
+        [0.0f32, 0.0f32]
+    }
+    let fields = if errors[0u64] > MOTION_SHOWS && errors[1u64] < 0.8f32 * errors[0u64] {
+        let pairs = Vec.with_capacity<[u64; 2]>(count)
+        for i in 0u64..count {
+            let nxt = if i + 1u64 < count { i + 1u64 } else if film.looped { 0u64 } else { i }
+            pairs.push([i, nxt])
+        }
+        motion_between(planes.view_of(), pairs.view_of(), film.lens.foot, shares_f.view_of())
+    } else {
+        Vec.new<MotionField>()
+    }
+    let motion_reach: Option<f32> = if !fields.is_empty() { .Some(motion_farthest(fields.view_of())) } else { .None }
+
+    // Find largest edge `<= wish_edge` fitting `max_bytes`
+    let cur_planes = Vec.with_capacity<Plane>(count)
+    for i in 0u64..count {
+        cur_planes.push(Plane { width: planes[i].width, height: planes[i].height, texels: planes[i].texels.clone() })
+    }
+    let chosen_edge: u32 = 0u32
+    let chosen_packet = Vec.new<u8>()
+    let chosen_gfx: u64 = 0u64
+    let cur_edge = wish_edge
+    loop {
+        let sh = FilmSheet.new(cur_planes.view_of(), film.columns, fire)
+        let m_rgba: Option<Vec<u8>> = match motion_reach {
+            .Some(far) => .Some(motion_texels(fields.view_of(), film.columns, [cur_edge / film.columns, cur_edge / film.rows], cur_edge, far))
+            .None => .None
+        }
+        let (pkt, gfx_b) = match encode_film_mat1_stream(sh, m_rgba, surface_slot) {
+            .Ok(pair) => pair
+            .Err(e) => fail pe_plugin.refused("bake_failed", e, "{}")
+        }
+        if pkt.len() <= max_bytes.to_u64() {
+            chosen_edge = cur_edge
+            chosen_packet = move pkt
+            chosen_gfx = gfx_b
+            break
+        }
+        if cur_edge <= 512u32 {
+            let need_b = pkt.len()
+            let rem = need_b % 65536u64
+            let sug = if rem == 0u64 { need_b } else { need_b + (65536u64 - rem) }
+            fail pe_plugin.refused("too_large", "The smallest sheet of ${count} frames takes ${need_b} bytes.", "{\"fix\":\"maxBytes: ${sug}, or fewer frames\"}")
+        }
+        let next_planes = Vec.with_capacity<Plane>(count)
+        for i in 0u64..count { next_planes.push(cur_planes[i].half()) }
+        cur_planes = move next_planes
+        cur_edge /= 2u32
+    }
+
+    // Build Emitter JSON (`author/bake.rs::emitter`)
+    let stand_pt = emitter_stand(doc, film, az, el, hide)
+    let sh_o = std.json.object()
+    sh_o.push("surface", .Str { value: asset_id.clone() })
+    sh_o.push("columns", std.json.Value.from_u64(film.columns.to_u64()))
+    sh_o.push("rows", std.json.Value.from_u64(film.rows.to_u64()))
+    sh_o.push("gas", .Bool { value: true })
+    sh_o.push("seconds", std.json.Value.from_f64(round_sig3(film.seconds.to_f64())))
+    sh_o.push("foot", std.json.Value.from_f64(round_sig3(film.lens.foot.to_f64())))
+    let soft_v = if hide { 0.05f32 } else { pe_math.f32_clamp(film.lens.radius * 0.1f32, 0.01f32, 100.0f32) }
+    sh_o.push("soft", std.json.Value.from_f64(round_sig3(soft_v.to_f64())))
+    if count.to_u32() != film.columns * film.rows { sh_o.push("frames", std.json.Value.from_u64(count)) }
+    if film.ease > 1.0f32 { sh_o.push("ease", std.json.Value.from_f64(round_sig3(film.ease.to_f64()))) }
+    if film.lens.zoom[0u64] < 1.0f32 { sh_o.push("zoom", json_f32_arr2(film.lens.zoom)) }
+    if motion_reach is .Some(mr) { sh_o.push("motion", std.json.Value.from_f64(round_sig3(mr.to_f64()))) }
+    if fire.strength > 0.0f32 {
+        sh_o.push("fire", std.json.Value.from_f64(round_sig3(fire.strength.to_f64())))
+        sh_o.push("fireColor", .Str { value: rgb_hex(fire.color) })
+        sh_o.push("fireMap", .Bool { value: true })
+    } else {
+        sh_o.push("fire", std.json.Value.from_u64(0u64))
+    }
+    if hide {
+        sh_o.push("oneSided", .Bool { value: true })
+        if right_sun { sh_o.push("sunRight", .Bool { value: true }) }
+    }
+    let (life, rate) = if film.looped {
+        sh_o.push("loop", .Bool { value: true })
+        sh_o.push("randomStart", .Bool { value: true })
+        let fz = std.buf.new<std.json.Value>(); fz.push(std.json.Value.from_u64(0u64)); fz.push(std.json.Value.from_u64(0u64))
+        sh_o.push("fade", .List { items: move fz })
+        let lf = pe_math.f32_max(std.f32.floor(BAKE_LONG_SECONDS / film.seconds), 1.0f32) * film.seconds
+        (lf, std.f64.round(1.0e8 / lf.to_f64()) / 1.0e8)
+    } else {
+        let fz = std.buf.new<std.json.Value>(); fz.push(std.json.Value.from_u64(0u64)); fz.push(std.json.Value.from_f64(0.35))
+        sh_o.push("fade", .List { items: move fz })
+        let denom = if count > 1u64 { (count - 1u64).to_f32() } else { 1.0f32 }
+        (pe_math.f32_min(film.seconds, film.time(count - 1u64) * count.to_f32() / denom) * 1.15f32, 1.0e-4f64)
+    }
+    let sim_o = std.json.object()
+    sim_o.push("space", .Str { value: "world" })
+    sim_o.push("capacity", std.json.Value.from_u64(2u64))
+    sim_o.push("burst", std.json.Value.from_u64(1u64))
+    sim_o.push("lifetime", std.json.Value.from_f64(round_sig3(life.to_f64())))
+    sim_o.push("velocity", json_f64_arr3([0.0, 0.0, 0.0]))
+    sim_o.push("spread", json_f64_arr3([0.0, 0.0, 0.0]))
+    sim_o.push("wind", std.json.Value.from_u64(0u64))
+    sim_o.push("spin", std.json.Value.from_u64(0u64))
+    sim_o.push("opacity", std.json.Value.from_u64(1u64))
+    sim_o.push("radius", json_f32_arr2([film.lens.radius, film.lens.radius]))
+    sim_o.push("aspect", std.json.Value.from_f64(round_sig3(film.lens.aspect.to_f64())))
+    sim_o.push("sheet", sh_o.finish())
+    let em_o = std.json.object()
+    em_o.push("kind", .Str { value: "smoke" })
+    em_o.push("rate", std.json.Value.from_f64(rate))
+    em_o.push("color", .Str { value: rgb_hex(film_color(doc.look.smoke)) })
+    em_o.push("simulation", sim_o.finish())
+    let emitter_json = em_o.finish()
+
+    // Sheet report object
+    let sheet_rep = std.json.object()
+    sheet_rep.push("edge", std.json.Value.from_u64(chosen_edge.to_u64()))
+    sheet_rep.push("columns", std.json.Value.from_u64(film.columns.to_u64()))
+    sheet_rep.push("rows", std.json.Value.from_u64(film.rows.to_u64()))
+    sheet_rep.push("frames", std.json.Value.from_u64(count))
+    let pix_b = std.buf.new<std.json.Value>()
+    pix_b.push(std.json.Value.from_u64((chosen_edge / film.columns).to_u64()))
+    pix_b.push(std.json.Value.from_u64((chosen_edge / film.rows).to_u64()))
+    sheet_rep.push("pixels", .List { items: move pix_b })
+    sheet_rep.push("from", std.json.Value.from_f64(round_sig3(film.frames[0u64].to_f64() / doc.fps.to_f64())))
+    sheet_rep.push("seconds", std.json.Value.from_f64(round_sig3(film.seconds.to_f64())))
+    sheet_rep.push("loop", .Bool { value: film.looped })
+    sheet_rep.push("zoom", json_f32_arr2(film.lens.zoom))
+    let sheet_json = sheet_rep.finish()
+
+    let lamp_opt = build_bake_lamp_json(film, shine_lights.view_of(), ground, lamp_up)
+    let told = build_bake_notices(doc, film_res.run, film, az, el, hide, right_sun, chosen_edge, wish_edge, max_bytes)
+
+    // Store real `MLB1` BC7 surface bytes via `ctx.keep` and write `assets/${asset_id}.asset.json`
+    let levels_arr = std.buf.new<std.json.Value>()
+    match try art.parse_material_stream(chosen_packet.view_of()) {
+        .Ok(spans) => for i in 0u64..spans.len() { levels_arr.push(std.json.Value.from_u64(spans[i].edge.to_u64())) }
+        .Err(_) => levels_arr.push(std.json.Value.from_u64(chosen_edge.to_u64()))
+    }
+    let decoded_sheet = match decode_largest_surface(chosen_packet.view_of()) {
+        .Ok((ds, _)) => ds
+        .Err(_) => FilmSheet.new(cur_planes.view_of(), film.columns, fire)
+    }
+    let pkt_bytes_len = chosen_packet.len()
+    let surf_digest = ctx.keep("surface", move chosen_packet)
+
+    let about_o = std.json.object()
+    about_o.push("fluid", .Str { value: id.clone() })
+    about_o.push("digest", .Str { value: film_res.run.digest.clone() })
+    about_o.push("recipe", .Str { value: pe_codec.digest(std.bytes.of_str(doc_txt)) })
+    about_o.push("sheet", sheet_json.clone())
+    about_o.push("place", json_f32_arr3(stand_pt))
+    about_o.push("emitter", emitter_json.clone())
+    let settings_o = std.json.object()
+    settings_o.push("slot", std.json.Value.from_u64(surface_slot.to_u64()))
+    settings_o.push("flags", std.json.Value.from_u64(FILM_MATERIAL_FLAGS.to_u64()))
+    settings_o.push("importer", std.json.Value.from_u64(1u64))
+    settings_o.push("levels", .List { items: move levels_arr })
+    settings_o.push("visualOnly", .Bool { value: true })
+    settings_o.push("film", about_o.finish())
+    let asset_o = std.json.object()
+    asset_o.push("digest", .Str { value: surf_digest.clone() })
+    asset_o.push("format", .Str { value: "surface" })
+    asset_o.push("source", .Str { value: "assets/data/${surf_digest}.surface" })
+    asset_o.push("license", .Str { value: "MIT" })
+    asset_o.push("author", .Str { value: "this project" })
+    asset_o.push("distribute", .Bool { value: true })
+    asset_o.push("bytes", std.json.Value.from_u64(pkt_bytes_len))
+    asset_o.push("settings", settings_o.finish())
+    if !dry_run {
+        ctx.write("assets/${asset_id}.asset.json", asset_o.finish().encode())
+        if slots_update_json is .Some(sjson) {
+            ctx.write(FILM_SLOTS_RECORD_PATH, sjson)
+        }
+        ctx.lean = true
+    }
+
+    // Optional scene entity + fire lamp placement (`author/bake.rs::save` + `light`)
+    let lamp_out = lamp_opt
+    if entity_opt is .Some(entity_id) {
+        let sc_val = match scene_txt {
+            .Some(st) => std.json.Value.parse(st) catch { _ => std.json.object().finish() }
+            .None => {
+                let so = std.json.object()
+                so.push("schema", std.json.Value.from_u64(1u64))
+                so.push("scene", .Str { value: scene_name.clone() })
+                so.push("entities", .List { items: std.buf.new<std.json.Value>() })
+                so.finish()
+            }
+        }
+        let target_at: [f32; 3] = match pos_opt {
+            .Some(p) => [p[0u64] + stand_pt[0u64], p[1u64] + stand_pt[1u64], p[2u64] + stand_pt[2u64]]
+            .None => stand_pt
+        }
+        let ents_out = std.buf.new<std.json.Value>()
+        let found_ent = false
+        let actual_from = target_at
+        let entity_parent: Option<str> = .None
+        if sc_val.get_view("entities") is .Some(.List { items: old_ents }) {
+            for i in 0u64..old_ents.len() {
+                let e = old_ents[i]
+                let eid: str = match e.get_view("id") { .Some(.Str { value }) => value.clone(), _ => "" }
+                if eid == entity_id {
+                    found_ent = true
+                    if e.get_view("parent") is .Some(.Str { value: pv }) { entity_parent = .Some(pv.clone()) }
+                    let comps: std.json.Value = match e.get_view("components") { .Some(cv) => cv.to_owned(), .None => std.json.object().finish() }
+                    let comps2 = json_set_key(comps, "Emitter", emitter_json.clone())
+                    if pos_opt is .Some(_) {
+                        let base_tr: std.json.Value = match comps2.get_view("Transform") {
+                            .Some(tv) if tv.is_object() => tv.to_owned()
+                            _ => std.json.object().finish()
+                        }
+                        comps2 = json_set_key(comps2, "Transform", json_set_key(base_tr, "translation", json_f32_arr3(target_at)))
+                        actual_from = target_at
+                    } else if comps2.get_view("Transform") is .Some(tv) {
+                        if tv.get_view("translation") is .Some(trv) { actual_from = json_f32_triple_or(trv, target_at) }
+                    }
+                    ents_out.push(json_set_key(e.clone(), "components", move comps2))
+                } else {
+                    ents_out.push(e.clone())
+                }
+            }
+        }
+        if !found_ent {
+            let tr_o = std.json.object(); tr_o.push("translation", json_f32_arr3(target_at))
+            let comps = std.json.object(); comps.push("Transform", tr_o.finish()); comps.push("Emitter", emitter_json.clone())
+            let ne = std.json.object(); ne.push("id", .Str { value: entity_id.clone() }); ne.push("name", .Str { value: entity_id.clone() }); ne.push("components", comps.finish())
+            ents_out.push(ne.finish())
+        }
+        let sc_updated = json_set_key(sc_val, "entities", .List { items: move ents_out })
+
+        if want_light {
+            if lamp_out is .Some(lval) {
+                let lamp_at: [f32; 3] = [
+                    actual_from[0u64] + film.lens.at[0u64] - stand_pt[0u64],
+                    actual_from[1u64] + film.lens.at[1u64] - stand_pt[1u64] + lamp_up,
+                    actual_from[2u64] + film.lens.at[2u64] - stand_pt[2u64],
+                ]
+                let rival = find_rival_lamp(sc_updated, entity_id, lamp_at, lamp_up - shine_high, film.lens.radius)
+                let own_id = "${entity_id}-light"
+                let has_own = false
+                if sc_updated.get_view("entities") is .Some(.List { items: cur_ents }) {
+                    for i in 0u64..cur_ents.len() {
+                        if cur_ents[i].get_view("id") is .Some(.Str { value }) { if value == own_id { has_own = true; break } }
+                    }
+                }
+                let added_own = false
+                if rival is .None || has_own {
+                    let has_keys = lval.get_view("keys") is .Some(_)
+                    let light_comp: std.json.Value = match lval.get_view("Light") { .Some(lv) => lv.to_owned(), .None => std.json.object().finish() }
+                    let l_comps = std.json.object()
+                    let ltr = std.json.object(); ltr.push("translation", json_f32_arr3(lamp_at))
+                    l_comps.push("Transform", ltr.finish())
+                    if has_keys {
+                        l_comps.push("Light", json_set_key(light_comp, "lumens", std.json.Value.from_u64(0u64)))
+                        let po = std.json.object()
+                        po.push("effect", .Str { value: entity_id.clone() })
+                        if lval.get_view("keys") is .Some(kv) { po.push("keys", kv.to_owned()) }
+                        let bo = std.json.object(); bo.push("module", .Str { value: LIGHT_BEHAVIOR_ID }); bo.push("params", po.finish())
+                        let binds = std.json.object(); binds.push("light", bo.finish())
+                        let drv = std.json.object(); drv.push("bindings", binds.finish())
+                        l_comps.push("Driver", drv.finish())
+                        if !dry_run {
+                            if existing_light_script is .None {
+                                ctx.write("scripts/${LIGHT_BEHAVIOR_ID}.venom", FILM_LIGHT_VENOM_SCRIPT)
+                            }
+                            if game_txt is .Some(_) {
+                                if with_film_light_behavior_in_game(game_val) is .Some(next_game) {
+                                    ctx.write("game.json", next_game)
+                                }
+                            }
+                        }
+                    } else {
+                        l_comps.push("Light", light_comp)
+                    }
+                    let le_o = std.json.object()
+                    le_o.push("id", .Str { value: own_id.clone() })
+                    le_o.push("name", .Str { value: own_id.clone() })
+                    if entity_parent is .Some(ep) { le_o.push("parent", .Str { value: ep.clone() }) }
+                    le_o.push("components", l_comps.finish())
+                    let le = le_o.finish()
+                    let ents2 = std.buf.new<std.json.Value>()
+                    let updated_own = false
+                    if sc_updated.get_view("entities") is .Some(.List { items: cur_ents }) {
+                        for i in 0u64..cur_ents.len() {
+                            let e = cur_ents[i]
+                            let eid: str = match e.get_view("id") { .Some(.Str { value }) => value.clone(), _ => "" }
+                            if eid == own_id {
+                                ents2.push(le.clone())
+                                updated_own = true
+                            } else if has_keys && eid == entity_id {
+                                // Behaviors can read the emitter of an actor only (`author/bake.rs:596-599`).
+                                let e_comps: std.json.Value = match e.get_view("components") {
+                                    .Some(cv) if cv.is_object() => cv.to_owned()
+                                    _ => std.json.object().finish()
+                                }
+                                if e_comps.get_view("Driver") is .None {
+                                    let e_comps2 = json_set_key(e_comps, "Driver", std.json.object().finish())
+                                    ents2.push(json_set_key(e.clone(), "components", move e_comps2))
+                                } else {
+                                    ents2.push(e.clone())
+                                }
+                            } else {
+                                ents2.push(e.clone())
+                            }
+                        }
+                    }
+                    if !updated_own { ents2.push(move le) }
+                    sc_updated = json_set_key(sc_updated, "entities", .List { items: move ents2 })
+                    added_own = true
+                }
+                let lv2 = lval.clone()
+                if added_own { lv2 = json_set_key(lv2, "entity", .Str { value: own_id.clone() }) }
+                if rival is .Some(other) {
+                    lv2 = json_set_key(lv2, "stands", .Str { value: other.clone() })
+                    if added_own {
+                        told.push("Two lamps stand where the fire is: `${own_id}` of the bake and `${other}`. Delete one of them. With light: false the bake leaves its own as it is.")
+                    } else {
+                        told.push("The lamp `${other}` stands where the fire is, so none was added. Delete it and bake again to get one that follows the fire, or keep it: `light` in the answer says how strong this fire is.")
+                    }
+                }
+                lamp_out = .Some(move lv2)
+            }
+        }
+        if !dry_run {
+            ctx.write("scenes/${scene_name}.scene.json", sc_updated.encode())
+        }
+    }
+
+    // Preview comparison strip (decoded BC7 vs drawn)
+    let strip_img = build_bake_strip(film, planes.view_of(), decoded_sheet, fire, doc)
+    let previews = Vec.new<str>()
+    let thumbs = Vec.new<str>()
+    keep_preview_image(mut ctx, strip_img, mut previews, mut thumbs)
+    let _ = ctx.plugin_configs.insert("film.${asset_id}.phase", BAKE_PHASE_PACKING.clone())
+    let _ = ctx.plugin_configs.insert("fluid.simKey", doc.sim_key())
+
+    let tall = 2.0f32 * film.lens.radius * film.lens.aspect
+    let pix_h = (chosen_edge / film.rows).to_f32()
+    let sharp_from = (tall / pix_h).to_f64() * 1080.0 / (2.0 * std.f64.tan(30.0 * pe_math.PI_F64 / 180.0))
+
+    let out = std.json.object()
+    out.push("id", .Str { value: id })
+    out.push("asset", .Str { value: asset_id })
+    if dry_run { out.push("dryRun", .Bool { value: true }) }
+    out.push("view", json_f32_arr2([az, el]))
+    out.push("place", json_f32_arr3(stand_pt))
+    out.push("size", json_f32_arr2([2.0f32 * film.lens.radius, tall]))
+    out.push("sheet", sheet_json)
+    let bl_o = std.json.object()
+    bl_o.push("faded", std.json.Value.from_f64(round_sig3(errors[0u64].to_f64())))
+    bl_o.push("moved", std.json.Value.from_f64(round_sig3(errors[1u64].to_f64())))
+    bl_o.push("motion", .Bool { value: motion_reach is .Some(_) })
+    out.push("blending", bl_o.finish())
+    out.push("bytes", std.json.Value.from_u64(pkt_bytes_len))
+    out.push("maxBytes", std.json.Value.from_u64(max_bytes.to_u64()))
+    out.push("graphicsBytes", std.json.Value.from_u64(chosen_gfx))
+    out.push("sharpFrom", std.json.Value.from_f64(round_sig3(sharp_from)))
+    out.push("emitter", emitter_json)
+    if lamp_out is .Some(lv) { out.push("light", lv) }
+    if !told.is_empty() { out.push("notices", json_str_list(told.view_of())) }
+    out.push("previews", json_str_list(previews.view_of()))
+    out.push("thumbnails", json_str_list(thumbs.view_of()))
+    out.finish().encode()
+}
+
+priv fn exec_fluid_export(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    ctx.require_grant(.Execute, OP_FLUID_EXPORT)?
+    let asset_id: str = match args.get_view("asset") {
+        .Some(.Str { value }) => value.clone()
+        _ => fail pe_plugin.refused("invalid_request", "Missing `asset` id.", "{}")
+    }
+    if !pe_plugin.valid_id(asset_id) { fail pe_plugin.PluginError.InvalidId { id: asset_id.clone() } }
+    let path: str = match args.get_view("path") {
+        .Some(.Str { value }) => value.clone()
+        _ => fail pe_plugin.refused("invalid_request", "Missing export `path`.", "{}")
+    }
+    if !path.starts_with("dist/") || !path.ends_with(".png") {
+        fail pe_plugin.refused("bad_path", "`path` names a picture beneath dist.", "{\"fix\":\"path: \\\"dist/${asset_id}.png\\\"\"}")
+    }
+    let .Some(asset_txt) = ctx.record("assets/${asset_id}.asset.json")? else {
+        fail pe_plugin.refused("unknown_film", "`${asset_id}` is not a film that fluid.bake made.", "{\"fix\":\"Bake one with fluid.bake\"}")
+    }
+    let av = std.json.Value.parse(asset_txt) catch {
+        _ => fail pe_plugin.refused("unknown_film", "`${asset_id}` is not a valid asset.", "{}")
+    }
+    let fmt: str = match av.get_view("format") { .Some(.Str { value }) => value.clone(), _ => "" }
+    let .Some(settings) = av.get_view("settings") else {
+        fail pe_plugin.refused("unknown_film", "`${asset_id}` is not a film that fluid.bake made.", "{\"fix\":\"Bake one with fluid.bake\"}")
+    }
+    let .Some(film_meta) = settings.get_view("film") else {
+        fail pe_plugin.refused("unknown_film", "`${asset_id}` is not a film that fluid.bake made.", "{\"fix\":\"Bake one with fluid.bake\"}")
+    }
+    if fmt != "surface" || !(film_meta is .Object { .. }) {
+        fail pe_plugin.refused("unknown_film", "`${asset_id}` is not a film that fluid.bake made.", "{\"fix\":\"Bake one with fluid.bake\"}")
+    }
+    let digest: str = match av.get_view("digest") { .Some(.Str { value }) => value.clone(), _ => "" }
+    let .Some(surf_bytes) = ctx.stored(digest, "surface")? else {
+        fail pe_plugin.refused("unknown_film", "Stored surface bytes for `${asset_id}` are missing.", "{}")
+    }
+    let (sheet, motion_rgba) = match decode_largest_surface(surf_bytes.view_of()) {
+        .Ok(pair) => pair
+        .Err(reason) => fail pe_plugin.refused("bad_surface", reason, "{}")
+    }
+    let about = film_meta.to_owned()
+    let played: std.json.Value = match about.get_view("emitter") {
+        .Some(em) => match em.get_view("simulation") {
+            .Some(sim) => match sim.get_view("sheet") { .Some(sh) => sh.to_owned(), .None => std.json.object().finish() }
+            .None => std.json.object().finish()
+        }
+        .None => std.json.object().finish()
+    }
+    let fire_strength = match played.get_view("fire") { .Some(v) => (v.as_f64() ?? 0.0).to_f32(), .None => 0.0f32 }
+    let fire_color = match played.get_view("fireColor") {
+        .Some(.Str { value }) => parse_hex_bytes(value) ?? Fire.none().color
+        _ => Fire.none().color
+    }
+    let fire = Fire { strength: fire_strength, color: fire_color }
+    let split = (played.get_view("fireMap") is .Some(.Bool { value: true })) && fire.strength > 0.0f32
+    let sun_right = played.get_view("sunRight") is .Some(.Bool { value: true })
+
+    let edge = sheet.edge
+    let n = edge.to_u64() * edge.to_u64()
+    let rgba = sheet.rgba
+    let flames = Vec.new<[f32; 3]>()
+    if split {
+        for i in 0u64..n { flames.push(fire.shown(sheet.heat[i], sheet.bright[i])) }
+        let green = fire.heats(flames.view_of())
+        for i in 0u64..n { rgba[4u64 * i + 1u64] = green[i] }
+    } else {
+        for i in 0u64..n { rgba[4u64 * i + 1u64] = sheet.heat[i] }
+    }
+
+    let ch_o = std.json.object()
+    ch_o.push("red", .Str { value: "sunlight from the ${if sun_right { "right" } else { "left" }} that reaches the smoke, as its square root" })
+    ch_o.push("green", .Str { value: "heat, 0 to 1, which the emitter shows by fire and fireColor" })
+    ch_o.push("blue", .Str { value: "light of the sky, as its square root" })
+    ch_o.push("alpha", .Str { value: "how much it hides, not multiplied into the others" })
+    about = json_set_key(about, "channels", ch_o.finish())
+
+    let stem = path[0u64..(path.len() - 4u64)].clone()
+    let files_arr = std.buf.new<std.json.Value>()
+    let make_exported_entry = |mut c: pe_plugin.AuthorCtx, fpath: str, fmt_k: str, move bytes: Vec<u8>| -> std.json.Value {
+        let blen = bytes.len()
+        let dig = c.keep(fmt_k, move bytes)
+        let fo = std.json.object()
+        fo.push("path", .Str { value: fpath.clone() })
+        fo.push("bytes", std.json.Value.from_u64(blen))
+        fo.push("digest", .Str { value: dig })
+        fo.finish()
+    }
+
+    // 1. Main sheet PNG
+    let main_png = encode_png_rgba(StudioImage.from_rgba(edge, edge, move rgba))
+    files_arr.push(make_exported_entry(mut ctx, path.clone(), "png", move main_png))
+
+    // 2. Placeholder slot for JSON (written after optional motion/fire metadata added)
+    let has_motion = played.get_view("motion") is .Some(_)
+    if has_motion {
+        let reach = match played.get_view("motion") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+        let mo = std.json.object()
+        mo.push("red", .Str { value: "motion to the right on the way to the next frame, 128 for none" })
+        mo.push("green", .Str { value: "motion down, 128 for none" })
+        mo.push("reach", std.json.Value.from_f64(reach))
+        mo.push("unit", .Str { value: "share of a frame that 127 steps stand for" })
+        about = json_set_key(about, "motion", mo.finish())
+    }
+    let fire_png_opt: Option<Vec<u8>> = if split {
+        let most: f32 = 1.0e-6f32
+        for i in 0u64..flames.len() {
+            most = pe_math.f32_max(most, pe_math.f32_max(pe_math.f32_max(flames[i][0u64], flames[i][1u64]), flames[i][2u64]))
+        }
+        let f_rgba = Vec.with_capacity<u8>(n * 4u64)
+        for i in 0u64..flames.len() {
+            let c = film_color([flames[i][0u64] / most, flames[i][1u64] / most, flames[i][2u64] / most])
+            f_rgba.push(c[0u64]); f_rgba.push(c[1u64]); f_rgba.push(c[2u64]); f_rgba.push(255u8)
+        }
+        let fio = std.json.object()
+        fio.push("red, green, blue", .Str { value: "light of the fire in its own color, as its square root" })
+        fio.push("full", std.json.Value.from_f64(round_sig3(most.to_f64())))
+        fio.push("unit", .Str { value: "brightness that 255 stands for, in the light of the engine" })
+        about = json_set_key(about, "fire", fio.finish())
+        .Some(encode_png_rgba(StudioImage.from_rgba(edge, edge, move f_rgba)))
+    } else {
+        .None
+    }
+
+    // Exact file ordering matching `tests/e2e/fluid_studio.py`: [name.png, name.json, name-motion.png?, name-fire.png?]
+    let meta_str = pe_codec.canonicalize_json(about.encode()) catch { _ => about.encode() }
+    let meta_bytes = Vec.with_capacity<u8>(meta_str.len())
+    let mb: [u8] = meta_str
+    for i in 0u64..mb.len() { meta_bytes.push(mb[i]) }
+    files_arr.push(make_exported_entry(mut ctx, "${stem}.json", "json", move meta_bytes))
+
+    if has_motion {
+        let m_png = encode_png_rgba(StudioImage.from_rgba(edge, edge, move motion_rgba))
+        files_arr.push(make_exported_entry(mut ctx, "${stem}-motion.png", "png", move m_png))
+    }
+    if fire_png_opt is .Some(f_png) {
+        files_arr.push(make_exported_entry(mut ctx, "${stem}-fire.png", "png", move f_png))
+    }
+
+    let out = std.json.object()
+    out.push("asset", .Str { value: asset_id })
+    out.push("revision", .Str { value: ctx.revision.clone() })
+    out.push("files", .List { items: move files_arr })
+    out.finish().encode()
+}
+
+pub fn fluid_topics() -> Vec<str> {
+    [topic.clone() for topic in GUIDE_TOPICS]
 }

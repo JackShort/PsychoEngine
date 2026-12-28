@@ -1,0 +1,35 @@
+namespace pe_importers
+
+test "model import measures authored mesh before budgets and retains animated nodes" {
+    let glb = build_plain_grid_glb()
+    let settings = r#"{"triangles":48,"coarseTriangles":16,"animations":[{"name":"lift","channels":[{"node":"grid","path":"translation","times":[0,0.5],"values":[[0,0,0],[0,1,0]]}]}]}"#
+    let out = import_model_asset("grid.glb", glb.view_of(), settings)?
+    let report = imp_json_parse(out.report_json)
+    let prep = input_field(report, "preparation")
+    assert mo_json_u64(prep, "sourceTriangles", 0u64) == 128u64
+    assert mo_json_u64(prep, "sourceVertices", 0u64) == 81u64
+    assert mo_json_u64(report, "triangles", 128u64) <= 48u64
+    assert out.model_file.model.rig.clip("lift") is .Some(_)
+    let .List { items } = input_field(prep, "authored") else {
+        assert false
+        return
+    }
+    assert items.len() == 1u64
+    assert mo_json_f32(items[0u64], "seconds", 0.0f32) == 0.5f32
+    assert mo_json_u64(items[0u64], "channels", 0u64) == 1u64
+}
+
+test "model import rejects invalid authored clip keys and curves" {
+    let glb = build_plain_grid_glb()
+    for bad in [
+        r#"{"animations":[]}"#,
+        r#"{"animations":[{"name":"lift","channels":[]}]}"#,
+        r#"{"animations":[{"name":"lift","unknown":true,"channels":[]}]}"#,
+        r#"{"animations":[{"name":"lift","channels":[{"node":"grid","path":"translation","curve":"other","times":[0,1],"values":[[0,0,0],[0,1,0]]}]}]}"#,
+        r#"{"animations":[{"name":"lift","channels":[{"node":"grid","path":"translation","times":[0,1],"values":[[0,0,0]]}]}]}"#,
+        r#"{"animations":[{"name":"lift","channels":[{"node":"grid","path":"translation","times":[0,1],"values":[[0,0],[0,1]]}]}]}"#,
+        r#"{"animations":[{"name":"lift","channels":[{"node":"grid","path":"translation","times":[1,0],"values":[[0,0,0],[0,1,0]]}]}]}"#,
+    ] {
+        assert (try import_model_asset("grid.glb", glb.view_of(), bad)).is_err()
+    }
+}

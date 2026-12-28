@@ -1,0 +1,47 @@
+/// Read a project's exchange model with the same importer as asset.import.
+/// The authoring host supplies this operation only when importers are selected.
+namespace pe_plugin
+
+@derive(Copy)
+pub struct ModelReader {
+    pub cook: fn(str, [u8], str) -> Result<Vec<u8>, PluginError>
+}
+
+pub fn model_exchange_format(format: str) -> bool { format == "glb" || format == "gltf" }
+
+pub fn decode_model_source(
+    reader: Option<ModelReader>, source: str, format: str, digest: str, settings: str, move raw: Vec<u8>,
+) -> Vec<u8> fails { PluginError } {
+    if pe_codec.digest(raw.view_of()) != digest {
+        fail refused("damaged_file", "model digest mismatch for ${source}", "{}")
+    }
+    if format == "model" { return move raw }
+    if !model_exchange_format(format) { fail refused("invalid_request", "select a model, GLB or glTF asset", "{}") }
+    let .Some(hook) = reader else {
+        fail refused("plugin_required", "Reading ${format} models requires the importers plugin.", "{}")
+    }
+    let cook = hook.cook
+    match cook(source, raw.view_of(), settings) {
+        .Ok(bytes) => bytes.clone()
+        .Err(.Refused { code, message, details }) => fail PluginError.Refused { code: code.clone(), message: message.clone(), details: details.clone() }
+        .Err(_) => fail refused("invalid_model", "cannot read model ${source}", "{}")
+    }
+}
+
+pub fn AuthorCtx.model_bytes(
+    mut ctx: AuthorCtx, digest: str, format: str, source: str, settings: str,
+) -> Option<Vec<u8>> fails { PluginError } {
+    let .Some(raw) = ctx.stored(digest, format)? else { return .None }
+    if !ctx.project_backed && format == "model" { return .Some(move raw) }
+    .Some(decode_model_source(ctx.model_reader, source, format, digest, settings, move raw)?)
+}
+
+pub fn AuthorCtx.model_bytes_of(
+    mut ctx: AuthorCtx, id: str, asset: std.json.Value,
+) -> Option<Vec<u8>> fails { PluginError } {
+    let .Some(.Str { value: digest }) = asset.get_view("digest") else { return .None }
+    let .Some(.Str { value: format }) = asset.get_view("format") else { return .None }
+    let source = match asset.get_view("source") { .Some(.Str { value }) => value.clone(), _ => "${id}.${format}" }
+    let settings = match asset.get_view("settings") { .Some(v) => std.json.encode(v.to_owned()), .None => "{}" }
+    ctx.model_bytes(digest, format, source, settings)?
+}

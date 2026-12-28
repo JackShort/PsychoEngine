@@ -1,0 +1,613 @@
+/// Verbatim embedded WGSL sources for all 5 native shaders in `plugins/vegetation/shaders/*.wgsl`
+/// and linked pass builders matching `origin/main:plugins/vegetation/src/render.rs::shaders` 1:1.
+/// Pure Blood (`caps: []`, zero stand-in shaders, verified byte-for-byte against disk in tests).
+namespace pe_vegetation
+
+pub const RAW_WGSL_COMMON: str = r#"// Shared native WGSL types and foliage kinematics for `pe-vegetation`.
+// Pure WGSL (zero preprocessor macro hacks).
+
+struct VegUniform {
+    wind_prev: vec4f,   // xyz = previous wind m/s, w = prev_seconds
+    wind_curr: vec4f,   // xyz = current wind m/s, w = curr_seconds
+    climate: vec4f,     // x = wetness, y = snow_cover, z = season_phase, w = translucency
+    tuning: vec4f,      // x = stiffness, y = flutter, z = frequency, w = max_distance_m
+    tip_albedo: vec4f,  // xyz = linear tip tint, w = wind_bend
+    counts: vec4u,      // x = source_count, y = bend_count, z = visible_cap, w = blade_vertices
+    lag: vec4f,         // phases to take off as the origin of a streamed world has moved: x = root, y = gust front, z = tip; w = day_of_year
+    flags: vec4u,       // x = self_shadow_enabled, y = tick, z = gpu_frame, w = reset
+}
+
+struct VegSourceInstance {
+    pos_height: vec4f,  // xyz = world base, w = height_m
+    normal_yaw: vec4f,  // xyz = ground normal, w = yaw radians
+    tint_width: vec4f,  // xyz = linear base tint, w = blade_width_m
+    params: vec4f,      // x = variation [0,1], y = stiffness [0,1], z = guild (1..4), w = scale [0,1]
+}
+
+struct VegVisibleInstance {
+    pos_height: vec4f,  // xyz = world base, w = effective height_m
+    normal_yaw: vec4f,  // xyz = ground normal, w = yaw radians
+    tint_width: vec4f,  // xyz = coated base tint, w = blade_width_m
+    bend_curr: vec4f,   // xy = current wind+trample XZ, zw = previous wind+trample XZ
+}
+
+struct VegBendSource {
+    segment: vec4f,     // from.x, from.z, to.x, to.z
+    params: vec4f,      // radius, effective_strength, heading.x, heading.z
+}
+
+struct VegBladePoint {
+    pos: vec3f,
+    normal: vec3f,
+    height_frac: f32,
+    blade_u: f32,
+}
+
+fn veg_sat(x: f32) -> f32 {
+    return clamp(x, 0.0, 1.0);
+}
+
+fn veg_coating(c: vec3f, wetness: f32, snow_cover: f32) -> vec3f {
+    let ice = vec3f(1.75, 1.84, 2.0);
+    let wet_dark = 1.0 - veg_sat(wetness) * 0.45;
+    return mix(c * wet_dark, ice, veg_sat(snow_cover));
+}
+
+fn veg_wind_offset(
+    root: vec3f,
+    wind_xyz: vec3f,
+    time_s: f32,
+    stiffness: f32,
+    flutter: f32,
+    freq: f32,
+    variation: f32,
+    wind_bend: f32,
+    lag: vec2f,
+) -> vec2f {
+    let w_xz = wind_xyz.xz;
+    let speed = length(w_xz);
+    let dir = select(vec2f(0.9325048, 0.3611576), w_xz / max(speed, 1e-5), speed > 1e-4);
+    let cross_dir = vec2f(-dir.y, dir.x);
+    let w_eff = min(speed, 14.0) / 14.0;
+    let compliance = (1.15 - 0.75 * veg_sat(stiffness)) * max(wind_bend, 0.0);
+    let phase = root.x * 0.27 + root.z * 0.19 + variation * 6.2831853;
+    let front = dot(root.xz, dir) * 0.09;
+    let tau_t = time_s * max(freq, 0.25);
+    // What the origin adds comes off last, which changes no bit in a world that never moved.
+    let gust = sin(tau_t * 1.45 - front + phase - (lag.x - lag.y))
+        + 0.42 * sin(tau_t * 2.73 - front * 1.6 + phase * 1.7 - (lag.x * 1.7 - lag.y * 1.6));
+    let sway = 0.35 + 0.65 * gust;
+    let lateral = 0.35 * sin(tau_t * 1.91 + phase * 2.3 - lag.x * 2.3);
+    let flut = flutter * 0.12 * vec2f(
+        sin(tau_t * 4.6 + phase * 3.1 - lag.x * 3.1),
+        cos(tau_t * 4.1 - phase * 2.4 + lag.x * 2.4),
+    );
+    return (dir * sway + cross_dir * lateral) * (w_eff * compliance * 0.55) + flut * w_eff;
+}
+
+fn veg_trample_bend(root_xz: vec2f, seg: vec4f, params: vec4f) -> vec2f {
+    let strength = params.y;
+    if strength <= 1e-5 {
+        return vec2f(0.0, 0.0);
+    }
+    let from_p = seg.xy;
+    let to_p = seg.zw;
+    let v = to_p - from_p;
+    let p = root_xz - from_p;
+    let l2 = dot(v, v);
+    let q = veg_sat(dot(p, v) / max(1e-6, l2));
+    let delta = p - v * q;
+    let dist = length(delta);
+    let hit = veg_sat(1.0 - dist / max(0.01, params.x)) * veg_sat(strength);
+    if hit <= 0.0 {
+        return vec2f(0.0, 0.0);
+    }
+    let raw = v + delta * 0.6;
+    let raw_len = length(raw);
+    let dir = select(params.zw, raw / max(raw_len, 1e-5), raw_len > 1e-5);
+    let dir_len = length(dir);
+    let safe_dir = select(vec2f(0.0, 1.0), dir / max(dir_len, 1e-5), dir_len > 1e-5);
+    return safe_dir * hit;
+}
+
+// Procedural 2-crossed curved blades (18 vertices = 6 triangles per tuft).
+// Each blade has 3 triangles forming a 2-segment tapered curved ribbon.
+fn veg_blade_vertex(
+    vid: u32,
+    inst: VegVisibleInstance,
+    bend_xz: vec2f,
+    time_s: f32,
+    flutter: f32,
+    freq: f32,
+    lag: f32,
+) -> VegBladePoint {
+    let blade_idx = vid / 9u;
+    let local_v = vid % 9u;
+
+    // 3 triangles per blade:
+    // tri 0: (left 0.0, right 0.0, left 0.52)
+    // tri 1: (right 0.0, right 0.52, left 0.52)
+    // tri 2: (left 0.52, right 0.52, tip 1.0)
+    var h = 0.0;
+    var side = 0.0;
+    if local_v == 0u {
+        h = 0.0;
+        side = -1.0;
+    } else if local_v == 1u {
+        h = 0.0;
+        side = 1.0;
+    } else if local_v == 2u {
+        h = 0.52;
+        side = -0.68;
+    } else if local_v == 3u {
+        h = 0.0;
+        side = 1.0;
+    } else if local_v == 4u {
+        h = 0.52;
+        side = 0.68;
+    } else if local_v == 5u {
+        h = 0.52;
+        side = -0.68;
+    } else if local_v == 6u {
+        h = 0.52;
+        side = -0.68;
+    } else if local_v == 7u {
+        h = 0.52;
+        side = 0.68;
+    } else {
+        h = 1.0;
+        side = 0.0;
+    }
+
+    let yaw = inst.normal_yaw.w + f32(blade_idx) * 1.5707964;
+    let cs = vec2f(cos(yaw), sin(yaw));
+    let up = normalize(inst.normal_yaw.xyz + vec3f(0.0, 1e-4, 0.0));
+    let right_raw = vec3f(cs.x, 0.0, cs.y);
+    let right = normalize(right_raw - up * dot(right_raw, up));
+    let front = normalize(cross(up, right));
+
+    let height_m = inst.pos_height.w;
+    let half_w = inst.tint_width.w * 0.5;
+    let h2 = h * h;
+
+    // Natural droop along blade front plus dynamic wind & trample XZ bend.
+    let natural_arch = front * (0.14 * height_m * h2);
+    let dynamic_xz = vec3f(bend_xz.x, 0.0, bend_xz.y) * (height_m * h2);
+    let bend_len = length(bend_xz);
+    let droop_y = -0.22 * height_m * h2 * min(bend_len, 1.5);
+
+    // Subtle tip flutter.
+    let tip_phase = inst.pos_height.x * 2.1 + inst.pos_height.z * 1.7 + f32(blade_idx) * 1.9;
+    let tip_flut = front * (sin(time_s * freq * 5.2 + tip_phase - lag) * flutter * 0.03 * height_m * h2);
+
+    let offset = up * (height_m * h + droop_y)
+        + right * (side * half_w)
+        + natural_arch
+        + dynamic_xz
+        + tip_flut;
+    let world_pos = inst.pos_height.xyz + offset;
+
+    let tilt_normal = normalize(
+        up * 0.72 + front * (0.38 + 0.25 * h) + right * (side * 0.22)
+    );
+    return VegBladePoint(world_pos, tilt_normal, h, side * 0.5 + 0.5);
+}
+"#
+
+pub const RAW_WGSL_CLEAR_INDIRECT: str = r#"// Reset GPU DrawIndirectArgs buffer on-GPU prior to cull/compact dispatch.
+
+struct VegDrawIndirectReset {
+    vertex_count: u32,
+    instance_count: u32,
+    first_vertex: u32,
+    first_instance: u32,
+}
+
+@group(0) @binding(0) var<uniform> veg: VegUniform;
+@group(0) @binding(1) var<storage, read_write> indirect: VegDrawIndirectReset;
+
+@compute @workgroup_size(1)
+fn cs_main() {
+    indirect.vertex_count = veg.counts.w;
+    indirect.instance_count = 0u;
+    indirect.first_vertex = 0u;
+    indirect.first_instance = 0u;
+}
+"#
+
+pub const RAW_WGSL_CULL_COMPACT: str = r#"// GPU frustum + distance culling, wind sway, swept-disk trampling, core FoliageBend
+// depression, and atomic instance compaction for `pe-vegetation`.
+// Linked with core `@group(0)` (`f: Frame`) via `render::link_shader(..., false)`.
+
+struct VegDrawIndirectAtomic {
+    vertex_count: u32,
+    instance_count: atomic<u32>,
+    first_vertex: u32,
+    first_instance: u32,
+}
+
+@group(1) @binding(0) var<uniform> veg: VegUniform;
+@group(1) @binding(1) var<storage, read> sources: array<VegSourceInstance>;
+@group(1) @binding(2) var<storage, read> bends: array<VegBendSource>;
+@group(1) @binding(3) var<storage, read_write> visible: array<VegVisibleInstance>;
+@group(1) @binding(4) var<storage, read_write> indirect: VegDrawIndirectAtomic;
+
+fn veg_quat_inv_rotate(q: vec4f, v: vec3f) -> vec3f {
+    let qi = vec4f(-q.xyz, q.w);
+    let t = 2.0 * cross(qi.xyz, v);
+    return v + qi.w * t + cross(qi.xyz, t);
+}
+
+// Evaluate core `f.bends` (`FoliageBend` volumes in `global.wgsl`) for compatibility
+// with engine BendVolume actors alongside plugin swept-disk trampling.
+fn veg_core_bends(root: vec3f, start_idx: u32, count: u32) -> vec2f {
+    var acc = vec2f(0.0, 0.0);
+    let safe_count = min(count, 64u);
+    for (var i = 0u; i < safe_count; i++) {
+        let row = f.bends[start_idx + i];
+        let press = row.base.w;
+        if press <= 1e-4 {
+            continue;
+        }
+        let rel = root - row.base.xyz;
+        if dot(rel, rel) > row.reach.x {
+            continue;
+        }
+        let local = veg_quat_inv_rotate(row.turn, rel);
+        let edge = max(row.size.w, 0.05);
+        let q = abs(local.xz) - row.size.xz;
+        let out_dist = length(max(q, vec2f(0.0)));
+        let weight = veg_sat(1.0 - out_dist / edge) * veg_sat(press);
+        if weight > 0.0 {
+            let push_dir = select(vec2f(0.0, 1.0), normalize(rel.xz), length(rel.xz) > 1e-4);
+            acc += push_dir * (weight * 0.85);
+        }
+    }
+    return acc;
+}
+
+@compute @workgroup_size(64)
+fn cs_main(
+    @builtin(global_invocation_id) gid: vec3u,
+    @builtin(num_workgroups) nwg: vec3u,
+) {
+    let total_sources = min(veg.counts.x, arrayLength(&sources));
+    let max_visible = min(veg.counts.z, arrayLength(&visible));
+    let bend_count = min(veg.counts.y, arrayLength(&bends));
+    let stride = max(nwg.x * 64u, 1u);
+
+    for (var idx = gid.x; idx < total_sources; idx += stride) {
+        let src = sources[idx];
+        let base_scale = src.params.w;
+        if base_scale <= 0.01 || src.pos_height.w <= 0.01 {
+            continue;
+        }
+
+        let root = src.pos_height.xyz;
+        let to_cam = root - f.eye.xyz;
+        let dist = length(to_cam);
+        let max_dist = max(veg.tuning.w, 2.0);
+        if dist > max_dist {
+            continue;
+        }
+
+        // Distance fade over outer 18% of cull range for smooth LOD disappearance.
+        let lod_fade = 1.0 - smoothstep(max_dist * 0.82, max_dist, dist);
+        let eff_height = src.pos_height.w * base_scale * lod_fade;
+        if eff_height <= 0.01 {
+            continue;
+        }
+
+        // Frustum culling with conservative bounding-sphere margin for wind & height.
+        let center = root + vec3f(0.0, eff_height * 0.5, 0.0);
+        let clip = f.clip * vec4f(center, 1.0);
+        let margin = max(eff_height, 1.25) * 1.4;
+        if clip.w <= -margin {
+            continue;
+        }
+        let lim = abs(clip.w) + margin;
+        if abs(clip.x) > lim || abs(clip.y) > lim {
+            continue;
+        }
+
+        let variation = src.params.x;
+        let stiffness = src.params.y;
+
+        // Current and previous wind displacements (matching for accurate motion vectors).
+        var bend_now = veg_wind_offset(
+            root,
+            veg.wind_curr.xyz,
+            veg.wind_curr.w,
+            stiffness,
+            veg.tuning.y,
+            veg.tuning.z,
+            variation,
+            veg.tip_albedo.w,
+            veg.lag.xy,
+        );
+        var bend_prev = veg_wind_offset(
+            root,
+            veg.wind_prev.xyz,
+            veg.wind_prev.w,
+            stiffness,
+            veg.tuning.y,
+            veg.tuning.z,
+            variation,
+            veg.tip_albedo.w,
+            veg.lag.xy,
+        );
+
+        // Swept-disk trampling contacts (dynamic storage buffer count).
+        var best_trample = vec2f(0.0, 0.0);
+        var best_len = 0.0;
+        for (var bi = 0u; bi < bend_count; bi++) {
+            let b = bends[bi];
+            let delta = veg_trample_bend(root.xz, b.segment, b.params);
+            let d_len = length(delta);
+            if d_len > best_len {
+                best_len = d_len;
+                best_trample = delta;
+            }
+        }
+        bend_now += best_trample;
+        bend_prev += best_trample;
+
+        // Core BendVolume integration for both current and previous frames.
+        bend_now += veg_core_bends(root, 0u, f.bend.x);
+        bend_prev += veg_core_bends(root, 64u, f.bend.y);
+
+        // Clamp total horizontal deflection to preserve stem length realism.
+        let now_len = length(bend_now);
+        if now_len > 1.35 {
+            bend_now = bend_now * (1.35 / now_len);
+        }
+        let prev_len = length(bend_prev);
+        if prev_len > 1.35 {
+            bend_prev = bend_prev * (1.35 / prev_len);
+        }
+
+        let slot = atomicAdd(&indirect.instance_count, 1u);
+        if slot >= max_visible {
+            continue;
+        }
+
+        let coated = veg_coating(src.tint_width.rgb, veg.climate.x, veg.climate.y);
+        visible[slot] = VegVisibleInstance(
+            vec4f(root, eff_height),
+            src.normal_yaw,
+            vec4f(coated, src.tint_width.w),
+            vec4f(bend_now, bend_prev),
+        );
+    }
+}
+"#
+
+pub const RAW_WGSL_SHADOW_CAST: str = r#"// Sun-aligned depth caster pass (`RenderStage::PreShadow`) rendering compacted
+// vegetation tufts into the plugin's canopy/groundcover self-shadow depth texture.
+// Linked with core `@group(0)` (`f: Frame`) via `render::link_shader(..., false)`.
+
+@group(1) @binding(0) var<uniform> veg: VegUniform;
+@group(1) @binding(1) var<storage, read> visible: array<VegVisibleInstance>;
+
+@vertex
+fn vs_main(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+) -> @builtin(position) vec4f {
+    let inst = visible[iid];
+    let pt = veg_blade_vertex(
+        vid,
+        inst,
+        inst.bend_curr.xy,
+        veg.wind_curr.w,
+        veg.tuning.y,
+        veg.tuning.z,
+        veg.lag.z,
+    );
+    return f.sun_near * vec4f(pt.pos, 1.0);
+}
+"#
+
+pub const RAW_WGSL_FOLIAGE_DRAW: str = r#"// Opaque instanced foliage draw pass (`RenderStage::Opaque`) for `pe-vegetation`.
+// Linked with core `@group(0)` (`f: Frame`, `umbra`, `cloud_shadow`, `lamp_list`,
+// `local_light`, `sky_light`, `indirect`, `aerial_transmittance`, `uv_for`, `camera_ray`)
+// via `render::link_shader(..., true)`.
+
+@group(1) @binding(0) var<uniform> veg: VegUniform;
+@group(1) @binding(1) var<storage, read> visible: array<VegVisibleInstance>;
+@group(1) @binding(2) var self_shadow_map: texture_depth_2d;
+@group(1) @binding(3) var self_shadow_cmp: sampler_comparison;
+
+struct VegVertOut {
+    @builtin(position) pos: vec4f,
+    @location(0) world_pos: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) color: vec3f,
+    @location(3) uv_frac: vec2f,
+    @location(4) curr_clip: vec4f,
+    @location(5) prev_clip: vec4f,
+}
+
+struct VegFragOut {
+    @location(0) color: vec4f,
+    @location(1) motion: vec4f,
+}
+
+@vertex
+fn vs_main(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+) -> VegVertOut {
+    let inst = visible[iid];
+    let curr = veg_blade_vertex(
+        vid,
+        inst,
+        inst.bend_curr.xy,
+        veg.wind_curr.w,
+        veg.tuning.y,
+        veg.tuning.z,
+        veg.lag.z,
+    );
+    let prev = veg_blade_vertex(
+        vid,
+        inst,
+        inst.bend_curr.zw,
+        veg.wind_prev.w,
+        veg.tuning.y,
+        veg.tuning.z,
+        veg.lag.z,
+    );
+
+    let curr_clip = f.clip * vec4f(curr.pos, 1.0);
+    let prev_clip = f.previous * vec4f(prev.pos, 1.0);
+
+    var out: VegVertOut;
+    out.pos = curr_clip;
+    out.world_pos = curr.pos;
+    out.normal = curr.normal;
+    out.color = inst.tint_width.rgb;
+    out.uv_frac = vec2f(curr.blade_u, curr.height_frac);
+    out.curr_clip = curr_clip;
+    out.prev_clip = prev_clip;
+    return out;
+}
+
+fn veg_self_shadow(world_pos: vec3f) -> f32 {
+    if veg.flags.x == 0u {
+        return 1.0;
+    }
+    let sc = f.sun_near * vec4f(world_pos, 1.0);
+    if sc.w <= 1e-5 {
+        return 1.0;
+    }
+    let suv = uv_for(sc);
+    let depth = sc.z / sc.w;
+    let inside = suv.x > 0.01 && suv.x < 0.99 && suv.y > 0.01 && suv.y < 0.99
+        && depth > 0.001 && depth < 0.999;
+    let vis = textureSampleCompareLevel(
+        self_shadow_map,
+        self_shadow_cmp,
+        clamp(suv, vec2f(0.01), vec2f(0.99)),
+        depth + 0.0015,
+    );
+    return select(1.0, mix(0.45, 1.0, vis), inside);
+}
+
+@fragment
+fn fs_main(
+    in: VegVertOut,
+    @builtin(front_facing) front_facing: bool,
+) -> VegFragOut {
+    let inv_screen = 1.0 / max(f.screen.xy, vec2f(1.0));
+    let screen_uv = in.pos.xy * inv_screen;
+    let view_ray = normalize(camera_ray(screen_uv));
+    let to_eye = f.eye.xyz - in.world_pos;
+    let dist = length(to_eye);
+    let v = to_eye / max(dist, 1e-5);
+
+    let n_base = normalize(in.normal);
+    let n = select(-n_base, n_base, front_facing);
+
+    // Base-to-tip linear albedo gradient with subtle midrib crease and root ambient occlusion.
+    let tip_frac = veg_sat(in.uv_frac.y);
+    let tip_coated = veg_coating(veg.tip_albedo.rgb, veg.climate.x, veg.climate.y);
+    let rib = 1.0 - 0.14 * abs(in.uv_frac.x * 2.0 - 1.0);
+    let root_ao = mix(0.48, 1.0, sqrt(tip_frac));
+    let albedo = mix(in.color, tip_coated * in.color * 1.45, tip_frac * 0.72) * rib;
+
+    // Core directional sunlight + 5-cascade shadow + volumetric cloud shadow + self-shadow.
+    let l = normalize(f.sun.xyz);
+    let ndl = max(dot(n, l), 0.0);
+    let wrap_ndl = veg_sat((dot(n, l) + 0.35) / 1.35);
+    let sun_vis = umbra(in.world_pos, n, true, in.pos.xy)
+        * cloud_shadow(in.world_pos)
+        * veg_self_shadow(in.world_pos);
+    let sun_rgb = sunlight() * sun_vis;
+
+    // Backlit foliage subsurface translucency.
+    let back_scatter = pow(veg_sat(dot(v, -l)), 3.0) * veg.climate.w * (0.35 + 0.65 * tip_frac);
+    let direct_diffuse = albedo * (wrap_ndl * 0.85 + back_scatter * 0.75) * sun_rgb;
+
+    // Subtle specular sheen (stronger when rain-wet).
+    let h_vec = normalize(l + v);
+    let spec_pow = mix(22.0, 64.0, veg_sat(veg.climate.x));
+    let spec_gain = mix(0.04, 0.22, veg_sat(veg.climate.x)) * ndl;
+    let spec = vec3f(pow(max(dot(n, h_vec), 0.0), spec_pow) * spec_gain) * sun_rgb;
+
+    // Sky hemisphere + core DDGI indirect diffuse.
+    let sky_diff = (sky_light(n) * 0.26 + indirect(in.world_pos, n) * 0.32) * albedo * root_ao;
+    var lit = direct_diffuse + spec + sky_diff;
+
+    // Core clustered local lights (real WGSL for-loop).
+    if f.counts.z > 0u {
+        let list = lamp_list(in.world_pos);
+        for (var i = 0u; i < list.count; i++) {
+            let inc = local_light(lamp_at(list, i), in.world_pos, n, n);
+            let local_wrap = max(inc.cosine, 0.18 * veg.climate.w);
+            lit += albedo * inc.radiance * local_wrap;
+        }
+    }
+
+    // Core aerial perspective transmittance toward sky horizon.
+    let trans = aerial_transmittance(f.eye.xyz, in.world_pos, dist);
+    let final_rgb = mix(horizon(view_ray), lit, trans);
+
+    let curr_uv = uv_for(in.curr_clip);
+    let prev_uv = uv_for(in.prev_clip);
+    let motion = prev_uv - curr_uv;
+
+    var out: VegFragOut;
+    out.color = vec4f(max(final_rgb, vec3f(0.0)), 1.0);
+    out.motion = vec4f(motion, 0.0, 0.0);
+    return out;
+}
+"#
+
+/// All 5 raw `.wgsl` files on disk in `plugins/vegetation/shaders/`.
+pub const ALL_RAW_SHADER_FILES: [(str, str); 5] = [
+    ("common.wgsl", RAW_WGSL_COMMON),
+    ("clear_indirect.wgsl", RAW_WGSL_CLEAR_INDIRECT),
+    ("cull_compact.wgsl", RAW_WGSL_CULL_COMPACT),
+    ("shadow_cast.wgsl", RAW_WGSL_SHADOW_CAST),
+    ("foliage_draw.wgsl", RAW_WGSL_FOLIAGE_DRAW),
+]
+
+pub fn veg_with_common(src: str) -> str {
+    "${RAW_WGSL_COMMON}\n${src}"
+}
+
+priv fn veg_link_wgsl(src: str, lighting: bool) -> str {
+    let body = veg_with_common(src)
+    pe_render.linked_text(body, pe_render.TextOptions {
+        lighting
+        half_floats: false
+        any_uniformity: false
+    }) catch { _ => body }
+}
+
+pub fn wgsl_clear_indirect() -> str {
+    veg_with_common(RAW_WGSL_CLEAR_INDIRECT)
+}
+
+pub fn wgsl_cull_compact() -> str {
+    veg_link_wgsl(RAW_WGSL_CULL_COMPACT, false)
+}
+
+pub fn wgsl_shadow_cast() -> str {
+    veg_link_wgsl(RAW_WGSL_SHADOW_CAST, false)
+}
+
+pub fn wgsl_foliage_draw() -> str {
+    veg_link_wgsl(RAW_WGSL_FOLIAGE_DRAW, true)
+}
+
+/// All 5 native WGSL shaders in their exact compiled/linked form (`render.rs::shaders::all_linked_shaders`).
+pub fn all_linked_shaders() -> [(str, str); 5] {
+    [
+        ("common.wgsl", RAW_WGSL_COMMON),
+        ("clear_indirect.wgsl", wgsl_clear_indirect()),
+        ("cull_compact.wgsl", wgsl_cull_compact()),
+        ("shadow_cast.wgsl", wgsl_shadow_cast()),
+        ("foliage_draw.wgsl", wgsl_foliage_draw()),
+    ]
+}

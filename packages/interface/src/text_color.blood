@@ -1,0 +1,641 @@
+/// Pure-Blood OpenType Color Emoji & Color Font engine:
+/// - `CPAL` v0/v1 palette table decoder (BGRA -> sRGB `[f32; 4]`)
+/// - `COLR` v0 (`BaseGlyphRecord`/`LayerRecord`) & `COLR` v1 (`PaintColrLayers`, `PaintSolid`,
+///   `PaintLinearGradient`, `PaintRadialGradient`, `PaintSweepGradient`, `PaintGlyph`,
+///   `PaintColrGlyph`, `PaintTransform`/`Translate`/`Scale`/`Rotate`/`Skew`, `PaintComposite`)
+/// - `CBDT`/`CBLC` bitmap emoji strikes (formats 17, 18, 19 PNG -> area-resampled RGBA8)
+/// - Apple `sbix` PNG bitmap emoji strikes -> area-resampled RGBA8
+/// Pure Venom (`caps: []`), zero unsafe, zero FFI, native + `wasm32` clean.
+namespace interface
+
+priv const COLR_MAX_DEPTH: u32 = 32u32
+priv const COLR_MAX_LAYERS: u64 = 256u64
+
+/// One vector color layer extracted from `COLR` v0 or `COLR` v1.
+@derive(Copy, Eq, Show)
+pub struct ColrLayer {
+    pub glyph_id: u16
+    pub color: [f32; 4]
+    pub use_foreground: bool
+    pub xform: GlyfXform
+}
+
+/// Decoded RGBA8 color glyph bitmap with metrics (Y goes up, matching `GlyphMetrics`).
+pub struct ColorGlyphBitmap {
+    pub metrics: GlyphMetrics
+    pub rgba: Vec<u8>
+}
+
+priv fn read_f2dot14(bytes: [u8], off: u64) -> f32 {
+    read_i16_be(bytes, off).to_f32() / 16384.0f32
+}
+
+priv fn read_fixed16(bytes: [u8], off: u64) -> f32 {
+    read_u32_be(bytes, off).to_i32().to_f32() / 65536.0f32
+}
+
+priv fn read_u24_offset(bytes: [u8], off: u64) -> u64 {
+    ((bytes[off].to_u64() << 16u64) | (bytes[off + 1u64].to_u64() << 8u64) | bytes[off + 2u64].to_u64())
+}
+
+// ---------------------------------------------------------------------------
+// `CPAL` Color Palette Table
+// ---------------------------------------------------------------------------
+
+/// Looks up `entry_idx` inside palette `palette_idx` of `CPAL`.
+/// Returns `([r, g, b, a], false)` or `([1, 1, 1, 1], true)` when `entry_idx == 0xFFFF` (foreground).
+pub fn SfntInfo.cpal_color(info: SfntInfo, bytes: [u8], palette_idx: u16, entry_idx: u16) -> Option<([f32; 4], bool)> {
+    if entry_idx == 0xffffu16 {
+        return .Some(([1.0f32, 1.0f32, 1.0f32, 1.0f32], true))
+    }
+    if info.cpal.len < 12u64 { return .None }
+    let base = info.cpal.offset
+    let end = base + info.cpal.len
+    let num_entries = read_u16_be(bytes, base + 2u64).to_u64()
+    let num_palettes = read_u16_be(bytes, base + 4u64).to_u64()
+    let num_records = read_u16_be(bytes, base + 6u64).to_u64()
+    let records_off = base + read_u32_be(bytes, base + 8u64).to_u64()
+    if num_palettes == 0u64 || entry_idx.to_u64() >= num_entries { return .None }
+    let p_idx = if palette_idx.to_u64() < num_palettes { palette_idx.to_u64() } else { 0u64 }
+    let idx_pos = base + 12u64 + p_idx * 2u64
+    if idx_pos + 2u64 > end { return .None }
+    let first_idx = read_u16_be(bytes, idx_pos).to_u64()
+    let rec_i = first_idx + entry_idx.to_u64()
+    if rec_i >= num_records { return .None }
+    let cpos = records_off + rec_i * 4u64
+    if cpos + 4u64 > end { return .None }
+    // CPAL ColorRecord byte order is BGRA
+    let b = bytes[cpos].to_f32() / 255.0f32
+    let g = bytes[cpos + 1u64].to_f32() / 255.0f32
+    let r = bytes[cpos + 2u64].to_f32() / 255.0f32
+    let a = bytes[cpos + 3u64].to_f32() / 255.0f32
+    .Some(([r, g, b, a], false))
+}
+
+// ---------------------------------------------------------------------------
+// `COLR` v0 & v1 Layer Extraction
+// ---------------------------------------------------------------------------
+
+priv fn colr_v0_layers(info: SfntInfo, bytes: [u8], gid: u16, palette_idx: u16, mut out: Vec<ColrLayer>) {
+    if info.colr.len < 14u64 { return }
+    let base = info.colr.offset
+    let end = base + info.colr.len
+    let num_base = read_u16_be(bytes, base + 2u64).to_u64()
+    let base_off = base + read_u32_be(bytes, base + 4u64).to_u64()
+    let layer_off = base + read_u32_be(bytes, base + 8u64).to_u64()
+    let num_layers_total = read_u16_be(bytes, base + 12u64).to_u64()
+    if num_base == 0u64 || base_off + num_base * 6u64 > end || layer_off + num_layers_total * 4u64 > end {
+        return
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = num_base
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let g = read_u16_be(bytes, base_off + mid * 6u64)
+        if g < gid { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo >= num_base { return }
+    let rec = base_off + lo * 6u64
+    if read_u16_be(bytes, rec) != gid { return }
+    let first = read_u16_be(bytes, rec + 2u64).to_u64()
+    let count = read_u16_be(bytes, rec + 4u64).to_u64()
+    if first + count > num_layers_total { return }
+    for i in 0u64..count {
+        if out.len() >= COLR_MAX_LAYERS { break }
+        let lpos = layer_off + (first + i) * 4u64
+        let lgid = read_u16_be(bytes, lpos)
+        let pidx = read_u16_be(bytes, lpos + 2u64)
+        if info.cpal_color(bytes, palette_idx, pidx) is .Some((col, use_fg)) {
+            out.push(ColrLayer {
+                glyph_id: lgid
+                color: col
+                use_foreground: use_fg
+                xform: GlyfXform.identity()
+            })
+        }
+    }
+}
+
+priv fn colr_v1_color_line_solid(info: SfntInfo, bytes: [u8], line_pos: u64, end: u64, palette_idx: u16) -> Option<([f32; 4], bool)> {
+    if line_pos + 3u64 > end { return .None }
+    let num_stops = read_u16_be(bytes, line_pos + 1u64).to_u64()
+    if num_stops == 0u64 || line_pos + 3u64 + num_stops * 6u64 > end { return .None }
+    // Pick midpoint/representative stop color
+    let mid_stop = num_stops / 2u64
+    let spos = line_pos + 3u64 + mid_stop * 6u64
+    let pidx = read_u16_be(bytes, spos + 2u64)
+    let alpha = f32_clamp(read_f2dot14(bytes, spos + 4u64), 0.0f32, 1.0f32)
+    match info.cpal_color(bytes, palette_idx, pidx) {
+        .Some((c, fg)) => .Some(([c[0u64], c[1u64], c[2u64], c[3u64] * alpha], fg))
+        .None => .None
+    }
+}
+
+priv fn colr_v1_extract_paint_color(info: SfntInfo, bytes: [u8], paint_pos: u64, end: u64, palette_idx: u16, depth: u32) -> Option<([f32; 4], bool)> {
+    if depth > COLR_MAX_DEPTH || paint_pos >= end { return .None }
+    let fmt = bytes[paint_pos]
+    if fmt == 2u8 || fmt == 3u8 { // PaintSolid / PaintVarSolid
+        if paint_pos + 5u64 > end { return .None }
+        let pidx = read_u16_be(bytes, paint_pos + 1u64)
+        let alpha = f32_clamp(read_f2dot14(bytes, paint_pos + 3u64), 0.0f32, 1.0f32)
+        return match info.cpal_color(bytes, palette_idx, pidx) {
+            .Some((c, fg)) => .Some(([c[0u64], c[1u64], c[2u64], c[3u64] * alpha], fg))
+            .None => .None
+        }
+    }
+    if fmt >= 4u8 && fmt <= 9u8 { // Linear / Radial / Sweep gradients
+        if paint_pos + 4u64 > end { return .None }
+        let cl_off = read_u24_offset(bytes, paint_pos + 1u64)
+        return colr_v1_color_line_solid(info, bytes, paint_pos + cl_off, end, palette_idx)
+    }
+    if fmt >= 12u8 && fmt <= 31u8 { // Transform wrappers -> inspect inner paint
+        if paint_pos + 4u64 > end { return .None }
+        let inner = paint_pos + read_u24_offset(bytes, paint_pos + 1u64)
+        return colr_v1_extract_paint_color(info, bytes, inner, end, palette_idx, depth + 1u32)
+    }
+    .None
+}
+
+priv fn colr_v1_walk_paint(
+    info: SfntInfo,
+    bytes: [u8],
+    colr_base: u64,
+    layer_list_off: u64,
+    end: u64,
+    paint_pos: u64,
+    xform: GlyfXform,
+    palette_idx: u16,
+    depth: u32,
+    mut out: Vec<ColrLayer>,
+) {
+    if depth > COLR_MAX_DEPTH || out.len() >= COLR_MAX_LAYERS || paint_pos >= end { return }
+    let fmt = bytes[paint_pos]
+    if fmt == 1u8 {
+        // PaintColrLayers: uint8 fmt, uint8 numLayers, uint32 firstLayerIndex
+        if paint_pos + 6u64 > end || layer_list_off == 0u64 { return }
+        let n_layers = bytes[paint_pos + 1u64].to_u64()
+        let first = read_u32_be(bytes, paint_pos + 2u64).to_u64()
+        let ll_pos = colr_base + layer_list_off
+        if ll_pos + 4u64 > end { return }
+        let total = read_u32_be(bytes, ll_pos).to_u64()
+        if first + n_layers > total || ll_pos + 4u64 + (first + n_layers) * 4u64 > end { return }
+        for i in 0u64..n_layers {
+            let rel = read_u32_be(bytes, ll_pos + 4u64 + (first + i) * 4u64).to_u64()
+            colr_v1_walk_paint(info, bytes, colr_base, layer_list_off, end, ll_pos + rel, xform, palette_idx, depth + 1u32, mut out)
+        }
+    } else if fmt == 10u8 {
+        // PaintGlyph: uint8 fmt, Offset24 paint, uint16 glyphID
+        if paint_pos + 6u64 > end { return }
+        let sub_pos = paint_pos + read_u24_offset(bytes, paint_pos + 1u64)
+        let gid = read_u16_be(bytes, paint_pos + 4u64)
+        if colr_v1_extract_paint_color(info, bytes, sub_pos, end, palette_idx, depth + 1u32) is .Some((col, use_fg)) {
+            out.push(ColrLayer { glyph_id: gid, color: col, use_foreground: use_fg, xform })
+        }
+    } else if fmt == 11u8 {
+        // PaintColrGlyph: uint8 fmt, uint16 glyphID
+        if paint_pos + 3u64 > end { return }
+        let ref_gid = read_u16_be(bytes, paint_pos + 1u64)
+        let sub = info.colr_layers(bytes, ref_gid, palette_idx)
+        for i in 0u64..sub.len() {
+            if out.len() >= COLR_MAX_LAYERS { break }
+            let l = sub[i]
+            out.push(ColrLayer {
+                glyph_id: l.glyph_id
+                color: l.color
+                use_foreground: l.use_foreground
+                xform: GlyfXform.combine(xform, l.xform)
+            })
+        }
+    } else if fmt == 12u8 || fmt == 13u8 {
+        // PaintTransform: uint8 fmt, Offset24 paint, Offset24 transform (Affine2x3)
+        if paint_pos + 7u64 > end { return }
+        let sub_pos = paint_pos + read_u24_offset(bytes, paint_pos + 1u64)
+        let xf_pos = paint_pos + read_u24_offset(bytes, paint_pos + 4u64)
+        if xf_pos + 24u64 <= end {
+            let a = read_fixed16(bytes, xf_pos)
+            let b = read_fixed16(bytes, xf_pos + 4u64)
+            let c = read_fixed16(bytes, xf_pos + 8u64)
+            let d = read_fixed16(bytes, xf_pos + 12u64)
+            let dx = read_fixed16(bytes, xf_pos + 16u64)
+            let dy = read_fixed16(bytes, xf_pos + 20u64)
+            let next_xf = GlyfXform.combine(xform, GlyfXform { a, b, c, d, e: dx, f: dy })
+            colr_v1_walk_paint(info, bytes, colr_base, layer_list_off, end, sub_pos, next_xf, palette_idx, depth + 1u32, mut out)
+        }
+    } else if fmt == 14u8 || fmt == 15u8 {
+        // PaintTranslate: uint8 fmt, Offset24 paint, FWORD dx, FWORD dy
+        if paint_pos + 8u64 > end { return }
+        let sub_pos = paint_pos + read_u24_offset(bytes, paint_pos + 1u64)
+        let dx = read_i16_be(bytes, paint_pos + 4u64).to_f32()
+        let dy = read_i16_be(bytes, paint_pos + 6u64).to_f32()
+        let next_xf = GlyfXform.combine(xform, GlyfXform { a: 1.0f32, b: 0.0f32, c: 0.0f32, d: 1.0f32, e: dx, f: dy })
+        colr_v1_walk_paint(info, bytes, colr_base, layer_list_off, end, sub_pos, next_xf, palette_idx, depth + 1u32, mut out)
+    } else if fmt == 16u8 || fmt == 17u8 || fmt == 18u8 || fmt == 19u8 || fmt == 20u8 || fmt == 21u8 || fmt == 22u8 || fmt == 23u8 {
+        // PaintScale variants
+        if paint_pos + 6u64 > end { return }
+        let sub_pos = paint_pos + read_u24_offset(bytes, paint_pos + 1u64)
+        let sx = read_f2dot14(bytes, paint_pos + 4u64)
+        let sy = if fmt >= 20u8 { sx } else if paint_pos + 8u64 <= end { read_f2dot14(bytes, paint_pos + 6u64) } else { sx }
+        let (cx, cy) = if fmt == 18u8 || fmt == 19u8 {
+            if paint_pos + 12u64 <= end { (read_i16_be(bytes, paint_pos + 8u64).to_f32(), read_i16_be(bytes, paint_pos + 10u64).to_f32()) }
+            else { (0.0f32, 0.0f32) }
+        } else if fmt == 22u8 || fmt == 23u8 {
+            if paint_pos + 10u64 <= end { (read_i16_be(bytes, paint_pos + 6u64).to_f32(), read_i16_be(bytes, paint_pos + 8u64).to_f32()) }
+            else { (0.0f32, 0.0f32) }
+        } else { (0.0f32, 0.0f32) }
+        let local = GlyfXform { a: sx, b: 0.0f32, c: 0.0f32, d: sy, e: cx - sx * cx, f: cy - sy * cy }
+        colr_v1_walk_paint(info, bytes, colr_base, layer_list_off, end, sub_pos, GlyfXform.combine(xform, local), palette_idx, depth + 1u32, mut out)
+    } else if fmt == 24u8 || fmt == 25u8 || fmt == 26u8 || fmt == 27u8 {
+        // PaintRotate / PaintRotateAroundCenter
+        if paint_pos + 6u64 > end { return }
+        let sub_pos = paint_pos + read_u24_offset(bytes, paint_pos + 1u64)
+        let angle = read_f2dot14(bytes, paint_pos + 4u64) * pe_math.PI_F32
+        let (s, c) = std.f32.sin_cos(angle)
+        let (cx, cy) = if (fmt == 26u8 || fmt == 27u8) && paint_pos + 10u64 <= end {
+            (read_i16_be(bytes, paint_pos + 6u64).to_f32(), read_i16_be(bytes, paint_pos + 8u64).to_f32())
+        } else { (0.0f32, 0.0f32) }
+        let local = GlyfXform { a: c, b: s, c: -s, d: c, e: cx - (c * cx - s * cy), f: cy - (s * cx + c * cy) }
+        colr_v1_walk_paint(info, bytes, colr_base, layer_list_off, end, sub_pos, GlyfXform.combine(xform, local), palette_idx, depth + 1u32, mut out)
+    } else if fmt == 32u8 {
+        // PaintComposite: uint8 fmt, Offset24 sourcePaint, uint8 compositeMode, Offset24 backdropPaint
+        if paint_pos + 8u64 > end { return }
+        let src_pos = paint_pos + read_u24_offset(bytes, paint_pos + 1u64)
+        let dst_pos = paint_pos + read_u24_offset(bytes, paint_pos + 5u64)
+        colr_v1_walk_paint(info, bytes, colr_base, layer_list_off, end, dst_pos, xform, palette_idx, depth + 1u32, mut out)
+        colr_v1_walk_paint(info, bytes, colr_base, layer_list_off, end, src_pos, xform, palette_idx, depth + 1u32, mut out)
+    }
+}
+
+/// Returns the ordered back-to-front `COLR` v0/v1 layers for `gid` (empty if not a COLR glyph).
+pub fn SfntInfo.colr_layers(info: SfntInfo, bytes: [u8], gid: u16, palette_idx: u16) -> Vec<ColrLayer> {
+    let out = Vec.new<ColrLayer>()
+    if info.colr.len < 14u64 || info.cpal.len < 12u64 { return out }
+    let base = info.colr.offset
+    let end = base + info.colr.len
+    let ver = read_u16_be(bytes, base)
+    if ver >= 1u16 && info.colr.len >= 26u64 {
+        let base_list_rel = read_u32_be(bytes, base + 14u64).to_u64()
+        let layer_list_rel = read_u32_be(bytes, base + 18u64).to_u64()
+        if base_list_rel != 0u64 && base + base_list_rel + 4u64 <= end {
+            let bl_pos = base + base_list_rel
+            let n_base = read_u32_be(bytes, bl_pos).to_u64()
+            if bl_pos + 4u64 + n_base * 6u64 <= end {
+                let lo: u64 = 0u64
+                let hi: u64 = n_base
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2u64
+                    let g = read_u16_be(bytes, bl_pos + 4u64 + mid * 6u64)
+                    if g < gid { lo = mid + 1u64 } else { hi = mid }
+                }
+                if lo < n_base {
+                    let rec = bl_pos + 4u64 + lo * 6u64
+                    if read_u16_be(bytes, rec) == gid {
+                        let paint_rel = read_u32_be(bytes, rec + 2u64).to_u64()
+                        colr_v1_walk_paint(info, bytes, base, layer_list_rel, end, bl_pos + paint_rel, GlyfXform.identity(), palette_idx, 0u32, mut out)
+                        if out.len() > 0u64 { return out }
+                    }
+                }
+            }
+        }
+    }
+    colr_v0_layers(info, bytes, gid, palette_idx, mut out)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// RGBA Area Resampling (for `CBDT`/`CBLC` & `sbix` color bitmap strikes)
+// ---------------------------------------------------------------------------
+
+priv fn resample_rgba_bitmap(
+    src: [u8],
+    sw: u64,
+    sh: u64,
+    dw: u64,
+    dh: u64,
+) -> Vec<u8> {
+    if sw == dw && sh == dh {
+        let out = Vec.with_capacity<u8>(src.len())
+        push_slice_u8(mut out, src)
+        return out
+    }
+    if sw == 0u64 || sh == 0u64 || dw == 0u64 || dh == 0u64 { return Vec.new<u8>() }
+    let out = Vec.with_capacity<u8>(dw * dh * 4u64)
+    let sx = sw.to_f32() / dw.to_f32()
+    let sy = sh.to_f32() / dh.to_f32()
+    let area = sx * sy
+    for y in 0u64..dh {
+        let y0 = y.to_f32() * sy
+        let y1 = y0 + sy
+        let j0 = std.f32.floor(y0).to_u64()
+        let j1 = u64_min(sh, std.f32.ceil(y1).to_u64())
+        for x in 0u64..dw {
+            let x0 = x.to_f32() * sx
+            let x1 = x0 + sx
+            let i0 = std.f32.floor(x0).to_u64()
+            let i1 = u64_min(sw, std.f32.ceil(x1).to_u64())
+            let sr = 0.0f32; let sg = 0.0f32; let sb = 0.0f32; let sa = 0.0f32
+            for j in j0..j1 {
+                let wy = f32_min(y1, (j + 1u64).to_f32()) - f32_max(y0, j.to_f32())
+                for i in i0..i1 {
+                    let wx = f32_min(x1, (i + 1u64).to_f32()) - f32_max(x0, i.to_f32())
+                    let w = wx * wy
+                    let p = (j * sw + i) * 4u64
+                    let a = src[p + 3u64].to_f32() / 255.0f32
+                    sr += src[p].to_f32() * a * w
+                    sg += src[p + 1u64].to_f32() * a * w
+                    sb += src[p + 2u64].to_f32() * a * w
+                    sa += src[p + 3u64].to_f32() * w
+                }
+            }
+            let alpha = f32_clamp(sa / area, 0.0f32, 255.0f32)
+            let a_u8 = std.f32.round(alpha).to_u8()
+            if a_u8 > 0u8 {
+                let norm = alpha / 255.0f32 * area
+                out.push(f32_clamp(std.f32.round(sr / norm), 0.0f32, 255.0f32).to_u8())
+                out.push(f32_clamp(std.f32.round(sg / norm), 0.0f32, 255.0f32).to_u8())
+                out.push(f32_clamp(std.f32.round(sb / norm), 0.0f32, 255.0f32).to_u8())
+                out.push(a_u8)
+            } else {
+                out.push(0u8); out.push(0u8); out.push(0u8); out.push(0u8)
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// `CBDT` / `CBLC` & `sbix` Color Bitmap Emoji Decoders
+// ---------------------------------------------------------------------------
+
+priv fn cbdt_rasterize(info: SfntInfo, bytes: [u8], gid: u16, px: f32) -> Option<ColorGlyphBitmap> {
+    if info.cblc.len < 8u64 || info.cbdt.len < 4u64 || px <= 0.0f32 { return .None }
+    let cblc = info.cblc.offset
+    let cblc_end = cblc + info.cblc.len
+    let cbdt = info.cbdt.offset
+    let cbdt_end = cbdt + info.cbdt.len
+    let num_strikes = read_u32_be(bytes, cblc + 4u64).to_u64()
+    if cblc + 8u64 + num_strikes * 48u64 > cblc_end { return .None }
+
+    // Choose best strike: smallest ppemY >= px, else largest ppemY
+    let best_s: Option<u64> = .None
+    let best_ppem: u32 = 0u32
+    let want = std.f32.ceil(px).to_u32()
+    for si in 0u64..num_strikes {
+        let s_off = cblc + 8u64 + si * 48u64
+        let ppem = bytes[s_off + 45u64].to_u32()
+        if ppem == 0u32 { continue }
+        let better = match best_s {
+            .None => true
+            .Some(_) => {
+                if best_ppem >= want { ppem >= want && ppem < best_ppem }
+                else { ppem > best_ppem }
+            }
+        }
+        if better { best_s = .Some(si); best_ppem = ppem }
+    }
+    let si = match best_s { .Some(v) => v, .None => return .None }
+    let s_off = cblc + 8u64 + si * 48u64
+    let sub_arr_off = cblc + read_u32_be(bytes, s_off).to_u64()
+    let num_subs = read_u32_be(bytes, s_off + 8u64).to_u64()
+    if sub_arr_off + num_subs * 8u64 > cblc_end { return .None }
+
+    for k in 0u64..num_subs {
+        let rec = sub_arr_off + k * 8u64
+        let first_g = read_u16_be(bytes, rec)
+        let last_g = read_u16_be(bytes, rec + 2u64)
+        if gid < first_g || gid > last_g { continue }
+        let sub_pos = sub_arr_off + read_u32_be(bytes, rec + 4u64).to_u64()
+        if sub_pos + 8u64 > cblc_end { return .None }
+        let idx_fmt = read_u16_be(bytes, sub_pos)
+        let img_fmt = read_u16_be(bytes, sub_pos + 2u64)
+        let img_base = cbdt + read_u32_be(bytes, sub_pos + 4u64).to_u64()
+        let rel = (gid - first_g).to_u64()
+
+        let data_pos: u64 = 0u64
+        let data_len: u64 = 0u64
+        let has_data = false
+        let m_bear_x: i32 = 0i32
+        let m_bear_y: i32 = best_ppem.to_i32()
+
+        if idx_fmt == 1u16 {
+            let p = sub_pos + 8u64 + rel * 4u64
+            if p + 8u64 <= cblc_end {
+                let o0 = read_u32_be(bytes, p).to_u64()
+                let o1 = read_u32_be(bytes, p + 4u64).to_u64()
+                if o1 > o0 { data_pos = img_base + o0; data_len = o1 - o0; has_data = true }
+            }
+        } else if idx_fmt == 2u16 {
+            if sub_pos + 20u64 <= cblc_end {
+                let img_sz = read_u32_be(bytes, sub_pos + 8u64).to_u64()
+                m_bear_x = bytes[sub_pos + 14u64].to_i8().to_i32()
+                m_bear_y = bytes[sub_pos + 15u64].to_i8().to_i32()
+                data_pos = img_base + rel * img_sz
+                data_len = img_sz
+                has_data = img_sz > 0u64
+            }
+        } else if idx_fmt == 3u16 {
+            let p = sub_pos + 8u64 + rel * 2u64
+            if p + 4u64 <= cblc_end {
+                let o0 = read_u16_be(bytes, p).to_u64()
+                let o1 = read_u16_be(bytes, p + 2u64).to_u64()
+                if o1 > o0 { data_pos = img_base + o0; data_len = o1 - o0; has_data = true }
+            }
+        } else if idx_fmt == 4u16 {
+            if sub_pos + 12u64 <= cblc_end {
+                let n_g = read_u32_be(bytes, sub_pos + 8u64).to_u64()
+                let arr = sub_pos + 12u64
+                if arr + (n_g + 1u64) * 4u64 <= cblc_end {
+                    for gi in 0u64..n_g {
+                        if read_u16_be(bytes, arr + gi * 4u64) == gid {
+                            let o0 = read_u16_be(bytes, arr + gi * 4u64 + 2u64).to_u64()
+                            let o1 = read_u16_be(bytes, arr + (gi + 1u64) * 4u64 + 2u64).to_u64()
+                            if o1 > o0 { data_pos = img_base + o0; data_len = o1 - o0; has_data = true }
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if !has_data || data_pos > cbdt_end || data_len > cbdt_end - data_pos { return .None }
+
+        let png_off: u64 = 0u64
+        let png_len: u64 = 0u64
+        if img_fmt == 17u16 && data_len >= 9u64 {
+            // SmallGlyphMetrics (5B) + uint32 dataLen + PNG
+            m_bear_x = bytes[data_pos + 2u64].to_i8().to_i32()
+            m_bear_y = bytes[data_pos + 3u64].to_i8().to_i32()
+            png_len = read_u32_be(bytes, data_pos + 5u64).to_u64()
+            png_off = data_pos + 9u64
+        } else if img_fmt == 18u16 && data_len >= 12u64 {
+            // BigGlyphMetrics (8B) + uint32 dataLen + PNG
+            m_bear_x = bytes[data_pos + 2u64].to_i8().to_i32()
+            m_bear_y = bytes[data_pos + 3u64].to_i8().to_i32()
+            png_len = read_u32_be(bytes, data_pos + 8u64).to_u64()
+            png_off = data_pos + 12u64
+        } else if img_fmt == 19u16 && data_len >= 4u64 {
+            // uint32 dataLen + PNG
+            png_len = read_u32_be(bytes, data_pos).to_u64()
+            png_off = data_pos + 4u64
+        } else {
+            return .None
+        }
+        if png_off > cbdt_end || png_len > cbdt_end - png_off { return .None }
+        let (sz, rgba) = try { png_decode_rgba_limit(bytes[png_off..(png_off + png_len)], MAX_IMAGE_EDGE)? } catch { _ => return .None }
+        let scale = px / best_ppem.to_f32()
+        let dw = u64_max(std.f32.round(sz[0u64].to_f32() * scale).to_u64(), 1u64)
+        let dh = u64_max(std.f32.round(sz[1u64].to_f32() * scale).to_u64(), 1u64)
+        if dw > MAX_GLYPH_EDGE || dh > MAX_GLYPH_EDGE { return .None }
+        let out_rgba = resample_rgba_bitmap(rgba.view_of(), sz[0u64].to_u64(), sz[1u64].to_u64(), dw, dh)
+        let xmin = std.f32.floor(m_bear_x.to_f32() * scale).to_i32()
+        let ymin = std.f32.floor((m_bear_y.to_f32() - sz[1u64].to_f32()) * scale).to_i32()
+        return .Some(ColorGlyphBitmap {
+            metrics: GlyphMetrics { xmin, ymin, width: dw, height: dh }
+            rgba: move out_rgba
+        })
+    }
+    .None
+}
+
+priv fn sbix_rasterize(info: SfntInfo, bytes: [u8], gid: u16, px: f32) -> Option<ColorGlyphBitmap> {
+    if info.sbix.len < 8u64 || px <= 0.0f32 || gid >= info.num_glyphs { return .None }
+    let base = info.sbix.offset
+    let end = base + info.sbix.len
+    let num_strikes = read_u32_be(bytes, base + 4u64).to_u64()
+    if base + 8u64 + num_strikes * 4u64 > end { return .None }
+
+    let want = std.f32.ceil(px).to_u32()
+    let best_off: Option<u64> = .None
+    let best_ppem: u32 = 0u32
+    for si in 0u64..num_strikes {
+        let s_off = base + read_u32_be(bytes, base + 8u64 + si * 4u64).to_u64()
+        if s_off + 4u64 > end { continue }
+        let ppem = read_u16_be(bytes, s_off).to_u32()
+        if ppem == 0u32 { continue }
+        let better = match best_off {
+            .None => true
+            .Some(_) => {
+                if best_ppem >= want { ppem >= want && ppem < best_ppem }
+                else { ppem > best_ppem }
+            }
+        }
+        if better { best_off = .Some(s_off); best_ppem = ppem }
+    }
+    let s_off = match best_off { .Some(v) => v, .None => return .None }
+    let g_idx = gid.to_u64()
+    let off_pos = s_off + 4u64 + g_idx * 4u64
+    if off_pos + 8u64 > end { return .None }
+    let g0 = read_u32_be(bytes, off_pos).to_u64()
+    let g1 = read_u32_be(bytes, off_pos + 4u64).to_u64()
+    if g1 <= g0 + 8u64 || s_off + g1 > end { return .None }
+    let g_pos = s_off + g0
+    let ox = read_i16_be(bytes, g_pos).to_f32()
+    let oy = read_i16_be(bytes, g_pos + 2u64).to_f32()
+    // Check graphicType == 'png '
+    if !tag_eq(bytes, g_pos + 4u64, 112u8, 110u8, 103u8, 32u8) { return .None }
+    let png_slice = bytes[(g_pos + 8u64)..(s_off + g1)]
+    let (sz, rgba) = try { png_decode_rgba_limit(png_slice, MAX_IMAGE_EDGE)? } catch { _ => return .None }
+    let scale = px / best_ppem.to_f32()
+    let dw = u64_max(std.f32.round(sz[0u64].to_f32() * scale).to_u64(), 1u64)
+    let dh = u64_max(std.f32.round(sz[1u64].to_f32() * scale).to_u64(), 1u64)
+    if dw > MAX_GLYPH_EDGE || dh > MAX_GLYPH_EDGE { return .None }
+    let out_rgba = resample_rgba_bitmap(rgba.view_of(), sz[0u64].to_u64(), sz[1u64].to_u64(), dw, dh)
+    let xmin = std.f32.floor(ox * scale).to_i32()
+    let ymin = std.f32.floor(oy * scale).to_i32()
+    .Some(ColorGlyphBitmap {
+        metrics: GlyphMetrics { xmin, ymin, width: dw, height: dh }
+        rgba: move out_rgba
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Public `Outlines` Color Emoji API
+// ---------------------------------------------------------------------------
+
+pub fn Outlines.colr_layers(o: Outlines, gid: u16) -> Vec<ColrLayer> {
+    o.info.colr_layers(o.bytes.view_of(), gid, 0u16)
+}
+
+pub fn Outlines.has_bitmap_color(o: Outlines) -> bool {
+    (o.info.cbdt.len > 0u64 && o.info.cblc.len > 0u64) || o.info.sbix.len > 0u64
+}
+
+pub fn Outlines.is_color_glyph(o: Outlines, gid: u16) -> bool {
+    if o.colr_layers(gid).len() > 0u64 { return true }
+    if o.has_bitmap_color() {
+        return o.rasterize_bitmap_color(gid, 32.0f32) is .Some(_)
+    }
+    false
+}
+
+pub fn Outlines.rasterize_bitmap_color(o: Outlines, gid: u16, px: f32) -> Option<ColorGlyphBitmap> {
+    if o.info.cbdt.len > 0u64 && o.info.cblc.len > 0u64 {
+        if cbdt_rasterize(o.info, o.bytes.view_of(), gid, px) is .Some(bm) { return .Some(move bm) }
+    }
+    if o.info.sbix.len > 0u64 {
+        if sbix_rasterize(o.info, o.bytes.view_of(), gid, px) is .Some(bm) { return .Some(move bm) }
+    }
+    .None
+}
+
+/// Rasterizes a color glyph (`COLR` v0/v1 vector layers OR `CBDT`/`CBLC`/`sbix` bitmap strike)
+/// into straight RGBA8 pixels with tight bounding metrics.
+pub fn Outlines.rasterize_color(o: Outlines, gid: u16, px: f32, foreground: [f32; 4]) -> Option<ColorGlyphBitmap> {
+    let layers = o.colr_layers(gid)
+    if layers.len() > 0u64 {
+        let rasters = Vec.with_capacity<(GlyphMetrics, Vec<u8>, [f32; 4])>(layers.len())
+        let min_x: i32 = 2147483647i32
+        let min_y: i32 = 2147483647i32
+        let max_x: i32 = -2147483647i32
+        let max_y: i32 = -2147483647i32
+        for i in 0u64..layers.len() {
+            let l = layers[i]
+            let (m, mask) = o.mask_xform(l.glyph_id, px, l.xform)
+            if m.width == 0u64 || m.height == 0u64 { continue }
+            if m.xmin < min_x { min_x = m.xmin }
+            if m.ymin < min_y { min_y = m.ymin }
+            let rx = m.xmin + m.width.to_i32()
+            let ry = m.ymin + m.height.to_i32()
+            if rx > max_x { max_x = rx }
+            if ry > max_y { max_y = ry }
+            let col = if l.use_foreground { foreground } else {
+                [l.color[0u64], l.color[1u64], l.color[2u64], l.color[3u64] * foreground[3u64]]
+            }
+            rasters.push((m, move mask, col))
+        }
+        if rasters.len() == 0u64 || max_x <= min_x || max_y <= min_y { return .None }
+        let w = (max_x - min_x).to_u64()
+        let h = (max_y - min_y).to_u64()
+        if w > MAX_GLYPH_EDGE || h > MAX_GLYPH_EDGE { return .None }
+        let premul = Vec.filled<f32>(w * h * 4u64, 0.0f32)
+        for i in 0u64..rasters.len() {
+            let (m, mask, col) = rasters[i]
+            // Position layer relative to union bounding box (Y-up -> Y-down row)
+            let local_m = GlyphMetrics {
+                xmin: m.xmin - min_x
+                ymin: m.ymin - min_y
+                width: m.width
+                height: m.height
+            }
+            blend_mask_premul(mut premul, w, h, mask.view_of(), local_m, col)
+        }
+        let rgba = Vec.with_capacity<u8>(w * h * 4u64)
+        for pi in 0u64..(w * h) {
+            let p = pi * 4u64
+            let af = f32_clamp(premul[p + 3u64], 0.0f32, 1.0f32)
+            let a_u8 = std.f32.round(af * 255.0f32).to_u8()
+            if a_u8 > 0u8 {
+                let inv = 1.0f32 / af
+                rgba.push(f32_clamp(std.f32.round(premul[p] * inv * 255.0f32), 0.0f32, 255.0f32).to_u8())
+                rgba.push(f32_clamp(std.f32.round(premul[p + 1u64] * inv * 255.0f32), 0.0f32, 255.0f32).to_u8())
+                rgba.push(f32_clamp(std.f32.round(premul[p + 2u64] * inv * 255.0f32), 0.0f32, 255.0f32).to_u8())
+                rgba.push(a_u8)
+            } else {
+                rgba.push(0u8); rgba.push(0u8); rgba.push(0u8); rgba.push(0u8)
+            }
+        }
+        return .Some(ColorGlyphBitmap {
+            metrics: GlyphMetrics { xmin: min_x, ymin: min_y, width: w, height: h }
+            rgba: move rgba
+        })
+    }
+    o.rasterize_bitmap_color(gid, px)
+}

@@ -1,0 +1,569 @@
+/// Adaptive resolution and display cadence from desktop/pacing.rs and relief.rs.
+/// The simulation and the interface never inherit the scene's resolution or pacing.
+namespace pe_player_desktop
+
+priv fn pace_number(n: f64) -> std.json.Value {
+    if n < 0.0f64 { std.json.Value.Null } else { interface.j_f64(n) }
+}
+priv fn pace_round(n: f64) -> f64 { std.f64.floor(n * 100.0f64 + 0.5f64) / 100.0f64 }
+priv fn pace_square(n: f64) -> f64 { n * n }
+priv fn pace_grid(dim: u32, scale: f64) -> u32 {
+    std.num.max(std.f64.floor(dim.to_f64() * scale * 0.5f64 + 0.5f64).to_u32() * 2u32, 8u32)
+}
+priv fn pace_quantize(scale: f64, size: [u32; 2]) -> f64 {
+    if scale <= 0.500001f64 { return 0.50f64 }
+    if scale >= 0.999999f64 { return 1.0f64 }
+    if size[0] < 16u32 || size[1] < 16u32 { return pace_round(scale) }
+    let s = pace_round(pace_grid(size[1], scale).to_f64() / size[1].to_f64())
+    std.num.min(1.0f64, std.num.max(0.50f64, s))
+}
+priv fn pace_fewer(size: [u32; 2]) -> Option<[u32; 2]> {
+    let lines = std.num.max(1440u32, size[1] * 2u32 / 3u32)
+    if lines * 10u32 > size[1] * 9u32 { return .None }
+    .Some([std.f64.round(size[0].to_f64() * lines.to_f64() / size[1].to_f64()).to_u32(), lines])
+}
+priv fn pace_json_size(size: [u32; 2]) -> std.json.Value {
+    interface.j_list([interface.j_u64(size[0].to_u64()), interface.j_u64(size[1].to_u64())])
+}
+priv fn pace_ascending(mut values: Vec<f64>) {
+    values.sort_by { a, b => {
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    } }
+}
+priv fn pace_rank(values: Vec<f64>, pct: u64) -> f64 {
+    values[(pct * values.len() + 99u64) / 100u64 - 1u64]
+}
+priv fn pace_note(mut history: Vec<std.json.Value>, move change: std.json.Value) {
+    history.push(move change)
+    if history.len() > 32u64 { let _ = try history.remove(0u64) }
+}
+priv fn pace_append(base: std.json.Value, extra: std.json.Value) -> std.json.Value {
+    let row = std.json.object()
+    if base is .Object { keys, values } {
+        for i in 0u64..keys.len() { if extra.get_view(keys[i]) is .None { row.push(keys[i], values[i].clone()) } }
+    }
+    if extra is .Object { keys, values } {
+        for i in 0u64..keys.len() { row.push(keys[i], values[i].clone()) }
+    }
+    row.finish()
+}
+
+struct DesktopCadence {
+    base_hz: f64 = 60.0f64
+    selected: f64 = 60.0f64
+    refresh_ms: f64 = 16.666666666666668f64
+    limit: Option<f64> = .None
+    p80: f64 = -1.0f64
+    seen: u32 = 0u32
+    headroom: u32 = 0u32
+    slow: u32 = 0u32
+    initial: bool = true
+    times: Vec<f64> = Vec.new<f64>()
+    history: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    next_ms: f64 = 0.0f64
+}
+
+fn DesktopCadence.configure(mut c: DesktopCadence, compact: bool, limit: Option<f64>, frame: u32) {
+    c.base_hz = if compact { 30.0f64 } else { 60.0f64 }
+    c.selected = limit ?? c.base_hz
+    c.limit = limit
+    c.p80 = -1.0f64
+    c.seen = frame
+    c.headroom = 0u32
+    c.slow = 0u32
+    c.initial = true
+    c.times.clear()
+    c.next_ms = 0.0f64
+}
+
+fn DesktopCadence.display_rate(mut c: DesktopCadence, hz: f64) {
+    if !(hz >= 20.0f64 && hz <= 1000.0f64) { return }
+    for standard in [24.0f64, 30.0f64, 48.0f64, 50.0f64, 60.0f64, 72.0f64, 75.0f64, 80.0f64, 90.0f64, 96.0f64, 100.0f64, 120.0f64, 144.0f64, 165.0f64, 180.0f64, 240.0f64, 300.0f64, 360.0f64, 480.0f64] {
+        if std.f64.abs(hz - standard) < standard * 0.016f64 {
+            c.refresh_ms = 1000.0f64 / standard
+            return
+        }
+    }
+    c.refresh_ms = 1000.0f64 / std.f64.round(hz)
+}
+
+fn DesktopCadence.feedback(mut c: DesktopCadence, frame: u32, gpu: Vec<f32>) {
+    if c.limit is .Some(_) { return }
+    for i in 0u64..(gpu.len() / 12u64) {
+        let id = gpu[i * 12u64]
+        if !(id > c.seen.to_f32() && id <= frame.to_f32()) || id != std.f32.floor(id) { continue }
+        c.seen = id.to_u32()
+        let cost = gpu[i * 12u64 + 1u64]
+        if cost > 0.0f32 && std.f32.is_finite(cost) { c.times.push(cost.to_f64()) }
+    }
+    let n = c.times.len()
+    if n < 20u64 { return }
+    pace_ascending(mut c.times)
+    c.p80 = pace_rank(c.times, 80u64)
+    let p95 = pace_rank(c.times, 95u64)
+    c.times.clear()
+    let display = std.f64.round(1000.0f64 / c.refresh_ms)
+    let fast = if c.base_hz == 60.0f64 { display } else { display / std.f64.ceil(display / 45.0f64) }
+    let eligible = display >= 80.0f64 && fast >= c.base_hz + 5.0f64
+    let ceiling = std.num.min(1160.0f64 / fast, 640.0f64 / c.base_hz)
+    let strong = c.initial && n >= 24u64 && p95 <= 560.0f64 / fast
+    c.initial = false
+    c.headroom = if eligible && c.p80 <= ceiling {
+        c.headroom + if strong { 2u32 } else { 1u32 }
+    } else { 0u32 }
+    c.slow = if !eligible || c.p80 > ceiling * 1.22f64 { c.slow + 1u32 } else { 0u32 }
+    let next = if !eligible || c.slow >= 2u32 { c.base_hz } else if c.headroom >= 2u32 { fast } else { c.selected }
+    if next == c.selected { return }
+    let change = std.json.object()
+    change.push("frame", interface.j_u64(frame.to_u64()))
+    change.push("from", interface.j_f64(c.selected))
+    change.push("to", interface.j_f64(next))
+    change.push("displayHz", interface.j_f64(display))
+    change.push("p80", interface.j_f64(c.p80))
+    change.push("p95", interface.j_f64(p95))
+    change.push("samples", interface.j_u64(n))
+    change.push("reason", interface.j_str(if next == c.base_hz { "pressure" } else if strong { "initial headroom" } else { "sustained headroom" }))
+    pace_note(mut c.history, change.finish())
+    c.selected = next
+    c.next_ms = 0.0f64
+}
+
+fn DesktopCadence.mode(c: DesktopCadence) -> std.json.Value {
+    match c.limit { .Some(limit) => interface.j_f64(limit), .None => interface.j_str("auto") }
+}
+fn DesktopCadence.report(c: DesktopCadence) -> std.json.Value {
+    let out = std.json.object()
+    out.push("mode", c.mode())
+    out.push("targetHz", interface.j_f64(c.selected))
+    out.push("callbackHz", interface.j_f64(1000.0f64 / c.refresh_ms))
+    out.push("p80", pace_number(c.p80))
+    out.push("history", interface.j_list(c.history.clone()))
+    out.finish()
+}
+
+/// The display adapter presents on a refresh boundary. Ask for a drawable
+/// just under half a refresh early, preserving the target phase across jitter.
+fn DesktopCadence.wait_ms(mut c: DesktopCadence, frame_ms: f64, after_ms: f64, active: bool) -> i64 {
+    let span = if active { 1000.0f64 / c.selected } else { 1000.0f64 / 30.0f64 }
+    if c.next_ms <= 0.0f64 || frame_ms - c.next_ms > span || frame_ms < c.next_ms - 0.48f64 * std.num.min(span, c.refresh_ms) {
+        c.next_ms = frame_ms
+    }
+    c.next_ms += span
+    let slack = 0.48f64 * std.num.min(span, c.refresh_ms)
+    std.f64.round(std.num.max(0.0f64, c.next_ms - after_ms - slack)).to_i64()
+}
+
+struct DesktopRelief {
+    compact: bool = false
+    step: u32 = 0u32
+    allowed: bool = false
+    fewer: bool = false
+    before: f64 = -1.0f64
+    gain: f64 = -1.0f64
+    slow: u32 = 0u32
+    fast: u32 = 0u32
+    last: std.json.Value = std.json.Value.Null
+}
+fn DesktopRelief.active(r: DesktopRelief) -> bool { r.fewer || r.step > 0u32 }
+priv fn DesktopRelief.max_step(r: DesktopRelief) -> u32 { if r.compact { 2u32 } else { 4u32 } }
+priv fn DesktopRelief.label(r: DesktopRelief) -> str {
+    if r.step == 0u32 { return if r.fewer { "fewer-lines" } else { "full" } }
+    if r.step == r.max_step() { return "no-ambient-occlusion" }
+    if r.compact || r.step == 2u32 { return "no-sun-detail" }
+    if r.step == 3u32 { return "hard-shadows" }
+    "no-mesh-tracing"
+}
+priv fn DesktopRelief.disabled(r: DesktopRelief) -> Vec<str> {
+    let keys = Vec.new<str>()
+    if !r.compact && r.step >= 1u32 { keys.push("meshTracing") }
+    if (r.compact && r.step >= 1u32) || r.step >= 2u32 { keys.push("sunDetail") }
+    if !r.compact && r.step >= 3u32 { keys.push("softShadows"); keys.push("localSoftShadows") }
+    if r.step == r.max_step() { keys.push("ambientOcclusion") }
+    keys
+}
+fn DesktopRelief.shading(r: DesktopRelief) -> Option<std.json.Value> {
+    if r.step == 0u32 { return .None }
+    let keys = r.disabled()
+    let off = std.json.object()
+    for i in 0u64..keys.len() { off.push(keys[i], interface.j_bool(false)) }
+    .Some(off.finish())
+}
+priv fn DesktopRelief.disabled_list(r: DesktopRelief) -> std.json.Value {
+    let keys = r.disabled()
+    let items = Vec.new<std.json.Value>()
+    for i in 0u64..keys.len() { items.push(interface.j_str(keys[i])) }
+    interface.j_list(items)
+}
+fn DesktopRelief.summary(r: DesktopRelief, full: bool) -> std.json.Value {
+    if !full && !r.active() { return std.json.Value.Null }
+    let row = std.json.object()
+    row.push("tier", interface.j_u64(r.step.to_u64()))
+    row.push("label", interface.j_str(r.label()))
+    row.push("disabled", r.disabled_list())
+    row.push("fewerLines", interface.j_bool(r.fewer))
+    if full {
+        row.push("active", interface.j_bool(r.active()))
+        row.push("maxTier", interface.j_u64(r.max_step().to_u64()))
+        row.push("last", r.last.clone())
+    }
+    row.finish()
+}
+
+@derive(Copy)
+struct PaceWindow {
+    frame: u32
+    gpu_budget: f64
+    interval: f64
+    p90: f64
+    p50: f64
+    pace: f64
+    drops: f64
+    memory: bool
+}
+priv fn DesktopRelief.reset_window(mut r: DesktopRelief) {
+    r.slow = 0u32
+    r.fast = 0u32
+}
+priv fn DesktopRelief.evaluate(mut r: DesktopRelief, w: PaceWindow) -> Option<std.json.Value> {
+    if w.p90 < 0.0f64 { r.reset_window(); return .None }
+    let demote = w.gpu_budget * 1.8f64
+    let promote = std.num.min(w.gpu_budget * 0.65f64, w.interval * 0.88f64)
+    if r.fewer && r.step == 0u32 {
+        if r.before > 0.0f64 && w.p50 > 0.0f64 { r.gain = std.num.min(2.5f64, std.num.max(1.1f64, r.before / w.p50)) }
+        r.before = -1.0f64
+        if r.gain > 0.0f64 { promote = w.gpu_budget * 1.1f64 / r.gain }
+    }
+    let to_fewer = r.allowed && !r.active()
+    let late = to_fewer && w.pace > w.interval * 1.03f64 && w.p50 > w.pace * 0.8f64
+    let prev = std.json.object()
+    prev.push("frame", interface.j_u64(w.frame.to_u64()))
+    prev.push("p90", pace_number(w.p90))
+    prev.push("drops", pace_number(w.drops))
+    prev.push("memory", interface.j_bool(w.memory))
+    prev.push("pace", pace_number(pace_round(w.pace)))
+    prev.push("demoteBudget", interface.j_f64(pace_round(demote)))
+    prev.push("promoteBudget", interface.j_f64(pace_round(promote)))
+    prev.push("tier", interface.j_u64(r.step.to_u64()))
+    prev.push("label", interface.j_str(r.label()))
+    r.last = prev.finish()
+    if w.p90 > demote || late { r.slow += 1u32; r.fast = 0u32 }
+    else if r.active() && !w.memory && w.p90 < promote && w.drops < 0.04f64 { r.fast += 1u32; r.slow = 0u32 }
+    else { r.reset_window() }
+    let earlier = r.step
+    let reason = if r.slow >= 2u32 && to_fewer {
+        r.fewer = true
+        r.before = w.p50
+        r.gain = -1.0f64
+        "gpu relief"
+    } else if r.slow >= 2u32 && r.step < r.max_step() {
+        r.step += 1u32
+        "gpu relief"
+    } else if r.fast >= 6u32 {
+        if r.step > 0u32 { r.step -= 1u32 }
+        else { r.fewer = false; r.gain = -1.0f64; r.before = -1.0f64 }
+        "relief headroom"
+    } else { return .None }
+    r.reset_window()
+    let delta = std.json.object()
+    delta.push("kind", interface.j_str("relief"))
+    delta.push("reason", interface.j_str(reason))
+    delta.push("fromTier", interface.j_u64(earlier.to_u64()))
+    delta.push("toTier", interface.j_u64(r.step.to_u64()))
+    delta.push("label", interface.j_str(r.label()))
+    delta.push("fewerLines", interface.j_bool(r.fewer))
+    delta.push("disabled", r.disabled_list())
+    .Some(pace_append(r.last, delta.finish()))
+}
+
+@derive(Copy)
+struct DesktopPaceMemory {
+    held: f64 = 0.0f64
+    budget: f64 = 0.0f64
+    scalable: f64 = 0.0f64
+}
+struct DesktopResolution {
+    compact: bool = false
+    scale: f64 = 0.88f64
+    target_ms: f64 = 16.666666666666668f64
+    gpu_budget: f64 = 12.0f64
+    memory_budget: f64 = 402653184.0f64
+    memory_stuck: bool = false
+    memory: std.json.Value = std.json.Value.Null
+    full: [u32; 2] = [0u32; 2]
+    boundary: u32 = 0u32
+    seen: u32 = 0u32
+    slow: u32 = 0u32
+    fast: u32 = 0u32
+    direction: i32 = 0i32
+    oscillations: u32 = 0u32
+    ceiling: f64 = -1.0f64
+    stable_windows: u32 = 0u32
+    last_change: u32 = 0u32
+    trial_scale: f64 = -1.0f64
+    trial_ms: f64 = -1.0f64
+    trial_poor: f64 = -1.0f64
+    least: f64 = -1.0f64
+    most: f64 = -1.0f64
+    calm: u32 = 0u32
+    gpu: Vec<f64> = Vec.new<f64>()
+    intervals: Vec<f64> = Vec.new<f64>()
+    last: std.json.Value = std.json.Value.Null
+    history: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    relief: DesktopRelief = DesktopRelief {}
+}
+fn DesktopResolution.restart(mut r: DesktopResolution, frame: u32) {
+    r.boundary = frame
+    r.seen = frame
+    r.fast = 0u32
+    r.slow = 0u32
+    r.gpu.clear()
+    r.intervals.clear()
+    r.last = std.json.Value.Null
+    r.relief.reset_window()
+}
+fn DesktopResolution.reset(mut r: DesktopResolution, frame: u32) {
+    r.trial_scale = -1.0f64
+    r.least = -1.0f64
+    r.most = -1.0f64
+    r.calm = 0u32
+    r.restart(frame)
+}
+fn DesktopResolution.configure(mut r: DesktopResolution, compact: bool, frame: u32) {
+    if compact != r.compact { r.history.clear() }
+    r.compact = compact
+    r.scale = if compact { 0.73f64 } else { 0.88f64 }
+    r.target_ms = 1000.0f64 / if compact { 30.0f64 } else { 60.0f64 }
+    r.gpu_budget = if compact { 24.0f64 } else { 12.0f64 }
+    r.memory_budget = if compact { 201326592.0f64 } else { 402653184.0f64 }
+    r.memory = std.json.Value.Null
+    r.memory_stuck = false
+    r.direction = 0i32
+    r.oscillations = 0u32
+    r.ceiling = -1.0f64
+    r.stable_windows = 0u32
+    r.last_change = 0u32
+    r.relief = DesktopRelief { compact }
+    r.reset(frame)
+}
+fn DesktopResolution.size(r: DesktopResolution) -> [u32; 2] {
+    if r.relief.fewer { pace_fewer(r.full) ?? r.full } else { r.full }
+}
+fn DesktopResolution.fit(mut r: DesktopResolution, full: [u32; 2], automatic: bool) {
+    r.full = full
+    r.relief.allowed = automatic && !r.compact && pace_fewer(full) is .Some(_)
+    if !r.relief.allowed && r.relief.fewer {
+        r.relief.fewer = false
+        r.relief.gain = -1.0f64
+        r.relief.before = -1.0f64
+        r.scale = 0.50f64
+    }
+}
+fn DesktopResolution.present(mut r: DesktopResolution, frame: u32, interval: f64, refresh: f64) {
+    if frame <= r.boundary + 2u32 || !(interval > 0.0f64 && interval < 250.0f64) || refresh > r.target_ms * 1.2f64 { return }
+    r.intervals.push(interval)
+    if r.intervals.len() > 96u64 { let _ = try r.intervals.remove(0u64) }
+}
+priv fn DesktopResolution.weigh(mut r: DesktopResolution, held: DesktopPaceMemory) -> bool {
+    if held.budget > 0.0f64 { r.memory_budget = held.budget }
+    let least = held.held - held.scalable * (1.0f64 - pace_square(0.50f64 / r.scale))
+    let room = if r.memory_stuck { 0.95f64 } else { 1.0f64 }
+    r.memory_stuck = !r.compact && least > r.memory_budget * room
+    let over = held.held > r.memory_budget
+    let row = std.json.object()
+    row.push("bytes", interface.j_f64(held.held))
+    row.push("budget", interface.j_f64(r.memory_budget))
+    row.push("leastBytes", interface.j_f64(least))
+    row.push("over", interface.j_bool(over))
+    row.push("scaleCanFit", interface.j_bool(least <= r.memory_budget))
+    r.memory = row.finish()
+    over && !r.memory_stuck
+}
+priv fn DesktopResolution.promote_windows(r: DesktopResolution) -> u32 {
+    6u32 + std.num.min(3u32, r.oscillations) * 4u32
+}
+priv fn DesktopResolution.change(mut r: DesktopResolution, frame: u32, next: f64, reason: str, saved: Option<f64>) {
+    let info = std.json.object()
+    info.push("from", interface.j_f64(r.scale))
+    info.push("to", interface.j_f64(next))
+    info.push("reason", interface.j_str(reason))
+    if saved is .Some(v) { info.push("saved", interface.j_f64(pace_round(v))) }
+    let change = pace_append(r.last, info.finish())
+    r.scale = next
+    r.last_change = frame
+    pace_note(mut r.history, move change)
+    r.restart(frame)
+}
+
+/// A lower scale is useful only if the GPU gets faster. Check two full
+/// independent windows before reversing a change with too little benefit.
+priv fn DesktopResolution.judge(mut r: DesktopResolution, frame: u32, ms: f64, held: DesktopPaceMemory) -> bool {
+    if r.trial_scale < 0.0f64 { return false }
+    let share = pace_square(r.scale / r.trial_scale)
+    if share > 0.75f64 { return false }
+    let saved = (1.0f64 - ms / r.trial_ms) / (1.0f64 - share)
+    if saved >= 0.25f64 { r.trial_scale = -1.0f64; return false }
+    if r.trial_poor < 0.0f64 { r.trial_poor = ms; return true }
+    let best = (1.0f64 - std.num.min(ms, r.trial_poor) / r.trial_ms) / (1.0f64 - share)
+    let back = r.trial_scale
+    r.trial_scale = -1.0f64
+    if best >= 0.25f64 { return false }
+    r.least = if r.least < 0.0f64 { r.trial_ms } else { std.num.min(r.least, r.trial_ms) }
+    r.most = std.num.max(r.most, r.trial_ms)
+    r.slow = 0u32
+    let growth = held.scalable * (pace_square(back / r.scale) - 1.0f64)
+    if !r.memory_stuck && held.held + growth > r.memory_budget { return true }
+    r.change(frame, back, "little gain", .Some(best))
+    true
+}
+priv fn DesktopResolution.check_relief(mut r: DesktopResolution, w: PaceWindow) -> bool {
+    let fewer = r.relief.fewer
+    if r.relief.evaluate(w) is .Some(info) {
+        let delta = std.json.object()
+        delta.push("from", interface.j_f64(r.scale))
+        if r.relief.fewer != fewer {
+            r.scale = if fewer { 0.50f64 } else { 0.65f64 }
+            delta.push("resolve", pace_json_size(r.size()))
+        }
+        delta.push("to", interface.j_f64(r.scale))
+        pace_note(mut r.history, pace_append(info, delta.finish()))
+        r.trial_scale = -1.0f64
+        r.restart(w.frame)
+        return true
+    }
+    if r.relief.active() {
+        r.fast = 0u32
+        r.slow = 0u32
+        return true
+    }
+    false
+}
+fn DesktopResolution.update(mut r: DesktopResolution, frame: u32, held: DesktopPaceMemory, rows: Vec<f32>, timestamps: bool, target_hz: f64) {
+    for i in 0u64..(rows.len() / 12u64) {
+        let id = rows[i * 12u64]
+        let ms = rows[i * 12u64 + 1u64]
+        if id > r.seen.to_f32() && id > (r.boundary + 3u32).to_f32() && id <= frame.to_f32() && id == std.f32.floor(id) && ms > 0.0f32 && std.f32.is_finite(ms) {
+            r.gpu.push(ms.to_f64())
+            r.seen = id.to_u32()
+        }
+    }
+    let timed = r.gpu.len() >= 24u64
+    let fallback = !timed && r.intervals.len() >= 48u64 && (!timestamps || frame > r.seen + 110u32)
+    let at_floor = r.scale <= 0.500001f64 || r.relief.active()
+    let memory = r.weigh(held)
+    if !(memory && !at_floor) && !timed && !fallback { return }
+    pace_ascending(mut r.gpu)
+    let p90 = if timed { pace_rank(r.gpu, 90u64) } else { -1.0f64 }
+    let p50 = if timed { pace_rank(r.gpu, 50u64) } else { -1.0f64 }
+    let dropped = 0u32
+    let sum_ms = 0.0f64
+    for i in 0u64..r.intervals.len() {
+        let ms = r.intervals[i]
+        if ms > 1.42f64 * r.target_ms { dropped += 1u32 }
+        sum_ms += ms
+    }
+    let drops = if r.intervals.is_empty() { -1.0f64 } else { dropped.to_f64() / r.intervals.len().to_f64() }
+    let pace = if r.intervals.len() < 24u64 { -1.0f64 } else { sum_ms / r.intervals.len().to_f64() }
+    let size = r.size()
+    let goal = pace_quantize(std.num.min(1.0f64, pace_round(r.scale + 0.05f64)), size)
+    let interval = if target_hz > 0.0f64 && std.f64.is_finite(target_hz) { 1000.0f64 / target_hz } else { r.target_ms }
+    let base = std.num.min(r.gpu_budget * 0.65f64, interval * 0.88f64 * pace_square(r.scale / goal))
+    let promotion = base * std.num.max(0.72f64, 1.0f64 - r.oscillations.to_f64() * 0.1f64)
+    let growth = held.scalable * (pace_square(goal / r.scale) - 1.0f64)
+    let fits = growth == 0.0f64 || r.memory_stuck || held.held + growth <= r.memory_budget
+    let last = std.json.object()
+    last.push("frame", interface.j_u64(frame.to_u64()))
+    last.push("p90", pace_number(p90))
+    last.push("p50", pace_number(p50))
+    last.push("samples", interface.j_u64(r.gpu.len()))
+    last.push("drops", pace_number(drops))
+    last.push("memory", interface.j_bool(memory))
+    last.push("promotionBudget", interface.j_f64(promotion))
+    last.push("headroomRatio", if timed { interface.j_f64((r.gpu_budget - p90) / r.gpu_budget) } else { std.json.Value.Null })
+    last.push("fits", interface.j_bool(fits))
+    r.last = last.finish()
+    r.gpu.clear()
+    r.intervals.clear()
+    let over = if timed { p90 > r.gpu_budget } else { drops > 0.16f64 }
+    if !over {
+        r.trial_scale = -1.0f64
+        r.calm += 1u32
+        if r.calm >= 24u32 { r.least = -1.0f64; r.most = -1.0f64 }
+    } else { r.calm = 0u32 }
+    if timed && over && !r.relief.active() && r.judge(frame, p50, held) { return }
+    if at_floor {
+        if r.check_relief(PaceWindow { frame, gpu_budget: r.gpu_budget, interval, p90, p50, pace, drops, memory }) { return }
+    } else { r.relief.reset_window() }
+    let helpless = timed && r.least >= 0.0f64 && p50 > r.least / 1.25f64 && p50 < r.most * 1.25f64
+    let slow = over && !helpless
+    let far = slow && timed && p50 > r.gpu_budget * 1.5f64
+    if memory || slow {
+        r.slow += 1u32
+        r.fast = 0u32
+        r.stable_windows = 0u32
+    } else if fits && timed && p90 < promotion && drops < 0.04f64 {
+        r.fast += 1u32
+        r.slow = 0u32
+    } else {
+        r.fast = 0u32
+        r.slow = 0u32
+        if !timed || p90 >= base {
+            r.stable_windows += 1u32
+            if r.stable_windows >= 24u32 && r.oscillations > 0u32 {
+                r.oscillations -= 1u32
+                r.stable_windows = 0u32
+            }
+        }
+    }
+    let pressure = memory || far || r.slow >= 2u32
+    if !pressure && r.fast < r.promote_windows() { return }
+    if !memory && r.last_change > 0u32 && frame < r.last_change + 24u32 { return }
+    let raw = if pressure {
+        let factor = if memory { 0.86f64 }
+        else if far { std.f64.sqrt(r.gpu_budget * 0.88f64 / p50) }
+        else if timed { std.num.min(0.935f64, std.num.max(0.82f64, std.f64.sqrt(r.gpu_budget * 0.88f64 / p90))) }
+        else { 0.90f64 }
+        std.num.max(0.50f64, pace_round(r.scale * factor))
+    } else { goal }
+    if far && !memory && raw < 0.52f64 { raw = 0.50f64 }
+    let next = pace_quantize(raw, size)
+    let difference = std.f64.abs(next - r.scale)
+    if difference < 0.000001f64 { return }
+    if !memory && difference < 0.019999f64 && next > 0.500001f64 && next < 0.999999f64 { return }
+    if !memory && size[0] >= 16u32 && size[1] >= 16u32 && pace_grid(size[0], next) == pace_grid(size[0], r.scale) && pace_grid(size[1], next) == pace_grid(size[1], r.scale) { return }
+    if next < r.scale && !memory {
+        if r.direction == 1i32 { r.oscillations = std.num.min(3u32, r.oscillations + 1u32) }
+        let met = if far { std.num.min(r.scale, next / 0.82f64) } else { r.scale }
+        r.ceiling = if r.ceiling < 0.0f64 { met } else { std.num.min(r.ceiling, met) }
+        r.stable_windows = 0u32
+        if timed && r.trial_scale < 0.0f64 {
+            r.trial_scale = r.scale
+            r.trial_ms = p50
+            r.trial_poor = -1.0f64
+        }
+    } else if next > r.scale {
+        if r.ceiling >= 0.0f64 && next > r.ceiling + 0.02f64 {
+            r.ceiling = -1.0f64
+            if r.oscillations > 0u32 { r.oscillations -= 1u32 }
+        }
+        r.stable_windows = 0u32
+    }
+    if !memory { r.direction = if next < r.scale { -1i32 } else { 1i32 } }
+    let reason = if memory { "memory" } else if !pressure { "headroom" } else if far { "gpu far over" } else if timed { "gpu" } else { "missed frames" }
+    r.change(frame, next, reason, .None)
+}
+fn DesktopResolution.report(r: DesktopResolution, fixed: Option<f64>) -> std.json.Value {
+    let row = std.json.object()
+    row.push("mode", match fixed { .Some(n) => interface.j_f64(n), .None => interface.j_str("auto") })
+    row.push("scale", interface.j_f64(fixed ?? r.scale))
+    row.push("floor", interface.j_f64(0.50f64))
+    row.push("resolve", pace_json_size(r.size()))
+    row.push("oscillations", interface.j_u64(r.oscillations.to_u64()))
+    row.push("promoteWindows", interface.j_u64(r.promote_windows().to_u64()))
+    row.push("last", r.last.clone())
+    row.push("history", interface.j_list(r.history.clone()))
+    row.push("targetMs", interface.j_f64(r.target_ms))
+    row.push("memory", r.memory.clone())
+    row.push("unhelpedMs", if r.least < 0.0f64 { std.json.Value.Null } else { interface.j_list([interface.j_f64(r.least), interface.j_f64(r.most)]) })
+    row.push("relief", r.relief.summary(true))
+    row.finish()
+}

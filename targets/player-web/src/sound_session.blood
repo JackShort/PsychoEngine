@@ -1,0 +1,380 @@
+/// Real 48 kHz stereo Web Audio session (`WebSoundBank` + `WebSoundProbe`) delegating 1:1 to
+/// `packages/sound` (`GraphBank` + `BankStream` + `bank_mix_render` + `bank_zone_impulse` +
+/// `Conductor` + `Mixer`), unlocking all 11 DSP graph ops, `soundEvents`, `parameters`,
+/// endless/continuous graphs, PCM16 WAV + IMA-ADPCM + RFC 9639 FLAC streaming, audio asset
+/// budgets, partitioned convolution IRs, acoustic zones, 3D binaural/portal/diffraction
+/// spatialization, and deterministic BLAKE3 PCM digests on `wasm32`.
+///
+/// 100% Pure Venom (`caps: []`, zero FFI, zero host imports, Wasm32-clean).
+namespace pe_player_web
+
+pub const WEB_AUDIO_RATE: f64 = 48000.0
+pub const WEB_AUDIO_TICK_FRAMES: u64 = 800u64
+
+/// Converts a game's `world.SoundTransport` active cursors into `sound.NamedSound` entries
+/// for `sound.Conductor.set_named` (mirrors `player-desktop/src/named_sounds.blood`).
+pub fn web_named_sounds(game: world.SoundTransport) -> Vec<sound.NamedSound> {
+    let rows = game.cursors()
+    let out = Vec.with_capacity<sound.NamedSound>(rows.len())
+    for i in 0u64..rows.len() {
+        let c = rows[i]
+        let at: Option<[f64; 3]> = match c.at {
+            .Some(p) => .Some([p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64()])
+            .None => .None
+        }
+        let bus: Option<sound.Bus> = match c.bus {
+            .Some(.Music) => .Some(.Music)
+            .Some(.Ambient) => .Some(.Ambient)
+            .Some(.Effects) => .Some(.Effects)
+            .Some(.Dialogue) => .Some(.Dialogue)
+            .Some(.Ui) => .Some(.Ui)
+            .None => .None
+        }
+        out.push(sound.NamedSound {
+            name: c.instance.clone()
+            cue: c.cue.clone()
+            state: sound.NamedState {
+                playing: c.is_playing()
+                generation: c.generation
+                revision: c.revision
+                tick: c.tick
+                sample: c.source_sample.to_u64()
+                fraction: c.fraction()
+                source_rate: c.source_rate
+                frames: c.frames.to_u64()
+                speed: c.rate
+                looping: c.looping
+                gain: c.gain.to_f64()
+                at
+                bus
+            }
+        })
+    }
+    out
+}
+
+priv fn j_f64_or(v: std.json.Value, key: str, def: f64) -> f64 {
+    match v.get_view(key) {
+        .Some(inner) => inner.as_f64() ?? def
+        .None => def
+    }
+}
+
+priv fn j_bool_or(v: std.json.Value, key: str, def: bool) -> bool {
+    match v.get_view(key) {
+        .Some(.Bool { value }) => value
+        _ => def
+    }
+}
+
+pub struct WebSoundBank {
+    pub config_json: str
+    pub plan_reverb: f32
+    /// Real 1:1 `packages/sound.GraphBank` (matches `origin/main:crates/world/src/audio::Bank`).
+    pub bank: sound.GraphBank
+    /// Persistent 48 kHz live stream (matches `origin/main:crates/world/src/audio::Stream`).
+    pub stream: sound.BankStream
+    /// Last completed offline `mix()` report JSON (cleared on every new `mix()` call).
+    pub last_mix_report: Option<str>
+    /// Live `packages/sound.Conductor` + `Mixer` for `WebGameSession` `feed_tick` / `render_stereo`.
+    pub conductor: sound.Conductor
+    pub mixer: sound.Mixer
+    pub frames_rendered: u64
+    pub last_out: str
+    pub last_pcm: Vec<f32>
+    pub last_err: str
+}
+
+/// Fallible 1:1 constructor matching `origin/main:crates/render/src/audio.rs::SoundBank::new`.
+pub fn WebSoundBank.open(config_json: str) -> Result<WebSoundBank, str> {
+    let raw = if config_json.trim().is_empty() { "{}" } else { config_json.clone() }
+    let bank = sound.GraphBank.compile(raw)?
+    let stream = sound.BankStream.new(bank)
+    let plan = match move sound.SoundPlan.read(raw) {
+        .Ok(p) => move p
+        .Err(_) => sound.SoundPlan.new()
+    }
+    let reverb = pe_math.f32_clamp(plan.reverb.to_f32(), 0.0f32, 1.0f32)
+    let conductor = sound.Conductor.new(move plan, sound.SoundPrefs.new(), WEB_AUDIO_RATE)
+    let mixer = sound.Mixer.new(WEB_AUDIO_RATE, reverb)
+    conductor.scene(.Playing, 0u32)
+    let _ = mixer.obey(mut conductor.orders)
+
+    .Ok(WebSoundBank {
+        config_json: move raw
+        plan_reverb: reverb
+        bank: move bank
+        stream: move stream
+        last_mix_report: .None
+        conductor: move conductor
+        mixer: move mixer
+        frames_rendered: 0u64
+        last_out: ""
+        last_pcm: Vec.new<f32>()
+        last_err: ""
+    })
+}
+
+/// Boxed constructor keeping `WebSoundBank` (~5.5 KiB) off Wasm export stack frames.
+@inline(never)
+pub fn WebSoundBank.open_boxed(config_json: str) -> Result<std.Box<WebSoundBank>, str> {
+    let b = WebSoundBank.open(config_json)?
+    .Ok(std.Box.new(move b))
+}
+
+/// Infallible internal constructor used by `WebGameSession` when opening arbitrary project audio JSON.
+pub fn WebSoundBank.new(config_json: str) -> WebSoundBank {
+    match move WebSoundBank.open(config_json) {
+        .Ok(b) => move b
+        .Err(e) => {
+            let fallback = match move WebSoundBank.open("{}") {
+                .Ok(fb) => move fb
+                .Err(_) => {
+                    let bank = sound.GraphBank.empty()
+                    let stream = sound.BankStream.new(bank)
+                    let conductor = sound.Conductor.new(sound.SoundPlan.new(), sound.SoundPrefs.new(), WEB_AUDIO_RATE)
+                    let mixer = sound.Mixer.new(WEB_AUDIO_RATE, 0.0f32)
+                    WebSoundBank {
+                        config_json: "{}", plan_reverb: 0.0f32, bank: move bank, stream: move stream
+                        last_mix_report: .None, conductor: move conductor, mixer: move mixer
+                        frames_rendered: 0u64, last_out: "", last_pcm: Vec.new<f32>(), last_err: ""
+                    }
+                }
+            }
+            fallback.last_err = e
+            move fallback
+        }
+    }
+}
+
+/// Applies `game.budgets` audio sample limits matching `origin/main::SoundBank::limit_samples`.
+pub fn WebSoundBank.limit_samples(mut b: WebSoundBank, budgets_json: str) -> Result<(), str> {
+    match b.bank.limit_samples(budgets_json) {
+        .Ok(()) => {
+            b.last_err = ""
+            .Ok(())
+        }
+        .Err(e) => {
+            b.last_err = e.clone()
+            .Err(e)
+        }
+    }
+}
+
+/// Decodes and binds a project WAV (PCM16 / IMA-ADPCM) or RFC 9639 FLAC asset via `GraphBank.bind_sample`
+/// and immediately synchronizes file-backed zone IRs into the already-created `BankStream`.
+pub fn WebSoundBank.bind_sample(mut b: WebSoundBank, id: str, bytes: [u8]) -> Result<(), str> {
+    if b.conductor.load_file(id, bytes) is .Ok(_) {
+        let _ = b.mixer.obey(mut b.conductor.orders)
+    }
+    match b.bank.bind_sample(id, bytes) {
+        .Ok(()) => {
+            b.stream.sync_zones(b.bank)
+            b.last_err = ""
+            .Ok(())
+        }
+        .Err(e) => {
+            b.last_err = e.clone()
+            .Err(e)
+        }
+    }
+}
+
+/// Adopts a pre-baked stereo 48 kHz Float32 PCM clip (used by `web/audio-worklet.mjs`).
+pub fn WebSoundBank.bind_clip(mut b: WebSoundBank, id: str, pcm: [f32]) -> Result<(), str> {
+    match b.bank.adopt(id, pcm) {
+        .Ok(()) => {
+            b.last_err = ""
+            .Ok(())
+        }
+        .Err(e) => {
+            b.last_err = e.clone()
+            .Err(e)
+        }
+    }
+}
+
+/// Bakes (or returns cached) finite procedural graph PCM (`frames * 2` floats) via `GraphBank.ensure_clip`.
+pub fn WebSoundBank.clip_pcm(mut b: WebSoundBank, id: str) -> Result<Vec<f32>, str> {
+    match b.bank.ensure_clip(id) {
+        .Ok(idx) => {
+            b.last_err = ""
+            .Ok(b.bank.cache[idx].interleaved())
+        }
+        .Err(e) => {
+            b.last_err = e.clone()
+            .Err(e)
+        }
+    }
+}
+
+/// Returns the JSON metadata (`rate`, `frames`, `channels`, `digest`, `levels`) of a baked finite clip.
+pub fn WebSoundBank.clip_info_json(mut b: WebSoundBank, id: str) -> Result<str, str> {
+    match b.bank.ensure_clip(id) {
+        .Ok(idx) => {
+            let out = b.bank.cache[idx].report_json()
+            b.last_out = out.clone()
+            b.last_err = ""
+            .Ok(move out)
+        }
+        .Err(e) => {
+            b.last_err = e.clone()
+            .Err(e)
+        }
+    }
+}
+
+/// Feeds a tick's events, listener `Ear`, and named sounds from a live `WebGameSession` directly
+/// into `packages/sound` (`Conductor` + `Mixer`).
+pub fn WebSoundBank.feed_tick(
+    mut b: WebSoundBank,
+    tick: u32,
+    scene: sound.SoundScene,
+    news: [sound.SoundNews],
+    move named: Vec<sound.NamedSound>,
+    jumped: bool,
+) {
+    let ended = b.mixer.take_ended()
+    b.conductor.look(b.mixer.frame, b.mixer.frame, ended.view_of())
+    b.conductor.set_named(move named)
+    b.conductor.state(tick, scene, news, jumped)
+    let _ = b.mixer.obey(mut b.conductor.orders)
+}
+
+/// Renders `frames` of interleaved stereo 48 kHz `f32` PCM (`frames * 2` floats) from `packages/sound.Mixer`.
+pub fn WebSoundBank.render_stereo(mut b: WebSoundBank, frames: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(frames * 2u64, 0.0f32)
+    if frames == 0u64 { return out }
+    b.mixer.render(mut out.items.slice_mut(0u64, out.len()), 2u64)
+    b.frames_rendered += frames
+    out
+}
+
+/// Schedules JSON stream events and renders `frames` across separate stereo lanes (`10` or `20` floats/frame).
+pub fn WebSoundBank.stream_buses(mut b: WebSoundBank, events_json: str, frames: u64) -> Result<Vec<f32>, str> {
+    if b.stream.schedule_json(mut b.bank, events_json) is .Err(e) {
+        b.last_err = e.clone()
+        return .Err(e)
+    }
+    match move b.stream.render(b.bank, frames, true) {
+        .Ok(pcm) => {
+            b.frames_rendered += frames
+            b.last_err = ""
+            .Ok(move pcm)
+        }
+        .Err(e) => {
+            b.last_err = e.clone()
+            .Err(e)
+        }
+    }
+}
+
+/// Schedules JSON stream events and renders `frames` as merged interleaved stereo (`frames * 2` floats).
+pub fn WebSoundBank.stream_stereo(mut b: WebSoundBank, events_json: str, frames: u64) -> Result<Vec<f32>, str> {
+    if b.stream.schedule_json(mut b.bank, events_json) is .Err(e) {
+        b.last_err = e.clone()
+        return .Err(e)
+    }
+    match move b.stream.render(b.bank, frames, false) {
+        .Ok(pcm) => {
+            b.frames_rendered += frames
+            b.last_err = ""
+            .Ok(move pcm)
+        }
+        .Err(e) => {
+            b.last_err = e.clone()
+            .Err(e)
+        }
+    }
+}
+
+/// Runs deterministic offline multi-bus mixdown via `sound.bank_mix_render`, caching the full
+/// `Report` JSON (including `voices`, `buses`, `reverb`, `continuous`, `drops`, `digest`) for `report_json()`.
+pub fn WebSoundBank.mix(mut b: WebSoundBank, request_json: str) -> Result<sound.BankMixOutput, str> {
+    b.last_mix_report = .None
+    match move sound.bank_mix_render(mut b.bank, request_json) {
+        .Ok(res) => {
+            b.last_mix_report = .Some(res.report_json.clone())
+            b.last_out = res.report_json.clone()
+            b.last_err = ""
+            .Ok(move res)
+        }
+        .Err(e) => {
+            b.last_err = e.clone()
+            .Err(e)
+        }
+    }
+}
+
+/// Returns the JSON report of the last completed `mix()` call (or `.Err("no completed mix")`).
+pub fn WebSoundBank.report_json(mut b: WebSoundBank) -> Result<str, str> {
+    match b.last_mix_report {
+        .Some(rep) => {
+            let out = rep.clone()
+            b.last_out = out.clone()
+            b.last_err = ""
+            .Ok(move out)
+        }
+        .None => {
+            b.last_err = "no completed mix"
+            .Err("no completed mix")
+        }
+    }
+}
+
+/// Returns the 96,000-frame 4-channel true-stereo acoustic zone impulse response when zones are configured.
+pub fn WebSoundBank.impulse_pcm(b: WebSoundBank) -> Vec<f32> {
+    if !b.bank.routing.zones.is_empty() {
+        return sound.bank_zone_impulse()
+    }
+    Vec.new<f32>()
+}
+
+/// Resets the persistent live `BankStream` back to sample 0.
+pub fn WebSoundBank.reset_stream(mut b: WebSoundBank) {
+    b.frames_rendered = 0u64
+    b.stream = sound.BankStream.new(b.bank)
+    let plan = match move sound.SoundPlan.read(b.config_json) {
+        .Ok(p) => move p
+        .Err(_) => sound.SoundPlan.new()
+    }
+    b.conductor = sound.Conductor.new(move plan, sound.SoundPrefs.new(), WEB_AUDIO_RATE)
+    b.mixer = sound.Mixer.new(WEB_AUDIO_RATE, b.plan_reverb)
+    b.conductor.scene(.Playing, 0u32)
+    let _ = b.mixer.obey(mut b.conductor.orders)
+}
+
+/// Returns the full `GraphBank.inspect_json()` plan (including `samples.{ready, bytes, files, limits}`).
+pub fn WebSoundBank.inspect_json(b: WebSoundBank) -> str {
+    b.bank.inspect_json()
+}
+
+/// Returns the full `BankStream.report_json()` status (including `active[]`, `parameters`, `limits`).
+pub fn WebSoundBank.stream_inspect_json(b: WebSoundBank) -> str {
+    b.stream.report_json(b.bank)
+}
+
+/// Each game or network peer owns an observer on its own sound clock.
+pub struct WebSoundProbe {
+    pub bank: sound.GraphBank
+    pub probe: sound.LiveProbe
+    pub last_out: str = "[]"
+    pub last_err: str = ""
+}
+
+@inline(never)
+pub fn WebSoundProbe.open(config: str) -> Result<Option<std.Box<WebSoundProbe>>, str> {
+    let bank = sound.GraphBank.compile(config)?
+    let .Some(probe) = sound.LiveProbe.new(bank) else { return .Ok(.None) }
+    .Ok(.Some(std.Box.new(WebSoundProbe { bank: move bank, probe: move probe })))
+}
+
+pub fn WebSoundProbe.jump(mut p: WebSoundProbe) {
+    p.probe.jump(p.bank)
+    p.last_out = "[]"
+    p.last_err = ""
+}
+
+pub fn WebSoundProbe.measure(mut p: WebSoundProbe, game: world.Arcade, tick: u32, ear: [f32; 3], events: str) -> Result<str, str> {
+    p.probe.measure(p.bank, game, tick, ear, events)
+}

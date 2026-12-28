@@ -1,0 +1,2781 @@
+/// Real OS TCP/HTTP/RFC 6455 WebSocket host, multi-room dedicated host mux,
+/// live `RoomHostRuntime` (RPC/push/0xB1 binary deltas/lobby/hotpatch/standby),
+/// `StandbyFollower` failover runtime, `HttpHost`, and `JsonLinesServer`.
+///
+/// 1:1 pure-Venom port of `plugins/network/src/{ws,host,dedicated,standby,http,tcp}.rs`
+/// built on Blood structured concurrency (`std.tasks.scope`, `std.tasks.fork`,
+/// `std.sync.Shared<std.sync.Mutex<...>>`) and capability-gated `std.sys.Net`.
+/// Zero library capabilities (`caps: []`), zero `std.Unsafe`, zero FFI, Wasm32-clean.
+namespace pe_network
+
+pub const MAX_WS_PEERS: u64        = 320u64
+pub const MAX_CONNECTIONS: u64     = 512u64
+pub const MAX_WS_CLIENT_FRAME: u64 = 65_536u64
+pub const OUTBOUND_CAPACITY: u64   = 64u64
+pub const INCOMING_CAPACITY: u64   = 512u64
+pub const HTTP_TIMEOUT_MS: u64     = 15_000u64
+
+// ============================================================================
+// 1. Shared Ticket, Subscriber, Outbound Queue & Host State
+// ============================================================================
+
+pub enum WsTicket {
+    Http { reply_id: u64 }
+    WsJson { id: u32, conn_id: u64, invitation: str, datagram: bool }
+    WsBinary { id: u32, conn_id: u64 }
+}
+
+pub struct WsPending {
+    pub ticket: WsTicket
+    pub request: HostRequest
+}
+
+priv struct WsConnQueue {
+    pub conn_id: u64
+    pub out: Vec<WsOut>
+    pub closed: bool
+}
+
+priv struct WsSubscriber {
+    pub invitation: str
+    pub conn_id: u64
+}
+
+priv struct WsDatagramSub {
+    pub invitation: str
+    pub conn_id: u64
+    pub peer_addr: std.sys.SocketAddr
+}
+
+priv struct HttpPendingSlot {
+    pub reply_id: u64
+    pub reply: Option<HostReply>
+}
+
+pub struct WsHostShared {
+    pub room_slug: str
+    pub bind_ip: str
+    pub bind_port: u16
+    pub public_host: Option<str>
+    pub own_origin: str
+    pub prefix: str
+    pub url: str
+    pub ws_url: str
+    pub allow_origins: Vec<str>
+    pub transport_json: Vec<u8>
+    pub datagram_origin: Option<str>
+    pub datagram_info_json: Option<str>
+    pub datagram_port: u16
+    pub active_ws: u64
+    pub active_conns: u64
+    pub next_conn_id: u64
+    pub next_reply_id: u64
+    pub stop: bool
+    priv conns: Vec<WsConnQueue>
+    priv subscribers: Vec<WsSubscriber>
+    priv datagram_subs: Vec<WsDatagramSub>
+    priv http_slots: Vec<HttpPendingSlot>
+    priv incoming: Vec<WsPending>
+}
+
+priv fn WsHostShared.new(
+    room_slug: str,
+    bind_ip: str,
+    bind_port: u16,
+    public_host: Option<str>,
+    own_origin: str,
+    prefix: str,
+    url: str,
+    ws_url: str,
+    move allow_origins: Vec<str>,
+    move transport_json: Vec<u8>,
+    datagram_origin: Option<str>,
+    datagram_info_json: Option<str>,
+    datagram_port: u16,
+) -> WsHostShared {
+    WsHostShared {
+        room_slug: room_slug.clone()
+        bind_ip: bind_ip.clone()
+        bind_port
+        public_host: match public_host { .Some(s) => .Some(s.clone()), .None => .None }
+        own_origin: own_origin.clone()
+        prefix: prefix.clone()
+        url: url.clone()
+        ws_url: ws_url.clone()
+        allow_origins: move allow_origins
+        transport_json: move transport_json
+        datagram_origin: match datagram_origin { .Some(s) => .Some(s.clone()), .None => .None }
+        datagram_info_json: match datagram_info_json { .Some(s) => .Some(s.clone()), .None => .None }
+        datagram_port
+        active_ws: 0u64
+        active_conns: 0u64
+        next_conn_id: 1u64
+        next_reply_id: 1u64
+        stop: false
+        conns: Vec.new<WsConnQueue>()
+        subscribers: Vec.new<WsSubscriber>()
+        datagram_subs: Vec.new<WsDatagramSub>()
+        http_slots: Vec.new<HttpPendingSlot>()
+        incoming: Vec.new<WsPending>()
+    }
+}
+
+priv fn WsHostShared.valid_host(s: WsHostShared, host_opt: Option<str>) -> bool {
+    let .Some(host) = host_opt else { return false }
+    if host.is_empty() || host.len() > 255u64 { return false }
+    let hb: [u8] = host
+    for i in 0u64..hb.len() {
+        if hb[i] <= 32u8 || hb[i] == 127u8 { return false }
+    }
+    if (s.bind_ip == "127.0.0.1" || s.bind_ip == "::1") && s.public_host is .None {
+        return host == "127.0.0.1:${s.bind_port}"
+            || host == "localhost:${s.bind_port}"
+            || host == "[::1]:${s.bind_port}"
+    }
+    if s.public_host is .Some(ph) && ascii_lower(host) == ascii_lower(ph) {
+        return true
+    }
+    host.ends_with(":${s.bind_port}")
+}
+
+priv fn WsHostShared.origin_allowed(s: WsHostShared, origin: str, host_opt: Option<str>) -> bool {
+    if host_opt is .Some(h) {
+        if origin == "http://${h}" || origin == "https://${h}" { return true }
+    }
+    if is_loopback_origin(origin) { return true }
+    for i in 0u64..s.allow_origins.len() {
+        if s.allow_origins[i] == origin { return true }
+    }
+    false
+}
+
+priv fn WsHostShared.allowed_origin(s: WsHostShared, req: HttpRequest) -> Option<str> {
+    let .Some(origin) = req.header("origin") else { return .None }
+    if s.origin_allowed(origin, req.header("host")) { .Some(move origin) } else { .None }
+}
+
+priv fn WsHostShared.enqueue_conn(mut s: WsHostShared, conn_id: u64, move msg: WsOut) -> bool {
+    for i in 0u64..s.conns.len() {
+        if s.conns[i].conn_id == conn_id {
+            if s.conns[i].closed || s.conns[i].out.len() >= OUTBOUND_CAPACITY {
+                return false
+            }
+            s.conns[i].out.push(move msg)
+            return true
+        }
+    }
+    false
+}
+
+priv fn WsHostShared.drain_conn_out(mut s: WsHostShared, conn_id: u64) -> Vec<WsOut> {
+    for i in 0u64..s.conns.len() {
+        if s.conns[i].conn_id == conn_id {
+            return std.mem.replace(mut s.conns[i].out, Vec.new<WsOut>())
+        }
+    }
+    Vec.new<WsOut>()
+}
+
+priv fn WsHostShared.clear_conn_subs(mut s: WsHostShared, conn_id: u64) {
+    let si: u64 = 0u64
+    while si < s.subscribers.len() {
+        if s.subscribers[si].conn_id == conn_id {
+            let last = s.subscribers.len() - 1u64
+            if si != last { s.subscribers.swap(si, last) }
+            s.subscribers.truncate(last)
+        } else {
+            si += 1u64
+        }
+    }
+}
+
+priv fn WsHostShared.register_sub(mut s: WsHostShared, invitation: str, conn_id: u64) {
+    if invitation.is_empty() { return }
+    if invitation == "__lobby__" {
+        for i in 0u64..s.subscribers.len() {
+            if s.subscribers[i].invitation == invitation && s.subscribers[i].conn_id == conn_id {
+                return
+            }
+        }
+        s.subscribers.push(WsSubscriber { invitation: invitation.clone(), conn_id })
+        return
+    }
+    for i in 0u64..s.subscribers.len() {
+        if s.subscribers[i].invitation == invitation {
+            s.subscribers[i].conn_id = conn_id
+            return
+        }
+    }
+    s.subscribers.push(WsSubscriber { invitation: invitation.clone(), conn_id })
+}
+
+priv fn WsHostShared.has_sub(s: WsHostShared, invitation: str) -> bool {
+    for i in 0u64..s.subscribers.len() {
+        if s.subscribers[i].invitation == invitation { return true }
+    }
+    false
+}
+
+priv fn WsHostShared.sub_holds(s: WsHostShared, invitation: str, conn_id: u64) -> bool {
+    for i in 0u64..s.subscribers.len() {
+        if s.subscribers[i].invitation == invitation && s.subscribers[i].conn_id == conn_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn WsHostShared.sub_conn(s: WsHostShared, invitation: str) -> Option<u64> {
+    for i in 0u64..s.subscribers.len() {
+        if s.subscribers[i].invitation == invitation { return .Some(s.subscribers[i].conn_id) }
+    }
+    .None
+}
+
+priv fn WsHostShared.rekey_sub(mut s: WsHostShared, old_inv: str, new_inv: str) {
+    for i in 0u64..s.subscribers.len() {
+        if s.subscribers[i].invitation == old_inv {
+            s.subscribers[i].invitation = new_inv.clone()
+        }
+    }
+    for i in 0u64..s.datagram_subs.len() {
+        if s.datagram_subs[i].invitation == old_inv {
+            s.datagram_subs[i].invitation = new_inv.clone()
+        }
+    }
+}
+
+priv fn WsHostShared.remove_conn(mut s: WsHostShared, conn_id: u64) {
+    let ci: u64 = 0u64
+    while ci < s.conns.len() {
+        if s.conns[ci].conn_id == conn_id {
+            let last = s.conns.len() - 1u64
+            if ci != last { s.conns.swap(ci, last) }
+            s.conns.truncate(last)
+            break
+        }
+        ci += 1u64
+    }
+    let si: u64 = 0u64
+    while si < s.subscribers.len() {
+        if s.subscribers[si].conn_id == conn_id {
+            let last = s.subscribers.len() - 1u64
+            if si != last { s.subscribers.swap(si, last) }
+            s.subscribers.truncate(last)
+        } else {
+            si += 1u64
+        }
+    }
+    let di: u64 = 0u64
+    while di < s.datagram_subs.len() {
+        if s.datagram_subs[di].conn_id == conn_id {
+            let last = s.datagram_subs.len() - 1u64
+            if di != last { s.datagram_subs.swap(di, last) }
+            s.datagram_subs.truncate(last)
+        } else {
+            di += 1u64
+        }
+    }
+}
+
+priv fn WsHostShared.push_incoming(mut s: WsHostShared, move item: WsPending) -> bool {
+    if s.incoming.len() >= INCOMING_CAPACITY { return false }
+    s.incoming.push(move item)
+    true
+}
+
+priv fn WsHostShared.pop_incoming(mut s: WsHostShared) -> Option<WsPending> {
+    if s.incoming.is_empty() { return .None }
+    let i: u64 = 0u64
+    while i + 1u64 < s.incoming.len() {
+        s.incoming.swap(i, i + 1u64)
+        i += 1u64
+    }
+    match try s.incoming.pop() {
+        .Ok(p) => .Some(move p)
+        .Err(_) => .None
+    }
+}
+
+// ============================================================================
+// 2. WsHost Config, Bound Server, Handle & Real OS TCP/HTTP/WS Loop
+// ============================================================================
+
+pub struct WsHostConfig {
+    pub room_slug: str
+    pub bind_addr: str
+    pub public_url: Option<str>
+    pub allow_origins: Vec<str>
+    pub lobby: bool
+    pub spectators: bool
+    pub enable_udp_datagrams: bool
+    pub datagram_loss_percent: u32
+}
+
+pub fn WsHostConfig.local(room_slug: str) -> WsHostConfig {
+    WsHostConfig {
+        room_slug: room_slug.clone()
+        bind_addr: "127.0.0.1:0"
+        public_url: .None
+        allow_origins: Vec.new<str>()
+        lobby: false
+        spectators: false
+        enable_udp_datagrams: false
+        datagram_loss_percent: 0u32
+    }
+}
+
+pub fn WsHostConfig.local_lobby(room_slug: str) -> WsHostConfig {
+    let c = WsHostConfig.local(room_slug)
+    c.lobby = true
+    c.spectators = true
+    c
+}
+
+/// Handle used by the room authority loop to receive requests, reply, push deltas, and stop the server.
+pub linear struct WsHostHandle {
+    pub url: str
+    pub ws_url: str
+    pub port: u16
+    pub datagram_port: u16
+    pub datagram_info_json: Option<str>
+    pub shared: std.sync.Shared<std.sync.Mutex<WsHostShared>>
+}
+
+/// Bound OS listener half moved into a structured-concurrency `fork` task.
+pub linear struct WsHostServer {
+    pub listener: std.os.Fd
+    pub udp_peer: Option<OsUdpDatagramPeer>
+    pub shared: std.sync.Shared<std.sync.Mutex<WsHostShared>>
+}
+
+pub fn WsHost.bind(cfg: WsHostConfig) -> (WsHostServer, WsHostHandle) needs { std.sys.Net } fails { NetworkError } {
+    let addr = parse_socket_addr(cfg.bind_addr)?
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32, v6_only: .None }) catch {
+        _ => fail net_err("cannot bind WebSocket listener on ${cfg.bind_addr}")
+    }
+    let nb = try std.sys.Net.set_nonblocking(listener, true)
+    if nb is .Err(_) {
+        std.sys.Net.close_quiet(move listener)
+        fail net_err("cannot set WebSocket listener non-blocking")
+    }
+    let actual_port = std.sys.Net.local_port(listener) catch {
+        _ => { std.sys.Net.close_quiet(move listener); fail net_err("cannot query listener local port") }
+    }
+    let bind_ip = match addr {
+        .V4 { ip, .. } => {
+            if ip == std.sys.Ipv4Addr.UNSPECIFIED { "127.0.0.1" } else { ip.text() }
+        }
+        .V6 { .. } => "::1"
+    }
+    let host_port = if bind_ip == "::1" { "[::1]:${actual_port}" } else { "${bind_ip}:${actual_port}" }
+    let base_http = "http://${host_port}"
+    let base_ws = "ws://${host_port}"
+    let public_host: Option<str> = .None
+    if cfg.public_url is .Some(pub_raw) {
+        let trimmed = pub_raw.trim()
+        if trimmed.starts_with("https://") {
+            let rest = str_slice_from(trimmed, 8u64)
+            base_http = trimmed.clone()
+            base_ws = "wss://${rest}"
+            let h = match str_find_byte(rest, 47u8) { .Some(i) => str_slice_range(rest, 0u64, i), .None => rest }
+            public_host = .Some(move h)
+        } else if trimmed.starts_with("http://") {
+            let rest = str_slice_from(trimmed, 7u64)
+            base_http = trimmed.clone()
+            base_ws = "ws://${rest}"
+            let h = match str_find_byte(rest, 47u8) { .Some(i) => str_slice_range(rest, 0u64, i), .None => rest }
+            public_host = .Some(move h)
+        }
+    }
+    let prefix = "/${cfg.room_slug}/"
+    let url = "${base_http}${prefix}"
+    let ws_url = "${base_ws}${prefix}ws"
+    let own_origin = base_http.clone()
+
+    let dg_port: u16 = 0u16
+    let dg_origin: Option<str> = .None
+    let dg_info: Option<str> = .None
+    let udp_peer: Option<OsUdpDatagramPeer> = if cfg.enable_udp_datagrams {
+        let up = OsUdpDatagramPeer.bind(std.sys.SocketAddr.localhost(0u16), cfg.datagram_loss_percent) catch {
+            e => { std.sys.Net.close_quiet(move listener); fail e }
+        }
+        dg_port = up.local_port
+        let durl = "https://${bind_ip}:${dg_port}${prefix}wt"
+        let cert_h = cert_hash_base64("cert:${cfg.room_slug}:${dg_port}")
+        dg_origin = .Some("https://${bind_ip}:${dg_port}")
+        dg_info = .Some("{\"url\":${json_str_lit(durl)},\"port\":${dg_port},\"certificateHashes\":[${json_str_lit(cert_h)}],\"maxFrameBytes\":${DATAGRAM_MAX_FRAME}}")
+        .Some(move up)
+    } else {
+        .None
+    }
+
+    let tj = match dg_info {
+        .Some(di) => "{\"transport\":\"ws\",\"wsPath\":\"./ws\",\"wsUrl\":${json_str_lit(ws_url)},\"push\":true,\"binaryDelta\":true,\"lobby\":${cfg.lobby},\"spectators\":${cfg.spectators},\"datagram\":${di}}"
+        .None => "{\"transport\":\"ws\",\"wsPath\":\"./ws\",\"wsUrl\":${json_str_lit(ws_url)},\"push\":true,\"binaryDelta\":true,\"lobby\":${cfg.lobby},\"spectators\":${cfg.spectators}}"
+    }
+    let tjb: [u8] = tj
+    let tj_vec = Vec.with_capacity<u8>(tjb.len())
+    push_bytes(mut tj_vec, tjb)
+
+    let allow = Vec.with_capacity<str>(cfg.allow_origins.len())
+    for i in 0u64..cfg.allow_origins.len() { allow.push(cfg.allow_origins[i].clone()) }
+
+    let st = WsHostShared.new(
+        cfg.room_slug, bind_ip, actual_port, public_host, own_origin, prefix, url.clone(), ws_url.clone(),
+        move allow, move tj_vec, dg_origin, dg_info, dg_port,
+    )
+    let shared = std.sync.Shared.new_mutex<WsHostShared>(move st)
+    let shared2 = std.sync.Shared.share<std.sync.Mutex<WsHostShared>>(shared)
+
+    let server = WsHostServer { listener: move listener, udp_peer: move udp_peer, shared: move shared }
+    let handle = WsHostHandle {
+        url: move url
+        ws_url: move ws_url
+        port: actual_port
+        datagram_port: dg_port
+        datagram_info_json: move dg_info
+        shared: move shared2
+    }
+    (move server, move handle)
+}
+
+priv fn json_u32_field(val: std.json.Value, key: str) -> Option<u32> {
+    match val {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    if values[i] is .Number { value } {
+                        let n = parse_u64_decimal(value.text) catch { _ => return .None }
+                        if n <= 0xFFFF_FFFFu64 { return .Some(n.to_u32()) }
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn json_str_field(val: std.json.Value, key: str) -> Option<str> {
+    match val {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    if values[i] is .Str { value } { return .Some(value.clone()) }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn json_bool_field(val: std.json.Value, key: str) -> Option<bool> {
+    match val {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    if values[i] is .Bool { value } { return .Some(value) }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn json_raw_field(val: std.json.Value, key: str) -> Option<str> {
+    match val {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    return .Some(canonical_json_value(values[i]))
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn handle_ws_text_frame_shared(
+    payload: [u8],
+    conn_id: u64,
+    shared: view std.sync.Shared<std.sync.Mutex<WsHostShared>>,
+) {
+    let text = utf8_from_slice(payload) catch { _ => {
+        std.sync.Shared.with_mutex(shared, |mut st| {
+            let _ = st.enqueue_conn(conn_id, .Text { text: "{\"type\":\"error\",\"message\":\"invalid utf8 frame\"}" })
+        })
+        return
+    } }
+    let val = std.json.Value.parse(text) catch { _ => {
+        std.sync.Shared.with_mutex(shared, |mut st| {
+            let _ = st.enqueue_conn(conn_id, .Text { text: "{\"type\":\"error\",\"message\":\"invalid json frame\"}" })
+        })
+        return
+    } }
+    let kind = json_str_field(val, "type").unwrap_or("")
+    if kind == "ping" {
+        let t_raw = json_raw_field(val, "t").unwrap_or("null")
+        let reply = "{\"type\":\"pong\",\"t\":${t_raw}}"
+        std.sync.Shared.with_mutex(shared, |mut st| {
+            let _ = st.enqueue_conn(conn_id, .Text { text: move reply })
+        })
+    } else if kind == "req" {
+        let .Some(id) = json_u32_field(val, "id") else { return }
+        let invitation = json_str_field(val, "invitation").unwrap_or("")
+        let msg_raw = json_raw_field(val, "message").unwrap_or("{}")
+        let mb: [u8] = msg_raw
+        let body = Vec.with_capacity<u8>(mb.len())
+        push_bytes(mut body, mb)
+        let ticket = WsTicket.WsJson { id, conn_id, invitation: invitation.clone(), datagram: false }
+        let pending = WsPending { ticket: move ticket, request: .Message { invitation: move invitation, body: move body } }
+        std.sync.Shared.with_mutex(shared, |mut st| {
+            if !st.push_incoming(move pending) {
+                let _ = st.enqueue_conn(conn_id, .Text {
+                    text: "{\"type\":\"res\",\"id\":${id},\"status\":503,\"body\":{\"message\":\"The game host is busy.\"}}"
+                })
+            }
+        })
+    } else if kind == "media" {
+        let .Some(id) = json_u32_field(val, "id") else { return }
+        let invitation = json_str_field(val, "invitation")
+        let path = json_str_field(val, "path").unwrap_or("")
+        let ticket = WsTicket.WsBinary { id, conn_id }
+        let pending = WsPending { ticket: move ticket, request: .Read { invitation: move invitation, path: move path } }
+        std.sync.Shared.with_mutex(shared, |mut st| {
+            if !st.push_incoming(move pending) {
+                let bin = encode_binary_media(id, 503u16, "text/plain", b"busy")
+                let _ = st.enqueue_conn(conn_id, .Binary { data: move bin })
+            }
+        })
+    } else if kind == "datagrams" && json_bool_field(val, "on") == .Some(false) {
+        let invitation = json_str_field(val, "invitation").unwrap_or("")
+        std.sync.Shared.with_mutex(shared, |mut st| {
+            if st.sub_holds(invitation, conn_id) {
+                let di: u64 = 0u64
+                while di < st.datagram_subs.len() {
+                    if st.datagram_subs[di].invitation == invitation {
+                        let last = st.datagram_subs.len() - 1u64
+                        if di != last { st.datagram_subs.swap(di, last) }
+                        st.datagram_subs.truncate(last)
+                    } else {
+                        di += 1u64
+                    }
+                }
+            }
+        })
+    } else {
+        std.sync.Shared.with_mutex(shared, |mut st| {
+            let _ = st.enqueue_conn(conn_id, .Text { text: "{\"type\":\"error\",\"message\":\"unsupported frame type\"}" })
+        })
+    }
+}
+
+priv fn write_ws_out_fd(fd: std.os.Fd, move msg: WsOut) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let empty_mask: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    match move msg {
+        .Text { text } => {
+            let tb: [u8] = text
+            let wire = ws_write_frame(.Text, tb, false, empty_mask)
+            (try net_write_all(fd, wire.view_of(), 5000u64)).is_ok()
+        }
+        .Binary { data } => {
+            let wire = ws_write_frame(.Binary, data.view_of(), false, empty_mask)
+            (try net_write_all(fd, wire.view_of(), 5000u64)).is_ok()
+        }
+        .Pong { data } => {
+            let wire = ws_write_frame(.Pong, data.view_of(), false, empty_mask)
+            (try net_write_all(fd, wire.view_of(), 5000u64)).is_ok()
+        }
+        .Close { code } => {
+            let wire = ws_write_close_frame(code, false, empty_mask)
+            let _ = try net_write_all(fd, wire.view_of(), 1000u64)
+            false
+        }
+    }
+}
+
+priv fn serve_ws_peer(
+    move fd: std.os.Fd,
+    move leftover: Vec<u8>,
+    move shared: std.sync.Shared<std.sync.Mutex<WsHostShared>>,
+) needs { std.sys.Net, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move fd)
+    defer std.sync.Shared.release_mutex<WsHostShared>(move shared)
+
+    let conn_id: u64 = std.sync.Shared.with_mutex(shared, |mut st| {
+        let id = st.next_conn_id
+        st.next_conn_id += 1u64
+        st.conns.push(WsConnQueue { conn_id: id, out: Vec.new<WsOut>(), closed: false })
+        id
+    })
+    defer std.sync.Shared.with_mutex(shared, |mut st| {
+        st.remove_conn(conn_id)
+        if st.active_ws > 0u64 { st.active_ws -= 1u64 }
+    })
+
+    let parser = WsFrameParser.new(MAX_WS_CLIENT_FRAME, true)
+    if !leftover.is_empty() { parser.push(leftover.view_of()) }
+
+    loop {
+        let (should_stop, out_batch) = std.sync.Shared.with_mutex(shared, |mut st| {
+            (st.stop, st.drain_conn_out(conn_id))
+        })
+        let did_work: bool = false
+        for i in 0u64..out_batch.len() {
+            did_work = true
+            let item = std.mem.replace(mut out_batch[i], WsOut.Pong { data: Vec.new<u8>() })
+            if !write_ws_out_fd(fd, move item) {
+                return
+            }
+        }
+        if should_stop {
+            let _ = write_ws_out_fd(fd, .Close { code: 1001u16 })
+            return
+        }
+
+        let rx = try net_try_recv(fd, 8192u64)
+        match rx {
+            .Ok(.Some(chunk)) => {
+                did_work = true
+                parser.push(chunk.view_of())
+                loop {
+                    let nf = try parser.next_frame()
+                    match nf {
+                        .Ok(.Some(frame)) => {
+                            if frame.opcode == .Close {
+                                let _ = write_ws_out_fd(fd, .Close { code: 1000u16 })
+                                return
+                            } else if frame.opcode == .Ping {
+                                if !write_ws_out_fd(fd, .Pong { data: move frame.payload }) { return }
+                            } else if frame.opcode == .Pong {
+                                // ignore pong
+                            } else if frame.opcode == .Binary {
+                                let _ = write_ws_out_fd(fd, .Close { code: 1003u16 })
+                                return
+                            } else if frame.opcode == .Text {
+                                handle_ws_text_frame_shared(frame.payload.view_of(), conn_id, shared)
+                            }
+                        }
+                        .Ok(.None) => break
+                        .Err(_) => {
+                            let _ = write_ws_out_fd(fd, .Close { code: 1002u16 })
+                            return
+                        }
+                    }
+                }
+            }
+            .Ok(.None) => {}
+            .Err(_) => return
+        }
+        if !did_work {
+            std.sys.Clock.sleep(std.time.millis(1i64))
+        }
+    }
+}
+
+priv fn serve_room_conn(
+    move fd: std.os.Fd,
+    move shared: std.sync.Shared<std.sync.Mutex<WsHostShared>>,
+) needs { std.sys.Net, std.sys.Clock } {
+    let parsed = try read_http_request_fd(fd, HTTP_TIMEOUT_MS)
+    let .Ok((req, leftover)) = move parsed else {
+        std.sys.Net.close_quiet(move fd)
+        std.sync.Shared.release_mutex<WsHostShared>(move shared)
+        return
+    }
+    let path_only = req.path_only()
+    let (valid_host, prefix, cors, dg_origin, transport_json) = std.sync.Shared.with_mutex(shared, |mut st| {
+        let tj = Vec.with_capacity<u8>(st.transport_json.len())
+        push_bytes(mut tj, st.transport_json.view_of())
+        let dgo: Option<str> = match st.datagram_origin { .Some(o) => .Some(o.clone()), .None => .None }
+        (st.valid_host(req.header("host")), st.prefix.clone(), st.allowed_origin(req), move dgo, move tj)
+    })
+
+    if !valid_host || !path_only.starts_with(prefix) {
+        let resp = encode_http_response(404u16, "application/json", security_headers(.None).view_of(), b"{\"message\":\"The host could not find this room or invitation.\"}")
+        let _ = try net_write_all(fd, resp.view_of(), 5000u64)
+        std.sys.Net.close_quiet(move fd)
+        std.sync.Shared.release_mutex<WsHostShared>(move shared)
+        return
+    }
+    let rel = str_slice_from(path_only, prefix.len())
+
+    // CORS preflight
+    if req.method == "OPTIONS" {
+        let status: u16 = if cors is .Some(_) { 204u16 } else { 403u16 }
+        let resp = encode_http_response(status, "text/plain", security_headers(cors).view_of(), b"")
+        let _ = try net_write_all(fd, resp.view_of(), 5000u64)
+        std.sys.Net.close_quiet(move fd)
+        std.sync.Shared.release_mutex<WsHostShared>(move shared)
+        return
+    }
+
+    // RFC 6455 WebSocket upgrade on `/<room>/ws`
+    if rel == "ws" && req.is_websocket_upgrade() {
+        if req.header("origin") is .Some(_) && cors is .None {
+            let resp = encode_http_response(403u16, "text/plain", security_headers(.None).view_of(), b"origin rejected")
+            let _ = try net_write_all(fd, resp.view_of(), 5000u64)
+            std.sys.Net.close_quiet(move fd)
+            std.sync.Shared.release_mutex<WsHostShared>(move shared)
+            return
+        }
+        let admitted = std.sync.Shared.with_mutex(shared, |mut st| {
+            if st.active_ws >= MAX_WS_PEERS { false } else { st.active_ws += 1u64; true }
+        })
+        if !admitted {
+            let resp = encode_http_response(503u16, "text/plain", security_headers(.None).view_of(), b"room full")
+            let _ = try net_write_all(fd, resp.view_of(), 5000u64)
+            std.sys.Net.close_quiet(move fd)
+            std.sync.Shared.release_mutex<WsHostShared>(move shared)
+            return
+        }
+        let key = req.header("sec-websocket-key").unwrap_or("")
+        let upg = encode_ws_upgrade_response(key)
+        if (try net_write_all(fd, upg.view_of(), 5000u64)).is_err() {
+            std.sync.Shared.with_mutex(shared, |mut st| { if st.active_ws > 0u64 { st.active_ws -= 1u64 } })
+            std.sys.Net.close_quiet(move fd)
+            std.sync.Shared.release_mutex<WsHostShared>(move shared)
+            return
+        }
+        serve_ws_peer(move fd, move leftover, move shared)
+        return
+    }
+
+    let policy = content_policy_with_datagram(dg_origin)
+    let hdrs = policy_headers(policy, cors)
+    if req.method == "GET" && rel == "transport.json" {
+        let resp = encode_http_response(200u16, "application/json", hdrs.view_of(), transport_json.view_of())
+        let _ = try net_write_all(fd, resp.view_of(), 5000u64)
+        std.sys.Net.close_quiet(move fd)
+        std.sync.Shared.release_mutex<WsHostShared>(move shared)
+        return
+    }
+
+    let invitation: Option<str> = match req.header("authorization") {
+        .Some(auth) => if auth.starts_with("Bearer ") { .Some(str_slice_from(auth, 7u64)) } else { .None }
+        .None => .None
+    }
+    let host_req: HostRequest = if req.method == "GET" {
+        .Read { invitation: move invitation, path: move rel }
+    } else if req.method == "POST" && rel == "messages"
+        && (req.header("origin") is .None || cors is .Some(_))
+        && req.header("content-type") == .Some("application/json")
+        && invitation is .Some(inv)
+    {
+        .Message { invitation: move inv, body: move req.body }
+    } else {
+        .Invalid
+    }
+
+    let reply_id_opt: Option<u64> = std.sync.Shared.with_mutex(shared, |mut st| {
+        let rid = st.next_reply_id
+        st.next_reply_id += 1u64
+        st.http_slots.push(HttpPendingSlot { reply_id: rid, reply: .None })
+        if st.push_incoming(WsPending { ticket: .Http { reply_id: rid }, request: move host_req }) {
+            Option<u64>.Some(rid)
+        } else {
+            Option<u64>.None
+        }
+    })
+    let .Some(rid) = reply_id_opt else {
+        let resp = encode_http_response(503u16, "application/json", hdrs.view_of(), b"{\"message\":\"The game host is busy.\"}")
+        let _ = try net_write_all(fd, resp.view_of(), 5000u64)
+        std.sys.Net.close_quiet(move fd)
+        std.sync.Shared.release_mutex<WsHostShared>(move shared)
+        return
+    }
+
+    let deadline = std.sys.Clock.now() + HTTP_TIMEOUT_MS * 1_000_000u64
+    let reply_opt: Option<HostReply> = .None
+    while std.sys.Clock.now() < deadline {
+        let (done, stopped) = std.sync.Shared.with_mutex(shared, |mut st| {
+            let found: Option<HostReply> = .None
+            for i in 0u64..st.http_slots.len() {
+                if st.http_slots[i].reply_id == rid && st.http_slots[i].reply is .Some(_) {
+                    let r = st.http_slots[i].reply.take()
+                    let last = st.http_slots.len() - 1u64
+                    if i != last { st.http_slots.swap(i, last) }
+                    st.http_slots.truncate(last)
+                    found = move r
+                    break
+                }
+            }
+            (move found, st.stop)
+        })
+        if done is .Some(r) { reply_opt = .Some(move r); break }
+        if stopped { break }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+    let resp = match reply_opt {
+        .Some(r) => encode_http_response(r.status, r.content_type, hdrs.view_of(), r.body.view_of())
+        .None => encode_http_response(503u16, "application/json", hdrs.view_of(), b"{\"message\":\"The game host is busy.\"}")
+    }
+    let _ = try net_write_all(fd, resp.view_of(), 5000u64)
+    std.sys.Net.close_quiet(move fd)
+    std.sync.Shared.release_mutex<WsHostShared>(move shared)
+}
+
+priv linear struct WsConnJob {
+    pub fd: std.os.Fd
+    pub shared: std.sync.Shared<std.sync.Mutex<WsHostShared>>
+}
+
+priv fn WsConnJob.drop_unused(move j: WsConnJob) needs { std.sys.Net } {
+    let WsConnJob { fd, shared } = move j
+    std.sys.Net.close_quiet(move fd)
+    std.sync.Shared.release_mutex<WsHostShared>(move shared)
+}
+
+/// Runs the real TCP accept loop + optional UDP `0xD1` datagram loop until `WsHostHandle.stop()` is called.
+pub fn WsHostServer.serve(move srv: WsHostServer) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let WsHostServer { listener, udp_peer, shared } = move srv
+    let jobs = std.sync.Channel.new<WsConnJob>(128u64)
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            let stopped = std.sync.Shared.with_mutex(shared, |mut st| { st.stop })
+            if stopped { break }
+
+            let accepted = try std.sys.Net.accept_nonblocking(listener)
+            match move accepted {
+                .Ok(cfd) => {
+                    let s_clone = std.sync.Shared.share<std.sync.Mutex<WsHostShared>>(shared)
+                    match jobs.try_send(WsConnJob { fd: move cfd, shared: move s_clone }) {
+                        .Ok(_) => {
+                            let t = fork {
+                                match jobs.try_recv() {
+                                    .Ok(job) => {
+                                        let WsConnJob { fd: jfd, shared: jsh } = move job
+                                        serve_room_conn(move jfd, move jsh)
+                                    }
+                                    .Err(_) => {}
+                                }
+                            }
+                            workers.push_linear(move t)
+                        }
+                        .Err(back) => match move back {
+                            .Full { item } => WsConnJob.drop_unused(move item)
+                            .Closed { item } => WsConnJob.drop_unused(move item)
+                        }
+                    }
+                }
+                .Err(_) => {
+                    // Pump optional UDP 0xD1 datagram peer on the same non-blocking loop!
+                    udp_peer = match move udp_peer {
+                        .Some(up) => {
+                            if up.try_recv_frame() is .Some((from_addr, frame)) {
+                                let text = utf8_from_slice(frame.view_of()) catch { _ => "" }
+                                if !text.is_empty() {
+                                    if (try std.json.Value.parse(text)) is .Ok(val) {
+                                        let kind = json_str_field(val, "type").unwrap_or("")
+                                        if kind == "hello" {
+                                            let inv = json_str_field(val, "invitation").unwrap_or("")
+                                            let ok = std.sync.Shared.with_mutex(shared, |mut st| {
+                                                if !inv.is_empty() && st.has_sub(inv) {
+                                                    let cid = st.sub_conn(inv).unwrap_or(0u64)
+                                                    st.datagram_subs.push(WsDatagramSub { invitation: inv.clone(), conn_id: cid, peer_addr: from_addr })
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            })
+                                            let rep = "{\"type\":\"hello\",\"ok\":${ok}}"
+                                            let rb: [u8] = rep
+                                            let _ = up.send_frame(from_addr, rb)
+                                        } else if kind == "ping" {
+                                            let t_raw = json_raw_field(val, "t").unwrap_or("null")
+                                            let rep = "{\"type\":\"pong\",\"t\":${t_raw}}"
+                                            let rb: [u8] = rep
+                                            let _ = up.send_frame(from_addr, rb)
+                                        }
+                                    }
+                                }
+                            }
+                            .Some(move up)
+                        }
+                        .None => .None
+                    }
+                    std.sys.Clock.sleep(std.time.millis(1i64))
+                }
+            }
+        }
+        for task in move workers { task.join_ok() }
+    }
+    for rem in move std.sync.Channel.into_vec(move jobs) { WsConnJob.drop_unused(move rem) }
+    std.sys.Net.close_quiet(move listener)
+    match move udp_peer {
+        .Some(up) => up.close()
+        .None => ()
+    }
+    std.sync.Shared.release_mutex<WsHostShared>(move shared)
+}
+
+pub fn WsHostHandle.receive(h: WsHostHandle, timeout_ms: u64) -> Option<WsPending> needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        let got = std.sync.Shared.with_mutex(h.shared, |mut st| { st.pop_incoming() })
+        if got is .Some(p) { return .Some(move p) }
+        if std.sys.Clock.now() >= deadline { return .None }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+}
+
+pub fn WsHostHandle.respond(h: WsHostHandle, move ticket: WsTicket, move reply: HostReply) {
+    std.sync.Shared.with_mutex(h.shared, |mut st| {
+        match move ticket {
+            .Http { reply_id } => {
+                for i in 0u64..st.http_slots.len() {
+                    if st.http_slots[i].reply_id == reply_id {
+                        st.http_slots[i].reply = .Some(move reply)
+                        break
+                    }
+                }
+            }
+            .WsJson { id, conn_id, invitation, datagram: _ } => {
+                if reply.content_type == BINARY_DELTA_MIME {
+                    if reply.status == 200u16 && !invitation.is_empty() {
+                        st.register_sub(invitation, conn_id)
+                    }
+                    let _ = st.enqueue_conn(conn_id, .Binary { data: move reply.body })
+                } else {
+                    let body_s = std.text.from_utf8_lossy(reply.body.view_of())
+                    if reply.status == 200u16 {
+                        if (try std.json.Value.parse(body_s)) is .Ok(v) {
+                            if json_bool_field(v, "left").unwrap_or(false) {
+                                st.clear_conn_subs(conn_id)
+                            } else if json_str_field(v, "invitation") is .Some(new_inv) && !new_inv.is_empty() {
+                                st.clear_conn_subs(conn_id)
+                                st.register_sub(new_inv, conn_id)
+                            } else if json_str_field(v, "subscription") is .Some(sub_key) && !sub_key.is_empty() {
+                                st.register_sub(sub_key, conn_id)
+                            } else if !invitation.is_empty() {
+                                st.register_sub(invitation, conn_id)
+                            }
+                        } else if !invitation.is_empty() {
+                            st.register_sub(invitation, conn_id)
+                        }
+                    }
+                    let json_body = if body_s.is_empty() { "null" } else { body_s }
+                    let msg = "{\"type\":\"res\",\"id\":${id},\"status\":${reply.status},\"body\":${json_body}}"
+                    let _ = st.enqueue_conn(conn_id, .Text { text: move msg })
+                }
+            }
+            .WsBinary { id, conn_id } => {
+                let bin = encode_binary_media(id, reply.status, reply.content_type, reply.body.view_of())
+                let _ = st.enqueue_conn(conn_id, .Binary { data: move bin })
+            }
+        }
+    })
+}
+
+pub fn WsHostHandle.has_subscriber(h: WsHostHandle, invitation: str) -> bool {
+    std.sync.Shared.with_mutex(h.shared, |mut st| { st.has_sub(invitation) })
+}
+
+pub fn WsHostHandle.rekey_subscriber(h: WsHostHandle, old_inv: str, new_inv: str) {
+    std.sync.Shared.with_mutex(h.shared, |mut st| { st.rekey_sub(old_inv, new_inv) })
+}
+
+pub fn WsHostHandle.push(h: WsHostHandle, invitation: str, move reply: HostReply) -> bool {
+    std.sync.Shared.with_mutex(h.shared, |mut st| {
+        let targets = Vec.new<u64>()
+        for i in 0u64..st.subscribers.len() {
+            if st.subscribers[i].invitation == invitation {
+                targets.push(st.subscribers[i].conn_id)
+            }
+        }
+        if targets.is_empty() { return false }
+        let pushed_any: bool = false
+        if reply.content_type == BINARY_DELTA_MIME {
+            for ti in 0u64..targets.len() {
+                let copy = Vec.with_capacity<u8>(reply.body.len())
+                push_bytes(mut copy, reply.body.view_of())
+                if st.enqueue_conn(targets[ti], .Binary { data: move copy }) { pushed_any = true }
+            }
+        } else {
+            let body_s = std.text.from_utf8_lossy(reply.body.view_of())
+            let json_body = if body_s.is_empty() { "null" } else { body_s }
+            let msg = "{\"type\":\"push\",\"body\":${json_body}}"
+            for ti in 0u64..targets.len() {
+                if st.enqueue_conn(targets[ti], .Text { text: msg.clone() }) { pushed_any = true }
+            }
+        }
+        pushed_any
+    })
+}
+
+pub fn WsHostHandle.stop(h: WsHostHandle) {
+    std.sync.Shared.with_mutex(h.shared, |mut st| { st.stop = true })
+}
+
+pub fn WsHostHandle.release(move h: WsHostHandle) {
+    let WsHostHandle { url: _, ws_url: _, port: _, datagram_port: _, datagram_info_json: _, shared } = move h
+    std.sync.Shared.with_mutex(shared, |mut st| { st.stop = true })
+    std.sync.Shared.release_mutex<WsHostShared>(move shared)
+}
+
+// ============================================================================
+// 3. Multi-Room Single-Port Dedicated Host Mux (`ws.rs::WsMultiRoomHost` + `dedicated.rs`)
+// ============================================================================
+
+priv struct MuxRoomEntry {
+    pub slug: str
+    pub lobby: bool
+    pub spectators: bool
+    pub shared: std.sync.Shared<std.sync.Mutex<WsHostShared>>
+}
+
+priv struct MuxHostInner {
+    pub bind_ip: str
+    pub bind_port: u16
+    pub base_http: str
+    pub base_ws: str
+    pub draining: bool
+    pub stop: bool
+    pub slugs: Vec<str>
+    pub urls: Vec<str>
+    pub ws_urls: Vec<str>
+    pub lobbies: Vec<bool>
+    pub specs: Vec<bool>
+}
+
+pub linear struct WsMultiRoomServer {
+    pub listener: std.os.Fd
+    pub meta: std.sync.Shared<std.sync.Mutex<MuxHostInner>>
+    priv rooms: Vec<MuxRoomEntry>
+}
+
+pub linear struct WsMultiRoomHandle {
+    pub base_http: str
+    pub base_ws: str
+    pub port: u16
+    pub rooms_url: str
+    pub healthz_url: str
+    pub meta: std.sync.Shared<std.sync.Mutex<MuxHostInner>>
+}
+
+/// Binds a single TCP port hosting `slugs.len()` isolated rooms (`/<slug>/ws`,
+/// `/<slug>/transport.json`, `/<slug>/messages`) plus `GET /rooms.json` and `GET /healthz`.
+pub fn WsMultiRoomHost.bind(
+    bind_addr: str,
+    slugs: [str],
+    lobby: bool,
+    spectators: bool,
+) -> (WsMultiRoomServer, WsMultiRoomHandle, Vec<WsHostHandle>) needs { std.sys.Net } fails { NetworkError } {
+    if slugs.is_empty() || slugs.len() > 64u64 {
+        fail net_err("multi-room host requires 1 to 64 room slugs")
+    }
+    let addr = parse_socket_addr(bind_addr)?
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32, v6_only: .None }) catch {
+        _ => fail net_err("cannot bind multi-room listener")
+    }
+    let nb = try std.sys.Net.set_nonblocking(listener, true)
+    if nb is .Err(_) {
+        std.sys.Net.close_quiet(move listener)
+        fail net_err("cannot set multi-room listener non-blocking")
+    }
+    let port = std.sys.Net.local_port(listener) catch {
+        _ => { std.sys.Net.close_quiet(move listener); fail net_err("local_port failed") }
+    }
+    let bind_ip = "127.0.0.1"
+    let base_http = "http://${bind_ip}:${port}"
+    let base_ws = "ws://${bind_ip}:${port}"
+
+    let rooms = Vec.new_linear<MuxRoomEntry>()
+    let handles = Vec.new_linear<WsHostHandle>()
+    let m_slugs = Vec.new<str>()
+    let m_urls = Vec.new<str>()
+    let m_ws = Vec.new<str>()
+    let m_lob = Vec.new<bool>()
+    let m_spec = Vec.new<bool>()
+
+    for i in 0u64..slugs.len() {
+        let slug = slugs[i]
+        let prefix = "/${slug}/"
+        let url = "${base_http}${prefix}"
+        let ws_url = "${base_ws}${prefix}ws"
+        let tj = "{\"transport\":\"ws\",\"wsPath\":\"./ws\",\"wsUrl\":${json_str_lit(ws_url)},\"push\":true,\"binaryDelta\":true,\"lobby\":${lobby},\"spectators\":${spectators}}"
+        let tjb: [u8] = tj
+        let tj_vec = Vec.with_capacity<u8>(tjb.len())
+        push_bytes(mut tj_vec, tjb)
+
+        let st = WsHostShared.new(
+            slug, bind_ip, port, .None, base_http.clone(), prefix, url.clone(), ws_url.clone(),
+            Vec.new<str>(), move tj_vec, .None, .None, 0u16,
+        )
+        let sh = std.sync.Shared.new_mutex<WsHostShared>(move st)
+        let sh2 = std.sync.Shared.share<std.sync.Mutex<WsHostShared>>(sh)
+        rooms.push(MuxRoomEntry { slug: slug.clone(), lobby, spectators, shared: move sh })
+        handles.push(WsHostHandle {
+            url: url.clone()
+            ws_url: ws_url.clone()
+            port
+            datagram_port: 0u16
+            datagram_info_json: .None
+            shared: move sh2
+        })
+        m_slugs.push(slug.clone())
+        m_urls.push(move url)
+        m_ws.push(move ws_url)
+        m_lob.push(lobby)
+        m_spec.push(spectators)
+    }
+
+    let meta = std.sync.Shared.new_mutex<MuxHostInner>(MuxHostInner {
+        bind_ip, bind_port: port, base_http: base_http.clone(), base_ws: base_ws.clone(),
+        draining: false, stop: false, slugs: move m_slugs, urls: move m_urls, ws_urls: move m_ws,
+        lobbies: move m_lob, specs: move m_spec,
+    })
+    let meta2 = std.sync.Shared.share<std.sync.Mutex<MuxHostInner>>(meta)
+    let srv = WsMultiRoomServer { listener: move listener, meta: move meta, rooms: move rooms }
+    let h = WsMultiRoomHandle {
+        base_http: base_http.clone()
+        base_ws: base_ws.clone()
+        port
+        rooms_url: "${base_http}/rooms.json"
+        healthz_url: "${base_http}/healthz"
+        meta: move meta2
+    }
+    (move srv, move h, move handles)
+}
+
+priv fn MuxHostInner.rooms_json(m: MuxHostInner) -> str {
+    let out = Vec.new<u8>()
+    let head = "{\"multiRoom\":true,\"tls\":false,\"draining\":${m.draining},\"active\":${m.slugs.len()},\"rooms\":["
+    let hb: [u8] = head; push_bytes(mut out, hb)
+    for i in 0u64..m.slugs.len() {
+        if i > 0u64 { out.push(44u8) }
+        let item = "{\"slug\":${json_str_lit(m.slugs[i])},\"url\":${json_str_lit(m.urls[i])},\"wsUrl\":${json_str_lit(m.ws_urls[i])},\"lobby\":${m.lobbies[i]},\"spectators\":${m.specs[i]}}"
+        let ib: [u8] = item; push_bytes(mut out, ib)
+    }
+    push_bytes(mut out, b"]}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv linear struct MuxConnJob {
+    pub fd: std.os.Fd
+    pub req: HttpRequest
+    pub leftover: Vec<u8>
+    pub shared: std.sync.Shared<std.sync.Mutex<WsHostShared>>
+}
+
+priv fn MuxConnJob.drop_unused(move j: MuxConnJob) needs { std.sys.Net } {
+    let MuxConnJob { fd, req: _, leftover: _, shared } = move j
+    std.sys.Net.close_quiet(move fd)
+    std.sync.Shared.release_mutex<WsHostShared>(move shared)
+}
+
+pub fn WsMultiRoomServer.serve(move srv: WsMultiRoomServer) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let WsMultiRoomServer { listener, meta, rooms } = move srv
+    let jobs = std.sync.Channel.new<MuxConnJob>(128u64)
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            let stopped = std.sync.Shared.with_mutex(meta, |mut m| { m.stop })
+            if stopped { break }
+
+            let accepted = try std.sys.Net.accept_nonblocking(listener)
+            match move accepted {
+                .Ok(cfd) => {
+                    let parsed = try read_http_request_fd(cfd, HTTP_TIMEOUT_MS)
+                    match move parsed {
+                        .Ok((req, leftover)) => {
+                            let path = req.path_only()
+                            if req.method == "GET" && path == "/healthz" {
+                                let (draining, active) = std.sync.Shared.with_mutex(meta, |mut m| { (m.draining, m.slugs.len()) })
+                                let status: u16 = if draining { 503u16 } else { 200u16 }
+                                let body = "{\"ok\":${!draining},\"active\":${active},\"draining\":${draining}}"
+                                let bb: [u8] = body
+                                let resp = encode_http_response(status, "application/json", security_headers(.None).view_of(), bb)
+                                let _ = try net_write_all(cfd, resp.view_of(), 5000u64)
+                                std.sys.Net.close_quiet(move cfd)
+                            } else if req.method == "GET" && path == "/rooms.json" {
+                                let body = std.sync.Shared.with_mutex(meta, |mut m| { m.rooms_json() })
+                                let bb: [u8] = body
+                                let resp = encode_http_response(200u16, "application/json", security_headers(.None).view_of(), bb)
+                                let _ = try net_write_all(cfd, resp.view_of(), 5000u64)
+                                std.sys.Net.close_quiet(move cfd)
+                            } else {
+                                let matched: Option<u64> = .None
+                                for i in 0u64..rooms.len() {
+                                    if path.starts_with("/${rooms[i].slug}/") { matched = .Some(i); break }
+                                }
+                                match matched {
+                                    .Some(idx) => {
+                                        let rsh = std.sync.Shared.share<std.sync.Mutex<WsHostShared>>(rooms[idx].shared)
+                                        match jobs.try_send(MuxConnJob { fd: move cfd, req: move req, leftover: move leftover, shared: move rsh }) {
+                                            .Ok(_) => {
+                                                let t = fork {
+                                                    match jobs.try_recv() {
+                                                        .Ok(job) => {
+                                                            let MuxConnJob { fd: jfd, req: jreq, leftover: jleft, shared: jsh } = move job
+                                                            serve_mux_room_parsed(move jfd, move jreq, move jleft, move jsh)
+                                                        }
+                                                        .Err(_) => {}
+                                                    }
+                                                }
+                                                workers.push_linear(move t)
+                                            }
+                                            .Err(back) => match move back {
+                                                .Full { item } => MuxConnJob.drop_unused(move item)
+                                                .Closed { item } => MuxConnJob.drop_unused(move item)
+                                            }
+                                        }
+                                    }
+                                    .None => {
+                                        let resp = encode_http_response(404u16, "application/json", security_headers(.None).view_of(), b"{\"message\":\"unknown room\"}")
+                                        let _ = try net_write_all(cfd, resp.view_of(), 5000u64)
+                                        std.sys.Net.close_quiet(move cfd)
+                                    }
+                                }
+                            }
+                        }
+                        .Err(_) => std.sys.Net.close_quiet(move cfd)
+                    }
+                }
+                .Err(_) => std.sys.Clock.sleep(std.time.millis(1i64))
+            }
+        }
+        for i in 0u64..rooms.len() {
+            std.sync.Shared.with_mutex(rooms[i].shared, |mut st| { st.stop = true })
+        }
+        for task in move workers { task.join_ok() }
+    }
+    for rem in move std.sync.Channel.into_vec(move jobs) { MuxConnJob.drop_unused(move rem) }
+    std.sys.Net.close_quiet(move listener)
+    for ent in move rooms {
+        let MuxRoomEntry { slug: _, lobby: _, spectators: _, shared } = move ent
+        std.sync.Shared.with_mutex(shared, |mut st| { st.stop = true })
+        std.sync.Shared.release_mutex<WsHostShared>(move shared)
+    }
+    std.sync.Shared.release_mutex<MuxHostInner>(move meta)
+}
+
+priv fn serve_mux_room_parsed(
+    move fd: std.os.Fd,
+    move req: HttpRequest,
+    move leftover: Vec<u8>,
+    move shared: std.sync.Shared<std.sync.Mutex<WsHostShared>>,
+) needs { std.sys.Net, std.sys.Clock } {
+    let path_only = req.path_only()
+    let (prefix, cors, transport_json) = std.sync.Shared.with_mutex(shared, |mut st| {
+        let tj = Vec.with_capacity<u8>(st.transport_json.len())
+        push_bytes(mut tj, st.transport_json.view_of())
+        (st.prefix.clone(), st.allowed_origin(req), move tj)
+    })
+    let rel = str_slice_from(path_only, prefix.len())
+    if rel == "ws" && req.is_websocket_upgrade() {
+        let key = req.header("sec-websocket-key").unwrap_or("")
+        let upg = encode_ws_upgrade_response(key)
+        if (try net_write_all(fd, upg.view_of(), 5000u64)).is_ok() {
+            std.sync.Shared.with_mutex(shared, |mut st| { st.active_ws += 1u64 })
+            serve_ws_peer(move fd, move leftover, move shared)
+            return
+        }
+    } else if req.method == "GET" && rel == "transport.json" {
+        let resp = encode_http_response(200u16, "application/json", security_headers(cors).view_of(), transport_json.view_of())
+        let _ = try net_write_all(fd, resp.view_of(), 5000u64)
+    } else {
+        let resp = encode_http_response(404u16, "application/json", security_headers(cors).view_of(), b"{\"message\":\"not found\"}")
+        let _ = try net_write_all(fd, resp.view_of(), 5000u64)
+    }
+    std.sys.Net.close_quiet(move fd)
+    std.sync.Shared.release_mutex<WsHostShared>(move shared)
+}
+
+pub fn WsMultiRoomHandle.set_draining(h: WsMultiRoomHandle, draining: bool) {
+    std.sync.Shared.with_mutex(h.meta, |mut m| { m.draining = draining })
+}
+
+pub fn WsMultiRoomHandle.stop(h: WsMultiRoomHandle) {
+    std.sync.Shared.with_mutex(h.meta, |mut m| { m.stop = true })
+}
+
+pub fn WsMultiRoomHandle.release(move h: WsMultiRoomHandle) {
+    let WsMultiRoomHandle { base_http: _, base_ws: _, port: _, rooms_url: _, healthz_url: _, meta } = move h
+    std.sync.Shared.with_mutex(meta, |mut m| { m.stop = true })
+    std.sync.Shared.release_mutex<MuxHostInner>(move meta)
+}
+
+// ============================================================================
+// 4. Real OS `JsonLinesServer` (`tcp.rs`)
+// ============================================================================
+
+priv struct JsonLinesShared {
+    pub stop: bool
+    pub next_id: u64
+    pub incoming: Vec<(u64, HostRequest)>
+    pub replies: Vec<(u64, Option<HostReply>)>
+}
+
+pub linear struct JsonLinesServer {
+    pub listener: std.os.Fd
+    pub shared: std.sync.Shared<std.sync.Mutex<JsonLinesShared>>
+}
+
+pub linear struct JsonLinesHandle {
+    pub addr: str
+    pub port: u16
+    pub shared: std.sync.Shared<std.sync.Mutex<JsonLinesShared>>
+}
+
+pub fn JsonLinesServer.bind() -> (JsonLinesServer, JsonLinesHandle) needs { std.sys.Net } fails { NetworkError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 32i32, v6_only: .None }) catch {
+        _ => fail net_err("cannot bind tcp-json listener")
+    }
+    let nb = try std.sys.Net.set_nonblocking(listener, true)
+    if nb is .Err(_) {
+        std.sys.Net.close_quiet(move listener)
+        fail net_err("set_nonblocking failed")
+    }
+    let port = std.sys.Net.local_port(listener) catch {
+        _ => { std.sys.Net.close_quiet(move listener); fail net_err("local_port failed") }
+    }
+    let sh = std.sync.Shared.new_mutex<JsonLinesShared>(JsonLinesShared {
+        stop: false, next_id: 1u64,
+        incoming: Vec.new<(u64, HostRequest)>(),
+        replies: Vec.new<(u64, Option<HostReply>)>(),
+    })
+    let sh2 = std.sync.Shared.share<std.sync.Mutex<JsonLinesShared>>(sh)
+    (
+        JsonLinesServer { listener: move listener, shared: move sh },
+        JsonLinesHandle { addr: "tcp://127.0.0.1:${port}", port, shared: move sh2 },
+    )
+}
+
+priv fn serve_json_line_conn(
+    move fd: std.os.Fd,
+    move shared: std.sync.Shared<std.sync.Mutex<JsonLinesShared>>,
+) needs { std.sys.Net, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move fd)
+    defer std.sync.Shared.release_mutex<JsonLinesShared>(move shared)
+
+    let raw = Vec.with_capacity<u8>(256u64)
+    let deadline = std.sys.Clock.now() + 4_000_000_000u64
+    let done_line: bool = false
+    while !done_line && std.sys.Clock.now() < deadline && raw.len() <= JSON_LINE_MAX_BYTES {
+        let r = try net_try_recv(fd, 4096u64)
+        match r {
+            .Ok(.Some(chunk)) => {
+                push_bytes(mut raw, chunk.view_of())
+                for i in 0u64..raw.len() {
+                    if raw[i] == 10u8 { done_line = true; break }
+                }
+            }
+            .Ok(.None) => std.sys.Clock.sleep(std.time.millis(1i64))
+            .Err(_) => break
+        }
+    }
+    let req = parse_json_line_request(raw.view_of())
+    let ticket_id = std.sync.Shared.with_mutex(shared, |mut st| {
+        let id = st.next_id
+        st.next_id += 1u64
+        st.replies.push((id, .None))
+        st.incoming.push((id, move req))
+        id
+    })
+    let reply_opt: Option<HostReply> = .None
+    while std.sys.Clock.now() < deadline {
+        let (got, stopped) = std.sync.Shared.with_mutex(shared, |mut st| {
+            let f: Option<HostReply> = .None
+            for i in 0u64..st.replies.len() {
+                if st.replies[i].0 == ticket_id && st.replies[i].1 is .Some(_) {
+                    f = st.replies[i].1.take()
+                    let last = st.replies.len() - 1u64
+                    if i != last { st.replies.swap(i, last) }
+                    st.replies.truncate(last)
+                    break
+                }
+            }
+            (move f, st.stop)
+        })
+        if got is .Some(rep) { reply_opt = .Some(move rep); break }
+        if stopped { break }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+    let out = match reply_opt {
+        .Some(rep) => "{\"status\":${rep.status},\"body\":${std.text.from_utf8_lossy(rep.body.view_of())}}\n"
+        .None => "{\"status\":503,\"body\":{\"message\":\"The game host is busy.\"}}\n"
+    }
+    let ob: [u8] = out
+    let _ = try net_write_all(fd, ob, 4000u64)
+}
+
+priv linear struct JsonLineJob {
+    pub fd: std.os.Fd
+    pub shared: std.sync.Shared<std.sync.Mutex<JsonLinesShared>>
+}
+
+priv fn JsonLineJob.drop_unused(move j: JsonLineJob) needs { std.sys.Net } {
+    let JsonLineJob { fd, shared } = move j
+    std.sys.Net.close_quiet(move fd)
+    std.sync.Shared.release_mutex<JsonLinesShared>(move shared)
+}
+
+pub fn JsonLinesServer.serve(move srv: JsonLinesServer) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let JsonLinesServer { listener, shared } = move srv
+    let jobs = std.sync.Channel.new<JsonLineJob>(64u64)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            if std.sync.Shared.with_mutex(shared, |mut st| { st.stop }) { break }
+            match try std.sys.Net.accept_nonblocking(listener) {
+                .Ok(cfd) => {
+                    let s2 = std.sync.Shared.share<std.sync.Mutex<JsonLinesShared>>(shared)
+                    match jobs.try_send(JsonLineJob { fd: move cfd, shared: move s2 }) {
+                        .Ok(_) => {
+                            let t = fork {
+                                match jobs.try_recv() {
+                                    .Ok(job) => {
+                                        let JsonLineJob { fd: jfd, shared: jsh } = move job
+                                        serve_json_line_conn(move jfd, move jsh)
+                                    }
+                                    .Err(_) => {}
+                                }
+                            }
+                            tasks.push_linear(move t)
+                        }
+                        .Err(back) => match move back {
+                            .Full { item } => JsonLineJob.drop_unused(move item)
+                            .Closed { item } => JsonLineJob.drop_unused(move item)
+                        }
+                    }
+                }
+                .Err(_) => std.sys.Clock.sleep(std.time.millis(1i64))
+            }
+        }
+        for t in move tasks { t.join_ok() }
+    }
+    for rem in move std.sync.Channel.into_vec(move jobs) { JsonLineJob.drop_unused(move rem) }
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Shared.release_mutex<JsonLinesShared>(move shared)
+}
+
+pub fn JsonLinesHandle.receive(h: JsonLinesHandle, timeout_ms: u64) -> Option<(u64, HostRequest)> needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        let got = std.sync.Shared.with_mutex(h.shared, |mut st| {
+            if st.incoming.is_empty() { return Option<(u64, HostRequest)>.None }
+            let i: u64 = 0u64
+            while i + 1u64 < st.incoming.len() { st.incoming.swap(i, i + 1u64); i += 1u64 }
+            match try st.incoming.pop() { .Ok(v) => .Some(move v), .Err(_) => .None }
+        })
+        if got is .Some(item) { return .Some(move item) }
+        if std.sys.Clock.now() >= deadline { return .None }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+}
+
+pub fn JsonLinesHandle.respond(h: JsonLinesHandle, ticket_id: u64, move reply: HostReply) {
+    std.sync.Shared.with_mutex(h.shared, |mut st| {
+        for i in 0u64..st.replies.len() {
+            if st.replies[i].0 == ticket_id {
+                st.replies[i].1 = .Some(move reply)
+                break
+            }
+        }
+    })
+}
+
+pub fn JsonLinesHandle.stop(h: JsonLinesHandle) {
+    std.sync.Shared.with_mutex(h.shared, |mut st| { st.stop = true })
+}
+
+pub fn JsonLinesHandle.release(move h: JsonLinesHandle) {
+    let JsonLinesHandle { addr: _, port: _, shared } = move h
+    std.sync.Shared.with_mutex(shared, |mut st| { st.stop = true })
+    std.sync.Shared.release_mutex<JsonLinesShared>(move shared)
+}
+
+// ============================================================================
+// 5. Live Room Host Protocol Processor (`host.rs` + `standby.rs`)
+// ============================================================================
+
+pub struct PeerInvitation {
+    pub client: str
+    pub seat: u64
+    pub generation: u32
+    pub key: str
+    /// SHA-256 digest of the previous host's invitation when promoted from standby.
+    pub adopted_digest: Option<str>
+    pub binary_delta: bool
+    pub synced_tick: u32
+}
+
+pub struct StandbyInfo {
+    pub token: str
+    pub successor_url: Option<str>
+    pub successor_ws_url: Option<str>
+    pub successor_datagram_json: Option<str>
+}
+
+/// Live room host runtime connecting an authoritative `Room` + `Lobby` + `PacerClock`
+/// + `PeerInvitation`s + optional `StandbyInfo` to any real `WsHostHandle` (or relay).
+pub struct RoomHostRuntime {
+    pub network_id: str
+    pub room: Room
+    pub lobby: Lobby
+    pub clock: PacerClock
+    pub invitations: Vec<PeerInvitation>
+    pub standby: Option<StandbyInfo>
+    pub static_files: pe_codec.SortedMap<str>
+    pub journal_ops: Vec<str>
+}
+
+pub fn RoomHostRuntime.new(
+    network_id: str,
+    move room: Room,
+    move lobby: Lobby,
+    standby_token: Option<str>,
+) -> RoomHostRuntime {
+    let invs = Vec.new<PeerInvitation>()
+    for i in 0u64..room.peers.len() {
+        let p = room.peers[i]
+        let key = "peer_${pe_codec.sha256_str("${network_id}:${p.id}:${p.generation}")[0u64..32u64]}"
+        invs.push(PeerInvitation {
+            client: p.id.clone()
+            seat: p.seat
+            generation: p.generation
+            key: move key
+            adopted_digest: .None
+            binary_delta: false
+            synced_tick: 0u32
+        })
+    }
+    let sb: Option<StandbyInfo> = match standby_token {
+        .Some(tok) => .Some(StandbyInfo { token: tok.clone(), successor_url: .None, successor_ws_url: .None, successor_datagram_json: .None })
+        .None => .None
+    }
+    RoomHostRuntime {
+        network_id: network_id.clone()
+        room: move room
+        lobby: move lobby
+        clock: PacerClock.idle()
+        invitations: move invs
+        standby: move sb
+        static_files: pe_codec.SortedMap.new<str>()
+        journal_ops: Vec.new<str>()
+    }
+}
+
+pub fn RoomHostRuntime.invitation_of(rt: RoomHostRuntime, client: str) -> Option<str> {
+    for i in 0u64..rt.invitations.len() {
+        if rt.invitations[i].client == client { return .Some(rt.invitations[i].key.clone()) }
+    }
+    .None
+}
+
+priv fn RoomHostRuntime.find_invitation(mut rt: RoomHostRuntime, key: str) -> Option<u64> {
+    for i in 0u64..rt.invitations.len() {
+        if rt.invitations[i].key == key { return .Some(i) }
+        if rt.invitations[i].adopted_digest is .Some(dig) {
+            if pe_codec.sha256_str(key) == dig {
+                // Returning player bound an adopted standby seat with their original invitation!
+                rt.invitations[i].key = key.clone()
+                rt.invitations[i].adopted_digest = .None
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn append_json_fields(base_obj: str, extra_fields: str) -> str {
+    let t = base_obj.trim()
+    let b: [u8] = t
+    if b.len() < 2u64 || b[0u64] != 123u8 || b[b.len() - 1u64] != 125u8 || extra_fields.is_empty() {
+        return base_obj.clone()
+    }
+    let prefix = std.text.from_utf8_lossy(b[0u64..(b.len() - 1u64)])
+    let sep = if b.len() > 2u64 { "," } else { "" }
+    "${prefix}${sep}${extra_fields}}"
+}
+
+pub fn RoomHostRuntime.roster_json(rt: RoomHostRuntime) -> str {
+    let cur_tick = rt.room.tick()
+    let seat_rows = Vec.new<u8>()
+    seat_rows.push(91u8)
+    let claimed_count: u64 = 0u64
+    let ready_count: u64 = 0u64
+    for i in 0u64..rt.room.config.seats.len() {
+        if i > 0u64 { seat_rows.push(44u8) }
+        let s = rt.room.config.seats[i]
+        let status_s: str = "open"
+        let cli_j: str = "null"
+        let name_j: str = "null"
+        let res_j: str = "null"
+        let is_online: bool = false
+        let is_ready: bool = false
+        for pi in 0u64..rt.room.peers.len() {
+            let p = rt.room.peers[pi]
+            if p.seat == i {
+                match p.disconnected_until {
+                    .None => {
+                        status_s = "claimed"
+                        cli_j = json_str_lit(p.id)
+                        let dn = match rt.lobby.names.get_view(p.id) { .Some(n) => n.to_owned(), .None => p.id.clone() }
+                        name_j = json_str_lit(dn)
+                        is_online = true
+                        is_ready = rt.lobby.ready.get_view(p.id) == .Some(true)
+                        claimed_count += 1u64
+                        if is_ready { ready_count += 1u64 }
+                        break
+                    }
+                    .Some(until) => {
+                        if until > cur_tick {
+                            status_s = "reserved"
+                            cli_j = json_str_lit(p.id)
+                            let dn = match rt.lobby.names.get_view(p.id) { .Some(n) => n.to_owned(), .None => p.id.clone() }
+                            name_j = json_str_lit(dn)
+                            res_j = "${until}"
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        let head = "{\"seat\":${i},\"label\":\"Seat ${i + 1u64}\",\"axes\":["
+        let hb: [u8] = head; push_bytes(mut seat_rows, hb)
+        for ai in 0u64..s.axes.len() { if ai > 0u64 { seat_rows.push(44u8) }; append_json_escaped_str(mut seat_rows, s.axes[ai]) }
+        push_bytes(mut seat_rows, b"],\"entities\":[")
+        let em: u64 = 0u64
+        for ei in 0u64..s.entities.len() {
+            let eid = s.entities[ei]
+            // In projected mode, public roster MUST only list Visibility.All entities (no redaction leak!)
+            let pub_ok = if rt.room.config.mode == .Projected {
+                rt.room.rules.effective_entity_visibility(eid) == .All
+            } else {
+                true
+            }
+            if pub_ok {
+                if em > 0u64 { seat_rows.push(44u8) }
+                append_json_escaped_str(mut seat_rows, eid)
+                em += 1u64
+            }
+        }
+        let tail = "],\"ui\":${s.ui},\"status\":${json_str_lit(status_s)},\"client\":${cli_j},\"name\":${name_j},\"online\":${is_online},\"ready\":${is_ready},\"reservedUntil\":${res_j}}"
+        let tb: [u8] = tail; push_bytes(mut seat_rows, tb)
+    }
+    seat_rows.push(93u8)
+
+    let specs = Vec.new<u8>()
+    specs.push(91u8)
+    for si in 0u64..rt.lobby.spectators.len() {
+        if si > 0u64 { specs.push(44u8) }
+        let sp = rt.lobby.spectators[si]
+        let row = "{\"id\":${json_str_lit(sp.id)},\"name\":${json_str_lit(sp.name)},\"online\":true}"
+        let rb: [u8] = row; push_bytes(mut specs, rb)
+    }
+    specs.push(93u8)
+
+    let total_seats = rt.room.config.seats.len()
+    let open_count = if total_seats >= claimed_count { total_seats - claimed_count } else { 0u64 }
+    let min_ready = u64_max(u64_min(rt.lobby.min_ready, total_seats), 1u64)
+    let all_ready = claimed_count >= min_ready && ready_count == claimed_count
+    let succ_val: str = match rt.standby {
+        .Some(sb) => {
+            if sb.successor_ws_url is .Some(ws) {
+                let u = match sb.successor_url { .Some(s) => s.clone(), .None => "" }
+                match sb.successor_datagram_json {
+                    .Some(dg) => "{\"url\":${json_str_lit(u)},\"wsUrl\":${json_str_lit(ws)},\"datagram\":${dg}}"
+                    .None => "{\"url\":${json_str_lit(u)},\"wsUrl\":${json_str_lit(ws)}}"
+                }
+            } else { "null" }
+        }
+        .None => "null"
+    }
+    "{\"network\":${json_str_lit(rt.network_id)},\"tick\":${cur_tick},\"revision\":${rt.lobby.revision},\"seats\":${std.text.from_utf8_lossy(seat_rows.view_of())},\"spectators\":${std.text.from_utf8_lossy(specs.view_of())},\"maxSpectators\":${rt.lobby.max_spectators},\"claimedCount\":${claimed_count},\"openCount\":${open_count},\"readyCount\":${ready_count},\"minReady\":${min_ready},\"allReady\":${all_ready},\"autoStarted\":${rt.lobby.auto_started},\"peers\":${rt.room.peers.len()},\"successor\":${succ_val}}"
+}
+
+/// Processes one inbound `HostRequest` against the authoritative `Room` & `Lobby`.
+pub fn RoomHostRuntime.handle_request(mut rt: RoomHostRuntime, req: HostRequest, now_sec: u64) -> HostReply {
+    match req {
+        .Invalid => return HostReply.invalid()
+        .Read { invitation: _, path } => {
+            if rt.static_files.get_view(path) is .Some(content) {
+                let mime = if path.ends_with(".json") { "application/json" }
+                    else if path.ends_with(".js") || path.ends_with(".mjs") { "text/javascript" }
+                    else if path.ends_with(".html") { "text/html" }
+                    else { "application/octet-stream" }
+                return HostReply.text(200u16, mime, content.to_owned())
+            }
+            return HostReply.json(404u16, "{\"message\":\"missing static asset\"}")
+        }
+        .Message { invitation, body } => {
+            let text = utf8_from_slice(body.view_of()) catch { _ => return HostReply.json(400u16, "{\"message\":\"invalid utf8\"}") }
+            let val = std.json.Value.parse(text) catch { _ => return HostReply.json(400u16, "{\"message\":\"invalid json\"}") }
+            let op = json_str_field(val, "op").unwrap_or("")
+
+            // 1. Lobby operations (`lobby_info`, `lobby_claim`, `lobby.join`, `lobby_spectate`, `leave_spectator`)
+            if op == "lobby_info" {
+                let code = match json_str_field(val, "code") { .Some(c) => Option<str>.Some(c), .None => json_str_field(val, "joinCode") }
+                let chk = try rt.lobby.verify_code(code, now_sec)
+                if chk is .Err(e) {
+                    return HostReply.json(403u16, "{\"code\":${json_str_lit(e.code)},\"message\":${json_str_lit(e.message)}}")
+                }
+                return HostReply.json(200u16, "{\"lobby\":true,\"subscription\":\"__lobby__\",\"network\":${json_str_lit(rt.network_id)},\"mode\":${json_str_lit(rt.room.config.mode.as_str())},\"handshake\":${rt.room.config.handshake_json()},\"roster\":${rt.roster_json()}}")
+            }
+            if op == "lobby_claim" || op == "lobby.join" {
+                let code = match json_str_field(val, "code") { .Some(c) => Option<str>.Some(c), .None => json_str_field(val, "joinCode") }
+                let chk = try rt.lobby.verify_code(code, now_sec)
+                if chk is .Err(e) {
+                    return HostReply.json(403u16, "{\"code\":${json_str_lit(e.code)},\"message\":${json_str_lit(e.message)}}")
+                }
+                let client = match json_str_field(val, "client") {
+                    .Some(c) => c
+                    .None => match json_str_field(val, "name") {
+                        .Some(nm) => if valid_id(nm) && nm != "server" { nm } else { "player_${rt.invitations.len()}" }
+                        .None => "player_${rt.invitations.len()}"
+                    }
+                }
+                let requested_seat = json_u32_field(val, "seat")
+                let claimed: Option<u64> = match requested_seat {
+                    .Some(rs) => {
+                        let s = rs.to_u64()
+                        if s < rt.room.config.seats.len() && !rt.room.seat_occupied(s) { .Some(s) } else { .None }
+                    }
+                    .None => {
+                        let found: Option<u64> = .None
+                        for s in 0u64..rt.room.config.seats.len() {
+                            if !rt.room.seat_occupied(s) { found = .Some(s); break }
+                        }
+                        found
+                    }
+                }
+                let .Some(seat) = claimed else {
+                    return HostReply.json(409u16, "{\"message\":\"all seats occupied\"}")
+                }
+                let jres = try rt.room.join(client, seat, Impairment.default(), Interest.default())
+                match jres {
+                    .Ok(gen) => {
+                        let key = "peer_${pe_codec.sha256_str("${rt.network_id}:${client}:${gen}")[0u64..32u64]}"
+                        rt.invitations.push(PeerInvitation {
+                            client: client.clone(), seat, generation: gen, key: key.clone(),
+                            adopted_digest: .None, binary_delta: false, synced_tick: 0u32,
+                        })
+                        let display = json_str_field(val, "name").unwrap_or(client.clone())
+                        let _ = rt.lobby.names.insert(client.clone(), display)
+                        rt.lobby.revision += 1u64
+                        return HostReply.json(200u16, "{\"network\":${json_str_lit(rt.network_id)},\"client\":${json_str_lit(client)},\"seat\":${seat},\"generation\":${gen},\"invitation\":${json_str_lit(key)},\"handshake\":${rt.room.config.handshake_json()},\"roster\":${rt.roster_json()}}")
+                    }
+                    .Err(e) => return HostReply.json(400u16, "{\"message\":${json_str_lit(e.message)}}")
+                }
+            }
+            if op == "lobby_spectate" {
+                let code = match json_str_field(val, "code") { .Some(c) => Option<str>.Some(c), .None => json_str_field(val, "joinCode") }
+                let chk = try rt.lobby.verify_code(code, now_sec)
+                if chk is .Err(e) {
+                    return HostReply.json(403u16, "{\"code\":${json_str_lit(e.code)},\"message\":${json_str_lit(e.message)}}")
+                }
+                let name = json_str_field(val, "name").unwrap_or("Spectator")
+                let skey = "spec_${pe_codec.sha256_str("spec:${rt.network_id}:${rt.lobby.next_spec}:${now_sec}")[0u64..32u64]}"
+                let sres = try rt.lobby.add_spectator(name, skey, now_sec)
+                match sres {
+                    .Ok(sid) => return HostReply.json(200u16, "{\"role\":\"spectator\",\"spectator\":${json_str_lit(sid)},\"network\":${json_str_lit(rt.network_id)},\"invitation\":${json_str_lit(skey)},\"handshake\":${rt.room.config.handshake_json()},\"roster\":${rt.roster_json()}}")
+                    .Err(e) => return HostReply.json(409u16, "{\"message\":${json_str_lit(e.message)}}")
+                }
+            }
+            if op == "leave_spectator" {
+                let kept = Vec.with_capacity<SpectatorSlot>(rt.lobby.spectators.len())
+                let removed = false
+                for si in 0u64..rt.lobby.spectators.len() {
+                    if rt.lobby.spectators[si].key == invitation {
+                        removed = true
+                    } else {
+                        let sp = rt.lobby.spectators[si]
+                        kept.push(SpectatorSlot {
+                            id: sp.id.clone(), name: sp.name.clone(), key: sp.key.clone(),
+                            synced_tick: sp.synced_tick, last_seen_sec: sp.last_seen_sec,
+                        })
+                    }
+                }
+                rt.lobby.spectators = move kept
+                if removed { rt.lobby.revision += 1u64 }
+                return HostReply.json(200u16, "{\"left\":true}")
+            }
+
+            // 2. Standby follower registration, journal pull & promotion fencing (`standby`, `promoted`, `standby.register`, `standby.pull`)
+            if op == "standby" || op == "promoted" || op == "standby.register" || op == "standby.pull" {
+                let .Some(sb) = rt.standby else { return HostReply.json(403u16, "{\"message\":\"standby disabled\"}") }
+                let ib: [u8] = invitation
+                let tb: [u8] = sb.token
+                if !ct_eq(ib, tb) { return HostReply.json(403u16, "{\"message\":\"invalid standby token\"}") }
+                if op == "promoted" {
+                    let theirs = json_u32_field(val, "serving").unwrap_or(0u32).to_u64()
+                    let serving = rt.invitations.len()
+                    let yielded = serving == 0u64 || theirs > serving
+                    return HostReply.json(200u16, "{\"yielded\":${yielded},\"serving\":${serving}}")
+                }
+                let surl_opt = json_str_field(val, "url")
+                let sws_opt = json_str_field(val, "wsUrl")
+                if surl_opt is .Some(surl) && sws_opt is .Some(sws) {
+                    let sdg: Option<str> = match val {
+                        .Object { keys, values } => {
+                            let found_dg: Option<std.json.Value> = .None
+                            for ki in 0u64..keys.len() {
+                                if keys[ki] == "datagram" && !(values[ki] is .Null) {
+                                    found_dg = .Some(values[ki].clone())
+                                    break
+                                }
+                            }
+                            match found_dg {
+                                .Some(dgv) => {
+                                    match try validate_datagram_metadata_json(dgv) {
+                                        .Ok(clean) => .Some(move clean)
+                                        .Err(e) => return HostReply.json(400u16, "{\"message\":${json_str_lit(e.message)}}")
+                                    }
+                                }
+                                .None => .None
+                            }
+                        }
+                        _ => .None
+                    }
+                    rt.standby = .Some(StandbyInfo {
+                        token: sb.token.clone()
+                        successor_url: .Some(surl.clone())
+                        successor_ws_url: .Some(sws.clone())
+                        successor_datagram_json: move sdg
+                    })
+                    rt.lobby.set_successor(surl, sws, now_sec)
+                }
+                let digs = Vec.new<u8>()
+                let seats_arr = Vec.new<u8>()
+                digs.push(91u8)
+                seats_arr.push(91u8)
+                for i in 0u64..rt.invitations.len() {
+                    if i > 0u64 { digs.push(44u8); seats_arr.push(44u8) }
+                    let inv = rt.invitations[i]
+                    let kdig = match inv.adopted_digest { .Some(d) => d.clone(), .None => pe_codec.sha256_str(inv.key) }
+                    let entry = "{\"client\":${json_str_lit(inv.client)},\"seat\":${inv.seat},\"generation\":${inv.generation},\"digest\":${json_str_lit(kdig)}}"
+                    let eb: [u8] = entry; push_bytes(mut digs, eb)
+                    let sentry = "{\"client\":${json_str_lit(inv.client)},\"generation\":${inv.generation},\"key\":${json_str_lit(kdig)}}"
+                    let sb2: [u8] = sentry; push_bytes(mut seats_arr, sb2)
+                }
+                digs.push(93u8)
+                seats_arr.push(93u8)
+                let seats_cfg_j = ws_seats_config_json(rt.room.config.seats.view_of())
+                let world_b64 = pe_codec.base64_encode(rt.room.server.world.snapshot_bytes().view_of())
+                let room_text = rt.room.transfer_text(rt.network_id)
+                let reg_field = if op == "standby.register" { "\"registered\":true," } else { "" }
+                return HostReply.json(200u16, "{${reg_field}\"standby\":true,\"network\":${json_str_lit(rt.network_id)},\"tick\":${rt.room.tick()},\"digest\":${json_str_lit(rt.room.server.world.digest())},\"operations\":${rt.journal_ops.len()},\"invitations\":${std.text.from_utf8_lossy(digs.view_of())},\"seats\":${std.text.from_utf8_lossy(seats_arr.view_of())},\"handshake\":${rt.room.config.handshake_json()},\"seed\":${rt.room.config.seed},\"revision\":${json_str_lit(rt.room.config.revision)},\"mode\":${json_str_lit(rt.room.config.mode.as_str())},\"diagnostics\":${json_str_lit(rt.room.config.diagnostics.as_str())},\"seatsConfig\":${seats_cfg_j},\"rules\":${rt.room.rules.to_json()},\"worldB64\":${json_str_lit(world_b64)},\"roomDocument\":${json_str_lit(room_text)}}")
+            }
+
+            // 3. Authenticated seat operations (`sync`, `input`, `roster`, `ready`, `disconnect`, `hotpatch_ack` / `hotpatch.ack`)
+            let .Some(inv_idx) = rt.find_invitation(invitation) else {
+                return HostReply.invalid()
+            }
+            let client = rt.invitations[inv_idx].client.clone()
+            let seat = rt.invitations[inv_idx].seat
+            let gen = rt.invitations[inv_idx].generation
+
+            if op == "roster" {
+                return HostReply.json(200u16, "{\"network\":${json_str_lit(rt.network_id)},\"client\":${json_str_lit(client)},\"roster\":${rt.roster_json()}}")
+            } else if op == "ready" {
+                let cur = rt.lobby.ready.get_view(client) == .Some(true)
+                let next_r = json_bool_field(val, "ready").unwrap_or(!cur)
+                let auto_s = rt.lobby.set_ready(client, next_r)
+                return HostReply.json(200u16, "{\"client\":${json_str_lit(client)},\"seat\":${seat},\"ready\":${next_r},\"autoStarted\":${auto_s},\"roster\":${rt.roster_json()}}")
+            } else if op == "disconnect" {
+                match try rt.room.disconnect(client) {
+                    .Ok(until) => return HostReply.json(200u16, "{\"network\":${json_str_lit(rt.network_id)},\"client\":${json_str_lit(client)},\"graceUntil\":${until}}")
+                    .Err(e) => return HostReply.json(400u16, "{\"message\":${json_str_lit(e.message)}}")
+                }
+            } else if op == "sync" {
+                if val is .Object { keys, values } {
+                    for ki in 0u64..keys.len() {
+                        if keys[ki] == "handshake" {
+                            if (try rt.room.config.check_handshake(values[ki])) is .Err(e) {
+                                return HostReply.json(400u16, "{\"code\":${json_str_lit(e.code)},\"message\":${json_str_lit(e.message)}}")
+                            }
+                        }
+                    }
+                }
+                let want_bin = json_bool_field(val, "binaryDelta").unwrap_or(rt.invitations[inv_idx].binary_delta)
+                rt.invitations[inv_idx].binary_delta = want_bin
+                rt.invitations[inv_idx].synced_tick = rt.room.tick()
+                let team: Option<str> = if seat < rt.room.config.seats.len() {
+                    match rt.room.config.seats[seat].team { .Some(t) => .Some(t.clone()), .None => .None }
+                } else { .None }
+                let anchor: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                if seat < rt.room.config.seats.len() && !rt.room.config.seats[seat].entities.is_empty() {
+                    if rt.room.server.world.pose_of(rt.room.config.seats[seat].entities[0u64]) is .Some(ap) {
+                        anchor = ap.at
+                    }
+                }
+                let hp_entries = rt.room.hotpatches.baseline_entries_json()
+                if rt.room.config.mode == .Projected {
+                    let viewer = ViewerContext.for_seat(client, seat, team, anchor, [1.0f32, 0.0f32, 0.0f32])
+                    viewer.generation = gen
+                    let tmp_st = SeatProjectionState.new()
+                    let pkt = project_for_seat_with_state(
+                        rt.room.config, rt.room.rules, rt.room.slab, rt.room.grid, viewer,
+                        mut tmp_st, 0u32, true, false, Vec.new<BinaryEvent>(),
+                        rt.room.server.world.play_state_json, .None,
+                    )
+                    if rt.room.find_peer(client) is .Some(pi) {
+                        if want_bin {
+                            // Exact parity with Rust `host.rs:546-551`: reset binary name table & baselines
+                            // after the JSON baseline reply so the first 0xB1 push introduces all names!
+                            tmp_st.clear_binary_baseline()
+                        }
+                        rt.room.peers[pi].projection = move tmp_st
+                    }
+                    let own_redacted = rt.room.ownership_for_viewer_json(.Some(seat), team)
+                    let extra = "\"network\":${json_str_lit(rt.network_id)},\"ownership\":${own_redacted},\"binaryDelta\":${want_bin},\"hotpatches\":${hp_entries},\"roster\":${rt.roster_json()}"
+                    return HostReply.json(200u16, append_json_fields(pkt.json_body, extra))
+                }
+                // Lockstep baseline sync reply
+                let ents_json = Vec.new<u8>()
+                ents_json.push(91u8)
+                for ei in 0u64..rt.room.server.world.entities.len() {
+                    if ei > 0u64 { ents_json.push(44u8) }
+                    let e = rt.room.server.world.entities[ei]
+                    let pos_s = "[${pe_codec.fmt_f32_shortest(e.translation[0u64])},${pe_codec.fmt_f32_shortest(e.translation[1u64])},${pe_codec.fmt_f32_shortest(e.translation[2u64])}]"
+                    let row = "{\"id\":${json_str_lit(e.id)},\"at\":${pos_s}}"
+                    let rb: [u8] = row; push_bytes(mut ents_json, rb)
+                }
+                ents_json.push(93u8)
+                let own_full = rt.room.ownership_for_viewer_json(.Some(seat), team)
+                return HostReply.json(200u16, "{\"protocol\":${json_str_lit(PROTOCOL)},\"network\":${json_str_lit(rt.network_id)},\"client\":${json_str_lit(client)},\"seat\":${seat},\"generation\":${gen},\"mode\":\"lockstep\",\"handshake\":${rt.room.config.handshake_json()},\"ownership\":${own_full},\"from\":0,\"to\":${rt.room.tick()},\"serverTick\":${rt.room.tick()},\"digest\":${json_str_lit(rt.room.server.world.digest())},\"binaryDelta\":${want_bin},\"hotpatches\":${hp_entries},\"entities\":${std.text.from_utf8_lossy(ents_json.view_of())},\"roster\":${rt.roster_json()}}")
+            } else if op == "input" {
+                let sres = try rt.room.submit_record(client, val)
+                match sres {
+                    .Ok((seq, req_tick)) => {
+                        rt.journal_ops.push("input:${client}:${seq}:${req_tick}")
+                        return HostReply.json(200u16, "{\"sequence\":${seq},\"requestedTick\":${req_tick}}")
+                    }
+                    .Err(e) => return HostReply.json(400u16, "{\"message\":${json_str_lit(e.message)}}")
+                }
+            } else if op == "hotpatch_ack" || op == "hotpatch.ack" {
+                let ok_flag = json_bool_field(val, "ok").unwrap_or(true)
+                if ok_flag { rt.room.hotpatches.peer_acks += 1u64 }
+                let pid = json_str_field(val, "patchId").unwrap_or("")
+                let ver = json_u32_field(val, "version").unwrap_or(1u32)
+                return HostReply.json(200u16, "{\"recorded\":true,\"ok\":${ok_flag},\"patchId\":${json_str_lit(pid)},\"version\":${ver},\"acks\":${rt.room.hotpatches.peer_acks}}")
+            }
+            HostReply.json(400u16, "{\"message\":\"unknown peer op\"}")
+        }
+    }
+}
+
+/// Pushes any pending live hot-patch / rollback broadcasts (`kind: "hotpatch"` / `"hotpatch_rollback"`)
+/// to all subscribed WebSocket peers.
+pub fn RoomHostRuntime.push_hotpatch_broadcasts(mut rt: RoomHostRuntime, host: WsHostHandle) -> u64 {
+    let msgs = rt.room.hotpatches.drain_broadcasts()
+    let sent: u64 = 0u64
+    for mi in 0u64..msgs.len() {
+        for i in 0u64..rt.invitations.len() {
+            let key = rt.invitations[i].key
+            if host.has_subscriber(key) {
+                if host.push(key, HostReply.json(200u16, msgs[mi].clone())) {
+                    sent += 1u64
+                }
+            }
+        }
+    }
+    sent
+}
+
+/// Steps the authoritative `Room` by `ticks` and pushes `0xB1` binary deltas (to binaryDelta peers)
+/// or full projected JSON deltas (to JSON fallback peers) plus pending hotpatch broadcasts over `WsHostHandle`!
+pub fn RoomHostRuntime.advance_and_push(mut rt: RoomHostRuntime, host: WsHostHandle, ticks: u32) -> u32 fails { NetworkError } {
+    let _ = rt.push_hotpatch_broadcasts(host)
+    let from_tick = rt.room.tick()
+    let stepped = rt.room.advance(ticks, true)?
+    let to_tick = rt.room.tick()
+    let _ = rt.push_hotpatch_broadcasts(host)
+    for i in 0u64..rt.invitations.len() {
+        let inv = rt.invitations[i]
+        if !host.has_subscriber(inv.key) { continue }
+        let seat = inv.seat
+        let team: Option<str> = if seat < rt.room.config.seats.len() {
+            match rt.room.config.seats[seat].team { .Some(t) => .Some(t.clone()), .None => .None }
+        } else { .None }
+        let anchor: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        if seat < rt.room.config.seats.len() && !rt.room.config.seats[seat].entities.is_empty() {
+            if rt.room.server.world.pose_of(rt.room.config.seats[seat].entities[0u64]) is .Some(ap) { anchor = ap.at }
+        }
+        let viewer = ViewerContext.for_seat(inv.client, seat, team, anchor, [1.0f32, 0.0f32, 0.0f32])
+        viewer.generation = inv.generation
+        let vis_evs = Vec.new<BinaryEvent>()
+        for ei in 0u64..rt.room.server.world.events.len() {
+            let ev = rt.room.server.world.events[ei]
+            if ev.tick > from_tick && ev.tick <= to_tick {
+                vis_evs.push(BinaryEvent { tick: ev.tick, id: ev.id.clone(), kind: ev.kind.clone(), detail: ev.detail.clone() })
+            }
+        }
+        let tmp = match rt.room.find_peer(inv.client) {
+            .Some(pi) => rt.room.peers[pi].projection.duplicate()
+            .None => SeatProjectionState.new()
+        }
+        let pkt = project_for_seat_with_state(
+            rt.room.config, rt.room.rules, rt.room.slab, rt.room.grid, viewer,
+            mut tmp, from_tick, false, false, move vis_evs,
+            rt.room.server.world.play_state_json, .None,
+        )
+        if rt.room.find_peer(inv.client) is .Some(pi) {
+            rt.room.peers[pi].projection = move tmp
+        }
+        if inv.binary_delta {
+            let _ = host.push(inv.key, HostReply.binary(move pkt.wire_bytes))
+        } else {
+            let push_json = append_json_fields(pkt.json_body, "\"network\":${json_str_lit(rt.network_id)}")
+            let _ = host.push(inv.key, HostReply.json(200u16, push_json))
+        }
+        rt.invitations[i].synced_tick = to_tick
+    }
+    stepped
+}
+
+/// Promotes a standby snapshot into an active `RoomHostRuntime` whose seats hold `adopted_digest`s
+/// so returning players reconnect seamlessly using their original primary invitation key!
+pub fn RoomHostRuntime.promote_from_standby(
+    network_id: str,
+    move room: Room,
+    move lobby: Lobby,
+    adopted_entries: [(str, u64, u32, str)],
+) -> RoomHostRuntime {
+    let rt = RoomHostRuntime.new(network_id, move room, move lobby, .None)
+    rt.invitations.clear()
+    for i in 0u64..adopted_entries.len() {
+        let (cli, seat, gen, dig) = adopted_entries[i]
+        rt.invitations.push(PeerInvitation {
+            client: cli.clone()
+            seat
+            generation: gen
+            key: "adopted_placeholder_${i}"
+            adopted_digest: .Some(dig.clone())
+            binary_delta: false
+            synced_tick: 0u32
+        })
+    }
+    rt
+}
+
+// ============================================================================
+// 6. Poll-Reactor Live Worker Helpers (`pe __network` + Standby Promotion)
+// ============================================================================
+
+/// One outbound WebSocket push frame targeting a specific peer invitation key.
+pub struct OutboundPeerPush {
+    pub invitation: str
+    pub binary: bool
+    pub payload: Vec<u8>
+}
+
+priv fn ws_seats_config_json(seats: [SeatConfig]) -> str {
+    let out = Vec.new<u8>()
+    out.push(91u8)
+    for si in 0u64..seats.len() {
+        if si > 0u64 { out.push(44u8) }
+        let s = seats[si]
+        push_bytes(mut out, b"{\"axes\":[")
+        for ai in 0u64..s.axes.len() {
+            if ai > 0u64 { out.push(44u8) }
+            append_json_escaped_str(mut out, s.axes[ai])
+        }
+        push_bytes(mut out, b"],\"entities\":[")
+        for ei in 0u64..s.entities.len() {
+            if ei > 0u64 { out.push(44u8) }
+            append_json_escaped_str(mut out, s.entities[ei])
+        }
+        push_bytes(mut out, b"],\"ui\":")
+        if s.ui { push_bytes(mut out, b"true") } else { push_bytes(mut out, b"false") }
+        if s.team is .Some(t) {
+            push_bytes(mut out, b",\"team\":")
+            append_json_escaped_str(mut out, t)
+        }
+        out.push(125u8)
+    }
+    out.push(93u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn ws_json_obj_field(val: std.json.Value, key: str) -> Option<std.json.Value> {
+    match val {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key { return .Some(values[i].clone()) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn ws_json_u64_field(val: std.json.Value, key: str) -> Option<u64> {
+    match val {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    if values[i] is .Number { value } {
+                        return (try parse_u64_decimal(value.text)).ok()
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn ws_json_f64_field(val: std.json.Value, key: str) -> Option<f64> {
+    match val {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    if values[i] is .Number { value } {
+                        return (try std.num.parse_f64(value.text)).ok()
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn ws_parse_canonical_map(val: std.json.Value, field: str) -> pe_codec.SortedMap<str> {
+    let out = pe_codec.SortedMap.new<str>()
+    if ws_json_obj_field(val, field) is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let _ = out.insert(keys[i].clone(), canonical_json_value(values[i]))
+        }
+    }
+    out
+}
+
+priv fn ws_key_in_list(list: [str], target: str) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == target { return true }
+    }
+    false
+}
+
+priv fn ws_str_to_vec(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out = Vec.with_capacity<u8>(b.len())
+    push_bytes(mut out, b)
+    out
+}
+
+/// Applies the JSON result of a project's Pure-Venom `step(state, input)` callback
+/// (`state`, `actors.<id>.{translation,rotation,scale,visible}`, `events`) onto the
+/// authoritative `SimWorld`, then refreshes `TickSlab` and `SpatialGrid`.
+pub fn RoomHostRuntime.apply_script_step_json(mut rt: RoomHostRuntime, step_json: str) {
+    let trimmed = step_json.trim()
+    if trimmed.is_empty() { return }
+    let .Ok(val) = (try std.json.Value.parse(trimmed)) else { return }
+    if ws_json_obj_field(val, "state") is .Some(st) && !(st is .Null) {
+        rt.room.server.world.play_state_json = canonical_json_value(st)
+    }
+    if ws_json_obj_field(val, "actors") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let aid = keys[i]
+            let av = values[i]
+            let .Some(eidx) = rt.room.server.world.find_entity(aid) else { continue }
+            if ws_json_obj_field(av, "translation") is .Some(.List { items }) && items.len() == 3u64 {
+                let tr = rt.room.server.world.entities[eidx].translation
+                for a in 0u64..3u64 {
+                    if items[a] is .Number { value } {
+                        tr[a] = (std.num.parse_f64(value.text) catch { _ => tr[a].to_f64() }).to_f32()
+                    }
+                }
+                rt.room.server.world.entities[eidx].translation = tr
+                if eidx < rt.room.server.world.world_anchor.entity_positions.len() {
+                    rt.room.server.world.world_anchor.entity_positions[eidx] = std.WorldPos {
+                        x: tr[0u64].to_f64(), y: tr[1u64].to_f64(), z: tr[2u64].to_f64()
+                    }
+                }
+            }
+            if ws_json_obj_field(av, "rotation") is .Some(.List { items }) && items.len() == 4u64 {
+                let rot = rt.room.server.world.entities[eidx].rotation
+                for a in 0u64..4u64 {
+                    if items[a] is .Number { value } {
+                        rot[a] = (std.num.parse_f64(value.text) catch { _ => rot[a].to_f64() }).to_f32()
+                    }
+                }
+                rt.room.server.world.entities[eidx].rotation = rot
+            }
+            if ws_json_obj_field(av, "scale") is .Some(.List { items }) && items.len() == 3u64 {
+                let sc = rt.room.server.world.entities[eidx].scale
+                for a in 0u64..3u64 {
+                    if items[a] is .Number { value } {
+                        sc[a] = (std.num.parse_f64(value.text) catch { _ => sc[a].to_f64() }).to_f32()
+                    }
+                }
+                rt.room.server.world.entities[eidx].scale = sc
+            }
+            if json_bool_field(av, "visible") is .Some(v) {
+                rt.room.server.world.entities[eidx].visible = v
+            }
+        }
+    }
+    if ws_json_obj_field(val, "events") is .Some(.List { items }) {
+        let cur_tick = rt.room.tick()
+        for i in 0u64..items.len() {
+            if json_str_field(items[i], "kind") is .Some(kind) && !kind.is_empty() {
+                let detail = match json_str_field(items[i], "detail") {
+                    .Some(d) => d
+                    .None => match ws_json_obj_field(items[i], "detail") {
+                        .Some(dv) => canonical_json_value(dv)
+                        .None => ""
+                    }
+                }
+                rt.room.server.world.events.push(SimEvent {
+                    tick: cur_tick
+                    id: "ev_${cur_tick}_${rt.room.server.world.events.len()}"
+                    kind: move kind
+                    detail: move detail
+                })
+            }
+        }
+    }
+    let srcs = rt.room.server.world.to_slab_sources()
+    rt.room.slab.capture(rt.room.tick(), srcs.view_of())
+    if rt.room.config.mode == .Projected {
+        rt.room.grid = SpatialGrid.build(rt.room.slab, rt.room.config.relevancy.cell_size)
+    }
+}
+
+/// Drains pending hot-patch / rollback broadcasts into text push frames for all subscribed peers.
+pub fn RoomHostRuntime.drain_hotpatch_pushes(
+    mut rt: RoomHostRuntime,
+    subscribed_keys: [str],
+) -> Vec<OutboundPeerPush> {
+    let msgs = rt.room.hotpatches.drain_broadcasts()
+    let out = Vec.new<OutboundPeerPush>()
+    for mi in 0u64..msgs.len() {
+        let frame_txt = "{\"type\":\"push\",\"body\":${msgs[mi]}}"
+        for i in 0u64..rt.invitations.len() {
+            let key = rt.invitations[i].key
+            if ws_key_in_list(subscribed_keys, key) {
+                out.push(OutboundPeerPush {
+                    invitation: key.clone()
+                    binary: false
+                    payload: ws_str_to_vec(frame_txt)
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Steps the authoritative simulation by 1 tick, applies optional Pure-Venom script step JSON,
+/// drains hot-patch broadcasts, and collects `0xB1` binary / JSON delta pushes for all
+/// currently subscribed WebSocket peers.
+pub fn RoomHostRuntime.step_and_collect_pushes(
+    mut rt: RoomHostRuntime,
+    script_out_opt: Option<str>,
+    subscribed_keys: [str],
+) -> Vec<OutboundPeerPush> fails { NetworkError } {
+    let out = rt.drain_hotpatch_pushes(subscribed_keys)
+    let from_tick = rt.room.tick()
+    let _ = rt.room.advance(1u32, false)?
+    if script_out_opt is .Some(step_json) {
+        rt.apply_script_step_json(step_json)
+    }
+    rt.collect_committed_pushes(from_tick, move out, subscribed_keys)?
+}
+
+pub fn RoomHostRuntime.step_game_and_collect<G: RoomGame>(
+    mut rt: RoomHostRuntime,
+    mut game: G,
+    subscribed_keys: [str],
+) -> Vec<OutboundPeerPush> fails { NetworkError } {
+    let out = rt.drain_hotpatch_pushes(subscribed_keys)
+    let from_tick = rt.room.tick()
+    let _ = rt.room.advance_game(1u32, false, mut game)?
+    rt.collect_committed_pushes(from_tick, move out, subscribed_keys)?
+}
+
+priv fn RoomHostRuntime.collect_committed_pushes(
+    mut rt: RoomHostRuntime, from_tick: u32, move out: Vec<OutboundPeerPush>, subscribed_keys: [str],
+) -> Vec<OutboundPeerPush> fails { NetworkError } {
+    let to_tick = rt.room.tick()
+    let more_hp = rt.drain_hotpatch_pushes(subscribed_keys)
+    for m in move more_hp { out.push(move m) }
+
+    for i in 0u64..rt.invitations.len() {
+        let inv = rt.invitations[i]
+        if !ws_key_in_list(subscribed_keys, inv.key) { continue }
+        let seat = inv.seat
+        let team: Option<str> = if seat < rt.room.config.seats.len() {
+            match rt.room.config.seats[seat].team { .Some(t) => .Some(t.clone()), .None => .None }
+        } else { .None }
+        let anchor: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        if seat < rt.room.config.seats.len() && !rt.room.config.seats[seat].entities.is_empty() {
+            if rt.room.server.world.pose_of(rt.room.config.seats[seat].entities[0u64]) is .Some(ap) {
+                anchor = ap.at
+            }
+        }
+        let viewer = ViewerContext.for_seat(inv.client, seat, team, anchor, [1.0f32, 0.0f32, 0.0f32])
+        viewer.generation = inv.generation
+        let vis_evs = Vec.new<BinaryEvent>()
+        for ei in 0u64..rt.room.server.world.events.len() {
+            let ev = rt.room.server.world.events[ei]
+            if ev.tick > from_tick && ev.tick <= to_tick {
+                vis_evs.push(BinaryEvent {
+                    tick: ev.tick, id: ev.id.clone(), kind: ev.kind.clone(), detail: ev.detail.clone()
+                })
+            }
+        }
+        let tmp = match rt.room.find_peer(inv.client) {
+            .Some(pi) => rt.room.peers[pi].projection.duplicate()
+            .None => SeatProjectionState.new()
+        }
+        let pkt = project_for_seat_with_state(
+            rt.room.config, rt.room.rules, rt.room.slab, rt.room.grid, viewer,
+            mut tmp, from_tick, false, false, move vis_evs,
+            rt.room.server.world.play_state_json, .None,
+        )
+        if rt.room.find_peer(inv.client) is .Some(pi) {
+            rt.room.peers[pi].projection = move tmp
+        }
+        if inv.binary_delta {
+            out.push(OutboundPeerPush {
+                invitation: inv.key.clone()
+                binary: true
+                payload: move pkt.wire_bytes
+            })
+        } else {
+            let push_body = append_json_fields(pkt.json_body, "\"network\":${json_str_lit(rt.network_id)}")
+            let frame_txt = "{\"type\":\"push\",\"body\":${push_body}}"
+            out.push(OutboundPeerPush {
+                invitation: inv.key.clone()
+                binary: false
+                payload: ws_str_to_vec(frame_txt)
+            })
+        }
+        rt.invitations[i].synced_tick = to_tick
+    }
+    out
+}
+
+/// Live `network.inspect` JSON view of this running `RoomHostRuntime`.
+pub fn RoomHostRuntime.inspect_json(
+    rt: RoomHostRuntime,
+    clock_state: str,
+    start_tick: u32,
+    target_tick: u32,
+    listener_id: str,
+) -> str {
+    let rep_steps: u64 = 0u64
+    let clients = Vec.new<u8>()
+    clients.push(91u8)
+    for i in 0u64..rt.room.peers.len() {
+        let p = rt.room.peers[i]
+        rep_steps += p.replica_steps
+        if i > 0u64 { clients.push(44u8) }
+        let row = "{\"client\":${json_str_lit(p.id)},\"seat\":${p.seat},\"generation\":${p.generation},\"ack\":${p.ack},\"confirmedTick\":${p.confirmed_tick},\"connected\":${p.disconnected_until is .None},\"corrections\":${p.errors.corrections},\"repairs\":${p.errors.repairs}}"
+        let rb: [u8] = row; push_bytes(mut clients, rb)
+    }
+    clients.push(93u8)
+
+    let clk_field = if listener_id.is_empty() || clock_state == "idle" {
+        "null"
+    } else {
+        "{\"id\":\"clk_${rt.network_id}\",\"listener\":${json_str_lit(listener_id)},\"state\":${json_str_lit(clock_state)},\"startTick\":${start_tick},\"targetTick\":${target_tick},\"tick\":${rt.room.tick()}}"
+    }
+    let dig = rt.room.server.world.digest()
+    let hp_summary = rt.room.hotpatches.summary_json()
+    let own = rt.room.ownership_for_viewer_json(.None, .None)
+    "{\"network\":${json_str_lit(rt.network_id)},\"build\":${json_str_lit(rt.room.config.build)},\"revision\":${json_str_lit(rt.room.config.revision)},\"tick\":${rt.room.tick()},\"mode\":${json_str_lit(rt.room.config.mode.as_str())},\"diagnostics\":${json_str_lit(rt.room.config.diagnostics.as_str())},\"compactInputs\":${rt.room.config.compact_inputs},\"view\":\"server\",\"client\":null,\"configured\":true,\"closed\":${rt.room.closed},\"converged\":${rt.room.is_converged()},\"confirmedTick\":${rt.room.tick()},\"handshake\":${rt.room.config.handshake_json()},\"clock\":${clk_field},\"simSteps\":{\"authority\":${rt.room.server.authority_steps},\"replicas\":${rep_steps}},\"hotpatches\":${hp_summary},\"world\":{\"tick\":${rt.room.server.world.tick},\"seed\":${rt.room.server.world.seed},\"entities\":${rt.room.server.world.entities.len()},\"ended\":${rt.room.server.world.ended},\"digest\":${json_str_lit(dig)}},\"ownership\":${own},\"clients\":${std.text.from_utf8_lossy(clients.view_of())},\"server\":{\"tick\":${rt.room.tick()},\"digest\":${json_str_lit(dig)},\"ended\":${rt.room.server.world.ended}}}"
+}
+
+/// Schedules a live hot-patch on `rt` directly from `network.hotpatch` JSON arguments
+/// (1:1 parity with `author_commands.blood`, computing SHA-256 digest and queueing broadcasts).
+pub fn RoomHostRuntime.schedule_hotpatch_from_args(
+    mut rt: RoomHostRuntime,
+    args_json: str,
+) -> str fails { NetworkError } {
+    let args = std.json.Value.parse(args_json) catch {
+        _ => fail net_fault("invalid_request", "malformed network.hotpatch args JSON")
+    }
+    let .Some(pv) = ws_json_obj_field(args, "patch") else {
+        fail net_fault("missing_patch", "network.hotpatch requires a `patch` object")
+    }
+    let delay_opt = ws_json_u64_field(args, "delayTicks")
+    let explicit_tick_opt = ws_json_u64_field(pv, "applyTick")
+    let apply_tick: u32 = match (delay_opt, explicit_tick_opt) {
+        (.Some(_), .Some(_)) => fail net_fault("ambiguous_delay", "specify either `delayTicks` or `patch.applyTick`, not both")
+        (.None, .None) => fail net_fault("missing_delay", "network.hotpatch requires `delayTicks` >= 1 or `patch.applyTick`")
+        (.Some(d), .None) => {
+            if d < 1u64 || d > 3600u64 {
+                fail net_fault("invalid_delay", "delayTicks must be between 1 and 3600")
+            }
+            rt.room.tick() + d.to_u32()
+        }
+        (.None, .Some(at)) => at.to_u32()
+    }
+    let .Some(patch_id) = json_str_field(pv, "patchId") else {
+        fail net_fault("missing_field", "missing required string field `patchId`")
+    }
+    let ver = ws_json_u64_field(pv, "version").unwrap_or((rt.room.hotpatches.latest_version() + 1u32).to_u64()).to_u32()
+    let ss: Option<f32> = match ws_json_f64_field(pv, "speedScale") { .Some(v) => .Some(v.to_f32()), .None => .None }
+    let dg: Option<f32> = match ws_json_f64_field(pv, "drag") { .Some(v) => .Some(v.to_f32()), .None => .None }
+    let script_sha: Option<str> = match json_str_field(pv, "scriptSource") {
+        .Some(src) => .Some(pe_codec.sha256_str(src))
+        .None => match json_str_field(pv, "scriptBytecodeB64") {
+            .Some(b64) => {
+                let dec = pe_codec.base64_decode(b64) catch {
+                    _ => fail net_fault("invalid_script", "invalid base64 in hotpatch scriptBytecodeB64")
+                }
+                .Some(pe_codec.sha256(dec.view_of()))
+            }
+            .None => .None
+        }
+    }
+    let desc = json_str_field(pv, "description")
+    let tuning = ws_parse_canonical_map(pv, "tuning")
+    let tables = ws_parse_canonical_map(pv, "tables")
+    let hp = HotPatch {
+        patch_id: patch_id.clone()
+        version: ver
+        apply_tick
+        speed_scale: ss
+        drag: dg
+        script_sha256: move script_sha
+        description: move desc
+        tuning: move tuning
+        tables: move tables
+        digest: ""
+    }
+    hp.digest = hp.compute_digest()
+    let hp_summary = hp.wire_json("scheduled")
+    rt.room.hotpatches.schedule(rt.room.tick(), move hp)?
+    rt.room.trace.note(rt.room.tick(), "hotpatch", "server", "scheduled:${patch_id}@${apply_tick}")
+    "{\"network\":${json_str_lit(rt.network_id)},\"hotpatch\":${hp_summary}}"
+}
+
+/// Rolls back a scheduled hot-patch on `rt` directly from `network.hotpatch.rollback` JSON args
+/// and enqueues a `"hotpatch_rollback"` broadcast for connected peers.
+pub fn RoomHostRuntime.rollback_hotpatch_from_args(
+    mut rt: RoomHostRuntime,
+    args_json: str,
+) -> str fails { NetworkError } {
+    let args = std.json.Value.parse(args_json) catch {
+        _ => fail net_fault("invalid_request", "malformed network.hotpatch.rollback args JSON")
+    }
+    let .Some(patch_id) = json_str_field(args, "patchId") else {
+        fail net_fault("missing_field", "missing required string field `patchId`")
+    }
+    let reason = json_str_field(args, "reason").unwrap_or("operator_rollback")
+    let .Some(rb_msg) = rt.room.hotpatches.rollback_with_reason(patch_id, reason, rt.room.tick()) else {
+        fail net_fault("not_found", "no scheduled hotpatch `${patch_id}` to roll back")
+    }
+    rt.room.trace.note(rt.room.tick(), "hotpatch_rollback", "server", "${patch_id}:${reason}")
+    let rb_with_flag = append_json_fields(rb_msg, "\"rolledBack\":true")
+    "{\"network\":${json_str_lit(rt.network_id)},\"hotpatch\":${rb_with_flag}}"
+}
+
+/// Promotes a standby follower from the latest primary `op: "standby"` reply JSON body,
+/// reconstructing `RoomConfig` (including exact `handshake`), `NetworkRules`, `SimWorld`,
+/// active `PeerReplica`s, and `adopted_digest` invitations so returning clients reconnect
+/// seamlessly with their original primary invitation key!
+pub fn RoomHostRuntime.promote_from_standby_reply(reply_json: str) -> RoomHostRuntime fails { NetworkError } {
+    let val = std.json.Value.parse(reply_json) catch {
+        _ => fail net_err("invalid standby snapshot JSON")
+    }
+    let net_id = json_str_field(val, "network").unwrap_or("net_standby")
+    let seed = ws_json_u64_field(val, "seed").unwrap_or(1u64).to_u32()
+    let seats = Vec.new<SeatConfig>()
+    if ws_json_obj_field(val, "seatsConfig") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let sv = items[i]
+            let sc = SeatConfig.default()
+            if ws_json_obj_field(sv, "axes") is .Some(.List { items: ax }) {
+                for j in 0u64..ax.len() { if ax[j] is .Str { value } { sc.axes.push(value.clone()) } }
+            }
+            if ws_json_obj_field(sv, "entities") is .Some(.List { items: en }) {
+                for j in 0u64..en.len() { if en[j] is .Str { value } { sc.entities.push(value.clone()) } }
+            }
+            sc.ui = json_bool_field(sv, "ui").unwrap_or(false)
+            sc.team = json_str_field(sv, "team")
+            seats.push(move sc)
+        }
+    }
+    if seats.is_empty() {
+        let s0 = SeatConfig.default()
+        s0.axes.push("moveX")
+        s0.entities.push("p0")
+        seats.push(move s0)
+    }
+    let cfg = RoomConfig.default_with_seats(move seats, seed)
+    if json_str_field(val, "revision") is .Some(rev) { cfg.revision = rev }
+    if json_str_field(val, "mode") is .Some(ms) {
+        cfg.mode = if ms == "projected" { .Projected } else { .Lockstep }
+    }
+    if json_str_field(val, "diagnostics") is .Some(ds) {
+        cfg.diagnostics = if ds == "off" { .Off } else if ds == "sampled" { .Sampled } else { .All }
+    }
+    if ws_json_obj_field(val, "handshake") is .Some(hs) {
+        if json_str_field(hs, "build") is .Some(b) { cfg.build = b }
+        if json_str_field(hs, "manifestSha256") is .Some(s) { cfg.seal = s }
+        if json_str_field(hs, "simulation") is .Some(sim) { cfg.simulation = sim }
+        if json_str_field(hs, "mode") is .Some(hm) {
+            if hm == "projected" { cfg.mode = .Projected }
+        }
+    }
+    let rules = match ws_json_obj_field(val, "rules") {
+        .Some(rv) => NetworkRules.from_json(rv)
+        .None => NetworkRules.new()
+    }
+    let world = match json_str_field(val, "worldB64") {
+        .Some(wb64) => {
+            let dec = pe_codec.base64_decode(wb64) catch { _ => Vec.new<u8>() }
+            decode_sim_world(dec.view_of()) catch { _ => SimWorld.new(seed, MAX_TICKS) }
+        }
+        .None => SimWorld.new(seed, MAX_TICKS)
+    }
+    let room = if json_str_field(val, "roomDocument") is .Some(text) {
+        let d = match RoomDocument.read(text) {
+            .Ok(restored) => move restored
+            .Err(reason) => fail net_err(reason)
+        }
+        if d.room.tick() != world.tick || d.room.server.world.digest() != world.digest() {
+            fail net_err("standby snapshot and recording disagree")
+        }
+        move d.room
+    } else { Room.new(move cfg, move rules, move world) }
+    let adopted = Vec.new<(str, u64, u32, str)>()
+    if ws_json_obj_field(val, "invitations") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let iv = items[i]
+            let cli = json_str_field(iv, "client").unwrap_or("p${i}")
+            let seat = ws_json_u64_field(iv, "seat").unwrap_or(0u64)
+            let gen = ws_json_u64_field(iv, "generation").unwrap_or(1u64).to_u32()
+            let dig = json_str_field(iv, "digest").unwrap_or("")
+            if !dig.is_empty() {
+                adopted.push((cli.clone(), seat, gen, dig))
+                if room.find_peer(cli) is .Some(_) { continue }
+                let with_rep = room.config.has_diagnostic_replica(seat, room.active_replica_count())
+                let peer = PeerReplica.attach(cli, seat, gen, Interest.default(), Impairment.default(), room.config, room.server, with_rep)
+                room.peers.push(move peer)
+            }
+        }
+    }
+    let lobby = Lobby.new(false, .None, 4u64, 0u64)
+    RoomHostRuntime.promote_from_standby(net_id, move room, move lobby, adopted.view_of())
+}
+
+// ============================================================================
+// 7. Regression Tests: Projected Worker Stepping, Hotpatches & Standby Failover
+// ============================================================================
+
+test "ws_host_projected_worker_step_0xb1_hotpatch_and_inspect" {
+    let s0 = SeatConfig.default()
+    s0.axes.push("moveX")
+    s0.entities.push("p0")
+    s0.entities.push("p0Hand")
+    s0.entities.push("blueIntel")
+    s0.team = .Some("blue")
+    let s1 = SeatConfig.default()
+    s1.axes.push("moveY")
+    s1.entities.push("p1")
+    s1.entities.push("p1Hand")
+    s1.team = .Some("red")
+    let seats = Vec.new<SeatConfig>()
+    seats.push(move s0)
+    seats.push(move s1)
+
+    let cfg = RoomConfig.default_with_seats(move seats, 7u32)
+    cfg.mode = .Projected
+    cfg.diagnostics = .Off
+    cfg.snapshot_ticks = 1u32
+    cfg.relevancy.cell_size = 16.0f32
+    cfg.relevancy.radius = 40.0f32
+    cfg.relevancy.dormancy_ticks = 3u32
+    cfg.relevancy.byte_budget = 4096u64
+
+    let rules = NetworkRules.new()
+    let _ = rules.state_visibility.insert("serverOnly", .ServerOnly)
+    let _ = rules.entity_visibility.insert("p0Hand", .Owner)
+    let _ = rules.entity_visibility.insert("p1Hand", .Owner)
+    let _ = rules.entity_visibility.insert("blueIntel", .Team)
+    let _ = rules.entity_visibility.insert("serverVault", .ServerOnly)
+    let _ = rules.parents.insert("turretBarrel", "turretBase")
+    let _ = rules.parents.insert("turretTip", "turretBarrel")
+
+    let world = SimWorld.new(7u32, MAX_TICKS)
+    world.play_state_json = "{\"publicScore\":0,\"tick\":0}"
+    world.add_entity(SimEntity.new("p0", [0.0f32, 0.0f32, 0.0f32], .Some(0u64)))
+    world.add_entity(SimEntity.new("p1", [1.0f32, 0.0f32, 0.0f32], .Some(1u64)))
+    let p0h = SimEntity.new("p0Hand", [0.0f32, 0.0f32, 0.0f32], .Some(0u64))
+    p0h.components.insert("data", "{\"cards\":\"royal-flush\"}")
+    world.add_entity(move p0h)
+    let p1h = SimEntity.new("p1Hand", [1.0f32, 0.0f32, 0.0f32], .Some(1u64))
+    p1h.components.insert("data", "{\"cards\":\"pair-of-twos\"}")
+    world.add_entity(move p1h)
+    let bi = SimEntity.new("blueIntel", [2.0f32, 0.0f32, 0.0f32], .Some(0u64))
+    bi.components.insert("data", "{\"plan\":\"flank-left\"}")
+    world.add_entity(move bi)
+    let sv = SimEntity.new("serverVault", [0.0f32, 0.0f32, 0.0f32], .None)
+    sv.components.insert("data", "{\"secret\":\"top-secret-42\"}")
+    world.add_entity(move sv)
+    world.add_entity(SimEntity.new("farActor", [200.0f32, 0.0f32, 0.0f32], .None))
+    world.add_entity(SimEntity.new("turretBase", [0.0f32, 0.0f32, -4.0f32], .None))
+    let tb = SimEntity.new("turretBarrel", [0.0f32, 1.0f32, 0.0f32], .None)
+    tb.parent_id = .Some("turretBase")
+    world.add_entity(move tb)
+    let tt = SimEntity.new("turretTip", [0.0f32, 0.0f32, -1.0f32], .None)
+    tt.parent_id = .Some("turretBarrel")
+    world.add_entity(move tt)
+
+    let room = Room.new(move cfg, move rules, move world)
+    let _ = room.join("alice", 0u64, Impairment.default(), Interest.default())?
+    let _ = room.join("bob", 1u64, Impairment.default(), Interest.default())?
+    let hs = room.config.handshake_json()
+    let rt = RoomHostRuntime.new("net_proj_test", move room, Lobby.new(false, .None, 4u64, 0u64), .None)
+    let alice_key = rt.invitation_of("alice").unwrap_or("")
+    let bob_key = rt.invitation_of("bob").unwrap_or("")
+
+    // Sync Alice (binaryDelta: true) and Bob (JSON fallback)
+    let rep_a = rt.handle_request(.Message { invitation: alice_key.clone(), body: ws_str_to_vec("{\"op\":\"sync\",\"handshake\":${hs},\"binaryDelta\":true}") }, 1u64)
+    let rep_b = rt.handle_request(.Message { invitation: bob_key.clone(), body: ws_str_to_vec("{\"op\":\"sync\",\"handshake\":${hs}}") }, 1u64)
+    assert rep_a.status == 200u16 && rep_b.status == 200u16
+    let wire_a = std.text.from_utf8_lossy(rep_a.body.view_of())
+    let wire_b = std.text.from_utf8_lossy(rep_b.body.view_of())
+    assert !wire_a.contains("serverVault") && !wire_a.contains("top-secret-42")
+    assert !wire_a.contains("p1Hand") && !wire_a.contains("pair-of-twos") && !wire_a.contains("farActor")
+    assert wire_a.contains("p0Hand") && wire_a.contains("royal-flush") && wire_a.contains("blueIntel")
+    assert !wire_b.contains("serverVault") && !wire_b.contains("p0Hand") && !wire_b.contains("blueIntel") && !wire_b.contains("farActor")
+    assert wire_b.contains("p1Hand") && wire_b.contains("pair-of-twos")
+
+    // Step 24 ticks with exact Pure-Venom step output and verify 0xB1 binary << JSON & p0.x == 6.0
+    let sub_keys = Vec.new<str>()
+    sub_keys.push(alice_key.clone())
+    sub_keys.push(bob_key.clone())
+    let p0_nid: u32 = 0u32
+    let p0_qpos: [i32; 3] = [0i32, 0i32, 0i32]
+    let bin_bytes: u64 = 0u64
+    let bin_count: u64 = 0u64
+    let json_bytes: u64 = 0u64
+    let json_count: u64 = 0u64
+    let last_to: u32 = 0u32
+
+    for t in 1u32..25u32 {
+        let x = t.to_f64() * 0.25f64
+        let hx = x * 0.5f64
+        let score = t.to_u64() * 10u64
+        let evs = if t == 3u32 { "[{\"kind\":\"ping\",\"detail\":\"tick3\"}]" } else { "[]" }
+        let step_j = "{\"state\":{\"tick\":${t},\"publicScore\":${score},\"serverOnly\":{\"secret\":\"top-secret-42\"}},\"actors\":{\"p0\":{\"translation\":[${x},0,0]},\"p1\":{\"translation\":[1,0,${x}]},\"turretBase\":{\"translation\":[${hx},0,-4]},\"turretBarrel\":{\"translation\":[0,1,0]},\"turretTip\":{\"translation\":[0,0,-1]}},\"events\":${evs}}"
+        let pushes = rt.step_and_collect_pushes(.Some(step_j), sub_keys.view_of())?
+        for pi in 0u64..pushes.len() {
+            let p = pushes[pi]
+            if p.invitation == alice_key {
+                assert p.binary
+                assert p.payload.len() >= 3u64 && p.payload[0u64] == BINARY_MAGIC
+                bin_bytes += p.payload.len()
+                bin_count += 1u64
+                let dec = decode_delta(p.payload.view_of())?
+                last_to = dec.to_tick
+                for ni in 0u64..dec.names.len() {
+                    let nb = dec.names[ni]
+                    assert nb.name != "serverVault" && nb.name != "p1Hand" && nb.name != "farActor"
+                    if nb.name == "p0" { p0_nid = nb.net_id }
+                }
+                for ei in 0u64..dec.entities.len() {
+                    let ed = dec.entities[ei]
+                    if ed.net_id == p0_nid && (ed.field_mask & BIT_POS) != 0u16 {
+                        if (ed.field_mask & BIT_POS_DELTA) != 0u16 {
+                            p0_qpos[0u64] += ed.pos[0u64]
+                            p0_qpos[1u64] += ed.pos[1u64]
+                            p0_qpos[2u64] += ed.pos[2u64]
+                        } else {
+                            p0_qpos = ed.pos
+                        }
+                    }
+                }
+            } else if p.invitation == bob_key {
+                assert !p.binary
+                let txt = std.text.from_utf8_lossy(p.payload.view_of())
+                assert !txt.contains("serverVault") && !txt.contains("top-secret-42")
+                json_bytes += p.payload.len()
+                json_count += 1u64
+            }
+        }
+    }
+    assert bin_count == 24u64 && json_count == 24u64 && last_to == 24u32
+    assert bin_bytes * 2u64 < json_bytes
+
+    // Verify decoded p0 baseline pose reached x == 6.0 (24 * 0.25)
+    assert p0_nid != 0u32
+    let found_p0_x = dequantize_pos(p0_qpos)[0u64]
+    assert found_p0_x >= 5.998f32 && found_p0_x <= 6.002f32
+
+    // Verify inspect_json reports diagnostics:off and 0 replica steps
+    let insp = rt.inspect_json("finished", 0u32, 24u32, "lst_1")
+    assert insp.contains("\"mode\":\"projected\"") && insp.contains("\"diagnostics\":\"off\"")
+    assert insp.contains("\"replicas\":0") && insp.contains("\"authority\":24")
+
+    // Schedule hotpatches, rollback 'mistake', reject missing delayTicks, and apply 'balance' at tick 84
+    let hp1 = rt.schedule_hotpatch_from_args("{\"patch\":{\"patchId\":\"balance\",\"tuning\":{\"scoreMult\":2},\"tables\":{\"rewards\":{\"bonus\":25}}},\"delayTicks\":60}")?
+    assert hp1.contains("\"version\":1") && hp1.contains("\"applyTick\":84")
+    let _ = rt.schedule_hotpatch_from_args("{\"patch\":{\"patchId\":\"mistake\",\"tuning\":{\"scoreMult\":2}},\"delayTicks\":3000}")?
+    let rb = rt.rollback_hotpatch_from_args("{\"patchId\":\"mistake\",\"reason\":\"wrong table\"}")?
+    assert rb.contains("\"rolledBack\":true")
+    assert (try rt.schedule_hotpatch_from_args("{\"patch\":{\"patchId\":\"bad\"}}")) is .Err(_)
+
+    let hpushes = rt.drain_hotpatch_pushes(sub_keys.view_of())
+    let saw_balance = false
+    let saw_rollback = false
+    for hi in 0u64..hpushes.len() {
+        if hpushes[hi].invitation == bob_key {
+            let txt = std.text.from_utf8_lossy(hpushes[hi].payload.view_of())
+            if txt.contains("\"kind\":\"hotpatch\"") && txt.contains("\"patchId\":\"balance\"") { saw_balance = true }
+            if txt.contains("\"kind\":\"hotpatch_rollback\"") && txt.contains("\"patchId\":\"mistake\"") { saw_rollback = true }
+        }
+    }
+    assert saw_balance && saw_rollback
+
+    for _ in 0u32..60u32 {
+        let _ = rt.step_and_collect_pushes(.None, sub_keys.view_of())?
+    }
+    let insp2 = rt.inspect_json("running", 24u32, 3624u32, "lst_1")
+    assert insp2.contains("\"patchId\":\"balance\"") && insp2.contains("\"scheduled\":[]")
+}
+
+test "ws_host_standby_datagram_roster_and_promotion_accepts_original_invitation" {
+    let s0 = SeatConfig.default()
+    s0.axes.push("moveX")
+    s0.entities.push("p0")
+    let seats = Vec.new<SeatConfig>()
+    seats.push(move s0)
+    let cfg = RoomConfig.default_with_seats(move seats, 11u32)
+    cfg.build = "build-mig-1"
+    cfg.seal = "seal-mig-1"
+    let world = SimWorld.new(11u32, MAX_TICKS)
+    world.add_entity(SimEntity.new("p0", [0.0f32, 0.0f32, 0.0f32], .Some(0u64)))
+    let room = Room.new(move cfg, NetworkRules.new(), move world)
+    let _ = room.join("alice", 0u64, Impairment.default(), Interest.default())?
+    let hs = room.config.handshake_json()
+    let primary = RoomHostRuntime.new("net_mig_1", move room, Lobby.new(false, .None, 4u64, 0u64), .Some("stby_secret_tok"))
+    let alice_key = primary.invitation_of("alice").unwrap_or("")
+
+    let cert_h = cert_hash_base64("cert:standby:1")
+    let sb_req = "{\"op\":\"standby\",\"url\":\"http://127.0.0.1:45555/stby_1/\",\"wsUrl\":\"ws://127.0.0.1:45555/stby_1/ws\",\"datagram\":{\"url\":\"https://127.0.0.1:45556/stby_1/wt\",\"certificateHashes\":[\"${cert_h}\"],\"maxFrameBytes\":1200}}"
+    let sb_rep = primary.handle_request(.Message { invitation: "stby_secret_tok", body: ws_str_to_vec(sb_req) }, 10u64)
+    assert sb_rep.status == 200u16
+    let sb_json = std.text.from_utf8_lossy(sb_rep.body.view_of())
+
+    // Primary roster advertises standby wsUrl + datagram metadata
+    let roster_j = primary.roster_json()
+    assert roster_j.contains("ws://127.0.0.1:45555/stby_1/ws")
+    assert roster_j.contains("https://127.0.0.1:45556/stby_1/wt")
+    assert roster_j.contains(cert_h)
+
+    // Promote standby from snapshot reply; returning Alice authenticates with ORIGINAL invitation key
+    let promoted = RoomHostRuntime.promote_from_standby_reply(sb_json)?
+    let resumed = promoted.handle_request(.Message {
+        invitation: alice_key.clone()
+        body: ws_str_to_vec("{\"op\":\"sync\",\"after\":0,\"handshake\":${hs}}")
+    }, 15u64)
+    assert resumed.status == 200u16
+    let rtxt = std.text.from_utf8_lossy(resumed.body.view_of())
+    assert rtxt.contains("\"client\":\"alice\"") && rtxt.contains("\"network\":\"net_mig_1\"")
+}

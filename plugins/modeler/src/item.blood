@@ -1,0 +1,185 @@
+/// Model itemization for history restoration & 3-way merging (1:1 port of `origin/main:plugins/modeler/src/item.rs`).
+///
+/// Treats a recipe document as a set of addressable items: part names, `material:<name>`,
+/// `clip:<name>`, `param:<name>`, `model:rig`, `model:finish`, and `model:budget`.
+namespace pe_modeler
+
+/// All addressable item keys in `doc`.
+pub fn item_keys(doc: recipe.Doc) -> Vec<str> {
+    let set = std.BTreeSet.new<str>()
+    for p in doc.parts { let _ = set.insert(p.name.clone()) }
+    for p in doc.parts {
+        if p.material is .Some(m) {
+            if m.to_u64() < doc.materials.len() { let _ = set.insert("material:${doc.materials[m.to_u64()].name}") }
+        }
+    }
+    for n in doc.nodes {
+        if n.op is .Paint { material, .. } {
+            if material.to_u64() < doc.materials.len() { let _ = set.insert("material:${doc.materials[material.to_u64()].name}") }
+        }
+    }
+    for c in doc.clips { let _ = set.insert("clip:${c.name}") }
+    for k in doc.params.keys_view() { let _ = set.insert("param:$k") }
+    if doc.rig is .Some(_) { let _ = set.insert("model:rig") }
+    if !doc.finish.is_empty() { let _ = set.insert("model:finish") }
+    if std.json.encode(doc.budget) != std.json.encode(recipe.DocBudget {}) { let _ = set.insert("model:budget") }
+    let out = Vec.new<str>()
+    set.for_each { k => out.push(k.clone()) }
+    out
+}
+
+/// Content fingerprint of one item in `doc`, independent of line numbers.
+pub fn item_mark(doc: recipe.Doc, key: str) -> Option<str> fails { kernel.Fault } {
+    if !key.contains(":") {
+        let found: Option<recipe.DocPart> = .None
+        for p in doc.parts { if p.name == key { found = .Some(p.clone()); break } }
+        let .Some(part) = found else { return .None }
+        let piece = extract(doc, [key.clone()])?
+        for i in 0u64..piece.nodes.len() { piece.nodes[i].line = .None }
+        let mnames = [m.name.clone() for m in piece.materials]
+        let touches = part.touches.clone()
+        touches.sort()
+        let own = digest_of("[${std.json.encode(piece.nodes)},${std.json.encode(piece.parts)},${std.json.encode(mnames)},${std.json.encode(part.parent)},${std.json.encode(touches)}]")
+        let follows: Option<recipe.DocFollows> = match part.joint { .Some(j) => j.follows.clone(), .None => .None }
+        return .Some(if follows is .Some(f) { digest_of("[\"$own\",${std.json.encode(f)}]") } else { own })
+    }
+    let parts = key.split(":")
+    let kind = parts[0u64]
+    let name = if parts.len() > 1u64 { key[(kind.len() + 1u64)..key.len()].clone() } else { "" }
+    if kind == "material" {
+        for m in doc.materials { if m.name == name { return .Some(digest_of(std.json.encode(m))) } }
+        return .None
+    }
+    if kind == "clip" {
+        for c in doc.clips { if c.name == name { return .Some(digest_of(std.json.encode(c))) } }
+        return .None
+    }
+    if kind == "param" {
+        if doc.params.get_cloned(name) is .Some(pv) { return .Some(digest_of(std.json.encode(pv))) }
+        return .None
+    }
+    if kind == "model" {
+        if name == "rig" { return match doc.rig { .Some(r) => .Some(digest_of(std.json.encode(r))), .None => .None } }
+        if name == "finish" { return if !doc.finish.is_empty() { .Some(digest_of(std.json.encode(doc.finish))) } else { .None } }
+        if name == "budget" {
+            let raw = std.json.encode(doc.budget)
+            return if raw != std.json.encode(recipe.DocBudget {}) { .Some(digest_of(raw)) } else { .None }
+        }
+    }
+    .None
+}
+
+/// Digest of the recipe's own version of a part, or empty string if absent.
+pub fn own_piece_digest(doc: recipe.Doc, name: str) -> str fails { kernel.Fault } {
+    for p in doc.parts {
+        if p.name == name { return part_print(doc, name)? }
+    }
+    ""
+}
+
+/// Build a `Kept` record so `own` keeps `key` from `side` (recorded as coming from `revision`).
+pub fn item_keep(own: recipe.Doc, side: recipe.Doc, key: str, revision: str) -> Kept fails { kernel.Fault } {
+    if !key.contains(":") {
+        let instead = own_piece_digest(own, key)?
+        let found: Option<recipe.DocPart> = .None
+        for p in side.parts { if p.name == key { found = .Some(p.clone()); break } }
+        let .Some(part) = found else {
+            return Kept { revision: revision.clone(), instead, piece: recipe.Doc.empty(), gone: .Some(true) }
+        }
+        let piece = extract(side, [key.clone()])?
+        let hold = Hold {
+            follows: match part.joint { .Some(j) => j.follows.clone(), .None => .None }
+            parent: part.parent.clone()
+            touches: part.touches.clone()
+        }
+        return Kept { revision: revision.clone(), instead, piece, hold: .Some(move hold) }
+    }
+    let instead = item_mark(own, key)? ?? ""
+    let piece = recipe.Doc.empty()
+    let parts = key.split(":")
+    let kind = parts[0u64]
+    let name = if parts.len() > 1u64 { key[(kind.len() + 1u64)..key.len()].clone() } else { "" }
+    let gone = false
+    if kind == "material" {
+        let hit: Option<recipe.DocMaterial> = .None
+        for m in side.materials { if m.name == name { hit = .Some(m.clone()); break } }
+        match move hit { .Some(m) => piece.materials.push(move m), .None => { gone = true } }
+    } else if kind == "clip" {
+        let hit: Option<recipe.DocClip> = .None
+        for c in side.clips { if c.name == name { hit = .Some(c.clone()); break } }
+        match move hit { .Some(c) => piece.clips.push(move c), .None => { gone = true } }
+    } else if kind == "model" {
+        if name == "rig" {
+            match side.rig { .Some(r) => { piece.rig = .Some(r.clone()) }, .None => { gone = true } }
+        } else if name == "finish" {
+            if !side.finish.is_empty() { piece.finish = side.finish.clone() } else { gone = true }
+        } else if name == "budget" {
+            piece.budget = side.budget.clone()
+        }
+    }
+    Kept { revision: revision.clone(), instead, piece, gone: if gone { .Some(true) } else { .None } }
+}
+
+/// Returns true if `own` still produces the same item as when `k` was kept (so `k` still holds).
+/// When the user edits the item in the recipe itself, `item_holds` returns false and the edit wins!
+pub fn item_holds(own: recipe.Doc, key: str, k: Kept) -> bool fails { kernel.Fault } {
+    if !key.contains(":") {
+        return own_piece_digest(own, key)? == k.instead
+    }
+    (item_mark(own, key)? ?? "") == k.instead
+}
+
+/// Apply all active `kept` items onto `doc`.
+pub fn item_put(mut doc: recipe.Doc, kept: Map<str, Kept>) fails { kernel.Fault } {
+    // 1. Apply part grafts / removals first.
+    for i in 0u64..kept.len() {
+        let key = kept.keys_view()[i]
+        let k = kept.values_view()[i]
+        if key.contains(":") { continue }
+        if k.is_gone() {
+            doc.parts = [p.clone() for p in doc.parts if p.name != key]
+            continue
+        }
+        graft(mut doc, k.piece)?
+        if k.hold is .Some(h) {
+            let known = [p.name.clone() for p in doc.parts]
+            for pi in 0u64..doc.parts.len() {
+                if doc.parts[pi].name != key { continue }
+                doc.parts[pi].parent = match h.parent {
+                    .Some(up) => if known.contains(up) { .Some(up.clone()) } else { .None }
+                    .None => .None
+                }
+                doc.parts[pi].touches = [t.clone() for t in h.touches if known.contains(t)]
+                if doc.parts[pi].joint is .Some(j) {
+                    let own_j = j.clone()
+                    own_j.follows = h.follows.clone()
+                    doc.parts[pi].joint = .Some(move own_j)
+                }
+            }
+        }
+    }
+    // 2. Apply material, clip, rig, finish, budget overrides.
+    for i in 0u64..kept.len() {
+        let key = kept.keys_view()[i]
+        let k = kept.values_view()[i]
+        if !key.contains(":") { continue }
+        let parts = key.split(":")
+        let kind = parts[0u64]
+        let name = if parts.len() > 1u64 { key[(kind.len() + 1u64)..key.len()].clone() } else { "" }
+        if kind == "material" && !k.piece.materials.is_empty() {
+            let m = k.piece.materials[0u64].clone()
+            let replaced = false
+            for mi in 0u64..doc.materials.len() {
+                if doc.materials[mi].name == name { doc.materials[mi] = m.clone(); replaced = true; break }
+            }
+            if !replaced { doc.materials.push(move m) }
+        } else if kind == "clip" {
+            doc.clips = [c.clone() for c in doc.clips if c.name != name]
+            if !k.is_gone() && !k.piece.clips.is_empty() { doc.clips.push(k.piece.clips[0u64].clone()) }
+        } else if kind == "model" {
+            if name == "rig" { doc.rig = if k.is_gone() { .None } else { k.piece.rig.clone() } }
+            else if name == "finish" { doc.finish = if k.is_gone() { Map.new<str, std.json.Value>() } else { k.piece.finish.clone() } }
+            else if name == "budget" { doc.budget = if k.is_gone() { recipe.DocBudget {} } else { k.piece.budget.clone() } }
+        }
+    }
+}

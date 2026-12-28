@@ -360,3 +360,48 @@ pub fn ProgressKeeper.flush(mut k: ProgressKeeper, now: u64) -> Option<world.Pro
     k.last = .Some(now)
     k.progress.store(write)
 }
+
+/// Connects stored progress to a live `world.Run`: offers any persisted document via `run.offer_progress`.
+/// Returns `true` if a progress document was offered to the run.
+pub fn ProgressKeeper.attach_run<M: world.GameplayModule, P: world.PluginSet>(
+    mut k: ProgressKeeper,
+    mut run: world.Run<M, P>,
+    resumed: bool,
+    foreign: bool,
+    now_ms: u64,
+) -> bool needs { std.sys.Fs } {
+    if k.start(resumed, foreign, now_ms) is .Some(doc) {
+        return run.offer_progress(doc).is_ok()
+    }
+    false
+}
+
+/// Syncs progress between a running `world.Run` and disk once per frame/turn:
+/// persists any `run.take_progress()` (throttled to `PROGRESS_EVERY_MS`) and hands back any newer
+/// document discovered on disk via `run.offer_progress`.
+pub fn ProgressKeeper.sync_run<M: world.GameplayModule, P: world.PluginSet>(
+    mut k: ProgressKeeper,
+    mut run: world.Run<M, P>,
+    now_ms: u64,
+) -> bool needs { std.sys.Fs } {
+    let offered: Option<world.ProgressDocument> = match run.take_progress() {
+        .Some(write) => k.take(move write, now_ms)
+        .None => k.tick(now_ms)
+    }
+    if offered is .Some(doc) {
+        return run.offer_progress(doc).is_ok()
+    }
+    false
+}
+
+/// Drains any pending `run.take_progress()` and flushes immediately before closing or switching runs.
+pub fn ProgressKeeper.finish_run<M: world.GameplayModule, P: world.PluginSet>(
+    mut k: ProgressKeeper,
+    mut run: world.Run<M, P>,
+    now_ms: u64,
+) needs { std.sys.Fs } {
+    if run.take_progress() is .Some(write) {
+        if !k.foreign { k.waiting = .Some(move write) }
+    }
+    let _ = k.flush(now_ms)
+}

@@ -1,0 +1,94 @@
+/// An export budget is a set of hard limits. Invalid keys or fractional
+/// limits are errors and a rejected export never reaches the filesystem.
+namespace pe_modeler
+
+priv fn bad_glb_budget(why:str)->pe_plugin.PluginError {
+    pe_plugin.refused("bad_budget",why,"{\"known\":[\"triangles\",\"vertices\",\"bytes\",\"materials\",\"bones\",\"maxTexture\"],\"fix\":\"budget: {triangles: 20000, bytes: 2000000, maxTexture: 1024}\"}")
+}
+priv fn glb_budget(args:std.json.Value)->ExportBudget fails {pe_plugin.PluginError} {
+    let .Some(v)=args.get_view("budget") else {return ExportBudget{}}
+    let .Object{keys,values}=v else {fail bad_glb_budget("The export budget must be an object.")}
+    let budget=ExportBudget{}
+    for i in 0..keys.len() {
+        let name=keys[i]
+        let .Number{value}=values[i] else {fail bad_glb_budget("$name must be a whole number.")}
+        let n=std.num.parse_u64(value.text) catch {_=>fail bad_glb_budget("$name must be a whole number, not ${value.text}.")}
+        match name {
+            "triangles"=>budget.triangles=.Some(n)
+            "vertices"=>budget.vertices=.Some(n)
+            "bytes"=>budget.bytes=.Some(n)
+            "materials"=>budget.materials=.Some(n)
+            "bones"=>budget.bones=.Some(n)
+            "maxTexture"=>{
+                if n<1 || n>16384 {fail bad_glb_budget("maxTexture is a side of 1 to 16384 texels, not $n.")}
+                budget.max_texture=.Some(n.to_u32())
+            }
+            _=>fail bad_glb_budget("There is no limit called `$name`.")
+        }
+    }
+    budget
+}
+
+priv fn glb_hold(budget:ExportBudget,file:GlbFile,set:MeshSet,archive:GlbArchive,bones:u64,
+                 contents:str,move parts:Vec<GlbCost>,compressed:bool) fails {pe_plugin.PluginError} {
+    let violations=Vec.new<str>()
+    let told=Vec.new<str>()
+    let fixes=Vec.new<str>()
+    let by=""
+    let costs=Fields.new()
+    for (key,actual,limit) in [
+        ("triangles",set.triangle_count(),budget.triangles),
+        ("vertices",set.vertex_count(),budget.vertices),
+        ("bytes",file.bytes.len(),budget.bytes),
+        ("materials",archive.materials.len(),budget.materials),
+        ("bones",bones,budget.bones)
+    ] {
+        let .Some(most)=limit else {continue}
+        if actual<=most {continue}
+        let item=Fields.new()
+        item.put("what",key);item.put("has",actual);item.put("most",most);item.put("over",actual-most)
+        violations.push(item.text())
+        told.push("$actual $key, ${actual-most} more than $most")
+        if key=="triangles" || key=="vertices" {
+            if by.is_empty() {
+                by=key.clone()
+                let n=budget.triangles ?? set.triangle_count()/2
+                fixes.push("Simplify the costliest parts, or add finish({ levels: [$n] }) to the recipe and export level: 1. Use model.levels on an imported model.")
+            }
+        } else if key=="bytes" {
+            if by.is_empty() {by="bytes"}
+            let doc=std.json.Value.parse(contents) catch {_=>std.json.Value.Null}
+            if doc.get_view("bytes") is .Some(spent) {
+                costs.raw("bytes",std.json.encode(spent))
+                if spent.get_view("images") is .Some(.List{items}) {
+                    let top=Vec.new<str>()
+                    for i in 0..std.num.min(items.len(),5u64) {top.push(std.json.encode(items[i]))}
+                    costs.raw("images",glb_list(top))
+                }
+            }
+            if doc.get_view("levels") is .Some(levels) {costs.raw("levels",std.json.encode(levels))}
+            if file.textures>=file.geometry+file.levels && !archive.images.is_empty() {
+                let max=std.num.max(archive.images[0].size[0]/2,1u64)
+                fixes.push("Most bytes are textures. Use budget.maxTexture: $max to halve the longest side.")
+            }
+            if file.levels>file.geometry/2 {fixes.push("Use levels: false to omit coarser meshes.")}
+            if !compressed {fixes.push("Use compress: true for readers with EXT_meshopt_compression.")}
+        } else if key=="materials" {fixes.push("Give parts that look alike the same material.")}
+        else {fixes.push("Omit bones that move little, such as individual finger joints.")}
+    }
+    if violations.is_empty() {return}
+    if !by.is_empty() {
+        let score=|p:GlbCost|->u64{if by=="triangles" {p.triangles} else if by=="vertices" {p.vertices} else {p.bytes}}
+        parts.sort_by(|a:GlbCost,b:GlbCost|->Ordering{Ord.cmp(score(b),score(a))})
+        if parts.len()>5 {parts.truncate(5)}
+        costs.put("parts",parts)
+    }
+    if fixes.is_empty() {fixes.push("Omit hidden surfaces.")}
+    let details=Fields.new()
+    details.raw("over",glb_list(violations))
+    details.raw("costs",costs.text())
+    details.put("fix",std.text.join(fixes," "))
+    details.put("smaller",fixes)
+    details.raw("contents",contents)
+    fail pe_plugin.refused("over_budget","The file would hold ${std.text.join(told,", and ")}. It was not written.",details.text())
+}

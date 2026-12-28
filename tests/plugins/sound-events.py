@@ -20,25 +20,44 @@ AUDIO=dict(
         {"noRepeat":True,"variants":[{"cue":"left","weight":3,"pitchSpread":.06},
                                      {"cue":"right","gainSpread":.12}]},
         {"when":{"parameter":"speed","min":.5},"afterSamples":820,"variants":[{"cue":"heel"}]}]}})
-SCRIPT="""return {step(f){
-    const t=f.tick, clock=f.soundClock()
-    if(clock.sample!==t*800||clock.rate!==48000||f.soundValue("absent")!==null)throw Error("clock")
-    if(t===1){
-      f.soundParameter("speed",1,200)
-      f.soundEvent("walk",{id:"first",offsetSamples:21})
-      f.soundEvent("walk",{id:"first",offsetSamples:21})
-      f.sound("bed",{instance:"quiet"})
-      f.sound("voice",{instance:"line"})
+SCRIPT="""@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let t = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    let clock = ci.field("soundClock") catch { _ => std.json.Cursor.new("{}") }
+    let sample = clock.u64_or("sample", 0u64) catch { _ => 0u64 }
+    let rate = clock.u64_or("rate", 0u64) catch { _ => 0u64 }
+    let sp = ci.field("soundParameters") catch { _ => std.json.Cursor.new("{}") }
+    let absent = sp.f64_or("absent", -1.0f64) catch { _ => -1.0f64 }
+    let speed = sp.f64_or("speed", 0.0f64) catch { _ => 0.0f64 }
+    if sample != t * 800u64 || rate != 48000u64 || absent != -1.0f64 {
+        return .Err("clock")
     }
-    if(t===2){
-      if(f.soundValue("speed")!==1)throw Error("parameter ramp")
-      f.soundEvent("walk",{id:"next",sample:clock.sample+1000})
+    if t == 2u64 && speed != 1.0f64 {
+        return .Err("parameter ramp")
     }
-    if(t===5) f.soundControl("line","stop")
-    if(t===6) f.soundParameter("speed",0,50)
-    if(t===7) f.soundEvent("walk",{id:"last"})
-    return {state:{speed:f.soundValue("speed")}}
-}}"""
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\\"state\\":{\\"speed\\":${speed}},\\"sounds\\":[")
+    if t == 1u64 {
+        out.push_str("{\\"parameter\\":\\"speed\\",\\"value\\":1,\\"offsetSamples\\":200},{\\"event\\":\\"walk\\",\\"id\\":\\"first\\",\\"offsetSamples\\":21},{\\"event\\":\\"walk\\",\\"id\\":\\"first\\",\\"offsetSamples\\":21},{\\"cue\\":\\"bed\\",\\"instance\\":\\"quiet\\"},{\\"cue\\":\\"voice\\",\\"instance\\":\\"line\\"}")
+    }
+    if t == 2u64 {
+        let next_sample = sample + 1000u64
+        out.push_str("{\\"event\\":\\"walk\\",\\"id\\":\\"next\\",\\"sample\\":${next_sample}}")
+    }
+    if t == 5u64 {
+        out.push_str("{\\"instance\\":\\"line\\",\\"action\\":\\"stop\\"}")
+    }
+    if t == 6u64 {
+        out.push_str("{\\"parameter\\":\\"speed\\",\\"value\\":0,\\"offsetSamples\\":50}")
+    }
+    if t == 7u64 {
+        out.push_str("{\\"event\\":\\"walk\\",\\"id\\":\\"last\\"}")
+    }
+    out.push_str("]}")
+    .Ok(out.into_str_lossy())
+}
+"""
 
 def author(p):
     raw=struct.pack("<48000h",*(round(8192*math.sin(i*math.tau*330/48000)) for i in range(48000)))

@@ -80,9 +80,10 @@ priv fn visitor(mut r: WaitingRoom, kind: DaemonClientKind, token: u64) -> Optio
 /// What the service does when something has come, or with `has_waited` when a wait is over. Returns
 /// how many requests it has answered.
 priv fn attend(mut r: WaitingRoom, mut v: Visitor, has_waited: bool) -> u64
-needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw } {
+needs { AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw, pe.ffi.codecs.CodecsRaw, pe_script.ScriptDlRaw } {
     if has_waited { v.c.waiting = .None }
     let (count, _) = answer_client(
+        |mut s: engine.EngineService, op: str, payload: str| -> Result<str, engine.EngineFault> { s.run(op, payload) },
         mut r.poller, mut v.c, mut r.slots, has_waited, false, r.opts, .Some(4178u16), WEB_TEST_TOKEN,
         mut r.svc, mut r.mcp, r.bundle, r.reg, .None, 0u64,
     )
@@ -111,7 +112,7 @@ priv fn says_line(mut v: Visitor, line: str) {
 }
 
 test "who waits for a job gets its end, and nobody else is held up" {
-    provide { engine.Errands.Folderless, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw } {
+    provide { AuthorCache.Live, engine.Errands.Folderless, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw, pe.ffi.codecs.CodecsRaw, pe_script.ScriptDlRaw } {
         let .Some(r) = waiting_room() else { assert false; return }
         let .Some(a) = visitor(mut r, .Unix, 1u64) else { assert false; return }
         let .Some(b) = visitor(mut r, .Unix, 2u64) else { assert false; return }
@@ -163,7 +164,7 @@ priv fn leave(mut r: WaitingRoom, mut v: Visitor) needs { std.sys.Net, std.sys.P
 }
 
 test "a wait ends with its time or its caller" {
-    provide { engine.Errands.Folderless, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw } {
+    provide { AuthorCache.Live, engine.Errands.Folderless, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw, pe.ffi.codecs.CodecsRaw, pe_script.ScriptDlRaw } {
         let .Some(r) = waiting_room() else { assert false; return }
         let .Some(a) = visitor(mut r, .Unix, 1u64) else { assert false; return }
         let .Some(b) = visitor(mut r, .Unix, 2u64) else { assert false; return }
@@ -212,7 +213,7 @@ test "the service sleeps no longer than the shortest wait" {
 }
 
 test "a wait over HTTP needs the token, and a wrong one is answered at once" {
-    provide { engine.Errands.Folderless, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw } {
+    provide { AuthorCache.Live, engine.Errands.Folderless, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw, pe.ffi.codecs.CodecsRaw, pe_script.ScriptDlRaw } {
         let .Some(r) = waiting_room() else { assert false; return }
         let body = job_request(r, "h1", "job.wait", "")
         let head = "POST /api/rpc HTTP/1.1\r\nHost: 127.0.0.1:4178\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n"
@@ -244,7 +245,7 @@ priv fn mcp_wait(session: str, args: str) -> str {
 }
 
 test "an MCP client waits for a job too" {
-    provide { engine.Errands.Folderless, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw } {
+    provide { AuthorCache.Live, engine.Errands.Folderless, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw, pe.ffi.codecs.CodecsRaw, pe_script.ScriptDlRaw } {
         let .Some(r) = waiting_room() else { assert false; return }
         let .Some(a) = visitor(mut r, .Unix, 1u64) else { assert false; return }
         let .Some(b) = visitor(mut r, .Http, 2u64) else { assert false; return }
@@ -269,6 +270,30 @@ test "an MCP client waits for a job too" {
         assert page.starts_with("HTTP/1.1 200 OK\r\n") && page.contains("succeeded")
         leave(mut r, mut a)
         leave(mut r, mut b)
+        let _ = try std.sys.Poll.close(mut r.poller)
+    }
+}
+
+test "job.wait wakes cleanly for non-build job kinds (scene.bake and qa.playtest)" {
+    provide { AuthorCache.Live, engine.Errands.Folderless, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw, pe.ffi.codecs.CodecsRaw, pe_script.ScriptDlRaw } {
+        let .Some(r) = waiting_room() else { assert false; return }
+        let head = match r.svc.store.branch_head("main") { .Ok(h) => h, .Err(_) => "r_0" }
+        let bake = match r.svc.jobs.enqueue("local", r.session, head, "scene.bake", "{\"requestKey\":\"bk\"}") {
+            .Ok(j) => j.id.clone()
+            .Err(_) => { assert false; return }
+        }
+        assert r.svc.jobs.begin_job(bake) is .Ok(_)
+        let .Some(v) = visitor(mut r, .Unix, 10u64) else { assert false; return }
+        let wait_line = engine.encode_daemon_request_envelope("w1", r.svc.actor, "job.wait", "{\"session\":\"${r.session}\",\"job\":\"${bake}\"}")
+        says_line(mut v, wait_line)
+        assert attend(mut r, mut v, false) == 0u64
+        assert !v.c.has_waited_enough(r.svc.jobs, std.perf.now_ns())
+        assert r.svc.jobs.complete_job(bake, "{\"asset\":\"baked-light\",\"parts\":2}") is .Ok(_)
+        assert v.c.has_waited_enough(r.svc.jobs, std.perf.now_ns())
+        assert attend(mut r, mut v, true) == 1u64
+        let reply = heard(v)
+        assert reply.contains("\"operation\":\"scene.bake\"") && reply.contains("\"state\":\"succeeded\"") && reply.contains("\"asset\":\"baked-light\"")
+        leave(mut r, mut v)
         let _ = try std.sys.Poll.close(mut r.poller)
     }
 }

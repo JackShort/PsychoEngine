@@ -1,0 +1,201 @@
+/// Follow directed cut edges around the model. Runs that end on a third
+/// cell continue along the common border until the next surface crossing.
+namespace pe_destruction
+
+struct WRun {
+    points: Vec<pe_math.Vec3>
+    third: [u32;2]
+}
+
+@derive(Copy)
+struct WStep { p: pe_math.Vec3, interior: bool }
+
+struct WOutlines {
+    rings: Vec<Vec<WDot>>
+    next: Vec<(u32,bool)>
+}
+
+fn WOutlines.push(mut o: WOutlines, points: [WStep]) {
+    if points.len() < 3u64 { return }
+    let first = o.next.len().to_u32()
+    let ring = Vec.with_capacity<WDot>(points.len())
+    for k in 0u64..points.len() {
+        ring.push(WDot { p: points[k].p, ring: first + k.to_u32(), line: WR_NONE })
+        o.next.push((first+((k+1u64)%points.len()).to_u32(),points[k].interior))
+    }
+    o.rings.push(move ring)
+}
+
+fn WOutlines.loop_points(mut o: WOutlines, points: [pe_math.Vec3], interior: bool) {
+    let steps = Vec.with_capacity<WStep>(points.len())
+    for p in points { steps.push(WStep { p,interior }) }
+    o.push(steps.view_of())
+}
+
+fn wr_runs(edges: [WCutEdge], mut o: WOutlines) -> Vec<WRun> {
+    let open_runs = Vec.new<WRun>()
+    let source = Map.new<WBits,u64>()
+    let reached = Map.new<WBits,bool>()
+    let rows = Vec.new<Vec<u64>>()
+    let used = Vec.with_capacity<bool>(edges.len())
+    for i in 0u64..edges.len() {
+        let a = wr_bits(edges[i].ends[0])
+        let b = wr_bits(edges[i].ends[1])
+        used.push(a == b)
+        if a == b { continue }
+        if source.get_cloned(a) is .Some(index) {
+            rows[index].push(i)
+        } else {
+            source.insert(a,rows.len())
+            let row = Vec.new<u64>()
+            row.push(i)
+            rows.push(move row)
+        }
+        reached.insert(b,true)
+    }
+    for all in [false,true] {
+        for first in 0u64..edges.len() {
+            if used[first] { continue }
+            let a = edges[first].ends[0]
+            let start = wr_bits(a)
+            if !all && reached.contains(start) { continue }
+            let points = Vec.new<pe_math.Vec3>()
+            points.push(a)
+            let now = first
+            let closed = false
+            while !used[now] {
+                used[now] = true
+                let end = edges[now].ends[1]
+                let key = wr_bits(end)
+                if key == start { closed = true; break }
+                points.push(end)
+                let .Some(at) = source.get_cloned(key) else { break }
+                for candidate in rows[at] {
+                    if !used[candidate] { now = candidate; break }
+                }
+            }
+            if closed {
+                o.loop_points(points.view_of(),false)
+            } else {
+                open_runs.push(WRun { points: move points, third: [edges[first].third[0],edges[now].third[1]] })
+            }
+        }
+    }
+    open_runs
+}
+
+@derive(Copy)
+enum WSide { Outline, Straight(u32), Free }
+
+fn WOutlines.on_line(o: WOutlines, p: WDot, line: u32) -> bool {
+    p.line == line || p.ring == line || p.ring == o.next[line.to_u64()].0
+}
+
+fn WOutlines.side(o: WOutlines, p: WDot, q: WDot) -> WSide {
+    if p.line != WR_NONE && o.on_line(q,p.line) { return .Straight(p.line) }
+    if q.line != WR_NONE && o.on_line(p,q.line) { return .Straight(q.line) }
+    if p.ring != WR_NONE && q.ring != WR_NONE {
+        for pair in [[p.ring,q.ring],[q.ring,p.ring]] {
+            let (next,inside) = o.next[pair[0].to_u64()]
+            if next == pair[1] { return if inside { .Straight(pair[0]) } else { .Outline } }
+        }
+    }
+    .Free
+}
+
+fn wr_stop(cells: WCells, face: Option<WFace>, p: pe_math.Vec3, third: u32) -> Option<(u64,f32)> {
+    if third == WR_NONE { return .None }
+    let .Some(f) = face else { return .None }
+    for k in 0u64..f.beside.len() {
+        if f.beside[k] == third { return .Some((k,cells.along(f,k,p))) }
+    }
+    .None
+}
+
+fn wr_walk(cells: WCells, face: Option<WFace>, body: WSolid, mut shell: WShell, step: f32,
+    points: [WStep], origin: Option<(u64,f32)>, p: pe_math.Vec3, third: u32, own: bool) -> Option<(u64,f32)> {
+    let .Some((k,t)) = origin else { return .None }
+    let .Some((m,u)) = wr_stop(cells,face,p,third) else { return .None }
+    let .Some(f) = face else { return .None }
+    let n = f.beside.len()
+    let round = u < t
+    if std.f32.abs(t-u) <= 0.03f32 {
+        round = false
+        if own {
+            let o = points[0].p
+            let turn = pe_math.Vec3.zero()
+            for k in 1u64..points.len() {
+                turn = turn.add(points[k-1u64].p.sub(o).cross(points[k].p.sub(o)))
+            }
+            round = turn.dot(f.normal()) < 0.0f32
+        }
+    }
+    let sides = if m == k && round { n } else { (m+n-k)%n }
+    let outside = 0u64
+    for s in 0u64..sides {
+        let distance = shell.outside(body,f.corners[(k+s)%n],step)
+        if distance > 1.2f32 { return .None }
+        if distance > 0.4f32 { outside += 1u64 }
+    }
+    if 2u64*sides > n && outside > 1u64 { return .None }
+    .Some((sides,u))
+}
+
+fn wr_outlines(cells: WCells, face: Option<WFace>, edges: [WCutEdge], body: WSolid,
+    inner: bool, mut shell: WShell, step: f32) -> WOutlines {
+    let out = WOutlines { rings: [], next: [] }
+    let runs = wr_runs(edges,mut out)
+    if inner {
+        if face is .Some(f) { out.loop_points(f.corners.view_of(),true) }
+    }
+    while runs.len() > 0u64 {
+        let run = runs.pop() catch { std.NotFound { .. } => break }
+        let points = Vec.with_capacity<WStep>(run.points.len())
+        for p in run.points { points.push(WStep { p, interior: false }) }
+        let third = run.third[1]
+        let begin = run.third[0]
+        while true {
+            let last = points.len()-1u64
+            let end = points[last].p
+            let origin = wr_stop(cells,face,end,third)
+            let best = wr_walk(cells,face,body,mut shell,step,points.view_of(),origin,points[0].p,begin,true)
+            let nearest = points[0].p.distance_squared(end)
+            let next: Option<u64> = .None
+            for i in 0u64..runs.len() {
+                let r = runs[i]
+                let p = r.points[0]
+                let way = wr_walk(cells,face,body,mut shell,step,points.view_of(),origin,p,r.third[0],false)
+                let better = match way {
+                    .Some((count,at)) => match best {
+                        .Some((old,d)) => count < old || (count == old && at < d)
+                        .None => true
+                    }
+                    .None => (best is .None) && p.distance_squared(end) < nearest
+                }
+                if better { best = way; nearest = p.distance_squared(end); next = .Some(i) }
+            }
+            points[last].interior = true
+            if best is .Some((sides,_)) {
+                if origin is .Some((k,_)) {
+                    if face is .Some(f) {
+                        for s in 0u64..sides {
+                            points.push(WStep { p: f.corners[(k+s)%f.beside.len()], interior: true })
+                        }
+                    }
+                }
+            }
+            let .Some(i) = next else { break }
+            let r = runs.swap_remove(i) catch { std.NotFound { .. } => break }
+            third = r.third[1]
+            for p in r.points { points.push(WStep { p, interior: false }) }
+        }
+        let length = 0.0f32
+        for k in 1u64..points.len() {
+            if !points[k-1u64].interior { length += points[k-1u64].p.distance(points[k].p) }
+        }
+        if body.closed || points[points.len()-1u64].p.distance(points[0].p) < 0.35f32 * length {
+            out.push(points.view_of())
+        }
+    }
+    out
+}

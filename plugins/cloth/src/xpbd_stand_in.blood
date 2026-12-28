@@ -1,0 +1,361 @@
+/// Where a cloth is, for the light that bounces off it (proxy `SheetBox` + lightweight corner proxy).
+/// Exact 1:1 `@deterministic` port of `origin/main:plugins/cloth/src/xpbd/stand_in.rs`.
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_cloth
+
+/// Kilograms per square metre, as in `ClothTopology.from_mesh`.
+priv const STANDIN_WEIGHT: f32 = 0.25f32
+/// A sheet hinged at its top turns this much faster than a point at its hem.
+priv const STANDIN_SHEET: f32 = 1.5f32
+priv const STANDIN_STEPS: u32 = 2u32
+/// Fraction of its size that a cloth moves before its stand-in wakes light probes.
+priv const STANDIN_STILL: f32 = 0.08f32
+/// Seconds over which storm flutter averages out.
+priv const STANDIN_STEADY: f32 = 0.3f32
+
+/// Oriented bounding box plate standing in for a live cloth in bounce lighting (`render::gpu_sim::SheetBox`).
+@derive(Copy, Eq, Show)
+pub struct SheetBox {
+    pub turn: pe_math.Mat3
+    pub lo: pe_math.Vec3
+    pub hi: pe_math.Vec3
+    pub area: f32
+}
+
+@deterministic
+pub fn SheetBox.moved(a: SheetBox, other: SheetBox) -> f32 {
+    let wa = a.turn.mul_vec3(a.lo.add(a.hi).scale(0.5f32))
+    let wb = other.turn.mul_vec3(other.lo.add(other.hi).scale(0.5f32))
+    let sa = a.hi.sub(a.lo)
+    let sb = other.hi.sub(other.lo)
+    pe_math.f32_max(vec_len(wa.sub(wb)), vec_len(sa.sub(sb)))
+}
+
+@derive(Copy, Eq, Show)
+priv struct StandInCorner {
+    pub node: u64
+    pub rest: pe_math.Vec3
+    pub normal: pe_math.Vec3
+    pub at: pe_math.Vec3
+    pub speed: pe_math.Vec3
+    pub mean: pe_math.Vec3
+}
+
+pub struct StandIn {
+    pub pins: Vec<pe_math.Vec3>
+    priv corners: Vec<StandInCorner>
+    pub area: f32
+    pub shown: Option<SheetBox>
+}
+
+priv fn u64_in_vec(v: u64, xs: [u64]) -> bool {
+    for i in 0u64..xs.len() { if xs[i] == v { return true } }
+    false
+}
+
+@deterministic
+priv fn outermost_indices(points: [pe_math.Vec3], inv_masses: [f32], want_pinned: bool) -> Vec<u64> {
+    let dirs: [pe_math.Vec3; 14] = [
+        pe_math.Vec3.new(-1.0f32, -1.0f32, -1.0f32),
+        pe_math.Vec3.new(1.0f32, -1.0f32, -1.0f32),
+        pe_math.Vec3.new(-1.0f32, 1.0f32, -1.0f32),
+        pe_math.Vec3.new(1.0f32, 1.0f32, -1.0f32),
+        pe_math.Vec3.new(-1.0f32, -1.0f32, 1.0f32),
+        pe_math.Vec3.new(1.0f32, -1.0f32, 1.0f32),
+        pe_math.Vec3.new(-1.0f32, 1.0f32, 1.0f32),
+        pe_math.Vec3.new(1.0f32, 1.0f32, 1.0f32),
+        pe_math.Vec3.unit_x(), pe_math.Vec3.unit_y(), pe_math.Vec3.unit_z(),
+        pe_math.Vec3.unit_x().neg(), pe_math.Vec3.unit_y().neg(), pe_math.Vec3.unit_z().neg(),
+    ]
+    let out = Vec.new<u64>()
+    for di in 0u64..14u64 {
+        let way = dirs[di]
+        let best_i: i64 = -1i64
+        let best_d: f32 = -3.4028235e38f32
+        for i in 0u64..points.len() {
+            let is_pin = i < inv_masses.len() && inv_masses[i] == 0.0f32
+            if is_pin != want_pinned { continue }
+            let d = points[i].dot(way)
+            if best_i < 0i64 || d > best_d {
+                best_d = d
+                best_i = i.to_i64()
+            }
+        }
+        if best_i >= 0i64 {
+            let idx = best_i.to_u64()
+            if !u64_in_vec(idx, out.view_of()) { out.push(idx) }
+        }
+    }
+    out
+}
+
+@deterministic
+priv fn mean_vec3(xs: [pe_math.Vec3]) -> pe_math.Vec3 {
+    if xs.is_empty() { return pe_math.Vec3.zero() }
+    let s = pe_math.Vec3.zero()
+    for i in 0u64..xs.len() { s = s.add(xs[i]) }
+    s.scale(1.0f32 / xs.len().to_f32())
+}
+
+@deterministic
+pub fn StandIn.new(rest: [pe_math.Vec3], triangles: [[u32; 3]], inv_masses: [f32]) -> StandIn {
+    let normals = Vec.filled<pe_math.Vec3>(rest.len(), pe_math.Vec3.zero())
+    let area: f32 = 0.0f32
+    for ti in 0u64..triangles.len() {
+        let t = triangles[ti]
+        let a = rest[t[0u64].to_u64()]
+        let b = rest[t[1u64].to_u64()]
+        let c = rest[t[2u64].to_u64()]
+        let n = b.sub(a).cross(c.sub(a))
+        area = area + vec_len(n) * 0.5f32
+        normals[t[0u64].to_u64()] = normals[t[0u64].to_u64()].add(n)
+        normals[t[1u64].to_u64()] = normals[t[1u64].to_u64()].add(n)
+        normals[t[2u64].to_u64()] = normals[t[2u64].to_u64()].add(n)
+    }
+    let pin_idxs = outermost_indices(rest, inv_masses, true)
+    let pins = Vec.with_capacity<pe_math.Vec3>(pin_idxs.len())
+    for i in 0u64..pin_idxs.len() { pins.push(rest[pin_idxs[i]]) }
+
+    let nodes = outermost_indices(rest, inv_masses, false)
+    // Also add deepest free vertex farthest from all pins (handles pinned-all-around sag)
+    let deep_i: i64 = -1i64
+    let deep_d: f32 = -1.0f32
+    for i in 0u64..rest.len() {
+        if i < inv_masses.len() && inv_masses[i] == 0.0f32 { continue }
+        let slack: f32 = 3.4028235e38f32
+        for pi in 0u64..pins.len() {
+            let d2 = rest[i].sub(pins[pi]).length_squared()
+            if d2 < slack { slack = d2 }
+        }
+        if deep_i < 0i64 || slack > deep_d {
+            deep_d = slack
+            deep_i = i.to_i64()
+        }
+    }
+    if deep_i >= 0i64 {
+        let idx = deep_i.to_u64()
+        if !u64_in_vec(idx, nodes.view_of()) { nodes.push(idx) }
+    }
+
+    let corners = Vec.with_capacity<StandInCorner>(nodes.len())
+    for i in 0u64..nodes.len() {
+        let ni = nodes[i]
+        corners.push(StandInCorner {
+            node: ni
+            rest: rest[ni]
+            normal: normals[ni].normalize_or_zero()
+            at: pe_math.Vec3.zero()
+            speed: pe_math.Vec3.zero()
+            mean: pe_math.Vec3.zero()
+        })
+    }
+    StandIn { pins: move pins, corners: move corners, area, shown: .None }
+}
+
+@deterministic
+pub fn StandIn.reset(mut s: StandIn, root: pe_math.Mat4) {
+    for i in 0u64..s.corners.len() {
+        let p = root.transform_point3(s.corners[i].rest)
+        s.corners[i].at = p
+        s.corners[i].mean = p
+        s.corners[i].speed = pe_math.Vec3.zero()
+    }
+    s.shown = .None
+}
+
+@deterministic
+pub fn StandIn.shift(mut s: StandIn, by: pe_math.Vec3) {
+    for i in 0u64..s.corners.len() {
+        s.corners[i].at = s.corners[i].at.add(by)
+        s.corners[i].mean = s.corners[i].mean.add(by)
+    }
+    if s.shown is .Some(b) {
+        let local_by = b.turn.transpose().mul_vec3(by)
+        s.shown = .Some(SheetBox {
+            turn: b.turn
+            lo: b.lo.add(local_by)
+            hi: b.hi.add(local_by)
+            area: b.area
+        })
+    }
+}
+
+@deterministic
+priv fn StandIn.size(s: StandIn) -> f32 {
+    let lo = pe_math.Vec3.new(3.4e38f32, 3.4e38f32, 3.4e38f32)
+    let hi = pe_math.Vec3.new(-3.4e38f32, -3.4e38f32, -3.4e38f32)
+    for i in 0u64..s.pins.len() {
+        let p = s.pins[i]
+        lo = pe_math.Vec3.new(pe_math.f32_min(lo.x, p.x), pe_math.f32_min(lo.y, p.y), pe_math.f32_min(lo.z, p.z))
+        hi = pe_math.Vec3.new(pe_math.f32_max(hi.x, p.x), pe_math.f32_max(hi.y, p.y), pe_math.f32_max(hi.z, p.z))
+    }
+    for i in 0u64..s.corners.len() {
+        let p = s.corners[i].rest
+        lo = pe_math.Vec3.new(pe_math.f32_min(lo.x, p.x), pe_math.f32_min(lo.y, p.y), pe_math.f32_min(lo.z, p.z))
+        hi = pe_math.Vec3.new(pe_math.f32_max(hi.x, p.x), pe_math.f32_max(hi.y, p.y), pe_math.f32_max(hi.z, p.z))
+    }
+    vec_len(hi.sub(lo))
+}
+
+@deterministic
+priv fn StandIn.corner_normal(s: StandIn, root: pe_math.Mat4, i: u64, at: pe_math.Vec3) -> pe_math.Vec3 {
+    let c = s.corners[i]
+    let pin = mean_vec3(s.pins.view_of())
+    let v0 = root.transform_vector3(c.rest.sub(pin))
+    let l0 = vec_len(v0)
+    let d0 = if l0 > 1.0e-7f32 { v0.scale(1.0f32 / l0) } else { pe_math.Vec3.new(0.0f32, -1.0f32, 0.0f32) }
+    let v1 = at.sub(root.transform_point3(pin))
+    let l1 = vec_len(v1)
+    let d1 = if l1 > 1.0e-7f32 { v1.scale(1.0f32 / l1) } else { pe_math.Vec3.new(0.0f32, -1.0f32, 0.0f32) }
+    let q = quat_from_rotation_arc(d0, d1)
+    let rn = root.transform_vector3(c.normal).normalize_or_zero()
+    rotate_xyzw(rn, q)
+}
+
+@deterministic
+priv fn StandIn.around_box(s: StandIn, root: pe_math.Mat4, corner_pts: [pe_math.Vec3], extra_pts: [pe_math.Vec3]) -> SheetBox {
+    let world_pins = Vec.with_capacity<pe_math.Vec3>(s.pins.len())
+    for i in 0u64..s.pins.len() { world_pins.push(root.transform_point3(s.pins[i])) }
+    let facing = pe_math.Vec3.zero()
+    for i in 0u64..corner_pts.len() {
+        facing = facing.add(s.corner_normal(root, i, corner_pts[i]))
+    }
+    let denom = if corner_pts.is_empty() { 1.0f32 } else { corner_pts.len().to_f32() }
+    facing = facing.scale(1.0f32 / denom)
+    let fl = vec_len(facing)
+    let turn = if fl > 0.7f32 {
+        let z = facing.scale(1.0f32 / fl)
+        let edge = pe_math.Vec3.unit_x()
+        if !world_pins.is_empty() {
+            let p0 = world_pins[0u64]
+            let best_sq: f32 = -1.0f32
+            for i in 0u64..world_pins.len() {
+                let d = world_pins[i].sub(p0)
+                let sq = d.length_squared()
+                if sq > best_sq { best_sq = sq; edge = d }
+            }
+        }
+        let ex_raw = edge.sub(z.scale(edge.dot(z)))
+        let ex_l = vec_len(ex_raw)
+        let x = if ex_l > 1.0e-6f32 { ex_raw.scale(1.0f32 / ex_l) } else { any_ortho(z) }
+        pe_math.Mat3.from_cols(x, z.cross(x), z)
+    } else {
+        pe_math.Mat3.identity()
+    }
+    let inv_t = turn.transpose()
+    let lo = pe_math.Vec3.new(3.4e38f32, 3.4e38f32, 3.4e38f32)
+    let hi = pe_math.Vec3.new(-3.4e38f32, -3.4e38f32, -3.4e38f32)
+    for i in 0u64..world_pins.len() {
+        let lp = inv_t.mul_vec3(world_pins[i])
+        lo = pe_math.Vec3.new(pe_math.f32_min(lo.x, lp.x), pe_math.f32_min(lo.y, lp.y), pe_math.f32_min(lo.z, lp.z))
+        hi = pe_math.Vec3.new(pe_math.f32_max(hi.x, lp.x), pe_math.f32_max(hi.y, lp.y), pe_math.f32_max(hi.z, lp.z))
+    }
+    for i in 0u64..corner_pts.len() {
+        let lp = inv_t.mul_vec3(corner_pts[i])
+        lo = pe_math.Vec3.new(pe_math.f32_min(lo.x, lp.x), pe_math.f32_min(lo.y, lp.y), pe_math.f32_min(lo.z, lp.z))
+        hi = pe_math.Vec3.new(pe_math.f32_max(hi.x, lp.x), pe_math.f32_max(hi.y, lp.y), pe_math.f32_max(hi.z, lp.z))
+    }
+    for i in 0u64..extra_pts.len() {
+        let lp = inv_t.mul_vec3(extra_pts[i])
+        lo = pe_math.Vec3.new(pe_math.f32_min(lo.x, lp.x), pe_math.f32_min(lo.y, lp.y), pe_math.f32_min(lo.z, lp.z))
+        hi = pe_math.Vec3.new(pe_math.f32_max(hi.x, lp.x), pe_math.f32_max(hi.y, lp.y), pe_math.f32_max(hi.z, lp.z))
+    }
+    let scale = cbrt_f32(std.f32.abs(mat4_det3(root)))
+    SheetBox { turn, lo, hi, area: s.area * scale * scale }
+}
+
+@deterministic
+priv fn StandIn.show_box(mut s: StandIn, root: pe_math.Mat4, now: SheetBox) {
+    let sc = vec_len(root.transform_vector3(pe_math.Vec3.new(1.0f32, 1.0f32, 1.0f32))) / std.f32.sqrt(3.0f32)
+    let slack = pe_math.f32_max(STANDIN_STILL * sc * s.size(), 0.03f32)
+    let update = match s.shown {
+        .Some(prev) => prev.moved(now) > slack
+        .None => true
+    }
+    if update { s.shown = .Some(now) }
+}
+
+@deterministic
+pub fn StandIn.step(
+    mut s: StandIn,
+    root: pe_math.Mat4,
+    params: ClothParams,
+    colliders: [ClothCollider],
+    around: Around,
+    time: f32,
+    dt_in: f32,
+) {
+    if dt_in <= 0.0f32 { return }
+    let dt = dt_in / STANDIN_STEPS.to_f32()
+    let damp = std.f32.exp(-pe_math.f32_max(params.damping, 0.0f32) * dt)
+    let pins = Vec.with_capacity<pe_math.Vec3>(s.pins.len())
+    for i in 0u64..s.pins.len() { pins.push(root.transform_point3(s.pins[i])) }
+    let scratch_m = Vec.new<SurrMeeting>()
+
+    for step_idx in 1u32..(STANDIN_STEPS + 1u32) {
+        let wind = xpbd_cloth_wind(params, time + dt * step_idx.to_f32())
+        let step_frac = 1.0f32 / STANDIN_STEPS.to_f32()
+        let back = (STANDIN_STEPS - step_idx).to_f32() * step_frac
+        for i in 0u64..s.corners.len() {
+            let normal = s.corner_normal(root, i, s.corners[i].at)
+            let c = s.corners[i]
+            let air = wind.sub(c.speed)
+            let across = normal.dot(air)
+            let push = normal.scale(params.drag_coeff * across * (1.0f32 + std.f32.abs(across)))
+                .add(air.sub(normal.scale(across)).scale(params.lift_coeff))
+            let speed = c.speed.add(params.gravity.add(push.scale(1.0f32 / STANDIN_WEIGHT)).scale(STANDIN_SHEET * dt)).scale(damp)
+            let to = c.at.add(vec_limit(speed, 40.0f32).scale(dt))
+            for _ in 0u32..2u32 {
+                for pi in 0u64..pins.len() {
+                    let reach = vec_len(root.transform_vector3(c.rest.sub(s.pins[pi])))
+                    to = pins[pi].add(vec_limit(to.sub(pins[pi]), reach))
+                }
+            }
+            for ci in 0u64..colliders.len() {
+                if colliders[ci].push_out(to, params.thickness) is .Some(h) { to = h.pos }
+            }
+            to = around.meet(to, c.at, back, step_frac, params.thickness, mut scratch_m)
+            c.speed = vec_limit(to.sub(c.at).scale(1.0f32 / dt), 40.0f32)
+            c.at = to
+            s.corners[i] = c
+        }
+    }
+    let share = 1.0f32 - std.f32.exp(-dt * STANDIN_STEPS.to_f32() / STANDIN_STEADY)
+    let means = Vec.with_capacity<pe_math.Vec3>(s.corners.len())
+    for i in 0u64..s.corners.len() {
+        s.corners[i].mean = s.corners[i].mean.lerp(s.corners[i].at, share)
+        means.push(s.corners[i].mean)
+    }
+    let empty_pts: [pe_math.Vec3; 0] = []
+    let box_now = s.around_box(root, means.view_of(), empty_pts)
+    s.show_box(root, box_now)
+}
+
+@deterministic
+pub fn StandIn.at_rest(s: StandIn, root: pe_math.Mat4) -> SheetBox {
+    let pts = Vec.with_capacity<pe_math.Vec3>(s.corners.len())
+    for i in 0u64..s.corners.len() { pts.push(root.transform_point3(s.corners[i].rest)) }
+    let empty_pts: [pe_math.Vec3; 0] = []
+    s.around_box(root, pts.view_of(), empty_pts)
+}
+
+@deterministic
+pub fn StandIn.of(s: StandIn, root: pe_math.Mat4, points: [pe_math.Vec3]) -> SheetBox {
+    let pts = Vec.with_capacity<pe_math.Vec3>(s.corners.len())
+    for i in 0u64..s.corners.len() { pts.push(points[s.corners[i].node]) }
+    s.around_box(root, pts.view_of(), points)
+}
+
+@deterministic
+pub fn StandIn.follow(mut s: StandIn, root: pe_math.Mat4, points: [pe_math.Vec3]) {
+    let box_now = s.of(root, points)
+    s.show_box(root, box_now)
+}
+
+@deterministic
+pub fn StandIn.shown_box(s: StandIn, root: pe_math.Mat4) -> SheetBox {
+    match s.shown {
+        .Some(b) => b
+        .None => s.at_rest(root)
+    }
+}

@@ -1,0 +1,320 @@
+/// Unit and integration tests covering desktop crash reporting, CLI flags, closing state machine,
+/// single-instance lock, window placement & mode persistence, display keep-awake & sleep detection,
+/// pure-Venom JSX UI script runtime (including `desktop_lifecycle.py` UI and `bell-yard` UI),
+/// `--script` waiting/hit-testing, and content bundle discovery.
+namespace pe_player_desktop
+
+test "desktop_lifecycle: CLI parses --crash-test, --route, --report, --size, --window-mode cleanly" {
+    let args: [str; 8] = [
+        "--route", "/tmp/r.json", "--report", "/tmp/no.json",
+        "--data", "/tmp/Spieler Zoë/saves", "--crash-test", "panic",
+    ]
+    let cli = parse_cli(args)
+    assert cli.mistake is .None
+    assert cli.play == .None
+    assert cli.route == .Some("/tmp/r.json")
+    assert cli.report == .Some("/tmp/no.json")
+    assert cli.data_dir == .Some("/tmp/Spieler Zoë/saves")
+    assert cli.crash_test == .Some("panic")
+    assert !cli.size_explicit && !cli.window_mode_explicit
+
+    let kinds: [str; 5] = ["panic", "fault", "overflow", "abort", "device"]
+    for i in 0u64..5u64 {
+        let k = kinds[i]
+        let c = parse_cli(["--crash-test", k.clone()])
+        assert c.mistake is .None && c.crash_test == .Some(k.clone()) && c.play is .None
+    }
+    let bad = parse_cli(["--crash-test", "bogus"])
+    assert bad.mistake is .Some(_)
+
+    let sized = parse_cli(["--size", "320x180", "--window-mode", "borderless"])
+    assert sized.mistake is .None && sized.size_explicit && sized.window_size == (320u32, 180u32)
+    assert sized.window_mode_explicit && sized.window_mode == .Borderless
+}
+
+test "desktop_lifecycle: Closing state machine handles menu, hold, cancel, double-close, and session end" {
+    let t0: u64 = 1_000_000_000u64
+
+    // 1. Menu ignores request -> closes immediately after seen()
+    let c = Closing.new()
+    assert !c.requested() && !c.due(t0)
+    c.request(t0, true)
+    assert c.requested() && c.waiting() && !c.due(t0)
+    c.seen()
+    assert c.due(t0)
+
+    // 2. Play holds request -> stays open until cancel or quit or second request
+    let c2 = Closing.new()
+    c2.request(t0, true)
+    let hold_data = interface.j_set(interface.j_empty_obj(), "hold", interface.j_bool(true))
+    c2.command(hold_data)
+    c2.seen()
+    assert c2.requested() && !c2.waiting() && !c2.due(t0 + 10_000_000_000u64)
+
+    // Cancel clears request
+    let cancel_data = interface.j_set(interface.j_empty_obj(), "cancel", interface.j_bool(true))
+    c2.command(cancel_data)
+    assert !c2.requested() && !c2.due(t0)
+
+    // Hold again, then second close request overrides hold immediately
+    c2.request(t0, true)
+    c2.command(hold_data)
+    c2.seen()
+    assert !c2.due(t0)
+    c2.request(t0 + 100u64, true)
+    assert c2.due(t0 + 100u64)
+
+    // 3. Only an active request can be held; bare quit command always closes
+    let c3 = Closing.new()
+    c3.command(hold_data)
+    c3.seen()
+    assert !c3.requested() && !c3.due(t0)
+    c3.command(interface.j_empty_obj())
+    assert c3.due(t0)
+
+    // 4. Session logout (can_ask = false) closes without asking
+    let c4 = Closing.new()
+    c4.request(t0, false)
+    assert c4.due(t0)
+
+    // 5. Unseen waiting request times out after 3 seconds
+    let c5 = Closing.new()
+    c5.request(t0, true)
+    assert !c5.due(t0 + 2_000_000_000u64)
+    assert c5.due(t0 + CLOSING_ANSWER_NS)
+}
+
+test "desktop_lifecycle: SingleInstance acquires running.lock and answers show.request" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = fresh_saves("dl-single-instance")
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        // Stale show.request left behind before first copy starts must be cleared on claim
+        let _ = try std.sys.Fs.write("${dir}/show.request", [])
+        let .Ok(.First { hold }) = claim_instance_within(dir, 500_000_000u64) else {
+            assert false
+            return
+        }
+        assert hold.is_held()
+        let now = std.sys.Clock.now()
+        assert !hold.asked(now + INSTANCE_LOOK_NS + 1u64)
+
+        // Simulating a second instance writing show.request
+        let _ = try std.sys.Fs.write("${dir}/show.request", [])
+        assert hold.asked(now + INSTANCE_LOOK_NS * 3u64)
+        assert !(std.sys.Fs.exists("${dir}/show.request") catch { _ => true })
+
+        hold.release()
+        assert !hold.is_held()
+
+        // After release, a new copy can claim immediately
+        let .Ok(.First { hold: hold2 }) = claim_instance_within(dir, 500_000_000u64) else {
+            assert false
+            return
+        }
+        hold2.release()
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+test "desktop_lifecycle: WindowPlace round-trips, clamps oversized windows, and handles unplugged monitors" {
+    let monitors: [MonitorSpec; 2] = [
+        MonitorSpec { name: "left", corner: [0i32, 0i32], free: [0.0, 0.0, 1920.0, 1032.0], scale: 1.0 },
+        MonitorSpec { name: "right", corner: [1920i32, -200i32], free: [0.0, 0.0, 1920.0, 1032.0], scale: 2.0 },
+    ]
+    let usual: [f64; 2] = [1280.0, 720.0]
+    let place = WindowPlace { monitor: "right", at: .Some([100.0, 50.0]), size: .Some([800.0, 600.0]), maximized: false }
+    let (sz, pos) = place.open(monitors, usual)
+    assert sz == [800.0, 600.0] && pos == .Some([2120i32, -100i32])
+    assert WindowPlace.read(place.write()) == .Some(place.clone_place())
+
+    // Unplugged monitor with huge size clamps to usable area minus title bar and stays identical on next open
+    let small: [MonitorSpec; 1] = [
+        MonitorSpec { name: "main", corner: [0i32, 0i32], free: [0.0, 25.0, 1366.0, 720.0], scale: 1.0 },
+    ]
+    let huge = WindowPlace { monitor: "gone", at: .Some([90000.0, 90000.0]), size: .Some([9000.0, 7000.0]), maximized: false }
+    let (hsz, hpos) = huge.open(small, usual)
+    assert hsz == [1366.0, 688.0] && hpos == .Some([0i32, 25i32])
+    let saved_cut = WindowPlace { monitor: "main", at: .Some([0.0, 25.0]), size: .Some(hsz), maximized: false }
+    let (hsz2, hpos2) = saved_cut.open(small, usual)
+    assert hsz2 == hsz && hpos2 == hpos
+
+    // Initial mode precedence: CLI flag > saved > authored > windowed
+    assert initial_window_mode(.None, .None, .Some(.Borderless), true) == .Borderless
+    assert initial_window_mode(.None, .Some(.Windowed), .Some(.Borderless), true) == .Windowed
+    assert initial_window_mode(.Some(.Fullscreen), .Some(.Windowed), .Some(.Borderless), true) == .Fullscreen
+    assert initial_window_mode(.None, .None, .Some(.Fullscreen), false) == .Borderless
+}
+
+test "desktop_lifecycle: WindowModeKeeper does not save authored mode, only player choices" {
+    provide { std.sys.SystemFs } {
+        let dir = fresh_saves("dl-mode-keeper")
+        let folder = SaveFolder.new(dir)
+        let (keeper, wanted) = WindowModeKeeper.new(.Some(SaveFolder.new(dir)), .None, .Some(.Borderless), true, true)
+        assert wanted == .Borderless
+
+        // Settling at authored borderless must NOT write game.renderer.windowMode
+        let sw = ModeSwitch.new(.Borderless, true)
+        assert keeper.sync(sw)
+        assert folder.get(WINDOW_MODE_KEY) is .None
+
+        // Player chooses windowed -> MUST write game.renderer.windowMode = "windowed"
+        let sw2 = ModeSwitch.new(.Windowed, true)
+        assert keeper.sync(sw2)
+        assert folder.get(WINDOW_MODE_KEY) == .Some("windowed")
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+test "desktop_lifecycle: DisplayScreen keep-awake and SleepWatch clock jump" {
+    let t0: u64 = 10_000_000_000u64
+    let sec = |s: u64| t0 + s * 1_000_000_000u64
+    let scr = DisplayScreen.new(t0)
+    assert !scr.watched(sec(1u64), "menu") && scr.count == 0u32
+    scr.used(sec(2u64), false)
+    assert !scr.watched(sec(2u64), "menu") && !scr.watched(sec(2u64), "paused")
+    scr.used(sec(5u64), true)
+    assert scr.watched(sec(20u64), "menu") && !scr.watched(sec(40u64), "menu")
+    assert scr.due(sec(20u64)) && scr.count == 1u32
+    assert !scr.due(sec(30u64)) && scr.count == 1u32
+    assert scr.watched(sec(5u64 + 29u64 * 60u64), "playing")
+    assert !scr.watched(sec(5u64 + 31u64 * 60u64), "playing")
+    assert scr.watched(sec(5u64 + 31u64 * 60u64), "replay")
+
+    assert !sleep_clock_missed(16_000_000u64, 16_000_000u64)
+    assert !sleep_clock_missed(40_000_000_000u64, 40_000_000_000u64)
+    assert !sleep_clock_missed(2_000_000_000u64, 20_000_000u64)
+    assert sleep_clock_missed(60_000_000_000u64, 20_000_000u64)
+}
+
+test "desktop_lifecycle: UiScriptRuntime runs desktop_lifecycle UI, hold/cancel/save/quit, and bell-yard UI" {
+    let jsx_src = "function view(u){\n  const quit=u.game.quit\n  if(quit.requested&&u.game.phase!==\"menu\"){\n    command(\"quit\",{hold:true})\n    return <screen><dialog id=\"ask\" aria-label=\"Quit?\">\n      <button id=\"stay\" autofocus onPress=\"stay\">Stay</button>\n      <button id=\"save\" onPress=\"save\">Save and quit</button>\n      <button id=\"leave\" onPress=\"leave\">Quit</button>\n    </dialog></screen>\n  }\n  if(u.game.phase===\"playing\")return <screen><text id=\"score\">{\"Tick \"+u.game.tick}</text></screen>\n  return <screen id=\"menu\">\n    <button id=\"begin\" autofocus onPress=\"begin\">Start</button>\n    {u.game.hasSave&&<button id=\"continue\" onPress=\"load\">{\"Continue at \"+u.game.lastSaved}</button>}\n    {u.game.recovery&&<text id=\"kept\">{u.game.recovery.tick+\" \"+u.game.recovery.continues}</text>}\n    {quit.supported&&<button id=\"exit\" onPress=\"leave\">Quit</button>}\n  </screen>\n}\nfunction handle(e){\n  if(e.action===\"begin\")command(\"start\")\n  if(e.action===\"load\")command(\"load\")\n  if(e.action===\"stay\")command(\"quit\",{cancel:true})\n  if(e.action===\"save\")command(\"save\")\n  if(e.action===\"save\"||e.action===\"leave\")command(\"quit\")\n}\n"
+    let code = interface.jsx_transform(jsx_src) catch { _ => { assert false; return } }
+    let pkg = interface.Package.empty()
+    let css = "screen { color: #fff8e8; font-size: 20px; }\n#menu { flex-direction: column; gap: 16px; padding: 20px; }\nbutton { padding: 10px 20px; }\n"
+    if (try interface.Sheet.parse(css)) is .Ok(sh) { pkg.sheet = move sh }
+    let cb: [u8] = code
+    for i in 0u64..cb.len() { pkg.code.push(cb[i]) }
+    let rt = UiScriptRuntime.from_package(pkg)
+    assert rt.active && rt.script.has_view && rt.script.has_handle
+
+    let surf = interface.Surface.new(move pkg)
+    let vp = interface.Viewport.default()
+    vp.size = [640.0f32, 360.0f32]
+    vp.scale = 1.0f32
+    vp.pixel_ratio = 2.0f32
+    vp.screen_reader = true
+
+    // 1. Menu model with recovery save
+    let menu_model = std.json.Value.parse("{\"phase\":\"menu\",\"tick\":0,\"hasSave\":true,\"lastSaved\":42,\"recovery\":{\"tick\":42,\"continues\":true},\"quit\":{\"supported\":true,\"requested\":false}}") catch { _ => { assert false; return } }
+    let (pieces, view_cmds) = rt.eval_view(menu_model)
+    assert view_cmds.is_empty() && pieces.len() == 1u64
+    assert (try surf.update_pieces(move pieces, vp, 0.0f32, .None)).is_ok()
+    let sem = surf.tree.semantics()
+    assert find_semantic_node_center(sem.view_of(), "begin") is .Some(_)
+    assert find_semantic_node_center(sem.view_of(), "exit") is .Some(_)
+    assert find_semantic_node_center(sem.view_of(), "continue") is .Some(_)
+
+    // Verify continue & kept names match desktop_lifecycle.py:263
+    let got_continue = ""
+    let got_kept = ""
+    for i in 0u64..sem.len() {
+        let id = interface.j_get_str(sem[i], "id") ?? ""
+        let nm = interface.j_get_str(sem[i], "name") ?? ""
+        if id == "continue" { got_continue = nm.clone() }
+        if id == "kept" { got_kept = nm.clone() }
+    }
+    assert got_continue == "Continue at 42" && got_kept == "42 true"
+
+    // 2. Press "begin" via pointer hit-test -> handle emits command("start")!
+    let .Some((bx, by)) = find_semantic_node_center(sem.view_of(), "begin") else { assert false; return }
+    for kind in ["pointermove", "pointerdown", "pointerup"] {
+        let ev = std.json.object()
+        ev.push("type", interface.j_str(kind))
+        ev.push("x", interface.j_f64(bx))
+        ev.push("y", interface.j_f64(by))
+        ev.push("button", interface.j_i64(0i64))
+        let _ = try surf.event(ev.finish())
+    }
+    let routed = std.mem.replace(mut surf.router.events, Vec.new<std.json.Value>())
+    let emitted = Vec.new<std.json.Value>()
+    for i in 0u64..routed.len() {
+        let cs = rt.eval_handle(routed[i], menu_model)
+        for j in 0u64..cs.len() { emitted.push(cs[j].clone()) }
+    }
+    let saw_start = false
+    for i in 0u64..emitted.len() {
+        if (interface.j_get_str(emitted[i], "name") ?? "") == "start" { saw_start = true }
+    }
+    assert saw_start
+
+    // 3. Playing with quit.requested == true -> view emits command("quit", {hold: true}) + dialog "ask"!
+    let ask_model = std.json.Value.parse("{\"phase\":\"playing\",\"tick\":25,\"hasSave\":false,\"lastSaved\":null,\"recovery\":null,\"quit\":{\"supported\":true,\"requested\":true}}") catch { _ => { assert false; return } }
+    let (ask_pieces, ask_cmds) = rt.eval_view(ask_model)
+    assert ask_cmds.len() == 1u64
+    assert (interface.j_get_str(ask_cmds[0u64], "name") ?? "") == "quit"
+    assert (try surf.update_pieces(move ask_pieces, vp, 16.0f32, .None)).is_ok()
+    let ask_sem = surf.tree.semantics()
+    assert find_semantic_node_center(ask_sem.view_of(), "stay") is .Some(_)
+    assert find_semantic_node_center(ask_sem.view_of(), "save") is .Some(_)
+
+    // 4. Activate "save" -> handle emits BOTH command("save") AND command("quit")!
+    let act_save = std.json.object()
+    act_save.push("type", interface.j_str("activate"))
+    act_save.push("node", interface.j_str("save"))
+    let _ = try surf.event(act_save.finish())
+    let save_evs = std.mem.replace(mut surf.router.events, Vec.new<std.json.Value>())
+    let saw_save = false
+    let saw_quit = false
+    for i in 0u64..save_evs.len() {
+        let cs = rt.eval_handle(save_evs[i], ask_model)
+        for j in 0u64..cs.len() {
+            let nm = interface.j_get_str(cs[j], "name") ?? ""
+            if nm == "save" { saw_save = true }
+            if nm == "quit" { saw_quit = true }
+        }
+    }
+    assert saw_save && saw_quit
+}
+
+test "desktop_lifecycle: CrashRaw desktop report preview formats and redacts Unicode paths" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, pe.ffi.crash.CrashRaw } {
+        let base = fresh_saves("dl-crash-preview")
+        let data = "${base}/Spieler Zoë/saves"
+        let content = "${base}/dist/content"
+        install_desktop_crash_handler(content, data, "Bell Yard", "bell-yard", "abc12345", "1.0.0")
+        let buf = Vec.filled<u8>(8192u64, 0u8)
+        let n = pe.ffi.crash.CrashRaw.desktop_preview(
+            std.bytes.of_str("--crash-test asked for this panic"),
+            mut buf.items.slice_mut(0u64, 8192u64),
+        )
+        assert n > 0u64
+        let shown = std.text.from_utf8_lossy(buf.view_of()[0u64..std.num.min<u64>(n, 8192u64)])
+        assert shown.starts_with("Bell Yard stopped because of an error.\n")
+        assert shown.contains("--crash-test asked for this panic")
+        assert shown.contains("Game:          bell-yard, build abc12345")
+        assert shown.contains("Graphics card: none opened")
+        assert !shown.contains("Spieler Zoë")
+        let _ = pe.ffi.crash.CrashRaw.uninstall()
+        let _ = try std.sys.Fs.remove_tree(base)
+    }
+}
+
+test "desktop_lifecycle: find_content_in discovers content/, app-*/, manifest.json, and game.json" {
+    provide { std.sys.SystemFs } {
+        let base = fresh_saves("dl-locate")
+        let sub = "${base}/content"
+        let _ = try std.sys.Fs.make_dir_all(sub)
+        let _ = try std.sys.Fs.write("${sub}/manifest.json", std.bytes.of_str("{}"))
+        assert find_content_in(base) == .Some(sub.clone())
+        assert find_content_in(sub) == .Some(sub.clone())
+
+        let web_base = fresh_saves("dl-locate-web")
+        let web_app = "${web_base}/app-deadbeef"
+        let _ = try std.sys.Fs.make_dir_all(web_app)
+        let _ = try std.sys.Fs.write("${web_app}/manifest.json", std.bytes.of_str("{}"))
+        assert find_content_in(web_base) == .Some(web_app)
+
+        let _ = try std.sys.Fs.remove_tree(base)
+        let _ = try std.sys.Fs.remove_tree(web_base)
+    }
+}

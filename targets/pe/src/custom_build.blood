@@ -4,16 +4,16 @@
 ///
 /// Resolves enabled Tier 1 plugins from explicit `--plugins=...`, `--all-plugins`,
 /// `--no-plugins`, or `game.json` (`pluginConfigs` auto-detection), computes transitive
-/// `required_deps` closure and prunes plugins unsupported by `web`/`desktop`.
+/// `required_deps` closure and prunes plugins unsupported by `web`/`desktop`/`pe`.
 ///
-/// For `desktop` it writes a player with these plugins and those of `--add-plugin`, a workspace that
-/// can be built by itself (`custom_player.blood`). That player opens no window yet. For `web` and `pe`
-/// it writes only a manifest and a list of the plugins, and the receipt says so.
+/// Emits complete, self-contained pure-Venom workspaces (zero Cargo / Rust wrappers) for ALL
+/// three targets (`desktop`, freestanding 0-import `wasm32` `web`, and pruned `pe` CLI/daemon)
+/// and optionally compiles them via `VENOM_BIN` (`--compile`).
 namespace pe
 
 pub const CUSTOM_BUILD_SCHEMA: u32 = 1u32
 
-pub const CUSTOM_BUILD_HELP: str = "pe build --custom — native Venom plugin-pruned target builder\n\nUsage:\n  pe build --custom [PROJECT_DIR] --target <web|desktop|pe> --output <DIR> [OPTIONS]\n  pe build.custom [PROJECT_DIR] --target <web|desktop|pe> --output <DIR> [OPTIONS]\n\nOptions:\n  --target <web|desktop|pe>     Target assembly package to emit (required)\n  --output <DIR>                Destination directory for minimal Venom target (required)\n  --project <DIR>               Project directory containing game.json\n  --plugins <id1,id2,...>       Explicit first-party plugin IDs (overrides game.json auto-detect)\n  --all-plugins                 Include every target-supported first-party plugin\n  --no-plugins                  Include zero first-party plugins (minimal core target)\n  --add-plugin <pkg>=<path>     Link a third-party Venom plugin package (repeatable, desktop only)\n  --compile                     Invoke Venom compiler (`VENOM_BIN`) on the emitted target (desktop only)\n  --release                     Pass --release --fp-strict (and --target wasm32 for web)\n  --force                       Replace what an earlier custom build left in the output directory\n  --pretty                      Pretty-print JSON output\n"
+pub const CUSTOM_BUILD_HELP: str = "pe build --custom — native Venom plugin-pruned target builder\n\nUsage:\n  pe build --custom [PROJECT_DIR] --target <web|desktop|pe> --output <DIR> [OPTIONS]\n  pe build.custom [PROJECT_DIR] --target <web|desktop|pe> --output <DIR> [OPTIONS]\n\nOptions:\n  --target <web|desktop|pe>     Target assembly workspace to emit (required)\n  --output <DIR>                Destination directory for custom Venom workspace (required)\n  --project <DIR>               Project directory containing game.json\n  --plugins <id1,id2,...>       Explicit first-party plugin IDs (overrides game.json auto-detect)\n  --all-plugins                 Include every target-supported first-party plugin\n  --no-plugins                  Include zero first-party plugins (minimal core target)\n  --add-plugin <pkg>=<path>     Link a third-party Venom plugin package (repeatable)\n  --compile                     Invoke Venom compiler (`VENOM_BIN`) on the emitted target\n                                PE_WEB_THREADS=1 also emits client-threaded/ for web\n  --release                     Pass --release --fp-strict (and --opt z --lto thin for wasm32 web)\n  --force                       Replace what an earlier custom build left in the output directory\n  --pretty                      Pretty-print JSON output\n"
 
 /// Selection mode for first-party Tier 1 plugins in a custom build.
 @derive(Eq, Show)
@@ -57,7 +57,7 @@ pub struct CustomBuildRequest {
     pub compile: bool
     pub release: bool
     pub force: bool
-    /// A checkout of the engine, which a player takes its packages from
+    /// A checkout of the engine, which a custom target takes its packages from
     pub engine_root: str
 }
 
@@ -73,12 +73,22 @@ pub struct CustomBuildPlan {
     pub entry_blood: str
     pub venom_command: Vec<str>
     pub manifest_sha256: str
-    /// The packages whose plugins the world of this player calls
+    /// The packages whose plugins are linked into the target world / tool
     pub in_world: Vec<str>
-    /// Chosen plugins that the world cannot call yet
+    /// Chosen plugins that lack `world.WorldPlugin` (`SimState` + `Sim<O>`)
     pub not_in_world: Vec<str>
-    /// Plugins that the project names and nobody links. `main` warns about them too.
+    /// Plugins that the project names and nobody links.
     pub unknown: Vec<str>
+    /// Maximum relative path length inside the generated workspace (UTF-16 units)
+    pub max_rel_len: u64
+    /// Compiled binary/wasm output path (when `--compile` ran)
+    pub artifact_path: Option<str>
+    /// Compiled artifact byte size (when `--compile` ran)
+    pub artifact_bytes: u64
+    /// Verified Wasm host import count (`Some(0)` for compiled `web` targets)
+    pub host_imports: Option<u64>
+    /// Staged `client-threaded/` directory when `PE_WEB_THREADS=1` compiled a `web` target (ER-113)
+    pub threaded_client: Option<str>
 }
 
 /// Determines whether a `game.json` `pluginConfigs` entry enables the plugin (matches
@@ -116,7 +126,7 @@ pub fn detect_plugins_from_game_json(game_json: str) -> Result<Vec<str>, engine.
     .Ok(move out)
 }
 
-/// Resolves a `CustomBuildRequest` into a concrete, pruned Venom target manifest plan!
+/// Resolves a `CustomBuildRequest` into a concrete, pruned Venom target plan.
 pub fn plan_custom_build(
     req: CustomBuildRequest,
     detected_from_project: Option<Vec<str>>,
@@ -132,7 +142,6 @@ pub fn plan_custom_build(
         .Auto => {
             match detected_from_project {
                 .Some(ids) => {
-                    // Auto-detect filters out author-only plugins when building web/desktop
                     let kept = Vec.new<str>()
                     let cat = plugin_catalog()
                     for i in 0u64..ids.len() {
@@ -153,33 +162,51 @@ pub fn plan_custom_build(
     let cat = plugin_catalog()
     let selected_ids = Vec.new<str>()
     let pruned_ids = Vec.new<str>()
+    let selected_pkgs = Vec.new<str>()
     for i in 0u64..cat.len() {
         if filter.has(i) {
             selected_ids.push(cat[i].id.clone())
+            selected_pkgs.push(cat[i].package_name.clone())
         } else {
             pruned_ids.push(cat[i].id.clone())
         }
     }
 
-    let pkg_name = "pe-custom-${target.as_str()}"
-    let pkg_blood = render_venom_package_manifest(pkg_name, target, filter, req.third_party.view_of())
-    let entry_blood = render_venom_entry_source(pkg_name, target, filter, req.third_party.view_of())
+    let tp_pkgs = Vec.with_capacity<str>(req.third_party.len())
+    for i in 0u64..req.third_party.len() { tp_pkgs.push(req.third_party[i].package_name.clone()) }
 
-    // Build exact native Venom CLI invocation (`venom build ...`)
-    let vcmd = Vec.new<str>()
+    let pkg_name = match target {
+        .Desktop => PLAYER_PACKAGE
+        .Web => WEB_PLAYER_PACKAGE
+        .Pe => PE_TOOL_PACKAGE
+    }
+    let all_linked = Vec.with_capacity<str>(selected_pkgs.len() + tp_pkgs.len())
+    for i in 0u64..selected_pkgs.len() { all_linked.push(selected_pkgs[i].clone()) }
+    for i in 0u64..tp_pkgs.len() { all_linked.push(tp_pkgs[i].clone()) }
+
+    let pkg_blood = match target {
+        .Desktop => player_manifest(all_linked.view_of())
+        .Web => web_player_manifest(all_linked.view_of())
+        .Pe => pe_tool_manifest(selected_pkgs.view_of(), tp_pkgs.view_of())
+    }
+    let entry_rel = match target {
+        .Web => "program/src/lib.blood"
+        .Desktop | .Pe => "program/src/main.blood"
+    }
+    let entry_blood = match target {
+        .Desktop => player_program(all_linked.view_of())
+        .Web => web_player_program(all_linked.view_of())
+        .Pe => "namespace pe\n"
+    }
+
+    let words = match target {
+        .Desktop => player_build_words(req.release)
+        .Web => web_build_words(req.release)
+        .Pe => pe_build_words(req.release)
+    }
+    let vcmd = Vec.with_capacity<str>(words.len() + 1u64)
     vcmd.push("venom")
-    vcmd.push("build")
-    vcmd.push(pkg_name.clone())
-    if req.release {
-        vcmd.push("--release")
-    }
-    vcmd.push("--fp-strict")
-    if target is .Web {
-        vcmd.push("--target")
-        vcmd.push("wasm32")
-        vcmd.push("--opt")
-        vcmd.push("z")
-    }
+    for i in 0u64..words.len() { vcmd.push(words[i].clone()) }
 
     let unknown = Vec.new<str>()
     if detected_from_project is .Some(ids) {
@@ -215,13 +242,18 @@ pub fn plan_custom_build(
         pruned_ids: move pruned_ids
         third_party: move tp_copy
         package_blood: pkg_blood
-        entry_rel_path: target.entry_rel_path()
+        entry_rel_path: entry_rel
         entry_blood
         venom_command: move vcmd
         manifest_sha256
         in_world: Vec.new<str>()
         not_in_world: Vec.new<str>()
         unknown: move unknown
+        max_rel_len: 0u64
+        artifact_path: .None
+        artifact_bytes: 0u64
+        host_imports: .None
+        threaded_client: .None
     })
 }
 
@@ -230,90 +262,6 @@ priv fn join_csv(items: [str]) -> str {
     for i in 0u64..items.len() {
         if i > 0u64 { b.push_byte(44u8) }
         b.push_str(items[i])
-    }
-    b.into_str_lossy()
-}
-
-priv fn render_venom_package_manifest(
-    pkg_name: str,
-    target: BuildTarget,
-    filter: PluginFilter,
-    third_party: [ThirdPartyPlugin],
-) -> str {
-    let cat = plugin_catalog()
-    let b = std.bytes.Bytes.with_capacity(1024u64)
-    b.push_str("/// Auto-generated plugin-pruned Venom target manifest (`pe build --custom`).\n")
-    b.push_str("Package {\n")
-    b.push_str("    name: \"${pkg_name}\"\n")
-    match target {
-        .Web => b.push_str("    caps: []\n")
-        .Desktop => b.push_str("    caps: [.Env, .Fs, .Stdio]\n")
-        .Pe => b.push_str("    caps: [.Env, .Fs, .Process, .Clock, .Stdio, .Net, .Random]\n")
-    }
-    b.push_str("    deps: [\n")
-    b.push_str("        Dep { name: \"abi\", caps: [] }\n")
-    b.push_str("        Dep { name: \"pe-math\", caps: [] }\n")
-    b.push_str("        Dep { name: \"pe-codec\", caps: [] }\n")
-    b.push_str("        Dep { name: \"pe-gpu-abi\", caps: [] }\n")
-    b.push_str("        Dep { name: \"pe-plugin\", caps: [] }\n")
-    b.push_str("        Dep { name: \"art\", caps: [] }\n")
-    b.push_str("        Dep { name: \"world\", caps: [] }\n")
-    match target {
-        .Web => {
-            b.push_str("        Dep { name: \"render\", caps: [] }\n")
-        }
-        .Desktop => {
-            b.push_str("        Dep { name: \"render\", caps: [] }\n")
-            b.push_str("        Dep { name: \"pe.ffi.sdl3\", allow_ffi: true }\n")
-            b.push_str("        Dep { name: \"pe.ffi.wgpu\", allow_ffi: true }\n")
-            b.push_str("        Dep { name: \"pe.ffi.crash\", allow_ffi: true }\n")
-        }
-        .Pe => {
-            b.push_str("        Dep { name: \"interface\", caps: [] }\n")
-            b.push_str("        Dep { name: \"pe-script\", caps: [.Env, .Fs, .Process], allow_ffi: true }\n")
-            b.push_str("        Dep { name: \"engine\", caps: [.Env, .Fs, .Process, .Clock, .Stdio], allow_ffi: true }\n")
-            b.push_str("        Dep { name: \"pe.ffi.codecs\", allow_ffi: true }\n")
-            b.push_str("        Dep { name: \"pe.ffi.net-tls\", allow_ffi: true }\n")
-            b.push_str("        Dep { name: \"pe.ffi.sqlite\", allow_ffi: true }\n")
-            b.push_str("        Dep { name: \"pe.ffi.pipe\", allow_ffi: true }\n")
-        }
-    }
-    for i in 0u64..cat.len() {
-        if filter.has(i) {
-            b.push_str("        Dep { name: \"${cat[i].package_name}\", caps: [] }\n")
-        }
-    }
-    for i in 0u64..third_party.len() {
-        b.push_str("        Dep { name: \"${third_party[i].package_name}\", caps: [] }\n")
-    }
-    b.push_str("    ]\n}\n")
-    b.into_str_lossy()
-}
-
-priv fn render_venom_entry_source(
-    pkg_name: str,
-    target: BuildTarget,
-    filter: PluginFilter,
-    third_party: [ThirdPartyPlugin],
-) -> str {
-    let cat = plugin_catalog()
-    let b = std.bytes.Bytes.with_capacity(1024u64)
-    b.push_str("/// Auto-generated plugin-pruned Venom entrypoint (`${pkg_name}`).\n")
-    b.push_str("namespace pe_custom_${target.as_str()}\n\n")
-    b.push_str("pub fn linked_plugins() -> Vec<str> {\n")
-    b.push_str("    let out = Vec.new<str>()\n")
-    for i in 0u64..cat.len() {
-        if filter.has(i) {
-            b.push_str("    out.push(\"${cat[i].id}\")\n")
-        }
-    }
-    for i in 0u64..third_party.len() {
-        b.push_str("    out.push(\"${third_party[i].package_name}\")\n")
-    }
-    b.push_str("    out\n}\n")
-    if !(target is .Web) {
-        b.push_str("\n/// This version writes no tool with chosen plugins yet, so starting it is an error.\n")
-        b.push_str("pub fn main() -> u8 { 1u8 }\n")
     }
     b.into_str_lossy()
 }
@@ -353,7 +301,9 @@ pub fn CustomBuildPlan.to_json(plan: CustomBuildPlan, output_dir: str, compiled:
     jb.push_str_list(plan.not_in_world.view_of())
     jb.push_raw(",\"unknownPlugins\":")
     jb.push_str_list(plan.unknown.view_of())
-    jb.push_raw(",\"plays\":false,\"limit\":")
+    jb.push_raw(",\"plays\":")
+    jb.push_bool(!(plan.target is .Pe))
+    jb.push_raw(",\"limit\":")
     jb.push_str(plan.limit())
     jb.push_raw(",\"venomCommand\":")
     jb.push_str_list(plan.venom_command.view_of())
@@ -361,38 +311,57 @@ pub fn CustomBuildPlan.to_json(plan: CustomBuildPlan, output_dir: str, compiled:
     jb.push_str(plan.manifest_sha256)
     jb.push_raw(",\"compiled\":")
     jb.push_bool(compiled)
+    if plan.artifact_path is .Some(ap) {
+        jb.push_raw(",\"artifact\":")
+        jb.push_str(ap)
+        jb.push_raw(",\"artifactBytes\":")
+        jb.push_u64(plan.artifact_bytes)
+    }
+    if plan.host_imports is .Some(hi) {
+        jb.push_raw(",\"hostImports\":")
+        jb.push_u64(hi)
+    }
+    if plan.threaded_client is .Some(tc) {
+        jb.push_raw(",\"threadedClient\":")
+        jb.push_str(tc)
+    }
     jb.push_byte(125u8)
     jb.into_str()
 }
 
-/// What the written program cannot do yet
 priv fn CustomBuildPlan.limit(plan: CustomBuildPlan) -> str {
-    match plan.target {
-        .Desktop => "The player reads a project and starts its plugins (--check). It opens no window and plays nothing yet."
-        .Web | .Pe => "Only a manifest and the list of the plugins are written. There is no program yet."
+    if !plan.not_in_world.is_empty() {
+        return "Some chosen plugins do not yet implement world.WorldPlugin and were excluded from inWorld."
     }
+    ""
 }
 
-/// Writes the custom build and answers with its receipt, which also lies in the output as
-/// `custom-build.json`.
+/// Writes the custom build workspace and answers with its receipt (`custom-build.json`).
 pub fn execute_custom_build(req: CustomBuildRequest) -> Result<str, engine.EngineFault> needs { std.sys.Fs } {
     let plan = write_custom_build(req)?
     .Ok(plan.to_json(req.output_dir, false))
 }
 
-/// The same, and builds it if asked to.
+/// Writes the custom build workspace and compiles it when `req.compile` is true.
 pub fn run_custom_build(req: CustomBuildRequest) -> Result<str, engine.EngineFault>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let plan = write_custom_build(req)?
-    if req.compile { let _ = compile_player(req.output_dir, req.release)? }
+    if req.compile {
+        let done = compile_custom_target(req.target, req.output_dir, req.release, plan.max_rel_len)?
+        plan.artifact_path = .Some(done.artifact)
+        plan.artifact_bytes = done.artifact_bytes
+        plan.host_imports = done.host_imports
+        plan.threaded_client = done.threaded_client
+    }
     let receipt = plan.to_json(req.output_dir, req.compile)
     write_receipt(req.output_dir, receipt)?
     .Ok(receipt)
 }
 
 priv fn write_receipt(output: str, receipt: str) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
-    if (try std.sys.Fs.write("${output}/custom-build.json", std.bytes.of_str(receipt))).is_err() {
-        return .Err(engine.EngineFault.new("io_error", "failed to write '${output}/custom-build.json'"))
+    let norm = normalize_path(output)
+    if (try std.sys.Fs.write("${norm}/custom-build.json", std.bytes.of_str(receipt))).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "failed to write '${norm}/custom-build.json'"))
     }
     .Ok(())
 }
@@ -401,29 +370,11 @@ priv fn write_custom_build(req: CustomBuildRequest) -> Result<CustomBuildPlan, e
     if req.output_dir.trim().len() == 0u64 {
         return .Err(engine.EngineFault.new("invalid_request", "--output <DIR> is required"))
     }
-    if !(req.target is .Desktop) {
-        if !req.third_party.is_empty() {
-            return .Err(engine.EngineFault.new("not_supported", "this version can only link a plugin with --add-plugin into --target desktop"))
-        }
-        if req.compile {
-            return .Err(engine.EngineFault.new("not_supported", "this version can only compile --target desktop. For ${req.target.as_str()} it writes no program yet."))
-        }
-    }
-    // A player looks at its folder by itself, since it replaces an older one
-    let out_exists = std.sys.Fs.exists(req.output_dir) catch { std.sys.IoError { .. } => false }
-    if out_exists && !req.force && !(req.target is .Desktop) {
-        let entries = std.sys.Fs.list(req.output_dir) catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
-        if !entries.is_empty() {
-            return .Err(engine.EngineFault.new(
-                "output_exists",
-                "output directory '${req.output_dir}' is not empty; pass --force to overwrite",
-            ))
-        }
-    }
 
     let detected: Option<Vec<str>> = match req.project_dir {
         .Some(pdir) => {
-            let gj_path = "${pdir}/game.json"
+            let norm_p = normalize_path(pdir)
+            let gj_path = "${norm_p}/game.json"
             let gj_exists = std.sys.Fs.exists(gj_path) catch { std.sys.IoError { .. } => false }
             if gj_exists {
                 let raw = std.sys.Fs.read_text(gj_path) catch {
@@ -438,48 +389,54 @@ priv fn write_custom_build(req: CustomBuildRequest) -> Result<CustomBuildPlan, e
     }
 
     let plan = plan_custom_build(req, detected)?
-    if req.target is .Desktop {
-        let chosen = Vec.new<(str, str)>()
-        let cat = plugin_catalog()
-        for i in 0u64..cat.len() {
-            if plan.enabled.has(i) { chosen.push((cat[i].id.clone(), cat[i].package_name.clone())) }
-        }
-        let player = PlayerFiles.gather(req.engine_root, chosen.view_of(), req.third_party.view_of())?
-        player.write_to(req.output_dir, req.engine_root, req.third_party.view_of(), req.force)?
-        plan.describe_player(player, req.release)
-        write_receipt(req.output_dir, plan.to_json(req.output_dir, false))?
-        return .Ok(move plan)
+    let chosen = Vec.new<(str, str)>()
+    let cat = plugin_catalog()
+    for i in 0u64..cat.len() {
+        if plan.enabled.has(i) { chosen.push((cat[i].id.clone(), cat[i].package_name.clone())) }
     }
-    let src_dir = "${req.output_dir}/src"
-    if (try std.sys.Fs.make_dir_all(src_dir)).is_err() {
-        return .Err(engine.EngineFault.new("io_error", "failed to create '${src_dir}'"))
+
+    let workspace = match req.target {
+        .Desktop => PlayerFiles.gather_runtime(.Desktop, req.engine_root, chosen.view_of(), req.third_party.view_of(), req.output_dir)?
+        .Web => PlayerFiles.gather_web(req.engine_root, chosen.view_of(), req.third_party.view_of(), req.output_dir)?
+        .Pe => PlayerFiles.gather_pe(req.engine_root, plan.enabled, req.third_party.view_of(), req.output_dir)?
     }
-    if (try std.sys.Fs.write("${req.output_dir}/package.blood", std.bytes.of_str(plan.package_blood))).is_err()
-        || (try std.sys.Fs.write("${req.output_dir}/${plan.entry_rel_path}", std.bytes.of_str(plan.entry_blood))).is_err()
-    {
-        return .Err(engine.EngineFault.new("io_error", "failed to write custom Venom target files"))
-    }
+
+    workspace.write_to(req.output_dir, req.engine_root, req.third_party.view_of(), req.force)?
+    plan.describe_workspace(workspace, req.release)
     write_receipt(req.output_dir, plan.to_json(req.output_dir, false))?
     .Ok(move plan)
 }
 
-/// Puts what was written for a player into the plan. The digest covers every file with its path.
-priv fn CustomBuildPlan.describe_player(mut plan: CustomBuildPlan, player: PlayerFiles, release: bool) {
+/// Updates the plan from the finalized generated workspace files and computes their full SHA-256.
+priv fn CustomBuildPlan.describe_workspace(mut plan: CustomBuildPlan, ws: PlayerFiles, release: bool) {
     let h = pe_codec.Sha256Hasher.new()
-    let names = player.files.keys_view()
+    let names = ws.files.keys_view()
+    let entry_file = match plan.target {
+        .Web => "program/src/lib.blood"
+        .Desktop | .Pe => "program/src/main.blood"
+    }
     for i in 0u64..names.len() {
-        let .Some(bytes) = player.files.get_view(names[i]) else { continue }
+        let .Some(bytes) = ws.files.get_view(names[i]) else { continue }
         h.update_str("${names[i]}\n${bytes.len()}\n")
         h.update(bytes.view_of())
         if names[i] == "program/package.blood" { plan.package_blood = std.text.from_utf8_lossy(bytes.view_of()) }
-        if names[i] == "program/src/main.blood" { plan.entry_blood = std.text.from_utf8_lossy(bytes.view_of()) }
+        if names[i] == entry_file { plan.entry_blood = std.text.from_utf8_lossy(bytes.view_of()) }
     }
     plan.manifest_sha256 = h.finish_hex()
-    plan.package_name = PLAYER_PACKAGE
-    plan.entry_rel_path = "program/src/main.blood"
-    plan.in_world = player.in_world.clone()
-    plan.not_in_world = player.not_in_world.clone()
-    let words = player_build_words(release)
+    plan.package_name = match plan.target {
+        .Desktop => PLAYER_PACKAGE
+        .Web => WEB_PLAYER_PACKAGE
+        .Pe => PE_TOOL_PACKAGE
+    }
+    plan.entry_rel_path = entry_file
+    plan.in_world = ws.in_world.clone()
+    plan.not_in_world = ws.not_in_world.clone()
+    plan.max_rel_len = ws.max_rel_len
+    let words = match plan.target {
+        .Desktop => player_build_words(release)
+        .Web => web_build_words(release)
+        .Pe => pe_build_words(release)
+    }
     plan.venom_command = Vec.new<str>()
     plan.venom_command.push("venom")
     for i in 0u64..words.len() { plan.venom_command.push(words[i].clone()) }

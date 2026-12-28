@@ -19,9 +19,9 @@ function stream(requests,{pages=0,prepare=decoded,slow=false}={}){
   let clock=0
   const ctx={
     now:()=>slow?clock+=100:clock,
-    reading:[],activeLoads:0,activePages:0,loadGeneration:1,backgroundRequest:false,levelPrefix:'',AbortController,streamAbort:new AbortController(),
+    reading:[],activeLoads:0,activePages:0,loadGeneration:1,pageWorker:null,backgroundRequest:false,levelPrefix:'',AbortController,streamAbort:new AbortController(),
     virtualPages:{reset(){}},
-    decoders:[],complete:[],held:new Set(),failed:new Set(),failedDetails:new Map(),materialRequests:requests.slice(),
+    kept:null,decoders:[],complete:[],held:new Set(),failed:new Set(),failedDetails:new Map(),materialRequests:requests.slice(),
     scenery:{pages:Array.from({length:pages},(_,i)=>({id:i+1,name:'page'+i}))},
     renderer:{
       requests:()=>Uint32Array.from(ctx.scenery.pages,r=>r.id),
@@ -38,9 +38,10 @@ function stream(requests,{pages=0,prepare=decoded,slow=false}={}){
   }
   const api=vm.runInNewContext([
     functions('nextGeneration','selectLevel'),
+    functions('lostPage','queueMaterials'),
     functions('nextMaterial','connectOptions'),
     functions('backgroundError','state'),
-    ';({tick:stream,unseen:streamUnseen,reset:nextGeneration,status:earlyMaterials})'
+    ';({pageFile,fetchPages,tick:stream,unseen:streamUnseen,reset:nextGeneration,status:earlyMaterials})'
   ].join('\n'),ctx)
   return {ctx,...api,events,packets,warnings}
 }
@@ -382,4 +383,148 @@ test('a hidden tab goes on loading what the menu waits for, until it is seen or 
   assert.equal(timers.size,0,'it stops once the menu has its maps')
   assert.equal(events.filter(e=>e[0]==='full').length,2)
   assert.equal(events.filter(e=>e[0]==='get').length,2,'other maps wait for a camera')
+})
+
+test('mesh requests index sparse IDs once per catalogue and follow live switches',()=>{
+  const {ctx,pageFile}=stream([])
+  const a={id:73090,name:'facade'},b={id:73090,name:'rooftop'}
+  let scans=0
+  const first=ctx.scenery.pages=[a,{id:0,name:'start'},b]
+  first[Symbol.iterator]=function(){scans++;return Array.prototype[Symbol.iterator].call(this)}
+  assert.equal(pageFile(0).name,'start')
+  assert.equal(pageFile(1),undefined)
+  assert.equal(pageFile(a.id),a)
+  ctx.scenery.pages=[b]
+  assert.equal(pageFile(a.id),b)
+  ctx.scenery.pages=first
+  assert.equal(pageFile(a.id),a)
+  assert.equal(scans,1)
+})
+
+test('a threaded reader retains page order, drops stale results and falls back after a worker error',()=>{
+  const t=stream([])
+  const {ctx,events}=t
+  const page=id=>({id,bytes:new Uint8Array([id])})
+  let ready=false
+  ctx.pageWorker={}
+  ctx.renderer.preparePage=id=>({id,free:()=>events.push(['free',id])})
+  ctx.renderer.uploadPage=job=>{
+    if(!ready)return false
+    events.push(['staged',job.id])
+    return true
+  }
+  ctx.complete.push(page(1),page(2))
+  t.tick()
+  assert.deepEqual(ctx.complete.map(p=>p.id),[1,2])
+  assert.deepEqual(events,[])
+  ready=true
+  t.tick()
+  assert.deepEqual(events,[['staged',1],['free',1],['staged',2],['free',2]])
+  ready=false
+  ctx.complete.push(page(3))
+  t.tick()
+  t.reset()
+  assert.deepEqual(events.at(-1),['free',3])
+  ctx.complete.push(page(4))
+  t.tick()
+  ctx.pageWorker=null
+  t.tick()
+  assert.deepEqual(events.slice(-2),[['page',4],['free',4]])
+})
+
+function threaded(pages){
+  const lab=stream([],{pages}),workers=[],saves=[]
+  const {ctx}=lab
+  Object.assign(ctx,{
+    readerURL:'runtime.mjs?geometry-reads',pageWorker:{},explicitTransfer:null,
+    manifest:{files:Object.fromEntries(ctx.scenery.pages.map(p=>['scenery/'+p.name+'.mesh',{sha256:'sig'+p.id}]))},
+    kept:{add:(...a)=>saves.push(a),write(){}},
+    Worker:class{
+      constructor(url){assert.equal(url,ctx.readerURL);workers.push(this)}
+      postMessage(request){this.request=request}
+      terminate(){this.stopped=true}
+    }
+  })
+  return {...lab,workers,saves}
+}
+
+test('page reads are bounded and the next scene cannot receive even a queued reply from the previous worker',()=>{
+  const {ctx,workers,tick,reset,saves,events}=threaded(80)
+  tick()
+  const old=workers[0]
+  assert.equal(old.request.store,true)
+  assert.equal(old.request.files.length,64)
+  assert.equal(old.request.files[0].pin.sha256,'sig1')
+  tick()
+  assert.equal(ctx.activePages,64)
+  old.onmessage({data:[{sum:'sig1',url:'page1'}, {id:1,bytes:Uint8Array.of(11)}, {id:2,error:'mismatch'}]})
+  assert.equal(ctx.activePages,62)
+  assert(ctx.failed.has(2))
+  assert.deepEqual(saves,[['sig1','page1']])
+  assert.equal(ctx.complete.length,1)
+  reset()
+  assert(old.stopped)
+  assert.equal(ctx.activePages,0)
+  ctx.held.clear()
+  ctx.failed.clear()
+  tick()
+  assert.equal(workers.length,2)
+  old.onmessage({data:[{id:3,bytes:Uint8Array.of(0)}, {id:4,error:'stale'}]})
+  assert.equal(ctx.failed.size,0)
+  assert.equal(ctx.activePages,64)
+  assert.equal(ctx.complete.length,0)
+  workers[1].onmessage({data:[{id:3,bytes:Uint8Array.of(1)}]})
+  tick()
+  assert.deepEqual(events,[['page',3]])
+})
+
+test('a stopped page worker reissues only outstanding reads and never leaks a slot',async()=>{
+  const {ctx,workers,tick,events}=threaded(3)
+  tick()
+  const reader=workers[0]
+  reader.onmessage({data:[{id:2,bytes:Uint8Array.of(9)}]})
+  reader.onerror({})
+  assert(reader.stopped)
+  assert.deepEqual(events,[['get','scenery/page0.mesh'],['get','scenery/page2.mesh']])
+  assert.equal(ctx.activePages,2)
+  await settle()
+  reader.onmessage({data:[{id:1,error:'late'}]})
+  assert.equal(ctx.activePages,0)
+  assert.equal(ctx.complete.length,3)
+  tick()
+  assert.deepEqual(events.slice(-3),[['page',2],['page',1],['page',3]])
+  assert.equal(ctx.failed.size,0)
+})
+
+test('the geometry reader uses the original per-file pin, batches transfers and leaves cached writes with the owner',async()=>{
+  const {ctx,fetchPages}=stream([])
+  const sent=[],seen=[],queued=[]
+  let opens=0
+  Object.assign(ctx,{
+    manifest:null,kept:null,explicitTransfer:null,
+    openPageStore:async()=>{opens++;return {}},
+    setTimeout:cb=>queued.push(cb),
+    postMessage:(batch,transfer)=>sent.push([batch,transfer]),
+    asset:async url=>{
+      const sig=ctx.manifest.files[url].sha256
+      seen.push(sig)
+      if(sig==='wrong')throw Error('Mismatch')
+      ctx.kept.add(sig,url)
+      return Uint8Array.of(11)
+    }
+  })
+  const read=(id,sha256)=>fetchPages({files:[{id,url:'scenery/'+id,pin:{sha256}}],store:true})
+  await Promise.all([read(3,'good'),read(1,'wrong')])
+  await settle()
+  assert.equal(opens,1)
+  assert.deepEqual(seen,['good','wrong'])
+  assert.equal(queued.length,1)
+  queued.shift()()
+  const [[batch,buffers]]=sent
+  assert.equal(batch.length,3)
+  assert.equal(batch.find(x=>x.id===1).error,'Error: Mismatch')
+  assert.equal(batch.find(x=>x.sum).sum,'good')
+  assert.equal(buffers.length,1)
+  assert.equal(buffers[0],batch.find(x=>x.id===3).bytes.buffer)
+  assert.equal(Object.keys(ctx.manifest.files).length,0)
 })

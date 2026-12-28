@@ -680,3 +680,166 @@ test "modes count proxy, map, none and inactive lamps" {
     p.plan(lights, room_camera(), [], [], LampFrame { maps: false })
     assert p.mode_counts == [3u64, 0u64, 1u64] && !p.maps_enabled
 }
+
+test "direct and parallel requests keep the same face history" {
+    let make_ids = || -> Vec<LampSource> {
+        [LampSource { id: "$i", mode: if i % 4u64 == 0u64 { .None } else { .Map } } for i in 0u64..40u64]
+    }
+    let serial = plan_of(make_ids(), .Compact)
+    let parallel = plan_of(make_ids(), .Compact)
+    let lights = [lamp_at((i % 5u64).to_f32()) for i in 0u64..40u64]
+    for frame in 0u64..4u64 {
+        for i in 0u64..40u64 {
+            lights[i].color_watts[3u64] = if frame == 1u64 || (frame == 2u64 && i % 3u64 == 0u64) { 0.0f32 } else { 20.0f32 }
+        }
+        lights[1u64].pos_radius[0u64] += 0.5f32
+        std.sync.SimPool.with_threads<()>(1u64, || { run_plan(mut serial, lights, [], []) })
+        std.sync.SimPool.with_threads<()>(4u64, || { run_plan(mut parallel, lights, [], []) })
+        assert serial.modes == parallel.modes
+        assert serial.entries.len() == parallel.entries.len()
+        for i in 0u64..serial.entries.len() {
+            let (a, b) = (serial.entries[i], parallel.entries[i])
+            assert a.key == b.key && a.tile == b.tile && a.state == b.state && a.importance == b.importance
+        }
+    }
+}
+
+test "cube mask matches the individual face planes including seams" {
+    let halves: [pe_math.Vec3; 4] = [
+        pe_math.Vec3.zero(),
+        pe_math.Vec3.one(),
+        pe_math.vec3(3.0f32, 2.0f32, 1.0f32),
+        pe_math.vec3(0.1f32, 0.2f32, 0.3f32),
+    ]
+    for x in -6i32..7i32 {
+        for y in -6i32..7i32 {
+            for z in -6i32..7i32 {
+                let q = pe_math.vec3(x.to_f32(), y.to_f32(), z.to_f32())
+                let qa = q.to_array()
+                for half in halves {
+                    let ha = half.to_array()
+                    let mask = 0u32
+                    for face in 0u64..6u64 {
+                        if touches_face(qa, ha, face) { mask |= 1u32 << face.to_u32() }
+                    }
+                    assert cube_faces(q, half) == mask
+                }
+            }
+        }
+    }
+}
+
+test "maps off measures the same atlas and parks the previous depth" {
+    let make_ids = || -> Vec<LampSource> {
+        [
+            LampSource { id: "point", mode: .Map },
+            LampSource { id: "panel", mode: .Map },
+            LampSource { id: "spot", mode: .Map },
+            LampSource { id: "far", mode: .Map },
+            LampSource { id: "none", mode: .None },
+        ]
+    }
+    let lights: [art.RadianceLight; 5] = [lamp_at(0.0f32), lamp_at(1.0f32), lamp_at(-1.0f32), lamp_at(500.0f32), lamp_at(2.0f32)]
+    lights[1u64].direction = [0.0f32, -1.0f32, 0.0f32, 0.5f32]
+    lights[1u64].cone = [0.0f32, 0.0f32, 8.0f32 * art.LIGHT_SHAPE_RECT.to_f32(), 0.25f32]
+    lights[2u64].direction = [0.0f32, -1.0f32, 0.0f32, 0.7f32]
+    lights[2u64].cone[0u64] = 0.92f32
+    let full = plan_of(make_ids(), .Standard)
+    let off = plan_of(make_ids(), .Standard)
+    for _ in 0..6 {
+        run_plan(mut full, lights, [], [])
+        run_plan(mut off, lights, [], [])
+    }
+    let has_legacy = false
+    for l in off.legacy { if l is .Some(_) { has_legacy = true } }
+    assert full.views.len() > 0u64 && off.views.len() > 0u64 && has_legacy
+    let parked: Vec<(u32, u32, LampTile)> = []
+    for e in off.entries {
+        if e.tile is .Some(t) { parked.push((e.key.lamp, e.key.face, t)) }
+    }
+    let far = room_camera()
+    far.focal = 24.0f32
+    let caster = LampCaster { center: pe_math.Vec3.zero(), half: pe_math.Vec3.one(), stamp: 12u64, sway: 1u64, step: 0.0f32, cut: true }
+    let casters: [LampCaster; 1] = [caster]
+    full.plan(lights, far, casters, casters, LampFrame { maps: true, plugins: true })
+    off.plan(lights, far, casters, casters, LampFrame { maps: false, plugins: true })
+    assert off.demand == full.demand && off.wanted == full.wanted && off.shrink == full.shrink
+    assert off.resize == full.resize && off.small == full.small && off.culled == full.culled
+    assert off.demand > 0u64 && off.culled > 0u64
+    assert off.modes == full.modes
+    let near: Vec<u32> = []
+    off.nearby.touching(pe_math.Vec3.zero(), 10.0f32, mut near)
+    assert near.is_empty()
+    let after: Vec<(u32, u32, LampTile)> = []
+    for e in off.entries {
+        assert !e.valid && e.actors == 0u64
+        if e.tile is .Some(t) { after.push((e.key.lamp, e.key.face, t)) }
+    }
+    assert after == parked
+    assert off.requested == 0u64 && off.views.len() == 0u64 && off.waiting == 0u64
+    for l in off.legacy { assert l is .None }
+    assert off.exports.is_empty() && off.updates.is_empty() && off.compositions.is_empty()
+    check_plan(off, lights)
+    run_plan(mut off, lights, [], [])
+    assert off.hits == parked.len()
+    assert off.updates.is_empty() && !off.exports.is_empty()
+}
+
+test "only unobserved live views can skip lamp casters" {
+    let f = FrameBlock.new()
+    let base = default_shading_mask(.Standard, .Tsr)
+    f.word(OFF_FRAME_SHADING, base & ~SHADE_LOCAL_MAPS)
+    let off = LampShadowView.of(f)
+    assert !off.needs_casters(true, false, false, false, 0u32, false, false)
+    assert off.needs_casters(true, true, false, false, 0u32, false, false)
+    assert off.needs_casters(true, false, true, false, 0u32, false, false)
+    assert off.needs_casters(false, false, false, false, 0u32, false, false)
+    assert off.needs_casters(true, false, false, true, 0u32, false, false)
+    assert off.needs_casters(true, false, false, false, 2u32, false, false)
+    assert off.needs_casters(true, false, false, false, 0u32, true, false)
+    assert off.needs_casters(true, false, false, false, 0u32, false, true)
+    f.word(OFF_FRAME_SHADING, base | SHADE_LOCAL_MAPS)
+    assert LampShadowView.of(f).needs_casters(true, false, false, false, 0u32, false, false)
+}
+
+test "distinguish_tiles_waiting_for_depth_from_faces_without_a_tile" {
+    for edge in [2048u32, 64u32] {
+        let budget = LampBudget.with_edge(.Compact, edge)
+        budget.statics = 1u64
+        budget.empty = 1u64
+        let p = LampPlan.new([LampSource { id: "lamp", mode: .Map }], budget, 6u64)
+        let lights: [art.RadianceLight; 1] = [lamp_at(0.0f32)]
+        run_plan(mut p, lights, [], [])
+        let .Ok(report) = try std.json.Value.parse(p.report_json()) else { assert false; return }
+        let queued = 0u64
+        if report.get_view("assignments") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                if (items[i].get_view("state") ?? std.json.Value.Null).as_str() == .Some("proxy") {
+                    queued += 1u64
+                }
+            }
+        } else {
+            assert false
+        }
+        assert (report.get_view("waitingForDepth") ?? std.json.Value.Null).as_u64() == .Some(queued)
+        assert p.fallback() == p.requested - p.views.len()
+        if edge == 2048u32 {
+            assert queued > 0u64
+            assert p.fallback() == queued
+        } else {
+            assert p.fallback() > queued
+        }
+        let summary_json = "{\"localShadows\":${p.local_shadows_summary_json()}}"
+        let .Ok(summary_val) = try std.json.Value.parse(summary_json) else { assert false; return }
+        let ns = quality_notices(summary_val)
+        if edge == 2048u32 {
+            assert ns.len() == 1u64 && ns[0u64].kind == "lamp_shadows_waiting"
+        } else {
+            assert ns.len() >= 1u64 && ns[0u64].kind == "lamp_shadows_cut"
+        }
+        for _ in 0..8 {
+            run_plan(mut p, lights, [], [])
+        }
+        assert p.waiting_for_depth == 0u64
+    }
+}

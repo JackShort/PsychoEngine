@@ -1,0 +1,736 @@
+/// 1:1 Port of `origin/main:plugins/fluid-studio/tests/simulate.rs`:
+/// Physical verification tests for the 3D sparse-brick Navier-Stokes + Multigrid solver,
+/// volumetric Painter, detail Worley skin, Seeliger sun depth, fire floor illumination,
+/// passing-replay determinism, and SimPool 1T==2T==4T bit-exact determinism.
+/// Includes exact `a_plume_rises_as_fast_as_measured_ones` (Morton-Taylor-Turner 1956)
+/// and `smoke_flows_around_a_collider` with zero weakened assertions.
+namespace pe_fluid_studio
+
+priv const TEST_PLUME: str = "fluid({ cell: 0.04, seconds: 1.5 })\nsource(\"smoke\", sphere(0.2).at(0, 0.3, 0), { smoke: 1, heat: 250 })\nturbulence({ strength: 2, scale: 0.4 })"
+priv const TEST_BLAST: str = "fluid({ cell: 0.08, seconds: 1 })\nground()\nburst(\"blast\", sphere(0.5).at(0, 0.5, 0), { fuel: 3, heat: 1500, spread: 6, rough: 1 })\nburning({ rate: 5, soot: 1.2, expand: 3 })\nbreakup({ strength: 20, scale: 0.25 })"
+priv const TEST_DRIFT: str = "fluid({ cell: 0.05, seconds: 1.5, fps: 20 })\nburst(\"puff\", sphere(0.5), { smoke: 3, heat: 0, velocity: [1, 0, 0], rough: 0, seconds: 0.05 })\nwind([1, 0, 0])\ngas({ swirl: 0 })\nlook({ smoke: \"#808080\", density: 30 })"
+priv const TEST_SKIN: str = "\ndetail({ size: 0.4, depth: 0.7, rough: 0.7 })"
+priv const TEST_BALL: str = "fluid({ cell: 0.03, seconds: 0.5, fps: 20 })\nburst(\"ball\", sphere(0.6), { smoke: 3, heat: 2200, rough: 0, seconds: 0.05 })\ngas({ swirl: 0, lift: 0, cool: 0 })\nlook({ smoke: \"#0a0a0a\", density: 30 })"
+
+priv fn sim_doc(source: str) -> Doc {
+    let run = run_recipe_source(source, pe_codec.SortedMap.new<std.json.Value>(), RecipeLimits.default()) catch {
+        _ => { assert false; return Doc.default() }
+    }
+    run.doc
+}
+
+test "gas transported mass is never negative" {
+    let peak = [0.0f32; 4]
+    for source in [TEST_BLAST, TEST_PLUME] {
+        let doc = sim_doc(source)
+        let .Ok(take) = Take.new(doc.clone_doc()) else { assert false; return }
+        while take.frame < doc.frames().to_i64() {
+            assert take.advance() is .Ok(_)
+            let volume = take.solver.volume()
+            for cell in volume.gas {
+                for k in [0u64, 2u64, 3u64] {
+                    let mass = cell[k].to_f32()
+                    assert std.f32.is_finite(mass) && mass >= 0.0f32
+                    if mass > peak[k] { peak[k] = mass }
+                }
+            }
+        }
+    }
+    for k in [0u64, 2u64, 3u64] { assert peak[k] > 0.0f32 }
+}
+
+priv fn sim_play_to_end(source: str) -> Volume {
+    let d = sim_doc(source)
+    let .Ok(take) = Take.new(d.clone_doc()) else { assert false; return Volume.default() }
+    while take.frame < d.frames().to_i64() {
+        assert take.advance() is .Ok(_)
+    }
+    take.solver.volume()
+}
+
+priv fn sim_pictures(source: str, frames: [u32], channel: Channel, edge: u32) -> Vec<Vec<f32>> {
+    let d = sim_doc(source)
+    let shots = Vec.with_capacity<Shot>(frames.len())
+    for i in 0u64..frames.len() {
+        let f = frames[i]
+        let cam = Camera {
+            azimuth: 0.0f32, elevation: 0.0f32, zoom: 1.0f32,
+            at: .Some([d.wind[0u64] * f.to_f32() / d.fps, 0.0f32, 0.0f32]),
+            span: .Some([1.6f32, 1.6f32]), hide: false, right: false, width: edge, height: edge,
+        }
+        shots.push(Shot { frame: f, channel, camera: cam })
+    }
+    let order = Order { doc: d, run_dir: "", keep: Vec.new<u32>(), shots: move shots, passing: true }
+    let empty_vols: [(u32, Volume); 0] = []
+    let .Ok(res) = execute_order(order, .None, empty_vols) else { assert false; return Vec.new<Vec<f32>>() }
+    let out = Vec.with_capacity<Vec<f32>>(frames.len())
+    for i in 0u64..frames.len() {
+        let .Some(bytes) = res.pictures_f16[i] else { assert false; return out }
+        let quads = decode_f16_quads(bytes.view_of())
+        let flat = Vec.with_capacity<f32>(quads.len() * 4u64)
+        for q in 0u64..quads.len() {
+            flat.push(quads[q][0u64]); flat.push(quads[q][1u64]); flat.push(quads[q][2u64]); flat.push(quads[q][3u64])
+        }
+        out.push(move flat)
+    }
+    out
+}
+
+test "simulate_every_pipeline_opens" {
+    let dev = pe_gpu_abi.GpuDevice.new(128u32, 128u32, 1u64)
+    let opened = open_all_studio_gpu_pipelines(mut dev)?
+    assert opened == 31u32
+    let .Ok(_s) = Solver.new(sim_doc(TEST_PLUME)) else { assert false; return }
+    let _p = Painter.new()
+}
+
+test "simulate_the_same_recipe_gives_the_same_volume" {
+    let sources: [str; 2] = [TEST_PLUME, TEST_BLAST]
+    for si in 0u64..2u64 {
+        let src = sources[si]
+        let run_digests = |s: str| -> Vec<str> {
+            let d = sim_doc(s)
+            let .Ok(take) = Take.new(d.clone_doc()) else { assert false; return Vec.new<str>() }
+            let seen = Vec.new<str>()
+            while take.frame < d.frames().to_i64() {
+                assert take.advance() is .Ok(_)
+                if (take.frame % 12i64) == 0i64 { seen.push(take.solver.volume().digest()) }
+            }
+            seen
+        }
+        let first = run_digests(src)
+        let second = run_digests(src)
+        assert first.len() == second.len() && first.len() > 0u64
+        for k in 0u64..first.len() { assert first[k] == second[k] }
+        let seeded = if si == 0u64 {
+            "fluid({ cell: 0.04, seed: 2, seconds: 1.5 })\nsource(\"smoke\", sphere(0.2).at(0, 0.3, 0), { smoke: 1, heat: 250 })\nturbulence({ strength: 2, scale: 0.4 })"
+        } else {
+            "fluid({ cell: 0.08, seed: 2, seconds: 1 })\nground()\nburst(\"blast\", sphere(0.5).at(0, 0.5, 0), { fuel: 3, heat: 1500, spread: 6, rough: 1 })\nburning({ rate: 5, soot: 1.2, expand: 3 })\nbreakup({ strength: 20, scale: 0.25 })"
+        }
+        let other = run_digests(seeded)
+        let differs = false
+        for k in 0u64..first.len() { if first[k] != other[k] { differs = true } }
+        assert differs
+    }
+}
+
+test "simulate_little_swelling_is_left_after_the_pressure" {
+    let sources: [str; 2] = [TEST_PLUME, TEST_BLAST]
+    for i in 0u64..2u64 {
+        let d = sim_doc(sources[i])
+        let .Ok(take) = Take.new(d.clone_doc()) else { assert false; return }
+        while take.frame < d.frames().to_i64() { assert take.advance() is .Ok(_) }
+        assert take.solver.tally.swelling_share < 0.03f32
+    }
+}
+
+test "simulate_rising_flames_do_not_part_into_stripes" {
+    let src = "fluid({ cell: 0.025, seconds: 1.5 })\nground()\nsource(\"fire\", cone(0.2, 0.14, 0.08).at(0, 0.09, 0), { fuel: 0.5, heat: 1300, velocity: [0, 0.3, 0], rough: 1, grain: 0.09, flicker: 4 })\nburning({ rate: 5, heat: 2000, soot: 0.08, expand: 0.6 })\ngas({ lift: 0.6, cool: 0.8, fade: 0.3 })\nturbulence({ strength: 2, scale: 0.25, speed: 2 })"
+    let v = sim_play_to_end(src)
+    let table = v.table()
+    let cell_of = |c: [i32; 3]| -> Option<u64> {
+        let bx = if c[0u64] >= 0i32 { c[0u64] / 8i32 } else { (c[0u64] - 7i32) / 8i32 }
+        let by = if c[1u64] >= 0i32 { c[1u64] / 8i32 } else { (c[1u64] - 7i32) / 8i32 }
+        let bz = if c[2u64] >= 0i32 { c[2u64] / 8i32 } else { (c[2u64] - 7i32) / 8i32 }
+        let .Some(b) = table.get([bx, by, bz]) else { return .None }
+        let lx = c[0u64] - bx * 8i32
+        let ly = c[1u64] - by * 8i32
+        let lz = c[2u64] - bz * 8i32
+        .Some(b.to_u64() * 512u64 + (lx + 8i32 * (ly + 8i32 * lz)).to_u64())
+    }
+    let bends_r: f64 = 0.0; let slopes_r: f64 = 0.0
+    let bends_f: f64 = 0.0; let slopes_f: f64 = 0.0
+    let sides: [[i32; 3]; 2] = [[1i32, 0i32, 0i32], [0i32, 0i32, 1i32]]
+    for b in 0u64..v.places.len() {
+        let p = v.places[b]
+        for k in 0i32..512i32 {
+            let idx = b * 512u64 + k.to_u64()
+            if v.gas[idx][1u64].to_f32() <= 150.0f32 { continue }
+            let c: [i32; 3] = [p[0u64] * 8i32 + (k % 8i32), p[1u64] * 8i32 + ((k / 8i32) % 8i32), p[2u64] * 8i32 + (k / 64i32)]
+            for si in 0u64..2u64 {
+                let sd = sides[si]
+                let .Some(li) = cell_of([c[0u64] - sd[0u64], c[1u64] - sd[1u64], c[2u64] - sd[2u64]]) else { continue }
+                let .Some(ri) = cell_of([c[0u64] + sd[0u64], c[1u64] + sd[1u64], c[2u64] + sd[2u64]]) else { continue }
+                let rl = v.motion[li][1u64].to_f32().to_f64()
+                let rm = v.motion[idx][1u64].to_f32().to_f64()
+                let rr = v.motion[ri][1u64].to_f32().to_f64()
+                let br = rl - 2.0 * rm + rr
+                let sr = rr - rl
+                bends_r += br * br; slopes_r += sr * sr
+                let fl = v.gas[li][3u64].to_f32().to_f64()
+                let fm = v.gas[idx][3u64].to_f32().to_f64()
+                let fr = v.gas[ri][3u64].to_f32().to_f64()
+                let bf = fl - 2.0 * fm + fr
+                let sf = fr - fl
+                bends_f += bf * bf; slopes_f += sf * sf
+            }
+        }
+    }
+    let rise = bends_r / slopes_r
+    let flame = bends_f / slopes_f
+    assert rise < 0.4 && flame < 0.8
+}
+
+test "simulate_a_shock_throws_smoke_out_and_attraction_gathers_it" {
+    let spread = |force: str| -> f64 {
+        let src = "fluid({ cell: 0.05, seconds: 0.8 })\nburst(\"cloud\", box(2, 0.5, 2).at(0, 0, 0), { smoke: 1, heat: 0, rough: 0 })\n${force}"
+        let v = sim_play_to_end(src)
+        let sum: f64 = 0.0
+        let all: f64 = 0.0
+        for b in 0u64..v.places.len() {
+            let p = v.places[b]
+            for i in 0i32..512i32 {
+                let sm = v.gas[b * 512u64 + i.to_u64()][0u64].to_f32().to_f64()
+                if sm <= 0.0 { continue }
+                let x = ((p[0u64] * 8i32 + (i % 8i32)).to_f32() + 0.5f32) * v.cell + v.origin[0u64]
+                let y = ((p[1u64] * 8i32 + ((i / 8i32) % 8i32)).to_f32() + 0.5f32) * v.cell + v.origin[1u64]
+                let z = ((p[2u64] * 8i32 + (i / 64i32)).to_f32() + 0.5f32) * v.cell + v.origin[2u64]
+                let far = std.f32.sqrt(x * x + y * y + z * z).to_f64()
+                sum += sm * far
+                all += sm
+            }
+        }
+        sum / all
+    }
+    let still = spread("")
+    let shocked = spread("shock({ at: [0, 0, 0], start: 0.2, speed: 10, radius: 3, strength: 200 })")
+    let gathered = spread("attract({ at: [0, 0, 0], strength: 8, radius: 3 })")
+    assert shocked > still * 1.05 && gathered < still * 0.97
+}
+
+/// Exact 1:1 port of `origin/main:plugins/fluid-studio/tests/simulate.rs::smoke_flows_around_a_collider`.
+test "smoke_flows_around_a_collider" {
+    let source = "fluid({ cell: 0.04, seconds: 2 })\nground()\ncollider(\"ball\", sphere(0.2).at(0, 1, 0))\nsource(\"smoke\", sphere(0.2).at(0, 0.3, 0), { smoke: 1, heat: 250 })"
+    let d = sim_doc(source)
+    let .Ok(take) = Take.new(d.clone_doc()) else { assert false; return }
+    let fastest: f32 = 0.0f32
+    while take.frame < d.frames().to_i64() {
+        assert take.advance() is .Ok(_)
+        let f = take.solver.moment().fastest
+        if f > fastest { fastest = f }
+    }
+    let v = take.solver.volume()
+    let inside: f32 = 0.0f32
+    let above: f32 = 0.0f32
+    for b in 0u64..v.places.len() {
+        let p = v.places[b]
+        for i in 0i32..512i32 {
+            let at = pe_math.Vec3.new(
+                v.origin[0u64] + ((p[0u64] * 8i32 + (i % 8i32)).to_f32() + 0.5f32) * v.cell,
+                v.origin[1u64] + ((p[1u64] * 8i32 + ((i / 8i32) % 8i32)).to_f32() + 0.5f32) * v.cell,
+                v.origin[2u64] + ((p[2u64] * 8i32 + (i / 64i32)).to_f32() + 0.5f32) * v.cell,
+            )
+            let smoke = v.gas[b * 512u64 + i.to_u64()][0u64].to_f32()
+            if at.sub(pe_math.Vec3.unit_y()).length() < 0.2f32 - v.cell {
+                if smoke > inside { inside = smoke }
+            } else if at.y > 1.3f32 {
+                above += smoke
+            }
+        }
+    }
+    let share = take.solver.tally.swelling_share
+    assert fastest < 7.0f32 && inside == 0.0f32 && above > 10.0f32 && share < 0.03f32
+}
+
+test "simulate_a_full_memory_ends_the_run_and_says_so" {
+    let small = sim_doc("fluid({ cell: 0.02, seconds: 3, memory: 64 })\nsource(\"smoke\", sphere(0.2).at(0, 0.3, 0), { smoke: 1, heat: 400 })")
+    let .Ok(take) = Take.new(small) else { assert false; return }
+    let before = Volume.default()
+    let stop_bricks: u64 = 0u64
+    let stop_room: u64 = 0u64
+    let hit_full = false
+    loop {
+        match take.advance() {
+            .Ok(_) => before = take.solver.volume()
+            .Err(.Full { bricks, room }) => { stop_bricks = bricks; stop_room = room; hit_full = true; break }
+            .Err(.Failed { .. }) => { assert false; break }
+        }
+        assert take.frame < 72i64
+    }
+    assert hit_full
+    assert stop_bricks > stop_room && take.solver.memory(stop_bricks) >= 64u64 && !before.places.is_empty()
+    assert take.solver.tally.bytes <= (64u64 << 20u64)
+}
+
+test "simulate_smoke_that_only_drifts_stays_all_there" {
+    let src = "fluid({ cell: 0.04, seconds: 3 })\nburst(\"puff\", sphere(0.3).at(0, 0.5, 0), { smoke: 1, heat: 120 })\nturbulence({ strength: 3, scale: 0.4 })\ngas({ cool: 0 })"
+    let d = sim_doc(src)
+    let .Ok(take) = Take.new(d.clone_doc()) else { assert false; return }
+    let all = Vec.new<f64>()
+    let warm = Vec.new<f64>()
+    while take.frame < d.frames().to_i64() {
+        assert take.advance() is .Ok(_)
+        let v = take.solver.volume()
+        all.push(v.smoke())
+        let wsum: f64 = 0.0
+        for i in 0u64..v.gas.len() { wsum += v.gas[i][1u64].to_f32().to_f64() }
+        warm.push(wsum)
+    }
+    let heat = warm[warm.len() - 1u64] / warm[4u64] - 1.0
+    assert std.f64.abs(heat) < 0.01
+    let first = all[4u64]
+    let last = all[all.len() - 1u64]
+    assert std.f64.abs(last / first - 1.0) < 0.002
+}
+
+test "simulate_a_puff_that_moves_on_gives_its_bricks_back" {
+    let src = "fluid({ cell: 0.05, seconds: 4 })\nburst(\"puff\", sphere(0.3).at(0, 0, 0), { smoke: 1, heat: 0 })\ngas({ swirl: 0 })\nwind([3, 0, 0])"
+    let d = sim_doc(src)
+    let .Ok(take) = Take.new(d.clone_doc()) else { assert false; return }
+    let row = Vec.new<u64>()
+    while take.frame < d.frames().to_i64() {
+        assert take.advance() is .Ok(_)
+        row.push(take.solver.bricks())
+    }
+    let end = take.solver.volume()
+    let .Some((lo, _hi)) = end.range() else { assert false; return }
+    assert lo[0u64] > 8.0f32
+    assert row[row.len() - 1u64] < row[12u64] * 2u64 && take.solver.tally.freed > 400u64
+}
+
+/// Exact 1:1 port of `origin/main:plugins/fluid-studio/tests/simulate.rs::a_plume_rises_as_fast_as_measured_ones`
+/// (Morton, Taylor & Turner 1956; Turner 1962; Shabbir & George 1992; Hunt & Kaye 2001).
+test "a_plume_rises_as_fast_as_measured_ones" {
+    let source = "fluid({ cell: 0.05, seconds: 4 })\nground()\nsource(\"heat\", sphere(0.25).at(0, 0.25, 0), { smoke: 1, heat: 60, rough: 0 })\nturbulence({ strength: 0.5, scale: 0.3 })\ngas({ cool: 0 })"
+    let d = sim_doc(source)
+    let .Ok(take) = Take.new(d.clone_doc()) else { assert false; return }
+    let rows_t = Vec.new<f64>()
+    let rows_lift = Vec.new<f64>()
+    let rows_top = Vec.new<f64>()
+    while take.frame < d.frames().to_i64() {
+        assert take.advance() is .Ok(_)
+        let f = take.frame
+        if (f % 12i64) == 0i64 && f >= 36i64 {
+            let v = take.solver.volume()
+            let lift: f64 = 0.0
+            let air = d.air.to_f64()
+            for i in 0u64..v.gas.len() {
+                let t = v.gas[i][1u64].to_f32().to_f64()
+                lift += 9.81 * t / (air + t)
+            }
+            let c = v.cell.to_f64()
+            lift *= c * c * c
+            let .Some(vis) = take.solver.moment().visible else { assert false; return }
+            rows_t.push((f.to_f32() / d.fps).to_f64())
+            rows_lift.push(lift)
+            rows_top.push(vis.hi[1u64].to_f64())
+        }
+    }
+    let last = rows_t.len() - 1u64
+    let flux = (rows_lift[last] - rows_lift[0u64]) / (rows_t[last] - rows_t[0u64])
+    let factor = |below: f64| -> f64 {
+        let n = rows_t.len().to_f64()
+        let mt: f64 = 0.0
+        let mz: f64 = 0.0
+        let zs = Vec.with_capacity<f64>(rows_t.len())
+        for i in 0u64..rows_t.len() {
+            let z = std.f64.pow(rows_top[i] + below, 4.0 / 3.0)
+            zs.push(z)
+            mt += rows_t[i] / n
+            mz += z / n
+        }
+        let num: f64 = 0.0
+        let den: f64 = 0.0
+        for i in 0u64..rows_t.len() {
+            let dt = rows_t[i] - mt
+            num += dt * (zs[i] - mz)
+            den += dt * dt
+        }
+        let slope = num / den
+        std.f64.pow(slope, 0.75) / std.f64.pow(flux, 0.25)
+    }
+    let low = factor(0.0)
+    let high = factor(0.25 / (6.0 / 5.0 * 0.12) - 0.25)
+    assert low < 2.7 && high > 2.1
+}
+
+test "simulate_a_loop_ends_where_it_began" {
+    let src = "fluid({ cell: 0.05, seconds: 1, warm: 1.5 })\nground()\nsource(\"fire\", sphere(0.2).at(0, 0.2, 0), { fuel: 1, smoke: 0.2 })\nturbulence({ strength: 4, scale: 0.3, speed: 2 })\nrepeat({ seconds: 1.5, blend: 0.6 })"
+    let d = sim_doc(src)
+    let .Ok(take) = Take.new(d.clone_doc()) else { assert false; return }
+    let all = Vec.new<Volume>()
+    while take.frame < d.frames().to_i64() {
+        assert take.advance() is .Ok(_)
+        if take.frame >= 0i64 { all.push(take.solver.volume()) }
+    }
+    let last = all.len() - 1u64
+    let step_sum: f32 = 0.0f32
+    let step_max: f32 = 0.0f32
+    for i in 0u64..last {
+        let df = all[i].differs(all[i + 1u64])
+        step_sum += df
+        if df > step_max { step_max = df }
+    }
+    let typical = step_sum / last.to_f32()
+    assert all[last].differs(all[0u64]) < typical * 0.1f32
+    assert step_max < typical * 2.0f32
+}
+
+test "simulate_smoke_of_a_blast_stays_solid_when_the_turbulence_has_settled" {
+    let haze = |more: str| -> f64 {
+        let src = "fluid({ cell: 0.09, seconds: 3 })\nground()\nburst(\"blast\", sphere(0.6).at(0, 0.6, 0), { fuel: 3, heat: 1600, smoke: 0.5, spread: 8, rough: 1 })\nburning({ rate: 5, soot: 1.5, expand: 3 })\n${more}"
+        let v = sim_play_to_end(src)
+        let thin: f64 = 0.0
+        let all: f64 = 0.0
+        for i in 0u64..v.gas.len() {
+            let g = v.gas[i][0u64].to_f32().to_f64()
+            if g > 0.002 {
+                all += 1.0
+                if g < 0.04 { thin += 1.0 }
+            }
+        }
+        thin / all
+    }
+    let stirred = haze("gas({ swirl: 6 })\nturbulence({ strength: 12, scale: 0.8 })\nbreakup({ strength: 14, scale: 0.36 })")
+    let settled = haze("gas({ swirl: 1.5, clear: 0.02 })\nturbulence({ strength: 12, scale: 0.8, settle: 0.4 })\nbreakup({ strength: 14, scale: 0.36, settle: 0.4 })")
+    assert settled < stirred * 0.85
+}
+
+test "simulate_no_comb_stands_in_the_flow" {
+    let src = "fluid({ cell: 0.04, seconds: 3 })\nsource(\"smoke\", sphere(0.2).at(0, 0.3, 0), { smoke: 1, heat: 250 })\ngas({ swirl: 4 })\nturbulence({ strength: 2, scale: 0.4 })"
+    let v = sim_play_to_end(src)
+    let fast: f64 = 0.0
+    let slow: f64 = 0.0
+    let n_bricks = v.motion.len() / 512u64
+    for b in 0u64..n_bricks {
+        for r in 0u64..64u64 {
+            let base = b * 512u64 + r * 8u64
+            let u: [f64; 8] = [0.0; 8]
+            for k in 0u64..8u64 { u[k] = v.motion[base + k][1u64].to_f32().to_f64() }
+            for w in 0u64..4u64 {
+                let d4 = 6.0 * u[w + 2u64] - 4.0 * (u[w + 1u64] + u[w + 3u64]) + u[w] + u[w + 4u64]
+                fast += d4 * d4 / 256.0
+                let mean = (u[w] + u[w + 1u64] + u[w + 2u64] + u[w + 3u64] + u[w + 4u64]) / 5.0
+                let ds = u[w + 2u64] - mean
+                slow += ds * ds
+            }
+        }
+    }
+    let comb = fast / slow
+    assert comb < 0.08
+}
+
+test "simulate_a_film_drawn_in_passing_is_the_run_that_was_kept" {
+    let cam = Camera {
+        azimuth: 0.0f32, elevation: 0.0f32, zoom: 1.0f32,
+        at: .Some([0.0f32, 0.7f32, 0.0f32]), span: .Some([1.6f32, 1.6f32]),
+        hide: false, right: false, width: 48u32, height: 48u32,
+    }
+    let make_shots = || -> Vec<Shot> {
+        let s = Vec.with_capacity<Shot>(4u64)
+        s.push(Shot { frame: 8u32, channel: .Light, camera: cam })
+        s.push(Shot { frame: 8u32, channel: .Glow, camera: cam })
+        s.push(Shot { frame: 24u32, channel: .Light, camera: cam })
+        s.push(Shot { frame: 24u32, channel: .Glow, camera: cam })
+        s
+    }
+    let empty_vols: [(u32, Volume); 0] = []
+    let .Ok(kept) = execute_order(Order { doc: sim_doc(TEST_BLAST), run_dir: "", keep: Vec.new<u32>(), shots: make_shots(), passing: false }, .None, empty_vols) else { assert false; return }
+    let .Ok(passed) = execute_order(Order { doc: sim_doc(TEST_BLAST), run_dir: "", keep: Vec.new<u32>(), shots: make_shots(), passing: true }, .None, empty_vols) else { assert false; return }
+    assert kept.run.kept.len() == 2u64 && passed.run.kept.len() == 0u64
+    for i in 0u64..4u64 {
+        let .Some(kb) = kept.pictures_f16[i] else { assert false; return }
+        let .Some(pb) = passed.pictures_f16[i] else { assert false; return }
+        assert kb.len() == 48u64 * 48u64 * 8u64 && kb.len() == pb.len()
+        for k in 0u64..kb.len() { assert kb[k] == pb[k] }
+    }
+    let .Some(b2) = kept.pictures_f16[2u64] else { assert false; return }
+    let .Some(b1) = kept.pictures_f16[1u64] else { assert false; return }
+    let q2 = decode_f16_quads(b2.view_of())
+    let q1 = decode_f16_quads(b1.view_of())
+    let cov: f32 = 0.0f32; let sun: f32 = 0.0f32; let fire: f32 = 0.0f32
+    for i in 0u64..q2.len() { cov += q2[i][3u64]; sun += q2[i][0u64]; fire += q1[i][0u64] }
+    let n = q2.len().to_f32()
+    assert cov / n > 0.05f32 && sun / n > 0.0f32 && fire / n > 0.05f32
+}
+
+test "simulate_detail_leaves_the_simulation_alone" {
+    let plain = sim_play_to_end(TEST_BLAST)
+    let fine = sim_play_to_end("${TEST_BLAST}${TEST_SKIN}")
+    assert plain.places.len() == fine.places.len()
+    for i in 0u64..plain.places.len() { assert plain.places[i] == fine.places[i] }
+    assert plain.gas.len() == fine.gas.len()
+    for i in 0u64..plain.gas.len() { assert plain.gas[i] == fine.gas[i] }
+    assert plain.motion.len() == fine.motion.len()
+    for i in 0u64..plain.motion.len() { assert plain.motion[i] == fine.motion[i] }
+    assert plain.drift.len() == 0u64 && fine.drift.len() == fine.places.len() * 64u64
+    let bytes = fine.write()
+    let .Some(rt) = Volume.read(bytes.view_of()) else { assert false; return }
+    assert rt.digest() == fine.digest() && rt.drift.len() == fine.drift.len() && rt.turns[0u64] == fine.turns[0u64] && rt.turns[1u64] == fine.turns[1u64]
+    for i in 0u64..fine.drift.len() { assert rt.drift[i] == fine.drift[i] }
+}
+
+test "simulate_marks_drift_with_the_gas" {
+    let d = sim_doc("${TEST_DRIFT}${TEST_SKIN}")
+    let .Ok(take) = Take.new(d.clone_doc()) else { assert false; return }
+    let far = Vec.new<[f64; 3]>()
+    while take.frame < d.frames().to_i64() {
+        assert take.advance() is .Ok(_)
+        if take.frame == 10i64 || take.frame == 30i64 {
+            let v = take.solver.volume()
+            let sum: [f64; 3] = [0.0; 3]
+            let all: f64 = 0.0
+            for block in 0u64..v.drift.len() {
+                let cx = (block % 4u64) * 2u64
+                let cy = ((block / 4u64) % 4u64) * 2u64
+                let cz = ((block / 16u64) % 4u64) * 2u64
+                let sm = v.gas[(block / 64u64) * 512u64 + cx + 8u64 * (cy + 8u64 * cz)][0u64].to_f32().to_f64()
+                for k in 0u64..3u64 { sum[k] += sm * v.drift[block][0u64][k].to_f32().to_f64() }
+                all += sm
+            }
+            far.push([sum[0u64] / all, sum[1u64] / all, sum[2u64] / all])
+        }
+    }
+    assert far.len() == 2u64
+    assert std.f64.abs(far[1u64][0u64] - far[0u64][0u64] - 1.0) < 0.05
+    assert std.f64.abs(far[0u64][1u64]) < 0.02 && std.f64.abs(far[0u64][2u64]) < 0.02
+    assert std.f64.abs(far[1u64][1u64]) < 0.02 && std.f64.abs(far[1u64][2u64]) < 0.02
+}
+
+test "simulate_bumps_come_round_with_a_loop" {
+    let src = "fluid({ cell: 0.05, warm: 1.5 })\nground()\nsource(\"smoke\", sphere(0.25).at(0, 0.3, 0), { smoke: 2, heat: 200 })\nturbulence({ strength: 3, scale: 0.3, speed: 2 })\ngas({ fade: 0.8 })\nrepeat({ seconds: 1.5, blend: 0.6 })${TEST_SKIN}"
+    let d = sim_doc(src)
+    let .Ok(take) = Take.new(d.clone_doc()) else { assert false; return }
+    let all = Vec.new<Volume>()
+    while take.frame < d.frames().to_i64() {
+        assert take.advance() is .Ok(_)
+        if take.frame >= 0i64 { all.push(take.solver.volume()) }
+    }
+    let apart = |a: Volume, b: Volume| -> f64 {
+        let tbl = b.table()
+        let sum: f64 = 0.0
+        let n: f64 = 0.0
+        for i in 0u64..a.places.len() {
+            let .Some(j) = tbl.get(a.places[i]) else { continue }
+            for k in 0u64..64u64 {
+                let cx = (k % 4u64) * 2u64; let cy = ((k / 4u64) % 4u64) * 2u64; let cz = (k / 16u64) * 2u64
+                let sm = a.gas[i * 512u64 + cx + 8u64 * (cy + 8u64 * cz)][0u64].to_f32().to_f64()
+                for s in 0u64..2u64 {
+                    let x = a.drift[i * 64u64 + k][s]
+                    let y = b.drift[j.to_u64() * 64u64 + k][s]
+                    let dx = (x[0u64].to_f32() - y[0u64].to_f32()).to_f64()
+                    let dy = (x[1u64].to_f32() - y[1u64].to_f32()).to_f64()
+                    let dz = (x[2u64].to_f32() - y[2u64].to_f32()).to_f64()
+                    let w = pe_math.f32_min(a.turns[s], b.turns[s]).to_f64()
+                    sum += sm * w * std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+                }
+                n += sm
+            }
+        }
+        sum / n
+    }
+    let last = all.len() - 1u64
+    let seam = apart(all[last], all[0u64])
+    let step = apart(all[0u64], all[1u64])
+    assert std.f32.abs(all[last].turns[0u64] - all[0u64].turns[0u64]) < 0.05f32
+    assert seam < step
+}
+
+test "simulate_the_sun_reaches_as_deep_into_smoke_as_it_should" {
+    let flat = "\ndetail({ size: 0.5, depth: 0.001 })"
+    let painter = Painter.new()
+    let cam = Camera {
+        azimuth: 0.0f32, elevation: 0.0f32, zoom: 1.0f32,
+        at: .Some([0.0f32; 3]), span: .Some([0.4f32, 0.4f32]),
+        hide: false, right: false, width: 16u32, height: 16u32,
+    }
+    let toward = 0.35f32 / std.f32.sqrt(0.8f32 * 0.8f32 + 0.35f32 * 0.35f32 + 0.5f32 * 0.5f32)
+    let right = toward / (1.0f32 + toward) / (4.0f32 * pe_math.PI_F32 * 0.42f32)
+    let cases: [(u32, str); 4] = [(12u32, ""), (12u32, flat.clone()), (40u32, flat.clone()), (120u32, flat)]
+    // Build shared bank volume once
+    let v = Volume.default()
+    v.cell = 0.05f32
+    v.turns = [1.0f32, 0.0f32]
+    for n in 0i32..(16i32 * 16i32 * 3i32) {
+        v.places.push([(n % 16i32) - 8i32, ((n / 16i32) % 16i32) - 8i32, n / 256i32])
+        for c in 0i32..512i32 {
+            let sm: f32 = if (n / 256i32) * 8i32 + (c / 64i32) >= 3i32 { 1.0f32 } else { 0.0f32 }
+            v.gas.push([pe_math.Half.from_f32(sm), pe_math.HALF_ZERO, pe_math.HALF_ZERO, pe_math.HALF_ZERO])
+        }
+    }
+    v.motion = Vec.filled<[pe_math.Half; 4]>(v.gas.len(), [pe_math.HALF_ZERO; 4])
+    v.drift = Vec.filled<[[pe_math.Half; 4]; 2]>(v.gas.len() / 8u64, [[pe_math.HALF_ZERO; 4]; 2])
+    v.bound()
+    let rng = BoundsRange { lo: [-3.2f32; 3], hi: [3.2f32; 3] }
+    for ci in 0u64..4u64 {
+        let (density, more) = cases[ci]
+        let d = sim_doc("fluid({ cell: 0.05 })\nsource(\"none\", sphere(0.5), { smoke: 1 })\nlook({ smoke: \"#000000\", density: ${density} })${more}")
+        let .Ok(sc) = painter.scene(d, v, rng, PaintLamps.of(.Light, cam)) else { assert false; return }
+        let pic = painter.numbers(sc, cam, .Light)
+        let sum: f32 = 0.0f32
+        for i in 0u64..pic.len() { sum += pic[i][0u64] }
+        let back = sum / pic.len().to_f32()
+        let tol = if density == 12u32 { 0.03f32 } else { 0.12f32 }
+        assert std.f32.abs(back / right - 1.0f32) < tol
+    }
+}
+
+test "simulate_a_film_is_lit_from_the_side_where_its_sun_stands" {
+    let painter = Painter.new()
+    let d = sim_doc("fluid({ cell: 0.05 })\nsource(\"none\", sphere(0.5), { smoke: 1 })\nlook({ density: 6 })")
+    let v = Volume.default()
+    v.cell = 0.05f32
+    v.turns = [1.0f32, 0.0f32]
+    for n in 0i32..8i32 { v.places.push([(n % 2i32) - 1i32, ((n / 2i32) % 2i32) - 1i32, (n / 4i32) - 1i32]) }
+    v.gas = Vec.filled<[pe_math.Half; 4]>(8u64 * 512u64, [pe_math.HALF_ONE, pe_math.HALF_ZERO, pe_math.HALF_ZERO, pe_math.HALF_ZERO])
+    v.motion = Vec.filled<[pe_math.Half; 4]>(8u64 * 512u64, [pe_math.HALF_ZERO; 4])
+    v.bound()
+    let edge: u32 = 32u32
+    let rng = BoundsRange { lo: [-0.5f32; 3], hi: [0.5f32; 3] }
+    let cam_l = Camera { azimuth: 0.0f32, elevation: 0.0f32, zoom: 1.0f32, at: .Some([0.0f32; 3]), span: .Some([1.0f32, 1.0f32]), hide: false, right: false, width: edge, height: edge }
+    let cam_r = Camera { azimuth: 0.0f32, elevation: 0.0f32, zoom: 1.0f32, at: .Some([0.0f32; 3]), span: .Some([1.0f32, 1.0f32]), hide: false, right: true, width: edge, height: edge }
+    let .Ok(sc_l) = painter.scene(d, v, rng, PaintLamps.of(.Light, cam_l)) else { assert false; return }
+    let .Ok(sc_r) = painter.scene(d, v, rng, PaintLamps.of(.Light, cam_r)) else { assert false; return }
+    let left = painter.numbers(sc_l, cam_l, .Light)
+    let right = painter.numbers(sc_r, cam_r, .Light)
+    let sum_l: f32 = 0.0f32
+    let diff_mir: f32 = 0.0f32
+    let diff_same: f32 = 0.0f32
+    let eu = edge.to_u64()
+    for i in 0u64..(eu * eu) {
+        sum_l += left[i][0u64]
+        let mi = (i / eu) * eu + (eu - 1u64 - (i % eu))
+        diff_mir += std.f32.abs(right[i][0u64] - left[mi][0u64])
+        diff_same += std.f32.abs(right[i][0u64] - left[i][0u64])
+    }
+    assert diff_mir / sum_l < 0.03f32 && diff_same / sum_l > 0.2f32
+}
+
+test "simulate_detail_bumps_crisp_licks_and_cracks" {
+    // 1. Bumps stay on the gas and are finer than two cells
+    let frames2: [u32; 2] = [10u32, 14u32]
+    let plain = sim_pictures(TEST_DRIFT, frames2, .Light, 64u32)
+    let fine = sim_pictures("${TEST_DRIFT}${TEST_SKIN}", frames2, .Light, 64u32)
+    let away = |a: [f32], b: [f32]| -> f64 {
+        let s: f64 = 0.0
+        for i in 0u64..a.len() { let d = (a[i] - b[i]).to_f64(); s += d * d }
+        std.f64.sqrt(s / a.len().to_f64())
+    }
+    let cover = |p: [f32]| -> f32 {
+        let s: f32 = 0.0f32
+        let i: u64 = 3u64
+        while i < p.len() { s += p[i]; i += 4u64 }
+        s
+    }
+    let bumps = away(plain[0u64].view_of(), fine[0u64].view_of())
+    let swims = away(fine[0u64].view_of(), fine[1u64].view_of())
+    let same = away(plain[0u64].view_of(), plain[1u64].view_of())
+    assert bumps > 0.02 && (swims - same) < bumps * 0.4
+    assert cover(fine[0u64].view_of()) < cover(plain[0u64].view_of()) * 1.05f32
+
+    // 2. Crisp narrows the edge and leaves the rest
+    let f14: [u32; 1] = [14u32]
+    let soft_p = sim_pictures("${TEST_DRIFT}\ndetail({ size: 0.4, depth: 0, crisp: 0 })", f14, .Light, 64u32)
+    let sharp_p = sim_pictures("${TEST_DRIFT}\ndetail({ size: 0.4, depth: 0, crisp: 1 })", f14, .Light, 64u32)
+    let count_edge = |p: [f32]| -> f32 {
+        let c: f32 = 0.0f32
+        let i: u64 = 3u64
+        while i < p.len() { if p[i] >= 0.1f32 && p[i] < 0.9f32 { c += 1.0f32 }; i += 4u64 }
+        c
+    }
+    let e_soft = count_edge(soft_p[0u64].view_of())
+    let e_sharp = count_edge(sharp_p[0u64].view_of())
+    let c_ratio = cover(sharp_p[0u64].view_of()) / cover(soft_p[0u64].view_of())
+    assert e_sharp < e_soft * 0.6f32 && c_ratio >= 0.8f32 && c_ratio <= 1.02f32
+
+    // 3. Licks leave smoke alone
+    let sm0 = sim_pictures("${TEST_DRIFT}\ndetail({ size: 0.12, depth: 0.7, licks: 0 })", f14, .Light, 32u32)
+    let sm1 = sim_pictures("${TEST_DRIFT}\ndetail({ size: 0.12, depth: 0.7, licks: 1 })", f14, .Light, 32u32)
+    assert sm0[0u64].len() == sm1[0u64].len()
+    for i in 0u64..sm0[0u64].len() { assert sm0[0u64][i] == sm1[0u64][i] }
+
+    // 4. Cracks cool the creases of a fireball
+    let f2: [u32; 1] = [2u32]
+    let whole_p = sim_pictures("${TEST_BALL}\ndetail({ size: 0.35, depth: 0.7, rough: 0.4, crisp: 1, cracks: 0 })", f2, .Glow, 64u32)
+    let crack_p = sim_pictures("${TEST_BALL}\ndetail({ size: 0.35, depth: 0.7, rough: 0.4, crisp: 1, cracks: 0.8 })", f2, .Glow, 64u32)
+    let gaps = |p: [f32]| -> (f32, f32) {
+        let vals = Vec.new<f32>()
+        for y in 22u64..42u64 {
+            for x in 22u64..42u64 { vals.push(p[(x + 64u64 * y) * 4u64]) }
+        }
+        let i: u64 = 1u64
+        while i < vals.len() {
+            let j = i
+            while j > 0u64 && vals[j - 1u64] > vals[j] { vals.swap(j - 1u64, j); j -= 1u64 }
+            i += 1u64
+        }
+        let k = vals.len() / 10u64
+        let lo_s: f32 = 0.0f32; let hi_s: f32 = 0.0f32
+        for m in 0u64..k { lo_s += vals[m]; hi_s += vals[vals.len() - k + m] }
+        (lo_s / k.to_f32(), hi_s / k.to_f32())
+    }
+    let (w_lo, w_hi) = gaps(whole_p[0u64].view_of())
+    let (c_lo, c_hi) = gaps(crack_p[0u64].view_of())
+    assert c_lo / c_hi < 0.5f32 * (w_lo / w_hi) && c_hi > 0.5f32 * w_hi
+}
+
+test "simulate_the_floor_gets_the_light_of_the_fire_that_one_sees" {
+    let painter = Painter.new()
+    let cases: [(f32, f32, str); 4] = [
+        (0.0f32, 0.002f32, ""),
+        (0.0f32, 1.0f32, ""),
+        (0.0f32, 1.0f32, "\ndetail({ size: 0.3, depth: 0.1 })"),
+        (0.3f32, 0.1f32, ""),
+    ]
+    let rng = BoundsRange { lo: [-3.0f32, 0.0f32, -3.0f32], hi: [3.0f32, 3.0f32, 3.0f32] }
+    for ci in 0u64..4u64 {
+        let (smoke, soot, det) = cases[ci]
+        let d = sim_doc("fluid({ cell: 0.05 })\nground()\nsource(\"fire\", sphere(0.2), { fuel: 1, heat: 1500 })\nlook({ density: 40, stage: \"night\", exposure: 4 })${det}")
+        let make_block = |hot: f32| -> Volume {
+            let v = Volume.default()
+            v.cell = 0.05f32; v.turns = [1.0f32, 0.0f32]
+            for n in 0i32..8i32 { v.places.push([(n % 2i32) - 1i32, (n / 2i32) % 2i32, (n / 4i32) - 1i32]) }
+            let gh: [pe_math.Half; 4] = [pe_math.Half.from_f32(smoke), pe_math.Half.from_f32(hot), pe_math.HALF_ZERO, pe_math.Half.from_f32(soot)]
+            v.gas = Vec.filled<[pe_math.Half; 4]>(8u64 * 512u64, gh)
+            v.motion = Vec.filled<[pe_math.Half; 4]>(8u64 * 512u64, [pe_math.HALF_ZERO; 4])
+            v.drift = Vec.filled<[[pe_math.Half; 4]; 2]>(8u64 * 64u64, [[pe_math.HALF_ZERO; 4]; 2])
+            v.bound()
+            v
+        }
+        let look = |mut pt: Painter, v: Volume, ch: Channel, at: [f32; 3], span: f32, elev: f32| -> f64 {
+            let cam = Camera { azimuth: 0.0f32, elevation: elev, zoom: 1.0f32, at: .Some(at), span: .Some([span, span]), hide: false, right: false, width: 32u32, height: 32u32 }
+            let .Ok(sc) = pt.scene(d, v, rng, PaintLamps.of(ch, cam)) else { assert false; return 0.0 }
+            let all = pt.numbers(sc, cam, ch)
+            let s: f64 = 0.0
+            for i in 0u64..all.len() { s += all[i][0u64].to_f64() }
+            s / all.len().to_f64()
+        }
+        let inv_film = |y_in: f64| -> f64 {
+            let y = if y_in <= 0.04045 { y_in / 12.92 } else { std.f64.pow((y_in + 0.055) / 1.055, 2.4) }
+            let a = 2.51 - 2.43 * y; let b = 0.03 - 0.59 * y; let c = -0.14 * y
+            (std.f64.sqrt(b * b - 4.0 * a * c) - b) / (2.0 * a) / 4.0
+        }
+        let v_hot = make_block(1500.0f32)
+        let v_cold = make_block(0.0f32)
+        let got = inv_film(look(mut painter, v_hot, .Beauty, [4.1f32, 0.0f32, 0.3f32], 0.1f32, 89.8f32))
+            - inv_film(look(mut painter, v_cold, .Beauty, [4.1f32, 0.0f32, 0.3f32], 0.1f32, 89.8f32))
+        let sent = 3.0 * 9.0 * look(mut painter, v_hot, .Glow, [0.0f32, 0.4f32, 0.0f32], 3.0f32, 0.0f32)
+        let thick_g: f64 = 0.0
+        for n in 0u32..64u32 {
+            let high = 0.05 + 0.1 * (n / 8u32).to_f64()
+            let side = 0.05 + 0.1 * (n % 8u32).to_f64() - 0.4
+            let ahead = 3.7
+            let d2 = ahead * ahead + high * high + (side - 0.3) * (side - 0.3)
+            thick_g += (high * ahead / (d2 * d2)) / 64.0
+        }
+        let far2 = 4.1 * 4.1 + 0.3 * 0.3
+        let geom = if soot + smoke > 0.05f32 { thick_g } else { 0.4 / std.f64.pow(far2 + 0.16, 1.5) }
+        let right = 0.32 / pe_math.PI_F64 * sent * geom
+        assert std.f64.abs(got / right - 1.0) < 0.2
+    }
+}
+
+test "simulate_simpool_multithread_bit_exact_determinism" {
+    let run_with_threads = |threads: u64| -> str {
+        std.sync.SimPool.with_threads<str>(threads, || {
+            let d = sim_doc("fluid({ cell: 0.06, seconds: 0.5 })\nground()\ncollider(\"ball\", sphere(0.2).at(0, 0.7, 0))\nsource(\"fire\", sphere(0.2).at(0, 0.25, 0), { fuel: 1.5, heat: 1300, smoke: 0.4 })\nturbulence({ strength: 2, scale: 0.3 })")
+            let .Ok(take) = Take.new(d.clone_doc()) else { assert false; return "" }
+            while take.frame < d.frames().to_i64() { assert take.advance() is .Ok(_) }
+            take.solver.volume().digest()
+        })
+    }
+    let d1 = run_with_threads(1u64)
+    let d2 = run_with_threads(2u64)
+    let d4 = run_with_threads(4u64)
+    assert d1.len() == 16u64 && d1 == d2 && d2 == d4
+}

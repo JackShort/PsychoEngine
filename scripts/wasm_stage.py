@@ -1,0 +1,133 @@
+"""Stage only the freestanding player dependencies and publish the linked player."""
+from contextlib import ExitStack
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PACKAGES = ("pe-math pe-codec pe-gpu-abi pe-play pe-plugin pe-walk test-plugin unwrap "
+            "art world sound interface render pe-stage").split()
+PLUGINS = ("ocean atmosphere vfx cloth fluids vegetation audio character-animation "
+           "vehicles destruction crowds navigation npc ui network").split()
+
+
+def prepare(root, stage):
+    (stage / "workspace.blood").write_text(
+        'Workspace { members: ["pkg/*", "packages/*", "plugins/*", "targets/*"] }\n'
+    )
+    for path in ["pkg", *("packages/" + x for x in PACKAGES),
+                 *("plugins/" + x for x in PLUGINS), "targets/player-web"]:
+        shutil.copytree(root / path, stage / path, symlinks=True)
+
+
+def run(command, cwd):
+    child = subprocess.Popen(command, cwd=cwd, stdin=subprocess.DEVNULL, start_new_session=True)
+    try:
+        code = child.wait()
+    except BaseException:
+        if child.poll() is None:
+            os.killpg(child.pid, signal.SIGTERM)
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+        raise
+    if code:
+        raise SystemExit(code if code > 0 else 128 - code)
+
+
+def configure_threads(root, stage, database):
+    # Every support object and LTO shard must agree on atomics. Keep the
+    # objects out of the ordinary freestanding build cache, including when
+    # only the platform support or its compiler ABI guard has changed.
+    import hashlib
+    version = hashlib.sha256()
+    for suffix, name in ((".py", "clang"), (".py", "ld.py"), (".ll", "threads.ll")):
+        source = root / "scripts" / ("wasm_threads" + suffix)
+        version.update(source.read_bytes())
+        dest = stage / name
+        shutil.copyfile(source, dest)
+        if suffix == ".py":
+            dest.chmod(0o755)
+    llvm = Path("/opt/homebrew/opt/llvm@22/bin/clang")
+    cc = os.environ.get("BLOOD_CC") or (str(llvm) if llvm.is_file() else shutil.which("clang"))
+    ld = os.environ.get("BLOOD_WASM_LD") or shutil.which("wasm-ld")
+    if not cc or not ld:
+        raise SystemExit("WebAssembly threads require clang and wasm-ld")
+    os.environ.update(
+        BLOOD_CC=str(stage / "clang"), BLOOD_WASM_LD=str(stage / "ld.py"),
+        PE_THREAD_CC=cc, PE_THREAD_LD=ld,
+        BLOOD_CACHE_DIR=str(database / ("atomic-" + version.hexdigest()[:16])),
+    )
+
+
+def build(root, database, output, threaded, compiler):
+    import fcntl
+    database = database.resolve()
+    output = output.resolve()
+    database.mkdir(parents=True, exist_ok=True)
+    output.mkdir(parents=True, exist_ok=True)
+    # Venom reuses the recorded checkout while that directory still exists.
+    # Release the database lock only after the old checkout is gone. Separate
+    # caches publishing into the same destination need an output lock as well.
+    locks = {database / ".player-web.lock", output.parent / f".{output.name}.publish.lock"}
+    with ExitStack() as resources:
+        for path in sorted(locks):
+            lock = resources.enter_context(path.open("a+b"))
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        stage = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="pe-player-web-stage.")))
+        pending = Path(resources.enter_context(tempfile.TemporaryDirectory(dir=output.parent, prefix=".player-web.")))
+        prepare(root, stage)
+        wasm = pending / "player_bg.wasm"
+        adapter = pending / "player.js"
+        shutil.copyfile(root / "web/player.mjs", adapter)
+        if threaded:
+            configure_threads(root, stage, database)
+        run([*compiler, "--db", str(database), "-o", str(wasm)], stage)
+        profile = [sys.executable, "-B", root / "scripts/wasm_profile.py", wasm]
+        if threaded:
+            from wasm_profile import thread_pages
+            pages = thread_pages(wasm.read_bytes())
+            profile.append("--threaded")
+            with adapter.open("ab") as f:
+                f.write(b"\n// pe-web-threads: 1 (packaged separately via PE_WEB_THREADS=1)\n"
+                        b"export const PE_WEB_THREADS = true\n")
+                f.write(f"const PE_SHARED_MIN = {pages}\n".encode())
+                f.write((root / "web/thread-player.mjs").read_bytes())
+        run(profile, root)
+        run([sys.executable, "-B", root / "scripts/release_env.py", "game", wasm], root)
+        os.replace(wasm, output / wasm.name)
+        os.replace(adapter, output / adapter.name)
+        # The analyzer holds exactly the inode we installed. Later builds can
+        # publish immediately, even while Brotli is still reading this build.
+        return (output / wasm.name).open("rb")
+
+
+def interrupt(number, _frame):
+    raise SystemExit(128 + number)
+
+
+if __name__ == "__main__":
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, interrupt)
+    if sys.argv[1] == "--custom-threads":
+        # Custom players have a generated dependency set. Reuse the exact
+        # atomics-enabled toolchain without replacing their workspace.
+        db = Path(sys.argv[2]).resolve()
+        with tempfile.TemporaryDirectory(prefix="pe-custom-web-threads.") as stage:
+            # The CLI can keep its database below the generated workspace,
+            # while Venom requires its separate object cache outside it.
+            cache = Path(stage) if db.is_relative_to(Path.cwd()) else db
+            configure_threads(ROOT, Path(stage), cache)
+            run(sys.argv[3:], Path.cwd())
+        raise SystemExit(0)
+    out = Path(sys.argv[2])
+    with build(ROOT, Path(sys.argv[1]), out, sys.argv[3] == "1", sys.argv[5:]) as player:
+        os.set_inheritable(player.fileno(), True)
+        os.execlp("node", "node", "-", str(out / "player_bg.wasm"), sys.argv[4], str(player.fileno()))

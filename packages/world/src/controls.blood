@@ -6,6 +6,10 @@ namespace world
 priv const MAX_AXES: u64 = 48u64
 /// More controls than this whose place in the tick is told in one input are a mistake.
 priv const MAX_TIMED: u64 = 32u64
+/// More UI events than this in one input are a mistake (matches `origin/main` `MAX_UI_EVENTS`).
+priv const MAX_UI_EVENTS: u64 = 2048u64
+/// Maximum serialized byte size of a tick's `uiEvents` list (matches `origin/main` `MAX_UI_EVENTS_BYTES`).
+priv const MAX_UI_EVENTS_BYTES: u64 = 1024u64 * 1024u64
 /// The seats of a game are 0 to 253.
 priv const VOTING_SEATS: u64 = 254u64
 
@@ -27,6 +31,20 @@ pub struct ControlsState {
     /// The seats that may vote from this tick on, if the host of a room said so in it. Only a sequence
     /// that players can skip asks for them.
     pub voters: Option<Vec<u32>> = .None
+    /// UI click/interaction events delivered in this tick (when read via `read_input_full`).
+    pub ui_events: Vec<str> = Vec.new<str>()
+    /// Runtime parameter values sent in this tick's input (`input.params`).
+    pub input_params: pe_codec.SortedMap<str> = pe_codec.SortedMap.new<str>()
+    /// One-shot triggers fired in this tick's input (`input.triggers`).
+    pub input_triggers: Vec<str> = Vec.new<str>()
+    /// XR headset & hand pose JSON (`input.xr`) if provided in this tick.
+    pub xr_json: Option<str> = .None
+    xr: Option<XrState> = .None
+    previous_xr: Option<XrState> = .None
+    /// Per-seat control values (keyed by seat decimal string) for multi-seat local/net play.
+    pub seat_axes: pe_codec.SortedMap<pe_codec.SortedMap<i64>> = pe_codec.SortedMap.new<pe_codec.SortedMap<i64>>()
+    /// Held state at the start of this tick for seat-specific edge detection.
+    previous_seats: pe_codec.SortedMap<pe_codec.SortedMap<i64>> = pe_codec.SortedMap.new<pe_codec.SortedMap<i64>>()
 }
 
 pub fn ControlsState.default() -> ControlsState {
@@ -42,6 +60,12 @@ pub fn ControlsState.default() -> ControlsState {
 }
 
 pub fn ControlsState.clone_controls(c: ControlsState) -> ControlsState {
+    let seats = pe_codec.SortedMap.new<pe_codec.SortedMap<i64>>()
+    for i in 0u64..c.seat_axes.len() {
+        if c.seat_axes.key_at(i) is .Some(k) && c.seat_axes.val_at_view(i) is .Some(m) {
+            let _ = seats.insert(k.to_owned(), m.clone_map())
+        }
+    }
     ControlsState {
         move_x: c.move_x
         move_y: c.move_y
@@ -51,25 +75,32 @@ pub fn ControlsState.clone_controls(c: ControlsState) -> ControlsState {
         held: c.held.clone_map()
         before: c.before.clone_map()
         timed: c.timed.clone_map()
-        voters: match c.voters { .Some(seats) => .Some(seats.clone()), .None => .None }
+        voters: match c.voters { .Some(s) => .Some(s.clone()), .None => .None }
+        ui_events: c.ui_events.clone()
+        input_params: clone_str_map(c.input_params)
+        input_triggers: c.input_triggers.clone()
+        xr_json: match c.xr_json { .Some(x) => .Some(x.clone()), .None => .None }
+        xr: c.xr, previous_xr: c.previous_xr
+        seat_axes: move seats
+        previous_seats: clone_seat_controls(c.previous_seats)
     }
 }
 
 /// How far a control is held, from -1 to 1. One that rests, or that nobody knows, is 0.
 pub fn ControlsState.axis(c: ControlsState, name: str) -> f32 {
-    ((c.held.get_cloned(name) ?? 0i64).to_f64() / 1000.0).to_f32()
+    ((c.held.get_cloned(name) ?? xr_axis(c.xr, name)).to_f64() / 1000.0).to_f32()
 }
 
-pub fn ControlsState.is_held(c: ControlsState, name: str) -> bool { c.held.contains(name) }
+pub fn ControlsState.is_held(c: ControlsState, name: str) -> bool { c.held.contains(name) || xr_axis(c.xr, name) != 0i64 }
 
 /// Whether it is held in this tick and was not in the one before.
 pub fn ControlsState.pressed(c: ControlsState, name: str) -> bool {
-    c.held.contains(name) && !c.before.contains(name)
+    c.is_held(name) && !c.before.contains(name) && xr_axis(c.previous_xr, name) == 0i64
 }
 
 /// Whether it rests in this tick and was held in the one before.
 pub fn ControlsState.released(c: ControlsState, name: str) -> bool {
-    !c.held.contains(name) && c.before.contains(name)
+    !c.is_held(name) && (c.before.contains(name) || xr_axis(c.previous_xr, name) != 0i64)
 }
 
 /// When in this tick it went down, from 0 to 1, if the input tells it.
@@ -85,6 +116,11 @@ pub fn ControlsState.rows(c: ControlsState, seat: u32) -> Vec<SeenControl> {
     for i in 0u64..c.held.len() { if c.held.key_at(i) is .Some(name) { let _ = names.insert(name.to_owned(), true) } }
     for i in 0u64..c.before.len() { if c.before.key_at(i) is .Some(name) { let _ = names.insert(name.to_owned(), true) } }
     for i in 0u64..c.timed.len() { if c.timed.key_at(i) is .Some(name) { let _ = names.insert(name.to_owned(), true) } }
+    if c.xr is .Some(_) || c.previous_xr is .Some(_) {
+        for name in XR_AXES {
+            if xr_axis(c.xr, name) != 0i64 || xr_axis(c.previous_xr, name) != 0i64 { let _ = names.insert(name.clone(), true) }
+        }
+    }
     for i in 0u64..names.len() {
         let .Some(key) = names.key_at(i) else { continue }
         let name = key.to_owned()
@@ -105,15 +141,30 @@ pub fn ControlsState.rows(c: ControlsState, seat: u32) -> Vec<SeenControl> {
 /// A new tick. Until an input says otherwise, what was held stays so.
 fn ControlsState.begin_tick(mut c: ControlsState) {
     c.before = c.held.clone_map()
+    if !c.seat_axes.is_empty() || !c.previous_seats.is_empty() { c.previous_seats = clone_seat_controls(c.seat_axes) }
     c.timed = pe_codec.SortedMap.new<i64>()
     c.voters = .None
+    c.ui_events.clear()
+    c.input_params = pe_codec.SortedMap.new<str>()
+    c.input_triggers.clear()
+    c.previous_xr = c.xr
+    c.xr_json = xr_frame(c.xr, c.previous_xr)
     c.sync()
 }
 
 /// Puts an input in the place of what was held. What it does not name rests. Nothing of a wrong
 /// input is taken. Answers with the progress in it.
 fn ControlsState.apply(mut c: ControlsState, input_json: str) -> Result<Option<str>, str> {
-    let input = read_input(input_json)?
+    c.apply_mode(input_json, true)
+}
+
+/// Rich input application that also accepts `uiEvents` (used by `ScriptedRun` / full script ticks).
+pub fn ControlsState.apply_full(mut c: ControlsState, input_json: str) -> Result<Option<str>, str> {
+    c.apply_mode(input_json, true)
+}
+
+priv fn ControlsState.apply_mode(mut c: ControlsState, input_json: str, allow_ui_events: bool) -> Result<Option<str>, str> {
+    let input = read_input_mode(input_json, allow_ui_events)?
     if input.says_controls {
         c.held = input.held.clone_map()
         c.sync()
@@ -124,7 +175,26 @@ fn ControlsState.apply(mut c: ControlsState, input_json: str) -> Result<Option<s
         let _ = c.timed.insert(name.to_owned(), input.timed.get_cloned(name) ?? 0i64)
     }
     if input.voters is .Some(seats) { c.voters = .Some(seats.clone()) }
+    for i in 0u64..input.ui_events.len() { c.ui_events.push(input.ui_events[i].clone()) }
+    for i in 0u64..input.input_params.len() {
+        if input.input_params.key_at(i) is .Some(k) && input.input_params.val_at_view(i) is .Some(v) {
+            let _ = c.input_params.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    for i in 0u64..input.input_triggers.len() { c.input_triggers.push(input.input_triggers[i].clone()) }
+    if input.xr_update is .Some(next) { c.xr = next; c.xr_json = xr_frame(next, c.previous_xr) }
+    if input.compact { c.seat_axes = move input.seat_axes }
     .Ok(match input.progress { .Some(text) => .Some(text.clone()), .None => .None })
+}
+
+/// Reads an axis for a specific seat (falling back to seat 0's `held` controls if seat == 0).
+pub fn ControlsState.seat_axis(c: ControlsState, seat: u8, name: str) -> f32 {
+    if seat == 0u8 && c.seat_axes.is_empty() { return c.axis(name) }
+    let key = "${seat}"
+    if c.seat_axes.get_view(key) is .Some(m) {
+        return ((m.get_cloned(name) ?? 0i64).to_f64() / 1000.0).to_f32()
+    }
+    0.0f32
 }
 
 priv fn ControlsState.sync(mut c: ControlsState) {
@@ -139,9 +209,14 @@ priv fn ControlsState.sync(mut c: ControlsState) {
 fn ControlsState.push_state(c: ControlsState, mut jb: JsonBuf) {
     jb.push_raw("\"controls\":")
     push_thousandths(mut jb, c.held)
+    c.append_seats(mut jb, false)
     if c.timed.len() > 0u64 {
         jb.push_raw(",\"subtick\":")
         push_thousandths(mut jb, c.timed)
+    }
+    if c.xr is .Some(xr) {
+        jb.push_raw(",\"xr\":")
+        xr.write(mut jb, .None, true)
     }
 }
 
@@ -165,6 +240,17 @@ fn ControlsState.push_shares(c: ControlsState, mut jb: JsonBuf) {
         jb.push_key(name)
         jb.push_f64((c.held.get_cloned(name) ?? 0i64).to_f64() / 1000.0)
     }
+    if c.xr is .Some(_) {
+        let comma = !c.held.is_empty()
+        for name in XR_AXES {
+            let v = xr_axis(c.xr, name)
+            if v == 0i64 || c.held.contains(name) { continue }
+            if comma { jb.push_byte(44u8) }
+            comma = true
+            jb.push_key(name)
+            jb.push_f64(v.to_f64() / 1000.0)
+        }
+    }
     jb.push_byte(125u8)
 }
 
@@ -180,25 +266,63 @@ struct InputRecord {
     timed: pe_codec.SortedMap<i64>
     /// Sorted, each seat once
     voters: Option<Vec<u32>>
+    /// UI interaction events (`uiEvents`)
+    ui_events: Vec<str>
+    /// Parameter writes (`params`)
+    input_params: pe_codec.SortedMap<str>
+    /// One-shot trigger names (`triggers`)
+    input_triggers: Vec<str>
+    /// Headset & hand pose (`xr`)
+    xr_update: Option<Option<XrState>>
+    compact: bool
+    /// Per-seat control records (`seats`)
+    seat_axes: pe_codec.SortedMap<pe_codec.SortedMap<i64>>
 }
 
 fn read_input(input_json: str) -> Result<InputRecord, str> {
+    read_input_mode(input_json, true)
+}
+
+fn read_input_full(input_json: str) -> Result<InputRecord, str> {
+    read_input_mode(input_json, true)
+}
+
+priv fn read_input_mode(input_json: str, allow_ui_events: bool) -> Result<InputRecord, str> {
     let v = std.json.Value.parse(input_json) catch { std.json.Bad { .. } => return .Err("invalid input JSON") }
     let held = pe_codec.SortedMap.new<i64>()
     let progress: Option<str> = .None
     let timed = pe_codec.SortedMap.new<i64>()
     let voters: Option<Vec<u32>> = .None
+    let ui_events = Vec.new<str>()
+    let input_params = pe_codec.SortedMap.new<str>()
+    let input_triggers = Vec.new<str>()
+    let xr_update: Option<Option<XrState>> = .None
+    let seat_axes = pe_codec.SortedMap.new<pe_codec.SortedMap<i64>>()
     let axes = 0u64
+    let compact = match v.get_view("v") {
+        .Some(version) => version.as_u64() == .Some(NET_INPUT_RECORD_V2.to_u64())
+        .None => false
+    }
+    let total_seat_axes = 0u64
+    let params_only = false
     let says_controls = true
     match v {
         .Object { keys, values } => {
-            for i in 0u64..keys.len() {
-                if not_an_axis(keys[i]) { return .Err("this version cannot read ${keys[i]} in an input yet") }
+            if !allow_ui_events {
+                for i in 0u64..keys.len() {
+                    if keys[i] == "uiEvents" { return .Err("this version cannot read uiEvents in an input yet") }
+                }
+            }
+            if compact {
+                let .Some(.Object { keys: seats, .. }) = v.get_view("seats") else { return .Err("v2 input record requires a seats map") }
+                if seats.len() > NET_MAX_COMPACT_SEATS { return .Err("at most 254 seats in a compact input record") }
             }
             if keys.len() > MAX_AXES { return .Err("at most 48 axes in an input record") }
+            params_only = keys.len() > 0u64
             for i in 0u64..keys.len() {
+                let k = keys[i]
                 // A number under this name is an axis like any other
-                if keys[i] == "progress" && values[i] is .Object { .. } {
+                if k == "progress" && values[i] is .Object { .. } {
                     let jb = JsonBuf.with_capacity(256u64)
                     let found = Vec.new<Issue>()
                     push_value(mut jb, values[i], "progress", mut found)
@@ -209,12 +333,83 @@ fn read_input(input_json: str) -> Result<InputRecord, str> {
                     continue
                 }
                 // As with progress: who votes says nothing about the controls
-                if keys[i] == "voters" && values[i] is .List { .. } {
+                if k == "voters" && values[i] is .List { .. } {
                     voters = .Some(read_voters(values[i])?)
                     continue
                 }
+                if k == "uiEvents" {
+                    params_only = false
+                    let .List { items } = values[i] else { return .Err("uiEvents must be a list") }
+                    if items.len() > MAX_UI_EVENTS { return .Err("invalid UI event list") }
+                    let total_bytes = 2u64
+                    for j in 0u64..items.len() {
+                        if !items[j].is_object() { return .Err("invalid UI event list") }
+                        let enc = items[j].encode()
+                        total_bytes += enc.len() + 1u64
+                        if total_bytes > MAX_UI_EVENTS_BYTES { return .Err("invalid UI event list") }
+                        ui_events.push(move enc)
+                    }
+                    continue
+                }
+                if k == "params" && values[i] is .Object { keys: pkeys, values: pvals } {
+                    if pkeys.len() > MAX_PARAMS { return .Err("too many params in input") }
+                    for j in 0u64..pkeys.len() {
+                        if !valid_param_name(pkeys[j]) { return .Err("invalid param name ${pkeys[j]}") }
+                        let _ = input_params.insert(pkeys[j].clone(), pvals[j].encode())
+                    }
+                    continue
+                }
+                if k == "triggers" && values[i] is .List { items } {
+                    if items.len() > MAX_TRIGGERS_PER_TICK { return .Err("too many triggers in input") }
+                    for j in 0u64..items.len() {
+                        let .Str { value: tn } = items[j] else { return .Err("trigger name must be a string") }
+                        if !valid_param_name(tn) { return .Err("invalid trigger name ${tn}") }
+                        input_triggers.push(tn.clone())
+                    }
+                    continue
+                }
+                if k == "xr" {
+                    params_only = false
+                    xr_update = .Some(XrState.read(values[i])?)
+                    continue
+                }
+                if compact && k == "v" {
+                    params_only = false
+                    // Protocol input schema version tag
+                    continue
+                }
+                if compact && k == "seats" && values[i] is .Object { keys: skeys, values: svals } {
+                    params_only = false
+                    for j in 0u64..skeys.len() {
+                        let seat = skeys[j].parse_u64() ?? NET_MAX_COMPACT_SEATS
+                        if seat >= NET_MAX_COMPACT_SEATS { return .Err("invalid compact input seat '${skeys[j]}'") }
+                        let sm = pe_codec.SortedMap.new<i64>()
+                        if svals[j] is .Object { keys: akeys, values: avals } {
+                            if akeys.len() > NET_MAX_SEAT_AXES { return .Err("at most 32 axes per seat in compact input record") }
+                            total_seat_axes += akeys.len()
+                            if total_seat_axes > 2048u64 { return .Err("at most 2048 total axes in a compact input record") }
+                            for m in 0u64..akeys.len() {
+                                let x = match avals[m] {
+                                    .Number { value } => std.num.parse_f64(value.text) catch { _ => return .Err("input action must be a number") }
+                                    _ => return .Err("input action must be a number")
+                                }
+                                let key = akeys[m]
+                                if !valid_id(key) || key == "uiEvents" || key == "params" || key == "triggers" ||
+                                    key == "xr" || key == "subtick" || key == "v" || key == "seats" || !(x >= -1.0 && x <= 1.0) { return .Err("invalid control or range, expected -1..1") }
+                                let q = std.f64.round(x * 1000.0).to_i64()
+                                if q != 0i64 { let _ = sm.insert(akeys[m].clone(), q) }
+                            }
+                        } else {
+                            return .Err("compact seat input must be an axis map")
+                        }
+                        let _ = seat_axes.insert("${seat}", move sm)
+                    }
+                    continue
+                }
+                if compact && k != "subtick" { return .Err("unexpected v2 compact input field '${k}'") }
+                params_only = false
                 axes += 1u64
-                if keys[i] == "subtick" {
+                if k == "subtick" {
                     timed = read_timed(values[i])?
                     continue
                 }
@@ -224,19 +419,37 @@ fn read_input(input_json: str) -> Result<InputRecord, str> {
                     }
                     _ => return .Err("input action must be a number")
                 }
-                if !valid_id(keys[i]) || !(x >= -1.0 && x <= 1.0) {
+                if !valid_id(k) || !(x >= -1.0 && x <= 1.0) {
                     return .Err("invalid control or range, expected -1..1")
                 }
                 // If a name is there twice, the last one counts
-                let _ = held.remove(keys[i])
+                let _ = held.remove(k)
                 let q = std.f64.round(x * 1000.0).to_i64()
-                if q != 0i64 { let _ = held.insert(keys[i].clone(), q) }
+                if q != 0i64 { let _ = held.insert(k.clone(), q) }
             }
-            says_controls = axes > 0u64 || keys.len() == 0u64
+            says_controls = !params_only || axes > 0u64 || keys.len() == 0u64
         }
         _ => return .Err("input needs a record of normalized axes")
     }
-    .Ok(InputRecord { held: move held, says_controls, progress: move progress, timed: move timed, voters: move voters })
+    if compact {
+        // Numeric seat order, even for seat 10 versus 2. Only nonzero
+        // values enter the flat compatibility view.
+        for seat in 0u64..NET_MAX_COMPACT_SEATS {
+            if seat_axes.get_view("${seat}") is .Some(sm) {
+                for j in 0u64..sm.len() {
+                    if sm.key_at(j) is .Some(name) && sm.val_at_view(j) is .Some(q) {
+                        let _ = held.insert(name.to_owned(), q.to_owned())
+                    }
+                }
+            }
+        }
+    }
+    .Ok(InputRecord {
+        compact
+        held: move held, says_controls, progress: move progress, timed: move timed, voters: move voters
+        ui_events: move ui_events, input_params: move input_params, input_triggers: move input_triggers
+        xr_update, seat_axes: move seat_axes
+    })
 }
 
 /// `{"throw":0.25}`: the part of the tick after which a control went down.
@@ -274,10 +487,192 @@ priv fn read_voters(v: std.json.Value) -> Result<Vec<u32>, str> {
     .Ok([i.to_u32() for i in 0u64..VOTING_SEATS if there[i]])
 }
 
-/// What else `main` takes in an input: events of the interface, parameters, a headset, the seats of
-/// a network game. As an axis such a name would only be wrong.
-priv fn not_an_axis(name: str) -> bool {
-    let names: [str; 6] = ["uiEvents", "params", "triggers", "xr", "v", "seats"]
-    for i in 0u64..6u64 { if names[i] == name { return true } }
-    false
+/// Resolves the effective `ControlPlan` for `project`, honoring `game.play.controls`,
+/// falling back to `presentation.controls` inside `project.ui` when present, and applying
+/// player-chosen rebindings (`overrides_json`).
+pub fn resolve_project_controls(project: Project, overrides_json: str) -> Result<ControlPlan, str> {
+    let base = match project.game.play {
+        .Some(p) => p.controls.clone_plan()
+        .None => ControlPlan.none()
+    }
+    // Check `presentation.controls` in `project.ui` when base has no bindings (or as fallback)
+    if base.bindings.is_empty() && !project.ui.is_empty() {
+        let parsed_ui = try std.json.Value.parse(project.ui)
+        if parsed_ui is .Ok(ui_v) {
+            let pres_ctrl: Option<std.json.Value> = if ui_v.get_view("presentation") is .Some(pr) {
+                match pr.get_view("controls") { .Some(cv) => .Some(cv.to_owned()), .None => .None }
+            } else {
+                match ui_v.get_view("controls") { .Some(cv) => .Some(cv.to_owned()), .None => .None }
+            }
+            if pres_ctrl is .Some(cv) {
+                let issues = Vec.new<Issue>()
+                if Fields.of(move cv, "presentation.controls", mut issues) is .Some(cf) {
+                    let parsed = read_controls(move cf, mut issues)
+                    if issues.is_empty() {
+                        base = move parsed
+                    }
+                }
+            }
+        }
+    }
+    if overrides_json.is_empty() || overrides_json == "{}" {
+        return .Ok(move base)
+    }
+    base.apply_rebindings(overrides_json)
+}
+
+/// Applies player-chosen control rebindings and sensitivity/invert overrides to `plan`
+/// (`origin/main:crates/world/src/controls.rs::rebind`).
+pub fn ControlPlan.apply_rebindings(plan: ControlPlan, overrides_json: str) -> Result<ControlPlan, str> {
+    let out = plan.clone_plan()
+    let v = std.json.Value.parse(overrides_json) catch { std.json.Bad { .. } => return .Err("invalid rebindings JSON") }
+    if !v.is_object() { return .Err("rebindings must be a JSON object") }
+    if v.get_view("invertY") is .Some(.Bool { value }) { out.invert_y = value }
+    if v.get_view("sensitivity") is .Some(sv) {
+        let s = sv.as_f64() ?? -1.0
+        if !(s >= 0.05 && s <= 8.0) { return .Err("sensitivity must be 0.05..8.0") }
+        out.sensitivity = s
+    }
+    if v.get_view("moveDeadzone") is .Some(dv) {
+        let d = dv.as_f64() ?? -1.0
+        if !(d >= 0.0 && d <= 0.95) { return .Err("moveDeadzone must be 0..0.95") }
+        out.move_deadzone = d
+    }
+    if v.get_view("lookDeadzone") is .Some(dv) {
+        let d = dv.as_f64() ?? -1.0
+        if !(d >= 0.0 && d <= 0.95) { return .Err("lookDeadzone must be 0..0.95") }
+        out.look_deadzone = d
+    }
+    if v.get_view("trigger") is .Some(tv) {
+        let t = tv.as_f64() ?? -1.0
+        if !(t >= 0.05 && t <= 1.0) { return .Err("trigger must be 0.05..1.0") }
+        out.trigger = t
+    }
+    // Rebind specific references (e.g. "fire+", "moveX-", "jump+") via `bindings` map or top-level keys
+    let bind_map: Option<std.json.Value> = match v.get_view("bindings") {
+        .Some(bm) => .Some(bm.to_owned())
+        .None => .Some(v.clone())
+    }
+    if bind_map is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let ref_name = keys[i]
+            if ref_name == "invertY" || ref_name == "sensitivity" || ref_name == "moveDeadzone"
+                || ref_name == "lookDeadzone" || ref_name == "trigger" || ref_name == "bindings"
+            {
+                continue
+            }
+            let target_idx: Option<u64> = .None
+            for bi in 0u64..out.bindings.len() {
+                if out.bindings[bi].reference() == ref_name || out.bindings[bi].id == ref_name {
+                    target_idx = .Some(bi)
+                    break
+                }
+            }
+            let .Some(bi) = target_idx else { return .Err("unknown control binding ${ref_name}") }
+            match values[i] {
+                .Str { value: code } => {
+                    let .Some(ch) = Chord.parse(code) else { return .Err("invalid key chord ${code}") }
+                    out.bindings[bi].keys = [ch]
+                }
+                .List { items } => {
+                    let parsed = Vec.with_capacity<Chord>(items.len())
+                    for ki in 0u64..items.len() {
+                        let .Str { value: code } = items[ki] else { return .Err("key binding must be string") }
+                        let code_s = code.clone()
+                        let .Some(ch) = Chord.parse(code_s) else { return .Err("invalid key chord ${code_s}") }
+                        parsed.push(move ch)
+                    }
+                    out.bindings[bi].keys = move parsed
+                }
+                .Object { .. } => {
+                    if values[i].get_view("keys") is .Some(.List { items }) {
+                        let parsed = Vec.with_capacity<Chord>(items.len())
+                        for ki in 0u64..items.len() {
+                            let .Str { value: code } = items[ki] else { return .Err("key binding must be string") }
+                            let code_s = code.clone()
+                            let .Some(ch) = Chord.parse(code_s) else { return .Err("invalid key chord ${code_s}") }
+                            parsed.push(move ch)
+                        }
+                        out.bindings[bi].keys = move parsed
+                    }
+                    if values[i].get_view("button") is .Some(bv) {
+                        if bv is .Null { out.bindings[bi].button = .None }
+                        else {
+                            let n = i64_of(bv) ?? -1i64
+                            if n < 0i64 || n > 31i64 { return .Err("button must be 0..31") }
+                            out.bindings[bi].button = .Some(n.to_u32())
+                        }
+                    }
+                    if values[i].get_view("mouse") is .Some(mv) {
+                        if mv is .Null { out.bindings[bi].mouse = .None }
+                        else {
+                            let n = i64_of(mv) ?? -1i64
+                            if n < 0i64 || n > 7i64 { return .Err("mouse button must be 0..7") }
+                            out.bindings[bi].mouse = .Some(n.to_u32())
+                        }
+                    }
+                }
+                _ => return .Err("invalid rebinding entry for ${ref_name}")
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+
+fn clone_seat_controls(source: pe_codec.SortedMap<pe_codec.SortedMap<i64>>) -> pe_codec.SortedMap<pe_codec.SortedMap<i64>> {
+    let out = pe_codec.SortedMap.new<pe_codec.SortedMap<i64>>()
+    for i in 0u64..source.len() {
+        if source.key_at(i) is .Some(key) && source.val_at_view(i) is .Some(axes) {
+            let _ = out.insert(key.to_owned(), axes.clone_map())
+        }
+    }
+    out
+}
+
+/// Serialize compact inputs in the same numeric order as Rust's BTreeMap<u8, _>.
+fn ControlsState.append_seats(c: ControlsState, mut out: JsonBuf, frame: bool) {
+    if c.seat_axes.is_empty() { return }
+    out.push_raw(if frame { ",\"seatInputs\":{" } else { ",\"seatControls\":{" })
+    let comma = false
+    for seat in 0u64..NET_MAX_COMPACT_SEATS {
+        let key = "${seat}"
+        let .Some(axes) = c.seat_axes.get_view(key) else { continue }
+        if comma { out.push_byte(44u8) }
+        comma = true
+        out.push_key(key)
+        if !frame {
+            push_thousandths(mut out, axes)
+            continue
+        }
+        out.push_byte(123u8)
+        for i in 0u64..axes.len() {
+            if axes.key_at(i) is .Some(axis) && axes.val_at_view(i) is .Some(q) {
+                if i > 0u64 { out.push_byte(44u8) }
+                out.push_key(axis)
+                out.push_f64(q.to_f64() / 1000.0)
+            }
+        }
+        out.push_byte(125u8)
+    }
+    out.push_byte(125u8)
+}
+
+fn ControlsState.script_rows(c: ControlsState, local_seat: u32) -> Vec<SeenControl> {
+    if c.seat_axes.is_empty() && c.previous_seats.is_empty() { return c.rows(local_seat) }
+    let result = Vec.new<SeenControl>()
+    for seat in 0u64..NET_MAX_COMPACT_SEATS {
+        let key = "${seat}"
+        if !c.seat_axes.contains(key) && !c.previous_seats.contains(key) { continue }
+        let local = ControlsState.default()
+        if c.seat_axes.get_view(key) is .Some(now) { local.held = now.clone_map() }
+        if c.previous_seats.get_view(key) is .Some(was) { local.before = was.clone_map() }
+        if seat == local_seat.to_u64() {
+            local.timed = c.timed.clone_map()
+            local.xr = c.xr
+            local.previous_xr = c.previous_xr
+        }
+        for row in move local.rows(seat.to_u32()) { result.push(move row) }
+    }
+    result
 }

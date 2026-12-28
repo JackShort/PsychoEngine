@@ -327,12 +327,10 @@ priv fn limit_speed(old: f32, requested: f32, rate: f32, dt: f32) -> f32 {
 }
 
 @deterministic
-priv fn hover_probe(
+priv fn hover_probe_with(
     i: u64,
-    physics: VehiclePhysicsWorld,
-    stage: StageView,
-    cfg: VehiclesConfig,
-    road_components: pe_codec.SortedMap<RoadComponent>,
+    query_fn: |PhysicsQuery| -> Vec<PhysicsHit>,
+    road_fn: |PhysicsHit, [f32; 2]| -> Road,
     b: BodySnapshot,
     car: Motion,
     f: StepFrame,
@@ -379,7 +377,7 @@ priv fn hover_probe(
             filter: move filter
         }
     }
-    let hits = physics.query(stage, query)
+    let hits = query_fn(query)
     for hi in 0u64..hits.len() {
         let h = hits[hi]
         let normal = pe_math.Vec3.from_array(h.normal)
@@ -392,7 +390,7 @@ priv fn hover_probe(
             distance: h.distance, fraction: h.fraction, penetration: h.penetration,
             surface: match h.surface { .Some(s) => .Some(s.clone()), .None => .None },
         }
-        let road = Road.from_hit(hit_copy, physics, road_components, cfg, [1.0f32, 0.015f32])
+        let road = road_fn(hit_copy, [1.0f32, 0.015f32])
         let hit_pt = pe_math.Vec3.from_array(h.point)
         let speed = road.motion.at(hit_pt)
         let relative = car.at(hit_pt).sub(speed)
@@ -426,15 +424,14 @@ priv fn hover_probe(
     out.limit[i] = out.limit[i] | PART_LIMIT_NO_SUPPORT
 }
 
-/// Evaluate all modular parts on `entry` and return `(self_forces, reactions)`.
+/// Backend-agnostic modular parts evaluator used by both `world.WorldPlugin` and standalone `VehiclePhysicsWorld`.
 @deterministic
-pub fn parts_compute(
-    physics: VehiclePhysicsWorld,
-    stage: StageView,
-    atmo: UniformAtmoField,
-    water: UniformWaterField,
+pub fn parts_compute_with(
+    query_fn: |PhysicsQuery| -> Vec<PhysicsHit>,
+    road_fn: |PhysicsHit, [f32; 2]| -> Road,
+    air_fn: |pe_math.Vec3| -> (pe_math.Vec3, bool),
+    water_fn: |pe_math.Vec3| -> Option<(pe_plugin.WaterSurfaceSample, u32)>,
     cfg: VehiclesConfig,
-    road_components: pe_codec.SortedMap<RoadComponent>,
     b: BodySnapshot,
     car: Motion,
     mut entry: VehicleEntry,
@@ -507,8 +504,8 @@ pub fn parts_compute(
                 entry.parts = .Some(move p)
                 fail veh_err("vehicles.parts(23): invalid hover parameters at slot ${i}")
             }
-            hover_probe(
-                i, physics, stage, cfg, road_components, b, car, frame,
+            hover_probe_with(
+                i, query_fn, road_fn, b, car, frame,
                 mut out, k, ex, hover_count.to_f32(), mask, mut reactions,
             )
             continue
@@ -539,7 +536,7 @@ pub fn parts_compute(
                 resolved_stamp = stmp_i
                 resolved_medium = pe_math.Vec3.from_array(p.runtime.flow[i])
             } else if cfg.water_coupling.auto_water_parts {
-                if sample_water(frame.tick, stage, water, out.point[i]) is .Some((ws, wf_provider)) {
+                if water_fn(out.point[i]) is .Some((ws, wf_provider)) {
                     let cover = part_immersion(ws.height - out.point[i].y, radius)
                     out.motion[i][2u64] = cover
                     if cover == 0.0f32 { out.limit[i] = out.limit[i] | PART_LIMIT_DRY }
@@ -569,12 +566,8 @@ pub fn parts_compute(
                 resolved_stamp = stmp_i
                 resolved_medium = pe_math.Vec3.from_array(p.runtime.flow[i])
             } else {
-                let (atmo_wind, _awet) = sample_atmosphere(frame.tick, stage, atmo, cfg, out.point[i])
-                resolved_source = if cfg.wind_coupling.auto_atmosphere && atmo.active {
-                    MEDIUM_ATMOSPHERE
-                } else {
-                    MEDIUM_PROJECT
-                }
+                let (atmo_wind, from_atmo) = air_fn(out.point[i])
+                resolved_source = if from_atmo { MEDIUM_ATMOSPHERE } else { MEDIUM_PROJECT }
                 resolved_medium = wind.add(atmo_wind)
             }
         }
@@ -695,6 +688,32 @@ pub fn parts_compute(
     out.store_into(mut p, frame.tick)
     entry.parts = .Some(move p)
     (move self_forces, move reactions)
+}
+
+/// Evaluate all modular parts on `entry` and return `(self_forces, reactions)`.
+@deterministic
+pub fn parts_compute(
+    physics: VehiclePhysicsWorld,
+    stage: StageView,
+    atmo: UniformAtmoField,
+    water: UniformWaterField,
+    cfg: VehiclesConfig,
+    road_components: pe_codec.SortedMap<RoadComponent>,
+    b: BodySnapshot,
+    car: Motion,
+    mut entry: VehicleEntry,
+    frame: StepFrame,
+) -> (Vec<(pe_math.Vec3, pe_math.Vec3)>, Vec<(str, pe_math.Vec3, pe_math.Vec3)>) fails { VehiclesError } {
+    parts_compute_with(
+        |q: PhysicsQuery| -> Vec<PhysicsHit> { physics.query(stage, q) },
+        |hit: PhysicsHit, def_t: [f32; 2]| -> Road { Road.from_hit(hit, physics, road_components, cfg, def_t) },
+        |pt: pe_math.Vec3| -> (pe_math.Vec3, bool) {
+            let (aw, _wet) = sample_atmosphere(frame.tick, stage, atmo, cfg, pt)
+            (aw, cfg.wind_coupling.auto_atmosphere && atmo.active)
+        },
+        |pt: pe_math.Vec3| -> Option<(pe_plugin.WaterSurfaceSample, u32)> { sample_water(frame.tick, stage, water, pt) },
+        cfg, b, car, mut entry, frame,
+    )?
 }
 
 /// Evaluate modular parts and apply resulting forces/reactions directly to `physics`.

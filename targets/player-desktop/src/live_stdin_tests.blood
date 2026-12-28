@@ -1,0 +1,1119 @@
+/// 1:1 tests for ER-109 (`presentation_clock`) and ER-112 (`--live-stdin` CLI, parser,
+/// line framing, ordered exchange, lost reply pipe, and end-to-end `PlaySession` live swap,
+/// `fromBuild` fencing, unchanged no-op, rollback, redo, and restart-required rejection).
+namespace pe_player_desktop
+
+test "effects_follow_the_displayed_tick_when_play_falls_behind" {
+    assert presentation_clock(0u32, 0.5f64, true) == (0.5f64, 0.0f64)
+    assert presentation_clock(61u32, -2.0f64, true) == (0.0f64, 1.0f64)
+    assert presentation_clock(61u32, 0.5f64, true) == (0.5f64, 60.5f64 / 60.0f64)
+    assert presentation_clock(61u32, 0.5f64, false) == (1.0f64, 61.0f64 / 60.0f64)
+    // A 240 ms frame, then 17 ms. The cap in pass discards part of the
+    // backlog. Using tick + carry here made effects rewind by 142 ms.
+    assert presentation_clock(411u32, 13.54f64, true) == (1.0f64, 411.0f64 / 60.0f64)
+    assert presentation_clock(412u32, 4.02f64, true) == (1.0f64, 412.0f64 / 60.0f64)
+}
+
+test "live_input_is_opt_in_and_keeps_real_controllers" {
+    let default_cli = parse_cli(["game"])
+    assert default_cli.mistake is .None
+    assert !default_cli.live_stdin
+
+    let cli = parse_cli(["game", "--live-stdin", "--profile", "standard", "--size", "1440x900", "--data", "test", "--audio", "null"])
+    assert cli.mistake is .None
+    assert cli.live_stdin && (cli.script is .None) && !cli.keeps_results()
+    assert cli.data_dir == .Some("test")
+    assert cli.audio_mode == .Some("null")
+
+    let pairs: [(str, str); 4] = [
+        ("--script", "a"),
+        ("--route", "b"),
+        ("--preview-worker", "c"),
+        ("--film-worker", "work"),
+    ]
+    for i in 0u64..4u64 {
+        let (flag, val) = pairs[i]
+        let a = parse_cli(["game", "--live-stdin", flag.clone(), val.clone()])
+        assert a.mistake is .Some(_)
+        let b = parse_cli(["game", flag.clone(), val.clone(), "--live-stdin"])
+        assert b.mistake is .Some(_)
+    }
+    let tool_bad = parse_cli(["--tool", "fluid-studio", "work", "--live-stdin"])
+    assert tool_bad.mistake is .Some(_)
+}
+
+test "live_stdin: rejects_invalid_requests_before_a_command_can_run" {
+    let bad: [str; 9] = [
+        "[\"rollback\"]",
+        "{\"op\":2}",
+        "{\"op\":\"swap\",\"path\":\"a\",\"path\":\"b\"}",
+        "{\"op\":\"status\",\"op\":\"rollback\"}",
+        "{\"op\":\"status\",\"unexpected\":true}",
+        "{\"op\":\"rollback\",\"fromBuild\":\"unexpected\"}",
+        "{\"op\":\"redo\",\"path\":\"unexpected\"}",
+        "{\"op\":\"swap\",\"path\":\"game\",\"fromBuid\":\"typo\"}",
+        "{\"op\":\"swap\",\"path\":\"game\",\"fromBuild\":null}",
+    ]
+    for i in 0u64..9u64 {
+        let c = LiveLineCursor.from_bytes(std.bytes.of_str(bad[i]).view_of())
+        let got = match c.next_request_mem() {
+            .Ok(opt) => opt
+            .Err(_) => { assert false; return }
+        }
+        match got {
+            .Some(res) => assert res is .Err(_)
+            .None => assert false
+        }
+    }
+}
+
+test "live_stdin: swap_checks_the_current_build_and_needs_a_target" {
+    let run_check = |line: str| -> Result<(), str> {
+        let c = LiveLineCursor.from_bytes(std.bytes.of_str(line).view_of())
+        let .Ok(.Some(.Ok(cmd))) = c.next_request_mem() else { return .Err("parse failed") }
+        cmd.check("now")
+    }
+    assert run_check("{\"op\":\"swap\",\"path\":\"game\",\"fromBuild\":\"old\"}") is .Err(_)
+    assert run_check("{\"op\":\"swap\",\"path\":\"\"}") is .Err(_)
+    assert run_check("{\"op\":\"swap\",\"path\":\"game\",\"fromBuild\":\"now\"}") is .Ok(())
+    assert run_check("{\"op\":\"swap\",\"path\":\"game\"}") is .Ok(())
+}
+
+test "live_stdin: line_limit_includes_the_terminator_without_eating_the_next_line" {
+    let status = "{\"op\":\"status\"}"
+    let exact = Vec.with_capacity<u8>(LIVE_STDIN_MAX_LINE)
+    exact.push_bytes(std.bytes.of_str(status).view_of())
+    while exact.len() + 1u64 < LIVE_STDIN_MAX_LINE { exact.push(32u8) }
+    exact.push(10u8)
+    assert exact.len() == LIVE_STDIN_MAX_LINE
+
+    let text = Vec.with_capacity<u8>(LIVE_STDIN_MAX_LINE * 2u64 + 64u64)
+    text.push_bytes(exact.view_of())
+    text.push(32u8)
+    text.push_bytes(exact.view_of())
+    text.push(9u8)
+    text.push(32u8)
+    text.push_bytes(std.bytes.of_str(status).view_of())
+    text.push(13u8)
+    text.push(10u8)
+
+    let cursor = LiveLineCursor.from_bytes(text.view_of())
+    assert cursor.next_request_mem() == .Ok(.Some(.Ok(.Status)))
+    match cursor.next_request_mem() {
+        .Ok(.Some(.Err(e))) => assert e.contains("16 KiB")
+        _ => assert false
+    }
+    assert cursor.next_request_mem() == .Ok(.Some(.Ok(.Status)))
+    assert cursor.next_request_mem() == .Ok(.None)
+}
+
+test "live_stdin: a_lost_reply_pipe_stops_later_commands" {
+    let input = b"{\"op\":\"status\"}\n{\"op\":\"rollback\"}\n"
+    let req_ch = std.sync.Channel.new<Result<LiveStdinCommand, str>>(0u64)
+    let rep_ch = std.sync.Channel.new<str>(0u64)
+    let _ = rep_ch.try_send("{\"ok\":true}")
+    std.sync.Channel.close(rep_ch)
+
+    let tx = req_ch.sink()
+    let rx = rep_ch.with_receiver(|r| r.share())
+    let cursor = LiveLineCursor.from_bytes(input)
+    let res = live_stdin_exchange_with(
+        mut cursor,
+        |mut _buf: std.bytes.Bytes| -> Result<u64, str> { .Ok(0u64) },
+        |_wire: str| -> Result<(), str> { .Err("broken pipe") },
+        tx,
+        rx,
+    )
+    assert res is .Err(_)
+    std.sync.Sink.release(move tx)
+    std.sync.Receiver.release(move rx)
+
+    let collected = std.sync.Channel.into_vec(move req_ch)
+    std.sync.Channel.release(move rep_ch)
+    assert collected.len() == 1u64
+    assert collected[0u64] == .Ok(.Status)
+}
+
+test "live_stdin: bad_lines_do_not_swallow_the_next_request" {
+    let huge = Vec.with_capacity<u8>(LIVE_STDIN_MAX_LINE * 3u64 + 128u64)
+    for _ in 0u64..(LIVE_STDIN_MAX_LINE * 3u64) { huge.push(120u8) }
+    huge.push_bytes(b"\n{broken\n{\"op\":\"swap\"}\n{\"op\":\"status\"}\n")
+
+    let cursor = LiveLineCursor.from_bytes(huge.view_of())
+    for _ in 0u64..3u64 {
+        match cursor.next_request_mem() {
+            .Ok(.Some(.Err(_))) => {}
+            _ => assert false
+        }
+    }
+    assert cursor.next_request_mem() == .Ok(.Some(.Ok(.Status)))
+    assert cursor.next_request_mem() == .Ok(.None)
+}
+
+test "live_stdin: reads_a_fenced_swap_and_returns_ordered_replies_until_eof" {
+    let input = b"{\"op\":\"swap\",\"path\":\"a b\",\"fromBuild\":\"old\"}\n{\"op\":\"rollback\"}\n{\"op\":\"redo\"}\n"
+    let req_ch = std.sync.Channel.new<Result<LiveStdinCommand, str>>(0u64)
+    let rep_ch = std.sync.Channel.new<str>(0u64)
+    let _ = rep_ch.try_send("{\"n\":1}")
+    let _ = rep_ch.try_send("{\"n\":2}")
+    let _ = rep_ch.try_send("{\"n\":3}")
+
+    let tx = req_ch.sink()
+    let rx = rep_ch.with_receiver(|r| r.share())
+    let out_buf = std.bytes.Bytes.with_capacity(128u64)
+    let cursor = LiveLineCursor.from_bytes(input)
+    let res = live_stdin_exchange_with(
+        mut cursor,
+        |mut _buf: std.bytes.Bytes| -> Result<u64, str> { .Ok(0u64) },
+        |wire: str| -> Result<(), str> {
+            out_buf.push_str(wire)
+            .Ok(())
+        },
+        tx,
+        rx,
+    )
+    assert res is .Ok(())
+    std.sync.Sink.release(move tx)
+    std.sync.Receiver.release(move rx)
+
+    let collected = std.sync.Channel.into_vec(move req_ch)
+    std.sync.Channel.release(move rep_ch)
+    assert collected.len() == 3u64
+    assert collected[0u64] == .Ok(.Swap { path: "a b", from_build: .Some("old") })
+    assert collected[1u64] == .Ok(.Rollback)
+    assert collected[2u64] == .Ok(.Redo)
+    assert out_buf.into_str_lossy() == "{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n"
+}
+
+priv fn write_live_fixture(dir: str, game_id: str, crate_x: str, ui_theme: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all("${dir}/scenes")).is_err() { return false }
+    if (try std.sys.Fs.make_dir_all("${dir}/scripts")).is_err() { return false }
+    if (try std.sys.Fs.make_dir_all("${dir}/ui")).is_err() { return false }
+    let game = "{\"schema\":1,\"id\":\"${game_id}\",\"name\":\"Live Test\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{\"waterY\":-10.0},\"play\":{\"state\":{},\"controls\":{\"move\":false,\"actions\":[]},\"physics\":{\"gravity\":[0,-9.81,0]}}}"
+    let scene = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Camera\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,3,9],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}},{\"id\":\"crate\",\"name\":\"Crate\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[${crate_x},4,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]}}}]}"
+    let script = r#"@deterministic
+pub fn step(state: str, _input: str) -> Result<str, str> {
+    .Ok("{\"state\":${state}}")
+}
+"#
+    let ui_cfg = "{\"version\":1,\"theme\":\"${ui_theme}\"}"
+    (try std.sys.Fs.write("${dir}/game.json", std.bytes.of_str(game))).is_ok()
+        && (try std.sys.Fs.write("${dir}/scenes/main.scene.json", std.bytes.of_str(scene))).is_ok()
+        && (try std.sys.Fs.write("${dir}/scripts/game.venom", std.bytes.of_str(script))).is_ok()
+        && (try std.sys.Fs.write("${dir}/ui/config.json", std.bytes.of_str(ui_cfg))).is_ok()
+}
+
+test "live_stdin: end_to_end_session_status_swap_fence_unchanged_rollback_redo_and_restart" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
+        let tmp = "/tmp/pe-test-live-stdin-e2e"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+
+        let b1 = "${tmp}/b1"
+        let b1_same = "${tmp}/b1-same"
+        let b2 = "${tmp}/b2"
+        let b_other_game = "${tmp}/b-other"
+        assert write_live_fixture(b1, "yard", "1", "dark")
+        assert write_live_fixture(b1_same, "yard", "1", "dark")
+        assert write_live_fixture(b2, "yard", "4", "light")
+        assert write_live_fixture(b_other_game, "other-yard", "1", "dark")
+
+        let read1 = read_folder(b1)
+        let session = PlaySession.open(b1, read1, "${tmp}/data", "build-0001", 1000u64)
+        assert session.has_started()
+        let times = FrameTimesTracker.new()
+        let c = FrameClock.start(0u64)
+        c.mark(CPU_UPDATE, 16_000_000u64)
+        times.record_measured(1u32, 16.666f64, c)
+
+        // 1. status reports frames, frameMs, camera, uiDigest, errors and active build
+        let st = handle_live_stdin_request(.Ok(.Status), mut session, times)
+        assert st.contains("\"ok\":true") && st.contains("\"build\":\"build-0001\"")
+        assert st.contains("\"frames\":1") && st.contains("\"p50\":") && st.contains("\"p95\":") && st.contains("\"count\":1")
+        assert st.contains("\"uiDigest\":") && st.contains("\"errors\":0")
+
+        // 2. Stale fromBuild is rejected before opening the target
+        let stale = handle_live_stdin_request(.Ok(.Swap { path: b2.clone(), from_build: .Some("wrong-build") }), mut session, times)
+        assert stale.contains("\"ok\":false") && stale.contains("Running build differs from fromBuild")
+        assert session.build == "build-0001"
+
+        // 3. Unchanged build leaves active build intact
+        let same = handle_live_stdin_request(.Ok(.Swap { path: b1_same, from_build: .Some("build-0001") }), mut session, times)
+        assert same.contains("\"ok\":true") && same.contains("\"unchanged\":true") && same.contains("\"build\":\"build-0001\"")
+        assert same.contains("\"canRollback\":false") && same.contains("\"canRedo\":false")
+
+        // 4. Compatible swap applies scene + interface, advances active build, enables rollback
+        let swapped = handle_live_stdin_request(.Ok(.Swap { path: b2.clone(), from_build: .Some("build-0001") }), mut session, times)
+        assert swapped.contains("\"ok\":true") && swapped.contains("\"unchanged\":false")
+        assert swapped.contains("\"scene\"") && swapped.contains("\"canRollback\":true") && swapped.contains("\"canRedo\":false")
+        assert session.build != "build-0001" && session.scene_reload_needed
+        let b2_id = session.build.clone()
+
+        // 5. Incompatible game ID change requires restart and leaves active build untouched
+        let bad_game = handle_live_stdin_request(.Ok(.Swap { path: b_other_game, from_build: .Some(b2_id.clone()) }), mut session, times)
+        assert bad_game.contains("\"ok\":false") && bad_game.contains("requires a restart")
+        assert session.build == b2_id
+
+        // 6. Rollback restores original build and enables redo
+        let rb = handle_live_stdin_request(.Ok(.Rollback), mut session, times)
+        assert rb.contains("\"ok\":true") && rb.contains("\"canRollback\":false") && rb.contains("\"canRedo\":true")
+        assert session.build == "build-0001"
+
+        // 7. Redo reapplies b2 cleanly
+        let rd = handle_live_stdin_request(.Ok(.Redo), mut session, times)
+        assert rd.contains("\"ok\":true") && rd.contains("\"canRollback\":true") && rd.contains("\"canRedo\":false")
+        assert session.build == b2_id
+    }
+}
+
+priv fn typed_live_fixture(root: str, by: str) -> bool needs { std.sys.Fs } {
+    if !write_live_fixture(root,"typed-live","1","dark") { return false }
+    let base = text_or("${root}/game.json","")
+    let game = base.replace("\"state\":{}", "\"state\":{\"n\":0},\"sdk\":{\"version\":1}")
+    let script = "@derive(std.Json)\npub struct State { pub n: i64 = 0i64 }\npub fn step(mut s: State, mut f: pe.Frame) {\n    s.n += ${by}\n    f.event(\"advanced\",s.n)\n}\n"
+    (try std.sys.Fs.write("${root}/game.json",std.bytes.of_str(game))).is_ok()
+        && (try std.sys.Fs.write("${root}/scripts/game.venom",std.bytes.of_str(script))).is_ok()
+}
+
+priv fn typed_live_step(mut session: PlaySession) -> str {
+    let .Some(run) = session.run.take() else { return "no game" }
+    let state = match step_desktop_compiled_tick(mut run,mut session.compiled[0u64]) {
+        .Ok(()) => run.module.snapshot_state_json()
+        .Err(why) => move why
+    }
+    session.run = .Some(move run)
+    state
+}
+
+test "live_stdin: typed program, invalid reload, undo and redo all use the current tick" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, std.sys.Threads.Live, std.sys.SystemStdio, pe.ffi.sdl3.Sdl3Raw } {
+        let tmp = "/tmp/pe-test-live-typed-bridge"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        let a = "${tmp}/a"
+        let b = "${tmp}/b"
+        let bad = "${tmp}/bad"
+        let legacy = "${tmp}/legacy"
+        assert write_live_fixture(legacy,"typed-live","1","light")
+        assert typed_live_fixture(a,"1i64")
+        assert typed_live_fixture(b,"7i64")
+        assert typed_live_fixture(bad,"invalid.no_such_function()")
+        let live = PlaySession.open_compiled(a,read_folder(a),"${tmp}/data","first",0u64)
+        if live.compiled.is_empty() {
+            std.test.assert_eq("open",std.text.join(live.stops,"; "),"")
+            assert false
+            return
+        }
+        defer { live.leave_opening(); close_desktop_guests(mut live.old_guests); live.close_compiled_bridge() }
+        let first = read_folder(a).project.program_identity()
+        let second = read_folder(b).project.program_identity()
+        assert first!=second && first==live.saves.simulation
+        std.test.assert_eq("first",typed_live_step(mut live),"{\"n\":1}")
+        let receipt = match live.live_swap(b) {
+            .Ok(reply) => move reply
+            .Err(why) => { std.test.assert_eq("reload",why,""); return }
+        }
+        assert receipt.contains("program")
+        assert live.saves.simulation==second && live.saves.build==live.build
+        if live.run is .Some(r) {
+            let stamps = r.epoch_stamps()
+            assert stamps.len()==1u64 && stamps[0u64].source==first && stamps[0u64].target==second
+            assert stamps[0u64].tick==1u32 && r.simulation==second
+            assert stamps[0u64].after==r.digest()
+        } else { assert false }
+        assert live.tick()==1u32
+        std.test.assert_eq("replacement",typed_live_step(mut live),"{\"n\":8}")
+        let current = live.build.clone()
+        assert live.live_swap(bad).is_err()
+        let .Err(why) = live.live_swap(legacy) else { assert false; return }
+        assert why.contains("restart_required")
+        assert live.build==current && live.live_history.len()==1u64 && live.live_redo.is_empty()
+        std.test.assert_eq("active code survived rejection",typed_live_step(mut live),"{\"n\":15}")
+        assert live.rollback_live_swap().is_ok()
+        assert live.build=="first" && live.tick()==3u32 && live.saves.simulation==first
+        std.test.assert_eq("restored old code",typed_live_step(mut live),"{\"n\":16}")
+        assert live.redo_live_swap().is_ok()
+        assert live.build==current && live.tick()==4u32
+        std.test.assert_eq("restored new code",typed_live_step(mut live),"{\"n\":23}")
+        if live.run is .Some(r) {
+            assert r.epoch_stamps().len()==3u64 && r.simulation==second
+        } else { assert false }
+        let audio=SoundOutput.open(.File,quiet_plan(),sound.SoundPrefs.new())
+        defer { SoundOutput.close(move audio) }
+        let latest=live.digest()
+        assert live.save_slot("edits",11000u64).is_ok()
+        assert live.seek_to(0u32,mut audio,12000u64).is_ok()
+        assert live.tick()==0u32 && live.compiled[0u64].simulation==first
+        if live.seek_to(5u32,mut audio,13000u64) is .Err(why) {
+            std.test.assert_eq("cross-epoch seek",why,"")
+            return
+        }
+        std.test.assert_eq("seek with three migrations",live.digest(),latest)
+        assert live.compiled[0u64].simulation==second
+        std.test.assert_eq("accepted guest after seek",typed_live_step(mut live),"{\"n\":30}")
+        if live.load_slot("edits",mut audio,17000u64) is .Err(why) {
+            std.test.assert_eq("cross-epoch load",why,"")
+            return
+        }
+        std.test.assert_eq("restored typed game digest",live.digest(),latest)
+        std.test.assert_eq("guest after save restore",typed_live_step(mut live),"{\"n\":30}")
+        live.restart_run(read_folder(a).project,0u64)
+        assert live.tick()==0u32
+        std.test.assert_eq("restart uses accepted build",typed_live_step(mut live),"{\"n\":7}")
+        if live.run is .Some(r) {
+            assert r.epoch_stamps().is_empty() && r.simulation==second
+        } else { assert false }
+        assert live.restart_with(read_folder(a).project, 905u32, 2u8, 0u64).is_ok()
+        if live.run is .Some(r) {
+            assert r.state.seed==905u32 && r.initial.seed==905u32
+            assert r.state.player==2u8 && r.initial.player==2u8
+            assert r.epoch_stamps().is_empty() && r.simulation==second
+        } else { assert false }
+        std.test.assert_eq("fresh guest with selected seat and seed",typed_live_step(mut live),"{\"n\":7}")
+    }
+}
+
+
+priv fn script_step_options(text: str) -> std.json.Value {
+    std.json.Value.parse(text) catch { _ => interface.j_empty_obj() }
+}
+
+priv fn live_number(s: PlaySession, key: str) -> f32 {
+    if s.run is .Some(r) && r.state.play.params.get(key) is .Some(.Number { v }) { return v }
+    -1.0f32
+}
+
+test "live_stdin: parameter batches and previews are atomic, fenced and recoverable" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
+        let tmp = "/tmp/pe-test-live-editor-parameters"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        let a = "${tmp}/a"
+        let b = "${tmp}/b"
+        assert write_live_fixture(a,"yard","1","dark")
+        assert write_live_fixture(b,"yard","4","light")
+        let base = text_or("${a}/game.json","")
+        let params = r##""sdk":{"version":1},"params":{"glow":{"type":"number","default":1,"min":0,"max":3},"tint":{"type":"color","default":"#ffffff"},"locked":{"type":"bool","default":false,"writers":["script"]}},"state":{}"##
+        let with_params = base.replace("\"state\":{}",params)
+        assert (try std.sys.Fs.write("${a}/game.json",std.bytes.of_str(with_params))).is_ok()
+        let session = PlaySession.open(a,read_folder(a),"${tmp}/data","first",1000u64)
+        assert session.has_started()
+        assert live_number(session,"glow")==1.0f32
+        for bad in [
+            r#"{"params":{"glow":3.5}}"#,
+            r#"{"params":{"unknown":1}}"#,
+            r#"{"params":{"glow":2,"locked":true}}"#,
+            r#"{"params":{"glow":2,"tint":[1,false,2]}}"#,
+            r#"{"params":{"glow":2,"tint":[1,2,90]}}"#,
+            r#"{"clearPreview":["glow"]}"#,
+            r#"{"expectedTick":12}"#,
+            r#"{"poseMode":"jump"}"#,
+        ] {
+            assert session.apply_script_swap_with(a,script_step_options(bad)).is_err()
+            assert live_number(session,"glow")==1.0f32 && session.live_history.is_empty()
+        }
+        let commit = script_step_options(r#"{"expectedTick":0,"params":{"glow":2}}"#)
+        assert session.apply_script_swap_with(a,commit).is_ok()
+        assert live_number(session,"glow")==2.0f32
+        let preview = script_step_options(r##"{"params":{"glow":2.5,"tint":"#00ff00"},"preview":true}"##)
+        assert session.apply_script_swap_with(a,preview).is_ok()
+        assert live_number(session,"glow")==2.5f32
+        let receipt = std.json.encode<std.json.Value>(session.last_live_swap)
+        assert receipt.contains("\"kind\":\"paramSwap\"") && receipt.contains("\"preview\":true")
+        assert receipt.contains("\"clearPreview\":[\"glow\",\"tint\"]")
+        let rejected = script_step_options(r#"{"clearPreview":["glow"],"params":{"locked":true},"preview":true}"#)
+        assert session.apply_script_swap_with(a,rejected).is_err()
+        assert live_number(session,"glow")==2.5f32
+        let clear = script_step_options(r#"{"clearPreview":["glow"],"preview":true}"#)
+        assert session.apply_script_swap_with(a,clear).is_ok()
+        assert live_number(session,"glow")==2.0f32
+        assert session.apply_script_rollback().is_ok()
+        assert live_number(session,"glow")==2.5f32
+        assert session.apply_script_redo().is_ok()
+        assert live_number(session,"glow")==2.0f32
+        let leave = script_step_options(r#"{"params":{"glow":3},"poseMode":"authored"}"#)
+        assert session.apply_script_swap_with(b,leave).is_ok()
+        let changed = std.json.encode<std.json.Value>(session.last_live_swap)
+        assert changed.contains("\"index\":0,\"kind\":\"paramSwap\"")
+        assert changed.contains("\"kind\":\"sceneSwap\"") && changed.contains("\"poseMode\":\"authored\"")
+        assert live_number(session,"glow")==-1.0f32
+        let build = session.build.clone()
+        let depth = session.live_history.len()
+        assert (try std.sys.Fs.write("${a}/game.json",std.bytes.of_str(base))).is_ok()
+        assert session.apply_script_rollback().is_err()
+        assert session.build==build && session.live_history.len()==depth && session.live_redo.is_empty()
+        assert (try std.sys.Fs.write("${a}/game.json",std.bytes.of_str(with_params))).is_ok()
+        assert session.apply_script_rollback().is_ok()
+        assert live_number(session,"glow")==2.0f32 && session.tick()==0u32
+        assert session.apply_script_redo().is_ok()
+        assert std.json.encode<std.json.Value>(session.last_live_swap).contains("\"poseMode\":\"authored\"")
+    }
+}
+
+
+test "live_stdin: packaged UI replacement retains live controls and commits presentation atomically" {
+    provide { std.sys.SystemFs } {
+        let tmp = "/tmp/pe-test-live-ui-state"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        assert write_live_fixture(tmp,"ui-live","1","dark")
+        let read = read_folder(tmp)
+        let ui = PlayerUi.new(read.project)
+        let pkg = interface.Package.empty()
+        let jsx = "function view(u){return <screen><text>Slot</text></screen>}"
+        let code = interface.jsx_transform(jsx) catch { _ => { assert false; return } }
+        let cb: [u8] = code
+        pkg.code.push_bytes(cb)
+        let .Ok((_,font)) = load_system_font_bytes() else { assert false; return }
+        assert (try pkg.add_font("system",move font)).is_ok()
+        pkg.config.initial = script_step_options("{\"n\":1}")
+        pkg.config.presentation = script_step_options("{\"opacity\":1}")
+        let a = pkg.encode_pui("") catch { _ => { assert false; return } }
+        if ui.swap_pui_bytes(a.view_of()) is .Err(why) {
+            std.test.assert_eq("first UI",why,"")
+            return
+        }
+        assert ui.script_rt.active && ui.script_rt.state.encode()=="{\"n\":1}"
+        ui.script_rt.state = script_step_options("{\"n\":7}")
+        ui.surface.router.input.focus = "field"
+        let _ = ui.surface.router.input.text.insert("field","partly typed")
+        pkg.config.theme = "light"
+        pkg.config.initial = script_step_options("{\"n\":2}")
+        pkg.config.presentation = script_step_options("{\"opacity\":0.5}")
+        let b = pkg.encode_pui("") catch { _ => { assert false; return } }
+        assert ui.swap_pui_bytes(b.view_of()).is_ok()
+        assert ui.surface.package.config.theme=="light"
+        assert ui.script_rt.state.encode()=="{\"n\":7}"
+        assert ui.surface.router.input.focus=="field"
+        assert ui.surface.router.input.text.get_cloned("field")==.Some("partly typed")
+        assert ui.presentation.encode()=="{\"opacity\":0.5}"
+        let rev = ui.surface.revision
+        assert ui.swap_pui_bytes(std.bytes.of_str("not a package")).is_err()
+        assert ui.surface.revision==rev && ui.script_rt.state.encode()=="{\"n\":7}"
+        assert ui.surface.router.input.focus=="field" && ui.presentation.encode()=="{\"opacity\":0.5}"
+        assert ui.apply_project_ui(read.project).is_ok()
+        assert !ui.script_rt.active && ui.presentation.encode()=="{}"
+        assert ui.surface.router.input.text.get_cloned("field")==.Some("partly typed")
+    }
+}
+
+test "live_stdin: damaged sealed scenery cannot publish state, a receipt or history" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
+        let dir = "/tmp/pe-test-live-bad-scenery"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let a = "${dir}/a"
+        let b = "${dir}/b"
+        assert write_live_fixture(a,"yard","1","dark")
+        assert write_live_fixture(b,"yard","9","light")
+        let game = text_or("${b}/game.json","")
+        let scene = text_or("${b}/scenes/main.scene.json","")
+        let code = text_or("${b}/scripts/game.venom","")
+        let words = "{\"game\":${game},\"scene\":${scene}}"
+        let world_sha = pe_codec.sha256_str(words)
+        let code_sha = pe_codec.sha256_str(code)
+        let broken = pe_codec.sha256_str("[]")
+        let pins = "{\"world.json\":{\"bytes\":${words.len()},\"sha256\":\"${world_sha}\"},\"orders.venom\":{\"bytes\":${code.len()},\"sha256\":\"${code_sha}\"},\"scenery.json\":{\"bytes\":2,\"sha256\":\"${broken}\"}}"
+        let man = "{\"schema\":1,\"kind\":\"local-native\",\"build\":\"broken\",\"files\":${pins}}"
+        assert (try std.sys.Fs.write("${b}/manifest.json",std.bytes.of_str(man))).is_ok()
+        assert (try std.sys.Fs.write("${b}/world.json",std.bytes.of_str(words))).is_ok()
+        assert (try std.sys.Fs.write("${b}/orders.venom",std.bytes.of_str(code))).is_ok()
+        assert (try std.sys.Fs.write("${b}/scenery.json",std.bytes.of_str("{}"))).is_ok()
+        let live = PlaySession.open(a,read_folder(a),"${dir}/data","first",0u64)
+        live.live_format = .Some(.Bc7)
+        let digest = live.digest()
+        let receipt = live.last_live_swap.encode()
+        let .Err(why) = live.live_swap(b) else { assert false; return }
+        if !why.contains("scenery.json") { std.test.assert_eq("missing scenery pin error",why,"") }
+        assert live.digest()==digest && live.build=="first" && live.last_live_swap.encode()==receipt
+        assert live.live_history.is_empty() && live.live_redo.is_empty()
+        assert !live.scene_reload_needed && live.live_scene is .None
+    }
+}
+
+test "live_stdin: unsealed UI compiles JSX, prevents commands during mount and restores later faults" {
+    provide { std.sys.SystemFs } {
+        let dir = "/tmp/pe-test-live-local-entries"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert write_live_fixture(dir,"ui-live","1","dark")
+        let config = r#"{"version":1,"initial":{"score":2},"presentation":{"opacity":1}}"#
+        let a = r#"function view(u) { return <screen><text id="before">First</text></screen> }"#
+        let b = r#"function view(u) { return <screen><text id="after">Second</text></screen> }"#
+        let c = r#"function view(u) { command("quit"); return <screen/> }"#
+        let path = "${dir}/ui/game.jsx"
+        assert (try std.sys.Fs.write("${dir}/ui/config.json",std.bytes.of_str(config))).is_ok()
+        assert (try std.sys.Fs.write(path,std.bytes.of_str(a))).is_ok()
+        let .Ok(first) = read_live_target(dir) else { assert false; return }
+        let ui = PlayerUi.new(first.reading.project)
+        let .Some(bytes) = first.ui_bytes else { assert false; return }
+        assert ui.install_pui(bytes.view_of(),true).is_ok()
+        assert !ui.surface.can_rollback() && ui.script_rt.active
+        let settings = PlayerSettings.default()
+        assert ui.update_scripted(interface.j_empty_obj(),settings,320u32,180u32,1.0f32,30.0f32).is_ok()
+        assert ui.surface.tree.find_index("before") is .Some(_)
+        let open = snapshot_for_opened_root(dir,"opened",first.reading.project,"")
+        assert open.ui_sha==first.snap.ui_sha
+        assert read_live_checkpoint(open).is_ok()
+        ui.script_rt.state = script_step_options("{\"score\":7}")
+        assert (try std.sys.Fs.write(path,std.bytes.of_str(b))).is_ok()
+        assert read_live_checkpoint(open).is_err()
+        let .Ok(second) = read_live_target(dir) else { assert false; return }
+        assert first.snap.ui_sha!=second.snap.ui_sha && first.snap.build!=second.snap.build
+        let .Some(y) = second.ui_bytes else { assert false; return }
+        assert ui.swap_pui_bytes(y.view_of()).is_ok()
+        assert ui.surface.tree.find_index("after") is .Some(_)
+        assert interface.j_get_u64(ui.script_rt.state,"score")==.Some(7u64)
+        let revision = ui.surface.revision
+        assert (try std.sys.Fs.write(path,std.bytes.of_str(c))).is_ok()
+        let .Ok(third) = read_live_target(dir) else { assert false; return }
+        let .Some(z) = third.ui_bytes else { assert false; return }
+        let .Err(why) = ui.swap_pui_bytes(z.view_of()) else { assert false; return }
+        assert why.contains("emit commands")
+        assert ui.surface.revision==revision && ui.surface.tree.find_index("after") is .Some(_)
+        assert !ui.surface.has_commands()
+        assert ui.rollback_scripted("failed branch").is_ok()
+        assert ui.surface.tree.find_index("before") is .Some(_)
+        assert ui.surface.revision<revision && !ui.surface.can_rollback()
+        assert interface.j_get_u64(ui.script_rt.state,"score")==.Some(7u64)
+        assert ui.update_scripted(interface.j_empty_obj(),settings,320u32,180u32,1.0f32,60.0f32).is_ok()
+        assert ui.surface.tree.find_index("before") is .Some(_)
+        let invalid = r#"{"version":1,"images":{"unsafe":"../outside.png"}}"#
+        assert (try std.sys.Fs.write("${dir}/ui/config.json",std.bytes.of_str(invalid))).is_ok()
+        assert read_live_target(dir).is_err()
+    }
+}
+
+test "live_stdin: scripted UI commands are ordered, repeated, recorded once and reset with devices" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, std.sys.Threads.Live, std.sys.SystemStdio, pe.ffi.sdl3.Sdl3Raw } {
+        let dir = "/tmp/pe-test-live-input-pulses"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert write_live_fixture(dir,"ui-pulses","1","dark")
+        let read = read_folder(dir)
+        let devices = DeviceInput.new(controls_of(read.project),true)
+        let session = PlaySession.open(dir,read,"${dir}/data","active",1000u64)
+        assert session.has_started()
+        session.paused = false
+        session.mode = "playing"
+        let spk = SoundOutput.open(.File,quiet_plan(),sound.SoundPrefs.new())
+        defer { SoundOutput.close(move spk) }
+        let program = r#"
+            function view(u) { return [] }
+            function handle(e,s,u) {
+                send({kind:"old"})
+                command("start")
+                send({kind:"start"})
+                emit("old")
+                return {chosen:4}
+            }
+        "#
+        let pkg = interface.Package.empty()
+        pkg.code = std.bytes.of_str(program)
+        let script = UiScriptRuntime.from_package(pkg)
+        let commands = script.eval_handle(interface.j_empty_obj(),interface.j_empty_obj())
+        assert commands.len()==4u64 && interface.j_get_u64(script.state,"chosen")==.Some(4u64)
+        for cmd in commands { devices.menu_command(cmd) }
+        devices.let_go()
+        devices.let_go()
+        assert devices.menu.pending()
+        assert devices.menu.input("fire","0")
+        assert devices.menu.input("fire","1")
+        assert session.step_turn(0u64,mut devices,false,mut spk,1000u64)==0u32
+        assert devices.menu.pending()
+        assert session.step_turn(35_000_000u64,mut devices,false,mut spk,35_001_000u64)==2u32
+        assert !devices.menu.pending()
+        let .Some(run) = session.run else { assert false; return }
+        assert session.fault.is_empty()
+        let n = run.inputs.commands.len()
+        assert n >= 2u64
+        let one = run.inputs.commands[n-2u64].input_json
+        let two = run.inputs.commands[n-1u64].input_json
+        assert one.contains("\"uiEvents\":[{\"kind\":\"start\"}]") && one.contains("\"fire\":1") && !one.contains("old")
+        assert !two.contains("uiEvents") && !two.contains("fire") && !two.contains("old")
+    }
+}
+
+priv fn ui_fixture_root(name: str) -> str needs { std.sys.Fs } {
+    let root = "tests/fixtures/${name}.ui"
+    if std.sys.Fs.exists("${root}/game.jsx") catch { _ => false } { return root }
+    "../../${root}"
+}
+
+test "live_stdin: actual Folio inventory mounts keyed rows, selection and ordered menu records" {
+    provide { std.sys.SystemFs } {
+        let .Ok((pkg,_,_)) = load_project_ui_package(ui_fixture_root("folio")) else { assert false; return }
+        let rt = UiScriptRuntime.from_package(pkg)
+        let model = script_step_options(r#"{"phase":"playing","state":{"stamps":1}}"#)
+        let start = rt.eval_handle(script_step_options(r#"{"action":"begin"}"#),model)
+        assert start.len()==1u64 && interface.j_get_str(start[0u64],"name")==.Some("start")
+        let (roots,cmds) = rt.eval_view(model)
+        std.test.assert_eq("Folio menu view",rt.error,"")
+        assert cmds.is_empty() && roots.len()==2u64
+        let window = interface.j_get(rt.windows,"volumes")
+        assert interface.j_get_u64(window,"total")==.Some(120u64)
+        assert interface.j_get_u64(window,"from")==.Some(0u64)
+        assert interface.j_get_u64(window,"to")==.Some(6u64)
+        assert roots[1u64].children[1u64].children.len()==7u64
+        let first = roots[1u64].children[1u64].children[0u64]
+        assert interface.j_get_str(first.props,"virtualKey")==.Some("1")
+        assert interface.j_get_str(first.props,"id")==.Some("book-1")
+        assert first.children[1u64].text == "Tidelines"
+        rt.frame = script_step_options(r#"{"scroll":{"volumes":600}}"#)
+        let (_,_) = rt.eval_view(model)
+        assert interface.j_get_u64(interface.j_get(rt.windows,"volumes"),"from")==.Some(9u64)
+        let place = rt.eval_handle(script_step_options(r#"{"action":"place","detail":{"from":"book-14"}}"#),model)
+        assert interface.j_get_u64(rt.state,"chosen")==.Some(14u64)
+        assert place.len()==1u64 && interface.j_get_u64(interface.j_get(place[0u64],"event"),"volume")==.Some(14u64)
+        let stamp = rt.eval_handle(script_step_options(r#"{"action":"stamp"}"#),model)
+        assert stamp.len()==1u64 && interface.j_get_str(stamp[0u64],"name")==.Some("stamp")
+        assert interface.j_get_u64(stamp[0u64],"value")==.Some(1u64)
+    }
+}
+
+test "live_stdin: actual Toolkit handle moves items across collections and preserves nested state" {
+    provide { std.sys.SystemFs } {
+        let .Ok((pkg,_,_)) = load_project_ui_package(ui_fixture_root("toolkit")) else { assert false; return }
+        let rt = UiScriptRuntime.from_package(pkg)
+        let event = script_step_options(r#"{"action":"move","detail":{"data":{"list":"bag","index":1}},"value":{"list":"belt","index":0}}"#)
+        let _ = rt.eval_handle(event,interface.j_empty_obj())
+        std.test.assert_eq("Toolkit handle",rt.error,"")
+        let .List { items: bag } = interface.j_get(rt.state,"bag") else { assert false; return }
+        let .List { items: belt } = interface.j_get(rt.state,"belt") else { assert false; return }
+        assert bag[1u64].as_str()==.Some("knife") && belt[0u64].as_str()==.Some("lamp")
+        assert interface.j_get_str(rt.state,"log")==.Some("lamp moved to the belt")
+        let (roots,_) = rt.eval_view(interface.j_empty_obj())
+        std.test.assert_eq("Toolkit view",rt.error,"")
+        assert roots.len()==1u64 && !roots[0u64].children.is_empty()
+        let settings = rt.eval_handle(script_step_options(r#"{"action":"size","detail":{"value":"1.25"}}"#),interface.j_empty_obj())
+        assert settings.len()==1u64 && interface.j_get_f64(interface.j_get(settings[0u64],"data"),"textScale")==.Some(1.25)
+    }
+}
+
+test "live_stdin: invalid desktop programs and late handlers never publish failed commands or state" {
+    provide { std.sys.SystemFs } {
+        assert !UiScript.parse("function view(").has_view
+        assert !UiScript.parse("function view(){return []} /*").has_view
+        let dir = "/tmp/pe-test-live-ui-events"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert write_live_fixture(dir,"ui-events","1","dark")
+        let path = "${dir}/ui/game.jsx"
+        let before = r#"function view(u){ return <screen><text id="before">Original</text></screen> }"#
+        let broken = r#"
+            function handle(e,s){s.chosen=9; command("quit"); throw new Error("late handler")}
+            function view(u){return <screen><button id="fault" onPress="fail" autofocus>Test</button></screen>}
+        "#
+        assert (try std.sys.Fs.write(path,std.bytes.of_str(before))).is_ok()
+        let .Ok(first) = read_live_target(dir) else { assert false; return }
+        let ui = PlayerUi.new(first.reading.project)
+        let .Some(bytes) = first.ui_bytes else { assert false; return }
+        assert ui.install_pui(bytes.view_of(),true).is_ok()
+        ui.script_rt.state = script_step_options("{\"chosen\":2}")
+        assert ui.update_scripted(interface.j_empty_obj(),PlayerSettings.default(),320u32,180u32,1.0f32,30.0f32).is_ok()
+        assert (try std.sys.Fs.write(path,std.bytes.of_str(broken))).is_ok()
+        let .Ok(second) = read_live_target(dir) else { assert false; return }
+        let .Some(replacement) = second.ui_bytes else { assert false; return }
+        assert ui.swap_pui_bytes(replacement.view_of()).is_ok()
+        assert ui.surface.tree.find_index("fault") is .Some(_)
+        let cmds = ui.route_event(script_step_options(r#"{"type":"activate","node":"fault"}"#),interface.j_empty_obj())
+        assert cmds.is_empty() && !ui.surface.has_commands()
+        assert ui.notice.contains("late handler")
+        assert !ui.surface.can_rollback()
+        assert ui.surface.tree.find_index("before") is .Some(_)
+        assert interface.j_get_u64(ui.script_rt.state,"chosen")==.Some(2u64)
+    }
+}
+
+test "live_stdin: UI handlers retain local and global data and use returned state" {
+    let pkg = interface.Package.empty()
+    pkg.code = std.bytes.of_str(r#"
+        const unit = 2
+        function view(u) { return [] }
+        function handle(event,s,u) {
+            const settings = local("settings",{taps:0})
+            settings.taps++
+            s.value += unit
+            emit("clicks",settings.taps)
+            send({title:t("button","fallback")})
+            return {...s,value:s.value+1,active:true}
+        }
+    "#)
+    let rt = UiScriptRuntime.from_package(pkg)
+    rt.frame = script_step_options(r#"{"strings":{"button":"Translated"}}"#)
+    rt.state = script_step_options(r#"{"value":4,"name":"old"}"#)
+    for i in 1u64..3u64 {
+        let cmds = rt.eval_handle(interface.j_empty_obj(),interface.j_empty_obj())
+        assert cmds.len()==2u64 && interface.j_get_u64(cmds[0u64],"value")==.Some(i)
+        assert interface.j_get_str(interface.j_get(cmds[1u64],"event"),"title")==.Some("Translated")
+        assert interface.j_get_u64(rt.state,"value")==.Some(4u64 + 3u64*i)
+        assert interface.j_get_str(rt.state,"name")==.Some("old")
+    }
+}
+
+test "live_stdin: authored controls receive touch, wheel, modifier and field input at display scale" {
+    provide { std.sys.SystemFs, pe.ffi.sdl3.Sdl3Raw } {
+        let dir = "/tmp/pe-test-live-input-sdl"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert write_live_fixture(dir,"ui-input","1","dark")
+        let read = read_folder(dir)
+        let ui = PlayerUi.new(read.project)
+        let seen = pe.ffi.sdl3.PeSdlWindowState {
+            flags: pe.ffi.sdl3.SEEN_FOCUSED, pixel_w: 960u32, pixel_h: 540u32, logical_w: 960u32, logical_h: 540u32,
+            pos_x: 0i32, pos_y: 0i32, scale: 1.5f32, mode: pe.ffi.sdl3.MODE_WINDOWED, refresh_hz: 60.0f32,
+        }
+        let ev = pe.ffi.sdl3.PeSdlEvent {
+            kind: pe.ffi.sdl3.EV_MOUSE_WHEEL, mods: pe.ffi.sdl3.MOD_CTRL, timestamp_ns: 0u64, id_a: 0i64, id_b: 0i64,
+            x: 210.0f64, y: 45.0f64, dx: 0.0f64, dy: -125.0f64, text_len: 0u32, extra: 0u32, text: [0u8;64],
+        }
+        let (ate,wheel) = ui.script_input(ev,seen,false,false)
+        let .Some(w) = wheel else { assert false; return }
+        assert ate && interface.j_get_str(w,"type")==.Some("wheel")
+        assert interface.j_get_f64(w,"x")==.Some(140.0) && interface.j_get_f64(w,"delta")==.Some(-125.0)
+        assert interface.j_get_flag(w,"control")
+        ev.kind = pe.ffi.sdl3.EV_FINGER_DOWN
+        ev.x = 0.5
+        ev.y = 0.25
+        ev.id_b = 19i64
+        let (_,pointer) = ui.script_input(ev,seen,false,false)
+        let .Some(touch) = pointer else { assert false; return }
+        assert interface.j_get_str(touch,"device")==.Some("touch")
+        assert interface.j_get_f64(touch,"x")==.Some(320.0) && interface.j_get_f64(touch,"y")==.Some(90.0)
+        assert interface.j_get_u64(touch,"id")==.Some(19u64)
+        ev.kind = pe.ffi.sdl3.EV_MOUSE_DOWN
+        ev.id_b = 0i64
+        ev.extra = 3u32
+        let (_,mouse) = ui.script_input(ev,seen,false,false)
+        let .Some(click) = mouse else { assert false; return }
+        assert interface.j_get_u64(click,"clicks")==.Some(3u64)
+        let (_,captured) = ui.script_input(ev,seen,false,true)
+        assert captured is .None
+        let _ = ui.text_entry.move_to("notes")
+        ev.kind = pe.ffi.sdl3.EV_TEXT_INPUT
+        ev.mods = 0u32
+        ev.text_len = 3u32
+        let bytes: [u8] = "日"
+        for i in 0u64..3u64 { ev.text[i] = bytes[i] }
+        let (used,text) = ui.script_input(ev,seen,false,false)
+        let .Some(write) = text else { assert false; return }
+        assert used && interface.j_get_str(write,"node")==.Some("notes") && interface.j_get_str(write,"text")==.Some("日")
+        ev.kind = pe.ffi.sdl3.EV_KEY_DOWN
+        ev.id_a = 42i64
+        let (taken,edit) = ui.script_input(ev,seen,true,false)
+        let .Some(back) = edit else { assert false; return }
+        assert taken && interface.j_get_str(back,"key")==.Some("Backspace")
+    }
+}
+
+test "live_stdin: start and restart honor seed, seat and speed and reset active commands" {
+    let seed = LaunchSeed { entropy: 8299u32 }
+    assert seed.select(.Null,42u32)==42u32
+    assert seed.select(interface.j_u64(0u64),42u32)==0u32
+    assert seed.selected is .None
+    let stable = seed.select(interface.j_str("session"),42u32)
+    assert stable==8299u32
+    assert seed.select(interface.j_u64(4294967295u64),42u32)==4294967295u32
+    assert seed.select(interface.j_str("session"),1u32)==stable
+    assert seed.select(.Null,42u32)==42u32
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, std.sys.Threads.Live, std.sys.SystemStdio, pe.ffi.sdl3.Sdl3Raw } {
+        let dir = "/tmp/pe-test-live-restart-input"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert write_live_fixture(dir,"ui-restart","1","dark")
+        let project = read_folder(dir).project
+        let devices = DeviceInput.new(controls_of(project),true)
+        let session = PlaySession.open(dir,read_folder(dir),"${dir}/data","active",1000u64)
+        assert session.has_started()
+        let audio = SoundOutput.open(.File,quiet_plan(),sound.SoundPrefs.new())
+        defer { SoundOutput.close(move audio) }
+        session.queue_launch("start",script_step_options(r#"{"seed":46,"seat":3}"#))
+        flush_desktop_ops(mut session,project,mut devices,mut audio,1000u64,false)
+        if session.run is .Some(r) {
+            assert r.state.seed==46u32 && r.state.player==3u8
+            assert r.initial.seed==46u32 && r.initial.player==3u8
+        } else { assert false }
+        session.set_speed(script_step_options(r#"{"rate":20}"#))
+        assert session.speed==16.0f64
+        session.set_speed(script_step_options(r#"{"rate":-1}"#))
+        assert session.speed==0.1f64
+        session.set_speed(script_step_options(r#"{"rate":0}"#))
+        assert session.speed==1.0f64
+        session.set_speed(script_step_options(r#"{"rate":2}"#))
+        assert session.step_turn(35_000_000u64,mut devices,false,mut audio,35_001_000u64)==4u32
+        session.queue_launch("restart",script_step_options(r#"{"seed":"session"}"#))
+        flush_desktop_ops(mut session,project,mut devices,mut audio,35_001_000u64,false)
+        assert session.speed==1.0f64 && session.tick()==0u32
+        if session.run is .Some(r) {
+            assert r.state.seed>0u32 && session.launch_seed.selected==.Some(r.state.seed)
+            assert r.state.player==3u8 && r.inputs.commands.is_empty()
+        } else { assert false }
+        session.queue_launch("menu",interface.j_empty_obj())
+        flush_desktop_ops(mut session,project,mut devices,mut audio,35_001_000u64,false)
+        assert session.mode=="menu"
+        if session.run is .Some(r) {
+            assert r.state.seed==project.game.seed && r.state.player==0u8
+        } else { assert false }
+    }
+}
+
+test "live_stdin: openings, cancellation, deferred actions, exported files and playback preserve the exact input tape" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw,
+              std.Unsafe, std.sys.Threads.Live, std.sys.SystemStdio, pe.ffi.sdl3.Sdl3Raw } {
+        let root="/tmp/pe-desktop-opening-${std.sys.Process.pid()}"
+        let _=try std.sys.Fs.remove_tree(root)
+        defer { let _=try std.sys.Fs.remove_tree(root) }
+        assert write_live_fixture(root,"opening","1","dark")
+        let project=read_folder(root).project
+        let devices=DeviceInput.new(controls_of(project),true)
+        let folder="${root}/user-data/long enough for a path crossing several SDL input chunks/recording with unicode η"
+        let session=PlaySession.open(root,read_folder(root),folder,"live",0u64)
+        let audio=SoundOutput.open(.File,quiet_plan(),sound.SoundPrefs.new())
+        defer { SoundOutput.close(move audio) }
+        session.queue_launch("start",script_step_options(r#"{"seed":63,"seat":0}"#))
+        flush_desktop_ops(mut session,project,mut devices,mut audio,2u64,false)
+        assert session.step_turn(100_000_000u64,mut devices,false,mut audio,100_000_002u64)==6u32
+        let saved=session.digest()
+        assert session.save_slot("original",110_000_000u64).is_ok()
+        assert session.export_recording("original").is_ok()
+        let .Some(path)=interface.j_get_str(session.persistence,"exported") else { assert false; return }
+        assert path.len()>64u64 && path.ends_with("-6.recording.json")
+        assert session.step_turn(50_000_000u64,mut devices,false,mut audio,150_000_002u64)==3u32
+        let active=session.digest()
+        let previous_ui=session.ui.snapshot_json()
+        let .Some(previous)=session.saves.open("original") else {assert false;return}
+        let broken=move previous.played
+        broken.interface=.Some(r#"{"version":999,"state":{"text":"wrong"}}"#)
+        assert session.saves.commit("wrong-ui",move broken).is_ok()
+        assert session.load_slot("wrong-ui",mut audio,151_000_000u64).is_err()
+        assert session.tick()==9u32 && session.digest()==active
+        assert session.ui.snapshot_json()==previous_ui
+        assert session.saves.openable("wrong-ui") is .Some(_)
+        assert session.begin_opening("original","original",false,.None).is_ok()
+        assert !session.is_playing()
+        assert session.finish_opening(mut audio,170_000_000u64,0u64) is .Ok(.None)
+        let opening=session.opening_value()
+        assert interface.j_get_str(opening,"kind")==.Some("load")
+        assert interface.j_get_u64(opening,"tick")==.Some(1u64)
+        assert interface.j_get_u64(opening,"ticks")==.Some(6u64)
+        session.queue_open("original",false)
+        assert session.ops.is_empty()
+        session.ops.push(.Seek { tick:3u32 })
+        session.ops.push(.Save { slot:"discarded" })
+        session.cancel_opening()
+        assert session.ops.is_empty() && session.opening.is_empty()
+        assert session.digest()==active && session.tick()==9u32 && session.is_playing()
+        assert session.saves.open("discarded") is .None
+
+        assert session.begin_opening("original","original",false,.None).is_ok()
+        session.waiting.push(.Seek {tick:3u32})
+        session.waiting.push(.Save {slot:"deferred"})
+        session.update_opening(mut devices,mut audio,180_000_000u64,100_000_000u64)
+        assert session.tick()==3u32
+        let .Some(deferred)=session.saves.open("deferred") else { assert false;return }
+        assert deferred.played.tick==3u64
+        assert session.seek_to(6u32,mut audio,190_000_000u64).is_ok()
+        assert session.digest()==saved
+        assert session.seek_to(7u32,mut audio,195_000_000u64).is_err()
+        assert session.digest()==saved
+        let .Ok(restored)=session.load_slot("original",mut audio,210_000_000u64) else { assert false; return }
+        assert restored.sidecar_verified && !restored.from_other_version
+        session.import_replay=true
+        let bytes:[u8]=path
+        let offset=0u64
+        while offset<bytes.len() {
+            let length=std.num.min<u64>(64u64,bytes.len()-offset)
+            let ev=pe.ffi.sdl3.PeSdlEvent {
+                kind:pe.ffi.sdl3.EV_DROP_FILE, mods:0u32, timestamp_ns:0u64, id_a:0i64, id_b:0i64,
+                x:0.0f64, y:0.0f64, dx:0.0f64, dy:0.0f64, text_len:length.to_u32(), extra:0u32, text:[0u8;64]
+            }
+            for i in 0u64..length { ev.text[i]=bytes[offset+i] }
+            offset+=length
+            ev.id_b=if offset<bytes.len() { 1i64 } else { 0i64 }
+            session.drop_event(ev)
+            if ev.id_b!=0i64 { assert session.ops.is_empty() }
+        }
+        assert session.ops.len()==1u64 && session.drop_parts.is_empty() && !session.import_replay
+        flush_desktop_ops(mut session,project,mut devices,mut audio,220_000_000u64,false)
+        assert session.mode=="replay" && session.tick()==0u32
+        let before=session.next_input_id
+        assert session.step_turn(200_000_000u64,mut devices,false,mut audio,420_000_000u64)==6u32
+        assert session.mode=="paused" && session.paused
+        assert session.next_input_id==before && session.digest()==saved
+        assert (try std.sys.Fs.write(path,std.bytes.of_str("invalid file"))).is_ok()
+        assert session.open_drop(path,false).is_err()
+        assert session.mode=="paused" && session.digest()==saved
+    }
+}
+
+test "live_stdin: presentation cameras validate the whole lens without changing gameplay or saves" {
+    provide { std.sys.SystemFs, pe.ffi.sdl3.Sdl3Raw, std.sys.Threads.Live } {
+        let dir="/tmp/pe-camera-commands"
+        let _=try std.sys.Fs.remove_tree(dir)
+        defer {let _=try std.sys.Fs.remove_tree(dir)}
+        assert write_live_fixture(dir,"live-camera","1","light")
+        let session=PlaySession.open(dir,read_folder(dir),"${dir}/data","current",0u64)
+        session.mode="playing"
+        let before=session.digest()
+        assert session.set_view(script_step_options(r#"{"id":"camera","cut":true}"#)).is_ok()
+        assert session.camera_cut && !session.follows_default
+        let .Some(named)=session.presentation_lens() else {assert false;return}
+        assert named.lens.fov==50.0f32 && named.lens.eye[1]==3.0f32
+        let valid=script_step_options(r#"{"lens":{"eye":[4,3,10],"target":[1,2,3],"fov":82,"nearMeters":0.4,"farMeters":1100,"focus":5,"roll":-1.5,"grade":{"curve":"neutral","stops":1,"autoExposure":{"speed":9}},"optics":{"aperture":3,"focusMeters":8,"shutterAngle":70}}}"#)
+        if session.set_view(valid) is .Err(why) { std.test.assert_eq("valid override",why,"");return }
+        let .Some(view)=session.presentation_lens() else {assert false;return}
+        assert view.lens.fov==82.0f32 && view.lens.near_meters==.Some(0.4f32)
+        assert view.optics is .Some(opt) && opt.shutter_angle==70.0f32 && opt.focus_meters==8.0f32
+        assert view.grade is .Some(grade) && grade.stops==1.0f32 && grade.curve==.Neutral
+        assert world.PresentationLens.read(view.value().encode())==.Ok(view)
+        assert !session.camera_cut
+        let active=session.camera_json()
+        for invalid in [
+            r#"{"lens":{"eye":[1,2,3],"target":[1,2,3],"fov":40}}"#,
+            r#"{"lens":{"eye":[0,1,2],"target":[1,2,3],"fov":4}}"#,
+            r#"{"lens":{"eye":[0,1,2],"target":[1,2,3],"fov":40,"nearMeters":2,"farMeters":1}}"#,
+            r#"{"lens":{"eye":[0,1,2],"target":[1,2,3],"fov":40,"grade":{"gamma":0}}}"#,
+            r#"{"lens":{"eye":[0,1,2],"target":[1,2,3],"fov":40,"optics":{"aperture":0.1}}}"#,
+        ] {
+            assert session.set_view(script_step_options(invalid)).is_err()
+            assert session.camera_json()==active && session.digest()==before
+        }
+        let audio=SoundOutput.open(.File,quiet_plan(),sound.SoundPrefs.new())
+        defer {SoundOutput.close(move audio)}
+        assert session.save_slot("view",3u64).is_ok()
+        assert session.set_view(interface.j_empty_obj()).is_ok()
+        assert session.presentation_lens() is .None && session.follows_default
+        assert session.load_slot("view",mut audio,4u64).is_ok()
+        assert session.presentation_lens()==.Some(view)
+        assert session.digest()==before
+    }
+}
+
+test "live_stdin: menu axes, key assignments, viewport settings and unbind are atomic" {
+    provide { std.sys.SystemFs } {
+        let dir="/tmp/pe-control-remap"
+        let _=try std.sys.Fs.remove_tree(dir)
+        defer {let _=try std.sys.Fs.remove_tree(dir)}
+        assert write_live_fixture(dir,"remap","1","light")
+        let session=PlaySession.open(dir,read_folder(dir),"${dir}/data","current",0u64)
+        let source=r#"{"move":true,"look":false}"#
+        let .Ok(plan)=world.ControlPlan.resolve(source,"{}") else {assert false;return}
+        let source_map=plan.mapping_json()
+        let devices=DeviceInput.new(move plan,true)
+        devices.layout=source.clone()
+        let folder=SaveFolder.new("${dir}/controls")
+        session.ui.ask_binding(mut devices,script_step_options(r#"{"listen":true,"ref":"moveY+"}"#))
+        assert session.ui.rebinding==.Some("moveY+")
+        session.ui.ask_binding(mut devices,script_step_options(r#"{"ref":"moveY+","key":"KeyF"}"#))
+        assert devices.binding_error.is_empty() && session.ui.rebinding is .None
+        let changed=devices.input.plan.mapping_json()
+        assert source_map!=changed && changed.contains("KeyF")
+        assert devices.change_controls(script_step_options(r#"{"ref":"unknown","key":"KeyB"}"#)).is_err()
+        assert devices.change_controls(script_step_options(r#"{"ref":"moveX+","key":"KeyF"}"#)).is_err()
+        std.test.assert_eq("rejection preserved controls",devices.input.plan.mapping_json(),changed)
+        devices.commit_controls(folder,"remap")
+        assert devices.binding_mode=="persistent"
+        let .Ok(base)=world.ControlPlan.resolve(source,"{}") else {assert false;return}
+        let next=DeviceInput.new(move base,true)
+        next.layout=source
+        assert next.load_bindings(folder,"remap")==1u64
+        std.test.assert_eq("persisted controls",next.input.plan.mapping_json(),changed)
+        assert next.change_controls(script_step_options(r#"{"ref":"moveY+","key":null}"#)).is_ok()
+        assert next.input.plan.mapping_json()==source_map
+        assert !next.axis_from_menu(script_step_options(r#"{"name":"bad/id","value":1}"#))
+        assert next.axis_from_menu(script_step_options(r#"{"name":"moveX","value":-1.5}"#))
+        let offer=next.offer(true,false,false)
+        assert offer.held.get_cloned("moveX")==.Some(-1.0f64)
+        assert next.axis_from_menu(script_step_options(r#"{"name":"moveX","value":0}"#))
+        let display=script_step_options(r#"{"locale":"nl","theme":"night","textScale":1.6,"contrast":true,"reducedMotion":true,"variables":{"ink":"stone"}}"#)
+        session.ui.apply_display_settings(display)
+        let vp=interface.Viewport.default()
+        desktop_viewport_settings(mut vp,session.ui.viewport_preferences)
+        assert vp.locale=="nl" && vp.theme=="night" && vp.text_scale==1.6f32
+        assert vp.reduced_motion && vp.contrast && vp.variables.get_cloned("ink")==.Some("stone")
+        session.ui.apply_display_settings(script_step_options(r#"{"locale":"en","textScale":0}"#))
+        assert interface.j_get_str(session.ui.viewport_preferences,"locale")==.Some("nl")
+    }
+}
+
+
+test "live_stdin: persisted cursor, haptics, bus settings and timed captions use the running mixer" {
+    provide { std.sys.SystemFs, pe.ffi.sdl3.Sdl3Raw, std.sys.Threads.Live } {
+        let root="/tmp/pe-live-menu-audio"
+        let _=try std.sys.Fs.remove_tree(root)
+        defer { let _=try std.sys.Fs.remove_tree(root) }
+        assert write_live_fixture(root,"menu-audio","1","dark")
+        let folder=SaveFolder.new("${root}/data")
+        let session=PlaySession.open(root,read_folder(root),"${root}/data","edition",0u64)
+        let initial=session.settings.audio_model()
+        assert interface.j_get_f64(initial,"music")==.Some(0.55f64)
+        assert interface.j_get_f64(initial,"effects")==.Some(0.94f64)
+        assert interface.j_get_f64(initial,"ambient")==.Some(0.78f64)
+        assert interface.j_get_f64(initial,"ui")==.Some(0.7f64)
+        assert interface.j_get_flag(initial,"captions")
+        session.settings.adjust_sound(script_step_options(r#"{"effects":2,"sound":false,"music":-0.3,"ui":0.3,"dialogue":0.7,"captions":false,"language":"nl"}"#))
+        session.settings.rumble_enabled=false
+        session.settings.set_cursor(.Captured,"captured")
+        let response=session.settings.audio_model()
+        assert interface.j_get_str(response,"language")==.Some("nl")
+        assert session.settings.sound.levels==[0.0f64,0.78f64,1.0f64,0.7f64,0.3f64]
+        assert !session.settings.sound.on && !session.settings.captions
+        assert session.settings.save(folder,"menu-audio")
+        let prefs=PlayerSettings.load(folder,"menu-audio")
+        assert prefs.cursor_preference==.Some(.Captured)
+        prefs.set_cursor(.Visible,"default")
+        assert prefs.cursor_preference is .None
+        assert prefs.sound.levels==session.settings.sound.levels && !prefs.captions
+        let devices=DeviceInput.new(controls_of(read_folder(root).project),true)
+        let .Ok(plan)=sound.SoundPlan.read(r#"{"cues":{"hit":{"preset":"boom","caption":"Boom","captionMs":900},"hello":{"preset":"boom","caption":{"en":"Hello","nl":"Hoi"}}}}"#) else {assert false;return}
+        let speaker=SoundOutput.open(.File,move plan,sound.SoundPrefs.new())
+        defer { SoundOutput.close(move speaker) }
+        prefs.apply_to(mut devices,mut speaker)
+        assert !devices.rumble_enabled && !devices.haptics.enabled
+        speaker.menu_sound(script_step_options(r#"{"cue":"hello"}"#))
+        session.take_captions(mut speaker,10_000_000u64)
+        assert speaker.conductor.captions.is_empty()
+        assert interface.j_get_str(session.caption_value(),"nl")==.Some("Hoi")
+        session.take_captions(mut speaker,1_909_000_000u64)
+        assert interface.j_get_str(session.caption_value(),"en")==.Some("Hello")
+        speaker.menu_sound(script_step_options(r#"{"cue":"hit"}"#))
+        session.take_captions(mut speaker,1_910_000_000u64)
+        session.take_captions(mut speaker,2_809_000_000u64)
+        assert session.caption_value().encode()=="\"Boom\""
+        session.take_captions(mut speaker,2_810_000_000u64)
+        assert session.caption_value().encode()=="\"\""
+    }
+}
+
+
+test "live_stdin: a display turn bridges time between ticks without changing input" {
+    provide { std.sys.SystemFs, pe.ffi.sdl3.Sdl3Raw, std.sys.Threads.Live } {
+        let source=r#"{"look":true,"lookDelta":true,"sensitivity":2,"invertY":true,"lookPreview":{"yawRad":1,"pitchRad":0.5,"maxPitchDeg":75}}"#
+        let .Ok(plan)=world.ControlPlan.resolve(source,"{}") else {assert false;return}
+        let devices=DeviceInput.new(move plan,true)
+        let speaker=SoundOutput.open(.File,quiet_plan(),sound.SoundPrefs.new())
+        defer {SoundOutput.close(move speaker)}
+        PlayerSettings.default().apply_to(mut devices,mut speaker)
+        assert devices.input.plan.sensitivity==2.0f64 && devices.input.plan.invert_y
+        devices.input.look(25.0f64,10.0f64,.Captured,true)
+        let before=devices.offer(true,false,true)
+        let turn=DesktopLook {}
+        turn.sample(devices.input.plan.look_preview,before,0u32)
+        let .Some(pending)=turn.display(0.5f32,false) else {assert false;return}
+        assert pending.yaw==0.05f32 && pending.pitch==0.01f32
+        assert devices.input.preview(true)==[0.05f64,0.02f64]
+        turn.sample(devices.input.plan.look_preview,before,1u32)
+        devices.input.commit()
+        assert turn.display(0.0f32,false)==.Some(pending)
+        assert devices.input.preview(true)==[0.0f64,0.0f64]
+        assert turn.display(0.25f32,true) is .None
+        devices.input.look(10.0f64,0.0f64,.Captured,true)
+        let next=devices.offer(true,false,true)
+        turn.sample(devices.input.plan.look_preview,next,0u32)
+        let .Some(mid)=turn.display(0.5f32,false) else {assert false;return}
+        assert mid.yaw==0.045f32 && mid.pitch==0.005f32
+        assert next.once.get_cloned("lookDX")==.Some(0.02f64)
+        turn.sample(devices.input.plan.look_preview,next,2u32)
+        assert turn.display(0.0f32,false) is .None
+    }
+}

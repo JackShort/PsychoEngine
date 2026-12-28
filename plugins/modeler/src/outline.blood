@@ -1,0 +1,234 @@
+/// A photograph's foreground, using alpha when available. Otherwise fit
+/// the slow gradient of a wall to samples around the outside, then flood
+/// from the border. A model mask helps when the photograph cuts an object.
+namespace pe_modeler
+
+struct PhotoMask {
+    width: u64
+    height: u64
+    fill: Vec<bool>
+}
+
+fn PhotoMask.count(m:PhotoMask)->u64 {
+    let n=0u64
+    for yes in m.fill {if yes {n+=1}}
+    n
+}
+
+fn PhotoMask.edge(m:PhotoMask,shift:DVec2)->Vec<DVec2> {
+    let w=m.width
+    let h=m.height
+    let points:Vec<DVec2>=[]
+    for i in 0..m.fill.len() {
+        if !m.fill[i] {continue}
+        let (x,y)=(i%w,i/w)
+        if (x>0 && !m.fill[i-1]) || (x+1<w && !m.fill[i+1]) || (y>0 && !m.fill[i-w]) || (y+1<h && !m.fill[i+w]) {
+            points.push(DVec2.new(x.to_f64()+0.5,y.to_f64()+0.5)-shift)
+        }
+    }
+    move points
+}
+
+fn PhotoMask.overlap(a:PhotoMask,b:PhotoMask)->f64 {
+    let both=0u64
+    let either=0u64
+    for i in 0..a.fill.len() {
+        if a.fill[i] && b.fill[i] {both+=1}
+        if a.fill[i] || b.fill[i] {either+=1}
+    }
+    both.to_f64()/std.num.max(1u64,either).to_f64()
+}
+
+@derive(Copy)
+priv struct WallSample {
+    i: u64
+    x: f64
+    y: f64
+    rgb: DVec3
+}
+
+@derive(Copy)
+priv struct WallFit {
+    flat: DVec3
+    across: DVec3
+    down: DVec3
+}
+
+priv fn wall_span(x:u64,n:u64)->f64 {(x.to_f64()+0.5)/n.to_f64()*2.0-1.0}
+priv fn wall_color(pic:Picture,i:u64)->DVec3 {
+    DVec3.new(pic.rgba[i*4].to_f64(),pic.rgba[i*4+1].to_f64(),pic.rgba[i*4+2].to_f64())
+}
+priv fn wall_gap(a:DVec3,b:DVec3)->f64 {kernel.max_element(kernel.abs3(a-b))}
+priv fn WallFit.far(g:WallFit,x:f64,y:f64,rgb:DVec3)->f64 {wall_gap(g.flat+g.across*x+g.down*y,rgb)}
+
+priv fn wall_fit(list:[WallSample],flat:bool)->WallFit {
+    let n=list.len().to_f64()
+    let mx=0.0
+    let my=0.0
+    let rgb=DVec3.ZERO
+    for s in list {mx+=s.x;my+=s.y;rgb=rgb+s.rgb}
+    mx/=n;my/=n;rgb=rgb/n
+    let xx=0.0
+    let yy=0.0
+    let xy=0.0
+    let vx=DVec3.ZERO
+    let vy=DVec3.ZERO
+    for s in list {
+        let x=s.x-mx
+        let y=s.y-my
+        xx+=x*x;yy+=y*y;xy+=x*y
+        vx=vx+(s.rgb-rgb)*x
+        vy=vy+(s.rgb-rgb)*y
+    }
+    xx/=n;yy/=n;xy/=n;vx=vx/n;vy=vy/n
+    let det=xx*yy-xy*xy
+    if flat || det<0.02 {return WallFit {flat:rgb,across:DVec3.ZERO,down:DVec3.ZERO}}
+    let across=(vx*yy-vy*xy)/det
+    let down=(vy*xx-vx*xy)/det
+    WallFit {flat:rgb-across*mx-down*my,across,down}
+}
+
+priv fn wall_covered(mask:Option<PhotoMask>,x:u64,y:u64,slack:u64)->bool {
+    let .Some(m)=mask else {return false}
+    let i=if x>slack {x-slack} else {0u64}
+    while i<=x+slack && i<m.width {if m.fill[y*m.width+i] {return true};i+=2}
+    i=if y>slack {y-slack} else {0u64}
+    while i<=y+slack && i<m.height {if m.fill[i*m.width+x] {return true};i+=2}
+    false
+}
+
+priv fn wall_bin(c:DVec3)->u64 {((c.x.to_u64()/24)*11+c.y.to_u64()/24)*11+c.z.to_u64()/24}
+priv fn wall_close(a:u64,b:u64)->bool {
+    let low=std.num.min(a,b)
+    std.num.max(a,b)<=low+1
+}
+
+priv fn wall_estimate(samples:[WallSample])->Option<WallFit> {
+    if samples.len()<4 {return .None}
+    let bins=Vec.filled<u64>(1331,0)
+    for i in 0..(samples.len()-3) {
+        let a=samples[i].rgb
+        let b=samples[i+1].rgb
+        if wall_gap(a,b)<8.0 && wall_gap(b,samples[i+2].rgb)<8.0 && wall_gap(a,samples[i+3].rgb)<8.0 {
+            bins[wall_bin(a)]+=1
+        }
+    }
+    let top=0u64
+    for j in 1..bins.len() {if bins[j]>=bins[top] {top=j}}
+    if bins[top]==0 {return .None}
+    let middle=DVec3.ZERO
+    let count=0u64
+    for s in samples {
+        let bin=wall_bin(s.rgb)
+        if wall_close(bin/121,top/121) && wall_close((bin/11)%11,(top/11)%11) && wall_close(bin%11,top%11) {
+            middle=middle+s.rgb
+            count+=1
+        }
+    }
+    if count==0 {return .None}
+    let fit=WallFit {flat:middle/count.to_f64(),across:DVec3.ZERO,down:DVec3.ZERO}
+    let first=true
+    for reach in [48.0f64,40.0,32.0,26.0,26.0] {
+        let near=[s for s in samples if fit.far(s.x,s.y,s.rgb)<reach]
+        if near.is_empty() {return .None}
+        fit=wall_fit(near,first)
+        first=false
+    }
+    .Some(fit)
+}
+
+priv fn wall_near(i:u64,w:u64,n:u64)->[u64;4] {
+    [if i%w>0 {i-1} else {n},if i%w+1<w {i+1} else {n},if i>=w {i-w} else {n},if i+w<n {i+w} else {n}]
+}
+
+priv fn wall_patch(mut seen:Vec<bool>,fill:[bool],fits:[bool],w:u64,start:u64)->Vec<u64> {
+    let patch:Vec<u64>=[start]
+    seen[start]=true
+    let at=0u64
+    while at<patch.len() {
+        for j in wall_near(patch[at],w,fill.len()) {
+            if j<fill.len() && !seen[j] && fill[j] && (fits.is_empty() || fits[j]) {
+                seen[j]=true
+                patch.push(j)
+            }
+        }
+        at+=1
+    }
+    move patch
+}
+
+fn find_photo_mask(pic:Picture,model:Option<PhotoMask>)->Option<PhotoMask> {
+    let w=pic.width.to_u64()
+    let h=pic.height.to_u64()
+    let n=w*h
+    let clear=0u64
+    for i in 0..n {if pic.rgba[i*4+3]<128u8 {clear+=1}}
+    if clear==n {return .None}
+    if clear*100>n {return .Some(PhotoMask {width:w,height:h,fill:[pic.rgba[i*4+3]>=128u8 for i in 0..n]})}
+    if w<2 || h<2 {return .None}
+    let border:Vec<u64>=[]
+    for x in 0..w {border.push(x)}
+    for y in 1..h {border.push((y+1)*w-1)}
+    for x in 1..w {border.push(n-1-x)}
+    for y in 2..h {border.push((h-y)*w)}
+    let samples:Vec<WallSample>=[]
+    let slack=std.num.max(w,h)/40
+    for i in border {
+        let (x,y)=(i%w,i/w)
+        if !wall_covered(model,x,y,slack) {samples.push(WallSample {i,x:wall_span(x,w),y:wall_span(y,h),rgb:wall_color(pic,i)})}
+    }
+    if samples.len()*20<border.len() {return .None}
+    let .Some(ground)=wall_estimate(samples) else {return .None}
+    let even=0u64
+    let long=0u64
+    let run=0u64
+    let open:Vec<u64>=[]
+    let fill=Vec.filled<bool>(n,true)
+    for s in samples {
+        if ground.far(s.x,s.y,s.rgb)<26.0 {
+            run+=1;even+=1
+            open.push(s.i);fill[s.i]=false
+        } else {
+            if run*40>=border.len() {long+=run}
+            run=0
+        }
+    }
+    if run*40>=border.len() {long+=run}
+    if even*100<samples.len()*65 && (long*100<border.len()*8 || long*4<even*3) {return .None}
+    let same=Vec.filled<bool>(n,false)
+    let near=Vec.filled<bool>(n,false)
+    for i in 0..n {
+        let d=ground.far(wall_span(i%w,w),wall_span(i/w,h),wall_color(pic,i))
+        same[i]=d<9.0
+        near[i]=d<26.0
+    }
+    while !open.is_empty() {
+        let .Ok(i)=try open.pop() else {break}
+        for j in wall_near(i,w,n) {
+            if j<n && fill[j] && near[j] {fill[j]=false;open.push(j)}
+        }
+    }
+    let seen=Vec.filled<bool>(n,false)
+    for start in 0..n {
+        if seen[start] || !fill[start] || !same[start] {continue}
+        let patch=wall_patch(mut seen,fill,same,w,start)
+        if patch.len()*2000<=n {continue}
+        let in_model=0u64
+        if model is .Some(mask) {for j in patch {if mask.fill[j] {in_model+=1}}}
+        if in_model*2<patch.len() {for j in patch {fill[j]=false}}
+    }
+    seen=Vec.filled<bool>(n,false)
+    let parts:Vec<Vec<u64>>=[]
+    let most=0u64
+    for start in 0..n {
+        if seen[start] || !fill[start] {continue}
+        let patch=wall_patch(mut seen,fill,[],w,start)
+        most=std.num.max(most,patch.len())
+        parts.push(move patch)
+    }
+    for patch in parts {
+        if patch.len()*100<most {for j in patch {fill[j]=false}}
+    }
+    let out=PhotoMask {width:w,height:h,fill:move fill}
+    if out.count()*500>n {.Some(move out)} else {.None}
+}

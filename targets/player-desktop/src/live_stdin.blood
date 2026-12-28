@@ -1,0 +1,919 @@
+/// Opt-in development control for an ordinary, interactive desktop game (`--live-stdin`, ER-112).
+/// Direct 1:1 port of `origin/main:crates/desktop/src/live_stdin.rs`.
+///
+/// Only the I/O thread waits on the editor. At most one request can be in flight.
+/// No network listener is ever opened. EOF or a disconnected editor leaves the game playable.
+namespace pe_player_desktop
+
+/// Maximum byte length of a single `--live-stdin` JSON request line, including its trailing `\n`.
+pub const LIVE_STDIN_MAX_LINE: u64 = 16u64 * 1024u64
+/// Maximum number of live build swaps remembered for `rollback` / `redo`.
+pub const LIVE_SWAP_HISTORY_LIMIT: u64 = 16u64
+
+@derive(Eq, Show)
+pub enum LiveStdinCommand {
+    Status
+    Swap { path: str, from_build: Option<str> }
+    Rollback
+    Redo
+}
+
+pub fn LiveStdinCommand.check(cmd: LiveStdinCommand, running: str) -> Result<(), str> {
+    if cmd is .Swap { path, from_build } {
+        if from_build is .Some(expected) {
+            if expected != running {
+                return .Err("Running build differs from fromBuild")
+            }
+        }
+        if path.is_empty() {
+            return .Err("Live swap requires a non-empty build path")
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Strict JSON Request Validation (Deny Unknown & Duplicate Keys, No Null Fence)
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+priv fn skip_json_ws(bytes: [u8], at: u64) -> u64 {
+    let i = at
+    while i < bytes.len() && is_ascii_ws(bytes[i]) { i += 1u64 }
+    i
+}
+
+priv fn scan_json_string(bytes: [u8], open_quote: u64) -> Result<u64, str> {
+    if open_quote >= bytes.len() || bytes[open_quote] != 34u8 {
+        return .Err("Expected JSON string")
+    }
+    let i = open_quote + 1u64
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c == 92u8 {
+            if i + 1u64 >= bytes.len() { return .Err("Unterminated escape in JSON string") }
+            i += 2u64
+            continue
+        }
+        if c == 34u8 { return .Ok(i + 1u64) }
+        if c < 32u8 { return .Err("Unescaped control byte in JSON string") }
+        i += 1u64
+    }
+    .Err("Unterminated JSON string")
+}
+
+priv fn skip_json_value(bytes: [u8], start: u64) -> Result<u64, str> {
+    let i = skip_json_ws(bytes, start)
+    if i >= bytes.len() { return .Err("Unexpected end of JSON value") }
+    let c = bytes[i]
+    if c == 34u8 {
+        return scan_json_string(bytes, i)
+    }
+    if c == 123u8 || c == 91u8 {
+        let depth: u64 = 1u64
+        i += 1u64
+        while i < bytes.len() && depth > 0u64 {
+            let b = bytes[i]
+            if b == 34u8 {
+                i = scan_json_string(bytes, i)?
+                continue
+            }
+            if b == 123u8 || b == 91u8 {
+                depth += 1u64
+            } else if b == 125u8 || b == 93u8 {
+                depth -= 1u64
+            }
+            i += 1u64
+        }
+        if depth != 0u64 { return .Err("Unterminated JSON container") }
+        return .Ok(i)
+    }
+    while i < bytes.len() {
+        let b = bytes[i]
+        if is_ascii_ws(b) || b == 44u8 || b == 125u8 || b == 93u8 { break }
+        i += 1u64
+    }
+    .Ok(i)
+}
+
+/// Rejects duplicate keys at the top level of a JSON object (matching Serde's strict deserializer).
+priv fn verify_unique_top_level_keys(bytes: [u8]) -> Result<(), str> {
+    let i = skip_json_ws(bytes, 0u64)
+    if i >= bytes.len() || bytes[i] != 123u8 {
+        return .Err("Expected a JSON object for a live request")
+    }
+    i = skip_json_ws(bytes, i + 1u64)
+    if i < bytes.len() && bytes[i] == 125u8 {
+        return .Ok(())
+    }
+    let seen = pe_codec.SortedMap.new<bool>()
+    loop {
+        if i >= bytes.len() || bytes[i] != 34u8 {
+            return .Err("Expected string key in live request object")
+        }
+        let end_key = scan_json_string(bytes, i)?
+        let raw_key = std.text.from_utf8(bytes[i..end_key].to_vec()) catch {
+            _ => return .Err("Invalid UTF-8 in live request")
+        }
+        let key_val = std.json.Value.parse(raw_key) catch {
+            _ => return .Err("Invalid JSON key in live request")
+        }
+        let .Str { value: key } = move key_val else {
+            return .Err("Expected string key in live request")
+        }
+        if seen.contains(key) {
+            return .Err("Duplicate field '${key}' in live request")
+        }
+        let _ = seen.insert(move key, true)
+        i = skip_json_ws(bytes, end_key)
+        if i >= bytes.len() || bytes[i] != 58u8 {
+            return .Err("Expected ':' after key in live request")
+        }
+        i = skip_json_value(bytes, i + 1u64)?
+        i = skip_json_ws(bytes, i)
+        if i >= bytes.len() { return .Err("Unterminated JSON object in live request") }
+        if bytes[i] == 125u8 { break }
+        if bytes[i] != 44u8 { return .Err("Expected ',' or '}' in live request") }
+        i = skip_json_ws(bytes, i + 1u64)
+    }
+    .Ok(())
+}
+
+/// Parses one raw UTF-8 line into a strictly validated `LiveStdinCommand`.
+pub fn parse_live_stdin_line(data: [u8]) -> Result<LiveStdinCommand, str> {
+    let start = skip_json_ws(data, 0u64)
+    if start >= data.len() || data[start] != 123u8 {
+        return .Err("Expected a JSON object for a live request")
+    }
+    verify_unique_top_level_keys(data)?
+    let text = std.text.from_utf8(data.to_vec()) catch {
+        _ => return .Err("Live request must be valid UTF-8")
+    }
+    let parsed = std.json.Value.parse(text) catch {
+        _ => return .Err("Malformed JSON in live request")
+    }
+    let .Object { keys, values } = move parsed else {
+        return .Err("Expected a JSON object for a live request")
+    }
+    let op_opt: Option<str> = .None
+    for i in 0u64..keys.len() {
+        if keys[i] == "op" {
+            match values[i] {
+                .Str { value } => op_opt = .Some(value.clone())
+                _ => return .Err("Field 'op' must be a string")
+            }
+        }
+    }
+    let .Some(op) = move op_opt else {
+        return .Err("Missing field 'op' in live request")
+    }
+    if op == "status" {
+        for i in 0u64..keys.len() {
+            if keys[i] != "op" { return .Err("Unknown field '${keys[i]}' for status") }
+        }
+        return .Ok(.Status)
+    }
+    if op == "rollback" {
+        for i in 0u64..keys.len() {
+            if keys[i] != "op" { return .Err("Unknown field '${keys[i]}' for rollback") }
+        }
+        return .Ok(.Rollback)
+    }
+    if op == "redo" {
+        for i in 0u64..keys.len() {
+            if keys[i] != "op" { return .Err("Unknown field '${keys[i]}' for redo") }
+        }
+        return .Ok(.Redo)
+    }
+    if op == "swap" {
+        let path_opt: Option<str> = .None
+        let from_build: Option<str> = .None
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if k == "op" {
+                continue
+            } else if k == "path" {
+                match values[i] {
+                    .Str { value } => path_opt = .Some(value.clone())
+                    _ => return .Err("Field 'path' must be a string")
+                }
+            } else if k == "fromBuild" {
+                // A missing field opts out of the check. A supplied null must not do so.
+                match values[i] {
+                    .Str { value } => from_build = .Some(value.clone())
+                    _ => return .Err("Field 'fromBuild' must be a string")
+                }
+            } else {
+                return .Err("Unknown field '${k}' for swap")
+            }
+        }
+        let .Some(path) = move path_opt else {
+            return .Err("Missing field 'path' for swap")
+        }
+        return .Ok(.Swap { path, from_build })
+    }
+    .Err("Unknown live request op '${op}'")
+}
+
+// ---------------------------------------------------------------------------
+// Bounded Line Reader & Ordered Request/Reply Exchange
+// ---------------------------------------------------------------------------
+
+/// Buffered byte reader enforcing the 16 KiB line limit (inclusive of `\n`) without swallowing
+/// the following line after an oversized or malformed request.
+pub struct LiveLineCursor {
+    pub pending: Vec<u8>
+    pub pos: u64
+    pub eof: bool
+}
+
+pub fn LiveLineCursor.new() -> LiveLineCursor {
+    LiveLineCursor { pending: Vec.with_capacity<u8>(4096u64), pos: 0u64, eof: false }
+}
+
+pub fn LiveLineCursor.from_bytes(data: [u8]) -> LiveLineCursor {
+    let pending = Vec.with_capacity<u8>(data.len())
+    pending.push_bytes(data)
+    LiveLineCursor { pending: move pending, pos: 0u64, eof: true }
+}
+
+priv fn LiveLineCursor.refill_with(
+    mut c: LiveLineCursor,
+    read_more: |mut std.bytes.Bytes| -> Result<u64, str> from { read_more },
+) -> Result<bool, str> {
+    if c.pos < c.pending.len() { return .Ok(true) }
+    c.pending.clear()
+    c.pos = 0u64
+    if c.eof { return .Ok(false) }
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    let got = read_more(mut chunk)?
+    if got == 0u64 {
+        c.eof = true
+        return .Ok(false)
+    }
+    c.pending.push_bytes(chunk.view_of())
+    .Ok(true)
+}
+
+/// Reads the next request line from `c`, pulling more bytes via `read_more` when needed.
+/// Returns `.Ok(.None)` at clean EOF, or `.Ok(.Some(Result<LiveStdinCommand, str>))` for each line.
+pub fn LiveLineCursor.next_request_with(
+    mut c: LiveLineCursor,
+    read_more: |mut std.bytes.Bytes| -> Result<u64, str> from { read_more },
+) -> Result<Option<Result<LiveStdinCommand, str>>, str> {
+    let line = Vec.with_capacity<u8>(256u64)
+    let hit_nl = false
+    while line.len() <= LIVE_STDIN_MAX_LINE {
+        if !c.refill_with(read_more)? { break }
+        while c.pos < c.pending.len() && line.len() <= LIVE_STDIN_MAX_LINE {
+            let b = c.pending[c.pos]
+            c.pos += 1u64
+            line.push(b)
+            if b == 10u8 {
+                hit_nl = true
+                break
+            }
+        }
+        if hit_nl { break }
+    }
+    if line.is_empty() {
+        return .Ok(.None)
+    }
+    if line.len() > LIVE_STDIN_MAX_LINE {
+        if !hit_nl {
+            // Skip remainder of the oversized line up to and including `\n`.
+            let found_nl = false
+            while !found_nl {
+                if !c.refill_with(read_more)? { break }
+                while c.pos < c.pending.len() {
+                    let b = c.pending[c.pos]
+                    c.pos += 1u64
+                    if b == 10u8 {
+                        found_nl = true
+                        break
+                    }
+                }
+            }
+        }
+        return .Ok(.Some(.Err("Live request exceeds 16 KiB")))
+    }
+    .Ok(.Some(parse_live_stdin_line(line.view_of())))
+}
+
+/// Convenience helper for reading the next request from an in-memory `LiveLineCursor`.
+pub fn LiveLineCursor.next_request_mem(mut c: LiveLineCursor) -> Result<Option<Result<LiveStdinCommand, str>>, str> {
+    c.next_request_with(|mut _buf: std.bytes.Bytes| -> Result<u64, str> { .Ok(0u64) })
+}
+
+/// Runs the ordered 1-in-flight request/reply loop over any reader/writer callbacks and channels.
+/// Stops immediately if the reply pipe fails so later commands are never dispatched.
+pub fn live_stdin_exchange_with(
+    mut cursor: LiveLineCursor,
+    read_more: |mut std.bytes.Bytes| -> Result<u64, str> from { read_more },
+    write_line: |str| -> Result<(), str> from { write_line },
+    tx: std.sync.Sink<Result<LiveStdinCommand, str>>,
+    replies: std.sync.Receiver<str>,
+) -> Result<(), str> {
+    loop {
+        let .Some(cmd) = cursor.next_request_with(read_more)? else { break }
+        if tx.try_send(move cmd).is_err() {
+            break
+        }
+        let reply = try { replies.recv()? } catch { std.sync.ChannelClosed => break }
+        write_line("${reply}\n")?
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Background I/O Thread Editor Handle (`LiveStdinEditor`)
+// ---------------------------------------------------------------------------
+
+priv linear struct LiveEditorThreadJob {
+    tx: std.sync.Sink<Result<LiveStdinCommand, str>>
+    replies: std.sync.Receiver<str>
+}
+
+priv fn run_live_stdin_thread(move job: LiveEditorThreadJob) needs { std.sys.Stdio, pe.ffi.sdl3.Sdl3Raw } {
+    let LiveEditorThreadJob { tx, replies } = move job
+    let cursor = LiveLineCursor.new()
+    // EOF or a disconnected editor leaves the game playable.
+    let _ = live_stdin_exchange_with(
+        mut cursor,
+        |mut buf: std.bytes.Bytes| -> Result<u64, str> {
+            loop {
+                if replies.is_closed() { return .Ok(0u64) }
+                let ready = pe.ffi.sdl3.Sdl3Raw.editor_wait_stdin()
+                if ready < 0i32 { return .Ok(0u64) }
+                if ready > 0i32 { break }
+            }
+            match try std.sys.Stdio.read_in(mut buf) {
+                .Ok(n) => .Ok(n)
+                .Err(e) => .Err("stdin read failed: ${e.kind.message()}")
+            }
+        },
+        |wire: str| -> Result<(), str> {
+            match try std.sys.Stdio.write_out_no_sigpipe(wire) {
+                .Ok(_) => .Ok(())
+                .Err(e) => .Err("stdout write failed: ${e.kind.message()}")
+            }
+        },
+        tx,
+        replies,
+    )
+    std.sync.Sink.release(move tx)
+    std.sync.Receiver.release(move replies)
+}
+
+/// Non-blocking bridge between the interactive desktop play loop and the `--live-stdin` I/O thread.
+pub linear struct LiveStdinEditor {
+    requests: std.sync.Channel<Result<LiveStdinCommand, str>>
+    replies: std.sync.Channel<str>
+    thread: std.sys.Thread<()>
+    active: bool
+}
+
+pub fn LiveStdinEditor.start() -> Result<LiveStdinEditor, str> needs { std.sys.Threads, std.sys.Stdio, pe.ffi.sdl3.Sdl3Raw } {
+    let requests = std.sync.Channel.new<Result<LiveStdinCommand, str>>(0u64)
+    let replies = std.sync.Channel.new<str>(0u64)
+    let tx = requests.sink()
+    let rx = replies.with_receiver(|r| r.share())
+    let job = LiveEditorThreadJob { tx: move tx, replies: move rx }
+    match move std.sys.Thread.spawn(
+        move job,
+        std.sys.Thread.Options { name: .Some("live editor") },
+        { move j => run_live_stdin_thread(move j) },
+    ) {
+        .Ok(thread) => .Ok(LiveStdinEditor {
+            requests: move requests
+            replies: move replies
+            thread: move thread
+            active: true
+        })
+        .Err(failed) => {
+            let std.sys.Thread.SpawnError { arg, error } = move failed
+            let LiveEditorThreadJob { tx: ftx, replies: frx } = move arg
+            std.sync.Sink.release(move ftx)
+            std.sync.Receiver.release(move frx)
+            std.sync.Channel.release(move requests)
+            std.sync.Channel.release(move replies)
+            .Err("Cannot start live editor: ${error}")
+        }
+    }
+}
+
+/// Polls at most one pending request between frames without blocking the interactive loop.
+pub fn LiveStdinEditor.receive_live_request(e: LiveStdinEditor) -> Option<Result<LiveStdinCommand,str>> {
+    match e.requests.try_recv() {
+        .Ok(r) => .Some(move r)
+        .Err(_) => .None
+    }
+}
+
+/// An edit is acknowledged only after display resources have been updated.
+pub fn LiveStdinEditor.reply_live(e: LiveStdinEditor, move reply: str) {
+    let _ = e.replies.try_send(move reply)
+}
+
+pub fn LiveStdinEditor.close(move e: LiveStdinEditor) {
+    let LiveStdinEditor { requests, replies, thread, active: _ } = move e
+    std.sync.Channel.close(requests)
+    std.sync.Channel.close(replies)
+    std.sys.Thread.join(move thread)
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move replies)
+}
+
+// ---------------------------------------------------------------------------
+// Sealed Build / Project Folder Loader & Atomic Live Swap / Rollback / Redo
+// ---------------------------------------------------------------------------
+
+/// Fingerprint of the active live build inside an interactive `PlaySession`.
+pub struct LiveBuildSnapshot {
+    pub path: str
+    pub build: str
+    pub game_id: str
+    pub scene_id: str
+    pub simulation: str
+    pub renderer: str
+    pub graph_sha: str
+    pub plugins_sha: str
+    pub world_sha: str
+    pub scenery_sha: str
+    pub materials_sha: str
+    pub models_sha: str
+    pub virtual_sha: str
+    pub virtual_count: u64
+    pub sealed: bool
+    pub script_sha: str
+    pub ui_sha: str
+}
+
+pub fn LiveBuildSnapshot.clone_snap(s: LiveBuildSnapshot) -> LiveBuildSnapshot {
+    LiveBuildSnapshot {
+        path: s.path.clone()
+        build: s.build.clone()
+        game_id: s.game_id.clone()
+        scene_id: s.scene_id.clone()
+        simulation: s.simulation.clone()
+        renderer: s.renderer.clone()
+        graph_sha: s.graph_sha.clone()
+        plugins_sha: s.plugins_sha.clone()
+        world_sha: s.world_sha.clone()
+        scenery_sha: s.scenery_sha.clone()
+        materials_sha: s.materials_sha.clone()
+        models_sha: s.models_sha.clone()
+        virtual_sha: s.virtual_sha.clone()
+        virtual_count: s.virtual_count
+        sealed: s.sealed
+        script_sha: s.script_sha.clone()
+        ui_sha: s.ui_sha.clone()
+    }
+}
+
+pub struct LoadedLiveTarget {
+    pub snap: LiveBuildSnapshot
+    pub reading: world.Reading
+    pub ui_bytes: Option<Vec<u8>>
+}
+
+priv fn opt_str_field(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(.Str { value }) => .Some(value.clone())
+        _ => .None
+    }
+}
+
+priv fn manifest_file_path(root: str, mv: std.json.Value, name: str) -> str needs { std.sys.Fs } {
+    if mv.get_view("files") is .Some(fv) {
+        if fv.get_view(name) is .Some(item) {
+            if opt_str_field(item, "path") is .Some(rel) && art.is_plain_name(rel) {
+                if std.sys.Fs.exists("${root}/${rel}") catch { _ => false } {
+                    return "${root}/${rel}"
+                }
+            }
+        }
+    }
+    "${root}/${name}"
+}
+
+priv fn manifest_file_sha(mv: std.json.Value, name: str) -> Option<str> {
+    match mv.get_view("files") {
+        .Some(fv) => match fv.get_view(name) {
+            .Some(item) => opt_str_field(item, "sha256")
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn file_sha_if_exists(path: str) -> str needs { std.sys.Fs } {
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => pe_codec.sha256(bytes.view_of())
+        .Err(_) => ""
+    }
+}
+
+priv fn project_simulation_mode(p: world.Project) -> str {
+    match p.game.play {
+        .Some(_) => "arcade"
+        .None => "still"
+    }
+}
+
+priv fn project_scene_fingerprint(root: str, p: world.Project) -> str needs { std.sys.Fs } {
+    let game = text_or("${root}/game.json","")
+    let scene_text = text_or("${root}/scenes/${p.game.scene}.scene.json", "")
+    if !scene_text.is_empty() {
+        return pe_codec.sha256_str("${game.len()}:${game}${scene_text}")
+    }
+    let jb = world.JsonBuf.with_capacity(256u64)
+    jb.push_str(game)
+    jb.push_str(p.scene.scene)
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        jb.push_byte(59u8)
+        jb.push_str(e.id)
+        jb.push_f32_3(e.transform.translation)
+        jb.push_f32_4(e.transform.rotation)
+        jb.push_f32_3(e.transform.scale)
+    }
+    pe_codec.sha256_str(jb.into_str())
+}
+
+priv fn game_json_graph_sha(raw_json: str) -> str {
+    if raw_json.is_empty() { return "" }
+    let parsed = match try std.json.Value.parse(raw_json) {
+        .Ok(v) => move v
+        .Err(_) => return ""
+    }
+    let game_obj = match parsed.get_view("game") {
+        .Some(gv) => gv.to_owned()
+        .None => move parsed
+    }
+    let g_part = match game_obj.get_view("gpu") {
+        .Some(v) => std.json.Value.encode(v.to_owned())
+        .None => ""
+    }
+    let sg_part = match game_obj.get_view("screenGraph") {
+        .Some(v) => std.json.Value.encode(v.to_owned())
+        .None => ""
+    }
+    if g_part.is_empty() && sg_part.is_empty() { "" } else { pe_codec.sha256_str("${g_part}|${sg_part}") }
+}
+
+priv fn project_plugins_sha(p: world.Project) -> str {
+    let jb = world.JsonBuf.with_capacity(128u64)
+    jb.push_byte(91u8)
+    for i in 0u64..p.game.plugin_configs.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if p.game.plugin_configs.key_at(i) is .Some(k) {
+            jb.push_str(k.to_owned())
+        }
+    }
+    jb.push_byte(93u8)
+    pe_codec.sha256_str(jb.into_str())
+}
+
+/// Computes the initial `LiveBuildSnapshot` from a project folder or sealed content directory.
+pub fn snapshot_for_opened_root(
+    root: str,
+    build: str,
+    project: world.Project,
+    _simulation: str,
+    home: Option<str> = .None,
+) -> LiveBuildSnapshot needs { std.sys.Fs } {
+    let manifest_text = text_or("${root}/manifest.json", "")
+    let mv_opt: Option<std.json.Value> = if !manifest_text.is_empty() {
+        match try std.json.Value.parse(manifest_text) { .Ok(v) => .Some(move v), .Err(_) => .None }
+    } else { .None }
+
+    let world_sha = match mv_opt {
+        .Some(mv) => manifest_file_sha(mv, "world.json") ?? project_scene_fingerprint(root, project)
+        .None => project_scene_fingerprint(root, project)
+    }
+    let scenery_sha = match mv_opt {
+        .Some(mv) => manifest_file_sha(mv, "scenery.json") ?? file_sha_if_exists("${root}/scenery.json")
+        .None => file_sha_if_exists("${root}/scenery.json")
+    }
+    let seals = match mv_opt {
+        .Some(mv) => desktop_asset_seals(root,mv)
+        .None => desktop_asset_seals(root,interface.j_empty_obj())
+    }
+    let script_sha = if mv_opt is .Some(mv) && !project.scripts.contains(project.game.rules) {
+        let loaded = project.clone_project()
+        let _ = load_live_sources(root,mv,mut loaded)
+        project_program_sha(loaded)
+    } else { project_program_sha(project) }
+    let ui_sha = match mv_opt {
+        .Some(mv) => manifest_file_sha(mv, "interface.pui") ?? file_sha_if_exists("${root}/interface.pui")
+        .None => match desktop_local_ui(root,project,home) {
+            .Ok(.Some(bytes)) => pe_codec.sha256(bytes.view_of())
+            _ => pe_codec.sha256_str(project.ui)
+        }
+    }
+    let renderer = match mv_opt {
+        .Some(mv) => opt_str_field(mv, "renderer") ?? "spatial"
+        .None => "spatial"
+    }
+    let raw_game_json = match mv_opt {
+        .Some(mv) => text_or(manifest_file_path(root, mv, "world.json"), "")
+        .None => text_or("${root}/game.json", "")
+    }
+    let graph_sha = game_json_graph_sha(raw_game_json)
+    let plugins_sha = project_plugins_sha(project)
+    let effective_build = match mv_opt {
+        .Some(mv) => opt_str_field(mv, "build") ?? build.clone()
+        .None => build.clone()
+    }
+    LiveBuildSnapshot {
+        path: root.clone()
+        build: effective_build
+        game_id: if project.game.id.is_empty() { "game" } else { project.game.id.clone() }
+        scene_id: project.game.scene.clone()
+        simulation: project_simulation_mode(project)
+        renderer
+        graph_sha
+        plugins_sha
+        world_sha
+        scenery_sha
+        materials_sha: seals.materials
+        models_sha: seals.models
+        virtual_sha: seals.virtuals
+        virtual_count: seals.pages
+        sealed: mv_opt is .Some(_)
+        script_sha
+        ui_sha
+    }
+}
+
+/// Opens a sealed build folder (native `content/` or web `app-<build>/`) or a project folder
+/// for interactive play or `--live-stdin` swap, verifying file seals and UI package budget.
+pub fn read_live_target(path: str, home: Option<str> = .None) -> Result<LoadedLiveTarget, str> needs { std.sys.Fs } {
+    if path.is_empty() {
+        return .Err("Live swap requires a non-empty build path")
+    }
+    let exists = std.sys.Fs.exists(path) catch { _ => false }
+    if !exists {
+        return .Err("Build path '${path}' does not exist")
+    }
+    let manifest_raw = text_or("${path}/manifest.json", "")
+    if !manifest_raw.is_empty() {
+        let mv = std.json.Value.parse(manifest_raw) catch {
+            _ => return .Err("Invalid manifest.json in '${path}'")
+        }
+        let build_id = opt_str_field(mv, "build") ?? pe_codec.sha256_str(manifest_raw)[0u64..20u64].clone()
+        let world_bytes = desktop_sealed_bytes(path,mv,"world.json")?
+        let world_sha = pe_codec.sha256(world_bytes.view_of())
+        let world_text = std.text.from_utf8(world_bytes) catch {
+            _ => return .Err("world.json in '${path}' is not valid UTF-8")
+        }
+        let reading = world.read_world(world_text)
+        if !reading.issues.is_empty() {
+            return .Err("Invalid world.json in '${path}': ${reading.issues[0u64].message}")
+        }
+        load_live_sources(path,mv,mut reading.project)?
+        let p = reading.project.clone_project()
+        let renderer = opt_str_field(mv, "renderer") ?? "spatial"
+        let sim = project_simulation_mode(p)
+        let scenery_sha = manifest_file_sha(mv, "scenery.json") ?? file_sha_if_exists(manifest_file_path(path, mv, "scenery.json"))
+        let seals = desktop_asset_seals(path,mv)
+        let script_sha = project_program_sha(p)
+
+        let ui_bytes: Option<Vec<u8>> = .None
+        let ui_sha = ""
+        let ui_path = manifest_file_path(path, mv, "interface.pui")
+        if (std.sys.Fs.exists(ui_path) catch { _ => false }) || (manifest_file_sha(mv, "interface.pui") is .Some(_)) {
+            let bytes = desktop_sealed_bytes(path,mv,"interface.pui")?
+            if bytes.len() > interface.NATIVE_MAX_PACKAGE_BYTES {
+                return .Err("UI package exceeds ${interface.NATIVE_MAX_PACKAGE_BYTES >> 20u64} MiB")
+            }
+            ui_sha = pe_codec.sha256(bytes.view_of())
+            ui_bytes = .Some(move bytes)
+        }
+        let graph_sha = game_json_graph_sha(world_text)
+        let plugins_sha = project_plugins_sha(p)
+        return .Ok(LoadedLiveTarget {
+            snap: LiveBuildSnapshot {
+                path: path.clone()
+                build: build_id
+                game_id: if p.game.id.is_empty() { "game" } else { p.game.id.clone() }
+                scene_id: p.game.scene.clone()
+                simulation: sim
+                renderer
+                graph_sha
+                plugins_sha
+                world_sha
+                scenery_sha
+                materials_sha: seals.materials
+                models_sha: seals.models
+                virtual_sha: seals.virtuals
+                virtual_count: seals.pages
+                sealed: true
+                script_sha
+                ui_sha
+            }
+            reading: move reading
+            ui_bytes: move ui_bytes
+        })
+    }
+
+    // Fallback: unsealed project directory containing `game.json`
+    let reading = read_folder(path)
+    if !reading.issues.is_empty() {
+        return .Err("Invalid project '${path}' at ${reading.issues[0u64].path}: ${reading.issues[0u64].message}")
+    }
+    if reading.project.scene.entities.is_empty() {
+        return .Err("No sealed build or playable project found in '${path}'")
+    }
+    let p = reading.project.clone_project()
+    let sim = project_simulation_mode(p)
+    let world_sha = project_scene_fingerprint(path, p)
+    let script_sha = project_program_sha(p)
+    let ui_bytes = desktop_local_ui(path,p,home)?
+    let ui_sha = match ui_bytes {
+        .Some(b) => pe_codec.sha256(b.view_of())
+        .None => pe_codec.sha256_str(p.ui)
+    }
+    let scenery_sha = file_sha_if_exists("${path}/scenery.json")
+    let seals = desktop_asset_seals(path,interface.j_empty_obj())
+    let graph_sha = game_json_graph_sha(text_or("${path}/game.json", ""))
+    let plugins_sha = project_plugins_sha(p)
+    let build_id = pe_codec.sha256_str("${world_sha}:${scenery_sha}:${seals.models}:${seals.materials}:${seals.virtuals}:${script_sha}:${ui_sha}")[0u64..20u64].clone()
+    .Ok(LoadedLiveTarget {
+        snap: LiveBuildSnapshot {
+            path: path.clone()
+            build: build_id
+            game_id: if p.game.id.is_empty() { "game" } else { p.game.id.clone() }
+            scene_id: p.game.scene.clone()
+            simulation: sim
+            renderer: "spatial"
+            graph_sha
+            plugins_sha
+            world_sha
+            scenery_sha
+            materials_sha: seals.materials
+            models_sha: seals.models
+            virtual_sha: seals.virtuals
+            virtual_count: seals.pages
+            sealed: false
+            script_sha
+            ui_sha
+        }
+        reading: move reading
+        ui_bytes: move ui_bytes
+    })
+}
+
+priv fn live_phase_name(phase: sound.SoundPhase) -> str {
+    match phase {
+        .Menu => "menu"
+        .Playing => "playing"
+        .Replay => "replay"
+        .Paused => "paused"
+        .Over => "over"
+    }
+}
+
+priv fn apply_loaded_live_target(
+    mut session: PlaySession,
+    move target: LoadedLiveTarget,
+    mode: world.PoseMode,
+) -> Result<(Vec<str>, bool, Vec<world.SettledPoseOp>), str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let cur = session.live_current
+    let next = target.snap.clone_snap()
+    if next.game_id != cur.game_id {
+        return .Err("Changing game ID requires a restart")
+    }
+    if next.scene_id != cur.scene_id {
+        return .Err("Changing scene ID requires a restart")
+    }
+    if next.simulation != cur.simulation {
+        return .Err("Changing simulation mode requires a restart")
+    }
+    if next.renderer != cur.renderer {
+        return .Err("Changing renderer requires a restart")
+    }
+    if next.graph_sha != cur.graph_sha {
+        return .Err("Changing custom GPU graph requires a restart")
+    }
+    if next.plugins_sha != cur.plugins_sha {
+        return .Err("Replacing a compiled native plugin requires a restart")
+    }
+
+    let applied = Vec.new<str>()
+    let materials_changed = next.materials_sha != cur.materials_sha || next.scenery_sha != cur.scenery_sha || next.virtual_sha != cur.virtual_sha
+    let scene_changed = next.world_sha != cur.world_sha
+    let models_changed = next.models_sha != cur.models_sha
+    let program_changed = next.script_sha != cur.script_sha
+    let ui_changed = next.ui_sha != cur.ui_sha
+
+    if ui_changed && cur.sealed && !cur.ui_sha.is_empty() && next.sealed && target.ui_bytes is .None {
+        return .Err("The new build has no interface.pui")
+    }
+    if scene_changed { applied.push("scene") }
+    else if models_changed { applied.push("models") }
+    else if materials_changed { applied.push("materials") }
+    if program_changed { applied.push("program") }
+    if ui_changed { applied.push("interface") }
+
+    if applied.is_empty() {
+        return .Ok((move applied, true, Vec.new<world.SettledPoseOp>()))
+    }
+
+    let graphics = materials_changed || scene_changed || models_changed
+    let baked = stage_desktop_swap(mut session,target,scene_changed,graphics,program_changed,ui_changed,mode)?
+
+    session.build = next.build.clone()
+    session.root = next.path.clone()
+    session.live_current = move next
+    if graphics {
+        session.live_transfer = session.live_transfer.next_generation()
+        session.scene_reload_needed = true
+    }
+    .Ok((move applied, false, move baked))
+}
+
+/// The editor connection and script automation use the same transaction and
+/// history, including a previous build's parameter values on undo and redo.
+pub fn PlaySession.live_swap(mut session: PlaySession, path: str) -> Result<str, str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    session.apply_script_swap(path,.None)?
+    .Ok(std.json.encode<std.json.Value>(session.last_live_swap))
+}
+
+pub fn PlaySession.rollback_live_swap(mut session: PlaySession) -> Result<str, str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    session.apply_script_rollback()?
+    .Ok(std.json.encode<std.json.Value>(session.last_live_swap))
+}
+
+pub fn PlaySession.redo_live_swap(mut session: PlaySession) -> Result<str, str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    session.apply_script_redo()?
+    .Ok(std.json.encode<std.json.Value>(session.last_live_swap))
+}
+
+/// Handles one parsed/errored `--live-stdin` request against `session` and formats the reply JSON line.
+pub fn handle_live_stdin_request(
+    request: Result<LiveStdinCommand, str>,
+    mut session: PlaySession,
+    times: FrameTimesTracker,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let before = session.tick()
+    let outcome: Result<str, str> = match request {
+        .Err(why) => .Err(why.clone())
+        .Ok(cmd) => match cmd.check(session.build) {
+            .Err(why) => .Err(why)
+            .Ok(_) => match cmd {
+                .Status => {
+                    let err_count: u64 = if session.fault.is_empty() { 0u64 } else { 1u64 } + session.live_errors
+                    let jb = world.JsonBuf.with_capacity(256u64)
+                    jb.push_raw("{\"frames\":")
+                    jb.push_u64(times.seen)
+                    jb.push_raw(",\"frameMs\":")
+                    jb.push_raw(times.frame_ms_summary_json())
+                    jb.push_raw(",\"camera\":")
+                    jb.push_raw(session.camera_json())
+                    jb.push_raw(",\"uiDigest\":")
+                    jb.push_str(session.ui.surface.package.digest)
+                    jb.push_raw(",\"errors\":")
+                    jb.push_u64(err_count)
+                    jb.push_byte(125u8)
+                    .Ok(jb.into_str())
+                }
+                .Swap { path, .. } => session.live_swap(path.clone())
+                .Rollback => session.rollback_live_swap()
+                .Redo => session.redo_live_swap()
+            }
+        }
+    }
+    let jb = world.JsonBuf.with_capacity(256u64)
+    jb.push_raw("{\"ok\":")
+    jb.push_bool(outcome is .Ok(_))
+    jb.push_raw(",\"build\":")
+    jb.push_str(session.build)
+    jb.push_raw(",\"phase\":")
+    jb.push_str(live_phase_name(session.phase_now()))
+    jb.push_raw(",\"beforeTick\":")
+    jb.push_u32(before)
+    jb.push_raw(",\"tick\":")
+    jb.push_u32(session.tick())
+    match move outcome {
+        .Ok(res_json) => {
+            jb.push_raw(",\"result\":")
+            jb.push_raw(res_json)
+        }
+        .Err(reason) => {
+            session.live_errors += 1u64
+            jb.push_raw(",\"error\":")
+            jb.push_str(reason)
+        }
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}

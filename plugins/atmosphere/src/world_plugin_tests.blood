@@ -1,0 +1,493 @@
+/// Live `world.Run.start_with` integration tests for `pe_atmosphere.Sim<O>` (`WorldPlugin`)
+/// and `pe_atmosphere.SimState` (`PluginState` + `PluginServices`), including a live
+/// multi-plugin `Atmosphere + Ocean` co-execution harness proving Atmosphere wind & rain
+/// reach Ocean waves and dynamic hull physics deterministically!
+namespace pe_atmosphere
+
+// ============================================================================
+// Single-Plugin `world.PluginSet` Harness (`OneAtmosphere`)
+// ============================================================================
+
+struct OneAtmosphere {
+    pub atmo: Option<SimState>
+}
+
+fn OneAtmosphere.new() -> OneAtmosphere { OneAtmosphere { atmo: .None } }
+
+impl world.PluginServices for OneAtmosphere {
+    fn air(s: OneAtmosphere, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.AtmosphereSample> {
+        match s.atmo {
+            .Some(st) => world.PluginServices.air(st, point, seconds)
+            .None => .None
+        }
+    }
+
+    fn collect_lights(s: OneAtmosphere, mut out: Vec<pe_plugin.PluginLight>) {
+        if s.atmo is .Some(st) { world.PluginServices.collect_lights(st, mut out) }
+    }
+}
+
+impl world.PluginSet for OneAtmosphere {
+    fn start(_like: OneAtmosphere, project: world.Project, seed: u32, terrain: world.Terrain) -> Result<OneAtmosphere, Vec<world.Issue>> {
+        let issues = Vec.new<world.Issue>()
+        let roll = world.PluginRoll.new()
+        roll.enter<SimState, OneAtmosphere, Sim<OneAtmosphere>>(Sim {}, project, mut issues)
+        let s = OneAtmosphere.new()
+        if !roll.order(project, mut issues).is_empty() {
+            s.atmo = world.start_plugin<SimState, OneAtmosphere, Sim<OneAtmosphere>>(Sim {}, project, seed, terrain, mut issues)
+        }
+        if issues.is_empty() { .Ok(move s) } else { .Err(move issues) }
+    }
+
+    fn duplicate(s: OneAtmosphere) -> OneAtmosphere {
+        OneAtmosphere { atmo: match s.atmo { .Some(st) => .Some(st.clone()), .None => .None } }
+    }
+
+    fn run(
+        mut s: OneAtmosphere, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<(), str> {
+        if std.mem.replace(mut s.atmo, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<OneAtmosphere> = Sim {}
+            let done = world.run_plugin(plugin, mut own, phase, at, terrain, s, mut physics, mut poses)
+            s.atmo = .Some(move own)
+            done?
+        }
+        .Ok(())
+    }
+
+    fn refresh(mut s: OneAtmosphere, terrain: world.Terrain, physics: world.Physics, poses: world.Poses) -> Result<(), str> {
+        if std.mem.replace(mut s.atmo, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<OneAtmosphere> = Sim {}
+            let done = world.refresh_plugin(plugin, mut own, terrain, physics, poses)
+            s.atmo = .Some(move own)
+            done?
+        }
+        .Ok(())
+    }
+
+    fn step_physics(_s: OneAtmosphere, mut physics: world.Physics, terrain: world.Terrain, water_y: f32, tick: u32) -> Result<(), str> {
+        physics.step_at(terrain, water_y, tick)
+    }
+
+    fn states(s: OneAtmosphere) -> pe_plugin.PluginStateStore {
+        let out = pe_plugin.PluginStateStore.new()
+        if s.atmo is .Some(st) { out.put_state("atmosphere", st) }
+        out
+    }
+
+    fn query(
+        s: OneAtmosphere, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        physics: world.Physics, poses: world.Poses,
+    ) -> Result<str, str> {
+        let plugin: Sim<OneAtmosphere> = Sim {}
+        if id == "atmosphere" && s.atmo is .Some(st) {
+            return world.ask_plugin(plugin, st, method, args_json, at, terrain, s, physics, poses)
+        }
+        .Err("inactive plugin ${id}")
+    }
+
+    fn query_rows(
+        _s: OneAtmosphere, id: str, _method: str, _args_json: str, _at: world.PluginTick, _terrain: world.Terrain,
+        _physics: world.Physics, _poses: world.Poses,
+    ) -> Result<world.PluginRows, str> { .Err("inactive plugin ${id}") }
+
+    fn command(
+        mut s: OneAtmosphere, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<str, str> {
+        if id == "atmosphere" && std.mem.replace(mut s.atmo, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<OneAtmosphere> = Sim {}
+            let answer = world.tell_plugin(plugin, mut own, method, args_json, at, terrain, s, mut physics, mut poses)
+            s.atmo = .Some(move own)
+            return answer
+        }
+        .Err("inactive plugin ${id}")
+    }
+}
+
+// ============================================================================
+// Live Multi-Plugin Co-Execution Set (`AtmosphereAndOcean`)
+// Runs `pe_atmosphere.Sim` BEFORE `pe_ocean.Sim` (per optional_dependencies)
+// so Atmosphere wind & rain flow live into Ocean via `world.PluginServices.air`!
+// ============================================================================
+
+struct AtmosphereAndOcean {
+    pub atmo: Option<SimState>
+    pub sea: Option<pe_ocean.SimState>
+    pub order: Vec<u64>
+}
+
+fn AtmosphereAndOcean.new() -> AtmosphereAndOcean {
+    AtmosphereAndOcean { atmo: .None, sea: .None, order: Vec.new<u64>() }
+}
+
+impl world.PluginServices for AtmosphereAndOcean {
+    fn has_water(s: AtmosphereAndOcean) -> bool { s.sea is .Some(_) }
+
+    fn water(s: AtmosphereAndOcean, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        match s.sea { .Some(st) => world.PluginServices.water(st, point, seconds), .None => .None }
+    }
+
+    fn water_decks(s: AtmosphereAndOcean) -> Vec<str> {
+        match s.sea { .Some(st) => world.PluginServices.water_decks(st), .None => Vec.new<str>() }
+    }
+
+    fn water_for_body(
+        s: AtmosphereAndOcean, point: pe_math.Vec3, seconds: f32, body: str, places: [Option<pe_plugin.DeckPlace>],
+    ) -> Option<pe_plugin.WaterSurfaceSample> {
+        match s.sea { .Some(st) => world.PluginServices.water_for_body(st, point, seconds, body, places), .None => .None }
+    }
+
+    fn water_is_clipped(s: AtmosphereAndOcean, point: pe_math.Vec3, body: str, places: [Option<pe_plugin.DeckPlace>]) -> bool {
+        match s.sea { .Some(st) => world.PluginServices.water_is_clipped(st, point, body, places), .None => false }
+    }
+
+    fn waterfall(
+        s: AtmosphereAndOcean, point: pe_math.Vec3, body: str, places: [Option<pe_plugin.DeckPlace>],
+    ) -> Option<pe_plugin.WaterSurfaceSample> {
+        match s.sea { .Some(st) => world.PluginServices.waterfall(st, point, body, places), .None => .None }
+    }
+
+    fn air(s: AtmosphereAndOcean, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.AtmosphereSample> {
+        match s.atmo { .Some(st) => world.PluginServices.air(st, point, seconds), .None => .None }
+    }
+
+    fn collect_lights(s: AtmosphereAndOcean, mut out: Vec<pe_plugin.PluginLight>) {
+        if s.atmo is .Some(st) { world.PluginServices.collect_lights(st, mut out) }
+    }
+}
+
+impl pe_plugin.WaterField for AtmosphereAndOcean {
+    fn sample(s: AtmosphereAndOcean, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        world.PluginServices.water(s, point, seconds)
+    }
+    fn decks(s: AtmosphereAndOcean) -> Vec<str> { world.PluginServices.water_decks(s) }
+    fn sample_for_body(
+        s: AtmosphereAndOcean, point: pe_math.Vec3, seconds: f32, body: str, places: [Option<pe_plugin.DeckPlace>],
+    ) -> Option<pe_plugin.WaterSurfaceSample> {
+        world.PluginServices.water_for_body(s, point, seconds, body, places)
+    }
+    fn is_clipped_for_body(s: AtmosphereAndOcean, point: pe_math.Vec3, body: str, places: [Option<pe_plugin.DeckPlace>]) -> bool {
+        world.PluginServices.water_is_clipped(s, point, body, places)
+    }
+    fn waterfall_for_body(
+        s: AtmosphereAndOcean, point: pe_math.Vec3, body: str, places: [Option<pe_plugin.DeckPlace>],
+    ) -> Option<pe_plugin.WaterSurfaceSample> {
+        world.PluginServices.waterfall(s, point, body, places)
+    }
+}
+
+impl world.PluginSet for AtmosphereAndOcean {
+    fn start(_like: AtmosphereAndOcean, project: world.Project, seed: u32, terrain: world.Terrain) -> Result<AtmosphereAndOcean, Vec<world.Issue>> {
+        let issues = Vec.new<world.Issue>()
+        let roll = world.PluginRoll.new()
+        roll.enter<SimState, AtmosphereAndOcean, Sim<AtmosphereAndOcean>>(Sim {}, project, mut issues)
+        roll.enter<pe_ocean.SimState, AtmosphereAndOcean, pe_ocean.Sim<AtmosphereAndOcean>>(pe_ocean.Sim {}, project, mut issues)
+        let order = roll.order(project, mut issues)
+        let s = AtmosphereAndOcean.new()
+        for i in 0u64..order.len() {
+            if order[i] == 0u64 {
+                s.atmo = world.start_plugin<SimState, AtmosphereAndOcean, Sim<AtmosphereAndOcean>>(Sim {}, project, seed, terrain, mut issues)
+            } else if order[i] == 1u64 {
+                s.sea = world.start_plugin<pe_ocean.SimState, AtmosphereAndOcean, pe_ocean.Sim<AtmosphereAndOcean>>(pe_ocean.Sim {}, project, seed, terrain, mut issues)
+            }
+        }
+        s.order = move order
+        if issues.is_empty() { .Ok(move s) } else { .Err(move issues) }
+    }
+
+    fn duplicate(s: AtmosphereAndOcean) -> AtmosphereAndOcean {
+        AtmosphereAndOcean {
+            atmo: match s.atmo { .Some(st) => .Some(st.clone()), .None => .None }
+            sea: match s.sea { .Some(st) => .Some(st.clone()), .None => .None }
+            order: s.order.clone()
+        }
+    }
+
+    fn run(
+        mut s: AtmosphereAndOcean, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<(), str> {
+        let order = s.order.clone()
+        for i in 0u64..order.len() {
+            if order[i] == 0u64 {
+                if std.mem.replace(mut s.atmo, Option<SimState>.None) is .Some(taken) {
+                    let own = move taken
+                    let plugin: Sim<AtmosphereAndOcean> = Sim {}
+                    let done = world.run_plugin(plugin, mut own, phase, at, terrain, s, mut physics, mut poses)
+                    s.atmo = .Some(move own)
+                    done?
+                }
+            } else if order[i] == 1u64 {
+                if std.mem.replace(mut s.sea, Option<pe_ocean.SimState>.None) is .Some(taken) {
+                    let own = move taken
+                    let plugin: pe_ocean.Sim<AtmosphereAndOcean> = pe_ocean.Sim {}
+                    let done = world.run_plugin(plugin, mut own, phase, at, terrain, s, mut physics, mut poses)
+                    s.sea = .Some(move own)
+                    done?
+                }
+            }
+        }
+        .Ok(())
+    }
+
+    fn refresh(mut s: AtmosphereAndOcean, terrain: world.Terrain, physics: world.Physics, poses: world.Poses) -> Result<(), str> {
+        let order = s.order.clone()
+        for i in 0u64..order.len() {
+            if order[i] == 0u64 {
+                if std.mem.replace(mut s.atmo, Option<SimState>.None) is .Some(taken) {
+                    let own = move taken
+                    let plugin: Sim<AtmosphereAndOcean> = Sim {}
+                    let done = world.refresh_plugin(plugin, mut own, terrain, physics, poses)
+                    s.atmo = .Some(move own)
+                    done?
+                }
+            } else if order[i] == 1u64 {
+                if std.mem.replace(mut s.sea, Option<pe_ocean.SimState>.None) is .Some(taken) {
+                    let own = move taken
+                    let plugin: pe_ocean.Sim<AtmosphereAndOcean> = pe_ocean.Sim {}
+                    let done = world.refresh_plugin(plugin, mut own, terrain, physics, poses)
+                    s.sea = .Some(move own)
+                    done?
+                }
+            }
+        }
+        .Ok(())
+    }
+
+    fn step_physics(s: AtmosphereAndOcean, mut physics: world.Physics, terrain: world.Terrain, water_y: f32, tick: u32) -> Result<(), str> {
+        if world.PluginServices.has_water(s) { return physics.step_at_with_water(terrain, water_y, tick, s) }
+        physics.step_at(terrain, water_y, tick)
+    }
+
+    fn states(s: AtmosphereAndOcean) -> pe_plugin.PluginStateStore {
+        let out = pe_plugin.PluginStateStore.new()
+        if s.atmo is .Some(st) { out.put_state("atmosphere", st) }
+        if s.sea is .Some(st) { out.put_state("ocean", st) }
+        out
+    }
+
+    fn query(
+        s: AtmosphereAndOcean, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        physics: world.Physics, poses: world.Poses,
+    ) -> Result<str, str> {
+        if id == "atmosphere" && s.atmo is .Some(st) {
+            let plugin: Sim<AtmosphereAndOcean> = Sim {}
+            return world.ask_plugin(plugin, st, method, args_json, at, terrain, s, physics, poses)
+        }
+        if id == "ocean" && s.sea is .Some(st) {
+            let plugin: pe_ocean.Sim<AtmosphereAndOcean> = pe_ocean.Sim {}
+            return world.ask_plugin(plugin, st, method, args_json, at, terrain, s, physics, poses)
+        }
+        .Err("inactive plugin ${id}")
+    }
+
+    fn query_rows(
+        _s: AtmosphereAndOcean, id: str, _method: str, _args_json: str, _at: world.PluginTick, _terrain: world.Terrain,
+        _physics: world.Physics, _poses: world.Poses,
+    ) -> Result<world.PluginRows, str> { .Err("inactive plugin ${id}") }
+
+    fn command(
+        mut s: AtmosphereAndOcean, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<str, str> {
+        if id == "atmosphere" && std.mem.replace(mut s.atmo, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<AtmosphereAndOcean> = Sim {}
+            let ans = world.tell_plugin(plugin, mut own, method, args_json, at, terrain, s, mut physics, mut poses)
+            s.atmo = .Some(move own)
+            return ans
+        }
+        if id == "ocean" && std.mem.replace(mut s.sea, Option<pe_ocean.SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: pe_ocean.Sim<AtmosphereAndOcean> = pe_ocean.Sim {}
+            let ans = world.tell_plugin(plugin, mut own, method, args_json, at, terrain, s, mut physics, mut poses)
+            s.sea = .Some(move own)
+            return ans
+        }
+        .Err("inactive plugin ${id}")
+    }
+}
+
+priv fn make_atmo_world_project(game: str, scene: str) -> world.Project needs { std.test.Asserts } {
+    let texts = world.ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", scene.clone())
+    let _ = texts.scripts.insert("game", "")
+    let reading = world.read_project(texts)
+    std.test.assert_eq("project read issues", reading.issues.len(), 0u64)
+    reading.project.clone_project()
+}
+
+priv const EMPTY_ATMO_SCENE: str = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,1,0],"fov":50}}}]}"#
+priv const DORMANT_ATMO_GAME: str = r#"{"schema":1,"id":"calm","name":"Calm","scene":"main","seed":73,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{}}"#
+priv const DISABLED_ATMO_GAME: str = r#"{"schema":1,"id":"calm","name":"Calm","scene":"main","seed":73,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"atmosphere":false}}"#
+
+// ============================================================================
+// Live WorldPlugin Tests
+// ============================================================================
+
+test "world_plugin_zero_cost_dormancy_when_omitted_or_false" {
+    for raw in [DORMANT_ATMO_GAME, DISABLED_ATMO_GAME] {
+        let proj = make_atmo_world_project(raw, EMPTY_ATMO_SCENE)
+        let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), OneAtmosphere.new(), 73u32) else { assert false; return }
+        assert run.plugins.atmo is .None
+        assert run.step_n(5u32) is .Ok(_)
+        assert world.PluginSet.states(run.plugins).is_empty()
+    }
+}
+
+test "world_plugin_entity_components_attach_to_moving_body_and_emit_lightning_lights" {
+    let game = r#"{"schema":1,"id":"storm","name":"Storm","scene":"main","seed":73,"tickLimit":600,"rules":"game","environment":{"waterY":-10,"fog":0.4,"wind":1.0,"rain":0.1},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{}}"#
+    let scene = r#"{"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"camera","components":{"Transform":{"translation":[0,5,15]},"Camera":{"target":[0,1,0],"fov":50}}},
+        {"id":"truck","name":"truck","components":{"Transform":{"translation":[0,1,0]},"Body":{"kind":"kinematic","shape":{"type":"box","halfExtents":[1,1,1]},"velocity":[6,0,0]},"PluginData":{"atmosphere.WeatherRegion":{"id":10,"radii":[4,4,4],"wind":[20,0,0],"rain":0.95,"follow":true,"orient":false}}}},
+        {"id":"tower","name":"tower","components":{"Transform":{"translation":[15,0,0]},"PluginData":{"atmosphere.LightningAnchor":{"id":55,"startTick":4,"height":60,"intensity":1.0,"attack":1,"decay":10,"lightLumens":95000,"lightRadius":45}}}}
+    ]}"#
+    let proj = make_atmo_world_project(game, scene)
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), OneAtmosphere.new(), 73u32) else { assert false; return }
+    assert run.plugins.atmo is .Some(_)
+
+    // Step 10 ticks: kinematic truck travels +1.0 m in X (6 m/s * 10/60 s), carrying WeatherRegion #10!
+    // Lightning strike #55 fires at tick 4 and stays lit at tick 5!
+    assert run.step_n(5u32) is .Ok(_)
+    let lights = Vec.new<pe_plugin.PluginLight>()
+    world.PluginServices.collect_lights(run.plugins, mut lights)
+    assert lights.len() == 1u64
+    assert lights[0u64].lumens > 50_000.0f32
+
+    assert run.step_n(25u32) is .Ok(_) // tick 30 -> truck at x = 3.0 m
+    let at_truck = world.PluginServices.air(run.plugins, pe_math.Vec3.new(3.0f32, 1.0f32, 0.0f32), 0.5f32)
+    let .Some(s_in) = at_truck else { assert false; return }
+    assert s_in.wind.x > 19.0f32 && s_in.rain > 0.9f32
+
+    let far = world.PluginServices.air(run.plugins, pe_math.Vec3.new(200.0f32, 1.0f32, 0.0f32), 0.5f32)
+    let .Some(s_out) = far else { assert false; return }
+    assert s_out.wind.x < 5.0f32 && s_out.rain < 0.3f32
+}
+
+test "world_plugin_all_27_methods_valid_schemas_and_live_script_commands" {
+    let methods = atmosphere_methods()
+    assert methods.len() == 27u64
+    let cmds: u64 = 0u64
+    let qrys: u64 = 0u64
+    for i in 0u64..methods.len() {
+        assert (try std.json.Value.parse(methods[i].args_json)).is_ok()
+        assert (try std.json.Value.parse(methods[i].result_json)).is_ok()
+        if methods[i].command { cmds += 1u64 } else { qrys += 1u64 }
+    }
+    assert cmds == 14u64 && qrys == 13u64
+
+    let game = r#"{"schema":1,"id":"live","name":"Live","scene":"main","seed":73,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"atmosphere":{"preset":"harbour"}}}"#
+    let proj = make_atmo_world_project(game, EMPTY_ATMO_SCENE)
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), OneAtmosphere.new(), 73u32) else { assert false; return }
+
+    // Queue live script command `setRegion` outside the harbour shed shelter and verify it takes effect on next step!
+    assert run.state.play.wish_plugin("world", "r1", "atmosphere", "setRegion", r#"{"id":77,"mask":24596,"center":[40,5,20],"radii":[8,8,8],"wind":[25,0,-5],"rain":0.88}"#) is .Ok(_)
+    assert run.step() is .Ok(_)
+    let ans = run.state.play.plugin_answer("world", "r1") ?? ""
+    assert ans.contains("\"accepted\":true")
+
+    let at = world.PluginTick.at(run.state.tick, 73u32, run.state.play.water_y)
+    let q_res = world.PluginSet.query(run.plugins, "atmosphere", "sample", r#"{"point":[40,5,20]}"#, at, run.state.play.terrain, run.state.play.physics, run.state.play.poses)
+    let .Ok(q_txt) = q_res else { assert false; return }
+    let qv = parse_json_str(q_txt)?
+    assert (jget(qv, "rain") ?? jf64(0.0)).as_f64().unwrap_or(0.0) > 0.85
+
+    // Inside the harbour shed shelter `[10, 5, 0]`, rain is blocked (`sheltered: true`)!
+    let q_sh = world.PluginSet.query(run.plugins, "atmosphere", "sample", r#"{"point":[10,5,0]}"#, at, run.state.play.terrain, run.state.play.physics, run.state.play.poses)
+    let .Ok(sh_txt) = q_sh else { assert false; return }
+    let shv = parse_json_str(sh_txt)?
+    assert (jget(shv, "sheltered") ?? jbool(false)).as_bool() == .Some(true)
+
+    // Calling a query as a command produces the exact contract error
+    let wrong_cmd = world.PluginSet.command(mut run.plugins, "atmosphere", "status", "{}", at, run.state.play.terrain, mut run.state.play.physics, mut run.state.play.poses)
+    assert wrong_cmd is .Err(msg) && msg.contains("is a query, not a command")
+}
+
+test "world_plugin_snapshot_restore_seek_and_shift_frame_invariance" {
+    let game = r#"{"schema":1,"id":"snap","name":"Snap","scene":"main","seed":73,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"atmosphere":{"preset":"mountain","strikes":[{"id":9,"startTick":2,"point":[5,0,0],"height":50,"intensity":1.0,"attack":1,"decay":12,"lightLumens":60000,"lightRadius":30}]}}}"#
+    let proj = make_atmo_world_project(game, EMPTY_ATMO_SCENE)
+    let .Ok(run_a) = world.Run.start_with(proj.clone_project(), "", world.StillModule.new(), OneAtmosphere.new(), 73u32) else { assert false; return }
+    let .Ok(run_b) = world.Run.start_with(proj.clone_project(), "", world.StillModule.new(), OneAtmosphere.new(), 73u32) else { assert false; return }
+
+    assert run_a.step_n(6u32) is .Ok(_)
+    let d6 = run_a.digest()
+    let .Some(st_a) = run_a.plugins.atmo else { assert false; return }
+    let bytes = pe_plugin.PluginState.snapshot(st_a)
+
+    // Restore into fresh run_b at tick 6 + refresh, then advance both to tick 15 -> identical digests!
+    assert run_b.step_n(6u32) is .Ok(_)
+    let .Some(mut_b) = std.mem.replace(mut run_b.plugins.atmo, Option<SimState>.None) else { assert false; return }
+    let restored = move mut_b
+    assert (try pe_plugin.PluginState.restore(mut restored, bytes.view_of())).is_ok()
+    run_b.plugins.atmo = .Some(move restored)
+    assert world.PluginSet.refresh(mut run_b.plugins, run_b.state.play.terrain, run_b.state.play.physics, run_b.state.play.poses) is .Ok(())
+    std.test.assert_eq("restored tick 6", run_b.digest(), d6)
+
+    assert run_a.step_n(9u32) is .Ok(_)
+    assert run_b.step_n(9u32) is .Ok(_)
+    std.test.assert_eq("replayed tick 15", run_a.digest(), run_b.digest())
+    assert run_a.seek(6u32) == .Ok(d6)
+
+    // Floating-origin `shift_frame` keeps sampled weather field bit-identical at shifted coordinates!
+    let pt = pe_math.Vec3.new(10.0f32, 20.0f32, -5.0f32)
+    let before = world.PluginServices.air(run_a.plugins, pt, 0.25f32)
+    let delta: [f32; 3] = [1024.0f32, -64.0f32, -512.0f32]
+    let .Some(st_shift) = std.mem.replace(mut run_a.plugins.atmo, Option<SimState>.None) else { assert false; return }
+    let owned = move st_shift
+    let p_inst: Sim<OneAtmosphere> = Sim {}
+    assert (try world.WorldPlugin.shift_frame(p_inst, mut owned, delta)).is_ok()
+    run_a.plugins.atmo = .Some(move owned)
+    let after = world.PluginServices.air(run_a.plugins, pt.add(pe_math.Vec3.from_array(delta)), 0.25f32)
+    assert before == after
+}
+
+test "world_plugin_atmosphere_wind_and_rain_drive_ocean_live_and_deterministically" {
+    // Live multi-plugin co-execution: `pe_atmosphere.Sim` + `pe_ocean.Sim` in `world.Run.start_with`!
+    // Calm run (no atmosphere storm) vs Storm run (strong Atmosphere wind=[28,0,12] + rain=0.95):
+    // Ocean reads `PluginServices.air(others, ...)` during `pre_physics`, altering Ocean's sea state & hull motion!
+    let sea_scene = r#"{"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"camera","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,1,0],"fov":50}}},
+        {"id":"hull","name":"hull","components":{"Transform":{"translation":[0,0.4,0]},"Body":{"kind":"dynamic","shape":{"type":"box","halfExtents":[2.0,0.5,0.9]},"mass":2400,"velocity":[2,0,0]},"PluginData":{"ocean.Hull":{}}}}
+    ]}"#
+    let calm_game = r#"{"schema":1,"id":"sea","name":"Sea","scene":"main","seed":11,"tickLimit":600,"rules":"game","environment":{"waterY":0,"wind":0.2,"rain":0.0},"terrain":{"form":"flat","elevation":-12},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"ocean":{"spectral":{"level":0,"wind":[2,0],"fetch":20000,"seed":7,"weather":1.0}},"atmosphere":{"active":true,"global":{"wind":[2,0,0],"rain":0.0}}}}"#
+    let gale_game = r#"{"schema":1,"id":"sea","name":"Sea","scene":"main","seed":11,"tickLimit":600,"rules":"game","environment":{"waterY":0,"wind":0.2,"rain":0.0},"terrain":{"form":"flat","elevation":-12},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"ocean":{"spectral":{"level":0,"wind":[2,0],"fetch":20000,"seed":7,"weather":1.0}},"atmosphere":{"active":true,"global":{"wind":[28,0,12],"rain":0.95}}}}"#
+
+    let .Ok(calm_run) = world.Run.start_with(make_atmo_world_project(calm_game, sea_scene), "", world.StillModule.new(), AtmosphereAndOcean.new(), 11u32) else { assert false; return }
+    let .Ok(gale_run) = world.Run.start_with(make_atmo_world_project(gale_game, sea_scene), "", world.StillModule.new(), AtmosphereAndOcean.new(), 11u32) else { assert false; return }
+    let .Ok(gale_rep) = world.Run.start_with(make_atmo_world_project(gale_game, sea_scene), "", world.StillModule.new(), AtmosphereAndOcean.new(), 11u32) else { assert false; return }
+
+    // Verify dependency ordering put Atmosphere (0) strictly BEFORE Ocean (1)
+    assert gale_run.plugins.order.len() == 2u64
+    assert gale_run.plugins.order[0u64] == 0u64 && gale_run.plugins.order[1u64] == 1u64
+
+    assert calm_run.step_n(20u32) is .Ok(_)
+    assert gale_run.step_n(20u32) is .Ok(_)
+    assert gale_rep.step_n(20u32) is .Ok(_)
+
+    // Ocean's resolved wind/rain and hull state MUST diverge under Atmosphere gale vs calm!
+    assert gale_run.digest() != calm_run.digest()
+    // And two runs with the same Atmosphere + Ocean config MUST be 100% bit-exact!
+    std.test.assert_eq("deterministic Atmosphere+Ocean co-execution", gale_run.digest(), gale_rep.digest())
+
+    // Query Ocean status directly to confirm Atmosphere rain=0.95 & gale wind reached Ocean!
+    let at = world.PluginTick.at(gale_run.state.tick, 11u32, gale_run.state.play.water_y)
+    let .Ok(calm_st) = world.PluginSet.query(calm_run.plugins, "ocean", "status", "{}", at, calm_run.state.play.terrain, calm_run.state.play.physics, calm_run.state.play.poses) else { assert false; return }
+    let .Ok(gale_st) = world.PluginSet.query(gale_run.plugins, "ocean", "status", "{}", at, gale_run.state.play.terrain, gale_run.state.play.physics, gale_run.state.play.poses) else { assert false; return }
+    let calm_rain = (jget(parse_json_str(calm_st)?, "rain") ?? jf64(0.0)).as_f64().unwrap_or(0.0)
+    let gale_rain = (jget(parse_json_str(gale_st)?, "rain") ?? jf64(0.0)).as_f64().unwrap_or(0.0)
+    assert gale_rain > calm_rain + 0.5
+}
+
+test "world_plugin_validate_project_catches_invalid_config_and_missing_attach" {
+    let bad_game = r#"{"schema":1,"id":"bad","name":"Bad","scene":"main","seed":73,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"atmosphere":{"regions":[{"id":1,"attach":"ghost_actor"}]}}}"#
+    let proj = make_atmo_world_project(bad_game, EMPTY_ATMO_SCENE)
+    let started = world.PluginSet.start(OneAtmosphere.new(), proj, 73u32, world.Terrain.flat(0.0f32))
+    let .Err(issues) = move started else { assert false; return }
+    assert !issues.is_empty()
+    assert issues[0u64].message.contains("ghost_actor")
+}

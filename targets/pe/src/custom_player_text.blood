@@ -1,9 +1,28 @@
-/// The files of a player that are written and not copied (`custom_player.blood`): the workspace, the
-/// program, and the set of its plugins. `packages/world/src/plugin_contract_tests.blood` has the same
-/// set for two plugins, written by hand, and explains it.
+/// Code templates for custom players (`custom_player.blood`): the workspace manifest, the
+/// `world.PluginSet` (`Linked`) binding arbitrary `WorldPlugin`s (first-party or external), and the
+/// custom `desktop` player program (windowed SDL3 + headless + `--route` + `--check` + `--about`).
 namespace pe
 
 pub const PLAYER_PACKAGE: str = "pe-custom-desktop"
+pub const WEB_PLAYER_PACKAGE: str = "pe-custom-web"
+pub const PE_TOOL_PACKAGE: str = "pe-custom-pe"
+
+/// How a linked `WorldPlugin`'s `SimState` is cloned inside the generated `Linked` set.
+@derive(Eq, Show)
+pub enum SimCloneKind {
+    /// Standard `std.Clone` (`s.slots[0u64].p@I.clone()` + `world.state_without_tables(s.slots[0u64].p@I)`).
+    StdClone
+    /// Explicit inherent cloning method on `SimState` (e.g. `duplicate`, `clone_state`, `clone_sim`).
+    Method { name: str }
+    /// `PluginServices.without_tables(st)` paired with `st.tables.clone_tables()` (e.g. `pe-crowds`, `pe-npc`).
+    WithoutTablesCloneTables
+}
+
+/// One `world.WorldPlugin` package linked into a custom `desktop` or `web` player.
+pub struct LinkedPluginSpec {
+    pub package_name: str
+    pub clone_kind: SimCloneKind
+}
 
 fn player_build_words(release: bool) -> Vec<str> {
     let out = Vec.new<str>()
@@ -21,58 +40,164 @@ fn player_workspace(members: [str]) -> str {
     out
 }
 
-/// `linked` are the names of the packages with a plugin. They get no access to the computer.
+/// `linked` are the names of the packages with a `WorldPlugin`. They get zero OS capabilities.
 fn player_manifest(linked: [str]) -> str {
     let out = "/// Written by `pe build --custom`.\nPackage {\n    name: \"${PLAYER_PACKAGE}\"\n"
-    out.push("    entry: \"${namespace_of(PLAYER_PACKAGE)}.main\"\n    caps: [.Clock, .Env, .Fs, .Stdio]\n    deps: [\n")
-    for name in ["pe-codec", "pe-math", "pe-plugin"] { out.push("        Dep { name: \"${name}\", caps: [] }\n") }
-    out.push("        Dep { name: \"pe-project\", caps: [.Clock, .Fs] }\n        Dep { name: \"world\", caps: [] }\n")
-    for i in 0u64..linked.len() { out.push("        Dep { name: \"${linked[i]}\", caps: [] }\n") }
+    out.push("    entry: \"${namespace_of(PLAYER_PACKAGE)}.main\"\n    caps: [.Clock, .Env, .Fs, .Stdio, .Net, .Scheduler, .Process, .Random]\n    ffi: Ffi {}\n    deps: [\n")
+    for name in WEB_PLAYER_NEEDS { out.push("        Dep { name: \"${name}\", caps: [] }\n") }
+    out.push("        Dep { name: \"pe-project\", caps: [.Clock, .Fs] }\n")
+    out.push("        Dep { name: \"pe-script\", caps: [.Env, .Fs, .Process], allow_ffi: true }\n")
+    for name in PLAYER_NEEDS {
+        if name=="pe-project" || name=="pe-script" { continue }
+        out.push("        Dep { name: \"${name}\", allow_ffi: true }\n")
+    }
+    for i in 0u64..linked.len() {
+        if linked[i]!="pe-atmosphere" { out.push("        Dep { name: \"${linked[i]}\", caps: [] }\n") }
+    }
     out.push("    ]\n}\n")
     out
 }
 
-/// A program that reads a project and starts its plugins. It opens no window, and says so.
-fn player_program(linked: [str]) -> str {
-    let empty = if linked.is_empty() { "world.NoPlugins {}" } else { "Linked.new()" }
-    let names = ""
-    for i in 0u64..linked.len() {
-        if i > 0u64 { names.push(",") }
-        names.push("\\\"${linked[i]}\\\"") // stands in a text of the program
+fn json_string_items(items: [str]) -> str {
+    let out = ""
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("\\\"${items[i]}\\\"")
     }
-    PROGRAM_TEXT.replace("@NAMESPACE", namespace_of(PLAYER_PACKAGE))
-        .replace("@PACKAGE", PLAYER_PACKAGE).replace("@LINKED", names).replace("@EMPTY", empty)
+    out
 }
 
-priv const PROGRAM_TEXT: str = r#"/// Written by `pe build --custom`: a player with the plugins that it was built with.
+/// Custom desktop player entrypoint: supports `--about`/`--plugins`, `--check <PROJECT>`,
+/// `--headless <PROJECT> [--ticks N] [--seed S]`, `--route <PROJECT> <ROUTE_JSON>`, and
+/// interactive SDL3 windowed playback (`<PROJECT> [--max-frames N] [--size WxH] [--seed S]`),
+/// actually ticking `world.Run.start_with` with ONLY the linked `world.PluginSet`.
+fn player_program(linked: [str]) -> str {
+    let names = json_string_items(linked)
+    PROGRAM_TEXT
+        .replace("@NAMESPACE", namespace_of(PLAYER_PACKAGE))
+        .replace("@PACKAGE", PLAYER_PACKAGE)
+        .replace("@LINKED", names)
+}
+
+priv const PROGRAM_TEXT: str = r#"/// Written by `pe build --custom`: custom desktop player with ONLY its chosen plugins.
 namespace @NAMESPACE
 
 pub fn main() -> u8 {
-    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio } {
-        let what = std.sys.Env.arg(0u64) ?? ""
-        if what == "--about" || what == "--plugins" {
-            say(ABOUT)
+    provide {
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess,
+        std.sys.Random.Live,
+        std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Threads.Live,
+        pe.ffi.sdl3.Sdl3Raw, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc,
+        pe.ffi.crash.CrashRaw, pe.ffi.codecs.CodecsRaw, pe.ffi.net_tls.NetTlsRaw,
+        pe_script.GameDlRaw, std.Unsafe,
+    } {
+        let args = collect_args()
+        let first = if args.is_empty() { "" } else { args[0u64].clone() }
+        if first=="--about" || first=="--plugins" { say(ABOUT); return 0u8 }
+        if first=="--check" {
+            return check_project(if args.len()>1u64 { args[1u64].clone() } else { "." })
+        }
+        if first=="--help" || first=="-h" { say(USAGE); return 0u8 }
+        if first=="--route" && args.len()==3u64 && !args[2u64].starts_with("-") {
+            return custom_simulate(args[1u64],.Some(args[2u64].clone()),.None,.None)
+        }
+
+        let normal = Vec.new<str>()
+        let ticks: Option<u32> = .None
+        let seed: Option<u32> = .None
+        let i = 0u64
+        while i<args.len() {
+            let a = args[i]
+            if a=="--ticks" || a=="--seed" || a.starts_with("--ticks=") || a.starts_with("--seed=") {
+                let opt = if a.starts_with("--ticks") { "--ticks" } else { "--seed" }
+                let text = if a.len()>opt.len() { a[opt.len()+1u64..a.len()].clone() }
+                    else if i+1u64<args.len() { i+=1u64; args[i].clone() }
+                    else { complain("${opt} needs an unsigned integer"); return 2u8 }
+                let .Some(n) = parse_u32_decimal(text) else { complain("invalid ${opt}: ${text}"); return 2u8 }
+                if opt=="--ticks" { ticks = .Some(n) } else { seed = .Some(n) }
+            } else if a.starts_with("--max-frames=") || a.starts_with("--size=") || a.starts_with("--project=") {
+                let .Ok(equal) = (try std.text.find(a,"=")) else { return 2u8 }
+                normal.push(a[0u64..equal].clone())
+                normal.push(a[equal+1u64..a.len()].clone())
+            } else {
+                normal.push(a.clone())
+            }
+            i += 1u64
+        }
+        let cli = parse_cli(normal.view_of())
+        if cli.mistake is .Some(why) { complain(why); return 2u8 }
+        if cli.live {
+            if run_live() is .Err(why) { complain(why); return 1u8 }
             return 0u8
         }
-        if what == "--check" && std.sys.Env.arg(1u64) is .Some(folder) { return check(folder) }
-        complain("This player opens no window yet. It knows --about, and --check PROJECT, which reads a project and starts its plugins.")
-        2u8
+        if cli.route is .Some(_) {
+            if run_route_compiled(cli) is .Err(why) { complain(why); return 1u8 }
+            return 0u8
+        }
+        if cli.project is .Some(folder) && cli.screenshot_path is .Some(file) {
+            match draw_project(folder,file,cli) {
+                .Ok(notes) => {
+                    for j in 0u64..notes.len() { complain(notes[j]) }
+                    say("project_png=${file}")
+                    return 0u8
+                }
+                .Err(why) => { complain(why); return 1u8 }
+            }
+        }
+        let explicit: Option<str> = match cli.project {
+            .Some(x) => .Some(x.clone())
+            .None => cli.play.clone()
+        }
+        let root = if explicit is .None && (std.sys.Fs.exists("game.json") catch { _ => false }) {
+            "."
+        } else {
+            match locate_content(explicit) {
+                .Ok(x) => move x
+                .Err(why) => { if args.is_empty() { complain(USAGE) } else { complain(why) }; return 2u8 }
+            }
+        }
+        if cli.headless || ticks is .Some(_) {
+            return custom_simulate(root,.None,ticks,seed)
+        }
+        cli.custom_seed = seed
+        match play_project(root,cli) {
+            .Ok(code) => code
+            .Err(why) => { complain(why); 1u8 }
+        }
     }
 }
 
-priv const ABOUT: str = "{\"target\":\"desktop\",\"package\":\"@PACKAGE\",\"linked\":[@LINKED],\"plays\":false}"
+priv const USAGE: str = "Usage: player <PROJECT> [--max-frames N] [--size WxH] [--seed S] | --headless <PROJECT> [--ticks N] [--seed S] | --route <PROJECT> <ROUTE_JSON> | <PROJECT> --route FILE --report FILE | --check <PROJECT> | --about"
 
-/// Reads a project and starts its plugins. Answers with their states, or with everything that keeps
-/// the game from starting.
-priv fn check(folder: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv const ABOUT: str = "{\"target\":\"desktop\",\"package\":\"@PACKAGE\",\"linked\":[@LINKED],\"simPlugins\":[@LINKED],\"plays\":true,\"ready\":true}"
+
+priv fn collect_args() -> Vec<str> needs { std.sys.Env } {
+    let out = Vec.new<str>()
+    let i: u64 = 0u64
+    loop {
+        match std.sys.Env.arg(i) {
+            .Some(a) => { out.push(a); i += 1u64 }
+            .None => break
+        }
+    }
+    out
+}
+
+priv fn read_project_checked(folder: str) -> Option<world.Reading> needs { std.sys.Fs, std.sys.Stdio } {
     let files = match pe_project.ProjectFiles.read(folder) {
         .Ok(found) => move found
         .Err(faults) => {
             for i in 0u64..faults.len() { complain("${faults[i].path}: ${faults[i].message}") }
-            return 1u8
+            return .None
         }
     }
-    match world.check_plugins(@EMPTY, pe_project.game_project(files)) {
+    .Some(pe_project.game_project(files))
+}
+
+priv fn check_project(folder: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(reading) = read_project_checked(folder) else { return 1u8 }
+    match world.check_plugins(Linked.new(), reading) {
         .Ok(states) => {
             say("{\"nativeStates\":${states.to_base64_json()}}")
             0u8
@@ -84,13 +209,106 @@ priv fn check(folder: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
+priv fn emit_run_summary<M: world.GameplayModule>(mode: str, frames: u32, run: world.Run<M, Linked>) needs { std.sys.Stdio } {
+    let states = world.PluginSet.states(run.plugins)
+    let jb = world.JsonBuf.with_capacity(512u64)
+    jb.push_raw("{\"verdict\":\"pass\",\"mode\":")
+    jb.push_str(mode)
+    jb.push_raw(",\"target\":\"desktop\",\"package\":\"@PACKAGE\",\"frames\":")
+    jb.push_u32(frames)
+    jb.push_raw(",\"tick\":")
+    jb.push_u32(run.state.tick)
+    jb.push_raw(",\"digest\":")
+    jb.push_str(run.digest())
+    jb.push_raw(",\"linked\":[@LINKED],\"simPlugins\":[@LINKED],\"nativeStates\":")
+    jb.push_raw(states.to_base64_json())
+    jb.push_byte(125u8)
+    say(jb.into_str())
+}
+
+/// Run the same guest ABI and plugin phases as the windowed player,
+/// without opening a video or audio device.
+priv fn custom_simulate(folder: str,route_path: Option<str>,n: Option<u32>,override_seed: Option<u32>) -> u8
+needs { std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio,pe_script.GameDlRaw,std.Unsafe } {
+    let target = match read_live_target(resolve_sealed_content_root(folder)) {
+        .Ok(t) => move t
+        .Err(why) => { complain(why); return 1u8 }
+    }
+    let project = target.reading.project
+    let route = if route_path is .Some(path) {
+        let raw = std.sys.Fs.read_text(path) catch { _ => { complain("cannot read ${path}"); return 1u8 } }
+        std.json.Value.parse(raw) catch { _ => { complain("invalid JSON in ${path}"); return 1u8 } }
+    } else { std.json.Value.Null }
+    let seed = match route.get_view("seed") {
+        .Some(item) => (item.as_u64() ?? project.game.seed.to_u64()).to_u32()
+        .None => override_seed ?? project.game.seed
+    }
+    let seat = match route.get_view("seat") {
+        .Some(item) => (item.as_u64() ?? 0u64).to_u8()
+        .None => 0u8
+    }
+    let ticks = match route.get_view("ticks") {
+        .Some(item) => (item.as_u64() ?? project.game.tick_limit.to_u64()).to_u32()
+        .None => if route_path is .Some(_) { project.game.tick_limit } else { n ?? 1u32 }
+    }
+    let mode = if route_path is .Some(_) { "route" } else { "headless" }
+    if desktop_project_uses_compiled_pe_frame(project) {
+        let run = match start_desktop_compiled_game(project,seed) {
+            .Ok(r) => move r
+            .Err(why) => { complain(why); return 1u8 }
+        }
+        defer { run.close_compiled() }
+        if issue_route(mut run,route,seat) is .Err(why) { complain(why); return 1u8 }
+        if run.step_compiled_n(ticks) is .Err(why) { complain(why); return 1u8 }
+        emit_run_summary(mode,run.state.tick,run)
+        return 0u8
+    }
+    let src = session_load_script_source(folder,target.snap.build,project)
+    let module = world.VenomScriptModule.for_script(src,project.game.rules)
+    let run = match world.Run.start_with(project,src,move module,Linked.new(),seed) {
+        .Ok(r) => move r
+        .Err(issues) => {
+            for i in 0u64..issues.len() { complain("${issues[i].path}: ${issues[i].message}") }
+            return 1u8
+        }
+    }
+    if issue_route(mut run,route,seat) is .Err(why) { complain(why); return 1u8 }
+    if run.step_n(ticks) is .Err(why) { complain(why); return 1u8 }
+    emit_run_summary(mode,run.state.tick,run)
+    0u8
+}
+
+priv fn issue_route<M: world.GameplayModule>(
+    mut run: world.Run<M,Linked>, route: std.json.Value, seat: u8,
+) -> Result<(),str> {
+    run.initial.player = seat
+    run.state.player = seat
+    let rows = if route.get_view("commands") is .Some(.List { .. }) { route.get_view("commands") } else { route.get_view("steps") }
+    if rows is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let _ = run.issue(route_parse_command(items[i],(i+1u64).to_u32(),seat,i))?
+        }
+    }
+    .Ok(())
+}
+
 priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("${line}\n") }
 
 priv fn complain(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_err_bytes("${line}\n") }
 "#
 
-/// The set of the linked plugins. A plugin is a field, and a line or an arm in each function.
+/// Convenience wrapper for tests / callers with default `StdClone` plugins in `PLAYER_PACKAGE`.
 fn linked_set(linked: [str]) -> str {
+    let specs = Vec.with_capacity<LinkedPluginSpec>(linked.len())
+    for i in 0u64..linked.len() {
+        specs.push(LinkedPluginSpec { package_name: linked[i].clone(), clone_kind: .StdClone })
+    }
+    linked_set_for(namespace_of(PLAYER_PACKAGE), specs.view_of())
+}
+
+/// The set of linked `world.WorldPlugin`s in namespace `ns`. Shared by both `desktop` and `web`
+/// custom players so every chosen runtime plugin (first-party or third-party) runs real ticks.
+fn linked_set_for(ns: str, linked: [LinkedPluginSpec]) -> str {
     let fields = ""
     let nothing = ""
     let copies = ""
@@ -102,11 +320,21 @@ fn linked_set(linked: [str]) -> str {
     let run = ""
     let refresh = ""
     let states = ""
+    let names = ""
+    let profiles = ""
+    let shifts = ""
+    let checkpoint = ""
+    let scene_route = ""
     let ask = ""
     let rows = ""
     let tell = ""
+    let static_field = ""
     let water_there = ""
     let water = ""
+    let shore_rest = ""
+    let shore_bank = ""
+    let shore_sand = ""
+    let records = ""
     let decks = ""
     let body_water = ""
     let clipped = ""
@@ -114,90 +342,167 @@ fn linked_set(linked: [str]) -> str {
     let air = ""
     let joint = ""
     let walkable = ""
+    let current_walk = ""
     let floor = ""
     let lights = ""
     let pieces_version = ""
     let pieces = ""
     for i in 0u64..linked.len() {
-        let of = |text: str| -> str { text.replace("@I", "${i}").replace("@N", namespace_of(linked[i])) }
+        let pkg = linked[i].package_name
+        let of = |text: str| -> str { text.replace("@I", "${i}").replace("@N", namespace_of(pkg)) }
         fields.push(of("    p@I: Option<@N.SimState>\n"))
         nothing.push(of(", p@I: .None"))
-        copies.push(of(", p@I: s.p@I.clone()"))
-        light_copies.push(of(", p@I: world.state_without_tables(s.p@I)"))
+        match linked[i].clone_kind {
+            .StdClone => {
+                copies.push(of(", p@I: s.slots[0u64].p@I.clone()"))
+                light_copies.push(of(", p@I: world.state_without_tables(s.slots[0u64].p@I)"))
+            }
+            .Method { name } => {
+                copies.push(of(", p@I: match s.slots[0u64].p@I { .Some(st) => .Some(st.${name}()), .None => .None }"))
+                light_copies.push(of(", p@I: match s.slots[0u64].p@I { .Some(st) => match world.PluginServices.without_tables(st) { .Some(c) => .Some(move c), .None => .Some(st.${name}()) }, .None => .None }"))
+            }
+            .WithoutTablesCloneTables => {
+                copies.push(of(", p@I: match s.slots[0u64].p@I { .Some(st) => match world.PluginServices.without_tables(st) { .Some(c) => { c.tables = st.tables.clone_tables(); .Some(move c) }, .None => .None }, .None => .None }"))
+                light_copies.push(of(", p@I: match s.slots[0u64].p@I { .Some(st) => world.PluginServices.without_tables(st), .None => .None }"))
+            }
+        }
         methods.push(of("                @Iu64 => out.push(world.methods_of<@N.SimState, Linked, @N.Sim<Linked>>(@N.Sim {}))\n"))
-        tables.push(of("        world.hand_tables(mut s.p@I, mut from.p@I)\n"))
+        tables.push(of("        world.hand_tables(mut s.slots[0u64].p@I, mut from.slots[0u64].p@I)\n"))
         enter.push(of("        roll.enter<@N.SimState, Linked, @N.Sim<Linked>>(@N.Sim {}, project, mut issues)\n"))
-        start.push(of("                @Iu64 => { s.p@I = world.start_plugin<@N.SimState, Linked, @N.Sim<Linked>>(@N.Sim {}, project, seed, terrain, mut issues) }\n"))
+        start.push(of("                @Iu64 => { s.slots[0u64].p@I = world.start_plugin<@N.SimState, Linked, @N.Sim<Linked>>(@N.Sim {}, project, seed, terrain, mut issues) }\n"))
         run.push(of(RUN_ARM))
-        refresh.push(of(RUN_ARM.replace("run_plugin(sim@I(), mut own, phase, at, terrain, s, mut physics, mut poses)", "refresh_plugin(sim@I(), mut own, terrain, physics, poses)")))
-        states.push(of("        if s.p@I is .Some(state) { out.put_state(world.WorldPlugin.id(sim@I()), state) }\n"))
+        refresh.push(of(RUN_ARM.replace("run_plugin(sim@I(), mut own, phase, at, terrain, s, mut physics, mut poses)", "refresh_linked(sim@I(), mut own, terrain, physics, poses, s)")))
+        states.push(of("        if s.slots[0u64].p@I is .Some(state) { out.put_state(world.WorldPlugin.id(sim@I()), state) }\n"))
+        names.push(of("                @Iu64 => { if s.slots[0u64].p@I is .Some(_) { out.push(world.WorldPlugin.id(sim@I())) } }\n"))
+        profiles.push(of("        if s.slots[0u64].p@I is .Some(state) && world.PluginServices.has_profile(state, profile) { return true }\n"))
+        shifts.push(of(SHIFT_ARM))
+        if pkg=="pe-ocean" {
+            static_field.push(of(r#"    if @N.static_water(_project) is .Some(field) {
+        s.slots.push(LinkedStates { active:true@BLANK })
+        s.slots[0u64].p@I = .Some(move field)
+        s.order.push(@Iu64)
+    }
+"#))
+        }
+        if pkg=="pe-npc" {
+            scene_route.push(of(r#"    fn require_npc_plan(_s: Linked) -> bool { true }
+
+    fn sense_npc(mut s: Linked, at: world.PluginTick, a: world.Arcade) -> Result<str, str> {
+        if s.slots.is_empty() { return .Ok("") }
+        let .Some(own) = std.mem.take(mut s.slots[0u64].p@I) else { return .Ok("") }
+        let result = @N.sense_frame(mut own, at, a, s)
+        s.slots[0u64].p@I = .Some(move own)
+        result
+    }
+
+    fn scene_spots(s: Linked, query: std.json.Value, at: world.PluginTick, a: world.Arcade, actors: [world.ScriptActor]) -> Result<str, str> {
+        if !s.slots.is_empty() && s.slots[0u64].p@I is .Some(state) {
+            return @N.scene_spots(s, state.tables, state.storage, query, at, a, actors)
+        }
+        @N.scene_spots(s, @N.NpcWorldTables.empty(), .None, query, at, a, actors)
+    }
+
+"#))
+        }
+        if pkg=="pe-navigation" {
+            scene_route.push(of(r#"    fn scene_route(mut s: Linked, method: str, query: std.json.Value, at: world.PluginTick, mut a: world.Arcade) -> Result<str, str> {
+        if s.slots.is_empty() { return .Err("route queries need play.navigation") }
+        let .Some(own) = std.mem.take(mut s.slots[0u64].p@I) else { return .Err("route queries need play.navigation") }
+        let result = @N.linked_route(mut own, method, query, at, s, mut a)
+        s.slots[0u64].p@I = .Some(move own)
+        result
+    }
+
+"#))
+            checkpoint.push(of("        if !s.slots.is_empty() { kept.slots[0u64].p@I = s.slots[0u64].p@I.clone() }\n"))
+        }
         ask.push(of(ASK_ARM))
         rows.push(of(ASK_ARM.replace("ask_plugin", "ask_plugin_rows")))
         tell.push(of(TELL_ARM))
-        water_there.push(of("        if s.p@I is .Some(state) && world.PluginServices.has_water(state) { return true }\n"))
+        water_there.push(of("        if s.slots[0u64].p@I is .Some(state) && world.PluginServices.has_water(state) { return true }\n"))
         water.push(of(water_of("water(state, point, seconds)")))
+        shore_rest.push(of(water_of("water_rest_height(state, x, z)")))
+        shore_bank.push(of(water_of("water_bank(state, x, z)")))
+        shore_sand.push(of(water_of("water_sand_fraction(state, x, z, height, noise)")))
+        records.push(of(water_of("water_records(state)")))
         decks.push(of(water_of("water_decks(state)")))
         body_water.push(of(water_of("water_for_body(state, point, seconds, body, places)")))
         clipped.push(of(water_of("water_is_clipped(state, point, body, places)")))
         waterfall.push(of(water_of("waterfall(state, point, body, places)")))
         air.push(of(first_of("air(state, point, seconds)")))
         joint.push(of(first_of("joint(state, entity, joint)")))
+        current_walk.push(of("                @Iu64 => { if world.plugin_view(s.slots[0u64].p@I) is .Some(state) && world.PluginServices.current_walk(state) is .Some(found) { return .Some(found) } }\n"))
         walkable.push(of(first_of("walkable(state, point)")))
         floor.push(of(first_of("floor(state, from, to)")))
-        lights.push(of("                @Iu64 => { if s.p@I is .Some(state) { world.PluginServices.collect_lights(state, mut out) } }\n"))
+        lights.push(of("                @Iu64 => { if s.slots[0u64].p@I is .Some(state) { world.PluginServices.collect_lights(state, mut out) } }\n"))
         pieces_version.push(of(first_of("pieces_version(state, entity, alpha)")))
         pieces.push(of(PIECES_ARM))
     }
     let sims = ""
     for i in 0u64..linked.len() {
-        let package = namespace_of(linked[i])
+        let package = namespace_of(linked[i].package_name)
         sims.push("\npriv fn sim${i}() -> ${package}.Sim<Linked> { ${package}.Sim {} }\n")
     }
-    SET_TEXT.replace("@NAMESPACE", namespace_of(PLAYER_PACKAGE))
+    SET_TEXT.replace("@NAMESPACE", ns)
+        .replace("@NAMES", names).replace("@CHECKPOINT",checkpoint).replace("@ROUTE",scene_route).replace("@SHIFT", shifts).replace("@PROFILES",profiles)
+        .replace("@STATIC_FIELD", static_field).replace("@BLANK",nothing)
         .replace("@FIELDS", fields).replace("@NOTHING", nothing).replace("@COPIES", copies)
         .replace("@LIGHT_COPIES", light_copies).replace("@TABLES", tables).replace("@METHODS", methods)
         .replace("@ENTER", enter).replace("@START", start).replace("@RUN", run).replace("@REFRESH", refresh).replace("@STATES", states)
         .replace("@ASK", ask).replace("@ROWS", rows).replace("@TELL", tell).replace("@SIMS", sims)
-        .replace("@HAS_WATER", water_there).replace("@DECKS", decks).replace("@BODY_WATER", body_water)
+        .replace("@SHORE_REST", shore_rest)
+        .replace("@SHORE_BANK", shore_bank)
+        .replace("@SHORE_SAND", shore_sand)
+        .replace("@HAS_WATER", water_there).replace("@RECORDS", records).replace("@DECKS", decks).replace("@BODY_WATER", body_water)
         .replace("@CLIPPED", clipped).replace("@SHEET", waterfall).replace("@WATER", water).replace("@AIR", air)
-        .replace("@JOINT", joint).replace("@WALKABLE", walkable).replace("@FLOOR", floor).replace("@LIGHTS", lights)
+        .replace("@JOINT", joint).replace("@WALKABLE", walkable).replace("@CURRENT_WALK", current_walk).replace("@FLOOR", floor).replace("@LIGHTS", lights)
         .replace("@PIECES_VERSION", pieces_version).replace("@PIECES", pieces)
 }
 
 /// The arm of a service for which the first plugin that knows something answers
 priv fn first_of(call: str) -> str {
-    "                @Iu64 => { if s.p@I is .Some(state) && world.PluginServices.${call} is .Some(found) { return .Some(found) } }\n"
+    "                @Iu64 => { if s.slots[0u64].p@I is .Some(state) && world.PluginServices.${call} is .Some(found) { return .Some(found) } }\n"
 }
 
 /// The arm of a question about water. The first plugin that has some answers alone.
 priv fn water_of(call: str) -> str {
-    "                @Iu64 => { if s.p@I is .Some(state) && world.PluginServices.has_water(state) { return world.PluginServices.${call} } }\n"
+    "                @Iu64 => { if s.slots[0u64].p@I is .Some(state) && world.PluginServices.has_water(state) { return world.PluginServices.${call} } }\n"
 }
 
 /// The same for the pieces, which the plugin writes into the list of the caller
-priv const PIECES_ARM: str = r#"                @Iu64 => { if s.p@I is .Some(state) && world.PluginServices.pieces_into(state, entity, alpha, mut out) { return true } }
+priv const PIECES_ARM: str = r#"                @Iu64 => { if s.slots[0u64].p@I is .Some(state) && world.PluginServices.pieces_into(state, entity, alpha, mut out) { return true } }
 "#
 
 priv const RUN_ARM: str = r#"                @Iu64 => {
-                    if std.mem.replace(mut s.p@I, Option<@N.SimState>.None) is .Some(taken) {
+                    if std.mem.replace(mut s.slots[0u64].p@I, Option<@N.SimState>.None) is .Some(taken) {
                         let own = move taken
                         let done = world.run_plugin(sim@I(), mut own, phase, at, terrain, s, mut physics, mut poses)
-                        s.p@I = .Some(move own)
+                        s.slots[0u64].p@I = .Some(move own)
                         done?
                     }
                 }
 "#
 
-priv const ASK_ARM: str = r#"        if id == world.WorldPlugin.id(sim@I()) && s.p@I is .Some(state) {
+priv const SHIFT_ARM: str = r#"                @Iu64 => {
+                    if std.mem.replace(mut s.slots[0u64].p@I, Option<@N.SimState>.None) is .Some(taken) {
+                        let state = move taken
+                        let result = try world.WorldPlugin.shift_frame(sim@I(), mut state, delta)
+                        s.slots[0u64].p@I = .Some(move state)
+                        if result is .Err(e) { return .Err("shift ${world.WorldPlugin.id(sim@I())}: ${e}") }
+                    }
+                }
+"#
+
+priv const ASK_ARM: str = r#"        if id == world.WorldPlugin.id(sim@I()) && s.slots[0u64].p@I is .Some(state) {
             return world.ask_plugin(sim@I(), state, method, args_json, at, terrain, s, physics, poses)
         }
 "#
 
 priv const TELL_ARM: str = r#"        if id == world.WorldPlugin.id(sim@I()) {
-            if std.mem.replace(mut s.p@I, Option<@N.SimState>.None) is .Some(taken) {
+            if std.mem.replace(mut s.slots[0u64].p@I, Option<@N.SimState>.None) is .Some(taken) {
                 let own = move taken
                 let answer = world.tell_plugin(sim@I(), mut own, method, args_json, at, terrain, s, mut physics, mut poses)
-                s.p@I = .Some(move own)
+                s.slots[0u64].p@I = .Some(move own)
                 return answer
             }
         }
@@ -206,15 +511,40 @@ priv const TELL_ARM: str = r#"        if id == world.WorldPlugin.id(sim@I()) {
 priv const SET_TEXT: str = r#"/// Written by `pe build --custom`: the plugins of this player with their states.
 namespace @NAMESPACE
 
-struct Linked {
-    order: Vec<u64>
-    walk: world.WalkGround
+/// Keep the states of all selected plugins out of the run's stack frame.
+/// A dormant game holds an empty vector, including in Wasm32 sessions.
+struct LinkedStates {
+    active: bool
 @FIELDS}
 
-fn Linked.new() -> Linked { Linked { order: Vec.new<u64>(), walk: world.WalkGround.none()@NOTHING } }
+pub struct Linked {
+    order: Vec<u64>
+    walk: world.WalkGround
+    slots: Vec<LinkedStates>
+}
+
+pub fn Linked.new() -> Linked {
+    Linked { order: Vec.new<u64>(), walk: world.WalkGround.none(), slots:Vec.new<LinkedStates>() }
+}
+
+pub fn Linked.static_water(_project: world.Project) -> Linked {
+    let s = Linked.new()
+@STATIC_FIELD    move s
+}
+
+pub fn Linked.active_names(s: Linked) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..s.order.len() {
+        match s.order[i] {
+@NAMES            _ => {}
+        }
+    }
+    out
+}
 @SIMS
 impl world.PluginServices for Linked {
     fn has_water(s: Linked) -> bool {
+        if s.slots.is_empty() { return false }
 @HAS_WATER        false
     }
 
@@ -225,6 +555,42 @@ impl world.PluginServices for Linked {
             }
         }
         .None
+    }
+
+    fn water_rest_height(s: Linked, x: f32, z: f32) -> Option<f32> {
+        for i in 0u64..s.order.len() {
+            match s.order[i] {
+@SHORE_REST                _ => {}
+            }
+        }
+        .None
+    }
+
+    fn water_bank(s: Linked, x: f32, z: f32) -> f32 {
+        for i in 0u64..s.order.len() {
+            match s.order[i] {
+@SHORE_BANK                _ => {}
+            }
+        }
+        1000.0f32
+    }
+
+    fn water_sand_fraction(s: Linked, x: f32, z: f32, height: f32, noise: f32) -> f32 {
+        for i in 0u64..s.order.len() {
+            match s.order[i] {
+@SHORE_SAND                _ => {}
+            }
+        }
+        0.0f32
+    }
+
+    fn water_records(s: Linked) -> Vec<u8> {
+        for i in 0u64..s.order.len() {
+            match s.order[i] {
+@RECORDS                _ => {}
+            }
+        }
+        Vec.new<u8>()
     }
 
     fn water_decks(s: Linked) -> Vec<str> {
@@ -285,6 +651,15 @@ impl world.PluginServices for Linked {
         .None
     }
 
+    fn current_walk(s: Linked) -> Option<world.WalkView> {
+        for i in 0u64..s.order.len() {
+            match s.order[i] {
+@CURRENT_WALK                _ => {}
+            }
+        }
+        .None
+    }
+
     fn walkable(s: Linked, point: pe_math.Vec3) -> Option<bool> {
         for i in 0u64..s.order.len() {
             match s.order[i] {
@@ -329,12 +704,16 @@ impl world.PluginServices for Linked {
         false
     }
 
-    fn has_profile(s: Linked, profile: str) -> bool { s.walk.has_profile(profile) }
+    fn has_profile(s: Linked, profile: str) -> bool {
+        if !s.slots.is_empty() {
+@PROFILES        }
+        s.walk.has_profile(profile)
+    }
 
     fn travel(
         s: Linked, mut walkers: world.Walkers, physics: world.Physics, tick: u32, goals: [world.WalkGoal],
     ) -> Vec<Option<[f32; 3]>> {
-        s.walk.travel(mut walkers, physics, tick, goals)
+        s.walk.travel_with(mut walkers, physics, tick, goals, s)
     }
 }
 
@@ -342,6 +721,18 @@ impl world.PluginServices for Linked {
 impl pe_plugin.WaterField for Linked {
     fn sample(s: Linked, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
         world.PluginServices.water(s, point, seconds)
+    }
+
+    fn rest_height(s: Linked, x: f32, z: f32) -> Option<f32> {
+        world.PluginServices.water_rest_height(s, x, z)
+    }
+
+    fn bank(s: Linked, x: f32, z: f32) -> f32 {
+        world.PluginServices.water_bank(s, x, z)
+    }
+
+    fn sand_fraction(s: Linked, x: f32, z: f32, height: f32, noise: f32) -> f32 {
+        world.PluginServices.water_sand_fraction(s, x, z, height, noise)
     }
 
     fn decks(s: Linked) -> Vec<str> { world.PluginServices.water_decks(s) }
@@ -375,6 +766,7 @@ impl world.PluginSet for Linked {
         let roll = world.PluginRoll.new()
 @ENTER        let s = Linked.new()
         s.order = roll.order(project, mut issues)
+        if !s.order.is_empty() { s.slots.push(LinkedStates { active:true@NOTHING }) }
         for i in 0u64..s.order.len() {
             match s.order[i] {
 @START                _ => {}
@@ -383,14 +775,53 @@ impl world.PluginSet for Linked {
         if issues.is_empty() { .Ok(move s) } else { .Err(move issues) }
     }
 
-    fn duplicate(s: Linked) -> Linked { Linked { order: s.order.clone(), walk: world.WalkGround.none()@COPIES } }
+    fn duplicate(s: Linked) -> Linked {
+        let out = Linked.new()
+        out.order = s.order.clone()
+        if !s.slots.is_empty() { out.slots.push(LinkedStates { active:true@COPIES }) }
+        out
+    }
 
-    fn copy_without_tables(s: Linked) -> Linked { Linked { order: s.order.clone(), walk: world.WalkGround.none()@LIGHT_COPIES } }
+    fn copy_for_checkpoint(s: Linked) -> Linked {
+        let kept = world.PluginSet.copy_without_tables(s)
+@CHECKPOINT        move kept
+    }
+
+    fn copy_without_tables(s: Linked) -> Linked {
+        let out = Linked.new()
+        out.order = s.order.clone()
+        if !s.slots.is_empty() { out.slots.push(LinkedStates { active:true@LIGHT_COPIES }) }
+        out
+    }
+
+    fn shift_frame(mut s: Linked, delta: [f32; 3]) -> Result<(),str> {
+        for i in 0u64..s.order.len() {
+            match s.order[i] {
+@SHIFT                _ => {}
+            }
+        }
+        .Ok(())
+    }
 
     fn move_tables(mut s: Linked, mut from: Linked) {
+        if s.slots.is_empty() || from.slots.is_empty() { return }
 @TABLES    }
 
+@ROUTE    fn surface_records(s: Linked) -> Vec<u8> { world.PluginServices.water_records(s) }
+    fn surface_at(s: Linked, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        world.PluginServices.water(s, point, seconds)
+    }
+
     fn has_own_water(s: Linked) -> bool { world.PluginServices.has_water(s) }
+
+    fn walk_level(s: Linked, project: world.Project, terrain: world.Terrain, water_y: f32, physics: world.Physics) -> Result<world.WalkGround, str> {
+        world.WalkGround.of_level(project, terrain, water_y, physics, s)
+    }
+
+    fn follow_navigation(mut s: Linked, at: world.PluginTick, mut a: world.Arcade) -> Result<(), str> {
+        if a.needs_walk_tiles() { s.walk.prepare_stream(a)? }
+        a.follow_on(s.walk, at, s)
+    }
 
     fn swap_walk(mut s: Linked, mut walk: world.WalkGround) { std.mem.swap(mut s.walk, mut walk) }
 
@@ -432,6 +863,7 @@ impl world.PluginSet for Linked {
 
     fn states(s: Linked) -> pe_plugin.PluginStateStore {
         let out = pe_plugin.PluginStateStore.new()
+        if s.slots.is_empty() { return out }
 @STATES        out
     }
 
@@ -439,6 +871,7 @@ impl world.PluginSet for Linked {
         s: Linked, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
         physics: world.Physics, poses: world.Poses,
     ) -> Result<str, str> {
+        if s.slots.is_empty() { return .Err("inactive plugin ${id}") }
 @ASK        .Err("inactive plugin ${id}")
     }
 
@@ -446,6 +879,7 @@ impl world.PluginSet for Linked {
         s: Linked, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
         physics: world.Physics, poses: world.Poses,
     ) -> Result<world.PluginRows, str> {
+        if s.slots.is_empty() { return .Err("inactive plugin ${id}") }
 @ROWS        .Err("inactive plugin ${id}")
     }
 
@@ -453,6 +887,7 @@ impl world.PluginSet for Linked {
         mut s: Linked, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
         mut physics: world.Physics, mut poses: world.Poses,
     ) -> Result<str, str> {
+        if s.slots.is_empty() { return .Err("inactive plugin ${id}") }
 @TELL        .Err("inactive plugin ${id}")
     }
 }

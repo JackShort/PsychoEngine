@@ -1,0 +1,300 @@
+/// Two levels of bounds keep the camera cost proportional to the geometry
+/// along the shot. Placements share a local-space triangle tree. The global
+/// tree remains in the opening frame when streamed worlds rebase.
+namespace pe_render
+
+@derive(Copy)
+struct ArmBounds {
+    center: pe_math.Vec3
+    half: pe_math.Vec3
+}
+
+fn ArmBounds.between(lo: pe_math.Vec3, hi: pe_math.Vec3) -> ArmBounds {
+    ArmBounds { center: lo.add(hi).scale(0.5f32), half: hi.sub(lo).scale(0.5f32) }
+}
+
+fn ArmBounds.placed(b: ArmBounds, transform: pe_math.Mat4) -> ArmBounds {
+    let x = transform.x_axis.truncate().abs().scale(b.half.x)
+    let y = transform.y_axis.truncate().abs().scale(b.half.y)
+    let z = transform.z_axis.truncate().abs().scale(b.half.z)
+    ArmBounds { center: transform.transform_point3(b.center), half: x.add(y).add(z) }
+}
+
+fn ArmBounds.entry(b: ArmBounds, ray: ArmRay) -> Option<f32> {
+    let origin = b.center.sub(ray.target).to_array()
+    let half = b.half.add(pe_math.Vec3.splat(ray.arm.radius + 0.004f32)).to_array()
+    let axis = ray.axis.to_array()
+    let lo = 0.0f32
+    let hi = ray.length
+    for i in 0u64..3u64 {
+        if std.f32.abs(axis[i]) < 1e-12f32 {
+            if std.f32.abs(origin[i]) > half[i] { return .None }
+        } else {
+            let a = (origin[i] - half[i]) / axis[i]
+            let d = (origin[i] + half[i]) / axis[i]
+            lo = pe_math.f32_max(lo, pe_math.f32_min(a, d))
+            hi = pe_math.f32_min(hi, pe_math.f32_max(a, d))
+            if lo > hi { return .None }
+        }
+    }
+    .Some(lo)
+}
+
+@derive(Copy)
+struct ArmNode {
+    bounds: ArmBounds
+    first: u64
+    count: u64
+}
+
+struct ArmTree {
+    nodes: Vec<ArmNode> = []
+    order: Vec<u64> = []
+}
+
+fn ArmTree.build(items: [ArmBounds], leaf: u64) -> ArmTree {
+    let tree = ArmTree { order: [i for i in 0u64..items.len()] }
+    if !items.is_empty() { tree.branch(items, leaf, 0u64, items.len()) }
+    move tree
+}
+
+fn ArmTree.branch(mut tree: ArmTree, items: [ArmBounds], leaf: u64, start: u64, end: u64) {
+    let first = items[tree.order[start]]
+    let lo = first.center.sub(first.half)
+    let hi = first.center.add(first.half)
+    let left = first.center
+    let right = first.center
+    for i in start + 1u64..end {
+        let b = items[tree.order[i]]
+        lo = lo.min(b.center.sub(b.half))
+        hi = hi.max(b.center.add(b.half))
+        left = left.min(b.center)
+        right = right.max(b.center)
+    }
+    let node = tree.nodes.len()
+    tree.nodes.push(ArmNode { bounds: ArmBounds.between(lo, hi), first: start, count: end - start })
+    if end - start <= leaf { return }
+    let span = right.sub(left)
+    let axis = if span.x >= span.y && span.x >= span.z { 0u64 } else if span.y >= span.z { 1u64 } else { 2u64 }
+    let mid = start + (end - start) / 2u64
+    if span.to_array()[axis] > 1e-6f32 {
+        // Select a median in place. Partition equal centres together so a
+        // pile of identical faces completes in a single pass.
+        let low = start
+        let high = end
+        while high - low > 1u64 {
+            let pivot = items[tree.order[low + (high - low) / 2u64]].center.to_array()[axis]
+            let lower = low
+            let upper = high
+            let i = low
+            while i < upper {
+                let here = items[tree.order[i]].center.to_array()[axis]
+                if here < pivot {
+                    tree.order.swap(i, lower)
+                    lower += 1u64
+                    i += 1u64
+                } else if here > pivot {
+                    upper -= 1u64
+                    tree.order.swap(i, upper)
+                } else { i += 1u64 }
+            }
+            if mid < lower { high = lower }
+            else if mid >= upper { low = upper }
+            else { break }
+        }
+    }
+    tree.branch(items, leaf, start, mid)
+    tree.nodes[node].count = 0u64
+    tree.nodes[node].first = tree.nodes.len()
+    tree.branch(items, leaf, mid, end)
+}
+
+struct ArmMesh {
+    faces: Vec<[pe_math.Vec3; 3]>
+    tree: ArmTree
+}
+
+struct ArmPlacement {
+    id: str
+    transform: pe_math.Mat4
+    mesh: u64
+    bounds: ArmBounds
+    source: str
+}
+
+pub struct ArmIndex {
+    meshes: Vec<ArmMesh> = []
+    instances: Vec<ArmPlacement> = []
+    tree: ArmTree
+    faces: u64 = 0u64
+    skipped_dynamic: u64 = 0u64
+    skipped_scatter: u64 = 0u64
+}
+
+pub fn ArmIndex.empty() -> ArmIndex { ArmIndex { tree: ArmTree {} } }
+
+fn ArmIndex.store(mut index: ArmIndex, move faces: Vec<[pe_math.Vec3; 3]>) -> Result<u64, str> {
+    if faces.is_empty() { return .Err("empty camera mesh") }
+    let bounds = Vec.with_capacity<ArmBounds>(faces.len())
+    for tri in faces {
+        let lo = tri[0u64].min(tri[1u64]).min(tri[2u64])
+        let hi = tri[0u64].max(tri[1u64]).max(tri[2u64])
+        bounds.push(ArmBounds.between(lo, hi))
+    }
+    let handle = index.meshes.len()
+    index.faces += faces.len()
+    index.meshes.push(ArmMesh { faces: move faces, tree: ArmTree.build(bounds, 16u64) })
+    .Ok(handle)
+}
+
+fn ArmIndex.place(mut index: ArmIndex, id: str, transform: pe_math.Mat4, mesh: u64, source: str) -> Result<(), str> {
+    let bounds = index.meshes[mesh].tree.nodes[0u64].bounds.placed(transform)
+    if !bounds.center.is_finite() || !bounds.half.is_finite() { return .Err("invalid camera mesh transform") }
+    index.instances.push(ArmPlacement { id: id.clone(), transform, mesh, bounds, source: source.clone() })
+    .Ok(())
+}
+
+fn ArmIndex.finish(mut index: ArmIndex) {
+    let bounds = [item.bounds for item in index.instances]
+    index.tree = ArmTree.build(bounds, 4u64)
+}
+
+@derive(Copy)
+pub struct ArmCoverage {
+    pub instances: u64
+    pub stored_faces: u64
+    pub skipped_dynamic: u64
+    pub skipped_scatter: u64
+    pub blocks: u64 = 0u64
+    pub tested_faces: u64 = 0u64
+    pub bounds_fallback: bool = false
+}
+
+fn ArmCoverage.write(g: ArmCoverage, mut out: world.JsonBuf) {
+    out.push_raw("{\"instances\":")
+    out.push_u64(g.instances)
+    out.push_raw(",\"storedFaces\":")
+    out.push_u64(g.stored_faces)
+    out.push_raw(",\"skippedDynamic\":")
+    out.push_u64(g.skipped_dynamic)
+    out.push_raw(",\"skippedScatter\":")
+    out.push_u64(g.skipped_scatter)
+    out.push_raw(",\"blocks\":")
+    out.push_u64(g.blocks)
+    out.push_raw(",\"testedFaces\":")
+    out.push_u64(g.tested_faces)
+    out.push_raw(",\"boundsFallback\":")
+    out.push_bool(g.bounds_fallback)
+    out.push_byte(125u8)
+}
+
+@derive(Copy)
+struct ArmStack {
+    count: u64 = 0u64
+    nodes: [u64; 64] = [0u64; 64]
+    distances: [f32; 64] = [0.0f32; 64]
+}
+
+fn ArmStack.push(mut stack: ArmStack, node: u64, distance: f32) {
+    if stack.count < 64u64 {
+        stack.nodes[stack.count] = node
+        stack.distances[stack.count] = distance
+        stack.count += 1u64
+    }
+}
+
+fn ArmStack.leaf(mut stack: ArmStack, tree: ArmTree, placement: Option<pe_math.Mat4>, ray: ArmRay, nearest: f32) -> Option<(ArmNode, f32)> {
+    while stack.count > 0u64 {
+        stack.count -= 1u64
+        let entry = stack.distances[stack.count]
+        if entry >= nearest { continue }
+        let node_id = stack.nodes[stack.count]
+        let node = tree.nodes[node_id]
+        if node.count > 0u64 { return .Some((node, entry)) }
+        let left = node_id + 1u64
+        let right = node.first
+        let l = tree.nodes[left].bounds
+        let r = tree.nodes[right].bounds
+        if placement is .Some(m) { l = l.placed(m); r = r.placed(m) }
+        let a = l.entry(ray) ?? nearest
+        let b = r.entry(ray) ?? nearest
+        if a <= b {
+            if b < nearest { stack.push(right, b) }
+            if a < nearest { stack.push(left, a) }
+        } else {
+            if a < nearest { stack.push(left, a) }
+            if b < nearest { stack.push(right, b) }
+        }
+    }
+    .None
+}
+
+priv fn nearest_hit(hit: Option<ArmHit>) -> f32 {
+    match hit { .Some(h) => h.distance, .None => 1e30f32 }
+}
+
+priv fn arm_hit(mut hit: Option<ArmHit>, distance: f32, entity: str, source: str) {
+    if distance < nearest_hit(hit) {
+        hit = .Some(ArmHit { entity: entity.clone(), source: source.clone(), distance })
+    }
+}
+
+fn ArmIndex.trace(index: ArmIndex, request: ArmRay, shift: pe_math.Vec3, mut hit: Option<ArmHit>, forecast: bool) -> ArmCoverage {
+    let blocks = if forecast { 1024u64 } else { 4096u64 }
+    let tests = if forecast { 384u64 } else { 8192u64 }
+    let ray = request
+    ray.eye = ray.eye.sub(shift)
+    ray.target = ray.target.sub(shift)
+    let out = ArmCoverage {
+        instances: index.instances.len(), stored_faces: index.faces
+        skipped_dynamic: index.skipped_dynamic, skipped_scatter: index.skipped_scatter
+    }
+    if index.tree.nodes.is_empty() { return out }
+    let .Some(entry) = index.tree.nodes[0u64].bounds.entry(ray) else { return out }
+    let ignored = ray.arm.ignore()
+    let stack = ArmStack {}
+    stack.push(0u64, entry)
+    loop {
+        let .Some((node, _)) = stack.leaf(index.tree, .None, ray, nearest_hit(hit)) else { break }
+        for i in node.first..node.first + node.count {
+            let item: view ArmPlacement = index.instances[index.tree.order[i]]
+            if ignored is .Some(id) && id == item.id { continue }
+            let .Some(start) = item.bounds.entry(ray) else { continue }
+            if start >= nearest_hit(hit) { continue }
+            if out.blocks >= blocks {
+                arm_hit(mut hit, start, item.id, "instanceBounds")
+                out.bounds_fallback = true
+                continue
+            }
+            let mesh: view ArmMesh = index.meshes[item.mesh]
+            let inside = ArmStack {}
+            inside.push(0u64, start)
+            loop {
+                let .Some((leaf, distance)) = inside.leaf(mesh.tree, .Some(item.transform), ray, nearest_hit(hit)) else { break }
+                let exhausted = out.blocks >= blocks
+                if !exhausted { out.blocks += 1u64 }
+                if exhausted || out.tested_faces + leaf.count > tests {
+                    let minimum = distance
+                    for j in 0u64..inside.count { minimum = pe_math.f32_min(minimum, inside.distances[j]) }
+                    arm_hit(mut hit, minimum, item.id, "blockBounds")
+                    out.bounds_fallback = true
+                    break
+                }
+                out.tested_faces += leaf.count
+                for j in leaf.first..leaf.first + leaf.count {
+                    let tri = mesh.faces[mesh.tree.order[j]]
+                    let points = [
+                        item.transform.transform_point3(tri[0u64]).as_dvec3()
+                        item.transform.transform_point3(tri[1u64]).as_dvec3()
+                        item.transform.transform_point3(tri[2u64]).as_dvec3()
+                    ]
+                    let sweep = art.sweep_triangle(points, ray.target.as_dvec3(), ray.eye.as_dvec3(), ray.arm.radius.to_f64())
+                    if sweep.contact <= 1.0 {
+                        arm_hit(mut hit, sweep.contact.to_f32() * ray.length, item.id, item.source)
+                    }
+                }
+            }
+        }
+    }
+    out
+}

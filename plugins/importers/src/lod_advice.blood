@@ -1,0 +1,328 @@
+/// Measured, opt-in conventional LOD planning. An advisory request only
+/// returns a replayable allocation. Adoption repeats the same measurements
+/// against the original detail stream and verifies the proposed digest.
+namespace pe_importers
+
+const LOD_MAX_BYTES: u64 = 1_073_741_824u64
+
+struct LodLimits {
+    bytes: u64
+    stretch: f64
+    silhouette: f64
+    continuity: f64
+    depth: f64
+}
+
+struct LodRequest {
+    triangles: u64
+    threshold: u64
+    bytes: u64
+    limits: Option<LodLimits> = .None
+    targets: Vec<u64>
+    expected: Option<str> = .None
+}
+
+priv fn lod_fields(value: std.json.Value, names: [str]) fails { pe_plugin.PluginError } {
+    let .Object { keys, .. } = value else {
+        fail pe_plugin.refused("invalid_request", "invalid rigid LOD settings, expected an object", "{}")
+    }
+    for i in 0u64..keys.len() {
+        let known = false
+        for key in names { if keys[i] == key { known = true; break } }
+        if !known {
+            let name = keys[i]
+            fail pe_plugin.refused("invalid_request", "invalid rigid LOD settings, unknown field ${name}", "{}")
+        }
+    }
+}
+
+priv fn lod_limit(v: std.json.Value, key: str, optional: bool, fraction: bool) -> f64 fails { pe_plugin.PluginError } {
+    let value = input_field(v, key)
+    if optional && value.is_null() { return -1.0f64 }
+    if value.as_f64() is .Some(f) && f >= 0.0f64 && (!fraction || f <= 1.0f64) && f.is_finite() { return f }
+    fail pe_plugin.refused("invalid_request", "quality fractions must be 0..1 and maximum depth RMS must be nonnegative (${key})", "{}")
+}
+
+priv fn lod_stream_limit(v: std.json.Value) -> u64 fails { pe_plugin.PluginError } {
+    let limit = input_field(v, "maxStreamBytes").as_u64() ?? 0u64
+    if limit == 0u64 || limit > LOD_MAX_BYTES {
+        fail pe_plugin.refused("invalid_request", "maxStreamBytes must be 1..1073741824", "{}")
+    }
+    limit
+}
+
+priv fn read_lod(
+    settings: std.json.Value, dry: bool, source: str, pin: str, fallback: u64,
+) -> LodRequest fails { pe_plugin.PluginError } {
+    lod_fields(settings, ["coarseTriangles", "threshold", "lodAdvice", "coarseAllocation"])?
+    let triangles = input_field(settings, "coarseTriangles").as_u64() ?? 0u64
+    let t = input_field(settings, "threshold")
+    let threshold = if t.is_null() { fallback } else { t.as_u64() ?? 0u64 }
+    if triangles == 0u64 || triangles > 100_000_000u64 || threshold == 0u64 || threshold > 1_048_576u64 {
+        fail pe_plugin.refused("invalid_request", "invalid coarseTriangles or threshold", "{}")
+    }
+    let advice = input_field(settings, "lodAdvice")
+    let plan = input_field(settings, "coarseAllocation")
+    if advice.is_null() == plan.is_null() {
+        fail pe_plugin.refused("invalid_request", "supply exactly one of lodAdvice or coarseAllocation", "{}")
+    }
+    if !advice.is_null() {
+        lod_fields(advice, ["maxStreamBytes", "maxAddedStretch", "maxSilhouetteError", "minMaterialContinuity", "maxDepthRmsMetres"])?
+        if !dry { fail pe_plugin.refused("invalid_request", "lodAdvice requires dryRun:true. Review the result and adopt its settings separately", "{}") }
+        let bytes = lod_stream_limit(advice)?
+        let limits = LodLimits {
+            bytes
+            stretch: lod_limit(advice, "maxAddedStretch", false, true)?
+            silhouette: lod_limit(advice, "maxSilhouetteError", false, true)?
+            continuity: lod_limit(advice, "minMaterialContinuity", true, true)?
+            depth: lod_limit(advice, "maxDepthRmsMetres", true, false)?
+        }
+        return LodRequest { triangles, threshold, bytes, limits: .Some(limits), targets: [] }
+    }
+    lod_fields(plan, ["sourceDigest", "sourceRecord", "maxStreamBytes", "targets", "expectedDigest"])?
+    if mo_json_str(plan, "sourceDigest", "") != source {
+        fail pe_plugin.refused("invalid_request", "stale coarseAllocation sourceDigest", "{}")
+    }
+    if mo_json_opt_str(plan, "sourceRecord")? is .Some(record) && record != pin {
+        fail pe_plugin.refused("invalid_request", "stale coarseAllocation sourceRecord or grants", "{}")
+    }
+    let targets = Vec.new<u64>()
+    if plan.get_view("targets") is .Some(.List { items }) && items.len() <= 1_048_576u64 {
+        for i in 0u64..items.len() {
+            let n = items[i].as_u64() ?? 0u64
+            if n == 0u64 || n > 100_000_000u64 { targets.clear(); break }
+            targets.push(n)
+        }
+    }
+    if targets.len() == 0u64 || lod_sum(targets.view_of()) > triangles {
+        fail pe_plugin.refused("invalid_request", "invalid coarseAllocation targets or sum exceeds coarseTriangles", "{}")
+    }
+    LodRequest { triangles, threshold, bytes: lod_stream_limit(plan)?, targets, expected: mo_json_opt_str(plan, "expectedDigest")? }
+}
+
+priv fn lod_violations(limits: LodLimits, row: std.json.Value, cap: u64) -> Vec<std.json.Value> {
+    let issues = Vec.new<std.json.Value>()
+    if mo_json_u64(row, "triangles", 0u64) > cap { issues.push(j_str("coarseTriangles")) }
+    if mo_json_u64(row, "streamBytes", 0u64) > limits.bytes { issues.push(j_str("maxStreamBytes")) }
+    if (input_field(row, "addedStretch").as_f64() ?? 2.0f64) > limits.stretch { issues.push(j_str("maxAddedStretch")) }
+    let bind = input_field(row, "bind")
+    if !mo_json_bool(bind, "available", false) || mo_json_u64(bind, "matchedPixels", 0u64) == 0u64 {
+        issues.push(j_str("noMeasuredCoverage"))
+    } else {
+        if (input_field(bind, "silhouetteError").as_f64() ?? 2.0f64) > limits.silhouette { issues.push(j_str("maxSilhouetteError")) }
+        if limits.continuity >= 0.0f64 && (input_field(bind, "materialContinuity").as_f64() ?? -1.0f64) < limits.continuity {
+            issues.push(j_str("minMaterialContinuity"))
+        }
+        if limits.depth >= 0.0f64 {
+            let valid = match input_field(bind, "depthRmsMetres").as_f64() { .Some(d) => d <= limits.depth, .None => false }
+            if !valid { issues.push(j_str("maxDepthRmsMetres")) }
+        }
+    }
+    move issues
+}
+
+priv fn lod_targets(targets: [u64]) -> std.json.Value {
+    let values: Vec<std.json.Value> = []
+    for n in targets { values.push(j_u64(n)) }
+    j_list(move values)
+}
+
+priv fn lod_allocation(source: str, targets: [u64]) -> std.json.Value {
+    let value = std.json.object()
+    value.push("sourceDigest", j_str(source))
+    value.push("targets", lod_targets(targets))
+    value.finish()
+}
+
+struct LodWinner {
+    recipe: std.json.Value
+    metrics: std.json.Value
+    digest: str
+    targets: Vec<u64>
+    index: u64
+}
+
+priv fn lod_winner(
+    source: str, pin: str, threshold: u64, targets: [u64], measured: std.json.Value, digest: str, index: u64,
+) -> LodWinner {
+    let triangles = mo_json_u64(measured, "triangles", 0u64)
+    let requested = lod_sum(targets)
+    let allocation = lod_allocation(source, targets)
+    allocation = imp_json_obj_set(allocation, "sourceRecord", j_str(pin))
+    allocation = imp_json_obj_set(allocation, "maxStreamBytes", input_field(measured, "streamBytes"))
+    allocation = imp_json_obj_set(allocation, "expectedDigest", j_str(digest))
+    let settings = std.json.object()
+    settings.push("coarseTriangles", j_u64(if requested > triangles { requested } else { triangles }))
+    settings.push("threshold", j_u64(threshold))
+    settings.push("coarseAllocation", allocation)
+    let kept = Vec.with_capacity<u64>(targets.len())
+    for n in targets { kept.push(n) }
+    LodWinner { recipe: settings.finish(), metrics: measured.clone(), digest: digest.clone(), targets: kept, index }
+}
+
+priv fn lod_recommend(
+    g: RigidModel, mut mf: art.ModelFile, req: LodRequest, source: str, pin: str,
+    limits: LodLimits, mut report: std.json.Value,
+) -> Option<LodWinner> fails { pe_plugin.PluginError } {
+    let fine = lod_sum(g.limits.view_of())
+    let budget = lod_cap(req.triangles, fine - 1u64)
+    if budget < g.primitives.len() {
+        report = imp_json_obj_set(report, "reason", j_str("A split needs at least one face per material and fewer faces than detail."))
+        return .None
+    }
+    let probes = Vec.with_capacity<u64>(g.primitives.len())
+    for i in 0u64..g.primitives.len() {
+        let mesh = rigid_reduce(g.primitives[i], mf.model.pieces[i].material, 1u64) catch {
+            e => fail pe_plugin.refused("invalid_request", e.message(), "{}")
+        }
+        probes.push(mesh.indices.len() / 3u64)
+    }
+    let proposals = lod_proposals(g.limits.view_of(), g.current.view_of(), probes.view_of(), g.reference.surface.view_of(), budget)
+    let winner: Option<LodWinner> = .None
+    let best_bytes = LOD_MAX_BYTES + 1u64
+    let best_count = fine
+    let rows: Vec<std.json.Value> = []
+    for plan in proposals {
+        let targets = plan.targets.view_of()
+        rigid_build(g, mut mf, targets)?
+        let measured = rigid_metrics(g, mf, false)?
+        let issues = lod_violations(limits, measured, req.triangles)
+        let triangles = mo_json_u64(measured, "triangles", 0u64)
+        let bytes = mo_json_u64(measured, "streamBytes", 0u64)
+        if triangles >= fine { issues.push(j_str("streamingSplit")) }
+        if issues.len() == 0u64 {
+            let encoded = mf.write()
+            if encoded.len() > LOD_MAX_BYTES { issues.push(j_str("assetBytes")) }
+            else if bytes < best_bytes || (bytes == best_bytes && triangles < best_count) {
+                let digest = pe_codec.digest(encoded.view_of())
+                winner = .Some(lod_winner(source, pin, req.threshold, targets, measured, digest, rows.len()))
+                best_bytes = bytes
+                best_count = triangles
+            }
+        }
+        let row = std.json.object()
+        row.push("allocation", j_str(plan.name))
+        row.push("requestedTriangles", j_u64(lod_sum(targets)))
+        row.push("metrics", measured)
+        row.push("violations", j_list(move issues))
+        rows.push(row.finish())
+    }
+    report = imp_json_obj_set(report, "candidates", j_list(move rows))
+    move winner
+}
+
+priv fn lod_advice_result(id: str, advice: std.json.Value) -> std.json.Value {
+    let value = std.json.object()
+    value.push("id", j_str(id))
+    value.push("lodAdvice", advice)
+    value.finish()
+}
+
+/// Serialize the Asset with its schema field order. Include grants and
+/// settings in addition to the payload so a stale approval cannot be reused.
+fn model_record_pin(record: std.json.Value) -> str {
+    let asset = std.json.object()
+    for key in ["digest", "format", "source", "license", "author", "distribute", "bytes", "settings"] {
+        asset.push(key, input_field(record, key))
+    }
+    pe_codec.digest_str(std.json.encode<std.json.Value>(asset.finish()))
+}
+
+fn prepare_lod(
+    mut ctx: pe_plugin.AuthorCtx, id: str, args: std.json.Value, settings: std.json.Value, mut inputs: ModelInputs,
+) -> std.json.Value fails { pe_plugin.PluginError } {
+    let source = mo_json_str(args, "source", "")
+    if source.is_empty() || args.get_view("geometry") is .Some(_) {
+        fail pe_plugin.refused("invalid_request", "LOD planning requires a cooked model source", "{}")
+    }
+    inputs.include(mut ctx, source)?
+    let .Some(rec) = inputs.records.get_view(source) else {
+        fail pe_plugin.refused("not_found", "unknown asset ${source}", "{}")
+    }
+    if mo_json_str(rec, "format", "") != "model" {
+        fail pe_plugin.refused("invalid_request", "LOD planning requires a cooked model", "{}")
+    }
+    let source_digest = mo_json_str(rec, "digest", "")
+    let pin = model_record_pin(rec)
+    let prior = input_field(rec, "settings")
+    let loaded = load_project_model(mut ctx, source)?
+    let mf = move loaded.model_file
+    let fallback = if mf.model.detail is .Some(d) { d.threshold.to_u64() } else { 112u64 }
+    let request = read_lod(settings, mo_json_bool(args, "dryRun", false), source_digest, pin, fallback)?
+    let geometry = rigid_model(mf)?
+    let current = rigid_metrics(geometry, mf, false)?
+    let fine = rigid_metrics(geometry, mf, true)?
+    let advice = std.json.Value.Null
+    let recipe = settings.clone()
+    let expected = request.expected.clone()
+    let measured: Option<std.json.Value> = .None
+    let targets = request.targets.clone()
+    if request.limits is .Some(limits) {
+        let issues = lod_violations(limits, current, request.triangles)
+        let fits = issues.len() == 0u64
+        let result = std.json.object()
+        result.push("scope", j_str("conventional"))
+        result.push("current", current)
+        result.push("fine", fine)
+        result.push("sourceDigest", j_str(source_digest))
+        result.push("currentViolations", j_list(move issues))
+        result.push("status", j_str("alreadyFits"))
+        result.push("candidates", j_list([]))
+        result.push("recommendation", .Null)
+        advice = result.finish()
+        if fits { return lod_advice_result(id, advice) }
+        rigid_split(mut mf, request.threshold)
+        let .Some(best) = lod_recommend(geometry, mut mf, request, source_digest, pin, limits, mut advice)? else {
+            advice = imp_json_obj_set(advice, "status", j_str("noFit"))
+            return lod_advice_result(id, advice)
+        }
+        let winner = std.json.object()
+        winner.push("index", j_u64(best.index))
+        winner.push("settings", best.recipe)
+        winner.push("digest", j_str(best.digest))
+        advice = imp_json_obj_set(advice, "status", j_str("recommended"))
+        advice = imp_json_obj_set(advice, "recommendation", winner.finish())
+        recipe = move best.recipe
+        expected = .Some(move best.digest)
+        measured = .Some(move best.metrics)
+        targets = move best.targets
+    } else {
+        rigid_split(mut mf, request.threshold)
+    }
+    // Rebuild the winner exactly as adoption will. Seams can prevent
+    // simplification from reaching a target even when the sums fit.
+    rigid_build(geometry, mut mf, targets.view_of())?
+    let coarse = rigid_metrics(geometry, mf, false)?
+    let n = mo_json_u64(coarse, "triangles", 0u64)
+    let size = mo_json_u64(coarse, "streamBytes", 0u64)
+    if size > request.bytes || n > request.triangles || n >= lod_sum(geometry.limits.view_of()) {
+        fail pe_plugin.refused("invalid_request", "measured rigid candidate violates maxStreamBytes, coarseTriangles or streaming split", "{}")
+    }
+    if measured is .Some(m) && encode_json_val(m) != encode_json_val(coarse) {
+        fail pe_plugin.refused("invalid_request", "unstable LOD measurement", "{}")
+    }
+    let bytes = mf.write()
+    if expected is .Some(hash) && pe_codec.digest(bytes.view_of()) != hash {
+        fail pe_plugin.refused("invalid_request", "LOD payload differs from expectedDigest", "{}")
+    }
+    let meta = std.json.object()
+    meta.push("recipe", recipe)
+    meta.push("importer", j_u64(2u64))
+    if prior.get_view("clustered") is .Some(clusters) { meta.push("clustered", clusters.to_owned()) }
+    if prior.get_view("clipPrecision") is .Some(precision) { meta.push("clipPrecision", precision.to_owned()) }
+    else if prior.get_view("recipe") is .Some(old) && old.get_view("clipPrecision") is .Some(precision) {
+        meta.push("clipPrecision", precision.to_owned())
+    }
+    let report = input_field(prior, "report")
+    let vertices = mf.detail.vertices.len()
+    if mf.stream.vertices.len() > vertices { vertices = mf.stream.vertices.len() }
+    let preparation = std.json.object()
+    preparation.push("variants", level_variants(move fine, move coarse))
+    preparation.push("coarseAllocation", lod_allocation(source_digest, targets.view_of()))
+    report = imp_json_obj_set(report, "coarseTriangles", j_u64(n))
+    report = imp_json_obj_set(report, "vertices", j_u64(vertices))
+    report = imp_json_obj_set(report, "preparation", preparation.finish())
+    let result = inputs.publish(mut ctx, id, meta.finish(), report, move bytes)?
+    if !advice.is_null() { result = imp_json_obj_set(result, "lodAdvice", advice) }
+    move result
+}

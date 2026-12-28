@@ -1,0 +1,229 @@
+namespace engine
+
+/// Durable runs store the exact edit stamps and immutable revision IDs.
+fn push_program_edits(mut jb: JsonOut, run: world.Run<world.StillModule, world.NoPlugins>) {
+    if !run.interventions.is_empty() {
+        jb.push_raw(",\"edits\":")
+        jb.push_raw(run.intervention_journal())
+    }
+    if run.program_epochs.is_empty() { return }
+    jb.push_raw(",\"epochs\":[")
+    for i in 0u64..run.program_epochs.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw(run.program_epochs[i].stamp.text())
+    }
+    jb.push_byte(93u8)
+}
+
+fn stored_program_edits(v: std.json.Value) -> Result<Vec<world.RecordingEpoch>, EngineFault> {
+    let .Some(text) = j_field_json(v, "epochs") else { return .Ok([]) }
+    match world.read_recording_epochs(text) {
+        .Ok(edits) => {
+            if edits.len() > 4096u64 { return .Err(EngineFault.new("incompatible_recording", "too many program edits")) }
+            for i in 0u64..edits.len() {
+                if edits[i].kind != .Some("program") || edits[i].to.is_empty() || edits[i].from.is_empty()
+                        || (i > 0u64 && (edits[i - 1u64].tick > edits[i].tick || edits[i - 1u64].to != edits[i].from)) {
+                    return .Err(EngineFault.new("incompatible_recording", "invalid program edit sequence"))
+                }
+            }
+            .Ok(move edits)
+        }
+        .Err(why) => .Err(EngineFault.new("incompatible_recording", why))
+    }
+}
+
+priv fn advance_to_edit(
+    mut run: world.Run<world.StillModule, world.NoPlugins>, target: u32,
+    hooks: Option<WorldPluginHooks>, mut handle: u64, mut sessions: Vec<EngineCompiledSession>,
+) -> Result<(), EngineFault> {
+    if target > run.state.limit { return .Err(EngineFault.new("incompatible_recording", "edit is beyond the game limit")) }
+    if target > run.state.tick {
+        let count = target - run.state.tick
+        if step_project_run_n_live(mut run, count, hooks, mut handle, mut sessions) is .Err(why) {
+            return .Err(EngineFault.new("sim_error", why))
+        }
+    } else if target < run.state.tick {
+        if seek_project_run_live(mut run, target, hooks, mut handle, mut sessions) is .Err(why) {
+            return .Err(EngineFault.new("sim_error", why))
+        }
+    }
+    if run.state.tick != target { return .Err(EngineFault.new("incompatible_recording", "program edit tick mismatch")) }
+    .Ok(())
+}
+
+fn EngineService.restore_source_edits(
+    svc: EngineService, mut run: world.Run<world.StillModule, world.NoPlugins>,
+    mut handle: u64, target: u32, edits: [world.RecordingEpoch],
+) -> Result<(), EngineFault> {
+    let sessions: Vec<EngineCompiledSession> = []
+    if run.cross_interventions() is .Err(why) { return .Err(EngineFault.new("incompatible_recording", why)) }
+    for epoch in edits {
+        advance_to_edit(mut run, epoch.tick, svc.plugins.world_hooks, mut handle, mut sessions)?
+        let edit = svc.program_replacement(run, epoch.from, epoch.to)?
+        if edit.before != epoch.before || run.simulation != epoch.source || edit.target != epoch.target {
+            return .Err(EngineFault.new("incompatible_recording", "pre-migration state mismatch"))
+        }
+        edit.source_change(run.simulation)?
+        let applied = apply_program_replacement(mut run, move edit)
+        if !applied.equals(epoch) { return .Err(EngineFault.new("incompatible_recording", "post-migration state mismatch")) }
+    }
+    advance_to_edit(mut run, target, svc.plugins.world_hooks, mut handle, mut sessions)
+}
+
+fn EngineService.restore_compiled_edits(
+    svc: EngineService, mut run: world.Run<world.StillModule, world.NoPlugins>,
+    mut handle: u64, target: u32, edits: [world.RecordingEpoch], mut sessions: Vec<EngineCompiledSession>,
+) -> Result<(), EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    if run.cross_interventions() is .Err(why) { return .Err(EngineFault.new("incompatible_recording", why)) }
+    for epoch in edits {
+        advance_to_edit(mut run, epoch.tick, svc.plugins.world_hooks, mut handle, mut sessions)?
+        let edit = svc.program_replacement(run, epoch.from, epoch.to)?
+        if edit.before != epoch.before || run.simulation != epoch.source || edit.target != epoch.target {
+            return .Err(EngineFault.new("incompatible_recording", "pre-migration state mismatch"))
+        }
+        let candidate = edit.compiled_change(run, svc.plugins.world_hooks, handle)?
+        sessions[0u64].replace_program(move candidate)
+        let applied = apply_program_replacement(mut run, move edit)
+        if !applied.equals(epoch) { return .Err(EngineFault.new("incompatible_recording", "post-migration state mismatch")) }
+        if handle != 0u64 && svc.plugins.world_hooks is .Some(provider) {
+            if provider.call_restore_session(handle, run.state.play.external_native_states_json, run.state.play) is .Err(why) {
+                return .Err(EngineFault.new("sim_error", why))
+            }
+        }
+    }
+    advance_to_edit(mut run, target, svc.plugins.world_hooks, mut handle, mut sessions)
+}
+
+
+/// A replay may name earlier immutable revisions, never supply guest bytes.
+/// Parse and check its complete ledger before opening a plugin or executable.
+struct RequestedPlayback {
+    first: str
+    seed: Option<u32>
+    seat: u8
+    recorded: Option<world.SavedRecording>
+}
+
+fn EngineService.requested_playback(svc: EngineService, target: str, args: std.json.Value) -> Result<RequestedPlayback, EngineFault> {
+    if args.get_view("recording") is .Some(value) {
+        if !value.is_object() { return .Err(EngineFault.new("invalid_request", "recording must be an object")) }
+        let raw = std.json.encode<std.json.Value>(value)
+        let recorded = match world.read_recording(raw) {
+            .Ok(rec) => rec.as_written()
+            .Err(why) => return .Err(EngineFault.new("incompatible_recording", why))
+        }
+        if !recorded.is_intact() { return .Err(EngineFault.new("damaged_recording", "recording integrity mismatch")) }
+        if recorded.version != world.ENGINE_API || (recorded.seat != 0u8 && recorded.seat != 255u8) {
+            return .Err(EngineFault.new("incompatible_recording", "recording version or seat is unsupported"))
+        }
+        let first = target.clone()
+        if !recorded.epochs.is_empty() {
+            let edits = stored_program_edits(value)?
+            let last = edits[edits.len() - 1u64]
+            if last.to != target {
+                let installed = svc.start_project(target, .Some(recorded.seed))?
+                if last.target != installed.simulation {
+                    return .Err(EngineFault.new("incompatible_recording", "recording targets a different revision"))
+                }
+            }
+            first = edits[0u64].from.clone()
+        }
+        return .Ok(RequestedPlayback {
+            first: move first, seed: .Some(recorded.seed), seat: recorded.seat, recorded: .Some(move recorded)
+        })
+    }
+    let seed: Option<u32> = .None
+    if args.get_view("seed") is .Some(given) && !(given is .Null) {
+        let n = j_opt_u64(args, "seed", 0u64)?
+        if n > std.u32.MAX.to_u64() { return .Err(EngineFault.new("invalid_request", "seed needs a whole number from 0 to ${std.u32.MAX}")) }
+        seed = .Some(n.to_u32())
+    }
+    let seat = j_opt_u64(args, "seat", 0u64)?
+    if seat != 0u64 && seat != 255u64 { return .Err(EngineFault.new("invalid_request", "seat needs to be 0 or 255")) }
+    .Ok(RequestedPlayback { first: target.clone(), seed, seat: seat.to_u8(), recorded: .None })
+}
+
+fn RequestedPlayback.begin(
+    replay: RequestedPlayback, mut run: world.Run<world.StillModule, world.NoPlugins>,
+) -> Result<(), EngineFault> {
+    run.initial.player = replay.seat
+    run.state.player = replay.seat
+    if replay.recorded is .Some(rec) {
+        if rec.ticks > run.state.limit { return .Err(EngineFault.new("incompatible_recording", "recording is too long")) }
+        for input in rec.inputs {
+            if run.enqueue(input.clone_cmd()) is .Err(why) { return .Err(EngineFault.new("incompatible_recording", why)) }
+        }
+    }
+    .Ok(())
+}
+
+fn RequestedPlayback.verify(
+    replay: RequestedPlayback, run: world.Run<world.StillModule, world.NoPlugins>,
+) -> Result<(), EngineFault> {
+    if replay.recorded is .Some(rec) {
+        if rec.simulation == run.simulation || rec.digest.is_empty() || !rec.epochs.is_empty() {
+            if run.recorded(rec) { return .Ok(()) }
+        } else if run.state.tick == rec.ticks && (run.digest() == rec.digest || (!rec.seen.is_empty() && run.seen() == rec.seen)) {
+            return .Ok(())
+        }
+        return .Err(EngineFault.new("incompatible_recording", "recording does not reproduce the recorded state"))
+    }
+    .Ok(())
+}
+
+fn EngineService.start_playback(
+    svc: EngineService, replay: RequestedPlayback, mut run: world.Run<world.StillModule, world.NoPlugins>, mut handle: u64,
+) -> Result<(), EngineFault> {
+    replay.begin(mut run)?
+    if replay.recorded is .Some(rec) {
+        svc.restore_source_edits(mut run, mut handle, rec.ticks, rec.epochs.view_of())?
+    }
+    replay.verify(run)
+}
+
+fn EngineService.start_compiled_playback(
+    svc: EngineService, replay: RequestedPlayback, mut run: world.Run<world.StillModule, world.NoPlugins>,
+    mut handle: u64, mut sessions: Vec<EngineCompiledSession>,
+) -> Result<(), EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    replay.begin(mut run)?
+    if replay.recorded is .Some(rec) {
+        svc.restore_compiled_edits(mut run, mut handle, rec.ticks, rec.epochs.view_of(), mut sessions)?
+    }
+    replay.verify(run)
+}
+
+/// Forked and restored runs own independent libraries for every retained
+/// edition. Each step restores the selected edition's checkpoint on demand.
+fn compiled_editions(
+    run: world.Run<world.StillModule, world.NoPlugins>, hooks: Option<WorldPluginHooks>,
+) -> Result<Vec<EngineCompiledSession>, EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let .Some(project) = run.template() else { return .Ok([]) }
+    if !project_uses_compiled_pe_frame(project) { return .Ok([]) }
+    let out = Vec.new<EngineCompiledSession>()
+    for i in 0u64..(run.program_epochs.len() + 1u64) {
+        let opened = if i == 0u64 {
+            if run.program_epochs.is_empty() { EngineCompiledSession.open(project, run.state.seed, hooks) }
+            else { EngineCompiledSession.open(run.program_epochs[0u64].previous, run.state.seed, hooks) }
+        } else {
+            EngineCompiledSession.open(run.program_epochs[i - 1u64].next, run.state.seed, hooks)
+        }
+        match move opened {
+            .Ok(next) => {
+                if out.is_empty() { out.push(move next) }
+                else { out[0u64].replace_program(move next) }
+            }
+            .Err(why) => {
+                if !out.is_empty() { out[0u64].close() }
+                return .Err(EngineFault.new("sim_error", "compiled game open failed: ${why}"))
+            }
+        }
+    }
+    if out[0u64].select_program(run.applied_programs) is .Err(why) {
+        out[0u64].close()
+        return .Err(EngineFault.new("sim_error", why))
+    }
+    .Ok(move out)
+}

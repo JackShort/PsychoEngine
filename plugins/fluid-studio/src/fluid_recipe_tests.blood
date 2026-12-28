@@ -1,0 +1,48 @@
+namespace pe_fluid_studio
+
+test "compound declarations stay in their containing block" {
+    let src = r##"const seed = 8, r = random(seed), pick = (a, b) => a + (b - a) * r(), radius = 0.5
+{
+    const radius = 0.25, amount = pick(2, 3)
+    source("small", sphere(radius), { smoke: amount })
+}
+source("big", sphere(radius), { smoke: pick(2, 3) })
+"##
+    let run = run_recipe_source(src, pe_codec.SortedMap.new<std.json.Value>(), RecipeLimits.default())?
+    assert run.doc.sources[0].body.shape == Shape.Sphere { radius: 0.25f32 }
+    assert run.doc.sources[1].body.shape == Shape.Sphere { radius: 0.50f32 }
+    assert run.doc.sources[0].smoke != run.doc.sources[1].smoke
+    let limits = RecipeLimits.default()
+    limits.max_calls = 1u64
+    let .Err(f) = try run_recipe_source(src, pe_codec.SortedMap.new<std.json.Value>(), limits) else { assert false; return }
+    assert f.code == "too_slow"
+    limits.max_calls = 99u64
+    limits.memory_budget = 32u64
+    let .Err(low) = try run_recipe_source(src, pe_codec.SortedMap.new<std.json.Value>(), limits) else { assert false; return }
+    assert low.code == "memory_limit"
+}
+
+test "compiled fluid answers reuse expression checks and line numbers" {
+    let limits = RecipeLimits.default()
+    let given = pe_codec.SortedMap.new<std.json.Value>()
+    let source = r##"{"params":{"size":1},"logs":["wind"],"calls":[{"fn":"source","line":5,"all":{"name":"fire","shape":{"kind":"sphere","radius":0.3},"fuel":1}}]}"##
+    let ok = read_compiled_recipe(source, given, 2.0f32, limits)?
+    assert ok.doc.cell == 0.04f32 && ok.doc.sources[0].heat == 1200.0f32
+    assert ok.logs.len() == 1u64 && ok.logs[0] == "wind"
+    let _ = given.insert("size", .Bool { value: true })
+    let .Err(wrong) = try read_compiled_recipe(source, given, 1.0f32, limits) else { assert false; return }
+    assert wrong.code == "bad_param"
+    let _ = given.remove("size")
+    let _ = given.insert("width", std.json.Value.from_f64(1.0))
+    let .Err(extra) = try read_compiled_recipe(source, given, 1.0f32, limits) else { assert false; return }
+    assert extra.code == "unknown_param"
+    let _ = given.remove("width")
+    let bad = r##"{"params":{},"logs":[],"calls":[{"fn":"source","line":7,"all":{"name":"fire","shape":{"kind":"sphere","radius":0.3},"feul":1}}]}"##
+    let .Err(typo) = try read_compiled_recipe(bad, given, 1.0f32, limits) else { assert false; return }
+    assert typo.code == "unknown_option" && typo.line == .Some(7u32) && typo.fix == "fuel"
+    let unknown = r##"{"params":{},"logs":[],"calls":[{"fn":"lift","line":3,"all":{}}]}"##
+    let .Err(op) = try read_compiled_recipe(unknown, given, 1.0f32, limits) else { assert false; return }
+    assert op.code == "recipe_failed" && op.line == .Some(3u32)
+    let .Err(no_calls) = try read_compiled_recipe("{}", given, 1.0f32, limits) else { assert false; return }
+    assert no_calls.code == "recipe_failed"
+}

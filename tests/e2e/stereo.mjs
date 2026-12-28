@@ -77,8 +77,19 @@ await fixture(async page=>{
   })
   await shot('pair')
   const after=await page.evaluate(async()=>{
+    // The renderer accepts more cameras than a local game has seats.
+    // Exercise both the previous five-eye regression and the current limit.
+    await frame({eye,target,stereo:Array(5).fill(eyes[0])})
+    const repeated=layout().views.length
+    const rects=Array.from({length:16},(_,i)=>[(i%4)/4,Math.floor(i/4)/4,.25,.25])
+    const stereo=rects.map((rect,i)=>({...eyes[i%2],rect}))
+    const views=rects.map(rect=>({eye,target,rect}))
+    await frame({eye,target,stereo})
+    const eyePorts=layout().views.map(v=>v.port)
+    await frame({eye,target,views})
+    const cameraPorts=layout().views.map(v=>v.port)
     const errors=[]
-    for(const bad of [{stereo:eyes,views:[{eye,target}]},{stereo:[{...eyes[0],orientation:[0,0,0,2]}]},{stereo:Array(5).fill(eyes[0])},
+    for(const bad of [{stereo:eyes,views:[{eye,target}]},{stereo:[{...eyes[0],orientation:[0,0,0,2]}]},{stereo:[...stereo,stereo[0]]},{views:[...views,views[0]]},
                       {stereo:[{...eyes[0],tangents:[1,-1,-1,1]}]},{stereo:[{...eyes[0],fov:40}]},
                       {stereo:[{...eyes[0],floorOffset:25}]},{stereo:[{...eyes[0],floorOffset:-25}]}]){
       try{await frame({eye,target,...bad});errors.push(null)}catch(e){errors.push(String(e))}
@@ -106,7 +117,7 @@ await fixture(async page=>{
     let xrBadError=null
     try{g.controls(JSON.stringify({xr:{space:'bogus'}}))}catch(e){xrBadError=String(e)}
     await frame({...effects,eye,target})
-    return {errors,xrTick,xrBadError,after:layout()}
+    return {repeated,eyePorts,cameraPorts,errors,xrTick,xrBadError,after:layout()}
   })
   Object.assign(result,after)
   console.log('stereo',JSON.stringify(result))
@@ -121,6 +132,10 @@ await fixture(async page=>{
     assert(view.resolved.mean<.004&&view.resolved.over<.02,`local-floor eye ${k} must match standing local eye: `+JSON.stringify(view.resolved))
   }
   assert(result.crouchDelta.mean>.001,'local-floor crouch must shift the rendered viewpoint: '+JSON.stringify(result.crouchDelta))
+  assert.equal(result.repeated,5)
+  const grid=Array.from({length:16},(_,i)=>[(i%4)*width/4,Math.floor(i/4)*height/4,width/4,height/4])
+  assert.deepEqual(result.eyePorts,grid)
+  assert.deepEqual(result.cameraPorts,grid)
   assert(result.errors.every(e=>e),'invalid eyes must be rejected: '+JSON.stringify(result.errors))
   assert(Number.isInteger(result.xrTick)&&result.xrTick>=0,'valid XR controls must be accepted')
   assert(result.xrBadError,'invalid XR controls must be rejected')

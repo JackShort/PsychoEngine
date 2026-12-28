@@ -58,10 +58,14 @@ pub struct ModelPages {
     pub elsewhere: Vec<(u32, u32)> = []
     /// Models that came since whoever draws last took this
     pub news: Vec<ModelNews> = []
+    /// Slots whose pooled index offset changed without another page upload.
+    changed_slots: Vec<(u64, ModelPart)> = []
     /// Pages for others: baked light, and scenery of prototypes
     pub others: Vec<art.PageArrival> = []
     /// Why pages did not come. Each is tried once.
     pub notices: Vec<str> = []
+    /// Pages evicted, or refused for lack of room, since the last drain.
+    pub released: Vec<u32> = []
     native: bool
     /// Whether any page comes and goes
     pooled: bool
@@ -264,6 +268,11 @@ pub fn ModelPages.awaited(p: ModelPages, model: art.Model) -> Option<u32> {
     if p.wants.has(page) { .None } else { .Some(page) }
 }
 
+/// Pages evicted, or refused for lack of room, since the last drain.
+pub fn ModelPages.take_released(mut p: ModelPages) -> Vec<u32> {
+    std.mem.take(mut p.released)
+}
+
 /// Adds what the card was sent beside the pictures, for moves of pages. Call it once per frame,
 /// after `stream`, and complete these with the fence of the picture that follows.
 pub fn ModelPages.take_fences(mut p: ModelPages, mut out: Vec<gpu.Fence>) {
@@ -337,6 +346,7 @@ priv fn ModelPages.moved(mut p: ModelPages, mut k: Keeper, mut cuts: Option<Cuts
 priv fn ModelPages.follow(mut p: ModelPages, m: PageMove) {
     let .Some(at) = p.wants.owner(m.page) else { return }
     let first = p.buffers.fixed[1u64].to_u32() + m.index[1u64]
+    p.changed_slots.push(at)
     match at.1 { .Own => p.first[at.0] = .Some(first), .Detail => p.finer[at.0] = .Some(first) }
 }
 
@@ -349,12 +359,14 @@ priv fn ModelPages.let_go(mut p: ModelPages, mut k: Keeper, mut cuts: Option<Cut
         match p.wants.owner(page) {
             .Some(at) => {
                 match at.1 { .Own => p.first[at.0] = .None, .Detail => p.finer[at.0] = .None }
+                p.changed_slots.push(at)
                 p.wants.tell(page, false)
             }
             .None => { p.starts[i] = []; clusters.push(page) }
         }
         p.resident[i] = false
         p.held[i] = false
+        p.released.push(page)
     }
     if std.mem.take(mut cuts) is .Some(own) {
         let c = move own
@@ -367,21 +379,29 @@ priv fn ModelPages.let_go(mut p: ModelPages, mut k: Keeper, mut cuts: Option<Cut
 // Pages that come
 // ---------------------------------------------------------------------------
 
-/// Takes what is known now of what the views need.
-priv fn ModelPages.learn(mut p: ModelPages, cuts: Option<Cuts>) {
+/// Takes what is known now of what the views need from a borrowed cut.
+priv fn ModelPages.learn_cut(mut p: ModelPages, c: Cuts) {
     p.need.needed.clear()
-    p.need.seen = p.wants.clock
-    if cuts is .Some(c) {
-        p.need.seen = c.reading.frame
-        let n = std.num.min(c.reading.needed.len(), c.offsets.len())
-        p.need.needed.append_copy(c.reading.needed)
-        p.need.needed.truncate(n)
-    }
+    p.need.seen = c.reading.frame
+    let n = std.num.min(c.reading.needed.len(), c.offsets.len())
+    p.need.needed.append_copy(c.reading.needed)
+    p.need.needed.truncate(n)
     p.wants.demand(mut p.need)
 }
 
-/// The pages that would only be handy to have. They come while there is free room, after all that
-/// is drawn.
+/// Takes what is known now of what the views need.
+priv fn ModelPages.learn(mut p: ModelPages, cuts: Option<Cuts>) {
+    if cuts is .Some(c) {
+        p.learn_cut(c)
+        return
+    }
+    p.need.needed.clear()
+    p.need.seen = p.wants.clock
+    p.wants.demand(mut p.need)
+}
+
+/// The pages that would be drawn from if visible breakable models broke now. They
+/// may reuse idle pages after all that is drawn already.
 pub fn ModelPages.want_handy(mut p: ModelPages, pages: [u32]) {
     for page in p.ahead { p.is_ahead[page.to_u64()] = false }
     p.ahead.clear()
@@ -392,16 +412,6 @@ pub fn ModelPages.want_handy(mut p: ModelPages, pages: [u32]) {
         p.ahead.push(page)
     }
     p.ahead.sort_unstable_by({ a: u32, b: u32 => a.cmp(b) })
-}
-
-/// `Cuts.demand` without a list of its own.
-priv fn Cuts.demand_into(c: Cuts, mut out: Vec<(u32, u32)>) {
-    for p in c.pages {
-        let at = CUT_FIELDS + p.to_u64()
-        if at >= c.reading.latest.len() { continue }
-        let key = c.reading.latest[at]
-        if key > 0u32 && c.offsets[p.to_u64()][1u64] == 0u32 { out.push((key, p)) }
-    }
 }
 
 /// What a frame does about pages: takes those that were read, puts one in place, and more while
@@ -501,19 +511,30 @@ priv fn ModelPages.install_pooled(mut p: ModelPages, mut k: Keeper, c: art.Catal
     } else if p.starts[i].len() > 0u64 {
         fail PagesRefused { why: "duplicate cluster page" }
     }
-    p.learn(cuts)
     // The clock that `learn` reads, where the page is as good as wanted.
-    let frame = if cuts is .Some(own) { own.frame } else { p.need.seen }
-    let spare = if cuts is .Some(own) { own.handy(page, p.is_ahead[i]) } else { false }
+    let frame = if cuts is .Some(own) { own.frame } else { p.wants.clock }
+    let handy = if cuts is .Some(own) { own.handy(page, p.is_ahead[i]) } else { false }
+    let staging = handy && p.is_ahead[i]
+    let spare = handy && !staging
     let size = card.size()
     let room = p.pool.size()
     if !card.stream.deltas.is_empty() || !card.stream.keys.is_empty() || !card.stream.packed.is_empty() || size[0u64] > room[0u64].to_u64() || size[1u64] > room[1u64].to_u64() {
         fail PagesRefused { why: "invalid cluster page payload or capacity" }
     }
     let (v, w) = (size[0u64].to_u32(), size[1u64].to_u32())
-    let found = if spare { p.pool.admit_spare(page, v, w, frame) } else { p.pool.admit(page, v, w, frame, p.need) }
+    // Avoid rematerializing every page's last-use clock on every upload.
+    // The eviction planner reads demand only if free admission fails (`937884a19`, ER-113).
+    let free = spare || (p.pool.free().holds([v, w]) && p.pool.open([v, w]))
+    let found = if free {
+        p.pool.admit_spare(page, v, w, frame)
+    } else {
+        p.learn(cuts)
+        if staging { p.need.hold(p.ahead.view_of()) }
+        p.pool.admit(page, v, w, frame, p.need)
+    }
     let .Some(place) = found else {
         p.held[i] = false
+        p.released.push(page)
         return
     }
     p.let_go(mut k, mut cuts, place.evicted)?
@@ -574,14 +595,7 @@ priv fn ModelPages.install_for_good(mut p: ModelPages, mut k: Keeper, c: art.Cat
 // Pages to ask for
 // ---------------------------------------------------------------------------
 
-/// The pages that are missing, the most urgent first, as far as there is room for them.
-pub fn ModelPages.wanted(mut p: ModelPages, cuts: Option<Cuts>, mut out: Vec<u32>) {
-    out.clear()
-    p.learn(cuts)
-    let wishes = std.mem.replace(mut p.wishes, PageWishes {})
-    wishes.cuts.clear()
-    wishes.cuts.append_copy(p.elsewhere)
-    if cuts is .Some(c) { c.demand_into(mut wishes.cuts) }
+priv fn ModelPages.sort_wanted(mut p: ModelPages, move wishes: PageWishes, mut out: Vec<u32>) {
     p.wants.missing(mut wishes.models, mut wishes.later)
     wishes.scene.clear()
     for page in p.scene { if !p.has(page) { wishes.scene.push(page) } }
@@ -592,6 +606,29 @@ pub fn ModelPages.wanted(mut p: ModelPages, cuts: Option<Cuts>, mut out: Vec<u32
     for page in order.sort_out(mut wishes, p.pool, p.need, |page: u32| page.to_u64() < resident.len() && resident[page.to_u64()]) { out.push(page) }
     p.order = move order
     p.wishes = move wishes
+}
+
+/// The pages that are missing, the most urgent first, as far as there is room for them.
+pub fn ModelPages.wanted(mut p: ModelPages, cuts: Option<Cuts>, mut out: Vec<u32>) {
+    out.clear()
+    p.learn(cuts)
+    let wishes = std.mem.replace(mut p.wishes, PageWishes {})
+    wishes.cuts.clear()
+    wishes.cuts.append_copy(p.elsewhere)
+    if cuts is .Some(c) { c.append_demand(mut wishes.cuts) }
+    p.sort_wanted(move wishes, mut out)
+}
+
+/// The pages that are missing, the most urgent first, as far as there is room for them,
+/// using a borrowed `Cuts` directly (without moving `Cuts` into `Option<Cuts>`).
+pub fn ModelPages.wanted_with(mut p: ModelPages, cuts: Cuts, mut out: Vec<u32>) {
+    out.clear()
+    p.learn_cut(cuts)
+    let wishes = std.mem.replace(mut p.wishes, PageWishes {})
+    wishes.cuts.clear()
+    wishes.cuts.append_copy(p.elsewhere)
+    cuts.append_demand(mut wishes.cuts)
+    p.sort_wanted(move wishes, mut out)
 }
 
 /// Asks for the pages that are wanted most, up to `PLAY_PAGES` that are read or wait at a time.
@@ -615,9 +652,17 @@ pub fn ModelPages.ask(mut p: ModelPages, mut files: art.PackFiles, c: art.Catalo
 
 /// What the reader of a page has to know.
 pub fn ModelPages.wish(p: ModelPages, c: art.Catalogue, cuts: Option<Cuts>, page: u32) -> art.PageWish {
+    if cuts is .Some(own) { return p.wish_with(c, own, page) }
     if c.light is .Some(l) { if l.page == page { return art.PageWish { kind: .Light, native: p.native } } }
     if page < art.CLUSTER_FIRST_PAGE { return art.PageWish { kind: .Scenery, native: p.native } }
-    if p.wants.owner(page) is .Some(_) || !holds_page(cuts, page) { return art.PageWish { kind: .Model, native: p.native } }
+    art.PageWish { kind: .Model, native: p.native }
+}
+
+/// What the reader of a page has to know, using a borrowed `Cuts` directly.
+pub fn ModelPages.wish_with(p: ModelPages, c: art.Catalogue, cuts: Cuts, page: u32) -> art.PageWish {
+    if c.light is .Some(l) { if l.page == page { return art.PageWish { kind: .Light, native: p.native } } }
+    if page < art.CLUSTER_FIRST_PAGE { return art.PageWish { kind: .Scenery, native: p.native } }
+    if p.wants.owner(page) is .Some(_) || !cuts.has_page(page) { return art.PageWish { kind: .Model, native: p.native } }
     let spans: Vec<art.PageSpan> = []
     p.contents.spans(c.groups, page, mut spans)
     art.PageWish { kind: .Clusters, native: p.native, spans, level: p.contents.holds_level(c.groups, page) }
@@ -644,7 +689,7 @@ pub fn ModelPages.before_cut(mut p: ModelPages, mut k: Keeper, mut cuts: Option<
     if std.mem.take(mut cuts) is .Some(own) {
         let c = move own
         let asked: Vec<(u32, u32)> = []
-        c.demand_into(mut asked)
+        c.append_demand(mut asked)
         let (now, later) = (Vec.new<u32>(), Vec.new<u32>())
         p.wants.missing(mut now, mut later)
         let missing = now.clone()
@@ -666,5 +711,11 @@ pub fn ModelPages.before_cut(mut p: ModelPages, mut k: Keeper, mut cuts: Option<
 /// How the pool stands, for the tools.
 pub fn ModelPages.report(mut p: ModelPages, cuts: Option<Cuts>) -> PageReport {
     p.learn(cuts)
+    p.pool.report(p.need)
+}
+
+/// How the pool stands, for the tools, using a borrowed `Cuts` directly.
+pub fn ModelPages.report_with(mut p: ModelPages, cuts: Cuts) -> PageReport {
+    p.learn_cut(cuts)
     p.pool.report(p.need)
 }

@@ -704,6 +704,50 @@ test "render_plugin_lifecycle_all_10_storm_passes_clouds_dormancy_and_growth" {
 // 11. AuthorPlugin: 12 Commands, 4 `@component` Schemas, Grants & Cooker Workflows
 // ============================================================================
 
+/// Drives the real `pe_plugin.AuthorCtx` `Waiting` -> `take_open` -> `answer` loop
+/// against an in-memory project record map (exact protocol of `packages/engine/src/service.blood`).
+priv fn run_atmo_author_with_records(
+    ap: AtmosphereAuthorPlugin,
+    creg: pe_plugin.CommandRegistry,
+    mut records: pe_codec.SortedMap<str>,
+    grants: pe_plugin.GrantSet,
+    rev: str,
+    cmd: str,
+    args_json: str,
+) -> Result<(str, Vec<pe_plugin.Change>), pe_plugin.PluginError> {
+    let ctx = pe_plugin.AuthorCtx.new(grants, rev)
+    for _step in 0u64..32u64 {
+        let done = try pe_plugin.dispatch_author_command(ap, creg, mut ctx, cmd, args_json)
+        match move done {
+            .Ok(ans) => {
+                for ci in 0u64..ctx.changed.len() {
+                    let ch = ctx.changed[ci]
+                    match ch.text {
+                        .Some(txt) => { let _ = records.insert(ch.path.clone(), txt.clone()) }
+                        .None => { let _ = records.remove(ch.path) }
+                    }
+                }
+                return .Ok((ans.clone(), move ctx.changed))
+            }
+            .Err(.Waiting) => {
+                let .Some(ask) = ctx.take_open() else {
+                    return .Err(pe_plugin.PluginError.ValidationFailed { reason: "waited with no open ask" })
+                }
+                let answer = match ask {
+                    .Record { path } => match records.get_cloned(path) {
+                        .Some(text) => pe_plugin.Answer.Text { text }
+                        .None => pe_plugin.Answer.Nothing
+                    }
+                    _ => pe_plugin.Answer.Nothing
+                }
+                ctx.answer(move ask, move answer)
+            }
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Err(pe_plugin.PluginError.ValidationFailed { reason: "exceeded ask limit" })
+}
+
 test "author_plugin_commands_schemas_grants_and_cooker_workflows" {
     let ap = AtmosphereAuthorPlugin {}
     let creg = pe_plugin.CommandRegistry.new()
@@ -723,21 +767,52 @@ test "author_plugin_commands_schemas_grants_and_cooker_workflows" {
     assert std.Component.component_schema_json<SurfaceReceiverMeta>().contains("SurfaceReceiverMeta")
     assert std.Component.component_schema_json<LightningAnchorMeta>().contains("LightningAnchorMeta")
 
-    // Grant enforcement: Read-only context rejected on atmosphere.configure (Stage) & atmosphere.clear (Stage)
-    let reader = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "rev-0")
-    assert (try pe_plugin.dispatch_author_command(ap, creg, mut reader, "atmosphere.configure", "{\"value\":{\"preset\":\"harbour\"}}")).is_err()
-    assert (try pe_plugin.dispatch_author_command(ap, creg, mut reader, "atmosphere.clear", "{}")).is_err()
+    // Real project records (`game.json` + `scenes/main.scene.json`) with entity components
+    let records = pe_codec.SortedMap.new<str>()
+    let _ = records.insert("game.json", r#"{"schema":1,"id":"harbour_demo","name":"Harbour","scene":"main","seed":73,"environment":{"fog":0.3,"rain":0.2,"wind":1.5,"clouds":0.4},"pluginConfigs":{},"play":{"levels":{"scenes":{"intro":"main"}}}}"#)
+    let _ = records.insert("scenes/main.scene.json", r#"{"schema":1,"scene":"main","entities":[{"id":"ship","name":"Ship","components":{"Transform":{"translation":[0,5,0]},"PluginData":{"atmosphere.WeatherRegion":{"id":20,"radii":[30,20,30],"wind":[14,0,-3],"rain":0.85}}}},{"id":"shed","name":"Shed","components":{"Transform":{"translation":[40,0,0]},"PluginData":{"atmosphere.SurfaceReceiver":{"id":21,"radii":[10,5,10],"shelter":true,"wetness":0.0}}}}]}"#)
 
-    // Read + Stage + Execute context succeeds across configure -> inspect -> sample -> clear
-    let editor = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read).with(.Stage).with(.Execute), "rev-1")
-    let cfg_res = pe_plugin.dispatch_author_command(ap, creg, mut editor, "atmosphere.configure", "{\"value\":{\"preset\":\"harbour\"}}")?
+    // Grant enforcement: Read-only context rejected on atmosphere.configure (Stage) & atmosphere.clear (Stage)
+    let read_only = pe_plugin.GrantSet.empty().with(.Read)
+    assert run_atmo_author_with_records(ap, creg, mut records, read_only, "rev-0", "atmosphere.configure", r#"{"value":{"preset":"harbour"}}"#).is_err()
+    assert run_atmo_author_with_records(ap, creg, mut records, read_only, "rev-0", "atmosphere.clear", "{}").is_err()
+
+    // Read + Stage + Execute context succeeds across configure -> inspect -> sample -> query -> clear
+    let full = pe_plugin.GrantSet.empty().with(.Read).with(.Stage).with(.Execute)
+    let .Ok((cfg_res, cfg_changes)) = run_atmo_author_with_records(ap, creg, mut records, full, "rev-1", "atmosphere.configure", r#"{"level":"intro","value":{"preset":"harbour"}}"#) else { assert false; return }
+    assert cfg_changes.len() == 1u64 && cfg_changes[0u64].path == "game.json"
     assert cfg_res.contains("\"active\":true")
-    let ins_res = pe_plugin.dispatch_author_command(ap, creg, mut editor, "atmosphere.inspect", "{}")?
+    let saved_game = parse_json_str(records.get_cloned("game.json") ?? "")?
+    assert (jget(saved_game, "id") ?? jnull()).as_str() == .Some("harbour_demo")
+    assert jhas(jget(saved_game, "pluginConfigs") ?? jobj_empty(), "atmosphere")
+
+    // Missing attach target in real scene rejected cleanly by configure
+    assert run_atmo_author_with_records(ap, creg, mut records, full, "rev-1", "atmosphere.configure", r#"{"value":{"regions":[{"id":9,"attach":"nonexistent_actor"}]}}"#).is_err()
+    // Unknown level rejected cleanly
+    assert run_atmo_author_with_records(ap, creg, mut records, full, "rev-1", "atmosphere.configure", r#"{"level":"no_such_level","value":{"preset":"harbour"}}"#).is_err()
+
+    // Inspect reads real game.json + scenes/main.scene.json and reports entity components!
+    let .Ok((ins_res, ins_changes)) = run_atmo_author_with_records(ap, creg, mut records, full, "rev-2", "atmosphere.inspect", "{}") else { assert false; return }
+    assert ins_changes.is_empty()
     assert ins_res.contains("\"active\":true") && ins_res.contains("\"configured\":true") && ins_res.contains("\"maxRegions\":1000000")
-    let smp_res = pe_plugin.dispatch_author_command(ap, creg, mut editor, "atmosphere.sample", "{\"points\":[[-240,40,0]],\"tick\":20}")?
-    assert smp_res.contains("\"samples\":[")
-    let clr_res = pe_plugin.dispatch_author_command(ap, creg, mut editor, "atmosphere.clear", "{}")?
+    assert ins_res.contains("\"ship\"") && ins_res.contains("\"shed\"")
+
+    // Sample & query evaluate REAL game.json + scene entities (including ship's WeatherRegion wind=[14,0,-3] & shed's shelter!)
+    let .Ok((smp_res, _)) = run_atmo_author_with_records(ap, creg, mut records, full, "rev-2", "atmosphere.sample", r#"{"points":[[0,5,0],[40,0,0]],"tick":20}"#) else { assert false; return }
+    let smp = parse_json_str(smp_res)?
+    let .Some(.List { items: s_items }) = jget(smp, "samples") else { assert false; return }
+    assert s_items.len() == 2u64
+    assert jget(s_items[1u64], "sheltered") == .Some(jbool(true))
+    let .Ok((qry_res, _)) = run_atmo_author_with_records(ap, creg, mut records, full, "rev-2", "atmosphere.query", r#"{"points":[[0,5,0]],"tick":20}"#) else { assert false; return }
+    assert qry_res.contains("\"status\":") && qry_res.contains("\"budget\":") && qry_res.contains("\"lights\":")
+
+    // Clear removes pluginConfigs.atmosphere from real game.json; second clear fails
+    let .Ok((clr_res, clr_changes)) = run_atmo_author_with_records(ap, creg, mut records, full, "rev-3", "atmosphere.clear", "{}") else { assert false; return }
+    assert clr_changes.len() == 1u64 && clr_changes[0u64].path == "game.json"
     assert clr_res.contains("\"cleared\":true")
+    let after_clear = parse_json_str(records.get_cloned("game.json") ?? "")?
+    assert !jhas(jget(after_clear, "pluginConfigs") ?? jobj_empty(), "atmosphere")
+    assert run_atmo_author_with_records(ap, creg, mut records, full, "rev-4", "atmosphere.clear", "{}").is_err()
 
     // Cooker workflows: describe, create, edit, validate, frames, compile, 48 kHz timeline
     let desc = cook_handle("describe", jobj_empty())?
@@ -755,6 +830,96 @@ test "author_plugin_commands_schemas_grants_and_cooker_workflows" {
     let tl = cook_handle("timeline", doc_wrap)?
     let tl_obj = jget(tl, "timeline") ?? jnull()
     assert jhas(tl_obj, "events") && (jget(tl_obj, "audioHz") ?? ju32(0u32)).as_f64() == .Some(48_000.0)
+}
+
+// ============================================================================
+// 11b. All 19 Real WGSL Shaders Byte-for-Byte Disk Parity + Clouds F16 & Budget Tests
+// ============================================================================
+
+priv fn read_atmo_repo_file(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch {
+        _ => std.sys.Fs.read_text("../../${path}") catch { _ => "" }
+    }
+}
+
+test "all_19_wgsl_files_match_disk_verbatim_and_link_cleanly" {
+    provide { std.sys.SystemFs } {
+        assert ALL_RAW_SHADER_FILES.len() == 19u64
+        for i in 0u64..ALL_RAW_SHADER_FILES.len() {
+            let (path, embedded) = ALL_RAW_SHADER_FILES[i]
+            let on_disk = read_atmo_repo_file(path)
+            assert !on_disk.is_empty()
+            std.test.assert_eq("shader disk match ${path}", embedded, on_disk)
+        }
+    }
+    let linked = all_linked_storm_shaders()
+    assert linked.len() == 10u64
+    for i in 0u64..linked.len() {
+        let (name, src) = linked[i]
+        assert src.len > 400u64
+        if name == "stormResolve.wgsl" || name == "stormDraw.wgsl" {
+            assert src.contains("fn vs_main") && src.contains("fn fs_main")
+        } else {
+            assert src.contains("fn cs_main")
+        }
+    }
+    let clouds_linked = wgsl_clouds()
+    assert clouds_linked.len > 20_000u64
+    assert clouds_linked.contains("fn cloud_bake_shape")
+        && clouds_linked.contains("fn cloud_bake_detail")
+        && clouds_linked.contains("fn cloud_bake_weather")
+        && clouds_linked.contains("fn cloud_shadow_bake")
+        && clouds_linked.contains("fn cloud_sky_bake")
+        && clouds_linked.contains("fn cloud_trace")
+        && clouds_linked.contains("fn cloud_resolve")
+        && clouds_linked.contains("fn cloud_diagnostic")
+}
+
+test "f16_bit_conversion_is_exact_across_all_non_nan_encodings" {
+    // Exact 1:1 port of `origin/main:plugins/atmosphere/src/clouds_tests.rs::f16_bit_conversion_is_exact_across_all_non_nan_encodings`
+    for b in 0u32..65536u32 {
+        let bits = b.to_u16()
+        if (bits & 0x7c00u16) == 0x7c00u16 && (bits & 0x03ffu16) != 0u16 {
+            continue // NaN payload not required to preserve exact bits
+        }
+        let f = f16_bits_to_f32(bits)
+        let rt = f32_to_f16_bits(f)
+        assert rt == bits
+    }
+}
+
+test "clear_sky_zero_cost_and_compact_budget" {
+    // Port of `origin/main:plugins/atmosphere/src/clouds_tests.rs::clear_sky_zero_cost_and_compact_budget`
+    let dev = pe_gpu_abi.GpuDevice.new(1280u32, 720u32, 1u64)
+    dev.begin_frame()
+    let c_std = CloudRenderState.create(mut dev, false)?
+    let c_cmp = CloudRenderState.create(mut dev, true)?
+    let env = SkyEnvironment.default()
+    let clear_w = world.Weather.default()
+    clear_w.clouds = 0.0f32
+    let frame = pe_plugin.FrameView.default()
+
+    // Clear sky stays dormant (zero LUT/shadow/target VRAM allocated, zero compute dispatches!)
+    c_std.prepare(mut dev, env, clear_w, frame)?
+    assert !c_std.active && !c_std.allocated && c_std.vram_bytes() == 0u64
+    let enc_clear = pe_gpu_abi.CommandEncoder.new()
+    c_std.encode_pre_compute(mut enc_clear)
+    c_std.encode_raymarch(mut enc_clear)
+    let f_clear = dev.queue_submit(enc_clear)?
+    assert dev.complete_fence(f_clear)
+    let hdr_clear = dev.finish_frame()
+    assert hdr_clear.compute_dispatches == 0u32
+
+    // Cloudy sky allocates LUTs + shadows + half-res targets; compact uses strictly less VRAM than standard
+    let cloudy_w = world.Weather.default()
+    cloudy_w.clouds = 0.65f32
+    dev.begin_frame()
+    c_std.prepare(mut dev, env, cloudy_w, frame)?
+    c_cmp.prepare(mut dev, env, cloudy_w, frame)?
+    assert c_std.active && c_std.allocated && c_cmp.active && c_cmp.allocated
+    assert c_cmp.vram_bytes() < c_std.vram_bytes()
+    assert c_cmp.vram_bytes() <= 16u64 * 1024u64 * 1024u64
+    let _ = dev.finish_frame()
 }
 
 // ============================================================================

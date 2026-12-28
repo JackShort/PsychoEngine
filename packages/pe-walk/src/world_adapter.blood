@@ -115,7 +115,8 @@ pub fn vec2_perp_dot(a: pe_math.Vec2, b: pe_math.Vec2) -> f32 {
 pub fn vec2_clamp_len_max(v: pe_math.Vec2, max_len: f32) -> pe_math.Vec2 {
     let l2 = v.length_squared()
     if l2 > max_len * max_len && l2 > 0.0f32 {
-        v.scale(max_len / std.f32.sqrt(l2))
+        let len = std.f32.sqrt(l2)
+        v.div(pe_math.Vec2.new(len, len)).scale(max_len)
     } else {
         v
     }
@@ -126,7 +127,8 @@ pub fn vec2_clamp_len_max(v: pe_math.Vec2, max_len: f32) -> pe_math.Vec2 {
 pub fn vec3_clamp_len_max(v: pe_math.Vec3, max_len: f32) -> pe_math.Vec3 {
     let l2 = v.length_squared()
     if l2 > max_len * max_len && l2 > 0.0f32 {
-        v.scale(max_len / std.f32.sqrt(l2))
+        let len = std.f32.sqrt(l2)
+        v.div(pe_math.Vec3.new(len, len, len)).scale(max_len)
     } else {
         v
     }
@@ -501,7 +503,19 @@ impl pe_plugin.WaterField for TerrainWaterField {
     }
 }
 
-/// Optional water-level query callback object (pure Blood, zero dynamic-dispatch cycles).
+/// The water surface at rest, used when sampling floors and volume spans.
+/// A custom field owns the whole domain, including points where it returns dry.
+pub trait WaterColumns {
+    fn custom(w: Self) -> bool
+    fn column(w: Self, x: f32, z: f32) -> Option<f32>
+}
+
+impl WaterColumns for NavWaterSource {
+    fn custom(w: NavWaterSource) -> bool { w.has_custom }
+    fn column(w: NavWaterSource, x: f32, z: f32) -> Option<f32> { w.rest_height(x, z) }
+}
+
+/// A fixed sea level on terrain, or an explicit uniform water field.
 @derive(Copy, Eq)
 pub struct NavWaterSource {
     pub has_custom: bool
@@ -2211,11 +2225,18 @@ pub fn PlanarClearance.bake(t: NavTerrain, water_y: f32) -> Option<PlanarClearan
     if t.form is .Void || t.is_simple_flat_dry() {
         return .None
     }
+    PlanarClearance.on_ground(t, water_y, t.water is .Sea, t.max_grade)
+}
+
+/// Use the same height sampler as the live terrain for every grid point. This
+/// includes height fields, paths and edits that are lost by converting to a plane.
+@deterministic
+pub fn PlanarClearance.on_ground<G: Ground>(t: G, water_y: f32, has_sea: bool, max_grade: f32) -> Option<PlanarClearance> {
     let n = CLEARANCE_N
     let total = n * n
     let level = round_f32_ties_away(water_y * 100.0f32).to_i32()
-    let limit = round_f32_ties_away(t.wade_depth * 100.0f32).to_i32()
-    let max_g = round_f32_ties_away(t.max_grade * 50.0f32).to_i32()
+    let limit = round_f32_ties_away(t.wade_depth() * 100.0f32).to_i32()
+    let max_g = round_f32_ties_away(max_grade * 50.0f32).to_i32()
     let h = Vec.filled<i32>(total, 0i32)
     for k in 0u64..total {
         let x = (k % n).to_f32() * 0.25f32 - 52.0f32
@@ -2233,7 +2254,7 @@ pub fn PlanarClearance.bake(t: NavTerrain, water_y: f32) -> Option<PlanarClearan
         let d_idx = if row + 1u64 == n { total - n + col } else { k + n }
         let dx = h[l_idx] - h[r_idx]
         let dz = h[u_idx] - h[d_idx]
-        let flooded = (t.water is .Sea) && h[k] < level - limit
+        let flooded = has_sea && h[k] < level - limit
         if dx * dx + dz * dz > max_g * max_g || flooded {
             cm[k] = 0u16
             any_zero = true

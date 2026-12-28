@@ -1,0 +1,321 @@
+/// `model.inspect`: inspect, measure, section, compare, place, or picture a recipe-built model
+/// at any revision (1:1 port of `origin/main:plugins/modeler/src/inspect.rs`).
+namespace pe_modeler
+
+pub const INSPECT_WHATS: [str; 10] = [
+    "parts", "part", "surfaces", "distance", "section", "walls", "recipe", "compare", "place", "pictures",
+]
+
+priv fn inspect_recipe_fields(rec: Record, doc_opt: Option<recipe.Doc>, history: Map<str, str>, mut out: Fields) {
+    out.put("source", rec.source)
+    out.put("quality", rec.quality)
+    library_versions(rec.libraries,true,mut out)
+    // Emit declared params with current effective values (matching origin/main `old["params"]["width"]["value"]`)!
+    let pf = Fields.new()
+    if doc_opt is .Some(doc) {
+        for i in 0u64..doc.params.len() {
+            let k = doc.params.keys_view()[i]
+            let dp = doc.params.values_view()[i]
+            let eff_val = match rec.params.get_cloned(k) { .Some(v) => v, .None => dp.value.clone() }
+            let ef = Fields.new()
+            ef.raw("value", std.json.encode(eff_val))
+            ef.raw("default", std.json.encode(dp.value))
+            if dp.min is .Some(lo) { ef.put("min", lo) }
+            if dp.max is .Some(hi) { ef.put("max", hi) }
+            if !dp.about.is_empty() { ef.put("about", dp.about) }
+            pf.raw(k, ef.text())
+        }
+    } else {
+        for i in 0u64..rec.params.len() {
+            let k = rec.params.keys_view()[i]
+            let v = rec.params.values_view()[i]
+            let ef = Fields.new()
+            ef.raw("value", std.json.encode(v))
+            pf.raw(k, ef.text())
+        }
+    }
+    out.raw("params", pf.text())
+    if !rec.kept.is_empty() {
+        let kf = Fields.new()
+        for i in 0u64..rec.kept.len() {
+            kf.put(rec.kept.keys_view()[i], rec.kept.values_view()[i].from())
+        }
+        out.raw("restored", kf.text())
+    }
+    let hkeys = [history.keys_view()[i].clone() for i in 0u64..history.len()]
+    out.put("history", hkeys)
+}
+
+/// Execute `model.inspect` for all 10 `what` modes!
+pub fn inspect_model(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { pe_plugin.PluginError } {
+    let cache = kernel.eval.Cache.new()
+    cached_inspect_model(mut cache, mut ctx, args_json)?
+}
+
+fn cached_inspect_model(
+    mut cache: kernel.eval.Cache, mut ctx: pe_plugin.AuthorCtx, args_json: str,
+) -> str fails { pe_plugin.PluginError } {
+    let args = std.json.Value.parse(args_json) catch { _ => fail pe_plugin.refused("invalid_request", "Arguments are not valid JSON.", "{}") }
+    let .Some(id) = text_arg(args, "id") else { fail pe_plugin.refused("invalid_request", "model.inspect needs `id`.", "{}") }
+
+    let style = picture_style(args)?
+    let loaded = load_modeler_asset(mut ctx, id)?
+    let rev = text_arg(args, "revision") ?? ctx.revision.clone()
+    let rec = load_history_record(mut ctx, id, loaded, rev)?
+
+    let only_layer: Option<kernel.finish.Only> = match (text_arg(args, "layer"), text_arg(args, "mask")) {
+        (.Some(_), .Some(_)) => fail pe_plugin.refused("layer_and_mask", "Give layer or mask, not both.", "{}")
+        (.Some(l), .None) => .Some(.Layer(l))
+        (.None, .Some(m)) => .Some(.Mask(m))
+        (.None, .None) => .None
+    }
+    if style.look!="quick" && only_layer is .Some(_) {
+        fail explained(kernel.Fault.new("quick_only","The game never shows a layer or a mask alone, so its renderer cannot draw it.").with_fix("Leave `look` out. The quick preview draws it."))
+    }
+    let pictured = args.get_view("views") is .Some(_) || args.get_view("poses") is .Some(_)
+        || args.get_view("layer") is .Some(_) || args.get_view("mask") is .Some(_)
+        || args.get_view("pass") is .Some(_) || args.get_view("passes") is .Some(_)
+        || args.get_view("reference") is .Some(_) || args.get_view("look") is .Some(_)
+
+    let what = text_arg(args, "what") ?? (
+        if args.get_view("from") is .Some(_) { "compare" }
+        else if args.get_view("to") is .Some(_) { "distance" }
+        else if args.get_view("section") is .Some(_) { "section" }
+        else if args.get_view("part") is .Some(_) { "part" }
+        else if pictured { "pictures" }
+        else { "parts" }
+    )
+
+    let known_what = false
+    for w in INSPECT_WHATS { if w == what { known_what = true } }
+    if !known_what { fail explained(unknown("view", what, INSPECT_WHATS)) }
+
+    let out = Fields.new()
+    out.put("id", id)
+    out.put("revision", rev)
+    out.put("what", what)
+    out.put("digest", rec.digest)
+    if !rec.shared.is_empty() { out.put("shared", rec.shared) }
+
+    // Instant table lookup for `parts` without pictures.
+    if what == "parts" && !pictured {
+        inspect_parts_rows(rec,rev,args,mut out)?
+        return out.text()
+    }
+
+    // For `recipe` without pictures, run the recipe script to populate declared param metadata (min/max/default/value).
+    if what == "recipe" && !pictured {
+        let doc_opt: Option<recipe.Doc> = match (try stored_recipe(mut ctx,rec.source,std.json.encode(rec.params),rec.libraries)) {
+            .Ok(rep) => rep.document
+            .Err(.Waiting) => fail pe_plugin.PluginError.Waiting
+            .Err(_) => .None
+        }
+        inspect_recipe_fields(rec, doc_opt, loaded.history, mut out)
+        return out.text()
+    }
+
+    // Everything else rebuilds the model from its stored recipe.
+    let rebuilt = cached_rebuild(mut cache, mut ctx, rec, only_layer)?
+    if !rebuilt.missing.is_empty() { out.put("findings", [f.to_json() for f in rebuilt.missing]) }
+    let notices = rebuilt.notices.clone()
+    if (pictured || what == "pictures" || what == "section") && style.look == "quick" && !rec.shared.is_empty() {
+        notices.push(shared_notice(rec.shared, false))
+    }
+    let model = rebuilt.model
+    let pose=Map.new<str,f64>()
+    if args.get_view("pose") is .Some(pv) {
+        let (joints,bones,_)=preview_pose(model,pv)?
+        pose=move joints
+        if !bones.is_empty() { model=kernel.skin.pose(model,bones) }
+    }
+
+    if what == "parts" {
+        inspect_parts_rows(rec,rev,args,mut out)?
+    } else if what == "recipe" {
+        inspect_recipe_fields(rec, .Some(rebuilt.own), loaded.history, mut out)
+    } else if what == "part" {
+        let .Some(pname) = text_arg(args, "part") else { fail pe_plugin.refused("invalid_request", "what: \"part\" needs `part`.", "{}") }
+        let .Some(pi) = rec.find(pname) else {
+            fail explained(unknown("part", pname, [p.name.clone() for p in rec.parts]))
+        }
+        let pr = rec.parts[pi]
+        let rep = kernel.check.check(model, rebuilt.doc)
+        let pf = Fields.new()
+        pf.put("name", pr.name)
+        if pr.parent is .Some(up) { pf.put("parent", up) }
+        pf.put("origin", pr.origin)
+        pf.put("min", pr.min)
+        pf.put("max", pr.max)
+        pf.put("size", [tidy(x) for x in pr.size()])
+        pf.put("center", [tidy(x) for x in pr.center()])
+        pf.put("volume", tidy(pr.volume))
+        pf.put("area", tidy(pr.area))
+        pf.put("triangles", pr.triangles)
+        if pr.mass is .Some(m) { pf.put("mass", tidy(m)) }
+        if pr.density is .Some(d) { pf.put("density", d) }
+        if !pr.materials.is_empty() { pf.put("materials", pr.materials) }
+        inspect_part_details(mut pf,pr,model,pi,rep)
+        if lines_of(rebuilt.own, pname) is .Some(ls) { pf.put("lines", ls) }
+        if rec.kept.get_cloned(pname) is .Some(k) { pf.put("restored", k.revision) }
+        let about: Vec<str> = [std.json.encode(f.to_json()) for f in rep.findings if f.parts.contains(pname)]
+        if !about.is_empty() { pf.raw("findings", "[${std.text.join(about, ",")}]") }
+        out.raw("part", pf.text())
+    } else if what == "surfaces" {
+        let .Some(pname) = text_arg(args, "part") else { fail pe_plugin.refused("invalid_request", "what: \"surfaces\" needs `part`.", "{}") }
+        let .Some(pi) = model.find(pname) else {
+            fail explained(unknown("part", pname, [p.name.clone() for p in model.parts]))
+        }
+        let p = model.parts[pi]
+        let solid = p.solid
+        let shift = model.world(pose)[pi]
+        let rows: Vec<str> = []
+        // Group triangle stats by surface index.
+        let s_tris = Vec.filled<u64>(solid.surfaces.len(), 0u64)
+        let s_area = Vec.filled<f64>(solid.surfaces.len(), 0.0)
+        let s_mid = Vec.filled<DVec3>(solid.surfaces.len(), DVec3.ZERO)
+        let s_nrm = Vec.filled<DVec3>(solid.surfaces.len(), DVec3.ZERO)
+        for t in 0u64..solid.triangles.len() {
+            let o = solid.owner[t].to_u64()
+            let cr = solid.cross(t)
+            let a = DVec3.length(cr) * 0.5
+            let c = solid.corners(t)
+            let mid = (c[0u64] + c[1u64] + c[2u64]) * (1.0 / 3.0)
+            s_tris[o] += 1u64
+            s_area[o] += a
+            s_mid[o] = s_mid[o] + mid * a
+            s_nrm[o] = s_nrm[o] + cr * 0.5
+        }
+        for si in 0u64..solid.surfaces.len() {
+            if s_tris[si] == 0u64 { continue }
+            let sf = Fields.new()
+            sf.put("surface", solid.surfaces[si].name)
+            sf.put("triangles", s_tris[si])
+            sf.put("area", tidy(s_area[si]))
+            sf.put("center", tidy3(shift.point(kernel.over(s_mid[si], kernel.max(s_area[si], 1.0e-12)))))
+            if DVec3.length(s_nrm[si]) > s_area[si] * 0.999 {
+                sf.put("normal", tidy3(kernel.unit_or_zero(s_nrm[si])))
+            } else {
+                match solid.surfaces[si].kind {
+                    .Curved=>sf.put("kind","curved")
+                    .Bevel=>sf.put("kind","bevel")
+                    .Free=>sf.put("kind","free")
+                    .Flat=>{}
+                }
+            }
+            rows.push(sf.text())
+        }
+        inspect_edges(solid,shift,mut rows)
+        let _=model_page(rows,rev,p.digest,args,mut out)?
+        out.put("use","Edges can select a bevel by the names of the two surfaces they lie between. See guide model edges.")
+        out.put("part", pname)
+    } else if what == "distance" {
+        let .Some(a_name) = text_arg(args, "part") else { fail pe_plugin.refused("invalid_request", "distance needs `part` and `to`.", "{}") }
+        let .Some(b_name) = text_arg(args, "to") else { fail pe_plugin.refused("invalid_request", "distance needs `part` and `to`.", "{}") }
+        let found = kernel.check.distance_between(model, a_name, b_name, pose) catch { e => fail explained(e) }
+        out.put("part", a_name)
+        out.put("to", found.to)
+        out.put("distance", tidy(found.distance))
+        out.put("from", found.from)
+        if found.depth is .Some(d) { out.put("depth", tidy(d)) } else {out.raw("depth","null")}
+        out.put("message", found.message)
+    } else if what == "section" {
+        let .Some(sec_v) = args.get_view("section") else { fail pe_plugin.refused("invalid_request", "section needs `section` plane.", "{}") }
+        let (pt, nrm) = parse_section_plane(sec_v)?
+        let cut = kernel.check.section(model, pt, nrm, pose) catch { e => fail explained(e) }
+        let plane_f = Fields.new()
+        plane_f.put("origin", cut.origin)
+        plane_f.put("u", cut.u)
+        plane_f.put("v", cut.v)
+        out.raw("plane", plane_f.text())
+        out.put("area", tidy(cut.area))
+        let rows: Vec<str> = []
+        let detail=text_arg(args,"part")
+        if detail is .Some(name) && model.find(name) is .None {fail explained(unknown("part",name,[p.name.clone() for p in model.parts]))}
+        for cp in cut.parts {
+            if detail is .Some(name) && name!=cp.part {continue}
+            let cf = Fields.new()
+            cf.put("part", cp.part)
+            cf.put("area", tidy(cp.area))
+            cf.put("size", [tidy(cp.bounds[1u64][0u64] - cp.bounds[0u64][0u64]), tidy(cp.bounds[1u64][1u64] - cp.bounds[0u64][1u64])])
+            if detail is .Some(_) {
+                let loops:Vec<str>=[]
+                for edge in cp.loops {
+                    let polygon=Fields.new()
+                    polygon.put("area",edge.area);polygon.put("points",edge.points)
+                    loops.push(polygon.text())
+                }
+                cf.raw("loops","[${std.text.join(loops,",")}]")
+            } else {cf.put("loops", cp.loops.len())}
+            rows.push(cf.text())
+        }
+        out.raw("cut", "[${std.text.join(rows, ",")}]")
+        out.raw("rows", "[${std.text.join(rows, ",")}]")
+    } else if what == "walls" {
+        if args.get_view("at") is .Some(v) {
+            let .Some(pname) = text_arg(args, "part") else { fail pe_plugin.refused("invalid_request", "walls with `at` needs `part`.", "{}") }
+            let .Some(pt)=triple(v) else {fail pe_plugin.refused("invalid_request","at must be [x, y, z] in metres.","{}")}
+            let th=kernel.check.thickness_at(model,pname,pt) catch {e=>fail explained(e)}
+            out.put("part",pname)
+            let wall=Fields.new()
+            wall.put("at",th.at);wall.put("normal",th.normal)
+            wall.put("surface",th.surface);wall.put("thickness",th.thickness)
+            wall.put("opposite",th.opposite)
+            out.raw("wall",wall.text())
+        } else {inspect_wall_rows(model,args,mut out)?}
+    } else if what == "compare" {
+        let .Some(from_rev) = text_arg(args, "from") else { fail pe_plugin.refused("invalid_request", "compare needs `from`, the earlier revision.", "{}") }
+        let old_rec = load_history_record(mut ctx, id, loaded, from_rev)?
+        out.put("from", from_rev)
+        out.raw("changes", compare_records(old_rec, rec))
+        let want_views = match args.get_view("views") { .Some(.List { items }) => items.len() > 0u64, _ => true }
+        if want_views {
+            let old_rebuilt = cached_rebuild(mut cache, mut ctx, old_rec, .None)?
+            model_compare_views(mut ctx,id,args,style,mut out,old_rebuilt.model,quality_asked(old_rec.quality)?,model,quality_asked(rec.quality)?)?
+        }
+        return out.text()
+    } else if what == "place" {
+        let (_, _, fits_by_part) = build_model_facts(model)
+        let parg = match args.get_view("place") { .Some(v) => v.to_owned(), .None => std.json.object().finish() }
+        let previous=place_child(place_child(loaded.asset_json,"settings"),"modelerPlacement")
+        let placed = build_placement(mut ctx,id,model,rec,fits_by_part.view_of(),parg,previous)?
+        out.put("script",placed.script)
+        out.raw("drives",placed.drives ?? "null")
+        out.raw("ops", "[${std.text.join(placed.ops, ",")}]")
+        out.raw("bodies", placed.bodies_json)
+        out.raw("joints", placed.joints_json)
+        for note in placed.notices { notices.push(note.clone()) }
+        out.put("next", "Send ops to scene.patch, or let model.build do it with place.")
+    }
+
+    // Render pictures when requested (`what: "pictures"`, `what: "section"`, or `views`/`layer`/`mask`/`pass`).
+    if pictured || what == "pictures" || what == "section" {
+        let previews:Vec<str>=[]
+        let thumbs:Vec<str>=[]
+        let quality=quality_asked(rec.quality)?
+        let shots:Vec<PreviewShot> = if args.get_view("reference") is .Some(_) && args.get_view("views") is .None && args.get_view("poses") is .None {
+            []
+        } else if what=="section" && args.get_view("views") is .None && args.get_view("poses") is .None && args.get_view("section") is .Some(sv) {
+            let (pt,n)=parse_section_plane(sv)?
+            let shot=PreviewShot.named(facing_view(n))
+            shot.section=.Some((pt,n))
+            shot.pose=pose.clone()
+            shot.label.push(", section")
+            [move shot]
+        } else { parse_preview_shots(model, args, ["hero", "front", "right", "top"])? }
+        if !shots.is_empty() {
+            out.put("views", [s.label.clone() for s in shots])
+            let sheet = draw_requested(mut ctx,id,model,quality,shots,style,[],mut out)?
+            let (_, ppath, tjson) = keep_preview_picture(mut ctx, sheet, id)
+            previews.push(ppath)
+            thumbs.push(tjson)
+        }
+        if args.get_view("reference") is .Some(r) {
+            compare_reference(mut ctx,id,model,quality,r,style,true,mut out,mut previews,mut thumbs)?
+        }
+        out.put("previews",previews)
+        out.raw("thumbnails","[${std.text.join(thumbs,",")}]")
+    }
+
+    if !notices.is_empty() { out.put("notices", notices) }
+    out.text()
+}

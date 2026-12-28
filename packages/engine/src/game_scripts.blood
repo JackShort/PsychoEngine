@@ -3,33 +3,27 @@
 /// each may use what the others have (`docs/scripts-in-the-world.md`).
 namespace engine
 
-/// Whether a script has the older form.
-fn is_lone_script(source: str) -> bool {
-    let parts = source.split("pub fn ")
-    for i in 1u64..parts.len() {
-        if !parts[i].starts_with("step(") && !parts[i].starts_with("run(") { continue }
-        // In a comment it is only an example
-        let before = parts[i - 1u64].split("\n")
-        if before[before.len() - 1u64].contains("//") { continue }
-        let head = parts[i].split("{")
-        if head[0u64].contains("Result<str, str>") { return true }
-    }
-    false
+/// Is the entry the standalone JSON state/input convention?
+pub fn is_lone_script(source: str) -> bool { world.has_json_entry(source) }
+
+/// Classify the configured modules, including the scripts of an unfinished project.
+/// A standalone entry may own typed drivers. In that case the host evaluates the
+/// JSON step and the compiler builds the drivers and their shared helper files.
+pub fn scripts_need_frame(rules: str, scripts: pe_codec.SortedMap<str>, sdk: str) -> bool {
+    pe_script.scripts_need_frame(rules,scripts,sdk)
 }
 
-/// Whether the scripts of the game are compiled together. `game` is `game.json`.
 fn Project.scripts_together(p: Project, game: std.json.Value) -> bool {
-    let sdk = value_below(game, ["play", "sdk"])
-    for name in ["behaviors", "libraries"] {
-        if sdk.get_view(name) is .Some(parts) && !member_names(parts).is_empty() { return true }
-    }
-    match p.scripts.get_view(p.game.rules) { .Some(source) => !is_lone_script(source), .None => false }
+    let sdk = std.json.encode<std.json.Value>(value_below(game, ["play", "sdk"]))
+    scripts_need_frame(p.game.rules, p.scripts, sdk)
 }
 
 /// What a script says that it may not say. The compiler has not seen it for that.
 fn script_out_of_bounds(source: str, together: bool) -> Option<str> {
     if source.trim().is_empty() { return .Some("script source is empty") }
-    if !together {
+    // A JSON entry can use typed behaviors. Behavior hooks have no standalone
+    // step(state, input) entry point but still have the same confinement rules.
+    if !together && !pe_script.is_typed_pe_game_script(source) {
         return match pe_script.validate_confinement(source) { .Ok(_) => .None, .Err(e) => .Some(e.reason.clone()) }
     }
     match pe_script.confine(source) { .Some(r) => .Some("Line ${r.line}: ${r.why}"), .None => .None }

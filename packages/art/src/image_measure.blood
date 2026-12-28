@@ -1,0 +1,424 @@
+/// Display-code and linear-light measurements shared by still images and film.
+namespace art
+
+@derive(Copy)
+pub struct ImageTone {
+    pub luma: f64 = 0.0
+    pub contrast: f64 = 0.0
+    pub rgb: [f64; 3] = [0.0; 3]
+    pub light: f64 = 0.0
+    pub steps: [f64; 3] = [0.0; 3]
+    pub clipped: f64 = 0.0
+    pub black: f64 = 0.0
+    pub cast: [f64; 2] = [0.0; 2]
+}
+
+@inline
+priv fn luminance3(rgb: [f64; 3]) -> f64 {
+    rgb[0u64] * 0.2126 + rgb[1u64] * 0.7152 + rgb[2u64] * 0.0722
+}
+
+@inline
+priv fn RgbaImage.luma_code(a: RgbaImage, x: u64, y: u64) -> f64 {
+    let i = (y * a.width.to_u64() + x) * 4u64
+    luminance3([a.rgba[i].to_f64(), a.rgba[i + 1u64].to_f64(), a.rgba[i + 2u64].to_f64()])
+}
+
+priv fn cast_lab(t: f64) -> f64 {
+    if t > 0.008856 { std.f64.pow(t, 1.0 / 3.0) } else { t * 7.787 + 16.0 / 116.0 }
+}
+
+/// Normalise to middle grey so an exposure change does not appear as a tint.
+priv fn cast_at_grey(rgb: [f64; 3]) -> [f64; 2] {
+    let y = luminance3(rgb)
+    if y < 1e-5 { return [0.0f64; 2] }
+    let r = rgb[0u64] / y * 0.18
+    let g = rgb[1u64] / y * 0.18
+    let b = rgb[2u64] / y * 0.18
+    let x = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.9505
+    let z = (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.089
+    [500.0 * (cast_lab(x) - cast_lab(0.18)), 200.0 * (cast_lab(0.18) - cast_lab(z))]
+}
+
+/// Region is [x,y,width,height] validated by the caller.
+pub fn RgbaImage.image_tone(a: RgbaImage, bounds: [u32; 4]) -> ImageTone {
+    let n = bounds[2u64].to_f64() * bounds[3u64].to_f64()
+    let curve = [0.0f64; 256]
+    for i in 0u64..256u64 {
+        let x = i.to_f64() / 255.0
+        curve[i] = if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) }
+    }
+    let out = ImageTone {}
+    let count = [0u64; 256]
+    let linear = [0.0f64; 3]
+    let (sum, square) = (0.0f64, 0.0f64)
+    for row in 0u64..bounds[3u64].to_u64() {
+        let y = row + bounds[1u64].to_u64()
+        for col in 0u64..bounds[2u64].to_u64() {
+            let x = col + bounds[0u64].to_u64()
+            let i = (y * a.width.to_u64() + x) * 4u64
+            let l = a.luma_code(x, y) / 255.0
+            sum += l
+            square += l * l
+            count[std.f64.round(l * 255.0).to_u64()] += 1u64
+            let high = 0u8
+            for c in 0u64..3u64 {
+                let v = a.rgba[i + c]
+                out.rgb[c] += v.to_f64() / n
+                linear[c] += curve[v.to_u64()] / n
+                high = std.num.max(high, v)
+            }
+            if high >= 254u8 { out.clipped += 1.0 / n }
+            if high < 2u8 { out.black += 1.0 / n }
+        }
+    }
+    out.luma = sum / n
+    out.contrast = std.f64.sqrt(std.f64.max(0.0, square / n - out.luma * out.luma))
+    out.light = luminance3(linear)
+    out.cast = cast_at_grey(linear)
+    let shares = [0.01f64, 0.5, 0.99]
+    for k in 0u64..3u64 {
+        let left = shares[k] * n
+        for i in 0u64..256u64 {
+            left -= count[i].to_f64()
+            if left <= 0.0 { out.steps[k] = i.to_f64() / 255.0; break }
+        }
+    }
+    out
+}
+
+priv fn im_num(n: f64) -> str { pe_codec.fmt_f64_shortest(n) }
+
+priv fn im_optional(n: Option<f64>) -> str { match n { .Some(x) => im_num(x), .None => "null" } }
+
+priv fn im_triple(v: [f64; 3]) -> str {
+    "[${im_num(v[0u64])},${im_num(v[1u64])},${im_num(v[2u64])}]"
+}
+
+pub fn ImageTone.to_json(t: ImageTone) -> str {
+    "{\"luma\":${im_num(t.luma)},\"rmsContrast\":${im_num(t.contrast)},\"rgb\":${im_triple(t.rgb)},\"light\":${im_num(t.light)},\"lumaSteps\":${im_triple(t.steps)},\"clippedFraction\":${im_num(t.clipped)},\"blackFraction\":${im_num(t.black)},\"colorCast\":{\"a\":${im_num(t.cast[0u64])},\"b\":${im_num(t.cast[1u64])}}}"
+}
+
+/// Wang et al. 11x11 Gaussian-window SSIM. Only the last 11 rows of
+/// horizontal moments are needed. A mask selects window centres within the crop.
+pub fn image_ssim(a: RgbaImage, b: RgbaImage, bounds: [u32; 4], mask: [bool]) -> Option<f64> {
+    let (w, h) = (bounds[2u64].to_u64(), bounds[3u64].to_u64())
+    if w < 11u64 || h < 11u64 || (!mask.is_empty() && mask.len() != w * h) { return .None }
+    let weights = [0.0f64; 11]
+    let sum = 0.0f64
+    for i in 0u64..11u64 {
+        let x = i.to_f64() - 5.0
+        weights[i] = std.f64.exp(-x * x / 4.5)
+        sum += weights[i]
+    }
+    for i in 0u64..11u64 { weights[i] /= sum }
+    let wide = w - 10u64
+    let rows = Vec.filled<[f64; 5]>(wide * 11u64, [0.0f64; 5])
+    let row = Vec.filled<[f64; 5]>(w, [0.0f64; 5])
+    let (total, n) = (0.0f64, 0u64)
+    let (c1, c2) = (2.55f64 * 2.55, 7.65f64 * 7.65)
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let (rx, ry) = (bounds[0u64].to_u64() + x, bounds[1u64].to_u64() + y)
+            let (p, q) = (a.luma_code(rx, ry), b.luma_code(rx, ry))
+            row[x] = [p, q, p * p, q * q, p * q]
+        }
+        for x in 0u64..wide {
+            let mean = [0.0f64; 5]
+            for i in 0u64..11u64 {
+                for k in 0u64..5u64 { mean[k] += row[x + i][k] * weights[i] }
+            }
+            rows[y % 11u64 * wide + x] = mean
+            if y < 10u64 || (!mask.is_empty() && !mask[(y - 5u64) * w + x + 5u64]) { continue }
+            let m = [0.0f64; 5]
+            for i in 0u64..11u64 {
+                let at = (y - 10u64 + i) % 11u64 * wide + x
+                for k in 0u64..5u64 { m[k] += rows[at][k] * weights[i] }
+            }
+            let (p, q) = (m[0u64], m[1u64])
+            let (va, vb, both) = (m[2u64] - p * p, m[3u64] - q * q, m[4u64] - p * q)
+            total += (2.0 * p * q + c1) * (2.0 * both + c2) / ((p * p + q * q + c1) * (va + vb + c2))
+            n += 1u64
+        }
+    }
+    if n > 0u64 { .Some(total / n.to_f64()) } else { .None }
+}
+
+@derive(Copy)
+pub struct ImageShift { pub x: f64, pub y: f64, pub sure: f64 }
+
+/// Mean-free, Hann-windowed 256x256 sampling for phase correlation.
+priv fn phase_samples(image: RgbaImage, bounds: [u32; 4]) -> Option<Vec<[f64; 2]>> {
+    let (w, h) = (bounds[2u64].to_u64(), bounds[3u64].to_u64())
+    let samples = Vec.with_capacity<[f64; 2]>(65536u64)
+    let mut_mean = 0.0f64
+    let fade = [0.0f64; 256]
+    for j in 0u64..256u64 {
+        let f = std.f64.sin(3.141592653589793 * (j.to_f64() + 0.5) / 256.0)
+        fade[j] = f * f
+        let top = j * h / 256u64
+        let bottom = std.num.max((j + 1u64) * h / 256u64, top + 1u64)
+        for i in 0u64..256u64 {
+            let left = i * w / 256u64
+            let right = std.num.max((i + 1u64) * w / 256u64, left + 1u64)
+            let sum = 0.0f64
+            for y in top..bottom {
+                for x in left..right { sum += image.luma_code(bounds[0u64].to_u64() + x, bounds[1u64].to_u64() + y) }
+            }
+            let value = sum / ((right - left) * (bottom - top)).to_f64()
+            samples.push([value, 0.0])
+            mut_mean += value
+        }
+    }
+    let mean = mut_mean / 65536.0
+    let variance = 0.0f64
+    for i in 0u64..65536u64 {
+        let v = samples[i][0u64] - mean
+        variance += v * v
+        samples[i][0u64] = v * fade[i % 256u64] * fade[i / 256u64]
+    }
+    if variance / 65536.0 > 0.25 { .Some(move samples) } else { .None }
+}
+
+/// Transform rows then columns using the same twiddles for every line.
+priv fn phase_transform(mut data: Vec<[f64; 2]>, back: bool) {
+    let reversed = [0u64; 256]
+    for i in 0u64..256u64 {
+        let (x, y) = (i, 0u64)
+        for _ in 0u64..8u64 { y = y * 2u64 + x % 2u64; x /= 2u64 }
+        reversed[i] = y
+    }
+    for axis in 0u64..2u64 {
+        let stride = if axis == 0u64 { 1u64 } else { 256u64 }
+        for line in 0u64..256u64 {
+            let start = line * (256u64 / stride)
+            for i in 0u64..256u64 {
+                let j = reversed[i]
+                if j > i {
+                    let (a, b) = (start + i * stride, start + j * stride)
+                    let tmp = data[a]
+                    data[a] = data[b]
+                    data[b] = tmp
+                }
+            }
+        }
+        let half = 1u64
+        while half < 256u64 {
+            let turn = 3.141592653589793 / half.to_f64() * (if back { 1.0f64 } else { -1.0f64 })
+            for k in 0u64..half {
+                let (s, c) = std.f64.sin_cos(turn * k.to_f64())
+                for line in 0u64..256u64 {
+                    let start = line * (256u64 / stride)
+                    let i = k
+                    while i < 256u64 {
+                        let (a, b) = (start + i * stride, start + (i + half) * stride)
+                        let (p, q) = (data[a], data[b])
+                        let re = q[0u64] * c - q[1u64] * s
+                        let im = q[0u64] * s + q[1u64] * c
+                        data[a] = [p[0u64] + re, p[1u64] + im]
+                        data[b] = [p[0u64] - re, p[1u64] - im]
+                        i += 2u64 * half
+                    }
+                }
+            }
+            half *= 2u64
+        }
+    }
+    if back {
+        for i in 0u64..data.len() { data[i][0u64] /= 65536.0; data[i][1u64] /= 65536.0 }
+    }
+}
+
+priv fn phase_offset(center: u64, profile: [f64; 3], span: u64) -> f64 {
+    let share = (profile[2u64] - profile[0u64]) / std.f64.max(profile[0u64] + profile[1u64] + profile[2u64], 1e-300)
+    let signed = if center > 128u64 { center.to_f64() - 256.0 } else { center.to_f64() }
+    (signed + share) * span.to_f64() / 256.0
+}
+
+pub fn image_shift(a: RgbaImage, b: RgbaImage, bounds: [u32; 4]) -> Option<ImageShift> {
+    if bounds[2u64] < 16u32 || bounds[3u64] < 16u32 { return .None }
+    let .Some(p) = phase_samples(a, bounds) else { return .None }
+    let .Some(q) = phase_samples(b, bounds) else { return .None }
+    phase_transform(mut p, false)
+    phase_transform(mut q, false)
+    let most = 0.0f64
+    for i in 0u64..p.len() {
+        let (l, r) = (p[i], q[i])
+        let pl = l[0u64] * l[0u64] + l[1u64] * l[1u64]
+        let pr = r[0u64] * r[0u64] + r[1u64] * r[1u64]
+        most = std.f64.max(most, std.f64.sqrt(pl * pr))
+        p[i] = [l[0u64] * r[0u64] + l[1u64] * r[1u64], l[1u64] * r[0u64] - l[0u64] * r[1u64]]
+    }
+    if most == 0.0 { return .None }
+    for i in 0u64..p.len() {
+        let (re, im) = (p[i][0u64], p[i][1u64])
+        let size = std.f64.max(std.f64.sqrt(re * re + im * im), most * 1e-9)
+        p[i] = [re / size, im / size]
+    }
+    phase_transform(mut p, true)
+    let best = 0u64
+    for i in 1u64..p.len() { if p[i][0u64] >= p[best][0u64] { best = i } }
+    if p[best][0u64] <= 0.03 { return .None }
+    let (x, y) = (best % 256u64, best / 256u64)
+    let (across, down) = ([0.0f64; 3], [0.0f64; 3])
+    for dx in 0u64..3u64 {
+        for dy in 0u64..3u64 {
+            let at = (y + dy + 255u64) % 256u64 * 256u64 + (x + dx + 255u64) % 256u64
+            let value = std.f64.max(p[at][0u64], 0.0)
+            across[dx] += value
+            down[dy] += value
+        }
+    }
+    .Some(ImageShift {
+        x: phase_offset(x, across, bounds[2u64].to_u64())
+        y: phase_offset(y, down, bounds[3u64].to_u64())
+        sure: std.f64.min(across[0u64] + across[1u64] + across[2u64], 1.0)
+    })
+}
+
+@derive(Copy)
+pub struct ImageCodes {
+    pub mean: f64
+    pub p99: u8
+    pub peak: u8
+    pub square: f64
+    pub samples: u64
+    pub changed: u64
+    pub alpha_changed: u64
+    pub alpha_mean: f64
+    pub peak_alpha: u8
+    pub alignment: f64
+}
+
+pub fn ImageCodes.psnr(c: ImageCodes) -> Option<f64> {
+    if c.square > 0.0 { .Some(10.0 * std.f64.log10(65025.0 / c.square)) } else { .None }
+}
+
+@inline
+priv fn im_distance(a: u8, b: u8) -> u8 { if a >= b { a - b } else { b - a } }
+
+/// Count a pixel as changed if any included channel exceeds the threshold.
+/// RGB noise statistics are independent of opacity and of this threshold.
+pub fn image_codes(a: RgbaImage, b: RgbaImage, bounds: [u32; 4], threshold: f64, alpha: bool) -> ImageCodes {
+    let (x0, y0) = (bounds[0u64].to_u64(), bounds[1u64].to_u64())
+    let (w, h) = (bounds[2u64].to_u64(), bounds[3u64].to_u64())
+    let hist = [0u64; 256]
+    let (changed, alpha_changed, alpha_sum, peak_alpha) = (0u64, 0u64, 0u64, 0u8)
+    let (dot, nl, nr) = (0.0f64, 0.0f64, 0.0f64)
+    for y in y0..y0 + h {
+        for x in x0..x0 + w {
+            let index = (y * a.width.to_u64() + x) * 4u64
+            let high = 0u8
+            for c in 0u64..3u64 {
+                let d = im_distance(a.rgba[index + c], b.rgba[index + c])
+                hist[d.to_u64()] += 1u64
+                high = std.num.max(high, d)
+            }
+            let opacity = im_distance(a.rgba[index + 3u64], b.rgba[index + 3u64])
+            alpha_sum += opacity.to_u64()
+            if opacity.to_f64() > threshold { alpha_changed += 1u64 }
+            peak_alpha = std.num.max(peak_alpha, opacity)
+            if alpha { high = std.num.max(high, opacity) }
+            if high.to_f64() > threshold { changed += 1u64 }
+            if x + 1u64 < x0 + w && y + 1u64 < y0 + h {
+                let (l, r) = (a.luma_code(x, y) / 255.0, b.luma_code(x, y) / 255.0)
+                let lx = a.luma_code(x + 1u64, y) / 255.0 - l
+                let ly = a.luma_code(x, y + 1u64) / 255.0 - l
+                let rx = b.luma_code(x + 1u64, y) / 255.0 - r
+                let ry = b.luma_code(x, y + 1u64) / 255.0 - r
+                dot += lx * rx + ly * ry
+                nl += lx * lx + ly * ly
+                nr += rx * rx + ry * ry
+            }
+        }
+    }
+    let alignment = if nl > 1e-9 && nr > 1e-9 { dot / std.f64.sqrt(nl * nr) }
+        else if nl <= 1e-9 && nr <= 1e-9 { 1.0f64 } else { 0.0f64 }
+    let samples = w * h * 3u64
+    let (peak, p99, seen) = (0u8, 0u8, 0u64)
+    let (sum, square) = (0u64, 0u64)
+    for d in 0u64..256u64 {
+        if hist[d] > 0u64 { peak = d.to_u8() }
+        if seen * 100u64 < samples * 99u64 { p99 = d.to_u8() }
+        seen += hist[d]
+        sum += d * hist[d]
+        square += d * d * hist[d]
+    }
+    ImageCodes {
+        mean: sum.to_f64() / samples.to_f64(), p99, peak
+        square: square.to_f64() / samples.to_f64(), samples, changed, alpha_changed, peak_alpha
+        alpha_mean: alpha_sum.to_f64() / (w * h).to_f64(), alignment
+    }
+}
+
+priv fn im_places(value: f64, places: u64) -> str {
+    let scale = if places == 3u64 { 1000u64 } else if places == 2u64 { 100u64 } else { 1u64 }
+    let n = (std.f64.abs(value) * scale.to_f64()).round_ties_even().to_u64()
+    let sign = if value < 0.0 { "-" } else { "" }
+    if places == 0u64 { return "${sign}${n}" }
+    let digits = "${n % scale}"
+    while digits.len() < places { digits = "0${digits}" }
+    "${sign}${n / scale}.${digits}"
+}
+
+priv fn image_words(
+    peak: u8, stops: Option<f64>, contrast: Option<f64>, cast: [f64; 2], movement: Option<ImageShift>, ssim: Option<f64>,
+) -> str {
+    if peak == 0u8 { return "The pictures are equal." }
+    let words: Vec<str> = []
+    if stops is .Some(v) && std.f64.abs(v) >= 0.05 {
+        let change = if v > 0.0 { "brighter" } else { "darker" }
+        words.push("${change} by ${im_places(std.f64.abs(v), 2u64)} stops")
+    }
+    if contrast is .Some(v) && std.f64.abs(v - 1.0) >= 0.05 {
+        let change = if v > 1.0 { "more" } else { "less" }
+        words.push("${im_places(std.f64.abs(v - 1.0) * 100.0, 0u64)}% ${change} contrast")
+    }
+    for i in 0u64..2u64 {
+        let direction = if i == 0u64 {
+            if cast[i] > 0.0 { "redder" } else { "greener" }
+        } else {
+            if cast[i] > 0.0 { "yellower" } else { "bluer" }
+        }
+        if std.f64.abs(cast[i]) >= 2.0 { words.push("${direction} by ${im_places(std.f64.abs(cast[i]), 0u64)}") }
+    }
+    if movement is .Some(m) && std.f64.max(std.f64.abs(m.x), std.f64.abs(m.y)) >= 0.75 {
+        let directions: Vec<str> = []
+        if std.f64.abs(m.x) >= 0.5 {
+            let way = if m.x > 0.0 { "right" } else { "left" }
+            directions.push("${im_places(std.f64.abs(m.x), 0u64)} px ${way}")
+        }
+        if std.f64.abs(m.y) >= 0.5 {
+            let way = if m.y > 0.0 { "down" } else { "up" }
+            directions.push("${im_places(std.f64.abs(m.y), 0u64)} px ${way}")
+        }
+        let phrase = std.text.join(directions, " and ")
+        words.push("moved ${phrase}")
+    }
+    if words.is_empty() { words.push("light, colour and place agree") }
+    let summary = std.text.join(words, ", ")
+    if ssim is .Some(s) { summary.push(". SSIM ${im_places(s, 3u64)}") }
+    let first = std.text.ascii_upper_str(summary[0u64..1u64].clone())
+    "${first}${summary[1u64..summary.len()]}."
+}
+
+/// Analysis of the left picture relative to the right one. For a constant
+/// surface or a crop too small for alignment, the shift is unavailable.
+pub fn image_difference(a: RgbaImage, b: RgbaImage, bounds: [u32; 4], codes: ImageCodes) -> str {
+    let (p, q) = (a.image_tone(bounds), b.image_tone(bounds))
+    let stops: Option<f64> = if p.light > 1e-5 && q.light > 1e-5 { .Some(std.f64.log2(p.light / q.light)) } else { .None }
+    let contrast: Option<f64> = if q.contrast > 1e-6 { .Some(p.contrast / q.contrast) } else { .None }
+    let cast = [p.cast[0u64] - q.cast[0u64], p.cast[1u64] - q.cast[1u64]]
+    let bias = [p.rgb[0u64] - q.rgb[0u64], p.rgb[1u64] - q.rgb[1u64], p.rgb[2u64] - q.rgb[2u64]]
+    let ssim = image_ssim(a, b, bounds, [])
+    let movement = image_shift(a, b, bounds)
+    let shift = match movement {
+        .Some(m) => "{\"x\":${im_num(m.x)},\"y\":${im_num(m.y)},\"sure\":${im_num(m.sure)}}"
+        .None => "null"
+    }
+    let summary = image_words(codes.peak, stops, contrast, cast, movement, ssim)
+    let text = std.json.Value.encode(std.json.Value.Str { value: summary })
+    let result = "{\"summary\":${text},\"psnr\":${im_optional(codes.psnr())},\"ssim\":${im_optional(ssim)},\"p99\":${codes.p99},\"exposureStops\":${im_optional(stops)},\"contrastRatio\":${im_optional(contrast)},"
+    result.push("\"colorCast\":{\"a\":${im_num(cast[0u64])},\"b\":${im_num(cast[1u64])}},\"channelBias\":${im_triple(bias)},\"shift\":${shift},\"left\":${p.to_json()},\"right\":${q.to_json()}}")
+    result
+}

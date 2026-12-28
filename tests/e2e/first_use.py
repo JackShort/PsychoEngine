@@ -25,11 +25,17 @@ from author import Client, workplace
 TRAVEL = 60
 # The longest the picture may stand still from the hall on, in ms.
 PAUSE = 1000
-STEP = """function step(f){
-  const result={state:{n:f.tick}}
-  if(!f.level.pending&&f.level.id==="hall"&&f.tick>=%d)result.level={to:"vault"}
-  return result
-} return {step}""" % TRAVEL
+STEP = """@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let _ = state
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    if tick == %du64 {
+        return .Ok("{\\"state\\":{\\"n\\":${tick}},\\"level\\":{\\"to\\":\\"vault\\"}}")
+    }
+    .Ok("{\\"state\\":{\\"n\\":${tick}}}")
+}
+""" % TRAVEL
 
 
 def sheet(path, name, points, triangles):

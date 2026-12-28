@@ -150,7 +150,7 @@ pub fn CloudStore.new(compact: bool) -> CloudStore {
 priv fn CloudStore.sizes(c: CloudStore) -> [u32; 3] { if c.compact { [64u32, 32u32, 128u32] } else { [128u32, 32u32, 256u32] } }
 
 /// Texels across and down the sky with the clouds.
-priv fn CloudStore.sky_size(c: CloudStore) -> [u32; 2] { if c.compact { [64u32, 32u32] } else { [128u32, 64u32] } }
+fn CloudStore.sky_size(c: CloudStore) -> [u32; 2] { if c.compact { [64u32, 32u32] } else { [128u32, 64u32] } }
 
 /// The sky that reflections and bounced light see, if the clouds are in it.
 pub fn CloudStore.seen_sky(c: CloudStore) -> Option<pe_gpu_abi.ImageView> {
@@ -281,6 +281,7 @@ pub fn CloudStore.record(c: CloudStore, mut e: pe_gpu_abi.CommandEncoder, p: Clo
 
 /// The clouds of one view, at half its size.
 pub struct CloudView {
+    images: [pe_gpu_abi.Image; 6]
     /// Light and share that passes, for binding 48 of the last pass. The two take turns.
     pub history: [pe_gpu_abi.ImageView; 2]
     /// How far they are and how sure that is, for binding 49
@@ -298,14 +299,30 @@ pub fn CloudView.new(mut k: Keeper, width: u32, height: u32) -> CloudView fails 
     let half = |n: u32| -> u32 { std.num.max((n + 1u32) / 2u32, 1u32) }
     let (w, h) = (half(width), half(height))
     let desc = pe_gpu_abi.ImageDesc { width: w, height: h, format: HDR, usage: CLOUD_USE }
+    let imgs = Vec.new<pe_gpu_abi.Image>()
     let made = Vec.new<pe_gpu_abi.ImageView>()
     for name in ["cloud raw", "cloud raw meta", "cloud history A", "cloud history B", "cloud meta A", "cloud meta B"] {
-        made.push(k.seen(.Rest, name, desc, pe_gpu_abi.VIEW_2D)?.1)
+        let (img, v) = k.seen(.Rest, name, desc, pe_gpu_abi.VIEW_2D)?
+        imgs.push(img)
+        made.push(v)
     }
     CloudView {
+        images: [imgs[0u64], imgs[1u64], imgs[2u64], imgs[3u64], imgs[4u64], imgs[5u64]]
         raw: made[0u64], raw_meta: made[1u64], history: [made[2u64], made[3u64]], meta: [made[4u64], made[5u64]], trace: Vec.new(), resolve: Vec.new()
         tiles: [(w + 7u32) / 8u32, (h + 7u32) / 8u32]
     }
+}
+
+/// Releases all half-resolution cloud view images, views, and bind groups.
+pub fn CloudView.leave(v: CloudView, mut k: Keeper) {
+    for i in 0u64..6u64 { k.release(.Rest, v.images[i]) }
+    let leases: Vec<gpu.ResourceId> = [
+        v.raw.lease, v.raw_meta.lease, v.history[0u64].lease, v.history[1u64].lease,
+        v.meta[0u64].lease, v.meta[1u64].lease,
+    ]
+    for i in 0u64..v.trace.len() { leases.push(v.trace[i].lease) }
+    for i in 0u64..v.resolve.len() { leases.push(v.resolve[i].lease) }
+    k.let_go(leases.view_of())
 }
 
 /// Binds what the passes read. The history stays, so this is also for a sky that was made anew.
@@ -314,6 +331,8 @@ pub fn CloudView.bind(
     mut v: CloudView, mut k: Keeper, p: CloudPrograms, store: CloudStore, of: CloudInputs, depth: pe_gpu_abi.ImageView, smooth: pe_gpu_abi.Sampler,
 ) fails { pe_gpu_abi.AbiError } {
     let .Some(n) = store.images else { return }
+    for i in 0u64..v.trace.len() { k.let_go([v.trace[i].lease]) }
+    for i in 0u64..v.resolve.len() { k.let_go([v.resolve[i].lease]) }
     v.trace.clear()
     v.resolve.clear()
     for i in 0u64..2u64 {

@@ -186,19 +186,53 @@ pub fn pack_rows_pod_bytes(rows: [[f32; 4]]) -> Vec<u8> {
 }
 
 // ============================================================================
-// Portable WGSL Pass Entry Shaders (mirroring the 10 storm passes in `render.rs`)
+// Core `@group(0)` Frame BGL & Explicit Storm `@group(1)` Bind Group Layouts
+// (1:1 with `origin/main:plugins/atmosphere/src/render.rs`)
 // ============================================================================
 
-priv const WGSL_STORM_NOISE: str = "@group(0) @binding(0) var<storage, read> storm: array<vec4f>;\n@compute @workgroup_size(8, 8, 1) fn cs_main() {}\n"
-priv const WGSL_STORM_SHAPE: str = "@group(0) @binding(0) var<storage, read> storm: array<vec4f>;\n@compute @workgroup_size(8, 8, 1) fn cs_main() {}\n"
-priv const WGSL_STORM_LIGHT: str = "@group(0) @binding(0) var<storage, read> storm: array<vec4f>;\n@compute @workgroup_size(8, 8, 1) fn cs_main() {}\n"
-priv const WGSL_STORM_SKY: str = "@group(0) @binding(0) var<storage, read> storm: array<vec4f>;\n@compute @workgroup_size(8, 8, 1) fn cs_main() {}\n"
-priv const WGSL_STORM_CENSUS: str = "@group(0) @binding(0) var<storage, read> storm: array<vec4f>;\n@compute @workgroup_size(32, 1, 1) fn cs_main() {}\n"
-priv const WGSL_STORM_SURVEY: str = "@group(0) @binding(0) var<storage, read> storm: array<vec4f>;\n@compute @workgroup_size(8, 8, 1) fn cs_main() {}\n"
-priv const WGSL_STORM_INTEGRATE: str = "@group(0) @binding(0) var<storage, read> storm: array<vec4f>;\n@compute @workgroup_size(2, 1, 1) fn cs_main() {}\n"
-priv const WGSL_STORM_MOTION: str = "@group(0) @binding(0) var<storage, read> storm: array<vec4f>;\n@compute @workgroup_size(64, 1, 1) fn cs_main() {}\n"
-priv const WGSL_STORM_RESOLVE: str = "@group(0) @binding(0) var<storage, read> storm: array<vec4f>;\n@vertex fn vs_main(@builtin(vertex_index) v: u32) -> @builtin(position) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }\n"
-priv const WGSL_STORM_DRAW: str = "@group(0) @binding(0) var<storage, read> storm: array<vec4f>;\n@vertex fn vs_main(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> @builtin(position) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }\n"
+priv fn bgl_entry(binding: u32, vis: u32, kind: u32, aux: u32) -> pe_gpu_abi.BindGroupLayoutEntry {
+    pe_gpu_abi.BindGroupLayoutEntry { binding, visibility: vis, kind, aux }
+}
+priv fn bgl_storage_ro(binding: u32, vis: u32) -> pe_gpu_abi.BindGroupLayoutEntry { bgl_entry(binding, vis, 2u32, 0u32) }
+priv fn bgl_storage_rw(binding: u32, vis: u32) -> pe_gpu_abi.BindGroupLayoutEntry { bgl_entry(binding, vis, 2u32, 1u32) }
+priv fn bgl_tex2d(binding: u32, vis: u32) -> pe_gpu_abi.BindGroupLayoutEntry      { bgl_entry(binding, vis, 3u32, 0u32) }
+priv fn bgl_depth2d(binding: u32, vis: u32) -> pe_gpu_abi.BindGroupLayoutEntry    { bgl_entry(binding, vis, 3u32, 2u32) }
+priv fn bgl_stex2d(binding: u32, vis: u32) -> pe_gpu_abi.BindGroupLayoutEntry     { bgl_entry(binding, vis, 3u32, 1u32) }
+priv fn bgl_sam(binding: u32, vis: u32) -> pe_gpu_abi.BindGroupLayoutEntry        { bgl_entry(binding, vis, 4u32, 0u32) }
+
+priv fn bg_buf(binding: u32, buf: pe_gpu_abi.Buffer) -> pe_gpu_abi.BindGroupEntry {
+    pe_gpu_abi.BindGroupEntry { binding, res_kind: pe_gpu_abi.RES_BUFFER, res_id: buf.id, offset: 0u32, size: buf.size.to_u32() }
+}
+priv fn bg_tex(binding: u32, view: pe_gpu_abi.TextureView) -> pe_gpu_abi.BindGroupEntry {
+    pe_gpu_abi.BindGroupEntry { binding, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: view.id, offset: 0u32, size: 0u32 }
+}
+priv fn bg_sam(binding: u32, sam: pe_gpu_abi.Sampler) -> pe_gpu_abi.BindGroupEntry {
+    pe_gpu_abi.BindGroupEntry { binding, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: sam.id, offset: 0u32, size: 0u32 }
+}
+
+/// Core `@group(0)` frame + lighting bind group layout matching `crates/render/src/plugin.rs`.
+pub fn create_plugin_frame_bgl(mut d: pe_gpu_abi.GpuDevice) -> pe_gpu_abi.BindGroupLayout fails { pe_plugin.PluginError } {
+    let vfc = pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT | pe_gpu_abi.STAGE_COMPUTE
+    let fc = pe_gpu_abi.STAGE_FRAGMENT | pe_gpu_abi.STAGE_COMPUTE
+    d.create_bind_group_layout([
+        bgl_entry(0u32, vfc, 1u32, 0u32),
+        bgl_entry(3u32, fc, 4u32, 1u32),
+        bgl_entry(6u32, fc, 2u32, 0u32),
+        bgl_entry(13u32, fc, 2u32, 0u32),
+        bgl_entry(22u32, fc, 3u32, 0u32),
+        bgl_entry(23u32, fc, 4u32, 0u32),
+        bgl_entry(28u32, fc, 2u32, 0u32),
+        bgl_entry(29u32, fc, 2u32, 0u32),
+        bgl_entry(33u32, fc, 3u32, 2u32),
+        bgl_entry(34u32, fc, 4u32, 1u32),
+        bgl_entry(37u32, fc, 3u32, 2u32),
+        bgl_entry(39u32, fc, 3u32, 2u32),
+        bgl_entry(44u32, fc, 1u32, 0u32),
+        bgl_entry(45u32, fc, 3u32, 0u32),
+        bgl_entry(46u32, fc, 1u32, 0u32),
+        bgl_entry(47u32, fc, 3u32, 0u32),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+}
 
 // ============================================================================
 // AtmosphereRenderInst & `pe_plugin.RenderPlugin` Implementation
@@ -266,7 +300,19 @@ pub struct AtmosphereRenderInst {
     pub linear_clamp: pe_gpu_abi.Sampler
     pub tile_repeat: pe_gpu_abi.Sampler
 
-    // 10 Storm pipelines
+    // 10 Storm pipelines (real linked WGSL shaders from `plugins/atmosphere/shaders/*.wgsl`)
+    pub frame_bgl: pe_gpu_abi.BindGroupLayout
+    pub noise_bgl: pe_gpu_abi.BindGroupLayout
+    pub shape_bgl: pe_gpu_abi.BindGroupLayout
+    pub light_bgl: pe_gpu_abi.BindGroupLayout
+    pub sky_bgl: pe_gpu_abi.BindGroupLayout
+    pub census_bgl: pe_gpu_abi.BindGroupLayout
+    pub survey_bgl: pe_gpu_abi.BindGroupLayout
+    pub integrate_bgl: pe_gpu_abi.BindGroupLayout
+    pub motion_bgl: pe_gpu_abi.BindGroupLayout
+    pub resolve_bgl: pe_gpu_abi.BindGroupLayout
+    pub draw_bgl: pe_gpu_abi.BindGroupLayout
+
     pub noise_pipe: pe_gpu_abi.ComputePipeline
     pub shape_pipe: pe_gpu_abi.ComputePipeline
     pub light_pipe: pe_gpu_abi.ComputePipeline
@@ -278,7 +324,19 @@ pub struct AtmosphereRenderInst {
     pub resolve_pipe: pe_gpu_abi.RenderPipeline
     pub draw_pipe: pe_gpu_abi.RenderPipeline
 
-    // Bind groups
+    // Explicit per-pass bind groups
+    pub depth_standin_tex: pe_gpu_abi.Texture
+    pub depth_standin_view: pe_gpu_abi.TextureView
+    pub noise_bg: pe_gpu_abi.BindGroup
+    pub shape_bg: pe_gpu_abi.BindGroup
+    pub light_bg: pe_gpu_abi.BindGroup
+    pub sky_bg: pe_gpu_abi.BindGroup
+    pub census_bg: pe_gpu_abi.BindGroup
+    pub survey_bg: pe_gpu_abi.BindGroup
+    pub integrate_bg: pe_gpu_abi.BindGroup
+    pub motion_bg: pe_gpu_abi.BindGroup
+    pub resolve_bg: pe_gpu_abi.BindGroup
+    pub draw_bg: pe_gpu_abi.BindGroup
     pub storm_compute_bg: pe_gpu_abi.BindGroup
     pub storm_render_bg: pe_gpu_abi.BindGroup
 
@@ -334,30 +392,84 @@ priv fn mk_scene_copy(
     (tex, view)
 }
 
-priv fn mk_cs_pipe(mut device: pe_gpu_abi.GpuDevice, label: str, wgsl: str) -> pe_gpu_abi.ComputePipeline fails { pe_plugin.PluginError } {
+priv fn mk_cs_pipe_standalone(
+    mut device: pe_gpu_abi.GpuDevice,
+    label: str,
+    bgl: pe_gpu_abi.BindGroupLayout,
+    wgsl: str,
+) -> pe_gpu_abi.ComputePipeline fails { pe_plugin.PluginError } {
+    let pl = device.create_pipeline_layout([bgl]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
     let m = device.create_shader_module(label, wgsl) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    device.create_compute_pipeline(0u32, m, "cs_main", true) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    device.create_compute_pipeline(pl.id, m, "cs_main", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 }
 
-priv fn mk_storm_bind_groups(
+priv fn mk_cs_pipe_linked(
     mut device: pe_gpu_abi.GpuDevice,
-    storm: pe_gpu_abi.Buffer,
-    shape_pipe: pe_gpu_abi.ComputePipeline,
-    resolve_pipe: pe_gpu_abi.RenderPipeline,
-) -> (pe_gpu_abi.BindGroup, pe_gpu_abi.BindGroup) fails { pe_plugin.PluginError } {
-    let entries: [pe_gpu_abi.BindGroupEntry; 1] = [
-        pe_gpu_abi.BindGroupEntry {
-            binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: storm.id,
-            offset: 0u32, size: storm.size.to_u32(),
-        },
-    ]
-    let cbg = device.create_bind_group(shape_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, entries) catch {
+    label: str,
+    frame_bgl: pe_gpu_abi.BindGroupLayout,
+    pass_bgl: pe_gpu_abi.BindGroupLayout,
+    wgsl: str,
+) -> pe_gpu_abi.ComputePipeline fails { pe_plugin.PluginError } {
+    let pl = device.create_pipeline_layout([frame_bgl, pass_bgl]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let m = device.create_shader_module(label, wgsl) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    device.create_compute_pipeline(pl.id, m, "cs_main", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+}
+
+priv fn mk_explicit_bg(
+    mut device: pe_gpu_abi.GpuDevice,
+    bgl: pe_gpu_abi.BindGroupLayout,
+    entries: [pe_gpu_abi.BindGroupEntry],
+) -> pe_gpu_abi.BindGroup fails { pe_plugin.PluginError } {
+    device.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, entries) catch {
         e => fail pe_plugin.PluginError.GpuFailed { inner: e }
     }
-    let rbg = device.create_bind_group(resolve_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, entries) catch {
-        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
-    }
-    (cbg, rbg)
+}
+
+priv fn AtmosphereRenderInst.rebuild_storm_bind_groups(
+    mut inst: AtmosphereRenderInst,
+    mut device: pe_gpu_abi.GpuDevice,
+) fails { pe_plugin.PluginError } {
+    inst.shape_bg = mk_explicit_bg(mut device, inst.shape_bgl, [
+        bg_buf(0u32, inst.storm), bg_buf(1u32, inst.storm_cache),
+        bg_tex(2u32, inst.noise_3d_view), bg_sam(3u32, inst.linear_clamp), bg_tex(4u32, inst.shape_3d_view),
+    ])?
+    inst.light_bg = mk_explicit_bg(mut device, inst.light_bgl, [
+        bg_buf(0u32, inst.storm), bg_buf(1u32, inst.storm_cache),
+        bg_tex(2u32, inst.shape_3d_view), bg_sam(3u32, inst.linear_clamp), bg_tex(4u32, inst.light_3d_view),
+    ])?
+    inst.sky_bg = mk_explicit_bg(mut device, inst.sky_bgl, [
+        bg_buf(0u32, inst.storm), bg_tex(1u32, inst.dome_view),
+    ])?
+    inst.census_bg = mk_explicit_bg(mut device, inst.census_bgl, [
+        bg_buf(0u32, inst.storm), bg_tex(1u32, inst.light_3d_view), bg_sam(2u32, inst.linear_clamp),
+        bg_buf(3u32, inst.storm_stats), bg_buf(4u32, inst.storm_receivers), bg_buf(5u32, inst.storm_cache),
+    ])?
+    inst.survey_bg = mk_explicit_bg(mut device, inst.survey_bgl, [
+        bg_buf(0u32, inst.storm), bg_tex(1u32, inst.light_3d_view), bg_sam(2u32, inst.linear_clamp),
+        bg_tex(3u32, inst.scene_copy_view), bg_tex(4u32, inst.depth_standin_view),
+        bg_tex(5u32, inst.plan_view), bg_tex(6u32, inst.layers_view), bg_tex(7u32, inst.mask_view),
+    ])?
+    inst.integrate_bg = mk_explicit_bg(mut device, inst.integrate_bgl, [
+        bg_buf(0u32, inst.storm), bg_tex(1u32, inst.plan_view), bg_tex(2u32, inst.layers_view),
+        bg_tex(3u32, inst.noise_3d_view), bg_tex(4u32, inst.light_3d_view), bg_sam(5u32, inst.linear_clamp),
+        bg_tex(6u32, inst.metrics_view), bg_tex(7u32, inst.radiance_view),
+    ])?
+    inst.motion_bg = mk_explicit_bg(mut device, inst.motion_bgl, [
+        bg_buf(0u32, inst.storm), bg_buf(1u32, inst.storm_travel), bg_tex(2u32, inst.mask_view),
+        bg_tex(3u32, inst.depth_standin_view), bg_buf(4u32, inst.storm_sprites), bg_buf(5u32, inst.storm_stats),
+    ])?
+    inst.resolve_bg = mk_explicit_bg(mut device, inst.resolve_bgl, [
+        bg_buf(0u32, inst.storm), bg_tex(1u32, inst.radiance_view), bg_tex(2u32, inst.metrics_view),
+        bg_tex(3u32, inst.scene_copy_view), bg_tex(4u32, inst.depth_standin_view),
+        bg_tex(5u32, inst.noise_3d_view), bg_tex(6u32, inst.mask_view), bg_sam(7u32, inst.linear_clamp),
+        bg_tex(8u32, inst.dome_view), bg_sam(9u32, inst.tile_repeat),
+    ])?
+    inst.draw_bg = mk_explicit_bg(mut device, inst.draw_bgl, [
+        bg_buf(0u32, inst.storm), bg_tex(1u32, inst.metrics_view), bg_tex(2u32, inst.mask_view),
+        bg_buf(3u32, inst.storm_sprites), bg_tex(4u32, inst.dome_view), bg_sam(5u32, inst.linear_clamp),
+    ])?
+    inst.storm_compute_bg = inst.shape_bg
+    inst.storm_render_bg = inst.resolve_bg
 }
 
 pub fn AtmosphereRenderInst.ensure_dynamic_resources(
@@ -435,11 +547,7 @@ pub fn AtmosphereRenderInst.ensure_dynamic_resources(
     }
 
     if rebuilt {
-        let _ = device.retire_resource(inst.storm_compute_bg.lease)
-        let _ = device.retire_resource(inst.storm_render_bg.lease)
-        let (cbg, rbg) = mk_storm_bind_groups(mut device, inst.storm, inst.shape_pipe, inst.resolve_pipe)?
-        inst.storm_compute_bg = cbg
-        inst.storm_render_bg = rbg
+        inst.rebuild_storm_bind_groups(mut device)?
     }
     if reset_cache {
         inst.needs_reset = true
@@ -523,19 +631,86 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
             address_mode: 1u32, mag_filter: 1u32, min_filter: 1u32, compare_op: 0xffu32,
         }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 
-        let noise_pipe = mk_cs_pipe(mut device, "pe-atmosphere.stormNoise", WGSL_STORM_NOISE)?
-        let shape_pipe = mk_cs_pipe(mut device, "pe-atmosphere.stormShape", WGSL_STORM_SHAPE)?
-        let light_pipe = mk_cs_pipe(mut device, "pe-atmosphere.stormLight", WGSL_STORM_LIGHT)?
-        let sky_pipe = mk_cs_pipe(mut device, "pe-atmosphere.stormSky", WGSL_STORM_SKY)?
-        let census_pipe = mk_cs_pipe(mut device, "pe-atmosphere.stormCensus", WGSL_STORM_CENSUS)?
-        let survey_pipe = mk_cs_pipe(mut device, "pe-atmosphere.stormSurvey", WGSL_STORM_SURVEY)?
-        let integrate_pipe = mk_cs_pipe(mut device, "pe-atmosphere.stormIntegrate", WGSL_STORM_INTEGRATE)?
-        let motion_pipe = mk_cs_pipe(mut device, "pe-atmosphere.stormMotion", WGSL_STORM_MOTION)?
-
-        let resolve_mod = device.create_shader_module("pe-atmosphere.stormResolve", WGSL_STORM_RESOLVE) catch {
+        let depth_standin_tex = device.create_texture(gpu.TextureDesc {
+            width: 1u32, height: 1u32, format: .Depth32Float
+            usage: gpu.TextureUsage.from_bits(gpu.TEX_SAMPLED)
+        }, 1u32) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        let depth_standin_view = device.create_texture_view(depth_standin_tex, 0u32, 1u32, 0u32) catch {
             e => fail pe_plugin.PluginError.GpuFailed { inner: e }
         }
-        let resolve_pipe = device.create_render_pipeline(0u32, resolve_mod, "vs_main", "fs_main", gpu.RenderPipelineDesc {
+
+        let cs = pe_gpu_abi.STAGE_COMPUTE
+        let vs = pe_gpu_abi.STAGE_VERTEX
+        let fr = pe_gpu_abi.STAGE_FRAGMENT
+        let vf = vs | fr
+        let frame_bgl = create_plugin_frame_bgl(mut device)?
+
+        // 1. stormNoise (standalone @group(0))
+        let noise_bgl = device.create_bind_group_layout([bgl_stex2d(0u32, cs)]) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        let noise_pipe = mk_cs_pipe_standalone(mut device, "pe-atmosphere.stormNoise", noise_bgl, wgsl_storm_noise())?
+        let noise_bg = mk_explicit_bg(mut device, noise_bgl, [bg_tex(0u32, noise_3d_view)])?
+
+        // 2. stormShape (@group(0) Frame + @group(1) storm)
+        let shape_bgl = device.create_bind_group_layout([
+            bgl_storage_ro(0u32, cs), bgl_storage_ro(1u32, cs), bgl_tex2d(2u32, cs), bgl_sam(3u32, cs), bgl_stex2d(4u32, cs),
+        ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        let shape_pipe = mk_cs_pipe_linked(mut device, "pe-atmosphere.stormShape", frame_bgl, shape_bgl, wgsl_storm_shape())?
+
+        // 3. stormLight
+        let light_bgl = device.create_bind_group_layout([
+            bgl_storage_ro(0u32, cs), bgl_storage_ro(1u32, cs), bgl_tex2d(2u32, cs), bgl_sam(3u32, cs), bgl_stex2d(4u32, cs),
+        ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        let light_pipe = mk_cs_pipe_linked(mut device, "pe-atmosphere.stormLight", frame_bgl, light_bgl, wgsl_storm_light())?
+
+        // 4. stormSky
+        let sky_bgl = device.create_bind_group_layout([
+            bgl_storage_ro(0u32, cs), bgl_stex2d(1u32, cs),
+        ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        let sky_pipe = mk_cs_pipe_linked(mut device, "pe-atmosphere.stormSky", frame_bgl, sky_bgl, wgsl_storm_sky())?
+
+        // 5. stormCensus
+        let census_bgl = device.create_bind_group_layout([
+            bgl_storage_ro(0u32, cs), bgl_tex2d(1u32, cs), bgl_sam(2u32, cs),
+            bgl_storage_rw(3u32, cs), bgl_storage_rw(4u32, cs), bgl_storage_rw(5u32, cs),
+        ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        let census_pipe = mk_cs_pipe_linked(mut device, "pe-atmosphere.stormCensus", frame_bgl, census_bgl, wgsl_storm_census())?
+
+        // 6. stormSurvey
+        let survey_bgl = device.create_bind_group_layout([
+            bgl_storage_ro(0u32, cs), bgl_tex2d(1u32, cs), bgl_sam(2u32, cs), bgl_tex2d(3u32, cs),
+            bgl_depth2d(4u32, cs), bgl_stex2d(5u32, cs), bgl_stex2d(6u32, cs), bgl_stex2d(7u32, cs),
+        ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        let survey_pipe = mk_cs_pipe_linked(mut device, "pe-atmosphere.stormSurvey", frame_bgl, survey_bgl, wgsl_storm_survey())?
+
+        // 7. stormIntegrate
+        let integrate_bgl = device.create_bind_group_layout([
+            bgl_storage_ro(0u32, cs), bgl_tex2d(1u32, cs), bgl_tex2d(2u32, cs), bgl_tex2d(3u32, cs),
+            bgl_tex2d(4u32, cs), bgl_sam(5u32, cs), bgl_stex2d(6u32, cs), bgl_stex2d(7u32, cs),
+        ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        let integrate_pipe = mk_cs_pipe_linked(mut device, "pe-atmosphere.stormIntegrate", frame_bgl, integrate_bgl, wgsl_storm_integrate())?
+
+        // 8. stormMotion
+        let motion_bgl = device.create_bind_group_layout([
+            bgl_storage_ro(0u32, cs), bgl_storage_ro(1u32, cs), bgl_tex2d(2u32, cs), bgl_depth2d(3u32, cs),
+            bgl_storage_rw(4u32, cs), bgl_storage_rw(5u32, cs),
+        ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        let motion_pipe = mk_cs_pipe_linked(mut device, "pe-atmosphere.stormMotion", frame_bgl, motion_bgl, wgsl_storm_motion())?
+
+        // 9. stormResolve
+        let resolve_bgl = device.create_bind_group_layout([
+            bgl_storage_ro(0u32, fr), bgl_tex2d(1u32, fr), bgl_tex2d(2u32, fr), bgl_tex2d(3u32, fr),
+            bgl_depth2d(4u32, fr), bgl_tex2d(5u32, fr), bgl_tex2d(6u32, fr), bgl_sam(7u32, fr),
+            bgl_tex2d(8u32, fr), bgl_sam(9u32, fr),
+        ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        let resolve_pl = device.create_pipeline_layout([frame_bgl, resolve_bgl]) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        let resolve_mod = device.create_shader_module("pe-atmosphere.stormResolve", wgsl_storm_resolve()) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        let resolve_pipe = device.create_render_pipeline(resolve_pl.id, resolve_mod, "vs_main", "fs_main", gpu.RenderPipelineDesc {
             color_format: .Rgba16Float
             depth_format: .None
             vertex_stride: 0u32
@@ -544,12 +719,20 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
             depth_compare: .Always
             alpha_blend: false
             samples: 1u32
-        }, true) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        }, false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 
-        let draw_mod = device.create_shader_module("pe-atmosphere.stormDraw", WGSL_STORM_DRAW) catch {
+        // 10. stormDraw
+        let draw_bgl = device.create_bind_group_layout([
+            bgl_storage_ro(0u32, vf), bgl_tex2d(1u32, vs), bgl_tex2d(2u32, vs),
+            bgl_storage_ro(3u32, vs), bgl_tex2d(4u32, fr), bgl_sam(5u32, fr),
+        ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        let draw_pl = device.create_pipeline_layout([frame_bgl, draw_bgl]) catch {
             e => fail pe_plugin.PluginError.GpuFailed { inner: e }
         }
-        let draw_pipe = device.create_render_pipeline(0u32, draw_mod, "vs_main", "fs_main", gpu.RenderPipelineDesc {
+        let draw_mod = device.create_shader_module("pe-atmosphere.stormDraw", wgsl_storm_draw()) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        let draw_pipe = device.create_render_pipeline(draw_pl.id, draw_mod, "vs_main", "fs_main", gpu.RenderPipelineDesc {
             color_format: .Rgba16Float
             depth_format: .Some(.Depth32Float)
             vertex_stride: 0u32
@@ -558,9 +741,47 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
             depth_compare: .GreaterEqual
             alpha_blend: true
             samples: 1u32
-        }, true) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        }, false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 
-        let (storm_compute_bg, storm_render_bg) = mk_storm_bind_groups(mut device, storm, shape_pipe, resolve_pipe)?
+        let shape_bg = mk_explicit_bg(mut device, shape_bgl, [
+            bg_buf(0u32, storm), bg_buf(1u32, storm_cache),
+            bg_tex(2u32, noise_3d_view), bg_sam(3u32, linear_clamp), bg_tex(4u32, shape_3d_view),
+        ])?
+        let light_bg = mk_explicit_bg(mut device, light_bgl, [
+            bg_buf(0u32, storm), bg_buf(1u32, storm_cache),
+            bg_tex(2u32, shape_3d_view), bg_sam(3u32, linear_clamp), bg_tex(4u32, light_3d_view),
+        ])?
+        let sky_bg = mk_explicit_bg(mut device, sky_bgl, [
+            bg_buf(0u32, storm), bg_tex(1u32, dome_view),
+        ])?
+        let census_bg = mk_explicit_bg(mut device, census_bgl, [
+            bg_buf(0u32, storm), bg_tex(1u32, light_3d_view), bg_sam(2u32, linear_clamp),
+            bg_buf(3u32, storm_stats), bg_buf(4u32, storm_receivers), bg_buf(5u32, storm_cache),
+        ])?
+        let survey_bg = mk_explicit_bg(mut device, survey_bgl, [
+            bg_buf(0u32, storm), bg_tex(1u32, light_3d_view), bg_sam(2u32, linear_clamp),
+            bg_tex(3u32, scene_copy_view), bg_tex(4u32, depth_standin_view),
+            bg_tex(5u32, plan_view), bg_tex(6u32, layers_view), bg_tex(7u32, mask_view),
+        ])?
+        let integrate_bg = mk_explicit_bg(mut device, integrate_bgl, [
+            bg_buf(0u32, storm), bg_tex(1u32, plan_view), bg_tex(2u32, layers_view),
+            bg_tex(3u32, noise_3d_view), bg_tex(4u32, light_3d_view), bg_sam(5u32, linear_clamp),
+            bg_tex(6u32, metrics_view), bg_tex(7u32, radiance_view),
+        ])?
+        let motion_bg = mk_explicit_bg(mut device, motion_bgl, [
+            bg_buf(0u32, storm), bg_buf(1u32, storm_travel), bg_tex(2u32, mask_view),
+            bg_tex(3u32, depth_standin_view), bg_buf(4u32, storm_sprites), bg_buf(5u32, storm_stats),
+        ])?
+        let resolve_bg = mk_explicit_bg(mut device, resolve_bgl, [
+            bg_buf(0u32, storm), bg_tex(1u32, radiance_view), bg_tex(2u32, metrics_view),
+            bg_tex(3u32, scene_copy_view), bg_tex(4u32, depth_standin_view),
+            bg_tex(5u32, noise_3d_view), bg_tex(6u32, mask_view), bg_sam(7u32, linear_clamp),
+            bg_tex(8u32, dome_view), bg_sam(9u32, tile_repeat),
+        ])?
+        let draw_bg = mk_explicit_bg(mut device, draw_bgl, [
+            bg_buf(0u32, storm), bg_tex(1u32, metrics_view), bg_tex(2u32, mask_view),
+            bg_buf(3u32, storm_sprites), bg_tex(4u32, dome_view), bg_sam(5u32, linear_clamp),
+        ])?
         let clouds = CloudRenderState.create(mut device, false)?
 
         AtmosphereRenderInst {
@@ -576,9 +797,14 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
             plan_tex, plan_view, layers_tex, layers_view, mask_tex, mask_view,
             metrics_tex, metrics_view, radiance_tex, radiance_view, dome_tex, dome_view,
             linear_clamp, tile_repeat,
+            frame_bgl, noise_bgl, shape_bgl, light_bgl, sky_bgl, census_bgl,
+            survey_bgl, integrate_bgl, motion_bgl, resolve_bgl, draw_bgl,
             noise_pipe, shape_pipe, light_pipe, sky_pipe, census_pipe,
             survey_pipe, integrate_pipe, motion_pipe, resolve_pipe, draw_pipe,
-            storm_compute_bg, storm_render_bg, clouds,
+            depth_standin_tex, depth_standin_view,
+            noise_bg, shape_bg, light_bg, sky_bg, census_bg,
+            survey_bg, integrate_bg, motion_bg, resolve_bg, draw_bg,
+            storm_compute_bg: shape_bg, storm_render_bg: resolve_bg, clouds,
             active: false, noise_ready: false, needs_reset: true, last_tick: .None,
             passes_encoded: 0u64, last_sky_updates: 0u32,
         }
@@ -669,7 +895,7 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
                 if !inst.noise_ready {
                     enc.begin_compute_pass("pe-atmosphere.stormNoise")
                     enc.set_compute_pipeline(inst.noise_pipe)
-                    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.storm_compute_bg, no_dyn)
+                    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.noise_bg, no_dyn)
                     enc.dispatch_workgroups(64u32, 64u32, 1u32)
                     enc.end_compute_pass()
                     inst.noise_ready = true
@@ -677,19 +903,19 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
                 }
                 enc.begin_compute_pass("pe-atmosphere.stormShape")
                 enc.set_compute_pipeline(inst.shape_pipe)
-                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.storm_compute_bg, no_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, inst.shape_bg, no_dyn)
                 enc.dispatch_workgroups(64u32, 40u32, inst.cloud_atlas_slots)
                 enc.end_compute_pass()
 
                 enc.begin_compute_pass("pe-atmosphere.stormLight")
                 enc.set_compute_pipeline(inst.light_pipe)
-                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.storm_compute_bg, no_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, inst.light_bg, no_dyn)
                 enc.dispatch_workgroups(64u32, 40u32, inst.cloud_atlas_slots)
                 enc.end_compute_pass()
 
                 enc.begin_compute_pass("pe-atmosphere.stormSky")
                 enc.set_compute_pipeline(inst.sky_pipe)
-                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.storm_compute_bg, no_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, inst.sky_bg, no_dyn)
                 enc.dispatch_workgroups(16u32, 8u32, 1u32)
                 enc.end_compute_pass()
 
@@ -698,7 +924,7 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
                 let census_groups = (clamped_slots + 31u32) / 32u32
                 enc.begin_compute_pass("pe-atmosphere.stormCensus")
                 enc.set_compute_pipeline(inst.census_pipe)
-                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.storm_compute_bg, no_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, inst.census_bg, no_dyn)
                 enc.dispatch_workgroups(census_groups, 1u32, 1u32)
                 enc.end_compute_pass()
 
@@ -709,13 +935,13 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
             .SkyAndAtmosphere => {
                 enc.begin_compute_pass("pe-atmosphere.stormSurvey")
                 enc.set_compute_pipeline(inst.survey_pipe)
-                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.storm_compute_bg, no_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, inst.survey_bg, no_dyn)
                 enc.dispatch_workgroups(48u32, 27u32, 1u32)
                 enc.end_compute_pass()
 
                 enc.begin_compute_pass("pe-atmosphere.stormIntegrate")
                 enc.set_compute_pipeline(inst.integrate_pipe)
-                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.storm_compute_bg, no_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, inst.integrate_bg, no_dyn)
                 enc.dispatch_workgroups(192u32, 216u32, 1u32)
                 enc.end_compute_pass()
 
@@ -730,7 +956,7 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
                     depth_clear: 0.0f32
                 })
                 enc.set_render_pipeline(inst.resolve_pipe)
-                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, inst.storm_render_bg, no_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.resolve_bg, no_dyn)
                 enc.draw(3u32, 1u32, 0u32, 0u32)
                 enc.end_render_pass()
                 inst.passes_encoded += 3u64
@@ -739,7 +965,7 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
             .Translucent => {
                 enc.begin_compute_pass("pe-atmosphere.stormMotion")
                 enc.set_compute_pipeline(inst.motion_pipe)
-                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.storm_compute_bg, no_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, inst.motion_bg, no_dyn)
                 enc.dispatch_workgroups((inst.sprite_count + 63u32) / 64u32, 1u32, 1u32)
                 enc.end_compute_pass()
 
@@ -752,7 +978,7 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
                     depth_clear: 0.0f32
                 })
                 enc.set_render_pipeline(inst.draw_pipe)
-                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, inst.storm_render_bg, no_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.draw_bg, no_dyn)
                 enc.draw(6u32, inst.sprite_count, 0u32, 0u32)
                 enc.end_render_pass()
                 inst.passes_encoded += 2u64
@@ -778,6 +1004,7 @@ pub impl pe_plugin.RenderPlugin<AtmosphereState, AtmosphereRenderInst> for Atmos
             inst.scene_copy = tex
             inst.scene_copy_view = view
             inst.scene_copy_extent = [cw, ch]
+            inst.rebuild_storm_bind_groups(mut device)?
         }
     }
 }

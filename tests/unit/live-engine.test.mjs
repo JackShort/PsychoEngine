@@ -78,3 +78,26 @@ test('a call runs by itself while no process stays, and a new one is found',asyn
   assert.deepEqual(await engine.call('a',{}),{by:'command'})
   assert.equal(ran.filter(argv=>argv[0]==='__stay').length,4)
 })
+
+test('Studio returns every named-service edit to its owner and never retries a refusal elsewhere',async()=>{
+  const address=place()
+  const {ran,run}=commands(()=>null)
+  const owner=await resident(address,request=>{
+    const reply={api:1,id:request.id,actor:request.actor}
+    if(request.op==='scene.patch')return {...reply,error:{code:'invalid_request',message:'revision refused'}}
+    if(request.op==='bad.id')return {...reply,id:0,result:{incorrect:true}}
+    if(request.op==='bad.actor')return {...reply,actor:'other',result:{incorrect:true}}
+    return {...reply,result:{revision:'first'}}
+  })
+  const engine=createEngine({service:{socket:address},bin:'engine',actor:'author',session:'my-session',run})
+  try{
+    await engine.ready()
+    assert.deepEqual(await engine.call('session.attach',{session:'later'}),{revision:'first'})
+    assert.equal(owner.asked[0].args.session,'my-session')
+    assert.equal(owner.asked[0].actor,'author')
+    await assert.rejects(engine.call('scene.patch',{requestKey:'patch'}),/revision refused/)
+    for(const op of ['bad.id','bad.actor'])await assert.rejects(engine.call(op,{}),/unavailable/)
+  }finally{await owner.close()}
+  await assert.rejects(engine.call('scene.patch',{requestKey:'closed'}),/unavailable/)
+  assert.deepEqual(ran,[])
+})

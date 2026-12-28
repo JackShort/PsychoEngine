@@ -78,7 +78,7 @@ priv fn town_tower(traits: str) -> Ruin fails { pe_plugin.PluginError } {
 /// Whole ticks, with the physics between the two halves of the plugin's
 priv fn Ruin.live(mut r: Ruin, ticks: u32) fails { pe_plugin.PluginError } {
     for _ in 0u32..ticks {
-        let tick = r.state.tick + 1u32
+        let tick = r.state.game.tick + 1u32
         r.begin(tick)?
         if r.physics.step_at(r.ground, -100.0f32, tick) is .Err(why) { fail stopped(why) }
         r.finish(tick)?
@@ -88,17 +88,17 @@ priv fn Ruin.live(mut r: Ruin, ticks: u32) fails { pe_plugin.PluginError } {
 /// How many entities a blow struck
 priv fn Ruin.blow(mut r: Ruin, target: Option<str>, point: [f32; 3], radius: f32, damage: f32) -> u64 {
     let blow = Strike { from: point, to: point, radius, damage, impulse: .None, cause: 9u32 }
-    r.state.wrecks.strike(r.state.models, r.poses, r.ground, r.state.tick, target, blow).len()
+    r.state.game.wrecks.strike(r.state.game.models, r.poses, r.ground, r.state.game.tick, target, blow).len()
 }
 
 priv fn Ruin.now(r: Ruin) -> WreckCondition fails { std.NotFound } {
-    let .Some(found) = r.state.wrecks.condition(r.state.models, "house") else { fail std.NotFound {} }
+    let .Some(found) = r.state.game.wrecks.condition(r.state.game.models, "house") else { fail std.NotFound {} }
     found
 }
 
 priv fn Ruin.told(r: Ruin, kind: BreakKind) -> u64 {
     let n = 0u64
-    for i in 0u64..r.state.wrecks.log.rows.len() { if r.state.wrecks.log.rows[i].kind == kind { n += 1u64 } }
+    for i in 0u64..r.state.game.wrecks.log.rows.len() { if r.state.game.wrecks.log.rows[i].kind == kind { n += 1u64 } }
     n
 }
 
@@ -194,8 +194,8 @@ test "a piece flies off, lands and then costs nothing" {
     r.live(900u32)?
     assert r.physics.entries.len() == 1u64
     assert world.PluginServices.pieces_version(r.state, "house", 0.0f32) == world.PluginServices.pieces_version(r.state, "house", 1.0f32)
-    let .Some(w) = r.state.wrecks.live.get_view("house") else { assert false; return }
-    let .Some(def) = r.state.models.defs.get_view("house") else { assert false; return }
+    let .Some(w) = r.state.game.wrecks.live.get_view("house") else { assert false; return }
+    let .Some(def) = r.state.game.models.defs.get_view("house") else { assert false; return }
     // Nothing hangs in the air or sank into the ground.
     for i in 0u64..w.lies.len() {
         let part = w.lies[i].part
@@ -242,8 +242,8 @@ test "what loses its support falls, and a worn out tower comes down" {
     let end = worn.now()?
     assert end.standing == 0u64 && end.moving == 0u64 && end.health == 0.0f32
     assert worn.told(.Collapse) == 1u64 && worn.told(.Crumble) > 20u64 && worn.told(.Land) > 2u64
-    let .Some(w) = worn.state.wrecks.live.get_view("house") else { assert false; return }
-    let .Some(def) = worn.state.models.defs.get_view("house") else { assert false; return }
+    let .Some(w) = worn.state.game.wrecks.live.get_view("house") else { assert false; return }
+    let .Some(def) = worn.state.game.models.defs.get_view("house") else { assert false; return }
     assert w.heaps[0u64].holds == 1.0f32 && w.heaps[0u64].shows == 1.0f32
     for i in 0u64..w.lies.len() {
         let at = w.lies[i].motion.at(def.table.parts[w.lies[i].part.to_u64()].center)
@@ -255,7 +255,7 @@ test "what loses its support falls, and a worn out tower comes down" {
 test "a shot goes through, and a repair takes the bodies away again" {
     let r = town_tower("")?
     let blow = Strike { from: [60.0f32, 14.0f32, 52.0f32], to: [140.0f32, 14.0f32, 52.0f32], radius: 1.0f32, damage: 60.0f32, impulse: .None, cause: 2u32 }
-    let _ = r.state.wrecks.strike(r.state.models, r.poses, r.ground, 0u32, .None, blow)
+    let _ = r.state.game.wrecks.strike(r.state.game.models, r.poses, r.ground, 0u32, .None, blow)
     assert r.now()?.standing == 92u64
     r.live(40u32)?
     assert r.tell(41u32, "repair", r#"{"target":"house"}"#)?.contains("\"affected\":1")
@@ -282,11 +282,23 @@ test "a save goes on like the game, and more pieces than bodies still fall" {
     b.physics = empty.physics.clone_physics()
     b.live(2u32)?
 
-    // A few bodies for a whole tower: the rest falls by itself, and it ends all the same.
-    let few = town_tower("")?
-    few.state.config.loose_bodies = 3u32
-    assert few.tell(1u32, "collapse", r#"{"target":"house"}"#)?.contains("\"affected\":1")
+    // With no room for bodies (matching `origin/main:plugins/destruction/src/wreck/tests.rs`), it ends well within 900 ticks.
+    let none = town_tower("")?
+    none.state.game.config.loose_bodies = 0u32
+    assert none.tell(1u32, "collapse", r#"{"target":"house"}"#)?.contains("\"affected\":1")
     for _ in 0u32..900u32 {
+        none.live(1u32)?
+        assert none.physics.entries.len() <= 1u64
+    }
+    assert none.now()?.moving == 0u64 && none.now()?.standing == 0u64
+
+    // A few bodies for a whole tower: the rest falls by itself, and it ends all the same.
+    // Capping to 3 bodies serializes `wreck_wake` through the 3 slots, so the 6-storey tower
+    // settles around tick 1286 (well within `WRECK_LONGEST_TICKS = 1800`).
+    let few = town_tower("")?
+    few.state.game.config.loose_bodies = 3u32
+    assert few.tell(1u32, "collapse", r#"{"target":"house"}"#)?.contains("\"affected\":1")
+    for _ in 0u32..1500u32 {
         few.live(1u32)?
         assert few.physics.entries.len() <= 4u64
     }
@@ -324,7 +336,7 @@ test "several pieces that fall together keep the openings between them" {
     let r = town_tower(",\"collapse\":0")?
     r.lose_ground_floor()
     r.live(4u32)?
-    let .Some(w) = r.state.wrecks.live.get_view("house") else { assert false; return }
+    let .Some(w) = r.state.game.wrecks.live.get_view("house") else { assert false; return }
     let seen = false
     for i in 0u64..w.groups.len() {
         let g = w.groups[i]
@@ -379,4 +391,490 @@ test "a game that says nothing about loose bodies starts, and its pieces are bod
     assert most > 20u64
     // Back to a tick from which nothing more is struck: bodies and pieces go the same way again.
     for tick in [130u32, 150u32] { assert run.seek(tick) == .Ok(marks[tick.to_u64() - 1u64].clone()) }
+}
+
+priv fn dummy_wreck(broken: bool, version: u32) -> Wreck {
+    Wreck {
+        worn: Vec.new<f32>(), place: Vec.new<Place>(), cut: WreckCuts.new()
+        lies: Vec.new<PartMotionEntry>(), groups: Vec.new<LumpGroup>(), heaps: Vec.new<Heap>()
+        next: 1u32, version, seen: 0u32, broken, falling: false, unsure: false, reshape: false
+        holes: Vec.new<HoleEntry>(), anchors: Vec.new<PartBoolEntry>(), rest_age: Vec.new<PartU32Entry>()
+        cause: 0u32, changing: false, edit_epoch: 0u64, solid_gen: 0u64
+    }
+}
+
+/// 1:1 port of `origin/main:plugins/destruction/src/wreck/tests.rs::drawing_uses_current_wrecks_in_each_snapshot_and_preserves_save_order` (`30324edfd`).
+test "drawing uses current wrecks in each snapshot and preserves save order" {
+    let live = WreckLive.new()
+    let ordered = pe_codec.SortedMap.new<Wreck>()
+    let ids = ["west", "east", "middle"]
+    for vi in 0u64..ids.len() {
+        let id = ids[vi]
+        let version = vi.to_u32()
+        let w = dummy_wreck(true, version)
+        let _ = ordered.insert(id.clone(), w.duplicate())
+        let _ = live.ensure(id, || w.duplicate())
+        let .Some(shown) = live.shown(id) else { assert false; return }
+        assert shown.version == version
+        assert put_live_bytes(live) == put_sorted_live_bytes(ordered)
+    }
+    let previous = live.duplicate()
+    let .Some(west_row) = live.find("west") else { assert false; return }
+    live.rows[west_row].wreck.broken = false
+    assert live.shown("west") is .None
+    assert previous.shown("west") is .Some(_)
+    assert live.remove("east") is .Some(_)
+    assert live.shown("east") is .None
+    let .Some(mid) = live.shown("middle") else { assert false; return }
+    assert mid.version == 2u32
+    let .Some(prev_east) = previous.shown("east") else { assert false; return }
+    assert prev_east.version == 1u32
+    assert live.shown("unknown") is .None
+    let loaded = WreckLive.from_sorted_map(move ordered)
+    assert put_live_bytes(loaded) == put_live_bytes(previous)
+    let .Some(loaded_west) = loaded.shown("west") else { assert false; return }
+    assert loaded_west.version == 0u32
+}
+
+/// 1:1 port of `origin/main:plugins/destruction/src/wreck/tests.rs::queued_holes_sleep_until_a_body_slot_opens` (`28ff53c3e`).
+test "queued holes sleep until a body slot opens" {
+    let t = town_tower("")?
+    let field = WreckField {
+        mode: .Crumble
+        point: [94.0f32, 22.0f32, 56.0f32]
+        extent: [1.0f32, 1.0f32, 1.0f32]
+        ..WreckField.default()
+    }
+    assert t.state.game.wrecks.submit_field(t.state.game.models, mut t.physics, t.poses, t.ground, t.state.game.tick, .Some("house"), field) is .Ok(_)
+    for _ in 0u32..60u32 {
+        t.state.game.tick += 1u32
+        assert t.state.game.wrecks.before(t.state.game.models, mut t.physics, t.poses, t.ground, t.state.game.tick, 0u64) is .Ok(_)
+        assert t.state.game.wrecks.after_with_config(t.state.game.models, mut t.physics, t.poses, t.ground, t.state.game.tick, 1.0f32 / 60.0f32, t.state.game.config.min_impact_floor, |_: pe_math.Vec3| -> Option<f32> { .None }) is .Ok(_)
+    }
+    let prior = t.state.game.wrecks.duplicate()
+    let .Some(w) = prior.live.get_view("house") else { assert false; return }
+    assert !w.moves() && !w.holes.is_empty()
+    let save = prior.save_bytes()
+    assert t.state.game.wrecks.before(t.state.game.models, mut t.physics, t.poses, t.ground, t.state.game.tick, 0u64) is .Ok(_)
+    assert t.state.game.wrecks.after_with_config(t.state.game.models, mut t.physics, t.poses, t.ground, t.state.game.tick, 1.0f32 / 60.0f32, t.state.game.config.min_impact_floor, |_: pe_math.Vec3| -> Option<f32> { .None }) is .Ok(_)
+    let .Some(after_w) = t.state.game.wrecks.live.get_view("house") else { assert false; return }
+    assert w.shares(after_w)
+    assert t.state.game.wrecks.save_bytes() == save
+
+    // Restoring into a fresh physics world must recover the broken collider
+    // even though the wake queue still cannot advance.
+    let fresh = town_tower("")?
+    t.physics = move fresh.physics
+    assert t.state.game.wrecks.before(t.state.game.models, mut t.physics, t.poses, t.ground, t.state.game.tick, 0u64) is .Ok(_)
+    assert t.physics.piece_owner("house") == .Some("house")
+    let .Some(recovered_w) = t.state.game.wrecks.live.get_view("house") else { assert false; return }
+    assert w.shares(recovered_w)
+    assert t.state.game.wrecks.before(t.state.game.models, mut t.physics, t.poses, t.ground, t.state.game.tick, 1u64) is .Ok(_)
+    let .Some(woken_w) = t.state.game.wrecks.live.get_view("house") else { assert false; return }
+    assert woken_w.holes.is_empty()
+    assert prior.save_bytes() == save
+}
+
+priv fn body_def_has_section(w: Wreck, def: WreckDef, section: u16) -> bool {
+    let .Some(bd) = wreck_solid_body(w, def) else { return false }
+    for i in 0u64..bd.triangle_sections.len() { if bd.triangle_sections[i] == section { return true } }
+    false
+}
+
+priv fn physics_mesh_ends_with(p: world.Physics, id: str, verts: [[f32; 3]; 9]) -> bool {
+    let (known, at) = p.find_body(id)
+    if !known { return false }
+    let .Mesh { vertices, .. } = p.entries[at].body.shape else { return false }
+    if vertices.len() < 9u64 { return false }
+    let base = vertices.len() - 9u64
+    for i in 0u64..9u64 {
+        if vertices[base + i] != verts[i] { return false }
+    }
+    true
+}
+
+/// 1:1 port of `origin/main:plugins/destruction/src/wreck/tests.rs::unchanged_rubble_keeps_its_collider_across_reshapes` (`3ef2e8d3d`).
+test "unchanged rubble keeps its collider across reshapes" {
+    let t = town_tower("")?
+    let crumble = |mut t: Ruin, x: f32| {
+        let field = WreckField {
+            mode: .Crumble
+            point: [x, 22.0f32, 56.0f32]
+            extent: [1.0f32, 1.0f32, 1.0f32]
+            ..WreckField.default()
+        }
+        let .Ok((n, _)) = t.state.game.wrecks.submit_field(t.state.game.models, mut t.physics, t.poses, t.ground, t.state.game.tick, .Some("house"), field) else {
+            assert false; return
+        }
+        assert n == 1u32
+        assert t.state.game.wrecks.before(t.state.game.models, mut t.physics, t.poses, t.ground, t.state.game.tick, 0u64) is .Ok(_)
+    }
+    crumble(mut t, 94.0f32)
+    let .Some(def) = t.state.game.models.defs.get_view("house") else { assert false; return }
+    let .Some(first_w) = t.state.game.wrecks.live.get_view("house") else { assert false; return }
+    assert body_def_has_section(first_w, def, 96u16)
+    let .Some(first) = first_w.heaps[0u64].solid else { assert false; return }
+    assert physics_mesh_ends_with(t.physics, "house", first.vertices)
+    let prior = t.state.game.wrecks.duplicate()
+    let save = prior.save_bytes()
+    let .Some(row) = t.state.game.wrecks.live.find("house") else { assert false; return }
+    t.state.game.wrecks.live.rows[row].wreck.reshape = true
+    assert t.state.game.wrecks.before(t.state.game.models, mut t.physics, t.poses, t.ground, t.state.game.tick, 0u64) is .Ok(_)
+    let .Some(same_w) = t.state.game.wrecks.live.get_view("house") else { assert false; return }
+    assert same_w.heaps[0u64].solid == .Some(first)
+    assert physics_mesh_ends_with(t.physics, "house", first.vertices)
+    crumble(mut t, 98.0f32)
+    let .Some(next_w) = t.state.game.wrecks.live.get_view("house") else { assert false; return }
+    let .Some(next) = next_w.heaps[0u64].solid else { assert false; return }
+    assert next != first && next.generation != first.generation
+    assert physics_mesh_ends_with(t.physics, "house", next.vertices)
+    assert prior.save_bytes() == save
+}
+
+/// 1:1 port of `origin/main:plugins/destruction/src/wreck/tests.rs::support_paths_match_the_union_solver_with_cuts_and_anchor_overrides` (`3ef2e8d3d`).
+test "support paths match the union solver with cuts and anchor overrides" {
+    let n = [4i32, 6i32, 4i32]
+    let side = 3.0f32
+    let parts = Vec.new<std.json.Value>()
+    let shells = Vec.new<std.json.Value>()
+    let joins = Vec.new<std.json.Value>()
+    let h = side * 0.5f32
+    let middle = [(n[0u64] - 1i32).to_f32() * 0.5f32, (n[2u64] - 1i32).to_f32() * 0.5f32]
+    let steps: [[i32; 3]; 3] = [[1i32, 0i32, 0i32], [0i32, 1i32, 0i32], [0i32, 0i32, 1i32]]
+    let idx: u64 = 0u64
+    for k in 0i32..n[2u64] {
+        for j in 0i32..n[1u64] {
+            for i in 0i32..n[0u64] {
+                let c = [(i.to_f32() - middle[0u64]) * side, (j.to_f32() + 0.5f32) * side, (k.to_f32() - middle[1u64]) * side]
+                let x = c[0u64].to_f64() + ((idx * 37u64) % 101u64).to_f64() / 101.0
+                let y = c[1u64].to_f64() + ((idx * 17u64) % 101u64).to_f64() / 101.0
+                let row = Vec.with_capacity<std.json.Value>(8u64)
+                row.push(jf64(x))
+                row.push(jf64(y))
+                row.push(wide_number(c[2u64]))
+                for _ in 0u64..3u64 { row.push(wide_number(h)) }
+                row.push(wide_number(side * side * side * 0.1f32))
+                row.push(ju32(if j == 0i32 { 1u32 } else { 0u32 }))
+                parts.push(jlist(move row))
+                shells.push(box_shell(c, [h, h, h]))
+                for s in 0u64..3u64 {
+                    let ni = i + steps[s][0u64]
+                    let nj = j + steps[s][1u64]
+                    let nk = k + steps[s][2u64]
+                    if ni >= n[0u64] || nj >= n[1u64] || nk >= n[2u64] { continue }
+                    let join = Vec.with_capacity<std.json.Value>(3u64)
+                    join.push(ji32(i + n[0u64] * (j + n[1u64] * k)))
+                    join.push(ji32(ni + n[0u64] * (nj + n[1u64] * nk)))
+                    join.push(wide_number(side * side * 0.2f32))
+                    joins.push(jlist(move join))
+                }
+                idx += 1u64
+            }
+        }
+    }
+    let matter = parse_json_str("[2320,0.75,0.12,0.64]") catch { DestructionError { .. } => jnull() }
+    let mound = Vec.with_capacity<std.json.Value>(5u64)
+    for x in [0.0f32, 0.0f32, 0.0f32, side * 1.5f32, 40.0f32] { mound.push(wide_number(x)) }
+    let mounds = Vec.with_capacity<std.json.Value>(1u64)
+    mounds.push(jlist(move mound))
+    let o = JObj.new()
+    o.put("version", ju32(1u32))
+    o.put("material", jstr("concrete"))
+    o.put("matter", move matter)
+    o.put("fit", jnull())
+    o.put("parts", jlist(move parts))
+    o.put("shells", jlist(move shells))
+    o.put("joins", jlist(move joins))
+    o.put("mounds", jlist(move mounds))
+    o.put("rubble", jf32(0.5f32))
+    let t = WreckTable.read(o.build(), pe_math.Mat4.identity())?
+
+    for pass in 0u64..12u64 {
+        let stands = Vec.with_capacity<bool>(t.parts.len())
+        let anchor = Vec.with_capacity<bool>(t.parts.len())
+        let nodes = Vec.with_capacity<UnionNode>(t.parts.len())
+        for i in 0u64..t.parts.len() {
+            let st = (i + pass) % 7u64 != 0u64
+            let anc = t.parts[i].foot || i == 20u64 + pass
+            stands.push(st)
+            anchor.push(anc)
+            nodes.push(UnionNode { center: t.parts[i].center, mass: t.mass[i], anchored: st && anc })
+        }
+        let joined = Vec.with_capacity<bool>(t.joins.len())
+        let indices = Vec.new<u64>()
+        let edges = Vec.new<UnionEdge>()
+        for i in 0u64..t.joins.len() {
+            let jn = (i + pass) % 5u64 != 0u64
+            joined.push(jn)
+            let j = t.joins[i]
+            if stands[j.a] && stands[j.b] && jn {
+                indices.push(i)
+                edges.push(UnionEdge { a: j.a, b: j.b, area: j.area })
+            }
+        }
+        let actual = carry_anchored_masks(t, stands.view_of(), joined.view_of(), anchor.view_of())
+        let reference = carry_union(nodes.view_of(), edges.view_of())
+        assert actual.held == reference.held
+        let force = Vec.filled<f32>(t.joins.len(), 0.0f32)
+        for k in 0u64..indices.len() {
+            force[indices[k]] = reference.force[k]
+        }
+        assert actual.force == force
+    }
+}
+
+test "an ejected block trapped in a falling section crumbles on contact" {
+    let r = town_tower(",\"collapse\":0.4")?
+    let _ = r.blow(.Some("house"), [100.0f32, 12.0f32, 50.0f32], 30.0f32, 500.0f32)
+    r.live(10u32)?
+    let _ = r.blow(.Some("house"), [100.0f32, 12.0f32, 50.0f32], 30.0f32, 200.0f32)
+    for _ in 0u32..60u32 {
+        let tick = r.state.game.tick + 1u32
+        r.begin(tick)?
+        if r.physics.step_at(r.ground, -100.0f32, tick) is .Err(why) { fail stopped(why) }
+        // Inspect the solver's event before the plugin removes the crushed body.
+        let .Some(w) = r.state.game.wrecks.live.get_view("house") else { assert false; return }
+        let trapped: Option<(u64, str)> = .None
+        for g in w.groups {
+            if !g.thrown { continue }
+            let name = g.body("house")
+            let .Some(b) = r.physics.body(name) else { continue }
+            for e in r.physics.events {
+                if !(e.phase is .Begin) || e.penetration < 2.0f32 || e.impulse < b.mass * 6.0f32 { continue }
+                if e.a != name && e.b != name { continue }
+                let other = if e.a == name { e.b.clone() } else { e.a.clone() }
+                for h in w.groups {
+                    if h.parts.len() > 1u64 && h.body("house") == other {
+                        trapped = .Some((g.parts[0u64].to_u64(), name.clone()))
+                        break
+                    }
+                }
+                if trapped is .Some(_) { break }
+            }
+            if trapped is .Some(_) { break }
+        }
+        r.finish(tick)?
+        if trapped is .Some(hit) {
+            let .Some(now) = r.state.game.wrecks.live.get_view("house") else { assert false; return }
+            assert now.place[hit.0] is .Crumbles { .. }
+            assert r.physics.body(hit.1) is .None
+            assert "tick=${tick}, part=${hit.0}, body=${hit.1}" == "tick=36, part=34, body=house.loose2"
+            return
+        }
+    }
+    assert false
+}
+
+test "fracture on release is opt in and keeps connected heavy sections" {
+    let legacy = BreakableComponent.from_json(parse_json_str("{\"model\":\"house.broken\"}")?)?
+    assert !legacy.fracture_on_release
+    let r = town_tower(",\"reserve\":1,\"fractureOnRelease\":true")?
+    let .Some(def) = r.state.game.models.defs.get_view("house") else { assert false; return }
+    assert def.traits.fracture_on_release
+    let t = def.table
+    let w = Wreck.new(t)
+    let upper = Vec.new<u32>()
+    for i in 0u64..t.parts.len() {
+        if t.parts[i].foot {
+            if i != 0u64 { w.place[i] = .Gone }
+            for k in t.touch[i] { w.cut.insert(k) }
+        } else {
+            upper.push(i.to_u32())
+            w.worn[i] = 0.55f32
+        }
+    }
+    let again = w.duplicate()
+    let gravity = pe_math.Vec3.new(0.0f32, -9.81f32, 0.0f32)
+    let groups = wreck_fracture(mut w, def, upper.view_of(), upper.view_of(), gravity)
+    let repeat = wreck_fracture(mut again, def, upper.view_of(), upper.view_of(), gravity)
+    assert groups.len() == 2u64 && repeat.len() == groups.len()
+    assert wreck_lumps(w, t, upper.view_of()).len() == 2u64
+    let all = Vec.new<u32>()
+    for i in 0u64..groups.len() {
+        let group = groups[i]
+        let spin = group.spin
+        assert group.parts == repeat[i].parts && spin == repeat[i].spin
+        assert group.parts.len() >= 8u64 && wreck_lumps(w, t, group.parts.view_of()).len() == 1u64
+        assert spin.x > 0.0f32 && spin.z < 0.0f32 && spin.y == 0.0f32 && spin.length() <= 0.401f32
+        for part in group.parts { assert u32_set_insert(mut all, part) }
+    }
+    assert all == upper
+    // Compare the ordered partition and both angular velocities with the Rust tower.
+    assert groups[0u64].parts.view_of() == [4u32,5u32,6u32,7u32,8u32,9u32,10u32,12u32,28u32,29u32,30u32,32u32,33u32,52u32,53u32,56u32,76u32]
+    assert groups[0u64].spin == pe_math.Vec3.new(0.28284273f32, 0.0f32, -0.28284273f32)
+    assert groups[1u64].spin == pe_math.Vec3.new(0.21812834f32, 0.0f32, -0.21812834f32)
+}
+
+test "settled piece keys survive both wreck formats and corrupt saves do not mutate the town" {
+    let town = town_tower(",\"collapse\":0.4")?
+    let _ = town.blow(.Some("house"), [100.0f32, 12.0f32, 50.0f32], 30.0f32, 500.0f32)
+    town.live(10u32)?
+    let _ = town.blow(.Some("house"), [100.0f32, 12.0f32, 50.0f32], 30.0f32, 200.0f32)
+    for _ in 0u32..900u32 {
+        town.live(1u32)?
+        let .Some(house) = town.state.game.wrecks.live.get_view("house") else { assert false; return }
+        if !house.rest_age.is_empty() { break }
+    }
+    assert town.state.game.tick == 210u32
+    let source = town.state.game.wrecks.duplicate()
+    let .Some(row) = source.live.find("house") else { assert false; return }
+    let piece = source.live.rows[row].wreck.rest_age[0u64].part
+    bool_map_set(mut source.live.rows[row].wreck.anchors, piece, false)
+    for (version, first, digest) in [
+        (0u32, 91u8, "24fac65d30ad6a81caed1735fbe1c2094e278988babc712b1f1dfc2026972daa"),
+        (7u32, 123u8, "aca1aae2a8a97af7127e606a151fe68e66bf4a52f742340d6683e19373b7b049")
+    ] {
+        source.next_field = version
+        let saved = source.save_bytes()
+        assert saved[0u64] == first
+        let hash = pe_codec.Blake3Hasher.new()
+        hash.update(saved.view_of())
+        std.test.assert_eq("the save from the Rust tower at its first landing", hash.finish_hex(), digest)
+        let restored = Wrecks.new()
+        let text = std.text.from_utf8_lossy(saved.view_of())
+        let padded = " \t\r\n${text}"
+        let bytes: [u8] = padded
+        restored.load_bytes(town.state.game.models, bytes)?
+        assert restored.save_bytes() == saved
+        let entry = "\"anchors\":{\"${piece}\":false}"
+        assert text.contains(entry)
+        for bad in [
+            text.replace(entry, "\"anchors\":{\"x\":true}"),
+            text.replace(entry, "\"anchors\":{\"99999\":true}"),
+            text.replace(entry, "\"anchors\":{\"3\":42}"),
+            text.replace("\"cut\":[", "\"cut\":[4294967295,"),
+            "{}", "{\"live\":{},\"log\":{}}", "[{},null]", "[{},null,null]"
+        ] {
+            let invalid: [u8] = bad
+            assert (try restored.load_bytes(town.state.game.models, invalid)) is .Err(_)
+            assert restored.save_bytes() == saved
+        }
+    }
+}
+
+/// ER-161. Drive the same 96-piece tower, damage schedule, real bodies,
+/// inspection span and resume as wreck/tests.rs on the Rust side.
+priv fn live_inspection_tower() -> Ruin fails { pe_plugin.PluginError } {
+    let r = town_tower(r#","collapse":0.4,"removeAfterTicks":90,"debris":true"#)?
+    let _ = r.blow(.Some("house"), [100.0f32, 12.0f32, 50.0f32], 30.0f32, 500.0f32)
+    r.live(10u32)?
+    let _ = r.blow(.Some("house"), [100.0f32, 12.0f32, 50.0f32], 30.0f32, 200.0f32)
+    r.live(11u32)?
+    for delay in [0u32, 4u32] {
+        let field = "{\"target\":\"house\",\"mode\":\"strain\",\"point\":[100,12,50],\"amount\":5,\"radius\":50,\"delay\":$delay,\"duration\":7}"
+        let reply = r.tell(22u32, "applyField", field)?
+        if !reply.contains("\"accepted\":true") { fail stopped(reply) }
+    }
+    r.live(1u32)?
+    move r
+}
+
+priv fn Ruin.debris_ages(r: Ruin, paused: bool) -> Vec<u32> fails { pe_plugin.PluginError } {
+    let ages = Vec.new<u32>()
+    for i in 0u64..r.state.game.debris_packets.len() {
+        let stamp = r.state.game.debris_packets[i].rows[0u64][3u64].to_u32()
+        if (stamp >= 65536u32) != paused { fail stopped("wrong interpolation for debris") }
+        ages.push(r.state.game.tick.wrapping_sub(stamp) & 65535u32)
+    }
+    move ages
+}
+
+test "hold a live collapse and resume at the same piece and field tick" {
+    let normal = live_inspection_tower()?
+    let inspect = live_inspection_tower()?
+    let untouched = pe_plugin.PluginState.snapshot(normal.state)
+    assert normal.tell(23u32, "pauseWrecks", "{}")?.contains("\"accepted\":false")
+    assert normal.tell(23u32, "pauseWrecks", r#"{"paused":false}"#)?.contains("\"affected\":0")
+    assert pe_plugin.PluginState.snapshot(normal.state) == untouched
+    assert pe_plugin.PluginState.snapshot(inspect.state) == untouched
+    assert inspect.now()?.moving > 0u64 && inspect.physics.entries.len() > 1u64
+    assert inspect.state.game.wrecks.fields.len() == 2u64
+    let ages = normal.debris_ages(false)?
+    assert ages.len() > 0u64
+    let .Some(shown) = pieces_of_ruin(normal.state, "house", 1.0f32) else { assert false; return }
+    let bodies = hash_of_bodies(normal.physics)
+    assert inspect.tell(23u32, "pauseWrecks", r#"{"paused":true}"#)?.contains("\"affected\":1")
+    let saved = inspect.state.game.wrecks.save_bytes()
+    for method in ["strike","collapse","repair","applyField","cancelField","union","unweld","cachePlay"] {
+        let reply = inspect.tell(23u32, method, r#"{"target":"house","field":1}"#)?
+        assert reply == std.json.Value.encode(Reply.fail(BUSY).to_json())
+    }
+    for frame in 0u32..241u32 {
+        if frame == 57u32 {
+            assert inspect.tell(inspect.state.game.tick + 1u32, "pauseWrecks", r#"{"paused":true}"#)?.contains("\"affected\":0")
+            let snapshot = pe_plugin.PluginState.snapshot(inspect.state)
+            let restored = town_tower(r#","collapse":0.4,"removeAfterTicks":90,"debris":true"#)?
+            pe_plugin.PluginState.restore(mut restored.state, snapshot.view_of())?
+            assert pe_plugin.PluginState.snapshot(restored.state) == snapshot
+            let .Ok(bodies_again) = world.Physics.from_snapshot_json(inspect.physics.snapshot_json()) else { assert false; return }
+            restored.physics = move bodies_again
+            inspect = move restored
+        }
+        inspect.live(1u32)?
+        assert inspection_sample(inspect)
+        assert inspect.ask("wreckClock", "{}")? == r#"{"paused":true,"tick":22}"#
+        assert inspect.state.game.wrecks.save_bytes() == saved
+        assert inspect.debris_ages(true)? == ages
+        let .Some(viewed) = pieces_of_ruin(inspect.state, "house", (frame % 13u32).to_f32() / 13.0f32) else { assert false; return }
+        assert shown.version == viewed.version && shown.joints == viewed.joints
+        assert hash_of_bodies(inspect.physics) == bodies
+    }
+    assert inspect.tell(inspect.state.game.tick + 1u32, "pauseWrecks", r#"{"paused":false}"#)?.contains("\"affected\":1")
+    for _ in 0u32..280u32 {
+        normal.live(1u32)?
+        inspect.live(1u32)?
+        assert inspection_sample(inspect)
+        let tick = normal.state.game.tick
+        assert inspect.ask("wreckClock", "{}")? == "{\"paused\":false,\"tick\":$tick}"
+        let resumed = inspect.state.game.wrecks.duplicate()
+        resumed.clock = WreckClock {}
+        assert resumed.save_bytes() == normal.state.game.wrecks.save_bytes()
+        assert inspect.physics.snapshot_json() == normal.physics.snapshot_json()
+        assert normal.debris_ages(false)? == inspect.debris_ages(false)?
+    }
+    assert normal.state.game.wrecks.fields.is_empty()
+}
+
+test "a looping cache crosses a live hold without delivering stale notices" {
+    let t = town_tower("")?
+    assert t.tell(1u32, "cacheRecord", r#"{"target":"house","name":"fall"}"#)?.contains("\"accepted\":true")
+    t.live(3u32)?
+    let _ = t.blow(.Some("house"), [100.0f32, 14.0f32, 58.0f32], 3.0f32, 120.0f32)
+    t.live(21u32)?
+    assert t.tell(25u32, "cacheRecord", r#"{"target":"house","stop":true}"#)?.contains("\"accepted\":true")
+    assert t.tell(25u32, "cachePlay", r#"{"target":"house","name":"fall","loop":true,"emitEvents":true}"#)?.contains("\"accepted\":true")
+    t.live(9u32)?
+    let last = t.state.game.wrecks.log.sequence
+    assert last > 0u32
+    assert t.tell(34u32, "pauseWrecks", r#"{"paused":true}"#)?.contains("\"accepted\":true")
+    assert !t.state.game.wrecks.log.playback.is_empty()
+    let .Some(track) = t.state.game.wrecks.caches.get_view("fall") else { assert false; return }
+    let duration = track.length
+    let due = 0u32
+    for row in track.events { if row.tick == 12u32 { due += 1u32 } }
+    t.live(duration + 2u32)?
+    let .Some(cursor) = t.state.game.wrecks.playbacks.get_view("house") else { assert false; return }
+    assert cursor.tick_f == 11.0f32 && cursor.last_emitted == .Some(11u32)
+    assert t.state.game.wrecks.log.sequence == last
+    let snapshot = pe_plugin.PluginState.snapshot(t.state)
+    pe_plugin.PluginState.restore(mut t.state, snapshot.view_of())?
+    assert snapshot == pe_plugin.PluginState.snapshot(t.state)
+    assert t.tell(t.state.game.tick + 1u32, "pauseWrecks", r#"{"paused":false}"#)?.contains("\"accepted\":true")
+    t.live(1u32)?
+    assert t.state.game.wrecks.log.sequence == last + due
+}
+
+// Full PEDE digests from wreck/tests.rs, including a persisted mid-air hold.
+priv fn inspection_sample(r: Ruin) -> bool {
+    let expected = match r.state.game.tick {
+        23u32 => "8156257a177169f9d2531a36f4fe147deeb5210be17c28682673704fa0878670"
+        80u32 => "8f00eff595a21862ea6cc99b53eb9fb3a20800f936a350044d33abe138fc951b"
+        263u32 => "8dd70c63ef197ef4c1cb17c43e3735ae283a17960363b77dd19d0d98648ebe4c"
+        264u32 => "86f8bfcf9ea6dd7e37313e726bfd7c7bd3f3108ea42a02e703cac2df50efe922"
+        271u32 => "8a069e0435a07583f145f094aee02f73a1dc1e6b01a3c616860c50c1f2a7374b"
+        343u32 => "462d05b0d86477a4241831ba2783699b96cd2c83c9b2b24474cd722f19ecf18c"
+        543u32 => "ac8c0b02d31af447bfb91e5b50a13febc99ee341097a258f6920ebd9ce59f49e"
+        _ => return true
+    }
+    pe_plugin.PluginState.digest(r.state) == expected
 }

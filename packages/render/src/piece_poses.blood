@@ -88,7 +88,9 @@ pub fn PoseShape.of(p: art.Piece, m: art.Model, s: art.VisualStream) -> PoseShap
         node: p.node, skin: p.skin, rest: PieceBounds { lo: pe_math.Vec3.from_array(p.min), hi: pe_math.Vec3.from_array(p.max) }, bones: []
         weights: .None, span: .None, detail: .None, reach: [], wrinkles: []
     }
-    if p.skin is .Some(skin) { shape.hang(m.rig.skins[skin].joints.len(), s, p.first, p.count) }
+    if m.page is .None {
+        if p.skin is .Some(skin) { shape.hang(m.rig.skins[skin].joints.len(), s, p.first, p.count) }
+    }
     let .Some(span) = p.morph else { return shape }
     shape.span = .Some(shifted_span(span, 0u32, 0u32))
     shape.reach = Vec.filled<PieceBounds>(span.scales.len(), PieceBounds {})
@@ -215,7 +217,25 @@ priv fn clip_time(r: world.Rig, clip: Option<u64>, seconds: f32, speed: f32, loo
 }
 
 /// A pose of a model at one moment of a clip. It stays while anybody shows it, and its room serves the next.
+/// Kept out of plain clip cache keys. Two actors can share a sample time
+/// and still stand on different moving supports or drive different targets.
+/// Sparse roots own the blended presentation. Parts only borrow it during rig evaluation.
+priv struct PoseController {
+    requested: Option<u64> = .None
+    actor: Vec<world.ActorPose> = []
+}
+
+struct ControlledPose {
+    root: u64
+    model: pe_math.Mat4
+    speed: f32
+    looping: bool
+    stats: world.RigMotion = world.RigMotion {}
+}
+
 priv struct PoseSample {
+    scheduled: bool = false
+    controls: Vec<ControlledPose> = []
     model: u32
     clip: Option<u64>
     time: f32
@@ -228,9 +248,14 @@ priv struct PoseSample {
 
 priv fn PoseSample.none(model: u32) -> PoseSample { PoseSample { model, clip: .None, time: 0.0f32, pose: world.RigPose.none(), stamps: [], turn: 0u64 } }
 
-priv fn PoseSample.fill(mut s: PoseSample, r: world.Rig, tracks: world.RigTracks) {
+priv fn PoseSample.fill(mut s: PoseSample, r: world.Rig, tracks: world.RigTracks, controllers: [PoseController]) {
+    s.scheduled = false
     // The time lies within the clip already.
     s.pose.turn_to(r, tracks, s.clip, s.time, false)
+    if !s.controls.is_empty() {
+        let stats = s.pose.controlled(r, tracks, controllers[s.controls[0u64].root].actor[0u64], s.controls[0u64].model, s.controls[0u64].speed, s.controls[0u64].looping)
+        s.controls[0u64].stats = move stats
+    }
     s.stamps.clear()
     for k in 0u64..s.pose.starts.len() {
         let end = if k + 1u64 < s.pose.starts.len() { s.pose.starts[k + 1u64] } else { s.pose.joints.len() }
@@ -254,7 +279,13 @@ priv enum PoseNeed {
 
 /// A part whose pieces are posed, with what its actor says.
 @derive(Copy)
-priv struct PosedPart {
+struct PosedPart {
+    viewmodel: bool = false
+    pivoted: bool = false
+    ordinal: u32
+    projected: Option<SkinView> = .None
+    control: Option<u64> = .None
+    missing_clip: bool = false
     model: u32
     /// Its first row among the posed pieces
     first: u32
@@ -284,6 +315,9 @@ priv struct PosedPart {
     before: Option<u32> = .None
     /// Where it stands, and where it stood when its boxes were made if the next pictures may go by these
     stood: pe_math.Mat4 = pe_math.Mat4.identity()
+    /// Parent used by this picture's pose sample. Its work group and the draw
+    /// group may reuse it without evaluating a controller for every piece.
+    parent: pe_math.Mat4 = pe_math.Mat4.identity()
     held: Option<pe_math.Mat4> = .None
     drift: Option<PoseDrift> = .None
     /// Whether it stays as it is until the state of its actor changes
@@ -296,6 +330,20 @@ priv struct PosedPart {
     /// Which of the broken models it is, and whether that shows
     rubble: Option<u32> = .None
     apart: bool = false
+}
+
+/// A single lookup into the ordered pose work for each draw group. On frames
+/// that keep old boxes without preparing a placement, draw from the live state.
+fn pose_part_for_draw(parts: [PosedPart], pieces: [PosedPiece], first: u32) -> Option<u64> {
+    if parts.is_empty() || first.to_u64() >= pieces.len() { return .None }
+    let id = pieces[first.to_u64()].part
+    if id == 0u32 || id.to_u64() > parts.len() { return .None }
+    let i = id.to_u64() - 1u64
+    if parts[i].first != first { return .None }
+    match parts[i].need {
+        .Kept | .Anew | .Pieces => .Some(i)
+        .Nothing | .Gone => .None
+    }
 }
 
 /// How often an actor is posed.
@@ -323,7 +371,8 @@ priv const POSE_LAGS: [f32; 4] = [0.25f32, 0.5f32, 0.75f32, 1.0f32]
 /// How fast a limb moves against its body when somebody walks, in body sizes a second
 priv const POSE_STRIDE: f32 = 0.7f32
 /// Parts that one task looks at, and those that one puts in place
-priv const LOOKED_PER_TASK: u64 = 128u64
+priv const LOOKED_PER_TASK: u64 = 16u64
+priv const SAMPLED_PER_TASK: u64 = 8u64
 priv const PLACED_PER_TASK: u64 = 32u64
 
 priv fn PoseBeat.pictures(b: PoseBeat, lag: f32, step: f32) -> u32 {
@@ -352,15 +401,22 @@ pub struct PiecePoses {
     pub room: u64
     /// Poses everyone for every picture, as a film needs it
     pub every_picture: bool = false
-    /// The parts that kept their pose in this picture, and how many poses it took to show the others
+    /// The parts that kept their pose in this picture, how many poses were evaluated anew,
+    /// how many reused an already-sampled pose, and how many GPU palettes were shared (`8bf227edd`).
     pub kept: u32 = 0u32
     pub made: u32 = 0u32
+    pub reused: u32 = 0u32
+    pub shared_palettes: u32 = 0u32
     /// The parts that are not posed or placed as they were in the last picture, by their numbers. All parts
     /// of an actor with posed pieces have one, counted through all of these actors.
     pub stirred: Vec<u32>
     /// The same for broken models that stand where they stood and of which only some joints have moved
     nudged: Vec<u32>
     pieces: Vec<PosedPiece>
+    /// Per-part material, visibility and shadow results. Palette addresses are
+    /// assigned only when each group publishes its own objects in actor order.
+    sections: Vec<SkinSections> = []
+    no_prepared_joints: Vec<PreparedJoint> = []
     parts: Vec<PosedPart>
     beats: Vec<PoseBeat>
     budget: u32 = POSE_BUDGET
@@ -376,9 +432,12 @@ pub struct PiecePoses {
     /// Samples of each model that nobody shows, and its pose without a clip
     spare: Vec<Vec<u32>>
     rests: Vec<Option<u32>>
-    /// The samples to be posed, and where they wait for it
+    /// Sample numbers in canonical root and part order. The pose buffers stay at their slots.
     work: Vec<u32>
-    bench: Vec<PoseSample>
+    controllers: Vec<PoseController>
+    /// Resident, visible parts assigned a new pose, including shared clips.
+    pub planned: u64 = 0u64
+    controller_count: u64 = 0u64
     known: std.Map<(u64, u32), u32>
     older: std.Map<(u64, u32), u32>
     /// The parts for the pieces of broken models, which of them hang on each row of the states, and for each
@@ -399,7 +458,7 @@ pub fn PiecePoses.new(c: SceneCast, models: [ShownModel], poses: [PoseModel]) ->
     let p = PiecePoses {
         joints: [], news: [], shapes: [], slab_room: 0u64, room: 0u64, stirred: [], nudged: [], pieces: Vec.filled<PosedPiece>(c.posed.to_u64(), PosedPiece { place: pe_math.Mat4.identity(), bounds: PieceBounds {} })
         parts: [], beats: [], woken: Vec.filled<bool>(c.controllers.len(), false), changed: [], tasks: [], samples: [], spare: [Vec.new<u32>() for _ in 0u64..models.len()]
-        rests: Vec.filled<Option<u32>>(models.len(), .None), work: [], bench: []
+        rests: Vec.filled<Option<u32>>(models.len(), .None), work: [], controllers: []
         rubbles: [], by_row: Followers.of(0u64, []), links: [Followers.of(0u64, []) for _ in 0u64..models.len()], awake: [], restless: [], yard: []
         known: std.Map.new<(u64, u32), u32>(), older: std.Map.new<(u64, u32), u32>(), palettes: std.Map.new<(u32, u32), u32>()
     }
@@ -410,7 +469,10 @@ pub fn PiecePoses.new(c: SceneCast, models: [ShownModel], poses: [PoseModel]) ->
         let a: view SceneActor = c.actors[i]
         let at = a.posed ?? 0u32
         let worn = 0u64
-        if !(a.posed is .None) { p.beats.push(PoseBeat { actor: i.to_u32() }) }
+        if !(a.posed is .None) {
+            p.beats.push(PoseBeat { actor: i.to_u32() })
+            p.controllers.push(PoseController {})
+        }
         for k in 0u64..a.parts.len() {
             worn += a.parts[k].paints.len() * 2u64
             if a.posed is .None { continue }
@@ -428,7 +490,8 @@ pub fn PiecePoses.new(c: SceneCast, models: [ShownModel], poses: [PoseModel]) ->
             let lasts = !own.rig.is_empty() && !part.held
             for n in 0u64..own.pieces.len() { if !(own.pieces[n].material.wind is .None) { lasts = false } }
             p.parts.push(PosedPart {
-                model: part.model, first: at, beat: (p.beats.len() - 1u64).to_u32(), local: part.local, relative: a.relative, fallback: a.fallback, state: a.state
+                viewmodel: part.held
+                ordinal: k.to_u32(), model: part.model, first: at, beat: (p.beats.len() - 1u64).to_u32(), local: part.local, relative: a.relative, fallback: a.fallback, state: a.state
                 direct: a.direct, visible: a.visible, roams: a.roams, shown: part.shown, broken: part.broken, primary: shown.primary, clip: shown.clip, speed: shown.speed
                 looping: shown.looping, load: ((own.rig.nodes.len() + joints) / 2u64).to_u32(), lasts
                 still: shown.clip is .None && (a.state is .None || own.rig.clips.is_empty() || !a.direct)
@@ -500,6 +563,8 @@ fn PiecePoses.plan(mut p: PiecePoses, seconds: f32, all: bool) {
 priv fn PiecePoses.claim(mut p: PiecePoses, model: u32, clip: Option<u64>, time: f32) -> u32 {
     let k = p.spare[model.to_u64()].pop() ?? p.samples.len().to_u32()
     if k.to_u64() == p.samples.len() { p.samples.push(PoseSample.none(model)) }
+    p.samples[k.to_u64()].scheduled = true
+    p.samples[k.to_u64()].controls.clear()
     p.samples[k.to_u64()].clip = clip
     p.samples[k.to_u64()].time = time
     p.samples[k.to_u64()].turn = p.turn
@@ -518,9 +583,15 @@ priv fn PiecePoses.sample(mut p: PiecePoses, model: u32, clip: Option<u64>, time
         return k
     }
     let key = ((model.to_u64() << 32u64) | n, std.f32.to_bits(time))
-    if p.known.lookup(key) is .Some(k) { return k }
+    if p.known.lookup(key) is .Some(k) {
+        p.reused += 1u32
+        return k
+    }
     // A clip that stands still shows what it did in the last picture.
-    let k = match p.older.lookup(key) { .Some(old) => old, .None => p.claim(model, clip, time) }
+    let k = match p.older.lookup(key) {
+        .Some(old) => { p.reused += 1u32; old }
+        .None => p.claim(model, clip, time)
+    }
     p.samples[k.to_u64()].turn = p.turn
     p.known.insert(key, k)
     k
@@ -538,12 +609,24 @@ priv fn PosedPart.playing(p: PosedPart, r: world.Rig, driven: bool, wish: Option
 /// not know. After a `cut` nothing was anywhere else in the last picture. This has to come before
 /// `ActorStates.heard`, and then `InstanceLists.prepare_posed` finds out whose joints the picture needs.
 pub fn PiecePoses.make(mut p: PiecePoses, models: [ShownModel], poses: [PoseModel], tracks: world.RigTracks, states: ActorStates, now: world.Poses, seconds: f32, cut: bool) {
+    p.make_resident(models, poses, tracks, states, now, seconds, cut, [])
+}
+
+/// A missing base has no draw and must not reserve a sample, a palette or the cursor of
+/// another part. An empty residency table is used only by callers with all models in memory.
+pub fn PiecePoses.make_resident(
+    mut p: PiecePoses, models: [ShownModel], poses: [PoseModel], tracks: world.RigTracks,
+    states: ActorStates, now: world.Poses, seconds: f32, cut: bool, draw: [DrawModel], pivot: Option<pe_math.Mat4> = .None,
+) {
     p.turn += 1u64
+    p.planned = 0u64
+    p.controller_count = 0u64
     p.stirred.clear()
     p.nudged.clear()
     p.changed.clear()
     p.work.clear()
     p.kept = 0u32
+    p.reused = 0u32
     std.mem.swap(mut p.known, mut p.older)
     p.known.clear()
     for m in 0u64..p.spare.len() { p.spare[m].clear() }
@@ -553,14 +636,34 @@ pub fn PiecePoses.make(mut p: PiecePoses, models: [ShownModel], poses: [PoseMode
     for row in states.stirred { p.woken[row.to_u64()] = true }
     let parts = std.mem.take(mut p.parts)
     let own: view PiecePoses = p
-    std.sync.SimPool.par_chunks_mut<PosedPart>(mut parts.slice_mut(0u64, parts.len()), LOOKED_PER_TASK, |_: u64, mut some: [PosedPart]| {
+    pe_codec.PreparePool.par_chunks_mut<PosedPart>(mut parts.slice_mut(0u64, parts.len()), LOOKED_PER_TASK, |_: u64, mut some: [PosedPart]| {
+        let beat = std.u32.MAX
+        let parent: Option<pe_math.Mat4> = .None
         for i in 0u64..some.len() {
             some[i].need = .Nothing
-            if some[i].rests {
+            if !draw.is_empty() && draw[some[i].model.to_u64()].base is .None {
+                // Do not retain a sample that can be recycled while this page is out.
+                some[i].sample = .None
+                some[i].before = .None
+                some[i].held = .None
+                some[i].drift = .None
+                some[i].control = .None
+                some[i].missing_clip = false
+                some[i].rests = false
+                if some[i].apart { some[i].need = .Gone; some[i].apart = false }
+                continue
+            }
+            // A held part can move while the actor and animation still rest.
+            let preview = some[i].viewmodel && (some[i].pivoted || pivot is .Some(_))
+            if !preview && some[i].rests && some[i].control is .None {
                 let .Some(k) = some[i].state else { continue }
                 if !own.woken[k.to_u64()] { continue }
             }
-            some[i].look(own.beats[some[i].beat.to_u64()], models[some[i].model.to_u64()].model.rig, states, now, seconds)
+            if beat != some[i].beat {
+                beat = some[i].beat
+                parent = .None
+            }
+            some[i].look(own.beats[beat.to_u64()], models[some[i].model.to_u64()].model.rig, states, now, seconds, mut parent, pivot)
         }
     })
     p.parts = move parts
@@ -572,13 +675,15 @@ pub fn PiecePoses.make(mut p: PiecePoses, models: [ShownModel], poses: [PoseMode
         }
     }
     for row in states.stirred { p.woken[row.to_u64()] = false }
+    p.sample_controllers(now, states.shown ?? 1.0f32)
     p.fill(models, tracks)
     p.place(poses)
     p.clear_away(models, poses, tracks, states, cut)
+    p.mark_settled_rubbles()
 }
 
 /// Finds out where a part stands and which pose it needs.
-priv fn PosedPart.look(mut part: PosedPart, beat: PoseBeat, r: world.Rig, states: ActorStates, now: world.Poses, seconds: f32) {
+priv fn PosedPart.look(mut part: PosedPart, beat: PoseBeat, r: world.Rig, states: ActorStates, now: world.Poses, seconds: f32, mut shared: Option<pe_math.Mat4>, pivot: Option<pe_math.Mat4>) {
     let (driven, shows, broken, parent) = (false, part.visible, false, part.fallback)
     if part.state is .Some(k) {
         let s: view ActorState = states.rows[k.to_u64()]
@@ -586,7 +691,14 @@ priv fn PosedPart.look(mut part: PosedPart, beat: PoseBeat, r: world.Rig, states
             driven = true
             shows = s.visible && (part.direct || part.visible) && s.opacity > 0.0f32
             broken = !(s.pieces is .None)
-            if shows { parent = pe_math.Mat4.from_scale_rotation_translation(s.scale, s.rotation.normalize(), s.translation).mul_mat4(part.relative) }
+            if shows {
+                if shared is .Some(known) {
+                    parent = known
+                } else {
+                    parent = pe_math.Mat4.from_scale_rotation_translation(s.scale, s.rotation.normalize(), s.translation).mul_mat4(part.relative)
+                    shared = .Some(parent)
+                }
+            }
         }
     }
     let stands = part.shown && (match part.broken { .None => true, .Some(form) => form == broken })
@@ -598,13 +710,17 @@ priv fn PosedPart.look(mut part: PosedPart, beat: PoseBeat, r: world.Rig, states
             return
         }
         part.sample = .None
+        part.control = .None
+        part.missing_clip = false
         part.before = .None
         part.held = .None
         part.drift = .None
         part.rests = true
         return
     }
-    let place = parent.mul_mat4(part.local)
+    part.parent = parent
+    let place = preview_placement(part.viewmodel, pivot, parent, part.local)
+    part.pivoted = part.viewmodel && pivot is .Some(_)
     if part.rubble is .Some(_) {
         part.need = .Pieces
         part.moved = place != part.stood || !part.apart
@@ -629,12 +745,23 @@ priv fn PosedPart.look(mut part: PosedPart, beat: PoseBeat, r: world.Rig, states
         part.need = .Anew
         part.clip_now = part.clip
         let time = seconds
+        let looping = part.looping
+        part.control = .None
+        part.missing_clip = false
         if driven {
             let row = (part.state ?? 0u32).to_u64()
+            let place = states.places[row].to_u64()
             time = states.seconds(row, now)
-            if now.val_at_view(states.places[row].to_u64()) is .Some(pose) { part.clip_now = part.playing(r, true, pose.clip) }
+            if now.val_at_view(place) is .Some(pose) {
+                part.clip_now = part.playing(r, true, pose.clip)
+                if part.direct && !r.is_empty() {
+                    if pose.clip is .Some(name) && !r.clips.is_empty() && r.clip(name) is .None { part.missing_clip = true }
+                    if !(pose.animation is .None) || !(pose.staged is .None) { part.control = .Some(place) }
+                    if pose.animation is .Some(a) && a.locomotion is .Some(gait) { looping = gait.looping }
+                }
+            }
         }
-        part.time = clip_time(r, part.clip_now, time, part.speed, part.looping)
+        part.time = clip_time(r, part.clip_now, time, part.speed, looping)
     }
     if !boxes { part.held = if beat.every > 1u32 && part.lasts { .Some(place) } else { .None } }
     part.moved = place != part.stood || drift != part.drift
@@ -651,7 +778,21 @@ priv fn PiecePoses.settle(mut p: PiecePoses, i: u64, cut: bool) {
         p.kept += 1u32
         if old is .Some(k) { if p.samples[k.to_u64()].turn < p.turn { p.samples[k.to_u64()].turn = p.turn } }
     } else {
-        now = .Some(p.sample(p.parts[i].model, p.parts[i].clip_now, p.parts[i].time))
+        let model = p.parts[i].model
+        let clip = p.parts[i].clip_now
+        let time = p.parts[i].time
+        p.planned += 1u64
+        if p.parts[i].control is .Some(place) {
+            let root = p.parts[i].beat.to_u64()
+            if p.controllers[root].requested is .None { p.controller_count += 1u64 }
+            p.controllers[root].requested = .Some(place)
+            let k = p.claim(model, clip, time)
+            let controls = ControlledPose { root, model: p.parts[i].stood, speed: p.parts[i].speed, looping: p.parts[i].looping }
+            p.samples[k.to_u64()].controls.push(move controls)
+            now = .Some(k)
+        } else {
+            now = .Some(p.sample(model, clip, time))
+        }
         // A pose that has just begun is its own last one, and so is one whose clip stands still.
         if !cut && old != now { before = old }
     }
@@ -660,14 +801,19 @@ priv fn PiecePoses.settle(mut p: PiecePoses, i: u64, cut: bool) {
     if fresh || before != p.parts[i].before { p.changed.push(i.to_u32()) }
     p.parts[i].sample = now
     p.parts[i].before = before
-    p.parts[i].rests = p.parts[i].still && p.parts[i].drift is .None && before is .None
+    p.parts[i].rests = p.parts[i].still && p.parts[i].control is .None && p.parts[i].drift is .None && before is .None
 }
 
 /// Tells a broken model where it stands, or that it does not show any more.
 priv fn PiecePoses.break_up(mut p: PiecePoses, i: u64) {
     let .Some(k) = p.parts[i].rubble else { return }
     let r = k.to_u64()
-    if p.parts[i].need == .Gone { p.rubbles[r].shows = false; return }
+    if p.parts[i].need == .Gone {
+        p.rubbles[r].shows = false
+        p.rubbles[r].soiled = 0u64
+        p.rubbles[r].asked = 0u64
+        return
+    }
     if p.rubbles[r].home is .None {
         p.rubbles[r].home = .Some(p.homes.to_u32())
         p.homes += p.links[p.rubbles[r].model.to_u64()].others.len()
@@ -698,7 +844,7 @@ priv fn PiecePoses.clear_away(mut p: PiecePoses, models: [ShownModel], poses: [P
     while p.yard.len() < count { p.yard.push(Rubble.new(0u32, 0u32, 0u32)) }
     for i in 0u64..count { std.mem.swap(mut p.rubbles[p.awake[i].to_u64()], mut p.yard[i]) }
     let links: [Followers] = p.links
-    std.sync.SimPool.par_chunks_mut<Rubble>(mut p.yard.slice_mut(0u64, count), 2u64, |_: u64, mut some: [Rubble]| {
+    pe_codec.PreparePool.par_chunks_mut<Rubble>(mut p.yard.slice_mut(0u64, count), 2u64, |_: u64, mut some: [Rubble]| {
         for i in 0u64..some.len() {
             let (m, row) = (some[i].model.to_u64(), some[i].row.to_u64())
             some[i].advance(poses[m], models[m].model.rig, tracks, links[m], states.joints[row], states.loose[row], cut)
@@ -707,6 +853,7 @@ priv fn PiecePoses.clear_away(mut p: PiecePoses, models: [ShownModel], poses: [P
     for i in 0u64..count {
         let k = p.awake[i].to_u64()
         std.mem.swap(mut p.rubbles[k], mut p.yard[i])
+        p.rubbles[k].soiled = p.turn
         let part = p.rubbles[k].part
         let first = p.parts[part.to_u64()].first.to_u64()
         for n in 0u64..p.rubbles[k].placed.len() { p.pieces[first + n] = p.rubbles[k].placed[n] }
@@ -718,22 +865,74 @@ priv fn PiecePoses.clear_away(mut p: PiecePoses, models: [ShownModel], poses: [P
     p.awake.clear()
 }
 
-/// Poses the samples that are new.
-priv fn PiecePoses.fill(mut p: PiecePoses, models: [ShownModel], tracks: world.RigTracks) {
-    p.made = p.work.len().to_u32()
-    while p.bench.len() < p.work.len() { p.bench.push(PoseSample.none(0u32)) }
-    for i in 0u64..p.work.len() { std.mem.swap(mut p.samples[p.work[i].to_u64()], mut p.bench[i]) }
-    std.sync.SimPool.par_chunks_mut<PoseSample>(mut p.bench.slice_mut(0u64, p.work.len()), 2u64, |_: u64, mut some: [PoseSample]| {
-        for i in 0u64..some.len() {
-            let m = some[i].model.to_u64()
-            some[i].fill(models[m].model.rig, tracks)
+/// Stamps fixed GPU joint addresses onto `PosedPiece.settled_joints` for broken parts whose
+/// current and previous GPU poses have both settled and been queued/uploaded (`73fec69e4`).
+priv fn PiecePoses.mark_settled_rubbles(mut p: PiecePoses) {
+    for r in 0u64..p.rubbles.len() {
+        let rb: view Rubble = p.rubbles[r]
+        if !rb.shows { continue }
+        let first = p.parts[rb.part.to_u64()].first.to_u64()
+        let settled = rb.moved.is_empty() && rb.soiled > 0u64 && rb.soiled < p.turn && rb.asked >= rb.soiled
+        let home_opt: Option<u32> = if settled { rb.home } else { .None }
+        for n in 0u64..rb.placed.len() {
+            let local_j = p.pieces[first + n].joints
+            p.pieces[first + n].settled_joints = match home_opt {
+                .Some(home) => if local_j > 0u32 { home + local_j } else { 0u32 }
+                .None => 0u32
+            }
         }
-    })
-    for i in 0u64..p.work.len() { std.mem.swap(mut p.samples[p.work[i].to_u64()], mut p.bench[i]) }
+    }
 }
 
-/// Brings the rows of all changed parts up to date.
+/// A rigged root can have several parts with shared inputs. Blend the transforms, controller
+/// layers and staged joints just once per root. Each worker owns a disjoint span of roots.
+priv fn PiecePoses.sample_controllers(mut p: PiecePoses, now: world.Poses, alpha: f32) {
+    if p.controller_count == 0u64 { return }
+    let count = p.controllers.len()
+    let width = if count > 2u64 * LOOKED_PER_TASK && prepare_parallel() { LOOKED_PER_TASK } else { std.num.max(count, 1u64) }
+    pe_codec.PreparePool.par_chunks_mut<PoseController>(mut p.controllers.slice_mut(0u64, count), width, |_: u64, mut rows: [PoseController]| {
+        for i in 0u64..rows.len() {
+            let .Some(place) = rows[i].requested else { continue }
+            rows[i].requested = .None
+            // PosedPart.look selected the place in this same immutable snapshot.
+            let .Some(actor) = now.shown_actor(place, alpha) else { continue }
+            rows[i].actor.clear()
+            rows[i].actor.push(move actor)
+        }
+    })
+}
+
+fn PiecePoses.controller(p: PiecePoses, control: ControlledPose) -> view world.ActorPose from { p } {
+    p.controllers[control.root].actor[0u64]
+}
+
+/// Pose new samples in place. Planning and palette submission stay in actor order on the
+/// caller. Workers never move a Pose or race to decide which actor owns a shared clip.
+priv fn PiecePoses.fill(mut p: PiecePoses, models: [ShownModel], tracks: world.RigTracks) {
+    p.made = p.work.len().to_u32()
+    if p.work.is_empty() { return }
+    if !prepare_parallel() || p.work.len() <= SAMPLED_PER_TASK {
+        for i in 0u64..p.work.len() {
+            let slot = p.work[i].to_u64()
+            let m = p.samples[slot].model.to_u64()
+            p.samples[slot].fill(models[m].model.rig, tracks, p.controllers)
+        }
+        return
+    }
+    let controllers: [PoseController] = p.controllers
+    let count = p.samples.len()
+    let width = SAMPLED_PER_TASK * std.num.max(count / p.work.len(), 1u64)
+    pe_codec.PreparePool.par_chunks_mut<PoseSample>(mut p.samples.slice_mut(0u64, count), width, |_: u64, mut some: [PoseSample]| {
+        for i in 0u64..some.len() {
+            if !some[i].scheduled { continue }
+            let m = some[i].model.to_u64()
+            some[i].fill(models[m].model.rig, tracks, controllers)
+        }
+    })
+}
+
 priv fn PiecePoses.place(mut p: PiecePoses, poses: [PoseModel]) {
+    if p.changed.is_empty() { return }
     let count = (p.changed.len() + PLACED_PER_TASK - 1u64) / PLACED_PER_TASK
     let tasks = std.mem.take(mut p.tasks)
     while tasks.len() < count { tasks.push(PlaceTask { from: 0u64, to: 0u64, rows: [] }) }
@@ -742,9 +941,9 @@ priv fn PiecePoses.place(mut p: PiecePoses, poses: [PoseModel]) {
         tasks[i].to = std.num.min((i + 1u64) * PLACED_PER_TASK, p.changed.len())
     }
     let own: view PiecePoses = p
-    std.sync.SimPool.par_chunks_mut<PlaceTask>(mut tasks.slice_mut(0u64, count), 1u64, |_: u64, mut one: [PlaceTask]| {
-        one[0u64].rows.clear()
-        for i in one[0u64].from..one[0u64].to { one[0u64].put(own, own.changed[i].to_u64(), poses) }
+    prepare_fill<PlaceTask>(mut tasks.slice_mut(0u64, count), 2u64, |_: u64, mut one: PlaceTask| {
+        one.rows.clear()
+        for i in one.from..one.to { one.put(own, own.changed[i].to_u64(), poses) }
     })
     for i in 0u64..count {
         let row = 0u64
@@ -860,6 +1059,22 @@ fn PiecePoses.open(mut p: PiecePoses) {
     p.shapes.clear()
     p.palettes.clear()
     p.news.clear()
+    p.shared_palettes = 0u32
+}
+
+/// Total joint rows uploaded this picture (moving joints plus dirty broken-scenery rows, `ad4d2e515`).
+pub fn PiecePoses.palette_joints(p: PiecePoses) -> u64 {
+    let n = p.joints.len()
+    for k in p.news {
+        let d = p.rubbles[k.to_u64()].dirty
+        if d.to > d.from { n += d.to - d.from }
+    }
+    n
+}
+
+/// Byte size of the joint rows uploaded this picture (`ad4d2e515`).
+pub fn PiecePoses.palette_upload_bytes(p: PiecePoses) -> u64 {
+    p.palette_joints() * std.mem.size_of<JointRow>()
 }
 
 /// The card has the rows of all in `news`.
@@ -884,7 +1099,10 @@ fn PiecePoses.send(mut p: PiecePoses, poses: [PoseModel], ask: PoseAsk) -> (u32,
     let old: view world.RigPose = samples[before.to_u64()].pose
     let (base, morph) = (0u32, 0u32)
     if ask.skinned {
-        if p.palettes.lookup((sample, before)) is .Some(at) { base = at } else {
+        if p.palettes.lookup((sample, before)) is .Some(at) {
+            base = at
+            p.shared_palettes += 1u32
+        } else {
             base = (p.homes + p.joints.len()).to_u32()
             p.palettes.insert((sample, before), base)
             for k in 0u64..now.joints.len() { p.joints.push(JointRow { current: now.joints[k].to_cols_array(), previous: old.joints[k].to_cols_array() }) }

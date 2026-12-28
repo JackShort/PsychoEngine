@@ -1,0 +1,604 @@
+/// Incremental cook-parts shelf (`.engine/cook-parts`) matching
+/// `origin/main:crates/engine/src/shelf.rs` and `checkpoint.rs`.
+///
+/// Each part file is sealed with a leading 32-byte BLAKE3 digest over `(filename, body)` and
+/// written via atomic temp-file rename so damaged, truncated, or copied-over files count as
+/// missing. Unused oldest entries are trimmed when total bytes exceed `SHELF_MOST_BYTES` (1 GiB).
+///
+/// 100% Pure Venom (`needs { std.sys.Fs }`, zero `std.Unsafe`, zero FFI).
+namespace engine
+
+/// Maximum bytes that `.engine/cook-parts` may keep on disk (`shelf.rs::MOST_BYTES`, 1 GiB).
+pub const SHELF_MOST_BYTES: u64 = 1073741824u64
+/// Leading BLAKE3 seal length per part file (`checkpoint.rs::DIGEST`).
+pub const SHELF_DIGEST_LEN: u64 = 32u64
+/// Binary cache magic header for cooked scenery scopes stored on the shelf.
+pub const COOK_PART_CACHE_MAGIC: str = "pe-cook-part-1"
+
+/// Computes the 32-byte BLAKE3 seal over `(name, body)` (`checkpoint.rs::seal`).
+/// Covering `name` ensures a file copied over another key is rejected as missing.
+priv fn shelf_seal(name: str, body: [u8]) -> [u8; 32] {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str(name)
+    h.update(body)
+    h.finish_bytes()
+}
+
+priv fn shelf_valid_part_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    let b: [u8] = name
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 47u8 || c == 92u8 || c == 0u8 { return false }
+    }
+    true
+}
+
+/// Atomically writes `[seal(name, body), body]` to `<folder>/<name>` (`checkpoint.rs::put`).
+pub fn shelf_put(folder: str, name: str, body: [u8]) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    if !shelf_valid_part_name(name) {
+        return .Err(EngineFault.new("invalid_request", "invalid shelf part name '${name}'"))
+    }
+    std.sys.Fs.make_dir_all(folder) catch {
+        _ => return .Err(EngineFault.new("io_error", "failed to create shelf directory '${folder}'"))
+    }
+    let seal = shelf_seal(name, body)
+    let seal_hex = pe_codec.hex_encode(seal)
+    let suffix = short_digest(seal_hex, 12u64)
+    let path = "${folder}/${name}"
+    let part = "${folder}/${name}.${suffix}.part"
+
+    let framed = Vec.with_capacity<u8>(SHELF_DIGEST_LEN + body.len())
+    framed.push_bytes(seal)
+    framed.push_bytes(body)
+
+    let wrote = std.sys.Fs.write(part, framed) catch {
+        _ => {
+            let _ = try std.sys.Fs.remove(part)
+            return .Err(EngineFault.new("io_error", "failed to write shelf temp file '${part}'"))
+        }
+    }
+    let _ = wrote
+    std.sys.Fs.rename(part, path) catch {
+        _ => {
+            let _ = try std.sys.Fs.remove(part)
+            return .Err(EngineFault.new("io_error", "failed to seal shelf file '${path}'"))
+        }
+    }
+    .Ok(())
+}
+
+/// Reads `<folder>/<name>` if present and its leading 32-byte BLAKE3 seal matches (`checkpoint.rs::get`).
+pub fn shelf_get(folder: str, name: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if !shelf_valid_part_name(name) { return .None }
+    let path = "${folder}/${name}"
+    let raw = std.sys.Fs.read(path) catch { _ => return .None }
+    if raw.len() < SHELF_DIGEST_LEN { return .None }
+    let view = raw.view_of()
+    let body = view[SHELF_DIGEST_LEN..raw.len()]
+    let expected = shelf_seal(name, body)
+    for i in 0u64..SHELF_DIGEST_LEN {
+        if view[i] != expected[i] { return .None }
+    }
+    let out = Vec.with_capacity<u8>(body.len())
+    out.push_bytes(body)
+    .Some(move out)
+}
+
+priv struct TrimEntry {
+    name: str
+    path: str
+    len: u64
+    modified_ns: i64
+    used: bool
+}
+
+priv fn trim_evict_before(a: TrimEntry, b: TrimEntry) -> bool {
+    // Unused entries go before entries used in this call.
+    if a.used != b.used { return !a.used }
+    // Oldest modified timestamp goes first.
+    if a.modified_ns != b.modified_ns { return a.modified_ns < b.modified_ns }
+    // Ties broken last-by-name first (`checkpoint.rs::trim`).
+    pe_codec.cmp_str_bytes(a.name, b.name) is .Greater
+}
+
+/// Trims `<folder>` to at most `limit` bytes, evicting entries unused for longest first
+/// (`checkpoint.rs::trim`).
+pub fn shelf_trim(folder: str, used: [str], limit: u64) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(folder) catch { _ => return }
+    let used_set = std.Set.new<str>()
+    for i in 0u64..used.len() {
+        let _ = used_set.insert(used[i].clone())
+    }
+    let files = Vec.new<TrimEntry>()
+    let total: u64 = 0u64
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if !(e.kind is .File) { continue }
+        if e.name.ends_with(".part") { continue }
+        let full = "${folder}/${e.name}"
+        let st = std.sys.Fs.stat(full) catch { _ => continue }
+        let flen = st.len
+        total += flen
+        files.push(TrimEntry {
+            name: e.name.clone()
+            path: full
+            len: flen
+            modified_ns: st.modified.ns
+            used: used_set.contains(e.name)
+        })
+    }
+    if total <= limit { return }
+
+    // Sort candidates: earliest-to-evict first.
+    files.sort_by(|a: TrimEntry, b: TrimEntry| -> Ordering {
+        if trim_evict_before(a, b) {
+            .Less
+        } else if trim_evict_before(b, a) {
+            .Greater
+        } else {
+            .Equal
+        }
+    })
+    for i in 0u64..files.len() {
+        if total <= limit { break }
+        if (try std.sys.Fs.remove(files[i].path)).is_ok() {
+            if total >= files[i].len {
+                total -= files[i].len
+            } else {
+                total = 0u64
+            }
+        }
+    }
+}
+
+/// Project-scoped incremental cook-parts shelf (`origin/main:crates/engine/src/shelf.rs::Parts`).
+/// Inactive (`folder = .None`) when `<root>/.engine` is not an existing directory so bare
+/// directories outside a project never gain a `.engine` folder.
+pub struct CookPartsShelf {
+    pub folder: Option<str>
+    pub used: Vec<str>
+    pub hits: u64
+    pub stores: u64
+}
+
+pub fn CookPartsShelf.of(root: str) -> CookPartsShelf needs { std.sys.Fs } {
+    if root.is_empty() {
+        return CookPartsShelf { folder: .None, used: Vec.new<str>(), hits: 0u64, stores: 0u64 }
+    }
+    let engine_dir = "${root}/.engine"
+    let has_engine = match (try std.sys.Fs.stat(engine_dir)) {
+        .Ok(st) => st.kind is .Dir
+        .Err(_) => false
+    }
+    CookPartsShelf {
+        folder: if has_engine { .Some("${engine_dir}/cook-parts") } else { .None }
+        used: Vec.new<str>()
+        hits: 0u64
+        stores: 0u64
+    }
+}
+
+pub fn CookPartsShelf.is_active(s: CookPartsShelf) -> bool {
+    s.folder is .Some(_)
+}
+
+pub fn CookPartsShelf.mark_used(mut s: CookPartsShelf, name: str) {
+    s.used.push(name.clone())
+}
+
+pub fn CookPartsShelf.find(mut s: CookPartsShelf, name: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Some(folder) = s.folder else { return .None }
+    let .Some(body) = shelf_get(folder, name) else { return .None }
+    s.used.push(name.clone())
+    s.hits += 1u64
+    .Some(move body)
+}
+
+/// Best-effort cache store (`shelf.rs::Parts::keep`): disk errors never abort a cook.
+pub fn CookPartsShelf.keep(mut s: CookPartsShelf, name: str, body: [u8]) needs { std.sys.Fs } {
+    let .Some(folder) = s.folder else { return }
+    if shelf_put(folder, name, body) is .Ok(()) {
+        s.used.push(name.clone())
+        s.stores += 1u64
+    }
+}
+
+/// Ensures `name` is present on disk (skipping rewrite if an existing sealed copy already matches)
+/// and marks it used so `trim` retains it.
+pub fn CookPartsShelf.keep_if_missing(mut s: CookPartsShelf, name: str, body: [u8]) needs { std.sys.Fs } {
+    let .Some(folder) = s.folder else { return }
+    if shelf_get(folder, name) is .Some(_) {
+        s.used.push(name.clone())
+        return
+    }
+    if shelf_put(folder, name, body) is .Ok(()) {
+        s.used.push(name.clone())
+        s.stores += 1u64
+    }
+}
+
+pub fn CookPartsShelf.trim(s: CookPartsShelf, limit: u64) needs { std.sys.Fs } {
+    let .Some(folder) = s.folder else { return }
+    shelf_trim(folder, s.used.view_of(), limit)
+}
+
+pub fn CookPartsShelf.finish(s: CookPartsShelf) needs { std.sys.Fs } {
+    s.trim(SHELF_MOST_BYTES)
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Cooked-Scenery Cache Key & Binary Codec
+// ---------------------------------------------------------------------------
+
+priv fn shelf_is_cook_input_path(path: str) -> bool {
+    path == "game.json"
+        || path.starts_with("scenes/")
+        || path.starts_with("assets/")
+        || path.starts_with("materials/")
+        || path.starts_with("material-instances/")
+        || path.starts_with("material-functions/")
+}
+
+/// The player sizes the resident geometry pool per view, after scenery has been cooked.
+/// Preserve the native/web target and limits on cooked vertex and index counts. Normalise
+/// only a valid runtime pool size, leaving malformed inputs distinct for diagnostics.
+priv fn scenery_game_record(raw: str) -> str {
+    let .Ok(game) = try std.json.Value.parse(raw) else { return raw.clone() }
+    let .Some(budgets) = take_member(mut game, "budgets") else { return raw.clone() }
+    let .Some(rendering) = take_member(mut budgets, "rendering") else { return raw.clone() }
+    let .Some(.Number { value }) = rendering.get_view("geometryPoolMiB") else { return raw.clone() }
+    let size = std.num.parse_u64(value.text) catch { _ => return raw.clone() }
+    if size == 0u64 || size > 65536u64 { return raw.clone() }
+    set_member(mut rendering, "geometryPoolMiB", std.json.Value.Number { value: std.json.Number { text: "1" } })
+    set_member(mut budgets, "rendering", move rendering)
+    set_member(mut game, "budgets", move budgets)
+    std.json.encode<std.json.Value>(game)
+}
+
+/// Computes a deterministic BLAKE3 cache key over every project record and asset payload that
+/// affects `art.cook_scene` / `art.cook_scene_with_cells` / `art.cook_scene_streamed`.
+pub fn cook_scenery_cache_key(
+    kind: str,
+    level_name: str,
+    base_project: Project,
+    scoped_project: Project,
+    sources: pe_codec.SortedMap<Result<Vec<u8>, str>>,
+    fail_on_faults: bool,
+) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str(COOK_PART_CACHE_MAGIC)
+    h.update_str("\ntraced-v4-shared-light-layout\n")
+    h.update_str("\n")
+    h.update_str(ENGINE_VERSION)
+    h.update_str("\n")
+    h.update_str(WIRE_FORMAT)
+    h.update_str("\n")
+    h.update_str(kind)
+    h.update_str("\n")
+    h.update_str(level_name)
+    h.update_u32_le(if fail_on_faults { 1u32 } else { 0u32 })
+
+    if base_project.record("game.json") is .Some(raw_game) {
+        let base_game = scenery_game_record(raw_game)
+        h.update_str("base-game:")
+        h.update_u64_le(base_game.len())
+        h.update_str(base_game)
+    }
+
+    // Hash all scenery-relevant files of `scoped_project` in canonical sorted path order.
+    let fcount: u64 = 0u64
+    for i in 0u64..scoped_project.files.files.len() {
+        let .Some(path) = scoped_project.files.files.key_at(i) else { continue }
+        if !shelf_is_cook_input_path(path) { continue }
+        let .Some(file) = scoped_project.files.files.val_at_view(i) else { continue }
+        h.update_str("file:")
+        h.update_u64_le(path.len())
+        h.update_str(path)
+        if path == "game.json" {
+            let game = scenery_game_record(file.text)
+            h.update_u64_le(game.len())
+            h.update_str(game)
+        } else {
+            h.update_u64_le(file.text.len())
+            h.update_str(file.text)
+        }
+        fcount += 1u64
+    }
+    h.update_u64_le(fcount)
+
+    // Hash every resolved source asset payload (or error message) in sorted ID order.
+    h.update_u64_le(sources.len())
+    for i in 0u64..sources.len() {
+        let .Some(aid) = sources.key_at(i) else { continue }
+        let .Some(val) = sources.val_at_view(i) else { continue }
+        h.update_str("src:")
+        h.update_u64_le(aid.len())
+        h.update_str(aid)
+        match val {
+            .Ok(bytes) => {
+                h.update_u32_le(1u32)
+                h.update_u64_le(bytes.len())
+                h.update(pe_codec.digest_bytes(bytes.view_of()))
+            }
+            .Err(why) => {
+                h.update_u32_le(0u32)
+                h.update_u64_le(why.len())
+                h.update_str(why)
+            }
+        }
+    }
+    "s-${h.finish_hex()}"
+}
+
+priv fn push_shelf_u64(mut out: Vec<u8>, v: u64) {
+    out.push((v & 0xffu64).to_u8())
+    out.push(((v >> 8u64) & 0xffu64).to_u8())
+    out.push(((v >> 16u64) & 0xffu64).to_u8())
+    out.push(((v >> 24u64) & 0xffu64).to_u8())
+    out.push(((v >> 32u64) & 0xffu64).to_u8())
+    out.push(((v >> 40u64) & 0xffu64).to_u8())
+    out.push(((v >> 48u64) & 0xffu64).to_u8())
+    out.push(((v >> 56u64) & 0xffu64).to_u8())
+}
+
+priv fn read_shelf_u64(b: [u8], mut off: u64) -> Option<u64> {
+    if off + 8u64 > b.len() { return .None }
+    let v = b[off].to_u64()
+        | (b[off + 1u64].to_u64() << 8u64)
+        | (b[off + 2u64].to_u64() << 16u64)
+        | (b[off + 3u64].to_u64() << 24u64)
+        | (b[off + 4u64].to_u64() << 32u64)
+        | (b[off + 5u64].to_u64() << 40u64)
+        | (b[off + 6u64].to_u64() << 48u64)
+        | (b[off + 7u64].to_u64() << 56u64)
+    off += 8u64
+    .Some(v)
+}
+
+priv fn push_shelf_str(mut out: Vec<u8>, s: str) {
+    let b: [u8] = s
+    push_shelf_u64(mut out, b.len())
+    out.push_bytes(b)
+}
+
+priv fn read_shelf_str(b: [u8], mut off: u64) -> Option<str> {
+    let .Some(n) = read_shelf_u64(b, mut off) else { return .None }
+    if off + n > b.len() { return .None }
+    let s = std.text.from_utf8_lossy(b[off..(off + n)])
+    off += n
+    .Some(move s)
+}
+
+/// Encodes a `CookedSceneryResult` into a deterministic binary blob for `.engine/cook-parts`.
+pub fn encode_cooked_scenery_part(res: CookedSceneryResult) -> Vec<u8> {
+    let magic: [u8] = COOK_PART_CACHE_MAGIC
+    let est: u64 = 128u64
+    for i in 0u64..res.files.len() {
+        if res.files.val_at_view(i) is .Some(v) { est += v.len() + 48u64 }
+    }
+    let out = Vec.with_capacity<u8>(est)
+    out.push_bytes(magic)
+    push_shelf_u64(mut out, res.model_count)
+    push_shelf_u64(mut out, res.material_layer_count)
+    push_shelf_u64(mut out, res.page_count)
+    out.push(if res.has_sky { 1u8 } else { 0u8 })
+    out.push(if res.is_native_target { 1u8 } else { 0u8 })
+    push_shelf_str(mut out, res.target_name)
+    push_shelf_u64(mut out, res.faults.len())
+    for i in 0u64..res.faults.len() { push_shelf_str(mut out, res.faults[i]) }
+    push_shelf_u64(mut out, res.lacks.len())
+    for i in 0u64..res.lacks.len() { push_shelf_str(mut out, res.lacks[i]) }
+    push_shelf_u64(mut out, res.files.len())
+    for i in 0u64..res.files.len() {
+        if res.files.key_at(i) is .Some(k) && res.files.val_at_view(i) is .Some(v) {
+            push_shelf_str(mut out, k.to_owned())
+            push_shelf_u64(mut out, v.len())
+            out.push_bytes(v.view_of())
+        }
+    }
+    out
+}
+
+/// Decodes a `CookedSceneryResult` from `.engine/cook-parts` bytes; returns `.None` on any format mismatch.
+pub fn decode_cooked_scenery_part(b: [u8]) -> Option<CookedSceneryResult> {
+    let magic: [u8] = COOK_PART_CACHE_MAGIC
+    let mlen = magic.len()
+    if b.len() < mlen + 26u64 { return .None }
+    for i in 0u64..mlen {
+        if b[i] != magic[i] { return .None }
+    }
+    let off = mlen
+    let .Some(model_count) = read_shelf_u64(b, mut off) else { return .None }
+    let .Some(material_layer_count) = read_shelf_u64(b, mut off) else { return .None }
+    let .Some(page_count) = read_shelf_u64(b, mut off) else { return .None }
+    if off + 2u64 > b.len() { return .None }
+    let has_sky = b[off] != 0u8
+    let is_native_target = b[off + 1u64] != 0u8
+    off += 2u64
+    let .Some(target_name) = read_shelf_str(b, mut off) else { return .None }
+    let .Some(nfaults) = read_shelf_u64(b, mut off) else { return .None }
+    let faults = Vec.with_capacity<str>(nfaults)
+    for _ in 0u64..nfaults {
+        let .Some(f) = read_shelf_str(b, mut off) else { return .None }
+        faults.push(move f)
+    }
+    let .Some(nlacks) = read_shelf_u64(b, mut off) else { return .None }
+    let lacks = Vec.with_capacity<str>(nlacks)
+    for _ in 0u64..nlacks {
+        let .Some(l) = read_shelf_str(b, mut off) else { return .None }
+        lacks.push(move l)
+    }
+    let .Some(nfiles) = read_shelf_u64(b, mut off) else { return .None }
+    let files = pe_codec.SortedMap.new<Vec<u8>>()
+    for _ in 0u64..nfiles {
+        let .Some(k) = read_shelf_str(b, mut off) else { return .None }
+        let .Some(vlen) = read_shelf_u64(b, mut off) else { return .None }
+        if off + vlen > b.len() { return .None }
+        let buf = Vec.with_capacity<u8>(vlen)
+        buf.push_bytes(b[off..(off + vlen)])
+        off += vlen
+        let _ = files.insert(move k, move buf)
+    }
+    if off != b.len() { return .None }
+    .Some(CookedSceneryResult {
+        files: move files
+        model_count
+        material_layer_count
+        page_count
+        has_sky
+        faults: move faults
+        lacks: move lacks
+        is_native_target
+        target_name
+    })
+}
+
+/// Stores a cooked scenery scope (and its individual binary scenery/material parts) into `.engine/cook-parts`.
+pub fn shelf_store_cooked_scenery(
+    mut shelf: CookPartsShelf,
+    scope_key: str,
+    res: CookedSceneryResult,
+) needs { std.sys.Fs } {
+    if !shelf.is_active() { return }
+    let encoded = encode_cooked_scenery_part(res)
+    shelf.keep(scope_key, encoded.view_of())
+    for i in 0u64..res.files.len() {
+        if res.files.key_at(i) is .Some(k) && res.files.val_at_view(i) is .Some(v) {
+            if k.ends_with(".mesh") || k.ends_with(".mat") || k.ends_with(".sky") {
+                let pkey = "p-${pe_codec.digest(v.view_of())}"
+                shelf.keep_if_missing(pkey, v.view_of())
+            }
+        }
+    }
+}
+
+/// Attempts to load a cached `CookedSceneryResult` from `.engine/cook-parts` and marks its parts used.
+pub fn shelf_load_cooked_scenery(
+    mut shelf: CookPartsShelf,
+    scope_key: str,
+) -> Option<CookedSceneryResult> needs { std.sys.Fs } {
+    if !shelf.is_active() { return .None }
+    let .Some(raw) = shelf.find(scope_key) else { return .None }
+    let .Some(res) = decode_cooked_scenery_part(raw.view_of()) else { return .None }
+    for i in 0u64..res.files.len() {
+        if res.files.key_at(i) is .Some(k) && res.files.val_at_view(i) is .Some(v) {
+            if k.ends_with(".mesh") || k.ends_with(".mat") || k.ends_with(".sky") {
+                shelf.mark_used("p-${pe_codec.digest(v.view_of())}")
+            }
+        }
+    }
+    .Some(move res)
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests (`origin/main:crates/engine/src/shelf.rs::tests`)
+// ---------------------------------------------------------------------------
+
+test "shelf: a part comes back whole or not at all" {
+    provide { std.sys.SystemFs } {
+        let root = "/tmp/pe-shelf-unit-test"
+        let _ = try std.sys.Fs.remove_tree(root)
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        assert (try std.sys.Fs.make_dir_all(root)).is_ok()
+
+        // Outside a project (no `.engine` dir): keeps nothing and never creates `.engine`.
+        let outside = CookPartsShelf.of(root)
+        assert !outside.is_active()
+        outside.keep("a", std.bytes.of_str("part").view_of())
+        assert outside.find("a") is .None
+        assert !(std.sys.Fs.exists("${root}/.engine") catch { _ => true })
+
+        // Inside a project (`.engine` exists): round-trips non-empty & empty parts cleanly.
+        assert (try std.sys.Fs.make_dir_all("${root}/.engine")).is_ok()
+        let parts = CookPartsShelf.of(root)
+        assert parts.is_active()
+        parts.keep("a", std.bytes.of_str("part").view_of())
+        parts.keep("b", [])
+        let .Some(got_a) = parts.find("a") else { assert false; return }
+        assert std.text.from_utf8_lossy(got_a.view_of()) == "part"
+        let .Some(got_b) = parts.find("b") else { assert false; return }
+        assert got_b.is_empty()
+        assert parts.find("c") is .None
+
+        // Damaged byte invalidates the seal.
+        let file_a = "${root}/.engine/cook-parts/a"
+        let raw_a = std.sys.Fs.read(file_a) catch { _ => { assert false; return } }
+        let copy_a = Vec.with_capacity<u8>(raw_a.len())
+        copy_a.push_bytes(raw_a.view_of())
+        assert (try std.sys.Fs.write("${root}/.engine/cook-parts/copied", copy_a)).is_ok()
+        // File copied over another key fails its filename-bound seal.
+        assert parts.find("copied") is .None
+
+        raw_a[raw_a.len() - 1u64] = raw_a[raw_a.len() - 1u64] ^ 1u8
+        assert (try std.sys.Fs.write(file_a, raw_a)).is_ok()
+        assert parts.find("a") is .None
+
+        // Trim respects byte limit and keeps used entries over unused ones.
+        let big = Vec.filled<u8>(256u64, 65u8)
+        parts.keep("keep-me", big.view_of())
+        let other = CookPartsShelf.of(root)
+        other.keep("drop-me", big.view_of())
+        // Mark only `keep-me` used and trim to 320 bytes (fits 1 entry + 32-byte seal, not 2).
+        let trimmer = CookPartsShelf.of(root)
+        trimmer.mark_used("keep-me")
+        trimmer.trim(320u64)
+        assert trimmer.find("keep-me") is .Some(_)
+        assert trimmer.find("drop-me") is .None
+    }
+}
+
+test "shelf: runtime geometry residency changes reuse scenery, while admission limits still invalidate" {
+    let a = "{\"budgets\":{\"target\":\"native\",\"rendering\":{\"geometryPoolMiB\":512},\"geometry\":{\"indices\":300}}}"
+    let b = "{\"budgets\":{\"target\":\"native\",\"rendering\":{\"geometryPoolMiB\":6},\"geometry\":{\"indices\":300}}}"
+    let web = "{\"budgets\":{\"target\":\"web\",\"rendering\":{\"geometryPoolMiB\":6},\"geometry\":{\"indices\":300}}}"
+    let capped = "{\"budgets\":{\"target\":\"native\",\"rendering\":{\"geometryPoolMiB\":6},\"geometry\":{\"indices\":200}}}"
+    let invalid = "{\"budgets\":{\"target\":\"native\",\"rendering\":{\"geometryPoolMiB\":0},\"geometry\":{\"indices\":300}}}"
+    let key = scenery_game_record(a)
+    assert key == scenery_game_record(b)
+    assert key != scenery_game_record(web)
+    assert key != scenery_game_record(capped)
+    assert key != scenery_game_record(invalid)
+}
+
+test "shelf: cook_project_scenery_disk populates, reuses, and bit-exact rebuilds after removing cook-parts" {
+    provide { std.sys.SystemFs } {
+        let root = "/tmp/pe-shelf-cook-roundtrip"
+        let _ = try std.sys.Fs.remove_tree(root)
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        assert (try std.sys.Fs.make_dir_all("${root}/.engine")).is_ok()
+
+        let p = Project.blank("shelf-city", "Shelf City")
+        let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Cam\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,4,10],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Camera\":{\"target\":[0,1,0],\"fov\":52}}},{\"id\":\"box1\",\"name\":\"Box\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,0.5,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Visual\":{\"kind\":\"box\",\"size\":[1,1,1],\"color\":\"#cc4422\"}}}]}"
+        assert p.put_record("scenes/main.scene.json", .Some(scene_json)) is .Ok(_)
+        assert write_project_dir(root, p) is .Ok(_)
+
+        // First cook populates `.engine/cook-parts`
+        let .Ok(c1) = cook_project_scenery_disk(p, root, true) else { assert false; return }
+        assert (std.sys.Fs.exists("${root}/.engine/cook-parts") catch { _ => false })
+        let entries = std.sys.Fs.list("${root}/.engine/cook-parts") catch { _ => { assert false; return } }
+        assert !entries.is_empty()
+
+        // Second cook hits `.engine/cook-parts` and returns bit-exact files
+        let .Ok(c2) = cook_project_scenery_disk(p, root, true) else { assert false; return }
+        std.test.assert_eq("file count cached", c1.files.len(), c2.files.len())
+        for i in 0u64..c1.files.len() {
+            if c1.files.key_at(i) is .Some(k) && c1.files.val_at_view(i) is .Some(v1) {
+                let .Some(v2) = c2.files.get_view(k) else { assert false; return }
+                std.test.assert_eq("cached file ${k}", pe_codec.sha256(v1.view_of()), pe_codec.sha256(v2.view_of()))
+            }
+        }
+
+        // Deleting `.engine/cook-parts` rebuilds bit-exact identical output and recreates the folder
+        assert (try std.sys.Fs.remove_tree("${root}/.engine/cook-parts")).is_ok()
+        let .Ok(c3) = cook_project_scenery_disk(p, root, true) else { assert false; return }
+        assert (std.sys.Fs.exists("${root}/.engine/cook-parts") catch { _ => false })
+        std.test.assert_eq("file count from-nothing", c1.files.len(), c3.files.len())
+        for i in 0u64..c1.files.len() {
+            if c1.files.key_at(i) is .Some(k) && c1.files.val_at_view(i) is .Some(v1) {
+                let .Some(v3) = c3.files.get_view(k) else { assert false; return }
+                std.test.assert_eq("rebuilt file ${k}", pe_codec.sha256(v1.view_of()), pe_codec.sha256(v3.view_of()))
+            }
+        }
+    }
+}

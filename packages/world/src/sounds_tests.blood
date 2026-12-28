@@ -150,3 +150,26 @@ test "what the scripts ask for after the physics counts for the same tick" {
     assert other.tell(1u32, sources, mut named, mut events) is .Err(_)
     assert named.is_empty()
 }
+
+test "continuous sound graph instances bypass SoundTransport and emit audio packets" {
+    let audio_json = "{\"graphs\":{\"hum\":{\"continuous\":true,\"gain\":0.3,\"nodes\":[{\"id\":\"n\",\"type\":\"oscillator\",\"hz\":330}]}},\"cues\":{\"drone\":{\"graph\":\"hum\"}}}"
+    let rt = SoundRuntime.from_audio_json(audio_json, 1u32)
+    assert rt.is_continuous("hum") && rt.is_continuous("drone") && !rt.is_continuous("hiss")
+
+    let events = Vec.new<SimEvent>()
+    let named = SoundTransport.new()
+    let sources = SoundSources.none()
+    let effects = StepEffects.new()
+    effects.order("{\"cue\":\"hum\",\"instance\":\"h\",\"at\":[0,2,0]}")
+    effects.order("{\"stop\":\"h\"}")
+    assert effects.tell_with_runtime(2u32, sources, mut named, mut rt, mut events) is .Ok(_)
+    assert named.is_empty()
+    assert events.len() == 2u64
+    assert events[0u64].kind == "audio" && events[0u64].detail.contains("\"cue\":\"hum\"") && events[0u64].detail.contains("\"instance\":\"h\"")
+    assert events[1u64].kind == "audio" && events[1u64].detail == "{\"stop\":\"h\"}"
+
+    // Continuous graph without valid instance name must still be rejected.
+    let bad = StepEffects.new()
+    bad.order("{\"cue\":\"hum\"}")
+    assert bad.tell_with_runtime(3u32, sources, mut named, mut rt, mut events) is .Err(_)
+}

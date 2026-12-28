@@ -12,7 +12,8 @@ const stem=compact?'compact-':''
 const viewport={width:640,height:400}
 const entity='ridge'
 const view={eye:[0,2.25,7.5],target:[0,2.25,0],fov:45}
-const source=Object.fromEntries(['player_bg.wasm','world.json','scenery.json','orders.psbc'].map(file=>
+const ordersFile=fs.existsSync(path.join(state.app,'orders.venom'))?'orders.venom':'orders.psbc'
+const source=Object.fromEntries(['player_bg.wasm','world.json','scenery.json',ordersFile].map(file=>
   [file,createHash('sha256').update(fs.readFileSync(path.join(state.app,file))).digest('hex')]))
 await fixture(async page=>{
   const snap=async name=>page.screenshot({path:path.join(out,stem+name+'.png')})
@@ -226,6 +227,58 @@ await fixture(async page=>{
     {counts,roots:roots/3,apexDraws:steady.apexDraws,supportTriangles:cold.supportIndices/3})
   check('support.onlyOnMiss',report.samples.every(v=>v.supportIndices%3===0&&v.supportIndices<=v.indices&&
     (!v.supportIndices||v.substitutions>0)),report.samples.map(v=>v.supportIndices/3))
+  // Compare a fine relief cut through the hardware path, the reverse-Z
+  // compute visibility buffer and a return to hardware. These are actual
+  // linear pixel reads, independent of cluster-count telemetry.
+  if(!compact){
+    const result=await page.evaluate(async()=>{
+      const camera={eye:[0,2.25,12],target:[0,2.25,0],fov:45,clusterError:0,
+        clusterDepth:false,jitter:false,cut:true}
+      const passes=['ids','cost','wireframe','normals','material','uv','position','geomNormals']
+      const capture=async (visBuffer,debug=0,diagnose=false)=>{
+        await draw({...camera,debug,shading:{visBuffer}},8)
+        const pixels=await r.linearPixels()
+        const {shading,internal}=JSON.parse(r.report())
+        const frame=diagnose?await r.diagnosticFrame(g,JSON.stringify({passes})):null
+        return {pixels,vis:shading.visBuffer,internal,frame}
+      }
+      // The diagnostic pass must see both queues, including the posed
+      // instances after the aligned gap in the retained index buffer.
+      const a=await capture(false,0,true),b=await capture(true,0,true),c=await capture(false)
+      const diagnostics={}
+      for(const name of ['sight',...passes.slice(1)]){
+        const x=a.frame[name],y=b.frame[name]
+        if(!x||!y||!x.byteLength||x.byteLength!==y.byteLength)throw Error('Incomplete '+name+' diagnostics')
+        let changed=0,nonzero=0
+        for(let i=0;i<x.length;i++){
+          if(x[i]!==y[i])changed++
+          if(x[i])nonzero++
+        }
+        diagnostics[name]={bytes:x.byteLength,nonzero,changed}
+      }
+      const ids=await capture(true,4)
+      const difference=(x,y)=>{
+        let sum=0,worst=0
+        for(let i=0;i<x.length;i++){
+          const d=Math.abs(x[i]-y[i])
+          sum+=d;worst=Math.max(worst,d)
+        }
+        return {mean:sum/x.length,worst}
+      }
+      return {hardware:a.vis,software:b.vis,restored:c.vis,ids:ids.vis,internal:b.internal,diagnostics,
+        delta:difference(a.pixels,b.pixels),drift:difference(a.pixels,c.pixels)}
+    })
+    const {hardware:a,software:b,restored:c,ids,delta,drift,internal}=result
+    check('visBuffer.render',b.enabled&&b.supported&&b.drawn&&b.swClusters>0&&b.swTriangles>0&&
+      b.bufferBytes===40*internal[0]*internal[1],b)
+    check('visBuffer.hardware',!a.drawn&&!c.drawn&&a.hwClusters>0&&c.hwClusters>0&&
+      !a.swClusters&&!c.swClusters&&!ids.drawn,{a,c,ids})
+    check('visBuffer.pixels',delta.mean<drift.mean+0.005,{delta,drift})
+    const {diagnostics}=result
+    check('visBuffer.diagnostics',diagnostics.cost.bytes===16*internal[0]*internal[1]&&
+      Object.values(diagnostics).every(pass=>pass.nonzero>0&&!pass.changed),diagnostics)
+    report.visibility=result
+  }
   report.verdict=report.checks.every(c=>c.pass)?'pass':'fail'
   Object.assign(report,{source,viewport,info,browser:page.context().browser().version(),compact,build:state.build})
   fs.writeFileSync(path.join(out,stem+'geometry.json'),JSON.stringify(report,null,2))

@@ -255,11 +255,11 @@ pub fn query_connection_json(rt_opt: Option<view CollectionRuntime>, bond_key: u
     o.build()
 }
 
-pub fn select_bonds(
+pub fn select_bonds<Bodies: AssemblyBodies>(
     rt: CollectionRuntime,
     g: Graph,
     args: std.json.Value,
-    physics: PhysicsWorld,
+    physics: Bodies,
 ) -> Result<Selection, u32> {
     if !rt.has_collection() { return .Err(ABSENT) }
     let material = arg_u32(args, "material")
@@ -312,10 +312,10 @@ pub fn select_bonds(
     .Ok(move selected)
 }
 
-pub fn query_select_json(
+pub fn query_select_json<Bodies: AssemblyBodies>(
     rt_opt: Option<view CollectionRuntime>,
     args: std.json.Value,
-    physics: PhysicsWorld,
+    physics: Bodies,
 ) -> std.json.Value {
     let picked = Selection.new(B)
     let code: u32 = ABSENT
@@ -665,16 +665,16 @@ pub fn timeline_restore(mut rt: CollectionRuntime, g: Graph, group: PartSet, tic
 // Clearance & Structural Commands (`damage.rs`)
 // ============================================================================
 
-pub fn shifted_clearance(
+pub fn shifted_clearance<Bodies: AssemblyBodies>(
     rt: CollectionRuntime,
     g: Graph,
     group: PartSet,
     shift: [f32; 3],
-    physics: PhysicsWorld,
+    physics: Bodies,
 ) -> Result<(), u32> {
     if !g.valid_set(group) || g.free { return .Err(RANGE) }
     if rt.collection.support is .Some(parent) {
-        let ok = match physics.pose(parent) {
+        let ok = match owner_pose(physics, parent) {
             .Some(p) => p.enabled
             .None => false
         }
@@ -684,7 +684,7 @@ pub fn shifted_clearance(
     let (p0, q) = collection_transform(rt.collection, physics)
     let p = p0.add(pe_math.Vec3.from_array(shift))
     let q_arr = q.to_array()
-    let max_b = physics.max_bodies + 1u64
+    let max_b = std.u64.saturating_add(AssemblyBodies.capacity(physics), 1u64)
     let limit = if 4096u64 < max_b { 4096u64 } else { max_b }
     let lim = if limit < 1u64 { 1u64 } else { limit }
 
@@ -702,7 +702,7 @@ pub fn shifted_clearance(
             pe_math.f32_max(half[2u64] - 0.0005f32, 0.001f32),
         ]
         let tr = p.add(q.mul_vec3(pe_math.Vec3.from_array(local))).to_array()
-        let hits = physics.overlap_box(shrunk, tr, q_arr, rt.collection.layer, rt.collection.mask, .None, lim)
+        let hits = AssemblyBodies.overlaps(physics, shrunk, tr, q_arr, rt.collection.layer, rt.collection.mask, lim)?
         for hi in 0u64..hits.len() {
             if hits[hi].penetration <= 0.0001f32 { continue }
             let own = match g.slot_of(hits[hi].id) {
@@ -722,21 +722,21 @@ pub fn shifted_clearance(
             }
             if !own { return .Err(BLOCKED) }
         }
-        if hits.len() >= lim && physics.len() > lim { return .Err(BLOCKED) }
+        if hits.len() >= lim && AssemblyBodies.count(physics) > lim { return .Err(BLOCKED) }
     }
     .Ok(())
 }
 
-pub fn clearance(rt: CollectionRuntime, g: Graph, group: PartSet, physics: PhysicsWorld) -> Result<(), u32> {
+pub fn clearance<Bodies: AssemblyBodies>(rt: CollectionRuntime, g: Graph, group: PartSet, physics: Bodies) -> Result<(), u32> {
     shifted_clearance(rt, g, group, [0.0f32, 0.0f32, 0.0f32], physics)
 }
 
-pub fn finish_restore(
+pub fn finish_restore<Bodies: AssemblyBodies>(
     mut rt: CollectionRuntime,
     g: Graph,
     group: PartSet,
     tick: u32,
-    physics: PhysicsWorld,
+    physics: Bodies,
 ) -> Result<(), u32> {
     if clearance(rt, g, group, physics) is .Err(c) { return .Err(c) }
     for i in 0u64..g.b {
@@ -759,13 +759,13 @@ pub fn world_center_of_mass(translation: [f32; 3], rotation: [f32; 4], local_com
     p.add(q.mul_vec3(pe_math.Vec3.from_array(local_com))).to_array()
 }
 
-priv fn field_cmd(
+priv fn field_cmd<Bodies: AssemblyBodies>(
     mut rt: CollectionRuntime,
     g: Graph,
     args: std.json.Value,
     request_id: u32,
     tick: u32,
-    physics: PhysicsWorld,
+    physics: Bodies,
 ) -> Reply {
     let pick = match select_bonds(rt, g, args, physics) {
         .Ok(s) => move s
@@ -786,13 +786,13 @@ priv fn field_cmd(
     timeline_enqueue(mut rt, request_id, tick, pick, amount, mode, cause, delay, duration)
 }
 
-priv fn reconfigure_cmd(
+priv fn reconfigure_cmd<Bodies: AssemblyBodies>(
     mut rt: CollectionRuntime,
     g: Graph,
     tick: u32,
     method: str,
     args: std.json.Value,
-    physics: PhysicsWorld,
+    physics: Bodies,
 ) -> Reply {
     let goal = rt.links.goal.duplicate()
     let pins = rt.dispatch.goal_pins.duplicate()
@@ -923,13 +923,13 @@ priv fn reconfigure_cmd(
     Reply.ok(count, tick + 1u32)
 }
 
-pub fn damage_command(
+pub fn damage_command<Bodies: AssemblyBodies>(
     mut rt: CollectionRuntime,
     method: str,
     args: std.json.Value,
     request_id: u32,
     tick: u32,
-    physics: PhysicsWorld,
+    physics: Bodies,
 ) -> Reply {
     if !rt.dispatch.restoring.is_empty() { return Reply.fail(BUSY) }
     if method == "cancel" {
@@ -1031,26 +1031,26 @@ pub fn ContactImpacts.new(rt: CollectionRuntime, g: Graph, min_impact_floor: f32
     }
 }
 
-pub fn ContactImpacts.ensure_poses(
+pub fn ContactImpacts.ensure_poses<Bodies: AssemblyBodies>(
     mut imp: ContactImpacts,
     rt: CollectionRuntime,
     g: Graph,
     owners: Owners,
-    physics: PhysicsWorld,
+    physics: Bodies,
 ) {
     if imp.poses is .None {
         imp.poses = .Some(PartPoses.read(rt.collection, rt.dispatch, g, owners, physics))
     }
 }
 
-pub fn ContactImpacts.member(
+pub fn ContactImpacts.member<Bodies: AssemblyBodies>(
     mut imp: ContactImpacts,
     rt: CollectionRuntime,
     g: Graph,
     owners: Owners,
     slot: u32,
     point: [f32; 3],
-    physics: PhysicsWorld,
+    physics: Bodies,
 ) -> u64 {
     let parts = owners.parts_of(slot)
     if parts.is_empty() { return 0u64 }
@@ -1074,7 +1074,7 @@ pub fn ContactImpacts.member(
     best
 }
 
-pub fn ContactImpacts.add(
+pub fn ContactImpacts.add<Bodies: AssemblyBodies>(
     mut imp: ContactImpacts,
     rt: CollectionRuntime,
     g: Graph,
@@ -1083,7 +1083,7 @@ pub fn ContactImpacts.add(
     body_b: Option<u32>,
     point: [f32; 3],
     impulse: f32,
-    physics: PhysicsWorld,
+    physics: Bodies,
 ) {
     if impulse <= imp.floor || imp.radius <= 0.0f32 || imp.rate <= 0.0f32 { return }
     imp.ensure_poses(rt, g, owners, physics)
@@ -1181,18 +1181,18 @@ pub fn choose_contacts(events: [ContactEvent], refs: [ContactRef], ignores: [boo
 // Two-Phase Handoff & Post-Physics Observation (`dispatch.rs`)
 // ============================================================================
 
-priv fn check_body(
+priv fn check_body<Bodies: AssemblyBodies>(
     collection_id: str,
     body_id: str,
     mask: PartSet,
     dynamic: bool,
     active: bool,
-    physics: PhysicsWorld,
+    physics: Bodies,
     nodes: pe_codec.SortedMap<NodeComponent>,
 ) -> Result<(), u32> {
-    let .Some(rec) = physics.body_view(body_id) else { return .Err(MISSING) }
+    let .Some(rec) = AssemblyBodies.owner(physics, body_id) else { return .Err(MISSING) }
     if rec.pose.enabled != active { return .Err(CONFLICT) }
-    let kind_ok = if dynamic { rec.def.kind is .Dynamic } else { rec.def.kind is .Kinematic }
+    let kind_ok = if dynamic { rec.kind is .Dynamic } else { rec.kind is .Kinematic }
     if !kind_ok { return .Err(MALFORMED) }
     let .Some(node) = nodes.get_view(body_id) else { return .Err(AUTHORITY) }
     let owner_ok = match node.owner {
@@ -1203,11 +1203,11 @@ priv fn check_body(
     .Ok(())
 }
 
-priv fn verify_bodies(
+priv fn verify_bodies<Bodies: AssemblyBodies>(
     rt: CollectionRuntime,
     g: Graph,
     owners: Owners,
-    physics: PhysicsWorld,
+    physics: Bodies,
     nodes: pe_codec.SortedMap<NodeComponent>,
 ) -> Result<(), u32> {
     for row in 0u64..g.masks.len() {
@@ -1236,14 +1236,14 @@ priv fn verify_bodies(
     .Ok(())
 }
 
-priv fn announce_handoff(
+priv fn announce_handoff<Bodies: AssemblyBodies>(
     mut rt: CollectionRuntime,
     g: Graph,
     tick: u32,
     next: GraphLayout,
     plan: Flags,
     pins: PartSet,
-    physics: PhysicsWorld,
+    physics: Bodies,
 ) {
     let previous = g.owners_from_names(rt.dispatch.now.view_of())
     let positions = PartPoses.read(rt.collection, rt.dispatch, g, next.owners, physics)
@@ -1324,11 +1324,11 @@ priv fn announce_handoff(
 }
 
 @overflow(wrap)
-priv fn accept_handoff(
+priv fn accept_handoff<Bodies: AssemblyBodies>(
     mut rt: CollectionRuntime,
     g: Graph,
     tick: u32,
-    physics: PhysicsWorld,
+    physics: Bodies,
     nodes: pe_codec.SortedMap<NodeComponent>,
 ) -> Result<(), u32> {
     if rt.dispatch.commit != tick { return .Err(MISSING) }
@@ -1451,10 +1451,10 @@ priv fn propose_handoff(mut rt: CollectionRuntime, g: Graph, tick: u32) -> Resul
 }
 
 /// Pre-physics assembly step (`dispatch.rs::before`).
-pub fn dispatch_before(
+pub fn dispatch_before<Bodies: AssemblyBodies>(
     mut rt: CollectionRuntime,
     tick: u32,
-    mut physics: PhysicsWorld,
+    mut physics: Bodies,
     nodes: pe_codec.SortedMap<NodeComponent>,
 ) -> Result<(), u32> {
     rt.normalize()
@@ -1489,7 +1489,7 @@ pub fn dispatch_before(
         if rt.dispatch.impulse_part.first() is .Some(i) {
             if i < rt.dispatch.now.len() {
                 if rt.dispatch.now[i] is .Some(actor) {
-                    if !physics.apply_impulse_at(actor, rt.dispatch.impulse, rt.dispatch.impulse_point) {
+                    if !AssemblyBodies.impulse(mut physics, actor, rt.dispatch.impulse, rt.dispatch.impulse_point) {
                         return .Err(RANGE)
                     }
                 }
@@ -1499,7 +1499,7 @@ pub fn dispatch_before(
     }
 
     if rt.collection.support is .Some(parent) {
-        let enabled = match physics.pose(parent) {
+        let enabled = match owner_pose(physics, parent) {
             .Some(p) => p.enabled
             .None => false
         }
@@ -1534,13 +1534,18 @@ pub fn WaterHeightOverride.none() -> WaterHeightOverride {
 
 /// Post-physics assembly step (`dispatch.rs::after`).
 pub fn dispatch_after(
-    mut rt: CollectionRuntime,
-    tick: u32,
-    physics: PhysicsWorld,
-    contacts: ContactIndex,
-    water: WaterHeightOverride,
-    couple_ocean: bool,
-    min_impact_floor: f32,
+    mut rt: CollectionRuntime, tick: u32, physics: PhysicsWorld, contacts: ContactIndex,
+    water: WaterHeightOverride, couple_ocean: bool, min_impact_floor: f32,
+) -> Result<(), u32> {
+    let sample = |_point: pe_math.Vec3| -> Option<f32> {
+        if water.active { .Some(water.surface_y) } else { .None }
+    }
+    assembly_after(mut rt, tick, physics, physics.events.view_of(), contacts, sample, couple_ocean, min_impact_floor)
+}
+
+fn assembly_after<Bodies: AssemblyBodies>(
+    mut rt: CollectionRuntime, tick: u32, physics: Bodies, events: [ContactEvent], contacts: ContactIndex,
+    water: |pe_math.Vec3| -> Option<f32>, couple_ocean: bool, min_impact_floor: f32,
 ) -> Result<(), u32> {
     rt.normalize()
     let g = rt.build_graph()
@@ -1550,7 +1555,7 @@ pub fn dispatch_after(
     let dropped: u32 = 0u32
     let loads = ContactImpacts.new(rt, g, min_impact_floor)
     let overflow: u32 = 0u32
-    let splash_enabled = couple_ocean && water.active && match rt.debris {
+    let splash_enabled = couple_ocean && match rt.debris {
         .Some(d) => d.splash
         .None => false
     }
@@ -1560,10 +1565,10 @@ pub fn dispatch_after(
         if slot == NONE { return .Err(MISSING) }
         if owners.first_part(slot) != .Some(i) { continue }
         let .Some(actor) = g.body_of(slot) else { return .Err(MISSING) }
-        let .Some(rec) = physics.body_view(actor) else { return .Err(MISSING) }
+        let .Some(rec) = AssemblyBodies.owner(physics, actor) else { return .Err(MISSING) }
         let pose = rec.pose
         if !pose.enabled { return .Err(CONFLICT) }
-        let dynamic = rec.def.kind is .Dynamic
+        let dynamic = rec.kind is .Dynamic
         let part_id = g.part_ids[i]
         let part_mat = if i < rt.collection.material.len() { rt.collection.material[i] } else { 0u32 }
         let slot_parts = owners.parts_of(slot)
@@ -1582,7 +1587,10 @@ pub fn dispatch_after(
                 })
             }
             if splash_enabled {
-                let in_water = pose.translation[1u64] <= water.surface_y
+                let in_water = match water(pe_math.Vec3.from_array(pose.translation)) {
+                    .Some(surface) => pose.translation[1u64] <= surface
+                    .None => false
+                }
                 let any_sub = false
                 for pi in 0u64..slot_parts.len() {
                     if rt.submerged.has(slot_parts[pi]) { any_sub = true; break }
@@ -1609,7 +1617,7 @@ pub fn dispatch_after(
         let page_ignores = Vec.with_capacity<bool>(take_n)
         for ci in 0u64..take_n {
             let cr = rows_view[ci]
-            let ev = physics.events[cr.event_idx]
+            let ev = events[cr.event_idx]
             let other_id = if cr.side == 0u8 { ev.b } else { ev.a }
             let sib: Option<u64> = match g.slot_of(other_id) {
                 .Some(os) => owners.first_part(os)
@@ -1619,14 +1627,14 @@ pub fn dispatch_after(
             page_siblings.push(sib)
             page_ignores.push(!dynamic && (sib is .Some(_)))
         }
-        let (chosen_mask, omitted) = choose_contacts(physics.events.view_of(), page_refs.view_of(), page_ignores.view_of())
+        let (chosen_mask, omitted) = choose_contacts(events, page_refs.view_of(), page_ignores.view_of())
         dropped += omitted
         let chosen = chosen_mask
         while chosen != 0u64 {
             let idx = ctz_u64(chosen).to_u64()
             chosen = chosen & (chosen - 1u64)
             let cr = page_refs[idx]
-            let cev = physics.events[cr.event_idx]
+            let cev = events[cr.event_idx]
             let other_id = if cr.side == 0u8 { cev.b } else { cev.a }
             let sib = page_siblings[idx]
             if !dynamic && (sib is .Some(_)) { continue }

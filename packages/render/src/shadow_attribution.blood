@@ -1,0 +1,444 @@
+/// CPU shadow geometry submitted by the main camera. Attribution is opt-in
+/// so play does not build asset names, grouping maps or overlay bounds.
+namespace pe_render
+
+const SHADOW_LAYER_NAMES: [str; 5] = ["near", "far", "distant0", "distant1", "detail"]
+const SHADOW_SOURCES: [str; 3] = ["visual", "prototype", "staticMesh"]
+const SHADOW_DETAIL: [str; 5] = ["fine", "coarse", "foundation", "cut", "static"]
+const SHADOW_REASON_NAMES: [str; 11] = [
+    "moved", "skinned", "morph", "wind", "presentationSim", "foliageBend", "lodChanged",
+    "globalWindBucket", "staticFullRedraw", "customMaterial", "unknown"
+]
+const SHADOW_REASON_MOVED: u32 = 1u32
+const SHADOW_REASON_SKINNED: u32 = 2u32
+const SHADOW_REASON_MORPH: u32 = 4u32
+const SHADOW_REASON_WIND: u32 = 8u32
+const SHADOW_REASON_SIM: u32 = 16u32
+const SHADOW_REASON_BEND: u32 = 32u32
+const SHADOW_REASON_LOD: u32 = 64u32
+const SHADOW_REASON_GLOBAL: u32 = 128u32
+const SHADOW_REASON_STILL: u32 = 256u32
+const SHADOW_REASON_CUSTOM: u32 = 512u32
+const SHADOW_BOUNDS_LIMIT: u64 = 512u64
+const SHADOW_ENTITY_LIMIT: u64 = 32u64
+
+/// Compact enough to record beside the regular caster lists on worker threads.
+/// Materials, entity names and labels are resolved after the draw decision.
+@derive(Copy)
+struct ShadowSubmission {
+    cascade: u32
+    source: u32 = 0u32
+    model: u32
+    detail: u32
+    moving: bool
+    instance: u64
+    draw: u64
+    triangles: u32
+    bounds: PieceBounds
+    reasons: u32
+    tag: u32 = 0u32
+}
+
+priv struct CasterRow {
+    id: str
+    asset: str
+    source: u32
+    detail: u32
+    moving: bool
+    triangles: u64 = 0u64
+    reasons: u32 = 0u32
+    draws: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    instances: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    entities: Vec<str> = []
+    tags: Vec<u32> = []
+    bounds: Option<PieceBounds> = .None
+    samples: Vec<PieceBounds> = []
+}
+
+priv struct CasterLayer {
+    action: CascadeAction
+    reasons: Vec<RefreshReason>
+    rows: Vec<CasterRow> = []
+    by_id: std.Map<str, u64> = std.Map.new<str, u64>()
+    still: u64 = 0u64
+    moving: u64 = 0u64
+    instances: u64 = 0u64
+    draws: u64 = 0u64
+}
+
+pub struct ShadowSample {
+    frame: u32
+    tick: u32
+    wind: bool
+    frozen: bool = false
+    layers: Vec<CasterLayer>
+    sources: [u64; 3] = [0u64; 3]
+    submitted: [u64; 3] = [0u64; 3]
+    still: u64 = 0u64
+    moving: u64 = 0u64
+}
+
+priv fn PieceBounds.shadow_valid(b: PieceBounds) -> bool {
+    let (lo, hi) = (b.lo.to_array(), b.hi.to_array())
+    for i in 0u64..3u64 {
+        if !std.f32.is_finite(lo[i]) || !std.f32.is_finite(hi[i]) || lo[i] > hi[i] { return false }
+    }
+    true
+}
+
+priv fn CasterRow.add(mut r: CasterRow, item: ShadowSubmission, entity: Option<str>) {
+    r.triangles += item.triangles.to_u64()
+    r.reasons |= item.reasons
+    if r.draws.lookup(item.draw) is .None { r.draws.insert(item.draw, 0u64) }
+    if item.bounds.shadow_valid() {
+        if r.bounds is .Some(before) {
+            let b = before
+            b.join(item.bounds)
+            r.bounds = .Some(b)
+        } else { r.bounds = .Some(item.bounds) }
+    }
+    if r.instances.lookup(item.instance) is .Some(at) {
+        if at < r.samples.len() && item.bounds.shadow_valid() {
+            if r.samples[at].shadow_valid() { r.samples[at].join(item.bounds) } else { r.samples[at] = item.bounds }
+        }
+    } else {
+        r.instances.insert(item.instance, r.instances.len())
+        if r.samples.len() < SHADOW_BOUNDS_LIMIT { r.samples.push(item.bounds) }
+    }
+    if entity is .Some(id) && r.entities.len() < SHADOW_ENTITY_LIMIT && !r.entities.contains(id) { r.entities.push(id.clone()) }
+    if item.tag != 0u32 && r.tags.len() < SHADOW_ENTITY_LIMIT && !r.tags.contains(item.tag) { r.tags.push(item.tag) }
+}
+
+fn ShadowSample.record(mut s: ShadowSample, item: ShadowSubmission, asset: str, entity: Option<str>) {
+    let k = item.cascade.to_u64()
+    if k >= s.layers.len() || item.triangles == 0u32 { return }
+    let bucket = if item.moving { "dynamic" } else { "static" }
+    let id = "${SHADOW_LAYER_NAMES[k]}:${SHADOW_SOURCES[item.source.to_u64()]}:${asset}:${SHADOW_DETAIL[item.detail.to_u64()]}:${bucket}"
+    s.sources[item.source.to_u64()] += item.triangles.to_u64()
+    let index = match s.layers[k].by_id.lookup(id) {
+        .Some(row) => row
+        .None => {
+            let row = s.layers[k].rows.len()
+            s.layers[k].by_id.insert(id.clone(), row)
+            s.layers[k].rows.push(CasterRow {
+                id: id.clone(), asset: asset.clone(), source: item.source, detail: item.detail, moving: item.moving
+            })
+            row
+        }
+    }
+    s.layers[k].rows[index].add(item, entity)
+}
+
+priv fn CasterLayer.finish(mut layer: CasterLayer) {
+    let mesh = false
+    for i in 0u64..layer.rows.len() {
+        layer.rows[i].entities.sort_unstable_by({ a, b => a.cmp(b) })
+        layer.rows[i].tags.sort_unstable_by({ a, b => a.cmp(b) })
+        let r: view CasterRow = layer.rows[i]
+        layer.instances += r.instances.len()
+        if r.source == 2u32 { mesh = true } else { layer.draws += r.draws.len() }
+        if r.moving { layer.moving += r.triangles } else { layer.still += r.triangles }
+    }
+    if mesh { layer.draws += 1u64 }
+    layer.rows.sort_by({ a, b =>
+        if a.triangles != b.triangles { b.triangles.cmp(a.triangles) }
+        else if a.instances.len() != b.instances.len() { b.instances.len().cmp(a.instances.len()) }
+        else { a.id.cmp(b.id) }
+    })
+    layer.by_id = std.Map.new<str, u64>()
+}
+
+fn ShadowSample.finish(mut s: ShadowSample) {
+    for k in 0u64..s.layers.len() {
+        s.layers[k].finish()
+        s.still += s.layers[k].still
+        s.moving += s.layers[k].moving
+    }
+}
+
+priv fn PieceBounds.write_shadow_bounds(b: PieceBounds, mut w: std.json.Writer) {
+    w.begin_object()
+    w.key("min")
+    w.begin_array()
+    for n in b.lo.to_array() { w.f64(n.to_f64()) }
+    w.end_array()
+    w.key("max")
+    w.begin_array()
+    for n in b.hi.to_array() { w.f64(n.to_f64()) }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn CasterRow.write(r: CasterRow, mut w: std.json.Writer, cascade: str, total: u64) {
+    w.begin_object()
+    w.field_str("rowId", r.id)
+    w.field_str("cascade", cascade)
+    w.field_str("source", SHADOW_SOURCES[r.source.to_u64()])
+    w.field_str("asset", r.asset)
+    w.field_str("lod", SHADOW_DETAIL[r.detail.to_u64()])
+    w.field_str("bucket", if r.moving { "dynamic" } else { "static" })
+    w.field_u64("instanceCount", r.instances.len())
+    w.field_u64("drawCount", r.draws.len())
+    w.field_u64("submittedTriangles", r.triangles)
+    let share = if total == 0u64 { 0.0 } else { (r.triangles.to_f64() / total.to_f64() * 10000.0 + 0.5).to_u64().to_f64() / 10000.0 }
+    w.field_f64("cascadeShare", share)
+    w.key("reasons")
+    w.begin_array()
+    if r.reasons == 0u32 { w.str("unknown") }
+    for i in 0u64..SHADOW_REASON_NAMES.len() {
+        if r.reasons & (1u32 << i.to_u32()) != 0u32 { w.str(SHADOW_REASON_NAMES[i]) }
+    }
+    w.end_array()
+    w.key("entities")
+    w.begin_array()
+    for id in r.entities { w.str(id) }
+    w.end_array()
+    w.key("tags")
+    w.begin_array()
+    for tag in r.tags { w.u64(tag.to_u64()) }
+    w.end_array()
+    if r.bounds is .Some(b) { w.key("bounds"); b.write_shadow_bounds(mut w) } else { w.field_null("bounds") }
+    let count = 0u64
+    for b in r.samples { if b.shadow_valid() { count += 1u64 } }
+    w.field_u64("instanceBoundsCount", count)
+    w.field_bool("boundsTruncated", r.instances.len() > SHADOW_BOUNDS_LIMIT)
+    w.end_object()
+}
+
+priv fn CasterLayer.write(layer: CasterLayer, mut w: std.json.Writer, index: u64) {
+    let name = SHADOW_LAYER_NAMES[index]
+    w.begin_object()
+    w.field_u64("index", index)
+    w.field_str("name", name)
+    w.field_str("action", layer.action.name())
+    w.field_bool("redrawn", layer.action != .Skip)
+    w.field_bool("staticDrawn", layer.action.draws_static())
+    w.field_bool("dynamicDrawn", layer.action.draws_dynamic())
+    w.key("refreshReasons")
+    w.begin_array()
+    if layer.reasons.is_empty() { w.str("unknown") }
+    for reason in layer.reasons { w.str(reason.name()) }
+    w.end_array()
+    // The driver supplies completed timestamps for this frame when available.
+    w.field_null("gpuMs")
+    w.field_null("gpuTimingFrame")
+    w.field_u64("submittedTriangles", layer.still + layer.moving)
+    w.field_u64("staticTriangles", layer.still)
+    w.field_u64("dynamicTriangles", layer.moving)
+    w.field_u64("drawCount", layer.draws)
+    w.field_u64("instanceCount", layer.instances)
+    w.key("rows")
+    w.begin_array()
+    for i in 0u64..layer.rows.len() { layer.rows[i].write(mut w, name, layer.still + layer.moving) }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn ShadowSample.write(s: ShadowSample, mut w: std.json.Writer) {
+    let a = s.sources
+    let b = s.submitted
+    let submitted = b[0u64] + b[1u64] + b[2u64]
+    let total = s.still + s.moving
+    w.begin_object()
+    w.field_u64("frame", s.frame.to_u64())
+    w.field_u64("tick", s.tick.to_u64())
+    w.field_bool("frozen", s.frozen)
+    w.field_bool("windActive", s.wind)
+    w.field_str("metricNote", "Per-asset counts measure CPU-submitted shadow geometry (instances, draws, triangles) for the sampled frame, not per-object GPU time. Whole-pass gpuMs comes from the latest completed cascade timestamp batch.")
+    w.field_u64("totalSubmittedTriangles", total)
+    w.field_u64("totalStaticTriangles", s.still)
+    w.field_u64("totalDynamicTriangles", s.moving)
+    w.key("reconciliation")
+    w.begin_object()
+    w.field_u64("attributedTotalTriangles", total)
+    w.field_u64("rendererTotalTriangles", submitted)
+    w.field_u64("visualsAttributedTriangles", a[0u64])
+    w.field_u64("visualsRendererTriangles", b[0u64])
+    w.field_u64("instancesAttributedTriangles", a[1u64])
+    w.field_u64("instancesRendererTriangles", b[1u64])
+    w.field_u64("staticMeshAttributedTriangles", a[2u64])
+    w.field_u64("staticMeshRendererTriangles", b[2u64])
+    w.field_i64("deltaTriangles", total.to_i64() - submitted.to_i64())
+    w.field_bool("reconciles", a == b)
+    w.end_object()
+    w.key("cascades")
+    w.begin_array()
+    for k in 0u64..s.layers.len() { s.layers[k].write(mut w, k) }
+    w.end_array()
+    w.end_object()
+}
+
+/// Static coarse ranges are immutable for the lifetime of this scenery. Build their
+/// bounds once, only if the user asks for attribution. The renderer total is taken
+/// separately from the actual merged runs passed to drawIndexed.
+struct ShadowGround {
+    tag: u32
+    asset: str
+    triangles: u32
+    bounds: PieceBounds
+}
+
+fn Scenery.index_shadow_ground(mut sc: Scenery, p: Picture) {
+    if sc.shadow_indexed { return }
+    for c in p.scenery.clusters {
+        if c.fine[2u64] & art.SCENE_INSTANCE != 0u32 || c.fine[2u64] & art.SCENE_CAST == 0u32 { continue }
+        let tag = c.coarse[2u64]
+        let asset = match tag {
+            1000u32 => "terrain"
+            0u32 => "staticMesh"
+            _ => "staticMesh#${tag}"
+        }
+        for label in p.shadow_names {
+            if label.0 == tag { asset = label.1.clone(); break }
+        }
+        let first = c.coarse[0u64].to_u64()
+        let count = c.coarse[1u64].to_u64()
+        let bounds: Option<PieceBounds> = .None
+        for index in first..first + count {
+            let i = p.scenery.mesh.indices[index].to_u64()
+            if i >= p.scenery.mesh.verts.len() { continue }
+            let at = pe_math.Vec3.from_array(p.scenery.mesh.verts[i].pos)
+            if bounds is .Some(before) {
+                bounds = .Some(PieceBounds { lo: before.lo.min(at), hi: before.hi.max(at) })
+            } else { bounds = .Some(PieceBounds { lo: at, hi: at }) }
+        }
+        let middle = pe_math.vec3(c.sphere[0u64], c.sphere[1u64], c.sphere[2u64])
+        let r = pe_math.Vec3.splat(c.sphere[3u64])
+        let fallback = PieceBounds { lo: middle.sub(r), hi: middle.add(r) }
+        let b = bounds ?? fallback
+        sc.shadow_ground.push(ShadowGround {
+            tag, asset, triangles: c.coarse[1u64] / 3u32, bounds: if b.shadow_valid() { b } else { fallback }
+        })
+    }
+    sc.shadow_indexed = true
+}
+
+fn ShadowSample.add_visuals(mut s: ShadowSample, scene: SceneModels, sun: SunShadows) {
+    s.submitted[0u64] = scene.lists.stats.shadow_triangles.to_u64()
+    let .Some(maps) = scene.lists.frame.sun else { return }
+    let tiles = [sun.maps[0u64].tiles, sun.maps[1u64].tiles]
+    for group in scene.lists.groups {
+        for item in group.lists.shadow_sources {
+            let k = item.cascade.to_u64()
+            if item.moving {
+                if !sun.actions[k].draws_dynamic() { continue }
+            } else if !sun.actions[k].draws_static() || !tile_due(maps, tiles, k, item.bounds.center(), item.bounds.half()) { continue }
+            let asset = "visual#${item.tag}"
+            let entity: Option<str> = .None
+            if !scene.living.is_empty() {
+                let living: view LivingModels = scene.living[0u64]
+                let model = item.model.to_u64()
+                if model < living.models.len() && !living.models[model].model.source.is_empty() {
+                    asset = living.models[model].model.source.clone()
+                }
+                let actor = item.instance >> 32u64
+                if actor < living.shown.len() { entity = .Some(living.shown[actor].id.clone()) }
+            }
+            s.record(item, asset, entity)
+        }
+    }
+}
+
+fn ShadowSample.add_copies(mut s: ShadowSample, props: PropInstances, actions: [CascadeAction; 5], wind: [bool; 5]) {
+    s.submitted[1u64] = props.shadow_triangles
+    for item in props.shadow_sources {
+        let k = item.cascade.to_u64()
+        if if wind[k] { actions[k].draws_dynamic() } else { actions[k].draws_static() } {
+            s.record(item, props.shadow_names[item.model.to_u64()], .None)
+        }
+    }
+}
+
+fn ShadowSample.add_ground(mut s: ShadowSample, sc: Scenery, sun: SunShadows, wind: [bool; 5]) {
+    let triangles = 0u64
+    for run in sc.casts { triangles += run[1u64].to_u64() / 3u64 }
+    if triangles == 0u64 { return }
+    for k in 0u64..SUN_CASCADES {
+        let action = sun.actions[k]
+        let drawn = if wind[k] { action.draws_dynamic() && (action == .Full || sun.has_dynamic[k]) } else { action.draws_static() }
+        if !drawn { continue }
+        s.submitted[2u64] += triangles
+        for i in 0u64..sc.shadow_ground.len() {
+            let c: view ShadowGround = sc.shadow_ground[i]
+            s.record(ShadowSubmission {
+                cascade: k.to_u32(), source: 2u32, model: 0u32, detail: 4u32
+                moving: wind[k], instance: i, draw: 0u64, triangles: c.triangles, bounds: c.bounds
+                reasons: if wind[k] { SHADOW_REASON_GLOBAL } else { SHADOW_REASON_STILL }, tag: c.tag
+            }, c.asset, .None)
+        }
+    }
+}
+
+fn Painter.collect_shadows(t: Painter, p: Picture, wind: [bool; 5]) -> ShadowSample {
+    let s = ShadowSample {
+        frame: t.count, tick: p.shadow_tick, wind: wind[0u64] || wind[1u64] || wind[2u64] || wind[3u64] || wind[4u64], layers: []
+    }
+    for k in 0u64..SUN_CASCADES {
+        s.layers.push(CasterLayer { action: t.light.sun.actions[k], reasons: [reason for reason in t.light.sun.reasons[k]] })
+    }
+    if !t.scene.is_empty() { s.add_visuals(t.scene[0u64], t.light.sun) }
+    if !t.scenery.props.is_empty() { s.add_copies(t.scenery.props[0u64].actors, t.light.sun.actions, wind) }
+    s.add_ground(t.scenery, t.light.sun, wind)
+    s.finish()
+    s
+}
+
+/// Selection of submitted caster rows for the live and captured overlays.
+/// Absent keys match every row. A supplied empty string remains a filter.
+pub struct ShadowHighlight {
+    pub present: bool = false
+    keys: Vec<(str, str)> = []
+}
+
+pub fn ShadowHighlight.copied(h: ShadowHighlight) -> ShadowHighlight {
+    ShadowHighlight { present: h.present, keys: [(kv.0.clone(), kv.1.clone()) for kv in h.keys] }
+}
+
+pub fn ShadowHighlight.read(v: std.json.Value) -> Result<ShadowHighlight, str> {
+    if v.is_null() { return .Ok(ShadowHighlight {}) }
+    let .Object { keys, values } = v else { return .Err("shadowHighlight must be an object") }
+    let h = ShadowHighlight { present: true }
+    for i in 0u64..keys.len() {
+        let key = keys[i].clone()
+        if key != "rowId" && key != "cascade" && key != "asset" && key != "lod" && key != "bucket" {
+            return .Err("unknown shadowHighlight key '${key}'")
+        }
+        if values[i].is_null() { continue }
+        let .Some(value) = values[i].as_str() else { return .Err("shadowHighlight.${key} must be a string") }
+        h.keys.push((key, value.clone()))
+    }
+    .Ok(move h)
+}
+
+priv fn ShadowHighlight.matches(h: ShadowHighlight, k: u64, row: CasterRow) -> bool {
+    for key in h.keys {
+        let match_key = match key.0 {
+            "rowId" => row.id == key.1
+            "asset" => row.asset == key.1
+            "cascade" => SHADOW_LAYER_NAMES[k] == key.1
+            "lod" => SHADOW_DETAIL[row.detail.to_u64()] == key.1
+            "bucket" => (if row.moving { "dynamic" } else { "static" }) == key.1
+            _ => false
+        }
+        if !match_key { return false }
+    }
+    true
+}
+
+fn ShadowSample.add_bounds(sample: ShadowSample, mut sketch: DiagnosticSketch, highlight: ShadowHighlight) {
+    for k in 0u64..sample.layers.len() {
+        for row in sample.layers[k].rows {
+            if !highlight.matches(k, row) { continue }
+            let color = if row.moving { 0xff55ccu32 } else { 0x52e5ffu32 }
+            let added = false
+            for b in row.samples {
+                if !b.shadow_valid() { continue }
+                sketch.cube("shadowCasters", pe_math.Mat4.identity(), b.lo, b.hi, color)
+                added = true
+            }
+            if !added && row.bounds is .Some(b) {
+                sketch.cube("shadowCasters", pe_math.Mat4.identity(), b.lo, b.hi, color)
+            }
+        }
+    }
+}

@@ -1,0 +1,134 @@
+namespace pe
+
+@derive(std.Json)
+priv struct Score { points: i64 = 0i64 }
+
+priv struct GuestScore { root: World<Score> }
+
+impl Game for GuestScore {
+    fn enter(mut g: GuestScore, move l: Lent) -> i64 {
+        let h = WorldHooks.of<Score>({ => Score {} }, { mut s: Score, mut f: Frame =>
+            let one = f.scene<str, i64>("first") ?? 0i64
+            let two = f.scene<str, i64>("second") ?? 0i64
+            s.points += one + two + f.tick.to_i64()
+            f.ui(s)
+        })
+        g.root.enter(move l, h)
+    }
+}
+
+priv fn score_ask(_desk: u64, kind: u32, question: [u8], mut answer: [u8]) -> i64 {
+    if kind != ASK_SCENE || answer.len() < 1u64 { return -1i64 }
+    let value = std.text.from_utf8_lossy(question)
+    answer[0] = if value == "\"first\"" { 52u8 } else { 55u8 }
+    1i64
+}
+
+priv struct ScoreHost { program: WireProgram }
+
+impl Game for ScoreHost {
+    fn enter(mut g: ScoreHost, move l: Lent) -> i64 {
+        l.ask = score_ask
+        g.program.enter(move l)
+    }
+}
+
+test "wire exchanges real typed commands, two synchronous reads and a rollback checkpoint" {
+    let exchange = WireExchange.new()
+    let handle = std.hot.box_new<WireExchange>(move exchange)
+    let host = ScoreHost { program: WireProgram.new(handle, "[]", "{\"points\":10}") }
+    let rows = Blank.new()
+    let make = CallRow.new(MODE_MAKE)
+    put_letters(mut rows.data, "{}")
+    make.streams = Span { from: 0u32, to: 2u32 }
+    assert guest_call(mut host, make, mut rows, []).code == 1i64
+    let kept = host.program.keep()
+    let mode = CallRow.new(MODE_STEP)
+    mode.tick = 5u32
+    rows.owners.push(OwnerRow {
+        name: NONE, actor: NONE, binding: NONE, slot: 0u32, entropy: 7u32
+        flags: OWNER_STARTED | OWNER_ACTIVE | OWNER_ENABLED | OWNER_SCHEDULED, version: 1u32, from_version: 1u32
+        due: Span.empty(), messages: Span.empty(), contacts: Span.empty(), markers: Span.empty()
+        timers: Span.empty(), results: Span.empty(), npc: NONE
+    })
+    for round in 0u32..4u32 {
+        let result = guest_call(mut host, mode, mut rows, [])
+        let .Some(x) = std.hot.try_box_take<WireExchange>(handle) else { assert false; return }
+        let req = x.request()
+        if round < 3u32 {
+            assert result.code < 0i64 && !req.is_empty()
+            let guest = GuestScore { root: World.new<Score>() }
+            let reply = wire_invoke(mut guest, req)
+            if x.answer(reply) is .Err(why) { std.test.assert_eq("${why}", "err", "ok"); return }
+            x.begin()
+        } else {
+            if result.code < 0i64 { std.test.assert_eq("${std.text.from_utf8_lossy(result.data.view_of())}", "err", "ok"); return }
+            assert req.is_empty()
+            assert std.text.from_utf8_lossy(result.data.view_of()).contains("\"points\":26")
+        }
+        std.hot.box_put<WireExchange>(handle, move x)
+    }
+    let give = CallRow.new(MODE_GIVE)
+    let after = guest_call(mut host, give, mut rows, [])
+    assert std.text.from_utf8_lossy(after.data.view_of()).contains("\"points\":26")
+    assert host.program.back(kept)
+    let before = guest_call(mut host, give, mut rows, [])
+    assert std.text.from_utf8_lossy(before.data.view_of()).contains("\"points\":10")
+    host.program.forget(kept)
+    host.program.close()
+    std.hot.box_drop<WireExchange>(handle)
+}
+
+priv struct NewScore { root: World<Score> }
+
+impl Game for NewScore {
+    fn enter(mut g: NewScore, move l: Lent) -> i64 {
+        let h = WorldHooks.of<Score>({ => Score {} }, { mut _s: Score, mut _f: Frame => })
+        h.migrate = .Some({ move old: std.json.Value, from: u32 =>
+            let n = old.get_view("previous")
+            let score = match n { .Some(v) => v.as_i64() ?? 0i64, .None => 0i64 }
+            Score { points: score + from.to_i64() }
+        })
+        g.root.enter(move l, h)
+    }
+}
+
+test "wire reload invokes the candidate migration and rejects silent state loss" {
+    for accepting in [false, true] {
+        let bridge = std.hot.box_new<WireExchange>(WireExchange.new())
+        let host = ScoreHost { program: WireProgram.new(bridge, "[]", "{}") }
+        let rows = Blank.new()
+        let transfer = CallRow.new(MODE_MOVE)
+        transfer.version = 8u32
+        transfer.from_version = 7u32
+        let text = "{\"previous\":19}"
+        put_letters(mut rows.data, text)
+        transfer.state = Span { from: 0u32, to: text.len().to_u32() }
+        let first = guest_call(mut host, transfer, mut rows, [])
+        assert first.code < 0i64
+        let .Some(x) = std.hot.try_box_take<WireExchange>(bridge) else { assert false; return }
+        let request = x.request()
+        let answer = if accepting {
+            let guest = NewScore { root: World.new<Score>() }
+            wire_invoke(mut guest, request)
+        } else {
+            let guest = GuestScore { root: World.new<Score>() }
+            wire_invoke(mut guest, request)
+        }
+        assert x.answer(answer) is .Ok(_)
+        x.begin()
+        std.hot.box_put<WireExchange>(bridge, move x)
+        let migrated = guest_call(mut host, transfer, mut rows, [])
+        if accepting {
+            assert migrated.code == 1i64
+            let after = guest_call(mut host, CallRow.new(MODE_GIVE), mut rows, [])
+            assert std.text.from_utf8_lossy(after.data.view_of()).contains("\"points\":26")
+        } else {
+            assert migrated.code < 0i64
+            let after = guest_call(mut host, CallRow.new(MODE_GIVE), mut rows, [])
+            assert after.code < 0i64
+        }
+        host.program.close()
+        std.hot.box_drop<WireExchange>(bridge)
+    }
+}

@@ -1,0 +1,51 @@
+/// Expand validated packed tracks at their original sample instants, retaining
+/// any exact channels (including cubic tangents). Exporters use these to write
+/// clips for readers which do not have the runtime bitstream decoder.
+namespace world
+
+pub fn Rig.expand_tracks(mut r:Rig, mut tracks:RigTracks) {
+    if r.packed.is_empty() {return}
+    for index in 0..r.clips.len() {
+        let .Some(span)=r.block(index) else {continue}
+        let words=tracks.packed[span[0]..span[1]]
+        let .Some(block)=PackedBlock.open(words) else {continue}
+        let ids=block.ids(words,0)
+        let count=block.steps+1
+        let length=r.clips[index].length
+        let pose=RigPose.none()
+        pose.turn_to(r,tracks,.None,0.0f32,false)
+        let rows=[Vec.with_capacity<RigKey>(count) for _ in ids]
+        for i in 0..count {
+            let time=if i==block.steps {length} else {i.to_f32()/block.steps.to_f32()*length}
+            pose.unpack(r,words,length,time)
+            for j in 0..ids.len() {
+                let node=track_node(ids[j])
+                let rest=pose.locals[node]
+                let value=match track_path(ids[j]) {
+                    .Translation=>[rest.translation[0],rest.translation[1],rest.translation[2],0.0f32]
+                    .Rotation=>rest.rotation
+                    .Scale=>[rest.scale[0],rest.scale[1],rest.scale[2],0.0f32]
+                    .Weights{first}=>{
+                        let v=[0.0f32;4]
+                        for k in 0..r.morphs.len() {
+                            if r.morphs[k].node!=node {continue}
+                            for c in 0..4 {
+                                let at=first.to_u64()+c
+                                if at<pose.weights[k].len() {v[c]=pose.weights[k][at]}
+                            }
+                        }
+                        v
+                    }
+                }
+                rows[j].push(RigKey{time,value})
+            }
+        }
+        for j in 0..ids.len() {
+            let first=tracks.exact.len()
+            for key in rows[j] {tracks.exact.push(key)}
+            r.clips[index].channels.push(RigChannel{node:track_node(ids[j]),path:track_path(ids[j]),curve:.Linear,first,count})
+        }
+    }
+    r.packed.clear()
+    tracks.packed.clear()
+}

@@ -1,0 +1,138 @@
+/// WebAssembly import and export sections establish the worker ABI. Neither
+/// marker strings in a custom section nor comments in JS imply shared memory.
+namespace engine
+
+struct ThreadModule {
+    pages: u32 = 0u32
+    venom: bool = false
+    bindgen: bool = false
+}
+
+priv struct ThreadReader {
+    at: u64 = 0u64
+    failed: bool = false
+}
+
+priv fn ThreadReader.byte(mut r: ThreadReader, data: [u8]) -> u8 {
+    if r.at >= data.len() { r.failed = true; return 0u8 }
+    let b = data[r.at]
+    r.at += 1u64
+    b
+}
+
+priv fn ThreadReader.number(mut r: ThreadReader, data: [u8]) -> u64 {
+    let n = 0u64
+    for i in 0u64..5u64 {
+        let b = r.byte(data)
+        if i == 4u64 && b > 15u8 { r.failed = true; return 0u64 }
+        n = n | ((b & 127u8).to_u64() << (i * 7u64))
+        if b < 128u8 { return n }
+    }
+    r.failed = true
+    0u64
+}
+
+priv fn ThreadReader.name(mut r: ThreadReader, data: [u8]) -> str {
+    let size = r.number(data)
+    let start = r.at
+    if size > data.len() - start { r.failed = true; return "" }
+    r.at += size
+    std.text.from_utf8(data[start..r.at].to_vec()) catch { _ => { r.failed = true; "" } }
+}
+
+priv fn ThreadModule.imports(mut m: ThreadModule, data: [u8]) -> bool {
+    let r = ThreadReader {}
+    let count = r.number(data)
+    if count == 0u64 || count > data.len() { return false }
+    for _ in 0u64..count {
+        let module = r.name(data)
+        let field = r.name(data)
+        let kind = r.byte(data)
+        if r.failed { return false }
+        if kind == 0u8 { let _ = r.number(data) }
+        else if kind == 2u8 {
+            // A shared memory type has both the shared and has-max bits set.
+            if r.byte(data) != 3u8 || m.pages != 0u32 { return false }
+            let low = r.number(data)
+            let high = r.number(data)
+            if low == 0u64 || low > high || high > 65536u64 { return false }
+            m.pages = low.to_u32()
+            m.venom = count == 1u64 && module == "env" && field == "memory" && high == 65536u64
+        } else { return false }
+    }
+    !r.failed && r.at == data.len() && m.pages != 0u32
+}
+
+priv fn ThreadModule.exports(mut m: ThreadModule, data: [u8]) -> bool {
+    let r = ThreadReader {}
+    let count = r.number(data)
+    if count == 0u64 || count > data.len() { return false }
+    let functions = [
+        "blood_alloc", "__wasm_init_tls", "pe_thread_control", "pe_thread_lane",
+        "pe_prepare_help", "pe_prepare_stopped", "pe_tick_begin", "pe_tick_close",
+        "pe_tick_commands", "pe_tick_queue", "pe_tick_record", "pe_tick_calculate",
+        "pe_tick_publish", "pe_tick_drop",
+        "pe_page_create", "pe_page_decode", "pe_page_upload", "pe_page_drop",
+        "pe_discard_take", "pe_discard_release",
+    ]
+    let globals = ["__stack_pointer", "__tls_size", "__tls_align"]
+    let found = [false; 20]
+    let storage = [false; 3]
+    let memory = false
+    for _ in 0u64..count {
+        let name = r.name(data)
+        let kind = r.byte(data)
+        let index = r.number(data)
+        if r.failed { return false }
+        if kind == 0u8 {
+            if name == "__wbindgen_thread_destroy" { m.bindgen = true }
+            for i in 0u64..functions.len() {
+                if functions[i] == name { found[i] = true }
+            }
+        } else if kind == 2u8 && name == "memory" && index == 0u64 {
+            memory = true
+        } else if kind == 3u8 {
+            for i in 0u64..globals.len() {
+                if globals[i] == name { storage[i] = true }
+            }
+        }
+    }
+    if !memory { m.venom = false }
+    for matched in found { if !matched { m.venom = false } }
+    for matched in storage { if !matched { m.venom = false } }
+    r.at == data.len() && (m.venom || m.bindgen)
+}
+
+fn thread_module(data: [u8]) -> Option<ThreadModule> {
+    if !std.bytes.starts_with(data, b"\x00asm\x01\x00\x00\x00") { return .None }
+    let m = ThreadModule {}
+    let r = ThreadReader { at: 8u64 }
+    let exports = false
+    let code = false
+    while r.at < data.len() {
+        let kind = r.byte(data)
+        let size = r.number(data)
+        if r.failed || size > data.len() - r.at { return .None }
+        let section = data[r.at..r.at + size]
+        if kind == 2u8 && (m.pages != 0u32 || !m.imports(section)) { return .None }
+        if kind == 5u8 { return .None }
+        if kind == 7u8 {
+            if exports || m.pages == 0u32 || !m.exports(section) { return .None }
+            exports = true
+        }
+        if kind == 10u8 {
+            if !exports || size <= 1u64 || code { return .None }
+            code = true
+        }
+        r.at += size
+    }
+    if !code { return .None }
+    .Some(move m)
+}
+
+/// Required initial pages for a threaded Venom player. No functions or
+/// globals may be imported from the host, only the one shared env.memory.
+pub fn threaded_player_pages(data: [u8]) -> Option<u32> {
+    let .Some(m) = thread_module(data) else { return .None }
+    if m.venom { .Some(m.pages) } else { .None }
+}

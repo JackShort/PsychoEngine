@@ -1,0 +1,115 @@
+/// Presentation-only additions to one picture. These are decoded independently
+/// of the camera so animated model, proxy and lamp sampling share one instant.
+namespace pe_render
+
+pub struct SceneDirectives {
+    pub actors: Option<std.json.Value> = .None
+    pub overrides: Option<Vec<art.RadianceLight>> = .None
+    pub cues: Vec<LampCue> = []
+    pub boxes: Vec<art.BoxProxy> = []
+}
+
+priv fn read_lamp_cue(move f: world.Fields, mut issues: Vec<world.Issue>) -> LampCue {
+    f.needs(["mode", "id"])
+    let mode = f.text("mode", "")
+    let id = f.text("id", "")
+    if mode == "dim" {
+        f.needs(["source", "dimmer"])
+        let source = f.text("source", "")
+        let dimmer = f.number("dimmer", 0.0f32)
+        f.end([], mut issues)
+        return .Dim { id: move id, source: move source, dimmer }
+    }
+    if mode != "add" { f.issue("mode", "expected add or dim") }
+    f.needs(["position", "linearRgb", "lumens", "radius", "scattering"])
+    let lamp = CueLight {
+        position: pe_math.Vec3.from_array(f.triple("position", [0.0f32; 3]))
+        camera_relative: f.flag("cameraRelative", false)
+        linear_rgb: f.triple("linearRgb", [0.0f32; 3])
+        lumens: f.number("lumens", 0.0f32)
+        radius: f.number("radius", 0.0f32)
+        scattering: f.number("scattering", 0.0f32)
+    }
+    if f.maybe_triple("target") is .Some(p) { lamp.target = .Some(pe_math.Vec3.from_array(p)) }
+    if f.object("spot") is .Some(s) {
+        s.needs(["direction", "inner", "outer"])
+        lamp.spot = .Some(world.SpotSpec {
+            direction: s.triple("direction", [0.0f32; 3])
+            inner: s.number("inner", 0.0f32)
+            outer: s.number("outer", 0.0f32)
+        })
+        s.end([], mut issues)
+    }
+    f.end([], mut issues)
+    .Add { id: move id, light: lamp }
+}
+
+pub fn SceneDirectives.read(data: std.json.Value, offline: bool) -> Result<SceneDirectives, str> {
+    let result = SceneDirectives {}
+    let issues = Vec.new<world.Issue>()
+    if data.get_view("lights") is .Some(v) && !v.is_null() {
+        let .List { items } = v else { return .Err("lights requires an array") }
+        let rows = Vec.with_capacity<art.RadianceLight>(items.len())
+        for i in 0u64..items.len() {
+            if world.Fields.of(items[i].clone(), "lights[${i}]", mut issues) is .Some(f) {
+                f.needs(["pos_radius", "color_watts"])
+                rows.push(art.RadianceLight {
+                    pos_radius: f.quad("pos_radius", [0.0f32; 4])
+                    color_watts: f.quad("color_watts", [0.0f32; 4])
+                    direction: f.quad("direction", [0.0f32; 4])
+                    cone: f.quad("cone", [0.0f32; 4])
+                })
+                f.end([], mut issues)
+            }
+        }
+        result.overrides = .Some(move rows)
+    }
+    if data.get_view("boxes") is .Some(v) {
+        let .List { items } = v else { return .Err("boxes requires an array") }
+        for i in 0u64..items.len() {
+            if world.Fields.of(items[i].clone(), "boxes[${i}]", mut issues) is .Some(f) {
+                f.needs(["min", "max", "albedo"])
+                result.boxes.push(art.BoxProxy {
+                    min: f.quad("min", [0.0f32; 4])
+                    max: f.quad("max", [0.0f32; 4])
+                    albedo: f.quad("albedo", [0.0f32; 4])
+                })
+                f.end([], mut issues)
+            }
+        }
+    }
+    if data.get_view("filmLights") is .Some(v) {
+        let .List { items } = v else { return .Err("filmLights requires an array") }
+        for i in 0u64..items.len() {
+            if world.Fields.of(items[i].clone(), "filmLights[${i}]", mut issues) is .Some(f) {
+                result.cues.push(read_lamp_cue(move f, mut issues))
+            }
+        }
+    }
+    if data.get_view("filmActors") is .Some(v) {
+        let .Object { keys, .. } = v else { return .Err("invalid filmActors") }
+        if offline && keys.len() > 0u64 { result.actors = .Some(v.to_owned()) }
+    }
+    if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+    if offline && !result.cues.is_empty() && result.overrides is .Some(_) {
+        return .Err("film lights require a scene without presentation overrides")
+    }
+    .Ok(move result)
+}
+
+/// Start with the newly sampled gameplay lamps on every draw. An override
+/// replaces the list. A fixture layer follows actor motion and cell updates.
+pub fn SceneDirectives.illuminate(d: SceneDirectives, mut t: Painter, lens: Lens) -> Result<(), str> {
+    if d.overrides is .Some(rows) { t.override_lamps(rows.view_of(), [lens.eye]) }
+    if d.cues.is_empty() { return .Ok(()) }
+    let old = std.mem.take(mut t.extras.lamps.sources)
+    let .Some(source) = move old else { return .Err("missing scene lamps") }
+    let result = if lens.film is .Some(_) {
+        try source.direct(d.cues.view_of())
+    } else {
+        try source.direct_live(d.cues.view_of(), lens.camera_view())
+    }
+    t.extras.lamps.sources = .Some(move source)
+    if result is .Err(e) { return .Err(e.why) }
+    .Ok(())
+}

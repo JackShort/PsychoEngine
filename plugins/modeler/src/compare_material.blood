@@ -1,0 +1,96 @@
+/// The first two labels mark background and an exposed inner face. If the
+/// models have no material names in common, only these labels are meaningful.
+namespace pe_modeler
+
+priv struct CompareLabels {
+    names:Vec<str>
+    high:Vec<u32>
+    low:Vec<u32>
+    a_coats:Vec<bool>
+    b_coats:Vec<bool>
+    worn:bool
+    known:bool
+}
+
+priv fn compare_name(name:str)->(str,bool) {
+    let n=name.len()
+    while n>0 && name[0..n].ends_with("_") {n-=1}
+    if name[0..n].ends_with(".level") {return (name[0..n-6].clone(),false)}
+    if name[0..n].ends_with(".wide") {return (name[0..n-5].clone(),false)}
+    (name.clone(),name[0..n].ends_with(".coat"))
+}
+
+priv fn compare_labels(high:MeshSet,low:MeshSet)->CompareLabels {
+    let names=Vec.new<str>()
+    let a=Vec.new<u32>()
+    let b=Vec.new<u32>()
+    let coats1=Vec.new<bool>()
+    let coats2=Vec.new<bool>()
+    let known=false
+    let worn=false
+    for side in 0..2 {
+        let source=if side==0 {high.pieces.view_of()} else {low.pieces.view_of()}
+        for piece in source {
+            let (name,coat)=compare_name(piece.material_name)
+            let k=for j in 0..names.len() {if names[j]==name {break j}} else {names.len()}
+            if k==names.len() {names.push(move name)}
+            let number=k.to_u32()+2
+            worn=worn || coat || piece.tress is .Some(_)
+            if side==0 {a.push(number);coats1.push(coat || piece.tress is .Some(_))}
+            else {
+                known=known || a.contains(number)
+                b.push(number);coats2.push(coat || piece.tress is .Some(_))
+            }
+        }
+    }
+    known=known && !worn
+    if !known {
+        for i in 0..a.len() {a[i]=2u32}
+        for i in 0..b.len() {b[i]=2u32}
+    }
+    CompareLabels{names:move names,high:move a,low:move b,a_coats:move coats1,b_coats:move coats2,worn,known}
+}
+
+priv struct ComparePaint {
+    shown:Vec<u64>
+    total:u64=0
+    off:Vec<f64>=[]
+}
+
+/// Measure every pixel against the nearest pixel with the same material on
+/// the other model. Exact matches are implicit zeroes in the distribution.
+priv fn compare_wander(a:CompareCover,b:CompareCover,labels:u64,scale:f64,size:f64)->ComparePaint {
+    let result=ComparePaint{shown:Vec.filled<u64>(labels+2,0u64)}
+    for side in 0..2 {
+        let at=side*PROOF_PIXELS
+        let wrong=Vec.filled<Vec<u64>>(labels+2,[])
+        for i in 0..PROOF_PIXELS {
+            let f=a.paint[at+i]
+            if f==0 {continue}
+            let k=f.to_u64()
+            result.shown[k]+=1
+            result.total+=1
+            if b.paint[at+i]!=f {wrong[k].push(i)}
+        }
+        for k in 1..wrong.len() {
+            if wrong[k].is_empty() {continue}
+            let found=false
+            let same=Vec.with_capacity<bool>(PROOF_PIXELS)
+            for i in 0..PROOF_PIXELS {
+                let matches=b.paint[at+i].to_u64()==k
+                same.push(matches)
+                found=found || matches
+            }
+            if found {
+                let rows=compare_rows(same)
+                for i in wrong[k] {
+                    let distance=kernel.max(0.0,std.f64.sqrt(compare_away(rows,i).to_f64())-1.0)/scale
+                    result.off.push(kernel.min(distance,size).to_f32().to_f64())
+                }
+            } else {
+                for _ in wrong[k] {result.off.push(size.to_f32().to_f64())}
+            }
+        }
+    }
+    result
+}

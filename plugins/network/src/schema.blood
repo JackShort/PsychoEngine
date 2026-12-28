@@ -213,6 +213,14 @@ pub fn Visibility.from_u8(v: u8) -> Option<Visibility> {
     .None
 }
 
+pub fn parse_visibility(s: str) -> Option<Visibility> {
+    if s == "all" { return .Some(.All) }
+    if s == "owner" { return .Some(.Owner) }
+    if s == "team" { return .Some(.Team) }
+    if s == "serverOnly" { return .Some(.ServerOnly) }
+    .None
+}
+
 @derive(Copy, Eq, Show)
 pub enum PeerRole {
     Host
@@ -742,10 +750,10 @@ pub fn NetworkRules.effective_component_visibility(r: NetworkRules, entity_id: s
     if r.component_visibility.get_view(scoped) is .Some(v) {
         return v.to_owned()
     }
-    match r.component_visibility.get_view(comp_name) {
-        .Some(v) => v.to_owned()
-        .None => .All
+    if r.component_visibility.get_view(comp_name) is .Some(v) {
+        return v.to_owned()
     }
+    r.effective_entity_visibility(entity_id)
 }
 
 pub fn NetworkRules.entity_team(r: NetworkRules, entity_id: str, owner_team: Option<str>) -> Option<str> {
@@ -756,6 +764,323 @@ pub fn NetworkRules.entity_team(r: NetworkRules, entity_id: str, owner_team: Opt
         .Some(t) => .Some(t.clone())
         .None => .None
     }
+}
+
+pub fn NetworkRules.duplicate(r: NetworkRules) -> NetworkRules {
+    let out = NetworkRules.new()
+    for i in 0u64..r.entity_visibility.len() {
+        if r.entity_visibility.key_at(i) is .Some(k) && r.entity_visibility.val_at_view(i) is .Some(v) {
+            let _ = out.entity_visibility.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    for i in 0u64..r.component_visibility.len() {
+        if r.component_visibility.key_at(i) is .Some(k) && r.component_visibility.val_at_view(i) is .Some(v) {
+            let _ = out.component_visibility.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    for i in 0u64..r.state_visibility.len() {
+        if r.state_visibility.key_at(i) is .Some(k) && r.state_visibility.val_at_view(i) is .Some(v) {
+            let _ = out.state_visibility.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    for i in 0u64..r.state_owners.len() {
+        if r.state_owners.key_at(i) is .Some(k) && r.state_owners.val_at_view(i) is .Some(v) {
+            let _ = out.state_owners.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    for i in 0u64..r.state_teams.len() {
+        if r.state_teams.key_at(i) is .Some(k) && r.state_teams.val_at_view(i) is .Some(v) {
+            let _ = out.state_teams.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    for i in 0u64..r.entity_teams.len() {
+        if r.entity_teams.key_at(i) is .Some(k) && r.entity_teams.val_at_view(i) is .Some(v) {
+            let _ = out.entity_teams.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    for i in 0u64..r.parents.len() {
+        if r.parents.key_at(i) is .Some(k) && r.parents.val_at_view(i) is .Some(v) {
+            let _ = out.parents.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    out
+}
+
+priv fn push_vis_map_json(mut out: Vec<u8>, m: pe_codec.SortedMap<Visibility>) {
+    out.push(123u8)
+    for i in 0u64..m.len() {
+        if i > 0u64 { out.push(44u8) }
+        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(v) {
+            append_json_escaped_str(mut out, k)
+            out.push(58u8)
+            append_json_escaped_str(mut out, v.to_owned().as_str())
+        }
+    }
+    out.push(125u8)
+}
+
+priv fn push_str_map_json(mut out: Vec<u8>, m: pe_codec.SortedMap<str>) {
+    out.push(123u8)
+    for i in 0u64..m.len() {
+        if i > 0u64 { out.push(44u8) }
+        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(v) {
+            append_json_escaped_str(mut out, k)
+            out.push(58u8)
+            append_json_escaped_str(mut out, v)
+        }
+    }
+    out.push(125u8)
+}
+
+pub fn NetworkRules.to_json(r: NetworkRules) -> str {
+    let out = Vec.new<u8>()
+    push_bytes(mut out, b"{\"entityVisibility\":")
+    push_vis_map_json(mut out, r.entity_visibility)
+    push_bytes(mut out, b",\"componentVisibility\":")
+    push_vis_map_json(mut out, r.component_visibility)
+    push_bytes(mut out, b",\"stateVisibility\":")
+    push_vis_map_json(mut out, r.state_visibility)
+    push_bytes(mut out, b",\"stateOwners\":{")
+    for i in 0u64..r.state_owners.len() {
+        if i > 0u64 { out.push(44u8) }
+        if r.state_owners.key_at(i) is .Some(k) && r.state_owners.val_at_view(i) is .Some(v) {
+            append_json_escaped_str(mut out, k)
+            out.push(58u8)
+            let vs = "${v.to_owned()}"
+            let vb: [u8] = vs
+            push_bytes(mut out, vb)
+        }
+    }
+    push_bytes(mut out, b"},\"stateTeams\":")
+    push_str_map_json(mut out, r.state_teams)
+    push_bytes(mut out, b",\"entityTeams\":")
+    push_str_map_json(mut out, r.entity_teams)
+    push_bytes(mut out, b",\"parents\":")
+    push_str_map_json(mut out, r.parents)
+    out.push(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn NetworkRules.merge_from_json(mut r: NetworkRules, v: std.json.Value) {
+    let .Object { keys, values } = v else { return }
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "entityVisibility" {
+            if val is .Object { keys: ek, values: ev } {
+                for j in 0u64..ek.len() {
+                    if ev[j] is .Str { value } {
+                        if parse_visibility(value) is .Some(vis) {
+                            let _ = r.entity_visibility.insert(ek[j].clone(), vis)
+                        }
+                    }
+                }
+            }
+        } else if k == "componentVisibility" {
+            if val is .Object { keys: ck, values: cv } {
+                for j in 0u64..ck.len() {
+                    if cv[j] is .Str { value } {
+                        if parse_visibility(value) is .Some(vis) {
+                            let _ = r.component_visibility.insert(ck[j].clone(), vis)
+                        }
+                    }
+                }
+            }
+        } else if k == "stateVisibility" {
+            if val is .Object { keys: sk, values: sv } {
+                for j in 0u64..sk.len() {
+                    if sv[j] is .Str { value } {
+                        if parse_visibility(value) is .Some(vis) {
+                            let _ = r.state_visibility.insert(sk[j].clone(), vis)
+                        }
+                    }
+                }
+            }
+        } else if k == "stateOwners" {
+            if val is .Object { keys: ok, values: ov } {
+                for j in 0u64..ok.len() {
+                    if ov[j] is .Number { value } {
+                        if (try parse_u64_decimal(value.text)) is .Ok(seat_n) && seat_n <= MAX_SEATS {
+                            let _ = r.state_owners.insert(ok[j].clone(), seat_n.to_u8())
+                        }
+                    }
+                }
+            }
+        } else if k == "stateTeams" {
+            if val is .Object { keys: tk, values: tv } {
+                for j in 0u64..tk.len() {
+                    if tv[j] is .Str { value } { let _ = r.state_teams.insert(tk[j].clone(), value.clone()) }
+                }
+            }
+        } else if k == "entityTeams" {
+            if val is .Object { keys: tk, values: tv } {
+                for j in 0u64..tk.len() {
+                    if tv[j] is .Str { value } { let _ = r.entity_teams.insert(tk[j].clone(), value.clone()) }
+                }
+            }
+        } else if k == "parents" {
+            if val is .Object { keys: pk, values: pv } {
+                for j in 0u64..pk.len() {
+                    if pv[j] is .Str { value } { let _ = r.parents.insert(pk[j].clone(), value.clone()) }
+                }
+            }
+        }
+    }
+}
+
+pub fn NetworkRules.from_json(v: std.json.Value) -> NetworkRules {
+    let r = NetworkRules.new()
+    r.merge_from_json(v)
+    r
+}
+
+/// Projects `play.state` JSON for a specific viewer (`network_view.rs::filter_play_state`).
+/// Strips `serverOnly` keys, other seats' `owner` keys, and other teams' `team` keys.
+pub fn NetworkRules.filter_play_state(
+    r: NetworkRules,
+    state_json: str,
+    viewer_seat: Option<u64>,
+    viewer_team: Option<str>,
+) -> str {
+    let trimmed = state_json.trim()
+    if trimmed.is_empty() || trimmed == "{}" || trimmed == "null" { return "{}" }
+    let parsed = std.json.Value.parse(trimmed) catch { _ => return "{}" }
+    let .Object { keys, values } = parsed else { return canonical_json_value(parsed) }
+    let out_map = pe_codec.SortedMap.new<str>()
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        let val = values[i]
+        let vis: Visibility = match r.state_visibility.get_view(key) {
+            .Some(v) => v.to_owned()
+            .None => .All
+        }
+        match vis {
+            .All => {
+                let _ = out_map.insert(key.clone(), canonical_json_value(val))
+            }
+            .ServerOnly => {}
+            .Owner => {
+                if r.state_owners.get_view(key) is .Some(ow) {
+                    if viewer_seat == .Some(ow.to_owned().to_u64()) {
+                        let _ = out_map.insert(key.clone(), canonical_json_value(val))
+                    }
+                } else if viewer_seat is .Some(seat) {
+                    if val is .Object { keys: subk, values: subv } {
+                        let seat_key = "${seat}"
+                        for si in 0u64..subk.len() {
+                            if subk[si] == seat_key {
+                                let entry = "{${json_str_lit(seat_key)}:${canonical_json_value(subv[si])}}"
+                                let _ = out_map.insert(key.clone(), move entry)
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            .Team => {
+                if r.state_teams.get_view(key) is .Some(tm) {
+                    if viewer_team == .Some(tm.to_owned()) {
+                        let _ = out_map.insert(key.clone(), canonical_json_value(val))
+                    }
+                } else if viewer_team is .Some(vt) {
+                    if val is .Object { keys: subk, values: subv } {
+                        for si in 0u64..subk.len() {
+                            if subk[si] == vt {
+                                let entry = "{${json_str_lit(vt)}:${canonical_json_value(subv[si])}}"
+                                let _ = out_map.insert(key.clone(), move entry)
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let out = Vec.new<u8>()
+    out.push(123u8)
+    for i in 0u64..out_map.len() {
+        if i > 0u64 { out.push(44u8) }
+        if out_map.key_at(i) is .Some(k) && out_map.val_at_view(i) is .Some(v) {
+            append_json_escaped_str(mut out, k)
+            out.push(58u8)
+            let vb: [u8] = v
+            push_bytes(mut out, vb)
+        }
+    }
+    out.push(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Computes a standard base64-encoded 32-byte SHA-256 certificate digest (`atob(s).length === 32`).
+pub fn cert_hash_base64(seed_text: str) -> str {
+    let b: [u8] = seed_text
+    let digest = pe_codec.sha256_bytes(b)
+    pe_codec.base64_encode(digest)
+}
+
+/// Validates and normalizes WebTransport datagram metadata (`standby.rs::Successor::validate_datagram`
+/// & `web/network.mjs::datagramOf`).
+pub fn validate_datagram_metadata_json(v: std.json.Value) -> str fails { NetworkError } {
+    let .Object { keys, values } = v else { fail net_err("datagram metadata must be an object") }
+    let url_opt: Option<str> = .None
+    let hashes = Vec.new<str>()
+    let has_hashes: bool = false
+    let max_frame_opt: Option<u64> = .None
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "url" {
+            if val is .Str { value } { url_opt = .Some(value.clone()) }
+        } else if k == "certificateHashes" {
+            has_hashes = true
+            let .List { items } = val else { fail net_err("datagram metadata missing certificateHashes") }
+            if items.len() == 0u64 || items.len() > 4u64 {
+                fail net_err("datagram certificateHashes must contain 1 to 4 entries")
+            }
+            for hi in 0u64..items.len() {
+                let .Str { value: hs } = items[hi] else { fail net_err("datagram certificateHash must be a string") }
+                let dec = pe_codec.base64_decode(hs) catch { _ => fail net_err("invalid base64 in datagram certificateHash") }
+                if dec.len() != 32u64 {
+                    fail net_err("datagram certificateHash must decode to 32 bytes")
+                }
+                hashes.push(hs.clone())
+            }
+        } else if k == "maxFrameBytes" {
+            let .Number { value } = val else { fail net_err("datagram maxFrameBytes must be an integer") }
+            let n = parse_u64_decimal(value.text) catch { _ => fail net_err("datagram maxFrameBytes must be an integer") }
+            if n < 1u64 || n > DATAGRAM_MAX_FRAME {
+                fail net_err("datagram maxFrameBytes out of range")
+            }
+            max_frame_opt = .Some(n)
+        }
+    }
+    let .Some(url) = url_opt else { fail net_err("datagram metadata missing url") }
+    if !url.starts_with("https://") || url.len() > 512u64 {
+        fail net_err("invalid standby datagram url")
+    }
+    let ub: [u8] = url
+    for i in 0u64..ub.len() {
+        if ub[i] <= 32u8 || ub[i] == 127u8 { fail net_err("invalid standby datagram url") }
+    }
+    if !has_hashes || hashes.is_empty() {
+        fail net_err("datagram metadata missing certificateHashes")
+    }
+    let out = Vec.new<u8>()
+    push_bytes(mut out, b"{\"url\":")
+    append_json_escaped_str(mut out, url)
+    push_bytes(mut out, b",\"certificateHashes\":[")
+    for i in 0u64..hashes.len() {
+        if i > 0u64 { out.push(44u8) }
+        append_json_escaped_str(mut out, hashes[i])
+    }
+    out.push(93u8)
+    if max_frame_opt is .Some(mf) {
+        let mfs = ",\"maxFrameBytes\":${mf}"
+        let mfb: [u8] = mfs
+        push_bytes(mut out, mfb)
+    }
+    out.push(125u8)
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 /// Authoritative room configuration (`plugins/network/src/config.rs::Config`).
@@ -855,12 +1180,65 @@ pub fn RoomConfig.has_diagnostic_replica(c: RoomConfig, seat: u64, active_replic
     }
 }
 
+pub fn RoomConfig.default_diagnostics(mode: ReplicationMode, seat_count: u64) -> DiagnosticsMode {
+    if mode == .Projected || seat_count > DIAGNOSTICS_AUTO_OFF_SEATS {
+        .Off
+    } else {
+        .All
+    }
+}
+
 pub fn RoomConfig.handshake_json(c: RoomConfig) -> str {
-    let base = "{\"build\":\"${c.build}\",\"manifestSha256\":\"${c.seal}\",\"protocol\":\"${PROTOCOL}\",\"simulation\":\"${c.simulation}\",\"tickRate\":${SIM_HZ},\"version\":${ENGINE_API}"
+    let base = "{\"build\":${json_str_lit(c.build)},\"manifestSha256\":${json_str_lit(c.seal)},\"protocol\":${json_str_lit(PROTOCOL)},\"simulation\":${json_str_lit(c.simulation)},\"tickRate\":${SIM_HZ},\"version\":${ENGINE_API}"
     if c.mode == .Projected {
         "${base},\"mode\":\"projected\"}"
     } else {
         "${base}}"
+    }
+}
+
+/// Verifies a client handshake object against this room's `RoomConfig.handshake_json()`.
+pub fn RoomConfig.check_handshake(c: RoomConfig, hs: std.json.Value) fails { NetworkError } {
+    let .Object { keys, values } = hs else { fail net_fault("handshake_mismatch", "incompatible build handshake") }
+    let saw_mode: bool = false
+    let saw_version: bool = false
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let v = values[i]
+        if k == "protocol" {
+            let .Str { value } = v else { fail net_fault("handshake_mismatch", "protocol mismatch") }
+            if value != PROTOCOL { fail net_fault("handshake_mismatch", "protocol mismatch") }
+        } else if k == "build" {
+            let .Str { value } = v else { fail net_fault("handshake_mismatch", "build pin mismatch") }
+            if value != c.build { fail net_fault("handshake_mismatch", "build pin mismatch") }
+        } else if k == "manifestSha256" {
+            let .Str { value } = v else { fail net_fault("handshake_mismatch", "manifestSha256 mismatch") }
+            if value != c.seal { fail net_fault("handshake_mismatch", "manifestSha256 mismatch") }
+        } else if k == "simulation" {
+            let .Str { value } = v else { fail net_fault("handshake_mismatch", "simulation mismatch") }
+            if value != c.simulation { fail net_fault("handshake_mismatch", "simulation mismatch") }
+        } else if k == "tickRate" {
+            let .Number { value } = v else { fail net_fault("handshake_mismatch", "tickRate mismatch") }
+            let n = parse_u64_decimal(value.text) catch { _ => fail net_fault("handshake_mismatch", "tickRate mismatch") }
+            if n != SIM_HZ.to_u64() { fail net_fault("handshake_mismatch", "tickRate mismatch") }
+        } else if k == "version" {
+            saw_version = true
+            let .Number { value } = v else { fail net_fault("handshake_mismatch", "version mismatch") }
+            let n = parse_u64_decimal(value.text) catch { _ => fail net_fault("handshake_mismatch", "version mismatch") }
+            if n != ENGINE_API.to_u64() { fail net_fault("handshake_mismatch", "version mismatch") }
+        } else if k == "mode" {
+            saw_mode = true
+            let .Str { value } = v else { fail net_fault("handshake_mismatch", "mode mismatch") }
+            if c.mode == .Projected && value != "projected" {
+                fail net_fault("handshake_mismatch", "mode mismatch")
+            }
+            if c.mode == .Lockstep && value != "lockstep" {
+                fail net_fault("handshake_mismatch", "mode mismatch")
+            }
+        }
+    }
+    if saw_version && c.mode == .Projected && !saw_mode {
+        fail net_fault("handshake_mismatch", "projected room requires mode:projected handshake")
     }
 }
 

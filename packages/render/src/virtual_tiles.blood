@@ -1,0 +1,1192 @@
+/// Virtual material tiles: bounded physical tile cache, GPU feedback gather & ring readback,
+/// automatic per-layer bias under memory pressure, and page table management.
+///
+/// Exact 1:1 port of `origin/main:crates/render/src/materials/tiles.rs`.
+namespace pe_render
+
+/// Readback request ID base for the 3-deep virtual tile feedback ring (`24, 25, 26`).
+pub const VT_FEEDBACK_READBACK: u32 = 24u32
+/// Readbacks in flight.
+pub const VT_DEPTH: u64 = 3u64
+/// Tile bytes uploaded per frame, matching `TEXTURE_SLICE`.
+pub const VT_UPLOAD_BUDGET: u64 = 2u64 * 1024u64 * 1024u64
+/// Pages offered to the loader at once.
+pub const VT_OFFER: u64 = 8u64
+/// Pixels between feedback samples along each axis.
+pub const VT_STRIDE: u32 = 2u32
+/// Share of the cache a layer may refill to when it sharpens again.
+priv const VT_ROOM: f32 = 0.85f32
+/// Feedback readbacks to wait before sharpening a biased layer again.
+priv const VT_CALM: u32 = 60u32
+/// Prepared tiles held for upload at most.
+priv const VT_STAGED_MAX: u64 = 96u64
+
+@derive(Copy, Eq, Show)
+pub struct VtEntry {
+    pub edge: u32
+    pub row: u32
+    pub bit: u32
+    pub levels: u32
+}
+
+priv fn VtEntry.region(e: VtEntry) -> u32 {
+    let t0 = e.edge / art.VT_TILE
+    2u32 * t0 - ((2u32 * t0) >> e.levels)
+}
+
+/// Tile key: 12-bit slot (`0..4096`), 4-bit level (`0..15`), 8-bit row (`0..255`), 8-bit col (`0..255`).
+@inline @deterministic
+pub fn vt_key(slot: u32, level: u32, x: u32, y: u32) -> u32 {
+    (slot << 20u32) | (level << 16u32) | (y << 8u32) | x
+}
+
+@inline @deterministic
+pub fn vt_unkey(k: u32) -> (u32, u32, u32, u32) {
+    (k >> 20u32, (k >> 16u32) & 15u32, k & 255u32, (k >> 8u32) & 255u32)
+}
+
+@inline @deterministic
+pub fn vt_key_slot(k: u32) -> u32 { k >> 20u32 }
+
+@inline @deterministic
+pub fn vt_key_level(k: u32) -> u32 { (k >> 16u32) & 15u32 }
+
+/// Cache slots along each side for a byte budget, bounded by `max_tex_2d`.
+@deterministic
+pub fn vt_side_for_limit(budget: u64, format: art.BlockFormat, max_tex_2d: u32) -> u32 {
+    let pair = 2u64 * art.vt_tile_bytes(format)
+    if pair == 0u64 || budget == 0u64 { return 0u32 }
+    let eff = std.num.max(max_tex_2d, art.VT_SLOT)
+    let max_side = std.num.max(eff / art.VT_SLOT, 1u32)
+    let raw = std.f64.floor(std.f64.sqrt((budget / pair).to_f64())).to_u32()
+    std.num.min(raw, max_side)
+}
+
+@derive(Copy, Eq, Show)
+pub struct VtStats {
+    pub uploads: u64 = 0u64
+    pub uploaded_bytes: u64 = 0u64
+    pub evictions: u64 = 0u64
+    pub misses: u64 = 0u64
+    pub requested: u32 = 0u32
+    pub missing: u32 = 0u32
+    pub full: u64 = 0u64
+    pub dropped: u64 = 0u64
+    pub pages: u64 = 0u64
+}
+
+/// CPU residency & page-table mirror for virtual material layers (GPU-free, directly unit-testable).
+pub struct VirtualResidency {
+    pub entries: Vec<Option<VtEntry>>
+    pub side: u32
+    pub width: u32
+    pub rows: u32
+    pub words: u32
+    pub resident: std.Map<u32, u32>
+    pub owner: Vec<u32>
+    pub used: Vec<u64>
+    pub free: Vec<u32>
+    pub mirror: Vec<u32>
+    pub dirty: Vec<bool>
+    /// Missing tiles of the latest feedback, coarse first.
+    pub wanted: Vec<u32>
+    /// Every tile of the latest feedback with its ancestors.
+    pub needed: std.Map<u32, bool>
+    companions: Vec<Option<u32>>
+    second_companions: Vec<Option<u32>>
+    heights: Vec<f32>
+    blended: Vec<bool>
+    pub bias: Vec<u8>
+    pub calm: u32
+    pub blurred: u64
+    pub frame: u64
+    pub stats: VtStats
+}
+
+pub fn VirtualResidency.new(layers: [art.MaterialLayer], side: u32) -> VirtualResidency fails { TextureError } {
+    let entries = Vec.filled<Option<VtEntry>>(art.MAX_LAYERS, .None)
+    let blended = Vec.filled<bool>(art.MAX_LAYERS, false)
+    let (rows, width, bit) = (0u32, 1u32, 0u32)
+    if side > 0u32 {
+        for i in 0u64..layers.len() {
+            let .Some(edge) = layers[i].virtual_edge else { continue }
+            art.vt_check_edge(edge) catch { _ => fail .Unfit { slot: layers[i].slot } }
+            let slot = layers[i].slot.to_u64()
+            if slot >= art.MAX_LAYERS { fail .Unfit { slot: layers[i].slot } }
+            let e = VtEntry { edge, row: rows, bit, levels: art.vt_levels(edge) }
+            rows += edge / art.VT_TILE
+            width = std.num.max(width, e.region())
+            bit += art.vt_total_tiles(edge)
+            entries[slot] = .Some(e)
+            blended[slot] = (layers[i].flags & art.MAT_FLAG_ALPHA != 0u32) && (layers[i].flags & art.MAT_FLAG_CUTOUT == 0u32)
+        }
+    }
+    let companions = Vec.filled<Option<u32>>(art.MAX_LAYERS, .None)
+    let second_companions = Vec.filled<Option<u32>>(art.MAX_LAYERS, .None)
+    let heights = Vec.filled<f32>(art.MAX_LAYERS, 0.0f32)
+    for i in 0u64..layers.len() {
+        let .Some(colour) = layers[i].virtual_edge else { continue }
+        let slot = layers[i].slot.to_u64()
+        if slot >= art.MAX_LAYERS || entries[slot] is .None { continue }
+        if layers[i].relief is .Some(rel) {
+            if rel.to_u64() < art.MAX_LAYERS {
+                if entries[rel.to_u64()] is .Some(re) && re.edge <= colour {
+                    companions[slot] = .Some(rel)
+                }
+            }
+        }
+        if layers[i].layer is .Some(sec) {
+            if sec.to_u64() < art.MAX_LAYERS {
+                if entries[sec.to_u64()] is .Some(se) && se.edge <= colour {
+                    second_companions[slot] = .Some(sec)
+                }
+            }
+        }
+        heights[slot] = pe_math.f32_max(layers[i].height ?? 0.0f32, 0.0f32)
+    }
+    let cap = (side * side).to_u64()
+    let free = Vec.with_capacity<u32>(cap)
+    let s = side * side
+    while s > 0u32 {
+        s -= 1u32
+        free.push(s)
+    }
+    let words = std.num.max((bit + 31u32) / 32u32, 1u32)
+    let mirror_len = (width * std.num.max(rows, 1u32)).to_u64()
+    VirtualResidency {
+        entries: move entries
+        side
+        width
+        rows
+        words
+        resident: std.Map.new<u32, u32>()
+        owner: Vec.filled<u32>(cap, std.u32.MAX)
+        used: Vec.filled<u64>(cap, 0u64)
+        free: move free
+        mirror: Vec.filled<u32>(mirror_len, 0u32)
+        dirty: Vec.filled<bool>(art.MAX_LAYERS, false)
+        wanted: Vec.new<u32>()
+        needed: std.Map.new<u32, bool>()
+        companions: move companions
+        second_companions: move second_companions
+        heights: move heights
+        blended: move blended
+        bias: Vec.filled<u8>(art.MAX_LAYERS, 0u8)
+        calm: 0u32
+        blurred: 0u64
+        frame: 0u64
+        stats: VtStats {}
+    }
+}
+
+pub fn VirtualResidency.active(r: VirtualResidency) -> bool { r.rows > 0u32 }
+
+/// Shader `VirtualTable` words: `MAX_LAYERS * 4` layer descriptors followed by `MAX_LAYERS` float heights.
+pub fn VirtualResidency.table_words(r: VirtualResidency) -> Vec<u32> {
+    let out = Vec.filled<u32>(art.MAX_LAYERS * 5u64, 0u32)
+    for slot in 0u64..art.MAX_LAYERS {
+        if r.entries[slot] is .Some(e) {
+            out[slot * 4u64] = e.row
+            out[slot * 4u64 + 1u64] = e.edge
+            out[slot * 4u64 + 2u64] = e.bit
+            out[slot * 4u64 + 3u64] = e.levels
+        }
+        out[art.MAX_LAYERS * 4u64 + slot] = std.f32.to_bits(r.heights[slot])
+    }
+    out
+}
+
+/// Converts per-layer CPU coverage scores for translucent/blended virtual surfaces into feedback bits.
+pub fn VirtualResidency.translucent_bits(r: VirtualResidency, scores: [f32], blended_only: bool) -> (Vec<u32>, bool) {
+    let bits = Vec.filled<u32>(r.words.to_u64(), 0u32)
+    let any = false
+    if !r.active() { return (move bits, false) }
+    for slot in 0u64..art.MAX_LAYERS {
+        let .Some(e) = r.entries[slot] else { continue }
+        if blended_only && !r.blended[slot] { continue }
+        let score = if slot < scores.len() { scores[slot] } else { 0.0f32 }
+        if !std.f32.is_finite(score) || score <= 0.0f32 { continue }
+        let target_edge = pe_math.f32_clamp(std.f32.sqrt(score) * 8192.0f32, 1024.0f32, e.edge.to_f32())
+        let raw_lvl = std.f32.round(pe_math.f32_max(std.f32.log2(e.edge.to_f32() / target_edge), 0.0f32)).to_u32()
+        let level = std.num.min(raw_lvl, std.u32.saturating_sub(e.levels, 1u32))
+        let count = art.vt_tiles(e.edge, level)
+        let first = e.bit + art.vt_level_offset(e.edge, level)
+        for i in 0u32..(count * count) {
+            let b = first + i
+            let w = (b >> 5u32).to_u64()
+            if w < bits.len() { bits[w] |= 1u32 << (b & 31u32) }
+        }
+        any = true
+    }
+    (move bits, any)
+}
+
+/// Add tile `(x, y)` of `level` and every ancestor up to coarsest virtual level.
+priv fn VirtualResidency.want(r: VirtualResidency, mut out: Vec<u32>, mut seen_set: std.Map<u32, bool>, slot: u32, level: u32, x_in: u32, y_in: u32) {
+    let .Some(e) = r.entries[slot.to_u64()] else { return }
+    let (x, y) = (x_in, y_in)
+    for l in level..e.levels {
+        let k = vt_key(slot, l, x, y)
+        if seen_set.lookup(k) is .Some(_) { break }
+        let _ = seen_set.insert(k, true)
+        out.push(k)
+        x = x / 2u32
+        y = y / 2u32
+    }
+}
+
+/// The tiles one layer's feedback asks for at its current bias, with companions and ancestors.
+priv fn VirtualResidency.family(r: VirtualResidency, slot: u64, tiles: [[u32; 3]]) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let set = std.Map.new<u32, bool>()
+    let .Some(e) = r.entries[slot] else { return out }
+    let bias = r.bias[slot].to_u32()
+    for i in 0u64..tiles.len() {
+        let level = tiles[i][0u64]
+        let x = tiles[i][1u64]
+        let y = tiles[i][2u64]
+        r.want(mut out, mut set, slot.to_u32(), level + bias, x >> bias, y >> bias)
+        let comps: [Option<u32>; 2] = [r.companions[slot], r.second_companions[slot]]
+        for ci in 0u64..2u64 {
+            let .Some(comp) = comps[ci] else { continue }
+            let comp_edge = match r.entries[comp.to_u64()] { .Some(ce) => ce.edge, .None => e.edge }
+            let shift = art.ilog2_u32(e.edge / std.num.max(comp_edge, 1u32))
+            let up = std.u32.saturating_sub(shift, level) + bias
+            r.want(mut out, mut set, comp, std.u32.saturating_sub(level, shift) + bias, x >> up, y >> up)
+        }
+    }
+    out
+}
+
+priv fn vt_swap_users(mut users: std.Map<u32, u32>, mut keys: Vec<u32>, old: [u32], new_list: [u32]) {
+    for i in 0u64..new_list.len() {
+        let k = new_list[i]
+        match users.lookup(k) {
+            .Some(n) => { let _ = users.insert(k, n + 1u32) }
+            .None => {
+                let _ = users.insert(k, 1u32)
+                keys.push(k)
+            }
+        }
+    }
+    for i in 0u64..old.len() {
+        let k = old[i]
+        if users.lookup(k) is .Some(n) {
+            if n <= 1u32 { let _ = users.remove(k) } else { let _ = users.insert(k, n - 1u32) }
+        }
+    }
+}
+
+/// Every needed tile after raising per-layer bias as needed so the working set fits in the cache.
+priv fn VirtualResidency.fit(mut r: VirtualResidency, seen_slots: [u64], seen_tiles: [Vec<[u32; 3]>]) -> Vec<u32> {
+    let capacity = r.owner.len()
+    let n_seen = seen_slots.len()
+    let families = Vec.with_capacity<Vec<u32>>(n_seen)
+    let users = std.Map.new<u32, u32>()
+    let user_keys = Vec.new<u32>()
+    for i in 0u64..n_seen {
+        let fam = r.family(seen_slots[i], seen_tiles[i].view_of())
+        for j in 0u64..fam.len() {
+            let k = fam[j]
+            match users.lookup(k) {
+                .Some(c) => { let _ = users.insert(k, c + 1u32) }
+                .None => {
+                    let _ = users.insert(k, 1u32)
+                    user_keys.push(k)
+                }
+            }
+        }
+        families.push(move fam)
+    }
+    r.calm += 1u32
+    while users.len() > capacity {
+        // Pick layer with smallest (bias, tile_count, slot) that can still be biased coarser.
+        let best: Option<u64> = .None
+        for i in 0u64..n_seen {
+            let slot = seen_slots[i]
+            let max_lvls = match r.entries[slot] { .Some(e) => e.levels, .None => 0u32 }
+            if r.bias[slot].to_u32() >= max_lvls { continue }
+            let better = match best {
+                .None => true
+                .Some(b) => {
+                    let bs = seen_slots[b]
+                    let (ba, bb) = (r.bias[slot], r.bias[bs])
+                    if ba != bb { ba < bb }
+                    else if seen_tiles[i].len() != seen_tiles[b].len() { seen_tiles[i].len() < seen_tiles[b].len() }
+                    else { slot < bs }
+                }
+            }
+            if better { best = .Some(i) }
+        }
+        let .Some(idx) = best else { break }
+        let slot = seen_slots[idx]
+        r.bias[slot] += 1u8
+        r.calm = 0u32
+        let next_fam = r.family(slot, seen_tiles[idx].view_of())
+        vt_swap_users(mut users, mut user_keys, families[idx].view_of(), next_fam.view_of())
+        families[idx] = move next_fam
+    }
+    let any_biased = false
+    for s in 0u64..art.MAX_LAYERS { if r.bias[s] > 0u8 { any_biased = true; break } }
+    if r.calm >= VT_CALM && any_biased {
+        r.calm = 0u32
+        let on_screen = Vec.filled<bool>(art.MAX_LAYERS, false)
+        for i in 0u64..n_seen { on_screen[seen_slots[i]] = true }
+        for s in 0u64..art.MAX_LAYERS { if !on_screen[s] { r.bias[s] = 0u8 } }
+        // Sharpen in the opposite order: max (bias, tile_count, Reverse(slot)), only if <= capacity * ROOM.
+        let best: Option<u64> = .None
+        for i in 0u64..n_seen {
+            let slot = seen_slots[i]
+            if r.bias[slot] == 0u8 { continue }
+            let better = match best {
+                .None => true
+                .Some(b) => {
+                    let bs = seen_slots[b]
+                    let (ba, bb) = (r.bias[slot], r.bias[bs])
+                    if ba != bb { ba > bb }
+                    else if seen_tiles[i].len() != seen_tiles[b].len() { seen_tiles[i].len() > seen_tiles[b].len() }
+                    else { slot < bs }
+                }
+            }
+            if better { best = .Some(i) }
+        }
+        if best is .Some(idx) {
+            let slot = seen_slots[idx]
+            r.bias[slot] -= 1u8
+            let next_fam = r.family(slot, seen_tiles[idx].view_of())
+            vt_swap_users(mut users, mut user_keys, families[idx].view_of(), next_fam.view_of())
+            if users.len().to_f32() > capacity.to_f32() * VT_ROOM {
+                r.bias[slot] += 1u8
+                vt_swap_users(mut users, mut user_keys, next_fam.view_of(), families[idx].view_of())
+            } else {
+                families[idx] = move next_fam
+            }
+        }
+    }
+    let out = Vec.with_capacity<u32>(users.len())
+    let emitted = std.Map.new<u32, bool>()
+    for i in 0u64..user_keys.len() {
+        let k = user_keys[i]
+        if users.lookup(k) is .Some(_) && emitted.lookup(k) is .None {
+            let _ = emitted.insert(k, true)
+            out.push(k)
+        }
+    }
+    out
+}
+
+/// Feedback bits to wanted tiles (ancestors included), refreshing resident LRU timestamps.
+pub fn VirtualResidency.consume(mut r: VirtualResidency, bits: [u32]) {
+    let seen_slots = Vec.new<u64>()
+    let seen_tiles = Vec.new<Vec<[u32; 3]>>()
+    for slot in 0u64..art.MAX_LAYERS {
+        let .Some(e) = r.entries[slot] else { continue }
+        let tiles = Vec.new<[u32; 3]>()
+        for level in 0u32..e.levels {
+            let count = art.vt_tiles(e.edge, level)
+            let first = e.bit + art.vt_level_offset(e.edge, level)
+            for i in 0u32..(count * count) {
+                let b = first + i
+                let w = (b >> 5u32).to_u64()
+                if w < bits.len() && (bits[w] & (1u32 << (b & 31u32))) != 0u32 {
+                    tiles.push([level, i % count, i / count])
+                }
+            }
+        }
+        if !tiles.is_empty() {
+            seen_slots.push(slot)
+            seen_tiles.push(move tiles)
+        }
+    }
+    let needed_list = r.fit(seen_slots.view_of(), seen_tiles.view_of())
+    let blurred = 0u64
+    for i in 0u64..seen_slots.len() { if r.bias[seen_slots[i]] > 0u8 { blurred += 1u64 } }
+    r.blurred = blurred
+    r.needed.clear()
+    let missing = Vec.new<u32>()
+    for i in 0u64..needed_list.len() {
+        let k = needed_list[i]
+        let _ = r.needed.insert(k, true)
+        match r.resident.lookup(k) {
+            .Some(s) => { r.used[s.to_u64()] = r.frame }
+            .None => { missing.push(k) }
+        }
+    }
+    // Coarse first: higher level value first, tie-break by key ascending.
+    missing.sort_by(|a: u32, b: u32| {
+        let (la, lb) = (vt_key_level(a), vt_key_level(b))
+        if la != lb { lb.cmp(la) } else { a.cmp(b) }
+    })
+    r.stats.requested = needed_list.len().to_u32()
+    r.stats.missing = missing.len().to_u32()
+    r.stats.misses += missing.len()
+    r.wanted = move missing
+}
+
+/// Resizes the physical cache to `new_side * new_side`, keeping needed then most-recently-used tiles.
+/// Returns `(old_slot, new_slot)` copy pairs.
+pub fn VirtualResidency.resize(mut r: VirtualResidency, new_side: u32) -> Vec<(u32, u32)> {
+    let kept = Vec.new<(u32, u32, bool, u64)>()
+    for s in 0u64..r.owner.len() {
+        let k = r.owner[s]
+        if k == std.u32.MAX { continue }
+        let is_needed = r.needed.lookup(k) is .Some(_)
+        kept.push((k, s.to_u32(), is_needed, r.used[s]))
+    }
+    // Needed first, then most recently used, then lowest key.
+    kept.sort_by(|a: (u32, u32, bool, u64), b: (u32, u32, bool, u64)| {
+        if a.2 != b.2 { if a.2 { std.Ordering.Less } else { std.Ordering.Greater } }
+        else if a.3 != b.3 { b.3.cmp(a.3) }
+        else { a.0.cmp(b.0) }
+    })
+    let count = (new_side * new_side).to_u64()
+    if kept.len() > count {
+        r.stats.evictions += kept.len() - count
+        kept.truncate(count)
+    }
+    r.side = new_side
+    r.owner = Vec.filled<u32>(count, std.u32.MAX)
+    r.used = Vec.filled<u64>(count, 0u64)
+    r.free = Vec.with_capacity<u32>(std.u64.saturating_sub(count, kept.len()))
+    let s_idx = new_side * new_side
+    let kept_u32 = kept.len().to_u32()
+    while s_idx > kept_u32 {
+        s_idx -= 1u32
+        r.free.push(s_idx)
+    }
+    r.resident.clear()
+    r.calm = 0u32
+    let moves = Vec.with_capacity<(u32, u32)>(kept.len())
+    for i in 0u64..kept.len() {
+        let (k, old_s, _, age) = kept[i]
+        r.owner[i] = k
+        r.used[i] = age
+        let _ = r.resident.insert(k, i.to_u32())
+        moves.push((old_s, i.to_u32()))
+    }
+    for slot in 0u64..art.MAX_LAYERS { r.dirty[slot] = !(r.entries[slot] is .None) }
+    moves
+}
+
+/// Pages to fetch as flat 5-tuples `[slot, level, px, py, tile_mask]`, skipping keys in `skip_keys`.
+pub fn VirtualResidency.requests(r: VirtualResidency, skip_keys: [u32]) -> Vec<u32> {
+    let pages = Vec.new<[u32; 5]>()
+    for i in 0u64..r.wanted.len() {
+        let k = r.wanted[i]
+        let skip = false
+        for si in 0u64..skip_keys.len() { if skip_keys[si] == k { skip = true; break } }
+        if skip { continue }
+        let (slot, level, x, y) = vt_unkey(k)
+        let .Some(e) = r.entries[slot.to_u64()] else { continue }
+        let side = art.vt_side(e.edge, level)
+        let (px, py) = (x / side, y / side)
+        let bit = 1u32 << ((y % side) * side + (x % side))
+        let found: Option<u64> = .None
+        for pi in 0u64..pages.len() {
+            if pages[pi][0u64] == slot && pages[pi][1u64] == level && pages[pi][2u64] == px && pages[pi][3u64] == py {
+                found = .Some(pi)
+                break
+            }
+        }
+        match found {
+            .Some(pi) => { pages[pi][4u64] |= bit }
+            .None => if pages.len() < VT_OFFER { pages.push([slot, level, px, py, bit]) }
+        }
+    }
+    let out = Vec.with_capacity<u32>(pages.len() * 5u64)
+    for i in 0u64..pages.len() {
+        for j in 0u64..5u64 { out.push(pages[i][j]) }
+    }
+    out
+}
+
+priv fn VirtualResidency.claim(mut r: VirtualResidency) -> Option<u32> {
+    if !r.free.is_empty() {
+        return try { .Some(r.free.pop()?) } catch { _ => .None }
+    }
+    let best: Option<(u64, u32)> = .None
+    for s in 0u64..r.owner.len() {
+        let k = r.owner[s]
+        if k == std.u32.MAX || (r.needed.lookup(k) is .Some(_)) { continue }
+        let age = r.used[s]
+        let older = match best { .Some((b_age, _)) => age < b_age, .None => true }
+        if older { best = .Some((age, s.to_u32())) }
+    }
+    let .Some((_, slot_idx)) = best else { return .None }
+    let old = r.owner[slot_idx.to_u64()]
+    let _ = r.resident.remove(old)
+    r.dirty[vt_key_slot(old).to_u64()] = true
+    r.stats.evictions += 1u64
+    .Some(slot_idx)
+}
+
+/// Finds a physical cache slot for tile `k`. Returns `.None` if saturated with needed tiles.
+pub fn VirtualResidency.place(mut r: VirtualResidency, k: u32) -> Option<u32> {
+    if (r.needed.lookup(k) is .None) && r.free.is_empty() {
+        r.stats.dropped += 1u64
+        return .None
+    }
+    let .Some(s) = r.claim() else {
+        r.stats.full += 1u64
+        return .None
+    }
+    r.owner[s.to_u64()] = k
+    r.used[s.to_u64()] = r.frame
+    let _ = r.resident.insert(k, s)
+    r.dirty[vt_key_slot(k).to_u64()] = true
+    let next_wanted = Vec.with_capacity<u32>(r.wanted.len())
+    for i in 0u64..r.wanted.len() { if r.wanted[i] != k { next_wanted.push(r.wanted[i]) } }
+    r.wanted = move next_wanted
+    .Some(s)
+}
+
+pub fn VirtualResidency.is_resident(r: VirtualResidency, k: u32) -> bool { r.resident.lookup(k) is .Some(_) }
+
+priv fn VirtualResidency.rebuild_slot(mut r: VirtualResidency, slot: u32, e: VtEntry) {
+    let t0 = e.edge / art.VT_TILE
+    let l = e.levels
+    while l > 0u32 {
+        l -= 1u32
+        let count = t0 >> l
+        let column = 2u32 * t0 - ((2u32 * t0) >> l)
+        let parent = 2u32 * t0 - ((2u32 * t0) >> (l + 1u32))
+        for y in 0u32..count {
+            for x in 0u32..count {
+                let k = vt_key(slot, l, x, y)
+                let val = match r.resident.lookup(k) {
+                    .Some(s) => (1u32 << 31u32) | (l << 16u32) | ((s / r.side) << 8u32) | (s % r.side)
+                    .None => if l + 1u32 < e.levels {
+                        r.mirror[((e.row + y / 2u32) * r.width + parent + x / 2u32).to_u64()]
+                    } else { 0u32 }
+                }
+                r.mirror[((e.row + y) * r.width + column + x).to_u64()] = val
+            }
+        }
+    }
+}
+
+pub fn VirtualResidency.rebuild_dirty(mut r: VirtualResidency) -> Vec<VtEntry> {
+    let out = Vec.new<VtEntry>()
+    for slot in 0u64..art.MAX_LAYERS {
+        if !r.dirty[slot] { continue }
+        r.dirty[slot] = false
+        let .Some(e) = r.entries[slot] else { continue }
+        r.rebuild_slot(slot.to_u32(), e)
+        out.push(e)
+    }
+    out
+}
+
+pub fn VirtualResidency.lookup(r: VirtualResidency, slot: u32, level: u32, x: u32, y: u32) -> u32 {
+    let .Some(e) = r.entries[slot.to_u64()] else { return 0u32 }
+    let t0 = e.edge / art.VT_TILE
+    r.mirror[((e.row + y) * r.width + 2u32 * t0 - ((2u32 * t0) >> level) + x).to_u64()]
+}
+
+// ---------------------------------------------------------------------------
+// Live GPU Virtual Tile Cache, Feedback Gather Pass & Report
+// ---------------------------------------------------------------------------
+
+priv struct VtStagedTile {
+    key: u32
+    color: Vec<u8>
+    response: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub struct VirtualTileReport {
+    pub enabled: bool = false
+    pub feedback: bool = true
+    pub budget_bytes: u64 = 0u64
+    pub cache_bytes: u64 = 0u64
+    pub table_bytes: u64 = 0u64
+    pub allocated: bool = false
+    pub slots: u32 = 0u32
+    pub resident_tiles: u64 = 0u64
+    pub requested_tiles: u32 = 0u32
+    pub missing_tiles: u32 = 0u32
+    pub misses: u64 = 0u64
+    pub evictions: u64 = 0u64
+    pub uploads: u64 = 0u64
+    pub uploaded_bytes: u64 = 0u64
+    pub pages_received: u64 = 0u64
+    pub staged: u64 = 0u64
+    pub dropped: u64 = 0u64
+    pub cache_full: u64 = 0u64
+    pub feedback_frame: u64 = 0u64
+    pub feedback_samples: u64 = 0u64
+    pub feedback_skipped: u64 = 0u64
+    pub feedback_errors: u64 = 0u64
+    pub blurred_layers: u64 = 0u64
+}
+
+priv struct VtGpu {
+    empty: pe_gpu_abi.ImageView
+    /// Binding 40: page table width word followed by `mirror` words.
+    pages: pe_gpu_abi.Buffer
+    /// Binding 42: `VirtualTable` uniform buffer (`layer[2016]` + `height[504]`).
+    table: pe_gpu_abi.Buffer
+    /// Binding 43: linear clamped anisotropic sampler.
+    sampler: pe_gpu_abi.Sampler
+    bits: pe_gpu_abi.Buffer
+    step: pe_gpu_abi.Buffer
+    ring: [pe_gpu_abi.Buffer; 3]
+    gather: pe_gpu_abi.ComputePipeline
+}
+
+pub struct VirtualTiles {
+    pub state: VirtualResidency
+    pub format: art.BlockFormat
+    pub budget: u64
+    max_tex_2d: u32
+    cache: Option<(pe_gpu_abi.Image, pe_gpu_abi.ImageView)>
+    gpu: Option<VtGpu>
+    gather_group: Option<(u32, pe_gpu_abi.BindGroup)>
+    busy: [bool; 3]
+    slot_frame: [u64; 3]
+    latest: Vec<u32>
+    readback_frame: u64
+    samples: u64
+    skipped: u64
+    errors: u64
+    staged: Vec<VtStagedTile>
+    seen: u64
+    history: Vec<Vec<u32>>
+    translucent_bits: Vec<u32>
+    translucent_active: bool
+    translucent_dirty: bool
+}
+
+priv fn u32_slice_to_le_bytes(words: [u32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(words.len() * 4u64)
+    for i in 0u64..words.len() { push_word(mut out, words[i]) }
+    out
+}
+
+pub fn VirtualTiles.new(mut k: Keeper, layers: [art.MaterialLayer], format: art.BlockFormat, budget: u64, max_tex_2d: u32) -> VirtualTiles fails { KeepError, pe_gpu_abi.AbiError, TextureError } {
+    let side = if budget > 0u64 { vt_side_for_limit(budget, format, max_tex_2d) } else { 0u32 }
+    let state = VirtualResidency.new(layers, side)?
+    let active = state.active()
+    let word_bytes = state.words.to_u64() * 4u64
+    let gpu_opt: Option<VtGpu> = if active {
+        let fmt_gpu = texture_format(format)
+        let (_, empty) = k.seen(.Rest, "virtual tiles (none)", pe_gpu_abi.ImageDesc {
+            width: 4u32, height: 4u32, layers: 2u32, mips: 1u32, format: fmt_gpu, usage: STORED
+        }, pe_gpu_abi.VIEW_2D_ARRAY)?
+        let page_words = Vec.filled<u32>(1u64 + (state.width * std.num.max(state.rows, 1u32)).to_u64(), 0u32)
+        page_words[0u64] = state.width
+        let pages = k.filled(.Rest, "virtual page table", gpu.BUF_STORAGE | gpu.BUF_COPY_DST, u32_slice_to_le_bytes(page_words.view_of()).view_of())?
+        let table_words = state.table_words()
+        let table = k.filled(.Rest, "virtual layers", gpu.BUF_UNIFORM, u32_slice_to_le_bytes(table_words.view_of()).view_of())?
+        let sampler = k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide {
+            wrap: [pe_gpu_abi.WRAP_CLAMP, pe_gpu_abi.WRAP_CLAMP, pe_gpu_abi.WRAP_CLAMP]
+            mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR, mip: pe_gpu_abi.LINEAR, anisotropy: 8u32
+        })?
+        let bits = k.buffer(.Rest, "virtual tile requests", word_bytes, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST)?
+        let step = k.buffer(.Rest, "virtual feedback step", 16u64, gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
+        let r0 = k.buffer(.Rest, "virtual request readback 0", word_bytes, gpu.BUF_MAP_READ)?
+        let r1 = k.buffer(.Rest, "virtual request readback 1", word_bytes, gpu.BUF_MAP_READ)?
+        let r2 = k.buffer(.Rest, "virtual request readback 2", word_bytes, gpu.BUF_MAP_READ)?
+        let code = k.dev.create_shader_module("virtual tile feedback", WGSL_VIRTUAL_GATHER)?
+        let gather = k.dev.create_compute_pipeline(0u32, code, "gather", false)?
+        .Some(VtGpu { empty, pages, table, sampler, bits, step, ring: [r0, r1, r2], gather })
+    } else {
+        .None
+    }
+    VirtualTiles {
+        state: move state, format, budget, max_tex_2d, cache: .None, gpu: move gpu_opt, gather_group: .None
+        busy: [false; 3], slot_frame: [0u64; 3], latest: Vec.new<u32>()
+        readback_frame: 0u64, samples: 0u64, skipped: 0u64, errors: 0u64
+        staged: Vec.new<VtStagedTile>(), seen: 0u64, history: Vec.new<Vec<u32>>()
+        translucent_bits: Vec.filled<u32>(word_bytes / 4u64, 0u32)
+        translucent_active: false, translucent_dirty: false
+    }
+}
+
+pub fn VirtualTiles.active(t: VirtualTiles) -> bool { t.state.active() }
+
+/// Appends bindings 40..43 (`vt_pages`, `vt_cache`, `vt_table`, `vt_filter`) when virtual tiles are active.
+pub fn VirtualTiles.entries(t: VirtualTiles, mut to: Vec<pe_gpu_abi.BindGroupEntry>) {
+    let .Some(g) = t.gpu else { return }
+    let cache_view = match t.cache { .Some((_, v)) => v, .None => g.empty }
+    to.push(whole(40u32, g.pages))
+    to.push(view(41u32, cache_view))
+    to.push(whole(42u32, g.table))
+    to.push(sampler(43u32, g.sampler))
+}
+
+/// Returns binding 42 (`vt_table`) for solid coverage feedback passes when virtual tiles are active.
+pub fn VirtualTiles.table_entry(t: VirtualTiles) -> Option<pe_gpu_abi.BindGroupEntry> {
+    match t.gpu { .Some(g) => .Some(whole(42u32, g.table)), .None => .None }
+}
+
+pub fn VirtualTiles.cache_bytes(t: VirtualTiles) -> u64 {
+    if t.cache is .None { return 0u64 }
+    let s = t.state.side.to_u64()
+    s * s * 2u64 * art.vt_tile_bytes(t.format)
+}
+
+pub fn VirtualTiles.table_bytes(t: VirtualTiles) -> u64 {
+    if !t.active() { return 0u64 }
+    (1u64 + t.state.width.to_u64() * t.state.rows.to_u64()) * 4u64
+        + t.state.words.to_u64() * 4u64 * (1u64 + VT_DEPTH)
+        + art.MAX_LAYERS * 20u64
+}
+
+pub fn VirtualTiles.below(t: VirtualTiles) -> u64 { t.state.blurred }
+
+pub fn VirtualTiles.evictions(t: VirtualTiles) -> u64 { t.state.stats.evictions }
+
+/// Forgets what views before a camera jump asked for, matching `origin/main:tiles.rs::Tiles::seek`.
+pub fn VirtualTiles.seek(mut t: VirtualTiles) {
+    t.history.clear()
+    for i in 0u64..t.translucent_bits.len() { t.translucent_bits[i] = 0u32 }
+    t.translucent_active = false
+    t.translucent_dirty = false
+    t.seen = t.state.frame + 1u64
+}
+
+/// Start a clip without pages, upload work or demand from a previous shot.
+/// Reuse the physical atlas, but invalidate each page-table entry before drawing.
+/// Keep the monotonically increasing frame so pending GPU reads cannot feed the new shot.
+pub fn VirtualTiles.fresh_capture(mut t: VirtualTiles, layers: [art.MaterialLayer]) fails { TextureError } {
+    if !t.active() { return }
+    let next = VirtualResidency.new(layers, t.state.side)?
+    next.frame = t.state.frame
+    for slot in 0u64..next.entries.len() { next.dirty[slot] = !(next.entries[slot] is .None) }
+    t.state = move next
+    t.seek()
+    t.staged.clear()
+    t.latest.clear()
+    t.samples = 0u64
+    t.skipped = 0u64
+    t.errors = 0u64
+    t.readback_frame = t.state.frame
+}
+
+/// Whether every tile requested by views since `seek` is resident and staged queue is empty.
+pub fn VirtualTiles.found(t: VirtualTiles) -> bool {
+    !t.history.is_empty() && t.staged.is_empty() && t.requests().is_empty()
+}
+
+priv fn VirtualTiles.allocate(mut t: VirtualTiles, mut k: Keeper) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+    if !(t.cache is .None) || t.state.side == 0u32 { return false }
+    let n = t.state.side * art.VT_SLOT
+    let desc = pe_gpu_abi.ImageDesc { width: n, height: n, layers: 2u32, mips: 1u32, format: texture_format(t.format), usage: STORED }
+    let pair = k.seen(.Textures, "virtual tile cache", desc, pe_gpu_abi.VIEW_2D_ARRAY)?
+    t.cache = .Some(pair)
+    true
+}
+
+/// Resizes the physical tile cache to `budget` bytes, preserving needed tiles via GPU copy.
+/// Returns `true` when texture bind groups must rebind `vt_cache`.
+pub fn VirtualTiles.resize(mut t: VirtualTiles, mut k: Keeper, budget: u64) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+    if !t.active() { return false }
+    let side = std.num.max(vt_side_for_limit(budget, t.format, t.max_tex_2d), 1u32)
+    t.budget = budget
+    if side == t.state.side { return false }
+    let old_side = t.state.side
+    let old = std.mem.take(mut t.cache)
+    let moves = t.state.resize(side)
+    let .Some((old_img, old_view)) = old else { return false }
+    let _ = t.allocate(mut k)?
+    if t.cache is .Some((new_img, _)) {
+        let e = pe_gpu_abi.CommandEncoder.new()
+        for i in 0u64..moves.len() {
+            let (from, to) = moves[i]
+            let src = pe_gpu_abi.CopySide.Image { image: old_img.id, mip: 0u32, origin: [(from % old_side) * art.VT_SLOT, (from / old_side) * art.VT_SLOT, 0u32] }
+            let dst = pe_gpu_abi.CopySide.Image { image: new_img.id, mip: 0u32, origin: [(to % side) * art.VT_SLOT, (to / side) * art.VT_SLOT, 0u32] }
+            e.copy_image(src, dst, [art.VT_SLOT, art.VT_SLOT, 2u32])
+        }
+        send_copies(mut k, e)?
+    }
+    k.let_go([old_view.lease])
+    k.release(.Textures, old_img)
+    t.write_pages(mut k)?
+    true
+}
+
+/// Dispatches `virtual_gather.wgsl` over the `R32Uint` feedback attachment and schedules async readback.
+pub fn VirtualTiles.encode(mut t: VirtualTiles, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, feedback: pe_gpu_abi.ImageView, size: [u32; 2]) fails { pe_gpu_abi.AbiError } {
+    if !t.active() { return }
+    let .Some(g) = t.gpu else { return }
+    let step_words: [u32; 4] = [t.state.frame.to_u32(), VT_STRIDE, t.state.words, 0u32]
+    k.dev.queue_write_buffer(g.step, 0u32, u32_slice_to_le_bytes(step_words).view_of())?
+    e.clear_buffer(g.bits, 0u32, 0u32)
+    let need_bg = match t.gather_group { .Some((id, _)) => id != feedback.id, .None => true }
+    if need_bg {
+        if t.gather_group is .Some((_, old_bg)) { k.let_go([old_bg.lease]) }
+        let bg = k.dev.create_bind_group(g.gather.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+            view(0u32, feedback), whole(1u32, g.bits), whole(2u32, g.table), whole(3u32, g.step),
+        ])?
+        t.gather_group = .Some((feedback.id, bg))
+    }
+    let .Some((_, bg)) = t.gather_group else { return }
+    let step_px = 8u32 * VT_STRIDE
+    let gx = (size[0u64] + step_px - 1u32) / step_px
+    let gy = (size[1u64] + step_px - 1u32) / step_px
+    e.begin_wide_compute("virtual tile feedback", .None)
+    e.set_compute_pipeline(g.gather)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, bg, [])
+    e.dispatch_workgroups(std.num.max(gx, 1u32), std.num.max(gy, 1u32), 1u32)
+    e.end_compute_pass()
+    let free_slot: Option<u64> = .None
+    for i in 0u64..VT_DEPTH { if !t.busy[i] { free_slot = .Some(i); break } }
+    let .Some(slot) = free_slot else { t.skipped += 1u64; return }
+    t.busy[slot] = true
+    t.slot_frame[slot] = t.state.frame
+    let bytes = t.state.words * 4u32
+    e.copy_buffer_to_buffer(g.bits, 0u32, g.ring[slot], 0u32, bytes)
+    e.request_readback(VT_FEEDBACK_READBACK + slot.to_u32(), g.ring[slot], 0u32, bytes)
+}
+
+/// Active virtual-feedback readbacks waiting on the GPU.
+pub fn VirtualTiles.awaits(t: VirtualTiles, mut out: Vec<(u32, u64)>) {
+    if !t.active() { return }
+    let bytes = t.state.words.to_u64() * 4u64
+    for i in 0u64..VT_DEPTH {
+        if t.busy[i] { out.push((VT_FEEDBACK_READBACK + i.to_u32(), bytes)) }
+    }
+}
+
+/// Receives one completed readback slot from `Painter.hear`.
+pub fn VirtualTiles.hear(mut t: VirtualTiles, slot: u64, answer: [u8]) {
+    if slot >= VT_DEPTH { return }
+    t.busy[slot] = false
+    let expected = t.state.words.to_u64() * 4u64
+    if answer.len() != expected {
+        t.errors += 1u64
+        return
+    }
+    if t.slot_frame[slot] + 1u64 <= t.seen { return }
+    let words = Vec.with_capacity<u32>(t.state.words.to_u64())
+    for i in 0u64..t.state.words.to_u64() {
+        let o = i * 4u64
+        let w = answer[o].to_u32() | (answer[o + 1u64].to_u32() << 8u32) | (answer[o + 2u64].to_u32() << 16u32) | (answer[o + 3u64].to_u32() << 24u32)
+        words.push(w)
+    }
+    t.samples += 1u64
+    let f = t.slot_frame[slot]
+    if f >= t.readback_frame {
+        t.readback_frame = f
+        t.latest = move words
+    }
+}
+
+priv fn VirtualTiles.merged_bits(t: VirtualTiles) -> Vec<u32> {
+    let n = t.state.words.to_u64()
+    let out = Vec.filled<u32>(n, 0u32)
+    for i in 0u64..std.num.min(n, t.translucent_bits.len()) { out[i] = t.translucent_bits[i] }
+    for h in 0u64..t.history.len() {
+        let len = std.num.min(n, t.history[h].len())
+        for i in 0u64..len { out[i] |= t.history[h][i] }
+    }
+    out
+}
+
+pub fn VirtualTiles.note_blended_demand(mut t: VirtualTiles, scores: [f32]) {
+    if !t.active() { return }
+    let (bits, any) = t.state.translucent_bits(scores, true)
+    if bits != t.translucent_bits || any != t.translucent_active {
+        t.translucent_bits = move bits
+        t.translucent_active = any
+        t.translucent_dirty = true
+    }
+    if t.history.is_empty() && (t.translucent_dirty || (t.translucent_active && t.state.needed.len() == 0u64)) {
+        let merged = t.merged_bits()
+        t.state.consume(merged.view_of())
+        t.translucent_dirty = false
+    }
+}
+
+/// Once per frame: consume newest feedback, allocate cache if needed, upload staged tiles, update page table.
+/// Returns `true` when `vt_cache` was newly allocated and bind groups must rebind.
+pub fn VirtualTiles.update(mut t: VirtualTiles, mut k: Keeper) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+    t.state.frame += 1u64
+    if !t.active() { return false }
+    if t.samples > 0u64 && t.readback_frame + 1u64 > t.seen {
+        t.seen = t.readback_frame + 1u64
+        let keep = (VT_STRIDE * VT_STRIDE).to_u64()
+        if t.history.len() >= keep {
+            let _ = try t.history.remove(0u64)
+        }
+        t.history.push(t.latest.clone())
+        let merged = t.merged_bits()
+        t.state.consume(merged.view_of())
+        t.translucent_dirty = false
+    } else if t.translucent_dirty {
+        let merged = t.merged_bits()
+        t.state.consume(merged.view_of())
+        t.translucent_dirty = false
+    }
+    let rebind = !t.staged.is_empty() && t.allocate(mut k)?
+    t.upload(mut k)?
+    t.write_pages(mut k)?
+    rebind
+}
+
+priv fn VirtualTiles.write_pages(mut t: VirtualTiles, mut k: Keeper) fails { pe_gpu_abi.AbiError } {
+    let .Some(g) = t.gpu else { return }
+    let dirty = t.state.rebuild_dirty()
+    for i in 0u64..dirty.len() {
+        let e = dirty[i]
+        let t0 = e.edge / art.VT_TILE
+        let width = t.state.width
+        let start = (e.row * width).to_u64()
+        let count = (t0 * width).to_u64()
+        let bytes = u32_slice_to_le_bytes(t.state.mirror.view_of()[start..(start + count)])
+        k.dev.queue_write_buffer(g.pages, (4u64 * (1u64 + start)).to_u32(), bytes.view_of())?
+    }
+}
+
+pub fn VirtualTiles.requests(t: VirtualTiles) -> Vec<u32> {
+    if !t.active() { return Vec.new<u32>() }
+    let staged_keys = [t.staged[i].key for i in 0u64..t.staged.len()]
+    t.state.requests(staged_keys.view_of())
+}
+
+pub fn VirtualTiles.room(t: VirtualTiles) -> bool {
+    t.staged.len() * 2u64 * art.vt_tile_bytes(t.format) < VT_UPLOAD_BUDGET
+}
+
+/// Accepts a prepared `MVR1` page packet for `slot`, staging its tiles for frame upload.
+pub fn VirtualTiles.receive(mut t: VirtualTiles, slot: u32, packet: [u8]) -> Result<u64, str> {
+    if !t.active() { return .Err("this profile streams no virtual tiles") }
+    let (hdr, tiles) = art.prepared_virtual_tiles(packet) catch { e => return .Err("invalid virtual page: ${e}") }
+    if slot.to_u64() >= art.MAX_LAYERS { return .Err("material ${slot} out of range") }
+    let .Some(e) = t.state.entries[slot.to_u64()] else { return .Err("material ${slot} has no virtual tiles") }
+    if hdr.edge != e.edge { return .Err("virtual page edge ${hdr.edge} does not match material ${slot}") }
+    if hdr.format != t.format { return .Err("virtual page was prepared for another texture format") }
+    t.state.stats.pages += 1u64
+    let count = 0u64
+    for i in 0u64..tiles.len() {
+        let tile = tiles[i]
+        let k = vt_key(slot, hdr.level, tile.tx, tile.ty)
+        if t.state.is_resident(k) { continue }
+        let already = false
+        for si in 0u64..t.staged.len() { if t.staged[si].key == k { already = true; break } }
+        if already { continue }
+        if t.staged.len() >= VT_STAGED_MAX {
+            t.state.stats.dropped += 1u64
+            continue
+        }
+        t.staged.push(VtStagedTile {
+            key: k
+            color: packet[tile.color.start..tile.color.end].to_vec()
+            response: packet[tile.response.start..tile.response.end].to_vec()
+        })
+        count += 1u64
+    }
+    // Coarse first, matching `requests`.
+    t.staged.sort_by(|a: VtStagedTile, b: VtStagedTile| vt_key_level(b.key).cmp(vt_key_level(a.key)))
+    .Ok(count)
+}
+
+priv fn VirtualTiles.upload(mut t: VirtualTiles, mut k: Keeper) fails { pe_gpu_abi.AbiError } {
+    let .Some((cache_img, _)) = t.cache else { return }
+    if t.staged.is_empty() { return }
+    let per = 2u64 * art.vt_tile_bytes(t.format)
+    let (row_bytes, rows_per_img) = if t.format.compressed() { (art.VT_SLOT / 4u32 * 16u32, art.VT_SLOT / 4u32) } else { (art.VT_SLOT * 4u32, art.VT_SLOT) }
+    let side = t.state.side
+    let spent = 0u64
+    let batch = std.mem.replace(mut t.staged, Vec.new<VtStagedTile>())
+    let rest = Vec.new<VtStagedTile>()
+    for item in move batch {
+        let key = item.key
+        if spent + per > VT_UPLOAD_BUDGET || t.state.is_resident(key) {
+            if !t.state.is_resident(key) { rest.push(move item) }
+            continue
+        }
+        let wanted = t.state.needed.lookup(key) is .Some(_)
+        let .Some(s) = t.state.place(key) else {
+            if wanted && rest.len() < VT_STAGED_MAX { rest.push(move item) }
+            continue
+        }
+        let (x, y) = (s % side, s / side)
+        k.dev.write_image(cache_img, 0u32, [x * art.VT_SLOT, y * art.VT_SLOT, 0u32], [art.VT_SLOT, art.VT_SLOT, 1u32], row_bytes, rows_per_img, item.color.view_of())?
+        k.dev.write_image(cache_img, 0u32, [x * art.VT_SLOT, y * art.VT_SLOT, 1u32], [art.VT_SLOT, art.VT_SLOT, 1u32], row_bytes, rows_per_img, item.response.view_of())?
+        t.state.stats.uploads += 1u64
+        t.state.stats.uploaded_bytes += per
+        spent += per
+    }
+    t.staged = move rest
+}
+
+pub fn VirtualTiles.report(t: VirtualTiles) -> VirtualTileReport {
+    VirtualTileReport {
+        enabled: t.active()
+        feedback: true
+        budget_bytes: t.budget
+        cache_bytes: t.cache_bytes()
+        table_bytes: t.table_bytes()
+        allocated: !(t.cache is .None)
+        slots: t.state.side * t.state.side
+        resident_tiles: t.state.resident.len()
+        requested_tiles: t.state.stats.requested
+        missing_tiles: t.state.stats.missing
+        misses: t.state.stats.misses
+        evictions: t.state.stats.evictions
+        uploads: t.state.stats.uploads
+        uploaded_bytes: t.state.stats.uploaded_bytes
+        pages_received: t.state.stats.pages
+        staged: t.staged.len()
+        dropped: t.state.stats.dropped
+        cache_full: t.state.stats.full
+        feedback_frame: t.readback_frame
+        feedback_samples: t.samples
+        feedback_skipped: t.skipped
+        feedback_errors: t.errors
+        blurred_layers: t.state.blurred
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests (1:1 parity with `crates/render/src/materials/tiles.rs::tests`)
+// ---------------------------------------------------------------------------
+
+test "virtual_tiles: side_for_limit respects budget and texture dimension cap" {
+    assert vt_side_for_limit(8u64 << 20u64, .Bc7, 8192u32) == 15u32
+    assert vt_side_for_limit(64u64 << 20u64, .Bc7, 8192u32) == 42u32
+    assert vt_side_for_limit(64u64 << 20u64, .Rgba8, 8192u32) == 21u32
+    assert vt_side_for_limit(0u64, .Bc7, 8192u32) == 0u32
+    assert vt_side_for_limit(512u64 << 20u64, .Bc7, 8192u32) == 60u32
+    assert vt_side_for_limit(512u64 << 20u64, .Bc7, 16384u32) > 100u32
+}
+
+test "virtual_tiles: small cache biases 3 visible 4K layers down so requestedTiles <= slots and blurredLayers == 3" {
+    let layers = Vec.new<art.MaterialLayer>()
+    for slot in 16u32..20u32 {
+        let l = art.MaterialLayer.default_slot(slot, "plate${slot}", art.MAT_FLAG_MODEL)
+        l.virtual_edge = .Some(4096u32)
+        layers.push(move l)
+    }
+    // 8 MiB BC7 cache -> side 15 -> 225 slots.
+    let side = vt_side_for_limit(8u64 << 20u64, .Bc7, 8192u32)
+    assert side == 15u32
+    let r = VirtualResidency.new(layers.view_of(), side)?
+    // Simulate near-tiles view: 3 visible 4K layers (16, 17, 18) requesting level-0 tiles across screen.
+    let bits = Vec.filled<u32>(r.words.to_u64(), 0u32)
+    let mark = |res: VirtualResidency, mut b: Vec<u32>, slot: u32, x0: u32, x1: u32, y0: u32, y1: u32| {
+        let .Some(e) = res.entries[slot.to_u64()] else { return }
+        let count = art.vt_tiles(e.edge, 0u32)
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let bit = e.bit + y * count + x
+                b[(bit >> 5u32).to_u64()] |= 1u32 << (bit & 31u32)
+            }
+        }
+    }
+    // Center plate 17 sees 18x18 level-0 tiles (~324 > 225); neighbors 16 & 18 see 6x18 each (~108 each).
+    mark(r, mut bits, 16u32, 26u32, 32u32, 7u32, 25u32)
+    mark(r, mut bits, 17u32, 7u32, 25u32, 7u32, 25u32)
+    mark(r, mut bits, 18u32, 0u32, 6u32, 7u32, 25u32)
+    r.frame += 1u64
+    r.consume(bits.view_of())
+    assert r.blurred == 3u64
+    assert r.stats.requested <= side * side
+    // Place all wanted tiles -> next consume reports missingTiles == 0.
+    let todo = r.wanted.clone()
+    for i in 0u64..todo.len() { assert !(r.place(todo[i]) is .None) }
+    r.frame += 1u64
+    r.consume(bits.view_of())
+    assert r.blurred == 3u64
+    assert r.stats.missing == 0u32
+    assert r.stats.requested <= side * side
+    // Under a large cache (side 60 -> 3600 slots), the same feedback wants > 225 tiles with 0 blurred layers.
+    let large = VirtualResidency.new(layers.view_of(), 60u32)?
+    large.frame += 1u64
+    large.consume(bits.view_of())
+    assert large.blurred == 0u64
+    assert large.stats.requested > side * side
+}
+
+test "virtual_tiles: resize preserves needed tiles and rebuilds page table" {
+    let l = art.MaterialLayer.default_slot(1u32, "plate", art.MAT_FLAG_MODEL)
+    l.virtual_edge = .Some(4096u32)
+    let r = VirtualResidency.new([move l], 12u32)?
+    let bits = Vec.filled<u32>(r.words.to_u64(), 0u32)
+    let .Some(e) = r.entries[1u64] else { assert false; return }
+    let count = art.vt_tiles(e.edge, 0u32)
+    for y in 0u32..4u32 {
+        for x in 0u32..4u32 {
+            let bit = e.bit + y * count + x
+            bits[(bit >> 5u32).to_u64()] |= 1u32 << (bit & 31u32)
+        }
+    }
+    r.frame = 1u64
+    r.consume(bits.view_of())
+    let todo = r.wanted.clone()
+    for i in 0u64..todo.len() { assert !(r.place(todo[i]) is .None) }
+    let moves = r.resize(5u32)
+    assert r.side == 5u32 && r.resident.len() == moves.len()
+    let _ = r.rebuild_dirty()
+    assert r.lookup(1u32, 0u32, 3u32, 3u32) != 0u32
+}
+
+test "virtual_tiles: PoolLimits preserves explicit virtualCacheMiB=8 so small 48 MiB pool splits 8 MiB tiles / 40 MiB arrays" {
+    let mib = 1u64 << 20u64
+    let own = BudgetOverrides { texture_pool_mib: .Some(48u32), virtual_cache_mib: .Some(8u32), ..BudgetOverrides.none() }
+    let asked = resolve_render_budgets(.Standard, own, 8192u32)
+    let limits = PoolLimits.of(asked, .None)
+    let room = TextureRoom.of(limits, .Standard)
+    assert room.pool == 48u64 * mib
+    assert room.tiles == 8u64 * mib
+    let layers = Vec.new<art.MaterialLayer>()
+    for i in 0u32..16u32 {
+        let l = art.MaterialLayer.default_slot(i, "a${i}", art.MAT_FLAG_MODEL)
+        l.detail_edge = .Some(2048u32)
+        layers.push(move l)
+    }
+    for i in 16u32..20u32 {
+        let l = art.MaterialLayer.default_slot(i, "v${i}", art.MAT_FLAG_MODEL)
+        l.virtual_edge = .Some(4096u32)
+        layers.push(move l)
+    }
+    let layout = art.DetailLayout.new(layers.view_of())?
+    let shares = share_textures(layers.view_of(), layout, .Bc7, room)
+    assert shares[0u64] == 8u64 * mib
+    assert shares[1u64] == 40u64 * mib
+    let split = split_pairs(layout.count, shares[1u64], pair_bytes(.Bc7), 1008u32)
+    assert split[0u64] == 10u32 && split[1u64] == 1u32
+}
+
+test "virtual_tiles: seek clears history and advances seen frame" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    let l = art.MaterialLayer.default_slot(0u32, "grid", art.MAT_FLAG_MODEL)
+    l.virtual_edge = .Some(4096u32)
+    l.height = .Some(0.02f32)
+    let vt = VirtualTiles.new(mut k, [move l], .Bc7, 64u64 << 20u64, 8192u32)?
+    assert vt.active() && !vt.found()
+    vt.state.frame = 10u64
+    vt.history.push([1u32])
+    assert vt.found()
+    vt.seek()
+    assert vt.history.is_empty() && vt.seen == 11u64 && !vt.found()
+    let tw = vt.state.table_words()
+    assert std.f32.from_bits(tw[art.MAX_LAYERS * 4u64]) == 0.02f32
+}
+
+test "virtual_tiles: fresh capture clears atlas mappings and rejects earlier feedback" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    let l = art.MaterialLayer.default_slot(0u32, "floor", art.MAT_FLAG_MODEL)
+    l.virtual_edge = .Some(4096u32)
+    let layers = [move l]
+    let vt = VirtualTiles.new(mut k, layers, .Bc7, 64u64 << 20u64, 8192u32)?
+    let side = vt.state.side
+    let bits = Vec.filled<u32>(vt.state.words.to_u64(), 0u32)
+    bits[0u64] = 1u32
+    vt.state.frame = 17u64
+    vt.state.consume(bits.view_of())
+    let wanted = vt.state.wanted.clone()
+    for i in 0u64..wanted.len() { assert vt.state.place(wanted[i]) is .Some(_) }
+    let _ = vt.state.rebuild_dirty()
+    assert !vt.state.resident.is_empty()
+    vt.history.push(move bits)
+    vt.samples = 8u64
+    vt.fresh_capture(layers)?
+    assert vt.state.side == side && vt.state.resident.is_empty() && vt.state.dirty[0u64]
+    assert vt.seen == 18u64 && vt.readback_frame == 17u64 && vt.samples == 0u64
+    assert vt.history.is_empty() && !vt.found()
+    let _ = vt.state.rebuild_dirty()
+    assert vt.state.lookup(0u32, 0u32, 0u32, 0u32) == 0u32
+}

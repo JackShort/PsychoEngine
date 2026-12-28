@@ -1,0 +1,146 @@
+/// An isolated model on the preview stage. The stage uses the same model cook
+/// as a saved project, including the baked textures of each posed part.
+namespace pe_modeler
+
+/// Leave the floor below the probe's fade and space for the model to turn.
+fn material_probe(name:str,bounds:kernel.Bounds,at:DVec3)->str {
+    let size=bounds.size()
+    let reach=std.f64.sqrt(size.x*size.x+size.z*size.z)*0.5+3.0
+    let low=bounds.min.y-0.5
+    let top=bounds.max.y
+    let high=top+reach
+    let probe=Fields.new()
+    probe.put("id",name)
+    probe.put("center",[tidy(at.x),tidy(at.y+(low+high)*0.5),tidy(at.z)])
+    probe.put("halfExtents",[tidy(reach),tidy((high-low)*0.5),tidy(reach)])
+    probe.put("capture",[tidy(at.x),tidy(at.y+top+0.3*kernel.clamp(kernel.max_element(size),0.3,3.0)),tidy(at.z)])
+    probe.text()
+}
+
+priv fn still_for_camera(model:kernel.Model,cam:PreviewCamera)->kernel.Model {
+    let out=model.clone()
+    out.skeleton=.None
+    out.clips.clear()
+    for i in 0..out.parts.len() {
+        let part=out.parts[i].clone()
+        let xf=cam.world[i]
+        if !cam.visible[i] {
+            part.solid=kernel.Solid.empty()
+            part.pelts.clear()
+        } else {
+            part.solid.transform(xf)
+            for k in 0..part.pelts.len() {
+                let pelt=part.pelts[k].clone()
+                for j in 0..pelt.points.len() { pelt.points[j]=xf.point(pelt.points[j]) }
+                for j in 0..pelt.normals.len() { pelt.normals[j]=kernel.unit_or_zero(xf.vector(pelt.normals[j])) }
+                part.pelts[k]=move pelt
+            }
+        }
+        part.origin=DVec3.ZERO
+        part.joint=.None; part.reach=.None; part.parent=.None
+        part.decals.clear(); part.sockets.clear(); part.colliders.clear()
+        out.parts[i]=move part
+    }
+    out
+}
+
+priv fn request_player(
+    mut ctx:pe_plugin.AuthorCtx,id:str,model:kernel.Model,quality:Quality,
+    style:PictureStyle,shots:[PreviewShot],size:[u32;2],mut out:Fields,
+)->Option<Picture> fails { pe_plugin.PluginError } {
+    let before=ctx.kept.len()
+    let regular=""
+    let views:Vec<str>=[]
+    let unique=false
+    for shot in shots {
+        if shot.section is .Some(_) || shot.wireframe {
+            let which=if shot.wireframe {"wireframe"} else {"section"}
+            fail explained(kernel.Fault.new("quick_only","The game never shows `$which`, so its renderer cannot draw it.").with_fix("Leave `look` out for that view. The quick preview draws it."))
+        }
+        let moved=shot.moved(model)?
+        let camera=if moved is .Some(m) { frame_shot(m,shot,size,true) } else { frame_shot(model,shot,size,true) }
+        let separate=moved is .Some(_) || !shot.pose.is_empty() || !shot.focus_named.is_empty()
+        let digest=if separate {
+            unique=true
+            let still=if moved is .Some(m) { still_for_camera(m,camera) } else { still_for_camera(model,camera) }
+            let cooked=cook_kernel_model(id,still,quality)?
+            ctx.keep("model",move cooked.bytes)
+        } else {
+            if regular.is_empty() {
+                let cooked=cook_kernel_model(id,model,quality)?
+                regular=ctx.keep("model",move cooked.bytes)
+            }
+            regular.clone()
+        }
+        let low=camera.bounds.min
+        let center=camera.bounds.center()
+        let under=if shot.custom_eye is .Some(_) { camera.eye.y<low.y } else { camera.back.y < -0.001 }
+        let shift=DVec3.new(-center.x,(if under {60.0} else {0.0})-low.y,-center.z)
+        let v=Fields.new()
+        v.put("digest",digest)
+        v.put("at",shift.to_array())
+        v.put("size",camera.bounds.size().to_array())
+        v.raw("probe",material_probe("subject",camera.bounds,shift))
+        v.put("label",camera.label)
+        v.put("scale",camera.scale_at(camera.depth))
+        v.raw("camera",camera.player(size[1],shift))
+        views.push(v.text())
+    }
+    let req=Fields.new()
+    let shared = by_name(worn_of(model))
+    if !shared.is_empty() { req.raw("bindings", bind_shared(shared)) }
+    req.put("look",style.look)
+    req.put("size",size)
+    req.put("passes",style.passes)
+    req.put("unique",unique)
+    req.put("metal",!([i for i in 0..model.materials.len() if model.look(.Some(i.to_u32())).metal>0.5f32]).is_empty())
+    req.raw("views","[${std.text.join(views,",")}]")
+    if style.look=="traced" { req.raw("trace",style.settings) }
+    let response=ctx.script("model.preview",id,req.text())?
+    while ctx.kept.len()>before { let _=try ctx.kept.pop() }
+    let reply=std.json.Value.parse(response) catch { _ => fail pe_plugin.refused("wrong_pictures","The player returned no response.","{}") }
+    if text_arg(reply,"digest") is .Some(digest) {
+        let .Some(bytes)=ctx.stored(digest,"rgba")? else { fail pe_plugin.refused("wrong_pictures","Missing picture from the player.","{}") }
+        let width=u64_arg(reply,"width",0); let height=u64_arg(reply,"height",0)
+        if width==0 || height==0 || width>80000 || height>80000 || bytes.len()!=width*height*4 {
+            fail pe_plugin.refused("wrong_pictures","The renderer returned other pictures than it was asked for.","{}")
+        }
+        out.put("look",style.look)
+        if reply.get_view("about") is .Some(a) { out.raw(style.look,a.encode()) }
+        return .Some(Picture { width:width.to_u32(),height:height.to_u32(),rgba:move bytes })
+    }
+    let missing=Fields.new()
+    let gone=[p.clone() for p in style.passes if !quick_pass(p)]
+    let omit=if gone.is_empty() {""} else {" without ${std.text.join(gone,", ")}"}
+    missing.put("missing","These are the quick pictures$omit. The native player drew nothing.")
+    missing.put("why",text_arg(reply,"message") ?? "No native player.")
+    missing.put("fix","Build the authoring player with ./scripts/native.sh or name one in PSYCHOENGINE_PLAYER_BIN. The player needs a graphics device.")
+    out.put("look","quick")
+    out.raw(style.look,missing.text())
+    .None
+}
+
+pub fn draw_requested(
+    mut ctx:pe_plugin.AuthorCtx,id:str,model:kernel.Model,quality:Quality,shots:[PreviewShot],
+    style:PictureStyle,marks:[kernel.check.Finding],mut out:Fields,
+)->Picture fails { pe_plugin.PluginError } {
+    let passes=style.passes.clone()
+    let size=preview_tile(shots,passes.len())?
+    if style.look!="quick" {
+        if request_player(mut ctx,id,model,quality,style,shots,size,mut out)? is .Some(picture) {
+            if !passes.is_empty() {out.raw("passes",pass_legend(passes))}
+            return move picture
+        }
+        passes=[p.clone() for p in style.passes if quick_pass(p)]
+        size=preview_tile(shots,passes.len())?
+    }
+    if !passes.is_empty() {out.raw("passes",pass_legend(passes))}
+    let tiles:Vec<Picture>=[]
+    for s in shots {
+        let moved=s.moved(model)?
+        let row=if moved is .Some(m) { render_model_row(m,s,size,marks,passes) } else { render_model_row(model,s,size,marks,passes) }
+        for tile in move row { tiles.push(move tile) }
+    }
+    let cols=if passes.len()>1 && shots.len()>1 { passes.len() } else { grid_columns(tiles.len()) }
+    picture_grid(tiles,cols)
+}

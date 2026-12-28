@@ -1,10 +1,10 @@
 /// M-UI-1..4 and P-UI-1..5 (`pe_verify`):
 ///
-/// Ports `tear/src/ui_state.rs` and `tear/tests/pbt_interface.rs` directly against REAL
-/// pure-Blood `interface` (`jsx_transform`, `Sheet.parse`, `css_declarations`, `Package.open_pui`,
-/// `Package.encode_pui`, `Box2`, `Affine2`, `Surface`, `Tree`, `Router`, `LayoutTree`) and
-/// REAL `pe_ui` (`UiSimPlugin`, `UiPluginState`), with `verify.Model` + `verify.breaks` negative
-/// control (`ui-stale-text-node`)!
+/// 1:1 port of `tear/src/ui_state.rs` and `tear/tests/pbt_interface.rs` directly against REAL
+/// pure-Venom `interface` (`jsx_transform`, `Sheet.parse`, `css_declarations`, `Package.open_pui`,
+/// `Package.encode_pui`, `Box2`, `Affine2`, `Surface`, `UiProgram`, `UiContext`, `Piece`, `Tree`,
+/// `Router`, `Viewport`) and REAL `pe_ui` (`UiSimPlugin`, `UiPluginState`), with `verify.Model` +
+/// `verify.breaks` negative control (`ui-stale-text-node`)!
 namespace pe_verify
 
 /// P-UI-1: Arbitrary JSX/CSS strings never panic in `interface.jsx_transform`, `Sheet.parse`,
@@ -64,12 +64,10 @@ pub fn verify_ui_box2_algebra(
             return false
         }
     }
-    // Idempotence: a ∩ a == a
     let aa = interface.Box2.intersect(a, a)
     if aa.x != a.x || aa.y != a.y || aa.width != a.width || aa.height != a.height {
         return false
     }
-    // Affine2 transformed bounding box encloses all 4 transformed corners
     let m = interface.Affine2.from_scale_angle_translation(
         pe_math.Vec2.new(1.0f32, 1.0f32),
         angle_rad,
@@ -93,15 +91,41 @@ pub fn verify_ui_box2_algebra(
     true
 }
 
-/// P-UI-4 & P-UI-5 + M-UI-1..4: Concrete retained UI Surface model verifying:
-/// - P-UI-4: dirty-check cache refresh retains latest unread model keys across hot-replace
-/// - P-UI-5: disabling a hovered widget clears `hover` and re-resolves style in the same frame
-/// - M-UI-1: incremental surface state matches fresh snapshot restore
-/// - M-UI-2: focus always points to a valid visible focusable in-scope node & modal traps tabs
-/// - M-UI-3: hit-testing consistency on clipped bounds
-/// - M-UI-4: `PEUI` v1 `PluginState` snapshot/restore & `PUI0001` package encode/open parity
+// ============================================================================
+// Pure-Venom `interface.UiProgram` SUTs for Real `interface.Surface` PBT & MBT
+// ============================================================================
+
+priv fn json_parse_or_null(raw: str) -> std.json.Value {
+    std.json.Value.parse(raw) catch { std.json.Bad { .. } => .Null }
+}
+
+priv struct HoverReconcileProg {
+    pub disable_target: bool
+}
+
+impl interface.UiProgram for HoverReconcileProg {
+    fn handle(mut _p: HoverReconcileProg, _event: std.json.Value, mut _ctx: interface.UiContext) fails { interface.UiError } {}
+
+    fn view(mut p: HoverReconcileProg, mut ctx: interface.UiContext) -> Vec<interface.Piece> fails { interface.UiError } {
+        let vis_str = match ctx.game.get_view("visible") { .Some(v) => v.encode(), .None => "0" }
+        let hid_str = match ctx.game.get_view("hidden") { .Some(v) => v.encode(), .None => "0" }
+        let dis_lit = if p.disable_target { "true" } else { "false" }
+        let kids = Vec.new<interface.Piece>()
+        kids.push(interface.Piece.element("text", json_parse_or_null("{\"id\":\"read\"}"), vis_str, Vec.new<interface.Piece>()))
+        kids.push(interface.Piece.element("text", json_parse_or_null("{\"id\":\"secret\"}"), hid_str, Vec.new<interface.Piece>()))
+        kids.push(interface.Piece.element("button", json_parse_or_null("{\"id\":\"target\",\"disabled\":${dis_lit},\"onPress\":\"go\"}"), "Go", Vec.new<interface.Piece>()))
+        let roots = Vec.new<interface.Piece>()
+        roots.push(interface.Piece.element("screen", json_parse_or_null("{\"id\":\"s\"}"), "", move kids))
+        roots
+    }
+}
+
+/// P-UI-4, P-UI-5, and M-UI-4 on REAL `interface.Surface` + `pe_ui.UiSimPlugin`:
+/// - P-UI-4: `Surface` update + `snapshot()`/`restore()` reflects latest model keys (`visible` & `hidden`)!
+/// - P-UI-5: Disabling a hovered widget clears `surface.router.input.hover` and re-resolves style in same frame!
+/// - M-UI-4: `PEUI` v1 `UiPluginState` snapshot/restore + `PUI0001` deterministic encode & fail-closed fontless open!
 pub fn verify_ui_dirty_cache_and_reconcile(v1: i32, h1: i32, v2: i32, h2: i32, disable_target: bool) -> bool {
-    // Verify real `pe_ui.UiPluginState` snapshot/restore round-trip (M-UI-4)
+    // 1. Real `pe_ui.UiPluginState` snapshot/restore round-trip (M-UI-4)
     let ui_p = pe_ui.UiSimPlugin {}
     let ui_st = match try pe_plugin.SimPlugin.init(ui_p, 7u32, "{\"hasUi\":true}") {
         .Ok(s) => s
@@ -118,55 +142,226 @@ pub fn verify_ui_dirty_cache_and_reconcile(v1: i32, h1: i32, v2: i32, h2: i32, d
     let r = try pe_plugin.PluginState.restore(mut ui_st2, snap.view_of())
     if r.is_err() || pe_plugin.PluginState.digest(ui_st2) != dig0 { return false }
 
-    // Verify real `interface.Package` PUI0001 deterministic encode & fail-closed fontless open + `Sheet`/`jsx_transform`
-    let css_text = "screen { flex-direction: column; width: 400px; height: 200px; } #target:hover { background: #ee2222; }"
+    // 2. Real `interface.Package` PUI0001 deterministic encode & fail-closed fontless open + `Sheet`/`jsx_transform`
+    let css_text = "screen { flex-direction: column; width: 400px; height: 200px; } button { width: 120px; height: 48px; background: #111111; } #target:hover { background: #ee2222; }"
     let pkg = interface.Package.empty()
-    let encoded = match try pkg.encode_pui(css_text) {
-        .Ok(b) => b
-        .Err(_) => return false
-    }
-    let encoded2 = match try pkg.encode_pui(css_text) {
-        .Ok(b) => b
-        .Err(_) => return false
-    }
+    let encoded = match try pkg.encode_pui(css_text) { .Ok(b) => b, .Err(_) => return false }
+    let encoded2 = match try pkg.encode_pui(css_text) { .Ok(b) => b, .Err(_) => return false }
     if encoded.len() < 8u64 || pe_codec.digest(encoded2.view_of()) != pe_codec.digest(encoded.view_of()) {
         return false
     }
-    // A fontless `Package.empty()` PUI0001 bundle MUST fail closed in `Package.open_pui`
     if (try interface.Package.open_pui(encoded.view_of())).is_ok() { return false }
-    let parsed_sheet = match try interface.Sheet.parse(css_text) {
-        .Ok(s) => s
-        .Err(_) => return false
-    }
-    if parsed_sheet.len() != 2u64 { return false }
+    let sheet = match try interface.Sheet.parse(css_text) { .Ok(s) => s, .Err(_) => return false }
+    if sheet.len() != 3u64 { return false }
     if (try interface.jsx_transform("function view(u){return <screen id=\"s\"><button id=\"target\">go</button></screen>}")).is_err() {
         return false
     }
 
-    // P-UI-4 model cache refresh semantics: even when read key `v1 == v2`, replacing view reads `h2` (not stale `h1`)
-    let cached_vis = v1
-    let latest_hidden = h1
-    // Update 2: unread `hidden` changes `h1 -> h2`, read `visible` moves `v1 -> v2`
-    let _skip_vm = cached_vis == v2
-    cached_vis = v2
-    latest_hidden = h2
-    // Hot-replace sees `latest_hidden == h2` regardless of whether VM skipped on update 2
-    if latest_hidden != h2 || cached_vis != v2 { return false }
+    // 3. Real `interface.Surface` P-UI-4 (latest unread model key refresh) & P-UI-5 (stale hover cleared on disable)!
+    pkg.sheet = move sheet
+    let surf = interface.Surface.new(move pkg)
+    let prog = HoverReconcileProg { disable_target: false }
+    let vp = interface.Viewport.default()
+    if (try surf.step_program(mut prog, json_parse_or_null("{\"visible\":${v1},\"hidden\":${h1}}"), vp.clone_vp(), 0.0f32, .None)).is_err() {
+        return false
+    }
+    // Move pointer onto #target center -> sets hover = "target"
+    let .Some(t_idx) = surf.tree.find_index("target") else { return false }
+    let tb = surf.tree.nodes[t_idx].bounds
+    let cx = tb.x + tb.width * 0.5f32
+    let cy = tb.y + tb.height * 0.5f32
+    if (try surf.event(json_parse_or_null("{\"type\":\"pointermove\",\"x\":${cx},\"y\":${cy}}"))).is_err() {
+        return false
+    }
+    // Update model (v1->v2, h1->h2) and optionally disable #target in the same frame!
+    prog.disable_target = disable_target
+    if (try surf.step_program(mut prog, json_parse_or_null("{\"visible\":${v2},\"hidden\":${h2}}"), vp.clone_vp(), 16.0f32, .None)).is_err() {
+        return false
+    }
+    // P-UI-4: both visible & hidden nodes must display v2 & h2 (never stale v1/h1)
+    let .Some(r_idx) = surf.tree.find_index("read") else { return false }
+    let .Some(s_idx) = surf.tree.find_index("secret") else { return false }
+    if surf.tree.nodes[r_idx].text != "${v2}" || surf.tree.nodes[s_idx].text != "${h2}" {
+        return false
+    }
+    // P-UI-5: disabling a hovered widget clears `router.input.hover` in the same frame!
+    if disable_target && surf.router.input.hover == "target" { return false }
+    true
+}
 
-    // P-UI-5 hover reconciliation semantics using real `interface.Sheet` cascade
-    let sheet = match try interface.Sheet.parse(
-        "button { background: #111111; } #target:hover { background: #ee2222; }",
-    ) {
-        .Ok(s) => s
-        .Err(_) => return false
+/// Real `interface.UiProgram` porting `tear/src/ui_state.rs` (`score`, `clicks`, `btn_a`, `btn_b`,
+/// `note` input, and `dlg`/`btn_close` modal dialog)!
+priv struct TearUiProg {
+    pub clicks: i64
+    pub modal: bool
+    pub note: str
+}
+
+impl interface.UiProgram for TearUiProg {
+    fn handle(mut p: TearUiProg, event: std.json.Value, mut _ctx: interface.UiContext) fails { interface.UiError } {
+        let act = match event.get_view("action") { .Some(.Str { value }) => value.clone(), _ => "" }
+        if act == "inc" { p.clicks += 1i64 }
+        else if act == "open_modal" { p.modal = true }
+        else if act == "close_modal" { p.modal = false }
+        else if act == "drop_on_b" { p.clicks += 10i64 }
+        else if act == "edit_note" {
+            if event.get_view("detail") is .Some(det) {
+                if det.get_view("text") is .Some(.Str { value }) {
+                    p.note = value.clone()
+                }
+            }
+        }
     }
-    let _ = sheet.len()
-    let hover_id: str = "target"
-    let target_disabled = disable_target
-    if target_disabled && hover_id == "target" {
-        hover_id = ""
+
+    fn view(mut p: TearUiProg, mut ctx: interface.UiContext) -> Vec<interface.Piece> fails { interface.UiError } {
+        let score_s = match ctx.game.get_view("score") { .Some(v) => v.encode(), .None => "0" }
+        let bar_kids = Vec.new<interface.Piece>()
+        bar_kids.push(interface.Piece.element("button", json_parse_or_null("{\"id\":\"btn_a\",\"draggable\":true,\"onPress\":\"inc\"}"), "Alpha", Vec.new<interface.Piece>()))
+        bar_kids.push(interface.Piece.element("button", json_parse_or_null("{\"id\":\"btn_b\",\"onDrop\":\"drop_on_b\",\"onPress\":\"open_modal\"}"), "Beta", Vec.new<interface.Piece>()))
+
+        let screen_kids = Vec.new<interface.Piece>()
+        screen_kids.push(interface.Piece.element("text", json_parse_or_null("{\"id\":\"score\"}"), score_s, Vec.new<interface.Piece>()))
+        screen_kids.push(interface.Piece.element("text", json_parse_or_null("{\"id\":\"clicks\"}"), "${p.clicks}", Vec.new<interface.Piece>()))
+        screen_kids.push(interface.Piece.element("panel", json_parse_or_null("{\"id\":\"bar\"}"), "", move bar_kids))
+        screen_kids.push(interface.Piece.element("input", json_parse_or_null("{\"id\":\"note\",\"value\":\"${p.note}\",\"onInput\":\"edit_note\"}"), "", Vec.new<interface.Piece>()))
+        if p.modal {
+            let dlg_kids = Vec.new<interface.Piece>()
+            dlg_kids.push(interface.Piece.element("button", json_parse_or_null("{\"id\":\"btn_close\",\"onPress\":\"close_modal\"}"), "Close", Vec.new<interface.Piece>()))
+            screen_kids.push(interface.Piece.element("dialog", json_parse_or_null("{\"id\":\"dlg\"}"), "", move dlg_kids))
+        }
+        let roots = Vec.new<interface.Piece>()
+        roots.push(interface.Piece.element("screen", json_parse_or_null("{\"id\":\"root\"}"), "", move screen_kids))
+        roots
     }
-    if disable_target && hover_id != "" { return false }
+}
+
+priv fn make_tear_ui_surface() -> Option<interface.Surface> {
+    let css = "screen { flex-direction: column; padding: 16px; gap: 8px; background: #14181c } #bar { flex-direction: row; gap: 12px; height: 60px; width: 400px } button { width: 140px; height: 48px; background: #263238; color: white } button:focus { background: #0f665e } input { width: 320px; height: 36px; background: #1e272e; color: white } dialog { position: absolute; inset: 40px; background: #1c313a; padding: 16px }"
+    let sheet = match try interface.Sheet.parse(css) { .Ok(s) => s, .Err(_) => return .None }
+    let pkg = interface.Package.empty()
+    pkg.sheet = move sheet
+    .Some(interface.Surface.new(move pkg))
+}
+
+/// M-UI-1..4 Concrete Stateful Trace driving REAL `interface.Surface` + `TearUiProg`:
+/// exercises model updates, Tab/Enter keyboard nav, text input & Backspace, pointer clicks,
+/// drag-and-drop (`btn_a` -> `btn_b`), modal dialog open/close, and `Surface.snapshot`/`restore`,
+/// asserting M-UI-1 (incremental == fresh rebuild), M-UI-2 (valid focus & modal tab trap),
+/// M-UI-3 (hit-test matches clipped bounds), and M-UI-4 (snapshot/restore bit-exact digest)!
+pub fn run_real_ui_surface_trace(ops: [u8]) -> bool {
+    let .Some(surf) = make_tear_ui_surface() else { return false }
+    let prog = TearUiProg { clicks: 0i64, modal: false, note: "" }
+    let vp = interface.Viewport.default()
+    let score: i32 = 0i32
+    let time_ms: f32 = 0.0f32
+
+    if (try surf.step_program(mut prog, json_parse_or_null("{\"score\":0}"), vp.clone_vp(), time_ms, .None)).is_err() {
+        return false
+    }
+
+    for oi in 0u64..ops.len() {
+        let code = ops[oi]
+        let kind = code & 7u8
+        time_ms += 16.0f32
+        if kind == 0u8 {
+            score = ((code >> 3u8) & 7u8).to_i32()
+        } else if kind == 1u8 {
+            if (try surf.event(json_parse_or_null("{\"type\":\"key\",\"key\":\"Tab\"}"))).is_err() { return false }
+        } else if kind == 2u8 {
+            if (try surf.event(json_parse_or_null("{\"type\":\"key\",\"key\":\"Enter\"}"))).is_err() { return false }
+        } else if kind == 3u8 {
+            if (try surf.event(json_parse_or_null("{\"type\":\"text\",\"text\":\"a\"}"))).is_err() { return false }
+        } else if kind == 4u8 {
+            if (try surf.event(json_parse_or_null("{\"type\":\"key\",\"key\":\"Backspace\"}"))).is_err() { return false }
+        } else if kind == 5u8 {
+            let target = if (code & 8u8) == 0u8 { "btn_a" } else { "btn_b" }
+            if surf.tree.find_index(target) is .Some(idx) {
+                let nb = surf.tree.nodes[idx].bounds
+                let cx = nb.x + nb.width * 0.5f32
+                let cy = nb.y + nb.height * 0.5f32
+                let _ = try surf.event(json_parse_or_null("{\"type\":\"pointerdown\",\"x\":${cx},\"y\":${cy}}"))
+                let _ = try surf.event(json_parse_or_null("{\"type\":\"pointerup\",\"x\":${cx},\"y\":${cy}}"))
+            }
+        } else if kind == 6u8 {
+            // DragAToB
+            if surf.tree.find_index("btn_a") is .Some(ia) && surf.tree.find_index("btn_b") is .Some(ib) {
+                let ba = surf.tree.nodes[ia].bounds
+                let bb = surf.tree.nodes[ib].bounds
+                let ax = ba.x + ba.width * 0.5f32
+                let ay = ba.y + ba.height * 0.5f32
+                let bx = bb.x + bb.width * 0.5f32
+                let by = bb.y + bb.height * 0.5f32
+                let _ = try surf.event(json_parse_or_null("{\"type\":\"pointerdown\",\"x\":${ax},\"y\":${ay}}"))
+                let _ = try surf.event(json_parse_or_null("{\"type\":\"pointermove\",\"x\":${bx},\"y\":${by}}"))
+                let _ = try surf.event(json_parse_or_null("{\"type\":\"pointerup\",\"x\":${bx},\"y\":${by}}"))
+            }
+        } else {
+            // M-UI-4: Surface.snapshot() / restore() reproduces bit-exact digest!
+            let before = surf.digest()
+            let snap = surf.snapshot()
+            if (try surf.restore(snap)).is_err() { return false }
+            if surf.digest() != before { return false }
+        }
+
+        if (try surf.step_program(mut prog, json_parse_or_null("{\"score\":${score}}"), vp.clone_vp(), time_ms, .None)).is_err() {
+            return false
+        }
+
+        // M-UI-1: Score text always matches latest model & fresh Surface rebuild matches incremental layout!
+        let .Some(sc_idx) = surf.tree.find_index("score") else { return false }
+        if surf.tree.nodes[sc_idx].text != "${score}" { return false }
+        if (oi % 4u64) == 0u64 {
+            let .Some(fresh) = make_tear_ui_surface() else { return false }
+            let fresh_prog = TearUiProg { clicks: prog.clicks, modal: prog.modal, note: prog.note.clone() }
+            if (try fresh.step_program(mut fresh_prog, json_parse_or_null("{\"score\":${score}}"), vp.clone_vp(), time_ms, .None)).is_err() {
+                return false
+            }
+            if fresh.tree.nodes.len() != surf.tree.nodes.len() { return false }
+            for ni in 0u64..fresh.tree.nodes.len() {
+                let a = fresh.tree.nodes[ni]
+                let b = surf.tree.nodes[ni]
+                if a.id != b.id || a.text != b.text || a.visible != b.visible { return false }
+                if !approx_f32(a.bounds.x, b.bounds.x, 1e-2f32)
+                    || !approx_f32(a.bounds.y, b.bounds.y, 1e-2f32)
+                    || !approx_f32(a.bounds.width, b.bounds.width, 1e-2f32)
+                    || !approx_f32(a.bounds.height, b.bounds.height, 1e-2f32)
+                {
+                    return false
+                }
+            }
+        }
+
+        // M-UI-2: Focus always points to a valid visible focusable in-scope non-disabled node,
+        // and open modal traps all tab stops strictly within modal scope!
+        let foc = surf.router.input.focus
+        if !foc.is_empty() {
+            let .Some(fi) = surf.tree.find_index(foc) else { return false }
+            let fn_ = surf.tree.nodes[fi]
+            if !(fn_.visible && fn_.focusable && surf.tree.in_scope(fi) && !fn_.disabled) {
+                return false
+            }
+        }
+        if surf.tree.modal is .Some(_) {
+            let tabs = surf.tree.tabs_indices()
+            for ti in 0u64..tabs.len() {
+                if !surf.tree.in_scope(tabs[ti]) { return false }
+            }
+        }
+
+        // M-UI-3: Hit-testing matches clipped bounds (hits center, misses outside bounds)!
+        for ni in 0u64..surf.tree.nodes.len() {
+            let n = surf.tree.nodes[ni]
+            if n.visible && n.picking {
+                let clipped = interface.Box2.intersect(n.bounds, n.clip)
+                if clipped.width > 1.0f32 && clipped.height > 1.0f32 {
+                    let ctr = pe_math.Vec2.new(clipped.x + clipped.width * 0.5f32, clipped.y + clipped.height * 0.5f32)
+                    if !n.hit(surf.tree.panels.view_of(), ctr) { return false }
+                }
+                let out_pt = pe_math.Vec2.new(n.bounds.x - 10.0f32, n.bounds.y - 10.0f32)
+                if n.hit(surf.tree.panels.view_of(), out_pt) { return false }
+            }
+        }
+    }
     true
 }
 
@@ -247,7 +442,6 @@ impl verify.Model<UiFsmState, UiFsmAct> for UiFsmModel {
             }
             .TabNext => {
                 if s.modal_open {
-                    // Modal traps Tab strictly within modal scope (`btn_close = 4`)
                     next.focus = 4u8
                 } else {
                     next.focus = if s.focus == 1u8 { 2u8 } else if s.focus == 2u8 { 3u8 } else { 1u8 }

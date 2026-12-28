@@ -1,0 +1,89 @@
+/// Closing a game: who is asked, how long that may take, and that saves are written first.
+/// Exact port of `origin/main:crates/desktop/src/closing.rs`.
+///
+/// The window's close button, Alt+F4 and Command+Q ask the game through `u.game.quit.requested`. Its
+/// interface can keep the window with `command("quit",{hold:true})`, to show a question for example.
+/// An interface that does not say so in the frame that first shows the request lets the game close.
+/// So does a second request. The game's own `command("quit")` and the end of the session are not asked.
+namespace pe_player_desktop
+
+/// How long the interface has to see the request, if no frame can be drawn (3 seconds).
+pub const CLOSING_ANSWER_NS: u64 = 3_000_000_000u64
+
+@derive(Copy, Eq, Show)
+pub struct Closing {
+    /// When somebody asked to close the game (nanoseconds).
+    asked_ns: Option<u64>
+    /// The game shows a question and will answer it.
+    held: bool
+    decided: bool
+}
+
+pub fn Closing.new() -> Closing {
+    Closing { asked_ns: .None, held: false, decided: false }
+}
+
+/// The player wants to close the window. `can_ask` is false where no interface could answer
+/// (e.g. session logout/shutdown, or loading screen).
+pub fn Closing.request(mut c: Closing, now_ns: u64, can_ask: bool) {
+    if (c.asked_ns is .Some(_)) || !can_ask {
+        c.decided = true
+    }
+    if c.asked_ns is .None {
+        c.asked_ns = .Some(now_ns)
+    }
+}
+
+/// Handles the game's `quit` platform command (`{cancel: true}`, `{hold: true}`, or immediate quit).
+pub fn Closing.command(mut c: Closing, data: std.json.Value) {
+    if c.decided { return }
+    let is_cancel = match data.get_view("cancel") { .Some(.Bool { value }) => value, _ => false }
+    let is_hold = match data.get_view("hold") { .Some(.Bool { value }) => value, _ => false }
+    if is_cancel {
+        c.asked_ns = .None
+        c.held = false
+    } else if is_hold {
+        // Only an active request can be held; the view says this again on the frame it shows the question.
+        c.held = c.asked_ns is .Some(_)
+    } else {
+        c.decided = true
+    }
+}
+
+pub fn Closing.requested(c: Closing) -> bool {
+    c.asked_ns is .Some(_)
+}
+
+/// The interface has run with the request in its model, and its commands were followed.
+pub fn Closing.seen(mut c: Closing) {
+    if c.waiting() {
+        c.decided = true
+    }
+}
+
+/// Whether the game still has to say what it wants.
+pub fn Closing.waiting(c: Closing) -> bool {
+    (c.asked_ns is .Some(_)) && !c.held
+}
+
+/// No interface runs while the window is hidden.
+pub fn Closing.hidden(mut c: Closing) {
+    c.seen()
+}
+
+pub fn Closing.due(c: Closing, now_ns: u64) -> bool {
+    if c.decided { return true }
+    if !c.waiting() { return false }
+    match c.asked_ns {
+        .Some(at) => now_ns >= at && (now_ns - at) >= CLOSING_ANSWER_NS
+        .None => false
+    }
+}
+
+/// `u.game.quit` model value (`{"supported":true,"requested":<bool>}`).
+pub fn Closing.model_value(c: Closing) -> std.json.Value {
+    let o = interface.j_empty_obj()
+    o = interface.j_set(o, "supported", interface.j_bool(true))
+    o = interface.j_set(o, "requested", interface.j_bool(c.requested()))
+    o
+}

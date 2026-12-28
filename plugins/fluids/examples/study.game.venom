@@ -1,35 +1,199 @@
-// Pure-Venom plugin gameplay step converted from `plugins/fluids/examples/study.game.psy` (`caps: []`, `@deterministic`).
-// Confirm the source command and read back zero before treating it as closed.
+// Source edits are settled only when the simulation acknowledges the request
+// and an independent inspect query reports that its flow has reached zero.
+@derive(std.Json)
+pub struct State {
+    pub name: str = ""
+    pub plan: std.json.Value = .Null
+    pub source: u32 = 0u32
+    pub rate: f64 = 0.0
+    pub point: [f64; 3] = [0.0,0.0,0.0]
+    pub view: u64 = 0u64
+    pub cameras: Vec<Camera> = []
+    pub phase: str = "Ready"
+    pub pending: Vec<Request> = []
+    pub accepted: u32 = 0u32
+    pub reversed: bool = false
+    pub closed: u32 = 0u32
+    pub requested: u32 = 0u32
+    pub confirmed: bool = false
+    pub rejected: std.json.Value = .Null
+    pub thermal: bool = false
+    pub sensor: std.json.Value = .Null
+    pub radiation: std.json.Value = .Null
+    pub visibility: std.json.Value = .Null
+    pub secondary: std.json.Value = .Null
+    pub volume: std.json.Value = .Null
+    pub status: std.json.Value = .Null
+    pub profile: std.json.Value = .Null
+    pub pointSample: std.json.Value = .Null
+    pub tangent: f64 = 0.0
+    pub angular: f64 = 0.0
+}
 
-@derive(Copy, Eq, Show)
-pub struct CameraPreset {
-    pub eye: Vec3
-    pub target: Vec3
+@derive(std.Json)
+pub struct Camera {
+    pub eye: [f32; 3]
+    pub target: [f32; 3]
     pub fov: f32
+    pub cut: bool = false
 }
 
-priv fn camera_view(idx: u64) -> CameraPreset {
-    if idx == 0u64 { CameraPreset { eye: Vec3.new(10.0f32, 5.0f32, 14.0f32), target: Vec3.new(0.0f32, 2.0f32, 0.0f32), fov: 50.0f32 } }
-    else { CameraPreset { eye: Vec3.new(10.0f32, 5.0f32, 14.0f32), target: Vec3.new(0.0f32, 2.0f32, 0.0f32), fov: 50.0f32 } }
+@derive(std.Json)
+pub struct Request {
+    pub tag: str
+    pub op: str
+    pub tick: u32
 }
 
-priv fn push_contract(mut out: std.bytes.Bytes) {
-    out.push_str("{\"script\":\"plugins/fluids/examples/study.game.venom\",\"plugins\":[\"fluids\"],\"methods\":[],\"controls\":{\"pressed\":[\"view\",\"reverse\"],\"inputs\":[\"accepted\"]},\"tickMilestones\":[1,109,121,201,601,630],\"views\":[{\"eye\":[10,5,14],\"t")
-    out.push_str("arget\":[0,2,0],\"fov\":50}]}")
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) catch { _ => .Null }
+}
+priv fn at(v: std.json.Value, index: u64) -> std.json.Value {
+    v.at(index) catch { _ => .Null }
+}
+priv fn number(v: std.json.Value, key: str) -> f64 {
+    field(v, key).as_f64() ?? 0.0
+}
+priv fn args(text: str) -> std.json.Value {
+    std.json.Value.parse(text) catch { _ => .Null }
 }
 
-@deterministic
-pub fn step(state: str, input: str) -> Result<str, str> {
-    let cs = std.json.Cursor.new(state)
-    let ci = std.json.Cursor.new(input)
-    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
-    let view_idx = cs.u64_or("view", 0u64) catch { _ => 0u64 }
-    let switch_view = ci.bool_or("pressedView", false) catch { _ => false }
-    if switch_view { view_idx = (view_idx + 1u64) % 1u64 }
-    let cam = camera_view(view_idx)
-    let out = std.bytes.Bytes.with_capacity(1024u64)
-    out.push_str("{\"state\":{\"ticks\":${tick},\"view\":${view_idx}},\"camera\":{\"eye\":[${cam.eye.x},${cam.eye.y},${cam.eye.z}],\"target\":[${cam.target.x},${cam.target.y},${cam.target.z}],\"fov\":${cam.fov},\"cut\":${switch_view}},\"contract\":")
-    push_contract(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+priv fn issue(mut f: pe.Frame, mut wait: Vec<Request>, tag: str, method: str, data: std.json.Value) {
+    let water = f.plugin("fluids")
+    water.call(mut f, tag, method, data)
+    wait.push(Request { tag: tag.clone(), op: method.clone(), tick: f.tick })
+}
+
+priv fn query(mut f: pe.Frame, method: str, text: str) -> std.json.Value {
+    let water = f.plugin("fluids")
+    water.query<std.json.Value, std.json.Value>(mut f, method, args(text)) ?? std.json.Value.Null
+}
+
+priv fn settle(mut s: State, mut f: pe.Frame) {
+    let waiting = Vec.new<Request>()
+    let sent = std.mem.replace(mut s.pending, Vec.new<Request>())
+    for req in move sent {
+        let .Some(ack) = f.result<std.json.Value>(req.tag) else {
+            waiting.push(move req)
+            continue
+        }
+        if !(field(ack, "accepted").as_bool() ?? false) {
+            let rejected = std.json.object()
+            rejected.push("tag", .Str { value: req.tag.clone() })
+            rejected.push("op", .Str { value: req.op.clone() })
+            rejected.push("tick", std.json.Value.from_u64(req.tick.to_u64()))
+            if ack is .Object { keys, values } {
+                for i in 0u64..keys.len() { rejected.push(keys[i].clone(), values[i].clone()) }
+            }
+            s.rejected = std.json.ObjectBuilder.finish(move rejected)
+        } else {
+            s.accepted += 1u32
+            if req.tag == "shut" { s.confirmed = true }
+        }
+    }
+    s.pending = move waiting
+}
+
+priv fn commands(mut s: State, mut f: pe.Frame, reverse: bool, eddy: u32) {
+    if s.plan.get_view("calls") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let method = field(items[i], "method").as_str() ?? ""
+            let data = field(items[i], "args")
+            if !reverse {
+                issue(mut f, mut s.pending, "init${i}", method, data)
+            } else if method == "field" && number(data, "id").to_u32() == eddy {
+                let strength = number(data, "strength") * (if s.reversed { -1.0 } else { 1.0 })
+                if data is .Object { keys, values } {
+                    let changed = std.json.object()
+                    for j in 0u64..keys.len() {
+                        if keys[j] == "strength" { changed.push("strength", std.json.Value.from_f64(strength)) }
+                        else { changed.push(keys[j].clone(), values[j].clone()) }
+                    }
+                    issue(mut f, mut s.pending, "eddy${i}", method, std.json.ObjectBuilder.finish(move changed))
+                }
+            }
+        }
+    }
+}
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let t = f.tick
+    let room = s.name == "flood"
+    let jet = s.name == "fountain"
+    let fire = s.name == "fire"
+    let vortex = s.name == "vortex"
+    let regions = field(s.plan, "regions")
+    let first = number(at(regions, 0u64), "region").to_u32()
+    let eddy = number(field(s.plan, "ids"), "eddy").to_u32()
+    let source = s.source
+    let just = "{\"region\":${first}}"
+    settle(mut s, mut f)
+    if t == 1u32 { commands(mut s, mut f, false, eddy) }
+    let turn = f.pressed("view")
+    if turn { s.view = (s.view + 1u64) % 3u64 }
+    s.status = query(mut f, "inspect", "{\"region\":${first},\"source\":${source}}")
+    s.volume = query(mut f, "volume", just)
+    s.profile = query(mut f, "profile", just)
+    s.pointSample = query(mut f, "sample", "{\"region\":${first},\"point\":${std.json.encode(s.point)}}")
+    if s.confirmed && (field(s.status, "sourceFound").as_bool() ?? false) && number(s.status, "flowM3s") == 0.0 && s.closed == 0u32 {
+        s.closed = t
+    }
+    if t > 1u32 && s.requested == 0u32 && ((room && number(s.pointSample, "depthM") >= 0.49991) || (jet && t == 601u32) || (fire && t == 201u32)) {
+        issue(mut f, mut s.pending, "shut", "setFlow", args("{\"region\":${first},\"source\":${source},\"flowM3s\":0}"))
+        s.requested = t
+    }
+    if room {
+        let ids = field(s.plan, "ids")
+        if t == 630u32 && s.closed != 0u32 {
+            let outlet = number(ids, "outlet").to_u32()
+            issue(mut f, mut s.pending, "draining", "setFlow", args("{\"region\":${first},\"source\":${outlet},\"flowM3s\":1}"))
+        }
+        let resident = number(ids, "resident").to_u32()
+        s.sensor = query(mut f, "contact", "{\"region\":${first},\"id\":${resident}}")
+    }
+    if s.thermal && t > 1u32 { s.radiation = query(mut f, "radiation", just) }
+    if fire {
+        let x = if t < 35u32 { -1.27 } else if t >= 169u32 { 1.27 } else { -1.27 + 2.54 * (t - 35u32).to_f64() / 134.0 }
+        f.set_translation("baffle", [x.to_f32(), 1.55f32, 0.0f32])
+        if t == 1u32 || t == 109u32 {
+            let wind: f64 = if t == 1u32 { 0.76 } else { -0.97 }
+            issue(mut f, mut s.pending, "draft${t}", "boundary", args("{\"region\":${first},\"provider\":1,\"wind\":[${wind},0,0],\"stamp\":${t}}"))
+        }
+        s.visibility = query(mut f, "visibility", "{\"region\":${first},\"start\":[-1.4,1.08,0],\"end\":[1.4,1.08,0],\"steps\":20}")
+    }
+    if (vortex && t == 121u32) || f.pressed("reverse") {
+        s.reversed = !s.reversed
+        if vortex {
+            commands(mut s, mut f, true, eddy)
+        } else if fire {
+            let wind: f64 = if s.reversed { -1.15 } else { 1.15 }
+            issue(mut f, mut s.pending, "manualWind", "boundary", args("{\"region\":${first},\"provider\":1,\"stamp\":${t},\"wind\":[${wind},0,0]}"))
+        } else {
+            let rate = if s.reversed { 0.0 } else { s.rate }
+            issue(mut f, mut s.pending, "manualFlow", "setFlow", args("{\"region\":${first},\"source\":${source},\"flowM3s\":${rate}}"))
+        }
+    }
+    if vortex {
+        let right = query(mut f, "fieldAt", "{\"region\":${first},\"point\":[0.69,1.8,0],\"id\":${eddy}}")
+        let left = query(mut f, "fieldAt", "{\"region\":${first},\"point\":[-0.69,1.8,0],\"id\":${eddy}}")
+        s.tangent = at(field(right, "acceleration"), 1u64).as_f64() ?? 0.0
+        s.angular = at(field(left, "acceleration"), 1u64).as_f64() ?? 0.0
+    }
+    if at(regions, 1u64).get_view("region") is .Some(other) {
+        let second = other.as_u64() ?? 0u64
+        s.secondary = query(mut f, "profile", "{\"region\":${second}}")
+    }
+    s.phase = if room {
+        if s.closed == 0u32 { "Filling" } else if t < 630u32 { "Full" } else if number(s.volume, "contained") > 0.001 { "Draining" } else { "Dry" }
+    } else if fire {
+        if s.closed != 0u32 { "Dissipating" } else if (at(field(s.status, "wind"), 0u64).as_f64() ?? 0.0) < 0.0 { "Return draft" } else { "Rising" }
+    } else if jet {
+        if s.closed == 0u32 { "Circulating" } else if number(s.volume, "transit") > 0.00001 { "Returning" } else { "Recovered" }
+    } else if vortex {
+        if s.tangent < 0.0 { "Clockwise" } else { "Counterclockwise" }
+    } else { "Effusion" }
+    if s.view < s.cameras.len() {
+        let c = s.cameras[s.view]
+        f.camera(Camera { eye: c.eye, target: c.target, fov: c.fov, cut: t == 1u32 || turn })
+    }
 }

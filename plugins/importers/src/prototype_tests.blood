@@ -1,0 +1,52 @@
+/// Import the same indexed grid exercised by the glTF decoder and keep
+/// its two levels in a single, authenticated prototype source.
+namespace pe_importers
+
+test "prototype importer cooks two levels with transforms, slots and authored dimensions" {
+    let source = build_plain_grid_glb()
+    let settings = std.json.Value.parse("{\"file\":\"grid.glb\",\"position\":[25000,0,-50000],\"parts\":[{\"slot\":31,\"node\":0,\"triangles\":[32,128]}]}")?
+    let product = import_prototype_asset("grid.glb", source.view_of(), settings)?
+    let archive = build_stored_zip([("grid.glb", source.clone())])
+    let archived = import_prototype_asset("raw.zip", archive.view_of(), settings)?
+    assert archived.bytes == product.bytes
+    assert archived.triangles == product.triangles
+    assert product.triangles[0u64] > 0u64 && product.triangles[0u64] <= 96u64
+    assert product.triangles[1u64] == 128u64
+    let page = product.page.json()
+    let packet = std.json.Value.parse("{\"page\":$page}")?
+    let (a, b) = art.decode_prototype(product.bytes.view_of(), packet)?
+    assert a.indices.len() == product.triangles[0u64] * 3u64 && b.indices.len() == 384u64
+    for i in 0u64..b.verts.len() {
+        let v = b.verts[i]
+        assert v.finish[2u64] == 63u8 && v.finish[3u64] == 1u8
+        assert std.f32.abs(v.pos[0u64] - 25000.0f32) < 4.0f32
+        assert std.f32.abs(v.pos[2u64] + 50000.0f32) < 4.0f32
+    }
+}
+
+test "prototype importer preserves whole foliage quads and rejects missing levels" {
+    let source = build_plain_grid_glb()
+    let settings = std.json.Value.parse("{\"file\":\"grid.glb\",\"parts\":[{\"slot\":0,\"leaves\":true,\"expand\":[1.5,1],\"triangles\":[17,128]}]}")?
+    let product = import_prototype_asset("grid.glb", source.view_of(), settings)?
+    assert product.triangles == [16u64, 128u64]
+    assert product.page.vertex_count == (8u32 + 64u32) * 4u32
+    for part in [
+        "{\"slot\":0,\"leaves\":true,\"expand\":[20,1]}",
+        "{\"slot\":1,\"triangles\":[0,2]}",
+        "{\"slot\":0,\"node\":7}",
+        "{\"slot\":32}",
+        "{\"slot\":31,\"scale\":[0,1,1]}",
+        "{\"slot\":0,\"position\":[100001,0,0]}",
+        "{\"slot\":0,\"material\":4}"
+    ] {
+        let bad = std.json.Value.parse("{\"file\":\"grid.glb\",\"parts\":[$part]}")?
+        assert (try import_prototype_asset("grid.glb", source.view_of(), bad)) is .Err(_)
+    }
+}
+
+test "prototype importer rejects invalid attribute references before decoding" {
+    let malformed: [u8] = "{\"asset\":{\"version\":\"2.0\"},\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":2}}]}]}"
+    let settings = std.json.Value.parse("{\"file\":\"a.gltf\",\"parts\":[{\"slot\":0}]}")?
+    let .Err(error) = (try import_prototype_asset("a.gltf", malformed, settings)) else { assert false; return }
+    assert error.message().contains("names POSITION accessor 2, which is missing")
+}

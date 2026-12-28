@@ -1,0 +1,148 @@
+/// Material streams, retained map evidence and user-visible measurements for
+/// a projection. Occlusion and emission are separate, independently reusable
+/// MAT1 layers in the native model.
+namespace pe_modeler
+
+priv fn bake_write_map(sheet:BakeSheet,slot:u32,glow:bool)->Vec<u8> fails {pe_plugin.PluginError} {
+    let edge=sheet.image.size()
+    let color=Vec.with_capacity<u8>(edge*edge*4)
+    let mask=Vec.with_capacity<u8>(edge*edge*4)
+    for texel in sheet.image.levels[0].list {
+        if glow {
+            for k in 0..3 {color.push(texel[3][k])}
+        } else {
+            color.push(texel[2][0]);color.push(0u8);color.push(0u8)
+        }
+        color.push(255u8)
+        mask.push(128u8);mask.push(128u8);mask.push(255u8);mask.push(0u8)
+    }
+    let spec=art.SurfaceEncodeSpec{
+        slot,flags:art.MAT_FLAG_MODEL,texture_edge:std.num.max(edge.to_u32(),512u32),
+        relief:!glow,force_virtual:false
+    }
+    art.vt_encode_surface_stream(spec,edge.to_u32(),edge.to_u32(),color,mask) catch {
+        e=>fail pe_plugin.refused("texture_failed","Could not save a baked layer: $e","{}")
+    }
+}
+
+priv fn bake_dress(mut set:MeshSet,wear:[u64],sheet:BakeSheet,begin:u32)->u32 fails {pe_plugin.PluginError} {
+    let packet=encode_finish_mat1(sheet.image,begin)?
+    set.maps.push(move packet)
+    let next=begin+1
+    let shade:Option<u32> = .None
+    let emissive:Option<u32> = .None
+    let shadow=for t in sheet.image.levels[0].list {if t[2][0]<255 {break true}} else {false}
+    if shadow {
+        let occlusion=bake_write_map(sheet,next,false)?
+        set.maps.push(move occlusion)
+        shade=.Some(next)
+        next+=1
+    }
+    if sheet.bright>0.0f32 {
+        let glow=bake_write_map(sheet,next,true)?
+        set.maps.push(move glow)
+        emissive=.Some(next)
+        next+=1
+    }
+    let average=sheet.image.mean()
+    for i in wear {
+        let f=piece_finish(set.pieces[i],false)
+        f.texture=.Some(begin)
+        f.material_ref=.None
+        f.color=[1.0f32;4]
+        f.repeat=1.0f32
+        f.average=average.to_array()
+        f.relief_map=shade
+        f.height=0.0f32
+        f.glow=[sheet.bright;3]
+        f.emissive_map=emissive
+        f.roughness=1.0f32
+        f.metallic=1.0f32
+        set.pieces[i].color=f.color
+        set.pieces[i].roughness=f.roughness
+        set.pieces[i].metallic=f.metallic
+        set.pieces[i].colors=[]
+        set.pieces[i].finish=.Some(move f)
+    }
+    next
+}
+
+priv fn bake_retained(mut ctx:pe_plugin.AuthorCtx,ask:BakeAsk,mut sheet:BakeSheet,number:u64,count:u64,mut files:Fields) {
+    for i in 0..ask.files.len() {
+        let name=ask.files[i]
+        let row=Fields.new()
+        let png=bake_file_png(mut sheet.files[i],sheet.present,name,ask.edge,mut row)
+        let digest=ctx.keep("png",move png)
+        row.put("digest",digest)
+        row.put("file","assets/data/${digest}.png")
+        files.raw(if count>1 {"${name}_${number+1}"} else {name},row.text())
+    }
+}
+
+priv fn bake_metres(x:f64)->f64 {kernel.round(x*1.0e5)/1.0e5}
+priv fn bake_ratio(n:u64,d:u64)->f64 {kernel.round(n.to_f64()*1.0e4/std.num.max(d,1u64).to_f64())/1.0e4}
+
+priv fn bake_report(mut out:Fields,ask:BakeAsk,cage:BakeCage,tally:BakeTally,texel:f64,sheets:u64,fresh:bool,size:f64,worst:[BakeTrouble]) {
+    let rays=Fields.new()
+    rays.put("total",tally.rays)
+    rays.put("hit",tally.rays-tally.missed)
+    rays.put("missed",bake_ratio(tally.missed,tally.rays))
+    rays.put("back",bake_ratio(tally.back,tally.rays))
+    rays.put("steep",bake_ratio(tally.steep,tally.rays))
+    rays.put("beyond",kernel.round(cage.beyond.to_f64()*1.0e4)/1.0e4)
+    rays.put("extrude",bake_metres(cage.max_out.to_f64()))
+    rays.put("reach",bake_metres(cage.max_in.to_f64()))
+    out.raw("rays",rays.text())
+    if sheets>0 {
+        let maps=Fields.new()
+        maps.put("size",ask.edge)
+        maps.put("sheets",sheets)
+        maps.put("uv",if fresh {"new"} else {"kept"})
+        maps.put("filled",bake_ratio(tally.filled,ask.edge*ask.edge*sheets))
+        maps.put("texel",bake_metres(texel))
+        maps.put("sharpTo",(size/kernel.max(texel,1.0e-9)).to_u64())
+        out.raw("maps",maps.text())
+    }
+    let trouble=Vec.new<str>()
+    for item in worst {
+        let row=Fields.new()
+        row.put("at",[bake_metres(item.point.x),bake_metres(item.point.y),bake_metres(item.point.z)])
+        row.put("share",item.share)
+        trouble.push(row.text())
+    }
+    out.raw("worst",glb_list(trouble))
+    let advice=Vec.new<str>()
+    let issue=|code:str,problem:str,fix:str| {
+        let item=Fields.new()
+        item.put("code",code);item.put("problem",problem);item.put("fix",fix)
+        advice.push(item.text())
+    }
+    let share=|n:u64|->str {kernel.fixed(n.to_f64()*100.0/std.num.max(tally.rays,1u64).to_f64(),1)}
+    if cage.beyond>0.01f32 {
+        issue("beyond","${kernel.fixed(cage.beyond.to_f64()*100.0,1)}% of the detailed surface lies outside the reach of the rays, so no map shows it.",
+              "extrude: ${bake_metres(cage.max_out.to_f64()*2.0)}, reach: ${bake_metres(cage.max_in.to_f64()*2.0)}, or give the cheap model triangles there")
+    }
+    if tally.missed*100>tally.rays {
+        let need=bake_metres(tally.away.to_f64()*1.2)
+        let why=if tally.away.to_f64()<size*0.1 {"extrude: $need, reach: $need. If the detailed model has nothing there, remove those triangles of the cheap one. `worst` says where."}
+                else {"The detailed model has nothing there. Remove those triangles of the cheap one, or lay the two over each other. `worst` says where."}
+        issue("missed","${share(tally.missed)}% of the rays met nothing, and the nearest surface stands in, up to ${bake_metres(tally.away.to_f64())} m away.",why)
+    }
+    if tally.back*100>tally.rays {
+        issue("back","${share(tally.back)}% of the rays only met the inner side of a surface.","Turn the faces of the detailed model outward, or close its holes.")
+    }
+    if sheets>0 {
+        if tally.steep*50>tally.rays {
+            issue("steep","On ${share(tally.steep)}% of the texels the detailed surface leans too far from the cheap one for a normal map.",
+                  "Give the cheap model a hard edge or more triangles at those corners.")
+        }
+        if tally.shared*100>tally.filled || tally.outside>0 {
+            issue("layout","${kernel.fixed(bake_ratio(tally.shared,tally.filled)*100.0,1)}% of the texels show two places of the cheap model, and ${kernel.fixed(bake_ratio(tally.outside,tally.triangles)*100.0,1)}% of its triangles leave the image.","uv: \"new\"")
+        }
+        let sharp=size/kernel.max(texel,1.0e-9)
+        if sharp<700.0 && ask.edge<4096 {
+            issue("texels","A texel is ${bake_metres(texel)} m wide, so the maps are sharp up to ${kernel.fixed(sharp,0)} pixels across the model.","size: ${ask.edge*2}")
+        }
+    }
+    if !advice.is_empty() {out.raw("advice",glb_list(advice))}
+}

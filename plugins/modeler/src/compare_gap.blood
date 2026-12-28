@@ -1,0 +1,82 @@
+/// A baked shell may expose a surface that was completely enclosed in the
+/// high mesh. Count only the holes that actually reveal that interior.
+namespace pe_modeler
+
+priv fn compare_hemisphere()->Vec<Vec3> {
+    let hash=17u32.wrapping_mul(0x85eb_ca77u32)^5u32.wrapping_mul(0xc2b2_ae3du32)^11u32.wrapping_mul(0x27d4_eb2fu32)
+    hash=(hash^(hash>>15)).wrapping_mul(0x2c1b_3c6du32)
+    hash=(hash^(hash>>12)).wrapping_mul(0x297a_2d39u32)
+    let phase=((hash^(hash>>15))>>8).to_f64()*(kernel.TAU/16777216.0)
+    let ways=Vec.new<Vec3>()
+    for i in 0..24 {
+        let r=std.f32.sqrt((i.to_f32()+0.5f32)/24.0f32)
+        let (s,c)=pe_math.libm_sin_cos(phase+2.3999632*i.to_f64())
+        ways.push(Vec3.new(r*c.to_f32(),r*s.to_f32(),kernel.single.max(0.02f32,std.f32.sqrt(1.0f32-r*r))))
+    }
+    ways
+}
+
+priv fn compare_open(scene:kernel.finish.Scene,p:Vec3,n:Vec3,size:f32,ways:[Vec3])->bool {
+    let u=kernel.single.of(kernel.any_orthonormal_vector(kernel.single.wide(n)))
+    let v=Vec3.cross(n,u)
+    let from=p+n*(size*1.0e-5f32)
+    let far=size*10000.0f32
+    let sum=0.0f32
+    for w in ways {
+        let hit=scene.reach(from,u*w.x+v*w.y+n*w.z,far)
+        sum+=1.0f32-std.f32.sqrt(kernel.single.max(0.0f32,1.0f32-hit/far))
+        if sum>=2.4f32 {return true}
+    }
+    false
+}
+
+priv fn compare_under(source:BakeSurface,p:DVec3,way:DVec3,ways:[Vec3])->f32 {
+    let toward=kernel.single.of(way)
+    let .Some(hit)=source.scene.closest_where(kernel.single.of(p),source.size,|t:u32|->bool {
+        Vec3.dot(source.faces[t.to_u64()].normal,toward)< -0.2f32
+    }) else {return 0.0f32}
+    let n=source.faces[hit.triangle.to_u64()].normal
+    let q=hit.point
+    if compare_open(source.scene,q,n,source.size,ways) {return 0.0f32}
+    let lift=source.size*1.0e-5f32
+    let far=lift
+    for _ in 0..6 {
+        let .Some(next)=source.scene.first(q+n*far,n,source.size,|_:u32,front:bool|->bool {!front}) else {break}
+        far+=next.distance+lift
+        let out=source.faces[next.triangle.to_u64()].normal
+        if compare_open(source.scene,q+n*far,out,source.size,ways) {return far}
+    }
+    source.size
+}
+
+priv fn compare_bared(a:CompareCover,b:CompareCover,w:CompareWindow,source:BakeSurface,end:u64)->f64 {
+    let way=if end==0 {w.ahead} else {-w.ahead}
+    let ways=compare_hemisphere()
+    let behind=Vec.filled<f32>(PROOF_PIXELS,0.0f32)
+    let worst=0.0f32
+    for i in 0..PROOF_PIXELS {
+        let x=a.outer[end+i]
+        let y=b.outer[end+i]
+        if x==PROOF_EMPTY || y==PROOF_EMPTY || x-y<1.0f32 {continue}
+        let col=(i%PROOF_EDGE).to_f64()-255.5
+        let row=(i/PROOF_EDGE).to_f64()-255.5
+        let p=w.middle+(w.right*col-w.up*row-way*y.to_f64())/w.scale
+        let depth=compare_under(source,p,way,ways)*w.scale.to_f32()
+        behind[i]=depth
+        worst=kernel.single.max(worst,depth)
+    }
+    if worst<1.0f32 {return 0.0}
+    let steps=Vec.new<f64>()
+    let d=1.0f64
+    while d<512.0 {steps.push(d);d*=1.125}
+    let lo=0u64
+    let hi=steps.len()
+    let widest=0.0
+    while lo<hi {
+        let mid=(lo+hi)/2
+        let width=compare_width(behind,steps[mid].to_f32(),1024.0)
+        widest=kernel.max(widest,kernel.min(width,steps[mid]*2.0))
+        if width>steps[mid]*2.0 {lo=mid+1} else {hi=mid}
+    }
+    widest
+}

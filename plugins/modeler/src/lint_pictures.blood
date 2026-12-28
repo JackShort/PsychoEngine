@@ -1,0 +1,112 @@
+/// Draw the two objects in a finding at the time and place of the worst contact.
+namespace pe_modeler
+
+priv fn lint_picture_solid(shape: kernel.lint.Shape, place: kernel.Affine, at: DVec3, material: u32) -> kernel.Part {
+    let out = kernel.Solid.empty()
+    let skin = kernel.Surface.new("skin", .Free)
+    skin.material = .Some(material)
+    let surface = out.surface(skin)
+    for body in shape.bodies {
+        let first = out.points.len().to_u32()
+        for p in body.points { let _ = out.point(place.point(p) - at) }
+        for t in body.triangles { out.triangle([t[0]+first,t[1]+first,t[2]+first],surface) }
+    }
+    kernel.Part {
+        name: "thing_$material", parent: .None, origin: DVec3.ZERO, solid: move out
+        material: .None, joint: .None, reach: .None, sockets: [], decals: [], pelts: []
+        colliders: [], touches: [], mass: .None, digest: ""
+    }
+}
+
+/// Look from the angle with the least solid material in front of the contact.
+priv fn lint_open(shapes: [kernel.lint.Shape], pair: [kernel.lint.Placed], at: DVec3, wide: f64) -> (f64,f64) {
+    let best = -kernel.INFINITY
+    let direction = (35.0,25.0)
+    for elevation in [25.0f64,50.0,5.0,-20.0] {
+        for k in 0..12 {
+            let azimuth = 35.0 + k.to_f64() * 30.0
+            let (a,e) = (kernel.radians(azimuth),kernel.radians(elevation))
+            let way = DVec3.new(kernel.sin(a)*kernel.cos(e),kernel.sin(e),-kernel.cos(a)*kernel.cos(e))
+            let from = at + way * (wide*2.0)
+            let first = wide*2.0
+            for p in pair {
+                let (o,d) = (p.back.point(from), p.back.vector(-way))
+                for i in 0..shapes[p.shape].closed {
+                    if shapes[p.shape].bodies[i].ray(o,d,0.0,first) is .Some(hit) {
+                        first = kernel.min(first,hit.distance)
+                    }
+                }
+            }
+            let clear = first - k.to_f64() * 1.0e-6
+            if clear > best + 1.0e-3 * wide {
+                direction = (azimuth,elevation)
+                best = clear
+            }
+        }
+    }
+    direction
+}
+
+priv fn lint_paint(name:str, color:str) -> recipe.DocMaterial {
+    let mat = recipe.DocMaterial {name:name.clone()}
+    let _ = mat.settings.insert("color",std.json.Value.Str {value:color.clone()})
+    mat
+}
+
+priv fn lint_tile(shapes: [kernel.lint.Shape], pair: [kernel.lint.Placed], f: LintFinding, n: u64) -> Picture {
+    let depth = if f.kind == "flicker" {0.0} else {f.mm / 1000.0}
+    let model = kernel.Model {
+        parts: [], materials: [lint_paint("first","#c8412f"),lint_paint("second","#4a7fb5")]
+        clips: [], skeleton: .None, finish: .None, eyes: .None, stand_ins: []
+    }
+    let small = kernel.INFINITY
+    for i in 0..pair.len() {
+        let p = pair[i]
+        if shapes[p.shape].bounds is .Some(b) { small = kernel.min(small,b.size().length()) }
+        model.parts.push(lint_picture_solid(shapes[p.shape],p.place,f.at,i.to_u32()))
+    }
+    let wide = kernel.max(kernel.clamp(small*1.3,0.05,3.0),depth*4.0)
+    let (az,el) = lint_open(shapes,pair,f.at,wide)
+    let right = std.f64.abs(kernel.sin(kernel.radians(az))) > 0.7
+    let outside = PreviewShot.named("orbit")
+    outside.azimuth_deg = az
+    outside.elevation_deg = el
+    outside.focus_point = .Some(DVec3.ZERO)
+    outside.focus_size = .Some(wide)
+    outside.label = "$n ${f.who[0].id} x ${f.who[1].id}"
+    let cut = PreviewShot.named(if right {"right"} else {"front"})
+    cut.focus_point = .Some(DVec3.ZERO)
+    cut.focus_size = .Some(wide)
+    cut.section = .Some((DVec3.ZERO,if right {DVec3.X} else {-DVec3.Z}))
+    cut.label = "cut, ${kernel.fixed(depth*1000.0,1)} mm, ${kernel.fixed(wide,2)} m wide"
+    let tiles: Vec<Picture> = [render_model_tile(model,outside,420,420,[]),render_model_tile(model,cut,420,420,[])]
+    picture_grid(tiles,2)
+}
+
+fn lint_pictures(mut ctx: pe_plugin.AuthorCtx, s: LintScene, found: [LintFinding], most: u64, mut reply: Fields) {
+    let indices = Map.new<str,u64>()
+    for i in 0..s.things.len() { let _ = indices.insert(s.things[i].id.clone(),i) }
+    let tiles = Vec.new<Picture>()
+    let n = 0u64
+    for f in found {
+        if f.who.len() != 2 { continue }
+        if n == most { break }
+        n += 1
+        let .Some(i) = indices.get_cloned(f.who[0].id) else { continue }
+        let .Some(j) = indices.get_cloned(f.who[1].id) else { continue }
+        let pair = [s.things[i].placed,s.things[j].placed]
+        if f.worst is .Some(tick) {
+            let k = 0u64
+            for t in 0..s.ticks.len() { if tick == s.ticks[t] { k=t; break } }
+            pair[0] = lint_at(s,i,k) ?? pair[0]
+            pair[1] = lint_at(s,j,k) ?? pair[1]
+        }
+        tiles.push(lint_tile(s.shapes,pair,f,n))
+    }
+    if tiles.is_empty() { return }
+    let sheet = picture_grid(tiles,if tiles.len()>3 {2u64} else {1u64})
+    let (_,path,thumb) = keep_preview_picture(mut ctx,sheet,"scene.lint")
+    let paths: Vec<str> = [path]
+    reply.put("previews",paths)
+    reply.raw("thumbnails","[$thumb]")
+}

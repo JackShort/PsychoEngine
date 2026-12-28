@@ -1,65 +1,178 @@
-/// Size checks on saved game state and audio JSON matching `crates/world/src/state_size.rs`.
+/// JSON state and audio sizes. Count the borrowed values directly, without
+/// allocating a canonical copy, sorting members or formatting every number.
 namespace world
 
+priv const STATE_BOUND: u8 = 0u8
+priv const STATE_SCAN: u8 = 1u8
+priv const STATE_EXACT: u8 = 2u8
+
+priv fn state_string_bytes(text: str, mode: u8) -> u64 {
+    if mode == STATE_BOUND { return std.u64.saturating_add(2u64, std.u64.saturating_mul(6u64, text.len())) }
+    let b: [u8] = text
+    let count = std.u64.saturating_add(2u64, b.len())
+    for c in b {
+        if c > 31u8 && c != 34u8 && c != 92u8 { continue }
+        let short = c == 34u8 || c == 92u8 || c == 8u8 || c == 9u8 || c == 10u8 || c == 12u8 || c == 13u8
+        count = std.u64.saturating_add(count, if mode == STATE_EXACT && short { 1u64 } else { 5u64 })
+    }
+    count
+}
+
+priv fn number_bytes(value: std.json.Value, token: str) -> u64 {
+    if !token.contains(".") && !token.contains("e") && !token.contains("E") && token != "-0" {
+        if value.as_i64() is .Some(_) || value.as_u64() is .Some(_) { return token.len() }
+    }
+    let .Some(x) = value.as_f64() else { return token.len() }
+    let bytes: [u8; 24] = [0u8; 24]
+    let n = 0u64
+    std.json.put_f64(mut bytes, mut n, x)
+    n
+}
+
+priv fn state_bytes(v: std.json.Value, mode: u8) -> u64 {
+    let exact = mode == STATE_EXACT
+    match v {
+        .Null => if exact { 4u64 } else { 5u64 }
+        .Bool { value } => if exact && value { 4u64 } else { 5u64 }
+        .Number { value } => if exact { number_bytes(v, value.text) } else { 25u64 }
+        .Str { value } => state_string_bytes(value, mode)
+        .List { items } => {
+            let total = std.u64.saturating_add(2u64, items.len())
+            if exact && items.len() > 0u64 { total -= 1u64 }
+            for item in items.view_of() { total = std.u64.saturating_add(total, state_bytes(item, mode)) }
+            total
+        }
+        .Object { keys, values } => {
+            let total = std.u64.saturating_add(2u64, std.u64.saturating_mul(keys.len(), 2u64))
+            if exact && keys.len() > 0u64 { total -= 1u64 }
+            for i in 0u64..keys.len() {
+                total = std.u64.saturating_add(total, state_string_bytes(keys[i], mode))
+                total = std.u64.saturating_add(total, state_bytes(values[i], mode))
+            }
+            total
+        }
+    }
+}
+
+priv fn show_size(n: u64) -> str {
+    if n < 1024u64 { return "${n} bytes" }
+    // One decimal digit, with ties to even.
+    let tenths = (n / 1024u64) * 10u64
+    let rest = (n % 1024u64) * 10u64
+    tenths += rest / 1024u64
+    if rest % 1024u64 > 512u64 || (rest % 1024u64 == 512u64 && tenths % 2u64 != 0u64) { tenths += 1u64 }
+    "${tenths / 10u64}.${tenths % 10u64} KiB"
+}
+
+priv fn size_key(text: str) -> str {
+    let b: [u8] = text
+    let count = 0u64
+    for i in 0u64..b.len() {
+        if (b[i] & 192u8) == 128u8 { continue }
+        if count == 64u64 { return std.text.from_utf8_lossy(b[0u64..i]) }
+        count += 1u64
+    }
+    text.clone()
+}
+
+/// Only the top few names are needed. Keep a bounded ordered list even when
+/// one misplaced object contains thousands of small keys.
+priv fn largest_state_parts(v: std.json.Value, count: u64, nested: bool) -> str {
+    let .Object { keys, values } = v else { return "" }
+    let largest = Vec.new<(u64, u64)>()
+    for i in 0u64..keys.len() {
+        let size = state_bytes(values[i], STATE_EXACT)
+        let j = largest.len()
+        largest.push((size, i))
+        while j > 0u64 {
+            let prior = largest[j - 1u64]
+            if prior.0 > size || (prior.0 == size && keys[prior.1] <= keys[i]) { break }
+            largest.swap(j, j - 1u64)
+            j -= 1u64
+        }
+        if largest.len() > count { largest.truncate(count) }
+    }
+    let text = std.bytes.Bytes.new()
+    for i in 0u64..largest.len() {
+        if i > 0u64 { text.push_str(if nested { "; " } else { ", " }) }
+        let (size, index) = largest[i]
+        text.push_str(size_key(keys[index]))
+        text.push_str(" (")
+        text.push_str(show_size(size))
+        if nested && values[index] is .Object { keys: inner, .. } && inner.len() > 0u64 {
+            text.push_str(", ")
+            text.push_u64(inner.len())
+            text.push_str(if inner.len() == 1u64 { " entry, largest " } else { " entries, largest " })
+            text.push_str(largest_state_parts(values[index], 3u64, false))
+        }
+        text.push_str(")")
+    }
+    text.into_str_lossy()
+}
+
+fn check_state_value(name: str, state: std.json.Value, kib: u64) -> Result<(), str> {
+    if !state.is_object() { return .Err("${name} must be an object") }
+    let limit = std.u64.saturating_mul(kib, 1024u64)
+    if state_bytes(state, STATE_BOUND) <= limit || state_bytes(state, STATE_SCAN) <= limit { return .Ok(()) }
+    let bytes = state_bytes(state, STATE_EXACT)
+    if bytes <= limit { return .Ok(()) }
+    let top = largest_state_parts(state, 5u64, false)
+    .Err("${name} must be an object up to ${kib} KiB. It is ${show_size(bytes)} (${bytes - limit} bytes over). Largest keys: ${top}. Every save and checkpoint copies this state, so keep only values that change in it. Put fixed data such as animation samples or tables in a script registered in game.play.sdk.libraries and read it with useLibrary(id). See docs/libraries.md")
+}
+
 pub fn check_object_json(name: str, json_text: str) -> Result<(), str> {
-    let val = std.json.Value.parse(json_text) catch {
-        std.json.Bad { .. } => return .Err("state must be valid JSON")
-    }
-    match val {
-        .Object { .. } => .Ok(())
-        _ => .Err(name.clone())
-    }
+    let value = std.json.Value.parse(json_text) catch { _ => return .Err("${name} must be valid JSON") }
+    if value.is_object() { .Ok(()) } else { .Err("${name} must be an object") }
 }
 
 pub fn check_state_size(name: str, json_text: str, kib: u64) -> Result<(), str> {
-    let val = std.json.Value.parse(json_text) catch {
-        std.json.Bad { .. } => return .Err("state must be valid JSON")
-    }
-    match val {
-        .Object { .. } => {}
-        _ => return .Err("state must be an object")
-    }
-    let canonical = pe_codec.canonicalize_json(json_text) catch {
-        std.json.Bad { .. } => return .Err("state must be valid JSON")
-    }
-    let limit: u64 = kib * 1024u64
-    if canonical.len() <= limit {
-        .Ok(())
-    } else {
-        .Err(name.clone())
-    }
+    let value = std.json.Value.parse(json_text) catch { _ => return .Err("${name} must be valid JSON") }
+    check_state_value(name, value, kib)
 }
 
 pub fn check_state_for_budgets(name: str, json_text: str, web_kib: u64, budgets: ResolvedBudgets) -> Result<(), str> {
-    if budgets.simulation.is_unconstrained() {
-        check_object_json(name, json_text)
-    } else {
-        let kib = web_kib * budgets.simulation.vm_scale().to_u64()
-        check_state_size(name, json_text, kib)
-    }
+    if budgets.simulation.is_unconstrained() { return check_object_json(name, json_text) }
+    check_state_size(name, json_text, std.u64.saturating_mul(web_kib, budgets.simulation.vm_scale().to_u64()))
 }
 
 pub fn check_audio_size(json_text: str) -> Result<(), str> {
-    let val = std.json.Value.parse(json_text) catch {
-        std.json.Bad { .. } => return .Err("play.audio must be valid JSON")
-    }
-    let has_graphs: bool = false
-    match val {
-        .Object { keys, .. } => {
-            for i in 0u64..keys.len() {
-                if keys[i] == "graphs" { has_graphs = true }
-            }
-        }
-        _ => return .Err("play.audio must be an object")
-    }
-    let kib: u64 = if has_graphs { 128u64 } else { 32u64 }
-    check_state_size("play.audio", json_text, kib)
+    let value = std.json.Value.parse(json_text) catch { _ => return .Err("play.audio must be valid JSON") }
+    if !value.is_object() { return .Err("play.audio must be an object") }
+    let graphs = value.get_view("graphs") is .Some(_)
+    let kib = if graphs { 128u64 } else { 32u64 }
+    let limit = kib * 1024u64
+    if state_bytes(value, STATE_BOUND) <= limit || state_bytes(value, STATE_SCAN) <= limit { return .Ok(()) }
+    let bytes = state_bytes(value, STATE_EXACT)
+    if bytes <= limit { return .Ok(()) }
+    let top = largest_state_parts(value, 3u64, true)
+    let advice = if graphs {
+        " Graphs that differ only in playback rate, gain, bus, range, priority or spatial settings can be one graph with an entry each in play.audio.cues, such as {\"graph\":\"growl\",\"pitch\":0.94}. Remove graphs that no cue or script plays. See docs/audio.md"
+    } else { "" }
+    .Err("play.audio must be an object up to ${kib} KiB. It is ${bytes} bytes against a limit of ${limit} (${bytes - limit} over). Largest parts: ${top}.${advice}")
 }
 
 pub fn check_audio_for_budgets(json_text: str, budgets: ResolvedBudgets) -> Result<(), str> {
-    if budgets.simulation.is_unconstrained() {
-        check_object_json("play.audio", json_text)
-    } else {
-        check_audio_size(json_text)
+    if budgets.simulation.is_unconstrained() { check_object_json("play.audio", json_text) } else { check_audio_size(json_text) }
+}
+
+test "state_size byte boundaries count UTF-8, controls and escaped keys" {
+    for text in [std.text.repeat("\u{0}", 160u64), std.text.repeat("\"\\\t", 150u64), std.text.repeat("星🌘", 120u64), std.text.repeat("q", 950u64)] {
+        let base = "{\"\\u0000\":[null,true,{\"\\n\":${std.json.encode(text)}}],\"pad\":\"\"}"
+        let .Ok(value) = json_parse(base) else { assert false; return }
+        let n = state_bytes(value, STATE_EXACT)
+        assert n == base.len()
+        assert state_bytes(value, STATE_BOUND) >= state_bytes(value, STATE_SCAN)
+        assert state_bytes(value, STATE_SCAN) >= n
+        let pad = std.text.repeat("a", 1024u64 - n)
+        let at = base.replace("\"pad\":\"\"", "\"pad\":\"${pad}\"")
+        assert check_state_size("state", at, 1u64) == .Ok(())
+        let beyond = base.replace("\"pad\":\"\"", "\"pad\":\"${pad}!\"")
+        let .Err(message) = check_state_size("state", beyond, 1u64) else { assert false; return }
+        assert message.contains("(1 bytes over)") && message.contains("Largest keys:")
     }
+    assert check_state_size("state", "{}", 18446744073709551615u64) == .Ok(())
+    assert check_object_json("custom", "[]") == .Err("custom must be an object")
+    let graph = std.text.repeat("g", 132000u64)
+    let .Err(why) = check_audio_size("{\"graphs\":{\"long\":{ \"data\":\"${graph}\"}}}") else { assert false; return }
+    assert why.contains("1 entry, largest long (") && why.contains("See docs/audio.md")
 }

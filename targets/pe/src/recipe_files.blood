@@ -56,6 +56,7 @@ pub struct Report {
     @std.Json(omit_empty) pub document: Option<Doc> = .None
     @std.Json(omit_empty) pub mistakes: Vec<Mistake> = []
     @std.Json(omit_empty) pub notes: Vec<Note> = []
+    @std.Json(omit_empty) pub logs: Vec<str> = []
 }
 
 /// A name that something in the recipe gave, to look at when every part is known.
@@ -69,6 +70,7 @@ pub struct Book {
     calls: Vec<str>
     mistakes: Vec<Mistake>
     notes: Vec<Note>
+    logs: Vec<str>
     /// The shape of each part, and the line that made it.
     shapes: Vec<Shape>
     lines: Vec<Option<u32>>
@@ -105,7 +107,7 @@ priv fn own_keep<T: std.Clone>(mut list: Vec<T>, it: T) -> u32 {
 
 pub fn Book.new(given: Map<str, std.json.Value>) -> Book {
     Book {
-        doc: Doc.empty(), seen: Map.new<str, u32>(), calls: [], mistakes: [], notes: [], shapes: [], lines: []
+        doc: Doc.empty(), seen: Map.new<str, u32>(), calls: [], mistakes: [], notes: [], logs: [], shapes: [], lines: []
         assemblies: [], given: given.clone(), near: [], rigid: [], clip_lines: [], rig_line: .None
         budget_line: .None, finish_line: .None, details: [], stiff: []
         outlines: [], routes: [], places: [], layers: [], masks: [], joints: [], sockets: [], decals: [], coats: [], pieces: []
@@ -959,10 +961,10 @@ pub fn DocFollows.by_keeps(joint: str, link_part: str) -> DocFollows {
 /// The two places that a part stays between.
 @derive(std.Json) @std.Json(rename_all: "camelCase", deny_unknown_fields)
 pub struct DocReach {
-    /// The part that `to` is on.
-    pub on: str
     pub from: Anchor
     pub to: Anchor
+    /// The part that `to` is on.
+    pub on: str
     /// Set, the part grows with the distance: the metres after which its pattern repeats, or 0 for
     /// a plain one. None keeps its length.
     @std.Json(omit_empty) pub stretch: Option<f64> = .None
@@ -1246,6 +1248,48 @@ pub fn Doc.is_held(doc: Doc) -> bool {
     }
     false
 }
+"##
+
+const RECIPE_LIBRARY: str = r##"/// Utilities available to an entry compiled in the recipe sandbox.
+namespace recipe
+
+/// Resolve a library's default material at its first use. A caller-supplied
+/// material always wins, and repeats reference the same material in the doc.
+pub fn library_material(given: Material, library: str, name: str) -> Material needs { Recipe } {
+    if given.index != own_NO { return given }
+    let label = "${library}_$name"
+    let found = Material {}
+    Recipe.open { (mut book: Book) -> () =>
+        for i in 0..book.doc.materials.len() {
+            if book.doc.materials[i].name == label {
+                found = Material { index: i.to_u32() }
+                return
+            }
+        }
+    }
+    if found.index != own_NO { return found }
+    material(label, preset(name))
+}
+
+/// Report an invalid combination at the caller's line, in the same report
+/// as any other recipe mistakes. Stop constructing the entry on failure.
+pub fn fitting(ok: bool, why: str, @caller site: std.Site) -> bool needs { Recipe } {
+    if !ok { own_refuse("out_of_range", why, "", own_line_of("$site")) }
+    ok
+}
+
+
+/// A free-running joint with a pivot away from the center of the piece.
+pub fn spin_at<W: Where>(axis: [f64; 3], at: W, o: JointMore = JointMore {}, @caller site: std.Site) -> Joint needs { Recipe } {
+    own_jointed(own_joint(.Spin, axis, own_place_of(W.sought(at)), o, "degrees", own_line_of("$site")))
+}
+
+
+/// A prismatic joint whose local origin is chosen by the author.
+pub fn slider_at<W: Where>(axis: [f64; 3], at: W, o: JointMore = JointMore {}, @caller site: std.Site) -> Joint needs { Recipe } {
+    own_jointed(own_joint(.Slider, axis, own_place_of(W.sought(at)), o, "metres", own_line_of("$site")))
+}
+
 "##
 
 const RECIPE_MATERIAL: str = r##"/// Materials: a preset with its settings, layers over it, and what the engine draws beyond a plain
@@ -1606,7 +1650,7 @@ priv fn own_layer_values(layers: Vec<Layer>, what: str, line: Option<u32>) -> Ve
     let list: Vec<LayerSpec> = []
     Recipe.open { (mut b: Book) -> () => for l in layers { list.push(b.layers[l.index.to_u64()].clone()) } }
     for l in list {
-        let (o, me) = (l.more, "$what layer \"${l.name}\"")
+        let (o, me) = (l.more.clone(), "$what layer \"${l.name}\"")
         own_label(l.name, "$what layer", line)
         if l.name == "base" || own_holds(names, l.name) { own_refuse("duplicate_name", "$me has a name that is taken.", "\"${l.name}_2\"", line) }
         names.push(l.name.clone())
@@ -1685,9 +1729,8 @@ pub struct Random { state: u32 }
 
 pub fn random(seed: str) -> Random {
     let state = 0u32
-    let b: [u8] = seed
-    for c in b {
-        state = std.u32.wrapping_add(std.u32.wrapping_mul(state ^ c.to_u32(), 0x01000193u32), 0x5bd1e995u32)
+    for c in std.text.chars(seed) {
+        state = std.u32.wrapping_add(std.u32.wrapping_mul(state ^ c, 0x01000193u32), 0x5bd1e995u32)
     }
     Random { state }
 }
@@ -3137,7 +3180,7 @@ pub fn Book.close(mut b: Book) -> Report {
     b.check_names()
     b.check_tree()
     b.check_clips()
-    if b.mistakes.len() != 0u64 { return Report { mistakes: b.mistakes.clone(), notes: b.notes.clone() } }
+    if b.mistakes.len() != 0u64 { return Report { mistakes: b.mistakes.clone(), notes: b.notes.clone(), logs: b.logs.clone() } }
     let told: Vec<Option<u32>> = []
     for line in b.stiff {
         if told.contains(line) { continue }
@@ -3146,7 +3189,7 @@ pub fn Book.close(mut b: Book) -> Report {
     }
     b.drop_unused()
     b.parents_first()
-    Report { document: .Some(b.doc.clone()), notes: b.notes.clone() }
+    Report { document: .Some(b.doc.clone()), notes: b.notes.clone(), logs: b.logs.clone() }
 }
 
 priv fn Book.part_names(b: Book) -> Vec<str> {
@@ -3437,6 +3480,24 @@ priv fn Book.parents_first(mut b: Book) {
     }
     b.doc.parts = done
 }
+
+/// Keep the first twenty lines of a recipe's diagnostic output. Count
+/// Unicode scalar values so a shortened line is always valid text.
+pub fn log(text: str) needs { Recipe } {
+    Recipe.open { (mut b: Book) -> () =>
+        if b.logs.len() < 20u64 {
+            let line = ""
+            let count = 0u64
+            for c in std.text.chars(text) {
+                if count >= 200u64 { break }
+                std.text.push_char(mut line, c)
+                count += 1u64
+            }
+            b.logs.push(move line)
+        }
+    }
+}
+
 "##
 
 const RECIPE_SETTINGS: str = r##"/// What holds for the whole model: its parameters, what it may cost and how it is finished.
@@ -4702,9 +4763,10 @@ pub fn rock(width: f64, height: f64, depth: f64, o: RockMore = RockMore {}, @cal
 "##
 
 /// Every text above with its file.
-pub const RECIPE_FILES: [(str, str); 13] = [
+pub const RECIPE_FILES: [(str, str); 14] = [
     ("book.blood", RECIPE_BOOK),
     ("document.blood", RECIPE_DOCUMENT),
+    ("library.blood", RECIPE_LIBRARY),
     ("material.blood", RECIPE_MATERIAL),
     ("number.blood", RECIPE_NUMBER),
     ("outline.blood", RECIPE_OUTLINE),

@@ -1496,7 +1496,7 @@ export class NetworkPeer{
     const initial=await peer.#exchange({op:'sync',handshake,...(wantBinary?{binaryDelta:true}:{})})
     const fetchAsset=async(name,text=false)=>{
       if(name==='world.json'&&options?.world!==undefined)return typeof options.world==='string'?options.world:JSON.stringify(options.world)
-      if(name==='orders.psbc'&&options?.code!==undefined)return options.code
+      if((name==='orders.venom'||name==='orders.psbc')&&options?.code!==undefined)return options.code
       if(options?.remoteAssets&&typeof link.asset==='function')return link.asset(name,text)
       try{return await load(name,text)}
       catch(e){
@@ -1504,7 +1504,11 @@ export class NetworkPeer{
         throw e
       }
     }
-    const [world,code]=await Promise.all([fetchAsset('world.json',true),fetchAsset('orders.psbc')])
+    const fetchCode=async()=>{
+      try{return await fetchAsset('orders.venom')}
+      catch{return await fetchAsset('orders.psbc')}
+    }
+    const [world,code]=await Promise.all([fetchAsset('world.json',true),fetchCode()])
     const scene=JSON.parse(world)
     // The finished path tiles of a streamed world. Without them it bakes its own, which only
     // takes longer, so a build that has none is as good.
@@ -1517,8 +1521,8 @@ export class NetworkPeer{
     // module, so graph sounds play in 3D as in single-player.
     if(!options?.player){
       playerModule??=await compilePlayer(options?.remoteAssets&&typeof link.asset==='function'?link:null)
-      if(typeof bindings.initSync==='function')bindings.initSync({module:playerModule})
-      else await init({module:playerModule})
+      if(typeof init==='function')await init({module:playerModule})
+      else if(typeof bindings.initSync==='function')bindings.initSync({module:playerModule})
       peer.module=playerModule
     }else if(typeof init==='function'){
       await init()

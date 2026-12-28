@@ -173,5 +173,422 @@ test "questions of a script are read with the names of main" {
     assert question_read("{\"type\":\"ray\",\"origin\":[0,1,0],\"direction\":[1,0,0]}") == "q.distance is missing"
     assert question_read("{\"type\":\"overlap\",\"shape\":{\"type\":\"sphere\",\"radius\":1},\"translation\":[0,1,0],\"filter\":{\"limit\":3,\"terrain\":false}}") == "ok"
     assert question_read("{\"type\":\"overlap\",\"shape\":{\"type\":\"sphere\",\"radius\":1},\"translation\":[0,1,0],\"distance\":3}") == "q.distance unknown field"
-    assert question_read("{\"type\":\"ray\",\"origin\":[0,1,0],\"direction\":[1,0,0],\"distance\":5,\"filter\":{\"hitRegions\":true}}") == "q.filter.hitRegions this version cannot read it yet"
+    assert question_read("{\"type\":\"ray\",\"origin\":[0,1,0],\"direction\":[1,0,0],\"distance\":5,\"filter\":{\"hitRegions\":true,\"subtick\":0.5}}") == "ok"
+}
+
+test "a diagonal ray skips misses within one leaf and keeps seam order" {
+    let vertices = Vec.new<[f32; 3]>()
+    vertices.push([-1.0f32, 0.0f32, -1.0f32])
+    vertices.push([-1.0f32, 0.0f32, 1.0f32])
+    vertices.push([1.0f32, 0.0f32, -1.0f32])
+    vertices.push([1.0f32, 0.0f32, 1.0f32])
+    let triangles = Vec.new<[u16; 3]>()
+    triangles.push([0u16, 1u16, 2u16])
+    triangles.push([2u16, 1u16, 3u16])
+    for i in 0u64..6u64 {
+        let x = i.to_f32() - 6.0f32
+        let n = vertices.len().to_u16()
+        vertices.push([x, 0.0f32, 4.0f32])
+        vertices.push([x, 0.0f32, 5.0f32])
+        vertices.push([x + 1.0f32, 0.0f32, 4.0f32])
+        triangles.push([n, n + 1u16, n + 2u16])
+    }
+    let tree = MeshTree.build(vertices.view_of(), triangles.view_of())
+    let point: Shape = .Sphere { radius: 0.0f32 }
+    let p = pe_math.DVec3.new(-8.0, 2.0, -8.0)
+    let q = pe_math.DQuat.identity()
+    let travel = pe_math.DVec3.new(16.0, -4.0, 16.0)
+    let mp = pe_math.DVec3.zero()
+    let mq = pe_math.DQuat.identity()
+    for first_i in 0u64..2u64 {
+        let first = first_i == 0u64
+        let skip = if first { 0xffffffffu32 } else { 0u32 }
+        let tested = 0u64
+        let seams_w = Seams.new(point)
+        let .Some(walk) = cast_onto_mesh_core(
+            point, .None, 0u64, p, q, travel, vertices.view_of(), triangles.view_of(), tree, mp, mq, .Any, false, mut seams_w, skip, mut tested,
+        ) else { assert false; return }
+        std.test.assert_eq("tested triangles", tested, 2u64)
+        let seams_f = Seams.new(point)
+        let .Some(full) = cast_onto_mesh_full_scan(
+            point, .None, 0u64, p, q, travel, vertices.view_of(), triangles.view_of(), mp, mq, .Any, mut seams_f, skip,
+        ) else { assert false; return }
+        assert walk == full
+        std.test.assert_eq("seam triangle", walk.feature.triangle, if first { 0u32 } else { 1u32 })
+    }
+}
+
+test "a thin triangle keeps its face tolerance outside its box" {
+    let vertices: [[f32; 3]; 6] = [
+        [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0e-6f32], [1.0f32, 0.0f32, 0.0f32],
+        [-1.0f32, 0.0f32, 1.0f32], [-1.0f32, 0.0f32, 2.0f32], [0.0f32, 0.0f32, 1.0f32],
+    ]
+    let triangles: [[u16; 3]; 2] = [[0u16, 1u16, 2u16], [3u16, 4u16, 5u16]]
+    let tree = MeshTree.build(vertices, triangles)
+    let point: Shape = .Sphere { radius: 0.0f32 }
+    // The projected endpoint misses the short edge by 5e-5, but its edge product is only -5e-11.
+    // The face test accepts this at fraction zero.
+    let p = pe_math.DVec3.new(-5.0e-5, 0.0, 0.0)
+    let q = pe_math.DQuat.identity()
+    let travel = pe_math.DVec3.new(1.0, 1.0, 0.0)
+    let mp = pe_math.DVec3.zero()
+    let mq = pe_math.DQuat.identity()
+    let seams_f = Seams.new(point)
+    let .Some(full) = cast_onto_mesh_full_scan(
+        point, .None, 0u64, p, q, travel, vertices, triangles, mp, mq, .Any, mut seams_f, 0xffffffffu32,
+    ) else { assert false; return }
+    let seams_w = Seams.new(point)
+    let tested = 0u64
+    let .Some(walk) = cast_onto_mesh_core(
+        point, .None, 0u64, p, q, travel, vertices, triangles, tree, mp, mq, .Any, false, mut seams_w, 0xffffffffu32, mut tested,
+    ) else { assert false; return }
+    assert full.fraction == 0.0
+    assert walk == full
+}
+
+test "a diagonal tests only the bodies on its way" {
+    let p = Physics.default()
+    for z in 0u64..24u64 {
+        for x in 0u64..24u64 {
+            let b = Body.default()
+            b.kind = if x % 3u64 == 0u64 { .Kinematic } else { .Static }
+            b.shape = .Box { half_extents: [0.5f32, 0.5f32, 0.5f32] }
+            assert p.insert("wall${x}r${z}", b, [x.to_f32() * 3.0f32, 0.0f32, z.to_f32() * 3.0f32], IDENTITY_QUAT) is .Ok(_)
+        }
+    }
+    let index = p.query_index()
+    let a = Asked.new(
+        .Sphere { radius: 0.0f32 }, .None,
+        pe_math.DVec3.new(-1.0, 0.0, -1.0), pe_math.DQuat.identity(), pe_math.DVec3.new(71.0, 0.0, 71.0),
+    )
+    let boxed = index.count_near_probe(p, QueryProbe.box_only(a.space))
+    let crossed = index.count_near_probe(p, a.probe(index.plane))
+    std.test.assert_eq("diagonal candidates", (boxed, crossed), (576u64, 24u64))
+
+    let terrain = Terrain.default()
+    terrain.form = .Void
+    let half_up = std.f32.from_bits(0.5f32.to_bits() + 1u32)
+    let tiny = std.f32.from_bits(1u32)
+    let rays: [([f32; 3], [f32; 3], f32); 9] = [
+        ([-50000.0f32, 35000.0f32, 40000.0f32], [50000.0f32, -35000.0f32, -40000.0f32], 75000.0f32),
+        ([-1.0f32, 0.0f32, -1.0f32], [1.0f32, 0.0f32, 1.0f32], 101.0f32),
+        ([70.0f32, 0.5f32, 70.0f32], [-1.0f32, 0.0f32, -1.0f32], 101.0f32),
+        ([-1.0f32, half_up, -1.0f32], [1.0f32, 0.0f32, 1.0f32], 101.0f32),
+        ([0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 1.0f32], 0.0f32),
+        ([0.0f32, 0.0f32, 0.0f32], [0.0f32, -1.0f32, 0.0f32], 1.0f32),
+        ([-1.0f32, 0.0f32, 0.5f32], [1.0f32, 0.0f32, 0.0f32], 0.5f32),
+        ([0.0f32, 0.0f32, -1.0f32], [tiny, 0.0f32, 1.0f32], 101.0f32),
+        ([0.0f32, 0.0f32, -1.0f32], [-1.0f32, 0.0f32, 1.0f32], 2.0f32),
+    ]
+    for ri in 0u64..rays.len() {
+        let (origin, direction, distance) = rays[ri]
+        let f = QueryFilter.default()
+        f.limit = 8u64
+        let q1: PhysicsQuery = .Ray { origin, direction, distance, filter: f.clone_filter() }
+        let q2: PhysicsQuery = .Ray { origin, direction, distance, filter: f }
+        let .Ok(hits) = p.query(terrain, q1) else { assert false; return }
+        let .Ok(idx_hits) = index.query(p, terrain, q2) else { assert false; return }
+        assert !hits.is_empty()
+        std.test.assert_eq("ray ${ri}", hits_json(idx_hits), hits_json(hits))
+    }
+}
+
+priv fn wall_id_3(k: u64) -> str {
+    if k < 10u64 { "w00${k}" } else if k < 100u64 { "w0${k}" } else { "w${k}" }
+}
+
+test "probe rays follow sparse changes to fixed bodies" {
+    let t = Terrain.default()
+    t.form = .Void
+    let p = Physics.default()
+    let wall = Body.default()
+    wall.kind = .Static
+    wall.shape = .Box { half_extents: [0.5f32, 0.5f32, 0.5f32] }
+    for k in 0u64..160u64 {
+        assert p.insert(wall_id_3(k), wall.clone_body(), [k.to_f32() * 2.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    }
+    // The renderer receives a clone while the tick worker already owns the next frame.
+    // Neither frame has needed a tree yet; warming on `earlier` can warm `p`, and a later
+    // mutation on `earlier` detaches only `earlier`'s tree (`99e355b26`).
+    let earlier = p.clone_physics()
+    let initial_gen = earlier.probe_index().probe_generation
+    assert initial_gen > 0u64
+    p.adopt_probe_fixed(earlier.probe_fixed)
+    assert p.query_index().probe_generation == initial_gen
+    assert earlier.remove("w000") is .Ok(_)
+    assert earlier.query_index().probe_generation != initial_gen
+
+    let original = p.clone_physics()
+    assert p.probe_index().changed is .None
+
+    assert p.remove("w000") is .Ok(_)
+    // No replacement bounds to add, but the old wall must be skipped.
+    let removed = p.probe_index()
+    let ray_f = QueryFilter.default()
+    let ray1: PhysicsQuery = .Ray {
+        origin: [-1.0f32, 0.0f32, 0.0f32]
+        direction: [1.0f32, 0.0f32, 0.0f32]
+        distance: 5.0f32
+        filter: ray_f.clone_filter()
+    }
+    let ray2: PhysicsQuery = .Ray {
+        origin: [-1.0f32, 0.0f32, 0.0f32]
+        direction: [1.0f32, 0.0f32, 0.0f32]
+        distance: 5.0f32
+        filter: ray_f
+    }
+    assert removed.probe_generation == initial_gen
+    assert removed.changed is .Some(rc) && rc.is_empty()
+    let .Ok(rem_idx_hits) = removed.query(p, t, ray1) else { assert false; return }
+    let .Ok(rem_raw_hits) = p.query(t, ray2) else { assert false; return }
+    std.test.assert_eq("removed w000 ray", hits_json(rem_idx_hits), hits_json(rem_raw_hits))
+
+    assert p.apply("w001", .Enabled { enabled: false }) is .Ok(_)
+    assert p.apply("w002", .Teleport { translation: [4.0f32, 0.0f32, 10.0f32], rotation: IDENTITY_QUAT }) is .Ok(_)
+    assert p.remove("w003") is .Ok(_)
+    let kin = wall.clone_body()
+    kin.kind = .Kinematic
+    assert p.insert("w003", kin, [6.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    assert p.remove("w004") is .Ok(_)
+    let big = wall.clone_body()
+    big.shape = .Box { half_extents: [1.0f32, 1.0f32, 3.0f32] }
+    assert p.insert("w004", big, [8.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    // An extra wall at the exact same distance as one in the old tree.
+    assert p.insert("new", wall.clone_body(), [10.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    assert p.remove("w159") is .Ok(_)
+
+    let index = p.probe_index()
+    assert index.probe_generation == initial_gen
+    let .Some(changed) = index.changed else { assert false; return }
+    std.test.assert_eq("changed count", changed.len(), 3u64)
+    std.test.assert_eq("changed[0]", changed[0u64], "new")
+    std.test.assert_eq("changed[1]", changed[1u64], "w002")
+    std.test.assert_eq("changed[2]", changed[2u64], "w004")
+
+    let dirs: [([f32; 3], [f32; 3]); 6] = [
+        ([-1.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32]),
+        ([9.25f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32]), // The equal-distance walls straddle a limit of one.
+        ([321.0f32, 0.0f32, 0.0f32], [-1.0f32, 0.0f32, 0.0f32]),
+        ([-1.0f32, 0.0f32, 10.0f32], [1.0f32, 0.0f32, 0.0f32]),
+        ([8.0f32, 0.0f32, -4.0f32], [0.0f32, 0.0f32, 1.0f32]),
+        ([-1.0f32, 0.0f32, 3.0f32], [1.0f32, 0.0f32, -0.2f32]),
+    ]
+    for di in 0u64..dirs.len() {
+        let (origin, direction) = dirs[di]
+        for limit in [1u64, 8u64, 200u64] {
+            let f1 = QueryFilter.default()
+            f1.limit = limit
+            let f2 = f1.clone_filter()
+            let q1: PhysicsQuery = .Ray { origin, direction, distance: 330.0f32, filter: f1 }
+            let q2: PhysicsQuery = .Ray { origin, direction, distance: 330.0f32, filter: f2 }
+            let .Ok(ih) = index.query(p, t, q1) else { assert false; return }
+            let .Ok(rh) = p.query(t, q2) else { assert false; return }
+            std.test.assert_eq("probe dir ${di} limit ${limit}", hits_json(ih), hits_json(rh))
+        }
+    }
+
+    for k in 10u64..30u64 {
+        assert p.apply(wall_id_3(k), .Enabled { enabled: false }) is .Ok(_)
+    }
+    let rebuilt = p.probe_index()
+    assert rebuilt.changed is .None
+    assert rebuilt.probe_generation != initial_gen
+    let orig_idx = original.probe_index()
+    assert orig_idx.changed is .None
+    assert orig_idx.probe_generation == initial_gen
+}
+
+test "nearby mesh columns match single lines including the order of hits" {
+    // Sloping floors, a wall, shared edges, and enough triangles to split across leaves.
+    // A breakable mesh has a tree of separate sections (`crates/world/src/physics/tests.rs`, `99e355b26`).
+    let vertices = Vec.new<[f32; 3]>()
+    let triangles = Vec.new<[u16; 3]>()
+    let sections = Vec.new<u16>()
+    for i in 0u16..7u16 {
+        let y = i.to_f32() * 0.25f32
+        let x = if i < 5u16 { 0.0f32 } else { 5.0f32 }
+        let k = vertices.len().to_u16()
+        if i == 6u16 {
+            vertices.push([x, 0.0f32, -2.0f32])
+            vertices.push([x, 2.0f32, -2.0f32])
+            vertices.push([x, 2.0f32, 2.0f32])
+            vertices.push([x, 0.0f32, 2.0f32])
+        } else {
+            vertices.push([x - 2.0f32, y, -2.0f32])
+            vertices.push([x + 2.0f32, y, -2.0f32])
+            vertices.push([x + 2.0f32, y + 0.5f32, 2.0f32])
+            vertices.push([x - 2.0f32, y, 2.0f32])
+        }
+        triangles.push([k, k + 1u16, k + 2u16])
+        triangles.push([k + 2u16, k + 3u16, k])
+        sections.push(i)
+        sections.push(i)
+    }
+    let floor = Body.default()
+    floor.kind = .Static
+    floor.shape = .Mesh { vertices: move vertices, triangles: move triangles }
+    floor.triangle_sections = move sections
+    let (sy, cy) = std.f64.sin_cos(0.37 * 0.5)
+    let (sx, cx) = std.f64.sin_cos(-0.34 * 0.5)
+    let qy = pe_math.DQuat.from_xyzw(0.0, sy, 0.0, cy)
+    let qx = pe_math.DQuat.from_xyzw(sx, 0.0, 0.0, cx)
+    let qt = qy.mul_quat(qx)
+    let tilt: [f32; 4] = [qt.x.to_f32(), qt.y.to_f32(), qt.z.to_f32(), qt.w.to_f32()]
+
+    let points = Vec.new<[f32; 2]>()
+    points.push([1.0f32, -1.0f32])
+    points.push([-1.0f32, -3.0f32])
+    points.push([3.0f32, 1.0f32])
+    points.push([300.0f32, 500.0f32])
+    for i in 0u64..(24u64 * 24u64) {
+        points.push([(i % 24u64).to_f32() * 0.25f32 - 2.0f32, (i / 24u64).to_f32() * 0.25f32 - 4.0f32])
+    }
+    // Repeated and disjoint samples like the new edge of a moving patch.
+    for i in 0u64..39u64 {
+        points.push([if i % 2u64 == 0u64 { 1.0f32 } else { 6.0f32 }, -1.0f32])
+    }
+    // More than a packet of hits on the shared diagonal forces the scalar path for deep columns.
+    for _ in 0u64..65u64 { points.push([1.0f32, -1.0f32]) }
+
+    for split in [false, true] {
+        floor.separate_sections = split
+        for rot in [IDENTITY_QUAT, tilt] {
+            let w = Physics.default()
+            assert w.insert("floor", floor.clone_body(), [1.0f32, 0.5f32, -1.0f32], rot) is .Ok(_)
+            let near = w.nearby()
+            let singles = Vec.new<(u64, [u32; 3], [u32; 3])>()
+            for k in 0u64..points.len() {
+                let one: [[f32; 2]; 1] = [points[k]]
+                near.faces_below(w, "floor", one, |_j: u64, pt: [f32; 3], nrm: [f32; 3]| {
+                    singles.push((k, [pt[0u64].to_bits(), pt[1u64].to_bits(), pt[2u64].to_bits()], [nrm[0u64].to_bits(), nrm[1u64].to_bits(), nrm[2u64].to_bits()]))
+                })
+            }
+            assert singles.len() > 100u64
+            let batch = Vec.new<(u64, [u32; 3], [u32; 3])>()
+            near.faces_below(w, "floor", points.view_of(), |k: u64, pt: [f32; 3], nrm: [f32; 3]| {
+                batch.push((k, [pt[0u64].to_bits(), pt[1u64].to_bits(), pt[2u64].to_bits()], [nrm[0u64].to_bits(), nrm[1u64].to_bits(), nrm[2u64].to_bits()]))
+            })
+            std.test.assert_eq("batch hit count split=${split}", batch.len(), singles.len())
+            for hi in 0u64..singles.len() {
+                std.test.assert_eq("batch hit ${hi} split=${split}", batch[hi], singles[hi])
+            }
+        }
+    }
+}
+
+priv fn snap_body_key(k: u64) -> str {
+    if k < 10u64 { "b000${k}" } else if k < 100u64 { "b00${k}" } else if k < 1000u64 { "b0${k}" } else { "b${k}" }
+}
+
+test "indexed body lookups follow the keys of each snapshot" {
+    // 1:1 port of `crates/world/src/shared/blocks.rs::indexed_reads_follow_the_keys_of_each_snapshot` (`e4131bbf3`).
+    let base = Physics.default()
+    let wall = Body.default()
+    wall.kind = .Static
+    wall.shape = .Box { half_extents: [0.5f32, 0.5f32, 0.5f32] }
+    for k in 0u64..500u64 {
+        assert base.insert(snap_body_key(2u64 * k), wall.clone_body(), [k.to_f32(), 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    }
+    // Never indexes mid-batch; indexing starts on the next snapshot clone.
+    assert base.body_slots.is_empty()
+    let first = base.clone_physics()
+    assert !first.body_slots.is_empty()
+    for k in 0u64..1000u64 {
+        let key = snap_body_key(k)
+        let got = first.pose(key)
+        let expect_some = k % 2u64 == 0u64
+        std.test.assert_eq("first present ${k}", !(got is .None), expect_some)
+        if got is .Some(gp) {
+            std.test.assert_eq("first x ${k}", gp.translation[0u64], (k / 2u64).to_f32())
+        }
+    }
+    // Mutating an existing body preserves `body_slots` on `next` without disturbing `first`.
+    let next = first.clone_physics()
+    assert !next.body_slots.is_empty()
+    assert next.apply(snap_body_key(40u64), .Teleport { translation: [999.0f32, 0.0f32, 0.0f32], rotation: IDENTITY_QUAT }) is .Ok(_)
+    assert !next.body_slots.is_empty()
+    let .Some(np) = next.pose(snap_body_key(40u64)) else { assert false; return }
+    let .Some(fp) = first.pose(snap_body_key(40u64)) else { assert false; return }
+    assert np.translation[0u64] == 999.0f32 && fp.translation[0u64] == 20.0f32
+
+    // Structural edits clear `body_slots` on `next`; cloning into `after` builds a fresh index.
+    for k in 0u64..200u64 {
+        assert next.remove(snap_body_key(2u64 * k)) is .Ok(_)
+        assert next.insert(snap_body_key(2u64 * k + 1u64), wall.clone_body(), [k.to_f32() + 1000.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    }
+    assert next.body_slots.is_empty()
+    let after = next.clone_physics()
+    assert !after.body_slots.is_empty()
+    for k in 0u64..1000u64 {
+        let key = snap_body_key(k)
+        let f_got = first.pose(key)
+        std.test.assert_eq("first isolated ${k}", !(f_got is .None), k % 2u64 == 0u64)
+        let a_got = after.pose(key)
+        let n_got = next.pose(key)
+        std.test.assert_eq("after matches next presence ${k}", !(a_got is .None), !(n_got is .None))
+        if a_got is .Some(ap) && n_got is .Some(np2) {
+            std.test.assert_eq("after matches next x ${k}", ap.translation[0u64], np2.translation[0u64])
+        }
+    }
+}
+
+test "clustered hints wrap then use the ordered keys" {
+    // 1:1 port of `crates/world/src/shared/blocks.rs::clustered_hints_wrap_then_use_the_ordered_keys` (`4afe466c7`).
+    let count = BODY_SLOT_THRESHOLD
+    let buckets = count * 2u64
+    let mask = buckets - 1u64
+    let target_bucket = buckets - 1u64
+    let keys = Vec.new<str>()
+    let cand = 0u64
+    while keys.len() < BODY_SLOT_PROBES + 3u64 {
+        let k = snap_body_key(cand)
+        if body_slot_bucket(k, mask) == target_bucket {
+            keys.push(move k)
+        }
+        cand += 1u64
+    }
+    let w = Physics.default()
+    let wall = Body.default()
+    wall.kind = .Static
+    wall.shape = .Box { half_extents: [0.5f32, 0.5f32, 0.5f32] }
+    let fillers = count - BODY_SLOT_PROBES - 2u64
+    for i in 0u64..fillers {
+        assert w.insert("x${i}", wall.clone_body(), [i.to_f32(), 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    }
+    for i in 0u64..(BODY_SLOT_PROBES + 2u64) {
+        assert w.insert(keys[i], wall.clone_body(), [1000.0f32 + i.to_f32(), 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    }
+    assert w.entries.len() == count
+    assert w.body_slots.is_empty()
+    w.prepare_reads()
+    assert !w.body_slots.is_empty()
+    let before = w.clone_physics()
+    for i in 0u64..keys.len() {
+        let got = w.pose(keys[i])
+        let expect_some = i < BODY_SLOT_PROBES + 2u64
+        std.test.assert_eq("clustered key ${i} present", !(got is .None), expect_some)
+        if got is .Some(gp) {
+            std.test.assert_eq("clustered key ${i} x", gp.translation[0u64], 1000.0f32 + i.to_f32())
+        }
+    }
+    for i in 0u64..(BODY_SLOT_PROBES + 2u64) {
+        assert w.remove(keys[i]) is .Ok(_)
+    }
+    w.prepare_reads()
+    for i in 0u64..keys.len() {
+        assert w.find_body_present(keys[i]) is .None
+    }
+    assert before.entries.len() == count
+    let .Some(overflow_pose) = before.pose(keys[BODY_SLOT_PROBES + 1u64]) else { assert false; return }
+    std.test.assert_eq("before overflow key", overflow_pose.translation[0u64], 1000.0f32 + (BODY_SLOT_PROBES + 1u64).to_f32())
+
+    // `replace_own_solids` re-enables read hints after invalidating them (`physics/pieces.rs`, `4afe466c7`).
+    let wreck = before.clone_physics()
+    let rem = Remains { entity: "x0", body: .Some(wall.clone_body()), translation: [5.0f32, 0.0f32, 0.0f32], rotation: IDENTITY_QUAT }
+    let batch = Vec.with_capacity<Remains>(1u64)
+    batch.push(move rem)
+    assert wreck.replace_own_solids(move batch) is .Ok(_)
+    assert !wreck.body_slots.is_empty()
+    let .Some(rp) = wreck.pose("x0") else { assert false; return }
+    std.test.assert_eq("replaced x0", rp.translation[0u64], 5.0f32)
 }

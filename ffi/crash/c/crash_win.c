@@ -1141,8 +1141,8 @@ void pe_crash_trigger_trial(uint32_t kind) {
             HeapLock(GetProcessHeap());
             [[fallthrough]];
         case PE_CRASH_TRIAL_FAULT: {
-            volatile int *p = NULL;
-            g_stack_sink = (uint64_t)(*p);
+            volatile uint64_t *p = (volatile uint64_t *)(uintptr_t)8;
+            *p = 1;
             break;
         }
         case PE_CRASH_TRIAL_STACK:
@@ -1160,6 +1160,58 @@ void pe_crash_trigger_trial(uint32_t kind) {
         default:
             break;
     }
+}
+
+int32_t pe_crash_install_desktop(
+    const uint8_t *dir_ptr,     uint64_t dir_len,
+    const uint8_t *name_ptr,    uint64_t name_len,
+    const uint8_t *engine_ptr,  uint64_t engine_len,
+    const uint8_t *game_ptr,    uint64_t game_len,
+    const uint8_t *version_ptr, uint64_t version_len,
+    const uint8_t *card_ptr,    uint64_t card_len,
+    const uint8_t *data_ptr,    uint64_t data_len,
+    const uint8_t *content_ptr, uint64_t content_len,
+    const uint8_t *exe_ptr,     uint64_t exe_len
+) {
+    (void)data_ptr; (void)data_len;
+    (void)content_ptr; (void)content_len;
+    (void)exe_ptr; (void)exe_len;
+    return pe_crash_install(
+        dir_ptr, dir_len, name_ptr, name_len, engine_ptr, engine_len,
+        game_ptr, game_len, version_ptr, version_len, card_ptr, card_len
+    );
+}
+
+int32_t pe_crash_set_desktop_facts(
+    const uint8_t *name_ptr,    uint64_t name_len,
+    const uint8_t *game_ptr,    uint64_t game_len,
+    const uint8_t *version_ptr, uint64_t version_len,
+    const uint8_t *card_ptr,    uint64_t card_len
+) {
+    (void)name_ptr; (void)name_len;
+    return pe_crash_set_facts(game_ptr, game_len, version_ptr, version_len, card_ptr, card_len);
+}
+
+uint64_t pe_crash_desktop_preview(
+    const uint8_t *cause_ptr, uint64_t cause_len,
+    uint8_t *out_ptr,         uint64_t out_len
+) {
+    return pe_crash_format_report_preview(cause_ptr, cause_len, out_ptr, out_len);
+}
+
+void pe_crash_run_trial(uint32_t kind) {
+    if (kind == PE_CRASH_TRIAL_PANIC) {
+        const char *msg = "--crash-test asked for this panic";
+        uint8_t pbuf[512];
+        uint64_t pwritten = 0;
+        (void)pe_crash_write_report_now((const uint8_t *)msg, (uint64_t)strlen(msg), pbuf, sizeof(pbuf), &pwritten);
+        TerminateProcess(GetCurrentProcess(), 101u);
+    }
+    pe_crash_trigger_trial(kind);
+}
+
+void pe_crash_exit_now(int32_t code) {
+    TerminateProcess(GetCurrentProcess(), (UINT)code);
 }
 
 #endif /* _WIN32 */

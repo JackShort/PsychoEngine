@@ -72,7 +72,7 @@ class NativePlayer(unittest.TestCase):
             changes.get("during", lambda: None)()
             binary.write_bytes(b"player for " + name.encode())
 
-        def native_fn(binary, jobs):
+        def native_fn(binary, jobs, entry=None):
             changes.get("during", lambda: None)()
             binary.write_bytes(changes.get("payload", b"venom-native-player"))
 

@@ -204,35 +204,64 @@ fn Conductor.forget_silent(mut c: Conductor) {
 }
 
 /// Lets a named sound be heard from where the game has it now.
+/// Supports both external recordings (`cues.<k>.file`) and compiled finite sound graphs.
 priv fn Conductor.start_named(mut c: Conductor, row: NamedSound, t: f64) -> bool {
-    if !c.usable() || c.plan.is_graph(row.cue) { return false }
-    let .Some(i) = c.plan.find(row.cue) else { return false }
-    let own = c.plan.cues[i].shape
-    let .Some(r) = c.recording(own.file) else { return false }
+    if !c.usable() { return false }
+    let rec: Option<Recording> = .None
+    let own_gain = 1.0f64
+    let own_range = 20.0f64
+    let own_ducks = false
+    let is_recorded = true
+
+    if c.plan.find(row.cue) is .Some(i) {
+        let own = c.plan.cues[i].shape
+        own_gain = own.gain
+        own_range = own.range
+        own_ducks = own.ducks
+        rec = c.recording(own.file)
+    }
+    if rec is .None {
+        if c.baked_for_cue(row.cue) is .Some(baked_rec) {
+            rec = .Some(baked_rec)
+            is_recorded = false
+            if c.plan.find_graph_binding(row.cue) is .Some(bi) {
+                let bind = c.plan.graph_bindings[bi]
+                own_gain = bind.gain.to_f64()
+                own_range = bind.range.to_f64()
+                own_ducks = bind.duck
+            }
+        }
+    }
+    let .Some(r) = rec else { return false }
     let s = row.state
     let offset = s.seconds()
     if !(offset >= 0.0f64 && offset < r.seconds() && s.speed > 0.0f64) { return false }
     let bus = c.named_bus(row)
-    let gain = within(s.gain * own.gain, 0.0f64, 3.0f64)
+    let gain = within(s.gain * own_gain, 0.0f64, 3.0f64)
     let wanted = Playing.new(bus, gain)
     wanted.at = s.at
-    wanted.range = within(own.range, 0.1f64, 1000000.0f64)
+    wanted.range = within(own_range, 0.1f64, 1000000.0f64)
     wanted.priority = c.named_priority(row)
     if !c.open(wanted) { return false }
     let voice = c.next_id - 1u64
     let at = frame_at(t, c.rate)
     // It goes on in the middle, so it does not swell first.
     if s.at is .None { c.orders.set_gain(voice, gain, at) }
-    let source = Source.new(Origin.Recorded { clip: r.clip }, at)
+    c.set_voice_name(voice, row.cue.clone())
+    let source = if r.is_stream && r.clip < c.stream_infos.len() {
+        Source.of_stream(r.clip, c.stream_infos[r.clip], at)
+    } else {
+        Source.new(Origin.Recorded { clip: r.clip }, at)
+    }
     source.position = offset * r.rate
     source.pitch = s.speed
     source.looping = s.looping
     source.follows = true
     c.orders.add(move source)
-    let ducks = bus == .Dialogue || own.ducks
+    let ducks = bus == .Dialogue || own_ducks
     if ducks { c.duck(t, if s.looping { .None } else { .Some(t + (r.seconds() - offset) / s.speed) }) }
     c.counts.scheduled += 1u64
-    c.note(Played { cue: row.cue.clone(), bus, time: t, tick: s.tick.to_i64(), gain, pitch: s.speed, priority: wanted.priority, recorded: true })
+    c.note(Played { cue: row.cue.clone(), bus, time: t, tick: s.tick.to_i64(), gain, pitch: s.speed, priority: wanted.priority, recorded: is_recorded })
     c.followers.push(Follower { name: row.name.clone(), cue: row.cue.clone(), voice, began: s, start: t, offset, ducks })
     true
 }

@@ -51,6 +51,7 @@ pub struct SceneMaterials {
 
 /// What the programs of materials bind besides their own.
 struct MaterialSurroundings {
+    ids: bool = false
     signals: Signals
     module: pe_gpu_abi.ShaderModule
     /// Which kinds of light the scene lacks
@@ -82,7 +83,7 @@ pub fn Painter.wear_materials(mut t: Painter, mut k: Keeper, move table: GameMat
         k.release_buffer(.Rest, table.buffer)
         return
     }
-    let env = MaterialEnv { signals: t.signals, features: ForwardFeatures { absent: t.surfaces.absent } }.with_notes(setup.notes)
+    let env = MaterialEnv { signals: t.signals, detail: t.wear.has_finer(), pictures: !(t.atlas is .None), features: ForwardFeatures { absent: t.surfaces.absent } }.with_notes(setup.notes)
     let programs = MaterialPrograms.new(mut k, env, plan_materials(l, ground, [], [])?)?
     let starts = k.buffer(.Geometry, "where the triangles of objects start", 4096u64, gpu.BUF_STORAGE)?
     t.scene[0u64].wear.push(SceneMaterials {
@@ -109,11 +110,76 @@ pub fn SceneMaterials.look_through(mut w: SceneMaterials, picture: pe_gpu_abi.Im
     w.bound = false
 }
 
+/// Report the programs actually bound to the scene, including extra passes compiled
+/// after its first frame. The host that executes the GPU stream supplies wall times.
+pub fn Painter.write_custom_materials(t: Painter, mut out: std.json.Writer) {
+    let total = 0u64
+    let active = 0u64
+    let deferred = 0u64
+    let ready = false
+    let hit = 0u64
+    let miss = 0u64
+    let cached = 0u64
+    out.begin_object()
+    out.key("masters")
+    out.begin_array()
+    if !t.scene.is_empty() && !t.scene[0u64].wear.is_empty() {
+        let w: view SceneMaterials = t.scene[0u64].wear[0u64]
+        let programs: view MaterialPrograms = w.programs
+        active = programs.active.len()
+        deferred = programs.thin_masters().to_u64()
+        ready = !w.thin.is_empty()
+        hit = programs.hits
+        miss = programs.misses
+        cached = programs.kept()
+        for m in programs.report() {
+            let plan: view MaterialPlan = programs.active[m.number.to_u64() - 1u64].plan
+            let path = match (m.thin > 0u32, m.lit > 0u32) {
+                (true, false) => "deferred"
+                (false, true) => "forward"
+                (true, true) => "hybrid"
+                (false, false) => "none"
+            }
+            let blend = match plan.blend {
+                .Opaque => "opaque"
+                .Masked => "masked"
+                .Translucent => "translucent"
+            }
+            let count = m.lit.to_u64() + m.thin.to_u64()
+            total += count
+            out.begin_object()
+            out.field_str("id", m.id)
+            out.field_u64("masterId", m.number.to_u64())
+            out.field_str("digest", std.enc.hex_32(m.digest))
+            out.field_str("blend", blend)
+            out.field_str("path", path)
+            out.field_u64("gbufPipelines", m.thin.to_u64())
+            out.field_u64("forwardPipelines", m.lit.to_u64())
+            out.field_bool("hasSurface", plan.shader.has_surface)
+            out.field_bool("hasMask", plan.shader.has_mask)
+            out.field_bool("hasVertex", plan.shader.has_vertex)
+            out.field_f64("maxDisplacementMeters", plan.displacement.to_f64())
+            out.field_u64("pipelineCount", count)
+            out.field_bool("cacheHit", m.cached)
+            out.end_object()
+        }
+    }
+    out.end_array()
+    out.field_u64("activeMasters", active)
+    out.field_u64("deferredOpaqueMasters", deferred)
+    out.field_bool("deferredResolveReady", ready)
+    out.field_u64("cachedEntries", cached)
+    out.field_u64("totalPipelines", total)
+    out.field_u64("cacheHits", hit)
+    out.field_u64("cacheMisses", miss)
+    out.end_object()
+}
+
 /// Of the lists, what each master draws in this picture and in its shadow maps.
-priv fn SceneMaterials.wants(w: SceneMaterials, lists: InstanceLists) -> Vec<u32> {
+priv fn SceneMaterials.wants(w: SceneMaterials, lists: InstanceLists, ids: bool) -> Vec<u32> {
     let needs = Vec.filled<u32>(w.programs.active.len(), 0u32)
-    for r in w.ranges { w.programs.want_range(mut needs, r, MaterialWish { noting: w.noting }) }
-    for d in lists.clear_ones.draws { if d.master != 0u32 { w.programs.want_blend(mut needs, d.master, d.unlit, MaterialWish {}) } }
+    for r in w.ranges { w.programs.want_range(mut needs, r, MaterialWish { noting: w.noting, ids }) }
+    for d in lists.clear_ones.draws { if d.master != 0u32 { w.programs.want_blend(mut needs, d.master, d.unlit, MaterialWish { ids }) } }
     for d in lists.surface_layers.draws { w.programs.want(mut needs, d.master, NEED_LAYER) }
     let shadow = |masked: bool| -> u32 { if masked { NEED_SHADOW_HOLES } else { NEED_SHADOW } }
     for r in lists.shadow.ranges { w.programs.want(mut needs, r.master, shadow(r.masked)) }
@@ -148,9 +214,9 @@ fn SceneMaterials.prepare(mut w: SceneMaterials, mut k: Keeper, lists: InstanceL
     env.signals = s.signals
     env.features = ForwardFeatures { absent: s.absent }
     let _ = w.programs.change(mut k, env)?
-    w.noting = env.notes && once && notes_fit(lists.instances.len(), highest)
+    w.noting = !s.ids && env.notes && once && notes_fit(lists.instances.len(), highest)
     if !cuts.is_empty() { cuts[0u64].cut.keep_first(mut k, w.noting)? }
-    let _ = w.programs.ensure(mut k, w.wants(lists).view_of())?
+    let _ = w.programs.ensure(mut k, w.wants(lists, s.ids).view_of())?
     if w.table.upload(mut k)? { w.bound = false }
 
     let reads = [s.reads[i] for i in 0u64..s.reads.len()]
@@ -220,6 +286,10 @@ priv fn SceneMaterials.take_notes(mut w: SceneMaterials, mut k: Keeper, lists: I
         w.starts = k.buffer(.Geometry, "where the triangles of objects start", rows * 4u64, gpu.BUF_STORAGE)?
     }
     if !w.places.is_empty() { k.dev.queue_write_buffer(w.starts, 0u32, std.pod.vec_as_bytes<FirstCorner>(w.places))? }
+    if !w.notes.is_empty() && !w.notes[0u64].matches(s.size, s.depth) {
+        w.notes[0u64].give_back(mut k)
+        w.notes.clear()
+    }
     if w.notes.is_empty() {
         w.notes.push(SurfaceNotes.new(mut k, s.size, s.depth, w.starts, from.indices, cut)?)
     } else {
@@ -242,6 +312,14 @@ fn SceneMaterials.unbind(mut w: SceneMaterials) { w.bound = false }
 /// Whether a range draws its geometry once, with notes, in this picture.
 @inline
 fn SceneMaterials.notes_range(w: SceneMaterials, i: u64) -> bool { w.noting && w.shown.notes(w.programs, w.ranges[i]) }
+
+/// Releases screen-sized thin G-buffer and visibility note targets when the viewport resizes.
+fn SceneMaterials.release_screen_targets(mut w: SceneMaterials, mut k: Keeper) {
+    for i in 0u64..w.thin.len() { w.thin[i].give_back(mut k) }
+    w.thin.clear()
+    for i in 0u64..w.notes.len() { w.notes[i].give_back(mut k) }
+    w.notes.clear()
+}
 
 /// Gives back the images and buffers. The programs stay on the card until it is closed, as all others.
 fn SceneMaterials.give_back(mut w: SceneMaterials, mut k: Keeper) {

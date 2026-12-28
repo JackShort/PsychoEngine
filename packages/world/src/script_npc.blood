@@ -1,0 +1,89 @@
+/// Keep the read-only observation separate from script effects. Observation
+/// is derived from the current tick and never enters a saved game.
+namespace world
+
+pub fn Arcade.sense_people<P: PluginSet>(
+    mut a: Arcade, mut plugins: P, tick: u32, seed: u32,
+) -> Result<(), str> {
+    if !a.runtime.npc_frame_json.is_empty() { return .Ok(()) }
+    let at = PluginTick.at(tick, seed, a.water_y)
+    at.weather = a.weather
+    let frame = PluginSet.sense_npc(mut plugins, at, a)?
+    if !frame.is_empty() {
+        a.runtime.npc_frame_json = move frame
+        a.runtime.npc_world_json = ""
+        a.runtime.npc_actor_orders.clear()
+    }
+    .Ok(())
+}
+
+fn Arcade.commit_people<P: PluginSet>(
+    mut a: Arcade, mut plugins: P, at: PluginTick,
+) -> Result<(), str> {
+    if a.runtime.npc_frame_json.is_empty() {
+        if PluginSet.require_npc_plan(plugins) && !a.runtime.npc_world_json.is_empty() {
+            return .Err("NPC intents require game.play.npc or entity Policy/Spot components")
+        }
+        return .Ok(())
+    }
+    let input = std.mem.replace(mut a.runtime.npc_world_json, "")
+    let batch = if input.is_empty() || input == "null" { "{}" } else { input.clone() }
+    let _ = PluginSet.command(mut plugins, "npc", "commit", batch, at, a.terrain, mut a.physics, mut a.poses)?
+    a.runtime.npc_frame_json = ""
+    a.runtime.npc_actor_orders.clear()
+    .Ok(())
+}
+
+/// ScriptCommit.person has already validated ownership and attached
+/// the immutable agent/source. Append all the effects in call order to
+/// their world arrays, including repeated writes from the same owner.
+fn ArcadeRuntime.append_npc_effects(mut rt: ArcadeRuntime, effects: [(str, str)]) -> Result<(), str> {
+    if effects.is_empty() { return .Ok(()) }
+    let groups = pe_codec.SortedMap.new<std.json.Value>()
+    if !rt.npc_world_json.is_empty() && rt.npc_world_json != "null" {
+        let root = json_parse(rt.npc_world_json)?
+        let .Some(fields) = json_entries(move root) else { return .Err("Expected npc changes") }
+        for i in 0u64..fields.len() {
+            let .List { items } = std.mem.replace(mut fields[i].1, std.json.Value.Null) else { return .Err("Expected an NPC effect list") }
+            let _ = groups.insert(fields[i].0.clone(), std.json.Value.List { items: move items })
+        }
+    }
+    for i in 0u64..effects.len() {
+        let key = effects[i].0
+        let value = json_parse(effects[i].1)?
+        let list = match groups.remove(key) { .Some(v) => move v, .None => json_parse("[]")? }
+        let .List { items: entries } = move list else { return .Err("Expected an NPC effect list") }
+        entries.push(move value)
+        let _ = groups.insert(key.clone(), std.json.Value.List { items: move entries })
+    }
+    let out = std.json.object()
+    for i in 0u64..groups.len() {
+        if groups.key_at(i) is .Some(k) && groups.val_at_view(i) is .Some(entries) {
+            out.push(k.to_owned(), entries.to_owned())
+        }
+    }
+    rt.npc_world_json = out.finish().encode()
+    .Ok(())
+}
+
+
+test "NPC effects keep repeated owner writes and retain world sound changes" {
+    let a = Arcade.bare(Physics.default(), Terrain.default(), -1000.0f32, SdkStore.new("main"))
+    a.runtime.npc_world_json = r#"{"sounds":[{"source":"guard"}],"write":[{"agent":"player","key":"x"}]}"#
+    let effects = [
+        ("write", r#"{"agent":"watcher","key":"alpha"}"#),
+        ("claims", r#"{"agent":"watcher","spot":"left"}"#),
+        ("write", r#"{"agent":"watcher","key":"beta"}"#),
+    ]
+    assert a.runtime.append_npc_effects(effects) is .Ok(_)
+    let .Ok(v) = json_parse(a.runtime.npc_world_json) else { assert false; return }
+    assert v.get_view("sounds") is .Some(sound) && sound.len() == 1u64
+    assert v.get_view("claims") is .Some(claims) && claims.len() == 1u64
+    let .Some(.List { items }) = v.get_view("write") else { assert false; return }
+    assert items.len() == 3u64
+    assert items[0u64].get_view("key") is .Some(k) && k.as_str() == .Some("x")
+    assert items[1u64].get_view("key") is .Some(k) && k.as_str() == .Some("alpha")
+    assert items[2u64].get_view("key") is .Some(k) && k.as_str() == .Some("beta")
+    a.runtime.npc_world_json = r#"{"write":{}}"#
+    assert a.runtime.append_npc_effects(effects) is .Err(_)
+}

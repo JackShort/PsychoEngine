@@ -1,0 +1,355 @@
+/// Multiple cameras share scene geometry, streamed textures, shadows, and
+/// diffuse lighting. The current image, reconstruction history, exposure and
+/// previous frame belong to each eye. The drawing targets are scratch space
+/// reused in submission order. An eye can never read another eye's history.
+namespace pe_render
+
+@derive(Copy)
+pub struct SeatLens {
+    pub lens: Lens
+    pub rect: [f32; 4]
+    pub cut: bool = false
+}
+
+pub fn SeatLens.of(base: Lens, v: world.SeatView) -> SeatLens {
+    let l = base
+    l.eye = pe_math.Vec3.from_array(v.lens.eye)
+    l.target = pe_math.Vec3.from_array(v.lens.target)
+    l.fov = v.lens.fov
+    l.roll = v.lens.roll
+    l.focus = v.lens.focus
+    l.directed_clip = v.near is .Some(_) || v.far is .Some(_)
+    l.near = v.near ?? 0.07f32
+    l.far = v.far ?? 490.0f32
+    l.viewmodel_fov = v.viewmodel_fov
+    l.viewmodel_near = v.viewmodel_near
+    l.viewmodel = v.viewmodel
+    SeatLens { lens: l, rect: v.rect, cut: v.lens.cut }
+}
+
+pub fn SeatLens.tracked(base: Lens, eye: ViewLens) -> SeatLens {
+    let l = base
+    l.eye = eye.eye
+    l.target = eye.target
+    l.roll = 0.0f32
+    l.orientation = .Some(eye.orientation)
+    l.tangents = .Some(eye.tangents)
+    l.fov = (std.f32.atan(eye.tangents[3u64]) - std.f32.atan(eye.tangents[2u64])) * (180.0f32 / std.f32.PI)
+    SeatLens { lens: l, rect: eye.rect }
+}
+
+@derive(Copy)
+struct SeatSize {
+    port: [u32; 4]
+    drawn: [u32; 2]
+    shown: [u32; 2]
+}
+
+struct SeatScreen {
+    size: SeatSize
+    color: (pe_gpu_abi.Image, pe_gpu_abi.ImageView)
+    history: (pe_gpu_abi.Image, pe_gpu_abi.ImageView)
+    exposure: pe_gpu_abi.Buffer
+    previous: FrameBlock
+    fog: Option<pe_gpu_abi.Image> = .None
+    generation: u32 = 0u32
+}
+
+struct SeatSurfaces {
+    screens: Vec<SeatScreen> = []
+    output: Option<(pe_gpu_abi.Image, pe_gpu_abi.ImageView)> = .None
+    display: [u32; 2] = [0u32; 2]
+    drawn: [u32; 2] = [0u32; 2]
+    shown: [u32; 2] = [0u32; 2]
+    active: Option<u64> = .None
+}
+
+priv fn port_edge(value: f32, length: u32) -> u32 {
+    std.num.min(std.f32.round(value * length.to_f32()).to_u32(), length)
+}
+
+priv fn place_port(rect: [f32; 4], size: [u32; 2]) -> [u32; 4] {
+    let x = port_edge(rect[0u64], size[0u64])
+    let y = port_edge(rect[1u64], size[1u64])
+    let r = port_edge(rect[0u64] + rect[2u64], size[0u64])
+    let b = port_edge(rect[1u64] + rect[3u64], size[1u64])
+    [x, y, r.saturating_sub(x), b.saturating_sub(y)]
+}
+
+priv fn scaled_side(side: u32, drawn: u32, shown: u32) -> u32 {
+    let n = (side.to_f32() * (drawn.to_f32() / shown.to_f32())).to_u32()
+    std.num.max(8u32, (n + 1u32) & ~1u32)
+}
+
+priv fn SeatLens.size(c: SeatLens, display: [u32; 2], drawn: [u32; 2], shown: [u32; 2]) -> Result<SeatSize, str> {
+    let r = c.rect
+    if !(r[0u64] >= 0.0f32 && r[1u64] >= 0.0f32 && r[2u64] > 0.0f32 && r[3u64] > 0.0f32
+        && r[0u64] + r[2u64] <= 1.0001f32 && r[1u64] + r[3u64] <= 1.0001f32) {
+        return .Err("a view rect is left, top, width and height within 0..1")
+    }
+    let port = place_port(r, display)
+    if port[2u64] < 8u32 || port[3u64] < 8u32 { return .Err("a view covers at least 8 by 8 display pixels") }
+    let pixels = place_port(r, shown)
+    let size = [std.num.max(8u32, pixels[2u64]), std.num.max(8u32, pixels[3u64])]
+    let inner = [scaled_side(size[0u64], drawn[0u64], shown[0u64]), scaled_side(size[1u64], drawn[1u64], shown[1u64])]
+    .Ok(SeatSize { port, drawn: inner, shown: size })
+}
+
+priv fn SeatScreen.new(mut k: Keeper, size: SeatSize) -> SeatScreen fails { KeepError, pe_gpu_abi.AbiError } {
+    let usage = DRAWN | gpu.TEX_COPY_DST | gpu.TEX_COPY_SRC
+    let color = k.seen(.Rest, "view color", pe_gpu_abi.ImageDesc {
+        width: size.drawn[0u64], height: size.drawn[1u64], format: HDR, usage
+    }, pe_gpu_abi.VIEW_2D)?
+    let history = k.seen(.Rest, "view history", pe_gpu_abi.ImageDesc {
+        width: size.shown[0u64], height: size.shown[1u64], format: HDR, usage
+    }, pe_gpu_abi.VIEW_2D) catch {
+        e => { k.let_go([color.1.lease]); k.release(.Rest, color.0); fail e }
+    }
+    let exposure = k.buffer(.Rest, "view exposure", 272u64, gpu.BUF_COPY_SRC) catch {
+        e => {
+            k.let_go([color.1.lease, history.1.lease])
+            k.release(.Rest, color.0)
+            k.release(.Rest, history.0)
+            fail e
+        }
+    }
+    SeatScreen { size, color, history, exposure, previous: FrameBlock.new() }
+}
+
+priv fn SeatScreen.leave(s: SeatScreen, mut k: Keeper) {
+    k.let_go([s.color.1.lease, s.history.1.lease])
+    k.release(.Rest, s.color.0)
+    k.release(.Rest, s.history.0)
+    k.release_buffer(.Rest, s.exposure)
+    if s.fog is .Some(fog) { k.release(.Rest, fog) }
+}
+
+fn Painter.close_views(mut t: Painter, mut k: Keeper) {
+    if t.seats.screens.is_empty() && t.seats.output is .None { return }
+    let old = std.mem.replace(mut t.seats, SeatSurfaces {})
+    for screen in old.screens { screen.leave(mut k) }
+    if old.output is .Some((img, seen)) { k.let_go([seen.lease]); k.release(.Rest, img) }
+    if t.pixels is .Some(pixels) { k.release_buffer(.Rest, pixels); t.pixels = .None }
+    t.settled = 0u32
+}
+
+priv fn Painter.arrange_views(mut t: Painter, mut k: Keeper, sizes: [SeatSize], display: [u32; 2]) fails { KeepError, pe_gpu_abi.AbiError } {
+    if t.seats.screens.is_empty() {
+        t.seats.drawn = t.drawn
+        t.seats.shown = t.shown
+    }
+    if t.seats.display != display || t.present_to_swapchain {
+        if t.seats.output is .Some((img, seen)) { k.let_go([seen.lease]); k.release(.Rest, img); t.seats.output = .None }
+        t.seats.display = display
+    }
+    if !t.present_to_swapchain && t.seats.output is .None {
+        t.seats.output = .Some(k.seen(.Rest, "split display", pe_gpu_abi.ImageDesc {
+            width: display[0u64], height: display[1u64], format: pe_gpu_abi.FMT_RGBA8UNORM, usage: DRAWN | gpu.TEX_COPY_SRC
+        }, pe_gpu_abi.VIEW_2D)?)
+    }
+    while t.seats.screens.len() > sizes.len() {
+        if (try t.seats.screens.pop()) is .Ok(old) { old.leave(mut k) }
+    }
+    for i in 0u64..sizes.len() {
+        let size = sizes[i]
+        if i >= t.seats.screens.len() {
+            t.seats.screens.push(SeatScreen.new(mut k, size)?)
+        } else if t.seats.screens[i].size.drawn != size.drawn || t.seats.screens[i].size.shown != size.shown {
+            let replacement = SeatScreen.new(mut k, size)?
+            let old = std.mem.replace(mut t.seats.screens[i], move replacement)
+            old.leave(mut k)
+        } else {
+            t.seats.screens[i].size.port = size.port
+        }
+    }
+}
+
+priv fn seat_copy(mut e: pe_gpu_abi.CommandEncoder, source: pe_gpu_abi.Image, target: pe_gpu_abi.Image, size: [u32; 2]) {
+    let origin = [0u32; 3]
+    e.copy_image(.Image { image: source.id, mip: 0u32, origin }, .Image { image: target.id, mip: 0u32, origin }, [size[0u64], size[1u64], 1u32])
+}
+
+fn Painter.restore_view(t: Painter, mut e: pe_gpu_abi.CommandEncoder, turn: u64, fresh: bool) {
+    let .Some(i) = t.seats.active else { return }
+    let s = t.seats.screens[i]
+    if !fresh { seat_copy(mut e, s.history.0, t.canvas.history_images[1u64 - turn], s.size.shown) }
+    e.copy_buffer_to_buffer(s.exposure, 0u32, t.under.exposure, 0u32, 272u32)
+}
+
+fn Painter.keep_view(t: Painter, mut e: pe_gpu_abi.CommandEncoder) {
+    let .Some(i) = t.seats.active else { return }
+    let s = t.seats.screens[i]
+    seat_copy(mut e, t.canvas.painted, s.color.0, s.size.drawn)
+    seat_copy(mut e, t.canvas.history_images[t.last_shown_turn], s.history.0, s.size.shown)
+    e.copy_buffer_to_buffer(t.under.exposure, 0u32, s.exposure, 0u32, 272u32)
+}
+
+/// Send each eye before writing the next eye's shared uniform and cull buffers.
+/// The display clock advances once even when a display has many cameras.
+pub fn Painter.next_views(
+    mut t: Painter, mut k: Keeper, mut p: Picture, how: Onset,
+    lenses: [SeatLens], display: [u32; 2],
+) -> Result<gpu.Fence, str> {
+    t.next_views_with_stages(mut k, mut p, how, lenses, display, { _stage: pe_plugin.RenderStage, _ctx: PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder => })
+}
+
+pub fn Painter.next_views_with_stages(
+    mut t: Painter, mut k: Keeper, mut p: Picture, how: Onset,
+    lenses: [SeatLens], display: [u32; 2],
+    on_stage: |pe_plugin.RenderStage, PainterStageCtx, mut pe_gpu_abi.CommandEncoder| -> (),
+) -> Result<gpu.Fence, str> {
+    defer { t.extras.lamps.sampled_this_frame = false }
+    if lenses.len() > MAX_VIEWS { return .Err("at most ${MAX_VIEWS} views") }
+    t.render_targets(mut k, mut p, how, lenses)?
+    defer { t.common_light.clear() }
+    if lenses.is_empty() || how.unseen {
+        if !t.seats.screens.is_empty() {
+            let (drawn, shown) = (t.seats.drawn, t.seats.shown)
+            t.resize(mut k, drawn, shown)?
+        }
+        return t.next_with_stages(mut k, p, how, on_stage)
+    }
+    let (drawn, shown) = if t.seats.screens.is_empty() { (t.drawn, t.shown) } else { (t.seats.drawn, t.seats.shown) }
+    let dest = if t.present_to_swapchain { display } else { shown }
+    let sizes = Vec.new<SeatSize>()
+    for lens in lenses { sizes.push(lens.size(dest, drawn, shown)?) }
+    t.arrange_views(mut k, sizes.view_of(), dest) catch {
+        KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
+        KeepError.Format { label, format } => return .Err("${label} has unsupported format ${format}")
+        e => return .Err("could not allocate split-screen targets: ${e}")
+    }
+    let base = p.lens
+    let anchor = shared_light_anchor(lenses)
+    let (count, lit) = (t.count, if how.relight { 0u32 } else { t.lit })
+    let last: Option<gpu.Fence> = .None
+    for i in 0u64..lenses.len() {
+        t.move_screen(mut k, sizes[i].drawn, sizes[i].shown)?
+        t.count = count
+        t.lit = lit
+        t.seats.active = .Some(i)
+        t.settled = t.seats.screens[i].generation
+        std.mem.swap(mut t.last, mut t.seats.screens[i].previous)
+        p.lens = lenses[i].lens
+        // The receiver belongs to the shared camera, including headset views.
+        p.lens.probe_target = base.probe_target
+        p.lens.light_anchor = anchor
+        p.lens.width = t.drawn[0u64]
+        p.lens.height = t.drawn[1u64]
+        p.lens.seconds = base.seconds
+        let start = Onset {
+            cut: how.cut || lenses[i].cut, relight: how.relight && i == 0u64
+            read: how.read && i + 1u64 == lenses.len(), jitter: how.jitter
+        }
+        let sent = t.next_with_stages(mut k, p, start, on_stage)
+        p.lens = base
+        std.mem.swap(mut t.last, mut t.seats.screens[i].previous)
+        t.seats.active = .None
+        match move sent {
+            .Err(why) => { t.seats.screens[i].generation = 0u32; return .Err(move why) }
+            .Ok(fence) => { last = .Some(fence) }
+        }
+        t.seats.screens[i].generation = t.settled
+    }
+    t.last = FrameBlock { bytes: t.seats.screens[0u64].previous.bytes.clone() }
+    t.settled = t.seats.screens[0u64].generation
+    let .Some(done) = last else { return .Err("no view to display") }
+    .Ok(done)
+}
+
+pub fn Painter.read_split_picture(mut t: Painter, mut k: Keeper) -> Result<bool, str> {
+    if t.seats.output is .None { return .Ok(false) }
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    t.read(mut k, mut enc) catch {
+        KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
+        KeepError.Format { label, format } => return .Err("${label} has unsupported format ${format}")
+        e => return .Err("split picture readback failed: ${e}")
+    }
+    let _ = k.submit(enc) catch { e => return .Err("split picture submit failed: ${e}") }
+    .Ok(true)
+}
+
+pub fn Painter.view_layout(t: Painter, display: [u32; 2]) -> str {
+    let split = !t.seats.screens.is_empty()
+    let jb = world.JsonBuf.with_capacity(160u64 + 100u64 * t.seats.screens.len())
+    jb.push_raw("{\"split\":")
+    jb.push_bool(split)
+    jb.push_raw(",\"display\":[${display[0u64]},${display[1u64]}],\"views\":[")
+    for i in 0u64..std.num.max(1u64, t.seats.screens.len()) {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let port = if split { t.seats.screens[i].size.port } else { [0u32, 0u32, display[0u64], display[1u64]] }
+        let d = if split { t.seats.screens[i].size.drawn } else { t.drawn }
+        let s = if split { t.seats.screens[i].size.shown } else { t.shown }
+        let gen = if split { t.seats.screens[i].generation } else { t.settled }
+        jb.push_raw("{\"port\":[${port[0u64]},${port[1u64]},${port[2u64]},${port[3u64]}],\"internal\":[${d[0u64]},${d[1u64]},${s[0u64]},${s[1u64]}],\"generation\":${gen}}")
+    }
+    jb.push_raw("]}")
+    jb.into_str()
+}
+
+fn Lens.light_focus(l: Lens) -> pe_math.Vec3 {
+    match l.light_anchor { .Some((focus, _)) => focus, .None => l.target }
+}
+
+fn shared_light_anchor(lenses: [SeatLens]) -> Option<(pe_math.Vec3, f32)> {
+    if lenses.len() < 2u64 { return .None }
+    let middle = pe_math.Vec3.zero()
+    for entry in lenses { middle = middle.add(entry.lens.target) }
+    middle = middle.scale(1.0f32 / lenses.len().to_f32())
+    let reach = 0.0f32
+    for entry in lenses { reach = pe_math.f32_max(reach, middle.distance(entry.lens.target)) }
+    let lens = lenses[0u64].lens
+    let span = pe_math.f32_clamp(lens.eye.distance(lens.target) * 0.895f32, 18.0f32, 56.0f32)
+    .Some((middle, pe_math.f32_clamp(2.0f32 * reach + 18.0f32, span, 148.0f32)))
+}
+
+fn FrameBlock.copy_fields(mut f: FrameBlock, source: FrameBlock, offset: u64, bytes: u64) {
+    for i in offset..(offset + bytes) { f.bytes[i] = source.bytes[i] }
+}
+
+/// Probe scheduling and shadow cache invalidation happen once per display.
+/// Following eyes use the first eye's volume placement, mesh tracing and
+/// probe indices, preserving their own camera and exposure fields.
+fn FrameBlock.share_illumination(mut f: FrameBlock, source: FrameBlock) {
+    f.copy_fields(source, OFF_FRAME_GRIDS, 92u64)
+    f.copy_fields(source, OFF_FRAME_COUNTS + 4u64, 4u64)
+    f.copy_fields(source, OFF_FRAME_TRACE, 16u64)
+    f.copy_fields(source, OFF_FRAME_DOMAIN, 16u64)
+    f.copy_fields(source, OFF_FRAME_MESH, 32u64)
+    f.copy_fields(source, OFF_FRAME_DIMS2, 176u64)
+    f.copy_fields(source, OFF_FRAME_AIR_COUNTS + 4u64, 4u64)
+    f.copy_fields(source, OFF_FRAME_AIR_REACH + 12u64, 4u64)
+    let volumes = source.read_word(OFF_FRAME_REFLECTION_COUNTS).to_u64()
+    f.copy_fields(source, OFF_FRAME_REFLECTION_COUNTS, 16u64 + volumes * 48u64)
+}
+
+fn FrameBlock.share_cascades(mut f: FrameBlock, source: FrameBlock) {
+    f.copy_fields(source, OFF_FRAME_SUN_NEAR, 64u64)
+    f.copy_fields(source, OFF_FRAME_SUN_FAR, 64u64)
+    f.copy_fields(source, OFF_FRAME_GRADE + 8u64, 8u64)
+    f.copy_fields(source, OFF_FRAME_SHADOW_PITCH, 16u64)
+    f.copy_fields(source, OFF_FRAME_CASCADE, OFF_FRAME_REFRACTION - OFF_FRAME_CASCADE)
+}
+
+fn Painter.restore_view_air(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, f: FrameBlock, turn: u64, fresh: bool) fails { KeepError, pe_gpu_abi.AbiError } {
+    let .Some(i) = t.seats.active else { return }
+    if !f.has_air() { return }
+    let size = t.air.grid.size
+    if t.seats.screens[i].fog is .None {
+        t.seats.screens[i].fog = .Some(k.image(.Rest, "view volumetric history", pe_gpu_abi.ImageDesc {
+            width: size[0u64], height: size[1u64], layers: size[2u64], dimension: pe_gpu_abi.TEX_3D
+            format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST
+        })?)
+    } else if !fresh && t.seats.screens[i].fog is .Some(old) {
+        let origin = [0u32; 3]
+        e.copy_image(.Image { image: old.id, mip: 0u32, origin }, .Image { image: t.air.grid.scatter_images[1u64 - turn].id, mip: 0u32, origin }, size)
+    }
+}
+
+fn Painter.keep_view_air(t: Painter, mut e: pe_gpu_abi.CommandEncoder, f: FrameBlock, turn: u64) {
+    let .Some(i) = t.seats.active else { return }
+    if !f.has_air() { return }
+    if t.seats.screens[i].fog is .Some(dest) {
+        let origin = [0u32; 3]
+        e.copy_image(.Image { image: t.air.grid.scatter_images[turn].id, mip: 0u32, origin }, .Image { image: dest.id, mip: 0u32, origin }, t.air.grid.size)
+    }
+}

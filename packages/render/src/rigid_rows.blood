@@ -30,15 +30,54 @@ pub struct PlaneRows {
 
 pub fn PlaneRows.new() -> PlaneRows { PlaneRows {} }
 
+/// Previous frame context for retaining packed plane slots across frames.
+pub struct PlanePrior {
+    pub last: [art.BoxProxy]
+    pub seen: [art.BoxProxy]
+    pub raw: [art.BoxProxy]
+}
+
 /// Take the planes of `source`, whose indices count from `offset` in `dynamic`, and let the boxes
 /// refer to them.
 pub fn PlaneRows.prepare(mut p: PlaneRows, static_len: u64, mut dynamic: [art.BoxProxy], offset: u64, source: [PlaneRow]) {
+    let _ = p.prepare_with_prior(static_len, mut dynamic, offset, source, .None)
+}
+
+/// Take the planes of `source`, reusing previously packed slots when `prior` is given.
+/// Returns whether previously packed slots still index the same boxes.
+pub fn PlaneRows.prepare_with_prior(
+    mut p: PlaneRows,
+    static_len: u64,
+    mut dynamic: [art.BoxProxy],
+    offset: u64,
+    source: [PlaneRow],
+    prior: Option<PlanePrior>,
+) -> bool {
     std.mem.swap(mut p.previous, mut p.rows)
-    p.rows.clear()
     let count = dynamic.len()
     let tree = if count == 0u64 { 0u64 } else { 2u64 * count - 1u64 }
     let room = std.u64.saturating_sub(std.u64.saturating_sub(BOX_ROWS, static_len), tree)
     for leaf in mut dynamic { leaf.min[3] = 0.0f32 }
+    // Write straight into the final slots when every plane fits. If the
+    // source isn't one-to-one, discard all tentative tags and pack only
+    // the valid entries in source order as on the first frame.
+    if prior is .Some(pr) {
+        if !pr.last.is_empty() && pr.last.len() == pr.seen.len() && pr.raw.len() == count && source.len() <= room {
+            let blank = art.BoxProxy { min: [0.0f32; 4], max: [0.0f32; 4], albedo: [0.0f32; 4] }
+            if p.rows.len() > source.len() {
+                p.rows.truncate(source.len())
+            } else {
+                p.rows.reserve(source.len() - p.rows.len())
+                while p.rows.len() < source.len() { p.rows.push(blank) }
+            }
+            if p.retain_slots(pr.last, pr.seen, pr.raw, mut dynamic, offset, source) is .Some(kept) {
+                p.fallbacks = 0u64
+                return kept
+            }
+            for leaf in mut dynamic { leaf.min[3] = 0.0f32 }
+        }
+    }
+    p.rows.clear()
     for v in source {
         if p.rows.len() >= room { break }
         // Compared this way round, no index is too large to add.
@@ -49,6 +88,88 @@ pub fn PlaneRows.prepare(mut p: PlaneRows, static_len: u64, mut dynamic: [art.Bo
         p.rows.push(v.row)
     }
     p.fallbacks = source.len() - p.rows.len()
+    false
+}
+
+/// A plane's row number is part of its BVH leaf. Removing one early plane
+/// would otherwise invalidate every later leaf, often forcing a full cut.
+/// Reuse the previous slots where possible and put new planes in the holes.
+/// Returns whether comparing just the known changed places is still safe.
+priv fn PlaneRows.retain_slots(
+    mut p: PlaneRows,
+    last: [art.BoxProxy],
+    seen: [art.BoxProxy],
+    raw: [art.BoxProxy],
+    mut dynamic: [art.BoxProxy],
+    offset: u64,
+    source: [PlaneRow],
+) -> Option<bool> {
+    // A replacement at one end and a removal at the other keep the count
+    // but shift all the owners in between. Match by owner in that case too.
+    let aligned = last.len() == dynamic.len()
+    if aligned {
+        for i in 0u64..raw.len() {
+            if raw[i].min[3] != seen[i].min[3] {
+                aligned = false
+                break
+            }
+        }
+    }
+    let old_idx = 0u64
+    let taken = Vec.filled<bool>(p.rows.len(), false)
+    let pending = Vec.new<u64>()
+    let max_tag = (taken.len() + 2u64).to_f32()
+    for packed in 0u64..source.len() {
+        let v = source[packed]
+        if offset >= dynamic.len() || v.index >= dynamic.len() - offset { return .None }
+        let i = offset + v.index
+        if dynamic[i].min[3] != 0.0f32 || dynamic[i].albedo[3] < 0.0f32 { return .None }
+        let tag = if aligned {
+            last[i].min[3]
+        } else {
+            // When boxes came or went, match ordered owner runs. This is
+            // just a placement hint. Unordered runs can miss, never alias.
+            let owner = raw[i].min[3]
+            while old_idx < seen.len() {
+                if last[old_idx].min[3] == 0.0f32 {
+                    old_idx += 1u64
+                    continue
+                }
+                if seen[old_idx].min[3] < owner {
+                    old_idx += 1u64
+                    continue
+                }
+                break
+            }
+            if old_idx < seen.len() && last[old_idx].min[3] != 0.0f32 && seen[old_idx].min[3] == owner {
+                let t = last[old_idx].min[3]
+                old_idx += 1u64
+                t
+            } else {
+                0.0f32
+            }
+        }
+        if !(tag <= -2.0f32 && -tag < max_tag) {
+            // Reserved until holes are assigned. A duplicate must still fail.
+            dynamic[i].min[3] = -1.0f32
+            pending.push(packed)
+            continue
+        }
+        let slot = (-tag).to_u64() - 2u64
+        taken[slot] = true
+        dynamic[i].min[3] = tag
+        p.rows[slot] = v.row
+    }
+    let kept = aligned && pending.is_empty()
+    let hole = 0u64
+    for packed in pending {
+        while taken[hole] { hole += 1u64 }
+        let v = source[packed]
+        dynamic[offset + v.index].min[3] = -((hole + 2u64).to_f32())
+        p.rows[hole] = v.row
+        hole += 1u64
+    }
+    .Some(kept)
 }
 
 /// The row that a box refers to with such a tag.
@@ -73,7 +194,11 @@ pub fn PlaneRows.compare(mut p: PlaneRows, dynamic: [art.BoxProxy], fresh: Optio
         }
         return
     }
-    for i in 0u64..p.rows.len() {
+    // Moving actors often follow the scenery. A changed tail
+    // suffices to request the upload for the whole set.
+    let i = p.rows.len()
+    while i > 0u64 {
+        i -= 1u64
         if !art.same_row(p.rows[i], p.previous[i]) {
             p.renewed = true
             return
@@ -88,7 +213,7 @@ pub fn PlaneRows.changed(p: PlaneRows, old: art.BoxProxy, new: art.BoxProxy) -> 
     if a == 0.0f32 || b == 0.0f32 { return a != b }
     let l = p.previous[plane_at(a)]
     let r = p.rows[plane_at(b)]
-    if l.min == r.min && l.max == r.max && l.albedo == r.albedo { return false }
+    if art.same_row(l, r) { return false }
     let radius2 = xyz_of(new.max).sub(xyz_of(new.min)).length_squared() * 0.25f32
     plane_moved(l.min, r.min, radius2) || plane_moved(l.max, r.max, radius2) || plane_moved(l.albedo, r.albedo, radius2)
 }

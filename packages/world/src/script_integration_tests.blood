@@ -1,0 +1,377 @@
+/// End-to-end integration tests for `CompiledProgramModule<S>` wired into `world.Arcade` & `world.Run`:
+/// - Typed `pe.Frame` world + behavior (`pe.BuiltIn`) with spawn/destroy, timers, messages,
+///   real physics sensor contacts, coalesced `OP_SET`, `OP_PUT` (`camera`/`ui`/`weather`/`queries`),
+///   `OP_JOINT` + `VALUE_JOINTS`, `OP_SOUND`, `OP_EVENT`, `OP_FINISH`
+/// - Live `PluginSet` bridge (`plugin_query`, `plugin_rows`, `plugin_command`)
+/// - Atomic rollback on script failure
+/// - `save_snapshot`/`restore_snapshot`, `seek`, `fork`, `reset`, and bit-exact replay `digest()`.
+namespace world
+
+// ---------------------------------------------------------------------------
+// Live Test PluginSet (`counter`: query, typed rows, and command)
+// ---------------------------------------------------------------------------
+
+struct CounterTestPlugins {
+    total: i64
+}
+
+impl PluginServices for CounterTestPlugins {}
+
+impl PluginSet for CounterTestPlugins {
+    fn start(_like: CounterTestPlugins, _project: Project, _seed: u32, _terrain: Terrain) -> Result<CounterTestPlugins, Vec<Issue>> {
+        .Ok(CounterTestPlugins { total: 10i64 })
+    }
+    fn duplicate(s: CounterTestPlugins) -> CounterTestPlugins { CounterTestPlugins { total: s.total } }
+    fn methods(_s: CounterTestPlugins) -> Vec<PluginMethods> {
+        [PluginMethods {
+            plugin: "counter"
+            methods: [
+                PluginMethod { name: "value", command: false, about: "read total", args_json: "{}", result_json: "{}" }
+                PluginMethod { name: "rows", command: false, about: "squares", args_json: "{}", result_json: "{}" }
+                PluginMethod { name: "add", command: true, about: "add to total", args_json: "{}", result_json: "{}" }
+            ]
+        }]
+    }
+    fn run(mut _s: CounterTestPlugins, _p: pe_plugin.SimPhase, _at: PluginTick, _t: Terrain, mut _ph: Physics, mut _ps: Poses) -> Result<(), str> { .Ok(()) }
+    fn refresh(mut _s: CounterTestPlugins, _t: Terrain, _ph: Physics, _ps: Poses) -> Result<(), str> { .Ok(()) }
+    fn step_physics(_s: CounterTestPlugins, mut physics: Physics, terrain: Terrain, water_y: f32, tick: u32) -> Result<(), str> {
+        physics.step_at(terrain, water_y, tick)
+    }
+    fn states(s: CounterTestPlugins) -> pe_plugin.PluginStateStore {
+        let store = pe_plugin.PluginStateStore.new()
+        let b = std.bytes.of_str("${s.total}")
+        store.put_bytes("counter", move b)
+        store
+    }
+    fn query(s: CounterTestPlugins, id: str, method: str, _args: str, _at: PluginTick, _t: Terrain, _ph: Physics, _ps: Poses) -> Result<str, str> {
+        if id == "counter" && method == "value" { return .Ok("{\"value\":${s.total}}") }
+        .Err("unknown ${id}.${method}")
+    }
+    fn query_rows(_s: CounterTestPlugins, id: str, method: str, args: str, _at: PluginTick, _t: Terrain, _ph: Physics, _ps: Poses) -> Result<PluginRows, str> {
+        if id != "counter" || method != "rows" { return .Err("unknown ${id}.${method}") }
+        let n = if json_parse(args) is .Ok(v) { count_in(v, "count") } else { 2u32 }
+        let rows: Vec<CounterRow> = [CounterRow { number: i, square: i * i } for i in 0u32..n]
+        .Ok(PluginRows.of<CounterRow>(rows.view_of()))
+    }
+    fn command(mut s: CounterTestPlugins, id: str, method: str, args: str, _at: PluginTick, _t: Terrain, mut _ph: Physics, mut _ps: Poses) -> Result<str, str> {
+        if id == "counter" && method == "add" {
+            let by = if json_parse(args) is .Ok(v) { count_in(v, "by").to_i64() } else { 1i64 }
+            s.total += by
+            return .Ok("{\"value\":${s.total}}")
+        }
+        .Err("unknown ${id}.${method}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Typed `pe.Frame` Test Program (`World` + `Cast` Behavior)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+struct IntWorldState {
+    score: i64 = 0i64
+    msgs: i64 = 0i64
+    timers: i64 = 0i64
+    plugin_seen: i64 = 0i64
+    row_sum: u32 = 0u32
+    spawned: bool = false
+    orb_id: Option<pe.Id> = .None
+}
+
+@derive(std.Json)
+struct IntBotState {
+    ticks: i64 = 0i64
+    triggers: i64 = 0i64
+    timers: i64 = 0i64
+}
+
+@derive(std.Json)
+struct IntBotParams {
+    gain: i64 = 2i64
+}
+
+@derive(std.Json)
+struct IntPing {
+    points: i64 = 1i64
+}
+
+@derive(std.Json)
+struct IntPluginVal {
+    value: i64 = 0i64
+}
+
+@derive(std.Json)
+struct IntPluginAdd {
+    by: i64 = 0i64
+}
+
+@derive(std.Json)
+struct IntRowsReq {
+    count: u32 = 0u32
+}
+
+@derive(std.Json)
+struct IntCamOut {
+    eye: [f32; 3] = [0.0f32, 3.0f32, 8.0f32]
+    target: [f32; 3] = [0.0f32, 0.5f32, 0.0f32]
+    fov: f32 = 50.0f32
+}
+
+@derive(std.Json)
+struct IntUiOut {
+    score: i64 = 0i64
+    tick: u32 = 0u32
+}
+
+struct IntGame {
+    root: pe.World<IntWorldState>
+    bot: pe.Cast<IntBotState, IntBotParams>
+}
+
+priv fn int_world_hooks() -> pe.WorldHooks<IntWorldState> {
+    let h = pe.WorldHooks.of<IntWorldState>(
+        { => IntWorldState {} },
+        { mut s: IntWorldState, mut f: pe.Frame =>
+            // Fail deliberately if "explode" control is pressed (tests atomic rollback!)
+            if f.pressed("explode") {
+                f.set_visible("nonexistent_actor", true)
+                return
+            }
+            // Move hero toward sensor pad on ticks 1..=6 (or right if boost held)
+            let mx = f.input("moveX")
+            let p = f.pose("hero").translation
+            let nx = p[0u64] + (if mx != 0.0f32 { mx * 0.5f32 } else { 0.4f32 })
+            f.set_translation("hero", [nx, p[1u64], p[2u64]])
+            f.set_visible("hero", true)
+            f.set_opacity("hero", 1.0f32)
+
+            if f.tick == 1u32 {
+                // Schedule world timer for tick 4
+                f.schedule("bonus", 3u32, IntPing { points: 5i64 })
+                // Spawn pooled orb_0
+                let oid = f.spawn("orb")
+                if !oid.is_none() {
+                    s.spawned = true
+                    s.orb_id = .Some(oid)
+                    f.set_translation(oid, [1.5f32, 1.0f32, 0.0f32])
+                }
+                // Live plugin query + typed plugin rows + plugin command (when counter plugin is active)
+                if f.word("counter") != pe.NONE {
+                    let counter = f.plugin("counter")
+                    if counter.query<pe.Plain, IntPluginVal>(mut f, "value", pe.Plain {}) is .Some(pv) {
+                        s.plugin_seen = pv.value
+                    }
+                    let rows = counter.rows<IntRowsReq, CounterRow>(mut f, "rows", IntRowsReq { count: 4u32 })
+                    let rsum = 0u32
+                    for ri in 0u64..rows.len() { rsum += rows[ri].square }
+                    s.row_sum = rsum
+                    counter.call(mut f, "add1", "add", IntPluginAdd { by: 7i64 })
+                }
+                // Camera + UI + Event
+                f.camera(IntCamOut { eye: [0.0f32, 3.0f32, 8.0f32], target: [nx, 0.5f32, 0.0f32], fov: 55.0f32 })
+                f.event("started", IntPing { points: 1i64 })
+            }
+            if f.tick == 2u32 && f.word("counter") != pe.NONE {
+                let counter = f.plugin("counter")
+                if counter.query<pe.Plain, IntPluginVal>(mut f, "value", pe.Plain {}) is .Some(pv) {
+                    s.plugin_seen = pv.value
+                }
+            }
+            if f.tick == 8u32 {
+                if s.orb_id is .Some(oid) {
+                    f.destroy(oid)
+                    s.orb_id = .None
+                }
+            }
+            f.ui(IntUiOut { score: s.score, tick: f.tick })
+        },
+    )
+    h.on_timer = .Some({ mut s: IntWorldState, mut f: pe.Frame, move e: pe.Timer =>
+        s.timers += 1i64
+        if f.data<IntPing>(e.data) is .Some(p) { s.score += p.points }
+    })
+    h.on_message = .Some({ mut s: IntWorldState, mut f: pe.Frame, move e: pe.Message =>
+        s.msgs += 1i64
+        if f.data<IntPing>(e.data) is .Some(p) { s.score += p.points }
+    })
+    h
+}
+
+priv fn int_bot_hooks() -> pe.Hooks<IntBotState, IntBotParams> {
+    let h = pe.Hooks.none<IntBotState, IntBotParams>()
+    h.on_tick = .Some({ mut me: pe.Own<IntBotState, IntBotParams>, mut f: pe.Frame =>
+        me.state.ticks += 1i64
+        if f.tick == 2u32 {
+            f.schedule("pulse", 2u32, IntPing { points: me.params.gain })
+        }
+    })
+    h.on_trigger = .Some({ mut me: pe.Own<IntBotState, IntBotParams>, mut f: pe.Frame, move e: pe.Contact =>
+        if e.phase == pe.PHASE_BEGIN {
+            me.state.triggers += 1i64
+            f.send_world("scored", IntPing { points: 10i64 })
+        }
+    })
+    h.on_timer = .Some({ mut me: pe.Own<IntBotState, IntBotParams>, mut f: pe.Frame, move e: pe.Timer =>
+        me.state.timers += 1i64
+        if f.data<IntPing>(e.data) is .Some(p) {
+            f.send_world("scored", IntPing { points: p.points })
+        }
+    })
+    h
+}
+
+impl pe.Game for IntGame {
+    fn enter(mut g: IntGame, move l: pe.Lent) -> i64 {
+        if l.call.mode == pe.MODE_ABOUT {
+            let list: Vec<str> = [int_bot_hooks().about("pad_ai")]
+            return pe.tell_about(l, list)
+        }
+        if l.call.module == 0u32 { return g.root.enter(move l, int_world_hooks()) }
+        if l.call.module == 1u32 { return g.bot.enter(move l, int_bot_hooks()) }
+        -1i64
+    }
+}
+
+impl GameFork for IntGame {
+    fn fork_game(g: IntGame) -> IntGame { g.clone() }
+}
+
+priv fn make_int_game() -> pe.BuiltIn<IntGame> {
+    pe.BuiltIn.new<IntGame>(IntGame {
+        root: pe.World.new<IntWorldState>()
+        bot: pe.Cast.new<IntBotState, IntBotParams>()
+    })
+}
+
+priv fn make_int_project() -> Project {
+    let game = r##"{
+        "schema":1,"id":"compiled-int-test","name":"Compiled Int","scene":"main","seed":42,"tickLimit":300,"rules":"game",
+        "environment":{},"terrain":{"form":"flat"},
+        "play":{
+            "physics":{"gravity":[0,0,0]},
+            "sdk":{
+                "version":1,
+                "events":{"scored":{"type":"object","properties":{"points":{"type":"integer"}}}},
+                "behaviors":{
+                    "pad_ai":{
+                        "script":"pad",
+                        "read":["Transform","Body"],
+                        "write":["Transform","Visual"],
+                        "publish":["scored"],
+                        "params":{"type":"object","properties":{"gain":{"type":"integer","default":3}}},
+                        "state":{"type":"object","properties":{"ticks":{"type":"integer","default":0},"triggers":{"type":"integer","default":0},"timers":{"type":"integer","default":0}}}
+                    }
+                }
+            }
+        }
+    }"##
+    let scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,3,8]},"Camera":{"target":[0,0,0],"fov":50}}},
+            {"id":"hero","name":"Hero","components":{"Transform":{"translation":[0,0.5,0]},"Visual":{"kind":"sphere"},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"sphere","radius":0.4},"layer":2,"mask":4,"terrain":false}}},
+            {"id":"pad","name":"Pad","components":{"Transform":{"translation":[1.2,0.5,0]},"Visual":{"kind":"box"},"Driver":{"bindings":{"ai":{"module":"pad_ai","params":{"gain":3}}}},"Body":{"kind":"static","sensor":true,"shape":{"type":"box","halfExtents":[0.5,0.5,0.5]},"layer":4,"mask":2,"terrain":false}}},
+            {"id":"orb_0","name":"Orb0","components":{"Transform":{"translation":[0,5,0]},"Visual":{"kind":"sphere"},"Driver":{"pool":"orb"},"Body":{"kind":"kinematic","shape":{"type":"sphere","radius":0.25},"layer":8,"mask":0,"terrain":false}}}
+        ]
+    }"##
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", scene)
+    let _ = texts.scripts.insert("game", "")
+    let _ = texts.scripts.insert("pad", "")
+    let Reading { project, .. } = read_project_playable(texts)
+    project
+}
+
+test "compiled_program_module_full_lifecycle_plugins_rollback_snapshot_seek_fork_and_replay" {
+    let proj = make_int_project()
+    let run = match Run.start_compiled_with<pe.BuiltIn<IntGame>, CounterTestPlugins>(
+        proj, "", make_int_game(), CounterTestPlugins { total: 0i64 }, 42u32,
+    ) {
+        .Ok(r) => move r
+        .Err(issues) => { std.test.assert_eq("start_compiled_with", all_reasons(issues), ""); return }
+    }
+
+    // Step 12 ticks using live plugin bridge (`step_compiled`)
+    let _ = match run.step_compiled_n(12u32) {
+        .Ok(t) => t
+        .Err(why) => { std.test.assert_eq("step_compiled_n 12", why, ""); return }
+    }
+    std.test.assert_eq("tick is 12", run.state.tick, 12u32)
+
+    // Verify world state recorded plugin query (10 -> 17 after command), plugin_rows (0+1+4+9 = 14),
+    // timer (+5), behavior timer (+3), AND physics sensor contact trigger (+10) -> score == 18!
+    let saved_12 = run.module.snapshot_state_json()
+    assert saved_12.contains("\"plugin_seen\":17")
+    assert saved_12.contains("\"row_sum\":14")
+    assert saved_12.contains("\"score\":18")
+    assert saved_12.contains("\"spawned\":true")
+    assert saved_12.contains("\"triggers\":1")
+    // Verify spawn/destroy/game.started events were emitted!
+    assert run.count_events("entity.spawn") >= 1u64
+    assert run.count_events("entity.destroy") >= 1u64
+    assert run.count_events("game.started") == 1u64
+    assert run.count_events("message.sent") >= 2u64
+    // Verify camera wish via `Lens.from_json` applied
+    std.test.assert_eq("camera fov", run.state.play.camera.fov, 55.0f32)
+    // Verify UI updated
+    assert run.state.play.ui_json.contains("\"score\":18")
+
+    // Atomic rollback on script failure: pressing "explode" fails tick 13 and leaves digest & plugin state UNCHANGED!
+    let digest_12 = run.digest()
+    let plugin_12 = run.plugins.total
+    assert run.input(Command.input("boom", 13u32, 0u8, "{\"explode\":1}")) is .Ok(_)
+    assert run.step_compiled() is .Err(_)
+    std.test.assert_eq("tick unchanged after rollback", run.state.tick, 12u32)
+    std.test.assert_eq("digest unchanged after rollback", run.digest(), digest_12)
+    std.test.assert_eq("plugin state unchanged after rollback", run.plugins.total, plugin_12)
+
+    // Save snapshot at tick 12, drop bad input via overwrite/seek, advance to tick 20, then restore snapshot & verify bit-exact parity!
+    let snap_12 = run.save_snapshot()
+    run.inputs.cut(12u32)
+    assert run.step_compiled_n(8u32) is .Ok(20u32)
+    let digest_20 = run.digest()
+    let seen_20 = run.seen()
+    assert digest_20 != digest_12
+
+    let restored_d = match run.restore_snapshot(snap_12) {
+        .Ok(d) => move d
+        .Err(why) => { std.test.assert_eq("restore_snapshot", why, ""); return }
+    }
+    std.test.assert_eq("restored tick 12 digest", restored_d, digest_12)
+    assert run.step_compiled_n(8u32) is .Ok(20u32)
+    std.test.assert_eq("re-stepped tick 20 digest matches", run.digest(), digest_20)
+    std.test.assert_eq("re-stepped tick 20 seen matches", run.seen(), seen_20)
+
+    // Fork at tick 6 (note: Run.seek replays via Run.step, verifying standard Run.step works too!)
+    let run_plain = match Run.start_compiled<pe.BuiltIn<IntGame>>(proj, "", make_int_game(), 42u32) {
+        .Ok(r) => move r
+        .Err(why) => { std.test.assert_eq("start_compiled plain", why, ""); return }
+    }
+    assert run_plain.step_n(12u32) is .Ok(12u32)
+    let d_plain_12 = run_plain.digest()
+    let forked = match run_plain.fork(6u32) {
+        .Ok(ch) => move ch
+        .Err(why) => { std.test.assert_eq("fork at 6", why, ""); return }
+    }
+    std.test.assert_eq("parent still at 12", run_plain.digest(), d_plain_12)
+    std.test.assert_eq("fork at tick 6", forked.state.tick, 6u32)
+    // Diverge forked child with different input while parent advances with default input!
+    assert forked.input(Command.input("boost", 7u32, 0u8, "{\"moveX\":1}")) is .Ok(_)
+    assert forked.step_n(6u32) is .Ok(12u32)
+    assert forked.digest() != d_plain_12
+
+    // Independent clean replay produces 100% bit-exact digest!
+    let replay = match Run.start_compiled_with<pe.BuiltIn<IntGame>, CounterTestPlugins>(
+        proj, "", make_int_game(), CounterTestPlugins { total: 0i64 }, 42u32,
+    ) {
+        .Ok(r) => move r
+        .Err(issues) => { std.test.assert_eq("replay start", all_reasons(issues), ""); return }
+    }
+    assert replay.step_compiled_n(20u32) is .Ok(20u32)
+    std.test.assert_eq("independent replay digest bit-exact", replay.digest(), digest_20)
+    std.test.assert_eq("independent replay seen bit-exact", replay.seen(), seen_20)
+
+    forked.close_fork()
+    run.close_compiled()
+    run_plain.close_compiled()
+    replay.close_compiled()
+}

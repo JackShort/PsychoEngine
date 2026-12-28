@@ -1,0 +1,181 @@
+/// A gameplay rumble is a one-shot notification for the local player.
+/// Validate every request before publishing any of the tick's haptic events.
+/// Neither physical motor timers nor device capabilities belong in a save.
+namespace world
+
+@derive(Copy, Eq, Show)
+pub enum RumbleHand { Left, Right, Both }
+
+priv fn rumble_item(row: std.json.Value, legacy: bool) -> Result<RumbleState,str> {
+    let issues = Vec.new<Issue>()
+    let .Some(f) = Fields.of(row.clone(), "rumble", mut issues) else { return .Err("rumble requires an object") }
+    f.needs(["ticks"])
+    let ticks = f.count("ticks", 0u32)
+    let seat = f.maybe_count_u32("seat")
+    let target = f.maybe_text("hand")
+    let shape_mismatch = legacy && !f.has("low") && !f.has("high")
+    let strong_named = f.has("strong")
+    let weak_named = f.has("weak")
+    let strong = f.number("strong", 0.0f32)
+    let weak = f.number("weak", 0.0f32)
+    // Single pe.Frame requests also accept the original low/high spelling.
+    // The event and the array form always use the shared controller names.
+    let low = if legacy { f.number("low", strong) } else { strong }
+    let high = if legacy { f.number("high", weak) } else { weak }
+    f.end([], mut issues)
+    if shape_mismatch { return .Err("rumble requires a list of requests") }
+    if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+    if (strong_named && strong != low) || (weak_named && weak != high) {
+        return .Err("rumble motor levels disagree")
+    }
+    if !(low >= 0.0f32 && low <= 1.0f32 && high >= 0.0f32 && high <= 1.0f32) {
+        return .Err("rumble strong and weak must be in 0..1")
+    }
+    if ticks == 0u32 || ticks > 3600u32 { return .Err("rumble ticks must be in 1..3600") }
+    if seat is .Some(index) && index >= LOCAL_SEATS { return .Err("rumble seat must be below ${LOCAL_SEATS}") }
+    let hand: Option<RumbleHand> = .None
+    if target is .Some(name) {
+        if name == "left" { hand = .Some(.Left) }
+        else if name == "right" { hand = .Some(.Right) }
+        else if name == "both" { hand = .Some(.Both) }
+        else { return .Err("rumble hand must be left, right or both") }
+    }
+    .Ok(RumbleState {
+        seat: (seat ?? 0u32).to_u8(), all_seats: seat is .None, hand, low, high, remaining_ticks: ticks
+    })
+}
+
+fn ArcadeRuntime.queue_rumble(mut rt: ArcadeRuntime, text: str) -> Result<(),str> {
+    let .Ok(data) = json_parse(text) else { return .Err("invalid rumble request") }
+    let count = match data { .List { items } => items.len(), _ => 1u64 }
+    if count + rt.rumble.len() > 64u64 { return .Err("at most 64 rumble requests per tick") }
+    if data is .List { items } {
+        let pending = Vec.with_capacity<RumbleState>(count)
+        for i in 0u64..items.len() { pending.push(rumble_item(items[i], false)?) }
+        for cue in pending { rt.rumble.push(cue) }
+    } else {
+        rt.rumble.push(rumble_item(data, true)?)
+    }
+    .Ok(())
+}
+
+fn ArcadeRuntime.haptic_events(rt: ArcadeRuntime, tick: u32, mut events: Vec<SimEvent>) {
+    for cue in rt.rumble {
+        let out = JsonBuf.with_capacity(88u64)
+        out.push_raw("{")
+        if cue.hand is .Some(hand) {
+            let name = match hand { .Left => "left", .Right => "right", .Both => "both" }
+            out.push_raw("\"hand\":\"${name}\",")
+        }
+        if !cue.all_seats { out.push_raw("\"seat\":${cue.seat},") }
+        out.push_raw("\"strong\":")
+        out.push_f32(cue.low)
+        out.push_raw(",\"ticks\":${cue.remaining_ticks},\"weak\":")
+        out.push_f32(cue.high)
+        out.push_raw("}")
+        events.push(SimEvent.new(tick, "haptic", out.into_str()))
+    }
+}
+
+test "haptics emits a validated batch once, with optional seat and XR hand" {
+    let rt = ArcadeRuntime.empty()
+    let events = Vec.new<SimEvent>()
+    assert rt.queue_rumble(r#"[{"seat":1,"strong":0.75,"weak":0.25,"ticks":12},{"hand":"both","weak":1,"ticks":3600}]"#) is .Ok(_)
+    assert rt.queue_rumble(r#"{"seat":0,"low":0.4,"high":0.5,"ticks":2}"#) is .Ok(_)
+    rt.haptic_events(3u32,mut events)
+    assert events.len() == 3u64 && events[0u64].kind == "haptic" && events[0u64].tick == 3u32
+    let .Ok(first) = json_parse(events[0u64].detail) else { assert false;return }
+    let .Ok(all) = json_parse(events[1u64].detail) else { assert false;return }
+    let .Ok(old) = json_parse(events[2u64].detail) else { assert false;return }
+    assert first.get_view("seat") is .Some(s) && s.as_f64() == .Some(1.0f64)
+    assert first.get_view("strong") is .Some(strong) && strong.as_f64() == .Some(0.75f64)
+    assert all.get_view("seat") is .None && all.get_view("hand") is .Some(hand) && hand.as_str() == .Some("both")
+    assert all.get_view("strong") is .Some(level) && level.as_f64() == .Some(0.0f64)
+    assert old.get_view("weak") is .Some(weak) && weak.as_f64() == .Some(0.5f64)
+    assert rt.clone_runtime().rumble.is_empty()
+}
+
+test "haptics rejects an entire bad list and caps the combined tick across multiple writers" {
+    let rt = ArcadeRuntime.empty()
+    for text in [
+        r#"[{"ticks":1},{"seat":4,"ticks":2}]"#, r#"[{"seat":-1,"ticks":2}]"#, r#"[{"ticks":0}]"#,
+        r#"[{"ticks":3601}]"#, r#"[{"ticks":1.5}]"#, r#"[{"weak":0.5}]"#, r#"[{"ticks":2,"hand":"other"}]"#,
+        r#"[{"ticks":1,"weak":-0.1}]"#, r#"[{"ticks":1,"strong":1.1}]"#, r#"[{"ticks":1,"unknown":1}]"#,
+        r#"{"ticks":1,"strong":1}"#, r#"{"ticks":1,"low":0.9,"strong":0.2}"#, r#"[{"ticks":1,"low":0.9}]"#
+    ] {
+        assert rt.queue_rumble(text) is .Err(_)
+        assert rt.rumble.is_empty()
+    }
+    for _ in 0u64..64u64 { assert rt.queue_rumble(r#"[{"ticks":1}]"#) is .Ok(_) }
+    assert rt.queue_rumble(r#"[{"ticks":1}]"#) is .Err(_)
+    assert rt.rumble.len() == 64u64
+}
+
+priv fn rumble_game(script: str) -> Project {
+    let p = ProjectTexts.new(r#"{"schema":1,"scene":"main","id":"rumble","name":"Rumble","seed":1,"tickLimit":600,
+        "rules":"game","environment":{},"terrain":{"form":"flat"},"play":{"state":{"n":0}}}"#)
+    let _ = p.scenes.insert("main", r#"{"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,2,9]},"Camera":{"target":[0,1.4,0],"fov":50}}}]}"#)
+    let _ = p.scripts.insert("game", script.clone())
+    let r = read_project_playable(p)
+    assert r.issues.is_empty()
+    r.project
+}
+
+test "haptics replay and restore reproduce the events without changing the simulation digest" {
+    let quiet = r##"
+pub fn step(state: str, input: str) -> Result<str,str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0)
+    return .Ok("{\"state\":{\"n\":${tick}}}")
+}
+"##
+    let loud = r##"
+pub fn step(state: str, input: str) -> Result<str,str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0)
+    if tick % 3 == 0 {
+        return .Ok("{\"state\":{\"n\":${tick}},\"rumble\":[{\"seat\":1,\"strong\":0.75,\"weak\":0.25,\"ticks\":12},{\"weak\":1,\"ticks\":1}]}")
+    }
+    return .Ok("{\"state\":{\"n\":${tick}}}")
+}
+"##
+    let .Ok(a) = Run.start(rumble_game(quiet), quiet, VenomScriptModule.for_script(quiet,"game"), 119u32) else { assert false;return }
+    let .Ok(b) = Run.start(rumble_game(loud), loud, VenomScriptModule.for_script(loud,"game"), 119u32) else { assert false;return }
+    for i in 0u32..12u32 {
+        assert a.step() is .Ok(_)
+        if b.step() is .Err(msg) {std.test.assert_eq("haptic tick ${i}",msg,"");return}
+        assert b.state.play.runtime.rumble.is_empty()
+    }
+    let digest = b.digest()
+    let saved = b.full_recording()
+    assert digest == a.digest()
+    assert a.count_events("haptic")==0u64 && b.count_events("haptic")==8u64
+    assert b.seek(4u32) is .Ok(_) && b.count_events("haptic")==2u64
+    for i in 0u32..8u32 { assert b.step() is .Ok(_) }
+    assert b.digest()==digest && b.count_events("haptic")==8u64
+    assert b.restore(saved) is .Ok(_)
+    assert b.digest()==digest && b.count_events("haptic")==8u64
+}
+
+test "haptics rejects invalid deferred gameplay requests before committing state or events" {
+    let script = r##"
+pub fn step(state: str, input: str) -> Result<str,str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0)
+    if tick == 2 {
+        return .Ok("{\"state\":{\"n\":99},\"events\":[{\"kind\":\"bonus\"}],\"rumble\":[{\"weak\":1,\"ticks\":1},{\"seat\":4,\"ticks\":2}]}")
+    }
+    return .Ok("{\"state\":{\"n\":${tick}}}")
+}
+"##
+    let .Ok(r) = Run.start(rumble_game(script), script, VenomScriptModule.for_script(script,"game"), 119u32) else { assert false;return }
+    assert r.step() is .Ok(_)
+    let digest = r.digest()
+    let events = r.events.len()
+    for i in 0u32..2u32 {
+        let .Err(msg) = r.step() else { assert false;return }
+        assert msg.contains("rumble") && r.digest()==digest && r.events.len()==events
+        assert r.state.play.runtime.rumble.is_empty()
+    }
+}

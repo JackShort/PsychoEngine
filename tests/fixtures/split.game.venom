@@ -1,22 +1,71 @@
 // Pure-Venom two-player local split-screen & co-op cutscene skip (`tests/fixtures/split.game.venom`, `caps: []`).
-// Player 1 uses plain action names; Player 2 actions carry the P2 suffix.
-
-priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 { if v < lo { lo } else if v > hi { hi } else { v } }
 
 @deterministic
 pub fn step(state: str, input: str) -> Result<str, str> {
     let cs = std.json.Cursor.new(state)
     let ci = std.json.Cursor.new(input)
-    let t0 = cs.u64_or("thumps0", 0u64) catch { _ => 0u64 }
-    let t1 = cs.u64_or("thumps1", 0u64) catch { _ => 0u64 }
-    let x0 = clamp_f32((ci.f64_or("x0", 0.0f64) catch { _ => 0.0f64 }).to_f32() + (ci.f64_or("moveX", 0.0f64) catch { _ => 0.0f64 }).to_f32() * 0.09f32, -8.0f32, 8.0f32)
-    let z0 = clamp_f32((ci.f64_or("z0", 0.0f64) catch { _ => 0.0f64 }).to_f32() - (ci.f64_or("moveY", 0.0f64) catch { _ => 0.0f64 }).to_f32() * 0.09f32, -8.0f32, 8.0f32)
-    let x1 = clamp_f32((ci.f64_or("x1", 2.0f64) catch { _ => 2.0f64 }).to_f32() + (ci.f64_or("moveXP2", 0.0f64) catch { _ => 0.0f64 }).to_f32() * 0.09f32, -8.0f32, 8.0f32)
-    let z1 = clamp_f32((ci.f64_or("z1", 0.0f64) catch { _ => 0.0f64 }).to_f32() - (ci.f64_or("moveYP2", 0.0f64) catch { _ => 0.0f64 }).to_f32() * 0.09f32, -8.0f32, 8.0f32)
-    let f0 = ci.bool_or("pressedFire", false) catch { _ => false }
-    let f1 = ci.bool_or("pressedFireP2", false) catch { _ => false }
+    let th = cs.field("thumps") catch { _ => std.json.Cursor.new("[0,0]") }
+    let t0 = th.index(0).as_u64() catch { _ => 0u64 }
+    let t1 = th.index(1).as_u64() catch { _ => 0u64 }
+    let acts = ci.field("actors") catch { _ => std.json.Cursor.new("{}") }
+    let p0 = acts.field("one").field("translation") catch { _ => std.json.Cursor.new("[-2,0.5,0]") }
+    let p1 = acts.field("two").field("translation") catch { _ => std.json.Cursor.new("[2,0.5,0]") }
+    let x0 = p0.index(0).as_f64() catch { _ => -2.0f64 }
+    let z0 = p0.index(2).as_f64() catch { _ => 0.0f64 }
+    let x1 = p1.index(0).as_f64() catch { _ => 2.0f64 }
+    let z1 = p1.index(2).as_f64() catch { _ => 0.0f64 }
+    let inp = ci.field("input") catch { _ => std.json.Cursor.new("{}") }
+    let axes = inp.field("axes") catch { _ => std.json.Cursor.new("{}") }
+    let mx0 = inp.f64_or("moveX", 0.0f64) catch { _ => 0.0f64 }
+    let my0 = inp.f64_or("moveY", 0.0f64) catch { _ => 0.0f64 }
+    let mx1 = axes.f64_or("moveXP2", 0.0f64) catch { _ => 0.0f64 }
+    let my1 = axes.f64_or("moveYP2", 0.0f64) catch { _ => 0.0f64 }
+    x0 = x0 + mx0 * 0.09f64
+    if x0 < -8.0f64 { x0 = -8.0f64 }
+    if x0 > 8.0f64 { x0 = 8.0f64 }
+    z0 = z0 - my0 * 0.09f64
+    if z0 < -8.0f64 { z0 = -8.0f64 }
+    if z0 > 8.0f64 { z0 = 8.0f64 }
+    x1 = x1 + mx1 * 0.09f64
+    if x1 < -8.0f64 { x1 = -8.0f64 }
+    if x1 > 8.0f64 { x1 = 8.0f64 }
+    z1 = z1 - my1 * 0.09f64
+    if z1 < -8.0f64 { z1 = -8.0f64 }
+    if z1 > 8.0f64 { z1 = 8.0f64 }
+    let f0 = false
+    let f1 = false
+    let pr = inp.field("pressed") catch { _ => std.json.Cursor.new("[]") }
+    while (pr.next_elem() catch { _ => .None }) is .Some(ev) {
+        let name = ev.as_str() catch { _ => "" }
+        if name == "fire" { f0 = true }
+        if name == "fireP2" { f1 = true }
+    }
     if f0 { t0 += 1u64 }
     if f1 { t1 += 1u64 }
-    let start_post = f1 && t1 == 2u64
-    .Ok("{\"state\":{\"thumps\":[${t0},${t1}]},\"actors\":{\"one\":{\"translation\":[${x0},0.5,${z0}]},\"two\":{\"translation\":[${x1},0.5,${z1}]}},\"views\":[{\"eye\":[${x0},4.5,${z0 + 6.0f32}],\"target\":[${x0},0.5,${z0}],\"fov\":50},{\"eye\":[${x1},4.5,${z1 + 6.0f32}],\"target\":[${x1},0.5,${z1}],\"fov\":50}],\"playSequence\":${start_post},\"ui\":{\"stats\":[{\"label\":\"One\",\"value\":${t0}},{\"label\":\"Two\",\"value\":${t1}}]}}")
+    let msg = ""
+    let seq_c = ci.field("sequence") catch { _ => std.json.Cursor.new("null") }
+    let sv_c = seq_c.field("skipVotes") catch { _ => std.json.Cursor.new("null") }
+    let of_n = sv_c.u64_or("of", 0u64) catch { _ => 0u64 }
+    if of_n > 0u64 {
+        let sc = 0u64
+        let seats_it = sv_c.field("seats") catch { _ => std.json.Cursor.new("[]") }
+        while (seats_it.next_elem() catch { _ => .None }) is .Some(_el) {
+            sc += 1u64
+        }
+        msg = "${sc} of ${of_n} want to skip"
+    }
+    let z0e = z0 + 6.0f64
+    let z1e = z1 + 6.0f64
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"state\":{\"thumps\":[${t0},${t1}]},\"actors\":{\"one\":{\"translation\":[${x0},0.5,${z0}]},\"two\":{\"translation\":[${x1},0.5,${z1}]}},\"views\":[{\"eye\":[${x0},4.5,${z0e}],\"target\":[${x0},0.5,${z0}],\"fov\":50},{\"eye\":[${x1},4.5,${z1e}],\"target\":[${x1},0.5,${z1}],\"fov\":50}]")
+    if f1 {
+        out.push_str(",\"rumble\":{\"seat\":1,\"low\":0.6,\"high\":0.3,\"strong\":0.6,\"weak\":0.3,\"ticks\":12}")
+    } else if f0 {
+        out.push_str(",\"rumble\":{\"seat\":0,\"low\":0.6,\"high\":0.3,\"strong\":0.6,\"weak\":0.3,\"ticks\":12}")
+    }
+    if f1 && t1 == 2u64 {
+        out.push_str(",\"sequence\":{\"play\":\"post\",\"holdInput\":true,\"skip\":\"fire\",\"skipBy\":\"all\"}")
+    }
+    out.push_str(",\"ui\":{\"message\":\"${msg}\",\"stats\":[{\"label\":\"One\",\"value\":${t0}},{\"label\":\"Two\",\"value\":${t1}}]}}")
+    .Ok(out.into_str_lossy())
 }

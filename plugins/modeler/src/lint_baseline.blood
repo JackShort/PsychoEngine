@@ -1,0 +1,127 @@
+namespace pe_modeler
+
+@derive(std.Json)
+struct LintKept {
+    kind: str
+    who: Vec<LintWho>
+    mm: f64
+}
+
+@derive(std.Json)
+struct LintBaseline {
+    revision: str
+    kinds: Vec<str>
+    findings: Vec<LintKept>
+}
+
+fn lint_name(name: str) fails { pe_plugin.PluginError } {
+    let bytes: [u8] = name
+    let valid = bytes.len() != 0 && bytes.len() <= 64
+    for b in bytes { if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { valid = false; break } }
+    if !valid { fail lint_invalid("A baseline's name has letters, digits, `-` and `_`, 64 at most: `$name`") }
+}
+
+fn lint_load(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> Option<LintBaseline> fails { pe_plugin.PluginError } {
+    if text_arg(args, "save") is .Some(name) { lint_name(name)? }
+    let .Some(name) = text_arg(args, "against") else { return .None }
+    lint_name(name)?
+    let text = ctx.script("model.lint", "against", name)?
+    if text.is_empty() { fail lint_invalid("Nothing was saved as `$name`. Save the findings of an earlier revision with save: \"$name\".") }
+    let old = std.json.decode<LintBaseline>(text) catch { _ => fail lint_invalid("The saved scene findings in `$name` are unreadable.") }
+    .Some(move old)
+}
+
+fn lint_save(mut ctx: pe_plugin.AuthorCtx, name: str, found: [LintFinding], kinds: [str], mut reply: Fields) fails { pe_plugin.PluginError } {
+    let findings = [LintKept { kind: f.kind.clone(), who: f.who.clone(), mm: f.mm } for f in found]
+    let base = LintBaseline { revision: ctx.revision.clone(), kinds: [k.clone() for k in kinds], findings }
+    let saved = ctx.script("model.lint", "save", std.json.encode(base))?
+    if saved != name { fail pe_plugin.refused("io_error", "Could not save the scene findings as `$name`.", "{}") }
+    let detail = Fields.new()
+    detail.put("name", name)
+    detail.put("findings", found.len())
+    detail.put("issues", found.len())
+    reply.raw("saved", detail.text())
+}
+
+priv fn lint_alike(a: LintWho, b: LintWho, here: std.Set<str>) -> bool {
+    if a.id == b.id { return true }
+    if here.contains(a.id) || a.what != b.what { return false }
+    let d = DVec3.new(a.at[0]-b.at[0], a.at[1]-b.at[1], a.at[2]-b.at[2])
+    d.length() <= 0.05
+}
+
+priv fn lint_fits(k: LintKept, f: LintFinding, here: std.Set<str>) -> bool {
+    if k.kind != f.kind || k.who.len() != f.who.len() { return false }
+    let (forward, back) = (true, true)
+    for i in 0..f.who.len() {
+        forward = forward && lint_alike(k.who[i], f.who[i], here)
+        back = back && lint_alike(k.who[f.who.len() - i - 1], f.who[i], here)
+    }
+    forward || back
+}
+
+/// Exact identities win over a different instance of the same asset at the
+/// previous position. Reordered pairs are still one and the same finding.
+fn lint_against(name: str, old: LintBaseline, mut found: Vec<LintFinding>, kinds: Vec<str>, project: world.Project) -> str {
+    let here = std.Set.new<str>()
+    for e in project.scene.entities { here.insert(e.id.clone()) }
+    let left = [kinds.contains(k.kind) for k in old.findings]
+    let listed = Vec.new<LintFinding>()
+    let (new_count, worse, same) = (0u64, 0u64, 0u64)
+    for f in found {
+        let seen = old.findings.len()
+        for j in 0..old.findings.len() {
+            if !left[j] || !lint_fits(old.findings[j], f, here) { continue }
+            if seen == old.findings.len() { seen = j }
+            let exact = true
+            for w in old.findings[j].who {
+                let hit = false
+                for v in f.who { if v.id == w.id { hit = true; break } }
+                if !hit { exact = false; break }
+            }
+            if exact { seen = j; break }
+        }
+        if seen == old.findings.len() {
+            if old.kinds.contains(f.kind) { new_count += 1; listed.push(f.clone()) }
+            continue
+        }
+        left[seen] = false
+        let was = old.findings[seen].mm
+        if f.mm > was * 1.1 && f.mm > was + 1.0 {
+            worse += 1
+            let row = f.clone()
+            row.message = "${f.message} It was ${kernel.fixed(was, 1)} before."
+            listed.push(move row)
+        } else { same += 1 }
+    }
+    let (solved, gone) = (0u64, 0u64)
+    let few = Vec.new<str>()
+    for i in 0..left.len() {
+        if !left[i] { continue }
+        let k = old.findings[i]
+        let missing = false
+        for w in k.who { if !here.contains(w.id) { missing = true; break } }
+        if missing { gone += 1; continue }
+        solved += 1
+        if few.len() < 20 {
+            let row = Fields.new()
+            row.put("kind", k.kind)
+            row.put("between", [w.id.clone() for w in k.who])
+            row.put("mm", kernel.check.tidied(k.mm, 10.0))
+            few.push(row.text())
+        }
+    }
+    found = move listed
+    let result = Fields.new()
+    result.put("name", name)
+    result.put("revision", old.revision)
+    result.put("new", new_count)
+    result.put("worse", worse)
+    result.put("same", same)
+    result.put("solved", solved)
+    result.put("gone", gone)
+    result.raw("solvedList", glb_list(few))
+    let unknown = [k.clone() for k in kinds if !old.kinds.contains(k)]
+    if !unknown.is_empty() { result.put("notLookedForThen", unknown) }
+    result.text()
+}

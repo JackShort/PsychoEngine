@@ -332,6 +332,27 @@ pub fn VegetationState.rebuild_derived_with_water<W: pe_plugin.WaterField>(
     s.provisional = false
 }
 
+pub fn VegetationState.rebuild_derived_with_services<O: world.PluginServices>(
+    mut s: VegetationState,
+    others: O,
+) {
+    s.gpu_instances = build_gpu_instances_with_services<O>(
+        s.config,
+        s.frame,
+        s.world_seed,
+        s.terrain_snapshot,
+        others,
+        s.water_y,
+        s.day,
+        s.stand_entities.view_of(),
+        s.plants.view_of(),
+        s.book,
+    )
+    s.gpu_instances_generation = s.gpu_instances_generation.wrapping_add(1u64)
+    s.rebuild_gpu_bend_sources()
+    s.provisional = false
+}
+
 pub fn VegetationState.rebuild_derived_plain(mut s: VegetationState) {
     s.rebuild_derived_with_water<NoWaterField>(Option<NoWaterField>.None)
 }
@@ -493,6 +514,21 @@ pub fn VegetationState.update_environment_coupling<A: pe_plugin.AtmosphereField>
     }
 }
 
+pub fn VegetationState.update_environment_coupling_services<O: world.PluginServices>(
+    mut s: VegetationState,
+    tick: u32,
+    stage: VegStage,
+    others: O,
+) {
+    let seconds = tick.to_f32() / SIM_HZ
+    let probe = pe_math.Vec3.new(0.0f32, 2.0f32, 0.0f32)
+    if world.PluginServices.air(others, probe, seconds) is .Some(atmo) {
+        s.update_environment_coupling<FixedAtmoField>(tick, stage, .Some(FixedAtmoField { sample: atmo }))
+    } else {
+        s.update_environment_coupling<NoAtmosphereField>(tick, stage, Option<NoAtmosphereField>.None)
+    }
+}
+
 pub fn VegetationState.snapshot_pre_physics_tramplers(
     mut s: VegetationState,
     physics: VegPhysics,
@@ -627,18 +663,19 @@ pub fn VegetationState.update_trampling_contacts(
     s.rebuild_gpu_bend_sources()
 }
 
-/// Core ecology pulse matching `sim.rs::VegetationState::pulse`, with native `VegTerrain`,
-/// `pe_plugin.AtmosphereField`, and `pe_plugin.WaterField` integration.
-pub fn VegetationState.pulse_with_fields<A: pe_plugin.AtmosphereField, W: pe_plugin.WaterField>(
+/// Core ecology pulse matching `sim.rs::VegetationState::pulse`, parameterized by live
+/// surface/weather/derived samplers so both `AtmosphereField`/`WaterField` callers and
+/// `world.PluginServices` callers share 100% of the ecology logic without duplication.
+pub fn VegetationState.pulse_with_samplers(
     mut s: VegetationState,
     tick: u32,
     seed: u32,
     stage: VegStage,
     physics: VegPhysics,
     poses: pe_codec.SortedMap<[f32; 3]>,
-    atmosphere: Option<A>,
-    water: Option<W>,
-) fails { VegError } {
+    sample_surf: |f32, f32, f32| -> SurfaceSample,
+    sample_air: |pe_math.Vec3, f32| -> WeatherSample,
+) -> bool fails { VegError } {
     s.tick = tick
     s.world_seed = seed
     s.terrain_snapshot = stage.terrain.clone_val()
@@ -672,11 +709,7 @@ pub fn VegetationState.pulse_with_fields<A: pe_plugin.AtmosphereField, W: pe_plu
     } else { false }
 
     if s.dirty == 0u32 && !due && same_roster {
-        if s.provisional {
-            s.rebuild_derived_with_water<W>(water)
-            s.sync_world_anchor()
-        }
-        return
+        return s.provisional
     }
 
     let days = if due { s.days } else { 0u32 }
@@ -719,12 +752,8 @@ pub fn VegetationState.pulse_with_fields<A: pe_plugin.AtmosphereField, W: pe_plu
     let air = Vec.with_capacity<WeatherSample>(n)
     for i in 0u64..n {
         let pos = positions[i]
-        let surf = SurfaceSample.sample_with_water<W>(stage.terrain, water, stage.water_y, pos[0u64], pos[2u64], seconds)
-        let weather = WeatherSample.sample_with_atmo<A>(
-            pe_math.Vec3.new(pos[0u64], pos[1u64], pos[2u64]), seconds, stage.weather, atmosphere,
-        )
-        land.push(surf)
-        air.push(weather)
+        land.push(sample_surf(pos[0u64], pos[2u64], seconds))
+        air.push(sample_air(pe_math.Vec3.new(pos[0u64], pos[1u64], pos[2u64]), seconds))
     }
 
     let changed: bool = if s.plants.len() != n {
@@ -750,7 +779,6 @@ pub fn VegetationState.pulse_with_fields<A: pe_plugin.AtmosphereField, W: pe_plu
             p = s.plants[i].clone_val()
             found_existing = true
         } else {
-            // Search active first, then dormant (matching Rust BTreeMap::entry().or_insert())
             let act_idx: i64 = -1i64
             for k in 0u64..s.plants.len() {
                 if s.plants[k].stable == inp.stable {
@@ -867,9 +895,59 @@ pub fn VegetationState.pulse_with_fields<A: pe_plugin.AtmosphereField, W: pe_plu
         remaining = remaining - dt
         if remaining == 0u32 { break }
     }
+    true
+}
 
-    s.rebuild_derived_with_water<W>(water)
-    s.sync_world_anchor()
+/// Core ecology pulse matching `sim.rs::VegetationState::pulse`, with native `VegTerrain`,
+/// `pe_plugin.AtmosphereField`, and `pe_plugin.WaterField` integration.
+pub fn VegetationState.pulse_with_fields<A: pe_plugin.AtmosphereField, W: pe_plugin.WaterField>(
+    mut s: VegetationState,
+    tick: u32,
+    seed: u32,
+    stage: VegStage,
+    physics: VegPhysics,
+    poses: pe_codec.SortedMap<[f32; 3]>,
+    atmosphere: Option<A>,
+    water: Option<W>,
+) fails { VegError } {
+    let need_rebuild = s.pulse_with_samplers(
+        tick, seed, stage, physics, poses,
+        |x: f32, z: f32, secs: f32| -> SurfaceSample {
+            SurfaceSample.sample_with_water<W>(stage.terrain, water, stage.water_y, x, z, secs)
+        },
+        |p: pe_math.Vec3, secs: f32| -> WeatherSample {
+            WeatherSample.sample_with_atmo<A>(p, secs, stage.weather, atmosphere)
+        },
+    )?
+    if need_rebuild {
+        s.rebuild_derived_with_water<W>(water)
+        s.sync_world_anchor()
+    }
+}
+
+/// Core ecology pulse using live sibling `world.PluginServices` (Atmosphere + Ocean).
+pub fn VegetationState.pulse_with_services<O: world.PluginServices>(
+    mut s: VegetationState,
+    tick: u32,
+    seed: u32,
+    stage: VegStage,
+    physics: VegPhysics,
+    poses: pe_codec.SortedMap<[f32; 3]>,
+    others: O,
+) fails { VegError } {
+    let need_rebuild = s.pulse_with_samplers(
+        tick, seed, stage, physics, poses,
+        |x: f32, z: f32, secs: f32| -> SurfaceSample {
+            SurfaceSample.sample_with_services<O>(stage.terrain, others, stage.water_y, x, z, secs)
+        },
+        |p: pe_math.Vec3, secs: f32| -> WeatherSample {
+            WeatherSample.sample_with_services<O>(p, secs, stage.weather, others)
+        },
+    )?
+    if need_rebuild {
+        s.rebuild_derived_with_services<O>(others)
+        s.sync_world_anchor()
+    }
 }
 
 /// Full tick step (pre_physics + post_physics) with optional `AtmosphereField` and `WaterField`.
@@ -1005,6 +1083,26 @@ pub fn VegetationState.execute_query_with_fields<A: pe_plugin.AtmosphereField, W
     if method == "plant" { return s.query_plant(args) }
     if method == "site" { return s.query_site<A, W>(args, tick, stage, atmosphere, water)? }
     if method == "survey" { return s.query_survey<W>(args, tick, stage, water)? }
+    if method == "bend" { return s.query_bend(args)? }
+    fail veg_err("unknown plugin query vegetation.${method}")
+}
+
+pub fn VegetationState.execute_query_with_services<O: world.PluginServices>(
+    s: VegetationState,
+    method: str,
+    args: std.json.Value,
+    tick: u32,
+    stage: VegStage,
+    others: O,
+) -> std.json.Value fails { VegError } {
+    if method == "page" { return s.query_page(args) }
+    if method == "progress" { return s.query_progress() }
+    if method == "phenotype" { return s.query_phenotype(args) }
+    if method == "flow" { return s.query_flow() }
+    if method == "status" { return s.query_status() }
+    if method == "plant" { return s.query_plant(args) }
+    if method == "site" { return s.query_site_services<O>(args, tick, stage, others)? }
+    if method == "survey" { return s.query_survey_services<O>(args, tick, stage, others)? }
     if method == "bend" { return s.query_bend(args)? }
     fail veg_err("unknown plugin query vegetation.${method}")
 }
@@ -1566,6 +1664,87 @@ pub fn VegetationState.query_survey<W: pe_plugin.WaterField>(
     for i in 0u64..pts.len() {
         let pt = pts[i]
         let land = SurfaceSample.sample_with_water<W>(stage.terrain, water, stage.water_y, pt[0u64], pt[1u64], seconds)
+        let h = habitat(land, air, s.climate, s.day)
+        biomes.push(ju32(h.biome))
+        scores.push(jvec4(h.scores))
+    }
+    let o = JObj.new()
+    o.put("biomes", jlist(move biomes))
+    o.put("scores", jlist(move scores))
+    o.build()
+}
+
+pub fn VegetationState.query_site_services<O: world.PluginServices>(
+    s: VegetationState,
+    args: std.json.Value,
+    tick: u32,
+    stage: VegStage,
+    others: O,
+) -> std.json.Value fails { VegError } {
+    let xz = arg_vec2(args, "point", [0.0f32, 0.0f32])
+    if !valid_vec2(xz, -10_000.0f32, 10_000.0f32) {
+        fail veg_err("vegetation.site point must be finite XZ within +/-10000 m")
+    }
+    let seconds = tick.to_f32() / SIM_HZ
+    let land = SurfaceSample.sample_with_services<O>(stage.terrain, others, stage.water_y, xz[0u64], xz[1u64], seconds)
+    let air = WeatherSample.sample_with_services<O>(
+        pe_math.Vec3.new(xz[0u64], land.height + 1.0f32, xz[1u64]), seconds, stage.weather, others,
+    )
+    let h = habitat(land, air, s.climate, s.day)
+    let o = JObj.new()
+    o.put("ground", jbool(land.ground))
+    o.put("biome", ju32(h.biome))
+    o.put("height", jf32(h.height))
+    o.put("slope", jf32(h.slope))
+    o.put("temperature", jf32(h.temperature))
+    o.put("rain", jf32(h.rain))
+    o.put("sun", jf32(h.sun))
+    o.put("soil", jf32(h.soil))
+    o.put("flood", jf32(h.flood))
+    o.put("scores", jvec4(h.scores))
+    o.build()
+}
+
+pub fn VegetationState.query_survey_services<O: world.PluginServices>(
+    s: VegetationState,
+    args: std.json.Value,
+    tick: u32,
+    stage: VegStage,
+    others: O,
+) -> std.json.Value fails { VegError } {
+    let pts = Vec.new<[f32; 2]>()
+    if jget(args, "points") is .Some(.List { items }) {
+        if items.len() > MAX_PLOTS {
+            fail veg_err("vegetation.survey accepts at most MAX_PLOTS points")
+        }
+        for i in 0u64..items.len() {
+            match items[i] {
+                .List { items: pair } => {
+                    if pair.len() == 2u64 {
+                        let x = pair[0u64].as_f64().unwrap_or(0.0).to_f32()
+                        let z = pair[1u64].as_f64().unwrap_or(0.0).to_f32()
+                        if !valid_range(x, -10_000.0f32, 10_000.0f32) || !valid_range(z, -10_000.0f32, 10_000.0f32) {
+                            fail veg_err("vegetation.survey point out of +/-10000 m range")
+                        }
+                        pts.push([x, z])
+                    } else {
+                        pts.push([0.0f32, 0.0f32])
+                    }
+                }
+                _ => pts.push([0.0f32, 0.0f32])
+            }
+        }
+    }
+    while pts.len() < 16u64 {
+        pts.push([0.0f32, 0.0f32])
+    }
+    let seconds = tick.to_f32() / SIM_HZ
+    let air = WeatherSample.default()
+    let biomes = Vec.with_capacity<std.json.Value>(pts.len())
+    let scores = Vec.with_capacity<std.json.Value>(pts.len())
+    for i in 0u64..pts.len() {
+        let pt = pts[i]
+        let land = SurfaceSample.sample_with_services<O>(stage.terrain, others, stage.water_y, pt[0u64], pt[1u64], seconds)
         let h = habitat(land, air, s.climate, s.day)
         biomes.push(ju32(h.biome))
         scores.push(jvec4(h.scores))

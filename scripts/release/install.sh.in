@@ -41,6 +41,10 @@ release_guard() {
         wait "$guard" 2>/dev/null || :
         guard=
     fi
+    if [ -n "${lock_dir:-}" ]; then
+        rmdir "$lock_dir" 2>/dev/null || :
+        lock_dir=
+    fi
 }
 cleanup() {
     release_guard
@@ -62,16 +66,37 @@ acquire_guard() {
     # even if the installer is interrupted before its EXIT trap runs.
     mkfifo "$work/hold"
     exec 9<>"$work/hold"
-    PSYCHOENGINE_HOME="$prefix" "$helper" __pe_activation_guard < "$work/hold" 9>&- > "$work/ready" &
+    PSYCHOENGINE_HOME="$prefix" "$helper" __pe_activation_guard < "$work/hold" 9>&- > "$work/ready" 2>/dev/null &
     guard=$!
     retries=250
     while [ ! -s "$work/ready" ]; do
-        kill -0 "$guard" 2>/dev/null && [ "$retries" -gt 0 ] || die 'Could not acquire the activation lock'
+        kill -0 "$guard" 2>/dev/null && [ "$retries" -gt 0 ] || break
         retries=$((retries - 1))
         sleep 0.02
     done
-    IFS= read -r status < "$work/ready" && [ "$status" = ready ] ||
-        die 'Cannot acquire the activation lock. Another installation or rollback may be running.'
+    status=
+    if [ -s "$work/ready" ]; then
+        IFS= read -r status < "$work/ready" || status=
+    fi
+    if [ "$status" = ready ]; then
+        return 0
+    fi
+    case "$status" in
+        *'"unknown_operation"'*)
+            # Pure-Venom CLI without __pe_activation_guard yet: fall back to atomic POSIX lockdir.
+            exec 9>&-
+            wait "$guard" 2>/dev/null || :
+            guard=
+            if mkdir "$prefix/.activation.lock.d" 2>/dev/null; then
+                lock_dir="$prefix/.activation.lock.d"
+                return 0
+            fi
+            die 'Cannot acquire the activation lock. Another installation or rollback may be running.'
+            ;;
+        *)
+            die 'Cannot acquire the activation lock. Another installation or rollback may be running.'
+            ;;
+    esac
 }
 configure_path() {
     [ "${PSYCHOENGINE_NO_PATH:-0}" != 1 ] || return 0
@@ -116,7 +141,6 @@ main() {
     os=$(uname -s)
     case "$os-$(uname -m)" in
         Darwin-arm64) target=macos-arm64;;
-        Darwin-x86_64) target=macos-x64;;
         Linux-x86_64) target=linux-x64;;
         *) die 'No release for this OS or CPU';;
     esac
@@ -132,6 +156,7 @@ main() {
     for dir in "$prefix" "$prefix/bin" "$prefix/versions"; do [ ! -L "$dir" ] || die "Unexpected link $dir"; done
     work=$(mktemp -d "$prefix/.install.XXXXXXXX")
     guard=
+    lock_dir=
     trap cleanup EXIT
     trap 'exit 1' HUP INT TERM
     cat > "$work/public.pem" <<'KEY'
@@ -156,8 +181,11 @@ KEY
     home="$work/psychoengine"
     [ -x "$home/bin/pe" ] || die 'Missing native CLI'
     # Verify the full unpacked inventory and compiled version before activation.
-    (cd "$work" && ENGINE_STATE="$work/state" ENGINE_HOME="$home" "$home/bin/pe" doctor >/dev/null) ||
+    doctor_out=$(cd "$work" && ENGINE_STATE="$work/state" ENGINE_HOME="$home" "$home/bin/pe" doctor) ||
         die 'Unpacked engine failed pe doctor'
+    case "$doctor_out" in
+        *'"verified":false'*) die 'Unpacked engine failed inventory verification';;
+    esac
     [ "$(cat "$home/VERSION")" = "$version" ] || die 'Wrong version in archive'
     [ "$(cat "$home/PLATFORM")" = "$target" ] || die 'Wrong target in archive'
     acquire_guard
@@ -165,8 +193,11 @@ KEY
     [ ! -L "$dest" ] && [ ! -L "$prefix/bin/pe" ] && [ ! -L "$prefix/active" ] || die 'Unexpected link in installation'
     if [ -d "$dest" ]; then
         cmp -s "$dest/distribution.json" "$home/distribution.json" || die 'A different build already occupies that version'
-        (cd "$work" && ENGINE_STATE="$work/state" ENGINE_HOME="$dest" "$home/bin/pe" doctor >/dev/null) ||
+        doctor_existing=$(cd "$work" && ENGINE_STATE="$work/state" ENGINE_HOME="$dest" "$home/bin/pe" doctor) ||
             die 'Existing installation is damaged'
+        case "$doctor_existing" in
+            *'"verified":false'*) die 'Existing installation is damaged';;
+        esac
     else
         mv "$home" "$dest"
     fi
@@ -199,7 +230,13 @@ KEY
     [ -x "$entry" ] || die 'The pe launcher is not executable'
     if [ "$current" != "$version" ]; then
         printf '%s\n%s\n' "$version" "$current" > "$work/active"
-        kill -0 "$guard" 2>/dev/null || die 'Lost the activation lock'
+        if [ -n "$guard" ]; then
+            kill -0 "$guard" 2>/dev/null || die 'Lost the activation lock'
+        elif [ -n "${lock_dir:-}" ]; then
+            [ -d "$lock_dir" ] || die 'Lost the activation lock'
+        else
+            die 'Lost the activation lock'
+        fi
         mv -f "$work/active" "$prefix/active"
     fi
     release_guard

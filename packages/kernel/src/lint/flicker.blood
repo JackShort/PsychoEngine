@@ -1,0 +1,96 @@
+/// Measure coplanar exposed areas in world units. Separate coincident planes
+/// are reported independently so the caller can choose one visible to players.
+namespace kernel.lint
+
+priv const PLANE: f64 = 2.0e-4
+priv const LEAN: f64 = 0.99999
+priv const PLANES: u64 = 64
+
+@derive(Copy)
+pub struct Flicker {
+    pub area: f64
+    pub at: DVec3
+    pub normal: DVec3
+    largest: f64
+}
+
+priv fn shared(s: [DVec3; 3], t: [DVec3; 3], n: DVec3) -> Option<kernel.check.Patch> {
+    let piece: Vec<DVec3> = [t[0], t[1], t[2]]
+    for k in 0..3 {
+        let (a, b) = (s[k], s[(k + 1) % 3])
+        let side = |p: DVec3| -> f64 { (b - a).cross(p - a).dot(n) }
+        let next = Vec.new<DVec3>()
+        for i in 0..piece.len() {
+            let (p, q) = (piece[i], piece[(i + 1) % piece.len()])
+            let (d, e) = (side(p), side(q))
+            if d >= 0.0 { next.push(p) }
+            if d > 0.0 && e < 0.0 || d < 0.0 && e > 0.0 { next.push(kernel.lerp(p, q, d / (d - e))) }
+        }
+        piece = move next
+        if piece.len() < 3 { return .None }
+    }
+    let area = 0.0
+    let sum = DVec3.ZERO
+    for i in 1..piece.len() - 1 { area += (piece[i] - piece[0]).cross(piece[i + 1] - piece[0]).dot(n) * 0.5 }
+    for p in piece { sum = sum + p }
+    if area > 1.0e-9 { .Some(kernel.check.Patch { area, middle: kernel.over(sum, piece.len().to_f64()) }) } else { .None }
+}
+
+priv fn flush(a: kernel.check.Body, b: kernel.check.Body, place: kernel.Affine, mut out: Vec<Flicker>, mut left: u64) {
+    let walk = kernel.check.Walk.new(a, b, place, PLANE)
+    while walk.next(a, b) is .Some(pair) {
+        let (m, n) = (a.nodes[pair[0]], b.nodes[pair[1]])
+        if m.count == 0 || n.count == 0 { walk.enter(a, b, pair); continue }
+        for ai in m.first..m.first + m.count {
+            let i = a.order[ai]
+            let normal = a.normals[i.to_u64()]
+            for bj in n.first..n.first + n.count {
+                left -= 1
+                if left == 0 { return }
+                let j = b.order[bj]
+                if normal.dot(place.vector(b.normals[j.to_u64()])) < LEAN { continue }
+                let (s, t) = (a.corners(i), b.corners(j))
+                let on = true
+                for k in 0..3 {
+                    t[k] = place.point(t[k])
+                    if std.f64.abs((t[k] - s[0]).dot(normal)) > PLANE { on = false; break }
+                }
+                if !on { continue }
+                let .Some(patch) = shared(s, t, normal) else { continue }
+                let mut_at = out.len()
+                for k in 0..out.len() {
+                    if out[k].normal.dot(normal) > LEAN && std.f64.abs((out[k].at - patch.middle).dot(normal)) < 2.0 * PLANE {
+                        mut_at = k
+                        break
+                    }
+                }
+                if mut_at < out.len() {
+                    out[mut_at].area += patch.area
+                    if patch.area > out[mut_at].largest {
+                        out[mut_at].largest = patch.area
+                        out[mut_at].at = patch.middle
+                    }
+                } else if out.len() < PLANES {
+                    out.push(Flicker { area: patch.area, at: patch.middle, normal, largest: patch.area })
+                }
+            }
+        }
+    }
+}
+
+/// None means that the triangle work budget was exceeded.
+pub fn flicker(a: Shape, pa: kernel.Affine, b: Shape, pb: kernel.Affine, most: u64) -> Option<Vec<Flicker>> {
+    let place = pa.inverse().mul(pb)
+    let pairs = couples(a, b, place, PLANE, true)
+    let out = Vec.new<Flicker>()
+    let left = std.num.max(most, 1u64)
+    while pairs.more() is .Some(pair) {
+        flush(a.bodies[pair[0]], b.bodies[pair[1]], place, mut out, mut left)
+        if left == 0 { return .None }
+    }
+    for k in 0..out.len() {
+        out[k].at = pa.point(out[k].at)
+        out[k].normal = pa.vector(out[k].normal)
+    }
+    .Some(move out)
+}

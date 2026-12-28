@@ -39,6 +39,37 @@ test "the shaders find the ground behind the light list" {
     assert WGSL_TRACE.contains("const FLOOR_CELLS:u32=${RELIEF_CELLS}u;")
 }
 
+test "streamed probe squares follow the layer under the eye and negative map columns" {
+    let t = world.Terrain.flat(0.0f32)
+    let window = world.GroundWindow {
+        origin: world.CellCoord.new(-1i32, 0i32, 0i32), span: 3u32, spacing: 1.0f32
+        tiles: world.WindowTilesConfig.default(), streamed: true
+        extent: .Some(world.StreamExtent {
+            min: world.CellCoord.new(-8i32, 0i32, -8i32), max: world.CellCoord.new(8i32, 2i32, 8i32)
+        })
+        named: [], labels: [], indices: [], sources: [world.Terrain.flat(2.0f32)], trails: []
+    }
+    t.field = .Some(world.HeightField {
+        columns: 2u64, rows: 2u64, spacing: 1.0f32, origin: [0.0f32, 0.0f32]
+        cm: Vec.filled<i16>(4u64, 0i16), window: .Some(move window)
+    })
+    assert world.window_column(-17i64, 32i64) == -1i32
+    assert world.window_column(-16i64, 32i64) == 0i32
+    let ground = bare_ground()
+    ground.cells = streamed_ground(t, pe_math.vec3(0.0f32, 33.5f32, 0.0f32))
+    let .Some(at) = ground.cells else { assert false; return }
+    assert at.layer == 1i32 && at.size == 32u32
+    let (r, all) = Relief.new(t, ground)
+    let middle = 64u64 * RELIEF_SIDE + 64u64
+    assert all[middle] == 34.0f32 && all[RELIEF_CELLS + middle] == 34.0f32
+    assert !r.settle(ground.cells)
+    ground.cells = streamed_ground(t, pe_math.vec3(0.0f32, 10.0f32, 0.0f32))
+    assert r.settle(ground.cells)
+    let rows = r.follow(pe_math.Vec3.zero(), t, ground, true)
+    assert rows.len() == 4u64
+    assert rows[0u64].values[middle] == 2.0f32
+}
+
 test "a walk moves the wide square over several frames and a jump at once" {
     let terrain = world.Terrain.default()
     let ground = bare_ground()

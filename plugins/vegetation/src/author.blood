@@ -1901,33 +1901,21 @@ pub impl pe_plugin.AuthorPlugin for VegetationAuthorPlugin {
             return jencode_canonical(r)
         }
 
-        // Reconstruct project view from `ctx.plugin_configs`
-        let proj = VegProject.flat()
-        if ctx.plugin_configs.get_view("vegetation") is .Some(raw_cfg) {
-            if (try parse_json_str(raw_cfg)) is .Ok(v) {
-                let _ = proj.plugin_configs.insert("vegetation", move v)
-            }
-        }
-
-        if cmd == "vegetation.configure" {
+        // Project authoring & live inspection commands backed by real `AuthorCtx` records
+        // (`game.json` & `scenes/<scene>.scene.json`, 1:1 with `origin/main:plugins/vegetation/src/author.rs`).
+        if cmd == "vegetation.configure" || cmd == "vegetation.clear" {
             ctx.require_grant(.Stage, cmd)?
-            let details = apply_vegetation_edit(mut proj, "vegetation.configure", args) catch {
-                e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+            let .Some(game_txt) = ctx.record("game.json")? else {
+                fail pe_plugin.refused("missing_record", "game.json not found in project", "{}")
             }
-            if proj.plugin_configs.get_view("vegetation") is .Some(v) {
-                let _ = ctx.plugin_configs.insert("vegetation", jencode_canonical(v))
+            let game_val = parse_json_str(game_txt) catch {
+                e => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in game.json: ${e.message}" }
             }
-            let out = JObj.new()
-            out.put("revision", jstr(ctx.revision))
-            out.put("details", move details)
-            return jencode_canonical(out.build())
-        }
-        if cmd == "vegetation.clear" {
-            ctx.require_grant(.Stage, cmd)?
-            let details = apply_vegetation_edit(mut proj, "vegetation.clear", args) catch {
-                e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
-            }
-            let _ = ctx.plugin_configs.remove("vegetation")
+            let scene_name = veg_scene_name_for_level(game_val, args)?
+            let scene_opt = veg_load_scene_record_opt(mut ctx, scene_name)?
+            let (updated_game, details) = apply_vegetation_game_edit(game_val, scene_opt, cmd, args)?
+            let encoded = jencode_canonical(updated_game)
+            ctx.write("game.json", encoded)
             let out = JObj.new()
             out.put("revision", jstr(ctx.revision))
             out.put("details", move details)
@@ -1935,6 +1923,15 @@ pub impl pe_plugin.AuthorPlugin for VegetationAuthorPlugin {
         }
         if cmd == "vegetation.inspect" {
             ctx.require_grant(.Read, cmd)?
+            let .Some(game_txt) = ctx.record("game.json")? else {
+                fail pe_plugin.refused("missing_record", "game.json not found in project", "{}")
+            }
+            let game_val = parse_json_str(game_txt) catch {
+                e => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in game.json: ${e.message}" }
+            }
+            let scene_name = veg_scene_name_for_level(game_val, args)?
+            let scene_opt = veg_load_scene_record_opt(mut ctx, scene_name)?
+            let proj = build_veg_project_from_records(game_val, scene_opt)?
             let r = inspect_authored(proj, ctx.revision) catch {
                 e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
             }
@@ -1942,6 +1939,15 @@ pub impl pe_plugin.AuthorPlugin for VegetationAuthorPlugin {
         }
         if cmd == "vegetation.site" {
             ctx.require_grant(.Read, cmd)?
+            let .Some(game_txt) = ctx.record("game.json")? else {
+                fail pe_plugin.refused("missing_record", "game.json not found in project", "{}")
+            }
+            let game_val = parse_json_str(game_txt) catch {
+                e => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in game.json: ${e.message}" }
+            }
+            let scene_name = veg_scene_name_for_level(game_val, args)?
+            let scene_opt = veg_load_scene_record_opt(mut ctx, scene_name)?
+            let proj = build_veg_project_from_records(game_val, scene_opt)?
             let r = site_authored(proj, ctx.revision, args) catch {
                 e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
             }
@@ -1949,20 +1955,223 @@ pub impl pe_plugin.AuthorPlugin for VegetationAuthorPlugin {
         }
         if cmd == "vegetation.query" {
             ctx.require_grant(.Execute, cmd)?
-            let st: Option<VegetationState> = match proj.plugin_configs.get_view("vegetation") {
-                .Some(v) => {
-                    match try VegetationConfig.from_json(v) {
-                        .Ok(cfg) => match try VegetationState.from_project(proj, move cfg, 1u32) {
-                            .Ok(s) => .Some(move s)
-                            .Err(_) => .None
+            let .Some(game_txt) = ctx.record("game.json")? else {
+                fail pe_plugin.refused("missing_record", "game.json not found in project", "{}")
+            }
+            let game_val = parse_json_str(game_txt) catch {
+                e => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in game.json: ${e.message}" }
+            }
+            let scene_name = veg_scene_name_for_level(game_val, args)?
+            let scene_opt = veg_load_scene_record_opt(mut ctx, scene_name)?
+            let proj = build_veg_project_from_records(game_val, scene_opt)?
+            let seed = jget(game_val, "seed").unwrap_or(ju32(1u32)).as_u64().unwrap_or(1u64).to_u32()
+            let st: Option<VegetationState> = match VegetationConfig.from_project(proj) catch {
+                e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+            } {
+                .Some(cfg) => {
+                    let s = VegetationState.from_project(proj, move cfg, seed) catch {
+                        e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+                    }
+                    .Some(move s)
+                }
+                .None => {
+                    if VegetationConfig.is_project_active(proj) {
+                        let s = VegetationState.from_project(proj, VegetationConfig.default(), seed) catch {
+                            e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
                         }
-                        .Err(_) => .None
+                        .Some(move s)
+                    } else {
+                        .None
                     }
                 }
-                .None => .None
             }
             return jencode_canonical(query_live_state(st, 0u32))
         }
         fail pe_plugin.PluginError.UnknownMethod { plugin: "vegetation", method: cmd.clone() }
     }
+}
+
+// ============================================================================
+// Project Record Helpers (`AuthorCtx` -> `game.json` & `scenes/<scene>.scene.json`)
+// ============================================================================
+
+priv fn veg_check_level_in_game(game_val: std.json.Value, args: std.json.Value) -> Option<str> fails { pe_plugin.PluginError } {
+    let .Some(lv) = jget(args, "level") else { return .None }
+    if lv.is_null() { return .None }
+    let .Some(level_id) = lv.as_str() else {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "level must be a string" }
+    }
+    let play = jget(game_val, "play").unwrap_or(jnull())
+    let levels = jget(play, "levels").unwrap_or(jnull())
+    let scenes = jget(levels, "scenes").unwrap_or(jnull())
+    if !scenes.is_object() {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "set level.configure first" }
+    }
+    let .Some(scene_val) = jget(scenes, level_id) else {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "unknown level ${level_id}" }
+    }
+    match scene_val.as_str() {
+        .Some(sname) => .Some(sname.clone())
+        .None => fail pe_plugin.PluginError.ValidationFailed { reason: "unknown level ${level_id}" }
+    }
+}
+
+priv fn veg_scene_name_for_level(game_val: std.json.Value, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    match veg_check_level_in_game(game_val, args)? {
+        .Some(s) => s
+        .None => match jget(game_val, "scene") {
+            .Some(.Str { value }) => value.clone()
+            _ => "main"
+        }
+    }
+}
+
+priv fn veg_load_scene_record_opt(mut ctx: pe_plugin.AuthorCtx, scene_name: str) -> Option<std.json.Value> fails { pe_plugin.PluginError } {
+    match ctx.record("scenes/${scene_name}.scene.json")? {
+        .Some(stxt) => {
+            let sv = parse_json_str(stxt) catch {
+                e => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in scenes/${scene_name}.scene.json: ${e.message}" }
+            }
+            .Some(move sv)
+        }
+        .None => .None
+    }
+}
+
+priv fn read_scene_veg_comp_json(ent: std.json.Value, kind: str) -> Option<std.json.Value> {
+    let comps = jget(ent, "components").unwrap_or(jnull())
+    let key = "vegetation.${kind}"
+    if jget(comps, "PluginData") is .Some(pd) {
+        if jget(pd, key) is .Some(v) { return .Some(v) }
+    }
+    if jget(comps, "Extensions") is .Some(ext) {
+        if jget(ext, "vegetation") is .Some(vo) {
+            if jget(vo, kind) is .Some(v) { return .Some(v) }
+        }
+    }
+    .None
+}
+
+priv fn parse_real_terrain_from_game(game_val: std.json.Value) -> VegTerrain fails { pe_plugin.PluginError } {
+    let .Some(tval) = jget(game_val, "terrain") else {
+        return VegTerrain.valley()
+    }
+    if tval.is_null() { return VegTerrain.valley() }
+    let ttxt = jencode_canonical(tval)
+    match world.Terrain.from_text(ttxt) {
+        .Ok(t) => VegTerrain.of_world(t)
+        .Err(issues) => {
+            let msg = if issues.is_empty() { "invalid game.terrain" } else { issues[0u64].message.clone() }
+            fail pe_plugin.PluginError.ValidationFailed { reason: msg }
+        }
+    }
+}
+
+priv fn parse_veg_stage_weather_from_game(game_val: std.json.Value) -> (f32, f32, VegStageWeather) {
+    let w = VegStageWeather.default()
+    let water_y = 0.0f32
+    let rain = 0.0f32
+    let .Some(env) = jget(game_val, "environment") else { return (water_y, rain, w) }
+    if jget(env, "waterY") is .Some(v) && v.as_f64() is .Some(x) { water_y = x.to_f32() }
+    if jget(env, "rain") is .Some(v) && v.as_f64() is .Some(x) { rain = x.to_f32(); w.rain = rain }
+    if jget(env, "clouds") is .Some(v) && v.as_f64() is .Some(x) { w.clouds = x.to_f32() }
+    if jget(env, "wind") is .Some(v) && v.as_f64() is .Some(x) { w.wind = x.to_f32() }
+    if jget(env, "sunStrength") is .Some(v) && v.as_f64() is .Some(x) { w.sun_strength = x.to_f32() }
+    if jget(env, "sun") is .Some(.List { items }) && items.len() == 3u64 {
+        w.sun = [
+            items[0u64].as_f64().unwrap_or(0.0).to_f32(),
+            items[1u64].as_f64().unwrap_or(1.0).to_f32(),
+            items[2u64].as_f64().unwrap_or(0.0).to_f32(),
+        ]
+    }
+    if jget(env, "atmosphere") is .Some(atmo) {
+        if jget(atmo, "snow") is .Some(v) && v.as_f64() is .Some(x) { w.snow = x.to_f32() }
+        if jget(atmo, "wetness") is .Some(v) && v.as_f64() is .Some(x) { w.wetness = .Some(x.to_f32()) }
+        if jget(atmo, "snowCover") is .Some(v) && v.as_f64() is .Some(x) { w.snow_cover = .Some(x.to_f32()) }
+    }
+    (water_y, rain, w)
+}
+
+/// Construct a real `VegProject` from raw `game.json` and `scenes/<scene>.scene.json` records,
+/// including real `world.Terrain` (`Valley`/`Hills`/`Island`/`HeightField`/`Brush`/`Trail`)!
+pub fn build_veg_project_from_records(
+    game_val: std.json.Value,
+    scene_opt: Option<std.json.Value>,
+) -> VegProject fails { pe_plugin.PluginError } {
+    if !game_val.is_object() {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "game.json must be a JSON object" }
+    }
+    let terrain = parse_real_terrain_from_game(game_val)?
+    let (water_y, rain, weather) = parse_veg_stage_weather_from_game(game_val)
+    let proj = VegProject {
+        plugin_configs: pe_codec.SortedMap.new<std.json.Value>()
+        entities: Vec.new<VegEntity>()
+        terrain: move terrain
+        water_y
+        rain
+        weather
+        level_ids: Vec.new<str>()
+    }
+    if jget(game_val, "pluginConfigs") is .Some(pcfgs) {
+        if jget(pcfgs, "vegetation") is .Some(vcfg) {
+            let _ = proj.plugin_configs.insert("vegetation", move vcfg)
+        }
+    }
+    if jget(jget(jget(game_val, "play").unwrap_or(jnull()), "levels").unwrap_or(jnull()), "scenes") is .Some(.Object { keys, .. }) {
+        for i in 0u64..keys.len() { proj.level_ids.push(keys[i].clone()) }
+    }
+    if scene_opt is .Some(scene_val) {
+        if jget(scene_val, "entities") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                let e = items[i]
+                let eid = match jget(e, "id") { .Some(.Str { value }) => value.clone(), _ => "" }
+                let comps = jget(e, "components").unwrap_or(jobj_empty())
+                let tr = jget(comps, "Transform").unwrap_or(jobj_empty())
+                let pos: [f32; 3] = match jget(tr, "translation") {
+                    .Some(.List { items: t }) => if t.len() == 3u64 {
+                        [
+                            t[0u64].as_f64().unwrap_or(0.0).to_f32(),
+                            t[1u64].as_f64().unwrap_or(0.0).to_f32(),
+                            t[2u64].as_f64().unwrap_or(0.0).to_f32(),
+                        ]
+                    } else { [0.0f32, 0.0f32, 0.0f32] }
+                    _ => [0.0f32, 0.0f32, 0.0f32]
+                }
+                let ve = VegEntity.new(eid, pos)
+                if read_scene_veg_comp_json(e, "Plot") is .Some(v) { ve.with_component(COMP_PLOT, move v) }
+                if read_scene_veg_comp_json(e, "Stand") is .Some(v) { ve.with_component(COMP_STAND, move v) }
+                if read_scene_veg_comp_json(e, "Trampler") is .Some(v) { ve.with_component(COMP_TRAMPLER, move v) }
+                proj.entities.push(move ve)
+            }
+        }
+    }
+    proj
+}
+
+/// Applies `vegetation.configure` or `vegetation.clear` to `game.json` and validates against
+/// real scene records (1:1 with `origin/main:plugins/vegetation/src/author.rs::apply_vegetation_edit`).
+pub fn apply_vegetation_game_edit(
+    game_val: std.json.Value,
+    scene_opt: Option<std.json.Value>,
+    op: str,
+    args: std.json.Value,
+) -> (std.json.Value, std.json.Value) fails { pe_plugin.PluginError } {
+    let proj = build_veg_project_from_records(game_val, scene_opt)?
+    let details = apply_vegetation_edit(mut proj, op, args) catch {
+        e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
+    }
+    let updated_game = jclone(game_val)
+    let pcfgs = jget(updated_game, "pluginConfigs").unwrap_or(jobj_empty())
+    if !pcfgs.is_object() {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "game.pluginConfigs must be a JSON object" }
+    }
+    if op == "vegetation.configure" {
+        if proj.plugin_configs.get_view("vegetation") is .Some(v) {
+            jset(mut pcfgs, "vegetation", jclone(v))
+        }
+    } else if op == "vegetation.clear" {
+        let _ = jremove(mut pcfgs, "vegetation")
+    }
+    jset(mut updated_game, "pluginConfigs", move pcfgs)
+    (updated_game, details)
 }

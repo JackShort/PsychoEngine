@@ -1,0 +1,113 @@
+/// Join face corners across smooth manifold edges. A duplicate UV or colour
+/// at a seam keeps the same normal until a hard edge separates the faces.
+namespace pe_modeler
+
+@derive(Copy,Eq,Hash)
+priv struct MeshPoint {
+    x:u32
+    y:u32
+    z:u32
+}
+
+priv fn mesh_bits(x:f64)->u32 {if x==0.0 {0u32} else {x.to_f32().to_bits()}}
+
+priv fn mesh_point_ids(positions:[DVec3])->Vec<u32> {
+    let unique=Map.new<MeshPoint,u32>()
+    let points=Vec.with_capacity<u32>(positions.len())
+    for p in positions {
+        let key=MeshPoint{x:mesh_bits(p.x),y:mesh_bits(p.y),z:mesh_bits(p.z)}
+        if unique.get_cloned(key) is .Some(index) {points.push(index)}
+        else {
+            let index=points.len().to_u32()
+            unique.insert(key,index)
+            points.push(index)
+        }
+    }
+    points
+}
+
+priv fn mesh_edge(x:u32,y:u32)->u64 {
+    (std.num.min(x,y).to_u64()<<32u64)|std.num.max(x,y).to_u64()
+}
+
+@derive(Copy)
+priv struct SmoothEdge {
+    left:u64
+    right:Option<u64> = .None
+    tangled:bool = false
+}
+
+priv fn mesh_root(mut roots:Vec<u64>,at:u64)->u64 {
+    let x=at
+    while roots[x]!=x {
+        roots[x]=roots[roots[x]]
+        x=roots[x]
+    }
+    x
+}
+
+priv fn mesh_next(c:u64)->u64 {if c%3==2 {c-2} else {c+1}}
+
+priv fn mesh_frame(points:[u32],positions:[DVec3],indices:[u32],remain:[u64],turn:f64,hard:[u32])->(Vec<u64>,Vec<DVec3>) {
+    let cuts=Map.new<u64,bool>()
+    for k in 0..hard.len()/2 {
+        cuts.insert(mesh_edge(points[hard[2*k].to_u64()],points[hard[2*k+1].to_u64()]),true)
+    }
+    let edges=Map.new<u64,SmoothEdge>()
+    let faces=Vec.filled<DVec3>(indices.len()/3,DVec3.ZERO)
+    let roots=[c for c in 0..indices.len()]
+    for t in remain {
+        let p=positions[indices[3*t].to_u64()]
+        let q=positions[indices[3*t+1].to_u64()]
+        let r=positions[indices[3*t+2].to_u64()]
+        faces[t]=kernel.normalize_or(DVec3.cross(q-p,r-p),DVec3.ZERO)
+        for i in 0..3 {
+            let c=3*t+i
+            let a=points[indices[c].to_u64()]
+            let b=points[indices[mesh_next(c)].to_u64()]
+            let edge=mesh_edge(a,b)
+            if edges.get_cloned(edge) is .Some(old) {
+                let pair=old
+                if pair.right is .Some(_) || points[indices[pair.left].to_u64()]!=b {pair.tangled=true}
+                pair.right=.Some(c)
+                edges.insert(edge,pair)
+            } else {edges.insert(edge,SmoothEdge{left:c})}
+        }
+    }
+    let threshold=kernel.cos(turn*kernel.PI/180.0)
+    for i in 0..edges.len() {
+        let e=edges.values_view()[i]
+        if e.tangled {continue}
+        let .Some(b)=e.right else {continue}
+        let a=e.left
+        if hard.is_empty() {
+            if DVec3.dot(faces[a/3],faces[b/3])+1.0e-12<threshold {continue}
+        } else if cuts.contains(edges.keys_view()[i]) {continue}
+        for (left,right) in [(a,mesh_next(b)),(mesh_next(a),b)] {
+            let x=mesh_root(mut roots,left)
+            let y=mesh_root(mut roots,right)
+            roots[std.num.max(x,y)]=std.num.min(x,y)
+        }
+    }
+    let sums=Vec.filled<DVec3>(indices.len(),DVec3.ZERO)
+    for t in remain {
+        for i in 0..3 {
+            let c=3*t+i
+            let a=positions[indices[c].to_u64()]
+            let b=positions[indices[mesh_next(c)].to_u64()]
+            let d=positions[indices[mesh_next(mesh_next(c))].to_u64()]
+            let root=mesh_root(mut roots,c)
+            let angle=kernel.angle_between(b-a,d-a)
+            sums[root]=sums[root]+faces[t]*angle
+        }
+    }
+    for t in remain {
+        for k in 0..3 {
+            let c=3*t+k
+            let root=mesh_root(mut roots,c)
+            roots[c]=root
+            sums[c]=kernel.normalize_or(sums[root],kernel.normalize_or(faces[t],DVec3.Y))
+        }
+    }
+    (move roots,move sums)
+}

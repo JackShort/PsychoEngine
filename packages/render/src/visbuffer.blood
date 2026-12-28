@@ -275,24 +275,75 @@ pub fn oct_decode_normal(o: pe_math.Vec2) -> pe_math.Vec3 {
 }
 
 // ---------------------------------------------------------------------------
-// Portable VisBuffer Compute + Resolve Pass Descriptors over `pe-gpu-abi`
+// Portable VisBuffer Compute + Resolve Pipelines (`vis_raster.wgsl` + `main.wgsl::vis_resolve`)
 // ---------------------------------------------------------------------------
 
-pub const VIS_RASTER_BODY_WGSL: str = "struct SwCluster { first_index: u32, tri_count: u32, instance: u32, packed: u32 }\n@compute @workgroup_size(64) fn vis_raster_depth(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id.x; }\n@compute @workgroup_size(64) fn vis_raster_payload(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id.x; }\n@compute @workgroup_size(8, 8) fn vis_unpack(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id.xy; }\n@fragment fn vis_resolve(q: FullscreenQuad) -> @location(0) vec4<f32> { return vec4<f32>(q.uv, 0.0, 1.0); }\n"
+/// Links the real `vis_raster.wgsl` compute software rasterizer & unpack shader (zero stand-in WGSL).
+pub fn vis_raster_shader_wgsl() -> str fails { ShaderError } {
+    linked_text(WGSL_VIS_RASTER, TextOptions {})?
+}
+
+/// Links the real `main.wgsl` forward material shader containing `@fragment fn vis_resolve`
+/// (zero stand-in WGSL).
+pub fn vis_resolve_shader_wgsl() -> str fails { ShaderError } {
+    let fwd = forward_text(ForwardText {})?
+    let sig = Signals {}.link(fwd)?
+    linked_text(sig, TextOptions { lighting: true })?
+}
 
 pub struct VisBufferPipelines {
     pub width: u32
     pub height: u32
-    pub bgl: pe_gpu_abi.BindGroupLayout
-    pub pipe_layout: pe_gpu_abi.PipelineLayout
-    pub bg: pe_gpu_abi.BindGroup
+    pub frame_buf: pe_gpu_abi.Buffer
     pub sw_queue_buf: pe_gpu_abi.Buffer
     pub depth_buf: pe_gpu_abi.Buffer
     pub payload_buf: pe_gpu_abi.Buffer
-    pub gbuf0_tex: pe_gpu_abi.Texture
-    pub gbuf0_view: pe_gpu_abi.TextureView
-    pub gbuf1_tex: pe_gpu_abi.Texture
-    pub gbuf1_view: pe_gpu_abi.TextureView
+    pub resolve_args_buf: pe_gpu_abi.Buffer
+    pub vertices_buf: pe_gpu_abi.Buffer
+    pub indices_buf: pe_gpu_abi.Buffer
+    pub instances_buf: pe_gpu_abi.Buffer
+    pub joints_buf: pe_gpu_abi.Buffer
+    pub probes_buf: pe_gpu_abi.Buffer
+    pub surfaces_buf: pe_gpu_abi.Buffer
+    pub nodes_buf: pe_gpu_abi.Buffer
+    pub lamps_buf: pe_gpu_abi.Buffer
+    pub cells_buf: pe_gpu_abi.Buffer
+    pub shadow_book_buf: pe_gpu_abi.Buffer
+    pub lamp_tables_buf: pe_gpu_abi.Buffer
+    pub gbuf0_img: pe_gpu_abi.Image
+    pub gbuf0_view: pe_gpu_abi.ImageView
+    pub gbuf1_img: pe_gpu_abi.Image
+    pub gbuf1_view: pe_gpu_abi.ImageView
+    pub motion_img: pe_gpu_abi.Image
+    pub motion_view: pe_gpu_abi.ImageView
+    pub mat_noise_img: pe_gpu_abi.Image
+    pub mat_noise_view: pe_gpu_abi.ImageView
+    pub mat_rgb_img: pe_gpu_abi.Image
+    pub mat_rgb_view: pe_gpu_abi.ImageView
+    pub mat_orm_img: pe_gpu_abi.Image
+    pub mat_orm_view: pe_gpu_abi.ImageView
+    pub sky_img: pe_gpu_abi.Image
+    pub sky_view: pe_gpu_abi.ImageView
+    pub local_cube_img: pe_gpu_abi.Image
+    pub local_cube_view: pe_gpu_abi.ImageView
+    pub shadow_atlas_img: pe_gpu_abi.Image
+    pub shadow_atlas_view: pe_gpu_abi.ImageView
+    pub sun_wide_img: pe_gpu_abi.Image
+    pub sun_wide_view: pe_gpu_abi.ImageView
+    pub sun_pair_img: pe_gpu_abi.Image
+    pub sun_pair_view: pe_gpu_abi.ImageView
+    pub profiles_img: pe_gpu_abi.Image
+    pub profiles_view: pe_gpu_abi.ImageView
+    pub clouds_img: pe_gpu_abi.Image
+    pub clouds_view: pe_gpu_abi.ImageView
+    pub nearer_sampler: pe_gpu_abi.Sampler
+    pub tile_sampler: pe_gpu_abi.Sampler
+    pub raster_module: pe_gpu_abi.ShaderModule
+    pub resolve_module: pe_gpu_abi.ShaderModule
+    pub depth_bg: pe_gpu_abi.BindGroup
+    pub payload_bg: pe_gpu_abi.BindGroup
+    pub unpack_bg: pe_gpu_abi.BindGroup
+    pub resolve_bg: pe_gpu_abi.BindGroup
     pub raster_depth_pipe: pe_gpu_abi.ComputePipeline
     pub raster_payload_pipe: pe_gpu_abi.ComputePipeline
     pub unpack_pipe: pe_gpu_abi.ComputePipeline
@@ -311,6 +362,14 @@ pub fn VisBufferPipelines.create(
     let h = if height > 0u32 { height } else { 1u32 }
     let pixels = w.to_u64() * h.to_u64()
     let sw_bytes = 16u64 + max_clusters.to_u64() * 16u64
+    let global_frame = if frame_buf.size >= GLOBAL_FRAME_BYTES {
+        frame_buf
+    } else {
+        device.create_buffer("visbuffer_global_frame", gpu.BufferDesc {
+            size: GLOBAL_FRAME_BYTES
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+        })?
+    }
 
     let sw_queue_buf = device.create_buffer("visbuffer_sw_queue", gpu.BufferDesc {
         size: sw_bytes
@@ -324,71 +383,176 @@ pub fn VisBufferPipelines.create(
         size: pixels * 4u64
         usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
     })?
+    let resolve_args_buf = device.create_buffer("visbuffer_resolve_args", gpu.BufferDesc {
+        size: 28u64
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_INDIRECT | gpu.BUF_COPY_DST)
+    })?
+    // Default model & lighting buffers matching `vis_raster.wgsl` and `main.wgsl::vis_resolve`
+    let vertices_buf = device.create_buffer("visbuffer_model_words", gpu.BufferDesc {
+        size: 256u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let indices_buf = device.create_buffer("visbuffer_indices", gpu.BufferDesc {
+        size: 64u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let instances_buf = device.create_buffer("visbuffer_instances", gpu.BufferDesc {
+        size: std.Pod.pod_size<ModelInstanceGpu>(), usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let joints_buf = device.create_buffer("visbuffer_joints", gpu.BufferDesc {
+        size: std.Pod.pod_size<ModelJointGpu>(), usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let probes_buf = device.create_buffer("visbuffer_probes", gpu.BufferDesc {
+        size: 64u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let surfaces_buf = device.create_buffer("visbuffer_surfaces", gpu.BufferDesc {
+        size: 2016u64 * 16u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    })?
+    let nodes_buf = device.create_buffer("visbuffer_nodes", gpu.BufferDesc {
+        size: 64u64 * 48u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let lamps_buf = device.create_buffer("visbuffer_lamps", gpu.BufferDesc {
+        size: 64u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let cells_buf = device.create_buffer("visbuffer_cells", gpu.BufferDesc {
+        size: 64u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let shadow_book_buf = device.create_buffer("visbuffer_lamp_book", gpu.BufferDesc {
+        size: LAMP_BOOK_BYTES, usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    })?
+    let lamp_tables_buf = device.create_buffer("visbuffer_lamp_tables", gpu.BufferDesc {
+        size: LAMP_TABLE_BYTES, usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    })?
 
-    let gbuf0_tex = device.create_texture(gpu.TextureDesc {
-        width: w, height: h, format: .Rgba32Float
-        usage: gpu.TextureUsage.from_bits(gpu.TEX_STORAGE | gpu.TEX_SAMPLED)
-    }, 1u32)?
-    let gbuf0_view = device.create_texture_view(gbuf0_tex, 0u32, 1u32, 0u32)?
-    let gbuf1_tex = device.create_texture(gpu.TextureDesc {
-        width: w, height: h, format: .Rgba32Float
-        usage: gpu.TextureUsage.from_bits(gpu.TEX_STORAGE | gpu.TEX_SAMPLED)
-    }, 1u32)?
-    let gbuf1_view = device.create_texture_view(gbuf1_tex, 0u32, 1u32, 0u32)?
+    // Exact `Rgba32Uint` storage textures matching `vis_raster.wgsl::vis_gbuf0/1` & `main.wgsl`
+    let gbuf0_img = device.create_image("visbuffer_gbuf0", pe_gpu_abi.ImageDesc {
+        width: w, height: h, format: pe_gpu_abi.FMT_RGBA32UINT
+        usage: gpu.TEX_STORAGE | gpu.TEX_SAMPLED
+    })?
+    let gbuf0_view = device.create_image_view(gbuf0_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    let gbuf1_img = device.create_image("visbuffer_gbuf1", pe_gpu_abi.ImageDesc {
+        width: w, height: h, format: pe_gpu_abi.FMT_RGBA32UINT
+        usage: gpu.TEX_STORAGE | gpu.TEX_SAMPLED
+    })?
+    let gbuf1_view = device.create_image_view(gbuf1_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    let motion_img = device.create_image("visbuffer_motion", pe_gpu_abi.ImageDesc {
+        width: w, height: h, format: pe_gpu_abi.FMT_RGBA16FLOAT
+        usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
+    })?
+    let motion_view = device.create_image_view(motion_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
 
-    let bgl_entries: [pe_gpu_abi.BindGroupLayoutEntry; 4] = [
-        pe_gpu_abi.BindGroupLayoutEntry {
-            binding: 0u32, visibility: pe_gpu_abi.STAGE_COMPUTE | pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT
-            kind: pe_gpu_abi.RES_BUFFER, aux: 0u32
-        },
-        pe_gpu_abi.BindGroupLayoutEntry {
-            binding: 1u32, visibility: pe_gpu_abi.STAGE_COMPUTE, kind: pe_gpu_abi.RES_BUFFER, aux: 1u32
-        },
-        pe_gpu_abi.BindGroupLayoutEntry {
-            binding: 6u32, visibility: pe_gpu_abi.STAGE_COMPUTE, kind: pe_gpu_abi.RES_BUFFER, aux: 2u32
-        },
-        pe_gpu_abi.BindGroupLayoutEntry {
-            binding: 7u32, visibility: pe_gpu_abi.STAGE_COMPUTE, kind: pe_gpu_abi.RES_BUFFER, aux: 2u32
-        },
-    ]
-    let bgl = device.create_bind_group_layout(bgl_entries)?
-    let bgls: [pe_gpu_abi.BindGroupLayout; 1] = [bgl]
-    let pipe_layout = device.create_pipeline_layout(bgls)?
+    let mat_noise_img = device.create_image("visbuffer_mat_noise", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_RGBA8UNORM, usage: gpu.TEX_SAMPLED
+    })?
+    let mat_noise_view = device.create_image_view(mat_noise_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    let mat_rgb_img = device.create_image("visbuffer_mat_rgb", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, layers: 1u32, format: pe_gpu_abi.FMT_RGBA8UNORM, usage: gpu.TEX_SAMPLED
+    })?
+    let mat_rgb_view = device.create_image_view(mat_rgb_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D_ARRAY })?
+    let mat_orm_img = device.create_image("visbuffer_mat_orm", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, layers: 1u32, format: pe_gpu_abi.FMT_RGBA8UNORM, usage: gpu.TEX_SAMPLED
+    })?
+    let mat_orm_view = device.create_image_view(mat_orm_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D_ARRAY })?
+    let sky_img = device.create_image("visbuffer_sky", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_SAMPLED
+    })?
+    let sky_view = device.create_image_view(sky_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    let local_cube_img = device.create_image("visbuffer_local_radiance", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, layers: 6u32, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_SAMPLED
+    })?
+    let local_cube_view = device.create_image_view(local_cube_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_CUBE_ARRAY })?
+    let shadow_atlas_img = device.create_image("visbuffer_shadow_atlas", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_RENDER_ATTACHMENT
+    })?
+    let shadow_atlas_view = device.create_image_view(shadow_atlas_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    let sun_wide_img = device.create_image("visbuffer_sun_wide", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, layers: 3u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_RENDER_ATTACHMENT
+    })?
+    let sun_wide_view = device.create_image_view(sun_wide_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D_ARRAY })?
+    let sun_pair_img = device.create_image("visbuffer_sun_pair", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, layers: 2u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_RENDER_ATTACHMENT
+    })?
+    let sun_pair_view = device.create_image_view(sun_pair_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D_ARRAY })?
+    let profiles_img = device.create_image("visbuffer_profiles", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, layers: 1u32, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_SAMPLED
+    })?
+    let profiles_view = device.create_image_view(profiles_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D_ARRAY })?
+    let clouds_img = device.create_image("visbuffer_clouds", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_SAMPLED
+    })?
+    let clouds_view = device.create_image_view(clouds_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
 
-    let bg_entries: [pe_gpu_abi.BindGroupEntry; 4] = [
-        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: frame_buf.id, offset: 0u32, size: std.Pod.pod_size<FrameUniforms>().to_u32() },
-        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: sw_queue_buf.id, offset: 0u32, size: sw_bytes.to_u32() },
-        pe_gpu_abi.BindGroupEntry { binding: 6u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: depth_buf.id, offset: 0u32, size: (pixels * 4u64).to_u32() },
-        pe_gpu_abi.BindGroupEntry { binding: 7u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: payload_buf.id, offset: 0u32, size: (pixels * 4u64).to_u32() },
-    ]
-    let bg = device.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, bg_entries)?
+    let nearer_sampler = device.create_wide_sampler(pe_gpu_abi.SamplerWide {
+        mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR, compare: pe_gpu_abi.CMP_LESS_EQUAL
+    })?
+    let tile_sampler = device.create_wide_sampler(pe_gpu_abi.SamplerWide {
+        mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR, mip: pe_gpu_abi.LINEAR
+        wrap: [pe_gpu_abi.WRAP_REPEAT, pe_gpu_abi.WRAP_REPEAT, pe_gpu_abi.WRAP_REPEAT]
+    })?
 
-    let wgsl = link_shader(VIS_RASTER_BODY_WGSL, ShaderLinkOpts {
-        lighting: false, enable_f16: false, disable_derivative_uniformity: false, ray_query: false,
-    })
-    let sm = device.create_shader_module("pe_vis_raster", wgsl)?
-    let raster_depth_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "vis_raster_depth", true)?
-    let raster_payload_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "vis_raster_payload", true)?
-    let unpack_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "vis_unpack", true)?
-    let resolve_pipe = device.create_render_pipeline(
-        pipe_layout.id, sm, "fullscreen", "vis_resolve",
-        gpu.RenderPipelineDesc {
-            color_format: .Rgba16Float
-            depth_format: .Some(.Depth32Float)
-            vertex_stride: 0u32
-            cull: .None
-            depth_write: false
-            depth_compare: .GreaterEqual
-            alpha_blend: false
-            samples: 1u32
-        },
-        true,
-    )?
+    let raster_wgsl = vis_raster_shader_wgsl() catch { _ => fail pe_gpu_abi.AbiError.InvalidLayout }
+    let raster_module = device.create_shader_module("pe_vis_raster", raster_wgsl)?
+    let resolve_wgsl = vis_resolve_shader_wgsl() catch { _ => fail pe_gpu_abi.AbiError.InvalidLayout }
+    let resolve_module = device.create_shader_module("pe_vis_resolve", resolve_wgsl)?
 
-    let buffer_bytes = pixels * 4u64 * 2u64 + pixels * 16u64 * 2u64 + sw_bytes
+    let raster_depth_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_raster_depth", false)?
+    let raster_payload_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_raster_payload", false)?
+    let unpack_pipe = device.create_compute_pipeline(0u32, raster_module, "vis_unpack", false)?
+    let resolve_pipe = device.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "vis_resolve"
+        vertex: resolve_module
+        vertex_entry: "fullscreen"
+        fragment: .Some(resolve_module)
+        fragment_entry: "vis_resolve"
+        targets: [
+            pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT },
+            pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT },
+        ]
+        depth: .Some(pe_gpu_abi.DepthState {
+            format: pe_gpu_abi.FMT_DEPTH32FLOAT
+            write: true
+            compare: pe_gpu_abi.CMP_GREATER
+        })
+    })?
+
+    // Exact per-pass auto-layout bind groups matching `origin/main:crates/render/src/visbuffer.rs`
+    let depth_bg = device.create_bind_group(raster_depth_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, global_frame), whole(1u32, sw_queue_buf), whole(3u32, indices_buf),
+        whole(4u32, instances_buf), whole(5u32, joints_buf), whole(6u32, depth_buf), whole(60u32, vertices_buf),
+    ])?
+    let payload_bg = device.create_bind_group(raster_payload_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, global_frame), whole(1u32, sw_queue_buf), whole(3u32, indices_buf),
+        whole(4u32, instances_buf), whole(5u32, joints_buf), whole(6u32, depth_buf),
+        whole(7u32, payload_buf), whole(16u32, resolve_args_buf), whole(60u32, vertices_buf),
+    ])?
+    let unpack_bg = device.create_bind_group(unpack_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, global_frame), whole(1u32, sw_queue_buf), whole(3u32, indices_buf),
+        whole(4u32, instances_buf), whole(5u32, joints_buf), whole(6u32, depth_buf),
+        whole(7u32, payload_buf), view(8u32, gbuf0_view), view(9u32, gbuf1_view), whole(60u32, vertices_buf),
+    ])?
+    // Exact 25 bindings of `main.wgsl::vis_resolve` (matching `origin/main:crates/render/src/render.rs::vis_resolve_groups`)
+    let resolve_bg = device.create_bind_group(resolve_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
+        whole(0u32, global_frame), sampler(3u32, nearer_sampler), whole(6u32, probes_buf),
+        view(8u32, mat_noise_view), sampler(9u32, tile_sampler), view(10u32, mat_rgb_view),
+        view(11u32, mat_orm_view), whole(12u32, surfaces_buf), whole(13u32, nodes_buf),
+        whole(15u32, instances_buf), view(22u32, sky_view), sampler(23u32, tile_sampler),
+        whole(28u32, lamps_buf), whole(29u32, cells_buf), view(32u32, local_cube_view),
+        view(33u32, shadow_atlas_view), sampler(34u32, nearer_sampler), view(37u32, sun_wide_view),
+        view(39u32, sun_pair_view), whole(44u32, shadow_book_buf), view(45u32, profiles_view),
+        whole(46u32, lamp_tables_buf), view(47u32, clouds_view), view(50u32, gbuf0_view), view(51u32, gbuf1_view),
+    ])?
+
+    let buffer_bytes = pixels * 4u64 * 2u64 + pixels * 16u64 * 2u64 + sw_bytes + 28u64
     VisBufferPipelines {
-        width: w, height: h, bgl, pipe_layout, bg
-        sw_queue_buf, depth_buf, payload_buf, gbuf0_tex, gbuf0_view, gbuf1_tex, gbuf1_view
+        width: w, height: h, frame_buf: global_frame
+        sw_queue_buf, depth_buf, payload_buf, resolve_args_buf
+        vertices_buf, indices_buf, instances_buf, joints_buf
+        probes_buf, surfaces_buf, nodes_buf, lamps_buf, cells_buf, shadow_book_buf, lamp_tables_buf
+        gbuf0_img, gbuf0_view, gbuf1_img, gbuf1_view, motion_img, motion_view
+        mat_noise_img, mat_noise_view, mat_rgb_img, mat_rgb_view, mat_orm_img, mat_orm_view
+        sky_img, sky_view, local_cube_img, local_cube_view, shadow_atlas_img, shadow_atlas_view
+        sun_wide_img, sun_wide_view, sun_pair_img, sun_pair_view
+        profiles_img, profiles_view, clouds_img, clouds_view
+        nearer_sampler, tile_sampler, raster_module, resolve_module
+        depth_bg, payload_bg, unpack_bg, resolve_bg
         raster_depth_pipe, raster_payload_pipe, unpack_pipe, resolve_pipe, buffer_bytes
     }
 }
@@ -400,7 +564,6 @@ pub fn encode_visbuffer_compute(
     mut enc: pe_gpu_abi.CommandEncoder,
     cluster_count: u32,
 ) {
-    let no_dyn: [u32; 0] = []
     let wg: u32 = if cluster_count == 0u32 {
         1u32
     } else if cluster_count > VIS_RASTER_WORKGROUPS {
@@ -411,26 +574,12 @@ pub fn encode_visbuffer_compute(
     enc.clear_buffer(vis.depth_buf, 0u32, vis.depth_buf.size.to_u32())
     enc.clear_buffer(vis.payload_buf, 0u32, vis.payload_buf.size.to_u32())
 
-    enc.begin_compute_pass("visbuffer_raster_depth")
-    enc.set_compute_pipeline(vis.raster_depth_pipe)
-    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, vis.bg, no_dyn)
-    enc.dispatch_workgroups(wg, 1u32, 1u32)
-    enc.end_compute_pass()
-
-    enc.begin_compute_pass("visbuffer_raster_payload")
-    enc.set_compute_pipeline(vis.raster_payload_pipe)
-    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, vis.bg, no_dyn)
-    enc.dispatch_workgroups(wg, 1u32, 1u32)
-    enc.end_compute_pass()
-
-    enc.begin_compute_pass("visbuffer_unpack")
-    enc.set_compute_pipeline(vis.unpack_pipe)
-    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, vis.bg, no_dyn)
-    enc.dispatch_workgroups((vis.width + 7u32) / 8u32, (vis.height + 7u32) / 8u32, 1u32)
-    enc.end_compute_pass()
+    run_over(mut enc, "visbuffer_raster_depth", vis.raster_depth_pipe, vis.depth_bg, wg, 1u32)
+    run_over(mut enc, "visbuffer_raster_payload", vis.raster_payload_pipe, vis.payload_bg, wg, 1u32)
+    run_over(mut enc, "visbuffer_unpack", vis.unpack_pipe, vis.unpack_bg, (vis.width + 7u32) / 8u32, (vis.height + 7u32) / 8u32)
 }
 
-/// Encodes the fullscreen material resolve pass (`vis_resolve`) over the HDR target.
+/// Encodes the fullscreen material resolve pass (`main.wgsl::vis_resolve`) over the HDR + motion targets.
 pub fn encode_visbuffer_resolve(
     vis: VisBufferPipelines,
     mut enc: pe_gpu_abi.CommandEncoder,
@@ -438,16 +587,17 @@ pub fn encode_visbuffer_resolve(
     depth_view_id: u32,
 ) {
     let no_dyn: [u32; 0] = []
-    enc.begin_render_pass("visbuffer_resolve", pe_gpu_abi.RenderPassDesc {
-        color_view: color_view_id
-        color_load: .Load
-        clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
-        depth_view: depth_view_id
-        depth_load: .Load
-        depth_clear: 0.0f32
-    })
+    enc.begin_wide_pass(
+        "visbuffer_resolve",
+        [
+            pe_gpu_abi.PassColor { view: color_view_id, load: pe_gpu_abi.LOAD_KEEP },
+            pe_gpu_abi.PassColor { view: vis.motion_view.id, load: pe_gpu_abi.LOAD_KEEP },
+        ],
+        .Some(pe_gpu_abi.PassDepth { view: depth_view_id, load: pe_gpu_abi.LOAD_KEEP }),
+        pe_gpu_abi.PassExtra {},
+    )
     enc.set_render_pipeline(vis.resolve_pipe)
-    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, vis.bg, no_dyn)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, vis.resolve_bg, no_dyn)
     enc.set_viewport(0.0f32, 0.0f32, vis.width.to_f32(), vis.height.to_f32(), 0.0f32, 1.0f32)
     enc.draw(3u32, 1u32, 0u32, 0u32)
     enc.end_render_pass()

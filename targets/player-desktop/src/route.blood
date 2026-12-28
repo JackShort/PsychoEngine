@@ -1,0 +1,633 @@
+/// Headless route playback (`--route FILE --report FILE [--crash-test KIND]`)
+/// with zero SDL and zero GPU initialization.
+/// Exact parity with `origin/main:crates/desktop/src/route.rs` and `tests/e2e/desktop_crash.py`.
+namespace pe_player_desktop
+
+pub const DESKTOP_ENGINE_VERSION: str = "PsychoEngine 0.1.0"
+pub const DESKTOP_PLAYER_VERSION: str = "0.1.0"
+
+/// Returns the file basename of a path (after the last `/` or `\`).
+pub fn basename_of(path: str) -> str {
+    let b: [u8] = path
+    let i = b.len()
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == 47u8 || b[i] == 92u8 {
+            return std.text.from_utf8_lossy(b[(i + 1u64)..b.len()])
+        }
+    }
+    path.clone()
+}
+
+/// Installs the desktop crash handler with full game/system/redaction metadata.
+pub fn install_desktop_crash_handler(
+    content_dir: str,
+    data_dir: str,
+    game_name: str,
+    game_id: str,
+    build: str,
+    version: str,
+) needs { std.sys.Process, pe.ffi.crash.CrashRaw } {
+    let exe_path = std.sys.Process.self_path() catch { _ => "" }
+    let exe_dir = if !exe_path.is_empty() { parent_dir_of(exe_path) } else { parent_dir_of(content_dir) }
+    let reports_dir = "${data_dir}/crash-reports"
+    let display_name = if game_name.is_empty() {
+        if game_id.is_empty() { "PsychoEngine" } else { game_id.clone() }
+    } else {
+        game_name.clone()
+    }
+    let game_line = if !build.is_empty() { "${game_id}, build ${build}" } else { game_id.clone() }
+    let _ = pe.ffi.crash.CrashRaw.install_desktop(
+        std.bytes.of_str(reports_dir),
+        std.bytes.of_str(display_name),
+        std.bytes.of_str(DESKTOP_ENGINE_VERSION),
+        std.bytes.of_str(game_line),
+        std.bytes.of_str(version),
+        std.bytes.of_str("none opened"),
+        std.bytes.of_str(data_dir),
+        std.bytes.of_str(content_dir),
+        std.bytes.of_str(exe_dir),
+    )
+}
+
+/// Loads the rules script source from either the project's script map or a sealed build's
+/// `orders.venom` (matching `manifest.json`'s `files["orders.venom"].path` or sibling paths).
+priv fn route_load_script_source(
+    content_dir: str,
+    manifest_val: Option<std.json.Value>,
+    build: str,
+    proj: world.Project,
+) -> str needs { std.sys.Fs } {
+    if proj.scripts.get_cloned(proj.game.rules) is .Some(src) && !src.trim().is_empty() {
+        return src
+    }
+    if manifest_val is .Some(mv) {
+        if mv.get_view("files") is .Some(fv) {
+            if fv.get_view("orders.venom") is .Some(item) {
+                if opt_str_field(item, "path") is .Some(rel) && !rel.is_empty() {
+                    let from_man = text_or("${content_dir}/${rel}", "")
+                    if !from_man.is_empty() { return from_man }
+                }
+            }
+        }
+    }
+    if !build.is_empty() {
+        let from_app = text_or("${content_dir}/app-${build}/orders.venom", "")
+        if !from_app.is_empty() { return from_app }
+    }
+    let direct = text_or("${content_dir}/orders.venom", "")
+    if !direct.is_empty() { return direct }
+    ""
+}
+
+priv fn route_parse_command(
+    v: std.json.Value,
+    default_tick: u32,
+    default_seat: u8,
+    idx: u64,
+) -> world.Command {
+    let id = opt_str_field(v, "id") ?? "cmd_${idx}"
+    let tick = match v.get_view("tick") {
+        .Some(tv) => (tv.as_u64() ?? default_tick.to_u64()).to_u32()
+        .None => default_tick
+    }
+    let seat = match v.get_view("seat") {
+        .Some(sv) => (sv.as_u64() ?? default_seat.to_u64()).to_u8()
+        .None => default_seat
+    }
+    let raw_inp = match v.get_view("input") {
+        .Some(.Null) | .None => "{}"
+        .Some(.Str { value }) => value.clone()
+        .Some(other) => std.json.Value.encode(other)
+    }
+    let inp = world.portable_json(raw_inp) ?? raw_inp
+    world.Command.input(id, tick, seat, inp)
+}
+
+/// Canonical 12-field simulation status JSON matching `packages/engine` (`route_build_status_value`)
+/// and `targets/player-web` (`WebGameSession.status_json`) bit-for-bit.
+priv fn route_status_json<M: world.GameplayModule, P: world.PluginSet>(
+    run: world.Run<M, P>,
+    entity_count: u64,
+) -> str {
+    let jb = world.JsonBuf.with_capacity(512u64)
+    jb.push_raw("{\"simulation\":")
+    jb.push_str(run.simulation)
+    jb.push_raw(",\"seed\":")
+    jb.push_u32(run.state.seed)
+    jb.push_raw(",\"seat\":")
+    jb.push_u8(run.state.player)
+    jb.push_raw(",\"tick\":")
+    jb.push_u32(run.state.tick)
+    jb.push_raw(",\"horizon\":")
+    jb.push_u32(run.horizon)
+    jb.push_raw(",\"ended\":")
+    jb.push_bool(!(run.state.result is .None))
+    jb.push_raw(",\"result\":")
+    jb.push_raw(run.state.outcome_json())
+    jb.push_raw(",\"digest\":")
+    jb.push_str(run.digest())
+    jb.push_raw(",\"orders\":")
+    jb.push_u32(run.state.orders)
+    jb.push_raw(",\"events\":")
+    jb.push_u64(run.events.len())
+    jb.push_raw(",\"receipts\":")
+    jb.push_u64(run.receipts.len())
+    jb.push_raw(",\"entities\":")
+    jb.push_u64(entity_count)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Canonical receipts JSON array matching `origin/main`, `packages/engine`, and `targets/player-web`.
+priv fn route_receipts_json<M: world.GameplayModule, P: world.PluginSet>(
+    run: world.Run<M, P>,
+) -> str {
+    let rcs = run.receipts
+    let jb = world.JsonBuf.with_capacity(64u64 + rcs.len() * 96u64)
+    jb.push_byte(91u8)
+    for i in 0u64..rcs.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw("{\"tick\":")
+        jb.push_u32(rcs[i].tick)
+        jb.push_raw(",\"id\":")
+        jb.push_str(rcs[i].id)
+        jb.push_raw(",\"accepted\":")
+        jb.push_bool(rcs[i].accepted)
+        jb.push_raw(",\"reason\":")
+        jb.push_str(rcs[i].reason)
+        jb.push_byte(125u8)
+    }
+    jb.push_byte(93u8)
+    jb.into_str()
+}
+
+priv fn route_platform_json() -> str needs { std.sys.Env } {
+    let os_name = match std.os.target() {
+        .MacOs => "macos"
+        .Linux => "linux"
+        .Windows => "windows"
+        .Wasm => "wasm"
+    }
+    let arch_name = match std.os.host_arch() {
+        .Some(.Aarch64) => "aarch64"
+        .Some(.X86_64) => "x86_64"
+        .None => if os_name == "macos" { "aarch64" } else { "x86_64" }
+    }
+    let jb = world.JsonBuf.with_capacity(128u64)
+    jb.push_raw("{\"os\":")
+    jb.push_str(os_name)
+    jb.push_raw(",\"arch\":")
+    jb.push_str(arch_name)
+    jb.push_raw(",\"player\":")
+    jb.push_str(DESKTOP_PLAYER_VERSION)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// The replay engine for interpreted modules calls Run.step(). A native game
+/// must replay the same tape through step_compiled_n, so script queries,
+/// commands and plugins execute in the same order as live ticks.
+priv fn desktop_restore_compiled(
+    mut run: world.Run<world.CompiledProgramModule<pe_script.GameLibrary>, pe_stock.DesktopPluginSet>,
+    text: str,
+) -> Result<(),str> {
+    let rec = match world.read_recording(text) {
+        .Ok(r) => r.as_written()
+        .Err(why) => return .Err("invalid recording: ${why}")
+    }
+    if !rec.is_intact() { return .Err("damaged_recording") }
+    if rec.version != world.ENGINE_API || rec.simulation != run.simulation
+        || !rec.epochs.is_empty() || rec.inputs.len() > run.input_capacity()
+        || rec.ticks > run.state.limit { return .Err("incompatible_recording") }
+    run.reset(rec.seed,rec.seat)?
+    for i in 0u64..rec.inputs.len() {
+        let _ = run.enqueue(rec.inputs[i].clone_cmd())?
+    }
+    let _ = run.step_compiled_n(rec.ticks)?
+    if !run.recorded(rec) { return .Err("recording_mismatch") }
+    .Ok(())
+}
+
+/// Runs headless `--route` (and optional `--crash-test`) with `world.VenomScriptModule` and ALL 14
+/// live `pe_stock.DesktopPluginSet` runtime plugins and zero SDL/GPU initialization.
+/// Exact 1:1 parity with `origin/main:crates/desktop/src/route.rs` and `tests/runtime/measure.mjs`.
+pub fn run_route(cli: DesktopCli) -> Result<(), str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw } {
+    let .Some(route_path) = cli.route else {
+        return .Err("missing --route path")
+    }
+    let .Some(report_path) = cli.report else {
+        return .Err("--route requires --report FILE")
+    }
+    let content_dir = locate_content(cli.play)?
+    let target = read_live_target(content_dir, std.sys.Env.var("ENGINE_HOME"))?
+    let proj = target.reading.project.clone_project()
+    let game_id = if proj.game.id.is_empty() { "game" } else { proj.game.id.clone() }
+    let game_name = if proj.game.name.is_empty() { game_id.clone() } else { proj.game.name.clone() }
+    let build = target.snap.build.clone()
+    let manifest_raw = text_or("${content_dir}/manifest.json", "")
+    let manifest_val: Option<std.json.Value> = if !manifest_raw.is_empty() {
+        match try std.json.Value.parse(manifest_raw) {
+            .Ok(mv) => .Some(move mv)
+            .Err(_) => .None
+        }
+    } else { .None }
+    let version = match manifest_val {
+        .Some(mv) => opt_str_field(mv, "version") ?? ""
+        .None => ""
+    }
+
+    let data = data_folder(game_id, cli.data_dir)
+    install_desktop_crash_handler(content_dir, data, game_name, game_id, build, version)
+
+    let route_text = std.sys.Fs.read_text(route_path) catch {
+        std.sys.IoError { kind, .. } => return .Err("${route_path}: ${kind.message()}")
+        _ => return .Err("${route_path}: invalid UTF-8")
+    }
+    let route_val = std.json.Value.parse(route_text) catch {
+        _ => return .Err("${route_path}: invalid JSON")
+    }
+
+    let seed: u32 = match route_val.get_view("seed") {
+        .Some(sv) if !sv.is_null() => (sv.as_u64() ?? proj.game.seed.to_u64()).to_u32()
+        _ => proj.game.seed
+    }
+    let seat: u8 = match route_val.get_view("seat") {
+        .Some(sv) if !sv.is_null() => (sv.as_u64() ?? 255u64).to_u8()
+        _ => 255u8
+    }
+    let ticks: u64 = match route_val.get_view("ticks") {
+        .Some(v) if !v.is_null() => v.as_u64() ?? proj.game.tick_limit.to_u64()
+        _ => proj.game.tick_limit.to_u64()
+    }
+
+    let script_src = route_load_script_source(content_dir, manifest_val, build, proj)
+    let module = world.VenomScriptModule.for_script(script_src, proj.game.rules)
+    let run = match world.Run.start_with(proj.clone_project(), script_src, move module, pe_stock.DesktopPluginSet.new(), seed) {
+        .Ok(r) => move r
+        .Err(issues) => return .Err("route cannot start game: ${std.text.join(issue_lines(issues), "; ")}")
+    }
+    run.state.player = seat
+    run.initial.player = seat
+
+    // Trigger intentional crash test after game initialization (no window, no GPU opened).
+    if cli.crash_test is .Some(kind) {
+        let trial_code = pe.ffi.crash.parse_trial_flag(kind)
+        if trial_code == pe.ffi.crash.TRIAL_NONE {
+            return .Err("--crash-test is panic, fault, overflow, abort or device")
+        }
+        pe.ffi.crash.CrashRaw.run_trial(trial_code)
+        return .Ok(())
+    }
+
+    let start_ns = std.perf.now_ns()
+    let items_list = if route_val.get_view("commands") is .Some(.List { .. }) {
+        route_val.get_view("commands")
+    } else {
+        route_val.get_view("steps")
+    }
+    if items_list is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let cmd = route_parse_command(items[i], (i + 1u64).to_u32(), seat, i)
+            if run.issue(move cmd) is .Err(why) {
+                return .Err("route command failed: ${why}")
+            }
+        }
+    }
+
+    let has_rec = match route_val.get_view("recording") {
+        .Some(rv) => match rv {
+            .Object { .. } => {
+                let rec_raw = std.json.Value.encode(rv.to_owned())
+                let rec = match world.read_recording(rec_raw) {
+                    .Ok(r) => r.as_written()
+                    .Err(why) => return .Err("route recording invalid: ${why}")
+                }
+                if run.restore(rec) is .Err(why) {
+                    return .Err("route restore failed: ${why}")
+                }
+                true
+            }
+            _ => false
+        }
+        .None => false
+    }
+    if !has_rec {
+        for _ in 0u64..ticks {
+            if run.state.result is .Some(_) { break }
+            if run.step() is .Err(why) {
+                return .Err("route step failed: ${why}")
+            }
+        }
+    }
+    let elapsed_ms = (std.perf.now_ns() - start_ns).to_f64() / 1_000_000.0f64
+
+    let status_json = route_status_json(run, proj.scene.entities.len())
+    let saved = run.recording_text()
+    let receipts_json = route_receipts_json(run)
+    let length = run.state.tick
+    let digest = run.digest()
+
+    let fracs: [f64; 3] = [0.73f64, 0.31f64, 0.06f64]
+    let cp_jb = world.JsonBuf.with_capacity(256u64)
+    cp_jb.push_byte(91u8)
+    let all_cp_match = true
+    for fi in 0u64..3u64 {
+        let cp_tick = std.f64.floor(length.to_f64() * fracs[fi]).to_u32()
+        let at = run.seek(cp_tick)?
+        let back = run.seek(length)?
+        let matched = back == digest
+        if !matched { all_cp_match = false }
+        if fi > 0u64 { cp_jb.push_byte(44u8) }
+        cp_jb.push_raw("{\"tick\":")
+        cp_jb.push_u32(cp_tick)
+        cp_jb.push_raw(",\"at\":")
+        cp_jb.push_str(at)
+        cp_jb.push_raw(",\"match\":")
+        cp_jb.push_bool(matched)
+        cp_jb.push_byte(125u8)
+    }
+    cp_jb.push_byte(93u8)
+    let checkpoints_json = cp_jb.into_str()
+
+    let restored = run.restore_text(saved).is_ok() && run.digest() == digest
+    let pass = restored && all_cp_match
+    let route_id = opt_str_field(route_val, "id") ?? "inline"
+    write_route_report(
+        report_path,
+        route_id,
+        length,
+        digest,
+        restored,
+        pass,
+        elapsed_ms,
+        build,
+        status_json,
+        saved,
+        receipts_json,
+        checkpoints_json,
+    )
+}
+
+/// Runs headless `--route` with REAL compiled `pe.Frame` `pe_script.GameLibrary` execution AND ALL
+/// 14 live `pe_stock.DesktopPluginSet` runtime plugins (falling back to `run_route` for standalone scripts).
+pub fn run_route_compiled(cli: DesktopCli) -> Result<(), str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.crash.CrashRaw, pe_script.GameDlRaw, std.Unsafe } {
+    let .Some(route_path) = cli.route else {
+        return .Err("missing --route path")
+    }
+    let .Some(report_path) = cli.report else {
+        return .Err("--route requires --report FILE")
+    }
+    let content_dir = locate_content(cli.play)?
+    let target = read_live_target(content_dir, std.sys.Env.var("ENGINE_HOME"))?
+    let proj = target.reading.project.clone_project()
+    if !desktop_project_uses_compiled_pe_frame(proj) {
+        return run_route(cli)
+    }
+    let game_id = if proj.game.id.is_empty() { "game" } else { proj.game.id.clone() }
+    let game_name = if proj.game.name.is_empty() { game_id.clone() } else { proj.game.name.clone() }
+    let build = target.snap.build.clone()
+    let manifest_raw = text_or("${content_dir}/manifest.json", "")
+    let version = if !manifest_raw.is_empty() {
+        match try std.json.Value.parse(manifest_raw) {
+            .Ok(mv) => opt_str_field(mv, "version") ?? ""
+            .Err(_) => ""
+        }
+    } else { "" }
+
+    let data = data_folder(game_id, cli.data_dir)
+    install_desktop_crash_handler(content_dir, data, game_name, game_id, build, version)
+
+    let route_text = std.sys.Fs.read_text(route_path) catch {
+        std.sys.IoError { kind, .. } => return .Err("${route_path}: ${kind.message()}")
+        _ => return .Err("${route_path}: invalid UTF-8")
+    }
+    let route_val = std.json.Value.parse(route_text) catch {
+        _ => return .Err("${route_path}: invalid JSON")
+    }
+    let seed: u32 = match route_val.get_view("seed") {
+        .Some(sv) if !sv.is_null() => (sv.as_u64() ?? proj.game.seed.to_u64()).to_u32()
+        _ => proj.game.seed
+    }
+    let seat: u8 = match route_val.get_view("seat") {
+        .Some(sv) if !sv.is_null() => (sv.as_u64() ?? 255u64).to_u8()
+        _ => 255u8
+    }
+    let ticks: u64 = match route_val.get_view("ticks") {
+        .Some(v) if !v.is_null() => v.as_u64() ?? proj.game.tick_limit.to_u64()
+        _ => proj.game.tick_limit.to_u64()
+    }
+    let srun = start_desktop_compiled_game(proj.clone_project(), seed)?
+    srun.state.player = seat
+    srun.initial.player = seat
+    if cli.crash_test is .Some(kind) {
+        srun.close_compiled()
+        let trial_code = pe.ffi.crash.parse_trial_flag(kind)
+        if trial_code == pe.ffi.crash.TRIAL_NONE {
+            return .Err("--crash-test is panic, fault, overflow, abort or device")
+        }
+        pe.ffi.crash.CrashRaw.run_trial(trial_code)
+        return .Ok(())
+    }
+
+    let start_ns = std.perf.now_ns()
+    let items_list = if route_val.get_view("commands") is .Some(.List { .. }) {
+        route_val.get_view("commands")
+    } else {
+        route_val.get_view("steps")
+    }
+    if items_list is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let cmd = route_parse_command(items[i], (i + 1u64).to_u32(), seat, i)
+            if srun.issue(move cmd) is .Err(why) {
+                srun.close_compiled()
+                return .Err("route command failed: ${why}")
+            }
+        }
+    }
+    if route_val.get_view("recording") is .Some(rv) && rv.is_object() {
+        if desktop_restore_compiled(mut srun,std.json.Value.encode(rv.to_owned())) is .Err(why) {
+            srun.close_compiled()
+            return .Err("route restore failed: ${why}")
+        }
+    } else if srun.step_compiled_n(ticks.to_u32()) is .Err(why) {
+        srun.close_compiled()
+        return .Err("route step failed: ${why}")
+    }
+    let elapsed_ms = (std.perf.now_ns() - start_ns).to_f64() / 1_000_000.0f64
+    let status_json = route_status_json(srun, proj.scene.entities.len())
+    let saved = srun.recording_text()
+    let receipts_json = route_receipts_json(srun)
+    let length = srun.state.tick
+    let digest = srun.digest()
+
+    let fracs: [f64; 3] = [0.73f64, 0.31f64, 0.06f64]
+    let cp_jb = world.JsonBuf.with_capacity(256u64)
+    cp_jb.push_byte(91u8)
+    let all_cp_match = true
+    for fi in 0u64..3u64 {
+        let cp_tick = std.f64.floor(length.to_f64() * fracs[fi]).to_u32()
+        let at = match srun.seek_compiled(cp_tick) {
+            .Ok(d) => d
+            .Err(why) => { srun.close_compiled(); return .Err("route seek failed: ${why}") }
+        }
+        let back = match srun.seek_compiled(length) {
+            .Ok(d) => d
+            .Err(why) => { srun.close_compiled(); return .Err("route seek failed: ${why}") }
+        }
+        let matched = back == digest
+        if !matched { all_cp_match = false }
+        if fi > 0u64 { cp_jb.push_byte(44u8) }
+        cp_jb.push_raw("{\"tick\":")
+        cp_jb.push_u32(cp_tick)
+        cp_jb.push_raw(",\"at\":")
+        cp_jb.push_str(at)
+        cp_jb.push_raw(",\"match\":")
+        cp_jb.push_bool(matched)
+        cp_jb.push_byte(125u8)
+    }
+    cp_jb.push_byte(93u8)
+    let checkpoints_json = cp_jb.into_str()
+    srun.close_compiled()
+
+    let restored = match start_desktop_compiled_game(proj.clone_project(), seed) {
+        .Ok(rep) => {
+            let ok = desktop_restore_compiled(mut rep,saved).is_ok() && rep.digest() == digest
+            rep.close_compiled()
+            ok
+        }
+        .Err(_) => false
+    }
+    let pass = restored && all_cp_match
+    let route_id = opt_str_field(route_val, "id") ?? "inline"
+    write_route_report(
+        report_path,
+        route_id,
+        length,
+        digest,
+        restored,
+        pass,
+        elapsed_ms,
+        build,
+        status_json,
+        saved,
+        receipts_json,
+        checkpoints_json,
+    )
+}
+
+priv fn write_route_report(
+    report_path: str,
+    route_id: str,
+    length: u32,
+    digest: str,
+    restored: bool,
+    pass: bool,
+    elapsed_ms: f64,
+    build: str,
+    status_json: str,
+    recording_json: str,
+    receipts_json: str,
+    checkpoints_json: str,
+) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+    let jb = world.JsonBuf.with_capacity(1024u64 + status_json.len() + recording_json.len() + receipts_json.len())
+    jb.push_raw("{\"status\":")
+    jb.push_raw(status_json)
+    jb.push_raw(",\"recording\":")
+    jb.push_raw(recording_json)
+    jb.push_raw(",\"receipts\":")
+    jb.push_raw(receipts_json)
+    jb.push_raw(",\"ms\":")
+    jb.push_f64(elapsed_ms)
+    jb.push_raw(",\"checkpoints\":")
+    jb.push_raw(checkpoints_json)
+    jb.push_raw(",\"restored\":")
+    jb.push_bool(restored)
+    jb.push_raw(",\"verdict\":")
+    jb.push_str(if pass { "pass" } else { "fail" })
+    jb.push_raw(",\"route\":")
+    jb.push_str(route_id)
+    jb.push_raw(",\"tick\":")
+    jb.push_u64(length.to_u64())
+    jb.push_raw(",\"digest\":")
+    jb.push_str(digest)
+    jb.push_raw(",\"runner\":\"desktop\",\"build\":")
+    jb.push_str(build)
+    jb.push_raw(",\"layer\":\"native player simulation\",\"platform\":")
+    jb.push_raw(route_platform_json())
+    jb.push_byte(125u8)
+    let out_bytes = std.bytes.of_str(jb.into_str())
+    std.sys.Fs.write(report_path, out_bytes) catch {
+        std.sys.IoError { kind, .. } => return .Err("${report_path}: ${kind.message()}")
+    }
+    .Ok(())
+}
+
+test "desktop run_route plays bell-yard miss and ring with full status, receipts, recording, checkpoints, and platform" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe.ffi.crash.CrashRaw } {
+        let tmp = "/tmp/pe-desktop-route-test-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        assert (try std.sys.Fs.make_dir_all(tmp)).is_ok()
+
+        let expected_sim = "16729bcd0f8993f659458b3b82ca975989acc88a407a5a53a19b84f9bde3ffb0"
+        let expected_miss = "375b9e3976a5d94b8759977469463e9da32a424faf7995aa100413970738f67b"
+        let expected_ring = "5b0ebd1d639d486dff33398872bf81d94ec780974ccbdb14ffee713097daa5ff"
+
+        // 1. bell-yard `miss` route
+        let miss_rep = "${tmp}/miss.json"
+        let mc = parse_cli(["tests/fixtures/bell-yard", "--route", "tests/fixtures/bell-yard/routes/miss.json", "--report", miss_rep.clone(), "--data", "${tmp}/data"])
+        match run_route(mc) {
+            .Ok(()) => {}
+            .Err(why) => {
+                let _ = try std.sys.Fs.remove_tree(tmp)
+                std.test.assert_eq("miss run_route failed: ${why}", "err", "ok")
+                return
+            }
+        }
+        let miss_raw = text_or(miss_rep, "")
+        let .Ok(miss_v) = try std.json.Value.parse(miss_raw) else { assert false; return }
+        std.test.assert_eq("miss verdict", opt_str_field(miss_v, "verdict") ?? "", "pass")
+        std.test.assert_eq("miss digest", opt_str_field(miss_v, "digest") ?? "", expected_miss)
+        assert miss_raw.contains("\"restored\":true")
+        assert miss_raw.contains("\"platform\":{\"os\":")
+        let .Some(mst) = miss_v.get_view("status") else { assert false; return }
+        std.test.assert_eq("miss status.simulation", opt_str_field(mst, "simulation") ?? "", expected_sim)
+        std.test.assert_eq("miss status.digest", opt_str_field(mst, "digest") ?? "", expected_miss)
+        assert miss_v.get_view("receipts") is .Some(.List { .. })
+        if miss_v.get_view("checkpoints") is .Some(.List { items }) {
+            std.test.assert_eq("miss checkpoints count", items.len(), 3u64)
+            for i in 0u64..items.len() {
+                assert items[i].get_view("match") is .Some(.Bool { value: true })
+            }
+        } else { assert false; return }
+
+        // 2. bell-yard `ring` route + recording replay roundtrip
+        let ring_rep = "${tmp}/ring.json"
+        let rc = parse_cli(["tests/fixtures/bell-yard", "--route", "tests/fixtures/bell-yard/routes/ring.json", "--report", ring_rep.clone(), "--data", "${tmp}/data"])
+        assert run_route(rc) is .Ok(())
+        let ring_raw = text_or(ring_rep, "")
+        let .Ok(ring_v) = try std.json.Value.parse(ring_raw) else { assert false; return }
+        std.test.assert_eq("ring verdict", opt_str_field(ring_v, "verdict") ?? "", "pass")
+        std.test.assert_eq("ring digest", opt_str_field(ring_v, "digest") ?? "", expected_ring)
+        let .Some(ring_rec) = ring_v.get_view("recording") else { assert false; return }
+        std.test.assert_eq("ring recording.digest", opt_str_field(ring_rec, "digest") ?? "", expected_ring)
+        let rec_txt = std.json.Value.encode(ring_rec.to_owned())
+        let .Ok(parsed_rec) = world.read_recording(rec_txt) else { assert false; return }
+        assert parsed_rec.is_intact() && !parsed_rec.seen.is_empty()
+
+        // 3. Replay `ring` recording via `--route` with `recording` object
+        let replay_route = "${tmp}/replay-route.json"
+        let replay_rep = "${tmp}/replay-report.json"
+        assert (try std.sys.Fs.write(replay_route, std.bytes.of_str("{\"id\":\"replay\",\"seat\":0,\"seed\":${parsed_rec.seed},\"recording\":${rec_txt}}"))).is_ok()
+        let repc = parse_cli(["tests/fixtures/bell-yard", "--route", replay_route, "--report", replay_rep.clone(), "--data", "${tmp}/data"])
+        assert run_route(repc) is .Ok(())
+        let rep_raw = text_or(replay_rep, "")
+        let .Ok(rep_v) = try std.json.Value.parse(rep_raw) else { assert false; return }
+        std.test.assert_eq("replay verdict", opt_str_field(rep_v, "verdict") ?? "", "pass")
+        std.test.assert_eq("replay digest", opt_str_field(rep_v, "digest") ?? "", expected_ring)
+
+        let _ = try std.sys.Fs.remove_tree(tmp)
+    }
+}

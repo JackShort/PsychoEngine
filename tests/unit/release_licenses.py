@@ -317,6 +317,7 @@ class Distribution(unittest.TestCase):
 
         native_raw, review = native_notices.render(self.book, ROOT)
         self.assertEqual(review, [])
+        self.assertTrue(native_raw.startswith(b"PsychoEngine desktop player for aarch64-apple-darwin\n"))
         self.assertIn(b"wgpu 31", native_raw)
 
         with tempfile.TemporaryDirectory() as temp:

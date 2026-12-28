@@ -1,0 +1,1536 @@
+/// Full procedural sound graph compiler, validator, baker, and zero-allocation real-time DSP
+/// evaluator (`crates/world/src/audio/{graph.rs, dsp.rs, bank.rs, parameters.rs, zone.rs, convolve.rs}`).
+///
+/// Supports all 11 DSP node types (`sample`, `oscillator` with PolyBLEP/PolyBLAMP + FM,
+/// `noise` white/pink/brown, `gain` + equal-power pan, `multiply` AM/RM, `mix`, `envelope` ADSR,
+/// `filter` TPT SVF lowpass/highpass/bandpass/notch, `delay` + ping-pong, `reverb` 4-line
+/// Hadamard FDN + convolution IR presets/files, `drive` waveshaper), live `parameters`,
+/// automation `curve`s, finite graph baking, endless/continuous graphs (`continuous: true`),
+/// acoustic zones (`zone_impulse`, `zone_sends`), and 3D spatial distance/air/Doppler math.
+///
+/// Zero capabilities (`caps: []`), zero FFI, Wasm32-clean, deterministic.
+namespace sound
+
+pub const GRAPH_RATE: u32 = 48000u32
+pub const GRAPH_HZ: f32 = 48000.0f32
+pub const GRAPH_TICK: u32 = 800u32
+pub const GRAPH_MAX_NODES: u64 = 128u64
+pub const GRAPH_MAX_GRAPHS: u64 = 256u64
+pub const ZONE_IMPULSE_FRAMES: u64 = 36000u64
+pub const ZONE_ROOM_DEFAULT: f32 = 0.62f32
+pub const ZONE_DAMP_DEFAULT: f32 = 0.36f32
+pub const AUDIO_OPEN_HZ: f32 = 20000.0f32
+pub const AUDIO_AIR_LOSS: f32 = 1.8375e-9f32
+pub const AUDIO_AIR_FLOOR_HZ: f32 = 160.0f32
+pub const AUDIO_SPEED_OF_SOUND: f32 = 343.0f32
+
+priv const TWO_PI: f32 = 6.28318530717958647692f32
+const FRAC_1_SQRT_2: f32 = 0.70710678118654752440f32
+
+@inline
+fn graph_frames(seconds: f32) -> u32 {
+    std.f32.round(std.f32.max(seconds, 0.0f32) * GRAPH_HZ).to_u32()
+}
+
+/// Deterministic xorshift32 scramble matching `crates/world/src/audio/dsp.rs`.
+@inline
+@overflow(wrap)
+pub fn dsp_scramble(seed: u32) -> u32 {
+    let n = seed
+    n = n ^ (n << 13u32)
+    n = n ^ (n >> 17u32)
+    n = n ^ (n << 5u32)
+    n
+}
+
+/// Deterministic integer avalanche mix matching `crates/world/src/lib.rs::mix`.
+@inline
+@overflow(wrap)
+pub fn audio_mix_u32(seed: u32) -> u32 {
+    let x = seed
+    x = x ^ (x >> 16u32)
+    x = x * 0x7feb352du32
+    x = x ^ (x >> 15u32)
+    x = x * 0x846ca68bu32
+    x ^ (x >> 16u32)
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_node_id(seed: u32, id: str) -> u32 {
+    let b: [u8] = id
+    let acc = seed
+    for i in 0u64..b.len() { acc = audio_mix_u32(acc ^ b[i].to_u32()) }
+    acc
+}
+
+@inline
+priv fn sin_turns(turns: f32) -> f32 {
+    let t = turns - std.f32.floor(turns)
+    if t == 0.0f32 || t == 0.5f32 { return 0.0f32 }
+    std.f32.sin(t * TWO_PI)
+}
+
+/// Declared continuous audio parameter (`play.audio.parameters.<name>`).
+pub struct AudioParameter {
+    pub name: str
+    pub default: f32
+    pub min: f32
+    pub max: f32
+    pub smooth_ms: f32
+}
+
+pub fn AudioParameter.clone_param(p: AudioParameter) -> AudioParameter {
+    AudioParameter { name: p.name.clone(), default: p.default, min: p.min, max: p.max, smooth_ms: p.smooth_ms }
+}
+
+pub fn AudioParameter.accepts(p: AudioParameter, value: f32) -> bool {
+    std.f32.is_finite(value) && value >= p.min && value <= p.max
+}
+
+pub fn AudioParameter.validate(p: AudioParameter) -> Result<(), str> {
+    if !p.accepts(p.default)
+        || !std.f32.is_finite(p.max - p.min)
+        || !std.f32.is_finite(p.smooth_ms)
+        || p.smooth_ms < 0.0f32
+        || p.smooth_ms > 10000.0f32
+    {
+        return .Err("expected finite min <= default <= max and smoothMs in 0..10000")
+    }
+    .Ok(())
+}
+
+/// Parses and validates `play.audio.parameters` in canonical sorted name order.
+pub fn parse_parameters(audio: std.json.Value) -> Result<Vec<AudioParameter>, str> {
+    let out = Vec.new<AudioParameter>()
+    let raw = sound_part(audio, "parameters")
+    if raw is .Null { return .Ok(move out) }
+    if !(raw is .Object { .. }) { return .Err("audio.parameters must be a named object") }
+    if raw is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let name = keys[i]
+            if !is_sound_name(name) { return .Err("invalid audio parameter ID ${name}") }
+            let spec = values[i]
+            let .Some(def) = sound_number(spec, "default") else { return .Err("audio.parameters.${name}: missing default") }
+            let .Some(lo) = sound_number(spec, "min") else { return .Err("audio.parameters.${name}: missing min") }
+            let .Some(hi) = sound_number(spec, "max") else { return .Err("audio.parameters.${name}: missing max") }
+            let sm = sound_number(spec, "smoothMs") ?? 0.0f64
+            let p = AudioParameter { name: name.clone(), default: def.to_f32(), min: lo.to_f32(), max: hi.to_f32(), smooth_ms: sm.to_f32() }
+            p.validate()?
+            // Insert sorted by parameter name so slot indices match Rust BTreeMap order.
+            out.push(move p)
+            let k = out.len() - 1u64
+            while k > 0u64 && out[k - 1u64].name > out[k].name {
+                out.swap(k - 1u64, k)
+                k -= 1u64
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+pub fn find_parameter(params: [AudioParameter], name: str) -> Option<u64> {
+    for i in 0u64..params.len() { if params[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Control lane specification (constant, piecewise-linear curve, or live parameter).
+pub enum Control {
+    Fixed { value: f32 }
+    Curve { keys: Vec<(u32, f32)> }
+    Parameter { name: str, scale: f32, bias: f32, slot: u64, min_bound: f32, max_bound: f32 }
+}
+
+pub fn Control.clone_control(c: Control) -> Control {
+    match c {
+        .Fixed { value } => Control.Fixed { value }
+        .Curve { keys } => {
+            let copy = Vec.with_capacity<(u32, f32)>(keys.len())
+            for i in 0u64..keys.len() { copy.push(keys[i]) }
+            Control.Curve { keys: move copy }
+        }
+        .Parameter { name, scale, bias, slot, min_bound, max_bound } => {
+            Control.Parameter { name: name.clone(), scale, bias, slot, min_bound, max_bound }
+        }
+    }
+}
+
+priv fn parse_control(
+    v: std.json.Value,
+    default_val: f32,
+    continuous: bool,
+    params: [AudioParameter],
+    field: str,
+    lo: f32,
+    hi: f32,
+    extent: u32,
+) -> Result<Control, str> {
+    if v is .Null {
+        if default_val < lo || default_val > hi { return .Err("${field} default out of bounds") }
+        return .Ok(Control.Fixed { value: default_val })
+    }
+    if v.as_f64() is .Some(n) {
+        let f = n.to_f32()
+        if !std.f32.is_finite(f) || f < lo || f > hi {
+            return .Err("${field} must be in ${lo}..${hi}")
+        }
+        return .Ok(Control.Fixed { value: f })
+    }
+    if v is .Object { .. } {
+        if sound_text(v, "parameter") is .Some(pname) {
+            if !continuous { return .Err("${field}: parameter controls require continuous:true") }
+            let .Some(slot) = find_parameter(params, pname) else {
+                return .Err("${field}: unknown audio parameter ${pname}")
+            }
+            let scale = (sound_number(v, "scale") ?? 1.0f64).to_f32()
+            let bias = (sound_number(v, "bias") ?? 0.0f64).to_f32()
+            let a = params[slot].min * scale + bias
+            let b = params[slot].max * scale + bias
+            let min_b = std.f32.min(a, b)
+            let max_b = std.f32.max(a, b)
+            if !std.f32.is_finite(min_b) || !std.f32.is_finite(max_b) || min_b < lo || max_b > hi {
+                return .Err("${field}: parameter ${pname} maps outside ${lo}..${hi}")
+            }
+            return .Ok(Control.Parameter { name: pname.clone(), scale, bias, slot, min_bound: min_b, max_bound: max_b })
+        }
+        let keys_val = sound_part(v, "keys")
+        if keys_val is .List { items } {
+            if items.len() < 2u64 || items.len() > 32u64 {
+                return .Err("${field}: curve needs 2..32 keys")
+            }
+            let keys = Vec.with_capacity<(u32, f32)>(items.len())
+            let prev_frame = 0u32
+            for i in 0u64..items.len() {
+                if items[i] is .List { items: pair } && pair.len() == 2u64 {
+                    let .Some(sec) = pair[0u64].as_f64() else { return .Err("${field}: invalid curve time") }
+                    let .Some(val) = pair[1u64].as_f64() else { return .Err("${field}: invalid curve value") }
+                    let sf = sec.to_f32()
+                    let vf = val.to_f32()
+                    if !std.f32.is_finite(sf) || sf < 0.0f32 || !std.f32.is_finite(vf) || vf < lo || vf > hi {
+                        return .Err("${field}: curve key out of bounds")
+                    }
+                    let fr = graph_frames(sf)
+                    if fr > extent || (i > 0u64 && fr <= prev_frame) {
+                        return .Err("${field}: curve keys must strictly increase inside the clip")
+                    }
+                    prev_frame = fr
+                    keys.push((fr, vf))
+                } else {
+                    return .Err("${field}: curve key must be [seconds, value]")
+                }
+            }
+            return .Ok(Control.Curve { keys: move keys })
+        }
+    }
+    .Err("${field} must be a number, curve, or parameter")
+}
+
+@derive(Copy, Eq, Show)
+pub enum NoiseColor {
+    White
+    Pink
+    Brown
+}
+
+priv fn noise_color_named(s: str) -> NoiseColor {
+    if s == "pink" { return .Pink }
+    if s == "brown" { return .Brown }
+    .White
+}
+
+@derive(Copy, Eq, Show)
+pub enum FilterMode {
+    Lowpass
+    Highpass
+    Bandpass
+    Notch
+}
+
+priv fn filter_mode_named(s: str) -> FilterMode {
+    if s == "highpass" { return .Highpass }
+    if s == "bandpass" { return .Bandpass }
+    if s == "notch" { return .Notch }
+    .Lowpass
+}
+
+@derive(Copy, Eq, Show)
+pub enum DistanceModel {
+    Range
+    Inverse
+    Linear
+    Exponential
+}
+
+pub fn DistanceModel.named(s: str) -> DistanceModel {
+    if s == "inverse" { return .Inverse }
+    if s == "linear" { return .Linear }
+    if s == "exponential" { return .Exponential }
+    .Range
+}
+
+/// 3D spatial emitter properties (`play.audio.graphs.<id>.spatial`).
+@derive(Copy, Eq, Show)
+pub struct SpatialEmitter {
+    pub model: DistanceModel
+    pub min_dist: f32
+    pub max_dist: f32
+    pub rolloff: f32
+    pub air_scale: f32
+    pub doppler_scale: f32
+}
+
+pub fn SpatialEmitter.default() -> SpatialEmitter {
+    SpatialEmitter { model: .Range, min_dist: 1.0f32, max_dist: 10000.0f32, rolloff: 1.0f32, air_scale: 1.0f32, doppler_scale: 1.0f32 }
+}
+
+pub fn SpatialEmitter.distance_gain(em: SpatialEmitter, dist: f32, range: f32) -> f32 {
+    if em.model == .Range {
+        let far = dist / std.f32.max(range, 0.1f32)
+        return 1.0f32 / (1.0f32 + far * far)
+    }
+    let d = std.f32.clamp(dist, em.min_dist, em.max_dist)
+    match em.model {
+        .Linear => std.f32.clamp(1.0f32 - em.rolloff * (d - em.min_dist) / std.f32.max(em.max_dist - em.min_dist, 1e-4f32), 0.0f32, 1.0f32)
+        .Exponential => std.f32.pow(d / std.f32.max(em.min_dist, 1e-4f32), -em.rolloff)
+        _ => em.min_dist / (em.min_dist + em.rolloff * (d - em.min_dist))
+    }
+}
+
+/// ISO 9613-1 quadratic atmospheric absorption corner frequency (Hz).
+pub fn air_absorption_cutoff(distance: f32, scale: f32) -> f32 {
+    if scale <= 0.0f32 { return AUDIO_OPEN_HZ }
+    let loss = AUDIO_AIR_LOSS * distance * scale
+    if loss * AUDIO_OPEN_HZ * AUDIO_OPEN_HZ <= 3.0f32 {
+        AUDIO_OPEN_HZ
+    } else {
+        std.f32.max(std.f32.sqrt(3.0f32 / loss), AUDIO_AIR_FLOOR_HZ)
+    }
+}
+
+/// Combined corner frequency of two cascaded low-pass filters.
+pub fn series_cutoff(a: f32, b: f32) -> f32 {
+    let inv_a = if a >= AUDIO_OPEN_HZ { 0.0f32 } else { 1.0f32 / (a * a) }
+    let inv_b = if b >= AUDIO_OPEN_HZ { 0.0f32 } else { 1.0f32 / (b * b) }
+    let sum = inv_a + inv_b
+    if sum == 0.0f32 { AUDIO_OPEN_HZ } else { std.f32.clamp(1.0f32 / std.f32.sqrt(sum), AUDIO_AIR_FLOOR_HZ * 0.5f32, AUDIO_OPEN_HZ) }
+}
+
+/// Classical Doppler playback-rate ratio along unit vector `toward` (source -> listener).
+pub fn doppler_ratio(speed_of_sound: f32, scale: f32, toward: [f32; 3], src_vel: [f32; 3], ear_vel: [f32; 3]) -> f32 {
+    if scale <= 0.0f32 { return 1.0f32 }
+    let limit = 0.9f32 * speed_of_sound
+    let s_dot = src_vel[0u64] * toward[0u64] + src_vel[1u64] * toward[1u64] + src_vel[2u64] * toward[2u64]
+    let e_dot = ear_vel[0u64] * toward[0u64] + ear_vel[1u64] * toward[1u64] + ear_vel[2u64] * toward[2u64]
+    let approach = std.f32.clamp(s_dot * scale, -limit, limit)
+    let recede = std.f32.clamp(e_dot * scale, -limit, limit)
+    std.f32.clamp((speed_of_sound - recede) / (speed_of_sound - approach), 0.25f32, 4.0f32)
+}
+
+priv fn parse_emitter(v: std.json.Value) -> SpatialEmitter {
+    let em = SpatialEmitter.default()
+    if !(v is .Object { .. }) { return em }
+    let dist = sound_part(v, "distance")
+    if dist is .Object { .. } {
+        if sound_text(dist, "model") is .Some(m) { em.model = DistanceModel.named(m) }
+        if sound_number(dist, "min") is .Some(x) { em.min_dist = std.f32.clamp(x.to_f32(), 0.01f32, 10000.0f32) }
+        if sound_number(dist, "max") is .Some(x) { em.max_dist = std.f32.clamp(x.to_f32(), em.min_dist + 0.01f32, 100000.0f32) }
+        if sound_number(dist, "rolloff") is .Some(x) { em.rolloff = std.f32.clamp(x.to_f32(), 0.0f32, 16.0f32) }
+    }
+    if sound_number(v, "air") is .Some(x) { em.air_scale = std.f32.clamp(x.to_f32(), 0.0f32, 10.0f32) }
+    if sound_number(v, "doppler") is .Some(x) { em.doppler_scale = std.f32.clamp(x.to_f32(), 0.0f32, 4.0f32) }
+    em
+}
+
+/// Acoustic reverb zone (`play.audio.graphMix.zones[i]`).
+pub struct AcousticZone {
+    pub id: str
+    pub entity: str
+    pub center: [f64; 3]
+    pub half_extents: [f64; 3]
+    pub send: f64
+    pub fade: f64
+    pub room: f32
+    pub damping: f32
+    pub ir_preset: str
+    pub ir_file: str
+}
+
+pub fn AcousticZone.clone_zone(z: AcousticZone) -> AcousticZone {
+    AcousticZone {
+        id: z.id.clone(), entity: z.entity.clone(), center: z.center, half_extents: z.half_extents
+        send: z.send, fade: z.fade, room: z.room, damping: z.damping
+        ir_preset: z.ir_preset.clone(), ir_file: z.ir_file.clone()
+    }
+}
+
+/// Computes per-zone reverb sends and strongest zone for a listener at `eye`.
+pub fn zone_sends(zones: [AcousticZone], eye: [f64; 3]) -> (Vec<f64>, f64, Option<str>) {
+    let raw = Vec.filled<f64>(zones.len(), 0.0f64)
+    let norm_sq = 0.0f64
+    let best_send = 0.0f64
+    let best_id: Option<str> = .None
+    for i in 0u64..zones.len() {
+        let z = zones[i]
+        let dx = std.f64.max(std.f64.abs(z.center[0u64] - eye[0u64]) - z.half_extents[0u64], 0.0f64)
+        let dy = std.f64.max(std.f64.abs(z.center[1u64] - eye[1u64]) - z.half_extents[1u64], 0.0f64)
+        let dz = std.f64.max(std.f64.abs(z.center[2u64] - eye[2u64]) - z.half_extents[2u64], 0.0f64)
+        let dist = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+        let u = if dist == 0.0f64 {
+            1.0f64
+        } else if z.fade <= 0.0f64 || dist >= z.fade {
+            0.0f64
+        } else {
+            1.0f64 - dist / z.fade
+        }
+        raw[i] = u
+        norm_sq += u * u
+        let level = u * z.send
+        if level > best_send {
+            best_send = level
+            best_id = .Some(z.id.clone())
+        }
+    }
+    let scale = if norm_sq > 1.0f64 { 1.0f64 / std.f64.sqrt(norm_sq) } else { 1.0f64 }
+    for i in 0u64..zones.len() { raw[i] = raw[i] * scale * zones[i].send }
+    (move raw, best_send, move best_id)
+}
+
+/// Graph mix routing policy (`play.audio.graphMix`).
+pub struct GraphMixConfig {
+    pub voices: u64
+    /// Bus gains `[music, ambient, effects, dialogue, ui, master]`.
+    pub gains: [f64; 6]
+    pub duck: f64
+    pub zones: Vec<AcousticZone>
+    pub spatial: bool
+    pub binaural: bool
+    pub speed_of_sound: f32
+    pub air_absorption: f32
+    pub default_spatial: SpatialEmitter
+    pub occlusion_enabled: bool
+    pub occlusion_transmission: f32
+    pub occlusion_lowpass: f32
+}
+
+pub fn GraphMixConfig.default() -> GraphMixConfig {
+    GraphMixConfig {
+        voices: 64u64, gains: [1.0f64; 6], duck: 0.34f64, zones: Vec.new<AcousticZone>()
+        spatial: false, binaural: false, speed_of_sound: AUDIO_SPEED_OF_SOUND, air_absorption: 1.0f32
+        default_spatial: SpatialEmitter.default()
+        occlusion_enabled: false, occlusion_transmission: 0.25f32, occlusion_lowpass: 1200.0f32
+    }
+}
+
+pub fn GraphMixConfig.clone_config(c: GraphMixConfig) -> GraphMixConfig {
+    let zs = Vec.with_capacity<AcousticZone>(c.zones.len())
+    for i in 0u64..c.zones.len() { zs.push(c.zones[i].clone_zone()) }
+    GraphMixConfig {
+        voices: c.voices, gains: c.gains, duck: c.duck, zones: move zs
+        spatial: c.spatial, binaural: c.binaural, speed_of_sound: c.speed_of_sound, air_absorption: c.air_absorption
+        default_spatial: c.default_spatial
+        occlusion_enabled: c.occlusion_enabled, occlusion_transmission: c.occlusion_transmission, occlusion_lowpass: c.occlusion_lowpass
+    }
+}
+
+pub fn GraphMixConfig.bus_gain(c: GraphMixConfig, bus: Bus) -> f64 {
+    c.gains[5u64] * c.gains[bus.index()]
+}
+
+fn vec3_of(v: std.json.Value, key: str) -> Option<[f64; 3]> {
+    let list = sound_part(v, key)
+    if list is .List { items } && items.len() == 3u64 {
+        let out: [f64; 3] = [0.0f64; 3]
+        for i in 0u64..3u64 {
+            match items[i].as_f64() {
+                .Some(x) => { out[i] = x }
+                .None => return .None
+            }
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+pub fn parse_graph_mix(audio: std.json.Value) -> GraphMixConfig {
+    let cfg = GraphMixConfig.default()
+    let gm = sound_part(audio, "graphMix")
+    if !(gm is .Object { .. }) { return cfg }
+    if sound_number(gm, "voices") is .Some(v) {
+        cfg.voices = within(v, 1.0f64, MAX_VOICES.to_f64()).to_u64()
+    }
+    if sound_number(gm, "duck") is .Some(d) {
+        cfg.duck = within(d, 0.0f64, 1.0f64)
+    }
+    let gains = sound_part(gm, "gains")
+    if gains is .Object { .. } {
+        let keys: [str; 6] = ["music", "ambient", "effects", "dialogue", "ui", "master"]
+        for i in 0u64..6u64 {
+            if sound_number(gains, keys[i]) is .Some(g) { cfg.gains[i] = within(g, 0.0f64, 4.0f64) }
+        }
+    }
+    let sp = sound_part(gm, "spatial")
+    if sp is .Bool { value } {
+        cfg.spatial = value
+    } else if sp is .Object { .. } {
+        cfg.spatial = true
+        if sound_text(sp, "panning") is .Some(p) && p == "binaural" { cfg.binaural = true }
+        if sound_number(sp, "speedOfSound") is .Some(c) { cfg.speed_of_sound = std.f32.clamp(c.to_f32(), 50.0f32, 2000.0f32) }
+        if sound_number(sp, "air") is .Some(a) { cfg.air_absorption = std.f32.clamp(a.to_f32(), 0.0f32, 10.0f32) }
+        cfg.default_spatial = parse_emitter(sp)
+        let occ = sound_part(sp, "occlusion")
+        if occ is .Bool { value } {
+            cfg.occlusion_enabled = value
+        } else if occ is .Object { .. } {
+            cfg.occlusion_enabled = true
+            let def = sound_part(occ, "default")
+            let src = if def is .Object { .. } { def } else { occ }
+            if sound_number(src, "transmission") is .Some(tr) {
+                cfg.occlusion_transmission = std.f32.clamp(tr.to_f32(), 0.0f32, 1.0f32)
+            }
+            if sound_number(src, "lowpass") is .Some(lp) {
+                cfg.occlusion_lowpass = std.f32.clamp(lp.to_f32(), AUDIO_AIR_FLOOR_HZ, AUDIO_OPEN_HZ)
+            }
+        }
+    }
+    let zones = sound_part(gm, "zones")
+    if zones is .List { items } {
+        for i in 0u64..items.len() {
+            let z = items[i]
+            let id = sound_text(z, "id") ?? "zone-${i}"
+            let entity = sound_text(z, "entity") ?? ""
+            let center = vec3_of(z, "center") ?? [0.0f64; 3]
+            let half = vec3_of(z, "halfExtents") ?? [1.0f64; 3]
+            let send = within(sound_number(z, "send") ?? 0.5f64, 0.0f64, 1.0f64)
+            let fade = within(sound_number(z, "fade") ?? 2.0f64, 0.0f64, 1000.0f64)
+            let room = std.f32.clamp((sound_number(z, "room") ?? ZONE_ROOM_DEFAULT.to_f64()).to_f32(), 0.0f32, 1.0f32)
+            let damping = std.f32.clamp((sound_number(z, "damping") ?? ZONE_DAMP_DEFAULT.to_f64()).to_f32(), 0.0f32, 1.0f32)
+            let ir_preset = ""
+            let ir_file = ""
+            let ir = sound_part(z, "ir")
+            if ir is .Str { value } {
+                ir_preset = value.clone()
+            } else if ir is .Object { .. } {
+                ir_preset = sound_text(ir, "preset") ?? ""
+                ir_file = sound_text(ir, "file") ?? ""
+            }
+            cfg.zones.push(AcousticZone { id, entity, center, half_extents: half, send, fade, room, damping, ir_preset, ir_file })
+        }
+    }
+    cfg
+}
+
+/// Exact ADSR envelope corner samples matching `crates/world/src/audio/graph.rs::Sustain`.
+@derive(Copy)
+pub struct GraphAdsr {
+    pub start: u32
+    pub peak: u32
+    pub hold: u32
+    pub tail: u32
+    pub end: u32
+    pub sustain: f32
+}
+
+@inline
+pub fn GraphAdsr.gain(e: GraphAdsr, t: u32) -> f32 {
+    if t < e.start || t >= e.end { return 0.0f32 }
+    if t < e.peak {
+        let d = if e.peak > e.start { e.peak - e.start } else { 1u32 }
+        return (t - e.start).to_f32() / d.to_f32()
+    }
+    if t < e.hold {
+        let d = if e.hold > e.peak { e.hold - e.peak } else { 1u32 }
+        return 1.0f32 + (e.sustain - 1.0f32) * ((t - e.peak).to_f32() / d.to_f32())
+    }
+    if t < e.tail { return e.sustain }
+    let d = if e.end > e.tail { e.end - e.tail } else { 1u32 }
+    e.sustain * (1.0f32 - (t - e.tail).to_f32() / d.to_f32())
+}
+
+/// Compiled DSP node op (all 11 node types of `origin/main`).
+pub enum GraphOp {
+    Sample { file: str, start: u32, end: Option<u32>, looping: bool, rate: Control }
+    Oscillator { wave: Wave, hz: Control, phase: f32, modulator: str, depth: Control }
+    Noise { color: NoiseColor, seed: Option<u32> }
+    Gain { input: str, gain: Control, pan: Control }
+    Multiply { a: str, b: str }
+    Mix { inputs: Vec<str> }
+    Envelope { input: str, adsr: GraphAdsr }
+    Filter { input: str, mode: FilterMode, hz: Control, q: f32 }
+    Delay { input: str, seconds: f32, feedback: f32, mix: Control, ping_pong: bool }
+    Reverb { input: str, room: f32, damping: f32, mix: Control, ir_preset: str, ir_file: str }
+    Drive { input: str, amount: Control, mix: Control }
+}
+
+pub fn GraphOp.clone_op(op: GraphOp) -> GraphOp {
+    match op {
+        .Sample { file, start, end, looping, rate } => GraphOp.Sample { file: file.clone(), start, end, looping, rate: rate.clone_control() }
+        .Oscillator { wave, hz, phase, modulator, depth } => GraphOp.Oscillator { wave, hz: hz.clone_control(), phase, modulator: modulator.clone(), depth: depth.clone_control() }
+        .Noise { color, seed } => GraphOp.Noise { color, seed }
+        .Gain { input, gain, pan } => GraphOp.Gain { input: input.clone(), gain: gain.clone_control(), pan: pan.clone_control() }
+        .Multiply { a, b } => GraphOp.Multiply { a: a.clone(), b: b.clone() }
+        .Mix { inputs } => {
+            let copy = Vec.with_capacity<str>(inputs.len())
+            for i in 0u64..inputs.len() { copy.push(inputs[i].clone()) }
+            GraphOp.Mix { inputs: move copy }
+        }
+        .Envelope { input, adsr } => GraphOp.Envelope { input: input.clone(), adsr }
+        .Filter { input, mode, hz, q } => GraphOp.Filter { input: input.clone(), mode, hz: hz.clone_control(), q }
+        .Delay { input, seconds, feedback, mix, ping_pong } => GraphOp.Delay { input: input.clone(), seconds, feedback, mix: mix.clone_control(), ping_pong }
+        .Reverb { input, room, damping, mix, ir_preset, ir_file } => GraphOp.Reverb { input: input.clone(), room, damping, mix: mix.clone_control(), ir_preset: ir_preset.clone(), ir_file: ir_file.clone() }
+        .Drive { input, amount, mix } => GraphOp.Drive { input: input.clone(), amount: amount.clone_control(), mix: mix.clone_control() }
+    }
+}
+
+pub fn GraphOp.edges(op: GraphOp) -> Vec<str> {
+    let out = Vec.new<str>()
+    match op {
+        .Oscillator { modulator, .. } => { if !modulator.is_empty() { out.push(modulator.clone()) } }
+        .Noise { .. } | .Sample { .. } => {}
+        .Gain { input, .. } | .Envelope { input, .. } | .Filter { input, .. } | .Delay { input, .. } | .Reverb { input, .. } | .Drive { input, .. } => {
+            out.push(input.clone())
+        }
+        .Multiply { a, b } => { out.push(a.clone()); out.push(b.clone()) }
+        .Mix { inputs } => { for i in 0u64..inputs.len() { out.push(inputs[i].clone()) } }
+    }
+    out
+}
+
+pub fn GraphOp.cost(op: GraphOp) -> u64 {
+    match op {
+        .Reverb { ir_preset, ir_file, .. } => if !ir_preset.is_empty() || !ir_file.is_empty() { 12u64 } else { 8u64 }
+        .Sample { .. } => 6u64
+        .Delay { .. } | .Filter { .. } => 3u64
+        .Oscillator { .. } | .Noise { .. } => 2u64
+        .Mix { inputs } => (inputs.len() + 2u64) / 3u64
+        _ => 1u64
+    }
+}
+
+pub struct GraphNode {
+    pub id: str
+    pub op: GraphOp
+}
+
+pub fn GraphNode.clone_node(n: GraphNode) -> GraphNode {
+    GraphNode { id: n.id.clone(), op: n.op.clone_op() }
+}
+
+/// Validated, topologically sorted procedural sound graph plan.
+pub struct GraphPlan {
+    pub id: str
+    pub duration: f32
+    pub continuous: bool
+    pub gain: f32
+    pub pan: f32
+    pub fade: f32
+    pub seed: u32
+    pub bus: Bus
+    pub range: f32
+    pub priority: Option<u8>
+    pub spatial: SpatialEmitter
+    pub nodes: Vec<GraphNode>
+    pub order: Vec<u64>
+    pub inputs: Vec<Vec<u64>>
+    pub samples: u32
+    pub live_cost: u64
+    pub delay_frames: u32
+}
+
+pub fn GraphPlan.clone_plan(p: GraphPlan) -> GraphPlan {
+    let nodes = Vec.with_capacity<GraphNode>(p.nodes.len())
+    for i in 0u64..p.nodes.len() { nodes.push(p.nodes[i].clone_node()) }
+    let order = Vec.with_capacity<u64>(p.order.len())
+    for i in 0u64..p.order.len() { order.push(p.order[i]) }
+    let inputs = Vec.with_capacity<Vec<u64>>(p.inputs.len())
+    for i in 0u64..p.inputs.len() {
+        let row = Vec.with_capacity<u64>(p.inputs[i].len())
+        for k in 0u64..p.inputs[i].len() { row.push(p.inputs[i][k]) }
+        inputs.push(move row)
+    }
+    GraphPlan {
+        id: p.id.clone(), duration: p.duration, continuous: p.continuous, gain: p.gain, pan: p.pan
+        fade: p.fade, seed: p.seed, bus: p.bus, range: p.range, priority: p.priority, spatial: p.spatial
+        nodes: move nodes, order: move order, inputs: move inputs, samples: p.samples
+        live_cost: p.live_cost, delay_frames: p.delay_frames
+    }
+}
+
+/// Returns all project recording file IDs referenced by `sample` or convolution `ir.file` nodes.
+pub fn GraphPlan.sample_ids(p: GraphPlan) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..p.nodes.len() {
+        let name = match p.nodes[i].op {
+            .Sample { file, .. } => file.clone()
+            .Reverb { ir_file, .. } => ir_file.clone()
+            _ => ""
+        }
+        if name.is_empty() { continue }
+        let seen = false
+        for k in 0u64..out.len() { if out[k] == name { seen = true } }
+        if !seen { out.push(move name) }
+    }
+    out
+}
+
+priv fn parse_adsr(v: std.json.Value, extent: u32) -> Result<GraphAdsr, str> {
+    let total = extent.to_f32() / GRAPH_HZ
+    let start = (sound_number(v, "start") ?? 0.0f64).to_f32()
+    let dur = match sound_number(v, "duration") { .Some(d) => d.to_f32(), .None => total - start }
+    let attack = match sound_number(v, "attack") { .Some(a) => a.to_f32(), .None => std.f32.min(0.005f32, dur * 0.1f32) }
+    let decay = match sound_number(v, "decay") { .Some(d) => d.to_f32(), .None => std.f32.min(0.10f32, dur * 0.25f32) }
+    let sustain = (sound_number(v, "sustain") ?? 0.7f64).to_f32()
+    let release = match sound_number(v, "release") { .Some(r) => r.to_f32(), .None => std.f32.min(0.16f32, dur * 0.25f32) }
+    if !std.f32.is_finite(start) || !std.f32.is_finite(dur) || !std.f32.is_finite(attack)
+        || !std.f32.is_finite(decay) || !std.f32.is_finite(release) || !std.f32.is_finite(sustain)
+        || start < 0.0f32 || dur <= 0.0f32 || attack < 0.0f32 || decay < 0.0f32 || release < 0.0f32
+        || sustain < 0.0f32 || sustain > 1.0f32
+        || attack + decay + release > dur + 1e-4f32
+    {
+        return .Err("invalid envelope ADSR times")
+    }
+    let s = graph_frames(start)
+    let end = s + graph_frames(dur)
+    let peak = s + graph_frames(attack)
+    let hold = peak + graph_frames(decay)
+    let rel = graph_frames(release)
+    let tail = if end > rel { end - rel } else { hold }
+    let tail_clamped = if tail < hold { hold } else { tail }
+    .Ok(GraphAdsr { start: s, peak, hold, tail: tail_clamped, end, sustain })
+}
+
+priv fn parse_graph_node(v: std.json.Value, continuous: bool, params: [AudioParameter], extent: u32) -> Result<GraphNode, str> {
+    let .Some(id) = sound_text(v, "id") else { return .Err("graph node missing id") }
+    if !is_sound_name(id) { return .Err("invalid graph node id ${id}") }
+    let kind = sound_text(v, "type") ?? (sound_text(v, "kind") ?? "")
+    if kind == "sample" {
+        let .Some(file) = sound_text(v, "file") else { return .Err("${id}: sample node missing file") }
+        if !is_sound_name(file) { return .Err("${id}: invalid sample file ${file}") }
+        let start = (sound_number(v, "start") ?? 0.0f64).to_u32()
+        let end: Option<u32> = match sound_number(v, "end") { .Some(e) => .Some(e.to_u32()), .None => .None }
+        let looping = match sound_part(v, "loop") { .Bool { value } => value, _ => false }
+        let rate = parse_control(sound_part(v, "rate"), 1.0f32, continuous, params, "${id}.rate", 0.125f32, 8.0f32, extent)?
+        return .Ok(GraphNode { id, op: GraphOp.Sample { file, start, end, looping, rate: move rate } })
+    }
+    if kind == "oscillator" || kind == "osc" || kind == "sine" || kind == "triangle" || kind == "saw" || kind == "sawtooth" || kind == "square" {
+        let wave_name = sound_text(v, "wave") ?? (if kind == "oscillator" || kind == "osc" { "sine" } else { kind })
+        let wave = if wave_name == "saw" { Wave.Sawtooth } else { Wave.named(wave_name) }
+        let hz_val = sound_part(v, "hz")
+        let hz_src = if hz_val is .Null { sound_part(v, "freq") } else { move hz_val }
+        let hz = parse_control(hz_src, 440.0f32, continuous, params, "${id}.hz", 0.0f32, 21600.0f32, extent)?
+        let phase = (sound_number(v, "phase") ?? 0.0f64).to_f32()
+        if !std.f32.is_finite(phase) { return .Err("${id}: invalid phase") }
+        let modulator = sound_text(v, "modulator") ?? ""
+        let depth = parse_control(sound_part(v, "depth"), 0.0f32, continuous, params, "${id}.depth", 0.0f32, 20000.0f32, extent)?
+        return .Ok(GraphNode { id, op: GraphOp.Oscillator { wave, hz: move hz, phase, modulator, depth: move depth } })
+    }
+    if kind == "noise" || kind == "white" || kind == "pink" || kind == "brown" {
+        let color_name = sound_text(v, "color") ?? (if kind == "noise" { "white" } else { kind })
+        let seed: Option<u32> = match sound_number(v, "seed") { .Some(s) => .Some(s.to_u32()), .None => .None }
+        return .Ok(GraphNode { id, op: GraphOp.Noise { color: noise_color_named(color_name), seed } })
+    }
+    if kind == "gain" {
+        let .Some(input) = sound_text(v, "input") else { return .Err("${id}: gain node missing input") }
+        let gain = parse_control(sound_part(v, "gain"), 1.0f32, continuous, params, "${id}.gain", -8.0f32, 8.0f32, extent)?
+        let pan = parse_control(sound_part(v, "pan"), 0.0f32, continuous, params, "${id}.pan", -1.0f32, 1.0f32, extent)?
+        return .Ok(GraphNode { id, op: GraphOp.Gain { input, gain: move gain, pan: move pan } })
+    }
+    if kind == "multiply" {
+        let .Some(a) = sound_text(v, "a") else { return .Err("${id}: multiply missing a") }
+        let .Some(b) = sound_text(v, "b") else { return .Err("${id}: multiply missing b") }
+        return .Ok(GraphNode { id, op: GraphOp.Multiply { a, b } })
+    }
+    if kind == "mix" {
+        let list = sound_part(v, "inputs")
+        let inputs = Vec.new<str>()
+        if list is .List { items } {
+            for i in 0u64..items.len() {
+                let .Some(name) = items[i].as_str() else { return .Err("${id}: mix inputs must be strings") }
+                inputs.push(name)
+            }
+        }
+        if inputs.is_empty() { return .Err("${id}: mix requires at least 1 input") }
+        return .Ok(GraphNode { id, op: GraphOp.Mix { inputs: move inputs } })
+    }
+    if kind == "envelope" || kind == "env" || kind == "adsr" {
+        let .Some(input) = sound_text(v, "input") else { return .Err("${id}: envelope missing input") }
+        let adsr = parse_adsr(v, extent)?
+        return .Ok(GraphNode { id, op: GraphOp.Envelope { input, adsr } })
+    }
+    if kind == "filter" || kind == "lowpass" || kind == "highpass" || kind == "bandpass" || kind == "notch" {
+        let .Some(input) = sound_text(v, "input") else { return .Err("${id}: filter missing input") }
+        let mode_name = sound_text(v, "mode") ?? (if kind == "filter" { "lowpass" } else { kind })
+        let hz_v = sound_part(v, "hz")
+        let hz_src = if hz_v is .Null { sound_part(v, "cutoff") } else { move hz_v }
+        let hz = parse_control(hz_src, 1200.0f32, continuous, params, "${id}.hz", 20.0f32, 20000.0f32, extent)?
+        let q = (sound_number(v, "q") ?? FRAC_1_SQRT_2.to_f64()).to_f32()
+        if !std.f32.is_finite(q) || q < 0.15f32 || q > 16.0f32 { return .Err("${id}: filter q must be 0.15..16") }
+        return .Ok(GraphNode { id, op: GraphOp.Filter { input, mode: filter_mode_named(mode_name), hz: move hz, q } })
+    }
+    if kind == "delay" {
+        let .Some(input) = sound_text(v, "input") else { return .Err("${id}: delay missing input") }
+        let .Some(sec_f64) = sound_number(v, "seconds") else { return .Err("${id}: delay missing seconds") }
+        let seconds = sec_f64.to_f32()
+        let feedback = (sound_number(v, "feedback") ?? 0.32f64).to_f32()
+        let mix = parse_control(sound_part(v, "mix"), 0.25f32, continuous, params, "${id}.mix", 0.0f32, 1.0f32, extent)?
+        let ping_pong = match sound_part(v, "pingPong") { .Bool { value } => value, _ => false }
+        if !std.f32.is_finite(seconds) || seconds < 1.0f32 / GRAPH_HZ || seconds > 3.0f32 || !std.f32.is_finite(feedback) || std.f32.abs(feedback) > 0.98f32 {
+            return .Err("${id}: invalid delay seconds or feedback")
+        }
+        return .Ok(GraphNode { id, op: GraphOp.Delay { input, seconds, feedback, mix: move mix, ping_pong } })
+    }
+    if kind == "reverb" {
+        let .Some(input) = sound_text(v, "input") else { return .Err("${id}: reverb missing input") }
+        let room = (sound_number(v, "room") ?? 0.55f64).to_f32()
+        let damping = (sound_number(v, "damping") ?? 0.45f64).to_f32()
+        let mix = parse_control(sound_part(v, "mix"), 0.25f32, continuous, params, "${id}.mix", 0.0f32, 1.0f32, extent)?
+        if !std.f32.is_finite(room) || room < 0.0f32 || room > 1.0f32 || !std.f32.is_finite(damping) || damping < 0.0f32 || damping > 1.0f32 {
+            return .Err("${id}: invalid reverb room or damping")
+        }
+        let ir_preset = ""
+        let ir_file = ""
+        let ir = sound_part(v, "ir")
+        if ir is .Str { value } {
+            ir_preset = value.clone()
+        } else if ir is .Object { .. } {
+            ir_preset = sound_text(ir, "preset") ?? ""
+            ir_file = sound_text(ir, "file") ?? ""
+        }
+        return .Ok(GraphNode { id, op: GraphOp.Reverb { input, room, damping, mix: move mix, ir_preset, ir_file } })
+    }
+    if kind == "drive" {
+        let .Some(input) = sound_text(v, "input") else { return .Err("${id}: drive missing input") }
+        let amount = parse_control(sound_part(v, "amount"), 1.0f32, continuous, params, "${id}.amount", 0.0f32, 32.0f32, extent)?
+        let mix = parse_control(sound_part(v, "mix"), 1.0f32, continuous, params, "${id}.mix", 0.0f32, 1.0f32, extent)?
+        return .Ok(GraphNode { id, op: GraphOp.Drive { input, amount: move amount, mix: move mix } })
+    }
+    .Err("${id}: unknown graph node type '${kind}'")
+}
+
+/// Compiles and validates a `play.audio.graphs.<id>` JSON definition into a topologically sorted `GraphPlan`.
+pub fn GraphPlan.compile(id: str, v: std.json.Value, params: [AudioParameter]) -> Result<GraphPlan, str> {
+    if !is_sound_name(id) { return .Err("invalid graph id ${id}") }
+    if !(v is .Object { .. }) { return .Err("graph ${id} must be an object") }
+    let continuous = match sound_part(v, "continuous") { .Bool { value } => value, _ => false }
+    let duration = (sound_number(v, "duration") ?? 0.0f64).to_f32()
+    let gain = (sound_number(v, "gain") ?? 0.35f64).to_f32()
+    let pan = (sound_number(v, "pan") ?? 0.0f64).to_f32()
+    let fade = (sound_number(v, "fade") ?? 0.002f64).to_f32()
+    let seed = (sound_number(v, "seed") ?? 0.0f64).to_u32()
+    let bus = sound_bus(v) ?? Bus.Effects
+    let range = (sound_number(v, "range") ?? 20.0f64).to_f32()
+    let priority: Option<u8> = match sound_number(v, "priority") {
+        .Some(p) => {
+            if p < 0.0f64 || p > 5.0f64 { return .Err("graph ${id}: priority must be 0..5") }
+            .Some(p.to_u8())
+        }
+        .None => .None
+    }
+    let spatial = parse_emitter(sound_part(v, "spatial"))
+
+    if continuous {
+        if duration != 0.0f32 { return .Err("graph ${id}: continuous graph must not set duration") }
+        if !std.f32.is_finite(fade) || fade < 0.0f32 || fade > 1.0f32 { return .Err("graph ${id}: continuous fade must be 0..1") }
+    } else {
+        if !std.f32.is_finite(duration) || duration < 0.005f32 || duration > 3600.0f32 {
+            return .Err("graph ${id}: finite graph requires duration 0.005..3600 seconds")
+        }
+        if !std.f32.is_finite(fade) || fade < 0.0f32 || fade > duration * 0.5f32 {
+            return .Err("graph ${id}: fade exceeds half duration")
+        }
+    }
+    if !std.f32.is_finite(gain) || gain < 0.0f32 || gain > 4.0f32
+        || !std.f32.is_finite(pan) || pan < -1.0f32 || pan > 1.0f32
+        || !std.f32.is_finite(range) || range < 0.1f32 || range > 10000.0f32
+    {
+        return .Err("graph ${id}: invalid gain, pan or range")
+    }
+
+    let nodes_val = sound_part(v, "nodes")
+    if !(nodes_val is .List { .. }) { return .Err("graph ${id}: missing nodes array") }
+    let samples = if continuous { 0u32 } else { graph_frames(duration) }
+    let extent = if continuous { 0xffffffffu32 } else { samples }
+
+    let nodes = Vec.new<GraphNode>()
+    let live_cost = 0u64
+    let delay_frames = 0u32
+    if nodes_val is .List { items } {
+        if items.len() == 0u64 || items.len() > GRAPH_MAX_NODES {
+            return .Err("graph ${id}: expected 1..${GRAPH_MAX_NODES} nodes")
+        }
+        for i in 0u64..items.len() {
+            let node = parse_graph_node(items[i], continuous, params, extent)?
+            for k in 0u64..nodes.len() {
+                if nodes[k].id == node.id { return .Err("graph ${id}: duplicate node ${node.id}") }
+            }
+            live_cost += node.op.cost()
+            match node.op {
+                .Delay { seconds, .. } => { delay_frames += graph_frames(seconds) }
+                .Reverb { ir_preset, ir_file, .. } => {
+                    delay_frames += if !ir_preset.is_empty() || !ir_file.is_empty() { 8192u32 } else { 3816u32 }
+                }
+                _ => {}
+            }
+            nodes.push(move node)
+        }
+    }
+
+    let n = nodes.len()
+    let out_idx = n - 1u64
+    if sound_text(v, "output") is .Some(out_name) {
+        let found = false
+        for i in 0u64..n {
+            if nodes[i].id == out_name { out_idx = i; found = true }
+        }
+        if !found { return .Err("graph ${id}: unknown output node ${out_name}") }
+    }
+
+    // Build dependency indices per node and run Kahn's topological sort rooted at `out_idx`.
+    let deps = Vec.with_capacity<Vec<u64>>(n)
+    for i in 0u64..n {
+        let edge_names = nodes[i].op.edges()
+        let row = Vec.with_capacity<u64>(edge_names.len())
+        for e in 0u64..edge_names.len() {
+            let target = edge_names[e]
+            let idx: Option<u64> = .None
+            for k in 0u64..n { if nodes[k].id == target { idx = .Some(k) } }
+            let .Some(found) = idx else { return .Err("graph ${id}: node ${nodes[i].id} references missing input ${target}") }
+            if found == i { return .Err("graph ${id}: cycle at node ${nodes[i].id}") }
+            row.push(found)
+        }
+        deps.push(move row)
+    }
+
+    // Mark reachable nodes from `out_idx`.
+    let reach = Vec.filled<bool>(n, false)
+    let stack = Vec.new<u64>()
+    stack.push(out_idx)
+    while !stack.is_empty() {
+        let cur = stack[stack.len() - 1u64]
+        stack.truncate(stack.len() - 1u64)
+        if reach[cur] { continue }
+        reach[cur] = true
+        for k in 0u64..deps[cur].len() { stack.push(deps[cur][k]) }
+    }
+
+    // Topological sort (post-order DFS with 3-color cycle detection).
+    let state = Vec.filled<u8>(n, 0u8) // 0=unvisited, 1=visiting, 2=done
+    let order = Vec.with_capacity<u64>(n)
+    let dfs_node = Vec.new<u64>()
+    let dfs_child = Vec.new<u64>()
+    dfs_node.push(out_idx)
+    dfs_child.push(0u64)
+    state[out_idx] = 1u8
+    while !dfs_node.is_empty() {
+        let top = dfs_node.len() - 1u64
+        let u = dfs_node[top]
+        let c = dfs_child[top]
+        if c < deps[u].len() {
+            dfs_child[top] = c + 1u64
+            let w = deps[u][c]
+            if state[w] == 1u8 { return .Err("graph ${id}: cycle detected involving ${nodes[w].id}") }
+            if state[w] == 0u8 {
+                state[w] = 1u8
+                dfs_node.push(w)
+                dfs_child.push(0u64)
+            }
+        } else {
+            state[u] = 2u8
+            order.push(u)
+            dfs_node.truncate(top)
+            dfs_child.truncate(top)
+        }
+    }
+
+    // Map each node index in `nodes` to its slot index in `order`.
+    let slot_of = Vec.filled<u64>(n, 0u64)
+    for s in 0u64..order.len() { slot_of[order[s]] = s }
+    let inputs = Vec.with_capacity<Vec<u64>>(order.len())
+    for s in 0u64..order.len() {
+        let u = order[s]
+        let row = Vec.with_capacity<u64>(deps[u].len())
+        for k in 0u64..deps[u].len() { row.push(slot_of[deps[u][k]]) }
+        inputs.push(move row)
+    }
+
+    .Ok(GraphPlan {
+        id: id.clone(), duration, continuous, gain, pan, fade, seed, bus, range, priority, spatial
+        nodes: move nodes, order: move order, inputs: move inputs, samples, live_cost, delay_frames
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Runtime DSP Processors (`VoiceDsp`)
+// ---------------------------------------------------------------------------
+
+/// Runtime control lane evaluator (zero heap allocations during evaluation).
+priv struct DspLane {
+    kind: u8 // 0=Fixed, 1=Parameter, 2=Curve
+    fixed: f32
+    slot: u64
+    scale: f32
+    bias: f32
+    keys: Vec<(u32, f32)>
+    index: u64
+}
+
+priv fn DspLane.from_control(c: Control) -> DspLane {
+    match c {
+        .Fixed { value } => DspLane { kind: 0u8, fixed: value, slot: 0u64, scale: 1.0f32, bias: 0.0f32, keys: Vec.new<(u32, f32)>(), index: 0u64 }
+        .Parameter { slot, scale, bias, .. } => DspLane { kind: 1u8, fixed: 0.0f32, slot, scale, bias, keys: Vec.new<(u32, f32)>(), index: 0u64 }
+        .Curve { keys } => {
+            let copy = Vec.with_capacity<(u32, f32)>(keys.len())
+            for i in 0u64..keys.len() { copy.push(keys[i]) }
+            DspLane { kind: 2u8, fixed: 0.0f32, slot: 0u64, scale: 1.0f32, bias: 0.0f32, keys: move copy, index: 0u64 }
+        }
+    }
+}
+
+@inline
+priv fn DspLane.at(mut lane: DspLane, i: u32, params: [f32]) -> f32 {
+    if lane.kind == 0u8 { return lane.fixed }
+    if lane.kind == 1u8 {
+        let pv = if lane.slot < params.len() { params[lane.slot] } else { 0.0f32 }
+        return pv * lane.scale + lane.bias
+    }
+    let n = lane.keys.len()
+    if n == 0u64 { return lane.fixed }
+    if i < lane.keys[lane.index].0 { lane.index = 0u64 }
+    while lane.index + 1u64 < n && lane.keys[lane.index + 1u64].0 <= i { lane.index += 1u64 }
+    let (start, v0) = lane.keys[lane.index]
+    if lane.index + 1u64 >= n { return v0 }
+    let (end, v1) = lane.keys[lane.index + 1u64]
+    let span = if end > start { end - start } else { 1u32 }
+    let elapsed = if i > start { i - start } else { 0u32 }
+    v0 + (v1 - v0) * (elapsed.to_f32() / span.to_f32())
+}
+
+@inline
+priv fn poly_blep(t: f32, dt: f32) -> f32 {
+    if dt <= 0.0f32 { return 0.0f32 }
+    if t < dt {
+        let x = t / dt - 1.0f32
+        return -x * x
+    }
+    if t > 1.0f32 - dt {
+        let x = (t - 1.0f32) / dt + 1.0f32
+        return x * x
+    }
+    0.0f32
+}
+
+@inline
+priv fn poly_blamp(t: f32, dt: f32) -> f32 {
+    if dt <= 0.0f32 { return 0.0f32 }
+    let d = std.f32.min(t, 1.0f32 - t)
+    if d >= dt { return 0.0f32 }
+    let x = 1.0f32 - d / dt
+    dt * x * x * x / 3.0f32
+}
+
+@inline
+priv fn equal_power_balance(v: [f32; 2], pan: f32) -> [f32; 2] {
+    if pan == 0.0f32 { return v }
+    let p = std.f32.clamp(pan, -1.0f32, 1.0f32)
+    [v[0u64] * std.f32.sqrt(1.0f32 - p), v[1u64] * std.f32.sqrt(1.0f32 + p)]
+}
+
+/// Trapezoidal-integrator state-variable filter (`crates/world/src/audio/dsp.rs::Filter`).
+pub struct TptSvf {
+    mode: FilterMode
+    k: f32
+    hz: f32
+    c0: f32
+    c1: f32
+    c2: f32
+    s1: [f32; 2]
+    s2: [f32; 2]
+}
+
+pub fn TptSvf.new(mode: FilterMode, q: f32) -> TptSvf {
+    TptSvf { mode, k: 1.0f32 / std.f32.max(q, 0.15f32), hz: -1.0f32, c0: 0.0f32, c1: 0.0f32, c2: 0.0f32, s1: [0.0f32; 2], s2: [0.0f32; 2] }
+}
+
+@inline
+pub fn TptSvf.process(mut f: TptSvf, inp: [f32; 2], hz: f32) -> [f32; 2] {
+    let clamped = std.f32.clamp(hz, 20.0f32, 20000.0f32)
+    if f.hz != clamped {
+        f.hz = clamped
+        let u = 0.5f32 * clamped / GRAPH_HZ
+        let g = sin_turns(u) / std.f32.max(sin_turns(0.25f32 + u), 1e-6f32)
+        let a = 1.0f32 / (1.0f32 + g * (g + f.k))
+        f.c0 = a
+        f.c1 = g * a
+        f.c2 = g * g * a
+    }
+    let out: [f32; 2] = [0.0f32; 2]
+    for ch in 0u64..2u64 {
+        let x = inp[ch]
+        let diff = x - f.s2[ch]
+        let band = f.s1[ch] * f.c0 + diff * f.c1
+        let low = f.s2[ch] + f.s1[ch] * f.c1 + diff * f.c2
+        f.s1[ch] = 2.0f32 * band - f.s1[ch]
+        f.s2[ch] = 2.0f32 * low - f.s2[ch]
+        out[ch] = match f.mode {
+            .Lowpass => low
+            .Highpass => x - band * f.k - low
+            .Bandpass => band * f.k
+            .Notch => x - band * f.k
+        }
+    }
+    out
+}
+
+/// 4-line Hadamard FDN algorithmic reverb (`crates/world/src/audio/dsp.rs::Room`).
+pub struct FdnRoom {
+    l0: Vec<f32>
+    l1: Vec<f32>
+    l2: Vec<f32>
+    l3: Vec<f32>
+    c: [u64; 4]
+    loss: [f32; 4]
+    gain: f32
+    damp: f32
+}
+
+pub fn FdnRoom.new(room: f32, damping: f32) -> FdnRoom {
+    FdnRoom {
+        l0: Vec.filled<f32>(1499u64, 0.0f32)
+        l1: Vec.filled<f32>(1747u64, 0.0f32)
+        l2: Vec.filled<f32>(2003u64, 0.0f32)
+        l3: Vec.filled<f32>(2383u64, 0.0f32)
+        c: [0u64; 4], loss: [0.0f32; 4]
+        gain: 0.52f32 + 0.445f32 * std.f32.clamp(room, 0.0f32, 1.0f32)
+        damp: 0.04f32 + 0.91f32 * std.f32.clamp(damping, 0.0f32, 1.0f32)
+    }
+}
+
+pub fn FdnRoom.zone() -> FdnRoom { FdnRoom.new(ZONE_ROOM_DEFAULT, ZONE_DAMP_DEFAULT) }
+
+@inline
+pub fn FdnRoom.process_wet(mut r: FdnRoom, inp: [f32; 2]) -> [f32; 2] {
+    let rd: [f32; 4] = [r.l0[r.c[0u64]], r.l1[r.c[1u64]], r.l2[r.c[2u64]], r.l3[r.c[3u64]]]
+    let keep = 1.0f32 - r.damp
+    for j in 0u64..4u64 { r.loss[j] = r.loss[j] + (rd[j] - r.loss[j]) * keep }
+    let a = r.loss[0u64]
+    let b = r.loss[1u64]
+    let c = r.loss[2u64]
+    let d = r.loss[3u64]
+    let refl: [f32; 4] = [a + b + c + d, a - b + c - d, a + b - c - d, a - b - c + d]
+    let early: [f32; 4] = [inp[0u64], inp[1u64], -inp[1u64], inp[0u64]]
+    r.l0[r.c[0u64]] = 0.5f32 * (early[0u64] + refl[0u64] * r.gain)
+    r.l1[r.c[1u64]] = 0.5f32 * (early[1u64] + refl[1u64] * r.gain)
+    r.l2[r.c[2u64]] = 0.5f32 * (early[2u64] + refl[2u64] * r.gain)
+    r.l3[r.c[3u64]] = 0.5f32 * (early[3u64] + refl[3u64] * r.gain)
+    r.c[0u64] = (r.c[0u64] + 1u64) % 1499u64
+    r.c[1u64] = (r.c[1u64] + 1u64) % 1747u64
+    r.c[2u64] = (r.c[2u64] + 1u64) % 2003u64
+    r.c[3u64] = (r.c[3u64] + 1u64) % 2383u64
+    [(a - c) * 0.61f32, (b + d) * 0.61f32]
+}
+
+/// Generates the 4-channel true-stereo zone impulse response (`L->L, L->R, R->L, R->R`) at 48 kHz
+/// matching `crates/world/src/audio/zone.rs::zone_impulse`.
+pub fn zone_impulse() -> Vec<f32> {
+    let left_room = FdnRoom.zone()
+    let right_room = FdnRoom.zone()
+    let out = Vec.with_capacity<f32>(ZONE_IMPULSE_FRAMES * 4u64)
+    for i in 0u64..ZONE_IMPULSE_FRAMES {
+        let a = left_room.process_wet(if i == 0u64 { [1.0f32, 0.0f32] } else { [0.0f32, 0.0f32] })
+        let b = right_room.process_wet(if i == 0u64 { [0.0f32, 1.0f32] } else { [0.0f32, 0.0f32] })
+        out.push(a[0u64])
+        out.push(a[1u64])
+        out.push(b[0u64])
+        out.push(b[1u64])
+    }
+    out
+}
+
+/// Synthesizes a deterministic stereo impulse response for any of the 7 named convolution IR presets
+/// (`room`, `chamber`, `hall`, `cathedral`, `plate`, `vault`, `cavern`).
+pub fn preset_ir_impulse(name: str) -> Vec<f32> {
+    let decay = 1.2f32
+    let damping = 0.45f32
+    let predelay = 0.012f32
+    let seed = 0x01010001u32
+    if name == "room" { decay = 0.55f32; damping = 0.55f32; predelay = 0.006f32; seed = 0x01010001u32 }
+    else if name == "chamber" { decay = 0.95f32; damping = 0.45f32; predelay = 0.012f32; seed = 0x02020002u32 }
+    else if name == "hall" { decay = 1.85f32; damping = 0.40f32; predelay = 0.022f32; seed = 0x03030003u32 }
+    else if name == "cathedral" { decay = 3.40f32; damping = 0.30f32; predelay = 0.035f32; seed = 0x04040004u32 }
+    else if name == "plate" { decay = 1.40f32; damping = 0.25f32; predelay = 0.002f32; seed = 0x05050005u32 }
+    else if name == "vault" { decay = 2.20f32; damping = 0.65f32; predelay = 0.018f32; seed = 0x06060006u32 }
+    else if name == "cavern" { decay = 2.80f32; damping = 0.50f32; predelay = 0.028f32; seed = 0x07070007u32 }
+    let frames = std.f32.clamp(decay * GRAPH_HZ, 2400.0f32, 192000.0f32).to_u64()
+    let pre = (predelay * GRAPH_HZ).to_u64()
+    let out = Vec.filled<f32>(frames * 2u64, 0.0f32)
+    let st = if seed == 0u32 { 1u32 } else { seed }
+    let lp_l = 0.0f32
+    let lp_r = 0.0f32
+    let alpha = 1.0f32 - damping * 0.85f32
+    for i in pre..frames {
+        let age = (i - pre).to_f32() / std.f32.max((frames - pre).to_f32(), 1.0f32)
+        let env = std.f32.exp(-6.9f32 * age)
+        st = dsp_scramble(st)
+        let nl = ((st >> 8u32).to_f32() / 8388608.0f32) - 1.0f32
+        st = dsp_scramble(st)
+        let nr = ((st >> 8u32).to_f32() / 8388608.0f32) - 1.0f32
+        lp_l += (nl - lp_l) * alpha
+        lp_r += (nr - lp_r) * alpha
+        out[2u64 * i] = lp_l * env
+        out[2u64 * i + 1u64] = lp_r * env
+    }
+    out
+}
+
+/// Pre-allocated runtime DSP processor node (zero heap allocation inside `step`).
+priv enum DspNode {
+    Sample { clip_idx: u64, start: u64, end: u64, looping: bool, pos: f64, done: bool, rate: DspLane }
+    Osc { wave: Wave, phase: f64, hz: DspLane, depth: DspLane }
+    Noise { state: u32, color: NoiseColor, mem: [f32; 3] }
+    Gain { gain: DspLane, pan: DspLane }
+    Multiply
+    Mix
+    Envelope { adsr: GraphAdsr }
+    Filter { svf: TptSvf, hz: DspLane }
+    Delay { buf_l: Vec<f32>, buf_r: Vec<f32>, cursor: u64, feedback: f32, ping_pong: bool, mix: DspLane }
+    Reverb { fdn: FdnRoom, conv: Option<Room>, scratch_l: Vec<f32>, scratch_r: Vec<f32>, mix: DspLane }
+    Drive { amount: DspLane, mix: DspLane }
+}
+
+/// Complete per-voice DSP execution graph. All memory is allocated once in `VoiceDsp.new`;
+/// `VoiceDsp.frame` performs ZERO heap allocations.
+pub struct VoiceDsp {
+    nodes: Vec<DspNode>
+    slots: Vec<[f32; 2]>
+}
+
+priv fn find_sample_idx(names: [str], target: str) -> Option<u64> {
+    for i in 0u64..names.len() { if names[i] == target { return .Some(i) } }
+    .None
+}
+
+pub fn VoiceDsp.new(plan: GraphPlan, sample_names: [str], clips: [Clip]) -> Result<VoiceDsp, str> {
+    let count = plan.order.len()
+    let nodes = Vec.with_capacity<DspNode>(count)
+    for s in 0u64..count {
+        let gnode = plan.nodes[plan.order[s]]
+        let proc = match gnode.op {
+            .Sample { file, start, end, looping, rate } => {
+                let .Some(idx) = find_sample_idx(sample_names, file) else {
+                    return .Err("graph ${plan.id}: sample '${file}' is not bound")
+                }
+                let clip_frames = if idx < clips.len() { clips[idx].frames } else { 0u64 }
+                let st = start.to_u64()
+                let en = match end { .Some(e) => if e.to_u64() < clip_frames { e.to_u64() } else { clip_frames }, .None => clip_frames }
+                let clamped_st = if st < en { st } else { en }
+                DspNode.Sample { clip_idx: idx, start: clamped_st, end: en, looping, pos: clamped_st.to_f64(), done: clamped_st >= en, rate: DspLane.from_control(rate) }
+            }
+            .Oscillator { wave, hz, phase, depth, .. } => {
+                let p0 = phase.to_f64() - std.f64.floor(phase.to_f64())
+                DspNode.Osc { wave, phase: p0, hz: DspLane.from_control(hz), depth: DspLane.from_control(depth) }
+            }
+            .Noise { color, seed } => {
+                let h = match seed { .Some(sv) => audio_mix_u32(sv), .None => audio_mix_u32(hash_node_id(plan.seed, gnode.id)) }
+                let st = if h == 0u32 { 1u32 } else { h }
+                DspNode.Noise { state: st, color, mem: [0.0f32; 3] }
+            }
+            .Gain { gain, pan, .. } => DspNode.Gain { gain: DspLane.from_control(gain), pan: DspLane.from_control(pan) }
+            .Multiply { .. } => DspNode.Multiply
+            .Mix { .. } => DspNode.Mix
+            .Envelope { adsr, .. } => DspNode.Envelope { adsr }
+            .Filter { mode, hz, q, .. } => DspNode.Filter { svf: TptSvf.new(mode, q), hz: DspLane.from_control(hz) }
+            .Delay { seconds, feedback, mix, ping_pong, .. } => {
+                let n = graph_frames(seconds).to_u64()
+                let len = if n < 1u64 { 1u64 } else { n }
+                DspNode.Delay { buf_l: Vec.filled<f32>(len, 0.0f32), buf_r: Vec.filled<f32>(len, 0.0f32), cursor: 0u64, feedback, ping_pong, mix: DspLane.from_control(mix) }
+            }
+            .Reverb { room, damping, mix, ir_preset, ir_file, .. } => {
+                let conv: Option<Room> = .None
+                if !ir_file.is_empty() {
+                    let .Some(idx) = find_sample_idx(sample_names, ir_file) else {
+                        return .Err("graph ${plan.id}: IR file '${ir_file}' is not bound")
+                    }
+                    if idx < clips.len() {
+                        let c = clips[idx]
+                        let max_f = if c.frames < 192000u64 { c.frames } else { 192000u64 }
+                        let ir_stereo = Vec.with_capacity<f32>(max_f * 2u64)
+                        for f in 0u64..max_f {
+                            let l = c.data[f * c.channels]
+                            let r = if c.channels == 1u64 { l } else { c.data[f * c.channels + 1u64] }
+                            ir_stereo.push(l)
+                            ir_stereo.push(r)
+                        }
+                        let sc = room_scale(ir_stereo.view_of(), 2u64, GRAPH_HZ)
+                        conv = .Some(Room.new(ir_stereo.view_of(), 2u64, sc))
+                    }
+                } else if !ir_preset.is_empty() {
+                    let ir = preset_ir_impulse(ir_preset)
+                    let sc = room_scale(ir.view_of(), 2u64, GRAPH_HZ)
+                    conv = .Some(Room.new(ir.view_of(), 2u64, sc))
+                }
+                DspNode.Reverb {
+                    fdn: FdnRoom.new(room, damping), conv: move conv
+                    scratch_l: Vec.filled<f32>(1u64, 0.0f32), scratch_r: Vec.filled<f32>(1u64, 0.0f32)
+                    mix: DspLane.from_control(mix)
+                }
+            }
+            .Drive { amount, mix, .. } => DspNode.Drive { amount: DspLane.from_control(amount), mix: DspLane.from_control(mix) }
+        }
+        nodes.push(move proc)
+    }
+    .Ok(VoiceDsp { nodes: move nodes, slots: Vec.filled<[f32; 2]>(count, [0.0f32; 2]) })
+}
+
+/// Evaluates one stereo 48 kHz sample through the compiled graph.
+/// Guaranteed ZERO heap allocations — safe for real-time audio threads.
+/// Returns `(stereo_sample, ok)` where `ok == false` signals numerical overflow.
+pub fn VoiceDsp.frame(
+    mut dsp: VoiceDsp,
+    plan: GraphPlan,
+    i: u32,
+    params: [f32],
+    pitch: f32,
+    gate: f32,
+    clips: [Clip],
+) -> ([f32; 2], bool) {
+    let count = dsp.nodes.len()
+    for s in 0u64..count {
+        let refs = plan.inputs[s].view_of()
+        let v: [f32; 2] = [0.0f32; 2]
+        let node = std.mem.replace(mut dsp.nodes[s], DspNode.Mix)
+        let next_node = match move node {
+            .Sample { clip_idx, start, end, looping, pos, done, rate } => {
+                let p_cur = pos
+                let is_done = done
+                let r_lane = move rate
+                if !is_done && clip_idx < clips.len() {
+                    let c = clips[clip_idx]
+                    let span = if end > start { (end - start).to_f64() } else { 0.0f64 }
+                    if span > 0.0f64 {
+                        if p_cur >= end.to_f64() {
+                            if !looping {
+                                is_done = true
+                            } else {
+                                while p_cur >= end.to_f64() { p_cur -= span }
+                            }
+                        }
+                        if !is_done {
+                            let j = p_cur.to_u64()
+                            let t = (p_cur - j.to_f64()).to_f32()
+                            let k = if j + 1u64 < end { j + 1u64 } else if looping { start } else { j }
+                            let l0 = c.data[j * c.channels]
+                            let l1 = c.data[k * c.channels]
+                            let l = l0 + t * (l1 - l0)
+                            let r = if c.channels == 1u64 {
+                                l
+                            } else {
+                                let r0 = c.data[j * c.channels + 1u64]
+                                let r1 = c.data[k * c.channels + 1u64]
+                                r0 + t * (r1 - r0)
+                            }
+                            v = [l, r]
+                            let r_val = r_lane.at(i, params)
+                            p_cur += r_val.to_f64() * pitch.to_f64() * c.rate / GRAPH_HZ.to_f64()
+                        }
+                    }
+                }
+                DspNode.Sample { clip_idx, start, end, looping, pos: p_cur, done: is_done, rate: move r_lane }
+            }
+            .Osc { wave, phase, hz, depth } => {
+                let ph = phase
+                let hz_l = move hz
+                let d_l = move depth
+                let mod_sig = if refs.is_empty() { 0.0f32 } else { (dsp.slots[refs[0u64]][0u64] + dsp.slots[refs[0u64]][1u64]) * 0.5f32 }
+                let freq = std.f32.clamp((hz_l.at(i, params) + mod_sig * d_l.at(i, params)) * pitch, 0.0f32, 21600.0f32)
+                let dt = freq / GRAPH_HZ
+                let t = ph.to_f32()
+                let u = if t >= 0.5f32 { t - 0.5f32 } else { t + 0.5f32 }
+                let sample = match wave {
+                    .Sine => sin_turns(t)
+                    .Triangle => 1.0f32 - 4.0f32 * std.f32.abs(t - 0.5f32) + 4.0f32 * (poly_blamp(t, dt) - poly_blamp(u, dt))
+                    .Sawtooth => 2.0f32 * t - 1.0f32 - poly_blep(t, dt)
+                    .Square => (if t < 0.5f32 { 1.0f32 } else { -1.0f32 }) + poly_blep(t, dt) - poly_blep(u, dt)
+                    .Noise => 0.0f32
+                }
+                ph += freq.to_f64() / GRAPH_HZ.to_f64()
+                if ph >= 1.0f64 { ph -= std.f64.floor(ph) }
+                v = [sample, sample]
+                DspNode.Osc { wave, phase: ph, hz: move hz_l, depth: move d_l }
+            }
+            .Noise { state, color, mem } => {
+                let st = dsp_scramble(state)
+                let m = mem
+                let w = ((st >> 8u32).to_f32() * (1.0f32 / 8388608.0f32)) - 1.0f32
+                let sample = match color {
+                    .White => w
+                    .Pink => {
+                        m[0u64] = 0.99765f32 * m[0u64] + 0.099046f32 * w
+                        m[1u64] = 0.963f32 * m[1u64] + 0.296516f32 * w
+                        m[2u64] = 0.57f32 * m[2u64] + 1.05269f32 * w
+                        (m[0u64] + m[1u64] + m[2u64] + 0.1848f32 * w) * 0.22f32
+                    }
+                    .Brown => {
+                        m[0u64] = 0.998f32 * m[0u64] + 0.032f32 * w
+                        m[0u64]
+                    }
+                }
+                v = [sample, sample]
+                DspNode.Noise { state: st, color, mem: m }
+            }
+            .Gain { gain, pan } => {
+                let g_l = move gain
+                let p_l = move pan
+                let inp = dsp.slots[refs[0u64]]
+                let g = g_l.at(i, params)
+                v = equal_power_balance([inp[0u64] * g, inp[1u64] * g], p_l.at(i, params))
+                DspNode.Gain { gain: move g_l, pan: move p_l }
+            }
+            .Multiply => {
+                let a = dsp.slots[refs[0u64]]
+                let b = dsp.slots[refs[1u64]]
+                v = [a[0u64] * b[0u64], a[1u64] * b[1u64]]
+                DspNode.Multiply
+            }
+            .Mix => {
+                let l = 0.0f32
+                let r = 0.0f32
+                for k in 0u64..refs.len() {
+                    l += dsp.slots[refs[k]][0u64]
+                    r += dsp.slots[refs[k]][1u64]
+                }
+                v = [l, r]
+                DspNode.Mix
+            }
+            .Envelope { adsr } => {
+                let inp = dsp.slots[refs[0u64]]
+                let g = adsr.gain(i)
+                v = [inp[0u64] * g, inp[1u64] * g]
+                DspNode.Envelope { adsr }
+            }
+            .Filter { svf, hz } => {
+                let flt = move svf
+                let hz_l = move hz
+                let inp = dsp.slots[refs[0u64]]
+                v = flt.process(inp, hz_l.at(i, params))
+                DspNode.Filter { svf: move flt, hz: move hz_l }
+            }
+            .Delay { buf_l, buf_r, cursor, feedback, ping_pong, mix } => {
+                let bl = move buf_l
+                let br = move buf_r
+                let cur = cursor
+                let m_l = move mix
+                let inp = dsp.slots[refs[0u64]]
+                let dl = bl[cur]
+                let dr = br[cur]
+                let el = if ping_pong { dr } else { dl }
+                let er = if ping_pong { dl } else { dr }
+                bl[cur] = inp[0u64] + el * feedback
+                br[cur] = inp[1u64] + er * feedback
+                cur = (cur + 1u64) % bl.len()
+                let m = m_l.at(i, params)
+                v = [inp[0u64] + (dl - inp[0u64]) * m, inp[1u64] + (dr - inp[1u64]) * m]
+                DspNode.Delay { buf_l: move bl, buf_r: move br, cursor: cur, feedback, ping_pong, mix: move m_l }
+            }
+            .Reverb { fdn, conv, scratch_l, scratch_r, mix } => {
+                let rf = move fdn
+                let rc = move conv
+                let sl = move scratch_l
+                let sr = move scratch_r
+                let m_l = move mix
+                let inp = dsp.slots[refs[0u64]]
+                let wet: [f32; 2] = [0.0f32; 2]
+                let rc2: Option<Room> = match move rc {
+                    .Some(room) => {
+                        let rm = move room
+                        sl[0u64] = inp[0u64]
+                        sr[0u64] = inp[1u64]
+                        rm.run(mut sl.items.slice_mut(0u64, 1u64), mut sr.items.slice_mut(0u64, 1u64))
+                        wet = [sl[0u64], sr[0u64]]
+                        .Some(move rm)
+                    }
+                    .None => {
+                        wet = rf.process_wet(inp)
+                        .None
+                    }
+                }
+                let m = m_l.at(i, params)
+                v = [inp[0u64] + (wet[0u64] - inp[0u64]) * m, inp[1u64] + (wet[1u64] - inp[1u64]) * m]
+                DspNode.Reverb { fdn: move rf, conv: move rc2, scratch_l: move sl, scratch_r: move sr, mix: move m_l }
+            }
+            .Drive { amount, mix } => {
+                let a_l = move amount
+                let m_l = move mix
+                let inp = dsp.slots[refs[0u64]]
+                let k = a_l.at(i, params)
+                let m = m_l.at(i, params)
+                let sl = inp[0u64] * (1.0f32 + k) / (1.0f32 + std.f32.abs(inp[0u64]) * k)
+                let sr = inp[1u64] * (1.0f32 + k) / (1.0f32 + std.f32.abs(inp[1u64]) * k)
+                v = [inp[0u64] + (sl - inp[0u64]) * m, inp[1u64] + (sr - inp[1u64]) * m]
+                DspNode.Drive { amount: move a_l, mix: move m_l }
+            }
+        }
+        dsp.nodes[s] = move next_node
+        if !std.f32.is_finite(v[0u64]) || !std.f32.is_finite(v[1u64]) || std.f32.abs(v[0u64]) > 65536.0f32 || std.f32.abs(v[1u64]) > 65536.0f32 {
+            return ([0.0f32, 0.0f32], false)
+        }
+        dsp.slots[s] = v
+    }
+    let out = equal_power_balance(dsp.slots[count - 1u64], plan.pan)
+    let scale = plan.gain * gate
+    ([out[0u64] * scale, out[1u64] * scale], true)
+}
+
+/// Pre-rendered finite procedural sound graph clip with metering and BLAKE3 digest.
+pub struct BakedClip {
+    pub id: str
+    pub clip: Clip
+    pub peak: f32
+    pub rms: f32
+    pub clipped: u64
+    pub digest: str
+}
+
+pub fn BakedClip.clone_baked(b: BakedClip) -> BakedClip {
+    let data = Vec.with_capacity<f32>(b.clip.data.len())
+    for i in 0u64..b.clip.data.len() { data.push(b.clip.data[i]) }
+    BakedClip {
+        id: b.id.clone(), clip: Clip { channels: b.clip.channels, rate: b.clip.rate, frames: b.clip.frames, data: move data }
+        peak: b.peak, rms: b.rms, clipped: b.clipped, digest: b.digest.clone()
+    }
+}
+
+/// Renders a finite `GraphPlan` to an exact 48 kHz interleaved stereo `BakedClip`.
+pub fn bake_graph(plan: GraphPlan, sample_names: [str], clips: [Clip]) -> Result<BakedClip, str> {
+    if plan.continuous { return .Err("a continuous graph needs a sample-clock stream") }
+    let dsp = VoiceDsp.new(plan, sample_names, clips)?
+    let n = plan.samples.to_u64()
+    let data = Vec.with_capacity<f32>(n * 2u64)
+    let fade = graph_frames(plan.fade)
+    let peak = 0.0f32
+    let sum_sq = 0.0f64
+    let clipped = 0u64
+    let empty_params: [f32; 0] = []
+    for i in 0u32..plan.samples {
+        let rev = plan.samples - 1u32 - i
+        let edge = if i < rev { i } else { rev }
+        let gate = if fade > 0u32 && edge < fade { edge.to_f32() / fade.to_f32() } else { 1.0f32 }
+        let (frame, ok) = dsp.frame(plan, i, empty_params, 1.0f32, gate, clips)
+        if !ok { return .Err("graph ${plan.id}: signal overflow at sample ${i}") }
+        let l = frame[0u64]
+        let r = frame[1u64]
+        let al = std.f32.abs(l)
+        let ar = std.f32.abs(r)
+        if al > peak { peak = al }
+        if ar > peak { peak = ar }
+        if al > 1.0f32 { clipped += 1u64 }
+        if ar > 1.0f32 { clipped += 1u64 }
+        sum_sq += l.to_f64() * l.to_f64() + r.to_f64() * r.to_f64()
+        data.push(l)
+        data.push(r)
+    }
+    let rms = if data.is_empty() { 0.0f32 } else { std.f64.sqrt(sum_sq / data.len().to_f64()).to_f32() }
+    let digest = pcm_digest(data.view_of())
+    .Ok(BakedClip {
+        id: plan.id.clone(), clip: Clip { channels: 2u64, rate: 48000.0f64, frames: n, data: move data }
+        peak, rms, clipped, digest
+    })
+}

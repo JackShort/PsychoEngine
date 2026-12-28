@@ -169,6 +169,14 @@ pub fn QueryBvh.empty() -> QueryBvh {
     QueryBvh { items: Vec.new<QueryBvhItem>(), nodes: Vec.new<QueryBvhNode>() }
 }
 
+pub fn QueryBvh.clone_bvh(b: QueryBvh) -> QueryBvh {
+    let items = Vec.with_capacity<QueryBvhItem>(b.items.len())
+    for i in 0u64..b.items.len() { items.push(b.items[i]) }
+    let nodes = Vec.with_capacity<QueryBvhNode>(b.nodes.len())
+    for i in 0u64..b.nodes.len() { nodes.push(b.nodes[i]) }
+    QueryBvh { items: move items, nodes: move nodes }
+}
+
 @inline(always)
 pub fn QueryBvh.is_empty(b: QueryBvh) -> bool {
     b.nodes.is_empty()
@@ -263,19 +271,45 @@ struct BvhWalk {
 
 fn BvhWalk.new() -> BvhWalk { BvhWalk { stack: [0u32; 64], top: 1u64, item: 0u64, end: 0u64 } }
 
-/// The next body whose box meets a region.
-fn QueryBvh.next_near(b: QueryBvh, space: Bounds, mut at: BvhWalk) -> Option<u64> {
+/// Spatial pruning predicate for `QueryBvh`: always tests `space` AABB overlap, and for
+/// non-axis-aligned 3D rays also rejects node and body boxes disjoint from the ray segment
+/// (`crates/world/src/physics/query_index.rs::QueryIndex::visit_motion`).
+@derive(Copy)
+struct QueryProbe {
+    space: Bounds
+    ray: bool
+    origin: pe_math.DVec3
+    travel: pe_math.DVec3
+}
+
+@inline
+fn QueryProbe.box_only(space: Bounds) -> QueryProbe {
+    QueryProbe { space, ray: false, origin: pe_math.DVec3.zero(), travel: pe_math.DVec3.zero() }
+}
+
+@inline @deterministic
+fn QueryProbe.meets(probe: QueryProbe, b: Bounds) -> bool {
+    if !b.intersects(probe.space) { return false }
+    if !probe.ray { return true }
+    // Allow more than CAST_EPS, rounding in the fixed mesh walk
+    // and the scale-dependent tolerance on convex face planes.
+    let padded = b.grow(1.0e-5 * (1.0 + dvec3_max_elem(b.max.sub(b.min))))
+    first_inside(probe.origin, probe.travel, padded.min, padded.max) is .Some(_)
+}
+
+/// The next body whose box meets a probe (region AABB + optional ray-slab filter).
+fn QueryBvh.next_near_probe(b: QueryBvh, probe: QueryProbe, mut at: BvhWalk) -> Option<u64> {
     if b.nodes.is_empty() { return .None }
     while true {
         while at.item < at.end {
             let k = at.item
             at.item += 1u64
-            if b.items[k].bounds.intersects(space) { return .Some(b.items[k].entry_idx.to_u64()) }
+            if probe.meets(b.items[k].bounds) { return .Some(b.items[k].entry_idx.to_u64()) }
         }
         if at.top == 0u64 { break }
         at.top -= 1u64
         let node = b.nodes[at.stack[at.top].to_u64()]
-        if !node.bounds.intersects(space) { continue }
+        if !probe.meets(node.bounds) { continue }
         if node.count == 0u32 {
             at.stack[at.top] = node.right
             at.stack[at.top + 1u64] = node.first
@@ -286,6 +320,11 @@ fn QueryBvh.next_near(b: QueryBvh, space: Bounds, mut at: BvhWalk) -> Option<u64
         }
     }
     .None
+}
+
+/// The next body whose box meets a region.
+fn QueryBvh.next_near(b: QueryBvh, space: Bounds, mut at: BvhWalk) -> Option<u64> {
+    b.next_near_probe(QueryProbe.box_only(space), mut at)
 }
 
 @inline(always)
@@ -299,13 +338,14 @@ priv fn entry_in_resting_bvh(e: BodyEntry) -> bool {
         && (e.target is .None) && (e.controller is .None) && (e.pose.frame is .None)
 }
 
-pub fn build_fixed_query_bvh(entries: [BodyEntry]) -> QueryBvh {
+pub fn build_fixed_query_bvh(entries: [BodyEntry], plane: Option<Plane>) -> QueryBvh {
     let items = Vec.new<QueryBvhItem>()
     for i in 0u64..entries.len() {
         if entries[i].pose.enabled && (entries[i].body.kind is .Static) && (entries[i].target is .None) {
-            let b = shape_bounds(
+            let b = shape_bounds_in(
                 entries[i].body.shape, entries[i].built,
                 vec3_d(entries[i].pose.translation), quat_d(entries[i].pose.rotation),
+                plane,
             )
             items.push(QueryBvhItem { bounds: b, entry_idx: i.to_u32() })
         }
@@ -314,13 +354,14 @@ pub fn build_fixed_query_bvh(entries: [BodyEntry]) -> QueryBvh {
 }
 
 /// Static broadphase BVH (enabled static bodies grown by `PHYS_MARGIN`), cached across ticks.
-pub fn build_static_broad_bvh(entries: [BodyEntry]) -> QueryBvh {
+pub fn build_static_broad_bvh(entries: [BodyEntry], plane: Option<Plane>) -> QueryBvh {
     let items = Vec.new<QueryBvhItem>()
     for i in 0u64..entries.len() {
         if entries[i].pose.enabled && (entries[i].body.kind is .Static) {
-            let b = shape_bounds(
+            let b = shape_bounds_in(
                 entries[i].body.shape, entries[i].built,
                 vec3_d(entries[i].pose.translation), quat_d(entries[i].pose.rotation),
+                plane,
             ).grow(PHYS_MARGIN)
             items.push(QueryBvhItem { bounds: b, entry_idx: i.to_u32() })
         }
@@ -437,15 +478,16 @@ pub fn broad_collect_pairs_bvh(
     sort_body_pairs(mut out)
 }
 
-pub fn build_resting_query_bvh(entries: [BodyEntry]) -> QueryBvh {
+pub fn build_resting_query_bvh(entries: [BodyEntry], plane: Option<Plane>) -> QueryBvh {
     let items = Vec.new<QueryBvhItem>()
     for i in 0u64..entries.len() {
         if entries[i].pose.enabled && (entries[i].body.kind is .Dynamic) && entries[i].pose.sleeping
             && (entries[i].target is .None) && (entries[i].controller is .None) && (entries[i].pose.frame is .None)
         {
-            let b = shape_bounds(
+            let b = shape_bounds_in(
                 entries[i].body.shape, entries[i].built,
                 vec3_d(entries[i].pose.translation), quat_d(entries[i].pose.rotation),
+                plane,
             )
             items.push(QueryBvhItem { bounds: b, entry_idx: i.to_u32() })
         }
@@ -453,7 +495,7 @@ pub fn build_resting_query_bvh(entries: [BodyEntry]) -> QueryBvh {
     QueryBvh.build(move items)
 }
 
-pub fn build_moving_query_bvh(entries: [BodyEntry]) -> QueryBvh {
+pub fn build_moving_query_bvh(entries: [BodyEntry], plane: Option<Plane>) -> QueryBvh {
     let items = Vec.new<QueryBvhItem>()
     for i in 0u64..entries.len() {
         if !entries[i].pose.enabled { continue }
@@ -463,14 +505,15 @@ pub fn build_moving_query_bvh(entries: [BodyEntry]) -> QueryBvh {
         {
             continue
         }
-        let b = shape_bounds(
+        let b = shape_bounds_in(
             entries[i].body.shape, entries[i].built,
             vec3_d(entries[i].pose.translation), quat_d(entries[i].pose.rotation),
+            plane,
         )
         if entries[i].body.kind is .Kinematic {
             // Who walks asks about where the tick takes it too
             let (tp, tq) = entries[i].stand(true)
-            b = b.union_b(shape_bounds(entries[i].body.shape, entries[i].built, tp, tq))
+            b = b.union_b(shape_bounds_in(entries[i].body.shape, entries[i].built, tp, tq, plane))
         }
         items.push(QueryBvhItem { bounds: b, entry_idx: i.to_u32() })
     }

@@ -92,6 +92,15 @@ typedef struct PeUfbxSceneInfo {
 _Static_assert(sizeof(PeUfbxSceneInfo) == 32, "PeUfbxSceneInfo size mismatch");
 _Static_assert(_Alignof(PeUfbxSceneInfo) == 8, "PeUfbxSceneInfo align mismatch");
 
+typedef struct PeUfbxExtractResult {
+    uint64_t buf_ptr;
+    uint64_t byte_len;
+    int32_t  status;
+    uint32_t _pad;
+} PeUfbxExtractResult;
+_Static_assert(sizeof(PeUfbxExtractResult) == 24, "PeUfbxExtractResult size mismatch");
+_Static_assert(_Alignof(PeUfbxExtractResult) == 8, "PeUfbxExtractResult align mismatch");
+
 typedef struct PeMiniaudioDecodeResult {
     uint64_t pcm_ptr;
     uint64_t frame_count;
@@ -138,7 +147,7 @@ void pe_codec_brotli_decompress(
     PeBrotliResult *out
 );
 
-/* meshoptimizer (parity with crates/art/src/refinement/{builder,support}.rs) */
+/* meshoptimizer (parity with crates/art/src/refinement/{builder,support}.rs & meshopt 0.6) */
 uint64_t pe_codec_meshopt_build_meshlets_bound(
     uint64_t index_count,
     uint64_t max_vertices,
@@ -155,6 +164,52 @@ int32_t pe_codec_meshopt_optimize_vertex_cache_fifo(
     uint64_t vertex_count,
     uint32_t cache_size
 );
+int32_t pe_codec_meshopt_optimize_overdraw(
+    uint32_t *dst_ptr,       uint64_t dst_len,
+    const uint32_t *src_ptr, uint64_t src_len,
+    const float *pos_ptr,    uint64_t pos_len,
+    uint64_t vertex_count,
+    uint64_t pos_stride,
+    float threshold
+);
+uint64_t pe_codec_meshopt_optimize_vertex_fetch(
+    uint8_t *dst_verts_ptr,       uint64_t dst_verts_len,
+    uint32_t *indices_ptr,        uint64_t indices_len,
+    const uint8_t *src_verts_ptr, uint64_t src_verts_len,
+    uint64_t vertex_count,
+    uint64_t vertex_size
+);
+uint64_t pe_codec_meshopt_encode_vertex_buffer(
+    uint8_t *dst_ptr,       uint64_t dst_len,
+    const uint8_t *src_ptr, uint64_t src_len,
+    uint64_t vertex_count,
+    uint64_t vertex_size
+);
+int32_t pe_codec_meshopt_decode_vertex_buffer(
+    uint8_t *dst_ptr,       uint64_t dst_len,
+    uint64_t vertex_count,
+    uint64_t vertex_size,
+    const uint8_t *src_ptr, uint64_t src_len
+);
+uint64_t pe_codec_meshopt_encode_index_sequence(
+    uint8_t *dst_ptr,        uint64_t dst_len,
+    const uint32_t *src_ptr, uint64_t src_len
+);
+int32_t pe_codec_meshopt_decode_index_sequence(
+    uint8_t *dst_ptr,       uint64_t dst_len,
+    uint64_t index_count,
+    uint64_t index_size,
+    const uint8_t *src_ptr, uint64_t src_len
+);
+int32_t pe_codec_meshopt_decode_index_buffer(
+    uint8_t *dst_ptr,       uint64_t dst_len,
+    uint64_t index_count,
+    uint64_t index_size,
+    const uint8_t *src_ptr, uint64_t src_len
+);
+int32_t pe_codec_meshopt_decode_filter_oct(uint8_t *buf_ptr, uint64_t buf_len, uint64_t count, uint64_t stride);
+int32_t pe_codec_meshopt_decode_filter_quat(uint8_t *buf_ptr, uint64_t buf_len, uint64_t count, uint64_t stride);
+int32_t pe_codec_meshopt_decode_filter_exp(uint8_t *buf_ptr, uint64_t buf_len, uint64_t count, uint64_t stride);
 void pe_codec_meshopt_simplify_with_attributes(
     uint32_t *dst_ptr,          uint64_t dst_len,
     const uint32_t *idx_ptr,    uint64_t idx_len,
@@ -166,13 +221,25 @@ void pe_codec_meshopt_simplify_with_attributes(
     PeMeshoptSimplifyResult *out
 );
 
-/* ufbx (FBX scene loader) */
+/* ufbx (FBX scene loader + full UFBX_BIN1 scene extractor) */
 void pe_codec_ufbx_load_memory(
     const uint8_t *data_ptr, uint64_t data_len,
     const PeUfbxLoadOpts *opts,
     PeUfbxSceneInfo *out
 );
 void pe_codec_ufbx_free_scene(uint64_t scene_handle);
+void pe_codec_ufbx_extract_scene(
+    const uint8_t *data_ptr, uint64_t data_len,
+    uint32_t fps,
+    PeUfbxExtractResult *out
+);
+int32_t pe_codec_ufbx_copy_buf(
+    uint64_t buf_ptr,
+    uint64_t src_len,
+    uint8_t *dst_ptr,
+    uint64_t dst_len
+);
+void pe_codec_ufbx_free_buf(uint64_t buf_ptr);
 
 /* miniaudio (MP3/FLAC/OGG/WAV -> f32 PCM) */
 void pe_codec_miniaudio_decode_memory(

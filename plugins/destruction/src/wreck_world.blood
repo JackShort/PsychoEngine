@@ -16,6 +16,10 @@ pub struct WreckTouch {
     pub normal: [f32; 3]
     pub impulse: f32
     pub closing_speed: f32
+    pub began: bool
+    pub penetration: f32
+    pub compound_a: bool
+    pub compound_b: bool
 }
 
 /// A lump that gets a body in this tick
@@ -32,6 +36,7 @@ pub struct NewLump {
 /// The bodies. A change that fails has an effect on nothing else, since the tick is given up then.
 pub trait WreckBodies {
     /// The gravity
+    fn hold_piece(mut b: Self, id: str)
     fn pull(b: Self) -> [f32; 3]
 
     /// What touched a model or something that came off one. Contacts that ended and those of sensors
@@ -121,12 +126,15 @@ priv fn body_in_game(move d: BodyDef) -> world.Body {
     out.sensor = d.sensor
     out.center_of_mass = d.center_of_mass
     out.surface = match d.surface { .Some(name) => .Some(name.clone()), .None => .None }
+    out.separate_sections = !d.triangle_sections.is_empty()
+    out.triangle_sections = move d.triangle_sections
     let shape = move d.shape
     out.shape = PhysShape.in_game(move shape)
     out
 }
 
 impl WreckBodies for world.Physics {
+    fn hold_piece(mut b: world.Physics, id: str) { b.hold_piece_for_step(id) }
     fn pull(b: world.Physics) -> [f32; 3] { b.config.gravity }
 
     fn touches(b: world.Physics, models: WreckModels) -> Vec<WreckTouch> {
@@ -136,7 +144,8 @@ impl WreckBodies for world.Physics {
             let e = b.events[i]
             if e.sensor || (e.phase is .End) || !touch_matters(b, models, e.a, e.b) { continue }
             out.push(WreckTouch {
-                a: name(e.a), b: name(e.b), point: e.point, normal: e.normal, impulse: e.impulse, closing_speed: e.closing_speed
+                a: name(e.a), b: name(e.b), point: e.point, normal: e.normal, impulse: e.impulse, closing_speed: e.closing_speed,
+                began: e.phase is .Begin, penetration: e.penetration, compound_a: e.part_a is .Some(_), compound_b: e.part_b is .Some(_)
             })
         }
         out
@@ -201,8 +210,8 @@ impl WreckBodies for world.Physics {
             .None => .None
         }
         // A model that a joint holds keeps its body.
-        let _ = b.replace_own(id, given, at.t, at.q)?
-        .Ok(())
+        let remains: Vec<world.Remains> = [world.Remains { entity: id.clone(), body: move given, translation: at.t, rotation: at.q }]
+        b.replace_own_solids(move remains)
     }
 
     fn give_back_own(mut b: world.Physics, id: str, body: Option<world.Body>, at: Motion) -> Result<(), str> {
@@ -246,6 +255,12 @@ fn PhysShape.of_scene(own: world.Shape) -> PhysShape {
         .Sphere { radius } => .Box { half_extents: [radius, radius, radius] }
         .Box { half_extents } => .Box { half_extents }
         .Capsule { radius, half_height } => .Box { half_extents: [radius, half_height + radius, radius] }
+        .Cylinder { .. } | .Cone { .. } => {
+            match own.revolved_proxy_mesh() {
+                .Some((vs, ts)) => .Convex { vertices: move vs, triangles: move ts }
+                .None => .Box { half_extents: [0.5f32, 0.5f32, 0.5f32] }
+            }
+        }
         .Mesh { vertices, triangles } => .Mesh { vertices: vertices.clone(), triangles: triangles.clone() }
         .Convex { vertices, triangles } => .Convex { vertices: vertices.clone(), triangles: triangles.clone() }
         .Compound { parts } => {
@@ -276,6 +291,7 @@ priv fn BodyDef.of_scene(own: world.Body) -> BodyDef {
 }
 
 impl WreckBodies for PhysicsWorld {
+    fn hold_piece(mut b: PhysicsWorld, id: str) { let _ = b.held_pieces.insert(id.clone(), true) }
     fn pull(b: PhysicsWorld) -> [f32; 3] { b.gravity }
 
     fn touches(b: PhysicsWorld, models: WreckModels) -> Vec<WreckTouch> {
@@ -284,7 +300,8 @@ impl WreckBodies for PhysicsWorld {
             let e = b.events[i]
             if e.sensor || (e.phase is .End) || !touch_matters(b, models, e.a, e.b) { continue }
             out.push(WreckTouch {
-                a: e.a.clone(), b: e.b.clone(), point: e.point, normal: e.normal, impulse: e.impulse, closing_speed: e.closing_speed
+                a: e.a.clone(), b: e.b.clone(), point: e.point, normal: e.normal, impulse: e.impulse, closing_speed: e.closing_speed,
+                began: e.phase is .Begin, penetration: e.penetration, compound_a: e.part_a is .Some(_), compound_b: e.part_b is .Some(_)
             })
         }
         out

@@ -1,0 +1,433 @@
+/// Crash/partial-sync recovery (`recover_partial_sync_and_import_external_changes`), lossless
+/// roundtrip preservation across every real project in `examples/` and `tests/fixtures/` (including
+/// unknown JSON fields), and automatic disk write-back on commit and service close.
+namespace engine
+
+const SYNC_RECOVERY_DIR: str = "/tmp/pe-engine-test-sync-recovery"
+
+const ALL_REAL_PROJECTS: [str; 6] = [
+    "examples/after-hours",
+    "examples/low-signal",
+    "examples/periastron",
+    "examples/witchlight",
+    "tests/fixtures/first-game",
+    "tests/fixtures/bell-yard",
+]
+
+priv fn sync_recovery_blank(name: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    let root = "${SYNC_RECOVERY_DIR}/${name}"
+    let _ = try std.sys.Fs.remove_tree(root)
+    assert (try std.sys.Fs.make_dir_all("${root}/scripts")).is_ok()
+    assert write_project_dir(root, Project.blank("demo", "Demo")) is .Ok(_)
+    root
+}
+
+/// Copies every project file of `src_root` into a clean temp folder `dst_root` preserving exact text.
+priv fn copy_project_files_to(src_root: str, dst_root: str) -> Result<pe_project.ProjectFiles, EngineFault> needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(dst_root)
+    if (try std.sys.Fs.make_dir_all(dst_root)).is_err() {
+        return .Err(EngineFault.new("io_error", "failed to create '${dst_root}'"))
+    }
+    let files = match pe_project.ProjectFiles.read(src_root) {
+        .Ok(f) => move f
+        .Err(faults) => return .Err(files_fault(faults))
+    }
+    let paths = files.files.keys_cloned()
+    for i in 0u64..paths.len() {
+        let rel = paths[i]
+        let full = "${dst_root}/${rel}"
+        if rsplit_once_byte(full, 47u8) is .Some((parent, _)) {
+            if (try std.sys.Fs.make_dir_all(parent)).is_err() {
+                return .Err(EngineFault.new("io_error", "failed to create '${parent}'"))
+            }
+        }
+        let text = file_text_of(files, rel)
+        if (try std.sys.Fs.write(full, std.bytes.of_str(text))).is_err() {
+            return .Err(EngineFault.new("io_error", "failed to write '${full}'"))
+        }
+    }
+    .Ok(move files)
+}
+
+/// Opens an `EngineService` bound to `db` for `actor` with an existing or newly opened `main` session.
+priv fn service_for_actor(db: SqliteProjectStore, actor: str) -> Result<(EngineService, str), EngineFault> {
+    let svc = EngineService.with_actor_and_grants(actor, pe_plugin.GrantSet.all(), db.root, Project.blank("none", "None"))
+    svc.store = db.store.clone_store()
+    svc.folder = .Some(db.folder())
+    let sid = value_in(svc.call("session.open", "{\"branch\":\"main\"}")?, "session")
+    .Ok((move svc, sid))
+}
+
+priv fn attach_service_for_actor(db: SqliteProjectStore, actor: str) -> EngineService {
+    let svc = EngineService.with_actor_and_grants(actor, pe_plugin.GrantSet.all(), db.root, Project.blank("none", "None"))
+    svc.store = db.store.clone_store()
+    svc.folder = .Some(db.folder())
+    svc
+}
+
+// ---------------------------------------------------------------------------
+// 1. 1:1 Port of `origin/main:crates/engine/src/store_tests.rs::recover_partial_sync_and_import_external_changes`
+// ---------------------------------------------------------------------------
+
+test "recover_partial_sync_and_import_external_changes" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, ShaderCompiler.Unavailable, Errands.Folder(words()) } {
+        ended_well(run_recover_partial_sync_and_import_external_changes())
+    }
+}
+
+fn run_recover_partial_sync_and_import_external_changes() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = sync_recovery_blank("recover-partial-sync")
+    let db = SqliteProjectStore.open(root, .None, "ada", .Full)?
+    let (svc, sid) = service_for_actor(db, "ada")?
+    let initial_head = svc.store.branch_head("main")?
+
+    // 1. Edit fog=1.3, rename entity[0] ("camera") to "New", and insert route "probe" {"id":"probe","ticks":10}.
+    let ops = "{\"op\":\"game.set\",\"field\":\"environment.fog\",\"value\":1.3},{\"op\":\"rename\",\"entity\":\"camera\",\"name\":\"New\"},{\"op\":\"route.set\",\"id\":\"probe\",\"route\":{\"id\":\"probe\",\"ticks\":10}}"
+    let edit_res = svc.call("scene.patch", "{\"session\":\"${sid}\",\"base\":\"${initial_head}\",\"ops\":[${ops}],\"requestKey\":\"edits\"}")?
+    let rev = value_in(edit_res, "revision")
+    assert !rev.is_empty() && rev != initial_head
+    let changed = svc.store.read_revision(rev)?
+
+    // 2. Persist revision, record pending_revision/pending_files in `.engine/venom.sqlite`,
+    //    write ONLY `game.json` to disk, and simulate process drop before remaining files are written.
+    db.save_service(svc.store, mut svc.jobs)?
+    let texts = revision_texts(svc.store, db.folder(), rev)?
+    db.begin_sync_journal(rev, texts.digests())?
+    write_text(root, "game.json", file_text_of(texts, "game.json"))
+    db.close()
+
+    // 3. Reopen database: partial sync is detected without corrupting history or misclassifying as external edit.
+    let db2 = SqliteProjectStore.open(root, .None, "ada", .Full)?
+    assert db2.has_unfinished_save()
+    assert db2.pending_revision() == .Some(rev.clone())
+    assert db2.notices.len() == 1u64 && db2.notices[0u64].code == "save_incomplete"
+    let svc2 = attach_service_for_actor(db2, "ada")
+
+    // 4. Resume sync via `workspace.sync` and verify idempotency with the same requestKey.
+    let sync1_args = "{\"session\":\"${sid}\",\"base\":\"${rev}\",\"requestKey\":\"sync1\"}"
+    let complete = svc2.run("workspace.sync", sync1_args)?
+    assert svc2.run("workspace.sync", sync1_args)? == complete
+    let on_disk_after_recovery = read_project_dir(root)?
+    std.test.assert_eq("recovered_fog", on_disk_after_recovery.game.fog, changed.game.fog)
+    std.test.assert_eq("recovered_entity_name", on_disk_after_recovery.scene.entities[0u64].name, "New")
+    assert on_disk_after_recovery.routes.contains("probe")
+    std.test.assert_eq("recovered_project_json", on_disk_after_recovery.to_json(), changed.to_json())
+
+    // 5. External edit on disk (`game.json` name = "Disk") + parallel edit on `main` (fog = 2.0).
+    let ext_game = parse_json_obj(text_on_disk(root, "game.json"))?
+    set_member(mut ext_game, "name", text_value("Disk"))
+    let ext_text = pe_project.json_text(ext_game) catch { _ => std.json.encode<std.json.Value>(ext_game) }
+    write_text(root, "game.json", ext_text)
+
+    let later_res = svc2.call("scene.patch", "{\"session\":\"${sid}\",\"base\":\"${rev}\",\"ops\":[{\"op\":\"game.set\",\"field\":\"environment.fog\",\"value\":2.0}],\"requestKey\":\"parallel\"}")?
+    let later = value_in(later_res, "revision")
+    assert !later.is_empty() && later != rev
+
+    // 6. Sync must refuse with `disk_conflict`, never overwriting external disk edits.
+    let conflict_err = match svc2.run("workspace.sync", "{\"session\":\"${sid}\",\"base\":\"${later}\",\"requestKey\":\"external\"}") {
+        .Ok(_) => ""
+        .Err(f) => f.code.clone()
+    }
+    std.test.assert_eq("conflict_code", conflict_err, "disk_conflict")
+
+    // 7. `workspace.status` -> `workspace.import` (3-way merge) -> `syncNeeded: true` -> `workspace.sync`.
+    let status = svc2.run("workspace.status", "{\"session\":\"${sid}\"}")?
+    assert status.contains("\"dirty\":[\"game.json\"]")
+    let disk = value_in(status, "disk")
+    let merged_json = svc2.run("workspace.import", "{\"session\":\"${sid}\",\"base\":\"${later}\",\"disk\":\"${disk}\",\"requestKey\":\"import\"}")?
+    assert merged_json.contains("\"syncNeeded\":true")
+    let merged_rev = value_in(merged_json, "revision")
+    assert !merged_rev.is_empty() && merged_rev != later
+
+    let _ = svc2.run("workspace.sync", "{\"session\":\"${sid}\",\"base\":\"${merged_rev}\",\"requestKey\":\"sync2\"}")?
+    let reloaded = read_project_dir(root)?
+    std.test.assert_eq("merged_name", reloaded.game.name, "Disk")
+    std.test.assert_eq("merged_fog", reloaded.game.fog, 2.0f32)
+    std.test.assert_eq("merged_entity_name", reloaded.scene.entities[0u64].name, "New")
+    assert reloaded.routes.contains("probe")
+    let clean_status = svc2.run("workspace.status", "{\"session\":\"${sid}\"}")?
+    assert clean_status.contains("\"dirty\":[]") && clean_status.contains("\"pending\":null")
+
+    let _ = svc2.sync_on_service_close(mut db2)?
+    db2.close()
+    opens_quietly(root, merged_rev)?
+
+    // 8. Legacy battle-mode `armies`: empty list still opens and is dropped cleanly; non-empty list
+    //    is refused with a message mentioning "battle mode".
+    let base_proj = reloaded.clone_project()
+    let base_game = parse_json_obj(file_text_of(base_proj.files, "game.json"))?
+    assert base_game.get_view("armies") is .None
+    let base_world = pe_project.game_project_playable(base_proj.files)
+
+    let with_empty = base_proj.files.clone()
+    let empty_game = parse_json_obj(file_text_of(with_empty, "game.json"))?
+    set_member(mut empty_game, "armies", list_value(Vec.new<std.json.Value>()))
+    let empty_text = pe_project.json_text(empty_game) catch { _ => std.json.encode<std.json.Value>(empty_game) }
+    assert with_empty.set_text("game.json", empty_text) is .Ok(_)
+    let empty_world = pe_project.game_project_playable(with_empty)
+    assert pe_project.playable_issues(empty_world).is_empty()
+    std.test.assert_eq("empty_armies_matches_game", empty_world.project.game.name, base_world.project.game.name)
+    std.test.assert_eq("empty_armies_fog", empty_world.project.game.environment.fog, base_world.project.game.environment.fog)
+
+    let with_battle = base_proj.files.clone()
+    let battle_game = parse_json_obj(file_text_of(with_battle, "game.json"))?
+    let red = empty_object()
+    set_member(mut red, "id", text_value("red"))
+    let armies_list = Vec.new<std.json.Value>()
+    armies_list.push(move red)
+    set_member(mut battle_game, "armies", list_value(move armies_list))
+    let battle_text = pe_project.json_text(battle_game) catch { _ => std.json.encode<std.json.Value>(battle_game) }
+    assert with_battle.set_text("game.json", battle_text) is .Ok(_)
+    let battle_proj = Project.of_files(with_battle)?
+    let battle_issues = battle_proj.validate_issues()
+    let has_battle_msg = false
+    for i in 0u64..battle_issues.len() {
+        if battle_issues[i].contains("battle mode") { has_battle_msg = true }
+    }
+    assert has_battle_msg
+
+    let _ = try std.sys.Fs.remove_tree(root)
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 2. Lossless Roundtrip on EVERY Project in `examples/` and `tests/fixtures/`
+// ---------------------------------------------------------------------------
+
+test "lossless_roundtrip_all_example_and_fixture_projects_preserves_unknown_fields" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, ShaderCompiler.Unavailable, Errands.Folder(words()) } {
+        ended_well(run_lossless_roundtrip_all_projects())
+    }
+}
+
+fn run_lossless_roundtrip_all_projects() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    for idx in 0u64..ALL_REAL_PROJECTS.len() {
+        let src = ALL_REAL_PROJECTS[idx]
+        let dst = "${SYNC_RECOVERY_DIR}/roundtrip-${idx}"
+        let orig_files = copy_project_files_to(src, dst)?
+
+        // Part A: Exact Rust-compatible roundtrip on the unmodified real project.
+        // Every existing key/value (including `play.sdk`, `play.npc`, `play.ui`, `play.levels`,
+        // `terrain`, `pluginConfigs`, `Driver`, `Custom`, etc.) and every untouched file survives
+        // read -> edit -> auto write-back -> service close -> reload cleanly with 0 playable issues.
+        let db = SqliteProjectStore.open(dst, .None, "alice", .Full)?
+        std.test.assert_eq("${src} open notices", db.notices.len(), 0u64)
+        let noop = db.sync_main_to_disk()?
+        std.test.assert_eq("${src} noop written", noop.written.len(), 0u64)
+        std.test.assert_eq("${src} noop removed", noop.removed.len(), 0u64)
+
+        let head0 = db.store.branch_head("main")?
+        let initial_proj = db.store.read_revision(head0)?
+        let orig_id = initial_proj.game.id.clone()
+        let scene_rel = "scenes/${initial_proj.game.scene}.scene.json"
+        let first_entity_id = initial_proj.scene.entities[0u64].id.clone()
+        assert !first_entity_id.is_empty()
+
+        let (svc, sid) = service_for_actor(db, "alice")?
+        let r1 = svc.run("scene.patch", "{\"session\":\"${sid}\",\"base\":\"${head0}\",\"ops\":[{\"op\":\"game.set\",\"field\":\"environment.fog\",\"value\":0.37}],\"requestKey\":\"rt1\"}")?
+        let rev1 = value_in(r1, "revision")
+        assert !rev1.is_empty() && rev1 != head0
+        assert text_on_disk(dst, "game.json").contains("0.37")
+
+        let r2 = svc.call("scene.patch", "{\"session\":\"${sid}\",\"base\":\"${rev1}\",\"ops\":[{\"op\":\"rename\",\"entity\":\"${first_entity_id}\",\"name\":\"RoundtripEntity\"}],\"requestKey\":\"rt2\"}")?
+        let rev2 = value_in(r2, "revision")
+        assert !rev2.is_empty() && rev2 != rev1
+        let closed_sync = svc.sync_on_service_close(mut db)?
+        assert closed_sync is .Some(_)
+        db.close()
+
+        let disk_game = parse_json_obj(text_on_disk(dst, "game.json"))?
+        std.test.assert_eq("${src} id", j_opt_str(disk_game, "id") ?? "", orig_id)
+        assert text_on_disk(dst, scene_rel).contains("\"RoundtripEntity\"")
+
+        // Every untouched file (scripts, UI, routes, docs, materials, assets, other scenes) is byte-identical!
+        let orig_paths = orig_files.files.keys_cloned()
+        for p_i in 0u64..orig_paths.len() {
+            let rel = orig_paths[p_i]
+            if rel == "game.json" || rel == scene_rel || rel == "game.lock" { continue }
+            std.test.assert_eq("${src} untouched ${rel}", text_on_disk(dst, rel), file_text_of(orig_files, rel))
+        }
+
+        // Playable reader accepts the roundtripped project with 0 issues (Rust `origin/main` compatible).
+        let reloaded = read_project_dir(dst)?
+        let reading = pe_project.game_project_playable(reloaded.files)
+        std.test.assert_eq("${src} playable issues", pe_project.playable_issues(reading).len(), 0u64)
+        opens_quietly(dst, rev2)?
+        let _ = try std.sys.Fs.remove_tree(dst)
+
+        // Part B: Unknown fields that this version does not know (`futureCustomField`,
+        // `futureAtmosphere`, `futureSceneMeta`, `futureEntityTag`, `FuturePluginComp`) are preserved
+        // byte-cleanly across open -> commit auto write-back -> service close -> reload!
+        let dst_unk = "${SYNC_RECOVERY_DIR}/roundtrip-unknown-${idx}"
+        let _ = copy_project_files_to(src, dst_unk)?
+
+        let game_v = parse_json_obj(text_on_disk(dst_unk, "game.json"))?
+        let custom_obj = parse_json_obj("{\"keepMe\":42,\"nested\":[\"alpha\",\"beta\"]}")?
+        set_member(mut game_v, "futureCustomField", move custom_obj)
+        if game_v.get_view("environment") is .Some(env_v) {
+            let env_copy = parse_json_obj(std.json.encode<std.json.Value>(env_v))?
+            let atm = std.json.Value.parse("0.875") catch { _ => std.json.Value.Null }
+            set_member(mut env_copy, "futureAtmosphere", move atm)
+            set_member(mut game_v, "environment", move env_copy)
+        }
+        let game_with_unknown = pe_project.json_text(game_v) catch { _ => std.json.encode<std.json.Value>(game_v) }
+        write_text(dst_unk, "game.json", game_with_unknown)
+
+        let scene_v = parse_json_obj(text_on_disk(dst_unk, scene_rel))?
+        set_member(mut scene_v, "futureSceneMeta", text_value("rust-compat-v9"))
+        if scene_v.get_view("entities") is .Some(.List { items }) && items.len() > 0u64 {
+            let ent_list = Vec.with_capacity<std.json.Value>(items.len())
+            for e_i in 0u64..items.len() {
+                let ev = parse_json_obj(std.json.encode<std.json.Value>(items[e_i]))?
+                if e_i == 0u64 {
+                    set_member(mut ev, "futureEntityTag", std.json.Value.Bool { value: true })
+                    let comps = match ev.get_view("components") {
+                        .Some(cv) => parse_json_obj(std.json.encode<std.json.Value>(cv))?
+                        .None => empty_object()
+                    }
+                    set_member(mut comps, "FuturePluginComp", parse_json_obj("{\"power\":99,\"label\":\"preserved\"}")?)
+                    set_member(mut ev, "components", move comps)
+                }
+                ent_list.push(move ev)
+            }
+            set_member(mut scene_v, "entities", list_value(move ent_list))
+        }
+        let scene_with_unknown = pe_project.json_text(scene_v) catch { _ => std.json.encode<std.json.Value>(scene_v) }
+        write_text(dst_unk, scene_rel, scene_with_unknown)
+
+        let db_u = SqliteProjectStore.open(dst_unk, .None, "alice", .Full)?
+        std.test.assert_eq("${src} unknown open notices", db_u.notices.len(), 0u64)
+        let (svc_u, sid_u) = service_for_actor(db_u, "alice")?
+        let head_u = svc_u.store.branch_head("main")?
+        let ru1 = svc_u.run("scene.patch", "{\"session\":\"${sid_u}\",\"base\":\"${head_u}\",\"ops\":[{\"op\":\"game.set\",\"field\":\"environment.fog\",\"value\":0.37}],\"requestKey\":\"unk1\"}")?
+        let rev_u1 = value_in(ru1, "revision")
+        assert !rev_u1.is_empty() && rev_u1 != head_u
+        let ru2 = svc_u.call("scene.patch", "{\"session\":\"${sid_u}\",\"base\":\"${rev_u1}\",\"ops\":[{\"op\":\"rename\",\"entity\":\"${first_entity_id}\",\"name\":\"UnknownPreserved\"}],\"requestKey\":\"unk2\"}")?
+        let rev_u2 = value_in(ru2, "revision")
+        assert !rev_u2.is_empty() && rev_u2 != rev_u1
+        let flushed_u = svc_u.sync_on_service_close(mut db_u)?
+        assert flushed_u is .Some(_)
+        db_u.close()
+
+        let unk_game_text = text_on_disk(dst_unk, "game.json")
+        assert unk_game_text.contains("0.37")
+        assert unk_game_text.contains("\"futureCustomField\"")
+        assert unk_game_text.contains("\"keepMe\": 42")
+        assert unk_game_text.contains("\"alpha\"") && unk_game_text.contains("\"beta\"")
+        assert unk_game_text.contains("\"futureAtmosphere\": 0.875")
+
+        let unk_scene_text = text_on_disk(dst_unk, scene_rel)
+        assert unk_scene_text.contains("\"UnknownPreserved\"")
+        assert unk_scene_text.contains("\"futureSceneMeta\": \"rust-compat-v9\"")
+        assert unk_scene_text.contains("\"futureEntityTag\": true")
+        assert unk_scene_text.contains("\"FuturePluginComp\"")
+        assert unk_scene_text.contains("\"power\": 99")
+        assert unk_scene_text.contains("\"label\": \"preserved\"")
+
+        opens_quietly(dst_unk, rev_u2)?
+        let _ = try std.sys.Fs.remove_tree(dst_unk)
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 3. Automatic Write-Back on Commit (`svc.run`) & Service Close (`sync_on_service_close`)
+// ---------------------------------------------------------------------------
+
+test "automatic_writeback_on_commit_and_service_close_persists_changed_scene" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, ShaderCompiler.Unavailable, Errands.Folder(words()) } {
+        ended_well(run_automatic_writeback_and_close())
+    }
+}
+
+fn run_automatic_writeback_and_close() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_folder("auto-writeback")?
+    let root = db.root.clone()
+    let h0 = svc.store.branch_head("main")?
+
+    // Part A: `svc.run("scene.patch", ...)` automatically writes the changed scene back to disk.
+    let res1 = svc.run("scene.patch", "{\"session\":\"${sid}\",\"base\":\"${h0}\",\"ops\":[{\"op\":\"rename\",\"entity\":\"camera\",\"name\":\"AutoSynced\"}],\"requestKey\":\"auto1\"}")?
+    let r1 = value_in(res1, "revision")
+    assert r1 != h0
+    assert text_on_disk(root, START_SCENE).contains("\"AutoSynced\"")
+    assert svc.store.checkout_revision == r1
+    assert folder_asks(mut svc, "workspace.status", "\"session\":\"${sid}\"").contains("\"dirty\":[]")
+
+    // Part B: Unsynced `svc.call` edit is automatically flushed on `sync_on_service_close`.
+    let r2 = patch_main(mut svc, sid, "{\"op\":\"rename\",\"entity\":\"camera\",\"name\":\"SavedOnClose\"}", "close1")?
+    assert r2 != r1
+    assert !text_on_disk(root, START_SCENE).contains("\"SavedOnClose\"")
+    let flushed = svc.sync_on_service_close(mut db)?
+    assert flushed is .Some(_)
+    db.close()
+    assert text_on_disk(root, START_SCENE).contains("\"SavedOnClose\"")
+    opens_quietly(root, r2)?
+
+    // Part C: External disk edit before `svc.run("scene.patch", ...)` does NOT fail DB commit and
+    // does NOT overwrite the external edit; caller resolves cleanly via import + sync.
+    let db2 = open_checkout(root)?
+    let (svc2, sid2) = service_on(db2)?
+    write_text(root, DOOR, script("external-edit"))
+    let res3 = svc2.run("scene.patch", "{\"session\":\"${sid2}\",\"base\":\"${r2}\",\"ops\":[${TOUR_ONE}],\"requestKey\":\"auto3\"}")?
+    let r3 = value_in(res3, "revision")
+    assert r3 != r2 && svc2.store.branch_head("main")? == r3
+    assert text_on_disk(root, DOOR) == script("external-edit")
+    assert text_on_disk(root, TOUR) == "(none)"
+
+    let status = svc2.run("workspace.status", "{\"session\":\"${sid2}\"}")?
+    let disk = value_in(status, "disk")
+    let imp = svc2.run("workspace.import", "{\"session\":\"${sid2}\",\"base\":\"${r3}\",\"disk\":\"${disk}\",\"requestKey\":\"imp3\"}")?
+    let r4 = value_in(imp, "revision")
+    assert r4 != r3
+    let _ = svc2.run("workspace.sync", "{\"session\":\"${sid2}\",\"base\":\"${r4}\",\"requestKey\":\"sync3\"}")?
+    assert laps_on_disk(root, 1u64) && text_on_disk(root, DOOR) == script("external-edit")
+    let _ = svc2.sync_on_service_close(mut db2)?
+    db2.close()
+    opens_quietly(root, r4)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Interrupted Save Foreign-Deletion Protection & `recover_unfinished_save`
+// ---------------------------------------------------------------------------
+
+test "unfinished_save_recovery_detects_external_deletion_and_recovers_cleanly" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw } {
+        ended_well(run_unfinished_save_deletion_protection())
+    }
+}
+
+fn run_unfinished_save_deletion_protection() -> Result<(), EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = saved_project("unfinished-delete")
+    let first = open_checkout(root)?
+    let lamp = set_lamp("lamp")
+    let rev = next_revision(mut first, "${TOUR_ONE},${lamp}")?
+    cut_save(first, root, rev, [TOUR])?
+
+    let db = open_checkout(root)?
+    assert db.has_unfinished_save()
+    assert db.pending_revision() == .Some(rev.clone())
+
+    // Externally deleting a tracked file (`scripts/door.venom`) that the save was NOT removing
+    // must be caught as `disk_conflict`, never silently overwritten/recreated.
+    assert (try std.sys.Fs.remove("${root}/${DOOR}")).is_ok()
+    match db.recover_unfinished_save() {
+        .Ok(_) => assert false
+        .Err(f) => {
+            std.test.assert_eq("conflict_code", f.code, "disk_conflict")
+            assert f.detail_json.contains(DOOR)
+        }
+    }
+    assert text_on_disk(root, DOOR) == "(none)" && text_on_disk(root, LAMP) == "(none)"
+
+    // Once the tracked file is restored, `recover_unfinished_save` completes the interrupted sync.
+    write_text(root, DOOR, script("old"))
+    let recovered = db.recover_unfinished_save()?
+    match move recovered {
+        .Some(saved) => std.test.assert_eq("recovered_written", listed(saved.written), "${LAMP};game.lock;")
+        .None => assert false
+    }
+    assert !db.has_unfinished_save() && db.pending_revision() is .None
+    assert text_on_disk(root, LAMP) == script("lamp")
+    db.close()
+    opens_quietly(root, rev)
+}

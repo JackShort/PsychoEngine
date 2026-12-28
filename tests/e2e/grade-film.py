@@ -7,7 +7,7 @@ from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"scripts"))
 from author import Client,root,record
 
-def test(folder,engine):
+def test(folder,engine,backend=None):
     if not (folder/"author.json").is_file():
         subprocess.run([sys.executable,"-B",root/"scripts/author.py",root/"tests/fixtures/grading.venom",
                         "--out",folder,"--engine",engine],check=True,cwd=root)
@@ -24,8 +24,17 @@ def test(folder,engine):
         job=submit("film.plan",**take,width=320,height=180,temporal=1,spatial=1,preset="review",warmup=2,
                    outputs=["png","exr"],passes=[])
         plan=job["id"]
-        result=c("job.wait",job=submit("film.render",plan=plan)["id"],timeoutMs=180000)
+        options = {"backend": backend} if backend else {}
+        result=c("job.wait",job=submit("film.render",plan=plan,**options)["id"],timeoutMs=180000)
         assert result["state"]=="succeeded",str(result)[:1300]
+        if backend:
+            report = result["result"]
+            assert report["backend"] == backend, report
+            assert report["profile"]["readbackBytes"] > 0, report
+            if backend == "browser":
+                assert report["profile"]["browserBatches"] > 0, report
+                assert report["profile"]["peakWasmBytes"] > 0, report
+                assert report["profile"]["peakGpuBytesEstimate"] > 0, report
         assert c("film.verify",plan=plan)["valid"]
         sheet=c("film.inspect",plan=plan,frames=[0,1,2],tileWidth=240)
         assert sheet["channels"]==["png","beauty"]
@@ -51,9 +60,10 @@ if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder",type=Path,nargs="?",help="defaults to a temporary folder")
     parser.add_argument("--engine",type=Path,default=root/"target/release/engine")
+    parser.add_argument("--backend", choices=("native", "browser"), help="Require the selected GPU film worker")
     args=parser.parse_args()
     if args.folder:
-        test(args.folder.resolve(),args.engine.resolve())
+        test(args.folder.resolve(),args.engine.resolve(),args.backend)
     else:
         with tempfile.TemporaryDirectory(prefix="grade-film-") as folder:
-            test(Path(folder).resolve(),args.engine.resolve())
+            test(Path(folder).resolve(),args.engine.resolve(),args.backend)

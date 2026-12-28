@@ -1,0 +1,93 @@
+/// Preview requests, including diagnosis and audio, must execute the same
+/// guest entry points, plugins and input protocol as the game player.
+namespace pe_player_desktop
+
+/// Keep the large run off the native stack. Exactly one slot is occupied
+/// for a live request. Closing releases all native program forks.
+struct PweRun {
+    script: Vec<world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>> = []
+    linked: Vec<world.Run<world.CompiledProgramModule<pe_script.GameLibrary>, pe_stock.DesktopPluginSet>> = []
+}
+
+/// Preserve the plugin at the requested simulation tick, including compiled guests.
+/// The gameplay snapshot contains no renderer-owned GPU state.
+fn PweRun.fluid_frame(r: PweRun) -> Option<pe_fluids.FluidsState> {
+    if r.fluid_ref() is .Some(sim) { return .Some(sim.clone_state()) }
+    .None
+}
+
+fn PweRun.fluid_ref(r: PweRun) -> Option<view pe_fluids.FluidsState> {
+    if !r.script.is_empty() { return desktop_visible_fluids(r.script[0u64].plugins) }
+    desktop_visible_fluids(r.linked[0u64].plugins)
+}
+
+fn PweRun.open(
+    proj: world.Project,
+    seed: u32,
+    req: std.json.Value,
+    commands: Option<std.json.Value>,
+    replay_at: u32,
+) -> Result<PweRun, str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let out = PweRun {}
+    if desktop_project_uses_compiled_pe_frame(proj) {
+        let linked = start_desktop_compiled_game(proj, seed)?
+        out.linked.push(move linked)
+        if out.load_linked(req, commands, replay_at) is .Err(why) {
+            out.close()
+            return .Err(why.clone())
+        }
+    } else {
+        let source = proj.scripts.get_cloned(proj.game.rules) ?? ""
+        let module = world.VenomScriptModule.for_project(proj)
+        let run = world.Run.preview_with(proj, source, move module, pe_stock.DesktopPluginSet.new(), seed)?
+        pwe_load_recording_and_commands(mut run, req, commands, replay_at)?
+        out.script.push(move run)
+    }
+    .Ok(move out)
+}
+
+fn PweRun.load_linked(mut r: PweRun, req: std.json.Value, commands: Option<std.json.Value>, replay_at: u32) -> Result<(), str> {
+    if req.get_view("recording") is .Some(value) && !(value is .Null) {
+        let recording = pwe_recording(value)?
+        if replay_at > recording.ticks { return .Err("Requested tick exceeds recording") }
+        // This validates every command, tick, simulation ID and digest.
+        // Only the project supplies executable code, never a tape path.
+        desktop_restore_compiled(mut r.linked[0u64], recording.text())?
+        let _ = r.linked[0u64].seek_compiled(replay_at)?
+        return .Ok(())
+    }
+    pwe_load_commands(mut r.linked[0u64], req, commands)
+}
+
+fn PweRun.close(mut r: PweRun) {
+    if !r.linked.is_empty() { r.linked[0u64].close_compiled(); r.linked.clear() }
+}
+
+fn PweRun.state(r: PweRun) -> view world.SimState {
+    if !r.linked.is_empty() { r.linked[0u64].state } else { r.script[0u64].state }
+}
+
+fn PweRun.events(r: PweRun) -> view Vec<world.SimEvent> {
+    if !r.linked.is_empty() { r.linked[0u64].events } else { r.script[0u64].events }
+}
+
+fn PweRun.walk_ground(r: PweRun) -> view world.WalkGround {
+    if !r.linked.is_empty() { r.linked[0u64].walk_ground() } else { r.script[0u64].walk_ground() }
+}
+
+fn PweRun.digest(r: PweRun) -> str {
+    if !r.linked.is_empty() { r.linked[0u64].digest() } else { r.script[0u64].digest() }
+}
+
+fn PweRun.recording(r: PweRun) -> world.Recording {
+    if !r.linked.is_empty() { r.linked[0u64].recording() } else { r.script[0u64].recording() }
+}
+
+fn PweRun.step(mut r: PweRun) -> Result<(), str> {
+    if !r.linked.is_empty() { r.linked[0u64].step_compiled() } else { r.script[0u64].step() }
+}
+
+fn PweRun.step_n(mut r: PweRun, n: u32) -> Result<u32, str> {
+    if !r.linked.is_empty() { r.linked[0u64].step_compiled_n(n) } else { r.script[0u64].step_n(n) }
+}

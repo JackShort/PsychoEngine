@@ -1,0 +1,487 @@
+/// Generated from `plugins/fluid-studio/src/prelude.venom`.
+namespace pe
+
+pub const FLUID_RECIPE_PRELUDE: str = r###"/// Library compiled with each Fluid Studio program. Commands retain their source
+/// lines so the same document validator serves compiled and expression recipes.
+namespace fluid_recipe
+
+pub struct Studio {
+    input: std.json.Value
+    defaults: std.json.ObjectBuilder
+    calls: buf<std.json.Value>
+    logs: buf<std.json.Value>
+}
+
+pub fn Studio.new(input: str) -> Studio {
+    let params = std.json.Value.parse(input) catch { _ => std.json.object().finish() }
+    Studio {
+        input: move params
+        defaults: std.json.object()
+        calls: std.buf.new<std.json.Value>()
+        logs: std.buf.new<std.json.Value>()
+    }
+}
+
+pub fn Studio.param(mut s: Studio, name: str, default_value: std.json.Value) -> std.json.Value {
+    s.defaults.push(name, default_value)
+    s.input.get(name) catch { _ => default_value.clone() }
+}
+
+pub fn Studio.number(mut s: Studio, name: str, fallback: f64) -> f64 {
+    let v = s.param(name, std.json.Value.from_f64(fallback))
+    v.as_f64() ?? fallback
+}
+
+pub fn Studio.text(mut s: Studio, name: str, fallback: str) -> str {
+    let v = s.param(name, .Str { value: fallback.clone() })
+    match v { .Str { value } => value.clone(), _ => fallback.clone() }
+}
+
+pub fn Studio.flag(mut s: Studio, name: str, fallback: bool) -> bool {
+    let v = s.param(name, .Bool { value: fallback })
+    v.as_bool() ?? fallback
+}
+
+pub fn Studio.log(mut s: Studio, text: str) {
+    s.logs.push(.Str { value: text.clone() })
+}
+
+pub fn Studio.finish(move s: Studio) -> Result<str, str> {
+    let out = std.json.object()
+    out.push("fuel", std.json.Value.from_u64(std.fuel.consumed()))
+    out.push("params", s.defaults.finish())
+    out.push("calls", .List { items: s.calls })
+    out.push("logs", .List { items: s.logs })
+    .Ok(out.finish().encode())
+}
+
+priv fn line_of(site: str) -> std.json.Value {
+    let i = (try site.rfind(":")).ok() ?? return .Null
+    std.json.Value.from_u64((try std.num.parse_u64(site[i + 1u64..])).ok() ?? 0u64)
+}
+
+priv fn Studio.say(mut s: Studio, name: str, site: str, move args: std.json.ObjectBuilder) {
+    let call = std.json.object()
+    call.push("fn", .Str { value: name.clone() })
+    call.push("line", line_of(site))
+    call.push("all", args.finish())
+    s.calls.push(call.finish())
+}
+
+pub struct Random { state: u32 }
+
+@overflow(wrap)
+pub fn random(seed: f64 = 1.0) -> Random {
+    Random { state: std.f64.floor(seed).to_i64().to_u32() * 2654435761u32 }
+}
+
+@overflow(wrap)
+pub fn Random.next(mut r: Random) -> f64 {
+    r.state += 0x6d2b_79f5u32
+    let t = (r.state ^ (r.state >> 15u32)) * (1u32 | r.state)
+    t = (t + ((t ^ (t >> 7u32)) * (61u32 | t))) ^ t
+    (t ^ (t >> 14u32)).to_f64() / 4294967296.0
+}
+
+pub fn Random.pick(mut r: Random, lo: f64, hi: f64) -> f64 {
+    lo + (hi - lo) * r.next()
+}
+
+priv const OMIT: f64 = std.f64.NAN
+priv const OMIT3: [f64; 3] = [std.f64.NAN, std.f64.NAN, std.f64.NAN]
+
+priv fn add_num(mut b: std.json.ObjectBuilder, name: str, v: f64) {
+    if !std.f64.is_nan(v) { b.push(name, std.json.Value.from_f64(v)) }
+}
+
+priv fn add_text(mut b: std.json.ObjectBuilder, name: str, v: str) {
+    if !v.is_empty() { b.push(name, .Str { value: v.clone() }) }
+}
+
+priv fn triple(v: [f64; 3]) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for n in v { items.push(std.json.Value.from_f64(n)) }
+    .List { items }
+}
+
+priv fn add_vector(mut b: std.json.ObjectBuilder, name: str, v: [f64; 3]) {
+    if !std.f64.is_nan(v[0]) { b.push(name, triple(v)) }
+}
+
+pub struct Key {
+    time: f64
+    position: [f64; 3]
+}
+
+pub fn key(time: f64, position: [f64; 3]) -> Key { Key { time, position } }
+
+pub struct Shape {
+    body: std.json.Value
+    position: [f64; 3] = OMIT3
+    rotation: [f64; 3] = OMIT3
+    keys: Vec<Key> = []
+}
+
+pub fn Shape.at(shape: Shape, position: [f64; 3]) -> Shape {
+    let out = shape.clone()
+    out.position = position
+    move out
+}
+
+pub fn Shape.turn(shape: Shape, degrees: [f64; 3]) -> Shape {
+    let out = shape.clone()
+    out.rotation = degrees
+    move out
+}
+
+pub fn Shape.path(shape: Shape, keys: Vec<Key>) -> Shape {
+    let out = shape.clone()
+    out.keys = keys.clone()
+    move out
+}
+
+priv fn Shape.value(shape: Shape) -> std.json.Value {
+    let data = std.json.object()
+    if shape.body is .Object { keys, values } {
+        for i in 0u64..keys.len() { data.push(keys[i], values[i]) }
+    }
+    add_vector(mut data, "at", shape.position)
+    add_vector(mut data, "turn", shape.rotation)
+    if !shape.keys.is_empty() {
+        let path = std.buf.new<std.json.Value>()
+        for item in shape.keys {
+            let pair = std.buf.new<std.json.Value>()
+            pair.push(std.json.Value.from_f64(item.time))
+            pair.push(triple(item.position))
+            path.push(.List { items: move pair })
+        }
+        data.push("path", .List { items: move path })
+    }
+    data.finish()
+}
+
+priv fn shape_body(kind: str, site: str) -> std.json.ObjectBuilder {
+    let body = std.json.object()
+    body.push("kind", .Str { value: kind.clone() })
+    body.push("line", line_of(site))
+    move body
+}
+
+pub struct ModelMore {
+    scale: f64 = OMIT
+    stretch: [f64; 3] = OMIT3
+    parts: Vec<str> = []
+    clip: str = ""
+    pace: f64 = OMIT
+    once: bool = false
+    hollow: bool = false
+    layer: f64 = OMIT
+}
+
+pub fn model(id: str, o: ModelMore = ModelMore {}, @caller site: std.Site) -> Shape {
+    let body = shape_body("model", "$site")
+    body.push("id", .Str { value: id.clone() })
+    if !std.f64.is_nan(o.stretch[0]) {
+        body.push("scale", triple(o.stretch))
+    } else { add_num(mut body, "scale", o.scale) }
+    if !o.parts.is_empty() {
+        let items = std.buf.new<std.json.Value>()
+        for part in o.parts { items.push(.Str { value: part.clone() }) }
+        body.push("parts", .List { items })
+    }
+    add_text(mut body, "clip", o.clip)
+    add_num(mut body, "pace", o.pace)
+    body.push("once", .Bool { value: o.once })
+    body.push("hollow", .Bool { value: o.hollow })
+    add_num(mut body, "layer", o.layer)
+    Shape { body: body.finish() }
+}
+
+pub fn sphere(radius: f64, @caller site: std.Site) -> Shape {
+    let body = shape_body("sphere", "$site")
+    add_num(mut body, "radius", radius)
+    Shape { body: body.finish() }
+}
+
+pub fn box(x: f64, y: f64 = OMIT, z: f64 = OMIT, @caller site: std.Site) -> Shape {
+    let body = shape_body("box", "$site")
+    add_num(mut body, "x", x)
+    add_num(mut body, "y", y)
+    add_num(mut body, "z", z)
+    Shape { body: body.finish() }
+}
+
+pub fn capsule(radius: f64, height: f64, @caller site: std.Site) -> Shape {
+    let body = shape_body("capsule", "$site")
+    add_num(mut body, "radius", radius)
+    add_num(mut body, "height", height)
+    Shape { body: body.finish() }
+}
+
+pub fn ring(radius: f64, thick: f64, @caller site: std.Site) -> Shape {
+    let body = shape_body("ring", "$site")
+    add_num(mut body, "radius", radius)
+    add_num(mut body, "thick", thick)
+    Shape { body: body.finish() }
+}
+
+pub fn cone(radius: f64, top: f64, height: f64, @caller site: std.Site) -> Shape {
+    let body = shape_body("cone", "$site")
+    add_num(mut body, "radius", radius)
+    add_num(mut body, "top", top)
+    add_num(mut body, "height", height)
+    Shape { body: body.finish() }
+}
+
+pub fn Studio.ground(mut s: Studio, y: f64 = 0.0, @caller site: std.Site) {
+    let args = std.json.object()
+    add_num(mut args, "y", y)
+    s.say("ground", "$site", move args)
+}
+
+pub fn Studio.wind(mut s: Studio, velocity: [f64; 3], @caller site: std.Site) {
+    let args = std.json.object()
+    args.push("velocity", triple(velocity))
+    s.say("wind", "$site", move args)
+}
+
+pub fn Studio.collider(mut s: Studio, name: str, shape: Shape, @caller site: std.Site) {
+    let args = std.json.object()
+    args.push("name", .Str { value: name.clone() })
+    args.push("shape", shape.value())
+    s.say("collider", "$site", move args)
+}
+
+pub struct FluidMore {
+    cell: f64 = OMIT
+    seconds: f64 = OMIT
+    fps: f64 = OMIT
+    warm: f64 = OMIT
+    air: f64 = OMIT
+    seed: f64 = OMIT
+    memory: f64 = OMIT
+}
+
+pub fn Studio.fluid(mut s: Studio, o: FluidMore = FluidMore {}, @caller site: std.Site) {
+    let args = std.json.object()
+    add_num(mut args, "cell", o.cell)
+    add_num(mut args, "seconds", o.seconds)
+    add_num(mut args, "fps", o.fps)
+    add_num(mut args, "warm", o.warm)
+    add_num(mut args, "air", o.air)
+    add_num(mut args, "seed", o.seed)
+    add_num(mut args, "memory", o.memory)
+    s.say("fluid", "$site", move args)
+}
+
+pub struct GasMore {
+    lift: f64 = OMIT
+    weight: f64 = OMIT
+    fade: f64 = OMIT
+    cool: f64 = OMIT
+    swirl: f64 = OMIT
+    drag: f64 = OMIT
+    clear: f64 = OMIT
+}
+
+pub fn Studio.gas(mut s: Studio, o: GasMore = GasMore {}, @caller site: std.Site) {
+    let args = std.json.object()
+    add_num(mut args, "lift", o.lift)
+    add_num(mut args, "weight", o.weight)
+    add_num(mut args, "fade", o.fade)
+    add_num(mut args, "cool", o.cool)
+    add_num(mut args, "swirl", o.swirl)
+    add_num(mut args, "drag", o.drag)
+    add_num(mut args, "clear", o.clear)
+    s.say("gas", "$site", move args)
+}
+
+pub struct BurningMore {
+    rate: f64 = OMIT
+    ignition: f64 = OMIT
+    heat: f64 = OMIT
+    soot: f64 = OMIT
+    expand: f64 = OMIT
+    flame: f64 = OMIT
+    glow: f64 = OMIT
+    smother: f64 = OMIT
+}
+
+pub fn Studio.burning(mut s: Studio, o: BurningMore = BurningMore {}, @caller site: std.Site) {
+    let args = std.json.object()
+    add_num(mut args, "rate", o.rate)
+    add_num(mut args, "ignition", o.ignition)
+    add_num(mut args, "heat", o.heat)
+    add_num(mut args, "soot", o.soot)
+    add_num(mut args, "expand", o.expand)
+    add_num(mut args, "flame", o.flame)
+    add_num(mut args, "glow", o.glow)
+    add_num(mut args, "smother", o.smother)
+    s.say("burning", "$site", move args)
+}
+
+pub struct LookMore {
+    smoke: str = ""
+    density: f64 = OMIT
+    glow: f64 = OMIT
+    warmer: f64 = OMIT
+    exposure: f64 = OMIT
+    stage: str = ""
+}
+
+pub fn Studio.look(mut s: Studio, o: LookMore = LookMore {}, @caller site: std.Site) {
+    let args = std.json.object()
+    add_text(mut args, "smoke", o.smoke)
+    add_num(mut args, "density", o.density)
+    add_num(mut args, "glow", o.glow)
+    add_num(mut args, "warmer", o.warmer)
+    add_num(mut args, "exposure", o.exposure)
+    add_text(mut args, "stage", o.stage)
+    s.say("look", "$site", move args)
+}
+
+pub struct NoiseMore {
+    strength: f64 = OMIT
+    scale: f64 = OMIT
+    speed: f64 = OMIT
+    settle: f64 = OMIT
+}
+
+priv fn NoiseMore.args(o: NoiseMore) -> std.json.ObjectBuilder {
+    let args = std.json.object()
+    add_num(mut args, "strength", o.strength)
+    add_num(mut args, "scale", o.scale)
+    add_num(mut args, "speed", o.speed)
+    add_num(mut args, "settle", o.settle)
+    move args
+}
+
+pub fn Studio.turbulence(mut s: Studio, o: NoiseMore = NoiseMore {}, @caller site: std.Site) {
+    s.say("turbulence", "$site", o.args())
+}
+
+pub fn Studio.breakup(mut s: Studio, o: NoiseMore = NoiseMore {}, @caller site: std.Site) {
+    s.say("breakup", "$site", o.args())
+}
+
+pub struct DetailMore {
+    size: f64 = OMIT
+    depth: f64 = OMIT
+    rough: f64 = OMIT
+    crisp: f64 = OMIT
+    licks: f64 = OMIT
+    cracks: f64 = OMIT
+}
+
+pub fn Studio.detail(mut s: Studio, o: DetailMore = DetailMore {}, @caller site: std.Site) {
+    let args = std.json.object()
+    add_num(mut args, "size", o.size)
+    add_num(mut args, "depth", o.depth)
+    add_num(mut args, "rough", o.rough)
+    add_num(mut args, "crisp", o.crisp)
+    add_num(mut args, "licks", o.licks)
+    add_num(mut args, "cracks", o.cracks)
+    s.say("detail", "$site", move args)
+}
+
+pub struct RepeatMore {
+    seconds: f64 = OMIT
+    blend: f64 = OMIT
+}
+
+pub fn Studio.repeat(mut s: Studio, o: RepeatMore = RepeatMore {}, @caller site: std.Site) {
+    let args = std.json.object()
+    add_num(mut args, "seconds", o.seconds)
+    add_num(mut args, "blend", o.blend)
+    s.say("repeat", "$site", move args)
+}
+
+pub struct SourceMore {
+    smoke: f64 = OMIT
+    fuel: f64 = OMIT
+    heat: f64 = OMIT
+    velocity: [f64; 3] = OMIT3
+    add: bool = false
+    spread: f64 = OMIT
+    pressure: f64 = OMIT
+    rough: f64 = OMIT
+    flicker: f64 = OMIT
+    grain: f64 = OMIT
+    start: f64 = OMIT
+    stop: f64 = OMIT
+    seconds: f64 = OMIT
+}
+
+priv fn SourceMore.args(o: SourceMore, name: str, shape: Shape) -> std.json.ObjectBuilder {
+    let args = std.json.object()
+    args.push("name", .Str { value: name.clone() })
+    args.push("shape", shape.value())
+    add_num(mut args, "smoke", o.smoke)
+    add_num(mut args, "fuel", o.fuel)
+    add_num(mut args, "heat", o.heat)
+    add_vector(mut args, "velocity", o.velocity)
+    args.push("add", .Bool { value: o.add })
+    add_num(mut args, "spread", o.spread)
+    add_num(mut args, "pressure", o.pressure)
+    add_num(mut args, "rough", o.rough)
+    add_num(mut args, "flicker", o.flicker)
+    add_num(mut args, "grain", o.grain)
+    add_num(mut args, "start", o.start)
+    add_num(mut args, "stop", o.stop)
+    add_num(mut args, "seconds", o.seconds)
+    move args
+}
+
+pub fn Studio.source(mut s: Studio, name: str, shape: Shape, o: SourceMore = SourceMore {}, @caller site: std.Site) {
+    s.say("source", "$site", o.args(name, shape))
+}
+
+pub fn Studio.burst(mut s: Studio, name: str, shape: Shape, o: SourceMore = SourceMore {}, @caller site: std.Site) {
+    s.say("burst", "$site", o.args(name, shape))
+}
+
+pub struct ForceMore {
+    at: [f64; 3] = OMIT3
+    axis: [f64; 3] = OMIT3
+    strength: f64 = OMIT
+    radius: f64 = OMIT
+    speed: f64 = OMIT
+    start: f64 = OMIT
+    stop: f64 = OMIT
+    seconds: f64 = OMIT
+}
+
+priv fn ForceMore.args(o: ForceMore) -> std.json.ObjectBuilder {
+    let args = std.json.object()
+    add_vector(mut args, "at", o.at)
+    add_vector(mut args, "axis", o.axis)
+    add_num(mut args, "strength", o.strength)
+    add_num(mut args, "radius", o.radius)
+    add_num(mut args, "speed", o.speed)
+    add_num(mut args, "start", o.start)
+    add_num(mut args, "stop", o.stop)
+    add_num(mut args, "seconds", o.seconds)
+    move args
+}
+
+pub fn Studio.push(mut s: Studio, o: ForceMore = ForceMore {}, @caller site: std.Site) {
+    s.say("push", "$site", o.args())
+}
+
+pub fn Studio.vortex(mut s: Studio, o: ForceMore = ForceMore {}, @caller site: std.Site) {
+    s.say("vortex", "$site", o.args())
+}
+
+pub fn Studio.attract(mut s: Studio, o: ForceMore = ForceMore {}, @caller site: std.Site) {
+    s.say("attract", "$site", o.args())
+}
+
+pub fn Studio.drag(mut s: Studio, o: ForceMore = ForceMore {}, @caller site: std.Site) {
+    s.say("drag", "$site", o.args())
+}
+
+pub fn Studio.shock(mut s: Studio, o: ForceMore = ForceMore {}, @caller site: std.Site) {
+    s.say("shock", "$site", o.args())
+}
+
+"###

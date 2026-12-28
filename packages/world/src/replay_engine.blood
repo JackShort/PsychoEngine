@@ -1,0 +1,325 @@
+/// Multi-part chunked replay playback and restore (`origin/main:crates/world/src/run/replay.rs`).
+///
+/// A save opens by replaying its recorded inputs in bounded chunks (between frames or on a worker
+/// thread) while leaving the live run untouched until `Replay.finish()` verifies exact parity.
+namespace world
+
+/// In-progress replay of a `SavedRecording` (single-file, journal, or cross-version save).
+pub struct Replay<M, P> {
+    run: Run<M, P>
+    recording: SavedRecording
+    /// Only the exact simulation version that wrote it accepts it (journals / epochs).
+    own: bool
+    /// Whether a verified `kept` snapshot at the final tick spared replaying any ticks.
+    spared: bool
+    /// Whether replay started ahead from a mid-run snapshot; falls back to tick 0 if it fails to fit.
+    ahead: bool
+    /// Sticky failure captured during `advance`, so calling `finish` returns the same error.
+    failed: Option<str>
+}
+
+priv fn other_version(reason: str) -> str {
+    "${OTHER_VERSION}: ${reason}"
+}
+
+priv fn Run.is_own_recording<M: GameplayModule, P: PluginSet>(r: Run<M, P>, rec: SavedRecording) -> bool {
+    rec.digest.is_empty() || !rec.epochs.is_empty() || !r.program_epochs.is_empty()
+}
+
+/// Builds a fresh run at tick 0 with `rec.seed`, `rec.seat`, and all inputs of `rec` queued verbatim.
+priv fn Run.loaded<M: GameplayModule, P: PluginSet>(r: Run<M, P>, rec: SavedRecording) -> Result<Run<M, P>, str> {
+    if rec.inputs.len() > r.input_capacity()
+        || rec.version != ENGINE_API
+        || !r.can_replay_programs(rec)
+        || rec.ticks > r.state.limit
+    {
+        return .Err("incompatible_recording")
+    }
+    let fresh = r.fork_empty()?
+    fresh.reset(rec.seed, rec.seat)?
+    fresh.rewind_program(.None)
+    fresh.program_epochs.truncate(rec.epochs.len())
+    fresh.cross_program()?
+    for i in 0u64..rec.inputs.len() {
+        let _ = fresh.enqueue(rec.inputs[i].clone_cmd())?
+    }
+    .Ok(move fresh)
+}
+
+/// Begins replaying `rec` in chunks without mutating `r`.
+/// Accepts recordings from this simulation, cross-version recordings whose inputs produce the same
+/// full `digest` or player-visible `seen`, and digest-less journal recordings of this simulation.
+pub fn Run.replay<M: GameplayModule, P: PluginSet>(r: Run<M, P>, rec: SavedRecording) -> Result<Replay<M, P>, str> {
+    r.replay_with_kept(rec, .None)
+}
+
+/// Begins replaying `rec` optionally accelerating from a saved `kept` snapshot of the same run.
+/// A `kept` snapshot at `rec.ticks` spares the entire replay (`spared() == true`); an earlier `kept`
+/// snapshot spares all ticks up to `kept.state.tick` and falls back to tick 0 if it fails to fit.
+pub fn Run.replay_with_kept<M: GameplayModule, P: PluginSet>(
+    r: Run<M, P>,
+    rec: SavedRecording,
+    kept: Option<RunSnapshot<P>>,
+) -> Result<Replay<M, P>, str> {
+    let written = rec.as_written()
+    if !written.is_intact() {
+        return .Err("damaged_recording")
+    }
+    let own = r.is_own_recording(written)
+    let prepared = written.clone()
+    if !own {
+        prepared.simulation = r.simulation.clone()
+    }
+    // Try accelerating from `kept` when it matches the recording's identity & tick range
+    if kept is .Some(snap) {
+        if snap.state.tick <= prepared.ticks && snap.state.seed == prepared.seed && snap.state.player == prepared.seat {
+            if r.loaded(prepared.clone()) is .Ok(candidate) {
+                candidate.rewind_program(.Some(snap.state.tick))
+                if candidate.restore_snapshot(snap) is .Ok(_) {
+                    let at_end = candidate.state.tick == prepared.ticks
+                    if !at_end || candidate.recorded(written) || (!own && (candidate.digest() == written.digest || (!written.seen.is_empty() && candidate.seen() == written.seen))) {
+                        if candidate.state.tick > candidate.horizon {
+                            candidate.horizon = candidate.state.tick
+                        }
+                        // Retain the state a save opened on as a seek anchor (`origin/main:crates/world/src/run.rs::resume`),
+                        // so going back to a tick soon after this one does not need to replay from tick 0
+                        // even when periodic seek checkpoints (`cacheSeeks: false`) are disabled.
+                        candidate.cache.clear()
+                        candidate.cache.push(candidate.save_snapshot())
+                        let ahead = !at_end
+                        return .Ok(Replay {
+                            run: move candidate
+                            recording: move prepared
+                            own: own
+                            spared: at_end
+                            ahead: ahead
+                            failed: .None
+                        })
+                    }
+                }
+            }
+        }
+    }
+    let fresh = match r.loaded(prepared.clone()) {
+        .Ok(f) => move f
+        .Err(e) => return .Err(other_version(e))
+    }
+    .Ok(Replay {
+        run: move fresh
+        recording: move prepared
+        own: own
+        spared: false
+        ahead: false
+        failed: .None
+    })
+}
+
+/// Joins multi-part journal recordings via `joined_recording` and opens a `Replay` over them.
+pub fn Run.replay_parts<M: GameplayModule, P: PluginSet>(r: Run<M, P>, parts: [SavedRecording]) -> Result<Replay<M, P>, str> {
+    let .Some(whole) = joined_recording(parts) else { return .Err("empty_recording_parts") }
+    r.replay(whole)
+}
+
+/// Parses `origin/main`-format recording JSON text and opens a `Replay`.
+pub fn Run.replay_text<M: GameplayModule, P: PluginSet>(r: Run<M, P>, text: str) -> Result<Replay<M, P>, str> {
+    let rec = read_recording(text)?
+    r.replay(rec)
+}
+
+/// Checks whether the replay at its end matches the recorded run.
+priv fn Replay.fits<M: GameplayModule, P: PluginSet>(rp: Replay<M, P>) -> Result<(), str> {
+    if rp.own {
+        if rp.run.recorded(rp.recording) {
+            return .Ok(())
+        }
+        return .Err(other_version("recording_mismatch"))
+    }
+    let now = rp.run.full_recording()
+    let same_state = now.digest == rp.recording.digest
+        || (!rp.recording.seen.is_empty() && now.seen == rp.recording.seen)
+    if now.ticks != rp.recording.ticks
+        || !same_state
+        || !now.same_inputs(rp.recording)
+        || now.seat != rp.recording.seat
+    {
+        return .Err(other_version("the same inputs lead to another state here"))
+    }
+    .Ok(())
+}
+
+/// Plays on until the recorded end or until `stop(current_tick)` returns `true` (checked after each tick).
+/// Returns `Ok(true)` once at the end, `Ok(false)` when paused early by `stop`.
+pub fn Replay.advance<M: GameplayModule, P: PluginSet>(mut rp: Replay<M, P>, stop: |u32| -> bool) -> Result<bool, str> {
+    if rp.failed is .Some(err) { return .Err(err.clone()) }
+    let end = if rp.recording.ticks < rp.run.state.limit { rp.recording.ticks } else { rp.run.state.limit }
+    while true {
+        let went: Result<(), str> = .Ok(())
+        while rp.run.state.tick < end && (rp.run.state.result is .None) {
+            match rp.run.step() {
+                .Ok(_) => {}
+                .Err(e) => {
+                    went = .Err(other_version(e))
+                    break
+                }
+            }
+            if stop(rp.run.state.tick) { break }
+        }
+        let there = rp.run.state.tick >= end || !(rp.run.state.result is .None)
+        if !rp.ahead || (went is .Ok(_) && !there) || (there && rp.fits() is .Ok(_)) {
+            if went is .Err(err) {
+                rp.failed = .Some(err.clone())
+                return .Err(err)
+            }
+            return .Ok(there)
+        }
+        // Snapshot ahead did not fit: fall back cleanly to tick 0 and replay from start.
+        match rp.run.loaded(rp.recording.clone()) {
+            .Ok(fresh) => {
+                rp.run = move fresh
+                rp.ahead = false
+            }
+            .Err(e) => {
+                let err = other_version(e)
+                rp.failed = .Some(err.clone())
+                return .Err(err)
+            }
+        }
+    }
+    .Ok(false)
+}
+
+/// Advances the replay by at most `max_ticks` ticks (useful for fixed-budget chunked loading).
+pub fn Replay.advance_n<M: GameplayModule, P: PluginSet>(mut rp: Replay<M, P>, max_ticks: u32) -> Result<bool, str> {
+    if max_ticks == 0u32 {
+        let end = if rp.recording.ticks < rp.run.state.limit { rp.recording.ticks } else { rp.run.state.limit }
+        return .Ok(rp.run.state.tick >= end || !(rp.run.state.result is .None))
+    }
+    let start = rp.run.state.tick
+    rp.advance(|now: u32| -> bool { now - start >= max_ticks })
+}
+
+/// A freestanding script host can suspend an unfinished tick and complete it
+/// after a guest invocation. Swap back before exposing progress or finishing.
+/// The recording, expected digest and verification remain in the replay.
+pub fn Replay.swap_execution<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(mut rp: Replay<M, P>, mut run: Run<M, P>) {
+    std.mem.swap(mut rp.run, mut run)
+}
+
+/// Advances the replay by a single tick.
+pub fn Replay.advance_one<M: GameplayModule, P: PluginSet>(mut rp: Replay<M, P>) -> Result<bool, str> {
+    rp.advance(|_t: u32| -> bool { true })
+}
+
+/// Consumes the replay and yields the restored `Run`, verifying full parity first.
+/// Fails if called before the end of the recording or if the final state does not match.
+pub fn Replay.finish<M: GameplayModule, P: PluginSet>(move rp: Replay<M, P>) -> Result<Run<M, P>, str> {
+    if rp.failed is .Some(err) { return .Err(err.clone()) }
+    if rp.spared {
+        return .Ok(move rp.run)
+    }
+    rp.fits()?
+    rp.run.exchange = ProgressExchange.new()
+    .Ok(move rp.run)
+}
+
+/// `[current_tick, target_ticks]`.
+pub fn Replay.progress<M: GameplayModule, P: PluginSet>(rp: Replay<M, P>) -> [u32; 2] {
+    [rp.run.state.tick, rp.recording.ticks]
+}
+
+/// Whether a verified `kept` snapshot at the last tick spared replaying any ticks.
+pub fn Replay.spared<M: GameplayModule, P: PluginSet>(rp: Replay<M, P>) -> bool {
+    rp.spared
+}
+
+/// Read-only view of the replay's in-progress `Run`.
+pub fn Replay.run<M: GameplayModule, P: PluginSet>(rp: Replay<M, P>) -> view Run<M, P> {
+    rp.run
+}
+
+/// Restores `r` from a same-version recording, leaving `r` untouched on any error.
+pub fn Run.restore<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, rec: SavedRecording) -> Result<(), str> {
+    r.restore_observed(rec, |_run: Run<M, P>| -> Result<(), str> { .Ok(()) })
+}
+
+/// Restores `r` while invoking `see` on every committed tick from 0 to `rec.ticks`.
+pub fn Run.restore_observed<M: GameplayModule, P: PluginSet>(
+    mut r: Run<M, P>,
+    rec: SavedRecording,
+    see: |Run<M, P>| -> Result<(), str>,
+) -> Result<(), str> {
+    let written = rec.as_written()
+    if !written.is_intact() { return .Err("damaged_recording") }
+    let fresh = r.loaded(written.clone())?
+    see(fresh)?
+    let end = if written.ticks < fresh.state.limit { written.ticks } else { fresh.state.limit }
+    while fresh.state.tick < end && (fresh.state.result is .None) {
+        fresh.step()?
+        see(fresh)?
+    }
+    if !fresh.recorded(written) {
+        return .Err("recording_mismatch")
+    }
+    fresh.exchange = ProgressExchange.new()
+    r = move fresh
+    .Ok(())
+}
+
+/// Restores `r` without replaying from a saved snapshot at the end of `rec`, along with its
+/// committed `events` and `receipts`, retaining the restored state as a seek anchor
+/// (`origin/main:crates/world/src/run.rs::restore_from`).
+pub fn Run.restore_from<M: GameplayModule, P: PluginSet>(
+    mut r: Run<M, P>,
+    rec: SavedRecording,
+    snap: RunSnapshot<P>,
+    events: [SimEvent],
+    receipts: [Receipt],
+) -> Result<(), str> {
+    let written = rec.as_written()
+    if !written.is_intact() { return .Err("damaged_recording") }
+    let fresh = r.loaded(written.clone())?
+    let _ = fresh.restore_snapshot(snap)?
+    if !fresh.recorded(written) {
+        return .Err("recording_mismatch")
+    }
+    if fresh.state.tick > fresh.horizon {
+        fresh.horizon = fresh.state.tick
+    }
+    fresh.events.clear()
+    for i in 0u64..events.len() {
+        fresh.events.push(SimEvent.new(events[i].tick, events[i].kind, events[i].detail))
+    }
+    fresh.receipts.clear()
+    for i in 0u64..receipts.len() {
+        let rc = receipts[i]
+        fresh.receipts.push(Receipt { tick: rc.tick, id: rc.id.clone(), accepted: rc.accepted, reason: rc.reason.clone() })
+    }
+    fresh.cache.clear()
+    // So going back to a tick soon after this one does not need the state again.
+    fresh.cache.push(fresh.save_snapshot())
+    r = move fresh
+    .Ok(())
+}
+
+/// Restores `r` from any compatible version's recording (matching `digest` or `seen`),
+/// leaving `r` completely untouched on any mismatch or error.
+pub fn Run.restore_across<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, rec: SavedRecording) -> Result<(), str> {
+    let rp = r.replay(rec)?
+    while !rp.advance(|_t: u32| -> bool { false })? {}
+    r = rp.finish()?
+    .Ok(())
+}
+
+/// Restores `r` from multi-part journal recordings (joined via `joined_recording`).
+pub fn Run.restore_parts<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, parts: [SavedRecording]) -> Result<(), str> {
+    let rp = r.replay_parts(parts)?
+    while !rp.advance(|_t: u32| -> bool { false })? {}
+    r = rp.finish()?
+    .Ok(())
+}
+
+/// Parses `origin/main`-format recording text and restores `r` across versions.
+pub fn Run.restore_text<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, text: str) -> Result<(), str> {
+    let rec = read_recording(text)?
+    r.restore_across(rec)
+}

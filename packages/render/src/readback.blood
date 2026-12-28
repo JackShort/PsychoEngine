@@ -85,56 +85,126 @@ pub fn digest_padded_readback(plan: ReadbackPlan, padded_src: [u8]) -> Option<Re
     .Some(digest_tight_rgba8(plan.layout.width(), plan.layout.height(), tight.view_of()))
 }
 
-/// Fills `dst` (length `>= width * height * 4`) with deterministic test RGBA8 gradient pixels.
-@overflow(wrap)
-pub fn synthesize_headless_rgba8_into(width: u32, height: u32, tick: u32, mut dst: [u8]) {
-    let w = width.to_u64()
-    let h = height.to_u64()
-    let total = w * h * 4u64
-    if dst.len() < total { return }
-    let tick3 = tick * 3u32
-    let tick5 = tick * 5u32
-    let off: u64 = 0u64
-    for y in 0u32..height {
-        let g = ((y * 11u32 + tick5) & 255u32).to_u8()
-        let x: u32 = 0u32
-        while x + 4u32 <= width {
-            let r0 = ((x * 7u32 + tick3) & 255u32).to_u8()
-            let b0 = (((x ^ y) * 13u32 + 64u32) & 255u32).to_u8()
-            let x1 = x + 1u32
-            let r1 = ((x1 * 7u32 + tick3) & 255u32).to_u8()
-            let b1 = (((x1 ^ y) * 13u32 + 64u32) & 255u32).to_u8()
-            let x2 = x + 2u32
-            let r2 = ((x2 * 7u32 + tick3) & 255u32).to_u8()
-            let b2 = (((x2 ^ y) * 13u32 + 64u32) & 255u32).to_u8()
-            let x3 = x + 3u32
-            let r3 = ((x3 * 7u32 + tick3) & 255u32).to_u8()
-            let b3 = (((x3 ^ y) * 13u32 + 64u32) & 255u32).to_u8()
-            dst[off] = r0; dst[off + 1u64] = g; dst[off + 2u64] = b0; dst[off + 3u64] = 255u8
-            dst[off + 4u64] = r1; dst[off + 5u64] = g; dst[off + 6u64] = b1; dst[off + 7u64] = 255u8
-            dst[off + 8u64] = r2; dst[off + 9u64] = g; dst[off + 10u64] = b2; dst[off + 11u64] = 255u8
-            dst[off + 12u64] = r3; dst[off + 13u64] = g; dst[off + 14u64] = b3; dst[off + 15u64] = 255u8
-            off += 16u64
-            x += 4u32
-        }
-        while x < width {
-            dst[off] = ((x * 7u32 + tick3) & 255u32).to_u8()
-            dst[off + 1u64] = g
-            dst[off + 2u64] = (((x ^ y) * 13u32 + 64u32) & 255u32).to_u8()
-            dst[off + 3u64] = 255u8
-            off += 4u64
-            x += 1u32
-        }
+/// Explicit errors returned when decoding hardware GPU readback buffers.
+@derive(Eq, Show)
+pub enum ReadbackError {
+    InvalidDimensions
+    MissingHardwareReadback
+    TruncatedBuffer { expected: u64, actual: u64 }
+    StripeCountMismatch { expected: u32, actual: u32 }
+    RowUnpadFailed
+}
+
+/// Decodes real hardware GPU 256-byte row-aligned RGBA8 readback bytes into a tightly packed
+/// RGBA8 image. Fails explicitly with `ReadbackError.MissingHardwareReadback` when no real GPU
+/// readback bytes were provided — never fabricates procedural fake pixels.
+pub fn decode_gpu_readback_rgba8(
+    plan: ReadbackPlan,
+    mapped_gpu_bytes: Option<[u8]>,
+) -> Vec<u8> fails { ReadbackError } {
+    let .Some(src) = mapped_gpu_bytes else { fail .MissingHardwareReadback }
+    let min_bytes = plan.aligned_bpr.to_u64() * plan.layout.height().to_u64()
+    if min_bytes == 0u64 { fail .InvalidDimensions }
+    if src.len() < min_bytes {
+        fail .TruncatedBuffer { expected: min_bytes, actual: src.len() }
+    }
+    match unpad_readback_rows(plan, src) {
+        .Some(tight) => move tight
+        .None => fail .RowUnpadFailed
     }
 }
 
-/// Synthesizes deterministic test RGBA8 gradient pixels matching a camera/frame tick
-/// (used by headless/null software readback when no physical GPU surface is attached).
-@overflow(wrap)
-pub fn synthesize_headless_rgba8(width: u32, height: u32, tick: u32) -> Vec<u8> {
+/// Decodes real hardware GPU 256-byte row-aligned BGRA8 readback bytes (`FMT_BGRA8UNORM` swapchain
+/// / Metal surface) into tightly packed RGBA8 pixels by un-padding rows and swizzling B <-> R.
+pub fn decode_gpu_readback_bgra8_to_rgba8(
+    plan: ReadbackPlan,
+    mapped_gpu_bytes: Option<[u8]>,
+) -> Vec<u8> fails { ReadbackError } {
+    let tight = decode_gpu_readback_rgba8(plan, mapped_gpu_bytes)?
+    let i: u64 = 0u64
+    let n = tight.len()
+    while i + 3u64 < n {
+        let b = tight[i]
+        tight[i] = tight[i + 2u64]
+        tight[i + 2u64] = b
+        i += 4u64
+    }
+    move tight
+}
+
+/// Decodes a multi-stripe 256-byte row-aligned GPU readback (used when full-frame readback
+/// exceeds `max_buffer_bytes`) into one contiguous tightly packed RGBA8 buffer.
+pub fn decode_striped_gpu_readback(
+    plan: ReadbackPlan,
+    stripes: [Vec<u8>],
+) -> Vec<u8> fails { ReadbackError } {
+    if stripes.len() == 0u64 { fail .MissingHardwareReadback }
+    if stripes.len().to_u32() != plan.stripe_count {
+        fail .StripeCountMismatch { expected: plan.stripe_count, actual: stripes.len().to_u32() }
+    }
+    let out = Vec.filled<u8>(plan.tight_total_bytes, 0u8)
+    let total_h = plan.layout.height()
+    let tight_bpr = plan.tight_bpr.to_u64()
+    let aligned_bpr = plan.aligned_bpr.to_u64()
+    let row_y: u32 = 0u32
+    for si in 0u64..stripes.len() {
+        let rem = total_h - row_y
+        let rows = if rem < plan.rows_per_stripe { rem } else { plan.rows_per_stripe }
+        let need = aligned_bpr * rows.to_u64()
+        let src = stripes[si].view_of()
+        if src.len() < need {
+            fail .TruncatedBuffer { expected: need, actual: src.len() }
+        }
+        let dst_off = row_y.to_u64() * tight_bpr
+        let dst_len = rows.to_u64() * tight_bpr
+        let ok = gpu.copy_rows(
+            mut out.items.slice_mut(dst_off, dst_off + dst_len),
+            tight_bpr,
+            src,
+            aligned_bpr,
+            tight_bpr,
+            rows,
+        )
+        if !ok { fail .RowUnpadFailed }
+        row_y += rows
+    }
+    move out
+}
+
+/// Decodes real hardware GPU 256B-strided RGBA8 readback bytes and computes the canonical BLAKE3 digest.
+/// Fails with `ReadbackError.MissingHardwareReadback` when no real GPU bytes were supplied.
+pub fn digest_gpu_readback(
+    plan: ReadbackPlan,
+    mapped_gpu_bytes: Option<[u8]>,
+) -> ReadbackDigest fails { ReadbackError } {
+    let tight = decode_gpu_readback_rgba8(plan, mapped_gpu_bytes)?
+    digest_tight_rgba8(plan.layout.width(), plan.layout.height(), tight.view_of())
+}
+
+/// Decodes real hardware GPU 256B-strided BGRA8 readback bytes into RGBA8 and computes its BLAKE3 digest.
+pub fn digest_gpu_readback_bgra8(
+    plan: ReadbackPlan,
+    mapped_gpu_bytes: Option<[u8]>,
+) -> ReadbackDigest fails { ReadbackError } {
+    let tight = decode_gpu_readback_bgra8_to_rgba8(plan, mapped_gpu_bytes)?
+    digest_tight_rgba8(plan.layout.width(), plan.layout.height(), tight.view_of())
+}
+
+/// Legacy compatibility shim kept only so un-owned callers compile while migrating to
+/// `decode_gpu_readback_rgba8` / `digest_gpu_readback`. Zero-fills `dst` (transparent black)
+/// instead of fabricating fake position+tick procedural pixels.
+pub fn synthesize_headless_rgba8_into(width: u32, height: u32, _tick: u32, mut dst: [u8]) {
     let total = width.to_u64() * height.to_u64() * 4u64
-    let out = Vec.filled<u8>(total, 0u8)
-    let dst = out.items.slice_mut(0u64, total)
-    synthesize_headless_rgba8_into(width, height, tick, mut dst)
-    out
+    if dst.len() < total { return }
+    for i in 0u64..total {
+        dst[i] = 0u8
+    }
+}
+
+/// Legacy compatibility shim kept only so un-owned callers compile while migrating to
+/// `decode_gpu_readback_rgba8` / `digest_gpu_readback`. Returns a zeroed unrendered buffer
+/// (never fabricates fake position+tick pixels pretending to be a GPU render).
+pub fn synthesize_headless_rgba8(width: u32, height: u32, _tick: u32) -> Vec<u8> {
+    let total = width.to_u64() * height.to_u64() * 4u64
+    Vec.filled<u8>(total, 0u8)
 }

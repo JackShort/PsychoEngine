@@ -229,7 +229,7 @@ pub fn LightBoxes.put(mut l: LightBoxes, p: Placed, shape: LightShape, covered: 
     if !p.bounces || p.look.opacity <= 0.45f32 || around.radius() <= BOX_LEAST { return }
     let glow = p.look.glow.mul(p.look.glow_mean)
     let power = glow.max_element()
-    let color = if power > 0.02f32 { glow.div(pe_math.Vec3.splat(power)) } else { p.look.color.mul(shape.paint).mul(p.look.mean).scale(1.0f32 - p.look.metallic * 0.25f32) }
+    let color = if power > 0.02f32 { glow.div(pe_math.Vec3.splat(power)) } else { proxy_diffuse(p.look.color, shape.paint, p.look.mean, p.look.proxy_albedo).scale(1.0f32 - p.look.metallic * 0.25f32) }
     // Glass counts for the light that stops at it.
     let stops = PiecePaint { transmission: p.look.transmission, weight: p.look.weight, seen: shape.paint, mean: p.look.mean }.blocked(p.look.color)
     if stops <= 0.0f32 { return }
@@ -253,27 +253,158 @@ pub fn LightBoxes.put(mut l: LightBoxes, p: Placed, shape: LightShape, covered: 
     }
 }
 
+/// A prepared row keeps its boxes exactly until it changes or sways. Keeping its identity
+/// (`stamp`) ensures freeing and rebuilding a row can never reuse stale boxes (`visual_boxes.rs::Runs`, ER-113).
+@derive(Copy)
+priv struct BoxRunEntry {
+    stamp: u64
+    start: [u64; 2]
+    end: [u64; 2]
+}
+
+/// Tracks stretches of consecutive unmoved boxes and planes across frames so they can be
+/// bulk-copied and skipped during diffing (`visual_boxes.rs::Runs`, ER-113).
+pub struct BoxRuns {
+    entries: Vec<BoxRunEntry>
+    used: u64
+    limit: u64
+    through: [u64; 2]
+    kept: Vec<([u64; 2], [u64; 2])>
+}
+
+pub fn BoxRuns.new() -> BoxRuns {
+    BoxRuns { entries: [], used: 0u64, limit: 0u64, through: [0u64, 0u64], kept: [] }
+}
+
+/// Starts a frame with split budget `limit`. A different budget could change which pieces split.
+pub fn BoxRuns.begin(mut r: BoxRuns, limit: u64) {
+    if r.limit != limit {
+        r.entries.clear()
+        r.limit = limit
+    }
+    r.used = 0u64
+    r.through = [0u64, 0u64]
+    r.kept.clear()
+}
+
+/// Number of retained unchanged box/plane spans copied in bulk this frame.
+pub fn BoxRuns.retained(r: BoxRuns) -> u64 { r.kept.len() }
+
+pub fn BoxRuns.end(mut r: BoxRuns) { r.entries.truncate(r.used) }
+
+pub fn BoxRuns.retains(mut r: BoxRuns, stamp: u64, at: [u64; 2]) -> bool {
+    let start = if r.through[0u64] == 0u64 && r.through[1u64] == 0u64 { at } else { r.through }
+    if r.used >= r.entries.len() { return false }
+    let e = r.entries[r.used]
+    if e.start[0u64] != start[0u64] || e.start[1u64] != start[1u64] || e.stamp != stamp { return false }
+    r.used += 1u64
+    r.through = e.end
+    true
+}
+
+pub fn BoxRuns.put(mut r: BoxRuns, stamp: u64, start: [u64; 2], end: [u64; 2]) {
+    let e = BoxRunEntry { stamp, start, end }
+    if r.used < r.entries.len() { r.entries[r.used] = e } else { r.entries.push(e) }
+    r.used += 1u64
+}
+
+pub fn BoxRuns.flush(mut r: BoxRuns, from_boxes: [art.BoxProxy], from_planes: [PlaneRow], mut boxes: Vec<art.BoxProxy>, mut planes: Vec<PlaneRow>) {
+    if r.through[0u64] != 0u64 || r.through[1u64] != 0u64 {
+        let cur = [boxes.len(), planes.len()]
+        r.kept.push((cur, r.through))
+        art.push_rows(mut boxes, from_boxes[cur[0u64]..r.through[0u64]])
+        for i in cur[1u64]..r.through[1u64] { planes.push(from_planes[i]) }
+        r.through = [0u64, 0u64]
+    }
+}
+
+/// Copies any queued retained runs from `old_boxes`/`old_planes` into `boxes`/`planes`.
+pub fn LightBoxes.flush_runs(mut l: LightBoxes, mut r: BoxRuns) {
+    r.flush(l.old_boxes.view_of(), l.old_planes.view_of(), mut l.boxes, mut l.planes)
+}
+
+/// As few boxes as are worth another thread when settling diffs.
+priv const BOX_DIFF_SHARE: u64 = 4096u64
+
+priv struct BoxDiffChunk {
+    from: u64
+    to: u64
+    out: Vec<u64>
+}
+
 /// Finds out what differs, now that all of them are there.
 pub fn LightBoxes.settle(mut l: LightBoxes) {
+    l.settle_runs(BoxRuns.new())
+}
+
+/// Finds out what differs while skipping unchanged runs copied verbatim from the previous frame
+/// (`visual_boxes.rs::List::settle`, ER-113).
+pub fn LightBoxes.settle_runs(mut l: LightBoxes, runs: BoxRuns) {
     let both = std.num.min(l.boxes.len(), l.old_boxes.len())
-    // The planes of those places that both have. The others are new.
-    let count = |planes: [PlaneRow]| -> u64 {
-        let n = 0u64
-        while n < planes.len() && planes[n].index < both { n += 1u64 }
-        n
-    }
-    let rows = count(l.planes.view_of())
-    if rows != count(l.old_planes.view_of()) { return }
-    for i in 0u64..rows { if l.planes[i].index != l.old_planes[i].index { return } }
-    let news = Vec.new<art.RowRange>()
-    let plane = 0u64
-    for at in 0u64..l.boxes.len() {
-        let other = at >= both || !art.same_row(l.boxes[at], l.old_boxes[at])
-        if plane < rows && l.planes[plane].index == at {
-            other = other || !art.same_row(l.planes[plane].row, l.old_planes[plane].row)
-            plane += 1u64
+    let other: Vec<u64> = []
+    let turned: Vec<u64> = []
+    let prior: [u64; 2] = [0u64, 0u64]
+    let tail: [u64; 2] = [both, std.num.max(l.planes.len(), l.old_planes.len())]
+    let span_count = runs.kept.len() + 1u64
+    for s in 0u64..span_count {
+        let (end, next) = if s < runs.kept.len() { runs.kept[s] } else { (tail, tail) }
+        let (first, plane) = (prior[0u64], prior[1u64])
+        prior = next
+        let last = std.num.min(end[0u64], both)
+        let now_end = std.num.min(end[1u64], l.planes.len())
+        let old_end = std.num.min(end[1u64], l.old_planes.len())
+        let (ni, oi) = (plane, plane)
+        while ni < now_end && l.planes[ni].index < both && oi < old_end && l.old_planes[oi].index < both {
+            if l.planes[ni].index != l.old_planes[oi].index { return }
+            if !art.same_row(l.planes[ni].row, l.old_planes[oi].row) { turned.push(l.planes[ni].index) }
+            ni += 1u64
+            oi += 1u64
         }
-        if !other { continue }
+        if (ni < now_end && l.planes[ni].index < both) || (oi < old_end && l.old_planes[oi].index < both) { return }
+        if last > first {
+            if last - first <= BOX_DIFF_SHARE {
+                for at in first..last {
+                    if !art.same_row(l.boxes[at], l.old_boxes[at]) { other.push(at) }
+                }
+            } else {
+                let chunks: Vec<BoxDiffChunk> = []
+                let at = first
+                while at < last {
+                    let to = std.num.min(at + BOX_DIFF_SHARE, last)
+                    chunks.push(BoxDiffChunk { from: at, to, out: [] })
+                    at = to
+                }
+                let cur_boxes: [art.BoxProxy] = l.boxes
+                let prev_boxes: [art.BoxProxy] = l.old_boxes
+                pe_codec.PreparePool.par_chunks_mut<BoxDiffChunk>(mut chunks.slice_mut(0u64, chunks.len()), 2u64, |_: u64, mut batch: [BoxDiffChunk]| {
+                    for b in 0u64..batch.len() {
+                        for idx in batch[b].from..batch[b].to {
+                            if !art.same_row(cur_boxes[idx], prev_boxes[idx]) { batch[b].out.push(idx) }
+                        }
+                    }
+                })
+                for c in chunks { other.append_copy(c.out) }
+            }
+        }
+    }
+    if !turned.is_empty() {
+        other.append_copy(turned)
+        other.sort_by({ a: u64, b: u64 => a.cmp(b) })
+        let write = 0u64
+        for i in 0u64..other.len() {
+            if write == 0u64 || other[write - 1u64] != other[i] {
+                other[write] = other[i]
+                write += 1u64
+            }
+        }
+        other.truncate(write)
+    }
+    let news = Vec.new<art.RowRange>()
+    for at in other {
+        let n = news.len()
+        if n > 0u64 && news[n - 1u64].to == at { news[n - 1u64].to = at + 1u64 } else { news.push(art.RowRange { from: at, to: at + 1u64 }) }
+    }
+    for at in both..l.boxes.len() {
         let n = news.len()
         if n > 0u64 && news[n - 1u64].to == at { news[n - 1u64].to = at + 1u64 } else { news.push(art.RowRange { from: at, to: at + 1u64 }) }
     }

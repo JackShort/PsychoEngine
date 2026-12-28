@@ -1,0 +1,114 @@
+/// An owner can preserve gaps in the model by giving each member a
+/// separate closed support mesh in the same mass-centred coordinate frame.
+namespace pe_destruction
+
+const COLLIDER_VERTICES: u64 = 16384u64
+const COLLIDER_TRIANGLES: u64 = 32768u64
+const COLLIDER_SOLIDS: u64 = 256u64
+const COLLIDER_EXTENT: f64 = 10000.0f64
+
+struct CookHull {
+    vertices: Vec<[f64; 3]>
+    triangles: Vec<[u32; 3]>
+    ratio: f64
+    rings: Vec<CookRim>
+    eps: f64
+}
+
+fn CookHull.shape(h: CookHull, pivot: [f64; 3], q: [f64; 4]) -> std.json.Value {
+    h.shape_with(pivot, q, h.triangles.view_of())
+}
+
+fn CookHull.shape_with(h: CookHull, pivot: [f64; 3], q: [f64; 4], faces: [[u32; 3]]) -> std.json.Value {
+    let points = Vec.with_capacity<std.json.Value>(h.vertices.len())
+    let triangles = Vec.with_capacity<std.json.Value>(h.triangles.len())
+    let inv = q64_inv(q)
+    for pt in h.vertices { points.push(jvec3_f64(q64_turn(inv, v64_sub(pt, pivot)))) }
+    for triangle in faces { triangles.push(ju32_list(triangle)) }
+    let out = JObj.new()
+    out.put("type", jstr("convex"))
+    out.put("vertices", jlist(move points))
+    out.put("triangles", jlist(move triangles))
+    out.build()
+}
+
+priv fn cook_cuboid(piece: CookPart) -> CookHull {
+    let vertices = Vec.with_capacity<[f64; 3]>(8u64)
+    for i in 0u64..8u64 {
+        let point = piece.centre
+        for k in 0u64..3u64 {
+            let side = if (i & (1u64 << k)) == 0u64 { -0.5f64 } else { 0.5f64 }
+            point[k] += piece.size[k] * side
+        }
+        vertices.push(point)
+    }
+    let triangles: Vec<[u32; 3]> = [
+        [0u32,1u32,5u32],[0u32,5u32,4u32],[2u32,6u32,7u32],[2u32,7u32,3u32],
+        [0u32,4u32,6u32],[0u32,6u32,2u32],[1u32,3u32,7u32],[1u32,7u32,5u32],
+        [0u32,2u32,3u32],[0u32,3u32,1u32],[4u32,5u32,7u32],[4u32,7u32,6u32]
+    ]
+    CookHull { vertices: move vertices, triangles: move triangles, ratio: 1.0f64, rings: Vec.new<CookRim>(), eps: 0.0f64 }
+}
+
+fn cook_leaves(a: CookAssembly) -> Vec<CookHull> fails { DestructionError } {
+    let hulls = Vec.with_capacity<CookHull>(a.parts.len())
+    if a.collision != "compound" { return hulls }
+    for i in 0u64..a.parts.len() {
+        let p = a.parts[i]
+        if p.solid is .Some(_) {
+            let hull = cook_exact_hull(a.parts.view_of(), PartSet.one(a.parts.len(), i)) catch {
+                DestructionError { message } => { fail destr_err("Part ${p.name}: $message") }
+            }
+            hulls.push(move hull)
+            continue
+        }
+        for j in 0u64..i {
+            let other = a.parts[j]
+            let overlap = true
+            for k in 0u64..3u64 {
+                let sum = (p.size[k] + other.size[k]) * 0.5f64
+                let separation = std.f64.abs(p.centre[k] - other.centre[k])
+                let tolerance = 1.0e-9f64 * (if sum > 1.0f64 { sum } else { 1.0f64 })
+                if sum - separation <= tolerance { overlap = false; break }
+            }
+            if overlap { fail destr_err("Overlapping interiors: ${p.name} and ${other.name}") }
+        }
+        hulls.push(cook_cuboid(p))
+    }
+    hulls
+}
+
+
+fn cook_compound(a: CookAssembly, leaves: [CookHull], m: PartSet, origin: [f64; 3]) -> (std.json.Value, f64) fails { DestructionError } {
+    let count = m.count().to_u64()
+    if count == 0u64 || count > COLLIDER_SOLIDS { fail destr_err("An owner needs 1–256 compound solids") }
+    let vertices = 0u64
+    let triangles = 0u64
+    let occupied = 0.0f64
+    let volume = 0.0f64
+    let parts = Vec.with_capacity<std.json.Value>(count)
+    for i in m.members() {
+        if i >= leaves.len() { fail destr_err("Missing child solid") }
+        let h = leaves[i]
+        vertices += h.vertices.len()
+        triangles += h.triangles.len()
+        if vertices > COLLIDER_VERTICES || triangles > COLLIDER_TRIANGLES {
+            fail destr_err("Compound exceeds 16,384 vertices or 32,768 triangles")
+        }
+        occupied += a.parts[i].volume * h.ratio
+        volume += a.parts[i].volume
+        for pt in h.vertices {
+            for d in v64_sub(pt, origin) {
+                if std.f64.abs(d) > COLLIDER_EXTENT { fail destr_err("Compound exceeds 10,000 metres from the local mass centre") }
+            }
+        }
+        let shape = h.rebased_shape(origin)?
+        if count == 1u64 { return (move shape, h.ratio) }
+        parts.push(move shape)
+    }
+    if parts.len() != count || volume <= 0.0f64 { fail destr_err("Missing child solid") }
+    let out = JObj.new()
+    out.put("type", jstr("compound"))
+    out.put("parts", jlist(move parts))
+    (out.build(), occupied / volume)
+}

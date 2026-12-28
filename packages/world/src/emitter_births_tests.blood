@@ -516,3 +516,275 @@ test "a book follows hiding, pulses and size as a game sets them" {
         std.test.assert_eq("grown", grown, 11u32)
     }
 }
+
+priv fn pad2(i: u64) -> str { if i < 10u64 { "0${i}" } else { "${i}" } }
+
+test "world trail crosses capacity then keeps its period until the last birth expires" {
+    let c = EmitterConfig { space: .World, capacity: 4u32, lifetime: 0.25f32 }
+    let trail = EmitterTrail {}
+    for tick in 0u32..=24u32 {
+        let rate = if tick <= 5u32 { 60.0f32 } else { 0.0f32 }
+        trail.record(tick, moved(0.0f32, 0.0f32, rate), c)
+        let expected: (u32, u32) = if tick >= 5u32 && tick <= 15u32 {
+            (15u32, tick)
+        } else if tick >= 16u32 && tick <= 19u32 {
+            (15u32, 15u32)
+        } else {
+            (0u32, 0u32)
+        }
+        std.test.assert_eq("tick ${tick}", (trail.admit_period, trail.peak_tick), expected)
+        if tick == 4u32 || tick == 16u32 {
+            trail = trail.clone_trail()
+        }
+    }
+}
+
+test "an idle moving trail starts at its last pose and respects snap" {
+    let config = EmitterConfig { space: .World }
+    for snap_i in 0u64..2u64 {
+        let snap = snap_i == 1u64
+        let expected = if snap { 12.0f32 } else { 11.5f32 }
+        let trail = EmitterTrail {}
+        for tick in 0u32..=11u32 {
+            let from = if tick == 0u32 { 0.0f32 } else { (tick - 1u32).to_f32() }
+            trail.record(tick, moved(tick.to_f32(), from, 0.0f32), config)
+        }
+        assert trail.samples.len() == 2u64
+        assert trail.samples[1u64].position[0u64] == 11.0f32
+        trail.record(12u32, moved(12.0f32, if snap { 12.0f32 } else { 11.0f32 }, 60.0f32), config)
+        let .Some(birth) = trail.evaluate_birth(0u32, 12.0 / 60.0, config) else { assert false; return }
+        std.test.assert_eq("snap=${snap}", birth.position[0u64], expected)
+    }
+}
+
+test "spent emitter spans retain appearance, restart and ordered lookups after a scene change" {
+    let places = |names: [str]| -> Vec<EmitterPlace> {
+        let list = Vec.new<EmitterPlace>()
+        for name in names {
+            list.push(EmitterPlace {
+                id: name.clone(), actor: .None, direct: false, local: pe_math.Mat4.identity()
+                position: [0.0f32; 3], rotation: LEVEL, color: [1.0f32; 3], rate: 0.0f32
+                config: EmitterConfig { space: .World }
+            })
+        }
+        move list
+    }
+    let book = EmitterBook.new(places(["mover", "z", "a"]))
+    let at = 0u64
+    assert book.find_next("a", mut at) == .Some(2u64)
+    assert book.find_next("mover", mut at) == .Some(0u64)
+    assert book.find_next("z", mut at) == .Some(1u64)
+    assert book.find_next("missing", mut at) is .None
+    assert book.find_next("a", mut at) == .Some(2u64)
+    for tick in 0u32..100u32 {
+        book.record(tick, [EmitterMount {}; 3])
+    }
+    book.change(places(["z", "a", "new"]))
+    assert book.find("a") == .Some(1u64)
+    assert book.find("mover") is .None
+    assert book.game_trail(1u64).last_tick == 99u32
+    assert book.game_trail(2u64).samples.is_empty()
+    let trail = book.game_trail(1u64).clone_trail()
+    let tick = moved(4.0f32, 0.0f32, 0.0f32)
+    tick.color = [0.4f32, 0.7f32, 0.2f32]
+    tick.scale = BirthScale { size: 1.25f32, speed: 0.5f32 }
+    trail.record(100u32, tick, book.places[1u64].config)
+    assert trail.samples.len() == 2u64
+    assert trail.samples[1u64].color == tick.color
+    assert trail.samples[1u64].scale == tick.scale
+    trail.record(101u32, moved(6.0f32, 4.0f32, 60.0f32), book.places[1u64].config)
+    assert trail.total_births == 1u32
+    trail.record(102u32, moved(7.0f32, 6.0f32, 0.0f32), book.places[1u64].config)
+    assert trail.window(102.0 / 60.0, book.places[1u64].config).active > 0u32
+}
+
+test "trail pairing keeps mount order distinct from id order and rejects duplicates" {
+    let world_cfg = EmitterConfig { space: .World }
+    let places = Vec.new<EmitterPlace>()
+    // Two unmounted emitters ("a", "z") precede the driver ("mover").
+    // Mount order ["a", "z", "mover"] differs from sorted ID order ["a", "mover", "z"].
+    places.push(EmitterPlace {
+        id: "a", actor: .None, direct: false, local: pe_math.Mat4.identity()
+        position: [0.0f32, 0.0f32, 0.0f32], rotation: LEVEL, rate: 60.0f32, color: [1.0f32, 1.0f32, 1.0f32], config: world_cfg.clone()
+    })
+    places.push(EmitterPlace {
+        id: "z", actor: .None, direct: false, local: pe_math.Mat4.identity()
+        position: [0.0f32, 0.0f32, 0.0f32], rotation: LEVEL, rate: 180.0f32, color: [1.0f32, 1.0f32, 1.0f32], config: world_cfg.clone()
+    })
+    places.push(EmitterPlace {
+        id: "mover", actor: .Some("mover"), direct: true, local: pe_math.Mat4.identity()
+        position: [0.0f32, 0.0f32, 0.0f32], rotation: LEVEL, rate: 120.0f32, color: [1.0f32, 1.0f32, 1.0f32], config: world_cfg.clone()
+    })
+    let mounts = Vec.new<EmitterMount>()
+    mounts.push(EmitterMount {})
+    mounts.push(EmitterMount {})
+    mounts.push(EmitterMount { pose: .Some(EmitterPose {}), before: .Some(EmitterPose {}), member: true, enabled: true })
+
+    let trails = pe_codec.SortedMap.new<EmitterTrail>()
+    for tick in 1u32..=3u32 {
+        assert record_world_trails_ordered(places.view_of(), mounts.view_of(), tick, mut trails) is .Ok(())
+    }
+    let b_a = match trails.get_view("a") { .Some(t) => t.total_births, .None => 0u32 }
+    let b_m = match trails.get_view("mover") { .Some(t) => t.total_births, .None => 0u32 }
+    let b_z = match trails.get_view("z") { .Some(t) => t.total_births, .None => 0u32 }
+    std.test.assert_eq("after 3 ticks", (b_a, b_m, b_z), (3u32, 6u32, 9u32))
+
+    // A restored table missing one ID must not double-record its matched prefix.
+    let _ = trails.remove("z")
+    assert record_world_trails_ordered(places.view_of(), mounts.view_of(), 4u32, mut trails) is .Ok(())
+    let b_a2 = match trails.get_view("a") { .Some(t) => t.total_births, .None => 0u32 }
+    let b_m2 = match trails.get_view("mover") { .Some(t) => t.total_births, .None => 0u32 }
+    let b_z2 = match trails.get_view("z") { .Some(t) => t.total_births, .None => 0u32 }
+    std.test.assert_eq("after missing z", (b_a2, b_m2, b_z2), (4u32, 8u32, 3u32))
+
+    // Duplicate emitter ID cannot retry pairing forever and must return an error.
+    let dup_places = places.clone()
+    dup_places.push(places[0u64].clone())
+    let dup_mounts = mounts.clone()
+    dup_mounts.push(EmitterMount {})
+    assert record_world_trails_ordered(dup_places.view_of(), dup_mounts.view_of(), 5u32, mut trails) is .Err(msg) && msg.contains("duplicate emitter ID")
+}
+
+test "mixed emitter batches keep the same gameplay and display histories across threads" {
+    let places = Vec.with_capacity<EmitterPlace>(97u64)
+    for i in 0u64..96u64 {
+        let space = if i % 5u64 == 0u64 { EmitterSpace.Local } else { EmitterSpace.World }
+        let id = "smoke-${pad2(i)}"
+        places.push(EmitterPlace {
+            id: id.clone(), actor: .Some(id), direct: true, local: pe_math.Mat4.identity()
+            position: [0.0f32, 0.0f32, 0.0f32], rotation: LEVEL, rate: 60.0f32, color: [1.0f32, 1.0f32, 1.0f32]
+            config: EmitterConfig { space }
+        })
+    }
+    places.push(EmitterPlace {
+        id: "mover", actor: .Some("mover"), direct: true, local: pe_math.Mat4.identity()
+        position: [0.0f32, 0.0f32, 0.0f32], rotation: LEVEL, rate: 60.0f32, color: [1.0f32, 1.0f32, 1.0f32]
+        config: EmitterConfig { space: .World }
+    })
+
+    let book_1 = EmitterBook.new(places.clone())
+    let book_4 = EmitterBook.new(move places)
+    let poses = Vec.filled<EmitterPose>(97u64, EmitterPose {})
+    let prev = Vec.filled<EmitterPose>(97u64, EmitterPose {})
+    for tick in 1u32..=4u32 {
+        let mounts = Vec.with_capacity<EmitterMount>(97u64)
+        for i in 0u64..97u64 {
+            prev[i] = poses[i]
+            let member = !(i < 96u64 && tick >= 3u32 && i % 11u64 == 2u64)
+            if member && i < 96u64 {
+                poses[i].translation[0u64] = tick.to_f32()
+                if tick == 2u32 {
+                    poses[i].visible = i % 7u64 != 1u64
+                    if i % 5u64 == 0u64 {
+                        poses[i].setting = .Some(EmitterSetting { rate: 120.0f32, color: [1.0f32, 1.0f32, 1.0f32], scale: BirthScale {} })
+                    }
+                }
+            }
+            mounts.push(EmitterMount {
+                pose: if member { Option.Some(poses[i]) } else { Option.None }
+                before: if member { Option.Some(prev[i]) } else { Option.None }
+                member: member
+                enabled: true
+            })
+        }
+        std.sync.SimPool.with_threads<()>(1u64, || { book_1.record(tick, mounts.view_of()) })
+        std.sync.SimPool.with_threads<()>(4u64, || { book_4.record(tick, mounts.view_of()) })
+        for i in 0u64..97u64 {
+            assert book_1.game_trail(i) == book_4.game_trail(i)
+            assert book_1.life(i) == book_4.life(i)
+            match (book_1.trail(i), book_4.trail(i)) {
+                (.None, .None) => {}
+                (.Some(a), .Some(b)) => assert a == b
+                _ => assert false
+            }
+            match (book_1.rates(i), book_4.rates(i)) {
+                (.None, .None) => {}
+                (.Some(a), .Some(b)) => assert a == b
+                _ => assert false
+            }
+        }
+    }
+    assert book_1.rates(0u64) is .Some(_)
+    std.test.assert_eq("smoke-01 game", book_1.game_trail(1u64).total_births, 1u32)
+    assert book_1.trail(1u64) is .Some(t1) && t1.total_births == 4u32
+    std.test.assert_eq("smoke-02 game", book_1.game_trail(2u64).total_births, 2u32)
+    std.test.assert_eq("smoke-02 life", book_1.life(2u64), 1u32)
+}
+
+test "particle records refilling a live trail preserves every sample and counter" {
+    for choice in [(0.1f32, 0u32, 2u32), (0.2f32, 12u32, 8u32), (2.5f32, 0u32, 1024u32), (95.0f32, 1u32, 64u32)] {
+        let c = EmitterConfig { space: .World, lifetime: choice.0, burst: choice.1, capacity: choice.2 }
+        let expected = EmitterTrail {}
+        let spare = EmitterTrail {}
+        let jumps = [260u32, 271u32, 272u32, 0u32, 1u32, 2u32]
+        for i in 0u32..267u32 {
+            let tick = if i <= 260u32 { i } else { jumps[(i - 261u32).to_u64()] }
+            let x = tick.to_f32()
+            let rate = if (tick >= 37u32 && tick <= 90u32) || tick % 27u32 == 14u32 { 0.0f32 } else { 127.5f32 }
+            let old = if tick % 19u32 == 3u32 { x } else { x - 1.0f32 }
+            let now = EmitterTick { position: [x; 3], before: [old; 3], visible: tick % 17u32 != 8u32, ..moved(x, old, rate) }
+            spare.refill_for_record(expected, tick, c)
+            expected.record(tick, now, c)
+            spare.record(tick, now, c)
+            assert spare == expected
+        }
+    }
+}
+
+test "particle records a hidden trail forks independently from the game" {
+    let config = EmitterConfig { space: .World, lifetime: 0.1f32, burst: 4u32 }
+    let book = EmitterBook.new([EmitterPlace {
+        id: "mover", actor: .Some("mover"), direct: true, local: pe_math.Mat4.identity()
+        position: [0.0f32; 3], rotation: LEVEL, color: [1.0f32; 3], rate: 120.0f32, config: config.clone()
+    }])
+    let expected = EmitterTrail {}
+    let shown = EmitterTrail {}
+    let previous = EmitterPose {}
+    for tick in 0u32..=24u32 {
+        let pose = EmitterPose { translation: [tick.to_f32(), 0.0f32, 0.0f32], visible: tick != 12u32 }
+        let mount = EmitterMount { pose: .Some(pose), before: .Some(previous) }
+        let saved = book.game_trail(0u64).clone_trail()
+        let now = book.places[0u64].tick(mount, expected)
+        book.record(tick, [mount])
+        assert saved == expected
+        expected.record(tick, now, config)
+        shown.record(tick, EmitterTick { visible: true, ..now }, config)
+        assert book.game_trail(0u64) == expected
+        let .Some(viewed) = book.trail(0u64) else { assert false; return }
+        assert viewed == shown
+        previous = pose
+    }
+}
+
+test "particle records recent and expiring births match full history with bursts and snaps" {
+    let c = EmitterConfig { space: .World, lifetime: 0.7f32, burst: 6u32 }
+    let trail = EmitterTrail {}
+    for tick in 0u32..=90u32 {
+        let t = tick.to_f32()
+        let rate = if tick % 7u32 == 1u32 { 0.0f32 } else { 130.0f32 }
+        let old = if tick % 11u32 == 5u32 { t } else { t - 1.0f32 }
+        trail.record(tick, EmitterTick { position: [t; 3], before: [old; 3], ..moved(t, old, rate) }, c)
+    }
+    let n = trail.samples.len()
+    let now = trail.samples[n - 1u64].tick.to_f64() / 60.0
+    for tick in 44u32..=91u32 {
+        for alpha in [0.0f32, 0.00001f32, 0.25f32, 0.75f32, 1.0f32] {
+            let t = trail_seconds(tick, alpha)
+            let lo = 0u64
+            while lo + 2u64 < n && trail.samples[lo + 1u64].tick.to_f64() / 60.0 <= t { lo += 1u64 }
+            let exact = EmitterTrail { samples: [trail.samples[lo], trail.samples[lo + 1u64]] }
+            assert trail.births_at_or_before(t) == exact.births_at_or_before(t)
+        }
+    }
+    for ordinal in trail.samples[0u64].births..trail.total_births {
+        let i = 1u64
+        while i < n && trail.samples[i].births <= ordinal { i += 1u64 }
+        assert i < n
+        let exact = EmitterTrail { samples: [trail.samples[i - 1u64], trail.samples[i]] }
+        let birth = trail.evaluate_birth(ordinal, now, c)
+        assert birth == exact.evaluate_birth(ordinal, now, c)
+        if birth is .Some(b) {
+            for k in 0u64..4u64 { assert b.rotation[k].to_bits() == LEVEL[k].to_bits() }
+        }
+    }
+}

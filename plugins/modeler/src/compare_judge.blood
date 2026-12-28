@@ -1,0 +1,98 @@
+/// Convert independent error measurements into one safe on-screen size.
+namespace pe_modeler
+
+pub struct CompareMetrics {
+    pub mean_err:f64
+    pub rms_err:f64
+    pub max_err:f64
+    pub worst_at:[f64;3]
+    pub visible_at:[f64;3]
+    pub visible_max:f64
+    pub visible_p99:f64
+    pub outline_lost:f64
+    pub outline_gap:f64
+    pub added:bool
+    pub normal_deg:f64
+    pub bounds_drift:f64
+    pub good_to:u64
+    pub verdict:str
+    pub limit:f64
+    pub surface:str
+    pub outline:str
+    pub materials:str
+    pub drift:str
+    pub uvs:str
+    pub skin:Option<f64>
+    pub high_open:u64
+    pub low_open:u64
+}
+
+priv fn compare_length(d:f64)->str {
+    if d<0.0001 {"less than 0.1 mm"}
+    else if d<0.01 {"${kernel.fixed(d*1000.0,1)} mm"}
+    else if d<1.0 {"${kernel.fixed(d*100.0,1)} cm"}
+    else {"${kernel.fixed(d,2)} m"}
+}
+
+priv fn compare_judge(size:f64,s:CompareSurface,o:CompareOutline,m:CompareMaterials,slide:f64,baked:bool,pixels:f64,high:u64,low:u64)->(f64,str) {
+    let wear=if baked {0.0f64} else {1.0f64}
+    let lengths=[s.visible.p99,s.visible.max,o.off,slide*wear,m.off*wear,o.gap,o.lost]
+    let limits=[1u64,3u64,2u64,2u64,1u64,2u64,1u64]
+    let phrases=["99 of 100 visible places are within","the worst visible place is off by","the outline moves by up to",
+                 "the texture slides by","99 of 100 visible places show the same material within",
+                 "a gap shows what is behind the surface or the background, and is as wide as","a bar is gone that is as wide as"]
+    let which=0u64
+    let most=kernel.INFINITY
+    for k in 0..7 {
+        let bound=limits[k].to_f64()*size/kernel.max(lengths[k],1.0e-12)
+        if bound<most {which=k;most=bound}
+    }
+    let limit=kernel.min(most,16384.0)
+    let good=limit.to_u64()
+    let shown=if pixels>0.0 {pixels} else {good.to_f64()}
+    let at=if which==1 && !s.visible_worst.part.is_empty() {" at `${s.visible_worst.part}`"} else {""}
+    let actual=lengths[which]*shown/kernel.max(1.0e-12,size)
+    let why="${phrases[which]} ${compare_length(lengths[which])}${at}, which is ${kernel.fixed(actual,1)} pixels there and may be ${limits[which]}"
+    let out=if pixels>0.0 {
+        let amount=kernel.fixed(pixels,0)
+        if pixels<=limit {"Good enough at $amount pixels: $why. It stays good up to $good pixels."}
+        else {"Not good enough at $amount pixels: $why. It is good up to $good pixels."}
+    } else if good==16384 {"Good at any size: no difference that a screen shows."}
+    else {"Good up to $good pixels from corner to corner: $why."}
+    out="$out It has $low of $high triangles."
+    if !m.lost.is_empty() {
+        let names=["`$name`" for name in m.lost]
+        out="$out It no longer shows ${std.text.join(names,", ")}."
+    }
+    if m.inside>0.002 {out="$out ${kernel.fixed(m.inside*100.0,1)}% of what is seen is inside out, which leaves holes."}
+    if s.angle>8.0 && !baked {out="$out Normals lean by ${kernel.fixed(s.angle,0)} degrees on average, so light falls differently. Bake the detail into a normal map."}
+    (limit,move out)
+}
+
+pub fn measure_mesh_comparison(high:MeshSet,low:MeshSet,samples:u64,pixels:f64=0.0,seed:u64=0x5eedu64,baked:bool=false)->CompareMetrics {
+    let a=compare_ground(high)
+    let b=compare_ground(low)
+    let bounds=a.bounds.union(b.bounds)
+    let labels=compare_labels(high,low)
+    let source:Option<BakeSurface>=if baked { .Some(bake_surface(high)) } else {.None}
+    let views=kernel.check.each(7,1,|i:u64|->CompareView {compare_view(i,bounds,a,b,labels,source)})
+    let there=if b.area>0.0 {compare_pairs(high,a,low,b,views,false,samples,seed)} else {[]}
+    let back=if a.area>0.0 {compare_pairs(low,b,high,a,views,true,samples,seed)} else {[]}
+    let s=compare_surface(high,a,low,b,there,back)
+    let o=compare_outline(views)
+    let m=compare_materials(views,labels)
+    let (uvs,slide)=compare_textures(high,a,low,b,there)
+    let skin=compare_weights(high,a,low,b,there)
+    let drift=compare_drift(high,low,a.bounds,b.bounds)
+    let (limit,verdict)=compare_judge(a.bounds.size().length(),s,o,m,slide,baked,pixels,high.triangle_count(),low.triangle_count())
+    CompareMetrics{
+        mean_err:(s.ab.mean+s.ba.mean)*0.5,rms_err:kernel.max(s.ab.rms,s.ba.rms),max_err:s.max,
+        worst_at:s.worst.at.to_array(),visible_at:s.visible_worst.at.to_array(),normal_deg:s.angle,
+        visible_max:s.visible.max,visible_p99:s.visible.p99,outline_lost:o.lost,outline_gap:o.gap,
+        added:if s.visible.max>0.0 {s.visible_worst.what=="added"} else {s.worst.what=="added"},
+        bounds_drift:kernel.max((a.bounds.min-b.bounds.min).length(),(a.bounds.max-b.bounds.max).length()),
+        good_to:limit.to_u64(),verdict:move verdict,limit,
+        surface:move s.json,outline:move o.json,materials:move m.json,drift:move drift,uvs:move uvs,skin,
+        high_open:a.open,low_open:b.open
+    }
+}

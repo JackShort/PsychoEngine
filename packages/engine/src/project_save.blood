@@ -86,7 +86,8 @@ fn save_or_go_on(mut st: ProjectStore, mut to: ProjectFolder, revision: str) -> 
 }
 
 /// Goes on with `to.unfinished`, which an earlier run of the program left. A new file of somebody else
-/// stays, and the next start takes it.
+/// stays, and the next start takes it. Any tracked file externally modified or deleted stops recovery
+/// with `disk_conflict` before overwriting disk state.
 pub fn finish_in_folder(
     mut st: ProjectStore,
     mut to: ProjectFolder,
@@ -97,10 +98,96 @@ pub fn finish_in_folder(
     }
     let texts = revision_texts(st, to, revision)?
     let plan = match texts.plan_save(to.root) { .Ok(plan) => move plan, .Err(faults) => return .Err(plan_fault(to.root, faults)) }
+    if to.unfinished is .Some(save) {
+        let progress = save_progress(st.checkout_files, save.files, plan.before)
+        if !progress.foreign.is_empty() { return .Err(conflict(progress.foreign, plan.before)) }
+    }
     let same = match to.unfinished { .Some(save) => changed_files(save.files, plan.after).is_empty(), .None => false }
     // Another version of the engine writes another `game.lock`, so its save begins anew
     if !same { return save_into_folder(mut st, mut to, revision) }
     write_and_finish(mut st, mut to, mut texts, move plan)
+}
+
+/// Persists `st` into `.engine/venom.sqlite` and writes `main` head into the project's folder on disk
+/// (continuing an unfinished save if one is already pending for that revision).
+pub fn sync_main_files(
+    mut st: ProjectStore,
+    mut to: ProjectFolder,
+) -> Result<FilesSaved, EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    write_store(to.handle, st, false, "")?
+    let head = st.branch_head("main")?
+    save_or_go_on(mut st, mut to, head)
+}
+
+/// Syncs `main` head of `db` directly to the project's files on disk with crash-safe journaling.
+pub fn SqliteProjectStore.sync_main_to_disk(
+    mut db: SqliteProjectStore,
+) -> Result<FilesSaved, EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    let to = db.folder()
+    let done = sync_main_files(mut db.store, mut to)
+    let ProjectFolder { notices, unfinished, .. } = move to
+    db.notices = move notices
+    db.unfinished = move unfinished
+    done
+}
+
+/// Resumes and completes an interrupted save journaled in `.engine/venom.sqlite`, if any is pending.
+pub fn SqliteProjectStore.recover_unfinished_save(
+    mut db: SqliteProjectStore,
+) -> Result<Option<FilesSaved>, EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    if db.unfinished is .None { return .Ok(.None) }
+    let to = db.folder()
+    let done = finish_in_folder(mut db.store, mut to)
+    let ProjectFolder { notices, unfinished, .. } = move to
+    db.notices = move notices
+    db.unfinished = move unfinished
+    match move done {
+        .Ok(saved) => .Ok(.Some(move saved))
+        .Err(f) => .Err(f)
+    }
+}
+
+/// Persists `svc` to `.engine/venom.sqlite`, writes any unsynced `main` commits or pending save
+/// back into the project's files on disk, and checkpoints SQLite WAL before closing a service.
+///
+/// Only writes when this service owns the project hold (`svc.jobs.hold.ours`) and has an attached
+/// folder. Returns `.Ok(.None)` when disk is already at `main` head or when read-only.
+pub fn EngineService.sync_on_service_close(
+    mut svc: EngineService,
+    mut db: SqliteProjectStore,
+) -> Result<Option<FilesSaved>, EngineFault> needs { std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    if !svc.jobs.hold.ours {
+        let _ = db.wal_checkpoint()
+        return .Ok(.None)
+    }
+    db.save_service(svc.store, mut svc.jobs)?
+    let .Some(folder) = svc.folder.take() else {
+        db.store = svc.store.clone_store()
+        let _ = db.wal_checkpoint()
+        return .Ok(.None)
+    }
+    let head = svc.store.branch_head("main")?
+    let needs_sync = head != svc.store.checkout_revision || folder.unfinished is .Some(_)
+    let out: Result<Option<FilesSaved>, EngineFault> = if needs_sync {
+        match save_or_go_on(mut svc.store, mut folder, head) {
+            .Ok(saved) => .Ok(.Some(move saved))
+            .Err(f) => .Err(f)
+        }
+    } else {
+        .Ok(.None)
+    }
+    let notices = Vec.new<StoreNotice>()
+    for i in 0u64..folder.notices.len() { notices.push(folder.notices[i].clone_notice()) }
+    db.notices = move notices
+    db.unfinished = match folder.unfinished {
+        .Some(save) => .Some(UnfinishedSave { revision: save.revision.clone(), files: save.files.clone_map() })
+        .None => .None
+    }
+    svc.folder = .Some(move folder)
+    db.store = svc.store.clone_store()
+    let _ = db.save_service(svc.store, mut svc.jobs)
+    let _ = db.wal_checkpoint()
+    out
 }
 
 /// The texts of a revision, which may replace the files that the last save left, or one that did not

@@ -71,6 +71,33 @@ pub struct EarlierFade {
     pub retain: f32 = 1.0f32
 }
 
+/// Rig constraint evaluated after clip/layer blending (cone limit, aim, or coupled joint).
+@derive(Eq, Show)
+pub struct RigConstraint {
+    pub kind: str
+    pub node: str
+    pub target: str = ""
+    pub axis: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    pub max_rad: f32 = 1.5707964f32
+    pub weight: f32 = 1.0f32
+}
+
+/// Multi-bone FABRIK chain target evaluated via `solve_fabrik` (`world_visual.blood`).
+@derive(Eq, Show)
+pub struct FabrikTarget {
+    pub chain: Vec<str> = []
+    pub target: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub weight: f32 = 1.0f32
+    pub iterations: u32 = 8u32
+}
+
+/// Named scalar weight entry (graph parameter or facial expression weight) deriving `Eq` and `Show`.
+@derive(Eq, Show)
+pub struct NamedWeight {
+    pub name: str
+    pub value: f32
+}
+
 @derive(Eq, Show)
 pub struct Animation {
     /// How long the next change of the clip fades, in seconds
@@ -84,6 +111,46 @@ pub struct Animation {
     pub transition: Option<ClipFade> = .None
     /// The oldest first, 32 at most
     pub history: Vec<EarlierFade> = []
+    /// Fade mode (`"crossfade"` or `"inertialize"`). Omitted from JSON when `.None`.
+    pub fade_mode: Option<str> = .None
+    pub inertialize: Vec<InertialCut> = []
+    /// Active animation graph ID / state name.
+    pub graph: Option<str> = .None
+    /// Scalar graph parameters (e.g. `speed`, `crouch`, `aimYaw`), sorted by name.
+    pub graph_params: Vec<NamedWeight> = []
+    /// Runtime motion-matching locomotion and support-relative foot-plant state.
+    pub locomotion: Option<Locomotion> = .None
+    /// Active rig constraints (cone clamps, aim constraints, coupled joints).
+    pub constraints: Vec<RigConstraint> = []
+    /// Facial / pose expression weights blended onto morph targets, sorted by name.
+    pub expressions: Vec<NamedWeight> = []
+    /// Multi-bone FABRIK targets.
+    pub fbik: Vec<FabrikTarget> = []
+}
+
+priv fn set_named_weight(mut list: Vec<NamedWeight>, name: str, value: f32) {
+    for i in 0u64..list.len() {
+        if list[i].name == name {
+            list[i].value = value
+            return
+        }
+    }
+    list.push(NamedWeight { name: name.clone(), value })
+    list.sort_by(|a: NamedWeight, b: NamedWeight| -> Ordering { pe_codec.cmp_str_bytes(a.name, b.name) })
+}
+
+pub fn Animation.graph_param(a: Animation, name: str) -> Option<f32> {
+    for i in 0u64..a.graph_params.len() {
+        if a.graph_params[i].name == name { return .Some(a.graph_params[i].value) }
+    }
+    .None
+}
+
+pub fn Animation.expression_weight(a: Animation, name: str) -> Option<f32> {
+    for i in 0u64..a.expressions.len() {
+        if a.expressions[i].name == name { return .Some(a.expressions[i].value) }
+    }
+    .None
 }
 
 /// How a shot moves one bone
@@ -157,8 +224,8 @@ pub fn EarlierFade.weight(e: EarlierFade) -> f32 {
 }
 
 /// Another fade begins before this one has ended.
-priv fn Animation.hold(mut a: Animation, move fade: ClipFade) {
-    a.history.push(EarlierFade { fade: move fade })
+priv fn Animation.hold(mut a: Animation, move fade: ClipFade, looping: Option<bool>) {
+    a.history.push(EarlierFade { fade: move fade, looping })
     if a.history.len() <= MAX_EARLIER_FADES { return }
     // Each one counts as much as all that come after it leave of it. The one that is seen least goes
     // into the next older one, so the others stay as they are.
@@ -178,6 +245,18 @@ priv fn Animation.hold(mut a: Animation, move fade: ClipFade) {
     let dropped = if remaining <= least { 0u64 } else { weakest }
     if dropped > 0u64 { a.history[dropped - 1u64].retain *= 1.0f32 - a.history[dropped].weight() }
     a.keep_fades(dropped, dropped + 1u64)
+}
+
+/// Replaces `a.transition` with `next`, folding any prior transition into `a.history`
+/// (`origin/main:crates/world/src/visual/fades.rs::FadeHistory::replace`).
+fn Animation.replace_transition(mut a: Animation, move next: Option<ClipFade>, looping: Option<bool>) {
+    a.inertialize.clear()
+    let old = std.mem.replace(mut a.transition, move next)
+    if (a.transition is .Some(_)) && old is .Some(source) {
+        a.hold(move source, looping)
+    } else {
+        a.history.clear()
+    }
 }
 
 /// Leaves out the earlier fades from `from` to before `to`.
@@ -200,10 +279,13 @@ priv fn Animation.trim(mut a: Animation) {
 }
 
 /// Whether a tick changes it, beside the clock of the clip
-fn Animation.runs(a: Animation) -> bool { !a.layers.is_empty() || !(a.transition is .None) || !a.history.is_empty() }
+fn Animation.runs(a: Animation) -> bool {
+    !a.layers.is_empty() || !(a.transition is .None) || !a.history.is_empty() || !(a.locomotion is .None)
+}
 
 /// All clocks one tick on. The clock of the clip itself stands in the pose.
 fn Animation.advance(mut a: Animation) {
+    a.advance_cut()
     let ended = false
     if a.transition is .Some(now) {
         let next = now.clone()
@@ -219,6 +301,13 @@ fn Animation.advance(mut a: Animation) {
         a.trim()
     }
     for i in 0u64..a.layers.len() { a.layers[i].seconds = advance_seconds(a.layers[i].seconds, a.layers[i].speed) }
+    if a.locomotion is .Some(loc) {
+        if loc.jumped {
+            let next_loc = loc.clone_locomotion()
+            next_loc.jumped = false
+            a.locomotion = .Some(move next_loc)
+        }
+    }
 }
 
 /// The clocks of its layers and fades one tick on
@@ -240,15 +329,26 @@ fn ActorPose.play(mut p: ActorPose, clip: str, rate: f32) {
     let before = std.mem.replace(mut p.clip, if clip.is_empty() { .None } else { .Some(clip.clone()) })
     if p.animation is .Some(now) {
         let a = now.clone()
-        let old = std.mem.replace(mut a.transition, Option<ClipFade>.None)
-        if a.fade > 0.0f32 {
-            a.transition = .Some(ClipFade { clip: move before, seconds: p.seconds, rate: rate, elapsed: 0.0f32, duration: a.fade })
-            match move old {
-                .Some(broken_off) => a.hold(move broken_off)
-                .None => a.history.clear()
-            }
+        let previous_looping: Option<bool> = match a.locomotion {
+            .Some(g) => .Some(g.previous_looping)
+            .None => .None
+        }
+        if a.locomotion is .Some(g) {
+            let next_g = g.clone_locomotion()
+            next_g.previous_looping = next_g.looping
+            next_g.decision = .None
+            a.locomotion = .Some(move next_g)
+        }
+        if a.fade > 0.0f32 && a.fade_mode == .Some("inertialize") {
+            let looping = match a.locomotion { .Some(g) => g.looping, .None => true }
+            let from = CutSample { clip: move before, seconds: p.seconds, rate, looping: previous_looping ?? true, scaled: true }
+            let to = CutSample { clip: p.clip.clone(), seconds: 0.0f32, rate: a.rate, looping, scaled: true }
+            a.cut_to(a.fade, [move from], [move to])
         } else {
-            a.history.clear()
+            let next_fade: Option<ClipFade> = if a.fade > 0.0f32 {
+                .Some(ClipFade { clip: move before, seconds: p.seconds, rate, elapsed: 0.0f32, duration: a.fade })
+            } else { .None }
+            a.replace_transition(move next_fade, previous_looping)
         }
         p.animation = .Some(move a)
     }
@@ -299,10 +399,16 @@ fn Animation.between(p: ActorPose, old: ActorPose, old_seconds: f32, t: f32) -> 
     let a = now.clone()
     if t < 1.0f32 { a.fade_between(p, old, old_seconds, t) }
     if old.animation is .Some(last) {
+        a.cut_between(last, t)
         mix_layers(last.layers.view_of(), mut a.layers, t)
         mix_morphs(last.morphs.view_of(), mut a.morphs, t)
         mix_look(last.look.view_of(), mut a.look, t)
         mix_limbs(last.ik.view_of(), mut a.ik, t)
+        if last.locomotion is .Some(prev_loc) && a.locomotion is .Some(cur_loc) {
+            let next_loc = cur_loc.clone_locomotion()
+            next_loc.interpolate(prev_loc, t)
+            a.locomotion = .Some(move next_loc)
+        }
     }
     .Some(move a)
 }
@@ -310,7 +416,8 @@ fn Animation.between(p: ActorPose, old: ActorPose, old_seconds: f32, t: f32) -> 
 /// In the tick in which the clip changes, the one before has already gone on. So the way there is
 /// found again, also the last part of a fade that ended in this tick.
 priv fn Animation.fade_between(mut a: Animation, p: ActorPose, old: ActorPose, old_seconds: f32, t: f32) {
-    let switched = old.clip != p.clip
+    let jumped = match a.locomotion { .Some(g) => g.jumped, .None => false }
+    let switched = old.clip != p.clip || jumped
     let starting = false
     if a.transition is .Some(b) {
         if switched && b.elapsed == 0.0f32 && b.clip == old.clip {
@@ -343,7 +450,10 @@ priv fn Animation.fade_between(mut a: Animation, p: ActorPose, old: ActorPose, o
     }
     a.history = last.history.clone()
     for i in 0u64..a.history.len() { a.history[i].fade = a.history[i].fade.on_the_way(t) }
-    if starting { a.hold(before.on_the_way(t)) }
+    if starting {
+        let prev_looping: Option<bool> = match last.locomotion { .Some(g) => .Some(g.previous_looping), .None => .None }
+        a.hold(before.on_the_way(t), prev_looping)
+    }
     a.trim()
 }
 
@@ -457,6 +567,34 @@ priv fn push_place(mut jb: JsonBuf, key: str, v: [f32; 3]) {
 }
 
 fn push_light_json(mut jb: JsonBuf, l: LightSpec) {
+    push_light_fields(mut jb, l)
+    jb.push_byte(125u8)
+}
+
+/// A renderable cell preserves effects and shadows that are absent from a script's light.
+pub fn JsonBuf.push_placed_light(mut jb: JsonBuf, l: LightSpec) {
+    push_light_fields(mut jb, l)
+    if l.shadow is .Some(mode) {
+        jb.push_raw(",\"shadow\":")
+        jb.push_str(match mode { .Map => "map", .Proxy => "proxy", .None => "none" })
+    }
+    if l.flicker is .Some(f) {
+        push_field(mut jb, ",\"flicker\":{\"amount\":", f.amount)
+        push_field(mut jb, ",\"rate\":", f.rate)
+        push_field(mut jb, ",\"sway\":", f.sway)
+        jb.push_byte(125u8)
+    }
+    if l.profile is .Some(p) {
+        jb.push_raw(",\"profile\":{\"asset\":")
+        jb.push_str(p.asset)
+        push_field(mut jb, ",\"roll\":", p.roll)
+        jb.push_byte(125u8)
+    }
+    if l.emissive is .Some(id) { jb.push_raw(",\"emissive\":"); jb.push_str(id) }
+    jb.push_byte(125u8)
+}
+
+priv fn push_light_fields(mut jb: JsonBuf, l: LightSpec) {
     jb.push_raw("{\"color\":")
     jb.push_str(l.color)
     push_field(mut jb, ",\"lumens\":", l.lumens)
@@ -483,7 +621,6 @@ fn push_light_json(mut jb: JsonBuf, l: LightSpec) {
         }
         if !(shape is .Point) { jb.push_byte(125u8) }
     }
-    jb.push_byte(125u8)
 }
 
 fn push_emission_json(mut jb: JsonBuf, e: ActorEmission) {
@@ -597,7 +734,240 @@ fn push_animation_json(mut jb: JsonBuf, a: Animation) {
         }
         jb.push_byte(93u8)
     }
+    push_cut_history(mut jb, a.inertialize.view_of())
+    if a.fade_mode is .Some(fm) {
+        jb.push_raw(",\"fadeMode\":")
+        jb.push_str(fm)
+    }
+    if a.graph is .Some(g) {
+        jb.push_raw(",\"graph\":")
+        jb.push_str(g)
+    }
+    if !a.graph_params.is_empty() {
+        jb.push_raw(",\"graphParams\":{")
+        for i in 0u64..a.graph_params.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_key(a.graph_params[i].name)
+            jb.push_f32(a.graph_params[i].value)
+        }
+        jb.push_byte(125u8)
+    }
+    if a.locomotion is .Some(loc) {
+        jb.push_raw(",\"locomotion\":")
+        push_locomotion_json(mut jb, loc)
+    }
+    if !a.expressions.is_empty() {
+        jb.push_raw(",\"expressions\":{")
+        for i in 0u64..a.expressions.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_key(a.expressions[i].name)
+            jb.push_f32(a.expressions[i].value)
+        }
+        jb.push_byte(125u8)
+    }
+    if !a.constraints.is_empty() {
+        jb.push_raw(",\"constraints\":[")
+        for i in 0u64..a.constraints.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_raw("{\"kind\":")
+            jb.push_str(a.constraints[i].kind)
+            jb.push_raw(",\"node\":")
+            jb.push_str(a.constraints[i].node)
+            push_field(mut jb, ",\"weight\":", a.constraints[i].weight)
+            jb.push_byte(125u8)
+        }
+        jb.push_byte(93u8)
+    }
+    if !a.fbik.is_empty() {
+        jb.push_raw(",\"fbik\":[")
+        for i in 0u64..a.fbik.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_raw("{\"target\":")
+            jb.push_f32_3(a.fbik[i].target)
+            push_field(mut jb, ",\"weight\":", a.fbik[i].weight)
+            jb.push_byte(125u8)
+        }
+        jb.push_byte(93u8)
+    }
     jb.push_byte(125u8)
+}
+
+/// Parses a script `animation` JSON object and applies it onto `p.animation`.
+pub fn ActorPose.apply_animation_json(mut p: ActorPose, json_text: str) -> Result<(), str> {
+    let v = std.json.Value.parse(json_text) catch { std.json.Bad { .. } => return .Err("invalid animation JSON") }
+    if v is .Null {
+        p.animation = .None
+        return .Ok(())
+    }
+    if !v.is_object() { return .Err("animation must be an object or null") }
+    let a = match p.animation { .Some(cur) => cur.clone(), .None => Animation {} }
+    if v.get_view("fade") is .Some(fv) {
+        let f = (fv.as_f64() ?? -1.0).to_f32()
+        if !(f >= 0.0f32 && f <= 60.0f32) { return .Err("animation.fade must be 0..60") }
+        a.fade = f
+    }
+    let has_rate = false
+    if v.get_view("rate") is .Some(rv) {
+        let r = (rv.as_f64() ?? -100.0).to_f32()
+        if !(r >= 0.0f32 && r <= 32.0f32) { return .Err("animation requires a playback rate from 0 to 32 and a fade up to 60 seconds") }
+        a.rate = r
+        has_rate = true
+    }
+    if v.get_view("fadeMode") is .Some(mv) {
+        if mv is .Null { a.fade_mode = .None }
+        else if mv.as_str() is .Some(s) {
+            if s != "blend" && s != "crossfade" && s != "inertialize" { return .Err("animation.fadeMode must be blend or inertialize") }
+            a.fade_mode = .Some(move s)
+        }
+    }
+    if v.get_view("graph") is .Some(gv) {
+        if gv is .Null { a.graph = .None }
+        else if gv.as_str() is .Some(s) { a.graph = .Some(move s) }
+    }
+    if v.get_view("graphParams") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if values[i].as_f64() is .Some(x) {
+                set_named_weight(mut a.graph_params, keys[i], x.to_f32())
+            }
+        }
+    }
+    if v.get_view("expressions") is .Some(.Object { keys, values }) {
+        a.expressions.clear()
+        for i in 0u64..keys.len() {
+            let w = (values[i].as_f64() ?? 0.0).to_f32()
+            if !(w >= 0.0f32 && w <= 1.0f32) { return .Err("expression weight must be 0..1") }
+            set_named_weight(mut a.expressions, keys[i], w)
+        }
+    }
+    if v.get_view("locomotion") is .Some(lv) {
+        if lv is .Null {
+            let had = !(a.locomotion is .None)
+            a.locomotion = .None
+            if had && !has_rate { a.rate = 1.0f32 }
+        } else {
+            let req = LocomotionRequest.from_json_value(lv.to_owned())?
+            req.validate()?
+            if req.enabled {
+                let loc = match a.locomotion {
+                    .Some(cur) => cur.clone_locomotion()
+                    .None => Locomotion.default()
+                }
+                loc.request = move req
+                a.locomotion = .Some(move loc)
+            } else {
+                let had = !(a.locomotion is .None)
+                a.locomotion = .None
+                if had && !has_rate { a.rate = 1.0f32 }
+            }
+        }
+    }
+    if (a.graph is .Some(_)) && (a.locomotion is .Some(_)) {
+        return .Err("animation.graph and animation.locomotion both own the base pose. Disable one before enabling the other")
+    }
+    if v.get_view("layers") is .Some(.List { items }) {
+        let next_layers = Vec.with_capacity<ClipLayer>(items.len())
+        for i in 0u64..items.len() {
+            let item = items[i]
+            let clip_name = if item.get_view("clip") is .Some(cv) { cv.as_str() ?? "" } else { "" }
+            if clip_name.is_empty() { return .Err("animation layer missing clip") }
+            let layer = ClipLayer { clip: move clip_name }
+            if item.get_view("seconds") is .Some(x) { layer.seconds = (x.as_f64() ?? 0.0).to_f32() }
+            if item.get_view("speed") is .Some(x) { layer.speed = (x.as_f64() ?? 1.0).to_f32() }
+            if item.get_view("looping") is .Some(.Bool { value }) { layer.looping = value }
+            if item.get_view("weight") is .Some(x) { layer.weight = (x.as_f64() ?? 1.0).to_f32() }
+            if item.get_view("additive") is .Some(.Bool { value }) { layer.additive = value }
+            if item.get_view("mask") is .Some(mv) { if mv.as_str() is .Some(ms) { layer.mask = .Some(move ms) } }
+            next_layers.push(move layer)
+        }
+        a.layers = move next_layers
+    }
+    if v.get_view("look") is .Some(.List { items }) {
+        let next_look = Vec.with_capacity<LookTarget>(items.len())
+        for i in 0u64..items.len() {
+            let item = items[i]
+            let node = if item.get_view("node") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+            if node.is_empty() { return .Err("look target missing node") }
+            let lt = LookTarget { node: move node }
+            if item.get_view("axis") is .Some(av) { if parse_vec3_val(av) is .Some(t) { lt.axis = t } }
+            if item.get_view("target") is .Some(tv) { if parse_vec3_val(tv) is .Some(t) { lt.target = t } }
+            if item.get_view("weight") is .Some(x) { lt.weight = (x.as_f64() ?? 1.0).to_f32() }
+            if item.get_view("limit") is .Some(x) { lt.limit = (x.as_f64() ?? 3.1415927).to_f32() }
+            next_look.push(move lt)
+        }
+        a.look = move next_look
+    }
+    if v.get_view("ik") is .Some(.List { items }) {
+        let next_ik = Vec.with_capacity<LimbTarget>(items.len())
+        for i in 0u64..items.len() {
+            let item = items[i]
+            let root = if item.get_view("root") is .Some(x) { x.as_str() ?? "" } else { "" }
+            let joint = if item.get_view("joint") is .Some(x) { x.as_str() ?? "" } else { "" }
+            let end = if item.get_view("end") is .Some(x) { x.as_str() ?? "" } else { "" }
+            if root.is_empty() || joint.is_empty() || end.is_empty() { return .Err("ik target needs root, joint, end") }
+            let ik = LimbTarget { root: move root, joint: move joint, end: move end }
+            if item.get_view("target") is .Some(tv) { if parse_vec3_val(tv) is .Some(t) { ik.target = t } }
+            if item.get_view("pole") is .Some(pv) { if parse_vec3_val(pv) is .Some(t) { ik.pole = .Some(t) } }
+            if item.get_view("weight") is .Some(x) { ik.weight = (x.as_f64() ?? 1.0).to_f32() }
+            next_ik.push(move ik)
+        }
+        a.ik = move next_ik
+    }
+    if v.get_view("morphs") is .Some(.List { items }) {
+        let next_morphs = Vec.with_capacity<MorphControl>(items.len())
+        for i in 0u64..items.len() {
+            let item = items[i]
+            let node = if item.get_view("node") is .Some(x) { x.as_str() ?? "" } else { "" }
+            let target = if item.get_view("target") is .Some(x) { x.as_str() ?? "" } else { "" }
+            let weight = if item.get_view("weight") is .Some(x) { (x.as_f64() ?? 0.0).to_f32() } else { 0.0f32 }
+            let mix = if item.get_view("mix") is .Some(x) { (x.as_f64() ?? 1.0).to_f32() } else { 1.0f32 }
+            next_morphs.push(MorphControl { node: move node, target: move target, weight, mix })
+        }
+        a.morphs = move next_morphs
+    }
+    if v.get_view("constraints") is .Some(.List { items }) {
+        let next_c = Vec.with_capacity<RigConstraint>(items.len())
+        for i in 0u64..items.len() {
+            let item = items[i]
+            let kind = if item.get_view("kind") is .Some(x) { x.as_str() ?? "cone" } else { "cone" }
+            let node = if item.get_view("node") is .Some(x) { x.as_str() ?? "" } else { "" }
+            let rc = RigConstraint { kind: move kind, node: move node }
+            if item.get_view("target") is .Some(x) { if x.as_str() is .Some(s) { rc.target = move s } }
+            if item.get_view("axis") is .Some(av) { if parse_vec3_val(av) is .Some(t) { rc.axis = t } }
+            if item.get_view("maxRad") is .Some(x) { rc.max_rad = (x.as_f64() ?? 1.5707964).to_f32() }
+            if item.get_view("weight") is .Some(x) { rc.weight = (x.as_f64() ?? 1.0).to_f32() }
+            next_c.push(move rc)
+        }
+        a.constraints = move next_c
+    }
+    if v.get_view("fbik") is .Some(.List { items }) {
+        let next_f = Vec.with_capacity<FabrikTarget>(items.len())
+        for i in 0u64..items.len() {
+            let item = items[i]
+            let ft = FabrikTarget {}
+            if item.get_view("chain") is .Some(.List { items: ch }) {
+                for ci in 0u64..ch.len() { if ch[ci].as_str() is .Some(n) { ft.chain.push(move n) } }
+            }
+            if item.get_view("target") is .Some(tv) { if parse_vec3_val(tv) is .Some(t) { ft.target = t } }
+            if item.get_view("weight") is .Some(x) { ft.weight = (x.as_f64() ?? 1.0).to_f32() }
+            if item.get_view("iterations") is .Some(x) { ft.iterations = (x.as_f64() ?? 8.0).to_u32() }
+            next_f.push(move ft)
+        }
+        a.fbik = move next_f
+    }
+    p.animation = .Some(move a)
+    .Ok(())
+}
+
+priv fn parse_vec3_val(v: std.json.Value) -> Option<[f32; 3]> {
+    if v is .List { items } && items.len() == 3u64 {
+        let a = items[0u64].as_f64() ?? return .None
+        let b = items[1u64].as_f64() ?? return .None
+        let c = items[2u64].as_f64() ?? return .None
+        if std.f64.is_finite(a) && std.f64.is_finite(b) && std.f64.is_finite(c) {
+            return .Some([a.to_f32(), b.to_f32(), c.to_f32()])
+        }
+    }
+    .None
 }
 
 fn push_staged_json(mut jb: JsonBuf, p: StagedPose) {

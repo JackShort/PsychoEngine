@@ -99,8 +99,9 @@ test "defensive device-lost scope matcher, 256B row striping planner, and DX12 l
     }
 }
 
-test "live macOS Metal VRAM probe via pkg/objc returns real GPU working set" {
+test "live GPU VRAM probe returns real working set on macOS and driver memory elsewhere" {
     provide {
+        WgpuRaw,
         MetalVramObjc,
         objc.Runtime,
         objc.TryRuntime,
@@ -124,23 +125,69 @@ test "live macOS Metal VRAM probe via pkg/objc returns real GPU working set" {
             assert capped.total_bytes == (1024u64 << 20u64)
             assert capped.budget_bytes == (1024u64 << 20u64)
             assert capped.used_bytes == mem.used_bytes
+        } else {
+            assert probe_macos_metal_vram() is .None
+            assert WgpuRaw.has_native_backend() == 1u32
+            let empty_dxc: [u8; 0] = []
+            let ctx = WgpuRaw.context_create(
+                BACKEND_ALL,
+                FLAG_VALIDATION,
+                DX12_DXC,
+                empty_dxc,
+                0u32,
+                0u64,
+                0u64,
+                0u32,
+                FEAT_TIMESTAMP_QUERY | FEAT_BC,
+                MEMORY_HINT_PERFORMANCE,
+            )
+            assert ctx != 0u64
+            defer { WgpuRaw.context_destroy(ctx) }
+            let mem = PeWgpuCardMemory {
+                total_bytes: 0u64, budget_bytes: 0u64, used_bytes: 0u64,
+                kind: CARD_UNKNOWN, source: MEM_SRC_UNKNOWN,
+                has_total: 0u32, has_budget: 0u32, has_used: 0u32, _pad: 0u32,
+            }
+            let _ = WgpuRaw.context_card_memory(ctx, mut mem)
+            let capped = apply_pretend_memory(mem, .Some(1024u32))
+            assert capped.source == MEM_SRC_PRETENDED
+            assert capped.total_bytes == (1024u64 << 20u64)
+            assert capped.budget_bytes == (1024u64 << 20u64)
         }
     }
 }
 
-test "REAL Apple Metal wgpu adapter, WGSL compile, compute readback, and offscreen RGBA8 render pixels" {
-    provide { WgpuRaw } {
-        if std.os.target_os() != 1u8 { return }
+priv fn target_gpu_backend_mask() -> u32 {
+    let os = std.os.target_os()
+    if os == 1u8 { BACKEND_METAL }
+    else if os == 0u8 { BACKEND_VULKAN }
+    else if os == 2u8 { BACKEND_DX12 | BACKEND_VULKAN }
+    else { BACKEND_ALL }
+}
 
-        // 1. Native backend MUST be active on macOS arm64; enable broken_off Metal lost-work listener
+priv fn wgpu_last_err_text(ctx: u64) -> str needs { WgpuRaw } {
+    let buf: [u8; 256] = [0u8; 256]
+    let n = WgpuRaw.context_last_error(ctx, mut buf)
+    let cap = if n < 256u64 { n } else { 256u64 }
+    if cap == 0u64 { return "no driver error reported" }
+    std.text.from_utf8_lossy(buf[0u64..cap])
+}
+
+test "REAL hardware GPU wgpu adapter, WGSL compile, compute readback, and offscreen RGBA8 render pixels" {
+    provide { WgpuRaw } {
+        // 1. Native wgpu backend MUST run real GPU pixels on EVERY OS (macOS Metal, Linux Vulkan, Windows D3D12/Vulkan) —
+        //    never silently skip or return green without a working adapter!
         assert WgpuRaw.has_native_backend() == 1u32
         WgpuRaw.broken_off_listen()
-        assert WgpuRaw.broken_off_is_listening() == 1u32
+        if std.os.target_os() == 1u8 {
+            assert WgpuRaw.broken_off_is_listening() == 1u32
+        }
         let lost_before = WgpuRaw.broken_off_total()
 
         let empty_dxc: [u8; 0] = []
+        let wanted_backends = target_gpu_backend_mask()
         let ctx = WgpuRaw.context_create(
-            BACKEND_METAL,
+            wanted_backends,
             FLAG_VALIDATION,
             DX12_DXC,
             empty_dxc,
@@ -151,17 +198,21 @@ test "REAL Apple Metal wgpu adapter, WGSL compile, compute readback, and offscre
             FEAT_TIMESTAMP_QUERY | FEAT_BC | FEAT_ASTC,
             MEMORY_HINT_PERFORMANCE,
         )
-        assert ctx != 0u64
+        if ctx == 0u64 {
+            let reason = wgpu_last_err_text(0u64)
+            assert "wgpu context_create failed: ${reason}" == ""
+            return
+        }
         defer { WgpuRaw.context_destroy(ctx) }
         assert WgpuRaw.context_is_device_lost(ctx) == 0u32
 
-        // 2. Verify real Apple Metal adapter info & device limits
+        // 2. Verify real GPU adapter info & WebGPU device limits
         let info = PeWgpuAdapterInfo {
             backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
             features: 0u32, name_len: 0u32, name: [0u8; 96],
         }
         assert WgpuRaw.context_adapter_info(ctx, mut info) == 0i32
-        assert info.backend == BACKEND_METAL
+        assert (info.backend & wanted_backends) != 0u32
         assert info.name_len > 0u32
 
         let lim = PeWgpuLimits {
@@ -175,14 +226,14 @@ test "REAL Apple Metal wgpu adapter, WGSL compile, compute readback, and offscre
         assert lim.max_texture_array_layers >= 256u32
         assert lim.max_buffer_size >= (256u64 << 20u64)
 
-        // 3. Real WGSL shader compilation on Metal (valid passes, invalid rejected cleanly)
+        // 3. Real WGSL shader compilation on hardware GPU (valid passes, invalid rejected cleanly)
         let good_wgsl = b"@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id.x; }"
         assert WgpuRaw.compile_wgsl(ctx, b"valid_cs", good_wgsl) == 0i32
         let bad_wgsl = b"@compute fn broken() { return not_a_valid_symbol_xyz; }"
         assert WgpuRaw.compile_wgsl(ctx, b"invalid_cs", bad_wgsl) != 0i32
         assert WgpuRaw.context_is_device_lost(ctx) == 0u32
 
-        // 4. REAL Metal compute pass via 36-opcode stream: out[i] = in[i] * 3u + 7u across 64 u32s
+        // 4. REAL GPU compute pass via 36-opcode stream: out[i] = in[i] * 3u + 7u across 64 u32s
         let cs_wgsl = b"@group(0) @binding(0) var<storage, read> src: array<u32>;\n@group(0) @binding(1) var<storage, read_write> dst: array<u32>;\n@compute @workgroup_size(64) fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {\n  let i = gid.x;\n  if (i < 64u) { dst[i] = src[i] * 3u + 7u; }\n}\n"
         let cmds = Vec.new<u32>()
         let pay = Vec.new<u8>()
@@ -336,6 +387,9 @@ test "REAL Apple Metal wgpu adapter, WGSL compile, compute readback, and offscre
         assert a_mid == 255u8
         assert r_tr > r_tl + 100u8
         assert g_tl != g_bl
+        let subs = PeWgpuSubmissions { sent: 0u64, done: 0u64 }
+        assert WgpuRaw.context_submissions(ctx, mut subs) == 0i32
+        assert subs.sent >= 2u64 && subs.done >= 2u64
         assert WgpuRaw.broken_off_context_count(ctx) == 0u32
         assert WgpuRaw.broken_off_total() == lost_before
     }

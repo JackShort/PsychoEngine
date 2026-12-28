@@ -425,6 +425,7 @@ psychoengine-player [content] [options]
   --output MODE        auto, sdr or hdr. Default auto, or sdr with --script.
   --audio MODE         device (default) or null.
   --audio-dump FILE    No device. Write the mix as a WAV when the player exits.
+  --live-stdin         Read JSON commands on stdin during interactive play.
   --script FILE        Play scripted input, captures and inspections, then exit.
   --route FILE         No window. Play a recorded route and write --report.
   --report FILE        Where --route writes its JSON report.
@@ -440,6 +441,32 @@ The exit status is zero after a normal close and non-zero with a message on stan
 `--profile` overrides the player's stored quality and the project's tier. Without either the player [chooses from the graphics card](graphics-memory.md#the-tier). A `--script` run uses the project's tier or Standard instead, so captures match between computers.
 
 `--output` chooses between an SDR window and one with [HDR output](hdr-output.md). Without it the player uses the stored preference `game.renderer.output`, else `auto`, which presents HDR where the display reports a high range. A `--script` run uses `sdr` unless `--output` is given. A scripted capture of an HDR frame clips at white in its PNG and writes `<name>.hdr.json` beside it.
+
+### Change builds while playing
+
+Start the player with `--live-stdin` to try a new build in the same window while someone plays with the keyboard, mouse or controller. Use a separate data folder to keep test saves apart.
+
+```sh
+target/native/psychoengine-player ./game/dist/native/content --live-stdin --data ./test-saves
+```
+
+Send one UTF-8 JSON object per line on standard input. First send `{"op":"status"}` and copy the reply's `build` into `fromBuild` below. Use an absolute path or a path relative to the player's working directory. Keep each sealed build in a separate folder and leave it there for rollback.
+
+| Request | Effect |
+| --- | --- |
+| `{"op":"status"}` | Return `frames`, `frameMs` (median `p50`, 95th percentile `p95` and sample `count`), `camera`, `uiDigest` and the number of `errors`. |
+| `{"op":"swap","path":"./game/dist/next/content","fromBuild":"0123456789abcdef0123"}` | Open a sealed build, such as a native `content/` or web `app-<build>/` folder. The optional `fromBuild` string rejects a stale request before opening the folder. |
+| `{"op":"rollback"}` | Undo the last build change at the current game tick. The player remembers up to 16 changes. |
+| `{"op":"redo"}` | Reapply the last undone change. A new build change clears redo history. |
+
+Read one JSON reply line from standard output before sending the next request. Each reply includes `ok`, the active `build`, `phase`, `beforeTick` and `tick`, plus `result` on success or `error` on failure. For a build change, check `result.applied`, `result.unchanged`, `result.canRollback` and `result.canRedo`. When no supported resource changed, the active build stays the same. Use the top-level `build` for the next request.
+
+The player checks requests between frames after loading. It can swap spatial materials, models and scenes with poses preserved, gameplay bytecode and the portable interface. Changing the game or scene ID, simulation mode, renderer or custom GPU graph requires a restart. So does replacing a compiled native plugin. For parameter overrides and simulated input, use [scripted runs](#scripted-runs). A failed step triggers a reverse rollback of earlier steps. Check `error` for any rollback failures.
+
+**Limits.** Use a trusted local editor and trusted builds. The player opens no network listener. Only `--live-stdin` enables this channel, and it cannot be combined with a script, route, worker or tool.
+
+- Each request can use up to 16 KiB including the newline. Use only the fields shown above. A malformed or oversized line gets one error reply and the next line is read normally.
+- Only one request runs at a time. A separate thread waits for input and writes replies, though loading and applying a build can delay a frame. Closing the pipe leaves the game playable.
 
 ### Moving the window and switching modes
 
@@ -543,6 +570,8 @@ WINDOWS_GAME='C:\Games\bell-yard\bell-yard.exe' WINDOWS_DIGEST=DIGEST ./scripts/
 | `{"rollback": true}` | Roll back the most recent desktop live swap to its previous sealed build and parameter values. |
 | `{"redo": true}` | Apply the swap again that was rolled back last, with its parameter values. A new `swap` forgets the ones rolled back before it. |
 | `{"inspect": "state.json"}` | Write the shell's state: phase, tick, digest, HUD, interface nodes, input, audio, persistence, timings. |
+| `{"traceFrames": 4096}` | Keep 1,024 to 8,192 frames for the next trace and inspection. Set this before a long run so writes can wait until the run ends. |
+| `{"trace": "frames.json"}` | Write the retained frames (default 1,024), main thread and graphics card, as a trace that `ui.perfetto.dev` or `chrome://tracing` opens. See [profiling](profiling.md#times-by-name-on-the-graphics-card). |
 | `{"record": "played.json"}` | Write `{tick, digest, recording}`. |
 | `{"loseAudio": true}` | Drop the sound device, as unplugging it does. The player opens the default device again. |
 | `{"loseDevice": true}` | Destroy the graphics device, as a driver reset does. The player must make a new one and go on. |

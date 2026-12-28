@@ -1,0 +1,178 @@
+/// A read is attached to the exact dispatch that produced the six live
+/// counters. Later frames can finish first, including after a scene switch.
+namespace pe_render
+
+const PARTICLE_READBACK: u32 = 32u32
+
+@derive(Copy)
+struct ParticleDispatch {
+    frame: u64 = 0u64
+    seconds: f32 = 0.0f32
+    submitted: u32 = 0u32
+    drops: u64 = 0u64
+}
+
+struct ParticleReads {
+    frame: u64 = 0u64
+    seconds: f32 = 0.0f32
+    live: bool = false
+    pending: [ParticleDispatch; 3] = [ParticleDispatch {}; 3]
+    latest: ParticleDispatch = ParticleDispatch {}
+    counters: [u32; 6] = [0u32; 6]
+}
+
+fn ParticleReads.encode(mut r: ParticleReads, mut e: pe_gpu_abi.CommandEncoder, c: ParticleCard, f: Flights) {
+    if !r.live || f.capacity == 0u32 { return }
+    r.frame += 1u64
+    if r.frame != 1u64 && r.frame % 16u64 != 0u64 { return }
+    for i in 0u64..3u64 {
+        if r.pending[i].frame != 0u64 { continue }
+        r.pending[i] = ParticleDispatch { frame: r.frame, seconds: r.seconds, submitted: f.count, drops: f.drops() }
+        c.ask_counters(mut e, PARTICLE_READBACK + i.to_u32())
+        break
+    }
+}
+
+fn ParticleReads.awaits(r: ParticleReads, mut out: Vec<(u32, u64)>) {
+    for i in 0u64..3u64 {
+        if r.pending[i].frame > 0u64 { out.push((PARTICLE_READBACK + i.to_u32(), FLIGHT_COUNTERS)) }
+    }
+}
+
+fn ParticleReads.hear(mut r: ParticleReads, slot: u64, bytes: [u8]) {
+    if slot >= 3u64 { return }
+    let sent = r.pending[slot]
+    r.pending[slot] = ParticleDispatch {}
+    if bytes.len() < FLIGHT_COUNTERS || sent.frame <= r.latest.frame { return }
+    r.latest = sent
+    for i in 0u64..6u64 {
+        let j = i * 4u64
+        r.counters[i] = bytes[j].to_u32() | (bytes[j + 1u64].to_u32() << 8u32)
+            | (bytes[j + 2u64].to_u32() << 16u32) | (bytes[j + 3u64].to_u32() << 24u32)
+    }
+}
+
+fn ParticleReads.write(r: ParticleReads, mut w: std.json.Writer) {
+    w.key("observation")
+    w.begin_object()
+    let sent = r.latest
+    if sent.frame == 0u64 {
+        w.field_str("reason", "Awaiting a completed real-time readback")
+    } else {
+        w.field_str("source", "WebGPU storage counters")
+        w.field_u64("frame", sent.frame)
+        w.field_f64("seconds", sent.seconds.to_f64())
+        w.field_u64("evaluated", r.counters[0u64].to_u64())
+        w.field_u64("floorContact", r.counters[1u64].to_u64())
+        w.field_u64("submerged", r.counters[2u64].to_u64())
+        w.field_u64("inFrustum", r.counters[3u64].to_u64())
+        w.field_u64("sceneHit", r.counters[4u64].to_u64())
+        w.field_u64("subSpawned", r.counters[5u64].to_u64())
+        w.field_str("scope", "Particle centers and radii before opaque depth testing")
+        w.key("modeled")
+        w.begin_object()
+        w.field_u64("submitted", sent.submitted.to_u64())
+        w.field_u64("drops", sent.drops)
+        w.end_object()
+    }
+    w.end_object()
+}
+
+priv fn write_particle_vec(mut w: std.json.Writer, key: str, xyz: [f32; 3]) {
+    w.key(key)
+    w.begin_array()
+    for x in xyz { w.f64(x.to_f64()) }
+    w.end_array()
+}
+
+priv fn write_particle_source(mut w: std.json.Writer, source: FlightSource, row: FlightCount) {
+    let .Some(c) = source.emitter.simulation else { return }
+    let win = row.window
+    let rate = source.emitter.rate
+    let peak = if c.space == .World { std.num.max(win.requested, if win.period > 1u32 { win.period } else { 0u32 }) }
+        else if rate == 0.0f32 { 0u32 }
+        else if c.burst > 0u32 { c.burst.saturating_add(std.f32.ceil(rate * c.lifetime).to_u32()) }
+        else { win.period }
+    w.begin_object()
+    w.field_str("id", source.id)
+    w.field_str("kind", source.emitter.kind)
+    w.field_str("space", if c.space == .World { "world" } else { "local" })
+    w.field_f64("rate", rate.to_f64())
+    w.field_u64("capacity", c.capacity.to_u64())
+    w.field_f64("lifetime", c.lifetime.to_f64())
+    write_particle_vec(mut w, "originHalfExtents", c.volume)
+    write_particle_vec(mut w, "velocitySpread", c.spread)
+    w.field_u64("peakDemand", peak.to_u64())
+    w.field_u64("active", win.active.to_u64())
+    w.field_u64("liveDemand", win.requested.to_u64())
+    w.field_u64("liveDeficit", win.requested.saturating_sub(win.active).to_u64())
+    w.field_u64("births", win.births.to_u64())
+    w.field_u64("admitted", win.admitted.to_u64())
+    w.field_u64("drops", win.dropped.to_u64())
+    w.field_u64("firstOrdinal", win.first.to_u64())
+    if c.collision is .Some(hit) {
+        w.key("collision")
+        w.begin_object()
+        if hit.floor is .Some(y) { w.field_f64("floor", y.to_f64()) } else { w.field_null("floor") }
+        w.field_f64("restitution", hit.restitution.to_f64())
+        w.field_bool("extinguishInWater", hit.extinguish_in_water)
+        w.end_object()
+    } else { w.field_null("collision") }
+    w.field_f64("wind", c.wind.to_f64())
+    w.field_f64("rain", c.rain.to_f64())
+    w.field_u64("seed", c.seed.to_u64())
+    if c.burst > 0u32 { w.field_u64("burst", c.burst.to_u64()) }
+    if row.stateful { w.field_bool("gpuSim", true) }
+    if c.ribbon is .Some(ribbon) && ribbon.enabled { w.field_u64("ribbonSegments", ribbon.segments.to_u64()) }
+    w.end_object()
+}
+
+/// Both players expose exactly the dispatch known to have finished and the
+/// current CPU model. A bounded frame report does not visit every emitter.
+pub fn Painter.write_particle_report(t: Painter, mut w: std.json.Writer, bounded: bool) {
+    w.key("simulation")
+    w.begin_object()
+    if t.particles.is_empty() || t.particles[0u64].flights.capacity == 0u32 {
+        w.field_bool("enabled", false)
+        w.end_object()
+        return
+    }
+    let s = t.particles[0u64]
+    let f = s.flights
+    w.field_bool("enabled", true)
+    w.field_f64("seconds", s.readings.seconds.to_f64())
+    w.field_u64("capacity", f.capacity.to_u64())
+    w.field_u64("emitters", f.source_count())
+    w.field_u64("statefulEmitters", f.flying_count())
+    w.field_u64("subPoolCapacity", f.spark_slots.to_u64())
+    w.field_u64("sheets", f.films.len())
+    w.field_bool("adapterClamped", f.clamped)
+    w.field_u64("descriptorBytes", s.card.descriptor_bytes())
+    w.key("limits")
+    w.begin_object()
+    w.field_u64("slots", s.limits.slots.to_u64())
+    w.field_u64("perEmitter", s.limits.per_emitter.to_u64())
+    w.field_u64("binding", s.limits.binding)
+    w.end_object()
+    w.key("modeled")
+    w.begin_object()
+    w.field_u64("submitted", f.count.to_u64())
+    w.field_u64("drops", f.drops())
+    let shown = if bounded { std.num.min(f.source_count(), 32u64) } else { f.source_count() }
+    w.key("sources")
+    w.begin_array()
+    for i in 0u64..shown {
+        let row = f.count_at(i)
+        if row.source < s.sources.len() { write_particle_source(mut w, s.sources[row.source], row) }
+    }
+    w.end_array()
+    if shown < f.source_count() { w.field_u64("omittedSources", f.source_count() - shown) }
+    w.end_object()
+    s.readings.write(mut w)
+    w.key("timing")
+    w.begin_object()
+    w.field_null("gpuMs")
+    w.field_str("reason", "No current dispatch, below resolution or no completed timestamp query")
+    w.end_object()
+    w.end_object()
+}

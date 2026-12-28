@@ -29,7 +29,7 @@ class Bench:
         newest=max(folder.glob("[0-9]*.json"),key=lambda path:tuple(map(int,path.stem.split("."))))
         manifest=json.loads(newest.read_text())
         for name,source in manifest["sdk"]["scripts"].items():
-            path=folder/(name.split(".",1)[1]+".psy")
+            path=folder/(name.split(".",1)[1]+".venom")
             assert source==path.read_text(),"rebuild the manifest with kits/%s/bundle.py"%kit
         self.put("kit.apply",base=self.head(),manifest=manifest)
         return manifest

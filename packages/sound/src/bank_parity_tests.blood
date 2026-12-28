@@ -1,0 +1,540 @@
+/// Bit-exact parity tests against `tests/fixtures/spatial-audio.json`,
+/// `tests/e2e/audio-graph-budgets.mjs`, and `tests/e2e/audio-graph-pause.mjs`.
+namespace sound
+
+@overflow(wrap)
+priv fn fnv1a_f32_chunks(chunks: [Vec<f32>]) -> str {
+    let h = 0xcbf29ce484222325u64
+    for ci in 0u64..chunks.len() {
+        let pcm = chunks[ci]
+        for i in 0u64..pcm.len() {
+            let bits = std.f32.to_bits(pcm[i])
+            let b0 = (bits & 0xffu32).to_u64()
+            let b1 = ((bits >> 8u32) & 0xffu32).to_u64()
+            let b2 = ((bits >> 16u32) & 0xffu32).to_u64()
+            let b3 = ((bits >> 24u32) & 0xffu32).to_u64()
+            h = (h ^ b0) * 0x100000001b3u64
+            h = (h ^ b1) * 0x100000001b3u64
+            h = (h ^ b2) * 0x100000001b3u64
+            h = (h ^ b3) * 0x100000001b3u64
+        }
+    }
+    let hex_chars: [u8; 16] = [48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8]
+    let out = Vec.with_capacity<u8>(16u64)
+    let sh = 60u64
+    for _ in 0u64..16u64 {
+        out.push(hex_chars[((h >> sh) & 15u64)])
+        if sh >= 4u64 { sh -= 4u64 }
+    }
+    std.text.from_utf8(out) catch { _ => "" }
+}
+
+priv fn hex_to_bytes(hex: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(hex)
+    let out = Vec.with_capacity<u8>(raw.len() / 2u64)
+    let nib = |c: u8| -> u8 {
+        if c >= 48u8 && c <= 57u8 { c - 48u8 }
+        else if c >= 97u8 && c <= 102u8 { c - 87u8 }
+        else if c >= 65u8 && c <= 70u8 { c - 55u8 }
+        else { 0u8 }
+    }
+    let i = 0u64
+    while i + 1u64 < raw.len() {
+        out.push((nib(raw[i]) << 4u8) | nib(raw[i + 1u64]))
+        i += 2u64
+    }
+    out
+}
+
+priv fn put_u16_le(mut buf: Vec<u8>, off: u64, v: u16) {
+    buf[off] = (v & 0xffu16).to_u8()
+    buf[off + 1u64] = ((v >> 8u16) & 0xffu16).to_u8()
+}
+
+priv fn put_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xffu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn put_i16_le(mut buf: Vec<u8>, off: u64, v: i32) {
+    let u = (if v < 0i32 { v + 65536i32 } else { v }).to_u16()
+    put_u16_le(mut buf, off, u)
+}
+
+priv fn put_ascii(mut buf: Vec<u8>, off: u64, s: [u8]) {
+    for i in 0u64..s.len() { buf[off + i] = s[i] }
+}
+
+priv fn build_area6_ir_wav() -> Vec<u8> {
+    let frames = 700u64
+    let data_bytes = frames * 4u64
+    let buf = Vec.filled<u8>(44u64 + data_bytes, 0u8)
+    put_ascii(mut buf, 0u64, b"RIFF")
+    put_u32_le(mut buf, 4u64, (36u64 + data_bytes).to_u32())
+    put_ascii(mut buf, 8u64, b"WAVEfmt ")
+    put_u32_le(mut buf, 16u64, 16u32)
+    put_u16_le(mut buf, 20u64, 1u16)
+    put_u16_le(mut buf, 22u64, 2u16)
+    put_u32_le(mut buf, 24u64, 48000u32)
+    put_u32_le(mut buf, 28u64, 48000u32 * 4u32)
+    put_u16_le(mut buf, 32u64, 4u16)
+    put_u16_le(mut buf, 34u64, 16u16)
+    put_ascii(mut buf, 36u64, b"data")
+    put_u32_le(mut buf, 40u64, data_bytes.to_u32())
+    // taps: [0, 16384, 8192], [100, 6554, -11469], [600, -8192, 9830]
+    put_i16_le(mut buf, 44u64 + 0u64 * 4u64, 16384i32)
+    put_i16_le(mut buf, 44u64 + 0u64 * 4u64 + 2u64, 8192i32)
+    put_i16_le(mut buf, 44u64 + 100u64 * 4u64, 6554i32)
+    put_i16_le(mut buf, 44u64 + 100u64 * 4u64 + 2u64, -11469i32)
+    put_i16_le(mut buf, 44u64 + 600u64 * 4u64, -8192i32)
+    put_i16_le(mut buf, 44u64 + 600u64 * 4u64 + 2u64, 9830i32)
+    buf
+}
+
+priv fn build_adpcm_stream_wav(blocks: u64) -> Vec<u8> {
+    let block_samples = 2041u64
+    let rate = 48000u64
+    let buf = Vec.filled<u8>(60u64 + blocks * 1024u64, 0u8)
+    put_ascii(mut buf, 0u64, b"RIFF")
+    put_u32_le(mut buf, 4u64, (buf.len() - 8u64).to_u32())
+    put_ascii(mut buf, 8u64, b"WAVEfmt ")
+    put_u32_le(mut buf, 16u64, 20u32)
+    put_u16_le(mut buf, 20u64, 17u16)
+    put_u16_le(mut buf, 22u64, 1u16)
+    put_u32_le(mut buf, 24u64, rate.to_u32())
+    put_u32_le(mut buf, 28u64, (rate * 1024u64 / block_samples).to_u32())
+    put_u16_le(mut buf, 32u64, 1024u16)
+    put_u16_le(mut buf, 34u64, 4u16)
+    put_u16_le(mut buf, 36u64, 2u16)
+    put_u16_le(mut buf, 38u64, block_samples.to_u16())
+    put_ascii(mut buf, 40u64, b"fact")
+    put_u32_le(mut buf, 44u64, 4u32)
+    put_u32_le(mut buf, 48u64, (blocks * block_samples).to_u32())
+    put_ascii(mut buf, 52u64, b"data")
+    put_u32_le(mut buf, 56u64, (blocks * 1024u64).to_u32())
+    buf
+}
+
+priv fn build_pcm_wav(seconds: u64) -> Vec<u8> {
+    let rate = 48000u64
+    let data_bytes = seconds * rate * 2u64
+    let buf = Vec.filled<u8>(44u64 + data_bytes, 0u8)
+    put_ascii(mut buf, 0u64, b"RIFF")
+    put_u32_le(mut buf, 4u64, (buf.len() - 8u64).to_u32())
+    put_ascii(mut buf, 8u64, b"WAVEfmt ")
+    put_u32_le(mut buf, 16u64, 16u32)
+    put_u16_le(mut buf, 20u64, 1u16)
+    put_u16_le(mut buf, 22u64, 1u16)
+    put_u32_le(mut buf, 24u64, rate.to_u32())
+    put_u32_le(mut buf, 28u64, (rate * 2u64).to_u32())
+    put_u16_le(mut buf, 32u64, 2u16)
+    put_u16_le(mut buf, 34u64, 16u16)
+    put_ascii(mut buf, 36u64, b"data")
+    put_u32_le(mut buf, 40u64, data_bytes.to_u32())
+    buf
+}
+
+priv const SPATIAL_CONFIG: str = "{\"parameters\":{\"speed\":{\"default\":0.3,\"min\":0,\"max\":1,\"smoothMs\":10}},\"graphs\":{\"hiss\":{\"duration\":1,\"gain\":0.5,\"fade\":0,\"nodes\":[{\"id\":\"n\",\"type\":\"noise\",\"seed\":3}]},\"clap\":{\"duration\":0.06,\"gain\":0.9,\"nodes\":[{\"id\":\"n\",\"type\":\"noise\",\"seed\":8}]},\"tone\":{\"duration\":1.2,\"gain\":0.5,\"nodes\":[{\"id\":\"n\",\"type\":\"oscillator\",\"hz\":440}],\"spatial\":{\"distance\":{\"model\":\"exponential\",\"min\":2,\"max\":80,\"rolloff\":1.5}}},\"bed\":{\"duration\":1.5,\"gain\":0.1,\"bus\":\"music\",\"nodes\":[{\"id\":\"o\",\"type\":\"oscillator\",\"hz\":220}]},\"motor\":{\"continuous\":true,\"fade\":0.02,\"nodes\":[{\"id\":\"osc\",\"type\":\"oscillator\",\"hz\":{\"parameter\":\"speed\",\"scale\":510,\"bias\":150}},{\"id\":\"grain\",\"type\":\"noise\",\"seed\":71},{\"id\":\"sum\",\"type\":\"mix\",\"inputs\":[\"osc\",\"grain\"]},{\"id\":\"tone\",\"type\":\"filter\",\"input\":\"sum\",\"hz\":{\"parameter\":\"speed\",\"scale\":1200,\"bias\":180}}]}},\"cues\":{\"far\":{\"graph\":\"hiss\",\"spatial\":{\"panning\":\"pan\",\"air\":4,\"distance\":{\"model\":\"linear\",\"min\":1,\"max\":300,\"rolloff\":0.8}}}},\"music\":{\"graph\":\"bed\",\"rise\":0.1},\"graphMix\":{\"voices\":12,\"spatial\":{\"distance\":{\"model\":\"inverse\",\"min\":1,\"max\":60,\"rolloff\":1},\"headRadius\":0.09,\"occlusion\":{\"materials\":{\"masonry\":{\"transmission\":0.08,\"lowpass\":700}},\"surfaces\":{\"wall\":\"masonry\"}},\"portals\":[{\"id\":\"doorway\",\"zones\":[\"hall\",\"vault\"],\"center\":[4.5,1.5,0],\"halfExtents\":[0.5,1.5,1]}]},\"zones\":[{\"id\":\"hall\",\"center\":[0,1.5,0],\"halfExtents\":[4.5,1.5,4],\"fade\":0.5,\"send\":0.15,\"room\":0.2,\"damping\":0.7,\"wall\":0.2},{\"id\":\"vault\",\"center\":[9,1.5,0],\"halfExtents\":[4.5,1.5,4],\"fade\":0.5,\"send\":0.6,\"room\":0.95,\"damping\":0.15}]}}"
+
+priv const SPATIAL_MIX: str = "{\"samples\":96000,\"listeners\":[{\"sample\":0,\"eye\":[1,1.5,-3],\"target\":[2,1.5,-3]},{\"sample\":40000,\"eye\":[1,1.7,2.5],\"target\":[2,1.2,2.9],\"roll\":0.2,\"tension\":0.6},{\"sample\":70000,\"eye\":[6,1.5,0.2],\"target\":[7,1.5,0.1],\"velocity\":[3,0,0.5]},{\"sample\":90000,\"eye\":[11,1.5,1],\"target\":[11,1.5,0]}],\"events\":[{\"id\":\"a\",\"cue\":\"hiss\",\"sample\":300,\"at\":[10,1.5,-3]},{\"id\":\"b\",\"cue\":\"tone\",\"sample\":2000,\"at\":[-3,1,3],\"velocity\":[30,0,-12],\"pitch\":1.1},{\"id\":\"c\",\"cue\":\"far\",\"tick\":20,\"at\":[40,6,-20],\"velocity\":[-60,0,0],\"spatial\":{\"doppler\":2}},{\"id\":\"d\",\"cue\":\"clap\",\"sample\":30000,\"at\":[8,1.5,3]},{\"id\":\"e\",\"cue\":\"clap\",\"sample\":50000,\"at\":[0,2.8,-1],\"spatial\":{\"panning\":\"pan\",\"reverb\":3}},{\"id\":\"f\",\"cue\":\"hiss\",\"sample\":52000,\"at\":[2,0.2,3.9],\"spatial\":{\"occlusion\":0.5,\"air\":0},\"window\":{\"sourceSample\":100.25,\"rate\":0.8,\"loop\":true,\"untilSample\":90000}},{\"id\":\"g\",\"cue\":\"tone\",\"sample\":60000},{\"cue\":\"motor\",\"instance\":\"m\",\"sample\":1000,\"at\":[12,1,-2],\"velocity\":[-4,0,1],\"gain\":0.6},{\"parameter\":\"speed\",\"value\":0.9,\"sample\":20000},{\"move\":\"m\",\"at\":[7,1,0.5],\"velocity\":[-9,0,0],\"sample\":36000},{\"stop\":\"m\",\"sample\":80000}],\"acoustics\":[{\"voice\":\"a\",\"tick\":0,\"transmission\":0.08,\"lowpass\":700},{\"voice\":\"a\",\"tick\":30,\"transmission\":0.5,\"lowpass\":4000,\"portalTransmission\":0.3,\"portalLowpass\":1800},{\"voice\":\"a\",\"tick\":50,\"transmission\":1},{\"voice\":\"b\",\"sample\":2000,\"transmission\":0.4,\"lowpass\":2500},{\"voice\":\"b\",\"sample\":30000,\"transmission\":1},{\"voice\":\"f\",\"tick\":66,\"transmission\":0.2,\"lowpass\":500},{\"voice\":\"m\",\"tick\":2,\"transmission\":0.08,\"lowpass\":700,\"portalTransmission\":0.7,\"portalLowpass\":3000},{\"voice\":\"m\",\"tick\":44,\"transmission\":1},{\"voice\":\"m\",\"tick\":70,\"transmission\":0.3,\"lowpass\":1200}]}"
+
+priv const SPATIAL_MIX_EFFECTS: str = "{\"samples\":96000,\"listeners\":[{\"sample\":0,\"eye\":[1,1.5,-3],\"target\":[2,1.5,-3]},{\"sample\":40000,\"eye\":[1,1.7,2.5],\"target\":[2,1.2,2.9],\"roll\":0.2,\"tension\":0.6},{\"sample\":70000,\"eye\":[6,1.5,0.2],\"target\":[7,1.5,0.1],\"velocity\":[3,0,0.5]},{\"sample\":90000,\"eye\":[11,1.5,1],\"target\":[11,1.5,0]}],\"events\":[{\"id\":\"a\",\"cue\":\"hiss\",\"sample\":300,\"at\":[10,1.5,-3]},{\"id\":\"b\",\"cue\":\"tone\",\"sample\":2000,\"at\":[-3,1,3],\"velocity\":[30,0,-12],\"pitch\":1.1},{\"id\":\"c\",\"cue\":\"far\",\"tick\":20,\"at\":[40,6,-20],\"velocity\":[-60,0,0],\"spatial\":{\"doppler\":2}},{\"id\":\"d\",\"cue\":\"clap\",\"sample\":30000,\"at\":[8,1.5,3]},{\"id\":\"e\",\"cue\":\"clap\",\"sample\":50000,\"at\":[0,2.8,-1],\"spatial\":{\"panning\":\"pan\",\"reverb\":3}},{\"id\":\"f\",\"cue\":\"hiss\",\"sample\":52000,\"at\":[2,0.2,3.9],\"spatial\":{\"occlusion\":0.5,\"air\":0},\"window\":{\"sourceSample\":100.25,\"rate\":0.8,\"loop\":true,\"untilSample\":90000}},{\"id\":\"g\",\"cue\":\"tone\",\"sample\":60000},{\"cue\":\"motor\",\"instance\":\"m\",\"sample\":1000,\"at\":[12,1,-2],\"velocity\":[-4,0,1],\"gain\":0.6},{\"parameter\":\"speed\",\"value\":0.9,\"sample\":20000},{\"move\":\"m\",\"at\":[7,1,0.5],\"velocity\":[-9,0,0],\"sample\":36000},{\"stop\":\"m\",\"sample\":80000}],\"acoustics\":[{\"voice\":\"a\",\"tick\":0,\"transmission\":0.08,\"lowpass\":700},{\"voice\":\"a\",\"tick\":30,\"transmission\":0.5,\"lowpass\":4000,\"portalTransmission\":0.3,\"portalLowpass\":1800},{\"voice\":\"a\",\"tick\":50,\"transmission\":1},{\"voice\":\"b\",\"sample\":2000,\"transmission\":0.4,\"lowpass\":2500},{\"voice\":\"b\",\"sample\":30000,\"transmission\":1},{\"voice\":\"f\",\"tick\":66,\"transmission\":0.2,\"lowpass\":500},{\"voice\":\"m\",\"tick\":2,\"transmission\":0.08,\"lowpass\":700,\"portalTransmission\":0.7,\"portalLowpass\":3000},{\"voice\":\"m\",\"tick\":44,\"transmission\":1},{\"voice\":\"m\",\"tick\":70,\"transmission\":0.3,\"lowpass\":1200}],\"stem\":\"effects\"}"
+
+priv const SPATIAL_STREAM_EVENTS: str = "[{\"sample\":0,\"listener\":{\"eye\":[1,1.5,-3],\"target\":[2,1.5,-3]}},{\"sample\":40,\"cue\":\"motor\",\"instance\":\"m\",\"at\":[12,1,-2],\"velocity\":[-4,0,1],\"gain\":0.6},{\"sample\":300,\"instance\":\"m\",\"obstruction\":[0.08,700,0.7,3000]},{\"sample\":900,\"cue\":\"motor\",\"instance\":\"n\",\"at\":[-2,1,1],\"spatial\":{\"panning\":\"pan\",\"doppler\":0,\"reverb\":2},\"pitch\":1.3},{\"sample\":1200,\"cue\":\"tone\",\"at\":[10,1,3],\"velocity\":[-12,0,-2],\"gain\":0.8},{\"sample\":2000,\"parameter\":\"speed\",\"value\":0.9},{\"sample\":6000,\"listener\":{\"eye\":[1,1.7,2.5],\"target\":[2,1.2,2.9],\"roll\":0.2}},{\"sample\":6400,\"cue\":\"far\",\"instance\":\"shot\",\"at\":[-3,2,-1],\"pitch\":0.7},{\"sample\":6400,\"instance\":\"shot\",\"obstruction\":[0.3,1200,1,20000]},{\"sample\":7000,\"move\":\"m\",\"at\":[7,1,0.5],\"velocity\":[-9,0,0]},{\"sample\":9000,\"instance\":\"m\",\"obstruction\":[1,20000,1,20000]},{\"sample\":12000,\"listener\":{\"eye\":[6,1.5,0.2],\"target\":[7,1.5,0.1]}},{\"sample\":15000,\"stop\":\"n\"},{\"sample\":18000,\"stop\":\"m\"}]"
+
+priv const AREA6_CONFIG: str = "{\"graphs\":{\"flac_rev\":{\"duration\":0.35,\"gain\":0.55,\"fade\":0.01,\"nodes\":[{\"id\":\"src\",\"type\":\"sample\",\"file\":\"clip_flac\",\"loop\":true},{\"id\":\"rev\",\"type\":\"reverb\",\"input\":\"src\",\"ir\":{\"file\":\"ir_wav\",\"normalize\":\"none\"},\"mix\":0.45}]},\"flac_live\":{\"continuous\":true,\"gain\":0.5,\"fade\":0.01,\"nodes\":[{\"id\":\"src\",\"type\":\"sample\",\"file\":\"clip_flac\",\"loop\":true},{\"id\":\"rev\",\"type\":\"reverb\",\"input\":\"src\",\"ir\":\"hall\",\"mix\":0.35}]}},\"graphMix\":{\"voices\":8,\"spatial\":{\"distance\":{\"model\":\"inverse\",\"min\":1,\"max\":60,\"rolloff\":1},\"occlusion\":{\"diffraction\":{\"enabled\":true}},\"portals\":[{\"id\":\"door\",\"zones\":[\"room_a\",\"hall_b\"],\"center\":[4,1.5,0],\"halfExtents\":[0.4,1.5,1]}]},\"zones\":[{\"id\":\"room_a\",\"center\":[0,1.5,0],\"halfExtents\":[4,2,4],\"fade\":1.5,\"send\":0.4,\"ir\":\"room\"},{\"id\":\"hall_b\",\"center\":[8,1.5,0],\"halfExtents\":[4,2,4],\"fade\":1.5,\"send\":0.55,\"ir\":{\"file\":\"ir_wav\",\"normalize\":\"rms\"}}]}}"
+
+priv const AREA6_MIX: str = "{\"samples\":24000,\"listeners\":[{\"sample\":0,\"eye\":[1,1.5,0],\"target\":[2,1.5,0]},{\"sample\":8000,\"eye\":[4,1.5,0],\"target\":[5,1.5,0]},{\"sample\":16000,\"eye\":[7,1.5,0],\"target\":[8,1.5,0]}],\"events\":[{\"id\":\"shot\",\"cue\":\"flac_rev\",\"sample\":120,\"at\":[6,1.5,2.5]},{\"cue\":\"flac_live\",\"instance\":\"live\",\"sample\":0,\"at\":[1.5,1.5,-2],\"gain\":0.7},{\"move\":\"live\",\"sample\":9000,\"at\":[7.5,1.5,1.5],\"velocity\":[3,0,0]},{\"stop\":\"live\",\"sample\":20000}],\"acoustics\":[{\"voice\":\"shot\",\"sample\":120,\"transmission\":0.05,\"lowpass\":500,\"diffraction\":{\"edge\":[3.2,1.5,2.4],\"length\":9.5,\"gain\":0.42,\"lowpass\":1400}},{\"voice\":\"shot\",\"sample\":8000,\"transmission\":0.05,\"lowpass\":500,\"diffraction\":{\"edge\":[3.2,1.5,-2.1],\"length\":10.2,\"gain\":0.35,\"lowpass\":1100}},{\"voice\":\"shot\",\"sample\":14000,\"transmission\":1},{\"voice\":\"live\",\"sample\":1000,\"transmission\":0.08,\"lowpass\":700,\"diffraction\":{\"edge\":[2.5,1.5,-1.8],\"length\":7.2,\"gain\":0.5,\"lowpass\":1800}},{\"voice\":\"live\",\"sample\":12000,\"transmission\":1}]}"
+
+priv const AREA6_STREAM_EVENTS: str = "[{\"sample\":0,\"listener\":{\"eye\":[1,1.5,0],\"target\":[2,1.5,0]}},{\"sample\":40,\"cue\":\"flac_live\",\"instance\":\"live\",\"at\":[6,1.5,2.5],\"gain\":0.7},{\"sample\":120,\"cue\":\"flac_rev\",\"instance\":\"shot\",\"at\":[2.5,1.5,-2],\"gain\":0.8},{\"sample\":200,\"instance\":\"live\",\"obstruction\":[0.05,500,1,20000],\"diffraction\":{\"edge\":[3.2,1.5,2.4],\"length\":9.5,\"gain\":0.42,\"lowpass\":1400}},{\"sample\":4000,\"listener\":{\"eye\":[4,1.5,0],\"target\":[5,1.5,0]}},{\"sample\":5000,\"move\":\"live\",\"at\":[7.5,1.5,1.5],\"velocity\":[3,0,0]},{\"sample\":6500,\"instance\":\"live\",\"obstruction\":[1,20000,1,20000]},{\"sample\":8000,\"listener\":{\"eye\":[7,1.5,0],\"target\":[8,1.5,0]}},{\"sample\":10000,\"stop\":\"live\"}]"
+
+priv const AREA6_FLAC_HEX: str = "664c6143000000220200020000015b0003d80bb802f0000004b00000000000000000000000000000000083000036000000000000000000000000000000000200000000000000020000000000000003d80200000000000000040000000000000007a700b0fff89a18005b14b000b280016082082082082082082082082082082082082082082082082082082082082082082082082082082082082082082082000000000000000000001fc10410410410410410410410410410410410410410410410410410410410410410410410410410410410410410410400000000000000000000104104104104104104104104104104104104104104104104104104104104104104104104104104104104104104104104000000000000000000003f820820820820820820820820820820820820820820820820820820820820820820820820820820820820820820820800000000000000000000208208208208208208208208208208208208208208208208208208208208208208208208208208208208208208208208000000000000000000007f04104104104104104104104104104104104104104104104104104104104104104104104104104104104104104104100000000000000000000041041041041041041041041041041041041041041041041041041041041041041041041041041041041041041041041000000000000000000000fe08208208208208208208208208208208208208208208208208208208208208208208208208208208208208208208053c403d000068102040810204081020408102040810204081020408102040000000000001fe0408102040810204081020408102040810204081020408102040810204081020408102040810204080000000000001020408102040810204081020408102040810204081020408102040810204081020408102040810204080000000000003fc0810204081020408102040810204081020408102040810204081020408102040810204081020408100000000000002040810204081020408102040810204081020408102040810204081020408102040810204081020408100000000000007f8102040810204081020408102040810204081020408102040810204081020408102040810204081020000000000000408102040810204081020408102040810204081020408102040810204081020408102040810204081020000000000000ff0204081020408102040810204081020408102040810204081020408102040810204081020408102040000000000000810204081020408102040810204081020408102040810204081020408102040810204081020408102040000000000001fe0408102040810204081020408102040810204081020408102040810204081020408102040810204080000000000001020408102040810204081020408102040810204081020408102040810204081020408102040810204080000000000003fc0990afff89a18015c14b000b280016082082082082082082082082082082082082082082082082082082082082082082082082082082082082082082082000000000000000000001fc10410410410410410410410410410410410410410410410410410410410410410410410410410410410410410410400000000000000000000104104104104104104104104104104104104104104104104104104104104104104104104104104104104104104104104000000000000000000003f820820820820820820820820820820820820820820820820820820820820820820820820820820820820820820820800000000000000000000208208208208208208208208208208208208208208208208208208208208208208208208208208208208208208208208000000000000000000007f04104104104104104104104104104104104104104104104104104104104104104104104104104104104104104104100000000000000000000041041041041041041041041041041041041041041041041041041041041041041041041041041041041041041041041000000000000000000000fe08208208208208208208208208208208208208208208208208208208208208208208208208208208208208208208050fc00f00005820820820820820820820820820820820820820820820820820820820820820820000000000000000000000000820820820820820820820820820820820820820820820820820820820820820820820820000000000000000000000001fc1041041041041041041041041041041041041041041041041041041041041041041040000000000000000000000001041041041041041041041041041041041041041041041041041041041041041041041040000000000000000000000003f82082082082082082082082082082082082082082082082082082082082082082082080000000000000000000000002082082082082082082082082082082082082082082082082082082082082082082082080000000000000000000000007f0410410410410410410410410410410410410410410410410410410410410410410410000000000000000000000000410410410410410410410410410410410410410410410410410410410410410410410410000000000000000000000000fe0820820820820820820820820820820820820820820820820820820820820820820820000000000000000000000000820820820820820820820820820820820820820820820820820820820820820820820820000000000000000000000001fc1041041041041041041041041041041041041041041041040070edfff86a1802afeb14b000b2800121084210842108421084210842108421084210842108421084210842108421084210842108421080000000000000000000000000000000000000000fc21084210842108421084210842108421084210842108421084210842108421084210842108421000000000000000000000000000000000000000008421084210842108421084210842108421084210842108421084210842029be01b80003408102040810204081020000000000000408102040810204081020408102040810204081020408102040810204081020408102040810204081020000000000000ff0204081020408102040810204081020408102040810204081020408102040810204081020408102040000000000000810204081020408102040810204081020408102040810204081020408102040810204081020408102040000000000001fe0408102040810204081020408102000d4ef"
+
+test "spatial_audio_mix_parity" {
+    let bank = match move GraphBank.compile(SPATIAL_CONFIG) {
+        .Ok(b) => move b
+        .Err(e) => { std.test.assert_eq("compile: ${e}", false, true); return }
+    }
+    let out1 = match move bank_mix_render(mut bank, SPATIAL_MIX) {
+        .Ok(o) => move o
+        .Err(e) => { std.test.assert_eq("mix: ${e}", false, true); return }
+    }
+    std.test.assert_eq("mix len", out1.pcm.len(), 96000u64 * 2u64)
+    let rep = std.json.Value.parse(out1.report_json) catch { _ => std.json.Value.Null }
+    let spatial_count = 0u64
+    if sound_part(rep, "voices") is .List { items } {
+        for i in 0u64..items.len() {
+            if !(sound_part(items[i], "spatial") is .Null) { spatial_count += 1u64 }
+        }
+    }
+    std.test.assert_eq("spatial voice count", spatial_count, 6u64)
+    let out2 = match move bank_mix_render(mut bank, SPATIAL_MIX_EFFECTS) {
+        .Ok(o) => move o
+        .Err(e) => { std.test.assert_eq("effects mix: ${e}", false, true); return }
+    }
+    std.test.assert_eq("mix digest", out1.digest, "59550859e2ff19ef33e5d21eeeabc2f6314c23bbde55a738d7ec296a045643fc")
+    std.test.assert_eq("effects digest", out2.digest, "278c6c08788e7ccb2b1d17f0e3779e1af5b47f9e9c27d761e2d4e0566766c62f")
+}
+
+test "spatial_audio_stream_parity" {
+    let bank = match move GraphBank.compile(SPATIAL_CONFIG) {
+        .Ok(b) => move b
+        .Err(e) => { std.test.assert_eq("compile: ${e}", false, true); return }
+    }
+    let stream = BankStream.new(bank)
+    let packets: [u64; 9] = [128u64, 128u64, 1000u64, 4096u64, 4096u64, 37u64, 4096u64, 4096u64, 2400u64]
+    let chunks = Vec.with_capacity<Vec<f32>>(9u64)
+    for i in 0u64..9u64 {
+        if i == 0u64 {
+            match stream.schedule_json(mut bank, SPATIAL_STREAM_EVENTS) {
+                .Ok(()) => {}
+                .Err(e) => { std.test.assert_eq("schedule: ${e}", false, true); return }
+            }
+        }
+        let pcm = match move stream.render(bank, packets[i], true) {
+            .Ok(p) => move p
+            .Err(e) => { std.test.assert_eq("render: ${e}", false, true); return }
+        }
+        std.test.assert_eq("stream len", pcm.len(), packets[i] * 20u64)
+        chunks.push(move pcm)
+    }
+    let fnv = fnv1a_f32_chunks(chunks.view_of())
+    std.test.assert_eq("stream fnv", fnv, "9ad406d141e4af32")
+}
+
+test "stream_matches_offline_finite_cue" {
+    let cfg = "{\"graphs\":{\"hiss\":{\"duration\":0.25,\"gain\":0.5,\"fade\":0.01,\"nodes\":[{\"id\":\"n\",\"type\":\"noise\",\"seed\":9}]},\"tone\":{\"duration\":0.25,\"gain\":0.5,\"fade\":0.01,\"bus\":\"dialogue\",\"nodes\":[{\"id\":\"n\",\"type\":\"oscillator\",\"hz\":700}]},\"ping\":{\"duration\":0.4,\"gain\":0.5,\"nodes\":[{\"id\":\"n\",\"type\":\"oscillator\",\"hz\":900},{\"id\":\"e\",\"type\":\"gain\",\"input\":\"n\",\"gain\":{\"keys\":[[0,1],[0.05,0.0002]]}}]},\"hum\":{\"continuous\":true,\"gain\":0.4,\"nodes\":[{\"id\":\"n\",\"type\":\"oscillator\",\"hz\":500}]}},\"cues\":{\"low\":{\"graph\":\"hiss\",\"pitch\":0.8,\"gain\":0.7,\"spatial\":{\"panning\":\"pan\"}}},\"graphMix\":{\"voices\":4,\"spatial\":{\"doppler\":0,\"distance\":{\"model\":\"inverse\",\"min\":1,\"max\":50},\"portals\":[{\"id\":\"door\",\"zones\":[\"a\",\"b\"],\"center\":[4,1,0],\"halfExtents\":[0.5,1,1]}]},\"zones\":[{\"id\":\"a\",\"center\":[0,1,0],\"halfExtents\":[4,2,4],\"send\":0.3,\"wall\":0.3},{\"id\":\"b\",\"center\":[8,1,0],\"halfExtents\":[4,2,4],\"send\":0.6,\"room\":0.8}]}}"
+    let bank = match move GraphBank.compile(cfg) { .Ok(b) => move b, .Err(e) => { std.test.assert_eq("c", e, ""); return } }
+    let off_req = "{\"samples\":24000,\"listeners\":[{\"eye\":[1,1,-2],\"target\":[2,1,-2.5]}],\"events\":[{\"sample\":40,\"cue\":\"hiss\",\"at\":[9,1,-3]},{\"sample\":3000,\"cue\":\"low\",\"at\":[-2,1.5,1],\"gain\":0.9},{\"sample\":5000,\"cue\":\"tone\",\"instance\":\"line\",\"at\":[2,1,3],\"pitch\":1.3}],\"acoustics\":[{\"voice\":\"voice-0\",\"sample\":40,\"transmission\":0.2,\"lowpass\":900,\"portalTransmission\":0.6,\"portalLowpass\":5000}]}"
+    let expected = match move bank_mix_render(mut bank, off_req) { .Ok(m) => move m, .Err(e) => { std.test.assert_eq("m", e, ""); return } }
+    let stream = BankStream.new(bank)
+    let evs = "[{\"sample\":0,\"listener\":{\"eye\":[1,1,-2],\"target\":[2,1,-2.5]}},{\"sample\":40,\"cue\":\"hiss\",\"instance\":\"first\",\"at\":[9,1,-3]},{\"sample\":3000,\"cue\":\"low\",\"at\":[-2,1.5,1],\"gain\":0.9},{\"sample\":5000,\"cue\":\"tone\",\"instance\":\"line\",\"at\":[2,1,3],\"pitch\":1.3},{\"sample\":40,\"instance\":\"first\",\"obstruction\":[0.2,900,0.6,5000]}]"
+    std.test.assert_eq("sched", stream.schedule_json(mut bank, evs) is .Ok(_), true)
+    let sizes: [u64; 8] = [100u64, 4096u64, 4096u64, 3000u64, 4096u64, 4096u64, 4096u64, 420u64]
+    let live = Vec.with_capacity<f32>(24000u64 * 2u64)
+    for si in 0u64..8u64 {
+        let p = match move stream.render(bank, sizes[si], false) { .Ok(v) => move v, .Err(e) => { std.test.assert_eq("r", e, ""); return } }
+        for k in 0u64..p.len() { live.push(p[k]) }
+    }
+    let first_diff = 999999u64
+    for i in 0u64..expected.pcm.len() {
+        if std.f32.to_bits(live[i]) != std.f32.to_bits(expected.pcm[i]) && first_diff == 999999u64 { first_diff = i }
+    }
+    std.test.assert_eq("first_diff", first_diff, 999999u64)
+}
+
+test "spatial_audio_area6_parity" {
+    let bank = match move GraphBank.compile(AREA6_CONFIG) {
+        .Ok(b) => move b
+        .Err(e) => { std.test.assert_eq("area6 compile: ${e}", false, true); return }
+    }
+    // Create stream BEFORE bind_sample (mirroring Wasm SoundBank::new) to verify live zone IR sync.
+    let stream = BankStream.new(bank)
+    let flac_bytes = hex_to_bytes(AREA6_FLAC_HEX)
+    let ir_bytes = build_area6_ir_wav()
+    match bank.bind_sample("clip_flac", flac_bytes.view_of()) {
+        .Ok(()) => {}
+        .Err(e) => { std.test.assert_eq("bind clip_flac: ${e}", false, true); return }
+    }
+    match bank.bind_sample("ir_wav", ir_bytes.view_of()) {
+        .Ok(()) => {}
+        .Err(e) => { std.test.assert_eq("bind ir_wav: ${e}", false, true); return }
+    }
+    let out = match move bank_mix_render(mut bank, AREA6_MIX) {
+        .Ok(o) => move o
+        .Err(e) => { std.test.assert_eq("area6 mix: ${e}", false, true); return }
+    }
+    std.test.assert_eq("area6 mix len", out.pcm.len(), 24000u64 * 2u64)
+    std.test.assert_eq("area6 peak > 0.05", out.peak > 0.05f32, true)
+
+    let packets: [u64; 7] = [128u64, 333u64, 1024u64, 2048u64, 4096u64, 517u64, 4096u64]
+    let chunks = Vec.with_capacity<Vec<f32>>(7u64)
+    for i in 0u64..7u64 {
+        if i == 0u64 {
+            match stream.schedule_json(mut bank, AREA6_STREAM_EVENTS) {
+                .Ok(()) => {}
+                .Err(e) => { std.test.assert_eq("area6 schedule: ${e}", false, true); return }
+            }
+        }
+        let pcm = match move stream.render(bank, packets[i], true) {
+            .Ok(p) => move p
+            .Err(e) => { std.test.assert_eq("area6 render: ${e}", false, true); return }
+        }
+        std.test.assert_eq("area6 stream len", pcm.len(), packets[i] * 20u64)
+        chunks.push(move pcm)
+    }
+    let fnv = fnv1a_f32_chunks(chunks.view_of())
+    std.test.assert_eq("area6 mix digest", out.digest, "d74185aeddac4c3f877a4a508cf90a3bd6e7c289ec467a537190ad9b62559b07")
+    std.test.assert_eq("area6 stream fnv", fnv, "a39b669e204329a8")
+}
+
+test "audio_graph_pause_parity" {
+    // 1. Continuous oscillator + parameter ramp + stop/fade release (mirrors audio-graph-pause.mjs `render`)
+    let cfg = "{\"parameters\":{\"speed\":{\"default\":0.25,\"min\":0,\"max\":1,\"smoothMs\":20}},\"graphs\":{\"wind\":{\"continuous\":true,\"bus\":\"ambient\",\"gain\":0.3,\"fade\":0.01,\"nodes\":[{\"id\":\"tone\",\"type\":\"oscillator\",\"hz\":{\"parameter\":\"speed\",\"scale\":500,\"bias\":150}}]}}}"
+    let bank = match move GraphBank.compile(cfg) { .Ok(b) => move b, .Err(e) => { std.test.assert_eq("cfg", e, ""); return } }
+    let stream = BankStream.new(bank)
+    std.test.assert_eq("start wind", stream.schedule_json(mut bank, "[{\"sample\":0,\"cue\":\"wind\",\"instance\":\"outside\"}]") is .Ok(_), true)
+    let loud = false
+    for _ in 0u64..13u64 {
+        let blk = match move stream.render(bank, 128u64, true) { .Ok(v) => move v, .Err(e) => { std.test.assert_eq("blk", e, ""); return } }
+        std.test.assert_eq("10ch blk", blk.len(), 1280u64)
+        for i in 0u64..128u64 {
+            if std.f32.abs(blk[i * 10u64 + 2u64]) > 0.001f32 { loud = true }
+        }
+    }
+    std.test.assert_eq("ambient bus audible", loud, true)
+    let rep1 = std.json.Value.parse(stream.report_json(bank)) catch { _ => std.json.Value.Null }
+    let act1 = sound_part(rep1, "active")
+    std.test.assert_eq("active[0].instance", match act1 { .List { items } => sound_text(items[0u64], "instance") ?? "", _ => "" }, "outside")
+    // Parameter ramp + stop fade-out (480 samples = 0.01s)
+    std.test.assert_eq("param+stop", stream.schedule_json(mut bank, "[{\"sample\":1664,\"cue\":null,\"parameter\":\"speed\",\"value\":0.5},{\"sample\":1900,\"cue\":null,\"stop\":\"outside\"}]") is .Ok(_), true)
+    for _ in 0u64..12u64 {
+        let _ = stream.render(bank, 128u64, true)
+    }
+    let rep2 = std.json.Value.parse(stream.report_json(bank)) catch { _ => std.json.Value.Null }
+    std.test.assert_eq("active empty after fade", match sound_part(rep2, "active") { .List { items } => items.len(), _ => 99u64 }, 0u64)
+
+    // 2. First-sample obstruction snapping + overlapping release/restart per-voice obstruction (mirrors `muffled`)
+    let mcfg = "{\"graphs\":{\"hiss\":{\"duration\":0.05,\"gain\":0.3,\"fade\":0,\"nodes\":[{\"id\":\"n\",\"type\":\"noise\",\"seed\":3}]},\"hum\":{\"continuous\":true,\"gain\":0.3,\"fade\":0.2,\"nodes\":[{\"id\":\"n\",\"type\":\"noise\",\"seed\":3}]}},\"graphMix\":{\"spatial\":{\"occlusion\":{\"default\":{\"transmission\":0.1,\"lowpass\":800}}}}}"
+    let mbank = match move GraphBank.compile(mcfg) { .Ok(b) => move b, .Err(e) => { std.test.assert_eq("mcfg", e, ""); return } }
+    let mstream = BankStream.new(mbank)
+    // Open finite hiss v0 vs occluded finite hiss v1 (muffled from first sample)
+    std.test.assert_eq("v0", mstream.schedule_json(mut mbank, "[{\"sample\":0,\"cue\":\"hiss\",\"instance\":\"v0\",\"voice\":\"v0\",\"at\":[0,0,-3]}]") is .Ok(_), true)
+    let open_e = 0.0f64
+    for _ in 0u64..40u64 {
+        let blk = match move mstream.render(mbank, 128u64, true) { .Ok(v) => move v, .Err(_) => Vec.new<f32>() }
+        for k in 0u64..blk.len() { open_e += blk[k].to_f64() * blk[k].to_f64() }
+    }
+    let c1 = mstream.cursor
+    std.test.assert_eq("v1", mstream.schedule_json(mut mbank, "[{\"sample\":${c1},\"cue\":\"hiss\",\"instance\":\"v1\",\"voice\":\"v1\",\"at\":[0,0,-3]},{\"sample\":${c1},\"voice\":\"v1\",\"obstruction\":[0.1,800,0,20000]}]") is .Ok(_), true)
+    let box_e = 0.0f64
+    let v1_max_obs = 0.0f32
+    for _ in 0u64..40u64 {
+        let blk = match move mstream.render(mbank, 128u64, true) { .Ok(v) => move v, .Err(_) => Vec.new<f32>() }
+        for k in 0u64..blk.len() { box_e += blk[k].to_f64() * blk[k].to_f64() }
+        let r = std.json.Value.parse(mstream.report_json(mbank)) catch { _ => std.json.Value.Null }
+        if sound_part(r, "active") is .List { items } {
+            for ai in 0u64..items.len() {
+                if (sound_text(items[ai], "voice") ?? "") == "v1" {
+                    if sound_part(items[ai], "obstruction") is .List { items: obs } && obs.len() > 0u64 {
+                        let o0 = (obs[0u64].as_f64() ?? 0.0f64).to_f32()
+                        if o0 > v1_max_obs { v1_max_obs = o0 }
+                    }
+                }
+            }
+        }
+    }
+    std.test.assert_eq("muffled energy ratio", box_e > 0.0f64 && open_e > 10.0f64 * box_e, true)
+    std.test.assert_eq("v1 muffled from sample 0", v1_max_obs < 0.1001f32, true)
+
+    // Overlapping release (v2) + restart (v3) of instance "h" with per-voice obstruction targeting
+    let c2 = mstream.cursor
+    std.test.assert_eq("v2 start", mstream.schedule_json(mut mbank, "[{\"sample\":${c2},\"cue\":\"hum\",\"instance\":\"h\",\"voice\":\"v2\",\"at\":[0,0,-3]},{\"sample\":${c2},\"voice\":\"v2\",\"obstruction\":[0.1,800,0,20000]}]") is .Ok(_), true)
+    for _ in 0u64..8u64 { let _ = mstream.render(mbank, 128u64, true) }
+    let c3 = mstream.cursor
+    std.test.assert_eq("stop h + start v3", mstream.schedule_json(mut mbank, "[{\"sample\":${c3},\"stop\":\"h\"},{\"sample\":${c3 + 128u64},\"cue\":\"hum\",\"instance\":\"h\",\"voice\":\"v3\",\"at\":[4,0,0]}]") is .Ok(_), true)
+    for _ in 0u64..8u64 { let _ = mstream.render(mbank, 128u64, true) }
+    let c4 = mstream.cursor
+    std.test.assert_eq("per-voice obs", mstream.schedule_json(mut mbank, "[{\"sample\":${c4},\"voice\":\"v2\",\"obstruction\":[0.05,800,0,20000]},{\"sample\":${c4},\"voice\":\"v3\",\"obstruction\":[1,20000,0,20000]}]") is .Ok(_), true)
+    for _ in 0u64..40u64 { let _ = mstream.render(mbank, 128u64, true) }
+    let rep_ov = std.json.Value.parse(mstream.report_json(mbank)) catch { _ => std.json.Value.Null }
+    if sound_part(rep_ov, "active") is .List { items } {
+        std.test.assert_eq("both v2 and v3 active", items.len(), 2u64)
+        std.test.assert_eq("v2 id", sound_text(items[0u64], "voice") ?? "", "v2")
+        std.test.assert_eq("v2 stopping", !(sound_part(items[0u64], "stop") is .Null), true)
+        std.test.assert_eq("v3 id", sound_text(items[1u64], "voice") ?? "", "v3")
+        std.test.assert_eq("v3 not stopping", sound_part(items[1u64], "stop") is .Null, true)
+        let v2_o = match sound_part(items[0u64], "obstruction") { .List { items: o } => (o[0u64].as_f64() ?? 1.0f64).to_f32(), _ => 1.0f32 }
+        let v3_o = match sound_part(items[1u64], "obstruction") { .List { items: o } => (o[0u64].as_f64() ?? 0.0f64).to_f32(), _ => 0.0f32 }
+        std.test.assert_eq("v2 obs < 0.08", v2_o < 0.08f32, true)
+        std.test.assert_eq("v3 obs == 1.0", v3_o, 1.0f32)
+    } else {
+        std.test.assert_eq("expected active list", true, false)
+    }
+    let c5 = mstream.cursor
+    std.test.assert_eq("stop v3", mstream.schedule_json(mut mbank, "[{\"sample\":${c5},\"stop\":\"h\"}]") is .Ok(_), true)
+    for _ in 0u64..90u64 { let _ = mstream.render(mbank, 128u64, true) }
+    let rep_end = std.json.Value.parse(mstream.report_json(mbank)) catch { _ => std.json.Value.Null }
+    std.test.assert_eq("all voices faded out", match sound_part(rep_end, "active") { .List { items } => items.len(), _ => 99u64 }, 0u64)
+}
+
+test "audio_graph_budgets_parity" {
+    let cfg1 = "{\"graphs\":{\"air\":{\"duration\":0.03,\"nodes\":[{\"id\":\"take\",\"type\":\"sample\",\"file\":\"air\",\"start\":0,\"end\":960}]},\"wind\":{\"duration\":0.03,\"nodes\":[{\"id\":\"take\",\"type\":\"sample\",\"file\":\"wind\",\"start\":0,\"end\":960}]},\"click\":{\"duration\":0.03,\"nodes\":[{\"id\":\"take\",\"type\":\"sample\",\"file\":\"click\",\"start\":0,\"end\":960}]}}}"
+    let bank1 = match move GraphBank.compile(cfg1) { .Ok(b) => move b, .Err(e) => { std.test.assert_eq("cfg1", e, ""); return } }
+    let air = build_adpcm_stream_wav(60u64)
+    let wind = build_adpcm_stream_wav(40u64)
+    let click = build_pcm_wav(2u64)
+    std.test.assert_eq("bind air", bank1.bind_sample("air", air.view_of()) is .Ok(_), true)
+    std.test.assert_eq("bind wind", bank1.bind_sample("wind", wind.view_of()) is .Ok(_), true)
+    std.test.assert_eq("bind click", bank1.bind_sample("click", click.view_of()) is .Ok(_), true)
+    let insp = std.json.Value.parse(bank1.inspect_json()) catch { _ => std.json.Value.Null }
+    let smp = sound_part(insp, "samples")
+    std.test.assert_eq("samples.ready", sound_part(smp, "ready") is .Bool { value: true }, true)
+    std.test.assert_eq("samples.bytes", (sound_number(smp, "bytes") ?? 0.0f64).to_u64(), air.len() + wind.len() + click.len())
+    let files = sound_part(smp, "files")
+    std.test.assert_eq("air.stream", sound_part(sound_part(files, "air"), "stream") is .Bool { value: true }, true)
+    std.test.assert_eq("wind.stream", sound_part(sound_part(files, "wind"), "stream") is .Bool { value: true }, true)
+    std.test.assert_eq("click not stream", sound_part(sound_part(files, "click"), "stream") is .Null, true)
+
+    let cfg2 = "{\"graphs\":{\"a\":{\"duration\":0.03,\"nodes\":[{\"id\":\"take\",\"type\":\"sample\",\"file\":\"a\",\"start\":0,\"end\":960}]},\"b\":{\"duration\":0.03,\"nodes\":[{\"id\":\"take\",\"type\":\"sample\",\"file\":\"b\",\"start\":0,\"end\":960}]}}}"
+    let b_pcm = match move GraphBank.compile(cfg2) { .Ok(b) => move b, .Err(e) => { std.test.assert_eq("cfg2", e, ""); return } }
+    std.test.assert_eq("limit pcm", b_pcm.limit_samples("{\"assets\":{\"maxAudioDecodedBytes\":100000}}") is .Ok(_), true)
+    let p1 = build_pcm_wav(1u64)
+    std.test.assert_eq("bind a ok", b_pcm.bind_sample("a", p1.view_of()) is .Ok(_), true)
+    match b_pcm.bind_sample("b", p1.view_of()) {
+        .Err(e) => {
+            std.test.assert_eq("pcm err", std.text.contains(e, "PCM sample files total") && std.text.contains(e, "maxAudioDecodedBytes"), true)
+        }
+        .Ok(_) => std.test.assert_eq("expected pcm err", true, false)
+    }
+
+    let b_st = match move GraphBank.compile(cfg2) { .Ok(b) => move b, .Err(e) => { std.test.assert_eq("cfg2 st", e, ""); return } }
+    std.test.assert_eq("limit stream", b_st.limit_samples("{\"assets\":{\"maxAudioStreamBytes\":100000}}") is .Ok(_), true)
+    let s60 = build_adpcm_stream_wav(60u64)
+    std.test.assert_eq("bind stream a", b_st.bind_sample("a", s60.view_of()) is .Ok(_), true)
+    match b_st.bind_sample("b", s60.view_of()) {
+        .Err(e) => {
+            std.test.assert_eq("stream err", std.text.contains(e, "streamed sample files total") && std.text.contains(e, "maxAudioStreamBytes"), true)
+        }
+        .Ok(_) => std.test.assert_eq("expected stream err", true, false)
+    }
+
+    let b_files = match move GraphBank.compile(cfg2) { .Ok(b) => move b, .Err(e) => { std.test.assert_eq("cfg2 files", e, ""); return } }
+    match b_files.limit_samples("{\"assets\":{\"maxAudioFiles\":1}}") {
+        .Err(e) => std.test.assert_eq("files err", std.text.contains(e, "2 sample files, limit 1") && std.text.contains(e, "maxAudioFiles"), true)
+        .Ok(_) => std.test.assert_eq("expected files err", true, false)
+    }
+}
+
+priv fn build_mono_pcm16_wav(rate: u32, frames: u64, hz: f64) -> Vec<u8> {
+    let data_bytes = (frames * 2u64).to_u32()
+    let riff_size = data_bytes + 36u32
+    let out = Vec.with_capacity<u8>(44u64 + frames * 2u64)
+    out.push_bytes(b"RIFF")
+    out.push((riff_size & 0xffu32).to_u8()); out.push(((riff_size >> 8u32) & 0xffu32).to_u8())
+    out.push(((riff_size >> 16u32) & 0xffu32).to_u8()); out.push(((riff_size >> 24u32) & 0xffu32).to_u8())
+    out.push_bytes(b"WAVEfmt ")
+    out.push(16u8); out.push(0u8); out.push(0u8); out.push(0u8)
+    out.push(1u8); out.push(0u8); out.push(1u8); out.push(0u8)
+    out.push((rate & 0xffu32).to_u8()); out.push(((rate >> 8u32) & 0xffu32).to_u8())
+    out.push(((rate >> 16u32) & 0xffu32).to_u8()); out.push(((rate >> 24u32) & 0xffu32).to_u8())
+    let br = rate * 2u32
+    out.push((br & 0xffu32).to_u8()); out.push(((br >> 8u32) & 0xffu32).to_u8())
+    out.push(((br >> 16u32) & 0xffu32).to_u8()); out.push(((br >> 24u32) & 0xffu32).to_u8())
+    out.push(2u8); out.push(0u8); out.push(16u8); out.push(0u8)
+    out.push_bytes(b"data")
+    out.push((data_bytes & 0xffu32).to_u8()); out.push(((data_bytes >> 8u32) & 0xffu32).to_u8())
+    out.push(((data_bytes >> 16u32) & 0xffu32).to_u8()); out.push(((data_bytes >> 24u32) & 0xffu32).to_u8())
+    for i in 0u64..frames {
+        let s = (std.f64.sin(pe_math.TAU_F64 * hz * i.to_f64() / rate.to_f64()) * 5000.0f64).to_i32()
+        let u = if s < 0i32 { (65536i32 + s).to_u16() } else { s.to_u16() }
+        out.push((u & 0xffu16).to_u8())
+        out.push(((u >> 8u16) & 0xffu16).to_u8())
+    }
+    out
+}
+
+test "dsp_plugin_library_chime_equals_plain_and_rejects_unknown_or_cycle" {
+    let cfg = "{\"graphs\":{\"chime\":{\"duration\":0.4,\"nodes\":[{\"id\":\"body\",\"type\":\"plugin\",\"plugin\":\"audio\",\"node\":\"glass\",\"controls\":{\"hz\":660}},{\"id\":\"ring\",\"type\":\"envelope\",\"input\":\"body\",\"attack\":0.004,\"decay\":0.2,\"sustain\":0.1,\"release\":0.05}]},\"chimePlain\":{\"duration\":0.4,\"nodes\":[{\"id\":\"mod\",\"type\":\"oscillator\",\"hz\":1256},{\"id\":\"tone\",\"type\":\"oscillator\",\"hz\":660,\"modulator\":\"mod\",\"depth\":330},{\"id\":\"body\",\"type\":\"gain\",\"input\":\"tone\",\"gain\":0.24},{\"id\":\"ring\",\"type\":\"envelope\",\"input\":\"body\",\"attack\":0.004,\"decay\":0.2,\"sustain\":0.1,\"release\":0.05}]}}}"
+    let bank = match move GraphBank.compile(cfg) {
+        .Ok(b) => move b
+        .Err(e) => { std.test.assert_eq("compile chime", e, ""); return }
+    }
+    let ci_a = match bank.ensure_clip("chime") { .Ok(i) => i, .Err(e) => { std.test.assert_eq("chime clip", e, ""); return } }
+    let ci_b = match bank.ensure_clip("chimePlain") { .Ok(i) => i, .Err(e) => { std.test.assert_eq("plain clip", e, ""); return } }
+    std.test.assert_eq("chime == chimePlain digest", bank.cache[ci_a].digest, bank.cache[ci_b].digest)
+
+    let strange = "{\"graphs\":{\"s\":{\"duration\":1,\"nodes\":[{\"id\":\"a\",\"type\":\"plugin\",\"plugin\":\"nobody\",\"node\":\"glass\"}]}}}"
+    match GraphBank.compile(strange) {
+        .Err(e) => std.test.assert_eq("strange err mentions plugin nobody", std.text.contains(e, "plugin nobody"), true)
+        .Ok(_) => std.test.assert_eq("expected strange error", true, false)
+    }
+
+    let cyc = "{\"graphs\":{\"bad\":{\"duration\":1,\"nodes\":[{\"id\":\"a\",\"type\":\"gain\",\"input\":\"a\"}]}}}"
+    match GraphBank.compile(cyc) {
+        .Err(e) => std.test.assert_eq("cycle err mentions cycle", std.text.contains(e, "cycle"), true)
+        .Ok(_) => std.test.assert_eq("expected cycle error", true, false)
+    }
+}
+
+test "audio_budget_inspect_and_sound_timeline_snapshot_roundtrip" {
+    let tone = build_mono_pcm16_wav(16000u32, 4000u64, 440.0f64)
+    std.test.assert_eq("tone wav len", tone.len(), 8044u64)
+    let audio_v = std.json.Value.parse("{\"cues\":{\"beep\":{\"file\":\"tone\"},\"alias\":{\"file\":\"tone\",\"pitch\":1.5}}}") catch { _ => std.json.Value.Null }
+    let b_json = audio_budget_inspect(audio_v, AudioBudgets.unlimited(), |fid: str| -> Result<AudioFileFormat, str> {
+        if fid == "tone" { return AudioFileFormat.parse(tone.view_of()) }
+        .Err("missing ${fid}")
+    })
+    let bv = std.json.Value.parse(b_json) catch { _ => std.json.Value.Null }
+    std.test.assert_eq("verdict", sound_text(bv, "verdict") ?? "", "pass")
+    std.test.assert_eq("decodeRate", (sound_number(bv, "decodeRate") ?? 0.0f64).to_u64(), 16000u64)
+    std.test.assert_eq("encodedBytes", (sound_number(bv, "encodedBytes") ?? 0.0f64).to_u64(), 8044u64)
+    std.test.assert_eq("decodedBytes", (sound_number(bv, "decodedBytes") ?? 0.0f64).to_u64(), 16000u64)
+    std.test.assert_eq("decodePolicy", sound_text(bv, "decodePolicy") ?? "", "source")
+
+    let miss_v = std.json.Value.parse("{\"music\":{\"file\":\"missing\"}}") catch { _ => std.json.Value.Null }
+    let m_json = audio_budget_inspect(miss_v, AudioBudgets.unlimited(), |fid: str| -> Result<AudioFileFormat, str> { .Err("missing audio asset ${fid}") })
+    let mv = std.json.Value.parse(m_json) catch { _ => std.json.Value.Null }
+    std.test.assert_eq("missing verdict", sound_text(mv, "verdict") ?? "", "fail")
+    std.test.assert_eq("missing issue text", std.text.contains(m_json, "missing"), true)
+
+    // SoundTimeline snapshot/restore parity matching `tests/plugins/sound-events.py`
+    let ev_cfg = std.json.Value.parse("{\"parameters\":{\"speed\":{\"default\":0,\"min\":0,\"max\":1,\"smoothMs\":10}},\"cues\":{\"heel\":{\"file\":\"source\",\"bus\":\"effects\"}},\"graphs\":{\"left\":{\"duration\":0.12,\"nodes\":[{\"id\":\"tone\",\"type\":\"oscillator\",\"hz\":320}]},\"right\":{\"duration\":0.12,\"nodes\":[{\"id\":\"tone\",\"type\":\"oscillator\",\"hz\":470}]}},\"soundEvents\":{\"walk\":{\"layers\":[{\"noRepeat\":true,\"variants\":[{\"cue\":\"left\",\"weight\":3,\"pitchSpread\":0.06},{\"cue\":\"right\",\"gainSpread\":0.12}]},{\"when\":{\"parameter\":\"speed\",\"min\":0.5},\"afterSamples\":820,\"variants\":[{\"cue\":\"heel\"}]}]}}}") catch { _ => std.json.Value.Null }
+    let sb = match SoundEventBank.compile(ev_cfg) { .Ok(b) => move b, .Err(e) => { std.test.assert_eq("compile sb", e, ""); return } }
+    let tl = SoundTimeline.new()
+    let all_samples = Vec.new<u64>()
+    let all_cues = Vec.new<str>()
+    let snap2 = ""
+    for t in 1u32..=10u32 {
+        let cmds = Vec.new<str>()
+        if t == 1u32 {
+            cmds.push("{\"parameter\":\"speed\",\"value\":1,\"offsetSamples\":200}")
+            cmds.push("{\"event\":\"walk\",\"id\":\"first\",\"offsetSamples\":21}")
+            cmds.push("{\"event\":\"walk\",\"id\":\"first\",\"offsetSamples\":21}")
+        } else if t == 2u32 {
+            std.test.assert_eq("tick 2 speed == 1", tl.parameter_value(sb, "speed", 1600u64) ?? 0.0f32, 1.0f32)
+            cmds.push("{\"event\":\"walk\",\"id\":\"next\",\"sample\":2600}")
+        } else if t == 6u32 {
+            cmds.push("{\"parameter\":\"speed\",\"value\":0,\"offsetSamples\":50}")
+        } else if t == 7u32 {
+            cmds.push("{\"event\":\"walk\",\"id\":\"last\"}")
+        }
+        let emitted = match tl.step(sb, t, 1u32, false, cmds.view_of()) { .Ok(e) => move e, .Err(e) => { std.test.assert_eq("step", e, ""); return } }
+        for ei in 0u64..emitted.len() {
+            let ev = std.json.Value.parse(emitted[ei]) catch { _ => std.json.Value.Null }
+            if sound_text(ev, "cue") is .Some(cue) {
+                let off = (sound_number(ev, "offsetSamples") ?? 0.0f64).to_u64()
+                all_samples.push(t.to_u64() * 800u64 + off)
+                all_cues.push(cue)
+            }
+        }
+        if t == 1u32 { std.test.assert_eq("pending after t1", tl.pending_count(), 1u64) }
+        if t == 2u32 {
+            std.test.assert_eq("pending after t2", tl.pending_count(), 2u64)
+            snap2 = tl.snapshot_json()
+        }
+    }
+    std.test.assert_eq("5 sound events", all_samples.len(), 5u64)
+    std.test.assert_eq("s0", all_samples[0u64], 821u64)
+    std.test.assert_eq("s1", all_samples[1u64], 1641u64)
+    std.test.assert_eq("s2", all_samples[2u64], 2600u64)
+    std.test.assert_eq("s3", all_samples[3u64], 3420u64)
+    std.test.assert_eq("s4", all_samples[4u64], 5600u64)
+    std.test.assert_eq("a == e", all_cues[0u64], all_cues[4u64])
+    std.test.assert_eq("a != c", all_cues[0u64] != all_cues[2u64], true)
+    std.test.assert_eq("b == heel", all_cues[1u64], "heel")
+    std.test.assert_eq("d == heel", all_cues[3u64], "heel")
+    let end_inspect = tl.inspect_json(sb, 10u32)
+
+    // Restore from tick-2 snapshot and verify tick-10 inspect matches byte-for-byte
+    let tl2 = match SoundTimeline.from_snapshot_json(snap2) { .Ok(x) => move x, .Err(e) => { std.test.assert_eq("restore", e, ""); return } }
+    for t in 3u32..=10u32 {
+        let cmds = Vec.new<str>()
+        if t == 6u32 { cmds.push("{\"parameter\":\"speed\",\"value\":0,\"offsetSamples\":50}") }
+        else if t == 7u32 { cmds.push("{\"event\":\"walk\",\"id\":\"last\"}") }
+        let _ = tl2.step(sb, t, 1u32, false, cmds.view_of())
+    }
+    std.test.assert_eq("restored inspect matches", tl2.inspect_json(sb, 10u32), end_inspect)
+}

@@ -18,6 +18,10 @@ pub struct ManagedRun<M> {
     /// How often it went back. Then events and ticks that were there are another story, which those
     /// who follow it have to know.
     pub stream: u32
+    /// Persistent live boxed `PluginSet` handle owned by `RunnerHost.world_hooks` (`0u64` when none).
+    /// Preserves non-serialized runtime plugin tables (e.g. `pe_walk.MeshKeeper`, `pe_navigation`
+    /// agents/goals) across ticks so `EngineService` matches `world.Run<M, P>` bit-for-bit.
+    pub plugin_handle: u64 = 0u64
 }
 
 pub struct RunnerHost<M> {
@@ -25,6 +29,12 @@ pub struct RunnerHost<M> {
     /// What `run.snapshot` kept, the oldest first
     pub snapshots: Vec<KeptRun<M>>
     pub next_id: u64
+    /// Isolated background workers cannot allocate from the resident run counter.
+    pub id_namespace: str = ""
+    /// Optional zero-plugin-dep headless 14-plugin `WorldPluginHooks` (registered by `targets/pe`).
+    pub world_hooks: Option<WorldPluginHooks>
+    /// Persistent loaded native `pe_script.GameLibrary` sessions keyed by `run_id` (closed on stop/session close).
+    pub compiled: pe_codec.SortedMap<EngineCompiledSession>
 }
 
 pub fn RunnerHost.new<M: world.GameplayModule>() -> RunnerHost<M> {
@@ -32,14 +42,26 @@ pub fn RunnerHost.new<M: world.GameplayModule>() -> RunnerHost<M> {
         runs: pe_codec.SortedMap.new<ManagedRun<M>>()
         snapshots: Vec.new<KeptRun<M>>()
         next_id: 1u64
+        world_hooks: .None
+        compiled: pe_codec.SortedMap.new<EngineCompiledSession>()
     }
+}
+
+pub fn RunnerHost.set_world_hooks<M: world.GameplayModule>(mut host: RunnerHost<M>, hooks: WorldPluginHooks) {
+    host.world_hooks = .Some(hooks)
+}
+
+/// Syncs `svc.plugins.world_hooks` onto `svc.runner.world_hooks` so headless `run.*` / `play.*`
+/// operations execute registered `WorldPlugin`s (`pe-npc`, `pe-navigation`).
+pub fn EngineService.sync_world_hooks(mut svc: EngineService) {
+    svc.runner.world_hooks = svc.plugins.world_hooks
 }
 
 /// A name that no other run, snapshot or subscription of this service has
 fn RunnerHost.mint<M: world.GameplayModule>(mut host: RunnerHost<M>, kind: str) -> str {
     let n = host.next_id
     host.next_id += 1u64
-    "${kind}_${n}"
+    "${kind}_${host.id_namespace}${n}"
 }
 
 /// Takes in a run of a revision. Gives its name and what `run.inspect` says about it.
@@ -48,6 +70,17 @@ pub fn RunnerHost.add_run<M: world.GameplayModule>(
     session_id: str,
     revision: str,
     move run: world.Run<M, world.NoPlugins>,
+) -> (str, str) {
+    host.add_run_with_handle(session_id, revision, move run, 0u64)
+}
+
+/// Takes in a run of a revision together with its live boxed `PluginSet` session handle.
+pub fn RunnerHost.add_run_with_handle<M: world.GameplayModule>(
+    mut host: RunnerHost<M>,
+    session_id: str,
+    revision: str,
+    move run: world.Run<M, world.NoPlugins>,
+    plugin_handle: u64,
 ) -> (str, str) {
     host.take_in(ManagedRun {
         id: ""
@@ -58,6 +91,7 @@ pub fn RunnerHost.add_run<M: world.GameplayModule>(
         run: move run
         version: 0u32
         stream: 0u32
+        plugin_handle
     })
 }
 
@@ -69,16 +103,62 @@ fn RunnerHost.take_in<M: world.GameplayModule>(mut host: RunnerHost<M>, move mr:
     (id, info)
 }
 
+/// Closes a live boxed `PluginSet` session handle if non-zero.
+fn RunnerHost.close_plugin_handle<M: world.GameplayModule>(host: RunnerHost<M>, handle: u64) {
+    if handle == 0u64 { return }
+    if host.world_hooks is .Some(h) {
+        h.call_close_session(handle)
+    }
+}
+
+/// Closes all live boxed `PluginSet` handles currently held by runs and snapshots in `host`.
+pub fn RunnerHost.close_all_plugin_handles<M: world.GameplayModule>(mut host: RunnerHost<M>) {
+    let hooks = host.world_hooks
+    let keys = host.runs.keys_cloned()
+    for i in 0u64..keys.len() {
+        if host.runs.index_of(keys[i]) is .Some(idx) {
+            let _ = host.runs.with_val_mut_arg(idx, hooks, |mut mr: ManagedRun<M>, move hk: Option<WorldPluginHooks>| -> () {
+                if mr.plugin_handle != 0u64 {
+                    if hk is .Some(h) { h.call_close_session(mr.plugin_handle) }
+                    mr.plugin_handle = 0u64
+                }
+            })
+        }
+    }
+    for i in 0u64..host.snapshots.len() {
+        if host.snapshots[i].plugin_handle != 0u64 {
+            if hooks is .Some(h) { h.call_close_session(host.snapshots[i].plugin_handle) }
+            host.snapshots[i].plugin_handle = 0u64
+        }
+    }
+}
+
+/// Closes and removes any open native compiled `GameLibrary` session for `run_id`.
+fn RunnerHost.close_compiled<M: world.GameplayModule>(mut host: RunnerHost<M>, run_id: str) {
+    if host.compiled.remove(run_id) is .Some(sess) {
+        sess.close()
+    }
+}
+
 /// Lets go of all that a session has here.
 fn RunnerHost.close_session<M: world.GameplayModule>(mut host: RunnerHost<M>, session_id: str) {
     for id in host.runs.keys_cloned() {
         let theirs = match host.runs.get_view(id) { .Some(mr) => mr.session_id == session_id, .None => false }
-        if theirs { let _ = host.runs.remove(id) }
+        if theirs {
+            host.close_compiled(id)
+            if host.runs.remove(id) is .Some(mr) {
+                host.close_plugin_handle(mr.plugin_handle)
+            }
+        }
     }
     let at = host.snapshots.len()
     while at > 0u64 {
         at -= 1u64
-        if host.snapshots[at].session_id == session_id { let _ = (try host.snapshots.remove(at)).ok() }
+        if host.snapshots[at].session_id == session_id {
+            if (try host.snapshots.remove(at)) is .Ok(kept) {
+                host.close_plugin_handle(kept.plugin_handle)
+            }
+        }
     }
 }
 
@@ -102,10 +182,13 @@ fn ManagedRun.info<M: world.GameplayModule>(mr: ManagedRun<M>) -> str {
     jb.push_raw(",\"version\":"); jb.push_u64(mr.version.to_u64())
     jb.push_raw(",\"stream\":"); jb.push_u64(mr.stream.to_u64())
     jb.push_raw(",\"experiment\":"); jb.push_bool(mr.experiment)
+    jb.push_raw(",\"interventions\":"); jb.push_u64(run.interventions.len())
     jb.push_raw(",\"origin\":")
     match mr.origin { .Some(o) => jb.push_str(o), .None => jb.push_raw("null") }
     jb.push_raw(",\"ended\":"); jb.push_bool(run.state.result is .Some(_))
     jb.push_raw(",\"result\":"); jb.push_raw(run.state.outcome_json())
+    jb.push_raw(",\"error\":")
+    match run.paused_error { .Some(err) => jb.push_str(err), .None => jb.push_raw("null") }
     jb.push_byte(125u8)
     jb.into_str()
 }
@@ -184,63 +267,3950 @@ pub fn RunnerHost.run_sweep<M: world.GameplayModule>(
     if specs.len() == 0u64 {
         return .Err(EngineFault.new("invalid_request", "sweep requires at least 1 variant"))
     }
-    let .Some(mr) = host.runs.remove(base_run_id) else {
+    let .Some(idx) = host.runs.index_of(base_run_id) else {
         return .Err(EngineFault.new("unknown_run", "unknown base run '${base_run_id}'"))
     }
-    if mr.session_id != session_id {
-        let _ = host.runs.insert(base_run_id.clone(), move mr)
+    if host.runs.val(idx).session_id != session_id {
         return .Err(EngineFault.new("unknown_run", "base run '${base_run_id}' is unavailable"))
     }
 
-    let base_digest = mr.run.digest()
-    let outcomes = Vec.with_capacity<SweepVariantOutcome>(specs.len())
-    let total_ticks: u64 = 0u64
+    let hooks = host.world_hooks
+    host.runs.with_val_mut_arg(idx, hooks, |mut mr: ManagedRun<M>, move hk: Option<WorldPluginHooks>| -> Result<SweepReport, EngineFault> {
+        let base_digest = mr.run.digest()
+        let outcomes = Vec.with_capacity<SweepVariantOutcome>(specs.len())
+        let total_ticks: u64 = 0u64
 
-    for i in 0u64..specs.len() {
-        let sp = specs[i]
-        let variant_run = match sp.seed_override {
-            .Some(new_seed) => {
-                // The same start with another seed
-                let st = mr.run.initial.clone_state()
-                st.seed = new_seed
-                match world.Run.new(move st, mr.run.initial_module.clone_module(), "sweep:${sp.name}") {
-                    .Ok(r) => move r
-                    .Err(e) => { let _ = host.runs.insert(base_run_id.clone(), move mr); return .Err(EngineFault.new("sim_error", e)) }
+        for i in 0u64..specs.len() {
+            let sp = specs[i]
+            let variant_handle = 0u64
+            let variant_run = match sp.seed_override {
+                .Some(new_seed) => {
+                    // The same start with another seed
+                    let st = mr.run.initial.clone_state()
+                    st.seed = new_seed
+                    st.play.external_native_states_json = ""
+                    match world.Run.new(move st, mr.run.initial_module.clone_module(), "sweep:${sp.name}") {
+                        .Ok(r) => {
+                            r.template = mr.run.template()
+                            r.script_code = mr.run.script_code.clone()
+                            if hk is .Some(h) && r.template() is .Some(fp) && h.has_active(fp) {
+                                if h.call_open_session(fp, new_seed, r.state.play) is .Ok((opened, init_s)) {
+                                    variant_handle = opened
+                                    if !init_s.is_empty() {
+                                        r.state.play.external_native_states_json = init_s.clone()
+                                        r.initial.play.external_native_states_json = move init_s
+                                    }
+                                }
+                            }
+                            move r
+                        }
+                        .Err(e) => return .Err(EngineFault.new("sim_error", e))
+                    }
+                }
+                .None => {
+                    let cvec = Vec.new<EngineCompiledSession>()
+                    match fork_project_run_live(mut mr.run, sp.fork_tick, hk, mr.plugin_handle, mut cvec) {
+                        .Ok((r, fh)) => {
+                            variant_handle = fh
+                            move r
+                        }
+                        .Err(e) => return .Err(EngineFault.new("sim_error", e))
+                    }
                 }
             }
-            .None => match mr.run.fork(sp.fork_tick) {
-                .Ok(r) => move r
-                .Err(e) => { let _ = host.runs.insert(base_run_id.clone(), move mr); return .Err(EngineFault.new("sim_error", e)) }
+            for ci in 0u64..sp.extra_inputs.len() {
+                let _ = variant_run.input(sp.extra_inputs[ci].clone_cmd())
+            }
+            let cvec = Vec.new<EngineCompiledSession>()
+            let step_res = step_project_run_n_live(mut variant_run, sp.advance_ticks, hk, mut variant_handle, mut cvec)
+            if variant_handle != 0u64 {
+                if hk is .Some(h) { h.call_close_session(variant_handle) }
+            }
+            let end_tick = match step_res {
+                .Ok(t) => t
+                .Err(e) => return .Err(EngineFault.new("sim_error", e))
+            }
+            let d = variant_run.digest()
+            let won = match variant_run.state.result { .Some(me) => me.winner == .Some(0u8), .None => false }
+            let ended = variant_run.state.result is .Some(_)
+            total_ticks += end_tick.to_u64()
+            outcomes.push(SweepVariantOutcome {
+                name: sp.name.clone()
+                fork_tick: sp.fork_tick
+                end_tick
+                digest: d.clone()
+                won
+                ended
+                events: variant_run.events.len()
+                diverged_from_base: d != base_digest
+            })
+        }
+
+        .Ok(SweepReport {
+            base_run_id: base_run_id.clone()
+            base_digest
+            variants: move outcomes
+            total_simulated_ticks: total_ticks
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Pure-Venom Project Script & SDK Behavior Stepping (`caps: []`)
+// ---------------------------------------------------------------------------
+
+/// Hydrates `game.play.sdk.behaviors` and entity `Driver.bindings` / `Driver.components` onto
+/// `play.sdk`. Leaves `play.sdk_on = false` when no behaviors, bindings, or driver components
+/// exist so projects like `first-game` and `bell-yard` keep bit-exact snapshot digests.
+fn hydrate_project_sdk(proj: world.Project, mut play: world.Arcade) {
+    let beh_state_defaults = pe_codec.SortedMap.new<str>()
+    let beh_param_defaults = pe_codec.SortedMap.new<str>()
+    let comp_defaults = pe_codec.SortedMap.new<str>()
+    if proj.game.play is .Some(gp) && gp.sdk_json is .Some(sdk_text) {
+        let sdk_v = std.json.Value.parse(sdk_text) catch { _ => empty_object() }
+        if sdk_v.get_view("components") is .Some(.Object { keys, values }) {
+            for i in 0u64..keys.len() {
+                let cname = keys[i].clone()
+                let def_c = schema_object_defaults_json(values[i])
+                let _ = comp_defaults.insert(move cname, move def_c)
             }
         }
-        for ci in 0u64..sp.extra_inputs.len() {
-            let _ = variant_run.input(sp.extra_inputs[ci].clone_cmd())
+        if sdk_v.get_view("behaviors") is .Some(.Object { keys, values }) {
+            for i in 0u64..keys.len() {
+                let bname = keys[i].clone()
+                let bdef = values[i]
+                let is_batch = bdef.get_view("batch") is .Some(.Bool { value: true })
+                play.sdk.register_behavior(bname, is_batch)
+                let def_state = behavior_default_state_json(bdef)
+                let _ = beh_state_defaults.insert(bname.clone(), move def_state)
+                let def_params = match bdef.get_view("params") {
+                    .Some(ps) => schema_object_defaults_json(ps)
+                    .None => "{}"
+                }
+                let _ = beh_param_defaults.insert(move bname, move def_params)
+            }
         }
-        let end_tick = match variant_run.step_n(sp.advance_ticks) {
-            .Ok(t) => t
-            .Err(e) => { let _ = host.runs.insert(base_run_id.clone(), move mr); return .Err(EngineFault.new("sim_error", e)) }
+    }
+
+    let has_activity = !play.sdk.behaviors.is_empty()
+    for i in 0u64..proj.scene.entities.len() {
+        let ent = proj.scene.entities[i]
+        let .Some(ai) = play.sdk.find_actor(ent.id) else { continue }
+        if ent.plugin_data.get_view("driver.components") is .Some(comp_text) {
+            let cv = std.json.Value.parse(comp_text.to_owned()) catch { _ => empty_object() }
+            if cv is .Object { keys, values } {
+                for ci in 0u64..keys.len() {
+                    let cname = keys[ci].clone()
+                    let merged = match comp_defaults.get_cloned(cname) {
+                        .Some(def_s) => {
+                            let base_v = std.json.Value.parse(def_s) catch { _ => empty_object() }
+                            beh_merge_objects(base_v, values[ci])
+                        }
+                        .None => values[ci].clone()
+                    }
+                    let _ = play.sdk.actors[ai].components.insert(move cname, std.json.encode<std.json.Value>(merged))
+                    has_activity = true
+                }
+            }
         }
-        let d = variant_run.digest()
-        let won = match variant_run.state.result { .Some(me) => me.winner == .Some(0u8), .None => false }
-        let ended = variant_run.state.result is .Some(_)
-        total_ticks += end_tick.to_u64()
-        outcomes.push(SweepVariantOutcome {
-            name: sp.name.clone()
-            fork_tick: sp.fork_tick
-            end_tick
-            digest: d.clone()
-            won
-            ended
-            events: variant_run.events.len()
-            diverged_from_base: d != base_digest
+        if ent.plugin_data.get_view("driver.bindings") is .Some(bind_text) {
+            let bv = std.json.Value.parse(bind_text.to_owned()) catch { _ => empty_object() }
+            if bv is .Object { keys, values } {
+                for bi in 0u64..keys.len() {
+                    let bname = keys[bi].clone()
+                    let bobj = values[bi]
+                    let mod_name = j_opt_str(bobj, "module") ?? ""
+                    if mod_name.is_empty() { continue }
+                    let def_p_val = match beh_param_defaults.get_cloned(mod_name) {
+                        .Some(ps) => std.json.Value.parse(ps) catch { _ => empty_object() }
+                        .None => empty_object()
+                    }
+                    let params_val = match bobj.get_view("params") {
+                        .Some(pv) => beh_merge_objects(def_p_val, pv.to_owned())
+                        .None => move def_p_val
+                    }
+                    let params_json = std.json.encode<std.json.Value>(params_val)
+                    let def_s_val = match beh_state_defaults.get_cloned(mod_name) {
+                        .Some(ss) => std.json.Value.parse(ss) catch { _ => empty_object() }
+                        .None => empty_object()
+                    }
+                    let state_val = match bobj.get_view("state") {
+                        .Some(sv) => beh_merge_objects(def_s_val, sv.to_owned())
+                        .None => move def_s_val
+                    }
+                    let init_state = std.json.encode<std.json.Value>(state_val)
+                    let exists = false
+                    for ei in 0u64..play.sdk.actors[ai].bindings.len() {
+                        if play.sdk.actors[ai].bindings[ei].name == bname { exists = true; break }
+                    }
+                    if !exists {
+                        play.sdk.actors[ai].bindings.push(world.BehaviorBinding {
+                            name: bname.clone()
+                            module: move mod_name
+                            params_json: move params_json
+                            state_json: init_state.clone()
+                            initial_state_json: move init_state
+                        })
+                    }
+                    has_activity = true
+                }
+            }
+        }
+    }
+    if has_activity {
+        play.sdk_on = true
+    }
+}
+
+priv fn schema_object_defaults_json(schema: std.json.Value) -> str {
+    let .Some(.Object { keys, values }) = schema.get_view("properties") else { return "{}" }
+    let out = empty_object()
+    for i in 0u64..keys.len() {
+        let prop = values[i]
+        let def_v: std.json.Value = match prop.get_view("default") {
+            .Some(dv) => dv.to_owned()
+            .None => {
+                let ty = j_opt_str(prop, "type") ?? ""
+                if ty == "integer" || ty == "number" {
+                    std.json.Value.from_i64(0i64)
+                } else if ty == "boolean" {
+                    std.json.Value.Bool { value: false }
+                } else if ty == "string" {
+                    text_value("")
+                } else if ty == "array" {
+                    list_value(Vec.new<std.json.Value>())
+                } else if ty == "object" {
+                    empty_object()
+                } else {
+                    std.json.Value.Null
+                }
+            }
+        }
+        set_member(mut out, keys[i], move def_v)
+    }
+    std.json.encode<std.json.Value>(out)
+}
+
+priv fn behavior_default_state_json(bdef: std.json.Value) -> str {
+    let .Some(st) = bdef.get_view("state") else { return "{}" }
+    schema_object_defaults_json(st.to_owned())
+}
+
+/// Whether `run` has any active hydrated SDK behavior bindings.
+fn run_has_active_behaviors<M: world.GameplayModule, P: world.PluginSet>(run: world.Run<M, P>) -> bool {
+    if run.template is .None { return false }
+    for ai in 0u64..run.state.play.sdk.actors.len() {
+        if run.state.play.sdk.actors[ai].active && !run.state.play.sdk.actors[ai].bindings.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+/// Steps one tick of a `VenomScriptModule` run (used by `route.play`), executing hydrated Pure-Venom
+/// SDK behaviors deterministically before `run.step()` with atomic rollback on any failure.
+fn step_venom_run_one<P: world.PluginSet>(mut run: world.Run<world.VenomScriptModule, P>) -> Result<(), str> {
+    if run.module.has_sdk_hooks() || !run_has_active_behaviors(run) {
+        return run.step()
+    }
+    if !(run.state.result is .None) {
+        return .Err("match_finished")
+    }
+    let .Some(proj) = run.template() else {
+        return run.step()
+    }
+    let next_tick = run.state.tick + 1u32
+    let saved_play = run.state.play.clone_arcade()
+    let saved_mod = run.module.snapshot_state_json()
+    if step_project_behaviors(proj, next_tick, mut run.state.play) is .Err(why) {
+        run.state.play = move saved_play
+        let _ = run.module.restore_state_json(saved_mod)
+        run.paused_error = .Some(why.clone())
+        return .Err(move why)
+    }
+    if run.step() is .Err(why) {
+        run.state.play = move saved_play
+        let _ = run.module.restore_state_json(saved_mod)
+        return .Err(move why)
+    }
+    .Ok(())
+}
+
+/// Steps `ticks` ticks of a `VenomScriptModule` run (used by `route.play`), stopping early on match end.
+fn step_venom_run_n<P: world.PluginSet>(mut run: world.Run<world.VenomScriptModule, P>, ticks: u32) -> Result<u32, str> {
+    if run.module.has_sdk_hooks() || !run_has_active_behaviors(run) {
+        return run.step_n(ticks)
+    }
+    for _ in 0u32..ticks {
+        if !(run.state.result is .None) { break }
+        step_venom_run_one(mut run)?
+    }
+    .Ok(run.state.tick)
+}
+
+/// Steps `ticks` ticks of a typed `pe.Frame` `VenomScriptModule` run using a real compiled native
+/// `pe_script.GameLibrary` cdylib (keeping a single loaded library open across the full batch).
+pub fn step_venom_run_compiled_n<P: world.PluginSet + std.Storable>(
+    mut run: world.Run<world.VenomScriptModule, P>,
+    ticks: u32,
+) -> Result<u32, str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    if run.template() is .Some(proj) && project_uses_compiled_pe_frame(proj) {
+        let sess = EngineCompiledSession.open_with_methods(proj, run.state.seed, world.plugin_script_methods(run.plugins))?
+        for _ in 0u32..ticks {
+            if !(run.state.result is .None) { break }
+            if step_compiled_venom_one(mut run, mut sess) is .Err(why) {
+                sess.close()
+                return .Err(move why)
+            }
+        }
+        sess.close()
+        return .Ok(run.state.tick)
+    }
+    step_venom_run_n(mut run, ticks)
+}
+
+/// Run one tick using the loaded session owned by the host. Each invocation
+/// restores the calling run's guest state so independent replicas may share code.
+pub fn step_venom_session<P: world.PluginSet + std.Storable>(
+    mut run: world.Run<world.VenomScriptModule, P>, mut sessions: Vec<EngineCompiledSession>,
+) -> Result<(), str> {
+    if sessions.is_empty() { return step_venom_run_one(mut run) }
+    step_compiled_venom_one(mut run, mut sessions[0u64])
+}
+
+priv fn step_compiled_venom_one<P: world.PluginSet + std.Storable>(
+    mut run: world.Run<world.VenomScriptModule, P>,
+    mut sess: EngineCompiledSession,
+) -> Result<(), str> {
+    if !(run.state.result is .None) { return .Err("match_finished") }
+    let .Some(proj) = run.template() else { return run.step() }
+    let next_tick = run.state.tick + 1u32
+    let cmds = run.inputs.at_tick(next_tick)
+    let saved_play = run.state.play.clone_arcade()
+    let saved_mod = run.module.snapshot_state_json()
+    let cur_save = take_play_internal_state(mut run.state.play, WORLD_PLUGIN_COMPILED_KEY)
+    if cur_save.is_empty() {
+        match run.guest_opening(sess.initial_save) {
+            .Ok(opening) => cur_save = move opening
+            .Err(why) => {
+                run.state.play = move saved_play
+                run.paused_error = .Some(why.clone())
+                return .Err(move why)
+            }
+        }
+    }
+    let before_plugins = world.PluginSet.duplicate(run.plugins)
+    let prepared = match run.state.begin_linked_guest_tick(mut run.plugins, cmds.view_of()) {
+        .Ok(frame) => move frame
+        .Err(why) => {
+            run.state.play = move saved_play
+            run.plugins = move before_plugins
+            run.paused_error = .Some(why.clone())
+            return .Err(move why)
+        }
+    }
+    let finish_out: Option<world.MatchEnd> = .None
+    let world_state_json = saved_mod.clone()
+    let next_save = cur_save.clone()
+    if !run.state.play.runtime.frozen("scripts") {
+        let spare = world.PluginSet.copy_without_tables(run.plugins)
+        match sess.step_tick<P>(
+            cur_save,
+            next_tick,
+            run.state.player,
+            run.state.seed,
+            mut run.state.play,
+            mut run.plugins,
+            move spare,
+            mut prepared.events,
+            mut finish_out,
+        ) {
+            .Ok((ws, ns)) => {
+                world_state_json = move ws
+                next_save = move ns
+            }
+            .Err(why) => {
+                run.state.play = move saved_play
+                run.plugins = move before_plugins
+                let _ = run.module.restore_state_json(saved_mod)
+                run.paused_error = .Some(why.clone())
+                return .Err(move why)
+            }
+        }
+    }
+    let step = match run.state.finish_guest_tick(mut run.plugins, move prepared) {
+        .Ok(result) => move result
+        .Err(why) => {
+            run.plugins = move before_plugins
+            run.state.play = move saved_play
+            let _ = run.module.restore_state_json(saved_mod)
+            run.paused_error = .Some(why.clone())
+            return .Err(move why)
+        }
+    }
+    let _ = run.module.restore_state_json(world_state_json)
+    put_play_internal_state(mut run.state.play, WORLD_PLUGIN_COMPILED_KEY, next_save)
+    if finish_out is .Some(me) {
+        run.state.result = .Some(move me)
+    }
+    run.publish_guest_tick(cmds.view_of(), move step)
+}
+
+// ---------------------------------------------------------------------------
+// Real Compiled Native `pe.Frame` `GameLibrary` Runner (`pe_script.compile_game` + `GameLibrary.load`)
+// ---------------------------------------------------------------------------
+
+/// Returns `true` when `proj`'s rules script is a typed `pe.Frame` game script that compiles via
+/// `pe_script.compile_game` (leaving legacy `step(state: str, input: str)` scripts on `VenomScriptModule`).
+pub fn project_uses_compiled_pe_frame(proj: world.Project) -> bool {
+    project_uses_typed_pe_scripts(proj)
+}
+
+priv fn hooks_to_script_methods(hooks: Option<WorldPluginHooks>, proj: world.Project) -> Vec<world.ScriptMethod> {
+    let out = Vec.new<world.ScriptMethod>()
+    let .Some(h) = hooks else { return out }
+    let all = h.call_plugin_methods(proj)
+    for i in 0u64..all.len() {
+        let pm = all[i]
+        for j in 0u64..pm.methods.len() {
+            out.push(world.ScriptMethod {
+                plugin: pm.plugin.clone()
+                name: pm.methods[j].name.clone()
+                command: pm.methods[j].command
+            })
+        }
+    }
+    out
+}
+
+/// Each edition owns its own library handle. Rewinding must select the matching
+/// executable before restoring any of its typed states, even at equal versions.
+struct EngineCompiledEdition {
+    index: u64
+    script_run: world.ScriptRun<pe_script.GameLibrary>
+    seen: world.ScriptSeen
+    initial_save: str
+    last_save: str
+}
+
+struct PreparedLibrary {
+    plan: world.ScriptPlan
+    library: pe_script.GameLibrary
+}
+
+fn EngineCompiledSession.select_program(mut s: EngineCompiledSession, index: u64) -> Result<(), str> {
+    if s.active_index == index { return .Ok(()) }
+    for i in 0u64..s.editions.len() {
+        if s.editions[i].index != index { continue }
+        let other = s.editions.remove(i) catch { _ => return .Err("missing program edition") }
+        // The library holds function pointers, so it cannot use std.mem.replace.
+        // Transfer the one dlclose obligation to the retained live copy.
+        let held = s.script_run.fork_run()
+        s.script_run.drop_fork()
+        s.script_run = move other.script_run
+        let previous = EngineCompiledEdition {
+            index: s.active_index
+            script_run: move held
+            seen: std.mem.replace(mut s.seen, move other.seen)
+            initial_save: std.mem.replace(mut s.initial_save, move other.initial_save)
+            last_save: std.mem.replace(mut s.last_save, move other.last_save)
+        }
+        s.editions.push(move previous)
+        s.active_index = index
+        return .Ok(())
+    }
+    .Err("missing compiled program for epoch ${index}")
+}
+
+fn EngineCompiledSession.replace_program(mut s: EngineCompiledSession, move next: EngineCompiledSession) {
+    let from = s.active_index
+    let i = s.editions.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.editions[i].index <= from { continue }
+        if (try s.editions.remove(i)) is .Ok(stale) { stale.script_run.close() }
+    }
+    let held = s.script_run.fork_run()
+    s.script_run.drop_fork()
+    s.script_run = move next.script_run
+    s.editions.push(EngineCompiledEdition {
+        index: from
+        script_run: move held
+        seen: std.mem.replace(mut s.seen, move next.seen)
+        initial_save: std.mem.replace(mut s.initial_save, move next.initial_save)
+        last_save: std.mem.replace(mut s.last_save, move next.last_save)
+    })
+    s.active_index = from + 1u64
+}
+
+/// Lend the candidate an independent plugin session. The same plugin bridge
+/// as an ordinary tick gives on_reload the complete native scene and queries.
+fn migrate_compiled_program(
+    before: world.Project, after: world.Project, mut play: world.Arcade,
+    hooks: Option<WorldPluginHooks>, handle: u64, tick: u32, seat: u8, seed: u32,
+) -> Result<(EngineCompiledSession, str), str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let plan = world.ScriptPlan.from_project_full(after)?
+    let artifact = compile_project_game_library(after, "")?
+    let candidate = EngineCompiledSession.open(before, seed, hooks)?
+    let library = match pe_script.GameLibrary.load(artifact.path) {
+        .Ok(lib) => move lib
+        .Err(why) => { candidate.close(); return .Err(why) }
+    }
+    candidate.replacement.push(PreparedLibrary { plan: move plan, library: move library })
+    let saved = take_play_internal_state(mut play, WORLD_PLUGIN_COMPILED_KEY)
+    let states = std.mem.replace(mut play.external_native_states_json, "")
+    let events: Vec<world.SimEvent> = []
+    let finish: Option<world.MatchEnd> = .None
+    let provider = hooks ?? WorldPluginHooks.noop()
+    let step = provider.session_script_step
+    let (world_state, checkpoint) = match step(
+        provider.filter_bits, handle, after, mut states, mut candidate,
+        saved, tick, seat, seed, mut play, mut events, mut finish,
+    ) {
+        .Ok((a, b)) => (a.clone(), b.clone())
+        .Err(why) => { let why_owned = why.clone(); candidate.close(); return .Err(move why_owned) }
+    }
+    if handle != 0u64 {
+        states = match provider.call_session_meta(handle, "states_json") {
+            .Ok(data) => move data
+            .Err(why) => { candidate.close(); return .Err(why) }
+        }
+    }
+    play.external_native_states_json = move states
+    put_play_internal_state(mut play, WORLD_PLUGIN_COMPILED_KEY, checkpoint)
+    .Ok((move candidate, move world_state))
+}
+
+
+/// Persistent compiled native `pe.Frame` `GameLibrary` session owned by `RunnerHost` or a batch step.
+pub struct EngineCompiledSession {
+    active_index: u64 = 0u64
+    editions: Vec<EngineCompiledEdition> = []
+    replacement: Vec<PreparedLibrary> = []
+    pub script_run: world.ScriptRun<pe_script.GameLibrary>
+    pub seen: world.ScriptSeen
+    pub initial_save: str
+    pub last_save: str
+    pub seed: u32
+}
+
+/// Compiles `proj`'s typed `pe.Frame` scripts via `pe_script.compile_game` and loads the native
+/// `pe_script.GameLibrary` cdylib cleanly into a `world.ScriptRun<pe_script.GameLibrary>`.
+pub fn EngineCompiledSession.open(
+    proj: world.Project,
+    seed: u32,
+    hooks: Option<WorldPluginHooks>,
+) -> Result<EngineCompiledSession, str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    EngineCompiledSession.open_with_methods(proj, seed, hooks_to_script_methods(hooks, proj))
+}
+
+pub fn EngineCompiledSession.open_with_methods(
+    proj: world.Project, seed: u32, move methods: Vec<world.ScriptMethod>,
+) -> Result<EngineCompiledSession, str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let plan = world.ScriptPlan.from_project_full(proj)?
+    let built = compile_project_game_library(proj, "")?
+    let lib = pe_script.GameLibrary.load(built.path)?
+    let seen = world.ScriptSeen.of(plan)
+    let initial_state = proj.initial_state_json()?
+    let script_run = world.ScriptRun.start<pe_script.GameLibrary>(move plan, move lib, seed, move methods)?
+    if proj.game.play is .Some(_) {
+        if script_run.apply_initial_world_state(initial_state) is .Some(why) {
+            script_run.close()
+            return .Err(why)
+        }
+    }
+    let initial_save = script_run.save()?
+    .Ok(EngineCompiledSession {
+        script_run: move script_run
+        seen: move seen
+        initial_save: initial_save.clone()
+        last_save: initial_save
+        seed
+    })
+}
+
+pub fn EngineCompiledSession.close(mut s: EngineCompiledSession) {
+    for i in 0u64..s.editions.len() { s.editions[i].script_run.close() }
+    s.editions.clear()
+    for i in 0u64..s.replacement.len() { pe.Program.close(mut s.replacement[i].library) }
+    s.replacement.clear()
+    s.script_run.close()
+}
+
+/// Compiles and attaches a live native `pe_script.GameLibrary` session onto an existing `run_id`
+/// in `svc.runner` so all subsequent `svc.call("run.step" | "run.snapshot" | "run.restore" | ...)`
+/// execute real compiled native `pe.Frame` code with zero capability leaks into `EngineService.call`!
+pub fn EngineService.open_compiled_run(
+    mut svc: EngineService,
+    session_id: str,
+    run_id: str,
+) -> Result<bool, EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let .Some(mr) = svc.runner.run_of(session_id, run_id) else {
+        return .Err(no_such_run(run_id))
+    }
+    let .Some(proj) = mr.run.template() else { return .Ok(false) }
+    if !project_uses_compiled_pe_frame(proj) { return .Ok(false) }
+    let seed = mr.run.state.seed
+    let hooks = svc.runner.world_hooks
+    let sess = match EngineCompiledSession.open(proj, seed, hooks) {
+        .Ok(s) => move s
+        .Err(why) => return .Err(EngineFault.new("sim_error", "compiled game open failed: ${why}"))
+    }
+    svc.runner.close_compiled(run_id)
+    let _ = svc.runner.compiled.insert(run_id.clone(), move sess)
+    .Ok(true)
+}
+
+/// Executes one deterministic compiled native `pe.Frame` tick using the already-loaded `GameLibrary`,
+/// syncing `cur_save` cleanly on `run.restore` / `run.seek` with zero `pe_script.GameDlRaw` needed!
+pub fn EngineCompiledSession.step_tick<P: world.PluginSet + std.Storable>(
+    mut s: EngineCompiledSession,
+    cur_save: str,
+    tick: u32,
+    seat: u8,
+    seed: u32,
+    mut play: world.Arcade,
+    mut plugins: P,
+    move spare: P,
+    mut events: Vec<world.SimEvent>,
+    mut finish_out: Option<world.MatchEnd>,
+) -> Result<(str, str), str> {
+    let target_save = if cur_save.is_empty() { s.initial_save.clone() } else { cur_save.clone() }
+    if target_save != s.last_save {
+        if s.script_run.restore(target_save) is .Some(why) {
+            return .Err("compiled script restore failed: ${why}")
+        }
+        s.last_save = target_save
+    }
+    if s.seed != seed {
+        s.script_run.set_seed(seed)
+        s.seed = seed
+    }
+    if !s.replacement.is_empty() {
+        let next = s.replacement.pop() catch { _ => return .Err("missing replacement library") }
+        play.fill_script_seen_full(mut s.script_run, tick, seat, mut s.seen)
+        let bridge = world.ArcadeScriptWorld {
+            arcade: std.mem.replace(mut play, world.Arcade.bare(world.Physics.default(), world.Terrain.default(), -1000.0f32, world.SdkStore.new("")))
+            plugins: std.mem.replace(mut plugins, move spare)
+            walk: world.WalkGround.none()
+            tick
+            seed
+        }
+        let (back, rejected) = s.script_run.reload<pe_script.GameLibrary, world.ArcadeScriptWorld<P>>(
+            move next.plan, move next.library, move bridge, mut s.seen,
+        )
+        play = move back.arcade
+        plugins = move back.plugins
+        if rejected is .Some(why) { return .Err(why) }
+        s.seen = world.ScriptSeen.of(s.script_run.plan)
+        let (state, save) = s.script_run.state_and_save_for_play(mut play)?
+        s.initial_save = save.clone()
+        s.last_save = save.clone()
+        return .Ok((move state, move save))
+    }
+
+    let intents = s.script_run.json_world_turn(mut play, tick, seat, seed)?
+    s.script_run.measure_calls = play.metrics.enabled
+    play.fill_script_seen_full(mut s.script_run, tick, seat, mut s.seen)
+    let bridge = world.ArcadeScriptWorld {
+        arcade: std.mem.replace(mut play, world.Arcade.bare(world.Physics.default(), world.Terrain.default(), -1000.0f32, world.SdkStore.new("")))
+        plugins: std.mem.replace(mut plugins, move spare)
+        walk: world.WalkGround.none()
+        tick
+        seed
+    }
+    // Every query and command must see the same set that will advance through physics.
+    // Restore the previous save if a later part of this tick rejects the changes.
+    s.last_save = ""
+    let (back, step_res) = s.script_run.step<pe_script.GameLibrary, world.ArcadeScriptWorld<P>>(move bridge, mut s.seen)
+    play = move back.arcade
+    plugins = move back.plugins
+    let changes = match move step_res {
+        .Ok(c) => move c
+        .Err(why) => return .Err(move why)
+    }
+    s.script_run.record_calls(mut play, tick)
+    play.runtime.npc_world_json = ""
+    play.runtime.queries_json = ""
+    play.apply_intents(intents.view_of(), tick, mut finish_out)?
+    play.apply_script_changes_full(s.script_run.plan, changes, tick, mut events, mut finish_out)?
+    let (world_state_json, next_save) = s.script_run.state_and_save_for_play(mut play)?
+    s.last_save = next_save.clone()
+    .Ok((move world_state_json, move next_save))
+}
+
+priv const WORLD_PLUGIN_STATE_OWNER: str = "__pe_world_plugin__"
+priv const WORLD_PLUGIN_STATES_KEY: str = "states"
+priv const WORLD_PLUGIN_COMPILED_KEY: str = "compiled_save"
+pub const WORLD_SOUND_TIMELINE_KEY: str = "sound_timeline"
+
+/// Compiles `SoundEventBank` for a project when `play.audio` declares `soundEvents`, `parameters`,
+/// or `continuous` graphs so `EngineStepModule` drives deterministic sample-accurate audio scheduling.
+fn project_sound_event_bank(proj: world.Project) -> Option<sound.SoundEventBank> {
+    let .Some(pl) = proj.game.play else { return .None }
+    if pl.audio_json.is_empty() { return .None }
+    let audio_v = std.json.Value.parse(pl.audio_json) catch { _ => return .None }
+    match sound.SoundEventBank.compile(audio_v) {
+        .Ok(sb) => if !sb.events.is_empty() || !sb.parameters.is_empty() || !sb.continuous.is_empty() {
+            .Some(move sb)
+        } else {
+            .None
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Returns true if a script `SoundOrder` JSON targets a tracked file/finite cursor (`world.SoundTransport`)
+/// rather than a `SoundTimeline` event, parameter ramp, stream stop/move, or continuous graph instance.
+priv fn sound_order_is_tracked_cursor(order_json: str, sb: sound.SoundEventBank) -> bool {
+    let v = std.json.Value.parse(order_json) catch { _ => return false }
+    if !v.is_object() { return false }
+    if !(v.get_view("event") is .None) || !(v.get_view("parameter") is .None)
+        || !(v.get_view("stop") is .None) || !(v.get_view("move") is .None)
+    {
+        return false
+    }
+    if v.get_view("instance") is .Some(.Str { value: inst }) && !inst.is_empty() {
+        if j_opt_str(v, "cue") is .Some(cue) && sb.is_continuous(cue) {
+            return false
+        }
+        return true
+    }
+    false
+}
+
+/// Reads an internal engine state string (`"states"` or `"compiled_save"`) from `play.plugin_answers`.
+fn get_play_internal_state(play: world.Arcade, key: str) -> str {
+    for i in 0u64..play.plugin_answers.len() {
+        let a = play.plugin_answers[i]
+        if a.owner == WORLD_PLUGIN_STATE_OWNER && a.key == key {
+            if (try std.json.Value.parse(a.value_json)) is .Ok(.Str { value }) {
+                return value
+            }
+        }
+    }
+    ""
+}
+
+/// Pops an internal engine state string from `play.plugin_answers` before building `WorldView`
+/// or calling `run.step()` so internal plugin/script states never leak into script `input.results`.
+priv fn take_play_internal_state(mut play: world.Arcade, key: str) -> str {
+    let found = ""
+    let kept = Vec.with_capacity<world.PluginAnswer>(play.plugin_answers.len())
+    for i in 0u64..play.plugin_answers.len() {
+        let a = play.plugin_answers[i]
+        if a.owner == WORLD_PLUGIN_STATE_OWNER && a.key == key {
+            if (try std.json.Value.parse(a.value_json)) is .Ok(.Str { value }) {
+                found = move value
+            }
+        } else {
+            kept.push(world.PluginAnswer {
+                owner: a.owner.clone()
+                key: a.key.clone()
+                value_json: a.value_json.clone()
+            })
+        }
+    }
+    play.plugin_answers = move kept
+    found
+}
+
+/// Stores an internal engine state string into `play.plugin_answers` (no-op when `val` is empty
+/// so non-plugin / non-compiled golden digests remain 100% bit-exact!).
+priv fn put_play_internal_state(mut play: world.Arcade, key: str, val: str) {
+    if val.is_empty() { return }
+    let jb = JsonOut.with_capacity(val.len() + 8u64)
+    jb.push_str(val)
+    let encoded = jb.into_str()
+    for i in 0u64..play.plugin_answers.len() {
+        if play.plugin_answers[i].owner == WORLD_PLUGIN_STATE_OWNER && play.plugin_answers[i].key == key {
+            play.plugin_answers[i].value_json = encoded
+            return
+        }
+    }
+    play.plugin_answers.push(world.PluginAnswer {
+        owner: WORLD_PLUGIN_STATE_OWNER.clone()
+        key: key.clone()
+        value_json: encoded
+    })
+}
+
+/// Reads the canonical multi-plugin `PluginStateStore` JSON stored on `play.external_native_states_json`
+/// (falling back to legacy `plugin_answers` internal slot if present; empty when 0 plugins are active).
+pub fn get_play_world_plugins_json(play: world.Arcade) -> str {
+    if !play.external_native_states_json.is_empty() {
+        return play.external_native_states_json.clone()
+    }
+    get_play_internal_state(play, WORLD_PLUGIN_STATES_KEY)
+}
+
+/// Backward-compatible alias reading the stored multi-plugin state string.
+fn get_play_npc_state_b64(play: world.Arcade) -> str {
+    get_play_world_plugins_json(play)
+}
+
+/// Whether `run` has active Pure-Venom SDK behavior bindings, a non-identity standalone `.venom`
+/// rules script, active headless `WorldPlugin`s (`pe-npc`), streamed levels, or active nav goals.
+fn run_has_active_scripts<M: world.GameplayModule>(run: world.Run<M, world.NoPlugins>) -> bool {
+    run_has_active_scripts_with_hooks(run, .None)
+}
+
+fn run_has_active_scripts_with_hooks<M: world.GameplayModule>(
+    run: world.Run<M, world.NoPlugins>,
+    hooks: Option<WorldPluginHooks>,
+) -> bool {
+    let .Some(proj) = run.template else { return false }
+    if hooks is .Some(h) && h.has_active(proj) {
+        return true
+    }
+    if project_uses_compiled_pe_frame(proj) {
+        return true
+    }
+    if run.state.play.runtime.levels is .Some(lv) && lv.stream is .Some(_) {
+        return true
+    }
+    if run.state.play.has_walkers() {
+        return true
+    }
+    for ai in 0u64..run.state.play.sdk.actors.len() {
+        if run.state.play.sdk.actors[ai].active && !run.state.play.sdk.actors[ai].bindings.is_empty() {
+            return true
+        }
+    }
+    if proj.scripts.get_view(proj.game.rules) is .Some(script) {
+        let src = script.to_owned()
+        if !world.script_keeps_its_state(src) && is_lone_script(src) {
+            return true
+        }
+    }
+    false
+}
+
+/// Executes one deterministic 60 Hz tick including ALL 14 active `WorldPlugin`s via `WorldPluginHooks`,
+/// real compiled `pe.Frame` `GameLibrary` scripts (falling back to `VenomScriptModule` ONLY for legacy
+/// `step(state: str, input: str)` scripts), Pure-Venom SDK behaviors, and streamed levels/nav, with
+/// atomic rollback on any failure.
+fn step_project_run_one<M: world.GameplayModule>(mut run: world.Run<M, world.NoPlugins>) -> Result<(), str> {
+    step_project_run_one_with_hooks(mut run, .None)
+}
+
+pub fn step_project_run_one_with_hooks<M: world.GameplayModule>(
+    mut run: world.Run<M, world.NoPlugins>,
+    hooks: Option<WorldPluginHooks>,
+) -> Result<(), str> {
+    let compiled_vec = Vec.new<EngineCompiledSession>()
+    let tmp_handle = 0u64
+    let res = step_project_run_one_impl(mut run, hooks, mut tmp_handle, mut compiled_vec)
+    if tmp_handle != 0u64 {
+        if hooks is .Some(h) { h.call_close_session(tmp_handle) }
+    }
+    res
+}
+
+/// Steps one tick using and preserving a persistent live boxed `PluginSet` session handle
+/// (`plugin_handle`) so non-serialized runtime plugin state (e.g. `pe_walk.MeshKeeper`) survives
+/// across ticks identically to `world.Run<M, P>`.
+pub fn step_project_run_one_live<M: world.GameplayModule>(
+    mut run: world.Run<M, world.NoPlugins>,
+    hooks: Option<WorldPluginHooks>,
+    mut plugin_handle: u64,
+) -> Result<(), str> {
+    let compiled_vec = Vec.new<EngineCompiledSession>()
+    step_project_run_one_impl(mut run, hooks, mut plugin_handle, mut compiled_vec)
+}
+
+/// Merges `extra_json` (e.g. NPC `spots` query results) into `base_hits_json` without clobbering
+/// already-evaluated physics (`ray`, `sweep`, `overlap`, `bone`, `hitRegions`) query entries.
+priv fn merge_hits_json(base_hits_json: str, extra_json: str) -> str {
+    let eb = extra_json.trim()
+    if eb.is_empty() || eb == "{}" || eb == "null" {
+        return if base_hits_json.trim().is_empty() { "{}" } else { base_hits_json.clone() }
+    }
+    let bb = base_hits_json.trim()
+    if bb.is_empty() || bb == "{}" || bb == "null" {
+        return eb.clone()
+    }
+    let .Ok(.Object { keys: bkeys, values: bvals }) = (try std.json.Value.parse(bb)) else {
+        return eb.clone()
+    }
+    let .Ok(.Object { keys: ekeys, values: evals }) = (try std.json.Value.parse(eb)) else {
+        return bb.clone()
+    }
+    let out = pe_codec.SortedMap.new<str>()
+    let nb = if bkeys.len() < bvals.len() { bkeys.len() } else { bvals.len() }
+    for i in 0u64..nb {
+        let _ = out.insert(bkeys[i].clone(), std.json.encode<std.json.Value>(bvals[i]))
+    }
+    let ne = if ekeys.len() < evals.len() { ekeys.len() } else { evals.len() }
+    for i in 0u64..ne {
+        let _ = out.insert(ekeys[i].clone(), std.json.encode<std.json.Value>(evals[i]))
+    }
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_byte(123u8)
+    for i in 0u64..out.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if out.key_at(i) is .Some(k) && out.val_at_view(i) is .Some(v) {
+            jb.push_str(k)
+            jb.push_byte(58u8)
+            jb.push_raw(v)
+        }
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Zero-plugin-dep `world.PluginSet` adapter backed by `WorldPluginHooks`, allowing `pe` to execute
+/// `.PrePhysics`, `PluginSet.step_physics` (including ocean water/buoyancy!), `carry_out_plugin_calls`,
+/// `.Animation`, and `.PostPhysics` directly inside `world.SimState.step` in the exact 1:1 order
+/// as `Run<WebGameplayModule, WebPluginSet>` and `Run<M, DesktopPluginSet>`.
+priv struct HookedPluginSet {
+    walk: world.WalkGround = world.WalkGround.none()
+    hooks: Option<WorldPluginHooks>
+    proj: Option<world.Project>
+    states_json: str
+    seed: u32
+    pre_sensed_npc: bool
+    has_internal_dispatch: bool
+    live_handle: u64
+    has_own_water: bool
+}
+
+priv fn HookedPluginSet.new(
+    hooks: Option<WorldPluginHooks>,
+    proj: Option<world.Project>,
+    states_json: str,
+    seed: u32,
+    pre_sensed_npc: bool,
+    has_internal_dispatch: bool,
+    live_handle: u64,
+    has_own_water: bool,
+) -> HookedPluginSet {
+    HookedPluginSet {
+        hooks
+        proj: match proj { .Some(p) => .Some(p.clone_project()), .None => .None }
+        states_json: states_json.clone()
+        seed
+        pre_sensed_npc
+        has_internal_dispatch
+        live_handle
+        has_own_water
+    }
+}
+
+priv fn make_hook_arcade(
+    terrain: world.Terrain,
+    physics: world.Physics,
+    poses: world.Poses,
+    water_y: f32,
+    weather: world.TickWeather,
+) -> world.Arcade {
+    let a = world.Arcade.bare(physics.clone_physics(), terrain.clone_terrain(), water_y, world.SdkStore.new("main"))
+    a.poses = poses.clone_poses()
+    a.weather = weather
+    a
+}
+
+impl world.PluginServices for HookedPluginSet {}
+
+impl world.PluginSet for HookedPluginSet {
+    fn require_npc_plan(s: HookedPluginSet) -> bool { s.has_internal_dispatch }
+
+    fn start(like: HookedPluginSet, _project: world.Project, _seed: u32, _terrain: world.Terrain) -> Result<HookedPluginSet, Vec<world.Issue>> {
+        .Ok(world.PluginSet.duplicate(like))
+    }
+
+    fn duplicate(s: HookedPluginSet) -> HookedPluginSet {
+        HookedPluginSet {
+            hooks: s.hooks
+            proj: match s.proj { .Some(p) => .Some(p.clone_project()), .None => .None }
+            states_json: s.states_json.clone()
+            seed: s.seed
+            pre_sensed_npc: s.pre_sensed_npc
+            has_internal_dispatch: s.has_internal_dispatch
+            live_handle: s.live_handle
+            has_own_water: s.has_own_water
+        }
+    }
+
+    fn swap_walk(mut s: HookedPluginSet, mut walk: world.WalkGround) {
+        std.mem.swap(mut s.walk, mut walk)
+    }
+
+    fn follow_navigation(mut s: HookedPluginSet, at: world.PluginTick, mut a: world.Arcade) -> Result<(), str> {
+        if a.needs_walk_tiles() { s.walk.prepare_stream(a)? }
+        if !a.needs_walk_tiles() && s.has_internal_dispatch && s.has_own_water && s.hooks is .Some(h) {
+            let out = if s.live_handle != 0u64 {
+                h.call_session_command(s.live_handle, "__pe_internal__", "navigate", "", at.tick, at.seed, a)?
+            } else if s.proj is .Some(p) {
+                let result = h.call_tell_command(p, s.states_json, "__pe_internal__", "navigate", "", at.tick, at.seed, a)?
+                s.states_json = result.states_json.clone()
+                move result
+            } else { return .Err("navigation state unavailable") }
+            if out.extra_json != "no_mesh" {
+                a.navigation = move out.play.navigation
+                a.wishes = move out.play.wishes
+                return .Ok(())
+            }
+        }
+        a.follow_on(s.walk, at, s)
+    }
+
+    fn methods(s: HookedPluginSet) -> Vec<world.PluginMethods> {
+        match (s.hooks, s.proj) {
+            (.Some(h), .Some(p)) => h.call_plugin_methods(p)
+            _ => Vec.new<world.PluginMethods>()
+        }
+    }
+
+    fn run(
+        mut s: HookedPluginSet,
+        phase: pe_plugin.SimPhase,
+        at: world.PluginTick,
+        terrain: world.Terrain,
+        mut physics: world.Physics,
+        mut poses: world.Poses,
+    ) -> Result<(), str> {
+        let .Some(h) = s.hooks else { return .Ok(()) }
+        let tmp = make_hook_arcade(terrain, physics, poses, at.water_y, at.weather)
+        if s.live_handle != 0u64 {
+            let op = match phase {
+                .PrePhysics => "pre_physics"
+                .Animation => "phase_animation"
+                .PostPhysics => "phase_post_physics"
+            }
+            let arg = match phase {
+                .PostPhysics => if s.pre_sensed_npc { "skip_npc" } else { "" }
+                _ => ""
+            }
+            let out = h.call_session_command(s.live_handle, "__pe_internal__", op, arg, at.tick, at.seed, tmp)?
+            physics = move out.play.physics
+            poses = move out.play.poses
+            return .Ok(())
+        }
+        let .Some(p) = s.proj else { return .Ok(()) }
+        match phase {
+            .PrePhysics => {
+                let out = h.call_pre_physics(p, s.states_json, at.tick, at.seed, tmp)?
+                s.states_json = move out.states_json
+                physics = move out.play.physics
+                poses = move out.play.poses
+            }
+            .Animation => {
+                if !s.has_internal_dispatch { return .Ok(()) }
+                let out = h.call_tell_command(
+                    p, s.states_json, "__pe_internal__", "phase_animation", "", at.tick, at.seed, tmp,
+                )?
+                s.states_json = move out.states_json
+                physics = move out.play.physics
+                poses = move out.play.poses
+            }
+            .PostPhysics => {
+                if !s.has_internal_dispatch { return .Ok(()) }
+                let arg = if s.pre_sensed_npc { "skip_npc" } else { "" }
+                let out = h.call_tell_command(
+                    p, s.states_json, "__pe_internal__", "phase_post_physics", arg, at.tick, at.seed, tmp,
+                )?
+                s.states_json = move out.states_json
+                physics = move out.play.physics
+                poses = move out.play.poses
+            }
+        }
+        .Ok(())
+    }
+
+    fn refresh(mut _s: HookedPluginSet, _terrain: world.Terrain, _physics: world.Physics, _poses: world.Poses) -> Result<(), str> {
+        .Ok(())
+    }
+
+    fn step_physics(
+        s: HookedPluginSet,
+        mut physics: world.Physics,
+        terrain: world.Terrain,
+        water_y: f32,
+        tick: u32,
+    ) -> Result<(), str> {
+        if s.live_handle != 0u64 {
+            if s.has_own_water {
+                if s.hooks is .Some(h) {
+                    let tmp = world.Arcade.bare(physics.clone_physics(), terrain.clone_terrain(), water_y, world.SdkStore.new("main"))
+                    let out = h.call_session_command(s.live_handle, "__pe_internal__", "step_physics", "", tick, s.seed, tmp)?
+                    physics = move out.play.physics
+                    return .Ok(())
+                }
+            }
+            return physics.step_at(terrain, water_y, tick)
+        }
+        if s.has_internal_dispatch {
+            if s.hooks is .Some(h) && s.proj is .Some(p) {
+                let tmp = world.Arcade.bare(physics.clone_physics(), terrain.clone_terrain(), water_y, world.SdkStore.new("main"))
+                let out = h.call_tell_command(
+                    p, s.states_json, "__pe_internal__", "step_physics", "", tick, s.seed, tmp,
+                )?
+                physics = move out.play.physics
+                return .Ok(())
+            }
+        }
+        physics.step_at(terrain, water_y, tick)
+    }
+
+    fn states(_s: HookedPluginSet) -> pe_plugin.PluginStateStore {
+        pe_plugin.PluginStateStore.new()
+    }
+
+    fn query(
+        s: HookedPluginSet,
+        id: str,
+        method: str,
+        args_json: str,
+        at: world.PluginTick,
+        terrain: world.Terrain,
+        physics: world.Physics,
+        poses: world.Poses,
+    ) -> Result<str, str> {
+        let .Some(h) = s.hooks else { return .Err("inactive plugin ${id}") }
+        let tmp = make_hook_arcade(terrain, physics, poses, at.water_y, at.weather)
+        if s.live_handle != 0u64 {
+            return h.call_session_query(s.live_handle, id, method, args_json, at.tick, at.seed, tmp)
+        }
+        let .Some(p) = s.proj else { return .Err("inactive plugin ${id}") }
+        h.call_ask_query(p, s.states_json, id, method, args_json, at.tick, at.seed, tmp)
+    }
+
+    fn query_rows(
+        s: HookedPluginSet,
+        id: str,
+        method: str,
+        args_json: str,
+        at: world.PluginTick,
+        terrain: world.Terrain,
+        physics: world.Physics,
+        poses: world.Poses,
+    ) -> Result<world.PluginRows, str> {
+        let .Some(h) = s.hooks else { return .Err("inactive plugin ${id}") }
+        let tmp = make_hook_arcade(terrain, physics, poses, at.water_y, at.weather)
+        if s.live_handle != 0u64 {
+            let query = h.session_query_rows
+            return match query(s.live_handle, id.clone(), method.clone(), args_json.clone(), at.tick, at.seed, tmp) {
+                .Ok(answer) => .Ok(answer.owned_rows())
+                .Err(e) => .Err(e.clone())
+            }
+        }
+        let .Some(p) = s.proj else { return .Err("inactive plugin ${id}") }
+        let (size, data) = h.call_ask_query_rows(p, s.states_json, id, method, args_json, at.tick, at.seed, tmp)?
+        world.PluginRows.from_payload(size, data.view_of())
+    }
+
+    fn command(
+        mut s: HookedPluginSet,
+        id: str,
+        method: str,
+        args_json: str,
+        at: world.PluginTick,
+        terrain: world.Terrain,
+        mut physics: world.Physics,
+        mut poses: world.Poses,
+    ) -> Result<str, str> {
+        let .Some(h) = s.hooks else { return .Err("inactive plugin ${id}") }
+        let tmp = make_hook_arcade(terrain, physics, poses, at.water_y, at.weather)
+        if s.live_handle != 0u64 {
+            let out = h.call_session_command(s.live_handle, id, method, args_json, at.tick, at.seed, tmp)?
+            physics = move out.play.physics
+            poses = move out.play.poses
+            return .Ok(move out.extra_json)
+        }
+        let .Some(p) = s.proj else { return .Err("inactive plugin ${id}") }
+        let out = h.call_tell_command(p, s.states_json, id, method, args_json, at.tick, at.seed, tmp)?
+        s.states_json = move out.states_json
+        physics = move out.play.physics
+        poses = move out.play.poses
+        .Ok(move out.extra_json)
+    }
+}
+
+/// Pure-Venom `world.GameplayModule` adapter used by `runner.blood` inside `SimState.step` so
+/// standalone `.venom` scripts, `StillModule` scripts, and SDK behavior projects execute in the
+/// exact same 1:1 `step_pre_scripts_compiled` -> script -> `step_post_scripts(..., run_queries: true)`
+/// pipeline as `WebGameplayModule` in `targets/player-web`.
+priv struct EngineStepModule {
+    proj: world.Project
+    inner: world.VenomScriptModule
+    prev_state_json: str
+    run_behaviors: bool
+    skip_script: bool
+    captured_npc_changes: str
+    captured_queries: str
+    sound_bank: Option<sound.SoundEventBank>
+    sound_timeline_json: str
+    prev_sound_timeline_json: str
+}
+
+impl world.GameplayModule for EngineStepModule {
+    fn abi_tag(m: EngineStepModule) -> world.ScriptAbiTag {
+        world.GameplayModule.abi_tag(m.inner)
+    }
+    fn module_id(m: EngineStepModule) -> str {
+        world.GameplayModule.module_id(m.inner)
+    }
+    fn clone_module(m: EngineStepModule) -> EngineStepModule {
+        EngineStepModule {
+            proj: m.proj.clone_project()
+            inner: world.GameplayModule.clone_module(m.inner)
+            prev_state_json: m.prev_state_json.clone()
+            run_behaviors: m.run_behaviors
+            skip_script: m.skip_script
+            captured_npc_changes: m.captured_npc_changes.clone()
+            captured_queries: m.captured_queries.clone()
+            sound_bank: match m.sound_bank { .Some(b) => .Some(b.clone_bank()), .None => .None }
+            sound_timeline_json: m.sound_timeline_json.clone()
+            prev_sound_timeline_json: m.prev_sound_timeline_json.clone()
+        }
+    }
+    fn snapshot_state_json(m: EngineStepModule) -> str {
+        world.GameplayModule.snapshot_state_json(m.inner)
+    }
+    fn restore_state_json(mut m: EngineStepModule, json: str) -> Result<(), world.ScriptError> {
+        world.GameplayModule.restore_state_json(mut m.inner, json)?;
+        m.prev_state_json = m.inner.state_json.clone()
+        .Ok(())
+    }
+    fn step(mut m: EngineStepModule, mut ctx: world.HookCtx) -> Result<(), world.ScriptError> {
+        world.GameplayModule.step(mut m.inner, mut ctx)
+    }
+    fn on_world_timer(mut m: EngineStepModule, mut ctx: world.HookCtx, timer: world.TimerEvent) -> Result<(), world.ScriptError> {
+        world.GameplayModule.on_world_timer(mut m.inner, mut ctx, timer)
+    }
+    fn on_world_message(mut m: EngineStepModule, mut ctx: world.HookCtx, msg: world.MessageEvent) -> Result<(), world.ScriptError> {
+        world.GameplayModule.on_world_message(mut m.inner, mut ctx, msg)
+    }
+    fn on_behavior_spawn(mut m: EngineStepModule, mn: str, mut ctx: world.HookCtx, mut s: str, p: str) -> Result<(), world.ScriptError> {
+        world.GameplayModule.on_behavior_spawn(mut m.inner, mn, mut ctx, mut s, p)
+    }
+    fn on_behavior_tick(mut m: EngineStepModule, mn: str, mut ctx: world.HookCtx, mut s: str, p: str) -> Result<(), world.ScriptError> {
+        world.GameplayModule.on_behavior_tick(mut m.inner, mn, mut ctx, mut s, p)
+    }
+    fn on_behavior_trigger(mut m: EngineStepModule, mn: str, mut ctx: world.HookCtx, mut s: str, p: str, hit: world.TriggerHit) -> Result<(), world.ScriptError> {
+        world.GameplayModule.on_behavior_trigger(mut m.inner, mn, mut ctx, mut s, p, hit)
+    }
+    fn on_behavior_batch(mut m: EngineStepModule, mn: str, mut ctx: world.HookCtx, mut rows: [world.BehaviorRow]) -> Result<(), world.ScriptError> {
+        world.GameplayModule.on_behavior_batch(mut m.inner, mn, mut ctx, mut rows)
+    }
+    fn on_behavior_message(mut m: EngineStepModule, mn: str, mut ctx: world.HookCtx, mut s: str, p: str, msg: world.MessageEvent) -> Result<(), world.ScriptError> {
+        world.GameplayModule.on_behavior_message(mut m.inner, mn, mut ctx, mut s, p, msg)
+    }
+    fn on_behavior_timer(mut m: EngineStepModule, mn: str, mut ctx: world.HookCtx, mut s: str, p: str, timer: world.TimerEvent) -> Result<(), world.ScriptError> {
+        world.GameplayModule.on_behavior_timer(mut m.inner, mn, mut ctx, mut s, p, timer)
+    }
+    fn on_behavior_destroy(mut m: EngineStepModule, mn: str, mut ctx: world.HookCtx, mut s: str, p: str) -> Result<(), world.ScriptError> {
+        world.GameplayModule.on_behavior_destroy(mut m.inner, mn, mut ctx, mut s, p)
+    }
+    fn is_compiled_program(m: EngineStepModule) -> bool { !m.inner.has_sdk_hooks() }
+    fn step_compiled_program(
+        mut m: EngineStepModule,
+        mut a: world.Arcade,
+        tick: u32,
+        seat: u8,
+        seed: u32,
+        mut events: Vec<world.SimEvent>,
+        mut finish_out: Option<world.MatchEnd>,
+    ) -> Result<bool, str> {
+        m.prev_state_json = m.inner.state_json.clone()
+        m.prev_sound_timeline_json = m.sound_timeline_json.clone()
+        m.captured_npc_changes = ""
+        m.captured_queries = ""
+        if m.skip_script {
+            return .Ok(true)
+        }
+        if m.run_behaviors {
+            step_project_behaviors(m.proj, tick, mut a)?
+        }
+        if m.inner.still {
+            return .Ok(true)
+        }
+        let view = a.make_world_view(tick, seat, seed, .None)
+        let tl_opt: Option<sound.SoundTimeline> = match m.sound_bank {
+            .Some(sb) => {
+                let tl = match sound.SoundTimeline.from_snapshot_json(m.sound_timeline_json) {
+                    .Ok(t) => move t
+                    .Err(_) => sound.SoundTimeline.new()
+                }
+                let clock_json = "{\"tick\":${tick},\"sample\":${tick.to_u64() * 800u64},\"samplesPerTick\":800,\"rate\":48000}"
+                let params_json = tl.parameters_json(sb, tick)
+                let _ = view.controls.input_params.insert("soundClock", move clock_json)
+                let _ = view.controls.input_params.insert("soundParameters", move params_json)
+                .Some(move tl)
+            }
+            .None => .None
+        }
+        let me = world.ActorRef { world_id: a.sdk.world_id.clone(), id: "world", generation: 0u32 }
+        let budget = world.StepBudget.new(world.DEFAULT_GAMEPLAY_MAX_STEPS)
+        let ctx = world.HookCtx.new(move view, "", "", move me, budget)
+        let started = a.metrics.now_ns()
+        if world.GameplayModule.step(mut m.inner, mut ctx) is .Err(e) {
+            m.inner.state_json = m.prev_state_json.clone()
+            m.sound_timeline_json = m.prev_sound_timeline_json.clone()
+            return .Err(e.message())
+        }
+        if a.metrics.enabled {
+            let ended = a.metrics.now_ns()
+            let costs = "{\"instructions\":${ctx.budget.used},\"instructionBudget\":${budget.limit},\"commands\":${ctx.intents.len()}}"
+            a.record_module("world",tick,"step",1u64,"world",started,ended,costs)
+        }
+        a.runtime.npc_world_json = ""
+        a.runtime.queries_json = ""
+        if m.sound_bank is .Some(sb) && tl_opt is .Some(tl) {
+            let tl_cmds = Vec.new<str>()
+            let write = 0u64
+            for ii in 0u64..ctx.intents.len() {
+                let take_for_tl = match ctx.intents[ii] {
+                    .SoundOrder { owner: _, order_json } => {
+                        if sound_order_is_tracked_cursor(order_json, sb) {
+                            false
+                        } else {
+                            tl_cmds.push(order_json.clone())
+                            true
+                        }
+                    }
+                    _ => false
+                }
+                if !take_for_tl {
+                    if write != ii { ctx.intents.swap(write, ii) }
+                    write += 1u64
+                }
+            }
+            ctx.intents.truncate(write)
+            a.apply_intents(ctx.intents.view_of(), tick, mut finish_out)?
+            match tl.step(sb, tick, seed, a.runtime.frozen("audio"), tl_cmds.view_of()) {
+                .Ok(emitted) => {
+                    for ei in 0u64..emitted.len() {
+                        events.push(world.SimEvent.new(tick, "audio", emitted[ei].clone()))
+                    }
+                    m.sound_timeline_json = tl.snapshot_json()
+                }
+                .Err(why) => {
+                    m.inner.state_json = m.prev_state_json.clone()
+                    m.sound_timeline_json = m.prev_sound_timeline_json.clone()
+                    return .Err(why)
+                }
+            }
+        } else {
+            a.apply_intents(ctx.intents.view_of(), tick, mut finish_out)?
+        }
+        m.captured_npc_changes = a.runtime.npc_world_json.clone()
+        m.captured_queries = a.runtime.queries_json.clone()
+        if a.runtime.npc_frame_json.is_empty() { a.runtime.npc_world_json = "" }
+        a.last_steps_used = ctx.budget.used
+        .Ok(true)
+    }
+    fn commit_compiled_program(mut m: EngineStepModule) {
+        m.prev_state_json = m.inner.state_json.clone()
+    }
+    fn rollback_compiled_program(mut m: EngineStepModule) {
+        m.inner.state_json = m.prev_state_json.clone()
+    }
+}
+
+/// Checks and executes a due discrete or streamed level switch before `next_tick`, matching
+/// `world.Run.maybe_switch_level_before_tick` 1:1. Returns `true` if a level switch activated.
+priv fn runner_maybe_switch_level(
+    proj: world.Project,
+    mut play: world.Arcade,
+    next_tick: u32,
+) -> bool {
+    let .Some(play_cfg) = proj.game.play else { return false }
+    let .Some(plan) = play_cfg.levels else { return false }
+    let .Some(lv0) = play.runtime.levels else { return false }
+    let lv = lv0.clone_level()
+    let .Some(req) = lv.loader.pending else { return false }
+    let target_exists = false
+    for si in 0u64..plan.scenes.len() {
+        if plan.scenes[si].id == req.target_level { target_exists = true; break }
+    }
+    if !target_exists && plan.streamed {
+        if lv.grid is .Some(g) {
+            if !(g.find_origin(req.target_level) is .None) { target_exists = true }
+            else if world.stream_parse_cell(req.target_level) is .Some(c) { target_exists = g.exists(c) }
+        } else if plan.build_cell_grid() is .Ok(.Some(g)) {
+            if !(g.find_origin(req.target_level) is .None) { target_exists = true }
+            else if world.stream_parse_cell(req.target_level) is .Some(c) { target_exists = g.exists(c) }
+        }
+    }
+    let is_due = req.directive == .Activate && next_tick >= req.due_tick
+    if !is_due {
+        let _ = lv.loader.poll(next_tick, target_exists)
+        play.runtime.levels = .Some(move lv)
+        return false
+    }
+    let activated: Option<str> = .None
+    let carry = Vec.new<str>()
+    for _ in 0u32..4u32 {
+        if lv.loader.poll(next_tick, target_exists) is .Some(next_lvl) {
+            activated = .Some(move next_lvl)
+            for ci in 0u64..lv.pending_carry.len() { carry.push(lv.pending_carry[ci].clone()) }
+            break
+        }
+        if lv.loader.pending is .None { break }
+    }
+    if activated is .Some(next_lvl) {
+        let saved_play = play.clone_arcade()
+        play.runtime.levels = .Some(move lv)
+        if play.switch_level(proj, next_lvl, carry.view_of(), next_tick) is .Err(why) {
+            play = move saved_play
+            if play.runtime.levels is .Some(lv_err0) {
+                let lv_err = lv_err0.clone_level()
+                lv_err.loader.pending = .None
+                lv_err.loader.phase = .Failed
+                lv_err.loader.last_error = .Some(why)
+                lv_err.pending_carry.clear()
+                play.runtime.levels = .Some(move lv_err)
+            }
+            return false
+        }
+        return true
+    }
+    play.runtime.levels = .Some(move lv)
+    false
+}
+
+priv fn rollback_live_step<M: world.GameplayModule>(
+    mut run: world.Run<M, world.NoPlugins>,
+    move saved_play: world.Arcade,
+    saved_mod: str,
+    saved_tick: u32,
+    saved_orders: u32,
+    move saved_result: Option<world.MatchEnd>,
+    hooks: Option<WorldPluginHooks>,
+    plugin_handle: u64,
+    why: str,
+) -> Result<(), str> {
+    restore_pre_step(mut run, move saved_play, saved_mod)
+    run.state.tick = saved_tick
+    run.state.orders = saved_orders
+    run.state.result = move saved_result
+    if plugin_handle != 0u64 {
+        if hooks is .Some(h) {
+            let _ = h.call_restore_session(plugin_handle, run.state.play.external_native_states_json, run.state.play)
+        }
+    }
+    run.paused_error = .Some(why.clone())
+    .Err(why.clone())
+}
+
+fn step_project_run_one_impl<M: world.GameplayModule>(
+    mut run: world.Run<M, world.NoPlugins>,
+    hooks: Option<WorldPluginHooks>,
+    mut plugin_handle: u64,
+    mut compiled_vec: Vec<EngineCompiledSession>,
+) -> Result<(), str> {
+    if plugin_handle == 0u64 && !run_has_active_scripts_with_hooks(run, hooks) {
+        return run.step()
+    }
+    if !(run.state.result is .None) {
+        return .Err("match_finished")
+    }
+    let .Some(proj) = run.template() else {
+        return run.step()
+    }
+
+    if !compiled_vec.is_empty() { compiled_vec[0u64].select_program(run.applied_programs)? }
+    let observation = run.profile.begin()
+    let next_tick = run.state.tick + 1u32
+    let cmds = run.inputs.at_tick(next_tick)
+
+    let saved_play = run.state.play.clone_arcade()
+    let saved_mod = run.module.snapshot_state_json()
+    let saved_tick = run.state.tick
+    let saved_orders = run.state.orders
+    let saved_result = run.state.result.clone()
+
+    // Read multi-plugin state from `external_native_states_json` (falling back to legacy internal slot).
+    let cur_states_json = run.state.play.external_native_states_json.clone()
+    let legacy_states = take_play_internal_state(mut run.state.play, WORLD_PLUGIN_STATES_KEY)
+    if cur_states_json.is_empty() && !legacy_states.is_empty() {
+        cur_states_json = move legacy_states
+    }
+    run.state.play.external_native_states_json = ""
+    let cur_compiled_save = take_play_internal_state(mut run.state.play, WORLD_PLUGIN_COMPILED_KEY)
+    let cur_sound_timeline = take_play_internal_state(mut run.state.play, WORLD_SOUND_TIMELINE_KEY)
+    let sound_bank_opt = project_sound_event_bank(proj)
+    let next_sound_timeline = cur_sound_timeline.clone()
+
+    let has_plugins = if plugin_handle != 0u64 {
+        true
+    } else {
+        match hooks {
+            .Some(h) => h.has_active(proj)
+            .None => false
+        }
+    }
+    let has_live = false
+    let has_own_water = false
+    let has_npc = false
+    let has_internal_dispatch = false
+    if has_plugins {
+        if hooks is .Some(h) {
+            if plugin_handle == 0u64 {
+                match h.call_open_session(proj, run.state.seed, run.state.play) {
+                    .Ok((opened, init_s)) => {
+                        if opened != 0u64 {
+                            plugin_handle = opened
+                            if !cur_states_json.is_empty() && run.state.tick > 0u32 {
+                                if h.call_restore_session(plugin_handle, cur_states_json, run.state.play) is .Err(why) {
+                                    h.call_close_session(plugin_handle)
+                                    plugin_handle = 0u64
+                                    restore_pre_step(mut run, move saved_play, saved_mod)
+                                    run.paused_error = .Some(why.clone())
+                                    return .Err(move why)
+                                }
+                            } else if cur_states_json.is_empty() {
+                                cur_states_json = move init_s
+                            }
+                        }
+                    }
+                    .Err(why) => {
+                        restore_pre_step(mut run, move saved_play, saved_mod)
+                        run.paused_error = .Some(why.clone())
+                        return .Err(move why)
+                    }
+                }
+            }
+            if plugin_handle != 0u64 {
+                has_live = true
+                has_internal_dispatch = true
+                has_own_water = match h.call_session_meta(plugin_handle, "has_own_water") {
+                    .Ok(ans) => ans == "true"
+                    .Err(_) => false
+                }
+                has_npc = match h.call_session_meta(plugin_handle, "has_npc") {
+                    .Ok(ans) => ans == "true"
+                    .Err(_) => false
+                }
+            } else {
+                if h.call_ask_query(proj, "", "__pe_internal__", "has_dispatch", "", 0u32, run.state.seed, run.state.play) is .Ok(ans) {
+                    has_internal_dispatch = ans == "true"
+                }
+                if cur_states_json.is_empty() {
+                    match h.call_start_project(proj, run.state.seed, run.state.play) {
+                        .Ok(init_s) => { cur_states_json = move init_s }
+                        .Err(why) => {
+                            restore_pre_step(mut run, move saved_play, saved_mod)
+                            run.paused_error = .Some(why.clone())
+                            return .Err(move why)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let is_compiled = project_uses_compiled_pe_frame(proj) && !compiled_vec.is_empty()
+    let script_src = match proj.scripts.get_view(proj.game.rules) {
+        .Some(raw) => raw.to_owned()
+        .None => ""
+    }
+    let is_still_script = !is_compiled && (script_src.is_empty() || world.script_keeps_its_state(script_src) || !is_lone_script(script_src))
+
+    // Apply any due level transition BEFORE scripts and physics (exact 1:1 with `Run.step()`).
+    let level_switched = runner_maybe_switch_level(proj, mut run.state.play, next_tick)
+    if level_switched && has_live {
+        if hooks is .Some(h) {
+            if h.call_refresh_session(plugin_handle, run.state.play) is .Err(why) {
+                return rollback_live_step(
+                    mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                    hooks, plugin_handle, why,
+                )
+            }
+        }
+    }
+
+    // 1. Observe the same linked services for every program, including a still world.
+    observation.cut(if level_switched { "cpu.levelLoad" } else { "cpu.dispatch" })
+    let pre_sensed_npc = false
+    if has_plugins {
+        if hooks is .Some(h) {
+            if has_live {
+                if has_npc {
+                    match h.call_session_pre_script(plugin_handle, proj, next_tick, run.state.seed, run.state.play) {
+                        .Ok(frame_json) => {
+                            if !frame_json.is_empty() {
+                                run.state.play.runtime.npc_frame_json = move frame_json
+                                run.state.play.runtime.npc_world_json = ""
+                                pre_sensed_npc = true
+                            }
+                        }
+                        .Err(why) => {
+                            return rollback_live_step(
+                                mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                                hooks, plugin_handle, why,
+                            )
+                        }
+                    }
+                }
+            } else {
+                match h.call_pre_script(proj, cur_states_json, next_tick, run.state.seed, run.state.play) {
+                    .Ok((next_states, frame_json)) => {
+                        cur_states_json = move next_states
+                        if !frame_json.is_empty() {
+                            if has_internal_dispatch {
+                                run.state.play.runtime.npc_frame_json = move frame_json
+                                run.state.play.runtime.npc_world_json = ""
+                            } else {
+                                run.state.play.runtime.npc_world_json = move frame_json
+                                run.state.play.runtime.spots = pe_codec.SortedMap.new<str>()
+                            }
+                            pre_sensed_npc = true
+                        }
+                    }
+                    .Err(why) => {
+                        restore_pre_step(mut run, move saved_play, saved_mod)
+                        run.paused_error = .Some(why.clone())
+                        return .Err(move why)
+                    }
+                }
+            }
+        }
+    }
+
+    observation.cut("cpu.perception")
+    run.state.play.metrics = move observation
+    let finish_out: Option<world.MatchEnd> = .None
+    let script_npc_changes = ""
+    let script_queries = ""
+    let next_compiled_save = ""
+    let compiled_world_state = ""
+
+    let hooked_plugins = HookedPluginSet.new(
+        if has_plugins { hooks } else { .None },
+        if has_plugins && !has_live { .Some(proj.clone_project()) } else { .None },
+        cur_states_json,
+        run.state.seed,
+        pre_sensed_npc,
+        has_internal_dispatch,
+        if has_live { plugin_handle } else { 0u64 },
+        has_own_water,
+    )
+    let walk = world.WalkGround.none()
+
+    // Loaded guests and JSON games share the same pre and post-script
+    // phases. The saved world above also owns the rollback state of all plugins.
+    let step_events = Vec.new<world.SimEvent>()
+    let step_receipts = Vec.new<world.Receipt>()
+    if is_compiled {
+        if cur_compiled_save.is_empty() {
+            match run.guest_opening(compiled_vec[0u64].initial_save) {
+                .Ok(opening) => cur_compiled_save = move opening
+                .Err(why) => {
+                    return rollback_live_step(
+                        mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                        hooks, if has_live { plugin_handle } else { 0u64 }, why,
+                    )
+                }
+            }
+        }
+        let prepared = match run.state.begin_guest_tick(cmds.view_of()) {
+            .Ok(frame) => move frame
+            .Err(why) => {
+                return rollback_live_step(
+                    mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                    hooks, if has_live { plugin_handle } else { 0u64 }, why,
+                )
+            }
+        }
+        if run.state.play.runtime.frozen("scripts") {
+            next_compiled_save = cur_compiled_save.clone()
+        } else {
+            // The desk stores its world in a typed slot for the duration of a script
+            // call. The host lends the concrete set, keeping its function table outside.
+            let provider = hooked_plugins.hooks ?? WorldPluginHooks.noop()
+            let step = provider.session_script_step
+            match step(
+                provider.filter_bits,
+                hooked_plugins.live_handle,
+                proj,
+                mut hooked_plugins.states_json,
+                mut compiled_vec[0u64],
+                cur_compiled_save,
+                next_tick,
+                run.state.player,
+                run.state.seed,
+                mut run.state.play,
+                mut prepared.events,
+                mut finish_out,
+            ) {
+                .Ok((ws, ns)) => {
+                    compiled_world_state = ws.clone()
+                    next_compiled_save = ns.clone()
+                    let _ = run.module.restore_state_json(compiled_world_state)
+                    script_npc_changes = run.state.play.runtime.npc_world_json.clone()
+                    script_queries = run.state.play.runtime.queries_json.clone()
+                    if run.state.play.runtime.npc_frame_json.is_empty() { run.state.play.runtime.npc_world_json = "" }
+                }
+                .Err(why) => {
+                    let failure = why.clone()
+                    return rollback_live_step(
+                        mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                        hooks, if has_live { plugin_handle } else { 0u64 }, failure,
+                    )
+                }
+            }
+        }
+        run.lend_walk(mut hooked_plugins.walk)
+        let guest_tick = run.state.finish_guest_tick(mut hooked_plugins, move prepared)
+        run.lend_walk(mut hooked_plugins.walk)
+        match guest_tick {
+            .Ok(step_out) => {
+                step_events = move step_out.events
+                step_receipts = move step_out.receipts
+            }
+            .Err(why) => {
+                return rollback_live_step(
+                    mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                    hooks, if has_live { plugin_handle } else { 0u64 }, why,
+                )
+            }
+        }
+    } else {
+        let vmod = if !is_still_script {
+            world.VenomScriptModule.for_script(script_src, proj.game.rules)
+        } else {
+            world.VenomScriptModule.for_script("", "")
+        }
+        vmod.load_behaviors(proj, script_src)
+        if vmod.restore_state_json(saved_mod) is .Err(e) {
+            return rollback_live_step(
+                mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                hooks, if has_live { plugin_handle } else { 0u64 }, e.message(),
+            )
+        }
+        let has_beh = false
+        for ai in 0u64..run.state.play.sdk.actors.len() {
+            if run.state.play.sdk.actors[ai].active && !run.state.play.sdk.actors[ai].bindings.is_empty() {
+                has_beh = true
+                break
+            }
+        }
+        let step_mod = EngineStepModule {
+            proj: proj.clone_project()
+            inner: move vmod
+            prev_state_json: saved_mod.clone()
+            run_behaviors: has_beh
+            skip_script: false
+            captured_npc_changes: ""
+            captured_queries: ""
+            sound_bank: match sound_bank_opt { .Some(b) => .Some(b.clone_bank()), .None => .None }
+            sound_timeline_json: cur_sound_timeline.clone()
+            prev_sound_timeline_json: cur_sound_timeline.clone()
+        }
+        run.lend_walk(mut walk)
+        let script_tick = run.state.step(cmds.view_of(), mut step_mod, mut hooked_plugins, mut walk, run.step_budget)
+        run.lend_walk(mut walk)
+        match script_tick {
+            .Ok(step_out) => {
+                if run.module.restore_state_json(step_mod.snapshot_state_json()) is .Err(e) {
+                    return rollback_live_step(
+                        mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                        hooks, if has_live { plugin_handle } else { 0u64 }, e.message(),
+                    )
+                }
+                script_npc_changes = move step_mod.captured_npc_changes
+                script_queries = move step_mod.captured_queries
+                next_sound_timeline = move step_mod.sound_timeline_json
+                step_events = move step_out.events
+                step_receipts = move step_out.receipts
+            }
+            .Err(why) => {
+                return rollback_live_step(
+                    mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                    hooks, if has_live { plugin_handle } else { 0u64 }, why,
+                )
+            }
+        }
+    }
+
+    if !has_live {
+        cur_states_json = move hooked_plugins.states_json
+    }
+
+    if is_compiled && !compiled_world_state.is_empty() {
+        let _ = run.module.restore_state_json(compiled_world_state)
+    }
+
+    // 3. Post-physics cell streaming and floating-origin shift.
+    if run.state.play.runtime.levels is .Some(lv) && lv.stream is .Some(_) {
+        let shift_before = lv.frame_shift
+        if run.state.play.stream_and_record(proj, next_tick, mut step_events) is .Err(why) {
+            return rollback_live_step(
+                mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                hooks, if has_live { plugin_handle } else { 0u64 }, why,
+            )
+        }
+        if has_plugins {
+            if run.state.play.runtime.levels is .Some(lv_after) {
+                let d0 = (lv_after.frame_shift[0u64] - shift_before[0u64]).to_f32()
+                let d1 = (lv_after.frame_shift[1u64] - shift_before[1u64]).to_f32()
+                let d2 = (lv_after.frame_shift[2u64] - shift_before[2u64]).to_f32()
+                if d0 != 0.0f32 || d1 != 0.0f32 || d2 != 0.0f32 {
+                    if hooks is .Some(h) {
+                        if has_live {
+                            if h.call_session_shift(plugin_handle, [-d0, -d1, -d2]) is .Err(why) {
+                                return rollback_live_step(
+                                    mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                                    hooks, plugin_handle, why,
+                                )
+                            }
+                        } else {
+                            match h.call_shift_all(proj, cur_states_json, run.state.seed, [-d0, -d1, -d2]) {
+                                .Ok(shifted) => { cur_states_json = move shifted }
+                                .Err(why) => {
+                                    return rollback_live_step(
+                                        mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                                        hooks, 0u64, why,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // A plugin can return an independent Arcade value. Retain the
+    // completed proposal until those final consumers have succeeded.
+    let observed = std.mem.replace(mut run.state.play.metrics,world.RuntimeMetrics.empty())
+    // 4. Score deferred spatial queries after physics. The linked commit
+    // has already run before actor edits. Legacy post hooks still own both.
+    if has_plugins {
+        if hooks is .Some(h) {
+            if has_live {
+                if has_npc && script_queries.contains("\"spots\"") {
+                    let arg_jb = JsonOut.with_capacity(256u64)
+                    arg_jb.push_raw("{\"preSensed\":")
+                    arg_jb.push_bool(false)
+                    arg_jb.push_raw(",\"npcChanges\":")
+                    arg_jb.push_str(script_npc_changes)
+                    arg_jb.push_raw(",\"queries\":")
+                    arg_jb.push_str(script_queries)
+                    arg_jb.push_byte(125u8)
+                    match h.call_session_command(
+                        plugin_handle, "__pe_internal__", "npc_finish", arg_jb.into_str(),
+                        next_tick, run.state.seed, run.state.play,
+                    ) {
+                        .Ok(out) => {
+                            run.state.play = move out.play
+                            run.state.play.hits_json = merge_hits_json(run.state.play.hits_json, out.extra_json)
+                        }
+                        .Err(why) => {
+                            return rollback_live_step(
+                                mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                                hooks, plugin_handle, why,
+                            )
+                        }
+                    }
+                }
+                match h.call_session_meta(plugin_handle, "states_json") {
+                    .Ok(encoded) => { cur_states_json = move encoded }
+                    .Err(why) => {
+                        return rollback_live_step(
+                            mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                            hooks, plugin_handle, why,
+                        )
+                    }
+                }
+            } else if has_internal_dispatch {
+                if script_queries.contains("\"spots\"") {
+                    let arg_jb = JsonOut.with_capacity(256u64)
+                    arg_jb.push_raw("{\"preSensed\":")
+                    arg_jb.push_bool(false)
+                    arg_jb.push_raw(",\"npcChanges\":")
+                    arg_jb.push_str(script_npc_changes)
+                    arg_jb.push_raw(",\"queries\":")
+                    arg_jb.push_str(script_queries)
+                    arg_jb.push_byte(125u8)
+                    match h.call_tell_command(
+                        proj, cur_states_json, "__pe_internal__", "npc_finish", arg_jb.into_str(),
+                        next_tick, run.state.seed, run.state.play,
+                    ) {
+                        .Ok(out) => {
+                            cur_states_json = move out.states_json
+                            run.state.play = move out.play
+                            run.state.play.hits_json = merge_hits_json(run.state.play.hits_json, out.extra_json)
+                        }
+                        .Err(why) => {
+                            return rollback_live_step(
+                                mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                                hooks, 0u64, why,
+                            )
+                        }
+                    }
+                }
+            } else {
+                match h.call_post_physics(
+                    proj,
+                    cur_states_json,
+                    next_tick,
+                    run.state.seed,
+                    script_npc_changes,
+                    script_queries,
+                    pre_sensed_npc,
+                    run.state.play,
+                ) {
+                    .Ok(out) => {
+                        cur_states_json = move out.states_json
+                        run.state.play = move out.play
+                        run.state.play.hits_json = merge_hits_json(run.state.play.hits_json, out.extra_json)
+                    }
+                    .Err(why) => {
+                        return rollback_live_step(
+                            mut run, move saved_play, saved_mod, saved_tick, saved_orders, move saved_result,
+                            hooks, 0u64, why,
+                        )
+                    }
+                }
+            }
+        }
+        run.state.play.external_native_states_json = move cur_states_json
+    }
+
+    if is_compiled {
+        put_play_internal_state(mut run.state.play, WORLD_PLUGIN_COMPILED_KEY, next_compiled_save)
+    }
+    if sound_bank_opt is .Some(_) && !next_sound_timeline.is_empty() {
+        put_play_internal_state(mut run.state.play, WORLD_SOUND_TIMELINE_KEY, next_sound_timeline)
+    }
+
+    if finish_out is .Some(me) {
+        run.state.result = .Some(move me)
+    }
+
+    observed.stamp(5u64)
+    // 5. Commit events, receipts, horizon, and periodic checkpoint cache (1:1 with `Run.step()`).
+    run.paused_error = .None
+    for ei in 0u64..step_events.len() {
+        let ev = step_events[ei]
+        run.events.push(world.SimEvent.new(ev.tick, ev.kind, ev.detail))
+    }
+
+    for ri in 0u64..step_receipts.len() {
+        let rc = step_receipts[ri]
+        run.receipts.push(world.Receipt {
+            tick: rc.tick, id: rc.id.clone(), accepted: rc.accepted, reason: rc.reason.clone(),
+        })
+    }
+    if run.state.tick > run.horizon { run.horizon = run.state.tick }
+    if run.state.tick % 60u32 == 0u32 {
+        let has_snap = false
+        for ci in 0u64..run.cache.len() {
+            if run.cache[ci].state.tick == run.state.tick {
+                run.cache[ci] = run.save_snapshot()
+                has_snap = true
+                break
+            }
+        }
+        if !has_snap { run.cache.push(run.save_snapshot()) }
+    }
+    run.profile.finish(next_tick,mut observed)
+    if !run.program_epochs.is_empty() || !run.interventions.is_empty() {
+        let previous = run.applied_programs
+        run.cross_program()?
+        if previous != run.applied_programs && plugin_handle != 0u64 && hooks is .Some(provider) {
+            provider.call_restore_session(plugin_handle, run.state.play.external_native_states_json, run.state.play)?
+        }
+    }
+    .Ok(())
+}
+
+priv fn restore_pre_step<M: world.GameplayModule>(
+    mut run: world.Run<M, world.NoPlugins>,
+    move saved_play: world.Arcade,
+    saved_mod: str,
+) {
+    run.state.play = move saved_play
+    let _ = run.module.restore_state_json(saved_mod)
+}
+
+priv fn step_project_behaviors(proj: world.Project, tick: u32, mut play: world.Arcade) -> Result<(), str> {
+    let beh_scripts = pe_codec.SortedMap.new<str>()
+    let beh_subscribe = pe_codec.SortedMap.new<Vec<str>>()
+    if proj.game.play is .Some(gp) && gp.sdk_json is .Some(sdk_text) {
+        let sdk_v = std.json.Value.parse(sdk_text) catch { _ => empty_object() }
+        if sdk_v.get_view("behaviors") is .Some(.Object { keys, values }) {
+            for i in 0u64..keys.len() {
+                let bname = keys[i].clone()
+                let sc = j_opt_str(values[i], "script") ?? bname.clone()
+                let _ = beh_scripts.insert(bname.clone(), move sc)
+                let subs = Vec.new<str>()
+                if values[i].get_view("subscribe") is .Some(.List { items }) {
+                    for si in 0u64..items.len() {
+                        if items[si].as_str() is .Some(topic) { subs.push(topic) }
+                    }
+                }
+                let _ = beh_subscribe.insert(move bname, move subs)
+            }
+        }
+    }
+    let na = play.sdk.actors.len()
+    for ai in 0u64..na {
+        if !play.sdk.actors[ai].active { continue }
+        let nb = play.sdk.actors[ai].bindings.len()
+        for bi in 0u64..nb {
+            let mod_name = play.sdk.actors[ai].bindings[bi].module.clone()
+            let script_id = beh_scripts.get_cloned(mod_name) ?? mod_name.clone()
+            if proj.scripts.get_view(script_id) is .Some(src_view) {
+                let src = src_view.to_owned()
+                if src.contains("pub fn on_tick(") {
+                    step_pe_frame_on_tick(proj, mod_name, src, tick, ai, bi, beh_subscribe, mut play)?
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Pure-Venom `pe.Own<State, Params>` / `pe.Frame` `on_tick` Evaluator (`caps: []`)
+// ---------------------------------------------------------------------------
+
+priv struct BehEnv {
+    own_var: str
+    frame_var: str
+    actor_idx: u64
+    actor_id: str
+    binding_name: str
+    tick: u32
+    state: std.json.Value
+    params: std.json.Value
+    vars: pe_codec.SortedMap<std.json.Value>
+    structs: pe_codec.SortedMap<std.json.Value>
+    beh_subscribe: pe_codec.SortedMap<Vec<str>>
+    returned: bool
+    steps: u64
+}
+
+priv fn beh_merge_objects(base: std.json.Value, overlay: std.json.Value) -> std.json.Value {
+    let out = if base is .Object { .. } { base.clone() } else { empty_object() }
+    if overlay is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            set_member(mut out, keys[i], values[i].clone())
+        }
+    }
+    out
+}
+
+priv fn beh_clone_subscribe_map(m: pe_codec.SortedMap<Vec<str>>) -> pe_codec.SortedMap<Vec<str>> {
+    let out = pe_codec.SortedMap.new<Vec<str>>()
+    for i in 0u64..m.len() {
+        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(v) {
+            let copy = Vec.with_capacity<str>(v.len())
+            for j in 0u64..v.len() { copy.push(v[j].clone()) }
+            let _ = out.insert(k.to_owned(), move copy)
+        }
+    }
+    out
+}
+
+priv fn step_pe_frame_on_tick(
+    proj: world.Project,
+    _mod_name: str,
+    src: str,
+    tick: u32,
+    ai: u64,
+    bi: u64,
+    beh_subscribe: pe_codec.SortedMap<Vec<str>>,
+    mut play: world.Arcade,
+) -> Result<(), str> {
+    let cleaned = beh_strip_comments(src)
+    let .Some((own_var, frame_var, body)) = beh_extract_on_tick(cleaned) else {
+        return .Ok(())
+    }
+    let structs = beh_parse_structs(cleaned)
+
+    let raw_params = std.json.Value.parse(play.sdk.actors[ai].bindings[bi].params_json) catch { _ => empty_object() }
+    let params = match structs.get_view("Params") {
+        .Some(def_p) => beh_merge_objects(def_p.to_owned(), raw_params)
+        .None => move raw_params
+    }
+    let raw_state = std.json.Value.parse(play.sdk.actors[ai].bindings[bi].state_json) catch { _ => empty_object() }
+    let state = match structs.get_view("State") {
+        .Some(def_s) => beh_merge_objects(def_s.to_owned(), raw_state)
+        .None => move raw_state
+    }
+
+    let env = BehEnv {
+        own_var
+        frame_var
+        actor_idx: ai
+        actor_id: play.sdk.actors[ai].id.clone()
+        binding_name: play.sdk.actors[ai].bindings[bi].name.clone()
+        tick
+        state: move state
+        params: move params
+        vars: pe_codec.SortedMap.new<std.json.Value>()
+        structs: move structs
+        beh_subscribe: beh_clone_subscribe_map(beh_subscribe)
+        returned: false
+        steps: 0u64
+    }
+    beh_exec_block(body, proj, mut env, mut play, 0u32)?
+    play.sdk.actors[ai].bindings[bi].state_json = std.json.encode<std.json.Value>(env.state)
+    .Ok(())
+}
+
+priv fn beh_strip_comments(src: str) -> str {
+    let lines = src.split("\n")
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        let b: [u8] = line
+        let in_str = false
+        let esc = false
+        let end = b.len()
+        let j = 0u64
+        while j < b.len() {
+            let c = b[j]
+            if in_str {
+                if esc { esc = false }
+                else if c == 92u8 { esc = true }
+                else if c == 34u8 { in_str = false }
+            } else {
+                if c == 34u8 { in_str = true }
+                else if c == 47u8 && j + 1u64 < b.len() && b[j + 1u64] == 47u8 {
+                    end = j
+                    break
+                }
+            }
+            j += 1u64
+        }
+        out.push_str(std.text.from_utf8_lossy(b[0u64..end]))
+        out.push_byte(10u8)
+    }
+    out.into_str_lossy()
+}
+
+priv fn beh_is_ident_char(c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+}
+
+priv fn beh_find_substr(hay: [u8], needle: str, from: u64) -> Option<u64> {
+    let nb: [u8] = needle
+    let nlen = nb.len()
+    if nlen == 0u64 { return .Some(from) }
+    if hay.len() < nlen || from > hay.len() - nlen { return .None }
+    let limit = hay.len() - nlen + 1u64
+    for i in from..limit {
+        let ok = true
+        for j in 0u64..nlen {
+            if hay[i + j] != nb[j] { ok = false; break }
+        }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+priv fn beh_match_delim(b: [u8], open_idx: u64, open_ch: u8, close_ch: u8) -> Option<u64> {
+    let depth = 0u64
+    let in_str = false
+    let esc = false
+    let i = open_idx
+    while i < b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == open_ch { depth += 1u64 }
+            else if c == close_ch {
+                if depth == 0u64 { return .None }
+                depth -= 1u64
+                if depth == 0u64 { return .Some(i) }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn beh_match_delim_rev(b: [u8], close_idx: u64, open_ch: u8, close_ch: u8) -> Option<u64> {
+    let depth = 0u64
+    let in_str = false
+    let i = close_idx
+    while true {
+        let c = b[i]
+        if in_str {
+            if c == 34u8 {
+                let bs = 0u64
+                let k = i
+                while k > 0u64 && b[k - 1u64] == 92u8 {
+                    bs += 1u64
+                    k -= 1u64
+                }
+                if bs % 2u64 == 0u64 { in_str = false }
+            }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == close_ch { depth += 1u64 }
+            else if c == open_ch {
+                if depth == 0u64 { return .None }
+                depth -= 1u64
+                if depth == 0u64 { return .Some(i) }
+            }
+        }
+        if i == 0u64 { break }
+        i -= 1u64
+    }
+    .None
+}
+
+priv fn beh_split_top(text: str, sep: u8, also_newline: bool) -> Vec<str> {
+    let b: [u8] = text
+    let out = Vec.new<str>()
+    let start = 0u64
+    let paren = 0u64
+    let bracket = 0u64
+    let brace = 0u64
+    let angle = 0u64
+    let in_str = false
+    let esc = false
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == 40u8 { paren += 1u64 }
+            else if c == 41u8 && paren > 0u64 { paren -= 1u64 }
+            else if c == 91u8 { bracket += 1u64 }
+            else if c == 93u8 && bracket > 0u64 { bracket -= 1u64 }
+            else if c == 123u8 { brace += 1u64 }
+            else if c == 125u8 && brace > 0u64 { brace -= 1u64 }
+            else if c == 60u8 && i > 0u64 && beh_is_ident_char(b[i - 1u64]) { angle += 1u64 }
+            else if c == 62u8 && angle > 0u64 { angle -= 1u64 }
+            else if paren == 0u64 && bracket == 0u64 && brace == 0u64 && angle == 0u64 && (c == sep || (also_newline && c == 10u8)) {
+                let piece = std.text.from_utf8_lossy(b[start..i]).trim()
+                if !piece.is_empty() { out.push(piece) }
+                start = i + 1u64
+            }
+        }
+        i += 1u64
+    }
+    if start < b.len() {
+        let piece = std.text.from_utf8_lossy(b[start..b.len()]).trim()
+        if !piece.is_empty() { out.push(piece) }
+    }
+    out
+}
+
+priv fn beh_parse_structs(cleaned: str) -> pe_codec.SortedMap<std.json.Value> {
+    let out = pe_codec.SortedMap.new<std.json.Value>()
+    let b: [u8] = cleaned
+    let pos = 0u64
+    while pos < b.len() {
+        let .Some(found) = beh_find_substr(b, "struct ", pos) else { break }
+        if found > 0u64 && beh_is_ident_char(b[found - 1u64]) {
+            pos = found + 7u64
+            continue
+        }
+        let name_start = found + 7u64
+        while name_start < b.len() && (b[name_start] == 32u8 || b[name_start] == 9u8) { name_start += 1u64 }
+        let name_end = name_start
+        while name_end < b.len() && beh_is_ident_char(b[name_end]) { name_end += 1u64 }
+        if name_end == name_start {
+            pos = found + 7u64
+            continue
+        }
+        let sname = std.text.from_utf8_lossy(b[name_start..name_end])
+        let brace = name_end
+        while brace < b.len() && b[brace] != 123u8 && b[brace] != 59u8 { brace += 1u64 }
+        if brace >= b.len() || b[brace] != 123u8 {
+            pos = name_end
+            continue
+        }
+        let .Some(close_b) = beh_match_delim(b, brace, 123u8, 125u8) else { break }
+        let body = std.text.from_utf8_lossy(b[(brace + 1u64)..close_b])
+        let fields = beh_split_top(body, 44u8, true)
+        let obj = empty_object()
+        for fi in 0u64..fields.len() {
+            let item = fields[fi].trim()
+            if item.starts_with("pub ") { item = item[4u64..item.len()].trim() }
+            else if item.starts_with("priv ") { item = item[5u64..item.len()].trim() }
+            let ib: [u8] = item
+            let colon = beh_find_top_char(ib, 58u8)
+            if colon is .Some(ci) {
+                let fname = std.text.from_utf8_lossy(ib[0u64..ci]).trim()
+                let rhs = std.text.from_utf8_lossy(ib[(ci + 1u64)..ib.len()]).trim()
+                if fname.is_empty() { continue }
+                let rb: [u8] = rhs
+                let val: std.json.Value = match beh_find_top_assign(rb) {
+                    .Some(eq_i) => {
+                        let def_str = std.text.from_utf8_lossy(rb[(eq_i + 1u64)..rb.len()]).trim()
+                        beh_parse_const_literal(def_str)
+                    }
+                    .None => beh_type_default(rhs)
+                }
+                set_member(mut obj, fname, move val)
+            }
+        }
+        let _ = out.insert(move sname, move obj)
+        pos = close_b + 1u64
+    }
+    out
+}
+
+priv fn beh_type_default(ty_raw: str) -> std.json.Value {
+    let ty = ty_raw.trim()
+    if ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" || ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" {
+        return std.json.Value.from_i64(0i64)
+    }
+    if ty == "f32" || ty == "f64" {
+        return std.json.Value.from_f64(0.0)
+    }
+    if ty == "bool" {
+        return std.json.Value.Bool { value: false }
+    }
+    if ty == "str" {
+        return text_value("")
+    }
+    if ty.starts_with("Vec<") || ty.starts_with("[") {
+        return list_value(Vec.new<std.json.Value>())
+    }
+    if ty.starts_with("Option<") {
+        return std.json.Value.Null
+    }
+    empty_object()
+}
+
+priv fn beh_parse_const_literal(s_raw: str) -> std.json.Value {
+    let s = s_raw.trim()
+    if s == "true" { return std.json.Value.Bool { value: true } }
+    if s == "false" { return std.json.Value.Bool { value: false } }
+    if s == ".None" || s == "null" { return std.json.Value.Null }
+    if s == "[]" { return list_value(Vec.new<std.json.Value>()) }
+    if s.starts_with("\"") && s.ends_with("\"") && s.len() >= 2u64 {
+        return text_value(beh_unescape_str(s[1u64..(s.len() - 1u64)]))
+    }
+    if beh_try_parse_number(s) is .Some(nv) { return nv }
+    std.json.Value.Null
+}
+
+priv fn beh_extract_on_tick(cleaned: str) -> Option<(str, str, str)> {
+    let b: [u8] = cleaned
+    let .Some(idx) = beh_find_substr(b, "pub fn on_tick(", 0u64) else { return .None }
+    let open_p = idx + 14u64
+    let .Some(close_p) = beh_match_delim(b, open_p, 40u8, 41u8) else { return .None }
+    let params_str = std.text.from_utf8_lossy(b[(open_p + 1u64)..close_p])
+    let own_var = "me"
+    let frame_var = "f"
+    let parts = beh_split_top(params_str, 44u8, false)
+    for i in 0u64..parts.len() {
+        let pb: [u8] = parts[i]
+        if beh_find_top_char(pb, 58u8) is .Some(ci) {
+            let lhs = std.text.from_utf8_lossy(pb[0u64..ci]).trim()
+            let rhs = std.text.from_utf8_lossy(pb[(ci + 1u64)..pb.len()]).trim()
+            if lhs.starts_with("mut ") { lhs = lhs[4u64..lhs.len()].trim() }
+            if lhs.starts_with("move ") { lhs = lhs[5u64..lhs.len()].trim() }
+            if rhs.contains("Own") { own_var = lhs }
+            else if rhs.contains("Frame") { frame_var = lhs }
+        }
+    }
+    let brace = close_p + 1u64
+    while brace < b.len() && b[brace] != 123u8 { brace += 1u64 }
+    if brace >= b.len() { return .None }
+    let .Some(close_b) = beh_match_delim(b, brace, 123u8, 125u8) else { return .None }
+    let body = std.text.from_utf8_lossy(b[(brace + 1u64)..close_b])
+    .Some((own_var, frame_var, body))
+}
+
+priv fn beh_find_top_char(b: [u8], target: u8) -> Option<u64> {
+    let paren = 0u64
+    let bracket = 0u64
+    let brace = 0u64
+    let in_str = false
+    let esc = false
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if paren == 0u64 && bracket == 0u64 && brace == 0u64 && c == target {
+                return .Some(i)
+            }
+            else if c == 40u8 { paren += 1u64 }
+            else if c == 41u8 && paren > 0u64 { paren -= 1u64 }
+            else if c == 91u8 { bracket += 1u64 }
+            else if c == 93u8 && bracket > 0u64 { bracket -= 1u64 }
+            else if c == 123u8 { brace += 1u64 }
+            else if c == 125u8 && brace > 0u64 { brace -= 1u64 }
+        }
+    }
+    .None
+}
+
+priv fn beh_find_top_assign(b: [u8]) -> Option<u64> {
+    let paren = 0u64
+    let bracket = 0u64
+    let brace = 0u64
+    let in_str = false
+    let esc = false
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == 40u8 { paren += 1u64 }
+            else if c == 41u8 && paren > 0u64 { paren -= 1u64 }
+            else if c == 91u8 { bracket += 1u64 }
+            else if c == 93u8 && bracket > 0u64 { bracket -= 1u64 }
+            else if c == 123u8 { brace += 1u64 }
+            else if c == 125u8 && brace > 0u64 { brace -= 1u64 }
+            else if paren == 0u64 && bracket == 0u64 && brace == 0u64 && c == 61u8 {
+                let prev = if i > 0u64 { b[i - 1u64] } else { 0u8 }
+                let next = if i + 1u64 < b.len() { b[i + 1u64] } else { 0u8 }
+                if prev != 61u8 && prev != 33u8 && prev != 60u8 && prev != 62u8 && next != 61u8 && next != 62u8 {
+                    return .Some(i)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn beh_next_is_else(b: [u8], from: u64) -> bool {
+    let i = from
+    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8) { i += 1u64 }
+    if i + 4u64 > b.len() { return false }
+    if b[i] != 101u8 || b[i + 1u64] != 108u8 || b[i + 2u64] != 115u8 || b[i + 3u64] != 101u8 { return false }
+    if i + 4u64 == b.len() { return true }
+    !beh_is_ident_char(b[i + 4u64])
+}
+
+priv fn beh_split_statements(block: str) -> Vec<str> {
+    let b: [u8] = block
+    let out = Vec.new<str>()
+    let start = 0u64
+    let paren = 0u64
+    let bracket = 0u64
+    let brace = 0u64
+    let in_str = false
+    let esc = false
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == 40u8 { paren += 1u64 }
+            else if c == 41u8 && paren > 0u64 { paren -= 1u64 }
+            else if c == 91u8 { bracket += 1u64 }
+            else if c == 93u8 && bracket > 0u64 { bracket -= 1u64 }
+            else if c == 123u8 { brace += 1u64 }
+            else if c == 125u8 && brace > 0u64 { brace -= 1u64 }
+            else if paren == 0u64 && bracket == 0u64 && brace == 0u64 && (c == 59u8 || c == 10u8) {
+                if !beh_next_is_else(b, i + 1u64) {
+                    let piece = std.text.from_utf8_lossy(b[start..i]).trim()
+                    if !piece.is_empty() { out.push(piece) }
+                    start = i + 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    if start < b.len() {
+        let piece = std.text.from_utf8_lossy(b[start..b.len()]).trim()
+        if !piece.is_empty() { out.push(piece) }
+    }
+    out
+}
+
+priv fn beh_exec_block(
+    block: str,
+    proj: world.Project,
+    mut env: BehEnv,
+    mut play: world.Arcade,
+    depth: u32,
+) -> Result<(), str> {
+    if depth > 48u32 { return .Err("behavior recursion depth exceeded") }
+    let stmts = beh_split_statements(block)
+    for i in 0u64..stmts.len() {
+        if env.returned { return .Ok(()) }
+        beh_exec_stmt(stmts[i], proj, mut env, mut play, depth + 1u32)?
+    }
+    .Ok(())
+}
+
+priv fn beh_eval_block_expr(
+    block: str,
+    proj: world.Project,
+    mut env: BehEnv,
+    mut play: world.Arcade,
+    depth: u32,
+) -> Result<std.json.Value, str> {
+    if depth > 48u32 { return .Err("behavior recursion depth exceeded") }
+    let stmts = beh_split_statements(block)
+    if stmts.is_empty() { return .Ok(std.json.Value.Null) }
+    for i in 0u64..(stmts.len() - 1u64) {
+        if env.returned { return .Ok(std.json.Value.Null) }
+        beh_exec_stmt(stmts[i], proj, mut env, mut play, depth + 1u32)?
+    }
+    if env.returned { return .Ok(std.json.Value.Null) }
+    beh_eval_expr(stmts[stmts.len() - 1u64], proj, mut env, mut play, depth + 1u32)
+}
+
+priv fn beh_split_if_clause(s: str) -> Option<(str, str, str)> {
+    if !s.starts_with("if ") { return .None }
+    let rest = s[3u64..s.len()]
+    let rb: [u8] = rest
+    let .Some(open_b) = beh_find_top_char(rb, 123u8) else { return .None }
+    let .Some(close_b) = beh_match_delim(rb, open_b, 123u8, 125u8) else { return .None }
+    let cond = std.text.from_utf8_lossy(rb[0u64..open_b]).trim()
+    let then_body = std.text.from_utf8_lossy(rb[(open_b + 1u64)..close_b])
+    let after = std.text.from_utf8_lossy(rb[(close_b + 1u64)..rb.len()]).trim()
+    .Some((cond, then_body, after))
+}
+
+priv fn beh_exec_stmt(
+    stmt_raw: str,
+    proj: world.Project,
+    mut env: BehEnv,
+    mut play: world.Arcade,
+    depth: u32,
+) -> Result<(), str> {
+    if env.returned { return .Ok(()) }
+    env.steps += 1u64
+    if env.steps > 100000u64 { return .Err("behavior step budget exceeded") }
+    let s = stmt_raw.trim()
+    if s.is_empty() { return .Ok(()) }
+
+    if s == "return" || s.starts_with("return ") {
+        env.returned = true
+        return .Ok(())
+    }
+
+    if s.starts_with("let ") {
+        let rest = s[4u64..s.len()].trim()
+        let rb: [u8] = rest
+        let .Some(eq_i) = beh_find_top_assign(rb) else { return .Ok(()) }
+        let lhs_raw = std.text.from_utf8_lossy(rb[0u64..eq_i]).trim()
+        let rhs_raw = std.text.from_utf8_lossy(rb[(eq_i + 1u64)..rb.len()]).trim()
+        if lhs_raw.starts_with("mut ") { lhs_raw = lhs_raw[4u64..lhs_raw.len()].trim() }
+        let lb: [u8] = lhs_raw
+        let vname = match beh_find_top_char(lb, 58u8) {
+            .Some(ci) => std.text.from_utf8_lossy(lb[0u64..ci]).trim()
+            .None => lhs_raw.clone()
+        }
+        let val = beh_eval_expr(rhs_raw, proj, mut env, mut play, depth + 1u32)?
+        if vname != "_" && !vname.is_empty() {
+            let _ = env.vars.insert(move vname, move val)
+        }
+        return .Ok(())
+    }
+
+    if s.starts_with("if ") {
+        if beh_split_if_clause(s) is .Some((cond, then_body, after)) {
+            let cv = beh_eval_expr(cond, proj, mut env, mut play, depth + 1u32)?
+            if beh_is_truthy(cv) {
+                return beh_exec_block(then_body, proj, mut env, mut play, depth + 1u32)
+            }
+            if after.starts_with("else") {
+                let tail = after[4u64..after.len()].trim()
+                if tail.starts_with("if ") {
+                    return beh_exec_stmt(tail, proj, mut env, mut play, depth + 1u32)
+                }
+                let tb: [u8] = tail
+                if tb.len() >= 2u64 && tb[0u64] == 123u8 {
+                    if beh_match_delim(tb, 0u64, 123u8, 125u8) is .Some(end_b) {
+                        let else_body = std.text.from_utf8_lossy(tb[1u64..end_b])
+                        return beh_exec_block(else_body, proj, mut env, mut play, depth + 1u32)
+                    }
+                }
+            }
+            return .Ok(())
+        }
+    }
+
+    if s.starts_with("for ") {
+        let rest = s[4u64..s.len()]
+        let rb: [u8] = rest
+        if beh_find_top_char(rb, 123u8) is .Some(open_b) {
+            if beh_match_delim(rb, open_b, 123u8, 125u8) is .Some(close_b) {
+                let header = std.text.from_utf8_lossy(rb[0u64..open_b]).trim()
+                let loop_body = std.text.from_utf8_lossy(rb[(open_b + 1u64)..close_b])
+                let hb: [u8] = header
+                if beh_find_substr(hb, " in ", 0u64) is .Some(in_i) {
+                    let vname = std.text.from_utf8_lossy(hb[0u64..in_i]).trim()
+                    let range_s = std.text.from_utf8_lossy(hb[(in_i + 4u64)..hb.len()]).trim()
+                    let rnb: [u8] = range_s
+                    if beh_find_substr(rnb, "..", 0u64) is .Some(dots_i) {
+                        let lo_s = std.text.from_utf8_lossy(rnb[0u64..dots_i]).trim()
+                        let hi_s = std.text.from_utf8_lossy(rnb[(dots_i + 2u64)..rnb.len()]).trim()
+                        let lo = beh_as_i64(beh_eval_expr(lo_s, proj, mut env, mut play, depth + 1u32)?)
+                        let hi = beh_as_i64(beh_eval_expr(hi_s, proj, mut env, mut play, depth + 1u32)?)
+                        let cur = lo
+                        while cur < hi {
+                            if env.returned { break }
+                            env.steps += 1u64
+                            if env.steps > 100000u64 { return .Err("behavior step budget exceeded") }
+                            if vname != "_" { let _ = env.vars.insert(vname.clone(), std.json.Value.from_i64(cur)) }
+                            beh_exec_block(loop_body, proj, mut env, mut play, depth + 1u32)?
+                            cur += 1i64
+                        }
+                        return .Ok(())
+                    }
+                }
+            }
+        }
+    }
+
+    // Compound assignment (`+=`, `-=`, `*=`, `/=`) or plain assignment (`=`)
+    let sb: [u8] = s
+    if beh_find_top_assign(sb) is .Some(eq_i) {
+        let prev = if eq_i > 0u64 { sb[eq_i - 1u64] } else { 0u8 }
+        let is_compound = prev == 43u8 || prev == 45u8 || prev == 42u8 || prev == 47u8
+        let lhs_end = if is_compound { eq_i - 1u64 } else { eq_i }
+        let lhs = std.text.from_utf8_lossy(sb[0u64..lhs_end]).trim()
+        let rhs = std.text.from_utf8_lossy(sb[(eq_i + 1u64)..sb.len()]).trim()
+        let rval = beh_eval_expr(rhs, proj, mut env, mut play, depth + 1u32)?
+        let new_val = if is_compound {
+            let cur = beh_eval_expr(lhs, proj, mut env, mut play, depth + 1u32)?
+            let op_s = if prev == 43u8 { "+" } else if prev == 45u8 { "-" } else if prev == 42u8 { "*" } else { "/" }
+            beh_binary_op(op_s, cur, rval)?
+        } else {
+            move rval
+        }
+        beh_assign_path(lhs, move new_val, mut env)
+        return .Ok(())
+    }
+
+    let _ = beh_eval_expr(s, proj, mut env, mut play, depth + 1u32)?
+    .Ok(())
+}
+
+priv fn beh_set_nested(obj: std.json.Value, path: [str], move val: std.json.Value) -> std.json.Value {
+    if path.len() == 0u64 { return move val }
+    let cur = if obj is .Object { .. } { obj.clone() } else { empty_object() }
+    if path.len() == 1u64 {
+        set_member(mut cur, path[0u64], move val)
+        return cur
+    }
+    let child = match cur.get_view(path[0u64]) {
+        .Some(c) => c.to_owned()
+        .None => empty_object()
+    }
+    let updated = beh_set_nested(child, path[1u64..path.len()], move val)
+    set_member(mut cur, path[0u64], move updated)
+    cur
+}
+
+priv fn beh_assign_path(lhs: str, move val: std.json.Value, mut env: BehEnv) {
+    let state_root = "${env.own_var}.state"
+    let state_prefix = "${state_root}."
+    if lhs == state_root {
+        env.state = move val
+        return
+    }
+    if lhs.starts_with(state_prefix) {
+        let sub = lhs[state_prefix.len()..lhs.len()].clone()
+        let parts = sub.split(".")
+        env.state = beh_set_nested(env.state, parts.view_of(), move val)
+        return
+    }
+    if !lhs.contains(".") {
+        let _ = env.vars.insert(lhs.clone(), move val)
+        return
+    }
+    let parts = lhs.split(".")
+    let root = parts[0u64]
+    let cur = match env.vars.get_view(root) { .Some(v) => v.to_owned(), .None => empty_object() }
+    let updated = beh_set_nested(cur, parts.view_of()[1u64..parts.len()], move val)
+    let _ = env.vars.insert(root.clone(), move updated)
+}
+
+priv fn beh_is_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Bool { value } => value
+        .Null => false
+        .Number { .. } => (v.as_f64() ?? 0.0) != 0.0
+        .Str { value } => !value.is_empty() && value != "false" && value != "0"
+        _ => true
+    }
+}
+
+priv fn beh_as_i64(v: std.json.Value) -> i64 {
+    if v.as_i64() is .Some(n) { return n }
+    if v.as_u64() is .Some(u) { return u.to_i64() }
+    if v.as_f64() is .Some(f) { return f.to_i64() }
+    if v is .Bool { value } { return if value { 1i64 } else { 0i64 } }
+    0i64
+}
+
+priv fn beh_as_f64(v: std.json.Value) -> f64 {
+    if v.as_f64() is .Some(f) { return f }
+    if v.as_i64() is .Some(n) { return n.to_f64() }
+    if v.as_u64() is .Some(u) { return u.to_f64() }
+    if v is .Bool { value } { return if value { 1.0 } else { 0.0 } }
+    0.0
+}
+
+priv fn beh_val_to_display_str(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone()
+        .Bool { value } => if value { "true" } else { "false" }
+        .Null => "null"
+        .Number { value } => value.text.clone()
+        _ => std.json.encode<std.json.Value>(v)
+    }
+}
+
+priv fn beh_values_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    if a is .Null && b is .Null { return true }
+    if a is .Bool { value: av } && b is .Bool { value: bv } { return av == bv }
+    if a is .Str { value: av } && b is .Str { value: bv } { return av == bv }
+    if a.as_i64() is .Some(ai) && b.as_i64() is .Some(bi) { return ai == bi }
+    if a.as_f64() is .Some(af) && b.as_f64() is .Some(bf) { return std.f64.abs(af - bf) <= 1.0e-9 }
+    std.json.encode<std.json.Value>(a) == std.json.encode<std.json.Value>(b)
+}
+
+priv fn beh_binary_op(op: str, a: std.json.Value, b: std.json.Value) -> Result<std.json.Value, str> {
+    if op == "+" {
+        if a is .Str { value: as_ } && b is .Str { value: bs } {
+            return .Ok(text_value("${as_}${bs}"))
+        }
+        if a.as_i64() is .Some(ai) && b.as_i64() is .Some(bi) {
+            return .Ok(std.json.Value.from_i64(ai + bi))
+        }
+        return .Ok(std.json.Value.from_f64(beh_as_f64(a) + beh_as_f64(b)))
+    }
+    if op == "-" {
+        if a.as_i64() is .Some(ai) && b.as_i64() is .Some(bi) {
+            return .Ok(std.json.Value.from_i64(ai - bi))
+        }
+        return .Ok(std.json.Value.from_f64(beh_as_f64(a) - beh_as_f64(b)))
+    }
+    if op == "*" {
+        if a.as_i64() is .Some(ai) && b.as_i64() is .Some(bi) {
+            return .Ok(std.json.Value.from_i64(ai * bi))
+        }
+        return .Ok(std.json.Value.from_f64(beh_as_f64(a) * beh_as_f64(b)))
+    }
+    if op == "/" {
+        if a.as_i64() is .Some(ai) && b.as_i64() is .Some(bi) {
+            if bi == 0i64 { return .Err("behavior integer division by zero") }
+            return .Ok(std.json.Value.from_i64(ai / bi))
+        }
+        let bf = beh_as_f64(b)
+        if bf == 0.0 { return .Err("behavior division by zero") }
+        return .Ok(std.json.Value.from_f64(beh_as_f64(a) / bf))
+    }
+    if op == "%" {
+        let bi = beh_as_i64(b)
+        if bi == 0i64 { return .Err("behavior modulo by zero") }
+        return .Ok(std.json.Value.from_i64(beh_as_i64(a) % bi))
+    }
+    .Err("unsupported behavior operator '${op}'")
+}
+
+priv fn beh_is_generic_lt(b: [u8], lt_idx: u64) -> Option<u64> {
+    if lt_idx == 0u64 || !beh_is_ident_char(b[lt_idx - 1u64]) { return .None }
+    let depth = 0u64
+    let i = lt_idx
+    while i < b.len() {
+        let c = b[i]
+        if c == 60u8 { depth += 1u64 }
+        else if c == 62u8 {
+            if depth == 0u64 { return .None }
+            depth -= 1u64
+            if depth == 0u64 {
+                let k = i + 1u64
+                while k < b.len() && b[k] == 32u8 { k += 1u64 }
+                if k < b.len() && b[k] == 40u8 { return .Some(i) }
+                return .None
+            }
+        } else if !(beh_is_ident_char(c) || c == 44u8 || c == 32u8 || c == 46u8 || c == 91u8 || c == 93u8 || c == 59u8) {
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn beh_find_top_pair(b: [u8], c0: u8, c1: u8) -> Option<u64> {
+    let paren = 0u64
+    let bracket = 0u64
+    let brace = 0u64
+    let in_str = false
+    let esc = false
+    let i = 0u64
+    while i + 1u64 < b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == 40u8 { paren += 1u64 }
+            else if c == 41u8 && paren > 0u64 { paren -= 1u64 }
+            else if c == 91u8 { bracket += 1u64 }
+            else if c == 93u8 && bracket > 0u64 { bracket -= 1u64 }
+            else if c == 123u8 { brace += 1u64 }
+            else if c == 125u8 && brace > 0u64 { brace -= 1u64 }
+            else if paren == 0u64 && bracket == 0u64 && brace == 0u64 && c == c0 && b[i + 1u64] == c1 {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn beh_find_top_cmp(b: [u8]) -> Option<(u64, u64, str)> {
+    let paren = 0u64
+    let bracket = 0u64
+    let brace = 0u64
+    let in_str = false
+    let esc = false
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == 40u8 { paren += 1u64 }
+            else if c == 41u8 && paren > 0u64 { paren -= 1u64 }
+            else if c == 91u8 { bracket += 1u64 }
+            else if c == 93u8 && bracket > 0u64 { bracket -= 1u64 }
+            else if c == 123u8 { brace += 1u64 }
+            else if c == 125u8 && brace > 0u64 { brace -= 1u64 }
+            else if paren == 0u64 && bracket == 0u64 && brace == 0u64 {
+                if c == 60u8 {
+                    if beh_is_generic_lt(b, i) is .Some(end_g) {
+                        i = end_g + 1u64
+                        continue
+                    }
+                }
+                let next = if i + 1u64 < b.len() { b[i + 1u64] } else { 0u8 }
+                if c == 61u8 && next == 61u8 { return .Some((i, 2u64, "==")) }
+                if c == 33u8 && next == 61u8 { return .Some((i, 2u64, "!=")) }
+                if c == 60u8 && next == 61u8 { return .Some((i, 2u64, "<=")) }
+                if c == 62u8 && next == 61u8 { return .Some((i, 2u64, ">=")) }
+                if c == 60u8 { return .Some((i, 1u64, "<")) }
+                if c == 62u8 && (i == 0u64 || b[i - 1u64] != 61u8) { return .Some((i, 1u64, ">")) }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn beh_prev_non_ws(b: [u8], before: u64) -> u8 {
+    let i = before
+    while i > 0u64 {
+        i -= 1u64
+        let c = b[i]
+        if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 { return c }
+    }
+    0u8
+}
+
+priv fn beh_find_top_add_sub(b: [u8]) -> Option<(u64, u8)> {
+    let paren = 0u64
+    let bracket = 0u64
+    let brace = 0u64
+    let in_str = false
+    let esc = false
+    let found: Option<(u64, u8)> = .None
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == 40u8 { paren += 1u64 }
+            else if c == 41u8 && paren > 0u64 { paren -= 1u64 }
+            else if c == 91u8 { bracket += 1u64 }
+            else if c == 93u8 && bracket > 0u64 { bracket -= 1u64 }
+            else if c == 123u8 { brace += 1u64 }
+            else if c == 125u8 && brace > 0u64 { brace -= 1u64 }
+            else if paren == 0u64 && bracket == 0u64 && brace == 0u64 && (c == 43u8 || c == 45u8) {
+                let p = beh_prev_non_ws(b, i)
+                let is_unary = p == 0u8 || p == 40u8 || p == 91u8 || p == 123u8 || p == 44u8 || p == 58u8 || p == 61u8 || p == 43u8 || p == 45u8 || p == 42u8 || p == 47u8 || p == 37u8 || p == 33u8 || p == 38u8 || p == 124u8 || p == 60u8 || p == 62u8 || p == 63u8
+                let is_sci = i > 1u64 && (b[i - 1u64] == 101u8 || b[i - 1u64] == 69u8) && (b[i - 2u64] >= 48u8 && b[i - 2u64] <= 57u8)
+                if !is_unary && !is_sci {
+                    found = .Some((i, c))
+                }
+            }
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn beh_find_top_mul_div(b: [u8]) -> Option<(u64, u8)> {
+    let paren = 0u64
+    let bracket = 0u64
+    let brace = 0u64
+    let in_str = false
+    let esc = false
+    let found: Option<(u64, u8)> = .None
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == 40u8 { paren += 1u64 }
+            else if c == 41u8 && paren > 0u64 { paren -= 1u64 }
+            else if c == 91u8 { bracket += 1u64 }
+            else if c == 93u8 && bracket > 0u64 { bracket -= 1u64 }
+            else if c == 123u8 { brace += 1u64 }
+            else if c == 125u8 && brace > 0u64 { brace -= 1u64 }
+            else if paren == 0u64 && bracket == 0u64 && brace == 0u64 && (c == 42u8 || c == 47u8 || c == 37u8) {
+                found = .Some((i, c))
+            }
+        }
+    }
+    found
+}
+
+priv fn beh_find_last_top_dot(b: [u8]) -> Option<u64> {
+    let paren = 0u64
+    let bracket = 0u64
+    let brace = 0u64
+    let in_str = false
+    let esc = false
+    let found: Option<u64> = .None
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == 40u8 { paren += 1u64 }
+            else if c == 41u8 && paren > 0u64 { paren -= 1u64 }
+            else if c == 91u8 { bracket += 1u64 }
+            else if c == 93u8 && bracket > 0u64 { bracket -= 1u64 }
+            else if c == 123u8 { brace += 1u64 }
+            else if c == 125u8 && brace > 0u64 { brace -= 1u64 }
+            else if paren == 0u64 && bracket == 0u64 && brace == 0u64 && c == 46u8 {
+                if i > 0u64 && i + 1u64 < b.len() && !(b[i - 1u64] >= 48u8 && b[i - 1u64] <= 57u8 && b[i + 1u64] >= 48u8 && b[i + 1u64] <= 57u8) {
+                    found = .Some(i)
+                }
+            }
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn beh_try_parse_number(s_raw: str) -> Option<std.json.Value> {
+    let s = s_raw.trim()
+    let b: [u8] = s
+    if b.is_empty() { return .None }
+    let start = if b[0u64] == 45u8 && b.len() > 1u64 { 1u64 } else { 0u64 }
+    if !(b[start] >= 48u8 && b[start] <= 57u8) { return .None }
+
+    let is_float = false
+    let end = b.len()
+    for suf in ["u64", "u32", "u16", "u8", "i64", "i32", "i16", "i8"] {
+        if s.ends_with(suf) && s.len() > suf.len() {
+            end = s.len() - suf.len()
+            break
+        }
+    }
+    if end == b.len() {
+        for suf in ["f64", "f32"] {
+            if s.ends_with(suf) && s.len() > suf.len() {
+                end = s.len() - suf.len()
+                is_float = true
+                break
+            }
+        }
+    }
+    let clean = std.bytes.Bytes.with_capacity(end)
+    for i in 0u64..end {
+        let c = b[i]
+        if c == 95u8 { continue }
+        if c == 46u8 || c == 101u8 || c == 69u8 { is_float = true }
+        else if !(c >= 48u8 && c <= 57u8) && !(i == 0u64 && c == 45u8) && !(c == 45u8 || c == 43u8) {
+            return .None
+        }
+        clean.push_byte(c)
+    }
+    let num_s = clean.into_str_lossy()
+    if is_float {
+        let fv = std.num.parse_f64(num_s) catch { _ => return .None }
+        return .Some(std.json.Value.from_f64(fv))
+    }
+    let iv = std.num.parse_i64(num_s) catch { _ => return .None }
+    .Some(std.json.Value.from_i64(iv))
+}
+
+priv fn beh_unescape_str(raw: str) -> str {
+    let b: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 92u8 && i + 1u64 < b.len() {
+            let n = b[i + 1u64]
+            if n == 110u8 { out.push_byte(10u8) }
+            else if n == 116u8 { out.push_byte(9u8) }
+            else if n == 114u8 { out.push_byte(13u8) }
+            else { out.push_byte(n) }
+            i += 2u64
+        } else {
+            out.push_byte(b[i])
+            i += 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn beh_eval_string_literal(
+    inner: str,
+    proj: world.Project,
+    mut env: BehEnv,
+    mut play: world.Arcade,
+    depth: u32,
+) -> Result<std.json.Value, str> {
+    let b: [u8] = inner
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 92u8 && i + 1u64 < b.len() {
+            let n = b[i + 1u64]
+            if n == 110u8 { out.push_byte(10u8) }
+            else if n == 116u8 { out.push_byte(9u8) }
+            else if n == 114u8 { out.push_byte(13u8) }
+            else { out.push_byte(n) }
+            i += 2u64
+        } else if b[i] == 36u8 && i + 1u64 < b.len() && b[i + 1u64] == 123u8 {
+            if beh_match_delim(b, i + 1u64, 123u8, 125u8) is .Some(end_b) {
+                let sub = std.text.from_utf8_lossy(b[(i + 2u64)..end_b])
+                let v = beh_eval_expr(sub, proj, mut env, mut play, depth + 1u32)?
+                out.push_str(beh_val_to_display_str(v))
+                i = end_b + 1u64
+            } else {
+                out.push_byte(b[i])
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b[i])
+            i += 1u64
+        }
+    }
+    .Ok(text_value(out.into_str_lossy()))
+}
+
+priv fn beh_is_struct_name(prefix: str) -> bool {
+    let s = prefix.trim()
+    if s.is_empty() || s == "if" || s == "else" || s == "match" || s == "for" || s == "while" { return false }
+    let parts = s.split(".")
+    let last = parts[parts.len() - 1u64]
+    let lb: [u8] = last
+    if lb.is_empty() || !(lb[0u64] >= 65u8 && lb[0u64] <= 90u8) { return false }
+    for i in 0u64..lb.len() {
+        if !beh_is_ident_char(lb[i]) { return false }
+    }
+    true
+}
+
+priv fn beh_eval_expr(
+    expr_raw: str,
+    proj: world.Project,
+    mut env: BehEnv,
+    mut play: world.Arcade,
+    depth: u32,
+) -> Result<std.json.Value, str> {
+    if depth > 48u32 { return .Err("behavior expression depth exceeded") }
+    env.steps += 1u64
+    if env.steps > 100000u64 { return .Err("behavior step budget exceeded") }
+    let s = expr_raw.trim()
+    if s.is_empty() { return .Ok(std.json.Value.Null) }
+
+    // 0. Expression-level `if <cond> { ... } else { ... }`
+    if s.starts_with("if ") {
+        if beh_split_if_clause(s) is .Some((cond, then_body, after)) {
+            let cv = beh_eval_expr(cond, proj, mut env, mut play, depth + 1u32)?
+            if beh_is_truthy(cv) {
+                return beh_eval_block_expr(then_body, proj, mut env, mut play, depth + 1u32)
+            }
+            if after.starts_with("else") {
+                let tail = after[4u64..after.len()].trim()
+                if tail.starts_with("if ") {
+                    return beh_eval_expr(tail, proj, mut env, mut play, depth + 1u32)
+                }
+                let tb: [u8] = tail
+                if tb.len() >= 2u64 && tb[0u64] == 123u8 {
+                    if beh_match_delim(tb, 0u64, 123u8, 125u8) is .Some(end_b) {
+                        let else_body = std.text.from_utf8_lossy(tb[1u64..end_b])
+                        return beh_eval_block_expr(else_body, proj, mut env, mut play, depth + 1u32)
+                    }
+                }
+            }
+            return .Ok(std.json.Value.Null)
+        }
+    }
+
+    let b: [u8] = s
+
+    // 1. Null-coalescing `??`
+    if beh_find_top_pair(b, 63u8, 63u8) is .Some(qi) {
+        let lhs = std.text.from_utf8_lossy(b[0u64..qi])
+        let rhs = std.text.from_utf8_lossy(b[(qi + 2u64)..b.len()])
+        let lv = beh_eval_expr(lhs, proj, mut env, mut play, depth + 1u32)?
+        if !(lv is .Null) { return .Ok(move lv) }
+        return beh_eval_expr(rhs, proj, mut env, mut play, depth + 1u32)
+    }
+
+    // 2. Logical OR `||`
+    if beh_find_top_pair(b, 124u8, 124u8) is .Some(oi) {
+        let lhs = std.text.from_utf8_lossy(b[0u64..oi])
+        let rhs = std.text.from_utf8_lossy(b[(oi + 2u64)..b.len()])
+        if beh_is_truthy(beh_eval_expr(lhs, proj, mut env, mut play, depth + 1u32)?) {
+            return .Ok(std.json.Value.Bool { value: true })
+        }
+        let rv = beh_eval_expr(rhs, proj, mut env, mut play, depth + 1u32)?
+        return .Ok(std.json.Value.Bool { value: beh_is_truthy(rv) })
+    }
+
+    // 3. Logical AND `&&`
+    if beh_find_top_pair(b, 38u8, 38u8) is .Some(ai) {
+        let lhs = std.text.from_utf8_lossy(b[0u64..ai])
+        let rhs = std.text.from_utf8_lossy(b[(ai + 2u64)..b.len()])
+        if !beh_is_truthy(beh_eval_expr(lhs, proj, mut env, mut play, depth + 1u32)?) {
+            return .Ok(std.json.Value.Bool { value: false })
+        }
+        let rv = beh_eval_expr(rhs, proj, mut env, mut play, depth + 1u32)?
+        return .Ok(std.json.Value.Bool { value: beh_is_truthy(rv) })
+    }
+
+    // 4. Comparisons (`==`, `!=`, `<=`, `>=`, `<`, `>`)
+    if beh_find_top_cmp(b) is .Some((ci, clen, cop)) {
+        let lhs = std.text.from_utf8_lossy(b[0u64..ci])
+        let rhs = std.text.from_utf8_lossy(b[(ci + clen)..b.len()])
+        let lv = beh_eval_expr(lhs, proj, mut env, mut play, depth + 1u32)?
+        let rv = beh_eval_expr(rhs, proj, mut env, mut play, depth + 1u32)?
+        let res = if cop == "==" { beh_values_equal(lv, rv) }
+            else if cop == "!=" { !beh_values_equal(lv, rv) }
+            else if cop == "<" { beh_as_f64(lv) < beh_as_f64(rv) }
+            else if cop == "<=" { beh_as_f64(lv) <= beh_as_f64(rv) }
+            else if cop == ">" { beh_as_f64(lv) > beh_as_f64(rv) }
+            else { beh_as_f64(lv) >= beh_as_f64(rv) }
+        return .Ok(std.json.Value.Bool { value: res })
+    }
+
+    // 5. Additive `+`, `-`
+    if beh_find_top_add_sub(b) is .Some((ai, ach)) {
+        let lhs = std.text.from_utf8_lossy(b[0u64..ai])
+        let rhs = std.text.from_utf8_lossy(b[(ai + 1u64)..b.len()])
+        let lv = beh_eval_expr(lhs, proj, mut env, mut play, depth + 1u32)?
+        let rv = beh_eval_expr(rhs, proj, mut env, mut play, depth + 1u32)?
+        return beh_binary_op(if ach == 43u8 { "+" } else { "-" }, lv, rv)
+    }
+
+    // 6. Multiplicative `*`, `/`, `%`
+    if beh_find_top_mul_div(b) is .Some((mi, mch)) {
+        let lhs = std.text.from_utf8_lossy(b[0u64..mi])
+        let rhs = std.text.from_utf8_lossy(b[(mi + 1u64)..b.len()])
+        let lv = beh_eval_expr(lhs, proj, mut env, mut play, depth + 1u32)?
+        let rv = beh_eval_expr(rhs, proj, mut env, mut play, depth + 1u32)?
+        let op = if mch == 42u8 { "*" } else if mch == 47u8 { "/" } else { "%" }
+        return beh_binary_op(op, lv, rv)
+    }
+
+    // 7. Unary `!` and `-`
+    if b[0u64] == 33u8 {
+        let rv = beh_eval_expr(std.text.from_utf8_lossy(b[1u64..b.len()]), proj, mut env, mut play, depth + 1u32)?
+        return .Ok(std.json.Value.Bool { value: !beh_is_truthy(rv) })
+    }
+    if b[0u64] == 45u8 {
+        if beh_try_parse_number(s) is .Some(nv) { return .Ok(move nv) }
+        let rv = beh_eval_expr(std.text.from_utf8_lossy(b[1u64..b.len()]), proj, mut env, mut play, depth + 1u32)?
+        if rv.as_i64() is .Some(iv) { return .Ok(std.json.Value.from_i64(-iv)) }
+        return .Ok(std.json.Value.from_f64(-beh_as_f64(rv)))
+    }
+
+    // 8. Parenthesized `(expr)`
+    if b[0u64] == 40u8 && b[b.len() - 1u64] == 41u8 {
+        if beh_match_delim(b, 0u64, 40u8, 41u8) is .Some(end_p) && end_p == b.len() - 1u64 {
+            return beh_eval_expr(std.text.from_utf8_lossy(b[1u64..end_p]), proj, mut env, mut play, depth + 1u32)
+        }
+    }
+
+    // 9. Array literal `[e1, e2, ...]`
+    if b[0u64] == 91u8 && b[b.len() - 1u64] == 93u8 {
+        if beh_match_delim(b, 0u64, 91u8, 93u8) is .Some(end_k) && end_k == b.len() - 1u64 {
+            let inner = std.text.from_utf8_lossy(b[1u64..end_k])
+            let items_s = beh_split_top(inner, 44u8, false)
+            let items = Vec.with_capacity<std.json.Value>(items_s.len())
+            for i in 0u64..items_s.len() {
+                items.push(beh_eval_expr(items_s[i], proj, mut env, mut play, depth + 1u32)?)
+            }
+            return .Ok(list_value(move items))
+        }
+    }
+
+    // 10. Struct literal `TypeName { field: expr, ... }`
+    if b[b.len() - 1u64] == 125u8 {
+        if beh_match_delim_rev(b, b.len() - 1u64, 123u8, 125u8) is .Some(open_b) && open_b > 0u64 {
+            let prefix = std.text.from_utf8_lossy(b[0u64..open_b]).trim()
+            if beh_is_struct_name(prefix) {
+                let parts = prefix.split(".")
+                let short_name = parts[parts.len() - 1u64]
+                let obj = match env.structs.get_view(short_name) {
+                    .Some(def_o) => def_o.to_owned()
+                    .None => empty_object()
+                }
+                let inner = std.text.from_utf8_lossy(b[(open_b + 1u64)..(b.len() - 1u64)])
+                let fields = beh_split_top(inner, 44u8, true)
+                for fi in 0u64..fields.len() {
+                    let fb: [u8] = fields[fi]
+                    match beh_find_top_char(fb, 58u8) {
+                        .Some(ci) => {
+                            let fname = std.text.from_utf8_lossy(fb[0u64..ci]).trim()
+                            let fexpr = std.text.from_utf8_lossy(fb[(ci + 1u64)..fb.len()]).trim()
+                            let fv = beh_eval_expr(fexpr, proj, mut env, mut play, depth + 1u32)?
+                            set_member(mut obj, fname, move fv)
+                        }
+                        .None => {
+                            let fname = fields[fi].trim()
+                            if !fname.is_empty() {
+                                let fv = beh_eval_expr(fname, proj, mut env, mut play, depth + 1u32)?
+                                set_member(mut obj, fname, move fv)
+                            }
+                        }
+                    }
+                }
+                return .Ok(move obj)
+            }
+        }
+    }
+
+    // 11. Simple literals
+    if s == "true" { return .Ok(std.json.Value.Bool { value: true }) }
+    if s == "false" { return .Ok(std.json.Value.Bool { value: false }) }
+    if s == ".None" || s == "null" { return .Ok(std.json.Value.Null) }
+    if s.starts_with(".Some(") && s.ends_with(")") {
+        return beh_eval_expr(s[6u64..(s.len() - 1u64)], proj, mut env, mut play, depth + 1u32)
+    }
+    if b[0u64] == 34u8 && b[b.len() - 1u64] == 34u8 && b.len() >= 2u64 {
+        let close_q = 1u64
+        let qesc = false
+        while close_q < b.len() {
+            if qesc { qesc = false }
+            else if b[close_q] == 92u8 { qesc = true }
+            else if b[close_q] == 34u8 { break }
+            close_q += 1u64
+        }
+        if close_q == b.len() - 1u64 {
+            return beh_eval_string_literal(std.text.from_utf8_lossy(b[1u64..close_q]), proj, mut env, mut play, depth + 1u32)
+        }
+    }
+    if beh_try_parse_number(s) is .Some(nv) { return .Ok(move nv) }
+
+    // 12a. Postfix method call `recv.method<...>(args...)`
+    if b[b.len() - 1u64] == 41u8 {
+        if beh_match_delim_rev(b, b.len() - 1u64, 40u8, 41u8) is .Some(open_p) && open_p > 0u64 {
+            let callee = std.text.from_utf8_lossy(b[0u64..open_p]).trim()
+            let args_raw = std.text.from_utf8_lossy(b[(open_p + 1u64)..(b.len() - 1u64)])
+            let arg_exprs = beh_split_top(args_raw, 44u8, false)
+            // Strip optional generic `<...>` at end of callee
+            let type_arg_last = ""
+            let cb: [u8] = callee
+            let callee_no_gen = callee.clone()
+            if cb.len() > 2u64 && cb[cb.len() - 1u64] == 62u8 {
+                if beh_match_delim_rev(cb, cb.len() - 1u64, 60u8, 62u8) is .Some(open_g) {
+                    callee_no_gen = std.text.from_utf8_lossy(cb[0u64..open_g]).trim()
+                    let g_inner = std.text.from_utf8_lossy(cb[(open_g + 1u64)..(cb.len() - 1u64)])
+                    let g_parts = beh_split_top(g_inner, 44u8, false)
+                    if !g_parts.is_empty() {
+                        let last_t = g_parts[g_parts.len() - 1u64]
+                        let t_segs = last_t.split(".")
+                        type_arg_last = t_segs[t_segs.len() - 1u64].trim()
+                    }
+                }
+            }
+            let cngb: [u8] = callee_no_gen
+            if beh_find_last_top_dot(cngb) is .Some(di) {
+                let recv = std.text.from_utf8_lossy(cngb[0u64..di]).trim()
+                let method = std.text.from_utf8_lossy(cngb[(di + 1u64)..cngb.len()]).trim()
+                let arg_vals = Vec.with_capacity<std.json.Value>(arg_exprs.len())
+                for ai in 0u64..arg_exprs.len() {
+                    arg_vals.push(beh_eval_expr(arg_exprs[ai], proj, mut env, mut play, depth + 1u32)?)
+                }
+                if recv == env.frame_var {
+                    return beh_call_frame_method(method, type_arg_last, arg_vals.view_of(), proj, env, mut play)
+                }
+                let rv = beh_eval_expr(recv, proj, mut env, mut play, depth + 1u32)?
+                return beh_call_value_method(rv, method)
+            }
+        }
+    }
+
+    // 12b. Postfix indexing `recv[idx]`
+    if b[b.len() - 1u64] == 93u8 {
+        if beh_match_delim_rev(b, b.len() - 1u64, 91u8, 93u8) is .Some(open_k) && open_k > 0u64 {
+            let base = std.text.from_utf8_lossy(b[0u64..open_k]).trim()
+            let idx_s = std.text.from_utf8_lossy(b[(open_k + 1u64)..(b.len() - 1u64)]).trim()
+            let bv = beh_eval_expr(base, proj, mut env, mut play, depth + 1u32)?
+            let iv = beh_as_i64(beh_eval_expr(idx_s, proj, mut env, mut play, depth + 1u32)?)
+            if bv is .List { items } && iv >= 0i64 && iv.to_u64() < items.len() {
+                return .Ok(items[iv.to_u64()].clone())
+            }
+            return .Ok(std.json.Value.Null)
+        }
+    }
+
+    // 12c. Field access `recv.field`
+    if beh_find_last_top_dot(b) is .Some(di) {
+        let recv = std.text.from_utf8_lossy(b[0u64..di]).trim()
+        let field = std.text.from_utf8_lossy(b[(di + 1u64)..b.len()]).trim()
+        if recv == env.own_var {
+            if field == "state" { return .Ok(env.state.clone()) }
+            if field == "params" { return .Ok(env.params.clone()) }
+        }
+        if recv == env.frame_var {
+            if field == "tick" { return .Ok(std.json.Value.from_u64(env.tick.to_u64())) }
+            if field == "dt" { return .Ok(std.json.Value.from_f64(1.0 / 60.0)) }
+        }
+        let rv = beh_eval_expr(recv, proj, mut env, mut play, depth + 1u32)?
+        return .Ok(match rv.get_view(field) {
+            .Some(v) => v.to_owned()
+            .None => std.json.Value.Null
         })
     }
 
-    let _ = host.runs.insert(base_run_id.clone(), move mr)
-    .Ok(SweepReport {
-        base_run_id: base_run_id.clone()
-        base_digest
-        variants: move outcomes
-        total_simulated_ticks: total_ticks
-    })
+    // 13. Local variable lookup
+    if env.vars.get_view(s) is .Some(v) {
+        return .Ok(v.to_owned())
+    }
+    .Ok(std.json.Value.Null)
+}
+
+priv fn beh_call_value_method(rv: std.json.Value, method: str) -> Result<std.json.Value, str> {
+    if method == "clone" { return .Ok(rv.clone()) }
+    if method == "to_u32" || method == "to_u64" || method == "to_i64" {
+        return .Ok(std.json.Value.from_i64(beh_as_i64(rv)))
+    }
+    if method == "to_f32" || method == "to_f64" {
+        return .Ok(std.json.Value.from_f64(beh_as_f64(rv)))
+    }
+    if method == "len" {
+        let n: u64 = match rv {
+            .List { items } => items.len()
+            .Str { value } => value.len()
+            .Object { keys, .. } => keys.len()
+            _ => 0u64
+        }
+        return .Ok(std.json.Value.from_u64(n))
+    }
+    if method == "is_empty" {
+        let empty: bool = match rv {
+            .List { items } => items.len() == 0u64
+            .Str { value } => value.is_empty()
+            .Object { keys, .. } => keys.len() == 0u64
+            .Null => true
+            _ => false
+        }
+        return .Ok(std.json.Value.Bool { value: empty })
+    }
+    .Ok(std.json.Value.Null)
+}
+
+priv fn beh_resolve_target_idx(arg: std.json.Value, env: BehEnv, play: world.Arcade) -> Option<u64> {
+    if arg is .Str { value } {
+        return play.sdk.find_actor(value)
+    }
+    .Some(env.actor_idx)
+}
+
+priv fn beh_as_f32_3(v: std.json.Value) -> Option<[f32; 3]> {
+    if v is .List { items } && items.len() >= 3u64 {
+        return .Some([beh_as_f64(items[0u64]).to_f32(), beh_as_f64(items[1u64]).to_f32(), beh_as_f64(items[2u64]).to_f32()])
+    }
+    .None
+}
+
+priv fn beh_as_f32_4(v: std.json.Value) -> Option<[f32; 4]> {
+    if v is .List { items } && items.len() >= 4u64 {
+        return .Some([
+            beh_as_f64(items[0u64]).to_f32(),
+            beh_as_f64(items[1u64]).to_f32(),
+            beh_as_f64(items[2u64]).to_f32(),
+            beh_as_f64(items[3u64]).to_f32(),
+        ])
+    }
+    .None
+}
+
+priv fn beh_call_frame_method(
+    method: str,
+    type_arg: str,
+    args: [std.json.Value],
+    proj: world.Project,
+    env: BehEnv,
+    mut play: world.Arcade,
+) -> Result<std.json.Value, str> {
+    if method == "me" || method == "id" || method == "owner" {
+        return .Ok(text_value(env.actor_id))
+    }
+    if method == "binding" {
+        return .Ok(text_value(env.binding_name))
+    }
+    if method == "valid" {
+        let ok = if args.len() >= 1u64 {
+            match beh_resolve_target_idx(args[0u64], env, play) {
+                .Some(ti) => play.sdk.actors[ti].active
+                .None => false
+            }
+        } else { false }
+        return .Ok(std.json.Value.Bool { value: ok })
+    }
+    if method == "pose" && args.len() >= 1u64 {
+        if beh_resolve_target_idx(args[0u64], env, play) is .Some(ti) {
+            let a = play.sdk.actors[ti]
+            let po = empty_object()
+            set_member(mut po, "translation", numbers_value([a.translation[0u64], a.translation[1u64], a.translation[2u64]]))
+            set_member(mut po, "rotation", numbers_value([a.rotation[0u64], a.rotation[1u64], a.rotation[2u64], a.rotation[3u64]]))
+            set_member(mut po, "scale", numbers_value([a.scale[0u64], a.scale[1u64], a.scale[2u64]]))
+            return .Ok(move po)
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "translation" && args.len() >= 1u64 {
+        if beh_resolve_target_idx(args[0u64], env, play) is .Some(ti) {
+            let t = play.sdk.actors[ti].translation
+            return .Ok(numbers_value([t[0u64], t[1u64], t[2u64]]))
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "has" && args.len() >= 2u64 {
+        let comp = args[1u64].as_str() ?? ""
+        let ok = match beh_resolve_target_idx(args[0u64], env, play) {
+            .Some(ti) => play.sdk.actors[ti].components.contains(comp)
+            .None => false
+        }
+        return .Ok(std.json.Value.Bool { value: ok })
+    }
+    if method == "read" && args.len() >= 2u64 {
+        let comp = args[1u64].as_str() ?? ""
+        let .Some(ti) = beh_resolve_target_idx(args[0u64], env, play) else { return .Ok(std.json.Value.Null) }
+        if play.sdk.actors[ti].components.get_view(comp) is .Some(raw) {
+            let parsed = std.json.Value.parse(raw.to_owned()) catch { _ => return .Ok(std.json.Value.Null) }
+            if !type_arg.is_empty() {
+                if env.structs.get_view(type_arg) is .Some(def_s) {
+                    return .Ok(beh_merge_objects(def_s.to_owned(), parsed))
+                }
+            }
+            return .Ok(move parsed)
+        }
+        if comp == "Emitter" {
+            let tid = play.sdk.actors[ti].id
+            if play.poses.get_view(tid) is .Some(ep) && ep.emitter is .Some(em) {
+                let eo = empty_object()
+                set_member(mut eo, "rate", std.json.Value.from_f64(em.rate.to_f64()))
+                set_member(mut eo, "color", text_value(em.color))
+                return .Ok(move eo)
+            }
+            if proj.find_entity(tid) is .Some(ei) && proj.scene.entities[ei].emitter is .Some(em) {
+                let eo = empty_object()
+                set_member(mut eo, "rate", std.json.Value.from_f64(em.rate.to_f64()))
+                set_member(mut eo, "color", text_value(em.color))
+                return .Ok(move eo)
+            }
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "write" && args.len() >= 3u64 {
+        let comp = args[1u64].as_str() ?? ""
+        let val = args[2u64]
+        let .Some(ti) = beh_resolve_target_idx(args[0u64], env, play) else { return .Ok(std.json.Value.Null) }
+        if comp == "Light" {
+            let ch = world.ActorChange.none()
+            ch.light_json = .Some(std.json.encode<std.json.Value>(val))
+            play.wish_actor(ti, move ch)?
+        } else if comp == "Emitter" {
+            let ch = world.ActorChange.none()
+            ch.emitter_json = .Some(std.json.encode<std.json.Value>(val))
+            play.wish_actor(ti, move ch)?
+        } else if comp == "Visual" {
+            let ch = world.ActorChange.none()
+            if val.get_view("emission") is .Some(ev) { ch.emission = .Some(beh_as_f64(ev.to_owned()).to_f32()) }
+            if val.get_view("opacity") is .Some(ov) { ch.opacity = .Some(beh_as_f64(ov.to_owned()).to_f32()) }
+            if val.get_view("visible") is .Some(vv) { ch.visible = .Some(beh_is_truthy(vv.to_owned())) }
+            if val.get_view("tint") is .Some(tv) { if beh_as_f32_3(tv.to_owned()) is .Some(rgb) { ch.tint = .Some(rgb) } }
+            play.wish_actor(ti, move ch)?
+        } else if comp == "Transform" {
+            let ch = world.ActorChange.none()
+            if val.get_view("translation") is .Some(tv) { if beh_as_f32_3(tv.to_owned()) is .Some(v3) { ch.translation = .Some(v3) } }
+            if val.get_view("rotation") is .Some(rv) { if beh_as_f32_4(rv.to_owned()) is .Some(v4) { ch.rotation = .Some(v4) } }
+            if val.get_view("scale") is .Some(sv) { if beh_as_f32_3(sv.to_owned()) is .Some(v3) { ch.scale = .Some(v3) } }
+            play.wish_actor(ti, move ch)?
+        } else if !comp.is_empty() {
+            let _ = play.sdk.actors[ti].components.insert(comp, std.json.encode<std.json.Value>(val))
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "set_emission" && args.len() >= 2u64 {
+        if beh_resolve_target_idx(args[0u64], env, play) is .Some(ti) {
+            let ch = world.ActorChange.none()
+            ch.emission = .Some(beh_as_f64(args[1u64]).to_f32())
+            play.wish_actor(ti, move ch)?
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "set_opacity" && args.len() >= 2u64 {
+        if beh_resolve_target_idx(args[0u64], env, play) is .Some(ti) {
+            let ch = world.ActorChange.none()
+            ch.opacity = .Some(beh_as_f64(args[1u64]).to_f32())
+            play.wish_actor(ti, move ch)?
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "set_visible" && args.len() >= 2u64 {
+        if beh_resolve_target_idx(args[0u64], env, play) is .Some(ti) {
+            let ch = world.ActorChange.none()
+            ch.visible = .Some(beh_is_truthy(args[1u64]))
+            play.wish_actor(ti, move ch)?
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "set_tint" && args.len() >= 2u64 {
+        if beh_resolve_target_idx(args[0u64], env, play) is .Some(ti) {
+            if beh_as_f32_3(args[1u64]) is .Some(rgb) {
+                let ch = world.ActorChange.none()
+                ch.tint = .Some(rgb)
+                play.wish_actor(ti, move ch)?
+            }
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "set_translation" && args.len() >= 2u64 {
+        if beh_resolve_target_idx(args[0u64], env, play) is .Some(ti) {
+            if beh_as_f32_3(args[1u64]) is .Some(v3) {
+                let ch = world.ActorChange.none()
+                ch.translation = .Some(v3)
+                play.wish_actor(ti, move ch)?
+            }
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "set_scale" && args.len() >= 2u64 {
+        if beh_resolve_target_idx(args[0u64], env, play) is .Some(ti) {
+            if beh_as_f32_3(args[1u64]) is .Some(v3) {
+                let ch = world.ActorChange.none()
+                ch.scale = .Some(v3)
+                play.wish_actor(ti, move ch)?
+            }
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "set_rotation" && args.len() >= 2u64 {
+        if beh_resolve_target_idx(args[0u64], env, play) is .Some(ti) {
+            if beh_as_f32_4(args[1u64]) is .Some(v4) {
+                let ch = world.ActorChange.none()
+                ch.rotation = .Some(v4)
+                play.wish_actor(ti, move ch)?
+            }
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "emit" && args.len() >= 2u64 {
+        let topic = args[0u64].as_str() ?? ""
+        if !topic.is_empty() {
+            let data_json = std.json.encode<std.json.Value>(args[1u64])
+            let from_gen = play.sdk.actors[env.actor_idx].generation
+            for ti in 0u64..play.sdk.actors.len() {
+                if !play.sdk.actors[ti].active { continue }
+                for bi in 0u64..play.sdk.actors[ti].bindings.len() {
+                    let tmod = play.sdk.actors[ti].bindings[bi].module
+                    if env.beh_subscribe.get_view(tmod) is .Some(subs) && subs.contains(topic) {
+                        play.sdk.inbox.push(world.SdkMessage {
+                            from_actor: env.actor_id.clone()
+                            from_gen
+                            to_actor: play.sdk.actors[ti].id.clone()
+                            to_binding: play.sdk.actors[ti].bindings[bi].name.clone()
+                            name: topic.clone()
+                            data_json: data_json.clone()
+                        })
+                    }
+                }
+            }
+            play.sdk.inbox.push(world.SdkMessage {
+                from_actor: env.actor_id.clone()
+                from_gen
+                to_actor: ""
+                to_binding: ""
+                name: move topic
+                data_json: move data_json
+            })
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "event" && args.len() >= 2u64 {
+        let kind = args[0u64].as_str() ?? ""
+        if !kind.is_empty() {
+            let detail_json = std.json.encode<std.json.Value>(args[1u64])
+            play.effects.signals.push(world.ScriptSignal { kind, detail_json })
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "sound" && args.len() >= 1u64 {
+        let cue = args[0u64].as_str() ?? ""
+        if !cue.is_empty() {
+            play.effects.sounds.push(world.SoundCall.new(cue))
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "schedule" && args.len() >= 3u64 {
+        let key = args[0u64].as_str() ?? ""
+        let delay = beh_as_i64(args[1u64])
+        if !key.is_empty() && delay >= 0i64 {
+            let data_json = std.json.encode<std.json.Value>(args[2u64])
+            play.sdk.schedule_timer(env.actor_id, env.binding_name, key, env.tick + delay.to_u32(), 0u32, data_json)
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    if method == "cancel" && args.len() >= 1u64 {
+        let key = args[0u64].as_str() ?? ""
+        if !key.is_empty() {
+            let _ = play.sdk.cancel_timer(env.actor_id, env.binding_name, key)
+        }
+        return .Ok(std.json.Value.Null)
+    }
+    .Ok(std.json.Value.Null)
+}
+
+fn step_project_run_n<M: world.GameplayModule>(mut run: world.Run<M, world.NoPlugins>, ticks: u32) -> Result<u32, str> {
+    step_project_run_n_with_hooks(mut run, ticks, .None)
+}
+
+pub fn step_project_run_n_with_hooks<M: world.GameplayModule>(
+    mut run: world.Run<M, world.NoPlugins>,
+    ticks: u32,
+    hooks: Option<WorldPluginHooks>,
+) -> Result<u32, str> {
+    if !run_has_active_scripts_with_hooks(run, hooks) {
+        return run.step_n(ticks)
+    }
+    let compiled_vec = Vec.new<EngineCompiledSession>()
+    step_project_run_n_with_session(mut run, ticks, hooks, mut compiled_vec)
+}
+
+/// Steps `ticks` ticks of `run`, automatically compiling & loading the native `pe_script.GameLibrary`
+/// for typed `pe.Frame` projects and keeping the handle open across all `ticks` iterations.
+pub fn step_project_run_compiled_n<M: world.GameplayModule>(
+    mut run: world.Run<M, world.NoPlugins>,
+    ticks: u32,
+    hooks: Option<WorldPluginHooks>,
+) -> Result<u32, str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let compiled_vec = Vec.new<EngineCompiledSession>()
+    if run.template() is .Some(proj) && project_uses_compiled_pe_frame(proj) {
+        let sess = EngineCompiledSession.open(proj, run.state.seed, hooks)?
+        compiled_vec.push(move sess)
+    }
+    let res = step_project_run_n_with_session(mut run, ticks, hooks, mut compiled_vec)
+    if !compiled_vec.is_empty() {
+        compiled_vec[0u64].close()
+    }
+    res
+}
+
+fn step_project_run_n_with_session<M: world.GameplayModule>(
+    mut run: world.Run<M, world.NoPlugins>,
+    ticks: u32,
+    hooks: Option<WorldPluginHooks>,
+    mut compiled_vec: Vec<EngineCompiledSession>,
+) -> Result<u32, str> {
+    if !run_has_active_scripts_with_hooks(run, hooks) {
+        return run.step_n(ticks)
+    }
+    let tmp_handle = 0u64
+    let res = step_project_run_n_live(mut run, ticks, hooks, mut tmp_handle, mut compiled_vec)
+    if tmp_handle != 0u64 {
+        if hooks is .Some(h) { h.call_close_session(tmp_handle) }
+    }
+    res
+}
+
+/// Steps `ticks` ticks preserving a persistent live boxed `PluginSet` handle across every tick.
+pub fn step_project_run_n_live<M: world.GameplayModule>(
+    mut run: world.Run<M, world.NoPlugins>,
+    ticks: u32,
+    hooks: Option<WorldPluginHooks>,
+    mut plugin_handle: u64,
+    mut compiled_vec: Vec<EngineCompiledSession>,
+) -> Result<u32, str> {
+    if plugin_handle == 0u64 && !run_has_active_scripts_with_hooks(run, hooks) {
+        return run.step_n(ticks)
+    }
+    for _ in 0u32..ticks {
+        if !(run.state.result is .None) { break }
+        step_project_run_one_impl(mut run, hooks, mut plugin_handle, mut compiled_vec)?
+    }
+    .Ok(run.state.tick)
+}
+
+fn seek_project_run<M: world.GameplayModule>(mut run: world.Run<M, world.NoPlugins>, target_tick: u32) -> Result<str, str> {
+    seek_project_run_with_hooks(mut run, target_tick, .None)
+}
+
+pub fn seek_project_run_with_hooks<M: world.GameplayModule>(
+    mut run: world.Run<M, world.NoPlugins>,
+    target_tick: u32,
+    hooks: Option<WorldPluginHooks>,
+) -> Result<str, str> {
+    let compiled_vec = Vec.new<EngineCompiledSession>()
+    seek_project_run_with_session(mut run, target_tick, hooks, mut compiled_vec)
+}
+
+fn seek_project_run_with_session<M: world.GameplayModule>(
+    mut run: world.Run<M, world.NoPlugins>,
+    target_tick: u32,
+    hooks: Option<WorldPluginHooks>,
+    mut compiled_vec: Vec<EngineCompiledSession>,
+) -> Result<str, str> {
+    let tmp_handle = 0u64
+    let res = seek_project_run_live(mut run, target_tick, hooks, mut tmp_handle, mut compiled_vec)
+    if tmp_handle != 0u64 {
+        if hooks is .Some(h) { h.call_close_session(tmp_handle) }
+    }
+    res
+}
+
+fn seek_project_run_live<M: world.GameplayModule>(
+    mut run: world.Run<M, world.NoPlugins>,
+    target_tick: u32,
+    hooks: Option<WorldPluginHooks>,
+    mut plugin_handle: u64,
+    mut compiled_vec: Vec<EngineCompiledSession>,
+) -> Result<str, str> {
+    if plugin_handle == 0u64 && !run_has_active_scripts_with_hooks(run, hooks) {
+        return run.seek(target_tick)
+    }
+    if target_tick > run.horizon { return .Err("seek_past_horizon") }
+    if target_tick == run.state.tick && (run.paused_error is .None) { return .Ok(run.digest()) }
+    run.paused_error = .None
+
+    let has_live_hooks = plugin_handle != 0u64
+    if run.state.tick > target_tick {
+        if has_live_hooks {
+            // Rewind cleanly to tick 0 and replay with a fresh live `PluginSet` session so
+            // non-serialized tables (e.g. `pe_walk.MeshKeeper`) match tick `target_tick` bit-for-bit.
+            if hooks is .Some(h) { h.call_close_session(plugin_handle) }
+            plugin_handle = 0u64
+            run.state = run.initial.clone_state()
+            run.module = run.initial_module.clone_module()
+            run.events.clear()
+            run.events.push(world.SimEvent.new(0u32, "match.started", ""))
+            run.receipts.clear()
+            run.rewind_program(.None)
+            run.cross_program()?
+            if hooks is .Some(h) && run.template() is .Some(fp) && h.has_active(fp) {
+                if h.call_open_session(fp, run.state.seed, run.state.play) is .Ok((opened, _)) {
+                    plugin_handle = opened
+                }
+            }
+        } else {
+            let best_idx: Option<u64> = .None
+            let i = run.cache.len()
+            while i > 0u64 {
+                i -= 1u64
+                if run.cache[i].state.tick <= target_tick {
+                    best_idx = .Some(i)
+                    break
+                }
+            }
+            match best_idx {
+                .Some(ci) => {
+                    let sn = run.cache[ci].clone_snap()
+                    run.rewind_program(.Some(sn.state.tick))
+                    let _ = run.restore_snapshot(sn)?
+                }
+                .None => {
+                    run.state = run.initial.clone_state()
+                    run.module = run.initial_module.clone_module()
+                    run.events.clear()
+                    run.events.push(world.SimEvent.new(0u32, "match.started", ""))
+                    run.receipts.clear()
+                    run.rewind_program(.None)
+                    run.cross_program()?
+                }
+            }
+        }
+    } else if !has_live_hooks {
+        let best_idx: Option<u64> = .None
+        let i = run.cache.len()
+        while i > 0u64 {
+            i -= 1u64
+            if run.cache[i].state.tick <= target_tick {
+                best_idx = .Some(i)
+                break
+            }
+        }
+        if best_idx is .Some(ci) && run.cache[ci].state.tick > run.state.tick {
+            let sn = run.cache[ci].clone_snap()
+            run.rewind_program(.Some(sn.state.tick))
+            let _ = run.restore_snapshot(sn)?
+        }
+    }
+    while run.state.tick < target_tick && (run.state.result is .None) {
+        step_project_run_one_impl(mut run, hooks, mut plugin_handle, mut compiled_vec)?
+    }
+    run.state.play.poses.jumped()
+    .Ok(run.digest())
+}
+
+fn fork_project_run<M: world.GameplayModule>(mut run: world.Run<M, world.NoPlugins>, tick: u32) -> Result<world.Run<M, world.NoPlugins>, str> {
+    fork_project_run_with_hooks(mut run, tick, .None)
+}
+
+pub fn fork_project_run_with_hooks<M: world.GameplayModule>(
+    mut run: world.Run<M, world.NoPlugins>,
+    tick: u32,
+    hooks: Option<WorldPluginHooks>,
+) -> Result<world.Run<M, world.NoPlugins>, str> {
+    let compiled_vec = Vec.new<EngineCompiledSession>()
+    let (child, child_handle) = fork_project_run_live(mut run, tick, hooks, 0u64, mut compiled_vec)?
+    if child_handle != 0u64 {
+        if hooks is .Some(h) { h.call_close_session(child_handle) }
+    }
+    .Ok(move child)
+}
+
+/// Forks `run` at `tick` together with an independent live boxed `PluginSet` session handle,
+/// without mutating or corrupting the parent's live `plugin_handle`.
+fn fork_project_run_live<M: world.GameplayModule>(
+    mut run: world.Run<M, world.NoPlugins>,
+    tick: u32,
+    hooks: Option<WorldPluginHooks>,
+    plugin_handle: u64,
+    mut compiled_vec: Vec<EngineCompiledSession>,
+) -> Result<(world.Run<M, world.NoPlugins>, u64), str> {
+    if plugin_handle == 0u64 && !run_has_active_scripts_with_hooks(run, hooks) {
+        let child = run.fork(tick)?
+        return .Ok((move child, 0u64))
+    }
+    if tick > run.horizon { return .Err("seek_past_horizon") }
+    if tick == run.state.tick && (run.paused_error is .None) {
+        let child = run.fork(tick)?
+        let child_handle = match hooks {
+            .Some(h) => h.call_clone_session(plugin_handle)
+            .None => 0u64
+        }
+        return .Ok((move child, child_handle))
+    }
+    let child = run.fork_empty()?
+    child.rewind_program(.None)
+    child.cross_program()?
+    let tape = run.inputs.clone_tape()
+    tape.cut(tick)
+    child.inputs = move tape
+    let child_handle = 0u64
+    if hooks is .Some(h) && child.template() is .Some(fp) && h.has_active(fp) {
+        match h.call_open_session(fp, child.state.seed, child.state.play) {
+            .Ok((opened, _)) => { child_handle = opened }
+            .Err(why) => return .Err(move why)
+        }
+    }
+    if tick > 0u32 {
+        if step_project_run_n_live(mut child, tick, hooks, mut child_handle, mut compiled_vec) is .Err(why) {
+            if child_handle != 0u64 {
+                if hooks is .Some(h) { h.call_close_session(child_handle) }
+            }
+            return .Err(move why)
+        }
+    }
+    child.program_epochs.truncate(child.applied_programs)
+    child.truncate_interventions()
+    child.state.play.poses.jumped()
+    .Ok((move child, child_handle))
+}
+
+// ---------------------------------------------------------------------------
+// Real Compiled `pe_script.GameLibrary` Execution Test (`EngineService` run.start/step/snapshot/restore)
+// ---------------------------------------------------------------------------
+
+test "runner: compiled pe.Frame GameLibrary executes natively through EngineService with snapshot/restore parity" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
+        let game_json = r##"{"schema":1,"id":"compiled-runner-test","name":"CompiledRunner","scene":"main","seed":7,"tickLimit":200,"rules":"game","terrain":{"form":"flat"},"environment":{"waterY":-10},"play":{"state":{},"sdk":{"version":1}}}"##
+        let scene_json = r##"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[0,0,0],"fov":50}}},{"id":"hero","name":"hero","components":{"Transform":{"translation":[0,1,0]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}}}}]}"##
+        let script_src = r##"@derive(std.Json)
+pub struct State { gold: i64 = 5i64, moves: u32 = 0u32 }
+pub fn step(mut s: State, mut f: pe.Frame) {
+    s.gold += f.tick.to_i64() * 2i64
+    s.moves += 1u32
+    let p = f.pose("hero").translation
+    f.set_translation("hero", [p[0u64] + 0.5f32, p[1u64], p[2u64]])
+}
+"##
+        let proj = Project.blank("compiled-runner-test", "CompiledRunner")
+        assert proj.put_record("game.json", .Some(game_json)) is .Ok(_)
+        assert proj.put_record("scenes/main.scene.json", .Some(scene_json)) is .Ok(_)
+        assert proj.put_record("scripts/game.venom", .Some(script_src)) is .Ok(_)
+        let svc = EngineService.local("compiled-runner-test", proj)
+
+        let .Ok(open_j) = svc.call("session.open", "{\"requestKey\":\"cr-open\"}") else { assert false; return }
+        let .Ok(open_v) = parse_json_obj(open_j) else { assert false; return }
+        let sid = j_opt_str(open_v, "session") ?? ""
+        let rev = j_opt_str(open_v, "revision") ?? ""
+        let .Ok(start_j) = svc.call("run.start", "{\"session\":\"${sid}\",\"revision\":\"${rev}\",\"seat\":0,\"requestKey\":\"cr-start\"}") else { assert false; return }
+        let .Ok(start_v) = parse_json_obj(start_j) else { assert false; return }
+        let run_id = j_opt_str(start_v, "run") ?? ""
+
+        // Compile & attach real native GameLibrary onto the live EngineService run!
+        assert svc.open_compiled_run(sid, run_id) is .Ok(true)
+
+        // Step 2 ticks -> snapshot -> step 3 ticks -> verify compiled State & actor translation!
+        assert svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":0,\"ticks\":2,\"requestKey\":\"cr-s1\"}") is .Ok(_)
+        let .Ok(snap_j) = svc.call("run.snapshot", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":2,\"requestKey\":\"cr-snap\"}") else { assert false; return }
+        let .Ok(snap_v) = parse_json_obj(snap_j) else { assert false; return }
+        let snap_id = j_opt_str(snap_v, "snapshot") ?? ""
+
+        let .Ok(end_j) = svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":2,\"ticks\":3,\"requestKey\":\"cr-s2\"}") else { assert false; return }
+        let .Ok(end_v) = parse_json_obj(end_j) else { assert false; return }
+        let digest_5 = j_opt_str(end_v, "digest") ?? ""
+
+        let .Ok(insp_j) = svc.call("play.inspect", "{\"session\":\"${sid}\",\"run\":\"${run_id}\"}") else { assert false; return }
+        // gold = 5 + 2*(1+2+3+4+5) = 35, moves = 5
+        assert insp_j.contains("\"gold\":35") && insp_j.contains("\"moves\":5")
+
+        // Restore tick-2 snapshot and replay 3 ticks -> bit-exact digest parity!
+        assert svc.call("run.restore", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":5,\"snapshot\":\"${snap_id}\",\"requestKey\":\"cr-rest\"}") is .Ok(_)
+        let .Ok(rep_j) = svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":2,\"ticks\":3,\"requestKey\":\"cr-s3\"}") else { assert false; return }
+        let .Ok(rep_v) = parse_json_obj(rep_j) else { assert false; return }
+        std.test.assert_eq("compiled pe.Frame restore digest parity", j_opt_str(rep_v, "digest") ?? "", digest_5)
+
+        // Cleanly stop run (unloads native GameLibrary handle)
+        assert svc.call("run.stop", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":5,\"requestKey\":\"cr-stop\"}") is .Ok(_)
+    }
 }

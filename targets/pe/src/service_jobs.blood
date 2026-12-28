@@ -46,6 +46,10 @@ struct ServiceJobs {
 priv fn tell_time(mut svc: engine.EngineService) needs { std.sys.Clock } {
     let ns = std.sys.Clock.wall().ns
     svc.jobs.now = if ns > 0i64 { ns.to_u64() / 1_000_000_000u64 } else { 0u64 }
+    svc.store.receipt_epoch = svc.jobs.now
+    if svc.store.token_seed.is_empty() && !svc.jobs.seed.is_empty() {
+        svc.store.token_seed = svc.jobs.seed.clone()
+    }
 }
 
 /// The jobs of the project in this folder. Without a folder there is no place to work in, and without a
@@ -59,9 +63,16 @@ fn ServiceJobs.new(root: str, mut svc: engine.EngineService, wanted: Option<JobW
     if root.len() > 0u64 && svc.jobs.hold.ours {
         let unfinished = Vec.new<str>()
         for i in 0u64..svc.jobs.order.len() {
-            if svc.jobs.jobs.get_view(svc.jobs.order[i]) is .Some(j) {
-                if !j.has_ended() { unfinished.push(j.id.clone()) }
+            let jid = svc.jobs.order[i].clone()
+            let active = match svc.jobs.jobs.get_view(jid) {
+                .Some(j) => !j.has_ended()
+                .None => false
             }
+            if !active { continue }
+            if svc.jobs.reconcile_crashed_worker_log(root, jid) is .Ok(true) {
+                continue
+            }
+            unfinished.push(jid)
         }
         // What cannot be cleared away now can be next time.
         let _ = engine.sweep_forgotten_work_dirs(root, unfinished.view_of(), svc.jobs.now)
@@ -87,7 +98,7 @@ fn ServiceJobs.has_work(w: ServiceJobs, q: engine.JobQueue) -> bool {
 
 /// One look at all jobs. It never waits for one. No more than `room` begin.
 fn ServiceJobs.turn(mut w: ServiceJobs, mut svc: engine.EngineService, db: Option<engine.SqliteProjectStore>, room: u64)
-needs { std.sys.Process, std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.sqlite.SqliteRaw } {
     if !svc.jobs.hold.ours {
         // Once a second is enough, as nobody loses anything meanwhile. This also reads what the other
         // service has saved.
@@ -109,7 +120,10 @@ needs { std.sys.Process, std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
                 result_json: done[i].result_json.clone()
                 until_ns: std.perf.now_ns() + PUBLISH_WITHIN_NS
             })
-            .Ok(.None) => w.runner.settle(mut svc.jobs, done[i].job_id, .Ok(done[i].result_json.clone()))
+            .Ok(.None) => {
+                let outcome = publish_non_build_job(w.root, mut svc, done[i])
+                w.runner.settle(mut svc.jobs, done[i].job_id, outcome)
+            }
             .Err(f) => w.runner.settle(mut svc.jobs, done[i].job_id, .Err(f))
         }
     }
@@ -173,7 +187,106 @@ priv fn ServiceJobs.publish(mut w: ServiceJobs, mut q: engine.JobQueue) needs { 
     }
 }
 
-priv fn start_of_job(svc: engine.EngineService, worker: JobWorker, root: str, job_id: str) -> Result<engine.JobStart, engine.EngineFault> {
+/// Publishes any project revision changes staged by a non-build background job (such as
+/// `scene.bake`, `fluid.build`, `fluid.bake`, `film.render`, `film.resume`, `model.build`, or
+/// `script.submit`). Only called while the job is still running, so a cancelled job publishes nothing.
+priv fn publish_non_build_job(root: str, mut svc: engine.EngineService, done: engine.JobDone) -> Result<str, engine.EngineFault>
+needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    let .Some(job_v) = svc.jobs.jobs.get_view(done.job_id) else {
+        return .Ok(done.result_json.clone())
+    }
+    if !(job_v.state is .Running) {
+        return .Err(engine.EngineFault.new("cancelled", "nobody wants this job any more"))
+    }
+    let actor = job_v.actor.clone()
+    let session_id = job_v.session_id.clone()
+    let base_rev = job_v.revision.clone()
+    let op = job_v.operation.clone()
+
+    if op == "run.sweep" {
+        return publish_sweep_job(mut svc, done.folder, done.job_id, actor, session_id, base_rev, done.result_json)
+    }
+    if op == "script.submit" {
+        return publish_script_job(root, mut svc, done.folder, done.job_id, actor, session_id, base_rev, done.result_json)
+    }
+
+    let next_path = "${done.folder}/project_next.json"
+    if !(std.sys.Fs.exists(next_path) catch { _ => false }) {
+        return .Ok(done.result_json.clone())
+    }
+    let next_text = std.sys.Fs.read_text(next_path) catch {
+        _ => return .Err(engine.EngineFault.new("io_error", "cannot read '${next_path}'"))
+    }
+    let next_proj = engine.Project.from_json(next_text)?
+    let old_proj = svc.store.read_revision(base_rev)?
+    let diff = engine.diff_projects(old_proj, next_proj)?
+    if diff.is_empty() {
+        return .Ok(done.result_json.clone())
+    }
+    let sess = svc.store.get_session(actor, session_id)?
+    let committed = svc.store.commit_tree(sess, base_rev, .None, next_proj.clone_project(), op)?
+    if !root.is_empty() {
+        for i in 0u64..next_proj.assets.len() {
+            if next_proj.assets.val_at_view(i) is .Some(asset) {
+                let _ = engine.place_stored(root, asset.digest, asset.format)
+            }
+        }
+    }
+    .Ok(with_committed_revision_json(done.result_json, committed.id))
+}
+
+/// Replaces or inserts `"revision": "<rev>"` in a JSON object result returned by a mutating job.
+priv fn with_committed_revision_json(result_json: str, rev_id: str) -> str {
+    let .Ok(.Object { keys, values }) = engine.parse_json_obj(result_json) else {
+        return result_json.clone()
+    }
+    let jb = engine.JsonOut.with_capacity(result_json.len() + 64u64)
+    jb.push_byte(123u8)
+    let saw_rev = false
+    for i in 0u64..keys.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_str(keys[i])
+        jb.push_byte(58u8)
+        if keys[i] == "revision" {
+            jb.push_str(rev_id)
+            saw_rev = true
+        } else {
+            jb.push_raw(std.json.encode<std.json.Value>(values[i]))
+        }
+    }
+    if !saw_rev {
+        if keys.len() > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw("\"revision\":")
+        jb.push_str(rev_id)
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn has_web_frontend_at(home: str) -> bool needs { std.sys.Fs } {
+    if home.is_empty() { return false }
+    let has_wasm = std.sys.Fs.exists("${home}/target/client/player_bg.wasm") catch { _ => false }
+    let has_js = std.sys.Fs.exists("${home}/target/client/player.js") catch { _ => false }
+    let has_web = std.sys.Fs.exists("${home}/web") catch { _ => false }
+    has_wasm && has_js && has_web
+}
+
+
+
+/// A worker must not acquire capabilities or plugins that its caller lacks.
+fn write_worker_scope(mut input: engine.JsonOut, svc: engine.EngineService, grants: pe_plugin.GrantSet) {
+    let allowed = pe_plugin.GrantSet { bits: grants.bits & svc.allowed_grants.bits }
+    let names = engine.grant_set_names(allowed)
+    input.push_raw(",\"grants\":")
+    input.push_str_list(names.view_of())
+    if svc.plugins.world_hooks is .Some(hooks) {
+        input.push_raw(",\"pluginMask\":")
+        input.push_u64(hooks.filter_bits)
+    }
+}
+
+priv fn start_of_job(svc: engine.EngineService, worker: JobWorker, root: str, job_id: str) -> Result<engine.JobStart, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let .Some(job) = svc.jobs.jobs.get_view(job_id) else {
         return .Err(engine.EngineFault.new("unknown_job", "unknown job '${job_id}'"))
     }
@@ -182,20 +295,58 @@ priv fn start_of_job(svc: engine.EngineService, worker: JobWorker, root: str, jo
     std.sys.arg(mut command, "__job")
     std.sys.arg(mut command, ".engine/work/${job_id}")
     std.sys.in_dir(mut command, root)
-    let input = engine.JsonOut.with_capacity(256u64)
+    let input = engine.JsonOut.with_capacity(512u64)
     input.push_raw("{\"job\":")
     input.push_str(job.id)
     input.push_raw(",\"operation\":")
     input.push_str(job.operation)
     input.push_raw(",\"revision\":")
     input.push_str(job.revision)
+    input.push_raw(",\"session\":")
+    input.push_str(job.session_id)
+    input.push_raw(",\"actor\":")
+    input.push_str(job.actor)
+    let session = svc.store.get_session(job.actor, job.session_id)?
+    input.push_raw(",\"branch\":")
+    input.push_str(session.branch)
+    write_worker_scope(mut input, svc, session.grants)
+    if !root.is_empty() {
+        input.push_raw(",\"projectRoot\":")
+        input.push_str(root)
+    }
+    let home = engine.discover_engine_home(.None)
+    if has_web_frontend_at(home) || home != "." {
+        input.push_raw(",\"engineHome\":")
+        input.push_str(home)
+    }
+    if job.operation == "build.create" || job.operation == "export.web" {
+        if svc.jobs.latest_previous_build(root) is .Some((_, prev_dir)) {
+            input.push_raw(",\"previousBuild\":")
+            input.push_str(prev_dir)
+        }
+    }
+    if job.operation == "run.sweep" {
+        write_sweep_source(mut input, svc, job.session_id, job.args_json)?
+    }
+
     input.push_raw(",\"request\":")
     input.push_raw(job.args_json)
     // As the text that it is, so that every number stays as it was saved.
     input.push_raw(",\"project\":")
     input.push_str(svc.store.revision_text(job.revision)?)
     input.push_byte(125u8)
-    .Ok(engine.JobStart { command: move command, input_json: input.into_str(), limit_s: .None })
+    let limit_s: Option<u64> = if job.operation == "script.submit" {
+        match engine.parse_json_obj(job.args_json) {
+            .Ok(av) => match engine.AuthorBudget.parse(av, true) {
+                .Ok(b) => .Some((b.timeout_ms + 999u64) / 1000u64)
+                .Err(_) => .None
+            }
+            .Err(_) => .None
+        }
+    } else {
+        .None
+    }
+    .Ok(engine.JobStart { command: move command, input_json: input.into_str(), limit_s })
 }
 
 /// The service ends. Its jobs wait for the next one, which `save_changes` must tell the database.
@@ -226,6 +377,62 @@ fn read_named_builds(request: str, mut svc: engine.EngineService) needs { std.sy
     }
     for i in 0u64..wanted.len() {
         if svc.jobs.sealed_builds.contains(wanted[i]) { continue }
-        let _ = svc.jobs.read_sealed_build(svc.store, root, wanted[i])
+        if svc.jobs.read_sealed_build(svc.store, root, wanted[i]) is .Ok(()) {
+            recover_sealed_build_template(root, svc.store, mut svc.jobs, wanted[i])
+        }
     }
+}
+
+/// Recovers the exact HTML template (`arcade.html` / `platform.html`) used to compute a sealed
+/// build's 20-hex ID after restart so `runtime.draft` matches builds packed via `export_web_project`.
+priv fn recover_sealed_build_template(root: str, st: engine.ProjectStore, mut q: engine.JobQueue, build_id: str) needs { std.sys.Fs } {
+    let .Some(snap_v) = q.sealed_builds.get_view(build_id) else { return }
+    let .Some(parts) = snap_v.parts else { return }
+    let .Ok(mv) = engine.parse_json_obj(snap_v.manifest_json) else { return }
+    let names = Vec.new<str>()
+    if mv.get_view("files") is .Some(.Object { keys, .. }) {
+        for i in 0u64..keys.len() { names.push(keys[i].clone()) }
+    }
+    pe_codec.sort_strings(mut names)
+    if names.len() != parts.digests.len() { return }
+    if engine.compute_build_identity(snap_v.template, snap_v.originals_only, names.view_of(), parts.digests.view_of()) == build_id {
+        return
+    }
+    let place = engine.build_place(root, build_id)
+    let html = std.sys.Fs.read_text("${place}/index.html") catch { _ => return }
+    let .Ok(proj) = st.read_revision(snap_v.revision) else { return }
+    let title = engine.pack_escape_html_title(proj.game.name)
+    let recovered = html
+        .replace("app-${build_id}", "{{APP}}")
+        .replace(build_id, "{{BUILD}}")
+        .replace(title, "{{TITLE}}")
+    if engine.compute_build_identity(recovered, snap_v.originals_only, names.view_of(), parts.digests.view_of()) == build_id {
+        let updated = snap_v.clone_snap()
+        updated.template = recovered
+        let _ = q.sealed_builds.insert(build_id.clone(), move updated)
+    }
+}
+
+/// Both detached and resident jobs publish from the same journal. Never
+/// rewrite strings in the caller's answer to simulate durable revision IDs.
+fn publish_script_job(
+    root: str, mut svc: engine.EngineService, folder: str, job: str, actor: str, sid: str, base: str, result: str,
+) -> Result<str, engine.EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    let db = engine.SqliteProjectStore.look("${folder}/authoring", actor, .Normal)?
+    defer { db.close() }
+    let session = svc.store.get_session(actor, sid)?
+    let wrote = db.store.revision_order.len() > 1u64
+    let project: Option<engine.Project> = if wrote && !root.is_empty() {
+        .Some(db.store.read_revision(db.store.branch_head(session.branch)?)?)
+    } else { .None }
+    svc.store.publish_script(db.store, job, base, sid, actor)?
+    if project is .Some(next) {
+        for i in 0u64..next.assets.len() {
+            if next.assets.val_at_view(i) is .Some(asset) {
+                let _ = engine.place_stored(root, asset.digest, asset.format)
+            }
+        }
+    }
+    if !db.store.artifacts.is_empty() { svc.evidence.hydrate_from_store(svc.store) }
+    .Ok(result.clone())
 }

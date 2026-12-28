@@ -78,8 +78,8 @@ fn clone_plugin_answers(answers: Vec<PluginAnswer>) -> Vec<PluginAnswer> {
 
 /// The answers in the text of the state, since a script reads them in the next tick. `main` has them
 /// among the results of its SDK, and the text of the SDK is not that of `main` yet.
-fn push_plugin_answers(mut jb: JsonBuf, answers: Vec<PluginAnswer>) {
-    if answers.is_empty() { return }
+fn push_plugin_answers(mut jb: JsonBuf, answers: Vec<PluginAnswer>, checkpoint: str = "") {
+    if answers.is_empty() && checkpoint.is_empty() { return }
     jb.push_raw(",\"pluginAnswers\":[")
     for i in 0u64..answers.len() {
         if i > 0u64 { jb.push_byte(44u8) }
@@ -91,5 +91,28 @@ fn push_plugin_answers(mut jb: JsonBuf, answers: Vec<PluginAnswer>) {
         jb.push_raw(answers[i].value_json)
         jb.push_byte(93u8)
     }
+    if !checkpoint.is_empty() {
+        if !answers.is_empty() { jb.push_byte(44u8) }
+        jb.push_raw("[\"__pe_world_plugin__\",\"compiled_save\",")
+        jb.push_str(checkpoint)
+        jb.push_byte(93u8)
+    }
     jb.push_byte(93u8)
+}
+
+/// Preserve the exact order and number representation of the guest data.
+/// A raw checkpoint remains intact for restoration and intervention.
+fn checkpoint_world_json(text: str) -> str {
+    let bytes: [u8] = text
+    let cursor = std.json.Cursor.new(bytes)
+    loop {
+        let field = cursor.next_field() catch { _ => return text.clone() }
+        let .Some(entry) = field else { break }
+        let key = member_name(entry) catch { _ => return text.clone() }
+        if key=="state" {
+            let raw = entry.value.raw() catch { _ => return text.clone() }
+            return std.text.from_utf8_lossy(raw)
+        }
+    }
+    text.clone()
 }

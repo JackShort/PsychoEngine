@@ -1,173 +1,413 @@
-// Pure-Venom gameplay script for Witchlight (`caps: []`, `@deterministic`).
-// Third-person over-the-shoulder boom walk, forest shrine channeling, mossy arch
-// level transition to `summit` with entity/state carry, dynamic weather shift, and beacon lighting.
+// Pure-Venom gameplay script for Witchlight (`examples/witchlight/scripts/game.venom`).
+// Draw the last spark from the forest shrine, cross the mossy arch to the cloud-sea summit, and light the beacon.
 
-priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
-    if v < lo { lo } else if v > hi { hi } else { v }
+@derive(std.Json)
+pub struct WalkMotion {
+    pub yaw: f32 = 0.0f32
+    pub pitch: f32 = 0.0f32
+    pub vx: f32 = 0.0f32
+    pub vy: f32 = 0.0f32
+    pub vz: f32 = 0.0f32
+    pub heading: Option<f32> = .None
+    pub facing: Option<f32> = .None
+    pub last: Option<[f32; 2]> = .None
+    pub phase: f32 = 0.0f32
+    pub arm: Option<f32> = .None
 }
 
-priv fn push_vec3(mut out: std.bytes.Bytes, v: Vec3) {
-    out.push_str("[${v.x},${v.y},${v.z}]")
+@derive(std.Json)
+pub struct State {
+    pub motion: WalkMotion = WalkMotion {}
+    pub stage: i32 = 0i32
+    pub channel: i32 = 0i32
+    pub celebrate: i32 = 0i32
+    pub z: f32 = 0.0f32
+    pub active: str = "idle"
 }
 
-priv fn push_quat(mut out: std.bytes.Bytes, q: Quat) {
-    out.push_str("[${q.x},${q.y},${q.z},${q.w}]")
+@derive(std.Json)
+priv struct LevelInfo {
+    pub id: str = "wood"
+    pub pending: bool = false
+    pub entered: u32 = 0u32
+}
+
+@derive(std.Json)
+priv struct CameraOut {
+    pub eye: [f32; 3] = [0.0f32, 2.0f32, 3.0f32]
+    pub target: [f32; 3] = [0.0f32, 1.4f32, 0.0f32]
+    pub fov: f32 = 48.0f32
+    pub cut: bool = false
+}
+
+@derive(std.Json)
+priv struct MoveSlideVal {
+    pub displacement: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub stepHeight: f32 = 0.23f32
+    pub snapDistance: f32 = 0.12f32
+}
+
+@derive(std.Json)
+priv struct BodyAction {
+    pub r#type: str = "moveAndSlide"
+    pub value: MoveSlideVal = MoveSlideVal {}
+}
+
+@derive(std.Json)
+priv struct SphereShape {
+    pub r#type: str = "sphere"
+    pub radius: f32 = 0.175f32
+}
+
+@derive(std.Json)
+priv struct SweepFilter {
+    pub ignore: str = "player"
+    pub limit: u32 = 1u32
+}
+
+@derive(std.Json)
+priv struct BoomQuery {
+    pub r#type: str = "sweep"
+    pub shape: SphereShape = SphereShape {}
+    pub translation: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub displacement: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub filter: SweepFilter = SweepFilter {}
+}
+
+@derive(std.Json)
+priv struct QueriesOut {
+    pub boom: BoomQuery = BoomQuery {}
+}
+
+@derive(std.Json)
+priv struct KindledEvent {
+    pub place: str = ""
+}
+
+@derive(std.Json)
+priv struct SoundAt {
+    pub at: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+}
+
+@derive(std.Json)
+priv struct SoundPitch {
+    pub pitch: f32 = 1.0f32
+}
+
+@derive(std.Json)
+priv struct WeatherWood {
+    pub sunStrength: f32 = 5.22f32
+    pub clouds: f32 = 0.12f32
+    pub wind: f32 = 1.2f32
+    pub durationTicks: u32 = 85u32
+}
+
+@derive(std.Json)
+priv struct WeatherSummit {
+    pub sunStrength: f32 = 6.3f32
+    pub fog: f32 = 0.4f32
+    pub wind: f32 = 1.34f32
+    pub durationTicks: u32 = 112u32
+}
+
+@derive(std.Json)
+priv struct LevelCarry {
+    pub entities: Vec<str> = []
+    pub state: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct PlaceStop {
+    pub translation: [f32; 3] = [0.0f32, 0.86f32, 5.0f32]
+    pub stop: bool = true
+}
+
+@derive(std.Json)
+priv struct PlaceAt {
+    pub translation: [f32; 3] = [0.0f32, 0.0f32, 5.0f32]
+}
+
+@derive(std.Json)
+priv struct LevelPlace {
+    pub player: PlaceStop = PlaceStop {}
+    pub witch: PlaceAt = PlaceAt { translation: [0.0f32, 0.0f32, 5.0f32] }
+    pub aura: PlaceAt = PlaceAt { translation: [0.0f32, 1.26f32, 5.0f32] }
+}
+
+@derive(std.Json)
+priv struct LevelTransition {
+    pub to: str = "summit"
+    pub carry: LevelCarry = LevelCarry {}
+    pub place: LevelPlace = LevelPlace {}
+}
+
+@derive(std.Json)
+priv struct WitchAnim {
+    pub fade: f32 = 0.175f32
+    pub rate: f32 = 1.0f32
+}
+
+@derive(std.Json)
+priv struct UiOut {
+    pub task: str = ""
+    pub target: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub near: bool = false
+    pub distance: i32 = 0i32
+    pub spell: bool = false
+    pub waiting: bool = false
+    pub grounded: bool = false
+}
+
+priv struct WalkOut {
+    pub camera: CameraOut
+    pub boom: BoomQuery
+    pub actions: Vec<BodyAction>
+    pub rotation: [f32; 4]
+    pub speed: f32
+    pub footstep: bool
+    pub feet: [f32; 3]
+    pub heading: f32
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn dist2(x: f32, z: f32) -> f32 {
+    std.f32.sqrt(x * x + z * z)
+}
+
+priv fn exp_neg(x: f32) -> f32 {
+    std.f32.pow(2.71828183f32, -x)
+}
+
+priv fn boom_hit_fraction(hits: Vec<std.json.Value>) -> Option<f32> {
+    for h in hits {
+        let is_boom = match h.get_view("id") {
+            .Some(v) => (v.as_str() ?? "boom") == "boom"
+            .None => true
+        }
+        if is_boom {
+            if h.get_view("fraction") is .Some(fv) {
+                if fv.as_f64() is .Some(fr) { return .Some(fr.to_f32()) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn walk_third(
+    mut f: pe.Frame,
+    mut s: WalkMotion,
+    speed_opt: f32,
+    locked: bool,
+    stride: f32,
+    grounded: bool,
+) -> WalkOut {
+    let p = f.pose("player").translation
+    let dt = f.dt
+    let up = 0.86f32
+    let distance = 3.06f32
+    let pivot_h = 1.41f32
+    let lift = 0.71f32
+    let shoulder = 0.46f32
+    let fov = 48.0f32
+
+    s.yaw += f.input("lookX") * dt * 2.25f32
+    s.pitch = clamp_f32(s.pitch + f.input("lookY") * dt * 1.33f32, -1.19f32, 1.14f32)
+    let dx = f.input("moveX")
+    let dz = f.input("moveY")
+    let sin_y = std.f32.sin(s.yaw)
+    let cos_y = std.f32.cos(s.yaw)
+    let raw_len = std.f32.sqrt(dx * dx + dz * dz)
+    let length = if raw_len > 1.0f32 { raw_len } else { 1.0f32 }
+    let gain = if locked { 0.0f32 } else { speed_opt / length }
+    let approach = 1.0f32 - exp_neg(19.0f32 * dt)
+    s.vx = s.vx * (1.0f32 - approach) + (cos_y * dx + sin_y * dz) * gain * approach
+    s.vz = s.vz * (1.0f32 - approach) + (sin_y * dx - cos_y * dz) * gain * approach
+    let spd = std.f32.sqrt(s.vx * s.vx + s.vz * s.vz)
+    if spd < 0.008f32 {
+        s.vx = 0.0f32
+        s.vz = 0.0f32
+    }
+    s.vy = if grounded { 0.0f32 } else { let ny = s.vy - dt * 19.0f32; if ny < -19.0f32 { -19.0f32 } else { ny } }
+    let displacement: [f32; 3] = [s.vx * dt, s.vy * dt, s.vz * dt]
+    let actions: Vec<BodyAction> = [BodyAction {
+        r#type: "moveAndSlide"
+        value: MoveSlideVal { displacement, stepHeight: 0.23f32, snapDistance: 0.12f32 }
+    }]
+    if spd > 0.12f32 { s.heading = .Some(std.f32.atan2(s.vx, -s.vz)) }
+    let angle = s.heading ?? s.yaw
+    let prev_face = s.facing ?? angle
+    let d = angle - prev_face
+    let wrapped = std.f32.atan2(std.f32.sin(d), std.f32.cos(d))
+    let step_t = dt * 16.0f32
+    let next_face = prev_face + wrapped * (if step_t < 1.0f32 { step_t } else { 1.0f32 })
+    s.facing = .Some(next_face)
+    let rotation: [f32; 4] = [0.0f32, -std.f32.sin(next_face * 0.5f32), 0.0f32, std.f32.cos(next_face * 0.5f32)]
+
+    let actual = match s.last {
+        .Some(prev) => dist2(prev[0u64] - p[0u64], prev[1u64] - p[2u64])
+        .None => 0.0f32
+    }
+    s.last = .Some([p[0u64], p[2u64]])
+    let prev_phase = s.phase
+    s.phase = prev_phase + actual / stride
+    let footstep = std.f32.floor(prev_phase * 2.0f32) != std.f32.floor(s.phase * 2.0f32) && grounded
+
+    let facing: [f32; 3] = [sin_y * std.f32.cos(s.pitch), std.f32.sin(s.pitch), -cos_y * std.f32.cos(s.pitch)]
+    let pivot: [f32; 3] = [p[0u64] + cos_y * shoulder, p[1u64] + pivot_h - up, p[2u64] + sin_y * shoulder]
+    let arm: [f32; 3] = [-facing[0u64] * distance, lift - facing[1u64] * distance, -facing[2u64] * distance]
+    let boom = BoomQuery {
+        r#type: "sweep"
+        shape: SphereShape { r#type: "sphere", radius: 0.175f32 }
+        translation: pivot
+        displacement: arm
+        filter: SweepFilter { ignore: "player", limit: 1u32 }
+    }
+    let hit_frac = boom_hit_fraction(f.hits<std.json.Value>())
+    let limit = match hit_frac {
+        .Some(fr) => {
+            let trimmed = fr - 0.012f32
+            if trimmed > 0.036f32 { trimmed } else { 0.036f32 }
+        }
+        .None => 1.0f32
+    }
+    let prev_arm = s.arm ?? 1.0f32
+    let relaxed = prev_arm + (1.0f32 - prev_arm) * dt * 9.0f32
+    let next_arm = if limit < relaxed { limit } else { relaxed }
+    s.arm = .Some(next_arm)
+    let camera = CameraOut {
+        eye: [pivot[0u64] + arm[0u64] * next_arm, pivot[1u64] + arm[1u64] * next_arm, pivot[2u64] + arm[2u64] * next_arm]
+        target: [pivot[0u64] + facing[0u64] * 1.4f32, pivot[1u64] + facing[1u64] * 1.4f32, pivot[2u64] + facing[2u64] * 1.4f32]
+        fov
+        cut: f.tick == 1u32 || (prev_arm - next_arm) > 0.5f32
+    }
+    WalkOut {
+        camera
+        boom
+        actions: move actions
+        rotation
+        speed: actual / dt
+        footstep
+        feet: [p[0u64], p[1u64] - up, p[2u64]]
+        heading: next_face
+    }
 }
 
 @deterministic
-pub fn step(state: str, input: str) -> Result<str, str> {
-    let cs = std.json.Cursor.new(state)
-    let ci = std.json.Cursor.new(input)
+pub fn start() -> State {
+    State {}
+}
 
-    let stage = cs.u64_or("stage", 0u64) catch { _ => 0u64 }
-    let channel = cs.u64_or("channel", 0u64) catch { _ => 0u64 }
-    let celebrate = cs.u64_or("celebrate", 0u64) catch { _ => 0u64 }
-    let yaw = (cs.f64_or("yaw", 0.0f64) catch { _ => 0.0f64 }).to_f32()
-    let pitch = (cs.f64_or("pitch", 0.0f64) catch { _ => 0.0f64 }).to_f32()
-    let vx = (cs.f64_or("vx", 0.0f64) catch { _ => 0.0f64 }).to_f32()
-    let vy = (cs.f64_or("vy", 0.0f64) catch { _ => 0.0f64 }).to_f32()
-    let vz = (cs.f64_or("vz", 0.0f64) catch { _ => 0.0f64 }).to_f32()
-    let heading = (cs.f64_or("heading", 0.0f64) catch { _ => 0.0f64 }).to_f32()
-    let arm = (cs.f64_or("arm", 1.0f64) catch { _ => 1.0f64 }).to_f32()
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let lvl = f.level<LevelInfo>() ?? LevelInfo {}
+    let summit = lvl.id == "summit"
+    let p = f.pose("player").translation
+    let grounded = f.body("player").grounded
+    let target: [f32; 3] = if summit {
+        [0.0f32, 2.84f32, -5.4f32]
+    } else if s.stage == 0i32 {
+        [1.22f32, 2.84f32, 3.0f32]
+    } else {
+        [0.0f32, 2.9f32, -11.0f32]
+    }
+    let dx = target[0u64] - p[0u64]
+    let dz = target[2u64] - p[2u64]
+    let distance = dist2(dx, dz)
+    let near = distance < (if s.stage == 1i32 { 2.65f32 } else { 2.48f32 })
+    let charging = near && f.input("cast") > 0.0f32 && s.stage != 1i32 && s.celebrate == 0i32
+    s.channel = if charging { s.channel + 1i32 } else { 0i32 }
 
-    let tick = ci.u64_or("tick", 1u64) catch { _ => 1u64 }
-    let dt = (ci.f64_or("dt", 0.0166667f64) catch { _ => 0.0166667f64 }).to_f32()
-    let level_id = ci.str_or("level", "forest") catch { _ => "forest" }
-    let pending = ci.bool_or("levelPending", false) catch { _ => false }
-    let cast_in = ci.bool_or("cast", false) catch { _ => false }
-    let run_in = ci.bool_or("run", false) catch { _ => false }
-    let grounded = ci.bool_or("grounded", true) catch { _ => true }
-    let look_x = (ci.f64_or("lookX", 0.0f64) catch { _ => 0.0f64 }).to_f32()
-    let look_y = (ci.f64_or("lookY", 0.0f64) catch { _ => 0.0f64 }).to_f32()
-    let move_x = (ci.f64_or("moveX", 0.0f64) catch { _ => 0.0f64 }).to_f32()
-    let move_y = (ci.f64_or("moveY", 0.0f64) catch { _ => 0.0f64 }).to_f32()
-    let p = Vec3.new(
-        (ci.f64_or("px", 0.0f64) catch { _ => 0.0f64 }).to_f32(),
-        (ci.f64_or("py", 0.86f64) catch { _ => 0.86f64 }).to_f32(),
-        (ci.f64_or("pz", 6.0f64) catch { _ => 6.0f64 }).to_f32(),
-    )
-
-    let summit = level_id == "summit"
-    let target = if summit { Vec3.new(0.0f32, 2.84f32, -5.4f32) }
-        else if stage == 0u64 { Vec3.new(1.22f32, 2.84f32, 3.0f32) }
-        else { Vec3.new(0.0f32, 2.9f32, -11.0f32) }
-    let to_xz = target.xz - p.xz
-    let distance = to_xz.length()
-    let near = distance < (if stage == 1u64 { 2.65f32 } else { 2.48f32 })
-    let charging = near && cast_in && stage != 1u64 && celebrate == 0u64
-    channel = if charging { channel + 1u64 } else { 0u64 }
-
-    let kindle_forest = false
-    let kindle_summit = false
-    let switch_summit = false
-    if channel == 48u64 {
-        channel = 0u64
+    if s.channel == 48i32 {
+        f.event("kindled", KindledEvent { place: lvl.id.clone() })
+        f.sound("wake", SoundAt { at: target })
+        s.channel = 0i32
         if !summit {
-            stage = 1u64
-            kindle_forest = true
+            s.stage = 1i32
+            f.set_weather(WeatherWood {})
         } else {
-            stage = 3u64
-            celebrate = 1u64
-            kindle_summit = true
+            s.stage = 3i32
+            s.celebrate = 1i32
+            f.set_weather(WeatherSummit {})
         }
     }
-    if stage == 1u64 && near && !pending && target.z == -11.0f32 {
-        stage = 2u64
-        switch_summit = true
+
+    let triggered_level = false
+    if s.stage == 1i32 && near && !lvl.pending && target[2u64] == -11.0f32 {
+        s.stage = 2i32
+        triggered_level = true
+        f.level_to(LevelTransition {
+            to: "summit"
+            carry: LevelCarry {
+                entities: ["player", "witch", "aura"]
+                state: ["motion", "stage"]
+            }
+            place: LevelPlace {}
+        })
+        f.sound("wake", pe.Plain {})
     }
 
-    let waiting = pending || switch_summit
-    let locked = celebrate > 0u64 || channel > 0u64 || waiting
-    yaw += look_x * dt * 2.25f32
-    pitch = clamp_f32(pitch + look_y * dt * 1.33f32, -1.19f32, 1.14f32)
-    let (sy, cy) = std.f32.sin_cos(yaw)
-    let (sp, cp) = std.f32.sin_cos(pitch)
-    let move_len = Vec2.new(move_x, move_y).length()
-    let norm_div = if move_len > 1.0f32 { move_len } else { 1.0f32 }
-    let max_speed = if run_in { 6.27f32 } else { 3.96f32 }
-    let gain = if locked { 0.0f32 } else { max_speed / norm_div }
-    let approach = 1.0f32 - std.f32.exp(-19.0f32 * dt)
-    vx = vx * (1.0f32 - approach) + (cy * move_x + sy * move_y) * gain * approach
-    vz = vz * (1.0f32 - approach) + (sy * move_x - cy * move_y) * gain * approach
-    let speed = Vec2.new(vx, vz).length()
-    if speed < 0.008f32 {
-        vx = 0.0f32
-        vz = 0.0f32
-    }
-    vy = if grounded { 0.0f32 } else { clamp_f32(vy - dt * 19.0f32, -19.0f32, 19.0f32) }
-    if speed > 0.12f32 { heading = std.f32.atan2(vx, -vz) }
-
-    let facing = Vec3.new(sy * cp, sp, -cy * cp)
-    let pivot = Vec3.new(p.x + cy * 0.46f32, p.y + 1.41f32 - 0.86f32, p.z + sy * 0.46f32)
-    let boom = Vec3.new(-facing.x * 3.06f32, 0.71f32 - facing.y * 3.06f32, -facing.z * 3.06f32)
-    arm = arm + (1.0f32 - arm) * dt * 9.0f32
-    let cam_eye = pivot + boom * arm
-    let cam_target = pivot + facing * 1.4f32
-
-    let witch_yaw = 3.14159265f32 - (if channel > 0u64 { std.f32.atan2(to_xz.x, -to_xz.y) } else { heading })
-    let witch_rot = Quat.from_rotation_y(witch_yaw)
-    let feet = Vec3.new(p.x, p.y - 0.86f32, p.z)
-    let aura_pos = feet + Vec3.new(0.0f32, 0.64f32, 0.0f32)
-    let clip = if celebrate > 0u64 { "victory_celebration" }
-        else if channel > 0u64 { "cast_a_spell" }
-        else if speed > 4.6f32 { "run_inplace" }
-        else if speed > 0.19f32 { "walk_inplace" }
+    let waiting = lvl.pending || triggered_level
+    let run_held = f.input("run") > 0.0f32
+    let w = walk_third(
+        mut f,
+        mut s.motion,
+        if run_held { 6.27f32 } else { 3.96f32 },
+        s.celebrate > 0i32 || s.channel > 0i32 || waiting,
+        if run_held { 2.81f32 } else { 2.06f32 },
+        grounded,
+    )
+    let a = 3.14159265f32 - (if s.channel > 0i32 { std.f32.atan2(dx, -dz) } else { w.heading })
+    let clip = if s.celebrate > 0i32 { "victory_celebration" }
+        else if s.channel > 0i32 { "cast_a_spell" }
+        else if w.speed > 4.6f32 { "run_inplace" }
+        else if w.speed > 0.19f32 { "walk_inplace" }
         else { "idle" }
+    let rate = if s.channel > 0i32 { 1.83f32 } else if w.speed > 0.19f32 { 1.32f32 } else { 1.0f32 }
 
-    let finished = false
-    let won = false
-    if celebrate > 0u64 {
-        celebrate += 1u64
-        if celebrate == 115u64 {
-            finished = true
-            won = true
+    f.set_field("player", "actions", w.actions)
+    f.set_rotation("player", w.rotation)
+    f.set_clip("witch", clip)
+    f.set_translation("witch", w.feet)
+    f.set_rotation("witch", [0.0f32, std.f32.sin(a * 0.5f32), 0.0f32, std.f32.cos(a * 0.5f32)])
+    f.set_field("witch", "animation", WitchAnim { fade: 0.175f32, rate })
+    f.set_visible("aura", s.stage > 0i32 || s.channel > 5i32)
+    f.set_translation("aura", [w.feet[0u64], w.feet[1u64] + 0.64f32, w.feet[2u64]])
+
+    if w.footstep {
+        f.sound("foot", SoundPitch { pitch: if run_held { 1.11f32 } else { 0.94f32 } })
+    }
+
+    if s.celebrate > 0i32 {
+        s.celebrate += 1i32
+        if s.celebrate == 115i32 {
+            f.finish(true, "Light returns to the tower. Below the clouds, the old road shines.")
         }
     }
-    if p.y < -2.4f32 {
-        finished = true
-        won = false
+    if p[1u64] < -2.4f32 {
+        f.finish(false, "The light sank beneath the mist.")
     }
 
+    let camera = w.camera
+    if lvl.entered == f.tick { camera.cut = true }
+    s.z = p[2u64]
+    s.active = clip
+    f.camera(camera)
+    f.queries(QueriesOut { boom: w.boom })
+    f.gauge("pace", w.speed.to_f64(), "m/s")
     let task = if waiting { "Beyond the clouds" }
-        else if celebrate > 0u64 { "The beacon burns" }
-        else if stage == 0u64 { "Find the forest shrine" }
+        else if s.celebrate > 0i32 { "The beacon burns" }
+        else if s.stage == 0i32 { "Find the forest shrine" }
         else if summit { "Light the beacon" }
         else { "Cross the mossy arch" }
-
-    let out = std.bytes.Bytes.with_capacity(1536u64)
-    out.push_str("{\"state\":{\"stage\":${stage},\"channel\":${channel},\"celebrate\":${celebrate},\"yaw\":${yaw},\"pitch\":${pitch},\"vx\":${vx},\"vy\":${vy},\"vz\":${vz},\"heading\":${heading},\"arm\":${arm},\"active\":\"${clip}\"},")
-    out.push_str("\"actors\":{\"player\":{\"actions\":[{\"type\":\"moveAndSlide\",\"value\":{\"displacement\":[${vx * dt},${vy * dt},${vz * dt}],\"stepHeight\":0.23,\"snapDistance\":0.12}}]},\"witch\":{\"clip\":\"${clip}\",\"translation\":")
-    push_vec3(mut out, feet)
-    out.push_str(",\"rotation\":")
-    push_quat(mut out, witch_rot)
-    out.push_str("},\"aura\":{\"visible\":${stage > 0u64 || channel > 5u64},\"translation\":")
-    push_vec3(mut out, aura_pos)
-    out.push_str("}},\"camera\":{\"eye\":")
-    push_vec3(mut out, cam_eye)
-    out.push_str(",\"target\":")
-    push_vec3(mut out, cam_target)
-    out.push_str(",\"fov\":48,\"cut\":${tick == 1u64}},")
-    out.push_str("\"level\":")
-    if switch_summit {
-        out.push_str("{\"to\":\"summit\",\"carry\":{\"entities\":[\"player\",\"witch\",\"aura\"],\"state\":[\"motion\",\"stage\"]},\"place\":{\"player\":{\"translation\":[0,0.86,5],\"stop\":true},\"witch\":{\"translation\":[0,0,5]},\"aura\":{\"translation\":[0,1.26,5]}}}")
-    } else {
-        out.push_str("null")
-    }
-    out.push_str(",\"weather\":")
-    if kindle_forest {
-        out.push_str("{\"sunStrength\":5.22,\"clouds\":0.12,\"wind\":1.2,\"durationTicks\":85}")
-    } else if kindle_summit {
-        out.push_str("{\"sunStrength\":6.3,\"fog\":0.4,\"wind\":1.34,\"durationTicks\":112}")
-    } else {
-        out.push_str("null")
-    }
-    out.push_str(",\"finish\":")
-    if finished {
-        let reason = if won { "Light returns to the tower. Below the clouds, the old road shines." } else { "The light sank beneath the mist." }
-        out.push_str("{\"win\":${won},\"reason\":\"${reason}\"}")
-    } else {
-        out.push_str("null")
-    }
-    out.push_str(",\"ui\":{\"task\":\"${task}\",\"near\":${near},\"distance\":${std.f32.round(distance).to_i64()},\"spell\":${near && !waiting && celebrate == 0u64 && stage != 1u64},\"waiting\":${waiting},\"grounded\":${grounded}}}")
-    .Ok(out.into_str_lossy())
+    f.ui(UiOut {
+        task
+        target
+        near
+        distance: std.f32.round(distance).to_i32()
+        spell: near && !waiting && s.celebrate == 0i32 && s.stage != 1i32
+        waiting
+        grounded
+    })
 }

@@ -1,0 +1,1492 @@
+/// Desktop host orchestration helpers: `u.game` UI model construction, `PlatformOp` command queue,
+/// `inspect()` JSON builder, macOS `NSAccessibility` node projection, `--script` step execution,
+/// and failure/recovery recording.
+namespace pe_player_desktop
+
+/// Each window chooses at most one optional session seed. The resulting
+/// integer is recorded just like an explicitly selected numeric seed.
+struct LaunchSeed {
+    entropy: u32 = 1u32
+    selected: Option<u32> = .None
+}
+
+/// Collect the window's seed in the platform host. Only a resolved integer
+/// enters gameplay and recordings, never a clock or random capability.
+fn LaunchSeed.for_window() -> LaunchSeed needs { std.sys.Random } {
+    let seed = std.perf.now_ns().to_u32()
+    if (try std.sys.Random.bytes(4u64)) is .Ok(b) && b.len()==4u64 {
+        seed = b[0u64].to_u32() | (b[1u64].to_u32() << 8u32)
+            | (b[2u64].to_u32() << 16u32) | (b[3u64].to_u32() << 24u32)
+    }
+    LaunchSeed { entropy: seed }
+}
+
+fn LaunchSeed.select(mut s: LaunchSeed, value: std.json.Value, fallback: u32) -> u32 {
+    if value.as_str()==.Some("session") {
+        if s.selected is .Some(seed) { return seed }
+        let seed = s.entropy
+        if seed==0u32 { seed=1u32 }
+        s.selected = .Some(seed)
+        return seed
+    }
+    (value.as_u64() ?? fallback.to_u64()).to_u32()
+}
+
+pub enum PlatformOp {
+    Reset { seed: u32, seat: u8, menu: bool }
+    Save { slot: str }
+    Load { slot: str, replay: bool }
+    Seek { tick: u32 }
+    Drop { path: str, replay: bool }
+    Export { slot: str }
+}
+
+pub fn PlatformOp.is_stored(op: PlatformOp) -> bool {
+    match op {
+        .Save { .. } => true
+        _ => false
+    }
+}
+
+/// Builds the `u.game` model object passed to `view(u)` and `handle(e, s, u)` in `interface.pui`.
+pub fn build_ui_game_model(
+    session: PlaySession,
+    closing: Closing,
+    window: GameWindow,
+    mode_keeper: WindowModeKeeper,
+    devices: DeviceInput,
+    hold: MouseHold,
+) -> std.json.Value {
+    let g = std.json.object()
+    g.push("phase", interface.j_str(session.mode))
+    g.push("tick", interface.j_u64(session.tick().to_u64()))
+    g.push("title", interface.j_str(session.name))
+    g.push("description",interface.j_str(session.description))
+    g.push("input",if session.mode=="playing" { std.json.Value.Null } else { devices.control_model(session.ui.rebinding) })
+    g.push("cameras",session.cameras)
+    g.push("view",session.selected_camera)
+    g.push("controller",std.json.Value.parse(devices.input.hub.controller_json()) catch { _=>std.json.Value.Null })
+    g.push("progress",std.json.Value.parse(session.progress.progress.status.text()) catch { _=>std.json.Value.Null })
+
+    // Expose live script state JSON (`u.game.state`, e.g. bell-yard `u.game.state.rung`)
+    let script_state = match session.run {
+        .Some(r) => std.json.Value.parse(r.module.snapshot_state_json()) catch { _ => interface.j_empty_obj() }
+        .None => interface.j_empty_obj()
+    }
+    g.push("state", script_state)
+
+    let hud_val = match session.run {
+        .Some(r) => std.json.Value.parse(r.state.play.ui_json) catch { _ => interface.j_empty_obj() }
+        .None => interface.j_empty_obj()
+    }
+    g.push("hud", hud_val)
+
+    let in_menu = session.mode == "menu"
+    let rec_obj: std.json.Value = .Null
+    let continues_tick: Option<u64> = .None
+    if in_menu {
+        if session.pending_recovery is .Some(rec) {
+            let ro = std.json.object()
+            ro.push("tick", interface.j_u64(rec.item.played.tick))
+            ro.push("continues", interface.j_bool(rec.continues))
+            rec_obj = ro.finish()
+            if rec.continues {
+                continues_tick = .Some(rec.item.played.tick)
+            }
+        }
+    }
+    let others=Vec.new<std.json.Value>()
+    let older:Option<u64> = .None
+    for item in session.other_saves {
+        let row=std.json.object()
+        row.push("slot",interface.j_str(item.slot))
+        if item.damaged { row.push("damaged",interface.j_bool(true)) }
+        else {
+            row.push("tick",interface.j_u64(item.tick))
+            row.push("build",interface.j_str(item.build))
+            row.push("refused",interface.j_bool(item.refused))
+            if !session.slot_available && item.slot=="local" && !item.refused && older is .None { older=.Some(item.tick) }
+        }
+        others.push(row.finish())
+    }
+    if continues_tick is .None { continues_tick=older }
+    let has_save = session.slot_available || (continues_tick is .Some(_))
+    g.push("hasSave", interface.j_bool(has_save))
+    let last_saved_val: std.json.Value = match continues_tick {
+        .Some(t) => interface.j_u64(t)
+        .None => match session.last_saved_tick {
+            .Some(t) => interface.j_u64(t)
+            .None => .Null
+        }
+    }
+    g.push("lastSaved", last_saved_val)
+    g.push("recovery", rec_obj)
+    g.push("otherSaves",interface.j_list(others))
+    g.push("opening", session.opening_value())
+    g.push("quit", closing.model_value())
+
+    g.push("settings",session.settings.audio_model())
+
+    g.push("persistence", session.persistence.clone())
+
+    let disp = std.json.object()
+    if session.settings.video.describe(window.seen, session.settings.quality) is .Object { keys, values } {
+        for i in 0u64..keys.len() { disp.push(keys[i].clone(), values[i].clone()) }
+    }
+    disp.push("windowMode", interface.j_str(window.modes.mode.name()))
+    disp.push("windowPending", interface.j_bool(window.modes.pending() is .Some(_)))
+    if !mode_keeper.error.is_empty() {
+        disp.push("windowError", interface.j_str(mode_keeper.error))
+    } else if !window.modes.error.is_empty() {
+        disp.push("windowError", interface.j_str(window.modes.error))
+    } else {
+        disp.push("windowError", .Null)
+    }
+    g.push("display", disp.finish())
+
+    g.push("cursor",hold.ui_value(window.id==0u64))
+    g.push("touch", interface.j_bool(false))
+    g.push("caption",session.caption_value())
+    g.finish()
+}
+
+/// Converts `packages/interface` semantic nodes into flat C-ABI `PeSdlA11yNode` structs for macOS NSAccessibility.
+pub fn build_a11y_nodes(semantics: [std.json.Value], focused_id: str) -> Vec<pe.ffi.sdl3.PeSdlA11yNode> {
+    let out = Vec.new<pe.ffi.sdl3.PeSdlA11yNode>()
+    for i in 0u64..semantics.len() {
+        let n = semantics[i]
+        let id = interface.j_get_str(n, "id") ?? ""
+        if id.is_empty() { continue }
+        let role = interface.j_get_str(n, "role") ?? ""
+        let name = interface.j_get_str(n, "name") ?? ""
+        let disabled = match n.get_view("disabled") { .Some(.Bool { value }) => value, _ => false }
+        let interactive = match n.get_view("interactive") { .Some(.Bool { value }) => value, _ => role == "button" }
+        let (x, y, w, h): (f64, f64, f64, f64) = match n.get_view("bounds") {
+            .Some(b) => (
+                (match b.get_view("x") { .Some(v) => v.as_f64() ?? 0.0f64, .None => 0.0f64 }),
+                (match b.get_view("y") { .Some(v) => v.as_f64() ?? 0.0f64, .None => 0.0f64 }),
+                (match b.get_view("width") { .Some(v) => v.as_f64() ?? 0.0f64, .None => 0.0f64 }),
+                (match b.get_view("height") { .Some(v) => v.as_f64() ?? 0.0f64, .None => 0.0f64 }),
+            )
+            .None => (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+        }
+        let id_arr: [u8; 64] = [0u8; 64]
+        let id_b: [u8] = id
+        let id_n = std.num.min<u64>(id_b.len(), 64u64)
+        for k in 0u64..id_n { id_arr[k] = id_b[k] }
+
+        let role_arr: [u8; 32] = [0u8; 32]
+        let role_b: [u8] = role
+        let role_n = std.num.min<u64>(role_b.len(), 32u64)
+        for k in 0u64..role_n { role_arr[k] = role_b[k] }
+
+        let name_arr: [u8; 192] = [0u8; 192]
+        let name_b: [u8] = name
+        let name_n = std.num.min<u64>(name_b.len(), 192u64)
+        for k in 0u64..name_n { name_arr[k] = name_b[k] }
+
+        let flags: u32 = 0u32
+        if disabled { flags |= 1u32 }
+        if !focused_id.is_empty() && focused_id == id { flags |= 2u32 }
+        if interactive { flags |= 4u32 }
+        if role == "text" || role == "label" || role == "status" || role == "alert" { flags |= 8u32 }
+
+        out.push(pe.ffi.sdl3.PeSdlA11yNode {
+            x, y, w, h
+            id_len: id_n.to_u32()
+            role_len: role_n.to_u32()
+            name_len: name_n.to_u32()
+            flags
+            id: id_arr
+            role: role_arr
+            name: name_arr
+        })
+    }
+    out
+}
+
+/// Extracts authored `presentation.window.mode` from `interface.pui` config.
+pub fn authored_window_mode_from(presentation: std.json.Value) -> Option<WindowMode> {
+    let .Some(wv) = presentation.get_view("window") else { return .None }
+    let .Some(.Str { value }) = wv.get_view("mode") else { return .None }
+    WindowMode.parse(value)
+}
+
+/// Checks whether any scripted or physical pad has a held button (>0.5) or stick deflection (>0.3).
+pub fn any_pad_held(pads: [world.Pad]) -> bool {
+    for i in 0u64..pads.len() {
+        for b in 0u64..16u64 {
+            if pads[i].buttons[b] > 0.5f64 { return true }
+        }
+        for a in 0u64..4u64 {
+            if std.f64.abs(pads[i].axes[a]) > 0.3f64 { return true }
+        }
+    }
+    false
+}
+
+/// Live graphics-memory pool tracker, OS budget watch (`PoolWatch`), and frame-rate/scale controls
+/// matching `origin/main:crates/render/src/pools.rs::Pools` + `crates/desktop/src/platform.rs`.
+pub struct DesktopPoolControl {
+    pub asked: pe_render.RenderBudgets
+    pub live: pe_render.RenderBudgets
+    pub card: Option<pe_render.GpuCard>
+    pub watch: pe_render.PoolWatch = pe_render.PoolWatch {}
+    pub pretend_mib: Option<u32> = .None
+    pub force_poll: bool = false
+    pub polled_ns: u64 = 0u64
+    pub frame_limit_hz: Option<u32> = .None
+    pub measure_gpu: Option<bool> = .None
+}
+
+pub fn DesktopPoolControl.new(
+    asked: pe_render.RenderBudgets,
+    live: pe_render.RenderBudgets,
+    move card: Option<pe_render.GpuCard>,
+    pretend_mib: Option<u32>,
+) -> DesktopPoolControl {
+    DesktopPoolControl { asked, live, card: move card, pretend_mib }
+}
+
+pub fn DesktopPoolControl.set_pretend_memory(mut p: DesktopPoolControl, mib: Option<u32>) {
+    p.pretend_mib = mib
+    p.force_poll = true
+}
+
+/// Polls `PoolWatch` once per second (or immediately after `set_pretend_memory`), returning new
+/// budgets when the texture/geometry/shadow pools should resize.
+pub fn DesktopPoolControl.poll_now(mut p: DesktopPoolControl, card: pe_render.GpuCard, now_ns: u64) -> Option<pe_render.RenderBudgets> {
+    if !p.force_poll && p.polled_ns != 0u64 && now_ns < p.polled_ns + 1_000_000_000u64 { return .None }
+    p.force_poll = false
+    p.polled_ns = now_ns
+    p.card = .Some(pe_render.GpuCard { kind: card.kind, total: card.total, budget: card.budget, used: card.used, source: card.source.clone() })
+    match p.watch.poll(p.asked, p.live, card) {
+        .Some(next) => {
+            p.live = next
+            .Some(next)
+        }
+        .None => .None
+    }
+}
+
+/// Dispatches a platform / input / event command emitted by `view(u)`, `handle(e)`, or `--script`.
+pub fn dispatch_desktop_command(
+    cmd: std.json.Value,
+    mut session: PlaySession,
+    mut closing: Closing,
+    mut window: GameWindow,
+    mut devices: DeviceInput,
+    mut speaker: SoundOutput,
+    mut hold: MouseHold,
+    mut pools: DesktopPoolControl,
+    now_ns: u64,
+) needs { pe.ffi.sdl3.Sdl3Raw } {
+    let kind = interface.j_get_str(cmd, "kind") ?? ""
+    if session.mode == "loading" { return }
+    devices.menu_command(cmd)
+    if kind != "platform" { return }
+    let name = interface.j_get_str(cmd, "name") ?? ""
+    let data = match cmd.get_view("data") {
+        .Some(dv) => match dv {
+            .Object { .. } => dv.to_owned()
+            _ => interface.j_empty_obj()
+        }
+        .None => interface.j_empty_obj()
+    }
+    let slot = match interface.j_get_str(data, "slot") {
+        .Some(s) if !s.is_empty() => s
+        _ => "local"
+    }
+    if name == "quit" {
+        closing.command(data)
+    } else if name == "start" || name == "restart" || name == "menu" {
+        if name!="menu" {
+            let mode=session.settings.cursor_preference ?? hold.default_mode
+            let _=hold.apply_mode(window.id,hold.set_mode(mode))
+            devices.menu.clear()
+        }
+        session.queue_launch(name,data)
+        session.reset_view(interface.j_get_str(data,"camera"),true)
+        devices.let_go()
+    } else if name == "speed" {
+        session.set_speed(data)
+    } else if name == "save" {
+        session.ops.push(.Save { slot })
+    } else if name == "load" || name=="replay" {
+        session.queue_open(slot,name=="replay")
+    } else if name=="cancelLoad" {
+        session.cancel_opening()
+        devices.let_go()
+        devices.menu.clear()
+    } else if name=="seek" {
+        if interface.j_get_u64(data,"tick") is .Some(target) { session.ops.push(.Seek { tick:target.to_u32() }) }
+    } else if name=="exportRecording" {
+        session.ops.push(.Export { slot })
+    } else if name=="importRecording" {
+        session.import_replay=interface.j_get_bool(data,"replay") ?? false
+        session.ui.notice="Drop a recording file on the window to import it"
+    } else if name == "pause" {
+        if session.mode == "playing" || session.mode == "replay" {
+            devices.menu.clear()
+            session.mode = "paused"
+            session.paused = true
+            session.carry = 0u64
+            devices.let_go()
+            devices.stop_rumble()
+        }
+    } else if name == "resume" {
+        if session.mode == "paused" {
+            session.mode = if session.tick()<session.replay_until { "replay" } else { "playing" }
+            session.paused = false
+            session.carry = 0u64
+        }
+    } else if name == "windowMode" {
+        let wanted = interface.j_get_str(data, "mode") ?? ""
+        if WindowMode.parse(wanted) is .Some(m) {
+            window.request(m, now_ns)
+        }
+    } else if name == "audio" {
+        session.settings.adjust_sound(data)
+        speaker.set_prefs(session.settings.sound)
+        session.changed_preferences=true
+    } else if name=="settings" {
+        session.ui.apply_display_settings(data)
+    } else if name=="sound" {
+        speaker.menu_sound(data)
+    } else if name=="axis" {
+        if devices.axis_from_menu(data) {
+            let trace=interface.j_set(data,"kind",interface.j_str("axis"))
+            session.device_trace.push(interface.j_set(trace,"owner",interface.j_str("ui")))
+        }
+    } else if name=="rebind" {
+        session.ui.ask_binding(mut devices,data)
+    } else if name=="camera" {
+        if session.set_view(data) is .Err(why) { session.ui.notice=why.clone() }
+    } else if name == "cursor" {
+        let wanted = interface.j_get_str(data, "mode") ?? ""
+        let parsed = parse_cursor_mode_name(wanted, hold.default_mode)
+        if data.get_view("untilRelease") is .Some(ur) {
+            let persist = match data.get_view("persist") { .Some(.Bool { value }) => value, _ => false }
+            let btn_ok = match ur.as_i64() {
+                .Some(b) => b >= 0i64 && b <= 4i64
+                .None => false
+            }
+            if parsed == .Some(.Captured) && !persist && btn_ok {
+                if session.is_playing() {
+                    let b = ur.as_i64() ?? 0i64
+                    let _ = hold.apply_mode(window.id, hold.drag(b))
+                }
+            } else { session.ui.notice="Expected temporary mouse capture with button 0 through 4" }
+        } else if parsed is .Some(m) {
+            let leaving = hold.locked && m != .Captured
+            let _ = hold.apply_mode(window.id, hold.set_mode(m))
+            if leaving { devices.let_go() }
+            if interface.j_get_flag(data,"persist") {
+                session.settings.set_cursor(m,wanted)
+                session.changed_preferences=true
+            }
+        } else { session.ui.notice="Expected visible, hidden, captured or default cursor" }
+    } else if name == "clipboard" {
+        if interface.j_get_str(data, "text") is .Some(t) {
+            let _ = write_clipboard(t)
+        }
+    } else if name=="output" || name=="vsync" || name=="shadowCache" {
+        let field = if name=="shadowCache" { "mib" } else { "mode" }
+        let value = match data.get_view(field) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        if session.settings.video.request_display(name,value) is .Err(why) { session.ui.notice=why }
+    } else if name == "measureGpu" {
+        pools.measure_gpu = .Some(match data.get_view("on") { .Some(.Bool { value }) => value, _ => true })
+    } else if name == "graphicsMemory" {
+        let mib: Option<u32> = match data.get_view("mib") {
+            .Some(.Null) => .None
+            .Some(v) => match v.as_u64() {
+                .Some(n) if n > 0u64 => .Some(n.to_u32())
+                _ => .None
+            }
+            .None => .None
+        }
+        pools.set_pretend_memory(mib)
+    } else if name == "frameLimit" {
+        let limit: Option<f64> = match data.get_view("hz") {
+            .Some(.Null) => .None
+            .Some(v) if v.as_str() == .Some("auto") => .None
+            .Some(v) => {
+                let .Some(hz) = v.as_f64() else { return }
+                if !(hz >= 20.0f64 && hz <= 1000.0f64) { return }
+                .Some(hz)
+            }
+            _ => return
+        }
+        let compact = session.settings.video.tier.is_compact()
+        session.settings.video.cadence.configure(compact, limit, session.settings.video.frame)
+        pools.frame_limit_hz = match limit { .Some(n) => .Some(std.f64.round(n).to_u32()), .None => .None }
+    } else if name == "resolution" {
+        if data.get_view("scale") is .Some(v) { session.settings.video.configure(v) }
+    } else if name == "quality" {
+        let mode = interface.j_get_str(data, "mode") ?? ""
+        if mode == "auto" || pe_render.QualityTier.parse(mode) is .Some(_) {
+            if !(data.get_view("keepOverrides") is .Some(.Bool { value: true })) { session.settings.video.graphics.reset() }
+            session.settings.quality = mode.clone()
+            session.scene_reload_needed = true
+        }
+    } else if name == "graphics" {
+        if session.settings.video.graphics.apply_patch(data) is .Err(why) {
+            session.ui.notice = why.clone()
+        }
+    } else if name == "outputResolution" {
+        let mode = interface.j_get_str(data, "mode") ?? ""
+        if !session.settings.video.choose_output(mode, picture_size(window.seen)) {
+            session.ui.notice = "Output resolution unavailable"
+        }
+    } else if name == "antiAliasing" {
+        let mode = interface.j_get_str(data, "mode") ?? ""
+        if pe_render.AntiAliasing.parse(mode) is .Some(aa) {
+            session.settings.video.aa = aa
+        } else {
+            session.ui.notice = "Anti-aliasing mode unavailable"
+        }
+    } else if name == "haptics" {
+        let on = match data.get_view("enabled") { .Some(.Bool { value }) => value, _ => true }
+        devices.haptics.enabled = on
+        devices.rumble_enabled = on
+        session.settings.rumble_enabled=on
+        session.changed_preferences=true
+        if !on { devices.stop_rumble() }
+    } else { session.ui.notice="Unknown platform command ${name}" }
+}
+
+fn PlaySession.queue_launch(mut session: PlaySession, name: str, data: std.json.Value) {
+    let fallback = 0u32
+    let current = 0u8
+    if session.run is .Some(r) {
+        current = r.state.player
+        if r.template() is .Some(project) { fallback = project.game.seed }
+    }
+    let menu = name=="menu"
+    let seed = if menu { fallback } else {
+        let value = match data.get_view("seed") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        session.launch_seed.select(value,fallback)
+    }
+    let seat = if menu { 0u8 } else {
+        (interface.j_get_u64(data,"seat") ?? if name=="restart" { current.to_u64() } else { 0u64 }).to_u8()
+    }
+    session.ops.push(.Reset { seed, seat, menu })
+}
+
+fn PlaySession.set_speed(mut session: PlaySession, data: std.json.Value) {
+    let rate = interface.j_get_f64(data,"rate") ?? 1.0f64
+    session.speed = if rate==0.0f64 || !std.f64.is_finite(rate) { 1.0f64 } else { std.f64.clamp(rate,0.1f64,16.0f64) }
+}
+
+/// Executes queued `PlatformOp`s in order. When `only_stored` is true (during shutdown),
+/// executes up through the last `Save` op so every requested save reaches disk.
+pub fn flush_desktop_ops(
+    mut session: PlaySession,
+    project: world.Project,
+    mut devices: DeviceInput,
+    mut speaker: SoundOutput,
+    now_ns: u64,
+    only_stored: bool,
+) needs { std.sys.Fs, pe.ffi.sdl3.Sdl3Raw } {
+    if session.changed_preferences {
+        let _=session.settings.save(SaveFolder.new(session.data_dir),session.game_id)
+        session.changed_preferences=false
+    }
+    devices.commit_controls(SaveFolder.new(session.data_dir),session.game_id)
+    if !only_stored {
+        session.update_opening(mut devices,mut speaker,now_ns,4_000_000u64)
+    }
+    let ops = std.mem.replace(mut session.ops, Vec.new<PlatformOp>())
+    let limit = ops.len()
+    if only_stored {
+        limit = 0u64
+        for i in 0u64..ops.len() {
+            if ops[i].is_stored() { limit = i + 1u64 }
+        }
+    }
+    for i in 0u64..limit {
+        match ops[i] {
+            .Reset { seed, seat, menu } => {
+                if session.restart_with(project,seed,seat,now_ns) is .Err(why) {
+                    session.ui.notice = why
+                    continue
+                }
+                session.mode = if menu { "menu" } else { "playing" }
+                session.speed = 1.0f64
+                session.paused = false
+                session.carry = 0u64
+                session.fault = ""
+                session.told = ""
+                session.next_input_id = 1u64
+                session.resumed_from = .None
+                session.log.told = 0u64
+                devices.let_go()
+                if menu {
+                    session.journal.end(.None, now_ns)
+                    devices.stop_rumble()
+                } else {
+                    session.played_any = true
+                    session.journal.restart(now_ns)
+                    session.begin_sound(mut speaker)
+                }
+            }
+            .Save { slot } => {
+                if !session.opening.is_empty() { session.waiting.push(.Save {slot:slot.clone()});continue }
+                if session.save_slot(slot.clone(), now_ns) is .Ok(kept) {
+                    if slot == "local" {
+                        session.slot_available = true
+                        session.last_saved_tick = .Some(kept.tick)
+                        session.pending_recovery = session.saves.recovery()
+                    }
+                }
+            }
+            .Load { slot,replay } => {
+                let use_recovery = !replay && (slot=="recovery"
+                    || (session.mode=="menu" && slot=="local" && match session.pending_recovery {
+                        .Some(r) => r.continues
+                        .None => false
+                    }))
+                let from=if use_recovery { "recovery" } else { slot.clone() }
+                match session.begin_opening(slot,from,replay,.None) {
+                    .Err(why) => session.persistence_error(why)
+                    .Ok(_) => session.update_opening(mut devices,mut speaker,now_ns,50_000_000u64)
+                }
+            }
+            .Seek { tick } => {
+                if !session.opening.is_empty() { session.waiting.push(.Seek {tick});continue }
+                if session.seek_to(tick,mut speaker,now_ns) is .Err(why) { session.ui.notice=why }
+            }
+            .Drop { path,replay } => {
+                match session.open_drop(path,replay) {
+                    .Err(why) => session.persistence_error(why)
+                    .Ok(_) => session.update_opening(mut devices,mut speaker,now_ns,50_000_000u64)
+                }
+            }
+            .Export { slot } => {
+                if session.export_recording(slot) is .Err(why) { session.persistence_error(why) }
+            }
+        }
+    }
+}
+
+priv fn sound_bus_name(b: sound.Bus) -> str {
+    match b {
+        .Music => "music"
+        .Ambient => "ambient"
+        .Effects => "effects"
+        .Dialogue => "dialogue"
+        .Ui => "ui"
+    }
+}
+
+priv fn on_ui_control(semantics: [std.json.Value], cx: f64, cy: f64) -> bool {
+    for i in 0u64..semantics.len() {
+        let n = semantics[i]
+        let disabled = match n.get_view("disabled") { .Some(.Bool { value }) => value, _ => false }
+        if disabled { continue }
+        let role = interface.j_get_str(n, "role") ?? ""
+        let interactive = match n.get_view("interactive") {
+            .Some(.Bool { value }) => value
+            _ => role == "button" || role == "textbox" || role == "slider" || role == "checkbox" || role == "switch" || role == "link"
+        }
+        if !interactive { continue }
+        let .Some(b) = n.get_view("bounds") else { continue }
+        let x = match b.get_view("x") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+        let y = match b.get_view("y") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+        let w = match b.get_view("width") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+        let h = match b.get_view("height") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+        if w > 0.0 && h > 0.0 && cx >= x && cy >= y && cx < x + w && cy < y + h {
+            return true
+        }
+    }
+    false
+}
+
+/// Builds the `audio` section of `inspect()`, matching `origin/main:crates/desktop/src/audio/mixer.rs::inspect`.
+pub fn build_audio_inspect_json(speaker: SoundOutput, session: PlaySession) -> std.json.Value needs { pe.ffi.sdl3.Sdl3Raw } {
+    let health = speaker.health()
+    let c = speaker.conductor
+    let has_graphs = !c.plan.graph_plans.is_empty() || !c.plan.parameters.is_empty()
+    let has_cont = c.plan.graph_mix.spatial
+    for gi in 0u64..c.plan.graph_plans.len() {
+        if c.plan.graph_plans[gi].continuous { has_cont = true; break }
+    }
+
+    let file_ids = Vec.with_capacity<std.json.Value>(session.audio_files_meta.len())
+    let decoded_files = Vec.with_capacity<std.json.Value>(session.audio_files_meta.len())
+    for fi in 0u64..session.audio_files_meta.len() {
+        let (fid, ch, frames, rate) = session.audio_files_meta[fi]
+        file_ids.push(interface.j_str(fid))
+        let fo = std.json.object()
+        fo.push("id", interface.j_str(fid))
+        fo.push("channels", interface.j_u64(ch))
+        fo.push("frames", interface.j_u64(frames))
+        fo.push("rate", interface.j_f64(rate))
+        fo.push("bytes", interface.j_u64(ch * frames * 4u64))
+        decoded_files.push(fo.finish())
+    }
+
+    let streams = Vec.with_capacity<std.json.Value>(c.loaded_streams.len())
+    for si in 0u64..c.loaded_streams.len() {
+        let (sid, info) = c.loaded_streams[si]
+        let so = std.json.object()
+        so.push("id", interface.j_str(sid))
+        so.push("codec", interface.j_str("ima-adpcm"))
+        so.push("channels", interface.j_u64(info.channels))
+        so.push("frames", interface.j_u64(info.frames))
+        so.push("rate", interface.j_u64(info.rate.to_u64()))
+        so.push("encodedBytes", interface.j_u64(info.bytes.len()))
+        so.push("windowBytes", interface.j_u64(info.window))
+        streams.push(so.finish())
+    }
+
+    let active_list = Vec.with_capacity<std.json.Value>(c.voices.len())
+    for vi in 0u64..c.voices.len() {
+        let v = c.voices[vi]
+        let vo = std.json.object()
+        vo.push("name", interface.j_str(c.voice_name(v.id, v.bus)))
+        vo.push("bus", interface.j_str(sound_bus_name(v.bus)))
+        vo.push("gain", interface.j_f64(v.level))
+        vo.push("pan", interface.j_f64(0.0f64))
+        vo.push("layers", interface.j_u64(1u64))
+        active_list.push(vo.finish())
+    }
+
+    let hist_list = Vec.with_capacity<std.json.Value>(c.history.len())
+    for hi in 0u64..c.history.len() {
+        let p = c.history[hi]
+        let ho = std.json.object()
+        ho.push("cue", interface.j_str(p.cue))
+        ho.push("bus", interface.j_str(sound_bus_name(p.bus)))
+        ho.push("time", interface.j_f64(p.time))
+        ho.push("tick", interface.j_i64(p.tick))
+        ho.push("gain", interface.j_f64(p.gain))
+        ho.push("pitch", interface.j_f64(p.pitch))
+        ho.push("priority", interface.j_f64(p.priority))
+        ho.push("recorded", interface.j_bool(p.recorded))
+        if p.placed || !p.instance.is_empty() {
+            ho.push("instance", interface.j_str(p.instance))
+            ho.push("placed", interface.j_bool(p.placed))
+            ho.push("continuous", interface.j_bool(p.continuous))
+            if p.duration > 0.0f64 {
+                ho.push("duration", interface.j_f64(p.duration))
+            }
+        }
+        hist_list.push(ho.finish())
+    }
+
+    let err_list = Vec.with_capacity<std.json.Value>(session.audio_errors.len())
+    for ei in 0u64..session.audio_errors.len() {
+        err_list.push(interface.j_str(session.audio_errors[ei]))
+    }
+
+    let stream_starts: u64 = 0u64
+    let stream_dropped: u64 = 0u64
+    let stream_peak: f64 = 0.0f64
+    let cont_active = Vec.new<std.json.Value>()
+    if !speaker.here.is_empty() {
+        stream_starts = speaker.here[0u64].mixer.stream.starts
+        stream_dropped = speaker.here[0u64].mixer.stream.dropped
+        stream_peak = speaker.here[0u64].mixer.stream.peak.to_f64()
+        let live_cont = speaker.here[0u64].mixer.stream.active_voices()
+        for ci in 0u64..live_cont.len() {
+            let cv = live_cont[ci]
+            let cvo = std.json.object()
+            cvo.push("instance", interface.j_str(cv.instance))
+            if !cv.voice_name.is_empty() { cvo.push("voice", interface.j_str(cv.voice_name)) }
+            cvo.push("obstruction", interface.j_list([
+                interface.j_f64(cv.obstruction_gain.to_f64()),
+                interface.j_f64(cv.obstruction_cutoff.to_f64()),
+                interface.j_f64(0.0f64),
+                interface.j_f64(sound.AUDIO_OPEN_HZ.to_f64()),
+            ]))
+            cont_active.push(cvo.finish())
+        }
+    } else {
+        for ci in 0u64..c.active_spatial_voices.len() {
+            let vid = c.active_spatial_voices[ci].0
+            let og = 1.0f32
+            let oc = sound.AUDIO_OPEN_HZ
+            for oi in 0u64..c.voice_obstructions.len() {
+                if c.voice_obstructions[oi].0 == vid {
+                    og = c.voice_obstructions[oi].1
+                    oc = c.voice_obstructions[oi].2
+                    break
+                }
+            }
+            let cvo = std.json.object()
+            cvo.push("instance", interface.j_str(vid))
+            cvo.push("obstruction", interface.j_list([
+                interface.j_f64(og.to_f64()),
+                interface.j_f64(oc.to_f64()),
+                interface.j_f64(0.0f64),
+                interface.j_f64(sound.AUDIO_OPEN_HZ.to_f64()),
+            ]))
+            cont_active.push(cvo.finish())
+        }
+    }
+
+    let graphs_val: std.json.Value = if has_graphs {
+        let go = std.json.object()
+        go.push("ready", interface.j_bool(true))
+        go.push("rate", interface.j_u64(48000u64))
+        go.push("channels", interface.j_u64(2u64))
+        go.push("scheduled", interface.j_u64(c.counts.scheduled))
+        go.push("dropped", interface.j_u64(c.counts.dropped))
+        go.push("history", interface.j_list(Vec.new<std.json.Value>()))
+        go.push("active", interface.j_list(Vec.new<std.json.Value>()))
+        if has_cont {
+            let st = std.json.object()
+            st.push("starts", interface.j_u64(stream_starts))
+            st.push("dropped", interface.j_u64(stream_dropped))
+            st.push("active", interface.j_list(cont_active))
+            let cont = std.json.object()
+            cont.push("ready", interface.j_bool(true))
+            cont.push("late", interface.j_u64(0u64))
+            cont.push("state", st.finish())
+            go.push("continuous", cont.finish())
+        } else {
+            go.push("continuous", .Null)
+        }
+        go.finish()
+    } else {
+        .Null
+    }
+
+    let a = std.json.object()
+    a.push("state", interface.j_str(speaker.state))
+    a.push("running", interface.j_bool(c.running))
+    a.push("events", interface.j_u64(c.counts.events))
+    a.push("scheduled", interface.j_u64(c.counts.scheduled))
+    a.push("dropped", interface.j_u64(c.counts.dropped))
+    a.push("duplicates", interface.j_u64(c.counts.duplicates))
+    a.push("late", interface.j_u64(c.counts.late))
+    a.push("peak", interface.j_f64(stream_peak))
+    a.push("loudest", interface.j_f64(stream_peak))
+    a.push("gaps", interface.j_u64(health.gaps))
+    a.push("aheadFrames", interface.j_u64(health.ahead))
+    a.push("longestMixMs", interface.j_f64(health.longest_ms))
+    a.push("active", interface.j_list(active_list))
+    a.push("files", interface.j_list(file_ids))
+    a.push("decodedFiles", interface.j_list(decoded_files))
+    a.push("streams", interface.j_list(streams))
+    a.push("graphs", graphs_val)
+    a.push("history", interface.j_list(hist_list))
+    a.push("errors", interface.j_list(err_list))
+    a.push("outputRate", interface.j_f64(speaker.rate))
+    a.finish()
+}
+
+/// Additional live renderer telemetry exported in `metrics.graphics` for `ray_queries.py` & `geometry_pool.py`.
+pub struct DesktopGraphicsExtra {
+    pub arm_report: str = "null"
+    pub internal: [u32; 2] = [0u32, 0u32]
+    pub cell_report: Option<std.json.Value> = .None
+    pub scalable: u64 = 0u64
+    pub lamps: std.json.Value = std.json.Value.Null
+    pub visuals: std.json.Value = std.json.Value.Null
+    pub placements: std.json.Value = std.json.Value.Null
+    pub cpu_ms: [f32; 3] = [0.0f32; 3]
+    pub model_pages: u64 = 0u64
+    pub model_resident: u64 = 0u64
+    pub streaming: bool = false
+    pub cut_report: Option<pe_render.CutReport> = .None
+    pub page_resizing: bool = false
+    pub geometry_resized_frame: Option<u32> = .None
+    pub mesh_tracing_enabled: bool = false
+    pub mesh_tracing_scene_json: Option<str> = .None
+    pub mesh_tracing_rays_json: Option<str> = .None
+    pub gpu_rows: Vec<f32> = Vec.new<f32>()
+}
+
+/// Builds the full `inspect()` JSON document matching `origin/main:crates/desktop/src/platform.rs::inspect`,
+/// `desktop_player.py`, `desktop_lifecycle.py`, `desktop_split.py`, `first_use.py`, `texture_pool.py`,
+/// `ray_queries.py`, and `geometry_pool.py`.
+pub fn build_inspect_json(
+    session: PlaySession,
+    window: GameWindow,
+    mode_keeper: WindowModeKeeper,
+    backend: NativeGpuBackend,
+    keeper: pe_render.Keeper,
+    report: pe_render.PainterPoolReport,
+    pools: DesktopPoolControl,
+    presented_views: [[u32; 4]],
+    presentation_sim: (u64, u64),
+    gfx_extra: DesktopGraphicsExtra,
+    devices: DeviceInput,
+    hold: MouseHold,
+    speaker: SoundOutput,
+    scripted: bool,
+    screen: DisplayScreen,
+    watched_now: bool,
+    times: FrameTimesTracker,
+    pictures: u32,
+) -> std.json.Value needs { pe.ffi.sdl3.Sdl3Raw } {
+    let outer = pe.ffi.sdl3.PeSdlOuterFrame {
+        x: window.seen.pos_x, y: window.seen.pos_y,
+        content_w: window.seen.pixel_w, content_h: window.seen.pixel_h,
+        monitor_x: 0i32, monitor_y: 0i32,
+        scale: if window.seen.scale > 0.0f32 { window.seen.scale } else { 1.0f32 },
+        maximized: 0u32, monitor_len: 0u32, reserved: 0u32, monitor: [0u8; 128],
+    }
+    let _ = pe.ffi.sdl3.Sdl3Raw.window_outer_frame(window.id, mut outer)
+    let scale_f64 = if outer.scale >= 0.25f32 { outer.scale.to_f64() } else { 1.0f64 }
+    let settled_windowed = (window.modes.pending() is .None) && window.modes.mode == .Windowed
+    let framed = settled_windowed && (window.seen.flags & pe.ffi.sdl3.SEEN_DECORATED != 0u32)
+
+    let win_obj = std.json.object()
+    win_obj.push("size", interface.j_list([interface.j_u64(outer.content_w.to_u64()), interface.j_u64(outer.content_h.to_u64())]))
+    win_obj.push("position", interface.j_list([interface.j_i64(outer.x.to_i64()), interface.j_i64(outer.y.to_i64())]))
+    win_obj.push("scaleFactor", interface.j_f64(scale_f64))
+    win_obj.push("decorated", interface.j_bool(framed))
+    win_obj.push("maximized", interface.j_bool(framed && outer.maximized != 0u32))
+    win_obj.push("resizable", interface.j_bool(framed && (window.seen.flags & pe.ffi.sdl3.SEEN_RESIZABLE != 0u32)))
+
+    let kept_on = std.json.object()
+    kept_on.push("now", interface.j_bool(watched_now))
+    kept_on.push("times", interface.j_u64(screen.count.to_u64()))
+
+    let modes_list = Vec.new<std.json.Value>()
+    modes_list.push(interface.j_str("windowed"))
+    modes_list.push(interface.j_str("borderless"))
+    if window.modes.has_fullscreen { modes_list.push(interface.j_str("fullscreen")) }
+
+    let disp = std.json.object()
+    if session.settings.video.describe(window.seen, session.settings.quality) is .Object { keys, values } {
+        for i in 0u64..keys.len() { disp.push(keys[i].clone(), values[i].clone()) }
+    }
+    disp.push("windowMode", interface.j_str(window.modes.mode.name()))
+    disp.push("windowModes", interface.j_list(modes_list))
+    disp.push("windowPending", interface.j_bool(window.modes.pending() is .Some(_)))
+    disp.push("windowError", if !mode_keeper.error.is_empty() { interface.j_str(mode_keeper.error) } else if !window.modes.error.is_empty() { interface.j_str(window.modes.error) } else { std.json.Value.Null })
+    disp.push("window", win_obj.finish())
+    disp.push("keptOn", kept_on.finish())
+
+    let ui_obj = std.json.object()
+    ui_obj.push("backend", interface.j_str("wgpu"))
+    ui_obj.push("focus", interface.j_str(session.ui.surface.router.input.focus))
+    ui_obj.push("digest", interface.j_str(session.ui.surface.package.digest))
+    ui_obj.push("semantics", interface.j_list(session.ui.accessibility_semantics()))
+
+    let cur_obj = std.json.object()
+    cur_obj.push("mode", interface.j_str(hold.actual_name()))
+    cur_obj.push("locked", interface.j_bool(hold.locked))
+    cur_obj.push("simulated", interface.j_bool(scripted))
+
+    let dev_list = Vec.with_capacity<std.json.Value>(session.device_trace.len())
+    for i in 0u64..session.device_trace.len() { dev_list.push(session.device_trace[i].clone()) }
+    let inp_obj = std.json.object()
+    inp_obj.push("cursor", cur_obj.finish())
+    inp_obj.push("devices", interface.j_list(dev_list))
+    inp_obj.push("active", interface.j_bool(session.mode == "playing"))
+    inp_obj.push("padConnected", interface.j_bool(!devices.pad_slots.is_empty()))
+    let motors=devices.rumble_snapshot(DeviceInput.rumble_capability())
+    inp_obj.push("pads", interface.j_set(devices.pads_inspect_value(),"rumble",motors))
+    inp_obj.push("haptics", devices.haptics_inspect_value())
+    inp_obj.push("levels", devices.levels_inspect_value())
+
+    let level_id = match session.run {
+        .Some(r) => match r.state.play.runtime.levels {
+            .Some(lv) if !lv.active_level.is_empty() => lv.active_level.clone()
+            _ => session.level_id.clone()
+        }
+        .None => session.level_id.clone()
+    }
+    let lvl_obj = std.json.object()
+    lvl_obj.push("id", interface.j_str(level_id))
+    let play_obj = std.json.object()
+    play_obj.push("level", lvl_obj.finish())
+    if session.run is .Some(r) {
+        let ui_raw = r.state.play.ui_json.trim()
+        if !ui_raw.is_empty() && ui_raw != "{}" {
+            if (try std.json.Value.parse(ui_raw)) is .Ok(.Object { keys, values }) {
+                let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0u64..n {
+                    let k = keys[i]
+                    if k == "level" || k == "camera" || k == "controls" { continue }
+                    play_obj.push(k.clone(), values[i].clone())
+                }
+            }
+        }
+        let cam_v = std.json.Value.parse(r.state.play.camera_json()) catch { _ => std.json.Value.Null }
+        let ctrl_v = std.json.Value.parse(r.state.play.controls_json()) catch { _ => interface.j_empty_obj() }
+        play_obj.push("camera", cam_v)
+        play_obj.push("controls", ctrl_v)
+    }
+    let hud_obj = std.json.object()
+    hud_obj.push("tick", interface.j_u64(session.tick().to_u64()))
+    hud_obj.push("play", play_obj.finish())
+
+    let dev_gpu = std.json.object()
+    dev_gpu.push("backend", interface.j_str(backend.driver_name()))
+    dev_gpu.push("failedBackends", backend.choices.report())
+    dev_gpu.push("f16Enabled", interface.j_bool((backend.features & pe.ffi.wgpu.FEAT_SHADER_F16) != 0u32))
+    if backend.selected.bit == pe.ffi.wgpu.BACKEND_DX12 { dev_gpu.push("shaderCompiler", interface.j_str("DXC")) }
+    dev_gpu.push("adapter", interface.j_str(backend.gpu_adapter))
+    dev_gpu.push("timestampsAvailable", interface.j_bool((backend.features & pe.ffi.wgpu.FEAT_TIMESTAMP_QUERY) != 0u32))
+    dev_gpu.push("rayQueries", interface.j_bool(backend.ray_choice.probes()))
+    let ray_path_val = std.json.Value.parse(backend.ray_choice.report()) catch { _ => std.json.Value.Null }
+    dev_gpu.push("rayQueryPath", ray_path_val)
+
+    let pres_sim = std.json.object()
+    pres_sim.push("activeCloth", interface.j_u64(presentation_sim.0))
+    pres_sim.push("activeGrooms", interface.j_u64(presentation_sim.1))
+    pres_sim.push("clothCount", interface.j_u64(presentation_sim.0))
+    pres_sim.push("groomCount", interface.j_u64(presentation_sim.1))
+    let visuals_obj = std.json.object()
+    if gfx_extra.visuals is .Object { keys, values } {
+        for i in 0u64..keys.len() { visuals_obj.push(keys[i], values[i].clone()) }
+    }
+    match gfx_extra.cut_report {
+        .Some(cr) => visuals_obj.push("refinement", cr.json())
+        .None => visuals_obj.push("refinement", std.json.Value.Null)
+    }
+    let geo_obj = std.json.object()
+    geo_obj.push("presentationSim", pres_sim.finish())
+    geo_obj.push("visuals", visuals_obj.finish())
+    if gfx_extra.placements is .Object { keys, values } {
+        for i in 0u64..keys.len() { geo_obj.push(keys[i], values[i].clone()) }
+    }
+    let models = std.json.object()
+    models.push("pages", interface.j_u64(gfx_extra.model_pages))
+    models.push("resident", interface.j_u64(gfx_extra.model_resident))
+    models.push("missing", interface.j_u64(gfx_extra.model_pages - gfx_extra.model_resident))
+    let residency = std.json.object()
+    residency.push("models", models.finish())
+    geo_obj.push("residency", residency.finish())
+
+    let tex_used = report.tiles_bytes + report.arrays_bytes
+    let tex_pool = std.json.object()
+    tex_pool.push("limit", interface.j_u64(pools.live.texture_pool))
+    tex_pool.push("used", interface.j_u64(tex_used))
+    tex_pool.push("tiles", interface.j_u64(report.tiles_bytes))
+    tex_pool.push("arrays", interface.j_u64(report.arrays_bytes))
+    tex_pool.push("base", interface.j_u64(report.base_bytes))
+    tex_pool.push("evictions", interface.j_u64(report.texture_evictions))
+    tex_pool.push("belowWanted", interface.j_u64(report.texture_below))
+
+    let geom_error_scale = match gfx_extra.cut_report {
+        .Some(cr) => cr.error_scale.to_f64()
+        .None => 1.0f64
+    }
+    let geom_resized_val: std.json.Value = match gfx_extra.geometry_resized_frame {
+        .Some(fr) => interface.j_u64(fr.to_u64())
+        .None => std.json.Value.Null
+    }
+    let geom_pool = std.json.object()
+    geom_pool.push("limit", interface.j_u64(pools.live.geometry_budget))
+    geom_pool.push("used", interface.j_u64(report.geometry_used))
+    geom_pool.push("allocated", interface.j_u64(report.geometry_allocated))
+    geom_pool.push("evictions", interface.j_u64(report.geometry_evictions))
+    geom_pool.push("pagesRefused", interface.j_u64(report.geometry_deferred))
+    geom_pool.push("resizes", interface.j_u64(report.geometry_resizes))
+    geom_pool.push("resizedFrame", geom_resized_val)
+    geom_pool.push("resizing", interface.j_bool(gfx_extra.page_resizing))
+    geom_pool.push("errorScale", interface.j_f64(geom_error_scale))
+
+    let shad_pool = std.json.object()
+    shad_pool.push("limit", interface.j_u64(pools.live.shadow_pool))
+    shad_pool.push("used", interface.j_u64(report.shadows_used))
+    shad_pool.push("live", interface.j_u64(report.shadows_live))
+    shad_pool.push("copies", interface.j_u64(report.shadows_copies))
+    shad_pool.push("evictions", interface.j_u64(report.shadows_evictions))
+
+    let other_limit = pools.rest_limit(report)
+    let other_pool = std.json.object()
+    other_pool.push("limit", interface.j_u64(other_limit))
+    other_pool.push("used", interface.j_u64(report.other_used))
+
+    let asked_obj = std.json.object()
+    asked_obj.push("textures", interface.j_u64(pools.asked.texture_pool))
+    asked_obj.push("geometry", interface.j_u64(pools.asked.geometry_budget))
+    asked_obj.push("shadows", interface.j_u64(pools.asked.shadow_pool))
+
+    let mem_pools = std.json.object()
+    mem_pools.push("textures", tex_pool.finish())
+    mem_pools.push("geometry", geom_pool.finish())
+    mem_pools.push("shadows", shad_pool.finish())
+    mem_pools.push("other", other_pool.finish())
+    mem_pools.push("total", interface.j_u64(if report.total_bytes > 0u64 { report.total_bytes } else { keeper.total() }))
+    mem_pools.push("asked", asked_obj.finish())
+    mem_pools.push("systemCuts", interface.j_u64(pools.watch.cuts))
+    mem_pools.push("systemRaises", interface.j_u64(pools.watch.raises))
+
+    let vt = report.vt
+    let vt_obj = std.json.object()
+    vt_obj.push("enabled", interface.j_bool(vt.enabled))
+    vt_obj.push("transfer",desktop_transfer_json(session.live_transfer))
+    vt_obj.push("feedback", interface.j_bool(vt.enabled && vt.feedback))
+    vt_obj.push("budgetBytes", interface.j_u64(vt.budget_bytes))
+    vt_obj.push("cacheBytes", interface.j_u64(vt.cache_bytes))
+    vt_obj.push("tableBytes", interface.j_u64(vt.table_bytes))
+    vt_obj.push("allocated", interface.j_bool(vt.allocated))
+    vt_obj.push("tile", interface.j_u64(art.VT_TILE.to_u64()))
+    vt_obj.push("border", interface.j_u64(art.VT_BORDER.to_u64()))
+    vt_obj.push("slots", interface.j_u64(vt.slots.to_u64()))
+    vt_obj.push("residentTiles", interface.j_u64(vt.resident_tiles))
+    vt_obj.push("requestedTiles", interface.j_u64(vt.requested_tiles.to_u64()))
+    vt_obj.push("missingTiles", interface.j_u64(vt.missing_tiles.to_u64()))
+    vt_obj.push("misses", interface.j_u64(vt.misses))
+    vt_obj.push("evictions", interface.j_u64(vt.evictions))
+    vt_obj.push("uploads", interface.j_u64(vt.uploads))
+    vt_obj.push("uploadedBytes", interface.j_u64(vt.uploaded_bytes))
+    vt_obj.push("pagesReceived", interface.j_u64(vt.pages_received))
+    vt_obj.push("staged", interface.j_u64(vt.staged))
+    vt_obj.push("dropped", interface.j_u64(vt.dropped))
+    vt_obj.push("cacheFull", interface.j_u64(vt.cache_full))
+    vt_obj.push("uploadBudget", interface.j_u64(pe_render.VT_UPLOAD_BUDGET))
+    vt_obj.push("feedbackFrame", interface.j_u64(vt.feedback_frame))
+    vt_obj.push("feedbackSamples", interface.j_u64(vt.feedback_samples))
+    vt_obj.push("feedbackSkipped", interface.j_u64(vt.feedback_skipped))
+    vt_obj.push("feedbackErrors", interface.j_u64(vt.feedback_errors))
+    vt_obj.push("stride", interface.j_u64(pe_render.VT_STRIDE.to_u64()))
+    vt_obj.push("blurredLayers", interface.j_u64(vt.blurred_layers))
+
+    let mesh_scene_val: std.json.Value = match gfx_extra.mesh_tracing_scene_json {
+        .Some(raw) => std.json.Value.parse(raw) catch { _ => std.json.Value.Null }
+        .None => std.json.Value.Null
+    }
+    let mesh_rays_val: std.json.Value = match gfx_extra.mesh_tracing_rays_json {
+        .Some(raw) => std.json.Value.parse(raw) catch { _ => std.json.Value.Null }
+        .None => std.json.Value.Null
+    }
+    let mesh_tracing = std.json.object()
+    mesh_tracing.push("enabled", interface.j_bool(gfx_extra.mesh_tracing_enabled))
+    mesh_tracing.push("scene", mesh_scene_val)
+    mesh_tracing.push("rayQueries", mesh_rays_val)
+
+    let gpu_list = Vec.with_capacity<std.json.Value>(gfx_extra.gpu_rows.len())
+    for gi in 0u64..gfx_extra.gpu_rows.len() {
+        gpu_list.push(interface.j_f64(gfx_extra.gpu_rows[gi].to_f64()))
+    }
+
+    let gfx = std.json.object()
+    gfx.push("device", dev_gpu.finish())
+    gfx.push("output", session.settings.video.surface.report())
+    gfx.push("renderer", interface.j_str("spatial"))
+    gfx.push("memory", interface.j_u64(if report.total_bytes > 0u64 { report.total_bytes } else { keeper.total() }))
+    gfx.push("frame", interface.j_u64(pictures.to_u64()))
+    gfx.push("tick", interface.j_u64(session.tick().to_u64()))
+    gfx.push("cpu", interface.j_list([interface.j_f32(gfx_extra.cpu_ms[0u64]), interface.j_f32(gfx_extra.cpu_ms[1u64]), interface.j_f32(gfx_extra.cpu_ms[2u64])]))
+    gfx.push("level", interface.j_str(level_id))
+    gfx.push("internal", interface.j_list([interface.j_u64(gfx_extra.internal[0u64].to_u64()), interface.j_u64(gfx_extra.internal[1u64].to_u64())]))
+    gfx.push("geometry", geo_obj.finish())
+    gfx.push("memoryPools", mem_pools.finish())
+    gfx.push("virtualTexture", vt_obj.finish())
+    gfx.push("scalableTargetBytes", interface.j_u64(gfx_extra.scalable))
+    if gfx_extra.lamps is .Object { keys, values } {
+        for i in 0u64..keys.len() { gfx.push(keys[i], values[i].clone()) }
+    }
+    if gfx_extra.lamps.get_view("shading") is .Some(shading) && shading.get_view("visBuffer") is .Some(vis) {
+        gfx.push("visBuffer", vis.clone())
+    }
+    gfx.push("meshTracing", mesh_tracing.finish())
+    gfx.push("gpu", interface.j_list(gpu_list))
+
+    let frame_ms = std.json.Value.parse(times.frame_ms_summary_json()) catch { _ => interface.j_empty_obj() }
+    let frame_time = std.json.Value.parse(times.report_json()) catch { _ => interface.j_empty_obj() }
+    let eff_views = Vec.new<[u32; 4]>()
+    if session.mode != "menu" {
+        if presented_views.len() >= 2u64 {
+            for vi in 0u64..presented_views.len() { eff_views.push(presented_views[vi]) }
+        }
+    }
+    let pres_obj = std.json.object()
+    pres_obj.push("frame", interface.j_u64(pictures.to_u64()))
+    pres_obj.push("sequence", interface.j_u64(pictures.to_u64()))
+    pres_obj.push("tick", interface.j_u64(session.tick().to_u64()))
+    pres_obj.push("alpha", interface.j_f64(session.alpha().to_f64()))
+    if eff_views.len() >= 2u64 {
+        let v_list = Vec.with_capacity<std.json.Value>(eff_views.len())
+        for vi in 0u64..eff_views.len() {
+            let r = eff_views[vi]
+            v_list.push(interface.j_list([
+                interface.j_u64(r[0u64].to_u64()),
+                interface.j_u64(r[1u64].to_u64()),
+                interface.j_u64(r[2u64].to_u64()),
+                interface.j_u64(r[3u64].to_u64()),
+            ]))
+        }
+        pres_obj.push("views", interface.j_list(v_list))
+    }
+    let metrics = std.json.object()
+    metrics.push("frames", interface.j_u64(pictures.to_u64()))
+    metrics.push("presented", pres_obj.finish())
+    metrics.push("frameMs", frame_ms)
+    metrics.push("frameTime", frame_time)
+    metrics.push("cadence", session.settings.video.cadence.report())
+    metrics.push("resolution", session.settings.video.pacing.report(session.settings.video.scale))
+    metrics.push("graphics", gfx.finish())
+    let levels = Vec.new<std.json.Value>()
+    if gfx_extra.cell_report is .Some(report) { levels.push(report.clone()) }
+    metrics.push("levels", interface.j_list(levels))
+
+    let err_list = Vec.with_capacity<std.json.Value>(session.errors.len())
+    for i in 0u64..session.errors.len() { err_list.push(interface.j_str(session.errors[i])) }
+
+    let out = std.json.object()
+    out.push("game", interface.j_str(session.game_id))
+    out.push("build", interface.j_str(session.build))
+    out.push("icon", interface.j_str(session.icon))
+    out.push("phase", interface.j_str(session.mode))
+    out.push("tick", interface.j_u64(session.tick().to_u64()))
+    out.push("digest", interface.j_str(session.digest()))
+    let report = if session.mode == "menu" { std.json.Value.Null } else {
+        std.json.Value.parse(gfx_extra.arm_report) catch { _ => std.json.Value.Null }
+    }
+    out.push("cameraArm", report)
+    out.push("opening",session.opening_value())
+    out.push("persistence", session.persistence.clone())
+    out.push("liveSwap", session.last_live_swap.clone())
+    out.push("errors", interface.j_list(err_list))
+    out.push("hud", hud_obj.finish())
+    out.push("display", disp.finish())
+    out.push("ui", ui_obj.finish())
+    out.push("audio", build_audio_inspect_json(speaker, session))
+    out.push("input", inp_obj.finish())
+    let stages = std.json.object()
+    stages.push("pipelines", interface.j_f64(backend.pipelines_ns.to_f64() / 1000000.0))
+    let launch = std.json.object()
+    launch.push("firstFrameMs", interface.j_f64(backend.first_frame_ns.to_f64() / 1000000.0))
+    launch.push("stagesMs", stages.finish())
+    let startup = std.json.object()
+    startup.push("launch", launch.finish())
+    out.push("startup", startup.finish())
+    out.push("metrics", metrics.finish())
+    out.finish()
+}
+
+/// Records failure (`last-error.txt` + `recovery` save if play had progressed) before returning exit code 1.
+pub fn record_session_failure(
+    mut session: PlaySession,
+    mut devices: DeviceInput,
+    reason: str,
+    pictures: u32,
+    now_ns: u64,
+) needs { std.sys.Fs, pe.ffi.sdl3.Sdl3Raw } {
+    devices.stop_rumble()
+    devices.let_go()
+    session.mode = "failure"
+    let _ = keep_last_error(session.data_dir, reason, session.build)
+    if pictures == 0u32 { return }
+    let .Some(run) = session.run.take() else { return }
+    let tick = run.state.tick
+    if tick > 0u32 {
+        let played = PlayedSave {
+            tick: tick.to_u64()
+            record: run.recording_text()
+            selection: "null"
+            camera: run_camera_json(run)
+            next_id: .Some(session.next_input_id)
+            interface: .Some(session.ui.snapshot_json())
+        }
+        let kept = session.saves.keep_recovery(move played, session.resumed_from)
+        if kept is .Ok(k) && (k.place is .Some(_)) {
+            let dst = session.saves.state_file("recovery", k.place)
+            session.journal.end(dst, now_ns)
+        }
+    }
+    session.run = .Some(move run)
+}
+
+/// Advances all ready `--script` steps for the current frame.
+/// Returns `.Ok(true)` to keep running, `.Ok(false)` on clean `{"exit": true}` or script end,
+/// or `.Err(reason)` on step timeout or error.
+pub fn step_desktop_script(
+    mut script: DesktopScript,
+    mut session: PlaySession,
+    mut closing: Closing,
+    mut window: GameWindow,
+    mode_keeper: WindowModeKeeper,
+    backend: NativeGpuBackend,
+    keeper: pe_render.Keeper,
+    pool_report: pe_render.PainterPoolReport,
+    mut pools: DesktopPoolControl,
+    presented_views: [[u32; 4]],
+    presentation_sim: (u64, u64),
+    gfx_extra: DesktopGraphicsExtra,
+    mut devices: DeviceInput,
+    mut speaker: SoundOutput,
+    mut hold: MouseHold,
+    mut screen: DisplayScreen,
+    watched_now: bool,
+    times: FrameTimesTracker,
+    pictures: u32,
+    now_ns: u64,
+) -> Result<bool, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, pe.ffi.sdl3.Sdl3Raw, pe.ffi.crash.CrashRaw } {
+    // Release any tapped keys from the previous frame.
+    let to_release = std.mem.replace(mut script.release_keys, Vec.new<str>())
+    for i in 0u64..to_release.len() {
+        let code = to_release[i]
+        devices.input.key_up(code)
+        if world.Modifiers.code(code) is .Some(m) {
+            script.modifiers = script.modifiers.without(m)
+        }
+    }
+
+    if script.pending_capture is .Some(_) {
+        return .Ok(true)
+    }
+
+    let guard: u64 = 0u64
+    while script.next < script.steps.len() && guard < 128u64 {
+        guard += 1u64
+        if now_ns > script.deadline_ns {
+            return .Err("Script step ${script.next} timed out at tick ${session.tick()} in ${session.mode}")
+        }
+        let step = script.steps[script.next]
+        let semantics = session.ui.accessibility_semantics()
+        let wait_val: std.json.Value = match step.get_view("wait") { .Some(w) => w.to_owned(), .None => std.json.Value.Null }
+        if wait_val.get_view("streamed") is .Some(.Bool { value: true }) {
+            script.streamed = if gfx_extra.streaming { 0u64 } else { script.streamed + 1u64 }
+            if script.streamed < 16u64 { return .Ok(true) }
+        }
+        if !script_wait_ready(
+            wait_val,
+            script.frames,
+            script.since_ns,
+            now_ns,
+            session.mode,
+            session.tick(),
+            window.modes.mode.name(),
+            window.modes.pending() is .Some(_),
+            semantics.view_of(),
+        ) {
+            return .Ok(true)
+        }
+
+        script.next += 1u64
+        script.since_ns = now_ns
+        let next_within: u64 = if script.next < script.steps.len() {
+            match script.steps[script.next].get_view("within") {
+                .Some(v) => v.as_u64() ?? 120u64
+                .None => 120u64
+            }
+        } else { 120u64 }
+        script.deadline_ns = now_ns + next_within * 1_000_000_000u64
+        script.frames = 0u64
+        script.streamed = 0u64
+
+        let game_model = build_ui_game_model(session,closing,window,mode_keeper,devices,hold)
+
+        // 1. Key / Tap
+        if interface.j_get_str(step, "key") is .Some(code) {
+            let down = match step.get_view("down") { .Some(.Bool { value }) => value, _ => true }
+            screen.used(now_ns, false)
+            if world.Modifiers.code(code) is .Some(m) {
+                script.modifiers = if down { script.modifiers.union(m) } else { script.modifiers.without(m) }
+            }
+            if down {
+                devices.using_pad = false
+                if session.is_playing() && devices.input.is_bound(code, script.modifiers) {
+                    devices.input.key_down(code, script.modifiers)
+                } else {
+                    let ke = std.json.object()
+                    ke.push("type", interface.j_str("key"))
+                    ke.push("key", interface.j_str(code))
+                    let cmds = session.ui.route_event(ke.finish(), game_model)
+                    for ci in 0u64..cmds.len() {
+                        dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut pools, now_ns)
+                    }
+                }
+            } else {
+                devices.input.key_up(code)
+            }
+        }
+        if interface.j_get_str(step, "tap") is .Some(code) {
+            screen.used(now_ns, false)
+            devices.using_pad = false
+            if session.is_playing() && devices.input.is_bound(code, script.modifiers) {
+                devices.input.key_down(code, script.modifiers)
+            } else {
+                let ke = std.json.object()
+                ke.push("type", interface.j_str("key"))
+                ke.push("key", interface.j_str(code))
+                let cmds = session.ui.route_event(ke.finish(), game_model)
+                for ci in 0u64..cmds.len() {
+                    dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut pools, now_ns)
+                }
+            }
+            script.release_keys.push(code)
+        }
+
+        // 2. Press node by semantic ID (pointermove -> pointerdown -> pointerup at center)
+        if interface.j_get_str(step, "press") is .Some(id) {
+            screen.used(now_ns, false)
+            let .Some((cx, cy)) = find_semantic_node_center(semantics.view_of(), id) else {
+                return .Err("no interface node ${id}")
+            }
+            let kinds: [str; 3] = ["pointermove", "pointerdown", "pointerup"]
+            for ki in 0u64..3u64 {
+                let pe_ev = std.json.object()
+                pe_ev.push("type", interface.j_str(kinds[ki]))
+                pe_ev.push("x", interface.j_f64(cx))
+                pe_ev.push("y", interface.j_f64(cy))
+                pe_ev.push("button", interface.j_i64(0i64))
+                pe_ev.push("device", interface.j_str("mouse"))
+                pe_ev.push("id", interface.j_i64(1i64))
+                let cmds = session.ui.route_event(pe_ev.finish(), game_model)
+                for ci in 0u64..cmds.len() {
+                    dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut pools, now_ns)
+                }
+            }
+        }
+
+        // 3. Click at coordinates (routes UI pointer events AND triggers bound gameplay mouse button 0 when not on a UI control)
+        if step.get_view("click") is .Some(.List { items }) && items.len() >= 2u64 {
+            screen.used(now_ns, false)
+            let cx = items[0u64].as_f64() ?? 0.0
+            let cy = items[1u64].as_f64() ?? 0.0
+            let hit_ui = on_ui_control(semantics.view_of(), cx, cy)
+            let kinds: [str; 3] = ["pointermove", "pointerdown", "pointerup"]
+            for ki in 0u64..3u64 {
+                let pe_ev = std.json.object()
+                pe_ev.push("type", interface.j_str(kinds[ki]))
+                pe_ev.push("x", interface.j_f64(cx))
+                pe_ev.push("y", interface.j_f64(cy))
+                pe_ev.push("button", interface.j_i64(0i64))
+                pe_ev.push("device", interface.j_str("mouse"))
+                pe_ev.push("id", interface.j_i64(1i64))
+                let cmds = session.ui.route_event(pe_ev.finish(), game_model)
+                for ci in 0u64..cmds.len() {
+                    dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut pools, now_ns)
+                }
+            }
+            if session.is_playing() && !hit_ui {
+                devices.using_pad = false
+                devices.input.button_down(0u32, script.modifiers)
+                devices.input.button_up(0u32)
+            }
+        }
+
+        // 4. Scripted controller (`pad` / `pads`)
+        if (step.get_view("pad") is .Some(_)) || (step.get_view("pads") is .Some(_)) {
+            let list = Vec.new<world.Pad>()
+            if step.get_view("pads") is .Some(.List { items }) {
+                for i in 0u64..items.len() {
+                    let parsed = parse_scripted_pad(items[i], i.to_u32())
+                    let rumble_ok = match items[i].get_view("rumble") { .Some(.Bool { value }) => value, _ => false }
+                    devices.set_scripted_rumble(parsed.index, rumble_ok)
+                    list.push(move parsed)
+                }
+            } else if step.get_view("pad") is .Some(pv) && (pv is .Object { .. }) {
+                let parsed = parse_scripted_pad(pv.to_owned(), 0u32)
+                let rumble_ok = match pv.get_view("rumble") { .Some(.Bool { value }) => value, _ => false }
+                devices.set_scripted_rumble(parsed.index, rumble_ok)
+                list.push(move parsed)
+            }
+            devices.pads_scripted = true
+            if devices.focused && any_pad_held(list.view_of()) {
+                screen.used(now_ns, true)
+            }
+            let news = devices.take_pads(list.view_of(), !session.is_playing())
+            if news.lost && session.mode == "playing" {
+                devices.menu.clear()
+                session.mode = "paused"
+                session.paused = true
+                session.carry = 0u64
+                devices.let_go()
+                devices.stop_rumble()
+            }
+            script.scripted_pads = move list
+            script.pads_overridden = true
+            if session.ui.script_rt.active {
+                for key in news.keys {
+                    let event = interface.j_obj_kv([("type",interface.j_str("gamepad")),("key",interface.j_str(key)),("source",interface.j_str("device"))])
+                    let cmds = session.ui.route_event(event,game_model)
+                    for cmd in cmds {
+                        dispatch_desktop_command(cmd,mut session,mut closing,mut window,mut devices,mut speaker,mut hold,mut pools,now_ns)
+                    }
+                }
+            }
+        }
+
+        // 5. Focus / Command / Sleep / Close
+        if step.get_view("focus") is .Some(.Bool { value }) {
+            devices.focused = value
+            if !value {
+                script.modifiers = world.Modifiers.none()
+                devices.let_go()
+            }
+        }
+        if step.get_view("command") is .Some(cv) {
+            dispatch_desktop_command(cv.to_owned(), mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut pools, now_ns)
+        }
+        if step.get_view("sleep") is .Some(.Bool { value: true }) {
+            let sev = std.json.object()
+            sev.push("kind", interface.j_str("sleep"))
+            sev.push("owner", interface.j_str("platform"))
+            session.device_trace.push(sev.finish())
+            session.carry = 0u64
+            devices.stop_rumble()
+            devices.let_go()
+            if session.mode == "playing" || session.mode == "replay" {
+                devices.menu.clear()
+                session.mode = "paused"
+                session.paused = true
+            }
+        }
+        if step.get_view("close") is .Some(.Bool { value: true }) {
+            closing.request(now_ns, true)
+        }
+        if interface.j_get_str(step, "swap") is .Some(swap_rel) {
+            let swap_path = script.resolve_path(swap_rel)
+            if session.apply_script_swap_with(swap_path,step) is .Err(why) {
+                return .Err(why)
+            }
+        }
+        if step.get_view("rollback") is .Some(.Bool { value: true }) {
+            if session.apply_script_rollback() is .Err(why) {
+                return .Err(why)
+            }
+        }
+        if step.get_view("redo") is .Some(.Bool { value: true }) {
+            if session.apply_script_redo() is .Err(why) {
+                return .Err(why)
+            }
+        }
+
+        // 6. Inspect / Record / Capture / Exit / Kill
+        if interface.j_get_str(step, "inspect") is .Some(rel) {
+            let path = script.resolve_path(rel)
+            let state_val = build_inspect_json(session, window, mode_keeper, backend, keeper, pool_report, pools, presented_views, presentation_sim, gfx_extra, devices, hold, speaker, true, screen, watched_now, times, pictures)
+            let encoded = std.json.encode<std.json.Value>(state_val)
+            std.sys.Fs.write(path, std.bytes.of_str(encoded)) catch {
+                std.sys.IoError { kind, .. } => return .Err("${path}: ${kind.message()}")
+            }
+        }
+        if interface.j_get_str(step, "record") is .Some(rel) {
+            let path = script.resolve_path(rel)
+            let rec_text = match session.run { .Some(r) => r.recording_text(), .None => "{}" }
+            // Embed canonical `recording_text()` verbatim so whole-number inputs stay integers (never `.0`).
+            let jb = world.JsonBuf.with_capacity(rec_text.len() + 128u64)
+            jb.push_raw("{\"tick\":")
+            jb.push_u64(session.tick().to_u64())
+            jb.push_raw(",\"digest\":")
+            jb.push_str(session.digest())
+            jb.push_raw(",\"recording\":")
+            jb.push_raw(rec_text)
+            jb.push_byte(125u8)
+            let encoded = jb.into_str()
+            std.sys.Fs.write(path, std.bytes.of_str(encoded)) catch {
+                std.sys.IoError { kind, .. } => return .Err("${path}: ${kind.message()}")
+            }
+        }
+        if interface.j_get_str(step, "capture") is .Some(rel) {
+            script.pending_capture = .Some(script.resolve_path(rel))
+            return .Ok(true)
+        }
+        if step.get_view("exit") is .Some(.Bool { value: true }) {
+            return .Ok(false)
+        }
+        if step.get_view("kill") is .Some(.Bool { value: true }) {
+            pe.ffi.crash.CrashRaw.exit_now(9i32)
+        }
+        if closing.due(now_ns) {
+            return .Ok(false)
+        }
+        // A second edit or capture must observe the newly drawn scene.
+        if session.scene_reload_needed { return .Ok(true) }
+    }
+    .Ok(script.next < script.steps.len())
+}

@@ -1,0 +1,121 @@
+/// A cursor is specific to the revision, proposed geometry and logical
+/// query. Reordering properties or changing the limit keeps its owner.
+namespace pe_importers
+
+fn ch_page(move rows: Vec<std.json.Value>,bind: str,args: std.json.Value) -> std.json.Value fails { pe_plugin.PluginError } {
+    let total=rows.len()
+    let start=mo_parse_cursor(mo_json_opt_str(args,"cursor")?,bind,"Read the current revision or tick again","invalid cursor")?
+    if start>total { fail ch_error("invalid cursor position") }
+    let raw=mo_json_opt_i64(args,"limit")? ?? 25i64
+    if raw<0i64 || raw>4294967295i64 { fail ch_error("expected a positive integer for limit") }
+    let limit=std.num.max(1u64,std.num.min(250u64,raw.to_u64()))
+    let page=Vec.new<std.json.Value>()
+    let size=0u64
+    for i in start..std.num.min(total,start+limit) {
+        let len=encode_json_val(rows[i]).len()
+        if i>start && size+len>65536u64 { break }
+        size+=len
+        page.push(std.mem.replace(mut rows[i],std.json.Value.Null))
+    }
+    let end=start+page.len()
+    let o=std.json.object()
+    o.push("rows",j_list(move page))
+    o.push("total",j_u64(total))
+    o.push("source",j_str(bind))
+    o.push("truncated",j_bool(end<total))
+    o.push("cursor",if end<total { j_str("${bind}:${end}") } else { .Null })
+    o.finish()
+}
+
+fn ch_owner(revision: str,digest: str,args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    let q=std.json.object()
+    if args is .Object { keys,values } {
+        for i in 0u64..keys.len() {
+            let k=keys[i]
+            if k=="cursor" || k=="session" || k=="revision" || k=="limit" { continue }
+            q.push(k.clone(),values[i].clone())
+        }
+    }
+    let text=encode_json_val(q.finish())
+    let canonical=pe_codec.canonicalize_json(world.portable_json(text) ?? text) catch { _ => fail ch_error("invalid query") }
+    let parts=MoJson.with_capacity(canonical.len()+160u64)
+    parts.raw("[\"models.character\",")
+    parts.str_val(revision)
+    parts.raw(",")
+    parts.str_val(digest)
+    parts.raw(",")
+    parts.raw(canonical)
+    parts.raw("]")
+    pe_codec.digest_str(parts.into_str())
+}
+
+fn ch_pose_summary(
+    m: art.ModelFile,pose: world.RigPose,clip: Option<str>,seconds: f32,stats: ControlledPoseStats,args: std.json.Value,fine: bool,
+) -> std.json.Value fails { pe_plugin.PluginError } {
+    let surface=ChSurface.of(m,fine)
+    let lo=pe_math.Vec3.splat(std.f32.from_bits(0x7f7fffffu32))
+    let hi=lo.neg()
+    for i in 0u64..m.model.pieces.len() {
+        let (first,count)=mo_piece_range(m.model,surface.fine,i)
+        for j in 0u64..(count/3u64) {
+            let tri=surface.triangle(m,pose,i,first+3u64*j)?
+            for p in tri { lo=lo.min(p); hi=hi.max(p) }
+        }
+    }
+    let o=std.json.object()
+    o.push("clip",if clip is .Some(name) { j_str(name) } else { .Null })
+    o.push("seconds",ch_num(seconds))
+    o.push("animation",if args.get_view("animation") is .Some(a) { a.to_owned() } else { std.json.object().finish() })
+    o.push("min",ch_vec3(lo.to_array()))
+    o.push("max",ch_vec3(hi.to_array()))
+    o.push("lod",j_str(if fine { "fine" } else { "coarse" }))
+    o.push("layers",j_u64(stats.layers))
+    o.push("look",j_u64(stats.look))
+    o.push("ik",j_u64(stats.ik))
+    o.push("morphs",j_u64(stats.morphs))
+    o.push("missingClips",j_u64(stats.missing_clips))
+    o.push("unresolvedTargets",j_u64(stats.unresolved))
+    o.finish()
+}
+
+fn ch_character(mut ctx: pe_plugin.AuthorCtx,args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    ctx.require_grant(.Read,"models.character")?
+    let id=mo_json_str(args,"id","")
+    let .Some(asset)=ch_asset_record(mut ctx,id)? else { fail ch_error("unknown character") }
+    let stored=ch_record(asset)?
+    let preview=stored is .None || args.get_view("profile") is .Some(_) || args.get_view("parts") is .Some(_)
+    let plan=if preview {
+        ch_plan(mut ctx,id,args)?
+    } else {
+        let .Some(c)=stored else { fail ch_error("no character record") }
+        ChPlan { model: ch_model(mut ctx,asset,id)?, character: move c, inputs: ModelInputs.new() }
+    }
+    let kit=ChSkeleton.read(ch_get(plan.character,"skeleton"))?
+    let sections=ch_matched(plan.character,plan.model,kit)?
+    let selection=ch_preview_args(args,kit)?
+    let sampled=mo_sample(plan.model,ch_get(asset,"settings"),selection)?
+    let pose=world.RigPose.none()
+    pose.nodes=move sampled.pose.nodes
+    pose.starts=move sampled.pose.starts
+    pose.joints=move sampled.pose.joints
+    pose.weights=move sampled.pose.weights
+    let lod=mo_json_str(args,"lod","fine")
+    if lod!="fine" && lod!="coarse" { fail ch_error("choose fine or coarse") }
+    let table=mo_json_str(args,"table","sockets")
+    let rows=ch_rows(plan.model,plan.character,kit,pose,sections,table,lod=="fine")?
+    let bind=ch_owner(ctx.revision,mo_json_str(plan.character,"digest",""),args)?
+    let page=ch_page(move rows,bind,args)?
+    let summary=plan.details()?
+    summary=imp_json_obj_set(summary,"quality",ch_quality(plan.model))
+    summary=imp_json_obj_set(summary,"hiddenBodyPieces",ch_uints(sections.hidden.view_of()))
+    let sample=ch_pose_summary(plan.model,pose,sampled.clip,sampled.seconds,sampled.pose.stats,selection,lod=="fine")?
+    page=imp_json_obj_set(page,"revision",j_str(ctx.revision))
+    page=imp_json_obj_set(page,"asset",j_str(id))
+    page=imp_json_obj_set(page,"digest",ch_get(asset,"digest"))
+    page=imp_json_obj_set(page,"table",j_str(table))
+    page=imp_json_obj_set(page,"preview",j_bool(preview))
+    page=imp_json_obj_set(page,"compatible",ch_get(summary,"compatible"))
+    page=imp_json_obj_set(page,"issues",ch_get(summary,"issues"))
+    page=imp_json_obj_set(page,"summary",summary)
+    encode_json_val(imp_json_obj_set(page,"pose",sample))
+}

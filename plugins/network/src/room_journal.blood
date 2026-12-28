@@ -1,0 +1,327 @@
+/// State between author commands and during a standby promotion. All entries
+/// are data, never library handles or serialized host code. Use the wire codecs
+/// for the exact same quantized proposals and commits as a live connection.
+namespace pe_network
+
+priv fn progress_count(raw: [u8], mut at: u64) -> u64 fails { NetworkError } {
+    let n = read_uvarint(raw, mut at)?
+    if n > raw.len() - at { fail net_err("invalid multiplayer journal length") }
+    n
+}
+
+priv fn put_channel(mut out: Vec<u8>, c: SimulatedChannel) {
+    push_u32_le(mut out, c.number)
+    let s = c.stats
+    for count in [s.transmissions, s.sent_bytes, s.dropped, s.retried, s.duplicated, s.reordered,
+                  s.delivered, s.received_bytes, s.max_latency.to_u64()] { write_uvarint(mut out, count) }
+    write_uvarint(mut out, c.queue.len())
+    for i in 0u64..c.queue.len() {
+        let packet = c.queue[i]
+        write_len_bytes(mut out, packet.data.view_of())
+        for v in [packet.id, packet.start, packet.at, packet.attempt] { push_u32_le(mut out, v) }
+        out.push(if packet.dropped { 1u8 } else { 0u8 })
+    }
+}
+
+priv fn get_channel(mut c: SimulatedChannel, raw: [u8], mut at: u64) fails { NetworkError } {
+    c.number = read_u32_le(raw, mut at)?
+    c.stats.transmissions = read_uvarint(raw, mut at)?
+    c.stats.sent_bytes = read_uvarint(raw, mut at)?
+    c.stats.dropped = read_uvarint(raw, mut at)?
+    c.stats.retried = read_uvarint(raw, mut at)?
+    c.stats.duplicated = read_uvarint(raw, mut at)?
+    c.stats.reordered = read_uvarint(raw, mut at)?
+    c.stats.delivered = read_uvarint(raw, mut at)?
+    c.stats.received_bytes = read_uvarint(raw, mut at)?
+    c.stats.max_latency = read_uvarint(raw, mut at)?.to_u32()
+    c.queue.clear()
+    c.queued_bytes = 0u64
+    let n = progress_count(raw, mut at)?
+    for _ in 0u64..n {
+        let data = read_len_bytes(raw, mut at, raw.len())?
+        let id = read_u32_le(raw, mut at)?
+        let start = read_u32_le(raw, mut at)?
+        let due = read_u32_le(raw, mut at)?
+        let attempt = read_u32_le(raw, mut at)?
+        if at >= raw.len() { fail net_err("missing journal packet flags") }
+        let dropped = raw[at] != 0u8
+        at += 1u64
+        c.queued_bytes += data.len()
+        c.queue.push(SimPacket { data: move data, id, start, at: due, attempt, dropped })
+    }
+}
+
+priv fn put_replica(mut out: Vec<u8>, p: PeerReplica) {
+    write_len_bytes(mut out, p.id)
+    for v in [p.next_seq, p.ack, p.last_requested, p.last_arrival, p.last_processed, p.sent_tick, p.previous_tick, p.confirmed_tick] {
+        push_u32_le(mut out, v)
+    }
+    write_len_bytes(mut out, p.confirmed_digest)
+    if p.has_replicas {
+        out.push(1u8)
+        write_len_bytes(mut out, p.confirmed.snapshot_bytes().view_of())
+        write_len_bytes(mut out, p.predicted.snapshot_bytes().view_of())
+    } else { out.push(0u8) }
+    let e = p.errors
+    for v in [e.samples, e.misses, e.corrections, e.rewound_ticks, e.replayed_ticks, e.last_correction ?? 0u32, e.degraded_ticks, e.repairs] {
+        push_u32_le(mut out, v)
+    }
+    push_f32_le(mut out, e.max_error_meters)
+    push_f32_le(mut out, e.last_error_meters)
+    write_uvarint(mut out, p.history.len())
+    for i in 0u64..p.history.len() {
+        let f = p.history[i]
+        push_u32_le(mut out, f.tick)
+        write_len_bytes(mut out, f.digest)
+        if f.owned_pos is .Some(pos) {
+            out.push(1u8)
+            for v in pos { push_f32_le(mut out, v) }
+        } else { out.push(0u8) }
+    }
+    put_channel(mut out, p.link.upstream)
+    put_channel(mut out, p.link.downstream)
+    write_uvarint(mut out, p.proposals.len())
+    for i in 0u64..p.proposals.len() { write_len_bytes(mut out, encode_proposal_wire(p.proposals.at(i)).view_of()) }
+    write_uvarint(mut out, p.reorder_upstream.len())
+    for i in 0u64..p.reorder_upstream.len() { write_len_bytes(mut out, encode_proposal_wire(p.reorder_upstream[i]).view_of()) }
+    write_uvarint(mut out, p.reorder_downstream.len())
+    for i in 0u64..p.reorder_downstream.len() {
+        let d = p.reorder_downstream[i]
+        let packet = encode_lockstep_delta_wire(d.from, d.to, d.ack, d.commits.view_of())
+        packet.push_bytes(d.poses.view_of())
+        write_len_bytes(mut out, packet.view_of())
+    }
+}
+
+priv fn get_replica(mut p: PeerReplica, raw: [u8], mut at: u64) fails { NetworkError } {
+    p.next_seq = read_u32_le(raw, mut at)?
+    p.ack = read_u32_le(raw, mut at)?
+    p.last_requested = read_u32_le(raw, mut at)?
+    p.last_arrival = read_u32_le(raw, mut at)?
+    p.last_processed = read_u32_le(raw, mut at)?
+    p.sent_tick = read_u32_le(raw, mut at)?
+    p.previous_tick = read_u32_le(raw, mut at)?
+    p.confirmed_tick = read_u32_le(raw, mut at)?
+    p.confirmed_digest = read_len_str(raw, mut at, 128u64)?
+    if at >= raw.len() { fail net_err("missing replica flag") }
+    p.has_replicas = raw[at] != 0u8
+    at += 1u64
+    if p.has_replicas {
+        p.confirmed = decode_sim_world(read_len_bytes(raw, mut at, raw.len())?.view_of())?
+        p.predicted = decode_sim_world(read_len_bytes(raw, mut at, raw.len())?.view_of())?
+    }
+    p.errors.samples = read_u32_le(raw, mut at)?
+    p.errors.misses = read_u32_le(raw, mut at)?
+    p.errors.corrections = read_u32_le(raw, mut at)?
+    p.errors.rewound_ticks = read_u32_le(raw, mut at)?
+    p.errors.replayed_ticks = read_u32_le(raw, mut at)?
+    let last = read_u32_le(raw, mut at)?
+    p.errors.last_correction = if last == 0u32 { .None } else { .Some(last) }
+    p.errors.degraded_ticks = read_u32_le(raw, mut at)?
+    p.errors.repairs = read_u32_le(raw, mut at)?
+    p.errors.max_error_meters = read_f32_le(raw, mut at)?
+    p.errors.last_error_meters = read_f32_le(raw, mut at)?
+    p.history.clear()
+    let count = progress_count(raw, mut at)?
+    for _ in 0u64..count {
+        let tick = read_u32_le(raw, mut at)?
+        let digest = read_len_str(raw, mut at, 128u64)?
+        if at >= raw.len() { fail net_err("missing prediction flag") }
+        let has_pos = raw[at] != 0u8
+        at += 1u64
+        let pos: Option<[f32; 3]> = .None
+        if has_pos {
+            let x = read_f32_le(raw, mut at)?
+            let y = read_f32_le(raw, mut at)?
+            let z = read_f32_le(raw, mut at)?
+            pos = .Some([x, y, z])
+        }
+        p.history.push(Forecast { tick, digest, owned_pos: pos })
+    }
+    get_channel(mut p.link.upstream, raw, mut at)?
+    get_channel(mut p.link.downstream, raw, mut at)?
+    let np = progress_count(raw, mut at)?
+    if np > p.proposals.capacity { fail net_err("proposal capacity exceeded") }
+    for _ in 0u64..np { p.proposals.push(decode_proposal_wire(read_len_bytes(raw, mut at, raw.len())?.view_of())?) }
+    let nu = progress_count(raw, mut at)?
+    for _ in 0u64..nu { p.reorder_upstream.push(decode_proposal_wire(read_len_bytes(raw, mut at, raw.len())?.view_of())?) }
+    let nd = progress_count(raw, mut at)?
+    for _ in 0u64..nd { p.reorder_downstream.push(decode_lockstep_delta_wire(read_len_bytes(raw, mut at, raw.len())?.view_of())?) }
+}
+
+
+priv fn put_agent_poses(mut out: Vec<u8>, map: pe_codec.SortedMap<ActorPose>) {
+    write_uvarint(mut out, map.len())
+    for i in 0u64..map.len() {
+        if map.key_at(i) is .Some(id) && map.val_at_view(i) is .Some(row) {
+            write_len_bytes(mut out, id)
+            for x in row.at { push_f32_le(mut out, x) }
+            for x in row.rotation { push_f32_le(mut out, x) }
+        }
+    }
+}
+
+priv fn read_agent_poses(raw: [u8], mut at: u64) -> pe_codec.SortedMap<ActorPose> fails { NetworkError } {
+    let map = pe_codec.SortedMap.new<ActorPose>()
+    let n = progress_count(raw, mut at)?
+    for _ in 0u64..n {
+        let id = read_len_str(raw, mut at, 256u64)?
+        let row = ActorPose.identity()
+        for axis in 0u64..3u64 { row.at[axis] = read_f32_le(raw, mut at)? }
+        for axis in 0u64..4u64 { row.rotation[axis] = read_f32_le(raw, mut at)? }
+        let _ = map.insert(move id, row)
+    }
+    map
+}
+
+priv fn save_replication(mut out: Vec<u8>, p: PeerReplica) {
+    put_agent_poses(mut out, p.sent_poses)
+    put_agent_poses(mut out, p.prev_poses)
+    put_agent_poses(mut out, p.cur_poses)
+    write_uvarint(mut out, p.cur_velocities.len())
+    for i in 0u64..p.cur_velocities.len() {
+        if p.cur_velocities.key_at(i) is .Some(id) && p.cur_velocities.val_at_view(i) is .Some(row) {
+            write_len_bytes(mut out, id)
+            for axis in 0u64..3u64 { push_f32_le(mut out, row[axis]) }
+        }
+    }
+    write_len_bytes(mut out, p.interest.entity ?? "")
+    if p.interest.center is .Some(c) {
+        out.push(1u8)
+        for x in c { push_f32_le(mut out, x) }
+    } else { out.push(0u8) }
+    if p.interest.radius is .Some(radius) { out.push(1u8); push_f32_le(mut out, radius) }
+    else { out.push(0u8) }
+    write_uvarint(mut out, p.interest.ids.len())
+    for i in 0u64..p.interest.ids.len() { write_len_bytes(mut out, p.interest.ids[i]) }
+}
+
+priv fn load_replication(mut p: PeerReplica, raw: [u8], mut at: u64) fails { NetworkError } {
+    p.sent_poses = read_agent_poses(raw, mut at)?
+    p.prev_poses = read_agent_poses(raw, mut at)?
+    p.cur_poses = read_agent_poses(raw, mut at)?
+    p.cur_velocities = pe_codec.SortedMap.new<[f32; 3]>()
+    let nv = progress_count(raw, mut at)?
+    for _ in 0u64..nv {
+        let id = read_len_str(raw, mut at, 256u64)?
+        let v: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        for axis in 0u64..3u64 { v[axis] = read_f32_le(raw, mut at)? }
+        let _ = p.cur_velocities.insert(move id, v)
+    }
+    let entity = read_len_str(raw, mut at, 256u64)?
+    let interest = Interest.default()
+    if !entity.is_empty() { interest.entity = .Some(move entity) }
+    if at >= raw.len() { fail net_err("truncated interest center") }
+    let center = raw[at] != 0u8
+    at += 1u64
+    if center {
+        let c: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        for axis in 0u64..3u64 { c[axis] = read_f32_le(raw, mut at)? }
+        interest.center = .Some(c)
+    }
+    if at >= raw.len() { fail net_err("truncated interest radius") }
+    let radius = raw[at] != 0u8
+    at += 1u64
+    if radius { interest.radius = .Some(read_f32_le(raw, mut at)?) }
+    let count = progress_count(raw, mut at)?
+    for _ in 0u64..count { interest.ids.push(read_len_str(raw, mut at, 256u64)?) }
+    interest.validate()?
+    p.interest = move interest
+}
+
+fn Room.progress(r: Room) -> str {
+    let out = Vec.new<u8>()
+    out.push(2u8)
+    push_u32_le(mut out, r.wire_clock)
+    push_u64_le(mut out, r.server.authority_steps)
+    write_len_bytes(mut out, r.server.recording_json)
+    write_len_bytes(mut out, encode_lockstep_delta_wire(
+        r.server.commits_base_tick, r.tick(), 0u32, r.server.commits.view_of()
+    ).view_of())
+    write_uvarint(mut out, r.server.scheduled.len())
+    for i in 0u64..r.server.scheduled.len() {
+        let d = r.server.scheduled[i]
+        write_len_bytes(mut out, d.client)
+        write_len_bytes(mut out, encode_proposal_wire(d.proposal).view_of())
+    }
+    write_uvarint(mut out, r.server.processed.len())
+    for i in 0u64..r.server.processed.len() {
+        if r.server.processed.key_at(i) is .Some(client) {
+            write_len_bytes(mut out, client)
+            push_u32_le(mut out, r.server.processed.get_cloned(client) ?? 0u32)
+            push_u32_le(mut out, r.server.processed_tick.get_cloned(client) ?? 0u32)
+        }
+    }
+    let prior = if r.server.rewind_ring.is_empty() { 0u64 } else { r.server.rewind_ring.len() - 1u64 }
+    write_uvarint(mut out, prior)
+    for i in 0u64..prior { write_len_bytes(mut out, r.server.rewind_ring[i].snapshot_bytes().view_of()) }
+    write_uvarint(mut out, r.peers.len())
+    for i in 0u64..r.peers.len() {
+        put_replica(mut out, r.peers[i])
+        save_replication(mut out, r.peers[i])
+    }
+    // Keep numeric network IDs stable after actors are removed or spawned.
+    write_uvarint(mut out, r.slab.table.len())
+    for i in 0u64..r.slab.table.len() { write_len_bytes(mut out, r.slab.table.get_name(i.to_u32()+1u32) ?? "") }
+    write_uvarint(mut out, r.slab.total_quantizations)
+    write_uvarint(mut out, r.slab.last_tick_dirty)
+    write_len_bytes(mut out, r.slab.bytes.view_of())
+    pe_codec.base64_encode(out.view_of())
+}
+
+fn Room.restore_progress(mut r: Room, text: str) fails { NetworkError } {
+    let bytes = pe_codec.base64_decode(text) catch { _ => fail net_err("invalid multiplayer journal encoding") }
+    let raw = bytes.view_of()
+    if raw.is_empty() || (raw[0u64] != 1u8 && raw[0u64] != 2u8) { fail net_err("unknown multiplayer journal version") }
+    let at = 1u64
+    r.wire_clock = read_u32_le(raw, mut at)?
+    r.server.authority_steps = read_u64_le(raw, mut at)?
+    r.server.recording_json = read_len_str(raw, mut at, raw.len())?
+    let committed = decode_lockstep_delta_wire(read_len_bytes(raw, mut at, raw.len())?.view_of())?
+    if committed.to != r.tick() || committed.from > committed.to ||
+        committed.commits.len() != (committed.to - committed.from).to_u64() { fail net_err("invalid multiplayer commit range") }
+    r.server.commits_base_tick = committed.from
+    r.server.commits = move committed.commits
+    let scheduled = progress_count(raw, mut at)?
+    for _ in 0u64..scheduled {
+        let client = read_len_str(raw, mut at, 256u64)?
+        let proposal = decode_proposal_wire(read_len_bytes(raw, mut at, raw.len())?.view_of())?
+        r.server.scheduled.push(ScheduledDue { client, proposal: move proposal })
+    }
+    let processed = progress_count(raw, mut at)?
+    for _ in 0u64..processed {
+        let client = read_len_str(raw, mut at, 256u64)?
+        let seq = read_u32_le(raw, mut at)?
+        let tick = read_u32_le(raw, mut at)?
+        let _ = r.server.processed.insert(client.clone(), seq)
+        let _ = r.server.processed_tick.insert(client, tick)
+    }
+    let prior = progress_count(raw, mut at)?
+    if prior >= r.server.rewind_cap { fail net_err("too many multiplayer checkpoints") }
+    r.server.rewind_ring.clear()
+    for _ in 0u64..prior { r.server.rewind_ring.push(decode_sim_world(read_len_bytes(raw, mut at, raw.len())?.view_of())?) }
+    r.server.rewind_ring.push(r.server.world.duplicate())
+    let peers = progress_count(raw, mut at)?
+    for _ in 0u64..peers {
+        let client = read_len_str(raw, mut at, 256u64)?
+        let .Some(index) = r.find_peer(client) else { fail net_err("missing multiplayer peer") }
+        get_replica(mut r.peers[index], raw, mut at)?
+        if raw[0u64] >= 2u8 { load_replication(mut r.peers[index], raw, mut at)? }
+    }
+    if raw[0u64] >= 2u8 {
+        let n = progress_count(raw, mut at)?
+        let slab = TickSlab.new()
+        for i in 0u64..n {
+            let name = read_len_str(raw, mut at, 256u64)?
+            if name.is_empty() || slab.table.intern(name) != i.to_u32() + 1u32 { fail net_err("invalid entity table") }
+        }
+        let srcs = r.server.world.to_slab_sources()
+        slab.capture(r.tick(), srcs.view_of())
+        slab.total_quantizations = read_uvarint(raw, mut at)?
+        slab.last_tick_dirty = read_uvarint(raw, mut at)?
+        slab.bytes = read_len_bytes(raw, mut at, raw.len())?
+        r.slab = move slab
+        r.grid = SpatialGrid.build(r.slab, r.config.relevancy.cell_size)
+    }
+    if at != raw.len() { fail net_err("trailing multiplayer journal data") }
+}

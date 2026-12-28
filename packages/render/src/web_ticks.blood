@@ -1,0 +1,691 @@
+/// Overlap the next simulation tick with rendering, using the same speculative
+/// state as the desktop player (`crates/render/src/web_ticks.rs`, ER-113).
+/// The worker never gets a renderer or a JS handle.
+/// Pure Venom (`caps: []`, zero-import `wasm32`-clean).
+namespace pe_render
+
+pub const WEB_TICK_MIN_LOOKAHEAD: u32 = 1u32
+pub const WEB_TICK_MAX_LOOKAHEAD: u32 = 4u32
+pub const WEB_TICK_MAX_ADVANCE: u32 = 30u32
+/// Brief slack budget (ms) for recovering a valid in-flight worker tick (`937884a19`).
+pub const WEB_TICK_SLACK_SINGLE_MS: f64 = 5.0
+pub const WEB_TICK_SLACK_BURST_MS: f64 = 15.0
+/// Stall ceiling (ms) for live interactive playback before falling back to synchronous stepping (`7b790ee29`).
+pub const WEB_TICK_LIVE_STALL_MS: f64 = 100.0
+/// Bounded background discard queue capacity for evicted replay snapshots (`b1a54a25b`).
+pub const WEB_DISCARD_QUEUE_CAP: u64 = 4u64
+
+/// Bounded discard queue so evicted replay snapshots are released outside the WebGPU frame
+/// (`crates/render/src/web_ticks.rs::pe_discard_run` + `world::parallel::retire`, `b1a54a25b`).
+/// When full or closed, `submit` returns `false` so the caller drops the value immediately.
+pub struct DiscardQueue<T> {
+    items: Vec<T>
+    cap: u64
+    open: bool
+}
+
+pub fn DiscardQueue.new<T>() -> DiscardQueue<T> {
+    DiscardQueue.with_capacity<T>(WEB_DISCARD_QUEUE_CAP)
+}
+
+pub fn DiscardQueue.with_capacity<T>(cap: u64) -> DiscardQueue<T> {
+    DiscardQueue { items: Vec.with_capacity<T>(cap), cap, open: cap > 0u64 }
+}
+
+pub fn DiscardQueue.is_open<T>(q: DiscardQueue<T>) -> bool { q.open }
+pub fn DiscardQueue.len<T>(q: DiscardQueue<T>) -> u64 { q.items.len() }
+
+/// Submits an owned snapshot to be released outside the frame.
+/// Returns `true` if queued for the discard worker, or `false` if busy/absent (released on caller).
+pub fn DiscardQueue.submit<T>(mut q: DiscardQueue<T>, move value: T) -> bool {
+    if !q.open || q.items.len() >= q.cap {
+        return false
+    }
+    q.items.push(move value)
+    true
+}
+
+/// Closes the discard queue so subsequent submissions fall back to local release.
+pub fn DiscardQueue.close<T>(mut q: DiscardQueue<T>) {
+    q.open = false
+}
+
+/// Drains and releases all queued snapshots on the discard worker (`pe_discard_run`, `b1a54a25b`).
+pub fn pe_discard_run<T>(mut q: DiscardQueue<T>) -> u64 {
+    let n = q.items.len()
+    q.items.clear()
+    n
+}
+
+/// Speculative background tick queue matching `world::Ahead` as observed by `PendingTick`.
+@derive(Copy, Eq, Show)
+pub struct AheadTicks {
+    /// Target tick up to which speculative stepping has been requested.
+    pub until: u32
+    /// Number of speculative ticks already completed and ready to publish.
+    pub ready_count: u32
+}
+
+@inline
+pub fn AheadTicks.ready(a: AheadTicks) -> bool { a.ready_count > 0u32 }
+
+/// Private to the player worker. The epoch changes when a game is replaced
+/// even if the new game is at exactly the same tick (`web_ticks.rs::PendingTick`, ER-113).
+@derive(Copy, Eq, Show)
+pub struct PendingTick {
+    epoch: u32
+    tick: u32
+    pending: Option<AheadTicks>
+    blocked_since: Option<f64>
+}
+
+pub fn PendingTick.new() -> PendingTick {
+    PendingTick { epoch: 0u32, tick: 0u32, pending: .None, blocked_since: .None }
+}
+
+/// Drops the outstanding request instead of joining a suspended worker.
+pub fn PendingTick.stop(mut p: PendingTick) {
+    p.pending = .None
+    p.blocked_since = .None
+}
+
+pub fn PendingTick.is_active(p: PendingTick) -> bool { !(p.pending is .None) }
+
+/// Highest tick already sent to the simulation worker for this `(epoch, tick)` if still valid,
+/// otherwise `tick` (`web_ticks.rs::PendingTick::begun`, ER-121 `230b8c7ae`).
+pub fn PendingTick.begun(
+    p: PendingTick,
+    epoch: u32,
+    tick: u32,
+    can_take_ahead: |AheadTicks| -> bool,
+) -> u32 {
+    if p.epoch == epoch && p.tick == tick {
+        if p.pending is .Some(ahead) {
+            if can_take_ahead(ahead) {
+                return ahead.until
+            }
+        }
+    }
+    tick
+}
+
+/// Publish only the prefix that has already been sent to the simulation
+/// worker. The controller below needs the first *unsent* tick, even when
+/// several steps became due between frames (`web_ticks.rs::PendingTick::publish_live`, ER-121 `230b8c7ae`).
+pub fn PendingTick.publish_live(
+    mut p: PendingTick,
+    epoch: u32,
+    tick: u32,
+    ended: bool,
+    n: u32,
+    now_ms: f64,
+    extend_ahead: |mut AheadTicks| -> bool,
+    can_take_ahead: |AheadTicks| -> bool,
+    take_ahead: |mut AheadTicks| -> Result<TakeAheadResult, str>,
+    advance_sync: |u32| -> Result<u32, str>,
+) -> Result<u32, str> {
+    let count = std.u32.saturating_sub(p.begun(epoch, tick, |a| can_take_ahead(a)), tick)
+    if count == 0u32 {
+        // A first frame, an edit or a worker that has gone away.
+        return p.advance_live(
+            epoch, tick, ended, std.num.min(n, 1u32), now_ms,
+            extend_ahead, can_take_ahead, take_ahead, advance_sync,
+        )
+    }
+    p.advance_live(
+        epoch, tick, ended, std.num.min(n, count), now_ms,
+        extend_ahead, can_take_ahead, take_ahead, advance_sync,
+    )
+}
+
+/// The desktop player's `controls_after` rule: queue a sample once, after
+/// already-started work. A control packet must never cancel every tick
+/// computed while drawing the previous picture.
+/// A save or pause can stop speculation. Already recorded inputs still
+/// own their place on the tape even when those steps must be recomputed
+/// (`web_ticks.rs::PendingTick::queue_live`, ER-121 `230b8c7ae`).
+pub fn PendingTick.queue_live(
+    p: PendingTick,
+    epoch: u32,
+    tick: u32,
+    limit: u32,
+    text: str,
+    recorded: u32,
+    can_take_ahead: |AheadTicks| -> bool,
+    controls_after: |u32, str| -> Result<(), str>,
+) -> Result<u32, str> {
+    let begun = std.num.max(p.begun(epoch, tick, can_take_ahead), recorded)
+    if begun >= limit {
+        return .Ok(0u32)
+    }
+    controls_after(begun, text)?
+    .Ok(begun + 1u32)
+}
+
+/// Starts or extends speculative lookahead (clamped to `1..=2` ticks) for `(epoch, tick)`.
+/// Returns `true` if background simulation is active for the next tick.
+pub fn PendingTick.start(
+    mut p: PendingTick,
+    epoch: u32,
+    tick: u32,
+    ended: bool,
+    count: u32,
+    extend_ahead: |mut AheadTicks| -> bool,
+    begin_ahead: |u32| -> Option<AheadTicks>,
+) -> bool {
+    if ended || p.epoch != epoch || p.tick != tick {
+        p.stop()
+    }
+    if ended {
+        return false
+    }
+    // Short lookahead bounds the cost of a new input or a camera cut.
+    let want = std.num.clamp(count, WEB_TICK_MIN_LOOKAHEAD, WEB_TICK_MAX_LOOKAHEAD)
+    if p.pending is .Some(cur) {
+        let ahead = cur
+        while std.u32.saturating_sub(ahead.until, tick) < want {
+            if !extend_ahead(mut ahead) { break }
+        }
+        if ahead.until > tick {
+            p.pending = .Some(ahead)
+            return true
+        }
+        p.stop()
+    }
+    p.epoch = epoch
+    p.tick = tick
+    p.pending = begin_ahead(want)
+    !(p.pending is .None)
+}
+
+/// Outcome of attempting to publish one ready ahead tick (`Run::take_ahead`).
+@derive(Copy, Eq, Show)
+pub struct TakeAheadResult {
+    pub taken: bool
+    pub tick: u32
+    pub ended: bool
+}
+
+/// Interactive playback can keep elapsed time due until the next frame.
+/// Discarding valid work whenever it is a few ms late otherwise makes
+/// the renderer do both jobs and causes a self-sustaining backlog.
+/// Queued input, seeks and exact advances still run synchronously (`7b790ee29`).
+pub fn PendingTick.advance_live(
+    mut p: PendingTick,
+    epoch: u32,
+    tick: u32,
+    ended: bool,
+    n: u32,
+    now_ms: f64,
+    extend_ahead: |mut AheadTicks| -> bool,
+    can_take_ahead: |AheadTicks| -> bool,
+    take_ahead: |mut AheadTicks| -> Result<TakeAheadResult, str>,
+    advance_sync: |u32| -> Result<u32, str>,
+) -> Result<u32, str> {
+    let left = std.num.min(n, WEB_TICK_MAX_ADVANCE)
+    let cur_tick = tick
+    let cur_ended = ended
+    if p.epoch == epoch && p.tick == cur_tick {
+        while left > 0u32 && !cur_ended {
+            let .Some(cur) = p.pending else { break }
+            let ahead = cur
+            if ahead.until == cur_tick {
+                let extended = extend_ahead(mut ahead)
+                p.pending = .Some(ahead)
+                if !extended { break }
+            }
+            if !can_take_ahead(ahead) {
+                break
+            }
+            if !ahead.ready() {
+                // Bound the stall if the worker has disappeared. A
+                // successful publication starts a fresh timeout.
+                let since = match p.blocked_since {
+                    .Some(s) => s
+                    .None => {
+                        p.blocked_since = .Some(now_ms)
+                        now_ms
+                    }
+                }
+                if now_ms - since < WEB_TICK_LIVE_STALL_MS {
+                    return .Ok(cur_tick)
+                }
+                break
+            }
+            let res = take_ahead(mut ahead)?
+            p.pending = .Some(ahead)
+            if !res.taken {
+                break
+            }
+            cur_tick = res.tick
+            cur_ended = res.ended
+            p.tick = cur_tick
+            p.blocked_since = .None
+            left -= 1u32
+        }
+    }
+    if left == 0u32 || cur_ended {
+        return .Ok(cur_tick)
+    }
+    p.stop()
+    advance_sync(left)
+}
+
+/// Takes only completed ticks up to `min(n, 30)`. A late worker, pulse, or control change
+/// (signalled by `taken == false`) or an epoch/tick mismatch falls through to `advance_sync`.
+pub fn PendingTick.advance(
+    mut p: PendingTick,
+    epoch: u32,
+    tick: u32,
+    ended: bool,
+    n: u32,
+    take_ahead: |mut AheadTicks| -> Result<TakeAheadResult, str>,
+    advance_sync: |u32| -> Result<u32, str>,
+) -> Result<u32, str> {
+    p.advance_with_slack(epoch, tick, ended, n, 0.0, |_| false, |_, now| now, take_ahead, advance_sync)
+}
+
+/// Like `PendingTick.advance`, but gives a *valid* in-flight result a brief shared slack budget
+/// (`5 ms` for single tick, `15 ms` for multi-tick burst) so one late result does not discard
+/// the entire speculative queue (`web_ticks.rs::PendingTick::advance`, `937884a19`).
+pub fn PendingTick.advance_with_slack(
+    mut p: PendingTick,
+    epoch: u32,
+    tick: u32,
+    ended: bool,
+    n: u32,
+    start_ms: f64,
+    can_take_ahead: |AheadTicks| -> bool,
+    wait_step: |mut AheadTicks, f64| -> f64,
+    take_ahead: |mut AheadTicks| -> Result<TakeAheadResult, str>,
+    advance_sync: |u32| -> Result<u32, str>,
+) -> Result<u32, str> {
+    let left = std.num.min(n, WEB_TICK_MAX_ADVANCE)
+    let cur_tick = tick
+    let cur_ended = ended
+    let now = start_ms
+    if p.epoch == epoch && p.tick == cur_tick {
+        let deadline: Option<f64> = .None
+        while left > 0u32 && !cur_ended {
+            let .Some(cur) = p.pending else { break }
+            let ahead = cur
+            if !ahead.ready() && can_take_ahead(ahead) {
+                let until = match deadline {
+                    .Some(u) => u
+                    .None => {
+                        let u = now + (if n > 1u32 { WEB_TICK_SLACK_BURST_MS } else { WEB_TICK_SLACK_SINGLE_MS })
+                        deadline = .Some(u)
+                        u
+                    }
+                }
+                while now < until && !ahead.ready() {
+                    now = wait_step(mut ahead, now)
+                }
+                p.pending = .Some(ahead)
+            }
+            if !ahead.ready() { break }
+            let res = take_ahead(mut ahead)?
+            p.pending = .Some(ahead)
+            if !res.taken { break }
+            left -= 1u32
+            cur_tick = res.tick
+            cur_ended = res.ended
+            p.tick = cur_tick
+            p.blocked_since = .None
+        }
+    }
+    if left > 0u32 {
+        p.stop()
+        advance_sync(left)
+    } else {
+        .Ok(cur_tick)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "pending tick clamps lookahead, honors epochs, and falls back to sync when late" {
+    let pt = PendingTick.new()
+    // Ended game never starts lookahead.
+    assert !pt.start(1u32, 10u32, true, 4u32, |_| false, |c| .Some(AheadTicks { until: 10u32 + c, ready_count: 0u32 }))
+    assert !pt.is_active()
+
+    // Requesting 0 clamps to 1; requesting 99 clamps to 4 ticks lookahead.
+    let begun = 0u32
+    assert pt.start(1u32, 10u32, false, 0u32, |_| false, |c| {
+        begun = c
+        .Some(AheadTicks { until: 10u32 + c, ready_count: 1u32 })
+    })
+    assert begun == 1u32
+    // Extending from 1 to 4 uses extend_ahead 3 times without restarting.
+    let extended = 0u32
+    assert pt.start(1u32, 10u32, false, 99u32, |mut a| {
+        extended += 1u32
+        a.until += 1u32
+        a.ready_count += 1u32
+        true
+    }, |_| .None)
+    assert extended == 3u32
+
+    // Taking 1 of 4 ready ticks uses ahead without sync fallback.
+    let sync_calls = 0u32
+    let t = 10u32
+    let r1 = pt.advance(1u32, t, false, 1u32, |mut a| {
+        a.ready_count -= 1u32
+        .Ok(TakeAheadResult { taken: true, tick: 11u32, ended: false })
+    }, |rem| { sync_calls += rem; .Ok(10u32 + rem) })
+    assert r1 == .Ok(11u32) && sync_calls == 0u32 && pt.is_active()
+    t = 11u32
+
+    // Epoch change at the exact same tick invalidates pending work and uses sync.
+    let r2 = pt.advance(2u32, t, false, 2u32, |_| {
+        assert false
+        .Ok(TakeAheadResult { taken: false, tick: 11u32, ended: false })
+    }, |rem| { sync_calls += rem; .Ok(11u32 + rem) })
+    assert r2 == .Ok(13u32) && sync_calls == 2u32 && !pt.is_active()
+
+    // Advance clamps n to 30 ticks max.
+    let asked_sync = 0u32
+    let r3 = pt.advance(2u32, 13u32, false, 100u32, |_| .Ok(TakeAheadResult { taken: false, tick: 13u32, ended: false }), |rem| {
+        asked_sync = rem
+        .Ok(13u32 + rem)
+    })
+    assert r3 == .Ok(43u32) && asked_sync == 30u32
+
+    // Partial ready + late worker drains ready tick then falls back for remainder.
+    assert pt.start(2u32, 43u32, false, 2u32, |_| false, |c| .Some(AheadTicks { until: 43u32 + c, ready_count: 1u32 }))
+    let cur = 43u32
+    let fallback_rem = 0u32
+    let r4 = pt.advance(2u32, cur, false, 3u32, |mut a| {
+        a.ready_count -= 1u32
+        .Ok(TakeAheadResult { taken: true, tick: 44u32, ended: false })
+    }, |rem| { fallback_rem = rem; .Ok(44u32 + rem) })
+    assert r4 == .Ok(46u32) && fallback_rem == 2u32 && !pt.is_active()
+}
+
+test "pending tick waits briefly for valid in-flight work before discarding" {
+    // 1. Single-step advance recovers a valid late tick within the 5ms slack budget.
+    let pt = PendingTick.new()
+    assert pt.start(3u32, 20u32, false, 2u32, |_| false, |c| .Some(AheadTicks { until: 20u32 + c, ready_count: 0u32 }))
+    let polls = 0u32
+    let sync_calls = 0u32
+    let r1 = pt.advance_with_slack(
+        3u32, 20u32, false, 1u32, 100.0,
+        |_| true,
+        |mut a, now| {
+            polls += 1u32
+            if polls == 2u32 { a.ready_count = 1u32 }
+            now + 2.0
+        },
+        |mut a| {
+            a.ready_count -= 1u32
+            .Ok(TakeAheadResult { taken: true, tick: 21u32, ended: false })
+        },
+        |rem| { sync_calls += rem; .Ok(20u32 + rem) },
+    )
+    assert r1 == .Ok(21u32) && polls == 2u32 && sync_calls == 0u32 && pt.is_active()
+
+    // 2. Burst advance (n > 1) shares one 15ms slack budget across steps.
+    let pt2 = PendingTick.new()
+    assert pt2.start(3u32, 50u32, false, 3u32, |_| false, |c| .Some(AheadTicks { until: 50u32 + c, ready_count: 0u32 }))
+    let polls2 = 0u32
+    let taken_ticks = 50u32
+    let sync2 = 0u32
+    let r2 = pt2.advance_with_slack(
+        3u32, 50u32, false, 2u32, 200.0,
+        |_| true,
+        |mut a, now| {
+            polls2 += 1u32
+            if polls2 == 1u32 || polls2 == 2u32 { a.ready_count = 1u32 }
+            now + 6.0
+        },
+        |mut a| {
+            a.ready_count -= 1u32
+            taken_ticks += 1u32
+            .Ok(TakeAheadResult { taken: true, tick: taken_ticks, ended: false })
+        },
+        |rem| { sync2 += rem; .Ok(50u32 + rem) },
+    )
+    assert r2 == .Ok(52u32) && polls2 == 2u32 && sync2 == 0u32
+
+    // 3. Invalidated in-flight work (can_take_ahead == false) skips waiting immediately.
+    let pt3 = PendingTick.new()
+    assert pt3.start(3u32, 60u32, false, 2u32, |_| false, |c| .Some(AheadTicks { until: 60u32 + c, ready_count: 0u32 }))
+    let polls3 = 0u32
+    let sync3 = 0u32
+    let r3 = pt3.advance_with_slack(
+        3u32, 60u32, false, 1u32, 0.0,
+        |_| false,
+        |_, now| { polls3 += 1u32; now + 1.0 },
+        |_| .Ok(TakeAheadResult { taken: false, tick: 60u32, ended: false }),
+        |rem| { sync3 += rem; .Ok(60u32 + rem) },
+    )
+    assert r3 == .Ok(61u32) && polls3 == 0u32 && sync3 == 1u32 && !pt3.is_active()
+}
+
+test "advance_live publishes ready ticks and waits without discarding valid pending work" {
+    let pt = PendingTick.new()
+    assert pt.start(5u32, 100u32, false, 1u32, |_| false, |c| .Some(AheadTicks { until: 100u32 + c, ready_count: 1u32 }))
+    let taken_tick = 100u32
+    let extended = 0u32
+    let sync_calls = 0u32
+    // 1. Publishes ready tick 101, then extends for 102 (not yet ready) and returns 101 without syncing.
+    let r1 = pt.advance_live(
+        5u32, 100u32, false, 2u32, 1000.0,
+        |mut a| { extended += 1u32; a.until += 1u32; true },
+        |_| true,
+        |mut a| {
+            a.ready_count -= 1u32
+            taken_tick += 1u32
+            .Ok(TakeAheadResult { taken: true, tick: taken_tick, ended: false })
+        },
+        |rem| { sync_calls += rem; .Ok(100u32 + rem) },
+    )
+    assert r1 == .Ok(101u32) && extended == 1u32 && sync_calls == 0u32 && pt.is_active()
+
+    // 2. Next frame 40ms later: still waiting (< 100ms), keeps pending work alive without syncing.
+    let r2 = pt.advance_live(
+        5u32, 101u32, false, 1u32, 1040.0,
+        |_| false,
+        |_| true,
+        |_| { assert false; .Ok(TakeAheadResult { taken: false, tick: 101u32, ended: false }) },
+        |rem| { sync_calls += rem; .Ok(101u32 + rem) },
+    )
+    assert r2 == .Ok(101u32) && sync_calls == 0u32 && pt.is_active()
+
+    // 3. Worker finishes tick 102 at 1050ms; publication resets blocked_since.
+    if pt.pending is .Some(a) {
+        let updated = a
+        updated.ready_count = 1u32
+        pt.pending = .Some(updated)
+    }
+    let r3 = pt.advance_live(
+        5u32, 101u32, false, 1u32, 1050.0,
+        |_| false,
+        |_| true,
+        |mut a| {
+            a.ready_count -= 1u32
+            taken_tick = 102u32
+            .Ok(TakeAheadResult { taken: true, tick: 102u32, ended: false })
+        },
+        |rem| { sync_calls += rem; .Ok(101u32 + rem) },
+    )
+    assert r3 == .Ok(102u32) && sync_calls == 0u32 && pt.blocked_since is .None
+
+    // 4. Fresh stall timeout starts at 1060ms; stays alive at 1150ms, falls back to sync at 1160ms (>= 100ms).
+    let r4 = pt.advance_live(
+        5u32, 102u32, false, 1u32, 1060.0,
+        |mut a| { a.until += 1u32; true },
+        |_| true,
+        |_| .Ok(TakeAheadResult { taken: false, tick: 102u32, ended: false }),
+        |rem| { sync_calls += rem; .Ok(102u32 + rem) },
+    )
+    assert r4 == .Ok(102u32) && sync_calls == 0u32 && pt.is_active()
+    let r5 = pt.advance_live(
+        5u32, 102u32, false, 1u32, 1159.0,
+        |_| false,
+        |_| true,
+        |_| .Ok(TakeAheadResult { taken: false, tick: 102u32, ended: false }),
+        |rem| { sync_calls += rem; .Ok(102u32 + rem) },
+    )
+    assert r5 == .Ok(102u32) && sync_calls == 0u32 && pt.is_active()
+    let r6 = pt.advance_live(
+        5u32, 102u32, false, 1u32, 1160.0,
+        |_| false,
+        |_| true,
+        |_| .Ok(TakeAheadResult { taken: false, tick: 102u32, ended: false }),
+        |rem| { sync_calls += rem; .Ok(102u32 + rem) },
+    )
+    assert r6 == .Ok(103u32) && sync_calls == 1u32 && !pt.is_active()
+
+    // 5. Ended game during take_ahead stops early without falling back to sync.
+    let pt_end = PendingTick.new()
+    assert pt_end.start(6u32, 200u32, false, 1u32, |_| false, |c| .Some(AheadTicks { until: 200u32 + c, ready_count: 1u32 }))
+    let end_sync = 0u32
+    let r7 = pt_end.advance_live(
+        6u32, 200u32, false, 3u32, 2000.0,
+        |_| false,
+        |_| true,
+        |mut a| { a.ready_count -= 1u32; .Ok(TakeAheadResult { taken: true, tick: 201u32, ended: true }) },
+        |rem| { end_sync += rem; .Ok(201u32 + rem) },
+    )
+    assert r7 == .Ok(201u32) && end_sync == 0u32
+}
+
+test "a busy or absent discard worker releases evicted snapshots on the caller" {
+    // Absent worker (capacity 0) drops on caller immediately.
+    let absent = DiscardQueue.with_capacity<Vec<u8>>(0u64)
+    assert !absent.is_open()
+    assert !absent.submit([1u8, 2u8, 3u8])
+    assert pe_discard_run<Vec<u8>>(mut absent) == 0u64
+
+    // Bounded worker (capacity 1): first queues, second overflows and releases locally.
+    let q = DiscardQueue.with_capacity<Vec<u8>>(1u64)
+    assert q.is_open()
+    assert q.submit([10u8, 20u8])
+    assert !q.submit([30u8, 40u8])
+    assert q.len() == 1u64
+    assert pe_discard_run<Vec<u8>>(mut q) == 1u64
+    assert q.len() == 0u64
+
+    // Disconnected/closed worker releases locally.
+    q.close()
+    assert !q.is_open()
+    assert !q.submit([50u8])
+
+    // Default capacity matches native discard thread bound (4).
+    let def = DiscardQueue.new<u32>()
+    for i in 0u32..4u32 { assert def.submit(i) }
+    assert !def.submit(4u32)
+    assert pe_discard_run<u32>(mut def) == 4u64
+}
+
+test "publish_live and queue_live cap to started ticks and preserve recorded input order (ER-121)" {
+    // 1. Cold queue (count == 0): publish_live caps multi-step catch-up to at most 1 tick.
+    let pt = PendingTick.new()
+    let sync_steps = 0u32
+    let r0 = pt.publish_live(
+        1u32, 0u32, false, 0u32, 100.0,
+        |_| false,
+        |_| true,
+        |_| .Ok(TakeAheadResult { taken: false, tick: 0u32, ended: false }),
+        |rem| { sync_steps += rem; .Ok(rem) },
+    )
+    assert r0 == .Ok(0u32) && sync_steps == 0u32
+
+    let r1 = pt.publish_live(
+        1u32, 0u32, false, 5u32, 100.0,
+        |_| false,
+        |_| true,
+        |_| .Ok(TakeAheadResult { taken: false, tick: 0u32, ended: false }),
+        |rem| { sync_steps += rem; .Ok(rem) },
+    )
+    assert r1 == .Ok(1u32) && sync_steps == 1u32
+
+    // 2. Active speculation (tick 10..12): publish_live publishes only the 2 already-started ticks
+    //    even when 5 steps became due between frames, never extending into unsent ticks.
+    assert pt.start(1u32, 10u32, false, 2u32, |_| false, |c| .Some(AheadTicks { until: 10u32 + c, ready_count: 2u32 }))
+    assert pt.begun(1u32, 10u32, |_| true) == 12u32
+    let cur = 10u32
+    let extended = 0u32
+    let sync2 = 0u32
+    let r2 = pt.publish_live(
+        1u32, 10u32, false, 5u32, 200.0,
+        |mut a| { extended += 1u32; a.until += 1u32; true },
+        |_| true,
+        |mut a| {
+            a.ready_count -= 1u32
+            cur += 1u32
+            .Ok(TakeAheadResult { taken: true, tick: cur, ended: false })
+        },
+        |rem| { sync2 += rem; .Ok(10u32 + rem) },
+    )
+    assert r2 == .Ok(12u32) && cur == 12u32 && extended == 0u32 && sync2 == 0u32
+
+    // 3. When n < count (tick 20..23, n == 1), publish_live publishes only 1 tick and leaves the rest queued.
+    assert pt.start(1u32, 20u32, false, 3u32, |_| false, |c| .Some(AheadTicks { until: 20u32 + c, ready_count: 3u32 }))
+    let cur3 = 20u32
+    let r3 = pt.publish_live(
+        1u32, 20u32, false, 1u32, 300.0,
+        |_| false,
+        |_| true,
+        |mut a| {
+            a.ready_count -= 1u32
+            cur3 += 1u32
+            .Ok(TakeAheadResult { taken: true, tick: cur3, ended: false })
+        },
+        |rem| .Ok(20u32 + rem),
+    )
+    assert r3 == .Ok(21u32) && pt.begun(1u32, 21u32, |_| true) == 23u32
+
+    // 4. queue_live places input right after already-started work (begun = 23 -> queued after 23, returns 24).
+    let recorded_calls: Vec<(u32, str)> = []
+    let q1 = pt.queue_live(
+        1u32, 21u32, 100u32, "{\"lookDX\":4}", 21u32,
+        |_| true,
+        |after, txt| { recorded_calls.push((after, txt.clone())); .Ok(()) },
+    )
+    assert q1 == .Ok(24u32)
+    assert recorded_calls.len() == 1u64 && recorded_calls[0u64] == (23u32, "{\"lookDX\":4}")
+
+    // 5. After stop() (save/pause dropped speculation), queue_live still honors recorded inputs on the tape.
+    pt.stop()
+    assert pt.begun(1u32, 21u32, |_| true) == 21u32
+    let q2 = pt.queue_live(
+        1u32, 21u32, 100u32, "{\"lookDX\":2}", 24u32,
+        |_| true,
+        |after, txt| { recorded_calls.push((after, txt.clone())); .Ok(()) },
+    )
+    assert q2 == .Ok(25u32)
+    assert recorded_calls.len() == 2u64 && recorded_calls[1u64] == (24u32, "{\"lookDX\":2}")
+
+    // 6. Invalidated ahead (can_take_ahead == false) or epoch mismatch falls back to tick in begun() and queue_live().
+    assert pt.start(2u32, 30u32, false, 3u32, |_| false, |c| .Some(AheadTicks { until: 30u32 + c, ready_count: 0u32 }))
+    assert pt.begun(2u32, 30u32, |_| false) == 30u32
+    assert pt.begun(99u32, 30u32, |_| true) == 30u32
+    let q3 = pt.queue_live(
+        2u32, 30u32, 100u32, "{\"pressed\":1}", 30u32,
+        |_| false,
+        |after, txt| { recorded_calls.push((after, txt.clone())); .Ok(()) },
+    )
+    assert q3 == .Ok(31u32)
+    assert recorded_calls[2u64] == (30u32, "{\"pressed\":1}")
+
+    // 7. At or past state.limit, queue_live returns 0 without invoking controls_after.
+    let q4 = pt.queue_live(
+        2u32, 30u32, 33u32, "{\"pressed\":1}", 30u32,
+        |_| true,
+        |_, _| { assert false; .Ok(()) },
+    )
+    assert q4 == .Ok(0u32)
+
+    // 8. Error from controls_after propagates cleanly.
+    let q5 = pt.queue_live(
+        2u32, 30u32, 100u32, "bad", 30u32,
+        |_| true,
+        |_, _| .Err("invalid controls"),
+    )
+    assert q5 == .Err("invalid controls")
+}

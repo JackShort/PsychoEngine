@@ -1,0 +1,490 @@
+/// Real Layer 2 Multi-Server World Meshing S2S TCP Transport (`mesh/transport.rs`),
+/// `"PM\x01"` Wire Framing (`mesh/protocol.rs`), `MeshShardNode` Ownership & Handoff
+/// Engine (`mesh/shard.rs`), and Live Loopback Coordinator / Shard / Proxy Servers
+/// (`mesh/{coordinator_server,shard_server,proxy_server}.rs`).
+///
+/// Built on capability-gated `std.sys.Net` + Blood structured concurrency (`scope`/`fork`).
+/// Audited OpenSSL mTLS transport for `"PM\x01"` lives in `ffi/net-tls/`.
+/// Zero library capabilities (`caps: []`), zero `std.Unsafe`, zero FFI, Wasm32-clean.
+namespace pe_network
+
+pub const MAX_MESH_FRAME_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+pub const MESH_FRAME_HEADER: u64    = 7u64
+
+// ============================================================================
+// 1. `"PM\x01"` S2S Wire Framing (`mesh/protocol.rs`)
+// ============================================================================
+
+/// Encodes one JSON S2S mesh message as `['P','M', 1, len_le_u32, json_payload]`.
+pub fn encode_mesh_frame(json_payload: str) -> Vec<u8> fails { NetworkError } {
+    let pb: [u8] = json_payload
+    if pb.len() > MAX_MESH_FRAME_BYTES {
+        fail net_err("mesh frame exceeds 64 MiB limit")
+    }
+    let out = Vec.with_capacity<u8>(MESH_FRAME_HEADER + pb.len())
+    out.push(80u8) // 'P'
+    out.push(77u8) // 'M'
+    out.push(MESH_PROTOCOL_VERSION)
+    push_u32_le(mut out, pb.len().to_u32())
+    push_bytes(mut out, pb)
+    out
+}
+
+/// Decodes one complete `"PM\x01"` frame from the front of `buf`, returning `Some((json_str, consumed))`
+/// or `None` if more bytes are needed.
+pub fn decode_mesh_frame(buf: [u8]) -> Option<(str, u64)> fails { NetworkError } {
+    if buf.len() < MESH_FRAME_HEADER { return .None }
+    if buf[0u64] != 80u8 || buf[1u64] != 77u8 {
+        fail net_err("invalid mesh frame magic (expected PM)")
+    }
+    if buf[2u64] != MESH_PROTOCOL_VERSION {
+        fail net_err("unsupported mesh protocol version")
+    }
+    let len = u32_from_le_bytes_at(buf, 3u64).to_u64()
+    if len > MAX_MESH_FRAME_BYTES {
+        fail net_err("mesh frame payload exceeds 64 MiB limit")
+    }
+    let total = MESH_FRAME_HEADER + len
+    if buf.len() < total { return .None }
+    let text = utf8_from_slice(buf[MESH_FRAME_HEADER..total])?
+    .Some((move text, total))
+}
+
+pub fn mesh_hello_json(sender: str, shard: Option<u16>, token: str) -> str {
+    let sh = match shard { .Some(s) => "${s}", .None => "null" }
+    "{\"type\":\"hello\",\"sender\":${json_str_lit(sender)},\"shard\":${sh},\"token\":${json_str_lit(token)},\"protocolVersion\":${MESH_PROTOCOL_VERSION}}"
+}
+
+pub fn mesh_welcome_json(topology_version: u64, cell_size: f32, shard_count: u64) -> str {
+    "{\"type\":\"welcome\",\"topology\":{\"version\":${topology_version},\"cellSize\":${pe_codec.fmt_f32_shortest(cell_size)},\"shardCount\":${shard_count}}}"
+}
+
+pub fn mesh_handoff_offer_json(
+    handoff_id: u64,
+    from_shard: u16,
+    to_shard: u16,
+    tick: u32,
+    root_origin_shard: u16,
+    root_local_id: u32,
+    root_id: str,
+    epoch: u32,
+    seat: Option<u8>,
+    pos: [f32; 3],
+    buffered_seq: u32,
+) -> str {
+    let s_str = match seat { .Some(s) => "${s}", .None => "null" }
+    "{\"type\":\"handoffOffer\",\"handoffId\":${handoff_id},\"fromShard\":${from_shard},\"toShard\":${to_shard},\"tick\":${tick},\"rootOriginShard\":${root_origin_shard},\"rootLocalId\":${root_local_id},\"rootId\":${json_str_lit(root_id)},\"authorityEpoch\":${epoch},\"ownerSeat\":${s_str},\"pos\":[${pe_codec.fmt_f32_shortest(pos[0u64])},${pe_codec.fmt_f32_shortest(pos[1u64])},${pe_codec.fmt_f32_shortest(pos[2u64])}],\"bufferedSeq\":${buffered_seq}}"
+}
+
+pub fn mesh_handoff_ack_json(
+    handoff_id: u64,
+    root_origin_shard: u16,
+    root_local_id: u32,
+    new_owner: u16,
+    new_epoch: u32,
+    accepted_tick: u32,
+    seat: Option<u8>,
+) -> str {
+    let s_str = match seat { .Some(s) => "${s}", .None => "null" }
+    "{\"type\":\"handoffAck\",\"handoffId\":${handoff_id},\"rootOriginShard\":${root_origin_shard},\"rootLocalId\":${root_local_id},\"newOwner\":${new_owner},\"newEpoch\":${new_epoch},\"acceptedTick\":${accepted_tick},\"seat\":${s_str}}"
+}
+
+pub fn mesh_slab_frame_json(frame: SlabFrame) -> str {
+    let ents = Vec.new<u8>()
+    ents.push(91u8)
+    for i in 0u64..frame.entities.len() {
+        if i > 0u64 { ents.push(44u8) }
+        let e = frame.entities[i]
+        let item = "{\"originShard\":${e.global_id.origin_shard},\"localId\":${e.global_id.local_id},\"id\":${json_str_lit(e.id)},\"ownerShard\":${e.owner_shard},\"authorityEpoch\":${e.authority_epoch},\"authoritative\":${e.authoritative},\"pos\":[${e.pos[0u64]},${e.pos[1u64]},${e.pos[2u64]}],\"rot\":${e.rot},\"visible\":${e.visible}}"
+        let ib: [u8] = item; push_bytes(mut ents, ib)
+    }
+    ents.push(93u8)
+    "{\"type\":\"slabFrame\",\"shard\":${frame.shard},\"tick\":${frame.tick},\"topologyVersion\":${frame.topology_version},\"digest\":${json_str_lit(frame.digest)},\"entities\":${std.text.from_utf8_lossy(ents.view_of())}}"
+}
+
+pub fn parse_mesh_slab_frame(val: std.json.Value) -> SlabFrame fails { NetworkError } {
+    let shard = json_u32_field(val, "shard").unwrap_or(0u32).to_u16()
+    let tick = json_u32_field(val, "tick").unwrap_or(0u32)
+    let topo_ver = json_u32_field(val, "topologyVersion").unwrap_or(1u32).to_u64()
+    let digest = json_str_field(val, "digest").unwrap_or("")
+    let entities = Vec.new<MeshEntity>()
+    if val is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] == "entities" {
+                if values[i] is .List { items } {
+                    for ei in 0u64..items.len() {
+                        let ev = items[ei]
+                        let os = json_u32_field(ev, "originShard").unwrap_or(0u32).to_u16()
+                        let lid = json_u32_field(ev, "localId").unwrap_or(0u32)
+                        let id = json_str_field(ev, "id").unwrap_or("")
+                        let own = json_u32_field(ev, "ownerShard").unwrap_or(shard.to_u32()).to_u16()
+                        let ep = json_u32_field(ev, "authorityEpoch").unwrap_or(1u32)
+                        let auth = json_bool_field(ev, "authoritative").unwrap_or(true)
+                        let rot = json_u32_field(ev, "rot").unwrap_or(0u32)
+                        let vis = json_bool_field(ev, "visible").unwrap_or(true)
+                        let pos: [i32; 3] = [0i32, 0i32, 0i32]
+                        if ev is .Object { keys: ek, values: evalues } {
+                            for ki in 0u64..ek.len() {
+                                if ek[ki] == "pos" {
+                                    if evalues[ki] is .List { items: pi } && pi.len() == 3u64 {
+                                        for ax in 0u64..3u64 {
+                                            if pi[ax] is .Number { value } {
+                                                let iv = std.num.parse_i64(value.text) catch { _ => 0i64 }
+                                                pos[ax] = iv.to_i32()
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        entities.push(MeshEntity {
+                            global_id: GlobalNetId { origin_shard: os, local_id: lid }
+                            id: move id
+                            owner_shard: own
+                            authority_epoch: ep
+                            authoritative: auth
+                            pos
+                            rot
+                            scale: [1000i32, 1000i32, 1000i32]
+                            visible: vis
+                            state_hash: ep.to_u64()
+                            last_changed_tick: tick
+                        })
+                    }
+                }
+            }
+        }
+    }
+    SlabFrame { shard, tick, topology_version: topo_ver, digest: move digest, entities: move entities, removed: Vec.new<GlobalNetId>() }
+}
+
+// ============================================================================
+// 2. Real OS TCP `MeshTcpListener` & `MeshTcpConnection` (`mesh/transport.rs`)
+// ============================================================================
+
+pub linear struct MeshTcpConnection {
+    pub fd: std.os.Fd
+    priv read_buf: Vec<u8>
+}
+
+pub fn MeshTcpConnection.send_json(c: MeshTcpConnection, json_payload: str, timeout_ms: u64) needs { std.sys.Net, std.sys.Clock } fails { NetworkError } {
+    let wire = encode_mesh_frame(json_payload)?
+    net_write_all(c.fd, wire.view_of(), timeout_ms)?
+}
+
+pub fn MeshTcpConnection.recv_json(mut c: MeshTcpConnection, timeout_ms: u64) -> Option<str> needs { std.sys.Net, std.sys.Clock } fails { NetworkError } {
+    if decode_mesh_frame(c.read_buf.view_of())? is .Some((msg, consumed)) {
+        let rem = Vec.with_capacity<u8>(c.read_buf.len() - consumed)
+        if consumed < c.read_buf.len() { push_bytes(mut rem, c.read_buf.view_of()[consumed..c.read_buf.len()]) }
+        c.read_buf = move rem
+        return .Some(move msg)
+    }
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        if decode_mesh_frame(c.read_buf.view_of())? is .Some((msg, consumed)) {
+            let rem = Vec.with_capacity<u8>(c.read_buf.len() - consumed)
+            if consumed < c.read_buf.len() { push_bytes(mut rem, c.read_buf.view_of()[consumed..c.read_buf.len()]) }
+            c.read_buf = move rem
+            return .Some(move msg)
+        }
+        if std.sys.Clock.now() >= deadline { return .None }
+        match net_try_recv(c.fd, 16384u64)? {
+            .Some(chunk) => push_bytes(mut c.read_buf, chunk.view_of())
+            .None => std.sys.Clock.sleep(std.time.millis(1i64))
+        }
+    }
+}
+
+pub fn MeshTcpConnection.connect(
+    addr_str: str,
+    sender: str,
+    shard: Option<u16>,
+    token: str,
+    timeout_ms: u64,
+) -> (MeshTcpConnection, str) needs { std.sys.Net, std.sys.Clock } fails { NetworkError } {
+    let addr = parse_socket_addr(addr_str)?
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec {
+        sec: (timeout_ms / 1000u64).to_i64()
+        nsec: ((timeout_ms % 1000u64) * 1_000_000u64).to_i64()
+    })) catch { _ => fail net_err("cannot connect mesh TCP peer ${addr_str}") }
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        fail net_err("mesh set_nonblocking failed")
+    }
+    let conn = MeshTcpConnection { fd: move fd, read_buf: Vec.new<u8>() }
+    let sres = try conn.send_json(mesh_hello_json(sender, shard, token), timeout_ms)
+    if sres is .Err(e) {
+        conn.close()
+        fail e
+    }
+    let wres = try conn.recv_json(timeout_ms)
+    let .Ok(.Some(welcome)) = move wres else {
+        conn.close()
+        fail net_err("mesh handshake failed: no Welcome received")
+    }
+    let val = std.json.Value.parse(welcome) catch {
+        _ => { conn.close(); fail net_err("invalid Welcome JSON") }
+    }
+    if json_str_field(val, "type").unwrap_or("") != "welcome" {
+        conn.close()
+        fail net_err("expected mesh Welcome message")
+    }
+    (move conn, move welcome)
+}
+
+pub fn MeshTcpConnection.close(move c: MeshTcpConnection) needs { std.sys.Net } {
+    let MeshTcpConnection { fd, read_buf: _ } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub linear struct MeshTcpListener {
+    pub listener: std.os.Fd
+    pub port: u16
+    pub expected_token: str
+    pub topology_version: u64
+    pub cell_size: f32
+    pub shard_count: u64
+}
+
+pub fn MeshTcpListener.bind(
+    addr_str: str,
+    expected_token: str,
+    topology_version: u64,
+    cell_size: f32,
+    shard_count: u64,
+) -> MeshTcpListener needs { std.sys.Net } fails { NetworkError } {
+    let addr = parse_socket_addr(addr_str)?
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64i32, v6_only: .None }) catch {
+        _ => fail net_err("cannot bind mesh TCP listener on ${addr_str}")
+    }
+    if (try std.sys.Net.set_nonblocking(listener, true)).is_err() {
+        std.sys.Net.close_quiet(move listener)
+        fail net_err("mesh listener set_nonblocking failed")
+    }
+    let port = std.sys.Net.local_port(listener) catch {
+        _ => { std.sys.Net.close_quiet(move listener); fail net_err("mesh listener local_port failed") }
+    }
+    MeshTcpListener {
+        listener: move listener
+        port
+        expected_token: expected_token.clone()
+        topology_version
+        cell_size
+        shard_count
+    }
+}
+
+/// Accepts one incoming TCP peer, verifies `MeshMessage::Hello` protocol version & constant-time
+/// shared-secret token, replies with `Welcome`, and returns `(conn, sender, optional_shard)`.
+pub fn MeshTcpListener.accept_handshake(
+    l: MeshTcpListener,
+    timeout_ms: u64,
+) -> (MeshTcpConnection, str, Option<u16>) needs { std.sys.Net, std.sys.Clock } fails { NetworkError } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let cfd_opt: Option<std.os.Fd> = loop {
+        if std.sys.Clock.now() >= deadline { break Option<std.os.Fd>.None }
+        match try std.sys.Net.accept_nonblocking(l.listener) {
+            .Ok(cfd) => break Option<std.os.Fd>.Some(move cfd)
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(1i64))
+        }
+    }
+    let .Some(cfd) = move cfd_opt else { fail net_err("timed out waiting for incoming mesh peer") }
+    let conn = MeshTcpConnection { fd: move cfd, read_buf: Vec.new<u8>() }
+    let hres = try conn.recv_json(timeout_ms)
+    let .Ok(.Some(hello_raw)) = move hres else {
+        conn.close()
+        fail net_err("timed out awaiting MeshMessage::Hello")
+    }
+    let val = std.json.Value.parse(hello_raw) catch {
+        _ => { conn.close(); fail net_err("invalid Hello JSON") }
+    }
+    if json_str_field(val, "type").unwrap_or("") != "hello" {
+        conn.close()
+        fail net_err("expected MeshMessage::Hello")
+    }
+    let pver = json_u32_field(val, "protocolVersion").unwrap_or(0u32)
+    if pver != MESH_PROTOCOL_VERSION.to_u32() {
+        conn.close()
+        fail net_err("mesh protocol version mismatch")
+    }
+    let tok = json_str_field(val, "token").unwrap_or("")
+    let tb: [u8] = tok
+    let eb: [u8] = l.expected_token
+    if !ct_eq(tb, eb) {
+        conn.close()
+        fail net_err("mesh handshake authentication failed: invalid token")
+    }
+    let sender = json_str_field(val, "sender").unwrap_or("")
+    let shard: Option<u16> = match json_u32_field(val, "shard") { .Some(s) => .Some(s.to_u16()), .None => .None }
+    let welcome = mesh_welcome_json(l.topology_version, l.cell_size, l.shard_count)
+    if (try conn.send_json(welcome, timeout_ms)).is_err() {
+        conn.close()
+        fail net_err("failed to send mesh Welcome")
+    }
+    (move conn, move sender, shard)
+}
+
+pub fn MeshTcpListener.close(move l: MeshTcpListener) needs { std.sys.Net } {
+    let MeshTcpListener { listener, port: _, expected_token: _, topology_version: _, cell_size: _, shard_count: _ } = move l
+    std.sys.Net.close_quiet(move listener)
+}
+
+// ============================================================================
+// 3. MeshShardNode: Entity Ownership, Border Ghosts, Atomic Handoff & Intents (`mesh/shard.rs`)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum EntityOwnership {
+    Owned
+    Migrating { target_shard: u16, handoff_id: u64 }
+    Ghost { owner_shard: u16 }
+}
+
+pub struct CrossShardIntent {
+    pub origin_shard: u16
+    pub intent_id: u64
+    pub target_shard: u16
+    pub target_entity: GlobalNetId
+    pub source_tick: u32
+    pub kind: str
+    pub payload_json: str
+}
+
+pub struct MeshShardEntity {
+    pub entity: MeshEntity
+    pub ownership: EntityOwnership
+    pub owner_seat: Option<u8>
+}
+
+pub struct MeshShardNode {
+    pub shard_id: u16
+    pub bounds: CellBounds
+    pub cell_size: f32
+    pub tick: u32
+    pub next_local_id: u32
+    pub next_handoff_id: u64
+    pub entities: Vec<MeshShardEntity>
+    pub applied_intents: Vec<(u16, u64)>
+    pub intent_inbox: Vec<CrossShardIntent>
+}
+
+pub fn MeshShardNode.new(shard_id: u16, bounds: CellBounds, cell_size: f32) -> MeshShardNode {
+    MeshShardNode {
+        shard_id
+        bounds
+        cell_size: pe_math.f32_max(cell_size, 1.0f32)
+        tick: 0u32
+        next_local_id: 1u32
+        next_handoff_id: 1u64
+        entities: Vec.new<MeshShardEntity>()
+        applied_intents: Vec.new<(u16, u64)>()
+        intent_inbox: Vec.new<CrossShardIntent>()
+    }
+}
+
+pub fn MeshShardNode.spawn_owned(
+    mut n: MeshShardNode,
+    id: str,
+    pos_m: [f32; 3],
+    owner_seat: Option<u8>,
+) -> GlobalNetId {
+    let gid = GlobalNetId { origin_shard: n.shard_id, local_id: n.next_local_id }
+    n.next_local_id += 1u32
+    let ent = MeshEntity {
+        global_id: gid
+        id: id.clone()
+        owner_shard: n.shard_id
+        authority_epoch: 1u32
+        authoritative: true
+        pos: quantize_pos(pos_m)
+        rot: pack_quat_smallest_three([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        scale: [1000i32, 1000i32, 1000i32]
+        visible: true
+        state_hash: 1u64
+        last_changed_tick: n.tick
+    }
+    n.entities.push(MeshShardEntity { entity: move ent, ownership: .Owned, owner_seat })
+    gid
+}
+
+/// Checks if an owned entity crossed out of `bounds` and transitions it to `Migrating`.
+pub fn MeshShardNode.begin_handoff(mut n: MeshShardNode, gid: GlobalNetId, target_shard: u16) -> Option<(u64, MeshEntity, Option<u8>)> {
+    let packed = gid.pack()
+    for i in 0u64..n.entities.len() {
+        if n.entities[i].entity.global_id.pack() == packed && n.entities[i].ownership == .Owned {
+            let hid = n.next_handoff_id
+            n.next_handoff_id += 1u64
+            n.entities[i].ownership = .Migrating { target_shard, handoff_id: hid }
+            return .Some((hid, n.entities[i].entity.duplicate(), n.entities[i].owner_seat))
+        }
+    }
+    .None
+}
+
+/// Accepts an incoming 2-step atomic handoff on the destination shard, bumping `authority_epoch` by 1!
+pub fn MeshShardNode.accept_handoff(
+    mut n: MeshShardNode,
+    move ent: MeshEntity,
+    owner_seat: Option<u8>,
+) -> u32 {
+    let new_epoch = ent.authority_epoch + 1u32
+    ent.owner_shard = n.shard_id
+    ent.authority_epoch = new_epoch
+    ent.authoritative = true
+    ent.last_changed_tick = n.tick
+    let packed = ent.global_id.pack()
+    for i in 0u64..n.entities.len() {
+        if n.entities[i].entity.global_id.pack() == packed {
+            n.entities[i].entity = move ent
+            n.entities[i].ownership = .Owned
+            n.entities[i].owner_seat = owner_seat
+            return new_epoch
+        }
+    }
+    n.entities.push(MeshShardEntity { entity: move ent, ownership: .Owned, owner_seat })
+    new_epoch
+}
+
+/// Completes a handoff on the source shard upon receiving `HandoffAck`: demotes entity to Ghost!
+pub fn MeshShardNode.complete_handoff(mut n: MeshShardNode, gid: GlobalNetId, new_owner: u16, new_epoch: u32) {
+    let packed = gid.pack()
+    for i in 0u64..n.entities.len() {
+        if n.entities[i].entity.global_id.pack() == packed {
+            n.entities[i].entity.owner_shard = new_owner
+            n.entities[i].entity.authority_epoch = new_epoch
+            n.entities[i].entity.authoritative = false
+            n.entities[i].ownership = .Ghost { owner_shard: new_owner }
+            return
+        }
+    }
+}
+
+/// Enqueues a cross-shard interaction intent with `(origin_shard, intent_id)` deduplication.
+pub fn MeshShardNode.enqueue_intent(mut n: MeshShardNode, move intent: CrossShardIntent) -> bool {
+    for i in 0u64..n.applied_intents.len() {
+        if n.applied_intents[i].0 == intent.origin_shard && n.applied_intents[i].1 == intent.intent_id {
+            return false
+        }
+    }
+    n.applied_intents.push((intent.origin_shard, intent.intent_id))
+    n.intent_inbox.push(move intent)
+    true
+}
+
+/// Emits a `SlabFrame` containing all locally owned entities for `MeshProxy` ingestion.
+pub fn MeshShardNode.emit_slab_frame(n: MeshShardNode, topology_version: u64) -> SlabFrame {
+    let ents = Vec.new<MeshEntity>()
+    for i in 0u64..n.entities.len() {
+        if n.entities[i].entity.authoritative {
+            ents.push(n.entities[i].entity.duplicate())
+        }
+    }
+    SlabFrame {
+        shard: n.shard_id
+        tick: n.tick
+        topology_version
+        digest: pe_codec.sha256_str("shard:${n.shard_id}:tick:${n.tick}:n:${ents.len()}")
+        entities: move ents
+        removed: Vec.new<GlobalNetId>()
+    }
+}

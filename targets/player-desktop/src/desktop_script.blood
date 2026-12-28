@@ -1,0 +1,141 @@
+/// Scripted desktop automation runner (`--script FILE`).
+/// Exact parity with `origin/main:crates/desktop/src/lib.rs::Script` across
+/// `tests/e2e/desktop_lifecycle.py`, `tests/e2e/first_use.py`, and `tests/e2e/texture_pool.py`.
+namespace pe_player_desktop
+
+pub struct DesktopScript {
+    pub steps: Vec<std.json.Value>
+    pub next: u64
+    pub base_dir: str
+    pub since_ns: u64
+    pub deadline_ns: u64
+    pub frames: u64
+    pub streamed: u64 = 0u64
+    pub release_keys: Vec<str>
+    pub modifiers: world.Modifiers
+    pub pending_capture: Option<str>
+    /// Script-owned synthetic pads (replaces hardware pad polling while active).
+    pub scripted_pads: Vec<world.Pad>
+    pub pads_overridden: bool
+}
+
+pub fn DesktopScript.load(path: str, now_ns: u64) -> Result<DesktopScript, str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => return .Err("${path}: ${kind.message()}")
+        _ => return .Err("${path}: invalid UTF-8")
+    }
+    let parsed = std.json.Value.parse(text) catch {
+        _ => return .Err("${path}: invalid JSON")
+    }
+    let .List { items } = move parsed else {
+        return .Err("A script is a JSON array of steps")
+    }
+    let steps = Vec.with_capacity<std.json.Value>(items.len())
+    for i in 0u64..items.len() { steps.push(items[i].clone()) }
+    let base_dir = parent_dir_of(path)
+    let first_within: u64 = if steps.len() > 0u64 {
+        match steps[0u64].get_view("within") {
+            .Some(v) => v.as_u64() ?? 180u64
+            .None => 180u64
+        }
+    } else { 180u64 }
+    .Ok(DesktopScript {
+        steps: move steps
+        next: 0u64
+        base_dir
+        since_ns: now_ns
+        deadline_ns: now_ns + first_within * 1_000_000_000u64
+        frames: 0u64
+        release_keys: Vec.new<str>()
+        modifiers: world.Modifiers.none()
+        pending_capture: .None
+        scripted_pads: Vec.new<world.Pad>()
+        pads_overridden: false
+    })
+}
+
+/// Resolves a relative file path from a script step against the script file's parent directory.
+pub fn DesktopScript.resolve_path(s: DesktopScript, name: str) -> str {
+    if name.starts_with("/") { return name.clone() }
+    if s.base_dir.is_empty() || s.base_dir == "." { return name.clone() }
+    "${s.base_dir}/${name}"
+}
+
+/// Finds the center `(x, y)` in logical pixels of an enabled UI semantic node `id`.
+pub fn find_semantic_node_center(semantics: [std.json.Value], id: str) -> Option<(f64, f64)> {
+    for i in 0u64..semantics.len() {
+        let n = semantics[i]
+        let nid = interface.j_get_str(n, "id") ?? ""
+        if nid != id { continue }
+        let disabled = match n.get_view("disabled") { .Some(.Bool { value }) => value, _ => false }
+        if disabled { continue }
+        let .Some(b) = n.get_view("bounds") else { continue }
+        let .Some(x) = (match b.get_view("x") { .Some(v) => v.as_f64(), .None => Option<f64>.None }) else { continue }
+        let .Some(y) = (match b.get_view("y") { .Some(v) => v.as_f64(), .None => Option<f64>.None }) else { continue }
+        let .Some(w) = (match b.get_view("width") { .Some(v) => v.as_f64(), .None => Option<f64>.None }) else { continue }
+        let .Some(h) = (match b.get_view("height") { .Some(v) => v.as_f64(), .None => Option<f64>.None }) else { continue }
+        return .Some((x + w * 0.5f64, y + h * 0.5f64))
+    }
+    .None
+}
+
+/// Parses a single scripted pad JSON object into `world.Pad`.
+pub fn parse_scripted_pad(v: std.json.Value, fallback_index: u32) -> world.Pad {
+    let index = match v.get_view("index") {
+        .Some(iv) => (iv.as_u64() ?? fallback_index.to_u64()).to_u32()
+        .None => fallback_index
+    }
+    let id = interface.j_get_str(v, "id") ?? "script"
+    let buttons: [f64; 16] = [0.0; 16]
+    if v.get_view("buttons") is .Some(.List { items }) {
+        let m = std.num.min<u64>(items.len(), 16u64)
+        for i in 0u64..m {
+            buttons[i] = items[i].as_f64() ?? 0.0
+        }
+    }
+    let axes: [f64; 4] = [0.0; 4]
+    if v.get_view("axes") is .Some(.List { items }) {
+        let m = std.num.min<u64>(items.len(), 4u64)
+        for i in 0u64..m {
+            axes[i] = items[i].as_f64() ?? 0.0
+        }
+    }
+    world.Pad { index, name: move id, buttons, axes }
+}
+
+/// Checks whether a step's `wait` condition is satisfied right now.
+pub fn script_wait_ready(
+    wait: std.json.Value,
+    frames: u64,
+    since_ns: u64,
+    now_ns: u64,
+    phase: str,
+    tick: u32,
+    settled_window_mode: str,
+    window_pending: bool,
+    semantics: [std.json.Value],
+) -> bool {
+    if !(wait is .Object { .. }) { return true }
+    if wait.get_view("frames") is .Some(v) {
+        if v.as_u64() is .Some(need) && frames < need { return false }
+    }
+    if wait.get_view("windowMode") is .Some(.Str { value: wanted }) {
+        if window_pending || settled_window_mode != wanted { return false }
+    }
+    if wait.get_view("node") is .Some(.Str { value: id }) {
+        if find_semantic_node_center(semantics, id) is .None { return false }
+    }
+    if wait.get_view("ms") is .Some(v) {
+        if v.as_f64() is .Some(need_ms) {
+            let elapsed_ms = if now_ns >= since_ns { (now_ns - since_ns).to_f64() / 1_000_000.0f64 } else { 0.0f64 }
+            if elapsed_ms < need_ms { return false }
+        }
+    }
+    if wait.get_view("phase") is .Some(.Str { value: want_phase }) {
+        if phase != want_phase { return false }
+    }
+    if wait.get_view("tick") is .Some(v) {
+        if v.as_u64() is .Some(want_tick) && tick.to_u64() < want_tick { return false }
+    }
+    true
+}

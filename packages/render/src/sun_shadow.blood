@@ -128,6 +128,7 @@ pub struct SunShadows {
     left_out: [bool; 5] = [false; 5]
     /// Passes that drew, since the start
     pub draws: [u32; 5] = [0u32; 5]
+    frames: u64 = 0u64
 }
 
 priv fn put_floats(mut to: Vec<u8>, v: [f32]) {
@@ -198,6 +199,13 @@ pub fn caster_depth() -> pe_gpu_abi.DepthState {
     pe_gpu_abi.DepthState { compare: pe_gpu_abi.CMP_LESS_EQUAL, bias: 2i32, slope: 1.1f32 }
 }
 
+/// Geometry and coverage maps affect both local and sun casters. Cluster-only
+/// refinements follow their cuts independently, without flushing either plan.
+pub fn Painter.invalidate_shadow_maps(mut t: Painter) {
+    t.light.lamps.shadows.plan.clear()
+    t.light.sun.invalidate()
+}
+
 /// All maps are out of date, as when a page, a material or a model arrived.
 pub fn SunShadows.invalidate(mut s: SunShadows) {
     s.scene_gen += 1u64
@@ -210,12 +218,12 @@ pub fn SunShadows.look(s: SunShadows, ask: SunAsk) -> SunViews {
     let none = OrthoFrustum.inactive()
     let out = SunViews { frustums: [none; 5], suns: [ask.sun; 5] }
     if ask.skip { return out }
-    let side = s.side
+    let side = s.images[1u64].width
     let plan = ask.plan
     if ask.eye is .Some(eye) && !ask.offline {
         let widths: [f32; 4] = [ask.near_width, FAR_DEFAULT_WIDTH, DISTANT_WIDTHS[0u64], DISTANT_WIDTHS[1u64]]
         let texels: [f32; 4] = [0.0f32; 4]
-        for k in 0u64..std.num.min(plan.count().to_u64(), 4u64) { texels[k] = widths[k] / side.to_f32() }
+        for k in 0u64..std.num.min(plan.count().to_u64(), 4u64) { texels[k] = widths[k] / s.map_side(k).to_f32() }
         out.left_out = eye.leaves_out(texels, widths, s.left_out)
     }
     let views: [NearCascade; 3] = [
@@ -227,13 +235,14 @@ pub fn SunShadows.look(s: SunShadows, ask: SunAsk) -> SunViews {
     for i in 0u64..3u64 {
         let k = if i == 2u64 { DETAIL_CASCADE_INDEX } else { i }
         if k == DETAIL_CASCADE_INDEX && !plan.detail { continue }
+        let resolution = s.map_side(k)
         if s.near is .Some(old) && !fresh {
-            views[i] = old[i].next(views[i], side, plan.filter_taps > 0u32, taken)
+            views[i] = old[i].next(views[i], resolution, plan.filter_taps > 0u32, taken)
             taken = taken || views[i].sun != old[i].sun
         }
         let view = views[i]
         if out.left_out[k] { continue }
-        out.frustums[k] = OrthoFrustum.from_clip(view.clip(side))
+        out.frustums[k] = OrthoFrustum.from_clip(view.clip(resolution))
         out.centers[k] = view.center.to_bits()
         out.widths[k] = std.f32.to_bits(view.width)
         out.suns[k] = view.sun
@@ -290,7 +299,7 @@ priv fn reached(rects: [[f32; 4]], side: u32) -> Option<gpu.DeviceBox> {
 /// Puts rectangles into the buffer for one use of a wide map: 0 to clear, 1 to put back.
 priv fn SunShadows.place(mut s: SunShadows, mut k: Keeper, layer: u64, use_: u64, rects: [[f32; 4]]) fails { pe_gpu_abi.AbiError } {
     let at = layer * 2u64 + use_
-    let area = reached(rects, s.side)
+    let area = reached(rects, s.images[1u64].width)
     s.parts[at].area = area
     s.parts[at].count = if area is .Some(_) { rects.len().to_u32() } else { 0u32 }
     if area is .None { return }
@@ -299,10 +308,18 @@ priv fn SunShadows.place(mut s: SunShadows, mut k: Keeper, layer: u64, use_: u64
     k.dev.queue_write_buffer(s.parts[at].rects, 0u32, bytes.view_of())?
 }
 
+/// The first two cascades share one image. The two outer maps and
+/// detail map keep their original resolution when film changes the pair.
+priv fn SunShadows.map_side(s: SunShadows, cascade: u64) -> u32 {
+    if cascade < 2u64 { s.side } else { s.images[1u64].width }
+}
+
 /// A kept depth for a map: one that no map has now, or a new one.
 priv fn SunShadows.keep_depth(mut s: SunShadows, mut k: Keeper, cascade: u64) fails { KeepError, pe_gpu_abi.AbiError } {
     if s.kept_by[cascade] is .Some(_) { return }
+    let side = s.map_side(cascade)
     for i in 0u64..s.pool.len() {
+        if s.pool[i].image.width != side { continue }
         let taken = false
         for c in 0u64..SUN_CASCADES { taken = taken || s.kept_by[c] == .Some(i) }
         if !taken {
@@ -311,7 +328,7 @@ priv fn SunShadows.keep_depth(mut s: SunShadows, mut k: Keeper, cascade: u64) fa
         }
     }
     let usage = gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED | gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST
-    let desc = pe_gpu_abi.ImageDesc { width: s.side, height: s.side, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage }
+    let desc = pe_gpu_abi.ImageDesc { width: side, height: side, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage }
     let (image, seen) = k.seen(.Shadows, "sun static depth pool", desc, pe_gpu_abi.VIEW_2D)?
     s.kept_by[cascade] = .Some(s.pool.len())
     s.pool.push(KeptDepth {
@@ -320,6 +337,94 @@ priv fn SunShadows.keep_depth(mut s: SunShadows, mut k: Keeper, cascade: u64) fa
         restore: k.dev.create_bind_group(s.restore.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [view(0u32, seen)])?
         shift: k.dev.create_bind_group(s.shift.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [view(0u32, seen)])?
     })
+}
+
+
+fn SunShadows.live_bytes(s: SunShadows) -> u64 {
+    let wide = s.images[1u64].width.to_u64()
+    (2u64 * s.side.to_u64() * s.side.to_u64() + CASCADE_LAYERS * wide * wide) * 4u64 + s.uniforms.len() * GLOBAL_FRAME_BYTES
+}
+
+fn SunShadows.static_bytes(s: SunShadows) -> u64 {
+    let bytes = 0u64
+    for depth in s.pool { bytes += depth.image.width.to_u64() * depth.image.height.to_u64() * 4u64 }
+    bytes
+}
+
+/// Reassign an evicted layer before allocating another. If demand falls or
+/// the budget shrinks, retire any remaining unowned textures after submit.
+priv fn SunShadows.release_unowned(mut s: SunShadows, mut k: Keeper) {
+    let i = s.pool.len()
+    while i != 0u64 {
+        i -= 1u64
+        let owned = false
+        for c in 0u64..SUN_CASCADES { owned = owned || s.kept_by[c] == .Some(i) }
+        if owned { continue }
+        let .Ok(depth) = try s.pool.remove(i) else { continue }
+        k.let_go([depth.restore.lease, depth.shift.lease, depth.view.lease])
+        k.release(.Shadows, depth.image)
+        for c in 0u64..SUN_CASCADES {
+            if s.kept_by[c] is .Some(slot) && slot > i { s.kept_by[c] = .Some(slot - 1u64) }
+        }
+    }
+}
+
+priv fn SunShadows.write_refresh(s: SunShadows, mut w: std.json.Writer, plan: CascadePlan) {
+    let names = ["near", "far", "distant0", "distant1", "detail"]
+    let total = 0u64
+    w.key("actions")
+    w.begin_array()
+    for c in 0u64..SUN_CASCADES {
+        w.str(s.actions[c].name())
+        total += s.draws[c].to_u64()
+    }
+    w.end_array()
+    w.key("reasons")
+    w.begin_array()
+    for c in 0u64..SUN_CASCADES {
+        w.begin_array()
+        if c < s.reasons.len() {
+            for reason in s.reasons[c] { w.str(reason.name()) }
+        }
+        w.end_array()
+    }
+    w.end_array()
+    w.key("refresh")
+    s.write_refresh_totals(mut w, plan, names, total)
+}
+
+fn SunShadows.write_refresh_totals(s: SunShadows, mut w: std.json.Writer, plan: CascadePlan, names: [str], total: u64) {
+    let last = 0u64
+    w.begin_object()
+    w.field_u64("frames", s.frames)
+    w.key("staticCache")
+    s.policy.write_report(mut w, s.static_bytes())
+    w.field_u64("nearDraws", s.draws[0u64].to_u64())
+    w.field_u64("farDraws", s.draws[1u64].to_u64())
+    w.field_u64("detailDraws", s.draws[DETAIL_CASCADE_INDEX].to_u64())
+    w.key("distantDraws")
+    w.begin_array()
+    for l in 0u64..plan.distant.to_u64() { w.u64(s.draws[2u64 + l].to_u64()) }
+    w.end_array()
+    w.field_u64("totalCascadePasses", total)
+    w.field_f64("passesPerFrame", if s.frames == 0u64 { 0.0 } else { total.to_f64() / s.frames.to_f64() })
+    w.key("lastFrameLayers")
+    w.begin_array()
+    for c in 0u64..SUN_CASCADES {
+        if s.actions[c] == .Skip { continue }
+        w.str(names[c])
+        last += 1u64
+    }
+    w.end_array()
+    w.field_u64("lastFramePasses", last)
+    w.key("intervals")
+    w.begin_array()
+    w.u64(1u64)
+    w.u64(1u64)
+    for l in 0u64..plan.distant.to_u64() { w.u64(plan.interval[l].to_u64()) }
+    w.end_array()
+    w.field_u64("detailInterval", if plan.detail { 1u64 } else { 0u64 })
+    w.end_object()
 }
 
 /// Decides what this picture draws of each map, takes the memory that needs, and enters the maps
@@ -366,7 +471,7 @@ pub fn SunShadows.prepare(
         let turn: Option<SunTurn> = .None
         if (c == 2u64 || c == 3u64) && !force {
             if trial[c].moved(still, state.others[c]) is .Some(from) {
-                if SunShift.between(from, views.frustums[c].clip, s.side) is .Some(shift) {
+                if SunShift.between(from, views.frustums[c].clip, s.map_side(c)) is .Some(shift) {
                     turn = s.maps[c - 2u64].look(casters[c - 2u64].stills.view_of(), .Some(shift))
                 }
             } else if trial[c].keeps(still, state.others[c]) {
@@ -475,6 +580,8 @@ pub fn SunShadows.prepare(
         if s.maps[layer].back is .Some(back) { s.place(mut k, layer, 1u64, back.view_of())? }
     }
     s.caches = trial
+    s.release_unowned(mut k)
+    s.frames += 1u64
     s.policy.record(s.actions)
     for c in 0u64..SUN_CASCADES { if s.actions[c] != .Skip { s.draws[c] += 1u32 } }
     s.enter(mut k, mut f, plan, views)?
@@ -490,12 +597,13 @@ priv fn SunShadows.enter(s: SunShadows, mut k: Keeper, mut f: FrameBlock, plan: 
         f.matrix(OFF_FRAME_SUN_WIDE + layer * 64u64, if views.left_out[2u64 + layer] { sun_nowhere() } else { s.clip[layer] })
     }
     let side = s.side.to_f32()
+    let wide = s.images[1u64].width.to_f32()
     let near = if s.near is .Some(n) { n[0u64].width / side } else { 0.0f32 }
-    f.row(OFF_FRAME_CASCADE_PITCH, pe_math.vec4(near, FAR_DEFAULT_WIDTH / side, DISTANT_WIDTHS[0u64] / side, DISTANT_WIDTHS[1u64] / side))
+    f.row(OFF_FRAME_CASCADE_PITCH, pe_math.vec4(near, FAR_DEFAULT_WIDTH / side, DISTANT_WIDTHS[0u64] / wide, DISTANT_WIDTHS[1u64] / wide))
     let (first, second) = (cascade_reach(DISTANT_WIDTHS[0u64]), cascade_reach(DISTANT_WIDTHS[1u64]))
     let depth = { reach: f32 => 2.0f32 * reach + 11.0f32 - 0.01f32 }
     f.row(OFF_FRAME_CASCADE_DEPTH, pe_math.vec4(246.99f32, 246.99f32, depth(first), depth(second)))
-    f.row(OFF_FRAME_SOFT, pe_math.vec4(0.035f32, 0.45f32, 0.5f32, DETAIL_WIDTH / side))
+    f.row(OFF_FRAME_SOFT, pe_math.vec4(0.035f32, 0.45f32, 0.5f32, DETAIL_WIDTH / wide))
     let mid = { reach: f32 => (reach - 0.01f32) / (2.0f32 * reach + 11.0f32 - 0.01f32) }
     f.row(OFF_FRAME_CASCADE_MID, pe_math.vec4(mid(NEAR_DEFAULT_REACH), mid(NEAR_DEFAULT_REACH), mid(first), mid(second)))
     for layer in 0u64..CASCADE_LAYERS {
@@ -522,8 +630,9 @@ priv fn SunShadows.live(s: SunShadows, cascade: u64) -> pe_gpu_abi.CopySide {
     .Image { image: image.id, mip: 0u32, origin: [0u32, 0u32, layer.to_u32()] }
 }
 
-priv fn SunShadows.copy_depth(s: SunShadows, mut e: pe_gpu_abi.CommandEncoder, from: pe_gpu_abi.CopySide, to: pe_gpu_abi.CopySide) {
-    e.copy_image(from, to, [s.side, s.side, 1u32])
+priv fn SunShadows.copy_depth(s: SunShadows, mut e: pe_gpu_abi.CommandEncoder, c: u64, from: pe_gpu_abi.CopySide, to: pe_gpu_abi.CopySide) {
+    let side = s.map_side(c)
+    e.copy_image(from, to, [side, side, 1u32])
 }
 
 priv fn begin_map(mut e: pe_gpu_abi.CommandEncoder, label: str, onto: pe_gpu_abi.ImageView, clear: bool) {
@@ -540,11 +649,91 @@ priv fn SunShadows.clear_parts(s: SunShadows, mut e: pe_gpu_abi.CommandEncoder, 
     e.draw(4u32, p.count, 0u32, 0u32)
 }
 
+/// Telemetry JSON matching `origin/main:crates/render/src/cascades.rs::report` + `distant_shadow.rs::report`.
+pub fn SunShadows.report_json(s: SunShadows, plan: CascadePlan, near_width: f32) -> str {
+    let w = std.json.Writer.new()
+    let side_f = s.side.to_f64()
+    let side_u = s.side.to_u64()
+    let wide = s.images[1u64].width.to_u64()
+    let near = if near_width > 0.0f32 { near_width.to_f64() } else if s.near is .Some(n) { n[0u64].width.to_f64() } else { 30.0 }
+    let count = plan.count()
+    w.begin_object()
+    w.field_bool("enabled", true)
+    w.field_u64("cascades", count.to_u64())
+    w.key("widthsM")
+    w.begin_array()
+    w.f64(near)
+    w.f64(FAR_DEFAULT_WIDTH.to_f64())
+    for l in 0u64..plan.distant.to_u64() { w.f64(DISTANT_WIDTHS[l].to_f64()) }
+    w.end_array()
+    w.key("texelM")
+    w.begin_array()
+    w.f64(near / side_f)
+    w.f64(FAR_DEFAULT_WIDTH.to_f64() / side_f)
+    for l in 0u64..plan.distant.to_u64() { w.f64(DISTANT_WIDTHS[l].to_f64() / wide.to_f64()) }
+    w.end_array()
+    w.field_f64("reachM", plan.reach().to_f64())
+    w.key("resolution")
+    w.begin_array()
+    w.u64(side_u)
+    w.u64(wide)
+    w.end_array()
+    w.key("refreshFrames")
+    w.begin_array()
+    w.u64(1u64)
+    w.u64(1u64)
+    for l in 0u64..plan.distant.to_u64() { w.u64(plan.interval[l].to_u64()) }
+    w.end_array()
+    w.key("detail")
+    w.begin_object()
+    if plan.detail {
+        let drawn = s.actions[DETAIL_CASCADE_INDEX] != .Skip
+        let cached = s.valid[CASCADE_DETAIL] && !drawn
+        w.field_bool("enabled", true)
+        w.field_f64("widthM", DETAIL_WIDTH.to_f64())
+        w.field_f64("texelM", DETAIL_WIDTH.to_f64() / wide.to_f64())
+        w.field_u64("refreshFrames", 1u64)
+        w.field_bool("drawn", drawn)
+        w.field_bool("cached", cached)
+        w.field_u64("bytes", wide * wide * 4u64 + GLOBAL_FRAME_BYTES)
+        w.field_str("centre", "half its width along the view, or the focus when nearer")
+        w.field_str("casters", "frustum-culled to the detail cascade")
+    } else {
+        w.field_bool("enabled", false)
+    }
+    w.end_object()
+    w.field_str("filter", if plan.filter_taps > 0u32 { "blocker search and variable disk" } else { "fixed comparison" })
+    w.field_u64("blockerTaps", plan.blocker_taps.to_u64())
+    w.field_u64("filterTaps", plan.filter_taps.to_u64())
+    w.field_bool("softShadows", plan.filter_taps > 0u32)
+    w.field_bool("soft", plan.filter_taps > 0u32)
+    s.write_refresh(mut w, plan)
+    let live_bytes = s.live_bytes()
+    let static_bytes = s.static_bytes()
+    w.field_u64("liveBytes", live_bytes)
+    w.field_u64("staticCacheBytes", static_bytes)
+    w.field_u64("bytes", live_bytes + static_bytes)
+    w.key("drawnLayers")
+    w.begin_array()
+    for l in 0u64..plan.distant.to_u64() {
+        if s.actions[2u64 + l] != .Skip { w.u64(l) }
+    }
+    w.end_array()
+    w.key("cachedLayers")
+    w.begin_array()
+    for l in 0u64..plan.distant.to_u64() {
+        if s.valid[l] && s.actions[2u64 + l] == .Skip { w.u64(l) }
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
 /// Draws what `prepare` found due. `casters` puts the wanted ones of a map into the pass that is
 /// open, with pipelines of `caster_depth`.
 pub fn SunShadows.record(s: SunShadows, mut e: pe_gpu_abi.CommandEncoder, casters: |mut pe_gpu_abi.CommandEncoder, u64, SunDraw| -> ()) {
     for c in 0u64..SUN_CASCADES {
-        let label = if c < 2u64 { "sun cascade" } else if c == DETAIL_CASCADE_INDEX { "detail sun cascade" } else { "distant sun cascade" }
+        let label = if c == 0u64 { "sun cascade" } else if c == 1u64 { "outer sun cascade" } else if c == DETAIL_CASCADE_INDEX { "detail sun cascade" } else if c == 2u64 { "distant sun cascade 0" } else { "distant sun cascade 1" }
         let live = s.layers[c]
         let wide = c == 2u64 || c == 3u64
         // Whether the live map already holds the kept depth.
@@ -578,7 +767,7 @@ pub fn SunShadows.record(s: SunShadows, mut e: pe_gpu_abi.CommandEncoder, caster
                         casters(mut e, c, .Still)
                     }
                     e.end_render_pass()
-                    s.copy_depth(mut e, s.live(c), .Image { image: kept.image.id, mip: 0u32, origin: [0u32, 0u32, 0u32] })
+                    s.copy_depth(mut e, c, s.live(c), .Image { image: kept.image.id, mip: 0u32, origin: [0u32, 0u32, 0u32] })
                     copied = true
                 } else if some {
                     begin_map(mut e, label, kept.view, false)
@@ -592,7 +781,7 @@ pub fn SunShadows.record(s: SunShadows, mut e: pe_gpu_abi.CommandEncoder, caster
         // The kept depth where the live map differs from it, and what moves over that.
         let kept = s.kept_depth(c)
         let known = wide && s.maps[c - 2u64].back is .Some(_)
-        if !known && !copied { s.copy_depth(mut e, .Image { image: kept.image.id, mip: 0u32, origin: [0u32, 0u32, 0u32] }, s.live(c)) }
+        if !known && !copied { s.copy_depth(mut e, c, .Image { image: kept.image.id, mip: 0u32, origin: [0u32, 0u32, 0u32] }, s.live(c)) }
         let back = if wide { s.parts[(c - 2u64) * 2u64 + 1u64].count } else { 0u32 }
         if !s.has_dynamic[c] && back == 0u32 { continue }
         begin_map(mut e, label, live, false)

@@ -1,0 +1,121 @@
+/// A replacement keeps the attachment points and every animation clock of
+/// the model it replaces. The vertex count and textures may change.
+namespace pe_importers
+
+priv fn live_equal_matrix(a: pe_math.Mat4, b: pe_math.Mat4) -> bool {
+    let av = a.to_cols_array()
+    let bv = b.to_cols_array()
+    for i in 0u64..16u64 {
+        if !(std.f32.abs(av[i] - bv[i]) <= 1e-5f32) { return false }
+    }
+    true
+}
+
+priv fn live_same_morphs(a: world.Rig, b: world.Rig) -> bool {
+    if a.morphs.len() != b.morphs.len() { return false }
+    for i in 0u64..a.morphs.len() {
+        let left = a.morphs[i]
+        let right = b.morphs[i]
+        if left.node != right.node || left.targets.len() != right.targets.len() { return false }
+        for j in 0u64..left.targets.len() {
+            let x = left.targets[j]
+            let y = right.targets[j]
+            if x.name != y.name || x.weight != y.weight || x.wrinkle != y.wrinkle { return false }
+        }
+    }
+    true
+}
+
+priv fn live_rest_difference(a: world.Rig, b: world.Rig) -> Option<str> {
+    if !live_same_morphs(a, b) { return .Some("morph target names, nodes or rest weights changed") }
+    if a.nodes.len() != b.nodes.len() || a.skins.len() != b.skins.len() {
+        return .Some("rig has ${a.nodes.len()} nodes and ${a.skins.len()} skins, replacement has ${b.nodes.len()} nodes and ${b.skins.len()} skins")
+    }
+    for i in 0u64..a.nodes.len() {
+        let x = a.nodes[i]
+        let y = b.nodes[i]
+        if x.name != y.name || x.parent != y.parent {
+            return .Some("node #${i} (${x.name}) has a different name or parent")
+        }
+        let same_form = (x.matrix is .Some(_)) == (y.matrix is .Some(_))
+        if !same_form || !live_equal_matrix(x.matrix ?? x.rest.to_mat4(), y.matrix ?? y.rest.to_mat4()) {
+            return .Some("rest transform changed for node #${i} (${x.name})")
+        }
+    }
+    for i in 0u64..a.skins.len() {
+        let x = a.skins[i]
+        let y = b.skins[i]
+        if x.joints.len() != y.joints.len() || x.inverse.len() != y.inverse.len() {
+            return .Some("joint palette changed for skin ${i}")
+        }
+        for j in 0u64..x.joints.len() {
+            if x.joints[j] != y.joints[j] { return .Some("joint palette changed for skin ${i}") }
+        }
+        for j in 0u64..x.inverse.len() {
+            if !live_equal_matrix(x.inverse[j], y.inverse[j]) {
+                return .Some("inverse bind changed for skin ${i}, joint ${j}")
+            }
+        }
+    }
+    .None
+}
+
+priv fn live_clock_difference(a: world.Rig, b: world.Rig) -> Option<str> {
+    if a.clips.len() != b.clips.len() { return .Some("clip set changed") }
+    for i in 0u64..a.clips.len() {
+        let x = a.clips[i]
+        let .Some(j) = b.clip(x.name) else { return .Some("missing clip ${x.name}") }
+        if x.length != b.clips[j].length { return .Some("duration changed for clip ${x.name}") }
+    }
+    .None
+}
+
+pub struct LiveModelReview {
+    pub rest: Option<str>
+    pub clocks: Option<str>
+    pub refit: bool
+    pub bounds: std.json.Value
+}
+
+pub fn review_live_model(id: str, old: art.ModelFile, next: art.ModelFile, colliders: [str]) -> LiveModelReview
+fails { pe_plugin.PluginError } {
+    let (a, b) = mo_rest_bounds_under(old, pe_math.Mat4.identity())?
+    let (c, d) = mo_rest_bounds_under(next, pe_math.Mat4.identity())?
+    let lo = a.to_array()
+    let hi = b.to_array()
+    let next_lo = c.to_array()
+    let next_hi = d.to_array()
+    let tolerance = [0.0f32; 3]
+    let movement = [0.0f32; 3]
+    let refit = false
+    for i in 0u64..3u64 {
+        tolerance[i] = std.f32.max(0.001f32, std.f32.abs(hi[i] - lo[i]) * 0.02f32)
+        movement[i] = std.f32.max(std.f32.abs(lo[i] - next_lo[i]), std.f32.abs(hi[i] - next_hi[i]))
+        if movement[i] > tolerance[i] { refit = true }
+    }
+    let row = std.json.object()
+    row.push("id", j_str(id))
+    row.push("min", mo_vec3_json(lo))
+    row.push("max", mo_vec3_json(hi))
+    row.push("nextMin", mo_vec3_json(next_lo))
+    row.push("nextMax", mo_vec3_json(next_hi))
+    row.push("maxExtentChange", mo_vec3_json(movement))
+    row.push("fitTolerance", mo_vec3_json(tolerance))
+    let ids = Vec.with_capacity<std.json.Value>(colliders.len())
+    for i in 0u64..colliders.len() { ids.push(j_str(colliders[i])) }
+    row.push("colliders", j_list(move ids))
+    row.push("nodes", j_u64(next.model.rig.nodes.len()))
+    row.push("joints", j_u64(next.model.rig.joint_count()))
+    row.push("clips", j_u64(next.model.rig.clips.len()))
+    row.push("morphTargets", j_u64(next.model.rig.morph_count()))
+    row.push("morphDeltas", j_u64(next.stream.deltas.len() + next.detail.deltas.len()))
+    row.push("pieces", j_u64(next.model.pieces.len()))
+    row.push("coarseTriangles", j_u64(next.stream.indices.len() / 3u64))
+    row.push("triangles", j_u64(std.num.max(next.stream.indices.len(), next.detail.indices.len()) / 3u64))
+    LiveModelReview {
+        rest: live_rest_difference(old.model.rig, next.model.rig)
+        clocks: live_clock_difference(old.model.rig, next.model.rig)
+        refit: refit && !colliders.is_empty()
+        bounds: row.finish()
+    }
+}

@@ -1,0 +1,134 @@
+/// Keep the most complete executable source. If that source cannot express an
+/// edit, retain the unchanged evaluated item alongside it and check it again.
+namespace pe_modeler
+
+struct MergePlan {
+    id: str
+    seed: Record
+    ours: Vec<str> = []
+    theirs: Vec<str> = []
+    combined: Vec<str> = []
+    dropped: Vec<str> = []
+    pieces: Map<str,str> = Map.new<str,str>()
+    note: str = ""
+}
+
+fn MergePlan.report(plan:MergePlan,rights:MergedRights) -> Fields {
+    let first = plan.ours.clone()
+    let second = plan.theirs.clone()
+    for k in rights.from_ours {first.push(k.clone())}
+    for k in rights.from_theirs {second.push(k.clone())}
+    let out=Fields.new()
+    out.put("ours",first)
+    out.put("theirs",second)
+    if !plan.combined.is_empty() {out.put("combined",plan.combined)}
+    if !plan.dropped.is_empty() {out.put("dropped",plan.dropped)}
+    if !plan.pieces.is_empty() {out.put("kept",plan.pieces)}
+    out.put("recipe",plan.note)
+    if rights.notice is .Some(message) {out.put("rights",message)}
+    out
+}
+
+/// If some lines could not be combined, compare alternatives at every dropped
+/// hunk. Only a result that is independent of the missing lines is trustworthy.
+priv fn merge_doubt(mut ctx:pe_plugin.AuthorCtx,c:MergeCase,ways:[Vec<(str,bool)>],seed:Record,mut best:MergeTry)
+    fails { pe_plugin.PluginError } {
+    let sure=std.Set.new<str>()
+    if best.at is .Some(at) {
+        for k in best.verdict.combined {sure.insert(k.clone())}
+        let made=read_with_kept(mut ctx,best.source,seed.params,seed.kept,seed.images,seed.libraries)?
+        let now=merge_marks(made.doc)?
+        for i in 0..ways.len() {
+            if !ways[i][at[i]].1 {continue}
+            for w in 0..ways[i].len() {
+                if w==at[i] {continue}
+                let other=at.clone()
+                other[i]=w
+                let (source,_)=merge_compose(ways,other)
+                if merge_try_read(mut ctx,source,seed.params,seed.kept,seed.images,seed.libraries)? is .Some(next) {
+                    let marks=merge_marks(next.doc)?
+                    for k in best.verdict.combined {
+                        if now.get_cloned(k)!=marks.get_cloned(k) {let _=sure.remove(k)}
+                    }
+                } else {sure=std.Set.new<str>()}
+            }
+        }
+    }
+    let kept=Vec.new<str>()
+    for k in best.verdict.combined {
+        if !sure.contains(k) && c.owner(k)!=.Clash {best.verdict.lost.push(k.clone())}
+        else {kept.push(k.clone())}
+    }
+    best.verdict.combined=move kept
+}
+
+fn merge_solve(mut ctx:pe_plugin.AuthorCtx,id:str,c:MergeCase,choice:MergeChoice)
+    -> Result<MergePlan,Vec<MergeConflict>> fails { pe_plugin.PluginError } {
+    let seed=merge_seed(c,choice)
+    let ways=merge_ways(c)
+    let best=merge_search(mut ctx,c,seed,ways)?
+    if !best.verdict.clash.is_empty() {return .Err(merge_clashes(c,best.verdict.clash))}
+
+    // A requested parameter may resolve a family of dependent edits.
+    let changed=false
+    let values=seed.params.clone()
+    for key in best.verdict.lost {
+        if !key.starts_with("param:") {continue}
+        let name=key[6..key.len()]
+        if c.wanted(key) is .Some(side) && best.own.params.contains(name) &&
+            c.views[side].doc.params.get_cloned(name) is .Some(p) {
+            let _=values.insert(name.clone(),p.value.clone())
+            changed=true
+        }
+    }
+    if changed {
+        let old=seed.params.clone()
+        seed.params=move values
+        let again=merge_attempt(mut ctx,c,seed,best.source,best.dropping,best.at)?
+        if move again is .Some(next) {
+            best=next
+            if !best.verdict.clash.is_empty() {return .Err(merge_clashes(c,best.verdict.clash))}
+        } else {seed.params=move old}
+    }
+    if best.dropping && !best.verdict.combined.is_empty() {merge_doubt(mut ctx,c,ways,seed,mut best)?}
+    let pieces=Map.new<str,str>()
+    let dropped=c.dropped.clone()
+    let lost_param=false
+    for k in best.verdict.lost {
+        if k.starts_with("param:") {dropped.push(k.clone()); lost_param=true; continue}
+        let side=c.owner(k).winner() ?? 0u64
+        let from=c.views[side]
+        let piece=item_keep(best.own,from.doc,k,from.revision) catch {e=>fail explained(e)}
+        piece.images=decal_pieces(from.record,piece.piece)
+        let _=seed.kept.insert(k.clone(),move piece)
+        let _=pieces.insert(k.clone(),if side==0 {"ours"} else {"theirs"})
+    }
+    if !pieces.is_empty() {
+        let made=read_with_kept(mut ctx,best.source,seed.params,seed.kept,seed.images,seed.libraries)?
+        let seen=merge_judge(c,made.doc,false)?
+        let left=[k.clone() for k in seen.clash if !k.starts_with("param:")]
+        for k in seen.lost {if !k.starts_with("param:") {left.push(k.clone())}}
+        for k in seen.combined {if !best.verdict.combined.contains(k) && !k.starts_with("param:") {left.push(k.clone())}}
+        if !left.is_empty() {return .Err(merge_clashes(c,left))}
+    }
+
+    let ours=Vec.new<str>()
+    let theirs=Vec.new<str>()
+    for k in c.keys {
+        if best.verdict.combined.contains(k) || (k.starts_with("param:") && best.verdict.lost.contains(k)) {continue}
+        if c.owner(k).winner() is .Some(i) {
+            if i==0 {ours.push(k.clone())} else {theirs.push(k.clone())}
+        }
+    }
+    let words=Vec.new<str>()
+    if pieces.is_empty() && !lost_param {words.push("The merged recipe makes the merged model.")}
+    if !pieces.is_empty() {
+        words.push("No joined recipe makes both changes, so the things in `kept` are stored beside it. Write them into the recipe to edit them there.")
+    }
+    if lost_param {words.push("The merged recipe has no such parameters, or not as one side declares them. Declare the ones in `dropped` in the recipe.")}
+    seed.source=best.source.clone()
+    .Ok(MergePlan {
+        id:id.clone(),seed:move seed,ours:move ours,theirs:move theirs,combined:best.verdict.combined.clone()
+        dropped:move dropped,pieces:move pieces,note:std.text.join(words," ")
+    })
+}

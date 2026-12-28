@@ -1,0 +1,149 @@
+namespace pe_render
+
+priv fn arm_at(mut state: ArmController, ray: ArmRay, lens: world.Lens, distance: Option<f32>, time: f64, cut: bool) -> ArmResolution {
+    let hit: Option<ArmHit> = match distance {
+        .Some(d) => .Some(ArmHit { entity: "oak", source: "prop", distance: d })
+        .None => .None
+    }
+    state.resolve(ray, lens, move hit, time, cut, 2.0f32, .None, .None)
+}
+
+test "camera arm immediately retracts and releases by half life at every cadence" {
+    let .Ok(l) = world.Lens.from_json(r#"{"eye":[0,2,9],"target":[0,2,0],"fov":48,"arm":{}}"#) else { assert false; return }
+    let .Ok(ray) = ArmRay.of(l, .None) else { assert false; return }
+    for steps in [1u64, 15u64, 30u64] {
+        let state = ArmController.new()
+        assert arm_at(mut state, ray, l, .None, 0.0, false).lens.eye == l.eye
+        let short = arm_at(mut state, ray, l, .Some(4.2f32), 0.25, false)
+        assert std.f32.abs(short.length - 4.0f32) < 0.00001f32
+        let paused = arm_at(mut state, ray, l, .None, 0.25, false)
+        assert paused.length == short.length
+        let length = 0.0f32
+        for k in 1u64..steps + 1u64 {
+            let next = arm_at(mut state, ray, l, .None, 0.25 + 0.25 * k.to_f64() / steps.to_f64(), false)
+            assert !next.reset
+            length = next.length
+        }
+        assert std.f32.abs(length - 6.5f32) < 0.0001f32
+        assert arm_at(mut state, ray, l, .Some(2.0f32), 0.51, false).length < 2.0f32
+        assert arm_at(mut state, ray, l, .Some(1.1f32), 0.52, false).length == 1.0f32
+        let limited = arm_at(mut state, ray, l, .Some(0.6f32), 0.53, false)
+        assert limited.minimum_limited && limited.length < 0.6f32
+        let blocked = arm_at(mut state, ray, l, .Some(0.05f32), 0.54, false)
+        assert blocked.status == "blockedOrigin" && blocked.lens.eye == l.eye
+        assert arm_at(mut state, ray, l, .None, 1.2, false).reset
+        assert arm_at(mut state, ray, l, .None, 1.1, false).reset
+        assert arm_at(mut state, ray, l, .None, 1.2, true).reset
+    }
+}
+
+test "camera arm framing handles roll, custom clip planes and widening limits" {
+    let .Ok(lens) = world.Lens.from_json(r#"{"eye":[0,2,9],"target":[0,2,0],"fov":48,"arm":{"subjects":[[1.5,2,0,0.25],[0,2,0,1]]}}"#) else { assert false; return }
+    let l = lens
+    let state = ArmController.new()
+    let .Ok(ray) = ArmRay.of(l, .None) else { assert false; return }
+    let wide = arm_at(mut state, ray, l, .Some(3.2f32), 0.0, true)
+    assert wide.framing.fit && wide.lens.fov == 48.0f32
+    l.roll = std.f32.PI * 0.5f32
+    let cropped = arm_at(mut state, ray, l, .Some(3.2f32), 0.0, true)
+    assert !cropped.framing.fit && cropped.framing.violations[0u64] && !cropped.framing.violations[1u64]
+    let .Some(arm) = lens.arm else { assert false; return }
+    let a = arm
+    a.max_fov = .Some(55.0f32)
+    l.arm = .Some(a)
+    let ray2 = ray
+    ray2.arm = a
+    let capped = arm_at(mut state, ray2, l, .Some(3.2f32), 0.0, true)
+    assert !capped.framing.fit && capped.lens.fov == 55.0f32
+    a.max_fov = .Some(92.0f32)
+    l.arm = .Some(a)
+    ray2.arm = a
+    let widened = arm_at(mut state, ray2, l, .Some(3.2f32), 0.0, true)
+    assert widened.framing.fit && widened.lens.target == l.target && widened.lens.fov > 55.0f32
+    let released = arm_at(mut state, ray2, l, .None, 0.25, false)
+    assert std.f32.abs(released.lens.fov - (widened.lens.fov + l.fov) * 0.5f32) < 0.0001f32
+    let .Ok((cam, clip)) = world.Lens.arm_request(r#"{"eye":[0,2,9],"target":[0,2,0],"fov":48,"clip":[2,12],"arm":{"subjects":[[0,2,8,0.25],[0,2,0,1],[0,2,-5,0.5]]}}"#) else { assert false; return }
+    let .Ok(clipped_ray) = ArmRay.of(cam, clip) else { assert false; return }
+    let (_, frame) = clipped_ray.frame(cam, 9.0f32, 2.0f32, 0.0f32)
+    assert frame.clipped[0u64] && !frame.clipped[1u64] && frame.clipped[2u64] && frame.required is .None
+    assert world.Lens.arm_request(r#"{"eye":[0,2,9],"target":[0,2,0],"fov":48,"clip":[2,1],"arm":{}}"#) is .Err(_)
+}
+
+test "camera arm sweeps actual bodies and terrain with actor and sensor filtering" {
+    let physics = world.Physics.default()
+    let terrain = world.Terrain.default()
+    for (name, z, sensor) in [("hero", 0.0f32, false), ("trigger", 1.5f32, true), ("wall", 3.0f32, false)] {
+        let body = world.Body.default()
+        body.sensor = sensor
+        assert physics.insert(name, body, [0.0f32, 2.0f32, z], world.IDENTITY_QUAT) is .Ok(_)
+    }
+    let state = ArmController.new()
+    let .Ok(lens) = world.Lens.from_json(r#"{"eye":[0,2,9],"target":[0,2,0],"fov":48,"arm":{}}"#) else { assert false; return }
+    let .Ok(first) = state.solve(physics, terrain, .None, [0.0f32; 3], lens, .None, 0.0, true, 1.5f32) else { assert false; return }
+    assert first.hit is .Some(h) && h.entity == "hero"
+    let .Ok(ignored) = world.Lens.from_json(r#"{"eye":[0,2,9],"target":[0,2,0],"fov":48,"arm":{"ignore":"hero"}}"#) else { assert false; return }
+    let .Ok(second) = state.solve(physics, terrain, .None, [0.0f32; 3], ignored, .None, 0.0, true, 1.5f32) else { assert false; return }
+    assert second.hit is .Some(w) && w.entity == "wall" && std.f32.abs(w.distance - 2.05f32) < 0.001f32
+    let floor = ignored
+    floor.eye = [0.0f32, -2.0f32, 0.0f32]
+    let .Ok(ground) = state.solve(physics, terrain, .None, [0.0f32; 3], floor, .None, 0.0, true, 1.5f32) else { assert false; return }
+    assert ground.hit is .Some(g) && g.entity == world.GROUND_ID && std.f32.abs(g.distance - 1.55f32) < 0.001f32
+    assert ground.to_json("").contains("\"source\":\"terrain\"")
+}
+
+priv fn arm_wall(count: u64) -> ArmIndex {
+    let index = ArmIndex.empty()
+    let triangle = [pe_math.Vec3.new(0.0f32, -3.0f32, 6.0f32), pe_math.Vec3.new(5.0f32, 2.0f32, 6.0f32), pe_math.Vec3.new(0.0f32, 7.0f32, 6.0f32)]
+    let .Ok(mesh) = index.store(Vec.filled<[pe_math.Vec3; 3]>(count, triangle)) else { assert false; return move index }
+    assert index.place("wall", pe_math.Mat4.identity(), mesh, "visual") is .Ok(_)
+    index.finish()
+    move index
+}
+
+test "camera arm forecasts motion and never anticipates a bounds-only or cropped result" {
+    let .Ok(lens) = world.Lens.from_json(r#"{"eye":[0,2,10],"target":[0,2,0],"fov":48,"arm":{"radius":0.5,"lookAhead":0.24}}"#) else { assert false; return }
+    let physics = world.Physics.default()
+    let terrain = world.Terrain.default()
+    let scene = arm_wall(1u64)
+    let ahead = ArmController.new()
+    let prev = 10.0f32
+    let peak = 0.0f32
+    let probes = 0u64
+    let early = false
+    for i in 0u64..40u64 {
+        let l = lens
+        l.eye[0u64] = -1.8f32 + i.to_f32() * 0.06f32
+        l.target[0u64] = l.eye[0u64]
+        let .Ok(sample) = ahead.solve(physics, terrain, .Some(scene), [0.0f32; 3], l, .None, i.to_f64() / 60.0, false, 1.5f32) else { assert false; return }
+        if sample.hit is .Some(h) {
+            assert sample.length < h.distance && h.entity == "wall" && h.source == "visual"
+        } else if sample.length < 10.0f32 { early = true }
+        if sample.anticipation is .Some(p) && p.sampled { probes += 1u64 }
+        peak = pe_math.f32_max(peak, prev - sample.length)
+        prev = sample.length
+    }
+    assert early && peak < 0.7f32 && prev < 5.5f32
+    assert probes > 0u64 && probes <= 14u64
+    for count in [1u64, 385u64] {
+        let wall = arm_wall(count)
+        let state = ArmController.new()
+        let rejected = false
+        for i in 0u64..12u64 {
+            let x = -1.3f32 + i.to_f32() * 0.06f32
+            let l = lens
+            l.eye[0u64] = x
+            l.target[0u64] = x
+            let .Some(arm) = lens.arm else { assert false; return }
+            let a = arm
+            a.count = 1u64
+            a.subjects[0u64] = [x, 2.0f32, 0.0f32, 3.45f32]
+            l.arm = .Some(a)
+            let .Ok(sample) = state.solve(physics, terrain, .Some(wall), [0.0f32; 3], l, .None, i.to_f64() / 60.0, false, 1.5f32) else { assert false; return }
+            assert sample.framing.fit && sample.length == 10.0f32
+            let .Some(p) = sample.anticipation else { assert false; return }
+            if p.reason == (if count == 1u64 { "framing" } else { "budget" }) { rejected = true }
+            assert !p.applied
+        }
+        assert rejected
+    }
+}

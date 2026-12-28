@@ -1,0 +1,58 @@
+/// A project can try a library file directly, install it as a kit, and
+/// transport it with its pinned kit dependencies.
+namespace pe_modeler
+
+priv fn parts_package(mut ctx:pe_plugin.AuthorCtx,source:str,api:u32) -> str fails {pe_plugin.PluginError} {
+    let book=read_part_library(source)?
+    let available=available_libraries(mut ctx)?
+    let needs=Vec.new<str>()
+    for call in library_imports(source)? {
+        if call.id==book.id {fail library_problem("bad_library","A library cannot import itself.","Call a method of its receiver directly.")}
+        if ctx.record("kits/${call.id}.json")? is .None {continue}
+        let .Some(under)=available.get_view(call.id) else {fail explained(unknown("library",call.id,library_ids(available)))}
+        let pin=if call.want.is_empty() {"${call.id}@${under.version.split(".")[0]}"} else {call.spec.clone()}
+        if !needs.contains(pin) {needs.push(move pin)}
+    }
+    let out=Fields.new()
+    out.put("id",book.id)
+    out.put("version",book.version)
+    out.put("engineApi",api)
+    out.put("license",book.license)
+    out.put("author",book.author)
+    out.put("description",book.about)
+    out.raw("targets",r#"["headless","web"]"#)
+    out.raw("permissions","[]")
+    out.put("requires",needs)
+    let models=Fields.new()
+    models.put("source",source)
+    out.raw("models",models.text())
+    out.text()
+}
+
+priv fn parts_trial(mut ctx:pe_plugin.AuthorCtx,manifest:str) -> str fails {pe_plugin.PluginError} {
+    let kit=place_value(manifest)?
+    let .Some(models)=kit.get_view("models") else {return "[]"}
+    let book=verified_library(kit,models)?
+    let available=available_libraries(mut ctx)?
+    let _=available.insert(book.id.clone(),book.clone())
+    let names=library_names(book)
+    if names.is_empty() {fail library_problem("bad_library","A parts library needs at least one entry.","Declare a method with a // entry comment.")}
+    // Resolve imports even when they occur only in an optional helper.
+    let _=library_program(book.source,available,Map.new<str,std.json.Value>(),[])?
+    for name in names {
+        let result=try sample_part(mut ctx,available,book,name,Map.new<str,std.json.Value>())
+        match move result {
+            .Ok(_)=>{}
+            .Err(.Refused {code,message,details})=>{
+                fail pe_plugin.refused(code,"The entry $name does not build with its defaults. $message",details)
+            }
+            .Err(other)=>fail move other
+        }
+    }
+    std.json.encode(names)
+}
+
+pub fn parts_kit(mut ctx:pe_plugin.AuthorCtx,data:str,pack:bool,api:u32) -> Result<str,pe_plugin.PluginError> {
+    if pack {return try parts_package(mut ctx,data,api)}
+    try parts_trial(mut ctx,data)
+}

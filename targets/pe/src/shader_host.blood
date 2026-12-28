@@ -1,0 +1,25 @@
+/// Run the same WGSL frontend and pipeline specialization used for native
+/// graphics. The user's code never has access to a device or driver here.
+namespace pe
+
+pub layer NativeShaderCompiler: engine.ShaderCompiler needs { pe.ffi.wgpu.WgslRaw } {
+    fn compile(source: str) -> Result<str, engine.EngineFault> {
+        let cap = 512u64 * 1024u64
+        loop {
+            let data = Vec.filled<u8>(cap, 0u8)
+            let code = 0u32
+            let n = pe.ffi.wgpu.WgslRaw.specialize(source, mut data.items.slice_mut(0u64, cap), mut code)
+            if n > 64u64 * 1024u64 * 1024u64 {
+                return .Err(engine.EngineFault.new("material_shader_error", "the compiled shader exceeds 64 MiB"))
+            }
+            if n > cap { cap = n; continue }
+            let text = std.text.from_utf8_lossy(data.view_of()[0u64..n])
+            if code == 0u32 { return .Ok(text) }
+            let detail = if code == 3u32 || code == 4u32 {
+                let hint = if code == 4u32 { "For the highlighted `let` initializer, use `const` for a constant expression or `var` for a runtime value." } else { "" }
+                "native pipeline specialization failed: ${text}${hint}"
+            } else { text }
+            return .Err(engine.EngineFault.with_detail("material_shader_error", detail, "{\"rule\":\"material.shader\"}"))
+        }
+    }
+}

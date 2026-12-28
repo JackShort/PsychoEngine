@@ -128,22 +128,157 @@ fn check_sounds(p: Project, game: std.json.Value, said: pe_codec.SortedMap<Vec<S
     }
 }
 
-/// The recordings of the sound graphs. This version cannot say more about them.
+/// Valid DSP node types in `play.audio.graphs` matching `world_audio.blood` / `origin/main`.
+priv const SOUND_GRAPH_NODE_TYPES: [str; 18] = [
+    "oscillator", "noise", "sample", "envelope", "filter", "gain", "delay",
+    "reverb", "mix", "panner", "lfo", "waveshaper", "compressor", "convolver", "sub",
+    "multiply", "drive", "plugin",
+]
+
+priv fn snd_is_valid_bus(bus: str) -> bool {
+    bus == "master" || bus == "sfx" || bus == "ui" || bus == "music" || bus == "ambient" || bus == "voice" || sound.is_sound_name(bus)
+}
+
+/// Validates every sound graph in `play.audio.graphs` (budget, node types, DAG connectivity,
+/// cycle detection, sample recordings) and every `play.audio.soundEvents` entry.
 priv fn check_sound_graphs(p: Project, audio: std.json.Value, mut f: GameFaults) {
+    let own_names = own_cues(audio)
     let graphs = value_below(audio, ["graphs"])
     if graphs is .Object { keys, values } {
         for i in 0u64..keys.len() {
             f.checked += 1u64
-            let place = "play.audio.graphs/${keys[i]}"
-            let nodes = value_below(values[i], ["nodes"])
-            if nodes is .List { items } {
-                for k in 0u64..items.len() { if j_opt_str(items[k], "type") == .Some("sample") { check_recording(p, items[k], place, mut f) } }
+            let gid = keys[i]
+            let gval = values[i]
+            let place = "play.audio.graphs/${gid}"
+            if !sound.is_sound_name(gid) {
+                f.error("broken_audio_graph", place, "Audio graph '${gid}' has an invalid name", "Use up to 96 letters, digits, dots, dashes and underscores.")
             }
-            f.warning("sound_unchecked", place, "this version cannot play or check sound graphs yet", "Listen to it in the version before, or use a cue with a file or layers.")
+            if !gval.is_object() {
+                f.error("broken_audio_graph", place, "Audio graph '${gid}' must be a JSON object", "Repair the graph with audio.set.")
+                continue
+            }
+            if gval.get_view("duration") is .Some(dv) && !dv.is_null() {
+                let dur = dv.as_f64() ?? -1.0
+                if !std.f64.is_finite(dur) || dur <= 0.0 || dur > 60.0 {
+                    f.error("broken_audio_graph", place, "Audio graph '${gid}' duration must be finite in (0, 60] seconds", "Set duration to a positive number up to 60 seconds.")
+                }
+            }
+            if gval.get_view("gain") is .Some(gv) && !gv.is_null() {
+                let g = gv.as_f64() ?? -1.0
+                if !std.f64.is_finite(g) || g < 0.0 || g > 8.0 {
+                    f.error("broken_audio_graph", place, "Audio graph '${gid}' gain must be in [0, 8]", "Set gain between 0 and 8.")
+                }
+            }
+            if j_opt_str(gval, "bus") is .Some(bus) && !snd_is_valid_bus(bus) {
+                f.error("broken_audio_graph", place, "Audio graph '${gid}' targets invalid bus '${bus}'", "Use master, sfx, ui, music, ambient, or voice.")
+            }
+            let nodes = value_below(gval, ["nodes"])
+            let .List { items } = nodes else { continue }
+            if items.len() > 128u64 {
+                f.error("broken_audio_graph", place, "Audio graph '${gid}' has ${items.len()} nodes, exceeding the 128-node budget", "Simplify the audio graph to at most 128 nodes.")
+            }
+            let node_ids = std.Set.new<str>()
+            let edges = pe_codec.SortedMap.new<Vec<str>>()
+            for k in 0u64..items.len() {
+                let node = items[k]
+                let ntype = j_opt_str(node, "type") ?? ""
+                let nid = j_opt_str(node, "id") ?? "node_${k}"
+                if !ntype.is_empty() && !is_one_of(ntype, SOUND_GRAPH_NODE_TYPES) {
+                    f.error("broken_audio_graph", "${place}/${nid}", "Audio graph '${gid}' node '${nid}' has unknown type '${ntype}'", "Use a supported audio DSP node type such as oscillator, noise, sample, envelope, filter, gain, delay, reverb, or mix.")
+                }
+                if j_opt_str(node, "id") is .Some(explicit_id) {
+                    if !node_ids.insert(explicit_id.clone()) {
+                        f.error("broken_audio_graph", "${place}/${explicit_id}", "Audio graph '${gid}' declares duplicate node id '${explicit_id}'", "Give each node in the graph a unique id.")
+                    }
+                } else {
+                    let _ = node_ids.insert(nid.clone())
+                }
+                if ntype == "sample" {
+                    check_recording(p, node, place, mut f)
+                }
+                let deps = Vec.new<str>()
+                if j_opt_str(node, "input") is .Some(inp) && !inp.is_empty() { deps.push(inp) }
+                if node.get_view("inputs") is .Some(.List { items: in_items }) {
+                    for mi in 0u64..in_items.len() {
+                        if in_items[mi] is .Str { value: dep } && !dep.is_empty() { deps.push(dep.clone()) }
+                    }
+                }
+                let _ = edges.insert(nid, move deps)
+            }
+            // Verify every referenced input node exists and check for cycles
+            for k in 0u64..edges.len() {
+                let .Some(nid) = edges.key_at(k) else { continue }
+                let .Some(deps) = edges.val_at_view(k) else { continue }
+                for di in 0u64..deps.len() {
+                    if !node_ids.contains(deps[di]) {
+                        f.error("broken_audio_graph", "${place}/${nid}", "Audio graph '${gid}' node '${nid}' reads missing input node '${deps[di]}'", "Connect input to an existing node id in the same graph.")
+                    }
+                }
+            }
+            if snd_graph_has_cycle(edges) {
+                f.error("broken_audio_graph", place, "Audio graph '${gid}' contains a cyclic signal connection", "Break the cycle so audio nodes form a DAG.")
+            }
         }
     }
-    let events = member_names(value_below(audio, ["soundEvents"]))
-    for i in 0u64..events.len() {
-        f.warning("sound_unchecked", "play.audio.soundEvents/${events[i]}", "this version cannot play or check sound events yet", "Use play.audio.events with a cue.")
+
+    let sound_events = value_below(audio, ["soundEvents"])
+    if sound_events is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            f.checked += 1u64
+            let ev_id = keys[i]
+            let ev_val = values[i]
+            let place = "play.audio.soundEvents/${ev_id}"
+            if !sound.is_sound_name(ev_id) {
+                f.error("broken_audio_cue_reference", place, "Sound event '${ev_id}' has an invalid name", "Use up to 96 letters, digits, dots, dashes and underscores.")
+            }
+            check_recording(p, ev_val, place, mut f)
+            if j_opt_str(ev_val, "graph") is .Some(gid) && value_below(audio, ["graphs"]).get_view(gid) is .None {
+                f.error("broken_audio_cue_reference", place, "Sound event '${ev_id}' references missing graph '${gid}'", "Author the graph with audio.set or update soundEvent.graph.")
+            }
+            if j_opt_str(ev_val, "cue") is .Some(cname) && !cname.is_empty() && !is_heard(cname, own_names) {
+                f.error("broken_audio_cue_reference", place, "Sound event '${ev_id}' references undeclared cue '${cname}'", "Declare the cue in play.audio.cues or play.audio.graphs.")
+            }
+            if ev_val.get_view("variants") is .Some(.List { items: vitems }) {
+                for vi in 0u64..vitems.len() {
+                    let v = vitems[vi]
+                    check_recording(p, v, place, mut f)
+                    if j_opt_str(v, "cue") is .Some(vc) && !vc.is_empty() && !is_heard(vc, own_names) {
+                        f.error("broken_audio_cue_reference", place, "Sound event '${ev_id}' variant ${vi} references undeclared cue '${vc}'", "Declare the cue in play.audio.cues or play.audio.graphs.")
+                    }
+                    if j_opt_str(v, "graph") is .Some(vg) && value_below(audio, ["graphs"]).get_view(vg) is .None {
+                        f.error("broken_audio_cue_reference", place, "Sound event '${ev_id}' variant ${vi} references missing graph '${vg}'", "Author the graph with audio.set.")
+                    }
+                }
+            }
+        }
     }
+}
+
+priv fn snd_graph_has_cycle(edges: pe_codec.SortedMap<Vec<str>>) -> bool {
+    // 0 = unvisited, 1 = visiting, 2 = done
+    let state = pe_codec.SortedMap.new<u8>()
+    for i in 0u64..edges.len() {
+        let .Some(k) = edges.key_at(i) else { continue }
+        let id = k.to_owned()
+        if (state.get_cloned(id) ?? 0u8) == 0u8 {
+            if snd_dfs_cycle(id, edges, mut state) { return true }
+        }
+    }
+    false
+}
+
+priv fn snd_dfs_cycle(node: str, edges: pe_codec.SortedMap<Vec<str>>, mut state: pe_codec.SortedMap<u8>) -> bool {
+    let _ = state.insert(node.clone(), 1u8)
+    if edges.get_view(node) is .Some(deps) {
+        for i in 0u64..deps.len() {
+            let d = deps[i]
+            let st = state.get_cloned(d) ?? 0u8
+            if st == 1u8 { return true }
+            if st == 0u8 && edges.contains(d) {
+                if snd_dfs_cycle(d, edges, mut state) { return true }
+            }
+        }
+    }
+    let _ = state.insert(node.clone(), 2u8)
+    false
 }

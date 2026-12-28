@@ -117,7 +117,12 @@ def retarget(c, revision, out):
 
 def interfaces(c, out, walk, run_speed, reference):
     args = dict(id="walker", clip=walk, seconds=.089, query=dict(velocity=[0, 0, run_speed], facing=[0, 1]))
-    body = 'const result=await call("models.match",ctx.input)\nreturn {graph:result.graph,match:result.match}'
+    body = (
+        '@deterministic\n'
+        'pub fn run(_s: str, _i: str) -> Result<str, str> {\n'
+        '    .Ok(r#"{"calls":[{"op":"models.match","args":"$input"}],"return":{"graph":"$last.graph","match":"$last.match"}}"#)\n'
+        '}\n'
+    )
     scripted = c("script.run", source=body, input=args, requestKey="compare-phases")["result"]
     rpc = {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
         "name": "models_match", "arguments": dict(session=c.session, **args)}}
@@ -187,21 +192,49 @@ def search(c, report, prepared, out):
 def scene(c, revision, motion):
     # The deck translates, rotates and tilts. Scripted displacement is the
     # only source of actor motion. All model corrections remain visual.
-    script = """
-function step(f){
-  const t=f.tick,s=f.state
-  const speed=t<=24?0:t<=92?s.walkSpeed:t<=143?s.runSpeed:t<=181?s.walkSpeed:0
-  s.z+=speed/60
-  const angle=t*.003, c=Math.cos(angle),d=Math.sin(angle), x=t*.008
-  const a=Math.sin(angle/2),b=Math.cos(angle/2),p=Math.sin(.05),q=Math.cos(.05)
-  const y=1.15+.16/Math.cos(.1)-s.z*Math.sin(.1)/Math.cos(.1)
-  const locomotion={facing:[d,c],interval:5,fade:.14,maxPin:.36}
-  if(t===1||t>24&&t<=181&&(t<55||t>76))locomotion.velocity=[speed*d,0,speed*c]
-  const actor={translation:[x+s.z*d,y,s.z*c],rotation:[0,a,0,b],animation:{locomotion}}
-  const deck={translation:[x,1.15,0],rotation:[b*p,a*q,-a*p,b*q]}
-  return {state:s,actors:{runner:actor,deck}}
+    script = """@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let cs = std.json.Cursor.new(state)
+    let t = ci.i64_or("tick", 0i64) catch { _ => 0i64 }
+    let walk_speed = cs.f64_or("walkSpeed", 0.0f64) catch { _ => 0.0f64 }
+    let run_speed = cs.f64_or("runSpeed", 0.0f64) catch { _ => 0.0f64 }
+    let z = cs.f64_or("z", -3.1f64) catch { _ => -3.1f64 }
+    let speed = 0.0f64
+    if t > 24i64 && t <= 92i64 {
+        speed = walk_speed
+    }
+    if t > 92i64 && t <= 143i64 {
+        speed = run_speed
+    }
+    if t > 143i64 && t <= 181i64 {
+        speed = walk_speed
+    }
+    let z2 = z + speed / 60.0f64
+    let tf = t.to_f64()
+    let angle = tf * 0.003f64
+    let c = std.f64.cos(angle)
+    let d = std.f64.sin(angle)
+    let x = tf * 0.008f64
+    let a = std.f64.sin(angle * 0.5f64)
+    let b = std.f64.cos(angle * 0.5f64)
+    let p = std.f64.sin(0.05f64)
+    let q = std.f64.cos(0.05f64)
+    let y = 1.15f64 + 0.16f64 / std.f64.cos(0.1f64) - z2 * std.f64.sin(0.1f64) / std.f64.cos(0.1f64)
+    let rx = x + z2 * d
+    let rz = z2 * c
+    let bp = b * p
+    let aq = a * q
+    let nap = -a * p
+    let bq = b * q
+    let has_vel = t == 1i64 || (t > 24i64 && t <= 181i64 && (t < 55i64 || t > 76i64))
+    if has_vel {
+        let vx = speed * d
+        let vz = speed * c
+        return .Ok("{\\"state\\":{\\"z\\":${z2},\\"walkSpeed\\":${walk_speed},\\"runSpeed\\":${run_speed}},\\"actors\\":{\\"runner\\":{\\"translation\\":[${rx},${y},${rz}],\\"rotation\\":[0,${a},0,${b}],\\"animation\\":{\\"locomotion\\":{\\"facing\\":[${d},${c}],\\"interval\\":5,\\"fade\\":0.14,\\"maxPin\\":0.36,\\"velocity\\":[${vx},0,${vz}]}}},\\"deck\\":{\\"translation\\":[${x},1.15,0],\\"rotation\\":[${bp},${aq},${nap},${bq}]}}}")
+    }
+    .Ok("{\\"state\\":{\\"z\\":${z2},\\"walkSpeed\\":${walk_speed},\\"runSpeed\\":${run_speed}},\\"actors\\":{\\"runner\\":{\\"translation\\":[${rx},${y},${rz}],\\"rotation\\":[0,${a},0,${b}],\\"animation\\":{\\"locomotion\\":{\\"facing\\":[${d},${c}],\\"interval\\":5,\\"fade\\":0.14,\\"maxPin\\":0.36}}},\\"deck\\":{\\"translation\\":[${x},1.15,0],\\"rotation\\":[${bp},${aq},${nap},${bq}]}}}")
 }
-return {step}
 """
     ops = [
         dict(op="terrain.configure", value=dict(form="flat", water="dry", turf="#405858")),

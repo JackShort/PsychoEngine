@@ -444,3 +444,27 @@ test "pages come, go and slide as in Rust" {
     assert page_budget_within(48u64, [3_000_000_000u64, 7_000_000_001u64], [70_001u64, 200_003u64], [900_000_000u64, 1_300_000_007u64]) == 31937942951u64
     assert page_budget_within(44u64, [10u64, 10u64], [1u64, 1u64], [20u64, 20u64]) == std.u64.MAX
 }
+
+test "replacements reuse idle space without displacing each other or blocking draws" {
+    let page: [u32; 2] = [10u32, 30u32]
+    let bytes = 10u64 * 40u64 + 30u64 * 4u64
+    let r = PagePool.new(2u64 * bytes, 40u64, small_pages(6u64).view_of())
+    let _ = r.set_limit(.Some(3u64 * bytes))
+    let first = asked_pages(1u64, [])
+    for p in 32u32..35u32 { assert r.admit(p, 10u32, 30u32, 1u64, first).is_some() }
+    let d = asked_pages(80u64, [[32u32, 80u32]])
+    let ahead: [u32; 3] = [33u32, 35u32, 36u32]
+    assert !r.free().holds(page)
+    let staging = r.staging(r.vacancy(d), d, ahead)
+    d.hold(ahead)
+    assert staging == r.vacancy(d)
+    assert staging.holds(page)
+    let .Some(a1) = r.admit(35u32, 10u32, 30u32, 80u64, d) else { assert false; return }
+    assert a1.evicted == [34u32]
+    d.seen = 200u64
+    d.needed[32u64] = 200u64
+    d.hold(ahead)
+    assert r.admit(36u32, 10u32, 30u32, 200u64, d).is_none()
+    let .Some(a2) = r.admit(37u32, 10u32, 30u32, 200u64, asked_pages(200u64, [[32u32, 200u32]])) else { assert false; return }
+    assert a2.evicted == [33u32]
+}

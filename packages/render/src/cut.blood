@@ -97,16 +97,43 @@ fn CutSkins.bind(s: CutSkins, mut d: pe_gpu_abi.GpuDevice, mut leases: Vec<gpu.R
 
 /// Moves the roots of `rows` placements with their joints, and the box of each.
 fn CutSkins.pose_roots(s: CutSkins, mut e: pe_gpu_abi.CommandEncoder, poses: CutPoses, groups: [u32; 2], rows: u64) {
-    run_program(mut e, s.pose_nodes, poses.roots)
-    e.dispatch_workgroups(groups[0u64], groups[1u64], 1u32)
-    run_program(mut e, s.pose_floors, poses.floors)
-    e.dispatch_workgroups(rows.to_u32(), 1u32, 1u32)
+    if groups[0u64] > 0u32 && groups[1u64] > 0u32 {
+        run_program(mut e, s.pose_nodes, poses.roots)
+        e.dispatch_workgroups(groups[0u64], groups[1u64], 1u32)
+    }
+    if rows > 0u64 {
+        run_program(mut e, s.pose_floors, poses.floors)
+        e.dispatch_workgroups(rows.to_u32(), 1u32, 1u32)
+    }
 }
 
 /// Moves the other nodes that the walk goes through.
-fn CutSkins.pose_rest(s: CutSkins, mut e: pe_gpu_abi.CommandEncoder, poses: CutPoses, walk: pe_gpu_abi.Buffer) {
+fn CutSkins.pose_rest(s: CutSkins, mut e: pe_gpu_abi.CommandEncoder, poses: CutPoses, native: bool, walk: pe_gpu_abi.Buffer, direct: [u32; 2]) {
     run_program(mut e, s.pose_walked, poses.walked)
-    e.dispatch_indirect(walk, 0u32)
+    dispatch_walk(mut e, native, walk, direct)
+}
+
+/// Dispatches a compute pass over the blocks kept by `sift`: indirect on native cards, and direct
+/// over `walk.direct()` on WebGPU browsers to avoid Chrome 147 Dawn's internal
+/// `ImmediateAddressSpace` failure on `DispatchWorkgroupsIndirect`. Every walked shader checks
+/// `k >= choices[taken_at()].flags` and exits with zero writes for extra workgroups.
+fn dispatch_walk(mut e: pe_gpu_abi.CommandEncoder, native: bool, walk: pe_gpu_abi.Buffer, direct: [u32; 2]) {
+    if native {
+        e.dispatch_indirect(walk, 0u32)
+    } else if direct[0u64] > 0u32 && direct[1u64] > 0u32 {
+        e.dispatch_workgroups(direct[0u64], direct[1u64], 1u32)
+    }
+}
+
+/// Dispatches `copy_levels`: indirect on native cards, and direct over `ceil(indices / 2048)` on
+/// WebGPU browsers (`copy_levels` exits on `k >= end` for workgroups past the granted output).
+fn dispatch_copies(mut e: pe_gpu_abi.CommandEncoder, native: bool, copies: pe_gpu_abi.Buffer, indices: u64) {
+    if native {
+        e.dispatch_indirect(copies, 0u32)
+    } else {
+        let groups = std.num.min((indices + 2047u64) / 2048u64, 65_535u64).to_u32()
+        if groups > 0u32 { e.dispatch_workgroups(groups, 1u32, 1u32) }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -180,6 +207,9 @@ struct CutReading {
     asked: [u64; 3] = [0u64; 3]
     asked_casters: [Option<u64>; 3] = [.None; 3]
     latest: Vec<u32> = []
+    /// Nonzero mesh requests from the latest feedback, in page order.
+    /// The full feedback includes sparse holes and levels after the mesh pages.
+    requests: Vec<(u32, u32)> = []
     frame: u64 = 0u64
     samples: u64 = 0u64
     skipped: u64 = 0u64
@@ -205,9 +235,33 @@ struct CutReading {
 @inline
 priv fn word_of(bytes: [u8], i: u64) -> u32 { std.bytes.load_u32_le(bytes, i * 4u64) }
 
-/// Takes in the counters of one picture: the camera's, then as many of the casters. `count` pages
-/// and levels have a key and a mark each.
-fn CutReading.take_in(mut s: CutReading, slot: u64, answer: [u8], count: u64) {
+/// Records missed-page frames and, for the newest feedback frame, indexes nonzero mesh page
+/// requests in page order.
+fn CutReading.note_requests(mut s: CutReading, keys: [u32], pages: u64, frame: u64) {
+    let newest = frame > s.frame
+    if newest { s.requests.clear() }
+    for page in 0u64..keys.len() {
+        let key = keys[page]
+        if key == 0u32 { continue }
+        if key > CUT_SPARE { s.missed[page] = std.num.max(s.missed[page], frame) }
+        if newest && page < pages { s.requests.push((key, page.to_u32())) }
+    }
+}
+
+/// Appends outstanding mesh page requests against live residency offsets.
+fn CutReading.pending(s: CutReading, draws_from: [bool], offsets: [[u32; 2]], mut out: Vec<(u32, u32)>) {
+    // Residency can change after the readback, even between two requests.
+    for (key, page) in s.requests {
+        let p = page.to_u64()
+        if p < offsets.len() && offsets[p][1u64] == 0u32 && p < draws_from.len() && draws_from[p] {
+            out.push((key, page))
+        }
+    }
+}
+
+/// Takes in the counters of one picture: the camera's, then as many of the casters. `pages` mesh
+/// pages followed by kept levels (`count` total) have a key and a mark each.
+fn CutReading.take_in(mut s: CutReading, slot: u64, answer: [u8], pages: u64, count: u64) {
     let frame = s.asked[slot]
     let cast = s.asked_casters[slot]
     let words = answer.len() / 8u64
@@ -238,9 +292,7 @@ fn CutReading.take_in(mut s: CutReading, slot: u64, answer: [u8], count: u64) {
             v[CUT_FIELDS + page] = asked_of(v[CUT_FIELDS + page], word_of(answer, words + CUT_FIELDS + page))
         }
     }
-    for page in 0u64..count {
-        if v[CUT_FIELDS + page] > CUT_SPARE { s.missed[page] = std.num.max(s.missed[page], frame) }
-    }
+    s.note_requests(v.view_of()[CUT_FIELDS..CUT_FIELDS + count], pages, frame)
     if frame > s.frame {
         s.frame = frame
         std.mem.swap(mut s.latest, mut v)
@@ -340,6 +392,7 @@ pub struct Cuts {
     pub committed_extent: Vec<u32>
     pub bytes: u64 = 0u64
     pub prototype: bool
+    native: bool
     pub status: pe_gpu_abi.Buffer
     pub commands: pe_gpu_abi.Buffer
     pub feedback: pe_gpu_abi.Buffer
@@ -445,6 +498,12 @@ pub fn Cuts.new(mut k: Keeper, groups: [art.ClusterGroup], jobs: CutJobs, reserv
     extent[0u64] = CUT_NOTHING
 
     let text = linked_text(WGSL_REFINEMENT, TextOptions {})?
+    // Scenery pages append ordinary u32 indices to the foundation. Model
+    // pages are independently packed and retain their triangle decoder.
+    if setup.prototype {
+        text = put_code(text, "let plain=node.mesh.x==0u;", "let plain=true;", 1u64)?
+        text = put_code(text, "mode|=select(0u,PAGED,page!=0u);", "", 1u64)?
+    }
     let module = k.dev.create_shader_module("static cluster refinement", text)?
     let programs = CutPrograms {
         foresee: k.dev.create_compute_pipeline(0u32, module, "foresee", false)?
@@ -497,7 +556,7 @@ pub fn Cuts.new(mut k: Keeper, groups: [art.ClusterGroup], jobs: CutJobs, reserv
     let made = Cuts {
         room, bounds: CutBounds { limits, binding: setup.binding, budget: setup.budget }, pages: move pages, draws_from: move draws_from
         nodes_end: nodes_count, committed: offsets.clone(), offsets: move offsets, committed_extent: extent.clone(), extent: move extent
-        prototype: setup.prototype, sizing, rest_of: move rest_of, rests: move rests, skins: move skins, output, cap: output, feedback, programs
+        prototype: setup.prototype, native: setup.native, sizing, rest_of: move rest_of, rests: move rests, skins: move skins, output, cap: output, feedback, programs
         nodes: k.filled(.Geometry, "cluster bounds, errors and links", CUT_TABLE, std.pod.vec_as_bytes<CutRecord>(flat.records))?
         blocks: k.filled(.Geometry, "cluster block bounds", CUT_TABLE, std.pod.vec_as_bytes<CutBlock>(hung))?
         floors: k.filled(.Geometry, "cluster floors", CUT_TABLE, std.pod.vec_as_bytes<CutFloor>(flat.floors))?
@@ -507,7 +566,7 @@ pub fn Cuts.new(mut k: Keeper, groups: [art.ClusterGroup], jobs: CutJobs, reserv
         status: k.buffer(.Geometry, "cluster cut decisions", cut_choice_bytes(flat.records.len()), CUT_TABLE)?
         commands: cut_draws(mut k, rows)?
         compacted: cut_output(mut k, kept.room + output)?
-        sw_queue: k.buffer(.Geometry, "sw visbuffer cluster queue", CUT_QUEUE_HEADER + flat.records.len() * CUT_QUEUE_CLUSTER, gpu.BUF_STORAGE)?
+        sw_queue: k.buffer(.Geometry, "sw visbuffer cluster queue", CUT_QUEUE_HEADER + flat.records.len() * CUT_QUEUE_CLUSTER, gpu.BUF_STORAGE | gpu.BUF_VERTEX | gpu.BUF_COPY_SRC)?
         // That of the camera, then that of the casters.
         ring: [
             k.buffer(.Geometry, "cluster demand readback", 2u64 * feedback.size, gpu.BUF_MAP_READ)?
@@ -521,13 +580,19 @@ pub fn Cuts.new(mut k: Keeper, groups: [art.ClusterGroup], jobs: CutJobs, reserv
     .Some(move made)
 }
 
-/// Says where a page lies, after its vertices and triangles were written. The words of its
-/// `triangles` triangles start at `first`. Here each counts as three indices, which keeps them
-/// apart from the plain ones before.
-pub fn Cuts.install(mut c: Cuts, mut k: Keeper, page: u32, first: u32, triangles: u32) fails { pe_gpu_abi.AbiError } {
+/// A prototype has plain indices. A visual packs all three corners into
+/// one word. The GPU reads native words and diagnostic replays count indices.
+fn cut_index_span(prototype: bool, first: u32, words: u32) -> (u32, u32) {
+    if prototype { (first, words) } else { (first * 3u32, words * 3u32) }
+}
+
+/// Install after both geometry writes. The address and length both count
+/// source words, including the plain indices on a prototype detail page.
+pub fn Cuts.install(mut c: Cuts, mut k: Keeper, page: u32, first: u32, words: u32) fails { pe_gpu_abi.AbiError } {
     if !c.has_page(page) { return }
-    c.offsets[page.to_u64()] = [first * 3u32, 1u32]
-    c.extent[page.to_u64()] = triangles * 3u32
+    let (at, count) = cut_index_span(c.prototype, first, words)
+    c.offsets[page.to_u64()] = [at, 1u32]
+    c.extent[page.to_u64()] = count
     c.version += 1u64
     c.kept.lose(mut k.dev, c.addresses, page)?
     write_address(mut k.dev, c.addresses, page.to_u64(), [first, 1u32])?
@@ -951,6 +1016,7 @@ pub fn Cuts.encode(mut c: Cuts, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder,
     let p = c.programs
     let rows = c.elements.len()
     let walk = c.sieve.groups
+    let direct = c.walk.direct()
     let live = if c.clumps is .Some(own) { own.live } else { false }
     if again {
         if live {
@@ -960,30 +1026,37 @@ pub fn Cuts.encode(mut c: Cuts, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder,
         run_program(mut e, p.reject, b.reject)
     } else {
         if c.skins is .Some(own) { if b.skinned is .Some(poses) { own.pose_roots(mut e, poses, c.walk.posed(), rows) } }
-        run_program(mut e, p.foresee, b.foresee)
-        e.dispatch_workgroups(c.foresight(), 1u32, 1u32)
+        let foresee_groups = c.foresight()
+        if foresee_groups > 0u32 {
+            run_program(mut e, p.foresee, b.foresee)
+            e.dispatch_workgroups(foresee_groups, 1u32, 1u32)
+        }
         // The second run goes through the same blocks.
-        run_program(mut e, p.sift, b.sift)
         let groups = c.walk.groups()
-        e.dispatch_workgroups(groups[0u64], groups[1u64], 1u32)
-        if c.skins is .Some(own) { if b.skinned is .Some(poses) { own.pose_rest(mut e, poses, walk) } }
+        if groups[0u64] > 0u32 && groups[1u64] > 0u32 {
+            run_program(mut e, p.sift, b.sift)
+            e.dispatch_workgroups(groups[0u64], groups[1u64], 1u32)
+        }
+        if c.skins is .Some(own) { if b.skinned is .Some(poses) { own.pose_rest(mut e, poses, c.native, walk, direct) } }
         run_program(mut e, p.classify, b.classify)
     }
-    e.dispatch_indirect(walk, 0u32)
+    dispatch_walk(mut e, c.native, walk, direct)
     run_program(mut e, p.judge, b.judge)
-    e.dispatch_indirect(walk, 0u32)
+    dispatch_walk(mut e, c.native, walk, direct)
     let run = if again { 1u64 } else { 0u64 }
     c.apart = again
-    run_program(mut e, if again { p.rank_again } else { p.rank }, b.rank[run])
-    e.dispatch_workgroups(rows.to_u32(), 1u32, 1u32)
+    if rows > 0u64 {
+        run_program(mut e, if again { p.rank_again } else { p.rank }, b.rank[run])
+        e.dispatch_workgroups(rows.to_u32(), 1u32, 1u32)
+    }
     if live && !again { if c.clumps is .Some(own) { if b.clumps is .Some(groups) { own.sort_out(mut e, groups) } } }
     run_program(mut e, if again { p.allocate_again } else { p.allocate }, b.allocate[run])
     e.dispatch_workgroups(1u32, 1u32, 1u32)
     if live && !again { if c.clumps is .Some(own) { if b.clumps is .Some(groups) { own.lay_out(mut e, groups, rows) } } }
     run_program(mut e, p.levels, b.levels[run])
-    e.dispatch_indirect(c.sieve.copies, 0u32)
+    dispatch_copies(mut e, c.native, c.sieve.copies, c.output)
     run_program(mut e, p.compact, b.compact[run])
-    e.dispatch_indirect(walk, 0u32)
+    dispatch_walk(mut e, c.native, walk, direct)
 }
 
 fn Cuts.end_clumps(mut c: Cuts) {
@@ -1034,18 +1107,25 @@ pub fn Cuts.hear(mut c: Cuts, slot: u64, answer: [u8]) {
         return
     }
     // The levels lie behind the pages.
-    c.reading.take_in(slot, answer, c.offsets.len() + c.kept.len())
+    let pages = c.offsets.len()
+    c.reading.take_in(slot, answer, pages, pages + c.kept.len())
 }
 
 /// Draws every placement of this frame, or only those of one style. The row of an instance has
 /// `stride` bytes in `instances`.
 pub fn Cuts.draw(c: Cuts, mut e: pe_gpu_abi.CommandEncoder, instances: pe_gpu_abi.Buffer, stride: u32, style: Option<CutStyle>) {
-    let (indices, draws) = c.latest()
+    c.draw_with(mut e, instances, stride, style, c.latest())
+}
+
+/// Replay the instance selection with another topology, for example with
+/// the edge indices computed for the wireframe inspector.
+fn Cuts.draw_with(c: Cuts, mut e: pe_gpu_abi.CommandEncoder, instances: pe_gpu_abi.Buffer, stride: u32, style: Option<CutStyle>, pair: (pe_gpu_abi.Buffer, pe_gpu_abi.Buffer)) {
+    let (indices, draws) = pair
     e.set_index_buffer(indices, .U32, 0u32, 0u32)
     for i in 0u64..c.elements.len() {
         let .Some(instance) = c.elements[i].instance else { continue }
         if style is .Some(only) { if only != c.elements[i].style { continue } }
-        e.set_vertex_buffer(0u32, instances, stride * instance, stride)
+        e.set_vertex_buffer(if c.prototype { 1u32 } else { 0u32 }, instances, stride * instance, stride)
         e.draw_indexed_indirect(draws, (i * CUT_COMMAND).to_u32())
     }
 }
@@ -1073,15 +1153,15 @@ pub fn Cuts.handy(c: Cuts, page: u32, ahead: bool) -> bool {
     (key == CUT_SPARE || (key == 0u32 && ahead)) && (missed == 0u64 || missed + PAGE_HOLD <= c.reading.frame)
 }
 
+/// Appends the pages that are missing, each with how much it is wanted.
+pub fn Cuts.append_demand(c: Cuts, mut out: Vec<(u32, u32)>) {
+    c.reading.pending(c.draws_from.view_of(), c.offsets.view_of(), mut out)
+}
+
 /// The pages that are missing, each with how much it is wanted. More is sooner.
 pub fn Cuts.demand(c: Cuts) -> Vec<(u32, u32)> {
     let out: Vec<(u32, u32)> = []
-    for p in c.pages {
-        let at = CUT_FIELDS + p.to_u64()
-        if at >= c.reading.latest.len() { continue }
-        let key = c.reading.latest[at]
-        if key > 0u32 && c.offsets[p.to_u64()][1u64] == 0u32 { out.push((key, p)) }
-    }
+    c.append_demand(mut out)
     out
 }
 

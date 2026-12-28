@@ -1,0 +1,236 @@
+/// Rust ER-97 scene. A two-piece tree, moving door, wind-driven leaves
+/// and terrain have independent counts, buckets and bounds.
+namespace pe_player_web
+
+priv const ER97_RULES: str = r##"
+@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let _ = state
+    let c = std.json.Cursor.new(input)
+    let tick = c.u64_or("tick", 0u64) catch { _ => 0u64 }
+    let x = if tick < 2u64 { 2.0f64 } else if tick <= 6u64 {
+        2.0f64 + (tick - 1u64).to_f64() * 0.4f64
+    } else { 4.0f64 }
+    .Ok("{\"state\":{\"t\":${tick}},\"actors\":{\"moving_door\":{\"translation\":[${x},0,0]}}}")
+}
+"##
+
+priv const ER97_WORLD: str = """
+{
+ "game":{"schema":1,"id":"shadow-attribution","name":"Shadow attribution","scene":"main","seed":1,
+   "rules":"game","terrain":{"form":"flat","water":"dry"},"environment":{"wind":0.0},
+   "play":{"state":{"t":0},"controls":{"move":false,"actions":[]}}},
+ "scene":{"schema":1,"scene":"main","entities":[
+   {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,3,8]},"Camera":{"target":[0,1,0],"fov":50}}},
+   {"id":"stationary_tree","name":"Stationary Tree","components":{"Transform":{"translation":[0,0,0]},"Visual":{"kind":"model","asset":"stationary_tree"}}},
+   {"id":"wind_leaves","name":"Wind Leaves","components":{"Transform":{"translation":[0,0,0]},"Visual":{"kind":"model","asset":"wind_leaves"}}},
+   {"id":"moving_door","name":"Moving Door","components":{"Transform":{"translation":[2,0,0]},"Driver":{},"Visual":{"kind":"model","asset":"moving_door"}}}
+ ]},
+ "assets":{
+   "stationary_tree":{"format":"model","digest":"dg_stationary_tree","source":"stationary_tree.glb","license":"fixture"},
+   "wind_leaves":{"format":"model","digest":"dg_wind_leaves","source":"wind_leaves.glb","license":"fixture"},
+   "moving_door":{"format":"model","digest":"dg_moving_door","source":"moving_door.glb","license":"fixture"}
+ },
+ "scripts":{}
+}
+"""
+
+priv fn er97_piece(mut stream: art.VisualStream, quads: u32, x: f32, y: f32, z: f32, w: f32, h: f32, move finish: art.Finish) -> art.Piece {
+    let first = stream.indices.len().to_u32()
+    for q in 0u32..quads {
+        let b = stream.vertices.len().to_u32()
+        let depth = z + q.to_f32() * 0.05f32
+        for uv in [[0.0f32, 0.0f32], [1.0f32, 0.0f32], [1.0f32, 1.0f32], [0.0f32, 1.0f32]] {
+            stream.vertices.push(art.ModelVertex.new(
+                pe_math.vec3(x + uv[0u64] * w, y + uv[1u64] * h, depth), pe_math.vec3(0.0f32, 0.0f32, 1.0f32),
+                pe_math.Vec2.new(uv[0u64], uv[1u64])
+            ))
+        }
+        for i in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] { stream.indices.push(b + i) }
+    }
+    art.Piece { first, count: quads * 6u32, min: [x, y, z], max: [x + w, y + h, z + (quads - 1u32).to_f32() * 0.05f32], material: move finish }
+}
+
+priv fn er97_mesh() -> (str, Vec<u8>) {
+    let g = art.Geometry.new()
+    let tree = art.Model.none()
+    tree.source = "stationary_tree"
+    tree.pieces.push(er97_piece(mut g.visuals, 6u32, -2.0f32, 0.0f32, 0.0f32, 1.2f32, 2.5f32,
+        art.Finish { color: [0.25f32, 0.45f32, 0.2f32, 1.0f32], roughness: 0.7f32 }))
+    tree.pieces.push(er97_piece(mut g.visuals, 8u32, -2.2f32, 2.0f32, -0.2f32, 1.6f32, 1.8f32,
+        art.Finish { color: [0.18f32, 0.52f32, 0.16f32, 1.0f32], roughness: 0.8f32 }))
+    let leaves = art.Model.none()
+    leaves.source = "wind_leaves"
+    leaves.pieces.push(er97_piece(mut g.visuals, 5u32, 0.0f32, 0.2f32, 0.0f32, 1.2f32, 1.8f32,
+        art.Finish { color: [0.22f32, 0.65f32, 0.24f32, 1.0f32], roughness: 0.7f32, wind: .Some(art.VisualWind.default()) }))
+    let door = art.Model.none()
+    door.source = "moving_door"
+    door.pieces.push(er97_piece(mut g.visuals, 2u32, -0.5f32, 0.0f32, 0.0f32, 1.0f32, 2.2f32,
+        art.Finish { color: [0.55f32, 0.35f32, 0.2f32, 1.0f32], roughness: 0.6f32 }))
+    let ground = art.Mesh.new()
+    for q in 0u32..3u32 {
+        let x = -4.0f32 + q.to_f32() * 3.0f32
+        let base = ground.verts.len().to_u32()
+        for pt in [[x, -2.0f32], [x + 2.5f32, -2.0f32], [x + 2.5f32, 2.0f32], [x, 2.0f32]] {
+            ground.verts.push(art.Vertex {
+                pos: [pt[0u64], 0.0f32, pt[1u64]], normal: [0i8, 127i8, 0i8, 0i8], color: [120u8, 130u8, 110u8, 255u8]
+                finish: [200u8, 0u8, 0u8, 0u8], uv: [0u16; 2], tag: 1000u32
+            })
+        }
+        for i in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] { ground.indices.push(base + i) }
+    }
+    g.add(ground, 1000u32, 0u32, art.SCENE_CAST, 0u32)
+    let (page, base) = g.encode(0u32, "base.bin", 0u32)
+    let cat = art.Catalogue.new()
+    cat.scene.pages.push(move page)
+    cat.models = [move tree, move leaves, move door]
+    cat.slots = [0u32, 1u32, 2u32]
+    cat.labels = [(1000u32, "terrain"), (2000u32, "camera"), (2001u32, "stationary_tree"), (2002u32, "wind_leaves"), (2003u32, "moving_door")]
+    let bytes = cat.write()
+    (std.text.from_utf8_lossy(bytes.view_of()), move base)
+}
+
+priv fn er97_key(v: std.json.Value, key: str) -> std.json.Value needs { std.test.Asserts } {
+    if v.get_view(key) is .Some(found) { return found.to_owned() }
+    assert false
+    .Null
+}
+
+priv fn er97_row(v: std.json.Value, asset: str) -> std.json.Value needs { std.test.Asserts } {
+    if v.get_view("rows") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let r: view std.json.Value = items[i]
+            if r.get_view("asset") is .Some(a) && a.as_str() == .Some(asset.clone()) { return r.to_owned() }
+        }
+    }
+    assert false
+    .Null
+}
+
+priv fn er97_draw(
+    mut sp: WebScenePainter, game: WebGameSession, mut ui: WebUiSession, seconds: f32,
+    wind: f32 = 0.0f32, budget: u32 = 32u32, moved: bool = false, sun_moved: bool = false, freeze: bool = false
+) -> std.json.Value needs { std.test.Asserts } {
+    let x = if moved { 3.5f32 } else { 0.0f32 }
+    let sun = if sun_moved { "[-0.5,0.8,0.3]" } else { "[0.4,0.85,0.35]" }
+    let opts = "{\"eye\":[${x},3,8],\"target\":[${x},1,0],\"fov\":50,\"sun\":${sun},\"wind\":${wind},\"seconds\":${seconds},\"shadowCacheMiB\":${budget},\"shadowAttribution\":true,\"freezeShadowAttribution\":${freeze}}"
+    assert sp.draw_frame(game, mut ui, 1.0f32, opts) is .Ok(_)
+    let .Ok(report) = try std.json.Value.parse(sp.report_json(ui, false)) else { assert false; return .Null }
+    let sample = er97_key(report, "sunShadowAttribution")
+    let rec = er97_key(sample, "reconciliation")
+    assert er97_key(rec, "reconciles").as_bool() == .Some(true)
+    assert er97_key(rec, "deltaTriangles").as_u64() == .Some(0u64)
+    let visuals = er97_key(er97_key(report, "geometry"), "visuals")
+    if !freeze { assert er97_key(rec, "visualsAttributedTriangles").as_u64() == er97_key(visuals, "shadowTriangles").as_u64() }
+    assert er97_key(sample, "frozen").as_bool() == .Some(freeze)
+    assert er97_key(sample, "tick").as_u64() == .Some(game.run.state.tick.to_u64())
+    if sample.get_view("cascades") is .Some(.List { items }) {
+        assert items.len() == 5u64
+        let layer: view std.json.Value = items[0u64]
+        return layer.to_owned()
+    }
+    assert false
+    .Null
+}
+
+test "ER-97 shadow attribution matches renderer, moving leaves, direct casters and filtered live overlays" {
+    let rules: [u8] = ER97_RULES
+    let .Ok(g) = WebGameSession.open(ER97_WORLD, rules) else { assert false; return }
+    let (manifest, base) = er97_mesh()
+    let .Ok((sp, _)) = WebScenePainter.open(
+        g, manifest, base.view_of(), [], [], 160u32, 120u32, 160u32, 120u32, false, 0u32, 134_217_728u64, true, "{}"
+    ) else { assert false; return }
+    let ui = WebUiSession.new(160u32, 120u32)
+    er97_static(mut sp, mut g, mut ui)
+    er97_door(mut sp, mut g, mut ui)
+    er97_wind(mut sp, mut g, mut ui)
+    er97_freeze(mut sp, mut g, mut ui)
+}
+
+priv fn er97_static(mut sp: WebScenePainter, mut g: WebGameSession, mut ui: WebUiSession) needs { std.test.Asserts } {
+    let cold = er97_draw(mut sp, g, mut ui, 0.0f32)
+    assert er97_key(cold, "redrawn").as_bool() == .Some(true)
+    let .Some(.List { items }) = cold.get_view("rows") else { assert false; return }
+    assert items.len() >= 4u64
+    for i in 1u64..items.len() {
+        let a = er97_key(items[i - 1u64], "submittedTriangles").as_u64() ?? 0u64
+        let b = er97_key(items[i], "submittedTriangles").as_u64() ?? 0u64
+        assert a >= b
+    }
+    for (name, triangles) in [("stationary_tree", 28u64), ("wind_leaves", 10u64), ("moving_door", 4u64), ("terrain", 6u64)] {
+        let row = er97_row(cold, name)
+        assert er97_key(row, "bucket").as_str() == .Some("static")
+        assert er97_key(row, "submittedTriangles").as_u64() == .Some(triangles)
+        assert er97_key(row, "instanceCount").as_u64() == .Some(1u64)
+        if name == "terrain" { assert er97_key(row, "source").as_str() == .Some("staticMesh") }
+    }
+    let stale = er97_draw(mut sp, g, mut ui, 0.0f32)
+    assert er97_key(stale, "action").as_str() == .Some("skip")
+    assert er97_key(stale, "submittedTriangles").as_u64() == .Some(0u64)
+    assert std.json.encode<std.json.Value>(er97_key(stale, "refreshReasons")) == "[\"unchanged\"]"
+}
+
+priv fn er97_door(mut sp: WebScenePainter, mut g: WebGameSession, mut ui: WebUiSession) needs { std.test.Asserts } {
+    assert g.advance(2u32) == .Ok(2u32)
+    let .Some(actor) = g.run.state.play.poses.get_view("moving_door") else { assert false; return }
+    assert actor.at.translation[0u64] == 2.4f32
+    let opening = er97_draw(mut sp, g, mut ui, 0.03f32)
+    let door = er97_row(opening, "moving_door")
+    assert er97_key(door, "bucket").as_str() == .Some("dynamic")
+    assert std.json.encode<std.json.Value>(er97_key(door, "reasons")).contains("\"moved\"")
+    assert g.advance(1u32) is .Ok(_)
+    let build = er97_draw(mut sp, g, mut ui, 0.05f32)
+    assert er97_key(build, "action").as_str() == .Some("buildStatic")
+    assert std.json.encode<std.json.Value>(er97_key(build, "refreshReasons")) == "[\"dynamicCastersChanged\"]"
+    assert g.advance(1u32) is .Ok(_)
+    let composed = er97_draw(mut sp, g, mut ui, 0.07f32)
+    assert er97_key(composed, "action").as_str() == .Some("compose")
+    assert er97_key(composed, "staticTriangles").as_u64() == .Some(0u64)
+    assert er97_key(composed, "dynamicTriangles").as_u64() == .Some(4u64)
+    assert er97_key(er97_row(composed, "moving_door"), "bucket").as_str() == .Some("dynamic")
+    assert g.advance(1u32) is .Ok(_)
+    let miss = er97_draw(mut sp, g, mut ui, 0.09f32, 0.0f32, 0u32)
+    assert er97_key(miss, "action").as_str() == .Some("full")
+    assert std.json.encode<std.json.Value>(er97_key(miss, "refreshReasons")).contains("\"budgetMiss\"")
+    assert (er97_key(miss, "staticTriangles").as_u64() ?? 0u64) > 0u64
+}
+
+priv fn er97_wind(mut sp: WebScenePainter, mut g: WebGameSession, mut ui: WebUiSession) needs { std.test.Asserts } {
+    assert g.advance(2u32) is .Ok(_)
+    for step in 0u32..20u32 { let _ = er97_draw(mut sp, g, mut ui, 0.1f32 + step.to_f32() * 0.016f32) }
+    let _ = er97_draw(mut sp, g, mut ui, 1.0f32, 0.8f32)
+    let windy = er97_draw(mut sp, g, mut ui, 1.05f32, 0.8f32)
+    assert er97_key(windy, "action").as_str() == .Some("buildStatic")
+    let windy_compose = er97_draw(mut sp, g, mut ui, 1.1f32, 0.8f32)
+    assert er97_key(windy_compose, "action").as_str() == .Some("compose")
+    assert std.json.encode<std.json.Value>(er97_key(windy_compose, "refreshReasons")).contains("\"windInvalidated\"")
+    assert !std.json.encode<std.json.Value>(er97_key(windy_compose, "rows")).contains("stationary_tree")
+    let leaves = er97_row(windy_compose, "wind_leaves")
+    assert er97_key(leaves, "bucket").as_str() == .Some("dynamic")
+    assert std.json.encode<std.json.Value>(er97_key(leaves, "reasons")).contains("\"wind\"")
+    let land = er97_row(windy_compose, "terrain")
+    assert er97_key(land, "bucket").as_str() == .Some("dynamic")
+    assert std.json.encode<std.json.Value>(er97_key(land, "reasons")).contains("\"globalWindBucket\"")
+}
+
+priv fn er97_freeze(mut sp: WebScenePainter, mut g: WebGameSession, mut ui: WebUiSession) needs { std.test.Asserts } {
+    for _ in 0u32..2u32 { let _ = er97_draw(mut sp, g, mut ui, 2.0f32) }
+    let moved = er97_draw(mut sp, g, mut ui, 2.0f32, 0.0f32, 32u32, true)
+    let reasons = std.json.encode<std.json.Value>(er97_key(moved, "refreshReasons"))
+    assert reasons.contains("\"cameraMoved\"") && !reasons.contains("\"sunMoved\"")
+    let _ = er97_draw(mut sp, g, mut ui, 2.0f32, 0.0f32, 32u32, true)
+    let sun = er97_draw(mut sp, g, mut ui, 2.0f32, 0.0f32, 32u32, true, true)
+    let sr = std.json.encode<std.json.Value>(er97_key(sun, "refreshReasons"))
+    assert sr.contains("\"sunMoved\"") && !sr.contains("\"cameraMoved\"")
+    let frozen = er97_draw(mut sp, g, mut ui, 2.0f32, 0.0f32, 32u32, false, true, true)
+    assert std.json.encode<std.json.Value>(sun) == std.json.encode<std.json.Value>(frozen)
+    let row_id = er97_key(er97_row(frozen, "stationary_tree"), "rowId")
+    let highlight_text = "{\"rowId\":${std.json.encode<std.json.Value>(row_id)}}"
+    let .Ok(filter_json) = try std.json.Value.parse(highlight_text) else { assert false; return }
+    let .Ok(filter) = pe_render.ShadowHighlight.read(filter_json) else { assert false; return }
+    let sketch = pe_render.DiagnosticSketch.new(["shadowCasters"])
+    sketch.add_shadow_casters(sp.running.view_of()[0u64].painter, filter)
+    assert sketch.summary_json().contains("\"strokes\":12")
+    assert sp.draw_frame(g, mut ui, 1.0f32, "{}") is .Ok(_)
+    assert !sp.report_json(ui, false).contains("\"sunShadowAttribution\"")
+}

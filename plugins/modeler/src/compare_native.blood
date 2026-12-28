@@ -1,0 +1,138 @@
+/// Both sides are cooked alone at the requested level and drawn by one
+/// player using the same cameras. Measure before painting labels or rulers.
+namespace pe_modeler
+
+priv fn compare_still(mut ctx:pe_plugin.AuthorCtx,set:MeshSet)->str fails {pe_plugin.PluginError} {
+    let frozen=set.clone()
+    frozen.rig=world.Rig.none()
+    frozen.keys=[]
+    frozen.correction=.None
+    for i in 0..frozen.pieces.len() {
+        if frozen.pieces[i].finish is .Some(f) && f.material_ref is .Some(id) {
+            let key = id.clone()
+            plain_piece(mut frozen.pieces[i], shared_open(), key)
+        }
+        frozen.pieces[i].skin=.None
+        frozen.pieces[i].joints=[]
+        frozen.pieces[i].weights=[]
+        frozen.pieces[i].morphs=[]
+    }
+    let cooked=cook_layers("comparison",frozen,[])?
+    ctx.keep("model",move cooked.bytes)
+}
+
+priv fn compare_missing(mut out:Fields,look:str,why:str) {
+    let row=Fields.new()
+    row.put("missing","These are the quick pictures. The native player drew nothing.")
+    row.put("why",why)
+    row.put("fix","Use two stored models and a native player with a graphics device.")
+    out.raw(look,row.text())
+    out.put("look","quick")
+}
+
+priv fn compare_player(mut ctx:pe_plugin.AuthorCtx,high:MeshSet,low:MeshSet,model:kernel.Model,shots:[PreviewShot],size:[u32;2],
+                       style:PictureStyle,stored:bool,mut out:Fields)->Option<Picture> fails {pe_plugin.PluginError} {
+    if style.look=="quick" {return .None}
+    if !stored {
+        compare_missing(mut out,style.look,"The game draws only stored models. Make an asset with model.mesh first.")
+        return .None
+    }
+    for shot in shots {
+        if shot.wireframe || shot.section is .Some(_) {
+            compare_missing(mut out,style.look,"Wireframes and sections use the quick preview.")
+            return .None
+        }
+    }
+    let before=ctx.kept.len()
+    let first=compare_still(mut ctx,high)?
+    let second=compare_still(mut ctx,low)?
+    let views=Vec.new<str>()
+    for shot in shots {
+        let camera=frame_shot(model,shot,size,true)
+        let bounds=camera.bounds
+        let center=bounds.center()
+        let under=if shot.custom_eye is .Some(_) {camera.eye.y<bounds.min.y} else {camera.back.y< -0.001}
+        let shift=DVec3.new(-center.x,(if under {60.0} else {0.0})-bounds.min.y,-center.z)
+        for side in 0u64..2u64 {
+            let row=Fields.new()
+            row.put("digest", if side == 0 { first.clone() } else { second.clone() })
+            let slots = if side == 0 { bound_slots(high) } else { bound_slots(low) }
+            if !slots.is_empty() { row.raw("bindings", bind_shared(slots)) }
+            let revision = if side == 0 { high.materials_at.clone() } else { low.materials_at.clone() }
+            if revision is .Some(at) { row.put("materialsAt", at) }
+            row.put("at",shift.to_array())
+            row.put("size",bounds.size().to_array())
+            row.raw("probe",material_probe("subject",bounds,shift))
+            row.put("label",camera.label)
+            row.put("scale",camera.scale_at(camera.depth))
+            row.raw("camera",camera.player(size[1],shift))
+            views.push(row.text())
+        }
+    }
+    let metal=|set:MeshSet|->bool {
+        for p in set.pieces {if p.metallic>0.5f32 {return true}}
+        false
+    }
+    let request=Fields.new()
+    request.put("look",style.look)
+    request.put("rawPairs",true)
+    request.put("size",size)
+    request.put("metal",metal(high) || metal(low))
+    request.raw("views",glb_list(views))
+    if style.look=="traced" {request.raw("trace",style.settings)}
+    let result=ctx.script("model.preview","comparison",request.text())?
+    while ctx.kept.len()>before {let _=try ctx.kept.pop()}
+    let reply=std.json.Value.parse(result) catch {_=>fail pe_plugin.refused("wrong_pictures","The player returned no response.","{}")}
+    let .Some(digest)=text_arg(reply,"digest") else {
+        compare_missing(mut out,style.look,text_arg(reply,"message") ?? "The player returned no pictures.")
+        return .None
+    }
+    let .Some(bytes)=ctx.stored(digest,"rgba")? else {fail pe_plugin.refused("wrong_pictures","Missing comparison pictures.","{}")}
+    let w=u64_arg(reply,"width",0)
+    let h=u64_arg(reply,"height",0)
+    if w!=2*size[0].to_u64()+2 || h!=(size[1].to_u64()+2)*shots.len()-2 || bytes.len()!=w*h*4 {
+        fail pe_plugin.refused("wrong_pictures","The player did not draw two pictures for every view.","{}")
+    }
+    out.put("look",style.look)
+    if reply.get_view("about") is .Some(about) {out.raw(style.look,about.encode())}
+    .Some(Picture{width:w.to_u32(),height:h.to_u32(),rgba:move bytes})
+}
+
+priv fn compare_tile(sheet:Picture,size:[u32;2],i:u64,k:u64)->art.RgbaImage {
+    let width=size[0].to_u64()
+    let height=size[1].to_u64()
+    let start=(i*(height+2)*sheet.width.to_u64()+k*(width+2))*4
+    let data=Vec.with_capacity<u8>(width*height*4)
+    for y in 0..height {
+        let offset=start+y*sheet.width.to_u64()*4
+        for x in 0..width*4 {data.push(sheet.rgba[offset+x])}
+    }
+    art.RgbaImage{width:size[0],height:size[1],rgba:move data}
+}
+
+priv fn compare_visible(image:art.RgbaImage,mask:[bool])->art.RgbaImage {
+    let bytes=Vec.new<u8>()
+    for i in 0..mask.len() {
+        if mask[i] {for j in 0..4 {bytes.push(image.rgba[i*4+j])}}
+    }
+    art.RgbaImage{width:(bytes.len()/4).to_u32(),height:1,rgba:move bytes}
+}
+
+priv fn compare_difference(name:str,a:art.RgbaImage,b:art.RgbaImage,mask:[bool])->str fails {pe_plugin.PluginError} {
+    let x=compare_visible(a,mask)
+    let y=compare_visible(b,mask)
+    if x.width==0 {fail pe_plugin.refused("compare_empty","Nothing of the model is in the picture.","{}")}
+    let line=[0u32,0u32,x.width,1u32]
+    let codes=art.image_codes(x,y,line,0.0,false)
+    let p=x.image_tone(line)
+    let q=y.image_tone(line)
+    let ssim=art.image_ssim(a,b,[0,0,a.width,a.height],mask)
+    let row=Fields.new()
+    row.put("view",name)
+    if ssim is .Some(s) {row.put("ssim",kernel.round(s*1.0e4)/1.0e4)} else {row.raw("ssim","null")}
+    if codes.psnr() is .Some(s) {row.put("psnr",kernel.round(s*10.0)/10.0)} else {row.raw("psnr","null")}
+    row.put("p99",codes.p99)
+    if p.light>1.0e-5 && q.light>1.0e-5 {row.put("exposureStops",kernel.round(std.f64.log2(q.light/p.light)*1.0e3)/1.0e3)}
+    else {row.raw("exposureStops","null")}
+    row.text()
+}

@@ -843,6 +843,142 @@ priv fn flatten_facing(plane: Option<Plane>, planar: bool, v: pe_math.DVec3) -> 
     else { v }
 }
 
+/// Read-only scoring inputs borrowed for this one query. NavProbe caches the
+/// start and the live obstacles for each distinct origin. Candidate scoring
+/// still consumes the shared budget in authored order.
+struct ScoringWorld {
+    physics: view world.Physics
+    terrain: view world.Terrain
+    walk: Option<world.WalkView>
+    bodies: Option<view pe_walk.LiveBodies<world.QueryIndex>>
+    index: Option<world.QueryIndex>
+}
+
+@deterministic
+fn score_world_spots(
+    scene: NpcScene, plan: Option<NpcPlan>, storage: Option<NpcStorage>, query: SpotsQuery,
+    move walk: Option<world.WalkView>, terrain: world.Terrain, physics: world.Physics,
+) -> SpotsReport fails { NpcError } {
+    let bodies = Vec.new<pe_walk.LiveBodies<world.QueryIndex>>()
+    let index: Option<world.QueryIndex> = .None
+    for criterion in query.criteria {
+        if criterion is .Reachable { .. } || criterion is .PathCost { .. } {
+            if bodies.is_empty() && walk is .Some(w) {
+                bodies.push(w.keeper.mesh().live_bodies(terrain, physics, []))
+            }
+        }
+        if criterion is .CoverFrom { .. } || criterion is .LineOfSight { .. } {
+            if index is .None { index = .Some(physics.query_index()) }
+        }
+    }
+    let live = ScoringWorld { physics, terrain, walk: move walk, bodies: bodies.get_view(0u64), index: move index }
+    score_spots(scene, plan, storage, query, .Some(move live))?
+}
+
+@deterministic
+priv fn spots_snap(
+    live: Option<ScoringWorld>, scene: NpcScene, profile: str, pt: [f32; 3], radius: f32,
+) -> Option<[f32; 3]> fails { NpcError } {
+    if live is .Some(w) {
+        if w.walk is .Some(nav) {
+            return nav.keeper.mesh().snap(profile, pt, radius) catch { e => fail npc_err(e.message) }
+        }
+        if w.physics.config.plane is .None && w.terrain.ground(pt[0u64], pt[2u64]) is .Some(y) {
+            return .Some([pt[0u64], y, pt[2u64]])
+        }
+        return .Some(pt)
+    }
+    if scene.walk_mesh is .Some(mesh) { return mesh.snap(profile, pt, radius)? }
+    if !(scene.terrain.form is .Void) && scene.physics.plane is .None {
+        return .Some([pt[0u64], scene.terrain.height(pt[0u64], pt[2u64]), pt[2u64]])
+    }
+    .Some(pt)
+}
+
+@deterministic
+priv fn spots_has_mesh(live: Option<ScoringWorld>, scene: NpcScene) -> bool {
+    match live {
+        .Some(w) => w.walk is .Some(_)
+        .None => scene.walk_mesh is .Some(_)
+    }
+}
+
+@deterministic
+priv fn prepare_probes(
+    live: Option<ScoringWorld>, query: SpotsQuery, starts: [(Option<str>, Option<[f32; 3]>)],
+) -> Vec<pe_walk.NavProbe<world.QueryIndex>> fails { NpcError } {
+    let out = Vec.new<pe_walk.NavProbe<world.QueryIndex>>()
+    let .Some(w) = live else { return move out }
+    let .Some(nav) = w.walk else { return move out }
+    let .Some(all) = w.bodies else { return move out }
+    let mesh = nav.keeper.mesh()
+    for i in 0u64..starts.len() {
+        let probe = pe_walk.NavProbe.new<world.QueryIndex, world.Physics>(
+            mesh, w.physics, all, query.nav_profile, starts[i].0, starts[i].1,
+        ) catch { e => fail npc_err(e.message) }
+        out.push(move probe)
+    }
+    move out
+}
+
+@deterministic
+priv fn spots_path_cost(
+    live: Option<ScoringWorld>, scene: NpcScene, keys: pe_codec.SortedMap<u64>,
+    probes: [pe_walk.NavProbe<world.QueryIndex>], key: str, start: [f32; 3], to: [f32; 3], budget: u64,
+) -> (Option<f32>, u64, bool) fails { NpcError } {
+    if live is .Some(w) && w.walk is .Some(nav) {
+        let .Some(i) = keys.get_view(key) else { fail npc_err("spots: missing navigation probe") }
+        let r = pe_walk.NavProbe.path_cost<world.Terrain, world.QueryIndex, world.Physics>(probes[i], nav.keeper.mesh(), w.terrain, w.physics, to, budget) catch { e => fail npc_err(e.message) }
+        return (r.cost_m, r.expansions, r.exhausted)
+    }
+    match scene.walk_mesh {
+        .Some(mesh) => mesh.path_cost(start, to, budget)
+        .None => (Option<f32>.None, 0u64, false)
+    }
+}
+
+@deterministic
+priv fn spots_blocker(
+    live: Option<ScoringWorld>, index: NpcQueryIndex, terrain: NpcTerrain, from_in: pe_math.DVec3, to_in: pe_math.DVec3,
+    ignore_a: Option<str>, ignore_b: Option<str>, layer: u32, mask: u32, use_terrain: bool,
+) -> Option<str> {
+    let .Some(w) = live else {
+        return ray_blocker_indexed(index, terrain, from_in, to_in, ignore_a, ignore_b, layer, mask, use_terrain)
+    }
+    let .Some(queries) = w.index else { return .None }
+    let from = from_in
+    let to = to_in
+    if index.plane is .Some(plane) {
+        from = project_plane(plane, from)
+        to = project_plane(plane, to)
+    } else if use_terrain {
+        if w.terrain.ground(from.x.to_f32(), from.z.to_f32()) is .Some(h) {
+            if std.f64.abs(from.y - h.to_f64()) <= 0.002 { from.y = h.to_f64() + 0.003 }
+        }
+        if w.terrain.ground(to.x.to_f32(), to.z.to_f32()) is .Some(h) {
+            if std.f64.abs(to.y - h.to_f64()) <= 0.002 { to.y = h.to_f64() + 0.003 }
+        }
+    }
+    let disp = to.sub(from)
+    let distance = disp.length()
+    if distance < 0.002 { return .None }
+    let filter = world.QueryFilter {
+        limit: if ignore_b is .Some(_) { 2u64 } else { 1u64 }
+        ignore: match ignore_a { .Some(s) => .Some(s.clone()), .None => .None }
+        layer, mask, sensors: false, terrain: use_terrain
+    }
+    let q = world.PhysicsQuery.Ray {
+        origin: position_f3(from), direction: position_f3(disp.scale(1.0 / distance)),
+        distance: (distance - 0.001).to_f32(), filter: move filter
+    }
+    let .Ok(hits) = queries.query(w.physics, w.terrain, q) else { return .None }
+    for hit in hits {
+        if !opt_str_eq(ignore_b, hit.id) { return .Some(hit.id.clone()) }
+    }
+    .None
+}
+
+
 /// Evaluates a `SpotsQuery` deterministically against `scene`, optional `plan`, and optional live `storage`.
 @deterministic
 pub fn run_spots_query(
@@ -850,6 +986,14 @@ pub fn run_spots_query(
     plan_opt: Option<NpcPlan>,
     storage_opt: Option<NpcStorage>,
     query: SpotsQuery,
+) -> SpotsReport fails { NpcError } {
+    score_spots(scene, plan_opt, storage_opt, query, .None)?
+}
+
+@deterministic
+priv fn score_spots(
+    scene: NpcScene, plan_opt: Option<NpcPlan>, storage_opt: Option<NpcStorage>, query: SpotsQuery,
+    live: Option<ScoringWorld>,
 ) -> SpotsReport fails { NpcError } {
     query.validate()?
     let actor_id: Option<str> = match query.actor {
@@ -879,14 +1023,15 @@ pub fn run_spots_query(
     }
     let resolved_spots = pe_codec.SortedMap.new<ResolvedSpot>()
     if need_spots {
+        let walk: Option<view pe_walk.NavMesh> = if live is .Some(w) && w.walk is .Some(nav) { .Some(nav.keeper.mesh()) } else { .None }
         if plan_opt is .Some(plan) {
             if storage_opt is .Some(st) {
-                resolved_spots = st.resolve_spots(plan, scene)
+                resolved_spots = st.resolve_spots(plan, scene, walk)
             } else {
                 let empty_cl = Vec.new<Claim>()
                 for i in 0u64..plan.spots.len() {
                     if plan.spots.key_at(i) is .Some(k) && plan.spots.val_at_view(i) is .Some(sp) {
-                        let _ = resolved_spots.insert(k.to_owned(), sp.resolve([0.0f32, 0.0f32, 0.0f32], scene, empty_cl.view_of()))
+                        let _ = resolved_spots.insert(k.to_owned(), sp.resolve([0.0f32, 0.0f32, 0.0f32], scene, empty_cl.view_of(), walk))
                     }
                 }
             }
@@ -922,12 +1067,8 @@ pub fn run_spots_query(
                         (center_vec.z + radius * sin_a).to_f32(),
                     ]
                     if snap_to_nav {
-                        if scene.walk_mesh is .Some(mesh) {
-                            let .Some(snapped) = mesh.snap(query.nav_profile, pt, snap_r)? else { continue }
-                            pt = snapped
-                        } else if !(scene.terrain.form is .Void) && (plane is .None) {
-                            pt[1u64] = scene.terrain.height(pt[0u64], pt[2u64])
-                        }
+                        let .Some(snapped) = spots_snap(live, scene, query.nav_profile, pt, snap_r)? else { continue }
+                        pt = snapped
                     }
                     pt = zero_vec3(pt)
                     let qk = quantize_key(quantize_mm(pt))
@@ -964,12 +1105,8 @@ pub fn run_spots_query(
                         (center_vec.z + gz.to_f64() * spacing.to_f64()).to_f32(),
                     ]
                     if snap_to_nav {
-                        if scene.walk_mesh is .Some(mesh) {
-                            let .Some(snapped) = mesh.snap(query.nav_profile, pt, snap_r)? else { gx += 1i32; continue }
-                            pt = snapped
-                        } else if !(scene.terrain.form is .Void) && (plane is .None) {
-                            pt[1u64] = scene.terrain.height(pt[0u64], pt[2u64])
-                        }
+                        let .Some(snapped) = spots_snap(live, scene, query.nav_profile, pt, snap_r)? else { gx += 1i32; continue }
+                        pt = snapped
                     }
                     pt = zero_vec3(pt)
                     let qk = quantize_key(quantize_mm(pt))
@@ -1063,18 +1200,44 @@ pub fn run_spots_query(
     let rays_used: u64 = 0u64
     let budget_exhausted = false
 
+    let starts = Vec.new<(Option<str>, Option<[f32; 3]>)>()
+    let probe_ids = pe_codec.SortedMap.new<u64>()
     let prepared = Vec.with_capacity<ResolvedCrit>(query.criteria.len())
     for idx in 0u64..query.criteria.len() {
         match query.criteria[idx] {
             .Reachable { name, from, max_cost, filter, weight } => {
-                if scene.walk_mesh is .None { fail npc_err("spots: reachable criterion requires play.navigation") }
+                if !spots_has_mesh(live, scene) { fail npc_err("spots: reachable criterion requires play.navigation") }
                 let (pkey, start) = resolve_nav_start_fn(scene, actor_id, query.origin, origin, from)?
+                if !probe_ids.contains(pkey) {
+                    let (actor, point): (Option<str>, Option<[f32; 3]>) = match from {
+                        .Some(.Actor { actor: reference }) => (.Some(spots_resolve_ref(scene, reference)?), .None)
+                        .Some(.Point { point }) => (.None, .Some(point))
+                        .None => match actor_id {
+                            .Some(id) => (.Some(id.clone()), query.origin)
+                            .None => (.None, .Some(origin))
+                        }
+                    }
+                    let _ = probe_ids.insert(pkey.clone(), starts.len())
+                    starts.push((move actor, point))
+                }
                 let cname = match name { .Some(n) => n.clone(), .None => "reachable" }
                 prepared.push(ResolvedCrit.Reachable { name: cname, start, probe_key: pkey, max_cost, filter, weight })
             }
             .PathCost { name, from, min, max, prefer, filter, weight } => {
-                if scene.walk_mesh is .None { fail npc_err("spots: pathCost criterion requires play.navigation") }
+                if !spots_has_mesh(live, scene) { fail npc_err("spots: pathCost criterion requires play.navigation") }
                 let (pkey, start) = resolve_nav_start_fn(scene, actor_id, query.origin, origin, from)?
+                if !probe_ids.contains(pkey) {
+                    let (actor, point): (Option<str>, Option<[f32; 3]>) = match from {
+                        .Some(.Actor { actor: reference }) => (.Some(spots_resolve_ref(scene, reference)?), .None)
+                        .Some(.Point { point }) => (.None, .Some(point))
+                        .None => match actor_id {
+                            .Some(id) => (.Some(id.clone()), query.origin)
+                            .None => (.None, .Some(origin))
+                        }
+                    }
+                    let _ = probe_ids.insert(pkey.clone(), starts.len())
+                    starts.push((move actor, point))
+                }
                 let cname = match name { .Some(n) => n.clone(), .None => "pathCost" }
                 prepared.push(ResolvedCrit.PathCost { name: cname, start, probe_key: pkey, min, max, prefer, filter, weight })
             }
@@ -1176,12 +1339,19 @@ pub fn run_spots_query(
         }
     }
 
+    let probes = prepare_probes(live, query, starts.view_of())?
+
     // 3. Score and filter each candidate deterministically
     let evaluated = raw_candidates.len()
     let passing_idx = Vec.new<u64>()
     let passing = Vec.new<ScoredCandidate>()
     let rejected = Vec.new<RejectedCandidate>()
-    let cfg_opt: Option<NpcConfig> = match plan_opt { .Some(pl) => .Some(pl.config), .None => .None }
+    let exposure_requested = for criterion in query.criteria {
+        if criterion is .Exposure { .. } { break true }
+    } else { false }
+    let cfg_opt: Option<NpcConfig> = if exposure_requested && plan_opt is .Some(plan) {
+        .Some(plan.config.clone_config())
+    } else { .None }
     let moved = match storage_opt { .Some(st) => st.moved, .None => [0.0f32, 0.0f32, 0.0f32] }
 
     for ci in 0u64..raw_candidates.len() {
@@ -1199,10 +1369,9 @@ pub fn run_spots_query(
                         .Some(cached) => cached.to_owned()
                         .None => {
                             let rem = if query.nav_budget > nav_expansions { query.nav_budget - nav_expansions } else { 0u64 }
-                            let (c, exp, hit_lim) = match scene.walk_mesh {
-                                .Some(mesh) => mesh.path_cost(start, cand.position, rem)
-                                .None => (Option<f32>.None, 0u64, false)
-                            }
+                            let (c, exp, hit_lim) = spots_path_cost(
+                                live, scene, probe_ids, probes.view_of(), probe_key, start, cand.position, rem,
+                            )?
                             nav_expansions += exp
                             if hit_lim { budget_exhausted = true }
                             let _ = nav_cache.insert(probe_key.clone(), c)
@@ -1229,10 +1398,9 @@ pub fn run_spots_query(
                         .Some(cached) => cached.to_owned()
                         .None => {
                             let rem = if query.nav_budget > nav_expansions { query.nav_budget - nav_expansions } else { 0u64 }
-                            let (c, exp, hit_lim) = match scene.walk_mesh {
-                                .Some(mesh) => mesh.path_cost(start, cand.position, rem)
-                                .None => (Option<f32>.None, 0u64, false)
-                            }
+                            let (c, exp, hit_lim) = spots_path_cost(
+                                live, scene, probe_ids, probes.view_of(), probe_key, start, cand.position, rem,
+                            )?
                             nav_expansions += exp
                             if hit_lim { budget_exhausted = true }
                             let _ = nav_cache.insert(probe_key.clone(), c)
@@ -1265,8 +1433,8 @@ pub fn run_spots_query(
                         if rays_used >= MAX_RAYS { budget_exhausted = true; break }
                         rays_used += 1u64
                         let (tpt, tid) = threats[ti]
-                        let hit = ray_blocker_indexed(
-                            shared_index, scene.terrain, eye, tpt,
+                        let hit = spots_blocker(
+                            live, shared_index, scene.terrain, eye, tpt,
                             actor_id, tid, layer, mask, terrain,
                         )
                         if hit is .Some(b) {
@@ -1293,8 +1461,8 @@ pub fn run_spots_query(
                         .Some("rayBudget")
                     } else {
                         rays_used += 1u64
-                        ray_blocker_indexed(
-                            shared_index, scene.terrain, eye, target_pt,
+                        spots_blocker(
+                            live, shared_index, scene.terrain, eye, target_pt,
                             actor_id, target_id, layer, mask, terrain,
                         )
                     }

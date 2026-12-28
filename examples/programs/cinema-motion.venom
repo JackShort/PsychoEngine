@@ -1,44 +1,26 @@
-// Pure-Venom authoring script converted from `examples/programs/cinema-motion.psy` (`caps: []`, `@deterministic`).
-// Preview a move over the subject without switching the up axis at the pole.
-// Input: build plus optional center, revision and render. No project edits.
-
-@derive(Copy, Eq, Show)
-pub struct SceneRig {
-    pub eye: Vec3
-    pub target: Vec3
-    pub fov: f32
-    pub sun: Vec3
-}
-
-@deterministic
-pub fn default_rig() -> SceneRig {
-    SceneRig {
-        eye: Vec3.new(0.0f32, 4.0f32, 10.0f32)
-        target: Vec3.new(0.0f32, 1.0f32, 0.0f32)
-        fov: 50.0f32
-        sun: Vec3.new(-0.5f32, 0.8f32, 0.4f32)
-    }
-}
-
-priv fn push_payload(mut out: std.bytes.Bytes) {
-    out.push_str("{\"script\":\"examples/programs/cinema-motion.venom\",\"name\":\"cinema-motion\",\"opCount\":1,\"entityCount\":0,\"routes\":[],\"calls\":[{\"op\":\"sequence.sample\",\"args\":{\"build\":\"build_0\",\"revision\":\"rev_0\",\"sequence\":{\"version\":1,\"fps\"")
-    out.push_str(":[24,1],\"aspect\":[8,5],\"shots\":[{\"id\":\"overhead\",\"range\":[0,24],\"camera\":\"camera\",\"startTick\":0,\"tracks\":{\"eye\":{\"keys\":[{\"frame\":0,\"value\":[-0.6,4,0]},{\"frame\":23,\"value\":[0.6,4,0]}]},\"target\":[0,1,0],\"roll\":{\"keys\":[{\"")
-    out.push_str("frame\":0,\"value\":0},{\"frame\":23,\"value\":0.09}]},\"focalMm\":32},\"stabilization\":{\"version\":1,\"mode\":\"transport\",\"up\":[0,0,-1]}}]},\"frames\":[0,11,12,23],\"width\":640,\"height\":400,\"measures\":[\"trajectory\"]}}]}")
-}
+// Pure-Venom parallel-transport overhead camera motion preview (`examples/programs/cinema-motion.venom`, `caps: []`, `@deterministic`).
+// Previews a 24-frame overhead sweep over `center` using parallel transport stabilization (`up: [0, 0, -1]`)
+// without flipping at the zenith pole, emitting `sequence.sample` + `film.estimate` or `film.preview`.
 
 @deterministic
 pub fn run(state: str, input: str) -> Result<str, str> {
     let _ = state
-    let cur = std.json.Cursor.new(input)
-    let seed = cur.u64_or("seed", 0u64) catch { _ => 0u64 }
-    let rig = default_rig()
-    let look = rig.target - rig.eye
-    let look_dist = look.length()
-    let sun_len = rig.sun.length()
-    let sun_dir = if sun_len > 0.0001f32 { rig.sun * (1.0f32 / sun_len) } else { Vec3.UP }
-    let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("{\"seed\":${seed},\"hasCamera\":false,\"camera\":{\"eye\":[${rig.eye.x},${rig.eye.y},${rig.eye.z}],\"target\":[${rig.target.x},${rig.target.y},${rig.target.z}],\"fov\":${rig.fov},\"distance\":${look_dist}},\"sunDir\":[${sun_dir.x},${sun_dir.y},${sun_dir.z}],\"plan\":")
-    push_payload(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+    let req = std.json.Value.parse(input) catch { _ => return .Err("invalid input JSON") }
+    let build = match req.get_view("build") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let rev = match req.get_view("revision") { .Some(v) => v.as_str() ?? "rev_0", .None => "rev_0" }
+    let render = match req.get_view("render") { .Some(v) => v.as_bool() ?? false, .None => false }
+    let center: Vec<f64> = match req.get_view("center") {
+        .Some(v) => (try std.json.decode<Vec<f64>>(std.json.encode(v.to_owned()))).ok() ?? [0.0, 1.0, 0.0]
+        .None => [0.0, 1.0, 0.0]
+    }
+    let x = if center.len() >= 1u64 { center[0u64] } else { 0.0 }
+    let y = if center.len() >= 2u64 { center[1u64] } else { 1.0 }
+    let z = if center.len() >= 3u64 { center[2u64] } else { 0.0 }
+
+    let tracks = "{\"eye\":{\"keys\":[{\"frame\":0,\"value\":[${x - 0.6},${y + 3.0},${z}]},{\"frame\":23,\"value\":[${x + 0.6},${y + 3.0},${z}]}]},\"target\":[${x},${y},${z}],\"roll\":{\"keys\":[{\"frame\":0,\"value\":0},{\"frame\":23,\"value\":0.09}]},\"focalMm\":32}"
+    let stab = "{\"version\":1,\"mode\":\"transport\",\"up\":[0,0,-1]}"
+    let seq = "{\"version\":1,\"fps\":[24,1],\"aspect\":[8,5],\"shots\":[{\"id\":\"overhead\",\"range\":[0,24],\"camera\":\"camera\",\"startTick\":0,\"tracks\":${tracks},\"stabilization\":${stab}}]}"
+    let cut_op = if render { "film.preview" } else { "film.estimate" }
+
+    .Ok("{\"script\":\"examples/programs/cinema-motion.venom\",\"center\":[${x},${y},${z}],\"render\":${render},\"calls\":[{\"op\":\"sequence.sample\",\"args\":{\"build\":${std.json.encode(build)},\"revision\":${std.json.encode(rev)},\"sequence\":${seq},\"frames\":[0,11,12,23],\"width\":640,\"height\":400,\"measures\":[\"trajectory\"]}},{\"op\":${std.json.encode(cut_op)},\"args\":{\"build\":${std.json.encode(build)},\"revision\":${std.json.encode(rev)},\"fps\":24,\"resolution\":[640,400],\"title\":\"Overhead\",\"sequence\":${seq}}}]}")
 }

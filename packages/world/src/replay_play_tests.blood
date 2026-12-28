@@ -1,0 +1,510 @@
+/// Real replay recording, progressive snapshot thinning, multi-part journal playback,
+/// and cross-version restore tests ported from `origin/main:crates/world/src/run/replay.rs`
+/// and `origin/main:crates/world/src/run/seen.rs`.
+namespace world
+
+priv struct ReplayTestRules {
+    /// Distinguishes "own" (`""`) vs "other version" (`"v2"`) simulation identity.
+    variant: str
+    /// If nonzero, throws a script error on this exact tick.
+    fail_tick: u32
+    /// If true, writes an extra divergent field `y: 1` into rules state.
+    diverge_state: bool
+    /// Accumulated horizontal movement from `moveX`.
+    x: f64
+}
+
+priv fn ReplayTestRules.new(variant: str, fail_tick: u32, diverge_state: bool) -> ReplayTestRules {
+    ReplayTestRules { variant: variant.clone(), fail_tick, diverge_state, x: 0.0f64 }
+}
+
+impl GameplayModule for ReplayTestRules {
+    fn abi_tag(m: ReplayTestRules) -> ScriptAbiTag {
+        ScriptAbiTag.new("replay_test_${m.variant}", "replay_test_v1_${m.variant}", SCRIPT_FLAG_DETERMINISTIC | SCRIPT_FLAG_HOT_RELOADABLE)
+    }
+    fn module_id(m: ReplayTestRules) -> str { "replay_test_${m.variant}" }
+    fn clone_module(m: ReplayTestRules) -> ReplayTestRules {
+        ReplayTestRules {
+            variant: m.variant.clone()
+            fail_tick: m.fail_tick
+            diverge_state: m.diverge_state
+            x: m.x
+        }
+    }
+    fn snapshot_state_json(m: ReplayTestRules) -> str {
+        let jb = JsonBuf.with_capacity(64u64)
+        jb.push_raw("{\"x\":")
+        jb.push_f64(m.x)
+        if m.diverge_state {
+            jb.push_raw(",\"y\":1")
+        }
+        jb.push_raw("}")
+        jb.into_str()
+    }
+    fn restore_state_json(mut m: ReplayTestRules, json: str) -> Result<(), ScriptError> {
+        let v = std.json.Value.parse(json) catch {
+            std.json.Bad { .. } => return .Err(.InvalidState { msg: "bad json" })
+        }
+        if v.get_view("x") is .Some(xv) {
+            if xv.as_f64() is .Some(f) { m.x = f }
+        }
+        .Ok(())
+    }
+    fn step(mut m: ReplayTestRules, mut ctx: HookCtx) -> Result<(), ScriptError> {
+        ctx.charge(1u64)?
+        if m.fail_tick > 0u32 && ctx.view.tick == m.fail_tick {
+            return .Err(.Runtime { msg: "here" })
+        }
+        let mv = ctx.view.controls.axis("moveX")
+        m.x += mv.to_f64() * 0.25f64
+        if ctx.view.tick % 10u32 == 0u32 {
+            ctx.event("pulse", "{\"tick\":${ctx.view.tick}}")
+        }
+        .Ok(())
+    }
+    fn on_world_timer(mut _m: ReplayTestRules, mut _ctx: HookCtx, _timer: TimerEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_world_message(mut _m: ReplayTestRules, mut _ctx: HookCtx, _msg: MessageEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_spawn(mut _m: ReplayTestRules, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_tick(mut _m: ReplayTestRules, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_trigger(mut _m: ReplayTestRules, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _h: TriggerHit) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_batch(mut _m: ReplayTestRules, _mn: str, mut _ctx: HookCtx, mut _rows: [BehaviorRow]) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_message(mut _m: ReplayTestRules, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _msg: MessageEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_timer(mut _m: ReplayTestRules, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _t: TimerEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_destroy(mut _m: ReplayTestRules, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+}
+
+priv fn replay_test_project(cache_seeks: Option<bool>) -> Project {
+    let g = Game.default("replay-game", "Replay Game")
+    g.seed = 7u32
+    g.tick_limit = 5000u32
+    g.cache_seeks = cache_seeks
+    let phys_cfg = PhysicsConfig.default()
+    let play = Play {
+        state_json: "{\"x\":0}"
+        physics: move phys_cfg
+        levels: .None
+        controls: ControlPlan.none()
+    }
+    g.play = .Some(move play)
+
+    let sc = SceneData.new("main")
+    let ball = Entity.new("ball", "Ball")
+    ball.transform.translation = [0.0f32, 3.0f32, 0.0f32]
+    let b = Body.default()
+    b.kind = .Dynamic
+    b.shape = .Sphere { radius: 0.5f32 }
+    b.mass = 1.0f32
+    ball.body = .Some(move b)
+    sc.entities.push(move ball)
+
+    let cam = Entity.new("camera", "Camera")
+    cam.transform.translation = [0.0f32, 4.0f32, 12.0f32]
+    cam.camera = .Some(CameraSpec { target: [0.0f32, 0.0f32, 0.0f32], fov: 45.0f32, near_meters: .None, far_meters: .None })
+    sc.entities.push(move cam)
+
+    Project.new(move g, move sc)
+}
+
+priv fn replay_make_run(variant: str, fail_tick: u32, diverge: bool) -> Run<ReplayTestRules, NoPlugins> needs { std.test.Asserts } {
+    replay_make_run_with_cache(variant, fail_tick, diverge, .None)
+}
+
+priv fn replay_make_run_with_cache(variant: str, fail_tick: u32, diverge: bool, cache_seeks: Option<bool>) -> Run<ReplayTestRules, NoPlugins> needs { std.test.Asserts } {
+    let p = replay_test_project(cache_seeks)
+    match Run.start(p, "", ReplayTestRules.new(variant, fail_tick, diverge), 7u32) {
+        .Ok(r) => move r
+        .Err(e) => {
+            std.test.assert_eq("start run", e, "")
+            let arc = Arcade.bare(Physics.default(), Terrain.default(), -1000.0f32, SdkStore.new("err"))
+            let sim = SimState.new(move arc, 7u32, 5000u32, 0u8)
+            let m = ReplayTestRules.new(variant, fail_tick, diverge)
+            Run {
+                simulation: "err"
+                state: sim.clone_state()
+                initial: move sim
+                inputs: Tape.new()
+                events: Vec.new<SimEvent>()
+                receipts: Vec.new<Receipt>()
+                cache: Vec.new<RunSnapshot<NoPlugins>>()
+                module: m.clone_module()
+                initial_module: move m
+                plugins: NoPlugins {}
+                initial_plugins: NoPlugins {}
+                walk: WalkGround.none()
+                is_game: false
+                template: .None
+                script_code: Vec.new<u8>()
+                horizon: 0u32
+                step_budget: DEFAULT_GAMEPLAY_MAX_STEPS
+                exchange: ProgressExchange.new()
+            }
+        }
+    }
+}
+
+priv fn replay_play(mut run: Run<ReplayTestRules, NoPlugins>, ticks: u32) needs { std.test.Asserts } {
+    for _ in 0u32..ticks {
+        let next = run.state.tick + 1u32
+        if next % 17u32 == 1u32 {
+            let dir = if (next / 17u32) % 2u32 == 0u32 { "1" } else { "-1" }
+            let cmd = Command.input("mv_${next}", next, 0u8, "{\"moveX\":${dir}}")
+            assert run.issue(move cmd) is .Ok(_)
+        }
+        assert run.step() is .Ok(_)
+    }
+}
+
+priv struct WholeRunSummary {
+    snapshot: str
+    digest: str
+    seen: str
+    events_count: u64
+    receipts_count: u64
+    recording_text: str
+    nearest: [u32; 3]
+}
+
+priv fn whole_summary(run: Run<ReplayTestRules, NoPlugins>) -> WholeRunSummary {
+    WholeRunSummary {
+        snapshot: run.snapshot_json()
+        digest: run.digest()
+        seen: run.seen()
+        events_count: run.events.len()
+        receipts_count: run.receipts.len()
+        recording_text: run.recording_text()
+        nearest: [run.nearest(60u32), run.nearest(120u32), run.nearest(126u32)]
+    }
+}
+
+priv fn assert_same_whole(label: str, a: WholeRunSummary, b: WholeRunSummary) needs { std.test.Asserts } {
+    std.test.assert_eq("${label} digest", a.digest, b.digest)
+    std.test.assert_eq("${label} seen", a.seen, b.seen)
+    std.test.assert_eq("${label} snapshot", a.snapshot, b.snapshot)
+    std.test.assert_eq("${label} events", a.events_count, b.events_count)
+    std.test.assert_eq("${label} receipts", a.receipts_count, b.receipts_count)
+    std.test.assert_eq("${label} recording", a.recording_text, b.recording_text)
+    std.test.assert_eq("${label} nearest[0]", a.nearest[0u64], b.nearest[0u64])
+    std.test.assert_eq("${label} nearest[1]", a.nearest[1u64], b.nearest[1u64])
+    std.test.assert_eq("${label} nearest[2]", a.nearest[2u64], b.nearest[2u64])
+}
+
+test "a_long_run_goes_back_to_any_tick_from_few_snapshots" {
+    let run = replay_make_run("", 0u32, false)
+    replay_play(mut run, 3200u32)
+
+    // Verify exact progressive snapshot thinning schedule matching `origin/main`!
+    let expected: [u32; 16] = [
+        120u32,
+        240u32, 480u32, 720u32, 960u32, 1200u32, 1440u32, 1680u32, 1920u32, 2160u32, 2400u32, 2640u32,
+        2760u32, 2880u32, 3000u32, 3120u32,
+    ]
+    std.test.assert_eq("cache len", run.cache.len(), 16u64)
+    for i in 0u64..16u64 {
+        std.test.assert_eq("cache[${i}]", run.cache[i].state.tick, expected[i])
+    }
+    std.test.assert_eq("nearest 100", run.nearest(100u32), 0u32)
+    std.test.assert_eq("nearest 200", run.nearest(200u32), 120u32)
+    std.test.assert_eq("nearest 700", run.nearest(700u32), 480u32)
+    std.test.assert_eq("nearest 3100", run.nearest(3100u32), 3000u32)
+
+    let fresh = replay_make_run("", 0u32, false)
+    replay_play(mut fresh, 1130u32)
+    assert run.seek(1130u32) is .Ok(_)
+    std.test.assert_eq("seek 1130 digest", run.digest(), fresh.digest())
+    std.test.assert_eq("seek 1130 snapshot", run.snapshot_json(), fresh.snapshot_json())
+
+    // From there on it keeps snapshots close together again.
+    replay_play(mut run, 200u32)
+    std.test.assert_eq("nearest 1329", run.nearest(1329u32), 1320u32)
+}
+
+test "a_replay_in_parts_ends_as_the_same_run" {
+    let old = replay_make_run("", 0u32, false)
+    replay_play(mut old, 130u32)
+    let full = old.full_recording()
+    // Verify text round-trip through `read_recording` with exact checksum parity!
+    let rec_text = old.recording_text()
+    let parsed = match read_recording(rec_text) {
+        .Ok(r) => move r
+        .Err(e) => { std.test.assert_eq("parse recording_text", e, ""); return }
+    }
+    assert parsed.is_intact()
+    std.test.assert_eq("roundtrip text", parsed.text(), rec_text)
+
+    let journal = old.stretch(0u32)
+    journal.seal()
+
+    // Test all three cases from `origin/main`: "own", "other version", and "journal" (without digest).
+    for case_idx in 0u32..3u32 {
+        let kind = if case_idx == 0u32 { "own" } else if case_idx == 1u32 { "other version" } else { "journal" }
+        let variant = if case_idx == 1u32 { "1" } else { "" }
+        let r = if case_idx == 2u32 { journal.clone() } else { full.clone() }
+        let new_base = replay_make_run(variant, 0u32, false)
+
+        let thread_counts = Vec.new<u64>()
+        if case_idx == 0u32 {
+            thread_counts.push(1u64)
+            thread_counts.push(3u64)
+            thread_counts.push(16u64)
+        } else {
+            thread_counts.push(3u64)
+        }
+
+        for ti in 0u64..thread_counts.len() {
+            let threads = thread_counts[ti]
+            std.sync.SimPool.with_threads(threads, || -> () {
+                let at_once = match new_base.fork_empty() { .Ok(x) => move x, .Err(_) => { assert false; return } }
+                assert at_once.restore_across(r.clone()) is .Ok(_)
+
+                let here = match new_base.fork_empty() { .Ok(x) => move x, .Err(_) => { assert false; return } }
+                replay_play(mut here, 30u32)
+                let before = whole_summary(here)
+
+                // Part-by-part replay stopping after EVERY tick!
+                let rp = match here.replay(r.clone()) { .Ok(x) => move x, .Err(_) => { assert false; return } }
+                let stops: u32 = 0u32
+                while true {
+                    let done = match rp.advance(|_t: u32| -> bool { true }) {
+                        .Ok(b) => b
+                        .Err(_) => { assert false; return }
+                    }
+                    if done { break }
+                    stops += 1u32
+                    let prog = rp.progress()
+                    std.test.assert_eq("${kind} progress tick", prog[0u64], stops)
+                    std.test.assert_eq("${kind} progress target", prog[1u64], 130u32)
+                }
+                assert !rp.spared()
+                let parts = match rp.finish() { .Ok(x) => move x, .Err(_) => { assert false; return } }
+
+                // Chunked multi-tick replay (25 ticks per chunk)
+                let chunk_rp = match here.replay(r.clone()) { .Ok(x) => move x, .Err(_) => { assert false; return } }
+                while true {
+                    let done = match chunk_rp.advance_n(25u32) {
+                        .Ok(b) => b
+                        .Err(_) => { assert false; return }
+                    }
+                    if done { break }
+                }
+                let chunked = match chunk_rp.finish() { .Ok(x) => move x, .Err(_) => { assert false; return } }
+
+                // Original `here` run MUST NOT have been modified at all!
+                assert_same_whole("${kind} untouched", whole_summary(here), before)
+
+                // Continue playing 60 more ticks in 12-tick blocks; all three must stay bit-exact!
+                for block in 0u32..5u32 {
+                    let want = whole_summary(at_once)
+                    assert_same_whole("${kind} t=${threads} b=${block} parts", whole_summary(parts), want)
+                    assert_same_whole("${kind} t=${threads} b=${block} chunked", whole_summary(chunked), want)
+                    replay_play(mut at_once, 12u32)
+                    replay_play(mut parts, 12u32)
+                    replay_play(mut chunked, 12u32)
+                }
+
+                // Seek backwards to 70 and forward to 190 on all three; must remain bit-exact!
+                assert at_once.seek(70u32) is .Ok(_) && at_once.seek(190u32) is .Ok(_)
+                assert parts.seek(70u32) is .Ok(_) && parts.seek(190u32) is .Ok(_)
+                assert chunked.seek(70u32) is .Ok(_) && chunked.seek(190u32) is .Ok(_)
+                let after_want = whole_summary(at_once)
+                assert_same_whole("${kind} seek parts", whole_summary(parts), after_want)
+                assert_same_whole("${kind} seek chunked", whole_summary(chunked), after_want)
+            })
+        }
+    }
+}
+
+test "a_replay_that_does_not_fit_changes_nothing" {
+    let old = replay_make_run("", 0u32, false)
+    replay_play(mut old, 90u32)
+    let r = old.full_recording()
+
+    // Case 1: script fails at tick 40 -> stops cleanly at tick 39, error starts with OTHER_VERSION
+    let run_fail = replay_make_run("fail40", 40u32, false)
+    let before_fail = whole_summary(run_fail)
+    let rp_fail = match run_fail.replay(r.clone()) { .Ok(x) => move x, .Err(_) => { assert false; return } }
+    let res_fail = rp_fail.advance(|_t: u32| -> bool { false })
+    std.test.assert_eq("fail progress[0]", rp_fail.progress()[0u64], 39u32)
+    std.test.assert_eq("fail progress[1]", rp_fail.progress()[1u64], 90u32)
+    match res_fail {
+        .Err(e) => assert e.starts_with(OTHER_VERSION)
+        .Ok(_) => assert false
+    }
+    assert_same_whole("fail untouched", whole_summary(run_fail), before_fail)
+
+    // Case 2: divergent state -> reaches tick 90, finish fails with OTHER_VERSION
+    let run_div = replay_make_run("div", 0u32, true)
+    let before_div = whole_summary(run_div)
+    let rp_div = match run_div.replay(r.clone()) { .Ok(x) => move x, .Err(_) => { assert false; return } }
+    assert rp_div.advance(|_t: u32| -> bool { false }) is .Ok(true)
+    std.test.assert_eq("div progress[0]", rp_div.progress()[0u64], 90u32)
+    match rp_div.finish() {
+        .Err(e) => assert e.starts_with(OTHER_VERSION)
+        .Ok(_) => assert false
+    }
+    assert_same_whole("div untouched", whole_summary(run_div), before_div)
+
+    // Case 3: calling finish before end fails
+    let run_early = replay_make_run("", 0u32, false)
+    let early = match run_early.replay(r.clone()) { .Ok(x) => move x, .Err(_) => { assert false; return } }
+    assert early.advance(|_t: u32| -> bool { true }) is .Ok(false)
+    assert early.finish() is .Err(_)
+
+    // Case 4: damaged recording rejected immediately
+    let damaged = r.clone()
+    damaged.seed += 1u32
+    match run_early.replay(damaged) {
+        .Err(e) => std.test.assert_eq("damaged error", e, "damaged_recording")
+        .Ok(_) => assert false
+    }
+}
+
+test "multi_part_journal_stretch_and_kept_snapshot_replay" {
+    let live = replay_make_run("", 0u32, false)
+    let parts = Vec.new<SavedRecording>()
+    let kept_mid: Option<RunSnapshot<NoPlugins>> = .None
+
+    // Play 150 ticks while saving 3 journal stretches (0..50, 50..100, 100..150)
+    let after: u32 = 0u32
+    for chunk in 0u32..3u32 {
+        replay_play(mut live, 50u32)
+        if chunk == 1u32 {
+            kept_mid = .Some(live.save_snapshot())
+        }
+        let st = live.stretch(after)
+        st.seal()
+        parts.push(move st)
+        after = live.state.tick
+    }
+    let kept_end = live.save_snapshot()
+    let full = live.full_recording()
+
+    // Replaying the 3 joined journal parts produces the exact same run!
+    let replayed = replay_make_run("", 0u32, false)
+    assert replayed.restore_parts(parts.view_of()) is .Ok(_)
+    std.test.assert_eq("parts tick", replayed.state.tick, 150u32)
+    std.test.assert_eq("parts digest", replayed.digest(), live.digest())
+    std.test.assert_eq("parts seen", replayed.seen(), live.seen())
+
+    // Replaying with `kept` snapshot at end spares the entire replay (`spared() == true`)
+    let fast_end = replay_make_run("", 0u32, false)
+    let rp_end = match fast_end.replay_with_kept(full.clone(), .Some(kept_end)) {
+        .Ok(x) => move x
+        .Err(_) => { assert false; return }
+    }
+    assert rp_end.spared()
+    std.test.assert_eq("spared progress", rp_end.progress()[0u64], 150u32)
+    let done_end = match rp_end.finish() { .Ok(x) => move x, .Err(_) => { assert false; return } }
+    std.test.assert_eq("spared digest", done_end.digest(), live.digest())
+
+    // Replaying with mid-run `kept` snapshot at tick 100 replays only ticks 101..150!
+    let fast_mid = replay_make_run("", 0u32, false)
+    let rp_mid = match fast_mid.replay_with_kept(full, kept_mid) {
+        .Ok(x) => move x
+        .Err(_) => { assert false; return }
+    }
+    assert !rp_mid.spared()
+    std.test.assert_eq("mid start", rp_mid.progress()[0u64], 100u32)
+    assert rp_mid.advance(|_t: u32| -> bool { false }) is .Ok(true)
+    let done_mid = match rp_mid.finish() { .Ok(x) => move x, .Err(_) => { assert false; return } }
+    std.test.assert_eq("mid digest", done_mid.digest(), live.digest())
+}
+
+test "live_cache_is_optional_without_changing_the_tape_or_save" {
+    // 1. Verify `from_texts` parsing of `cacheSeeks`: false -> .Some(false), true -> .Some(true),
+    //    omitted or null -> .None, non-bool -> rejected with an issue on `game.cacheSeeks`.
+    let parse_game = |extra: str| -> Reading {
+        let texts = ProjectTexts.new("{\"schema\":1,\"id\":\"replay\",\"name\":\"replay\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":100000,\"rules\":\"game\",\"terrain\":{},\"environment\":{\"vegetation\":0.0}${extra}}")
+        let _ = texts.scenes.insert("main", "{\"schema\":1,\"scene\":\"main\",\"entities\":[]}")
+        let _ = texts.scripts.insert("game", "")
+        read_project(texts)
+    }
+    let r_omitted = parse_game("")
+    assert r_omitted.issues.is_empty() && r_omitted.project.game.cache_seeks == .None
+    let r_null = parse_game(",\"cacheSeeks\":null")
+    assert r_null.issues.is_empty() && r_null.project.game.cache_seeks == .None
+    let r_false = parse_game(",\"cacheSeeks\":false")
+    assert r_false.issues.is_empty() && r_false.project.game.cache_seeks == .Some(false)
+    let r_true = parse_game(",\"cacheSeeks\":true")
+    assert r_true.issues.is_empty() && r_true.project.game.cache_seeks == .Some(true)
+    let r_bad = parse_game(",\"cacheSeeks\":\"no\"")
+    assert r_bad.issues.len() == 1u64
+    std.test.assert_eq("bad cacheSeeks path", r_bad.issues[0u64].path, "game.cacheSeeks")
+    std.test.assert_eq("bad cacheSeeks msg", r_bad.issues[0u64].message, "needs true or false")
+
+    // 2. 1:1 port of `origin/main:crates/world/src/run/replay.rs::live_cache_is_optional_without_changing_the_tape_or_save`.
+    let cached = replay_make_run("", 0u32, false)
+    let live = replay_make_run_with_cache("", 0u32, false, .Some(false))
+    std.test.assert_eq("same simulation", live.simulation, cached.simulation)
+    replay_play(mut cached, 375u32)
+    replay_play(mut live, 375u32)
+    let tape = cached.full_recording()
+    std.test.assert_eq("same recording", live.recording_text(), tape.text())
+    let saved_json = cached.snapshot_json()
+    let saved_snap = cached.save_snapshot()
+    std.test.assert_eq("same saved", live.snapshot_json(), saved_json)
+    std.test.assert_eq("cached nearest 350", cached.nearest(350u32), 240u32)
+    std.test.assert_eq("live nearest 350", live.nearest(350u32), 0u32)
+    assert live.cache.is_empty()
+
+    for tick in [252u32, 129u32, 4u32, 375u32] {
+        assert live.seek(tick) is .Ok(_)
+        std.test.assert_eq("live seek tick", live.state.tick, tick)
+        assert cached.seek(tick) is .Ok(_)
+        std.test.assert_eq("saved at ${tick}", live.snapshot_json(), cached.snapshot_json())
+        std.test.assert_eq("recording at ${tick}", live.recording_text(), cached.recording_text())
+        std.test.assert_eq("events len at ${tick}", live.events.len(), cached.events.len())
+        for ei in 0u64..live.events.len() {
+            std.test.assert_eq("ev tick", live.events[ei].tick, cached.events[ei].tick)
+            std.test.assert_eq("ev kind", live.events[ei].kind, cached.events[ei].kind)
+            std.test.assert_eq("ev detail", live.events[ei].detail, cached.events[ei].detail)
+        }
+    }
+    std.test.assert_eq("live recording unchanged", live.recording_text(), tape.text())
+
+    let replayed = replay_make_run_with_cache("", 0u32, false, .Some(false))
+    assert replayed.restore(tape.clone()) is .Ok(_)
+    std.test.assert_eq("replayed saved", replayed.snapshot_json(), saved_json)
+    assert replayed.cache.is_empty()
+
+    // A restored save is a different kind of checkpoint. It remains useful even if
+    // the player will never retain another state for seeking.
+    let loaded = replay_make_run_with_cache("", 0u32, false, .Some(false))
+    assert loaded.restore_from(tape.clone(), saved_snap.clone_snap(), cached.events.view_of(), cached.receipts.view_of()) is .Ok(_)
+    replay_play(mut loaded, 245u32)
+    replay_play(mut cached, 245u32)
+    std.test.assert_eq("loaded recording after 245", loaded.recording_text(), cached.recording_text())
+    std.test.assert_eq("loaded anchor cache len", loaded.cache.len(), 1u64)
+    std.test.assert_eq("loaded nearest 610", loaded.nearest(610u32), 375u32)
+    assert loaded.seek(375u32) is .Ok(_)
+    assert cached.seek(375u32) is .Ok(_)
+    std.test.assert_eq("loaded recording at 375", loaded.recording_text(), cached.recording_text())
+    let stretched = loaded.stretch(0u32)
+    std.test.assert_eq("stretch inputs len", stretched.inputs.len(), tape.inputs.len())
+    for ii in 0u64..tape.inputs.len() {
+        std.test.assert_eq("stretch input id", stretched.inputs[ii].id, tape.inputs[ii].id)
+        std.test.assert_eq("stretch input tick", stretched.inputs[ii].tick, tape.inputs[ii].tick)
+        std.test.assert_eq("stretch input json", stretched.inputs[ii].input_json, tape.inputs[ii].input_json)
+    }
+    std.test.assert_eq("loaded saved at 375", loaded.snapshot_json(), saved_json)
+    assert loaded.seek(110u32) is .Ok(_)
+    assert cached.seek(110u32) is .Ok(_)
+    std.test.assert_eq("loaded saved at 110", loaded.snapshot_json(), cached.snapshot_json())
+
+    // `replay_with_kept` also preserves the restored save anchor when `cacheSeeks: false`.
+    let kept_base = replay_make_run_with_cache("", 0u32, false, .Some(false))
+    let rp_kept = match kept_base.replay_with_kept(tape.clone(), .Some(saved_snap)) {
+        .Ok(x) => move x
+        .Err(_) => { assert false; return }
+    }
+    assert rp_kept.spared()
+    let kept_loaded = match rp_kept.finish() {
+        .Ok(x) => move x
+        .Err(_) => { assert false; return }
+    }
+    std.test.assert_eq("kept_loaded initial anchor len", kept_loaded.cache.len(), 1u64)
+    replay_play(mut kept_loaded, 245u32)
+    std.test.assert_eq("kept_loaded cache stays 1", kept_loaded.cache.len(), 1u64)
+    std.test.assert_eq("kept_loaded nearest 610", kept_loaded.nearest(610u32), 375u32)
+    assert kept_loaded.seek(375u32) is .Ok(_)
+    std.test.assert_eq("kept_loaded saved at 375", kept_loaded.snapshot_json(), saved_json)
+}

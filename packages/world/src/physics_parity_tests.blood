@@ -1,0 +1,676 @@
+/// Comprehensive 1:1 Physics Features & Multithreading Parity Test Suite
+/// (`origin/main:crates/world/src/physics/**` parity + `1T == 2T == 4T == 8T` bit-exact determinism).
+namespace world
+
+priv fn parity_box(kind: BodyKind, hx: f32, hy: f32, hz: f32) -> Body {
+    let b = Body.default()
+    b.kind = kind
+    b.shape = .Box { half_extents: [hx, hy, hz] }
+    b
+}
+
+priv fn parity_sphere(kind: BodyKind, radius: f32) -> Body {
+    let b = Body.default()
+    b.kind = kind
+    b.shape = .Sphere { radius }
+    b
+}
+
+priv fn parity_cylinder(kind: BodyKind, radius: f32, half_height: f32) -> Body {
+    let b = Body.default()
+    b.kind = kind
+    b.shape = .Cylinder { radius, half_height, center: [0.0f32, 0.0f32, 0.0f32], axis: UPWARD_AXIS }
+    b
+}
+
+priv fn parity_cone(kind: BodyKind, radius: f32, half_height: f32) -> Body {
+    let b = Body.default()
+    b.kind = kind
+    b.shape = .Cone { radius, half_height, center: [0.0f32, 0.0f32, 0.0f32], axis: UPWARD_AXIS }
+    b
+}
+
+priv fn parity_flat_terrain() -> Terrain {
+    let t = Terrain.default()
+    t.form = .Void
+    t
+}
+
+priv fn parity_step_n(mut w: Physics, terrain: Terrain, ticks: u64) {
+    for _ in 0u64..ticks {
+        assert w.step(terrain, 0.0f32) is .Ok(_)
+    }
+}
+
+priv fn parity_fp_under_threads(threads: u64, build: || -> Physics, terrain: Terrain, ticks: u64) -> str {
+    std.sync.SimPool.with_threads<str>(threads, || -> str {
+        let w = build()
+        for _ in 0u64..ticks {
+            let _ = w.step(terrain, 0.0f32)
+        }
+        w.fingerprint()
+    })
+}
+
+// ============================================================================
+// 1. CCD (Continuous Collision Detection) Anti-Tunneling & Parallel Sub-Islands
+// ============================================================================
+
+test "ccd stops fast dynamic ball at thin wall while non-ccd tunnels through" {
+    let terrain = parity_flat_terrain()
+    let wall = parity_box(.Static, 0.05f32, 5.0f32, 5.0f32)
+    wall.restitution = 0.5f32
+
+    // With CCD enabled: 200 m/s ball moves 3.33 m/tick across a 0.1 m wall at x = 1.0
+    let w_ccd = Physics.default()
+    w_ccd.config.gravity = [0.0f32, 0.0f32, 0.0f32]
+    assert w_ccd.insert("wall", wall, [1.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    let bullet = parity_sphere(.Dynamic, 0.15f32)
+    bullet.ccd = true
+    bullet.restitution = 0.5f32
+    bullet.velocity = [200.0f32, 0.0f32, 0.0f32]
+    assert w_ccd.insert("ball", bullet, [0.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    assert w_ccd.step(terrain, 0.0f32) is .Ok(_)
+
+    let .Some(bp) = w_ccd.pose("ball") else { assert false; return }
+    assert bp.translation[0u64] < 1.0f32
+    assert bp.velocity[0u64] < 0.0f32
+    let saw_wall = false
+    for i in 0u64..w_ccd.events.len() {
+        if w_ccd.events[i].a == "ball" && w_ccd.events[i].b == "wall" { saw_wall = true }
+    }
+    assert saw_wall
+
+    // Without CCD: ball teleports straight past the thin wall in one tick
+    let w_no = Physics.default()
+    w_no.config.gravity = [0.0f32, 0.0f32, 0.0f32]
+    assert w_no.insert("wall", wall, [1.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    let fast = parity_sphere(.Dynamic, 0.15f32)
+    fast.ccd = false
+    fast.velocity = [200.0f32, 0.0f32, 0.0f32]
+    assert w_no.insert("ball", fast, [0.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    assert w_no.step(terrain, 0.0f32) is .Ok(_)
+    let .Some(np) = w_no.pose("ball") else { assert false; return }
+    assert np.translation[0u64] > 2.0f32
+}
+
+test "ccd parallel independent sub-islands are bit-exact across 1T, 2T, 4T, 8T" {
+    let terrain = parity_flat_terrain()
+    let build = || -> Physics {
+        let cfg = PhysicsConfig.default()
+        cfg.gravity = [0.0f32, 0.0f32, 0.0f32]
+        let .Ok(w) = Physics.new(move cfg) else { return Physics.default() }
+        let wall = parity_box(.Static, 0.05f32, 3.0f32, 3.0f32)
+        wall.restitution = 0.6f32
+        for k in 0u64..8u64 {
+            let z = k.to_f32() * 10.0f32
+            let _ = w.insert("w${k}", wall, [1.5f32, 0.0f32, z], IDENTITY_QUAT)
+            let b = parity_sphere(.Dynamic, 0.15f32)
+            b.ccd = true
+            b.restitution = 0.6f32
+            b.velocity = [160.0f32 + k.to_f32() * 10.0f32, 0.0f32, 0.0f32]
+            let _ = w.insert("b${k}", b, [0.0f32, 0.0f32, z], IDENTITY_QUAT)
+        }
+        w
+    }
+    let fp1 = parity_fp_under_threads(1u64, build, terrain, 10u64)
+    let fp2 = parity_fp_under_threads(2u64, build, terrain, 10u64)
+    let fp4 = parity_fp_under_threads(4u64, build, terrain, 10u64)
+    let fp8 = parity_fp_under_threads(8u64, build, terrain, 10u64)
+    assert fp1 == fp2 && fp1 == fp4 && fp1 == fp8
+}
+
+// ============================================================================
+// 2. Cylinders, Cones, Compounds, Queries & Buoyancy
+// ============================================================================
+
+test "cylinders and cones settle upright, stack, respond to queries and float in water" {
+    let terrain = Terrain.flat(0.0f32)
+    let w = Physics.default()
+    let cyl = parity_cylinder(.Dynamic, 0.4f32, 0.6f32)
+    let cone = parity_cone(.Dynamic, 0.5f32, 0.7f32)
+    assert w.insert("cyl", cyl, [-2.0f32, 1.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    assert w.insert("cone", cone, [2.0f32, 1.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+
+    // Compound combining cylinder + cone + tilted cylinder with per-part surfaces
+    let parts = Vec.new<Shape>()
+    parts.push(.Cylinder { radius: 0.3f32, half_height: 0.4f32, center: [0.0f32, -0.4f32, 0.0f32], axis: UPWARD_AXIS })
+    parts.push(.Cone { radius: 0.3f32, half_height: 0.4f32, center: [0.0f32, 0.4f32, 0.0f32], axis: UPWARD_AXIS })
+    let comp = Body.default()
+    comp.kind = .Static
+    comp.shape = .Compound { parts: move parts }
+    comp.surface = .Some("iron")
+    comp.part_surfaces.push(.Some("steel"))
+    comp.part_surfaces.push(.None)
+    assert w.insert("totem", comp, [0.0f32, 1.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+
+    parity_step_n(mut w, terrain, 90u64)
+    let .Some(cp) = w.pose("cyl") else { assert false; return }
+    let .Some(kp) = w.pose("cone") else { assert false; return }
+    assert std.f32.abs(cp.translation[1u64] - 0.6f32) < 0.03f32
+    assert std.f32.abs(kp.translation[1u64] - 0.7f32) < 0.04f32
+
+    // Raycast against cylinder cap and lateral wall
+    let .Ok(hits_cyl) = w.query(terrain, .Ray {
+        origin: [-4.0f32, 0.6f32, 0.0f32], direction: [1.0f32, 0.0f32, 0.0f32], distance: 10.0f32, filter: QueryFilter.default()
+    }) else { assert false; return }
+    assert !hits_cyl.is_empty() && hits_cyl[0u64].id == "cyl"
+    assert std.f32.abs(hits_cyl[0u64].distance - 1.6f32) < 0.05f32
+
+    // Raycast against compound part 0 (override "steel") and part 1 (fallback "iron")
+    let .Ok(h0) = w.query(terrain, .Ray {
+        origin: [-1.0f32, 0.6f32, 0.0f32], direction: [1.0f32, 0.0f32, 0.0f32], distance: 5.0f32, filter: QueryFilter.default()
+    }) else { assert false; return }
+    assert !h0.is_empty() && h0[0u64].id == "totem" && h0[0u64].part == .Some(0u16) && h0[0u64].surface == .Some("steel")
+
+    let .Ok(h1) = w.query(terrain, .Ray {
+        origin: [-1.0f32, 1.25f32, 0.0f32], direction: [1.0f32, 0.0f32, 0.0f32], distance: 5.0f32, filter: QueryFilter.default()
+    }) else { assert false; return }
+    assert !h1.is_empty() && h1[0u64].id == "totem" && h1[0u64].part == .Some(1u16) && h1[0u64].surface == .Some("iron")
+
+    // Buoyant cylinder rises in water
+    let sea = Terrain.flat(-10.0f32)
+    sea.water = .Sea
+    let wb = Physics.default()
+    let buoy = parity_cylinder(.Dynamic, 0.4f32, 0.5f32)
+    buoy.buoyancy = 3.0f32
+    assert wb.insert("buoy", buoy, [0.0f32, -2.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    for _ in 0u64..30u64 { assert wb.step(sea, 0.0f32) is .Ok(_) }
+    let .Some(bp) = wb.pose("buoy") else { assert false; return }
+    assert bp.translation[1u64] > -1.8f32 && bp.velocity[1u64] > 0.0f32
+}
+
+// ============================================================================
+// 3. Planar 2D Physics (Plane.Xy and Plane.Xz)
+// ============================================================================
+
+test "planar Xy preserves sprite depth, stacks boxes, solves 2D hinges and rejects 3D shapes" {
+    let terrain = parity_flat_terrain()
+    let cfg = PhysicsConfig.default()
+    cfg.plane = .Some(.Xy)
+    let .Ok(w) = Physics.new(move cfg) else { assert false; return }
+
+    let floor = parity_box(.Static, 10.0f32, 0.5f32, 1.0f32)
+    assert w.insert("floor", floor, [0.0f32, -0.5f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    let box_a = parity_box(.Dynamic, 0.5f32, 0.5f32, 0.5f32)
+    // Put at non-zero z depth = 3.25 — planar XY must preserve exact Z while still colliding in XY!
+    assert w.insert("a", box_a, [0.0f32, 2.0f32, 3.25f32], IDENTITY_QUAT) is .Ok(_)
+    // Rejects cylinder, out-of-plane velocity, and wheel actions
+    assert w.insert("bad_cyl", parity_cylinder(.Dynamic, 0.5f32, 0.5f32), [0.0f32, 5.0f32, 0.0f32], IDENTITY_QUAT) is .Err(_)
+    assert w.apply("a", .Velocity { v: [0.0f32, 0.0f32, 1.0f32] }) is .Err(_)
+    assert w.apply("a", .Wheel { wheel: Wheel.default() }) is .Err(_)
+
+    // Planar hinge about Z normal works; ConeTwist is rejected
+    let anchor_b = parity_box(.Static, 0.2f32, 0.2f32, 0.2f32)
+    let pend = parity_box(.Dynamic, 0.5f32, 0.2f32, 0.2f32)
+    assert w.insert("pin", anchor_b, [5.0f32, 4.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    assert w.insert("pend", pend, [6.0f32, 4.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    let hj = Joint.default("pend", "pin")
+    hj.anchor_a = [-1.0f32, 0.0f32, 0.0f32]
+    hj.kind = .Hinge {
+        axis_a: [0.0f32, 0.0f32, 1.0f32], axis_b: [0.0f32, 0.0f32, 1.0f32]
+        motor_speed: 0.0f32, max_torque: 0.0f32, limits: .None, spring: .None
+    }
+    assert w.add_joint(move hj) is .Ok(_)
+    let bad_ct = Joint.default("pend", "pin")
+    bad_ct.kind = .ConeTwist {
+        axis_a: [0.0f32, 1.0f32, 0.0f32], axis_b: [0.0f32, 1.0f32, 0.0f32]
+        swing: 0.5f32, twist: .None, spring: .None, target: .None
+    }
+    assert w.add_joint(move bad_ct) is .Err(_)
+
+    parity_step_n(mut w, terrain, 90u64)
+    let .Some(pa) = w.pose("a") else { assert false; return }
+    assert std.f32.abs(pa.translation[1u64] - 0.5f32) < 0.03f32
+    assert pa.translation[2u64] == 3.25f32
+    assert pa.velocity[2u64] == 0.0f32
+    let .Some(pp) = w.pose("pend") else { assert false; return }
+    assert pp.translation[1u64] < 3.9f32 && pp.translation[2u64] == 0.0f32
+}
+
+test "planar Xz suppresses vertical gravity and slides purely in horizontal plane" {
+    let terrain = parity_flat_terrain()
+    let cfg = PhysicsConfig.default()
+    cfg.plane = .Some(.Xz)
+    let .Ok(w) = Physics.new(move cfg) else { assert false; return }
+    let puck = parity_sphere(.Dynamic, 0.5f32)
+    puck.velocity = [3.0f32, 0.0f32, -2.0f32]
+    assert w.insert("puck", puck, [0.0f32, 7.5f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    parity_step_n(mut w, terrain, 30u64)
+    let .Some(p) = w.pose("puck") else { assert false; return }
+    assert p.translation[1u64] == 7.5f32
+    assert p.translation[0u64] > 1.0f32 && p.translation[2u64] < -0.5f32
+}
+
+// ============================================================================
+// 4. Wheels (Suspension, Drive, Brake, Equal-and-Opposite Reaction)
+// ============================================================================
+
+test "four-wheel vehicle settles on suspension, accelerates with drive and brakes" {
+    let terrain = Terrain.flat(0.0f32)
+    let w = Physics.default()
+    let chassis = parity_box(.Dynamic, 0.8f32, 0.25f32, 1.5f32)
+    chassis.mass = 400.0f32
+    chassis.can_sleep = false
+    assert w.insert("car", chassis, [0.0f32, 0.65f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+
+    let mounts: [[f32; 3]; 4] = [
+        [-0.75f32, -0.15f32, -1.2f32],
+        [0.75f32, -0.15f32, -1.2f32],
+        [-0.75f32, -0.15f32, 1.2f32],
+        [0.75f32, -0.15f32, 1.2f32],
+    ]
+    for tick in 0u64..45u64 {
+        for m in 0u64..4u64 {
+            let wh = Wheel.default()
+            wh.mount = mounts[m]
+            wh.radius = 0.3f32
+            wh.rest_length = 0.4f32
+            wh.stiffness = 12000.0f32
+            wh.damping = 1800.0f32
+            wh.friction = 1.2f32
+            if tick >= 20u64 && tick < 35u64 { wh.drive = 1500.0f32 }
+            if tick >= 35u64 { wh.brake = 2500.0f32 }
+            assert w.apply("car", .Wheel { wheel: wh }) is .Ok(_)
+        }
+        assert w.step(terrain, 0.0f32) is .Ok(_)
+    }
+    let .Some(cp) = w.pose("car") else { assert false; return }
+    assert cp.wheels.len() == 4u64
+    assert cp.grounded
+    assert cp.translation[1u64] > 0.35f32
+    assert cp.translation[2u64] < -0.1f32
+    for wi in 0u64..4u64 {
+        assert cp.wheels[wi].hit is .Some(_)
+        assert cp.wheels[wi].compression > 0.0f32
+    }
+}
+
+// ============================================================================
+// 5. Surfaces, Barycentric UVs, Hit Regions & Subtick Queries
+// ============================================================================
+
+test "mesh per-triangle surfaces, barycentric UVs, hit regions and subtick interpolation" {
+    let terrain = parity_flat_terrain()
+    let w = Physics.default()
+
+    // Two-triangle quad on Y = 0 with per-triangle surfaces and per-vertex UVs
+    let verts = Vec.new<[f32; 3]>()
+    verts.push([0.0f32, 0.0f32, 0.0f32])
+    verts.push([2.0f32, 0.0f32, 0.0f32])
+    verts.push([2.0f32, 0.0f32, 2.0f32])
+    verts.push([0.0f32, 0.0f32, 2.0f32])
+    let tris = Vec.new<[u16; 3]>()
+    tris.push([0u16, 2u16, 1u16])
+    tris.push([0u16, 3u16, 2u16])
+    let pad = Body.default()
+    pad.kind = .Static
+    pad.shape = .Mesh { vertices: move verts, triangles: move tris }
+    pad.surfaces.push("wood")
+    pad.surfaces.push("stone")
+    pad.triangle_surfaces.push(0u16)
+    pad.triangle_surfaces.push(1u16)
+    pad.uvs.push([0.0f32, 0.0f32])
+    pad.uvs.push([1.0f32, 0.0f32])
+    pad.uvs.push([1.0f32, 1.0f32])
+    pad.uvs.push([0.0f32, 1.0f32])
+    assert w.insert("pad", pad, [0.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+
+    // Hit triangle 0 at (1.5, 0, 0.5) -> uv = (0.75, 0.25), surface = "wood"
+    let .Ok(h_wood) = w.query(terrain, .Ray {
+        origin: [1.5f32, 2.0f32, 0.5f32], direction: [0.0f32, -1.0f32, 0.0f32], distance: 5.0f32, filter: QueryFilter.default()
+    }) else { assert false; return }
+    assert !h_wood.is_empty() && h_wood[0u64].surface == .Some("wood") && h_wood[0u64].triangle == .Some(0u32)
+    let .Some(uv0) = h_wood[0u64].uv else { assert false; return }
+    assert std.f32.abs(uv0[0u64] - 0.75f32) < 0.002f32 && std.f32.abs(uv0[1u64] - 0.25f32) < 0.002f32
+
+    // Hit triangle 1 at (0.5, 0, 1.5) -> uv = (0.25, 0.75), surface = "stone"
+    let .Ok(h_stone) = w.query(terrain, .Ray {
+        origin: [0.5f32, 2.0f32, 1.5f32], direction: [0.0f32, -1.0f32, 0.0f32], distance: 5.0f32, filter: QueryFilter.default()
+    }) else { assert false; return }
+    assert !h_stone.is_empty() && h_stone[0u64].surface == .Some("stone") && h_stone[0u64].triangle == .Some(1u32)
+    let .Some(uv1) = h_stone[0u64].uv else { assert false; return }
+    assert std.f32.abs(uv1[0u64] - 0.25f32) < 0.002f32 && std.f32.abs(uv1[1u64] - 0.75f32) < 0.002f32
+
+    // Animated Hit Regions with replace_body = true
+    let hero_body = Body.default()
+    hero_body.kind = .Kinematic
+    hero_body.shape = .Capsule { radius: 0.4f32, half_height: 0.6f32 }
+    assert w.insert("hero", hero_body, [10.0f32, 1.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+
+    let regs = Vec.new<HitRegion>()
+    regs.push(HitRegion {
+        name: "head", bone: "Head", shape: .Sphere { radius: 0.2f32 }
+        offset: [0.0f32, 0.0f32, 0.0f32], rotation: IDENTITY_QUAT
+        inherit_scale: false, surface: .Some("flesh"), layer: .None
+    })
+    let link = HitRegionLink {
+        actor: "hero", layer: 1u32, replace_body: true, surface: .None, regions: move regs
+    }
+    assert link.validate() is .Ok(_)
+    let bones = pe_codec.SortedMap.new<BoneTransform>()
+    let _ = bones.insert("Head", BoneTransform {
+        translation: [10.0f32, 1.7f32, 0.0f32], rotation: IDENTITY_QUAT
+        matrix: [0.0f32; 16], visible: true, socket: false
+    })
+    let posed = Vec.new<ActorRegions>()
+    posed.push(link.pose_regions([10.0f32, 1.0f32, 0.0f32], IDENTITY_QUAT, bones))
+
+    let f_reg = QueryFilter.default()
+    f_reg.hit_regions = true
+    // Ray through head hits the posed region
+    let .Ok(hr) = w.query_with_hit_regions(terrain, .Ray {
+        origin: [8.0f32, 1.7f32, 0.0f32], direction: [1.0f32, 0.0f32, 0.0f32], distance: 5.0f32, filter: f_reg.clone_filter()
+    }, posed.view_of()) else { assert false; return }
+    assert !hr.is_empty() && hr[0u64].id == "hero" && hr[0u64].hit_region == .Some("head") && hr[0u64].bone == .Some("Head") && hr[0u64].surface == .Some("flesh")
+
+    // Ray through lower torso misses when replace_body = true & hit_regions = true, but hits capsule when hit_regions = false
+    let .Ok(miss_torso) = w.query_with_hit_regions(terrain, .Ray {
+        origin: [8.0f32, 0.6f32, 0.0f32], direction: [1.0f32, 0.0f32, 0.0f32], distance: 5.0f32, filter: f_reg.clone_filter()
+    }, posed.view_of()) else { assert false; return }
+    assert miss_torso.is_empty()
+    let .Ok(hit_cap) = w.query(terrain, .Ray {
+        origin: [8.0f32, 0.6f32, 0.0f32], direction: [1.0f32, 0.0f32, 0.0f32], distance: 5.0f32, filter: QueryFilter.default()
+    }) else { assert false; return }
+    assert !hit_cap.is_empty() && hit_cap[0u64].id == "hero" && hit_cap[0u64].hit_region is .None
+
+    // Subtick interpolation: move kinematic sphere from x = 0 to x = 2 in one tick
+    let runner = parity_sphere(.Kinematic, 0.25f32)
+    assert w.insert("runner", runner, [0.0f32, 5.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    assert w.apply("runner", .KinematicTarget { translation: [2.0f32, 5.0f32, 0.0f32], rotation: IDENTITY_QUAT }) is .Ok(_)
+    assert w.step(terrain, 0.0f32) is .Ok(_)
+
+    // Ray at x = 1.0 misses at current pose (x = 2.0), HITS at subtick = 0.5 (x = 1.0)!
+    let f_now = QueryFilter.default()
+    let .Ok(miss_now) = w.query(terrain, .Ray {
+        origin: [1.0f32, 5.0f32, -2.0f32], direction: [0.0f32, 0.0f32, 1.0f32], distance: 4.0f32, filter: move f_now
+    }) else { assert false; return }
+    assert miss_now.is_empty()
+
+    let f_mid = QueryFilter.default()
+    f_mid.subtick = .Some(0.5f32)
+    let .Ok(hit_mid) = w.query(terrain, .Ray {
+        origin: [1.0f32, 5.0f32, -2.0f32], direction: [0.0f32, 0.0f32, 1.0f32], distance: 4.0f32, filter: move f_mid
+    }) else { assert false; return }
+    assert !hit_mid.is_empty() && hit_mid[0u64].id == "runner"
+
+    // Explicit `query_subtick` with previous map & invalid alpha check
+    let prev = pe_codec.SortedMap.new<([f32; 3], [f32; 4])>()
+    let _ = prev.insert("runner", ([0.0f32, 5.0f32, 0.0f32], IDENTITY_QUAT))
+    let .Ok(hit_sub) = w.query_subtick(terrain, .Ray {
+        origin: [1.0f32, 5.0f32, -2.0f32], direction: [0.0f32, 0.0f32, 1.0f32], distance: 4.0f32, filter: QueryFilter.default()
+    }, 0.5, prev, .None) else { assert false; return }
+    assert !hit_sub.is_empty() && hit_sub[0u64].id == "runner"
+    assert w.query_subtick(terrain, .Ray {
+        origin: [1.0f32, 5.0f32, -2.0f32], direction: [0.0f32, 0.0f32, 1.0f32], distance: 4.0f32, filter: QueryFilter.default()
+    }, 1.5, prev, .None) is .Err(_)
+}
+
+// ============================================================================
+// 6. Live Joint Edits & Readings + Complete Ragdoll Links & Drives
+// ============================================================================
+
+test "live joint edits, readings, retuning and removal match origin/main" {
+    let terrain = parity_flat_terrain()
+    let w = Physics.default()
+    assert w.insert("base", parity_box(.Static, 0.5f32, 0.5f32, 0.5f32), [0.0f32, 3.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    assert w.insert("arm", parity_box(.Dynamic, 0.5f32, 0.15f32, 0.15f32), [1.0f32, 3.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+
+    let j = Joint.default("arm", "base")
+    j.id = .Some("elbow")
+    j.anchor_a = [-1.0f32, 0.0f32, 0.0f32]
+    j.kind = .Hinge {
+        axis_a: [0.0f32, 0.0f32, 1.0f32], axis_b: [0.0f32, 0.0f32, 1.0f32]
+        motor_speed: 2.0f32, max_torque: 50.0f32, limits: .Some([-1.5f32, 1.5f32]), spring: .None
+    }
+    let .Ok(ji) = w.add_joint(move j) else { assert false; return }
+    assert w.joint_index("elbow") == .Some(ji)
+
+    parity_step_n(mut w, terrain, 20u64)
+    let .Some(rd) = w.joint_reading(ji) else { assert false; return }
+    assert rd.enabled && match rd.angle { .Some(ang) => ang > 0.05f32, .None => false }
+    let named = w.named_joints()
+    assert named.contains("elbow")
+
+    // Live tune via JSON patch (`motorSpeed`, `enabled`, `anchorA`)
+    let .Ok(patch) = (try std.json.decode<std.json.Value>("{\"motorSpeed\":-3.0,\"maxTorque\":80.0}")) else { assert false; return }
+    assert w.tune("elbow", patch) is .Ok(_)
+    assert w.set_joint_enabled(ji, false) is .Ok(_)
+    assert !w.config.joints[ji].enabled
+    assert w.set_joint_enabled(ji, true) is .Ok(_)
+    assert w.set_joint_anchors(ji, [-0.8f32, 0.0f32, 0.0f32], [0.2f32, 0.0f32, 0.0f32]) is .Ok(_)
+    assert w.remove_joint_by_id("elbow") is .Ok(_)
+    assert w.joint_index("elbow") is .None
+}
+
+test "ragdoll assemble, install, link, enter, drive, pose and exit lifecycle" {
+    let terrain = Terrain.flat(0.0f32)
+    let bones = Vec.new<Bone>()
+    bones.push(Bone { name: "Hips", parent: .None, translation: [0.0f32, 1.0f32, 0.0f32], rotation: IDENTITY_QUAT })
+    bones.push(Bone { name: "Spine", parent: .Some(0u64), translation: [0.0f32, 1.2f32, 0.0f32], rotation: IDENTITY_QUAT })
+    bones.push(Bone { name: "Head", parent: .Some(1u64), translation: [0.0f32, 1.55f32, 0.0f32], rotation: IDENTITY_QUAT })
+    bones.push(Bone { name: "LeftUpLeg", parent: .Some(0u64), translation: [0.1f32, 0.9f32, 0.0f32], rotation: IDENTITY_QUAT })
+    bones.push(Bone { name: "LeftLeg", parent: .Some(3u64), translation: [0.1f32, 0.5f32, 0.0f32], rotation: IDENTITY_QUAT })
+    bones.push(Bone { name: "RightUpLeg", parent: .Some(0u64), translation: [-0.1f32, 0.9f32, 0.0f32], rotation: IDENTITY_QUAT })
+    bones.push(Bone { name: "RightLeg", parent: .Some(5u64), translation: [-0.1f32, 0.5f32, 0.0f32], rotation: IDENTITY_QUAT })
+
+    let opts = RagdollOptions.default()
+    opts.prefix = "hero"
+    opts.group = 7u32
+    let .Ok(doll) = Ragdoll.assemble(bones.view_of(), opts) else { assert false; return }
+    let link = doll.link("actor_hero")
+    assert link.validate() is .Ok(_)
+    assert !link.node_regions().is_empty()
+
+    let cfg = PhysicsConfig.default()
+    cfg.ragdolls.push(link.clone_link())
+    let .Ok(w) = Physics.new(move cfg) else { assert false; return }
+    assert doll.install(mut w, [0.0f32, 1.0f32, 0.0f32], IDENTITY_QUAT, false) is .Ok(_)
+    assert !doll.active(w)
+
+    let target_poses = Vec.new<([f32; 3], [f32; 4])>()
+    for i in 0u64..bones.len() {
+        let bt = bones[i].translation
+        target_poses.push(([bt[0u64], bt[1u64] + 1.0f32, bt[2u64]], bones[i].rotation))
+    }
+    assert doll.enter(mut w, target_poses.view_of(), .None) is .Ok(_)
+    assert doll.active(w)
+
+    let drv = RagdollDrive { frequency: 8.0f32, damping_ratio: 0.9f32, max_acceleration: 200.0f32 }
+    assert doll.drive(mut w, .Some((target_poses.view_of(), drv))) is .Ok(_)
+    parity_step_n(mut w, terrain, 20u64)
+
+    let .Ok(live_pose) = doll.pose(w) else { assert false; return }
+    assert live_pose.len() == doll.parts.len()
+    assert doll.drive(mut w, .None) is .Ok(_)
+    assert doll.exit(mut w) is .Ok(_)
+    assert !doll.active(w)
+}
+
+// ============================================================================
+// 7. State Reload / Checkpoint (`from_snapshot_json`) & Validation
+// ============================================================================
+
+test "checkpoint snapshot_json -> from_snapshot_json is byte-exact and continues identically" {
+    let terrain = Terrain.flat(0.0f32)
+    let cfg = PhysicsConfig.default()
+    cfg.terrain_surface = .Some("grass")
+    let hr_list = Vec.new<HitRegion>()
+    hr_list.push(HitRegion {
+        name: "core", bone: "Root", shape: .Sphere { radius: 0.25f32 }
+        offset: [0.0f32, 0.1f32, 0.0f32], rotation: IDENTITY_QUAT
+        inherit_scale: false, surface: .Some("armor"), layer: .None
+    })
+    cfg.hit_regions.push(HitRegionLink {
+        actor: "box1", layer: 1u32, replace_body: false, surface: .None, regions: move hr_list
+    })
+    let .Ok(w) = Physics.new(move cfg) else { assert false; return }
+
+    let b1 = parity_box(.Dynamic, 0.5f32, 0.5f32, 0.5f32)
+    b1.surface = .Some("crate")
+    let b2 = parity_cylinder(.Dynamic, 0.4f32, 0.5f32)
+    assert w.insert("box1", b1, [0.0f32, 0.6f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    assert w.insert("cyl1", b2, [0.0f32, 1.8f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    let j = Joint.default("cyl1", "box1")
+    j.id = .Some("tie")
+    j.kind = .Distance { distance: 1.2f32, spring: .Some(Spring { stiffness: 100.0f32, damping: 10.0f32, rest: 0.0f32, max_force: 0.0f32 }) }
+    assert w.add_joint(move j) is .Ok(_)
+
+    // Run 25 ticks so contact events, warm-start contact impulses and joint impulses are populated
+    parity_step_n(mut w, terrain, 25u64)
+    let snap1 = w.snapshot_json()
+    let .Ok(reloaded) = Physics.from_snapshot_json(snap1) else { assert false; return }
+    assert reloaded.snapshot_json() == snap1
+
+    // Stepping both 30 more ticks must produce bit-exact identical fingerprints!
+    parity_step_n(mut w, terrain, 30u64)
+    parity_step_n(mut reloaded, terrain, 30u64)
+    assert w.fingerprint() == reloaded.fingerprint()
+
+    // Rejects corrupted checkpoint (invalid JSON / missing config)
+    assert Physics.from_snapshot_json("{") is .Err(_)
+    assert Physics.from_snapshot_json("{\"bodies\":{}}") is .Err(_)
+}
+
+// ============================================================================
+// 8. predict_character_step & Commit 568fdadfe (lead + atomic replace_own_solids)
+// ============================================================================
+
+test "predict_character_step slides along walls, climbs stairs, respects static_only and never mutates world" {
+    let terrain = Terrain.flat(0.0f32)
+    let w = Physics.default()
+    assert w.insert("wall", parity_box(.Static, 0.25f32, 2.0f32, 4.0f32), [1.5f32, 2.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    assert w.insert("step", parity_box(.Static, 1.0f32, 0.1f32, 1.0f32), [-2.0f32, 0.1f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    assert w.insert("crate", parity_box(.Dynamic, 0.4f32, 0.4f32, 0.4f32), [0.0f32, 0.4f32, 1.2f32], IDENTITY_QUAT) is .Ok(_)
+
+    let before_fp = w.fingerprint()
+    let walker = Body.default()
+    walker.kind = .Kinematic
+    walker.shape = .Capsule { radius: 0.35f32, half_height: 0.5f32 }
+
+    // Diagonal move into wall at x = 1.25 slides along +Z
+    let req = CharacterMove.default()
+    req.displacement = [1.5f32, 0.0f32, 1.0f32]
+    let .Ok(mv) = w.predict_character_step(terrain, walker, [0.5f32, 0.85f32, 0.0f32], IDENTITY_QUAT, req, .None, false) else { assert false; return }
+    assert mv.translation[0u64] < 1.0f32 && mv.translation[2u64] > 0.5f32
+
+    // Dynamic crate blocks when static_only=false, ignored when static_only=true
+    let fwd = CharacterMove.default()
+    fwd.displacement = [0.0f32, 0.0f32, 1.5f32]
+    let .Ok(blocked_mv) = w.predict_character_step(terrain, walker, [0.0f32, 0.85f32, 0.2f32], IDENTITY_QUAT, fwd, .None, false) else { assert false; return }
+    let .Ok(clear_mv) = w.predict_character_step(terrain, walker, [0.0f32, 0.85f32, 0.2f32], IDENTITY_QUAT, fwd, .None, true) else { assert false; return }
+    assert clear_mv.translation[2u64] > blocked_mv.translation[2u64] + 0.3f32
+
+    // World fingerprint is untouched!
+    assert w.fingerprint() == before_fp
+}
+
+test "Physics.lead switches from KinematicTarget to Teleport beyond one-tick speed limit" {
+    let w = Physics.default()
+    let lift = parity_box(.Kinematic, 1.0f32, 0.2f32, 1.0f32)
+    assert w.insert("lift", lift, [0.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    let near = w.lead("lift", [1.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT)
+    assert near is .KinematicTarget { .. }
+    let far = w.lead("lift", [500.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT)
+    assert far is .Teleport { .. }
+}
+
+// ============================================================================
+// 9. Multithreading Bit-Exact Determinism (1T == 2T == 4T == 8T)
+// ============================================================================
+
+test "solve_large_island multi-assembly joints and wide contact stacks are bit-exact 1T == 2T == 4T == 8T" {
+    let terrain = Terrain.flat(0.0f32)
+
+    // 16 independent 6-link articulated chains connected over a shared floor -> exercises
+    // parallel JointAssembly, JointColorBatch, and WideColorBatch in solve_large_island!
+    let build_chains = || -> Physics {
+        let w = Physics.default()
+        let link_body = parity_box(.Dynamic, 0.2f32, 0.35f32, 0.2f32)
+        for c in 0u64..16u64 {
+            let cx = (c % 4u64).to_f32() * 2.5f32 - 3.75f32
+            let cz = (c / 4u64).to_f32() * 2.5f32 - 3.75f32
+            let anchor = parity_box(.Static, 0.2f32, 0.2f32, 0.2f32)
+            let _ = w.insert("anc_${c}", anchor, [cx, 5.0f32, cz], IDENTITY_QUAT)
+            let prev = "anc_${c}"
+            for k in 0u64..6u64 {
+                let id = "ch_${c}_${k}"
+                let y = 4.3f32 - k.to_f32() * 0.72f32
+                let b = link_body.clone_body()
+                if k == 5u64 { b.velocity = [2.5f32, 0.0f32, -1.0f32] }
+                let _ = w.insert(id, b, [cx, y, cz], IDENTITY_QUAT)
+                let j = Joint.default(id, prev)
+                j.anchor_a = [0.0f32, 0.36f32, 0.0f32]
+                j.anchor_b = [0.0f32, -0.36f32, 0.0f32]
+                j.kind = .Ball
+                let _ = w.add_joint(move j)
+                prev = id
+            }
+        }
+        w
+    }
+    let c1 = parity_fp_under_threads(1u64, build_chains, terrain, 30u64)
+    let c2 = parity_fp_under_threads(2u64, build_chains, terrain, 30u64)
+    let c4 = parity_fp_under_threads(4u64, build_chains, terrain, 30u64)
+    let c8 = parity_fp_under_threads(8u64, build_chains, terrain, 30u64)
+    assert c1 == c2 && c1 == c4 && c1 == c8
+
+    // Wide 4-lane box pyramid / stack + portable scenes across 1T, 4T, 8T
+    let scenes: [(str, u64, u64); 5] = [
+        ("boxes", 32u64, 30u64),
+        ("chains", 32u64, 30u64),
+        ("ragdolls", 20u64, 30u64),
+        ("machines", 32u64, 30u64),
+        ("net", 32u64, 30u64),
+    ]
+    for i in 0u64..5u64 {
+        let (name, n, ticks) = scenes[i]
+        let d1 = std.sync.SimPool.with_threads<u64>(1u64, || physics_portable_digest(name, n, ticks))
+        let d4 = std.sync.SimPool.with_threads<u64>(4u64, || physics_portable_digest(name, n, ticks))
+        let d8 = std.sync.SimPool.with_threads<u64>(8u64, || physics_portable_digest(name, n, ticks))
+        assert d1 == d4 && d1 == d8
+    }
+}
+
+priv fn edge_test_body(tilt: f64, shift: f64, depth: f64, dynamic: bool) -> SolverBody {
+    let half = 0.05f32.to_f64()
+    let p = if dynamic {
+        pe_math.DVec3.new(shift, half * (1.0 + std.f64.sqrt(2.0)) - depth, 0.0)
+    } else { pe_math.DVec3.zero() }
+    let q = if dynamic {
+        pe_math.DQuat.from_axis_angle(pe_math.DVec3.unit_z(), tilt).mul_quat(
+            pe_math.DQuat.from_axis_angle(pe_math.DVec3.unit_x(), 0.7853981633974483))
+    } else { pe_math.DQuat.identity() }
+    SolverBody {
+        v: pe_math.DVec3.zero(), w: pe_math.DVec3.zero(), dp: pe_math.DVec3.zero(), p0: p, q, q0: q
+        mass_inv: if dynamic { 1.0 } else { 0.0 }, inv_inertia: pe_math.DMat3.zero(), com: pe_math.DVec3.zero(), up: pe_math.DVec3.unit_y()
+        global: if dynamic { 0u32 } else { 1u32 }, dynamic, sleeping: false, woken: false, plane: .None
+    }
+}
+
+priv fn prepare_test_edge(a: SolverBody, b: SolverBody, old: Option<[f32; 3]>, anchors: [CachedPoint]) -> ContactConstraint {
+    let patch = pair_contacts(.Box { half_extents: [0.12f32, 0.05f32, 0.05f32] }, .None, a.origin(), a.q,
+        .Box { half_extents: [0.05f32, 0.05f32, 0.12f32] }, .None, b.origin(), b.q, PHYS_MARGIN)
+    ContactConstraint.prepare(LocalPair { a: 0u32, b: 1u32 }, 0u64, 1u64, 0u32, a, b, patch,
+        0.6, 0.0, 30.0, 10.0, 3.0, PHYS_SLOP, 1.0 / 240.0, old, anchors)
+}
+
+test "a loaded edge keeps both ends until it slides or lifts" {
+    let base = edge_test_body(0.0, 0.0, 0.0, false)
+    let flat = edge_test_body(0.0, 0.0, 0.002, true)
+    let start = prepare_test_edge(flat, base, .None, [])
+    assert start.count == 2u64
+    for i in 0u64..2u64 { start.points[i].normal_impulse = 0.1 }
+    let .Some(old) = start.export_manifold("bar", "base", flat, base) else { assert false; return }
+    for tilt in [-0.002f64, 0.002f64] {
+        let tilted = edge_test_body(tilt, 0.0, 0.002, true)
+        let kept = prepare_test_edge(tilted, base, .Some(old.normal), old.points.view_of())
+        assert kept.count == 2u64
+        assert kept.points[0u64].local_b.x * kept.points[1u64].local_b.x < 0.0
+        assert kept.points[0u64].normal_impulse > 0.0 && kept.points[1u64].normal_impulse > 0.0
+        let slid = edge_test_body(tilt, 2.0 * PHYS_MARGIN, 0.002, true)
+        assert prepare_test_edge(slid, base, .Some(old.normal), old.points.view_of()).count == 1u64
+        let lifted = edge_test_body(tilt, 0.0, -0.002, true)
+        assert prepare_test_edge(lifted, base, .Some(old.normal), old.points.view_of()).count == 0u64
+    }
+}

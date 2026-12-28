@@ -1,0 +1,248 @@
+/// Fit a box wholly inside a cut region. Each supporting plane constrains
+/// its centre and half extents together. For a concave group, keep one
+/// separating plane for every piece that belongs to a different owner.
+namespace pe_destruction
+
+priv fn fit_solve(matrix: [[f64; 6]; 6], rhs: [f64; 6]) -> Option<[f64; 6]> {
+    let h = matrix
+    let v = rhs
+    for j in 0u64..6u64 {
+        let p = j
+        for i in (j + 1u64)..6u64 {
+            if std.f64.abs(h[i][j]) >= std.f64.abs(h[p][j]) { p = i }
+        }
+        let row = h[j]
+        h[j] = h[p]
+        h[p] = row
+        let temp = v[j]
+        v[j] = v[p]
+        v[p] = temp
+        let pivot = h[j][j]
+        if std.f64.abs(pivot) < 1.0e-18f64 { return .None }
+        for i in (j + 1u64)..6u64 {
+            let a = h[i][j] / pivot
+            for k in (j + 1u64)..6u64 { h[i][k] -= a * h[j][k] }
+            v[i] -= a * v[j]
+        }
+    }
+    let i = 6u64
+    while i > 0u64 {
+        i -= 1u64
+        for j in (i + 1u64)..6u64 { v[i] -= h[i][j] * v[j] }
+        v[i] = v[i] / h[i][i]
+    }
+    .Some(v)
+}
+
+fn fit_volume(h: [f64; 3]) -> f64 { 8.0f64 * h[0u64] * h[1u64] * h[2u64] }
+
+priv fn fit_project(r: [f64; 6], x: [f64; 6]) -> f64 {
+    r[0u64]*x[0u64] + r[1u64]*x[1u64] + r[2u64]*x[2u64] +
+        r[3u64]*x[3u64] + r[4u64]*x[4u64] + r[5u64]*x[5u64]
+}
+
+priv fn fit_size(x: [f64; 6], scale: [f64; 3]) -> [f64; 3] {
+    [x[3u64]*scale[0u64], x[4u64]*scale[1u64], x[5u64]*scale[2u64]]
+}
+
+priv fn fit_inner(limits: [SolidLimit], anchor: [f64; 3], q: [f64; 4]) -> Option<([f64; 3], [f64; 3])> {
+    let scale = [1.0f64 / 0.0f64; 3]
+    let inv = q64_inv(q)
+    let rows = Vec.with_capacity<[f64; 6]>(limits.len())
+    for plane in limits {
+        let slack = plane.b - v64_dot(plane.n,anchor)
+        if slack < 1.0e-7f64 { return .None }
+        let n = v64_scale(q64_turn(inv,plane.n), 1.0f64 / slack)
+        for i in 0u64..3u64 {
+            let bound = 1.0f64 / std.f64.abs(n[i])
+            if bound < scale[i] { scale[i] = bound }
+        }
+        rows.push([n[0u64], n[1u64], n[2u64], std.f64.abs(n[0u64]), std.f64.abs(n[1u64]), std.f64.abs(n[2u64])])
+    }
+    for j in 0u64..rows.len() {
+        for i in 0u64..6u64 { rows[j][i] = rows[j][i] * scale[i % 3u64] }
+    }
+    let x = [0.0f64,0.0f64,0.0f64,0.23f64,0.23f64,0.23f64]
+    let best = x
+    // Newton iterations on log(volume), with a decreasing log barrier.
+    for barrier in [0.15f64,0.018f64,0.002f64,0.0002f64] {
+        for _ in 0u64..6u64 {
+            let h = [[0.0f64; 6]; 6]
+            let g = [0.0f64; 6]
+            for i in 3u64..6u64 {
+                g[i] = 1.0f64 / x[i]
+                h[i][i] = g[i] * g[i]
+            }
+            for r in rows {
+                let slack = 1.0f64 - fit_project(r,x)
+                if slack <= 0.0f64 { return .None }
+                let a = [0.0f64; 6]
+                for i in 0u64..6u64 {
+                    a[i] = r[i] / slack
+                    g[i] -= barrier * a[i]
+                    for j in 0u64..(i + 1u64) { h[i][j] += barrier * a[i] * a[j] }
+                }
+            }
+            for i in 0u64..6u64 {
+                for j in 0u64..i { h[j][i] = h[i][j] }
+            }
+            let .Some(dx) = fit_solve(h,g) else { break }
+            let step = 1.0f64
+            for r in rows {
+                let amount = fit_project(r,dx)
+                if amount > 0.0f64 {
+                    let t = 0.92f64 * (1.0f64 - fit_project(r,x)) / amount
+                    if t < step { step = t }
+                }
+            }
+            for i in 3u64..6u64 {
+                if dx[i] < 0.0f64 {
+                    let t = -0.92f64 * x[i] / dx[i]
+                    if t < step { step = t }
+                }
+            }
+            for i in 0u64..6u64 { x[i] += step * dx[i] }
+            if fit_volume(fit_size(x,scale)) > fit_volume(fit_size(best,scale)) { best = x }
+            if fit_project(dx,g) < 1.0e-10f64 { break }
+        }
+    }
+    let half = v64_scale(fit_size(best,scale), 0.99997f64)
+    let delta = [best[0u64]*scale[0u64], best[1u64]*scale[1u64], best[2u64]*scale[2u64]]
+    let c = v64_add(anchor, q64_turn(q,delta))
+    for v in half {
+        if !std.f64.is_finite(v) || v < 0.001f64 || v > 1000.0f64 { return .None }
+    }
+    for plane in limits {
+        let dir = q64_turn(inv, plane.n)
+        for i in 0u64..3u64 { dir[i] = std.f64.abs(dir[i]) }
+        if v64_dot(c,plane.n) + v64_dot(half,dir) > plane.b + 1.0e-9f64 { return .None }
+    }
+    .Some((c,half))
+}
+
+
+priv fn fit_axes(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    let u = v64_cross([a[0u64],a[1u64],a[2u64]], [b[0u64],b[1u64],b[2u64]])
+    let c = [0.0f64; 4]
+    for i in 0u64..3u64 { c[i] = a[3u64]*b[i] + b[3u64]*a[i] + u[i] }
+    c[3u64] = a[3u64]*b[3u64] - a[0u64]*b[0u64] - a[1u64]*b[1u64] - a[2u64]*b[2u64]
+    c
+}
+
+priv fn fit_align(n: [f64; 3]) -> [f64; 4] {
+    let axis = 0u64
+    for i in 1u64..3u64 {
+        if std.f64.abs(n[i]) >= std.f64.abs(n[axis]) { axis = i }
+    }
+    let base = COOK_ZERO
+    base[axis] = if n[axis] < 0.0f64 { -1.0f64 } else { 1.0f64 }
+    let v = v64_cross(base,n)
+    let w = 1.0f64 + std.f64.abs(n[axis])
+    let t = 1.0f64 / std.f64.sqrt(2.0f64 * w)
+    [t*v[0u64],t*v[1u64],t*v[2u64],t*w]
+}
+
+priv fn fit_unique(mut planes: Vec<SolidLimit>, limit: SolidLimit) {
+    for p in planes {
+        if v64_dot(p.n,limit.n) > 1.0f64 - 1.0e-12f64 && std.f64.abs(p.b - limit.b) < 1.0e-8f64 { return }
+    }
+    planes.push(limit)
+}
+
+priv fn fit_constraints(parts: [CookPart], mask: PartSet, anchor: [f64; 3]) -> Option<Vec<SolidLimit>> {
+    let result = Vec.new<SolidLimit>()
+    let members = mask.members()
+    let alone = mask.count() == 1u32
+    for i in 0u64..parts.len() {
+        let .Some(shape) = parts[i].solid else { return .None }
+        if alone && mask.has(i) {
+            for plane in shape.planes { fit_unique(mut result, plane) }
+            return .Some(move result)
+        }
+    }
+    for i in 0u64..parts.len() {
+        let .Some(shape) = parts[i].solid else { return .None }
+        let separator: Option<SolidLimit> = .None
+        let best = -1.0f64 / 0.0f64
+        let member = mask.has(i)
+        for plane in shape.planes {
+            if plane.outside {
+                fit_unique(mut result, plane)
+            } else if !member {
+                let d = v64_dot(plane.n,anchor) - plane.b
+                if d <= 1.0e-7f64 { continue }
+                let support = 0.0f64
+                for index in members {
+                    let .Some(solid) = parts[index].solid else { return .None }
+                    for v in solid.vertices {
+                        let slack = v64_dot(plane.n,v) - plane.b
+                        if slack < support { support = slack }
+                    }
+                }
+                let score = support + d * 1.0e-5f64
+                if score > best {
+                    best = score
+                    separator = .Some(SolidLimit { n: v64_scale(plane.n,-1.0f64), b: -plane.b, outside: false })
+                }
+            }
+        }
+        if !member {
+            let .Some(p) = separator else { return .None }
+            fit_unique(mut result, p)
+        }
+    }
+    .Some(move result)
+}
+
+fn cook_fit_box(parts: [CookPart], mask: PartSet, mut proxy: CookProxy) -> [f64; 4] fails { DestructionError } {
+    let principal = proxy.q
+    let anchor = proxy.centre
+    let constraints = match fit_constraints(parts,mask,anchor) {
+        .Some(c) => move c
+        .None => {
+            // A group's centre of mass can lie in a void. Try the largest
+            // member's centre before declaring this grouping infeasible.
+            let largest = 0.0f64
+            for i in mask.members() {
+                if parts[i].volume >= largest { largest = parts[i].volume; anchor = parts[i].centre }
+            }
+            let .Some(rows) = fit_constraints(parts,mask,anchor) else {
+                fail destr_err("Cannot separate this owner from its neighbours")
+            }
+            move rows
+        }
+    }
+    let options = Vec.with_capacity<[f64; 4]>(3u64)
+    options.push(COOK_UNIT)
+    if constraints.len() < 36u64 {
+        if std.f64.abs(principal[3u64]) < 0.999999f64 { options.push(principal) }
+        let closest = 1.0f64 / 0.0f64
+        let normal: Option<[f64; 3]> = .None
+        for p in constraints {
+            let aligned = false
+            for side in p.n { if std.f64.abs(side) > 0.999999f64 { aligned = true; break } }
+            if aligned { continue }
+            let slack = p.b - v64_dot(p.n, anchor)
+            if slack < closest { closest = slack; normal = .Some(p.n) }
+        }
+        if normal is .Some(n) { options.push(fit_align(n)) }
+    }
+    let best = 0.0f64
+    for q in options {
+        if fit_inner(constraints.view_of(),anchor,q) is .Some((c,h)) {
+            let size = fit_volume(h)
+            if size > best {
+                proxy.pivot = c
+                proxy.half = h
+                proxy.q = q
+                best = size
+            }
+        }
+    }
+    if best <= 0.0f64 { fail destr_err("A disjoint interior box is thinner than 2 mm. Adjust the pattern or simplify this region") }
+    let excess = best / proxy.volume - 1.0f64
+    proxy.excess = if excess > 0.0f64 { excess } else { 0.0f64 }
+    if proxy.excess >= 1.0e-6f64 { fail destr_err("Invalid interior proxy volume") }
+    proxy.offset = q64_turn(q64_inv(proxy.q), v64_sub(proxy.centre, proxy.pivot))
+    fit_axes(q64_inv(proxy.q), principal)
+}

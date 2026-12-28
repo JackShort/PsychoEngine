@@ -164,6 +164,250 @@ pub struct PlaneBatch {
     pub culled: u64
 }
 
+pub fn PlaneBatch.report(b: PlaneBatch) -> std.json.Value {
+    let o = std.json.object()
+    o.push("items", j_u64(b.items.len()))
+    o.push("hidden", j_u64(b.hidden))
+    o.push("culled", j_u64(b.culled))
+    o.push("scale", j_f32(b.scale))
+    o.push("center", j_f32_arr2(b.center.to_array()))
+    o.finish()
+}
+
+pub fn PlaneConfig.clone_pc(p: PlaneConfig) -> PlaneConfig {
+    let sps = Vec.with_capacity<SpriteSpec>(p.sprites.len())
+    for i in 0u64..p.sprites.len() {
+        let s = p.sprites[i]
+        sps.push(SpriteSpec {
+            id: s.id.clone()
+            image: s.image.clone()
+            size: s.size
+            anchor: s.anchor
+            layer: s.layer
+            subrect: s.subrect
+            frames: s.frames
+            fps: s.fps
+            flip: s.flip
+            tint: s.tint
+            snap: s.snap
+            nearest: s.nearest
+        })
+    }
+    let tls = Vec.with_capacity<TileLayer>(p.tiles.len())
+    for i in 0u64..p.tiles.len() {
+        let g = p.tiles[i]
+        let cells = Vec.with_capacity<u16>(g.cells.len())
+        for ci in 0u64..g.cells.len() { cells.push(g.cells[ci]) }
+        tls.push(TileLayer {
+            image: g.image.clone()
+            cell: g.cell
+            columns: g.columns
+            cells: move cells
+            layer: g.layer
+            origin: g.origin
+            size: g.size
+        })
+    }
+    PlaneConfig {
+        axis: p.axis
+        center: p.center
+        height: p.height
+        follow: match p.follow { .Some(f) => .Some(f.clone()), .None => .None }
+        clear: p.clear.clone()
+        snap: p.snap
+        nearest: p.nearest
+        sort_y: p.sort_y
+        sprites: move sps
+        tiles: move tls
+    }
+}
+
+pub fn PlaneConfig.to_json(p: PlaneConfig) -> std.json.Value {
+    let o = std.json.object()
+    o.push("axis", j_str(if p.axis == .Xz { "xz" } else { "xy" }))
+    o.push("center", j_f32_arr2(p.center))
+    o.push("height", j_f32(p.height))
+    if p.follow is .Some(f) { o.push("follow", j_str(f)) }
+    o.push("clear", j_str(p.clear))
+    o.push("snap", j_bool(p.snap))
+    o.push("nearest", j_bool(p.nearest))
+    o.push("sortY", j_bool(p.sort_y))
+    let sps = std.json.object()
+    for i in 0u64..p.sprites.len() {
+        let s = p.sprites[i]
+        let so = std.json.object()
+        so.push("image", j_str(s.image))
+        so.push("size", j_f32_arr2(s.size))
+        so.push("anchor", j_f32_arr2(s.anchor))
+        so.push("layer", j_i64(s.layer.to_i64()))
+        if s.subrect is .Some(r) {
+            so.push("region", j_list([j_u64(r[0u64].to_u64()), j_u64(r[1u64].to_u64()), j_u64(r[2u64].to_u64()), j_u64(r[3u64].to_u64())]))
+        }
+        so.push("frames", j_u64(s.frames.to_u64()))
+        so.push("fps", j_f32(s.fps))
+        so.push("flip", j_list([j_bool(s.flip[0u64]), j_bool(s.flip[1u64])]))
+        so.push("tint", j_f32_arr4(s.tint))
+        if s.snap is .Some(b) { so.push("snap", j_bool(b)) }
+        if s.nearest is .Some(b) { so.push("nearest", j_bool(b)) }
+        sps.push(s.id.clone(), so.finish())
+    }
+    o.push("sprites", sps.finish())
+    let tls = Vec.with_capacity<std.json.Value>(p.tiles.len())
+    for i in 0u64..p.tiles.len() {
+        let g = p.tiles[i]
+        let go = std.json.object()
+        go.push("image", j_str(g.image))
+        go.push("cell", j_u32_arr2(g.cell))
+        go.push("columns", j_u64(g.columns.to_u64()))
+        let cs = Vec.with_capacity<std.json.Value>(g.cells.len())
+        for ci in 0u64..g.cells.len() { cs.push(j_u64(g.cells[ci].to_u64())) }
+        go.push("cells", j_list(cs))
+        go.push("layer", j_i64(g.layer.to_i64()))
+        go.push("origin", j_f32_arr2(g.origin))
+        go.push("size", j_f32_arr2(g.size))
+        tls.push(go.finish())
+    }
+    o.push("tiles", j_list(tls))
+    o.finish()
+}
+
+priv fn plane_json_f32_2(v: std.json.Value, fallback: [f32; 2]) -> [f32; 2] {
+    match v {
+        .List { items } => {
+            if items.len() == 2u64 {
+                if items.get(0u64).as_f64() is .Some(a) && items.get(1u64).as_f64() is .Some(b) {
+                    return [a.to_f32(), b.to_f32()]
+                }
+            }
+            fallback
+        }
+        _ => fallback
+    }
+}
+
+priv fn plane_json_f32_4(v: std.json.Value, fallback: [f32; 4]) -> [f32; 4] {
+    match v {
+        .List { items } => {
+            if items.len() == 4u64 {
+                if items.get(0u64).as_f64() is .Some(a) && items.get(1u64).as_f64() is .Some(b)
+                    && items.get(2u64).as_f64() is .Some(c) && items.get(3u64).as_f64() is .Some(d)
+                {
+                    return [a.to_f32(), b.to_f32(), c.to_f32(), d.to_f32()]
+                }
+            }
+            fallback
+        }
+        _ => fallback
+    }
+}
+
+pub fn PlaneConfig.from_json(v: std.json.Value) -> PlaneConfig fails { UiError } {
+    let p = PlaneConfig.default()
+    match v {
+        .Object { .. } => {}
+        _ => fail UiError.Invalid("plane must be an object")
+    }
+    if j_get_str(v, "axis") is .Some(ax) {
+        if ax == "xz" { p.axis = .Xz }
+        else if ax == "xy" { p.axis = .Xy }
+        else { fail UiError.Invalid("plane axis must be xy or xz") }
+    }
+    if j_has(v, "center") { p.center = plane_json_f32_2(j_get(v, "center"), p.center) }
+    if j_get_f64(v, "height") is .Some(h) { p.height = h.to_f32() }
+    if j_get_str(v, "follow") is .Some(f) { p.follow = .Some(f) }
+    if j_get_str(v, "clear") is .Some(c) { p.clear = c }
+    if j_get_bool(v, "snap") is .Some(b) { p.snap = b }
+    if j_get_bool(v, "nearest") is .Some(b) { p.nearest = b }
+    if j_get_bool(v, "sortY") is .Some(b) { p.sort_y = b }
+    match v.get_view("sprites") {
+        .Some(sv) => match sv {
+            .Object { keys, values } => {
+                let n = u64_min(keys.len(), values.len())
+                for i in 0u64..n {
+                    let id = keys.get(i).clone()
+                    let item = values.get(i)
+                    let img = j_get_str(item, "image") ?? ""
+                    let sp = SpriteSpec.default_for(id, img)
+                    if j_has(item, "size") { sp.size = plane_json_f32_2(j_get(item, "size"), sp.size) }
+                    if j_has(item, "anchor") { sp.anchor = plane_json_f32_2(j_get(item, "anchor"), sp.anchor) }
+                    if j_get_i64(item, "layer") is .Some(l) { sp.layer = l.to_i16() }
+                    if j_has(item, "region") {
+                        match j_get(item, "region") {
+                            .List { items } => {
+                                if items.len() == 4u64 {
+                                    if items.get(0u64).as_u64() is .Some(a) && items.get(1u64).as_u64() is .Some(b)
+                                        && items.get(2u64).as_u64() is .Some(c) && items.get(3u64).as_u64() is .Some(d)
+                                    {
+                                        sp.subrect = .Some([a.to_u32(), b.to_u32(), c.to_u32(), d.to_u32()])
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if j_get_u64(item, "frames") is .Some(fr) { sp.frames = fr.to_u16() }
+                    if j_get_f64(item, "fps") is .Some(fp) { sp.fps = fp.to_f32() }
+                    if j_has(item, "flip") {
+                        match j_get(item, "flip") {
+                            .List { items } => {
+                                if items.len() == 2u64 {
+                                    sp.flip = [items.get(0u64).as_bool() ?? false, items.get(1u64).as_bool() ?? false]
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if j_has(item, "tint") { sp.tint = plane_json_f32_4(j_get(item, "tint"), sp.tint) }
+                    sp.snap = j_get_bool(item, "snap")
+                    sp.nearest = j_get_bool(item, "nearest")
+                    p.sprites.push(move sp)
+                }
+            }
+            _ => {}
+        }
+        .None => {}
+    }
+    match v.get_view("tiles") {
+        .Some(tv) => match tv {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    let it = items.get(i)
+                    let img = j_get_str(it, "image") ?? ""
+                    let cell_f = plane_json_f32_2(j_get(it, "cell"), [16.0f32, 16.0f32])
+                    let cols = (j_get_u64(it, "columns") ?? 0u64).to_u16()
+                    let cells = Vec.new<u16>()
+                    match it.get_view("cells") {
+                        .Some(cv) => match cv {
+                            .List { items: ci } => {
+                                for k in 0u64..ci.len() {
+                                    if ci.get(k).as_u64() is .Some(u) { cells.push(u.to_u16()) }
+                                }
+                            }
+                            _ => {}
+                        }
+                        .None => {}
+                    }
+                    let layer = (j_get_i64(it, "layer") ?? 0i64).to_i16()
+                    let origin = plane_json_f32_2(j_get(it, "origin"), [0.0f32, 0.0f32])
+                    let size = plane_json_f32_2(j_get(it, "size"), [1.0f32, 1.0f32])
+                    p.tiles.push(TileLayer {
+                        image: img
+                        cell: [cell_f[0u64].to_u32(), cell_f[1u64].to_u32()]
+                        columns: cols
+                        cells: move cells
+                        layer
+                        origin
+                        size
+                    })
+                }
+            }
+            _ => {}
+        }
+        .None => {}
+    }
+    p
+}
+
 priv fn plane_extent_ok(sz: [f32; 2]) -> bool {
     sz[0u64] >= 0.0001f32 && sz[0u64] <= 1.0e4f32 && sz[1u64] >= 0.0001f32 && sz[1u64] <= 1.0e4f32
 }
@@ -181,8 +425,11 @@ pub fn PlaneConfig.check(p: PlaneConfig, images: Fields, max_quads: u64) fails {
     }
     let clr = css_color(p.clear)?
     if clr[3u64] != 1.0f32 { fail UiError.Invalid("plane clear must be opaque") }
+    let seen_ids = Fields.new()
     for i in 0u64..p.sprites.len() {
         let s = p.sprites[i]
+        if seen_ids.contains(s.id) { fail UiError.Invalid("duplicate plane sprite ${s.id}") }
+        let _ = seen_ids.insert(s.id.clone(), "1")
         let anchors_ok = s.anchor[0u64] >= 0.0f32 && s.anchor[0u64] <= 1.0f32
             && s.anchor[1u64] >= 0.0f32 && s.anchor[1u64] <= 1.0f32
             && s.tint[0u64] >= 0.0f32 && s.tint[0u64] <= 1.0f32
@@ -213,6 +460,45 @@ pub fn PlaneConfig.check(p: PlaneConfig, images: Fields, max_quads: u64) fails {
             || count > max_quads
         {
             fail UiError.Invalid("invalid tile layer ${g.image}")
+        }
+    }
+}
+
+/// Validates sprite regions, horizontal animation strips, tile-sheet divisibility, and tile indices
+/// against natural atlas image dimensions (`plane.rs::check_sizes`).
+pub fn PlaneConfig.check_sizes(p: PlaneConfig, images: [InlineImageDim]) fails { UiError } {
+    for i in 0u64..p.sprites.len() {
+        let s = p.sprites[i]
+        let sz = match lookup_inline_image(images, s.image) {
+            .Some(v) => v
+            .None => fail UiError.NotFound("missing planar image ${s.image}")
+        }
+        if s.subrect is .Some(r) {
+            let right = r[0u64].to_u64() + r[2u64].to_u64() * s.frames.to_u64()
+            let bottom = r[1u64].to_u64() + r[3u64].to_u64()
+            if right > sz[0u64].to_u64() || bottom > sz[1u64].to_u64() {
+                fail UiError.Invalid("plane sprite ${s.id} region exceeds image ${s.image} bounds")
+            }
+        }
+    }
+    for ti in 0u64..p.tiles.len() {
+        let g = p.tiles[ti]
+        let sz = match lookup_inline_image(images, g.image) {
+            .Some(v) => v
+            .None => fail UiError.NotFound("missing tile atlas ${g.image}")
+        }
+        let dx = g.cell[0u64]
+        let dy = g.cell[1u64]
+        if dx == 0u32 || dy == 0u32 || sz[0u64] < dx || sz[1u64] < dy
+            || (sz[0u64] % dx) != 0u32 || (sz[1u64] % dy) != 0u32
+        {
+            fail UiError.Invalid("tile cell size does not divide image ${g.image}")
+        }
+        let max_tile = (sz[0u64] / dx).to_u64() * (sz[1u64] / dy).to_u64()
+        for ci in 0u64..g.cells.len() {
+            if g.cells[ci].to_u64() > max_tile {
+                fail UiError.Invalid("tile index ${fmt_u64(g.cells[ci].to_u64())} exceeds tiles in ${g.image}")
+            }
         }
     }
 }
@@ -303,6 +589,9 @@ pub fn PlaneConfig.sample(
             .Some(sz) => sz
             .None => fail UiError.NotFound("missing tile atlas")
         }
+        if dx == 0u32 || dy == 0u32 || img_sz[0u64] < dx || img_sz[1u64] < dy {
+            fail UiError.Invalid("tile cell size exceeds tile atlas")
+        }
         let sheet_cols = img_sz[0u64] / dx
         let origin = p.axis.plane(grid.origin).scale(scale).add(offset)
         let cell = pe_math.Vec2.from_array(grid.size).scale(scale)
@@ -336,8 +625,20 @@ pub fn PlaneConfig.sample(
     }
 
     let seconds = f64_max(tick.to_f64() + alpha.to_f64() - 1.0, 0.0) / 60.0
-    for si in 0u64..p.sprites.len() {
-        let s = p.sprites[si]
+    // Sort sprite indices lexicographically by id (matching BTreeMap order in Rust `plane.rs`)
+    let sp_order = Vec.with_capacity<u64>(p.sprites.len())
+    for si in 0u64..p.sprites.len() { sp_order.push(si) }
+    let oi: u64 = 1u64
+    while oi < sp_order.len() {
+        let oj = oi
+        while oj > 0u64 && p.sprites[sp_order[oj - 1u64]].id > p.sprites[sp_order[oj]].id {
+            sp_order.swap(oj - 1u64, oj)
+            oj -= 1u64
+        }
+        oi += 1u64
+    }
+    for ok in 0u64..sp_order.len() {
+        let s = p.sprites[sp_order[ok]]
         let actor = match find_pose(poses, s.id) {
             .Some(a) => a
             .None => fail UiError.NotFound("missing planar entity ${s.id}")

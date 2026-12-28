@@ -1,0 +1,86 @@
+/// Directed distance to a collection of collider or drawn surfaces.
+namespace kernel.lint
+
+priv const PLACES: f64 = 1200.0
+
+@derive(Copy)
+pub struct Side {
+    pub worst: f64
+    pub at: DVec3
+    pub mean: f64
+}
+
+/// Evenly distributed, repeatable surface samples using the plastic number.
+pub fn places(s: Shape, place: kernel.Affine) -> Vec<DVec3> {
+    let out = Vec.new<DVec3>()
+    let step = s.area / PLACES
+    let left = 0.0
+    let fract = |x: f64| -> f64 { x - std.f64.floor(x) }
+    for body in s.bodies {
+        for t in 0..body.triangles.len() {
+            let c = body.corners(t.to_u32())
+            let (p, a, b) = (c[0], c[1] - c[0], c[2] - c[0])
+            left += a.cross(b).length() * 0.5
+            while left > step && step > 0.0 {
+                left -= step
+                let k = out.len().to_f64()
+                let (u, v) = (fract(0.5 + k * 0.754877666246693), fract(0.5 + k * 0.569840290998053))
+                if u + v > 1.0 { u = 1.0 - u; v = 1.0 - v }
+                out.push(place.point(p + a * u + b * v))
+            }
+        }
+    }
+    out
+}
+
+pub fn outside(shapes: [Shape], a: Placed, others: [Placed], most: f64, skip: |DVec3| -> bool) -> Side {
+    let near = [b for b in others if kernel.check.boxes_apart(a.bounds, b.bounds) < most]
+    let out = Side { worst: 0.0, mean: 0.0, at: DVec3.ZERO }
+    let count = 0u64
+    let samples = places(shapes[a.shape], a.place)
+    for p in samples {
+        if skip(p) { continue }
+        let gap = most
+        for b in near {
+            let own = b.back.point(p)
+            if shapes[b.shape].inside(own) is .Some(_) { gap = 0.0; break }
+            for body in shapes[b.shape].bodies {
+                if body.nearest(own, gap) is .Some(n) { gap = kernel.min(gap, std.f64.abs(n.signed)) }
+            }
+        }
+        out.mean += gap
+        count += 1
+        if gap > out.worst { out.worst = gap; out.at = p }
+    }
+    out.mean = out.mean / std.num.max(1u64, count).to_f64()
+    out
+}
+
+@derive(Copy)
+pub struct Grain {
+    pub texels: f64
+    pub pulled: f64
+    pub span: f64
+    pub area: f64
+}
+
+/// Singular values of the mapping from local metres to texture pixels.
+pub fn grain(at: [DVec3; 3], uv: [DVec2; 3], size: [f64; 2]) -> Option<Grain> {
+    let (a, b) = (at[1] - at[0], at[2] - at[0])
+    let n = a.cross(b)
+    let area = n.length() * 0.5
+    if area <= 0.0 || !std.f64.is_finite(area) { return .None }
+    let x = a.normalize()
+    let y = n.normalize().cross(x)
+    let on = |d: DVec2| -> DVec2 { DVec2.new(d.x * size[0], d.y * size[1]) }
+    let (s, t) = (on(uv[1] - uv[0]), on(uv[2] - uv[0]))
+    let u = s * (1.0 / a.length())
+    let v = (t - u * b.dot(x)) * (1.0 / b.dot(y))
+    let sum = u.dot(u) + v.dot(v)
+    let det = std.f64.abs(u.x * v.y - u.y * v.x)
+    let root = std.f64.sqrt(kernel.max(sum * sum - 4.0 * det * det, 0.0))
+    let long = std.f64.sqrt((sum + root) * 0.5)
+    let short = std.f64.sqrt(kernel.max(0.0, (sum - root) * 0.5))
+    let span = kernel.max(kernel.max(s.length(), t.length()), (t - s).length())
+    .Some(Grain { texels: std.f64.sqrt(det), pulled: if short > 0.0 { long / short } else { kernel.INFINITY }, span, area })
+}

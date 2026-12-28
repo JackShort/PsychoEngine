@@ -1,0 +1,128 @@
+namespace world
+
+/// Match levels/collision_tests.rs at the same large coordinates.
+priv fn solid_project(hall: str, tiled: bool) -> Result<Project, str> {
+    let surface = if tiled { "" } else { ",\"terrain\":{\"form\":\"flat\",\"elevation\":2}" }
+    let tiles = if tiled { ",\"terrain\":{\"segments\":64,\"relief\":2.51,\"seed\":187}" } else { "" }
+    let game = r#"{"schema":1,"id":"harbor","name":"Harbor","scene":"main","seed":4,"tickLimit":600,"rules":"game","environment":{},"terrain":{"form":"flat"},
+        "play":{"levels":{"version":1,"initial":"dock","shared":["camera","hero"],"references":["door","hero"],
+        "scenes":{"dock":{},"hall":{"roots":["door"]"#
+    game.push(surface)
+    game.push(r#"}},"cells":{"size":32,"origins":{"dock":[2000000000,0,-1900000000],"hall":"#)
+    game.push(hall)
+    game.push(r#"},"collision":{"tags":["solid"],"margin":2}"#)
+    game.push(tiles)
+    game.push("}}}}")
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", r#"{"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
+        {"id":"hero","name":"Hero","components":{"Transform":{"translation":[0,4,0]},"Body":{"kind":"dynamic","shape":{"type":"sphere","radius":0.5}}}},
+        {"id":"door","name":"Door","tags":["solid"],"components":{"Transform":{"translation":[-14.25,2,-1.125]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.5,1,1]}}}}
+    ]}"#)
+    let _ = texts.scripts.insert("game","")
+    let Reading { project, issues, .. } = read_project_playable(texts)
+    if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+    .Ok(move project)
+}
+
+test "cell solids use owner terrain without exposing borrowed actors" {
+    for tiled in [false, true] {
+        let p = match solid_project("[2000000001,0,-1900000000]", tiled) {
+            .Ok(project) => move project
+            .Err(e) => { std.test.assert_eq("solid project", e, ""); return }
+        }
+        let a = match Arcade.from_project(p) {
+            .Ok(game) => move game
+            .Err(e) => { std.test.assert_eq("dock", e, ""); return }
+        }
+        let .Some(door) = a.physics.pose("door") else { assert false; return }
+        let height = door.translation[1]
+        if tiled { assert height != 2.0f32 } else { assert height == 4.0f32 }
+        assert door.translation == [17.75f32, height, -1.125f32]
+        assert a.physics.cell_owner("door") == .Some("hall")
+        assert !a.poses.contains("door") && a.actor_index("door") is .None
+        if a.switch_level(p, "hall", [], 7u32) is .Err(why) { std.test.assert_eq("hall", why, ""); return }
+        assert a.physics.pose("door") is .Some(actual) && actual.translation == [-14.25f32, height, -1.125f32]
+        assert a.poses.contains("door")
+        assert a.switch_level(p, "dock", [], 12u32) is .Ok(_)
+        assert a.physics.pose("door") is .Some(actual) && actual.translation == door.translation
+        assert !a.poses.contains("door")
+    }
+}
+
+test "cell solids use referenced mesh vertices, not buffers, and exclude other floors" {
+    for coord in ["[2000000001,1,-1900000000]", "[2000000002,0,-1900000000]"] {
+        let .Ok(p) = solid_project(coord, false) else { assert false; return }
+        let .Ok(a) = Arcade.from_project(p) else { assert false; return }
+        assert a.physics.pose("door") is .None
+    }
+    let .Ok(p) = solid_project("[2000000001,0,-1900000000]", false) else { assert false; return }
+    let body = Body.default()
+    body.kind = .Static
+    body.shape = .Mesh {
+        vertices: [[2.0f32,0.0f32,0.0f32],[2.0f32,0.0f32,1.0f32],[2.0f32,1.0f32,0.0f32],[-5.0f32,0.0f32,0.0f32]]
+        triangles: [[0u16,1u16,2u16]]
+    }
+    p.scene.entities[2u64].body = .Some(move body)
+    let .Ok(a) = Arcade.from_project(p) else { assert false; return }
+    assert a.physics.pose("door") is .None
+    assert a.switch_level(p, "hall", [], 7u32) is .Ok(_)
+    assert a.physics.pose("door") is .Some(_)
+}
+
+priv fn solid_scene(offset: f32) -> Result<Physics, str> {
+    let w = Physics.new(PhysicsConfig.default())?
+    let q = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let floor = Body.default()
+    floor.kind = .Static
+    floor.shape = .Box { half_extents: [3.0f32, 0.5f32, 1.0f32] }
+    w.insert("floor", floor, [16.0f32 + offset, 2.0f32, 0.0f32], q)?
+    w.bind_cell("floor", "hall")?
+    w.insert("actor", Body.default(), [16.75f32 + offset, 3.0f32, 0.0f32], q)?
+    .Ok(move w)
+}
+
+test "cell solids retain authority through checkpoints and reject stale targets" {
+    let .Ok(source) = solid_scene(0.0f32) else { assert false; return }
+    let json = source.snapshot_json()
+    assert json.contains("\"cellOwners\":{\"floor\":\"hall\"}")
+    let .Ok(w) = Physics.from_snapshot_json(json) else { assert false; return }
+    assert w.cell_owner("floor") == .Some("hall")
+    assert w.apply("floor", .Enabled { enabled: false }) is .Err(e) && e.contains("immutable")
+    assert w.apply("floor", .Rotation { rotation: [0.0f32, 1.0f32, 0.0f32, 0.0f32] }) is .Err(e) && e.contains("immutable")
+    assert w.apply("floor", .Teleport { translation: [0.0f32, 0.0f32, 0.0f32], rotation: [0.0f32,0.0f32,0.0f32,1.0f32] }) is .Err(e) && e.contains("immutable")
+    assert w.snapshot_json() == json
+    for id in ["actor","missing"] {
+        let bad = json.replace("\"cellOwners\":{\"floor\":\"hall\"}", "\"cellOwners\":{\"${id}\":\"hall\"}")
+        assert Physics.from_snapshot_json(bad) is .Err(_)
+    }
+}
+
+test "cell solids preserve contacts and sleep only without explicit placement" {
+    let .Ok(source) = solid_scene(0.0f32) else { assert false; return }
+    let t = Terrain.default()
+    for _ in 0u64..90u64 { assert source.step(t, 0.0f32) is .Ok(_) }
+    let grid = CellGrid.new(32u32)
+    assert grid.add_origin("dock", CellCoord.zero()) is .Ok(_)
+    assert grid.add_origin("hall", CellCoord { x: 1i32, y: 0i32, z: 0i32 }) is .Ok(_)
+    let carried = ["actor"]
+    let placed = pe_codec.SortedMap.new<CellPlacement>()
+    assert source.events.len() == 1u64
+    assert source.pose("actor") is .Some(actor) && actor.sleeping
+    let .Ok(dst) = solid_scene(-32.0f32) else { assert false; return }
+    if dst.transfer_cell_contacts(source, grid, "dock", "hall", carried, placed) is .Err(e) { std.test.assert_eq("transfer", e, ""); return }
+    assert dst.pose("actor") is .Some(actor) && actor.support == .Some("floor")
+    assert dst.events.len() == 1u64 && dst.events[0u64].point[0] == source.events[0u64].point[0] - 32.0f32
+    assert dst.step(t, 0.0f32) is .Ok(_)
+    assert dst.events.len() == 1u64 && dst.events[0u64].phase is .Stay
+    assert dst.pose("actor") is .Some(actor) && actor.sleeping
+    let .Ok(wrong) = solid_scene(-32.01f32) else { assert false; return }
+    assert wrong.transfer_cell_contacts(source, grid, "dock", "hall", carried, placed) is .Err(_)
+    let _ = placed.insert("actor", CellPlacement {})
+    let .Ok(teleport) = solid_scene(-32.0f32) else { assert false; return }
+    assert teleport.transfer_cell_contacts(source, grid, "dock", "hall", carried, placed) is .Ok(_)
+    assert teleport.pose("actor") is .Some(actor) && actor.support is .None && !actor.sleeping
+    assert teleport.events.is_empty()
+    assert teleport.step(t, 0.0f32) is .Ok(_)
+    assert teleport.events.len() == 1u64 && teleport.events[0u64].phase is .Begin
+}

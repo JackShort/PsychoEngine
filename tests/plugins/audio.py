@@ -151,7 +151,7 @@ def check_loop(project):
         out.writeframes(struct.pack("<72000h", *(int(math.sin(math.tau*220.5*i/48000)*9000) for i in range(72000))))
     base = call("asset.import", base=call("session.attach")["revision"], id="hum", settings={"cue":"hum"}, path="assets/hum.wav",
                 author="engine audio test", license="local test tone", distribute=True, requestKey="hum")["revision"]
-    program = (ROOT/"examples/programs/audio-loop.psy").read_text()
+    program = (ROOT/"examples/programs/audio-loop.venom").read_text()
     choice = {"asset":"hum", "bpm":120, "beats":2, "firstFrame":8640, "overlapFrames":3840, "images":False}
     loop = call("script.run", source=program, input=choice, requestKey="loop")["result"]
     assert loop["before"]["worstDb"] > 10 and loop["after"]["worstDb"] < 1.5, (loop["before"], loop["after"])
@@ -182,12 +182,35 @@ def check(project, browser):
             {"id":"tone","type":"oscillator","hz":660,"modulator":"mod","depth":330},
             {"id":"body","type":"gain","input":"tone","gain":.24}, ring]}}
     ops.extend({"op":"audio.set", "id":name, "value":graph} for name, graph in graphs.items())
-    ops.extend([{"op":"script.set", "id":"game", "source":sample("audio","js")},
+    game_source = """@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    let reply = ci.bool_or("reply", false) catch { _ => false }
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\\"sounds\\":[")
+    let first = true
+    if tick == 3u64 {
+        out.push_str("{\\"cue\\":\\"bell\\",\\"at\\":[2,1,0],\\"offsetSamples\\":120}")
+        first = false
+    }
+    if reply {
+        if !first { out.push_byte(44u8) }
+        out.push_str("{\\"cue\\":\\"answer\\"}")
+    }
+    out.push_str("]}")
+    .Ok(out.into_str_lossy())
+}
+"""
+    ops.extend([{"op":"script.set", "id":"game", "source":game_source},
                 {"op":"ui.set", "source":UI}])
-    plan = call("script.run", requestKey="write", input=dict(ops=ops), source="""
-      const r=await call("scene.patch",{base:ctx.revision,ops:ctx.input.ops,requestKey:"game"})
-      return await call("audio.inspect",{revision:r.revision,bake:true,source:true})
-    """)["result"]
+    write_script = """@deterministic
+pub fn run(_state: str, input: str) -> Result<str, str> {
+    let _ = input
+    .Ok(r#"{"calls":[{"op":"scene.patch","args":{"base":"$revision","ops":"$input.ops","requestKey":"game"}},{"op":"audio.inspect","args":{"revision":"$revision","bake":true,"source":true}}]}"#)
+}
+"""
+    plan = call("script.run", requestKey="write", input=dict(ops=ops), source=write_script)["result"]
     rev = plan["revision"]
     assert project.mcp("audio.inspect", bake=True, source=True) == plan
     assert plan["verdict"] == "pass" and len(plan["graphs"]) == 4, plan

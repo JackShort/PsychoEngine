@@ -18,3 +18,111 @@ test "only a script that gives its state back counts as one that does nothing" {
         assert !keeps_its_state(script.replace("{\\\"state\\\":", "{\\\"result\\\":{},\\\"state\\\":"))
     }
 }
+
+test "all six real projects read cleanly via read_project_playable and start without legacy refusals" {
+    provide { std.sys.SystemFs } {
+        for folder in PROJECTS {
+            let .Ok(files) = ProjectFiles.read(folder) else {
+                std.test.assert_eq("read ${folder}", "err", "ok")
+                return
+            }
+            let reading = game_project_playable(files)
+            if !reading.issues.is_empty() {
+                std.test.assert_eq(folder, issues_json(reading.issues), "[]")
+            }
+            match move start_game_playable(reading, .None) {
+                .Ok(started) => {
+                    let run = move started
+                    assert run.step_n(5u32) is .Ok(5u32)
+                    assert run.digest().len() == 64u64
+                }
+                .Err(stops) => {
+                    std.test.assert_eq("start_game_playable ${folder}", issues_json(stops), "[]")
+                }
+            }
+            let scripted_reading = game_project_playable(files)
+            match move start_playable_scripted(scripted_reading, .None) {
+                .Ok(started) => {
+                    let srun = move started
+                    assert srun.step_n(5u32) is .Ok(5u32)
+                    assert srun.digest().len() == 64u64
+                    srun.scripts.close()
+                }
+                .Err(stops) => {
+                    std.test.assert_eq("start_playable_scripted ${folder}", issues_json(stops), "[]")
+                }
+            }
+        }
+    }
+}
+
+test "playable startup still refuses unknown plugins and entryless scripts" {
+    provide { std.sys.SystemFs } {
+        let .Ok(files) = ProjectFiles.read("tests/fixtures/first-game") else { assert false; return }
+        let bad_script = files.clone()
+        assert bad_script.set_text("scripts/game.venom", "pub fn helper() {}\n") is .Ok(_)
+        match move start_project_playable(bad_script, .None) {
+            .Ok(_) => assert false
+            .Err(stops) => assert stops.len() == 1u64 && stops[0u64].path == "scripts/game"
+        }
+
+        let bad_plugin = files.clone()
+        let game = match bad_plugin.files.get_view("game.json") { .Some(f) => f.text.clone(), .None => "" }
+        assert bad_plugin.set_text("game.json", game.replace("\"rules\": \"game\"", "\"rules\": \"game\", \"pluginConfigs\": {\"herd\": {}}")) is .Ok(_)
+        match move start_project_playable(bad_plugin, .None) {
+            .Ok(_) => assert false
+            .Err(stops) => assert stops.len() == 1u64 && stops[0u64].path == "game.pluginConfigs.herd"
+        }
+    }
+}
+
+test "bell-yard plays miss and ring routes via start_project_venom matching player_bg.wasm bit-for-bit" {
+    provide { std.sys.SystemFs } {
+        let .Ok(files) = ProjectFiles.read("tests/fixtures/bell-yard") else { assert false; return }
+        let expected_sim = "16729bcd0f8993f659458b3b82ca975989acc88a407a5a53a19b84f9bde3ffb0"
+        let expected_miss = "375b9e3976a5d94b8759977469463e9da32a424faf7995aa100413970738f67b"
+        let expected_ring = "5b0ebd1d639d486dff33398872bf81d94ec780974ccbdb14ffee713097daa5ff"
+
+        // Route: miss (release at tick 9 -> attempts=1, rung=0, 0 game.rung events)
+        let .Ok(miss_run) = start_project_venom(files.clone(), .None) else { assert false; return }
+        std.test.assert_eq("miss simulation", miss_run.simulation, expected_sim)
+        assert miss_run.input(world.Command.input("press-0", 1u32, 0u8, "{\"throw\":1}")) is .Ok(_)
+        assert miss_run.input(world.Command.input("press-1", 9u32, 0u8, "{}")) is .Ok(_)
+        assert miss_run.step_n(130u32) == .Ok(130u32)
+        std.test.assert_eq("miss digest", miss_run.digest(), expected_miss)
+        let miss_state = miss_run.module.snapshot_state_json()
+        assert miss_state.contains("\"attempts\":1") && miss_state.contains("\"rung\":0")
+        let miss_rungs = 0u64
+        for i in 0u64..miss_run.events.len() {
+            if miss_run.events[i].kind == "game.rung" { miss_rungs += 1u64 }
+        }
+        std.test.assert_eq("miss game.rung count", miss_rungs, 0u64)
+
+        // Route: ring (release at tick 41 -> attempts=1, rung=1, 1 game.rung at tick 91)
+        let .Ok(ring_run) = start_project_venom(files, .None) else { assert false; return }
+        std.test.assert_eq("ring simulation", ring_run.simulation, expected_sim)
+        assert ring_run.input(world.Command.input("press-0", 1u32, 0u8, "{\"throw\":1}")) is .Ok(_)
+        assert ring_run.input(world.Command.input("press-1", 41u32, 0u8, "{}")) is .Ok(_)
+        assert ring_run.step_n(130u32) == .Ok(130u32)
+        std.test.assert_eq("ring digest", ring_run.digest(), expected_ring)
+        let ring_state = ring_run.module.snapshot_state_json()
+        assert ring_state.contains("\"attempts\":1") && ring_state.contains("\"rung\":1")
+        let ring_rungs = 0u64
+        for i in 0u64..ring_run.events.len() {
+            if ring_run.events[i].kind == "game.rung" {
+                ring_rungs += 1u64
+                std.test.assert_eq("ring event tick", ring_run.events[i].tick, 91u32)
+                std.test.assert_eq("ring event detail", ring_run.events[i].detail, "{\"after\":51}")
+            }
+        }
+        std.test.assert_eq("ring game.rung count", ring_rungs, 1u64)
+
+        // Seek rewind + restore roundtrip
+        assert ring_run.seek(65u32) is .Ok(_)
+        assert ring_run.seek(130u32) is .Ok(_)
+        std.test.assert_eq("ring seek digest", ring_run.digest(), expected_ring)
+        let rec_text = ring_run.recording_text()
+        let .Ok(rec) = world.read_recording(rec_text) else { assert false; return }
+        assert rec.is_intact() && !rec.seen.is_empty()
+    }
+}

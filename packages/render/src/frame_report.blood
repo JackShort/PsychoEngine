@@ -2,8 +2,8 @@
 /// the images with the first and last pass that touch them.
 ///
 /// Port of `crates/render/src/frame_graph.rs`. The painter keeps a `FrameJournal` while it records a
-/// frame, and lists its images when it is asked. The marks for timing are left out, because this
-/// renderer measures no passes.
+/// frame, and lists its images when it is asked. Timestamp samples belong to the completed
+/// frame that produced them and are reported independently of this journal.
 namespace pe_render
 
 @derive(Copy, Eq, Show)
@@ -45,6 +45,7 @@ pub enum FramePass {
     Program(u32)
     Temporal
     Spatial
+    PathResolve
     Bloom
     Present
     PresentAloft
@@ -123,7 +124,7 @@ pub struct FrameReport {
 }
 
 /// The format of an image by the name that the reports use.
-priv fn format_name(format: u32) -> str {
+fn format_name(format: u32) -> str {
     match format {
         pe_gpu_abi.FMT_R8UNORM => "R8Unorm"
         pe_gpu_abi.FMT_RGBA8UNORM => "Rgba8Unorm"
@@ -171,7 +172,7 @@ pub fn FrameReport.stage(mut r: FrameReport, name: str, kind: str, reads: [str],
 }
 
 /// The name of a target that the lit pass writes beside colour and motion.
-priv fn Signals.tag_names(s: Signals) -> Vec<str> {
+fn Signals.tag_names(s: Signals) -> Vec<str> {
     let out: Vec<str> = []
     if s.ids { out.push("scene.ids") }
     if s.material_ids { out.push("scene.materialIds") }
@@ -287,6 +288,7 @@ pub fn FrameReport.passes(mut r: FrameReport, j: FrameJournal, f: FrameFacts) {
                 r.stage("custom.${g.passes[n.to_u64()].id}", if g.passes[n.to_u64()].stage == .Compute { "compute" } else { "render" }, reads.view_of(), [last_scene.clone()], [])
             }
             .Temporal => r.stage("temporal", "render", [last_scene.clone(), "motion", "previous"], ["current"], [])
+            .PathResolve => r.stage("pathResolve", "render", [], ["current"], ["path radiance"])
             .Spatial => r.stage("spatialResolve", "render", [last_scene.clone()], ["current"], [])
             .ParticleLayer => r.stage("particleLayer", "render", ["scene", "depth"], ["particleLayer", "particleHidden"], ["particles"])
             .ParticleOverlay => {

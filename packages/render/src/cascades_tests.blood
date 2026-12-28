@@ -271,3 +271,36 @@ test "reasons tell camera, sun, wind and moving casters apart" {
     let d = c.decide_explained(mk(sun_b, there, 1u64, 702u64, 3u32, 701u64, DOOR))
     assert d.action == .Full && d.reasons == [RefreshReason.SceneOrPageChanged]
 }
+
+test "outerSunCascade keeps profile cadence and respects disabled distant shadows (ER-127)" {
+    let normal = CascadePlan.new(true, false, true, true)
+    assert normal.reach() == 192.0f32
+    assert CascadePlan.new(false, false, true, true).reach() == 512.0f32
+    let wide = normal.with_outer(false, .Some(true))
+    assert wide.reach() == 512.0f32
+    assert wide.blocker_taps == normal.blocker_taps && wide.filter_taps == normal.filter_taps
+    assert wide.interval == normal.interval && wide.detail == normal.detail
+    for i in 0u32..6u32 { assert !(wide.due(0u32, i, false) && wide.due(1u32, i, false)) }
+    // Disabled distant shadows (low shadows / shadowCascades: false) stay at 74 m even if outerSunCascade is true.
+    let low = CascadePlan.new(true, false, false, false).with_outer(false, .Some(true))
+    assert low.reach() == 74.0f32
+    // Standard profile with outerSunCascade: false stops at 192 m; offline film keeps 512 m.
+    assert CascadePlan.new(false, false, true, true).with_outer(false, .Some(false)).reach() == 192.0f32
+    assert CascadePlan.new(false, true, true, true).with_outer(true, .Some(false)).reach() == 512.0f32
+}
+
+test "normalized sun orientation matches the four Rust cascade columns" {
+    // lighting-depth, standard tier. The direction is the exact normalized
+    // input read by both frame builders. A second normalization changes the
+    // first three columns on every cascade and moves shadow comparisons.
+    let sun = pe_math.vec3(std.f32.from_bits(0x3eb66bb9u32),
+        std.f32.from_bits(0x3f507b1du32), std.f32.from_bits(0x3eea8a80u32))
+    let matrix = sun_shadow_matrix(pe_math.vec3(0.0f32, 0.5f32, -0.5f32), sun, 18.0f32, 2048u32).to_cols_array()
+    let expected = [
+        0x3db39f1bu32, 0xbd638be8u32, 0xbabd134bu32, 0u32,
+        0u32, 0x3d840ee8u32, 0xbb58160du32, 0u32,
+        0xbd8bb4a3u32, 0xbd9247a7u32, 0xbaf318ceu32, 0u32,
+        0xbd0c0000u32, 0xbd8c0000u32, 0x3ef4f529u32, 0x3f800000u32,
+    ]
+    for i in 0u64..expected.len() { assert std.f32.to_bits(matrix[i]) == expected[i] }
+}

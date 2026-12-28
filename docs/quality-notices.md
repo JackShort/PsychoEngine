@@ -31,6 +31,7 @@ Models that ask for clusters and can't have them are also [warnings of `build.cr
 | `tiles_off` | [Virtual textures](virtual-texturing.md) can't stream |
 | `lamps_cut` | More lamps meet in one place than can light it |
 | `lamp_shadows_cut` | Lamps found no room in the [shadow atlas](local-shadows.md) |
+| `lamp_shadows_waiting` | Lamps have tiles and use simpler shadows while their maps update |
 | `decals_cut` | More decals overlap than one place can hold |
 | `rays_simplified` | [Traced](mesh-tracing.md) light sees boxes in place of the models |
 

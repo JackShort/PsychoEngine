@@ -336,6 +336,20 @@ pub struct Struck {
     pub distance: f64
     pub triangle: u32
 }
+/// A parallel ray lying on either face is inside the slab for the whole
+/// ray. Multiplication by an infinite reciprocal otherwise produces a NaN
+/// at the face, and using only the opposite endpoint loses the intersection.
+@inline
+@deterministic
+pub fn ray_slab(low:f64, high:f64, reciprocal:f64) -> (f64,f64) {
+    if !std.f64.is_finite(reciprocal) {
+        if low > 1.0e-12 || high < -1.0e-12 { return (kernel.INFINITY,-kernel.INFINITY) }
+        return (-kernel.INFINITY,kernel.INFINITY)
+    }
+    let (a,b) = (low * reciprocal, high * reciprocal)
+    (kernel.min(a,b),kernel.max(a,b))
+}
+
 /// The first surface along a ray, at least `from` and at most `to` away.
 @deterministic
 pub fn Body.ray(b: Body, origin: DVec3, direction: DVec3, from: f64, to: f64) -> Option<Struck> {
@@ -346,11 +360,11 @@ pub fn Body.ray(b: Body, origin: DVec3, direction: DVec3, from: f64, to: f64) ->
     while (try stack.pop()).ok() is .Some(i) {
         let n = b.nodes[i]
         let (p, q) = (n.center - n.half - origin, n.center + n.half - origin)
-        let (ax, ay, az) = (p.x * x, p.y * y, p.z * z)
-        let (bx, by, bz) = (q.x * x, q.y * y, q.z * z)
-        // A ray inside a slab face gives NaN, which min and max discard.
-        let enter = kernel.max(kernel.max(kernel.min(ax, bx), kernel.min(ay, by)), kernel.min(az, bz))
-        let leave = kernel.min(kernel.min(kernel.max(ax, bx), kernel.max(ay, by)), kernel.max(az, bz))
+        let (ax,bx) = ray_slab(p.x,q.x,x)
+        let (ay,by) = ray_slab(p.y,q.y,y)
+        let (az,bz) = ray_slab(p.z,q.z,z)
+        let enter = kernel.max(kernel.max(ax,ay),az)
+        let leave = kernel.min(kernel.min(bx,by),bz)
         if enter > leave * (1.0 + 1.0e-12) + 1.0e-12 || leave < from || enter > best.distance { continue }
         if n.count == 0 {
             stack.push(n.first)

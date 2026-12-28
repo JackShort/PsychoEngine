@@ -1,0 +1,2375 @@
+/// Pure-Venom Deterministic Fluid Recipe DSL Lexer, Parser, `std.fuel`-Metered Evaluator,
+/// and `read_said` Document Validator — exact 1:1 port of `origin/main:plugins/fluid-studio/src/{recipe.rs,prelude.psy}`
+/// with ZERO Psychoscript, ZERO JS VM, ZERO FFI, and deterministic `std.fuel` metering.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_fluid_studio
+
+pub const MAX_RECIPE_SOURCE: u64 = 64u64 * 1024u64
+priv const MAX_EVAL_STEPS: u64 = 2_000_000u64
+
+// ============================================================================
+// 1. Lexer with 1-Indexed Line Numbers
+// ============================================================================
+
+@derive(Eq, Show)
+priv enum TokKind {
+    Eof
+    Num { val: f64 }
+    Str { val: str }
+    Tpl { raw: str }
+    Ident { name: str }
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBrack
+    RBrack
+    Comma
+    Colon
+    Semi
+    Dot
+    Dots3
+    Question
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Eq
+    PlusEq
+    MinusEq
+    StarEq
+    SlashEq
+    PlusPlus
+    MinusMinus
+    EqEq
+    NotEq
+    Lt
+    LtEq
+    Gt
+    GtEq
+    AndAnd
+    OrOr
+    Bang
+    Arrow
+}
+
+priv struct Token {
+    kind: TokKind
+    line: u32
+}
+
+priv fn is_ident_start(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 36u8
+}
+
+priv fn is_ident_cont(c: u8) -> bool {
+    is_ident_start(c) || (c >= 48u8 && c <= 57u8)
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+priv fn lex_source(src: str) -> Vec<Token> fails { Fault } {
+    let b: [u8] = src
+    let n = b.len()
+    let i: u64 = 0u64
+    let line: u32 = 1u32
+    let out = Vec.new<Token>()
+    while i < n {
+        let c = b[i]
+        if c == 10u8 { line += 1u32; i += 1u64; continue }
+        if c == 32u8 || c == 9u8 || c == 13u8 { i += 1u64; continue }
+        // Line comment `//`
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 47u8 {
+            i += 2u64
+            while i < n && b[i] != 10u8 { i += 1u64 }
+            continue
+        }
+        // Block comment `/* ... */`
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8 {
+            i += 2u64
+            while i + 1u64 < n && !(b[i] == 42u8 && b[i + 1u64] == 47u8) {
+                if b[i] == 10u8 { line += 1u32 }
+                i += 1u64
+            }
+            if i + 1u64 < n { i += 2u64 } else { i = n }
+            continue
+        }
+        // String literal `"..."` or `'...'`
+        if c == 34u8 || c == 39u8 {
+            let quote = c
+            let start_line = line
+            i += 1u64
+            let buf = Vec.new<u8>()
+            let closed = false
+            while i < n {
+                let ch = b[i]
+                if ch == quote { i += 1u64; closed = true; break }
+                if ch == 10u8 { line += 1u32 }
+                if ch == 92u8 && i + 1u64 < n {
+                    i += 1u64
+                    let esc = b[i]
+                    if esc == 110u8 { buf.push(10u8) }
+                    else if esc == 116u8 { buf.push(9u8) }
+                    else if esc == 114u8 { buf.push(13u8) }
+                    else { buf.push(esc) }
+                    i += 1u64
+                } else {
+                    buf.push(ch)
+                    i += 1u64
+                }
+            }
+            if !closed {
+                fail Fault.new("recipe_failed", "Unterminated string literal").at_line(start_line)
+            }
+            out.push(Token { kind: .Str { val: std.text.from_utf8_lossy(buf.view_of()) }, line: start_line })
+            continue
+        }
+        // Template literal `` `...` ``
+        if c == 96u8 {
+            let start_line = line
+            i += 1u64
+            let buf = Vec.new<u8>()
+            let closed = false
+            while i < n {
+                let ch = b[i]
+                if ch == 96u8 { i += 1u64; closed = true; break }
+                if ch == 10u8 { line += 1u32 }
+                if ch == 92u8 && i + 1u64 < n {
+                    buf.push(ch); buf.push(b[i + 1u64]); i += 2u64
+                } else {
+                    buf.push(ch); i += 1u64
+                }
+            }
+            if !closed {
+                fail Fault.new("recipe_failed", "Unterminated template string").at_line(start_line)
+            }
+            out.push(Token { kind: .Tpl { raw: std.text.from_utf8_lossy(buf.view_of()) }, line: start_line })
+            continue
+        }
+        // Number literal (including `.5` and `1e-3`)
+        if is_digit(c) || (c == 46u8 && i + 1u64 < n && is_digit(b[i + 1u64])) {
+            let start = i
+            while i < n && (is_digit(b[i]) || b[i] == 95u8) { i += 1u64 }
+            if i < n && b[i] == 46u8 && (i + 1u64 >= n || b[i + 1u64] != 46u8) {
+                i += 1u64
+                while i < n && (is_digit(b[i]) || b[i] == 95u8) { i += 1u64 }
+            }
+            if i < n && (b[i] == 101u8 || b[i] == 69u8) {
+                i += 1u64
+                if i < n && (b[i] == 43u8 || b[i] == 45u8) { i += 1u64 }
+                while i < n && is_digit(b[i]) { i += 1u64 }
+            }
+            let raw_b = Vec.with_capacity<u8>(i - start)
+            for k in start..i { if b[k] != 95u8 { raw_b.push(b[k]) } }
+            let raw_s = std.text.from_utf8_lossy(raw_b.view_of())
+            let parsed: Option<f64> = try std.num.parse_f64(raw_s)
+            let .Some(fv) = parsed else {
+                fail Fault.new("recipe_failed", "Invalid number literal `${raw_s}`").at_line(line)
+            }
+            out.push(Token { kind: .Num { val: fv }, line })
+            continue
+        }
+        // Identifier or keyword
+        if is_ident_start(c) {
+            let start = i
+            while i < n && is_ident_cont(b[i]) { i += 1u64 }
+            let name = std.text.from_utf8_lossy(b[start..i])
+            out.push(Token { kind: .Ident { name }, line })
+            continue
+        }
+        // Multi-char operators
+        if c == 46u8 && i + 2u64 < n && b[i + 1u64] == 46u8 && b[i + 2u64] == 46u8 {
+            out.push(Token { kind: .Dots3, line }); i += 3u64; continue
+        }
+        if c == 61u8 && i + 1u64 < n && b[i + 1u64] == 62u8 {
+            out.push(Token { kind: .Arrow, line }); i += 2u64; continue
+        }
+        if c == 61u8 && i + 2u64 < n && b[i + 1u64] == 61u8 && b[i + 2u64] == 61u8 {
+            out.push(Token { kind: .EqEq, line }); i += 3u64; continue
+        }
+        if c == 33u8 && i + 2u64 < n && b[i + 1u64] == 61u8 && b[i + 2u64] == 61u8 {
+            out.push(Token { kind: .NotEq, line }); i += 3u64; continue
+        }
+        if c == 61u8 && i + 1u64 < n && b[i + 1u64] == 61u8 {
+            out.push(Token { kind: .EqEq, line }); i += 2u64; continue
+        }
+        if c == 33u8 && i + 1u64 < n && b[i + 1u64] == 61u8 {
+            out.push(Token { kind: .NotEq, line }); i += 2u64; continue
+        }
+        if c == 60u8 && i + 1u64 < n && b[i + 1u64] == 61u8 {
+            out.push(Token { kind: .LtEq, line }); i += 2u64; continue
+        }
+        if c == 62u8 && i + 1u64 < n && b[i + 1u64] == 61u8 {
+            out.push(Token { kind: .GtEq, line }); i += 2u64; continue
+        }
+        if c == 38u8 && i + 1u64 < n && b[i + 1u64] == 38u8 {
+            out.push(Token { kind: .AndAnd, line }); i += 2u64; continue
+        }
+        if c == 124u8 && i + 1u64 < n && b[i + 1u64] == 124u8 {
+            out.push(Token { kind: .OrOr, line }); i += 2u64; continue
+        }
+        if c == 43u8 && i + 1u64 < n && b[i + 1u64] == 43u8 {
+            out.push(Token { kind: .PlusPlus, line }); i += 2u64; continue
+        }
+        if c == 45u8 && i + 1u64 < n && b[i + 1u64] == 45u8 {
+            out.push(Token { kind: .MinusMinus, line }); i += 2u64; continue
+        }
+        if c == 43u8 && i + 1u64 < n && b[i + 1u64] == 61u8 {
+            out.push(Token { kind: .PlusEq, line }); i += 2u64; continue
+        }
+        if c == 45u8 && i + 1u64 < n && b[i + 1u64] == 61u8 {
+            out.push(Token { kind: .MinusEq, line }); i += 2u64; continue
+        }
+        if c == 42u8 && i + 1u64 < n && b[i + 1u64] == 61u8 {
+            out.push(Token { kind: .StarEq, line }); i += 2u64; continue
+        }
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 61u8 {
+            out.push(Token { kind: .SlashEq, line }); i += 2u64; continue
+        }
+        // Single-char punctuators
+        let tk: Option<TokKind> = if c == 40u8 { .Some(.LParen) }
+            else if c == 41u8 { .Some(.RParen) }
+            else if c == 123u8 { .Some(.LBrace) }
+            else if c == 125u8 { .Some(.RBrace) }
+            else if c == 91u8 { .Some(.LBrack) }
+            else if c == 93u8 { .Some(.RBrack) }
+            else if c == 44u8 { .Some(.Comma) }
+            else if c == 58u8 { .Some(.Colon) }
+            else if c == 59u8 { .Some(.Semi) }
+            else if c == 46u8 { .Some(.Dot) }
+            else if c == 63u8 { .Some(.Question) }
+            else if c == 43u8 { .Some(.Plus) }
+            else if c == 45u8 { .Some(.Minus) }
+            else if c == 42u8 { .Some(.Star) }
+            else if c == 47u8 { .Some(.Slash) }
+            else if c == 37u8 { .Some(.Percent) }
+            else if c == 61u8 { .Some(.Eq) }
+            else if c == 60u8 { .Some(.Lt) }
+            else if c == 62u8 { .Some(.Gt) }
+            else if c == 33u8 { .Some(.Bang) }
+            else { .None }
+        match tk {
+            .Some(k) => { out.push(Token { kind: move k, line }); i += 1u64 }
+            .None => fail Fault.new("recipe_failed", "Unexpected character in recipe").at_line(line)
+        }
+    }
+    out.push(Token { kind: .Eof, line })
+    out
+}
+
+// ============================================================================
+// 2. AST Arena (Flat `Vec<RExpr>` & `Vec<RStmt>`)
+// ============================================================================
+
+priv struct RObjProp {
+    spread: bool
+    key: str
+    val: u64
+}
+
+priv struct RArrItem {
+    spread: bool
+    expr: u64
+}
+
+priv enum RExprKind {
+    Undefined
+    Null
+    Bool { val: bool }
+    Num { val: f64 }
+    Str { val: str }
+    Tpl { raw: str }
+    Ident { name: str }
+    Arr { items: Vec<RArrItem> }
+    Obj { props: Vec<RObjProp> }
+    Unary { op: u8, arg: u64 }
+    Binary { op: u8, left: u64, right: u64 }
+    Ternary { cond: u64, then_e: u64, else_e: u64 }
+    Member { obj: u64, prop: str }
+    Index { obj: u64, idx: u64 }
+    Call { callee: u64, args: Vec<u64> }
+    Assign { op: u8, target: u64, val: u64 }
+    Update { op: u8, prefix: bool, target: u64 }
+    Arrow { params: Vec<str>, body_expr: Option<u64>, body_stmts: Vec<u64> }
+}
+
+priv struct RExpr {
+    kind: RExprKind
+    line: u32
+}
+
+priv enum RStmtKind {
+    Expr { expr: u64 }
+    Var { name: str, init: Option<u64> }
+    VarDestruct { names: Vec<str>, init: u64 }
+    Block { stmts: Vec<u64>, scoped: bool }
+    If { cond: u64, then_s: u64, else_s: Option<u64> }
+    While { cond: u64, body: u64 }
+    For { init: Option<u64>, cond: Option<u64>, step: Option<u64>, body: u64 }
+    ForOf { name: str, iter: u64, body: u64 }
+    Return { val: Option<u64> }
+    Break
+    Continue
+}
+
+priv struct RStmt {
+    kind: RStmtKind
+    line: u32
+}
+
+// Operator codes
+priv const OP_NEG: u8 = 1u8
+priv const OP_NOT: u8 = 2u8
+priv const OP_POS: u8 = 3u8
+priv const OP_ADD: u8 = 10u8
+priv const OP_SUB: u8 = 11u8
+priv const OP_MUL: u8 = 12u8
+priv const OP_DIV: u8 = 13u8
+priv const OP_MOD: u8 = 14u8
+priv const OP_EQ: u8 = 20u8
+priv const OP_NEQ: u8 = 21u8
+priv const OP_LT: u8 = 22u8
+priv const OP_LTE: u8 = 23u8
+priv const OP_GT: u8 = 24u8
+priv const OP_GTE: u8 = 25u8
+priv const OP_AND: u8 = 26u8
+priv const OP_OR: u8 = 27u8
+priv const OP_ASSIGN: u8 = 30u8
+priv const OP_ADD_ASSIGN: u8 = 31u8
+priv const OP_SUB_ASSIGN: u8 = 32u8
+priv const OP_MUL_ASSIGN: u8 = 33u8
+priv const OP_DIV_ASSIGN: u8 = 34u8
+priv const OP_INC: u8 = 40u8
+priv const OP_DEC: u8 = 41u8
+
+priv struct Parser {
+    toks: Vec<Token>
+    pos: u64
+    exprs: Vec<RExpr>
+    stmts: Vec<RStmt>
+}
+
+priv fn Parser.cur_line(p: Parser) -> u32 {
+    if p.pos < p.toks.len() { p.toks[p.pos].line } else { 1u32 }
+}
+
+priv fn Parser.at_eof(p: Parser) -> bool {
+    p.pos >= p.toks.len() || (p.toks[p.pos].kind is .Eof)
+}
+
+priv fn Parser.is_kw(p: Parser, kw: str) -> bool {
+    if p.pos >= p.toks.len() { return false }
+    match p.toks[p.pos].kind {
+        .Ident { name } => name == kw
+        _ => false
+    }
+}
+
+priv fn Parser.add_expr(mut p: Parser, move kind: RExprKind, line: u32) -> u64 {
+    let id = p.exprs.len()
+    p.exprs.push(RExpr { kind: move kind, line })
+    id
+}
+
+priv fn Parser.add_stmt(mut p: Parser, move kind: RStmtKind, line: u32) -> u64 {
+    let id = p.stmts.len()
+    p.stmts.push(RStmt { kind: move kind, line })
+    id
+}
+
+priv fn Parser.eat_semi(mut p: Parser) {
+    if p.pos < p.toks.len() && (p.toks[p.pos].kind is .Semi) { p.pos += 1u64 }
+}
+
+priv fn Parser.expect_ident(mut p: Parser) -> str fails { Fault } {
+    if p.pos < p.toks.len() {
+        if p.toks[p.pos].kind is .Ident { name } {
+            let out = name.clone()
+            p.pos += 1u64
+            return out
+        }
+    }
+    fail Fault.new("recipe_failed", "Expected identifier").at_line(p.cur_line())
+}
+
+priv fn Parser.parse_program(mut p: Parser) -> Vec<u64> fails { Fault } {
+    let top = Vec.new<u64>()
+    while !p.at_eof() {
+        if p.toks[p.pos].kind is .Semi { p.pos += 1u64; continue }
+        top.push(p.parse_stmt()?)
+    }
+    top
+}
+
+priv fn Parser.parse_stmt(mut p: Parser) -> u64 fails { Fault } {
+    let line = p.cur_line()
+    if p.is_kw("const") || p.is_kw("let") || p.is_kw("var") {
+        p.pos += 1u64
+        if p.pos < p.toks.len() && (p.toks[p.pos].kind is .LBrack) {
+            p.pos += 1u64
+            let names = Vec.new<str>()
+            while !p.at_eof() && !(p.toks[p.pos].kind is .RBrack) {
+                names.push(p.expect_ident()?)
+                if p.pos < p.toks.len() && (p.toks[p.pos].kind is .Comma) { p.pos += 1u64 }
+            }
+            if p.pos >= p.toks.len() || !(p.toks[p.pos].kind is .RBrack) {
+                fail Fault.new("recipe_failed", "Expected `]` in destructuring").at_line(p.cur_line())
+            }
+            p.pos += 1u64
+            if p.pos >= p.toks.len() || !(p.toks[p.pos].kind is .Eq) {
+                fail Fault.new("recipe_failed", "Expected `=` after destructuring").at_line(p.cur_line())
+            }
+            p.pos += 1u64
+            let init = p.parse_expr()?
+            p.eat_semi()
+            return p.add_stmt(.VarDestruct { names: move names, init }, line)
+        }
+        let name = p.expect_ident()?
+        let init: Option<u64> = if p.pos < p.toks.len() && (p.toks[p.pos].kind is .Eq) {
+            p.pos += 1u64
+            .Some(p.parse_expr()?)
+        } else {
+            .None
+        }
+        // Support `let a = 1, b = 2`
+        if p.pos < p.toks.len() && (p.toks[p.pos].kind is .Comma) {
+            let stmts = Vec.new<u64>()
+            stmts.push(p.add_stmt(.Var { name: move name, init }, line))
+            while p.pos < p.toks.len() && (p.toks[p.pos].kind is .Comma) {
+                p.pos += 1u64
+                let n2 = p.expect_ident()?
+                let i2: Option<u64> = if p.pos < p.toks.len() && (p.toks[p.pos].kind is .Eq) {
+                    p.pos += 1u64
+                    .Some(p.parse_expr()?)
+                } else {
+                    .None
+                }
+                stmts.push(p.add_stmt(.Var { name: move n2, init: i2 }, line))
+            }
+            p.eat_semi()
+            return p.add_stmt(.Block { stmts: move stmts, scoped: false }, line)
+        }
+        p.eat_semi()
+        return p.add_stmt(.Var { name: move name, init }, line)
+    }
+    if p.toks[p.pos].kind is .LBrace {
+        return p.parse_block()?
+    }
+    if p.is_kw("if") {
+        p.pos += 1u64
+        if !(p.toks[p.pos].kind is .LParen) { fail Fault.new("recipe_failed", "Expected `(` after if").at_line(line) }
+        p.pos += 1u64
+        let cond = p.parse_expr()?
+        if !(p.toks[p.pos].kind is .RParen) { fail Fault.new("recipe_failed", "Expected `)` after if condition").at_line(p.cur_line()) }
+        p.pos += 1u64
+        let then_s = p.parse_stmt()?
+        let else_s: Option<u64> = if p.is_kw("else") { p.pos += 1u64; .Some(p.parse_stmt()?) } else { .None }
+        return p.add_stmt(.If { cond, then_s, else_s }, line)
+    }
+    if p.is_kw("while") {
+        p.pos += 1u64
+        if !(p.toks[p.pos].kind is .LParen) { fail Fault.new("recipe_failed", "Expected `(` after while").at_line(line) }
+        p.pos += 1u64
+        let cond = p.parse_expr()?
+        if !(p.toks[p.pos].kind is .RParen) { fail Fault.new("recipe_failed", "Expected `)` after while condition").at_line(p.cur_line()) }
+        p.pos += 1u64
+        let body = p.parse_stmt()?
+        return p.add_stmt(.While { cond, body }, line)
+    }
+    if p.is_kw("for") {
+        p.pos += 1u64
+        if !(p.toks[p.pos].kind is .LParen) { fail Fault.new("recipe_failed", "Expected `(` after for").at_line(line) }
+        p.pos += 1u64
+        // Check `for (const/let x of expr)`
+        let save = p.pos
+        if p.is_kw("const") || p.is_kw("let") || p.is_kw("var") {
+            p.pos += 1u64
+            if p.pos + 1u64 < p.toks.len() {
+                if p.toks[p.pos].kind is .Ident { name } {
+                    let vn = name.clone()
+                    p.pos += 1u64
+                    if p.is_kw("of") {
+                        p.pos += 1u64
+                        let iter = p.parse_expr()?
+                        if !(p.toks[p.pos].kind is .RParen) { fail Fault.new("recipe_failed", "Expected `)` in for..of").at_line(p.cur_line()) }
+                        p.pos += 1u64
+                        let body = p.parse_stmt()?
+                        return p.add_stmt(.ForOf { name: move vn, iter, body }, line)
+                    }
+                }
+            }
+            p.pos = save
+        }
+        let init: Option<u64> = if p.toks[p.pos].kind is .Semi {
+            p.pos += 1u64; .None
+        } else {
+            let st = p.parse_stmt()?
+            .Some(st)
+        }
+        let cond: Option<u64> = if p.toks[p.pos].kind is .Semi {
+            p.pos += 1u64; .None
+        } else {
+            let ce = p.parse_expr()?
+            p.eat_semi()
+            .Some(ce)
+        }
+        let step: Option<u64> = if p.toks[p.pos].kind is .RParen {
+            .None
+        } else {
+            .Some(p.parse_expr()?)
+        }
+        if !(p.toks[p.pos].kind is .RParen) { fail Fault.new("recipe_failed", "Expected `)` in for").at_line(p.cur_line()) }
+        p.pos += 1u64
+        let body = p.parse_stmt()?
+        return p.add_stmt(.For { init, cond, step, body }, line)
+    }
+    if p.is_kw("return") {
+        p.pos += 1u64
+        let val: Option<u64> = if p.at_eof() || (p.toks[p.pos].kind is .Semi) || (p.toks[p.pos].kind is .RBrace) {
+            .None
+        } else {
+            .Some(p.parse_expr()?)
+        }
+        p.eat_semi()
+        return p.add_stmt(.Return { val }, line)
+    }
+    if p.is_kw("break") { p.pos += 1u64; p.eat_semi(); return p.add_stmt(.Break, line) }
+    if p.is_kw("continue") { p.pos += 1u64; p.eat_semi(); return p.add_stmt(.Continue, line) }
+    let e = p.parse_expr()?
+    p.eat_semi()
+    p.add_stmt(.Expr { expr: e }, line)
+}
+
+priv fn Parser.parse_block(mut p: Parser) -> u64 fails { Fault } {
+    let line = p.cur_line()
+    if !(p.toks[p.pos].kind is .LBrace) { fail Fault.new("recipe_failed", "Expected `{`").at_line(line) }
+    p.pos += 1u64
+    let stmts = Vec.new<u64>()
+    while !p.at_eof() && !(p.toks[p.pos].kind is .RBrace) {
+        if p.toks[p.pos].kind is .Semi { p.pos += 1u64; continue }
+        stmts.push(p.parse_stmt()?)
+    }
+    if p.at_eof() { fail Fault.new("recipe_failed", "Expected `}`").at_line(p.cur_line()) }
+    p.pos += 1u64
+    p.add_stmt(.Block { stmts: move stmts, scoped: true }, line)
+}
+
+priv fn Parser.try_parse_arrow(mut p: Parser) -> Option<u64> fails { Fault } {
+    let save = p.pos
+    let line = p.cur_line()
+    let params = Vec.new<str>()
+    if p.toks[p.pos].kind is .Ident { name } {
+        let nm = name.clone()
+        if p.pos + 1u64 < p.toks.len() && (p.toks[p.pos + 1u64].kind is .Arrow) {
+            params.push(move nm)
+            p.pos += 2u64
+            return .Some(p.parse_arrow_body(move params, line)?)
+        }
+        return .None
+    }
+    if p.toks[p.pos].kind is .LParen {
+        p.pos += 1u64
+        let ok = true
+        while !p.at_eof() && !(p.toks[p.pos].kind is .RParen) {
+            if p.toks[p.pos].kind is .Ident { name } {
+                params.push(name.clone())
+                p.pos += 1u64
+                if p.pos < p.toks.len() && (p.toks[p.pos].kind is .Comma) { p.pos += 1u64 }
+            } else {
+                ok = false; break
+            }
+        }
+        if ok && p.pos + 1u64 < p.toks.len() && (p.toks[p.pos].kind is .RParen) && (p.toks[p.pos + 1u64].kind is .Arrow) {
+            p.pos += 2u64
+            return .Some(p.parse_arrow_body(move params, line)?)
+        }
+        p.pos = save
+    }
+    .None
+}
+
+priv fn Parser.parse_arrow_body(mut p: Parser, move params: Vec<str>, line: u32) -> u64 fails { Fault } {
+    if p.toks[p.pos].kind is .LBrace {
+        p.pos += 1u64
+        let stmts = Vec.new<u64>()
+        while !p.at_eof() && !(p.toks[p.pos].kind is .RBrace) {
+            if p.toks[p.pos].kind is .Semi { p.pos += 1u64; continue }
+            stmts.push(p.parse_stmt()?)
+        }
+        if p.at_eof() { fail Fault.new("recipe_failed", "Expected `}` in arrow function").at_line(p.cur_line()) }
+        p.pos += 1u64
+        return p.add_expr(.Arrow { params: move params, body_expr: .None, body_stmts: move stmts }, line)
+    }
+    let be = p.parse_expr()?
+    p.add_expr(.Arrow { params: move params, body_expr: .Some(be), body_stmts: Vec.new<u64>() }, line)
+}
+
+priv fn Parser.parse_expr(mut p: Parser) -> u64 fails { Fault } {
+    if p.try_parse_arrow()? is .Some(ae) { return ae }
+    p.parse_assign()?
+}
+
+priv fn Parser.parse_assign(mut p: Parser) -> u64 fails { Fault } {
+    let left = p.parse_ternary()?
+    if p.pos >= p.toks.len() { return left }
+    let op_opt: Option<u8> = match p.toks[p.pos].kind {
+        .Eq => .Some(OP_ASSIGN)
+        .PlusEq => .Some(OP_ADD_ASSIGN)
+        .MinusEq => .Some(OP_SUB_ASSIGN)
+        .StarEq => .Some(OP_MUL_ASSIGN)
+        .SlashEq => .Some(OP_DIV_ASSIGN)
+        _ => .None
+    }
+    if op_opt is .Some(op) {
+        let line = p.cur_line()
+        p.pos += 1u64
+        let val = p.parse_expr()?
+        return p.add_expr(.Assign { op, target: left, val }, line)
+    }
+    left
+}
+
+priv fn Parser.parse_ternary(mut p: Parser) -> u64 fails { Fault } {
+    let cond = p.parse_or()?
+    if p.pos < p.toks.len() && (p.toks[p.pos].kind is .Question) {
+        let line = p.cur_line()
+        p.pos += 1u64
+        let then_e = p.parse_expr()?
+        if !(p.toks[p.pos].kind is .Colon) { fail Fault.new("recipe_failed", "Expected `:` in ternary").at_line(p.cur_line()) }
+        p.pos += 1u64
+        let else_e = p.parse_expr()?
+        return p.add_expr(.Ternary { cond, then_e, else_e }, line)
+    }
+    cond
+}
+
+priv fn Parser.parse_or(mut p: Parser) -> u64 fails { Fault } {
+    let left = p.parse_and()?
+    while p.pos < p.toks.len() && (p.toks[p.pos].kind is .OrOr) {
+        let line = p.cur_line()
+        p.pos += 1u64
+        let right = p.parse_and()?
+        left = p.add_expr(.Binary { op: OP_OR, left, right }, line)
+    }
+    left
+}
+
+priv fn Parser.parse_and(mut p: Parser) -> u64 fails { Fault } {
+    let left = p.parse_eq()?
+    while p.pos < p.toks.len() && (p.toks[p.pos].kind is .AndAnd) {
+        let line = p.cur_line()
+        p.pos += 1u64
+        let right = p.parse_eq()?
+        left = p.add_expr(.Binary { op: OP_AND, left, right }, line)
+    }
+    left
+}
+
+priv fn Parser.parse_eq(mut p: Parser) -> u64 fails { Fault } {
+    let left = p.parse_cmp()?
+    while p.pos < p.toks.len() {
+        let op: u8 = match p.toks[p.pos].kind {
+            .EqEq => OP_EQ
+            .NotEq => OP_NEQ
+            _ => break
+        }
+        let line = p.cur_line()
+        p.pos += 1u64
+        let right = p.parse_cmp()?
+        left = p.add_expr(.Binary { op, left, right }, line)
+    }
+    left
+}
+
+priv fn Parser.parse_cmp(mut p: Parser) -> u64 fails { Fault } {
+    let left = p.parse_add()?
+    while p.pos < p.toks.len() {
+        let op: u8 = match p.toks[p.pos].kind {
+            .Lt => OP_LT
+            .LtEq => OP_LTE
+            .Gt => OP_GT
+            .GtEq => OP_GTE
+            _ => break
+        }
+        let line = p.cur_line()
+        p.pos += 1u64
+        let right = p.parse_add()?
+        left = p.add_expr(.Binary { op, left, right }, line)
+    }
+    left
+}
+
+priv fn Parser.parse_add(mut p: Parser) -> u64 fails { Fault } {
+    let left = p.parse_mul()?
+    while p.pos < p.toks.len() {
+        let op: u8 = match p.toks[p.pos].kind {
+            .Plus => OP_ADD
+            .Minus => OP_SUB
+            _ => break
+        }
+        let line = p.cur_line()
+        p.pos += 1u64
+        let right = p.parse_mul()?
+        left = p.add_expr(.Binary { op, left, right }, line)
+    }
+    left
+}
+
+priv fn Parser.parse_mul(mut p: Parser) -> u64 fails { Fault } {
+    let left = p.parse_unary()?
+    while p.pos < p.toks.len() {
+        let op: u8 = match p.toks[p.pos].kind {
+            .Star => OP_MUL
+            .Slash => OP_DIV
+            .Percent => OP_MOD
+            _ => break
+        }
+        let line = p.cur_line()
+        p.pos += 1u64
+        let right = p.parse_unary()?
+        left = p.add_expr(.Binary { op, left, right }, line)
+    }
+    left
+}
+
+priv fn Parser.parse_unary(mut p: Parser) -> u64 fails { Fault } {
+    let line = p.cur_line()
+    if p.pos < p.toks.len() {
+        match p.toks[p.pos].kind {
+            .Minus => { p.pos += 1u64; let a = p.parse_unary()?; return p.add_expr(.Unary { op: OP_NEG, arg: a }, line) }
+            .Plus => { p.pos += 1u64; let a = p.parse_unary()?; return p.add_expr(.Unary { op: OP_POS, arg: a }, line) }
+            .Bang => { p.pos += 1u64; let a = p.parse_unary()?; return p.add_expr(.Unary { op: OP_NOT, arg: a }, line) }
+            .PlusPlus => { p.pos += 1u64; let a = p.parse_unary()?; return p.add_expr(.Update { op: OP_INC, prefix: true, target: a }, line) }
+            .MinusMinus => { p.pos += 1u64; let a = p.parse_unary()?; return p.add_expr(.Update { op: OP_DEC, prefix: true, target: a }, line) }
+            _ => {}
+        }
+    }
+    p.parse_postfix()?
+}
+
+priv fn Parser.parse_postfix(mut p: Parser) -> u64 fails { Fault } {
+    let cur = p.parse_primary()?
+    while p.pos < p.toks.len() {
+        let line = p.cur_line()
+        match p.toks[p.pos].kind {
+            .Dot => {
+                p.pos += 1u64
+                let prop = p.expect_ident()?
+                cur = p.add_expr(.Member { obj: cur, prop: move prop }, line)
+            }
+            .LBrack => {
+                p.pos += 1u64
+                let idx = p.parse_expr()?
+                if !(p.toks[p.pos].kind is .RBrack) { fail Fault.new("recipe_failed", "Expected `]`").at_line(p.cur_line()) }
+                p.pos += 1u64
+                cur = p.add_expr(.Index { obj: cur, idx }, line)
+            }
+            .LParen => {
+                p.pos += 1u64
+                let args = Vec.new<u64>()
+                while !p.at_eof() && !(p.toks[p.pos].kind is .RParen) {
+                    args.push(p.parse_expr()?)
+                    if p.pos < p.toks.len() && (p.toks[p.pos].kind is .Comma) { p.pos += 1u64 }
+                }
+                if !(p.toks[p.pos].kind is .RParen) { fail Fault.new("recipe_failed", "Expected `)`").at_line(p.cur_line()) }
+                p.pos += 1u64
+                cur = p.add_expr(.Call { callee: cur, args: move args }, line)
+            }
+            .PlusPlus => { p.pos += 1u64; cur = p.add_expr(.Update { op: OP_INC, prefix: false, target: cur }, line) }
+            .MinusMinus => { p.pos += 1u64; cur = p.add_expr(.Update { op: OP_DEC, prefix: false, target: cur }, line) }
+            _ => break
+        }
+    }
+    cur
+}
+
+priv fn Parser.parse_primary(mut p: Parser) -> u64 fails { Fault } {
+    if p.at_eof() { fail Fault.new("recipe_failed", "Unexpected end of recipe").at_line(p.cur_line()) }
+    let line = p.cur_line()
+    match p.toks[p.pos].kind {
+        .Num { val } => { p.pos += 1u64; p.add_expr(.Num { val }, line) }
+        .Str { val } => { let s = val.clone(); p.pos += 1u64; p.add_expr(.Str { val: move s }, line) }
+        .Tpl { raw } => { let s = raw.clone(); p.pos += 1u64; p.add_expr(.Tpl { raw: move s }, line) }
+        .Ident { name } => {
+            let nm = name.clone()
+            p.pos += 1u64
+            if nm == "true" { return p.add_expr(.Bool { val: true }, line) }
+            if nm == "false" { return p.add_expr(.Bool { val: false }, line) }
+            if nm == "null" { return p.add_expr(.Null, line) }
+            if nm == "undefined" { return p.add_expr(.Undefined, line) }
+            p.add_expr(.Ident { name: move nm }, line)
+        }
+        .LParen => {
+            p.pos += 1u64
+            let e = p.parse_expr()?
+            if !(p.toks[p.pos].kind is .RParen) { fail Fault.new("recipe_failed", "Expected `)`").at_line(p.cur_line()) }
+            p.pos += 1u64
+            e
+        }
+        .LBrack => {
+            p.pos += 1u64
+            let items = Vec.new<RArrItem>()
+            while !p.at_eof() && !(p.toks[p.pos].kind is .RBrack) {
+                let sp = false
+                if p.toks[p.pos].kind is .Dots3 { sp = true; p.pos += 1u64 }
+                let e = p.parse_expr()?
+                items.push(RArrItem { spread: sp, expr: e })
+                if p.pos < p.toks.len() && (p.toks[p.pos].kind is .Comma) { p.pos += 1u64 }
+            }
+            if !(p.toks[p.pos].kind is .RBrack) { fail Fault.new("recipe_failed", "Expected `]`").at_line(p.cur_line()) }
+            p.pos += 1u64
+            p.add_expr(.Arr { items: move items }, line)
+        }
+        .LBrace => {
+            p.pos += 1u64
+            let props = Vec.new<RObjProp>()
+            while !p.at_eof() && !(p.toks[p.pos].kind is .RBrace) {
+                if p.toks[p.pos].kind is .Dots3 {
+                    p.pos += 1u64
+                    let ve = p.parse_expr()?
+                    props.push(RObjProp { spread: true, key: "", val: ve })
+                } else {
+                    let key_line = p.cur_line()
+                    let key: str = match p.toks[p.pos].kind {
+                        .Ident { name } => { let s = name.clone(); p.pos += 1u64; s }
+                        .Str { val } => { let s = val.clone(); p.pos += 1u64; s }
+                        _ => fail Fault.new("recipe_failed", "Expected property name in `{ ... }`").at_line(key_line)
+                    }
+                    if p.pos < p.toks.len() && (p.toks[p.pos].kind is .Colon) {
+                        p.pos += 1u64
+                        let ve = p.parse_expr()?
+                        props.push(RObjProp { spread: false, key: move key, val: ve })
+                    } else {
+                        let ve = p.add_expr(.Ident { name: key.clone() }, key_line)
+                        props.push(RObjProp { spread: false, key: move key, val: ve })
+                    }
+                }
+                if p.pos < p.toks.len() && (p.toks[p.pos].kind is .Comma) { p.pos += 1u64 }
+            }
+            if !(p.toks[p.pos].kind is .RBrace) { fail Fault.new("recipe_failed", "Expected `}`").at_line(p.cur_line()) }
+            p.pos += 1u64
+            p.add_expr(.Obj { props: move props }, line)
+        }
+        _ => fail Fault.new("recipe_failed", "Unexpected token in expression").at_line(line)
+    }
+}
+
+// ============================================================================
+// 3. Evaluator Runtime Values & `std.fuel`-Metered Execution
+// ============================================================================
+
+priv enum RVal {
+    Undefined
+    Null
+    Bool { val: bool }
+    Num { val: f64 }
+    Str { val: str }
+    Arr { items: Vec<RVal> }
+    Obj { map: pe_codec.SortedMap<RVal> }
+    Shape { opts: pe_codec.SortedMap<RVal> }
+    Rng { idx: u64 }
+    Builtin { name: str }
+    MathNs
+    ConsoleNs
+    Arrow { expr_id: u64 }
+}
+
+priv fn RVal.clone_val(v: RVal) -> RVal {
+    match v {
+        .Undefined => .Undefined
+        .Null => .Null
+        .Bool { val } => .Bool { val }
+        .Num { val } => .Num { val }
+        .Str { val } => .Str { val: val.clone() }
+        .Arr { items } => {
+            let out = Vec.with_capacity<RVal>(items.len())
+            for i in 0u64..items.len() { out.push(items[i].clone_val()) }
+            .Arr { items: move out }
+        }
+        .Obj { map } => {
+            let out = pe_codec.SortedMap.new<RVal>()
+            for i in 0u64..map.len() {
+                if map.val_at_view(i) is .Some(mv) {
+                    let _ = out.insert((map.key_at(i) ?? "").to_owned(), mv.clone_val())
+                }
+            }
+            .Obj { map: move out }
+        }
+        .Shape { opts } => {
+            let out = pe_codec.SortedMap.new<RVal>()
+            for i in 0u64..opts.len() {
+                if opts.val_at_view(i) is .Some(mv) {
+                    let _ = out.insert((opts.key_at(i) ?? "").to_owned(), mv.clone_val())
+                }
+            }
+            .Shape { opts: move out }
+        }
+        .Rng { idx } => .Rng { idx }
+        .Builtin { name } => .Builtin { name: name.clone() }
+        .MathNs => .MathNs
+        .ConsoleNs => .ConsoleNs
+        .Arrow { expr_id } => .Arrow { expr_id }
+    }
+}
+
+priv fn RVal.truthy(v: RVal) -> bool {
+    match v {
+        .Undefined | .Null => false
+        .Bool { val } => val
+        .Num { val } => val != 0.0 && !std.f64.is_nan(val)
+        .Str { val } => val.len() > 0u64
+        _ => true
+    }
+}
+
+priv fn RVal.as_num(v: RVal) -> f64 {
+    match v {
+        .Num { val } => val
+        .Bool { val } => if val { 1.0 } else { 0.0 }
+        .Null => 0.0
+        _ => 0.0 / 0.0
+    }
+}
+
+priv fn RVal.to_text(v: RVal) -> str {
+    match v {
+        .Undefined => "undefined"
+        .Null => "null"
+        .Bool { val } => if val { "true" } else { "false" }
+        .Num { val } => {
+            if std.f64.is_finite(val) && val == std.f64.floor(val) && std.f64.abs(val) < 1.0e12 {
+                "${val.to_i64()}"
+            } else {
+                "${val}"
+            }
+        }
+        .Str { val } => val.clone()
+        _ => "[object]"
+    }
+}
+
+priv fn rval_to_json(v: RVal, line: u32, name: str) -> std.json.Value fails { Fault } {
+    match v {
+        .Undefined => fail Fault.new("undefined_value", "${name} is undefined. Check the spelling of the name you passed.").at_line(line)
+        .Null => .Null
+        .Bool { val } => .Bool { value: val }
+        .Num { val } => {
+            if !std.f64.is_finite(val) || std.f64.abs(val) >= 1.0e30 {
+                fail Fault.new("not_a_number", "${name} is ${val}, the result of arithmetic on something that is not a number.").at_line(line)
+            }
+            std.json.Value.from_f64(val)
+        }
+        .Str { val } => .Str { value: val.clone() }
+        .Arr { items } => {
+            let buf = std.buf.new<std.json.Value>()
+            for i in 0u64..items.len() {
+                buf.push(rval_to_json(items[i], line, "${name}[${i}]")?)
+            }
+            .List { items: move buf }
+        }
+        .Obj { map } => {
+            let o = std.json.object()
+            for i in 0u64..map.len() {
+                let k = (map.key_at(i) ?? "").to_owned()
+                if map.val_at_view(i) is .Some(mv) {
+                    o.push(k, rval_to_json(mv, line, "${name}.${k}")?)
+                }
+            }
+            o.finish()
+        }
+        .Shape { opts } => {
+            let o = std.json.object()
+            for i in 0u64..opts.len() {
+                let k = (opts.key_at(i) ?? "").to_owned()
+                if opts.val_at_view(i) is .Some(mv) {
+                    o.push(k, rval_to_json(mv, line, "${name}.${k}")?)
+                }
+            }
+            o.finish()
+        }
+        .Builtin { .. } | .Rng { .. } | .Arrow { .. } => {
+            fail Fault.new("wrong_type", "${name} is a function that was not called.").at_line(line)
+        }
+        _ => fail Fault.new("wrong_type", "${name} cannot be used as a value.").at_line(line)
+    }
+}
+
+priv fn json_to_rval(v: std.json.Value) -> RVal {
+    match v {
+        .Null => .Null
+        .Bool { value } => .Bool { val: value }
+        .Number { .. } => .Num { val: v.as_f64() ?? 0.0 }
+        .Str { value } => .Str { val: value.clone() }
+        .List { items } => {
+            let out = Vec.with_capacity<RVal>(items.len())
+            for i in 0u64..items.len() { out.push(json_to_rval(items[i])) }
+            .Arr { items: move out }
+        }
+        .Object { keys, values } => {
+            let m = pe_codec.SortedMap.new<RVal>()
+            for i in 0u64..keys.len() {
+                let _ = m.insert(keys[i].clone(), json_to_rval(values[i]))
+            }
+            .Obj { map: move m }
+        }
+    }
+}
+
+priv struct SaidCall {
+    fn_name: str
+    line: u32
+    all: std.json.Value
+}
+
+priv enum FlowCtrl {
+    None
+    Return { val: RVal }
+    Break
+    Continue
+}
+
+priv struct Evaluator {
+    exprs: Vec<RExpr>
+    stmts: Vec<RStmt>
+    scopes: Vec<pe_codec.SortedMap<RVal>>
+    rngs: Vec<u32>
+    given: pe_codec.SortedMap<std.json.Value>
+    declared: pe_codec.SortedMap<std.json.Value>
+    asked_params: bool
+    said: Vec<SaidCall>
+    logs: Vec<str>
+    steps: u64
+    max_steps: u64
+    mem: std.fuel.MemoryBudget
+    max_calls: u64
+}
+
+priv fn Evaluator.reserve(mut ev: Evaluator, bytes: u64, line: u32) fails { Fault } {
+    if ev.mem.try_reserve(bytes).is_err() {
+        fail Fault.new("memory_limit", "The recipe exceeded its deterministic memory budget.").with_fix("Reduce sources or keyframe path length.").at_line(line)
+    }
+}
+
+priv fn Evaluator.step(mut ev: Evaluator, line: u32) fails { Fault } {
+    std.fuel.charge(1u64)
+    ev.steps += 1u64
+    if ev.steps > ev.max_steps {
+        fail Fault.new("too_slow", "The recipe ran on without an end.").with_fix("Look for a loop that never stops.").at_line(line)
+    }
+}
+
+priv fn Evaluator.push_scope(mut ev: Evaluator) {
+    ev.scopes.push(pe_codec.SortedMap.new<RVal>())
+}
+
+priv fn Evaluator.pop_scope(mut ev: Evaluator) {
+    let _ = try ev.scopes.pop()
+}
+
+priv fn Evaluator.define(mut ev: Evaluator, name: str, move val: RVal) {
+    let top = ev.scopes.len() - 1u64
+    let _ = ev.scopes[top].insert(name.clone(), move val)
+}
+
+priv fn Evaluator.lookup(ev: Evaluator, name: str) -> Option<RVal> {
+    let i = ev.scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if ev.scopes[i].get_view(name) is .Some(v) {
+            return .Some(v.clone_val())
+        }
+    }
+    .None
+}
+
+priv fn Evaluator.assign_var(mut ev: Evaluator, name: str, move val: RVal) {
+    let i = ev.scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if ev.scopes[i].contains(name) {
+            let _ = ev.scopes[i].insert(name.clone(), move val)
+            return
+        }
+    }
+    let top = ev.scopes.len() - 1u64
+    let _ = ev.scopes[top].insert(name.clone(), move val)
+}
+
+@overflow(wrap)
+@deterministic
+priv fn mulberry32_init(seed: f64) -> u32 {
+    let s = std.f64.floor(seed).to_i64().to_u32()
+    s * 2654435761u32
+}
+
+@overflow(wrap)
+@deterministic
+priv fn mulberry32_next(state: u32) -> (u32, f64) {
+    let s = state + 0x6d2b_79f5u32
+    let t = (s ^ (s >> 15u32)) * (1u32 | s)
+    t = (t + ((t ^ (t >> 7u32)) * (61u32 | t))) ^ t
+    let out = t ^ (t >> 14u32)
+    (s, out.to_f64() / 4294967296.0)
+}
+
+priv fn Evaluator.eval_stmt(mut ev: Evaluator, sid: u64) -> FlowCtrl fails { Fault } {
+    let line = ev.stmts[sid].line
+    ev.step(line)?
+    match ev.stmts[sid].kind {
+        .Expr { expr } => { let _ = ev.eval_expr(expr)?; .None }
+        .Var { name, init } => {
+            let nm = name.clone()
+            let v: RVal = match init { .Some(ei) => ev.eval_expr(ei)?, .None => RVal.Undefined }
+            ev.define(nm, move v)
+            .None
+        }
+        .VarDestruct { names, init } => {
+            let ns = Vec.with_capacity<str>(names.len())
+            for i in 0u64..names.len() { ns.push(names[i].clone()) }
+            let val = ev.eval_expr(init)?
+            match val {
+                .Arr { items } => {
+                    for i in 0u64..ns.len() {
+                        let v: RVal = if i < items.len() { items[i].clone_val() } else { RVal.Undefined }
+                        ev.define(ns[i], move v)
+                    }
+                }
+                _ => fail Fault.new("recipe_failed", "Cannot destructure non-array value").at_line(line)
+            }
+            .None
+        }
+        .Block { stmts, scoped } => {
+            let list = Vec.with_capacity<u64>(stmts.len())
+            for i in 0u64..stmts.len() { list.push(stmts[i]) }
+            if scoped { ev.push_scope() }
+            let ctrl: FlowCtrl = .None
+            for i in 0u64..list.len() {
+                ctrl = ev.eval_stmt(list[i])?
+                if !(ctrl is .None) { break }
+            }
+            if scoped { ev.pop_scope() }
+            ctrl
+        }
+        .If { cond, then_s, else_s } => {
+            let c = ev.eval_expr(cond)?
+            if c.truthy() {
+                ev.eval_stmt(then_s)?
+            } else if else_s is .Some(es) {
+                ev.eval_stmt(es)?
+            } else {
+                .None
+            }
+        }
+        .While { cond, body } => {
+            loop {
+                ev.step(line)?
+                if !ev.eval_expr(cond)?.truthy() { break }
+                match ev.eval_stmt(body)? {
+                    .Break => break
+                    .Continue => {}
+                    .Return { val } => return .Return { val: move val }
+                    .None => {}
+                }
+            }
+            .None
+        }
+        .For { init, cond, step, body } => {
+            ev.push_scope()
+            if init is .Some(si) { let _ = ev.eval_stmt(si)? }
+            loop {
+                ev.step(line)?
+                if cond is .Some(ce) {
+                    if !ev.eval_expr(ce)?.truthy() { break }
+                }
+                match ev.eval_stmt(body)? {
+                    .Break => break
+                    .Continue => {}
+                    .Return { val } => { ev.pop_scope(); return .Return { val: move val } }
+                    .None => {}
+                }
+                if step is .Some(se) { let _ = ev.eval_expr(se)? }
+            }
+            ev.pop_scope()
+            .None
+        }
+        .ForOf { name, iter, body } => {
+            let nm = name.clone()
+            let arr = ev.eval_expr(iter)?
+            match arr {
+                .Arr { items } => {
+                    for i in 0u64..items.len() {
+                        ev.step(line)?
+                        ev.push_scope()
+                        ev.define(nm, items[i].clone_val())
+                        let c = ev.eval_stmt(body)?
+                        ev.pop_scope()
+                        match c {
+                            .Break => break
+                            .Continue => {}
+                            .Return { val } => return .Return { val: move val }
+                            .None => {}
+                        }
+                    }
+                }
+                _ => fail Fault.new("recipe_failed", "for..of requires an array").at_line(line)
+            }
+            .None
+        }
+        .Return { val } => {
+            let rv: RVal = match val { .Some(ei) => ev.eval_expr(ei)?, .None => RVal.Undefined }
+            .Return { val: move rv }
+        }
+        .Break => .Break
+        .Continue => .Continue
+    }
+}
+
+priv fn Evaluator.eval_template(mut ev: Evaluator, raw: str, line: u32) -> RVal fails { Fault } {
+    let b: [u8] = raw
+    let n = b.len()
+    let i: u64 = 0u64
+    let out = ""
+    while i < n {
+        if b[i] == 36u8 && i + 1u64 < n && b[i + 1u64] == 123u8 {
+            i += 2u64
+            let start = i
+            let depth: u32 = 1u32
+            while i < n && depth > 0u32 {
+                if b[i] == 123u8 { depth += 1u32 }
+                else if b[i] == 125u8 { depth -= 1u32 }
+                if depth > 0u32 { i += 1u64 }
+            }
+            let sub_src = std.text.from_utf8_lossy(b[start..i])
+            if i < n { i += 1u64 }
+            let sub_toks = lex_source(sub_src)?
+            let sp = Parser { toks: move sub_toks, pos: 0u64, exprs: Vec.new<RExpr>(), stmts: Vec.new<RStmt>() }
+            let sub_e = sp.parse_expr()?
+            // Append sub-expressions into evaluator arena temporarily
+            let base = ev.exprs.len()
+            for k in 0u64..sp.exprs.len() {
+                ev.exprs.push(RExpr { kind: shift_expr_ids(sp.exprs[k].kind, base), line })
+            }
+            let v = ev.eval_expr(base + sub_e)?
+            out.push(v.to_text())
+        } else if b[i] == 92u8 && i + 1u64 < n {
+            i += 1u64
+            if b[i] == 110u8 { out.push("\n") }
+            else if b[i] == 116u8 { out.push("\t") }
+            else { out.push(std.text.from_utf8_lossy(b[i..(i + 1u64)])) }
+            i += 1u64
+        } else {
+            let start = i
+            while i < n && b[i] != 92u8 && !(b[i] == 36u8 && i + 1u64 < n && b[i + 1u64] == 123u8) { i += 1u64 }
+            out.push(std.text.from_utf8_lossy(b[start..i]))
+        }
+    }
+    .Str { val: out }
+}
+
+priv fn shift_expr_ids(k: RExprKind, off: u64) -> RExprKind {
+    match k {
+        .Undefined => .Undefined
+        .Null => .Null
+        .Bool { val } => .Bool { val }
+        .Num { val } => .Num { val }
+        .Str { val } => .Str { val: val.clone() }
+        .Tpl { raw } => .Tpl { raw: raw.clone() }
+        .Ident { name } => .Ident { name: name.clone() }
+        .Arr { items } => {
+            let out = Vec.with_capacity<RArrItem>(items.len())
+            for i in 0u64..items.len() { out.push(RArrItem { spread: items[i].spread, expr: items[i].expr + off }) }
+            .Arr { items: move out }
+        }
+        .Obj { props } => {
+            let out = Vec.with_capacity<RObjProp>(props.len())
+            for i in 0u64..props.len() { out.push(RObjProp { spread: props[i].spread, key: props[i].key.clone(), val: props[i].val + off }) }
+            .Obj { props: move out }
+        }
+        .Unary { op, arg } => .Unary { op, arg: arg + off }
+        .Binary { op, left, right } => .Binary { op, left: left + off, right: right + off }
+        .Ternary { cond, then_e, else_e } => .Ternary { cond: cond + off, then_e: then_e + off, else_e: else_e + off }
+        .Member { obj, prop } => .Member { obj: obj + off, prop: prop.clone() }
+        .Index { obj, idx } => .Index { obj: obj + off, idx: idx + off }
+        .Call { callee, args } => {
+            let out = Vec.with_capacity<u64>(args.len())
+            for i in 0u64..args.len() { out.push(args[i] + off) }
+            .Call { callee: callee + off, args: move out }
+        }
+        .Assign { op, target, val } => .Assign { op, target: target + off, val: val + off }
+        .Update { op, prefix, target } => .Update { op, prefix, target: target + off }
+        .Arrow { params, body_expr, body_stmts } => {
+            let ps = Vec.with_capacity<str>(params.len())
+            for i in 0u64..params.len() { ps.push(params[i].clone()) }
+            let bs = Vec.with_capacity<u64>(body_stmts.len())
+            for i in 0u64..body_stmts.len() { bs.push(body_stmts[i]) }
+            .Arrow { params: move ps, body_expr: match body_expr { .Some(e) => .Some(e + off), .None => .None }, body_stmts: move bs }
+        }
+    }
+}
+
+priv fn Evaluator.eval_expr(mut ev: Evaluator, eid: u64) -> RVal fails { Fault } {
+    let line = ev.exprs[eid].line
+    ev.step(line)?
+    match ev.exprs[eid].kind {
+        .Undefined => .Undefined
+        .Null => .Null
+        .Bool { val } => .Bool { val }
+        .Num { val } => .Num { val }
+        .Str { val } => .Str { val: val.clone() }
+        .Tpl { raw } => {
+            let r = raw.clone()
+            ev.eval_template(r, line)?
+        }
+        .Ident { name } => {
+            let nm = name.clone()
+            match ev.lookup(nm) {
+                .Some(v) => v
+                .None => fail Fault.new("recipe_failed", "`${nm}` is not defined").with_fix("guide \"fluid api\" lists every function.").at_line(line)
+            }
+        }
+        .Arr { items } => {
+            let specs = Vec.with_capacity<(bool, u64)>(items.len())
+            for i in 0u64..items.len() { specs.push((items[i].spread, items[i].expr)) }
+            let out = Vec.new<RVal>()
+            for i in 0u64..specs.len() {
+                let v = ev.eval_expr(specs[i].1)?
+                if specs[i].0 {
+                    match v {
+                        .Arr { items: sub } => {
+                            for j in 0u64..sub.len() { out.push(sub[j].clone_val()) }
+                        }
+                        _ => fail Fault.new("recipe_failed", "Spread requires an array").at_line(line)
+                    }
+                } else {
+                    out.push(move v)
+                }
+            }
+            .Arr { items: move out }
+        }
+        .Obj { props } => {
+            let specs = Vec.with_capacity<(bool, str, u64)>(props.len())
+            for i in 0u64..props.len() { specs.push((props[i].spread, props[i].key.clone(), props[i].val)) }
+            let m = pe_codec.SortedMap.new<RVal>()
+            for i in 0u64..specs.len() {
+                let v = ev.eval_expr(specs[i].2)?
+                if specs[i].0 {
+                    match v {
+                        .Obj { map: sm } => {
+                            for j in 0u64..sm.len() {
+                                if sm.val_at_view(j) is .Some(sv) {
+                                    let _ = m.insert((sm.key_at(j) ?? "").to_owned(), sv.clone_val())
+                                }
+                            }
+                        }
+                        _ => fail Fault.new("recipe_failed", "Object spread requires an object").at_line(line)
+                    }
+                } else {
+                    let _ = m.insert(specs[i].1.clone(), move v)
+                }
+            }
+            .Obj { map: move m }
+        }
+        .Unary { op, arg } => {
+            let v = ev.eval_expr(arg)?
+            if op == OP_NEG { .Num { val: -(v.as_num()) } }
+            else if op == OP_POS { .Num { val: v.as_num() } }
+            else { .Bool { val: !v.truthy() } }
+        }
+        .Binary { op, left, right } => {
+            if op == OP_AND {
+                let lv = ev.eval_expr(left)?
+                if !lv.truthy() { return lv }
+                return ev.eval_expr(right)?
+            }
+            if op == OP_OR {
+                let lv = ev.eval_expr(left)?
+                if lv.truthy() { return lv }
+                return ev.eval_expr(right)?
+            }
+            let lv = ev.eval_expr(left)?
+            let rv = ev.eval_expr(right)?
+            if op == OP_ADD {
+                if (lv is .Str { .. }) || (rv is .Str { .. }) {
+                    let s = lv.to_text(); s.push(rv.to_text()); return .Str { val: s }
+                }
+                return .Num { val: lv.as_num() + rv.as_num() }
+            }
+            if op == OP_SUB { return .Num { val: lv.as_num() - rv.as_num() } }
+            if op == OP_MUL { return .Num { val: lv.as_num() * rv.as_num() } }
+            if op == OP_DIV { return .Num { val: lv.as_num() / rv.as_num() } }
+            if op == OP_MOD { return .Num { val: lv.as_num() % rv.as_num() } }
+            if op == OP_EQ { return .Bool { val: rval_eq(lv, rv) } }
+            if op == OP_NEQ { return .Bool { val: !rval_eq(lv, rv) } }
+            if op == OP_LT { return .Bool { val: lv.as_num() < rv.as_num() } }
+            if op == OP_LTE { return .Bool { val: lv.as_num() <= rv.as_num() } }
+            if op == OP_GT { return .Bool { val: lv.as_num() > rv.as_num() } }
+            .Bool { val: lv.as_num() >= rv.as_num() }
+        }
+        .Ternary { cond, then_e, else_e } => {
+            if ev.eval_expr(cond)?.truthy() { ev.eval_expr(then_e)? } else { ev.eval_expr(else_e)? }
+        }
+        .Member { obj, prop } => {
+            let pr = prop.clone()
+            let ov = ev.eval_expr(obj)?
+            match ov {
+                .Obj { map } => match map.get_view(pr) {
+                    .Some(v) => v.clone_val()
+                    .None => .Undefined
+                }
+                .Arr { items } => if pr == "length" { .Num { val: items.len().to_f64() } } else { .Undefined }
+                .MathNs => if pr == "PI" { .Num { val: pe_math.PI_F64 } } else { .Undefined }
+                _ => .Undefined
+            }
+        }
+        .Index { obj, idx } => {
+            let ov = ev.eval_expr(obj)?
+            let iv = ev.eval_expr(idx)?
+            match ov {
+                .Arr { items } => {
+                    let k = iv.as_num().to_i64()
+                    if k >= 0i64 && k.to_u64() < items.len() { items[k.to_u64()].clone_val() } else { .Undefined }
+                }
+                .Obj { map } => match map.get_view(iv.to_text()) {
+                    .Some(v) => v.clone_val()
+                    .None => .Undefined
+                }
+                _ => .Undefined
+            }
+        }
+        .Assign { op, target, val } => {
+            let rv = ev.eval_expr(val)?
+            if ev.exprs[target].kind is .Ident { name } {
+                let nm = name.clone()
+                let next_v: RVal = if op == OP_ASSIGN {
+                    move rv
+                } else {
+                    let cur = ev.lookup(nm) ?? RVal.Undefined
+                    let a = cur.as_num(); let b = rv.as_num()
+                    if op == OP_ADD_ASSIGN { RVal.Num { val: a + b } }
+                    else if op == OP_SUB_ASSIGN { RVal.Num { val: a - b } }
+                    else if op == OP_MUL_ASSIGN { RVal.Num { val: a * b } }
+                    else { RVal.Num { val: a / b } }
+                }
+                let ret = next_v.clone_val()
+                ev.assign_var(nm, move next_v)
+                return ret
+            }
+            fail Fault.new("recipe_failed", "Invalid assignment target").at_line(line)
+        }
+        .Update { op, prefix, target } => {
+            if ev.exprs[target].kind is .Ident { name } {
+                let nm = name.clone()
+                let cur = (ev.lookup(nm) ?? .Num { val: 0.0 }).as_num()
+                let nxt = if op == OP_INC { cur + 1.0 } else { cur - 1.0 }
+                ev.assign_var(nm, .Num { val: nxt })
+                return .Num { val: if prefix { nxt } else { cur } }
+            }
+            fail Fault.new("recipe_failed", "Invalid update target").at_line(line)
+        }
+        .Arrow { .. } => .Arrow { expr_id: eid }
+        .Call { callee, args } => {
+            let arg_ids = Vec.with_capacity<u64>(args.len())
+            for i in 0u64..args.len() { arg_ids.push(args[i]) }
+            // Method call `obj.method(args)`
+            if ev.exprs[callee].kind is .Member { obj, prop } {
+                let pr = prop.clone()
+                let obj_id = obj
+                let ov = ev.eval_expr(obj_id)?
+                let eval_args = Vec.with_capacity<RVal>(arg_ids.len())
+                for i in 0u64..arg_ids.len() { eval_args.push(ev.eval_expr(arg_ids[i])?) }
+                return ev.call_method(obj_id, move ov, pr, move eval_args, line)?
+            }
+            let fn_val = ev.eval_expr(callee)?
+            let eval_args = Vec.with_capacity<RVal>(arg_ids.len())
+            for i in 0u64..arg_ids.len() { eval_args.push(ev.eval_expr(arg_ids[i])?) }
+            ev.call_value(move fn_val, move eval_args, line)?
+        }
+    }
+}
+
+priv fn rval_eq(a: RVal, b: RVal) -> bool {
+    match (a, b) {
+        (.Undefined, .Undefined) => true
+        (.Null, .Null) => true
+        (.Bool { val: x }, .Bool { val: y }) => x == y
+        (.Num { val: x }, .Num { val: y }) => x == y
+        (.Str { val: x }, .Str { val: y }) => x == y
+        _ => false
+    }
+}
+
+priv fn Evaluator.call_method(mut ev: Evaluator, obj_id: u64, move ov: RVal, prop: str, move args: Vec<RVal>, line: u32) -> RVal fails { Fault } {
+    match move ov {
+        .Shape { opts } => {
+            let next = opts
+            if prop == "at" || prop == "turn" {
+                if args.len() == 1u64 {
+                    let _ = next.insert(prop.clone(), args[0u64].clone_val())
+                } else {
+                    let _ = next.insert(prop.clone(), .Arr { items: move args })
+                }
+                return .Shape { opts: move next }
+            }
+            if prop == "path" {
+                let kv: RVal = if args.len() > 0u64 { args[0u64].clone_val() } else { RVal.Undefined }
+                let _ = next.insert("path", move kv)
+                return .Shape { opts: move next }
+            }
+            fail Fault.new("recipe_failed", "Shape has no method `${prop}`").at_line(line)
+        }
+        .MathNs => {
+            let a0 = if args.len() > 0u64 { args[0u64].as_num() } else { 0.0 }
+            let a1 = if args.len() > 1u64 { args[1u64].as_num() } else { 0.0 }
+            if prop == "sin" { return .Num { val: std.f64.sin(a0) } }
+            if prop == "cos" { return .Num { val: std.f64.cos(a0) } }
+            if prop == "tan" { return .Num { val: std.f64.tan(a0) } }
+            if prop == "abs" { return .Num { val: std.f64.abs(a0) } }
+            if prop == "sqrt" { return .Num { val: std.f64.sqrt(a0) } }
+            if prop == "pow" { return .Num { val: std.f64.pow(a0, a1) } }
+            if prop == "exp" { return .Num { val: std.f64.exp(a0) } }
+            if prop == "log" { return .Num { val: std.f64.ln(a0) } }
+            if prop == "floor" { return .Num { val: std.f64.floor(a0) } }
+            if prop == "ceil" { return .Num { val: std.f64.ceil(a0) } }
+            if prop == "round" { return .Num { val: std.f64.round(a0) } }
+            if prop == "atan2" { return .Num { val: std.f64.atan2(a0, a1) } }
+            if prop == "hypot" { return .Num { val: std.f64.sqrt(a0 * a0 + a1 * a1) } }
+            if prop == "min" {
+                let best = a0
+                for i in 1u64..args.len() { let v = args[i].as_num(); if v < best { best = v } }
+                return .Num { val: best }
+            }
+            if prop == "max" {
+                let best = a0
+                for i in 1u64..args.len() { let v = args[i].as_num(); if v > best { best = v } }
+                return .Num { val: best }
+            }
+            if prop == "random" {
+                fail Fault.new("recipe_failed", "Recipes have no unseeded randomness. Use random(seed), which returns a function").at_line(line)
+            }
+            fail Fault.new("recipe_failed", "Math.${prop} is not supported").at_line(line)
+        }
+        .ConsoleNs => {
+            if prop == "log" {
+                let s = ""
+                for i in 0u64..args.len() {
+                    if i > 0u64 { s.push(" ") }
+                    s.push(args[i].to_text())
+                }
+                ev.reserve(s.len(), line)?
+                ev.logs.push(move s)
+                return .Undefined
+            }
+            .Undefined
+        }
+        .Arr { items } => {
+            if prop == "push" {
+                let out = items
+                for i in 0u64..args.len() { out.push(args[i].clone_val()) }
+                let new_len = out.len().to_f64()
+                if ev.exprs[obj_id].kind is .Ident { name } {
+                    let nm = name.clone()
+                    ev.assign_var(nm, .Arr { items: move out })
+                }
+                return .Num { val: new_len }
+            }
+            fail Fault.new("recipe_failed", "Array has no method `${prop}`").at_line(line)
+        }
+        _ => fail Fault.new("recipe_failed", "Cannot call method `${prop}`").at_line(line)
+    }
+}
+
+priv fn Evaluator.call_value(mut ev: Evaluator, move fv: RVal, move args: Vec<RVal>, line: u32) -> RVal fails { Fault } {
+    match move fv {
+        .Rng { idx } => {
+            let (ns, v) = mulberry32_next(ev.rngs[idx])
+            ev.rngs[idx] = ns
+            .Num { val: v }
+        }
+        .Arrow { expr_id } => {
+            let ps = Vec.new<str>()
+            let be_opt: Option<u64> = .None
+            let bs = Vec.new<u64>()
+            if ev.exprs[expr_id].kind is .Arrow { params, body_expr, body_stmts } {
+                for i in 0u64..params.len() { ps.push(params[i].clone()) }
+                be_opt = body_expr
+                for i in 0u64..body_stmts.len() { bs.push(body_stmts[i]) }
+            }
+            ev.push_scope()
+            for i in 0u64..ps.len() {
+                let v: RVal = if i < args.len() { args[i].clone_val() } else { RVal.Undefined }
+                ev.define(ps[i], move v)
+            }
+            let res: RVal = match be_opt {
+                .Some(be) => ev.eval_expr(be)?
+                .None => {
+                    let ret: RVal = .Undefined
+                    for i in 0u64..bs.len() {
+                        match ev.eval_stmt(bs[i])? {
+                            .Return { val } => { ret = move val; break }
+                            _ => {}
+                        }
+                    }
+                    ret
+                }
+            }
+            ev.pop_scope()
+            res
+        }
+        .Builtin { name } => ev.call_builtin(name, move args, line)?
+        _ => fail Fault.new("recipe_failed", "Value is not callable").at_line(line)
+    }
+}
+
+priv fn rval_type_name(v: RVal) -> str {
+    match v {
+        .Num { .. } => "number"
+        .Str { .. } => "string"
+        .Bool { .. } => "boolean"
+        .Obj { .. } | .Arr { .. } | .Null => "object"
+        _ => "undefined"
+    }
+}
+
+priv fn Evaluator.call_builtin(mut ev: Evaluator, name: str, move args: Vec<RVal>, line: u32) -> RVal fails { Fault } {
+    if name == "params" {
+        if ev.asked_params {
+            fail Fault.new("params_twice", "params() may be called once.").with_fix("Put every value into one call.").at_line(line)
+        }
+        ev.asked_params = true
+        if args.len() == 0u64 {
+            fail Fault.new("wrong_type", "params() takes an object with a value for each name.").with_fix("params({ height: 1.2 })").at_line(line)
+        }
+        let .Obj { map: own } = args[0u64] else {
+            fail Fault.new("wrong_type", "params() takes an object with a value for each name.").with_fix("params({ height: 1.2 })").at_line(line)
+        }
+        let out = pe_codec.SortedMap.new<RVal>()
+        for i in 0u64..own.len() {
+            let k = (own.key_at(i) ?? "").to_owned()
+            let .Some(ov) = own.val_at_view(i) else { continue }
+            let clean_j = rval_to_json(ov, line, "params().${k}")?
+            let _ = ev.declared.insert(k.clone(), move clean_j)
+            match ev.given.get_view(k) {
+                .Some(gv) => {
+                    let grv = json_to_rval(gv)
+                    let t_own = rval_type_name(ov)
+                    let t_giv = rval_type_name(grv)
+                    if t_giv != t_own {
+                        fail Fault.new("bad_param", "The parameter ${k} is ${gv.encode()}, and the recipe has ${ov.to_text()}.")
+                            .with_fix("Pass a ${t_own}.").at_line(line)
+                    }
+                    let _ = out.insert(k, move grv)
+                }
+                .None => { let _ = out.insert(k, ov.clone_val()) }
+            }
+        }
+        return .Obj { map: move out }
+    }
+    if name == "random" {
+        let seed = if args.len() > 0u64 { args[0u64].as_num() } else { 1.0 }
+        let idx = ev.rngs.len()
+        ev.rngs.push(mulberry32_init(seed))
+        return .Rng { idx }
+    }
+    // Shapes
+    if name == "sphere" || name == "box" || name == "capsule" || name == "ring" || name == "cone" {
+        let pnames: Vec<str> = if name == "sphere" {
+            let v = Vec.new<str>(); v.push("radius"); v
+        } else if name == "box" {
+            let v = Vec.new<str>(); v.push("x"); v.push("y"); v.push("z"); v
+        } else if name == "capsule" {
+            let v = Vec.new<str>(); v.push("radius"); v.push("height"); v
+        } else if name == "ring" {
+            let v = Vec.new<str>(); v.push("radius"); v.push("thick"); v
+        } else {
+            let v = Vec.new<str>(); v.push("radius"); v.push("top"); v.push("height"); v
+        }
+        if args.len() > pnames.len() {
+            fail Fault.new("extra_argument", "${name}() takes ${pnames.len()} values, but got ${args.len()} values.").at_line(line)
+        }
+        let m = pe_codec.SortedMap.new<RVal>()
+        let _ = m.insert("kind", .Str { val: name.clone() })
+        let _ = m.insert("line", .Num { val: line.to_f64() })
+        for i in 0u64..args.len() {
+            let _ = m.insert(pnames[i].clone(), args[i].clone_val())
+        }
+        return .Shape { opts: move m }
+    }
+    if name == "model" {
+        if args.len() > 2u64 {
+            fail Fault.new("wrong_type", "model() takes the id of a model and then options in { }.").with_fix("model(\"log\", { scale: 1 })").at_line(line)
+        }
+        let m = pe_codec.SortedMap.new<RVal>()
+        if args.len() == 2u64 {
+            match args[1u64] {
+                .Obj { map: opts } => {
+                    for i in 0u64..opts.len() {
+                        if opts.val_at_view(i) is .Some(ov) {
+                            let _ = m.insert((opts.key_at(i) ?? "").to_owned(), ov.clone_val())
+                        }
+                    }
+                }
+                _ => fail Fault.new("wrong_type", "model() takes the id of a model and then options in { }.").with_fix("model(\"log\", { scale: 1 })").at_line(line)
+            }
+        }
+        let _ = m.insert("kind", .Str { val: "model" })
+        let _ = m.insert("line", .Num { val: line.to_f64() })
+        let id_v: RVal = if args.len() > 0u64 { args[0u64].clone_val() } else { RVal.Undefined }
+        let _ = m.insert("id", move id_v)
+        return .Shape { opts: move m }
+    }
+
+    // `say(fn, names)` commands
+    let pnames = Vec.new<str>()
+    if name == "source" || name == "burst" || name == "collider" {
+        pnames.push("name"); pnames.push("shape")
+    } else if name == "ground" {
+        pnames.push("y")
+    } else if name == "wind" {
+        pnames.push("velocity")
+    }
+    let has_opts = args.len() > 0u64 && (args[args.len() - 1u64] is .Obj { .. })
+    let pos_count = if has_opts { args.len() - 1u64 } else { args.len() }
+    if pos_count > pnames.len() {
+        fail Fault.new("extra_argument", "${name}() got ${args.len()} values.").at_line(line)
+    }
+    let obj = std.json.object()
+    for i in 0u64..pos_count {
+        obj.push(pnames[i], rval_to_json(args[i], line, "${name}() ${pnames[i]}")?)
+    }
+    if has_opts {
+        if args[args.len() - 1u64] is .Obj { map: opts } {
+            for i in 0u64..opts.len() {
+                let k = (opts.key_at(i) ?? "").to_owned()
+                if opts.val_at_view(i) is .Some(ov) {
+                    obj.push(k, rval_to_json(ov, line, "${name}() ${k}")?)
+                }
+            }
+        }
+    }
+    if ev.said.len() >= ev.max_calls {
+        fail Fault.new("too_slow", "The recipe exceeded its call limit.").with_fix("Reduce procedural source count.").at_line(line)
+    }
+    let all = obj.finish()
+    ev.reserve(name.len() + all.encode().len(), line)?
+    ev.said.push(SaidCall { fn_name: name.clone(), line, all: move all })
+    .Undefined
+}
+
+// ============================================================================
+// 4. `read_said`: Exact 1:1 Validation of Recorded Calls (`origin/main:src/recipe.rs::read`)
+// ============================================================================
+
+priv struct CallReader {
+    name: str
+    line: Option<u32>
+    all: std.json.Value
+    asked: Vec<str>
+}
+
+priv fn CallReader.bad(c: CallReader, key: str, want: str, got: std.json.Value) -> Fault {
+    let gs = got.encode()
+    let cut = if gs.len() > 60u64 { gs[0u64..60u64].clone() } else { gs }
+    let f = Fault.new("bad_value", "${c.name}() ${key} needs ${want}, not ${cut}.")
+    match c.line { .Some(l) => f.at_line(l), .None => f }
+}
+
+priv fn CallReader.with_line(c: CallReader, move f: Fault) -> Fault {
+    match c.line { .Some(l) => f.at_line(l), .None => f }
+}
+
+priv fn CallReader.get_opt(mut c: CallReader, key: str) -> Option<std.json.Value> {
+    c.asked.push(key.clone())
+    match c.all.get_view(key) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+priv fn CallReader.some_num(mut c: CallReader, key: str, least: f32, most: f32) -> Option<f32> fails { Fault } {
+    let .Some(v) = c.get_opt(key) else { return .None }
+    let want = "a number from ${least} to ${most}"
+    match v.as_f64() {
+        .Some(fv) => {
+            let x = fv.to_f32()
+            if std.f32.is_finite(x) && x >= least && x <= most {
+                .Some(x)
+            } else {
+                let clamped = pe_math.f32_clamp(if std.f32.is_finite(x) { x } else { least }, least, most)
+                fail c.bad(key, want, v).with_fix("${key}: ${short_num(clamped)}")
+            }
+        }
+        .None => fail c.bad(key, want, v)
+    }
+}
+
+priv fn CallReader.triple(c: CallReader, key: str, v: std.json.Value) -> [f32; 3] fails { Fault } {
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 { fail c.bad(key, "three numbers [x, y, z]", v) }
+            let out: [f32; 3] = [0.0f32; 3]
+            for i in 0u64..3u64 {
+                let .Some(fv) = items[i].as_f64() else { fail c.bad(key, "three numbers [x, y, z]", v) }
+                let x = fv.to_f32()
+                if !std.f32.is_finite(x) || std.f32.abs(x) > 100_000.0f32 {
+                    fail c.bad(key, "three numbers [x, y, z]", v)
+                }
+                out[i] = x
+            }
+            out
+        }
+        _ => fail c.bad(key, "three numbers [x, y, z]", v)
+    }
+}
+
+priv fn CallReader.yes(mut c: CallReader, key: str) -> bool fails { Fault } {
+    match c.get_opt(key) {
+        .None => false
+        .Some(.Bool { value }) => value
+        .Some(v) => fail c.bad(key, "true or false", v)
+    }
+}
+
+priv fn CallReader.end(c: CallReader) fails { Fault } {
+    if c.all is .Object { keys, .. } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let found = false
+            for j in 0u64..c.asked.len() { if c.asked[j] == k { found = true; break } }
+            if !found {
+                let joined = ""
+                for j in 0u64..c.asked.len() {
+                    if j > 0u64 { joined.push(", ") }
+                    joined.push(c.asked[j])
+                }
+                let f = c.with_line(Fault.new("unknown_option", "${c.name}() has no option `${k}`. It takes ${joined}."))
+                match nearest(k, c.asked.view_of()) {
+                    .Some(best) => fail f.with_fix(best)
+                    .None => fail f
+                }
+            }
+        }
+    }
+}
+
+priv fn call_reader_need_size(mut r: CallReader, key: str, other: Option<f32>, lo: f32) -> f32 fails { Fault } {
+    match r.some_num(key, lo, 1000.0f32)? {
+        .Some(x) => x
+        .None => match other {
+            .Some(y) => y
+            .None => fail r.with_line(Fault.new("missing_size", "${r.name}() needs ${key} in metres."))
+        }
+    }
+}
+
+priv fn CallReader.read_body(mut c: CallReader) -> Body fails { Fault } {
+    let .Some(v) = c.get_opt("shape") else {
+        fail c.with_line(Fault.new("no_shape", "${c.name}() needs a shape.").with_fix("sphere(0.2).at(0, 0.1, 0)"))
+    }
+    let kind: str = match v.get_view("kind") {
+        .Some(.Str { value }) => value.clone()
+        _ => fail c.bad("shape", "a shape such as sphere(0.2)", v)
+    }
+    if kind != "sphere" && kind != "box" && kind != "capsule" && kind != "ring" && kind != "cone" && kind != "model" {
+        fail c.bad("shape", "a shape such as sphere(0.2)", v)
+    }
+    let sline: Option<u32> = match v.get_view("line") {
+        .Some(lv) => match lv.as_u64() { .Some(n) => .Some(n.to_u32()), .None => c.line }
+        .None => c.line
+    }
+    let asked0 = Vec.new<str>()
+    asked0.push("kind"); asked0.push("line")
+    let sc = CallReader { name: kind.clone(), line: sline, all: move v, asked: move asked0 }
+    let least = 0.001f32
+    let shape: Shape = if kind == "sphere" {
+        .Sphere { radius: call_reader_need_size(mut sc, "radius", .None, least)? }
+    } else if kind == "box" {
+        let x = call_reader_need_size(mut sc, "x", .None, least)?
+        let y = call_reader_need_size(mut sc, "y", .Some(x), least)?
+        let z = call_reader_need_size(mut sc, "z", .Some(x), least)?
+        .Box { size: [x, y, z] }
+    } else if kind == "capsule" {
+        let r = call_reader_need_size(mut sc, "radius", .None, least)?
+        let h = call_reader_need_size(mut sc, "height", .None, 0.0f32)?
+        .Capsule { radius: r, height: h }
+    } else if kind == "ring" {
+        let r = call_reader_need_size(mut sc, "radius", .None, least)?
+        let th = call_reader_need_size(mut sc, "thick", .None, least)?
+        .Ring { radius: r, thick: th }
+    } else if kind == "model" {
+        let id_s: str = match sc.get_opt("id") {
+            .Some(.Str { value }) => if value.len() > 0u64 { value } else {
+                fail sc.with_line(Fault.new("no_model", "model() needs the id of a model of the project.").with_fix("model(\"log\")"))
+            }
+            _ => fail sc.with_line(Fault.new("no_model", "model() needs the id of a model of the project.").with_fix("model(\"log\")"))
+        }
+        let m = ModelSpec.default(id_s)
+        match sc.get_opt("scale") {
+            .None => {}
+            .Some(.List { items }) => {
+                let sv = sc.triple("scale", .List { items: move items })?
+                if sv[0u64] <= 0.0f32 || sv[1u64] <= 0.0f32 || sv[2u64] <= 0.0f32 {
+                    fail sc.bad("scale", "numbers above 0", std.json.Value.Null)
+                }
+                m.scale = sv
+            }
+            .Some(v) => {
+                match v.as_f64() {
+                    .Some(fv) => {
+                        let x = fv.to_f32()
+                        if x < 0.001f32 || x > 1000.0f32 { fail sc.bad("scale", "a number from 0.001 to 1000", v) }
+                        m.scale = [x, x, x]
+                    }
+                    .None => fail sc.bad("scale", "a number from 0.001 to 1000", v)
+                }
+            }
+        }
+        if sc.get_opt("parts") is .Some(pv) {
+            match pv {
+                .List { items } => {
+                    if items.len() == 0u64 { fail sc.bad("parts", "a list of names", pv) }
+                    for i in 0u64..items.len() {
+                        match items[i] {
+                            .Str { value } => m.parts.push(value.clone())
+                            _ => fail sc.bad("parts", "a list of names", pv)
+                        }
+                    }
+                }
+                _ => fail sc.bad("parts", "a list of names", pv)
+            }
+        }
+        if sc.get_opt("clip") is .Some(cv) {
+            match cv {
+                .Str { value } => m.clip = .Some(value.clone())
+                _ => fail sc.bad("clip", "the name of a clip", cv)
+            }
+        }
+        if sc.some_num("pace", 0.01f32, 100.0f32)? is .Some(x) { m.pace = x }
+        m.once = sc.yes("once")?
+        m.hollow = sc.yes("hollow")?
+        m.layer = sc.some_num("layer", 0.0001f32, 100.0f32)?
+        .Model(move m)
+    } else {
+        let r = call_reader_need_size(mut sc, "radius", .None, 0.0f32)?
+        let t = call_reader_need_size(mut sc, "top", .None, 0.0f32)?
+        let h = call_reader_need_size(mut sc, "height", .None, least)?
+        .Cone { radius: r, top: t, height: h }
+    }
+    let body = Body.new(move shape)
+    if sc.get_opt("at") is .Some(av) { body.at = sc.triple("at", av)? }
+    if sc.get_opt("turn") is .Some(tv) { body.turn = sc.triple("turn", tv)? }
+    if sc.get_opt("path") is .Some(pv) {
+        let want = "a list of [seconds, [x, y, z]] in order of time"
+        match pv {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    match items[i] {
+                        .List { items: row } => {
+                            if row.len() < 2u64 { fail sc.bad("path", want, items[i]) }
+                            let .Some(tf) = row[0u64].as_f64() else { fail sc.bad("path", want, items[i]) }
+                            let t = tf.to_f32()
+                            if body.path.len() > 0u64 && body.path[body.path.len() - 1u64].time >= t {
+                                fail sc.bad("path", want, pv)
+                            }
+                            let at = sc.triple("path", row[1u64])?
+                            body.path.push(Key { time: t, at })
+                        }
+                        _ => fail sc.bad("path", want, items[i])
+                    }
+                }
+            }
+            _ => fail sc.bad("path", want, pv)
+        }
+    }
+    sc.end()?
+    body
+}
+
+priv fn CallReader.read_name(mut c: CallReader, used: [str]) -> str fails { Fault } {
+    let v = c.get_opt("name") ?? .Null
+    let name: str = match v {
+        .Str { value } => if value.len() > 0u64 && value.len() <= 64u64 { value } else {
+            fail c.with_line(Fault.new("no_name", "${c.name}() needs a name first.").with_fix("${c.name}(\"fire\", sphere(0.2), { ... })"))
+        }
+        _ => fail c.with_line(Fault.new("no_name", "${c.name}() needs a name first.").with_fix("${c.name}(\"fire\", sphere(0.2), { ... })"))
+    }
+    for i in 0u64..used.len() {
+        if used[i] == name {
+            fail c.with_line(Fault.new("name_twice", "There are two of `${name}`.").with_fix("Give each source and collider a name of its own."))
+        }
+    }
+    name
+}
+
+priv fn CallReader.read_span(mut c: CallReader, from: f32) -> (f32, Option<f32>) fails { Fault } {
+    let start = match c.some_num("start", -1000.0f32, 1000.0f32)? { .Some(x) => x, .None => from }
+    let stop = c.some_num("stop", -1000.0f32, 1000.0f32)?
+    let secs = c.some_num("seconds", 0.001f32, 1000.0f32)?
+    let final_stop: Option<f32> = match stop {
+        .Some(s) => .Some(s)
+        .None => match secs { .Some(d) => .Some(pe_math.f32_max(start, 0.0f32) + d), .None => .None }
+    }
+    (start, final_stop)
+}
+
+priv fn read_said_calls(said: [SaidCall]) -> Doc fails { Fault } {
+    let doc = Doc.default()
+    let once = Vec.new<str>()
+    let src_lines = Vec.new<Option<u32>>()
+    let warmed = false
+    let many_fns: [str; 8] = ["source", "burst", "collider", "push", "vortex", "attract", "drag", "shock"]
+
+    for si in 0u64..said.len() {
+        let name = said[si].fn_name
+        let is_many = false
+        for mi in 0u64..8u64 { if many_fns[mi] == name { is_many = true; break } }
+        if !is_many {
+            for oi in 0u64..once.len() {
+                if once[oi] == name {
+                    fail Fault.new("said_twice", "${name}() may be called once.").with_fix("Put every option into one call.").at_line(said[si].line)
+                }
+            }
+            once.push(name.clone())
+        }
+        let c = CallReader { name: name.clone(), line: .Some(said[si].line), all: said[si].all.clone(), asked: Vec.new<str>() }
+        let used = Vec.with_capacity<str>(doc.sources.len() + doc.colliders.len())
+        for k in 0u64..doc.sources.len() { used.push(doc.sources[k].name.clone()) }
+        for k in 0u64..doc.colliders.len() { used.push(doc.colliders[k].name.clone()) }
+
+        if name == "fluid" {
+            if c.some_num("cell", 0.001f32, 10.0f32)? is .Some(x) { doc.cell = x }
+            if c.some_num("seconds", 0.04f32, 120.0f32)? is .Some(x) { doc.seconds = x }
+            if c.some_num("fps", 1.0f32, 120.0f32)? is .Some(x) { doc.fps = x }
+            if c.some_num("warm", 0.0f32, 120.0f32)? is .Some(x) { doc.warm = x; warmed = true }
+            if c.some_num("air", 150.0f32, 400.0f32)? is .Some(x) { doc.air = x }
+            if c.some_num("seed", 0.0f32, 1_000_000.0f32)? is .Some(x) { doc.seed = x.to_u32() }
+            if c.some_num("memory", 64.0f32, 1_048_576.0f32)? is .Some(x) { doc.memory = .Some(x.to_u32()) }
+        } else if name == "gas" {
+            if c.some_num("lift", -10.0f32, 10.0f32)? is .Some(x) { doc.gas.lift = x }
+            if c.some_num("weight", -10.0f32, 10.0f32)? is .Some(x) { doc.gas.weight = x }
+            if c.some_num("fade", 0.0f32, 100.0f32)? is .Some(x) { doc.gas.fade = x }
+            if c.some_num("cool", 0.0f32, 100.0f32)? is .Some(x) { doc.gas.cool = x }
+            if c.some_num("swirl", 0.0f32, 50.0f32)? is .Some(x) { doc.gas.swirl = x }
+            if c.some_num("drag", 0.0f32, 100.0f32)? is .Some(x) { doc.gas.drag = x }
+            if c.some_num("clear", 0.0f32, 100.0f32)? is .Some(x) { doc.gas.clear = x }
+        } else if name == "burning" {
+            if c.some_num("rate", 0.0f32, 1000.0f32)? is .Some(x) { doc.burning.rate = x }
+            if c.some_num("ignition", 0.0f32, 3000.0f32)? is .Some(x) { doc.burning.ignition = x }
+            if c.some_num("heat", 0.0f32, 6000.0f32)? is .Some(x) { doc.burning.heat = x }
+            if c.some_num("soot", 0.0f32, 50.0f32)? is .Some(x) { doc.burning.soot = x }
+            if c.some_num("expand", 0.0f32, 50.0f32)? is .Some(x) { doc.burning.expand = x }
+            if c.some_num("flame", 0.01f32, 10.0f32)? is .Some(x) { doc.burning.flame = x }
+            if c.some_num("glow", 0.0f32, 100_000.0f32)? is .Some(x) { doc.burning.glow = x }
+            if c.some_num("smother", 0.0f32, 1.0f32)? is .Some(x) { doc.burning.smother = x }
+        } else if name == "look" {
+            if c.get_opt("smoke") is .Some(sv) {
+                match sv {
+                    .Str { value } => match parse_hex_linear(value) {
+                        .Some(rgb) => doc.look.smoke = rgb
+                        .None => fail c.bad("smoke", "a color such as \"#8a8a90\"", sv)
+                    }
+                    _ => fail c.bad("smoke", "a color such as \"#8a8a90\"", sv)
+                }
+            }
+            if c.some_num("density", 0.0f32, 10_000.0f32)? is .Some(x) { doc.look.density = x }
+            if c.some_num("glow", 0.0f32, 1000.0f32)? is .Some(x) { doc.look.glow = x }
+            if c.some_num("warmer", -2000.0f32, 6000.0f32)? is .Some(x) { doc.look.warmer = x }
+            if c.some_num("exposure", 0.01f32, 100.0f32)? is .Some(x) { doc.look.exposure = x }
+            if c.get_opt("stage") is .Some(sv) {
+                match sv {
+                    .Str { value } => {
+                        if value == "day" { doc.look.stage = .Some(.Day) }
+                        else if value == "dusk" { doc.look.stage = .Some(.Dusk) }
+                        else if value == "night" { doc.look.stage = .Some(.Night) }
+                        else { fail c.bad("stage", "\"day\", \"dusk\" or \"night\"", sv) }
+                    }
+                    _ => fail c.bad("stage", "\"day\", \"dusk\" or \"night\"", sv)
+                }
+            }
+        } else if name == "source" || name == "burst" {
+            let burst = name == "burst"
+            let sname = c.read_name(used.view_of())?
+            let body = c.read_body()?
+            let add_b = c.yes("add")?
+            let smoke = c.some_num("smoke", 0.0f32, 1000.0f32)? ?? 0.0f32
+            let fuel = c.some_num("fuel", 0.0f32, 1000.0f32)? ?? 0.0f32
+            let heat = match c.some_num("heat", -300.0f32, 6000.0f32)? {
+                .Some(hv) => hv
+                .None => if fuel > 0.0f32 { 1200.0f32 } else { 0.0f32 }
+            }
+            let vel = match c.get_opt("velocity") { .Some(vv) => c.triple("velocity", vv)?, .None => [0.0f32; 3] }
+            let spread = c.some_num("spread", -1000.0f32, 1000.0f32)? ?? 0.0f32
+            let pressure = c.some_num("pressure", -1000.0f32, 1000.0f32)? ?? 0.0f32
+            let rough = c.some_num("rough", 0.0f32, 1.0f32)? ?? 0.3f32
+            let flicker = c.some_num("flicker", 0.0f32, 100.0f32)? ?? 3.0f32
+            let grain = match c.some_num("grain", 0.001f32, 1000.0f32)? {
+                .Some(g) => g
+                .None => match body.shape { .Model(_) => 0.0f32, _ => body.shape.reach() * 0.6f32 }
+            }
+            let (start, stop_raw) = c.read_span(if burst { 0.0f32 } else { ALWAYS_START })?
+            let stop: Option<f32> = if burst && stop_raw is .None { .Some(start + 0.12f32) } else { stop_raw }
+            c.end()?
+            if stop is .Some(sp) {
+                if sp <= start {
+                    fail c.with_line(Fault.new("stops_first", "`${sname}` stops before it starts.").with_fix("stop: later than start"))
+                }
+            }
+            if smoke == 0.0f32 && fuel == 0.0f32 && heat == 0.0f32 {
+                fail c.with_line(Fault.new("empty_source", "`${sname}` gives off nothing.").with_fix("smoke: 1, or fuel: 1 for fire"))
+            }
+            src_lines.push(c.line)
+            doc.sources.push(Source {
+                name: move sname, body: move body, smoke, heat, fuel, add: add_b,
+                velocity: vel, spread, pressure, start, stop, rough, grain, flicker,
+            })
+            continue
+        } else if name == "collider" {
+            let cname = c.read_name(used.view_of())?
+            let body = c.read_body()?
+            doc.colliders.push(Collider { name: move cname, body: move body })
+        } else if name == "ground" {
+            let y = c.some_num("y", -10_000.0f32, 10_000.0f32)? ?? 0.0f32
+            doc.ground = .Some(y)
+        } else if name == "wind" {
+            if c.get_opt("velocity") is .Some(vv) { doc.wind = c.triple("velocity", vv)? }
+        } else if name == "turbulence" || name == "breakup" {
+            let def_s = if name == "breakup" { 6.0f32 } else { 2.0f32 }
+            let n = if name == "breakup" { doc.breakup } else { doc.turbulence }
+            n.strength = def_s
+            if c.some_num("strength", 0.0f32, 1000.0f32)? is .Some(x) { n.strength = x }
+            if c.some_num("scale", 0.002f32, 1000.0f32)? is .Some(x) { n.scale = x }
+            if c.some_num("speed", 0.0f32, 100.0f32)? is .Some(x) { n.speed = x }
+            if c.some_num("settle", 0.0f32, 1000.0f32)? is .Some(x) { n.settle = x }
+            if name == "breakup" { doc.breakup = n } else { doc.turbulence = n }
+        } else if name == "detail" {
+            let d = Detail { size: 0.0f32, depth: 0.5f32, rough: 0.5f32, crisp: 0.5f32, licks: 0.5f32, cracks: 0.0f32 }
+            if c.some_num("size", 0.001f32, 1000.0f32)? is .Some(x) { d.size = x }
+            if c.some_num("depth", 0.0f32, 2.0f32)? is .Some(x) { d.depth = x }
+            if c.some_num("rough", 0.0f32, 1.0f32)? is .Some(x) { d.rough = x }
+            if c.some_num("crisp", 0.0f32, 1.0f32)? is .Some(x) { d.crisp = x }
+            if c.some_num("licks", 0.0f32, 1.0f32)? is .Some(x) { d.licks = x }
+            if c.some_num("cracks", 0.0f32, 1.0f32)? is .Some(x) { d.cracks = x }
+            doc.detail = .Some(d)
+        } else if name == "repeat" {
+            let secs = c.some_num("seconds", 0.1f32, 60.0f32)? ?? 2.0f32
+            let bl = c.some_num("blend", 0.04f32, 60.0f32)? ?? (secs * 0.4f32)
+            if bl > secs {
+                fail c.with_line(Fault.new("bad_value", "repeat() blend is longer than the loop.").with_fix("blend: ${secs * 0.4f32}"))
+            }
+            doc.repeat = .Some(Repeat { seconds: secs, blend: bl })
+        } else if name == "push" || name == "vortex" || name == "attract" || name == "drag" || name == "shock" {
+            let kind: ForceKind = if name == "vortex" { .Vortex }
+                else if name == "attract" { .Attract }
+                else if name == "drag" { .Drag }
+                else if name == "shock" { .Shock }
+                else { .Push }
+            let at = match c.get_opt("at") { .Some(v) => c.triple("at", v)?, .None => [0.0f32; 3] }
+            let axis = match c.get_opt("axis") { .Some(v) => c.triple("axis", v)?, .None => [0.0f32, 1.0f32, 0.0f32] }
+            let strength = c.some_num("strength", -10_000.0f32, 10_000.0f32)? ?? 5.0f32
+            let radius = c.some_num("radius", 0.001f32, 10_000.0f32)? ?? 1.0f32
+            let speed = c.some_num("speed", 0.01f32, 10_000.0f32)? ?? 20.0f32
+            let (start, stop) = c.read_span(if kind == .Shock { 0.0f32 } else { ALWAYS_START })?
+            if axis[0u64] == 0.0f32 && axis[1u64] == 0.0f32 && axis[2u64] == 0.0f32 {
+                fail c.bad("axis", "a direction", std.json.Value.Null).with_fix("axis: [0, 1, 0]")
+            }
+            doc.forces.push(Force { kind, at, axis, strength, radius, start, stop, speed })
+        } else {
+            fail c.with_line(Fault.new("recipe_failed", "Unknown function ${name}()."))
+        }
+        c.end()?
+    }
+
+    if doc.detail is .Some(d) {
+        if d.size == 0.0f32 {
+            doc.detail = .Some(Detail { size: 10.0f32 * doc.cell, depth: d.depth, rough: d.rough, crisp: d.crisp, licks: d.licks, cracks: d.cracks })
+        }
+    }
+    if doc.repeat is .Some(r) {
+        if doc.turbulence.settle > 0.0f32 || doc.breakup.settle > 0.0f32 {
+            fail Fault.new("bad_value", "A loop has no end, so its turbulence cannot settle.").with_fix("Leave out settle, or repeat()")
+        }
+        if !warmed {
+            doc.warm = pe_math.f32_max(r.seconds + r.blend, 2.0f32)
+        }
+        doc.warm = pe_math.f32_max(doc.warm, r.blend)
+        doc.seconds = r.seconds
+    }
+    if doc.sources.is_empty() {
+        fail Fault.new("no_source", "The recipe has no source, so nothing would happen.")
+            .with_fix("source(\"smoke\", sphere(0.1).at(0, 0.1, 0), { smoke: 1, heat: 200 })")
+    }
+    for i in 0u64..doc.sources.len() {
+        let s = doc.sources[i]
+        let th = s.body.shape.thin()
+        if th < doc.cell * THIN_CELL_RATIO {
+            let suggested = std.f32.floor(th * 0.25f32 * 10000.0f32 + 0.5f32) / 10000.0f32
+            let f = Fault.new("source_too_small", "`${s.name}` is ${th} m thin and a cell is ${doc.cell} m, so it would fall between the cells.")
+                .with_fix("fluid({ cell: ${suggested} }), or a larger shape")
+            match src_lines[i] { .Some(l) => fail f.at_line(l), .None => fail f }
+        }
+    }
+    doc
+}
+
+/// Evaluates a fluid recipe source string (either declarative Fluid Studio DSL or JSON recipe output)
+/// under deterministic `std.fuel` metering, returning `RecipeRun` (`origin/main:src/recipe.rs::run`).
+@deterministic
+pub fn run_recipe_source(
+    source: str,
+    move given: pe_codec.SortedMap<std.json.Value>,
+    limits: RecipeLimits,
+) -> RecipeRun fails { Fault } {
+    if source.len() > MAX_RECIPE_SOURCE {
+        fail Fault.new("recipe_too_long", "The recipe has ${source.len()} bytes. It may have ${MAX_RECIPE_SOURCE}.")
+    }
+    let outcome = std.fuel.run_metered<Result<RecipeRun, Fault>>(limits.fuel_budget) {
+        try {
+            let toks = lex_source(source)?
+            let p = Parser { toks: move toks, pos: 0u64, exprs: Vec.new<RExpr>(), stmts: Vec.new<RStmt>() }
+            let prog = p.parse_program()?
+            let builtins: [str; 26] = [
+                "params", "random", "sphere", "box", "capsule", "ring", "cone", "model",
+                "fluid", "gas", "burning", "look", "source", "burst", "collider", "ground", "wind",
+                "push", "vortex", "attract", "drag", "shock", "turbulence", "breakup", "detail", "repeat",
+            ]
+            let root_scope = pe_codec.SortedMap.new<RVal>()
+            for i in 0u64..26u64 {
+                let _ = root_scope.insert(builtins[i].clone(), .Builtin { name: builtins[i].clone() })
+            }
+            let _ = root_scope.insert("Math", .MathNs)
+            let _ = root_scope.insert("console", .ConsoleNs)
+            let scopes = Vec.new<pe_codec.SortedMap<RVal>>()
+            scopes.push(move root_scope)
+            let ev = Evaluator {
+                exprs: move p.exprs
+                stmts: move p.stmts
+                scopes: move scopes
+                rngs: Vec.new<u32>()
+                given: given.clone_map()
+                declared: pe_codec.SortedMap.new<std.json.Value>()
+                asked_params: false
+                said: Vec.new<SaidCall>()
+                logs: Vec.new<str>()
+                steps: 0u64
+                max_steps: MAX_EVAL_STEPS
+                mem: std.fuel.MemoryBudget.new(limits.memory_budget)
+                max_calls: limits.max_calls
+            }
+            for i in 0u64..prog.len() {
+                match ev.eval_stmt(prog[i])? {
+                    .Return { .. } => break
+                    _ => {}
+                }
+            }
+            check_recipe_params(ev.given, ev.declared)?
+            let doc = read_said_calls(ev.said.view_of())?
+            RecipeRun {
+                doc: move doc
+                params: move ev.declared
+                logs: move ev.logs
+                fuel_consumed: std.fuel.consumed()
+                bytes_reserved: ev.mem.used()
+            }
+        }
+    }
+    match outcome {
+        .Ok(.Ok(run)) => run
+        .Ok(.Err(f)) => fail f
+        .Err(_) => fail Fault.new("too_slow", "The recipe ran on without an end.").with_fix("Look for a loop that never stops.")
+    }
+}
+
+/// Evaluates `source` with cell scaled by `scale` while clamping against the thinnest source (`recipe.rs::scaled`).
+@deterministic
+pub fn run_recipe_scaled(
+    source: str,
+    move given: pe_codec.SortedMap<std.json.Value>,
+    scale: f32,
+    limits: RecipeLimits,
+) -> RecipeRun fails { Fault } {
+    let made = run_recipe_source(source, move given, limits)?
+    scale_doc_cell(mut made.doc, scale)
+    made
+}
+
+/// The compiled prelude and the expression reader share a single call vocabulary.
+/// Validate untrusted answers exactly as recorded expressions, including names,
+/// dimensions, parameter types and source locations.
+pub fn read_compiled_recipe(
+    text: str, given: pe_codec.SortedMap<std.json.Value>, scale: f32, limits: RecipeLimits,
+) -> RecipeRun fails { Fault } {
+    if text.len() > limits.memory_budget {
+        fail Fault.new("memory_limit", "The recipe exceeded its deterministic memory budget.")
+    }
+    let malformed = Fault.new("recipe_failed", "A fluid recipe must return Studio.finish().")
+    let report = std.json.Value.parse(text) catch { _ => fail malformed }
+    let .Some(.Object { keys, values }) = report.get_view("params") else { fail malformed }
+    let declared = pe_codec.SortedMap.new<std.json.Value>()
+    for i in 0u64..keys.len() {
+        if declared.contains(keys[i]) {
+            fail Fault.new("params_twice", "The recipe declared ${keys[i]} twice.")
+        }
+        let _ = declared.insert(keys[i].clone(), values[i].clone())
+    }
+    check_recipe_params(given, declared)?
+
+    let .Some(.List { items }) = report.get_view("calls") else { fail malformed }
+    if items.len() > limits.max_calls {
+        fail Fault.new("too_slow", "The recipe exceeded its call limit.").with_fix("Reduce procedural source count.")
+    }
+    let said = Vec.with_capacity<SaidCall>(items.len())
+    for i in 0u64..items.len() {
+        let call = items[i]
+        let .Some(.Str { value }) = call.get_view("fn") else { fail malformed }
+        let .Some(all) = call.get_view("all") else { fail malformed }
+        if !(all is .Object { .. }) { fail malformed }
+        let line = match call.get_view("line") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }
+        if line > 4294967295u64 { fail malformed }
+        said.push(SaidCall { fn_name: value.clone(), line: line.to_u32(), all: all.to_owned() })
+    }
+    let .Some(.List { items: lines }) = report.get_view("logs") else { fail malformed }
+    let logs = Vec.with_capacity<str>(lines.len())
+    for i in 0u64..lines.len() {
+        let .Str { value } = lines[i] else { fail malformed }
+        logs.push(value.clone())
+    }
+    let fuel = match report.get_view("fuel") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }
+    let doc = read_said_calls(said.view_of())?
+    scale_doc_cell(mut doc, scale)
+    RecipeRun {
+        doc: move doc
+        params: move declared
+        logs: move logs
+        fuel_consumed: fuel
+        bytes_reserved: text.len()
+    }
+}
+
+priv fn check_recipe_params(
+    given: pe_codec.SortedMap<std.json.Value>, declared: pe_codec.SortedMap<std.json.Value>,
+) fails { Fault } {
+    let names = declared.keys_cloned()
+    for i in 0u64..given.len() {
+        let name = given.key_at(i) ?? ""
+        let .Some(input) = given.val_at_view(i) else { continue }
+        let .Some(default_value) = declared.get_view(name) else {
+            let known = if names.is_empty() { "none" } else {
+                let list = ""
+                for j in 0u64..names.len() { if j > 0u64 { list.push(", ") }; list.push(names[j]) }
+                list
+            }
+            let f = Fault.new("unknown_param", "The recipe has no parameter `${name}`. It has ${known}.")
+            match nearest(name, names.view_of()) {
+                .Some(best) => fail f.with_fix("params: { \"${best}\": ... }")
+                .None => fail f.with_fix("Declare it at the top of the recipe.")
+            }
+        }
+        let expected = rval_type_name(json_to_rval(default_value))
+        if rval_type_name(json_to_rval(input)) != expected {
+            fail Fault.new("bad_param", "The parameter ${name} is ${input.encode()}, and the recipe has ${default_value.encode()}.")
+                .with_fix("Pass a ${expected}.")
+        }
+    }
+}

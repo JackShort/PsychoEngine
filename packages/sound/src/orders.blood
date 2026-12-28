@@ -13,14 +13,37 @@ pub enum Order {
     Remove { voice: u64 }
     /// The game has left the run that it was in. What is mixed ahead must not be heard any more.
     Cut
+    /// Appends a decoded or baked `Clip` to `Mixer.clips`.
+    AddClip { place: u64 }
+    /// Appends a cooked IMA-ADPCM `StreamInfo` to `Mixer.adpcm_streams`.
+    AddStream { place: u64 }
+    /// Sends a continuous/endless procedural graph stream command to `Mixer.stream`.
+    Stream { place: u64 }
+    /// Installs a zone reverb `Room` into `Mixer`.
+    EnterZone { place: u64 }
+    /// Toggles `Mixer.exact` (bypassing limiter for deterministic offline WAV renders).
+    SetExact { exact: bool }
 }
 
 pub struct Orders {
     list: Vec<Order>
     voices: Vec<Voice>
+    clips: Vec<Clip>
+    streams: Vec<StreamInfo>
+    stream_ops: Vec<StreamOp>
+    zones: Vec<Room>
 }
 
-pub fn Orders.new() -> Orders { Orders { list: Vec.new<Order>(), voices: Vec.new<Voice>() } }
+pub fn Orders.new() -> Orders {
+    Orders {
+        list: Vec.new<Order>()
+        voices: Vec.new<Voice>()
+        clips: Vec.new<Clip>()
+        streams: Vec.new<StreamInfo>()
+        stream_ops: Vec.new<StreamOp>()
+        zones: Vec.new<Room>()
+    }
+}
 
 pub fn Orders.is_empty(o: Orders) -> bool { o.list.is_empty() }
 
@@ -50,6 +73,30 @@ pub fn Orders.add(mut o: Orders, move source: Source) {
     o.voices[last].sources.push(move source)
 }
 
+/// Queues a decoded or baked `Clip` to be installed in `Mixer.clips`.
+pub fn Orders.add_clip(mut o: Orders, move clip: Clip) {
+    o.clips.push(move clip)
+    o.list.push(Order.AddClip { place: o.clips.len() - 1u64 })
+}
+
+/// Queues a cooked IMA-ADPCM `StreamInfo` to be installed in `Mixer.adpcm_streams`.
+pub fn Orders.add_stream(mut o: Orders, move info: StreamInfo) {
+    o.streams.push(move info)
+    o.list.push(Order.AddStream { place: o.streams.len() - 1u64 })
+}
+
+/// Queues a continuous procedural sound graph stream command for `Mixer.stream`.
+pub fn Orders.stream_op(mut o: Orders, move op: StreamOp) {
+    o.stream_ops.push(move op)
+    o.list.push(Order.Stream { place: o.stream_ops.len() - 1u64 })
+}
+
+/// Queues a zone reverb `Room` for `Mixer.enter_zone`.
+pub fn Orders.enter_zone(mut o: Orders, move room: Room) {
+    o.zones.push(move room)
+    o.list.push(Order.EnterZone { place: o.zones.len() - 1u64 })
+}
+
 /// Carries out all orders and empties the list. Says whether what is mixed ahead has to go.
 pub fn Mixer.obey(mut m: Mixer, mut o: Orders) -> bool {
     let cut = false
@@ -63,9 +110,37 @@ pub fn Mixer.obey(mut m: Mixer, mut o: Orders) -> bool {
             .End { voice, at } => m.release(voice, at)
             .Remove { voice } => m.remove(voice)
             .Cut => { cut = true }
+            .AddClip { place } => {
+                let clip = std.mem.replace(mut o.clips[place], Clip { channels: 1u64, rate: 48000.0f64, frames: 0u64, data: Vec.new<f32>() })
+                m.clips.push(move clip)
+            }
+            .AddStream { place } => {
+                let st = std.mem.replace(mut o.streams[place], StreamInfo {
+                    channels: 1u64, rate: 48000.0f64, frames: 0u64, block_frames: ADPCM_BLOCK
+                    block_align: 1024u64, blocks: 0u64, data_offset: ADPCM_HEADER, window: 0u64, bytes: Vec.new<u8>()
+                })
+                m.adpcm_streams.push(move st)
+            }
+            .Stream { place } => {
+                if m.stream.is_empty() {
+                    m.stream.sync_cursor(std.f64.round(m.frame.to_f64() * 48000.0f64 / m.rate).to_u64())
+                }
+                let op = std.mem.replace(mut o.stream_ops[place], StreamOp.Reset)
+                m.stream.apply(move op)
+            }
+            .EnterZone { place } => {
+                let blank = [0.0f32; 2]
+                let z = std.mem.replace(mut o.zones[place], Room.new(blank, 2u64, 1.0f32))
+                m.enter_zone(move z)
+            }
+            .SetExact { exact } => { m.exact = exact }
         }
     }
     o.list.clear()
     o.voices.clear()
+    o.clips.clear()
+    o.streams.clear()
+    o.stream_ops.clear()
+    o.zones.clear()
     cut
 }

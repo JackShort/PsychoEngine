@@ -1,0 +1,164 @@
+/// Preserve part-space pivots, socket frames and skinned motion. In glTF the
+/// skin alone moves a bound mesh. Its node must therefore be a scene root,
+/// beside its animated carrier.
+namespace pe_modeler
+
+priv struct GlbNode {
+    name:str
+    body:Fields
+    extras:Fields
+    children:Vec<u64> = []
+    mesh:Option<u64> = .None
+    skin:Option<u64> = .None
+    lower:Vec<u64> = []
+}
+priv fn glb_node(name:str)->GlbNode {
+    GlbNode{name:name.clone(),body:Fields.new(),extras:Fields.new()}
+}
+priv fn glb_rest(mut node:GlbNode,pose:world.RigNode) {
+    if pose.matrix is .Some(mat) {
+        node.body.put("matrix",[x for x in mat.to_cols_array()])
+        return
+    }
+    if pose.rest.translation!=[0.0f32;3] {node.body.put("translation",pose.rest.translation)}
+    if pose.rest.rotation!=[0.0f32,0.0f32,0.0f32,1.0f32] {node.body.put("rotation",pose.rest.rotation)}
+    if pose.rest.scale!=[1.0f32;3] {node.body.put("scale",pose.rest.scale)}
+}
+
+priv fn glb_part(mut nodes:Vec<GlbNode>,i:u64,m:kernel.Model,origin:DVec3)->str {
+    let p=m.parts[i]
+    let part=Fields.new()
+    part.put("name",p.name)
+    part.put("node",i)
+    if p.parent is .Some(up) {part.put("parent",m.parts[up].name)}
+    part.put("digest",p.digest)
+    part.put("origin",tidy3(origin))
+    let (fits,_)=fit_part_colliders(p)
+    part.put("colliders",fits)
+    if p.joint is .Some(j) {
+        let joint=joint_row_of(m,j)
+        part.put("joint",joint)
+        nodes[i].extras.put("joint",joint)
+    }
+    if !p.solid.triangles.is_empty() {
+        nodes[i].extras.put("mass",tidy(kernel.kilograms(m,i)))
+        nodes[i].extras.put("centerOfMass",tidy3(kernel.centre_of_mass(p.solid)))
+    }
+    let sockets=Vec.new<SocketRow>()
+    for socket in p.sockets {
+        let rotation=tidy_quat(affine_rotation_quat(socket.frame))
+        let translation=tidy3(socket.frame.translation)
+        sockets.push(SocketRow{name:socket.name.clone(),translation,rotation,accepts:socket.accepts.clone()})
+        let taken=for node in nodes {if node.name==socket.name {break true}} else {false}
+        let name=if taken {"${p.name}.${socket.name}"} else {socket.name.clone()}
+        let child=glb_node(name)
+        child.body.put("translation",translation)
+        child.body.put("rotation",rotation)
+        child.extras.raw("socket","{\"accepts\":${std.json.encode(socket.accepts)}}")
+        let index=nodes.len()
+        nodes[i].children.push(index)
+        nodes.push(move child)
+    }
+    if !sockets.is_empty() {part.put("sockets",sockets)}
+    part.text()
+}
+
+priv fn glb_metadata(mut nodes:Vec<GlbNode>,name:str,m:kernel.Model)->str {
+    let detail=Fields.new()
+    detail.put("version",1u32)
+    detail.put("name",name)
+    detail.put("triangles",m.triangles())
+    detail.put("size",tidy3(if m.bounds() is .Some(b) {b.size()} else {DVec3.ZERO}))
+    let rest=m.rest()
+    let parts=Vec.new<str>()
+    for i in 0..m.parts.len() {parts.push(glb_part(mut nodes,i,m,rest[i].translation))}
+    detail.raw("parts",glb_list(parts))
+    let clips=Vec.new<str>()
+    for clip in m.clips {
+        let row=Fields.new()
+        row.put("name",clip.name)
+        row.put("seconds",clip.seconds)
+        row.put("looping",clip.looping)
+        clips.push(row.text())
+    }
+    if !clips.is_empty() {detail.raw("clips",glb_list(clips))}
+    "{\"modeler\":${detail.text()}}"
+}
+
+priv fn glb_node_text(node:GlbNode,coverage:[f64])->str {
+    let f=Fields.new()
+    for (key,value) in move node.body.rows.entries_cloned() {f.raw(key,value)}
+    f.put("name",node.name)
+    if node.mesh is .Some(index) {f.put("mesh",index)}
+    if node.skin is .Some(index) {f.put("skin",index)}
+    if !node.children.is_empty() {f.put("children",node.children)}
+    let extra=Fields.new()
+    for (key,value) in move node.extras.rows.entries_cloned() {extra.raw(key,value)}
+    if !node.lower.is_empty() {
+        f.raw("extensions","{\"MSFT_lod\":{\"ids\":${std.json.encode(node.lower)}}}")
+        let visible=Vec.new<f64>()
+        for i in 0..node.lower.len() {if i<coverage.len() {visible.push(coverage[i])}}
+        visible.push(0.0)
+        extra.put("MSFT_screencoverage",visible)
+    }
+    if !extra.is_empty() {f.raw("extras",extra.text())}
+    f.text()
+}
+
+priv fn glb_nodes(mut out:GlbArchive,name:str,set:MeshSet,model:Option<kernel.Model>,pages:[GlbPaint],
+                  tangents:Option<bool>,lower:[MeshSet],coverage:[f64]) {
+    let nodes=Vec.new<GlbNode>()
+    let skinned=false
+    for i in 0..set.rig.nodes.len() {
+        let source=set.rig.nodes[i]
+        let node=glb_node(source.name)
+        glb_rest(mut node,source)
+        if source.parent is .Some(up) {nodes[up].children.push(i)} else {out.roots.push(i)}
+        nodes.push(move node)
+    }
+    if model is .Some(m) {out.extras=glb_metadata(mut nodes,name,m)}
+    let taken=[false for _ in set.pieces]
+    for i in 0..set.pieces.len() {
+        if taken[i] {continue}
+        let p=set.pieces[i]
+        let group:Vec<u64> = [i]
+        if p.node is .Some(_) {
+            for k in i+1..set.pieces.len() {
+                let other=set.pieces[k]
+                if other.node==p.node && other.skin==p.skin {
+                    taken[k]=true
+                    group.push(k)
+                }
+            }
+        }
+        let .Some(mesh)=glb_mesh(mut out,p.name,set,group,model,pages,tangents,0) else {continue}
+        let root=p.node ?? nodes.len()
+        let split=p.skin is .Some(_) && p.morphs.is_empty()
+        // MSFT_lod substitutes the entire node. Only a carrier with children
+        // needs a separate leaf so sockets and attached parts survive swaps.
+        let leaf=root>=nodes.len() || split || nodes[root].mesh is .Some(_) ||
+            (!lower.is_empty() && !nodes[root].children.is_empty())
+        let at=if leaf {nodes.len()} else {root}
+        if leaf {
+            let label=if split {"${p.name}.skin"} else if root<nodes.len() {"${p.name}.mesh"} else {p.name.clone()}
+            if split || root>=nodes.len() {out.roots.push(at)} else {nodes[root].children.push(at)}
+            nodes.push(glb_node(label))
+        }
+        nodes[at].mesh=.Some(mesh)
+        nodes[at].skin=p.skin
+        if p.skin is .Some(_) {skinned=true}
+        for k in 0..lower.len() {
+            let label="${p.name}.lod${k+1}"
+            let .Some(low)=glb_mesh(mut out,label,lower[k],group,model,pages,tangents,k+1) else {continue}
+            let index=nodes.len()
+            let node=glb_node(label)
+            node.mesh=.Some(low)
+            node.skin=p.skin
+            nodes[at].lower.push(index)
+            nodes.push(move node)
+            if !out.used.contains("MSFT_lod") {out.used.push("MSFT_lod")}
+        }
+    }
+    if skinned {glb_skins(mut out,set)}
+    for node in nodes {out.nodes.push(glb_node_text(node,coverage))}
+}

@@ -1,0 +1,1103 @@
+/// Detached Pure-Venom gameplay library compilation and invocation (`sdk.invoke`).
+///
+/// Compiles all registered `game.play.sdk.libraries` `.venom` scripts together with `pe-play`
+/// (matching `compile_game`'s namespace convention so multi-kit imports such as `dialogue_rules`
+/// -> `inventory_rules` / `quest_rules` / `saves_slots` resolve naturally) and a confined
+/// `caps: []` JSON dispatcher cdylib cached by BLAKE3 digest of the library sources.
+///
+/// Because `method`, `args`, and `budget` are passed dynamically at runtime, a single compiled
+/// cdylib serves every library, method, and step-budget probe (`bench.cost`) on a project with
+/// sub-millisecond cache hits after the first compile.
+namespace pe_script
+
+/// Bump when the generated `sdk.invoke` wrapper changes so older cached dylibs are rebuilt.
+priv const SDK_INVOKE_WRAPPER_VERSION: u64 = 1u64
+
+/// One registered gameplay library passed to [[invoke_sdk_library]].
+pub struct SdkLibraryFile {
+    /// Library ID registered in `game.play.sdk.libraries` (e.g. `"dialogue.rules"`).
+    pub id: str
+    /// Project script ID (e.g. `"dialogue.rules"`).
+    pub script_id: str
+    /// Pure-Venom script source text.
+    pub source: str
+}
+
+/// Successful detached invocation output from [[invoke_sdk_library]].
+pub struct SdkInvokeResult {
+    /// JSON-encoded result returned by the invoked library function.
+    pub result_json: str
+    /// Deterministic 64-hex BLAKE3 cache key of the compiled library bundle cdylib.
+    pub cache_key: str
+    /// Whether the compiled cdylib was reused directly from the disk cache.
+    pub cache_hit: bool
+    /// Venom fuel steps consumed inside the metered library function call.
+    pub fuel_used: u64
+}
+
+/// Structured error returned by [[invoke_sdk_library]].
+pub enum SdkInvokeError {
+    NotFound { message: str }
+    InvalidArgs { message: str }
+    StepExceeded { budget: u64, consumed: u64 }
+    Confined { message: str }
+    CompileFailed { message: str }
+    RuntimeFailed { message: str }
+    Host { message: str }
+}
+
+priv struct SdkParam {
+    name: str
+    ty: str
+    is_mut: bool
+}
+
+priv struct SdkFnSig {
+    name: str
+    params: Vec<SdkParam>
+    ret_ty: str
+}
+
+priv struct SdkLibSurvey {
+    id: str
+    script_id: str
+    ns: str
+    funcs: Vec<SdkFnSig>
+}
+
+/// Status codes returned by the generated `pe_script_run` entrypoint.
+priv const SDK_STATUS_RUNTIME_ERR: i32 = 1i32
+priv const SDK_STATUS_STEP_EXCEEDED: i32 = 2i32
+priv const SDK_STATUS_NOT_FOUND: i32 = 3i32
+priv const SDK_STATUS_INVALID_ARGS: i32 = 4i32
+
+/// Converts `camelCase` method names (e.g. `"exportSlot"`) into `snake_case` (`"export_slot"`).
+priv fn camel_to_snake(name: str) -> str {
+    let b: [u8] = name
+    let out = std.bytes.Bytes.with_capacity(b.len() + 4u64)
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c >= 65u8 && c <= 90u8 {
+            if i > 0u64 { out.push_byte(95u8) }
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Strips `/* ... */` block comments (preserving newlines) before tokenizing with `tokens(...)`.
+priv fn strip_block_comments(src: str) -> str {
+    let b: [u8] = src
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    let in_str = false
+    let in_line = false
+    while i < n {
+        let c = b[i]
+        if in_line {
+            out.push_byte(c)
+            if c == 10u8 { in_line = false }
+            i += 1u64
+            continue
+        }
+        if in_str {
+            out.push_byte(c)
+            if c == 92u8 && i + 1u64 < n {
+                out.push_byte(b[i + 1u64])
+                i += 2u64
+                continue
+            }
+            if c == 34u8 { in_str = false }
+            i += 1u64
+            continue
+        }
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 47u8 {
+            in_line = true
+            out.push_byte(c)
+            i += 1u64
+            continue
+        }
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8 {
+            i += 2u64
+            while i + 1u64 < n && !(b[i] == 42u8 && b[i + 1u64] == 47u8) {
+                if b[i] == 10u8 { out.push_byte(10u8) } else { out.push_byte(32u8) }
+                i += 1u64
+            }
+            if i + 1u64 < n { i += 2u64 } else { i = n }
+            continue
+        }
+        if c == 34u8 { in_str = true }
+        out.push_byte(c)
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Joins tokens in `list[from..to]` into a clean Venom type expression, qualifying any unqualified
+/// type identifier declared in `local_types` with `${ns}.`.
+priv fn format_qualified_type(list: Vec<Token>, from: u64, to: u64, ns: str, local_types: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    let prev = ""
+    for i in from..to {
+        let t = list[i].text
+        if t == "," {
+            out.push_str(", ")
+            prev = ","
+            continue
+        }
+        if t == "." || t == "<" || t == ">" || t == "(" || t == ")" || t == "[" || t == "]" || t == ";" {
+            out.push_str(t)
+            prev = t.clone()
+            continue
+        }
+        let qualified = if list[i].word && prev != "." && listed(t, local_types) {
+            "${ns}.${t}"
+        } else {
+            t.clone()
+        }
+        if prev != "" && prev != "." && prev != "<" && prev != "(" && prev != "[" && prev != "," {
+            out.push_byte(32u8)
+        }
+        out.push_str(qualified)
+        prev = t.clone()
+    }
+    out.into_str_lossy().trim()
+}
+
+/// Returns `true` when `ty` contains non-JSON / host-only types that cannot be invoked detached.
+priv fn is_non_json_type(ty: str) -> bool {
+    ty.contains("pe.Frame")
+        || ty.contains("pe.Own")
+        || ty.contains("pe.Lent")
+        || ty.contains("fn(")
+        || ty.starts_with("[")
+        || ty.contains("&")
+}
+
+/// Parses all callable top-level `pub fn` signatures and `pub struct`/`enum`/`type` names from `src`.
+priv fn survey_sdk_library(id: str, script_id: str, src: str) -> SdkLibSurvey {
+    let ns = script_namespace(script_id)
+    let list = tokens(strip_block_comments(src))
+    let n = list.len()
+
+    // Pass 1: collect all top-level public type names so parameter/return types can be qualified.
+    let local_types: Vec<str> = []
+    let depth = 0u32
+    for i in 0u64..n {
+        let t = list[i]
+        if t.text == "{" { depth += 1u32; continue }
+        if t.text == "}" { if depth > 0u32 { depth -= 1u32 }; continue }
+        if depth != 0u32 || !t.word || i + 1u64 >= n { continue }
+        let is_pub = i > 0u64 && list[i - 1u64].text == "pub"
+        if is_pub && (t.text == "struct" || t.text == "enum" || t.text == "type") {
+            let tname = list[i + 1u64].text
+            if list[i + 1u64].word && !listed(tname, local_types) {
+                local_types.push(tname.clone())
+            }
+        }
+    }
+
+    // Pass 2: parse top-level `pub fn <name>(<params>) [-> <ret>] {`
+    let funcs: Vec<SdkFnSig> = []
+    depth = 0u32
+    let i = 0u64
+    while i < n {
+        let t = list[i]
+        if t.text == "{" { depth += 1u32; i += 1u64; continue }
+        if t.text == "}" { if depth > 0u32 { depth -= 1u32 }; i += 1u64; continue }
+        if depth != 0u32 { i += 1u64; continue }
+        let is_pub = i > 0u64 && list[i - 1u64].text == "pub"
+        if !is_pub || t.text != "fn" || i + 2u64 >= n { i += 1u64; continue }
+        let fn_name = list[i + 1u64].text.clone()
+        // Skip associated methods (`Type.method`), generic functions (`fn f<T>`), and malformed heads.
+        if !list[i + 1u64].word || list[i + 2u64].text != "(" { i += 1u64; continue }
+
+        // Find matching `)` of parameter list.
+        let p_start = i + 3u64
+        let p_end = p_start
+        let pdepth = 1u32
+        while p_end < n && pdepth > 0u32 {
+            if list[p_end].text == "(" { pdepth += 1u32 }
+            else if list[p_end].text == ")" { pdepth -= 1u32 }
+            if pdepth > 0u32 { p_end += 1u64 }
+        }
+        if pdepth != 0u32 { i += 1u64; continue }
+
+        // Parse comma-separated parameters inside `(p_start..p_end)`.
+        let params: Vec<SdkParam> = []
+        let ok_sig = true
+        let cur = p_start
+        while cur < p_end {
+            let seg_end = cur
+            let angle = 0u32
+            let paren = 0u32
+            let brack = 0u32
+            while seg_end < p_end {
+                let st = list[seg_end].text
+                if st == "<" { angle += 1u32 }
+                else if st == ">" && angle > 0u32 { angle -= 1u32 }
+                else if st == "(" { paren += 1u32 }
+                else if st == ")" && paren > 0u32 { paren -= 1u32 }
+                else if st == "[" { brack += 1u32 }
+                else if st == "]" && brack > 0u32 { brack -= 1u32 }
+                else if st == "," && angle == 0u32 && paren == 0u32 && brack == 0u32 { break }
+                seg_end += 1u64
+            }
+            if seg_end > cur {
+                let p = cur
+                let is_mut = false
+                if p < seg_end && list[p].text == "mut" { is_mut = true; p += 1u64 }
+                else if p < seg_end && list[p].text == "move" { p += 1u64 }
+                else if p < seg_end && list[p].text == "view" { p += 1u64 }
+                if p + 2u64 > seg_end || !list[p].word {
+                    ok_sig = false
+                    break
+                }
+                let pname = list[p].text.clone()
+                p += 1u64
+                if p >= seg_end || list[p].text != ":" {
+                    ok_sig = false
+                    break
+                }
+                p += 1u64
+                // Stop type before any `=` default value
+                let ty_end = p
+                while ty_end < seg_end && list[ty_end].text != "=" { ty_end += 1u64 }
+                let ty_str = format_qualified_type(list, p, ty_end, ns, local_types)
+                if ty_str.is_empty() || is_non_json_type(ty_str) {
+                    ok_sig = false
+                    break
+                }
+                params.push(SdkParam { name: pname, ty: ty_str, is_mut })
+            }
+            cur = if seg_end < p_end { seg_end + 1u64 } else { p_end }
+        }
+
+        // Parse return type and check for `needs` / `fails` clauses before `{`.
+        let r_cur = p_end + 1u64
+        let ret_ty = "()"
+        if r_cur + 1u64 < n && list[r_cur].text == "-" && list[r_cur + 1u64].text == ">" {
+            let rt_start = r_cur + 2u64
+            let rt_end = rt_start
+            while rt_end < n && list[rt_end].text != "{" && list[rt_end].text != "needs" && list[rt_end].text != "fails" {
+                rt_end += 1u64
+            }
+            ret_ty = format_qualified_type(list, rt_start, rt_end, ns, local_types)
+            r_cur = rt_end
+        }
+        while r_cur < n && list[r_cur].text != "{" {
+            if list[r_cur].text == "needs" || list[r_cur].text == "fails" {
+                ok_sig = false
+            }
+            r_cur += 1u64
+        }
+        if ok_sig && !is_non_json_type(ret_ty) {
+            let dup = false
+            for existing in funcs {
+                if existing.name == fn_name { dup = true; break }
+            }
+            if !dup {
+                funcs.push(SdkFnSig { name: fn_name, params: move params, ret_ty })
+            }
+        }
+        i = r_cur
+    }
+
+    SdkLibSurvey { id: id.clone(), script_id: script_id.clone(), ns, funcs: move funcs }
+}
+
+/// Extracts `Inner` from `Outer<Inner>` (e.g. `Option<u64>` -> `u64`).
+priv fn unwrap_generic_1(ty: str, prefix: str) -> Option<str> {
+    if !ty.starts_with(prefix) || !ty.ends_with(">") { return .None }
+    let inner = ty[prefix.len()..(ty.len() - 1u64)].trim()
+    if inner.is_empty() { .None } else { .Some(inner) }
+}
+
+/// Extracts `(T, E)` from `Result<T, E>` respecting nested `< ... >`.
+priv fn unwrap_result_types(ty: str) -> Option<(str, str)> {
+    let .Some(inner) = unwrap_generic_1(ty, "Result<") else { return .None }
+    let b: [u8] = inner
+    let angle = 0u32
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 60u8 { angle += 1u32 }
+        else if c == 62u8 && angle > 0u32 { angle -= 1u32 }
+        else if c == 44u8 && angle == 0u32 {
+            let ok_t = inner[0u64..i].trim()
+            let err_t = inner[(i + 1u64)..inner.len()].trim()
+            if !ok_t.is_empty() && !err_t.is_empty() {
+                return .Some((ok_t, err_t))
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Emits code decoding positional argument `idx` of type `p.ty` into `let arg_${idx}: ${p.ty}`.
+priv fn emit_arg_decode(mut out: std.bytes.Bytes, fn_name: str, idx: u64, p: SdkParam) {
+    let ty = p.ty
+    let var = "arg_${idx}"
+    if ty == "std.json.Value" {
+        out.push_str("        let ${var}: std.json.Value = if ${idx}u64 < args.len() { args[${idx}u64].clone() } else { std.json.Value.Null }\n")
+        return
+    }
+    if unwrap_generic_1(ty, "Option<") is .Some(inner) {
+        if inner == "std.json.Value" {
+            out.push_str("        let ${var}: Option<std.json.Value> = if ${idx}u64 < args.len() && !args[${idx}u64].is_null() { .Some(args[${idx}u64].clone()) } else { .None }\n")
+        } else if inner == "str" {
+            out.push_str("        let ${var}: Option<str> = match arg_opt_str(args, ${idx}u64) { .Ok(v) => v, .Err(e) => return (4i32, e) }\n")
+        } else if inner == "u64" {
+            out.push_str("        let ${var}: Option<u64> = match arg_opt_u64(args, ${idx}u64) { .Ok(v) => v, .Err(e) => return (4i32, e) }\n")
+        } else if inner == "i64" {
+            out.push_str("        let ${var}: Option<i64> = match arg_opt_i64(args, ${idx}u64) { .Ok(v) => v, .Err(e) => return (4i32, e) }\n")
+        } else if inner == "f64" {
+            out.push_str("        let ${var}: Option<f64> = match arg_opt_f64(args, ${idx}u64) { .Ok(v) => v, .Err(e) => return (4i32, e) }\n")
+        } else if inner == "bool" {
+            out.push_str("        let ${var}: Option<bool> = match arg_opt_bool(args, ${idx}u64) { .Ok(v) => v, .Err(e) => return (4i32, e) }\n")
+        } else {
+            out.push_str("        let ${var}: Option<${inner}> = match arg_opt_json<${inner}>(args, ${idx}u64) { .Ok(v) => move v, .Err(e) => return (4i32, e) }\n")
+        }
+        return
+    }
+    if ty == "str" {
+        if fn_name == "step" {
+            out.push_str("        let ${var}: str = arg_step_str(args, ${idx}u64)\n")
+        } else {
+            out.push_str("        let ${var}: str = match arg_str(args, ${idx}u64, \"\") { .Ok(v) => v, .Err(e) => return (4i32, e) }\n")
+        }
+        return
+    }
+    if ty == "bool" {
+        out.push_str("        let ${var}: bool = match arg_bool(args, ${idx}u64, false) { .Ok(v) => v, .Err(e) => return (4i32, e) }\n")
+        return
+    }
+    if ty == "u64" {
+        let def_u = if p.name == "amount" { "1u64" } else { "0u64" }
+        out.push_str("        let ${var}: u64 = match arg_u64(args, ${idx}u64, ${def_u}) { .Ok(v) => v, .Err(e) => return (4i32, e) }\n")
+        return
+    }
+    if ty == "u32" {
+        out.push_str("        let ${var}: u32 = match arg_u64(args, ${idx}u64, 0u64) { .Ok(v) => v.to_u32(), .Err(e) => return (4i32, e) }\n")
+        return
+    }
+    if ty == "i64" {
+        out.push_str("        let ${var}: i64 = match arg_i64(args, ${idx}u64, 0i64) { .Ok(v) => v, .Err(e) => return (4i32, e) }\n")
+        return
+    }
+    if ty == "i32" {
+        out.push_str("        let ${var}: i32 = match arg_i64(args, ${idx}u64, 0i64) { .Ok(v) => v.to_i32(), .Err(e) => return (4i32, e) }\n")
+        return
+    }
+    if ty == "f64" {
+        out.push_str("        let ${var}: f64 = match arg_f64(args, ${idx}u64, 0.0) { .Ok(v) => v, .Err(e) => return (4i32, e) }\n")
+        return
+    }
+    if ty == "f32" {
+        out.push_str("        let ${var}: f32 = match arg_f64(args, ${idx}u64, 0.0) { .Ok(v) => v.to_f32(), .Err(e) => return (4i32, e) }\n")
+        return
+    }
+    if ty.ends_with(".WorldContext") {
+        out.push_str("        let ${var}: ${ty} = match arg_world_ctx<${ty}>(args, ${idx}u64) { .Ok(v) => move v, .Err(e) => return (4i32, e) }\n")
+        return
+    }
+    if ty.starts_with("Vec<") {
+        out.push_str("        let ${var}: ${ty} = match arg_vec_json<${ty}>(args, ${idx}u64) { .Ok(v) => move v, .Err(e) => return (4i32, e) }\n")
+        return
+    }
+    out.push_str("        let ${var}: ${ty} = match arg_obj_json<${ty}>(args, ${idx}u64) { .Ok(v) => move v, .Err(e) => return (4i32, e) }\n")
+}
+
+/// Emits one method match arm inside `dispatch_lib_<idx>`.
+priv fn emit_fn_arm(mut out: std.bytes.Bytes, ns: str, f: SdkFnSig) {
+    let cond = "method == ${std.json.encode(f.name)}"
+    if f.name == "fail_quest" {
+        cond = "${cond} || method == \"fail\""
+    } else if f.name == "eval_condition" {
+        cond = "${cond} || method == \"condition\""
+    } else if f.name == "export_slot" {
+        cond = "${cond} || method == \"exportSlot\""
+    } else if f.name == "import_slot" {
+        cond = "${cond} || method == \"importSlot\""
+    }
+    out.push_str("    if ${cond} || camel_match(method, ${std.json.encode(f.name)}) {\n")
+
+    // Compatibility argument decoding for `saves.slots` JS/Venom conventions:
+    // - `initial()` / `initial({slots, bytes})` / `initial(slots, bytes)`
+    // - `import_slot(store, doc, {as, overwrite})` / positional
+    // - `write(store, name, sections, {tick, label})` / positional
+    let is_saves_initial = f.name == "initial"
+        && f.params.len() == 2u64
+        && f.params[0u64].ty == "u64"
+        && f.params[1u64].ty == "u64"
+    let is_saves_import = f.name == "import_slot"
+        && f.params.len() == 4u64
+        && f.params[2u64].ty == "Option<str>"
+        && f.params[3u64].ty == "bool"
+    let is_saves_write = f.name == "write"
+        && f.params.len() == 5u64
+        && f.params[3u64].ty == "u64"
+        && f.params[4u64].ty == "Option<str>"
+
+    if is_saves_initial {
+        out.push_str("        let arg_0: u64 = 32u64\n")
+        out.push_str("        let arg_1: u64 = 1048576u64\n")
+        out.push_str("        if args.len() >= 1u64 && args[0u64].is_object() {\n")
+        out.push_str("            if args[0u64].get_view(\"slots\") is .Some(sv) && !sv.is_null() {\n")
+        out.push_str("                let .Some(n) = sv.as_u64() else { return (4i32, \"slots must be a non-negative integer\") }\n")
+        out.push_str("                arg_0 = n\n")
+        out.push_str("            }\n")
+        out.push_str("            if args[0u64].get_view(\"bytes\") is .Some(bv) && !bv.is_null() {\n")
+        out.push_str("                let .Some(n) = bv.as_u64() else { return (4i32, \"bytes must be a non-negative integer\") }\n")
+        out.push_str("                arg_1 = n\n")
+        out.push_str("            }\n")
+        out.push_str("        } else if args.len() >= 1u64 {\n")
+        out.push_str("            arg_0 = match arg_u64(args, 0u64, 32u64) { .Ok(v) => v, .Err(e) => return (4i32, e) }\n")
+        out.push_str("            arg_1 = match arg_u64(args, 1u64, 1048576u64) { .Ok(v) => v, .Err(e) => return (4i32, e) }\n")
+        out.push_str("        }\n")
+    } else if is_saves_import {
+        emit_arg_decode(mut out, f.name, 0u64, f.params[0u64])
+        emit_arg_decode(mut out, f.name, 1u64, f.params[1u64])
+        out.push_str("        let arg_2: Option<str> = .None\n")
+        out.push_str("        let arg_3: bool = false\n")
+        out.push_str("        if args.len() >= 3u64 && args[2u64].is_object() {\n")
+        out.push_str("            if args[2u64].get_view(\"as\") is .Some(av) && !av.is_null() {\n")
+        out.push_str("                if av.as_str() is .Some(s) { arg_2 = .Some(s) }\n")
+        out.push_str("            }\n")
+        out.push_str("            if args[2u64].get_view(\"overwrite\") is .Some(ov) && !ov.is_null() {\n")
+        out.push_str("                arg_3 = ov.as_bool() ?? false\n")
+        out.push_str("            }\n")
+        out.push_str("        } else {\n")
+        out.push_str("            arg_2 = match arg_opt_str(args, 2u64) { .Ok(v) => v, .Err(e) => return (4i32, e) }\n")
+        out.push_str("            arg_3 = match arg_bool(args, 3u64, false) { .Ok(v) => v, .Err(e) => return (4i32, e) }\n")
+        out.push_str("        }\n")
+    } else if is_saves_write {
+        emit_arg_decode(mut out, f.name, 0u64, f.params[0u64])
+        emit_arg_decode(mut out, f.name, 1u64, f.params[1u64])
+        emit_arg_decode(mut out, f.name, 2u64, f.params[2u64])
+        out.push_str("        let arg_3: u64 = 0u64\n")
+        out.push_str("        let arg_4: Option<str> = .None\n")
+        out.push_str("        if args.len() >= 4u64 && args[3u64].is_object() {\n")
+        out.push_str("            if args[3u64].get_view(\"tick\") is .Some(tv) && !tv.is_null() {\n")
+        out.push_str("                arg_3 = tv.as_u64() ?? 0u64\n")
+        out.push_str("            }\n")
+        out.push_str("            if args[3u64].get_view(\"label\") is .Some(lv) && !lv.is_null() {\n")
+        out.push_str("                if lv.as_str() is .Some(s) { arg_4 = .Some(s) }\n")
+        out.push_str("            }\n")
+        out.push_str("        } else {\n")
+        out.push_str("            arg_3 = match arg_u64(args, 3u64, 0u64) { .Ok(v) => v, .Err(e) => return (4i32, e) }\n")
+        out.push_str("            arg_4 = match arg_opt_str(args, 4u64) { .Ok(v) => v, .Err(e) => return (4i32, e) }\n")
+        out.push_str("        }\n")
+    } else {
+        for pi in 0u64..f.params.len() {
+            emit_arg_decode(mut out, f.name, pi, f.params[pi])
+        }
+    }
+
+    // Build argument list string for the metered invocation.
+    let call_args = std.bytes.Bytes.new()
+    for pi in 0u64..f.params.len() {
+        if pi > 0u64 { call_args.push_str(", ") }
+        if f.params[pi].is_mut { call_args.push_str("mut ") }
+        call_args.push_str("arg_${pi}")
+    }
+    let call_expr = "${ns}.${f.name}(${call_args.into_str_lossy()})"
+
+    out.push_str("        let fuel_before = std.fuel.consumed()\n")
+    if f.ret_ty == "()" {
+        out.push_str("        let metered = std.fuel.run_metered<()>(budget, || -> () { ${call_expr} })\n")
+        out.push_str("        used_out = std.fuel.consumed() - fuel_before\n")
+        out.push_str("        std.fuel.disable()\n")
+        out.push_str("        return match metered {\n")
+        out.push_str("            .Ok(_) => (0i32, \"null\")\n")
+        out.push_str("            .Err(_) => (2i32, \"StepExceeded: library call exceeded budget of $${budget} steps\")\n")
+        out.push_str("        }\n")
+    } else if unwrap_result_types(f.ret_ty) is .Some((ok_ty, _err_ty)) {
+        out.push_str("        let metered = std.fuel.run_metered<${f.ret_ty}>(budget, || -> ${f.ret_ty} { ${call_expr} })\n")
+        out.push_str("        used_out = std.fuel.consumed() - fuel_before\n")
+        out.push_str("        std.fuel.disable()\n")
+        out.push_str("        return match move metered {\n")
+        if f.name == "step" && ok_ty == "str" {
+            out.push_str("            .Ok(.Ok(val)) => (0i32, move val)\n")
+        } else {
+            out.push_str("            .Ok(.Ok(val)) => (0i32, std.json.encode(val))\n")
+        }
+        out.push_str("            .Ok(.Err(msg)) => (1i32, \"$${msg}\")\n")
+        out.push_str("            .Err(_) => (2i32, \"StepExceeded: library call exceeded budget of $${budget} steps\")\n")
+        out.push_str("        }\n")
+    } else {
+        out.push_str("        let metered = std.fuel.run_metered<${f.ret_ty}>(budget, || -> ${f.ret_ty} { ${call_expr} })\n")
+        out.push_str("        used_out = std.fuel.consumed() - fuel_before\n")
+        out.push_str("        std.fuel.disable()\n")
+        out.push_str("        return match move metered {\n")
+        out.push_str("            .Ok(val) => (0i32, std.json.encode(val))\n")
+        out.push_str("            .Err(_) => (2i32, \"StepExceeded: library call exceeded budget of $${budget} steps\")\n")
+        out.push_str("        }\n")
+    }
+    out.push_str("    }\n")
+}
+
+/// Generates the confined `caps: []` `entry/src/entry.blood` source dispatching every callable
+/// method of every registered library in `surveys`.
+priv fn generate_sdk_invoke_entry(surveys: Vec<SdkLibSurvey>, abi_tag: world.ScriptAbiTag) -> str {
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    out.push_str("// Generated by pe_script.sdk_invoke (`caps: []`, zero std.Unsafe, zero host I/O).\n")
+    out.push_str("namespace pe_sdk_invoke\n\n")
+    out.push_str("priv const PE_ABI_VERSION: u64 = ${abi_tag.abi_version}u64\n")
+    out.push_str("priv const PE_ABI_FLAGS: u64 = ${abi_tag.flags}u64\n")
+    out.push_str("priv const PE_STATE_LAYOUT_HASH: u64 = ${abi_tag.state_layout_hash}u64\n")
+    out.push_str("priv const PE_MODULE_HASH: u64 = ${abi_tag.module_hash}u64\n\n")
+    out.push_str(SDK_INVOKE_HELPERS)
+    out.push_str("\n")
+
+    for li in 0u64..surveys.len() {
+        let lib = surveys[li]
+        out.push_str("priv fn dispatch_lib_${li}(method: str, args: [std.json.Value], budget: u64, mut used_out: u64) -> (i32, str) {\n")
+        for fi in 0u64..lib.funcs.len() {
+            emit_fn_arm(mut out, lib.ns, lib.funcs[fi])
+        }
+        out.push_str("    (3i32, \"unknown library method '$${method}' on '${lib.id}'\")\n")
+        out.push_str("}\n\n")
+    }
+
+    out.push_str("priv fn dispatch_all(lib_id: str, method: str, args: [std.json.Value], budget: u64, mut used_out: u64) -> (i32, str) {\n")
+    for li in 0u64..surveys.len() {
+        let lib = surveys[li]
+        out.push_str("    if lib_id == ${std.json.encode(lib.id)} { return dispatch_lib_${li}(method, args, budget, mut used_out) }\n")
+    }
+    out.push_str("    (3i32, \"unknown gameplay library '$${lib_id}'\")\n")
+    out.push_str("}\n\n")
+    out.push_str(SDK_INVOKE_EXPORTS)
+    out.into_str_lossy()
+}
+
+priv const SDK_INVOKE_HELPERS: str = r#"priv fn camel_match(method: str, fn_name: str) -> bool {
+    let b: [u8] = method
+    let out = std.bytes.Bytes.with_capacity(b.len() + 4u64)
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c >= 65u8 && c <= 90u8 {
+            if i > 0u64 { out.push_byte(95u8) }
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy() == fn_name
+}
+
+priv fn arg_str(args: [std.json.Value], idx: u64, def: str) -> Result<str, str> {
+    if idx >= args.len() || args[idx].is_null() { return .Ok(def.clone()) }
+    match args[idx].as_str() {
+        .Some(s) => .Ok(s)
+        .None => .Err("argument ${idx} must be a string")
+    }
+}
+
+priv fn arg_step_str(args: [std.json.Value], idx: u64) -> str {
+    if idx >= args.len() || args[idx].is_null() { return "{}" }
+    match args[idx].as_str() {
+        .Some(s) => s
+        .None => std.json.encode(args[idx])
+    }
+}
+
+priv fn arg_opt_str(args: [std.json.Value], idx: u64) -> Result<Option<str>, str> {
+    if idx >= args.len() || args[idx].is_null() { return .Ok(.None) }
+    match args[idx].as_str() {
+        .Some(s) => .Ok(.Some(s))
+        .None => .Err("argument ${idx} must be a string or null")
+    }
+}
+
+priv fn arg_bool(args: [std.json.Value], idx: u64, def: bool) -> Result<bool, str> {
+    if idx >= args.len() || args[idx].is_null() { return .Ok(def) }
+    match args[idx].as_bool() {
+        .Some(b) => .Ok(b)
+        .None => .Err("argument ${idx} must be a boolean")
+    }
+}
+
+priv fn arg_opt_bool(args: [std.json.Value], idx: u64) -> Result<Option<bool>, str> {
+    if idx >= args.len() || args[idx].is_null() { return .Ok(.None) }
+    match args[idx].as_bool() {
+        .Some(b) => .Ok(.Some(b))
+        .None => .Err("argument ${idx} must be a boolean or null")
+    }
+}
+
+priv fn arg_u64(args: [std.json.Value], idx: u64, def: u64) -> Result<u64, str> {
+    if idx >= args.len() || args[idx].is_null() { return .Ok(def) }
+    match args[idx].as_u64() {
+        .Some(n) => .Ok(n)
+        .None => .Err("argument ${idx} must be a non-negative integer")
+    }
+}
+
+priv fn arg_opt_u64(args: [std.json.Value], idx: u64) -> Result<Option<u64>, str> {
+    if idx >= args.len() || args[idx].is_null() { return .Ok(.None) }
+    match args[idx].as_u64() {
+        .Some(n) => .Ok(.Some(n))
+        .None => .Err("argument ${idx} must be a non-negative integer or null")
+    }
+}
+
+priv fn arg_i64(args: [std.json.Value], idx: u64, def: i64) -> Result<i64, str> {
+    if idx >= args.len() || args[idx].is_null() { return .Ok(def) }
+    match args[idx].as_i64() {
+        .Some(n) => .Ok(n)
+        .None => .Err("argument ${idx} must be an integer")
+    }
+}
+
+priv fn arg_opt_i64(args: [std.json.Value], idx: u64) -> Result<Option<i64>, str> {
+    if idx >= args.len() || args[idx].is_null() { return .Ok(.None) }
+    match args[idx].as_i64() {
+        .Some(n) => .Ok(.Some(n))
+        .None => .Err("argument ${idx} must be an integer or null")
+    }
+}
+
+priv fn arg_f64(args: [std.json.Value], idx: u64, def: f64) -> Result<f64, str> {
+    if idx >= args.len() || args[idx].is_null() { return .Ok(def) }
+    match args[idx].as_f64() {
+        .Some(n) => .Ok(n)
+        .None => .Err("argument ${idx} must be a number")
+    }
+}
+
+priv fn arg_opt_f64(args: [std.json.Value], idx: u64) -> Result<Option<f64>, str> {
+    if idx >= args.len() || args[idx].is_null() { return .Ok(.None) }
+    match args[idx].as_f64() {
+        .Some(n) => .Ok(.Some(n))
+        .None => .Err("argument ${idx} must be a number or null")
+    }
+}
+
+priv fn arg_opt_json<T: std.Json>(args: [std.json.Value], idx: u64) -> Result<Option<T>, str> {
+    if idx >= args.len() || args[idx].is_null() { return .Ok(.None) }
+    match try std.json.decode<T>(std.json.encode(args[idx])) {
+        .Ok(v) => .Ok(.Some(move v))
+        .Err(e) => .Err("invalid argument ${idx}: ${e.format()}")
+    }
+}
+
+priv fn arg_vec_json<T: std.Json>(args: [std.json.Value], idx: u64) -> Result<T, str> {
+    let raw = if idx >= args.len() || args[idx].is_null() { "[]" } else { std.json.encode(args[idx]) }
+    match try std.json.decode<T>(raw) {
+        .Ok(v) => .Ok(move v)
+        .Err(e) => .Err("invalid argument ${idx}: ${e.format()}")
+    }
+}
+
+priv fn arg_obj_json<T: std.Json>(args: [std.json.Value], idx: u64) -> Result<T, str> {
+    let raw = if idx >= args.len() || args[idx].is_null() { "{}" } else { std.json.encode(args[idx]) }
+    match try std.json.decode<T>(raw) {
+        .Ok(v) => .Ok(move v)
+        .Err(e) => .Err("invalid argument ${idx}: ${e.format()}")
+    }
+}
+
+priv fn normalize_world_ctx_json(v: std.json.Value) -> str {
+    match v {
+        .Object { keys, values } => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("{")
+            let first = true
+            let has_inv_book = false
+            let has_inv_state = false
+            let has_quest_book = false
+            let has_quest_state = false
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if k == "inv_book" { has_inv_book = true }
+                if k == "inv_state" { has_inv_state = true }
+                if k == "quest_book" { has_quest_book = true }
+                if k == "quest_state" { has_quest_state = true }
+                if k != "inventory" && k != "quests" {
+                    if !first { out.push_str(",") }
+                    first = false
+                    out.push_str(std.json.encode(k))
+                    out.push_str(":")
+                    out.push_str(std.json.encode(values[i]))
+                }
+            }
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if k == "inventory" && values[i].is_object() {
+                    if !has_inv_book {
+                        if values[i].get_view("book") is .Some(b) {
+                            if !first { out.push_str(",") }
+                            first = false
+                            out.push_str("\"inv_book\":")
+                            out.push_str(std.json.encode(b.to_owned()))
+                        }
+                    }
+                    if !has_inv_state {
+                        if values[i].get_view("state") is .Some(st) {
+                            if !first { out.push_str(",") }
+                            first = false
+                            out.push_str("\"inv_state\":")
+                            out.push_str(std.json.encode(st.to_owned()))
+                        }
+                    }
+                }
+                if k == "quests" && values[i].is_object() {
+                    if !has_quest_book {
+                        if values[i].get_view("book") is .Some(b) {
+                            if !first { out.push_str(",") }
+                            first = false
+                            out.push_str("\"quest_book\":")
+                            out.push_str(std.json.encode(b.to_owned()))
+                        }
+                    }
+                    if !has_quest_state {
+                        if values[i].get_view("state") is .Some(st) {
+                            if !first { out.push_str(",") }
+                            first = false
+                            out.push_str("\"quest_state\":")
+                            out.push_str(std.json.encode(st.to_owned()))
+                        }
+                    }
+                }
+            }
+            out.push_str("}")
+            out.into_str_lossy()
+        }
+        _ => std.json.encode(v)
+    }
+}
+
+priv fn arg_world_ctx<T: std.Json>(args: [std.json.Value], idx: u64) -> Result<T, str> {
+    let raw = if idx >= args.len() || args[idx].is_null() {
+        "{}"
+    } else {
+        normalize_world_ctx_json(args[idx])
+    }
+    match try std.json.decode<T>(raw) {
+        .Ok(v) => .Ok(move v)
+        .Err(e) => .Err("invalid world context argument ${idx}: ${e.format()}")
+    }
+}
+"#
+
+priv const SDK_INVOKE_EXPORTS: str = r#"@export("pe_script_abi_tag")
+pub fn pe_script_abi_tag(mut out: [u64]) -> u32 {
+    if out.len() < 4u64 { return 0u32 }
+    out[0u64] = PE_ABI_VERSION
+    out[1u64] = PE_ABI_FLAGS
+    out[2u64] = PE_STATE_LAYOUT_HASH
+    out[3u64] = PE_MODULE_HASH
+    1u32
+}
+
+priv fn write_reply(text: str, status: i32, used: u64, mut state_out: [u8], mut meta_out: [u64]) -> i32 {
+    let nb: [u8] = text
+    let n = nb.len()
+    if meta_out.len() >= 2u64 { meta_out[1u64] = used }
+    if status == 0i32 {
+        if meta_out.len() >= 2u64 { meta_out[0u64] = n }
+        if n > state_out.len() { return -2i32 }
+        if n > 0u64 { let _ = std.slice.copy_bytes(mut state_out[0u64..n], nb) }
+        return 0i32
+    }
+    let take = if n < state_out.len() { n } else { state_out.len() }
+    if meta_out.len() >= 2u64 { meta_out[0u64] = take }
+    if take > 0u64 { let _ = std.slice.copy_bytes(mut state_out[0u64..take], nb[0u64..take]) }
+    status
+}
+
+@export("pe_script_run")
+pub fn pe_script_run(_state_in: [u8], input: [u8], mut state_out: [u8], mut meta_out: [u64]) -> i32 {
+    std.fuel.disable()
+    let input_str = std.text.from_utf8_lossy(input)
+    let req = std.json.Value.parse(input_str) catch {
+        _ => return write_reply("invalid sdk.invoke dispatch payload", 4i32, 0u64, mut state_out, mut meta_out)
+    }
+    let lib_id = match req.get_view("id") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let method = match req.get_view("method") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let budget = match req.get_view("budget") { .Some(v) => v.as_u64() ?? 100000u64, .None => 100000u64 }
+    let call_args: Vec<std.json.Value> = match req.get_view("args") {
+        .Some(.List { items }) => {
+            let xs: Vec<std.json.Value> = []
+            for i in 0u64..items.len() { xs.push(items[i].clone()) }
+            move xs
+        }
+        _ => []
+    }
+    let used = 0u64
+    let (status, payload) = dispatch_all(lib_id, method, call_args.view_of(), budget, mut used)
+    write_reply(payload, status, used, mut state_out, mut meta_out)
+}
+"#
+
+/// Deterministic 64-hex BLAKE3 cache key for a set of registered gameplay libraries.
+/// Independent of `method`, `args`, and `budget` so repeated calls hit the same cdylib.
+pub fn compute_sdk_invoke_cache_key(libraries: Vec<SdkLibraryFile>) -> str {
+    let sorted = sort_sdk_libraries(libraries)
+    let all = std.bytes.Bytes.new()
+    all.push_str("${VENOM_TOOLCHAIN}\nsdk_invoke:${SDK_INVOKE_WRAPPER_VERSION}\n${host_target_triple()}\n")
+    for f in PLAY_FILES { all.push_str("${pe_codec.digest_str(f.1)}\n") }
+    for l in sorted {
+        all.push_str("${std.json.encode(l.id)} ${std.json.encode(l.script_id)} ${pe_codec.digest_str(l.source)}\n")
+    }
+    pe_codec.digest(all.view_of())
+}
+
+priv fn sort_sdk_libraries(libraries: Vec<SdkLibraryFile>) -> Vec<SdkLibraryFile> {
+    let out: Vec<SdkLibraryFile> = []
+    for i in 0u64..libraries.len() {
+        out.push(SdkLibraryFile {
+            id: libraries[i].id.clone()
+            script_id: libraries[i].script_id.clone()
+            source: libraries[i].source.clone()
+        })
+    }
+    out.sort_by({ a: SdkLibraryFile, b: SdkLibraryFile =>
+        let c = a.id.cmp(b.id)
+        if c == std.Ordering.Equal { a.script_id.cmp(b.script_id) } else { c }
+    })
+    out
+}
+
+priv fn sdk_invoke_abi_tag(cache_key: str) -> world.ScriptAbiTag {
+    world.ScriptAbiTag.new(
+        "sdk_invoke:${short_hex(cache_key, 16u64)}",
+        "sdk_invoke.v${SDK_INVOKE_WRAPPER_VERSION}",
+        world.SCRIPT_FLAG_DETERMINISTIC,
+    )
+}
+
+/// Checks whether `source` declares a callable detached method matching `method` (exact name,
+/// camelCase -> snake_case alias, or known kit alias such as `fail` -> `fail_quest`).
+pub fn sdk_library_has_method(script_id: str, source: str, method: str) -> bool {
+    let sv = survey_sdk_library(script_id, script_id, source)
+    let method_snake = camel_to_snake(method)
+    for f in sv.funcs {
+        if f.name == method
+            || f.name == method_snake
+            || (method == "fail" && f.name == "fail_quest")
+            || (method == "condition" && f.name == "eval_condition")
+            || (method == "exportSlot" && f.name == "export_slot")
+            || (method == "importSlot" && f.name == "import_slot")
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks confinement, surveys methods, compiles (or reuses cached) the multi-library dispatcher
+/// cdylib, and invokes `lib_id::method(args...)` under `budget` fuel steps.
+pub fn invoke_sdk_library(
+    cache_dir: str,
+    libraries: Vec<SdkLibraryFile>,
+    lib_id: str,
+    method: str,
+    args_json: str,
+    budget: u64,
+) -> Result<SdkInvokeResult, SdkInvokeError>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, ScriptDlRaw } {
+    let sorted = sort_sdk_libraries(libraries)
+    if sorted.is_empty() {
+        return .Err(.NotFound { message: "unknown gameplay library '${lib_id}'" })
+    }
+
+    // 1. Static confinement check + signature survey on every registered library.
+    let surveys: Vec<SdkLibSurvey> = []
+    let target_idx: Option<u64> = .None
+    for i in 0u64..sorted.len() {
+        let lib = sorted[i]
+        if confine(lib.source) is .Some(refusal) {
+            return .Err(.Confined { message: "${lib.script_id}.venom:${refusal.line}: ${refusal.why}" })
+        }
+        let sv = survey_sdk_library(lib.id, lib.script_id, lib.source)
+        if lib.id == lib_id { target_idx = .Some(i) }
+        surveys.push(move sv)
+    }
+
+    let .Some(tidx) = target_idx else {
+        return .Err(.NotFound { message: "unknown gameplay library '${lib_id}'" })
+    }
+
+    // Fast fail BEFORE compilation when the requested method doesn't exist on the target library.
+    let target_sv = surveys[tidx]
+    let method_snake = camel_to_snake(method)
+    let has_method = false
+    for f in target_sv.funcs {
+        if f.name == method
+            || f.name == method_snake
+            || (method == "fail" && f.name == "fail_quest")
+            || (method == "condition" && f.name == "eval_condition")
+            || (method == "exportSlot" && f.name == "export_slot")
+            || (method == "importSlot" && f.name == "import_slot")
+        {
+            has_method = true
+            break
+        }
+    }
+    if !has_method {
+        return .Err(.NotFound { message: "unknown library method '${method}' on '${lib_id}'" })
+    }
+
+    // 2. Compute deterministic cache key & artifact path; build on cache miss.
+    let dir = if cache_dir.is_empty() { script_cache_folder() } else { cache_dir.clone() }
+    let key = compute_sdk_invoke_cache_key(sorted)
+    let abi_tag = sdk_invoke_abi_tag(key)
+    let artifact_path = "${dir}/artifacts/${key}${host_dylib_ext()}"
+    let cache_hit = std.sys.Fs.exists(artifact_path) catch { _ => false }
+    if !cache_hit {
+        let root = "${dir}/sdk-invoke/shared"
+        let db = "${dir}/sdk-invoke/db"
+        if (try std.sys.Fs.make_dir_all(root)).is_err() || (try std.sys.Fs.make_dir_all(db)).is_err() {
+            return .Err(.Host { message: "cannot create sdk.invoke build directory '${root}'" })
+        }
+        let turn = std.sys.Fs.lock_path("${root}/turn") catch {
+            _ => return .Err(.Host { message: "cannot lock sdk.invoke build directory '${root}'" })
+        }
+        let build_err = build_sdk_invoke_bundle(dir, root, db, key, artifact_path, sorted, surveys, abi_tag)
+        turn.release()
+        if build_err is .Some(err) { return .Err(move err) }
+    }
+
+    // 3. Load cdylib via ScriptSession, execute `dispatch_all` inside `budget`, and close cleanly.
+    let sess = match ScriptSession.load(abi_tag, artifact_path, "") {
+        .Ok(s) => move s
+        .Err(.OpenFailed { detail, .. }) => return .Err(.Host { message: "failed to load compiled sdk library: ${detail}" })
+        .Err(.MissingAbiSymbol { path }) => return .Err(.Host { message: "compiled sdk library '${path}' missing ABI symbol" })
+        .Err(.AbiMismatch { .. }) => return .Err(.Host { message: "compiled sdk library ABI mismatch" })
+        .Err(_) => return .Err(.Host { message: "failed to load compiled sdk library '${artifact_path}'" })
+    }
+    defer sess.close()
+
+    let args_trim = args_json.trim()
+    let args_arr = if args_trim.is_empty() { "[]" } else { args_trim }
+    let payload = "{\"id\":${std.json.encode(lib_id)},\"method\":${std.json.encode(method)},\"budget\":${budget},\"args\":${args_arr}}"
+    match sess.invoke(payload) {
+        .Ok(outcome) => .Ok(SdkInvokeResult {
+            result_json: outcome.next_state
+            cache_key: key
+            cache_hit
+            fuel_used: outcome.fuel_used
+        })
+        .Err(.ScriptError { status, message }) => {
+            if status == SDK_STATUS_STEP_EXCEEDED || message.contains("StepExceeded") || message.contains("fuel_exhausted") {
+                return .Err(.StepExceeded { budget, consumed: budget })
+            }
+            if status == SDK_STATUS_NOT_FOUND {
+                return .Err(.NotFound { message })
+            }
+            if status == SDK_STATUS_INVALID_ARGS {
+                return .Err(.InvalidArgs { message })
+            }
+            .Err(.RuntimeFailed { message })
+        }
+        .Err(.InvokeFailed { code }) => .Err(.Host { message: "sdk.invoke native dispatch failed (code ${code})" })
+        .Err(_) => .Err(.Host { message: "sdk.invoke session closed unexpectedly" })
+    }
+}
+
+priv fn build_sdk_invoke_bundle(
+    cache_dir: str,
+    root: str,
+    db: str,
+    key: str,
+    artifact_path: str,
+    libraries: Vec<SdkLibraryFile>,
+    surveys: Vec<SdkLibSurvey>,
+    abi_tag: world.ScriptAbiTag,
+) -> Option<SdkInvokeError> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if (std.sys.Fs.exists(artifact_path) ?? false) { return .None }
+
+    if (try write_sdk_invoke_workspace(root, cache_dir, libraries, surveys, abi_tag)).is_err() {
+        return .Some(.Host { message: "failed to write sdk.invoke workspace under '${root}'" })
+    }
+
+    let (bin, store) = chosen_toolchain("", "")
+    let rt_prefix = "pe_scr_${short_hex(key, 12u64)}"
+    let part = "${artifact_path}.part"
+    let cmd = if store.len() > 0u64 {
+        let c = std.sys.command("/usr/bin/env")
+        std.sys.arg(mut c, "BLOOD_STD_STORE=${store}")
+        std.sys.arg(mut c, bin)
+        c
+    } else {
+        std.sys.command(bin)
+    }
+    for a in [
+        "build", "entry",
+        "--emit", "cdylib",
+        "--release",
+        "--fp-strict",
+        "--fuel",
+        "--rt-prefix", rt_prefix,
+        "--db", db.clone(),
+        "-o", part.clone(),
+    ] {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.in_dir(mut cmd, root)
+
+    let out = std.sys.Process.run_status(cmd) catch {
+        _ => return .Some(.Host { message: "cannot start the Venom compiler for sdk.invoke" })
+    }
+    let exit_code: i32 = match out.status {
+        std.sys.Exit.Code { code } => code.to_i32()
+        std.sys.Exit.Signal { number } => -(number.to_i32())
+        _ => -1i32
+    }
+    if exit_code != 0i32 {
+        let detail = if !out.stderr.trim().is_empty() { out.stderr } else { out.stdout }
+        let cap = std.text.floor_char_boundary(detail, 1200u64)
+        return .Some(.CompileFailed { message: "sdk.invoke compilation failed (exit ${exit_code}): ${detail[0u64..cap]}" })
+    }
+    if (try std.sys.Fs.rename(part, artifact_path)).is_err() {
+        return .Some(.Host { message: "failed to store compiled sdk.invoke artifact '${artifact_path}'" })
+    }
+    .None
+}
+
+priv fn write_sdk_invoke_workspace(
+    root: str,
+    cache_dir: str,
+    libraries: Vec<SdkLibraryFile>,
+    surveys: Vec<SdkLibSurvey>,
+    abi_tag: world.ScriptAbiTag,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${cache_dir}/artifacts")?
+    for d in ["pe-play/src", "scripts/src", "entry/src"] {
+        std.sys.Fs.make_dir_all("${root}/${d}")?
+    }
+    put_text("${root}/workspace.blood", "Workspace { members: [\"pe-play\", \"scripts\", \"entry\"] }\n")?
+    for f in PLAY_FILES { put_text("${root}/pe-play/${f.0}", f.1)? }
+    let play = "Dep { name: \"pe-play\", caps: [] }"
+    put_text("${root}/scripts/package.blood", "Package { name: \"scripts\", caps: [], deps: [${play}] }\n")?
+    put_text("${root}/entry/package.blood", "Package { name: \"entry\", caps: [], deps: [${play}, Dep { name: \"scripts\", caps: [] }], ffi: Ffi { symbols: [\"pe_script_abi_tag\", \"pe_script_run\"] } }\n")?
+
+    // Deduplicate script_ids (two library IDs may point at the same script file)
+    let kept_files: Vec<str> = []
+    let written_ns: Vec<str> = []
+    for l in libraries {
+        let fname = "${l.script_id}.venom.blood"
+        if !listed(fname, kept_files) {
+            let ns = script_namespace(l.script_id)
+            if !listed(ns, written_ns) {
+                written_ns.push(ns.clone())
+                kept_files.push(fname.clone())
+                let own = plain_head(l.source)
+                put_text("${root}/scripts/src/${fname}", "namespace ${ns}; ${own}\n")?
+            }
+        }
+    }
+    for old in std.sys.Fs.list("${root}/scripts/src")? {
+        if old.name.ends_with(".venom.blood") && !listed(old.name, kept_files) {
+            std.sys.Fs.remove("${root}/scripts/src/${old.name}")?
+        }
+    }
+
+    let entry_src = generate_sdk_invoke_entry(surveys, abi_tag)
+    put_text("${root}/entry/src/entry.blood", entry_src)?
+}

@@ -89,20 +89,23 @@ test "a wrong input is refused before its tick" {
     let many = "\"k0\":0"
     for i in 1u32..48u32 { many = "${many},\"k${i}\":0" }
     let range = "invalid control or range, expected -1..1"
-    let wrong: [(str, str); 7] = [
+    let wrong: [(str, str); 8] = [
         ("{\"throw\":1.5}", range.clone()),
         ("{\"no key\":1}", range.clone()),
         ("{\"throw\":true}", "input action must be a number"),
         ("[1]", "input needs a record of normalized axes"),
         ("{", "invalid input JSON"),
         ("{${many},\"k48\":0}", "at most 48 axes in an input record"),
-        ("{\"uiEvents\":[]}", "this version cannot read uiEvents in an input yet"),
+        ("{\"uiEvents\":1}", "uiEvents must be a list"),
+        ("{\"uiEvents\":[1]}", "invalid UI event list"),
     ]
     for (input, message) in wrong {
         let .Err(e) = run.input(Command.input("a", 1u32, 0u8, input)) else { assert false; return }
         assert e == message
     }
     assert run.input(Command.input("a", 1u32, 0u8, "{${many}}")) is .Ok(1u32)
+    assert run.input(Command.input("ui_empty", 2u32, 0u8, "{\"uiEvents\":[]}")) is .Ok(2u32)
+    assert run.input(Command.input("ui_dlg", 3u32, 0u8, "{\"uiEvents\":[{\"type\":\"dialogue\",\"kind\":\"open\",\"dialogue\":\"keeper\"}]}")) is .Ok(3u32)
 }
 
 test "the names of the first game follow the others" {
@@ -196,4 +199,114 @@ test "wrong moments and wrong seats are refused" {
         let .Err(e) = c.apply(input) else { assert false; return }
         assert e == message
     }
+}
+
+test "uiEvents are accepted by ControlsState.apply and cleared each tick" {
+    let c = ControlsState.default()
+    c.begin_tick()
+    assert c.apply("{\"moveX\":0.5,\"uiEvents\":[{\"type\":\"dialogue\",\"kind\":\"open\",\"dialogue\":\"keeper\"}]}") is .Ok(_)
+    assert c.move_x == 0.5f32
+    assert c.ui_events.len() == 1u64
+    assert c.ui_events[0u64].contains("\"dialogue\":\"keeper\"")
+    c.begin_tick()
+    assert c.ui_events.is_empty()
+    assert c.apply("{\"uiEvents\":[{\"type\":\"saves\",\"kind\":\"write\",\"slot\":\"stall\"},{\"type\":\"dialogue\",\"kind\":\"choose\",\"choice\":\"buy\"}]}") is .Ok(_)
+    assert c.move_x == 0.0f32
+    assert c.ui_events.len() == 2u64
+    assert c.ui_events[0u64].contains("\"slot\":\"stall\"")
+    assert c.ui_events[1u64].contains("\"choice\":\"buy\"")
+    assert c.apply("{\"uiEvents\":[]}") is .Ok(_)
+    assert c.apply("{\"uiEvents\":\"bad\"}") is .Err("uiEvents must be a list")
+    assert c.apply("{\"uiEvents\":[42]}") is .Err("invalid UI event list")
+}
+
+priv struct UiEchoModule {
+    seen: Vec<str>
+}
+
+impl GameplayModule for UiEchoModule {
+    fn abi_tag(_m: UiEchoModule) -> ScriptAbiTag { ScriptAbiTag.new("ui_echo", "ui_echo.v1", SCRIPT_FLAG_DETERMINISTIC) }
+    fn module_id(_m: UiEchoModule) -> str { "ui_echo" }
+    fn clone_module(m: UiEchoModule) -> UiEchoModule { UiEchoModule { seen: m.seen.clone() } }
+    fn snapshot_state_json(m: UiEchoModule) -> str { std.json.encode(m.seen) }
+    fn restore_state_json(mut m: UiEchoModule, json: str) -> Result<(), ScriptError> {
+        m.seen = (try std.json.decode<Vec<str>>(json)).ok() ?? []
+        .Ok(())
+    }
+    fn step(mut m: UiEchoModule, mut ctx: HookCtx) -> Result<(), ScriptError> {
+        for i in 0u64..ctx.view.controls.ui_events.len() {
+            m.seen.push(ctx.view.controls.ui_events[i].clone())
+        }
+        .Ok(())
+    }
+    fn on_world_timer(mut _m: UiEchoModule, mut _ctx: HookCtx, _timer: TimerEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_world_message(mut _m: UiEchoModule, mut _ctx: HookCtx, _msg: MessageEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_spawn(mut _m: UiEchoModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_tick(mut _m: UiEchoModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_trigger(mut _m: UiEchoModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _h: TriggerHit) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_batch(mut _m: UiEchoModule, _mn: str, mut _ctx: HookCtx, mut _rows: [BehaviorRow]) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_message(mut _m: UiEchoModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _msg: MessageEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_timer(mut _m: UiEchoModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _t: TimerEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_destroy(mut _m: UiEchoModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+}
+
+test "Run.input accepts uiEvents on non-compiled runs and delivers them into step(ctx)" {
+    let arc = Arcade.bare(Physics.default(), Terrain.default(), -10.0f32, SdkStore.new("main"))
+    let .Ok(run) = Run.new(SimState.new(move arc, 1u32, 600u32, 0u8), UiEchoModule { seen: [] }, "ui_echo") else {
+        assert false
+        return
+    }
+    assert !run.module.is_compiled_program()
+    assert run.input(Command.input("ui1", 1u32, 0u8, "{\"uiEvents\":[{\"type\":\"dialogue\",\"kind\":\"open\",\"dialogue\":\"keeper\"}]}")) is .Ok(1u32)
+    assert run.step() is .Ok(_)
+    assert run.module.seen.len() == 1u64
+    assert run.module.seen[0u64].contains("\"dialogue\":\"keeper\"")
+    // Next tick with no uiEvents clears controls.ui_events so nothing duplicates
+    assert run.step() is .Ok(_)
+    assert run.module.seen.len() == 1u64
+}
+
+test "compact seat controls preserve independent holds, edges and numeric order" {
+    let c = ControlsState.default()
+    c.begin_tick()
+    assert c.apply(r#"{"v":2,"seats":{"0":{"aim":-1},"10":{"aim":0.75},"2":{"aim":0.125}}}"#) is .Ok(_)
+    assert c.axis("aim") == 0.75f32
+    assert c.seat_axis(0u8, "aim") == -1.0f32
+    assert c.seat_axis(2u8, "aim") == 0.125f32
+    let rows = c.script_rows(0u32)
+    assert rows.len() == 3u64
+    assert rows[0u64].seat == 0u32 && rows[1u64].seat == 2u32 && rows[2u64].seat == 10u32
+    assert (rows[1u64].flags & pe.CONTROL_PRESSED) != 0u32
+    let out = JsonBuf.with_capacity(128u64)
+    c.push_state(mut out)
+    assert out.into_str() == r#""controls":{"aim":750},"seatControls":{"0":{"aim":-1000},"2":{"aim":125},"10":{"aim":750}}"#
+    let next = c.clone_controls()
+    next.begin_tick()
+    assert next.apply(r#"{"v":2,"seats":{"10":{"aim":0.75}}}"#) is .Ok(_)
+    let changed = next.script_rows(0u32)
+    assert changed.len() == 3u64
+    assert (changed[0u64].flags & pe.CONTROL_RELEASED) != 0u32
+    assert (changed[1u64].flags & pe.CONTROL_RELEASED) != 0u32
+    assert changed[2u64].flags == pe.CONTROL_HELD
+    assert next.seat_axis(0u8, "aim") == 0.0f32
+    assert c.seat_axis(0u8, "aim") == -1.0f32
+    next.begin_tick()
+    assert next.script_rows(0u32).len() == 1u64
+}
+
+test "compact seat controls reject mixed, oversized and malformed inputs before the tick" {
+    let c = ControlsState.default()
+    assert c.apply(r#"{"v":2,"seats":{"1":{"turn":0.5}}}"#) is .Ok(_)
+    for invalid in [
+        r#"{"v":2}"#, r#"{"v":2,"seats":[]}"#, r#"{"v":2,"seats":{"254":{}}}"#,
+        r#"{"v":2,"seats":{"-1":{}}}"#, r#"{"v":2,"seats":{"0":{"params":1}}}"#,
+        r#"{"v":2,"seats":{"0":{"axis":-1.1}}}"#, r#"{"v":2,"seats":{},"aim":0.1}"#,
+    ] { assert c.apply(invalid) is .Err(_) }
+    let fields = ""
+    for i in 0u64..33u64 {
+        if i != 0u64 { fields.push(",") }
+        fields.push("\"a${i}\":1")
+    }
+    assert c.apply("{\"v\":2,\"seats\":{\"1\":{${fields}}}}") is .Err(_)
+    assert c.seat_axis(1u8, "turn") == 0.5f32
 }

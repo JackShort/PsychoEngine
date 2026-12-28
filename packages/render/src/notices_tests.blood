@@ -1,0 +1,80 @@
+/// Unit tests for quality notices (`crates/render/src/notices.rs` 1:1, including ER-128).
+namespace pe_render
+
+priv fn parse_notice_report(text: str) -> std.json.Value needs { std.test.Asserts } {
+    let .Ok(v) = try std.json.Value.parse(text) else {
+        assert false
+        return std.json.Value.Null
+    }
+    v
+}
+
+priv fn notice_kinds(report: std.json.Value) -> Vec<str> {
+    let ns = quality_notices(report)
+    let out: Vec<str> = []
+    for i in 0u64..ns.len() { out.push(ns[i].kind.clone()) }
+    out
+}
+
+test "queued_shadow_views_do_not_ask_for_a_larger_atlas" {
+    let r1 = parse_notice_report("{\"localShadows\":{\"requests\":303,\"fallback\":133,\"waitingForDepth\":133,\"atlas\":2048}}")
+    assert notice_kinds(r1) == ["lamp_shadows_waiting"]
+
+    let r2 = parse_notice_report("{\"localShadows\":{\"requests\":303,\"fallback\":133,\"waitingForDepth\":132,\"atlas\":2048}}")
+    assert notice_kinds(r2) == ["lamp_shadows_cut", "lamp_shadows_waiting"]
+    assert quality_notices(r2)[0u64].message.contains("1 of 303")
+
+    let r3 = parse_notice_report("{\"localShadows\":{\"requests\":303,\"fallback\":133,\"waitingForDepth\":0,\"atlas\":2048}}")
+    assert notice_kinds(r3) == ["lamp_shadows_cut"]
+}
+
+test "a_picture_that_has_everything_says_nothing" {
+    assert quality_notices(parse_notice_report("{}")).is_empty()
+    let gib = 1u64 << 30u64
+    let full = parse_notice_report("{\"memoryPools\":{\"asked\":{\"geometry\":${gib}},\"geometry\":{\"limit\":${gib},\"errorScale\":1.0},\"textures\":{\"belowWanted\":0}},\"geometry\":{\"visuals\":{\"clusterAdvice\":{\"models\":[{\"source\":\"shed\",\"asked\":false,\"clustered\":false,\"reason\":\"not requested\"},{\"source\":\"hut\",\"asked\":true,\"clustered\":true}]},\"refinement\":{\"waiting\":[],\"latest\":{\"shedDraws\":0}}}},\"localShadows\":{\"requests\":6,\"fallback\":0},\"shading\":{\"lightClusters\":{\"overflow\":0},\"decals\":{\"overflow\":0}}}")
+    assert notice_kinds(full).is_empty()
+}
+
+test "each_loss_names_its_cause_and_its_remedy" {
+    let gib = 1u64 << 30u64
+    let half = 512u64 << 20u64
+    let three = 3u64 << 20u64
+    let four = 4u64 << 20u64
+    let r1 = parse_notice_report("{\"memoryPools\":{\"asked\":{\"geometry\":${gib}},\"geometry\":{\"limit\":${half},\"errorScale\":1.47},\"textures\":{\"belowWanted\":1,\"used\":${three},\"limit\":${four}}},\"geometry\":{\"visuals\":{\"clusterAdvice\":{\"models\":[{\"source\":\"capitol\",\"asked\":true,\"clustered\":false,\"reason\":\"page budget\"}]},\"refinement\":{\"errorScaleCause\":\"pool\",\"waiting\":[{\"source\":\"museum\",\"pages\":3}],\"latest\":{\"shedDraws\":2,\"demand\":9000},\"outputLimit\":6000}}},\"localShadows\":{\"requests\":40,\"fallback\":3,\"atlas\":4096}}")
+    assert notice_kinds(r1) == ["memory_cut", "detail_cut", "detail_waiting", "placements_cut", "models_not_clustered", "maps_cut", "lamp_shadows_cut"]
+    let said = quality_notices(r1)
+    assert said[0u64].message.contains("512 of the 1024 MiB")
+    assert said[1u64].message.contains("1.5 times coarser") && said[1u64].message.contains("512 MiB")
+    assert said[2u64].message.starts_with("museum") && said[2u64].message.contains("3 of their detail pages")
+    assert said[4u64].message.contains("capitol") && said[4u64].message.contains("page budget")
+    for i in 0u64..said.len() {
+        assert said[i].hint.ends_with(".")
+    }
+    let r2 = parse_notice_report("{\"memoryPools\":{\"asked\":{\"geometry\":${gib}},\"geometry\":{\"limit\":${half},\"errorScale\":1.47},\"textures\":{\"belowWanted\":1,\"used\":${three},\"limit\":${four}}},\"geometry\":{\"visuals\":{\"clusterAdvice\":{\"models\":[{\"source\":\"capitol\",\"asked\":true,\"clustered\":false,\"reason\":\"page budget\"}]},\"refinement\":{\"errorScaleCause\":\"output\",\"waiting\":[{\"source\":\"museum\",\"pages\":3}],\"latest\":{\"shedDraws\":2,\"demand\":9000},\"outputLimit\":6000}}},\"localShadows\":{\"requests\":40,\"fallback\":3,\"atlas\":4096}}")
+    assert quality_notices(r2)[1u64].message.contains("within the 2000 triangles")
+}
+
+test "stiff_cloth_and_hair_name_the_model_the_reason_and_the_remedy" {
+    let lim = 256u64 << 20u64
+    let r = parse_notice_report("{\"geometry\":{\"visuals\":{\"presentationSim\":{\"limit\":${lim},\"stiff\":[{\"model\":\"banner\",\"what\":\"cloth\",\"why\":\"clusters\",\"pieces\":2},{\"model\":\"cape\",\"what\":\"cloth\",\"why\":\"memory\",\"pieces\":2},{\"model\":\"tent\",\"what\":\"cloth\",\"why\":\"memory\",\"pieces\":2},{\"model\":\"mane\",\"what\":\"fine hair\",\"why\":\"memory\",\"pieces\":2}]}}}}")
+    assert notice_kinds(r) == ["cloth_stiff", "hair_detail_stiff"]
+    let said = quality_notices(r)
+    assert said[0u64].message.starts_with("The cloth of banner does not move")
+    assert said[0u64].message.contains("cape, tent") && said[0u64].message.contains("256 MiB")
+    assert said[0u64].hint.contains("clustered") && said[0u64].hint.contains("coarseTriangles")
+    assert said[1u64].message.starts_with("Near the camera the hair of mane")
+    let (other, _) = notice_stiffness("cloth", "no usable surface", 1u64)
+    let whys: [str; 6] = ["memory", "too many vertices", "too few triangles", "clusters", "blend shapes", "first-person view"]
+    for i in 0u64..6u64 {
+        let (msg, _) = notice_stiffness("cloth", whys[i], 1u64)
+        assert msg != other
+    }
+}
+
+test "long_lists_stay_short" {
+    assert notice_names(["a", "b", "c", "d", "e", "f"]) == "a, b, c, d and 2 more"
+    assert notice_names(["a", ""]) == "a, a built-in shape"
+    assert notice_amount(9_999u64) == "9999"
+    assert notice_amount(823_048u64) == "823 thousand"
+    assert notice_amount(2_894_491u64) == "2.9 million"
+}

@@ -65,11 +65,16 @@ pub struct AudioPose {
     pub rotation: [f32; 4]
 }
 
-/// Deterministic acoustic raycast scene (colliders + optional flat terrain plane + entity poses).
+/// Deterministic acoustic raycast scene (either backed by live `world.Physics` + `world.Terrain`
+/// for full convex/mesh/capsule/box/sphere/heightfield occlusion, or lightweight `colliders` in
+/// standalone tests).
 pub struct AudioScene {
     pub colliders: Vec<AudioCollider>
     pub poses: pe_codec.SortedMap<AudioPose>
     pub weather: AudioStageWeather
+    pub world_physics: Option<world.Physics>
+    pub world_terrain: Option<world.Terrain>
+    pub world_probe_index: Option<world.QueryIndex> = .None
 }
 
 pub fn AudioScene.empty() -> AudioScene {
@@ -77,6 +82,44 @@ pub fn AudioScene.empty() -> AudioScene {
         colliders: Vec.new<AudioCollider>(),
         poses: pe_codec.SortedMap.new<AudioPose>(),
         weather: AudioStageWeather.dry_void(),
+        world_physics: .None,
+        world_terrain: .None,
+        world_probe_index: .None,
+    }
+}
+
+/// Builds a live `AudioScene` wired directly to `world.Terrain`, `world.Physics`, and `world.Poses`.
+pub fn AudioScene.from_world(
+    terrain: world.Terrain,
+    physics: world.Physics,
+    poses: world.Poses,
+    weather: AudioStageWeather,
+) -> AudioScene {
+    let pose_map = pe_codec.SortedMap.with_capacity<AudioPose>(poses.len() + physics.entries.len())
+    for i in 0u64..poses.len() {
+        if poses.key_at(i) is .Some(id) && poses.val_at_view(i) is .Some(ap) {
+            let _ = pose_map.insert(id.to_owned(), AudioPose {
+                translation: ap.at.translation
+                rotation: ap.at.rotation
+            })
+        }
+    }
+    for i in 0u64..physics.entries.len() {
+        let e = physics.entries[i]
+        let _ = pose_map.insert(e.id.clone(), AudioPose {
+            translation: e.pose.translation
+            rotation: e.pose.rotation
+        })
+    }
+    let wp = physics.clone_physics()
+    let probe_idx = wp.probe_index()
+    AudioScene {
+        colliders: Vec.new<AudioCollider>(),
+        poses: move pose_map,
+        weather,
+        world_physics: .Some(move wp),
+        world_terrain: .Some(terrain.clone_terrain()),
+        world_probe_index: .Some(move probe_idx),
     }
 }
 
@@ -155,6 +198,8 @@ priv fn ray_sphere_hit(origin: pe_math.Vec3, dir: pe_math.Vec3, max_d: f32, cent
 }
 
 /// Cast a ray through `scene`, returning up to `limit` hits sorted by `(distance, id)`.
+/// When backed by live `world.Physics` + `world.Terrain`, delegates directly to `world.Physics.query`
+/// (1:1 with `origin/main:plugins/audio/src/acoustics.rs:521`).
 @deterministic
 pub fn AudioScene.raycast(
     sc: AudioScene,
@@ -166,6 +211,33 @@ pub fn AudioScene.raycast(
     ignore: Option<str>,
     limit: u64,
 ) -> Vec<AudioRayHit> {
+    if sc.world_physics is .Some(wp) && sc.world_terrain is .Some(wt) {
+        let filter = world.QueryFilter {
+            layer: 0xffff_ffffu32
+            mask
+            ignore: match ignore { .Some(s) => .Some(s.clone()), .None => .None }
+            sensors: false
+            terrain
+            limit: if limit < 1u64 { 1u64 } else { limit }
+        }
+        let q = world.PhysicsQuery.Ray {
+            origin: origin.to_array()
+            direction: dir.to_array()
+            distance
+            filter: move filter
+        }
+        let out = Vec.new<AudioRayHit>()
+        let res = match sc.world_probe_index {
+            .Some(idx) => idx.query(wp, wt, q)
+            .None => wp.query(wt, q)
+        }
+        if res is .Ok(whits) {
+            for i in 0u64..whits.len() {
+                out.push(AudioRayHit { id: whits[i].id.clone(), distance: whits[i].distance })
+            }
+        }
+        return out
+    }
     let hits = Vec.new<AudioRayHit>()
     for i in 0u64..sc.colliders.len() {
         let col = sc.colliders[i]

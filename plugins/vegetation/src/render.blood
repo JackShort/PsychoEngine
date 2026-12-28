@@ -179,16 +179,42 @@ pub fn compute_origin_lag(frame_x: f32, frame_z: f32, kx: f64, kz: f64, turns: f
 }
 
 // ============================================================================
-// Portable WGSL Pass Entry Shaders (mirroring the 4 passes in `render.rs`)
+// Core `@group(0)` Frame BGL & Explicit Pass `@group(0)`/`@group(1)` Layouts
+// (1:1 with `origin/main:plugins/vegetation/src/render.rs`)
 // ============================================================================
 
-priv const WGSL_CLEAR_INDIRECT: str = "struct VegUniform { wind_prev: vec4f, wind_curr: vec4f, climate: vec4f, tuning: vec4f, tip_albedo: vec4f, counts: vec4u, lag: vec4f, flags: vec4u };\nstruct VegDrawIndirectReset { vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32 };\n@group(0) @binding(0) var<uniform> veg: VegUniform;\n@group(0) @binding(1) var<storage, read_write> indirect: VegDrawIndirectReset;\n@compute @workgroup_size(1) fn cs_main() { indirect.vertex_count = veg.counts.w; indirect.instance_count = 0u; indirect.first_vertex = 0u; indirect.first_instance = 0u; }\n"
+priv fn veg_bgl_entry(binding: u32, vis: u32, kind: u32, aux: u32) -> pe_gpu_abi.BindGroupLayoutEntry {
+    pe_gpu_abi.BindGroupLayoutEntry { binding, visibility: vis, kind, aux }
+}
+priv fn veg_bgl_uniform(binding: u32, vis: u32) -> pe_gpu_abi.BindGroupLayoutEntry     { veg_bgl_entry(binding, vis, 1u32, 0u32) }
+priv fn veg_bgl_storage_ro(binding: u32, vis: u32) -> pe_gpu_abi.BindGroupLayoutEntry  { veg_bgl_entry(binding, vis, 2u32, 0u32) }
+priv fn veg_bgl_storage_rw(binding: u32, vis: u32) -> pe_gpu_abi.BindGroupLayoutEntry  { veg_bgl_entry(binding, vis, 2u32, 1u32) }
+priv fn veg_bgl_depth2d(binding: u32, vis: u32) -> pe_gpu_abi.BindGroupLayoutEntry     { veg_bgl_entry(binding, vis, 3u32, 2u32) }
+priv fn veg_bgl_cmp_sam(binding: u32, vis: u32) -> pe_gpu_abi.BindGroupLayoutEntry     { veg_bgl_entry(binding, vis, 4u32, 1u32) }
 
-priv const WGSL_CULL_COMPACT: str = "struct VegUniform { wind_prev: vec4f, wind_curr: vec4f, climate: vec4f, tuning: vec4f, tip_albedo: vec4f, counts: vec4u, lag: vec4f, flags: vec4u };\nstruct VegSourceInstance { pos_height: vec4f, normal_yaw: vec4f, tint_width: vec4f, params: vec4f };\nstruct VegBendSource { segment: vec4f, params: vec4f };\nstruct VegVisibleInstance { pos_height: vec4f, normal_yaw: vec4f, tint_width: vec4f, bend_curr: vec4f };\nstruct VegDrawIndirectAtomic { vertex_count: u32, instance_count: atomic<u32>, first_vertex: u32, first_instance: u32 };\n@group(0) @binding(0) var<uniform> veg: VegUniform;\n@group(0) @binding(1) var<storage, read> sources: array<VegSourceInstance>;\n@group(0) @binding(2) var<storage, read> bends: array<VegBendSource>;\n@group(0) @binding(3) var<storage, read_write> visible: array<VegVisibleInstance>;\n@group(0) @binding(4) var<storage, read_write> indirect: VegDrawIndirectAtomic;\n@compute @workgroup_size(64) fn cs_main(@builtin(global_invocation_id) gid: vec3u) { let n = min(veg.counts.x, arrayLength(&sources)); let cap = min(veg.counts.z, arrayLength(&visible)); if (gid.x < n) { let src = sources[gid.x]; let slot = atomicAdd(&indirect.instance_count, 1u); if (slot < cap) { var b = vec2f(0.0, 0.0); if (veg.counts.y > 0u) { b = bends[0u].params.zw * 0.01; } visible[slot] = VegVisibleInstance(src.pos_height, src.normal_yaw, src.tint_width, vec4f(b, b)); } } }\n"
-
-priv const WGSL_SHADOW_CAST: str = "struct VegUniform { wind_prev: vec4f, wind_curr: vec4f, climate: vec4f, tuning: vec4f, tip_albedo: vec4f, counts: vec4u, lag: vec4f, flags: vec4u };\nstruct VegVisibleInstance { pos_height: vec4f, normal_yaw: vec4f, tint_width: vec4f, bend_curr: vec4f };\n@group(0) @binding(0) var<uniform> veg: VegUniform;\n@group(0) @binding(1) var<storage, read> visible: array<VegVisibleInstance>;\n@vertex fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> @builtin(position) vec4f { let inst = visible[iid]; return vec4f(inst.pos_height.xyz * 0.01 + vec3f(f32(vid) * 0.001, 0.0, veg.lag.z * 0.0), 1.0); }\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }\n"
-
-priv const WGSL_FOLIAGE_DRAW: str = "struct VegUniform { wind_prev: vec4f, wind_curr: vec4f, climate: vec4f, tuning: vec4f, tip_albedo: vec4f, counts: vec4u, lag: vec4f, flags: vec4u };\nstruct VegVisibleInstance { pos_height: vec4f, normal_yaw: vec4f, tint_width: vec4f, bend_curr: vec4f };\n@group(0) @binding(0) var<uniform> veg: VegUniform;\n@group(0) @binding(1) var<storage, read> visible: array<VegVisibleInstance>;\n@group(0) @binding(2) var self_shadow_map: texture_depth_2d;\n@group(0) @binding(3) var self_shadow_cmp: sampler_comparison;\n@vertex fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> @builtin(position) vec4f { let inst = visible[iid]; return vec4f(inst.pos_height.xyz * 0.01 + vec3f(f32(vid) * 0.001, 0.0, 0.0), 1.0); }\n@fragment fn fs_main() -> @location(0) vec4f { let vis = textureSampleCompareLevel(self_shadow_map, self_shadow_cmp, vec2f(0.5, 0.5), 0.5); return vec4f(veg.tip_albedo.rgb * vis, 1.0); }\n"
+/// Core `@group(0)` frame + lighting bind group layout matching `crates/render/src/plugin.rs`.
+pub fn create_plugin_frame_bgl(mut d: pe_gpu_abi.GpuDevice) -> pe_gpu_abi.BindGroupLayout fails { pe_plugin.PluginError } {
+    let vfc = pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT | pe_gpu_abi.STAGE_COMPUTE
+    let fc = pe_gpu_abi.STAGE_FRAGMENT | pe_gpu_abi.STAGE_COMPUTE
+    d.create_bind_group_layout([
+        veg_bgl_entry(0u32, vfc, 1u32, 0u32),
+        veg_bgl_entry(3u32, fc, 4u32, 1u32),
+        veg_bgl_entry(6u32, fc, 2u32, 0u32),
+        veg_bgl_entry(13u32, fc, 2u32, 0u32),
+        veg_bgl_entry(22u32, fc, 3u32, 0u32),
+        veg_bgl_entry(23u32, fc, 4u32, 0u32),
+        veg_bgl_entry(28u32, fc, 2u32, 0u32),
+        veg_bgl_entry(29u32, fc, 2u32, 0u32),
+        veg_bgl_entry(33u32, fc, 3u32, 2u32),
+        veg_bgl_entry(34u32, fc, 4u32, 1u32),
+        veg_bgl_entry(37u32, fc, 3u32, 2u32),
+        veg_bgl_entry(39u32, fc, 3u32, 2u32),
+        veg_bgl_entry(44u32, fc, 1u32, 0u32),
+        veg_bgl_entry(45u32, fc, 3u32, 0u32),
+        veg_bgl_entry(46u32, fc, 1u32, 0u32),
+        veg_bgl_entry(47u32, fc, 3u32, 0u32),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+}
 
 // ============================================================================
 // VegetationRenderInst & `pe_plugin.RenderPlugin` Implementation
@@ -232,7 +258,14 @@ pub struct VegetationRenderInst {
     pub self_shadow_view: pe_gpu_abi.TextureView
     pub self_shadow_cmp: pe_gpu_abi.Sampler
 
-    // Pipelines & bind groups
+    // Explicit bind group layouts (core `@group(0)` + per-pass `@group(0)`/`@group(1)`)
+    pub frame_bgl: pe_gpu_abi.BindGroupLayout
+    pub clear_bgl: pe_gpu_abi.BindGroupLayout
+    pub cull_bgl: pe_gpu_abi.BindGroupLayout
+    pub shadow_bgl: pe_gpu_abi.BindGroupLayout
+    pub draw_bgl: pe_gpu_abi.BindGroupLayout
+
+    // Pipelines & explicit bind groups (linked with real `.wgsl` files from `shaders/*.wgsl`)
     pub clear_pipe: pe_gpu_abi.ComputePipeline
     pub clear_bg: pe_gpu_abi.BindGroup
     pub cull_pipe: pe_gpu_abi.ComputePipeline
@@ -271,7 +304,7 @@ priv fn mk_bend_buffer(
 
 priv fn mk_cull_bg(
     mut device: pe_gpu_abi.GpuDevice,
-    cull_pipe: pe_gpu_abi.ComputePipeline,
+    cull_bgl: pe_gpu_abi.BindGroupLayout,
     uniform: pe_gpu_abi.Buffer,
     sources: pe_gpu_abi.Buffer,
     bends: pe_gpu_abi.Buffer,
@@ -285,14 +318,14 @@ priv fn mk_cull_bg(
         pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: visible.id, offset: 0u32, size: visible.size.to_u32() },
         pe_gpu_abi.BindGroupEntry { binding: 4u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: indirect.id, offset: 0u32, size: indirect.size.to_u32() },
     ]
-    device.create_bind_group(cull_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, entries) catch {
+    device.create_bind_group(cull_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, entries) catch {
         e => fail pe_plugin.PluginError.GpuFailed { inner: e }
     }
 }
 
 priv fn mk_shadow_bg(
     mut device: pe_gpu_abi.GpuDevice,
-    shadow_pipe: pe_gpu_abi.RenderPipeline,
+    shadow_bgl: pe_gpu_abi.BindGroupLayout,
     uniform: pe_gpu_abi.Buffer,
     visible: pe_gpu_abi.Buffer,
 ) -> pe_gpu_abi.BindGroup fails { pe_plugin.PluginError } {
@@ -300,14 +333,14 @@ priv fn mk_shadow_bg(
         pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: uniform.id, offset: 0u32, size: uniform.size.to_u32() },
         pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: visible.id, offset: 0u32, size: visible.size.to_u32() },
     ]
-    device.create_bind_group(shadow_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, entries) catch {
+    device.create_bind_group(shadow_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, entries) catch {
         e => fail pe_plugin.PluginError.GpuFailed { inner: e }
     }
 }
 
 priv fn mk_draw_bg(
     mut device: pe_gpu_abi.GpuDevice,
-    draw_pipe: pe_gpu_abi.RenderPipeline,
+    draw_bgl: pe_gpu_abi.BindGroupLayout,
     uniform: pe_gpu_abi.Buffer,
     visible: pe_gpu_abi.Buffer,
     self_shadow_view: pe_gpu_abi.TextureView,
@@ -319,7 +352,7 @@ priv fn mk_draw_bg(
         pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: self_shadow_view.id, offset: 0u32, size: 0u32 },
         pe_gpu_abi.BindGroupEntry { binding: 3u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: self_shadow_cmp.id, offset: 0u32, size: 0u32 },
     ]
-    device.create_bind_group(draw_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, entries) catch {
+    device.create_bind_group(draw_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, entries) catch {
         e => fail pe_plugin.PluginError.GpuFailed { inner: e }
     }
 }
@@ -336,9 +369,9 @@ pub fn VegetationRenderInst.ensure_instance_capacity(
     inst.sources = sources
     inst.visible = visible
     inst.capacity = new_cap
-    inst.cull_bg = mk_cull_bg(mut device, inst.cull_pipe, inst.uniform, inst.sources, inst.bends, inst.visible, inst.indirect)?
-    inst.shadow_bg = mk_shadow_bg(mut device, inst.shadow_pipe, inst.uniform, inst.visible)?
-    inst.draw_bg = mk_draw_bg(mut device, inst.draw_pipe, inst.uniform, inst.visible, inst.self_shadow_view, inst.self_shadow_cmp)?
+    inst.cull_bg = mk_cull_bg(mut device, inst.cull_bgl, inst.uniform, inst.sources, inst.bends, inst.visible, inst.indirect)?
+    inst.shadow_bg = mk_shadow_bg(mut device, inst.shadow_bgl, inst.uniform, inst.visible)?
+    inst.draw_bg = mk_draw_bg(mut device, inst.draw_bgl, inst.uniform, inst.visible, inst.self_shadow_view, inst.self_shadow_cmp)?
     true
 }
 
@@ -352,7 +385,7 @@ pub fn VegetationRenderInst.ensure_bend_capacity(
     let new_cap = grow_cap_u32(target, inst.max_hw_bends)
     inst.bends = mk_bend_buffer(mut device, new_cap)?
     inst.bend_capacity = new_cap
-    inst.cull_bg = mk_cull_bg(mut device, inst.cull_pipe, inst.uniform, inst.sources, inst.bends, inst.visible, inst.indirect)?
+    inst.cull_bg = mk_cull_bg(mut device, inst.cull_bgl, inst.uniform, inst.sources, inst.bends, inst.visible, inst.indirect)?
 }
 
 pub fn VegetationRenderInst.report_json(inst: VegetationRenderInst) -> std.json.Value {
@@ -423,35 +456,65 @@ pub impl pe_plugin.RenderPlugin<VegetationState, VegetationRenderInst> for Veget
             compare_op: 6u32   // greater-equal (Reverse-Z)
         }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 
-        // 1. clear_indirect compute pipeline
-        let clear_mod = device.create_shader_module("pe-vegetation.clear_indirect", WGSL_CLEAR_INDIRECT) catch {
+        let cs = pe_gpu_abi.STAGE_COMPUTE
+        let vs = pe_gpu_abi.STAGE_VERTEX
+        let fs = pe_gpu_abi.STAGE_FRAGMENT
+        let vf = vs | fs
+        let frame_bgl = create_plugin_frame_bgl(mut device)?
+
+        // 1. clear_indirect compute pipeline (`common.wgsl + clear_indirect.wgsl`, standalone `@group(0)`)
+        let clear_bgl = device.create_bind_group_layout([
+            veg_bgl_uniform(0u32, cs),
+            veg_bgl_storage_rw(1u32, cs),
+        ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        let clear_pl = device.create_pipeline_layout([clear_bgl]) catch {
             e => fail pe_plugin.PluginError.GpuFailed { inner: e }
         }
-        let clear_pipe = device.create_compute_pipeline(0u32, clear_mod, "cs_main", true) catch {
+        let clear_mod = device.create_shader_module("pe-vegetation.clear_indirect", wgsl_clear_indirect()) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        let clear_pipe = device.create_compute_pipeline(clear_pl.id, clear_mod, "cs_main", true) catch {
             e => fail pe_plugin.PluginError.GpuFailed { inner: e }
         }
         let clear_entries: [pe_gpu_abi.BindGroupEntry; 2] = [
             pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: uniform.id, offset: 0u32, size: uniform.size.to_u32() },
             pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: indirect.id, offset: 0u32, size: indirect.size.to_u32() },
         ]
-        let clear_bg = device.create_bind_group(clear_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, clear_entries) catch {
+        let clear_bg = device.create_bind_group(clear_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, clear_entries) catch {
             e => fail pe_plugin.PluginError.GpuFailed { inner: e }
         }
 
-        // 2. cull_compact compute pipeline
-        let cull_mod = device.create_shader_module("pe-vegetation.cull_compact", WGSL_CULL_COMPACT) catch {
+        // 2. cull_compact compute pipeline (`linked_text(common + cull_compact, false)`, `[frame_bgl, cull_bgl]`)
+        let cull_bgl = device.create_bind_group_layout([
+            veg_bgl_uniform(0u32, cs),
+            veg_bgl_storage_ro(1u32, cs),
+            veg_bgl_storage_ro(2u32, cs),
+            veg_bgl_storage_rw(3u32, cs),
+            veg_bgl_storage_rw(4u32, cs),
+        ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        let cull_pl = device.create_pipeline_layout([frame_bgl, cull_bgl]) catch {
             e => fail pe_plugin.PluginError.GpuFailed { inner: e }
         }
-        let cull_pipe = device.create_compute_pipeline(0u32, cull_mod, "cs_main", true) catch {
+        let cull_mod = device.create_shader_module("pe-vegetation.cull_compact", wgsl_cull_compact()) catch {
             e => fail pe_plugin.PluginError.GpuFailed { inner: e }
         }
-        let cull_bg = mk_cull_bg(mut device, cull_pipe, uniform, sources, bends, visible, indirect)?
+        let cull_pipe = device.create_compute_pipeline(cull_pl.id, cull_mod, "cs_main", true) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        let cull_bg = mk_cull_bg(mut device, cull_bgl, uniform, sources, bends, visible, indirect)?
 
-        // 3. shadow_cast render pipeline (PreShadow Reverse-Z depth caster)
-        let shadow_mod = device.create_shader_module("pe-vegetation.shadow_cast", WGSL_SHADOW_CAST) catch {
+        // 3. shadow_cast render pipeline (`linked_text(common + shadow_cast, false)`, vertex-only depth caster)
+        let shadow_bgl = device.create_bind_group_layout([
+            veg_bgl_uniform(0u32, vs),
+            veg_bgl_storage_ro(1u32, vs),
+        ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        let shadow_pl = device.create_pipeline_layout([frame_bgl, shadow_bgl]) catch {
             e => fail pe_plugin.PluginError.GpuFailed { inner: e }
         }
-        let shadow_pipe = device.create_render_pipeline(0u32, shadow_mod, "vs_main", "fs_main", gpu.RenderPipelineDesc {
+        let shadow_mod = device.create_shader_module("pe-vegetation.shadow_cast", wgsl_shadow_cast()) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        let shadow_pipe = device.create_render_pipeline(shadow_pl.id, shadow_mod, "vs_main", "", gpu.RenderPipelineDesc {
             color_format: .Rgba16Float
             depth_format: .Some(.Depth32Float)
             vertex_stride: 0u32
@@ -461,13 +524,22 @@ pub impl pe_plugin.RenderPlugin<VegetationState, VegetationRenderInst> for Veget
             alpha_blend: false
             samples: 1u32
         }, true) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-        let shadow_bg = mk_shadow_bg(mut device, shadow_pipe, uniform, visible)?
+        let shadow_bg = mk_shadow_bg(mut device, shadow_bgl, uniform, visible)?
 
-        // 4. foliage_draw render pipeline (Opaque Reverse-Z instanced tufts)
-        let draw_mod = device.create_shader_module("pe-vegetation.foliage_draw", WGSL_FOLIAGE_DRAW) catch {
+        // 4. foliage_draw render pipeline (`linked_text(common + foliage_draw, true)`, Opaque Reverse-Z instanced tufts)
+        let draw_bgl = device.create_bind_group_layout([
+            veg_bgl_uniform(0u32, vf),
+            veg_bgl_storage_ro(1u32, vs),
+            veg_bgl_depth2d(2u32, fs),
+            veg_bgl_cmp_sam(3u32, fs),
+        ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        let draw_pl = device.create_pipeline_layout([frame_bgl, draw_bgl]) catch {
             e => fail pe_plugin.PluginError.GpuFailed { inner: e }
         }
-        let draw_pipe = device.create_render_pipeline(0u32, draw_mod, "vs_main", "fs_main", gpu.RenderPipelineDesc {
+        let draw_mod = device.create_shader_module("pe-vegetation.foliage_draw", wgsl_foliage_draw()) catch {
+            e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+        }
+        let draw_pipe = device.create_render_pipeline(draw_pl.id, draw_mod, "vs_main", "fs_main", gpu.RenderPipelineDesc {
             color_format: .Rgba16Float
             depth_format: .Some(.Depth32Float)
             vertex_stride: 0u32
@@ -477,7 +549,7 @@ pub impl pe_plugin.RenderPlugin<VegetationState, VegetationRenderInst> for Veget
             alpha_blend: false
             samples: 1u32
         }, true) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-        let draw_bg = mk_draw_bg(mut device, draw_pipe, uniform, visible, self_shadow_view, self_shadow_cmp)?
+        let draw_bg = mk_draw_bg(mut device, draw_bgl, uniform, visible, self_shadow_view, self_shadow_cmp)?
 
         let w = if device.width > 1u32 { device.width } else { 1u32 }
         let h = if device.height > 1u32 { device.height } else { 1u32 }
@@ -503,6 +575,7 @@ pub impl pe_plugin.RenderPlugin<VegetationState, VegetationRenderInst> for Veget
             }
             uniform, sources, bends, visible, indirect
             self_shadow_tex, self_shadow_view, self_shadow_cmp
+            frame_bgl, clear_bgl, cull_bgl, shadow_bgl, draw_bgl
             clear_pipe, clear_bg
             cull_pipe, cull_bg
             shadow_pipe, shadow_bg
@@ -613,7 +686,7 @@ pub impl pe_plugin.RenderPlugin<VegetationState, VegetationRenderInst> for Veget
 
                 enc.begin_compute_pass("pe-vegetation.cull_compact")
                 enc.set_compute_pipeline(inst.cull_pipe)
-                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.cull_bg, no_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, inst.cull_bg, no_dyn)
                 let raw_g = (inst.source_count + 63u32) / 64u32
                 let clamped_g = if raw_g < inst.max_workgroups_x { raw_g } else { inst.max_workgroups_x }
                 let groups = if clamped_g > 1u32 { clamped_g } else { 1u32 }
@@ -624,7 +697,7 @@ pub impl pe_plugin.RenderPlugin<VegetationState, VegetationRenderInst> for Veget
             }
             .PreShadow => {
                 enc.begin_render_pass("pe-vegetation.shadow_cast", pe_gpu_abi.RenderPassDesc {
-                    color_view: ctx.color_view_id
+                    color_view: 0u32
                     color_load: .Load
                     clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
                     depth_view: inst.self_shadow_view.id
@@ -632,7 +705,7 @@ pub impl pe_plugin.RenderPlugin<VegetationState, VegetationRenderInst> for Veget
                     depth_clear: 0.0f32
                 })
                 enc.set_render_pipeline(inst.shadow_pipe)
-                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, inst.shadow_bg, no_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.shadow_bg, no_dyn)
                 enc.draw_indirect(inst.indirect, 0u32)
                 enc.end_render_pass()
                 inst.passes_encoded += 1u64
@@ -647,7 +720,7 @@ pub impl pe_plugin.RenderPlugin<VegetationState, VegetationRenderInst> for Veget
                     depth_clear: 0.0f32
                 })
                 enc.set_render_pipeline(inst.draw_pipe)
-                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, inst.draw_bg, no_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.draw_bg, no_dyn)
                 enc.draw_indirect(inst.indirect, 0u32)
                 enc.end_render_pass()
                 inst.passes_encoded += 1u64

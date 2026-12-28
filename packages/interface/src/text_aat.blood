@@ -1,0 +1,372 @@
+/// Apple Advanced Typography shaping for horizontal runs, used by a number
+/// of system Arabic and Indic faces. Every offset is relative to a checked
+/// table slice. No font-provided offsets escape into the parent font.
+namespace interface
+
+priv fn aat_lookup(data: [u8], gid: u16) -> Option<u16> {
+    if data.len() < 2u64 { return .None }
+    let format = read_u16_be(data, 0u64)
+    let id = gid.to_u64()
+    if format == 0u16 {
+        let at = 2u64 + id * 2u64
+        if at + 2u64 > data.len() { return .None }
+        return .Some(read_u16_be(data, at))
+    }
+    if format == 8u16 || format == 10u16 {
+        let hdr = if format == 8u16 { 6u64 } else { 8u64 }
+        if data.len() < hdr { return .None }
+        let first = read_u16_be(data, hdr - 4u64).to_u64()
+        let count = read_u16_be(data, hdr - 2u64).to_u64()
+        if id < first || id - first >= count { return .None }
+        let width = if format == 8u16 { 2u64 } else { read_u16_be(data, 2u64).to_u64() }
+        let at = hdr + width * (id - first)
+        if at + width > data.len() { return .None }
+        if width == 1u64 { return .Some(data[at].to_u16()) }
+        if width == 2u64 || width == 4u64 { return .Some(read_u16_be(data, at + width - 2u64)) }
+        return .None
+    }
+    if data.len() < 12u64 || (format != 2u16 && format != 4u16 && format != 6u16) { return .None }
+    let size = read_u16_be(data, 2u64).to_u64()
+    let count = read_u16_be(data, 4u64).to_u64()
+    if size != (if format == 6u16 { 4u64 } else { 6u64 }) || 12u64 + count * size > data.len() { return .None }
+    // Sorted singleton entries (6) or inclusive ranges (2 and 4).
+    let low = 0u64
+    let high = count
+    while low < high {
+        let mid = low + (high - low) / 2u64
+        let at = 12u64 + mid * size
+        let last = read_u16_be(data, at)
+        let first = if format == 6u16 { last } else { read_u16_be(data, at + 2u64) }
+        if gid > last { low = mid + 1u64 }
+        else if gid < first { high = mid }
+        else {
+            let value = read_u16_be(data, at + size - 2u64)
+            if format != 4u16 { return .Some(value) }
+            let offset = value.to_u64() + 2u64 * (id - first.to_u64())
+            if offset + 2u64 > data.len() { return .None }
+            return .Some(read_u16_be(data, offset))
+        }
+    }
+    .None
+}
+
+priv fn merge_shape_clusters(mut buf: Vec<ShapeItem>, start: u64, end: u64) {
+    if start >= end || end > buf.len() { return }
+    let cluster = buf[start].cluster
+    for i in start..end { cluster = std.num.min(cluster, buf[i].cluster) }
+    // A ligature can replace the base but leave adjacent combining signs
+    // intact. Keep every part of the original cluster at the same caret.
+    let lo = start
+    let hi = end
+    if cluster != buf[start].cluster {
+        while lo > 0u64 && buf[lo - 1u64].cluster == buf[start].cluster { lo -= 1u64 }
+    }
+    if cluster != buf[end - 1u64].cluster {
+        while hi < buf.len() && buf[hi].cluster == buf[end - 1u64].cluster { hi += 1u64 }
+    }
+    for i in lo..hi {
+        buf[i].cluster = cluster
+        buf[i].unsafe_to_break = true
+    }
+}
+
+priv fn aat_rearrange(mut buf: Vec<ShapeItem>, start: u64, end: u64, verb: u64) {
+    if start >= end || end > buf.len() || end - start > 64u64 { return }
+    // Each verb swaps the two edge groups around the inner run. A group of
+    // length three denotes two glyphs in reverse order.
+    let left: [u8; 16] = [0,1,0,1,2,3,0,0,1,1,2,3,2,3,2,3]
+    let right: [u8; 16] = [0,0,1,1,0,0,2,3,2,3,1,1,2,2,3,3]
+    let l = std.num.min(2u64,left[verb].to_u64())
+    let r = std.num.min(2u64,right[verb].to_u64())
+    if end - start < l + r { return }
+    merge_shape_clusters(mut buf, start, end)
+    let copy = buf.view_of()[start..end].to_vec()
+    let n = copy.len()
+    for i in 0u64..r {
+        buf[start + i] = copy[if right[verb] == 3u8 { n - 1u64 - i } else { n - r + i }]
+    }
+    for i in l..(n - r) { buf[start + r + i - l] = copy[i] }
+    for i in 0u64..l { buf[end - l + i] = copy[if left[verb] == 3u8 { 1u64 - i } else { i }] }
+}
+
+priv fn aat_replace(mut buf: Vec<ShapeItem>, pos: u64, mark: u64, data: [u8], index: u16) {
+    if pos >= buf.len() || index == 0xffffu16 || data.len() < 20u64 { return }
+    let table = read_u32_be(data,16u64).to_u64()
+    let entry = table + 4u64 * index.to_u64()
+    if entry + 4u64 > data.len() { return }
+    let at = table + read_u32_be(data,entry).to_u64()
+    if at >= data.len() { return }
+    if aat_lookup(data[at..data.len()], buf[pos].gid) is .Some(gid) {
+        // A contextual replacement changes the target outline but updates
+        // positioning properties at the saved mark in rustybuzz 0.20.
+        // Keep this separate from the glyph used for metrics and drawing.
+        if buf[pos].class_source is .None { buf[pos].class_source = .Some(buf[pos].gid) }
+        buf[pos].gid = gid
+        if mark < buf.len() { buf[mark].class_source = .Some(gid) }
+    }
+}
+
+priv fn aat_insert(
+    mut buf: Vec<ShapeItem>, pos: u64, data: [u8], index: u16, count: u64, before: bool, limit: u64, mut budget: u64,
+) -> u64 {
+    let n = buf.len()
+    if n == 0u64 || pos > n || count == 0u64 || n + count > limit || index == 0xffffu16 || data.len() < 20u64 { return 0u64 }
+    let at = read_u32_be(data, 16u64).to_u64() + index.to_u64() * 2u64
+    if at + 2u64 * count > data.len() { return 0u64 }
+    let spot = if before || pos == n { pos } else { pos + 1u64 }
+    // The suffix shift is part of the state machine's work budget.
+    let cost = n - spot + count
+    if cost > budget { budget = 0u64; return 0u64 }
+    budget -= cost
+    let origin = buf[std.num.min(n - 1u64, pos)]
+    for _ in 0u64..count { buf.push(origin) }
+    let i = n
+    while i > spot { i -= 1u64; buf[i + count] = buf[i] }
+    for j in 0u64..count {
+        let item = origin
+        item.gid = read_u16_be(data, at + j * 2u64)
+        item.unsafe_to_break = true
+        buf[spot + j] = item
+    }
+    count
+}
+
+priv fn aat_ligate(
+    mut buf: Vec<ShapeItem>, data: [u8], action: u16, stack: [u64], mut depth: u64,
+) {
+    if data.len() < 28u64 || depth == 0u64 { return }
+    let action_pos = read_u32_be(data, 16u64).to_u64() + action.to_u64() * 4u64
+    let components = read_u32_be(data, 20u64).to_u64()
+    let ligatures = read_u32_be(data, 24u64).to_u64()
+    let index = 0u64
+    let cursor = depth
+    while cursor > 0u64 && action_pos + 4u64 <= data.len() {
+        cursor -= 1u64
+        let pos = stack[cursor]
+        if pos >= buf.len() { break }
+        let step = read_u32_be(data, action_pos)
+        action_pos += 4u64
+        // Component-table offsets are signed 30-bit integers.
+        let offset = (step & 0x3fffffffu32).to_i64()
+        if offset >= 0x20000000i64 { offset -= 0x40000000i64 }
+        let component = buf[pos].gid.to_i64() + offset
+        if component < 0i64 { return }
+        let off = components + component.to_u64() * 2u64
+        if off + 2u64 > data.len() { return }
+        index += read_u16_be(data, off).to_u64()
+        if (step & 0xc0000000u32) != 0u32 {
+            let at = ligatures + index * 2u64
+            if at + 2u64 > data.len() { return }
+            let end = stack[depth - 1u64] + 1u64
+            buf[pos].gid = read_u16_be(data, at)
+            while depth > cursor + 1u64 {
+                depth -= 1u64
+                let consumed = stack[depth]
+                if consumed < buf.len() { buf[consumed].gid = 0xffffu16 }
+            }
+            merge_shape_clusters(mut buf, pos, end)
+        }
+        if (step & 0x80000000u32) != 0u32 { return }
+    }
+}
+
+priv fn aat_reverse(mut buf: Vec<ShapeItem>) {
+    let n = buf.len()
+    for i in 0u64..(n / 2u64) { buf.swap(i, n - i - 1u64) }
+}
+
+priv fn aat_state_machine(
+    data: [u8], kind: u8, mut buf: Vec<ShapeItem>, limit: u64, mut budget: u64,
+) {
+    if data.len() < 16u64 || buf.len() == 0u64 { return }
+    let classes = read_u32_be(data, 0u64).to_u64()
+    let lookup = read_u32_be(data, 4u64).to_u64()
+    let states = read_u32_be(data, 8u64).to_u64()
+    let entries = read_u32_be(data, 12u64).to_u64()
+    if classes < 4u64 || classes > 65536u64 || lookup >= data.len() || states >= entries || entries >= data.len() { return }
+    let stride = if kind == 0u8 { 4u64 } else if kind == 2u8 { 6u64 } else { 8u64 }
+    let stack: [u64; 64] = [0u64; 64]
+    let depth = 0u64
+    let state = 0u64
+    let mark = 0u64
+    let marked = false
+    let last = 0u64
+    let pos = 0u64
+    while pos <= buf.len() && budget > 0u64 {
+        budget -= 1u64
+        let end = pos == buf.len()
+        let code = if end { 0u64 }
+            else if buf[pos].gid == 0xffffu16 { 2u64 }
+            else { (aat_lookup(data[lookup..data.len()], buf[pos].gid) ?? 1u16).to_u64() }
+        if code >= classes { code = 1u64 }
+        let cell = states + (state * classes + code) * 2u64
+        if cell + 2u64 > entries { break }
+        let entry = entries + stride * read_u16_be(data, cell).to_u64()
+        if entry + stride > data.len() { break }
+        let next = read_u16_be(data, entry).to_u64()
+        let flags = read_u16_be(data, entry + 2u64)
+        let set = (flags & 0x8000u16) != 0u16
+        let hold = (flags & 0x4000u16) != 0u16
+        if !end && state != 0u64 { buf[pos].unsafe_to_break = true }
+        if kind == 0u8 {
+            if set { mark = pos }
+            if (flags & 0x2000u16) != 0u16 { last = std.num.min(pos + 1u64, buf.len()) }
+            let verb = (flags & 15u16).to_u64()
+            if verb != 0u64 { aat_rearrange(mut buf, mark, last, verb) }
+        } else if kind == 1u8 {
+            if !end || marked {
+                aat_replace(mut buf, mark, mark, data, read_u16_be(data, entry + 4u64))
+                aat_replace(mut buf, std.num.min(pos, buf.len() - 1u64), mark, data, read_u16_be(data, entry + 6u64))
+            }
+            if set { mark = pos; marked = true }
+        } else if kind == 2u8 {
+            if set && !end {
+                if depth != 0u64 && stack[depth - 1u64] == pos { depth -= 1u64 }
+                if depth == 64u64 { depth = 0u64 }
+                stack[depth] = pos
+                depth += 1u64
+            }
+            if (flags & 0x2000u16) != 0u16 && !end {
+                aat_ligate(mut buf, data, read_u16_be(data, entry + 4u64), stack, mut depth)
+            }
+        } else if kind == 5u8 {
+            let here = pos
+            let marked_count = (flags & 31u16).to_u64()
+            let current_count = ((flags >> 5u16) & 31u16).to_u64()
+            pos += aat_insert(mut buf, mark, data, read_u16_be(data, entry + 6u64), marked_count, (flags & 0x0400u16) != 0u16, limit, mut budget)
+            if set { mark = here }
+            let added = aat_insert(mut buf, pos, data, read_u16_be(data, entry + 4u64), current_count, (flags & 0x0800u16) != 0u16, limit, mut budget)
+            if !hold { pos += added }
+        }
+        state = next
+        if end { break }
+        if !hold { pos += 1u64 }
+    }
+}
+
+/// A chain enables a set of independent transformations through its default
+/// feature mask. Run the subtables in declared order. Reverse processing and
+/// logical vs visual direction are per-subtable decisions.
+priv fn aat_substitute(data: [u8], rtl: bool, mut buf: Vec<ShapeItem>) {
+    if data.len() < 8u64 || buf.len() == 0u64 { return }
+    let n = read_u32_be(data, 4u64).to_u64()
+    let off = 8u64
+    let limit = buf.len() * 8u64 + 64u64
+    let budget = buf.len() * 1024u64 + 4096u64
+    for _ in 0u64..n {
+        if off + 16u64 > data.len() || budget == 0u64 { break }
+        let enabled = read_u32_be(data, off)
+        let length = read_u32_be(data, off + 4u64).to_u64()
+        let features = read_u32_be(data, off + 8u64).to_u64()
+        let tables = read_u32_be(data, off + 12u64).to_u64()
+        if length < 16u64 || off + length > data.len() { break }
+        let end = off + length
+        let sub = off + 16u64 + features * 12u64
+        for _ in 0u64..tables {
+            if sub + 12u64 > end || budget == 0u64 { break }
+            let len = read_u32_be(data, sub).to_u64()
+            if len < 12u64 || sub + len > end { break }
+            let flags = data[sub + 4u64]
+            let kind = data[sub + 7u64]
+            let mask = read_u32_be(data, sub + 8u64)
+            let table = data[(sub + 12u64)..(sub + len)]
+            sub += len
+            if (mask & enabled) == 0u32 || (flags & 0xa0u8) == 0x80u8 { continue }
+            if kind == 4u8 {
+                if budget < buf.len() { return }
+                budget -= buf.len()
+                for i in 0u64..buf.len() {
+                    if buf[i].gid != 0xffffu16 && aat_lookup(table, buf[i].gid) is .Some(g) { buf[i].gid = g; buf[i].class_source = .None }
+                }
+            } else if kind == 0u8 || kind == 1u8 || kind == 2u8 || kind == 5u8 {
+                let reverse = ((flags & 0x40u8) != 0u8) != (rtl && (flags & 0x10u8) == 0u8)
+                if reverse { aat_reverse(mut buf) }
+                aat_state_machine(table, kind, mut buf, limit, mut budget)
+                if reverse { aat_reverse(mut buf) }
+            }
+        }
+        off = end
+    }
+}
+
+/// Legacy Apple 'kern' format 1. The old state array stores byte indexes
+/// and each transition names the next row by offset, unlike 'morx'.
+priv fn aat_kern_machine(data: [u8], cross: bool, mut buf: Vec<ShapeItem>) {
+    if data.len() < 10u64 { return }
+    let classes = read_u16_be(data, 0u64).to_u64()
+    let lookup = read_u16_be(data, 2u64).to_u64()
+    let states = read_u16_be(data, 4u64).to_u64()
+    let entries = read_u16_be(data, 6u64).to_u64()
+    if classes < 4u64 || classes > 256u64 || lookup + 4u64 > data.len() || states >= entries || entries >= data.len() { return }
+    let first = read_u16_be(data, lookup).to_u64()
+    let count = read_u16_be(data, lookup + 2u64).to_u64()
+    if lookup + 4u64 + count > data.len() { return }
+    let stack: [u64; 8] = [0u64; 8]
+    let depth = 0u64
+    let row = states
+    let pos = 0u64
+    let max_steps = buf.len() * 8u64 + 64u64
+    for _ in 0u64..max_steps {
+        let code = 0u64
+        if pos < buf.len() {
+            let id = buf[pos].gid.to_u64()
+            code = if id == 0xffffu64 { 2u64 } else if id >= first && id < first + count { data[lookup + 4u64 + id - first].to_u64() } else { 1u64 }
+        }
+        if code >= classes { code = 1u64 }
+        if row + code >= entries { break }
+        let entry = entries + data[row + code].to_u64() * 4u64
+        if entry + 4u64 > data.len() { break }
+        row = read_u16_be(data, entry).to_u64()
+        if row < states { row = states }
+        let flags = read_u16_be(data, entry + 2u64)
+        if (flags & 0x8000u16) != 0u16 {
+            if depth < 8u64 { stack[depth] = pos; depth += 1u64 }
+            else { depth = 0u64 }
+        }
+        let offset = (flags & 0x3fffu16).to_u64()
+        while depth > 0u64 && offset > 0u64 && offset + 2u64 <= data.len() {
+            depth -= 1u64
+            let index = stack[depth]
+            let value = read_u16_be(data, offset)
+            offset += 2u64
+            if index >= buf.len() { continue }
+            let delta = (value & 0xfffeu16).to_i16().to_i32()
+            if cross {
+                if delta == -32768i32 { buf[index].y_offset = 0i32; buf[index].attach_kind = 0u8 }
+                else if buf[index].attach_kind != 0u8 { buf[index].y_offset += delta }
+            } else {
+                buf[index].x_advance += delta
+                buf[index].x_offset += delta
+            }
+            buf[index].unsafe_to_break = true
+            if (value & 1u16) != 0u16 { break }
+        }
+        if pos == buf.len() { break }
+        if (flags & 0x4000u16) == 0u16 { pos += 1u64 }
+    }
+}
+
+priv fn aat_kern(data: [u8], mut buf: Vec<ShapeItem>) {
+    if data.len() < 8u64 || buf.len() == 0u64 { return }
+    let count = read_u32_be(data, 4u64).to_u64()
+    let at = 8u64
+    let attached = false
+    for _ in 0u64..count {
+        if at + 8u64 > data.len() { break }
+        let length = read_u32_be(data, at).to_u64()
+        if length < 8u64 || at + length > data.len() { break }
+        let flags = read_u16_be(data, at + 4u64)
+        if (flags & 0xa0ffu16) == 1u16 {
+            let cross = (flags & 0x4000u16) != 0u16
+            if cross && !attached {
+                for i in 0u64..buf.len() {
+                    buf[i].attach_kind = 2u8
+                    buf[i].attach_parent = i.to_i32() - 1i32
+                }
+                attached = true
+            }
+            aat_kern_machine(data[(at + 8u64)..(at + length)], cross, mut buf)
+        }
+        at += length
+    }
+}

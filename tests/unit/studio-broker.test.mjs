@@ -1,7 +1,7 @@
 // The studio's side of the host with a journal in memory: no engine, no page and no card.
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {createStudioBroker} from '../../tools/live/host.mjs'
+import {createStudioBroker,createLiveControlQueue} from '../../tools/live/host.mjs'
 
 /** Keeps revisions as the engine does: each has a parent, a message and the operations that made it. */
 function journal(){
@@ -281,4 +281,82 @@ test('baking writes down where things lie, as one step',async()=>{
   assert.deepEqual(j.rows.at(-1).ops,[{undoes:'r2'}])
   j.refuse.apply=false
   await j.act({op:'undo'});assert.deepEqual(j.rows.at(-1).ops,[{undoes:'r1'}])
+})
+
+
+test('a reused build carries the new revision before the receipt and retains its old revision on reversal', async () => {
+  const before = { build: 'warm', revision: 'undo' }
+  const after = { build: 'blue', revision: 'redo' }
+  const plan = { fromBuild: before.build, fromRevision: 'initial', sceneBuild: after.build, sceneRevision: 'original-edit' }
+  let live = before
+  let observed = false
+  const broker = createStudioBroker({
+    config: { session: 'test' },
+    getLiveState: () => live,
+    setLiveState: next => { live = next },
+    ensureAttachment: async () => 'control',
+    runPe: async (op, args) => {
+      if (op === 'session.attach') return before
+      if (op === 'scene.patch') return after
+      if (op === 'runtime.draft') return { draft: false }
+      if (op === 'build.create') return { id: 'cached' }
+      if (op === 'job.wait') return { state: 'succeeded', result: { build: after.build } }
+      if (op === 'runtime.preflight') return { compatible: true }
+      if (op === 'runtime.apply') {
+        assert.equal(live, before)
+        assert.deepEqual(broker.controlForEdit(plan), { ...plan, fromRevision: 'undo', sceneRevision: 'redo' })
+        const back = broker.controlForEdit({ fromBuild: 'blue', programBuild: 'warm' })
+        assert.equal(back.fromRevision, 'redo')
+        assert.equal(back.programRevision, 'undo')
+        const other = { modelBuild: 'other', modelRevision: 'separate' }
+        assert.deepEqual(broker.controlForEdit(other), other)
+        observed = true
+        return { applied: [] }
+      }
+      throw Error('unexpected ' + op)
+    },
+  })
+  const result = await broker.handleAction(move('Reapply blue'))
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.ok(observed)
+  assert.equal(live.revision, after.revision)
+  assert.deepEqual(broker.controlForEdit(plan), plan)
+})
+
+test('a queued write prevents stale follow-up and rollback even when it only changes parameters',async()=>{
+  let build='old',value='initial',release
+  const queue=createLiveControlQueue(()=>build)
+  const first=queue.swap({expectedBuild:'old',applyGroup:'edit'},async()=>{
+    await new Promise(resolve=>{release=resolve})
+    build='new';value='scene'
+  })
+  await Promise.resolve()
+  const other=queue.swap({expectedBuild:'new',applyGroup:'another'},()=>{value='unrelated parameter'})
+  const forward=queue.swap({expectedBuild:'new',applyGroup:'edit',continueApply:true},()=>{value='materials'})
+  const reverse=queue.swap({applyGroup:'edit',continueApply:true},()=>{build='old';value='restored'})
+  const checks=Promise.all([
+    assert.rejects(forward,/controls changed/),
+    assert.rejects(reverse,/controls changed/),
+  ])
+  release()
+  await Promise.all([first,other,checks])
+  assert.equal(build,'new')
+  assert.equal(value,'unrelated parameter')
+})
+
+test('failed UI, parameter and scene consumers preserve the preceding writer for compensation',async()=>{
+  let build='old'
+  const queue=createLiveControlQueue(()=>build)
+  const step=(expectedBuild,run)=>queue.swap({expectedBuild,applyGroup:'edit',continueApply:true},run)
+  await queue.swap({expectedBuild:'old',applyGroup:'edit'},()=>{}) // outgoing parameter
+  await step('old',()=>{build='ui-only'})
+  await queue.input(()=>{})
+  await assert.rejects(step('old',()=>{}),/Live build changed/)
+  await assert.rejects(step('ui-only',()=>{throw Error('mount rejected')}),/mount rejected/)
+  await step(undefined,()=>{build='old'})
+  await step(undefined,()=>{})
+  assert.equal(build,'old')
+  await queue.swap({},()=>{}) // unrelated preview with no build change
+  await assert.rejects(step(undefined,()=>{build='stale'}),/controls changed/)
+  assert.equal(build,'old')
 })

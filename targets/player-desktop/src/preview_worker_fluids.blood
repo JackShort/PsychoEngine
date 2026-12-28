@@ -1,0 +1,137 @@
+namespace pe_player_desktop
+
+/// Detailed smoke, droplets and the FLIP grid depend on every committed tick,
+/// even when the caller asks for only one picture. Hold the already validated
+/// gameplay run so a rewind can sample its real commands, level and guest.
+struct PweFluidLead {
+    replay: PweRun = PweRun {}
+    first: u32 = 0u32
+    end: u32 = 0u32
+    cancel: Option<str> = .None
+    more: bool = false
+    entered: u32 = 0u32
+    resumed: Option<u32> = .None
+    saved: Vec<PweFluidCache> = []
+    kept: pe_gpu_abi.ResourceSet = pe_gpu_abi.ResourceSet {}
+}
+
+fn PweFluidLead.close(mut lead: PweFluidLead) {
+    lead.replay.close()
+    lead.replay = PweRun {}
+    lead.first = 0u32
+    lead.end = 0u32
+}
+
+fn PweFluidLead.keep(mut lead: PweFluidLead, mut run: PweRun, start: u32, move cancel: Option<str>) {
+    let tick = run.state().tick
+    let entered = match run.state().play.runtime.levels { .None => 0u32, .Some(level) => level.entered_tick }
+    let from = if start > 480u32 { start - 480u32 } else { 0u32 }
+    lead.entered = entered
+    lead.first = std.num.max(from, entered)
+    lead.end = tick
+    lead.cancel = move cancel
+    if (try run.script.pop()) is .Ok(script) { lead.replay.script.push(move script) }
+    if (try run.linked.pop()) is .Ok(linked) { lead.replay.linked.push(move linked) }
+}
+
+
+// A clip owns one detailed solver per camera. Its state is valid only for
+// adjacent frames of that request, on the same device and level visit.
+struct PweFluidCache {
+    ctx: u64
+    tick: u32
+    entered: u32
+    device: pe_gpu_abi.GpuDevice
+    presentation: pe_fluids.FluidsPresentation
+}
+
+fn PweFluidLead.finish_clip(mut lead: PweFluidLead, ctx: u64) needs { pe.ffi.wgpu.WgpuRaw } {
+    if !lead.saved.is_empty() && lead.saved[0u64].ctx == ctx {
+        pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
+    }
+    lead.saved.clear()
+    lead.kept = pe_gpu_abi.ResourceSet {}
+    lead.more = false
+    lead.resumed = .None
+}
+
+fn PweFluidLead.start_picture(
+    mut lead: PweFluidLead, ctx: u64, mut k: pe_render.Keeper, detail: bool,
+) -> pe_fluids.FluidsPresentation needs { pe.ffi.wgpu.WgpuRaw } {
+    lead.resumed = .None
+    if (try lead.saved.pop()) is .Ok(previous) {
+        if detail && previous.ctx == ctx && previous.entered == lead.entered &&
+            previous.tick <= lead.end && previous.device.width == k.dev.width && previous.device.height == k.dev.height {
+            k.dev = move previous.device
+            lead.resumed = .Some(previous.tick)
+            return move previous.presentation
+        }
+    }
+    lead.kept = pe_gpu_abi.ResourceSet {}
+    pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
+    pe_fluids.FluidsPresentation {}
+}
+
+fn PweFluidLead.before(lead: PweFluidLead, k: pe_render.Keeper) -> pe_gpu_abi.ResourceSet {
+    if lead.more { k.dev.live_resources() } else { pe_gpu_abi.ResourceSet {} }
+}
+
+fn PweFluidLead.include(mut lead: PweFluidLead, k: pe_render.Keeper, before: pe_gpu_abi.ResourceSet) {
+    if lead.more { lead.kept.include_new(k.dev, before) }
+}
+
+/// Keep only the solver and its pipelines. Free each picture's scene,
+/// textures, reservoirs and acceleration structures on the same queue.
+fn PweFluidLead.end_picture(
+    mut lead: PweFluidLead, ctx: u64, move k: pe_render.Keeper, move fluids: pe_fluids.FluidsPresentation,
+) -> Result<(), str> needs { pe.ffi.wgpu.WgpuRaw } {
+    if !lead.more || fluids.active.is_empty() || !fluids.active[0u64].has_detail_active { return .Ok(()) }
+    wait_for_card_room(ctx, mut k, 1u64)
+    if k.in_flight() != 0u64 { return .Err("The fluid picture did not finish on the graphics card") }
+    lead.kept.retain_layout(fluids.active[0u64].frame_bgl)
+    k.dev.retire_except(lead.kept)
+    let _ = send_and_wait(ctx, mut k)?
+    lead.saved.push(PweFluidCache {
+        ctx, tick: lead.end, entered: lead.entered
+        device: move k.dev, presentation: move fluids
+    })
+    .Ok(())
+}
+
+fn PweRun.rewind(mut run: PweRun, tick: u32) -> Result<(), str> {
+    if !run.linked.is_empty() {
+        let _ = run.linked[0u64].seek_compiled(tick)?
+    } else {
+        let _ = run.script[0u64].seek(tick)?
+    }
+    .Ok(())
+}
+
+fn PweFluidLead.advance(
+    mut lead: PweFluidLead, ctx: u64, mut k: pe_render.Keeper,
+    painter: pe_render.Painter, picture: pe_render.Picture, mut fluids: pe_fluids.FluidsPresentation,
+) -> Result<(), str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    let first = match lead.resumed {
+        .None => lead.first
+        .Some(tick) => if tick < lead.end { tick+1u32 } else { lead.end }
+    }
+    if first >= lead.end { return .Ok(()) }
+    lead.replay.rewind(first)?
+    let queued = false
+    for tick in first..lead.end {
+        if gpu_pt_is_cancelled(lead.cancel) { return .Err("Capture cancelled") }
+        if lead.replay.state().tick != tick { return .Err("The fluid history ended before tick ${tick}") }
+        if lead.replay.fluid_ref() is .Some(sim) && sim.has_detail_active {
+            fluids.prepare(mut k, painter, picture, sim, 1.0f32)?
+            fluids.advance(mut k, picture)?
+            queued = true
+        }
+        // Bound the upload ring and unsent compute work for long exposures.
+        if queued && ((tick % 16u32) == 0u32 || tick + 1u32 == lead.end) {
+            let _ = send_and_wait(ctx, mut k)?
+            queued = false
+        }
+        lead.replay.step()?
+    }
+    .Ok(())
+}

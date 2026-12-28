@@ -1,0 +1,53 @@
+/// Native materials and the portable glTF extensions must describe the same
+/// surface, including coated metals, translucent panes and shadow overrides.
+namespace pe_modeler
+
+priv fn coat_shading(spec:recipe.DocMaterial,metal:bool,rough:f32,alpha:f32)->Option<world.Shading> {
+    let glass=spec.family()==.Glass
+    let solid=if glass && spec.shading is .Some(s) {1.0f32-(s.weight ?? 1.0).to_f32()} else {alpha}
+    let shadow=if spec.settings.get_cloned("shadow") is .Some(.Bool{value}) {value} else {glass || solid>=0.6f32}
+    let conductor=metal && spec.family()==.Standard
+    if spec.shading is .None && shadow && !conductor && !glass {return .None}
+    let native=world.Shading.default()
+    if spec.shading is .Some(s) {
+        // The recipe and runtime use the same JSON names and constraints.
+        let settings=std.json.Value.parse(std.json.encode(s)) catch {_=>return .None}
+        let issues=Vec.new<world.Issue>()
+        let .Some(fields)=world.Fields.of(move settings,"shading",mut issues) else {return .None}
+        native=world.Shading.read(move fields,mut issues)
+    } else if glass {
+        native.family=.Glass
+        native.weight=1.0f32-solid
+        native.roughness=rough
+    }
+    if conductor {native.conductor=.Some(true)}
+    if !shadow {native.casts_shadow=.Some(false)}
+    .Some(move native)
+}
+
+priv fn glb_extension(mut out:GlbArchive,mut extensions:Fields,key:str,text:str) {
+    if !out.used.contains(key) {out.used.push(key.clone())}
+    extensions.raw(key,text)
+}
+
+priv fn glb_layers(mut out:GlbArchive,mut extensions:Fields,f:art.Finish,spec:Option<recipe.DocMaterial>) {
+    if f.shading is .Some(s) {
+        let through=s.family==.Glass
+        if through {
+            glb_extension(mut out,mut extensions,"KHR_materials_transmission","{\"transmissionFactor\":${s.weight}}")
+        } else if s.family==.Clearcoat || s.coat is .Some(_) {
+            let weight=if s.family!=.Clearcoat && s.coat is .Some(c) {c.weight} else {s.weight}
+            let rough=if s.family!=.Clearcoat && s.coat is .Some(c) {c.roughness} else {s.roughness}
+            glb_extension(mut out,mut extensions,"KHR_materials_clearcoat","{\"clearcoatFactor\":$weight,\"clearcoatRoughnessFactor\":$rough}")
+        }
+        if (through || s.family==.Clearcoat) &&
+           (s.ior!=1.5f32 || spec is .Some(m) && m.shading is .Some(own) && own.ior is .Some(_)) {
+            glb_extension(mut out,mut extensions,"KHR_materials_ior","{\"ior\":${s.ior}}")
+        }
+    }
+    if spec is .Some(m) && m.anisotropy is .Some(a) {
+        let strength=a.strength ?? 1.0
+        let turn=a.rotation ?? 0.0
+        glb_extension(mut out,mut extensions,"KHR_materials_anisotropy","{\"anisotropyStrength\":$strength,\"anisotropyRotation\":$turn}")
+    }
+}

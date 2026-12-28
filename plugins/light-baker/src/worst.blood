@@ -1,9 +1,10 @@
 /// Worst-view comparison diagnostics for `pe-light-baker`:
-/// finds eye-height air probe spots, greedily spreads up to 8 comparison cameras looking down
-/// the longest corridor, computes per-tile mean absolute RGB error, renders the 5-stop heat map
-/// and 3-panel framed comparison sheet (`game | traced | diff`).
-/// 1:1 port of `plugins/light-baker/src/worst.rs` (`f51dca77f`).
-/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+/// - Eye-height air probe spot discovery & probe-to-probe wall marching (`find_spots`)
+/// - Farthest-point greedy selection of up to 8 comparison cameras (`select_cameras`)
+/// - Per-tile mean absolute RGB error, 5-stop heat map, and 3-panel framed sheet (`comparison_sheet`)
+/// - Pure-Venom PNG encoder (`encode_png`) + `SimPool`-parallelized baked-vs-traced view comparison
+/// 1:1 pure-Venom port of `origin/main:plugins/light-baker/src/worst.rs`.
+/// Zero capabilities (`caps: []`), `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean.
 namespace pe_light_baker
 
 pub const COMPARE_PLACES: u64 = 8u64
@@ -85,7 +86,10 @@ priv fn march_far(
     let dir_slot = axis + (if ahead { 0u64 } else { 3u64 })
     let word_off = 10u64 + dir_slot / 2u64
     let half_idx = dir_slot % 2u64
-    loop {
+    let max_steps = dims[axis] + 1u64
+    let step_cnt: u64 = 0u64
+    while step_cnt < max_steps {
+        step_cnt += 1u64
         let pair = unpack_f16x2(probes[i * PROBE_WORDS + word_off])
         let near = pair[half_idx]
         let cell = (i / strides[axis]) % dims[axis]
@@ -107,6 +111,7 @@ priv fn march_far(
             .None => return way + near
         }
     }
+    way
 }
 
 @deterministic
@@ -137,7 +142,6 @@ pub fn select_cameras(spots: [Spot]) -> Vec<CompareCamera> {
     mid[1u64] = mid[1u64] * inv_n
     mid[2u64] = mid[2u64] * inv_n
 
-    // First camera: closest to the middle
     let best_i: u64 = 0u64
     let best_d = dist2_3(spots[0u64].at, mid)
     for i in 1u64..n {
@@ -178,7 +182,7 @@ pub fn select_cameras(spots: [Spot]) -> Vec<CompareCamera> {
 }
 
 // ============================================================================
-// Pure-Blood RGBA Image Buffer, Worst-Tile Diff & 3-Panel Comparison Sheet
+// Pure-Venom RGBA Image Buffer, Worst-Tile Diff, 3-Panel Sheet & PNG Encoder
 // ============================================================================
 
 pub struct RgbaImage {
@@ -240,7 +244,7 @@ pub struct WorstDiff {
     pub whole: f32
 }
 
-/// Finds the `side × side` square with the greatest mean RGB difference, matching `worst.rs::worst` 1:1.
+/// Finds the `side × side` square with the greatest mean RGB difference (`worst.rs::worst` 1:1).
 @deterministic
 pub fn find_worst_square(a: RgbaImage, b: RgbaImage) -> WorstDiff {
     let side = if a.width / COMPARE_ACROSS > 1u32 { a.width / COMPARE_ACROSS } else { 1u32 }
@@ -303,7 +307,7 @@ pub fn heat_color(d: f32) -> [u8; 4] {
 }
 
 /// Renders the 3-panel comparison sheet (`game | traced | heat`, width `3*w + 16`, height `h`),
-/// with a 1 px white rectangle framing `sq` in each panel (matching `worst.rs::sheet` 1:1).
+/// with a 1 px white rectangle framing `sq` in each panel (`worst.rs::sheet` 1:1).
 @deterministic
 pub fn comparison_sheet(game: RgbaImage, traced: RgbaImage, sq: [u32; 4]) -> RgbaImage {
     let w = game.width
@@ -343,4 +347,440 @@ pub fn comparison_sheet(game: RgbaImage, traced: RgbaImage, sq: [u32; 4]) -> Rgb
         }
     }
     out
+}
+
+// ============================================================================
+// Pure-Venom PNG Encoder (IEEE CRC32 + zlib/deflate)
+// ============================================================================
+
+priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push((v & 0xffu32).to_u8())
+}
+
+@deterministic
+priv fn crc32_ieee(kind: [u8; 4], data: [u8]) -> u32 {
+    let crc: u32 = 0xffff_ffffu32
+    for i in 0u64..4u64 {
+        crc = crc ^ kind[i].to_u32()
+        for _b in 0u32..8u32 {
+            if (crc & 1u32) != 0u32 { crc = (crc >> 1u32) ^ 0xedb8_8320u32 } else { crc = crc >> 1u32 }
+        }
+    }
+    for i in 0u64..data.len() {
+        crc = crc ^ data[i].to_u32()
+        for _b in 0u32..8u32 {
+            if (crc & 1u32) != 0u32 { crc = (crc >> 1u32) ^ 0xedb8_8320u32 } else { crc = crc >> 1u32 }
+        }
+    }
+    crc ^ 0xffff_ffffu32
+}
+
+@deterministic
+priv fn adler32(data: [u8]) -> u32 {
+    let s1: u32 = 1u32
+    let s2: u32 = 0u32
+    for i in 0u64..data.len() {
+        s1 = (s1 + data[i].to_u32()) % 65521u32
+        s2 = (s2 + s1) % 65521u32
+    }
+    (s2 << 16u32) | s1
+}
+
+priv fn push_png_chunk(mut out: Vec<u8>, kind: [u8; 4], data: [u8]) {
+    push_u32_be(mut out, data.len().to_u32())
+    for i in 0u64..4u64 { out.push(kind[i]) }
+    for i in 0u64..data.len() { out.push(data[i]) }
+    push_u32_be(mut out, crc32_ieee(kind, data))
+}
+
+/// Encodes an `RgbaImage` as a standards-compliant 8-bit RGBA PNG (`\x89PNG\r\n\x1a\n`).
+@deterministic
+pub fn encode_png(img: RgbaImage) -> Vec<u8> {
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+    let raw = Vec.with_capacity<u8>(h * (1u64 + w * 4u64))
+    for y in 0u64..h {
+        raw.push(0u8) // Filter type 0 (None)
+        let row_off = y * w * 4u64
+        for x in 0u64..(w * 4u64) { raw.push(img.data[row_off + x]) }
+    }
+    let deflated = std.compress.deflate.deflate_level(raw.view_of(), 6u8)
+    let zlib_buf = Vec.with_capacity<u8>(2u64 + deflated.len() + 4u64)
+    zlib_buf.push(0x78u8)
+    zlib_buf.push(0x9cu8)
+    for i in 0u64..deflated.len() { zlib_buf.push(deflated[i]) }
+    push_u32_be(mut zlib_buf, adler32(raw.view_of()))
+
+    let out = Vec.with_capacity<u8>(64u64 + zlib_buf.len())
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    for i in 0u64..8u64 { out.push(sig[i]) }
+
+    let ihdr = Vec.with_capacity<u8>(13u64)
+    push_u32_be(mut ihdr, img.width)
+    push_u32_be(mut ihdr, img.height)
+    ihdr.push(8u8) // bit depth
+    ihdr.push(6u8) // color type RGBA
+    ihdr.push(0u8); ihdr.push(0u8); ihdr.push(0u8)
+    push_png_chunk(mut out, [73u8, 72u8, 68u8, 82u8], ihdr.view_of())
+    push_png_chunk(mut out, [73u8, 68u8, 65u8, 84u8], zlib_buf.view_of())
+    let empty: [u8; 0] = []
+    push_png_chunk(mut out, [73u8, 69u8, 78u8, 68u8], empty)
+    out
+}
+
+// ============================================================================
+// Baked-vs-Traced Software Comparison Renderer (`worst.rs::find` 1:1)
+// ============================================================================
+
+@deterministic
+priv fn sample_baked_part_light(kept: Kept, part_offset: u64, size: [u32; 2], uv: [f32; 2], normal: pe_math.Vec3) -> pe_math.Vec3 {
+    let w = size[0u64]
+    let h = size[1u64]
+    if w == 0u32 || h == 0u32 { return pe_math.Vec3.zero() }
+    let area = w.to_u64() * h.to_u64()
+    let layers = kept.layers.to_u64()
+    let px = pe_math.f32_clamp(uv[0u64] - 0.5f32, 0.0f32, (w - 1u32).to_f32())
+    let py = pe_math.f32_clamp(uv[1u64] - 0.5f32, 0.0f32, (h - 1u32).to_f32())
+    let x0 = std.f32.floor(px).to_u32(); let y0 = std.f32.floor(py).to_u32()
+    let x1 = if x0 + 1u32 < w { x0 + 1u32 } else { w - 1u32 }
+    let y1 = if y0 + 1u32 < h { y0 + 1u32 } else { h - 1u32 }
+    let fx = px - x0.to_f32(); let fy = py - y0.to_f32()
+    let wu = w.to_u64()
+    let idxs: [u64; 4] = [
+        y0.to_u64() * wu + x0.to_u64(),
+        y0.to_u64() * wu + x1.to_u64(),
+        y1.to_u64() * wu + x0.to_u64(),
+        y1.to_u64() * wu + x1.to_u64(),
+    ]
+    let wts: [f32; 4] = [(1.0f32 - fx) * (1.0f32 - fy), fx * (1.0f32 - fy), (1.0f32 - fx) * fy, fx * fy]
+    let acc = pe_math.Vec3.zero()
+    for ti in 0u64..4u64 {
+        let ws = Vec.with_capacity<u32>(layers)
+        for l in 0u64..layers {
+            ws.push(kept.texels[part_offset + l * area + idxs[ti]])
+        }
+        let c = field_eval_normal(ws.view_of(), normal)
+        acc = acc.add(pe_math.Vec3.from_array(c).scale(wts[ti]))
+    }
+    acc
+}
+
+@deterministic
+priv fn sample_baked_air(kept: Kept, pos: pe_math.Vec3, normal: pe_math.Vec3) -> pe_math.Vec3 {
+    let .Some(air) = kept.air else { return pe_math.Vec3.zero() }
+    let gx = pe_math.f32_clamp((pos.x - air.origin[0u64]) / air.step[0u64], 0.0f32, (air.dims[0u64] - 1u32).to_f32())
+    let gy = pe_math.f32_clamp((pos.y - air.origin[1u64]) / air.step[1u64], 0.0f32, (air.dims[1u64] - 1u32).to_f32())
+    let gz = pe_math.f32_clamp((pos.z - air.origin[2u64]) / air.step[2u64], 0.0f32, (air.dims[2u64] - 1u32).to_f32())
+    let x0 = std.f32.floor(gx).to_u64(); let y0 = std.f32.floor(gy).to_u64(); let z0 = std.f32.floor(gz).to_u64()
+    let w = air.dims[0u64].to_u64(); let h = air.dims[1u64].to_u64(); let d = air.dims[2u64].to_u64()
+    let x1 = if x0 + 1u64 < w { x0 + 1u64 } else { w - 1u64 }
+    let y1 = if y0 + 1u64 < h { y0 + 1u64 } else { h - 1u64 }
+    let z1 = if z0 + 1u64 < d { z0 + 1u64 } else { d - 1u64 }
+    let fx = gx - x0.to_f32(); let fy = gy - y0.to_f32(); let fz = gz - z0.to_f32()
+    let sum = pe_math.Vec3.zero()
+    let wsum: f32 = 0.0f32
+    let xs: [u64; 2] = [x0, x1]; let ys: [u64; 2] = [y0, y1]; let zs: [u64; 2] = [z0, z1]
+    let wxs: [f32; 2] = [1.0f32 - fx, fx]; let wys: [f32; 2] = [1.0f32 - fy, fy]; let wzs: [f32; 2] = [1.0f32 - fz, fz]
+    for iy in 0u64..2u64 {
+        for iz in 0u64..2u64 {
+            for ix in 0u64..2u64 {
+                let pi = ys[iy] * w * d + zs[iz] * w + xs[ix]
+                let base = pi * PROBE_WORDS
+                if base + PROBE_WORDS > kept.probes.len() { continue }
+                if (kept.probes[base + 3u64] & 1u32) == 0u32 { continue }
+                let pw: [u32; 16] = [0u32; 16]
+                for k in 0u64..16u64 { pw[k] = kept.probes[base + k] }
+                let wt = wxs[ix] * wys[iy] * wzs[iz]
+                sum = sum.add(eval_air_probe_packed(pw, normal).scale(wt))
+                wsum += wt
+            }
+        }
+    }
+    if wsum > 1.0e-5f32 { sum.scale(1.0f32 / wsum) } else { pe_math.Vec3.zero() }
+}
+
+@deterministic
+priv fn sample_baked_mirror(scene: BakeScene, kept: Kept, pos: pe_math.Vec3, refl_dir: pe_math.Vec3, roughness: f32) -> Option<pe_math.Vec3> {
+    let .Some(mir) = kept.mirror else { return .None }
+    let best_inf: f32 = 0.0f32
+    let best_i: Option<u64> = .None
+    for i in 0u64..scene.reflection_probes.len() {
+        if i >= mir.captures.len() { break }
+        let inf = scene.reflection_probes[i].influence(pos)
+        if inf > best_inf { best_inf = inf; best_i = .Some(i) }
+    }
+    let .Some(vi) = best_i else { return .None }
+    let proj_d = scene.reflection_probes[vi].project(pos, refl_dir).normalize_or_zero()
+    let d = if proj_d.length_squared() > 0.01f32 { proj_d } else { refl_dir }
+    let each = mir.each()
+    let base = vi * each
+    let lvl = if mir.levels > 1u32 {
+        pe_math.f32_clamp(roughness / MIRROR_ROUGHEST * (mir.levels - 1u32).to_f32(), 0.0f32, (mir.levels - 1u32).to_f32()).to_u32()
+    } else {
+        0u32
+    }
+    let off = base
+    for l in 0u32..lvl { off += mir.level_texels(l) }
+    let side = (mir.side >> lvl).to_u64()
+    let (face, p) = cube_place(d)
+    let x = pe_math.f32_clamp((p[0u64] + 1.0f32) * 0.5f32 * side.to_f32(), 0.0f32, (side - 1u64).to_f32()).to_u64()
+    let y = pe_math.f32_clamp((p[1u64] + 1.0f32) * 0.5f32 * side.to_f32(), 0.0f32, (side - 1u64).to_f32()).to_u64()
+    let idx = off + (face * side + y) * side + x
+    if idx < kept.cubes.len() { .Some(pe_math.Vec3.from_array(unpack_rgb9e5(kept.cubes[idx]))) } else { .None }
+}
+
+@deterministic
+priv fn tonemap_srgb_u8(c: pe_math.Vec3, exposure: f32) -> [u8; 4] {
+    let e = pe_math.f32_max(exposure, 0.1f32)
+    let map = |v: f32| -> u8 {
+        let x = pe_math.f32_max(v * e, 0.0f32)
+        let tm = x / (1.0f32 + x)
+        let sr = std.f32.sqrt(pe_math.f32_clamp(tm, 0.0f32, 1.0f32))
+        pe_math.f32_clamp(std.f32.round(sr * 255.0f32), 0.0f32, 255.0f32).to_u8()
+    }
+    [map(c.x), map(c.y), map(c.z), 255u8]
+}
+
+@deterministic
+priv fn render_compare_pixel(
+    scene: BakeScene,
+    kept: Kept,
+    part_offsets: [u64],
+    cam: CompareCamera,
+    w: u32,
+    h: u32,
+    px: u32,
+    py: u32,
+    traced_mode: bool,
+    trace_samples: u32,
+    bounces: u32,
+    exposure: f32,
+) -> [u8; 4] {
+    let eye = pe_math.Vec3.from_array(cam.eye)
+    let tgt = pe_math.Vec3.from_array(cam.target)
+    let fwd = tgt.sub(eye).normalize_or_zero()
+    let fwd_ok = if fwd.length_squared() > 0.01f32 { fwd } else { pe_math.Vec3.unit_z().neg() }
+    let up_ref = if std.f32.abs(fwd_ok.y) < 0.99f32 { pe_math.Vec3.unit_y() } else { pe_math.Vec3.unit_x() }
+    let right = fwd_ok.cross(up_ref).normalize()
+    let up = right.cross(fwd_ok).normalize()
+    let aspect = w.to_f32() / h.to_f32()
+    let half_h = std.f32.tan(cam.fov * (pe_math.PI_F32 / 360.0f32))
+    let ndc_x = ((px.to_f32() + 0.5f32) / w.to_f32() * 2.0f32 - 1.0f32) * aspect * half_h
+    let ndc_y = (1.0f32 - (py.to_f32() + 0.5f32) / h.to_f32() * 2.0f32) * half_h
+    let rdir = fwd_ok.add(right.scale(ndc_x)).add(up.scale(ndc_y)).normalize()
+
+    let hit = trace_closest_bvh(scene.compare_bvh, scene.tris.view_of(), eye, rdir, 1.0e-3f32, PT_FAR)
+    if !hit.hit {
+        return tonemap_srgb_u8(eval_scene_sky(scene.env, scene.sky_sh, rdir), exposure)
+    }
+    let tri = scene.tris[hit.tri_idx.to_u64()]
+    let mat = scene.mats[tri.mat_idx.to_u64()]
+    let pos = eye.add(rdir.scale(hit.t))
+    let front = rdir.dot(tri.geo_n) < 0.0f32
+    let gn = if front { tri.geo_n } else { tri.geo_n.neg() }
+    let w0 = 1.0f32 - hit.u - hit.v
+    let n_i = tri.n0.scale(w0).add(tri.n1.scale(hit.u)).add(tri.n2.scale(hit.v)).normalize_or_zero()
+    let n = if n_i.length_squared() > 0.01f32 && n_i.dot(gn) > 0.0f32 { n_i } else { gn }
+
+    let direct = eval_direct_irradiance(scene.compare_bvh, scene.tris.view_of(), scene.mats.view_of(), scene.lamps.view_of(), scene.env, pos, n, gn)
+    let diff_albedo = mat.albedo.scale(1.0f32 - mat.metallic)
+    let color = mat.emission.add(diff_albedo.scale(1.0f32 / pe_math.PI_F32).mul(direct))
+
+    if traced_mode {
+        // Monte Carlo indirect + reflection reference
+        let pseed = pt_hash((py * w + px) ^ 0x51a7_c0deu32)
+        let ns = if trace_samples < 4u32 { 4u32 } else { trace_samples }
+        let ind_sum = pe_math.Vec3.zero()
+        let spec_sum = pe_math.Vec3.zero()
+        let refl = rdir.sub(n.scale(2.0f32 * rdir.dot(n))).normalize()
+        for s in 0u32..ns {
+            let rnd = pt_sobol_pair(s, pseed, 1u32)
+            let d_diff = cosine_hemisphere(n, rnd[0u64], rnd[1u64])
+            let pr = trace_bake_path(
+                scene.bvh, scene.tris.view_of(), scene.mats.view_of(), scene.lamps.view_of(),
+                scene.env, scene.sky_sh, pos.add(gn.scale(pt_nudge(pos))), d_diff, bounces, s, pseed, 2u32,
+            )
+            if !pr.buried { ind_sum = ind_sum.add(pr.radiance) }
+            if mat.metallic > 0.1f32 {
+                let pr_s = trace_bake_path(
+                    scene.bvh, scene.tris.view_of(), scene.mats.view_of(), scene.lamps.view_of(),
+                    scene.env, scene.sky_sh, pos.add(gn.scale(pt_nudge(pos))), refl, bounces, s, pseed ^ 0x1337u32, 2u32,
+                )
+                if !pr_s.buried { spec_sum = spec_sum.add(pr_s.radiance) }
+            }
+        }
+        let inv_s = 1.0f32 / ns.to_f32()
+        color = color.add(diff_albedo.mul(ind_sum.scale(inv_s)))
+        if mat.metallic > 0.1f32 {
+            color = color.add(mat.albedo.scale(mat.metallic).mul(spec_sum.scale(inv_s)))
+        }
+    } else {
+        // Game rendering mode: sample baked lightmap (or air probe for unbaked/moving) + reflection volume
+        let baked_ind = if tri.part_idx != unwrap.NONE_U32 && tri.part_idx.to_u64() < part_offsets.len() {
+            let pidx = tri.part_idx.to_u64()
+            let uv = [
+                tri.uv0[0u64] * w0 + tri.uv1[0u64] * hit.u + tri.uv2[0u64] * hit.v,
+                tri.uv0[1u64] * w0 + tri.uv1[1u64] * hit.u + tri.uv2[1u64] * hit.v,
+            ]
+            sample_baked_part_light(kept, part_offsets[pidx], scene.parts[pidx].block.size, uv, n)
+        } else {
+            sample_baked_air(kept, pos.add(gn.scale(0.05f32)), n)
+        }
+        color = color.add(diff_albedo.mul(baked_ind))
+        if mat.metallic > 0.1f32 {
+            let refl = rdir.sub(n.scale(2.0f32 * rdir.dot(n))).normalize()
+            let env_r = match sample_baked_mirror(scene, kept, pos, refl, mat.roughness) {
+                .Some(c) => c
+                .None => eval_scene_sky(scene.env, scene.sky_sh, refl)
+            }
+            color = color.add(mat.albedo.scale(mat.metallic).mul(env_r))
+        }
+    }
+    tonemap_srgb_u8(color, exposure)
+}
+
+@deterministic
+pub fn render_compare_view(
+    scene: BakeScene,
+    kept: Kept,
+    part_offsets: [u64],
+    cam: CompareCamera,
+    size: [u32; 2],
+    traced_mode: bool,
+    trace_samples: u32,
+    bounces: u32,
+    exposure: f32,
+) -> RgbaImage {
+    let w = size[0u64]
+    let h = size[1u64]
+    let total = w.to_u64() * h.to_u64()
+    let pixels = Vec.filled<[u8; 4]>(total, [0u8, 0u8, 0u8, 255u8])
+    let chunk = w.to_u64()
+    if total >= chunk && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<[u8; 4]>(mut pixels.items.slice_mut(0u64, total), chunk, |row: u64, mut slot: [[u8; 4]]| {
+            let py = row.to_u32()
+            for x in 0u64..slot.len() {
+                slot[x] = render_compare_pixel(scene, kept, part_offsets, cam, w, h, x.to_u32(), py, traced_mode, trace_samples, bounces, exposure)
+            }
+        })
+    } else {
+        for py in 0u32..h {
+            for px in 0u32..w {
+                let idx = py.to_u64() * w.to_u64() + px.to_u64()
+                pixels[idx] = render_compare_pixel(scene, kept, part_offsets, cam, w, h, px, py, traced_mode, trace_samples, bounces, exposure)
+            }
+        }
+    }
+    let data = Vec.with_capacity<u8>(total * 4u64)
+    for i in 0u64..total {
+        let p = pixels[i]
+        data.push(p[0u64]); data.push(p[1u64]); data.push(p[2u64]); data.push(p[3u64])
+    }
+    RgbaImage { width: w, height: h, data: move data }
+}
+
+pub struct WorstCompareResult {
+    pub worst_json: std.json.Value
+    pub sheet_png: Vec<u8>
+}
+
+@deterministic
+priv fn round2(v: f32) -> f64 {
+    std.f64.floor(v.to_f64() * 100.0 + 0.5) / 100.0
+}
+
+/// Selects comparison cameras (opening camera + up to `COMPARE_PLACES` eye-height air probe cameras).
+@deterministic
+pub fn select_bake_compare_cameras(scene: BakeScene, kept: Kept) -> Vec<CompareCamera> {
+    let views = Vec.new<CompareCamera>()
+    if scene.opening_camera is .Some(cam) {
+        views.push(cam)
+    }
+    if kept.air is .Some(air) {
+        let sp = find_spots(air, kept.probes.view_of())
+        let cams = select_cameras(sp.view_of())
+        for i in 0u64..cams.len() { views.push(cams[i]) }
+    }
+    if views.is_empty() {
+        let cx = (scene.lit_bounds[0u64] + scene.lit_bounds[3u64]) * 0.5f32
+        let cy = (scene.lit_bounds[1u64] + scene.lit_bounds[4u64]) * 0.5f32
+        let cz = (scene.lit_bounds[2u64] + scene.lit_bounds[5u64]) * 0.5f32
+        let span = pe_math.f32_max(scene.lit_bounds[3u64] - scene.lit_bounds[0u64], 2.0f32)
+        views.push(CompareCamera { eye: [cx, cy + 1.2f32, cz + span], target: [cx, cy, cz], fov: 70.0f32 })
+    }
+    views
+}
+
+/// Builds the exact `WorstCompareResult` (`worst` JSON + 3-panel framed PNG sheet) from already-rendered
+/// large baked & traced RGBA8 images (used by BOTH real GPU `light-bake-compare` and pure-Venom unit tests).
+@deterministic
+pub fn build_worst_compare_result(
+    best_cam: CompareCamera,
+    view_count: u64,
+    mean_whole: f32,
+    large_baked: RgbaImage,
+    large_traced: RgbaImage,
+) -> WorstCompareResult {
+    let wd = find_worst_square(large_baked, large_traced)
+    let sh = comparison_sheet(large_baked, large_traced, wd.square)
+    let png = encode_png(sh)
+
+    let sq_norm = Vec.with_capacity<std.json.Value>(4u64)
+    let lw = pe_math.f32_max(large_baked.width.to_f32(), 1.0f32)
+    for k in 0u64..4u64 { sq_norm.push(j_f64(round2(wd.square[k].to_f32() / lw))) }
+
+    let w_obj = std.json.object()
+    w_obj.push("camera", best_cam.to_json())
+    w_obj.push("off", j_f64(round2(wd.off)))
+    w_obj.push("picture", j_f64(round2(wd.whole)))
+    w_obj.push("square", j_list(sq_norm))
+    w_obj.push("views", j_u64(view_count))
+    w_obj.push("mean", j_f64(round2(mean_whole)))
+    w_obj.push("note", j_str("Left the game, in the middle the traced picture, right how far apart they are: black is the same, white 48 of 255 or more. A frame marks the worst square. off, picture and mean are such steps for the square, the picture and all views"))
+
+    WorstCompareResult { worst_json: w_obj.finish(), sheet_png: move png }
+}
+
+/// Runs baked-vs-traced comparison across opening camera + up to 8 eye-height probe cameras,
+/// rendering the worst view sheet as PNG (`worst.rs::find` 1:1).
+@deterministic
+pub fn find_worst_comparison(
+    scene: BakeScene,
+    kept: Kept,
+    bounces: u32,
+    exposure: f32,
+    small_size: [u32; 2],
+    large_size: [u32; 2],
+    small_samples: u32,
+    large_samples: u32,
+) -> Option<WorstCompareResult> {
+    let views = select_bake_compare_cameras(scene, kept)
+
+    let offsets = Vec.with_capacity<u64>(kept.blocks.len())
+    let cur_off: u64 = 0u64
+    for i in 0u64..kept.blocks.len() {
+        offsets.push(cur_off)
+        cur_off += kept.part_words(kept.blocks[i].size)
+    }
+
+    let best_i: u64 = 0u64
+    let best_off: f32 = -1.0f32
+    let mean_acc: f32 = 0.0f32
+    for vi in 0u64..views.len() {
+        let g_img = render_compare_view(scene, kept, offsets.view_of(), views[vi], small_size, false, small_samples, bounces, exposure)
+        let t_img = render_compare_view(scene, kept, offsets.view_of(), views[vi], small_size, true, small_samples, bounces, exposure)
+        let d = find_worst_square(g_img, t_img)
+        mean_acc += d.whole
+        if d.off > best_off {
+            best_off = d.off
+            best_i = vi
+        }
+    }
+
+    let game_lg = render_compare_view(scene, kept, offsets.view_of(), views[best_i], large_size, false, large_samples, bounces, exposure)
+    let traced_lg = render_compare_view(scene, kept, offsets.view_of(), views[best_i], large_size, true, large_samples, bounces, exposure)
+    .Some(build_worst_compare_result(views[best_i], views.len(), mean_acc / views.len().to_f32(), game_lg, traced_lg))
 }

@@ -106,9 +106,16 @@ priv fn scene_map(bytes: [u8], mut layer: MaterialLayer, surface: bool, mut coar
 
 /// The mean of texels weighted by their opacity, linear with the square for the curve.
 pub fn mean_color(texels: [u8]) -> [f32; 3] {
+    mean_color_weighted(texels, true)
+}
+
+/// Exact integer accumulation matching `crates/engine/src/surfaces.rs::average(pixels, coverage)`.
+/// When `coverage` is true, weights albedo by alpha so invisible texels never tint indirect lighting.
+@deterministic
+pub fn mean_color_weighted(texels: [u8], coverage: bool) -> [f32; 3] {
     let (sums, weight) = ([0u64; 3], 0u64)
     for i in 0u64..(texels.len() / 4u64) {
-        let covers = texels[i * 4u64 + 3u64].to_u64()
+        let covers: u64 = if coverage { texels[i * 4u64 + 3u64].to_u64() } else { 1u64 }
         for j in 0u64..3u64 {
             let c = texels[i * 4u64 + j].to_u64()
             sums[j] += c * c * covers
@@ -117,6 +124,113 @@ pub fn mean_color(texels: [u8]) -> [f32; 3] {
     }
     let whole = ((if weight == 0u64 { 1u64 } else { weight }) * 65025u64).to_f32()
     [sums[0u64].to_f32() / whole, sums[1u64].to_f32() / whole, sums[2u64].to_f32() / whole]
+}
+
+/// Validates a complete base `coarse.mat` stream against `layers`, matching `crates/art/src/material.rs::check_initial`.
+pub fn check_initial_materials(layers: [MaterialLayer], bytes: [u8]) -> Result<(), ArtError> {
+    let tiles = parse_material_stream(bytes) catch { e => return .Err(e) }
+    if tiles.len() != layers.len() {
+        return .Err(.InvalidData("Missing base material tile"))
+    }
+    let seen = Vec.filled<bool>(MAX_LAYERS, false)
+    for i in 0u64..tiles.len() {
+        let tile = tiles[i]
+        let slot_u = tile.slot.to_u64()
+        if slot_u >= MAX_LAYERS || seen[slot_u] {
+            return .Err(.InvalidData("Expected one matching base tile per material"))
+        }
+        seen[slot_u] = true
+        let found = false
+        for li in 0u64..layers.len() {
+            if layers[li].slot == tile.slot && layers[li].flags == tile.flags {
+                found = true
+                break
+            }
+        }
+        if !found || tile.edge != initial_edge(tile.slot, tile.flags) {
+            return .Err(.InvalidData("Expected one matching base tile per material"))
+        }
+    }
+    .Ok(())
+}
+
+/// Standalone material stream splitter: writes base tile into `coarse`, finer `MAT1` levels to
+/// `materials/{slot}-{edge}.mat`, and every `MVP1` page to `materials/{slot}-v{level}-{x}-{y}.mat`,
+/// returning the validated `MaterialLayer`.
+pub fn cook_surface_files(
+    slot: u32,
+    id: str,
+    flags: u32,
+    stream_bytes: [u8],
+    is_surface: bool,
+    mut coarse: Vec<u8>,
+    mut files: pe_codec.SortedMap<Vec<u8>>,
+) -> Result<MaterialLayer, ArtError> {
+    if slot.to_u64() >= MAX_LAYERS { return .Err(.LimitExceeded("material slot out of range")) }
+    let layer = MaterialLayer.default_slot(slot, id, flags)
+    layer.digest = .Some(pe_codec.digest(stream_bytes))
+    let res = scene_map(stream_bytes, mut layer, is_surface, mut coarse, mut files) catch { e => return .Err(e) }
+    match res {
+        .Ok(_) => .Ok(move layer)
+        .Err(why) => .Err(.InvalidData(why))
+    }
+}
+
+/// Validates a cooked scene's material files (`DetailLayout`, `materials/coarse.mat`, finer `.mat`
+/// tiers, and every `MVP1` virtual tile file) before publishing or streaming.
+pub fn validate_scene_material_files(
+    layers: [MaterialLayer],
+    files: pe_codec.SortedMap<Vec<u8>>,
+) -> Result<(), ArtError> {
+    let _ = DetailLayout.new(layers) catch { e => return .Err(e) }
+    if layers.is_empty() { return .Ok(()) }
+    let .Some(coarse) = files.get_view("materials/coarse.mat") else {
+        return .Err(.InvalidData("missing materials/coarse.mat"))
+    }
+    let _ = check_initial_materials(layers, coarse.view_of())?
+    for i in 0u64..layers.len() {
+        let l = layers[i]
+        // Check standard finer tiles (256, 512) and optional detail tier
+        for ei in 1u64..3u64 {
+            let fname = material_file("", l.slot, EDGES[ei])
+            let .Some(raw) = files.get_view(fname) else {
+                return .Err(.InvalidData("missing ${fname}"))
+            }
+            let ts = parse_material_stream(raw.view_of()) catch { e => return .Err(e) }
+            if ts.len() != 1u64 || ts[0u64].slot != l.slot || ts[0u64].edge != EDGES[ei] || ts[0u64].flags != l.flags {
+                return .Err(.InvalidData("invalid material tile ${fname}"))
+            }
+        }
+        if l.detail_edge is .Some(de) {
+            let fname = material_file("", l.slot, de)
+            let .Some(raw) = files.get_view(fname) else {
+                return .Err(.InvalidData("missing ${fname}"))
+            }
+            let ts = parse_material_stream(raw.view_of()) catch { e => return .Err(e) }
+            if ts.len() != 1u64 || ts[0u64].slot != l.slot || ts[0u64].edge != de || ts[0u64].flags != l.flags {
+                return .Err(.InvalidData("invalid detail tile ${fname}"))
+            }
+        }
+        if l.virtual_edge is .Some(ve) {
+            let expected = vt_pages(ve)
+            let parsed_pages = Vec.with_capacity<VirtualPage>(expected.len())
+            for pi in 0u64..expected.len() {
+                let c = expected[pi]
+                let fname = vt_page_file(l.slot, c.level, c.x, c.y)
+                let .Some(raw) = files.get_view(fname) else {
+                    return .Err(.InvalidData("missing ${fname}"))
+                }
+                let (vp, end) = parse_virtual_page_at(raw.view_of(), 0u64) catch { e => return .Err(e) }
+                if end != raw.len() { return .Err(.InvalidData("trailing bytes in ${fname}")) }
+                parsed_pages.push(move vp)
+            }
+            let checked = check_virtual_pages(parsed_pages.view_of(), l.flags) catch { e => return .Err(e) }
+            if checked != .Some(ve) {
+                return .Err(.InvalidData("virtual pages mismatch for slot ${l.slot}"))
+            }
+        }
+    }
+    .Ok(())
 }
 
 /// Turns the numbers of a model's own textures into slots, and enters what lies over a texture in the

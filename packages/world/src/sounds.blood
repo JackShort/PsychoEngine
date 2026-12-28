@@ -196,6 +196,377 @@ pub fn StepEffects.clone_effects(e: StepEffects) -> StepEffects {
 /// The next tick may have as many sounds as this one.
 pub fn StepEffects.end_tick(mut e: StepEffects) { e.told = 0u64 }
 
+/// A sound scheduled for a future simulation tick (`sample >= (tick + 1) * 800`).
+pub struct DelayedSound {
+    pub due_tick: u32
+    pub offset_samples: u64
+    pub packet: str
+}
+
+/// Authored sound event entry compiled from `game.play.audio.soundEvents`.
+pub struct SoundEventSpec {
+    pub id: str
+    pub cues: Vec<str>
+    pub selection: CueSelectionMode
+    pub gain: f32
+    pub pitch: f32
+}
+
+/// Live audio runtime wired into `Arcade` alongside `SoundTransport`:
+/// supports delayed future-tick sounds, `soundEvents`, `parameters`, continuous graph instances,
+/// and spatial/stop commands.
+pub struct SoundRuntime {
+    pub delayed: Vec<DelayedSound>
+    pub events: pe_codec.SortedMap<SoundEventSpec>
+    pub event_counts: pe_codec.SortedMap<u64>
+    pub param_specs: pe_codec.SortedMap<AudioParameterSpec>
+    pub parameters: pe_codec.SortedMap<f32>
+    pub continuous: Vec<str>
+    pub active_positions: pe_codec.SortedMap<[f32; 3]>
+    pub active_velocities: pe_codec.SortedMap<[f32; 3]>
+    pub seed: u32
+}
+
+pub fn SoundRuntime.new() -> SoundRuntime {
+    SoundRuntime {
+        delayed: Vec.new<DelayedSound>()
+        events: pe_codec.SortedMap.new<SoundEventSpec>()
+        event_counts: pe_codec.SortedMap.new<u64>()
+        param_specs: pe_codec.SortedMap.new<AudioParameterSpec>()
+        parameters: pe_codec.SortedMap.new<f32>()
+        continuous: Vec.new<str>()
+        active_positions: pe_codec.SortedMap.new<[f32; 3]>()
+        active_velocities: pe_codec.SortedMap.new<[f32; 3]>()
+        seed: 1u32
+    }
+}
+
+pub fn SoundRuntime.is_continuous(rt: SoundRuntime, cue: str) -> bool {
+    for i in 0u64..rt.continuous.len() {
+        if rt.continuous[i] == cue { return true }
+    }
+    false
+}
+
+pub fn SoundRuntime.clone_runtime(rt: SoundRuntime) -> SoundRuntime {
+    let del = Vec.with_capacity<DelayedSound>(rt.delayed.len())
+    for i in 0u64..rt.delayed.len() {
+        del.push(DelayedSound {
+            due_tick: rt.delayed[i].due_tick
+            offset_samples: rt.delayed[i].offset_samples
+            packet: rt.delayed[i].packet.clone()
+        })
+    }
+    let evs = pe_codec.SortedMap.new<SoundEventSpec>()
+    for i in 0u64..rt.events.len() {
+        if rt.events.key_at(i) is .Some(k) && rt.events.val_at_view(i) is .Some(s) {
+            let _ = evs.insert(k.to_owned(), SoundEventSpec {
+                id: s.id.clone(), cues: s.cues.clone(), selection: s.selection, gain: s.gain, pitch: s.pitch
+            })
+        }
+    }
+    let cnts = pe_codec.SortedMap.new<u64>()
+    for i in 0u64..rt.event_counts.len() {
+        if rt.event_counts.key_at(i) is .Some(k) && rt.event_counts.val_at_view(i) is .Some(v) {
+            let _ = cnts.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    let pspecs = pe_codec.SortedMap.new<AudioParameterSpec>()
+    for i in 0u64..rt.param_specs.len() {
+        if rt.param_specs.key_at(i) is .Some(k) && rt.param_specs.val_at_view(i) is .Some(v) {
+            let _ = pspecs.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    let params = pe_codec.SortedMap.new<f32>()
+    for i in 0u64..rt.parameters.len() {
+        if rt.parameters.key_at(i) is .Some(k) && rt.parameters.val_at_view(i) is .Some(v) {
+            let _ = params.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    let pos = pe_codec.SortedMap.new<[f32; 3]>()
+    for i in 0u64..rt.active_positions.len() {
+        if rt.active_positions.key_at(i) is .Some(k) && rt.active_positions.val_at_view(i) is .Some(v) {
+            let _ = pos.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    let vel = pe_codec.SortedMap.new<[f32; 3]>()
+    for i in 0u64..rt.active_velocities.len() {
+        if rt.active_velocities.key_at(i) is .Some(k) && rt.active_velocities.val_at_view(i) is .Some(v) {
+            let _ = vel.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    let cont = Vec.with_capacity<str>(rt.continuous.len())
+    for i in 0u64..rt.continuous.len() { cont.push(rt.continuous[i].clone()) }
+    SoundRuntime {
+        delayed: move del, events: move evs, event_counts: move cnts, param_specs: move pspecs
+        parameters: move params, continuous: move cont, active_positions: move pos, active_velocities: move vel, seed: rt.seed
+    }
+}
+
+pub fn SoundRuntime.is_empty(rt: SoundRuntime) -> bool {
+    rt.delayed.is_empty() && rt.parameters.is_empty() && rt.event_counts.is_empty()
+}
+
+/// Compiles `soundEvents` and `parameters` from `game.play.audio` JSON into `SoundRuntime`.
+pub fn SoundRuntime.from_audio_json(audio_json: str, seed: u32) -> SoundRuntime {
+    let rt = SoundRuntime.new()
+    rt.seed = seed
+    let .Ok(v) = json_parse(audio_json) else { return rt }
+    if v.get_view("parameters") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let pv = values[i]
+            let mn = if pv.get_view("min") is .Some(x) { (x.as_f64() ?? 0.0).to_f32() } else { 0.0f32 }
+            let mx = if pv.get_view("max") is .Some(x) { (x.as_f64() ?? 1.0).to_f32() } else { 1.0f32 }
+            let df = if pv.get_view("default") is .Some(x) { (x.as_f64() ?? mn.to_f64()).to_f32() } else { mn }
+            let spec = AudioParameterSpec { default_val: df, min: mn, max: mx }
+            if spec.valid() {
+                let _ = rt.param_specs.insert(keys[i].clone(), spec)
+                let _ = rt.parameters.insert(keys[i].clone(), df)
+            }
+        }
+    }
+    if v.get_view("soundEvents") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let ev = values[i]
+            let cues = Vec.new<str>()
+            if ev.get_view("cues") is .Some(.List { items }) {
+                for j in 0u64..items.len() { if items[j].as_str() is .Some(c) { cues.push(move c) } }
+            } else if ev.get_view("cue") is .Some(cv) {
+                if cv.as_str() is .Some(c) { cues.push(move c) }
+            }
+            if cues.is_empty() { cues.push(keys[i].clone()) }
+            let sel = if ev.get_view("selection") is .Some(sv) {
+                match sv.as_str() ?? "sequential" {
+                    "random" => CueSelectionMode.Random
+                    "shuffle" => CueSelectionMode.Shuffle
+                    _ => CueSelectionMode.Sequential
+                }
+            } else { CueSelectionMode.Sequential }
+            let gain = if ev.get_view("gain") is .Some(x) { (x.as_f64() ?? 1.0).to_f32() } else { 1.0f32 }
+            let pitch = if ev.get_view("pitch") is .Some(x) { (x.as_f64() ?? 1.0).to_f32() } else { 1.0f32 }
+            let _ = rt.events.insert(keys[i].clone(), SoundEventSpec {
+                id: keys[i].clone(), cues: move cues, selection: sel, gain, pitch
+            })
+        }
+    }
+    if v.get_view("graphs") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if values[i].get_view("continuous") is .Some(.Bool { value: true }) {
+                if !rt.is_continuous(keys[i]) { rt.continuous.push(keys[i].clone()) }
+            }
+        }
+    }
+    if v.get_view("cues") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if values[i].get_view("graph") is .Some(.Str { value: gname }) {
+                if rt.is_continuous(gname) && !rt.is_continuous(keys[i]) {
+                    rt.continuous.push(keys[i].clone())
+                }
+            }
+        }
+    }
+    rt
+}
+
+/// Emits any delayed sounds scheduled for `tick`.
+pub fn SoundRuntime.advance_delayed(mut rt: SoundRuntime, tick: u32, mut events: Vec<SimEvent>) {
+    if rt.delayed.is_empty() { return }
+    let kept = Vec.with_capacity<DelayedSound>(rt.delayed.len())
+    for i in 0u64..rt.delayed.len() {
+        let d = rt.delayed[i]
+        if d.due_tick <= tick {
+            events.push(SimEvent.new(tick, "audio", d.packet.clone()))
+        } else {
+            kept.push(DelayedSound { due_tick: d.due_tick, offset_samples: d.offset_samples, packet: d.packet.clone() })
+        }
+    }
+    rt.delayed = move kept
+}
+
+/// Encodes live audio parameters as JSON for scripts (`VALUE_SOUND_PARAMETERS`).
+pub fn SoundRuntime.parameters_json(rt: SoundRuntime) -> str {
+    let jb = JsonBuf.with_capacity(64u64)
+    jb.push_byte(123u8)
+    for i in 0u64..rt.parameters.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if rt.parameters.key_at(i) is .Some(k) && rt.parameters.val_at_view(i) is .Some(v) {
+            jb.push_key(k)
+            jb.push_f32(v.to_owned())
+        }
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Full runtime sound dispatch used inside `Arcade` ticks: supports delayed `sample`,
+/// `soundEvents`, `parameters`, `stop`, `move`, `velocity`, and `spatial` in addition to
+/// standard cues and named `SoundTransport` cursors.
+pub fn StepEffects.tell_with_runtime(
+    mut e: StepEffects,
+    tick: u32,
+    sources: SoundSources,
+    mut named: SoundTransport,
+    mut rt: SoundRuntime,
+    mut events: Vec<SimEvent>,
+) -> Result<(), str> {
+    for i in 0u64..e.sounds.len() {
+        if e.sounds[i].given is .None && !e.sounds[i].is_valid() { return .Err("invalid sound cue") }
+    }
+    e.told += e.sounds.len()
+    if e.told > MAX_SOUNDS_PER_TICK { return .Err("over 32 scheduled sounds in one tick") }
+    for i in 0u64..e.sounds.len() {
+        if e.sounds[i].given is .Some(text) {
+            let emitted = carry_out_order_full(text, tick, sources, mut named, mut rt)?
+            if emitted is .Some(news) {
+                events.push(SimEvent.new(tick, "audio", news))
+            }
+            continue
+        }
+        let packet = e.sounds[i].packet()
+        if packet.len() > MAX_SOUND_TEXT { return .Err("invalid sound cue") }
+        events.push(SimEvent.new(tick, "audio", packet))
+    }
+    e.sounds.clear()
+    for i in 0u64..e.signals.len() {
+        let s = e.signals[i]
+        if !valid_id(s.kind) { return .Err("invalid game event") }
+        events.push(SimEvent.new(tick, "game.${s.kind}", s.detail_json))
+    }
+    e.signals.clear()
+    .Ok(())
+}
+
+priv fn carry_out_order_full(
+    text: str,
+    tick: u32,
+    sources: SoundSources,
+    mut named: SoundTransport,
+    mut rt: SoundRuntime,
+) -> Result<Option<str>, str> {
+    let order = GivenSound.read(text)?
+    // Check for future-tick `sample` first
+    let base = tick.to_f64() * TICK_SAMPLES
+    let delayed_due: Option<(u32, u64)> = .None
+    if order.has("sample") {
+        let n = order.take_count("sample") ?? -1.0f64
+        if order.has("offsetSamples") { return .Err("choose sample or offsetSamples") }
+        if !(n >= base && n <= base + 1440000.0f64) { return .Err("sample must be within 30 seconds of this tick") }
+        if n >= base + TICK_SAMPLES {
+            let due_t = std.f64.floor(n / TICK_SAMPLES).to_u32()
+            let off = (n - due_t.to_f64() * TICK_SAMPLES).to_u64()
+            delayed_due = .Some((due_t, off))
+        } else {
+            let off = (n - base).to_u64()
+            if off != 0u64 { order.rows.push(("offsetSamples", std.json.Value.from_u64(off))) }
+        }
+    }
+    // Parameter write: `{"parameter":"tension","value":0.8}`
+    if order.has("parameter") {
+        let v = order.value()
+        let name = if v.get_view("parameter") is .Some(pv) { pv.as_str() ?? "" } else { "" }
+        if !valid_id(name) { return .Err("invalid audio parameter name") }
+        let val = if v.get_view("value") is .Some(vv) { (vv.as_f64() ?? std.f64.NAN).to_f32() } else { std.f32.NAN }
+        if !std.f32.is_finite(val) { return .Err("audio parameter value must be finite") }
+        if rt.param_specs.get_view(name) is .Some(sp) {
+            if !sp.accepts(val) { return .Err("audio parameter ${name} out of range") }
+        }
+        let _ = rt.parameters.insert(name.clone(), val)
+        return .Ok(.Some(order.text()?))
+    }
+    // Stop command: `{"stop":"wind"}`
+    if order.has("stop") {
+        let v = order.value()
+        let target = if v.get_view("stop") is .Some(sv) { sv.as_str() ?? "" } else { "" }
+        if !valid_id(target) { return .Err("invalid sound stop target") }
+        return .Ok(.Some(order.text()?))
+    }
+    // Spatial movement/velocity/spatial updates
+    if order.has("move") || order.has("velocity") || order.has("spatial") {
+        let v = order.value()
+        let id = if v.get_view("instance") is .Some(iv) { iv.as_str() ?? "" } else if v.get_view("cue") is .Some(cv) { cv.as_str() ?? "" } else { "spatial" }
+        if v.get_view("move") is .Some(.List { items }) && items.len() == 3u64 {
+            let p: [f32; 3] = [(items[0u64].as_f64() ?? 0.0).to_f32(), (items[1u64].as_f64() ?? 0.0).to_f32(), (items[2u64].as_f64() ?? 0.0).to_f32()]
+            let _ = rt.active_positions.insert(id.clone(), p)
+        }
+        if v.get_view("velocity") is .Some(.List { items }) && items.len() == 3u64 {
+            let vel: [f32; 3] = [(items[0u64].as_f64() ?? 0.0).to_f32(), (items[1u64].as_f64() ?? 0.0).to_f32(), (items[2u64].as_f64() ?? 0.0).to_f32()]
+            let _ = rt.active_velocities.insert(id.clone(), vel)
+        }
+        return .Ok(.Some(order.text()?))
+    }
+    // Authored soundEvent: `{"event":"steps", ...}`
+    if order.has("event") {
+        let v = order.value()
+        let ev_name = if v.get_view("event") is .Some(ev) { ev.as_str() ?? "" } else { "" }
+        if !valid_id(ev_name) { return .Err("invalid sound event") }
+        let count = rt.event_counts.get_cloned(ev_name) ?? 0u64
+        let chosen_cue = ev_name.clone()
+        if rt.events.get_view(ev_name) is .Some(spec) {
+            let ac = AudioCue {
+                id: spec.id.clone(), bus: .Sfx, clips: spec.cues.clone(), selection: spec.selection
+                gain: spec.gain, pitch: spec.pitch, range: 30.0f32, priority: 1u8, max_instances: 8u32, looping: false
+            }
+            if select_cue_clip(ac, count, rt.seed) is .Some(c) { chosen_cue = move c }
+        }
+        let _ = rt.event_counts.insert(ev_name.clone(), count + 1u64)
+        order.rows.push(("cue", std.json.Value.Str { value: move chosen_cue }))
+        let pkt = order.text()?
+        if delayed_due is .Some((due_t, off)) {
+            if off != 0u64 { order.rows.push(("offsetSamples", std.json.Value.from_u64(off))) }
+            rt.delayed.push(DelayedSound { due_tick: due_t, offset_samples: off, packet: order.text()? })
+            return .Ok(.None)
+        }
+        return .Ok(.Some(move pkt))
+    }
+    // Continuous graph instance start (`{"cue":"hum","instance":"h",...}`) bypasses `SoundTransport`
+    // and emits straight into the `"audio"` log (`origin/main:crates/world/src/audio/events.rs:321`).
+    let cue_name = ""
+    for i in 0u64..order.rows.len() {
+        if order.rows[i].0 == "cue" && order.rows[i].1.as_str() is .Some(cn) { cue_name = cn; break }
+    }
+    if !cue_name.is_empty() && rt.is_continuous(cue_name) {
+        let inst = ""
+        for i in 0u64..order.rows.len() {
+            if order.rows[i].0 == "instance" && order.rows[i].1.as_str() is .Some(iv) { inst = iv; break }
+        }
+        if !valid_id(inst) || inst == "constructor" || inst == "prototype" || order.has("action") {
+            return .Err("continuous graph requires a named instance")
+        }
+        if delayed_due is .Some((due_t, off)) {
+            if off != 0u64 { order.rows.push(("offsetSamples", std.json.Value.from_u64(off))) }
+            if rt.delayed.len() >= 256u64 { return .Err("delayed sound queue full") }
+            rt.delayed.push(DelayedSound { due_tick: due_t, offset_samples: off, packet: order.text()? })
+            return .Ok(.None)
+        }
+        let start = order.take_start(tick)?
+        if start != 0u64 { order.rows.push(("offsetSamples", std.json.Value.from_u64(start))) }
+        return .Ok(.Some(order.text()?))
+    }
+    // Tracked named sound cursor (finite WAV / finite graph with imported duration metadata)
+    if order.has("instance") {
+        if !(delayed_due is .None) || order.has("offsetSamples") {
+            return .Err("tracked cursor commands use whole ticks")
+        }
+        let news = named.command(sources, tick, order.value())?
+        return .Ok(.Some(move news))
+    }
+    // Regular cue (immediate or delayed)
+    let is_cue = false
+    for i in 0u64..order.rows.len() {
+        if order.rows[i].0 == "cue" && order.rows[i].1.as_str() is .Some(cue) { is_cue = valid_id(cue) }
+    }
+    if !is_cue { return .Err("invalid sound cue") }
+    if delayed_due is .Some((due_t, off)) {
+        if off != 0u64 { order.rows.push(("offsetSamples", std.json.Value.from_u64(off))) }
+        if rt.delayed.len() >= 256u64 { return .Err("delayed sound queue full") }
+        rt.delayed.push(DelayedSound { due_tick: due_t, offset_samples: off, packet: order.text()? })
+        return .Ok(.None)
+    }
+    let start = order.take_start(tick)?
+    if start != 0u64 { order.rows.push(("offsetSamples", std.json.Value.from_u64(start))) }
+    .Ok(.Some(order.text()?))
+}
+
 /// Writes what has gathered into the log, the sounds first, and carries out what it says about named sounds. An
 /// error stops the whole tick.
 pub fn StepEffects.tell(

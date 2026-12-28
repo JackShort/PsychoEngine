@@ -1,6 +1,6 @@
 /// Unified simulation runtime (`CrowdsState` + `CrowdsSimPlugin: pe_plugin.SimPlugin` +
 /// canonical `PECR` v1 `PluginState` snapshot/restore/digest + compiler-checked `@world_coord`
-/// floating-origin `shift` + all 40 Psychoscript commands & queries).
+/// floating-origin `shift` + all 40 script commands & queries).
 /// 1:1 port of `plugins/crowds/src/sim.rs` (`f51dca77f`).
 /// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
 namespace pe_crowds
@@ -1353,6 +1353,29 @@ pub fn crowds_restore_bytes(mut s: CrowdsState, data: [u8]) fails { CrowdsError 
     steer_rebuild_derived(mut s)
 }
 
+pub fn CrowdsState.clone_state(s: CrowdsState) -> CrowdsState {
+    let bytes = crowds_snapshot_bytes(s)
+    let out = CrowdsState.from_project(CrowdProjectView.empty(), CrowdsConfig.default(), s.world_seed) catch {
+        _ => return CrowdsState {
+            tick: s.tick, world_seed: s.world_seed, config: s.config.duplicate(),
+            max_members: s.max_members, max_groups: s.max_groups, max_points: s.max_points,
+            sequence: s.sequence, token: s.token, ids: Vec.new<u32>(),
+            reports: Vec.new<ContactReport>(), members: Vec.new<Member>(),
+            groups: Vec.new<Group>(), offsets: Vec.new<Offset>(),
+            points: Vec.new<InteractionPoint>(), obstacles: Vec.new<ObstacleReg>(),
+            planner: Planner.with_capacities(1u64, 1u64, 1u64, 1u32),
+            district: District.with_capacities(1u64, 1u64, 1u64, 1u32),
+            events: Vec.new<CrowdEvent>(), anchor: CrowdsWorldAnchor.zero(),
+            grid: SpatialGrid.default(), gpu_figures: Vec.new<[f32; 4]>(),
+            gpu_district: Vec.new<[f32; 4]>(), gpu_draw_rows: Vec.new<u32>(),
+            gpu_generation: s.gpu_generation,
+        }
+    }
+    let _ = try crowds_restore_bytes(mut out, bytes.view_of())
+    out.gpu_generation = s.gpu_generation
+    out
+}
+
 impl pe_plugin.PluginState for CrowdsState {
     fn snapshot(s: Self) -> Vec<u8> {
         crowds_snapshot_bytes(s)
@@ -1366,7 +1389,7 @@ impl pe_plugin.PluginState for CrowdsState {
 }
 
 // ============================================================================
-// JSON Argument Extractors & All 40 Psychoscript Commands & Queries
+// JSON Argument Extractors & All 40 Script Commands & Queries
 // ============================================================================
 
 priv fn arg_u32(args: std.json.Value, key: str, def: Option<u32>, lo: u32, hi: u32) -> u32 fails { CrowdsError } {
@@ -1414,66 +1437,66 @@ priv fn arg_opt_str(args: std.json.Value, key: str) -> Option<str> fails { Crowd
 priv fn arg_vec2(args: std.json.Value, key: str, def: Option<[f32; 2]>, lo: f32, hi: f32) -> [f32; 2] fails { CrowdsError } {
     let val = match jget(args, key) {
         .Some(v) => if v is .Null {
-            match def { .Some(d) => return d, .None => fail crowds_err("missing required vector ${key}") }
+            match def { .Some(d) => return d, .None => fail crowds_err("missing required vector parameter ${key}") }
         } else { v }
-        .None => match def { .Some(d) => return d, .None => fail crowds_err("missing required vector ${key}") }
+        .None => match def { .Some(d) => return d, .None => fail crowds_err("missing required vector parameter ${key}") }
     }
     match val {
         .List { items } => {
-            if items.len() != 2u64 { fail crowds_err("${key} must have 2 elements") }
+            if items.len() != 2u64 { fail crowds_err("${key} must be a 2-element numeric array") }
             let out: [f32; 2] = [0.0f32; 2]
             for i in 0u64..2u64 {
-                let .Some(f) = j_as_f64(items[i]) else { fail crowds_err("${key}[${i}] must be numeric") }
-                if f < lo.to_f64() || f > hi.to_f64() { fail crowds_err("${key}[${i}] out of range") }
+                let .Some(f) = j_as_f64(items[i]) else { fail crowds_err("${key}[${i}] must be within [${lo}, ${hi}]") }
+                if !std.f64.is_finite(f) || f < lo.to_f64() || f > hi.to_f64() { fail crowds_err("${key}[${i}] must be within [${lo}, ${hi}]") }
                 out[i] = canon_f32(f.to_f32())
             }
             out
         }
-        _ => fail crowds_err("${key} must be a 2-element array")
+        _ => fail crowds_err("${key} must be a 2-element numeric array")
     }
 }
 
 priv fn arg_vec3(args: std.json.Value, key: str, def: Option<[f32; 3]>, lo: f32, hi: f32) -> [f32; 3] fails { CrowdsError } {
     let val = match jget(args, key) {
         .Some(v) => if v is .Null {
-            match def { .Some(d) => return d, .None => fail crowds_err("missing required vector ${key}") }
+            match def { .Some(d) => return d, .None => fail crowds_err("missing required vector parameter ${key}") }
         } else { v }
-        .None => match def { .Some(d) => return d, .None => fail crowds_err("missing required vector ${key}") }
+        .None => match def { .Some(d) => return d, .None => fail crowds_err("missing required vector parameter ${key}") }
     }
     match val {
         .List { items } => {
-            if items.len() != 3u64 { fail crowds_err("${key} must have 3 elements") }
+            if items.len() != 3u64 { fail crowds_err("${key} must be a 3-element numeric array") }
             let out: [f32; 3] = ZERO
             for i in 0u64..3u64 {
-                let .Some(f) = j_as_f64(items[i]) else { fail crowds_err("${key}[${i}] must be numeric") }
-                if f < lo.to_f64() || f > hi.to_f64() { fail crowds_err("${key}[${i}] out of range") }
+                let .Some(f) = j_as_f64(items[i]) else { fail crowds_err("${key}[${i}] must be within [${lo}, ${hi}]") }
+                if !std.f64.is_finite(f) || f < lo.to_f64() || f > hi.to_f64() { fail crowds_err("${key}[${i}] must be within [${lo}, ${hi}]") }
                 out[i] = canon_f32(f.to_f32())
             }
             out
         }
-        _ => fail crowds_err("${key} must be a 3-element array")
+        _ => fail crowds_err("${key} must be a 3-element numeric array")
     }
 }
 
 priv fn arg_vec4(args: std.json.Value, key: str, def: Option<[f32; 4]>, lo: f32, hi: f32) -> [f32; 4] fails { CrowdsError } {
     let val = match jget(args, key) {
         .Some(v) => if v is .Null {
-            match def { .Some(d) => return d, .None => fail crowds_err("missing required vector ${key}") }
+            match def { .Some(d) => return d, .None => fail crowds_err("missing required vector parameter ${key}") }
         } else { v }
-        .None => match def { .Some(d) => return d, .None => fail crowds_err("missing required vector ${key}") }
+        .None => match def { .Some(d) => return d, .None => fail crowds_err("missing required vector parameter ${key}") }
     }
     match val {
         .List { items } => {
-            if items.len() != 4u64 { fail crowds_err("${key} must have 4 elements") }
+            if items.len() != 4u64 { fail crowds_err("${key} must be a 4-element numeric array") }
             let out: [f32; 4] = [0.0f32; 4]
             for i in 0u64..4u64 {
-                let .Some(f) = j_as_f64(items[i]) else { fail crowds_err("${key}[${i}] must be numeric") }
-                if f < lo.to_f64() || f > hi.to_f64() { fail crowds_err("${key}[${i}] out of range") }
+                let .Some(f) = j_as_f64(items[i]) else { fail crowds_err("${key}[${i}] must be within [${lo}, ${hi}]") }
+                if !std.f64.is_finite(f) || f < lo.to_f64() || f > hi.to_f64() { fail crowds_err("${key}[${i}] must be within [${lo}, ${hi}]") }
                 out[i] = canon_f32(f.to_f32())
             }
             out
         }
-        _ => fail crowds_err("${key} must be a 4-element array")
+        _ => fail crowds_err("${key} must be a 4-element numeric array")
     }
 }
 
@@ -1677,7 +1700,7 @@ priv fn CrowdsState.handle_join_or_replace(
     ack_ok(group)
 }
 
-/// Dispatches all 26 Psychoscript runtime commands (`sim.rs::execute_command`).
+/// Dispatches all 26 script runtime commands (`sim.rs::execute_command`).
 pub fn CrowdsState.execute_command(
     mut s: CrowdsState,
     method: str,
@@ -1994,7 +2017,7 @@ pub fn CrowdsState.execute_command(
     ack_to_json(ans, s.tick)
 }
 
-/// Dispatches all 14 Psychoscript read-only queries (`sim.rs::execute_query`).
+/// Dispatches all 14 script read-only queries (`sim.rs::execute_query`).
 pub fn CrowdsState.execute_query(s: CrowdsState, method: str, args: std.json.Value) -> std.json.Value fails { CrowdsError } {
     let max_g = s.max_groups.to_u32()
     let max_m = s.max_members.to_u32()
@@ -2056,7 +2079,7 @@ pub fn CrowdsState.execute_query(s: CrowdsState, method: str, args: std.json.Val
     fail crowds_err("unknown plugin query crowds.${method}")
 }
 
-/// Complete list of all 40 Psychoscript methods (26 commands + 14 queries) matching `sim.rs::script_schema`.
+/// Complete list of all 40 script methods (26 commands + 14 queries) matching `sim.rs::script_schema`.
 pub const SCRIPT_COMMANDS: [str; 26] = [
     "motor", "configure", "steering", "formation", "offsets", "gate", "move", "stop",
     "pause", "goal", "join", "replace", "interactionPoint", "reserve", "release", "surface",

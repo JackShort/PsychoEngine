@@ -1,0 +1,38 @@
+namespace pe_modeler
+
+test "parts library imports skip prose, pin the transitive closure, and survive removal" {
+    let program=r###"pub fn model() needs { Recipe } {
+    // let ignored = use("nothing")
+    let example = "use(\"other\")"
+    let literal = r#"use("prose")"#
+    let fixtures = use("stock@1")
+    part("front",fixtures.door())
+    part("table",use("stock@1.0.0").leg())
+}"###
+    let books=Map.new<str,PartLibrary>()
+    let _=books.insert("stock",read_part_library(STOCK_SOURCE)?)
+    let pins=Map.new<str,std.json.Value>()
+    let made=library_program(program,books,pins,[])?
+    assert made.pins.len()==1
+    let .Some(pin)=made.pins.get_view("stock") else {assert false;return}
+    let source=text_arg(pin,"source") ?? ""
+    assert source.contains("fn Stock.door(") && source.contains("fn Stock.lever(")
+    assert source.contains("fn Stock.leg(") && !source.contains("fn Stock.bolt(")
+    assert made.source.contains("let fixtures = (Stock {})")
+    assert made.source.contains("use(\"nothing\")")
+    let bare=Map.new<str,PartLibrary>()
+    let kept=library_program(program,bare,made.pins,[])?
+    assert made.source==kept.source
+    let changed=program.replace(".door()",".hinge()")
+    let new_book=read_part_library(STOCK_SOURCE.replace("1.0.0","1.1.0"))?
+    let _=books.insert("stock",move new_book)
+    let latest=changed.replace("stock@1.0.0","stock@1")
+    let result=try library_program(latest,books,made.pins,[])
+    assert result is .Err(.Refused {code,details,..}) && code=="unknown_entry" && details.contains("update:")
+    let moved=library_program(latest,books,made.pins,["stock"])?
+    assert moved.source.contains("fn Stock.hinge(") && !moved.source.contains("fn Stock.lever(")
+    let .Some(next)=moved.pins.get_view("stock") else {assert false;return}
+    let combined=library_union(source,text_arg(next,"source") ?? "")?
+    let joined=read_part_library(combined)?
+    assert library_names(joined)==["door","hinge","leg","lever"]
+}

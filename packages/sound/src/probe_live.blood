@@ -1,0 +1,278 @@
+/// The stream measures what is heard in the game. The observer owns all its time
+/// and voice state, so even a network clock that rewinds leaves simulation untouched.
+namespace sound
+
+priv struct ProbeVoice {
+    name: str
+    voice: str
+    replaced: bool = false
+    stopped: bool = false
+    start: u64
+    end: u64
+    at: Bv3
+    velocity: Bv3
+    epoch: u64
+    source: BankResolvedSource
+    last: Option<u64> = .None
+}
+
+priv fn ProbeVoice.point(s: ProbeVoice, sample: u64) -> Bv3 {
+    s.at.add(s.velocity.mul(sample.saturating_sub(s.epoch).to_f32() / BANK_HZ))
+}
+
+priv fn probe_point(v: std.json.Value, key: str) -> Option<Bv3> {
+    let .Some(p) = vec3_of(v, key) else { return .None }
+    .Some(bv3(p[0u64].to_f32(), p[1u64].to_f32(), p[2u64].to_f32()))
+}
+
+priv fn probe_event(packet: std.json.Value) -> bool {
+    let .Object { keys, values } = packet else { return false }
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        let v = values[i]
+        if key == "cue" {
+            if v.as_str() is .None { return false }
+        } else if key == "offsetSamples" {
+            if v.as_u64() is .None || (v.as_u64() ?? 0u64) > 0xffffffffu64 { return false }
+        } else if key == "id" || key == "instance" || key == "stop" || key == "parameter" || key == "bus" || key == "move" {
+            if !(v is .Null) && v.as_str() is .None { return false }
+            if key == "bus" && v.as_str() is .Some(bus)
+                && bus != "music" && bus != "ambient" && bus != "effects" && bus != "dialogue" && bus != "ui" { return false }
+        } else if key == "value" || key == "gain" || key == "pitch" || key == "range" {
+            if !(v is .Null) && v.as_f64() is .None { return false }
+        } else if key == "sample" || key == "tick" || key == "priority" {
+            if !(v is .Null) && v.as_u64() is .None { return false }
+            if key == "tick" && (v.as_u64() ?? 0u64) > 0xffffffffu64 { return false }
+            if key == "priority" && (v.as_u64() ?? 0u64) > 255u64 { return false }
+        } else if key == "at" || key == "velocity" {
+            if !(v is .Null) && probe_point(packet, key) is .None { return false }
+        } else if key == "spatial" {
+            if !(v is .Null) && probe_check_fields(v, ["panning","distance","air","doppler","occlusion","reverb"]) is .Err(_) { return false }
+        } else if key == "window" {
+            if v is .Null { continue }
+            if probe_check_fields(v, ["sourceSample","rate","loop","untilSample"]) is .Err(_) { return false }
+            if sound_number(v, "sourceSample") is .None || sound_number(v, "rate") is .None
+                || sound_part(v, "untilSample").as_u64() is .None { return false }
+            if v.get_view("loop") is .Some(flag) && !(flag is .Bool { .. }) { return false }
+        } else { return false }
+    }
+    true
+}
+
+pub struct ProbeRow {
+    pub voice: str
+    pub sample: u64
+    pub obstruction: [f32; 4]
+    pub diffraction: Option<BankDiffractionPath>
+}
+
+pub struct LiveProbe {
+    scene: Option<BankScene>
+    rooms: Option<RoomTracker>
+    sources: Vec<ProbeVoice> = []
+    clock: u32 = 0u32
+    pub rays: u64 = 0u64
+    pub measured: u64 = 0u64
+    pub deferred: u64 = 0u64
+    pub peak: u32 = 0u32
+}
+
+pub fn LiveProbe.new(bank: GraphBank) -> Option<LiveProbe> {
+    let scene: Option<BankScene> = if bank.probe_settings.enabled { BankScene.new(bank.routing) } else { .None }
+    let rooms = RoomTracker.new(bank.routing.zones.view_of())
+    if scene is .None && rooms is .None { return .None }
+    .Some(LiveProbe { scene: move scene, rooms: move rooms })
+}
+
+pub fn LiveProbe.jump(mut p: LiveProbe, bank: GraphBank) {
+    p.sources.clear()
+    p.scene = if bank.probe_settings.enabled { BankScene.new(bank.routing) } else { .None }
+    p.rooms = RoomTracker.new(bank.routing.zones.view_of())
+    p.clock = 0u32
+    p.rays = 0u64
+    p.measured = 0u64
+    p.deferred = 0u64
+    p.peak = 0u32
+}
+
+priv fn LiveProbe.discard(mut p: LiveProbe, sample: u64) {
+    let i = p.sources.len()
+    while i > 0u64 {
+        i -= 1u64
+        if p.sources[i].end <= sample { let _ = p.sources.remove(i) catch { _ => return } }
+    }
+}
+
+priv fn LiveProbe.observe(mut p: LiveProbe, bank: GraphBank, row: std.json.Value, tick: u32) {
+    let .Some(e) = row.get_view("packet") else { return }
+    if !probe_event(e) { return }
+    let event_tick = sound_part(row, "tick").as_u64() ?? tick.to_u64()
+    let offset = sound_part(e, "offsetSamples").as_u64() ?? 0u64
+    let sample = event_tick.saturating_mul(SAMPLES_PER_TICK).saturating_add(offset)
+    let at = probe_point(e, "at")
+    let velocity = probe_point(e, "velocity") ?? bv3_zero()
+    if sound_text(e, "move") is .Some(id) {
+        for i in 0u64..p.sources.len() {
+            if p.sources[i].name == id && !p.sources[i].replaced {
+                let point = at ?? p.sources[i].point(sample)
+                p.sources[i].at = point
+                p.sources[i].velocity = velocity
+                p.sources[i].epoch = sample
+            }
+        }
+        return
+    }
+    if sound_text(e, "stop") is .Some(id) {
+        for i in 0u64..p.sources.len() {
+            if p.sources[i].name == id && !p.sources[i].replaced {
+                p.sources[i].stopped = true
+                p.sources[i].end = std.num.min(p.sources[i].end, sample.saturating_add(48000u64))
+            }
+        }
+        return
+    }
+    let .Some(cue) = sound_text(e, "cue") else { return }
+    let .Some(bi) = bank.find_binding(cue) else { return }
+    let bind = bank.bindings[bi]
+    let .Some(pi) = bank.find_plan(bind.graph) else { return }
+    let plan = bank.plans[pi]
+    let one_shot = sound_text(row, "voice")
+    if !plan.continuous && one_shot is .None { return }
+    let name = if plan.continuous { (sound_text(e, "instance") ?? cue).clone() } else { (one_shot ?? "").clone() }
+    let voice = (one_shot ?? name).clone()
+    let .Ok(emitter) = BankEmitter.parse(sound_part(e, "spatial")) else { return }
+    if p.sources.len() >= 256u64 { p.discard(sample) }
+    let k = p.sources.len()
+    while k > 0u64 {
+        k -= 1u64
+        if p.sources[k].voice == voice {
+            let _ = p.sources.remove(k) catch { _ => return }
+        } else if p.sources[k].name == name {
+            p.sources[k].replaced = true
+            if !p.sources[k].stopped { p.sources[k].end = std.num.min(p.sources[k].end, sample) }
+        }
+    }
+    let .Some(origin) = at else { return }
+    let .Some(spatial) = bank.routing.spatial else { return }
+    let range = (sound_number(e, "range") ?? bind.range.to_f64()).to_f32()
+    let source = spatial.resolve_source(emitter.over(bind.spatial), range)
+    if source.occlusion == 0.0f32 { return }
+    if p.sources.len() >= 256u64 {
+        for i in 0u64..p.sources.len() {
+            if p.sources[i].replaced { let _ = p.sources.remove(i) catch { _ => return }; break }
+        }
+        if p.sources.len() >= 256u64 { return }
+    }
+    let pitch = std.f32.clamp((sound_number(e, "pitch") ?? 1.0f64).to_f32() * bind.pitch, 0.22f32, 4.0f32)
+    let end = if plan.continuous { 0xffffffffffffffffu64 }
+        else { sample.saturating_add((plan.samples.to_f64() / pitch.to_f64() * 2.0f64).to_u64() + SAMPLES_PER_TICK) }
+    p.sources.push(ProbeVoice { name: move name, voice: move voice, start: sample, end, at: origin, velocity, epoch: sample, source })
+}
+
+@derive(Copy)
+priv struct ProbeDue {
+    idx: u64
+    key: u64
+    sample: u64
+    at: Bv3
+}
+
+priv fn LiveProbe.due(p: LiveProbe, now: u64, ear: Bv3) -> Vec<ProbeDue> {
+    let due = Vec.new<ProbeDue>()
+    let next = now.saturating_add(SAMPLES_PER_TICK)
+    for i in 0u64..p.sources.len() {
+        let s = p.sources[i]
+        let sample = std.num.max(now, s.start)
+        if s.start >= next || s.end <= sample { continue }
+        let at = s.point(sample)
+        if s.source.distance.gain(at.sub(ear).length(), s.source.range) < 0.001f32 { continue }
+        let key = if s.last is .Some(t) { t.saturating_add(1u64) } else { 0u64 }
+        let row = ProbeDue { idx: i, key, sample, at }
+        let pos = due.len()
+        due.push(row)
+        while pos > 0u64 && due[pos - 1u64].key > key {
+            due[pos] = due[pos - 1u64]
+            pos -= 1u64
+        }
+        due[pos] = row
+    }
+    move due
+}
+
+priv fn LiveProbe.trace(mut p: LiveProbe, bank: GraphBank, game: world.Arcade, now: u64, ear: Bv3, shift: Bv3) -> Result<Vec<ProbeRow>, str> {
+    let due = p.due(now, ear)
+    if due.is_empty() { return .Ok([]) }
+    let .Some(scene) = p.scene else { return .Ok([]) }
+    let cfg = bank.probe_settings
+    let q = game.physics.query_index()
+    let x = ProbeTrace { shift }
+    let rows = Vec.with_capacity<ProbeRow>(due.len())
+    for i in 0u64..due.len() {
+        let d = due[i]
+        let route = scene.route(d.at, ear)
+        let legs = if route is .Some(path) { std.num.max(path.hops.to_u32(), 1u32) + 1u32 } else { 0u32 }
+        if x.rays > 0u32 && x.rays + cfg.rays + legs > cfg.budget {
+            p.deferred += 1u64
+            continue
+        }
+        let (direct, blocker) = x.direct(q, game.physics, game.terrain, cfg, ear, d.at)?
+        let bent = if route is .Some(path) { x.bent(q, game.physics, game.terrain, cfg, ear, d.at, path)? } else { ProbeMaterial {} }
+        let diffraction: Option<BankDiffractionPath> = .None
+        if cfg.diffraction && route is .None && direct.pass < 0.999f32 && blocker is .Some(id) {
+            diffraction = x.diffract(q, game.physics, game.terrain, cfg, ear, d.at, id)?
+        }
+        p.sources[d.idx].last = .Some(now)
+        rows.push(ProbeRow {
+            voice: p.sources[d.idx].voice.clone(), sample: d.sample
+            obstruction: [direct.pass, direct.hz, bent.pass, bent.hz], diffraction
+        })
+    }
+    p.measured += rows.len()
+    p.rays += x.rays.to_u64()
+    p.peak = std.num.max(p.peak, x.rays)
+    .Ok(move rows)
+}
+
+pub fn LiveProbe.measure(mut p: LiveProbe, bank: GraphBank, game: world.Arcade, tick: u32, listener: [f32;3],
+    events: str) -> Result<str, str> {
+    if tick < p.clock {
+        p.sources.clear()
+        p.scene = if bank.probe_settings.enabled { BankScene.new(bank.routing) } else { .None }
+    }
+    p.clock = tick
+    let shift = acoustic_shift(game)
+    let ear = bv3_arr(listener).sub(shift)
+    let out = world.JsonBuf.with_capacity(512u64)
+    out.push_byte(91u8)
+    let comma = false
+    if p.rooms is .Some(_) {
+        let .Some(rooms) = std.mem.replace(mut p.rooms, Option<RoomTracker>.None) else { return .Err("missing room tracker") }
+        rooms.tick(game, tick)
+        RoomTracker.write(mut out, rooms, ear)
+        if p.scene is .Some(_) {
+            let .Some(scene) = std.mem.replace(mut p.scene, Option<BankScene>.None) else { return .Err("missing acoustic scene") }
+            scene.places.set(scene.zones.view_of(), rooms.rooms(), 0u64)
+            p.scene = .Some(move scene)
+        }
+        p.rooms = .Some(move rooms)
+        comma = true
+    }
+    if p.scene is .Some(_) {
+        let .Ok(.List { items }) = (try std.json.Value.parse(events)) else { return .Err("sounds must be a JSON array") }
+        for i in 0u64..items.len() { p.observe(bank, items[i], tick) }
+        let now = tick.to_u64() * SAMPLES_PER_TICK
+        let rows = p.trace(bank, game, now, ear, shift)?
+        p.discard(now)
+        for i in 0u64..rows.len() {
+            if comma { out.push_byte(44u8) }
+            comma = true
+            out.push_raw("{\"voice\":")
+            out.push_str(rows[i].voice)
+            out.push_raw(",\"obstruction\":")
+            probe_numbers(mut out, rows[i].obstruction)
+            out.push_byte(125u8)
+        }
+    }
+    out.push_byte(93u8)
+    .Ok(out.into_str())
+}

@@ -1,0 +1,791 @@
+/// Real `pe-play` (`ScriptRun<S>`) script execution wired into `Arcade` & `ScriptedRun<S, P>`
+/// (`docs/scripts-in-the-world.md`, `origin/main:crates/world/src/arcade.rs::State::script_tick`).
+///
+/// Tick order matches `origin/main` 1:1:
+/// 1. Controls (`begin_tick` + `apply_full`: axes, `subtick`, `voters`, `progress`, `uiEvents`, `params`, `triggers`, `xr`, `seats`)
+/// 2. Named sound advance + delayed sounds + weather transitions + cutscene sequence advance
+/// 3. `ScriptRun<S>.step(ArcadeScriptWorld<P>, mut seen)` — ALL timers, messages, contacts/triggers,
+///    behaviors (including `onBatch`!), and world `step()` run BEFORE physics!
+/// 4. Carry out ALL validated `ScriptChanges` (`log`, `OP_SPAWN`, `OP_SET` -> `ActorChange`,
+///    `OP_DESTROY`, `OP_PUT` x19, `OP_JOINT`, `OP_EVENT`, `OP_SOUND`, `OP_NPC`, `OP_SEQUENCE`, `OP_FINISH`)
+/// 5. Plugin calls -> camera -> `effects.tell_with_runtime` -> `poses.begin_tick` -> `carry_out_actors`
+///    + `propagate_transforms` -> animation graphs/IK/expressions
+/// 6. `PrePhysics` -> `step_physics` -> `poses.follow` + `sync_hierarchy_after_physics` -> contacts -> `Animation` -> `PostPhysics`
+/// 7. `poses.finish_tick` + `effects.end_tick` (with atomic rollback on any failure!).
+namespace world
+
+// ---------------------------------------------------------------------------
+// Project -> ScriptPlan Builder
+// ---------------------------------------------------------------------------
+
+/// Builds a validated `ScriptPlan` from an authored `Project` (reading `game.play.sdk`,
+/// active level entities, world poses, `Driver.{pool,components,bindings}`, lights, emitters, bodies).
+pub fn ScriptPlan.from_project(project: Project) -> Result<ScriptPlan, str> {
+    let config = match project.game.play {
+        .Some(play) => match play.sdk_json {
+            .Some(sdk_text) => ScriptConfig.parse(sdk_text)?
+            .None => ScriptConfig.empty()
+        }
+        .None => ScriptConfig.empty()
+    }
+    if !project.game.rules.is_empty() {
+        config.main = project.game.rules.clone()
+    }
+    let indices: Vec<u64> = if project.game.play is .Some(play) && play.levels is .Some(plan) {
+        if plan.streamed {
+            match plan.build_cell_grid()? {
+                .Some(grid) => {
+                    let origin = grid.find_origin(plan.initial) ?? CellCoord.zero()
+                    let cells: [CellCoord; 1] = [origin]
+                    project.stream_cell_entities(plan, grid, cells)?
+                }
+                .None => {
+                    let all = Vec.with_capacity<u64>(project.scene.entities.len())
+                    for i in 0u64..project.scene.entities.len() { all.push(i) }
+                    move all
+                }
+            }
+        } else {
+            project.opening_entities()?
+        }
+    } else {
+        let all = Vec.with_capacity<u64>(project.scene.entities.len())
+        for i in 0u64..project.scene.entities.len() { all.push(i) }
+        move all
+    }
+
+    let terrain = project.game.terrain_or_default()
+    let actors = Vec.with_capacity<ScriptActor>(indices.len())
+    for k in 0u64..indices.len() {
+        let idx = indices[k]
+        let e = project.scene.entities[idx]
+        let wp = authored_world_pose(project, terrain, idx)
+        let sa = ScriptActor.of(e.id)
+        sa.name = e.name.clone()
+        sa.parent = match e.parent { .Some(p) => p.clone(), .None => "" }
+        sa.tags = e.tags.clone()
+        sa.pose = pe.Pose { translation: wp.translation, rotation: wp.rotation, scale: wp.scale }
+        sa.light = !(e.light is .None)
+        sa.emitter = !(e.emitter is .None) || e.has_emitter
+        sa.visible = match e.visual { .Some(v) => v.visible, .None => true }
+        if e.body is .Some(b) {
+            sa.body = true
+            sa.dynamic = b.kind is .Dynamic
+            sa.layer = b.layer
+        }
+        sa.driven = !(e.driver is .None)
+        if e.driver is .Some(dr) {
+            if dr.hidden && !e.plugin_data.contains("driver.pool") { sa.visible = false }
+            if dr.receive is .Some(rv) { sa.receive = rv }
+            // Reconstruct driver object JSON from `dr` + `e.plugin_data["driver.*"]` for `ScriptActor.drive`
+            let djb = JsonBuf.with_capacity(256u64)
+            djb.push_raw("{")
+            let first = true
+            if dr.receive is .Some(rv) {
+                djb.push_raw("\"receive\":")
+                djb.push_bool(rv)
+                first = false
+            }
+            for field in ["pool", "components", "bindings"] {
+                if e.plugin_data.get_view("driver.${field}") is .Some(raw) {
+                    if !first { djb.push_byte(44u8) }
+                    djb.push_key(field)
+                    djb.push_raw(raw)
+                    first = false
+                }
+            }
+            djb.push_raw("}")
+            sa.drive(djb.into_str())?
+        }
+        // Include any `Custom` component entries not already populated via `Driver.components`
+        for ci in 0u64..e.custom_json.len() {
+            if e.custom_json.key_at(ci) is .Some(ck) && e.custom_json.val_at_view(ci) is .Some(cv) {
+                if !sa.components.contains(ck) {
+                    if json_parse(cv) is .Ok(jv) {
+                        let _ = sa.components.insert(ck.to_owned(), move jv)
+                    }
+                }
+            }
+        }
+        actors.push(move sa)
+    }
+    ScriptPlan.new(project.scene.scene, move config, actors, project.budgets().simulation)
+}
+
+/// Converts a `PluginSet`'s exported methods into `ScriptMethod` rows for `ScriptRun.start`.
+pub fn plugin_script_methods<P: PluginSet>(plugins: P) -> Vec<ScriptMethod> {
+    let all = PluginSet.methods(plugins)
+    let out = Vec.new<ScriptMethod>()
+    for i in 0u64..all.len() {
+        let pm = all[i]
+        for j in 0u64..pm.methods.len() {
+            out.push(ScriptMethod {
+                plugin: pm.plugin.clone()
+                name: pm.methods[j].name.clone()
+                command: pm.methods[j].command
+            })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// ArcadeScriptWorld<P>: Live `ScriptWorld` Bridge Backed by `Arcade` + `PluginSet`
+// ---------------------------------------------------------------------------
+
+pub struct ArcadeScriptWorld<P> {
+    pub arcade: Arcade
+    pub plugins: P
+    pub walk: WalkGround
+    pub tick: u32
+    pub seed: u32
+}
+
+priv fn ArcadeScriptWorld.plugin_tick<P>(w: ArcadeScriptWorld<P>) -> PluginTick {
+    let at = PluginTick.at(w.tick, w.seed, w.arcade.water_y)
+    at.weather = w.arcade.weather
+    at
+}
+
+impl<P: PluginSet> ScriptWorld for ArcadeScriptWorld<P> {
+    fn component(mut w: ArcadeScriptWorld<P>, plan: ScriptPlan, actor: u32, name: str) -> str {
+        let idx = actor.to_u64()
+        if idx >= plan.actors.len() { return "" }
+        let id = plan.actors[idx].id
+        if name == "Transform" {
+            if w.arcade.poses.get_view(id) is .Some(p) {
+                let jb = JsonBuf.with_capacity(128u64)
+                jb.push_raw("{\"translation\":")
+                jb.push_f32_3(p.at.translation)
+                jb.push_raw(",\"rotation\":")
+                jb.push_f32_4(p.at.rotation)
+                jb.push_raw(",\"scale\":")
+                jb.push_f32_3(p.at.scale)
+                jb.push_byte(125u8)
+                return jb.into_str()
+            }
+            return ""
+        }
+        if name == "Body" { return w.arcade.body_json(id) ?? "" }
+        if name == "Visual" { return w.arcade.shown_json(id) ?? "" }
+        if name == "Light" {
+            if w.arcade.poses.get_view(id) is .Some(p) {
+                if p.light is .Some(l) {
+                    let jb = JsonBuf.with_capacity(128u64)
+                    push_light_json(mut jb, l)
+                    return jb.into_str()
+                }
+            }
+            return ""
+        }
+        if name == "Emitter" {
+            if w.arcade.poses.get_view(id) is .Some(p) {
+                if p.emitter is .Some(em) {
+                    let jb = JsonBuf.with_capacity(96u64)
+                    push_emission_json(mut jb, em)
+                    return jb.into_str()
+                }
+            }
+            return ""
+        }
+        if name == "Animation" {
+            if w.arcade.poses.get_view(id) is .Some(p) {
+                if p.animation is .Some(a) {
+                    let jb = JsonBuf.with_capacity(192u64)
+                    push_animation_json(mut jb, a)
+                    return jb.into_str()
+                }
+            }
+            return ""
+        }
+        if name == "Driver" {
+            return "{\"pool\":${std.json.encode(plan.actors[idx].pool)}}"
+        }
+        if name == "Npc" {
+            return w.arcade.runtime.policies.get_cloned(id) ?? ""
+        }
+        if name == "Level" {
+            return match w.arcade.runtime.levels { .Some(lv) => lv.state_json(), .None => "null" }
+        }
+        if w.arcade.actor_index(id) is .Some(ai) {
+            return w.arcade.sdk.actors[ai].components.get_cloned(name) ?? ""
+        }
+        ""
+    }
+
+    fn scene(mut w: ArcadeScriptWorld<P>, plan: ScriptPlan, query: std.json.Value) -> Result<str, str> {
+        let at = w.plugin_tick()
+        w.arcade.script_scene(mut w.plugins, at, query, plan.actors.view_of())
+    }
+
+    fn cast(mut w: ArcadeScriptWorld<P>, plan: ScriptPlan, row: pe.CastRow, mut names: Vec<str>) -> Result<Vec<pe.RayHit>, str> {
+        w.arcade.script_ray(plan, row, mut names)
+    }
+
+    fn plugin_query(mut w: ArcadeScriptWorld<P>, plugin: str, method: str, args: str) -> Result<str, str> {
+        let at = w.plugin_tick()
+        PluginSet.query(w.plugins, plugin, method, args, at, w.arcade.terrain, w.arcade.physics, w.arcade.poses)
+    }
+
+    fn plugin_rows(mut w: ArcadeScriptWorld<P>, plugin: str, method: str, args: str) -> Result<(u32, Vec<u8>), str> {
+        let at = w.plugin_tick()
+        let rows = PluginSet.query_rows(w.plugins, plugin, method, args, at, w.arcade.terrain, w.arcade.physics, w.arcade.poses)?
+        let raw = rows.bytes_view()
+        if raw.len() < 4u64 { return .Err("plugin_rows: malformed row buffer") }
+        let stride: u32 = raw[0u64].to_u32()
+            | (raw[1u64].to_u32() << 8u32)
+            | (raw[2u64].to_u32() << 16u32)
+            | (raw[3u64].to_u32() << 24u32)
+        let payload = Vec.with_capacity<u8>(raw.len() - 4u64)
+        for i in 4u64..raw.len() { payload.push(raw[i]) }
+        .Ok((stride, move payload))
+    }
+
+    fn plugin_command(mut w: ArcadeScriptWorld<P>, plugin: str, method: str, args: str) -> Result<str, str> {
+        let at = w.plugin_tick()
+        PluginSet.command(mut w.plugins, plugin, method, args, at, w.arcade.terrain, mut w.arcade.physics, mut w.arcade.poses)
+    }
+
+    fn request(mut w: ArcadeScriptWorld<P>, plan: ScriptPlan, query: std.json.Value) -> Result<str, str> {
+        w.scene(plan, query)
+    }
+
+    fn sequence_fault(w: ArcadeScriptWorld<P>, order: std.json.Value) -> str {
+        w.arcade.runtime.sequences.validate_order(order)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Filling `ScriptSeen` from Live `Arcade` State
+// ---------------------------------------------------------------------------
+
+/// Populates `seen` from `a`'s live poses, bodies, contacts, controls, and world values
+/// before calling `ScriptRun.step`.
+pub fn Arcade.fill_script_seen(a: Arcade, plan: ScriptPlan, tick: u32, seat: u8, mut seen: ScriptSeen) {
+    seen.tick = tick
+    seen.seat = seat.to_u32()
+    let n = plan.actors.len()
+    if seen.poses.len() != n {
+        seen = ScriptSeen.of(plan)
+        seen.tick = tick
+        seen.seat = seat.to_u32()
+    }
+    // `plan.actors`, `a.poses`, and `a.physics.entries` are all sorted by actor ID.
+    // Walk both tables once in lockstep instead of binary-searching per actor.
+    let pose_at = 0u64
+    let pose_n = a.poses.len()
+    let body_at = 0u64
+    let body_n = a.physics.entries.len()
+    for i in 0u64..n {
+        let id = plan.actors[i].id
+        let stirred = false
+        let parts: u32 = 0u32
+        while pose_at < pose_n {
+            let .Some(pk) = a.poses.key_at(pose_at) else { break }
+            if pe_codec.cmp_str_bytes(pk, id) is .Less { pose_at += 1u64 } else { break }
+        }
+        let pose_match: Option<u64> = if pose_at < pose_n && a.poses.key_at(pose_at) is .Some(pk) && pk == id {
+            let found = pose_at
+            pose_at += 1u64
+            .Some(found)
+        } else {
+            .None
+        }
+        if pose_match is .Some(pi) && a.poses.val_at_view(pi) is .Some(p) {
+            let next_pose = pe.Pose { translation: p.at.translation, rotation: p.at.rotation, scale: p.at.scale }
+            if seen.poses[i] != next_pose { stirred = true }
+            seen.poses[i] = next_pose
+            seen.looks[i] = pe.Look {
+                tint: p.tint, emission: p.emission, opacity: p.opacity, sort_offset: p.sort_offset
+                seconds: p.seconds, section_mask: p.section_mask, clip: pe.NONE, visible: p.visible
+            }
+            if !(p.light is .None) { parts |= pe.ACTOR_LIGHT }
+            if !(p.emitter is .None) { parts |= pe.ACTOR_EMITTER }
+        }
+        while body_at < body_n && pe_codec.cmp_str_bytes(a.physics.entries[body_at].id, id) is .Less {
+            body_at += 1u64
+        }
+        if body_at < body_n && a.physics.entries[body_at].id == id {
+            let bplace = body_at
+            body_at += 1u64
+            parts |= pe.ACTOR_BODY
+            let be = a.physics.entries[bplace]
+            let bp = be.pose
+            let sup = match bp.support { .Some(sid) => plan.names.get_cloned(sid) ?? pe.NONE, .None => pe.NONE }
+            seen.bodies[i] = pe.Body {
+                velocity: bp.velocity, angular_velocity: bp.angular_velocity
+                mass: be.body.mass, enabled: bp.enabled, sleeping: bp.sleeping, grounded: bp.grounded, support: sup
+            }
+            if bp.enabled && !bp.sleeping {
+                if bp.velocity != [0.0f32, 0.0f32, 0.0f32] || bp.angular_velocity != [0.0f32, 0.0f32, 0.0f32] {
+                    stirred = true
+                }
+            }
+        }
+        seen.parts[i] = parts
+        seen.stirs[i] = stirred
+    }
+
+    // Contacts from previous physics step
+    seen.contacts.clear()
+    for ci in 0u64..a.physics.callback_count() {
+        let ce = a.physics.events[ci]
+        let phase = match ce.phase { .Begin => pe.PHASE_BEGIN, .Stay => pe.PHASE_STAY, .End => pe.PHASE_END }
+        let idx_a = plan.names.get_cloned(ce.a) ?? pe.NONE
+        let idx_b = plan.names.get_cloned(ce.b) ?? pe.NONE
+        let la = if idx_a != pe.NONE { plan.actors[idx_a.to_u64()].layer } else { 1u32 }
+        let lb = if idx_b != pe.NONE { plan.actors[idx_b.to_u64()].layer } else { 1u32 }
+        seen.contacts.push(SeenContact {
+            a: idx_a, b: idx_b, other_a: pe.NONE, other_b: pe.NONE
+            phase, sensor: ce.sensor, point: ce.point, normal: ce.normal
+            penetration: ce.penetration, impulse: ce.impulse, tangent_impulse: ce.tangent_impulse
+            closing_speed: ce.closing_speed, tangent_speed: ce.tangent_speed
+            layer_a: la, layer_b: lb
+            part_a: match ce.part_a { .Some(p) => p.to_u32(), .None => pe.NONE }
+            part_b: match ce.part_b { .Some(p) => p.to_u32(), .None => pe.NONE }
+            surface_a: pe.NONE, surface_b: pe.NONE
+        })
+    }
+
+    // Controls (filtered by cutscene skip-press isolation if a cutscene was just skipped)
+    let raw_ctrl = a.controls.script_rows(seat.to_u32())
+    seen.controls.clear()
+    for i in 0u64..raw_ctrl.len() {
+        if a.runtime.sequences.skip_isolation.consume_for_script(raw_ctrl[i].name) {
+            let rc = raw_ctrl[i]
+            seen.controls.push(SeenControl { name: rc.name.clone(), seat: rc.seat, value: rc.value, subtick: rc.subtick, flags: rc.flags })
+        }
+    }
+
+    // World values (`VALUE_*`)
+    seen.values.clear()
+    let wjb = JsonBuf.with_capacity(256u64)
+    a.weather.append_json(mut wjb)
+    seen.values.push(SeenValue { area: pe.VALUE_WEATHER, key: "", data: wjb.into_str() })
+    seen.values.push(SeenValue { area: pe.VALUE_CAMERA, key: "", data: a.camera_json() })
+    if a.runtime.levels is .Some(lv) {
+        seen.values.push(SeenValue { area: pe.VALUE_LEVEL, key: "", data: lv.state_json() })
+    }
+    if a.progress.handed is .Some(pr) {
+        seen.values.push(SeenValue { area: pe.VALUE_PROGRESS, key: "", data: pr.clone() })
+    }
+    if !a.controls.ui_events.is_empty() {
+        let ujb = JsonBuf.with_capacity(128u64)
+        ujb.push_byte(91u8)
+        for ui in 0u64..a.controls.ui_events.len() {
+            if ui > 0u64 { ujb.push_byte(44u8) }
+            ujb.push_raw(a.controls.ui_events[ui])
+        }
+        ujb.push_byte(93u8)
+        seen.values.push(SeenValue { area: pe.VALUE_UI_EVENTS, key: "", data: ujb.into_str() })
+    }
+    if a.runtime.xr_json is .Some(xr) {
+        seen.values.push(SeenValue { area: pe.VALUE_XR, key: "", data: xr.clone() })
+    }
+    if !a.named_sounds.is_empty() {
+        let sjb = JsonBuf.with_capacity(256u64)
+        a.named_sounds.push_state(mut sjb)
+        seen.values.push(SeenValue { area: pe.VALUE_SOUND_CURSORS, key: "", data: sjb.into_str() })
+    }
+    if !a.runtime.sound_rt.parameters.is_empty() {
+        seen.values.push(SeenValue { area: pe.VALUE_SOUND_PARAMETERS, key: "", data: a.runtime.sound_rt.parameters_json() })
+    }
+    if a.runtime.sequences.is_active() {
+        seen.values.push(SeenValue { area: pe.VALUE_SEQUENCE, key: "", data: a.runtime.sequences.state_json() })
+    }
+    if !a.runtime.sequences.tick_events.is_empty() {
+        seen.values.push(SeenValue { area: pe.VALUE_SEQUENCE_EVENTS, key: "", data: a.runtime.sequences.events_json() })
+    }
+    if a.hits_json != "{}" {
+        seen.values.push(SeenValue { area: pe.VALUE_HITS, key: "", data: a.hits_json.clone() })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Applying Validated `ScriptChanges` onto `Arcade`
+// ---------------------------------------------------------------------------
+
+/// A single commit path carries the same typed actor, sound, joint, camera
+/// and weather changes for compiled and host-driven turns.
+pub fn Arcade.apply_script_changes(
+    mut a: Arcade,
+    plan: ScriptPlan,
+    changes: ScriptChanges,
+    tick: u32,
+    mut events: Vec<SimEvent>,
+    mut finish_out: Option<MatchEnd>,
+) -> Result<(), str> {
+    a.apply_script_changes_full(plan, changes, tick, mut events, mut finish_out)
+}
+
+// ---------------------------------------------------------------------------
+// Complete `Arcade.step_script_tick` + `ScriptedRun<S, P>`
+// ---------------------------------------------------------------------------
+
+/// Executes one complete deterministic simulation tick of `Arcade` driven by a real
+/// `pe-play` `ScriptRun<S>` program (`docs/scripts-in-the-world.md` exact order!).
+pub fn Arcade.step_script_tick<S: pe.Program, P: PluginSet + std.Storable>(
+    mut a: Arcade,
+    tick: u32,
+    seat: u8,
+    seed: u32,
+    commands: [Command],
+    mut script_run: ScriptRun<S>,
+    mut seen: ScriptSeen,
+    mut plugins: P,
+    mut walk: WalkGround,
+    mut events: Vec<SimEvent>,
+    mut receipts: Vec<Receipt>,
+) -> Result<Option<MatchEnd>, str> {
+    let finish_out: Option<MatchEnd> = .None
+
+    // 1. Controls (`begin_tick` + `apply_full` accepting `uiEvents`, `params`, `triggers`, `xr`, `voters`, `subtick`)
+    a.controls.begin_tick()
+    for i in 0u64..commands.len() {
+        let cmd = commands[i]
+        let own = cmd.seat == seat
+        if own {
+            let document = a.controls.apply_full(cmd.input_json)?
+            if document is .Some(text) { a.progress.handed = .Some(text.clone()) }
+        }
+        receipts.push(Receipt { tick, id: cmd.id.clone(), accepted: own, reason: if own { "accept" } else { "foreign" } })
+    }
+
+    // 2. Named sounds + delayed sounds + weather transition + cutscene advance
+    a.named_sounds.advance(tick, a.runtime.frozen("audio"), mut events)?
+    a.runtime.step_pre_tick(tick, a.controls, mut a.weather, mut a.params, mut events)
+    let cutscene_cam: Option<Lens> = .None
+    if a.runtime.sequences.advance(tick, a.controls, a.poses) is .Some((clens, staged_list)) {
+        cutscene_cam = .Some(clens)
+        for si in 0u64..staged_list.len() {
+            if a.poses.ref_of(staged_list[si].0) is .Some(who) {
+                let sp = staged_list[si].1.clone()
+                let _ = a.poses.edit(who, |mut pose: ActorPose| -> () { pose.staged = .Some(sp.clone()) })
+            }
+        }
+    }
+
+    // 3. Populate `ScriptSeen` & run `ScriptRun<S>.step` BEFORE physics!
+    a.sense_people(mut plugins, tick, seed)?
+    script_run.measure_calls = a.metrics.enabled
+    a.fill_script_seen(script_run.plan, tick, seat, mut seen)
+    let bridge = ArcadeScriptWorld {
+        arcade: std.mem.replace(mut a, Arcade.bare(Physics.default(), Terrain.default(), -1000.0f32, SdkStore.new("")))
+        plugins: std.mem.replace(mut plugins, PluginSet.duplicate(plugins))
+        walk: std.mem.replace(mut walk, WalkGround.none())
+        tick, seed
+    }
+    let (back, step_res) = script_run.step<S, ArcadeScriptWorld<P>>(move bridge, mut seen)
+    a = move back.arcade
+    plugins = move back.plugins
+    walk = move back.walk
+    let changes = match move step_res {
+        .Ok(c) => move c
+        .Err(e) => return .Err(e)
+    }
+    script_run.record_calls(mut a, tick)
+
+    // 4. Carry out ALL validated `ScriptChanges`
+    a.apply_script_changes(script_run.plan, changes, tick, mut events, mut finish_out)?
+    // The low-level ScriptedRun also exposes this tick's raw requests
+    // until step_pre_tick. They are deliberately absent from checkpoints.
+    a.runtime.haptic_events(tick, mut events)
+
+    // 5. Plugin calls -> camera -> audio/events -> clocks -> actors + hierarchy -> anim graphs
+    let at = PluginTick.at(tick, seed, a.water_y)
+    at.weather = a.weather
+    a.carry_out_plugin_calls(mut plugins, at)?
+    a.commit_people(mut plugins, at)?
+    if cutscene_cam is .Some(clens) { let _ = a.wish_camera(clens) }
+    a.carry_out_camera()
+    a.effects.tell_with_runtime(tick, a.sound_sources, mut a.named_sounds, mut a.runtime.sound_rt, mut events)?
+
+    a.poses.begin_tick()
+    a.carry_out_navigation(mut plugins, at)?
+    a.carry_out_actors()?
+    a.runtime.step_animation_subsystems(mut a.poses)
+
+    // 6. PrePhysics -> Physics -> Follow & Hierarchy Sync -> Contacts -> Animation -> PostPhysics
+    PluginSet.run(mut plugins, .PrePhysics, at, a.terrain, mut a.physics, mut a.poses)?
+    a.telemetry.bodies_at_edge.clear()
+    PluginSet.step_physics(plugins, mut a.physics, a.terrain, a.water_y, tick)?
+    let (tb, ta, ts, tst) = a.physics.body_counts()
+    a.telemetry.bodies = tb
+    a.telemetry.bodies_active = ta
+    a.telemetry.bodies_sleeping = ts
+    a.telemetry.bodies_static = tst
+    a.poses.follow(a.physics)
+    a.sync_hierarchy_after_physics()?
+    for i in 0u64..a.physics.entries.len() {
+        let body = a.physics.entries[i]
+        if body.body.kind is .Static || !body.pose.enabled { continue }
+        // Pose handles can outlive an unloaded cell. An SDK row, however, is
+        // compacted when the member leaves. Only accept a matching hint.
+        let .Some(hint) = a.poses.actor_of_body(i) else { continue }
+        let ai = if hint < a.sdk.actors.len() && a.sdk.actors[hint].id == body.id { hint }
+            else if a.sdk.find_actor(body.id) is .Some(row) { row } else { continue }
+        a.sdk.actors[ai].translation = body.pose.translation
+        a.sdk.actors[ai].rotation = body.pose.rotation
+    }
+    arcade_tell_contacts(a, tick, mut events)
+    PluginSet.run(mut plugins, .Animation, at, a.terrain, mut a.physics, mut a.poses)?
+    PluginSet.run(mut plugins, .PostPhysics, at, a.terrain, mut a.physics, mut a.poses)?
+
+    a.poses.finish_tick()
+    a.record_emitters(tick)
+    a.effects.end_tick()
+    .Ok(move finish_out)
+}
+
+/// Checkpoint for `ScriptedRun<S, P>` rollback (`ScriptKept` + `Arcade` + `PluginSet`).
+priv struct ScriptedCheckpoint<P> {
+    tick: u32
+    arcade: Arcade
+    plugins: P
+    scripts: ScriptKept
+    event_count: u64
+    receipt_count: u64
+}
+
+/// Complete deterministic runner pairing `Arcade`, `ScriptRun<S>` (`pe-play`), `PluginSet`,
+/// `WalkGround`, atomic tick rollback, `SavedRecording`, and deterministic replay!
+pub struct ScriptedRun<S, P> {
+    pub simulation: str
+    pub tick: u32
+    pub seed: u32
+    pub seat: u8
+    pub limit: u32
+    pub result: Option<MatchEnd>
+    pub arcade: Arcade
+    pub scripts: ScriptRun<S>
+    pub seen: ScriptSeen
+    pub plugins: P
+    pub walk: WalkGround
+    pub inputs: Tape
+    pub events: Vec<SimEvent>
+    pub receipts: Vec<Receipt>
+    pub project: Project
+    kept: Option<ScriptedCheckpoint<P>>
+    since_kept: u32
+}
+
+/// Starts a live `ScriptedRun<S, P>` from a `Project`, compiled `pe.Program`, and plugin set.
+pub fn ScriptedRun.start<S: pe.Program, P: PluginSet + std.Storable>(
+    project: Project,
+    move program: S,
+    like: P,
+    seed: u32,
+) -> Result<ScriptedRun<S, P>, str> {
+    let (arc, plugins) = match opening_runtime(project, like, seed) {
+        .Ok(pair) => move pair
+        .Err(issues) => return .Err(all_reasons(issues))
+    }
+    let plan = ScriptPlan.from_project(project)?
+    let seen = ScriptSeen.of(plan)
+    let methods = plugin_script_methods(plugins)
+    let scripts = ScriptRun.start<S>(move plan, move program, seed, move methods)?
+    PluginSet.refresh(mut plugins, arc.terrain, arc.physics, arc.poses)?
+    let walk = PluginSet.walk_level(plugins, project, arc.terrain, arc.water_y, arc.physics)?
+    if walk.is_there() {
+        arc.navigation = .Some(pe_walk.NavAgents.new())
+        if project.game.play is .Some(p) { arc.walk_settings = p.navigation_json.clone() }
+    }
+    let sim = pe_codec.digest_str("scripted:${project.game.id}:${project.scene.scene}")
+    let events = Vec.new<SimEvent>()
+    events.push(SimEvent.new(0u32, "match.started", ""))
+    .Ok(ScriptedRun {
+        simulation: move sim
+        tick: 0u32
+        seed, seat: 0u8, limit: project.game.tick_limit
+        result: .None
+        arcade: move arc
+        scripts: move scripts
+        seen: move seen
+        plugins: move plugins
+        walk: move walk
+        inputs: Tape.new()
+        events: move events
+        receipts: Vec.new<Receipt>()
+        project: project.clone_project()
+        kept: .None
+        since_kept: 0u32
+    })
+}
+
+pub fn ScriptedRun.input<S: pe.Program, P: PluginSet + std.Storable>(mut r: ScriptedRun<S, P>, move cmd: Command) -> Result<u32, str> {
+    let _ = read_input_full(cmd.input_json)?
+    if !valid_id(cmd.id) { return .Err("invalid_input_id") }
+    if !(r.result is .None) { return .Err("match_finished") }
+    let t = if cmd.tick == 0u32 { r.tick + 1u32 } else { cmd.tick }
+    if t <= r.tick || t > r.limit { return .Err("invalid_input_tick") }
+    cmd.tick = t
+    r.inputs.push(move cmd)
+    .Ok(t)
+}
+
+/// Steps one tick with atomic rollback on any script, apply, or physics failure!
+pub fn ScriptedRun.step<S: pe.Program, P: PluginSet + std.Storable>(mut r: ScriptedRun<S, P>) -> Result<(), str> {
+    if !(r.result is .None) { return .Ok(()) }
+    if r.tick >= r.limit { return .Err("tick_limit_reached") }
+    // Refresh periodic script checkpoint every 60 ticks (or before first tick)
+    if r.kept is .None || r.since_kept >= 60u32 {
+        let old = std.mem.replace(mut r.kept, .None)
+        if move old is .Some(k) { r.scripts.forget(k.scripts) }
+        let sk = r.scripts.keep()?
+        r.kept = .Some(ScriptedCheckpoint {
+            tick: r.tick
+            arcade: r.arcade.clone_arcade()
+            plugins: PluginSet.copy_without_tables(r.plugins)
+            scripts: move sk
+            event_count: r.events.len()
+            receipt_count: r.receipts.len()
+        })
+        r.since_kept = 0u32
+    }
+
+    let next = r.tick + 1u32
+    let cmds = r.inputs.at_tick(next)
+    let ev_before = r.events.len()
+    let rc_before = r.receipts.len()
+    let step_events = Vec.new<SimEvent>()
+    let step_receipts = Vec.new<Receipt>()
+    let res = r.arcade.step_script_tick(
+        next, r.seat, r.seed, cmds.view_of(), mut r.scripts, mut r.seen, mut r.plugins, mut r.walk,
+        mut step_events, mut step_receipts,
+    )
+    match move res {
+        .Ok(done) => {
+            r.tick = next
+            r.since_kept += 1u32
+            if done is .Some(end) { r.result = .Some(move end) }
+            for i in 0u64..step_events.len() {
+                r.events.push(SimEvent.new(step_events[i].tick, step_events[i].kind, step_events[i].detail))
+            }
+            for i in 0u64..step_receipts.len() {
+                let rc = step_receipts[i]
+                r.receipts.push(Receipt { tick: rc.tick, id: rc.id.clone(), accepted: rc.accepted, reason: rc.reason.clone() })
+            }
+            .Ok(())
+        }
+        .Err(why) => {
+            // Atomic rollback via last kept checkpoint + replay up to `r.tick`!
+            r.events.truncate(ev_before)
+            r.receipts.truncate(rc_before)
+            if std.mem.replace(mut r.kept, .None) is .Some(k) {
+                let target_tick = r.tick
+                let _ = r.scripts.back(k.scripts)
+                r.arcade = k.arcade.clone_arcade()
+                let next_p = PluginSet.duplicate(k.plugins)
+                PluginSet.move_tables(mut next_p, mut r.plugins)
+                r.plugins = move next_p
+                r.tick = k.tick
+                r.since_kept = 0u32
+                r.kept = .Some(move k)
+                while r.tick < target_tick {
+                    let rt_next = r.tick + 1u32
+                    let rt_cmds = r.inputs.at_tick(rt_next)
+                    let d_ev = Vec.new<SimEvent>()
+                    let d_rc = Vec.new<Receipt>()
+                    let _ = r.arcade.step_script_tick(
+                        rt_next, r.seat, r.seed, rt_cmds.view_of(), mut r.scripts, mut r.seen, mut r.plugins, mut r.walk,
+                        mut d_ev, mut d_rc,
+                    )
+                    r.tick = rt_next
+                    r.since_kept += 1u32
+                }
+            }
+            .Err("tick ${next}: ${why}")
+        }
+    }
+}
+
+pub fn ScriptedRun.step_n<S: pe.Program, P: PluginSet + std.Storable>(mut r: ScriptedRun<S, P>, ticks: u32) -> Result<u32, str> {
+    for _ in 0u32..ticks {
+        if !(r.result is .None) { break }
+        r.step()?
+    }
+    .Ok(r.tick)
+}
+
+/// Deterministic BLAKE3 digest covering tick, script store state, `Arcade` poses/physics/UI/sounds, and plugins.
+pub fn ScriptedRun.digest<S: pe.Program, P: PluginSet + std.Storable>(mut r: ScriptedRun<S, P>) -> str {
+    let saved = match r.scripts.save() { .Ok(s) => move s, .Err(_) => "{}" }
+    let jb = JsonBuf.with_capacity(1024u64)
+    jb.push_raw("{\"tick\":")
+    jb.push_u32(r.tick)
+    jb.push_raw(",\"seed\":")
+    jb.push_u32(r.seed)
+    jb.push_raw(",\"player\":")
+    jb.push_u8(r.seat)
+    jb.push_raw(",\"play\":")
+    r.arcade.append_snapshot_json(saved, PluginSet.states(r.plugins), mut jb)
+    jb.push_byte(125u8)
+    pe_codec.digest_str(jb.into_str())
+}
+
+priv fn scripted_seen_part(mut h: pe_codec.Blake3Hasher, text: str) {
+    let b: [u8] = text
+    h.update_u64_le(b.len())
+    h.update(b)
+}
+
+/// Player-visible digest (`seen-1`, matching `Run.seen` and `origin/main:crates/world/src/run/seen.rs`).
+pub fn ScriptedRun.seen<S: pe.Program, P: PluginSet + std.Storable>(mut r: ScriptedRun<S, P>) -> str {
+    let saved = match r.scripts.save() { .Ok(s) => move s, .Err(_) => "{}" }
+    let h = pe_codec.Blake3Hasher.new()
+    scripted_seen_part(mut h, "seen-1")
+    h.update_u32_le(r.tick)
+    h.update_u32_le(r.seed)
+    h.update_u32_le(r.seat.to_u32())
+    let out_jb = JsonBuf.with_capacity(64u64)
+    match r.result {
+        .Some(res) => {
+            out_jb.push_raw("[")
+            out_jb.push_u32(res.tick)
+            out_jb.push_raw(",")
+            match res.winner { .Some(w) => out_jb.push_u64(w.to_u64()), .None => out_jb.push_raw("null") }
+            out_jb.push_raw(",")
+            out_jb.push_str(res.reason)
+            out_jb.push_raw("]")
+        }
+        .None => out_jb.push_raw("null")
+    }
+    scripted_seen_part(mut h, out_jb.into_str())
+    scripted_seen_part(mut h, r.arcade.seen_level_json())
+    scripted_seen_part(mut h, saved)
+    scripted_seen_part(mut h, "poses")
+    let n = r.arcade.poses.len()
+    for i in 0u64..n {
+        if r.arcade.poses.key_at(i) is .Some(id) && r.arcade.poses.val_at_view(i) is .Some(pose) {
+            scripted_seen_part(mut h, id.to_owned())
+            for k in 0u64..3u64 { h.update_f32_le(pose.at.translation[k]) }
+            for k in 0u64..4u64 { h.update_f32_le(pose.at.rotation[k]) }
+            for k in 0u64..3u64 { h.update_f32_le(pose.at.scale[k]) }
+            let vb: [u8; 1] = [if pose.visible { 1u8 } else { 0u8 }]
+            h.update(vb)
+        }
+    }
+    h.finish_hex()
+}
+
+/// Writes an `origin/main`-format `SavedRecording` sealed with BLAKE3 checksum.
+pub fn ScriptedRun.saved_recording<S: pe.Program, P: PluginSet + std.Storable>(mut r: ScriptedRun<S, P>) -> SavedRecording {
+    let inputs = Vec.new<Command>()
+    for i in 0u64..r.inputs.commands.len() {
+        if r.inputs.commands[i].tick <= r.tick { inputs.push(r.inputs.commands[i].clone_cmd()) }
+    }
+    let out = SavedRecording {
+        epochs: Vec.new<RecordingEpoch>()
+        version: ENGINE_API
+        simulation: r.simulation.clone()
+        seed: r.seed
+        seat: r.seat
+        inputs: move inputs
+        ticks: r.tick
+        digest: r.digest()
+        seen: r.seen()
+        integrity: ""
+    }
+    out.seal()
+    out
+}

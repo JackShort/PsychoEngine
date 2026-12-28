@@ -1,6 +1,7 @@
 #include "pe_script_dl.h"
 
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <string.h>
 
 #if defined(_WIN32)
@@ -182,8 +183,12 @@ typedef struct {
     uint64_t env;
 } TooDeep;
 
-typedef struct {
+/* Workers retain only the immutable image. Each invocation has its own
+   stop record, diagnostic buffer and thread-local Venom state handles. */
+typedef struct PeScriptGame {
     void* lib;
+    struct PeScriptGame* image;
+    atomic_size_t users;
     TooDeep stop;
     uint64_t (*make)(void);
     int64_t (*enter)(uint64_t live, const void* lent);
@@ -324,6 +329,8 @@ int32_t pe_script_dl_open_game(
         free(g);
         return -2;
     }
+    g->image = g;
+    atomic_init(&g->users, 1);
     *out_game = (uint64_t)(uintptr_t)g;
     return 0;
 }
@@ -368,19 +375,58 @@ static uint64_t game_why(uint64_t game, uint64_t part) {
 
 static uint64_t game_close(uint64_t game) {
     PeScriptGame* g = (PeScriptGame*)(uintptr_t)game;
-    pe_script_dl_close((uint64_t)(uintptr_t)g->lib);
-    free(g);
+    PeScriptGame* image = g->image;
+    if (g != image) free(g);
+    if (atomic_fetch_sub_explicit(&image->users, 1, memory_order_acq_rel) == 1) {
+        pe_script_dl_close((uint64_t)(uintptr_t)image->lib);
+        free(image);
+    }
     return 0;
 }
 
-/* The functions above as six values that Venom can call: for each its address and an empty environment. */
+/* No live script handle or trap text crosses a thread boundary. The caller
+   invokes make() on the consuming worker, and closes that state there. */
+static uint64_t game_worker(uint64_t game) {
+    if (!game) return 0;
+    const PeScriptGame* src = (const PeScriptGame*)(uintptr_t)game;
+    PeScriptGame* replica = calloc(1, sizeof(*replica));
+    if (!replica) return 0;
+    replica->image = src->image;
+    atomic_fetch_add_explicit(&replica->image->users, 1, memory_order_relaxed);
+    replica->stop = src->stop;
+    replica->make = src->make;
+    replica->enter = src->enter;
+    replica->copy = src->copy;
+    replica->drop = src->drop;
+    replica->trap_code = src->trap_code;
+    replica->trap_msg = src->trap_msg;
+    return (uint64_t)(uintptr_t)replica;
+}
+
+/* A Venom function value consists of its address and an empty environment. */
 uint64_t pe_script_dl_game_gates(void) {
-    static uint64_t gates[12];
-    gates[0] = (uint64_t)(uintptr_t)game_make;
-    gates[2] = (uint64_t)(uintptr_t)game_enter;
-    gates[4] = (uint64_t)(uintptr_t)game_copy;
-    gates[6] = (uint64_t)(uintptr_t)game_drop;
-    gates[8] = (uint64_t)(uintptr_t)game_why;
-    gates[10] = (uint64_t)(uintptr_t)game_close;
+    static const uint64_t gates[] = {
+        (uint64_t)(uintptr_t)game_make, 0,
+        (uint64_t)(uintptr_t)game_enter, 0,
+        (uint64_t)(uintptr_t)game_copy, 0,
+        (uint64_t)(uintptr_t)game_drop, 0,
+        (uint64_t)(uintptr_t)game_why, 0,
+        (uint64_t)(uintptr_t)game_close, 0,
+        (uint64_t)(uintptr_t)game_worker, 0
+    };
     return (uint64_t)(uintptr_t)gates;
+}
+
+/* A fixed slot in the executable is filled before signing a native export.
+   Volatile reads prevent the linker folding its blank value into the code. */
+#define PE_STAMP_TAG "PE_NATIVE_GAME_STAMP_01|"
+#define PE_STAMP_BLANK "----------------------------------------------------------------"
+static const volatile uint8_t pe_game_stamp[] =
+    PE_STAMP_TAG PE_STAMP_BLANK PE_STAMP_BLANK PE_STAMP_BLANK;
+
+int32_t pe_script_dl_game_stamp(uint8_t *out, size_t len) {
+    if (!out || len != 192u) return -1;
+    for (size_t i = 0; i < len; ++i)
+        out[i] = pe_game_stamp[sizeof(PE_STAMP_TAG) - 1u + i];
+    return 0;
 }

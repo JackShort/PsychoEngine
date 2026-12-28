@@ -1,0 +1,665 @@
+/// Real FFmpeg/FFprobe film delivery encoder, waveform-verified container
+/// inspection, and disk-backed film master writer (`plugins/cinema/src/delivery.rs`
+/// and `crates/engine/src/clip.rs::external`).
+///
+/// Uses Venom capability-polymorphic `needs { std.sys.Env, std.sys.Fs, std.sys.Process }`
+/// so `pe-cinema` remains `caps: []` while host engines & release tests can execute
+/// real `ffmpeg`/`ffprobe` binaries with full audio/video stream verification.
+namespace pe_cinema
+
+/// Escapes `%` in directory paths as `%%` so FFmpeg's image2 demuxer does not
+/// interpret a `%` in a project directory name as a frame-number placeholder.
+/// Exact port of `crates/engine/src/clip.rs::frame_pattern`.
+pub fn frame_pattern_escaped(dir: str) -> str {
+    let escaped = dir.replace("%", "%%")
+    "${escaped}/png/%06d.png"
+}
+
+/// Canonical delivery output base name matching `plugins/cinema/src/delivery.rs`.
+/// Returns `"delivery"` at native resolution or `"delivery-<W>x<H>"` when downscaled.
+pub fn delivery_output_stem(spec: DeliverySpec) -> str {
+    if spec.width == spec.source_width && spec.height == spec.source_height {
+        "delivery"
+    } else {
+        "delivery-${spec.width}x${spec.height}"
+    }
+}
+
+/// Resolves the `ffmpeg` binary: honors explicit `ENGINE_FFMPEG` (even if missing, so
+/// missing-binary diagnostics name it verbatim), else searches common paths & `PATH`.
+pub fn resolve_ffmpeg_bin(override_path: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } {
+    if override_path is .Some(p) {
+        if !p.is_empty() { return p.clone() }
+    }
+    if std.sys.Env.var("ENGINE_FFMPEG") is .Some(custom) {
+        if !custom.is_empty() { return custom }
+    }
+    let preferred: [str; 3] = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]
+    for i in 0u64..3u64 {
+        if (std.sys.Fs.exists(preferred[i]) catch { std.sys.IoError { .. } => false }) {
+            return preferred[i].clone()
+        }
+    }
+    match std.sys.which("ffmpeg", std.sys.WhichMode.AllowScripts) {
+        .Some(p) => p
+        .None => "ffmpeg"
+    }
+}
+
+/// Resolves the `ffprobe` binary: honors explicit `ENGINE_FFPROBE` verbatim, else PATH.
+pub fn resolve_ffprobe_bin(override_path: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } {
+    if override_path is .Some(p) {
+        if !p.is_empty() { return p.clone() }
+    }
+    if std.sys.Env.var("ENGINE_FFPROBE") is .Some(custom) {
+        if !custom.is_empty() { return custom }
+    }
+    let preferred: [str; 3] = ["/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe", "/usr/bin/ffprobe"]
+    for i in 0u64..3u64 {
+        if (std.sys.Fs.exists(preferred[i]) catch { std.sys.IoError { .. } => false }) {
+            return preferred[i].clone()
+        }
+    }
+    match std.sys.which("ffprobe", std.sys.WhichMode.AllowScripts) {
+        .Some(p) => p
+        .None => "ffprobe"
+    }
+}
+
+priv fn parent_dir_of(path: str) -> Option<str> {
+    let bs: [u8] = path
+    let i = bs.len()
+    while i > 0u64 {
+        i -= 1u64
+        if bs[i] == 47u8 {
+            if i == 0u64 { return .Some("/") }
+            return .Some(path[0u64..i].clone())
+        }
+    }
+    .None
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { CinemaError } {
+    if parent_dir_of(path) is .Some(par) {
+        if !par.is_empty() {
+            std.sys.Fs.make_dir_all(par) catch {
+                std.sys.IoError { .. } => fail cin_err("failed to create directory '${par}'")
+            }
+        }
+    }
+}
+
+priv fn run_tool_checked(
+    program: str,
+    args: [str],
+    label: str,
+    timeout_ns: u64,
+) -> str needs { std.sys.Process } fails { CinemaError } {
+    let cmd = std.sys.command(program)
+    for i in 0u64..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    std.sys.timeout(mut cmd, timeout_ns)
+    let res = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => {
+            let known = if label == "ffmpeg" || label == "ffprobe" {
+                ". Install FFmpeg, which has both ffmpeg and ffprobe, so that PATH finds them, or name the programs in ENGINE_FFMPEG and ENGINE_FFPROBE"
+            } else { "" }
+            fail cin_err("${label} is unavailable, because ${program} did not start${known}. Master files are intact")
+        }
+    }
+    match res.status {
+        std.sys.Exit.Code { code } => {
+            if code == 127u8 {
+                let known = if label == "ffmpeg" || label == "ffprobe" {
+                    ". Install FFmpeg, which has both ffmpeg and ffprobe, so that PATH finds them, or name the programs in ENGINE_FFMPEG and ENGINE_FFPROBE"
+                } else { "" }
+                fail cin_err("${label} is unavailable, because ${program} did not start${known}. Master files are intact")
+            }
+            if code != 0u8 {
+                let err_txt = res.stderr.trim()
+                let out_txt = res.stdout.trim()
+                let detail = if !err_txt.is_empty() { err_txt } else { out_txt }
+                fail cin_err("${label} failed. Masters are intact. ${detail}")
+            }
+            res.stdout
+        }
+        _ => fail cin_err("${label} terminated abnormally. Masters are intact")
+    }
+}
+
+priv fn parse_u64_decimal(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let parsed = std.json.Value.parse(t) catch { std.json.Bad { .. } => return .None }
+    parsed.as_u64()
+}
+
+priv fn parse_f64_decimal(s: str) -> Option<f64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let parsed = std.json.Value.parse(t) catch { std.json.Bad { .. } => return .None }
+    parsed.as_f64()
+}
+
+/// Real FFmpeg/FFprobe film delivery encoder + audio waveform alignment verifier.
+/// Exact port of `crates/engine/src/clip.rs::external` + `encode_clip` + `plugins/cinema/src/delivery.rs`.
+///
+/// Reads rendered `%06d.png` frames (and optional `mix.wav`) from `input_dir`, encodes
+/// `mp4` (H.264/AAC) or `webm` (VP9/Opus) with BT.709 color & Lanczos scaling, probes
+/// decoded frame count/extent/duration via `ffprobe`, decodes audio to raw 48 kHz stereo
+/// PCM16 and validates cross-correlation waveform alignment, writes final movie + JSON
+/// receipt atomically, and returns the full verified delivery report JSON.
+pub fn encode_delivery_ffmpeg(
+    input_dir: str,
+    dest_dir: str,
+    spec: DeliverySpec,
+    ffmpeg_override: Option<str>,
+    ffprobe_override: Option<str>,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CinemaError } {
+    spec.validate()?
+    let fmt = spec.format
+    if fmt != "mp4" && fmt != "webm" {
+        fail cin_err("choose webm or mp4")
+    }
+    if spec.frame_count < 2u32 {
+        fail cin_err("video clip requires at least 2 frames")
+    }
+    let p = spec.fps[0u64]
+    let q = spec.fps[1u64]
+    if p == 0u32 || q == 0u32 { fail cin_err("invalid video frame rate") }
+
+    let has_audio = spec.audio_samples is .Some(_)
+    let expected_samples = match spec.audio_samples { .Some(n) => n, .None => 0u64 }
+    let wav_path = "${input_dir}/mix.wav"
+    let wav_bytes = Vec.new<u8>()
+    if has_audio {
+        wav_bytes = std.sys.Fs.read(wav_path) catch {
+            std.sys.IoError { .. } => fail cin_err("missing mix.wav for audio encoding")
+        }
+        validate_wav(wav_bytes.view_of(), expected_samples)?
+    }
+
+    let ffmpeg = resolve_ffmpeg_bin(ffmpeg_override)
+    let ffprobe = resolve_ffprobe_bin(ffprobe_override)
+
+    // 1. Preflight ffprobe -version
+    let v_args: [str; 1] = ["-version"]
+    let _ = run_tool_checked(ffprobe, v_args, "ffprobe", 30_000_000_000u64)?
+
+    // 2. Preflight ffmpeg -hide_banner -encoders
+    let enc_args: [str; 2] = ["-hide_banner", "-encoders"]
+    let codecs = run_tool_checked(ffmpeg, enc_args, "ffmpeg", 30_000_000_000u64)?
+    let video_codec: str = if fmt == "mp4" { "libx264" } else { "libvpx-vp9" }
+    let audio_codec: str = if fmt == "mp4" { "aac" } else { "libopus" }
+    if !codecs.contains(video_codec) || (has_audio && !codecs.contains(audio_codec)) {
+        fail cin_err("ffmpeg build lacks ${video_codec} or ${audio_codec}. Master files are intact")
+    }
+
+    // 3. Prepare work & destination paths
+    let stem = delivery_output_stem(spec)
+    let dest_movie = "${dest_dir}/${stem}.${fmt}"
+    let dest_report = "${dest_dir}/${stem}.json"
+    let work_dir = "${dest_dir}/.work-${stem}-${fmt}"
+    std.sys.Fs.make_dir_all(work_dir) catch {
+        std.sys.IoError { .. } => fail cin_err("failed creating delivery work dir '${work_dir}'")
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(work_dir) }
+    let tmp_movie = "${work_dir}/delivery.${fmt}"
+    let decoded_raw_path = "${work_dir}/decoded.raw"
+    // Clean any stale temp files
+    let _ = try std.sys.Fs.remove(tmp_movie)
+    let _ = try std.sys.Fs.remove(decoded_raw_path)
+
+    // 4. Invoke ffmpeg to encode video (+ audio)
+    let fargs = Vec.new<str>()
+    fargs.push("-nostdin")
+    fargs.push("-hide_banner")
+    fargs.push("-v")
+    fargs.push("error")
+    fargs.push("-y")
+    fargs.push("-framerate")
+    fargs.push("${p}/${q}")
+    fargs.push("-start_number")
+    fargs.push("${spec.start_frame}")
+    fargs.push("-i")
+    fargs.push(frame_pattern_escaped(input_dir))
+    if has_audio {
+        fargs.push("-i")
+        fargs.push(wav_path.clone())
+        fargs.push("-c:a")
+        fargs.push(audio_codec.clone())
+        fargs.push("-ar")
+        fargs.push("48000")
+        fargs.push("-b:a")
+        fargs.push("192k")
+    }
+    fargs.push("-frames:v")
+    fargs.push("${spec.frame_count}")
+    fargs.push("-c:v")
+    fargs.push(video_codec.clone())
+    fargs.push("-pix_fmt")
+    fargs.push("yuv420p")
+    fargs.push("-vf")
+    fargs.push("scale=${spec.width}:${spec.height}:flags=lanczos:out_color_matrix=bt709:out_range=tv")
+    fargs.push("-color_primaries")
+    fargs.push("bt709")
+    fargs.push("-colorspace")
+    fargs.push("bt709")
+    fargs.push("-color_trc")
+    fargs.push("iec61966-2-1")
+    fargs.push("-color_range")
+    fargs.push("tv")
+    if fmt == "mp4" {
+        fargs.push("-crf")
+        fargs.push("16")
+        fargs.push("-preset")
+        fargs.push("medium")
+        fargs.push("-movflags")
+        fargs.push("+faststart")
+    } else {
+        fargs.push("-crf")
+        fargs.push("19")
+        fargs.push("-b:v")
+        fargs.push("0")
+        fargs.push("-row-mt")
+        fargs.push("1")
+    }
+    fargs.push(tmp_movie.clone())
+    let _ = run_tool_checked(ffmpeg, fargs.view_of(), "ffmpeg", 300_000_000_000u64)?
+
+    // 5. Probe encoded movie with ffprobe
+    let pargs = Vec.new<str>()
+    pargs.push("-v")
+    pargs.push("error")
+    pargs.push("-count_frames")
+    pargs.push("-show_entries")
+    pargs.push("stream=width,height,codec_name,codec_type,nb_read_frames,channels,sample_rate,duration:format=duration")
+    pargs.push("-of")
+    pargs.push("json")
+    pargs.push(tmp_movie.clone())
+    let probe_txt = run_tool_checked(ffprobe, pargs.view_of(), "ffprobe", 60_000_000_000u64)?
+    let probe = parse_json_str(probe_txt)?
+    let streams = match jget(probe, "streams") {
+        .Some(.List { items }) => move items
+        _ => fail cin_err("no encoded streams")
+    }
+    let found_video = false
+    let v_stream = jobj_empty()
+    let found_audio = false
+    let a_stream = jobj_empty()
+    for si in 0u64..streams.len() {
+        let st = streams[si]
+        let ct = jread_str(st, "codec_type", "", "ffprobe.stream")?
+        if ct == "video" && !found_video {
+            found_video = true
+            v_stream = jclone(st)
+        } else if ct == "audio" && !found_audio {
+            found_audio = true
+            a_stream = jclone(st)
+        }
+    }
+    if !found_video { fail cin_err("video missing") }
+    let nb_str = jread_str(v_stream, "nb_read_frames", "", "ffprobe.video")?
+    let .Some(decoded_frames) = parse_u64_decimal(nb_str) else {
+        fail cin_err("missing nb_read_frames in ffprobe output")
+    }
+    let vw = jread_u32(v_stream, "width", 0u32, "ffprobe.video")?
+    let vh = jread_u32(v_stream, "height", 0u32, "ffprobe.video")?
+    if decoded_frames != spec.frame_count.to_u64() || vw != spec.width || vh != spec.height {
+        fail cin_err("delivery decoder rejected frame count or extent")
+    }
+    let dur_str = match jget(probe, "format") {
+        .Some(fv) => jread_str(fv, "duration", "", "ffprobe.format")?
+        .None => ""
+    }
+    let .Some(seconds) = parse_f64_decimal(dur_str) else {
+        fail cin_err("missing duration in ffprobe format")
+    }
+    let frame_seconds = q.to_f64() / p.to_f64()
+    let expected_dur = spec.frame_count.to_f64() * frame_seconds
+    if std.f64.abs(seconds - expected_dur) > frame_seconds {
+        fail cin_err("encoded duration mismatch")
+    }
+
+    // 6. Decode audio track to raw s16le PCM and verify waveform alignment
+    let decoded_samples_opt: Option<u64> = .None
+    let waveform_json = jnull()
+    if has_audio {
+        if !found_audio { fail cin_err("audio missing") }
+        let sr = jread_str(a_stream, "sample_rate", "", "ffprobe.audio")?
+        let ch = jread_u32(a_stream, "channels", 0u32, "ffprobe.audio")?
+        if sr != "48000" || ch != 2u32 {
+            fail cin_err("delivery decoder rejected audio layout")
+        }
+        let dargs = Vec.new<str>()
+        dargs.push("-nostdin")
+        dargs.push("-hide_banner")
+        dargs.push("-v")
+        dargs.push("error")
+        dargs.push("-y")
+        dargs.push("-i")
+        dargs.push(tmp_movie.clone())
+        dargs.push("-map")
+        dargs.push("0:a:0")
+        dargs.push("-vn")
+        dargs.push("-acodec")
+        dargs.push("pcm_s16le")
+        dargs.push("-ar")
+        dargs.push("48000")
+        dargs.push("-ac")
+        dargs.push("2")
+        dargs.push("-f")
+        dargs.push("s16le")
+        dargs.push(decoded_raw_path.clone())
+        let _ = run_tool_checked(ffmpeg, dargs.view_of(), "ffmpeg audio decoder", 60_000_000_000u64)?
+        let raw_pcm = std.sys.Fs.read(decoded_raw_path) catch {
+            std.sys.IoError { .. } => fail cin_err("missing decoded audio PCM")
+        }
+        let dec_samples = raw_pcm.len() / 4u64
+        let tol_samples = std.f64.ceil(48000.0 * frame_seconds).to_u64()
+        let diff_s = if dec_samples >= expected_samples { dec_samples - expected_samples } else { expected_samples - dec_samples }
+        if diff_s > tol_samples {
+            fail cin_err("decoded audio drift exceeds one video frame")
+        }
+        waveform_json = compare_pcm16_waveforms(
+            wav_bytes.view_of(),
+            raw_pcm.view_of(),
+            expected_samples,
+            dec_samples,
+            tol_samples.to_u32(),
+        )?
+        decoded_samples_opt = .Some(dec_samples)
+    }
+
+    // 7. Read encoded movie, publish atomically to destination, clean scratch dir
+    let movie_bytes = std.sys.Fs.read(tmp_movie) catch {
+        std.sys.IoError { .. } => fail cin_err("missing delivery output")
+    }
+    if movie_bytes.is_empty() { fail cin_err("missing delivery output") }
+    ensure_parent_dir(dest_movie)?
+    if (try std.sys.Fs.rename(tmp_movie, dest_movie)).is_err() {
+        std.sys.Fs.write(dest_movie, movie_bytes) catch {
+            std.sys.IoError { .. } => fail cin_err("failed writing delivery movie '${dest_movie}'")
+        }
+        let _ = try std.sys.Fs.remove(tmp_movie)
+    }
+    let _ = try std.sys.Fs.remove(decoded_raw_path)
+
+    let media_o = JObj.new()
+    media_o.put("path", jstr(dest_movie))
+    media_o.put("bytes", ju64(movie_bytes.len()))
+    media_o.put("sha256", jstr(pe_codec.sha256(movie_bytes.view_of())))
+    media_o.put("blake3", jstr(pe_codec.digest(movie_bytes.view_of())))
+
+    let rep = JObj.new()
+    rep.put("plan", jstr(spec.plan_id))
+    rep.put("format", jstr(fmt))
+    rep.put("path", jstr(dest_movie))
+    rep.put("videoPath", jstr(dest_movie))
+    if has_audio {
+        rep.put("audioPath", jstr(wav_path))
+    }
+    rep.put("adapter", jstr("ffmpeg"))
+    rep.put("decoded", ju64(decoded_frames))
+    rep.put("video", jstr(video_codec))
+    rep.put("audio", if has_audio { jstr(audio_codec) } else { jnull() })
+    rep.put("width", ju32(vw))
+    rep.put("height", ju32(vh))
+    rep.put("sourceSize", ju32_pair(spec.source_width, spec.source_height))
+    rep.put("downsampled", jbool(vw != spec.source_width || vh != spec.source_height))
+    rep.put("fps", ju32_pair(p, q))
+    rep.put("sampleRate", if has_audio { ju32(48000u32) } else { jnull() })
+    rep.put("channels", if has_audio { ju32(2u32) } else { jnull() })
+    rep.put("delayCompensation", if has_audio { jstr("FFmpeg demux and PCM decode") } else { jnull() })
+    rep.put("seconds", jf64(seconds))
+    rep.put("samples", match decoded_samples_opt { .Some(n) => ju64(n), .None => jnull() })
+    rep.put("colors", jstr("BT.709 primaries, sRGB transfer, limited YUV"))
+    if has_audio {
+        rep.put("waveform", move waveform_json)
+    }
+    rep.put("probe", move probe)
+    rep.put("media", media_o.build())
+    rep.put("verified", jbool(true))
+    let report_val = rep.build()
+
+    let rep_bytes = jstr_to_vec(jencode_canonical(report_val))
+    std.sys.Fs.write(dest_report, rep_bytes) catch {
+        std.sys.IoError { .. } => fail cin_err("failed writing delivery receipt '${dest_report}'")
+    }
+    report_val
+}
+
+/// Renders a complete film plan (PNG/EXR frames, 48 kHz WAV + stems + mix.json + audio.receipt.json,
+/// per-frame sealed v2 receipts, contact sheet PNG, and manifest.json) directly to `out_dir` on disk.
+/// Ideal for host engines, CLI tools, and end-to-end FFmpeg delivery pipelines.
+pub fn render_plan_to_disk(
+    plan_id: str,
+    scene: CinemaScene,
+    seq: Sequence,
+    move take: Take,
+    cfg: PlanSettings,
+    out_dir: str,
+    render_pass: |Director, u32, str, PlanSettings| -> Result<Vec<[f32; 4]>, CinemaError> from { render_pass },
+    render_interface: |u32, u32, u32, [u32; 2]| -> Result<Vec<u8>, CinemaError> from { render_interface },
+) -> std.json.Value needs { std.sys.Fs } fails { CinemaError } {
+    let dir_obj = Director { scene: scene.clone_scene(), seq: seq.clone_seq(), take: move take, width: cfg.width, height: cfg.height }
+    let inspector = Inspector.new(dir_obj, cfg.review)?
+    std.sys.Fs.make_dir_all("${out_dir}/frames") catch { std.sys.IoError { .. } => fail cin_err("failed creating frames dir") }
+    if cfg.has("png") {
+        std.sys.Fs.make_dir_all("${out_dir}/png") catch { std.sys.IoError { .. } => fail cin_err("failed creating png dir") }
+    }
+    if cfg.has("exr") {
+        std.sys.Fs.make_dir_all("${out_dir}/exr") catch { std.sys.IoError { .. } => fail cin_err("failed creating exr dir") }
+    }
+
+    let manifest_files = JObj.new()
+    // 1. Synthesize & write WAV + stems + mix.json + audio.receipt.json
+    let audio_receipt = jnull()
+    if cfg.has("wav") {
+        let sched = dir_obj.audio_full(cfg)?
+        let synth = synthesize_film_audio(plan_id, scene, sched, cfg.stems.view_of())?
+        std.sys.Fs.write("${out_dir}/mix.wav", synth.master_wav) catch {
+            std.sys.IoError { .. } => fail cin_err("failed writing mix.wav")
+        }
+        manifest_files.put("mix.wav", audio_file_entry_disk(synth.master_wav.view_of()))
+        for si in 0u64..cfg.stems.len() {
+            let st = cfg.stems[si]
+            if synth.stem_wavs.get_view(st) is .Some(sw) {
+                std.sys.Fs.make_dir_all("${out_dir}/stems") catch { std.sys.IoError { .. } => fail cin_err("failed creating stems dir") }
+                let sbytes = Vec.with_capacity<u8>(sw.len())
+                push_bytes_slice_disk(mut sbytes, sw.view_of())
+                std.sys.Fs.write("${out_dir}/stems/${st}.wav", sbytes) catch {
+                    std.sys.IoError { .. } => fail cin_err("failed writing stem ${st}")
+                }
+                manifest_files.put("stems/${st}.wav", audio_file_entry_disk(sw.view_of()))
+            }
+        }
+        let mix_b = jstr_to_vec(jencode_canonical(synth.mix_json))
+        std.sys.Fs.write("${out_dir}/mix.json", mix_b) catch { std.sys.IoError { .. } => fail cin_err("failed writing mix.json") }
+        manifest_files.put("mix.json", audio_file_entry_disk(mix_b.view_of()))
+        let rec_b = jstr_to_vec(jencode_canonical(synth.receipt_json))
+        std.sys.Fs.write("${out_dir}/audio.receipt.json", rec_b) catch { std.sys.IoError { .. } => fail cin_err("failed writing audio.receipt.json") }
+        audio_receipt = move synth.receipt_json
+    }
+
+    // 2. Render frames + write PNG/EXR/passes + per-frame receipts
+    let frame_rgbs = pe_codec.SortedMap.new<Vec<u8>>()
+    let frame_receipts = pe_codec.SortedMap.new<std.json.Value>()
+    let planes = cfg.planes()
+    let has_pt = cfg.path_trace_json is .Some(_)
+    let iface_mode: str = match cfg.interface_json {
+        .Some(ij) => match (try parse_json_str(ij)) {
+            .Ok(iv) => jread_str(iv, "mode", "off", "interface") catch { _ => "off" }
+            .Err(_) => "off"
+        }
+        .None => "off"
+    }
+
+    for fi in 0u64..cfg.frames.len() {
+        let frame = cfg.frames[fi]
+        let f6 = pad_u32(frame, 6u64)
+        let sample = inspector.sample(dir_obj, frame)?
+        let f_files = JObj.new()
+        let f_sched = JObj.new()
+        let iface_opt: Option<Vec<u8>> = if iface_mode == "composite" || iface_mode == "separate" || iface_mode == "both" {
+            let il = match render_interface(cfg.width, cfg.height, frame, seq.fps) {
+                .Ok(b) => move b
+                .Err(e) => fail e
+            }
+            .Some(move il)
+        } else { .None }
+
+        for pi in 0u64..planes.len() {
+            let pname = planes[pi]
+            let cmd = dir_obj.plane(frame, pname, cfg)?
+            f_sched.put(pname.clone(), jstr(jfingerprint(cmd)))
+            if pname == "beauty" {
+                let linear = match render_pass(dir_obj, frame, "beauty", cfg) {
+                    .Ok(b) => move b
+                    .Err(e) => fail e
+                }
+                if cfg.has("exr") {
+                    let exr = encode_exr_plane("beauty", frame, cfg.width, cfg.height, seq.fps, has_pt, linear.view_of(), sample)?
+                    let ep = "exr/${f6}.exr"
+                    std.sys.Fs.write("${out_dir}/${ep}", exr) catch { std.sys.IoError { .. } => fail cin_err("failed writing ${ep}") }
+                    let ent = audio_file_entry_disk(exr.view_of())
+                    f_files.put(ep.clone(), jclone(ent))
+                    manifest_files.put(ep, move ent)
+                }
+                if cfg.has("png") {
+                    let look = display_look_from_sample(sample)?
+                    let rgb = match iface_opt {
+                        .Some(ref_if) => if iface_mode == "composite" || iface_mode == "both" {
+                            display_transform_rgb8_with_interface(cfg.width, cfg.height, linear.view_of(), look, .Some(ref_if.view_of()))?
+                        } else {
+                            display_transform_rgb8(cfg.width, cfg.height, linear.view_of(), look)?
+                        }
+                        .None => display_transform_rgb8(cfg.width, cfg.height, linear.view_of(), look)?
+                    }
+                    let png = encode_rgb8_png(cfg.width, cfg.height, rgb.view_of())?
+                    let pp = "png/${f6}.png"
+                    std.sys.Fs.write("${out_dir}/${pp}", png) catch { std.sys.IoError { .. } => fail cin_err("failed writing ${pp}") }
+                    let ent = audio_file_entry_disk(png.view_of())
+                    f_files.put(pp.clone(), jclone(ent))
+                    manifest_files.put(pp, move ent)
+                    let _ = frame_rgbs.insert("${frame}", move rgb)
+                }
+            } else {
+                let linear = match render_pass(dir_obj, frame, pname, cfg) {
+                    .Ok(b) => move b
+                    .Err(e) => fail e
+                }
+                let exr = encode_exr_plane(pname, frame, cfg.width, cfg.height, seq.fps, has_pt, linear.view_of(), sample)?
+                std.sys.Fs.make_dir_all("${out_dir}/passes/${pname}") catch { std.sys.IoError { .. } => fail cin_err("failed creating pass dir") }
+                let pp = "passes/${pname}/${f6}.exr"
+                std.sys.Fs.write("${out_dir}/${pp}", exr) catch { std.sys.IoError { .. } => fail cin_err("failed writing ${pp}") }
+                let ent = audio_file_entry_disk(exr.view_of())
+                f_files.put(pp.clone(), jclone(ent))
+                manifest_files.put(pp, move ent)
+            }
+        }
+        if iface_opt is .Some(ref_if) {
+            if iface_mode == "separate" || iface_mode == "both" {
+                std.sys.Fs.make_dir_all("${out_dir}/interface") catch { std.sys.IoError { .. } => fail cin_err("failed creating interface dir") }
+                let ipng = encode_rgba8_png(cfg.width, cfg.height, ref_if.view_of())?
+                let ip = "interface/${f6}.png"
+                std.sys.Fs.write("${out_dir}/${ip}", ipng) catch { std.sys.IoError { .. } => fail cin_err("failed writing ${ip}") }
+                let ent = audio_file_entry_disk(ipng.view_of())
+                f_files.put(ip.clone(), jclone(ent))
+                manifest_files.put(ip, move ent)
+            }
+        }
+
+        let f_files_v = f_files.build()
+        let f_sched_v = f_sched.build()
+        let tc = timecode(frame, seq.fps)
+        let seal = seal_frame_receipt(ReceiptSealInput {
+            plan_id: plan_id.clone()
+            frame
+            files_json: jencode_canonical(f_files_v)
+            schedule_json: jencode_canonical(f_sched_v)
+            sample_json: jencode_canonical(sample)
+            timecode: tc.clone()
+        })
+        let rec = JObj.new()
+        rec.put("plan", jstr(plan_id))
+        rec.put("frame", ju32(frame))
+        rec.put("timecode", jstr(tc))
+        rec.put("files", move f_files_v)
+        rec.put("schedule", move f_sched_v)
+        rec.put("sample", move sample)
+        rec.put("seal", jstr(seal))
+        let rec_v = rec.build()
+        let rec_path = "frames/${f6}.json"
+        let rec_bytes = jstr_to_vec(jencode_canonical(rec_v))
+        std.sys.Fs.write("${out_dir}/${rec_path}", rec_bytes) catch { std.sys.IoError { .. } => fail cin_err("failed writing ${rec_path}") }
+        manifest_files.put(rec_path, audio_file_entry_disk(rec_bytes.view_of()))
+        let _ = frame_receipts.insert("${frame}", move rec_v)
+    }
+
+    // 3. Contact sheet PNG (when PNG beauty exists)
+    let sheet_map = jnull()
+    if cfg.has("png") {
+        let (sheet_png, map_v) = render_contact_sheet(seq, cfg, frame_rgbs, frame_receipts)?
+        std.sys.Fs.write("${out_dir}/contact.png", sheet_png) catch { std.sys.IoError { .. } => fail cin_err("failed writing contact.png") }
+        manifest_files.put("contact.png", audio_file_entry_disk(sheet_png.view_of()))
+        sheet_map = move map_v
+    }
+
+    let man = JObj.new()
+    man.put("plan", jstr(plan_id))
+    man.put("take", jstr(dir_obj.take.integrity))
+    man.put("width", ju32(cfg.width))
+    man.put("height", ju32(cfg.height))
+    man.put("fps", ju32_pair(seq.fps[0u64], seq.fps[1u64]))
+    man.put("frames", ju32_list(cfg.frames.view_of()))
+    man.put("range", ju32_pair(cfg.range[0u64], cfg.range[1u64]))
+    man.put("files", manifest_files.build())
+    man.put("contactSheet", move sheet_map)
+    if !audio_receipt.is_null() {
+        man.put("audio", move audio_receipt)
+    }
+    let man_v = man.build()
+    let man_bytes = jstr_to_vec(jencode_canonical(man_v))
+    std.sys.Fs.write("${out_dir}/manifest.json", man_bytes) catch { std.sys.IoError { .. } => fail cin_err("failed writing manifest.json") }
+    man_v
+}
+
+priv fn push_bytes_slice_disk(mut out: Vec<u8>, src: [u8]) {
+    for i in 0u64..src.len() { out.push(src[i]) }
+}
+
+priv fn audio_file_entry_disk(data: [u8]) -> std.json.Value {
+    let o = JObj.new()
+    o.put("bytes", ju64(data.len()))
+    o.put("sha256", jstr(pe_codec.sha256(data)))
+    o.put("blake3", jstr(pe_codec.digest(data)))
+    o.build()
+}
+
+/// Builds a `DisplayLook` from a frame `sample` JSON (`media.rs::Look::from_sample`).
+pub fn display_look_from_sample(sample: std.json.Value) -> DisplayLook fails { CinemaError } {
+    let views = match jget(sample, "views") {
+        .Some(.List { items }) => move items
+        _ => fail cin_err("missing frame views")
+    }
+    if views.len() == 0u64 || views.len() > 2u64 { fail cin_err("expected one or two views") }
+    let v0 = views[0u64]
+    let w0 = jread_f64(v0, "weight", 1.0, "view")?
+    let c0 = match jget(v0, "camera") { .Some(c) => move c, .None => jobj_empty() }
+    let e0 = jread_f64(c0, "exposure", 1.0, "camera")?
+    let g0 = match jget(c0, "grade") { .Some(g) => Grade.from_json(g)?, .None => Grade.default() }
+    if views.len() == 1u64 {
+        if w0 < 0.0 || w0 > 1.0 || e0 < 0.001 || e0 > 64.0 { fail cin_err("invalid view") }
+        if std.f64.abs(w0 - 1.0) >= 1e-6 { fail cin_err("incomplete view weights") }
+        g0.validate()?
+        return DisplayLook.single(e0.to_f32(), g0)
+    }
+    let v1 = views[1u64]
+    let w1 = jread_f64(v1, "weight", 0.0, "view")?
+    let c1 = match jget(v1, "camera") { .Some(c) => move c, .None => jobj_empty() }
+    let e1 = jread_f64(c1, "exposure", 1.0, "camera")?
+    let g1 = match jget(c1, "grade") { .Some(g) => Grade.from_json(g)?, .None => Grade.default() }
+    DisplayLook.dissolve(e0, g0, w0, e1, g1, w1)?
+}

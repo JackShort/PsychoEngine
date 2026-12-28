@@ -1,0 +1,392 @@
+/// Authorization, receipts and recovery form one boundary for individual
+/// resource replacements as well as multi-resource Studio updates.
+namespace pe
+
+priv fn live_save_result(
+    mut svc: engine.EngineService, name: str, key: str, hash: str, move out: std.json.Value,
+) -> Result<str, engine.EngineFault> {
+    if svc.store.check_receipt(svc.actor, name, key, hash)? is .Some(prev) { return .Ok(prev) }
+    let receipt = std.json.object()
+    receipt.push("id", cli_text(svc.store.mint_token("op")))
+    receipt.push("key", cli_text(key))
+    receipt.push("created", std.json.Value.from_u64(svc.jobs.now))
+    receipt.push("retainUntil", std.json.Value.from_u64(svc.jobs.now + 86400u64))
+    cli_set_member(mut out, "receipt", receipt.finish())
+    let raw = live_encoded(out)
+    if raw.len() > 67108864u64 { return .Err(engine.EngineFault.new("invalid_request", "receipt over limit")) }
+    svc.store.save_receipt(svc.actor, name, key, hash, raw)
+    .Ok(raw)
+}
+
+priv fn live_unlock(mut db: Option<engine.SqliteProjectStore>, mut svc: engine.EngineService) -> Result<(), engine.EngineFault>
+needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    if save_changes(db, mut svc) is .Some(f) { return .Err(f) }
+    release_direct_db(mut db, mut svc)
+    .Ok(())
+}
+
+/// An editable host may call back into the project while the page is busy.
+/// Publish pending events before releasing the writer. Reload any intervening
+/// changes before committing an observation, including failed observations.
+priv fn live_send_unlocked(
+    pdir: str, mut svc: engine.EngineService, mut db: Option<engine.SqliteProjectStore>,
+    rec: LiveGameDiskRecord, op: str, raw: str, timeout: u64,
+) -> Result<std.json.Value, engine.EngineFault>
+needs { std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, pe.ffi.sqlite.SqliteRaw } {
+    let held = db is .Some(_)
+    live_unlock(mut db, mut svc)?
+    let response = live_request(rec, op, raw, timeout)
+    if held { reacquire_direct_db(pdir, mut db, mut svc)? }
+    move response
+}
+
+priv fn live_control(
+    svc: engine.EngineService, sid: str, attachment: str,
+) -> Result<LiveGameDiskRecord, engine.EngineFault> needs { std.sys.Fs } {
+    let root = live_build_root(svc)
+    let link = read_live_link_record(root, sid, attachment)?
+    let rec = read_live_game_record(root, svc.actor, link.game)?
+    if link.access != "control" || !rec.controls {
+        return .Err(engine.EngineFault.new("runtime_read_only", "Updating a running development game requires an opted-in control attachment"))
+    }
+    .Ok(move rec)
+}
+
+priv fn live_expected_tick(args: std.json.Value) -> Result<std.json.Value, engine.EngineFault> {
+    if args.get_view("expectedTick") is .None { return .Ok(.Null) }
+    if args.get_view("expectedTick") is .Some(item) && item.as_u64() is .Some(n) && n <= 4294967295u64 {
+        return .Ok(std.json.Value.from_u64(n))
+    }
+    .Err(engine.EngineFault.new("invalid_request", "expected non-negative integer for expectedTick"))
+}
+
+priv fn live_intervene(
+    pdir: str, mut svc: engine.EngineService, mut db: Option<engine.SqliteProjectStore>,
+    sid: str, kind: str, args: std.json.Value, move payload: std.json.Value,
+) -> Result<std.json.Value, engine.EngineFault>
+needs { std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, pe.ffi.sqlite.SqliteRaw } {
+    let .Some(session) = svc.store.sessions.get_view(sid) else {
+        return .Err(engine.EngineFault.new("unknown_session", "unknown session"))
+    }
+    session.require_grant(.Execute)?
+    let name = "runtime.${kind}"
+    let key = engine.extract_request_key(args)?
+    let hash = engine.request_hash(live_encoded(args))
+    if svc.store.check_receipt(svc.actor, name, key, hash)? is .Some(prev) { return engine.parse_json_obj(prev) }
+    let attachment = engine.j_req_str(args, "attachment")?
+    let rec = live_control(svc, sid, attachment)?
+    let detail = std.json.object()
+    detail.push("session", cli_text(sid))
+    detail.push("instance", cli_text(rec.instance))
+    detail.push("build", cli_text(rec.build))
+    detail.push("operation", cli_text(kind))
+    detail.push("attachment", cli_text(attachment))
+    detail.push("key", cli_text(key))
+    detail.push("digest", cli_text(engine.request_hash(live_encoded(payload))))
+    let request = svc.store.emit_event("runtime.intervention.request", svc.actor, live_encoded(detail.finish()))
+    cli_set_member(mut payload, "requestKey", cli_text(hash))
+    let response = live_send_unlocked(pdir, mut svc, mut db, rec, kind, live_encoded(payload), 20000u64)
+    let observed = std.json.object()
+    observed.push("request", std.json.Value.from_u64(request))
+    let result = match move response {
+        .Err(e) => {
+            observed.push("reason", cli_text(e.message))
+            let _ = svc.store.emit_event("runtime.intervention.failed", svc.actor, live_encoded(observed.finish()))
+            return .Err(e)
+        }
+        .Ok(out) => move out
+    }
+    if kind == "pluginSwap" && result.get_view("receipt") is .Some(value) && result.get_view("epoch") is .None {
+        let epoch = value.to_owned()
+        cli_set_member(mut result, "epoch", move epoch)
+    }
+    observed.push("observation", engine.parse_json_obj(engine.abbreviate_json(live_encoded(result)))?)
+    let seq = svc.store.emit_event(name, svc.actor, live_encoded(observed.finish()))
+    cli_set_member(mut result, "audit", std.json.Value.from_u64(seq))
+    engine.parse_json_obj(live_save_result(mut svc, name, key, hash, move result)?)
+}
+
+priv fn live_ui_payload(root: str, next: LiveSnapshot) -> Result<std.json.Value, engine.EngineFault> needs { std.sys.Fs } {
+    let path = live_manifest_path(root, next, "interface.pui")?
+    let bytes = std.sys.Fs.read(path) catch {
+        _ => return .Err(engine.EngineFault.new("digest_mismatch", "replacement UI differs from build manifest"))
+    }
+    let digest = pe_codec.sha256(bytes.view_of())
+    if live_file_sha(next, "interface.pui") != .Some(digest.clone()) {
+        return .Err(engine.EngineFault.new("digest_mismatch", "replacement UI differs from build manifest"))
+    }
+    let out = std.json.object()
+    out.push("path", cli_text(path))
+    out.push("digest", cli_text(digest))
+    out.push("sourceBuild", cli_text(next.id))
+    out.push("sourceRevision", cli_text(next.revision))
+    .Ok(out.finish())
+}
+
+priv fn live_geometry_payload(
+    kind: str, old: LiveSnapshot, next: LiveSnapshot, pose: str, keep: bool,
+    tick: std.json.Value, route: Option<std.json.Value>,
+) -> std.json.Value {
+    let out = std.json.object()
+    out.push("fromBuild", cli_text(old.id))
+    if kind == "modelSwap" {
+        out.push("modelBuild", cli_text(next.id))
+        out.push("modelRevision", cli_text(next.revision))
+        out.push("keepCollider", .Bool { value: keep })
+    } else {
+        out.push("fromRevision", cli_text(old.revision))
+        if kind == "sceneSwap" {
+            out.push("sceneBuild", cli_text(next.id))
+            out.push("sceneRevision", cli_text(next.revision))
+            out.push("poseMode", cli_text(pose))
+        } else {
+            out.push("materialBuild", cli_text(next.id))
+            out.push("materialRevision", cli_text(next.revision))
+        }
+    }
+    out.push("root", cli_text(next.root))
+    out.push("manifestSha256", cli_text(next.seal))
+    out.push("expectedTick", tick.clone())
+    if route is .Some(vt) { out.push("virtualTexture", vt.clone()) }
+    out.finish()
+}
+
+priv fn live_program_payload(
+    root: str, old: LiveSnapshot, next: LiveSnapshot, tick: std.json.Value,
+) -> Result<std.json.Value, engine.EngineFault> needs { std.sys.Fs } {
+    let code = live_models_code_name(next)
+    let .Some(world_sha) = live_file_sha(next, "world.json") else {
+        return .Err(engine.EngineFault.new("invalid_manifest", "missing world seal"))
+    }
+    let .Some(code_sha) = live_file_sha(next, code) else {
+        return .Err(engine.EngineFault.new("invalid_manifest", "missing ${code} seal"))
+    }
+    let out = std.json.object()
+    out.push("fromBuild", cli_text(old.id))
+    out.push("programBuild", cli_text(next.id))
+    out.push("fromRevision", cli_text(old.revision))
+    out.push("programRevision", cli_text(next.revision))
+    out.push("expectedTick", tick.clone())
+    out.push("world", cli_text(live_manifest_path(root, next, "world.json")?))
+    out.push("worldSha256", cli_text(world_sha))
+    out.push("code", cli_text(live_manifest_path(root, next, code)?))
+    out.push("codeSha256", cli_text(code_sha))
+    .Ok(out.finish())
+}
+
+priv fn live_undo_params(result: std.json.Value, preview: bool) -> std.json.Value {
+    let clear = engine.j_opt_str_list(result, "clearPreview")
+    let values = std.json.object()
+    if result.get_view("rollback") is .Some(.Object { keys, values: prior }) {
+        for i in 0u64..keys.len() {
+            if !preview || !clear.contains(keys[i]) { values.push(keys[i].clone(), prior[i].clone()) }
+        }
+    }
+    let out = std.json.object()
+    out.push("values", values.finish())
+    out.push("preview", .Bool { value: preview })
+    out.push("clearPreview", live_strings(clear.view_of()))
+    out.finish()
+}
+
+priv fn live_step_payload(
+    root: str, old: LiveSnapshot, next: LiveSnapshot, step: LivePlannedStep,
+    previous: Option<std.json.Value>, tick: std.json.Value, route: std.json.Value,
+) -> Result<std.json.Value, engine.EngineFault> needs { std.sys.Fs } {
+    let reverse = previous is .Some(_)
+    let expected: std.json.Value = if reverse { .Null } else { tick.clone() }
+    if step.kind == "uiSwap" { return live_ui_payload(root, next) }
+    if step.kind == "programSwap" { return live_program_payload(root, old, next, expected) }
+    if step.kind == "paramSwap" {
+        if previous is .Some(result) { return .Ok(live_undo_params(result, step.param_preview)) }
+        let out = std.json.object()
+        if step.param_values is .Some(v) { out.push("values", v.clone()) } else { out.push("values", cli_empty_obj()) }
+        out.push("preview", .Bool { value: step.param_preview })
+        out.push("clearPreview", live_strings(step.param_clear.view_of()))
+        return .Ok(out.finish())
+    }
+    let pose = if reverse { "preserve" } else { engine.j_opt_str(step.summary, "poseMode") ?? "preserve" }
+    let keep = engine.j_opt_bool(step.summary, "keepCollider", false)
+    .Ok(live_geometry_payload(step.kind, old, next, pose, keep, expected, .Some(route.clone())))
+}
+
+
+priv fn live_run_step(
+    pdir: str, mut svc: engine.EngineService, mut db: Option<engine.SqliteProjectStore>,
+    sid: str, args: std.json.Value, step: LivePlannedStep, old: LiveSnapshot, next: LiveSnapshot,
+    previous: Option<std.json.Value>, index: u64, tick: std.json.Value, route: std.json.Value,
+    expected_build: Option<str>,
+) -> Result<std.json.Value, engine.EngineFault>
+needs { std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, pe.ffi.sqlite.SqliteRaw } {
+    let phase = if previous is .Some(_) { "rollback" } else { "step" }
+    let key = engine.extract_request_key(args)?
+    let request = std.json.object()
+    request.push("attachment", live_field(args, "attachment"))
+    request.push("requestKey", cli_text("${key}/${phase}-${index}"))
+    if args.get_view("expectedTick") is .Some(t) { request.push("expectedTick", t.to_owned()) }
+    let payload = live_step_payload(live_build_root(svc), old, next, step, previous, tick, route)?
+    if expected_build is .Some(id) { cli_set_member(mut payload,"expectedBuild",cli_text(id)) }
+    // SQLite is unlocked between consumers. On the host, only an
+    // uninterrupted chain of writes may continue or undo this plan.
+    cli_set_member(mut payload,"applyGroup",cli_text(engine.request_hash(live_encoded(args))))
+    if index>0u64 || previous is .Some(_) {
+        cli_set_member(mut payload,"continueApply",.Bool { value: true })
+    }
+    live_intervene(pdir, mut svc, mut db, sid, step.kind, request.finish(), move payload)
+}
+
+priv fn live_row(index: u64, kind: str) -> std.json.Value {
+    let item = std.json.object()
+    item.push("index", std.json.Value.from_u64(index))
+    item.push("kind", cli_text(kind))
+    item.finish()
+}
+
+priv fn live_recover(
+    pdir: str, mut svc: engine.EngineService, mut db: Option<engine.SqliteProjectStore>,
+    sid: str, args: std.json.Value, instance: str, old: LiveSnapshot, next: LiveSnapshot,
+    plan: LiveUpdatePlan, move applied: Vec<std.json.Value>, previous: [std.json.Value],
+    failed: u64, reason: str, start: u64,
+) -> engine.EngineFault
+needs { std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, pe.ffi.sqlite.SqliteRaw } {
+    let recovered = true
+    let recovery = Vec.new<std.json.Value>()
+    let i = failed
+    while i > 0u64 {
+        i -= 1u64
+        let step = plan.steps[i]
+        let row = live_row(i, step.kind)
+        let response = live_run_step(pdir, mut svc, mut db, sid, args, step, next, old, .Some(previous[i].clone()), i, .Null, plan.pages.reverse, .None)
+        match move response {
+            .Ok(result) => {
+                cli_set_member(mut row, "rolledBack", .Bool { value: true })
+                cli_set_member(mut row, "result", move result)
+            }
+            .Err(err) => {
+                recovered = false
+                cli_set_member(mut row, "rolledBack", .Bool { value: false })
+                cli_set_member(mut row, "error", cli_text(err.message))
+            }
+        }
+        recovery.push(move row)
+    }
+    let obj = std.json.object()
+    obj.push("instance", cli_text(instance))
+    obj.push("fromBuild", cli_text(old.id))
+    obj.push("build", cli_text(next.id))
+    obj.push("failedIndex", std.json.Value.from_u64(failed))
+    obj.push("failedStep", cli_text(plan.steps[failed].kind))
+    obj.push("error", cli_text(reason))
+    obj.push("appliedBeforeFailure", cli_list_value(move applied))
+    obj.push("recovery", cli_list_value(move recovery))
+    obj.push("recovered", .Bool { value: recovered })
+    obj.push("elapsedMs", live_elapsed_ms(start))
+    let detail = live_encoded(obj.finish())
+    let _ = svc.store.emit_event("runtime.apply.rolled_back", svc.actor, detail)
+    let why = if recovered {
+        "Live update failed on a later consumer and rolled back all earlier swaps"
+    } else {
+        "Live update failed and partial rollback encountered errors; inspect recovery or restart"
+    }
+    engine.EngineFault.with_detail("live_update_rolled_back", why, detail)
+}
+
+priv fn live_host_runtime_apply(
+    pdir: str, mut svc: engine.EngineService, mut db: Option<engine.SqliteProjectStore>,
+    args: std.json.Value, args_json: str,
+) -> Result<str, engine.EngineFault>
+needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw } {
+    let sess = svc.session_with(args, .Execute)?
+    let key = engine.extract_request_key(args)?
+    let hash = engine.request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, "runtime.apply", key, hash)? is .Some(prev) { return .Ok(prev) }
+    let attachment = engine.j_req_str(args, "attachment")?
+    let rec = live_control(svc, sess.id, attachment)?
+    let root = live_build_root(svc)
+    let (old, next) = live_snapshot_pair(svc, args)?
+    if !rec.checked.contains(next.id) {
+        rec.checked.push(next.id.clone())
+        write_live_game_record(root, rec)?
+    }
+    let tick = live_expected_tick(args)?
+    let keep = engine.j_opt_bool(args, "keepCollider", false)
+    let preview = engine.j_opt_bool(args, "preview", false)
+    let start = std.sys.Clock.now()
+    let plan = live_plan(root, old, next, args)?
+    cli_set_member(mut plan.report, "elapsedMs", live_elapsed_ms(start))
+    if !plan.compatible {
+        return .Err(engine.EngineFault.with_detail(
+            "incompatible_live_update",
+            "The running development game was left unchanged. Inspect issues or restart with the new build",
+            live_encoded(plan.report),
+        ))
+    }
+    let applied = Vec.new<std.json.Value>()
+    let kinds = Vec.new<str>()
+    let results = Vec.new<std.json.Value>()
+    // An outgoing parameter write still targets the current build. The
+    // first content change advances it for every following resource.
+    let active = old.id.clone()
+    for i in 0u64..plan.steps.len() {
+        let step = plan.steps[i]
+        let response = live_run_step(pdir, mut svc, mut db, sess.id, args, step, old, next, .None, i, tick, plan.pages.forward, .Some(active.clone()))
+        match move response {
+            .Ok(result) => {
+                let row = live_row(i, step.kind)
+                cli_set_member(mut row, "result", result.clone())
+                applied.push(move row)
+                if step.kind!="paramSwap" { active = next.id.clone() }
+                kinds.push(step.kind.clone())
+                results.push(move result)
+            }
+            .Err(e) => {
+                let fault = live_recover(pdir, mut svc, mut db, sess.id, args, rec.instance, old, next,
+                    plan, move applied, results.view_of(), i, e.message, start)
+                if save_changes(db, mut svc) is .Some(problem) { return .Err(problem) }
+                return .Err(fault)
+            }
+        }
+    }
+    let out = plan.report
+    cli_set_member(mut out, "instance", cli_text(rec.instance))
+    cli_set_member(mut out, "unchanged", .Bool { value: applied.is_empty() })
+    if !applied.is_empty() {
+        let rollback = live_host_build_rollback_json(
+            attachment, old.id, next.id, keep, preview, kinds.view_of(), results.view_of(),
+        )
+        cli_set_member(mut out, "rollback", move rollback)
+        cli_set_member(mut out, "elapsedMs", live_elapsed_ms(start))
+    }
+    cli_set_member(mut out, "applied", cli_list_value(move applied))
+    let seq = svc.store.emit_event("runtime.apply", svc.actor, engine.abbreviate_json(live_encoded(out)))
+    cli_set_member(mut out, "audit", std.json.Value.from_u64(seq))
+    live_save_result(mut svc, "runtime.apply", key, hash, move out)
+}
+
+priv fn live_plugin_publish(
+    pdir: str, mut svc: engine.EngineService, mut db: Option<engine.SqliteProjectStore>,
+    args: std.json.Value, ui: bool,
+) -> Result<str, engine.EngineFault>
+needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw } {
+    let sess = svc.session_with(args, .Execute)?
+    let key = engine.extract_request_key(args)?
+    let kind = if ui { "uiSwap" } else { "modelSwap" }
+    let hash = engine.request_hash(live_encoded(args))
+    if svc.store.check_receipt(svc.actor, "runtime.${kind}", key, hash)? is .Some(prev) { return .Ok(prev) }
+    let root = live_build_root(svc)
+    let payload = if ui {
+        let s = live_sealed_snapshot(svc, root, engine.j_req_str(args, "build")?)?
+        if s.draft { return .Err(engine.EngineFault.new("unknown_build", "ui.reload requires a finished build")) }
+        live_ui_payload(root, s)?
+    } else {
+        let (old, next) = live_snapshot_pair(svc, args)?
+        let report = live_model_preflight(root, old, next, args)?
+        if !engine.j_opt_bool(report, "compatible", false) {
+            return .Err(engine.EngineFault.with_detail("incompatible_replacement", "The development game was left unchanged. Review preflight issues before trying again", live_encoded(report)))
+        }
+        let keep = engine.j_opt_bool(args, "keepCollider", false)
+        live_geometry_payload("modelSwap", old, next, "preserve", keep, live_expected_tick(args)?, .None)
+    }
+    let result = live_intervene(pdir, mut svc, mut db, sess.id, kind, args, move payload)?
+    .Ok(live_encoded(result))
+}

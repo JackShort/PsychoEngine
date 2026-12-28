@@ -74,15 +74,41 @@ pub enum LibraryScriptError {
 pub service LibraryScripts {
     /// Compile the script, unless that was done before, and call it once.
     fn call(library: ScriptLibrary, source: str, input: str) -> Result<str, LibraryScriptError>
+    /// Compile (or reuse cached) a project's gameplay libraries and invoke one detached method under `budget`.
+    fn invoke_sdk(
+        cache_dir: str,
+        libraries: Vec<SdkLibraryFile>,
+        lib_id: str,
+        method: str,
+        args_json: str,
+        budget: u64,
+    ) -> Result<SdkInvokeResult, SdkInvokeError>
 }
 
 pub layer LibraryScripts.Live: LibraryScripts needs { std.sys.Env, std.sys.Fs, std.sys.Process, ScriptDlRaw } {
     fn call(library: ScriptLibrary, source: str, input: str) -> Result<str, LibraryScriptError> { call_library_script(library, source, input) }
+    fn invoke_sdk(
+        cache_dir: str,
+        libraries: Vec<SdkLibraryFile>,
+        lib_id: str,
+        method: str,
+        args_json: str,
+        budget: u64,
+    ) -> Result<SdkInvokeResult, SdkInvokeError> {
+        invoke_sdk_library(cache_dir, libraries, lib_id, method, args_json, budget)
+    }
 }
 
 /// The folder for compiled scripts. It holds nothing that cannot be made again.
 pub fn script_cache_folder() -> str needs { std.sys.Env } {
-    match std.sys.Env.var("PE_SCRIPT_CACHE") { .Some(v) if v.len() > 0u64 => v, _ => "/tmp/pe-script-cache-v4" }
+    if std.sys.Env.var("PE_SCRIPT_CACHE") is .Some(v) && !v.is_empty() { return v }
+    // Installed guests are executable code. Keep the cache with this
+    // installation's private state, even on machines with shared /tmp.
+    if std.sys.Env.var("PE_INSTALLED_TOOLCHAIN") is .Some(sdk) && !sdk.is_empty()
+        && std.sys.Env.var("ENGINE_STATE") is .Some(state) && !state.is_empty() {
+        return "${state}/scripts-v4"
+    }
+    "/tmp/pe-script-cache-v4"
 }
 
 /// How many steps a script with a library may take.

@@ -1350,162 +1350,81 @@ pub fn trampler_component_schema_json() -> str {
 }
 
 // ============================================================================
-// Pure-Blood World/Project/Terrain/Physics View Types (1:1 with `crates/world`)
+// Real `world.Terrain` Bridge & World/Project/Physics View Types (1:1 with `crates/world`)
 // ============================================================================
 
-@derive(Copy, Eq, Show)
-pub enum VegLandform {
-    Flat
-    Void
-    Hills
-    Island
-    Valley
-}
-
-@derive(Copy, Eq, Show)
-pub enum VegWaterKind {
-    Dry
-    Sea
-    River
-}
-
-pub struct VegRoadPath {
-    pub width: f32
-    pub points: Vec<[f32; 2]>
-}
-
-pub fn VegRoadPath.clone_val(p: VegRoadPath) -> VegRoadPath {
-    let pts = Vec.with_capacity<[f32; 2]>(p.points.len())
-    for i in 0u64..p.points.len() { pts.push(p.points[i]) }
-    VegRoadPath { width: p.width, points: move pts }
-}
-
+/// Real engine terrain wrapper delegating 1:1 to `world.Terrain` (Valley preset,
+/// Hills/Island procedural noise, measured `HeightField`, `Brush`es, `Trail` roads,
+/// and Sea/River `Water`). Eliminates any stand-in synthetic heightfield.
 pub struct VegTerrain {
-    pub form: VegLandform
-    pub water: VegWaterKind
-    pub elevation: f32
-    pub relief: f32
-    pub wavelength: f32
-    pub seed: u32
-    pub paths: Vec<VegRoadPath>
+    pub inner: world.Terrain
+}
+
+pub fn VegTerrain.of_world(t: world.Terrain) -> VegTerrain {
+    VegTerrain { inner: t.clone_terrain() }
 }
 
 pub fn VegTerrain.flat() -> VegTerrain {
-    VegTerrain {
-        form: .Flat
-        water: .Dry
-        elevation: 0.0f32
-        relief: 0.0f32
-        wavelength: 64.0f32
-        seed: 0u32
-        paths: Vec.new<VegRoadPath>()
-    }
+    VegTerrain { inner: world.Terrain.flat(0.0f32) }
 }
 
 pub fn VegTerrain.void_land() -> VegTerrain {
-    let t = VegTerrain.flat()
+    let t = world.Terrain.default()
     t.form = .Void
-    t
+    VegTerrain { inner: move t }
+}
+
+pub fn VegTerrain.valley() -> VegTerrain {
+    VegTerrain { inner: world.Terrain.valley() }
 }
 
 pub fn VegTerrain.clone_val(t: VegTerrain) -> VegTerrain {
-    let ps = Vec.with_capacity<VegRoadPath>(t.paths.len())
-    for i in 0u64..t.paths.len() { ps.push(t.paths[i].clone_val()) }
-    VegTerrain {
-        form: t.form
-        water: t.water
-        elevation: t.elevation
-        relief: t.relief
-        wavelength: t.wavelength
-        seed: t.seed
-        paths: move ps
-    }
+    VegTerrain { inner: t.inner.clone_terrain() }
 }
 
 @deterministic @inline
 pub fn VegTerrain.has_ground(t: VegTerrain) -> bool {
-    !(t.form is .Void)
+    !(t.inner.form is .Void)
 }
 
 @deterministic @inline
-pub fn VegTerrain.hole(_t: VegTerrain, _x: f32, _z: f32) -> bool {
-    false
+pub fn VegTerrain.has_water(t: VegTerrain) -> bool {
+    !(t.inner.water is .Dry)
+}
+
+@deterministic @inline
+pub fn VegTerrain.hole(t: VegTerrain, x: f32, z: f32) -> bool {
+    t.inner.hole(x, z)
 }
 
 @deterministic @inline
 pub fn VegTerrain.height(t: VegTerrain, x: f32, z: f32) -> f32 {
-    match t.form {
-        .Flat | .Void => t.elevation
-        .Hills | .Island | .Valley => {
-            let wl = if t.wavelength > 1.0f32 { t.wavelength } else { 1.0f32 }
-            let u = x / wl
-            let v = z / wl
-            let h = t.elevation + t.relief * (0.5f32 * std.f32.sin(u) * std.f32.cos(v))
-            if h < -10_000.0f32 { -10_000.0f32 } else if h > 10_000.0f32 { 10_000.0f32 } else { h }
-        }
-    }
+    t.inner.height(x, z)
 }
 
 @deterministic
 pub fn VegTerrain.ground_at(t: VegTerrain, p: [f32; 3], _sink: f32) -> Option<f32> {
-    if !t.has_ground() { return .None }
-    .Some(t.height(p[0u64], p[2u64]))
+    t.inner.ground(p[0u64], p[2u64])
 }
 
 @deterministic
 pub fn VegTerrain.normal(t: VegTerrain, x: f32, z: f32) -> pe_math.Vec3 {
-    if t.form is .Flat || t.form is .Void {
-        return pe_math.Vec3.unit_y()
-    }
-    let h = 0.25f32
-    let nx = t.height(x - h, z) - t.height(x + h, z)
-    let ny = h * 2.0f32
-    let nz = t.height(x, z - h) - t.height(x, z + h)
-    pe_math.Vec3.new(nx, ny, nz).normalize_or_zero()
+    t.inner.normal(x, z)
 }
 
 @deterministic
 pub fn VegTerrain.road(t: VegTerrain, x: f32, z: f32) -> f32 {
-    if t.paths.is_empty() { return 1000.0f32 }
-    let d2 = 1.0e6f32
-    for pi in 0u64..t.paths.len() {
-        let path = t.paths[pi]
-        let w2 = path.width * path.width
-        let safe_w2 = if w2 > 1.0e-6f32 { w2 } else { 1.0e-6f32 }
-        if path.points.len() >= 2u64 {
-            for k in 0u64..(path.points.len() - 1u64) {
-                let a = path.points[k]
-                let b = path.points[k + 1u64]
-                let dx = b[0u64] - a[0u64]
-                let dz = b[1u64] - a[1u64]
-                let l2 = dx * dx + dz * dz
-                let denom = if l2 > 0.0001f32 { l2 } else { 0.0001f32 }
-                let raw_t = ((x - a[0u64]) * dx + (z - a[1u64]) * dz) / denom
-                let tt = if raw_t < 0.0f32 { 0.0f32 } else if raw_t > 1.0f32 { 1.0f32 } else { raw_t }
-                let ex = x - (a[0u64] + dx * tt)
-                let ez = z - (a[1u64] + dz * tt)
-                let cand = (ex * ex + ez * ez) * 4.0f32 / safe_w2
-                if cand < d2 { d2 = cand }
-            }
-        }
-    }
-    std.f32.sqrt(d2)
+    t.inner.road(x, z)
 }
 
 @deterministic @inline
-pub fn VegTerrain.water_at(t: VegTerrain, _x: f32, _z: f32) -> bool {
-    match t.water {
-        .Dry => false
-        .Sea | .River => true
-    }
+pub fn VegTerrain.water_at(t: VegTerrain, x: f32, z: f32) -> bool {
+    t.inner.water_at(x, z)
 }
 
 @deterministic @inline
 pub fn VegTerrain.bank(t: VegTerrain, x: f32, z: f32, level: f32) -> f32 {
-    match t.water {
-        .Dry => 1000.0f32
-        .Sea | .River => (t.height(x, z) - level - 0.06f32) * 2.8f32
-    }
+    t.inner.bank(x, z, level)
 }
 
 @derive(Copy, Eq, Show)

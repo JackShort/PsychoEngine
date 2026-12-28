@@ -1,0 +1,182 @@
+/// Jobs run against an immutable copy of the run ledger and each revision
+/// needed to replay it. Only newly created variants can cross back into the
+/// caller's store.
+namespace engine
+
+pub struct SweepWorker {
+    pub folder: str
+    pub pin: str
+}
+
+/// Report completed variants in monotonically increasing order. The worker
+/// that wins the flag owns the progress file or pipe for this notification.
+struct SweepProgress {
+    total: u64
+    completed: std.sync.Atomic<u64>
+    busy: std.sync.Atomic<bool>
+    stopped: std.sync.Atomic<bool>
+    next_check: std.sync.Atomic<u64>
+}
+
+fn SweepProgress.start(total: u64) -> SweepProgress {
+    SweepProgress {
+        total, completed: std.sync.Atomic.new(0u64), busy: std.sync.Atomic.new(false)
+        stopped: std.sync.Atomic.new(false), next_check: std.sync.Atomic.new(0u64)
+    }
+}
+
+fn SweepProgress.check(p: SweepProgress, worker: SweepWorker, report: bool, publish: |str, u64, u64| -> bool) -> bool {
+    if p.stopped.load(.Acquire) { return false }
+    let now = std.perf.now_ns()
+    if !report && now < p.next_check.load(.Relaxed) { return true }
+    if p.busy.swap(true, .AcqRel) { return !p.stopped.load(.Acquire) }
+    p.next_check.store(now + 200000000u64, .Release)
+    if !p.stopped.load(.Acquire) && !publish(worker.folder, p.completed.load(.Acquire), p.total) {
+        p.stopped.store(true, .Release)
+    }
+    p.busy.store(false, .Release)
+    !p.stopped.load(.Acquire)
+}
+
+fn missing_sweep_base() -> EngineFault {
+    EngineFault.new("invalid_request", "base run changed since scheduling. Queue a fresh sweep")
+}
+
+fn sweep_pin(id: str, tick: u32, version: u32, digest: str) -> str {
+    let out = JsonOut.with_capacity(144u64)
+    out.push_raw("{\"run\":"); out.push_str(id)
+    out.push_raw(",\"version\":"); out.push_u64(version.to_u64())
+    out.push_raw(",\"tick\":"); out.push_u64(tick.to_u64())
+    out.push_raw(",\"digest\":"); out.push_str(digest)
+    out.push_byte(125u8)
+    out.into_str()
+}
+
+fn JobQueue.queue_sweep(
+    mut q: JobQueue, actor: str, sid: str, revision: str, request: str, pin: str, run: str, count: u64, work: u64,
+) -> Result<str, EngineFault> {
+    let job = q.enqueue(actor, sid, revision, "run.sweep", "{\"request\":${request},\"base\":${pin}}")?
+    let summary = parse_json_obj(job.to_json())?
+    set_member(mut summary, "mode", text_value("job"))
+    set_member(mut summary, "run", text_value(run))
+    set_member(mut summary, "base", parse_json_obj(pin)?)
+    set_member(mut summary, "count", std.json.Value.from_u64(count))
+    set_member(mut summary, "work", std.json.Value.from_u64(work))
+    .Ok(summary.encode())
+}
+
+/// Collect the durable row at worker launch. A pin made at submission must
+/// still agree after the worker replays it with the actual game modules.
+pub fn ProjectStore.sweep_source(st: ProjectStore, sid: str, args_json: str) -> Result<str, EngineFault> {
+    let args = parse_json_obj(args_json)?
+    let .Some(pin) = args.get_view("base") else { return .Err(missing_sweep_base()) }
+    let id = j_req_str(pin, "run")?
+    let .Some(row) = st.runs.get_view(id) else { return .Err(missing_sweep_base()) }
+    if row.session != sid || row.stopped { return .Err(missing_sweep_base()) }
+    let record = parse_json_obj(row.data_json)?
+    let out = JsonOut.with_capacity(row.data_json.len() + 256u64)
+    out.push_raw("{\"run\":"); out.push_str(id)
+    out.push_raw(",\"revision\":"); out.push_str(row.revision)
+    out.push_raw(",\"ledger\":"); out.push_str(row.data_json)
+    out.push_raw(",\"programs\":{")
+    let seen = std.Set.new<str>()
+    let first = true
+    let epochs = stored_program_edits(record)?
+    for e in epochs {
+        for revision in [e.from.clone(), e.to.clone()] {
+            if revision == row.revision || seen.contains(revision) { continue }
+            let _ = seen.insert(revision.clone())
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_str(revision)
+            out.push_byte(58u8)
+            out.push_str(st.revision_text(revision)?)
+        }
+    }
+    out.push_raw("}}")
+    .Ok(out.into_str())
+}
+
+pub fn ProjectStore.open_sweep_source(
+    mut st: ProjectStore, sid: str, revision: str, input: std.json.Value, args: std.json.Value,
+) -> Result<str, EngineFault> {
+    let .Some(v) = input.get_view("baseRun") else { return .Err(missing_sweep_base()) }
+    let .Some(pin) = args.get_view("base") else { return .Err(missing_sweep_base()) }
+    let id = j_req_str(pin, "run")?
+    if id != j_req_str(v, "run")? || revision != j_req_str(v, "revision")? { return .Err(missing_sweep_base()) }
+    let record = j_req_str(v, "ledger")?
+    let tick = tick_of(pin, "tick", 0u32)?
+    let version = tick_of(pin, "version", 0u32)?
+    let saved = parse_json_obj(record)?
+    if tick != tick_of(saved, "ticks", 0u32)? || version != tick_of(saved, "version", 0u32)? {
+        return .Err(missing_sweep_base())
+    }
+    if v.get_view("programs") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let .Some(text) = values[i].as_str_view() else { return .Err(missing_sweep_base()) }
+            let .Some(base) = st.revisions.get_view(revision) else { return .Err(missing_sweep_base()) }
+            let copy = base.clone_rev()
+            copy.id = keys[i].clone()
+            copy.sequence = st.next_seq
+            st.next_seq += 1u64
+            copy.tree = st.pieces.put(text)
+            if st.revisions.insert(keys[i].clone(), move copy) is .Some(_) { return .Err(missing_sweep_base()) }
+            st.revision_order.push(keys[i].clone())
+            // A variant may fork before a reload. Its persisted record then
+            // references this historical revision in the worker's journal.
+            st.touch(.Revision, keys[i])
+        }
+    }
+    st.save_run_record(id, sid, revision, record, false)
+    .Ok(sweep_pin(id, tick, version, j_req_str(pin, "digest")?))
+}
+
+/// Validate every row before writing anything. Historical program versions
+/// remain read-only dependencies even when the branch has a newer head.
+pub fn ProjectStore.publish_sweep(
+    mut st: ProjectStore, written: ProjectStore, job: str, base: str, sid: str, actor: str, report: str,
+) -> Result<(), EngineFault> {
+    let session = st.get_session(actor, sid)?
+    session.require_grant(.Execute)?
+    let worker = written.get_session(actor, sid)?
+    if !session.active || worker.branch != session.branch || worker.grants.bits & session.grants.bits != worker.grants.bits {
+        return .Err(EngineFault.new("capability_denied", "the sweep session changed while the worker ran"))
+    }
+    let bad = EngineFault.new("invalid_job_result", "sweep journal or program revisions differ")
+    if written.revision_order.is_empty() || written.revision_order[0u64] != base || written.events.is_empty()
+        || written.events[0u64].kind != "script.started"
+        || j_opt_str(parse_json_obj(written.events[0u64].data_json)?, "job") != .Some(job.clone()) { return .Err(bad) }
+    for revision in written.revision_order {
+        if written.revision_text(revision)? != st.revision_text(revision)? { return .Err(bad) }
+    }
+    let answer = parse_json_obj(report)?
+    let parent = j_req_str(answer, "run")?
+    let names = j_opt_str_list(answer, "persisted")
+    if names.len() != written.runs.len() { return .Err(bad) }
+    let unique = std.Set.new<str>()
+    for id in names {
+        let .Some(row) = written.runs.get_view(id) else { return .Err(bad) }
+        let data = parse_json_obj(row.data_json)?
+        if row.session != sid || row.stopped || st.runs.contains(id) || unique.contains(id)
+            || !id.starts_with("run_${job}_") || !written.revisions.contains(row.revision)
+            || j_opt_str(data, "origin") != .Some(parent.clone()) || !j_opt_bool(data, "experiment", false) {
+            return .Err(bad)
+        }
+        let _ = unique.insert(id.clone())
+    }
+    for id in names {
+        if written.runs.get_view(id) is .Some(row) { st.save_run_record(id, sid, row.revision, row.data_json, false) }
+    }
+    if answer.get_view("persisted") is .Some(_) { st.sweep_event(actor, parent, names.view_of()) }
+    .Ok(())
+}
+
+fn ProjectStore.sweep_event(mut st: ProjectStore, actor: str, parent: str, ids: [str]) {
+    let jb = JsonOut.with_capacity(140u64)
+    jb.push_raw("{\"experiment\":true,\"run\":")
+    jb.push_str(parent)
+    jb.push_raw(",\"runs\":")
+    jb.push_str_list(ids)
+    jb.push_byte(125u8)
+    let _ = st.emit_event("run.sweep", actor, jb.into_str())
+}

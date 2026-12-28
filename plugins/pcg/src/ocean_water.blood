@@ -1,0 +1,431 @@
+/// Pure-Venom `pluginConfigs.ocean` hydrology evaluator (`Ocean`, `Lake`, `River`, `Waterfall`,
+/// `DryDeck`) and `VMD1`/`VIZ3` model mesh decoder for `pe-pcg`.
+///
+/// Honors real `game.pluginConfigs.ocean` water bodies (rivers, lakes, spectral sea, dry boxes)
+/// in `Scatter`, `PcgGraph`, and `geometry.sample`, falling back cleanly to `world.Terrain`
+/// water when `pluginConfigs.ocean` is absent or disabled (1:1 `origin/main` `static_water_field`).
+namespace pe_pcg
+
+@derive(Copy, Eq, Show)
+pub enum OceanPatchKind {
+    Ocean
+    Lake
+    River
+}
+
+@derive(Copy, Eq, Show)
+pub struct OceanPatch {
+    pub kind: OceanPatchKind
+    pub a: [f32; 2]
+    pub d: [f32; 2]
+    pub aux: [f32; 2]
+    pub h: f32
+    pub rise: f32
+    pub ends: u8
+    pub lo: [f32; 2]
+    pub hi: [f32; 2]
+}
+
+@derive(Copy, Eq, Show)
+pub struct OceanDryBox {
+    pub center: [f32; 3]
+    pub half: [f32; 3]
+    pub cos_y: f32
+    pub sin_y: f32
+}
+
+@derive(Eq)
+pub struct OceanWaterField {
+    pub configured: bool
+    pub disabled: bool
+    pub default_level: f32
+    pub patches: Vec<OceanPatch>
+    pub dry: Vec<OceanDryBox>
+}
+
+pub fn OceanWaterField.empty(default_level: f32) -> OceanWaterField {
+    OceanWaterField {
+        configured: false
+        disabled: false
+        default_level
+        patches: Vec.new<OceanPatch>()
+        dry: Vec.new<OceanDryBox>()
+    }
+}
+
+pub fn OceanWaterField.clone_field(f: OceanWaterField) -> OceanWaterField {
+    let ps = Vec.with_capacity<OceanPatch>(f.patches.len())
+    for i in 0u64..f.patches.len() { ps.push(f.patches[i]) }
+    let ds = Vec.with_capacity<OceanDryBox>(f.dry.len())
+    for i in 0u64..f.dry.len() { ds.push(f.dry[i]) }
+    OceanWaterField {
+        configured: f.configured
+        disabled: f.disabled
+        default_level: f.default_level
+        patches: move ps
+        dry: move ds
+    }
+}
+
+/// Compiles `game.pluginConfigs.ocean` into an `OceanWaterField` matching
+/// `plugins/ocean/src/{schema.blood, hydrology.blood}` 1:1.
+@deterministic
+pub fn OceanWaterField.from_plugin_config(cfg_opt: Option<std.json.Value>, fallback_water_y: f32) -> OceanWaterField {
+    let out = OceanWaterField.empty(fallback_water_y)
+    let .Some(cfg) = cfg_opt else { return out }
+    if cfg is .Null { return out }
+    if cfg is .Bool { value } {
+        if !value { out.disabled = true }
+        return out
+    }
+    if !(cfg is .Object { .. }) { return out }
+    if jget_bool(cfg, "enabled") == .Some(false) {
+        out.disabled = true
+        return out
+    }
+
+    let level = fallback_water_y
+    if jget(cfg, "spectral") is .Some(sp) && (sp is .Object { .. }) {
+        let sp_level = jget_f32(sp, "level") ?? fallback_water_y
+        level = sp_level
+        out.default_level = sp_level
+        out.configured = true
+        out.patches.push(OceanPatch {
+            kind: .Ocean
+            a: [0.0f32, 0.0f32]
+            d: [1.0f32, 1.0f32]
+            aux: [1.0f32, 0.0f32]
+            h: sp_level
+            rise: 0.0f32
+            ends: 0u8
+            lo: [-1.0e6f32, -1.0e6f32]
+            hi: [1.0e6f32, 1.0e6f32]
+        })
+    } else if jget_f32(cfg, "level") is .Some(lv) {
+        level = lv
+        out.default_level = lv
+    }
+
+    if jget(cfg, "bodies") is .Some(.List { items }) {
+        if items.len() > 0u64 { out.configured = true }
+        for i in 0u64..items.len() {
+            let b = items[i]
+            let kind_str = jget_str(b, "kind") ?? jget_str(b, "type") ?? ""
+            if kind_str == "ocean" {
+                let h = jget_f32(b, "height") ?? jget_f32(b, "level") ?? level
+                out.patches.push(OceanPatch {
+                    kind: .Ocean
+                    a: [0.0f32, 0.0f32]
+                    d: [1.0f32, 1.0f32]
+                    aux: [1.0f32, 0.0f32]
+                    h
+                    rise: 0.0f32
+                    ends: 0u8
+                    lo: [-1.0e6f32, -1.0e6f32]
+                    hi: [1.0e6f32, 1.0e6f32]
+                })
+            } else if kind_str == "lake" {
+                let h = jget_f32(b, "height") ?? jget_f32(b, "level") ?? level
+                let center = match jget(b, "center") { .Some(cv) => j_as_vec2_f32(cv) ?? [0.0f32, 0.0f32], .None => [0.0f32, 0.0f32] }
+                let radius = match jget(b, "radius") {
+                    .Some(rv) => match j_as_vec2_f32(rv) {
+                        .Some(r2) => r2
+                        .None => {
+                            let r1 = rv.as_f64().unwrap_or(1.0).to_f32()
+                            [r1, r1]
+                        }
+                    }
+                    .None => [1.0f32, 1.0f32]
+                }
+                let rx = pe_math.f32_max(radius[0u64], 0.01f32)
+                let rz = pe_math.f32_max(radius[1u64], 0.01f32)
+                let yaw = jget_f32(b, "yaw") ?? 0.0f32
+                let (s, c) = pe_math.libm_sin_cos_f32(yaw)
+                let ext = pe_math.f32_max(rx, rz)
+                out.patches.push(OceanPatch {
+                    kind: .Lake
+                    a: center
+                    d: [rx, rz]
+                    aux: [c, s]
+                    h
+                    rise: 0.0f32
+                    ends: 0u8
+                    lo: [center[0u64] - ext, center[1u64] - ext]
+                    hi: [center[0u64] + ext, center[1u64] + ext]
+                })
+            } else if kind_str == "river" {
+                let rh = jget_f32(b, "height") ?? jget_f32(b, "level") ?? level
+                let width = pe_math.f32_max(jget_f32(b, "width") ?? 4.0f32, 0.05f32)
+                let half_w = width * 0.5f32
+                if jget(b, "points") is .Some(.List { items: pitems }) {
+                    let pts = Vec.with_capacity<[f32; 3]>(pitems.len())
+                    for pi in 0u64..pitems.len() {
+                        if j_as_vec3_f32(pitems[pi]) is .Some(p3) {
+                            pts.push(p3)
+                        } else if j_as_vec2_f32(pitems[pi]) is .Some(p2) {
+                            pts.push([p2[0u64], rh, p2[1u64]])
+                        }
+                    }
+                    if pts.len() >= 2u64 {
+                        let segs = pts.len() - 1u64
+                        for si in 0u64..segs {
+                            let p0 = pts[si]
+                            let p1 = pts[si + 1u64]
+                            let dx = p1[0u64] - p0[0u64]
+                            let dz = p1[2u64] - p0[2u64]
+                            let len_sq = dx * dx + dz * dz
+                            if len_sq < 1.0e-8f32 { continue }
+                            let inv = 1.0f32 / len_sq
+                            let ends: u8 = (if si == 0u64 { 1u8 } else { 0u8 }) | (if si + 1u64 == segs { 2u8 } else { 0u8 })
+                            let lo_x = pe_math.f32_min(p0[0u64], p1[0u64]) - half_w
+                            let lo_z = pe_math.f32_min(p0[2u64], p1[2u64]) - half_w
+                            let hi_x = pe_math.f32_max(p0[0u64], p1[0u64]) + half_w
+                            let hi_z = pe_math.f32_max(p0[2u64], p1[2u64]) + half_w
+                            out.patches.push(OceanPatch {
+                                kind: .River
+                                a: [p0[0u64], p0[2u64]]
+                                d: [dx, dz]
+                                aux: [half_w, inv]
+                                h: p0[1u64]
+                                rise: p1[1u64] - p0[1u64]
+                                ends
+                                lo: [lo_x, lo_z]
+                                hi: [hi_x, hi_z]
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Also support shorthand `lakes` and `rivers` arrays if authored directly under `pluginConfigs.ocean`.
+    if jget(cfg, "lakes") is .Some(.List { items }) {
+        if items.len() > 0u64 { out.configured = true }
+        for i in 0u64..items.len() {
+            let b = items[i]
+            let h = jget_f32(b, "height") ?? jget_f32(b, "level") ?? level
+            let center = match jget(b, "center") { .Some(cv) => j_as_vec2_f32(cv) ?? [0.0f32, 0.0f32], .None => [0.0f32, 0.0f32] }
+            let radius = match jget(b, "radius") {
+                .Some(rv) => match j_as_vec2_f32(rv) {
+                    .Some(r2) => r2
+                    .None => {
+                        let r1 = rv.as_f64().unwrap_or(1.0).to_f32()
+                        [r1, r1]
+                    }
+                }
+                .None => [1.0f32, 1.0f32]
+            }
+            let rx = pe_math.f32_max(radius[0u64], 0.01f32)
+            let rz = pe_math.f32_max(radius[1u64], 0.01f32)
+            let yaw = jget_f32(b, "yaw") ?? 0.0f32
+            let (s, c) = pe_math.libm_sin_cos_f32(yaw)
+            let ext = pe_math.f32_max(rx, rz)
+            out.patches.push(OceanPatch {
+                kind: .Lake, a: center, d: [rx, rz], aux: [c, s], h, rise: 0.0f32, ends: 0u8,
+                lo: [center[0u64] - ext, center[1u64] - ext], hi: [center[0u64] + ext, center[1u64] + ext],
+            })
+        }
+    }
+    if jget(cfg, "rivers") is .Some(.List { items }) {
+        if items.len() > 0u64 { out.configured = true }
+        for i in 0u64..items.len() {
+            let b = items[i]
+            let rh = jget_f32(b, "height") ?? jget_f32(b, "level") ?? level
+            let width = pe_math.f32_max(jget_f32(b, "width") ?? 4.0f32, 0.05f32)
+            let half_w = width * 0.5f32
+            if jget(b, "points") is .Some(.List { items: pitems }) {
+                let pts = Vec.with_capacity<[f32; 3]>(pitems.len())
+                for pi in 0u64..pitems.len() {
+                    if j_as_vec3_f32(pitems[pi]) is .Some(p3) { pts.push(p3) }
+                    else if j_as_vec2_f32(pitems[pi]) is .Some(p2) { pts.push([p2[0u64], rh, p2[1u64]]) }
+                }
+                if pts.len() >= 2u64 {
+                    let segs = pts.len() - 1u64
+                    for si in 0u64..segs {
+                        let p0 = pts[si]; let p1 = pts[si + 1u64]
+                        let dx = p1[0u64] - p0[0u64]; let dz = p1[2u64] - p0[2u64]
+                        let len_sq = dx * dx + dz * dz
+                        if len_sq < 1.0e-8f32 { continue }
+                        let inv = 1.0f32 / len_sq
+                        let ends: u8 = (if si == 0u64 { 1u8 } else { 0u8 }) | (if si + 1u64 == segs { 2u8 } else { 0u8 })
+                        out.patches.push(OceanPatch {
+                            kind: .River, a: [p0[0u64], p0[2u64]], d: [dx, dz], aux: [half_w, inv],
+                            h: p0[1u64], rise: p1[1u64] - p0[1u64], ends,
+                            lo: [pe_math.f32_min(p0[0u64], p1[0u64]) - half_w, pe_math.f32_min(p0[2u64], p1[2u64]) - half_w],
+                            hi: [pe_math.f32_max(p0[0u64], p1[0u64]) + half_w, pe_math.f32_max(p0[2u64], p1[2u64]) + half_w],
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    if jget(cfg, "dry") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let d = items[i]
+            let center = match jget(d, "center") { .Some(cv) => j_as_vec3_f32(cv) ?? [0.0f32; 3], .None => [0.0f32; 3] }
+            let size = match jget(d, "size") { .Some(sv) => j_as_vec3_f32(sv) ?? [1.0f32; 3], .None => [1.0f32; 3] }
+            let yaw = jget_f32(d, "yaw") ?? 0.0f32
+            let (s, c) = pe_math.libm_sin_cos_f32(-yaw)
+            out.dry.push(OceanDryBox {
+                center
+                half: [size[0u64] * 0.5f32, size[1u64] * 0.5f32, size[2u64] * 0.5f32]
+                cos_y: c
+                sin_y: s
+            })
+        }
+    }
+    out
+}
+
+@deterministic
+priv fn OceanWaterField.is_clipped(f: OceanWaterField, x: f32, y: f32, z: f32) -> bool {
+    for i in 0u64..f.dry.len() {
+        let d = f.dry[i]
+        let rx = x - d.center[0u64]
+        let ry = y - d.center[1u64]
+        let rz = z - d.center[2u64]
+        let lx = std.f32.abs(rx * d.cos_y - rz * d.sin_y)
+        let ly = std.f32.abs(ry)
+        let lz = std.f32.abs(rx * d.sin_y + rz * d.cos_y)
+        if lx <= d.half[0u64] && ly <= d.half[1u64] && lz <= d.half[2u64] {
+            return true
+        }
+    }
+    false
+}
+
+@deterministic
+priv fn OceanPatch.near_plane(p: OceanPatch, x: f32, z: f32, margin: f32) -> Option<(f32, f32)> {
+    if x < p.lo[0u64] - margin || z < p.lo[1u64] - margin || x > p.hi[0u64] + margin || z > p.hi[1u64] + margin {
+        return .None
+    }
+    let vx = x - p.a[0u64]
+    let vz = z - p.a[1u64]
+    match p.kind {
+        .Ocean => .Some((p.h, 1.0e6f32))
+        .Lake => {
+            let qx = (vx * p.aux[0u64] + vz * p.aux[1u64]) / p.d[0u64]
+            let qy = (-vx * p.aux[1u64] + vz * p.aux[0u64]) / p.d[1u64]
+            let r = std.f32.sqrt(qx * qx + qy * qy)
+            let edge = if r > 1.0e-6f32 {
+                (1.0f32 - r) * std.f32.sqrt(vx * vx + vz * vz) / r
+            } else {
+                pe_math.f32_min(p.d[0u64], p.d[1u64])
+            }
+            if edge >= -margin { .Some((p.h, edge)) } else { .None }
+        }
+        .River => {
+            let u = (vx * p.d[0u64] + vz * p.d[1u64]) * p.aux[1u64]
+            let t = pe_math.f32_clamp(u, 0.0f32, 1.0f32)
+            let ex = vx - p.d[0u64] * t
+            let ez = vz - p.d[1u64] * t
+            let edge = p.aux[0u64] - std.f32.sqrt(ex * ex + ez * ez)
+            if p.ends != 0u8 {
+                let len = std.f32.sqrt(p.d[0u64] * p.d[0u64] + p.d[1u64] * p.d[1u64])
+                if (p.ends & 1u8) != 0u8 { edge = pe_math.f32_min(edge, u * len) }
+                if (p.ends & 2u8) != 0u8 { edge = pe_math.f32_min(edge, (1.0f32 - u) * len) }
+            }
+            if edge < -margin { return .None }
+            .Some((p.h + p.rise * t, edge))
+        }
+    }
+}
+
+/// Rest water elevation at `(x, z)` honoring `pluginConfigs.ocean` (lakes, rivers, ocean,
+/// dry-deck exclusions) with exact fallback to `world.Terrain` water when unconfigured.
+@deterministic
+pub fn OceanWaterField.rest_height(f: OceanWaterField, t: Terrain, fallback_water_y: f32, x: f32, z: f32) -> Option<f32> {
+    if f.disabled { return .None }
+    if !f.configured {
+        if t.water_at(x, z) && !f.is_clipped(x, fallback_water_y, z) {
+            return .Some(fallback_water_y)
+        }
+        return .None
+    }
+    let best: Option<f32> = .None
+    for i in 0u64..f.patches.len() {
+        if f.patches[i].near_plane(x, z, 0.0f32) is .Some((h, _)) {
+            let better = match best { .None => true, .Some(prev) => h > prev }
+            if better && !f.is_clipped(x, h, z) {
+                best = .Some(h)
+            }
+        }
+    }
+    best
+}
+
+/// Sand beach blend fraction at `(x, z, y)` honoring `pluginConfigs.ocean` & `world.Terrain`.
+@deterministic
+pub fn OceanWaterField.sand_fraction(f: OceanWaterField, t: Terrain, fallback_water_y: f32, x: f32, z: f32, y: f32) -> f32 {
+    if f.disabled { return 0.0f32 }
+    if !f.configured {
+        return t.to_world().sand(y, fallback_water_y, 0.5f32)
+    }
+    let best = 0.0f32
+    for i in 0u64..f.patches.len() {
+        if f.patches[i].near_plane(x, z, 1.2f32) is .Some((h, edge)) {
+            if !f.is_clipped(x, h, z) {
+                let tint = 1.0f32 - world.terrain_smooth(h + 0.04f32, h + 0.55f32, y + 0.02f32 * 0.28f32)
+                let shore = world.terrain_smooth(-1.2f32, 0.0f32, edge)
+                best = pe_math.f32_max(best, tint * shore)
+            }
+        }
+    }
+    best
+}
+
+// ============================================================================
+// Pure-Venom `VMD1` / `VIZ3` Model Mesh Decoder (for `ctx.stored` Asset Fitting)
+// ============================================================================
+
+priv const PCG_VMD1_MAGIC: u32 = 0x31444d56u32 // b"VMD1" LE
+priv const PCG_VIZ3_MAGIC: u32 = 0x335a4956u32 // b"VIZ3" LE
+priv const PCG_VIZ3_STRIDE: u64 = 44u64
+
+/// Decodes the base `VIZ3` triangle mesh from a `VMD1` `.model` binary blob.
+pub fn decode_vmd1_mesh(bytes: [u8]) -> Mesh fails { PcgError } {
+    if bytes.len() < 20u64 { fail pcg_err("VMD1 asset truncated") }
+    let magic = art.read_u32_le(bytes, 0u64)
+    if magic != PCG_VMD1_MAGIC { fail pcg_err("unsupported model magic (expected VMD1)") }
+    let meta_len = art.read_u32_le(bytes, 4u64).to_u64()
+    let base_len = art.read_u32_le(bytes, 8u64).to_u64()
+    let base_start = 20u64 + meta_len
+    if base_start + base_len > bytes.len() || base_len < 16u64 {
+        fail pcg_err("VMD1 base stream truncated")
+    }
+    let st = bytes[base_start..(base_start + base_len)]
+    let smagic = art.read_u32_le(st, 0u64)
+    if smagic != PCG_VIZ3_MAGIC { fail pcg_err("VMD1 base stream magic mismatch (expected VIZ3)") }
+    let nv = art.read_u32_le(st, 4u64).to_u64()
+    let ni = art.read_u32_le(st, 8u64).to_u64()
+    let expected = 16u64 + nv * PCG_VIZ3_STRIDE + ni * 4u64
+    if st.len() < expected || nv < 3u64 || ni < 3u64 {
+        fail pcg_err("VIZ3 mesh stream invalid or truncated")
+    }
+    let positions = Vec.with_capacity<[f32; 3]>(nv)
+    let normals = Vec.with_capacity<[f32; 3]>(nv)
+    let uv = Vec.with_capacity<[f32; 2]>(nv)
+    let off = 16u64
+    for _ in 0u64..nv {
+        let px = art.read_f32_le(st, off)
+        let py = art.read_f32_le(st, off + 4u64)
+        let pz = art.read_f32_le(st, off + 8u64)
+        let nx = st[off + 12u64].to_i8().to_f32() / 127.0f32
+        let ny = st[off + 13u64].to_i8().to_f32() / 127.0f32
+        let nz = st[off + 14u64].to_i8().to_f32() / 127.0f32
+        let u = art.read_f32_le(st, off + 28u64)
+        let v = art.read_f32_le(st, off + 32u64)
+        positions.push([px, py, pz])
+        normals.push([nx, ny, nz])
+        uv.push([u, v])
+        off += PCG_VIZ3_STRIDE
+    }
+    let indices = Vec.with_capacity<u32>(ni)
+    for _ in 0u64..ni {
+        indices.push(art.read_u32_le(st, off))
+        off += 4u64
+    }
+    Mesh { positions: move positions, indices: move indices, normals: move normals, uv: move uv }
+}

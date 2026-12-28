@@ -56,6 +56,10 @@ pub fn DestructionState.default() -> DestructionState {
 }
 
 pub fn DestructionState.duplicate(s: DestructionState) -> DestructionState {
+    s.copy_runtime(s.models.duplicate())
+}
+
+fn DestructionState.copy_runtime(s: DestructionState, move tables: WreckModels) -> DestructionState {
     let cols = pe_codec.SortedMap.new<CollectionRuntime>()
     let ckeys = s.collections.keys_cloned()
     for i in 0u64..ckeys.len() {
@@ -90,7 +94,7 @@ pub fn DestructionState.duplicate(s: DestructionState) -> DestructionState {
         config: s.config.duplicate()
         collections: move cols
         nodes: move nds
-        models: s.models.duplicate()
+        models: move tables
         wrecks: s.wrecks.duplicate()
         debris_packets: move pkts
         physics: move phys
@@ -1075,10 +1079,10 @@ pub impl pe_plugin.PluginState for DestructionState {
 }
 
 // ============================================================================
-// Query & Command Dispatch (25 assembly + 19 wreck = 44 script methods)
+// Query & Command Dispatch (assembly and breakable model methods)
 // ============================================================================
 
-priv fn query_owner_motion(s: DestructionState, target: str, source: str) -> std.json.Value {
+priv fn query_owner_motion<Bodies: AssemblyBodies>(s: DestructionState, target: str, source: str, physics: Bodies) -> std.json.Value {
     let attached = target.len() > 0u64 && source.len() > 0u64 && match s.collections.get_view(target) {
         .Some(rt) => rt.has_collection() && (
             match s.nodes.get_view(source) {
@@ -1091,9 +1095,9 @@ priv fn query_owner_motion(s: DestructionState, target: str, source: str) -> std
     }
     let o = JObj.new()
     if attached {
-        if s.physics.bodies.get_view(source) is .Some(rec) {
+        if AssemblyBodies.owner(physics, source) is .Some(rec) {
             let p = rec.pose
-            let wcom = world_center_of_mass(p.translation, p.rotation, rec.def.center_of_mass)
+            let wcom = world_center_of_mass(p.translation, p.rotation, rec.center)
             o.put("available", jbool(true))
             o.put("enabled", jbool(p.enabled))
             o.put("translation", jvec3(p.translation))
@@ -1255,12 +1259,12 @@ priv fn u32_vec_eq(a: [u32], b: [u32]) -> bool {
     true
 }
 
-priv fn dispatch_structural_command(
+priv fn dispatch_structural_command<Bodies: AssemblyBodies>(
     mut rt: CollectionRuntime,
     method: str,
     args: std.json.Value,
     tick: u32,
-    phys: PhysicsWorld,
+    phys: Bodies,
 ) -> Reply {
     if !rt.has_collection() { return Reply.fail(ABSENT) }
     if rt.collection.revision != arg_u32(args, "revision") { return Reply.fail(STALE) }
@@ -1304,10 +1308,28 @@ priv fn dispatch_structural_command(
     response
 }
 
-/// Dispatch any of the 21 read-only Psychoscript destruction queries (`event`, `events`,
+/// Dispatch read-only destruction queries (`event`, `events`,
 /// `ownerMotion`, `handoff`, `signal`, `inspect`, `connection`, `select`, `field`, `clearance`,
-/// `support`, `emission`, `bursts`, `landings`, plus 7 wreck queries).
+/// `support`, `emission`, `bursts`, `landings`, plus breakable model queries).
 pub fn DestructionState.script_query(s: DestructionState, method: str, args: std.json.Value) -> std.json.Value fails { DestructionError } {
+    if is_assembly_query(method) { return s.assembly_query(method, args, s.physics) }
+    if method == "wreckClock" { return s.wrecks.clock.report(s.tick) }
+    match wreck_query(s.wrecks, s.models, method, args, s.physics.scene()) {
+        .Some(v) => v
+        .None => fail destr_err("unknown destruction query destruction.$method")
+    }
+}
+
+fn is_assembly_query(method: str) -> bool {
+    method == "event" || method == "events" || method == "ownerMotion" || method == "handoff"
+        || method == "signal" || method == "inspect" || method == "connection" || method == "select"
+        || method == "field" || method == "clearance" || method == "support" || method == "emission"
+        || method == "bursts" || method == "landings"
+}
+
+fn DestructionState.assembly_query<Bodies: AssemblyBodies>(
+    s: DestructionState, method: str, args: std.json.Value, physics: Bodies,
+) -> std.json.Value {
     let target = jget_str(args, "target") ?? ""
     let rt_opt = s.collections.get_view(target)
     if method == "event" {
@@ -1324,7 +1346,7 @@ pub fn DestructionState.script_query(s: DestructionState, method: str, args: std
     }
     if method == "ownerMotion" {
         let source = jget_str(args, "source") ?? ""
-        return query_owner_motion(s, target, source)
+        return query_owner_motion(s, target, source, physics)
     }
     if method == "handoff" { return query_handoff(rt_opt, true) }
     if method == "signal" { return query_handoff(rt_opt, false) }
@@ -1333,7 +1355,7 @@ pub fn DestructionState.script_query(s: DestructionState, method: str, args: std
         return query_inspect(rt_opt, grp)
     }
     if method == "connection" { return query_connection_json(rt_opt, arg_u32(args, "bond")) }
-    if method == "select" { return query_select_json(rt_opt, args, s.physics) }
+    if method == "select" { return query_select_json(rt_opt, args, physics) }
     if method == "field" { return query_field_json(rt_opt, arg_u32(args, "field")) }
     if method == "clearance" {
         let code: u32 = match rt_opt {
@@ -1344,7 +1366,7 @@ pub fn DestructionState.script_query(s: DestructionState, method: str, args: std
                         .Err(c) => c
                         .Ok(gr) => {
                             let use_g = if gr.is_empty() { g.bits.duplicate() } else { move gr }
-                            match shifted_clearance(r, g, use_g, arg_vec3(args, "shift"), s.physics) {
+                            match shifted_clearance(r, g, use_g, arg_vec3(args, "shift"), physics) {
                                 .Ok(_) => 0u32
                                 .Err(c) => c
                             }
@@ -1367,42 +1389,13 @@ pub fn DestructionState.script_query(s: DestructionState, method: str, args: std
     }
     if method == "emission" { return query_emission_json(rt_opt, args) }
     if method == "bursts" { return query_bursts_json(rt_opt) }
-    if method == "landings" { return query_landings_json(rt_opt, args) }
-    match wreck_query(s.wrecks, s.models, method, args, s.physics.scene()) {
-        .Some(v) => v
-        .None => fail destr_err("unknown destruction query destruction.$method")
-    }
+    query_landings_json(rt_opt, args)
 }
 
 /// Dispatch any of the 23 mutating Psychoscript destruction commands (11 assembly + 12 wreck).
 pub fn DestructionState.script_command(mut s: DestructionState, method: str, args: std.json.Value, tick_in: u32) -> std.json.Value fails { DestructionError } {
-    let target = jget_str(args, "target") ?? ""
     let tick = if tick_in > s.tick { tick_in } else { s.tick }
-    if method == "cue" || method == "retire" {
-        let reply = match s.collections.remove(target) {
-            .Some(rt) => {
-                let r = debris_command(mut rt, method, args, tick)
-                let _ = s.collections.insert(target, move rt)
-                r
-            }
-            .None => Reply.fail(ABSENT)
-        }
-        return reply.to_json()
-    }
-    if method == "apply" || method == "cancel" || method == "detach" || method == "anchor"
-        || method == "connect" || method == "restore" || method == "impulse"
-        || method == "commit" || method == "abortRestore"
-    {
-        let reply = match s.collections.remove(target) {
-            .Some(rt) => {
-                let r = dispatch_structural_command(mut rt, method, args, tick, s.physics)
-                let _ = s.collections.insert(target, move rt)
-                r
-            }
-            .None => Reply.fail(ABSENT)
-        }
-        return reply.to_json()
-    }
+    if assembly_command(mut s.collections, method, args, tick, s.physics) is .Some(response) { return move response }
     let scene = s.physics.scene()
     match wreck_command(mut s.wrecks, s.models, method, args, mut s.physics, scene, scene, tick) {
         .Ok(.Some(answer)) => answer
@@ -1411,41 +1404,43 @@ pub fn DestructionState.script_command(mut s: DestructionState, method: str, arg
     }
 }
 
-/// Returns all 44 script method descriptors (`25` assembly + `19` breakable).
-pub fn all_script_methods() -> Vec<ScriptMethodInfo> {
-    let out = wreck_script_methods()
-    let asm = [
-        ("event", true, "Query a single committed destruction event by sequence number."),
-        ("events", true, "Read a page of up to 32 committed destruction events after a sequence watermark."),
-        ("ownerMotion", true, "Read committed translation, rotation, velocity, angularVelocity, and worldCenterOfMass."),
-        ("handoff", true, "Read current and planned owner maps, effective handoff tick, support mask, and request cursors."),
-        ("signal", true, "Compact scalar handoff status signal without serializing owner maps."),
-        ("inspect", true, "Inspect assembly topology, support state, active dynamic bodies, contacts, landings, and impacts."),
-        ("connection", true, "Inspect a single structural bond's failure state, retained damage, threshold, material, and midpoint."),
-        ("select", true, "Dry-run spatial/material/group bond selection and return per-bond falloff weights."),
-        ("field", true, "Inspect a scheduled multi-tick damage field by request ID."),
-        ("clearance", true, "Check whether restoration slots for a group are free of third-party body overlaps."),
-        ("support", true, "Compute the shortest intact structural bond path from a part to an anchored pin."),
-        ("emission", true, "Resolve effective cosmetic debris style, color, finish, and fragment count."),
-        ("bursts", true, "Inspect cosmetic debris budget counters (sources, allocated, dropped, expired, cleaned, evicted)."),
-        ("landings", true, "Forecast attributed cosmetic chip first-floor crossings and 48 kHz audio sample offsets."),
-        ("apply", false, "Apply immediate or scheduled damage/weakening/break/repair load across selected bonds."),
-        ("cancel", false, "Cancel an active scheduled damage field by request ID."),
-        ("detach", false, "Explicitly sever a structural bond or detach a part group from its anchors and incident bonds."),
-        ("anchor", false, "Pin or release structural anchor bits on supported parts."),
-        ("connect", false, "Reconnect a broken bond between two supported parts."),
-        ("restore", false, "Restore detached parts and their incident bonds back to rest pose after clearance validation."),
-        ("impulse", false, "Queue a world-space impulse at a point onto a detached dynamic fragment."),
-        ("cue", false, "Emit a standalone cosmetic debris burst or water-entry splash at a world point."),
-        ("retire", false, "Clean up active cosmetic debris sources within a shape volume or up to a sequence watermark."),
-        ("commit", false, "Acknowledge that the world script has staged the planned body handoff for this tick."),
-        ("abortRestore", false, "Abort a pending restoration handoff when a late obstruction blocks clearance."),
-    ]
-    for i in 0u64..asm.len() {
-        let (name, is_q, summary) = asm[i]
-        out.push(ScriptMethodInfo { name: name.clone(), is_query: is_q, summary: summary.clone() })
+fn assembly_command<Bodies: AssemblyBodies>(
+    mut collections: pe_codec.SortedMap<CollectionRuntime>,
+    method: str, args: std.json.Value, tick: u32, physics: Bodies,
+) -> Option<std.json.Value> {
+    let target = jget_str(args, "target") ?? ""
+    if method == "cue" || method == "retire" {
+        let reply = match collections.remove(target) {
+            .Some(rt) => {
+                let r = debris_command(mut rt, method, args, tick)
+                let _ = collections.insert(target, move rt)
+                r
+            }
+            .None => Reply.fail(ABSENT)
+        }
+        return .Some(reply.to_json())
     }
-    out
+    if method == "apply" || method == "cancel" || method == "detach" || method == "anchor"
+        || method == "connect" || method == "restore" || method == "impulse"
+        || method == "commit" || method == "abortRestore"
+    {
+        let reply = match collections.remove(target) {
+            .Some(rt) => {
+                let r = dispatch_structural_command(mut rt, method, args, tick, physics)
+                let _ = collections.insert(target, move rt)
+                r
+            }
+            .None => Reply.fail(ABSENT)
+        }
+        return .Some(reply.to_json())
+    }
+    .None
+}
+
+/// Returns all assembly and breakable model method descriptors.
+pub fn all_script_methods() -> Vec<ScriptMethodInfo> {
+    let methods = destruction_methods()
+    [ScriptMethodInfo { name: m.name.clone(), is_query: !m.command, summary: m.about.clone() } for m in methods]
 }
 
 // ============================================================================
@@ -1519,25 +1514,34 @@ pub impl pe_plugin.SimPlugin<DestructionState> for DestructionSimPlugin {
         let couple_ocean = state.config.couple_ocean
         let couple_atmo = state.config.couple_atmosphere
         let min_floor = state.config.min_impact_floor
-        let contacts = ContactIndex.new(state.physics.events.view_of())
 
-        let ckeys = state.collections.keys_cloned()
-        for i in 0u64..ckeys.len() {
-            let id = ckeys[i].clone()
-            let .Some(rt) = state.collections.remove(id) else { continue }
-            if rt.has_collection() {
-                let res = dispatch_after(
-                    mut rt, ctx.tick, state.physics, contacts,
-                    state.water_sample,
-                    couple_ocean,
-                    min_floor,
-                )
-                let _ = state.collections.insert(id.clone(), move rt)
-                if res is .Err(code) {
-                    fail pe_plugin.PluginError.ValidationFailed { reason: "destruction.post_physics failed on $id (code $code)" }
+        let contacts_opt: Option<ContactIndex> = .None
+        if state.collections.len() > 0u64 {
+            let ckeys = state.collections.keys_cloned()
+            for i in 0u64..ckeys.len() {
+                let id = ckeys[i].clone()
+                let .Some(rt) = state.collections.remove(id) else { continue }
+                if rt.has_collection() {
+                    if contacts_opt is .None {
+                        contacts_opt = .Some(ContactIndex.new(state.physics.events.view_of()))
+                    }
+                    let .Some(contacts) = contacts_opt else {
+                        let _ = state.collections.insert(id, move rt)
+                        continue
+                    }
+                    let res = dispatch_after(
+                        mut rt, ctx.tick, state.physics, contacts,
+                        state.water_sample,
+                        couple_ocean,
+                        min_floor,
+                    )
+                    let _ = state.collections.insert(id.clone(), move rt)
+                    if res is .Err(code) {
+                        fail pe_plugin.PluginError.ValidationFailed { reason: "destruction.post_physics failed on $id (code $code)" }
+                    }
+                } else {
+                    let _ = state.collections.insert(id, move rt)
                 }
-            } else {
-                let _ = state.collections.insert(id, move rt)
             }
         }
 

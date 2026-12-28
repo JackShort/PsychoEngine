@@ -4,11 +4,11 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-108. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-144. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
-Nothing here stops a game from running today. Items marked *optional* have a workaround or an accepted limit.
+Items marked *optional* have a workaround or an accepted limit.
 
 ## A game does not run on this branch yet
 
@@ -46,10 +46,34 @@ To check a fix, open a scene of `tests/fixtures`, capture it, and compare the pi
 ## Suggested order
 
 1. The [smaller character items](#smaller-character-items).
-2. The rest in any order. ER-51 only matters for a browser game with far more distinct content than today's.
+2. The rest in any order. ER-51 covers adapters with fewer layers than the level needs.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-143 · Codex (Meridian) · Cost of copying and checking game state in large matches
+
+PsychoEngine 0.2.2, observed in the District player built with 04ce32d5e plus the pending ER-140 and ER-141 changes. Run the 1,000-unit encounter in Chrome, start a CPU profile after the opening and inspect `world/src/rules.rs` and `world/src/state_size.rs`. Detaching the script result and calculating the state size bound account for about 2.2 ms and 0.4 ms respectively per presented frame in this trace. These paths have distinct jobs. They must preserve ordered keys, rejection of malformed output and exact accounting near the game budget.
+
+Meridian currently packs selected rows to reduce VM crossings. An isolated WebAssembly fixture suggests reusing destination storage and applying cheaper conservative size bounds before falling through to the exact check. Compare the real player with the same game script and run malformed and near-limit cases. No fix on main yet.
+
+### ER-142 · Codex (Meridian) · Keep a billboard on a weapon axis as the camera turns
+
+PsychoEngine 0.2.2 at c57b62c98. Attach a translucent muzzle sprite at a gun barrel, then orbit the camera and advance its animation. A regular billboard keeps both axes in the screen plane. A fixed quad goes edge-on. Keeping local Y on the barrel and rotating X toward the viewer currently requires a new pose from the game on each tick, which also misses intervening rendered camera angles. See `Billboard` in `world/src/arcade.rs` and `Facing::place` in `render/src/visual_billboard.rs`.
+
+Meridian currently computes a basis, perspective clearance and sort distance in PsychoScript. A 1,400-tick offline replay with retained axial poses reduced muzzle patches from 122,799 to 22,028. This measures submissions only. Add an optional world axis with a stable end-on fallback, validate attachment and sort distance across camera turns, and check in the native and web players. No fix on main yet.
+
+### ER-141 · Codex (Meridian) · Avoid rebuilding spent emitter trails and their render data
+
+PsychoEngine 0.2.2 on main at bfd47878a. Run the Capital District thousand-unit flight with the particle pool enabled, then profile the browser after the first salvos. With 1,647 sites including 243 unmounted emitters, record_emitter_trails alone takes about 1.25 ms per simulation tick in the sampled run. A spent trail still takes part in the unsorted lookup and the VFX plugin prepares appearance data with no births. This contributes to the missed 60 Hz deadline. Its share of the total deficit is under investigation.
+
+Check crates/world/src/arcade.rs, crates/world/src/particles.rs and plugins/vfx/src/particles/emission.rs. There is no game workaround that preserves the pool and burst capacity. Reuse adjacent lookups and skip redundant work only for empty spans and consumed uploads. Verify trail history, changes in colour, restarts, restores, live particles after a rate drops to zero, actor order and retried transfers. Compare the active scene on WebGPU and desktop. No fix upstream yet.
+
+### ER-140 · Codex (Meridian) · Match indirect albedo to the surface of a custom material
+
+PsychoEngine 0.2.2 at ce104e336. On the snowy Washington terrain under a low winter sky, place a neutral object over snow then over exposed soil. The light field's terrain proxies see warm gray base colors on both. In the shipped ground mesh, an offline estimate weighted by triangle area gives snow-covered linear RGB about (0.35, 0.42, 0.50) against a proxy estimate of (0.30, 0.29, 0.24). The same proxy also overstates the brightness of bare, sooty patches. These are model estimates, not measured pixel intensities.
+
+The proxy construction used by `crates/render/src/lighting.rs` and `crates/art/src/trace/boxes.rs` cannot know what the custom surface program adds to the vertex base. A scene-wide boost also brightens the soot. Investigating a bounded linear diffuse color override on the material or part for ray hits only. Verify the fallback for unmodified materials, direct vs bounced light, occlusion, and native and WebGPU frame comparisons.
 
 ### Glossy reflections
 
@@ -117,14 +141,16 @@ To check a fix, open a scene of `tests/fixtures`, capture it, and compare the pi
 
 ### ER-51 · More than 256 distinct materials in a browser
 
-*Large, optional.* An export holds 2,016 distinct texture layers (`MAX_LAYERS` in `crates/art/src/material.rs`), and the desktop player can use them all. A browser gets a device with the default limit of 256 texture layers (`web_model_limits` in `crates/render/src/render.rs`), so a game with more doesn't start there: `scene needs … material layers, device supports 256`. `build.plan`, the build and `export.web` [warn about it](delivery.md#check-the-asset-and-texture-budget-before-a-build). A higher limit where the browser's graphics card has one is small too. Four forest regions use 187. Memory budgets, eviction and fallback are already on `main` (see [graphics memory](graphics-memory.md)).
+**Sparse slots.** In the 3ebafbff Washington build, 122 unique layers requested a 2,002-slice array because two authored surfaces had slots 2000 and 2001. The array length in `crates/render/src/materials.rs` follows the highest slot plus one. Inspect `scenery.json` as well as the unique count before diagnosing an adapter limit. Reimporting the two maps into free slots 12 and 13 kept the revised scene under 256 with room for the armor finish. Check the slot in the MAT1 file and its metadata together. This case has a content fix and is separate from scenes with over 256 distinct maps.
+
+*Large, optional.* An export holds 2,016 distinct texture layers (`MAX_LAYERS` in `crates/art/src/material.rs`). The browser player asks for as many as the adapter supplies up to that limit (`web_model_limits` in `crates/render/src/render.rs`). WebGPU guarantees only 256. A game that exceeds the adapter's limit still stops at startup. `build.plan`, the build and `export.web` [warn about the portability risk](delivery.md#check-the-asset-and-texture-budget-before-a-build). Four forest regions use 187. Memory budgets, eviction and fallback are already on `main` (see [graphics memory](graphics-memory.md)).
 
 **A start exists** as commit `ecbe9a64` on the branch `claude/er51-material-residency` on `origin`. It was never compiled or run. It holds the layer pool with 6 tests (nothing uses it yet), 12-bit material IDs per instance, linked IDs in `relief.rs`, and the shader side in `main.wgsl`, `material_virtual.wgsl`, `virtual_gather.wgsl` and `material_detail.wgsl`. Its paths are from before the renderer moved to `crates/render`.
 
 **Design**
 
 - A material's slot is its ID in the level and never changes. The array layer with its pixels is a separate number in its table entry, so moving a material is one table write.
-- A level with up to 256 layers works exactly as today. One with more is "paged", chosen by a constant when the shaders are linked, so ordinary levels pay nothing.
+- A level that fits the device works exactly as today. One with more layers is "paged", chosen by a constant when the shaders are linked, so ordinary levels pay nothing.
 - The first layers form an atlas with a 32-texel tile for every material, always resident. A material without a layer draws its tile: right colour and cutout, less detail, never another material's texture.
 - The other layers go to what covers most of the screen. A layer passes on from the material longest out of view, after 30 frames. One on screen loses its layer only to one covering 4 times as much, and not in its first 120 frames.
 - Texels and table are written between frames, and the table names a layer only when all of it is written.
@@ -267,12 +293,42 @@ To check a fix, open a scene of `tests/fixtures`, capture it, and compare the pi
 - **Joints that contradict each other fling what is near.** *No owner.* Two ropes that are far too short can hold a body between two places that it can't both reach. One pair of bodies alone is never flung, with any kind of joint, mass, teleport or a wall between them. With a third joint or a touching body, light bodies got spins above 1,000 rad/s, and that stopped the game in 308 of 4,000 made-up scenes. The solver now holds speed and spin at their bounds (`hold` in `crates/world/src/physics/solver.rs`), so the game goes on, but such bodies still fly around. The cause is the stiffness: a joint aims for at most 10 m/s, but `for_rigid_joint` lets its impulse grow to about 1,000 times what that speed needs. A softer row for joints more than 4 cm off cut the median speeds by a third, but a heavy weight on light links then stretched its chain without end. An idea that nobody has tried is to let the aim of a joint fade while its impulse works against another joint. *Medium.*
 - **A chain with a heavy weight doesn't pull itself together again.** *No owner.* Ten links of 1 kg hold 100 kg at rest to within 0.1 mm. If the weight falls 1 m into the chain, its worst joint is still 1 m too long 15 s later. With links of 0.1 kg it is 6 m. With 10 kg on links of 1 kg all is well. *Medium.*
 
+### ER-119 · Twelve falling chains come to rest · Fixed
+
+A loaded edge could switch between its two ends on successive steps. One end lost support while still pressed against the other body. The contact solver now keeps the second anchor while both ends carry load, the surfaces still overlap and the slip stays within one contact margin. A slide or lift releases it.
+
+In the release check `a_heap_of_chains_comes_to_rest` on macOS arm64, the fastest of 12 chains of six links reached 0.008701 m/s and 0.077903 rad/s over steps 301–360, down from 0.204748 m/s and 3.647325 rad/s. Three chains reached zero in both measures. The limits remain 0.2 m/s and 1 rad/s. The separate test `a_loaded_edge_keeps_both_ends_until_it_slides_or_lifts` checks the contact itself.
+
 ## Editing in a live game
 
 - **A change that needs a whole build takes long to show in a large scene.** *Large.* Places and colours [show before their build is finished](live.md#a-change-shows-before-its-build-is-finished), in a city of 12 offices after 1.6 and 1.2 s and in a small scene after 0.2 s. Another shape, script, model or number of objects still waits for its build: 12.5 s in that city and 1.1 s in the small scene. So do a copied object, a deleted one and one that was placed from the list. The next step would be drafts for added and removed objects whose model the scene already has, which also takes a renderer that can add an actor for good.
 - **What the hand shows only once it lets go.** *Small.* Lamps and decals on a held object stay behind until then. A prefab, a model with a skeleton and one that the scene hasn't loaded show as an outline while they are placed.
 
 ## Startup and long frames
+
+### ER-123 · Near building fronts fold across windows under streaming pressure · Owner: Codex (Meridian)
+
+- **Affected.** PsychoEngine 0.2.2, city assets imported with 3ebafbff. Seen on Chrome 150 / WebGPU, M3 Max, with the recent player through 230b8c7ae. Check the same view on Metal before attributing this to a graphics API.
+- **How to see it.** Fly the 100-walker, 300-defender Washington battle at 1280 × 800 Compact and stop around 8–11 seconds facing the offices. Intact cornices, windows and floors turn into skewed triangular panels. The image remains wrong with motion stopped. Switching to Standard with 176 MiB geometry and a 14.6M cut restored the facade in one test but the full profile ran at only 42 FPS.
+- **Investigation.** Watch the top of crates/art/src/refinement/builder.rs's hierarchy and the fallback cut. Compare the reduction of disconnected walls and recesses with the source. See crates/render/src/tier.rs and crates/render/src/refinement.rs (Valve, adapt). Compact keeps a 48 MiB pool. One test forcing 1 px saturated it with 1,068 resident pages and still reported 9.4 px missing error. A 28 s pilot prioritizing intact over broken and ground pages had ~16k evictions. This experiment demonstrates pressure, not a recommended setting.
+- **Meridian verification.** Local build f1503e265fecf98b2b39 uses resident facade geometry with openings, additional near detail and restored panes across 120 intact and fractured models. In Chrome the near view retains straight window rows during the approach and shows local damage before collapse. The native Metal return run completed both laps at 90 fps. Missing panes in Meridian's own shell reduction and the old camera far clip were separate game-side defects. The engine fallback investigation remains open. Test an unmodified detailed model under streaming pressure without the authored replacement before closing.
+
+### ER-125 · Keep a few high-resolution skins on the compact renderer · Owner: Codex (Meridian)
+
+*Optional.* PsychoEngine 0.2.2, 3ebafbff city player with the Meridian fixes through 88b883db3. In the Washington flythrough, look across the walking column around five seconds. Snow and scraped paint on a 54 m walker merge into a smooth gray surface on Compact, even with a 4096 source and surface detail set to medium. Standard reveals the seams and streaks. On a Chrome 150 WebGPU run at 1280 × 800 on an M3 Max, Compact averaged 80.4 fps and Standard at the same render dimensions averaged 45.9. The tiers change other effects and geometry too, so this comparison cannot assign the cost to textures alone.
+
+- **Confirmed limit.** See `crates/render/src/tier.rs`, `materials.rs`, `web/runtime.mjs` and `crates/desktop/src/runtime.rs`. Compact requests 256 px maps and no detail pages. The surface detail switch controls shading features. The authored workaround splits one close-range skin into overlapping pages shared by all copies, using ordinary material slots and a master material. Distance models retain their own UV bakes. Local build acbbcbea50d95c6279ec displays the weathering in Chrome on Compact. A 35 s flythrough including capture averaged 84.36 fps with a 15.25 ms p95. That build also packs the two sparse weather slots, so this is a test of the combination.
+- **Budget tradeoff.** Meridian also used 96 extra layers to preserve the flow, lighting, heat and coverage of baked gas frames in f1503e265fecf98b2b39. Packing weather surfaces from slots 2000 and 2001 into free slots 12 and 13 kept the highest layer count at 254. This option needs many unused slots and leaves little room on a 256-layer adapter. See ER-51.
+- **Possible improvement.** Allow an explicit, bounded resident detail budget for selected surfaces independent of the main tier. Keep default Compact and Mobile memory use unchanged. Verify a cold load, zoom in, rotate, switch profiles and check both players for resident bytes, missing pages, speed and seams. Compare Unreal's texture group limits independent of effects quality.
+
+### ER-126 · Keep a gas plume continuous when the camera crosses the sun · Owner: Codex (Meridian)
+
+*Small, optional.* PsychoEngine 0.2.2, city player based on 3ebafbff with patches through 88b883db3. The same code is present on main at 7f21d3fc5. In a running plume, all the asymmetric lobes can jump to the opposite side at once. This accounts for a sharp change on a turn. Treat any remaining stutter as a separate investigation.
+
+- **Reproduce.** Place an asymmetric gas sheet in sunlight with `gas: true`, `oneSided: false` and no spin. Orbit in small increments across the projected direction of the sun. Hold the film frame constant to isolate the effect. Compare the silhouette just before and after the crossing.
+- **Confirmed in code.** The vertex stage of `plugins/vfx/shaders/particle_sheets.wgsl` chooses the sign of the horizontal local coordinate from the dot product of camera right and sun. This also reverses coverage, heat and motion vectors. `mirror: false` alone leaves this rule active for gas.
+- **Game workaround.** In Meridian's local f1503e265fecf98b2b39 build, 509 gas emitters opt into `oneSided` and the separate blast material picks its side once at birth. Reviewed the Chrome WebGPU flythrough. The highlight on those sheets stays on its baked side while ambient light and lamps can still vary. No engine change shipped for this.
+- **Possible improvement.** Provide continuous directional lighting without changing the coverage coordinates. Keep the current look available to authored effects. Check a fixed-age asymmetric sheet for continuity in both directions, then check moving columns with several overlapping layers in WebGPU and native Metal.
 
 - **Loops that compare each with each, behind limits that rose on 23 December.** *Free to take, each on its own. Small.* The one that held up games for 24 s with 9,000 strands of hair is [solved](cloth.md#hair-strands-and-their-guides) (Claude, Windows, 25 December). Marks on characters find their actor by a map since the same day. The rest, of which only the lamps were measured:
   - **What is left when hair arrives.** The frame that takes the ties makes the buffers of all placements of the model. With three heads of 9,000 strands that frame took 26 ms on the processor on Direct3D 12, on a busy PC, and stood out on Vulkan not at all. One placement a frame would spread it.

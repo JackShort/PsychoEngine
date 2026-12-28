@@ -1,0 +1,82 @@
+/// Display keep-awake tracker and system sleep watcher.
+/// Exact port of `origin/main:crates/desktop/src/awake.rs` and `system.rs::Sleep`.
+namespace pe_player_desktop
+
+/// How often the display idle timer is nudged again (30 seconds).
+pub const SCREEN_AGAIN_NS: u64 = 30_000_000_000u64
+/// Play without input may be a cutscene/film; after 30 minutes the player has gone away.
+pub const SCREEN_GONE_NS: u64 = 1_800_000_000_000u64
+/// Wall clock jumping more than 5 seconds ahead of monotonic clock indicates system sleep.
+pub const SLEEP_JUMP_NS: u64 = 5_000_000_000u64
+
+@derive(Copy, Eq, Show)
+pub struct DisplayScreen {
+    used_ns: u64
+    pad_ns: Option<u64>
+    touched_ns: Option<u64>
+    pub count: u32
+}
+
+pub fn DisplayScreen.new(now_ns: u64) -> DisplayScreen {
+    DisplayScreen { used_ns: now_ns, pad_ns: .None, touched_ns: .None, count: 0u32 }
+}
+
+pub fn DisplayScreen.used(mut s: DisplayScreen, now_ns: u64, pad: bool) {
+    s.used_ns = now_ns
+    if pad {
+        s.pad_ns = .Some(now_ns)
+    }
+}
+
+/// Whether the display should stay on for a foreground game in `phase`.
+pub fn DisplayScreen.watched(s: DisplayScreen, now_ns: u64, phase: str) -> bool {
+    if phase == "replay" { return true }
+    let since_used = if now_ns >= s.used_ns { now_ns - s.used_ns } else { 0u64 }
+    if phase == "playing" && since_used < SCREEN_GONE_NS { return true }
+    match s.pad_ns {
+        .Some(at) => {
+            let since_pad = if now_ns >= at { now_ns - at } else { 0u64 }
+            since_pad < SCREEN_AGAIN_NS
+        }
+        .None => false
+    }
+}
+
+/// Whether a watched game has to stand in for a key press again.
+pub fn DisplayScreen.due(mut s: DisplayScreen, now_ns: u64) -> bool {
+    let is_due = match s.touched_ns {
+        .None => true
+        .Some(at) => now_ns >= at && (now_ns - at) >= SCREEN_AGAIN_NS
+    }
+    if is_due {
+        s.touched_ns = .Some(now_ns)
+        s.count += 1u32
+    }
+    is_due
+}
+
+/// Detects system sleep from OS notifications (`pe_sdl_poll_sleep`) and wall-vs-monotonic drift.
+@derive(Copy, Eq, Show)
+pub struct SleepWatch {
+    last_wall_ns: u64
+    last_mono_ns: u64
+}
+
+pub fn SleepWatch.new() -> SleepWatch needs { std.sys.Clock } {
+    SleepWatch { last_wall_ns: std.sys.Clock.now(), last_mono_ns: std.perf.now_ns() }
+}
+
+pub fn sleep_clock_missed(wall_delta_ns: u64, mono_delta_ns: u64) -> bool {
+    wall_delta_ns > mono_delta_ns && (wall_delta_ns - mono_delta_ns) > SLEEP_JUMP_NS
+}
+
+pub fn SleepWatch.noticed(mut w: SleepWatch) -> bool needs { std.sys.Clock, pe.ffi.sdl3.Sdl3Raw } {
+    let wall_now = std.sys.Clock.now()
+    let mono_now = std.perf.now_ns()
+    let wall_dt = if wall_now >= w.last_wall_ns { wall_now - w.last_wall_ns } else { 0u64 }
+    let mono_dt = if mono_now >= w.last_mono_ns { mono_now - w.last_mono_ns } else { 0u64 }
+    w.last_wall_ns = wall_now
+    w.last_mono_ns = mono_now
+    let os_slept = pe.ffi.sdl3.Sdl3Raw.poll_sleep() != 0u32
+    os_slept || sleep_clock_missed(wall_dt, mono_dt)
+}

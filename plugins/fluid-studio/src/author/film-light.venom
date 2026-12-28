@@ -1,20 +1,80 @@
-// Pure-Venom module converted from `plugins/fluid-studio/src/author/film-light.psy` (`caps: []`, `@deterministic`).
-// The light of a film that plays once. It starts when the emitter starts, which
-// is at once, or when its rate goes from 0 to more. Without `effect` it starts
-// with its own entity.
+// The light of a film that plays once. Starts when its emitter starts,
+// or when its rate goes from 0 to more, interpolating `keys` at 60 ticks/sec.
 
-priv fn push_module_manifest(mut out: std.bytes.Bytes) {
-    out.push_str("{\"module\":\"plugins/fluid-studio/src/author/film-light.venom\",\"kind\":\"authoring-library\",\"exports\":[],\"functions\":[],\"constants\":{},\"sourceLines\":18}")
+@derive(std.Json)
+pub struct LightKey {
+    pub at: f64
+    pub lumens: f64
+    pub color: str
 }
 
-@deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let op = cur.str_or("op", "describe") catch { _ => "describe" }
-    let out = std.bytes.Bytes.with_capacity(1024u64)
-    out.push_str("{\"op\":\"${op}\",\"module\":")
-    push_module_manifest(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+@derive(std.Json)
+pub struct State {
+    pub from: i64 = -1i64
+    pub on: bool = false
+}
+
+@derive(std.Json)
+pub struct Params {
+    pub effect: str = ""
+    pub keys: Vec<LightKey> = []
+}
+
+@derive(std.Json)
+pub struct EmitterRate {
+    pub rate: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct LightPatch {
+    pub lumens: f64
+    pub color: str
+}
+
+pub fn on_tick(mut me: pe.Own<State, Params>, mut f: pe.Frame) {
+    let on = if !me.params.effect.is_empty() && f.valid(me.params.effect) {
+        match f.read<str, EmitterRate>(me.params.effect, "Emitter") {
+            .Some(em) => em.rate > 0.0
+            .None => true
+        }
+    } else {
+        true
+    }
+    if on && !me.state.on {
+        me.state.from = f.tick.to_i64()
+    }
+    me.state.on = on
+    if me.state.from < 0i64 || me.params.keys.len() == 0u64 {
+        return
+    }
+    let seconds = (f.tick.to_i64() - me.state.from).to_f64() / 60.0
+    let next_i: Option<u64> = .None
+    for i in 0u64..me.params.keys.len() {
+        if me.params.keys[i].at > seconds {
+            next_i = .Some(i)
+            break
+        }
+    }
+    let a_idx: u64 = match next_i {
+        .Some(ni) => if ni > 0u64 { ni - 1u64 } else { 0u64 }
+        .None => {
+            me.state.from = -1i64
+            me.params.keys.len() - 1u64
+        }
+    }
+    let b_idx: u64 = match next_i {
+        .Some(ni) => ni
+        .None => a_idx
+    }
+    let a = me.params.keys[a_idx]
+    let b = me.params.keys[b_idx]
+    let part = if b.at > a.at {
+        let raw = (seconds - a.at) / (b.at - a.at)
+        if raw < 0.0 { 0.0 } else { raw }
+    } else {
+        1.0
+    }
+    let lumens = a.lumens + (b.lumens - a.lumens) * part
+    let color = if part < 0.5 { a.color.clone() } else { b.color.clone() }
+    f.write(f.me(), "Light", LightPatch { lumens, color })
 }

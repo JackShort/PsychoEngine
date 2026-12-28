@@ -1,0 +1,204 @@
+/// Level-authored projectors and gameplay attachments. Sampling the game and
+/// resolving visual nodes are separate because the latter need this view's
+/// completed instance and animation lists, including billboards.
+namespace pe_render
+
+struct DecalMount {
+    root: str
+    local: pe_math.Mat4
+    rest: pe_math.Mat4
+}
+
+pub struct DecalSites {
+    mounts: Vec<DecalMount>
+    tags: std.Map<str, u32>
+    actors: std.Map<str, u32>
+    layers: std.Map<str, u32>
+    missing: pe_codec.SortedMap<bool>
+}
+
+/// Each distinct (actor, bone) is resolved once in the current picture.
+pub struct DecalLink {
+    actor: Option<u32>
+    bone: Option<str>
+}
+
+fn DecalSites.paint(sites: DecalSites, mut slots: DecalSurfaceSlots, d: world.RuntimeDecal, mut missing: pe_codec.SortedMap<bool>) -> DecalPaint {
+    let find = |id: str| sites.layers.lookup(id)
+    let texture = slots.find_slot(d.texture, true, find, mut missing)
+    let emissive = slots.find_slot(d.emissive, true, find, mut missing)
+    DecalPaint {
+        color: pe_math.Vec3.from_array(d.color), opacity: d.opacity, disc: d.shape == "disc", edge: d.edge
+        roughness: d.roughness, metallic: d.metallic, normal: d.normal_strength, emission: d.emission
+        texture, emissive
+    }
+}
+
+pub fn DecalSites.new(
+    project: world.Project, move layers: std.Map<str, u32>, scene: [SceneModels], mut air: PictureAir
+) -> Result<DecalSites, str> {
+    let sites = DecalSites {
+        mounts: [], tags: std.Map.new<str, u32>(), layers: move layers
+        actors: std.Map.new<str, u32>(), missing: pe_codec.SortedMap.new<bool>()
+    }
+    let slots = DecalSurfaceSlots.new()
+    let fixed_missing = pe_codec.SortedMap.new<bool>()
+    let count = project.scene.entities.len()
+    for i in 0u64..count {
+        let e: view world.Entity = project.scene.entities[i]
+        sites.tags.insert(e.id.clone(), 2000u32 + i.to_u32())
+        let .Some(text) = e.plugin_data.get_view("world.Decal") else { continue }
+        let d = world.RuntimeDecal.authored(text)?
+        let top = i
+        for _ in 0u64..count {
+            let .Some(parent) = project.scene.entities[top].parent else { break }
+            let .Some(up) = project.find_entity(parent) else { break }
+            top = up
+        }
+        let rest = world.entity_world_matrix(project, e)
+        let root = project.scene.entities[top]
+        let local = if top == i { pe_math.Mat4.identity() } else { undo(world.entity_world_matrix(project, root)).mul_mat4(rest) }
+        sites.mounts.push(DecalMount { root: root.id.clone(), local, rest })
+        air.decals.push(SceneDecal { paint: sites.paint(mut slots, d, mut fixed_missing), size: pe_math.Vec3.from_array(d.size), model: rest })
+    }
+    if !scene.is_empty() && !scene[0u64].living.is_empty() {
+        let live: view LivingModels = scene[0u64].living[0u64]
+        for i in 0u64..live.shown.len() { sites.actors.insert(live.shown[i].id.clone(), i.to_u32()) }
+    }
+    sites.missing = move fixed_missing
+    .Ok(move sites)
+}
+
+fn decal_presentation(a: world.Arcade, id: str, t: f32, hands: XrOverrides) -> Option<(pe_math.Mat4, f32)> {
+    let .Some(p) = hands.lookup(a, id, t) else { return .None }
+    let mat = pe_math.Mat4.from_scale_rotation_translation(
+        pe_math.Vec3.from_array(p.at.scale), pe_math.Quat.from_array(p.at.rotation).normalize_or_identity(),
+        pe_math.Vec3.from_array(p.at.translation)
+    )
+    .Some((mat, if p.visible { pe_math.f32_clamp(p.opacity, 0.0f32, 1.0f32) } else { 0.0f32 }))
+}
+
+fn DecalSites.bind(
+    sites: DecalSites, a: world.Arcade, t: f32, d: world.RuntimeDecal, mut air: PictureAir, mut links: std.Map<str, u32>, hands: XrOverrides
+) -> Option<u32> {
+    let .Some(id) = d.attach else { return .None }
+    // A valid actor id cannot contain a slash, even if a bone label does.
+    let key = if d.bone is .Some(name) { "${id}/${name}" } else { id.clone() }
+    if links.lookup(key) is .Some(at) { return .Some(at) }
+    let at = air.bearers.len().to_u32()
+    links.insert(move key, at)
+    let tag = sites.tags.lookup(id) ?? 0u32
+    air.bearers.push(DecalBearer { tag, posed: decal_presentation(a, id, t, hands) })
+    air.decal_links.push(DecalLink {
+        actor: sites.actors.lookup(id), bone: match d.bone { .Some(b) => .Some(b.clone()), .None => .None }
+    })
+    .Some(at)
+}
+
+pub fn DecalSites.sample(mut sites: DecalSites, a: world.Arcade, tick: u32, alpha: f32, mut air: PictureAir, hands: XrOverrides = XrOverrides {}) {
+    let t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+    air.tick = tick.to_f32() + t - 1.0f32
+    for i in 0u64..sites.mounts.len() {
+        let site = sites.mounts[i]
+        if decal_presentation(a, site.root, t, hands) is .Some(p) {
+            air.decals[i].model = p.0.mul_mat4(site.local)
+            air.decals[i].seen = p.1
+        } else {
+            air.decals[i].model = site.rest
+            air.decals[i].seen = 1.0f32
+        }
+    }
+    air.marks.clear()
+    air.bearers.clear()
+    air.decal_links.clear()
+    if !air.decal_missing.is_empty() || !sites.missing.is_empty() { air.decal_missing = sites.missing.clone_map() }
+    if a.runtime.decals.is_empty() { return }
+    let links = std.Map.new<str, u32>()
+    let slots = DecalSurfaceSlots.new()
+    for i in 0u64..a.runtime.decals.len() {
+        let d: view world.RuntimeDecal = a.runtime.decals[i]
+        let bearer = sites.bind(a, t, d, mut air, mut links, hands)
+        air.marks.push(GameDecal {
+            paint: sites.paint(mut slots, d, mut air.decal_missing), translation: pe_math.Vec3.from_array(d.position)
+            rotation: pe_math.Quat.from_array(d.rotation), size: pe_math.Vec3.from_array(d.size)
+            born: d.born_tick, life: d.ttl_ticks, fade: d.fade_ticks, serial: d.serial
+            bearer, bone: d.bone is .Some(_), target_only: d.target_only, local_space: d.local_space
+        })
+    }
+}
+
+fn decal_bone_delta(rig: world.Rig, node: u64, bone_world: pe_math.Mat4) -> Option<pe_math.Mat4> {
+    let chain: Vec<u64> = []
+    let at: Option<u64> = .Some(node)
+    for _ in 0u64..rig.nodes.len() {
+        let .Some(n) = at else { break }
+        if n >= rig.nodes.len() { return .None }
+        chain.push(n)
+        at = rig.nodes[n].parent
+    }
+    if at is .Some(_) { return .None }
+    let rest = pe_math.Mat4.identity()
+    for i in 0u64..chain.len() {
+        let r = rig.nodes[chain[chain.len() - i - 1u64]].rest
+        let q = pe_math.Quat.from_array(r.rotation)
+        let rot = if q.is_finite() && q.length_squared() > 0.00000001f32 { q.normalize() } else { pe_math.Quat.identity() }
+        rest = rest.mul_mat4(pe_math.Mat4.from_scale_rotation_translation(
+            pe_math.Vec3.from_array(r.scale), rot, pe_math.Vec3.from_array(r.translation)
+        ))
+    }
+    let inv = box_inverse(rest)
+    if !all_finite(inv) { return .None }
+    .Some(bone_world.mul_mat4(inv))
+}
+
+/// Called after the current view prepared its visible and hidden model transforms.
+fn SceneModels.decal_attachment(m: SceneModels, link: DecalLink) -> Option<DrawnBearer> {
+    let .Some(index) = link.actor else { return .None }
+    let row = index.to_u64()
+    let group = row / ACTORS_PER_GROUP
+    let place = row % ACTORS_PER_GROUP
+    if group >= m.lists.groups.len() || place >= m.lists.groups[group].actors.len() || m.living.is_empty() { return .None }
+    let l: view LivingModels = m.living[0u64]
+    if row >= l.shown.len() { return .None }
+    let actor: view SceneActor = m.lists.groups[group].actors[place]
+    .Some(decal_drawn(actor, l.shown[row], l.models, l.posed, link.bone))
+}
+
+fn decal_drawn(actor: SceneActor, shown: ShownActor, models: [ShownModel], posed: PiecePoses, socket: Option<str>) -> DrawnBearer {
+    let primary = 0u64
+    for k in 0u64..shown.parts.len() {
+        if shown.parts[k].primary { primary = k; break }
+    }
+    let parent = actor.last_parent
+    let mesh_world = if primary < actor.parts.len() { parent.mul_mat4(actor.parts[primary].local) } else { parent }
+    let drawn = DrawnBearer { tag: actor.tag, mesh_world, visible: !actor.hidden }
+    let .Some(bone) = socket else { return drawn }
+    let .Some(first) = actor.posed else { return drawn }
+    let start = first
+    for k in 0u64..actor.parts.len() {
+        let part: view ActorPart = actor.parts[k]
+        if part.model.to_u64() >= models.len() { continue }
+        let model: view art.Model = models[part.model.to_u64()].model
+        let offset = start
+        start += model.pieces.len().to_u32()
+        let .Some(node) = model.rig.node(bone) else { continue }
+        let .Some(no) = pose_part_for_draw(posed.parts, posed.pieces, offset) else { continue }
+        let .Some(pose) = posed.pose_of(no) else { continue }
+        if node >= pose.nodes.len() { continue }
+        let bone_world = parent.mul_mat4(part.local).mul_mat4(pose.nodes[node])
+        drawn.bone_world = .Some(bone_world)
+        drawn.bone_delta = decal_bone_delta(model.rig, node, bone_world)
+        break
+    }
+    drawn
+}
+
+fn PictureAir.project_bearers(air: PictureAir, scene: [SceneModels]) -> Vec<DecalBearer> {
+    let rows: Vec<DecalBearer> = [b for b in air.bearers]
+    if !scene.is_empty() {
+        for i in 0u64..std.num.min(rows.len(), air.decal_links.len()) {
+            rows[i].drawn = scene[0u64].decal_attachment(air.decal_links[i])
+        }
+    }
+    move rows
+}

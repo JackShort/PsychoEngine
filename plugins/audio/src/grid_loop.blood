@@ -1,0 +1,842 @@
+/// Exact-length 48 kHz seamless phase-bridge loop cutter (`origin/main:examples/programs/audio-loop.psy`).
+/// Picks the crossfade (or real tail phase bridge) with the lowest level dip at exact beat or frame period.
+/// Invoked through `audio.edit` when `mode == "gridLoop"`.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_audio
+
+priv const GL_PI: f64 = 3.14159265358979323846f64
+
+priv struct GridLoopCandidate {
+    pub curve: str
+    pub first_frame: u64
+    pub lag_frames: u64
+    pub low_db: f64
+    pub high_db: f64
+    pub worst_db: f64
+    pub rms_db: f64
+    pub peak: f64
+    pub seam_ratio: f64
+    pub correlation: f64
+    pub score: f64
+}
+
+priv fn GridLoopCandidate.clone_c(c: GridLoopCandidate) -> GridLoopCandidate {
+    GridLoopCandidate {
+        curve: c.curve.clone(),
+        first_frame: c.first_frame,
+        lag_frames: c.lag_frames,
+        low_db: c.low_db,
+        high_db: c.high_db,
+        worst_db: c.worst_db,
+        rms_db: c.rms_db,
+        peak: c.peak,
+        seam_ratio: c.seam_ratio,
+        correlation: c.correlation,
+        score: c.score,
+    }
+}
+
+priv fn GridLoopCandidate.to_json(c: GridLoopCandidate) -> std.json.Value {
+    let o = JObj.new()
+    o.put("curve", jstr(c.curve))
+    o.put("firstFrame", ju64(c.first_frame))
+    o.put("lagFrames", ju64(c.lag_frames))
+    o.put("lowDb", jf64(c.low_db))
+    o.put("highDb", jf64(c.high_db))
+    o.put("worstDb", jf64(c.worst_db))
+    o.put("rmsDb", jf64(c.rms_db))
+    o.put("peak", jf64(c.peak))
+    o.put("seamRatio", jf64(c.seam_ratio))
+    o.put("correlation", jf64(c.correlation))
+    o.put("score", jf64(c.score))
+    o.build()
+}
+
+priv fn gl_whole(val_opt: Option<std.json.Value>, lo: u64, hi: u64, name: str) -> u64 fails { AudioError } {
+    let .Some(v) = val_opt else {
+        fail audio_err("${name} must be an integer in ${lo}..${hi}")
+    }
+    let .Some(x) = jas_u64(v) else {
+        fail audio_err("${name} must be an integer in ${lo}..${hi}")
+    }
+    if x < lo || x > hi {
+        fail audio_err("${name} must be an integer in ${lo}..${hi}")
+    }
+    x
+}
+
+priv fn gl_extract_pcm16_samples(wav_bytes: [u8], offset_frames: u64, frames: u64) -> Vec<i32> fails { AudioError } {
+    let byte_start = 44u64 + 4u64 * offset_frames
+    let byte_end = byte_start + 4u64 * frames
+    if byte_end > wav_bytes.len() {
+        fail audio_err("Incomplete PCM window")
+    }
+    let out = Vec.with_capacity<i32>(frames * 2u64)
+    for i in 0u64..(frames * 2u64) {
+        let p = byte_start + i * 2u64
+        let u: u16 = wav_bytes[p].to_u16() | (wav_bytes[p + 1u64].to_u16() << 8u16)
+        let s: i32 = if u >= 32768u16 { u.to_i32() - 65536i32 } else { u.to_i32() }
+        out.push(s)
+    }
+    out
+}
+
+priv fn gl_find_product_bytes(products: [CookProduct], id: str) -> Option<Vec<u8>> {
+    for i in 0u64..products.len() {
+        if products[i].id == id {
+            let copy = Vec.with_capacity<u8>(products[i].data.len())
+            for bi in 0u64..products[i].data.len() { copy.push(products[i].data[bi]) }
+            return .Some(move copy)
+        }
+    }
+    .None
+}
+
+priv fn gl_lag_for(
+    head: [i32],
+    tail: [i32],
+    a: u64,
+    b: u64,
+    w: u64,
+    reach: u64,
+) -> u64 {
+    let best = 0u64
+    let score = 3.0f64
+    let raw_stride = (reach + 63u64) / 64u64
+    let stride = if raw_stride < 1u64 { 1u64 } else { raw_stride }
+    let reach_f = reach.to_f64()
+
+    let eval_lag = |lag: u64, probes: u64| -> f64 {
+        let ab = 0.0f64
+        let bc = 0.0f64
+        let aa = 0.0f64
+        let bb = 0.0f64
+        let cc = 0.0f64
+        for j in 0u64..probes {
+            let frac = j.to_f64() + ((j * 37u64) % 89u64).to_f64() / 89.0f64
+            let i = std.f64.floor(frac * w.to_f64() / probes.to_f64()).to_u64() * 2u64
+            let x = tail[a + i].to_f64()
+            let y = tail[a + i + 1u64].to_f64()
+            let m = tail[a + i - 2u64 * lag].to_f64()
+            let k = tail[a + i - 2u64 * lag + 1u64].to_f64()
+            let u = head[b + i].to_f64()
+            let v = head[b + i + 1u64].to_f64()
+            ab += x * m + y * k
+            bc += u * m + v * k
+            aa += x * x + y * y
+            bb += m * m + k * k
+            cc += u * u + v * v
+        }
+        std.f64.abs(ab) / std.f64.sqrt(aa * bb + 1.0f64)
+            + std.f64.abs(bc) / std.f64.sqrt(bb * cc + 1.0f64)
+            + 0.1f64 * std.f64.abs(std.f64.log10((2.0f64 * bb + 1.0f64) / (aa + cc + 1.0f64)))
+            + 0.18f64 * lag.to_f64() / reach_f
+    }
+
+    let lag = 1u64
+    while lag <= reach {
+        let val = eval_lag(lag, 67u64)
+        if val < score {
+            score = val
+            best = lag
+        }
+        lag += stride
+    }
+    let center = best
+    score = 3.0f64
+    let lo_l = if center + 1u64 > stride { center + 1u64 - stride } else { 1u64 }
+    let hi_l = if center + stride > 1u64 && center + stride - 1u64 < reach { center + stride - 1u64 } else { reach }
+    let lag2 = lo_l
+    while lag2 <= hi_l {
+        let val = eval_lag(lag2, 211u64)
+        if val < score {
+            score = val
+            best = lag2
+        }
+        lag2 += 1u64
+    }
+    best
+}
+
+priv fn gl_measure(
+    head: [i32],
+    tail: [i32],
+    lo: u64,
+    start: u64,
+    spread: u64,
+    w: u64,
+    reach: u64,
+    p: u64,
+    curve: str,
+    lag: u64,
+    actual: Option<Vec<i32>>,
+) -> GridLoopCandidate {
+    let a = 2u64 * (p - lo + reach)
+    let b = 2u64 * (p - lo)
+    let half = w / 2u64
+    let dot = 0.0f64
+    let sum_x = 0.0f64
+    let sum_y = 0.0f64
+    let peak = 0.0f64
+    let worst = 0.0f64
+    let sum = 0.0f64
+    let low = 1000.0f64
+    let high = -1000.0f64
+    let old_target = 0.0f64
+    let old_level = 0.0f64
+    let bins = 16u64
+    let has_actual = actual is .Some(_)
+
+    for j in 0u64..bins {
+        let left = (w * j) / bins
+        let right = (w * (j + 1u64)) / bins
+        let span = right - left
+        let count = if has_actual { span } else if span < 48u64 { span } else { 48u64 }
+        let target = 0.0f64
+        let level = 0.0f64
+        for index in 0u64..count {
+            let i = if count == span {
+                left + index
+            } else {
+                let jitter = ((index * 31u64 + j * 11u64) % 53u64).to_f64() / 53.0f64
+                left + std.f64.floor((index.to_f64() + jitter) * span.to_f64() / count.to_f64()).to_u64()
+            }
+            let offset = 2u64 * i
+            let x = tail[a + offset].to_f64()
+            let y = tail[a + offset + 1u64].to_f64()
+            let u = head[b + offset].to_f64()
+            let v = head[b + offset + 1u64].to_f64()
+            let t = i.to_f64() / (w - 1u64).to_f64()
+            let before = x * x + y * y
+            let after = u * u + v * v
+            dot += x * u + y * v
+            sum_x += before
+            sum_y += after
+            target += (1.0f64 - t) * before + t * after
+            let l = 0.0f64
+            let r = 0.0f64
+            if actual is .Some(act) {
+                l = act[offset].to_f64()
+                r = act[offset + 1u64].to_f64()
+            } else if lag > 0u64 {
+                let m = tail[a + offset - 2u64 * lag].to_f64()
+                let k = tail[a + offset - 2u64 * lag + 1u64].to_f64()
+                let first_half = i < half
+                let phase = if first_half {
+                    (i.to_f64() / (half - 1u64).to_f64()) * GL_PI * 0.5f64
+                } else {
+                    ((i - half).to_f64() / (w - half - 1u64).to_f64()) * GL_PI * 0.5f64
+                }
+                let c = std.f64.cos(phase)
+                let s = std.f64.sin(phase)
+                l = if first_half { x * c + m * s } else { m * c + u * s }
+                r = if first_half { y * c + k * s } else { k * c + v * s }
+            } else {
+                let q = t
+                let f = 1.0f64 - t
+                if curve == "smooth" {
+                    q = 0.5f64 - 0.5f64 * std.f64.cos(t * GL_PI)
+                    f = 1.0f64 - q
+                } else if curve == "equalPower" {
+                    q = std.f64.sin(t * GL_PI * 0.5f64)
+                    f = std.f64.cos(t * GL_PI * 0.5f64)
+                }
+                l = x * f + u * q
+                r = y * f + v * q
+            }
+            level += l * l + r * r
+            let al = std.f64.abs(l)
+            let ar = std.f64.abs(r)
+            if al > peak { peak = al }
+            if ar > peak { peak = ar }
+        }
+        target /= count.to_f64()
+        level /= count.to_f64()
+        if j > 0u64 {
+            let db = 10.0f64 * std.f64.log10((level + old_level + 43.0f64) / (target + old_target + 43.0f64))
+            let adb = std.f64.abs(db)
+            if adb > worst { worst = adb }
+            if db < low { low = db }
+            if db > high { high = db }
+            sum += db * db
+        }
+        old_level = level
+        old_target = target
+    }
+
+    let seam = 0.0f64
+    let local = 0.0f64
+    for channel in 0u64..2u64 {
+        let j = b + 2u64 * w + channel
+        let step = head[j].to_f64() - head[j - 2u64].to_f64()
+        let prior = head[j - 2u64].to_f64() - head[j - 4u64].to_f64()
+        let next = head[j + 2u64].to_f64() - head[j].to_f64()
+        let s = std.f64.abs(step - 0.5f64 * (prior + next))
+        if s > seam { seam = s }
+        let i = 2u64
+        while i <= 64u64 {
+            let d = head[j - i].to_f64() - head[j - i - 2u64].to_f64()
+            local += d * d
+            i += 2u64
+        }
+    }
+    let seam_ratio = seam / std.f64.sqrt(1.0f64 + local / 64.0f64)
+    let rms = std.f64.sqrt(sum / (bins - 1u64).to_f64())
+    let sr_cap = if seam_ratio < 2.0f64 { seam_ratio } else { 2.0f64 }
+    let dist = if p >= start { (p - start).to_f64() } else { (start - p).to_f64() }
+    let spread_den = if spread > 1u64 { spread.to_f64() } else { 1.0f64 }
+    let penalty = (if peak > 32768.0f64 { 100.0f64 } else { 0.0f64 })
+        + (if lag > 0u64 { 0.28f64 } else { 0.0f64 })
+        + sr_cap * 0.1f64
+        + dist * 0.12f64 / spread_den
+    GridLoopCandidate {
+        curve: curve.clone(),
+        first_frame: p,
+        lag_frames: lag,
+        low_db: low,
+        high_db: high,
+        worst_db: worst,
+        rms_db: rms,
+        peak: peak / 32768.0f64,
+        seam_ratio,
+        correlation: dot / std.f64.sqrt(sum_x * sum_y + 1.0f64),
+        score: rms + 0.55f64 * worst + penalty,
+    }
+}
+
+priv fn gl_build_loop_step(id: str, p: u64, w: u64, n: u64, curve: str) -> std.json.Value {
+    let o = JObj.new()
+    o.put("id", jstr(id))
+    o.put("op", jstr("loop"))
+    o.put("input", jstr("take"))
+    o.put("curve", jstr(curve))
+    o.put("crossfade", ju64(w))
+    o.put("start", ju64(p - w))
+    o.put("end", ju64(p + n))
+    o.build()
+}
+
+priv fn gl_build_plan(
+    best: GridLoopCandidate,
+    asset_id: str,
+    start: u64,
+    n: u64,
+    w: u64,
+    spread: u64,
+    reach: u64,
+    first: u64,
+    images: bool,
+    grid_val: std.json.Value,
+    probe_markers: std.json.Value,
+) -> std.json.Value {
+    let p = best.first_frame
+    let half = w / 2u64
+    let steps = Vec.new<std.json.Value>()
+    steps.push(gl_build_loop_step("baseline", start, w, n, "smooth"))
+    if best.lag_frames == 0u64 {
+        steps.push(gl_build_loop_step("selected", p, w, n, best.curve))
+    } else {
+        let mapped_markers = Vec.new<std.json.Value>()
+        if probe_markers is .List { items } {
+            for i in 0u64..items.len() {
+                let m = items[i]
+                if jget(m, "frame") is .Some(fv) && jas_u64(fv) is .Some(mf) {
+                    if jget(m, "name") is .Some(nv) && jas_str(nv) is .Some(mname) {
+                        let frame = mf + first
+                        if frame >= p - w && frame < p + n {
+                            let mo = JObj.new()
+                            mo.put("name", jstr(mname))
+                            mo.put("frame", ju64((frame + n - p) % n))
+                            mapped_markers.push(mo.build())
+                        }
+                    }
+                }
+            }
+        }
+        let middle = p + n - w - best.lag_frames
+        let s_plain = JObj.new()
+        s_plain.put("id", jstr("plain")); s_plain.put("op", jstr("markers"))
+        s_plain.put("input", jstr("take")); s_plain.put("replace", jbool(true))
+        steps.push(s_plain.build())
+
+        let s_spine = JObj.new()
+        s_spine.put("id", jstr("spine")); s_spine.put("op", jstr("trim"))
+        s_spine.put("input", jstr("plain")); s_spine.put("start", ju64(p)); s_spine.put("end", ju64(p + n - w + half))
+        steps.push(s_spine.build())
+
+        let s_bridge = JObj.new()
+        s_bridge.put("id", jstr("bridge")); s_bridge.put("op", jstr("trim"))
+        s_bridge.put("input", jstr("plain")); s_bridge.put("start", ju64(middle)); s_bridge.put("end", ju64(middle + w))
+        steps.push(s_bridge.build())
+
+        let s_landing = JObj.new()
+        s_landing.put("id", jstr("landing")); s_landing.put("op", jstr("trim"))
+        s_landing.put("input", jstr("plain")); s_landing.put("start", ju64(p - w + half)); s_landing.put("end", ju64(p))
+        steps.push(s_landing.build())
+
+        let s_enter = JObj.new()
+        s_enter.put("id", jstr("enter")); s_enter.put("op", jstr("crossfade"))
+        s_enter.put("left", jstr("spine")); s_enter.put("right", jstr("bridge"))
+        s_enter.put("frames", ju64(half)); s_enter.put("curve", jstr("equalPower"))
+        steps.push(s_enter.build())
+
+        let s_exit = JObj.new()
+        s_exit.put("id", jstr("exit")); s_exit.put("op", jstr("crossfade"))
+        s_exit.put("left", jstr("enter")); s_exit.put("right", jstr("landing"))
+        s_exit.put("frames", ju64(w - half)); s_exit.put("curve", jstr("equalPower"))
+        steps.push(s_exit.build())
+
+        let lp = JObj.new()
+        lp.put("start", ju64(0u64)); lp.put("end", ju64(n))
+        let loops = Vec.new<std.json.Value>()
+        loops.push(lp.build())
+        let s_sel = JObj.new()
+        s_sel.put("id", jstr("selected")); s_sel.put("op", jstr("markers"))
+        s_sel.put("input", jstr("exit")); s_sel.put("markers", jlist(move mapped_markers))
+        s_sel.put("loops", jlist(move loops)); s_sel.put("replace", jbool(true))
+        steps.push(s_sel.build())
+    }
+
+    let prov = JObj.new()
+    prov.put("tool", jstr("audio-loop-v1"))
+    prov.put("asset", jstr(asset_id))
+    prov.put("period", ju64(n))
+    prov.put("firstFrame", ju64(start))
+    prov.put("overlapFrames", ju64(w))
+    prov.put("searchFrames", ju64(spread))
+    prov.put("bridgeFrames", ju64(reach))
+    prov.put("grid", jclone(grid_val))
+    let take_src = JObj.new()
+    take_src.put("provenance", prov.build())
+    let srcs = JObj.new()
+    srcs.put("take", take_src.build())
+
+    let plan = JObj.new()
+    plan.put("revision", jstr("loop-v1"))
+    plan.put("name", jstr("gridLoop"))
+    plan.put("compare", jstr("baseline"))
+    plan.put("output", jstr("selected"))
+    plan.put("images", jbool(images))
+    plan.put("referenceAudio", jbool(true))
+    plan.put("sources", srcs.build())
+    plan.put("steps", jlist(move steps))
+    plan.build()
+}
+
+priv fn gl_pack_product(p: CookProduct, include_b64: bool) -> std.json.Value {
+    let entry = JObj.new()
+    entry.put("mime", jstr(p.mime))
+    entry.put("bytes", ju64(p.data.len()))
+    entry.put("sha256", jstr(pe_codec.sha256(p.data.view_of())))
+    if p.mime == "application/json" {
+        if (try jparse_bytes(p.data.view_of())) is .Ok(parsed) {
+            entry.put("json", move parsed)
+        }
+    } else if include_b64 {
+        entry.put("base64", jstr(pe_codec.base64_encode(p.data.view_of())))
+    }
+    entry.build()
+}
+
+/// Pure-Blood exact-length grid loop cutter operating on a WAV source byte buffer + options JSON.
+pub fn grid_loop_execute(
+    input: std.json.Value,
+    revision: str,
+    native_rate: u64,
+    native_frames: u64,
+    take_wav: [u8],
+    include_b64: bool,
+) -> std.json.Value fails { AudioError } {
+    if !input.is_object() { fail audio_err("Supply an options object") }
+    jdeny_unknown(
+        input,
+        [
+            "asset", "sourceSha256", "frames", "bpm", "beats",
+            "firstFrame", "overlapFrames", "searchFrames", "bridgeFrames", "images",
+        ],
+        "audio-loop",
+    )?
+    let asset_id = match jget(input, "asset") {
+        .Some(v) => match jas_str(v) {
+            .Some(s) if !s.is_empty() => move s
+            _ => fail audio_err("Supply the ID of a WAV asset")
+        }
+        .None => fail audio_err("Supply the ID of a WAV asset")
+    }
+    let images = true
+    if jget(input, "images") is .Some(iv) && !iv.is_null() {
+        let .Some(b) = jas_bool(iv) else { fail audio_err("images must be boolean") }
+        images = b
+    }
+
+    let has_frames = jget(input, "frames") is .Some(fv) && !fv.is_null()
+    let has_beats = jget(input, "beats") is .Some(bv) && !bv.is_null()
+    let has_bpm = jget(input, "bpm") is .Some(bmv) && !bmv.is_null()
+    let period_opt: Option<u64> = if has_frames {
+        .Some(gl_whole(jget(input, "frames"), 192u64, 2_880_000u64, "frames")?)
+    } else {
+        .None
+    }
+    let grid_val = jnull()
+    if has_beats || has_bpm {
+        if period_opt is .Some(_) {
+            fail audio_err("Use beats and bpm or an exact frame period")
+        }
+        let beats = gl_whole(jget(input, "beats"), 1u64, 256u64, "beats")?
+        let .Some(bpm_v) = jget(input, "bpm") else {
+            fail audio_err("bpm must be 30..300 with up to three decimals")
+        }
+        let .Some(bpm) = jas_f64(bpm_v) else {
+            fail audio_err("bpm must be 30..300 with up to three decimals")
+        }
+        let milli_f = std.f64.round(bpm * 1000.0f64)
+        if !std.f64.is_finite(bpm) || milli_f < 30_000.0f64 || milli_f > 300_000.0f64
+            || std.f64.abs(milli_f - bpm * 1000.0f64) >= 0.000001f64
+        {
+            fail audio_err("bpm must be 30..300 with up to three decimals")
+        }
+        let milli = milli_f.to_u64()
+        let exact = beats.to_f64() * 2_880_000_000.0f64 / milli.to_f64()
+        let period = std.f64.round(exact).to_u64()
+        period_opt = .Some(period)
+        let go = JObj.new()
+        go.put("beats", ju64(beats))
+        go.put("bpm", jf64(bpm))
+        go.put("exactFrames", jf64(exact))
+        go.put("roundingFrames", jf64(period.to_f64() - exact))
+        go.put("fitRate", jbool(period * milli != beats * 2_880_000_000u64))
+        grid_val = go.build()
+    }
+    let .Some(n) = period_opt else {
+        fail audio_err("frames must be an integer in 192..2880000")
+    }
+    if n < 192u64 || n > 2_880_000u64 {
+        fail audio_err("frames must be an integer in 192..2880000")
+    }
+    let max_w = if n / 2u64 < 8192u64 { n / 2u64 } else { 8192u64 }
+    let w = gl_whole(jget(input, "overlapFrames"), 96u64, max_w, "overlapFrames")?
+    let start = gl_whole(jget(input, "firstFrame"), w, 2_880_000u64 - n, "firstFrame")?
+    let max_spread = if w / 2u64 < 2048u64 { w / 2u64 } else { 2048u64 }
+    let spread = match jget(input, "searchFrames") {
+        .Some(v) if !v.is_null() => gl_whole(.Some(v), 0u64, max_spread, "searchFrames")?
+        _ => 0u64
+    }
+    let lag_max = if w / 2u64 < 768u64 { w / 2u64 } else { 768u64 }
+    let def_reach = if lag_max < 384u64 { lag_max } else { 384u64 }
+    let reach = match jget(input, "bridgeFrames") {
+        .Some(v) if !v.is_null() => gl_whole(.Some(v), 0u64, lag_max, "bridgeFrames")?
+        _ => def_reach
+    }
+
+    if native_rate == 0u64 || native_frames == 0u64 {
+        fail audio_err("Import a PCM16 WAV with frame metadata")
+    }
+    let length = std.f64.round(native_frames.to_f64() * 48_000.0f64 / native_rate.to_f64()).to_u64()
+    if start + n > length {
+        let more = start + n - length
+        fail audio_err("Source needs ${more} more edit frames to reach the requested period")
+    }
+    let actual_sha = pe_codec.sha256(take_wav)
+    if jget(input, "sourceSha256") is .Some(sv) && jas_str(sv) is .Some(expected_sha) && !expected_sha.is_empty() {
+        if actual_sha != expected_sha {
+            fail audio_err("source SHA-256 mismatch")
+        }
+    }
+
+    let lo = if start >= spread && start - spread >= w { start - spread } else { w }
+    let hi = if start + spread <= length - n { start + spread } else { length - n }
+    let first = lo - w
+
+    let make_files = || -> pe_codec.SortedMap<Vec<u8>> {
+        let fm = pe_codec.SortedMap.new<Vec<u8>>()
+        let copy = Vec.with_capacity<u8>(take_wav.len())
+        for bi in 0u64..take_wav.len() { copy.push(take_wav[bi]) }
+        let _ = fm.insert("take", move copy)
+        fm
+    }
+
+    // Probe render: decode only [first, hi + n)
+    let probe_step = JObj.new()
+    probe_step.put("id", jstr("range")); probe_step.put("op", jstr("trim"))
+    probe_step.put("input", jstr("take")); probe_step.put("start", ju64(first)); probe_step.put("end", ju64(hi + n))
+    let probe_steps = Vec.new<std.json.Value>()
+    probe_steps.push(probe_step.build())
+    let probe_args = JObj.new()
+    probe_args.put("revision", jstr("handles-v1"))
+    probe_args.put("images", jbool(false))
+    probe_args.put("referenceAudio", jbool(false))
+    probe_args.put("output", jstr("range"))
+    probe_args.put("compare", jstr("range"))
+    probe_args.put("steps", jlist(move probe_steps))
+    let (probe_rep, probe_prods) = cook_handler("edit", probe_args.build(), make_files())?
+
+    let take_edit_frames = match jget(probe_rep, "sources") {
+        .Some(srcs) => match jget(srcs, "take") {
+            .Some(tk) => match jget(tk, "editFrames") { .Some(v) => jas_u64(v) ?? 0u64, .None => 0u64 }
+            .None => 0u64
+        }
+        .None => 0u64
+    }
+    let probe_after_frames = match jget(probe_rep, "after") {
+        .Some(af) => match jget(af, "frames") { .Some(v) => jas_u64(v) ?? 0u64, .None => 0u64 }
+        .None => 0u64
+    }
+    if take_edit_frames != length || probe_after_frames != hi + n - first {
+        fail audio_err("PCM metadata disagrees with the cooked recording")
+    }
+    let probe_markers = match jget(probe_rep, "after") {
+        .Some(af) => match jget(af, "markers") { .Some(mv) => move mv, .None => jlist(Vec.new<std.json.Value>()) }
+        .None => jlist(Vec.new<std.json.Value>())
+    }
+    let .Some(probe_wav) = gl_find_product_bytes(probe_prods.view_of(), "result") else {
+        fail audio_err("missing probe result WAV")
+    }
+    let head = gl_extract_pcm16_samples(probe_wav.view_of(), 0u64, w + hi - lo + 2u64)?
+    let tail = gl_extract_pcm16_samples(probe_wav.view_of(), n - reach, w + hi - lo + reach)?
+
+    let starts = Vec.new<u64>()
+    starts.push(start)
+    if spread > 0u64 {
+        if lo != start { starts.push(lo) }
+        if hi != start && hi != lo { starts.push(hi) }
+    }
+    let ranked = Vec.new<GridLoopCandidate>()
+    for si in 0u64..starts.len() {
+        let p = starts[si]
+        let smooth = gl_measure(head.view_of(), tail.view_of(), lo, start, spread, w, reach, p, "smooth", 0u64, .None)
+        let smooth_corr = smooth.correlation
+        let smooth_worst = smooth.worst_db
+        ranked.push(move smooth)
+        ranked.push(gl_measure(head.view_of(), tail.view_of(), lo, start, spread, w, reach, p, "linear", 0u64, .None))
+        ranked.push(gl_measure(head.view_of(), tail.view_of(), lo, start, spread, w, reach, p, "equalPower", 0u64, .None))
+        if reach > 0u64 && smooth_corr < -0.35f64 && smooth_worst > 1.3f64 {
+            let lag = gl_lag_for(head.view_of(), tail.view_of(), 2u64 * (p - lo + reach), 2u64 * (p - lo), w, reach)
+            if lag > 0u64 {
+                ranked.push(gl_measure(head.view_of(), tail.view_of(), lo, start, spread, w, reach, p, "equalPower", lag, .None))
+            }
+        }
+    }
+    // Stable insertion sort by ascending score
+    for i in 1u64..ranked.len() {
+        let k = i
+        while k > 0u64 && ranked[k - 1u64].score > ranked[k].score {
+            ranked.swap(k - 1u64, k)
+            k -= 1u64
+        }
+    }
+
+    let selected = ranked[0u64].clone_c()
+    let plan = gl_build_plan(selected, asset_id, start, n, w, spread, reach, first, images, grid_val, probe_markers)
+    let (res_rep, res_prods) = cook_handler("edit", jclone(plan), make_files())?
+    let fallback_val = jnull()
+
+    let after_clipped = match jget(res_rep, "after") {
+        .Some(af) => match jget(af, "clippedSamples") { .Some(v) => jas_u64(v) ?? 0u64, .None => 0u64 }
+        .None => 0u64
+    }
+    if after_clipped > 0u64 && (selected.lag_frames > 0u64 || selected.curve == "equalPower") {
+        let fb = JObj.new()
+        fb.put("reason", jstr("clip"))
+        fb.put("candidate", selected.to_json())
+        fallback_val = fb.build()
+        let found_fb = false
+        for i in 0u64..ranked.len() {
+            if ranked[i].lag_frames == 0u64 && ranked[i].curve != "equalPower" {
+                selected = ranked[i].clone_c()
+                found_fb = true
+                break
+            }
+        }
+        if !found_fb { fail audio_err("PCM clipping in delivered file, attenuate the source first") }
+        plan = gl_build_plan(selected, asset_id, start, n, w, spread, reach, first, images, grid_val, probe_markers)
+        let (rep2, prods2) = cook_handler("edit", jclone(plan), make_files())?
+        res_rep = move rep2
+        res_prods = move prods2
+    }
+
+    let final_after_v = match jget(res_rep, "after") { .Some(v) => move v, .None => jnull() }
+    let final_frames = match jget(final_after_v, "frames") { .Some(v) => jas_u64(v) ?? 0u64, .None => 0u64 }
+    let loops_ok = match jget(final_after_v, "loops") {
+        .Some(.List { items }) if items.len() == 1u64 => {
+            let ls = match jget(items[0u64], "start") { .Some(v) => jas_u64(v) ?? 999u64, .None => 999u64 }
+            let le = match jget(items[0u64], "end") { .Some(v) => jas_u64(v) ?? 0u64, .None => 0u64 }
+            ls == 0u64 && le == n
+        }
+        _ => false
+    }
+    if final_frames != n || !loops_ok {
+        fail audio_err("Unexpected loop bounds")
+    }
+    let final_clipped = match jget(final_after_v, "clippedSamples") { .Some(v) => jas_u64(v) ?? 0u64, .None => 0u64 }
+    if final_clipped != 0u64 {
+        fail audio_err("PCM clipping in delivered file, attenuate the source first")
+    }
+
+    let .Some(before_wav) = gl_find_product_bytes(res_prods.view_of(), "before") else {
+        fail audio_err("missing baseline reference WAV")
+    }
+    let .Some(result_wav) = gl_find_product_bytes(res_prods.view_of(), "result") else {
+        fail audio_err("missing result WAV")
+    }
+    let before_act = gl_extract_pcm16_samples(before_wav.view_of(), n - w, w)?
+    let result_act = gl_extract_pcm16_samples(result_wav.view_of(), n - w, w)?
+    let before = gl_measure(head.view_of(), tail.view_of(), lo, start, spread, w, reach, start, "smooth", 0u64, .Some(move before_act))
+    let after = gl_measure(head.view_of(), tail.view_of(), lo, start, spread, w, reach, selected.first_frame, selected.curve, selected.lag_frames, .Some(move result_act))
+
+    let before_clipped = match jget(res_rep, "before") {
+        .Some(bf) => match jget(bf, "clippedSamples") { .Some(v) => jas_u64(v) ?? 0u64, .None => 0u64 }
+        .None => 0u64
+    }
+    if after.score > before.score + 0.01f64 && before_clipped == 0u64 {
+        let fb = JObj.new()
+        fb.put("reason", jstr("baseline lower error on full-resolution pass"))
+        fb.put("candidate", selected.to_json())
+        fallback_val = fb.build()
+        for i in 0u64..ranked.len() {
+            if ranked[i].first_frame == start && ranked[i].curve == "smooth" {
+                selected = ranked[i].clone_c()
+                break
+            }
+        }
+        plan = gl_build_plan(selected, asset_id, start, n, w, spread, reach, first, images, grid_val, probe_markers)
+        let (rep3, prods3) = cook_handler("edit", jclone(plan), make_files())?
+        res_rep = move rep3
+        res_prods = move prods3
+        after = before.clone_c()
+    }
+
+    let ranked_vals = Vec.with_capacity<std.json.Value>(ranked.len())
+    for i in 0u64..ranked.len() { ranked_vals.push(ranked[i].to_json()) }
+
+    let prods_obj = JObj.new()
+    for i in 0u64..res_prods.len() {
+        let pid = res_prods[i].id
+        let keep = pid == "before" || pid == "result" || (images && (pid == "waveform" || pid == "spectrogram"))
+        if keep {
+            prods_obj.put(pid, gl_pack_product(res_prods[i], include_b64))
+        }
+    }
+
+    let recipe_sha = match jget(res_rep, "recipeSha256") { .Some(v) => jas_str(v) ?? "", .None => "" }
+    let meas_after = match jget(res_rep, "after") { .Some(v) => move v, .None => jnull() }
+
+    let out = JObj.new()
+    out.put("version", ju64(1u64))
+    out.put("revision", jstr(revision))
+    out.put("asset", jstr(asset_id))
+    out.put("sourceSha256", jstr(actual_sha))
+    out.put("recipeSha256", jstr(recipe_sha))
+    out.put("grid", move grid_val)
+    out.put("frames", ju64(n))
+    out.put("firstFrame", ju64(selected.first_frame))
+    out.put("overlapFrames", ju64(w))
+    out.put("ranked", jlist(move ranked_vals))
+    out.put("selected", selected.to_json())
+    out.put("fallback", move fallback_val)
+    out.put("before", before.to_json())
+    out.put("after", after.to_json())
+    out.put("measurement", move meas_after)
+    out.put("recipe", move plan)
+    out.put("products", prods_obj.build())
+    out.build()
+}
+
+/// Authoring context wrapper for `audio.edit` with `mode == "gridLoop"`: resolves the named project WAV
+/// asset (or inline `files.take`), checks PCM metadata, and executes `grid_loop_execute`.
+pub fn dispatch_grid_loop_ctx(
+    mut ctx: pe_plugin.AuthorCtx,
+    raw_args: std.json.Value,
+) -> std.json.Value fails { pe_plugin.PluginError } {
+    let include_b64 = jopt_bool_field(raw_args, "includeBase64", true, "audio.edit") catch {
+        AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+    }
+    let rev = match jget(raw_args, "revision") {
+        .Some(v) => jas_str(v) ?? ctx.revision.clone()
+        .None => ctx.revision.clone()
+    }
+    let inner_args: std.json.Value = match jget(raw_args, "args") {
+        .Some(inner) => move inner
+        .None => {
+            let o = JObj.new()
+            if raw_args is .Object { keys, values } {
+                let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0u64..n {
+                    let k = keys[i]
+                    if k != "mode" && k != "files" && k != "includeBase64" && k != "keepProducts" && k != "session" && k != "revision" {
+                        o.put(k, jclone(values[i]))
+                    }
+                }
+            }
+            o.build()
+        }
+    }
+    let asset_id = match jget(inner_args, "asset") {
+        .Some(v) => match jas_str(v) {
+            .Some(s) if !s.is_empty() => move s
+            _ => fail pe_plugin.PluginError.ValidationFailed { reason: "Supply the ID of a WAV asset" }
+        }
+        .None => fail pe_plugin.PluginError.ValidationFailed { reason: "Supply the ID of a WAV asset" }
+    }
+
+    let files = resolve_files_ctx(mut ctx, raw_args)?
+    let native_rate = 0u64
+    let native_frames = 0u64
+    let wav_bytes = Vec.new<u8>()
+
+    if files.remove("take") is .Some(raw) {
+        wav_bytes = move raw
+        let hdr = WavInput.read(wav_bytes.view_of(), .None) catch {
+            AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+        }
+        native_rate = hdr.rate
+        native_frames = hdr.total_frames
+    } else {
+        let .Some(asset_rec) = ctx.record("assets/${asset_id}.asset.json")? else {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "unknown project audio asset ${asset_id}" }
+        }
+        let asset_v = jparse_str(asset_rec) catch {
+            AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid asset ${asset_id}: ${message}" }
+        }
+        let fmt = match jget(asset_v, "format") { .Some(v) => jas_str(v) ?? "", .None => "" }
+        if fmt != "wav" {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "Import a PCM16 WAV with frame metadata" }
+        }
+        if jget(asset_v, "settings") is .Some(sv) && jget(sv, "pcm") is .Some(pcm) {
+            native_rate = match jget(pcm, "sampleRate") { .Some(v) => jas_u64(v) ?? 0u64, .None => 0u64 }
+            native_frames = match jget(pcm, "frames") { .Some(v) => jas_u64(v) ?? 0u64, .None => 0u64 }
+        }
+        let dig = match jget(asset_v, "digest") { .Some(v) => jas_str(v) ?? "", .None => "" }
+        let src_path = match jget(asset_v, "source") { .Some(v) => jas_str(v) ?? "", .None => "" }
+        if dig.len() > 0u64 {
+            match ctx.stored(dig, fmt)? {
+                .Some(raw) => { wav_bytes = move raw }
+                .None => if src_path.len() > 0u64 {
+                    let .Some(ftxt) = ctx.file(src_path)? else {
+                        fail pe_plugin.PluginError.ValidationFailed { reason: "missing stored bytes for audio asset ${asset_id}" }
+                    }
+                    wav_bytes = str_to_bytes_vec(ftxt)
+                } else {
+                    fail pe_plugin.PluginError.ValidationFailed { reason: "missing stored bytes for audio asset ${asset_id}" }
+                }
+            }
+        } else if src_path.len() > 0u64 {
+            let .Some(ftxt) = ctx.file(src_path)? else {
+                fail pe_plugin.PluginError.ValidationFailed { reason: "missing source file ${src_path} for audio asset ${asset_id}" }
+            }
+            wav_bytes = str_to_bytes_vec(ftxt)
+        } else {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "asset ${asset_id} has neither digest nor source" }
+        }
+        if native_rate == 0u64 || native_frames == 0u64 {
+            let hdr = WavInput.read(wav_bytes.view_of(), .None) catch {
+                AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            }
+            native_rate = hdr.rate
+            native_frames = hdr.total_frames
+        }
+    }
+
+    grid_loop_execute(inner_args, rev, native_rate, native_frames, wav_bytes.view_of(), include_b64) catch {
+        AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+    }
+}

@@ -1,0 +1,2308 @@
+/// Full 14-Plugin Runtime `world.PluginSet` + `world.PluginServices` + `pe_plugin.WaterField`
+/// implementation for headless `targets/pe`, mirroring `targets/player-web/src/web_plugins.blood` 1:1
+/// with `PluginFilter` (`--plugins=...`) gating and zero-plugin-dep `engine.WorldPluginHooks` export.
+///
+/// Wires ALL 14 pure-runtime `world.WorldPlugin` implementations + `world.WalkGround` in
+/// deterministic topological order (`world.PluginRoll.order`):
+///  0. `ocean`               (`pe_ocean.Sim<O>` / `pe_ocean.SimState`)
+///  1. `destruction`         (`pe_destruction.Sim<O>` / `pe_destruction.SimState`)
+///  2. `atmosphere`          (`pe_atmosphere.Sim<O>` / `pe_atmosphere.SimState`)
+///  3. `vegetation`          (`pe_vegetation.Sim<O>` / `pe_vegetation.SimState`)
+///  4. `fluids`              (`pe_fluids.Sim<O>` / `pe_fluids.SimState`)
+///  5. `vfx`                 (`pe_vfx.Sim<O>` / `pe_vfx.SimState`)
+///  6. `vehicles`            (`pe_vehicles.Sim<O>` / `pe_vehicles.SimState`)
+///  7. `cloth`               (`pe_cloth.Sim<O>` / `pe_cloth.SimState`)
+///  8. `navigation`          (`pe_navigation.Sim<O>` / `pe_navigation.SimState`)
+///  9. `npc`                 (`pe_npc.Sim<O>` / `pe_npc.SimState`)
+/// 10. `crowds`              (`pe_crowds.Sim<O>` / `pe_crowds.SimState`)
+/// 11. `character-animation` (`pe_animation.Sim<O>` / `pe_animation.SimState`)
+/// 12. `audio`               (`pe_audio.Sim<O>` / `pe_audio.SimState`)
+/// 13. `ui`                  (`pe_ui.Sim<O>` / `pe_ui.SimState`)
+namespace pe
+
+pub struct PeWorldPluginSlots {
+    pub ocean: Option<pe_ocean.SimState>
+    pub destruction: Option<pe_destruction.SimState>
+    pub atmosphere: Option<pe_atmosphere.SimState>
+    pub vegetation: Option<pe_vegetation.SimState>
+    pub fluids: Option<pe_fluids.SimState>
+    pub vfx: Option<pe_vfx.SimState>
+    pub vehicles: Option<pe_vehicles.SimState>
+    pub cloth: Option<pe_cloth.SimState>
+    pub navigation: Option<pe_navigation.SimState>
+    pub npc: Option<pe_npc.SimState>
+    pub crowds: Option<pe_crowds.SimState>
+    pub animation: Option<pe_animation.SimState>
+    pub audio: Option<pe_audio.SimState>
+    pub ui: Option<pe_ui.SimState>
+}
+
+pub fn PeWorldPluginSlots.empty() -> PeWorldPluginSlots {
+    PeWorldPluginSlots {
+        ocean: .None
+        destruction: .None
+        atmosphere: .None
+        vegetation: .None
+        fluids: .None
+        vfx: .None
+        vehicles: .None
+        cloth: .None
+        navigation: .None
+        npc: .None
+        crowds: .None
+        animation: .None
+        audio: .None
+        ui: .None
+    }
+}
+
+pub struct PeWorldPluginSet {
+    pub filter: PluginFilter
+    /// Canonical slot indices (`0..13`) in deterministic topological execution order.
+    pub order: Vec<u64>
+    /// Heap-boxed active plugin slots: empty when dormant (0 active plugins), 1 element when active.
+    pub slots: Vec<PeWorldPluginSlots>
+    pub walk: world.WalkGround
+}
+
+pub fn PeWorldPluginSet.new() -> PeWorldPluginSet {
+    PeWorldPluginSet.with_filter(PluginFilter.all_compiled())
+}
+
+pub fn PeWorldPluginSet.with_filter(filter: PluginFilter) -> PeWorldPluginSet {
+    PeWorldPluginSet {
+        filter
+        order: Vec.new<u64>()
+        slots: Vec.new<PeWorldPluginSlots>()
+        walk: world.WalkGround.none()
+    }
+}
+
+pub fn PeWorldPluginSet.has_ocean(s: PeWorldPluginSet) -> bool {
+    !s.slots.is_empty() && s.slots[0u64].ocean is .Some(_)
+}
+
+pub fn PeWorldPluginSet.active_names(s: PeWorldPluginSet) -> Vec<str> {
+    let out = Vec.new<str>()
+    if s.slots.is_empty() { return out }
+    for i in 0u64..s.order.len() {
+        match s.order[i] {
+            0u64  => { if s.slots[0u64].ocean is .Some(_) { out.push("ocean") } }
+            1u64  => { if s.slots[0u64].destruction is .Some(_) { out.push("destruction") } }
+            2u64  => { if s.slots[0u64].atmosphere is .Some(_) { out.push("atmosphere") } }
+            3u64  => { if s.slots[0u64].vegetation is .Some(_) { out.push("vegetation") } }
+            4u64  => { if s.slots[0u64].fluids is .Some(_) { out.push("fluids") } }
+            5u64  => { if s.slots[0u64].vfx is .Some(_) { out.push("vfx") } }
+            6u64  => { if s.slots[0u64].vehicles is .Some(_) { out.push("vehicles") } }
+            7u64  => { if s.slots[0u64].cloth is .Some(_) { out.push("cloth") } }
+            8u64  => { if s.slots[0u64].navigation is .Some(_) { out.push("navigation") } }
+            9u64  => { if s.slots[0u64].npc is .Some(_) { out.push("npc") } }
+            10u64 => { if s.slots[0u64].crowds is .Some(_) { out.push("crowds") } }
+            11u64 => { if s.slots[0u64].animation is .Some(_) { out.push("character-animation") } }
+            12u64 => { if s.slots[0u64].audio is .Some(_) { out.push("audio") } }
+            13u64 => { if s.slots[0u64].ui is .Some(_) { out.push("ui") } }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn pe_clone_veg(o: Option<pe_vegetation.SimState>) -> Option<pe_vegetation.SimState> {
+    match o { .Some(st) => .Some(st.clone_state()), .None => .None }
+}
+
+priv fn pe_clone_vfx(o: Option<pe_vfx.SimState>) -> Option<pe_vfx.SimState> {
+    match o { .Some(st) => .Some(st.duplicate()), .None => .None }
+}
+
+priv fn pe_clone_veh(o: Option<pe_vehicles.SimState>) -> Option<pe_vehicles.SimState> {
+    match o { .Some(st) => .Some(st.duplicate()), .None => .None }
+}
+
+priv fn pe_clone_cloth(o: Option<pe_cloth.SimState>) -> Option<pe_cloth.SimState> {
+    match o { .Some(st) => .Some(st.duplicate()), .None => .None }
+}
+
+priv fn pe_clone_npc(o: Option<pe_npc.SimState>) -> Option<pe_npc.SimState> {
+    match o {
+        .Some(st) => match world.PluginServices.without_tables(st) {
+            .Some(c) => { c.tables = st.tables.clone_tables(); .Some(move c) }
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn pe_clone_crowds(o: Option<pe_crowds.SimState>) -> Option<pe_crowds.SimState> {
+    match o {
+        .Some(st) => match world.PluginServices.without_tables(st) {
+            .Some(c) => { c.tables = st.tables.clone_tables(); .Some(move c) }
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn pe_clone_anim(o: Option<pe_animation.SimState>) -> Option<pe_animation.SimState> {
+    match o { .Some(st) => .Some(st.duplicate()), .None => .None }
+}
+
+priv fn pe_clone_audio(o: Option<pe_audio.SimState>) -> Option<pe_audio.SimState> {
+    match o { .Some(st) => .Some(st.duplicate()), .None => .None }
+}
+
+priv fn pe_clone_ui(o: Option<pe_ui.SimState>) -> Option<pe_ui.SimState> {
+    match o { .Some(st) => .Some(st.duplicate()), .None => .None }
+}
+
+priv fn pe_duplicate_slots(st: PeWorldPluginSlots) -> PeWorldPluginSlots {
+    PeWorldPluginSlots {
+        ocean: st.ocean.clone()
+        destruction: st.destruction.clone()
+        atmosphere: st.atmosphere.clone()
+        vegetation: pe_clone_veg(st.vegetation)
+        fluids: st.fluids.clone()
+        vfx: pe_clone_vfx(st.vfx)
+        vehicles: pe_clone_veh(st.vehicles)
+        cloth: pe_clone_cloth(st.cloth)
+        navigation: st.navigation.clone()
+        npc: pe_clone_npc(st.npc)
+        crowds: pe_clone_crowds(st.crowds)
+        animation: pe_clone_anim(st.animation)
+        audio: pe_clone_audio(st.audio)
+        ui: pe_clone_ui(st.ui)
+    }
+}
+
+priv fn pe_copy_slots_without_tables(st: PeWorldPluginSlots) -> PeWorldPluginSlots {
+    let npc_light: Option<pe_npc.SimState> = match st.npc {
+        .Some(n) => world.PluginServices.without_tables(n)
+        .None => .None
+    }
+    let crowds_light: Option<pe_crowds.SimState> = match st.crowds {
+        .Some(c) => world.PluginServices.without_tables(c)
+        .None => .None
+    }
+    PeWorldPluginSlots {
+        ocean: st.ocean.clone()
+        destruction: world.state_without_tables(st.destruction)
+        atmosphere: st.atmosphere.clone()
+        vegetation: pe_clone_veg(st.vegetation)
+        fluids: st.fluids.clone()
+        vfx: pe_clone_vfx(st.vfx)
+        vehicles: pe_clone_veh(st.vehicles)
+        cloth: pe_clone_cloth(st.cloth)
+        navigation: world.state_without_tables(st.navigation)
+        npc: move npc_light
+        crowds: move crowds_light
+        animation: pe_clone_anim(st.animation)
+        audio: pe_clone_audio(st.audio)
+        ui: pe_clone_ui(st.ui)
+    }
+}
+
+impl world.PluginServices for PeWorldPluginSet {
+    fn has_water(s: PeWorldPluginSet) -> bool {
+        if s.slots.is_empty() { return false }
+        for i in 0u64..s.order.len() {
+            if s.order[i] == 0u64 {
+                if s.slots[0u64].ocean is .Some(st) && world.PluginServices.has_water(st) { return true }
+            }
+        }
+        false
+    }
+
+    fn water(s: PeWorldPluginSet, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        if s.slots.is_empty() { return .None }
+        for i in 0u64..s.order.len() {
+            if s.order[i] == 0u64 {
+                if s.slots[0u64].ocean is .Some(st) && world.PluginServices.has_water(st) {
+                    return world.PluginServices.water(st, point, seconds)
+                }
+            }
+        }
+        .None
+    }
+
+    fn water_rest_height(s: PeWorldPluginSet, x: f32, z: f32) -> Option<f32> {
+        if !s.slots.is_empty() && s.slots[0u64].ocean is .Some(st) {
+            return world.PluginServices.water_rest_height(st, x, z)
+        }
+        .None
+    }
+
+    fn water_bank(s: PeWorldPluginSet, x: f32, z: f32) -> f32 {
+        if !s.slots.is_empty() && s.slots[0u64].ocean is .Some(st) {
+            return world.PluginServices.water_bank(st, x, z)
+        }
+        1000.0f32
+    }
+
+    fn water_sand_fraction(s: PeWorldPluginSet, x: f32, z: f32, height: f32, noise: f32) -> f32 {
+        if !s.slots.is_empty() && s.slots[0u64].ocean is .Some(st) {
+            return world.PluginServices.water_sand_fraction(st, x, z, height, noise)
+        }
+        0.0f32
+    }
+
+    fn water_records(s: PeWorldPluginSet) -> Vec<u8> {
+        if s.slots.is_empty() { return Vec.new<u8>() }
+        for i in 0u64..s.order.len() {
+            if s.order[i] == 0u64 {
+                if s.slots[0u64].ocean is .Some(st) && world.PluginServices.has_water(st) {
+                    return world.PluginServices.water_records(st)
+                }
+            }
+        }
+        Vec.new<u8>()
+    }
+
+    fn water_decks(s: PeWorldPluginSet) -> Vec<str> {
+        if s.slots.is_empty() { return Vec.new<str>() }
+        for i in 0u64..s.order.len() {
+            if s.order[i] == 0u64 {
+                if s.slots[0u64].ocean is .Some(st) && world.PluginServices.has_water(st) {
+                    return world.PluginServices.water_decks(st)
+                }
+            }
+        }
+        Vec.new<str>()
+    }
+
+    fn water_for_body(
+        s: PeWorldPluginSet,
+        point: pe_math.Vec3,
+        seconds: f32,
+        body: str,
+        places: [Option<pe_plugin.DeckPlace>],
+    ) -> Option<pe_plugin.WaterSurfaceSample> {
+        if s.slots.is_empty() { return .None }
+        for i in 0u64..s.order.len() {
+            if s.order[i] == 0u64 {
+                if s.slots[0u64].ocean is .Some(st) && world.PluginServices.has_water(st) {
+                    return world.PluginServices.water_for_body(st, point, seconds, body, places)
+                }
+            }
+        }
+        .None
+    }
+
+    fn water_is_clipped(
+        s: PeWorldPluginSet,
+        point: pe_math.Vec3,
+        body: str,
+        places: [Option<pe_plugin.DeckPlace>],
+    ) -> bool {
+        if s.slots.is_empty() { return false }
+        for i in 0u64..s.order.len() {
+            if s.order[i] == 0u64 {
+                if s.slots[0u64].ocean is .Some(st) && world.PluginServices.has_water(st) {
+                    return world.PluginServices.water_is_clipped(st, point, body, places)
+                }
+            }
+        }
+        false
+    }
+
+    fn waterfall(
+        s: PeWorldPluginSet,
+        point: pe_math.Vec3,
+        body: str,
+        places: [Option<pe_plugin.DeckPlace>],
+    ) -> Option<pe_plugin.WaterSurfaceSample> {
+        if s.slots.is_empty() { return .None }
+        for i in 0u64..s.order.len() {
+            if s.order[i] == 0u64 {
+                if s.slots[0u64].ocean is .Some(st) && world.PluginServices.has_water(st) {
+                    return world.PluginServices.waterfall(st, point, body, places)
+                }
+            }
+        }
+        .None
+    }
+
+    fn air(s: PeWorldPluginSet, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.AtmosphereSample> {
+        if s.slots.is_empty() { return .None }
+        for i in 0u64..s.order.len() {
+            if s.order[i] == 2u64 {
+                if s.slots[0u64].atmosphere is .Some(st) {
+                    if world.PluginServices.air(st, point, seconds) is .Some(sample) {
+                        return .Some(sample)
+                    }
+                }
+            }
+        }
+        .None
+    }
+
+    fn joint(s: PeWorldPluginSet, entity: str, joint_idx: u32) -> Option<pe_math.Mat4> {
+        if s.slots.is_empty() { return .None }
+        for i in 0u64..s.order.len() {
+            if s.order[i] == 11u64 {
+                if s.slots[0u64].animation is .Some(st) {
+                    if world.PluginServices.joint(st, entity, joint_idx) is .Some(m) {
+                        return .Some(m)
+                    }
+                }
+            }
+        }
+        .None
+    }
+
+    fn current_walk(s: PeWorldPluginSet) -> Option<world.WalkView> {
+        if !s.slots.is_empty() && world.plugin_view(s.slots[0u64].navigation) is .Some(state) {
+            return world.PluginServices.current_walk(state)
+        }
+        .None
+    }
+
+    fn walkable(s: PeWorldPluginSet, point: pe_math.Vec3) -> Option<bool> {
+        if s.slots.is_empty() { return .None }
+        for i in 0u64..s.order.len() {
+            if s.order[i] == 8u64 {
+                if s.slots[0u64].navigation is .Some(st) {
+                    if world.PluginServices.walkable(st, point) is .Some(w) {
+                        return .Some(w)
+                    }
+                }
+            }
+        }
+        .None
+    }
+
+    fn floor(s: PeWorldPluginSet, from: pe_math.Vec3, to: pe_math.Vec3) -> Option<f32> {
+        if s.slots.is_empty() { return .None }
+        for i in 0u64..s.order.len() {
+            if s.order[i] == 8u64 {
+                if s.slots[0u64].navigation is .Some(st) {
+                    if world.PluginServices.floor(st, from, to) is .Some(y) {
+                        return .Some(y)
+                    }
+                }
+            }
+        }
+        .None
+    }
+
+    fn collect_lights(s: PeWorldPluginSet, mut out: Vec<pe_plugin.PluginLight>) {
+        if s.slots.is_empty() { return }
+        for i in 0u64..s.order.len() {
+            match s.order[i] {
+                2u64 => { if s.slots[0u64].atmosphere is .Some(st) { world.PluginServices.collect_lights(st, mut out) } }
+                4u64 => { if s.slots[0u64].fluids is .Some(st) { world.PluginServices.collect_lights(st, mut out) } }
+                5u64 => { if s.slots[0u64].vfx is .Some(st) { world.PluginServices.collect_lights(st, mut out) } }
+                _ => {}
+            }
+        }
+    }
+
+    fn pieces_version(s: PeWorldPluginSet, entity: str, alpha: f32) -> Option<u64> {
+        if s.slots.is_empty() { return .None }
+        for i in 0u64..s.order.len() {
+            if s.order[i] == 1u64 {
+                if s.slots[0u64].destruction is .Some(st) {
+                    if world.PluginServices.pieces_version(st, entity, alpha) is .Some(v) {
+                        return .Some(v)
+                    }
+                }
+            }
+        }
+        .None
+    }
+
+    fn pieces_into(s: PeWorldPluginSet, entity: str, alpha: f32, mut out: world.ShownPieces) -> bool {
+        if s.slots.is_empty() { return false }
+        for i in 0u64..s.order.len() {
+            if s.order[i] == 1u64 {
+                if s.slots[0u64].destruction is .Some(st) {
+                    if world.PluginServices.pieces_into(st, entity, alpha, mut out) {
+                        return true
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn has_profile(s: PeWorldPluginSet, profile: str) -> bool {
+        if !s.slots.is_empty() {
+            for i in 0u64..s.order.len() {
+                if s.order[i] == 8u64 {
+                    if s.slots[0u64].navigation is .Some(st) && world.PluginServices.has_profile(st, profile) {
+                        return true
+                    }
+                }
+            }
+        }
+        s.walk.has_profile(profile)
+    }
+
+    fn travel(
+        s: PeWorldPluginSet,
+        mut walkers: world.Walkers,
+        physics: world.Physics,
+        tick: u32,
+        goals: [world.WalkGoal],
+    ) -> Vec<Option<[f32; 3]>> {
+        s.walk.travel_with(mut walkers, physics, tick, goals, s)
+    }
+}
+
+impl pe_plugin.WaterField for PeWorldPluginSet {
+    fn sample(s: PeWorldPluginSet, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        world.PluginServices.water(s, point, seconds)
+    }
+
+    fn rest_height(s: PeWorldPluginSet, x: f32, z: f32) -> Option<f32> {
+        world.PluginServices.water_rest_height(s, x, z)
+    }
+
+    fn bank(s: PeWorldPluginSet, x: f32, z: f32) -> f32 {
+        world.PluginServices.water_bank(s, x, z)
+    }
+
+    fn sand_fraction(s: PeWorldPluginSet, x: f32, z: f32, height: f32, noise: f32) -> f32 {
+        world.PluginServices.water_sand_fraction(s, x, z, height, noise)
+    }
+
+    fn decks(s: PeWorldPluginSet) -> Vec<str> {
+        world.PluginServices.water_decks(s)
+    }
+
+    fn sample_for_body(
+        s: PeWorldPluginSet,
+        point: pe_math.Vec3,
+        seconds: f32,
+        body: str,
+        places: [Option<pe_plugin.DeckPlace>],
+    ) -> Option<pe_plugin.WaterSurfaceSample> {
+        world.PluginServices.water_for_body(s, point, seconds, body, places)
+    }
+
+    fn is_clipped(s: PeWorldPluginSet, point: pe_math.Vec3) -> bool {
+        world.PluginServices.water_is_clipped(s, point, "", [])
+    }
+
+    fn is_clipped_for_body(
+        s: PeWorldPluginSet,
+        point: pe_math.Vec3,
+        body: str,
+        places: [Option<pe_plugin.DeckPlace>],
+    ) -> bool {
+        world.PluginServices.water_is_clipped(s, point, body, places)
+    }
+
+    fn waterfall(s: PeWorldPluginSet, point: pe_math.Vec3) -> Option<pe_plugin.WaterSurfaceSample> {
+        world.PluginServices.waterfall(s, point, "", [])
+    }
+
+    fn waterfall_for_body(
+        s: PeWorldPluginSet,
+        point: pe_math.Vec3,
+        body: str,
+        places: [Option<pe_plugin.DeckPlace>],
+    ) -> Option<pe_plugin.WaterSurfaceSample> {
+        world.PluginServices.waterfall(s, point, body, places)
+    }
+}
+
+/// Removes non-runtime author plugin keys and pruned `--plugins=...` keys from a cloned project's
+/// `plugin_configs` before calling `world.PluginRoll.order` so headless `pe` never rejects valid
+/// projects carrying author-only plugin configs or selective builds.
+priv fn project_for_filtered_roll(project: world.Project, entered_ids: [str]) -> world.Project {
+    let cloned = project.clone_project()
+    let keys = cloned.game.plugin_configs.keys_cloned()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let found = false
+        for j in 0u64..entered_ids.len() {
+            if entered_ids[j] == k { found = true; break }
+        }
+        if !found {
+            let _ = cloned.game.plugin_configs.remove(k)
+        }
+    }
+    cloned
+}
+
+/// Enters all filter-enabled runtime `world.WorldPlugin`s into `roll`, returning `(slot_map, order)`.
+priv fn compute_filtered_order(
+    filter: PluginFilter,
+    project: world.Project,
+    mut issues: Vec<world.Issue>,
+) -> Vec<u64> {
+    let roll = world.PluginRoll.new()
+    let slot_map = Vec.with_capacity<u64>(14u64)
+    if filter.has(IDX_OCEAN)       { slot_map.push(0u64);  roll.enter<pe_ocean.SimState, PeWorldPluginSet, pe_ocean.Sim<PeWorldPluginSet>>(pe_ocean.Sim {}, project, mut issues) }
+    if filter.has(IDX_DESTRUCTION) { slot_map.push(1u64);  roll.enter<pe_destruction.SimState, PeWorldPluginSet, pe_destruction.Sim<PeWorldPluginSet>>(pe_destruction.Sim {}, project, mut issues) }
+    if filter.has(IDX_ATMOSPHERE)  { slot_map.push(2u64);  roll.enter<pe_atmosphere.SimState, PeWorldPluginSet, pe_atmosphere.Sim<PeWorldPluginSet>>(pe_atmosphere.Sim {}, project, mut issues) }
+    if filter.has(IDX_VEGETATION)  { slot_map.push(3u64);  roll.enter<pe_vegetation.SimState, PeWorldPluginSet, pe_vegetation.Sim<PeWorldPluginSet>>(pe_vegetation.Sim {}, project, mut issues) }
+    if filter.has(IDX_FLUIDS)      { slot_map.push(4u64);  roll.enter<pe_fluids.SimState, PeWorldPluginSet, pe_fluids.Sim<PeWorldPluginSet>>(pe_fluids.Sim {}, project, mut issues) }
+    if filter.has(IDX_VFX)         { slot_map.push(5u64);  roll.enter<pe_vfx.SimState, PeWorldPluginSet, pe_vfx.Sim<PeWorldPluginSet>>(pe_vfx.Sim {}, project, mut issues) }
+    if filter.has(IDX_VEHICLES)    { slot_map.push(6u64);  roll.enter<pe_vehicles.SimState, PeWorldPluginSet, pe_vehicles.Sim<PeWorldPluginSet>>(pe_vehicles.Sim {}, project, mut issues) }
+    if filter.has(IDX_CLOTH)       { slot_map.push(7u64);  roll.enter<pe_cloth.SimState, PeWorldPluginSet, pe_cloth.Sim<PeWorldPluginSet>>(pe_cloth.Sim {}, project, mut issues) }
+    if filter.has(IDX_NAVIGATION)  { slot_map.push(8u64);  roll.enter<pe_navigation.SimState, PeWorldPluginSet, pe_navigation.Sim<PeWorldPluginSet>>(pe_navigation.Sim {}, project, mut issues) }
+    if filter.has(IDX_NPC)         { slot_map.push(9u64);  roll.enter<pe_npc.SimState, PeWorldPluginSet, pe_npc.Sim<PeWorldPluginSet>>(pe_npc.Sim {}, project, mut issues) }
+    if filter.has(IDX_CROWDS)      { slot_map.push(10u64); roll.enter<pe_crowds.SimState, PeWorldPluginSet, pe_crowds.Sim<PeWorldPluginSet>>(pe_crowds.Sim {}, project, mut issues) }
+    if filter.has(IDX_ANIMATION)   { slot_map.push(11u64); roll.enter<pe_animation.SimState, PeWorldPluginSet, pe_animation.Sim<PeWorldPluginSet>>(pe_animation.Sim {}, project, mut issues) }
+    if filter.has(IDX_AUDIO)       { slot_map.push(12u64); roll.enter<pe_audio.SimState, PeWorldPluginSet, pe_audio.Sim<PeWorldPluginSet>>(pe_audio.Sim {}, project, mut issues) }
+    if filter.has(IDX_UI)          { slot_map.push(13u64); roll.enter<pe_ui.SimState, PeWorldPluginSet, pe_ui.Sim<PeWorldPluginSet>>(pe_ui.Sim {}, project, mut issues) }
+
+    let proj_for_roll = project_for_filtered_roll(project, roll.ids.view_of())
+    let raw_order = roll.order(proj_for_roll, mut issues)
+    let mapped = Vec.with_capacity<u64>(raw_order.len())
+    for i in 0u64..raw_order.len() {
+        mapped.push(slot_map[raw_order[i]])
+    }
+    mapped
+}
+
+priv fn slot_name(slot: u64) -> str {
+    match slot {
+        0u64  => "ocean"
+        1u64  => "destruction"
+        2u64  => "atmosphere"
+        3u64  => "vegetation"
+        4u64  => "fluids"
+        5u64  => "vfx"
+        6u64  => "vehicles"
+        7u64  => "cloth"
+        8u64  => "navigation"
+        9u64  => "npc"
+        10u64 => "crowds"
+        11u64 => "character-animation"
+        12u64 => "audio"
+        13u64 => "ui"
+        _ => ""
+    }
+}
+
+impl world.PluginSet for PeWorldPluginSet {
+    fn start(
+        like: PeWorldPluginSet,
+        project: world.Project,
+        seed: u32,
+        terrain: world.Terrain,
+    ) -> Result<PeWorldPluginSet, Vec<world.Issue>> {
+        let issues = Vec.new<world.Issue>()
+        let s = PeWorldPluginSet.with_filter(like.filter)
+        s.order = compute_filtered_order(like.filter, project, mut issues)
+        if !s.order.is_empty() {
+            s.slots.push(PeWorldPluginSlots.empty())
+            for i in 0u64..s.order.len() {
+                match s.order[i] {
+                    0u64  => { s.slots[0u64].ocean = world.start_plugin<pe_ocean.SimState, PeWorldPluginSet, pe_ocean.Sim<PeWorldPluginSet>>(pe_ocean.Sim {}, project, seed, terrain, mut issues) }
+                    1u64  => { s.slots[0u64].destruction = world.start_plugin<pe_destruction.SimState, PeWorldPluginSet, pe_destruction.Sim<PeWorldPluginSet>>(pe_destruction.Sim {}, project, seed, terrain, mut issues) }
+                    2u64  => { s.slots[0u64].atmosphere = world.start_plugin<pe_atmosphere.SimState, PeWorldPluginSet, pe_atmosphere.Sim<PeWorldPluginSet>>(pe_atmosphere.Sim {}, project, seed, terrain, mut issues) }
+                    3u64  => { s.slots[0u64].vegetation = world.start_plugin<pe_vegetation.SimState, PeWorldPluginSet, pe_vegetation.Sim<PeWorldPluginSet>>(pe_vegetation.Sim {}, project, seed, terrain, mut issues) }
+                    4u64  => { s.slots[0u64].fluids = world.start_plugin<pe_fluids.SimState, PeWorldPluginSet, pe_fluids.Sim<PeWorldPluginSet>>(pe_fluids.Sim {}, project, seed, terrain, mut issues) }
+                    5u64  => { s.slots[0u64].vfx = world.start_plugin<pe_vfx.SimState, PeWorldPluginSet, pe_vfx.Sim<PeWorldPluginSet>>(pe_vfx.Sim {}, project, seed, terrain, mut issues) }
+                    6u64  => { s.slots[0u64].vehicles = world.start_plugin<pe_vehicles.SimState, PeWorldPluginSet, pe_vehicles.Sim<PeWorldPluginSet>>(pe_vehicles.Sim {}, project, seed, terrain, mut issues) }
+                    7u64  => { s.slots[0u64].cloth = world.start_plugin<pe_cloth.SimState, PeWorldPluginSet, pe_cloth.Sim<PeWorldPluginSet>>(pe_cloth.Sim {}, project, seed, terrain, mut issues) }
+                    8u64  => { s.slots[0u64].navigation = world.start_plugin<pe_navigation.SimState, PeWorldPluginSet, pe_navigation.Sim<PeWorldPluginSet>>(pe_navigation.Sim {}, project, seed, terrain, mut issues) }
+                    9u64  => { s.slots[0u64].npc = world.start_plugin<pe_npc.SimState, PeWorldPluginSet, pe_npc.Sim<PeWorldPluginSet>>(pe_npc.Sim {}, project, seed, terrain, mut issues) }
+                    10u64 => { s.slots[0u64].crowds = world.start_plugin<pe_crowds.SimState, PeWorldPluginSet, pe_crowds.Sim<PeWorldPluginSet>>(pe_crowds.Sim {}, project, seed, terrain, mut issues) }
+                    11u64 => { s.slots[0u64].animation = world.start_plugin<pe_animation.SimState, PeWorldPluginSet, pe_animation.Sim<PeWorldPluginSet>>(pe_animation.Sim {}, project, seed, terrain, mut issues) }
+                    12u64 => { s.slots[0u64].audio = world.start_plugin<pe_audio.SimState, PeWorldPluginSet, pe_audio.Sim<PeWorldPluginSet>>(pe_audio.Sim {}, project, seed, terrain, mut issues) }
+                    13u64 => { s.slots[0u64].ui = world.start_plugin<pe_ui.SimState, PeWorldPluginSet, pe_ui.Sim<PeWorldPluginSet>>(pe_ui.Sim {}, project, seed, terrain, mut issues) }
+                    _ => {}
+                }
+            }
+        }
+        if issues.is_empty() { .Ok(move s) } else { .Err(move issues) }
+    }
+
+    fn duplicate(s: PeWorldPluginSet) -> PeWorldPluginSet {
+        let out_slots = Vec.new<PeWorldPluginSlots>()
+        if !s.slots.is_empty() {
+            out_slots.push(pe_duplicate_slots(s.slots[0u64]))
+        }
+        PeWorldPluginSet {
+            filter: s.filter
+            order: s.order.clone()
+            slots: move out_slots
+            walk: world.WalkGround.none()
+        }
+    }
+
+    fn copy_for_checkpoint(s: PeWorldPluginSet) -> PeWorldPluginSet {
+        let kept = world.PluginSet.copy_without_tables(s)
+        if !s.slots.is_empty() { kept.slots[0u64].navigation = s.slots[0u64].navigation.clone() }
+        move kept
+    }
+
+    fn copy_without_tables(s: PeWorldPluginSet) -> PeWorldPluginSet {
+        let out_slots = Vec.new<PeWorldPluginSlots>()
+        if !s.slots.is_empty() {
+            out_slots.push(pe_copy_slots_without_tables(s.slots[0u64]))
+        }
+        PeWorldPluginSet {
+            filter: s.filter
+            order: s.order.clone()
+            slots: move out_slots
+            walk: world.WalkGround.none()
+        }
+    }
+
+    fn move_tables(mut s: PeWorldPluginSet, mut from: PeWorldPluginSet) {
+        if s.slots.is_empty() || from.slots.is_empty() { return }
+        world.hand_tables(mut s.slots[0u64].destruction, mut from.slots[0u64].destruction)
+        world.hand_tables(mut s.slots[0u64].navigation, mut from.slots[0u64].navigation)
+        if std.mem.replace(mut s.slots[0u64].npc, Option<pe_npc.SimState>.None) is .Some(a) {
+            let own = move a
+            if std.mem.replace(mut from.slots[0u64].npc, Option<pe_npc.SimState>.None) is .Some(b) {
+                let oth = move b
+                world.PluginServices.take_tables(mut own, mut oth)
+                from.slots[0u64].npc = .Some(move oth)
+            }
+            s.slots[0u64].npc = .Some(move own)
+        }
+        if std.mem.replace(mut s.slots[0u64].crowds, Option<pe_crowds.SimState>.None) is .Some(a) {
+            let own = move a
+            if std.mem.replace(mut from.slots[0u64].crowds, Option<pe_crowds.SimState>.None) is .Some(b) {
+                let oth = move b
+                world.PluginServices.take_tables(mut own, mut oth)
+                from.slots[0u64].crowds = .Some(move oth)
+            }
+            s.slots[0u64].crowds = .Some(move own)
+        }
+    }
+
+    fn require_npc_plan(_s: PeWorldPluginSet) -> bool { true }
+
+    fn sense_npc(mut s: PeWorldPluginSet, at: world.PluginTick, a: world.Arcade) -> Result<str, str> {
+        if s.slots.is_empty() { return .Ok("") }
+        let .Some(own) = std.mem.take(mut s.slots[0u64].npc) else { return .Ok("") }
+        let result = pe_npc.sense_frame(mut own, at, a, s)
+        s.slots[0u64].npc = .Some(move own)
+        result
+    }
+
+    fn scene_spots(s: PeWorldPluginSet, query: std.json.Value, at: world.PluginTick, a: world.Arcade, actors: [world.ScriptActor]) -> Result<str, str> {
+        if !s.slots.is_empty() && s.slots[0u64].npc is .Some(state) {
+            return pe_npc.scene_spots(s, state.tables, state.storage, query, at, a, actors)
+        }
+        pe_npc.scene_spots(s, pe_npc.NpcWorldTables.empty(), .None, query, at, a, actors)
+    }
+
+    fn scene_route(mut s: PeWorldPluginSet, method: str, query: std.json.Value, at: world.PluginTick, mut a: world.Arcade) -> Result<str, str> {
+        if s.slots.is_empty() { return .Err("route queries need play.navigation") }
+        let .Some(own) = std.mem.take(mut s.slots[0u64].navigation) else { return .Err("route queries need play.navigation") }
+        let result = pe_navigation.linked_route(mut own, method, query, at, s, mut a)
+        s.slots[0u64].navigation = .Some(move own)
+        result
+    }
+
+    fn surface_records(s: PeWorldPluginSet) -> Vec<u8> { world.PluginServices.water_records(s) }
+    fn surface_at(s: PeWorldPluginSet, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        world.PluginServices.water(s, point, seconds)
+    }
+
+    fn has_own_water(s: PeWorldPluginSet) -> bool {
+        world.PluginServices.has_water(s)
+    }
+
+    fn walk_level(s: PeWorldPluginSet, project: world.Project, terrain: world.Terrain, water_y: f32, physics: world.Physics) -> Result<world.WalkGround, str> {
+        world.WalkGround.of_level(project, terrain, water_y, physics, s)
+    }
+
+    fn follow_navigation(mut s: PeWorldPluginSet, at: world.PluginTick, mut a: world.Arcade) -> Result<(), str> {
+        if a.needs_walk_tiles() { s.walk.prepare_stream(a)? }
+        a.follow_on(s.walk, at, s)
+    }
+
+    fn swap_walk(mut s: PeWorldPluginSet, mut walk: world.WalkGround) {
+        std.mem.swap(mut s.walk, mut walk)
+    }
+
+    fn methods(s: PeWorldPluginSet) -> Vec<world.PluginMethods> {
+        let out = Vec.new<world.PluginMethods>()
+        for i in 0u64..s.order.len() {
+            match s.order[i] {
+                0u64  => out.push(world.methods_of<pe_ocean.SimState, PeWorldPluginSet, pe_ocean.Sim<PeWorldPluginSet>>(pe_ocean.Sim {}))
+                1u64  => out.push(world.methods_of<pe_destruction.SimState, PeWorldPluginSet, pe_destruction.Sim<PeWorldPluginSet>>(pe_destruction.Sim {}))
+                2u64  => out.push(world.methods_of<pe_atmosphere.SimState, PeWorldPluginSet, pe_atmosphere.Sim<PeWorldPluginSet>>(pe_atmosphere.Sim {}))
+                3u64  => out.push(world.methods_of<pe_vegetation.SimState, PeWorldPluginSet, pe_vegetation.Sim<PeWorldPluginSet>>(pe_vegetation.Sim {}))
+                4u64  => out.push(world.methods_of<pe_fluids.SimState, PeWorldPluginSet, pe_fluids.Sim<PeWorldPluginSet>>(pe_fluids.Sim {}))
+                5u64  => out.push(world.methods_of<pe_vfx.SimState, PeWorldPluginSet, pe_vfx.Sim<PeWorldPluginSet>>(pe_vfx.Sim {}))
+                6u64  => out.push(world.methods_of<pe_vehicles.SimState, PeWorldPluginSet, pe_vehicles.Sim<PeWorldPluginSet>>(pe_vehicles.Sim {}))
+                7u64  => out.push(world.methods_of<pe_cloth.SimState, PeWorldPluginSet, pe_cloth.Sim<PeWorldPluginSet>>(pe_cloth.Sim {}))
+                8u64  => out.push(world.methods_of<pe_navigation.SimState, PeWorldPluginSet, pe_navigation.Sim<PeWorldPluginSet>>(pe_navigation.Sim {}))
+                9u64  => out.push(world.methods_of<pe_npc.SimState, PeWorldPluginSet, pe_npc.Sim<PeWorldPluginSet>>(pe_npc.Sim {}))
+                10u64 => out.push(world.methods_of<pe_crowds.SimState, PeWorldPluginSet, pe_crowds.Sim<PeWorldPluginSet>>(pe_crowds.Sim {}))
+                11u64 => out.push(world.methods_of<pe_animation.SimState, PeWorldPluginSet, pe_animation.Sim<PeWorldPluginSet>>(pe_animation.Sim {}))
+                12u64 => out.push(world.methods_of<pe_audio.SimState, PeWorldPluginSet, pe_audio.Sim<PeWorldPluginSet>>(pe_audio.Sim {}))
+                13u64 => out.push(world.methods_of<pe_ui.SimState, PeWorldPluginSet, pe_ui.Sim<PeWorldPluginSet>>(pe_ui.Sim {}))
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn run(
+        mut s: PeWorldPluginSet,
+        phase: pe_plugin.SimPhase,
+        at: world.PluginTick,
+        terrain: world.Terrain,
+        mut physics: world.Physics,
+        mut poses: world.Poses,
+    ) -> Result<(), str> {
+        s.run_filtered_phase(phase, false, at, terrain, mut physics, mut poses)
+    }
+
+    fn refresh(
+        mut s: PeWorldPluginSet,
+        terrain: world.Terrain,
+        physics: world.Physics,
+        poses: world.Poses,
+    ) -> Result<(), str> {
+        if s.slots.is_empty() { return .Ok(()) }
+        for i in 0u64..s.order.len() {
+            match s.order[i] {
+                0u64  => { if std.mem.replace(mut s.slots[0u64].ocean, Option<pe_ocean.SimState>.None) is .Some(t) { let o = move t; let p: pe_ocean.Sim<PeWorldPluginSet> = pe_ocean.Sim {}; let r = world.refresh_linked(p, mut o, terrain, physics, poses, s); s.slots[0u64].ocean = .Some(move o); r? } }
+                1u64  => { if std.mem.replace(mut s.slots[0u64].destruction, Option<pe_destruction.SimState>.None) is .Some(t) { let o = move t; let p: pe_destruction.Sim<PeWorldPluginSet> = pe_destruction.Sim {}; let r = world.refresh_linked(p, mut o, terrain, physics, poses, s); s.slots[0u64].destruction = .Some(move o); r? } }
+                2u64  => { if std.mem.replace(mut s.slots[0u64].atmosphere, Option<pe_atmosphere.SimState>.None) is .Some(t) { let o = move t; let p: pe_atmosphere.Sim<PeWorldPluginSet> = pe_atmosphere.Sim {}; let r = world.refresh_linked(p, mut o, terrain, physics, poses, s); s.slots[0u64].atmosphere = .Some(move o); r? } }
+                3u64  => { if std.mem.replace(mut s.slots[0u64].vegetation, Option<pe_vegetation.SimState>.None) is .Some(t) { let o = move t; let p: pe_vegetation.Sim<PeWorldPluginSet> = pe_vegetation.Sim {}; let r = world.refresh_linked(p, mut o, terrain, physics, poses, s); s.slots[0u64].vegetation = .Some(move o); r? } }
+                4u64  => { if std.mem.replace(mut s.slots[0u64].fluids, Option<pe_fluids.SimState>.None) is .Some(t) { let o = move t; let p: pe_fluids.Sim<PeWorldPluginSet> = pe_fluids.Sim {}; let r = world.refresh_linked(p, mut o, terrain, physics, poses, s); s.slots[0u64].fluids = .Some(move o); r? } }
+                5u64  => { if std.mem.replace(mut s.slots[0u64].vfx, Option<pe_vfx.SimState>.None) is .Some(t) { let o = move t; let p: pe_vfx.Sim<PeWorldPluginSet> = pe_vfx.Sim {}; let r = world.refresh_linked(p, mut o, terrain, physics, poses, s); s.slots[0u64].vfx = .Some(move o); r? } }
+                6u64  => { if std.mem.replace(mut s.slots[0u64].vehicles, Option<pe_vehicles.SimState>.None) is .Some(t) { let o = move t; let p: pe_vehicles.Sim<PeWorldPluginSet> = pe_vehicles.Sim {}; let r = world.refresh_linked(p, mut o, terrain, physics, poses, s); s.slots[0u64].vehicles = .Some(move o); r? } }
+                7u64  => { if std.mem.replace(mut s.slots[0u64].cloth, Option<pe_cloth.SimState>.None) is .Some(t) { let o = move t; let p: pe_cloth.Sim<PeWorldPluginSet> = pe_cloth.Sim {}; let r = world.refresh_linked(p, mut o, terrain, physics, poses, s); s.slots[0u64].cloth = .Some(move o); r? } }
+                8u64  => { if std.mem.replace(mut s.slots[0u64].navigation, Option<pe_navigation.SimState>.None) is .Some(t) { let o = move t; let p: pe_navigation.Sim<PeWorldPluginSet> = pe_navigation.Sim {}; let r = world.refresh_linked(p, mut o, terrain, physics, poses, s); s.slots[0u64].navigation = .Some(move o); r? } }
+                9u64  => { if std.mem.replace(mut s.slots[0u64].npc, Option<pe_npc.SimState>.None) is .Some(t) { let o = move t; let p: pe_npc.Sim<PeWorldPluginSet> = pe_npc.Sim {}; let r = world.refresh_linked(p, mut o, terrain, physics, poses, s); s.slots[0u64].npc = .Some(move o); r? } }
+                10u64 => { if std.mem.replace(mut s.slots[0u64].crowds, Option<pe_crowds.SimState>.None) is .Some(t) { let o = move t; let p: pe_crowds.Sim<PeWorldPluginSet> = pe_crowds.Sim {}; let r = world.refresh_linked(p, mut o, terrain, physics, poses, s); s.slots[0u64].crowds = .Some(move o); r? } }
+                11u64 => { if std.mem.replace(mut s.slots[0u64].animation, Option<pe_animation.SimState>.None) is .Some(t) { let o = move t; let p: pe_animation.Sim<PeWorldPluginSet> = pe_animation.Sim {}; let r = world.refresh_linked(p, mut o, terrain, physics, poses, s); s.slots[0u64].animation = .Some(move o); r? } }
+                12u64 => { if std.mem.replace(mut s.slots[0u64].audio, Option<pe_audio.SimState>.None) is .Some(t) { let o = move t; let p: pe_audio.Sim<PeWorldPluginSet> = pe_audio.Sim {}; let r = world.refresh_linked(p, mut o, terrain, physics, poses, s); s.slots[0u64].audio = .Some(move o); r? } }
+                13u64 => { if std.mem.replace(mut s.slots[0u64].ui, Option<pe_ui.SimState>.None) is .Some(t) { let o = move t; let p: pe_ui.Sim<PeWorldPluginSet> = pe_ui.Sim {}; let r = world.refresh_linked(p, mut o, terrain, physics, poses, s); s.slots[0u64].ui = .Some(move o); r? } }
+                _ => {}
+            }
+        }
+        .Ok(())
+    }
+
+    fn step_physics(
+        s: PeWorldPluginSet,
+        mut physics: world.Physics,
+        terrain: world.Terrain,
+        water_y: f32,
+        tick: u32,
+    ) -> Result<(), str> {
+        if world.PluginServices.has_water(s) {
+            return physics.step_at_with_water(terrain, water_y, tick, s)
+        }
+        physics.step_at(terrain, water_y, tick)
+    }
+
+    fn states(s: PeWorldPluginSet) -> pe_plugin.PluginStateStore {
+        let out = pe_plugin.PluginStateStore.new()
+        if s.slots.is_empty() { return out }
+        if s.slots[0u64].ocean is .Some(st) { out.put_state("ocean", st) }
+        if s.slots[0u64].destruction is .Some(st) { out.put_state("destruction", st) }
+        if s.slots[0u64].atmosphere is .Some(st) { out.put_state("atmosphere", st) }
+        if s.slots[0u64].vegetation is .Some(st) { out.put_state("vegetation", st) }
+        if s.slots[0u64].fluids is .Some(st) { out.put_state("fluids", st) }
+        if s.slots[0u64].vfx is .Some(st) { out.put_state("vfx", st) }
+        if s.slots[0u64].vehicles is .Some(st) { out.put_state("vehicles", st) }
+        if s.slots[0u64].cloth is .Some(st) { out.put_state("cloth", st) }
+        if s.slots[0u64].navigation is .Some(st) { out.put_state("navigation", st) }
+        if s.slots[0u64].npc is .Some(st) { out.put_state("npc", st) }
+        if s.slots[0u64].crowds is .Some(st) { out.put_state("crowds", st) }
+        if s.slots[0u64].animation is .Some(st) { out.put_state("character-animation", st) }
+        if s.slots[0u64].audio is .Some(st) { out.put_state("audio", st) }
+        if s.slots[0u64].ui is .Some(st) { out.put_state("ui", st) }
+        out
+    }
+
+    fn query(
+        s: PeWorldPluginSet,
+        id: str,
+        method: str,
+        args_json: str,
+        at: world.PluginTick,
+        terrain: world.Terrain,
+        physics: world.Physics,
+        poses: world.Poses,
+    ) -> Result<str, str> {
+        if s.slots.is_empty() { return .Err("inactive plugin ${id}") }
+        if id == "ocean" && method == "water_points" { return pe_ocean.query_water(s.slots[0u64].ocean, args_json, at, terrain, physics) }
+        if id == "ocean" && s.slots[0u64].ocean is .Some(st) { let p: pe_ocean.Sim<PeWorldPluginSet> = pe_ocean.Sim {}; return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "destruction" && s.slots[0u64].destruction is .Some(st) { let p: pe_destruction.Sim<PeWorldPluginSet> = pe_destruction.Sim {}; return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "atmosphere" && s.slots[0u64].atmosphere is .Some(st) { let p: pe_atmosphere.Sim<PeWorldPluginSet> = pe_atmosphere.Sim {}; return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "vegetation" && s.slots[0u64].vegetation is .Some(st) { let p: pe_vegetation.Sim<PeWorldPluginSet> = pe_vegetation.Sim {}; return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "fluids" && s.slots[0u64].fluids is .Some(st) { let p: pe_fluids.Sim<PeWorldPluginSet> = pe_fluids.Sim {}; return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "vfx" && s.slots[0u64].vfx is .Some(st) { let p: pe_vfx.Sim<PeWorldPluginSet> = pe_vfx.Sim {}; return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "vehicles" && s.slots[0u64].vehicles is .Some(st) { let p: pe_vehicles.Sim<PeWorldPluginSet> = pe_vehicles.Sim {}; return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "cloth" && s.slots[0u64].cloth is .Some(st) { let p: pe_cloth.Sim<PeWorldPluginSet> = pe_cloth.Sim {}; return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "navigation" && s.slots[0u64].navigation is .Some(st) { let p: pe_navigation.Sim<PeWorldPluginSet> = pe_navigation.Sim {}; return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "npc" && s.slots[0u64].npc is .Some(st) { let p: pe_npc.Sim<PeWorldPluginSet> = pe_npc.Sim {}; return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "crowds" && s.slots[0u64].crowds is .Some(st) { let p: pe_crowds.Sim<PeWorldPluginSet> = pe_crowds.Sim {}; return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "character-animation" && s.slots[0u64].animation is .Some(st) { let p: pe_animation.Sim<PeWorldPluginSet> = pe_animation.Sim {}; return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "audio" && s.slots[0u64].audio is .Some(st) { let p: pe_audio.Sim<PeWorldPluginSet> = pe_audio.Sim {}; return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "ui" && s.slots[0u64].ui is .Some(st) { let p: pe_ui.Sim<PeWorldPluginSet> = pe_ui.Sim {}; return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses) }
+        .Err("inactive plugin ${id}")
+    }
+
+    fn query_rows(
+        s: PeWorldPluginSet,
+        id: str,
+        method: str,
+        args_json: str,
+        at: world.PluginTick,
+        terrain: world.Terrain,
+        physics: world.Physics,
+        poses: world.Poses,
+    ) -> Result<world.PluginRows, str> {
+        if s.slots.is_empty() { return .Err("inactive plugin ${id}") }
+        if id == "ocean" && s.slots[0u64].ocean is .Some(st) { let p: pe_ocean.Sim<PeWorldPluginSet> = pe_ocean.Sim {}; return world.ask_plugin_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "destruction" && s.slots[0u64].destruction is .Some(st) { let p: pe_destruction.Sim<PeWorldPluginSet> = pe_destruction.Sim {}; return world.ask_plugin_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "atmosphere" && s.slots[0u64].atmosphere is .Some(st) { let p: pe_atmosphere.Sim<PeWorldPluginSet> = pe_atmosphere.Sim {}; return world.ask_plugin_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "vegetation" && s.slots[0u64].vegetation is .Some(st) { let p: pe_vegetation.Sim<PeWorldPluginSet> = pe_vegetation.Sim {}; return world.ask_plugin_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "fluids" && s.slots[0u64].fluids is .Some(st) { let p: pe_fluids.Sim<PeWorldPluginSet> = pe_fluids.Sim {}; return world.ask_plugin_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "vfx" && s.slots[0u64].vfx is .Some(st) { let p: pe_vfx.Sim<PeWorldPluginSet> = pe_vfx.Sim {}; return world.ask_plugin_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "vehicles" && s.slots[0u64].vehicles is .Some(st) { let p: pe_vehicles.Sim<PeWorldPluginSet> = pe_vehicles.Sim {}; return world.ask_plugin_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "cloth" && s.slots[0u64].cloth is .Some(st) { let p: pe_cloth.Sim<PeWorldPluginSet> = pe_cloth.Sim {}; return world.ask_plugin_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "navigation" && s.slots[0u64].navigation is .Some(st) { let p: pe_navigation.Sim<PeWorldPluginSet> = pe_navigation.Sim {}; return world.ask_plugin_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "npc" && s.slots[0u64].npc is .Some(st) { let p: pe_npc.Sim<PeWorldPluginSet> = pe_npc.Sim {}; return world.ask_plugin_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "crowds" && s.slots[0u64].crowds is .Some(st) { let p: pe_crowds.Sim<PeWorldPluginSet> = pe_crowds.Sim {}; return world.ask_plugin_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "character-animation" && s.slots[0u64].animation is .Some(st) { let p: pe_animation.Sim<PeWorldPluginSet> = pe_animation.Sim {}; return world.ask_plugin_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "audio" && s.slots[0u64].audio is .Some(st) { let p: pe_audio.Sim<PeWorldPluginSet> = pe_audio.Sim {}; return world.ask_plugin_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "ui" && s.slots[0u64].ui is .Some(st) { let p: pe_ui.Sim<PeWorldPluginSet> = pe_ui.Sim {}; return world.ask_plugin_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        .Err("inactive plugin ${id}")
+    }
+
+    fn command(
+        mut s: PeWorldPluginSet,
+        id: str,
+        method: str,
+        args_json: str,
+        at: world.PluginTick,
+        terrain: world.Terrain,
+        mut physics: world.Physics,
+        mut poses: world.Poses,
+    ) -> Result<str, str> {
+        if s.slots.is_empty() { return .Err("inactive plugin ${id}") }
+        if id == "ocean" { if std.mem.replace(mut s.slots[0u64].ocean, Option<pe_ocean.SimState>.None) is .Some(t) { let o = move t; let p: pe_ocean.Sim<PeWorldPluginSet> = pe_ocean.Sim {}; let r = world.tell_plugin(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].ocean = .Some(move o); return r } }
+        if id == "destruction" { if std.mem.replace(mut s.slots[0u64].destruction, Option<pe_destruction.SimState>.None) is .Some(t) { let o = move t; let p: pe_destruction.Sim<PeWorldPluginSet> = pe_destruction.Sim {}; let r = world.tell_plugin(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].destruction = .Some(move o); return r } }
+        if id == "atmosphere" { if std.mem.replace(mut s.slots[0u64].atmosphere, Option<pe_atmosphere.SimState>.None) is .Some(t) { let o = move t; let p: pe_atmosphere.Sim<PeWorldPluginSet> = pe_atmosphere.Sim {}; let r = world.tell_plugin(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].atmosphere = .Some(move o); return r } }
+        if id == "vegetation" { if std.mem.replace(mut s.slots[0u64].vegetation, Option<pe_vegetation.SimState>.None) is .Some(t) { let o = move t; let p: pe_vegetation.Sim<PeWorldPluginSet> = pe_vegetation.Sim {}; let r = world.tell_plugin(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].vegetation = .Some(move o); return r } }
+        if id == "fluids" { if std.mem.replace(mut s.slots[0u64].fluids, Option<pe_fluids.SimState>.None) is .Some(t) { let o = move t; let p: pe_fluids.Sim<PeWorldPluginSet> = pe_fluids.Sim {}; let r = world.tell_plugin(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].fluids = .Some(move o); return r } }
+        if id == "vfx" { if std.mem.replace(mut s.slots[0u64].vfx, Option<pe_vfx.SimState>.None) is .Some(t) { let o = move t; let p: pe_vfx.Sim<PeWorldPluginSet> = pe_vfx.Sim {}; let r = world.tell_plugin(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].vfx = .Some(move o); return r } }
+        if id == "vehicles" { if std.mem.replace(mut s.slots[0u64].vehicles, Option<pe_vehicles.SimState>.None) is .Some(t) { let o = move t; let p: pe_vehicles.Sim<PeWorldPluginSet> = pe_vehicles.Sim {}; let r = world.tell_plugin(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].vehicles = .Some(move o); return r } }
+        if id == "cloth" { if std.mem.replace(mut s.slots[0u64].cloth, Option<pe_cloth.SimState>.None) is .Some(t) { let o = move t; let p: pe_cloth.Sim<PeWorldPluginSet> = pe_cloth.Sim {}; let r = world.tell_plugin(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].cloth = .Some(move o); return r } }
+        if id == "navigation" { if std.mem.replace(mut s.slots[0u64].navigation, Option<pe_navigation.SimState>.None) is .Some(t) { let o = move t; let p: pe_navigation.Sim<PeWorldPluginSet> = pe_navigation.Sim {}; let r = world.tell_plugin(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].navigation = .Some(move o); return r } }
+        if id == "npc" { if std.mem.replace(mut s.slots[0u64].npc, Option<pe_npc.SimState>.None) is .Some(t) { let o = move t; let p: pe_npc.Sim<PeWorldPluginSet> = pe_npc.Sim {}; let r = world.tell_plugin(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].npc = .Some(move o); return r } }
+        if id == "crowds" { if std.mem.replace(mut s.slots[0u64].crowds, Option<pe_crowds.SimState>.None) is .Some(t) { let o = move t; let p: pe_crowds.Sim<PeWorldPluginSet> = pe_crowds.Sim {}; let r = world.tell_plugin(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].crowds = .Some(move o); return r } }
+        if id == "character-animation" { if std.mem.replace(mut s.slots[0u64].animation, Option<pe_animation.SimState>.None) is .Some(t) { let o = move t; let p: pe_animation.Sim<PeWorldPluginSet> = pe_animation.Sim {}; let r = world.tell_plugin(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].animation = .Some(move o); return r } }
+        if id == "audio" { if std.mem.replace(mut s.slots[0u64].audio, Option<pe_audio.SimState>.None) is .Some(t) { let o = move t; let p: pe_audio.Sim<PeWorldPluginSet> = pe_audio.Sim {}; let r = world.tell_plugin(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].audio = .Some(move o); return r } }
+        if id == "ui" { if std.mem.replace(mut s.slots[0u64].ui, Option<pe_ui.SimState>.None) is .Some(t) { let o = move t; let p: pe_ui.Sim<PeWorldPluginSet> = pe_ui.Sim {}; let r = world.tell_plugin(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].ui = .Some(move o); return r } }
+        .Err("inactive plugin ${id}")
+    }
+
+    fn shift_frame(mut s: PeWorldPluginSet, delta: [f32; 3]) -> Result<(), str> {
+        s.shift_all(delta)
+    }
+}
+
+priv fn PeWorldPluginSet.run_filtered_phase(
+    mut s: PeWorldPluginSet,
+    phase: pe_plugin.SimPhase,
+    skip_npc: bool,
+    at: world.PluginTick,
+    terrain: world.Terrain,
+    mut physics: world.Physics,
+    mut poses: world.Poses,
+) -> Result<(), str> {
+    if s.slots.is_empty() { return .Ok(()) }
+    for i in 0u64..s.order.len() {
+        match s.order[i] {
+            0u64  => { if std.mem.replace(mut s.slots[0u64].ocean, Option<pe_ocean.SimState>.None) is .Some(t) { let o = move t; let p: pe_ocean.Sim<PeWorldPluginSet> = pe_ocean.Sim {}; let r = world.run_plugin(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].ocean = .Some(move o); r? } }
+            1u64  => { if std.mem.replace(mut s.slots[0u64].destruction, Option<pe_destruction.SimState>.None) is .Some(t) { let o = move t; let p: pe_destruction.Sim<PeWorldPluginSet> = pe_destruction.Sim {}; let r = world.run_plugin(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].destruction = .Some(move o); r? } }
+            2u64  => { if std.mem.replace(mut s.slots[0u64].atmosphere, Option<pe_atmosphere.SimState>.None) is .Some(t) { let o = move t; let p: pe_atmosphere.Sim<PeWorldPluginSet> = pe_atmosphere.Sim {}; let r = world.run_plugin(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].atmosphere = .Some(move o); r? } }
+            3u64  => { if std.mem.replace(mut s.slots[0u64].vegetation, Option<pe_vegetation.SimState>.None) is .Some(t) { let o = move t; let p: pe_vegetation.Sim<PeWorldPluginSet> = pe_vegetation.Sim {}; let r = world.run_plugin(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].vegetation = .Some(move o); r? } }
+            4u64  => { if std.mem.replace(mut s.slots[0u64].fluids, Option<pe_fluids.SimState>.None) is .Some(t) { let o = move t; let p: pe_fluids.Sim<PeWorldPluginSet> = pe_fluids.Sim {}; let r = world.run_plugin(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].fluids = .Some(move o); r? } }
+            5u64  => { if std.mem.replace(mut s.slots[0u64].vfx, Option<pe_vfx.SimState>.None) is .Some(t) { let o = move t; let p: pe_vfx.Sim<PeWorldPluginSet> = pe_vfx.Sim {}; let r = world.run_plugin(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].vfx = .Some(move o); r? } }
+            6u64  => { if std.mem.replace(mut s.slots[0u64].vehicles, Option<pe_vehicles.SimState>.None) is .Some(t) { let o = move t; let p: pe_vehicles.Sim<PeWorldPluginSet> = pe_vehicles.Sim {}; let r = world.run_plugin(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].vehicles = .Some(move o); r? } }
+            7u64  => { if std.mem.replace(mut s.slots[0u64].cloth, Option<pe_cloth.SimState>.None) is .Some(t) { let o = move t; let p: pe_cloth.Sim<PeWorldPluginSet> = pe_cloth.Sim {}; let r = world.run_plugin(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].cloth = .Some(move o); r? } }
+            8u64  => { if std.mem.replace(mut s.slots[0u64].navigation, Option<pe_navigation.SimState>.None) is .Some(t) { let o = move t; let p: pe_navigation.Sim<PeWorldPluginSet> = pe_navigation.Sim {}; let r = world.run_plugin(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].navigation = .Some(move o); r? } }
+            9u64 => {
+                if std.mem.take(mut s.slots[0u64].npc) is .Some(own) {
+                    let outcome: Result<(), str> = .Ok(())
+                    if skip_npc && phase is .PostPhysics {
+                        if own.npc.enabled { own.npc.probe_world_nav(at.tick, physics, poses, s) }
+                    } else {
+                        outcome = world.run_plugin(pe_npc.Sim<PeWorldPluginSet> {}, mut own, phase, at, terrain, s, mut physics, mut poses)
+                    }
+                    s.slots[0u64].npc = .Some(move own)
+                    outcome?
+                }
+            }
+            10u64 => { if std.mem.replace(mut s.slots[0u64].crowds, Option<pe_crowds.SimState>.None) is .Some(t) { let o = move t; let p: pe_crowds.Sim<PeWorldPluginSet> = pe_crowds.Sim {}; let r = world.run_plugin(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].crowds = .Some(move o); r? } }
+            11u64 => { if std.mem.replace(mut s.slots[0u64].animation, Option<pe_animation.SimState>.None) is .Some(t) { let o = move t; let p: pe_animation.Sim<PeWorldPluginSet> = pe_animation.Sim {}; let r = world.run_plugin(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].animation = .Some(move o); r? } }
+            12u64 => { if std.mem.replace(mut s.slots[0u64].audio, Option<pe_audio.SimState>.None) is .Some(t) { let o = move t; let p: pe_audio.Sim<PeWorldPluginSet> = pe_audio.Sim {}; let r = world.run_plugin(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].audio = .Some(move o); r? } }
+            13u64 => { if std.mem.replace(mut s.slots[0u64].ui, Option<pe_ui.SimState>.None) is .Some(t) { let o = move t; let p: pe_ui.Sim<PeWorldPluginSet> = pe_ui.Sim {}; let r = world.run_plugin(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].ui = .Some(move o); r? } }
+            _ => {}
+        }
+    }
+    .Ok(())
+}
+
+/// Shifts floating-origin coordinates across all active runtime plugins in topological order.
+pub fn PeWorldPluginSet.shift_all(mut s: PeWorldPluginSet, delta: [f32; 3]) -> Result<(), str> {
+    if s.slots.is_empty() { return .Ok(()) }
+    for i in 0u64..s.order.len() {
+        match s.order[i] {
+            0u64  => { if std.mem.replace(mut s.slots[0u64].ocean, Option<pe_ocean.SimState>.None) is .Some(t) { let o = move t; let p: pe_ocean.Sim<PeWorldPluginSet> = pe_ocean.Sim {}; let r = try world.WorldPlugin.shift_frame(p, mut o, delta); s.slots[0u64].ocean = .Some(move o); if r is .Err(e) { return .Err("shift ocean: ${e}") } } }
+            1u64  => { if std.mem.replace(mut s.slots[0u64].destruction, Option<pe_destruction.SimState>.None) is .Some(t) { let o = move t; let p: pe_destruction.Sim<PeWorldPluginSet> = pe_destruction.Sim {}; let r = try world.WorldPlugin.shift_frame(p, mut o, delta); s.slots[0u64].destruction = .Some(move o); if r is .Err(e) { return .Err("shift destruction: ${e}") } } }
+            2u64  => { if std.mem.replace(mut s.slots[0u64].atmosphere, Option<pe_atmosphere.SimState>.None) is .Some(t) { let o = move t; let p: pe_atmosphere.Sim<PeWorldPluginSet> = pe_atmosphere.Sim {}; let r = try world.WorldPlugin.shift_frame(p, mut o, delta); s.slots[0u64].atmosphere = .Some(move o); if r is .Err(e) { return .Err("shift atmosphere: ${e}") } } }
+            3u64  => { if std.mem.replace(mut s.slots[0u64].vegetation, Option<pe_vegetation.SimState>.None) is .Some(t) { let o = move t; let p: pe_vegetation.Sim<PeWorldPluginSet> = pe_vegetation.Sim {}; let r = try world.WorldPlugin.shift_frame(p, mut o, delta); s.slots[0u64].vegetation = .Some(move o); if r is .Err(e) { return .Err("shift vegetation: ${e}") } } }
+            4u64  => { if std.mem.replace(mut s.slots[0u64].fluids, Option<pe_fluids.SimState>.None) is .Some(t) { let o = move t; let p: pe_fluids.Sim<PeWorldPluginSet> = pe_fluids.Sim {}; let r = try world.WorldPlugin.shift_frame(p, mut o, delta); s.slots[0u64].fluids = .Some(move o); if r is .Err(e) { return .Err("shift fluids: ${e}") } } }
+            5u64  => { if std.mem.replace(mut s.slots[0u64].vfx, Option<pe_vfx.SimState>.None) is .Some(t) { let o = move t; let p: pe_vfx.Sim<PeWorldPluginSet> = pe_vfx.Sim {}; let r = try world.WorldPlugin.shift_frame(p, mut o, delta); s.slots[0u64].vfx = .Some(move o); if r is .Err(e) { return .Err("shift vfx: ${e}") } } }
+            6u64  => { if std.mem.replace(mut s.slots[0u64].vehicles, Option<pe_vehicles.SimState>.None) is .Some(t) { let o = move t; let p: pe_vehicles.Sim<PeWorldPluginSet> = pe_vehicles.Sim {}; let r = try world.WorldPlugin.shift_frame(p, mut o, delta); s.slots[0u64].vehicles = .Some(move o); if r is .Err(e) { return .Err("shift vehicles: ${e}") } } }
+            7u64  => { if std.mem.replace(mut s.slots[0u64].cloth, Option<pe_cloth.SimState>.None) is .Some(t) { let o = move t; let p: pe_cloth.Sim<PeWorldPluginSet> = pe_cloth.Sim {}; let r = try world.WorldPlugin.shift_frame(p, mut o, delta); s.slots[0u64].cloth = .Some(move o); if r is .Err(e) { return .Err("shift cloth: ${e}") } } }
+            8u64  => { if std.mem.replace(mut s.slots[0u64].navigation, Option<pe_navigation.SimState>.None) is .Some(t) { let o = move t; let p: pe_navigation.Sim<PeWorldPluginSet> = pe_navigation.Sim {}; let r = try world.WorldPlugin.shift_frame(p, mut o, delta); s.slots[0u64].navigation = .Some(move o); if r is .Err(e) { return .Err("shift navigation: ${e}") } } }
+            9u64  => { if std.mem.replace(mut s.slots[0u64].npc, Option<pe_npc.SimState>.None) is .Some(t) { let o = move t; let p: pe_npc.Sim<PeWorldPluginSet> = pe_npc.Sim {}; let r = try world.WorldPlugin.shift_frame(p, mut o, delta); s.slots[0u64].npc = .Some(move o); if r is .Err(e) { return .Err("shift npc: ${e}") } } }
+            10u64 => { if std.mem.replace(mut s.slots[0u64].crowds, Option<pe_crowds.SimState>.None) is .Some(t) { let o = move t; let p: pe_crowds.Sim<PeWorldPluginSet> = pe_crowds.Sim {}; let r = try world.WorldPlugin.shift_frame(p, mut o, delta); s.slots[0u64].crowds = .Some(move o); if r is .Err(e) { return .Err("shift crowds: ${e}") } } }
+            11u64 => { if std.mem.replace(mut s.slots[0u64].animation, Option<pe_animation.SimState>.None) is .Some(t) { let o = move t; let p: pe_animation.Sim<PeWorldPluginSet> = pe_animation.Sim {}; let r = try world.WorldPlugin.shift_frame(p, mut o, delta); s.slots[0u64].animation = .Some(move o); if r is .Err(e) { return .Err("shift character-animation: ${e}") } } }
+            12u64 => { if std.mem.replace(mut s.slots[0u64].audio, Option<pe_audio.SimState>.None) is .Some(t) { let o = move t; let p: pe_audio.Sim<PeWorldPluginSet> = pe_audio.Sim {}; let r = try world.WorldPlugin.shift_frame(p, mut o, delta); s.slots[0u64].audio = .Some(move o); if r is .Err(e) { return .Err("shift audio: ${e}") } } }
+            13u64 => { if std.mem.replace(mut s.slots[0u64].ui, Option<pe_ui.SimState>.None) is .Some(t) { let o = move t; let p: pe_ui.Sim<PeWorldPluginSet> = pe_ui.Sim {}; let r = try world.WorldPlugin.shift_frame(p, mut o, delta); s.slots[0u64].ui = .Some(move o); if r is .Err(e) { return .Err("shift ui: ${e}") } } }
+            _ => {}
+        }
+    }
+    .Ok(())
+}
+
+/// Restores serialized state bytes from `store` into all matching active plugin slots.
+pub fn PeWorldPluginSet.restore_store(mut s: PeWorldPluginSet, store: pe_plugin.PluginStateStore) -> Result<(), str> {
+    if s.slots.is_empty() || store.is_empty() { return .Ok(()) }
+    if store.get_bytes("ocean") is .Some(b) {
+        if std.mem.replace(mut s.slots[0u64].ocean, Option<pe_ocean.SimState>.None) is .Some(t) {
+            let o = move t
+            let r = try pe_plugin.PluginState.restore(mut o, b.view_of())
+            s.slots[0u64].ocean = .Some(move o)
+            if r is .Err(e) { return .Err("restore ocean: ${e}") }
+        }
+    }
+    if store.get_bytes("destruction") is .Some(b) {
+        if std.mem.replace(mut s.slots[0u64].destruction, Option<pe_destruction.SimState>.None) is .Some(t) {
+            let o = move t
+            let r = try pe_plugin.PluginState.restore(mut o, b.view_of())
+            s.slots[0u64].destruction = .Some(move o)
+            if r is .Err(e) { return .Err("restore destruction: ${e}") }
+        }
+    }
+    if store.get_bytes("atmosphere") is .Some(b) {
+        if std.mem.replace(mut s.slots[0u64].atmosphere, Option<pe_atmosphere.SimState>.None) is .Some(t) {
+            let o = move t
+            let r = try pe_plugin.PluginState.restore(mut o, b.view_of())
+            s.slots[0u64].atmosphere = .Some(move o)
+            if r is .Err(e) { return .Err("restore atmosphere: ${e}") }
+        }
+    }
+    if store.get_bytes("vegetation") is .Some(b) {
+        if std.mem.replace(mut s.slots[0u64].vegetation, Option<pe_vegetation.SimState>.None) is .Some(t) {
+            let o = move t
+            let r = try pe_plugin.PluginState.restore(mut o, b.view_of())
+            s.slots[0u64].vegetation = .Some(move o)
+            if r is .Err(e) { return .Err("restore vegetation: ${e}") }
+        }
+    }
+    if store.get_bytes("fluids") is .Some(b) {
+        if std.mem.replace(mut s.slots[0u64].fluids, Option<pe_fluids.SimState>.None) is .Some(t) {
+            let o = move t
+            let r = try pe_plugin.PluginState.restore(mut o, b.view_of())
+            s.slots[0u64].fluids = .Some(move o)
+            if r is .Err(e) { return .Err("restore fluids: ${e}") }
+        }
+    }
+    if store.get_bytes("vfx") is .Some(b) {
+        if std.mem.replace(mut s.slots[0u64].vfx, Option<pe_vfx.SimState>.None) is .Some(t) {
+            let o = move t
+            let r = try pe_plugin.PluginState.restore(mut o, b.view_of())
+            s.slots[0u64].vfx = .Some(move o)
+            if r is .Err(e) { return .Err("restore vfx: ${e}") }
+        }
+    }
+    if store.get_bytes("vehicles") is .Some(b) {
+        if std.mem.replace(mut s.slots[0u64].vehicles, Option<pe_vehicles.SimState>.None) is .Some(t) {
+            let o = move t
+            let r = try pe_plugin.PluginState.restore(mut o, b.view_of())
+            s.slots[0u64].vehicles = .Some(move o)
+            if r is .Err(e) { return .Err("restore vehicles: ${e}") }
+        }
+    }
+    if store.get_bytes("cloth") is .Some(b) {
+        if std.mem.replace(mut s.slots[0u64].cloth, Option<pe_cloth.SimState>.None) is .Some(t) {
+            let o = move t
+            let r = try pe_plugin.PluginState.restore(mut o, b.view_of())
+            s.slots[0u64].cloth = .Some(move o)
+            if r is .Err(e) { return .Err("restore cloth: ${e}") }
+        }
+    }
+    if store.get_bytes("navigation") is .Some(b) {
+        if std.mem.replace(mut s.slots[0u64].navigation, Option<pe_navigation.SimState>.None) is .Some(t) {
+            let o = move t
+            let r = try pe_plugin.PluginState.restore(mut o, b.view_of())
+            s.slots[0u64].navigation = .Some(move o)
+            if r is .Err(e) { return .Err("restore navigation: ${e}") }
+        }
+    }
+    if store.get_bytes("npc") is .Some(b) {
+        if std.mem.replace(mut s.slots[0u64].npc, Option<pe_npc.SimState>.None) is .Some(t) {
+            let o = move t
+            let r = try pe_plugin.PluginState.restore(mut o, b.view_of())
+            s.slots[0u64].npc = .Some(move o)
+            if r is .Err(e) { return .Err("restore npc: ${e}") }
+        }
+    }
+    if store.get_bytes("crowds") is .Some(b) {
+        if std.mem.replace(mut s.slots[0u64].crowds, Option<pe_crowds.SimState>.None) is .Some(t) {
+            let o = move t
+            let r = try pe_plugin.PluginState.restore(mut o, b.view_of())
+            s.slots[0u64].crowds = .Some(move o)
+            if r is .Err(e) { return .Err("restore crowds: ${e}") }
+        }
+    }
+    if store.get_bytes("character-animation") is .Some(b) {
+        if std.mem.replace(mut s.slots[0u64].animation, Option<pe_animation.SimState>.None) is .Some(t) {
+            let o = move t
+            let r = try pe_plugin.PluginState.restore(mut o, b.view_of())
+            s.slots[0u64].animation = .Some(move o)
+            if r is .Err(e) { return .Err("restore character-animation: ${e}") }
+        }
+    }
+    if store.get_bytes("audio") is .Some(b) {
+        if std.mem.replace(mut s.slots[0u64].audio, Option<pe_audio.SimState>.None) is .Some(t) {
+            let o = move t
+            let r = try pe_plugin.PluginState.restore(mut o, b.view_of())
+            s.slots[0u64].audio = .Some(move o)
+            if r is .Err(e) { return .Err("restore audio: ${e}") }
+        }
+    }
+    if store.get_bytes("ui") is .Some(b) {
+        if std.mem.replace(mut s.slots[0u64].ui, Option<pe_ui.SimState>.None) is .Some(t) {
+            let o = move t
+            let r = try pe_plugin.PluginState.restore(mut o, b.view_of())
+            s.slots[0u64].ui = .Some(move o)
+            if r is .Err(e) { return .Err("restore ui: ${e}") }
+        }
+    }
+    .Ok(())
+}
+
+/// Encodes all active plugin states to deterministic snapshot bytes (empty if 0 active plugins).
+pub fn PeWorldPluginSet.snapshot_bytes(s: PeWorldPluginSet) -> Vec<u8> {
+    let store = world.PluginSet.states(s)
+    if store.is_empty() { return Vec.new<u8>() }
+    let json = store.to_base64_json()
+    let b: [u8] = json
+    let out = Vec.with_capacity<u8>(b.len())
+    for i in 0u64..b.len() { out.push(b[i]) }
+    out
+}
+
+/// Restores all active plugin states from deterministic snapshot bytes produced by `snapshot_bytes`.
+pub fn PeWorldPluginSet.restore_bytes(mut s: PeWorldPluginSet, bytes: [u8]) -> Result<(), str> {
+    if bytes.is_empty() { return .Ok(()) }
+    let text = std.text.from_utf8_lossy(bytes)
+    let store = pe_plugin.PluginStateStore.from_base64_json(text) catch {
+        e => return .Err("restore_bytes: ${e}")
+    }
+    s.restore_store(store)
+}
+
+/// Canonical `PluginStateStore.to_base64_json()`, or `""` when no plugins are active.
+pub fn PeWorldPluginSet.states_json(s: PeWorldPluginSet) -> str {
+    let store = world.PluginSet.states(s)
+    if store.is_empty() { "" } else { store.to_base64_json() }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Plugin-Dep `engine.WorldPluginHooks` Implementation (All 14 Plugins!)
+// ---------------------------------------------------------------------------
+
+priv fn issues_text(issues: Vec<world.Issue>) -> str {
+    let parts = Vec.with_capacity<str>(issues.len())
+    for i in 0u64..issues.len() {
+        parts.push("${issues[i].path}: ${issues[i].message}")
+    }
+    std.text.join(parts, "; ")
+}
+
+priv fn pe_plugin_tick(tick: u32, seed: u32, play: world.Arcade) -> world.PluginTick {
+    let at = world.PluginTick.at(tick, seed, play.water_y)
+    at.weather = play.weather
+    at
+}
+
+priv fn hydrate_pe_set(
+    filter_bits: u64,
+    proj: world.Project,
+    states_json: str,
+    seed: u32,
+    terrain: world.Terrain,
+    physics: world.Physics,
+    poses: world.Poses,
+) -> Result<PeWorldPluginSet, str> {
+    let like = PeWorldPluginSet.with_filter(PluginFilter { bits: filter_bits })
+    let set = match world.PluginSet.start(like, proj, seed, terrain) {
+        .Ok(s) => move s
+        .Err(issues) => return .Err(issues_text(issues))
+    }
+    let trimmed = states_json.trim()
+    if !trimmed.is_empty() && trimmed != "{}" {
+        let store = pe_plugin.PluginStateStore.from_base64_json(trimmed) catch {
+            e => return .Err("corrupt plugin state store: ${e}")
+        }
+        set.restore_store(store)?
+    }
+    world.PluginSet.refresh(mut set, terrain, physics, poses)?
+    .Ok(move set)
+}
+
+priv fn hook_active_plugins(filter_bits: u64, proj: world.Project) -> Vec<str> {
+    let issues = Vec.new<world.Issue>()
+    let order = compute_filtered_order(PluginFilter { bits: filter_bits }, proj, mut issues)
+    let out = Vec.with_capacity<str>(order.len())
+    for i in 0u64..order.len() {
+        let nm = slot_name(order[i])
+        if !nm.is_empty() { out.push(nm) }
+    }
+    out
+}
+
+priv fn hook_start_project(
+    filter_bits: u64,
+    proj: world.Project,
+    seed: u32,
+    play: world.Arcade,
+) -> Result<str, str> {
+    let set = hydrate_pe_set(filter_bits, proj, "", seed, play.terrain, play.physics, play.poses)?
+    .Ok(set.states_json())
+}
+
+priv fn hook_pre_script(
+    filter_bits: u64,
+    proj: world.Project,
+    states_json: str,
+    tick: u32,
+    seed: u32,
+    play: world.Arcade,
+) -> Result<(str, str), str> {
+    let set = hydrate_pe_set(filter_bits, proj, states_json, seed, play.terrain, play.physics, play.poses)?
+    if set.slots.is_empty() {
+        return .Ok(("", ""))
+    }
+    let at = world.PluginTick.at(tick, seed, play.water_y)
+    at.weather = play.weather
+    let frame_json = world.PluginSet.sense_npc(mut set, at, play)?
+    .Ok((set.states_json(), frame_json))
+}
+
+priv fn hook_pre_physics(
+    filter_bits: u64,
+    proj: world.Project,
+    states_json: str,
+    tick: u32,
+    seed: u32,
+    play: world.Arcade,
+) -> Result<engine.WorldPluginStepOut, str> {
+    let out_play = play.clone_arcade()
+    let set = hydrate_pe_set(filter_bits, proj, states_json, seed, out_play.terrain, out_play.physics, out_play.poses)?
+    if set.slots.is_empty() {
+        return .Ok(engine.WorldPluginStepOut { states_json: "", play: move out_play, extra_json: "" })
+    }
+    let at = pe_plugin_tick(tick, seed, out_play)
+    world.PluginSet.run(mut set, .PrePhysics, at, out_play.terrain, mut out_play.physics, mut out_play.poses)?
+    .Ok(engine.WorldPluginStepOut {
+        states_json: set.states_json()
+        play: move out_play
+        extra_json: ""
+    })
+}
+
+priv fn evaluate_npc_spots_queries(
+    set: PeWorldPluginSet,
+    queries_json: str,
+    at: world.PluginTick,
+    play: world.Arcade,
+) -> Result<str, str> {
+    let trimmed_q = queries_json.trim()
+    if trimmed_q.is_empty() || trimmed_q == "{}" || trimmed_q == "null" {
+        return .Ok("{}")
+    }
+    let qobj = std.json.Value.parse(trimmed_q) catch {
+        _ => return .Err("malformed queries JSON")
+    }
+    let .Object { keys, values } = qobj else { return .Ok("{}") }
+    let hb = engine.JsonOut.with_capacity(512u64)
+    hb.push_byte(123u8)
+    let emitted = 0u64
+    for i in 0u64..keys.len() {
+        let qk = keys[i]
+        let qv = values[i]
+        if qv.get_view("type") is .Some(.Str { value: "spots" }) {
+            let qv_json = std.json.encode<std.json.Value>(qv)
+            let rep_json = match world.PluginSet.query(
+                set, "npc", "spots", qv_json, at, play.terrain, play.physics, play.poses,
+            ) {
+                .Ok(r) => move r
+                .Err(e) => return .Err("requests.${qk}: ${e}")
+            }
+            if emitted > 0u64 { hb.push_byte(44u8) }
+            hb.push_str(qk)
+            hb.push_byte(58u8)
+            hb.push_raw(rep_json)
+            emitted += 1u64
+        }
+    }
+    hb.push_byte(125u8)
+    if emitted > 0u64 { .Ok(hb.into_str()) } else { .Ok("{}") }
+}
+
+priv fn hook_post_physics(
+    filter_bits: u64,
+    proj: world.Project,
+    states_json: str,
+    tick: u32,
+    seed: u32,
+    npc_changes_json: str,
+    queries_json: str,
+    pre_sensed_npc: bool,
+    play: world.Arcade,
+) -> Result<engine.WorldPluginStepOut, str> {
+    let out_play = play.clone_arcade()
+    let set = hydrate_pe_set(filter_bits, proj, states_json, seed, out_play.terrain, out_play.physics, out_play.poses)?
+    if set.slots.is_empty() {
+        return .Ok(engine.WorldPluginStepOut { states_json: "", play: move out_play, extra_json: "{}" })
+    }
+    let at = pe_plugin_tick(tick, seed, out_play)
+    // 1. Animation phase across all active plugins in topological order.
+    set.run_filtered_phase(.Animation, false, at, out_play.terrain, mut out_play.physics, mut out_play.poses)?
+    // 2. PostPhysics across all non-NPC active plugins (and NPC too when pre_script did not sense it).
+    set.run_filtered_phase(.PostPhysics, pre_sensed_npc, at, out_play.terrain, mut out_play.physics, mut out_play.poses)?
+
+    // 3. When NPC was already sensed in `pre_script`, commit script intents & evaluate spatial queries
+    //    using the REAL `PeWorldPluginSet` (`navigation` + `atmosphere` services active!) without double-sensing!
+    let hits_json = "{}"
+    if set.slots[0u64].npc is .Some(_) {
+        if pre_sensed_npc {
+            let trimmed_ch = npc_changes_json.trim()
+            let batch_json = if !trimmed_ch.is_empty() && trimmed_ch != "null" { trimmed_ch } else { "{}" }
+            let has_plan = match set.slots[0u64].npc {
+                .Some(st) => st.tables.plan is .Some(_)
+                .None => false
+            }
+            if has_plan {
+                let _ = world.PluginSet.command(
+                    mut set, "npc", "commit", batch_json, at, out_play.terrain, mut out_play.physics, mut out_play.poses,
+                )?
+            }
+        }
+        hits_json = evaluate_npc_spots_queries(set, queries_json, at, out_play)?
+    }
+    .Ok(engine.WorldPluginStepOut {
+        states_json: set.states_json()
+        play: move out_play
+        extra_json: move hits_json
+    })
+}
+
+priv fn hook_ask_query(
+    filter_bits: u64,
+    proj: world.Project,
+    states_json: str,
+    plugin_id: str,
+    method: str,
+    args_json: str,
+    tick: u32,
+    seed: u32,
+    play: world.Arcade,
+) -> Result<str, str> {
+    if plugin_id == "__pe_internal__" {
+        if method == "has_dispatch" { return .Ok("true") }
+        if method == "has_own_water" {
+            let set = hydrate_pe_set(filter_bits, proj, states_json, seed, play.terrain, play.physics, play.poses)?
+            return .Ok(if world.PluginSet.has_own_water(set) { "true" } else { "false" })
+        }
+        return .Err("unknown internal plugin query ${method}")
+    }
+    let set = hydrate_pe_set(filter_bits, proj, states_json, seed, play.terrain, play.physics, play.poses)?
+    let at = pe_plugin_tick(tick, seed, play)
+    world.PluginSet.query(set, plugin_id, method, args_json, at, play.terrain, play.physics, play.poses)
+}
+
+priv fn hook_ask_query_rows(
+    filter_bits: u64,
+    proj: world.Project,
+    states_json: str,
+    plugin_id: str,
+    method: str,
+    args_json: str,
+    tick: u32,
+    seed: u32,
+    play: world.Arcade,
+) -> Result<(u32, Vec<u8>), str> {
+    let set = hydrate_pe_set(filter_bits, proj, states_json, seed, play.terrain, play.physics, play.poses)?
+    let at = pe_plugin_tick(tick, seed, play)
+    let rows = world.PluginSet.query_rows(set, plugin_id, method, args_json, at, play.terrain, play.physics, play.poses)?
+    let raw = rows.bytes_view()
+    if raw.len() < 4u64 { return .Err("plugin_rows: malformed row buffer") }
+    let stride: u32 = raw[0u64].to_u32()
+        | (raw[1u64].to_u32() << 8u32)
+        | (raw[2u64].to_u32() << 16u32)
+        | (raw[3u64].to_u32() << 24u32)
+    let payload = Vec.with_capacity<u8>(raw.len() - 4u64)
+    for i in 4u64..raw.len() { payload.push(raw[i]) }
+    .Ok((stride, move payload))
+}
+
+priv fn hook_tell_command(
+    filter_bits: u64,
+    proj: world.Project,
+    states_json: str,
+    plugin_id: str,
+    method: str,
+    args_json: str,
+    tick: u32,
+    seed: u32,
+    play: world.Arcade,
+) -> Result<engine.WorldPluginStepOut, str> {
+    let out_play = play.clone_arcade()
+    let set = hydrate_pe_set(filter_bits, proj, states_json, seed, out_play.terrain, out_play.physics, out_play.poses)?
+    if plugin_id == "__pe_internal__" {
+        if method == "step_physics" {
+            world.PluginSet.step_physics(set, mut out_play.physics, out_play.terrain, out_play.water_y, tick)?
+            return .Ok(engine.WorldPluginStepOut {
+                states_json: set.states_json()
+                play: move out_play
+                extra_json: ""
+            })
+        }
+        let at = pe_plugin_tick(tick, seed, out_play)
+        if method == "navigate" {
+            let active = world.PluginServices.current_walk(set) is .Some(_)
+            if active { world.PluginSet.follow_navigation(mut set, at, mut out_play)? }
+            return .Ok(engine.WorldPluginStepOut {
+                states_json: set.states_json()
+                play: move out_play
+                extra_json: if active { "" } else { "no_mesh" }
+            })
+        }
+        if method == "phase_animation" {
+            set.run_filtered_phase(.Animation, false, at, out_play.terrain, mut out_play.physics, mut out_play.poses)?
+            return .Ok(engine.WorldPluginStepOut {
+                states_json: set.states_json()
+                play: move out_play
+                extra_json: ""
+            })
+        }
+        if method == "phase_post_physics" {
+            let skip_npc = args_json == "skip_npc"
+            set.run_filtered_phase(.PostPhysics, skip_npc, at, out_play.terrain, mut out_play.physics, mut out_play.poses)?
+            return .Ok(engine.WorldPluginStepOut {
+                states_json: set.states_json()
+                play: move out_play
+                extra_json: ""
+            })
+        }
+        if method == "npc_finish" {
+            let hits_json = "{}"
+            if !set.slots.is_empty() && set.slots[0u64].npc is .Some(_) {
+                let npc_changes = ""
+                let queries_j = ""
+                let pre_sensed = false
+                if (try std.json.Value.parse(args_json)) is .Ok(av) {
+                    if av.get_view("preSensed") is .Some(.Bool { value }) { pre_sensed = value }
+                    if av.get_view("npcChanges") is .Some(.Str { value }) { npc_changes = value.clone() }
+                    if av.get_view("queries") is .Some(.Str { value }) { queries_j = value.clone() }
+                }
+                if pre_sensed {
+                    let trimmed_ch = npc_changes.trim()
+                    let batch_json = if !trimmed_ch.is_empty() && trimmed_ch != "null" { trimmed_ch } else { "{}" }
+                    let has_plan = match set.slots[0u64].npc {
+                        .Some(st) => st.tables.plan is .Some(_)
+                        .None => false
+                    }
+                    if has_plan {
+                        let _ = world.PluginSet.command(
+                            mut set, "npc", "commit", batch_json, at, out_play.terrain, mut out_play.physics, mut out_play.poses,
+                        )?
+                    }
+                }
+                hits_json = evaluate_npc_spots_queries(set, queries_j, at, out_play)?
+            }
+            return .Ok(engine.WorldPluginStepOut {
+                states_json: set.states_json()
+                play: move out_play
+                extra_json: move hits_json
+            })
+        }
+        return .Err("unknown internal plugin command ${method}")
+    }
+    let at = pe_plugin_tick(tick, seed, out_play)
+    let reply = world.PluginSet.command(
+        mut set, plugin_id, method, args_json, at, out_play.terrain, mut out_play.physics, mut out_play.poses,
+    )?
+    .Ok(engine.WorldPluginStepOut {
+        states_json: set.states_json()
+        play: move out_play
+        extra_json: move reply
+    })
+}
+
+priv fn hook_catalog_methods(filter_bits: u64) -> Vec<world.PluginMethods> {
+    let filter = PluginFilter { bits: filter_bits }
+    let s = PeWorldPluginSet.with_filter(filter)
+    let slots: [u64; 14] = [
+        IDX_OCEAN, IDX_DESTRUCTION, IDX_ATMOSPHERE, IDX_VEGETATION, IDX_FLUIDS, IDX_VFX,
+        IDX_VEHICLES, IDX_CLOTH, IDX_NAVIGATION, IDX_NPC, IDX_CROWDS, IDX_ANIMATION, IDX_AUDIO, IDX_UI,
+    ]
+    for i in 0u64..slots.len() {
+        if filter.has(slots[i]) { s.order.push(i) }
+    }
+    world.PluginSet.methods(s)
+}
+
+priv fn hook_plugin_methods(filter_bits: u64, proj: world.Project) -> Vec<world.PluginMethods> {
+    let issues = Vec.new<world.Issue>()
+    let s = PeWorldPluginSet.with_filter(PluginFilter { bits: filter_bits })
+    s.order = compute_filtered_order(s.filter, proj, mut issues)
+    world.PluginSet.methods(s)
+}
+
+priv fn hook_inspect_actor(
+    filter_bits: u64,
+    proj: world.Project,
+    states_json: str,
+    actor_id: str,
+) -> Option<str> {
+    let filter = PluginFilter { bits: filter_bits }
+    if !filter.has(IDX_NPC) || !pe_npc.npc_project_is_active(proj) {
+        return .None
+    }
+    let npc_b64 = ""
+    let trimmed = states_json.trim()
+    if !trimmed.is_empty() && trimmed != "{}" {
+        if (try pe_plugin.PluginStateStore.from_base64_json(trimmed)) is .Ok(store) {
+            if store.get_bytes("npc") is .Some(b) {
+                npc_b64 = pe_codec.base64_encode(b.view_of())
+            }
+        }
+    }
+    pe_npc.npc_headless_inspect_actor(proj, npc_b64, actor_id)
+}
+
+priv fn hook_live_spots(
+    filter_bits: u64,
+    proj: world.Project,
+    states_json: str,
+    tick: u32,
+    seed: u32,
+    play: world.Arcade,
+    query_json: str,
+    run_id: str,
+    revision: str,
+) -> Result<str, str> {
+    let filter = PluginFilter { bits: filter_bits }
+    if !filter.has(IDX_NPC) {
+        return .Err("npc plugin is pruned by --plugins filter")
+    }
+    let set = hydrate_pe_set(filter_bits, proj, states_json, seed, play.terrain, play.physics, play.poses)?
+    if set.slots.is_empty() || (set.slots[0u64].npc is .None) {
+        return .Err("npc plugin is inactive for this project")
+    }
+    let at = pe_plugin_tick(tick, seed, play)
+    let rep_json = world.PluginSet.query(
+        set, "npc", "spots", query_json, at, play.terrain, play.physics, play.poses,
+    )?
+    let inner_slice: [u8] = rep_json
+    let inner_body = if inner_slice.len() >= 2u64 {
+        std.text.from_utf8_lossy(inner_slice[1u64..(inner_slice.len() - 1u64)])
+    } else { "" }
+    let rev_enc = std.json.Value.encode(std.json.Value.Str { value: revision.clone() })
+    let run_enc = std.json.Value.encode(std.json.Value.Str { value: run_id.clone() })
+    .Ok("{\"revision\":${rev_enc},\"source\":\"live\",\"run\":${run_enc},\"tick\":${tick},${inner_body}}")
+}
+
+priv fn hook_shift_all(
+    filter_bits: u64,
+    proj: world.Project,
+    states_json: str,
+    seed: u32,
+    delta: [f32; 3],
+) -> Result<str, str> {
+    let terrain = proj.game.terrain_or_default()
+    let like = PeWorldPluginSet.with_filter(PluginFilter { bits: filter_bits })
+    let set = match world.PluginSet.start(like, proj, seed, terrain) {
+        .Ok(s) => move s
+        .Err(issues) => return .Err(issues_text(issues))
+    }
+    if set.slots.is_empty() { return .Ok("") }
+    let trimmed = states_json.trim()
+    if !trimmed.is_empty() && trimmed != "{}" {
+        let store = pe_plugin.PluginStateStore.from_base64_json(trimmed) catch {
+            e => return .Err("corrupt plugin state store: ${e}")
+        }
+        set.restore_store(store)?
+    }
+    set.shift_all(delta)?
+    .Ok(set.states_json())
+}
+
+priv fn hook_snapshot_bytes(
+    filter_bits: u64,
+    proj: world.Project,
+    states_json: str,
+    seed: u32,
+) -> Result<Vec<u8>, str> {
+    let terrain = proj.game.terrain_or_default()
+    let like = PeWorldPluginSet.with_filter(PluginFilter { bits: filter_bits })
+    let set = match world.PluginSet.start(like, proj, seed, terrain) {
+        .Ok(s) => move s
+        .Err(issues) => return .Err(issues_text(issues))
+    }
+    if set.slots.is_empty() { return .Ok(Vec.new<u8>()) }
+    let trimmed = states_json.trim()
+    if !trimmed.is_empty() && trimmed != "{}" {
+        let store = pe_plugin.PluginStateStore.from_base64_json(trimmed) catch {
+            e => return .Err("corrupt plugin state store: ${e}")
+        }
+        set.restore_store(store)?
+    }
+    .Ok(set.snapshot_bytes())
+}
+
+priv fn hook_restore_bytes(
+    filter_bits: u64,
+    proj: world.Project,
+    bytes: Vec<u8>,
+    seed: u32,
+) -> Result<str, str> {
+    let terrain = proj.game.terrain_or_default()
+    let like = PeWorldPluginSet.with_filter(PluginFilter { bits: filter_bits })
+    let set = match world.PluginSet.start(like, proj, seed, terrain) {
+        .Ok(s) => move s
+        .Err(issues) => return .Err(issues_text(issues))
+    }
+    if set.slots.is_empty() { return .Ok("") }
+    set.restore_bytes(bytes.view_of())?
+    .Ok(set.states_json())
+}
+
+priv fn hook_open_session(
+    filter_bits: u64,
+    proj: world.Project,
+    seed: u32,
+    play: world.Arcade,
+) -> Result<(u64, str), str> {
+    let like = PeWorldPluginSet.with_filter(PluginFilter { bits: filter_bits })
+    let set = match world.PluginSet.start(like, proj, seed, play.terrain) {
+        .Ok(s) => move s
+        .Err(issues) => return .Err(issues_text(issues))
+    }
+    if set.slots.is_empty() {
+        return .Ok((0u64, ""))
+    }
+    world.PluginSet.refresh(mut set, play.terrain, play.physics, play.poses)?
+    let states = set.states_json()
+    let handle = std.hot.box_new<PeWorldPluginSet>(move set)
+    .Ok((handle, move states))
+}
+
+priv fn hook_clone_session(handle: u64) -> u64 {
+    if handle == 0u64 { return 0u64 }
+    let .Some(set) = std.hot.try_box_take<PeWorldPluginSet>(handle) else { return 0u64 }
+    let copy = world.PluginSet.duplicate(set)
+    std.hot.box_put<PeWorldPluginSet>(handle, move set)
+    std.hot.box_new<PeWorldPluginSet>(move copy)
+}
+
+priv fn hook_close_session(handle: u64) {
+    if handle == 0u64 { return }
+    let _ = std.hot.try_box_drop<PeWorldPluginSet>(handle)
+}
+
+priv fn hook_refresh_session(handle: u64, play: world.Arcade) -> Result<str, str> {
+    if handle == 0u64 { return .Ok("") }
+    let .Some(set) = std.hot.try_box_take<PeWorldPluginSet>(handle) else {
+        return .Err("stale world plugin session handle")
+    }
+    defer { std.hot.box_put<PeWorldPluginSet>(handle, move set) }
+    world.PluginSet.refresh(mut set, play.terrain, play.physics, play.poses)?
+    .Ok(set.states_json())
+}
+
+priv fn hook_restore_session(handle: u64, states_json: str, play: world.Arcade) -> Result<(), str> {
+    if handle == 0u64 { return .Ok(()) }
+    let .Some(set) = std.hot.try_box_take<PeWorldPluginSet>(handle) else {
+        return .Err("stale world plugin session handle")
+    }
+    defer { std.hot.box_put<PeWorldPluginSet>(handle, move set) }
+    let trimmed = states_json.trim()
+    if !trimmed.is_empty() && trimmed != "{}" {
+        let store = pe_plugin.PluginStateStore.from_base64_json(trimmed) catch {
+            e => return .Err("corrupt plugin state store: ${e}")
+        }
+        set.restore_store(store)?
+    }
+    world.PluginSet.refresh(mut set, play.terrain, play.physics, play.poses)?
+    .Ok(())
+}
+
+priv fn hook_session_meta(handle: u64, key: str) -> Result<str, str> {
+    if handle == 0u64 { return .Ok("") }
+    let .Some(set) = std.hot.try_box_take<PeWorldPluginSet>(handle) else {
+        return .Err("stale world plugin session handle")
+    }
+    defer { std.hot.box_put<PeWorldPluginSet>(handle, move set) }
+    if key == "states_json" {
+        return .Ok(set.states_json())
+    }
+    if key == "has_own_water" {
+        return .Ok(if world.PluginSet.has_own_water(set) { "true" } else { "false" })
+    }
+    if key == "has_npc" {
+        return .Ok(if !set.slots.is_empty() && set.slots[0u64].npc is .Some(_) { "true" } else { "false" })
+    }
+    .Err("unknown world plugin session meta key ${key}")
+}
+
+priv fn hook_session_pre_script(
+    handle: u64,
+    _proj: world.Project,
+    tick: u32,
+    seed: u32,
+    play: world.Arcade,
+) -> Result<str, str> {
+    if handle == 0u64 { return .Ok("") }
+    let .Some(set) = std.hot.try_box_take<PeWorldPluginSet>(handle) else {
+        return .Err("stale world plugin session handle")
+    }
+    defer { std.hot.box_put<PeWorldPluginSet>(handle, move set) }
+    if set.slots.is_empty() { return .Ok("") }
+    let at = world.PluginTick.at(tick, seed, play.water_y)
+    at.weather = play.weather
+    let frame_json = world.PluginSet.sense_npc(mut set, at, play)?
+    .Ok(move frame_json)
+}
+
+priv fn hook_session_command(
+    handle: u64,
+    plugin_id: str,
+    method: str,
+    args_json: str,
+    tick: u32,
+    seed: u32,
+    play: world.Arcade,
+) -> Result<engine.WorldPluginStepOut, str> {
+    let .Some(set) = std.hot.try_box_take<PeWorldPluginSet>(handle) else {
+        return .Err("stale world plugin session handle")
+    }
+    defer { std.hot.box_put<PeWorldPluginSet>(handle, move set) }
+    let out_play = play.clone_arcade()
+    if plugin_id == "__pe_internal__" {
+        if method == "pre_physics" {
+            let at = pe_plugin_tick(tick, seed, out_play)
+            world.PluginSet.run(mut set, .PrePhysics, at, out_play.terrain, mut out_play.physics, mut out_play.poses)?
+            return .Ok(engine.WorldPluginStepOut {
+                states_json: ""
+                play: move out_play
+                extra_json: ""
+            })
+        }
+        if method == "step_physics" {
+            world.PluginSet.step_physics(set, mut out_play.physics, out_play.terrain, out_play.water_y, tick)?
+            return .Ok(engine.WorldPluginStepOut {
+                states_json: ""
+                play: move out_play
+                extra_json: ""
+            })
+        }
+        let at = pe_plugin_tick(tick, seed, out_play)
+        if method == "navigate" {
+            let active = world.PluginServices.current_walk(set) is .Some(_)
+            if active { world.PluginSet.follow_navigation(mut set, at, mut out_play)? }
+            return .Ok(engine.WorldPluginStepOut {
+                states_json: ""
+                play: move out_play
+                extra_json: if active { "" } else { "no_mesh" }
+            })
+        }
+        if method == "phase_animation" {
+            set.run_filtered_phase(.Animation, false, at, out_play.terrain, mut out_play.physics, mut out_play.poses)?
+            return .Ok(engine.WorldPluginStepOut {
+                states_json: ""
+                play: move out_play
+                extra_json: ""
+            })
+        }
+        if method == "phase_post_physics" {
+            let skip_npc = args_json == "skip_npc"
+            set.run_filtered_phase(.PostPhysics, skip_npc, at, out_play.terrain, mut out_play.physics, mut out_play.poses)?
+            return .Ok(engine.WorldPluginStepOut {
+                states_json: ""
+                play: move out_play
+                extra_json: ""
+            })
+        }
+        if method == "npc_finish" {
+            let hits_json = "{}"
+            if !set.slots.is_empty() && set.slots[0u64].npc is .Some(_) {
+                let npc_changes = ""
+                let queries_j = ""
+                let pre_sensed = false
+                if (try std.json.Value.parse(args_json)) is .Ok(av) {
+                    if av.get_view("preSensed") is .Some(.Bool { value }) { pre_sensed = value }
+                    if av.get_view("npcChanges") is .Some(.Str { value }) { npc_changes = value.clone() }
+                    if av.get_view("queries") is .Some(.Str { value }) { queries_j = value.clone() }
+                }
+                if pre_sensed {
+                    let trimmed_ch = npc_changes.trim()
+                    let batch_json = if !trimmed_ch.is_empty() && trimmed_ch != "null" { trimmed_ch } else { "{}" }
+                    let has_plan = match set.slots[0u64].npc {
+                        .Some(st) => st.tables.plan is .Some(_)
+                        .None => false
+                    }
+                    if has_plan {
+                        let _ = world.PluginSet.command(
+                            mut set, "npc", "commit", batch_json, at, out_play.terrain, mut out_play.physics, mut out_play.poses,
+                        )?
+                    }
+                }
+                hits_json = evaluate_npc_spots_queries(set, queries_j, at, out_play)?
+            }
+            return .Ok(engine.WorldPluginStepOut {
+                states_json: ""
+                play: move out_play
+                extra_json: move hits_json
+            })
+        }
+        return .Err("unknown internal plugin command ${method}")
+    }
+    let at = pe_plugin_tick(tick, seed, out_play)
+    let reply = world.PluginSet.command(
+        mut set, plugin_id, method, args_json, at, out_play.terrain, mut out_play.physics, mut out_play.poses,
+    )?
+    .Ok(engine.WorldPluginStepOut {
+        states_json: ""
+        play: move out_play
+        extra_json: move reply
+    })
+}
+
+priv fn hook_session_query(
+    handle: u64,
+    plugin_id: str,
+    method: str,
+    args_json: str,
+    tick: u32,
+    seed: u32,
+    play: world.Arcade,
+) -> Result<str, str> {
+    let .Some(set) = std.hot.try_box_take<PeWorldPluginSet>(handle) else {
+        return .Err("stale world plugin session handle")
+    }
+    defer { std.hot.box_put<PeWorldPluginSet>(handle, move set) }
+    let at = pe_plugin_tick(tick, seed, play)
+    world.PluginSet.query(set, plugin_id, method, args_json, at, play.terrain, play.physics, play.poses)
+}
+
+priv fn hook_session_script_step(
+    filter: u64, handle: u64, proj: world.Project, mut states: str, mut session: engine.EngineCompiledSession,
+    save: str, tick: u32, seat: u8, seed: u32, mut play: world.Arcade, mut events: Vec<world.SimEvent>,
+    mut finish: Option<world.MatchEnd>,
+) -> Result<(str, str), str> {
+    if handle != 0u64 {
+        let .Some(set) = std.hot.try_box_take<PeWorldPluginSet>(handle) else {
+            return .Err("stale world plugin session handle")
+        }
+        defer { std.hot.box_put<PeWorldPluginSet>(handle, move set) }
+        return session.step_tick<PeWorldPluginSet>(save, tick, seat, seed, mut play, mut set, PeWorldPluginSet.new(), mut events, mut finish)
+    }
+    let set = hydrate_pe_set(filter, proj, states, seed, play.terrain, play.physics, play.poses)?
+    let result = session.step_tick<PeWorldPluginSet>(save, tick, seat, seed, mut play, mut set, PeWorldPluginSet.new(), mut events, mut finish)?
+    states = set.states_json()
+    .Ok(move result)
+}
+
+priv fn hook_session_query_rows(
+    handle: u64, plugin_id: str, method: str, args_json: str, tick: u32, seed: u32, play: world.Arcade,
+) -> Result<world.PluginRows, str> {
+    let .Some(set) = std.hot.try_box_take<PeWorldPluginSet>(handle) else {
+        return .Err("stale world plugin session handle")
+    }
+    defer { std.hot.box_put<PeWorldPluginSet>(handle, move set) }
+    let at = pe_plugin_tick(tick, seed, play)
+    world.PluginSet.query_rows(set, plugin_id, method, args_json, at, play.terrain, play.physics, play.poses)
+}
+
+priv fn hook_session_shift(handle: u64, delta: [f32; 3]) -> Result<(), str> {
+    if handle == 0u64 { return .Ok(()) }
+    let .Some(set) = std.hot.try_box_take<PeWorldPluginSet>(handle) else {
+        return .Err("stale world plugin session handle")
+    }
+    defer { std.hot.box_put<PeWorldPluginSet>(handle, move set) }
+    set.shift_all(delta)
+}
+
+/// Builds the full 14-plugin headless `engine.WorldPluginHooks` gated by `filter` (`--plugins=...`),
+/// keeping `packages/engine` 100% free of direct `plugins/*` dependencies.
+pub fn pe_world_plugin_hooks(filter: PluginFilter) -> engine.WorldPluginHooks {
+    engine.WorldPluginHooks {
+        filter_bits: filter.bits
+        active_plugins: hook_active_plugins
+        start_project: hook_start_project
+        pre_script: hook_pre_script
+        pre_physics: hook_pre_physics
+        post_physics: hook_post_physics
+        ask_query: hook_ask_query
+        ask_query_rows: hook_ask_query_rows
+        tell_command: hook_tell_command
+        plugin_methods: hook_plugin_methods
+        catalog_methods: hook_catalog_methods
+        inspect_actor: hook_inspect_actor
+        live_spots: hook_live_spots
+        shift_all: hook_shift_all
+        snapshot_bytes: hook_snapshot_bytes
+        restore_bytes: hook_restore_bytes
+        open_session: hook_open_session
+        clone_session: hook_clone_session
+        close_session: hook_close_session
+        refresh_session: hook_refresh_session
+        restore_session: hook_restore_session
+        session_meta: hook_session_meta
+        session_pre_script: hook_session_pre_script
+        session_command: hook_session_command
+        session_query: hook_session_query
+        session_query_rows: hook_session_query_rows
+        session_script_step: hook_session_script_step
+        session_shift: hook_session_shift
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Plugin Headless Integration Tests (Ocean + Navigation + NPC + Vehicles + Destruction + Audio)
+// ---------------------------------------------------------------------------
+
+priv fn multi_plugin_test_project() -> engine.Project {
+    let game_json = r##"{"schema":1,"id":"multi-plug-pe","name":"MultiPluginPe","scene":"main","seed":17,"tickLimit":600,"rules":"game","terrain":{"form":"flat"},"environment":{"waterY":0.0},"pluginConfigs":{"ocean":{"spectral":{"level":0.0,"wind":[6,0]}},"destruction":{},"vehicles":{},"navigation":{},"npc":{},"audio":{}},"play":{"state":{},"sdk":{"version":1},"npc":{"profiles":{"sentry":{"range":14,"fov":120}},"agents":{},"ambient":0.2,"traceDepth":4,"policies":{"guard":{"entry":"patrol","modes":{"patrol":{}}}}}}}"##
+    let scene_json = r##"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,6,12]},"Camera":{"target":[0,0,0],"fov":55}}},{"id":"buoy","name":"buoy","components":{"Transform":{"translation":[0,0.4,0]},"Driver":{},"Body":{"kind":"dynamic","mass":2.0,"buoyancy":1.5,"shape":{"type":"box","halfExtents":[0.5,0.5,0.5]}}}},{"id":"guard","name":"guard","components":{"Transform":{"translation":[-3,0.9,0]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}},"Policy":{"policy":"guard","profile":"sentry","targets":["buoy"],"team":"blue"}}},{"id":"cover_a","name":"cover_a","components":{"Transform":{"translation":[-4,0,2]},"Spot":{"tags":["cover"],"snapToNav":true}}}]}"##
+    let script_src = r##"pub fn step(state: str, _input: str) -> Result<str, str> { .Ok("{\"state\":${state}}") }"##
+    let proj = engine.Project.blank("multi-plug-pe", "MultiPluginPe")
+    let _ = proj.put_record("game.json", .Some(game_json))
+    let _ = proj.put_record("scenes/main.scene.json", .Some(scene_json))
+    let _ = proj.put_record("scripts/game.venom", .Some(script_src))
+    proj
+}
+
+test "world_plugins: 6 live WorldPlugins tick together deterministically with snapshot/restore parity and --plugins pruning" {
+    let proj = multi_plugin_test_project()
+    let svc = engine.EngineService.local("multi-plug-pe", proj)
+    assert register_stock_plugins(mut svc.plugins, PluginFilter.all_compiled()) is .Ok(_)
+    svc.sync_world_hooks()
+
+    // Verify all 6 plugins are discovered in topological order via WorldPluginHooks
+    let .Some(hooks) = svc.plugins.world_hooks else { assert false; return }
+    let .Ok(world_proj) = svc.store.read_revision(svc.store.branch_head("main") catch { _ => "" }) else { assert false; return }
+    let texts = world.ProjectTexts.new(world_proj.record("game.json") ?? "{}")
+    let _ = texts.scenes.insert("main", world_proj.record("scenes/main.scene.json") ?? "{}")
+    let _ = texts.scripts.insert("game", world_proj.record("scripts/game.venom") ?? "")
+    let parsed_wp = world.read_project_playable(texts).project
+    let active = hooks.call_active_plugins(parsed_wp)
+    assert active.len() >= 6u64
+    let has_ocean = false
+    let has_dest = false
+    let has_veh = false
+    let has_nav = false
+    let has_npc = false
+    let has_audio = false
+    for i in 0u64..active.len() {
+        if active[i] == "ocean" { has_ocean = true }
+        if active[i] == "destruction" { has_dest = true }
+        if active[i] == "vehicles" { has_veh = true }
+        if active[i] == "navigation" { has_nav = true }
+        if active[i] == "npc" { has_npc = true }
+        if active[i] == "audio" { has_audio = true }
+    }
+    assert has_ocean && has_dest && has_veh && has_nav && has_npc && has_audio
+
+    // Verify --plugins=ocean,navigation pruning excludes npc/audio/vehicles/destruction!
+    let pruned_filter = match PluginFilter.parse_csv("ocean,navigation", .Pe, true) {
+        .Ok(f) => f
+        .Err(_) => { assert false; return }
+    }
+    let pruned_hooks = pe_world_plugin_hooks(pruned_filter)
+    let pruned_active = pruned_hooks.call_active_plugins(parsed_wp)
+    assert pruned_active.len() == 2u64
+
+    // Run through EngineService: start -> step 3 -> snapshot -> step 4 -> restore -> step 4 -> bit-exact digest!
+    let .Ok(open_j) = svc.call("session.open", "{\"requestKey\":\"mp-open\"}") else { assert false; return }
+    let .Ok(open_v) = engine.parse_json_obj(open_j) else { assert false; return }
+    let sid = engine.j_opt_str(open_v, "session") ?? ""
+    let rev = engine.j_opt_str(open_v, "revision") ?? ""
+    let .Ok(start_j) = svc.call("run.start", "{\"session\":\"${sid}\",\"revision\":\"${rev}\",\"seat\":0,\"requestKey\":\"mp-start\"}") else { assert false; return }
+    let .Ok(start_v) = engine.parse_json_obj(start_j) else { assert false; return }
+    let run_id = engine.j_opt_str(start_v, "run") ?? ""
+
+    assert svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":0,\"ticks\":3,\"requestKey\":\"mp-s1\"}") is .Ok(_)
+    let .Ok(snap_j) = svc.call("run.snapshot", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":3,\"requestKey\":\"mp-snap\"}") else { assert false; return }
+    let .Ok(snap_v) = engine.parse_json_obj(snap_j) else { assert false; return }
+    let snap_id = engine.j_opt_str(snap_v, "snapshot") ?? ""
+
+    let .Ok(end_j) = svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":3,\"ticks\":4,\"requestKey\":\"mp-s2\"}") else { assert false; return }
+    let .Ok(end_v) = engine.parse_json_obj(end_j) else { assert false; return }
+    let digest_a = engine.j_opt_str(end_v, "digest") ?? ""
+    assert !digest_a.is_empty()
+
+    // Restore snapshot at tick 3 and replay 4 ticks -> bit-exact digest parity across all 6 plugins!
+    assert svc.call("run.restore", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":7,\"snapshot\":\"${snap_id}\",\"requestKey\":\"mp-rest\"}") is .Ok(_)
+    let .Ok(rep_j) = svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":3,\"ticks\":4,\"requestKey\":\"mp-s3\"}") else { assert false; return }
+    let .Ok(rep_v) = engine.parse_json_obj(rep_j) else { assert false; return }
+    let digest_b = engine.j_opt_str(rep_v, "digest") ?? ""
+    std.test.assert_eq("multi-plugin restore digest parity", digest_b, digest_a)
+
+    // Verify direct PeWorldPluginSet snapshot_bytes / restore_bytes round-trip on world.Run.start_with!
+    let direct_run = match world.Run.start_with(parsed_wp, "", world.StillModule.new(), PeWorldPluginSet.new(), 17u32) {
+        .Ok(r) => move r
+        .Err(issues) => { std.test.assert_eq("direct PeWorldPluginSet start", issues_text(issues), ""); return }
+    }
+    assert direct_run.step_n(5u32) is .Ok(5u32)
+    let bytes = direct_run.plugins.snapshot_bytes()
+    assert bytes.len() > 32u64
+    let snap_before = direct_run.plugins.states_json()
+    let .Ok(direct_run2) = world.Run.start_with(parsed_wp, "", world.StillModule.new(), PeWorldPluginSet.new(), 17u32) else {
+        assert false; return
+    }
+    assert direct_run2.plugins.restore_bytes(bytes.view_of()) is .Ok(_)
+    std.test.assert_eq("PeWorldPluginSet bytes round-trip", direct_run2.plugins.states_json(), snap_before)
+}
+
+test "world_plugins: 1:1 native pe vs direct PluginSet (Wasm parity) digest on atmosphere and multi-plugin ocean" {
+    // 1. Exact `plugins/atmosphere/examples/use.venom` structure (`atmosphere: {}` + `.Ok(state.clone())` script)
+    let atmo_game = r##"{"schema":1,"id":"atmo-parity","name":"AtmoParity","scene":"main","seed":42,"tickLimit":600,"rules":"game","terrain":{"form":"flat","water":"dry"},"environment":{},"pluginConfigs":{"atmosphere":{}},"play":{"state":{},"sdk":{"version":1}}}"##
+    let atmo_scene = r##"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,3,14]},"Camera":{"target":[0,3,0],"fov":50}}}]}"##
+    let atmo_script = r##"@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let _ = input
+    .Ok(state.clone())
+}
+"##
+    let atmo_proj = engine.Project.blank("atmo-parity", "AtmoParity")
+    let _ = atmo_proj.put_record("game.json", .Some(atmo_game.clone()))
+    let _ = atmo_proj.put_record("scenes/main.scene.json", .Some(atmo_scene.clone()))
+    let _ = atmo_proj.put_record("scripts/game.venom", .Some(atmo_script.clone()))
+
+    // Run on native `pe` (`EngineService` + `WorldPluginHooks`)
+    let svc = engine.EngineService.local("atmo-parity", atmo_proj)
+    assert register_stock_plugins(mut svc.plugins, PluginFilter.all_compiled()) is .Ok(_)
+    svc.sync_world_hooks()
+    let .Ok(open_j) = svc.call("session.open", "{\"requestKey\":\"ap-open\"}") else { assert false; return }
+    let .Ok(open_v) = engine.parse_json_obj(open_j) else { assert false; return }
+    let sid = engine.j_opt_str(open_v, "session") ?? ""
+    let rev = engine.j_opt_str(open_v, "revision") ?? ""
+    let start_j = match svc.call("run.start", "{\"session\":\"${sid}\",\"revision\":\"${rev}\",\"seat\":0,\"requestKey\":\"ap-start\"}") {
+        .Ok(j) => move j
+        .Err(f) => { std.test.assert_eq("atmo run.start failed: ${f.code}: ${f.message} (${f.detail_json})", 0u32, 1u32); return }
+    }
+    let .Ok(start_v) = engine.parse_json_obj(start_j) else { assert false; return }
+    let run_id = engine.j_opt_str(start_v, "run") ?? ""
+    let nat_d0 = engine.j_opt_str(start_v, "digest") ?? ""
+
+    // Run directly on `world.Run<VenomScriptModule, PeWorldPluginSet>` (exact Wasm `WebPluginSet` path)
+    let texts = world.ProjectTexts.new(atmo_game)
+    let _ = texts.scenes.insert("main", atmo_scene)
+    let _ = texts.scripts.insert("game", atmo_script)
+    let wp = world.read_project_playable(texts).project
+    let vmod = world.VenomScriptModule.for_project(wp)
+    let direct = match world.Run.start_with(wp, "", move vmod, PeWorldPluginSet.new(), 42u32) {
+        .Ok(r) => move r
+        .Err(issues) => { std.test.assert_eq("direct atmo start", issues_text(issues), ""); return }
+    }
+    std.test.assert_eq("atmosphere tick 0 digest parity (native pe == direct PluginSet)", nat_d0, direct.digest())
+
+    let .Ok(step_j) = svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":0,\"ticks\":15,\"requestKey\":\"ap-s1\"}") else { assert false; return }
+    let .Ok(step_v) = engine.parse_json_obj(step_j) else { assert false; return }
+    let nat_d15 = engine.j_opt_str(step_v, "digest") ?? ""
+    assert direct.step_n(15u32) is .Ok(15u32)
+    std.test.assert_eq("atmosphere tick 15 digest parity (native pe == direct PluginSet)", nat_d15, direct.digest())
+
+    // 2. Full 6-plugin ocean+buoyancy+npc+navigation+destruction+vehicles+audio parity!
+    let mp_proj = multi_plugin_test_project()
+    let svc2 = engine.EngineService.local("multi-plug-pe", mp_proj)
+    assert register_stock_plugins(mut svc2.plugins, PluginFilter.all_compiled()) is .Ok(_)
+    svc2.sync_world_hooks()
+    let .Ok(o2_j) = svc2.call("session.open", "{\"requestKey\":\"mp2-open\"}") else { assert false; return }
+    let .Ok(o2_v) = engine.parse_json_obj(o2_j) else { assert false; return }
+    let sid2 = engine.j_opt_str(o2_v, "session") ?? ""
+    let rev2 = engine.j_opt_str(o2_v, "revision") ?? ""
+    let st2_j = match svc2.call("run.start", "{\"session\":\"${sid2}\",\"revision\":\"${rev2}\",\"seat\":0,\"requestKey\":\"mp2-start\"}") {
+        .Ok(j) => move j
+        .Err(f) => { std.test.assert_eq("multi run.start failed", f.message, ""); return }
+    }
+    let .Ok(st2_v) = engine.parse_json_obj(st2_j) else { assert false; return }
+    let run2 = engine.j_opt_str(st2_v, "run") ?? ""
+    let nat2_d0 = engine.j_opt_str(st2_v, "digest") ?? ""
+
+    let .Ok(wp2_rec) = svc2.store.read_revision(rev2) else { assert false; return }
+    let texts2 = world.ProjectTexts.new(wp2_rec.record("game.json") ?? "{}")
+    let _ = texts2.scenes.insert("main", wp2_rec.record("scenes/main.scene.json") ?? "{}")
+    let _ = texts2.scripts.insert("game", wp2_rec.record("scripts/game.venom") ?? "")
+    let wp2 = world.read_project_playable(texts2).project
+    let direct2 = match world.Run.start_with(wp2, "", world.StillModule.new(), PeWorldPluginSet.new(), 17u32) {
+        .Ok(r) => move r
+        .Err(issues) => { std.test.assert_eq("direct multi start", issues_text(issues), ""); return }
+    }
+    std.test.assert_eq("6-plugin ocean+npc tick 0 digest parity", nat2_d0, direct2.digest())
+
+    let .Ok(s2_j) = svc2.call("run.step", "{\"session\":\"${sid2}\",\"run\":\"${run2}\",\"expectedTick\":0,\"ticks\":10,\"requestKey\":\"mp2-s1\"}") else { assert false; return }
+    let .Ok(s2_v) = engine.parse_json_obj(s2_j) else { assert false; return }
+    let nat2_d10 = engine.j_opt_str(s2_v, "digest") ?? ""
+    assert direct2.step_n(10u32) is .Ok(10u32)
+    std.test.assert_eq("6-plugin ocean+npc tick 10 digest parity", nat2_d10, direct2.digest())
+}
+
+test "world_plugins: streamed floating-origin rebase + MeshKeeper dynamic repair parity across run.step/snapshot/restore/seek/fork/hydrate/film.plan" {
+    let game_json = r##"{"schema":1,"id":"stream-nav-parity","name":"StreamNavParity","scene":"main","seed":1,"tickLimit":20000,"rules":"game","terrain":{"form":"flat","water":"dry"},"environment":{"waterY":-10},"play":{"state":{},"physics":{"gravity":[0,-9.81,0]},"navigation":{"bounds":[-16,-16,16,16],"cell":1,"expansionsPerTick":4096},"levels":{"version":1,"initial":"main","shared":["camera","hero"],"references":["hero"],"scenes":{"main":{}},"cells":{"size":32,"origins":{"main":[0,0,0]},"focus":"hero","stream":{"extent":{"min":[-4,0,-4],"max":[4,0,4]},"assign":true,"budget":{"maxLive":25,"loadsPerTick":4,"maxEntities":256,"maxParked":16}}}}}}"##
+    let scene_json = r##"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[-9,7,11]},"Camera":{"target":[0,1,0],"fov":55}}},{"id":"hero","name":"hero","components":{"Transform":{"translation":[0,0.9,0]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}}}},{"id":"well","name":"well","components":{"Transform":{"translation":[6,0.5,-5]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[1,0.5,1]}}}}]}"##
+    let script_src = r##"@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let actors_c = ci.field("actors") catch { _ => std.json.Cursor.new("{}") }
+    let hero_c = actors_c.field("hero") catch { _ => std.json.Cursor.new("{}") }
+    let tr_c = hero_c.field("translation") catch { _ => std.json.Cursor.new("[0,0,0]") }
+    let c0 = tr_c.index(0u64) catch { _ => std.json.Cursor.new("0") }
+    let c1 = tr_c.index(1u64) catch { _ => std.json.Cursor.new("0") }
+    let c2 = tr_c.index(2u64) catch { _ => std.json.Cursor.new("0") }
+    let px = c0.as_f64() catch { _ => 0.0f64 }
+    let py = c1.as_f64() catch { _ => 0.0f64 }
+    let pz = c2.as_f64() catch { _ => 0.0f64 }
+    let ex = px - 9.0f64
+    let ey = py + 6.5f64
+    let ez = pz + 11.0f64
+    let ty = py + 1.0f64
+    .Ok("{\"camera\":{\"eye\":[${ex},${ey},${ez}],\"target\":[${px},${ty},${pz}],\"fov\":55},\"actors\":{\"hero\":{\"navigate\":{\"to\":[4,0,-3],\"cell\":[3,0,1],\"speed\":14,\"acceptance\":0.4}}},\"state\":{}}")
+}
+"##
+    let proj = engine.Project.blank("stream-nav-parity", "StreamNavParity")
+    assert proj.put_record("scenes/main.scene.json", .Some(scene_json.clone())) is .Ok(_)
+    assert proj.put_record("scripts/game.venom", .Some(script_src.clone())) is .Ok(_)
+    assert proj.put_record("game.json", .Some(game_json.clone())) is .Ok(_)
+
+    let svc = engine.EngineService.local("stream-nav-parity", proj)
+    assert register_stock_plugins(mut svc.plugins, PluginFilter.all_compiled()) is .Ok(_)
+    svc.sync_world_hooks()
+
+    let .Ok(open_j) = svc.call("session.open", "{\"requestKey\":\"snp-open\"}") else { assert false; return }
+    let .Ok(open_v) = engine.parse_json_obj(open_j) else { assert false; return }
+    let sid = engine.j_opt_str(open_v, "session") ?? ""
+    let rev = engine.j_opt_str(open_v, "revision") ?? ""
+
+    let .Ok(start_j) = svc.call("run.start", "{\"session\":\"${sid}\",\"revision\":\"${rev}\",\"seat\":0,\"requestKey\":\"snp-start\"}") else { assert false; return }
+    let .Ok(start_v) = engine.parse_json_obj(start_j) else { assert false; return }
+    let run_id = engine.j_opt_str(start_v, "run") ?? ""
+    let svc_d0 = engine.j_opt_str(start_v, "digest") ?? ""
+
+    // Direct `world.Run<VenomScriptModule, PeWorldPluginSet>` (exact `pe __trace` / `player_bg.wasm` path)
+    let texts = world.ProjectTexts.new(game_json)
+    let _ = texts.scenes.insert("main", scene_json)
+    let _ = texts.scripts.insert("game", script_src)
+    let wp = world.read_project_playable(texts).project
+    let vmod = world.VenomScriptModule.for_project(wp)
+    let direct = match world.Run.start_with(wp, "", move vmod, PeWorldPluginSet.new(), 1u32) {
+        .Ok(r) => move r
+        .Err(issues) => { std.test.assert_eq("direct stream start", issues_text(issues), ""); return }
+    }
+    let dir_d0 = direct.digest()
+    std.test.assert_eq("stream nav tick 0 parity", svc_d0, dir_d0)
+
+    // Step across the floating-origin rebase (~tick 212) and multi-tick MeshKeeper repair batches!
+    // Split into incremental calls right across the repair ticks so live handle persistence is proven.
+    let checkpoints: [u32; 5] = [210u32, 215u32, 216u32, 222u32, 235u32]
+    let cur = 0u32
+    let dir_d222 = ""
+    let dir_d235 = ""
+    for ci in 0u64..checkpoints.len() {
+        let tgt = checkpoints[ci]
+        let delta = tgt - cur
+        let .Ok(st_j) = svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":${cur},\"ticks\":${delta},\"requestKey\":\"snp-s-${tgt}\"}") else { assert false; return }
+        let .Ok(st_v) = engine.parse_json_obj(st_j) else { assert false; return }
+        let svc_d = engine.j_opt_str(st_v, "digest") ?? ""
+        assert direct.step_n(delta) is .Ok(_)
+        let dir_d = direct.digest()
+        std.test.assert_eq("stream nav tick ${tgt} parity", svc_d, dir_d)
+        if tgt == 222u32 { dir_d222 = dir_d.clone() }
+        if tgt == 235u32 { dir_d235 = dir_d.clone() }
+        cur = tgt
+    }
+
+    // Verify `run.snapshot` + `run.step` + `run.restore` + `run.step` across live MeshKeeper repair!
+    let .Ok(snap_j) = svc.call("run.snapshot", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":235,\"requestKey\":\"snp-snap\"}") else { assert false; return }
+    let .Ok(snap_v) = engine.parse_json_obj(snap_j) else { assert false; return }
+    let snap_id = engine.j_opt_str(snap_v, "snapshot") ?? ""
+
+    let .Ok(s240_j) = svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":235,\"ticks\":5,\"requestKey\":\"snp-s-240\"}") else { assert false; return }
+    let .Ok(s240_v) = engine.parse_json_obj(s240_j) else { assert false; return }
+    let svc_d240 = engine.j_opt_str(s240_v, "digest") ?? ""
+    assert direct.step_n(5u32) is .Ok(240u32)
+    let dir_d240 = direct.digest()
+    std.test.assert_eq("stream nav tick 240 parity", svc_d240, dir_d240)
+
+    assert svc.call("run.restore", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":240,\"snapshot\":\"${snap_id}\",\"requestKey\":\"snp-rest\"}") is .Ok(_)
+    let .Ok(r240_j) = svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":235,\"ticks\":5,\"requestKey\":\"snp-r-240\"}") else { assert false; return }
+    let .Ok(r240_v) = engine.parse_json_obj(r240_j) else { assert false; return }
+    std.test.assert_eq("stream nav restore->240 parity", engine.j_opt_str(r240_v, "digest") ?? "", dir_d240)
+
+    // Verify `run.seek` backward across rebase + replay forward matches tick 240 bit-for-bit!
+    let .Ok(sk_j) = svc.call("run.seek", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":240,\"tick\":222,\"requestKey\":\"snp-seek\"}") else { assert false; return }
+    let .Ok(sk_v) = engine.parse_json_obj(sk_j) else { assert false; return }
+    std.test.assert_eq("stream nav seek(222) parity", engine.j_opt_str(sk_v, "digest") ?? "", dir_d222)
+    let .Ok(sk240_j) = svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":222,\"ticks\":18,\"requestKey\":\"snp-sk-240\"}") else { assert false; return }
+    let .Ok(sk240_v) = engine.parse_json_obj(sk240_j) else { assert false; return }
+    std.test.assert_eq("stream nav seek(222)->240 parity", engine.j_opt_str(sk240_v, "digest") ?? "", dir_d240)
+
+    // Verify `run.fork` at earlier tick 222 replays cleanly without corrupting parent!
+    let .Ok(fk_j) = svc.call("run.fork", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":240,\"tick\":222,\"requestKey\":\"snp-fork\"}") else { assert false; return }
+    let .Ok(fk_v) = engine.parse_json_obj(fk_j) else { assert false; return }
+    let fork_id = engine.j_opt_str(fk_v, "run") ?? ""
+    std.test.assert_eq("stream nav fork(222) parity", engine.j_opt_str(fk_v, "digest") ?? "", dir_d222)
+    let .Ok(fk240_j) = svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${fork_id}\",\"expectedTick\":222,\"ticks\":18,\"requestKey\":\"snp-fk-240\"}") else { assert false; return }
+    let .Ok(fk240_v) = engine.parse_json_obj(fk240_j) else { assert false; return }
+    std.test.assert_eq("stream nav fork(222)->240 parity", engine.j_opt_str(fk240_v, "digest") ?? "", dir_d240)
+
+    // Verify cold SQLite re-hydration (evicting in-memory runner + handles) stays bit-exact on next tick!
+    svc.close_all_compiled_runs()
+    svc.runner.runs = pe_codec.SortedMap.new<engine.ManagedRun<world.StillModule>>()
+    let .Ok(hyd_j) = svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":240,\"ticks\":1,\"requestKey\":\"snp-hyd-241\"}") else { assert false; return }
+    let .Ok(hyd_v) = engine.parse_json_obj(hyd_j) else { assert false; return }
+    assert direct.step_n(1u32) is .Ok(241u32)
+    std.test.assert_eq("stream nav cold-hydrate->241 parity", engine.j_opt_str(hyd_v, "digest") ?? "", direct.digest())
+
+    // Verify `enrich_cinema_recording_payload` (`film.plan`) hashes match direct PluginSet at tick 0, 222, 235!
+    let plan_payload = "{\"recording\":{\"ticks\":235,\"seed\":1,\"seat\":0,\"inputs\":[]}}"
+    assert cinema_replay_op("film.plan")
+    let .Ok(enr_s) = source_plugin_replay(mut svc, rev, "__cinema_replay", plan_payload) else { assert false; return }
+    let .Ok(enr_v) = engine.parse_json_obj(enr_s) else { assert false; return }
+    let .Some(rec_v) = enr_v.get_view("recording") else { assert false; return }
+    let .Some(.List { items: h_items }) = rec_v.get_view("hashes") else { assert false; return }
+    std.test.assert_eq("film.plan hashes len", h_items.len(), 236u64)
+    std.test.assert_eq("film.plan hashes[0] parity", h_items[0u64].as_str() ?? "", dir_d0)
+    std.test.assert_eq("film.plan hashes[222] parity", h_items[222u64].as_str() ?? "", dir_d222)
+    std.test.assert_eq("film.plan hashes[235] parity", h_items[235u64].as_str() ?? "", dir_d235)
+
+    svc.close_all_compiled_runs()
+}
+
+/// Checks the ordering, name, mode, documentation and complete JSON type of each
+/// script interface against the original SimPlugin.script_schema output. Each
+/// row is tab-delimited and ends in LF. An empty digest means that the plugin
+/// supplies additional Venom methods outside that original registry.
+priv fn registered_schema_digest(plugin: str) -> str {
+    match plugin {
+        "atmosphere" => "ea0818f7ec366d10d0c3799945f4c7a0b2682648478c101e28aeffffd63a95a3"
+        "audio" => "4295bc73ed064b85bab27474b71c80c40f2ab79865f94a9cfa31248f95120c40"
+        "character-animation" => "69909a74fc6271ae93ca6528a909a2d84c141e0984c9ac4f7ccb6d3aa8c913a7"
+        "cloth" => "a85ccad669af67f89ad65b74e3e04f911bd13b8774167e854cc7baa1c1518b28"
+        "crowds" => "627dfd96ed877d5580a4ba8d5376a245fdad16519e119dcb5c6eeb1bc3088f85"
+        "destruction" => "ec1cd1e142ba58b39eeb9d160a26729ef01fca92a306c06b4942534102d80efa"
+        "fluids" => "c7b4c596bcdd4ad0ca96e5c15583c10175b0987ea3e17ed0c4dd35d19533d5d2"
+        "ocean" => "0258526bb28fa1c7f8d36b3a73f756b8e856fe1dd12f2433714dce461d89d000"
+        "vegetation" => "6cbec52df6f38b708e4f137d5a096c407ca4c38e7c30c30fb30026cb3284e07d"
+        "vehicles" => "f0555a25f3e2af6d9d938ca4685d97915e66f6d0dc660c31108e8d84e413583b"
+        "vfx" => "1bd161c675436e17f18ef34e558999fb9f461c5e71c4e135614bc71b0a63316d"
+        _ => ""
+    }
+}
+
+/// An empty object reaches these handlers but lacks their required arguments.
+/// The remaining methods returned JSON for the same calls in the Rust registry.
+priv fn registry_requires_arguments(plugin: str, method: str) -> bool {
+    let names = match plugin {
+        "ocean" => "sources airflow ripple surface sample"
+        "audio" => "setListener setPortal setSection setEmitter trigger stop setParameter sampleAt boundary emitter zone probe"
+        "character-animation" => "reach release grip enter interrupt retime readComponent members writeComponent"
+        "crowds" => "motor configure steering formation offsets gate move stop goal join replace interactionPoint reserve release nodes links link flowField stream audience junction barrier redirect controller edge flowCell planner trace inspect queue density"
+        "vehicles" => "telemetry wheel wheelById part events component"
+        _ => ""
+    }
+    " ${names} ".contains(" ${method} ")
+}
+
+test "registered plugin contracts route to live simulation handlers" {
+    let project = multi_plugin_test_project()
+    let texts = world.ProjectTexts.new(project.record("game.json") ?? "{}")
+    let _ = texts.scenes.insert("main", project.record("scenes/main.scene.json") ?? "{}")
+    let _ = texts.scripts.insert("game", project.record("scripts/game.venom") ?? "")
+    let scene = world.read_project_playable(texts).project
+    let catalog = hook_catalog_methods(PluginFilter.all_compiled().bits)
+    for c in catalog {
+        if !scene.game.plugin_configs.contains(c.plugin) {
+            let _ = scene.game.plugin_configs.insert(c.plugin.clone(), "{}")
+        }
+    }
+    let terrain = world.Terrain.flat(0.0f32)
+    let active = world.PluginSet.start(PeWorldPluginSet.new(), scene, 17u32, terrain)
+    let set = match active {
+        .Ok(s) => move s
+        .Err(reasons) => { std.test.assert_eq("start plugin registry", issues_text(reasons), ""); return }
+    }
+    let methods = world.PluginSet.methods(set)
+    assert methods.len() == catalog.len() && catalog.len() == 14u64
+    let at = world.PluginTick.at(1u32, 17u32, 0.0f32)
+    let physics = world.Physics.default()
+    let poses = world.Poses.new()
+    let original = 0u64
+    let components = 0u64
+    let answered = 0u64
+    for contract in methods {
+        let id = contract.plugin
+        let expected = registered_schema_digest(id)
+        let hash = pe_codec.Sha256Hasher.new()
+        assert !contract.methods.is_empty()
+        for m in contract.methods {
+            let kind = if m.command { "command" } else { "query" }
+            hash.update_str("${m.name}\t${kind}\t${m.about}\t${m.args_json}\t${m.result_json}\n")
+            assert (try std.json.Value.parse(m.args_json)) is .Ok(_)
+            assert (try std.json.Value.parse(m.result_json)) is .Ok(_)
+            // Some calls require a particular body or a fully specified argument.
+            // Their normal argument diagnostics differ from an absent handler.
+            let response = if m.command {
+                world.PluginSet.command(mut set, id, m.name, "{}", at, terrain, mut physics, mut poses)
+            } else {
+                world.PluginSet.query(set, id, m.name, "{}", at, terrain, physics, poses)
+            }
+            match response {
+                .Ok(payload) => {
+                    let .Ok(value) = try std.json.Value.parse(payload) else { assert false; return }
+                    if !expected.is_empty() {
+                        assert !registry_requires_arguments(id, m.name)
+                        answered += 1u64
+                    }
+                    // Ground and still ocean meet here. A dry point on the
+                    // shoreline still has a bank for sound and soil moisture.
+                    if id == "audio" && m.name == "environment" {
+                        assert value.get_view("waterProximity") is .Some(v) && v.as_f64() == .Some(1.0)
+                    }
+                    if id == "vegetation" && m.name == "site" {
+                        assert value.get_view("soil") is .Some(v) && v.as_f64() == .Some(1.0)
+                    }
+                }
+                .Err(why) => {
+                    let missing = why.contains("UnknownMethod") || why.contains("inactive plugin")
+                        || why.contains("unknown plugin") || why.contains("unknown method")
+                    if missing || (!expected.is_empty() && !registry_requires_arguments(id, m.name)) {
+                        std.test.assert_eq("${id}.${m.name}", why, "")
+                    }
+                }
+            }
+        }
+        for c in contract.components {
+            hash.update_str("${c.name}\tcomponent\t${c.about}\t${c.schema_json}\n")
+            assert (try std.json.Value.parse(c.schema_json)) is .Ok(_)
+        }
+        if !expected.is_empty() {
+            std.test.assert_eq("${id} script schema", hash.finish_hex(), expected)
+            original += contract.methods.len()
+            components += contract.components.len()
+        }
+    }
+    assert original == 286u64 && answered == 223u64 && components == 83u64
+}

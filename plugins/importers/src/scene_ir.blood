@@ -1017,6 +1017,7 @@ pub struct PbrMaterial {
     pub sheen_roughness: f32
     pub anisotropy_strength: f32
     pub anisotropy_rotation: f32
+    pub anisotropy_tex: Option<TextureRef>
     pub specular_factor: f32
     pub normal_scale: f32
     pub occlusion_strength: f32
@@ -1025,6 +1026,13 @@ pub struct PbrMaterial {
     pub metallic_roughness_tex: Option<TextureRef>
     pub occlusion_tex: Option<TextureRef>
     pub emissive_tex: Option<TextureRef>
+    pub height_tex: Option<TextureRef>
+    pub height_mm: Option<f32>
+    pub carried_shading_json: Option<str>
+    pub carried_groom_json: Option<str>
+    pub carried_wetness: Option<f32>
+    pub carried_load_early: Option<bool>
+    pub carried_relief: Option<bool>
     pub carried_version: u32
 }
 
@@ -1050,6 +1058,7 @@ pub fn PbrMaterial.default_named(name: str) -> PbrMaterial {
         sheen_roughness: 0.0f32
         anisotropy_strength: 0.0f32
         anisotropy_rotation: 0.0f32
+        anisotropy_tex: .None
         specular_factor: 1.0f32
         normal_scale: 1.0f32
         occlusion_strength: 1.0f32
@@ -1058,6 +1067,13 @@ pub fn PbrMaterial.default_named(name: str) -> PbrMaterial {
         metallic_roughness_tex: .None
         occlusion_tex: .None
         emissive_tex: .None
+        height_tex: .None
+        height_mm: .None
+        carried_shading_json: .None
+        carried_groom_json: .None
+        carried_wetness: .None
+        carried_load_early: .None
+        carried_relief: .None
         carried_version: 0u32
     }
 }
@@ -1084,6 +1100,7 @@ pub fn PbrMaterial.clone_full(m: PbrMaterial) -> PbrMaterial {
         sheen_roughness: m.sheen_roughness
         anisotropy_strength: m.anisotropy_strength
         anisotropy_rotation: m.anisotropy_rotation
+        anisotropy_tex: m.anisotropy_tex
         specular_factor: m.specular_factor
         normal_scale: m.normal_scale
         occlusion_strength: m.occlusion_strength
@@ -1092,6 +1109,13 @@ pub fn PbrMaterial.clone_full(m: PbrMaterial) -> PbrMaterial {
         metallic_roughness_tex: m.metallic_roughness_tex
         occlusion_tex: m.occlusion_tex
         emissive_tex: m.emissive_tex
+        height_tex: m.height_tex
+        height_mm: m.height_mm
+        carried_shading_json: match m.carried_shading_json { .Some(s) => .Some(s.clone()), .None => .None }
+        carried_groom_json: match m.carried_groom_json { .Some(s) => .Some(s.clone()), .None => .None }
+        carried_wetness: m.carried_wetness
+        carried_load_early: m.carried_load_early
+        carried_relief: m.carried_relief
         carried_version: m.carried_version
     }
 }
@@ -1787,11 +1811,11 @@ pub struct CodecCapabilities {
 
 pub fn CodecCapabilities.pure_wasm() -> CodecCapabilities {
     CodecCapabilities {
-        has_ufbx: false
-        has_draco: false
-        has_basisu: false
-        has_meshopt: false
-        has_miniaudio: false
+        has_ufbx: true
+        has_draco: true
+        has_basisu: true
+        has_meshopt: true
+        has_miniaudio: true
         has_brotli: false
     }
 }
@@ -1822,8 +1846,10 @@ pub struct MeshOptResult {
 
 /// Pure-Blood trait decoupling `pe-importers` from native C/C++ codecs in `ffi/codecs`
 /// (`ufbx`, `draco`, `basisu`, `meshoptimizer`, `miniaudio`, `libbrotli`).
-/// Desktop/author hosts inject a thin adapter backed by `pe.ffi.codecs.CodecsRaw`;
-/// runtime, tests, and `wasm32-unknown-unknown` use `PureFallbackCodecSeam`.
+/// Desktop/author hosts may inject an adapter backed by `pe.ffi.codecs.CodecsRaw`;
+/// runtime, tests, and `wasm32-unknown-unknown` use `PureFallbackCodecSeam`, which
+/// implements all codecs (FBX, Draco, BasisU/KTX2, QEM/Forsyth, WAV/FLAC/OGG/MP3)
+/// directly in pure Blood with zero FFI.
 pub trait ImporterCodecSeam {
     fn capabilities(s: Self) -> CodecCapabilities
     fn decode_fbx(s: Self, file: str, data: [u8]) -> ImportedScene fails { ImportError }
@@ -1841,8 +1867,11 @@ pub trait ImporterCodecSeam {
     fn decode_audio(s: Self, data: [u8], target_channels: u32, target_sample_rate: u32) -> DecodedAudioPcm fails { ImportError }
 }
 
-/// Pure-Blood / Wasm32-clean default codec seam (no FFI, deterministic passthrough for meshopt,
-/// explicit `CodecUnavailable` errors for native-only formats like FBX/Draco/BasisU/MP3).
+/// Pure-Blood / Wasm32-clean default codec seam backed by real pure-Blood codecs:
+/// FBX Binary+ASCII (`parse_fbx_scene`), Draco v2.2 (`draco_decode_primitive`),
+/// BasisU/KTX2 (`decode_basisu_ktx2_rgba`), Garland-Heckbert QEM (`qem_simplify_mesh`),
+/// Tom Forsyth cache optimization (`forsyth_optimize_vertex_cache`), and WAV/FLAC/OGG/MP3
+/// (`decode_audio_pure`).
 @derive(Copy, Eq, Show)
 pub struct PureFallbackCodecSeam {}
 
@@ -1851,38 +1880,34 @@ impl ImporterCodecSeam for PureFallbackCodecSeam {
         CodecCapabilities.pure_wasm()
     }
 
-    fn decode_fbx(_s: Self, _file: str, _data: [u8]) -> ImportedScene fails { ImportError } {
-        fail .CodecUnavailable { codec: "ufbx" }
+    fn decode_fbx(_s: Self, file: str, data: [u8]) -> ImportedScene fails { ImportError } {
+        parse_fbx_scene(file, data, ImportLimits.default())?
     }
 
-    fn decode_draco(_s: Self, _data: [u8], _pos_attr_id: u32, _norm_attr_id: Option<u32>, _uv_attr_id: Option<u32>) -> DracoDecodedPrimitive fails { ImportError } {
-        fail .CodecUnavailable { codec: "draco" }
+    fn decode_draco(_s: Self, data: [u8], pos_attr_id: u32, norm_attr_id: Option<u32>, uv_attr_id: Option<u32>) -> DracoDecodedPrimitive fails { ImportError } {
+        draco_decode_primitive(data, pos_attr_id, norm_attr_id, uv_attr_id)?
     }
 
-    fn transcode_basisu(_s: Self, _ktx2_bytes: [u8], _width: u32, _height: u32, _is_uastc: bool) -> DecodedRgba fails { ImportError } {
-        fail .CodecUnavailable { codec: "basisu" }
+    fn transcode_basisu(_s: Self, ktx2_bytes: [u8], width: u32, height: u32, is_uastc: bool) -> DecodedRgba fails { ImportError } {
+        decode_basisu_ktx2_rgba(ktx2_bytes, width, height, is_uastc)?
     }
 
     fn simplify_mesh(
         _s: Self,
-        _vertices: [art.ModelVertex],
+        vertices: [art.ModelVertex],
         indices: [u32],
-        _target_triangles: u64,
-        _target_error: f32,
-        _lock_borders: bool,
+        target_triangles: u64,
+        target_error: f32,
+        lock_borders: bool,
     ) -> MeshOptResult fails { ImportError } {
-        let out = Vec.with_capacity<u32>(indices.len())
-        for i in 0u64..indices.len() { out.push(indices[i]) }
-        MeshOptResult { indices: move out, achieved_error: 0.0f32 }
+        qem_simplify_mesh(vertices, indices, target_triangles * 3u64, target_error, lock_borders)?
     }
 
-    fn optimize_vertex_cache(_s: Self, indices: [u32], _vertex_count: u64) -> Vec<u32> {
-        let out = Vec.with_capacity<u32>(indices.len())
-        for i in 0u64..indices.len() { out.push(indices[i]) }
-        out
+    fn optimize_vertex_cache(_s: Self, indices: [u32], vertex_count: u64) -> Vec<u32> {
+        forsyth_optimize_vertex_cache(indices, vertex_count)
     }
 
-    fn decode_audio(_s: Self, _data: [u8], _target_channels: u32, _target_sample_rate: u32) -> DecodedAudioPcm fails { ImportError } {
-        fail .CodecUnavailable { codec: "miniaudio" }
+    fn decode_audio(_s: Self, data: [u8], target_channels: u32, target_sample_rate: u32) -> DecodedAudioPcm fails { ImportError } {
+        decode_audio_pure(data, target_channels, target_sample_rate)?
     }
 }

@@ -1,0 +1,319 @@
+/// End-to-end tests compiling REAL typed `pe.Frame` `.venom` game scripts (world + behavior),
+/// loading via `GameLibrary.load`, executing inside `world.Run<world.CompiledProgramModule<GameLibrary>, world.NoPlugins>`
+/// with physics contacts, spawn/destroy, timers, messages, snapshot/restore, seek, fork, and
+/// deterministic replay digest equality, PLUS real 0-import Wasm32 `compile_game_wasm` verification!
+namespace pe_script
+
+const E2E_WORLD_VENOM: str = r#"@derive(std.Json)
+pub struct State {
+    pub score: i64 = 0i64
+    pub hits: i64 = 0i64
+    pub timer_fired: bool = false
+    pub spawned: bool = false
+    pub orb: Option<pe.Id> = .None
+}
+
+@derive(std.Json)
+priv struct Points {
+    pub amount: i64 = 0i64
+}
+
+@derive(std.Json)
+priv struct UiHud {
+    pub score: i64 = 0i64
+    pub tick: u32 = 0u32
+}
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let p = f.pose("hero").translation
+    let speed = if f.input("boost") > 0.0f32 { 0.8f32 } else { 0.35f32 }
+    f.set_translation("hero", [p[0u64] + speed, p[1u64], p[2u64]])
+
+    if f.tick == 1u32 {
+        f.schedule("bonus", 4u32, Points { amount: 7i64 })
+        let id = f.spawn("orb")
+        if !id.is_none() {
+            s.spawned = true
+            s.orb = .Some(id)
+            f.set_translation(id, [2.0f32, 0.5f32, 0.0f32])
+        }
+        f.event("round_start", Points { amount: 1i64 })
+    }
+    if f.tick == 9u32 {
+        if s.orb is .Some(id) {
+            f.destroy(id)
+            s.orb = .None
+        }
+    }
+    f.ui(UiHud { score: s.score, tick: f.tick })
+}
+
+pub fn on_timer(mut s: State, mut f: pe.Frame, e: pe.Timer) {
+    s.timer_fired = true
+    if f.data<Points>(e.data) is .Some(pt) {
+        s.score += pt.amount
+    }
+}
+
+pub fn on_message(mut s: State, mut f: pe.Frame, e: pe.Message) {
+    s.hits += 1i64
+    if f.data<Points>(e.data) is .Some(pt) {
+        s.score += pt.amount
+    }
+}
+"#
+
+const E2E_SENSOR_VENOM: str = r#"@derive(std.Json)
+pub struct State {
+    pub ticks: i64 = 0i64
+    pub triggered: i64 = 0i64
+}
+
+@derive(std.Json)
+pub struct Params {
+    pub reward: i64 = 10i64
+}
+
+@derive(std.Json)
+priv struct Points {
+    pub amount: i64 = 0i64
+}
+
+pub fn on_tick(mut me: pe.Own<State, Params>, mut f: pe.Frame) {
+    me.state.ticks += 1i64
+    if f.tick == 2u32 {
+        f.schedule("ping", 2u32, Points { amount: 3i64 })
+    }
+}
+
+pub fn on_trigger(mut me: pe.Own<State, Params>, mut f: pe.Frame, e: pe.Contact) {
+    if e.phase == pe.PHASE_BEGIN {
+        me.state.triggered += 1i64
+        f.send_world("scored", Points { amount: me.params.reward })
+    }
+}
+
+pub fn on_timer(mut me: pe.Own<State, Params>, mut f: pe.Frame, e: pe.Timer) {
+    if f.data<Points>(e.data) is .Some(pt) {
+        f.send_world("scored", Points { amount: pt.amount })
+    }
+}
+"#
+
+priv fn make_compiled_e2e_project() -> world.Project {
+    let game = r##"{
+        "schema":1,"id":"e2e-compiled-venom","name":"E2E Compiled","scene":"main","seed":11,"tickLimit":300,"rules":"game",
+        "environment":{},"terrain":{"form":"flat"},
+        "play":{
+            "physics":{"gravity":[0,0,0]},
+            "sdk":{
+                "version":1,
+                "events":{"scored":{"type":"object","properties":{"amount":{"type":"integer"}}}},
+                "behaviors":{
+                    "gate_sensor":{
+                        "script":"sensor",
+                        "read":["Transform","Body"],
+                        "write":["Transform","Visual"],
+                        "publish":["scored"],
+                        "params":{"type":"object","properties":{"reward":{"type":"integer","default":10}}},
+                        "state":{"type":"object","properties":{"ticks":{"type":"integer","default":0},"triggered":{"type":"integer","default":0}}}
+                    }
+                }
+            }
+        }
+    }"##
+    let scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,3,8]},"Camera":{"target":[0,0,0],"fov":50}}},
+            {"id":"hero","name":"Hero","components":{"Transform":{"translation":[0,0.5,0]},"Visual":{"kind":"sphere"},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"sphere","radius":0.4},"layer":2,"mask":4,"terrain":false}}},
+            {"id":"gate","name":"Gate","components":{"Transform":{"translation":[1.2,0.5,0]},"Visual":{"kind":"box"},"Driver":{"bindings":{"watch":{"module":"gate_sensor","params":{"reward":12}}}},"Body":{"kind":"static","sensor":true,"shape":{"type":"box","halfExtents":[0.5,0.5,0.5]},"layer":4,"mask":2,"terrain":false}}},
+            {"id":"orb_0","name":"Orb0","components":{"Transform":{"translation":[0,4,0]},"Visual":{"kind":"sphere"},"Driver":{"pool":"orb"},"Body":{"kind":"kinematic","shape":{"type":"sphere","radius":0.2},"layer":8,"mask":0,"terrain":false}}}
+        ]
+    }"##
+    let texts = world.ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", scene)
+    let _ = texts.scripts.insert("game", E2E_WORLD_VENOM.clone())
+    let _ = texts.scripts.insert("sensor", E2E_SENSOR_VENOM.clone())
+    let world.Reading { project, .. } = world.read_project_playable(texts)
+    project
+}
+
+/// Checks whether a valid Wasm binary has ZERO imports (import section id=2 absent or empty).
+priv fn wasm_has_zero_imports(bytes: [u8]) -> bool {
+    if bytes.len() < 8u64 { return false }
+    if bytes[0u64] != 0u8 || bytes[1u64] != 97u8 || bytes[2u64] != 115u8 || bytes[3u64] != 109u8 { return false }
+    let pos: u64 = 8u64
+    while pos < bytes.len() {
+        let sec_id = bytes[pos]
+        pos += 1u64
+        // Read unsigned LEB128 section length
+        let sec_len: u64 = 0u64
+        let shift: u64 = 0u64
+        while pos < bytes.len() {
+            let b = bytes[pos].to_u64()
+            pos += 1u64
+            sec_len |= (b & 127u64) << shift
+            if (b & 128u64) == 0u64 { break }
+            shift += 7u64
+        }
+        if sec_id == 2u8 {
+            // Import section: first byte is LEB128 count of imports; must be 0
+            if sec_len > 0u64 && pos < bytes.len() && bytes[pos] != 0u8 { return false }
+        }
+        pos += sec_len
+    }
+    true
+}
+
+priv fn bytes_contain_ascii(hay: [u8], needle: str) -> bool {
+    let nb: [u8] = needle
+    if nb.is_empty() { return true }
+    if hay.len() < nb.len() { return false }
+    let lim = hay.len() - nb.len() + 1u64
+    for i in 0u64..lim {
+        let ok = true
+        for j in 0u64..nb.len() {
+            if hay[i + j] != nb[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+test "real_compiled_typed_pe_frame_game_runs_in_world_run_with_snapshot_restore_and_replay" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, GameDlRaw, std.Unsafe } {
+        assert is_typed_pe_game_script(E2E_WORLD_VENOM)
+        assert is_typed_pe_game_script(E2E_SENSOR_VENOM)
+        assert !is_typed_pe_game_script("pub fn step(state: str, input: str) -> Result<str, str> { .Ok(state) }")
+
+        let proj = make_compiled_e2e_project()
+        let plan = match world.ScriptPlan.from_project_full(proj) {
+            .Ok(p) => move p
+            .Err(e) => { std.test.assert_eq("from_project_full", e, ""); return }
+        }
+        let scripts = GameScripts.of(plan.config, [
+            GameFile { name: "game", text: E2E_WORLD_VENOM }
+            GameFile { name: "sensor", text: E2E_SENSOR_VENOM }
+        ])
+        let built = match compile_game(options("e2e-compiled-venom"), scripts) {
+            .Ok(b) => move b
+            .Err(e) => { std.test.assert_eq("compile_game", e, ""); return }
+        }
+        let lib1 = match GameLibrary.load(built.path) {
+            .Ok(l) => move l
+            .Err(e) => { std.test.assert_eq("GameLibrary.load 1", e, ""); return }
+        }
+        let run1 = match world.Run.start_compiled<GameLibrary>(proj, E2E_WORLD_VENOM, move lib1, 11u32) {
+            .Ok(r) => move r
+            .Err(e) => { std.test.assert_eq("Run.start_compiled 1", e, ""); return }
+        }
+
+        // Advance 12 ticks: hero crosses sensor gate -> on_trigger (+12), behavior timer (+3), world timer (+7) => score == 22!
+        assert run1.step_n(12u32) is .Ok(12u32)
+        let st12 = run1.module.snapshot_state_json()
+        assert st12.contains("\"score\":22")
+        assert st12.contains("\"timer_fired\":true")
+        assert st12.contains("\"spawned\":true")
+        assert st12.contains("\"triggered\":1")
+        assert run1.count_events("entity.spawn") >= 1u64
+        assert run1.count_events("entity.destroy") >= 1u64
+        assert run1.count_events("game.round_start") == 1u64
+        assert run1.state.play.ui_json.contains("\"score\":22")
+
+        // Snapshot at tick 12 -> advance to tick 20 -> restore -> re-step to tick 20 -> bit-exact digest!
+        let snap12 = run1.save_snapshot()
+        let d12 = run1.digest()
+        assert run1.step_n(8u32) is .Ok(20u32)
+        let d20 = run1.digest()
+        let seen20 = run1.seen()
+        assert d20 != d12
+
+        let rest_d = match run1.restore_snapshot(snap12) {
+            .Ok(d) => move d
+            .Err(e) => { std.test.assert_eq("restore_snapshot", e, ""); return }
+        }
+        std.test.assert_eq("restored digest at 12", rest_d, d12)
+        assert run1.step_n(8u32) is .Ok(20u32)
+        std.test.assert_eq("re-stepped digest at 20", run1.digest(), d20)
+        std.test.assert_eq("re-stepped seen at 20", run1.seen(), seen20)
+
+        // Seek backward & forward -> bit-exact!
+        let d_seek_12 = match run1.seek(12u32) { .Ok(d) => d, .Err(e) => { std.test.assert_eq("seek 12", e, ""); return } }
+        std.test.assert_eq("seek 12 digest", d_seek_12, d12)
+        let d_seek_20 = match run1.seek(20u32) { .Ok(d) => d, .Err(e) => { std.test.assert_eq("seek 20", e, ""); return } }
+        std.test.assert_eq("seek 20 digest", d_seek_20, d20)
+
+        // Fork at tick 5 & diverge cleanly on the shared GameLibrary!
+        let forked = match run1.fork(5u32) { .Ok(c) => move c, .Err(e) => { std.test.assert_eq("fork 5", e, ""); return } }
+        assert forked.input(world.Command.input("boost-1", 6u32, 0u8, "{\"boost\":1}")) is .Ok(_)
+        assert forked.step_n(15u32) is .Ok(20u32)
+        assert forked.digest() != d20
+        std.test.assert_eq("parent untouched after fork divergence", run1.digest(), d20)
+
+        // Independent second Run with fresh GameLibrary load produces 100% bit-exact digest!
+        let lib2 = match GameLibrary.load(built.path) {
+            .Ok(l) => move l
+            .Err(e) => { std.test.assert_eq("GameLibrary.load 2", e, ""); return }
+        }
+        let run2 = match world.Run.start_compiled<GameLibrary>(proj, E2E_WORLD_VENOM, move lib2, 11u32) {
+            .Ok(r) => move r
+            .Err(e) => { std.test.assert_eq("Run.start_compiled 2", e, ""); return }
+        }
+        assert run2.step_n(20u32) is .Ok(20u32)
+        std.test.assert_eq("independent replay digest bit-exact", run2.digest(), d20)
+        std.test.assert_eq("independent replay seen bit-exact", run2.seen(), seen20)
+
+        forked.close_fork()
+        run1.close_compiled()
+        run2.close_compiled()
+    }
+}
+
+test "compile_game_wasm_produces_real_zero_import_wasm32_binary_and_cache_hits" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let proj = make_compiled_e2e_project()
+        let plan = match world.ScriptPlan.from_project_full(proj) {
+            .Ok(p) => move p
+            .Err(e) => { std.test.assert_eq("from_project_full wasm", e, ""); return }
+        }
+        let scripts = GameScripts.of(plan.config, [
+            GameFile { name: "game", text: E2E_WORLD_VENOM }
+            GameFile { name: "sensor", text: E2E_SENSOR_VENOM }
+        ])
+
+        // 1. Pure-Venom glue generation (zero std.Unsafe, zero FFI)
+        let glue = match generate_game_glue_source(scripts) {
+            .Ok(g) => move g
+            .Err(e) => { std.test.assert_eq("generate_game_glue_source", e, ""); return }
+        }
+        assert glue.contains("pub struct CompiledGame")
+        assert glue.contains("impl pe.Game for CompiledGame")
+        assert !glue.contains("std.Unsafe")
+
+        // 2. Real freestanding 0-import wasm32-unknown-unknown compilation!
+        let opts = options("e2e-compiled-venom-wasm")
+        let built = match compile_game_wasm(opts, scripts) {
+            .Ok(b) => move b
+            .Err(e) => { std.test.assert_eq("compile_game_wasm: ${e}", "err", "ok"); return }
+        }
+        assert built.path.ends_with(".wasm")
+        let wasm_bytes = std.sys.Fs.read(built.path) catch {
+            _ => { assert false; return }
+        }
+        assert wasm_bytes.len() > 256u64
+        assert wasm_has_zero_imports(wasm_bytes.view_of())
+        assert bytes_contain_ascii(wasm_bytes.view_of(), "pe_game_shape")
+        assert bytes_contain_ascii(wasm_bytes.view_of(), "pe_game_make")
+        assert bytes_contain_ascii(wasm_bytes.view_of(), "pe_game_about")
+
+        // 3. Second compile via CompileOptions.target = "wasm32-unknown-unknown" hits BLAKE3 cache!
+        let opts2 = options("e2e-compiled-venom-wasm")
+        opts2.target = TARGET_WASM32.clone()
+        let built2 = match compile_game(opts2, scripts) {
+            .Ok(b) => move b
+            .Err(e) => { std.test.assert_eq("compile_game wasm cache hit", e, ""); return }
+        }
+        assert built2.cache_hit
+        std.test.assert_eq("same wasm cache key", built2.cache_key, built.cache_key)
+    }
+}

@@ -6,244 +6,491 @@
 namespace pe_player_desktop
 
 // ---------------------------------------------------------------------------
-// Synthetic Deterministic TrueType Font Builder (matches Rust `fontdue` oracle)
+// Real Project UI, Font & Image Loader (`packages/interface` — Zero Synthetic Stubs)
 // ---------------------------------------------------------------------------
 
-priv fn ui_ttf_put_u16(mut out: Vec<u8>, v: u16) {
-    out.push(((v >> 8u16) & 0xffu16).to_u8())
-    out.push((v & 0xffu16).to_u8())
-}
-
-priv fn ui_ttf_put_i16(mut out: Vec<u8>, v: i16) {
-    ui_ttf_put_u16(mut out, v.to_u16())
-}
-
-priv fn ui_ttf_put_u32(mut out: Vec<u8>, v: u32) {
-    out.push(((v >> 24u32) & 0xffu32).to_u8())
-    out.push(((v >> 16u32) & 0xffu32).to_u8())
-    out.push(((v >> 8u32) & 0xffu32).to_u8())
-    out.push((v & 0xffu32).to_u8())
-}
-
-priv fn ui_ttf_set_u16_be(mut buf: Vec<u8>, pos: u64, v: u16) {
-    buf[pos] = ((v >> 8u16) & 0xffu16).to_u8()
-    buf[pos + 1u64] = (v & 0xffu16).to_u8()
-}
-
-priv fn ui_ttf_set_i16_be(mut buf: Vec<u8>, pos: u64, v: i16) {
-    ui_ttf_set_u16_be(mut buf, pos, v.to_u16())
-}
-
-priv fn ui_ttf_set_u32_be(mut buf: Vec<u8>, pos: u64, v: u32) {
-    buf[pos] = ((v >> 24u32) & 0xffu32).to_u8()
-    buf[pos + 1u64] = ((v >> 16u32) & 0xffu32).to_u8()
-    buf[pos + 2u64] = ((v >> 8u32) & 0xffu32).to_u8()
-    buf[pos + 3u64] = (v & 0xffu32).to_u8()
-}
-
-priv fn ui_ttf_simple_glyph(pts: [(i16, i16, bool)]) -> Vec<u8> {
-    let xmin: i16 = 32767i16
-    let ymin: i16 = 32767i16
-    let xmax: i16 = -32768i16
-    let ymax: i16 = -32768i16
-    for i in 0u64..pts.len() {
-        let (x, y, _) = pts[i]
-        if x < xmin { xmin = x }
-        if y < ymin { ymin = y }
-        if x > xmax { xmax = x }
-        if y > ymax { ymax = y }
+/// Built-in names refer to the installation or source tree. Projects can
+/// still supply their own fonts through the explicit asset map below.
+priv fn desktop_font_paths(home: Option<str>, mono: bool) -> Vec<str> {
+    let out = Vec.new<str>()
+    let name = if mono { "Hack-Regular.ttf" } else { "Ubuntu-Light.ttf" }
+    if home is .Some(root) && !root.is_empty() {
+        out.push("${root}/fonts/${name}")
+        out.push("${root}/assets/fonts/${name}")
+        if mono { out.push("${root}/tests/fixtures/folio.ui/${name}") }
+        return move out
     }
-    let g = Vec.new<u8>()
-    ui_ttf_put_i16(mut g, 1i16)
-    ui_ttf_put_i16(mut g, xmin)
-    ui_ttf_put_i16(mut g, ymin)
-    ui_ttf_put_i16(mut g, xmax)
-    ui_ttf_put_i16(mut g, ymax)
-    ui_ttf_put_u16(mut g, (pts.len() - 1u64).to_u16())
-    ui_ttf_put_u16(mut g, 0u16)
-    for i in 0u64..pts.len() { g.push(if pts[i].2 { 1u8 } else { 0u8 }) }
-    let px: i16 = 0i16
-    for i in 0u64..pts.len() { ui_ttf_put_i16(mut g, pts[i].0 - px); px = pts[i].0 }
-    let py: i16 = 0i16
-    for i in 0u64..pts.len() { ui_ttf_put_i16(mut g, pts[i].1 - py); py = pts[i].1 }
-    while (g.len() % 4u64) != 0u64 { g.push(0u8) }
-    g
+    for root in [".", ".."] {
+        out.push("${root}/assets/fonts/${name}")
+        if mono { out.push("${root}/tests/fixtures/folio.ui/${name}") }
+    }
+    move out
 }
 
-priv fn ui_ttf_compound_h() -> Vec<u8> {
-    let g = Vec.new<u8>()
-    ui_ttf_put_i16(mut g, -1i16)
-    ui_ttf_put_i16(mut g, 100i16)
-    ui_ttf_put_i16(mut g, 0i16)
-    ui_ttf_put_i16(mut g, 500i16)
-    ui_ttf_put_i16(mut g, 700i16)
-    ui_ttf_put_u16(mut g, 0x0023u16)
-    ui_ttf_put_u16(mut g, 3u16)
-    ui_ttf_put_i16(mut g, 0i16)
-    ui_ttf_put_i16(mut g, 0i16)
-    ui_ttf_put_u16(mut g, 0x0003u16)
-    ui_ttf_put_u16(mut g, 3u16)
-    ui_ttf_put_i16(mut g, 300i16)
-    ui_ttf_put_i16(mut g, 0i16)
-    while (g.len() % 4u64) != 0u64 { g.push(0u8) }
-    g
+/// Keep loading independent of the current directory for installed players.
+priv fn desktop_builtin_face(home: Option<str>, mono: bool) -> Option<(str, Vec<u8>)> needs { std.sys.Fs } {
+    let paths = desktop_font_paths(home, mono)
+    for i in 0u64..paths.len() {
+        if (try std.sys.Fs.read(paths[i])) is .Ok(bytes) {
+            if bytes.len() >= 12u64 && interface.SfntInfo.collection_count(bytes.view_of()) > 0u32 {
+                return .Some((paths[i].clone(), move bytes))
+            }
+        }
+    }
+    .None
 }
 
-priv fn build_synthetic_ttf() -> Vec<u8> {
-    let pts_a: [(i16, i16, bool); 3] = [(50i16, 0i16, true), (300i16, 700i16, true), (550i16, 0i16, true)]
-    let pts_i: [(i16, i16, bool); 4] = [(100i16, 0i16, true), (100i16, 700i16, true), (200i16, 700i16, true), (200i16, 0i16, true)]
-    let pts_o: [(i16, i16, bool); 8] = [
-        (325i16, 700i16, true), (600i16, 700i16, false), (600i16, 350i16, true),
-        (600i16, 0i16, false), (325i16, 0i16, true), (50i16, 0i16, false),
-        (50i16, 350i16, true), (50i16, 700i16, false),
+/// Select the same proportional face as the native export cooker, then
+/// fall back to a system font on hosts without an engine installation.
+pub fn load_system_font_bytes(home: Option<str> = .None) -> Result<(str, Vec<u8>), str> needs { std.sys.Fs } {
+    if desktop_builtin_face(home, false) is .Some(font) { return .Ok(move font) }
+    if desktop_builtin_face(home, true) is .Some(font) { return .Ok(move font) }
+    let candidates: [str; 10] = [
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Supplemental/Verdana.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/Library/Fonts/Arial Unicode.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "C:/Windows/Fonts/segoeui.ttf",
+        "C:/Windows/Fonts/arial.ttf",
     ]
-    let pts_w: [(i16, i16, bool); 4] = [(50i16, 0i16, true), (50i16, 700i16, true), (750i16, 700i16, true), (750i16, 0i16, true)]
-    let pts_g: [(i16, i16, bool); 4] = [(50i16, -200i16, true), (50i16, 500i16, true), (500i16, 500i16, true), (500i16, -200i16, true)]
-
-    let glyphs = Vec.new<Vec<u8>>()
-    glyphs.push(Vec.new<u8>())
-    glyphs.push(Vec.new<u8>())
-    glyphs.push(ui_ttf_simple_glyph(pts_a))
-    glyphs.push(ui_ttf_simple_glyph(pts_i))
-    glyphs.push(ui_ttf_simple_glyph(pts_o))
-    glyphs.push(ui_ttf_compound_h())
-    glyphs.push(ui_ttf_simple_glyph(pts_w))
-    glyphs.push(ui_ttf_simple_glyph(pts_g))
-    let num_glyphs: u16 = 8u16
-
-    let glyf = Vec.new<u8>()
-    let loca = Vec.new<u8>()
-    for i in 0u64..glyphs.len() {
-        ui_ttf_put_u32(mut loca, glyf.len().to_u32())
-        interface.push_slice_u8(mut glyf, glyphs[i].view_of())
+    for i in 0u64..candidates.len() {
+        let p = candidates[i]
+        match try std.sys.Fs.read(p) {
+            .Ok(bytes) => {
+                if bytes.len() >= 12u64 && interface.SfntInfo.collection_count(bytes.view_of()) > 0u32 {
+                    return .Ok((p.clone(), move bytes))
+                }
+            }
+            .Err(_) => {}
+        }
     }
-    ui_ttf_put_u32(mut loca, glyf.len().to_u32())
+    .Err("no valid TrueType/OpenType system or fixture font found on disk")
+}
 
-    let head = Vec.filled<u8>(54u64, 0u8)
-    ui_ttf_set_u32_be(mut head, 0u64, 0x00010000u32)
-    ui_ttf_set_u32_be(mut head, 12u64, 0x5F0F3CF5u32)
-    ui_ttf_set_u16_be(mut head, 18u64, 1000u16)
-    ui_ttf_set_i16_be(mut head, 36u64, 50i16)
-    ui_ttf_set_i16_be(mut head, 38u64, -200i16)
-    ui_ttf_set_i16_be(mut head, 40u64, 750i16)
-    ui_ttf_set_i16_be(mut head, 42u64, 700i16)
-    ui_ttf_set_i16_be(mut head, 50u64, 1i16)
+priv fn ui_file_ext_lower(path: str) -> str {
+    let b: [u8] = path
+    let dot: u64 = b.len()
+    let i = b.len()
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == 46u8 { dot = i; break }
+        if b[i] == 47u8 || b[i] == 92u8 { break }
+    }
+    if dot >= b.len() { return "" }
+    let out = std.bytes.Bytes.with_capacity(b.len() - dot)
+    for k in (dot + 1u64)..b.len() {
+        let c = b[k]
+        out.push_byte(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+    }
+    out.into_str_lossy()
+}
 
-    let hhea = Vec.filled<u8>(36u64, 0u8)
-    ui_ttf_set_u32_be(mut hhea, 0u64, 0x00010000u32)
-    ui_ttf_set_i16_be(mut hhea, 4u64, 800i16)
-    ui_ttf_set_i16_be(mut hhea, 6u64, -200i16)
-    ui_ttf_set_i16_be(mut hhea, 8u64, 100i16)
-    ui_ttf_set_u16_be(mut hhea, 10u64, 800u16)
-    ui_ttf_set_u16_be(mut hhea, 34u64, num_glyphs)
+priv fn ui_stem(name: str) -> str {
+    let b: [u8] = name
+    let dot: u64 = b.len()
+    let i = b.len()
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == 46u8 { dot = i; break }
+        if b[i] == 47u8 || b[i] == 92u8 { break }
+    }
+    if dot == b.len() { name.clone() } else { name[0u64..dot].clone() }
+}
 
-    let maxp = Vec.filled<u8>(32u64, 0u8)
-    ui_ttf_set_u32_be(mut maxp, 0u64, 0x00010000u32)
-    ui_ttf_set_u16_be(mut maxp, 4u64, num_glyphs)
+priv fn ui_is_font_ext(ext: str) -> bool {
+    ext == "ttf" || ext == "otf" || ext == "ttc"
+}
 
-    let advs: [(u16, i16); 8] = [
-        (500u16, 0i16), (300u16, 0i16), (600u16, 50i16), (300u16, 100i16),
-        (650u16, 50i16), (600u16, 100i16), (800u16, 50i16), (550u16, 50i16),
-    ]
-    let hmtx = Vec.new<u8>()
-    for i in 0u64..8u64 {
-        ui_ttf_put_u16(mut hmtx, advs[i].0)
-        ui_ttf_put_i16(mut hmtx, advs[i].1)
+priv fn ui_is_image_ext(ext: str) -> bool {
+    ext == "png" || ext == "svg"
+}
+
+priv fn ui_has_font_name(fonts: [(str, Vec<u8>)], name: str) -> bool {
+    for i in 0u64..fonts.len() {
+        if fonts[i].0 == name { return true }
+    }
+    false
+}
+
+priv fn ui_has_image_name(imgs: [(str, str, Vec<u8>)], name: str) -> bool {
+    for i in 0u64..imgs.len() {
+        if imgs[i].0 == name { return true }
+    }
+    false
+}
+
+priv fn fs_try_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    .Some(std.sys.Fs.read_text(path) catch { _ => return .None })
+}
+
+priv fn ui_try_read_first(paths: [str]) -> Option<(str, Vec<u8>)> needs { std.sys.Fs } {
+    for i in 0u64..paths.len() {
+        match try std.sys.Fs.read(paths[i]) {
+            .Ok(b) => { if !b.is_empty() { return .Some((paths[i].clone(), move b)) } }
+            .Err(_) => {}
+        }
+    }
+    .None
+}
+
+/// Loads a real `interface.Package` directly from a project directory (`<root>/ui/...` or
+/// standalone UI folder like `tests/fixtures/folio.ui`), including `config.json`, `game.css`,
+/// transpiled `game.jsx` (`interface.jsx_transform`), real `.ttf`/`.otf`/`.ttc` fonts, and
+/// real `.png`/`.svg` images via `interface.Package.from_project_assets`.
+pub fn load_project_ui_package(project_root: str, home: Option<str> = .None) -> Result<(interface.Package, str, str), str> needs { std.sys.Fs } {
+    let assets = pe_codec.SortedMap.new<world.Asset>()
+    load_project_ui_assets(project_root,assets,false,home)
+}
+
+priv fn load_project_ui_assets(
+    project_root: str, assets: pe_codec.SortedMap<world.Asset>, authored: bool, home: Option<str>,
+) -> Result<(interface.Package, str, str), str> needs { std.sys.Fs } {
+    let ui_dir = project_root.clone()
+    let files = ["config.json","game.css","game.jsx","game.js"]
+    for file in files {
+        if std.sys.Fs.exists("${project_root}/ui/${file}") catch { _ => false } {
+            ui_dir = "${project_root}/ui"
+            break
+        }
     }
 
-    let maps: [(u16, u16); 7] = [
-        (32u16, 1u16), (65u16, 2u16), (72u16, 5u16), (73u16, 3u16),
-        (79u16, 4u16), (87u16, 6u16), (103u16, 7u16),
-    ]
-    let seg_count: u16 = 8u16
-    let sub = Vec.new<u8>()
-    ui_ttf_put_u16(mut sub, 4u16)
-    let len_pos = sub.len()
-    ui_ttf_put_u16(mut sub, 0u16)
-    ui_ttf_put_u16(mut sub, 0u16)
-    ui_ttf_put_u16(mut sub, seg_count * 2u16)
-    ui_ttf_put_u16(mut sub, 16u16)
-    ui_ttf_put_u16(mut sub, 3u16)
-    ui_ttf_put_u16(mut sub, seg_count * 2u16 - 16u16)
-    for i in 0u64..7u64 { ui_ttf_put_u16(mut sub, maps[i].0) }
-    ui_ttf_put_u16(mut sub, 0xFFFFu16)
-    ui_ttf_put_u16(mut sub, 0u16)
-    for i in 0u64..7u64 { ui_ttf_put_u16(mut sub, maps[i].0) }
-    ui_ttf_put_u16(mut sub, 0xFFFFu16)
-    for i in 0u64..7u64 {
-        let delta: i32 = maps[i].1.to_i32() - maps[i].0.to_i32()
-        ui_ttf_put_i16(mut sub, delta.to_i16())
+    let cfg_text = fs_try_read_text("${ui_dir}/config.json") ?? "{\"version\":1}"
+    let config_json = std.json.Value.parse(cfg_text) catch {
+        std.json.Bad { .. } => return .Err("invalid UI config.json in '${ui_dir}'")
     }
-    ui_ttf_put_i16(mut sub, 1i16)
-    for _i in 0u64..8u64 { ui_ttf_put_u16(mut sub, 0u16) }
-    ui_ttf_set_u16_be(mut sub, len_pos, sub.len().to_u16())
 
-    let cmap = Vec.new<u8>()
-    ui_ttf_put_u16(mut cmap, 0u16)
-    ui_ttf_put_u16(mut cmap, 1u16)
-    ui_ttf_put_u16(mut cmap, 3u16)
-    ui_ttf_put_u16(mut cmap, 1u16)
-    ui_ttf_put_u32(mut cmap, 12u32)
-    interface.push_slice_u8(mut cmap, sub.view_of())
+    let default_css = "screen { width: 100%; height: 100%; padding: 16px; gap: 12px; } text { font-size: 20px; color: #ffffff; }"
+    let css_src = fs_try_read_text("${ui_dir}/game.css") ?? if authored { "" } else { default_css }
 
-    let kern = Vec.new<u8>()
-    ui_ttf_put_u16(mut kern, 0u16)
-    ui_ttf_put_u16(mut kern, 1u16)
-    ui_ttf_put_u16(mut kern, 0u16)
-    ui_ttf_put_u16(mut kern, 26u16)
-    ui_ttf_put_u16(mut kern, 0x0001u16)
-    ui_ttf_put_u16(mut kern, 2u16)
-    ui_ttf_put_u16(mut kern, 12u16)
-    ui_ttf_put_u16(mut kern, 1u16)
-    ui_ttf_put_u16(mut kern, 0u16)
-    ui_ttf_put_u16(mut kern, 2u16); ui_ttf_put_u16(mut kern, 6u16); ui_ttf_put_i16(mut kern, -80i16)
-    ui_ttf_put_u16(mut kern, 6u16); ui_ttf_put_u16(mut kern, 2u16); ui_ttf_put_i16(mut kern, -60i16)
-
-    let tags: [[u8; 4]; 8] = [
-        [99u8, 109u8, 97u8, 112u8],
-        [103u8, 108u8, 121u8, 102u8],
-        [104u8, 101u8, 97u8, 100u8],
-        [104u8, 104u8, 101u8, 97u8],
-        [104u8, 109u8, 116u8, 120u8],
-        [107u8, 101u8, 114u8, 110u8],
-        [108u8, 111u8, 99u8, 97u8],
-        [109u8, 97u8, 120u8, 112u8],
-    ]
-    let datas = Vec.new<Vec<u8>>()
-    datas.push(move cmap)
-    datas.push(move glyf)
-    datas.push(move head)
-    datas.push(move hhea)
-    datas.push(move hmtx)
-    datas.push(move kern)
-    datas.push(move loca)
-    datas.push(move maxp)
-
-    let out = Vec.new<u8>()
-    ui_ttf_put_u32(mut out, 0x00010000u32)
-    ui_ttf_put_u16(mut out, 8u16)
-    ui_ttf_put_u16(mut out, 128u16)
-    ui_ttf_put_u16(mut out, 3u16)
-    ui_ttf_put_u16(mut out, 0u16)
-
-    let offset: u32 = 12u32 + 16u32 * 8u32
-    for i in 0u64..8u64 {
-        interface.push_slice_u8(mut out, tags[i])
-        ui_ttf_put_u32(mut out, 0u32)
-        ui_ttf_put_u32(mut out, offset)
-        let dlen = datas[i].len().to_u32()
-        ui_ttf_put_u32(mut out, dlen)
-        offset += (dlen + 3u32) & 0xffff_fffcu32
+    let code = match fs_try_read_text("${ui_dir}/game.jsx") {
+        .Some(jsx_src) => {
+            let lowered = interface.jsx_transform(jsx_src) catch { e => return .Err("JSX transform failed: ${e.message()}") }
+            std.bytes.of_str(lowered)
+        }
+        .None => match try std.sys.Fs.read("${ui_dir}/game.js") {
+            .Ok(js_bytes) => move js_bytes
+            .Err(_) => Vec.new<u8>()
+        }
     }
-    for i in 0u64..8u64 {
-        interface.push_slice_u8(mut out, datas[i].view_of())
-        while (out.len() % 4u64) != 0u64 { out.push(0u8) }
+
+    // Build optional asset-id -> relative-file table from `assets.json` (used by folio.ui) or `assets/*.asset.json`
+    let asset_files = pe_codec.SortedMap.new<str>()
+    if fs_try_read_text("${ui_dir}/assets.json") is .Some(aj_txt) {
+        if (try std.json.Value.parse(aj_txt)) is .Ok(.List { items }) {
+            for i in 0u64..items.len() {
+                if items[i] is .Object { keys, values } {
+                    let aid = ""
+                    let afile = ""
+                    let n = std.num.min(keys.len(), values.len())
+                    for k in 0u64..n {
+                        if keys[k] == "id" { if values[k].as_str() is .Some(s) { aid = s.clone() } }
+                        else if keys[k] == "file" { if values[k].as_str() is .Some(s) { afile = s.clone() } }
+                    }
+                    if !aid.is_empty() && !afile.is_empty() {
+                        let _ = asset_files.insert(aid, afile)
+                    }
+                }
+            }
+        }
+    }
+
+    let font_files = Vec.new<(str, Vec<u8>)>()
+    let image_files = Vec.new<(str, str, Vec<u8>)>()
+
+    // 1. Load declared `config.fonts` aliases -> real font files
+    if config_json is .Object { keys, values } {
+        let n = std.num.min(keys.len(), values.len())
+        for i in 0u64..n {
+            if keys[i] == "fonts" {
+                if values[i] is .Object { keys: fkeys, values: fvals } {
+                    let fn_n = std.num.min(fkeys.len(), fvals.len())
+                    for fi in 0u64..fn_n {
+                        let alias = fkeys[fi]
+                        let target = match fvals[fi].as_str() { .Some(s) => s, .None => continue }
+                        if target == "builtin:mono" {
+                            let .Some((_,font)) = desktop_builtin_face(home, true) else {
+                                return .Err("UI font builtin:mono is unavailable")
+                            }
+                            font_files.push((alias.clone(),move font))
+                            continue
+                        }
+                        if assets.get_view(target) is .Some(asset) {
+                            if !art.is_plain_name(asset.source) || !art.is_plain_name(asset.digest) {
+                                return .Err("Invalid UI font reference '${target}'")
+                            }
+                            let raw = asset_bytes(project_root,asset)?
+                            font_files.push((alias.clone(),move raw))
+                            continue
+                        }
+                        let mapped = asset_files.get_cloned(target) ?? target.clone()
+                        if !art.is_plain_name(mapped) || !art.is_plain_name(target) {
+                            return .Err("Invalid UI font path '${mapped}'")
+                        }
+                        let cands: [str;5] = [
+                            "${ui_dir}/${mapped}", "${project_root}/${mapped}",
+                            "${project_root}/assets/${mapped}", "${project_root}/assets/fonts/${mapped}",
+                            "${ui_dir}/${target}",
+                        ]
+                        let .Some((_,font)) = ui_try_read_first(cands) else {
+                            return .Err("Missing UI font '${target}'")
+                        }
+                        font_files.push((alias.clone(),move font))
+                    }
+                }
+            } else if keys[i] == "images" {
+                if values[i] is .Object { keys: ikeys, values: ivals } {
+                    let in_n = std.num.min(ikeys.len(), ivals.len())
+                    for ii in 0u64..in_n {
+                        let alias = ikeys[ii]
+                        let target = match ivals[ii].as_str() { .Some(s) => s, .None => continue }
+                        if assets.get_view(target) is .Some(asset) {
+                            if !art.is_plain_name(asset.source) || !art.is_plain_name(asset.digest) {
+                                return .Err("Invalid UI image reference '${target}'")
+                            }
+                            let raw = asset_bytes(project_root,asset)?
+                            image_files.push((alias.clone(),asset.format.clone(),move raw))
+                            continue
+                        }
+                        let mapped = asset_files.get_cloned(target) ?? target.clone()
+                        if !art.is_plain_name(mapped) || !art.is_plain_name(target) {
+                            return .Err("Invalid UI image path '${mapped}'")
+                        }
+                        let cands: [str;5] = [
+                            "${ui_dir}/${mapped}", "${project_root}/${mapped}",
+                            "${project_root}/assets/${mapped}", "${project_root}/assets/images/${mapped}",
+                            "${ui_dir}/${target}",
+                        ]
+                        let .Some((path,raw)) = ui_try_read_first(cands) else {
+                            return .Err("Missing UI image '${target}'")
+                        }
+                        image_files.push((alias.clone(),ui_file_ext_lower(path),move raw))
+                    }
+                }
+            }
+        }
+    }
+
+    // Standalone fixtures can address local files by stem. Never cook
+    // unreferenced files into a live project's UI identity.
+    if !authored && (try std.sys.Fs.list(ui_dir)) is .Ok(entries) {
+        let names = pe_codec.SortedMap.new<bool>()
+        for e in entries { let _ = names.insert(e.name.clone(),true) }
+        for fname in names.keys_cloned() {
+            let ext = ui_file_ext_lower(fname)
+            let stem = ui_stem(fname)
+            if ui_is_font_ext(ext) && !ui_has_font_name(font_files.view_of(),stem) {
+                if (try std.sys.Fs.read("${ui_dir}/${fname}")) is .Ok(fb) {
+                    if interface.SfntInfo.collection_count(fb.view_of())>0u32 {
+                        font_files.push((stem,move fb))
+                    }
+                }
+            } else if ui_is_image_ext(ext) && !ui_has_image_name(image_files.view_of(),stem) {
+                if (try std.sys.Fs.read("${ui_dir}/${fname}")) is .Ok(ib) {
+                    image_files.push((stem,ext,move ib))
+                }
+            }
+        }
+    }
+
+    let font_source = ui_dir.clone()
+    if !ui_has_font_name(font_files.view_of(),"system") {
+        let (fpath,fbytes) = load_system_font_bytes(home)?
+        font_source = fpath
+        font_files.push(("system",move fbytes))
+    }
+    for i in 1u64..font_files.len() {
+        if font_files[i].0=="system" { font_files.swap(0u64,i); break }
+    }
+
+    let pkg = interface.Package.from_project_assets(
+        config_json,
+        css_src,
+        move code,
+        move font_files,
+        image_files.view_of(),
+        true,
+    ) catch { e => return .Err("Package.from_project_assets failed for '${project_root}': ${e.message()}") }
+
+    .Ok((move pkg, css_src, font_source))
+}
+
+priv fn u8_clamp_f32(v: f32) -> u8 {
+    let x = pe_math.f32_clamp(v, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32
+    pe_math.f32_clamp(x, 0.0f32, 255.0f32).to_u8()
+}
+
+priv fn alpha_blend_px(mut dst: Vec<u8>, off: u64, sr: f32, sg: f32, sb: f32, sa: f32) {
+    if sa <= 0.001f32 { return }
+    let dr = dst[off].to_f32() / 255.0f32
+    let dg = dst[off + 1u64].to_f32() / 255.0f32
+    let db = dst[off + 2u64].to_f32() / 255.0f32
+    let da = dst[off + 3u64].to_f32() / 255.0f32
+    let out_a = sa + da * (1.0f32 - sa)
+    if out_a <= 0.0001f32 { return }
+    let out_r = (sr * sa + dr * da * (1.0f32 - sa)) / out_a
+    let out_g = (sg * sa + dg * da * (1.0f32 - sa)) / out_a
+    let out_b = (sb * sa + db * da * (1.0f32 - sa)) / out_a
+    dst[off] = u8_clamp_f32(out_r)
+    dst[off + 1u64] = u8_clamp_f32(out_g)
+    dst[off + 2u64] = u8_clamp_f32(out_b)
+    dst[off + 3u64] = u8_clamp_f32(out_a)
+}
+
+/// Rasterizes prepared `interface.Atlas` quads + uploaded image/glyph patches into a tight
+/// transparent-background `width x height` RGBA8 overlay buffer (used for `interface: "layer"`
+/// and alpha-composited onto beauty frames for `interface: "composite"`).
+pub fn rasterize_ui_atlas_rgba8(atlas: interface.Atlas, width: u32, height: u32) -> Vec<u8> {
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    let out = Vec.filled<u8>(w64 * h64 * 4u64, 0u8)
+    if w64 == 0u64 || h64 == 0u64 { return out }
+
+    let img_w = atlas.size[0u64].to_u64()
+    let img_h = atlas.size[1u64].to_u64()
+    let img_atlas = Vec.filled<u8>(img_w * img_h * 4u64, 0u8)
+
+    // Materialize image patches (4 B/texel) and locate glyph patches (1 B/texel on page 0..N)
+    let glyph_pages = Vec.new<Vec<u8>>()
+    for pi in 0u64..atlas.patches.len() {
+        let p = atlas.patches[pi]
+        let ox = p.origin[0u64].to_u64()
+        let oy = p.origin[1u64].to_u64()
+        let pw = p.size[0u64].to_u64()
+        let ph = p.size[1u64].to_u64()
+        match p.page {
+            .None => {
+                for py in 0u64..ph {
+                    if oy + py >= img_h { continue }
+                    for px in 0u64..pw {
+                        if ox + px >= img_w { continue }
+                        let s = (py * pw + px) * 4u64
+                        let d = ((oy + py) * img_w + (ox + px)) * 4u64
+                        if s + 3u64 < p.pixels.len() && d + 3u64 < img_atlas.len() {
+                            img_atlas[d] = p.pixels[s]
+                            img_atlas[d + 1u64] = p.pixels[s + 1u64]
+                            img_atlas[d + 2u64] = p.pixels[s + 2u64]
+                            img_atlas[d + 3u64] = p.pixels[s + 3u64]
+                        }
+                    }
+                }
+            }
+            .Some(pg) => {
+                let gedge = interface.GLYPH_PAGE.to_u64()
+                while glyph_pages.len() <= pg {
+                    glyph_pages.push(Vec.filled<u8>(gedge * gedge, 0u8))
+                }
+                for py in 0u64..ph {
+                    if oy + py >= gedge { continue }
+                    for px in 0u64..pw {
+                        if ox + px >= gedge { continue }
+                        let s = py * pw + px
+                        let d = (oy + py) * gedge + (ox + px)
+                        if s < p.pixels.len() {
+                            glyph_pages[pg][d] = p.pixels[s]
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let gedge_f = interface.GLYPH_PAGE.to_f32()
+    for qi in 0u64..atlas.quads.len() {
+        let rows = atlas.quads[qi].to_rows()
+        let rect = rows[0u64]   // x, y, w, h
+        let tx = rows[1u64][2u64]
+        let ty = rows[2u64][2u64]
+        let clip = rows[3u64]   // cx, cy, cw, ch
+        let spr = rows[4u64]    // su, sv, sw, sh
+        let fill = rows[5u64]   // r, g, b, a
+        let edge = rows[6u64]   // r, g, b, a
+        let shp = rows[7u64]    // radius, border_w, kind, page
+
+        let qx0 = rect[0u64] + tx
+        let qy0 = rect[1u64] + ty
+        let qw = rect[2u64]
+        let qh = rect[3u64]
+        if qw <= 0.0f32 || qh <= 0.0f32 { continue }
+
+        let c_x0 = pe_math.f32_max(0.0f32, pe_math.f32_max(qx0, clip[0u64]))
+        let c_y0 = pe_math.f32_max(0.0f32, pe_math.f32_max(qy0, clip[1u64]))
+        let c_x1 = pe_math.f32_min(width.to_f32(), pe_math.f32_min(qx0 + qw, clip[0u64] + clip[2u64]))
+        let c_y1 = pe_math.f32_min(height.to_f32(), pe_math.f32_min(qy0 + qh, clip[1u64] + clip[3u64]))
+        if c_x1 <= c_x0 || c_y1 <= c_y0 { continue }
+
+        let ix0 = std.f32.floor(c_x0).to_u64()
+        let iy0 = std.f32.floor(c_y0).to_u64()
+        let ix1 = std.num.min(std.f32.ceil(c_x1).to_u64(), w64)
+        let iy1 = std.num.min(std.f32.ceil(c_y1).to_u64(), h64)
+
+        let kind = shp[2u64]
+        let border_w = shp[1u64]
+        let page_f = shp[3u64]
+        let gedge_u = interface.GLYPH_PAGE.to_u64()
+
+        for y in iy0..iy1 {
+            let fy = (y.to_f32() + 0.5f32 - qy0) / qh
+            for x in ix0..ix1 {
+                let fx = (x.to_f32() + 0.5f32 - qx0) / qw
+                let off = (y * w64 + x) * 4u64
+                if kind >= 3.5f32 {
+                    // Real TrueType glyph coverage quad from glyph page atlas
+                    let pg = if page_f >= 0.0f32 { page_f.to_u64() } else { 0u64 }
+                    if pg < glyph_pages.len() {
+                        let gx = pe_math.f32_clamp((spr[0u64] + fx * spr[2u64]) * gedge_f, 0.0f32, gedge_f - 1.0f32).to_u64()
+                        let gy = pe_math.f32_clamp((spr[1u64] + fy * spr[3u64]) * gedge_f, 0.0f32, gedge_f - 1.0f32).to_u64()
+                        let cov = glyph_pages[pg][gy * gedge_u + gx].to_f32() / 255.0f32
+                        if cov > 0.002f32 {
+                            alpha_blend_px(mut out, off, fill[0u64], fill[1u64], fill[2u64], fill[3u64] * cov)
+                        }
+                    }
+                } else if kind >= 0.5f32 && kind < 1.5f32 && img_w > 0u64 && img_h > 0u64 {
+                    // Real PNG/SVG image quad sampled from image atlas
+                    let tx_i = pe_math.f32_clamp((spr[0u64] + fx * spr[2u64]) * img_w.to_f32(), 0.0f32, (img_w - 1u64).to_f32()).to_u64()
+                    let ty_i = pe_math.f32_clamp((spr[1u64] + fy * spr[3u64]) * img_h.to_f32(), 0.0f32, (img_h - 1u64).to_f32()).to_u64()
+                    let s = (ty_i * img_w + tx_i) * 4u64
+                    let sr = (img_atlas[s].to_f32() / 255.0f32) * fill[0u64]
+                    let sg = (img_atlas[s + 1u64].to_f32() / 255.0f32) * fill[1u64]
+                    let sb = (img_atlas[s + 2u64].to_f32() / 255.0f32) * fill[2u64]
+                    let sa = (img_atlas[s + 3u64].to_f32() / 255.0f32) * fill[3u64]
+                    alpha_blend_px(mut out, off, sr, sg, sb, sa)
+                } else {
+                    // Panel / border quad
+                    let lx = x.to_f32() + 0.5f32 - qx0
+                    let ly = y.to_f32() + 0.5f32 - qy0
+                    let on_border = border_w > 0.0f32 && (lx < border_w || lx > qw - border_w || ly < border_w || ly > qh - border_w)
+                    if on_border && edge[3u64] > 0.001f32 {
+                        alpha_blend_px(mut out, off, edge[0u64], edge[1u64], edge[2u64], edge[3u64])
+                    } else if fill[3u64] > 0.001f32 {
+                        alpha_blend_px(mut out, off, fill[0u64], fill[1u64], fill[2u64], fill[3u64])
+                    }
+                }
+            }
+        }
     }
     out
 }
 
+/// Alpha-composites a transparent RGBA8 UI layer over a beauty RGBA8 framebuffer in place.
+pub fn composite_rgba8_over(mut dst: Vec<u8>, src: [u8]) {
+    let n = std.num.min(dst.len(), src.len()) / 4u64
+    for i in 0u64..n {
+        let off = i * 4u64
+        let sa = src[off + 3u64].to_f32() / 255.0f32
+        if sa <= 0.001f32 { continue }
+        let sr = src[off].to_f32() / 255.0f32
+        let sg = src[off + 1u64].to_f32() / 255.0f32
+        let sb = src[off + 2u64].to_f32() / 255.0f32
+        alpha_blend_px(mut dst, off, sr, sg, sb, sa)
+    }
+}
+
 // ---------------------------------------------------------------------------
-// `interface` Vertical Slice (CSS + Flexbox/Grid + TTF Outline + PUI0001 + UiDraw)
+// `interface` Vertical Slice (Real Project UI + Real TTF + PNG/SVG + PUI0001)
 // ---------------------------------------------------------------------------
 
 pub struct InterfaceSliceReport {
@@ -251,32 +498,52 @@ pub struct InterfaceSliceReport {
     pub patch_count: u64
     pub pui_bytes: u64
     pub draw_list_blake3: str
+    pub font_count: u64
+    pub image_count: u64
+    pub font_source: str
 }
 
-pub fn run_interface_vertical_slice() -> Result<(InterfaceSliceReport, Vec<interface.UiDraw>), str> {
-    let css = "
-        screen { width: 100%; height: 100%; padding: 16px; gap: 12px; background: linear-gradient(90deg, #102030, #405060); }
-        text { font-size: 20px; font-weight: 700; color: #ffffff; text-shadow: 2px 2px 3px #000000cc; }
-        panel.card { width: 200px; height: 80px; border-radius: 10px; border: 2px solid #80a0ff; background: #1e242c; }
-    "
-    let pkg = interface.Package.empty()
-    pkg.sheet = interface.Sheet.parse(css) catch { e => return .Err(e.message()) }
-    pkg.fonts.add("system", build_synthetic_ttf()) catch { e => return .Err(e.message()) }
-    let px = Vec.filled<u8>(16u64 * 16u64 * 4u64, 200u8)
-    let img_asset = interface.ImageAsset.new("icon", [16u32, 16u32], move px) catch { e => return .Err(e.message()) }
-    pkg.add_image(move img_asset) catch { e => return .Err(e.message()) }
-    pkg.refresh_digest()
+/// Loads real UI from `project_root`, roundtrips through `PUI0001`, lays out a real HUD tree
+/// with full-alphabet text & project image assets, and rasterizes the UI overlay layer.
+pub fn run_project_interface_slice(
+    project_root: str,
+    title_text: str,
+    viewport: interface.Viewport,
+    home: Option<str> = .None,
+) -> Result<(InterfaceSliceReport, Vec<interface.UiDraw>, Vec<u8>), str> needs { std.sys.Fs } {
+    let (pkg, css_src, font_source) = load_project_ui_package(project_root, home)?
+    let font_count = pkg.fonts.faces.len()
+    let image_count = pkg.images.len()
+    let first_img = if image_count > 0u64 { pkg.images[0u64].name.clone() } else { "" }
 
-    let encoded = pkg.encode_pui(css) catch { e => return .Err(e.message()) }
+    let encoded = pkg.encode_pui(css_src) catch { e => return .Err(e.message()) }
     let pui_len = encoded.len()
     let reopened = interface.Package.open_pui(encoded.view_of()) catch { e => return .Err(e.message()) }
 
     let surf = interface.Surface.new(move reopened)
-    let title = interface.Piece.element("text", interface.j_set(interface.j_empty_obj(), "id", interface.j_str("hdr")), "AW HI OW", Vec.new<interface.Piece>())
-    let img = interface.Piece.element("image", interface.j_set(interface.j_set(interface.j_empty_obj(), "id", interface.j_str("pic")), "src", interface.j_str("icon")), "", Vec.new<interface.Piece>())
-    let card = interface.Piece.element("panel", interface.j_set(interface.j_set(interface.j_empty_obj(), "id", interface.j_str("c1")), "class", interface.j_str("card")), "", [move title, move img])
+    let children = Vec.new<interface.Piece>()
+    children.push(interface.Piece.element(
+        "text",
+        interface.j_set(interface.j_empty_obj(), "id", interface.j_str("hdr")),
+        title_text,
+        Vec.new<interface.Piece>(),
+    ))
+    if !first_img.is_empty() {
+        children.push(interface.Piece.element(
+            "image",
+            interface.j_set(interface.j_set(interface.j_empty_obj(), "id", interface.j_str("pic")), "src", interface.j_str(first_img)),
+            "",
+            Vec.new<interface.Piece>(),
+        ))
+    }
+    let card = interface.Piece.element(
+        "panel",
+        interface.j_set(interface.j_set(interface.j_empty_obj(), "id", interface.j_str("c1")), "class", interface.j_str("card")),
+        "",
+        move children,
+    )
     let scr = interface.Piece.element("screen", interface.j_set(interface.j_empty_obj(), "id", interface.j_str("s0")), "", [move card])
-    surf.update_pieces([move scr], interface.Viewport.default(), 0.0f32, .None) catch { e => return .Err(e.message()) }
+    surf.update_pieces([move scr], viewport, 0.0f32, .None) catch { e => return .Err(e.message()) }
 
     let atlas = interface.Atlas.from_package(surf.package) catch { e => return .Err(e.message()) }
     atlas.prepare_tree(surf.package, surf.tree, .None, .All) catch { e => return .Err(e.message()) }
@@ -286,6 +553,7 @@ pub fn run_interface_vertical_slice() -> Result<(InterfaceSliceReport, Vec<inter
     let p_count = atlas.patches.len()
     let quads_out = Vec.with_capacity<interface.UiDraw>(q_count)
     for i in 0u64..q_count { quads_out.push(atlas.quads[i]) }
+    let layer_rgba = rasterize_ui_atlas_rgba8(atlas, viewport.size[0u64].to_u32(), viewport.size[1u64].to_u32())
 
     .Ok((
         InterfaceSliceReport {
@@ -293,6 +561,69 @@ pub fn run_interface_vertical_slice() -> Result<(InterfaceSliceReport, Vec<inter
             patch_count: p_count
             pui_bytes: pui_len
             draw_list_blake3: d_hex
+            font_count
+            image_count
+            font_source
+        },
+        move quads_out,
+        move layer_rgba,
+    ))
+}
+
+/// Runs the stock desktop interface vertical slice using REAL project UI assets (`tests/fixtures/folio.ui`
+/// with real `Hack-Regular.ttf`, `frame.png`, `mark.svg`, `game.css`, `game.jsx`, or real OS system font) —
+/// NEVER a synthetic 8-letter font stub!
+pub fn run_interface_vertical_slice() -> Result<(InterfaceSliceReport, Vec<interface.UiDraw>), str> needs { std.sys.Fs } {
+    let folio_roots: [str; 2] = ["tests/fixtures/folio.ui", "../tests/fixtures/folio.ui"]
+    for i in 0u64..2u64 {
+        if fs_try_read_text("${folio_roots[i]}/config.json") is .Some(_) {
+            let (rep, quads, _) = run_project_interface_slice(
+                folio_roots[i],
+                "Travelling archive 0123456789",
+                interface.Viewport.default(),
+            )?
+            return .Ok((move rep, move quads))
+        }
+    }
+
+    // Fallback when running outside repo root: load real OS system TrueType/OpenType font
+    let (font_path, font_bytes) = load_system_font_bytes()?
+    let css = "
+        screen { width: 100%; height: 100%; padding: 16px; gap: 12px; background: linear-gradient(90deg, #102030, #405060); }
+        text { font-size: 20px; font-weight: 700; color: #ffffff; text-shadow: 2px 2px 3px #000000cc; }
+        panel.card { width: 320px; height: 96px; border-radius: 10px; border: 2px solid #80a0ff; background: #1e242c; }
+    "
+    let cfg = std.json.Value.parse("{\"version\":1}") catch { std.json.Bad { .. } => return .Err("invalid default UI config") }
+    let fonts = Vec.new<(str, Vec<u8>)>()
+    fonts.push(("system", move font_bytes))
+    let no_imgs: [(str, str, Vec<u8>); 0] = []
+    let pkg = interface.Package.from_project_assets(cfg, css, Vec.new<u8>(), move fonts, no_imgs, true) catch {
+        e => return .Err(e.message())
+    }
+    let encoded = pkg.encode_pui(css) catch { e => return .Err(e.message()) }
+    let pui_len = encoded.len()
+    let reopened = interface.Package.open_pui(encoded.view_of()) catch { e => return .Err(e.message()) }
+    let surf = interface.Surface.new(move reopened)
+    let title = interface.Piece.element("text", interface.j_set(interface.j_empty_obj(), "id", interface.j_str("hdr")), "PsychoEngine HUD 0123456789", Vec.new<interface.Piece>())
+    let card = interface.Piece.element("panel", interface.j_set(interface.j_set(interface.j_empty_obj(), "id", interface.j_str("c1")), "class", interface.j_str("card")), "", [move title])
+    let scr = interface.Piece.element("screen", interface.j_set(interface.j_empty_obj(), "id", interface.j_str("s0")), "", [move card])
+    surf.update_pieces([move scr], interface.Viewport.default(), 0.0f32, .None) catch { e => return .Err(e.message()) }
+    let atlas = interface.Atlas.from_package(surf.package) catch { e => return .Err(e.message()) }
+    atlas.prepare_tree(surf.package, surf.tree, .None, .All) catch { e => return .Err(e.message()) }
+    let d_hex = interface.digest_ui_draws(atlas.quads.view_of(), atlas.panels.view_of())
+    let q_count = atlas.quads.len()
+    let p_count = atlas.patches.len()
+    let quads_out = Vec.with_capacity<interface.UiDraw>(q_count)
+    for i in 0u64..q_count { quads_out.push(atlas.quads[i]) }
+    .Ok((
+        InterfaceSliceReport {
+            quad_count: q_count
+            patch_count: p_count
+            pui_bytes: pui_len
+            draw_list_blake3: d_hex
+            font_count: 1u64
+            image_count: 0u64
+            font_source: font_path
         },
         move quads_out,
     ))
@@ -822,7 +1153,9 @@ pub fn StockRenderHost.execute_frame(
     let next_frame = fg.frames_executed + 1u32
 
     if fg.targets is .None {
-        device.configure_surface(w, h, pe_gpu_abi.FMT_BGRA8UNORM, 0u32)
+        if !fg.config.headless_readback {
+            device.configure_surface(w, h, pe_gpu_abi.FMT_BGRA8UNORM, 0u32)
+        }
         let tgts = pe_render.RenderGraphTargets.create(mut device, w, h, fg.config.headless_readback) catch {
             e => fail pe_plugin.PluginError.GpuFailed { inner: e }
         }
@@ -964,20 +1297,41 @@ pub fn digest_cmd_stream_words(words: [u32]) -> str {
     pe_codec.digest(bytes.view_of())
 }
 
-/// Runs Wave 3A `pe_render.FullRenderer` (`global.wgsl::Frame`, VisBuffer, 5 cascades,
-/// 3D froxels, GI probes, TSR, glossy, volumetric medium, particles, debug draw, and real
-/// `interface` UI quads + 256B readback) deterministically!
+/// Shipping-player Wave 3A 9-stage GPU frame slice (strictly EXCLUDES authoring-only `PathTracerPipelines`
+/// so ZERO path-tracer WGSL kernels ever ship inside `target/native/psychoengine-player`, matching
+/// `targets/player-web/src/stock_runtime.blood` bit-for-bit!).
 pub fn run_wave3_full_pipeline_slice(
     width: u32,
     height: u32,
     ui_quads: [interface.UiDraw],
     tick: u32,
 ) -> Result<pe_render.FullFrameDigest, str> {
+    let tier = pe_render.QualityTier.Standard
+    let budgets = pe_render.resolve_render_budgets(tier, pe_render.BudgetOverrides.none(), 8192u32)
+    let compact = tier.is_compact()
     let dev = pe_gpu_abi.GpuDevice.new(width, height, 1u64)
     let cam = pe_render.CameraState.default(width, height)
-    let fr = pe_render.FullRenderer.new(width, height, .Standard, true)
-    fr.debug_list.add_box(pe_math.Vec3.zero(), pe_math.Vec3.one(), pe_math.Quat.identity(), 2.0f32, pe_math.Vec4.one(), false)
-    fr.particle_state.particles.push(pe_render.ParticleGpu.new(pe_math.Vec3.unit_y(), pe_math.Vec3.unit_y(), 0.25f32, pe_math.Vec4.one(), 0u32))
+    let graph = pe_render.FrameGraph.new(pe_render.FrameGraphConfig {
+        width, height, headless_readback: true
+        enable_shadow_pass: true, enable_transparent_pass: true, enable_ui_pass: true
+    })
+    let clusters = pe_render.LightClusters.new()
+    let probe_field = pe_render.ProbeField.new(compact)
+    let skin_palette = pe_render.SkinPalette.new(64u64)
+    let particle_state = pe_render.ParticleSystemState.new(pe_render.ParticleLook.default())
+    let debug_list = pe_render.DebugDrawList.new(512u64)
+    let shadow_caches: [pe_render.CascadeCache; 5] = [
+        pe_render.CascadeCache.new(), pe_render.CascadeCache.new(), pe_render.CascadeCache.new(),
+        pe_render.CascadeCache.new(), pe_render.CascadeCache.new(),
+    ]
+    let shadow_policy = pe_render.ShadowPolicy {}
+    let grading = pe_render.DisplayGrading.default()
+    let optics = pe_render.OpticsParams.default()
+    let exposure = pe_render.AutoExposureParams.default()
+    let occlusion = pe_render.OcclusionParams.for_tier(tier)
+
+    debug_list.add_box(pe_math.Vec3.zero(), pe_math.Vec3.one(), pe_math.Quat.identity(), 2.0f32, pe_math.Vec4.one(), false)
+    particle_state.particles.push(pe_render.ParticleGpu.new(pe_math.Vec3.unit_y(), pe_math.Vec3.unit_y(), 0.25f32, pe_math.Vec4.one(), 0u32))
 
     let cands: [pe_render.CullCandidate; 3] = [
         pe_render.CullCandidate { instance_id: 1u32, mesh_id: 1u32, material_id: 1u32, index_count: 36u32, first_index: 0u32, base_vertex: 0i32, center: pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), radius: 1.5f32, fine_threshold_px: 20.0f32, casts_shadow: true },
@@ -988,9 +1342,307 @@ pub fn run_wave3_full_pipeline_slice(
         pe_render.FroxelLight { x: 0.0f32, y: 2.0f32, z: 0.0f32, radius: 12.0f32, power: 600.0f32 },
         pe_render.FroxelLight { x: -4.0f32, y: 3.0f32, z: -3.0f32, radius: 10.0f32, power: 400.0f32 },
     ]
-    let dt: f32 = 1.0f32 / 60.0f32
-    let d = fr.execute_full_frame(mut dev, mut cam, cands, lights, ui_quads, tick.to_f32() * dt, dt, tick, true) catch {
-        _ => return .Err("FullRenderer.execute_full_frame failed")
+
+    dev.begin_frame()
+    graph.journal.clear()
+    let next_frame = 1u32
+    dev.configure_surface(width, height, pe_gpu_abi.FMT_BGRA8UNORM, 0u32)
+    let tgts = match try pe_render.RenderGraphTargets.create(mut dev, width, height, true) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("RenderGraphTargets.create failed")
     }
-    .Ok(move d)
+    let pipes = match try pe_render.OpaquePipelines.create(mut dev) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("OpaquePipelines.create failed")
+    }
+    let vis = match try pe_render.VisBufferPipelines.create(mut dev, pipes.frame_buf, width, height, 64u32) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("VisBufferPipelines.create failed")
+    }
+    let refinement = match try pe_render.RefinementPipelines.create(mut dev, pipes.frame_buf) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("RefinementPipelines.create failed")
+    }
+    let scene_order = match try pe_render.SceneOrderStages.create(mut dev, pipes.frame_buf) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("SceneOrderStages.create failed")
+    }
+    let skin = match try pe_render.SkinPass.create(mut dev, pipes.frame_buf, 64u32) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("SkinPass.create failed")
+    }
+    let shadows = match try pe_render.ShadowPipelines.create(mut dev, pipes.frame_pipe_layout.id, 512u32, 1024u32) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("ShadowPipelines.create failed")
+    }
+    let probes = match try pe_render.ProbePipelines.create(mut dev, pipes.frame_buf, probe_field.total_probes) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("ProbePipelines.create failed")
+    }
+    let glossy = match try pe_render.GlossyPipelines.create(mut dev, pipes.frame_buf, width, height, .Apart) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("GlossyPipelines.create failed")
+    }
+    let medium = match try pe_render.VolumetricMediumGrid.create(mut dev, pipes.frame_buf, tier) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("VolumetricMediumGrid.create failed")
+    }
+    let particles = match try pe_render.ParticlePipelines.create(mut dev, pipes.frame_buf, 256u32) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("ParticlePipelines.create failed")
+    }
+    let post = match try pe_render.PostProcessPipelines.create(mut dev, pipes.frame_buf) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("PostProcessPipelines.create failed")
+    }
+    let debug = match try pe_render.DebugDrawPipelines.create(mut dev, 256u32) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("DebugDrawPipelines.create failed")
+    }
+    let ui_pipes = match try pe_render.UiOverlayPipelines.create(mut dev, 256u32, 256u32, 1u32, 256u64) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("UiOverlayPipelines.create failed")
+    }
+
+    let dt: f32 = 1.0f32 / 60.0f32
+    let time_seconds = tick.to_f32() * dt
+    let jit = pe_render.halton_jitter_ndc(next_frame, width, height, 1.0f32)
+    cam.jitter_x = jit.x
+    cam.jitter_y = jit.y
+    let fv = cam.build_frame_view(width, height, time_seconds, dt, tick, next_frame, true)
+    let (head_u, light_u, tail_u) = pe_render.build_gpu_frame_blocks(cam, fv, width, height)
+    let focus = cam.target_vec3()
+    let eye = cam.eye_vec3()
+    let focal_px = height.to_f32() / (2.0f32 * std.f32.tan(cam.fov_y_rad * 0.5f32))
+
+    let frustum = pe_render.FrustumPlanes.from_clip(fv.clip)
+    let cull_res = pe_render.cull_and_batch_instances_parallel(cands, frustum, .None, eye, focal_px, compact)
+    let cull_b3 = pe_render.digest_cull_result(cull_res)
+
+    graph.draws.clear()
+    for bi in 0u64..cull_res.batches.len() {
+        let b = cull_res.batches[bi]
+        graph.draws.push(pe_render.OpaqueDrawItem {
+            mesh_id: b.mesh_id, material_id: b.material_id
+            vertex_buf_id: 0u32, index_buf_id: 0u32
+            index_count: b.index_count, instance_count: b.instance_count
+            first_index: b.first_index, base_vertex: b.base_vertex
+            distance_sq: b.min_distance_sq
+        })
+    }
+    graph.draws.sort_front_to_back()
+
+    let cl_layout = pe_render.ClusterLayout.new(compact, true)
+    let y_slices = if compact { 1u64 } else { pe_render.CLUSTER_Y_SLICES }
+    clusters.build(cl_layout, focus, y_slices, lights)
+    let cluster_b3 = clusters.digest_blake3()
+
+    let cascades = pe_render.build_sun_cascade_set(eye, focus, fv.sun_dir, 30.0f32, budgets.sun_shadow, budgets.sun_shadow, 0.02f32)
+    head_u.sun_near = pe_render.Mat4Gpu.from_mat4(cascades.sun_near)
+    head_u.sun_far = pe_render.Mat4Gpu.from_mat4(cascades.sun_far)
+    let shadow_actions: [pe_render.CascadeAction; 5] = [.Full, .Full, .Full, .Skip, .Full]
+    for ci in 0u64..5u64 {
+        let sk = pe_render.StaticKey.new(cascades.frustums[ci].clip, fv.sun_dir, 1u64, 100u64 + ci, cull_res.visible_count)
+        let dk = pe_render.DynamicKey { hash: tick.to_u64(), count: 1u32 }
+        shadow_actions[ci] = shadow_caches[ci].decide(sk, dk, true, true, false)
+    }
+    shadow_policy.record(shadow_actions)
+
+    let scheduled_probes = probe_field.step(focus, next_frame)
+    probe_field.write_frame_uniforms(focus, mut head_u, mut tail_u)
+
+    let empty_air: [pe_render.AirCell; 0] = []
+    let (med_reach, med_on) = medium.setup(eye, empty_air, 0.002f32, 0.001f32, fv.sun_strength, lights.len().to_u32(), compact)
+    head_u.air_counts = pe_render.u32x4(0u32, lights.len().to_u32(), med_reach, if med_on { 1u32 } else { 0u32 })
+
+    let shading_mask = pe_render.default_shading_mask(tier, .Tsr)
+    let full_frame_bytes = pe_render.pack_full_global_frame_bytes(
+        head_u, light_u, tail_u, cascades, clusters, shading_mask,
+        grading.pack_display_5(),
+        optics.optics_vec4(),
+        exposure.to_vec4(),
+        optics.motion_vec4(),
+        occlusion.to_vec4(),
+        pe_render.u32x4_zero(),
+    )
+    let frame_u_b3 = pe_codec.digest(full_frame_bytes.view_of())
+
+    let q = dev.queue()
+    let u_bytes = std.pod.to_bytes<pe_render.FrameUniforms>(head_u)
+    if (try q.write_buffer(mut dev, pipes.frame_buf, 0u32, u_bytes.view_of())).is_err() {
+        return .Err("write_buffer frame uniforms failed")
+    }
+    if !skin_palette.joints.is_empty() {
+        let _ = try skin_palette.upload(mut dev, skin.joint_buf)
+    }
+
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    let present_view_id: u32 = match tgts.present_view { .Some(pv) => pv.id, .None => 0u32 }
+
+    pe_render.encode_refinement_cut(refinement, mut enc, 64u32, 4u32)
+    pe_render.encode_scene_order_compaction(scene_order, mut enc, 32u32)
+    pe_render.encode_visbuffer_compute(vis, mut enc, 8u32)
+    pe_render.encode_probe_update(probes, mut enc, scheduled_probes)
+    pe_render.encode_volumetric_medium(medium, mut enc)
+    graph.journal.record_stage(pe_render.GraphStage.PreCompute.name())
+
+    let _ = pe_render.encode_sun_shadow_passes(shadows, pipes, graph.draws, shadow_actions, mut enc)
+    graph.journal.record_stage(pe_render.GraphStage.Shadow.name())
+
+    pe_render.encode_depth_prepass(pipes, graph.draws, mut enc, tgts.hdr_view.id, tgts.depth_view.id, width, height)
+    graph.journal.record_stage(pe_render.GraphStage.Prepass.name())
+
+    pe_render.encode_opaque_pass(pipes, graph.draws, mut enc, tgts.hdr_view.id, tgts.depth_view.id, width, height)
+    pe_render.encode_visbuffer_resolve(vis, mut enc, tgts.hdr_view.id, tgts.depth_view.id)
+    pe_render.encode_glossy_reflections(glossy, mut enc, tgts.hdr_view.id, width, height)
+    pe_render.encode_skin_diffusion_pass(skin, mut enc, tgts.hdr_view.id, width, height)
+    graph.journal.record_stage(pe_render.GraphStage.Opaque.name())
+
+    graph.journal.record_stage(pe_render.GraphStage.Water.name())
+
+    let p_count = particle_state.particles.len().to_u32()
+    pe_render.encode_particles(particles, mut enc, if p_count > 0u32 { p_count } else { 16u32 }, tgts.hdr_view.id, tgts.depth_view.id, width, height)
+    graph.journal.record_stage(pe_render.GraphStage.Transparent.name())
+
+    pe_render.encode_post_compute_passes(post, mut enc, width, height, tier.lens_effects())
+    pe_render.encode_post_present_pass(pipes, mut enc, present_view_id, width, height)
+    graph.journal.record_stage(pe_render.GraphStage.PostProcess.name())
+
+    let dbg_n = debug_list.marks.len().to_u32()
+    pe_render.encode_debug_draw(debug, mut enc, dbg_n, present_view_id, width, height)
+    graph.journal.record_stage(pe_render.GraphStage.Overlay.name())
+
+    let ui_view = pe_render.UiOverlayView.screen_default(width, height, tgts.depth_view.id)
+    let empty_panels: [interface.UiDraw; 0] = []
+    if (try pe_render.encode_ui_overlay(ui_pipes, mut dev, mut enc, present_view_id, ui_view, ui_quads, empty_panels, false, false)).is_err() {
+        return .Err("encode_ui_overlay failed")
+    }
+    graph.journal.record_stage(pe_render.GraphStage.Ui.name())
+
+    if tgts.present_tex is .Some(pt) && tgts.readback_buf is .Some(rb) && tgts.readback_plan is .Some(plan) {
+        let _ = try enc.copy_texture_to_buffer(pt, 0u32, rb, 0u32, plan.layout)
+        enc.request_readback(next_frame, rb, 0u32, plan.stripe_bytes.to_u32())
+    }
+
+    let fence = match try q.submit(mut dev, enc) {
+        .Ok(f) => f
+        .Err(_) => return .Err("queue submit failed")
+    }
+    let _ = dev.complete_fence(fence)
+    graph.frames_executed = next_frame
+    let hdr = dev.finish_frame()
+    let cmd_b3 = digest_cmd_stream_words(dev.stream.cmds.view_of())
+
+    .Ok(pe_render.FullFrameDigest {
+        frame: next_frame
+        cmd_count: hdr.cmd_count
+        draw_calls: hdr.draw_calls
+        compute_dispatches: hdr.compute_dispatches
+        readback_count: hdr.readback_count
+        frame_uniform_blake3: frame_u_b3
+        cluster_blake3: cluster_b3
+        cull_blake3: cull_b3
+        cmd_stream_blake3: cmd_b3
+        readback_blake3: ""
+        stages_json: graph.describe_json()
+    })
+}
+
+/// Encodes a real hardware-executable multi-pass `pe_gpu_abi` command stream (compute shader
+/// dispatch + offscreen RGBA8 render pass + 256B row-aligned `MapRead`) suitable for direct
+/// submission via `NativeGpuBackend.dispatch_frame` -> `WgpuRaw.execute_stream`.
+pub fn build_gpu_verified_frame(
+    width: u32,
+    height: u32,
+    tick: u32,
+    readback_req_id: u32,
+) -> Result<(pe_gpu_abi.FrameHeader, pe_gpu_abi.GpuDevice, gpu.RowLayout), str> {
+    let dev = pe_gpu_abi.GpuDevice.new(width, height, tick.to_u64() + 1u64)
+    dev.begin_frame()
+    let .Some(row_layout) = gpu.RowLayout.new(width, height, 4u32, gpu.WEBGPU_ROW_ALIGN) else {
+        return .Err("invalid dimensions for build_gpu_verified_frame")
+    }
+    let aligned_total = row_layout.total_bytes()
+    let cs_wgsl = "struct Params { tick: u32, width: u32, height: u32, pad: u32 };\n@group(0) @binding(0) var<uniform> p: Params;\n@group(0) @binding(1) var<storage, read_write> acc: array<vec4<f32>>;\n@compute @workgroup_size(64) fn cs_step(@builtin(global_invocation_id) gid: vec3<u32>) {\n  let i = gid.x;\n  if (i >= 64u) { return; }\n  let t = f32(p.tick) * 0.15 + f32(i) * 0.05;\n  acc[i] = vec4<f32>(0.5 + 0.45 * sin(t), 0.5 + 0.45 * cos(t * 0.7), 0.25 + 0.5 * sin(t * 1.3), 1.0);\n}\n"
+    let rs_wgsl = "struct Params { tick: u32, width: u32, height: u32, pad: u32 };\n@group(0) @binding(0) var<uniform> p: Params;\n@group(0) @binding(1) var<storage, read> acc: array<vec4<f32>>;\nstruct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };\n@vertex fn vs_main(@builtin(vertex_index) vi: u32) -> VOut {\n  var pts = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));\n  let q = pts[vi];\n  var o: VOut;\n  o.pos = vec4<f32>(q, 0.0, 1.0);\n  o.uv = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);\n  return o;\n}\n@fragment fn fs_main(i: VOut) -> @location(0) vec4<f32> {\n  let base_i = min(u32(clamp(i.uv.x, 0.0, 0.999) * 64.0), 63u);\n  let idx = (base_i + (p.tick % 64u)) % 64u;\n  let c = acc[idx];\n  let v = clamp(i.uv.y, 0.0, 1.0);\n  return vec4<f32>(mix(c.r, 0.15 + 0.75 * v, 0.35), mix(c.g, 0.20 + 0.65 * i.uv.x, 0.35), mix(c.b, 0.85 - 0.5 * v, 0.35), 1.0);\n}\n"
+
+    let hdr_res = try {
+        let u_buf = dev.create_buffer("verified_params", gpu.BufferDesc {
+            size: 16u64
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+        })?
+        let s_buf = dev.create_buffer("verified_acc", gpu.BufferDesc {
+            size: 1024u64
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST)
+        })?
+        let tex = dev.create_texture(gpu.TextureDesc {
+            width, height, format: .Rgba8Unorm
+            usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC)
+        }, 1u32)?
+        let tv = dev.create_texture_view(tex, 0u32, 1u32, 0u32)?
+        let rb = dev.create_buffer("verified_rb", gpu.BufferDesc {
+            size: aligned_total
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
+        })?
+        let cs_mod = dev.create_shader_module("verified_cs", cs_wgsl)?
+        let rs_mod = dev.create_shader_module("verified_rs", rs_wgsl)?
+        let cs_pipe = dev.create_compute_pipeline(0u32, cs_mod, "cs_step", false)?
+        let rs_pipe = dev.create_render_pipeline(0u32, rs_mod, "vs_main", "fs_main", gpu.RenderPipelineDesc {
+            color_format: .Rgba8Unorm, depth_format: .None, vertex_stride: 0u32, cull: .None
+            depth_write: false, depth_compare: .Always, alpha_blend: false, samples: 1u32
+        }, false)?
+        let entries: [pe_gpu_abi.BindGroupEntry; 2] = [
+            pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: u_buf.id, offset: 0u32, size: 16u32 },
+            pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: s_buf.id, offset: 0u32, size: 1024u32 },
+        ]
+        let cs_bg = dev.create_bind_group(cs_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, entries)?
+        let rs_bg = dev.create_bind_group(rs_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, entries)?
+
+        let pbytes = Vec.with_capacity<u8>(16u64)
+        push_u32_bytes(mut pbytes, tick)
+        push_u32_bytes(mut pbytes, width)
+        push_u32_bytes(mut pbytes, height)
+        push_u32_bytes(mut pbytes, 0u32)
+        let q = dev.queue()
+        q.write_buffer(mut dev, u_buf, 0u32, pbytes.view_of())?
+
+        let enc = pe_gpu_abi.CommandEncoder.new()
+        let no_dyn: [u32; 0] = []
+        enc.begin_compute_pass("verified_cs_pass")
+        enc.set_compute_pipeline(cs_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, cs_bg, no_dyn)
+        enc.dispatch_workgroups(1u32, 1u32, 1u32)
+        enc.end_compute_pass()
+
+        enc.begin_render_pass("verified_rs_pass", pe_gpu_abi.RenderPassDesc {
+            color_view: tv.id, color_load: .Clear
+            clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+            depth_view: 0u32, depth_load: .Clear, depth_clear: 0.0f32
+        })
+        enc.set_render_pipeline(rs_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, rs_bg, no_dyn)
+        enc.set_viewport(0.0f32, 0.0f32, width.to_f32(), height.to_f32(), 0.0f32, 1.0f32)
+        enc.draw(3u32, 1u32, 0u32, 0u32)
+        enc.end_render_pass()
+
+        enc.copy_texture_to_buffer(tex, 0u32, rb, 0u32, row_layout)?
+        enc.request_readback(readback_req_id, rb, 0u32, aligned_total.to_u32())
+        let fence = q.submit(mut dev, enc)?
+        let _ = dev.complete_fence(fence)
+        dev.finish_frame()
+    }
+    match hdr_res {
+        .Ok(hdr) => .Ok((hdr, move dev, row_layout))
+        .Err(_) => .Err("failed encoding build_gpu_verified_frame")
+    }
+}
+
+test "desktop UI loads the installed faces without a project-relative fallback" {
+    let roots = desktop_font_paths(.Some("/engine"), true)
+    assert roots.len() == 3u64
+    assert roots[0u64] == "/engine/fonts/Hack-Regular.ttf"
+    for path in roots { assert path.starts_with("/engine/") }
+    let ui = desktop_font_paths(.Some("/engine"), false)
+    assert ui[0u64] == "/engine/fonts/Ubuntu-Light.ttf"
+    assert ui[1u64] == "/engine/assets/fonts/Ubuntu-Light.ttf"
 }

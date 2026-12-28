@@ -1,25 +1,228 @@
 // Pure-Venom `actions` kit rules (`kits/actions/rules.venom`, `caps: []`, `@deterministic`).
-// Bounded item reservations, ability costs, quest progress, interaction ranking, and localized
-// dialogue backed by `blood/packages/pe-kits/src/actions.blood`.
+// Bounded item reservations, ability costs/cooldowns, quest progress, 3D interaction ranking
+// (permission, radius, facing cone, line-of-sight), and localized branching dialogue.
 
 pub const VERSION: u64 = 1u64
 pub const MAX_ENTRIES: u64 = 4096u64
 pub const MAX_STEPS: u64 = 1024u64
 pub const MAX_HOLDS: u64 = 1024u64
 pub const MAX_HISTORY: u64 = 1024u64
+pub const MAX_WHOLE: u64 = 100_000_000u64
 
-@derive(Copy, Eq, Show)
-pub struct RankCandidate {
-    pub priority: i64
-    pub distance_mm: i64
-    pub reachable: bool
+@derive(std.Json)
+pub struct ItemDef {
+    pub limit: u64 = 1u64
+    pub start: u64 = 0u64
 }
 
-/// Validates a kit identifier (1..=64 ASCII `[0-9A-Za-z._-]`, not starting with `_`).
-@deterministic
-pub fn valid_id(k: str) -> bool {
+@derive(std.Json)
+pub struct Predicate {
+    pub all: Vec<str> = []
+    pub none: Vec<str> = []
+    pub items: std.Map<str, u64> = std.Map.new<str, u64>()
+}
+
+@derive(std.Json)
+pub struct InteractionRule {
+    pub radius: f64 = 0.0
+    pub minDot: Option<f64> = .None
+    pub sight: bool = false
+}
+
+@derive(std.Json)
+pub struct ActionDef {
+    pub when: Option<Predicate> = .None
+    pub cost: std.Map<str, u64> = std.Map.new<str, u64>()
+    pub give: std.Map<str, u64> = std.Map.new<str, u64>()
+    pub set: std.Map<str, bool> = std.Map.new<str, bool>()
+    pub interaction: Option<InteractionRule> = .None
+    pub permission: Option<str> = .None
+    pub once: bool = false
+    pub cooldown: u64 = 0u64
+    pub ttl: u64 = 90u64
+}
+
+@derive(std.Json)
+pub struct QuestDef {
+    pub steps: Vec<Predicate> = []
+    pub reward: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct ChoiceDef {
+    pub id: str = ""
+    pub label: str = ""
+    pub when: Option<Predicate> = .None
+    pub action: Option<str> = .None
+    pub next: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct LineDef {
+    pub text: str = ""
+    pub choices: Vec<ChoiceDef> = []
+}
+
+@derive(std.Json)
+pub struct TalkDef {
+    pub entry: str = ""
+    pub lines: std.Map<str, LineDef> = std.Map.new<str, LineDef>()
+}
+
+@derive(std.Json)
+pub struct Book {
+    pub version: u64 = VERSION
+    pub locales: std.Map<str, std.Map<str, str>> = std.Map.new<str, std.Map<str, str>>()
+    pub items: std.Map<str, ItemDef> = std.Map.new<str, ItemDef>()
+    pub flags: std.Map<str, bool> = std.Map.new<str, bool>()
+    pub actions: std.Map<str, ActionDef> = std.Map.new<str, ActionDef>()
+    pub quests: std.Map<str, QuestDef> = std.Map.new<str, QuestDef>()
+    pub dialogues: std.Map<str, TalkDef> = std.Map.new<str, TalkDef>()
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Hold {
+    pub token: u64 = 0u64
+    pub id: str = ""
+    pub target: str = ""
+    pub until: u64 = 0u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Transition {
+    pub tick: u64 = 0u64
+    pub talk: str = ""
+    pub line: str = ""
+    pub choice: str = ""
+    pub next: str = ""
+}
+
+@derive(std.Json)
+pub struct ActionState {
+    pub version: u64 = VERSION
+    pub stock: std.Map<str, u64> = std.Map.new<str, u64>()
+    pub flags: std.Map<str, bool> = std.Map.new<str, bool>()
+    pub ready: std.Map<str, u64> = std.Map.new<str, u64>()
+    pub uses: std.Map<str, u64> = std.Map.new<str, u64>()
+    pub quests: std.Map<str, u64> = std.Map.new<str, u64>()
+    pub holds: Vec<Hold> = []
+    pub serial: u64 = 0u64
+    pub talk: str = ""
+    pub line: str = ""
+    pub turn: u64 = 0u64
+    pub history: Vec<Transition> = []
+}
+
+@derive(std.Json)
+pub struct Target {
+    pub id: str = ""
+    pub action: str = ""
+    pub priority: f64 = 0.0
+    pub position: Option<Vec<f64>> = .None
+    pub observed: Option<u64> = .None
+    pub visible: bool = false
+}
+
+@derive(std.Json)
+pub struct Context {
+    pub tick: u64 = 0u64
+    pub permissions: Vec<str> = []
+    pub origin: Option<Vec<f64>> = .None
+    pub forward: Option<Vec<f64>> = .None
+    pub target: Option<Target> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Issue {
+    pub code: str = ""
+    pub path: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct InspectResult {
+    pub ok: bool = true
+    pub issues: Vec<Issue> = []
+}
+
+@derive(std.Json)
+pub struct Reply {
+    pub ok: bool = false
+    pub reason: str = ""
+    pub id: str = ""
+    pub distance: f64 = 0.0
+    pub token: u64 = 0u64
+    pub until: u64 = 0u64
+    pub target: str = ""
+    pub action: str = ""
+    pub cancelled: bool = false
+    pub index: u64 = 0u64
+    pub completed: bool = false
+    pub turn: u64 = 0u64
+    pub line: str = ""
+    pub transition: Option<Transition> = .None
+}
+
+@derive(std.Json)
+pub struct RankRow {
+    pub ok: bool = false
+    pub reason: str = ""
+    pub id: str = ""
+    pub detail: str = ""
+    pub action: str = ""
+    pub priority: f64 = 0.0
+    pub distance: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct RankResult {
+    pub selected: Option<str> = .None
+    pub rows: Vec<RankRow> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DialogueChoiceView {
+    pub id: str = ""
+    pub label: str = ""
+    pub enabled: bool = false
+    pub reason: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DialogueView {
+    pub ok: bool = false
+    pub reason: str = ""
+    pub turn: u64 = 0u64
+    pub id: str = ""
+    pub text: str = ""
+    pub choices: Vec<DialogueChoiceView> = []
+}
+
+@derive(std.Json)
+pub struct Command {
+    pub kind: str = ""
+    pub id: str = ""
+    pub token: u64 = 0u64
+    pub turn: u64 = 0u64
+}
+
+@derive(std.Json)
+pub struct ExerciseResult {
+    pub reply: Reply = Reply {}
+    pub state: ActionState = ActionState {}
+}
+
+priv fn fail_reply(reason: str, id: str) -> Reply {
+    Reply { ok: false, reason: reason.clone(), id: id.clone() }
+}
+
+priv fn is_finite(x: f64) -> bool {
+    x == x && std.f64.abs(x) < 1.0e300
+}
+
+priv fn valid_ident(k: str) -> bool {
     let b: [u8] = k
-    if b.len() == 0u64 || b.len() > 64u64 || b[0u64] == 95u8 { return false }
+    if b.len() == 0u64 || b.len() > 64u64 { return false }
+    if b[0u64] == 95u8 { return false }
     for i in 0u64..b.len() {
         let c = b[i]
         let ok = (c >= 48u8 && c <= 57u8)
@@ -31,45 +234,649 @@ pub fn valid_id(k: str) -> bool {
     true
 }
 
-/// Validates bounded non-negative whole quantities (`0..=100_000_000`).
-@deterministic
-pub fn valid_whole(n: i64) -> bool {
-    n >= 0i64 && n <= 100_000_000i64
+priv fn check_names(xs: Vec<str>, mut issues: Vec<Issue>) {
+    for k in xs {
+        if !valid_ident(k) { issues.push(Issue { code: "identifier", path: k.clone() }) }
+    }
+    if xs.len() > MAX_ENTRIES {
+        issues.push(Issue { code: "count", path: xs[MAX_ENTRIES].clone() })
+    }
 }
 
-/// Deterministic interaction score (higher priority wins, ties break by shorter distance).
-@deterministic
-pub fn rank_score(c: RankCandidate) -> i64 {
-    if !c.reachable { return -1_000_000_000i64 }
-    c.priority * 100_000i64 - c.distance_mm
+priv fn check_locale(book: Book, locales: Vec<str>, key: str, path: str, mut issues: Vec<Issue>) {
+    for lid in locales {
+        let text = match (try book.locales.get(lid)).ok() {
+            .Some(tbl) => (try tbl.get(key)).ok() ?? ""
+            .None => ""
+        }
+        if text.trim().len() == 0u64 {
+            issues.push(Issue { code: "locale", path: "${path}.${lid}" })
+        }
+    }
 }
 
+priv fn check_quantities(book: Book, table: std.Map<str, u64>, path: str, mut issues: Vec<Issue>) {
+    let ks = table.keys()
+    ks.sort()
+    for id in ks {
+        let .Some(idef) = (try book.items.get(id)).ok() else {
+            issues.push(Issue { code: "item", path: "${path}.${id}" })
+            continue
+        }
+        let qty = (try table.get(id)).ok() ?? 0u64
+        if qty == 0u64 || qty > MAX_WHOLE || qty > idef.limit {
+            issues.push(Issue { code: "quantity", path: "${path}.${id}" })
+        }
+    }
+}
+
+priv fn check_predicate(book: Book, q: Option<Predicate>, path: str, mut issues: Vec<Issue>) {
+    let .Some(p) = q else { return }
+    for name in p.all {
+        if !book.flags.contains(name) { issues.push(Issue { code: "flag", path: "${path}.${name}" }) }
+        if p.none.contains(name) { issues.push(Issue { code: "contradiction", path: "${path}.${name}" }) }
+    }
+    for name in p.none {
+        if !book.flags.contains(name) { issues.push(Issue { code: "flag", path: "${path}.${name}" }) }
+    }
+    check_quantities(book, p.items, "${path}.items", mut issues)
+}
+
+priv fn bfs_visit(seeds: Vec<str>, edges: std.Map<str, Vec<str>>, all: Vec<str>) -> Vec<str> {
+    let queue = seeds.clone()
+    let reached: Vec<str> = []
+    let i = 0u64
+    while i < queue.len() {
+        let k = queue[i].clone()
+        i += 1u64
+        if reached.contains(k) || !all.contains(k) { continue }
+        reached.push(k.clone())
+        if (try edges.get(k)).ok() is .Some(nbrs) {
+            for n in nbrs { queue.push(n.clone()) }
+        }
+    }
+    reached
+}
+
+@deterministic
+pub fn inspect(book: Book) -> InspectResult {
+    let issues: Vec<Issue> = []
+    if book.version != VERSION {
+        issues.push(Issue { code: "version", path: "version" })
+        return InspectResult { ok: false, issues: move issues }
+    }
+    let locales = book.locales.keys()
+    locales.sort()
+    let items = book.items.keys()
+    items.sort()
+    let acts = book.actions.keys()
+    acts.sort()
+    let flags = book.flags.keys()
+    flags.sort()
+    let quests = book.quests.keys()
+    quests.sort()
+    let talks = book.dialogues.keys()
+    talks.sort()
+    check_names(locales, mut issues)
+    check_names(items, mut issues)
+    check_names(acts, mut issues)
+    check_names(flags, mut issues)
+    check_names(quests, mut issues)
+    check_names(talks, mut issues)
+    if locales.len() == 0u64 && talks.len() > 0u64 {
+        issues.push(Issue { code: "locale", path: "locales" })
+    }
+    for id in items {
+        let .Some(item) = (try book.items.get(id)).ok() else { continue }
+        if item.limit == 0u64 || item.limit > MAX_WHOLE || item.start > MAX_WHOLE || item.start > item.limit {
+            issues.push(Issue { code: "item_bounds", path: id.clone() })
+        }
+    }
+    for id in acts {
+        let .Some(a) = (try book.actions.get(id)).ok() else { continue }
+        check_predicate(book, a.when, id, mut issues)
+        check_quantities(book, a.cost, "${id}.cost", mut issues)
+        check_quantities(book, a.give, "${id}.give", mut issues)
+        let skeys = a.set.keys()
+        skeys.sort()
+        for f in skeys {
+            if !book.flags.contains(f) { issues.push(Issue { code: "flag", path: "${id}.${f}" }) }
+        }
+        if a.interaction is .Some(rule) {
+            let dot_bad = match rule.minDot {
+                .Some(d) => !(is_finite(d) && d >= -1.0 && d <= 1.0)
+                .None => false
+            }
+            if !is_finite(rule.radius) || rule.radius <= 0.0 || dot_bad {
+                issues.push(Issue { code: "range", path: id.clone() })
+            }
+        }
+        if a.cooldown > MAX_WHOLE || a.ttl == 0u64 || a.ttl > MAX_WHOLE {
+            issues.push(Issue { code: "timing", path: id.clone() })
+        }
+    }
+    for id in quests {
+        let .Some(q) = (try book.quests.get(id)).ok() else { continue }
+        if q.steps.len() == 0u64 || q.steps.len() > MAX_STEPS {
+            issues.push(Issue { code: "quest", path: id.clone() })
+        }
+        for st in q.steps {
+            check_predicate(book, .Some(st.clone()), id, mut issues)
+        }
+        if q.reward is .Some(rew) {
+            if rew.len() > 0u64 && !book.actions.contains(rew) {
+                issues.push(Issue { code: "reward", path: id.clone() })
+            }
+        }
+    }
+    for id in talks {
+        let .Some(talk) = (try book.dialogues.get(id)).ok() else { continue }
+        let all = talk.lines.keys()
+        all.sort()
+        check_names(all, mut issues)
+        if !all.contains(talk.entry) { issues.push(Issue { code: "entry", path: id.clone() }) }
+        let next_edges = std.Map.new<str, Vec<str>>()
+        let prev_edges = std.Map.new<str, Vec<str>>()
+        let ends: Vec<str> = []
+        for l in all {
+            let _ = next_edges.insert(l.clone(), [])
+            let _ = prev_edges.insert(l.clone(), [])
+        }
+        for l in all {
+            let path = "${id}.${l}"
+            let .Some(entry) = (try talk.lines.get(l)).ok() else { continue }
+            check_locale(book, locales, entry.text, path, mut issues)
+            let seen: Vec<str> = []
+            for ch in entry.choices {
+                let at = "${path}.${ch.id}"
+                if seen.contains(ch.id) { issues.push(Issue { code: "duplicate_choice", path: at.clone() }) }
+                seen.push(ch.id.clone())
+                check_locale(book, locales, ch.label, at, mut issues)
+                check_predicate(book, ch.when, at, mut issues)
+                if ch.action is .Some(aid) {
+                    if aid.len() > 0u64 && !book.actions.contains(aid) {
+                        issues.push(Issue { code: "action", path: at.clone() })
+                    }
+                }
+                match ch.next {
+                    .None => ends.push(l.clone())
+                    .Some(nxt) => {
+                        if nxt.len() == 0u64 {
+                            ends.push(l.clone())
+                        } else if !all.contains(nxt) {
+                            issues.push(Issue { code: "target", path: at })
+                        } else {
+                            let ne = (try next_edges.get(l)).ok() ?? []
+                            ne.push(nxt.clone())
+                            let _ = next_edges.insert(l.clone(), move ne)
+                            let pe_list = (try prev_edges.get(nxt)).ok() ?? []
+                            pe_list.push(l.clone())
+                            let _ = prev_edges.insert(nxt.clone(), move pe_list)
+                        }
+                    }
+                }
+            }
+            if seen.len() == 0u64 { issues.push(Issue { code: "empty", path }) }
+            check_names(seen, mut issues)
+        }
+        let can_open = bfs_visit([talk.entry.clone()], next_edges, all)
+        let can_leave = bfs_visit(ends, prev_edges, all)
+        for l in all {
+            if !can_open.contains(l) { issues.push(Issue { code: "unreachable", path: "${id}.${l}" }) }
+            if !can_leave.contains(l) { issues.push(Issue { code: "no_exit", path: "${id}.${l}" }) }
+        }
+    }
+    InspectResult { ok: issues.len() == 0u64, issues: move issues }
+}
+
+@deterministic
+pub fn initial(book: Book) -> ActionState {
+    let stock = std.Map.new<str, u64>()
+    for id in book.items.keys() {
+        let start_qty = match (try book.items.get(id)).ok() { .Some(d) => d.start, .None => 0u64 }
+        let _ = stock.insert(id.clone(), start_qty)
+    }
+    let ready = std.Map.new<str, u64>()
+    let uses = std.Map.new<str, u64>()
+    for id in book.actions.keys() {
+        let _ = ready.insert(id.clone(), 0u64)
+        let _ = uses.insert(id.clone(), 0u64)
+    }
+    let quests = std.Map.new<str, u64>()
+    for id in book.quests.keys() {
+        let _ = quests.insert(id.clone(), 0u64)
+    }
+    ActionState {
+        version: VERSION
+        stock: move stock
+        flags: book.flags.clone()
+        ready: move ready
+        uses: move uses
+        quests: move quests
+        holds: []
+        serial: 0u64
+        talk: ""
+        line: ""
+        turn: 0u64
+        history: []
+    }
+}
+
+@deterministic
+pub fn schema(book: Book) -> std.json.Value {
+    let int_t = "{\"type\":\"integer\",\"minimum\":0}"
+    let str_t = "{\"type\":\"string\",\"maxLength\":96}"
+    let out = std.bytes.Bytes.new()
+    let fids = book.flags.keys(); fids.sort()
+    let iids = book.items.keys(); iids.sort()
+    let aids = book.actions.keys(); aids.sort()
+    let qids = book.quests.keys(); qids.sort()
+    out.push_str("{\"type\":\"object\",\"properties\":{\"flags\":{\"type\":\"object\",\"properties\":{")
+    for i in 0u64..fids.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str("${std.json.encode(fids[i])}:{\"type\":\"boolean\"}")
+    }
+    out.push_str("},\"required\":${std.json.encode(fids)}},\"history\":{\"type\":\"array\",\"maxItems\":${MAX_HISTORY},\"items\":{\"type\":\"object\",\"properties\":{\"choice\":${str_t},\"line\":${str_t},\"next\":${str_t},\"talk\":${str_t},\"tick\":${int_t}},\"required\":[\"choice\",\"line\",\"next\",\"talk\",\"tick\"]}},\"holds\":{\"type\":\"array\",\"maxItems\":${MAX_HOLDS},\"items\":{\"type\":\"object\",\"properties\":{\"id\":${str_t},\"target\":${str_t},\"token\":${int_t},\"until\":${int_t}},\"required\":[\"id\",\"target\",\"token\",\"until\"]}},\"line\":${str_t},\"quests\":{\"type\":\"object\",\"properties\":{")
+    for i in 0u64..qids.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str("${std.json.encode(qids[i])}:${int_t}")
+    }
+    out.push_str("},\"required\":${std.json.encode(qids)}},\"ready\":{\"type\":\"object\",\"properties\":{")
+    for i in 0u64..aids.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str("${std.json.encode(aids[i])}:${int_t}")
+    }
+    out.push_str("},\"required\":${std.json.encode(aids)}},\"serial\":${int_t},\"stock\":{\"type\":\"object\",\"properties\":{")
+    for i in 0u64..iids.len() {
+        if i > 0u64 { out.push_str(",") }
+        let lim = match (try book.items.get(iids[i])).ok() { .Some(d) => d.limit, .None => 0u64 }
+        out.push_str("${std.json.encode(iids[i])}:{\"type\":\"integer\",\"minimum\":0,\"maximum\":${lim}}")
+    }
+    out.push_str("},\"required\":${std.json.encode(iids)}},\"talk\":${str_t},\"turn\":${int_t},\"uses\":{\"type\":\"object\",\"properties\":{")
+    for i in 0u64..aids.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str("${std.json.encode(aids[i])}:${int_t}")
+    }
+    out.push_str("},\"required\":${std.json.encode(aids)}},\"version\":{\"type\":\"integer\",\"enum\":[${VERSION}]}},\"required\":[\"flags\",\"history\",\"holds\",\"line\",\"quests\",\"ready\",\"serial\",\"stock\",\"talk\",\"turn\",\"uses\",\"version\"]}")
+    std.json.Value.parse(out.into_str_lossy()) catch { _ => std.json.Value.Null }
+}
+
+@deterministic
+pub fn eval_condition(s: ActionState, q: Option<Predicate>) -> Reply {
+    let .Some(p) = q else { return Reply { ok: true } }
+    for k in p.all {
+        if !((try s.flags.get(k)).ok() ?? false) { return fail_reply("requires", k) }
+    }
+    for k in p.none {
+        if (try s.flags.get(k)).ok() ?? false { return fail_reply("excludes", k) }
+    }
+    let ikeys = p.items.keys()
+    ikeys.sort()
+    for k in ikeys {
+        let have = (try s.stock.get(k)).ok() ?? 0u64
+        let need = (try p.items.get(k)).ok() ?? 0u64
+        if have < need { return fail_reply("missing", k) }
+    }
+    Reply { ok: true }
+}
+
+priv fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64]
+}
+
+@deterministic
+pub fn access(a: ActionDef, ctx: Context) -> Reply {
+    if a.permission is .Some(perm) {
+        if perm.len() > 0u64 && !ctx.permissions.contains(perm) {
+            return fail_reply("permission", perm)
+        }
+    }
+    let .Some(req) = a.interaction else { return Reply { ok: true, distance: 0.0 } }
+    let .Some(t) = ctx.target else { return fail_reply("target", "") }
+    if t.id.len() == 0u64 { return fail_reply("target", "") }
+    let .Some(tpos) = t.position else { return fail_reply("target", "") }
+    let .Some(orig) = ctx.origin else { return fail_reply("target", "") }
+    if tpos.len() < 3u64 || orig.len() < 3u64 { return fail_reply("target", "") }
+    let d: [f64; 3] = [tpos[0u64] - orig[0u64], tpos[1u64] - orig[1u64], tpos[2u64] - orig[2u64]]
+    let dist = std.f64.sqrt(dot3(d, d))
+    if !is_finite(dist) || dist > req.radius { return fail_reply("range", t.id) }
+    if req.minDot is .Some(min_dot) {
+        if dist > 0.0001 {
+            let .Some(fv) = ctx.forward else { return fail_reply("facing", t.id) }
+            if fv.len() < 3u64 { return fail_reply("facing", t.id) }
+            let v: [f64; 3] = [fv[0u64], fv[1u64], fv[2u64]]
+            let vv = dot3(v, v)
+            if vv < 0.000001 || !(dot3(d, v) >= min_dot * dist * std.f64.sqrt(vv)) {
+                return fail_reply("facing", t.id)
+            }
+        }
+    }
+    if req.sight {
+        let obs = t.observed ?? (ctx.tick + 1u64)
+        if obs != ctx.tick { return fail_reply("unobserved", t.id) }
+        if !t.visible { return fail_reply("blocked", t.id) }
+    }
+    Reply { ok: true, distance: dist }
+}
+
+@deterministic
+pub fn available(book: Book, s: ActionState, id: str, ctx: Context, token: u64) -> Reply {
+    let .Some(a) = (try book.actions.get(id)).ok() else { return fail_reply("action", id) }
+    let target_r = access(a, ctx)
+    if !target_r.ok { return target_r }
+    let pred_r = eval_condition(s, a.when)
+    if !pred_r.ok { return pred_r }
+    let used = (try s.uses.get(id)).ok() ?? 0u64
+    if a.once && used > 0u64 { return fail_reply("already_used", id) }
+    let ready_at = (try s.ready.get(id)).ok() ?? 0u64
+    if ctx.tick < ready_at { return fail_reply("cooldown", id) }
+    let free = std.Map.new<str, i64>()
+    let promised = std.Map.new<str, i64>()
+    for k in s.stock.keys() {
+        let v = ((try s.stock.get(k)).ok() ?? 0u64).to_i64()
+        let _ = free.insert(k.clone(), v)
+        let _ = promised.insert(k.clone(), v)
+    }
+    for h in s.holds {
+        if h.token == token || h.until <= ctx.tick { continue }
+        if h.id == id && (a.once || a.cooldown > 0u64) { return fail_reply("reserved", id) }
+        let .Some(pending) = (try book.actions.get(h.id)).ok() else { continue }
+        for k in pending.cost.keys() {
+            let cur = (try free.get(k)).ok() ?? 0i64
+            let c = ((try pending.cost.get(k)).ok() ?? 0u64).to_i64()
+            let _ = free.insert(k.clone(), cur - c)
+        }
+        for k in pending.give.keys() {
+            let g = ((try pending.give.get(k)).ok() ?? 0u64).to_i64()
+            let c = ((try pending.cost.get(k)).ok() ?? 0u64).to_i64()
+            let net = if g > c { g - c } else { 0i64 }
+            let cur = (try promised.get(k)).ok() ?? 0i64
+            let _ = promised.insert(k.clone(), cur + net)
+        }
+    }
+    let cost_keys = a.cost.keys(); cost_keys.sort()
+    for k in cost_keys {
+        let have = (try free.get(k)).ok() ?? 0i64
+        let need = ((try a.cost.get(k)).ok() ?? 0u64).to_i64()
+        if have < need { return fail_reply("insufficient", k) }
+    }
+    let give_keys = a.give.keys(); give_keys.sort()
+    for k in give_keys {
+        let g = ((try a.give.get(k)).ok() ?? 0u64).to_i64()
+        let c = ((try a.cost.get(k)).ok() ?? 0u64).to_i64()
+        let prom = (try promised.get(k)).ok() ?? 0i64
+        let lim = match (try book.items.get(k)).ok() { .Some(d) => d.limit.to_i64(), .None => 0i64 }
+        if prom + g - c > lim { return fail_reply("capacity", k) }
+    }
+    Reply { ok: true, distance: target_r.distance }
+}
+
+@deterministic
+pub fn rank(book: Book, s: ActionState, ctx: Context, targets: Vec<Target>) -> RankResult {
+    let rows: Vec<RankRow> = []
+    for t in targets {
+        let tctx = Context {
+            tick: ctx.tick
+            permissions: ctx.permissions.clone()
+            origin: ctx.origin.clone()
+            forward: ctx.forward.clone()
+            target: .Some(t.clone())
+        }
+        let r = available(book, s, t.action, tctx, 0u64)
+        rows.push(RankRow {
+            ok: r.ok
+            reason: r.reason.clone()
+            id: t.id.clone()
+            detail: r.id.clone()
+            action: t.action.clone()
+            priority: t.priority
+            distance: r.distance
+        })
+    }
+    rows.sort_by({ a: RankRow, b: RankRow =>
+        if a.ok != b.ok {
+            if a.ok { std.Ordering.Less } else { std.Ordering.Greater }
+        } else if a.priority != b.priority {
+            if b.priority < a.priority { std.Ordering.Less } else { std.Ordering.Greater }
+        } else if a.distance != b.distance {
+            if a.distance < b.distance { std.Ordering.Less } else { std.Ordering.Greater }
+        } else {
+            a.id.cmp(b.id)
+        }
+    })
+    let selected: Option<str> = if rows.len() > 0u64 && rows[0u64].ok { .Some(rows[0u64].id.clone()) } else { .None }
+    RankResult { selected, rows: move rows }
+}
+
+priv fn apply_action(book: Book, mut s: ActionState, id: str, tick: u64) {
+    let .Some(a) = (try book.actions.get(id)).ok() else { return }
+    for k in a.cost.keys() {
+        let cur = (try s.stock.get(k)).ok() ?? 0u64
+        let c = (try a.cost.get(k)).ok() ?? 0u64
+        let _ = s.stock.insert(k.clone(), if cur >= c { cur - c } else { 0u64 })
+    }
+    for k in a.give.keys() {
+        let cur = (try s.stock.get(k)).ok() ?? 0u64
+        let g = (try a.give.get(k)).ok() ?? 0u64
+        let _ = s.stock.insert(k.clone(), cur + g)
+    }
+    for k in a.set.keys() {
+        let b = (try a.set.get(k)).ok() ?? false
+        let _ = s.flags.insert(k.clone(), b)
+    }
+    let u = (try s.uses.get(id)).ok() ?? 0u64
+    let _ = s.uses.insert(id.clone(), u + 1u64)
+    let _ = s.ready.insert(id.clone(), tick + a.cooldown)
+}
+
+@deterministic
+pub fn reserve(book: Book, mut s: ActionState, id: str, ctx: Context) -> Reply {
+    let review = available(book, s, id, ctx, 0u64)
+    if !review.ok { return review }
+    let live: Vec<Hold> = []
+    for h in s.holds {
+        if h.until > ctx.tick { live.push(h.clone()) }
+    }
+    s.holds = move live
+    if s.holds.len() >= MAX_HOLDS { return fail_reply("busy", id) }
+    s.serial += 1u64
+    let ttl = match (try book.actions.get(id)).ok() { .Some(a) => if a.ttl > 0u64 { a.ttl } else { 90u64 }, .None => 90u64 }
+    let target_id = match ctx.target { .Some(t) => t.id.clone(), .None => "" }
+    let h = Hold { token: s.serial, id: id.clone(), target: target_id.clone(), until: ctx.tick + ttl }
+    s.holds.push(h.clone())
+    Reply { ok: true, id: h.id, token: h.token, until: h.until, target: h.target }
+}
+
+@deterministic
+pub fn settle(book: Book, mut s: ActionState, token: u64, ctx: Context, cancel: bool) -> Reply {
+    let found: Option<Hold> = .None
+    for h in s.holds {
+        if h.token == token { found = .Some(h.clone()); break }
+    }
+    let .Some(h) = move found else { return fail_reply("stale", "") }
+    if !cancel {
+        if h.until <= ctx.tick { return fail_reply("expired", h.id) }
+        let cur_target = match ctx.target { .Some(t) => t.id.clone(), .None => "" }
+        if h.target != cur_target { return fail_reply("target_changed", h.id) }
+        let review = available(book, s, h.id, ctx, token)
+        if !review.ok { return review }
+        apply_action(book, mut s, h.id, ctx.tick)
+    }
+    let kept: Vec<Hold> = []
+    for item in s.holds {
+        if item.token != token { kept.push(item.clone()) }
+    }
+    s.holds = move kept
+    Reply { ok: true, token, action: h.id, cancelled: cancel }
+}
+
+@deterministic
+pub fn advance(book: Book, mut s: ActionState, id: str, ctx: Context) -> Reply {
+    let .Some(quest) = (try book.quests.get(id)).ok() else { return fail_reply("quest", id) }
+    let n = (try s.quests.get(id)).ok() ?? 0u64
+    if n >= quest.steps.len() { return fail_reply("completed", id) }
+    let ready = eval_condition(s, .Some(quest.steps[n].clone()))
+    if !ready.ok { return ready }
+    let is_final = n + 1u64 == quest.steps.len()
+    if is_final {
+        if quest.reward is .Some(rew) {
+            if rew.len() > 0u64 {
+                let review = available(book, s, rew, ctx, 0u64)
+                if !review.ok { return review }
+                apply_action(book, mut s, rew, ctx.tick)
+            }
+        }
+    }
+    let _ = s.quests.insert(id.clone(), n + 1u64)
+    Reply { ok: true, index: n + 1u64, completed: is_final }
+}
+
+@deterministic
+pub fn open(book: Book, mut s: ActionState, id: str) -> Reply {
+    let .Some(talk) = (try book.dialogues.get(id)).ok() else { return fail_reply("dialogue", id) }
+    s.talk = id.clone()
+    s.line = talk.entry.clone()
+    s.turn += 1u64
+    Reply { ok: true, turn: s.turn, line: s.line.clone() }
+}
+
+priv fn choice_state(book: Book, s: ActionState, ch: ChoiceDef, ctx: Context) -> Reply {
+    let cond = eval_condition(s, ch.when)
+    if !cond.ok { return cond }
+    if ch.action is .Some(aid) {
+        if aid.len() > 0u64 { return available(book, s, aid, ctx, 0u64) }
+    }
+    cond
+}
+
+@deterministic
+pub fn dialogue(book: Book, s: ActionState, locale: str, ctx: Context) -> DialogueView {
+    if s.talk.len() == 0u64 { return DialogueView { ok: false, reason: "closed" } }
+    let .Some(loc) = (try book.locales.get(locale)).ok() else {
+        return DialogueView { ok: false, reason: "locale" }
+    }
+    let .Some(talk) = (try book.dialogues.get(s.talk)).ok() else {
+        return DialogueView { ok: false, reason: "dialogue" }
+    }
+    let .Some(line) = (try talk.lines.get(s.line)).ok() else {
+        return DialogueView { ok: false, reason: "line" }
+    }
+    let choices: Vec<DialogueChoiceView> = []
+    for ch in line.choices {
+        let r = choice_state(book, s, ch, ctx)
+        let lbl = (try loc.get(ch.label)).ok() ?? ""
+        choices.push(DialogueChoiceView {
+            id: ch.id.clone()
+            label: lbl
+            enabled: r.ok
+            reason: r.reason
+        })
+    }
+    let text = (try loc.get(line.text)).ok() ?? ""
+    DialogueView { ok: true, turn: s.turn, id: s.line.clone(), text, choices: move choices }
+}
+
+@deterministic
+pub fn choose(book: Book, mut s: ActionState, id: str, turn: u64, ctx: Context) -> Reply {
+    if s.talk.len() == 0u64 || s.turn != turn { return fail_reply("stale", "") }
+    let .Some(talk) = (try book.dialogues.get(s.talk)).ok() else { return fail_reply("dialogue", s.talk) }
+    let .Some(line) = (try talk.lines.get(s.line)).ok() else { return fail_reply("line", s.line) }
+    let found: Option<ChoiceDef> = .None
+    for ch in line.choices {
+        if ch.id == id { found = .Some(ch.clone()); break }
+    }
+    let .Some(ch) = move found else { return fail_reply("choice", id) }
+    let review = choice_state(book, s, ch, ctx)
+    if !review.ok { return review }
+    if ch.action is .Some(aid) {
+        if aid.len() > 0u64 { apply_action(book, mut s, aid, ctx.tick) }
+    }
+    let next_line = ch.next ?? ""
+    let transition = Transition {
+        tick: ctx.tick
+        talk: s.talk.clone()
+        line: s.line.clone()
+        choice: id.clone()
+        next: next_line.clone()
+    }
+    s.history.push(transition.clone())
+    if s.history.len() > MAX_HISTORY {
+        let trimmed: Vec<Transition> = []
+        for i in 1u64..s.history.len() { trimmed.push(s.history[i].clone()) }
+        s.history = move trimmed
+    }
+    s.line = next_line
+    if s.line.len() == 0u64 { s.talk = "" }
+    s.turn += 1u64
+    Reply { ok: true, turn: s.turn, transition: .Some(move transition) }
+}
+
+@deterministic
+pub fn command(book: Book, mut s: ActionState, cmd: Command, ctx: Context) -> Reply {
+    if ctx.tick > MAX_WHOLE || book.version != s.version { return fail_reply("invalid_context", "") }
+    if cmd.kind == "reserve" { return reserve(book, mut s, cmd.id, ctx) }
+    if cmd.kind == "commit" || cmd.kind == "cancel" {
+        return settle(book, mut s, cmd.token, ctx, cmd.kind == "cancel")
+    }
+    if cmd.kind == "advance" { return advance(book, mut s, cmd.id, ctx) }
+    if cmd.kind == "open" { return open(book, mut s, cmd.id) }
+    if cmd.kind == "choose" { return choose(book, mut s, cmd.id, cmd.turn, ctx) }
+    fail_reply("command", cmd.kind)
+}
+
+@deterministic
+pub fn exercise(book: Book, mut s: ActionState, cmd: Command, ctx: Context) -> ExerciseResult {
+    let reply = command(book, mut s, cmd, ctx)
+    ExerciseResult { reply: move reply, state: s.clone() }
+}
+
+/// Direct JSON-driven entrypoint executing real action/reservation/rank/dialogue operations.
 @deterministic
 pub fn step(state: str, input: str) -> Result<str, str> {
-    let cs = std.json.Cursor.new(state)
-    let ci = std.json.Cursor.new(input)
-    let kind = ci.str_or("kind", "inspect") catch { _ => "inspect" }
-    let action_id = ci.str_or("action", "") catch { _ => "" }
-    let holds = cs.u64_or("holds", 0u64) catch { _ => 0u64 }
-    let ticks = cs.u64_or("ticks", 0u64) catch { _ => 0u64 }
-
-    if kind == "reserve" {
-        if !valid_id(action_id) {
-            return .Ok("{\"ok\":false,\"reason\":\"identifier\",\"id\":\"${action_id}\"}")
+    let req = std.json.Value.parse(input) catch { _ => return .Err("invalid input JSON") }
+    let .Some(book_v) = req.get_view("book") else { return .Err("missing book") }
+    let book = match try std.json.decode<Book>(std.json.encode(book_v.to_owned())) {
+        .Ok(b) => move b
+        .Err(e) => return .Err("invalid book: ${e.format()}")
+    }
+    let kind = match req.get_view("kind") { .Some(v) => v.as_str() ?? "dialogue", .None => "dialogue" }
+    if kind == "inspect" { return .Ok(std.json.encode(inspect(book))) }
+    if kind == "initial" { return .Ok("{\"ok\":true,\"state\":${std.json.encode(initial(book))}}") }
+    if kind == "schema" { return .Ok(std.json.encode(schema(book))) }
+    let st = if state.trim().len() == 0u64 || state.trim() == "{}" {
+        initial(book)
+    } else {
+        match try std.json.decode<ActionState>(state) {
+            .Ok(x) => move x
+            .Err(_) => initial(book)
         }
-        if holds >= MAX_HOLDS {
-            return .Ok("{\"ok\":false,\"reason\":\"capacity\",\"id\":\"${action_id}\"}")
+    }
+    let ctx = match req.get_view("context") {
+        .Some(cv) => (try std.json.decode<Context>(std.json.encode(cv.to_owned()))).ok() ?? Context {}
+        .None => Context { tick: match req.get_view("tick") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 } }
+    }
+    if kind == "rank" {
+        let targets = match req.get_view("targets") {
+            .Some(tv) => (try std.json.decode<Vec<Target>>(std.json.encode(tv.to_owned()))).ok() ?? []
+            .None => []
         }
-        let next_holds = holds + 1u64
-        return .Ok("{\"ok\":true,\"kind\":\"reserve\",\"action\":\"${action_id}\",\"state\":{\"holds\":${next_holds},\"ticks\":${ticks}}}")
+        return .Ok("{\"rank\":${std.json.encode(rank(book, st, ctx, targets))},\"state\":${std.json.encode(st)}}")
     }
-    if kind == "settle" {
-        let next_holds = if holds > 0u64 { holds - 1u64 } else { 0u64 }
-        return .Ok("{\"ok\":true,\"kind\":\"settle\",\"action\":\"${action_id}\",\"state\":{\"holds\":${next_holds},\"ticks\":${ticks}}}")
+    if kind == "available" {
+        let id = match req.get_view("id") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let tok = match req.get_view("token") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+        return .Ok("{\"reply\":${std.json.encode(available(book, st, id, ctx, tok))},\"state\":${std.json.encode(st)}}")
     }
-    if kind == "tick" {
-        let next_ticks = ticks + 1u64
-        return .Ok("{\"ok\":true,\"kind\":\"tick\",\"state\":{\"holds\":${holds},\"ticks\":${next_ticks}}}")
+    if kind == "dialogue" {
+        let locale = match req.get_view("locale") { .Some(v) => v.as_str() ?? "en", .None => "en" }
+        return .Ok("{\"view\":${std.json.encode(dialogue(book, st, locale, ctx))},\"state\":${std.json.encode(st)}}")
     }
-    .Ok("{\"ok\":true,\"kit\":\"actions\",\"version\":${VERSION},\"bounds\":{\"entries\":${MAX_ENTRIES},\"steps\":${MAX_STEPS},\"holds\":${MAX_HOLDS},\"history\":${MAX_HISTORY}},\"exports\":[\"inspect\",\"initial\",\"schema\",\"rank\",\"reserve\",\"settle\",\"tick\",\"command\",\"exercise\",\"check\",\"save\",\"contract\",\"restore\",\"publish\"]}")
+    let cmd = Command {
+        kind: kind.clone()
+        id: match req.get_view("id") { .Some(v) => v.as_str() ?? "", .None => "" }
+        token: match req.get_view("token") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+        turn: match req.get_view("turn") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    }
+    let res = exercise(book, mut st, cmd, ctx)
+    .Ok(std.json.encode(res))
 }

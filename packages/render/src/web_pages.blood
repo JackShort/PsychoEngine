@@ -1,0 +1,158 @@
+/// Decode streamed geometry away from the frame worker (`crates/render/src/web_pages.rs`, ER-113).
+/// Uses the exact same reader and validation as desktop; only the renderer touches GPU objects.
+/// Pure Venom (`caps: []`, zero-import `wasm32`-clean).
+namespace pe_render
+
+/// Bounded queue depth matching `sync_channel::<Decode>(24)` in `web_pages.rs` (`937884a19`).
+pub const WEB_PAGE_QUEUE_CAP: u64 = 24u64
+
+/// A decoded streamed page waiting to be installed on the GPU (`stream.rs::ReadyPage`).
+pub struct ReadyPage {
+    pub id: u32
+    pub digest: str
+    pub payload: Vec<u8>
+}
+
+pub fn ReadyPage.id(r: ReadyPage) -> u32 { r.id }
+
+/// Handle for a page submitted to the decode worker (`web_pages.rs::PendingPage`).
+@derive(Copy, Eq, Show)
+pub struct PendingPage {
+    pub ticket: u64
+}
+
+priv struct QueuedPageJob {
+    ticket: u64
+    id: u32
+    digest: str
+    bytes: Vec<u8>
+}
+
+priv enum PageReply {
+    Waiting
+    Done(Result<ReadyPage, str>)
+    Taken
+}
+
+/// Deterministic, capability-free state machine matching `web_pages.rs` (`pe_page_run`,
+/// `preparePage`, `uploadPage`) and `stream.rs::install_ready` digest verification.
+pub struct WebPageWorker {
+    running: bool
+    stopped: bool
+    queue: Vec<QueuedPageJob>
+    replies: Vec<PageReply>
+}
+
+pub fn WebPageWorker.new() -> WebPageWorker {
+    WebPageWorker { running: false, stopped: false, queue: [], replies: [] }
+}
+
+/// Starts the decode worker once (like `OnceLock::set`). Returns `false` if already started.
+pub fn WebPageWorker.start(mut w: WebPageWorker) -> bool {
+    if w.running || w.stopped { return false }
+    w.running = true
+    true
+}
+
+/// Stops the decode worker and drops pending queued work so waiting uploads report disconnection.
+pub fn WebPageWorker.stop(mut w: WebPageWorker) {
+    w.running = false
+    w.stopped = true
+    w.queue.clear()
+}
+
+pub fn WebPageWorker.queued_len(w: WebPageWorker) -> u64 { w.queue.len() }
+
+/// Enqueues a page decode job. Returns `.None` when the worker is unavailable or the bounded
+/// queue (capacity 8) is full, letting the caller fall back to the synchronous decode path.
+pub fn WebPageWorker.prepare_page(mut w: WebPageWorker, id: u32, digest: str, move bytes: Vec<u8>) -> Option<PendingPage> {
+    if !w.running || w.queue.len() >= WEB_PAGE_QUEUE_CAP { return .None }
+    let ticket = w.replies.len()
+    w.replies.push(.Waiting)
+    w.queue.push(QueuedPageJob { ticket, id, digest: digest.clone(), bytes: move bytes })
+    .Some(PendingPage { ticket })
+}
+
+/// Runs one queued decode job on the worker using `decode(id, digest, bytes)`.
+/// Returns `true` if a job was processed.
+pub fn WebPageWorker.step_decode(mut w: WebPageWorker, decode: |u32, str, [u8]| -> Result<ReadyPage, str>) -> bool {
+    if !w.running || w.queue.is_empty() { return false }
+    let job = w.queue.remove(0u64) catch { _ => return false }
+    let res = decode(job.id, job.digest, job.bytes.view_of())
+    w.replies[job.ticket] = .Done(move res)
+    true
+}
+
+/// Checks whether a prepared page is ready, verifies its digest against the active level's
+/// `expected_digest`, and installs it via `install`.
+/// - Returns `.Ok(false)` while still decoding.
+/// - Returns `.Err("Page worker stopped")` if the worker disconnected before replying.
+/// - Returns `.Err("geometry page <id> is from another build")` if the digest changed across levels.
+/// - Returns `.Ok(true)` once installed.
+pub fn WebPageWorker.upload_page(
+    mut w: WebPageWorker,
+    job: PendingPage,
+    expected_digest: str,
+    install: |ReadyPage| -> Result<(), str>,
+) -> Result<bool, str> {
+    if job.ticket >= w.replies.len() { return .Err("Page worker stopped") }
+    let slot = std.mem.replace(mut w.replies[job.ticket], PageReply.Taken)
+    match move slot {
+        .Waiting => {
+            if w.stopped || !w.running {
+                return .Err("Page worker stopped")
+            }
+            w.replies[job.ticket] = .Waiting
+            .Ok(false)
+        }
+        .Taken => .Err("Page worker stopped")
+        .Done(.Err(msg)) => .Err(msg)
+        .Done(.Ok(ready)) => {
+            if ready.digest != expected_digest {
+                return .Err("geometry page ${ready.id} is from another build")
+            }
+            install(ready)?
+            .Ok(true)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "web page worker enforces queue cap, verifies digest, and reports stop" {
+    let w = WebPageWorker.new()
+    // Before start, prepare_page falls back cleanly to sync path.
+    assert w.prepare_page(1u32, "abc", [1u8, 2u8]) is .None
+    assert w.start()
+    assert !w.start()
+    let jobs: Vec<PendingPage> = []
+    for i in 0u32..24u32 {
+        let .Some(job) = w.prepare_page(i, "dig-${i}", [i.to_u8()]) else { assert false; return }
+        jobs.push(job)
+    }
+    // 25th job hits capacity 24 and returns None for synchronous fallback.
+    assert w.prepare_page(99u32, "dig-99", [99u8]) is .None
+    assert w.queued_len() == 24u64
+    // Before decoding, upload returns Ok(false).
+    assert w.upload_page(jobs[0u64], "dig-0", |_| .Ok(())) == .Ok(false)
+    // Decode first two jobs.
+    assert w.step_decode(|id, digest, raw| .Ok(ReadyPage { id, digest: digest.clone(), payload: [raw[0u64] + 10u8] }))
+    assert w.step_decode(|id, digest, raw| .Ok(ReadyPage { id, digest: digest.clone(), payload: [raw[0u64] + 10u8] }))
+    // Matching digest installs cleanly.
+    let installed_id = 999u32
+    let installed_byte = 0u8
+    assert w.upload_page(jobs[0u64], "dig-0", |r| {
+        installed_id = r.id
+        installed_byte = r.payload[0u64]
+        .Ok(())
+    }) == .Ok(true)
+    assert installed_id == 0u32 && installed_byte == 10u8
+    // Mismatched digest (e.g. after level swap) is rejected cleanly.
+    let mismatch = w.upload_page(jobs[1u64], "other-level-digest", |_| .Ok(()))
+    assert mismatch == .Err("geometry page 1 is from another build")
+    // Stopping worker fails remaining pending jobs with disconnection error.
+    w.stop()
+    assert w.upload_page(jobs[2u64], "dig-2", |_| .Ok(())) == .Err("Page worker stopped")
+}

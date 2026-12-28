@@ -515,6 +515,70 @@ priv fn record_nav_probe(
     let _ = state.agent_hints.insert(actor_id.clone(), hint)
 }
 
+/// Where an actor at `pos` stands in a real `world.Physics`: lowest point of its body, or `pos` without one.
+@deterministic
+pub fn world_actor_feet(physics: world.Physics, id: str, pos: [f32; 3]) -> pe_math.Vec3 {
+    let y = match pe_walk.WalkBodies.find(physics, id) {
+        .Some(place) => pe_walk.WalkBodies.bounds(physics, place).lo[1u64]
+        .None => pos[1u64]
+    }
+    pe_math.Vec3.new(pos[0u64], y, pos[2u64])
+}
+
+/// Runs real `NavProvider` feet-elevation probing against live `world.Physics`, `world.Poses`, and
+/// sibling `world.PluginServices` (`others.walkable`). 1:1 port of `origin/main:plugins/npc/src/sim.rs::post_physics`.
+@deterministic
+pub fn NpcPluginState.probe_world_nav<O: world.PluginServices>(
+    mut s: NpcPluginState,
+    tick: u32,
+    physics: world.Physics,
+    poses: world.Poses,
+    others: O,
+) {
+    if !s.enabled { return }
+    s.tick = tick
+    s.ticks_processed += 1u64
+    // Probe availability of any sibling navigation plugin via `PluginServices.walkable`.
+    if world.PluginServices.walkable(others, pe_math.Vec3.zero()) is .None {
+        s.nav_available = false
+        s.last_walkable_count = 0u32
+        s.last_blocked_count = 0u32
+        return
+    }
+    s.nav_available = true
+    if s.probe_every > 1u32 && tick != 0u32 && (tick % s.probe_every) != 0u32 {
+        return
+    }
+    let tick_walkable: u32 = 0u32
+    let tick_blocked: u32 = 0u32
+    if !s.agent_ids.is_empty() {
+        for i in 0u64..s.agent_ids.len() {
+            let id = s.agent_ids[i]
+            let .Some(pose) = poses.get_view(id) else { continue }
+            if physics.pose(id) is .Some(bp) && !bp.enabled { continue }
+            let pos = canon_vec3(pose.at.translation)
+            let feet = world_actor_feet(physics, id, pos)
+            let walkable = world.PluginServices.walkable(others, feet) ?? false
+            record_nav_probe(mut s, id, tick, pos, walkable, mut tick_walkable, mut tick_blocked)
+        }
+    } else {
+        let n = poses.len()
+        for i in 0u64..n {
+            let .Some(id_v) = poses.key_at(i) else { continue }
+            let .Some(pose) = poses.val_at_view(i) else { continue }
+            let id = id_v.to_owned()
+            if physics.pose(id) is .Some(bp) && !bp.enabled { continue }
+            let pos = canon_vec3(pose.at.translation)
+            let feet = world_actor_feet(physics, id, pos)
+            let walkable = world.PluginServices.walkable(others, feet) ?? false
+            record_nav_probe(mut s, id, tick, pos, walkable, mut tick_walkable, mut tick_blocked)
+        }
+    }
+    s.last_walkable_count = tick_walkable
+    s.last_blocked_count = tick_blocked
+    s.sync_anchor()
+}
+
 /// Runs `NpcSimPlugin.post_physics` with a live sibling `pe_plugin.NavProvider` (e.g. `pe-navigation`).
 @deterministic
 pub fn NpcSimPlugin.post_physics_with_nav<N: pe_plugin.NavProvider>(

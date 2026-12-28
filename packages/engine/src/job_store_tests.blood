@@ -320,3 +320,49 @@ fn names_a_damaged_job() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.s
     db.close()
     .Ok(())
 }
+
+test "all non-build job kinds persist across restarts with progress, results and previous builds" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(keeps_multi_kind_jobs_and_builds()) }
+}
+
+fn keeps_multi_kind_jobs_and_builds() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = job_project("multi-kind-store")
+    let (db, svc) = started(root, "a", 500u64)?
+    let sid = text_named(svc.call("session.open", "{}")?, "session")?
+    let head = svc.store.branch_head("main")?
+
+    let ops: [str; 8] = [
+        "scene.bake", "fluid.build", "fluid.bake", "film.render",
+        "render.capture", "run.sweep", "qa.playtest", "export.web",
+    ]
+    let ids = Vec.new<str>()
+    for i in 0u64..8u64 {
+        let j = svc.jobs.enqueue("local", sid, head, ops[i], "{\"requestKey\":\"mk_${i}\"}")?
+        let id = j.id.clone()
+        let _ = svc.jobs.begin_job(id)?
+        svc.jobs.report_progress(id, "{\"phase\":\"${ops[i]}\",\"done\":1,\"total\":2}")?
+        let _ = svc.jobs.complete_job(id, "{\"op\":\"${ops[i]}\",\"ok\":true}")?
+        ids.push(id)
+    }
+    let b1 = "aaaaaaaaaaaaaaaaaaaa"
+    let m1 = "{\"kind\":\"local-webgpu\",\"build\":\"${b1}\",\"wire\":\"${WIRE_FORMAT}\"}"
+    assert (try std.sys.Fs.make_dir_all("${root}/.engine/builds/${b1}")).is_ok()
+    assert (try std.sys.Fs.write("${root}/.engine/builds/${b1}/manifest.json", std.bytes.of_str(m1))).is_ok()
+    svc.jobs.pin_build_seal(b1, head, pe_codec.sha256_str(m1), "{\"build\":\"${b1}\"}")?
+    save_all(db, mut svc)?
+    db.close()
+
+    let (again, next) = started(root, "b", 600u64)?
+    assert next.jobs.order.len() == 8u64
+    for i in 0u64..8u64 {
+        let told = json_of_job(next, ids[i])
+        assert told.contains("\"operation\":\"${ops[i]}\"") && told.contains("\"state\":\"succeeded\"")
+        assert told.contains("\"op\":\"${ops[i]}\"")
+    }
+    match next.jobs.latest_previous_build(root) {
+        .Some((bid, bdir)) => assert bid == b1 && bdir == "${root}/.engine/builds/${b1}"
+        .None => assert false
+    }
+    again.close()
+    .Ok(())
+}

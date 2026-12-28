@@ -1,0 +1,187 @@
+/// Semantic changes are compared after evaluating each recipe with its own
+/// parameters. Items have stable names across edits, including reordering.
+namespace pe_modeler
+
+struct MergeChoice {
+    items: Map<str,u64> = Map.new<str,u64>()
+    all: Option<u64> = .None
+}
+
+struct MergeRead {
+    own: recipe.Doc
+    doc: recipe.Doc
+}
+
+fn read_with_kept(mut ctx:pe_plugin.AuthorCtx, source:str, params:Map<str,std.json.Value>, kept:Map<str,Kept>, images:Map<str,str>, pins:Map<str,std.json.Value>)
+    -> MergeRead fails { pe_plugin.PluginError } {
+    let report = stored_recipe(mut ctx,source,std.json.encode(params),pins)?
+    let .Some(own) = report.document else { fail pe_plugin.refused("recipe_failed","The recipe ended without a document.","{}") }
+    decal_names(mut own,images)
+    let doc = own.clone()
+    let active = Map.new<str,Kept>()
+    for i in 0..kept.len() {
+        let key = kept.keys_view()[i]
+        let piece = kept.values_view()[i]
+        let holds = item_holds(own,key,piece) catch { e => fail explained(e) }
+        if holds { let _ = active.insert(key.clone(),piece.clone()) }
+    }
+    item_put(mut doc,active) catch { e => fail explained(e) }
+    MergeRead { own:move own, doc:move doc }
+}
+
+fn merge_try_read(mut ctx:pe_plugin.AuthorCtx, source:str, params:Map<str,std.json.Value>, kept:Map<str,Kept>, images:Map<str,str>, pins:Map<str,std.json.Value>)
+    -> Option<MergeRead> fails { pe_plugin.PluginError } {
+    match try read_with_kept(mut ctx,source,params,kept,images,pins) {
+        .Ok(read) => .Some(MergeRead {own:read.own.clone(),doc:read.doc.clone()})
+        .Err(.Waiting) => fail pe_plugin.PluginError.Waiting
+        .Err(_) => .None
+    }
+}
+
+fn merge_marks(doc:recipe.Doc) -> Map<str,str> fails { pe_plugin.PluginError } {
+    let out = Map.new<str,str>()
+    for name in move item_keys(doc) {
+        let m = item_mark(doc,name) catch { e => fail explained(e) }
+        if m is .Some(digest) { let _ = out.insert(name.clone(),digest.clone()) }
+    }
+    out
+}
+
+struct MergeView {
+    revision: str
+    record: Record
+    doc: recipe.Doc
+    marks: Map<str,str>
+    again: bool = false
+}
+
+fn merge_view(mut ctx:pe_plugin.AuthorCtx, revision:str, move record:Record) -> MergeView fails { pe_plugin.PluginError } {
+    let doc = recipe.Doc.empty()
+    if !record.source.is_empty() {
+        let made = read_with_kept(mut ctx,record.source,record.params,record.kept,record.images,record.libraries)?
+        doc = move made.doc
+    }
+    let marks = merge_marks(doc)?
+    MergeView { revision:revision.clone(), record:move record, doc:move doc, marks:move marks }
+}
+
+@derive(Copy,Eq)
+enum ChangedBy {
+    Neither
+    One(u64)
+    Both
+    Clash
+    Chosen(u64)
+}
+
+struct MergeCase {
+    /// Ours and theirs, followed by the common version.
+    views: Vec<MergeView>
+    keys: Vec<str> = []
+    by: Map<str,ChangedBy> = Map.new<str,ChangedBy>()
+    dropped: Vec<str> = []
+}
+
+fn ChangedBy.winner(by:ChangedBy) -> Option<u64> {
+    match by { .One(side) => .Some(side), .Chosen(side) => .Some(side), _ => .None }
+}
+
+fn MergeCase.owner(c:MergeCase,key:str) -> ChangedBy { c.by.get_cloned(key) ?? .Neither }
+
+fn MergeCase.wanted(c:MergeCase,key:str) -> Option<u64> {
+    let side = c.owner(key).winner() ?? 0u64
+    if c.views[side].marks.contains(key) { .Some(side) } else { .None }
+}
+
+priv fn merge_changed(base:MergeView,other:MergeView,key:str) -> bool {
+    let a = base.marks.get_cloned(key)
+    let b = other.marks.get_cloned(key)
+    if a == b || (b is .None && key.starts_with("material:")) { return false }
+    if base.again || other.again { return true }
+    if a is .Some(_) && b is .Some(_) && base.record.find(key) is .Some(i) && other.record.find(key) is .Some(j) {
+        let x = base.record.parts[i]
+        let y = other.record.parts[j]
+        return x.digest != y.digest || !reasons(x,y).is_empty()
+    }
+    true
+}
+
+/// Re-evaluate dependencies using the chosen value before deciding what is
+/// still in conflict. Other explicit changes to the same part must survive.
+priv fn merge_agree(mut ctx:pe_plugin.AuthorCtx,mut views:Vec<MergeView>,choice:MergeChoice) fails { pe_plugin.PluginError } {
+    let names = [k.clone() for k in choice.items.keys_view() if k.starts_with("param:")]
+    names.sort()
+    for key in names {
+        let name = key[6..key.len()]
+        let .Some(side) = choice.items.get_cloned(key) else { continue }
+        let .Some(p) = views[side].doc.params.get_cloned(name) else { continue }
+        for i in [2u64,1u64-side] {
+            let .Some(old) = views[i].doc.params.get_cloned(name) else { continue }
+            if same_json(old.value,p.value) { continue }
+            let params = Map.new<str,std.json.Value>()
+            for j in 0..views[i].doc.params.len() {
+                let k = views[i].doc.params.keys_view()[j]
+                let v = views[i].doc.params.values_view()[j]
+                let _ = params.insert(k.clone(),v.value.clone())
+            }
+            let _ = params.insert(name.clone(),p.value.clone())
+            if merge_try_read(mut ctx,views[i].record.source,params,views[i].record.kept,views[i].record.images,views[i].record.libraries)? is .Some(made) {
+                views[i].marks = merge_marks(made.doc)?
+                views[i].doc = made.doc.clone()
+                views[i].again = true
+            }
+        }
+    }
+}
+
+/// A part that one person added to a parent the other removed needs a choice
+/// for the parent. Apply the choice recursively to newly orphaned descendants.
+priv fn merge_orphans(mut c:MergeCase, choice:MergeChoice) {
+    loop {
+        let changed = false
+        for key in c.keys {
+            if key.contains(":") || c.owner(key) == .Clash { continue }
+            let .Some(side) = c.wanted(key) else { continue }
+            let up: Option<str> = .None
+            for part in c.views[side].doc.parts {
+                if part.name == key { up = part.parent.clone(); break }
+            }
+            let .Some(parent) = up else { continue }
+            if c.owner(parent) == .Clash || c.wanted(parent) is .Some(_) { continue }
+            let pick:Option<u64> = if choice.items.get_cloned(parent) is .Some(s) { .Some(s) } else { choice.all }
+            if pick is .Some(s) {
+                if s == side { let _ = c.by.insert(parent.clone(),.Chosen(side)) }
+                else {
+                    let _ = c.by.insert(key.clone(),.Chosen(1-side))
+                    c.dropped.push(key.clone())
+                }
+            } else { let _ = c.by.insert(parent.clone(),.Clash) }
+            changed = true
+            break
+        }
+        if !changed { break }
+    }
+}
+
+fn merge_case(mut ctx:pe_plugin.AuthorCtx,move views:Vec<MergeView>,choice:MergeChoice)
+    -> MergeCase fails { pe_plugin.PluginError } {
+    merge_agree(mut ctx,mut views,choice)?
+    let set = std.BTreeSet.new<str>()
+    for view in views { for k in view.marks.keys_view() { let _ = set.insert(k.clone()) } }
+    let c = MergeCase { views:move views }
+    set.for_each { k => c.keys.push(k.clone()) }
+    for key in c.keys {
+        let a = merge_changed(c.views[2],c.views[0],key)
+        let b = merge_changed(c.views[2],c.views[1],key)
+        let by: ChangedBy = if !a && !b { .Neither }
+            else if !b { .One(0) } else if !a { .One(1) }
+            else if c.views[0].marks.get_cloned(key) == c.views[1].marks.get_cloned(key) { .Both }
+            else { .Clash }
+        if choice.items.get_cloned(key) is .Some(side) {
+            if key.starts_with("param:") || (by != .Both && by != .Neither) { by = .Chosen(side) }
+        } else if by == .Clash && choice.all is .Some(side) { by = .Chosen(side) }
+        let _ = c.by.insert(key.clone(),by)
+    }
+    merge_orphans(mut c,choice)
+    c
+}

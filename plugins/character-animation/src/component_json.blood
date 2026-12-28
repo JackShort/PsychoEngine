@@ -1,0 +1,1185 @@
+/// Complete JSON deserializers, serializers, patch mergers, and `world.Project` loader/validator
+/// for ALL 25 `character-animation.*` component families (1:1 with `origin/main:plugins/character-animation/src/sim.rs`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_animation
+
+// ============================================================================
+// Formatting Helpers for Component JSON
+// ============================================================================
+
+priv fn fmt_bool(b: bool) -> str { if b { "true" } else { "false" } }
+
+priv fn fmt_u64_slice(xs: [u64]) -> str {
+    let b = std.bytes.Bytes.with_capacity(xs.len() * 12u64 + 2u64)
+    b.push_byte(91u8)
+    for i in 0u64..xs.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_u64(xs[i])
+    }
+    b.push_byte(93u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn fmt_v2_3(a: [[f32; 2]; 3]) -> str {
+    "[${json_fmt_v2(a[0u64])},${json_fmt_v2(a[1u64])},${json_fmt_v2(a[2u64])}]"
+}
+
+priv fn fmt_v4_2(a: [[f32; 4]; 2]) -> str {
+    "[${json_fmt_v4(a[0u64])},${json_fmt_v4(a[1u64])}]"
+}
+
+priv fn fmt_v4_3(a: [[f32; 4]; 3]) -> str {
+    "[${json_fmt_v4(a[0u64])},${json_fmt_v4(a[1u64])},${json_fmt_v4(a[2u64])}]"
+}
+
+priv fn fmt_v4_4(a: [[f32; 4]; 4]) -> str {
+    "[${json_fmt_v4(a[0u64])},${json_fmt_v4(a[1u64])},${json_fmt_v4(a[2u64])},${json_fmt_v4(a[3u64])}]"
+}
+
+priv fn fmt_v4_6(a: [[f32; 4]; 6]) -> str {
+    "[${json_fmt_v4(a[0u64])},${json_fmt_v4(a[1u64])},${json_fmt_v4(a[2u64])},${json_fmt_v4(a[3u64])},${json_fmt_v4(a[4u64])},${json_fmt_v4(a[5u64])}]"
+}
+
+priv fn fmt_v4_8(a: [[f32; 4]; 8]) -> str {
+    "[${json_fmt_v4(a[0u64])},${json_fmt_v4(a[1u64])},${json_fmt_v4(a[2u64])},${json_fmt_v4(a[3u64])},${json_fmt_v4(a[4u64])},${json_fmt_v4(a[5u64])},${json_fmt_v4(a[6u64])},${json_fmt_v4(a[7u64])}]"
+}
+
+priv fn fmt_u32_2(a: [u32; 2]) -> str { "[${a[0u64]},${a[1u64]}]" }
+priv fn fmt_u32_4(a: [u32; 4]) -> str { "[${a[0u64]},${a[1u64]},${a[2u64]},${a[3u64]}]" }
+priv fn fmt_u32_8(a: [u32; 8]) -> str { "[${a[0u64]},${a[1u64]},${a[2u64]},${a[3u64]},${a[4u64]},${a[5u64]},${a[6u64]},${a[7u64]}]" }
+
+/// Merge an object patch onto a base component JSON object (1:1 with `sim.rs::apply_patch`).
+priv fn merge_json_patch(base_str: str, patch: std.json.Value) -> std.json.Value fails { AnimError } {
+    let base = std.json.Value.parse(base_str) catch {
+        std.json.Bad { .. } => fail anim_err("failed to parse base component JSON")
+    }
+    let .Object { keys: bk, values: bv } = base else { fail anim_err("base component is not an object") }
+    let .Object { keys: pk, values: pv } = patch else { fail anim_err("writeComponent patch must be a JSON object") }
+    let m = pe_codec.SortedMap.with_capacity<std.json.Value>(bk.len() + pk.len())
+    for i in 0u64..bk.len() { let _ = m.insert(bk[i].clone(), bv[i].clone()) }
+    for i in 0u64..pk.len() { let _ = m.insert(pk[i].clone(), pv[i].clone()) }
+    let out_k = std.buf.new<str>()
+    let out_v = std.buf.new<std.json.Value>()
+    let mkeys = m.keys_cloned()
+    for i in 0u64..mkeys.len() {
+        let k = mkeys[i]
+        if m.remove(k) is .Some(v) {
+            out_k.push(k.clone())
+            out_v.push(move v)
+        }
+    }
+    std.json.Value.Object { keys: move out_k, values: move out_v }
+}
+
+// ============================================================================
+// 1–25 Component `from_json_value` & `to_json_str`
+// ============================================================================
+
+// --- 1. MotionBank ---
+pub fn MotionBankComponent.from_json_value(v: std.json.Value) -> MotionBankComponent fails { AnimError } {
+    let .Object { keys, values } = v else { fail anim_err("MotionBank: expected object") }
+    let c = MotionBankComponent.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "count" { c.count = json_parse_u32(val, "MotionBank.count")? }
+        else if k == "first" { c.first = json_parse_vec_v4(val, "MotionBank.first")? }
+        else if k == "middle" { c.middle = json_parse_vec_v4(val, "MotionBank.middle")? }
+        else if k == "last" { c.last = json_parse_vec_v4(val, "MotionBank.last")? }
+    }
+    c
+}
+
+pub fn MotionBankComponent.to_json_str(c: MotionBankComponent) -> str {
+    "{\"count\":${c.count},\"first\":${json_fmt_v4_slice(c.first.view_of())},\"middle\":${json_fmt_v4_slice(c.middle.view_of())},\"last\":${json_fmt_v4_slice(c.last.view_of())}}"
+}
+
+// --- 2. Performer ---
+pub fn PerformerComponent.from_json_value(v: std.json.Value) -> PerformerComponent fails { AnimError } {
+    let .Object { keys, values } = v else { fail anim_err("Performer: expected object") }
+    let c = PerformerComponent.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "bank" { c.bank = json_parse_opt_str(val, "Performer.bank")? }
+        else if k == "velocity" { c.velocity = json_parse_v2(val, "Performer.velocity")? }
+        else if k == "facing" { c.facing = json_parse_v2(val, "Performer.facing")? }
+        else if k == "style" { c.style = json_parse_f32(val, "Performer.style")? }
+        else if k == "holdFeet" { c.hold_feet = json_parse_u32(val, "Performer.holdFeet")? }
+        else if k == "manualPath" { c.manual_path = json_parse_bool(val, "Performer.manualPath")? }
+        else if k == "path" { c.path = json_parse_v2_3(val, "Performer.path")? }
+        else if k == "weights" { c.weights = json_parse_v4(val, "Performer.weights")? }
+        else if k == "interval" { c.interval = json_parse_u32(val, "Performer.interval")? }
+        else if k == "grounded" { c.grounded = json_parse_bool(val, "Performer.grounded")? }
+        else if k == "gaze" { c.gaze = json_parse_v3(val, "Performer.gaze")? }
+        else if k == "reachL" { c.reach_l = json_parse_v4(val, "Performer.reachL")? }
+        else if k == "reachR" { c.reach_r = json_parse_v4(val, "Performer.reachR")? }
+        else if k == "mood" { c.mood = json_parse_v4(val, "Performer.mood")? }
+        else if k == "blink" { c.blink = json_parse_f32(val, "Performer.blink")? }
+        else if k == "autoBlink" { c.auto_blink = json_parse_bool(val, "Performer.autoBlink")? }
+        else if k == "speech" { c.speech = json_parse_v4_8(val, "Performer.speech")? }
+        else if k == "speechTick" { c.speech_tick = json_parse_u32(val, "Performer.speechTick")? }
+        else if k == "speechRate" { c.speech_rate = json_parse_f32(val, "Performer.speechRate")? }
+        else if k == "status" { c.status = json_parse_u32(val, "Performer.status")? }
+        else if k == "solvedTick" { c.solved_tick = json_parse_u32(val, "Performer.solvedTick")? }
+        else if k == "clip" { c.clip = json_parse_u32(val, "Performer.clip")? }
+        else if k == "seconds" { c.seconds = json_parse_f32(val, "Performer.seconds")? }
+        else if k == "period" { c.period = json_parse_f32(val, "Performer.period")? }
+        else if k == "phase" { c.phase = json_parse_f32(val, "Performer.phase")? }
+        else if k == "rate" { c.rate = json_parse_f32(val, "Performer.rate")? }
+        else if k == "contacts" { c.contacts = json_parse_u32(val, "Performer.contacts")? }
+        else if k == "sample" { c.sample = json_parse_u32(val, "Performer.sample")? }
+        else if k == "searched" { c.searched = json_parse_u32(val, "Performer.searched")? }
+        else if k == "costs" { c.costs = json_parse_v4(val, "Performer.costs")? }
+        else if k == "switches" { c.switches = json_parse_u32(val, "Performer.switches")? }
+        else if k == "transition" { c.transition = json_parse_bool(val, "Performer.transition")? }
+        else if k == "handL" { c.hand_l = json_parse_v4(val, "Performer.handL")? }
+        else if k == "handR" { c.hand_r = json_parse_v4(val, "Performer.handR")? }
+        else if k == "torso" { c.torso = json_parse_v3(val, "Performer.torso")? }
+        else if k == "focus" { c.focus = json_parse_v3(val, "Performer.focus")? }
+        else if k == "mouth" { c.mouth = json_parse_v4(val, "Performer.mouth")? }
+        else if k == "expression" { c.expression = json_parse_v4(val, "Performer.expression")? }
+        else if k == "eyes" { c.eyes = json_parse_v4(val, "Performer.eyes")? }
+        else if k == "inertia" { c.inertia = json_parse_v4(val, "Performer.inertia")? }
+    }
+    c
+}
+
+pub fn PerformerComponent.to_json_str(c: PerformerComponent) -> str {
+    "{\"bank\":${json_fmt_opt_str(c.bank)},\"velocity\":${json_fmt_v2(c.velocity)},\"facing\":${json_fmt_v2(c.facing)},\"style\":${json_fmt_f32(c.style)},\"holdFeet\":${c.hold_feet},\"manualPath\":${fmt_bool(c.manual_path)},\"path\":${fmt_v2_3(c.path)},\"weights\":${json_fmt_v4(c.weights)},\"interval\":${c.interval},\"grounded\":${fmt_bool(c.grounded)},\"gaze\":${json_fmt_v3(c.gaze)},\"reachL\":${json_fmt_v4(c.reach_l)},\"reachR\":${json_fmt_v4(c.reach_r)},\"mood\":${json_fmt_v4(c.mood)},\"blink\":${json_fmt_f32(c.blink)},\"autoBlink\":${fmt_bool(c.auto_blink)},\"speech\":${fmt_v4_8(c.speech)},\"speechTick\":${c.speech_tick},\"speechRate\":${json_fmt_f32(c.speech_rate)},\"status\":${c.status},\"solvedTick\":${c.solved_tick},\"clip\":${c.clip},\"seconds\":${json_fmt_f32(c.seconds)},\"period\":${json_fmt_f32(c.period)},\"phase\":${json_fmt_f32(c.phase)},\"rate\":${json_fmt_f32(c.rate)},\"contacts\":${c.contacts},\"sample\":${c.sample},\"searched\":${c.searched},\"costs\":${json_fmt_v4(c.costs)},\"switches\":${c.switches},\"transition\":${fmt_bool(c.transition)},\"handL\":${json_fmt_v4(c.hand_l)},\"handR\":${json_fmt_v4(c.hand_r)},\"torso\":${json_fmt_v3(c.torso)},\"focus\":${json_fmt_v3(c.focus)},\"mouth\":${json_fmt_v4(c.mouth)},\"expression\":${json_fmt_v4(c.expression)},\"eyes\":${json_fmt_v4(c.eyes)},\"inertia\":${json_fmt_v4(c.inertia)}}"
+}
+
+// --- 3. Rig (from_json_value already in schema.blood) ---
+pub fn RigComponent.to_json_str(c: RigComponent) -> str {
+    "{\"version\":${c.version},\"joints\":${c.joints},\"count\":${c.count},\"spine\":${c.spine},\"bind\":${json_fmt_v4_slice(c.bind.view_of())},\"frame\":${json_fmt_v4_slice(c.frame.view_of())},\"limits\":${json_fmt_v4_slice(c.limits.view_of())},\"chains\":${json_fmt_v4_slice(c.chains.view_of())},\"tips\":${json_fmt_v4_slice(c.tips.view_of())},\"digits\":${json_fmt_v4_slice(c.digits.view_of())},\"poles\":${json_fmt_v4_slice(c.poles.view_of())},\"springs\":${json_fmt_v4_slice(c.springs.view_of())},\"colliders\":${json_fmt_v4_slice(c.colliders.view_of())},\"axis\":${json_fmt_v4_slice(c.axis.view_of())},\"mirror\":${json_fmt_u32_slice(c.mirror.view_of())},\"control\":${json_fmt_v4(c.control)}}"
+}
+
+// --- 4. Posture ---
+pub fn PostureComponent.from_json_value(v: std.json.Value) -> PostureComponent fails { AnimError } {
+    let .Object { keys, values } = v else { fail anim_err("Posture: expected object") }
+    let c = PostureComponent.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "rig" { c.rig = json_parse_opt_str(val, "Posture.rig")? }
+        else if k == "iterations" { c.iterations = json_parse_u32(val, "Posture.iterations")? }
+        else if k == "manualBase" { c.manual_base = json_parse_bool(val, "Posture.manualBase")? }
+        else if k == "base" { c.base = json_parse_vec_v4(val, "Posture.base")? }
+        else if k == "basis" { c.basis = json_parse_vec_v4(val, "Posture.basis")? }
+        else if k == "plantMask" { c.plant_mask = json_parse_u32(val, "Posture.plantMask")? }
+        else if k == "groundMask" { c.ground_mask = json_parse_u32(val, "Posture.groundMask")? }
+        else if k == "reset" { c.reset = json_parse_bool(val, "Posture.reset")? }
+        else if k == "acceleration" { c.acceleration = json_parse_v3(val, "Posture.acceleration")? }
+        else if k == "attention" { c.attention = json_parse_v3(val, "Posture.attention")? }
+        else if k == "offsets" { c.offsets = json_parse_vec_v4(val, "Posture.offsets")? }
+        else if k == "socket" { c.socket = json_parse_vec_v4(val, "Posture.socket")? }
+        else if k == "socketRotation" { c.socket_rotation = json_parse_vec_v4(val, "Posture.socketRotation")? }
+        else if k == "solvedTick" { c.solved_tick = json_parse_u32(val, "Posture.solvedTick")? }
+        else if k == "status" { c.status = json_parse_u32(val, "Posture.status")? }
+        else if k == "used" { c.used = json_parse_u32(val, "Posture.used")? }
+        else if k == "active" { c.active = json_parse_u32(val, "Posture.active")? }
+        else if k == "worst" { c.worst = json_parse_f32(val, "Posture.worst")? }
+        else if k == "pelvis" { c.pelvis = json_parse_v3(val, "Posture.pelvis")? }
+        else if k == "lean" { c.lean = json_parse_v3(val, "Posture.lean")? }
+        else if k == "achieved" { c.achieved = json_parse_vec_v4(val, "Posture.achieved")? }
+        else if k == "orientation" { c.orientation = json_parse_vec_v4(val, "Posture.orientation")? }
+        else if k == "targets" { c.targets = json_parse_vec_v4(val, "Posture.targets")? }
+        else if k == "residuals" { c.residuals = json_parse_vec_v4(val, "Posture.residuals")? }
+        else if k == "rotation" { c.rotation = json_parse_vec_v4(val, "Posture.rotation")? }
+        else if k == "grips" { c.grips = json_parse_vec_v4(val, "Posture.grips")? }
+        else if k == "thumb" { c.thumb = json_parse_vec_f32(val, "Posture.thumb")? }
+        else if k == "owners" { c.owners = json_parse_vec_opt_str(val, "Posture.owners")? }
+    }
+    c
+}
+
+pub fn PostureComponent.to_json_str(c: PostureComponent) -> str {
+    "{\"rig\":${json_fmt_opt_str(c.rig)},\"iterations\":${c.iterations},\"manualBase\":${fmt_bool(c.manual_base)},\"base\":${json_fmt_v4_slice(c.base.view_of())},\"basis\":${json_fmt_v4_slice(c.basis.view_of())},\"plantMask\":${c.plant_mask},\"groundMask\":${c.ground_mask},\"reset\":${fmt_bool(c.reset)},\"acceleration\":${json_fmt_v3(c.acceleration)},\"attention\":${json_fmt_v3(c.attention)},\"offsets\":${json_fmt_v4_slice(c.offsets.view_of())},\"socket\":${json_fmt_v4_slice(c.socket.view_of())},\"socketRotation\":${json_fmt_v4_slice(c.socket_rotation.view_of())},\"solvedTick\":${c.solved_tick},\"status\":${c.status},\"used\":${c.used},\"active\":${c.active},\"worst\":${json_fmt_f32(c.worst)},\"pelvis\":${json_fmt_v3(c.pelvis)},\"lean\":${json_fmt_v3(c.lean)},\"achieved\":${json_fmt_v4_slice(c.achieved.view_of())},\"orientation\":${json_fmt_v4_slice(c.orientation.view_of())},\"targets\":${json_fmt_v4_slice(c.targets.view_of())},\"residuals\":${json_fmt_v4_slice(c.residuals.view_of())},\"rotation\":${json_fmt_v4_slice(c.rotation.view_of())},\"grips\":${json_fmt_v4_slice(c.grips.view_of())},\"thumb\":${json_fmt_f32_slice(c.thumb.view_of())},\"owners\":${json_fmt_opt_str_slice(c.owners.view_of())}}"
+}
+
+// --- 5. ContactIndex ---
+pub fn ContactIndexComponent.from_json_value(v: std.json.Value) -> ContactIndexComponent fails { AnimError } {
+    let .Object { keys, values } = v else { fail anim_err("ContactIndex: expected object") }
+    let c = ContactIndexComponent.default()
+    for i in 0u64..keys.len() {
+        if keys[i] == "common" { c.common = json_parse_vec_u32(values[i], "ContactIndex.common")? }
+    }
+    c
+}
+
+pub fn ContactIndexComponent.to_json_str(c: ContactIndexComponent) -> str {
+    "{\"common\":${json_fmt_u32_slice(c.common.view_of())}}"
+}
+
+// --- 6. MotionPage ---
+pub fn MotionPageComponent.from_json_value(v: std.json.Value) -> MotionPageComponent fails { AnimError } {
+    let .Object { keys, values } = v else { fail anim_err("MotionPage: expected object") }
+    let c = MotionPageComponent.default()
+    for i in 0u64..keys.len() {
+        if keys[i] == "samples" { c.samples = json_parse_vec_v4(values[i], "MotionPage.samples")? }
+    }
+    c
+}
+
+pub fn MotionPageComponent.to_json_str(c: MotionPageComponent) -> str {
+    "{\"samples\":${json_fmt_v4_slice(c.samples.view_of())}}"
+}
+
+// --- 7. Library ---
+pub fn LibraryComponent.from_json_value(v: std.json.Value) -> LibraryComponent fails { AnimError } {
+    let .Object { keys, values } = v else { fail anim_err("Library: expected object") }
+    let c = LibraryComponent.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "count" { c.count = json_parse_u32(val, "Library.count")? }
+        else if k == "points" { c.points = json_parse_u32(val, "Library.points")? }
+        else if k == "pages" { c.pages = json_parse_vec_opt_str(val, "Library.pages")? }
+        else if k == "tags" { c.tags = json_parse_vec_v4(val, "Library.tags")? }
+        else if k == "format" { c.format = json_parse_vec_v4(val, "Library.format")? }
+        else if k == "centroid" { c.centroid = json_parse_vec_v4(val, "Library.centroid")? }
+        else if k == "span" { c.span = json_parse_vec_v4(val, "Library.span")? }
+        else if k == "fallback" { c.fallback = json_parse_u32(val, "Library.fallback")? }
+        else if k == "normalization" { c.normalization = json_parse_v4(val, "Library.normalization")? }
+    }
+    c
+}
+
+pub fn LibraryComponent.to_json_str(c: LibraryComponent) -> str {
+    "{\"count\":${c.count},\"points\":${c.points},\"pages\":${json_fmt_opt_str_slice(c.pages.view_of())},\"tags\":${json_fmt_v4_slice(c.tags.view_of())},\"format\":${json_fmt_v4_slice(c.format.view_of())},\"centroid\":${json_fmt_v4_slice(c.centroid.view_of())},\"span\":${json_fmt_v4_slice(c.span.view_of())},\"fallback\":${c.fallback},\"normalization\":${json_fmt_v4(c.normalization)}}"
+}
+
+// --- 8. Mover ---
+pub fn MoverComponent.from_json_value(v: std.json.Value) -> MoverComponent fails { AnimError } {
+    let .Object { keys, values } = v else { fail anim_err("Mover: expected object") }
+    let c = MoverComponent.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "library" { c.library = json_parse_opt_str(val, "Mover.library")? }
+        else if k == "sourceTick" { c.source_tick = json_parse_u32(val, "Mover.sourceTick")? }
+        else if k == "input" { c.input = json_parse_v4_6(val, "Mover.input")? }
+        else if k == "weight" { c.weight = json_parse_v4_2(val, "Mover.weight")? }
+        else if k == "state" { c.state = json_parse_v4_6(val, "Mover.state")? }
+    }
+    c
+}
+
+pub fn MoverComponent.to_json_str(c: MoverComponent) -> str {
+    "{\"library\":${json_fmt_opt_str(c.library)},\"sourceTick\":${c.source_tick},\"input\":${fmt_v4_6(c.input)},\"weight\":${fmt_v4_2(c.weight)},\"state\":${fmt_v4_6(c.state)}}"
+}
+
+// --- 9. MotionDetails ---
+pub fn MotionDetailsComponent.from_json_value(v: std.json.Value) -> MotionDetailsComponent fails { AnimError } {
+    let .Object { keys, values } = v else { fail anim_err("MotionDetails: expected object") }
+    let c = MotionDetailsComponent.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "identity" { c.identity = json_parse_u32(val, "MotionDetails.identity")? }
+        else if k == "history" { c.history = json_parse_vec_v4(val, "MotionDetails.history")? }
+        else if k == "offsets" { c.offsets = json_parse_vec_v4(val, "MotionDetails.offsets")? }
+        else if k == "pose" { c.pose = json_parse_vec_v4(val, "MotionDetails.pose")? }
+        else if k == "costs" { c.costs = json_parse_v4_2(val, "MotionDetails.costs")? }
+        else if k == "alternatives" { c.alternatives = json_parse_v4_3(val, "MotionDetails.alternatives")? }
+        else if k == "rejected" { c.rejected = json_parse_v4_2(val, "MotionDetails.rejected")? }
+        else if k == "correction" { c.correction = json_parse_v4_2(val, "MotionDetails.correction")? }
+        else if k == "sourceTick" { c.source_tick = json_parse_u32(val, "MotionDetails.sourceTick")? }
+    }
+    c
+}
+
+pub fn MotionDetailsComponent.to_json_str(c: MotionDetailsComponent) -> str {
+    "{\"identity\":${c.identity},\"history\":${json_fmt_v4_slice(c.history.view_of())},\"offsets\":${json_fmt_v4_slice(c.offsets.view_of())},\"pose\":${json_fmt_v4_slice(c.pose.view_of())},\"costs\":${fmt_v4_2(c.costs)},\"alternatives\":${fmt_v4_3(c.alternatives)},\"rejected\":${fmt_v4_2(c.rejected)},\"correction\":${fmt_v4_2(c.correction)},\"sourceTick\":${c.source_tick}}"
+}
+
+// --- 10. Warp ---
+pub fn WarpComponent.from_json_value(v: std.json.Value) -> WarpComponent fails { AnimError } {
+    let .Object { keys, values } = v else { fail anim_err("Warp: expected object") }
+    let c = WarpComponent.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "target" { c.target = json_parse_opt_str(val, "Warp.target")? }
+        else if k == "point" { c.point = json_parse_v3(val, "Warp.point")? }
+        else if k == "heading" { c.heading = json_parse_v2(val, "Warp.heading")? }
+        else if k == "window" { c.window = json_parse_v4(val, "Warp.window")? }
+        else if k == "bounds" { c.bounds = json_parse_v4(val, "Warp.bounds")? }
+        else if k == "origin" { c.origin = json_parse_v3(val, "Warp.origin")? }
+        else if k == "requested" { c.requested = json_parse_v3(val, "Warp.requested")? }
+        else if k == "accepted" { c.accepted = json_parse_v3(val, "Warp.accepted")? }
+        else if k == "desired" { c.desired = json_parse_v3(val, "Warp.desired")? }
+        else if k == "facing" { c.facing = json_parse_v2(val, "Warp.facing")? }
+        else if k == "adjustments" { c.adjustments = json_parse_v4(val, "Warp.adjustments")? }
+        else if k == "active" { c.active = json_parse_bool(val, "Warp.active")? }
+        else if k == "blocked" { c.blocked = json_parse_bool(val, "Warp.blocked")? }
+        else if k == "remaining" { c.remaining = json_parse_f32(val, "Warp.remaining")? }
+        else if k == "age" { c.age = json_parse_u32(val, "Warp.age")? }
+    }
+    c
+}
+
+pub fn WarpComponent.to_json_str(c: WarpComponent) -> str {
+    "{\"target\":${json_fmt_opt_str(c.target)},\"point\":${json_fmt_v3(c.point)},\"heading\":${json_fmt_v2(c.heading)},\"window\":${json_fmt_v4(c.window)},\"bounds\":${json_fmt_v4(c.bounds)},\"origin\":${json_fmt_v3(c.origin)},\"requested\":${json_fmt_v3(c.requested)},\"accepted\":${json_fmt_v3(c.accepted)},\"desired\":${json_fmt_v3(c.desired)},\"facing\":${json_fmt_v2(c.facing)},\"adjustments\":${json_fmt_v4(c.adjustments)},\"active\":${fmt_bool(c.active)},\"blocked\":${fmt_bool(c.blocked)},\"remaining\":${json_fmt_f32(c.remaining)},\"age\":${c.age}}"
+}
+
+// --- 11. Follower ---
+pub fn FollowerComponent.from_json_value(v: std.json.Value) -> FollowerComponent fails { AnimError } {
+    let .Object { keys, values } = v else { fail anim_err("Follower: expected object") }
+    let c = FollowerComponent.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "leader" { c.leader = json_parse_opt_str(val, "Follower.leader")? }
+        else if k == "phase" { c.phase = json_parse_f32(val, "Follower.phase")? }
+        else if k == "detail" { c.detail = json_parse_u32(val, "Follower.detail")? }
+        else if k == "clock" { c.clock = json_parse_v4(val, "Follower.clock")? }
+        else if k == "support" { c.support = json_parse_u32(val, "Follower.support")? }
+        else if k == "sourceTick" { c.source_tick = json_parse_u32(val, "Follower.sourceTick")? }
+    }
+    c
+}
+
+pub fn FollowerComponent.to_json_str(c: FollowerComponent) -> str {
+    "{\"leader\":${json_fmt_opt_str(c.leader)},\"phase\":${json_fmt_f32(c.phase)},\"detail\":${c.detail},\"clock\":${json_fmt_v4(c.clock)},\"support\":${c.support},\"sourceTick\":${c.source_tick}}"
+}
+
+// --- 12. AttentionPlan ---
+pub fn AttentionPlanComponent.from_json_value(v: std.json.Value) -> AttentionPlanComponent fails { AnimError } {
+    let .Object { keys, values } = v else { fail anim_err("AttentionPlan: expected object") }
+    let c = AttentionPlanComponent.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "anchor" { c.anchor = json_parse_opt_str(val, "AttentionPlan.anchor")? }
+        else if k == "point" { c.point = json_parse_v3(val, "AttentionPlan.point")? }
+        else if k == "keep" { c.keep = json_parse_vec_opt_str(val, "AttentionPlan.keep")? }
+        else if k == "slots" { c.slots = json_parse_u32(val, "AttentionPlan.slots")? }
+        else if k == "changes" { c.changes = json_parse_u32(val, "AttentionPlan.changes")? }
+        else if k == "interval" { c.interval = json_parse_u32(val, "AttentionPlan.interval")? }
+        else if k == "fade" { c.fade = json_parse_u32(val, "AttentionPlan.fade")? }
+        else if k == "margin" { c.margin = json_parse_f32(val, "AttentionPlan.margin")? }
+        else if k == "active" { c.active = json_parse_vec_opt_str(val, "AttentionPlan.active")? }
+        else if k == "entering" { c.entering = json_parse_vec_opt_str(val, "AttentionPlan.entering")? }
+        else if k == "leaving" { c.leaving = json_parse_vec_opt_str(val, "AttentionPlan.leaving")? }
+        else if k == "epoch" { c.epoch = json_parse_u32(val, "AttentionPlan.epoch")? }
+        else if k == "sampleTick" { c.sample_tick = json_parse_u32(val, "AttentionPlan.sampleTick")? }
+        else if k == "blendTicks" { c.blend_ticks = json_parse_u32(val, "AttentionPlan.blendTicks")? }
+        else if k == "focus" { c.focus = json_parse_v3(val, "AttentionPlan.focus")? }
+        else if k == "population" { c.population = json_parse_u32(val, "AttentionPlan.population")? }
+        else if k == "radius" { c.radius = json_parse_f32(val, "AttentionPlan.radius")? }
+        else if k == "pairs" { c.pairs = json_parse_vec_opt_str(val, "AttentionPlan.pairs")? }
+        else if k == "eligible" { c.eligible = json_parse_u32(val, "AttentionPlan.eligible")? }
+        else if k == "watchers" { c.watchers = json_parse_u32(val, "AttentionPlan.watchers")? }
+        else if k == "headingHistory" { c.heading_history = json_parse_bool(val, "AttentionPlan.headingHistory")? }
+    }
+    c
+}
+
+pub fn AttentionPlanComponent.to_json_str(c: AttentionPlanComponent) -> str {
+    "{\"anchor\":${json_fmt_opt_str(c.anchor)},\"point\":${json_fmt_v3(c.point)},\"keep\":${json_fmt_opt_str_slice(c.keep.view_of())},\"slots\":${c.slots},\"changes\":${c.changes},\"interval\":${c.interval},\"fade\":${c.fade},\"margin\":${json_fmt_f32(c.margin)},\"active\":${json_fmt_opt_str_slice(c.active.view_of())},\"entering\":${json_fmt_opt_str_slice(c.entering.view_of())},\"leaving\":${json_fmt_opt_str_slice(c.leaving.view_of())},\"epoch\":${c.epoch},\"sampleTick\":${c.sample_tick},\"blendTicks\":${c.blend_ticks},\"focus\":${json_fmt_v3(c.focus)},\"population\":${c.population},\"radius\":${json_fmt_f32(c.radius)},\"pairs\":${json_fmt_opt_str_slice(c.pairs.view_of())},\"eligible\":${c.eligible},\"watchers\":${c.watchers},\"headingHistory\":${fmt_bool(c.heading_history)}}"
+}
+
+// --- 13. Attention ---
+pub fn AttentionComponent.from_json_value(v: std.json.Value) -> AttentionComponent fails { AnimError } {
+    let .Object { keys, values } = v else { fail anim_err("Attention: expected object") }
+    let c = AttentionComponent.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "placement" { c.placement = json_parse_u32_4(val, "Attention.placement")? }
+        else if k == "mesh" { c.mesh = json_parse_u32_8(val, "Attention.mesh")? }
+        else if k == "basis" { c.basis = json_parse_v4(val, "Attention.basis")? }
+        else if k == "point" { c.point = json_parse_v3(val, "Attention.point")? }
+        else if k == "target" { c.target = json_parse_opt_str(val, "Attention.target")? }
+        else if k == "limits" { c.limits = json_parse_v2(val, "Attention.limits")? }
+        else if k == "response" { c.response = json_parse_v2(val, "Attention.response")? }
+        else if k == "noise" { c.noise = json_parse_f32(val, "Attention.noise")? }
+        else if k == "weight" { c.weight = json_parse_f32(val, "Attention.weight")? }
+        else if k == "cadence" { c.cadence = json_parse_u32(val, "Attention.cadence")? }
+        else if k == "capture" { c.capture = json_parse_bool(val, "Attention.capture")? }
+        else if k == "sampleTick" { c.sample_tick = json_parse_u32(val, "Attention.sampleTick")? }
+        else if k == "sourceTick" { c.source_tick = json_parse_u32(val, "Attention.sourceTick")? }
+        else if k == "observedTick" { c.observed_tick = json_parse_u32(val, "Attention.observedTick")? }
+        else if k == "motion" { c.motion = json_parse_v4(val, "Attention.motion")? }
+        else if k == "requested" { c.requested = json_parse_v2(val, "Attention.requested")? }
+        else if k == "incoming" { c.incoming = json_parse_v3(val, "Attention.incoming")? }
+        else if k == "prior" { c.prior = json_parse_v3(val, "Attention.prior")? }
+        else if k == "solved" { c.solved = json_parse_v3(val, "Attention.solved")? }
+        else if k == "historyTick" { c.history_tick = json_parse_u32(val, "Attention.historyTick")? }
+        else if k == "history" { c.history = json_parse_v2(val, "Attention.history")? }
+    }
+    c
+}
+
+pub fn AttentionComponent.to_json_str(c: AttentionComponent) -> str {
+    "{\"placement\":${fmt_u32_4(c.placement)},\"mesh\":${fmt_u32_8(c.mesh)},\"basis\":${json_fmt_v4(c.basis)},\"point\":${json_fmt_v3(c.point)},\"target\":${json_fmt_opt_str(c.target)},\"limits\":${json_fmt_v2(c.limits)},\"response\":${json_fmt_v2(c.response)},\"noise\":${json_fmt_f32(c.noise)},\"weight\":${json_fmt_f32(c.weight)},\"cadence\":${c.cadence},\"capture\":${fmt_bool(c.capture)},\"sampleTick\":${c.sample_tick},\"sourceTick\":${c.source_tick},\"observedTick\":${c.observed_tick},\"motion\":${json_fmt_v4(c.motion)},\"requested\":${json_fmt_v2(c.requested)},\"incoming\":${json_fmt_v3(c.incoming)},\"prior\":${json_fmt_v3(c.prior)},\"solved\":${json_fmt_v3(c.solved)},\"historyTick\":${c.history_tick},\"history\":${json_fmt_v2(c.history)}}"
+}
+
+// --- 14. AttentionStyle ---
+pub fn AttentionStyleComponent.from_json_value(v: std.json.Value) -> AttentionStyleComponent fails { AnimError } {
+    let .Object { keys, values } = v else { fail anim_err("AttentionStyle: expected object") }
+    let c = AttentionStyleComponent.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "placement" { c.placement = json_parse_u32_4(val, "AttentionStyle.placement")? }
+        else if k == "mesh" { c.mesh = json_parse_u32_8(val, "AttentionStyle.mesh")? }
+        else if k == "basis" { c.basis = json_parse_v4(val, "AttentionStyle.basis")? }
+        else if k == "point" { c.point = json_parse_v3(val, "AttentionStyle.point")? }
+        else if k == "target" { c.target = json_parse_opt_str(val, "AttentionStyle.target")? }
+        else if k == "limits" { c.limits = json_parse_v2(val, "AttentionStyle.limits")? }
+        else if k == "response" { c.response = json_parse_v2(val, "AttentionStyle.response")? }
+        else if k == "noise" { c.noise = json_parse_f32(val, "AttentionStyle.noise")? }
+        else if k == "weight" { c.weight = json_parse_f32(val, "AttentionStyle.weight")? }
+    }
+    c
+}
+
+pub fn AttentionStyleComponent.to_json_str(c: AttentionStyleComponent) -> str {
+    "{\"placement\":${fmt_u32_4(c.placement)},\"mesh\":${fmt_u32_8(c.mesh)},\"basis\":${json_fmt_v4(c.basis)},\"point\":${json_fmt_v3(c.point)},\"target\":${json_fmt_opt_str(c.target)},\"limits\":${json_fmt_v2(c.limits)},\"response\":${json_fmt_v2(c.response)},\"noise\":${json_fmt_f32(c.noise)},\"weight\":${json_fmt_f32(c.weight)}}"
+}
+
+// --- 15. AttentionMember ---
+pub fn AttentionMemberComponent.from_json_value(v: std.json.Value) -> AttentionMemberComponent fails { AnimError } {
+    let .Object { keys, values } = v else { fail anim_err("AttentionMember: expected object") }
+    let c = AttentionMemberComponent.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "style" { c.style = json_parse_opt_str(val, "AttentionMember.style")? }
+        else if k == "cadence" { c.cadence = json_parse_u32(val, "AttentionMember.cadence")? }
+        else if k == "capture" { c.capture = json_parse_bool(val, "AttentionMember.capture")? }
+    }
+    c
+}
+
+pub fn AttentionMemberComponent.to_json_str(c: AttentionMemberComponent) -> str {
+    "{\"style\":${json_fmt_opt_str(c.style)},\"cadence\":${c.cadence},\"capture\":${fmt_bool(c.capture)}}"
+}
+
+// --- 16. Ensemble ---
+pub fn EnsembleComponent.from_json_value(v: std.json.Value) -> EnsembleComponent fails { AnimError } {
+    let .Object { keys, values } = v else { fail anim_err("Ensemble: expected object") }
+    let c = EnsembleComponent.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "count" { c.count = json_parse_u32(val, "Ensemble.count")? }
+        else if k == "people" { c.people = json_parse_vec_opt_str(val, "Ensemble.people")? }
+        else if k == "anchors" { c.anchors = json_parse_vec_opt_str(val, "Ensemble.anchors")? }
+        else if k == "clips" { c.clips = json_parse_vec_u32(val, "Ensemble.clips")? }
+        else if k == "seconds" { c.seconds = json_parse_vec_f32(val, "Ensemble.seconds")? }
+        else if k == "duration" { c.duration = json_parse_u32(val, "Ensemble.duration")? }
+        else if k == "windows" { c.windows = json_parse_vec_v4(val, "Ensemble.windows")? }
+        else if k == "offsets" { c.offsets = json_parse_vec_v4(val, "Ensemble.offsets")? }
+        else if k == "rotations" { c.rotations = json_parse_vec_v4(val, "Ensemble.rotations")? }
+        else if k == "markers" { c.markers = json_parse_vec_v4(val, "Ensemble.markers")? }
+        else if k == "limits" { c.limits = json_parse_v4(val, "Ensemble.limits")? }
+        else if k == "speed" { c.speed = json_parse_f32(val, "Ensemble.speed")? }
+        else if k == "cursor" { c.cursor = json_parse_f32(val, "Ensemble.cursor")? }
+        else if k == "phase" { c.phase = json_parse_f32(val, "Ensemble.phase")? }
+        else if k == "seed" { c.seed = json_parse_u32(val, "Ensemble.seed")? }
+        else if k == "epoch" { c.epoch = json_parse_u32(val, "Ensemble.epoch")? }
+        else if k == "status" { c.status = json_parse_u32(val, "Ensemble.status")? }
+        else if k == "seen" { c.seen = json_parse_vec_u32(val, "Ensemble.seen")? }
+        else if k == "seenWords" { c.seen_words = json_parse_vec_u64(val, "Ensemble.seenWords")? }
+        else if k == "interruptTick" { c.interrupt_tick = json_parse_u32(val, "Ensemble.interruptTick")? }
+        else if k == "held" { c.held = json_parse_vec_f32(val, "Ensemble.held")? }
+        else if k == "events" { c.events = json_parse_u32(val, "Ensemble.events")? }
+    }
+    c
+}
+
+pub fn EnsembleComponent.to_json_str(c: EnsembleComponent) -> str {
+    "{\"count\":${c.count},\"people\":${json_fmt_opt_str_slice(c.people.view_of())},\"anchors\":${json_fmt_opt_str_slice(c.anchors.view_of())},\"clips\":${json_fmt_u32_slice(c.clips.view_of())},\"seconds\":${json_fmt_f32_slice(c.seconds.view_of())},\"duration\":${c.duration},\"windows\":${json_fmt_v4_slice(c.windows.view_of())},\"offsets\":${json_fmt_v4_slice(c.offsets.view_of())},\"rotations\":${json_fmt_v4_slice(c.rotations.view_of())},\"markers\":${json_fmt_v4_slice(c.markers.view_of())},\"limits\":${json_fmt_v4(c.limits)},\"speed\":${json_fmt_f32(c.speed)},\"cursor\":${json_fmt_f32(c.cursor)},\"phase\":${json_fmt_f32(c.phase)},\"seed\":${c.seed},\"epoch\":${c.epoch},\"status\":${c.status},\"seen\":${json_fmt_u32_slice(c.seen.view_of())},\"seenWords\":${fmt_u64_slice(c.seen_words.view_of())},\"interruptTick\":${c.interrupt_tick},\"held\":${json_fmt_f32_slice(c.held.view_of())},\"events\":${c.events}}"
+}
+
+// --- 17. Role ---
+pub fn RoleComponent.from_json_value(v: std.json.Value) -> RoleComponent fails { AnimError } {
+    let .Object { keys, values } = v else { fail anim_err("Role: expected object") }
+    let c = RoleComponent.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "group" { c.group = json_parse_opt_str(val, "Role.group")? }
+        else if k == "index" { c.index = json_parse_u32(val, "Role.index")? }
+        else if k == "owner" { c.owner = json_parse_opt_str(val, "Role.owner")? }
+        else if k == "goal" { c.goal = json_parse_v3(val, "Role.goal")? }
+        else if k == "orientation" { c.orientation = json_parse_v4(val, "Role.orientation")? }
+        else if k == "clip" { c.clip = json_parse_u32(val, "Role.clip")? }
+        else if k == "seconds" { c.seconds = json_parse_f32(val, "Role.seconds")? }
+        else if k == "lock" { c.lock = json_parse_f32(val, "Role.lock")? }
+        else if k == "driver" { c.driver = json_parse_bool(val, "Role.driver")? }
+        else if k == "active" { c.active = json_parse_bool(val, "Role.active")? }
+        else if k == "started" { c.started = json_parse_u32(val, "Role.started")? }
+        else if k == "released" { c.released = json_parse_u32(val, "Role.released")? }
+        else if k == "raised" { c.raised = json_parse_u32(val, "Role.raised")? }
+        else if k == "sourceTick" { c.source_tick = json_parse_u32(val, "Role.sourceTick")? }
+        else if k == "socket" { c.socket = json_parse_v3(val, "Role.socket")? }
+        else if k == "socketOrientation" { c.socket_orientation = json_parse_v4(val, "Role.socketOrientation")? }
+        else if k == "contact" { c.contact = json_parse_v4_4(val, "Role.contact")? }
+        else if k == "reached" { c.reached = json_parse_v4_4(val, "Role.reached")? }
+    }
+    c
+}
+
+pub fn RoleComponent.to_json_str(c: RoleComponent) -> str {
+    "{\"group\":${json_fmt_opt_str(c.group)},\"index\":${c.index},\"owner\":${json_fmt_opt_str(c.owner)},\"goal\":${json_fmt_v3(c.goal)},\"orientation\":${json_fmt_v4(c.orientation)},\"clip\":${c.clip},\"seconds\":${json_fmt_f32(c.seconds)},\"lock\":${json_fmt_f32(c.lock)},\"driver\":${fmt_bool(c.driver)},\"active\":${fmt_bool(c.active)},\"started\":${c.started},\"released\":${c.released},\"raised\":${c.raised},\"sourceTick\":${c.source_tick},\"socket\":${json_fmt_v3(c.socket)},\"socketOrientation\":${json_fmt_v4(c.socket_orientation)},\"contact\":${fmt_v4_4(c.contact)},\"reached\":${fmt_v4_4(c.reached)}}"
+}
+
+// --- 18. Puppet ---
+pub fn PuppetComponent.from_json_value(v: std.json.Value) -> PuppetComponent fails { AnimError } {
+    let .Object { keys, values } = v else { fail anim_err("Puppet: expected object") }
+    let c = PuppetComponent.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "count" { c.count = json_parse_u32(val, "Puppet.count")? }
+        else if k == "bodies" { c.bodies = json_parse_vec_opt_str(val, "Puppet.bodies")? }
+        else if k == "root" { c.root = json_parse_u32(val, "Puppet.root")? }
+        else if k == "mask" { c.mask = json_parse_u32(val, "Puppet.mask")? }
+        else if k == "maskWords" { c.mask_words = json_parse_vec_u64(val, "Puppet.maskWords")? }
+        else if k == "clearance" { c.clearance = json_parse_v3(val, "Puppet.clearance")? }
+        else if k == "worldMask" { c.world_mask = json_parse_u32(val, "Puppet.worldMask")? }
+        else if k == "recoveryClips" { c.recovery_clips = json_parse_u32_2(val, "Puppet.recoveryClips")? }
+        else if k == "axis" { c.axis = json_parse_v3(val, "Puppet.axis")? }
+        else if k == "strength" { c.strength = json_parse_f32(val, "Puppet.strength")? }
+        else if k == "mode" { c.mode = json_parse_u32(val, "Puppet.mode")? }
+        else if k == "owner" { c.owner = json_parse_u32(val, "Puppet.owner")? }
+        else if k == "start" { c.start = json_parse_u32(val, "Puppet.start")? }
+        else if k == "span" { c.span = json_parse_u32(val, "Puppet.span")? }
+        else if k == "prior" { c.prior = json_parse_u32(val, "Puppet.prior")? }
+        else if k == "priorWords" { c.prior_words = json_parse_vec_u64(val, "Puppet.priorWords")? }
+        else if k == "transition" { c.transition = json_parse_f32(val, "Puppet.transition")? }
+        else if k == "clip" { c.clip = json_parse_u32(val, "Puppet.clip")? }
+        else if k == "faceUp" { c.face_up = json_parse_bool(val, "Puppet.faceUp")? }
+        else if k == "blocked" { c.blocked = json_parse_u32(val, "Puppet.blocked")? }
+        else if k == "align" { c.align = json_parse_v3(val, "Puppet.align")? }
+        else if k == "heading" { c.heading = json_parse_v4(val, "Puppet.heading")? }
+        else if k == "support" { c.support = json_parse_opt_str(val, "Puppet.support")? }
+        else if k == "sampleTick" { c.sample_tick = json_parse_u32(val, "Puppet.sampleTick")? }
+        else if k == "linear" { c.linear = json_parse_v3(val, "Puppet.linear")? }
+        else if k == "angular" { c.angular = json_parse_v3(val, "Puppet.angular")? }
+    }
+    c
+}
+
+pub fn PuppetComponent.to_json_str(c: PuppetComponent) -> str {
+    "{\"count\":${c.count},\"bodies\":${json_fmt_opt_str_slice(c.bodies.view_of())},\"root\":${c.root},\"mask\":${c.mask},\"maskWords\":${fmt_u64_slice(c.mask_words.view_of())},\"clearance\":${json_fmt_v3(c.clearance)},\"worldMask\":${c.world_mask},\"recoveryClips\":${fmt_u32_2(c.recovery_clips)},\"axis\":${json_fmt_v3(c.axis)},\"strength\":${json_fmt_f32(c.strength)},\"mode\":${c.mode},\"owner\":${c.owner},\"start\":${c.start},\"span\":${c.span},\"prior\":${c.prior},\"priorWords\":${fmt_u64_slice(c.prior_words.view_of())},\"transition\":${json_fmt_f32(c.transition)},\"clip\":${c.clip},\"faceUp\":${fmt_bool(c.face_up)},\"blocked\":${c.blocked},\"align\":${json_fmt_v3(c.align)},\"heading\":${json_fmt_v4(c.heading)},\"support\":${json_fmt_opt_str(c.support)},\"sampleTick\":${c.sample_tick},\"linear\":${json_fmt_v3(c.linear)},\"angular\":${json_fmt_v3(c.angular)}}"
+}
+
+// --- 19. Drive ---
+pub fn DriveComponent.from_json_value(v: std.json.Value) -> DriveComponent fails { AnimError } {
+    let .Object { keys, values } = v else { fail anim_err("Drive: expected object") }
+    let c = DriveComponent.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "puppet" { c.puppet = json_parse_opt_str(val, "Drive.puppet")? }
+        else if k == "joint" { c.joint = json_parse_u32(val, "Drive.joint")? }
+        else if k == "point" { c.point = json_parse_v3(val, "Drive.point")? }
+        else if k == "orientation" { c.orientation = json_parse_v4(val, "Drive.orientation")? }
+        else if k == "stiffness" { c.stiffness = json_parse_v4(val, "Drive.stiffness")? }
+        else if k == "clamp" { c.clamp = json_parse_v4(val, "Drive.clamp")? }
+        else if k == "offset" { c.offset = json_parse_v3(val, "Drive.offset")? }
+        else if k == "jointRotation" { c.joint_rotation = json_parse_v4(val, "Drive.jointRotation")? }
+        else if k == "followBase" { c.follow_base = json_parse_bool(val, "Drive.followBase")? }
+        else if k == "relativeTo" { c.relative_to = json_parse_opt_str(val, "Drive.relativeTo")? }
+        else if k == "rest" { c.rest = json_parse_v4(val, "Drive.rest")? }
+        else if k == "cone" { c.cone = json_parse_v4(val, "Drive.cone")? }
+        else if k == "violation" { c.violation = json_parse_f32(val, "Drive.violation")? }
+        else if k == "reaction" { c.reaction = json_parse_v3(val, "Drive.reaction")? }
+        else if k == "projected" { c.projected = json_parse_bool(val, "Drive.projected")? }
+        else if k == "animated" { c.animated = json_parse_v3(val, "Drive.animated")? }
+        else if k == "previous" { c.previous = json_parse_v4(val, "Drive.previous")? }
+        else if k == "ready" { c.ready = json_parse_bool(val, "Drive.ready")? }
+        else if k == "weight" { c.weight = json_parse_f32(val, "Drive.weight")? }
+        else if k == "initial" { c.initial = json_parse_f32(val, "Drive.initial")? }
+        else if k == "solved" { c.solved = json_parse_v3(val, "Drive.solved")? }
+        else if k == "rotation" { c.rotation = json_parse_v4(val, "Drive.rotation")? }
+        else if k == "frozen" { c.frozen = json_parse_v3(val, "Drive.frozen")? }
+        else if k == "held" { c.held = json_parse_v4(val, "Drive.held")? }
+        else if k == "force" { c.force = json_parse_v3(val, "Drive.force")? }
+        else if k == "torque" { c.torque = json_parse_v3(val, "Drive.torque")? }
+        else if k == "sourceTick" { c.source_tick = json_parse_u32(val, "Drive.sourceTick")? }
+        else if k == "handoff" { c.handoff = json_parse_v3(val, "Drive.handoff")? }
+        else if k == "spin" { c.spin = json_parse_v3(val, "Drive.spin")? }
+    }
+    c
+}
+
+pub fn DriveComponent.to_json_str(c: DriveComponent) -> str {
+    "{\"puppet\":${json_fmt_opt_str(c.puppet)},\"joint\":${c.joint},\"point\":${json_fmt_v3(c.point)},\"orientation\":${json_fmt_v4(c.orientation)},\"stiffness\":${json_fmt_v4(c.stiffness)},\"clamp\":${json_fmt_v4(c.clamp)},\"offset\":${json_fmt_v3(c.offset)},\"jointRotation\":${json_fmt_v4(c.joint_rotation)},\"followBase\":${fmt_bool(c.follow_base)},\"relativeTo\":${json_fmt_opt_str(c.relative_to)},\"rest\":${json_fmt_v4(c.rest)},\"cone\":${json_fmt_v4(c.cone)},\"violation\":${json_fmt_f32(c.violation)},\"reaction\":${json_fmt_v3(c.reaction)},\"projected\":${fmt_bool(c.projected)},\"animated\":${json_fmt_v3(c.animated)},\"previous\":${json_fmt_v4(c.previous)},\"ready\":${fmt_bool(c.ready)},\"weight\":${json_fmt_f32(c.weight)},\"initial\":${json_fmt_f32(c.initial)},\"solved\":${json_fmt_v3(c.solved)},\"rotation\":${json_fmt_v4(c.rotation)},\"frozen\":${json_fmt_v3(c.frozen)},\"held\":${json_fmt_v4(c.held)},\"force\":${json_fmt_v3(c.force)},\"torque\":${json_fmt_v3(c.torque)},\"sourceTick\":${c.source_tick},\"handoff\":${json_fmt_v3(c.handoff)},\"spin\":${json_fmt_v3(c.spin)}}"
+}
+
+// --- 20. SpeechPage ---
+pub fn SpeechPageComponent.from_json_value(v: std.json.Value) -> SpeechPageComponent fails { AnimError } {
+    let .Object { keys, values } = v else { fail anim_err("SpeechPage: expected object") }
+    let c = SpeechPageComponent.default()
+    for i in 0u64..keys.len() {
+        if keys[i] == "frames" { c.frames = json_parse_vec_v4(values[i], "SpeechPage.frames")? }
+    }
+    c
+}
+
+pub fn SpeechPageComponent.to_json_str(c: SpeechPageComponent) -> str {
+    "{\"frames\":${json_fmt_v4_slice(c.frames.view_of())}}"
+}
+
+// --- 21. Utterance ---
+pub fn UtteranceComponent.from_json_value(v: std.json.Value) -> UtteranceComponent fails { AnimError } {
+    let .Object { keys, values } = v else { fail anim_err("Utterance: expected object") }
+    let c = UtteranceComponent.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "pages" { c.pages = json_parse_vec_opt_str(val, "Utterance.pages")? }
+        else if k == "size" { c.size = json_parse_u32(val, "Utterance.size")? }
+        else if k == "fps" { c.fps = json_parse_u32(val, "Utterance.fps")? }
+        else if k == "quality" { c.quality = json_parse_u32(val, "Utterance.quality")? }
+        else if k == "track" { c.track = json_parse_u32(val, "Utterance.track")? }
+    }
+    c
+}
+
+pub fn UtteranceComponent.to_json_str(c: UtteranceComponent) -> str {
+    "{\"pages\":${json_fmt_opt_str_slice(c.pages.view_of())},\"size\":${c.size},\"fps\":${c.fps},\"quality\":${c.quality},\"track\":${c.track}}"
+}
+
+// --- 22. Dialogue ---
+pub fn DialogueComponent.from_json_value(v: std.json.Value) -> DialogueComponent fails { AnimError } {
+    let .Object { keys, values } = v else { fail anim_err("Dialogue: expected object") }
+    let c = DialogueComponent.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "line" { c.line = json_parse_opt_str(val, "Dialogue.line")? }
+        else if k == "requested" { c.requested = json_parse_u32(val, "Dialogue.requested")? }
+        else if k == "allowed" { c.allowed = json_parse_u32(val, "Dialogue.allowed")? }
+        else if k == "channels" { c.channels = json_parse_u32(val, "Dialogue.channels")? }
+        else if k == "instance" { c.instance = json_parse_u32(val, "Dialogue.instance")? }
+        else if k == "generation" { c.generation = json_parse_u32(val, "Dialogue.generation")? }
+        else if k == "revision" { c.revision = json_parse_u32(val, "Dialogue.revision")? }
+        else if k == "sourceRate" { c.source_rate = json_parse_u32(val, "Dialogue.sourceRate")? }
+        else if k == "frames" { c.frames = json_parse_u32(val, "Dialogue.frames")? }
+        else if k == "audioFlags" { c.audio_flags = json_parse_u32(val, "Dialogue.audioFlags")? }
+        else if k == "sampleRemainder" { c.sample_remainder = json_parse_u32(val, "Dialogue.sampleRemainder")? }
+        else if k == "source" { c.source = json_parse_f32(val, "Dialogue.source")? }
+        else if k == "sample" { c.sample = json_parse_u32(val, "Dialogue.sample")? }
+        else if k == "sourceTick" { c.source_tick = json_parse_u32(val, "Dialogue.sourceTick")? }
+        else if k == "speed" { c.speed = json_parse_f32(val, "Dialogue.speed")? }
+        else if k == "manual" { c.manual = json_parse_bool(val, "Dialogue.manual")? }
+        else if k == "start" { c.start = json_parse_u32(val, "Dialogue.start")? }
+        else if k == "pause" { c.pause = json_parse_bool(val, "Dialogue.pause")? }
+        else if k == "looping" { c.looping = json_parse_bool(val, "Dialogue.looping")? }
+        else if k == "delivered" { c.delivered = json_parse_u32(val, "Dialogue.delivered")? }
+        else if k == "reason" { c.reason = json_parse_u32(val, "Dialogue.reason")? }
+        else if k == "confidence" { c.confidence = json_parse_f32(val, "Dialogue.confidence")? }
+        else if k == "cue" { c.cue = json_parse_u32(val, "Dialogue.cue")? }
+        else if k == "active" { c.active = json_parse_bool(val, "Dialogue.active")? }
+        else if k == "frame" { c.frame = json_parse_u32(val, "Dialogue.frame")? }
+        else if k == "mood" { c.mood = json_parse_v4(val, "Dialogue.mood")? }
+        else if k == "aim" { c.aim = json_parse_v3(val, "Dialogue.aim")? }
+        else if k == "headWeight" { c.head_weight = json_parse_f32(val, "Dialogue.headWeight")? }
+        else if k == "autoBlink" { c.auto_blink = json_parse_bool(val, "Dialogue.autoBlink")? }
+        else if k == "blink" { c.blink = json_parse_f32(val, "Dialogue.blink")? }
+        else if k == "mouth" { c.mouth = json_parse_v4(val, "Dialogue.mouth")? }
+        else if k == "expression" { c.expression = json_parse_v4(val, "Dialogue.expression")? }
+        else if k == "eyes" { c.eyes = json_parse_v4(val, "Dialogue.eyes")? }
+        else if k == "focus" { c.focus = json_parse_v3(val, "Dialogue.focus")? }
+        else if k == "gesture" { c.gesture = json_parse_v4(val, "Dialogue.gesture")? }
+        else if k == "overrides" { c.overrides = json_parse_v4_4(val, "Dialogue.overrides")? }
+        else if k == "values" { c.values = json_parse_v4_4(val, "Dialogue.values")? }
+        else if k == "on" { c.on = json_parse_u32(val, "Dialogue.on")? }
+    }
+    c
+}
+
+pub fn DialogueComponent.to_json_str(c: DialogueComponent) -> str {
+    "{\"line\":${json_fmt_opt_str(c.line)},\"requested\":${c.requested},\"allowed\":${c.allowed},\"channels\":${c.channels},\"instance\":${c.instance},\"generation\":${c.generation},\"revision\":${c.revision},\"sourceRate\":${c.source_rate},\"frames\":${c.frames},\"audioFlags\":${c.audio_flags},\"sampleRemainder\":${c.sample_remainder},\"source\":${json_fmt_f32(c.source)},\"sample\":${c.sample},\"sourceTick\":${c.source_tick},\"speed\":${json_fmt_f32(c.speed)},\"manual\":${fmt_bool(c.manual)},\"start\":${c.start},\"pause\":${fmt_bool(c.pause)},\"looping\":${fmt_bool(c.looping)},\"delivered\":${c.delivered},\"reason\":${c.reason},\"confidence\":${json_fmt_f32(c.confidence)},\"cue\":${c.cue},\"active\":${fmt_bool(c.active)},\"frame\":${c.frame},\"mood\":${json_fmt_v4(c.mood)},\"aim\":${json_fmt_v3(c.aim)},\"headWeight\":${json_fmt_f32(c.head_weight)},\"autoBlink\":${fmt_bool(c.auto_blink)},\"blink\":${json_fmt_f32(c.blink)},\"mouth\":${json_fmt_v4(c.mouth)},\"expression\":${json_fmt_v4(c.expression)},\"eyes\":${json_fmt_v4(c.eyes)},\"focus\":${json_fmt_v3(c.focus)},\"gesture\":${json_fmt_v4(c.gesture)},\"overrides\":${fmt_v4_4(c.overrides)},\"values\":${fmt_v4_4(c.values)},\"on\":${c.on}}"
+}
+
+// --- 23. PoseInput ---
+pub fn PoseInputComponent.from_json_value(v: std.json.Value) -> PoseInputComponent fails { AnimError } {
+    let .Object { keys, values } = v else { fail anim_err("PoseInput: expected object") }
+    let c = PoseInputComponent.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "source" { c.source = json_parse_opt_str(val, "PoseInput.source")? }
+        else if k == "part" { c.part = json_parse_u32(val, "PoseInput.part")? }
+        else if k == "asset" { c.asset = json_parse_u32(val, "PoseInput.asset")? }
+        else if k == "mesh" { c.mesh = json_parse_u32_8(val, "PoseInput.mesh")? }
+        else if k == "nodes" { c.nodes = json_parse_vec_u32(val, "PoseInput.nodes")? }
+        else if k == "strict" { c.strict = json_parse_bool(val, "PoseInput.strict")? }
+        else if k == "feed" { c.feed = json_parse_bool(val, "PoseInput.feed")? }
+        else if k == "stage" { c.stage = json_parse_u32(val, "PoseInput.stage")? }
+        else if k == "weights" { c.weights = json_parse_vec_f32(val, "PoseInput.weights")? }
+        else if k == "capture" { c.capture = json_parse_bool(val, "PoseInput.capture")? }
+        else if k == "finalPose" { c.final_pose = json_parse_vec_v4(val, "PoseInput.finalPose")? }
+        else if k == "finalOrientation" { c.final_orientation = json_parse_vec_v4(val, "PoseInput.finalOrientation")? }
+        else if k == "finalTick" { c.final_tick = json_parse_u32(val, "PoseInput.finalTick")? }
+        else if k == "written" { c.written = json_parse_u32(val, "PoseInput.written")? }
+        else if k == "controlled" { c.controlled = json_parse_u32(val, "PoseInput.controlled")? }
+        else if k == "status" { c.status = json_parse_u32(val, "PoseInput.status")? }
+        else if k == "observed" { c.observed = json_parse_u32(val, "PoseInput.observed")? }
+        else if k == "previousTick" { c.previous_tick = json_parse_u32(val, "PoseInput.previousTick")? }
+        else if k == "current" { c.current = json_parse_vec_v4(val, "PoseInput.current")? }
+        else if k == "prior" { c.prior = json_parse_vec_v4(val, "PoseInput.prior")? }
+        else if k == "rotations" { c.rotations = json_parse_vec_v4(val, "PoseInput.rotations")? }
+    }
+    c
+}
+
+pub fn PoseInputComponent.to_json_str(c: PoseInputComponent) -> str {
+    "{\"source\":${json_fmt_opt_str(c.source)},\"part\":${c.part},\"asset\":${c.asset},\"mesh\":${fmt_u32_8(c.mesh)},\"nodes\":${json_fmt_u32_slice(c.nodes.view_of())},\"strict\":${fmt_bool(c.strict)},\"feed\":${fmt_bool(c.feed)},\"stage\":${c.stage},\"weights\":${json_fmt_f32_slice(c.weights.view_of())},\"capture\":${fmt_bool(c.capture)},\"finalPose\":${json_fmt_v4_slice(c.final_pose.view_of())},\"finalOrientation\":${json_fmt_v4_slice(c.final_orientation.view_of())},\"finalTick\":${c.final_tick},\"written\":${c.written},\"controlled\":${c.controlled},\"status\":${c.status},\"observed\":${c.observed},\"previousTick\":${c.previous_tick},\"current\":${json_fmt_v4_slice(c.current.view_of())},\"prior\":${json_fmt_v4_slice(c.prior.view_of())},\"rotations\":${json_fmt_v4_slice(c.rotations.view_of())}}"
+}
+
+// --- 24. Attachments ---
+pub fn AttachmentsComponent.from_json_value(v: std.json.Value) -> AttachmentsComponent fails { AnimError } {
+    let .Object { keys, values } = v else { fail anim_err("Attachments: expected object") }
+    let c = AttachmentsComponent.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "source" { c.source = json_parse_opt_str(val, "Attachments.source")? }
+        else if k == "part" { c.part = json_parse_u32(val, "Attachments.part")? }
+        else if k == "asset" { c.asset = json_parse_u32(val, "Attachments.asset")? }
+        else if k == "mesh" { c.mesh = json_parse_u32_8(val, "Attachments.mesh")? }
+        else if k == "nodes" { c.nodes = json_parse_vec_u32(val, "Attachments.nodes")? }
+        else if k == "mask" { c.mask = json_parse_u32(val, "Attachments.mask")? }
+        else if k == "role" { c.role = json_parse_bool(val, "Attachments.role")? }
+        else if k == "status" { c.status = json_parse_u32(val, "Attachments.status")? }
+        else if k == "observed" { c.observed = json_parse_u32(val, "Attachments.observed")? }
+    }
+    c
+}
+
+pub fn AttachmentsComponent.to_json_str(c: AttachmentsComponent) -> str {
+    "{\"source\":${json_fmt_opt_str(c.source)},\"part\":${c.part},\"asset\":${c.asset},\"mesh\":${fmt_u32_8(c.mesh)},\"nodes\":${json_fmt_u32_slice(c.nodes.view_of())},\"mask\":${c.mask},\"role\":${fmt_bool(c.role)},\"status\":${c.status},\"observed\":${c.observed}}"
+}
+
+// --- 25. Adaptation ---
+pub fn AdaptationComponent.from_json_value(v: std.json.Value) -> AdaptationComponent fails { AnimError } {
+    let .Object { keys, values } = v else { fail anim_err("Adaptation: expected object") }
+    let c = AdaptationComponent.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]; let val = values[i]
+        if k == "landmarks" { c.landmarks = json_parse_vec_u32(val, "Adaptation.landmarks")? }
+        else if k == "shift" { c.shift = json_parse_vec_v4(val, "Adaptation.shift")? }
+        else if k == "owned" { c.owned = json_parse_u32(val, "Adaptation.owned")? }
+        else if k == "applyContacts" { c.apply_contacts = json_parse_bool(val, "Adaptation.applyContacts")? }
+        else if k == "limits" { c.limits = json_parse_v4(val, "Adaptation.limits")? }
+        else if k == "mix" { c.mix = json_parse_f32(val, "Adaptation.mix")? }
+        else if k == "corrected" { c.corrected = json_parse_vec_v4(val, "Adaptation.corrected")? }
+        else if k == "requested" { c.requested = json_parse_v4(val, "Adaptation.requested")? }
+        else if k == "applied" { c.applied = json_parse_v4(val, "Adaptation.applied")? }
+        else if k == "clipped" { c.clipped = json_parse_u32(val, "Adaptation.clipped")? }
+        else if k == "plantMask" { c.plant_mask = json_parse_u32(val, "Adaptation.plantMask")? }
+        else if k == "sourceTick" { c.source_tick = json_parse_u32(val, "Adaptation.sourceTick")? }
+    }
+    c
+}
+
+pub fn AdaptationComponent.to_json_str(c: AdaptationComponent) -> str {
+    "{\"landmarks\":${json_fmt_u32_slice(c.landmarks.view_of())},\"shift\":${json_fmt_v4_slice(c.shift.view_of())},\"owned\":${c.owned},\"applyContacts\":${fmt_bool(c.apply_contacts)},\"limits\":${json_fmt_v4(c.limits)},\"mix\":${json_fmt_f32(c.mix)},\"corrected\":${json_fmt_v4_slice(c.corrected.view_of())},\"requested\":${json_fmt_v4(c.requested)},\"applied\":${json_fmt_v4(c.applied)},\"clipped\":${c.clipped},\"plantMask\":${c.plant_mask},\"sourceTick\":${c.source_tick}}"
+}
+
+// ============================================================================
+// Dynamic `read_component_json` & `patch_component_json` (1:1 with Rust `sim.rs`)
+// ============================================================================
+
+priv fn strip_anim_prefix(component: str) -> str {
+    if component.starts_with("character-animation.") {
+        let b: [u8] = component
+        std.text.from_utf8_lossy(b[20u64..b.len()])
+    } else {
+        component.clone()
+    }
+}
+
+/// Serialize a single entity's component as canonical JSON, or `.None` if absent.
+pub fn AnimationState.read_component_json(s: AnimationState, entity: str, component: str) -> Option<str> fails { AnimError } {
+    let short = strip_anim_prefix(component)
+    if short == "MotionBank" { return match s.motion_banks.get_view(entity) { .Some(c) => .Some(c.to_json_str()), .None => .None } }
+    if short == "Performer" { return match s.performers.get_view(entity) { .Some(c) => .Some(c.to_json_str()), .None => .None } }
+    if short == "Rig" { return match s.rigs.get_view(entity) { .Some(c) => .Some(c.to_json_str()), .None => .None } }
+    if short == "Posture" { return match s.postures.get_view(entity) { .Some(c) => .Some(c.to_json_str()), .None => .None } }
+    if short == "ContactIndex" { return match s.contact_indices.get_view(entity) { .Some(c) => .Some(c.to_json_str()), .None => .None } }
+    if short == "MotionPage" { return match s.motion_pages.get_view(entity) { .Some(c) => .Some(c.to_json_str()), .None => .None } }
+    if short == "Library" { return match s.libraries.get_view(entity) { .Some(c) => .Some(c.to_json_str()), .None => .None } }
+    if short == "Mover" { return match s.movers.get_view(entity) { .Some(c) => .Some(c.to_json_str()), .None => .None } }
+    if short == "MotionDetails" { return match s.motion_details.get_view(entity) { .Some(c) => .Some(c.to_json_str()), .None => .None } }
+    if short == "Warp" { return match s.warps.get_view(entity) { .Some(c) => .Some(c.to_json_str()), .None => .None } }
+    if short == "Follower" { return match s.followers.get_view(entity) { .Some(c) => .Some(c.to_json_str()), .None => .None } }
+    if short == "AttentionPlan" { return match s.attention_plans.get_view(entity) { .Some(c) => .Some(c.to_json_str()), .None => .None } }
+    if short == "Attention" { return match s.attentions.get_view(entity) { .Some(c) => .Some(c.to_json_str()), .None => .None } }
+    if short == "AttentionStyle" { return match s.attention_styles.get_view(entity) { .Some(c) => .Some(c.to_json_str()), .None => .None } }
+    if short == "AttentionMember" { return match s.attention_members.get_view(entity) { .Some(c) => .Some(c.to_json_str()), .None => .None } }
+    if short == "Ensemble" { return match s.ensembles.get_view(entity) { .Some(c) => .Some(c.to_json_str()), .None => .None } }
+    if short == "Role" { return match s.roles.get_view(entity) { .Some(c) => .Some(c.to_json_str()), .None => .None } }
+    if short == "Puppet" { return match s.puppets.get_view(entity) { .Some(c) => .Some(c.to_json_str()), .None => .None } }
+    if short == "Drive" { return match s.drives.get_view(entity) { .Some(c) => .Some(c.to_json_str()), .None => .None } }
+    if short == "SpeechPage" { return match s.speech_pages.get_view(entity) { .Some(c) => .Some(c.to_json_str()), .None => .None } }
+    if short == "Utterance" { return match s.utterances.get_view(entity) { .Some(c) => .Some(c.to_json_str()), .None => .None } }
+    if short == "Dialogue" { return match s.dialogues.get_view(entity) { .Some(c) => .Some(c.to_json_str()), .None => .None } }
+    if short == "PoseInput" { return match s.pose_inputs.get_view(entity) { .Some(c) => .Some(c.to_json_str()), .None => .None } }
+    if short == "Attachments" { return match s.attachments.get_view(entity) { .Some(c) => .Some(c.to_json_str()), .None => .None } }
+    if short == "Adaptation" { return match s.adaptations.get_view(entity) { .Some(c) => .Some(c.to_json_str()), .None => .None } }
+    fail anim_err("unknown character-animation component ${component}")
+}
+
+/// Merge a JSON object patch into an entity's component (creating default if missing), validate, and commit.
+pub fn AnimationState.patch_component_json(
+    mut s: AnimationState,
+    entity: str,
+    component: str,
+    patch: std.json.Value,
+) fails { AnimError } {
+    if !pe_plugin.valid_id(entity) { fail anim_err("invalid entity id ${entity}") }
+    let short = strip_anim_prefix(component)
+    if short == "MotionBank" {
+        let base = match s.motion_banks.get_view(entity) { .Some(c) => c.to_json_str(), .None => MotionBankComponent.default().to_json_str() }
+        let comp = MotionBankComponent.from_json_value(merge_json_patch(base, patch)?)?
+        comp.validate()?
+        let _ = s.motion_banks.insert(entity.clone(), move comp)
+        return
+    }
+    if short == "Performer" {
+        let base = match s.performers.get_view(entity) { .Some(c) => c.to_json_str(), .None => PerformerComponent.default().to_json_str() }
+        let comp = PerformerComponent.from_json_value(merge_json_patch(base, patch)?)?
+        comp.validate()?
+        let _ = s.performers.insert(entity.clone(), move comp)
+        return
+    }
+    if short == "Rig" {
+        let base = match s.rigs.get_view(entity) { .Some(c) => c.to_json_str(), .None => RigComponent.default().to_json_str() }
+        let comp = RigComponent.from_json_value(merge_json_patch(base, patch)?)?
+        comp.validate()?
+        let _ = s.rigs.insert(entity.clone(), move comp)
+        return
+    }
+    if short == "Posture" {
+        let base = match s.postures.get_view(entity) { .Some(c) => c.to_json_str(), .None => PostureComponent.default().to_json_str() }
+        let comp = PostureComponent.from_json_value(merge_json_patch(base, patch)?)?
+        comp.validate()?
+        let _ = s.postures.insert(entity.clone(), move comp)
+        return
+    }
+    if short == "ContactIndex" {
+        let base = match s.contact_indices.get_view(entity) { .Some(c) => c.to_json_str(), .None => ContactIndexComponent.default().to_json_str() }
+        let comp = ContactIndexComponent.from_json_value(merge_json_patch(base, patch)?)?
+        comp.validate()?
+        let _ = s.contact_indices.insert(entity.clone(), move comp)
+        return
+    }
+    if short == "MotionPage" {
+        let base = match s.motion_pages.get_view(entity) { .Some(c) => c.to_json_str(), .None => MotionPageComponent.default().to_json_str() }
+        let comp = MotionPageComponent.from_json_value(merge_json_patch(base, patch)?)?
+        comp.validate()?
+        let _ = s.motion_pages.insert(entity.clone(), move comp)
+        return
+    }
+    if short == "Library" {
+        let base = match s.libraries.get_view(entity) { .Some(c) => c.to_json_str(), .None => LibraryComponent.default().to_json_str() }
+        let comp = LibraryComponent.from_json_value(merge_json_patch(base, patch)?)?
+        comp.validate()?
+        let _ = s.libraries.insert(entity.clone(), move comp)
+        return
+    }
+    if short == "Mover" {
+        let base = match s.movers.get_view(entity) { .Some(c) => c.to_json_str(), .None => MoverComponent.default().to_json_str() }
+        let comp = MoverComponent.from_json_value(merge_json_patch(base, patch)?)?
+        comp.validate()?
+        let _ = s.movers.insert(entity.clone(), move comp)
+        return
+    }
+    if short == "MotionDetails" {
+        let base = match s.motion_details.get_view(entity) { .Some(c) => c.to_json_str(), .None => MotionDetailsComponent.default().to_json_str() }
+        let comp = MotionDetailsComponent.from_json_value(merge_json_patch(base, patch)?)?
+        comp.validate()?
+        let _ = s.motion_details.insert(entity.clone(), move comp)
+        return
+    }
+    if short == "Warp" {
+        let base = match s.warps.get_view(entity) { .Some(c) => c.to_json_str(), .None => WarpComponent.default().to_json_str() }
+        let comp = WarpComponent.from_json_value(merge_json_patch(base, patch)?)?
+        comp.validate()?
+        let _ = s.warps.insert(entity.clone(), move comp)
+        return
+    }
+    if short == "Follower" {
+        let base = match s.followers.get_view(entity) { .Some(c) => c.to_json_str(), .None => FollowerComponent.default().to_json_str() }
+        let comp = FollowerComponent.from_json_value(merge_json_patch(base, patch)?)?
+        comp.validate()?
+        let _ = s.followers.insert(entity.clone(), move comp)
+        return
+    }
+    if short == "AttentionPlan" {
+        let base = match s.attention_plans.get_view(entity) { .Some(c) => c.to_json_str(), .None => AttentionPlanComponent.default().to_json_str() }
+        let comp = AttentionPlanComponent.from_json_value(merge_json_patch(base, patch)?)?
+        comp.validate()?
+        let _ = s.attention_plans.insert(entity.clone(), move comp)
+        return
+    }
+    if short == "Attention" {
+        let base = match s.attentions.get_view(entity) { .Some(c) => c.to_json_str(), .None => AttentionComponent.default().to_json_str() }
+        let comp = AttentionComponent.from_json_value(merge_json_patch(base, patch)?)?
+        comp.validate()?
+        let _ = s.attentions.insert(entity.clone(), move comp)
+        return
+    }
+    if short == "AttentionStyle" {
+        let base = match s.attention_styles.get_view(entity) { .Some(c) => c.to_json_str(), .None => AttentionStyleComponent.default().to_json_str() }
+        let comp = AttentionStyleComponent.from_json_value(merge_json_patch(base, patch)?)?
+        comp.validate()?
+        let _ = s.attention_styles.insert(entity.clone(), move comp)
+        return
+    }
+    if short == "AttentionMember" {
+        let base = match s.attention_members.get_view(entity) { .Some(c) => c.to_json_str(), .None => AttentionMemberComponent.default().to_json_str() }
+        let comp = AttentionMemberComponent.from_json_value(merge_json_patch(base, patch)?)?
+        comp.validate()?
+        let _ = s.attention_members.insert(entity.clone(), move comp)
+        return
+    }
+    if short == "Ensemble" {
+        let base = match s.ensembles.get_view(entity) { .Some(c) => c.to_json_str(), .None => EnsembleComponent.default().to_json_str() }
+        let comp = EnsembleComponent.from_json_value(merge_json_patch(base, patch)?)?
+        comp.validate()?
+        let _ = s.ensembles.insert(entity.clone(), move comp)
+        return
+    }
+    if short == "Role" {
+        let base = match s.roles.get_view(entity) { .Some(c) => c.to_json_str(), .None => RoleComponent.default().to_json_str() }
+        let comp = RoleComponent.from_json_value(merge_json_patch(base, patch)?)?
+        comp.validate()?
+        let _ = s.roles.insert(entity.clone(), move comp)
+        return
+    }
+    if short == "Puppet" {
+        let base = match s.puppets.get_view(entity) { .Some(c) => c.to_json_str(), .None => PuppetComponent.default().to_json_str() }
+        let comp = PuppetComponent.from_json_value(merge_json_patch(base, patch)?)?
+        comp.validate()?
+        let _ = s.puppets.insert(entity.clone(), move comp)
+        return
+    }
+    if short == "Drive" {
+        let base = match s.drives.get_view(entity) { .Some(c) => c.to_json_str(), .None => DriveComponent.default().to_json_str() }
+        let comp = DriveComponent.from_json_value(merge_json_patch(base, patch)?)?
+        comp.validate()?
+        let _ = s.drives.insert(entity.clone(), move comp)
+        return
+    }
+    if short == "SpeechPage" {
+        let base = match s.speech_pages.get_view(entity) { .Some(c) => c.to_json_str(), .None => SpeechPageComponent.default().to_json_str() }
+        let comp = SpeechPageComponent.from_json_value(merge_json_patch(base, patch)?)?
+        comp.validate()?
+        let _ = s.speech_pages.insert(entity.clone(), move comp)
+        return
+    }
+    if short == "Utterance" {
+        let base = match s.utterances.get_view(entity) { .Some(c) => c.to_json_str(), .None => UtteranceComponent.default().to_json_str() }
+        let comp = UtteranceComponent.from_json_value(merge_json_patch(base, patch)?)?
+        comp.validate()?
+        let _ = s.utterances.insert(entity.clone(), move comp)
+        return
+    }
+    if short == "Dialogue" {
+        let base = match s.dialogues.get_view(entity) { .Some(c) => c.to_json_str(), .None => DialogueComponent.default().to_json_str() }
+        let comp = DialogueComponent.from_json_value(merge_json_patch(base, patch)?)?
+        comp.validate()?
+        let _ = s.dialogues.insert(entity.clone(), move comp)
+        return
+    }
+    if short == "PoseInput" {
+        let base = match s.pose_inputs.get_view(entity) { .Some(c) => c.to_json_str(), .None => PoseInputComponent.default().to_json_str() }
+        let comp = PoseInputComponent.from_json_value(merge_json_patch(base, patch)?)?
+        comp.validate()?
+        let _ = s.pose_inputs.insert(entity.clone(), move comp)
+        return
+    }
+    if short == "Attachments" {
+        let base = match s.attachments.get_view(entity) { .Some(c) => c.to_json_str(), .None => AttachmentsComponent.default().to_json_str() }
+        let comp = AttachmentsComponent.from_json_value(merge_json_patch(base, patch)?)?
+        comp.validate()?
+        let _ = s.attachments.insert(entity.clone(), move comp)
+        return
+    }
+    if short == "Adaptation" {
+        let base = match s.adaptations.get_view(entity) { .Some(c) => c.to_json_str(), .None => AdaptationComponent.default().to_json_str() }
+        let comp = AdaptationComponent.from_json_value(merge_json_patch(base, patch)?)?
+        comp.validate()?
+        let _ = s.adaptations.insert(entity.clone(), move comp)
+        return
+    }
+    fail anim_err("unknown character-animation component ${component}")
+}
+
+// ============================================================================
+// Loading & Validating ALL 25 Components from Live `world.Project`
+// ============================================================================
+
+/// Reads raw JSON for `PluginData["character-animation.<short>"]`, with fallback to
+/// legacy `Extensions["character-animation"].<short>` (matches `schema.rs::read_entity_component_raw`).
+pub fn read_world_anim_component(e: world.Entity, short: str) -> Option<std.json.Value> {
+    let key = "character-animation.${short}"
+    if e.plugin_data.get_view(key) is .Some(raw) {
+        if (try std.json.Value.parse(raw.to_owned())) is .Ok(v) { return .Some(move v) }
+    }
+    if e.custom_json.get_view("Extensions") is .Some(ext_raw) {
+        if (try std.json.Value.parse(ext_raw.to_owned())) is .Ok(ext) {
+            if json_get(ext, "character-animation") is .Some(aobj) {
+                if json_get(aobj, short) is .Some(val) { return .Some(val.clone()) }
+            }
+        }
+    }
+    .None
+}
+
+/// Validates `game.pluginConfigs["character-animation"]` and ALL 25 entity components on `world.Project`.
+pub fn validate_world_anim_project(project: world.Project) -> Vec<world.Issue> {
+    let issues = Vec.new<world.Issue>()
+    if project.game.plugin_configs.get_view(PLUGIN_ID) is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() && trimmed != "false" {
+            if (try AnimationConfig.from_json_str(trimmed)) is .Err(AnimError { message }) {
+                issues.push(world.Issue { path: "game.pluginConfigs.character-animation", message })
+            }
+        }
+    }
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        let eid = e.id
+        if read_world_anim_component(e, "MotionBank") is .Some(v) {
+            let r = try { let c = MotionBankComponent.from_json_value(v)?; c.validate()? }
+            if r is .Err(AnimError { message }) { issues.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.character-animation.MotionBank", message }) }
+        }
+        if read_world_anim_component(e, "Performer") is .Some(v) {
+            let r = try { let c = PerformerComponent.from_json_value(v)?; c.validate()? }
+            if r is .Err(AnimError { message }) { issues.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.character-animation.Performer", message }) }
+        }
+        if read_world_anim_component(e, "Rig") is .Some(v) {
+            let r = try { let c = RigComponent.from_json_value(v)?; c.validate()? }
+            if r is .Err(AnimError { message }) { issues.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.character-animation.Rig", message }) }
+        }
+        if read_world_anim_component(e, "Posture") is .Some(v) {
+            let r = try { let c = PostureComponent.from_json_value(v)?; c.validate()? }
+            if r is .Err(AnimError { message }) { issues.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.character-animation.Posture", message }) }
+        }
+        if read_world_anim_component(e, "ContactIndex") is .Some(v) {
+            let r = try { let c = ContactIndexComponent.from_json_value(v)?; c.validate()? }
+            if r is .Err(AnimError { message }) { issues.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.character-animation.ContactIndex", message }) }
+        }
+        if read_world_anim_component(e, "MotionPage") is .Some(v) {
+            let r = try { let c = MotionPageComponent.from_json_value(v)?; c.validate()? }
+            if r is .Err(AnimError { message }) { issues.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.character-animation.MotionPage", message }) }
+        }
+        if read_world_anim_component(e, "Library") is .Some(v) {
+            let r = try { let c = LibraryComponent.from_json_value(v)?; c.validate()? }
+            if r is .Err(AnimError { message }) { issues.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.character-animation.Library", message }) }
+        }
+        if read_world_anim_component(e, "Mover") is .Some(v) {
+            let r = try { let c = MoverComponent.from_json_value(v)?; c.validate()? }
+            if r is .Err(AnimError { message }) { issues.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.character-animation.Mover", message }) }
+        }
+        if read_world_anim_component(e, "MotionDetails") is .Some(v) {
+            let r = try { let c = MotionDetailsComponent.from_json_value(v)?; c.validate()? }
+            if r is .Err(AnimError { message }) { issues.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.character-animation.MotionDetails", message }) }
+        }
+        if read_world_anim_component(e, "Warp") is .Some(v) {
+            let r = try { let c = WarpComponent.from_json_value(v)?; c.validate()? }
+            if r is .Err(AnimError { message }) { issues.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.character-animation.Warp", message }) }
+        }
+        if read_world_anim_component(e, "Follower") is .Some(v) {
+            let r = try { let c = FollowerComponent.from_json_value(v)?; c.validate()? }
+            if r is .Err(AnimError { message }) { issues.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.character-animation.Follower", message }) }
+        }
+        if read_world_anim_component(e, "AttentionPlan") is .Some(v) {
+            let r = try { let c = AttentionPlanComponent.from_json_value(v)?; c.validate()? }
+            if r is .Err(AnimError { message }) { issues.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.character-animation.AttentionPlan", message }) }
+        }
+        if read_world_anim_component(e, "Attention") is .Some(v) {
+            let r = try { let c = AttentionComponent.from_json_value(v)?; c.validate()? }
+            if r is .Err(AnimError { message }) { issues.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.character-animation.Attention", message }) }
+        }
+        if read_world_anim_component(e, "AttentionStyle") is .Some(v) {
+            let r = try { let c = AttentionStyleComponent.from_json_value(v)?; c.validate()? }
+            if r is .Err(AnimError { message }) { issues.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.character-animation.AttentionStyle", message }) }
+        }
+        if read_world_anim_component(e, "AttentionMember") is .Some(v) {
+            let r = try { let c = AttentionMemberComponent.from_json_value(v)?; c.validate()? }
+            if r is .Err(AnimError { message }) { issues.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.character-animation.AttentionMember", message }) }
+        }
+        if read_world_anim_component(e, "Ensemble") is .Some(v) {
+            let r = try { let c = EnsembleComponent.from_json_value(v)?; c.validate()? }
+            if r is .Err(AnimError { message }) { issues.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.character-animation.Ensemble", message }) }
+        }
+        if read_world_anim_component(e, "Role") is .Some(v) {
+            let r = try { let c = RoleComponent.from_json_value(v)?; c.validate()? }
+            if r is .Err(AnimError { message }) { issues.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.character-animation.Role", message }) }
+        }
+        if read_world_anim_component(e, "Puppet") is .Some(v) {
+            let r = try { let c = PuppetComponent.from_json_value(v)?; c.validate()? }
+            if r is .Err(AnimError { message }) { issues.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.character-animation.Puppet", message }) }
+        }
+        if read_world_anim_component(e, "Drive") is .Some(v) {
+            let r = try { let c = DriveComponent.from_json_value(v)?; c.validate()? }
+            if r is .Err(AnimError { message }) { issues.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.character-animation.Drive", message }) }
+        }
+        if read_world_anim_component(e, "SpeechPage") is .Some(v) {
+            let r = try { let c = SpeechPageComponent.from_json_value(v)?; c.validate()? }
+            if r is .Err(AnimError { message }) { issues.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.character-animation.SpeechPage", message }) }
+        }
+        if read_world_anim_component(e, "Utterance") is .Some(v) {
+            let r = try { let c = UtteranceComponent.from_json_value(v)?; c.validate()? }
+            if r is .Err(AnimError { message }) { issues.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.character-animation.Utterance", message }) }
+        }
+        if read_world_anim_component(e, "Dialogue") is .Some(v) {
+            let r = try { let c = DialogueComponent.from_json_value(v)?; c.validate()? }
+            if r is .Err(AnimError { message }) { issues.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.character-animation.Dialogue", message }) }
+        }
+        if read_world_anim_component(e, "PoseInput") is .Some(v) {
+            let r = try { let c = PoseInputComponent.from_json_value(v)?; c.validate()? }
+            if r is .Err(AnimError { message }) { issues.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.character-animation.PoseInput", message }) }
+        }
+        if read_world_anim_component(e, "Attachments") is .Some(v) {
+            let r = try { let c = AttachmentsComponent.from_json_value(v)?; c.validate()? }
+            if r is .Err(AnimError { message }) { issues.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.character-animation.Attachments", message }) }
+        }
+        if read_world_anim_component(e, "Adaptation") is .Some(v) {
+            let r = try { let c = AdaptationComponent.from_json_value(v)?; c.validate()? }
+            if r is .Err(AnimError { message }) { issues.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.character-animation.Adaptation", message }) }
+        }
+    }
+    issues
+}
+
+/// Loads ALL 25 `character-animation.*` components from a real `world.Project`, validates each,
+/// and seeds initial tick-0 bind poses onto `pose_cache` using `project.position_on_ground(e, terrain)`!
+pub fn AnimationState.from_world_project(
+    project: world.Project,
+    move config: AnimationConfig,
+    seed: u32,
+    terrain: world.Terrain,
+) -> AnimationState fails { AnimError } {
+    let state = AnimationState.with_config(seed, move config)?
+    let authored_poses = pe_codec.SortedMap.with_capacity<ActorPose>(project.scene.entities.len())
+
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        let eid = e.id.clone()
+        let pos = project.position_on_ground(e, terrain)
+        let _ = authored_poses.insert(eid.clone(), ActorPose.from_arrays(pos, e.transform.rotation, e.transform.scale))
+
+        if read_world_anim_component(e, "MotionBank") is .Some(v) { let c = MotionBankComponent.from_json_value(v)?; c.validate()?; let _ = state.motion_banks.insert(eid.clone(), move c) }
+        if read_world_anim_component(e, "Performer") is .Some(v) { let c = PerformerComponent.from_json_value(v)?; c.validate()?; let _ = state.performers.insert(eid.clone(), move c) }
+        if read_world_anim_component(e, "Rig") is .Some(v) { let c = RigComponent.from_json_value(v)?; c.validate()?; let _ = state.rigs.insert(eid.clone(), move c) }
+        if read_world_anim_component(e, "Posture") is .Some(v) { let c = PostureComponent.from_json_value(v)?; c.validate()?; let _ = state.postures.insert(eid.clone(), move c) }
+        if read_world_anim_component(e, "ContactIndex") is .Some(v) { let c = ContactIndexComponent.from_json_value(v)?; c.validate()?; let _ = state.contact_indices.insert(eid.clone(), move c) }
+        if read_world_anim_component(e, "MotionPage") is .Some(v) { let c = MotionPageComponent.from_json_value(v)?; c.validate()?; let _ = state.motion_pages.insert(eid.clone(), move c) }
+        if read_world_anim_component(e, "Library") is .Some(v) { let c = LibraryComponent.from_json_value(v)?; c.validate()?; let _ = state.libraries.insert(eid.clone(), move c) }
+        if read_world_anim_component(e, "Mover") is .Some(v) { let c = MoverComponent.from_json_value(v)?; c.validate()?; let _ = state.movers.insert(eid.clone(), move c) }
+        if read_world_anim_component(e, "MotionDetails") is .Some(v) { let c = MotionDetailsComponent.from_json_value(v)?; c.validate()?; let _ = state.motion_details.insert(eid.clone(), move c) }
+        if read_world_anim_component(e, "Warp") is .Some(v) { let c = WarpComponent.from_json_value(v)?; c.validate()?; let _ = state.warps.insert(eid.clone(), move c) }
+        if read_world_anim_component(e, "Follower") is .Some(v) { let c = FollowerComponent.from_json_value(v)?; c.validate()?; let _ = state.followers.insert(eid.clone(), move c) }
+        if read_world_anim_component(e, "AttentionPlan") is .Some(v) { let c = AttentionPlanComponent.from_json_value(v)?; c.validate()?; let _ = state.attention_plans.insert(eid.clone(), move c) }
+        if read_world_anim_component(e, "Attention") is .Some(v) { let c = AttentionComponent.from_json_value(v)?; c.validate()?; let _ = state.attentions.insert(eid.clone(), move c) }
+        if read_world_anim_component(e, "AttentionStyle") is .Some(v) { let c = AttentionStyleComponent.from_json_value(v)?; c.validate()?; let _ = state.attention_styles.insert(eid.clone(), move c) }
+        if read_world_anim_component(e, "AttentionMember") is .Some(v) { let c = AttentionMemberComponent.from_json_value(v)?; c.validate()?; let _ = state.attention_members.insert(eid.clone(), move c) }
+        if read_world_anim_component(e, "Ensemble") is .Some(v) { let c = EnsembleComponent.from_json_value(v)?; c.validate()?; let _ = state.ensembles.insert(eid.clone(), move c) }
+        if read_world_anim_component(e, "Role") is .Some(v) { let c = RoleComponent.from_json_value(v)?; c.validate()?; let _ = state.roles.insert(eid.clone(), move c) }
+        if read_world_anim_component(e, "Puppet") is .Some(v) { let c = PuppetComponent.from_json_value(v)?; c.validate()?; let _ = state.puppets.insert(eid.clone(), move c) }
+        if read_world_anim_component(e, "Drive") is .Some(v) { let c = DriveComponent.from_json_value(v)?; c.validate()?; let _ = state.drives.insert(eid.clone(), move c) }
+        if read_world_anim_component(e, "SpeechPage") is .Some(v) { let c = SpeechPageComponent.from_json_value(v)?; c.validate()?; let _ = state.speech_pages.insert(eid.clone(), move c) }
+        if read_world_anim_component(e, "Utterance") is .Some(v) { let c = UtteranceComponent.from_json_value(v)?; c.validate()?; let _ = state.utterances.insert(eid.clone(), move c) }
+        if read_world_anim_component(e, "Dialogue") is .Some(v) { let c = DialogueComponent.from_json_value(v)?; c.validate()?; let _ = state.dialogues.insert(eid.clone(), move c) }
+        if read_world_anim_component(e, "PoseInput") is .Some(v) { let c = PoseInputComponent.from_json_value(v)?; c.validate()?; let _ = state.pose_inputs.insert(eid.clone(), move c) }
+        if read_world_anim_component(e, "Attachments") is .Some(v) { let c = AttachmentsComponent.from_json_value(v)?; c.validate()?; let _ = state.attachments.insert(eid.clone(), move c) }
+        if read_world_anim_component(e, "Adaptation") is .Some(v) { let c = AdaptationComponent.from_json_value(v)?; c.validate()?; let _ = state.adaptations.insert(eid.clone(), move c) }
+    }
+
+    state.seed_bind_poses(authored_poses)
+    state
+}

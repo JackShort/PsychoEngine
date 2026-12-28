@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the 100% Pure-Venom freestanding wasm32 WebGPU player (0 host imports, zero wasm-bindgen).
+# Build the Venom wasm32 WebGPU player. The optional threaded build imports only shared memory.
 set -eu
 
 ROOT=$(CDPATH='' cd -P -- "$(dirname -- "$0")/.." && pwd)
@@ -17,6 +17,8 @@ Usage: ./scripts/wasm.sh [web|release|dev] [--verification]
 
 Build the freestanding 0-import Pure-Venom wasm32 WebGPU player (`targets/player-web`)
 and install `target/client/player_bg.wasm` + `target/client/player.js`.
+Set `PE_WEB_THREADS=1` to package the opt-in threaded client separately into
+`target/client-threaded/` with a shared env.memory import. This preserves the default `target/client/` release seed.
 EOF
     exit 0
     ;;
@@ -51,6 +53,14 @@ elif [ -n "${2:-}" ]; then
   exit 2
 fi
 
+# Keep the regular player and its release seed intact when packaging the opt-in
+# threaded web player variant separately (ER-113). Zero Cargo or wasm-bindgen.
+threaded=0
+if [ "${PE_WEB_THREADS:-}" = 1 ]; then
+  threaded=1
+  out="$out-threaded"
+fi
+
 if [ ! -x "$VENOM_BIN" ]; then
   echo "error: Venom compiler not found at VENOM_BIN=$VENOM_BIN" >&2
   exit 1
@@ -64,64 +74,34 @@ if ! command -v wasm-ld >/dev/null 2>&1; then
   exit 1
 fi
 
-DB_DIR="${PE_WASM_DB:-$ROOT/target/venom-db-wasm}"
-mkdir -p "$out" "$DB_DIR"
-
-# Stage strictly the 100% pure-Venom subset (pkg + 10 core packages + 15 runtime plugins +
-# targets/player-web) so ZERO native FFI, ZERO engine, and ZERO author-only plugins ever enter wasm32.
-STAGE=$(mktemp -d "${TMPDIR:-/tmp}/pe-player-web-stage.XXXXXX")
-trap 'rm -rf "$STAGE"' EXIT INT TERM
-
-mkdir -p "$STAGE/packages" "$STAGE/plugins" "$STAGE/targets"
-cat > "$STAGE/workspace.blood" <<'EOF'
-Workspace {
-    members: ["pkg/*", "packages/*", "plugins/*", "targets/*"]
-}
-EOF
-cp -R "$ROOT/pkg" "$STAGE/pkg"
-for p in pe-math pe-codec pe-gpu-abi pe-play pe-plugin pe-walk test-plugin unwrap art world interface render; do
-  cp -R "$ROOT/packages/$p" "$STAGE/packages/$p"
-done
-for pl in ocean atmosphere vfx cloth fluids vegetation audio character-animation vehicles destruction crowds navigation npc ui network; do
-  cp -R "$ROOT/plugins/$pl" "$STAGE/plugins/$pl"
-done
-cp -R "$ROOT/targets/player-web" "$STAGE/targets/player-web"
-
-tmp_wasm="$out/player_bg.wasm.new"
-rm -f "$tmp_wasm"
-
+if [ "$threaded" = 1 ]; then
+  DB_DIR="${PE_WASM_DB:-$ROOT/target/venom-db-wasm-threaded}"
+else
+  DB_DIR="${PE_WASM_DB:-$ROOT/target/venom-db-wasm}"
+fi
+# The disposable pure-Venom checkout must be gone before another build reuses
+# this database. Compression only needs the published bytes.
 echo "==> [wasm:$mode] Building freestanding Pure-Venom player-web.wasm (--target wasm32-unknown-unknown --emit cdylib $opt_flag --fp-strict)..."
-(
-  cd "$STAGE"
-  # shellcheck disable=SC2086
-  "$VENOM_BIN" build player-web \
-    --emit cdylib \
-    --target wasm32-unknown-unknown \
-    $opt_flag \
-    $sym_flag \
-    --fp-strict \
-    --db "$DB_DIR" \
-    -o "$tmp_wasm"
-)
-
-python3 -B "$ROOT/scripts/release_env.py" game "$tmp_wasm"
-mv -f "$tmp_wasm" "$out/player_bg.wasm"
-cp "$ROOT/web/player.mjs" "$out/player.js"
-
-# Verify 0 host imports, 0 name sections (for web/release), and print raw + brotli-11 sizes.
-node - "$out/player_bg.wasm" "$expect_zero_names" <<'EOF'
+# shellcheck disable=SC2086
+exec python3 -B "$ROOT/scripts/wasm_stage.py" "$DB_DIR" "$out" "$threaded" "$expect_zero_names" \
+  "$VENOM_BIN" build player-web --emit cdylib --target wasm32-unknown-unknown \
+  $opt_flag $sym_flag --fp-strict <<'EOF'
 const fs = require('node:fs');
 const zlib = require('node:zlib');
 const wasmPath = process.argv[2];
 const expectZeroNames = process.argv[3] === '1';
 
-const raw = fs.readFileSync(wasmPath);
+const raw = fs.readFileSync(Number(process.argv[4]));
 const mod = new WebAssembly.Module(raw);
 const imports = WebAssembly.Module.imports(mod);
 const nameSections = WebAssembly.Module.customSections(mod, 'name');
 
-if (imports.length !== 0) {
-  console.error(`ERROR: expected 0 host imports in ${wasmPath}, got ${imports.length}:`, imports.slice(0, 8));
+const threaded = process.env.PE_WEB_THREADS === '1';
+const valid = threaded
+  ? imports.length === 1 && imports[0].module === 'env' && imports[0].name === 'memory' && imports[0].kind === 'memory'
+  : imports.length === 0;
+if (!valid) {
+  console.error(`ERROR: expected ${threaded ? 'only shared env.memory' : '0 host imports'} in ${wasmPath}, got ${imports.length}:`, imports.slice(0, 8));
   process.exit(1);
 }
 if (expectZeroNames && nameSections.length !== 0) {

@@ -1,0 +1,86 @@
+namespace world
+
+priv fn moving_clips() -> (Rig, RigTracks) {
+    let rig = Rig.none()
+    rig.nodes.push(RigNode { name: "root", parent: .None, rest: BoneTrs.identity(), matrix: .None })
+    for name in ["a", "b"] {
+        let index = rig.clips.len() * 4u64
+        rig.clips.push(RigClip {
+            name: name.clone(), length: 1.0f32
+            channels: [
+                RigChannel { node: 0u64, path: .Translation, curve: .Linear, first: index, count: 2u64 },
+                RigChannel { node: 0u64, path: .Rotation, curve: .Linear, first: index + 2u64, count: 2u64 },
+            ]
+        })
+    }
+    let keys = RigTracks {
+        exact: [
+            RigKey { time: 0.0f32, value: [0.0f32; 4] },
+            RigKey { time: 1.0f32, value: [2.0f32, 0.0f32, 0.0f32, 0.0f32] },
+            RigKey { time: 0.0f32, value: pe_math.Quat.identity().to_array() },
+            RigKey { time: 1.0f32, value: pe_math.Quat.from_rotation_y(1.0f32).to_array() },
+            RigKey { time: 0.0f32, value: [5.0f32, 0.0f32, 0.0f32, 0.0f32] },
+            RigKey { time: 1.0f32, value: [4.0f32, 0.0f32, 0.0f32, 0.0f32] },
+            RigKey { time: 0.0f32, value: pe_math.Quat.from_rotation_y(-0.5f32).to_array() },
+            RigKey { time: 1.0f32, value: pe_math.Quat.from_rotation_y(-1.0f32).to_array() },
+        ]
+    }
+    (move rig, move keys)
+}
+
+priv fn show_cut(rig: Rig, keys: RigTracks, mut pose: RigPose, actor: ActorPose, looping: bool) -> RigMotion {
+    let clip: Option<u64> = match actor.clip { .Some(name) => rig.clip(name), .None => .None }
+    pose.turn_to(rig, keys, clip, actor.seconds, looping)
+    pose.controlled(rig, keys, actor, pe_math.Mat4.identity(), 1.0f32, looping)
+}
+
+test "rig cuts: velocity continuity, exact seek and uninterrupted landing" {
+    let (rig, keys) = moving_clips()
+    let p = ActorPose.new(Presentation.default())
+    p.clip = .Some("a")
+    p.seconds = 0.5f32
+    p.animation = .Some(Animation { fade_mode: .Some("inertialize"), fade: 0.25f32 })
+    p.play("b", 1.0f32)
+    let running = RigPose.none()
+    let stats = show_cut(rig, keys, mut running, p, true)
+    assert stats.fades == 0u64 && stats.inertialized == 1u64
+    assert std.f32.abs(running.locals[0u64].translation[0u64] - 1.0f32) < 0.00001f32
+    p.advance_animation()
+    p.seconds = 1.0f32 / 60.0f32
+    let _ = show_cut(rig, keys, mut running, p, true)
+    let x = running.locals[0u64].translation[0u64]
+    assert x > 1.02f32 && x < 1.12f32
+    let fresh = RigPose.none()
+    let _ = show_cut(rig, keys, mut fresh, p, true)
+    assert running.locals == fresh.locals && running.nodes == fresh.nodes
+    for _ in 0u64..15u64 { p.advance_animation() }
+    p.seconds = 0.25f32
+    let ended = show_cut(rig, keys, mut running, p, true)
+    assert ended.inertialized == 0u64
+    assert std.f32.abs(running.locals[0u64].translation[0u64] - 4.75f32) < 0.00001f32
+}
+
+test "rig cuts: interrupted seeks preserve nonlooping and looping poses at arbitrary times" {
+    let (rig, keys) = moving_clips()
+    let continuous = RigPose.none()
+    for looping in [true, false] {
+        for start in [0.4f32, 1.3f32] {
+            for seek in [0.0f32, 0.43f32, 0.9f32] {
+                let p = ActorPose.new(Presentation.default())
+                p.clip = .Some("a")
+                p.seconds = start
+                let _ = show_cut(rig, keys, mut continuous, p, looping)
+                let before = continuous.locals[0u64].translation[0u64]
+                for name in ["b", "a"] {
+                    let rate = p.clip_rate()
+                    assert p.apply_animation_json("{\"fade\":0.12,\"fadeMode\":\"inertialize\",\"rate\":0}") is .Ok(_)
+                    p.play(name, rate)
+                    p.restart_clip(if name == "b" { seek } else { 0.7f32 })
+                    let _ = show_cut(rig, keys, mut continuous, p, looping)
+                    let after = continuous.locals[0u64].translation[0u64]
+                    assert std.f32.abs(after - before) < 0.00001f32
+                }
+            }
+        }
+    }
+}

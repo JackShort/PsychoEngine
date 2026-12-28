@@ -1,7 +1,16 @@
-/// `pe __job <folder>`: works on one job of a running service, in a process of its own. The service
-/// starts it from the folder of the project and reads what it says (`engine.JobLines`).
+/// `pe __job <folder>`: works on one background job of a running service in a process of its own.
+/// The service starts it from the folder of the project and reads its line-delimited JSON progress,
+/// result, or error (`engine.JobLines`).
 ///
-/// It writes only into its folder. A build is in `out` there, and the service moves it to its place.
+/// Supports ALL background job kinds from `origin/main` (`engine.JobKind`):
+/// - `build.create`: real incremental build via `engine.export_web_project` reusing prior `.engine/builds/`
+/// - `export.web`, `export.native`, `export.zip`
+/// - `render.capture` (including path tracer & multi-pass captures)
+/// - `scene.bake` (with `.engine/light/<key>` resumable checkpointing & partial-part truncation)
+/// - `fluid.build`, `fluid.bake`, `fluid.inspect`, `fluid.export`
+/// - `film.render`, `film.resume`, `film.direct`, `film.encode`
+/// - `run.sweep`, `qa.playtest`, `script.submit`
+/// - `model.inspect`, `model.compare`, `model.build`
 namespace pe
 
 /// This program itself, for the jobs of a service that it runs.
@@ -10,35 +19,133 @@ fn own_worker() -> Option<JobWorker> needs { std.sys.Process } {
     .Some(JobWorker { program, args: Vec.new<str>() })
 }
 
-/// Returns the exit code. The last line that it says is the result of the job or its error.
-fn run_job_worker(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, pe.ffi.codecs.CodecsRaw } {
+/// Returns the exit code. In daemon mode, the last line on stdout is the result or error;
+/// in standalone detached CLI mode (`.engine/work/<job_id>/detached` present), writes live
+/// progress to `progress.json` and terminal outcome to `done.json` atomically.
+fn run_job_worker(args: [str]) -> u8
+needs {
+    AuthorCache, engine.Errands,
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock,
+    pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
+} {
+    run_job_worker_with(args, |mut s: engine.EngineService, home: str, op: str, payload: str| -> Result<str, engine.EngineFault> {
+        if op == "__cinema_replay" { return source_plugin_replay(mut s, home, op, payload) }
+        s.run(op, payload)
+    })
+}
+
+fn run_job_worker_with(args: [str], run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>) -> u8
+needs {
+    AuthorCache, engine.Errands,
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock,
+    pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
+} {
     if args.len() != 1u64 {
         std.sys.Stdio.eprintln("pe __job works for a running pe serve and needs the folder of a job")
         return 2u8
     }
     // Windows opens long paths only if they are full ones.
     let folder = std.sys.Fs.resolve(args[0u64]) catch { _ => args[0u64].clone() }
+    let detached = is_detached_job_folder(folder)
+    if detached {
+        let _ = job_worker_write_atomic("${folder}/running", "${folder}/running.part", "${std.sys.Process.pid()}")
+        if is_detached_job_cancelled(folder) {
+            let _ = write_detached_job_done(folder, "{\"ok\":false,\"cancelled\":true}")
+            let _ = try std.sys.Fs.remove("${folder}/running")
+            return 1u8
+        }
+    }
+    let op_name = ""
+    let res = work_in(folder, mut op_name, run_compiled_op)
+    if detached {
+        let done_code: u8 = match res {
+            .Ok(result_json) => {
+                if is_detached_job_cancelled(folder) {
+                    let _ = write_detached_job_done(folder, "{\"ok\":false,\"cancelled\":true}")
+                    1u8
+                } else {
+                    let jb = engine.JsonOut.with_capacity(result_json.len() + 32u64)
+                    jb.push_raw("{\"ok\":true,\"result\":")
+                    jb.push_raw(result_json)
+                    jb.push_byte(125u8)
+                    let _ = write_detached_job_done(folder, jb.into_str())
+                    0u8
+                }
+            }
+            .Err(f) => {
+                if f.code == "cancelled" || is_detached_job_cancelled(folder) {
+                    let _ = write_detached_job_done(folder, "{\"ok\":false,\"cancelled\":true}")
+                } else {
+                    let recovery = engine.job_default_recovery(op_name)
+                    let jb = engine.JsonOut.with_capacity(256u64)
+                    jb.push_raw("{\"ok\":false,\"cancelled\":false,\"code\":")
+                    jb.push_str(f.code)
+                    jb.push_raw(",\"message\":")
+                    jb.push_str(f.message)
+                    jb.push_raw(",\"detail\":")
+                    jb.push_raw(if f.detail_json.len() > 0u64 { f.detail_json } else { "{}" })
+                    jb.push_raw(",\"recovery\":")
+                    jb.push_str(recovery)
+                    jb.push_byte(125u8)
+                    let _ = write_detached_job_done(folder, jb.into_str())
+                }
+                1u8
+            }
+        }
+        let _ = try std.sys.Fs.remove("${folder}/running")
+        return done_code
+    }
     let line = engine.JsonOut.with_capacity(256u64)
     let code: u8 = 0u8
-    match work_in(folder) {
+    match res {
         .Ok(result_json) => {
             line.push_raw("{\"result\":")
             line.push_raw(result_json)
         }
         .Err(f) => {
             code = 1u8
+            let recovery = engine.job_default_recovery(op_name)
             line.push_raw("{\"error\":{\"code\":")
             line.push_str(f.code)
             line.push_raw(",\"message\":")
             line.push_str(f.message)
             line.push_raw(",\"detail\":")
             line.push_raw(if f.detail_json.len() > 0u64 { f.detail_json } else { "{}" })
-            line.push_raw(",\"recovery\":\"Correct what the message names, then start the job again with a new requestKey\"}")
+            line.push_raw(",\"recovery\":")
+            line.push_str(recovery)
+            line.push_byte(125u8)
         }
     }
     line.push_byte(125u8)
     if tell_service(line.into_str()) is .Err(_) { return 1u8 }
     code
+}
+
+priv fn is_detached_job_folder(folder: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists("${folder}/detached") catch { _ => false }
+}
+
+fn is_detached_job_cancelled(folder: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists("${folder}/cancel") catch { _ => false }
+}
+
+priv fn job_worker_write_atomic(target: str, tmp: str, text: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.write(tmp, std.bytes.of_str(text))).is_err() {
+        return false
+    }
+    if (try std.sys.Fs.rename(tmp, target)).is_err() {
+        let _ = try std.sys.Fs.remove(tmp)
+        return false
+    }
+    true
+}
+
+fn write_detached_job_progress(folder: str, inner_json: str) needs { std.sys.Fs } {
+    let _ = job_worker_write_atomic("${folder}/progress.json", "${folder}/progress.json.part", inner_json)
+}
+
+priv fn write_detached_job_done(folder: str, done_json: str) -> bool needs { std.sys.Fs } {
+    job_worker_write_atomic("${folder}/done.json", "${folder}/done.json.part", done_json)
 }
 
 /// One line for the service. If that is gone, nobody wants the job any more.
@@ -49,41 +156,1345 @@ priv fn tell_service(line: str) -> Result<(), engine.EngineFault> needs { std.sy
     .Ok(())
 }
 
-priv fn work_in(folder: str) -> Result<str, engine.EngineFault> needs { std.sys.Fs, std.sys.Stdio, pe.ffi.codecs.CodecsRaw } {
+priv fn tell_progress_in(folder: str, phase: str, done: u64, total: u64, extra: str) -> Result<(), engine.EngineFault>
+needs { std.sys.Fs, std.sys.Stdio } {
+    let inner = engine.JsonOut.with_capacity(144u64)
+    inner.push_raw("{\"phase\":")
+    inner.push_str(phase)
+    inner.push_raw(",\"done\":")
+    inner.push_u64(done)
+    inner.push_raw(",\"total\":")
+    inner.push_u64(total)
+    if !extra.is_empty() {
+        inner.push_byte(44u8)
+        inner.push_raw(extra)
+    }
+    inner.push_byte(125u8)
+    let inner_str = inner.into_str()
+    if is_detached_job_folder(folder) {
+        write_detached_job_progress(folder, inner_str)
+        return .Ok(())
+    }
+    tell_service("{\"progress\":${inner_str}}")
+}
+
+priv fn work_in(folder: str, mut op_out: str, run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>) -> Result<str, engine.EngineFault>
+needs {
+    AuthorCache, engine.Errands,
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock,
+    pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
+} {
     let text = std.sys.Fs.read_text("${folder}/input.json") catch {
         _ => return .Err(engine.EngineFault.new("job_input", "cannot read '${folder}/input.json'"))
     }
     let input = engine.parse_json_obj(text)?
     let operation = engine.j_req_str(input, "operation")?
-    if operation == "build.create" { return build_revision(folder, input) }
-    .Err(engine.EngineFault.new("unknown_operation", "this version has no work for '${operation}'"))
+    op_out = operation.clone()
+    let .Some(kind) = engine.JobKind.of_operation(operation) else {
+        return .Err(engine.EngineFault.new("unknown_operation", "this version has no work for '${operation}'"))
+    }
+    match kind {
+        .BuildCreate => build_revision(folder, input)
+        .ExportWeb => work_export_web(folder, input)
+        .ExportNative => work_export_native(folder, input)
+        .ExportZip => work_export_zip(folder, input)
+        .RenderCapture => work_render_capture(folder, input)
+        .SceneBake => work_scene_bake(folder, input)
+        .FluidBuild | .FluidBake | .FluidInspect | .FluidExport
+        | .FilmRender | .FilmResume | .FilmDirect | .FilmEncode
+        | .ModelInspect | .ModelCompare | .ModelBuild => work_plugin_job(folder, operation, input, run_compiled_op)
+        .RunSweep => work_run_sweep(folder, input, run_compiled_op)
+        .QaPlaytest => work_qa_playtest(folder, input)
+        .ScriptSubmit => work_script_submit(folder, input, run_compiled_op)
+    }
 }
 
-/// Packs the project of a revision as `pe pack` packs one from its files.
+// ---------------------------------------------------------------------------
+// Input Resolution Helpers
+// ---------------------------------------------------------------------------
+
+priv fn input_request_obj(input: std.json.Value) -> std.json.Value {
+    match input.get_view("request") {
+        .Some(v) if v.is_object() => v.to_owned()
+        _ => std.json.object().finish()
+    }
+}
+
+priv fn resolve_worker_project_root(folder: str, input: std.json.Value) -> str {
+    if engine.j_opt_str(input, "projectRoot") is .Some(r) && !r.is_empty() {
+        return r
+    }
+    let marker = "/.engine/work/"
+    let parts = folder.split(marker)
+    if parts.len() >= 2u64 && !parts[0u64].is_empty() {
+        return parts[0u64].clone()
+    }
+    "."
+}
+
+priv fn resolve_worker_engine_home(input: std.json.Value, request: std.json.Value) -> str
+needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let explicit: Option<str> = match engine.j_opt_str(input, "engineHome") {
+        .Some(h) if !h.is_empty() => .Some(h)
+        _ => engine.j_opt_str(request, "engineHome")
+    }
+    engine.discover_engine_home(explicit)
+}
+
+priv fn worker_has_web_frontend(home: str) -> bool needs { std.sys.Fs } {
+    if home.is_empty() { return false }
+    let has_wasm = std.sys.Fs.exists("${home}/target/client/player_bg.wasm") catch { _ => false }
+    let has_js = std.sys.Fs.exists("${home}/target/client/player.js") catch { _ => false }
+    let has_web = std.sys.Fs.exists("${home}/web") catch { _ => false }
+    has_wasm && has_js && has_web
+}
+
+priv fn resolve_previous_build_dir(project_root: str, input: std.json.Value, request: std.json.Value) -> Option<str>
+needs { std.sys.Fs } {
+    if engine.j_opt_str(input, "previousBuild") is .Some(p) && !p.is_empty() {
+        if std.sys.Fs.exists("${p}/manifest.json") catch { _ => false } {
+            return .Some(p)
+        }
+    }
+    if engine.j_opt_str(request, "previous") is .Some(pr) && !pr.is_empty() {
+        let candidate = if pr.starts_with("/") { pr } else { "${project_root}/${pr}" }
+        if std.sys.Fs.exists("${candidate}/manifest.json") catch { _ => false } {
+            return .Some(candidate)
+        }
+    }
+    match engine.find_latest_build_dir_on_disk(project_root) {
+        .Some((_, dir)) => .Some(dir)
+        .None => .None
+    }
+}
+
+/// Rewrites a JSON object replacing/inserting keys and optionally removing specified keys.
+priv fn rewrite_request_json(
+    req: std.json.Value,
+    drop_keys: [str],
+    set_str: [(str, str)],
+    set_bool: [(str, bool)],
+) -> str {
+    let o = std.json.object()
+    if req is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let skip = false
+            for di in 0u64..drop_keys.len() {
+                if drop_keys[di] == k { skip = true; break }
+            }
+            for si in 0u64..set_str.len() {
+                if set_str[si].0 == k { skip = true; break }
+            }
+            for bi in 0u64..set_bool.len() {
+                if set_bool[bi].0 == k { skip = true; break }
+            }
+            if !skip {
+                o.push(k.clone(), values[i].clone())
+            }
+        }
+    }
+    for si in 0u64..set_str.len() {
+        o.push(set_str[si].0.clone(), .Str { value: set_str[si].1.clone() })
+    }
+    for bi in 0u64..set_bool.len() {
+        o.push(set_bool[bi].0.clone(), .Bool { value: set_bool[bi].1 })
+    }
+    o.finish().encode()
+}
+
+/// Builds an isolated `EngineService` loaded at the job's revision + project root, with all stock
+/// compiled plugins registered and an active session ready for execution.
+priv fn worker_service_for(
+    project_root: str,
+    input: std.json.Value,
+) -> Result<(engine.EngineService, StockPluginBundle, str, str, engine.Project), engine.EngineFault> {
+    let project = engine.Project.from_json(engine.j_req_str(input, "project")?)?
+    let actor = engine.j_opt_str(input, "actor") ?? "local"
+    let grants = if input.get_view("grants") is .Some(_) {
+        engine.parse_grant_set(engine.j_opt_str_list(input, "grants").view_of())?
+    } else { pe_plugin.GrantSet.all() }
+    let svc = engine.EngineService.with_actor_and_grants(actor, grants, project_root, project.clone_project())
+    let filter = PluginFilter.all_compiled()
+    filter.bits = filter.bits & engine.j_opt_u64(input, "pluginMask", filter.bits)?
+    let _ = register_stock_plugins(mut svc.plugins, filter)?
+    let bundle = StockPluginBundle.new(filter)
+    let names = engine.grant_set_names(grants)
+    let setup = engine.JsonOut.with_capacity(112u64)
+    setup.push_raw("{\"branch\":\"main\",\"capabilities\":")
+    setup.push_str_list(names.view_of())
+    setup.push_byte(125u8)
+    let opened = svc.call("session.open", setup.into_str())?
+    let sid = engine.j_req_str(engine.parse_json_obj(opened)?, "session")?
+    let head_rev = svc.store.branch_head("main")?
+    .Ok((move svc, bundle, sid, head_rev, move project))
+}
+
+priv fn stage_project_if_mutated(
+    folder: str,
+    svc: engine.EngineService,
+    initial_rev: str,
+) -> Result<bool, engine.EngineFault> needs { std.sys.Fs } {
+    let cur_rev = svc.store.branch_head("main")?
+    if cur_rev == initial_rev { return .Ok(false) }
+    let next_text = svc.store.revision_text(cur_rev)?
+    std.sys.Fs.write("${folder}/project_next.json", std.bytes.of_str(next_text)) catch {
+        _ => return .Err(engine.EngineFault.new("io_error", "cannot write '${folder}/project_next.json'"))
+    }
+    .Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// 1. `build.create` — Full Cooked & Incremental Build via `engine.export_web_project`
+// ---------------------------------------------------------------------------
+
 priv fn build_revision(folder: str, input: std.json.Value) -> Result<str, engine.EngineFault>
-needs { std.sys.Fs, std.sys.Stdio, pe.ffi.codecs.CodecsRaw } {
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
     let revision = engine.j_req_str(input, "revision")?
     let project = engine.Project.from_json(engine.j_req_str(input, "project")?)?
-    let _ = tell_service("{\"progress\":{\"phase\":\"pack\"}}")?
-    let opts = engine.ExportOptions.from_profile("portable", false, .None)?
-    let bundle = engine.pack_project_bundle(project, pe_codec.SortedMap.new<Vec<u8>>(), opts)?
-    let _ = engine.verify_packed_bundle(bundle)?
-    let _ = tell_service("{\"progress\":{\"phase\":\"write\"}}")?
+    let request = input_request_obj(input)
+    let project_root = resolve_worker_project_root(folder, input)
+    let home = resolve_worker_engine_home(input, request)
+    let opts = engine.ExportOptions.from_args(request)?
+    let debug_draw = engine.debug_draw_requested(request)?
+    let prev_dir = resolve_previous_build_dir(project_root, input, request)
+    let include_frontend = match request.get_view("includeFrontend") {
+        .Some(.Bool { value }) => value
+        _ => worker_has_web_frontend(home)
+    }
+
+    tell_progress_in(folder, "cook", 0u64, 3u64, "")?
+    let reusing = prev_dir is .Some(_)
+    tell_progress_in(folder, "pack", 1u64, 3u64, "\"reusingPrevious\":${if reusing { "true" } else { "false" }}")?
+
     let out = "${folder}/${engine.BUILD_OUT}"
-    let bytes = bundle.write_dir(out)?
-    // From these a later change of the project gets its draft without a whole build.
-    bundle.parts.write_dir(out)?
-    let jb = engine.JsonOut.with_capacity(256u64)
-    jb.push_raw("{\"build\":")
-    jb.push_str(bundle.build_id)
-    jb.push_raw(",\"revision\":")
-    jb.push_str(revision)
-    jb.push_raw(",\"manifestSha256\":")
-    jb.push_str(bundle.manifest_sha256)
-    jb.push_raw(",\"files\":")
-    jb.push_u64(bundle.files.len())
-    jb.push_raw(",\"bytes\":")
-    jb.push_u64(bytes)
+    let req = engine.WebExportRequest {
+        project_dir: project_root.clone()
+        output_dir: out.clone()
+        engine_home: .Some(home)
+        options: opts
+        previous_dir: move prev_dir
+        reuse_mode: .DevImmutable
+        debug_draw
+        zip_output: .None
+        include_frontend
+    }
+    let rep = engine.export_web_project(project, req, exchange_reader())?
+    tell_progress_in(folder, "write", 3u64, 3u64, "\"build\":\"${rep.build_id}\"")?
+
+    let jb = engine.JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"build\":"); jb.push_str(rep.build_id)
+    jb.push_raw(",\"revision\":"); jb.push_str(revision)
+    jb.push_raw(",\"manifestSha256\":"); jb.push_str(rep.manifest_sha256)
+    jb.push_raw(",\"files\":"); jb.push_u64(rep.file_count)
+    jb.push_raw(",\"initialGzipBytes\":"); jb.push_u64(rep.initial_gzip_bytes)
+    jb.push_raw(",\"deferredGzipBytes\":"); jb.push_u64(rep.deferred_gzip_bytes)
+    jb.push_raw(",\"initialTransferBytes\":"); jb.push_u64(rep.initial_transfer_bytes)
+    jb.push_raw(",\"cooked\":{\"models\":"); jb.push_u64(rep.cooked_models)
+    jb.push_raw(",\"materials\":"); jb.push_u64(rep.cooked_materials)
+    jb.push_raw(",\"audio\":"); jb.push_u64(rep.cooked_audio)
+    jb.push_raw(",\"scripts\":"); jb.push_u64(rep.cooked_scripts)
+    jb.push_raw(",\"interface\":"); jb.push_bool(rep.has_interface)
+    jb.push_raw(",\"playerWasm\":"); jb.push_bool(rep.has_player_wasm)
+    jb.push_raw("},\"reuse\":"); jb.push_raw(rep.reuse_summary_json)
+    if rep.cache_continuity_json is .Some(cc) {
+        jb.push_raw(",\"browserCache\":"); jb.push_raw(cc)
+    }
+    if !rep.warnings.is_empty() {
+        jb.push_raw(",\"warnings\":"); jb.push_raw(rep.warnings_json())
+    }
     jb.push_byte(125u8)
     .Ok(jb.into_str())
+}
+
+// ---------------------------------------------------------------------------
+// 2. `export.web`, `export.native`, `export.zip`
+// ---------------------------------------------------------------------------
+
+priv fn work_export_web(folder: str, input: std.json.Value) -> Result<str, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
+    let revision = engine.j_req_str(input, "revision")?
+    let project = engine.Project.from_json(engine.j_req_str(input, "project")?)?
+    let request = input_request_obj(input)
+    let project_root = resolve_worker_project_root(folder, input)
+    let home = resolve_worker_engine_home(input, request)
+    tell_progress_in(folder, "export.web", 0u64, 2u64, "")?
+
+    // Enforce native-target guard matching `origin/main:crates/engine/src/jobs.rs:523`
+    let reading = pe_project.game_project(project.files)
+    if reading.project.budgets().target == .Native {
+        return .Err(engine.EngineFault.new("invalid_request", "project targets native (game.budgets.target = \"native\"); use export.native or set game.budgets.target to \"web\""))
+    }
+
+    // If caller named a sealed build in `.engine/builds/<build>`, copy & transform that sealed build
+    if engine.j_opt_str(request, "build") is .Some(build_id) && !build_id.is_empty() {
+        if !engine.is_valid_build_id(build_id) {
+            return .Err(engine.EngineFault.new("invalid_request", "invalid build id '${build_id}'"))
+        }
+        let src_dir = engine.build_place(project_root, build_id)
+        let _ = engine.verify_web_export_dir(src_dir, .None, true, .None)?
+        let rel_out = engine.sanitize_rel_path(engine.j_opt_str(request, "path") ?? "dist/web")?
+        if !rel_out.starts_with("dist/") && rel_out != "dist" {
+            return .Err(engine.EngineFault.new("invalid_request", "export.web output path '${rel_out}' must stay inside dist/"))
+        }
+        let dest = engine.resolve_project_path(project_root, rel_out)?
+        let opts = engine.ExportOptions.from_args(request)?
+        let debug_draw = engine.debug_draw_requested(request)?
+        let (proof, comp_only) = engine.copy_web_export_dir(src_dir, dest, opts)?
+        let final_proof = if debug_draw {
+            engine.mark_debug_draw_dir(dest, opts.max_file_bytes)?
+        } else {
+            move proof
+        }
+        tell_progress_in(folder, "export.web", 2u64, 2u64, "\"build\":\"${build_id}\"")?
+        let jb = engine.JsonOut.with_capacity(256u64)
+        jb.push_raw("{\"path\":"); jb.push_str(dest)
+        jb.push_raw(",\"build\":"); jb.push_str(build_id)
+        jb.push_raw(",\"revision\":"); jb.push_str(revision)
+        jb.push_raw(",\"manifestSha256\":"); jb.push_str(final_proof.manifest_sha256)
+        jb.push_raw(",\"verified\":"); jb.push_u64(final_proof.verified)
+        if debug_draw { jb.push_raw(",\"debugDraw\":true") }
+        if opts.active() { jb.push_raw(",\"compressedOnlyFiles\":"); jb.push_u64(comp_only) }
+        jb.push_byte(125u8)
+        return .Ok(jb.into_str())
+    }
+
+    let include_frontend = match request.get_view("includeFrontend") {
+        .Some(.Bool { value }) => value
+        _ => worker_has_web_frontend(home)
+    }
+    let patched = rewrite_request_json(
+        request,
+        [],
+        [("engineHome", home)],
+        [("includeFrontend", include_frontend)],
+    )
+    let req_v = engine.parse_json_obj(patched)?
+    let out = engine.handle_export_web_op(project_root, project, req_v, exchange_reader())?
+    tell_progress_in(folder, "export.web", 2u64, 2u64, "")?
+    .Ok(out)
+}
+
+priv fn work_export_native(folder: str, input: std.json.Value) -> Result<str, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
+    let project = engine.Project.from_json(engine.j_req_str(input, "project")?)?
+    let request = input_request_obj(input)
+    let project_root = resolve_worker_project_root(folder, input)
+    let home = resolve_worker_engine_home(input, request)
+    tell_progress_in(folder, "export.native", 0u64, 2u64, "")?
+    let patched = rewrite_request_json(request, [], [("engineHome", home)], [])
+    let req_v = engine.parse_json_obj(patched)?
+    let out = engine.handle_export_native_op(project_root, project, req_v, exchange_reader())?
+    tell_progress_in(folder, "export.native", 2u64, 2u64, "")?
+    .Ok(out)
+}
+
+priv fn work_export_zip(folder: str, input: std.json.Value) -> Result<str, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let request = input_request_obj(input)
+    let project_root = resolve_worker_project_root(folder, input)
+    tell_progress_in(folder, "export.zip", 0u64, 2u64, "")?
+    let out = engine.handle_export_zip_op(project_root, request)?
+    tell_progress_in(folder, "export.zip", 2u64, 2u64, "")?
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// 3. `render.capture` (Still, Multi-Pass, Clip & Path Tracer)
+// ---------------------------------------------------------------------------
+
+priv fn work_render_capture(folder: str, input: std.json.Value) -> Result<str, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if is_detached_job_cancelled(folder) {
+        return .Err(engine.EngineFault.new("cancelled", "render.capture cancelled"))
+    }
+    let project_root = resolve_worker_project_root(folder, input)
+    let request = input_request_obj(input)
+    let home = resolve_worker_engine_home(input, request)
+    let (svc, _, sid, head_rev, _) = worker_service_for(project_root, input)?
+    let traced = match request.get_view("pathTrace") {
+        .Some(.Bool { value }) => value
+        .Some(.Object { .. }) => true
+        _ => false
+    }
+    tell_progress_in(folder, "prepare", 0u64, 2u64, "\"pathTrace\":${if traced { "true" } else { "false" }}")?
+    let cancel_file = "${folder}/cancel"
+    let req_json = if traced {
+        let ob = std.json.object()
+        if request is .Object { keys, values } {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if k == "background" || k == "session" || k == "revision" || k == "requestKey" || k == "pathTrace" { continue }
+                ob.push(k, values[i].clone())
+            }
+        }
+        ob.push("session", .Str { value: sid.clone() })
+        ob.push("revision", .Str { value: head_rev.clone() })
+        ob.push("requestKey", .Str { value: "job-${engine.j_opt_str(input, "job") ?? "cap"}" })
+        let pt_ob = std.json.object()
+        if request.get_view("pathTrace") is .Some(.Object { keys: pt_keys, values: pt_vals }) {
+            for i in 0u64..pt_keys.len() {
+                let pk = pt_keys[i]
+                if pk == "cancelFile" { continue }
+                pt_ob.push(pk.clone(), pt_vals[i].clone())
+            }
+        }
+        pt_ob.push("cancelFile", .Str { value: cancel_file.clone() })
+        ob.push("pathTrace", pt_ob.finish())
+        ob.finish().encode()
+    } else {
+        rewrite_request_json(
+            request,
+            ["background"],
+            [("session", sid), ("revision", head_rev), ("requestKey", "job-${engine.j_opt_str(input, "job") ?? "cap"}")],
+            [],
+        )
+    }
+    if is_detached_job_cancelled(folder) {
+        return .Err(engine.EngineFault.new("cancelled", "render.capture cancelled"))
+    }
+    tell_progress_in(folder, if traced { "trace" } else { "capture" }, 1u64, 2u64, "\"pathTrace\":${if traced { "true" } else { "false" }}")?
+    let out = match engine.execute_render_capture(mut svc, home, req_json) {
+        .Ok(r) => move r
+        .Err(f) => {
+            if is_detached_job_cancelled(folder) || f.message.contains("cancelled") {
+                return .Err(engine.EngineFault.new("cancelled", "render.capture cancelled"))
+            }
+            return .Err(f)
+        }
+    }
+    if is_detached_job_cancelled(folder) {
+        return .Err(engine.EngineFault.new("cancelled", "render.capture cancelled"))
+    }
+    tell_progress_in(folder, "done", 2u64, 2u64, "")?
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// 4. `scene.bake` — Lightmap Baker with `.engine/light/<key>` Checkpoint Resume
+// ---------------------------------------------------------------------------
+
+priv fn light_bake_resume_key(project: engine.Project, request: std.json.Value) -> str {
+    let level = engine.j_opt_str(request, "level") ?? ""
+    let id = engine.j_opt_str(request, "id") ?? ""
+    let tpm = match request.get_view("texelsPerMeter") { .Some(v) => v.encode(), .None => "" }
+    let samples = match request.get_view("samples") { .Some(v) => v.encode(), .None => "" }
+    let bounces = match request.get_view("bounces") { .Some(v) => v.encode(), .None => "" }
+    let shared = match request.get_view("shared") { .Some(v) => v.encode(), .None => "" }
+    let seed = match request.get_view("seed") { .Some(v) => v.encode(), .None => "" }
+    let raw = "${project.fingerprint()}|${level}|${id}|${tpm}|${samples}|${bounces}|${shared}|${seed}"
+    engine.short_digest(pe_codec.digest_str(raw), 32u64)
+}
+
+/// Emits a `scene.bake` progress update with canonical `"phase"`, `"completed"` (`0..10000`, matching
+/// `origin/main` `preview_worker/bake.rs:111`), `"done"`, `"total"`, `"key"`, and `"resumedParts"`.
+/// In detached standalone CLI mode writes atomically to `<folder>/progress.json`; in daemon mode writes to stdout.
+priv fn tell_light_bake_progress(
+    folder: str,
+    detached: bool,
+    phase: str,
+    completed: u64,
+    total: u64,
+    key: str,
+    resumed_parts: u64,
+    parts_done: u64,
+    parts_total: u64,
+    traced_texels: u64,
+) -> Result<(), engine.EngineFault> needs { std.sys.Fs, std.sys.Stdio } {
+    let inner = engine.JsonOut.with_capacity(208u64)
+    inner.push_raw("{\"phase\":")
+    inner.push_str(phase)
+    inner.push_raw(",\"completed\":")
+    inner.push_u64(completed)
+    inner.push_raw(",\"done\":")
+    inner.push_u64(completed)
+    inner.push_raw(",\"total\":")
+    inner.push_u64(total)
+    inner.push_raw(",\"key\":")
+    inner.push_str(key)
+    inner.push_raw(",\"resumedParts\":")
+    inner.push_u64(resumed_parts)
+    inner.push_raw(",\"partsDone\":")
+    inner.push_u64(parts_done)
+    inner.push_raw(",\"partsTotal\":")
+    inner.push_u64(parts_total)
+    inner.push_raw(",\"tracedTexels\":")
+    inner.push_u64(traced_texels)
+    inner.push_byte(125u8)
+    let inner_str = inner.into_str()
+    if detached {
+        write_detached_job_progress(folder, inner_str)
+        return .Ok(())
+    }
+    tell_service("{\"progress\":${inner_str}}")
+}
+
+/// Checks cooperative cancellation via `<folder>/cancel` sentinel (always, instant & lock-free)
+/// and via `<project>/.engine/venom.sqlite` in daemon mode.
+priv fn is_light_bake_cancelled(folder: str, detached: bool, project_root: str, job_id: str) -> bool
+needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    if is_detached_job_cancelled(folder) { return true }
+    if detached { return false }
+    is_light_bake_cancelled_in_sqlite(project_root, job_id)
+}
+
+/// Non-blocking read-only check against `<project>/.engine/venom.sqlite` for cooperative cancellation.
+priv fn is_light_bake_cancelled_in_sqlite(project_root: str, job_id: str) -> bool
+needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    if project_root.is_empty() || job_id.is_empty() { return false }
+    if !engine.has_history(project_root) { return false }
+    let jb: [u8] = job_id
+    for i in 0u64..jb.len() {
+        let c = jb[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 95u8
+            || c == 45u8
+        if !ok { return false }
+    }
+    let db_path = "${project_root}/.engine/venom.sqlite"
+    let handle = match pe.ffi.sqlite.open(db_path, 50u32) {
+        .Ok(h) => h
+        .Err(_) => return false
+    }
+    let res = pe.ffi.sqlite.run(handle, "SELECT state FROM jobs WHERE id='${job_id}' LIMIT 1;")
+    let _ = pe.ffi.sqlite.SqliteRaw.close(handle)
+    match res {
+        .Ok(out) => out.trim() == "cancelled"
+        .Err(_) => false
+    }
+}
+
+/// Atomically flushes the in-memory `parts.bin` buffer to `<ckpt_dir>/parts.bin`.
+priv fn flush_light_bake_parts_bin(ckpt_dir: str, job_id: str, parts_buf: Vec<u8>) -> Result<(), engine.EngineFault>
+needs { std.sys.Fs } {
+    let target = "${ckpt_dir}/parts.bin"
+    let tmp = if job_id.is_empty() { "${ckpt_dir}/parts.bin.part" } else { "${ckpt_dir}/parts.bin.${job_id}.part" }
+    if (try std.sys.Fs.write(tmp, parts_buf)).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "cannot write '${tmp}'"))
+    }
+    if (try std.sys.Fs.rename(tmp, target)).is_err() {
+        let _ = try std.sys.Fs.remove(tmp)
+        return .Err(engine.EngineFault.new("io_error", "cannot replace '${target}'"))
+    }
+    .Ok(())
+}
+
+/// Opens `.engine/light/<key>`, prunes unfinished bake folders beyond `KEEP_UNFINISHED_BAKES = 4`,
+/// removes any orphaned `.part` temp file, and truncates any partially written trailing record in
+/// `parts.bin` (`plugins/light-baker/src/folder.rs`).
+priv fn open_light_bake_checkpoint(
+    project_root: str,
+    key: str,
+    again: bool,
+) -> Result<(str, pe_light_baker.PartsBinDecoded, Vec<u8>), engine.EngineFault>
+needs { std.sys.Fs } {
+    let all_dir = "${project_root}/.engine/light"
+    let own_dir = "${all_dir}/${key}"
+    if (try std.sys.Fs.make_dir_all(all_dir)).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "cannot create '${all_dir}'"))
+    }
+    // Prune oldest unfinished bake directories beyond `KEEP_UNFINISHED_BAKES - 1`
+    if (try std.sys.Fs.list(all_dir)) is .Ok(entries) {
+        let others = Vec.new<(i64, str)>()
+        for i in 0u64..entries.len() {
+            let e = entries[i]
+            if !(e.kind is .Dir) || e.name == key { continue }
+            let full = "${all_dir}/${e.name}"
+            let mtime = match (try std.sys.Fs.stat(full)) { .Ok(st) => st.modified.ns, .Err(_) => 0i64 }
+            others.push((mtime, full))
+        }
+        // Selection sort descending by modified time
+        for i in 0u64..others.len() {
+            let best = i
+            for j in (i + 1u64)..others.len() {
+                if others[j].0 > others[best].0 { best = j }
+            }
+            if best != i { others.swap(i, best) }
+        }
+        let keep_other = if pe_light_baker.KEEP_UNFINISHED_BAKES > 0u64 { pe_light_baker.KEEP_UNFINISHED_BAKES - 1u64 } else { 0u64 }
+        for i in keep_other..others.len() {
+            let _ = try std.sys.Fs.remove_tree(others[i].1)
+        }
+    }
+    if (try std.sys.Fs.make_dir_all(own_dir)).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "cannot create '${own_dir}'"))
+    }
+    let parts_path = "${own_dir}/parts.bin"
+    let tmp_path = "${own_dir}/parts.bin.part"
+    let state_path = "${own_dir}/state.json"
+    let _ = try std.sys.Fs.remove(tmp_path)
+    if again {
+        let _ = try std.sys.Fs.remove(parts_path)
+        let _ = try std.sys.Fs.remove(state_path)
+        let empty = pe_light_baker.PartsBinDecoded {
+            places: Vec.new<u32>()
+            parts: Vec.new<pe_light_baker.FolderPart>()
+            whole_bytes: 0u64
+        }
+        return .Ok((own_dir, move empty, Vec.new<u8>()))
+    }
+    let decoded = pe_light_baker.PartsBinDecoded {
+        places: Vec.new<u32>()
+        parts: Vec.new<pe_light_baker.FolderPart>()
+        whole_bytes: 0u64
+    }
+    let whole_buf = Vec.new<u8>()
+    if (try std.sys.Fs.read(parts_path)) is .Ok(raw) {
+        let dec = pe_light_baker.read_parts_bin(raw.view_of())
+        let whole_len = dec.whole_bytes
+        whole_buf = Vec.with_capacity<u8>(whole_len)
+        whole_buf.push_bytes(raw.view_of()[0u64..whole_len])
+        // Drop any truncated trailing record so resume restarts cleanly at the last whole part!
+        if whole_len < raw.len() {
+            let _ = try std.sys.Fs.write(parts_path, whole_buf.clone())
+        }
+        decoded = move dec
+    }
+    .Ok((own_dir, move decoded, move whole_buf))
+}
+
+priv const GPU_BAKE_RPC_TIMEOUT_NS: u64 = 300_000_000_000u64
+
+/// Discovers the authoring `psychoengine-player` binary for real GPU `path_bake.wgsl` + `light-bake-compare`.
+priv fn discover_gpu_bake_authoring_player(home: str, root: str) -> Result<str, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs } {
+    let p_opt: Option<str> = match engine.discover_native_player_bin(home) {
+        .Some(p) => .Some(p)
+        .None => match engine.discover_native_player_bin("") {
+            .Some(p) => .Some(p)
+            .None => engine.discover_native_player_bin(root)
+        }
+    }
+    let .Some(player_bin) = p_opt else {
+        return .Err(engine.EngineFault.new(
+            "missing_player",
+            "scene.bake requires authoring psychoengine-player for GPU path_bake.wgsl dispatch (rebuild with ./scripts/native.sh)",
+        ))
+    }
+    // Discovery has already honored the user's exact player path.
+    .Ok(player_bin)
+}
+
+/// Stages an exact revision `engine.Project` + project blobs/assets into `stage_dir` so `scene.patch`
+/// edits in SQLite (e.g. moved entities, imported GLBs) are visible on disk to the warm GPU bake worker!
+priv fn stage_gpu_bake_project(project_root: str, project: engine.Project, stage_dir: str) -> Result<(), engine.EngineFault>
+needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(stage_dir)
+    let _ = engine.write_project_dir(stage_dir, project)?
+    if has_disk_project_root(project_root) {
+        cinema_copy_tree_if_present("${project_root}/.engine/blobs", "${stage_dir}/.engine/blobs", 0u32)
+        cinema_copy_tree_if_present("${project_root}/assets", "${stage_dir}/assets", 0u32)
+        cinema_copy_tree_if_present("${project_root}/ui", "${stage_dir}/ui", 0u32)
+    }
+    .Ok(())
+}
+
+/// Dispatches ONE GPU `path_bake.wgsl` chunk (`"surface"`, `"air"`, or `"mirror"`) over `CinemaWarmNativeWorker`
+/// and returns `(accumulated_floats, gpu_ms)`.
+priv fn dispatch_gpu_bake_chunk_io(
+    mut workers: Vec<CinemaWarmNativeWorker>,
+    io_dir: str,
+    kind: str,
+    rows: [f32],
+    item_count: u32,
+    samples: u32,
+    bounces: u32,
+    seed: u32,
+    clamp_v: f32,
+    reach: f32,
+) -> Result<(Vec<f32>, f64), engine.EngineFault> needs { std.sys.Fs } {
+    let in_path = "${io_dir}/gpu_chunk_in.bin"
+    let out_path = "${io_dir}/gpu_chunk_out.bin"
+    let in_bytes = pe_light_baker.encode_gpu_f32_bin(rows)
+    if (try std.sys.Fs.write(in_path, in_bytes)).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "cannot write GPU bake chunk input '${in_path}'"))
+    }
+    let jb = engine.JsonOut.with_capacity(320u64)
+    jb.push_raw("{\"op\":\"light-bake-chunk\",\"kind\":")
+    jb.push_str(kind)
+    jb.push_raw(",\"inBin\":")
+    jb.push_str(in_path)
+    jb.push_raw(",\"outBin\":")
+    jb.push_str(out_path)
+    jb.push_raw(",\"count\":")
+    jb.push_u64(item_count.to_u64())
+    jb.push_raw(",\"samples\":")
+    jb.push_u64(samples.to_u64())
+    jb.push_raw(",\"bounces\":")
+    jb.push_u64(bounces.to_u64())
+    jb.push_raw(",\"seed\":")
+    jb.push_u64(seed.to_u64())
+    jb.push_raw(",\"clamp\":${clamp_v},\"reach\":${reach}}")
+    let rv = cinema_worker_request(mut workers, jb.into_str(), GPU_BAKE_RPC_TIMEOUT_NS)?
+    let gpu_ms = match rv.get_view("gpuMs") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+    let raw_out = std.sys.Fs.read(out_path) catch {
+        _ => return .Err(engine.EngineFault.new("io_error", "cannot read GPU bake chunk output '${out_path}'"))
+    }
+    match pe_light_baker.decode_gpu_f32_bin(raw_out.view_of()) {
+        .Ok(floats) => .Ok((move floats, gpu_ms))
+        .Err(e) => .Err(engine.EngineFault.new("gpu_bake_failed", e))
+    }
+}
+
+/// Runs REAL GPU baked-vs-traced worst-view comparison (`"light-bake-compare"`) on the warm GPU worker!
+priv fn dispatch_gpu_bake_compare_io(
+    mut workers: Vec<CinemaWarmNativeWorker>,
+    stage_dir: str,
+    io_dir: str,
+    session: pe_light_baker.SceneBakeSession,
+) -> Result<Option<pe_light_baker.WorstCompareResult>, engine.EngineFault> needs { std.sys.Fs } {
+    let (kept_bytes, _, cams) = match try session.pack_for_compare() {
+        .Ok(r) => move r
+        .Err(.Refused { code, message, details }) => return .Err(engine.EngineFault.with_detail(code, message, details))
+        .Err(e) => return .Err(engine.plugin_error_to_fault(e))
+    }
+    if cams.is_empty() { return .Ok(.None) }
+    let kept_path = "${io_dir}/compare_kept.bin"
+    let png_path = "${io_dir}/compare_worst.png"
+    if (try std.sys.Fs.write(kept_path, kept_bytes)).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "cannot write GPU compare kept '${kept_path}'"))
+    }
+    // Same two passes as the reference baker. The low-sample authoring
+    // setting must not also lower the quality of the reference picture.
+    let jb = engine.JsonOut.with_capacity(512u64 + cams.len() * 128u64)
+    jb.push_raw("{\"op\":\"light-bake-compare\",\"project\":")
+    jb.push_str(stage_dir)
+    jb.push_raw(",\"keptBin\":")
+    jb.push_str(kept_path)
+    jb.push_raw(",\"ask\":")
+    jb.push_raw(session.ask.to_json().encode())
+    jb.push_raw(",\"outPng\":")
+    jb.push_str(png_path)
+    jb.push_raw(",\"smallWidth\":240,\"smallHeight\":136,\"largeWidth\":640,\"largeHeight\":360")
+    jb.push_raw(",\"smallSamples\":64,\"largeSamples\":256,\"bounces\":8")
+    jb.push_raw(",\"cameras\":[")
+    for i in 0u64..cams.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw(cams[i].to_json().encode())
+    }
+    jb.push_raw("]}")
+    let rv = cinema_worker_request(mut workers, jb.into_str(), GPU_BAKE_RPC_TIMEOUT_NS)?
+    let .Some(wv) = rv.get_view("worst") else {
+        return .Err(engine.EngineFault.new("gpu_bake_failed", "GPU light-bake-compare omitted worst report"))
+    }
+    let png_bytes = std.sys.Fs.read(png_path) catch {
+        _ => return .Err(engine.EngineFault.new("io_error", "cannot read GPU compare PNG '${png_path}'"))
+    }
+    let _ = try std.sys.Fs.remove(kept_path)
+    let _ = try std.sys.Fs.remove(png_path)
+    .Ok(.Some(pe_light_baker.WorstCompareResult {
+        worst_json: wv.to_owned()
+        sheet_png: move png_bytes
+    }))
+}
+
+/// Synchronous REAL Metal/Vulkan/DX12 GPU `scene.bake` (`errands.blood` -> `scene.bake` without `background: true`).
+/// Dispatches EVERY `path_bake`, `path_air`, `path_mirror` ray AND `light-bake-compare` on the real GPU!
+fn execute_gpu_scene_bake_sync(
+    mut svc: engine.EngineService,
+    move sess_opt: Option<engine.Session>,
+    args: std.json.Value,
+    payload: str,
+    at: str,
+    grants: pe_plugin.GrantSet,
+    root: str,
+) -> Result<str, engine.EngineFault>
+needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let t_wall0 = std.perf.now_ns()
+    let before = svc.store.read_revision(at)?
+    let ctx = pe_plugin.AuthorCtx.new(grants, at)
+    ctx.actor = svc.actor.clone()
+    before.bake_inputs(mut ctx)
+
+    // 1. Run `prepare_scene_bake_via_ctx` through AuthorCtx record/stored loop
+    let steps: u64 = 0u64
+    let prep_res: pe_light_baker.SceneBakePrepareResult = loop {
+        if steps >= 256u64 {
+            return .Err(engine.EngineFault.new("plugin_error", "`scene.bake` exceeded maximum host record asks"))
+        }
+        steps += 1u64
+        let res = try pe_light_baker.prepare_scene_bake_via_ctx(mut ctx, args)
+        if res is .Err(.Waiting) {
+            let .Some(ask) = ctx.take_open() else {
+                return .Err(engine.EngineFault.new("plugin_error", "`scene.bake` waits for nothing."))
+            }
+            let answer = if ask is .Record { path } {
+                match before.record(path) {
+                    .Some(text) => pe_plugin.Answer.Text { text }
+                    .None => pe_plugin.Answer.Nothing
+                }
+            } else {
+                engine.Errands.run(root, ask)
+            }
+            ctx.answer(move ask, move answer)
+            continue
+        }
+        match move res {
+            .Ok(pr) => break move pr
+            .Err(.Refused { code, message, details }) => return .Err(engine.EngineFault.with_detail(code, message, details))
+            .Err(e) => return .Err(engine.plugin_error_to_fault(e))
+        }
+    }
+    let prepared = match move prep_res {
+        .Same { report_json } => return .Ok(report_json)
+        .Ready { prepared: p } => move p
+    }
+    let .Some(sess) = sess_opt else {
+        return .Err(engine.EngineFault.new(
+            "session_required",
+            "Only a session can change the project. Without one, `dryRun` shows what `scene.bake` would do.",
+        ))
+    }
+
+    // 2. Start `SceneBakeSession` and stage exact revision `before` for warm GPU `path_bake.wgsl` worker
+    let pe_light_baker.PreparedSceneBake { meta, max_file_bytes, exposure, scene, around, old_kept } = move prepared
+    let session = match try pe_light_baker.SceneBakeSession.start(
+        move scene, move around, meta.id, meta.level, meta.ask, meta.trace,
+        move old_kept, max_file_bytes, exposure, .None,
+    ) {
+        .Ok(s) => move s
+        .Err(.Refused { code, message, details }) => return .Err(engine.EngineFault.with_detail(code, message, details))
+        .Err(e) => return .Err(engine.plugin_error_to_fault(e))
+    }
+
+    let home = engine.discover_engine_home(.None)
+    let player_bin = discover_gpu_bake_authoring_player(home, root)?
+    let tag = pe_codec.digest_str("bake:${at}:${std.perf.now_ns()}")[0u64..12u64].clone()
+    let work_dir = if has_disk_project_root(root) {
+        "${root}/.engine/work/gpu-bake-${std.sys.Process.pid()}-${tag}"
+    } else {
+        "/tmp/pe-gpu-bake-${std.sys.Process.pid()}-${tag}"
+    }
+    let stage_dir = "${work_dir}/project"
+    let _ = try std.sys.Fs.remove_tree(work_dir)
+    if (try std.sys.Fs.make_dir_all(work_dir)).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "cannot create GPU bake work dir '${work_dir}'"))
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(work_dir) }
+    stage_gpu_bake_project(root, before, stage_dir)?
+
+    let scene_bin_path = "${work_dir}/gpu_scene.bin"
+    let scene_bytes = pe_light_baker.encode_bake_scene_bin(session.scene)
+    if (try std.sys.Fs.write(scene_bin_path, scene_bytes)).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "cannot write GPU bake scene '${scene_bin_path}'"))
+    }
+
+    let workers = Vec.new_linear<CinemaWarmNativeWorker>()
+    defer { cinema_drop_workers(move workers) }
+    workers.push(CinemaWarmNativeWorker.spawn(player_bin, "${work_dir}/worker", 64u32, 64u32)?)
+
+    let init_jb = engine.JsonOut.with_capacity(256u64)
+    init_jb.push_raw("{\"op\":\"light-bake-init\",\"project\":")
+    init_jb.push_str(stage_dir)
+    init_jb.push_raw(",\"sceneBin\":")
+    init_jb.push_str(scene_bin_path)
+    init_jb.push_byte(125u8)
+    let _ = cinema_worker_request(mut workers, init_jb.into_str(), GPU_BAKE_RPC_TIMEOUT_NS)?
+
+    // 3. Execute EVERY surface, air-probe, and reflection-volume ray on REAL Metal/Vulkan/DX12 GPU!
+    //    Use `32_768` items/chunk to saturate all GPU cores with minimal IPC round-trips!
+    let chunk_texels = 32_768u64
+    let trace_ms_acc = 0.0
+    loop {
+        let step_res: pe_light_baker.BakeStepResult = match session.next_gpu_work(chunk_texels) {
+            .StepReady { step } => move step
+            .Surface { part_index: _, place: _, is_probe: _, samples, bounces, seed, clamp, rows, item_count } => {
+                let (out_rows, gms) = dispatch_gpu_bake_chunk_io(mut workers, work_dir, "surface", rows.view_of(), item_count, samples, bounces, seed, clamp ?? 0.0f32, 0.0f32)?
+                trace_ms_acc += gms
+                session.absorb_gpu_work(out_rows.view_of())
+            }
+            .Air { is_look: _, samples, bounces, seed, clamp, reach, rows, item_count } => {
+                let (out_rows, gms) = dispatch_gpu_bake_chunk_io(mut workers, work_dir, "air", rows.view_of(), item_count, samples, bounces, seed, clamp ?? 0.0f32, reach)?
+                trace_ms_acc += gms
+                session.absorb_gpu_work(out_rows.view_of())
+            }
+            .Mirror { vol_index: _, is_probe: _, samples, bounces, seed, clamp, rows, item_count } => {
+                let (out_rows, gms) = dispatch_gpu_bake_chunk_io(mut workers, work_dir, "mirror", rows.view_of(), item_count, samples, bounces, seed, clamp ?? 0.0f32, 0.0f32)?
+                trace_ms_acc += gms
+                session.absorb_gpu_work(out_rows.view_of())
+            }
+        }
+        if step_res is .AllDone { break }
+    }
+
+    // 4. Optional REAL GPU worst-view comparison on the SAME warm worker!
+    let gpu_worst: Option<pe_light_baker.WorstCompareResult> = if meta.run_compare {
+        dispatch_gpu_bake_compare_io(mut workers, stage_dir, work_dir, session)?
+    } else {
+        .None
+    }
+    let _ = cinema_worker_request(mut workers, "{\"op\":\"light-bake-close\"}", 10_000_000_000u64)
+    cinema_close_workers(mut workers)
+
+    let wall_s = (std.perf.now_ns() - t_wall0).to_f64() / 1.0e9
+    let trace_s = trace_ms_acc / 1000.0
+    let outcome = match try session.finish_with_gpu(meta.run_compare, .Some(wall_s), .Some(trace_s), move gpu_worst) {
+        .Ok(o) => move o
+        .Err(.Refused { code, message, details }) => return .Err(engine.EngineFault.with_detail(code, message, details))
+        .Err(e) => return .Err(engine.plugin_error_to_fault(e))
+    }
+
+    // 5. Persist kept blobs + previews and commit revision identically to `execute_plugin_author_loop`!
+    let out = pe_light_baker.finalize_scene_bake_via_ctx(mut ctx, meta, move outcome)
+    for i in 0u64..ctx.kept.len() {
+        engine.Errands.keep(root, ctx.kept[i])?
+        if ctx.kept[i].format == pe_light_baker.BAKED_LIGHT_FORMAT && has_disk_project_root(root) {
+            let _ = engine.place_stored(root, ctx.kept[i].digest, ctx.kept[i].format)
+        }
+    }
+    let _ = materialize_plugin_kept_files(root, pe_light_baker.OP_SCENE_BAKE, out, ctx.changed.view_of(), ctx.kept.view_of())?
+    let out_resolved = if has_disk_project_root(root) && out.contains("\".engine/previews/") {
+        out.replace("\".engine/previews/", "\"${root}/.engine/previews/")
+    } else {
+        out
+    }
+
+    let next = before.clone_project()
+    for c in ctx.changed {
+        let norm_text: Option<str> = match c.text {
+            .Some(t) => .Some(normalize_plugin_asset_record(c.path, t))
+            .None => .None
+        }
+        next.put_record(c.path, norm_text)?
+    }
+    next.validate_since(before)?
+    if !svc.jobs.hold.ours { return .Err(host_held_elsewhere()) }
+    commit_plugin_changes(mut svc, sess, pe_light_baker.OP_SCENE_BAKE, args, payload, at, before, next, out_resolved, ctx.lean)
+}
+
+priv fn work_scene_bake(folder: str, input: std.json.Value) -> Result<str, engine.EngineFault>
+needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    let t_wall0 = std.perf.now_ns()
+    let detached = is_detached_job_folder(folder)
+    let project_root = resolve_worker_project_root(folder, input)
+    let request = input_request_obj(input)
+    let job_id = engine.j_opt_str(input, "job") ?? ""
+    let (svc, _bundle, sid, head_rev, project) = worker_service_for(project_root, input)?
+    let real_rev = engine.j_opt_str(input, "revision") ?? head_rev.clone()
+    let key = light_bake_resume_key(project, request)
+    let again = engine.j_opt_bool(request, "again", false)
+    let (ckpt_dir, cached_parts, parts_buf) = open_light_bake_checkpoint(project_root, key, again)?
+    let resumed_parts = cached_parts.places.len()
+
+    tell_light_bake_progress(folder, detached, "room", 0u64, 10_000u64, key, resumed_parts, 0u64, 0u64, 0u64)?
+    if is_light_bake_cancelled(folder, detached, project_root, job_id) {
+        return .Err(engine.EngineFault.new("cancelled", "scene.bake cancelled"))
+    }
+
+    // 1. Run `prepare_scene_bake_via_ctx` through the AuthorCtx ask/answer loop (records + stored blobs)
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), real_rev)
+    ctx.actor = svc.actor.clone()
+    project.bake_inputs(mut ctx)
+    let steps: u64 = 0u64
+    let prep_res: pe_light_baker.SceneBakePrepareResult = loop {
+        if steps >= 256u64 {
+            return .Err(engine.EngineFault.new("plugin_error", "`scene.bake` exceeded maximum host record asks"))
+        }
+        steps += 1u64
+        let res = try pe_light_baker.prepare_scene_bake_via_ctx(mut ctx, request)
+        if res is .Err(.Waiting) {
+            let .Some(ask) = ctx.take_open() else {
+                return .Err(engine.EngineFault.new("plugin_error", "`scene.bake` waits for nothing."))
+            }
+            let answer = if ask is .Record { path } {
+                match project.record(path) {
+                    .Some(text) => pe_plugin.Answer.Text { text }
+                    .None => pe_plugin.Answer.Nothing
+                }
+            } else {
+                engine.Errands.run(project_root, ask)
+            }
+            ctx.answer(move ask, move answer)
+            continue
+        }
+        match move res {
+            .Ok(pr) => break move pr
+            .Err(.Refused { code, message, details }) => {
+                return .Err(engine.EngineFault.with_detail(code, message, details))
+            }
+            .Err(e) => return .Err(engine.plugin_error_to_fault(e))
+        }
+    }
+    let prepared = match move prep_res {
+        .Same { report_json } => {
+            let _ = try std.sys.Fs.remove_tree(ckpt_dir)
+            tell_light_bake_progress(folder, detached, "done", 10_000u64, 10_000u64, key, resumed_parts, 0u64, 0u64, 0u64)?
+            return .Ok(report_json)
+        }
+        .Ready { prepared: p } => move p
+    }
+
+    // 2. Start cooperative, resumable `SceneBakeSession` seeded from `.engine/light/<key>/parts.bin`
+    let pe_light_baker.PreparedSceneBake { meta, max_file_bytes, exposure, scene, around, old_kept } = move prepared
+    let cached_opt: Option<pe_light_baker.PartsBinDecoded> = if again { .None } else { .Some(move cached_parts) }
+    let session = match try pe_light_baker.SceneBakeSession.start(
+        move scene, move around, meta.id, meta.level, meta.ask, meta.trace,
+        move old_kept, max_file_bytes, exposure, move cached_opt,
+    ) {
+        .Ok(s) => move s
+        .Err(.Refused { code, message, details }) => return .Err(engine.EngineFault.with_detail(code, message, details))
+        .Err(e) => return .Err(engine.plugin_error_to_fault(e))
+    }
+    let total_parts = session.scene.parts.len()
+    let eff_resumed = if resumed_parts > session.carried_parts { resumed_parts } else { session.carried_parts }
+
+    // Persist real checkpoint `state.json` (sun, layers, bounds, air, mirror)
+    let ckpt_state = session.folder_state()
+    let _ = try std.sys.Fs.write("${ckpt_dir}/state.json", std.bytes.of_str(ckpt_state.to_json().encode()))
+
+    let init_comp = session.progress_completed(0u64, false)
+    tell_light_bake_progress(folder, detached, "bake", init_comp, 10_000u64, key, eff_resumed, session.persisted_parts, total_parts, 0u64)?
+
+    // Surface chunks use `8192` texels (reports progress & checks cancel every ~0.3-1.2s even at 2048 spp,
+    // while `gpu_bake_host_dispatch_chunk` K-way replicates smaller chunks up to 32,768 GPU threads!);
+    // once all surface parts finish, AirLook / AirLight / Mirror use `32_768` items per chunk for 10x fewer IPC rounds!
+    let surf_chunk_texels = 8_192u64
+    let extra_chunk_texels = 32_768u64
+
+    // 3. Stage exact revision `project` and initialize warm authoring `psychoengine-player --preview-worker`
+    //    for REAL GPU `path_bake.wgsl` + GPU `light-bake-compare` dispatch (ZERO CPU fallback!).
+    let home = resolve_worker_engine_home(input, request)
+    let player_bin = discover_gpu_bake_authoring_player(home, project_root)?
+    let stage_dir = "${ckpt_dir}/gpu_stage"
+    stage_gpu_bake_project(project_root, project, stage_dir)?
+    defer { let _ = try std.sys.Fs.remove_tree(stage_dir) }
+
+    let scene_bin_path = "${ckpt_dir}/gpu_scene.bin"
+    let scene_bytes = pe_light_baker.encode_bake_scene_bin(session.scene)
+    if (try std.sys.Fs.write(scene_bin_path, scene_bytes)).is_err() {
+        return .Err(engine.EngineFault.new("io_error", "cannot write GPU bake scene '${scene_bin_path}'"))
+    }
+
+    let workers = Vec.new_linear<CinemaWarmNativeWorker>()
+    defer { cinema_drop_workers(move workers) }
+    workers.push(CinemaWarmNativeWorker.spawn(player_bin, "${ckpt_dir}/gpu_worker", 64u32, 64u32)?)
+
+    let init_jb = engine.JsonOut.with_capacity(256u64)
+    init_jb.push_raw("{\"op\":\"light-bake-init\",\"project\":")
+    init_jb.push_str(stage_dir)
+    init_jb.push_raw(",\"sceneBin\":")
+    init_jb.push_str(scene_bin_path)
+    init_jb.push_byte(125u8)
+    let _ = cinema_worker_request(mut workers, init_jb.into_str(), GPU_BAKE_RPC_TIMEOUT_NS)?
+
+    // 4. Cooperative GPU chunk/part bake loop: dispatch `path_bake`/`path_air`/`path_mirror` on GPU,
+    //    persist each finished part to `parts.bin`, report progress, check cancel!
+    let loop_err: Option<engine.EngineFault> = .None
+    let trace_ms_acc = 0.0
+    loop {
+        if is_light_bake_cancelled(folder, detached, project_root, job_id) {
+            loop_err = .Some(engine.EngineFault.new("cancelled", "scene.bake cancelled"))
+            break
+        }
+        let step_chunk = if session.persisted_parts < total_parts { surf_chunk_texels } else { extra_chunk_texels }
+        let step_res: pe_light_baker.BakeStepResult = match session.next_gpu_work(step_chunk) {
+            .StepReady { step } => move step
+            .Surface { part_index: _, place: _, is_probe: _, samples, bounces, seed, clamp, rows, item_count } => {
+                match dispatch_gpu_bake_chunk_io(mut workers, ckpt_dir, "surface", rows.view_of(), item_count, samples, bounces, seed, clamp ?? 0.0f32, 0.0f32) {
+                    .Ok((out_rows, gms)) => { trace_ms_acc += gms; session.absorb_gpu_work(out_rows.view_of()) }
+                    .Err(f) => { loop_err = .Some(f); break }
+                }
+            }
+            .Air { is_look: _, samples, bounces, seed, clamp, reach, rows, item_count } => {
+                match dispatch_gpu_bake_chunk_io(mut workers, ckpt_dir, "air", rows.view_of(), item_count, samples, bounces, seed, clamp ?? 0.0f32, reach) {
+                    .Ok((out_rows, gms)) => { trace_ms_acc += gms; session.absorb_gpu_work(out_rows.view_of()) }
+                    .Err(f) => { loop_err = .Some(f); break }
+                }
+            }
+            .Mirror { vol_index: _, is_probe: _, samples, bounces, seed, clamp, rows, item_count } => {
+                match dispatch_gpu_bake_chunk_io(mut workers, ckpt_dir, "mirror", rows.view_of(), item_count, samples, bounces, seed, clamp ?? 0.0f32, 0.0f32) {
+                    .Ok((out_rows, gms)) => { trace_ms_acc += gms; session.absorb_gpu_work(out_rows.view_of()) }
+                    .Err(f) => { loop_err = .Some(f); break }
+                }
+            }
+        }
+        match move step_res {
+            .ChunkProgress { part_index: _, place: _, completed, total, traced_texels, parts_done, parts_total } => {
+                if tell_light_bake_progress(folder, detached, "bake", completed, total, key, eff_resumed, parts_done, parts_total, traced_texels) is .Err(f) {
+                    loop_err = .Some(f); break
+                }
+            }
+            .PartDone { part_index: _, place, size, texels, completed, total, traced_texels, parts_done, parts_total } => {
+                if is_light_bake_cancelled(folder, detached, project_root, job_id) {
+                    loop_err = .Some(engine.EngineFault.new("cancelled", "scene.bake cancelled"))
+                    break
+                }
+                pe_light_baker.append_part_bin(mut parts_buf, place, size, texels.view_of())
+                if flush_light_bake_parts_bin(ckpt_dir, job_id, parts_buf.clone()) is .Err(f) {
+                    loop_err = .Some(f); break
+                }
+                if tell_light_bake_progress(folder, detached, "bake", completed, total, key, eff_resumed, parts_done, parts_total, traced_texels) is .Err(f) {
+                    loop_err = .Some(f); break
+                }
+            }
+            .ProbesDone { air, probes, completed, total, traced_texels, parts_done, parts_total } => {
+                if is_light_bake_cancelled(folder, detached, project_root, job_id) {
+                    loop_err = .Some(engine.EngineFault.new("cancelled", "scene.bake cancelled"))
+                    break
+                }
+                pe_light_baker.append_part_bin(mut parts_buf, 0u32, [air.count().to_u32(), 1u32], probes.view_of())
+                if flush_light_bake_parts_bin(ckpt_dir, job_id, parts_buf.clone()) is .Err(f) {
+                    loop_err = .Some(f); break
+                }
+                if tell_light_bake_progress(folder, detached, "bake", completed, total, key, eff_resumed, parts_done, parts_total, traced_texels) is .Err(f) {
+                    loop_err = .Some(f); break
+                }
+            }
+            .MirrorsDone { mirror, cubes, completed, total, traced_texels, parts_done, parts_total } => {
+                if is_light_bake_cancelled(folder, detached, project_root, job_id) {
+                    loop_err = .Some(engine.EngineFault.new("cancelled", "scene.bake cancelled"))
+                    break
+                }
+                let each = mirror.each()
+                for vi in 0u64..mirror.captures.len() {
+                    let from = vi * each
+                    let to = from + each
+                    if to <= cubes.len() {
+                        pe_light_baker.append_part_bin(
+                            mut parts_buf,
+                            1u32 + vi.to_u32(),
+                            [6u32, (each / 6u64).to_u32()],
+                            cubes.view_of()[from..to],
+                        )
+                    }
+                }
+                if flush_light_bake_parts_bin(ckpt_dir, job_id, parts_buf.clone()) is .Err(f) {
+                    loop_err = .Some(f); break
+                }
+                if tell_light_bake_progress(folder, detached, "bake", completed, total, key, eff_resumed, parts_done, parts_total, traced_texels) is .Err(f) {
+                    loop_err = .Some(f); break
+                }
+            }
+            .AllDone => break
+        }
+    }
+
+    let _ = try std.sys.Fs.remove(scene_bin_path)
+    let _ = try std.sys.Fs.remove("${ckpt_dir}/gpu_chunk_in.bin")
+    let _ = try std.sys.Fs.remove("${ckpt_dir}/gpu_chunk_out.bin")
+    if loop_err is .Some(f) {
+        let _ = cinema_worker_request(mut workers, "{\"op\":\"light-bake-close\"}", 5_000_000_000u64)
+        cinema_close_workers(mut workers)
+        return .Err(f)
+    }
+
+    if is_light_bake_cancelled(folder, detached, project_root, job_id) {
+        let _ = cinema_worker_request(mut workers, "{\"op\":\"light-bake-close\"}", 5_000_000_000u64)
+        cinema_close_workers(mut workers)
+        return .Err(engine.EngineFault.new("cancelled", "scene.bake cancelled"))
+    }
+
+    // 4. Pack final PELIGHT1 + PBUV1 + REAL GPU worst-view comparison on the SAME warm worker!
+    let gpu_worst: Option<pe_light_baker.WorstCompareResult> = .None
+    if meta.run_compare {
+        tell_light_bake_progress(folder, detached, "compare", 9_950u64, 10_000u64, key, eff_resumed, session.persisted_parts, total_parts, session.traced_texels)?
+        gpu_worst = dispatch_gpu_bake_compare_io(mut workers, stage_dir, ckpt_dir, session)?
+    }
+    let _ = cinema_worker_request(mut workers, "{\"op\":\"light-bake-close\"}", 10_000_000_000u64)
+    cinema_close_workers(mut workers)
+
+    let wall_s = (std.perf.now_ns() - t_wall0).to_f64() / 1.0e9
+    let trace_s = trace_ms_acc / 1000.0
+    let outcome = match try session.finish_with_gpu(meta.run_compare, .Some(wall_s), .Some(trace_s), move gpu_worst) {
+        .Ok(o) => move o
+        .Err(.Refused { code, message, details }) => return .Err(engine.EngineFault.with_detail(code, message, details))
+        .Err(e) => return .Err(engine.plugin_error_to_fault(e))
+    }
+
+    if is_light_bake_cancelled(folder, detached, project_root, job_id) {
+        return .Err(engine.EngineFault.new("cancelled", "scene.bake cancelled"))
+    }
+
+    // 5. Commit kept blobs (`.engine/blobs/`, `assets/data/`, `.engine/previews/`) and stage `project_next.json`
+    let report_json = pe_light_baker.finalize_scene_bake_via_ctx(mut ctx, meta, move outcome)
+    for i in 0u64..ctx.kept.len() {
+        engine.Errands.keep(project_root, ctx.kept[i])?
+        if ctx.kept[i].format == pe_light_baker.BAKED_LIGHT_FORMAT && !project_root.is_empty() {
+            let _ = engine.place_stored(project_root, ctx.kept[i].digest, ctx.kept[i].format)
+        }
+    }
+    let _ = materialize_plugin_kept_files(project_root, "scene.bake", report_json, ctx.changed.view_of(), ctx.kept.view_of())?
+
+    let out_resolved = if !project_root.is_empty() && project_root != "." && report_json.contains("\".engine/previews/") {
+        report_json.replace("\".engine/previews/", "\"${project_root}/.engine/previews/")
+    } else {
+        report_json
+    }
+
+    let next_proj = project.clone_project()
+    for i in 0u64..ctx.changed.len() {
+        next_proj.put_record(ctx.changed[i].path, ctx.changed[i].text.clone())?
+    }
+    next_proj.validate_since(project)?
+    let sess = svc.store.get_session(svc.actor, sid)?
+    let _ = svc.store.commit_tree(sess, head_rev.clone(), .None, next_proj, "scene.bake")?
+    let _ = stage_project_if_mutated(folder, svc, head_rev)?
+
+    // 6. Clean up `.engine/light/<key>` now that the bake finished (`Folder::close`)
+    let _ = try std.sys.Fs.remove_tree(ckpt_dir)
+    tell_light_bake_progress(folder, detached, "done", 10_000u64, 10_000u64, key, eff_resumed, total_parts, total_parts, session.traced_texels)?
+    .Ok(out_resolved)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Plugin Background Jobs (`fluid.*`, `film.*`, `model.*`)
+// ---------------------------------------------------------------------------
+
+priv fn work_plugin_job(
+    folder: str, op: str, input: std.json.Value,
+    run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
+) -> Result<str, engine.EngineFault>
+needs { AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let project_root = resolve_worker_project_root(folder, input)
+    let request = input_request_obj(input)
+    let (svc, bundle, sid, head_rev, _) = worker_service_for(project_root, input)?
+    let job_id = engine.j_opt_str(input, "job") ?? "plugin"
+    let is_edit = match svc.plugins.commands.get_view(op) {
+        .Some(def) => def.effect is .Edit
+        .None => false
+    }
+    tell_progress_in(folder, op, 0u64, 2u64, "")?
+    let req_json = if is_edit {
+        rewrite_request_json(
+            request,
+            ["background"],
+            [("session", sid), ("base", head_rev.clone()), ("requestKey", "job-${job_id}")],
+            [],
+        )
+    } else {
+        rewrite_request_json(
+            request,
+            ["background"],
+            [("session", sid), ("revision", head_rev.clone()), ("requestKey", "job-${job_id}")],
+            [],
+        )
+    }
+    tell_progress_in(folder, op, 1u64, 2u64, "")?
+    let film = op == "film.render" || op == "film.resume"
+    let out = execute_plugin_job_loop_with(mut svc, bundle, op, req_json, if film { folder } else { "" }, run_compiled_op)?
+    let _ = stage_project_if_mutated(folder, svc, head_rev)?
+    if film {
+        let reply = engine.parse_json_obj(out)?
+        if engine.j_field_json(reply, "result") is .Some(result) { return .Ok(result) }
+    }
+    tell_progress_in(folder, op, 2u64, 2u64, "")?
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// 6. `run.sweep` & `qa.playtest`
+// ---------------------------------------------------------------------------
+
+priv fn work_run_sweep(
+    folder: str, input: std.json.Value,
+    run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
+) -> Result<str, engine.EngineFault>
+needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    let project_root = resolve_worker_project_root(folder, input)
+    let args = input_request_obj(input)
+    let .Some(request) = args.get_view("request") else { return .Err(engine.EngineFault.new("job_input", "missing sweep request")) }
+    let job = engine.j_req_str(input, "job")?
+    let sid = engine.j_req_str(input, "session")?
+    let revision = engine.j_req_str(input, "revision")?
+    let branch = engine.j_opt_str(input, "branch") ?? "main"
+    let run_id = engine.j_req_str(request, "run")?
+    if engine.j_req_str(request, "session")? != sid { return .Err(engine.EngineFault.new("session_unknown", "sweep belongs to another session")) }
+    let (svc, _, _, _, _) = worker_service_for(project_root, input)?
+    svc.store.bind_script_worker(job, revision, branch, sid, svc.actor, svc.allowed_grants)?
+    let pin = svc.store.open_sweep_source(sid, revision, input, args)?
+    let worker = engine.SweepWorker { folder: folder.clone(), pin }
+    svc.runner.id_namespace = "${job}_"
+    let total = match request.get_view("variants") { .Some(.List { items }) => items.len(), _ => 0u64 }
+    tell_progress_in(folder, "prepare", 0u64, total, "")?
+    if is_detached_job_cancelled(folder) { return .Err(engine.EngineFault.new("cancelled", "job cancelled")) }
+    let home = resolve_worker_engine_home(input, request)
+    defer { svc.close_all_compiled_runs() }
+    let inspect = engine.JsonOut.with_capacity(128u64)
+    inspect.push_raw("{\"session\":"); inspect.push_str(sid)
+    inspect.push_raw(",\"run\":"); inspect.push_str(run_id)
+    inspect.push_byte(125u8)
+    let _ = run_compiled_op(mut svc, home, "run.inspect", inspect.into_str())?
+    let outcome = svc.worker_sweep(sid, request, move worker, |place, count, all| {
+        !is_detached_job_cancelled(place) && tell_progress_in(place, "sweep", count, all, "") is .Ok(_)
+    })
+    let result = outcome?
+    if is_detached_job_cancelled(folder) { return .Err(engine.EngineFault.new("cancelled", "job cancelled")) }
+    svc.store.remove_run_record(run_id)
+    svc.store.write_script_journal("${folder}/sweep")?
+    tell_progress_in(folder, "done", total, total, "")?
+    .Ok(result)
+}
+
+priv fn work_qa_playtest(folder: str, input: std.json.Value) -> Result<str, engine.EngineFault>
+needs { std.sys.Fs, std.sys.Stdio } {
+    let project_root = resolve_worker_project_root(folder, input)
+    let request = input_request_obj(input)
+    let (svc, _, sid, head_rev, _) = worker_service_for(project_root, input)?
+    let job_id = engine.j_opt_str(input, "job") ?? "playtest"
+    tell_progress_in(folder, "prepare", 0u64, 2u64, "")?
+    let req_json = rewrite_request_json(
+        request,
+        ["background"],
+        [("session", sid), ("revision", head_rev), ("requestKey", "job-${job_id}")],
+        [("background", false)],
+    )
+    tell_progress_in(folder, "playtest", 1u64, 2u64, "")?
+    let out = svc.call("qa.playtest", req_json)?
+    tell_progress_in(folder, "done", 2u64, 2u64, "")?
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// 7. `script.submit` — Confined, Metered Background `.venom` Script Execution
+// ---------------------------------------------------------------------------
+
+priv fn work_script_submit(folder: str, input: std.json.Value, run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>) -> Result<str, engine.EngineFault>
+needs {
+    AuthorCache, engine.Errands,
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process,
+    std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
+} {
+    let project_root = resolve_worker_project_root(folder, input)
+    let request = input_request_obj(input)
+    let (svc, bundle, temporary_session, initial_rev, _) = worker_service_for(project_root, input)?
+    let job_id = engine.j_opt_str(input, "job") ?? "script"
+    let sid = engine.j_opt_str(input, "session") ?? temporary_session
+    let head_rev = engine.j_opt_str(input, "revision") ?? initial_rev
+    let branch = engine.j_opt_str(input, "branch") ?? "main"
+    svc.store.bind_script_worker(job_id, head_rev, branch, sid, svc.actor, svc.allowed_grants)?
+    svc.runner.id_namespace = "${job_id}_"
+    let task = engine.j_opt_str(request, "requestKey") ?? engine.j_opt_str(request, "key") ?? "job-${job_id}"
+    let started = std.perf.now_ns()
+    tell_progress_in(folder, "script.compile", 0u64, 2u64, "")?
+    let req_json = rewrite_request_json(
+        request,
+        [],
+        [("session", sid), ("revision", head_rev.clone()), ("requestKey", task)],
+        [],
+    )
+    tell_progress_in(folder, "script.execute", 1u64, 2u64, "")?
+    let out = svc.run_script_budgeted(req_json, true,
+        |mut current: engine.EngineService, op: str, payload: str| -> Result<str, engine.EngineFault> {
+            if is_detached_job_cancelled(folder) { return .Err(engine.EngineFault.new("cancelled", "job cancelled")) }
+            if op == "script.checkpoint" {
+                let data = engine.parse_json_obj(payload)?
+                let percent = engine.j_opt_u64(data, "percent", 101u64)?
+                if percent > 100u64 || payload.len() > 65536u64 {
+                    return .Err(engine.EngineFault.new("invalid_request", "checkpoint requires 0..100 percent and at most 64 KiB"))
+                }
+                let checkpoint = engine.j_field_json(data, "data") ?? "null"
+                let elapsed = std.u64.saturating_sub(std.perf.now_ns(), started) / 1_000_000u64
+                tell_progress_in(folder, "script.checkpoint", percent, 100u64,
+                    "\"percent\":${percent},\"checkpoint\":${checkpoint},\"elapsedMs\":${elapsed}")?
+                return .Ok("{\"percent\":${percent}}")
+            }
+            author_host_call(mut current, bundle, op, payload, run_compiled_op)
+        })
+    svc.close_all_compiled_runs()
+    let result = out?
+    svc.store.write_script_journal("${folder}/authoring")?
+    tell_progress_in(folder, "done", 2u64, 2u64, "")?
+    .Ok(result)
 }

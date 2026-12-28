@@ -1,44 +1,139 @@
-// Pure-Venom authoring script converted from `plugins/fluids/examples/study.psy` (`caps: []`, `@deterministic`).
-// @use scene
 // @use scenery
-// One of nine fluid presets with a set around it. Name another one in study.data.json, such as {"name":"flood"}.
-
-@derive(Copy, Eq, Show)
-pub struct SceneRig {
-    pub eye: Vec3
-    pub target: Vec3
-    pub fov: f32
-    pub sun: Vec3
+// Set data.name to select fountain, flood, fire, volcano, vortex, campfire,
+// blaze, burst or mud. Regeneration only replaces the tagged scenery.
+priv fn child(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) catch { _ => .Null }
 }
 
-@deterministic
-pub fn default_rig() -> SceneRig {
-    SceneRig {
-        eye: Vec3.new(0.0f32, 4.0f32, 10.0f32)
-        target: Vec3.new(0.0f32, 1.0f32, 0.0f32)
-        fov: 50.0f32
-        sun: Vec3.new(-0.5f32, 0.8f32, 0.4f32)
+priv fn index(v: std.json.Value, i: u64) -> std.json.Value {
+    v.at(i) catch { _ => .Null }
+}
+
+priv fn json(text: str) -> std.json.Value {
+    std.json.Value.parse(text) catch { _ => .Null }
+}
+
+priv fn setting(mut ops: Vec<str>, field: str, raw: str) {
+    ops.push("{\"op\":\"game.set\",\"field\":\"${field}\",\"value\":${raw}}")
+}
+
+priv fn prepare(mut ops: Vec<str>, name: str, plan: std.json.Value, modules: Vec<str>) -> Result<bool, str> {
+    let stage = json(presentation(name))
+    let cameras = child(stage, "cameras")
+    let first = index(cameras, 0u64)
+    let title = child(stage, "title").encode()
+    let source = std.json.Value.Null
+    let thermal = false
+    if plan.get_view("calls") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let row = items[i]
+            let method = child(row, "method").as_str() ?? ""
+            let data = child(row, "args")
+            if method == "emitter" && source is .Null { source = data.clone() }
+            if method == "radiator" && (child(data, "enabled").as_bool() ?? false) {
+                thermal = name == "fire" || name == "campfire" || name == "blaze"
+            }
+        }
     }
+    if source is .Null { return .Err("The study requires an emitter") }
+    let state = std.json.object()
+    state.push("name", .Str { value: name.clone() })
+    state.push("plan", plan.clone())
+    state.push("source", child(source, "id"))
+    state.push("rate", child(source, "flowM3s"))
+    state.push("point", child(source, "center"))
+    state.push("view", std.json.Value.from_u64(0u64))
+    state.push("cameras", cameras.clone())
+    state.push("phase", .Str { value: "Ready" })
+    state.push("pending", json("[]"))
+    state.push("accepted", std.json.Value.from_u64(0u64))
+    state.push("reversed", .Bool { value: false })
+    state.push("closed", std.json.Value.from_u64(0u64))
+    state.push("requested", std.json.Value.from_u64(0u64))
+    state.push("confirmed", .Bool { value: false })
+    state.push("rejected", .Null)
+    if thermal { state.push("thermal", .Bool { value: true }) }
+    for id in modules {
+        let key = std.json.encode(id)
+        let path = std.json.encode("$$input.modules.${id}")
+        ops.push("{\"op\":\"script.set\",\"id\":${key},\"source\":${path}}")
+    }
+    setting(mut ops, "name", title)
+    setting(mut ops, "description", child(stage, "description").encode())
+    setting(mut ops, "environment", child(stage, "environment").encode())
+    setting(mut ops, "play.state", std.json.ObjectBuilder.finish(move state).encode())
+    setting(mut ops, "play.controls", r#"{"move":false,"look":false,"actions":[{"id":"view","key":"KeyC","button":3,"label":"Camera"},{"id":"reverse","key":"KeyF","button":2,"label":"Change flow"}]}"#)
+    setting(mut ops, "play.sdk", r#"{"version":1}"#)
+    setting(mut ops, "play.ui", "{\"title\":${title}}")
+    setting(mut ops, "rules", "\"game\"")
+    ops.push("{\"op\":\"set\",\"entity\":\"camera\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":${child(first, "eye").encode()}}")
+    ops.push("{\"op\":\"set\",\"entity\":\"camera\",\"component\":\"Camera\",\"field\":\"target\",\"value\":${child(first, "target").encode()}}")
+    ops.push("{\"op\":\"set\",\"entity\":\"camera\",\"component\":\"Camera\",\"field\":\"fov\",\"value\":${child(first, "fov").encode()}}")
+    ops.push(r#"{"op":"terrain.configure","value":{"form":"void","water":"dry"}}"#)
+    ops.push(r#"{"op":"script.set","id":"game","source":"$input.gameplay"}"#)
+    if name == "fire" {
+        ops.push(r##"{"op":"create","id":"baffle","tags":["staged"],"at":[-1.27,1.55,0],"components":{"Visual":{"kind":"box","size":[1.26,0.62,1.44],"color":"#56514c","bevel":0.04},"Driver":{},"Body":{"kind":"kinematic","terrain":false,"shape":{"type":"box","halfExtents":[0.63,0.31,0.72]}}}}"##)
+    }
+    .Ok(thermal)
 }
 
-priv fn push_payload(mut out: std.bytes.Bytes) {
-    out.push_str("{\"script\":\"plugins/fluids/examples/study.venom\",\"name\":\"study\",\"opCount\":2,\"entityCount\":0,\"routes\":[],\"calls\":[{\"op\":\"scene.query\",\"args\":{\"tag\":\"staged\",\"fields\":[\"id\"],\"limit\":128}},{\"op\":\"fluids.compile\",\"args\":{\"pre")
-    out.push_str("set\":\"fountain\"}}]}")
+priv fn follow(name: str, modules: Vec<str>, staged: Vec<str>, cursor: Option<str>, assemble: bool) -> str {
+    let call = if assemble {
+        "{\"op\":\"fluids.compile\",\"args\":{\"preset\":${std.json.encode(name)}}}"
+    } else {
+        let more = if cursor is .Some(token) { ",\"cursor\":${std.json.encode(token)}" } else { "" }
+        "{\"op\":\"scene.query\",\"args\":{\"tag\":\"staged\",\"fields\":[\"id\"],\"limit\":128${more}}}"
+    }
+    "{\"calls\":[${call}],\"continue\":true,\"nextInput\":{\"preset\":${std.json.encode(name)},\"libraries\":${std.json.encode(modules)},\"staged\":${std.json.encode(staged)},\"assemble\":${assemble}}}"
 }
 
 @deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let seed = cur.u64_or("seed", 0u64) catch { _ => 0u64 }
-    let rig = default_rig()
-    let look = rig.target - rig.eye
-    let look_dist = look.length()
-    let sun_len = rig.sun.length()
-    let sun_dir = if sun_len > 0.0001f32 { rig.sun * (1.0f32 / sun_len) } else { Vec3.UP }
-    let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("{\"seed\":${seed},\"hasCamera\":false,\"camera\":{\"eye\":[${rig.eye.x},${rig.eye.y},${rig.eye.z}],\"target\":[${rig.target.x},${rig.target.y},${rig.target.z}],\"fov\":${rig.fov},\"distance\":${look_dist}},\"sunDir\":[${sun_dir.x},${sun_dir.y},${sun_dir.z}],\"plan\":")
-    push_payload(mut out)
-    out.push_byte(125u8)
+pub fn run(_state: str, input: str) -> Result<str, str> {
+    let req = std.json.Value.parse(input) catch { _ => return .Err("Invalid study input") }
+    let name = child(req, "preset").as_str() ?? child(child(req, "data"), "name").as_str() ?? "fountain"
+    if presentation(name) == "null" { return .Err("Unknown fluid preset ${name}") }
+    let modules = Vec.new<str>()
+    if req.get_view("modules") is .Some(.Object { keys, .. }) {
+        for i in 0u64..keys.len() { modules.push(keys[i].clone()) }
+    }
+    if req.get_view("libraries") is .Some(.List { items }) {
+        for i in 0u64..items.len() { modules.push(items[i].as_str() ?? "") }
+    }
+    let staged = Vec.new<str>()
+    if req.get_view("staged") is .Some(.List { items }) {
+        for i in 0u64..items.len() { staged.push(items[i].as_str() ?? "") }
+    }
+    if req.get_view("lastResults") is .None {
+        return .Ok(follow(name, modules, staged, .None, false))
+    }
+    let previous = child(index(child(req, "lastResults"), 0u64), "result")
+    if !(child(req, "assemble").as_bool() ?? false) {
+        if previous.get_view("rows") is .Some(.List { items }) {
+            for i in 0u64..items.len() { staged.push(child(items[i], "id").as_str() ?? "") }
+        }
+        let cursor = child(previous, "cursor").as_str()
+        return .Ok(follow(name, modules, staged, cursor, cursor is .None))
+    }
+    let ops = Vec.new<str>()
+    for id in staged {
+        ops.push("{\"op\":\"remove\",\"entity\":${std.json.encode(id)}}")
+    }
+    let thermal = prepare(mut ops, name, child(previous, "plan"), modules)?
+    decorate(mut ops, name, thermal)
+    ops.push(r#"{"op":"route.set","id":"opening","route":{"ticks":240,"seat":0,"commands":[{"tick":1,"input":{},"action":"input","id":"press-0"},{"tick":90,"input":{"view":1},"action":"input","id":"press-1"},{"tick":92,"input":{},"action":"input","id":"press-2"}],"expect":{"state/view":1,"state/rejected":null}}}"#)
+    let out = std.bytes.Bytes.with_capacity(65536u64)
+    out.push_str(r#"{"calls":[{"op":"fluids.configure","args":{"base":"$revision","value":{},"requestKey":"$task/plugin"}}"#)
+    let i = 0u64
+    while i < ops.len() {
+        let end = std.num.min(i + 55u64, ops.len())
+        out.push_str(",{\"op\":\"scene.patch\",\"args\":{\"base\":\"$$revision\",\"requestKey\":\"$$task/set${i}\",\"ops\":[")
+        for j in i..end {
+            if j > i { out.push_byte(44u8) }
+            out.push_str(ops[j])
+        }
+        out.push_str("]}}")
+        i = end
+    }
+    out.push_str(r#"],"return":{"revision":"$revision"}}"#)
     .Ok(out.into_str_lossy())
 }

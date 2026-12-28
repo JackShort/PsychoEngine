@@ -246,7 +246,11 @@ pub struct GameMaterialTable {
     /// Of each master by its number less one
     layouts: Vec<world.ParamLayout>
     bends: Vec<bool>
+    /// Row and lane of each surface parameter of each master by its number less one (`ad4d2e515`).
+    surface_lanes: Vec<Vec<(u32, u32)>>
     values: Vec<world.MaterialValue>
+    /// Actor overrides inherit surfaces from the frame's evaluated material.
+    evaluated: Vec<world.MaterialValue> = []
     /// The rows of every entry as the project has them, and as this frame does
     starts: Vec<f32>
     shown: Vec<f32>
@@ -280,7 +284,7 @@ pub fn game_material_flags(m: world.MasterMaterial, r: world.ResolvedMaterial) -
 pub fn GameMaterialTable.new(mut k: Keeper, l: world.MaterialLibrary, ground: str, limit: u64) -> GameMaterialTable fails { KeepError, pe_gpu_abi.AbiError } {
     let buffer = k.buffer(.Rest, "custom material params", world.MAX_MATERIAL_ROWS * PARAM_ROW_BYTES, gpu.BUF_STORAGE)?
     let t = GameMaterialTable {
-        enabled: false, terrain_master: 0u32, buffer, epoch: 0u64, ids: [], entries: [], layouts: [], bends: [], values: [], starts: [], shown: []
+        enabled: false, terrain_master: 0u32, buffer, epoch: 0u64, ids: [], entries: [], layouts: [], bends: [], surface_lanes: [], values: [], starts: [], shown: []
         ground: NO_SET, order: [], data: Vec.filled<CardNumber>(FIRST_PARAM_ROW.to_u64() * 4u64, CardNumber { bits: 0u32 }), finder: RowFinder.new(), packed: []
         limit: std.num.min(limit / PARAM_ROW_BYTES, 0xffff_ffffu64), crowded: false, fresh: true, own: RowSets.new(), scratch: []
     }
@@ -295,14 +299,23 @@ pub fn GameMaterialTable.refresh(mut t: GameMaterialTable, l: world.MaterialLibr
     t.entries.clear()
     t.layouts.clear()
     t.bends.clear()
+    t.surface_lanes.clear()
     t.values.clear()
     t.starts.clear()
     let numbers = Vec.filled<u32>(l.masters.len(), 0u32)
     for i in 0u64..l.masters.len() {
         let .Some(m) = l.masters.val_at_view(i) else { continue }
         if !m.programmed() { continue }
-        t.layouts.push(world.layout_params(m.params))
+        let layout = world.layout_params(m.params)
+        let lanes: Vec<(u32, u32)> = []
+        for k in 0u64..layout.entries.len() {
+            if layout.entries[k].kind == .Surface {
+                lanes.push((layout.entries[k].row, layout.entries[k].lane))
+            }
+        }
+        t.layouts.push(move layout)
         t.bends.push(l.bends_scene(m))
+        t.surface_lanes.push(move lanes)
         numbers[i] = t.layouts.len().to_u32()
     }
     // Masters and instances in one order of IDs
@@ -337,6 +350,7 @@ pub fn GameMaterialTable.refresh(mut t: GameMaterialTable, l: world.MaterialLibr
     }
     for i in 0u64..t.starts.len() { if t.starts[i] == 0.0f32 { t.starts[i] = 0.0f32 } }
     t.shown = t.starts.clone()
+    t.evaluated = [v.clone() for v in t.values]
     t.ground = t.place(ground) ?? NO_SET
     t.terrain_master = t.master_of_ground()
     t.order = t.ordered([])
@@ -437,11 +451,16 @@ priv fn GameMaterialTable.fill(mut t: GameMaterialTable, moves: MaterialMoves, l
         for i in 0u64..t.layouts[layout].entries.len() {
             let kind = t.layouts[layout].entries[i].kind
             if !moved {
-                if kind == .Surface { t.layouts[layout].entries[i].write(t.values[e.value.to_u64() + i], layer_of, e.row.to_u64(), mut t.shown) }
+                if kind == .Surface {
+                    let index = e.value.to_u64() + i
+                    if t.evaluated[index] != t.values[index] { t.evaluated[index] = t.values[index].clone() }
+                    t.layouts[layout].entries[i].write(t.values[index], layer_of, e.row.to_u64(), mut t.shown)
+                }
                 continue
             }
             let v = moved_value(t.values[e.value.to_u64() + i], now_, before, t.layouts[layout].entries[i].name, kind, moves.alpha)
             t.layouts[layout].entries[i].write(v, layer_of, e.row.to_u64(), mut t.shown)
+            if kind == .Surface { t.evaluated[e.value.to_u64() + i] = move v }
         }
         let base = ZERO_PARAM_ROW
         match t.keep_rows(e.row.to_u64(), t.layouts[layout].rows.to_u64()) {
@@ -561,16 +580,17 @@ pub fn GameMaterialTable.slot_at(mut t: GameMaterialTable, place: u32, own: Opti
 /// parameter of the master, or if the table is full.
 priv fn GameMaterialTable.rows_over(mut t: GameMaterialTable, e: TableEntry, values: pe_codec.SortedMap<world.MaterialValue>, layer_of: |str| -> u32) -> Option<u32> {
     let layout = e.master.to_u64() - 1u64
-    let any = false
-    t.scratch.clear()
-    for r in 0u64..t.layouts[layout].rows.to_u64() * 4u64 { t.scratch.push(t.shown[e.row.to_u64() * 4u64 + r]) }
-    for i in 0u64..t.layouts[layout].entries.len() {
-        if values.get_view(t.layouts[layout].entries[i].name) is .Some(v) {
-            any = true
-            t.layouts[layout].entries[i].write(v, layer_of, 0u64, mut t.scratch)
-        }
-    }
+    let any = for p in t.layouts[layout].entries { if values.contains(p.name) { break true } } else { false }
     if !any { return .None }
+    // Use the actual evaluated material even if the card's static rows have
+    // overflowed and its slot points to a parent. The scratch allocation persists.
+    let first = e.row.to_u64() * 4u64
+    let v = e.value.to_u64()
+    t.scratch.clear()
+    let count = t.layouts[layout].rows.to_u64() * 4u64
+    t.scratch.reserve(count)
+    for i in first..first + count { t.scratch.push(t.shown[i]) }
+    t.layouts[layout].patch_instance_params(mut t.scratch, t.evaluated[v..v + t.layouts[layout].entries.len()], values, layer_of)
     t.own.take(t.scratch.view_of(), t.limit)
 }
 
@@ -586,11 +606,11 @@ pub fn GameMaterialTable.bits_at(t: GameMaterialTable, row: u64, lane: u64) -> O
 
 /// Appends the layers of the surfaces that a piece's code samples. They are on screen wherever it is.
 pub fn GameMaterialTable.surfaces(t: GameMaterialTable, master: u32, base: u32, mut out: Vec<u32>) {
-    if master == 0u32 || master.to_u64() > t.layouts.len() || base < FIRST_PARAM_ROW { return }
-    let layout = master.to_u64() - 1u64
-    for i in 0u64..t.layouts[layout].entries.len() {
-        if t.layouts[layout].entries[i].kind != .Surface { continue }
-        let .Some(layer) = t.bits_at(base.to_u64() + t.layouts[layout].entries[i].row.to_u64(), t.layouts[layout].entries[i].lane.to_u64()) else { continue }
+    if master == 0u32 || master.to_u64() > t.surface_lanes.len() || base < FIRST_PARAM_ROW { return }
+    let lanes: view Vec<(u32, u32)> = t.surface_lanes[master.to_u64() - 1u64]
+    for i in 0u64..lanes.len() {
+        let (row, lane) = lanes[i]
+        let .Some(layer) = t.bits_at(base.to_u64() + row.to_u64(), lane.to_u64()) else { continue }
         if layer < world.NO_SURFACE_LAYER { out.push(layer) }
     }
 }
@@ -672,11 +692,13 @@ pub fn GameMaterialTable.teach(mut t: GameMaterialTable, l: world.MaterialLibrar
     for id in l.names() {
         let .Some(r) = l.resolve(id) else { continue }
         let .Some(m) = l.masters.val_at_view(r.master) else { continue }
-        let row = if m.programmed() { t.slot(id, .None, layer_of) } else { Option<[u32; 4]>.None }
-        let words = row ?? [0u32, 0u32, game_material_flags(m, r), 0u32]
+        let row: Option<ProgramRow> = .None
+        if m.programmed() && t.place(id) is .Some(entry) { row = .Some(t.paint_row(entry, .None, layer_of)) }
+        let words = match row { .Some(program) => program.custom, .None => [0u32, 0u32, game_material_flags(m, r), 0u32] }
         b.know(id, KnownMaterial {
             material: PieceMaterial.of(m, r, words, b)
-            program: match row { .Some(custom) => .Some(ProgramRow { custom, params: t.slot_hash(custom[0u64], custom[1u64]) }), .None => .None }
+            program: row
+            lease: match row { .Some(program) => t.lease_for(program), .None => ProgramLease {} }
         })
     }
 }

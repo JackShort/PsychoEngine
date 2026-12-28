@@ -58,7 +58,7 @@ pub fn SimState.clone_state(s: SimState) -> SimState {
 /// The text of the whole state, with its parts in the order of `main`. Two versions that hold the
 /// same state give the same text and so the same digest. `rules` is the state of the module, `plugins`
 /// are those of the plugins. A run has all three: `Run.snapshot_json`.
-pub fn SimState.snapshot_json(s: SimState, rules: str, plugins: pe_plugin.PluginStateStore) -> str {
+pub fn SimState.snapshot_json(s: SimState, rules: str, plugins: pe_plugin.PluginStateStore, compiled: bool = false) -> str {
     let jb = JsonBuf.with_capacity(4096u64)
     jb.push_raw("{\"tick\":")
     jb.push_u64(s.tick.to_u64())
@@ -87,7 +87,7 @@ pub fn SimState.snapshot_json(s: SimState, rules: str, plugins: pe_plugin.Plugin
         }
     }
     jb.push_raw(",\"play\":")
-    s.play.append_snapshot_json(rules, plugins, mut jb)
+    s.play.append_snapshot_json(rules, plugins, mut jb, if compiled { .Some(s.tick) } else { .None })
     jb.push_raw(",\"orders\":")
     jb.push_u64(s.orders.to_u64())
     jb.push_byte(125u8)
@@ -95,10 +95,20 @@ pub fn SimState.snapshot_json(s: SimState, rules: str, plugins: pe_plugin.Plugin
 }
 
 /// Full 64-hex-char BLAKE3 digest of `SimState` with the states of the rules and the plugins.
-pub fn SimState.digest(s: SimState, rules: str, plugins: pe_plugin.PluginStateStore) -> str {
-    let txt = s.snapshot_json(rules, plugins)
+pub fn SimState.digest(s: SimState, rules: str, plugins: pe_plugin.PluginStateStore, compiled: bool = false) -> str {
+    let txt = s.snapshot_json(rules, plugins, compiled)
     let b: [u8] = txt
     pe_codec.digest(b)
+}
+
+/// One actor's interpolated display pose (`crates/world/src/arcade.rs::State::presentation`).
+pub fn SimState.presentation(s: SimState, id: str, alpha: f32) -> Option<ActorPose> {
+    s.play.presentation(id, alpha)
+}
+
+/// Table of all actors for one picture (`crates/world/src/arcade.rs::State::shown`).
+pub fn SimState.shown(s: SimState, alpha: f32) -> Shown {
+    s.play.shown_table(alpha)
 }
 
 /// Atomic single-tick simulation step: stages `Arcade`, `module` AND `plugins` so any `ScriptError`
@@ -111,6 +121,13 @@ pub fn SimState.step<M: GameplayModule, P: PluginSet>(
     mut plugins: P,
     mut walk: WalkGround,
     max_steps: u64,
+) -> Result<SimStep, str> {
+    s.step_in_project(commands, mut module, mut plugins, mut walk, max_steps, .None)
+}
+
+fn SimState.step_in_project<M: GameplayModule, P: PluginSet>(
+    mut s: SimState, commands: [Command], mut module: M, mut plugins: P, mut walk: WalkGround,
+    max_steps: u64, project: Option<Project>,
 ) -> Result<SimStep, str> {
     if !(s.result is .None) {
         return .Err("match_finished")
@@ -132,6 +149,13 @@ pub fn SimState.step<M: GameplayModule, P: PluginSet>(
     let ended = staged_play.step_tick(
         mut staged_mod, mut staged_set, next_tick, s.player, s.seed, commands, max_steps, mut events, mut receipts,
     )
+    let delta: Option<StreamStepDelta> = .None
+    if ended is .Ok(_) {
+        match staged_play.stream_project(project, mut staged_set, next_tick, mut events) {
+            .Ok(change) => { delta = move change }
+            .Err(why) => { ended = .Err(move why) }
+        }
+    }
     PluginSet.swap_walk(mut staged_set, mut walk)
     if ended is .Err(why) {
         staged_play.poses.roll_back()
@@ -142,6 +166,9 @@ pub fn SimState.step<M: GameplayModule, P: PluginSet>(
     }
     let finish = ended?
     staged_play.poses.finish_tick()
+    std.mem.swap(mut staged_play.history, mut s.play.history)
+    if project is .Some(proj) { staged_play.complete_stream(proj, delta) }
+    staged_play.record_emitters(next_tick)
     let progress = staged_play.progress.take_returned()
     // Commit barrier: only after all pure-Venom hooks & physics succeeded without error.
     s.play = move staged_play

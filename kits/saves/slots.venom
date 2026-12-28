@@ -1,6 +1,6 @@
 // Pure-Venom `saves` kit slot manager (`kits/saves/slots.venom`, `caps: []`, `@deterministic`).
-// Named caller-owned save slots with versioned kit sections and deterministic byte-budget checks,
-// backed by `blood/packages/pe-kits/src/saves.blood`.
+// Named save slots kept in caller-owned state. A slot holds versioned sections that other kits
+// fill and read back. Nothing here reads a host or a clock, so every call replays identically.
 
 pub const FORMAT: u64 = 1u64
 pub const DEFAULT_SLOTS: u64 = 32u64
@@ -9,6 +9,166 @@ pub const DEFAULT_BYTES: u64 = 1_048_576u64
 pub const MAX_BYTES: u64 = 67_108_864u64
 pub const MAX_SECTIONS: u64 = 256u64
 pub const MAX_LABEL: u64 = 512u64
+pub const MAX_WHOLE: i64 = 100_000_000i64
+
+@derive(std.Json, Eq, Show)
+pub struct Limit {
+    pub slots: u64 = DEFAULT_SLOTS
+    pub bytes: u64 = DEFAULT_BYTES
+}
+
+@derive(std.Json)
+pub struct Section {
+    pub version: u64 = 1u64
+    pub data: std.json.Value = std.json.Value.Null
+}
+
+@derive(std.Json)
+pub struct Slot {
+    pub name: str = ""
+    pub label: str = ""
+    pub tick: u64 = 0u64
+    pub serial: u64 = 0u64
+    pub bytes: u64 = 0u64
+    pub sections: std.Map<str, Section> = std.Map.new<str, Section>()
+}
+
+@derive(std.Json)
+pub struct Store {
+    pub format: u64 = FORMAT
+    pub serial: u64 = 0u64
+    pub limit: Limit = Limit {}
+    pub slots: Vec<Slot> = []
+}
+
+@derive(std.Json)
+pub struct Document {
+    pub format: u64 = FORMAT
+    pub name: str = ""
+    pub label: str = ""
+    pub tick: u64 = 0u64
+    pub bytes: u64 = 0u64
+    pub sections: std.Map<str, Section> = std.Map.new<str, Section>()
+}
+
+@derive(std.Json)
+pub struct MigrationStep {
+    pub from: u64 = 0u64
+    pub to: u64 = 0u64
+    pub rename: std.Map<str, str> = std.Map.new<str, str>()
+    pub remove: Vec<str> = []
+    pub defaults: std.Map<str, std.json.Value> = std.Map.new<str, std.json.Value>()
+}
+
+@derive(std.Json)
+pub struct SectionContract {
+    pub version: Option<u64> = .None
+    pub optional: bool = false
+    pub migrations: Vec<MigrationStep> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MigratedNote {
+    pub id: str = ""
+    pub from: u64 = 0u64
+    pub to: u64 = 0u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SectionMeta {
+    pub id: str = ""
+    pub version: u64 = 0u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SlotSummary {
+    pub name: str = ""
+    pub label: str = ""
+    pub tick: u64 = 0u64
+    pub serial: u64 = 0u64
+    pub bytes: u64 = 0u64
+    pub sections: Vec<SectionMeta> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StoreView {
+    pub count: u64 = 0u64
+    pub limit: u64 = DEFAULT_SLOTS
+    pub bytes: u64 = DEFAULT_BYTES
+    pub free: u64 = DEFAULT_SLOTS
+    pub latest: str = ""
+    pub slots: Vec<SlotSummary> = []
+}
+
+@derive(std.Json)
+pub struct Event {
+    pub kind: str = ""
+    pub detail: std.json.Value = std.json.Value.Null
+}
+
+@derive(std.Json)
+pub struct UpgradeResult {
+    pub ok: bool = false
+    pub reason: str = ""
+    pub id: str = ""
+    pub version: u64 = 0u64
+    pub from: u64 = 0u64
+    pub data: std.json.Value = std.json.Value.Null
+}
+
+@derive(std.Json)
+pub struct Reply {
+    pub ok: bool = false
+    pub reason: str = ""
+    pub id: str = ""
+    pub slot: str = ""
+    pub label: str = ""
+    pub serial: u64 = 0u64
+    pub tick: u64 = 0u64
+    pub bytes: u64 = 0u64
+    pub created: bool = false
+    pub sections: std.Map<str, Section> = std.Map.new<str, Section>()
+    pub migrated: Vec<MigratedNote> = []
+    pub document: Option<Document> = .None
+    pub store: Option<Store> = .None
+    pub events: Vec<Event> = []
+}
+
+@derive(std.Json)
+pub struct ProgressReply {
+    pub ok: bool = true
+    pub sections: std.Map<str, Section> = std.Map.new<str, Section>()
+    pub migrated: Vec<MigratedNote> = []
+    pub refused: std.Map<str, str> = std.Map.new<str, str>()
+}
+
+@derive(std.Json)
+pub struct Command {
+    pub kind: str = ""
+    pub slot: str = ""
+    pub label: Option<str> = .None
+    pub document: Option<Document> = .None
+    pub r#as: Option<str> = .None
+    pub overwrite: bool = false
+}
+
+@derive(std.Json)
+pub struct CommandContext {
+    pub tick: u64 = 0u64
+    pub sections: std.Map<str, Section> = std.Map.new<str, Section>()
+    pub contract: Option<std.Map<str, SectionContract>> = .None
+}
+
+@derive(std.Json)
+pub struct ExerciseResult {
+    pub reply: Reply = Reply {}
+    pub state: Store = Store {}
+}
+
+@deterministic
+pub fn valid_whole_u64(n: u64) -> bool {
+    n <= MAX_WHOLE.to_u64()
+}
 
 @deterministic
 pub fn valid_slot_name(k: str) -> bool {
@@ -28,31 +188,581 @@ pub fn valid_slot_name(k: str) -> bool {
     true
 }
 
+priv fn fail_reply(reason: str, id: str) -> Reply {
+    Reply { ok: false, reason: reason.clone(), id: id.clone() }
+}
+
+priv fn sorted_keys_sec(m: std.Map<str, Section>) -> Vec<str> {
+    let ks = m.keys()
+    ks.sort()
+    ks
+}
+
+priv fn sorted_keys_contract(m: std.Map<str, SectionContract>) -> Vec<str> {
+    let ks = m.keys()
+    ks.sort()
+    ks
+}
+
+priv fn sorted_keys_str(m: std.Map<str, str>) -> Vec<str> {
+    let ks = m.keys()
+    ks.sort()
+    ks
+}
+
+priv fn sorted_keys_val(m: std.Map<str, std.json.Value>) -> Vec<str> {
+    let ks = m.keys()
+    ks.sort()
+    ks
+}
+
+/// Canonical JSON encoding with sorted object keys so byte measurement is invariant across runners.
+@deterministic
+pub fn canonical_value(v: std.json.Value) -> str {
+    match v {
+        .Object { keys, values } => {
+            let order: Vec<u64> = [i for i in 0u64..keys.len()]
+            order.sort_by({ a: u64, b: u64 => keys[a].cmp(keys[b]) })
+            let out = std.bytes.Bytes.new()
+            out.push_str("{")
+            for idx in 0u64..order.len() {
+                if idx > 0u64 { out.push_str(",") }
+                let k = order[idx]
+                out.push_str(std.json.encode(keys[k]))
+                out.push_str(":")
+                out.push_str(canonical_value(values[k]))
+            }
+            out.push_str("}")
+            out.into_str_lossy()
+        }
+        .List { items } => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("[")
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_str(",") }
+                out.push_str(canonical_value(items[i]))
+            }
+            out.push_str("]")
+            out.into_str_lossy()
+        }
+        other => std.json.encode(other)
+    }
+}
+
+/// UTF-16 code unit count of a UTF-8 string, matching `JSON.stringify(sections).length` on `main`.
+priv fn utf16_len(s: str) -> u64 {
+    let n = 0u64
+    for c in s.chars() {
+        n += if c.to_u64() >= 65536u64 { 2u64 } else { 1u64 }
+    }
+    n
+}
+
+@deterministic
+pub fn canonical_sections(sections: std.Map<str, Section>) -> str {
+    let ids = sorted_keys_sec(sections)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    for i in 0u64..ids.len() {
+        if i > 0u64 { out.push_str(",") }
+        let id = ids[i]
+        let sec = (try sections.get(id)).ok() ?? Section {}
+        out.push_str(std.json.encode(id))
+        out.push_str(":{\"data\":")
+        out.push_str(canonical_value(sec.data))
+        out.push_str(",\"version\":")
+        out.push_str("${sec.version}}")
+    }
+    out.push_str("}")
+    out.into_str_lossy()
+}
+
+/// Deterministic canonical size of the stored sections.
+@deterministic
+pub fn measure(sections: std.Map<str, Section>) -> u64 {
+    utf16_len(canonical_sections(sections))
+}
+
+@deterministic
+pub fn initial(slots: u64, bytes: u64) -> Result<Store, str> {
+    if slots < 1u64 || slots > MAX_SLOTS || bytes < 256u64 || bytes > MAX_BYTES {
+        return .Err("saves need 1..4096 slots of 256..67108864 bytes")
+    }
+    .Ok(Store { format: FORMAT, serial: 0u64, limit: Limit { slots, bytes }, slots: [] })
+}
+
+@deterministic
+pub fn initial_default() -> Store {
+    Store { format: FORMAT, serial: 0u64, limit: Limit { slots: DEFAULT_SLOTS, bytes: DEFAULT_BYTES }, slots: [] }
+}
+
+@deterministic
+pub fn usable(store: Store) -> bool {
+    store.format == FORMAT
+        && valid_whole_u64(store.serial)
+        && store.limit.slots >= 1u64 && store.limit.slots <= MAX_SLOTS
+        && store.limit.bytes >= 256u64 && store.limit.bytes <= MAX_BYTES
+}
+
+@deterministic
+pub fn schema(section_schemas: std.Map<str, std.json.Value>, max_slots: u64) -> std.json.Value {
+    let limit_slots = if max_slots == 0u64 { DEFAULT_SLOTS } else { max_slots }
+    let ids = sorted_keys_val(section_schemas)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":\"object\",\"properties\":{\"format\":{\"type\":\"integer\",\"enum\":[1]},\"serial\":{\"type\":\"integer\",\"minimum\":0},\"limit\":{\"type\":\"object\",\"properties\":{\"bytes\":{\"type\":\"integer\",\"minimum\":0},\"slots\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"bytes\",\"slots\"]},\"slots\":{\"type\":\"array\",\"maxItems\":${limit_slots},\"items\":{\"type\":\"object\",\"properties\":{\"bytes\":{\"type\":\"integer\",\"minimum\":0},\"label\":{\"type\":\"string\",\"maxLength\":${MAX_LABEL}},\"name\":{\"type\":\"string\",\"maxLength\":64},\"sections\":{\"type\":\"object\",\"properties\":{")
+    for i in 0u64..ids.len() {
+        if i > 0u64 { out.push_str(",") }
+        let id = ids[i]
+        let sch = (try section_schemas.get(id)).ok() ?? std.json.Value.Null
+        out.push_str("${std.json.encode(id)}:{\"type\":\"object\",\"properties\":{\"data\":${std.json.encode(sch)},\"version\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"data\",\"version\"]}")
+    }
+    out.push_str("}},\"serial\":{\"type\":\"integer\",\"minimum\":0},\"tick\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"bytes\",\"label\",\"name\",\"sections\",\"serial\",\"tick\"]}}},\"required\":[\"format\",\"limit\",\"serial\",\"slots\"]}")
+    std.json.Value.parse(out.into_str_lossy()) catch { _ => std.json.Value.Null }
+}
+
+/// Bring a store written by an older kit release up to `FORMAT`.
+@deterministic
+pub fn adopt(store: Store) -> Reply {
+    if store.format < 1u64 { return fail_reply("format", "") }
+    if store.format > FORMAT { return fail_reply("newer", "") }
+    let next = store.clone()
+    if !usable(next) { return fail_reply("format", "") }
+    Reply { ok: true, store: .Some(move next) }
+}
+
+priv fn validate_sections(sections: std.Map<str, Section>) -> Result<std.Map<str, Section>, (str, str)> {
+    let ids = sorted_keys_sec(sections)
+    if ids.len() == 0u64 || ids.len() > MAX_SECTIONS {
+        return .Err(("sections", ""))
+    }
+    let copy = std.Map.new<str, Section>()
+    for id in ids {
+        let .Some(part) = (try sections.get(id)).ok() else { return .Err(("section", id.clone())) }
+        if !valid_slot_name(id) || part.version == 0u64 || !valid_whole_u64(part.version) || !part.data.is_object() {
+            return .Err(("section", id.clone()))
+        }
+        let _ = copy.insert(id.clone(), Section { version: part.version, data: part.data.clone() })
+    }
+    .Ok(move copy)
+}
+
+priv fn make_event(kind: str, json_detail: str) -> Event {
+    let detail = std.json.Value.parse(json_detail) catch { _ => std.json.Value.Null }
+    Event { kind: kind.clone(), detail }
+}
+
+priv fn store_slot(mut store: Store, name: str, copy: std.Map<str, Section>, tick: u64, label_opt: Option<str>) -> Reply {
+    if !valid_slot_name(name) { return fail_reply("name", name) }
+    let found = store.slots.len()
+    for i in 0u64..store.slots.len() {
+        if store.slots[i].name == name {
+            found = i
+            break
+        }
+    }
+    let created = found == store.slots.len()
+    let label = match label_opt {
+        .Some(l) => l.clone()
+        .None => if created { "" } else { store.slots[found].label.clone() }
+    }
+    if !valid_whole_u64(tick) || utf16_len(label) > MAX_LABEL {
+        return fail_reply("meta", name)
+    }
+    if created && store.slots.len() >= store.limit.slots {
+        return fail_reply("full", name)
+    }
+    let bytes = measure(copy)
+    if bytes > store.limit.bytes {
+        return fail_reply("size", name)
+    }
+    let next_serial = store.serial + 1u64
+    store.serial = next_serial
+    let entry = Slot { name: name.clone(), label: label.clone(), tick, serial: next_serial, bytes, sections: copy.clone() }
+    if created { store.slots.push(move entry) } else { store.slots[found] = move entry }
+    store.slots.sort_by({ a: Slot, b: Slot => a.name.cmp(b.name) })
+    Reply { ok: true, slot: name.clone(), label, serial: next_serial, tick, bytes, created }
+}
+
+@deterministic
+pub fn write(mut store: Store, name: str, sections: std.Map<str, Section>, tick: u64, label: Option<str>) -> Reply {
+    if !usable(store) { return fail_reply("format", "") }
+    let copy = match validate_sections(sections) {
+        .Ok(c) => move c
+        .Err((reason, id)) => return fail_reply(reason, id)
+    }
+    let reply = store_slot(mut store, name, copy, tick, label)
+    if reply.ok {
+        reply.events.push(make_event(
+            "saves.written",
+            "{\"bytes\":${reply.bytes},\"serial\":${reply.serial},\"slot\":${std.json.encode(name)},\"tick\":${reply.tick}}",
+        ))
+    }
+    reply
+}
+
+priv fn obj_to_map(v: std.json.Value) -> Option<std.Map<str, std.json.Value>> {
+    match v {
+        .Object { keys, values } => {
+            let m = std.Map.new<str, std.json.Value>()
+            for i in 0u64..keys.len() { let _ = m.insert(keys[i].clone(), values[i].clone()) }
+            .Some(move m)
+        }
+        _ => .None
+    }
+}
+
+priv fn map_to_obj(m: std.Map<str, std.json.Value>) -> std.json.Value {
+    let ks = sorted_keys_val(m)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    for i in 0u64..ks.len() {
+        if i > 0u64 { out.push_str(",") }
+        let k = ks[i]
+        let v = (try m.get(k)).ok() ?? std.json.Value.Null
+        out.push_str(std.json.encode(k))
+        out.push_str(":")
+        out.push_str(std.json.encode(v))
+    }
+    out.push_str("}")
+    std.json.Value.parse(out.into_str_lossy()) catch { _ => std.json.Value.Null }
+}
+
+/// Move section data forward one declared migration step at a time (`rename`, `remove`, `defaults`).
+@deterministic
+pub fn upgrade(part: Section, want: SectionContract) -> UpgradeResult {
+    if part.version == 0u64 || !valid_whole_u64(part.version) || !part.data.is_object() {
+        return UpgradeResult { ok: false, reason: "section" }
+    }
+    let target = want.version ?? part.version
+    if !valid_whole_u64(target) || part.version > target {
+        return UpgradeResult { ok: false, reason: "newer" }
+    }
+    let version = part.version
+    let .Some(fields) = obj_to_map(part.data) else {
+        return UpgradeResult { ok: false, reason: "section" }
+    }
+    while version < target {
+        let step_idx = want.migrations.len()
+        for i in 0u64..want.migrations.len() {
+            if want.migrations[i].from == version {
+                step_idx = i
+                break
+            }
+        }
+        if step_idx == want.migrations.len() {
+            return UpgradeResult { ok: false, reason: "migration" }
+        }
+        let step_def = want.migrations[step_idx]
+        if !valid_whole_u64(step_def.to) || step_def.to <= version || step_def.to > target {
+            return UpgradeResult { ok: false, reason: "migration" }
+        }
+        for old_k in sorted_keys_str(step_def.rename) {
+            if !fields.contains(old_k) { continue }
+            let .Some(new_k) = (try step_def.rename.get(old_k)).ok() else {
+                return UpgradeResult { ok: false, reason: "migration" }
+            }
+            if new_k.len() == 0u64 || fields.contains(new_k) {
+                return UpgradeResult { ok: false, reason: "migration" }
+            }
+            if fields.remove(old_k) is .Some(val) {
+                let _ = fields.insert(new_k.clone(), move val)
+            }
+        }
+        for rem_k in step_def.remove {
+            let _ = fields.remove(rem_k)
+        }
+        for def_k in sorted_keys_val(step_def.defaults) {
+            if !fields.contains(def_k) {
+                if (try step_def.defaults.get(def_k)).ok() is .Some(dv) {
+                    let _ = fields.insert(def_k.clone(), dv.clone())
+                }
+            }
+        }
+        version = step_def.to
+    }
+    UpgradeResult { ok: true, version, from: part.version, data: map_to_obj(fields) }
+}
+
+priv fn read_slot(slot: Slot, contract_opt: Option<std.Map<str, SectionContract>>) -> Reply {
+    let out = std.Map.new<str, Section>()
+    let migrated: Vec<MigratedNote> = []
+    let ids = match contract_opt {
+        .Some(c) => sorted_keys_contract(c)
+        .None => sorted_keys_sec(slot.sections)
+    }
+    for id in ids {
+        let want = match contract_opt {
+            .Some(c) => (try c.get(id)).ok() ?? SectionContract {}
+            .None => SectionContract {}
+        }
+        let .Some(part) = (try slot.sections.get(id)).ok() else {
+            if want.optional { continue }
+            return fail_reply("absent", id)
+        }
+        let r = upgrade(part, want)
+        if !r.ok { return fail_reply(r.reason, id) }
+        if r.from != r.version {
+            migrated.push(MigratedNote { id: id.clone(), from: r.from, to: r.version })
+        }
+        let _ = out.insert(id.clone(), Section { version: r.version, data: r.data })
+    }
+    let ev = make_event(
+        "saves.loaded",
+        "{\"serial\":${slot.serial},\"slot\":${std.json.encode(slot.name)},\"tick\":${slot.tick}}",
+    )
+    Reply {
+        ok: true
+        slot: slot.name.clone()
+        label: slot.label.clone()
+        tick: slot.tick
+        serial: slot.serial
+        bytes: slot.bytes
+        sections: move out
+        migrated: move migrated
+        events: [move ev]
+    }
+}
+
+/// Cross-run progress reader (`f.progress`): each section upgrades independently; refused ones are reported.
+@deterministic
+pub fn progress(doc: std.json.Value, contract: std.Map<str, SectionContract>) -> ProgressReply {
+    let sections = std.Map.new<str, Section>()
+    let migrated: Vec<MigratedNote> = []
+    let refused = std.Map.new<str, str>()
+    let doc_secs = match doc.get_view("sections") {
+        .Some(v) => v.to_owned()
+        .None => std.json.Value.Null
+    }
+    for id in sorted_keys_contract(contract) {
+        let .Some(part_val) = doc_secs.get_view(id) else { continue }
+        let part = match try std.json.decode<Section>(std.json.encode(part_val.to_owned())) {
+            .Ok(p) => move p
+            .Err(_) => {
+                let _ = refused.insert(id.clone(), "section")
+                continue
+            }
+        }
+        let want = (try contract.get(id)).ok() ?? SectionContract {}
+        let r = upgrade(part, want)
+        if !r.ok {
+            let _ = refused.insert(id.clone(), r.reason)
+            continue
+        }
+        if r.from != r.version {
+            migrated.push(MigratedNote { id: id.clone(), from: r.from, to: r.version })
+        }
+        let _ = sections.insert(id.clone(), Section { version: r.version, data: r.data })
+    }
+    ProgressReply { ok: refused.len() == 0u64, sections: move sections, migrated: move migrated, refused: move refused }
+}
+
+@deterministic
+pub fn load(store: Store, name: str, contract: Option<std.Map<str, SectionContract>>) -> Reply {
+    if !usable(store) { return fail_reply("format", "") }
+    for slot in store.slots {
+        if slot.name == name { return read_slot(slot, contract) }
+    }
+    fail_reply("missing", name)
+}
+
+@deterministic
+pub fn remove(mut store: Store, name: str) -> Reply {
+    if !usable(store) { return fail_reply("format", "") }
+    let found = store.slots.len()
+    for i in 0u64..store.slots.len() {
+        if store.slots[i].name == name {
+            found = i
+            break
+        }
+    }
+    if found == store.slots.len() { return fail_reply("missing", name) }
+    let kept: Vec<Slot> = []
+    for i in 0u64..store.slots.len() {
+        if i != found { kept.push(store.slots[i].clone()) }
+    }
+    store.slots = move kept
+    let ev = make_event("saves.deleted", "{\"slot\":${std.json.encode(name)}}")
+    Reply { ok: true, slot: name.clone(), events: [move ev] }
+}
+
+@deterministic
+pub fn list(store: Store) -> Vec<SlotSummary> {
+    let out: Vec<SlotSummary> = []
+    for s in store.slots {
+        let metas: Vec<SectionMeta> = []
+        for id in sorted_keys_sec(s.sections) {
+            let ver = match (try s.sections.get(id)).ok() { .Some(sec) => sec.version, .None => 0u64 }
+            metas.push(SectionMeta { id: id.clone(), version: ver })
+        }
+        out.push(SlotSummary {
+            name: s.name.clone()
+            label: s.label.clone()
+            tick: s.tick
+            serial: s.serial
+            bytes: s.bytes
+            sections: move metas
+        })
+    }
+    out
+}
+
+@deterministic
+pub fn view(store: Store) -> StoreView {
+    let rows = list(store)
+    let latest_name = ""
+    let latest_serial = 0u64
+    let has_latest = false
+    for r in rows {
+        if !has_latest || r.serial > latest_serial {
+            has_latest = true
+            latest_serial = r.serial
+            latest_name = r.name.clone()
+        }
+    }
+    let free = if store.limit.slots >= rows.len() { store.limit.slots - rows.len() } else { 0u64 }
+    StoreView {
+        count: rows.len()
+        limit: store.limit.slots
+        bytes: store.limit.bytes
+        free
+        latest: latest_name
+        slots: move rows
+    }
+}
+
+@deterministic
+pub fn export_slot(store: Store, name: str) -> Reply {
+    if !usable(store) { return fail_reply("format", "") }
+    for slot in store.slots {
+        if slot.name == name {
+            let doc = Document {
+                format: FORMAT
+                name: slot.name.clone()
+                label: slot.label.clone()
+                tick: slot.tick
+                bytes: slot.bytes
+                sections: slot.sections.clone()
+            }
+            return Reply { ok: true, slot: name.clone(), bytes: slot.bytes, document: .Some(move doc) }
+        }
+    }
+    fail_reply("missing", name)
+}
+
+@deterministic
+pub fn import_slot(mut store: Store, doc: Document, as_name: Option<str>, overwrite: bool) -> Reply {
+    if !usable(store) { return fail_reply("format", "") }
+    if doc.format < 1u64 { return fail_reply("format", "") }
+    if doc.format > FORMAT { return fail_reply("newer", "") }
+    if measure(doc.sections) != doc.bytes { return fail_reply("damaged", doc.name) }
+    let copy = match validate_sections(doc.sections) {
+        .Ok(c) => move c
+        .Err((reason, id)) => return fail_reply(reason, id)
+    }
+    let name = as_name ?? doc.name.clone()
+    if !overwrite {
+        for s in store.slots {
+            if s.name == name { return fail_reply("exists", name) }
+        }
+    }
+    let reply = store_slot(mut store, name, copy, doc.tick, .Some(doc.label.clone()))
+    if reply.ok {
+        reply.events.push(make_event(
+            "saves.imported",
+            "{\"bytes\":${reply.bytes},\"serial\":${reply.serial},\"slot\":${std.json.encode(name)},\"tick\":${reply.tick}}",
+        ))
+    }
+    reply
+}
+
+@deterministic
+pub fn command(mut store: Store, cmd: Command, ctx: CommandContext) -> Reply {
+    if cmd.kind == "write" { return write(mut store, cmd.slot, ctx.sections, ctx.tick, cmd.label) }
+    if cmd.kind == "load" { return load(store, cmd.slot, ctx.contract) }
+    if cmd.kind == "remove" { return remove(mut store, cmd.slot) }
+    if cmd.kind == "exportSlot" { return export_slot(store, cmd.slot) }
+    if cmd.kind == "importSlot" {
+        let .Some(doc) = cmd.document else { return fail_reply("document", "") }
+        return import_slot(mut store, doc, cmd.r#as, cmd.overwrite)
+    }
+    fail_reply("command", cmd.kind)
+}
+
+@deterministic
+pub fn exercise(mut store: Store, cmd: Command, ctx: CommandContext) -> ExerciseResult {
+    let reply = command(mut store, cmd, ctx)
+    ExerciseResult { reply: move reply, state: store.clone() }
+}
+
+/// Emit every save event on the active `pe.Frame` (both game event log and message bus).
+pub fn publish(mut f: pe.Frame, events: Vec<Event>) {
+    for e in events {
+        f.event(e.kind, e.detail)
+        f.emit(e.kind, e.detail)
+    }
+}
+
+/// Direct JSON-driven entrypoint executing real persistent slot operations on caller-owned `Store` state.
 @deterministic
 pub fn step(state: str, input: str) -> Result<str, str> {
-    let cs = std.json.Cursor.new(state)
-    let ci = std.json.Cursor.new(input)
-    let kind = ci.str_or("kind", "list") catch { _ => "list" }
-    let slot = ci.str_or("slot", "auto") catch { _ => "auto" }
-    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
-    let count = cs.u64_or("slotCount", 0u64) catch { _ => 0u64 }
-
-    if kind == "write" {
-        if !valid_slot_name(slot) {
-            return .Ok("{\"ok\":false,\"reason\":\"slot\",\"id\":\"${slot}\"}")
+    let store = if state.trim().len() == 0u64 || state.trim() == "{}" {
+        initial_default()
+    } else {
+        match try std.json.decode<Store>(state) {
+            .Ok(s) => move s
+            .Err(_) => initial_default()
         }
-        let next_count = if count < MAX_SLOTS { count + 1u64 } else { MAX_SLOTS }
-        return .Ok("{\"ok\":true,\"format\":${FORMAT},\"slot\":\"${slot}\",\"tick\":${tick},\"events\":[{\"kind\":\"saves.written\",\"detail\":{\"slot\":\"${slot}\",\"tick\":${tick}}}],\"state\":{\"format\":${FORMAT},\"slotCount\":${next_count},\"lastSlot\":\"${slot}\"}}")
     }
-    if kind == "load" {
-        if !valid_slot_name(slot) {
-            return .Ok("{\"ok\":false,\"reason\":\"slot\",\"id\":\"${slot}\"}")
+    let req = std.json.Value.parse(input) catch { _ => return .Err("invalid input JSON") }
+    let kind = match req.get_view("kind") { .Some(v) => v.as_str() ?? "view", .None => "view" }
+    if kind == "initial" {
+        let slots = match req.get_view("slots") { .Some(v) => v.as_u64() ?? DEFAULT_SLOTS, .None => DEFAULT_SLOTS }
+        let bytes = match req.get_view("bytes") { .Some(v) => v.as_u64() ?? DEFAULT_BYTES, .None => DEFAULT_BYTES }
+        let fresh = initial(slots, bytes)?
+        return .Ok("{\"ok\":true,\"state\":${std.json.encode(fresh)},\"view\":${std.json.encode(view(fresh))}}")
+    }
+    if kind == "list" {
+        return .Ok("{\"ok\":true,\"slots\":${std.json.encode(list(store))},\"state\":${std.json.encode(store)}}")
+    }
+    if kind == "view" {
+        return .Ok("{\"ok\":true,\"view\":${std.json.encode(view(store))},\"state\":${std.json.encode(store)}}")
+    }
+    if kind == "adopt" {
+        let r = adopt(store)
+        let out_store = r.store ?? store
+        return .Ok("{\"ok\":${r.ok},\"reason\":${std.json.encode(r.reason)},\"state\":${std.json.encode(out_store)}}")
+    }
+    if kind == "progress" {
+        let doc = match req.get_view("document") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        let contract = match req.get_view("contract") {
+            .Some(v) => (try std.json.decode<std.Map<str, SectionContract>>(std.json.encode(v.to_owned()))).ok() ?? std.Map.new<str, SectionContract>()
+            .None => std.Map.new<str, SectionContract>()
         }
-        return .Ok("{\"ok\":true,\"format\":${FORMAT},\"slot\":\"${slot}\",\"events\":[{\"kind\":\"saves.loaded\",\"detail\":{\"slot\":\"${slot}\"}}],\"state\":{\"format\":${FORMAT},\"slotCount\":${count},\"lastSlot\":\"${slot}\"}}")
+        let r = progress(doc, contract)
+        return .Ok("{\"reply\":${std.json.encode(r)},\"state\":${std.json.encode(store)}}")
     }
-    if kind == "remove" {
-        let next_count = if count > 0u64 { count - 1u64 } else { 0u64 }
-        return .Ok("{\"ok\":true,\"removed\":\"${slot}\",\"events\":[{\"kind\":\"saves.removed\",\"detail\":{\"slot\":\"${slot}\"}}],\"state\":{\"format\":${FORMAT},\"slotCount\":${next_count}}}")
+    let cmd = Command {
+        kind: kind.clone()
+        slot: match req.get_view("slot") { .Some(v) => v.as_str() ?? "", .None => "" }
+        label: match req.get_view("label") { .Some(v) => if v.is_null() { .None } else { .Some(v.as_str() ?? "") }, .None => .None }
+        document: match req.get_view("document") {
+            .Some(v) => if v.is_null() { .None } else { (try std.json.decode<Document>(std.json.encode(v.to_owned()))).ok() }
+            .None => .None
+        }
+        r#as: match req.get_view("as") { .Some(v) => if v.is_null() { .None } else { .Some(v.as_str() ?? "") }, .None => .None }
+        overwrite: match req.get_view("overwrite") { .Some(v) => v.as_bool() ?? false, .None => false }
     }
-    .Ok("{\"ok\":true,\"kit\":\"saves\",\"format\":${FORMAT},\"bounds\":{\"defaultSlots\":${DEFAULT_SLOTS},\"maxSlots\":${MAX_SLOTS},\"defaultBytes\":${DEFAULT_BYTES},\"maxBytes\":${MAX_BYTES},\"maxSections\":${MAX_SECTIONS},\"maxLabel\":${MAX_LABEL}},\"exports\":[\"FORMAT\",\"initial\",\"schema\",\"adopt\",\"write\",\"load\",\"remove\",\"list\",\"view\",\"upgrade\",\"exportSlot\",\"importSlot\",\"progress\",\"command\",\"exercise\",\"publish\"]}")
+    let ctx = CommandContext {
+        tick: match req.get_view("tick") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+        sections: match req.get_view("sections") {
+            .Some(v) => (try std.json.decode<std.Map<str, Section>>(std.json.encode(v.to_owned()))).ok() ?? std.Map.new<str, Section>()
+            .None => std.Map.new<str, Section>()
+        }
+        contract: match req.get_view("contract") {
+            .Some(v) => if v.is_null() { .None } else { (try std.json.decode<std.Map<str, SectionContract>>(std.json.encode(v.to_owned()))).ok() }
+            .None => .None
+        }
+    }
+    let res = exercise(mut store, cmd, ctx)
+    .Ok(std.json.encode(res))
 }

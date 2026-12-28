@@ -1,5 +1,6 @@
 /// Authoring plugin (`NpcAuthorPlugin: pe_plugin.AuthorPlugin`) implementing all 4 `npc.*`
 /// commands (`npc.policy.set`, `npc.policy.remove`, `npc.policy.inspect`, `npc.spots`),
+/// real `AuthorCtx` project storage (`game.json` + `scenes/<scene>.scene.json`),
 /// `@component` schema registration (`std.Component.component_schema_json`), example payloads,
 /// and `Grant` capability enforcement (`Stage`, `Read`, `Execute`).
 /// 1:1 port of `plugins/npc/src/author.rs` (`f51dca77f`).
@@ -264,6 +265,263 @@ pub fn inspect_npc_policies(cfg: NpcConfig, entities: [NpcEntity], rev: str, arg
     std.text.from_utf8_lossy(out.view_of())
 }
 
+// ============================================================================
+// Real `AuthorCtx` Project Storage Helpers (`game.json` & `scenes/*.scene.json`)
+// ============================================================================
+
+priv fn json_obj_set(obj: std.json.Value, key: str, move val: std.json.Value) -> std.json.Value {
+    let ks = Vec.new<str>()
+    let vs = Vec.new<std.json.Value>()
+    let replaced = false
+    if obj is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            ks.push(keys[i].clone())
+            if keys[i] == key {
+                vs.push(val.clone())
+                replaced = true
+            } else {
+                vs.push(values[i].clone())
+            }
+        }
+    }
+    if !replaced {
+        ks.push(key.clone())
+        vs.push(move val)
+    }
+    std.json.Value.Object { keys: move ks.items, values: move vs.items }
+}
+
+priv fn json_empty_obj() -> std.json.Value {
+    let ks = Vec.new<str>()
+    let vs = Vec.new<std.json.Value>()
+    std.json.Value.Object { keys: move ks.items, values: move vs.items }
+}
+
+priv fn parse_scene_body(v: std.json.Value) -> Option<NpcBody> {
+    let .Object { .. } = v else { return .None }
+    let kind = match json_get_field(v, "kind") {
+        .Some(.Str { value: "static" }) => NpcBodyKind.Static
+        .Some(.Str { value: "kinematic" }) => NpcBodyKind.Kinematic
+        .Some(.Str { value: "dynamic" }) => NpcBodyKind.Dynamic
+        _ => NpcBodyKind.Dynamic
+    }
+    let sensor = match json_get_field(v, "sensor") { .Some(.Bool { value }) => value, _ => false }
+    let layer = match json_get_field(v, "layer") { .Some(lv) => (json_as_u32(lv, "layer") catch { _ => 1u32 }), _ => 1u32 }
+    let mask = match json_get_field(v, "mask") { .Some(mv) => (json_as_u32(mv, "mask") catch { _ => 0xffff_ffffu32 }), _ => 0xffff_ffffu32 }
+    let shape: NpcShape = match json_get_field(v, "shape") {
+        .Some(sv) => {
+            let stype = match json_get_field(sv, "type") { .Some(.Str { value }) => value, _ => "" }
+            if stype == "box" {
+                let he = match json_get_field(sv, "halfExtents") {
+                    .Some(hv) => (json_as_vec3(hv, "halfExtents") catch { _ => [0.5f32, 0.5f32, 0.5f32] })
+                    _ => [0.5f32, 0.5f32, 0.5f32]
+                }
+                .Box { half_extents: he }
+            } else if stype == "capsule" {
+                let r = match json_get_field(sv, "radius") { .Some(rv) => (json_as_f32(rv, "radius") catch { _ => 0.35f32 }), _ => 0.35f32 }
+                let hh = match json_get_field(sv, "halfHeight") { .Some(hv) => (json_as_f32(hv, "halfHeight") catch { _ => 0.55f32 }), _ => 0.55f32 }
+                .Capsule { radius: r, half_height: hh }
+            } else {
+                let r = match json_get_field(sv, "radius") { .Some(rv) => (json_as_f32(rv, "radius") catch { _ => 0.5f32 }), _ => 0.5f32 }
+                .Sphere { radius: r }
+            }
+        }
+        _ => .Sphere { radius: 0.5f32 }
+    }
+    .Some(NpcBody { kind, shape, sensor, layer, mask })
+}
+
+priv fn parse_scene_entities(scene_text: str) -> Vec<NpcEntity> {
+    let out = Vec.new<NpcEntity>()
+    let val = parse_json_str(scene_text) catch { _ => return out }
+    let .Some(.List { items }) = json_get_field(val, "entities") else { return out }
+    for i in 0u64..items.len() {
+        let ev = items[i]
+        let .Some(.Str { value: id }) = json_get_field(ev, "id") else { continue }
+        let ent = NpcEntity.new(id, [0.0f32, 0.0f32, 0.0f32])
+        if json_get_field(ev, "parent") is .Some(.Str { value: par }) { ent.parent = .Some(par) }
+        if json_get_field(ev, "tags") is .Some(tv) {
+            ent.tags = json_as_str_vec(tv, "tags") catch { _ => Vec.new<str>() }
+        }
+        if json_get_field(ev, "components") is .Some(comps) {
+            if json_get_field(comps, "Transform") is .Some(tr) {
+                if json_get_field(tr, "translation") is .Some(t) {
+                    ent.translation = json_as_vec3(t, "translation") catch { _ => [0.0f32, 0.0f32, 0.0f32] }
+                }
+                if json_get_field(tr, "rotation") is .Some(.List { items: ri }) && ri.len() == 4u64 {
+                    ent.rotation = [
+                        json_as_f32(ri[0u64], "rx") catch { _ => 0.0f32 },
+                        json_as_f32(ri[1u64], "ry") catch { _ => 0.0f32 },
+                        json_as_f32(ri[2u64], "rz") catch { _ => 0.0f32 },
+                        json_as_f32(ri[3u64], "rw") catch { _ => 1.0f32 },
+                    ]
+                }
+                if json_get_field(tr, "scale") is .Some(sc) {
+                    ent.scale = json_as_vec3(sc, "scale") catch { _ => [1.0f32, 1.0f32, 1.0f32] }
+                }
+            }
+            if json_get_field(comps, "Driver") is .Some(dr) {
+                ent.has_driver = true
+                if json_get_field(dr, "hidden") is .Some(.Bool { value: h }) { ent.driver_hidden = h }
+            }
+            if json_get_field(comps, "Body") is .Some(bv) {
+                ent.body = parse_scene_body(bv)
+            }
+            if json_get_field(comps, "Visual") is .Some(vv) {
+                if json_get_field(vv, "visible") is .Some(.Bool { value: vis }) { ent.visible = vis }
+            }
+            if json_get_field(comps, "Policy") is .Some(pv) {
+                ent.policy_json = .Some(std.json.Value.encode(pv))
+            }
+            if json_get_field(comps, "Spot") is .Some(sv) {
+                ent.spot_json = .Some(std.json.Value.encode(sv))
+            }
+            if json_get_field(comps, "PluginData") is .Some(pd) {
+                ent.has_plugin_data = true
+                if ent.policy_json is .None {
+                    if json_get_field(pd, "npc.Policy") is .Some(pv) {
+                        ent.policy_json = .Some(std.json.Value.encode(pv))
+                    }
+                }
+                if ent.spot_json is .None {
+                    if json_get_field(pd, "npc.Spot") is .Some(sv) {
+                        ent.spot_json = .Some(std.json.Value.encode(sv))
+                    }
+                }
+            }
+        }
+        out.push(move ent)
+    }
+    out
+}
+
+priv fn compute_authored_world_pose(entities: [NpcEntity], index: u64, terrain: NpcTerrain) -> Presentation {
+    let chain = Vec.new<u64>()
+    let cur: Option<u64> = .Some(index)
+    let guard: u64 = 0u64
+    while cur is .Some(ci) && guard < entities.len() {
+        chain.push(ci)
+        guard += 1u64
+        cur = match entities[ci].parent {
+            .Some(pid) => {
+                let found: Option<u64> = .None
+                for j in 0u64..entities.len() {
+                    if entities[j].id == pid { found = .Some(j); break }
+                }
+                found
+            }
+            .None => .None
+        }
+    }
+    let pos = pe_math.DVec3.zero()
+    let rot = pe_math.DQuat.identity()
+    let scl = pe_math.DVec3.new(1.0, 1.0, 1.0)
+    let k = chain.len()
+    while k > 0u64 {
+        k -= 1u64
+        let e = entities[chain[k]]
+        let lt = vector_d3(e.translation)
+        if k == chain.len() - 1u64 && !(terrain.form is .Void) {
+            lt.y += terrain.height(e.translation[0u64], e.translation[2u64]).to_f64()
+        }
+        let lr = dquat_from_f32_norm(e.rotation)
+        let ls = vector_d3(e.scale)
+        pos = pos.add(rot.mul_vec3(scl.mul(lt)))
+        rot = rot.mul_quat(lr)
+        scl = scl.mul(ls)
+    }
+    let p = Presentation.default()
+    p.translation = position_f3(pos)
+    p.rotation = [zero_f32(rot.x.to_f32()), zero_f32(rot.y.to_f32()), zero_f32(rot.z.to_f32()), zero_f32(rot.w.to_f32())]
+    p.scale = position_f3(scl)
+    p.visible = entities[index].visible && !entities[index].driver_hidden
+    p
+}
+
+priv fn extract_game_npc_config(game_val: std.json.Value) -> Option<NpcConfig> fails { NpcError } {
+    if json_get_field(game_val, "play") is .Some(play_v) {
+        if json_get_field(play_v, "npc") is .Some(npc_v) && !(npc_v is .Null) {
+            return .Some(NpcConfig.from_json(npc_v)?)
+        }
+    }
+    if json_get_field(game_val, "pluginConfigs") is .Some(pc_v) {
+        if json_get_field(pc_v, NPC_PLUGIN_ID) is .Some(nv) {
+            let (_, ai_opt) = parse_npc_plugin_and_ai_config(std.json.Value.encode(nv))?
+            return ai_opt
+        }
+    }
+    .None
+}
+
+priv fn resolve_scene_name_from_game(game_val: std.json.Value, level_opt: Option<str>) -> str {
+    if level_opt is .Some(lvl) {
+        if json_get_field(game_val, "play") is .Some(play_v) {
+            if json_get_field(play_v, "levels") is .Some(lvls) {
+                if json_get_field(lvls, "scenes") is .Some(scenes) {
+                    if json_get_field(scenes, lvl) is .Some(lv_obj) {
+                        if json_get_field(lv_obj, "scene") is .Some(.Str { value: sc }) { return sc }
+                    }
+                }
+            }
+        }
+        if json_get_field(game_val, "levels") is .Some(lvls) {
+            if json_get_field(lvls, lvl) is .Some(lv_obj) {
+                if json_get_field(lv_obj, "scene") is .Some(.Str { value: sc }) { return sc }
+            }
+        }
+        return lvl.clone()
+    }
+    match json_get_field(game_val, "scene") {
+        .Some(.Str { value: sc }) => sc
+        _ => "main"
+    }
+}
+
+/// Builds a real `world.Physics` + `world.Terrain` from parsed authored JSON to bake `NpcWalkMesh`.
+priv fn bake_authored_walk_mesh(
+    game_val: std.json.Value,
+    entities: [NpcEntity],
+    npc_terrain: NpcTerrain,
+) -> Option<NpcWalkMesh> {
+    let nav_val_opt: Option<std.json.Value> = match json_get_field(game_val, "play") {
+        .Some(pv) => match json_get_field(pv, "navigation") {
+            .Some(nv) if !(nv is .Null) => .Some(nv)
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some(nav_val) = nav_val_opt else { return .None }
+    let wcfg = pe_walk.WalkConfig.from_json_value(nav_val) catch { _ => return .None }
+    let terrain = world.Terrain.flat(0.0f32)
+    if npc_terrain.form is .Void { terrain.form = .Void } else { terrain.elevation = npc_terrain.elevation }
+    let water_y = match json_get_field(game_val, "environment") {
+        .Some(ev) => match json_get_field(ev, "waterY") {
+            .Some(wv) => (json_as_f32(wv, "waterY") catch { _ => -10.0f32 })
+            _ => -10.0f32
+        }
+        _ => -10.0f32
+    }
+    let .Ok(phys) = world.Physics.new(world.PhysicsConfig.default()) else { return .None }
+    for i in 0u64..entities.len() {
+        let e = entities[i]
+        let .Some(nb) = e.body else { continue }
+        let wp = compute_authored_world_pose(entities, i, npc_terrain)
+        let wb = world.Body.default()
+        wb.kind = match nb.kind { .Static => .Static, .Kinematic => .Kinematic, .Dynamic => .Dynamic }
+        wb.shape = match nb.shape {
+            .Sphere { radius } => .Sphere { radius }
+            .Box { half_extents } => .Box { half_extents }
+            .Capsule { radius, half_height } => .Capsule { radius, half_height }
+        }
+        wb.sensor = nb.sensor
+        wb.layer = nb.layer
+        wb.mask = nb.mask
+        let _ = phys.insert(e.id, wb, wp.translation, wp.rotation)
+    }
+    let mesh = pe_walk.NavMesh.bake(wcfg, terrain, water_y, phys) catch { _ => return .None }
+    walk_mesh_from_pe_walk(mesh)
+}
+
 /// Serializes an `NpcConfig`'s stored policies back into `ctx.plugin_configs["npc.policies"]` JSON.
 priv fn load_ctx_policies(ctx: pe_plugin.AuthorCtx) -> NpcConfig {
     let cfg = NpcConfig.default()
@@ -302,6 +560,20 @@ priv fn save_ctx_policies(mut ctx: pe_plugin.AuthorCtx, cfg: NpcConfig) {
     }
     out.push_byte(125u8)
     let _ = ctx.plugin_configs.insert("npc.policies", std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn build_policies_json_value(cfg: NpcConfig) -> std.json.Value {
+    let keys = Vec.with_capacity<str>(cfg.policies.len())
+    let values = Vec.with_capacity<std.json.Value>(cfg.policies.len())
+    for i in 0u64..cfg.policies.len() {
+        if cfg.policies.key_at(i) is .Some(k) && cfg.policies.val_at_view(i) is .Some(p) {
+            if (try parse_json_str(p.to_json_str())) is .Ok(pv) {
+                keys.push(k.to_owned())
+                values.push(move pv)
+            }
+        }
+    }
+    std.json.Value.Object { keys: move keys.items, values: move values.items }
 }
 
 impl pe_plugin.AuthorPlugin for NpcAuthorPlugin {
@@ -356,6 +628,32 @@ impl pe_plugin.AuthorPlugin for NpcAuthorPlugin {
     ) -> str fails { pe_plugin.PluginError } {
         if cmd == "npc.policy.set" || cmd == "npc.policy.remove" {
             ctx.require_grant(.Stage, cmd)?
+            let game_text_opt = ctx.record("game.json")?
+            if game_text_opt is .Some(game_text) {
+                let game_val = parse_json_str(game_text) catch {
+                    NpcError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                let .Some(play_val) = json_get_field(game_val, "play") else {
+                    fail pe_plugin.PluginError.ValidationFailed { reason: "set game.play before editing NPC policies" }
+                }
+                let npc_val = match json_get_field(play_val, "npc") {
+                    .Some(nv) if !(nv is .Null) => nv
+                    _ => json_empty_obj()
+                }
+                let cfg = NpcConfig.from_json(npc_val) catch {
+                    NpcError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                let details = edit_npc_policy(mut cfg, cmd, args_json) catch {
+                    NpcError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                let pols_v = build_policies_json_value(cfg)
+                let npc_val2 = json_obj_set(npc_val, "policies", move pols_v)
+                let play_val2 = json_obj_set(play_val, "npc", move npc_val2)
+                let game_val2 = json_obj_set(game_val, "play", move play_val2)
+                ctx.write("game.json", std.json.Value.encode(game_val2))
+                save_ctx_policies(mut ctx, cfg)
+                return "{\"revision\":\"${ctx.revision}\",\"details\":${details}}"
+            }
             let cfg = load_ctx_policies(ctx)
             let details = edit_npc_policy(mut cfg, cmd, args_json) catch {
                 NpcError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
@@ -365,6 +663,28 @@ impl pe_plugin.AuthorPlugin for NpcAuthorPlugin {
         }
         if cmd == "npc.policy.inspect" {
             ctx.require_grant(.Read, cmd)?
+            let game_text_opt = ctx.record("game.json")?
+            if game_text_opt is .Some(game_text) {
+                let game_val = parse_json_str(game_text) catch {
+                    NpcError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                let scene_name = resolve_scene_name_from_game(game_val, .None)
+                let scene_text_opt = ctx.record("scenes/${scene_name}.scene.json")?
+                let entities = match scene_text_opt {
+                    .Some(st) => parse_scene_entities(st)
+                    .None => Vec.new<NpcEntity>()
+                }
+                let cfg = match (extract_game_npc_config(game_val) catch {
+                    NpcError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }) {
+                    .Some(c) => move c
+                    .None => NpcConfig.default()
+                }
+                let out = inspect_npc_policies(cfg, entities.view_of(), ctx.revision, args_json) catch {
+                    NpcError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                return out
+            }
             let cfg = load_ctx_policies(ctx)
             let empty_ents = Vec.new<NpcEntity>()
             let out = inspect_npc_policies(cfg, empty_ents.view_of(), ctx.revision, args_json) catch {
@@ -377,10 +697,18 @@ impl pe_plugin.AuthorPlugin for NpcAuthorPlugin {
             let parsed = parse_json_str(args_json) catch {
                 NpcError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message }
             }
-            let is_live = match json_get_field(parsed, "run") { .Some(.Str { .. }) => true, _ => false }
+            let run_opt: Option<str> = match json_get_field(parsed, "run") {
+                .Some(.Str { value }) => .Some(value.clone())
+                _ => .None
+            }
+            let is_live = run_opt is .Some(_)
+            let level_opt: Option<str> = match json_get_field(parsed, "level") {
+                .Some(.Str { value }) => .Some(value.clone())
+                _ => .None
+            }
             if is_live {
                 ctx.require_grant(.Execute, cmd)?
-                if json_get_field(parsed, "level") is .Some(.Str { .. }) {
+                if level_opt is .Some(_) {
                     fail pe_plugin.PluginError.InvalidCommand {
                         reason: "level selection applies only to offline npc.spots; live runs query the loaded level"
                     }
@@ -397,12 +725,65 @@ impl pe_plugin.AuthorPlugin for NpcAuthorPlugin {
             let query = SpotsQuery.from_json(qval) catch {
                 NpcError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
             }
+            let game_text_opt = ctx.record("game.json")?
             let scene = NpcScene.new("author")
-            let report = run_spots_query(scene, .None, .None, query) catch {
+            let plan_opt: Option<NpcPlan> = .None
+            let resolved_scene = "main"
+            if game_text_opt is .Some(game_text) {
+                let game_val = parse_json_str(game_text) catch {
+                    NpcError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                let world_id = match json_get_field(game_val, "id") { .Some(.Str { value }) => value, _ => "author" }
+                scene.world_id = world_id.clone()
+                if json_get_field(game_val, "terrain") is .Some(tv) {
+                    if json_get_field(tv, "form") is .Some(.Str { value: "void" }) {
+                        scene.terrain = NpcTerrain.void()
+                    } else if json_get_field(tv, "elevation") is .Some(ev) {
+                        scene.terrain.elevation = json_as_f32(ev, "elevation") catch { _ => 0.0f32 }
+                    }
+                }
+                let scene_name = resolve_scene_name_from_game(game_val, level_opt)
+                resolved_scene = scene_name.clone()
+                let scene_text_opt = ctx.record("scenes/${scene_name}.scene.json")?
+                let entities = match scene_text_opt {
+                    .Some(st) => parse_scene_entities(st)
+                    .None => Vec.new<NpcEntity>()
+                }
+                scene.walk_mesh = bake_authored_walk_mesh(game_val, entities.view_of(), scene.terrain)
+                for i in 0u64..entities.len() {
+                    let e = entities[i]
+                    let wp = compute_authored_world_pose(entities.view_of(), i, scene.terrain)
+                    if !e.tags.is_empty() {
+                        let _ = scene.actor_tags.insert(e.id.clone(), clone_str_vec(e.tags.view_of()))
+                    }
+                    if e.body is .Some(b) {
+                        scene.physics.insert(e.id, b, wp.translation, wp.rotation)
+                    }
+                    if e.is_actor() {
+                        let _ = scene.poses.insert(e.id.clone(), wp)
+                        let _ = scene.generations.insert(e.id.clone(), 1u32)
+                    }
+                }
+                let cfg_opt = extract_game_npc_config(game_val) catch {
+                    NpcError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                plan_opt = NpcPlan.compile(world_id, cfg_opt, entities.view_of(), .None, scene.weather)
+            }
+            let report = run_spots_query(scene, plan_opt, .None, query) catch {
                 NpcError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
             }
             let src = if is_live { "live" } else { "authored" }
-            return "{\"revision\":\"${ctx.revision}\",\"source\":\"${src}\",\"tick\":0,\"report\":${report.to_json_str()}}"
+            let rep_json = report.to_json_str()
+            // Flatten report fields at top level matching `origin/main:plugins/npc/src/author.rs::spots`
+            let inner_slice: [u8] = rep_json
+            let inner_body = if inner_slice.len() >= 2u64 {
+                std.text.from_utf8_lossy(inner_slice[1u64..(inner_slice.len() - 1u64)])
+            } else { "" }
+            let extra_part = match run_opt {
+                .Some(rid) => ",\"run\":${std.json.Value.encode(std.json.Value.Str { value: rid })}"
+                .None => ",\"level\":${std.json.Value.encode(std.json.Value.Str { value: resolved_scene })}"
+            }
+            return "{\"revision\":\"${ctx.revision}\",\"source\":\"${src}\"${extra_part},\"tick\":0,${inner_body}}"
         }
         fail pe_plugin.PluginError.UnknownMethod { plugin: NPC_PLUGIN_ID, method: cmd.clone() }
     }

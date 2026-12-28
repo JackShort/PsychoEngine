@@ -1,0 +1,1004 @@
+/// Real-time zero-allocation continuous/endless procedural graph stream (`ContinuousStream`)
+/// and full 1:1 `SoundBank` API (`crates/world/src/audio/{bank.rs, continuous.rs, mix.rs}`).
+///
+/// Inside `ContinuousStream.render_part` (called from `Mixer.next_part`), ZERO heap allocations
+/// occur: all DSP nodes, delay lines, parameter ramps, and scratch frames are allocated during
+/// command ingestion (`Mixer.obey` / `ContinuousStream.apply`).
+///
+/// Zero capabilities (`caps: []`), zero FFI, Wasm32-clean, deterministic.
+namespace sound
+
+/// Command sent from `Conductor` to `Mixer`'s `ContinuousStream` via `Orders`.
+pub enum StreamOp {
+    /// Configure parameter declarations & spatial policy.
+    Configure { params: Vec<AudioParameter>, spatial: bool, binaural: bool, speed_of_sound: f32, air_absorption: f32, limit: u64 }
+    /// Register a compiled graph plan (and optional pre-baked finite clip slot).
+    RegisterGraph { plan: GraphPlan }
+    /// Bind a decoded sample clip by name for `sample` / `ir.file` nodes.
+    BindSample { name: str, clip: Clip }
+    /// Start an endless/continuous graph instance (or 3D spatialized voice).
+    Start {
+        graph: str
+        instance: str
+        voice_name: str
+        bus: Bus
+        gain: f32
+        pitch: f32
+        priority: u8
+        range: f32
+        at: Option<[f64; 3]>
+        velocity: [f32; 3]
+        start_sample: u64
+        elapsed: u32
+    }
+    /// Smoothly release a running continuous graph instance by name.
+    Stop { instance: str, at_sample: u64 }
+    /// Move a running continuous graph instance to a new 3D position / velocity.
+    Move { instance: str, at: Option<[f64; 3]>, velocity: [f32; 3], at_sample: u64 }
+    /// Set a continuous audio parameter with smooth linear ramp (`smoothMs`).
+    SetParam { name: str, value: f32, at_sample: u64 }
+    /// Apply measured acoustic obstruction (`gain`, `cutoff_hz`) to a voice/instance.
+    Obstruct { target: str, gain: f32, cutoff_hz: f32 }
+    /// Update listener pose and velocity for 3D continuous/spatial voices.
+    Listener { ear: Ear, velocity: [f32; 3], cut: bool }
+    /// Reset the continuous stream transport and stop all continuous voices.
+    Reset
+}
+
+/// Active live continuous procedural graph voice (all DSP memory pre-allocated on start).
+priv struct ContinuousVoice {
+    instance: str
+    voice_name: str
+    plan_idx: u64
+    dsp: VoiceDsp
+    bus: Bus
+    gain: f32
+    pitch: f32
+    priority: u8
+    range: f32
+    spatial_em: SpatialEmitter
+    at: Option<[f64; 3]>
+    velocity: [f32; 3]
+    moved_sample: u64
+    since: u64
+    elapsed: u32
+    fade: u32
+    release: Option<u64>
+    svf: TptSvf
+    obstruction_gain: f32
+    obstruction_cutoff: f32
+    /// Binaural short ITD delay line (pre-allocated 64 samples, zero alloc during render)
+    itd_buf: Vec<f32>
+    itd_cur: u64
+    replaced: bool
+    done: bool
+}
+
+/// Zero-allocation real-time continuous procedural graph engine embedded in `Mixer`.
+pub struct ContinuousStream {
+    plans: Vec<GraphPlan>
+    sample_names: Vec<str>
+    sample_clips: Vec<Clip>
+    param_specs: Vec<AudioParameter>
+    ramps: Vec<ParamRamp>
+    param_values: Vec<f32>
+    voices: Vec<ContinuousVoice>
+    ear: Option<Ear>
+    ear_vel: [f32; 3]
+    spatial: bool
+    binaural: bool
+    speed_of_sound: f32
+    air_absorption: f32
+    limit: u64
+    /// 48 kHz sample clock rendered so far.
+    pub cursor: u64
+    /// Resampler phase when device rate != 48 kHz.
+    phase: f64
+    /// Pre-allocated single-frame carry buffers `[5 buses * 2 ch]` for dry + placed resampling.
+    prev_dry: Vec<f32>
+    curr_dry: Vec<f32>
+    prev_placed: Vec<f32>
+    curr_placed: Vec<f32>
+    have_curr: bool
+    pub starts: u64
+    pub stops: u64
+    pub dropped: u64
+    pub stolen: u64
+    pub peak: f32
+    pub clipped: u64
+}
+
+pub fn ContinuousStream.new() -> ContinuousStream {
+    ContinuousStream {
+        plans: Vec.new<GraphPlan>()
+        sample_names: Vec.new<str>()
+        sample_clips: Vec.new<Clip>()
+        param_specs: Vec.new<AudioParameter>()
+        ramps: Vec.new<ParamRamp>()
+        param_values: Vec.new<f32>()
+        voices: Vec.new<ContinuousVoice>()
+        ear: .None
+        ear_vel: [0.0f32; 3]
+        spatial: false
+        binaural: false
+        speed_of_sound: AUDIO_SPEED_OF_SOUND
+        air_absorption: 1.0f32
+        limit: 64u64
+        cursor: 0u64
+        phase: 0.0f64
+        prev_dry: Vec.filled<f32>(10u64, 0.0f32)
+        curr_dry: Vec.filled<f32>(10u64, 0.0f32)
+        prev_placed: Vec.filled<f32>(10u64, 0.0f32)
+        curr_placed: Vec.filled<f32>(10u64, 0.0f32)
+        have_curr: false
+        starts: 0u64
+        stops: 0u64
+        dropped: 0u64
+        stolen: 0u64
+        peak: 0.0f32
+        clipped: 0u64
+    }
+}
+
+pub fn ContinuousStream.is_empty(s: ContinuousStream) -> bool {
+    s.voices.is_empty()
+}
+
+pub fn ContinuousStream.active_count(s: ContinuousStream) -> u64 {
+    s.voices.len()
+}
+
+/// Telemetry snapshot of one live voice inside `ContinuousStream`.
+pub struct ActiveContinuousVoice {
+    pub instance: str
+    pub voice_name: str
+    pub at: Option<[f64; 3]>
+    pub obstruction_gain: f32
+    pub obstruction_cutoff: f32
+}
+
+/// Returns telemetry for all currently active (non-finished, non-replaced) voices in `s`.
+pub fn ContinuousStream.active_voices(s: ContinuousStream) -> Vec<ActiveContinuousVoice> {
+    let out = Vec.with_capacity<ActiveContinuousVoice>(s.voices.len())
+    for i in 0u64..s.voices.len() {
+        let v = s.voices[i]
+        if v.done || v.replaced { continue }
+        out.push(ActiveContinuousVoice {
+            instance: v.instance.clone()
+            voice_name: v.voice_name.clone()
+            at: v.at
+            obstruction_gain: v.obstruction_gain
+            obstruction_cutoff: v.obstruction_cutoff
+        })
+    }
+    out
+}
+
+/// Synchronizes `s.cursor` to the mixer's 48 kHz sample position whenever no voices are active
+/// so newly started spatial/continuous voices align sample-accurately with `Mixer.frame`.
+pub fn ContinuousStream.sync_cursor(mut s: ContinuousStream, sample_48k: u64) {
+    if s.voices.is_empty() {
+        s.cursor = sample_48k
+        s.phase = 0.0f64
+        s.have_curr = false
+    }
+}
+
+pub fn ContinuousStream.parameter_value(s: ContinuousStream, name: str) -> Option<f32> {
+    let .Some(slot) = find_parameter(s.param_specs.view_of(), name) else { return .None }
+    .Some(s.ramps[slot].value(s.cursor))
+}
+
+priv fn ContinuousStream.find_plan(s: ContinuousStream, id: str) -> Option<u64> {
+    for i in 0u64..s.plans.len() { if s.plans[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Applies one control command (runs in `Mixer.obey` — may allocate DSP memory for new voices).
+pub fn ContinuousStream.apply(mut s: ContinuousStream, move op: StreamOp) {
+    match move op {
+        .Configure { params, spatial, binaural, speed_of_sound, air_absorption, limit } => {
+            s.param_specs = move params
+            s.ramps.clear()
+            s.param_values.clear()
+            for i in 0u64..s.param_specs.len() {
+                let def = s.param_specs[i].default
+                s.ramps.push(ParamRamp { start: 0u64, from: def, to: def, frames: 0u32 })
+                s.param_values.push(def)
+            }
+            s.spatial = spatial
+            s.binaural = binaural
+            s.speed_of_sound = speed_of_sound
+            s.air_absorption = air_absorption
+            s.limit = if limit > 0u64 { limit } else { 64u64 }
+        }
+        .RegisterGraph { plan } => {
+            for i in 0u64..s.plans.len() {
+                if s.plans[i].id == plan.id {
+                    s.plans[i] = move plan
+                    return
+                }
+            }
+            s.plans.push(move plan)
+        }
+        .BindSample { name, clip } => {
+            for i in 0u64..s.sample_names.len() {
+                if s.sample_names[i] == name {
+                    s.sample_clips[i] = move clip
+                    return
+                }
+            }
+            s.sample_names.push(move name)
+            s.sample_clips.push(move clip)
+        }
+        .Start { graph, instance, voice_name, bus, gain, pitch, priority, range, at, velocity, start_sample, elapsed } => {
+            let .Some(pidx) = s.find_plan(graph) else {
+                s.dropped += 1u64
+                return
+            }
+            // Release any existing non-replaced voice with the same instance name.
+            let since = if start_sample > s.cursor { start_sample } else { s.cursor }
+            if !instance.is_empty() {
+                for i in 0u64..s.voices.len() {
+                    if !s.voices[i].replaced && s.voices[i].instance == instance {
+                        s.voices[i].replaced = true
+                        if s.voices[i].release is .None { s.voices[i].release = .Some(since) }
+                    }
+                }
+            }
+            // Enforce voice limit by stealing lowest-priority voice if needed.
+            if s.voices.len() >= s.limit {
+                let victim: Option<u64> = .None
+                for i in 0u64..s.voices.len() {
+                    if s.voices[i].priority >= priority { continue }
+                    let worse = match victim { .Some(v) => s.voices[i].priority < s.voices[v].priority, .None => true }
+                    if worse { victim = .Some(i) }
+                }
+                if victim is .Some(v) {
+                    s.voices[v].release = .Some(since)
+                    s.stolen += 1u64
+                } else {
+                    s.dropped += 1u64
+                    return
+                }
+            }
+            let plan = s.plans[pidx]
+            let dsp_res = VoiceDsp.new(plan, s.sample_names.view_of(), s.sample_clips.view_of())
+            let .Ok(dsp) = move dsp_res else {
+                s.dropped += 1u64
+                return
+            }
+            let fade_frames = graph_frames(plan.fade)
+            let eff_fade = if fade_frames == 0u32 { 96u32 } else { fade_frames }
+            s.voices.push(ContinuousVoice {
+                instance: move instance, voice_name: move voice_name, plan_idx: pidx, dsp: move dsp
+                bus, gain, pitch, priority, range, spatial_em: plan.spatial, at, velocity
+                moved_sample: since, since, elapsed, fade: eff_fade, release: .None
+                svf: TptSvf.new(.Lowpass, FRAC_1_SQRT_2), obstruction_gain: 1.0f32, obstruction_cutoff: AUDIO_OPEN_HZ
+                itd_buf: Vec.filled<f32>(64u64, 0.0f32), itd_cur: 0u64, replaced: false, done: false
+            })
+            s.starts += 1u64
+        }
+        .Stop { instance, at_sample } => {
+            let stop_at = if at_sample > s.cursor { at_sample } else { s.cursor }
+            for i in 0u64..s.voices.len() {
+                if !s.voices[i].replaced && s.voices[i].instance == instance {
+                    s.voices[i].release = .Some(stop_at)
+                    s.stops += 1u64
+                }
+            }
+        }
+        .Move { instance, at, velocity, at_sample } => {
+            let mv_at = if at_sample > s.cursor { at_sample } else { s.cursor }
+            for i in 0u64..s.voices.len() {
+                if !s.voices[i].replaced && s.voices[i].instance == instance {
+                    if at is .Some(p) { s.voices[i].at = .Some(p) }
+                    s.voices[i].velocity = velocity
+                    s.voices[i].moved_sample = mv_at
+                }
+            }
+        }
+        .SetParam { name, value, at_sample } => {
+            if find_parameter(s.param_specs.view_of(), name) is .Some(slot) {
+                let p = s.param_specs[slot]
+                if p.accepts(value) {
+                    let start = if at_sample > s.cursor { at_sample } else { s.cursor }
+                    let from = s.ramps[slot].value(start)
+                    let frames = std.f32.round(p.smooth_ms * 48.0f32).to_u32()
+                    s.ramps[slot] = ParamRamp { start, from, to: value, frames }
+                }
+            }
+        }
+        .Obstruct { target, gain, cutoff_hz } => {
+            for i in 0u64..s.voices.len() {
+                let matches = (s.voices[i].voice_name.len() > 0u64 && s.voices[i].voice_name == target)
+                    || (!s.voices[i].replaced && s.voices[i].instance == target)
+                if matches {
+                    s.voices[i].obstruction_gain = std.f32.clamp(gain, 0.0f32, 1.0f32)
+                    s.voices[i].obstruction_cutoff = std.f32.clamp(cutoff_hz, AUDIO_AIR_FLOOR_HZ, AUDIO_OPEN_HZ)
+                }
+            }
+        }
+        .Listener { ear, velocity, cut } => {
+            let _ = cut
+            s.ear = .Some(ear)
+            s.ear_vel = velocity
+        }
+        .Reset => {
+            s.voices.clear()
+            s.cursor = 0u64
+            s.phase = 0.0f64
+            s.have_curr = false
+            for i in 0u64..10u64 {
+                s.prev_dry[i] = 0.0f32
+                s.curr_dry[i] = 0.0f32
+                s.prev_placed[i] = 0.0f32
+                s.curr_placed[i] = 0.0f32
+            }
+            for i in 0u64..s.param_specs.len() {
+                let def = s.param_specs[i].default
+                s.ramps[i] = ParamRamp { start: 0u64, from: def, to: def, frames: 0u32 }
+                s.param_values[i] = def
+            }
+        }
+    }
+}
+
+/// Evaluates one 48 kHz sample frame across all active continuous voices into `s.curr_dry` &
+/// `s.curr_placed` (`[10]` = 5 stereo buses each). Performs ZERO heap allocations.
+priv fn ContinuousStream.step_sample_48k(mut s: ContinuousStream) {
+    for k in 0u64..10u64 { s.curr_dry[k] = 0.0f32; s.curr_placed[k] = 0.0f32 }
+    let at = s.cursor
+    // Update live parameter vector in place (zero allocation).
+    for p in 0u64..s.ramps.len() {
+        s.param_values[p] = s.ramps[p].value(at)
+    }
+
+    for v in 0u64..s.voices.len() {
+        if s.voices[v].done || at < s.voices[v].since { continue }
+        let age_u64 = at - s.voices[v].since
+        let age = if age_u64 > 0xfffffffeu64 { 0xfffffffeu32 } else { age_u64.to_u32() }
+        // Fade-in & release gate
+        let rise = if s.voices[v].fade > 0u32 && age < s.voices[v].fade { age.to_f32() / s.voices[v].fade.to_f32() } else { 1.0f32 }
+        let gate = rise
+        if s.voices[v].release is .Some(stop) && at >= stop {
+            let rel_el = at - stop
+            if rel_el >= s.voices[v].fade.to_u64() {
+                s.voices[v].done = true
+                continue
+            }
+            gate = rise * (1.0f32 - rel_el.to_f32() / std.f32.max(s.voices[v].fade.to_f32(), 1.0f32))
+        }
+        // Finite graph stops naturally when its duration ends
+        let pidx = s.voices[v].plan_idx
+        if !s.plans[pidx].continuous && age >= s.plans[pidx].samples {
+            s.voices[v].done = true
+            continue
+        }
+
+        // Compute spatial geometry, Doppler, air absorption, and panning if positioned.
+        let doppler = 1.0f32
+        let spatial_gain = 1.0f32
+        let spatial_pan = 0.0f32
+        let spatial_cutoff = AUDIO_OPEN_HZ
+        let is_placed = false
+
+        if s.voices[v].at is .Some(base_at) && s.ear is .Some(ear) {
+            is_placed = true
+            let dt_mv = (if at > s.voices[v].moved_sample { at - s.voices[v].moved_sample } else { 0u64 }).to_f64() / 48000.0f64
+            let pos: [f64; 3] = [
+                base_at[0u64] + s.voices[v].velocity[0u64].to_f64() * dt_mv,
+                base_at[1u64] + s.voices[v].velocity[1u64].to_f64() * dt_mv,
+                base_at[2u64] + s.voices[v].velocity[2u64].to_f64() * dt_mv,
+            ]
+            let hf = heard_from(.Some(pos), .Some(ear), s.voices[v].range.to_f64())
+            let dx = (ear.eye[0u64] - pos[0u64]).to_f32()
+            let dy = (ear.eye[1u64] - pos[1u64]).to_f32()
+            let dz = (ear.eye[2u64] - pos[2u64]).to_f32()
+            let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+            let dist_gain = if s.voices[v].spatial_em.model == .Range {
+                hf.gain.to_f32()
+            } else {
+                s.voices[v].spatial_em.distance_gain(dist, s.voices[v].range)
+            }
+            spatial_gain = dist_gain * s.voices[v].obstruction_gain
+            spatial_pan = hf.pan.to_f32()
+            let air_cut = air_absorption_cutoff(dist, s.voices[v].spatial_em.air_scale * s.air_absorption)
+            let base_cut = if s.spatial { series_cutoff(air_cut, s.voices[v].obstruction_cutoff) } else { series_cutoff(hf.cutoff.to_f32(), s.voices[v].obstruction_cutoff) }
+            spatial_cutoff = base_cut
+            if dist > 0.001f32 && s.voices[v].spatial_em.doppler_scale > 0.0f32 {
+                let toward: [f32; 3] = [dx / dist, dy / dist, dz / dist]
+                doppler = doppler_ratio(s.speed_of_sound, s.voices[v].spatial_em.doppler_scale, toward, s.voices[v].velocity, s.ear_vel)
+            }
+        }
+
+        let pos_idx = age + s.voices[v].elapsed
+        let eff_pitch = std.f32.clamp(s.voices[v].pitch * doppler, 0.125f32, 8.0f32)
+        let (raw, ok) = s.voices[v].dsp.frame(s.plans[pidx], pos_idx, s.param_values.view_of(), eff_pitch, gate, s.sample_clips.view_of())
+        if !ok {
+            s.voices[v].done = true
+            continue
+        }
+        let l = raw[0u64] * s.voices[v].gain * spatial_gain
+        let r = raw[1u64] * s.voices[v].gain * spatial_gain
+        if is_placed {
+            if spatial_cutoff < AUDIO_OPEN_HZ - 1.0f32 {
+                let filt = s.voices[v].svf.process([l, r], spatial_cutoff)
+                l = filt[0u64]
+                r = filt[1u64]
+            }
+            if s.binaural {
+                // Structural ITD (up to ~0.65 ms = 31 samples) + equal-power ILD
+                let mono = (l + r) * 0.5f32
+                let cur = s.voices[v].itd_cur
+                s.voices[v].itd_buf[cur] = mono
+                let max_itd = 31.0f32
+                let delay_s = std.f32.abs(spatial_pan) * max_itd
+                let d0 = std.f32.floor(delay_s).to_u64()
+                let frac = delay_s - d0.to_f32()
+                let i0 = (cur + 64u64 - d0) % 64u64
+                let i1 = (cur + 64u64 - d0 - 1u64) % 64u64
+                let delayed = s.voices[v].itd_buf[i0] + frac * (s.voices[v].itd_buf[i1] - s.voices[v].itd_buf[i0])
+                s.voices[v].itd_cur = (cur + 1u64) % 64u64
+                let (pl, pr) = panned(if spatial_pan > 0.0f32 { delayed } else { mono }, if spatial_pan < 0.0f32 { delayed } else { mono }, spatial_pan)
+                l = pl
+                r = pr
+            } else {
+                let (pl, pr) = panned(l, r, spatial_pan)
+                l = pl
+                r = pr
+            }
+        }
+
+        let bslot = s.voices[v].bus.index() * 2u64
+        if is_placed && s.spatial {
+            s.curr_placed[bslot] = s.curr_placed[bslot] + l
+            s.curr_placed[bslot + 1u64] = s.curr_placed[bslot + 1u64] + r
+        } else {
+            s.curr_dry[bslot] = s.curr_dry[bslot] + l
+            s.curr_dry[bslot + 1u64] = s.curr_dry[bslot + 1u64] + r
+        }
+        let mag = std.f32.max(std.f32.abs(l), std.f32.abs(r))
+        if mag > s.peak { s.peak = mag }
+        if mag > 1.0f32 { s.clipped += 1u64 }
+    }
+
+    // Compact finished voices in place (zero allocation).
+    let kept = 0u64
+    for v in 0u64..s.voices.len() {
+        if !s.voices[v].done {
+            if kept != v { s.voices.swap(kept, v) }
+            kept += 1u64
+        }
+    }
+    s.voices.truncate(kept)
+    s.cursor += 1u64
+}
+
+/// Mixes `PART` frames at `device_rate` into `lanes` and `placed` (`5 * PART` each) with ZERO heap allocations!
+pub fn ContinuousStream.render_part(
+    mut s: ContinuousStream,
+    device_rate: f64,
+    mut lanes_l: [f32],
+    mut lanes_r: [f32],
+    mut placed_l: [f32],
+    mut placed_r: [f32],
+) {
+    if s.voices.is_empty() { return }
+    let ratio = 48000.0f64 / device_rate
+    if std.f64.abs(ratio - 1.0f64) < 1e-9f64 {
+        for i in 0u64..PART {
+            s.step_sample_48k()
+            for b in 0u64..5u64 {
+                let dst = b * PART + i
+                lanes_l[dst] = lanes_l[dst] + s.curr_dry[2u64 * b]
+                lanes_r[dst] = lanes_r[dst] + s.curr_dry[2u64 * b + 1u64]
+                placed_l[dst] = placed_l[dst] + s.curr_placed[2u64 * b]
+                placed_r[dst] = placed_r[dst] + s.curr_placed[2u64 * b + 1u64]
+            }
+        }
+        return
+    }
+    // Linear resampling from 48 kHz to arbitrary device rate using pre-allocated prev/curr frames.
+    if !s.have_curr {
+        s.step_sample_48k()
+        for k in 0u64..10u64 {
+            s.prev_dry[k] = s.curr_dry[k]
+            s.prev_placed[k] = s.curr_placed[k]
+        }
+        s.step_sample_48k()
+        s.have_curr = true
+    }
+    for i in 0u64..PART {
+        while s.phase >= 1.0f64 {
+            for k in 0u64..10u64 {
+                s.prev_dry[k] = s.curr_dry[k]
+                s.prev_placed[k] = s.curr_placed[k]
+            }
+            s.step_sample_48k()
+            s.phase -= 1.0f64
+        }
+        let u = s.phase.to_f32()
+        for b in 0u64..5u64 {
+            let dst = b * PART + i
+            let kl = 2u64 * b
+            let kr = kl + 1u64
+            lanes_l[dst] = lanes_l[dst] + s.prev_dry[kl] + u * (s.curr_dry[kl] - s.prev_dry[kl])
+            lanes_r[dst] = lanes_r[dst] + s.prev_dry[kr] + u * (s.curr_dry[kr] - s.prev_dry[kr])
+            placed_l[dst] = placed_l[dst] + s.prev_placed[kl] + u * (s.curr_placed[kl] - s.prev_placed[kl])
+            placed_r[dst] = placed_r[dst] + s.prev_placed[kr] + u * (s.curr_placed[kr] - s.prev_placed[kr])
+        }
+        s.phase += ratio
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Standalone 1:1 `SoundBank` API (`crates/world/src/audio/{bank.rs, mix.rs}`)
+// ---------------------------------------------------------------------------
+
+/// Binding from a cue name to a compiled sound graph with optional overrides.
+pub struct GraphBinding {
+    pub cue: str
+    pub graph: str
+    pub bus: Bus
+    pub gain: f32
+    pub pitch: f32
+    pub range: f32
+    pub priority: u8
+    pub duck: bool
+}
+
+/// Looping finite graph bed (`music` or `ambient` referencing a finite `graph`).
+pub struct GraphBedSpec {
+    pub name: str
+    pub binding: GraphBinding
+    pub rise: f32
+}
+
+/// Result of `SoundBank.mix(...)` matching `crates/world/src/audio/mix.rs`.
+pub struct BankMixResult {
+    pub samples: u64
+    pub pcm: Vec<f32>
+    pub digest: str
+    pub scheduled: u64
+    pub dropped: u64
+    pub stolen: u64
+    pub peak: f32
+    pub rms: f32
+    pub clipped: u64
+}
+
+/// Full standalone 48 kHz stereo procedural `SoundBank` matching `origin/main:world::audio::Bank`
+/// and `tests/plugins/audio.py` (`SoundBank(config)` -> `bind_sample`, `clip`, `stream_buses`, `mix`, `zone_impulse`).
+pub struct SoundBank {
+    pub routing: GraphMixConfig
+    pub plans: Vec<GraphPlan>
+    pub bindings: Vec<GraphBinding>
+    pub beds: Vec<GraphBedSpec>
+    pub parameters: Vec<AudioParameter>
+    pub sample_names: Vec<str>
+    pub sample_clips: Vec<Clip>
+    baked_cache: Vec<BakedClip>
+    pub stream: ContinuousStream
+    pub last_report: Option<BankMixResult>
+}
+
+priv fn bus_default_priority(b: Bus) -> u8 {
+    match b { .Dialogue => 3u8, .Ui => 2u8, _ => 1u8 }
+}
+
+priv fn find_plan_by_id(plans: [GraphPlan], id: str) -> Option<u64> {
+    for i in 0u64..plans.len() { if plans[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn SoundBank.new(config_json: str) -> Result<SoundBank, str> {
+    let v = std.json.Value.parse(config_json) catch { std.json.Bad { .. } => return .Err("SoundBank config must be valid JSON") }
+    let parameters = parse_parameters(v)?
+    let routing = parse_graph_mix(v)
+    let plans = Vec.new<GraphPlan>()
+    let graphs_val = sound_part(v, "graphs")
+    if graphs_val is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let plan = GraphPlan.compile(keys[i], values[i], parameters.view_of())?
+            plans.push(move plan)
+        }
+    }
+    // Every graph is also bound under its own name by default.
+    let bindings = Vec.new<GraphBinding>()
+    for i in 0u64..plans.len() {
+        let p = plans[i]
+        bindings.push(GraphBinding {
+            cue: p.id.clone(), graph: p.id.clone(), bus: p.bus, gain: 1.0f32, pitch: 1.0f32
+            range: p.range, priority: p.priority ?? bus_default_priority(p.bus), duck: p.bus == .Dialogue
+        })
+    }
+    // Cue aliases (`cues.<k>.graph`) override or add bindings.
+    let cues_val = sound_part(v, "cues")
+    if cues_val is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let .Some(gname) = sound_text(values[i], "graph") else { continue }
+            let .Some(pi) = find_plan_by_id(plans.view_of(), gname) else {
+                return .Err("audio.cues.${keys[i]}: no graph named ${gname}")
+            }
+            let src = plans[pi]
+            let bus = sound_bus(values[i]) ?? src.bus
+            let gain = (sound_number(values[i], "gain") ?? 1.0f64).to_f32()
+            let pitch = (sound_number(values[i], "pitch") ?? 1.0f64).to_f32()
+            let range = (sound_number(values[i], "range") ?? src.range.to_f64()).to_f32()
+            let prio = match sound_number(values[i], "priority") { .Some(n) => n.to_u8(), .None => src.priority ?? bus_default_priority(bus) }
+            let duck = match sound_part(values[i], "duck") { .Bool { value } => value, _ => bus == .Dialogue }
+            let b = GraphBinding { cue: keys[i].clone(), graph: gname, bus, gain, pitch, range, priority: prio, duck }
+            let found: Option<u64> = .None
+            for k in 0u64..bindings.len() {
+                if bindings[k].cue == keys[i] { found = .Some(k); break }
+            }
+            if found is .Some(k) { bindings[k] = move b } else { bindings.push(move b) }
+        }
+    }
+    // Looping finite graph beds in `ambient` and `music`.
+    let beds = Vec.new<GraphBedSpec>()
+    let add_bed = |mut out: Vec<GraphBedSpec>, name: str, entry: std.json.Value, bus: Bus| -> Result<(), str> {
+        let .Some(gname) = sound_text(entry, "graph") else { return .Ok(()) }
+        let .Some(pi) = find_plan_by_id(plans.view_of(), gname) else { return .Err("audio.${name}: no graph named ${gname}") }
+        if plans[pi].continuous { return .Err("automatic beds require finite graphs (${gname})") }
+        let gain = (sound_number(entry, "gain") ?? 1.0f64).to_f32()
+        let pitch = (sound_number(entry, "pitch") ?? 1.0f64).to_f32()
+        let rise = (sound_number(entry, "rise") ?? 0.38f64).to_f32()
+        out.push(GraphBedSpec {
+            name: name.clone()
+            binding: GraphBinding { cue: name.clone(), graph: gname, bus, gain, pitch, range: plans[pi].range, priority: 5u8, duck: false }
+            rise
+        })
+        .Ok(())
+    }
+    let amb = sound_part(v, "ambient")
+    if amb is .List { items } {
+        for i in 0u64..items.len() { add_bed(mut beds, "ambient-${i}", items[i], .Ambient)? }
+    } else {
+        add_bed(mut beds, "ambient-0", amb, .Ambient)?
+    }
+    add_bed(mut beds, "music", sound_part(v, "music"), .Music)?
+
+    let stream = ContinuousStream.new()
+    let p_clone = Vec.with_capacity<AudioParameter>(parameters.len())
+    for i in 0u64..parameters.len() { p_clone.push(parameters[i].clone_param()) }
+    stream.apply(StreamOp.Configure {
+        params: move p_clone, spatial: routing.spatial, binaural: routing.binaural
+        speed_of_sound: routing.speed_of_sound, air_absorption: routing.air_absorption, limit: routing.voices
+    })
+    for i in 0u64..plans.len() {
+        stream.apply(StreamOp.RegisterGraph { plan: plans[i].clone_plan() })
+    }
+
+    .Ok(SoundBank {
+        routing: move routing, plans: move plans, bindings: move bindings, beds: move beds
+        parameters: move parameters, sample_names: Vec.new<str>(), sample_clips: Vec.new<Clip>()
+        baked_cache: Vec.new<BakedClip>(), stream: move stream, last_report: .None
+    })
+}
+
+/// Binds a project WAV or cooked IMA-ADPCM recording by ID for `sample` / `ir.file` nodes.
+pub fn SoundBank.bind_sample(mut b: SoundBank, id: str, bytes: [u8]) -> Result<(), str> {
+    let clip = decode_audio_file(bytes, 0u64, 0u64)?
+    let copy_data = Vec.with_capacity<f32>(clip.data.len())
+    for i in 0u64..clip.data.len() { copy_data.push(clip.data[i]) }
+    let stream_clip = Clip { channels: clip.channels, rate: clip.rate, frames: clip.frames, data: move copy_data }
+    b.stream.apply(StreamOp.BindSample { name: id.clone(), clip: move stream_clip })
+    for i in 0u64..b.sample_names.len() {
+        if b.sample_names[i] == id {
+            b.sample_clips[i] = move clip
+            b.baked_cache.clear()
+            return .Ok(())
+        }
+    }
+    b.sample_names.push(id.clone())
+    b.sample_clips.push(move clip)
+    b.baked_cache.clear()
+    .Ok(())
+}
+
+/// Lazily bakes and caches a finite procedural sound graph, returning its 48 kHz stereo PCM + BLAKE3 digest.
+pub fn SoundBank.clip(mut b: SoundBank, id: str) -> Result<BakedClip, str> {
+    for i in 0u64..b.baked_cache.len() {
+        if b.baked_cache[i].id == id { return .Ok(b.baked_cache[i].clone_baked()) }
+    }
+    let .Some(pi) = find_plan_by_id(b.plans.view_of(), id) else { return .Err("unknown graph ${id}") }
+    let baked = bake_graph(b.plans[pi], b.sample_names.view_of(), b.sample_clips.view_of())?
+    let ret = baked.clone_baked()
+    b.baked_cache.push(move baked)
+    .Ok(move ret)
+}
+
+pub fn SoundBank.find_binding(b: SoundBank, cue: str) -> Option<u64> {
+    for i in 0u64..b.bindings.len() { if b.bindings[i].cue == cue { return .Some(i) } }
+    .None
+}
+
+/// Renders `frames` of 48 kHz multi-bus audio (`frames * width` floats, where `width = 20` if
+/// `graphMix.spatial` else `10`: 5 stereo lanes + optional 5 spatialized stereo lanes).
+pub fn SoundBank.stream_buses(mut b: SoundBank, events_json: str, frames: u64) -> Result<Vec<f32>, str> {
+    if !events_json.trim().is_empty() && events_json != "[]" {
+        let evs = std.json.Value.parse(events_json) catch { std.json.Bad { .. } => return .Err("invalid stream events JSON") }
+        if evs is .List { items } {
+            for i in 0u64..items.len() {
+                let it = items[i]
+                let sample = (sound_number(it, "sample") ?? b.stream.cursor.to_f64()).to_u64()
+                if sound_text(it, "parameter") is .Some(pname) {
+                    if sound_number(it, "value") is .Some(val) {
+                        b.stream.apply(StreamOp.SetParam { name: pname, value: val.to_f32(), at_sample: sample })
+                    }
+                    continue
+                }
+                if sound_text(it, "stop") is .Some(inst) {
+                    b.stream.apply(StreamOp.Stop { instance: inst, at_sample: sample })
+                    continue
+                }
+                if sound_text(it, "move") is .Some(inst) {
+                    let vel_v = vec3_of(it, "velocity") ?? [0.0f64; 3]
+                    b.stream.apply(StreamOp.Move {
+                        instance: inst, at: sound_place(it)
+                        velocity: [vel_v[0u64].to_f32(), vel_v[1u64].to_f32(), vel_v[2u64].to_f32()]
+                        at_sample: sample
+                    })
+                    continue
+                }
+                if sound_part(it, "listener") is .Object { .. } {
+                    let lv = sound_part(it, "listener")
+                    let eye = vec3_of(lv, "eye") ?? [0.0f64; 3]
+                    let target = vec3_of(lv, "target") ?? [0.0f64, 0.0f64, -1.0f64]
+                    let ear = Ear.new(eye, target)
+                    ear.up = vec3_of(lv, "up")
+                    ear.roll = sound_number(lv, "roll") ?? 0.0f64
+                    let vel = vec3_of(lv, "velocity") ?? [0.0f64; 3]
+                    let cut = match sound_part(lv, "cut") { .Bool { value } => value, _ => false }
+                    b.stream.apply(StreamOp.Listener { ear, velocity: [vel[0u64].to_f32(), vel[1u64].to_f32(), vel[2u64].to_f32()], cut })
+                    continue
+                }
+                if sound_text(it, "cue") is .Some(cue) {
+                    if b.find_binding(cue) is .Some(bi) {
+                        let bind = b.bindings[bi]
+                        let inst = sound_text(it, "instance") ?? cue.clone()
+                        let vname = sound_text(it, "voice") ?? ""
+                        let gain = (sound_number(it, "gain") ?? 1.0f64).to_f32() * bind.gain
+                        let pitch = (sound_number(it, "pitch") ?? 1.0f64).to_f32() * bind.pitch
+                        let bus = sound_bus(it) ?? bind.bus
+                        let prio = match sound_number(it, "priority") { .Some(n) => n.to_u8(), .None => bind.priority }
+                        let range = (sound_number(it, "range") ?? bind.range.to_f64()).to_f32()
+                        let vel_v = vec3_of(it, "velocity") ?? [0.0f64; 3]
+                        let elapsed = (sound_number(it, "elapsed") ?? 0.0f64).to_u32()
+                        b.stream.apply(StreamOp.Start {
+                            graph: bind.graph.clone(), instance: inst, voice_name: vname, bus, gain, pitch
+                            priority: prio, range, at: sound_place(it)
+                            velocity: [vel_v[0u64].to_f32(), vel_v[1u64].to_f32(), vel_v[2u64].to_f32()]
+                            start_sample: sample, elapsed
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    let width = if b.routing.spatial { 20u64 } else { 10u64 }
+    let out = Vec.filled<f32>(frames * width, 0.0f32)
+    for f in 0u64..frames {
+        b.stream.step_sample_48k()
+        let base = f * width
+        for k in 0u64..10u64 { out[base + k] = b.stream.curr_dry[k] }
+        if width == 20u64 {
+            for k in 0u64..10u64 { out[base + 10u64 + k] = b.stream.curr_placed[k] }
+        }
+    }
+    .Ok(move out)
+}
+
+/// Deterministic offline multi-bus / per-stem mixdown (`crates/world/src/audio/mix.rs`),
+/// supporting finite graphs, continuous graphs, parameters, looping beds, listener keyframes,
+/// zone reverb, ducking, priority stealing, and `offset` prefix cropping.
+pub fn SoundBank.mix(mut b: SoundBank, request_json: str) -> Result<BankMixResult, str> {
+    let req = std.json.Value.parse(request_json) catch { std.json.Bad { .. } => return .Err("invalid mix request JSON") }
+    let samples = (sound_number(req, "samples") ?? 48000.0f64).to_u64()
+    let offset = (sound_number(req, "offset") ?? 0.0f64).to_u64()
+    let loops = match sound_part(req, "loops") { .Bool { value } => value, _ => true }
+    let stem: Option<Bus> = match sound_text(req, "stem") { .Some(s) => Bus.named(s), .None => .None }
+    let total = offset + samples
+    if samples == 0u64 { return .Err("mix samples must be > 0") }
+
+    let m = Mixer.new(48000.0f64, 0.0f32)
+    m.exact = true
+    m.turn(.Master, 0u64, Turn.Set { level: b.routing.gains[5u64].to_f32() })
+    let buses: [Bus; 5] = [.Music, .Ambient, .Effects, .Dialogue, .Ui]
+    for bi in 0u64..5u64 {
+        let level = match stem {
+            .Some(sb) => if sb == buses[bi] { b.routing.gains[bi].to_f32() } else { 0.0f32 }
+            .None => b.routing.gains[bi].to_f32()
+        }
+        m.turn(Knob.Level { bus: buses[bi] }, 0u64, Turn.Set { level })
+    }
+    if !b.routing.zones.is_empty() {
+        m.enter_zone(zone_room(48000.0f64, zone_impulse().view_of()))
+    }
+
+    // Configure Mixer's embedded ContinuousStream with our plans, parameters, and bound samples.
+    let p_clone = Vec.with_capacity<AudioParameter>(b.parameters.len())
+    for i in 0u64..b.parameters.len() { p_clone.push(b.parameters[i].clone_param()) }
+    m.stream.apply(StreamOp.Configure {
+        params: move p_clone, spatial: b.routing.spatial, binaural: b.routing.binaural
+        speed_of_sound: b.routing.speed_of_sound, air_absorption: b.routing.air_absorption, limit: b.routing.voices
+    })
+    for i in 0u64..b.plans.len() { m.stream.apply(StreamOp.RegisterGraph { plan: b.plans[i].clone_plan() }) }
+    for i in 0u64..b.sample_names.len() {
+        let sc = b.sample_clips[i]
+        let copy = Vec.with_capacity<f32>(sc.data.len())
+        for k in 0u64..sc.data.len() { copy.push(sc.data[k]) }
+        m.stream.apply(StreamOp.BindSample { name: b.sample_names[i].clone(), clip: Clip { channels: sc.channels, rate: sc.rate, frames: sc.frames, data: move copy } })
+    }
+
+    // Pre-bake all finite graphs into Mixer.clips so they can be played at any scheduled sample.
+    let clip_slots = Vec.filled<Option<u64>>(b.plans.len(), .None)
+    for i in 0u64..b.plans.len() {
+        if !b.plans[i].continuous {
+            let baked = b.clip(b.plans[i].id)?
+            let slot = m.clips.len()
+            m.clips.push(move baked.clip)
+            clip_slots[i] = .Some(slot)
+        }
+    }
+
+    // Parse listener keyframes (default at origin looking -Z).
+    let ear = Ear.new([0.0f64; 3], [0.0f64, 0.0f64, -1.0f64])
+    let listeners_val = sound_part(req, "listeners")
+    if listeners_val is .List { items: litems } && litems.len() > 0u64 {
+        let first = litems[0u64]
+        let eye = vec3_of(first, "eye") ?? [0.0f64; 3]
+        let target = vec3_of(first, "target") ?? [0.0f64, 0.0f64, -1.0f64]
+        ear = Ear.new(eye, target)
+        ear.up = vec3_of(first, "up")
+        ear.roll = sound_number(first, "roll") ?? 0.0f64
+        if !b.routing.zones.is_empty() {
+            let (_, send, _) = zone_sends(b.routing.zones.view_of(), eye)
+            m.turn(.Zone, 0u64, Turn.Set { level: send.to_f32() })
+        }
+    }
+    m.stream.apply(StreamOp.Listener { ear, velocity: [0.0f32; 3], cut: true })
+
+    let next_voice_id = 1u64
+    let scheduled = 0u64
+    let dropped = 0u64
+
+    // Start looping graph beds if enabled.
+    if loops {
+        for bi in 0u64..b.beds.len() {
+            let bed = b.beds[bi]
+            if find_plan_by_id(b.plans.view_of(), bed.binding.graph) is .Some(pi) {
+                if clip_slots[pi] is .Some(cslot) {
+                    let v = Voice.new(next_voice_id, bed.binding.bus)
+                    next_voice_id += 1u64
+                    v.gain = Param.new(bed.binding.gain)
+                    let src = Source.new(Origin.Recorded { clip: cslot }, 0u64)
+                    src.pitch = bed.binding.pitch.to_f64()
+                    src.looping = true
+                    src.follows = true
+                    v.sources.push(move src)
+                    m.start(move v)
+                }
+            }
+        }
+    }
+
+    // Schedule events (finite clips, continuous streams, parameters, stops, moves).
+    let evs_val = sound_part(req, "events")
+    if evs_val is .List { items } {
+        for i in 0u64..items.len() {
+            let ev = items[i]
+            let ev_sample = match sound_number(ev, "sample") {
+                .Some(n) => n.to_u64()
+                .None => {
+                    let tk = (sound_number(ev, "tick") ?? 0.0f64).to_u64()
+                    let off = (sound_number(ev, "offsetSamples") ?? 0.0f64).to_u64()
+                    tk * 800u64 + off
+                }
+            }
+            if sound_text(ev, "parameter") is .Some(pname) {
+                if sound_number(ev, "value") is .Some(val) {
+                    m.stream.apply(StreamOp.SetParam { name: pname, value: val.to_f32(), at_sample: ev_sample })
+                }
+                continue
+            }
+            if sound_text(ev, "stop") is .Some(inst) {
+                m.stream.apply(StreamOp.Stop { instance: inst, at_sample: ev_sample })
+                continue
+            }
+            if sound_text(ev, "move") is .Some(inst) {
+                let vel = vec3_of(ev, "velocity") ?? [0.0f64; 3]
+                m.stream.apply(StreamOp.Move {
+                    instance: inst, at: sound_place(ev)
+                    velocity: [vel[0u64].to_f32(), vel[1u64].to_f32(), vel[2u64].to_f32()]
+                    at_sample: ev_sample
+                })
+                continue
+            }
+            let .Some(cue) = sound_text(ev, "cue") else { dropped += 1u64; continue }
+            let .Some(bi) = b.find_binding(cue) else { dropped += 1u64; continue }
+            let bind = b.bindings[bi]
+            let .Some(pi) = find_plan_by_id(b.plans.view_of(), bind.graph) else { dropped += 1u64; continue }
+            let gain = (sound_number(ev, "gain") ?? 1.0f64).to_f32() * bind.gain
+            let pitch = (sound_number(ev, "pitch") ?? 1.0f64).to_f32() * bind.pitch
+            let bus = sound_bus(ev) ?? bind.bus
+            let prio = match sound_number(ev, "priority") { .Some(n) => n.to_u8(), .None => bind.priority }
+            let range = (sound_number(ev, "range") ?? bind.range.to_f64()).to_f32()
+            let at_pos = sound_place(ev)
+            let vel = vec3_of(ev, "velocity") ?? [0.0f64; 3]
+
+            if b.plans[pi].continuous {
+                let inst = sound_text(ev, "instance") ?? cue.clone()
+                m.stream.apply(StreamOp.Start {
+                    graph: bind.graph.clone(), instance: inst, voice_name: "", bus, gain, pitch
+                    priority: prio, range, at: at_pos
+                    velocity: [vel[0u64].to_f32(), vel[1u64].to_f32(), vel[2u64].to_f32()]
+                    start_sample: ev_sample, elapsed: 0u32
+                })
+                scheduled += 1u64
+            } else if clip_slots[pi] is .Some(cslot) {
+                let id = next_voice_id
+                next_voice_id += 1u64
+                let v = if at_pos is .Some(_) {
+                    let hf = heard_from(at_pos, .Some(ear), range.to_f64())
+                    let vv = Voice.at_place(id, bus, hf.pan.to_f32(), std.f64.min(hf.cutoff, 23040.0f64).to_f32())
+                    vv.gain = Param.new(gain * hf.gain.to_f32())
+                    move vv
+                } else {
+                    let vv = Voice.new(id, bus)
+                    vv.gain = Param.new(gain)
+                    move vv
+                }
+                let src = Source.new(Origin.Recorded { clip: cslot }, ev_sample)
+                src.pitch = pitch.to_f64()
+                if sound_part(ev, "window") is .Object { .. } {
+                    let win = sound_part(ev, "window")
+                    src.position = sound_number(win, "sourceSample") ?? 0.0f64
+                    src.pitch = sound_number(win, "rate") ?? src.pitch
+                    src.looping = match sound_part(win, "loop") { .Bool { value } => value, _ => false }
+                    if sound_number(win, "untilSample") is .Some(u) { src.stop = .Some(u.to_u64()) }
+                }
+                let src_pitch = src.pitch
+                v.sources.push(move src)
+                m.start(move v)
+                if bus == .Dialogue || bind.duck {
+                    let dur_frames = (m.clips[cslot].frames.to_f64() / std.f64.max(src_pitch, 0.1f64)).to_u64()
+                    m.turn(.Duck, ev_sample, .Cancel)
+                    m.turn(.Duck, ev_sample, Turn.Approach { level: b.routing.duck.to_f32(), seconds: 0.036f32 })
+                    m.turn(.Duck, ev_sample + dur_frames, Turn.Approach { level: 1.0f32, seconds: 0.285f32 })
+                }
+                scheduled += 1u64
+            }
+        }
+    }
+
+    // Render `offset + samples` frames and crop `[offset .. offset + samples]`.
+    let full = Vec.filled<f32>(total * 2u64, 0.0f32)
+    m.render(mut full.items.slice_mut(0u64, total * 2u64), 2u64)
+    let pcm = Vec.with_capacity<f32>(samples * 2u64)
+    let peak = 0.0f32
+    let sum_sq = 0.0f64
+    let clipped = 0u64
+    for i in (offset * 2u64)..(total * 2u64) {
+        let x = full[i]
+        let ax = std.f32.abs(x)
+        if ax > peak { peak = ax }
+        if ax > 1.0f32 { clipped += 1u64 }
+        sum_sq += x.to_f64() * x.to_f64()
+        pcm.push(x)
+    }
+    let rms = if pcm.is_empty() { 0.0f32 } else { std.f64.sqrt(sum_sq / pcm.len().to_f64()).to_f32() }
+    let digest = pcm_digest(pcm.view_of())
+    let res = BankMixResult {
+        samples, pcm: move pcm, digest: move digest, scheduled, dropped: dropped + m.stream.dropped
+        stolen: m.stream.stolen, peak, rms, clipped
+    }
+    b.last_report = .Some(BankMixResult {
+        samples: res.samples, pcm: Vec.new<f32>(), digest: res.digest.clone(), scheduled: res.scheduled
+        dropped: res.dropped, stolen: res.stolen, peak: res.peak, rms: res.rms, clipped: res.clipped
+    })
+    .Ok(move res)
+}

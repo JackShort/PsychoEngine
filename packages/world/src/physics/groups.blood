@@ -65,6 +65,7 @@ pub fn TerrainKey.matches(k: TerrainKey, t: Terrain) -> bool {
 /// `terrain_surface` is a name in events and moves nothing.
 @derive(Copy, Eq)
 pub struct SettingsKey {
+    pub plane: Option<Plane>
     pub gravity0_bits: u32
     pub gravity1_bits: u32
     pub gravity2_bits: u32
@@ -81,6 +82,7 @@ pub struct SettingsKey {
 
 pub fn SettingsKey.from_config(c: PhysicsConfig) -> SettingsKey {
     SettingsKey {
+        plane: c.plane
         gravity0_bits: std.f32.to_bits(c.gravity[0u64])
         gravity1_bits: std.f32.to_bits(c.gravity[1u64])
         gravity2_bits: std.f32.to_bits(c.gravity[2u64])
@@ -190,6 +192,7 @@ pub fn entry_stays(old: BodyEntry, new_pose: Pose, new_quiet: u16, new_lift: Opt
         && same_f32_3(old.torque, [0.0f32, 0.0f32, 0.0f32])
         && (old.target is .None)
         && (old.controller is .None)
+        && old.wheels.is_empty()
         && (old.frame_motion is .None)
         && same_f32_3(old.pose.translation, new_pose.translation)
         && same_f32_4(old.pose.rotation, new_pose.rotation)
@@ -202,6 +205,8 @@ pub fn entry_stays(old: BodyEntry, new_pose: Pose, new_quiet: u16, new_lift: Opt
         && same_opt_str(old.pose.frame, new_pose.frame)
         && (old.pose.movement is .None)
         && (new_pose.movement is .None)
+        && old.pose.wheels.is_empty()
+        && new_pose.wheels.is_empty()
 }
 
 pub fn event_stays(a: ContactEvent, b: ContactEvent) -> bool {
@@ -277,6 +282,7 @@ pub struct SleepGroups {
     pub stale: bool
     pub asked: bool
     pub floats: bool
+    pub has_ccd: bool
     pub terrain_key: TerrainKey
     pub settings_key: SettingsKey
     pub water_y_bits: u32
@@ -309,6 +315,7 @@ pub fn SleepGroups.empty() -> SleepGroups {
         stale: false
         asked: false
         floats: false
+        has_ccd: false
         terrain_key: TerrainKey.from_terrain(Terrain.default())
         settings_key: SettingsKey.from_config(PhysicsConfig.default())
         water_y_bits: 0u32
@@ -774,6 +781,12 @@ pub fn find_sleep_groups(
     let within = Vec.with_capacity<bool>(world_len)
     for _ in 0u64..world_len { within.push(false) }
 
+    let any_ccd_world = has_old && old_g.has_ccd
+    if !any_ccd_world {
+        for i in 0u64..end {
+            if bodies[i].ccd { any_ccd_world = true; break }
+        }
+    }
     let found = SleepGroups {
         world_len: world_len
         body_group: move body_group
@@ -799,6 +812,7 @@ pub fn find_sleep_groups(
         stale: true
         asked: false
         floats: false
+        has_ccd: any_ccd_world
         terrain_key: TerrainKey.from_terrain(terrain)
         settings_key: SettingsKey.from_config(config)
         water_y_bits: std.f32.to_bits(water_y)

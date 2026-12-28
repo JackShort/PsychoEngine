@@ -377,10 +377,10 @@ test "all_nine_presets_parse_validate_and_step" {
 }
 
 // ============================================================================
-// 8. All 29 Psychoscript Commands & Queries Parity
+// 8. All 29 Script Commands & Queries Parity
 // ============================================================================
 
-test "full_psychoscript_command_and_query_parity" {
+test "full_script_command_and_query_parity" {
     assert SCRIPT_METHOD_NAMES.len() == 29u64
     assert SCRIPT_COMPONENT_NAMES.len() == 5u64
     let state = FluidsState.from_project(empty_project(), FluidsConfig.default(), 7u32)?
@@ -767,8 +767,84 @@ test "render_plugin_lifecycle_coarse_lazy_detail_growth_and_resize" {
 }
 
 // ============================================================================
-// 15. `AuthorPlugin`: 10 Commands, 5 `@component` Schemas, Grants & Cooker
+// 15. `AuthorPlugin`: 10 Commands, 5 `@component` Schemas, Real `AuthorCtx` & Cooker
 // ============================================================================
+
+/// Drives the real `pe_plugin.AuthorCtx` `Waiting` -> `take_open` -> `answer` loop
+/// against an in-memory project record map (exact protocol of `packages/engine/src/service.blood`).
+priv fn run_author_with_records(
+    ap: FluidsAuthorPlugin,
+    mut records: pe_codec.SortedMap<str>,
+    grants: pe_plugin.GrantSet,
+    rev: str,
+    cmd: str,
+    args_json: str,
+) -> Result<(str, Vec<pe_plugin.Change>), pe_plugin.PluginError> {
+    let ctx = pe_plugin.AuthorCtx.new(grants, rev)
+    for _step in 0u64..32u64 {
+        let done = try pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, cmd, args_json)
+        match move done {
+            .Ok(ans) => {
+                for ci in 0u64..ctx.changed.len() {
+                    let ch = ctx.changed[ci]
+                    match ch.text {
+                        .Some(txt) => { let _ = records.insert(ch.path.clone(), txt.clone()) }
+                        .None => { let _ = records.remove(ch.path) }
+                    }
+                }
+                return .Ok((ans.clone(), move ctx.changed))
+            }
+            .Err(.Waiting) => {
+                let .Some(ask) = ctx.take_open() else {
+                    return .Err(pe_plugin.PluginError.ValidationFailed { reason: "waited with no open ask" })
+                }
+                let answer = match ask {
+                    .Record { path } => match records.get_cloned(path) {
+                        .Some(text) => pe_plugin.Answer.Text { text }
+                        .None => pe_plugin.Answer.Nothing
+                    }
+                    _ => pe_plugin.Answer.Nothing
+                }
+                ctx.answer(move ask, move answer)
+            }
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Err(pe_plugin.PluginError.ValidationFailed { reason: "exceeded ask limit" })
+}
+
+// Recorded with the release authoring CLI. Source order survives a round
+// trip through the document supplied to the next edit's expected check.
+test "fluid document identities and detail capacities match all nine authored studies" {
+    let names = ["blaze", "burst", "campfire", "fire", "flood", "fountain", "mud", "volcano", "vortex"]
+    let expected = [
+        "d315c0e11405c6689cec0297c53e0f4b4857f700c63bb7fb2f6b0fb82827634f",
+        "a1a25519264dfc4e146473916e0e495b35916bbb985de8e55b83439351f08bf4",
+        "dbca03e43efcdf232bfca48171014e7123cbd6c197c636bd9d24c468bdc3f266",
+        "534e9c39fce287f8272a4aedcd69080c81b231059766b4cfad7f91755e156dfd",
+        "8484e9b783dfa38226c23851439789275017e68bd53cfacb5f351128e66895a3",
+        "1b2344cad2492edd9a1616197ba20c15097ade878985ce834427ca8849567e12",
+        "ee3d88d16e9632405e035c8a5c10f630334816989ca760ff1ad34facf5c47256",
+        "df26e7a7898ef3ff7cb80acceaf310837ad0eb359e0543df436bfb079cd8a535",
+        "0f835a31e90800837464e40c185fabdf9633d1e9a9ce018e1019cb4750a41cfd",
+    ]
+    for i in 0u64..names.len() {
+        let args = parse_json_str("{\"preset\":\"${names[i]}\",\"entities\":[\"baffle\"]}")?
+        let result = cook_handle("create", args)?
+        let source = jget(result, "source") ?? jnull()
+        let digest = (jget(result, "documentSha256") ?? jstr("")).as_str() ?? ""
+        assert digest == expected[i]
+        assert doc_digest(jnormalize(parse_json_str(source.encode())?)) == digest
+    }
+    let burst = cook_handle("compile", parse_json_str(r#"{"preset":"burst"}"#)?)?
+    let allocation = jget(burst, "allocation") ?? jnull()
+    if jget(allocation, "detail") is .Some(.List { items }) && items.len() == 1u64 {
+        let standard = jget(items[0u64], "standard") ?? jnull()
+        assert (jget(standard, "capacityM3") ?? jnull()).as_f64() == .Some(5.037037178322121)
+    } else { assert false }
+    let numeric = jnormalize(parse_json_str(r#"{"n":1.00,"gravity":3.0e-5,"heat":3.0e-6}"#)?)
+    assert numeric.encode() == r#"{"n":1,"gravity":0.00003,"heat":3e-6}"#
+}
 
 test "author_plugin_commands_schemas_grants_and_cooker_workflows" {
     let ap = FluidsAuthorPlugin {}
@@ -786,23 +862,47 @@ test "author_plugin_commands_schemas_grants_and_cooker_workflows" {
     assert schemas.len() == 5u64
     for i in 0u64..5u64 { assert schemas.contains(SCRIPT_COMPONENT_NAMES[i]) }
 
-    // Grant enforcement: empty grants denied on configure/clear/inspect, allowed on describe
-    let no_grants = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty(), "r1")
-    assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut no_grants, "fluids.configure", "{\"preset\":\"flood\"}")).is_err()
-    assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut no_grants, "fluids.inspect", "{}")).is_err()
-    let desc_s = pe_plugin.AuthorPlugin.execute_command(ap, mut no_grants, "fluids.describe", "{}")?
+    // Real project records (`game.json` + `scenes/main.scene.json`)
+    let records = pe_codec.SortedMap.new<str>()
+    let _ = records.insert("game.json", r#"{"schema":1,"id":"demo","name":"Demo","scene":"main","seed":41,"pluginConfigs":{},"play":{"levels":{"scenes":{"intro":"main"}}}}"#)
+    let _ = records.insert("scenes/main.scene.json", r#"{"schema":1,"scene":"main","entities":[{"id":"baffle","name":"Baffle","components":{"Transform":{"translation":[0,1,0]},"PluginData":{"fluids.Collider":{"region":1,"id":5,"shape":1}}}},{"id":"tap","name":"Tap","components":{"Transform":{"translation":[0,0.5,0]},"PluginData":{"fluids.Emitter":{"region":1,"id":6,"flowM3s":0.5}}}}]}"#)
+
+    // Grant enforcement: empty grants denied BEFORE reading project records; describe needs no grant
+    assert run_author_with_records(ap, mut records, pe_plugin.GrantSet.empty(), "r1", "fluids.configure", r#"{"preset":"flood"}"#).is_err()
+    assert run_author_with_records(ap, mut records, pe_plugin.GrantSet.empty(), "r1", "fluids.inspect", "{}").is_err()
+    let .Ok((desc_s, _)) = run_author_with_records(ap, mut records, pe_plugin.GrantSet.empty(), "r1", "fluids.describe", "{}") else { assert false; return }
     let desc = parse_json_str(desc_s)?
     assert (jget(desc, "id") ?? jnull()).as_str() == .Some("fluids")
 
-    // With Read+Stage grants: configure -> inspect -> clear
-    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read).with(.Stage), "r2")
-    let cfg_s = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "fluids.configure", "{\"preset\":\"campfire\"}")?
+    // With Read+Stage grants: configure writes real game.json -> inspect reads game.json + scene -> clear removes it
+    let rw_grants = pe_plugin.GrantSet.empty().with(.Read).with(.Stage)
+    let .Ok((cfg_s, cfg_changes)) = run_author_with_records(ap, mut records, rw_grants, "r2", "fluids.configure", r#"{"preset":"campfire","level":"intro"}"#) else { assert false; return }
+    assert cfg_changes.len() == 1u64 && cfg_changes[0u64].path == "game.json"
     let cfg_r = parse_json_str(cfg_s)?
     assert j_bool(cfg_r, "detailEnabled") && j_u64(cfg_r, "regions") == 1u64
-    let insp_s = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "fluids.inspect", "{}")?
-    assert j_bool(parse_json_str(insp_s)?, "configured")
-    let clr_s = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "fluids.clear", "{}")?
+    // Verify game.json preserved unrelated fields (`id`, `play.levels`) AND wrote `pluginConfigs.fluids`
+    let saved_game = parse_json_str(records.get_cloned("game.json") ?? "")?
+    assert (jget(saved_game, "id") ?? jnull()).as_str() == .Some("demo")
+    assert jhas(jget(saved_game, "pluginConfigs") ?? jobj_empty(), "fluids")
+
+    // Unknown level rejected cleanly
+    assert run_author_with_records(ap, mut records, rw_grants, "r2", "fluids.configure", r#"{"preset":"flood","level":"missing_level"}"#).is_err()
+
+    // Inspect reads real game.json + scenes/main.scene.json and counts real entity components!
+    let .Ok((insp_s, insp_changes)) = run_author_with_records(ap, mut records, rw_grants, "r3", "fluids.inspect", "{}") else { assert false; return }
+    assert insp_changes.is_empty()
+    let insp = parse_json_str(insp_s)?
+    assert j_bool(insp, "configured") && j_bool(insp, "detailEnabled") && j_u64(insp, "regions") == 1u64
+    let comps = jget(insp, "components") ?? jobj_empty()
+    assert j_u64(comps, "colliders") == 1u64 && j_u64(comps, "emitters") == 1u64 && j_u64(comps, "domains") == 0u64
+
+    // Clear removes pluginConfigs.fluids from real game.json, and second clear fails
+    let .Ok((clr_s, clr_changes)) = run_author_with_records(ap, mut records, rw_grants, "r4", "fluids.clear", "{}") else { assert false; return }
+    assert clr_changes.len() == 1u64 && clr_changes[0u64].path == "game.json"
     assert j_bool(parse_json_str(clr_s)?, "cleared")
+    let after_clear = parse_json_str(records.get_cloned("game.json") ?? "")?
+    assert !jhas(jget(after_clear, "pluginConfigs") ?? jobj_empty(), "fluids")
+    assert run_author_with_records(ap, mut records, rw_grants, "r5", "fluids.clear", "{}").is_err()
 
     // All 9 presets compile cleanly
     for i in 0u64..9u64 {
@@ -812,6 +912,25 @@ test "author_plugin_commands_schemas_grants_and_cooker_workflows" {
         let is_detail = pname == "campfire" || pname == "blaze" || pname == "burst" || pname == "mud"
         assert jhas(jget(compiled, "allocation") ?? jobj_empty(), "detail") == is_detail
     }
+
+    // >2 detailed regions + lifted detailBricks=4096 compile cleanly (`cooker_accepts_more_than_two_detailed_regions_and_lifted_detail_bricks`)
+    let four_regs = Vec.new<std.json.Value>()
+    for i in 1u32..=4u32 {
+        let cx = (i * 5u32).to_f64()
+        four_regs.push(parse_json_str("{\"id\":\"fire_${i}\",\"solver\":\"gas3d\",\"material\":\"fire\",\"mode\":\"combined\",\"size\":[3,4,3],\"resolution\":[4,6,4],\"center\":[${cx},2,0],\"initialConcentration\":0.5,\"initialHeat\":0.7,\"detail\":{\"enabled\":true,\"share\":4}}")?)
+    }
+    let four_src = JObj.new()
+    four_src.put("schema", ju32(1u32))
+    four_src.put("name", jstr("four_fires"))
+    four_src.put("detailBricks", ju32(4096u32))
+    four_src.put("regions", jlist(move four_regs))
+    let four_args = JObj.new()
+    four_args.put("source", four_src.build())
+    let four_compiled = cook_handle("compile", four_args.build())?
+    assert j_bool(four_compiled, "ok")
+    if jget(jget(four_compiled, "allocation") ?? jobj_empty(), "detail") is .Some(.List { items }) {
+        assert items.len() == 4u64
+    } else { assert false }
 
     // Atomic JSON Pointer edit + expected SHA-256 verification + translate + invalid validate
     let created = cook_handle("create", parse_json_str("{\"preset\":\"flood\"}")?)?
@@ -1039,4 +1158,182 @@ test "wasm_session_native_harness_smoke_coarse_and_detail" {
     assert fluids_session_has_detail(hc) == 0u32
     assert hdr[6u64] == 6u32 && hdr[5u64] == 3u32
     assert fluids_session_close(hc)
+}
+
+// ============================================================================
+// 22. All 6 Real Fixture Cases from `plugins/fluids/tests/cases.json`
+// ============================================================================
+
+priv fn read_fluids_fixture(rel_path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("plugins/fluids/${rel_path}") catch {
+        _ => std.sys.Fs.read_text(rel_path) catch { _ => "" }
+    }
+}
+
+test "all_six_cases_json_fixtures_match_expected_outputs" {
+    provide { std.sys.SystemFs } {
+    let raw = read_fluids_fixture("tests/cases.json")
+    assert !raw.is_empty()
+    let parsed = parse_json_str(raw)?
+    let .List { items: cases } = parsed else { assert false; return }
+    assert cases.len() == 6u64
+
+    for ci in 0u64..cases.len() {
+        let entry = cases[ci]
+        let cobj = jget(entry, "case") ?? jobj_empty()
+        let ticks = j_u64(cobj, "ticks").to_u32()
+        let .Some(.List { items: calls }) = jget(cobj, "calls") else { assert false; return }
+        let exp_obj = jget(entry, "expect") ?? jobj_empty()
+        let .Some(.List { items: expected_methods }) = jget(exp_obj, "methods") else { assert false; return }
+        assert calls.len() == expected_methods.len()
+
+        let st = FluidsState.from_project(empty_project(), FluidsConfig.default(), 41u32)?
+        let results = Vec.with_capacity<std.json.Value>(calls.len())
+        for _ in 0u64..calls.len() { results.push(jnull()) }
+
+        for t in 1u32..=ticks {
+            // Execute all calls scheduled at tick `t` before stepping tick `t`
+            for k in 0u64..calls.len() {
+                if j_u64(calls[k], "tick").to_u32() != t { continue }
+                let method = (jget(calls[k], "method") ?? jstr("")).as_str() ?? ""
+                let args = jget(calls[k], "args") ?? jobj_empty()
+                if is_fluids_query(method) {
+                    results[k] = st.execute_query(method, args)?
+                } else {
+                    results[k] = ack_json(st.execute_command(method, args, t, .None))
+                }
+            }
+            st.step_pre_physics(.None)
+            st.step_post_physics(t, .None)
+        }
+
+        // Verify every expected field in every method result
+        for k in 0u64..expected_methods.len() {
+            let exp_res = jget(expected_methods[k], "result") ?? jobj_empty()
+            if exp_res is .Object { keys, values } {
+                let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for j in 0u64..n {
+                    let key = keys[j]
+                    let want = values[j]
+                    let .Some(got) = jget(results[k], key) else { assert false; return }
+                    match want {
+                        .Bool { value } => assert got.as_bool() == .Some(value)
+                        _ => {
+                            if want.as_f64() is .Some(wf) && got.as_f64() is .Some(gf) {
+                                assert approx_f64(gf, wf, 1.0e-3)
+                            } else {
+                                assert jequal(got, want)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    }
+}
+
+// ============================================================================
+// 23. All 66 Real `.wgsl` Shaders Disk Lockstep & All 33 Linked Shaders Audit
+// ============================================================================
+
+test "all_66_real_wgsl_files_match_disk_and_all_33_linked_shaders_are_valid" {
+    provide { std.sys.SystemFs } {
+    // 1. Every single one of the 66 embedded `.wgsl` constants matches disk byte-for-byte!
+    assert FLUIDS_WGSL_FILES.len() == 66u64
+    for i in 0u64..66u64 {
+        let (rel, embedded) = FLUIDS_WGSL_FILES[i]
+        let on_disk = read_fluids_fixture("shaders/${rel}")
+        assert !on_disk.is_empty()
+        std.test.assert_eq("shader ${rel} lockstep", embedded, on_disk)
+    }
+
+    // 2. All 30 coarse+detail linked shaders + all 3 path-tracer shaders (0 stand-ins, 0 legacy macros, 0 browser/Vulkan WGSL bugs)
+    let all = all_linked_shaders()
+    assert all.len() == 30u64
+    for i in 0u64..all.len() {
+        let (name, src) = all[i]
+        assert src.len > 1000u64
+        assert !src.contains("oe:repeat")
+        assert !src.contains("oe.screen.zw")
+        // Verify real entry points
+        let is_render = name == "resolve.wgsl" || name == "glints.wgsl" || name == "spray.wgsl"
+            || name == "detail/dim.wgsl" || name == "detail/detail.wgsl" || name == "detail/drops.wgsl"
+        if is_render {
+            assert src.contains("fn vs_main(") && src.contains("fn fs_main(")
+        } else {
+            assert src.contains("fn cs_main(")
+        }
+        // Core-linked translucent shaders embed real global.wgsl Frame + @group(1) fluids bindings
+        let is_linked = is_render || name == "integrate.wgsl" || name == "detail/march.wgsl"
+        if is_linked {
+            assert src.contains("struct Frame") && src.contains("@group(0) @binding(0)")
+            assert src.contains("@group(1) @binding(0)")
+        } else {
+            assert src.contains("@group(0) @binding(0)")
+        }
+        // Static browser & Vulkan WGSL safety checks (`pe_render`)
+        std.test.assert_eq("hidden builtins in ${name}", pe_render.find_wgsl_hidden_builtins(src).len(), 0u64)
+        std.test.assert_eq("unclear ops in ${name}", pe_render.find_wgsl_unclear_operators(src).len(), 0u64)
+        std.test.assert_eq("lost stores in ${name}", pe_render.find_wgsl_lost_stores(src).len(), 0u64)
+    }
+
+    // Path-tracer shaders: bounds, volume, surface (`cs_surface` + `cs_drops`)
+    let tb = wgsl_trace_bounds()
+    let tv = wgsl_trace_volume()
+    let ts = wgsl_trace_surface()
+    assert tb.contains("fn cs_main(") && !tb.contains("oe:repeat")
+    assert tv.contains("fn fluids_next(") && tv.contains("fn fluids_at(") && !tv.contains("oe:repeat")
+    assert ts.contains("fn cs_surface(") && ts.contains("fn cs_drops(") && !ts.contains("oe:repeat")
+    std.test.assert_eq("hidden builtins in trace/bounds", pe_render.find_wgsl_hidden_builtins(tb).len(), 0u64)
+    std.test.assert_eq("hidden builtins in trace/volume", pe_render.find_wgsl_hidden_builtins(tv).len(), 0u64)
+    std.test.assert_eq("hidden builtins in trace/surface", pe_render.find_wgsl_hidden_builtins(ts).len(), 0u64)
+    }
+}
+
+// ============================================================================
+// 24. GPU History (`history`/`resume`) & Path-Tracing (`trace.blood`) Parity
+// ============================================================================
+
+test "render_history_resume_and_path_tracing_volumes_and_liquid_meshes" {
+    let rp = FluidsRenderPlugin {}
+    let dev = pe_gpu_abi.GpuDevice.new(320u32, 180u32, 1u64)
+    dev.begin_frame()
+    let inst = pe_plugin.RenderPlugin.create(rp, mut dev)?
+    // Real WGSL shaders were uploaded into the command stream (much larger than tiny stubs!)
+    assert dev.stream.payload.len() > 100_000u64
+    assert inst.history().is_empty()
+
+    let frame = pe_plugin.FrameView.default()
+
+    // 1. Dormant trace -> empty FluidsTraced (no volumes, no meshes)
+    let dormant = FluidsState.default()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, dormant, frame)?
+    let .Some(tr0) = inst.trace(mut dev)? else { assert false; return }
+    assert tr0.volumes is .None && tr0.meshes.is_empty()
+
+    // 2. Detailed gas (`campfire`) -> 8 history resources, trace yields volume + 1 bounds dispatch, 0 meshes
+    let camp = preset_state("campfire", 41u32)?
+    step_n(mut camp, 3u32, 41u32, .None)
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, camp, frame)?
+    assert inst.keeps_history(camp)
+    assert inst.history().len() == 8u64
+    let .Some(tr_gas) = inst.trace(mut dev)? else { assert false; return }
+    let .Some(vols) = tr_gas.volumes else { assert false; return }
+    assert vols.inputs.len() == 4u64 && vols.code.contains("fn fluids_at(")
+    assert tr_gas.meshes.is_empty() && tr_gas.command_streams.len() == 1u64
+
+    // 3. Resume history with custom size reallocates DetailGpu and preserves tick
+    inst.resume(mut dev, .Some(FluidsKeptHistory { tick: 12u32, size: [4u32, 1024u32, 262_144u32] }))?
+    assert inst.history_size() == [4u32, 1024u32, 262_144u32]
+    assert inst.last_tick == .Some(12u32)
+
+    // 4. Detailed liquid (`burst`) -> trace yields volumes + liquid mesh + 3 dispatches (bounds, cs_surface, cs_drops)
+    let burst = preset_state("burst", 71u32)?
+    step_n(mut burst, 3u32, 41u32, .None)
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, burst, frame)?
+    let .Some(tr_liq) = inst.trace(mut dev)? else { assert false; return }
+    assert tr_liq.volumes is .Some(_) && tr_liq.meshes.len() == 1u64
+    assert tr_liq.meshes[0u64].most >= 400_000u32
+    assert tr_liq.command_streams.len() == 3u64
 }

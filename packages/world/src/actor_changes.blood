@@ -22,6 +22,7 @@ pub struct ActorChange {
     pub emission: Option<f32>
     pub opacity: Option<f32>
     pub sort_offset: Option<f32>
+    pub billboard: Option<Option<Billboard>> = .None
     pub roughness: Option<Option<f32>>
     pub metallic: Option<Option<f32>>
     pub wetness: Option<Option<f32>>
@@ -39,6 +40,19 @@ pub struct ActorChange {
     pub impulse: Option<[f32; 3]>
     pub force: Option<[f32; 3]>
     pub torque: Option<[f32; 3]>
+    /// Full script actor change fields (`origin/main:crates/world/src/arcade.rs::Change`).
+    pub light_json: Option<str> = .None
+    pub emitter_json: Option<str> = .None
+    pub animation_json: Option<str> = .None
+    pub materials_json: Option<str> = .None
+    pub mass: Option<f32> = .None
+    pub inertia: Option<[f32; 3]> = .None
+    pub inertia_orientation: Option<[f32; 4]> = .None
+    pub center_of_mass: Option<[f32; 3]> = .None
+    pub mass_properties: Option<MassProperties> = .None
+    pub actions: Vec<BodyAction> = Vec.new<BodyAction>()
+    pub flight_json: Option<str> = .None
+    pub navigate_json: Option<str> = .None
 }
 
 pub fn ActorChange.none() -> ActorChange {
@@ -64,6 +78,7 @@ pub fn ActorChange.take_over(mut c: ActorChange, move later: ActorChange) {
     if later.emission is .Some(v) { c.emission = .Some(v) }
     if later.opacity is .Some(v) { c.opacity = .Some(v) }
     if later.sort_offset is .Some(v) { c.sort_offset = .Some(v) }
+    if later.billboard is .Some(v) { c.billboard = .Some(v) }
     if later.roughness is .Some(v) { c.roughness = .Some(v) }
     if later.metallic is .Some(v) { c.metallic = .Some(v) }
     if later.wetness is .Some(v) { c.wetness = .Some(v) }
@@ -79,6 +94,18 @@ pub fn ActorChange.take_over(mut c: ActorChange, move later: ActorChange) {
     if later.impulse is .Some(v) { c.impulse = .Some(v) }
     if later.force is .Some(v) { c.force = .Some(v) }
     if later.torque is .Some(v) { c.torque = .Some(v) }
+    if later.light_json is .Some(v) { c.light_json = .Some(v.clone()) }
+    if later.emitter_json is .Some(v) { c.emitter_json = .Some(v.clone()) }
+    if later.animation_json is .Some(v) { c.animation_json = .Some(v.clone()) }
+    if later.materials_json is .Some(v) { c.materials_json = .Some(v.clone()) }
+    if later.mass is .Some(v) { c.mass = .Some(v) }
+    if later.inertia is .Some(v) { c.inertia = .Some(v) }
+    if later.inertia_orientation is .Some(v) { c.inertia_orientation = .Some(v) }
+    if later.center_of_mass is .Some(v) { c.center_of_mass = .Some(v) }
+    if later.mass_properties is .Some(v) { c.mass_properties = .Some(v) }
+    for i in 0u64..later.actions.len() { c.actions.push(later.actions[i].clone()) }
+    if later.flight_json is .Some(v) { c.flight_json = .Some(v.clone()) }
+    if later.navigate_json is .Some(v) { c.navigate_json = .Some(v.clone()) }
 }
 
 priv fn clone_opt_text(t: Option<str>) -> Option<str> {
@@ -89,20 +116,29 @@ pub fn ActorChange.clone_change(c: ActorChange) -> ActorChange {
     ActorChange {
         translation: c.translation, rotation: c.rotation, scale: c.scale, snap: c.snap
         visible: c.visible, section_mask: c.section_mask, tint: c.tint, emission: c.emission, opacity: c.opacity
-        sort_offset: c.sort_offset, roughness: c.roughness, metallic: c.metallic, wetness: c.wetness
+        sort_offset: c.sort_offset, billboard: c.billboard, roughness: c.roughness, metallic: c.metallic, wetness: c.wetness
         wetness_direct: c.wetness_direct, layer_blend: c.layer_blend, layer_blend_offset: c.layer_blend_offset
         clip: clone_opt_text(c.clip), seconds: c.seconds
         frame: match c.frame { .Some(f) => .Some(clone_opt_text(f)), .None => .None }
         enabled: c.enabled, velocity: c.velocity, angular_velocity: c.angular_velocity
         impulse: c.impulse, force: c.force, torque: c.torque
+        light_json: clone_opt_text(c.light_json)
+        emitter_json: clone_opt_text(c.emitter_json)
+        animation_json: clone_opt_text(c.animation_json)
+        materials_json: clone_opt_text(c.materials_json)
+        mass: c.mass, inertia: c.inertia, inertia_orientation: c.inertia_orientation
+        center_of_mass: c.center_of_mass, mass_properties: c.mass_properties
+        actions: c.actions.clone()
+        flight_json: clone_opt_text(c.flight_json)
+        navigate_json: clone_opt_text(c.navigate_json)
     }
 }
 
 /// The changes that the scripts of the running tick asked for.
 pub struct TickWishes {
     /// By the place of the actor in `sdk.actors`, each actor once.
-    priv actors: Vec<u64>
-    priv changes: Vec<ActorChange>
+    actors: Vec<u64>
+    changes: Vec<ActorChange>
     priv places: std.Map<u64, u64>
     priv camera: Option<Lens>
 }
@@ -155,11 +191,12 @@ pub fn Arcade.wish_camera(mut a: Arcade, lens: Lens) -> Result<(), str> {
 fn Arcade.carry_out_camera(mut a: Arcade) {
     a.previous_camera = a.camera
     a.camera.cut = false
-    if a.wishes.camera is .Some(lens) { a.camera = lens }
+    if !a.runtime.frozen("camera") && a.wishes.camera is .Some(lens) { a.camera = lens }
 }
 
 /// Carries out the changes of all actors in the order of their names, whoever asked first. So a
-/// run does not depend on which script ran first.
+/// run does not depend on which script ran first. Propagates parent-child `locals` transforms
+/// immediately afterwards (`origin/main:crates/world/src/arcade.rs::propagate_transforms`).
 fn Arcade.carry_out_actors(mut a: Arcade) -> Result<(), str> {
     let wishes = std.mem.replace(mut a.wishes, TickWishes.new())
     let order = Vec.with_capacity<u64>(wishes.actors.len())
@@ -169,21 +206,172 @@ fn Arcade.carry_out_actors(mut a: Arcade) -> Result<(), str> {
         names.push(a.sdk.actors[wishes.actors[i]].id.clone())
     }
     order.sort_by(|x: u64, y: u64| -> Ordering { pe_codec.cmp_str_bytes(names[x], names[y]) })
+    let snapped = std.Set.new<str>()
     for k in 0u64..order.len() {
         let i = order[k]
+        if a.runtime.locks is .Some(_) {
+            if a.runtime.frozen_actor(names[i]) || (a.runtime.frozen("physics") && a.physics.find_body_present(names[i]) is .Some(_)) { continue }
+            if a.runtime.frozen("animation") {
+                wishes.changes[i].animation_json = .None
+                wishes.changes[i].clip = .None
+                wishes.changes[i].seconds = .None
+            }
+        }
+        if wishes.changes[i].snap { let _ = snapped.insert(names[i].clone()) }
         if a.change_actor(wishes.actors[i], wishes.changes[i]) is .Err(why) {
             return .Err("actors.${names[i]}: ${why}")
+        }
+    }
+    if !a.hierarchy.is_empty() {
+        a.propagate_transforms(snapped)?
+    }
+    .Ok(())
+}
+
+/// Whether `id` has a parent in `a.hierarchy`.
+priv fn Arcade.has_parent(a: Arcade, id: str) -> bool {
+    for i in 0u64..a.hierarchy.len() {
+        if a.hierarchy[i].child == id { return true }
+    }
+    false
+}
+
+/// Propagates parent poses through `a.locals` into children in topological order
+/// (`origin/main:crates/world/src/arcade.rs::propagate_transforms`).
+pub fn Arcade.propagate_transforms(mut a: Arcade, snapped: std.Set<str>) -> Result<(), str> {
+    if a.hierarchy.is_empty() { return .Ok(()) }
+    let eff_snap = std.Set.new<str>()
+    for i in 0u64..a.hierarchy.len() {
+        let link = a.hierarchy[i]
+        if snapped.contains(link.parent) { let _ = eff_snap.insert(link.parent.clone()) }
+        if snapped.contains(link.child) { let _ = eff_snap.insert(link.child.clone()) }
+    }
+    for i in 0u64..a.hierarchy.len() {
+        let cid = a.hierarchy[i].child.clone()
+        let pid = a.hierarchy[i].parent.clone()
+        if eff_snap.contains(pid) { let _ = eff_snap.insert(cid.clone()) }
+        let parent_at: Option<Presentation> = match a.poses.get_view(pid) { .Some(p) => .Some(p.at), .None => .None }
+        let .Some(pp) = parent_at else { continue }
+        let local = match a.locals.get_view(cid) {
+            .Some(lt) => Transform { translation: lt.translation, rotation: lt.rotation, scale: lt.scale }
+            .None => Transform.default()
+        }
+        let (wt, wq, ws) = compose_world_pose(pp, local)
+        let is_snap = eff_snap.contains(cid)
+        let moved = false
+        let child_now: Option<ActorPose> = match a.poses.get_view(cid) { .Some(cp) => .Some(cp.clone_pose()), .None => .None }
+        if child_now is .Some(cp) {
+            moved = cp.at.translation != wt || cp.at.rotation != wq || cp.at.scale != ws
+            cp.at.translation = wt
+            cp.at.rotation = wq
+            cp.at.scale = ws
+            if !cp.is_valid() { return .Err("actors.${cid}: invalid propagated transform") }
+            a.poses.set(cid, move cp)
+        }
+        if a.actor_index(cid) is .Some(ai) {
+            a.sdk.actors[ai].translation = wt
+            a.sdk.actors[ai].rotation = wq
+            a.sdk.actors[ai].scale = ws
+        }
+        let (has_body, bplace) = a.physics.find_body(cid)
+        if has_body {
+            match a.physics.entries[bplace].body.kind {
+                .Kinematic => {
+                    if is_snap { a.physics.apply(cid, .Teleport { translation: wt, rotation: wq })? }
+                    else if moved { a.physics.apply(cid, .KinematicTarget { translation: wt, rotation: wq })? }
+                }
+                .Static => {
+                    if is_snap || moved { a.physics.apply(cid, .Teleport { translation: wt, rotation: wq })? }
+                }
+                .Dynamic => {
+                    if is_snap { a.physics.apply(cid, .Teleport { translation: wt, rotation: wq })? }
+                }
+            }
+        }
+        if is_snap { a.poses.jump(cid) }
+    }
+    .Ok(())
+}
+
+/// Syncs parent-child transforms after physics (`origin/main:crates/world/src/arcade.rs::sync_hierarchy_after_physics`).
+pub fn Arcade.sync_hierarchy_after_physics(mut a: Arcade) -> Result<(), str> {
+    if a.hierarchy.is_empty() { return .Ok(()) }
+    for i in 0u64..a.hierarchy.len() {
+        let cid = a.hierarchy[i].child.clone()
+        let pid = a.hierarchy[i].parent.clone()
+        let parent_at: Option<Presentation> = match a.poses.get_view(pid) { .Some(p) => .Some(p.at), .None => .None }
+        let .Some(pp) = parent_at else { continue }
+        let (has_body, bplace) = a.physics.find_body(cid)
+        let is_dyn = has_body && (a.physics.entries[bplace].body.kind is .Dynamic)
+        if is_dyn {
+            if a.poses.get_view(cid) is .Some(cp) {
+                let loc = world_to_local_transform(pp, cp.at.translation, cp.at.rotation, cp.at.scale)
+                let _ = a.locals.insert(cid.clone(), move loc)
+            }
+        } else if a.locals.get_view(cid) is .Some(lt) {
+            let local = Transform { translation: lt.translation, rotation: lt.rotation, scale: lt.scale }
+            let (wt, wq, ws) = compose_world_pose(pp, local)
+            let child_now: Option<ActorPose> = match a.poses.get_view(cid) { .Some(cp) => .Some(cp.clone_pose()), .None => .None }
+            if child_now is .Some(cp) {
+                if cp.at.translation != wt || cp.at.rotation != wq || cp.at.scale != ws {
+                    cp.at.translation = wt
+                    cp.at.rotation = wq
+                    cp.at.scale = ws
+                    if !cp.is_valid() { return .Err("actors.${cid}: invalid hierarchy transform") }
+                    a.poses.set(cid, move cp)
+                }
+            }
+            if a.actor_index(cid) is .Some(ai) {
+                a.sdk.actors[ai].translation = wt
+                a.sdk.actors[ai].rotation = wq
+                a.sdk.actors[ai].scale = ws
+            }
         }
     }
     .Ok(())
 }
 
-/// One actor: first how it looks, then its body.
-priv fn Arcade.change_actor(mut a: Arcade, actor: u64, c: ActorChange) -> Result<(), str> {
+/// One actor: first how it looks (and local transform if parented), then its body.
+fn Arcade.change_actor(mut a: Arcade, actor: u64, c: ActorChange) -> Result<(), str> {
     let id = a.sdk.actors[actor].id.clone()
+    let parented = a.has_parent(id)
+    if parented {
+        let loc = match a.locals.get_view(id) {
+            .Some(lt) => Transform { translation: lt.translation, rotation: lt.rotation, scale: lt.scale }
+            .None => Transform.default()
+        }
+        if c.rotation is .Some(r) {
+            let q = pe_math.Quat.from_xyzw(r[0u64], r[1u64], r[2u64], r[3u64])
+            if !q.is_finite() || q.length_squared() < 0.000001f32 { return .Err("degenerate quaternion") }
+            let u = q.normalize()
+            loc.rotation = [u.x, u.y, u.z, u.w]
+        }
+        if c.translation is .Some(v) {
+            if !within3(v, -100000.0f32, 100000.0f32) { return .Err("invalid local translation") }
+            loc.translation = v
+        }
+        if c.scale is .Some(v) {
+            if !within3(v, 0.0001f32, 1000.0f32) { return .Err("invalid local scale") }
+            loc.scale = v
+        }
+        let _ = a.locals.insert(id.clone(), move loc)
+    }
+
     let now: Option<ActorPose> = match a.poses.get_view(id) { .Some(p) => .Some(p.clone_pose()), .None => .None }
     let .Some(pose) = move now else { return .Err("unknown driver ${id}") }
-    pose.change(c)?
+    let pose_change = c.clone_change()
+    if parented {
+        pose_change.translation = .None
+        pose_change.rotation = .None
+        pose_change.scale = .None
+    }
+    pose.change(pose_change)?
+    if c.materials_json is .Some(mj) {
+        apply_actor_materials_json(mut a.runtime.actor_materials, id, mj)?
+    }
+    if c.flight_json is .Some(fj) {
+        let _ = a.runtime.flights.insert(id.clone(), fj.clone())
+    }
     let at = pose.at
     let visible = pose.visible
     a.poses.set(id, move pose)
@@ -194,9 +382,20 @@ priv fn Arcade.change_actor(mut a: Arcade, actor: u64, c: ActorChange) -> Result
     a.sdk.actors[actor].scale = at.scale
     a.sdk.actors[actor].visible = visible
 
+    // Build optional mass properties patch
+    let has_mass_edit = !(c.mass_properties is .None) || !(c.mass is .None) || !(c.inertia is .None)
+        || !(c.inertia_orientation is .None) || !(c.center_of_mass is .None)
+    if has_mass_edit {
+        let patch = c.mass_properties ?? MassProperties.default()
+        if c.mass is .Some(m) { patch.mass = .Some(m) }
+        if c.inertia is .Some(iv) { patch.inertia = .Some(iv) }
+        if c.inertia_orientation is .Some(iq) { patch.inertia_orientation = .Some(iq) }
+        if c.center_of_mass is .Some(cm) { patch.center_of_mass = .Some(cm) }
+        a.physics.apply(id, .MassProperties { patch })?
+    }
     if c.frame is .Some(f) { a.physics.apply(id, .Frame { frame: clone_opt_text(f) })? }
     let (has_body, place) = a.physics.find_body(id)
-    if has_body && (!(c.translation is .None) || !(c.rotation is .None)) {
+    if !parented && has_body && (!(c.translation is .None) || !(c.rotation is .None)) {
         if a.physics.entries[place].body.kind is .Kinematic && !c.snap {
             a.physics.apply(id, .KinematicTarget { translation: at.translation, rotation: at.rotation })?
         } else if c.translation is .None {
@@ -205,13 +404,16 @@ priv fn Arcade.change_actor(mut a: Arcade, actor: u64, c: ActorChange) -> Result
             a.physics.apply(id, .Teleport { translation: at.translation, rotation: at.rotation })?
         }
     }
+    for ai in 0u64..c.actions.len() {
+        a.physics.apply(id, c.actions[ai].clone())?
+    }
     if c.enabled is .Some(on) { a.physics.apply(id, .Enabled { enabled: on })? }
     if c.velocity is .Some(v) { a.physics.apply(id, .Velocity { v: v })? }
     if c.angular_velocity is .Some(v) { a.physics.apply(id, .AngularVelocity { w: v })? }
     if c.impulse is .Some(v) { a.physics.apply(id, .Impulse { v: v })? }
     if c.force is .Some(v) { a.physics.apply(id, .Force { v: v })? }
     if c.torque is .Some(v) { a.physics.apply(id, .Torque { w: v })? }
-    if c.snap { a.poses.jump(id) }
+    if !parented && c.snap { a.poses.jump(id) }
     .Ok(())
 }
 
@@ -230,6 +432,7 @@ fn ActorPose.change(mut p: ActorPose, c: ActorChange) -> Result<(), str> {
         return .Err("cannot set both layerBlend and layerBlendOffset in the same change")
     }
     if c.sort_offset is .Some(v) { p.sort_offset = v }
+    if c.billboard is .Some(v) { p.billboard = v }
     if c.roughness is .Some(v) { p.roughness = v }
     if c.metallic is .Some(v) { p.metallic = v }
     if c.wetness is .Some(v) { p.wetness = v }
@@ -243,15 +446,136 @@ fn ActorPose.change(mut p: ActorPose, c: ActorChange) -> Result<(), str> {
         p.layer_blend_offset = v
         if !(v is .None) { p.layer_blend = .None }
     }
-    // The clip that already runs goes on, a new one begins at its start
+    if c.light_json is .Some(lj) { apply_light_edit_json(mut p, lj)? }
+    if c.emitter_json is .Some(ej) { apply_emitter_edit_json(mut p, ej)? }
     let rate = p.clip_rate()
+    if c.animation_json is .Some(aj) { p.apply_animation_json(aj)? }
+    // The clip that already runs goes on, a new one begins at its start
     if c.clip is .Some(name) { p.play(name, rate) }
-    if c.seconds is .Some(v) { p.seconds = v }
+    if c.seconds is .Some(v) { p.restart_clip(v) }
     if c.visible is .Some(v) { p.visible = v }
     if c.section_mask is .Some(v) { p.section_mask = v }
     if c.emission is .Some(v) { p.emission = v }
     if c.opacity is .Some(v) { p.opacity = v }
+    if p.billboard is .Some(b) && !b.is_valid() {
+        return .Err("invalid billboard anchor, roll, sortCenter or clearance")
+    }
     if !p.is_valid() { return .Err("invalid dynamic transform, material or animation value") }
+    .Ok(())
+}
+
+priv fn apply_light_edit_json(mut p: ActorPose, json_text: str) -> Result<(), str> {
+    let .Some(l0) = p.light else { return .Err("missing Light component") }
+    let l = l0.clone_light()
+    let v = std.json.Value.parse(json_text) catch { std.json.Bad { .. } => return .Err("invalid light edit JSON") }
+    if !v.is_object() { return .Err("light edit must be an object") }
+    if v.get_view("color") is .Some(cv) {
+        let s = cv.as_str() ?? ""
+        if !valid_color(s) { return .Err("light color must be #RRGGBB") }
+        l.color = move s
+    }
+    if v.get_view("lumens") is .Some(lv) {
+        let x = (lv.as_f64() ?? -1.0).to_f32()
+        if !(x >= 0.0f32 && x <= 1000000.0f32) { return .Err("light lumens out of range") }
+        l.lumens = x
+    }
+    if v.get_view("radius") is .Some(rv) {
+        let x = (rv.as_f64() ?? -1.0).to_f32()
+        if !(x >= 0.05f32 && x <= 10000.0f32) { return .Err("light radius out of range") }
+        l.radius = x
+    }
+    if v.get_view("scattering") is .Some(sv) {
+        if sv is .Null { l.scattering = .None }
+        else {
+            let x = (sv.as_f64() ?? -1.0).to_f32()
+            if !(x >= 0.0f32 && x <= 16.0f32) { return .Err("light scattering out of range") }
+            l.scattering = .Some(x)
+        }
+    }
+    if v.get_view("spot") is .Some(spv) {
+        if spv is .Null { l.spot = .None }
+        else if spv.is_object() {
+            let cur = l.spot ?? SpotSpec { direction: [0.0f32, -1.0f32, 0.0f32], inner: 15.0f32, outer: 35.0f32 }
+            if spv.get_view("direction") is .Some(.List { items }) && items.len() == 3u64 {
+                cur.direction = [(items[0u64].as_f64() ?? 0.0).to_f32(), (items[1u64].as_f64() ?? -1.0).to_f32(), (items[2u64].as_f64() ?? 0.0).to_f32()]
+            }
+            if spv.get_view("inner") is .Some(x) { cur.inner = (x.as_f64() ?? cur.inner.to_f64()).to_f32() }
+            if spv.get_view("outer") is .Some(x) { cur.outer = (x.as_f64() ?? cur.outer.to_f64()).to_f32() }
+            l.spot = .Some(cur)
+        }
+    }
+    p.light = .Some(move l)
+    .Ok(())
+}
+
+priv fn apply_emitter_edit_json(mut p: ActorPose, json_text: str) -> Result<(), str> {
+    let .Some(e0) = p.emitter else { return .Err("missing Emitter component") }
+    let e = e0.clone()
+    let v = std.json.Value.parse(json_text) catch { std.json.Bad { .. } => return .Err("invalid emitter edit JSON") }
+    if !v.is_object() { return .Err("emitter edit must be an object") }
+    if v.get_view("color") is .Some(cv) {
+        let s = cv.as_str() ?? ""
+        if !valid_color(s) { return .Err("emitter color must be #RRGGBB") }
+        e.color = move s
+    }
+    if v.get_view("rate") is .Some(rv) {
+        let x = (rv.as_f64() ?? -1.0).to_f32()
+        if !(x >= 0.0f32 && x <= 100000.0f32) { return .Err("emitter rate out of range") }
+        e.rate = x
+    }
+    if v.get_view("size") is .Some(sv) {
+        let x = (sv.as_f64() ?? -1.0).to_f32()
+        if !(x >= 0.01f32 && x <= 100.0f32) { return .Err("emitter size out of range") }
+        e.size = x
+    }
+    if v.get_view("speed") is .Some(sv) {
+        let x = (sv.as_f64() ?? -1.0).to_f32()
+        if !(x >= 0.0f32 && x <= 100.0f32) { return .Err("emitter speed out of range") }
+        e.speed = x
+    }
+    p.emitter = .Some(move e)
+    .Ok(())
+}
+
+priv fn apply_actor_materials_json(
+    mut map: pe_codec.SortedMap<ActorMaterialSlots>,
+    actor_id: str,
+    json_text: str,
+) -> Result<(), str> {
+    let v = std.json.Value.parse(json_text) catch { std.json.Bad { .. } => return .Err("invalid materials edit JSON") }
+    let .Object { keys, values } = v else { return .Err("materials must be an object") }
+    let cur = match map.get_view(actor_id) { .Some(s) => s.clone_slots(), .None => ActorMaterialSlots { slots: pe_codec.SortedMap.new<MaterialOverride>() } }
+    for i in 0u64..keys.len() {
+        let slot = keys[i]
+        if !valid_material_slot(slot) { return .Err("invalid material slot ${slot}") }
+        if values[i] is .Null {
+            let _ = cur.slots.remove(slot)
+            continue
+        }
+        let ov = match cur.slots.get_view(slot) { .Some(existing) => existing.clone_override(), .None => MaterialOverride.default() }
+        let mv = values[i]
+        if !mv.is_object() { return .Err("material slot ${slot} must be an object or null") }
+        if mv.get_view("tint") is .Some(.List { items }) && items.len() == 3u64 {
+            ov.tint = .Some([(items[0u64].as_f64() ?? 1.0).to_f32(), (items[1u64].as_f64() ?? 1.0).to_f32(), (items[2u64].as_f64() ?? 1.0).to_f32()])
+        }
+        if mv.get_view("emission") is .Some(x) { if x.as_f64() is .Some(n) { ov.emission = .Some(n.to_f32()) } }
+        if mv.get_view("opacity") is .Some(x) { if x.as_f64() is .Some(n) { ov.opacity = .Some(n.to_f32()) } }
+        if mv.get_view("roughness") is .Some(x) { if x.as_f64() is .Some(n) { ov.roughness = .Some(n.to_f32()) } }
+        if mv.get_view("metallic") is .Some(x) { if x.as_f64() is .Some(n) { ov.metallic = .Some(n.to_f32()) } }
+        if mv.get_view("wetness") is .Some(x) { if x.as_f64() is .Some(n) { ov.wetness = .Some(n.to_f32()) } }
+        if mv.get_view("wetnessDirect") is .Some(.Bool { value }) { ov.wetness_direct = .Some(value) }
+        if mv.get_view("layerBlend") is .Some(x) { if x.as_f64() is .Some(n) { ov.layer_blend = .Some(n.to_f32()) } }
+        if mv.get_view("layerBlendOffset") is .Some(x) { if x.as_f64() is .Some(n) { ov.layer_blend_offset = .Some(n.to_f32()) } }
+        if mv.get_view("coatWeight") is .Some(x) { if x.as_f64() is .Some(n) { ov.coat_weight = .Some(n.to_f32()) } }
+        if mv.get_view("sheenWeight") is .Some(x) { if x.as_f64() is .Some(n) { ov.sheen_weight = .Some(n.to_f32()) } }
+        if mv.get_view("renderTarget") is .Some(x) { if x.as_str() is .Some(s) { ov.render_target = .Some(move s) } }
+        if mv.get_view("params") is .Some(params) {
+            if params is .Null { ov.params = pe_codec.SortedMap.new<MaterialValue>() }
+            else { edit_material_values(mut ov.params, params, "materials.${slot}.params", MaterialSchema {}, .None)? }
+        }
+        let _ = cur.slots.insert(slot.clone(), move ov)
+    }
+    let _ = map.insert(actor_id.clone(), move cur)
     .Ok(())
 }
 
@@ -269,6 +593,7 @@ priv fn ActorPose.is_valid(p: ActorPose) -> bool {
     let long = pe_math.Quat.from_xyzw(r[0u64], r[1u64], r[2u64], r[3u64]).length_squared()
     let clip_fits = match p.clip { .Some(c) => c.len() <= MAX_CLIP_NAME, .None => true }
     let offset_fits = match p.layer_blend_offset { .Some(x) => x >= -1.0f32 && x <= 1.0f32, .None => true }
+    let billboard_fits = match p.billboard { .Some(b) => b.is_valid(), .None => true }
     within3(p.at.translation, -100000.0f32, 100000.0f32) && within3(p.at.scale, 0.0001f32, 1000.0f32)
         && within3(p.tint, 0.0f32, 64.0f32)
         && p.emission >= 0.0f32 && p.emission <= 10000.0f32
@@ -276,5 +601,6 @@ priv fn ActorPose.is_valid(p: ActorPose) -> bool {
         && p.seconds >= 0.0f32 && p.seconds <= 1000000.0f32
         && p.sort_offset >= -MAX_SORT_OFFSET && p.sort_offset <= MAX_SORT_OFFSET
         && is_share(p.roughness) && is_share(p.metallic) && is_share(p.wetness) && is_share(p.layer_blend) && offset_fits
+        && billboard_fits
         && long >= 0.999f32 && long <= 1.001f32 && clip_fits
 }

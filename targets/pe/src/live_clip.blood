@@ -1,0 +1,197 @@
+/// Live clips are sampled from actual presented frames. Keep the poster,
+/// optional monitored audio and encoded delivery under the same launch stamp.
+namespace pe
+
+priv struct LiveClipArgs {
+    frames: u64
+    fps: u64
+    audio: bool
+    buses: Vec<str>
+    format: str
+}
+
+priv fn live_clip_request(a: std.json.Value) -> Result<Option<LiveClipArgs>,engine.EngineFault> {
+    let fps = engine.j_opt_u64(a,"fps",24u64)?
+    if fps < 1u64 || fps > 240u64 { return .Err(live_bad("fps must be 1..240")) }
+    let count = 0u64
+    for k in ["frames","durationMs","duration"] { if a.get_view(k) is .Some(_) { count += 1u64 } }
+    if count > 1u64 { return .Err(live_bad("choose at most one of frames, durationMs or duration")) }
+    let frames = if a.get_view("durationMs") is .Some(_) {
+        let ms = engine.j_opt_u64(a,"durationMs",0u64)?
+        if ms < 100u64 || ms > 600000u64 { return .Err(live_bad("durationMs must be 100..600000")) }
+        std.num.max(2u64,std.num.min(18000u64,(ms*fps+500u64)/1000u64))
+    } else if a.get_view("duration") is .Some(_) {
+        let sec = engine.j_opt_f64(a,"duration",0.0)
+        if !(sec >= 0.1 && sec <= 600.0) { return .Err(live_bad("duration must be 0.1..600.0 seconds")) }
+        std.num.max(2u64,std.num.min(18000u64,(sec*fps.to_f64()+0.5).to_u64()))
+    } else { engine.j_opt_u64(a,"frames",1u64)? }
+    if frames < 1u64 || frames > 18000u64 { return .Err(live_bad("live clip frames must be 1..18000")) }
+    let audio = match a.get_view("audio") {
+        .None => false
+        .Some(.Bool { value }) => value
+        _ => return .Err(live_bad("audio must be a boolean"))
+    }
+    let format = if a.get_view("format") is .Some(_) { engine.j_req_str(a,"format")? } else { "webm" }
+    if format != "webm" && format != "mp4" { return .Err(live_bad("choose webm or mp4")) }
+    if frames == 1u64 && !audio && a.get_view("format") is .None && a.get_view("buses") is .None {
+        return .Ok(.None)
+    }
+    if frames < 2u64 { return .Err(live_bad("live clip capture requires frames >= 2, durationMs or duration")) }
+    if frames > 600u64*fps { return .Err(live_bad("live clip duration cannot exceed 600 seconds")) }
+    if a.get_view("buses") is .Some(_) && !audio { return .Err(live_bad("buses requires audio: true")) }
+    let buses = engine.live_audio_buses(a)?
+    .Ok(.Some(LiveClipArgs { frames, fps, audio, buses: move buses, format: move format }))
+}
+
+priv struct LiveClipSound {
+    frames: u64
+    samples: u64
+    rate: u64
+    wav: Vec<u8>
+    analysis: std.json.Value
+}
+
+priv fn live_clip_sound(
+    home: str, dir: str, cfg: LiveClipArgs, mut out: std.json.Value,
+) -> Result<Option<LiveClipSound>,engine.EngineFault> needs { std.sys.Fs, std.sys.Clock } {
+    if !cfg.audio { return .Ok(.None) }
+    let audio = live_field(out,"audioCapture")
+    if !engine.j_opt_bool(audio,"available",false) {
+        let reason = engine.j_opt_str(audio,"unavailable") ?? "Live audio unavailable"
+        cli_set_member(mut out,"audioUnavailable",cli_text(reason))
+        return .Ok(.None)
+    }
+    let rate = engine.j_opt_u64(audio,"sampleRate",0u64)?
+    let frames = engine.j_opt_u64(audio,"frames",0u64)?
+    if rate < 8000u64 || rate > 192000u64 || frames < 1u64 || frames > rate*610u64 {
+        return .Err(live_bad("invalid live audio capture dimensions"))
+    }
+    let raw = std.sys.Fs.read("${dir}/audio.f32") catch { _ => return .Err(live_bad("missing live audio samples")) }
+    if raw.len() != frames*8u64 { return .Err(live_bad("incomplete live audio PCM")) }
+    let mix = engine.measure_live_mix(home,raw.view_of(),rate.to_u32(),false)?
+    let samples = (cfg.frames*48000u64+cfg.fps/2u64)/cfg.fps
+    let wav = engine.resample_stereo_wav(mix.samples.view_of(),rate.to_u32(),samples)?
+    engine.validate_wav_48k_stereo(wav.view_of(),samples)?
+    std.sys.Fs.write("${dir}/mix.wav",wav) catch { _ => return .Err(live_bad("cannot stage live audio mix")) }
+    .Ok(.Some(LiveClipSound { frames, samples, rate, wav: move wav, analysis: move mix.report }))
+}
+
+priv struct LiveClipMedia {
+    poster: Vec<u8>
+    video: Vec<u8>
+    sound: Option<LiveClipSound>
+    encoding: std.json.Value
+    width: u32
+    height: u32
+}
+
+priv fn live_clip_encode(
+    home: str, dir: str, cfg: LiveClipArgs, mut out: std.json.Value,
+) -> Result<LiveClipMedia,engine.EngineFault> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let poster = std.sys.Fs.read("${dir}/png/000000.png") catch { _ => return .Err(live_bad("missing first live frame")) }
+    let .Some((w,h)) = engine.read_png_dimensions(poster.view_of()) else { return .Err(live_bad("host wrote an invalid live frame")) }
+    if w < 64u32 || w > 16384u32 || h < 64u32 || h > 16384u32 { return .Err(live_bad("unsupported live frame dimensions")) }
+    for i in 1u64..cfg.frames {
+        let frame = std.sys.Fs.read("${dir}/png/${engine.clip_frame_filename(i.to_u32())}") catch {
+            _ => return .Err(live_bad("missing live clip frame ${i}"))
+        }
+        if engine.read_png_dimensions(frame.view_of()) != .Some((w,h)) {
+            return .Err(live_bad("live frame ${i} is invalid or changed dimensions during capture"))
+        }
+    }
+    let sound = live_clip_sound(home,dir,cfg,mut out)?
+    let mp4 = cfg.format == "mp4"
+    let spec = engine.ClipSpec {
+        input_dir: dir.clone()
+        format: cfg.format.clone()
+        width: if mp4 { w-w%2u32 } else { w }
+        height: if mp4 { h-h%2u32 } else { h }
+        source_width: w
+        source_height: h
+        frames: cfg.frames
+        start: 0u32
+        fps: [cfg.fps.to_u32(),1u32]
+        audio_samples: if sound is .Some(s) { .Some(s.samples) } else { .None }
+    }
+    let path = "${dir}/delivery.${cfg.format}"
+    let encoded = engine.encode_clip_delivery(spec,path)?
+    let encoding = engine.parse_json_obj(encoded.to_json())?
+    let codec = live_field(encoding,"video")
+    cli_set_member(mut encoding,"codec",move codec)
+    let video = std.sys.Fs.read(path) catch { _ => return .Err(live_bad("missing live delivery clip")) }
+    .Ok(LiveClipMedia { poster: move poster, video: move video, sound: move sound, encoding: move encoding, width: w, height: h })
+}
+
+priv fn live_clip_capture(
+    pdir: str, mut svc: engine.EngineService, mut db: Option<engine.SqliteProjectStore>, home: str,
+    rec: LiveGameDiskRecord, args: std.json.Value, cfg: LiveClipArgs,
+) -> Result<std.json.Value,engine.EngineFault>
+needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    let parent = "${live_build_root(svc)}/.engine/work"
+    std.sys.Fs.make_dir_all(parent) catch { _ => return .Err(live_bad("cannot create live workspace")) }
+    let dir = "${parent}/liveclip_${new_random_hex()?}"
+    std.sys.Fs.create_dir_mode(dir,448u32) catch { _ => return .Err(live_bad("cannot create live clip folder")) }
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    std.sys.Fs.create_dir_mode("${dir}/png",448u32) catch { _ => return .Err(live_bad("cannot create frame folder")) }
+    let req = args.clone()
+    cli_set_member(mut req,"frames",std.json.Value.from_u64(cfg.frames))
+    cli_set_member(mut req,"fps",std.json.Value.from_u64(cfg.fps))
+    cli_set_member(mut req,"audio",.Bool { value: cfg.audio })
+    cli_set_member(mut req,"buses",live_strings(cfg.buses.view_of()))
+    cli_set_member(mut req,"work",cli_text(dir))
+    // No project writes take place during the capture or encoding. In
+    // particular, the editable host remains able to publish normal hand edits.
+    let held = db is .Some(_)
+    live_unlock(mut db,mut svc)?
+    let seen = live_request(rec,"captureClip",live_encoded(req),900000u64)
+    let result = match move seen {
+        .Err(e) => {
+            if held { reacquire_direct_db(pdir,mut db,mut svc)? }
+            return .Err(e)
+        }
+        .Ok(observation) => move observation
+    }
+    let encoded = live_clip_encode(home,dir,cfg,mut result)
+    if held { reacquire_direct_db(pdir,mut db,mut svc)? }
+    let media = encoded?
+    let stamp = live_field(result,"stamp")
+    let last = live_field(live_field(result,"lastStamp"),"tick")
+    let meta = live_stamp_meta(rec,stamp,"WebGPU live output")?
+    cli_set_member(mut meta,"lastTick",last.clone())
+    cli_set_member(mut meta,"width",std.json.Value.from_u64(media.width.to_u64()))
+    cli_set_member(mut meta,"height",std.json.Value.from_u64(media.height.to_u64()))
+    cli_set_member(mut meta,"frames",std.json.Value.from_u64(cfg.frames))
+    cli_set_member(mut meta,"fps",std.json.Value.from_u64(cfg.fps))
+    live_attach_frame(mut svc,rec,media.poster,meta,mut result)?
+    let has_audio = media.sound is .Some(_)
+    if media.sound is .Some(sound) {
+        let info = std.json.object()
+        info.push("source",cli_text("live Web Audio game mix"))
+        info.push("instance",cli_text(rec.instance))
+        info.push("build",cli_text(rec.build))
+        info.push("revision",cli_text(rec.revision))
+        info.push("rate",std.json.Value.from_u64(48000u64))
+        info.push("sourceRate",std.json.Value.from_u64(sound.rate))
+        info.push("capturedFrames",std.json.Value.from_u64(sound.frames))
+        info.push("samples",std.json.Value.from_u64(sound.samples))
+        info.push("channels",std.json.Value.from_u64(2u64))
+        info.push("buses",live_strings(cfg.buses.view_of()))
+        info.push("tick",live_field(stamp,"tick"))
+        info.push("lastTick",last)
+        let (audio,path) = live_preview_file(mut svc,rec.revision,"audio/wav",sound.wav,info.finish())?
+        cli_set_member(mut result,"audioArtifact",move audio)
+        cli_set_member(mut result,"audioPath",cli_text(path))
+        cli_set_member(mut result,"audioAnalysis",sound.analysis.clone())
+    }
+    cli_set_member(mut meta,"format",cli_text(cfg.format))
+    cli_set_member(mut meta,"hasAudio",.Bool { value: has_audio })
+    cli_set_member(mut meta,"encoding",media.encoding.clone())
+    let (video,path) = live_preview_file(mut svc,rec.revision,"video/${cfg.format}",media.video,meta)?
+    cli_set_member(mut result,"video",move video)
+    cli_set_member(mut result,"videoPath",cli_text(path))
+    cli_set_member(mut result,"format",cli_text(cfg.format))
+    cli_set_member(mut result,"hasAudio",.Bool { value: has_audio })
+    cli_set_member(mut result,"duration",std.json.Value.from_f64(cfg.frames.to_f64()/cfg.fps.to_f64()))
+    cli_set_member(mut result,"encoding",move media.encoding)
+    .Ok(move result)
+}

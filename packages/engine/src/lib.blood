@@ -40,8 +40,10 @@ pub fn EngineFault.clone_fault(f: EngineFault) -> EngineFault {
 }
 
 /// Encodes `f` as a standard engine error envelope (`{"ok":false,"operation":...,"code":...,"message":...,"detail":...}`).
+/// Also promotes non-reserved top-level fields from `detail_json` (such as `"issues"` on `validation_failed`)
+/// to match `origin/main`'s error envelope while preserving `"detail"` for backwards compatibility.
 pub fn EngineFault.to_envelope_json(f: EngineFault, op: str) -> str {
-    let jb = JsonOut.with_capacity(256u64)
+    let jb = JsonOut.with_capacity(256u64 + f.detail_json.len())
     jb.push_raw("{\"ok\":false,\"operation\":")
     jb.push_str(op)
     jb.push_raw(",\"code\":")
@@ -50,6 +52,18 @@ pub fn EngineFault.to_envelope_json(f: EngineFault, op: str) -> str {
     jb.push_str(f.message)
     jb.push_raw(",\"detail\":")
     jb.push_raw(if f.detail_json.len() > 0u64 { f.detail_json } else { "{}" })
+    if f.detail_json.len() > 2u64 {
+        if (try std.json.Value.parse(f.detail_json)) is .Ok(.Object { keys, values }) {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if k == "ok" || k == "operation" || k == "code" || k == "message" || k == "detail" { continue }
+                jb.push_byte(44u8)
+                jb.push_str(k)
+                jb.push_byte(58u8)
+                jb.push_raw(std.json.encode<std.json.Value>(values[i]))
+            }
+        }
+    }
     jb.push_byte(125u8)
     jb.into_str()
 }

@@ -1,0 +1,54 @@
+namespace pe_player_desktop
+
+/// Presentation state belongs to the graphics device, independent of cloned
+/// gameplay snapshots. A level transition starts a new solver history.
+struct DesktopEffects {
+    restart: bool = true
+    fluids: pe_fluids.FluidsPresentation = pe_fluids.FluidsPresentation {}
+}
+
+fn DesktopEffects.draw_stage(
+    mut e: DesktopEffects, mut stage: pe_stage.RunningScene, mut k: pe_render.Keeper,
+    a: world.Arcade, alpha: f32, camera: world.Lens, chosen: bool, reduced: bool,
+    plugins: Option<view pe_stock.DesktopPluginSet>,
+) -> Result<gpu.Fence, str> {
+    if plugins is .Some(set) && desktop_visible_fluids(set) is .Some(sim) {
+        e.fluids.prepare(mut k, stage.painter, stage.picture, sim, alpha, e.restart)?
+        let sent = stage.draw_with_stages(mut k, a, alpha,
+            { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder =>
+                e.fluids.encode(point, ctx, mut enc)
+            }, .Some(camera), chosen, reduced)?
+        e.fluids.check()?
+        e.restart = false
+        return .Ok(sent)
+    }
+    e.restart = true
+    stage.draw_lens(mut k, a, alpha, .Some(camera), chosen, reduced)
+}
+
+fn DesktopEffects.draw_picture(
+    mut e: DesktopEffects, mut painter: pe_render.Painter, mut k: pe_render.Keeper,
+    picture: pe_render.Picture, onset: pe_render.Onset, alpha: f32, plugins: Option<view pe_stock.DesktopPluginSet>,
+) -> Result<gpu.Fence, str> {
+    if plugins is .Some(set) && desktop_visible_fluids(set) is .Some(sim) {
+        e.fluids.prepare(mut k, painter, picture, sim, alpha, e.restart)?
+        let sent = painter.next_with_stages(mut k, picture, onset,
+            { point: pe_plugin.RenderStage, ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder =>
+                e.fluids.encode(point, ctx, mut enc)
+            })?
+        e.fluids.check()?
+        e.restart = false
+        return .Ok(sent)
+    }
+    e.restart = true
+    painter.next(mut k, picture, onset)
+}
+
+fn desktop_visible_fluids(plugins: pe_stock.DesktopPluginSet) -> Option<view pe_fluids.FluidsState> {
+    if !plugins.slots.is_empty() && plugins.slots[0u64].fluids is .Some(sim) {
+        if sim.fluids.has_detail_active || sim.fluids.has_coarse_visible {
+            return .Some(sim.fluids)
+        }
+    }
+    .None
+}

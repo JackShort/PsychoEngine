@@ -1,0 +1,251 @@
+/// Attribute-aware simplification queue shared by model.levels, the VMD
+/// cooker and glTF export. Entries become stale when either endpoint moves.
+/// Re-evaluate against the evolving surface before accepting a contraction.
+namespace pe_modeler
+
+@derive(Copy,Eq)
+priv struct LevelEdge {
+    u:u32
+    v:u32
+    stamp:[u32;2]
+    cost:f64
+}
+
+priv fn level_before(a:LevelEdge,b:LevelEdge)->bool {
+    a.cost<b.cost || (a.cost==b.cost && (a.u<b.u || a.u==b.u && a.v<b.v))
+}
+
+priv fn level_push(mut heap:Vec<LevelEdge>,item:LevelEdge) {
+    let i=heap.len()
+    heap.push(item)
+    while i>0 {
+        let up=(i-1)/2
+        if !level_before(item,heap[up]) {break}
+        heap[i]=heap[up]
+        i=up
+    }
+    heap[i]=item
+}
+
+priv fn level_pop(mut heap:Vec<LevelEdge>)->Option<LevelEdge> {
+    if heap.is_empty() {return .None}
+    let top=heap[0]
+    let last=heap.pop() catch {_=>return .None}
+    if !heap.is_empty() {
+        let i=0u64
+        while i*2+1<heap.len() {
+            let lower=i*2+1
+            if lower+1<heap.len() && level_before(heap[lower+1],heap[lower]) {lower+=1}
+            if !level_before(heap[lower],last) {break}
+            heap[i]=heap[lower]
+            i=lower
+        }
+        heap[i]=last
+    }
+    .Some(top)
+}
+
+priv fn level_offer(mut queue:Vec<LevelEdge>,w:LevelsWeb,u:u32,v:u32) {
+    if w.plan(u,v) is .Some(plan) {
+        level_push(mut queue,LevelEdge{u,v,stamp:[w.stamp[u.to_u64()],w.stamp[v.to_u64()]],cost:kernel.max(plan.cost,0.0)})
+    }
+}
+
+priv fn level_shape(c:[DVec3;3])->f64 {
+    let sides=kernel.distance_squared(c[0],c[1])+kernel.distance_squared(c[1],c[2])+kernel.distance_squared(c[0],c[2])
+    2.0*std.f64.sqrt(3.0)*tri_cross(c).length()/kernel.max(1.0e-300,sides)
+}
+
+priv fn level_rim(w:LevelsWeb,p:u32)->bool {
+    for q in w.next(p) {if w.sides(p,q).len()==1 {return true}}
+    false
+}
+
+priv fn level_uv(v:LevelsValues,at:DVec3,set:u64)->DVec2 {
+    let x=0.0
+    let y=0.0
+    for (id,value) in v.eval(at) {
+        if id==LEVELS_ATTR_UV+set.to_u32()*2u32 {x=value}
+        if id==LEVELS_ATTR_UV+set.to_u32()*2u32+1u32 {y=value}
+    }
+    DVec2.new(x,y)
+}
+
+priv fn level_orientation(v:[DVec2;3])->f64 {
+    let p=v[1]-v[0]
+    let q=v[2]-v[0]
+    p.x*q.y-p.y*q.x
+}
+
+/// Reject topology changes that leave an open rim pinched shut, inverted
+/// faces, overlapping back-to-back triangles, or a texture island inside out.
+priv fn level_sound(w:LevelsWeb,plan:LevelsPlan,sides:[u32])->Option<f64> {
+    if sides.is_empty() || sides.len()>2 || !w.spares(sides) {return .None}
+    let u=plan.kept
+    let v=plan.gone
+    let loops=w.loops(u,v,sides)
+    if !loops.is_empty() {
+        if sides.len()!=2 || loops.len()>4 || w.stuck[u.to_u64()] || level_rim(w,u) || level_rim(w,v) {return .None}
+        for p in loops {
+            if w.stuck[p.to_u64()] || level_rim(w,p) || w.sides(u,p).len()!=2 || w.sides(v,p).len()!=2 {return .None}
+        }
+    }
+    if sides.len()==2 && level_rim(w,u) && level_rim(w,v) {return .None}
+    let groups=wedge_groups(w.pairs(u,v,sides))
+    let remaining=Vec.new<(u32,u32,u32)>()
+    let extra=1.0f64
+    for p in [u,v] {
+        for t in w.around[p.to_u64()] {
+            if slice_contains_u32(sides,t) {continue}
+            let .Some(k)=w.corner(t,p) else {continue}
+            let points=w.ids(t)
+            for i in 0..3 {if points[i]==v {points[i]=u}}
+            let a=std.num.min(points[0],std.num.min(points[1],points[2]))
+            let c=std.num.max(points[0],std.num.max(points[1],points[2]))
+            let b=points[0]^points[1]^points[2]^a^c
+            if remaining.contains((a,b,c)) {return .None}
+            remaining.push((a,b,c))
+            let was=w.place(t)
+            let now=was
+            now[k]=plan.at
+            let turn=kernel.normalize_or(tri_cross(was),DVec3.ZERO).dot(kernel.normalize_or(tri_cross(now),DVec3.ZERO))
+            let old=level_shape(was)
+            let new=level_shape(now)
+            if new>0.02 && old>0.02 && turn<=0.0 {return .None}
+            if (turn<0.3 && old>0.001) || new<kernel.min(0.2,old*0.9) {extra=9.0}
+            if w.mesh.uvs.is_empty() {continue}
+            let tri=w.triangles[t.to_u64()]
+            let merged=LevelsValues.empty()
+            let joined=false
+            for g in groups {
+                if !g.contains(tri[k]) {continue}
+                joined=true
+                for wedge in g {merged.join(w.values[wedge.to_u64()])}
+            }
+            if !joined {merged.join(w.values[tri[k].to_u64()])}
+            for set in 0..w.mesh.uvs.len() {
+                let uv=[DVec2.ZERO;3]
+                for i in 0..3 {
+                    let cw=tri[i].to_u64()
+                    uv[i]=level_uv(w.values[cw],w.points[w.point[cw].to_u64()],set)
+                }
+                let x=level_orientation(uv)
+                uv[k]=level_uv(merged,plan.at,set)
+                let y=level_orientation(uv)
+                let span=w.metres[set]*w.costs.texture
+                if std.f64.abs(x)>1.0e-9*span*span && x*y<=0.0 {return .None}
+            }
+        }
+    }
+    if remaining.len()>2 || sides.len()==1 && !remaining.is_empty() {.Some(extra)} else {.None}
+}
+
+/// Carry old vertices and representative points forward so many individually
+/// cheap steps cannot drift away from the original surface.
+priv fn level_error(w:LevelsWeb,plan:LevelsPlan,sides:[u32])->(f64,Vec<(u32,Vec<LevelsWitness>)>) {
+    let left=Vec.new<(u32,[DVec3;3])>()
+    let old=Vec.new<LevelsWitness>()
+    let areas=Map.new<u32,f64>()
+    for p in [plan.kept,plan.gone] {
+        for t in w.around[p.to_u64()] {
+            let .Some(k)=w.corner(t,p) else {continue}
+            let twice=slice_contains_u32(sides,t)
+            if !twice || p==plan.kept {
+                for witness in w.witnesses[t.to_u64()] {old.push(witness)}
+                let kind=w.kind(t)
+                let area=areas.get_cloned(kind) ?? 0.0
+                areas.insert(kind,area+tri_cross(w.place(t)).length()*0.5)
+            }
+            if !twice {
+                let c=w.place(t)
+                c[k]=plan.at
+                left.push((t,c))
+            }
+        }
+    }
+    let rows=[Vec.new<LevelsWitness>() for _ in left]
+    let kinds=[w.kind(item.0) for item in left]
+    let most=0.0
+    for witness in old {
+        let at=kernel.single.wide(witness.at)
+        let kept=witness.kind!=LEVELS_NONE && kinds.contains(witness.kind)
+        let nearest=left.len()
+        let far=std.f64.INFINITY
+        for i in 0..left.len() {
+            if kept && kinds[i]!=witness.kind {continue}
+            let off=kernel.distance_squared(at,kernel.check.closest(at,left[i].1).point)
+            if off<far {far=off;nearest=i}
+        }
+        if nearest==left.len() {continue}
+        if witness.kind!=LEVELS_NONE && !kept {far=kernel.max(far,areas.get_cloned(witness.kind) ?? 0.0)}
+        most=kernel.max(most,far)
+        rows[nearest].push(LevelsWitness{at:witness.at,far:far.to_f32(),kind:if kept {witness.kind} else {LEVELS_NONE}})
+    }
+    let result=Vec.new<(u32,Vec<LevelsWitness>)>()
+    for i in 0..rows.len() {
+        let list=rows[i].clone()
+        if list.len()>32 {
+            list.sort_by(|a:LevelsWitness,b:LevelsWitness|->Ordering{if a.far>b.far {.Less} else if a.far<b.far {.Greater} else {.Equal}})
+            let step=(list.len()-16+15)/16
+            let index=16u64
+            let n=16u64
+            while index<list.len() {list[n]=list[index];index+=step;n+=1}
+            list.truncate(n)
+        }
+        result.push((left[i].0,move list))
+    }
+    (most,move result)
+}
+
+priv fn level_pending(w:LevelsWeb)->Vec<LevelEdge> {
+    let queue=Vec.new<LevelEdge>()
+    for k in 0..w.points.len() {
+        let p=k.to_u32()
+        for q in w.next(p) {if p<q {level_offer(mut queue,w,p,q)}}
+    }
+    queue
+}
+
+priv fn level_reduce(mut w:LevelsWeb,most:u64,error:f64)->f64 {
+    let queue=level_pending(w)
+    level_continue(mut w,mut queue,most,error)
+}
+
+priv fn level_continue(mut w:LevelsWeb,mut queue:Vec<LevelEdge>,most:u64,error:f64)->f64 {
+    let spent=0.0
+    let parked=Vec.new<(u32,u32)>()
+    let again=0.0
+    while w.live>most {
+        let next=if queue.is_empty() {std.f64.INFINITY} else {queue[0].cost}
+        if next>again && !parked.is_empty() {
+            again=kernel.max(1.0e-18,kernel.max(next,spent)*2.0)
+            for edge in parked {level_offer(mut queue,w,edge.0,edge.1)}
+            parked.clear()
+            continue
+        }
+        let .Some(edge)=level_pop(mut queue) else {break}
+        if edge.cost>error*error {level_push(mut queue,edge);break}
+        if w.stamp[edge.u.to_u64()]!=edge.stamp[0] || w.stamp[edge.v.to_u64()]!=edge.stamp[1] {continue}
+        let .Some(plan)=w.plan(edge.u,edge.v) else {continue}
+        let sides=w.sides(plan.kept,plan.gone)
+        if sides.is_empty() {continue}
+        let .Some(extra)=level_sound(w,plan,sides) else {parked.push((edge.u,edge.v));continue}
+        let (deviation,witnesses)=level_error(w,plan,sides)
+        let real=(plan.cost+deviation)*extra
+        if real>error*error || real>edge.cost*1.0001 && !queue.is_empty() && queue[0].cost<real {
+            let more=edge
+            more.cost=real
+            level_push(mut queue,more)
+            continue
+        }
+        if level_tangles(w,plan,sides) {parked.push((edge.u,edge.v));continue}
+        spent=kernel.max(spent,kernel.max(real,edge.cost))
+        if again==std.f64.INFINITY {again=spent*2.0}
+        let changed=w.apply(plan,move witnesses)
+        for p in changed {
+            for q in w.next(p) {level_offer(mut queue,w,std.num.min(p,q),std.num.max(p,q))}
+        }
+    }
+    for edge in parked {level_offer(mut queue,w,edge.0,edge.1)}
+    std.f64.sqrt(spent)
+}

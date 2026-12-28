@@ -393,14 +393,27 @@ fn collide_depth_buffer(pos:vec3f,vel:vec3f,radius:f32,dt:f32)->BvhHit{
     return res;
 }
 
+
+
 fn find_emitter_for_primary(gid:u32)->u32{
-    let count=sim_params.offsets.y;
-    for(var i=0u;i<count;i=i+1u){
-        let first=sim_emitters[i].slot_info.x;
-        let cap=sim_emitters[i].slot_info.y;
-        if gid>=first&&gid<first+cap{return i;}
+    var low=0u;
+    var high=sim_params.offsets.y;
+    while high-low>1u{
+        let middle=(low+high)/2u;
+        if sim_emitters[middle].slot_info.x<=gid{low=middle;}else{high=middle;}
     }
-    return 0u;
+    return low;
+}
+
+
+
+
+fn primary_owner(pid:u32,hint:u32)->u32{
+    if hint<sim_params.offsets.y{
+        let slots=sim_emitters[hint].slot_info;
+        if pid>=slots.x&&pid-slots.x<slots.y{return hint;}
+    }
+    return find_emitter_for_primary(pid);
 }
 
 
@@ -411,6 +424,16 @@ fn sheet_sprite(s:Sheet,kind:u32,center:vec3f,radius:f32,color:vec4f,age:f32,lif
 }
 
 fn size_draw(seed:u32,spread:f32)->f32{return 1.+spread*noise3_id(seed+9u).x;}
+
+
+
+
+fn near_fade(depth:f32,radius:f32,row:u32)->f32{
+    let edge=max(camera_near(),radius);
+    var width=2.*radius;
+    if row>0u&&!sheet_flag(sheets.at[row-1u],SHEET_GAS){width=radius;}
+    return smoothstep(edge,edge+max(width,.0001),depth);
+}
 fn sprite_visible(center:vec3f,radius:f32,aspect:f32,opacity:f32)->bool{
     let clip=f.clip*vec4f(center,1.);
     let margin=radius*max(1.,aspect)*2.*f.lens.x/max(f.screen.xy,vec2f(1.));
@@ -555,8 +578,8 @@ fn emit_particles(@builtin(workgroup_id) group_id:vec3u,@builtin(local_invocatio
         fade=sheet_fade(sheets.at[row-1u],relative);
         reach=sheets.at[row-1u].play.w;
     }
-    let opacity=tint_color.a*fade*sat(1.-src.response.z*f.weather.z);
     let clip=f.clip*vec4f(center,1.);
+    let opacity=tint_color.a*fade*sat(1.-src.response.z*f.weather.z)*near_fade(clip.w,radius,row);
     let margin=radius*reach*2.*f.lens.x/f.screen.xy;
     atomicAdd(&stats.evaluated,1u);
     var visible=clip.w>max(camera_near(),radius)&&clip.z>=0.&&clip.z<=clip.w&&
@@ -664,7 +687,8 @@ fn simulate_sub_particles(@builtin(global_invocation_id) gid:vec3u){
 fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     let pid=gid.x;
     if pid>=sim_params.counts.x{return;}
-    let em_idx=find_emitter_for_primary(pid);
+    var st=state_in[pid];
+    let em_idx=primary_owner(pid,st.state_meta.x);
     let em=sim_emitters[em_idx];
     let local_slot=pid-em.slot_info.x;
     let flags=em.ribbon_info.w;
@@ -681,7 +705,6 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
 
 
 
-    var st=state_in[pid];
     let just_spawned=(st.state_meta.z&PARTICLE_FLAG_BORN)!=0u;
     if (do_reset||(flags&SIM_FLAG_CLEAR)!=0u)&&!just_spawned{
         st=ParticleState(vec4f(em.origin_life.xyz,-1.),vec4f(0.,0.,0.,1.),vec4f(0.),vec4u(em_idx,0u,0u,local_slot),vec4f(0.));
@@ -837,6 +860,9 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     var fade=smoothstep(0.,.04,rel)*(1.-smoothstep(.66,1.,rel));
     if row>0u{fade=sheet_fade(sheets.at[row-1u],rel);}
     let shown=select(0.,1.,alive&&enabled);
+    if ribbon_segs==0u{
+        fade*=near_fade((f.clip*vec4f(pos,1.)).w,radius,row);
+    }
     let opacity=st.color_alpha.a*fade*sat(1.-em.accel_rain.w*f.weather.z)*shown;
     atomicAdd(&stats.evaluated,1u);
 
@@ -947,82 +973,92 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
 pub const WGSL_PARTICLE_GATHER: str = r#"
 
 
-
 struct Simulated{pos:vec4f,color:vec4f,shape:vec4f}
 @group(0) @binding(2) var<storage,read> sprites:array<Simulated>;
-@group(0) @binding(11) var<storage,read> ranks:array<vec2u>;
+@group(0) @binding(11) var<storage,read_write> ranks:array<vec2u>;
 @group(0) @binding(13) var<storage,read_write> drawn:array<Simulated>;
 
 @group(0) @binding(14) var<storage,read_write> stretches:array<vec2u>;
-
-@group(0) @binding(15) var<storage,read_write> arguments:array<u32,4>;
+@group(0) @binding(15) var<storage,read_write> arguments:array<u32,5>;
 const LANES:u32=256u;
 
 const STRETCH:u32=1024u;
 const EACH:u32=4u;
-var<workgroup> taken:array<atomic<u32>,32>;
-fn is_taken(n:u32)->bool{
-    return sprites[n].pos.w>0.&&sprites[n].color.w>0.&&u32(sprites[n].shape.x)<(1u<<SHEET_SHIFT);
-}
-
-fn look(group:u32,lane:u32)->u32{
-    var own=0u;
+const WORDS:u32=32u;
+var<workgroup> taken:array<atomic<u32>,64>;
+fn look(group:u32,lane:u32)->vec2u{
+    var own=vec2u(0u);
     for(var k=0u;k<EACH;k++){
         let n=group*STRETCH+lane*EACH+k;
-        if n<sheets.head.w&&is_taken(n){own|=1u<<k;}
+        if n>=sheets.head.w{break;}
+        if sprites[n].pos.w>0.&&sprites[n].color.w>0.{
+            if u32(sprites[n].shape.x)<(1u<<SHEET_SHIFT){own.x|=1u<<k;}
+            else{own.y|=1u<<k;}
+        }
     }
     return own;
 }
 @compute @workgroup_size(256)
 fn tally(@builtin(local_invocation_index) lane:u32,@builtin(workgroup_id) group:vec3u){
     let own=look(group.x,lane);
-    if own!=0u{atomicAdd(&taken[0],countOneBits(own));}
+    if own.x!=0u{atomicAdd(&taken[0],countOneBits(own.x));}
+    if own.y!=0u{atomicAdd(&taken[1],countOneBits(own.y));}
     workgroupBarrier();
-    if lane==0u{stretches[group.x]=vec2u(atomicLoad(&taken[0]),0u);}
+    if lane==0u{stretches[group.x]=vec2u(atomicLoad(&taken[0]),atomicLoad(&taken[1]));}
 }
-var<workgroup> sums:array<u32,LANES>;
+var<workgroup> sums:array<vec2u,LANES>;
 var<workgroup> sheet_count:u32;
 @compute @workgroup_size(256)
 fn place(@builtin(local_invocation_index) lane:u32){
     let count=(sheets.head.w+STRETCH-1u)/STRETCH;
     let each=(count+LANES-1u)/LANES;
     let end=min(count,(lane+1u)*each);
-    var own=0u;
-    for(var n=lane*each;n<end;n++){own+=stretches[n].x;}
+    var own=vec2u(0u);
+    for(var n=lane*each;n<end;n++){own+=stretches[n];}
     sums[lane]=own;
-    if lane==0u{
-
-        var low=0u;
-        var high=sheets.head.y;
-        while low<high{
-            let middle=(low+high)/2u;
-            if ranks[middle].x==0xffffffffu{high=middle;}else{low=middle+1u;}
-        }
-        sheet_count=low;
+    workgroupBarrier();
+    var prefix=vec2u(0u);
+    for(var n=0u;n<lane;n++){prefix+=sums[n];}
+    if lane==LANES-1u{
+        let total=prefix+own;
+        sheet_count=min(total.y,sheets.head.y);
+        arguments=array<u32,5>(6u,total.x+sheet_count,0u,0u,0u);
     }
     workgroupBarrier();
-    var next=sheet_count;
-    for(var n=0u;n<lane;n++){next+=sums[n];}
+    var next=prefix+vec2u(sheet_count,0u);
     for(var n=lane*each;n<end;n++){
-        stretches[n].y=next;
-        next+=stretches[n].x;
+        let size=stretches[n];
+        stretches[n]=next;
+        next+=size;
     }
-    if lane==LANES-1u{arguments=array<u32,4>(6u,next,0u,0u);}
+}
+fn preceding(base:u32,word:u32,bit:u32)->u32{
+    var count=countOneBits(atomicLoad(&taken[base+word])&((1u<<bit)-1u));
+    for(var w=0u;w<word;w++){count+=countOneBits(atomicLoad(&taken[base+w]));}
+    return count;
 }
 @compute @workgroup_size(256)
 fn gather(@builtin(local_invocation_index) lane:u32,@builtin(workgroup_id) group:vec3u){
     let own=look(group.x,lane);
     let word=lane*EACH/32u;
     let bit=lane*EACH%32u;
-    if own!=0u{atomicOr(&taken[word],own<<bit);}
+    if own.x!=0u{atomicOr(&taken[word],own.x<<bit);}
+    if own.y!=0u{atomicOr(&taken[WORDS+word],own.y<<bit);}
     workgroupBarrier();
-    if own==0u{return;}
-    var to=stretches[group.x].y+countOneBits(atomicLoad(&taken[word])&((1u<<bit)-1u));
-    for(var w=0u;w<word;w++){to+=countOneBits(atomicLoad(&taken[w]));}
+    if (own.x|own.y)==0u{return;}
+    var to=stretches[group.x];
+    if own.x!=0u{to.x+=preceding(0u,word,bit);}
+    if own.y!=0u{to.y+=preceding(WORDS,word,bit);}
     for(var k=0u;k<EACH;k++){
-        if (own&(1u<<k))==0u{continue;}
-        drawn[to]=sprites[group.x*STRETCH+lane*EACH+k];
-        to++;
+        let slot=group.x*STRETCH+lane*EACH+k;
+        if (own.x&(1u<<k))!=0u{
+            drawn[to.x]=sprites[slot];
+            to.x++;
+        }
+        if (own.y&(1u<<k))!=0u&&to.y<sheets.head.y{
+            ranks[to.y]=vec2u(0u,slot);
+            to.y++;
+        }
     }
 }
 "#
@@ -1049,11 +1085,10 @@ pub const WGSL_PARTICLE_ORDER: str = r#"
 
 
 
-
 struct Simulated{pos:vec4f,color:vec4f,shape:vec4f}
 @group(0) @binding(2) var<storage,read> sprites:array<Simulated>;
 
-@group(0) @binding(10) var<storage,read> runs:array<vec4u>;
+@group(0) @binding(14) var<storage,read> stretches:array<vec2u>;
 
 @group(0) @binding(11) var<storage,read_write> ranks:array<vec2u>;
 
@@ -1065,16 +1100,6 @@ const STRETCH:u32=2048u;
 const NONE:vec2u=vec2u(0xffffffffu);
 var<workgroup> held:array<vec2u,STRETCH>;
 fn behind(a:vec2u,b:vec2u)->bool{return a.x>b.x||(a.x==b.x&&a.y>b.y);}
-
-fn sprite_at(place:u32)->u32{
-    var low=0u;
-    var high=sheets.head.z;
-    while high-low>1u{
-        let middle=(low+high)/2u;
-        if runs[middle].z<=place{low=middle;}else{high=middle;}
-    }
-    return runs[low].x+place-runs[low].z;
-}
 
 
 fn exchange(lane:u32,size:u32,block:u32,widest:u32){
@@ -1093,16 +1118,17 @@ fn exchange(lane:u32,size:u32,block:u32,widest:u32){
 @compute @workgroup_size(256)
 fn rank(@builtin(local_invocation_index) lane:u32,@builtin(workgroup_id) group:vec3u){
     let first=group.x*STRETCH;
-    let here=min(sheets.head.y-min(sheets.head.y,first),STRETCH);
+    let count=stretches[0].x;
+    if first>=count{return;}
+    let here=min(count-first,STRETCH);
     var size=2u;
     while size<here{size=size<<1u;}
     for(var n=lane;n<size;n+=LANES){
         var entry=NONE;
         if n<here{
-            let at=sprites[sprite_at(first+n)];
-            if at.pos.w>0.&&at.color.w>0.{
-                entry=vec2u(0x7f800000u-min(bitcast<u32>(distance(at.pos.xyz,f.eye.xyz)),0x7f800000u),first+n);
-            }
+            let slot=ranks[first+n].y;
+            let at=sprites[slot];
+            entry=vec2u(0x7f800000u-min(bitcast<u32>(distance(at.pos.xyz,f.eye.xyz)),0x7f800000u),slot);
         }
         held[n]=entry;
     }
@@ -1113,11 +1139,13 @@ fn rank(@builtin(local_invocation_index) lane:u32,@builtin(workgroup_id) group:v
 
 @compute @workgroup_size(256)
 fn merge_far(@builtin(global_invocation_id) id:vec3u){
+    let count=stretches[0].x;
+    if count<=(merge.x>>1u){return;}
     let gap=merge.y;
     let start=(id.x/gap)*2u*gap;
     let lo=start+id.x%gap;
     let hi=select(lo+gap,start+2u*gap-1u-id.x%gap,gap==(merge.x>>1u));
-    if hi>=sheets.head.y{return;}
+    if hi>=count{return;}
     let a=ranks[lo];
     let b=ranks[hi];
     if behind(a,b){ranks[lo]=b;ranks[hi]=a;}
@@ -1126,7 +1154,9 @@ fn merge_far(@builtin(global_invocation_id) id:vec3u){
 @compute @workgroup_size(256)
 fn merge_near(@builtin(local_invocation_index) lane:u32,@builtin(workgroup_id) group:vec3u){
     let first=group.x*STRETCH;
-    let here=min(sheets.head.y-min(sheets.head.y,first),STRETCH);
+    let count=stretches[0].x;
+    if first>=count||count<=(merge.x>>1u){return;}
+    let here=min(count-first,STRETCH);
     for(var n=lane;n<STRETCH;n+=LANES){
         var entry=NONE;
         if n<here{entry=ranks[first+n];}
@@ -1138,9 +1168,8 @@ fn merge_near(@builtin(local_invocation_index) lane:u32,@builtin(workgroup_id) g
 }
 @compute @workgroup_size(256)
 fn write_order(@builtin(global_invocation_id) id:vec3u){
-    if id.x>=sheets.head.y{return;}
-    let entry=ranks[id.x];
-    if entry.x!=NONE.x{drawn[id.x]=sprites[sprite_at(entry.y)];}
+    if id.x>=stretches[0].x{return;}
+    drawn[id.x]=sprites[ranks[id.x].y];
 }
 "#
 
@@ -1245,17 +1274,17 @@ fn sheet_card(a:Sprite,t:vec2f,blank:Billboard)->Billboard{
     return out;
 }
 struct SheetTexel{color:vec4f,heat:f32,bright:f32,motion:vec2f}
-fn sheet_texel(slot:u32,config:vec4f,uv:vec2f,lod:f32)->SheetTexel{
+fn sheet_texel(slot:u32,config:vec4f,uv:vec2f,lod:f32,need_response:bool)->SheetTexel{
     var color:vec4f;
-    var response:vec4f;
+    var response=vec4f(0.);
     /*OE_SHEET_DETAIL_PAIR*/{
         color=textureSampleLevel(surface_colors,tile,uv,i32(slot),lod);
-        response=textureSampleLevel(surface_responses,tile,uv,i32(slot),lod);
+        if need_response{response=textureSampleLevel(surface_responses,tile,uv,i32(slot),lod);}
     }
     return SheetTexel(vec4f(rgb(color.rgb),color.a),response.w,response.z,response.xy);
 }
 
-fn sheet_picture(s:Sheet,config:vec4f,frame:f32,width:f32,p:vec2f,way:vec2f,lod:f32)->SheetTexel{
+fn sheet_picture(s:Sheet,config:vec4f,frame:f32,width:f32,p:vec2f,way:vec2f,lod:f32,need_response:bool)->SheetTexel{
 
     let foot=vec2f(0.,2.*s.form.y-1.);
     let q=foot+(p-foot)*(width/sheet_width(s,frame));
@@ -1263,7 +1292,7 @@ fn sheet_picture(s:Sheet,config:vec4f,frame:f32,width:f32,p:vec2f,way:vec2f,lod:
     let at=clamp(vec2f(.5+.5*q.x,.5-.5*q.y)+way,min(edge,vec2f(.5)),max(1.-edge,vec2f(.5)));
     let row=floor((frame+.5)/s.cells.x);
     let cell=vec2f(round(frame-row*s.cells.x),row);
-    return sheet_texel(s.ids.x-1u,config,(cell+at)/s.cells.xy,lod);
+    return sheet_texel(s.ids.x-1u,config,(cell+at)/s.cells.xy,lod,need_response);
 }
 fn sheet_color(v:Billboard)->vec4f{
     let s=sheets.at[(u32(v.form.x)>>SHEET_SHIFT)-1u];
@@ -1279,20 +1308,24 @@ fn sheet_color(v:Billboard)->vec4f{
 
     var way=vec2f(0.);
     if blends&&s.ids.y>=65536u{
-        let m=sheet_picture(s,config,now,width,v.local,vec2f(0.),v.form.z).motion;
+        let m=sheet_picture(s,config,now,width,v.local,vec2f(0.),v.form.z,true).motion;
         way=(m*255.-128.)/127.*(f32(s.ids.y>>16u)/65535.);
     }
-    var picture=sheet_picture(s,config,now,width,v.local,-part*way,v.form.z);
+
+
+    let fire=sheet_flag(s,SHEET_GAS)&&s.fire.w!=0.;
+    var picture=sheet_picture(s,config,now,width,v.local,-part*way,v.form.z,fire);
     if blends{
         let next=select(min(now+1.,last),select(now+1.,0.,now>=last),sheet_flag(s,SHEET_LOOP));
         let on=(1.-part)*way*(sheet_width(s,now)/sheet_width(s,next));
-        let other=sheet_picture(s,config,next,width,v.local,on,v.form.z);
+        let other=sheet_picture(s,config,next,width,v.local,on,v.form.z,fire);
         picture=SheetTexel(mix(picture.color,other.color,part),mix(picture.heat,other.heat,part),
             mix(picture.bright,other.bright,part),vec2f(0.));
     }
     if !sheet_flag(s,SHEET_GAS){return vec4f(v.rgba.rgb*picture.color.rgb,v.rgba.a*picture.color.a);}
     let cover=picture.color.a;
     let lit=v.key*picture.color.r+v.rgba.rgb*picture.color.b;
+    if !fire{return vec4f((lit*cover)/max(cover,.02),v.rgba.a*cover);}
 
     let c=s.fire.rgb;
     let h=picture.heat;
@@ -1494,6 +1527,17 @@ struct Layered{
 }
 @fragment fn dust_layer(v:Billboard)->Layered{
 
+    let c=surface(v);
+    let a=sat(c.a)*unveiled(v);
+    if a==0.{return Layered(vec4f(0.),vec4f(0.));}
+    let here=vec2i(v.pos.xy);
+    let mesh=textureLoad(composed,here,0).w<0.;
+
+
+    if mesh{return Layered(vec4f(0.),vec4f(a));}
+    let gap=clearance(camera_axial(textureLoad(opaque,here,0))-1./v.pos.w,v);
+    if gap<=0.{return Layered(vec4f(0.),vec4f(a*sat(-gap-.5)));}
+
 
 
     let at=v.pos.xy+f.lens.yz*vec2f(.5,-.5)*f.screen.xy-.5;
@@ -1502,18 +1546,9 @@ struct Layered{
     for(var n=0;n<4;n++){
         let o=vec2i(n&1,n>>1);
         let w=select(1.-part,part,o==vec2i(1));
-        let gap=clearance(camera_axial(textureLoad(opaque,clamp(base+o,vec2i(0),last),0))-1./v.pos.w,v);
-        if gap>0.{fade+=w.x*w.y*sat(gap);weight+=w.x*w.y;}
+        let contact=clearance(camera_axial(textureLoad(opaque,clamp(base+o,vec2i(0),last),0))-1./v.pos.w,v);
+        if contact>0.{fade+=w.x*w.y*sat(contact);weight+=w.x*w.y;}
     }
-    let here=vec2i(v.pos.xy);
-    let mesh=textureLoad(composed,here,0).w<0.;
-    let gap=clearance(camera_axial(textureLoad(opaque,here,0))-1./v.pos.w,v);
-    let c=surface(v);
-    let a=sat(c.a)*unveiled(v);
-
-
-    if mesh{return Layered(vec4f(0.),vec4f(a));}
-    if gap<=0.{return Layered(vec4f(0.),vec4f(a*sat(-gap-.5)));}
     return Layered(vec4f(c.rgb,a*select(sat(gap),fade/weight,weight>.01)),vec4f(0.));
 }
 

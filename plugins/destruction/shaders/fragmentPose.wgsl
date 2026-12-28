@@ -108,7 +108,9 @@ fn cs_main(
     let source = u32(quota.y) | (u32(effect.w) << 24u);
     let seed = source + lane * 1447u;
 
-    let age = (f32((dest.ids.x - u32(origin.w)) & 65535u) + dest.clock.w - 1.0) / 60.0;
+    // Wreck packets set bit 16 while the camera moves through a held frame.
+    let alpha = select(dest.clock.w, 1.0, u32(origin.w) >= 65536u);
+    let age = (f32((dest.ids.x - u32(origin.w)) & 65535u) + alpha - 1.0) / 60.0;
     let lifetime = cleanup.z * (0.77 + 0.23 * chip_random(seed + 26u));
     let distance_m = distance(origin.xyz, f.eye.xyz);
     let pixels = 0.5 * f.screen.y * physics.x

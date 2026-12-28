@@ -18,6 +18,8 @@ pub enum CastKeep {
     Against
     /// Only what it is inside of.
     Deep
+    /// Wheel suspension cast: only surfaces facing the wheel axis (`normal.dot(axis) < -0.15`).
+    Wheel { axis: pe_math.DVec3 }
 }
 
 /// How deep the solid is inside, as a hit tells it.
@@ -33,6 +35,7 @@ fn CastKeep.takes(k: CastKeep, h: CastHit, travel: pe_math.DVec3) -> bool {
         .Any => true
         .Against => h.fraction.to_f32() > 0.0f32 || travel.dot(vec3_d(arr_f32(h.contact.n))) < -1.0e-9
         .Deep => h.depth() > 0.00001f32
+        .Wheel { axis } => vec3_d(arr_f32(h.contact.n)).dot(axis) < -0.15
     }
 }
 
@@ -91,7 +94,7 @@ pub fn surface_closest(shape: Shape, built: Built, p: pe_math.DVec3, q: pe_math.
             }
         }
         .Mesh { .. } => {}
-        .Convex { .. } | .Compound { .. } => {
+        .Cylinder { .. } | .Cone { .. } | .Convex { .. } | .Compound { .. } => {
             if built is .Hulls { set } { best = set.nearest_ground(p, q, t, flat) }
         }
     }
@@ -266,7 +269,7 @@ fn cast_hit_better(hit: CastHit, best: Option<CastHit>) -> bool {
 
 /// The first fraction from 0 to 1 at which a segment is inside a box.
 @deterministic
-priv fn first_inside(origin: pe_math.DVec3, travel: pe_math.DVec3, lo: pe_math.DVec3, hi: pe_math.DVec3) -> Option<f64> {
+fn first_inside(origin: pe_math.DVec3, travel: pe_math.DVec3, lo: pe_math.DVec3, hi: pe_math.DVec3) -> Option<f64> {
     let enter = 0.0
     let exit = 1.0
     for i in 0u64..3u64 {
@@ -286,14 +289,21 @@ priv fn first_inside(origin: pe_math.DVec3, travel: pe_math.DVec3, lo: pe_math.D
     .Some(enter)
 }
 
+@inline @deterministic
+fn nonzero_axes(v: pe_math.DVec3) -> u32 {
+    (if v.x != 0.0 { 1u32 } else { 0u32 })
+        + (if v.y != 0.0 { 1u32 } else { 0u32 })
+        + (if v.z != 0.0 { 1u32 } else { 0u32 })
+}
+
 /// Where a piece of a solid first meets a mesh that stands still. Only the parts of the tree that its box
 /// crosses on the way, and before the best hit so far, are looked at. So a long ray over a large
 /// mesh costs little. With `first` any triangle that it meets will do.
 @deterministic
-fn cast_onto_mesh(
+fn cast_onto_mesh_core(
     shape: Shape, built: Built, piece: u64, p: pe_math.DVec3, q: pe_math.DQuat, travel: pe_math.DVec3,
     vertices: [[f32; 3]], triangles: [[u16; 3]], tree: MeshTree, mp: pe_math.DVec3, mq: pe_math.DQuat,
-    keep: CastKeep, first: bool, mut seams: Seams,
+    keep: CastKeep, first: bool, mut seams: Seams, skip_triangle: u32, mut tested: u64,
 ) -> Option<CastHit> {
     if tree.nodes.is_empty() { return .None }
     let here = piece_bounds(shape, built, piece, p, q)
@@ -307,6 +317,7 @@ fn cast_onto_mesh(
     let pad = 1.0e-6 + 1.0e-12 * (dvec3_max_elem(start.min.abs()) + dvec3_max_elem(start.max.abs()) + dvec3_max_elem(way.abs()))
     let half = start.max.sub(start.min).scale(0.5).add(pe_math.DVec3.new(pad, pad, pad))
     let center = start.min.add(start.max).scale(0.5)
+    let ray = (match shape { .Sphere { radius } => radius == 0.0f32, _ => false }) && nonzero_axes(travel) >= 2u32
 
     let best: Option<CastHit> = .None
     let reached = 1.0e308
@@ -333,16 +344,76 @@ fn cast_onto_mesh(
             let a = mp.add(mq.mul_vec3(vec3_d(vertices[t[0u64].to_u64()])))
             let b = mp.add(mq.mul_vec3(vec3_d(vertices[t[1u64].to_u64()])))
             let c = mp.add(mq.mul_vec3(vec3_d(vertices[t[2u64].to_u64()])))
-            if !Bounds.point(a).with_pt(b).with_pt(c).intersects(filter) { continue }
+            let tri_bounds = Bounds.point(a).with_pt(b).with_pt(c)
+            if !tri_bounds.intersects(filter) { continue }
+            if ray {
+                // A leaf covers several triangles. A diagonal can cross the leaf
+                // yet miss most of their boxes. Leave a margin above CAST_EPS.
+                let span = pe_math.f64_max(dvec3_max_elem(tri_bounds.max.sub(tri_bounds.min)), 1.0)
+                let padded = tri_bounds.grow(1.0e-5 * span)
+                if first_inside(p, travel, padded.min, padded.max) is .None {
+                    // The face test admits edge products down to -EPS, i.e. a
+                    // barycentric weight down to -EPS / twice_area. Only cull
+                    // when that extension is well inside the margin. Very thin
+                    // or tiny faces take the original narrow path.
+                    let twice_area = b.sub(a).cross(c.sub(a))
+                    let least = 0.01 * span * span
+                    if twice_area.length_squared() >= least * least { continue }
+                }
+            }
+            tested += 1u64
             if cast_prim_triangle_linear(shape, built, piece, p, q, travel, [a, b, c]) is .Some(found) {
                 let hit = found
                 hit.feature = hit.feature.with_triangle(index)
+                if index.to_u32() == skip_triangle { continue }
                 if !keep.admits(hit, built, piece, p, q, travel, .None, 0u64, mp, mq, mut seams) { continue }
                 if first { return .Some(hit) }
                 if cast_hit_better(hit, best) {
                     best = .Some(hit)
                     reached = hit.fraction
                 }
+            }
+        }
+    }
+    best
+}
+
+@deterministic
+fn cast_onto_mesh(
+    shape: Shape, built: Built, piece: u64, p: pe_math.DVec3, q: pe_math.DQuat, travel: pe_math.DVec3,
+    vertices: [[f32; 3]], triangles: [[u16; 3]], tree: MeshTree, mp: pe_math.DVec3, mq: pe_math.DQuat,
+    keep: CastKeep, first: bool, mut seams: Seams,
+) -> Option<CastHit> {
+    let tested = 0u64
+    cast_onto_mesh_core(
+        shape, built, piece, p, q, travel, vertices, triangles, tree, mp, mq, keep, first, mut seams, 0xffffffffu32, mut tested,
+    )
+}
+
+/// Reference unindexed linear scan over all triangles (without BVH or ray-slab rejection)
+/// for bit-exact parity testing (`crates/world/src/physics/geometry.rs::cast_full_scan`).
+@deterministic
+fn cast_onto_mesh_full_scan(
+    shape: Shape, built: Built, piece: u64, p: pe_math.DVec3, q: pe_math.DQuat, travel: pe_math.DVec3,
+    vertices: [[f32; 3]], triangles: [[u16; 3]], mp: pe_math.DVec3, mq: pe_math.DQuat,
+    keep: CastKeep, mut seams: Seams, skip_triangle: u32,
+) -> Option<CastHit> {
+    let here = piece_bounds(shape, built, piece, p, q)
+    let filter = here.union_b(here.translated(travel)).grow(CAST_EPS)
+    let best: Option<CastHit> = .None
+    for index in 0u64..triangles.len() {
+        let t = triangles[index]
+        let a = mp.add(mq.mul_vec3(vec3_d(vertices[t[0u64].to_u64()])))
+        let b = mp.add(mq.mul_vec3(vec3_d(vertices[t[1u64].to_u64()])))
+        let c = mp.add(mq.mul_vec3(vec3_d(vertices[t[2u64].to_u64()])))
+        if !Bounds.point(a).with_pt(b).with_pt(c).intersects(filter) { continue }
+        if cast_prim_triangle_linear(shape, built, piece, p, q, travel, [a, b, c]) is .Some(found) {
+            let hit = found
+            hit.feature = hit.feature.with_triangle(index)
+            if index.to_u32() == skip_triangle { continue }
+            if !keep.admits(hit, built, piece, p, q, travel, .None, 0u64, mp, mq, mut seams) { continue }
+            if cast_hit_better(hit, best) {
+                best = .Some(hit)
             }
         }
     }
@@ -406,6 +477,36 @@ pub fn cast_translating_mesh(
     }
 }
 
+@deterministic
+fn dquat_slerp(a: pe_math.DQuat, b_in: pe_math.DQuat, s: f64) -> pe_math.DQuat {
+    let dot = a.x * b_in.x + a.y * b_in.y + a.z * b_in.z + a.w * b_in.w
+    let b = b_in
+    if dot < 0.0 {
+        dot = -dot
+        b = pe_math.DQuat { x: -b_in.x, y: -b_in.y, z: -b_in.z, w: -b_in.w }
+    }
+    if dot > 0.9995 {
+        return pe_math.DQuat {
+            x: a.x + (b.x - a.x) * s
+            y: a.y + (b.y - a.y) * s
+            z: a.z + (b.z - a.z) * s
+            w: a.w + (b.w - a.w) * s
+        }.normalize()
+    }
+    let c = pe_math.f64_clamp(dot, -1.0, 1.0)
+    let theta = pe_math.libm_atan2(std.f64.sqrt(pe_math.f64_max(0.0, 1.0 - c * c)), c)
+    let (s1, _) = pe_math.libm_sin_cos(theta * (1.0 - s))
+    let (s2, _) = pe_math.libm_sin_cos(theta * s)
+    let (st, _) = pe_math.libm_sin_cos(theta)
+    let inv = 1.0 / st
+    pe_math.DQuat {
+        x: (a.x * s1 + b.x * s2) * inv
+        y: (a.y * s1 + b.y * s2) * inv
+        z: (a.z * s1 + b.z * s2) * inv
+        w: (a.w * s1 + b.w * s2) * inv
+    }.normalize()
+}
+
 /// Where a body stands: now, or with `led` where this tick takes a led one.
 fn BodyEntry.stand(e: BodyEntry, led: bool) -> (pe_math.DVec3, pe_math.DQuat) {
     let p = vec3_d(e.pose.translation)
@@ -418,17 +519,35 @@ fn BodyEntry.stand(e: BodyEntry, led: bool) -> (pe_math.DVec3, pe_math.DQuat) {
     (p.add(vec3_d(e.pose.velocity).scale(dt)), q)
 }
 
-/// Where a solid on its way first meets a body. A solid without a way is `overlap` instead.
-fn BodyEntry.cast(
-    e: BodyEntry, shape: Shape, built: Built, p: pe_math.DVec3, q: pe_math.DQuat, travel: pe_math.DVec3, led: bool, keep: CastKeep,
-    first: bool,
+/// Where a body stands at intra-tick interpolation fraction `alpha` between `prev` and current pose.
+fn BodyEntry.stand_interpolated(e: BodyEntry, alpha: f64, prev: Option<([f32; 3], [f32; 4])>) -> (pe_math.DVec3, pe_math.DQuat) {
+    let p = vec3_d(e.pose.translation)
+    let q = quat_d(e.pose.rotation)
+    if (e.body.kind is .Static) || alpha >= 1.0 { return (p, q) }
+    let .Some((pt, pr)) = prev else { return (p, q) }
+    let p0 = vec3_d(pt)
+    let q0 = quat_d(pr)
+    (p0.add(p.sub(p0).scale(alpha)), dquat_slerp(q0, q, alpha))
+}
+
+/// Casts `(shape, built, p, q)` moving by `travel` against `(other_shape, other_built, bp, bq)`.
+fn cast_shape_at_in(
+    shape: Shape, built: Built, p: pe_math.DVec3, q: pe_math.DQuat, travel: pe_math.DVec3,
+    other_shape: Shape, other_built: Built, bp: pe_math.DVec3, bq: pe_math.DQuat,
+    keep: CastKeep, first: bool, plane: Option<Plane>,
 ) -> Option<CastHit> {
-    let (bp, bq) = e.stand(led)
-    if (built is .Hulls { .. }) || (e.built is .Hulls { .. }) {
-        return cast_hulls(shape, built, p, q, travel, e.body.shape, e.built, bp, bq, keep, first)
+    if plane is .Some(pl) {
+        let z = pe_math.DVec3.zero()
+        return match planar_cast(shape, p, q, travel, z, z, other_shape, bp, bq, z, z, z, pl) {
+            .Some(hit) => if keep.takes(hit, travel) { .Some(hit) } else { .None }
+            .None => .None
+        }
     }
-    match e.body.shape {
-        .Mesh { vertices, triangles } => match e.built {
+    if (built is .Hulls { .. }) || (other_built is .Hulls { .. }) {
+        return cast_hulls(shape, built, p, q, travel, other_shape, other_built, bp, bq, keep, first)
+    }
+    match other_shape {
+        .Mesh { vertices, triangles } => match other_built {
             .Tree { tree } => {
                 let seams = Seams.new(shape)
                 cast_onto_mesh(
@@ -437,20 +556,53 @@ fn BodyEntry.cast(
             }
             _ => .None
         }
-        _ => match cast_prim_linear(shape, p, q, travel, e.body.shape, bp, bq) {
+        _ => match cast_prim_linear(shape, p, q, travel, other_shape, bp, bq) {
             .Some(hit) => if keep.takes(hit, travel) { .Some(hit) } else { .None }
             .None => .None
         }
     }
 }
 
+/// Overlap test of `(shape, built, p, q)` against `(other_shape, other_built, bp, bq)`.
+fn overlap_shape_at_in(
+    shape: Shape, built: Built, p: pe_math.DVec3, q: pe_math.DQuat,
+    other_shape: Shape, other_built: Built, bp: pe_math.DVec3, bq: pe_math.DQuat,
+    keep: CastKeep, plane: Option<Plane>,
+) -> Option<CastHit> {
+    let patch = pair_contacts_in(shape, built, p, q, other_shape, other_built, bp, bq, CAST_EPS, plane)
+    let .Some((contact, feature)) = patch.deepest_feature() else { return .None }
+    let hit = CastHit { fraction: 0.0, contact: contact, feature: feature }
+    if keep.takes(hit, pe_math.DVec3.zero()) { .Some(hit) } else { .None }
+}
+
+/// Where a solid on its way first meets a body, respecting optional planar mode.
+fn BodyEntry.cast_in(
+    e: BodyEntry, shape: Shape, built: Built, p: pe_math.DVec3, q: pe_math.DQuat, travel: pe_math.DVec3, led: bool, keep: CastKeep,
+    first: bool, plane: Option<Plane>,
+) -> Option<CastHit> {
+    let (bp, bq) = e.stand(led)
+    cast_shape_at_in(shape, built, p, q, travel, e.body.shape, e.built, bp, bq, keep, first, plane)
+}
+
+/// Where a solid on its way first meets a body. A solid without a way is `overlap` instead.
+fn BodyEntry.cast(
+    e: BodyEntry, shape: Shape, built: Built, p: pe_math.DVec3, q: pe_math.DQuat, travel: pe_math.DVec3, led: bool, keep: CastKeep,
+    first: bool,
+) -> Option<CastHit> {
+    e.cast_in(shape, built, p, q, travel, led, keep, first, .None)
+}
+
+/// How deep a solid is inside a body, respecting optional planar mode.
+fn BodyEntry.overlap_in(
+    e: BodyEntry, shape: Shape, built: Built, p: pe_math.DVec3, q: pe_math.DQuat, led: bool, keep: CastKeep, plane: Option<Plane>,
+) -> Option<CastHit> {
+    let (bp, bq) = e.stand(led)
+    overlap_shape_at_in(shape, built, p, q, e.body.shape, e.built, bp, bq, keep, plane)
+}
+
 /// How deep a solid is inside a body, or that it touches it.
 fn BodyEntry.overlap(
     e: BodyEntry, shape: Shape, built: Built, p: pe_math.DVec3, q: pe_math.DQuat, led: bool, keep: CastKeep,
 ) -> Option<CastHit> {
-    let (bp, bq) = e.stand(led)
-    let patch = pair_contacts(shape, built, p, q, e.body.shape, e.built, bp, bq, CAST_EPS)
-    let .Some((contact, feature)) = patch.deepest_feature() else { return .None }
-    let hit = CastHit { fraction: 0.0, contact: contact, feature: feature }
-    if keep.takes(hit, pe_math.DVec3.zero()) { .Some(hit) } else { .None }
+    e.overlap_in(shape, built, p, q, led, keep, .None)
 }

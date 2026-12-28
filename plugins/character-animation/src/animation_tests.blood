@@ -783,6 +783,55 @@ test "RenderPlugin zero-GPU telemetry and SkinningJointGpu @pod @gpu_layout(std4
 // 12. AuthorPlugin (9 Commands, 25 @component Schemas, Grants) & All 6 Cookers
 // ============================================================================
 
+priv fn run_anim_author_cmd(
+    ap: AnimationAuthorPlugin,
+    mut ctx: pe_plugin.AuthorCtx,
+    cmd: str,
+    args_json: str,
+    mut records: pe_codec.SortedMap<str>,
+    files: pe_codec.SortedMap<str>,
+) -> str fails { pe_plugin.PluginError } {
+    for _ in 0u64..16u64 {
+        let res = try pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, cmd, args_json)
+        match res {
+            .Ok(out) => {
+                for ci in 0u64..ctx.changed.len() {
+                    let ch = ctx.changed[ci]
+                    match ch.text {
+                        .Some(txt) => { let _ = records.insert(ch.path.clone(), txt.clone()) }
+                        .None => { let _ = records.remove(ch.path) }
+                    }
+                }
+                return out.clone()
+            }
+            .Err(.Waiting) => {
+                let .Some(ask) = ctx.take_open() else {
+                    fail pe_plugin.PluginError.ValidationFailed { reason: "Waiting without open Ask" }
+                }
+                match ask {
+                    .Record { path } => {
+                        let ans: pe_plugin.Answer = match records.get_view(path) {
+                            .Some(txt) => .Text { text: txt.to_owned() }
+                            .None => .Nothing
+                        }
+                        ctx.answer(move ask, move ans)
+                    }
+                    .File { path } => {
+                        let ans: pe_plugin.Answer = match files.get_view(path) {
+                            .Some(txt) => .Text { text: txt.to_owned() }
+                            .None => .Nothing
+                        }
+                        ctx.answer(move ask, move ans)
+                    }
+                    _ => ctx.answer(move ask, .Nothing)
+                }
+            }
+            .Err(e) => fail e
+        }
+    }
+    fail pe_plugin.PluginError.ValidationFailed { reason: "too many AuthorCtx ask rounds" }
+}
+
 test "AuthorPlugin registers 9 commands, 25 @component schemas, enforces Grants and matches Rust cookers" {
     let ap = AnimationAuthorPlugin {}
     assert pe_plugin.AuthorPlugin.id(ap).as_str() == PLUGIN_ID
@@ -807,19 +856,49 @@ test "AuthorPlugin registers 9 commands, 25 @component schemas, enforces Grants 
         assert schemas.contains(full)
     }
 
+    // Real AuthorCtx project records (`game.json` + `scenes/main.scene.json`) and files
+    let records = pe_codec.SortedMap.new<str>()
+    let _ = records.insert("game.json", "{\"schema\":1,\"id\":\"demo\",\"name\":\"Demo\",\"scene\":\"main\",\"pluginConfigs\":{}}")
+    let _ = records.insert("scenes/main.scene.json", "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"rig0\",\"components\":{\"PluginData\":{\"character-animation.Rig\":{}}}},{\"id\":\"hero\",\"components\":{\"PluginData\":{\"character-animation.Posture\":{},\"character-animation.Performer\":{}}}}]}")
+    let proj_files = pe_codec.SortedMap.new<str>()
+    let limb_preset = cook_preset_json("limb")?
+    let _ = proj_files.insert("rigs/limb.json", limb_preset)
+
     // Grant enforcement: Read-only cannot call animation.configure (requires Stage)
     let ro_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "rev0")
-    assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut ro_ctx, "animation.configure", "{\"value\":{\"enabled\":true}}")).is_err()
+    assert (try run_anim_author_cmd(ap, mut ro_ctx, "animation.configure", "{\"value\":{\"enabled\":true}}", mut records, proj_files)).is_err()
 
-    // Stage+Read grant configures, inspects, and clears cleanly
-    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read).with(.Stage), "rev1")
-    let cfg_out = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "animation.configure", "{\"value\":{\"enabled\":true,\"publishPoses\":true,\"writePresentation\":true}}")?
+    // Stage+Read grant configures (writes game.json), inspects (counts scene components!), and clears cleanly
+    let ctx1 = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read).with(.Stage), "rev1")
+    let cfg_out = run_anim_author_cmd(ap, mut ctx1, "animation.configure", "{\"value\":{\"enabled\":true,\"publishPoses\":true,\"writePresentation\":true}}", mut records, proj_files)?
     assert json_get(parse_json_ok(cfg_out), "writePresentation") is .Some(.Bool { value: true })
-    let info_out = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "animation.config", "{}")?
-    assert json_get(parse_json_ok(info_out), "active") is .Some(.Bool { value: true })
-    let clr_out = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "animation.clear", "{}")?
+    assert ctx1.changed.len() == 1u64 && ctx1.changed[0u64].path == "game.json"
+    if records.get_view("game.json") is .Some(gtxt) {
+        assert gtxt.contains("\"character-animation\"")
+    } else { assert false }
+
+    let ctx2 = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "rev2")
+    let info_out = run_anim_author_cmd(ap, mut ctx2, "animation.config", "{}", mut records, proj_files)?
+    let info_v = parse_json_ok(info_out)
+    assert json_get(info_v, "active") is .Some(.Bool { value: true })
+    assert json_get(info_v, "configured") is .Some(.Bool { value: true })
+    if json_get(info_v, "components") is .Some(cs) {
+        assert json_num(cs, "Rig") == 1.0
+        assert json_num(cs, "Posture") == 1.0
+        assert json_num(cs, "Performer") == 1.0
+    } else { assert false }
+
+    // Cooker reads real project file via `sourceFile` + keeps products via `keepProducts: true`
+    let ctx_cook = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "rev2")
+    let compiled_file = run_anim_author_cmd(ap, mut ctx_cook, "animation.compile", "{\"sourceFile\":\"rigs/limb.json\",\"keepProducts\":true}", mut records, proj_files)?
+    assert json_get(parse_json_ok(compiled_file), "ok") is .Some(.Bool { value: true })
+    assert !ctx_cook.kept.is_empty()
+
+    let ctx3 = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read).with(.Stage), "rev3")
+    let clr_out = run_anim_author_cmd(ap, mut ctx3, "animation.clear", "{}", mut records, proj_files)?
     assert json_get(parse_json_ok(clr_out), "cleared") is .Some(.Bool { value: true })
-    assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "animation.clear", "{}")).is_err()
+    let ctx4 = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read).with(.Stage), "rev4")
+    assert (try run_anim_author_cmd(ap, mut ctx4, "animation.clear", "{}", mut records, proj_files)).is_err()
 
     // Cooker parity vs Rust golden.json: all 5 presets create/validate/compile/probe + exact canonical sorted-key SHA-256
     let empty_f = pe_codec.SortedMap.new<str>()

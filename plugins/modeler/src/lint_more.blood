@@ -1,0 +1,98 @@
+namespace pe_modeler
+
+priv fn lint_light_allowed(a:LintWho,b:LintWho,ask:LintAsk)->bool {
+    let named = |w:LintWho,pattern:str| -> bool { lint_matches(pattern,w.id) || lint_matches(pattern,w.what) }
+    for pair in ask.allow {
+        if (named(a,pair[0]) && named(b,pair[1])) || (named(a,pair[1]) && named(b,pair[0])) { return true }
+    }
+    false
+}
+
+fn lint_lamps(s:LintScene,ask:LintAsk,mut out:Vec<LintFinding>) {
+    let dark = [t.placed for t in s.things if !t.clear && t.shades]
+    let rows = kernel.check.each(s.lamps.len(),2,|i:u64| -> Option<LintFinding> {
+        let l = s.lamps[i]
+        let id = l.who.id
+        let at = DVec3.from_array(l.who.at)
+        let lamp = kernel.lint.lamp(s.shapes,dark,s.things.len(),at,l.beam,l.radius,
+            |x:f64,z:f64| -> Option<f64> { lint_ground(s,x,z) })
+        let .Some(problem) = lamp else { return .None }
+        match problem {
+            .Inside(k,deep) => {
+                let other = lint_who(s.things[k])
+                if lint_light_allowed(l.who,other,ask) { return .None }
+                let msg = "The lamp `$id` stands ${lint_length(deep)} inside `${other.id}`, and no light gets out."
+                .Some(lint_finding("dark",[l.who.clone(),other],deep,at,msg,"Move it out, or set castsShadow: false on what is around it."))
+            }
+            .Blocked(k,share) => {
+                let other = lint_who(s.things[k])
+                if lint_light_allowed(l.who,other,ask) { return .None }
+                let msg = "${kernel.fixed(share*100.0,0)} % of the light of `$id` ends within 5 cm, at `${other.id}`."
+                .Some(lint_finding("dark",[l.who.clone(),other],0.0,at,msg,"Move it away from there, or set castsShadow: false on it."))
+            }
+            .Idle => {
+                let msg = "Nothing is within ${lint_length(l.radius)} of the lamp `$id`, where its light ends."
+                .Some(lint_finding("dark",[l.who.clone()],0.0,at,msg,"Raise its radius, or remove it."))
+            }
+        }
+    })
+    for row in move rows { if move row is .Some(f) { out.push(move f) } }
+}
+
+fn lint_textures(s:LintScene,mut out:Vec<LintFinding>) {
+    let by = std.BTreeMap.new<str,(u64,u64)>()
+    for i in 0..s.things.len() {
+        let t = s.things[i]
+        if t.skin is .None { continue }
+        let (first,n) = by.get_cloned(t.what) ?? (i,0u64)
+        by.insert(t.what.clone(),(first,n+1))
+    }
+    for (_,slot) in move by.entries_cloned() {
+        let (index,n) = slot
+        let t = s.things[index]
+        let .Some(skin) = t.skin else { continue }
+        let places = if n > 1 { " It stands in $n places." } else { "" }
+        let (msg,hint) = if skin.bare > 0.02 {
+            ("${kernel.fixed(skin.bare*100.0,0)} % of the textured surface of `${t.id}` has no texture coordinates, so it shows a single texel.$places",
+             "Lay it out with model.bake, or in the program that made it.")
+        } else if skin.pulled > 0.2 {
+            ("The picture on ${kernel.fixed(skin.pulled*100.0,0)} % of the surface of `${t.id}` is pulled to more than 8 times its length.$places",
+             "Lay it out again with model.bake and uv: \"new\".")
+        } else { continue }
+        out.push(lint_finding("texture",[lint_who(t)],0.0,t.placed.bounds.center(),msg,hint))
+    }
+}
+
+fn lint_coarse(s:LintScene,mut out:Vec<LintFinding>) {
+    let list = Vec.new<(u64,f64)>()
+    for i in 0..s.things.len() {
+        let t = s.things[i]
+        if t.skin is .Some(skin) && skin.texels is .Some(density) {
+            let scale = pe_math.libm_pow(std.f64.abs(t.size.determinant()),1.0/3.0)
+            list.push((i,density/kernel.max(scale,1.0e-9)))
+        }
+    }
+    let by = std.BTreeMap.new<str,(u64,f64,f64,f64)>()
+    for (i,fine) in list {
+        let t = s.things[i]
+        let around = Vec.new<f64>()
+        for (j,d) in list {
+            let other = s.things[j]
+            if other.what != t.what && s.shapes[other.placed.shape].closed > 0 &&
+                kernel.check.boxes_apart(t.placed.bounds,other.placed.bounds) < 1.0 { around.push(d) }
+        }
+        if around.len() < 3 { continue }
+        around.sort_by { a,b => unwrap.f64_total_cmp(a,b) }
+        let usual = around[around.len()/2]
+        let times = usual/fine
+        if times <= 8.0 { continue }
+        if by.get_cloned(t.what) is .Some(prev) && prev.3 >= times { continue }
+        by.insert(t.what.clone(),(i,fine,usual,times))
+    }
+    for (_,row) in move by.entries_cloned() {
+        let t = s.things[row.0]
+        let msg = "`${t.id}` has ${kernel.fixed(row.1,0)} texels for a metre, and what stands beside it ${kernel.fixed(row.2,0)}."
+        let hint = "If a player comes close, give it larger maps or let its picture repeat more often."
+        out.push(lint_finding("coarse",[lint_who(t)],0.0,t.placed.bounds.center(),msg,hint))
+    }
+}

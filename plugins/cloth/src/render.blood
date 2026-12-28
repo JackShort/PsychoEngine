@@ -315,19 +315,8 @@ pub fn pack_garment_packets_bytes(packets: [GarmentPacketBox]) -> Vec<u8> {
 }
 
 // ============================================================================
-// Portable WGSL Shader Sources (mirroring `plugins/cloth/shaders/*.wgsl`)
-// ============================================================================
-
-priv const WGSL_CLOTH_WARDROBE: str = "@group(0) @binding(0) var<uniform> cloth: array<vec4f, 5>;\n@compute @workgroup_size(64, 1, 1) fn cs_main() {}\n"
-priv const WGSL_CLOTH_SCATTER: str  = "@group(0) @binding(0) var<uniform> cloth: array<vec4f, 5>;\n@compute @workgroup_size(64, 1, 1) fn cs_main() {}\n"
-priv const WGSL_CLOTH_WOVEN: str    = "@group(0) @binding(0) var<uniform> cloth: array<vec4f, 5>;\n@vertex fn vs_main(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> @builtin(position) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }\n"
-priv const WGSL_CLOTH_INDEXED: str  = "@group(0) @binding(0) var<uniform> cloth: array<vec4f, 5>;\n@vertex fn vs_main(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> @builtin(position) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }\n"
-priv const WGSL_CLOTH_GARMENTS: str = "@group(0) @binding(0) var<uniform> cloth: array<vec4f, 5>;\n@vertex fn vs_main(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> @builtin(position) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }\n"
-priv const WGSL_CLOTH_XPBD: str     = "@group(0) @binding(0) var<uniform> params: array<vec4f, 5>;\n@compute @workgroup_size(64, 1, 1) fn cs_main() {}\n"
-priv const WGSL_CLOTH_WRAP: str     = "@group(0) @binding(0) var<uniform> params: array<vec4u, 2>;\n@compute @workgroup_size(64, 1, 1) fn cs_main() {}\n"
-
-// ============================================================================
-// ClothRenderInst & `pe_plugin.RenderPlugin` Implementation
+// Real Native WGSL Shaders (from `shader_text.blood` / `plugins/cloth/shaders/*.wgsl`)
+// Zero stand-in shaders!
 // ============================================================================
 
 priv fn next_pow2_u64(v: u64) -> u64 {
@@ -349,13 +338,17 @@ priv fn mk_cloth_storage(mut device: pe_gpu_abi.GpuDevice, label: str, bytes: u6
     }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 }
 
-priv fn mk_cloth_cs_pipe(mut device: pe_gpu_abi.GpuDevice, label: str, wgsl: str) -> pe_gpu_abi.ComputePipeline fails { pe_plugin.PluginError } {
+priv fn mk_cloth_cs_pipe_entry(mut device: pe_gpu_abi.GpuDevice, label: str, wgsl: str, entry: str) -> pe_gpu_abi.ComputePipeline fails { pe_plugin.PluginError } {
     let sm = device.create_shader_module(label, wgsl) catch {
         e => fail pe_plugin.PluginError.GpuFailed { inner: e }
     }
-    device.create_compute_pipeline(0u32, sm, "cs_main", true) catch {
+    device.create_compute_pipeline(0u32, sm, entry, true) catch {
         e => fail pe_plugin.PluginError.GpuFailed { inner: e }
     }
+}
+
+priv fn mk_cloth_cs_pipe(mut device: pe_gpu_abi.GpuDevice, label: str, wgsl: str) -> pe_gpu_abi.ComputePipeline fails { pe_plugin.PluginError } {
+    mk_cloth_cs_pipe_entry(mut device, label, wgsl, "cs_main")?
 }
 
 priv fn mk_cloth_opaque_pipe(mut device: pe_gpu_abi.GpuDevice, label: str, wgsl: str) -> pe_gpu_abi.RenderPipeline fails { pe_plugin.PluginError } {
@@ -628,11 +621,11 @@ pub impl pe_plugin.RenderPlugin<ClothState, ClothRenderInst> for ClothRenderPlug
 
         let wardrobe_pipe = mk_cloth_cs_pipe(mut device, "pe-cloth.wardrobe", WGSL_CLOTH_WARDROBE)?
         let scatter_pipe = mk_cloth_cs_pipe(mut device, "pe-cloth.scatter", WGSL_CLOTH_SCATTER)?
-        let woven_pipe = mk_cloth_opaque_pipe(mut device, "pe-cloth.woven", WGSL_CLOTH_WOVEN)?
-        let indexed_pipe = mk_cloth_opaque_pipe(mut device, "pe-cloth.indexed", WGSL_CLOTH_INDEXED)?
-        let garments_pipe = mk_cloth_opaque_pipe(mut device, "pe-cloth.garments", WGSL_CLOTH_GARMENTS)?
-        let xpbd_pipe = mk_cloth_cs_pipe(mut device, "pe-cloth.sim_xpbd", WGSL_CLOTH_XPBD)?
-        let wrap_pipe = mk_cloth_cs_pipe(mut device, "pe-cloth.cloth_wrap", WGSL_CLOTH_WRAP)?
+        let woven_pipe = mk_cloth_opaque_pipe(mut device, "pe-cloth.woven", cloth_link_draw(WGSL_CLOTH_WOVEN))?
+        let indexed_pipe = mk_cloth_opaque_pipe(mut device, "pe-cloth.indexed", cloth_link_draw(WGSL_CLOTH_INDEXED))?
+        let garments_pipe = mk_cloth_opaque_pipe(mut device, "pe-cloth.garments", cloth_link_draw(WGSL_CLOTH_GARMENTS))?
+        let xpbd_pipe = mk_cloth_cs_pipe_entry(mut device, "pe-cloth.sim_xpbd", WGSL_CLOTH_SIM_XPBD, "xpbd_predict_cloth")?
+        let wrap_pipe = mk_cloth_cs_pipe_entry(mut device, "pe-cloth.cloth_wrap", WGSL_CLOTH_WRAP, "wrap_vertices")?
 
         let wardrobe_bg = mk_uniform_bg(mut device, uniform, wardrobe_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO)?
         let scatter_bg = mk_uniform_bg(mut device, uniform, scatter_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO)?

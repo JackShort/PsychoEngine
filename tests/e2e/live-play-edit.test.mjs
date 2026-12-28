@@ -171,16 +171,17 @@ test('live Play -> F1 Pause -> Free-Fly -> Buffers/Overlays -> Shift-Click 3 Ite
     sid = sess.session
     let rev = sess.revision
 
-    const scriptV1 = `return {
-      step(f) {
-        const x = Math.sin(f.tick * 0.08) * 1.5;
-        return {
-          state: { version: 1, ticksSeen: f.tick },
-          camera: { eye: [0, 3.2, 8.2], target: [0, 1.0, 0], fov: 48 },
-          actors: { runner: { translation: [x, 0.5, -2.5] } }
-        };
-      }
-    };`
+    const scriptV1 = [
+      '@deterministic',
+      'pub fn step(state: str, input: str) -> Result<str, str> {',
+      '    let _ = state',
+      '    let ci = std.json.Cursor.new(input)',
+      '    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }',
+      '    let x = std.f64.sin(tick.to_f64() * 0.08f64) * 1.5f64',
+      '    .Ok("{\\"state\\":{\\"version\\":1,\\"ticksSeen\\":${tick}},\\"camera\\":{\\"eye\\":[0,3.2,8.2],\\"target\\":[0,1.0,0],\\"fov\\":48},\\"actors\\":{\\"runner\\":{\\"translation\\":[${x},0.5,-2.5]}}}")',
+      '}',
+      '',
+    ].join('\n')
 
     const patched = await pe(['scene.patch', JSON.stringify({
       base: rev,
@@ -487,6 +488,8 @@ test('live Play -> F1 Pause -> Free-Fly -> Buffers/Overlays -> Shift-Click 3 Ite
       await delay(250)
     }
     assert.ok(afterUndo, 'Ctrl+Z should commit revision.revert and live-swap back in frozen frame')
+    assert.equal(afterUndo.revision, (await pe(['session.attach', '{}'], sid)).revision,
+      'the first visible undo frame must carry the undo revision even when its build was cached')
     assert.equal(afterUndo.tick, frozenTick, 'tick must remain frozen across Ctrl+Z undo')
     await delay(100)
     const capUndo = await pe(['runtime.selection', JSON.stringify({ attachment: att, capture: true })], sid)
@@ -514,13 +517,28 @@ test('live Play -> F1 Pause -> Free-Fly -> Buffers/Overlays -> Shift-Click 3 Ite
     assert.ok(afterRedo, 'Ctrl+Shift+Z should redo and live-swap back to blue')
     await delay(100)
     const capRedo = await pe(['runtime.selection', JSON.stringify({ attachment: att, capture: true })], sid)
+    assert.equal(afterRedo.revision, (await pe(['session.attach', '{}'], sid)).revision,
+      'the first visible redo frame must carry the redo revision even when its build was cached')
     const redoMid = samplePatchRGB(decodePng(await fs.readFile(capRedo.previews[0])), uvMid[0], uvMid[1])
     assert.ok(redoMid[2] > redoMid[0] + 40, `expected blue restored after Ctrl+Shift+Z redo, got RGB=${redoMid}`)
     rev = afterRedo.revision
     const liveBuildAfterRedo = afterRedo.build
 
     // 9. ProgramSwap in frozen frame (update gameplay script to state.version = 2 without restarting).
-    const scriptV2 = scriptV1.replace('version: 1', 'version: 2, glow: f.params?.glow ?? null')
+    const scriptV2 = [
+      '@deterministic',
+      'pub fn step(state: str, input: str) -> Result<str, str> {',
+      '    let _ = state',
+      '    let ci = std.json.Cursor.new(input)',
+      '    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }',
+      '    let x = std.f64.sin(tick.to_f64() * 0.08f64) * 1.5f64',
+      '    let params = ci.field("params") catch { _ => std.json.Cursor.new("{}") }',
+      '    let glow_c = params.field("glow") catch { _ => std.json.Cursor.new("null") }',
+      '    let glow = std.text.from_utf8_lossy(glow_c.raw() catch { _ => "null" })',
+      '    .Ok("{\\"state\\":{\\"version\\":2,\\"glow\\":${glow},\\"ticksSeen\\":${tick}},\\"camera\\":{\\"eye\\":[0,3.2,8.2],\\"target\\":[0,1.0,0],\\"fov\\":48},\\"actors\\":{\\"runner\\":{\\"translation\\":[${x},0.5,-2.5]}}}")',
+      '}',
+      '',
+    ].join('\n')
     const progPatch = await pe(['scene.patch', JSON.stringify({
       base: rev,
       requestKey: 'k-patch-prog',
@@ -532,9 +550,17 @@ test('live Play -> F1 Pause -> Free-Fly -> Buffers/Overlays -> Shift-Click 3 Ite
     assert.equal(preflightProg.compatible, true, JSON.stringify(preflightProg))
     assert.equal(preflightProg.restartRequired, false)
     assert.equal(preflightProg.steps[0].kind, 'programSwap')
-    await pe(['runtime.apply', JSON.stringify({
+    const programEdit = {
       attachment: att, fromBuild: liveBuildAfterRedo, build: b3, expectedTick: frozenTick, requestKey: 'k-apply-prog',
-    })], sid)
+    }
+    const applied = await pe(['runtime.apply', JSON.stringify(programEdit)], sid)
+    assert.deepEqual(await pe(['runtime.apply', JSON.stringify(programEdit)], sid), applied)
+    await assert.rejects(pe(['runtime.apply', JSON.stringify({
+      ...programEdit, requestKey: 'k-stale-prog',
+    })], sid), /(?:live_update_rolled_back|Live update failed)/)
+    const afterStale = await pe(['runtime.selection', JSON.stringify({ attachment: att })], sid)
+    assert.equal(afterStale.liveBuild, b3)
+    assert.equal(afterStale.tick, frozenTick)
 
     // 9b. Each returned rollback is a complete call. First undo and redo an edit that adds a parameter and
     // previews it, so the build restored by the undo does not declare the preview it drops.

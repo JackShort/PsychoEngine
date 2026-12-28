@@ -1,0 +1,382 @@
+/// Authoring inputs for cutting a finished model. Dimensions, paint and
+/// slicing are single precision. Asset settings store their exact values.
+namespace pe_destruction
+
+@derive(Copy)
+struct WCutPlane {
+    point: pe_math.Vec3
+    normal: pe_math.Vec3
+}
+
+struct WPattern {
+    kind: str
+    stagger: f32
+    grain: pe_math.Vec3
+    elongation: f32
+    centers: Vec<pe_math.Vec3>
+    spread: f32
+    center: Option<pe_math.Vec3>
+    axis: pe_math.Vec3
+    rings: u32
+    spokes: u32
+    planes: Vec<WCutPlane>
+}
+
+@derive(Copy)
+struct WRegion {
+    center: pe_math.Vec3
+    half: Option<pe_math.Vec3>
+    radius: f32
+}
+
+fn WRegion.contains(r: WRegion, p: pe_math.Vec3) -> bool {
+    if r.half is .Some(h) {
+        let d = p.sub(r.center).abs()
+        return d.x <= h.x && d.y <= h.y && d.z <= h.z
+    }
+    p.distance(r.center) <= r.radius
+}
+
+struct WModifier {
+    op: str
+    area: Option<WRegion>
+    material: Option<str>
+    anchored: bool
+    multiplier: f32
+    plane: WCutPlane
+    thickness: f32
+    level: u32
+    id: u32
+}
+
+struct WRecipe {
+    size: Option<pe_math.Vec3>
+    pieces: u32
+    jitter: f32
+    rough: f32
+    grain: f32
+    seed: u32
+    material: str
+    materials: std.json.Value
+    auto_materials: bool
+    pattern: WPattern
+    ops: Vec<WModifier>
+    paint: Option<[f32; 4]>
+    uv: Option<[f32; 2]>
+    rubble: f32
+    levels: u32
+    cluster_scale: f32
+}
+
+fn WRecipe.piece(r: WRecipe, span: pe_math.Vec3, cells: f32) -> pe_math.Vec3 {
+    if r.size is .Some(size) { return size }
+    let side = std.f32.max(0.05f32, pe_math.libm_cbrt_f32(span.x * span.y * span.z / cells))
+    pe_math.Vec3.new(side * 1.08f32, side * 0.86f32, side * 1.08f32)
+}
+
+fn wr_num(v: std.json.Value, key: str, fallback: f32) -> f32 fails { DestructionError } {
+    if !jhas(v,key) { return fallback }
+    let .Some(f) = jget_f32(v,key) else { fail destr_err("recipe.$key needs a number") }
+    f
+}
+
+fn wr_nat(v: std.json.Value, key: str, fallback: u32) -> u32 fails { DestructionError } {
+    if !jhas(v,key) { return fallback }
+    let number = jget(v,key) ?? jnull()
+    let .Some(n) = number.as_u64() else { fail destr_err("recipe.$key needs an unsigned integer") }
+    if n > 4294967295u64 { fail destr_err("recipe.$key is too large") }
+    n.to_u32()
+}
+
+fn wr_bool(v: std.json.Value, key: str, fallback: bool) -> bool fails { DestructionError } {
+    if !jhas(v,key) { return fallback }
+    let .Some(b) = jget_bool(v,key) else { fail destr_err("recipe.$key needs a boolean") }
+    b
+}
+
+fn wr_optional(v: std.json.Value, key: str) -> bool {
+    let .Some(value) = jget(v,key) else { return false }
+    !(value is .Null)
+}
+
+fn wr_vec(v: std.json.Value, key: str) -> pe_math.Vec3 fails { DestructionError } {
+    let .Some(p) = jget_vec3(v,key) else { fail destr_err("recipe.$key needs three numbers") }
+    pe_math.Vec3.from_array(p)
+}
+
+fn wr_point(p: pe_math.Vec3) -> std.json.Value { jvec3_f64(p.as_dvec3().to_array()) }
+
+fn WCutPlane.read(v: std.json.Value, kind: str) -> WCutPlane fails { DestructionError } {
+    let p = wr_vec(v,"point")?
+    let n = wr_vec(v,"normal")?
+    if n.length_squared() <= 1.0e-8f32 { fail destr_err("$kind normal must be nonzero") }
+    WCutPlane { point: p, normal: n }
+}
+
+fn WPattern.read(v: std.json.Value) -> WPattern fails { DestructionError } {
+    let kind = jget_str(v,"type") ?? ""
+    let p = WPattern {
+        kind: kind.clone(), stagger: 0.5f32, grain: pe_math.Vec3.unit_y(), elongation: 3.0f32,
+        centers: Vec.new<pe_math.Vec3>(), spread: 2.5f32, center: .None,
+        axis: pe_math.Vec3.unit_z(), rings: 4u32, spokes: 8u32, planes: Vec.new<WCutPlane>()
+    }
+    if kind == "voronoi" {
+        cook_check_keys(v, ["type"], "pattern")?
+    } else if kind == "masonry" {
+        cook_check_keys(v, ["type","stagger"], "pattern")?
+        p.stagger = wr_num(v,"stagger",p.stagger)?
+        if p.stagger < 0.0f32 || p.stagger > 0.75f32 { fail destr_err("masonry stagger must be 0 to 0.75") }
+    } else if kind == "directional" {
+        cook_check_keys(v, ["type","grain","elongation"], "pattern")?
+        if jhas(v,"grain") { p.grain = wr_vec(v,"grain")? }
+        p.elongation = wr_num(v,"elongation",p.elongation)?
+        if p.grain.length_squared() <= 1.0e-8f32 { fail destr_err("directional grain must be nonzero") }
+        if p.elongation < 1.0f32 || p.elongation > 16.0f32 { fail destr_err("directional elongation must be 1 to 16") }
+    } else if kind == "clustered" {
+        cook_check_keys(v, ["type","centers","spread"], "pattern")?
+        let centers = jget(v,"centers") ?? jnull()
+        let .List { items } = centers else { fail destr_err("clustered needs 1 to 64 centers") }
+        if items.len() == 0u64 || items.len() > 64u64 { fail destr_err("clustered needs 1 to 64 centers") }
+        for i in 0u64..items.len() {
+            let item = items[i]
+            let .Some(point) = j_as_vec3_f32(item) else { fail destr_err("centers need three numbers each") }
+            p.centers.push(pe_math.Vec3.from_array(point))
+        }
+        p.spread = wr_num(v,"spread",p.spread)?
+        if p.spread < 0.05f32 || p.spread > 1000.0f32 { fail destr_err("clustered spread must be 0.05 to 1000 m") }
+    } else if kind == "radial" {
+        cook_check_keys(v, ["type","center","axis","rings","spokes"], "pattern")?
+        if wr_optional(v,"center") { p.center = .Some(wr_vec(v,"center")?) }
+        if jhas(v,"axis") { p.axis = wr_vec(v,"axis")? }
+        p.rings = wr_nat(v,"rings",p.rings)?
+        p.spokes = wr_nat(v,"spokes",p.spokes)?
+        if p.axis.length_squared() <= 1.0e-8f32 { fail destr_err("radial axis must be nonzero") }
+        if p.rings < 1u32 || p.rings > 32u32 || p.spokes < 3u32 || p.spokes > 64u32 {
+            fail destr_err("radial needs 1..=32 rings and 3..=64 spokes")
+        }
+    } else if kind == "planar" {
+        cook_check_keys(v, ["type","planes"], "pattern")?
+        let planes = jget(v,"planes") ?? jnull()
+        let .List { items } = planes else { fail destr_err("planar pattern needs 1 to 12 planes") }
+        if items.len() == 0u64 || items.len() > 12u64 { fail destr_err("planar pattern needs 1 to 12 planes") }
+        for i in 0u64..items.len() {
+            let item = items[i]
+            cook_check_keys(item, ["point","normal"], "plane")?
+            p.planes.push(WCutPlane.read(item, "planar")?)
+        }
+    } else { fail destr_err("unknown fracture pattern $kind") }
+    p
+}
+
+fn WPattern.json(p: WPattern) -> std.json.Value {
+    let o = JObj.new()
+    o.put("type",jstr(p.kind))
+    if p.kind == "masonry" {
+        o.put("stagger",jf64(p.stagger.to_f64()))
+    } else if p.kind == "directional" {
+        o.put("grain",wr_point(p.grain))
+        o.put("elongation",jf64(p.elongation.to_f64()))
+    } else if p.kind == "clustered" {
+        let points = Vec.new<std.json.Value>()
+        for c in p.centers { points.push(wr_point(c)) }
+        o.put("centers",jlist(move points))
+        o.put("spread",jf64(p.spread.to_f64()))
+    } else if p.kind == "radial" {
+        o.put("center",match p.center { .Some(c) => wr_point(c), .None => jnull() })
+        o.put("axis",wr_point(p.axis))
+        o.put("rings",ju32(p.rings))
+        o.put("spokes",ju32(p.spokes))
+    } else if p.kind == "planar" {
+        let planes = Vec.new<std.json.Value>()
+        for plane in p.planes {
+            let item = JObj.new()
+            item.put("point",wr_point(plane.point))
+            item.put("normal",wr_point(plane.normal))
+            planes.push(item.build())
+        }
+        o.put("planes",jlist(move planes))
+    }
+    o.build()
+}
+
+
+fn WRegion.read(v: std.json.Value) -> WRegion fails { DestructionError } {
+    let shape = jget_str(v,"shape") ?? ""
+    let c = wr_vec(v,"center")?
+    if shape == "box" {
+        cook_check_keys(v,["shape","center","half_extents"],"region")?
+        return WRegion { center: c, half: .Some(wr_vec(v,"half_extents")?), radius: 0.0f32 }
+    }
+    if shape != "sphere" { fail destr_err("unknown region shape $shape") }
+    cook_check_keys(v,["shape","center","radius"],"region")?
+    let .Some(radius) = jget_f32(v,"radius") else { fail destr_err("sphere needs a radius") }
+    WRegion { center: c, half: .None, radius }
+}
+
+fn WRegion.json(r: WRegion) -> std.json.Value {
+    let o = JObj.new()
+    o.put("shape",jstr(if r.half is .Some(_) { "box" } else { "sphere" }))
+    o.put("center",wr_point(r.center))
+    if r.half is .Some(h) { o.put("half_extents",wr_point(h)) }
+    else { o.put("radius",jf64(r.radius.to_f64())) }
+    o.build()
+}
+
+fn WModifier.read(v: std.json.Value) -> WModifier fails { DestructionError } {
+    let op = jget_str(v,"op") ?? ""
+    let m = WModifier {
+        op: op.clone(), area: .None, material: .None, anchored: true, multiplier: 1.0f32,
+        plane: WCutPlane { point: pe_math.Vec3.zero(), normal: pe_math.Vec3.zero() },
+        thickness: 0.5f32, level: 0u32, id: 0u32
+    }
+    if op == "anchor" {
+        cook_check_keys(v,["op","region","material","anchored"],"anchor")?
+        m.anchored = wr_bool(v,"anchored",true)?
+    } else if op == "unbreakable" || op == "material" {
+        cook_check_keys(v,["op","region","material"],op)?
+    } else if op == "joinStrength" {
+        cook_check_keys(v,["op","region","material","multiplier"],op)?
+        m.multiplier = wr_num(v,"multiplier",0.0f32)?
+        if m.multiplier < 0.05f32 || m.multiplier > 100.0f32 { fail destr_err("joinStrength multiplier must be 0.05 to 100") }
+    } else if op == "weakPlane" {
+        cook_check_keys(v,["op","point","normal","thickness","multiplier"],op)?
+        m.plane = WCutPlane.read(v,op)?
+        m.thickness = wr_num(v,"thickness",0.5f32)?
+        m.multiplier = wr_num(v,"multiplier",0.0f32)?
+        if m.thickness < 0.01f32 || m.thickness > 100.0f32 || m.multiplier < 0.05f32 || m.multiplier > 100.0f32 {
+            fail destr_err("weakPlane bounds invalid")
+        }
+    } else if op == "cluster" {
+        cook_check_keys(v,["op","region","material","level","id"],op)?
+        m.level = wr_nat(v,"level",4u32)?
+        if m.level > 3u32 { fail destr_err("cluster modifier level must be 0 to 3") }
+        if !jhas(v,"id") { fail destr_err("cluster needs an id") }
+        m.id = wr_nat(v,"id",0u32)?
+    } else { fail destr_err("unknown recipe modifier $op") }
+    if wr_optional(v,"region") {
+        m.area = .Some(WRegion.read(jget(v,"region") ?? jnull())?)
+    }
+    if op == "material" || wr_optional(v,"material") {
+        let .Some(name) = jget_str(v,"material") else { fail destr_err("$op needs a material name") }
+        if op == "material" { let _ = material_resolve(name,.None)? }
+        m.material = .Some(name.clone())
+    }
+    m
+}
+
+fn WModifier.json(m: WModifier) -> std.json.Value {
+    let o = JObj.new()
+    o.put("op",jstr(m.op))
+    if m.op == "weakPlane" {
+        o.put("point",wr_point(m.plane.point))
+        o.put("normal",wr_point(m.plane.normal))
+        o.put("thickness",jf64(m.thickness.to_f64()))
+    } else {
+        o.put("region",match m.area { .Some(a) => a.json(), .None => jnull() })
+        o.put("material",match m.material { .Some(name) => jstr(name), .None => jnull() })
+    }
+    if m.op == "anchor" { o.put("anchored",jbool(m.anchored)) }
+    if m.op == "weakPlane" || m.op == "joinStrength" { o.put("multiplier",jf64(m.multiplier.to_f64())) }
+    if m.op == "cluster" {
+        o.put("level",ju32(m.level))
+        o.put("id",ju32(m.id))
+    }
+    o.build()
+}
+
+fn WRecipe.read(v: std.json.Value) -> WRecipe fails { DestructionError } {
+    if v is .Null { return WRecipe.read(jobj_empty())? }
+    cook_check_keys(v,["size","pieces","jitter","rough","grain","seed","material","materials",
+        "autoMaterials","pattern","ops","paint","uv","rubble","levels","clusterScale"],"recipe")?
+    let size: Option<pe_math.Vec3> = .None
+    if wr_optional(v,"size") {
+        let s = wr_vec(v,"size")?
+        if s.min_element() < 0.05f32 || s.max_element() > 1000.0f32 { fail destr_err("size needs three lengths of 0.05 to 1000 m") }
+        size = .Some(s)
+    }
+    let pieces = wr_nat(v,"pieces",120u32)?
+    let jitter = wr_num(v,"jitter",0.3f32)?
+    let rough = wr_num(v,"rough",0.45f32)?
+    let grain = wr_num(v,"grain",1.1f32)?
+    let seed = wr_nat(v,"seed",1u32)?
+    let auto_materials = wr_bool(v,"autoMaterials",true)?
+    let rubble = wr_num(v,"rubble",0.5f32)?
+    let levels = wr_nat(v,"levels",0u32)?
+    let cluster_scale = wr_num(v,"clusterScale",2.2f32)?
+    if pieces < 2u32 || pieces.to_u64() > MAX_PARTS { fail destr_err("pieces must be 2 to $MAX_PARTS") }
+    if jitter < 0.0f32 || jitter > 0.5f32 { fail destr_err("jitter must be 0 to 0.5") }
+    if rough < 0.0f32 || rough > 10.0f32 || grain < 0.0f32 || grain > 100.0f32 { fail destr_err("rough must be 0 to 10 m and grain 0 to 100 m") }
+    if rubble < 0.0f32 || rubble > 1.0f32 { fail destr_err("rubble is a share, 0 to 1") }
+    if levels > 4u32 { fail destr_err("levels must be 0 to 4") }
+    if cluster_scale < 1.2f32 || cluster_scale > 8.0f32 { fail destr_err("clusterScale must be 1.2 to 8.0") }
+    let paint: Option<[f32; 4]> = .None
+    if wr_optional(v,"paint") {
+        let .Some(p) = jget_vec4(v,"paint") else { fail destr_err("paint needs four numbers of 0 to 1") }
+        for f in p { if f < 0.0f32 || f > 1.0f32 { fail destr_err("paint needs four numbers of 0 to 1") } }
+        paint = .Some(p)
+    }
+    let uv: Option<[f32; 2]> = .None
+    if wr_optional(v,"uv") {
+        let value = jget(v,"uv") ?? jnull()
+        let .List { items } = value else { fail destr_err("uv needs two numbers") }
+        if items.len() != 2u64 { fail destr_err("uv needs two numbers") }
+        let .Some(u) = j_as_f32_finite(items[0]) else { fail destr_err("uv needs two numbers") }
+        let .Some(w) = j_as_f32_finite(items[1]) else { fail destr_err("uv needs two numbers") }
+        uv = .Some([u,w])
+    }
+    let material = if jhas(v,"material") {
+        let .Some(name) = jget_str(v,"material") else { fail destr_err("recipe.material needs a name") }
+        name.clone()
+    } else { "concrete" }
+    let _ = material_resolve(material,.None)?
+    let materials = jget(v,"materials") ?? jobj_empty()
+    if materials is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i].is_empty() { fail destr_err("materials map cannot have empty key") }
+            let .Some(name) = values[i].as_str() else { fail destr_err("materials map needs preset names") }
+            let _ = material_resolve(name,.None)?
+        }
+    } else { fail destr_err("materials needs an object") }
+    let pattern = WPattern.read(jget(v,"pattern") ?? parse_json_str(r#"{"type":"voronoi"}"#)?)?
+    let ops = Vec.new<WModifier>()
+    if jget(v,"ops") is .Some(value) {
+        let .List { items } = value else { fail destr_err("recipe.ops needs a list") }
+        for i in 0u64..items.len() { ops.push(WModifier.read(items[i])?) }
+    }
+    WRecipe {
+        size, pieces, jitter, rough, grain, seed, material: move material, materials: move materials,
+        auto_materials, pattern: move pattern, ops: move ops, paint, uv, rubble, levels, cluster_scale
+    }
+}
+
+fn WRecipe.json(r: WRecipe) -> std.json.Value {
+    let o = JObj.new()
+    if r.size is .Some(s) { o.put("size",wr_point(s)) }
+    o.put("pieces",ju32(r.pieces))
+    o.put("jitter",jf64(r.jitter.to_f64()))
+    o.put("rough",jf64(r.rough.to_f64()))
+    o.put("grain",jf64(r.grain.to_f64()))
+    o.put("seed",ju32(r.seed))
+    o.put("material",jstr(r.material))
+    if r.materials is .Object { keys, .. } {
+        if keys.len() != 0u64 { o.put("materials",jclone(r.materials)) }
+    }
+    o.put("autoMaterials",jbool(r.auto_materials))
+    o.put("pattern",r.pattern.json())
+    if r.ops.len() != 0u64 {
+        let ops = Vec.with_capacity<std.json.Value>(r.ops.len())
+        for m in r.ops { ops.push(m.json()) }
+        o.put("ops",jlist(move ops))
+    }
+    if r.paint is .Some(p) { o.put("paint",jvec4_f64([p[0].to_f64(),p[1].to_f64(),p[2].to_f64(),p[3].to_f64()])) }
+    if r.uv is .Some(u) {
+        let uv = Vec.new<std.json.Value>()
+        uv.push(jf64(u[0].to_f64()))
+        uv.push(jf64(u[1].to_f64()))
+        o.put("uv",jlist(move uv))
+    }
+    o.put("rubble",jf64(r.rubble.to_f64()))
+    o.put("levels",ju32(r.levels))
+    o.put("clusterScale",jf64(r.cluster_scale.to_f64()))
+    o.build()
+}

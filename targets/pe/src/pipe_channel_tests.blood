@@ -52,7 +52,7 @@ test "a named pipe needs its own kind of address, and exists only on Windows" {
 }
 
 test "the service answers over a pipe" {
-    provide { engine.Errands.Folderless, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw } {
+    provide { AuthorCache.Live, engine.Errands.Folderless, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw, pe.ffi.codecs.CodecsRaw, pe_script.ScriptDlRaw } {
         if !channel_is_pipe() { return }
         let address = "\\\\.\\pipe\\pe-pipe-test-${std.sys.Process.pid()}"
         let door = match listen_at_pipe(address) { .Ok(d) => d, .Err(_) => { assert false; return } }
@@ -66,6 +66,7 @@ test "the service answers over a pipe" {
         assert clients.len() == 1u64 && token == 101u64 && r.slots.active == 1u64
         assert hear_pipe_client(mut r.poller, mut clients[0u64], mut r.slots)
         let (count, ends) = answer_client(
+            |mut s: engine.EngineService, op: str, payload: str| -> Result<str, engine.EngineFault> { s.run(op, payload) },
             mut r.poller, mut clients[0u64], mut r.slots, false, false, r.opts, .None, "",
             mut r.svc, mut r.mcp, r.bundle, r.reg, .None, 0u64,
         )
@@ -102,11 +103,297 @@ test "the service answers over a pipe" {
         close_pipe(mine)
         assert hear_pipe_client(mut r.poller, mut clients[0u64], mut r.slots) && clients[0u64].gone
         let _ = answer_client(
+            |mut s: engine.EngineService, op: str, payload: str| -> Result<str, engine.EngineFault> { s.run(op, payload) },
             mut r.poller, mut clients[0u64], mut r.slots, false, false, r.opts, .None, "",
             mut r.svc, mut r.mcp, r.bundle, r.reg, .None, 1u64,
         )
         assert clients[0u64].closed && r.slots.active == 0u64
         close_pipe(door)
         let _ = try std.sys.Poll.close(mut r.poller)
+    }
+}
+
+/// Helper: drives one real POSIX Unix socket client/server request-response turn using the shared
+/// daemon framing protocol (`bind_unix_daemon_socket` + `answer_client`).
+priv fn unix_roundtrip_one(
+    door_fd: std.os.Fd,
+    sock_path: str,
+    mut r: WaitingRoom,
+    request_line: str,
+) -> Result<str, engine.EngineFault>
+needs { AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw, pe.ffi.codecs.CodecsRaw, pe_script.ScriptDlRaw } {
+    let framed = engine.encode_framed_line(request_line)?
+    let cfd = std.sys.Unix.connect(sock_path) catch {
+        _ => return .Err(engine.EngineFault.new("socket_connect_failed", "connect failed"))
+    }
+    if (try std.sys.Net.send(cfd, framed.view_of())).is_err() {
+        std.sys.Net.close_quiet(move cfd)
+        return .Err(engine.EngineFault.new("socket_io", "send failed"))
+    }
+
+    let sfd = std.sys.Unix.accept(door_fd) catch {
+        _ => {
+            std.sys.Net.close_quiet(move cfd)
+            return .Err(engine.EngineFault.new("socket_io", "accept failed"))
+        }
+    }
+    let _ = try std.sys.Net.set_nonblocking(sfd, true)
+    let raw_sfd = std.os.into_raw(move sfd)
+    assert r.slots.try_acquire()
+    let client = DaemonClient {
+        token: 500u64
+        fd_raw: raw_sfd
+        kind: .Unix
+        rx: std.bytes.Bytes.with_capacity(4096u64)
+        tx: std.bytes.Bytes.with_capacity(4096u64)
+        tx_off: 0u64
+        close_after_tx: false
+        closed: false
+        pipe: 0u64
+    }
+    for _ in 0u64..100u64 {
+        let _ = raw_fd_recv(raw_sfd, mut client.rx, 65536u64)
+        if engine.decode_framed_line(client.rx.view_of()) is .Ok(.Some(_)) { break }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+    let _ = answer_client(
+        |mut s: engine.EngineService, op: str, payload: str| -> Result<str, engine.EngineFault> { s.run(op, payload) },
+        mut r.poller, mut client, mut r.slots, false, false, r.opts, .None, "",
+        mut r.svc, mut r.mcp, r.bundle, r.reg, .None, 0u64,
+    )
+    let _ = try std.sys.Net.set_nonblocking(cfd, true)
+    let reply_buf = std.bytes.Bytes.with_capacity(65536u64)
+    let reply_line = ""
+    for _ in 0u64..400u64 {
+        flush_client_tx(mut r.poller, mut client, mut r.slots)
+        match try std.sys.Net.recv_upto(cfd, mut reply_buf, 65536u64) {
+            .Ok(0u64) => break
+            .Ok(_) => {
+                if engine.decode_framed_line(reply_buf.view_of()) is .Ok(.Some((line, _))) {
+                    reply_line = line
+                    break
+                }
+            }
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(1i64))
+        }
+    }
+    close_and_deregister_client(mut r.poller, mut client, mut r.slots)
+    std.sys.Net.close_quiet(move cfd)
+    if reply_line.is_empty() {
+        return .Err(engine.EngineFault.new("socket_eof", "no reply received"))
+    }
+    .Ok(reply_line)
+}
+
+test "daemon_pipe_is_claimed_once_and_answers_the_shared_protocol" {
+    provide {
+        AuthorCache.Live, engine.Errands.Folderless, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw, pe.ffi.codecs.CodecsRaw, pe_script.ScriptDlRaw,
+    } {
+        // 1. Validate Windows named pipe name & owner-only SDDL security descriptor checks on ALL OSes
+        // (`packages/engine/src/transport.blood:130,:147`).
+        assert validate_pipe_channel_address("\\\\.\\pipe\\pe-res-0123456789abcdef") is .Ok(_)
+        assert validate_pipe_channel_address("/tmp/pe-res.sock") is .Err(engine.EngineFault { code: "invalid_socket", .. })
+        assert validate_pipe_channel_address("\\\\.\\pipe\\") is .Err(engine.EngineFault { code: "invalid_socket", .. })
+        assert validate_pipe_channel_address("\\\\.\\pipe\\nested\\bad") is .Err(engine.EngineFault { code: "invalid_socket", .. })
+        assert validate_pipe_channel_address("\\\\.\\pipe\\slash/bad") is .Err(engine.EngineFault { code: "invalid_socket", .. })
+        let long_tail = std.bytes.Bytes.with_capacity(270u64)
+        for _ in 0u64..260u64 { long_tail.push_byte(97u8) }
+        assert validate_pipe_channel_address("\\\\.\\pipe\\${std.text.from_utf8_lossy(long_tail.view_of())}") is .Err(engine.EngineFault { code: "invalid_socket", .. })
+
+        let good_sid = "S-1-5-21-3623811015-3361044348-30300820-1013"
+        let sddl = match validate_pipe_owner_sddl(good_sid) {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        assert sddl == "O:${good_sid}D:P(A;;GA;;;${good_sid})"
+        assert validate_pipe_owner_sddl("") is .Err(_)
+        assert validate_pipe_owner_sddl("not-a-sid") is .Err(_)
+        assert validate_pipe_owner_sddl("S-1-5-21;D:(A;;GA;;;WD)") is .Err(_)
+
+        // 2. Live single-claim & shared protocol verification over the native private channel
+        let .Some(r) = waiting_room() else { assert false; return }
+        if channel_is_pipe() {
+            let addr = "\\\\.\\pipe\\pe-proto-test-${std.sys.Process.pid()}"
+            let door = match listen_at_pipe(addr) { .Ok(d) => d, .Err(_) => { assert false; return } }
+            // Single-claim guarantee
+            assert listen_at_pipe(addr) is .Err(engine.EngineFault { code: "socket_in_use", .. })
+            let clients = Vec.new<DaemonClient>()
+            let token: u64 = 100u64
+            let req = engine.encode_daemon_request_envelope("7", r.svc.actor, "capabilities", "{}")
+            let mine = match send_over_pipe(addr, req) { .Ok(p) => p, .Err(_) => { close_pipe(door); assert false; return } }
+            welcome_pipe_callers(door, mut clients, mut r.slots, mut token)
+            assert hear_pipe_client(mut r.poller, mut clients[0u64], mut r.slots)
+            let _ = answer_client(
+                |mut s: engine.EngineService, op: str, payload: str| -> Result<str, engine.EngineFault> { s.run(op, payload) },
+                mut r.poller, mut clients[0u64], mut r.slots, false, false, r.opts, .None, "",
+                mut r.svc, mut r.mcp, r.bundle, r.reg, .None, 0u64,
+            )
+            match read_pipe_answer(addr, mine) {
+                .Ok(ans) => assert ans.contains("\"id\":\"7\"") && ans.contains("\"result\":") && ans.contains("\"schema\":\"${r.svc.plugins.catalog_digest()}\"")
+                .Err(_) => assert false
+            }
+            close_pipe(mine)
+            close_pipe(door)
+            let _ = try std.sys.Poll.close(mut r.poller)
+            return
+        }
+
+        // POSIX: real owner-only (0o600) Unix domain socket single-claim + shared protocol roundtrips
+        let sock = "/tmp/pe-pipe-proto-${std.sys.Process.pid()}.sock"
+        let _ = try std.sys.Fs.remove(sock)
+        let door = match bind_unix_daemon_socket(sock) {
+            .Ok(fd) => move fd
+            .Err(_) => {
+                let _ = try std.sys.Poll.close(mut r.poller)
+                assert false
+                return
+            }
+        }
+        // Single-claim guarantee: a second daemon cannot hijack the live socket
+        match bind_unix_daemon_socket(sock) {
+            .Ok(dup) => {
+                std.sys.Net.close_quiet(move dup)
+                std.sys.Net.close_quiet(move door)
+                let _ = try std.sys.Fs.remove(sock)
+                let _ = try std.sys.Poll.close(mut r.poller)
+                assert false
+                return
+            }
+            .Err(f) => assert f.code == "socket_in_use"
+        }
+        // Drain the single-claim liveness probe connection queued by `bind_unix_daemon_socket`
+        if (try std.sys.Unix.accept(door)) is .Ok(probe_sfd) {
+            std.sys.Net.close_quiet(move probe_sfd)
+        }
+
+        // The wire envelope speaks the core ABI. Capabilities reports the linked catalog.
+        assert r.svc.plugins.catalog_digest() != engine.registry_schema_digest()
+        // (a) `capabilities` with exact correlation id `"7"` & schema
+        let cap_req = engine.encode_daemon_request_envelope("7", r.svc.actor, "capabilities", "{}")
+        let cap_ans = match unix_roundtrip_one(door, sock, mut r, cap_req) {
+            .Ok(s) => s
+            .Err(f) => { std.test.assert_eq(f.code, "", f.message); "" }
+        }
+        assert cap_ans.contains("\"id\":\"7\"") && cap_ans.contains("\"result\":")
+        assert cap_ans.contains("\"actor\":\"${r.svc.actor}\"") && cap_ans.contains("\"schema\":\"${r.svc.plugins.catalog_digest()}\"")
+
+        // (b) Structured fault preservation (`describe` of nonexistent operation)
+        let bad_req = engine.encode_daemon_request_envelope("8", r.svc.actor, "describe", "{\"name\":\"no.such\"}")
+        let bad_ans = match unix_roundtrip_one(door, sock, mut r, bad_req) {
+            .Ok(s) => s
+            .Err(_) => { assert false; "" }
+        }
+        assert bad_ans.contains("\"id\":\"8\"") && bad_ans.contains("\"error\":")
+
+        // (c) Foreign actor refusal
+        let foreign_req = engine.encode_daemon_request_envelope("9", "stranger", "capabilities", "{}")
+        let foreign_ans = match unix_roundtrip_one(door, sock, mut r, foreign_req) {
+            .Ok(s) => s
+            .Err(_) => { assert false; "" }
+        }
+        assert foreign_ans.contains("\"id\":\"9\"") && foreign_ans.contains("\"error\":") && foreign_ans.contains("actor mismatch")
+
+        // (d) Large answer framing (`sdk.types`)
+        let big_req = engine.encode_daemon_request_envelope("10", r.svc.actor, "sdk.types", "{}")
+        let big_ans = match unix_roundtrip_one(door, sock, mut r, big_req) {
+            .Ok(s) => s
+            .Err(_) => { assert false; "" }
+        }
+        assert big_ans.contains("\"id\":\"10\"") && big_ans.contains("\"result\":") && big_ans.len() > 2048u64
+
+        std.sys.Net.close_quiet(move door)
+        let _ = try std.sys.Fs.remove(sock)
+        let _ = try std.sys.Poll.close(mut r.poller)
+    }
+}
+
+test "pipe_channel stay service address resolution, offer JSON, and single-claim spawn" {
+    provide {
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live,
+        pe.ffi.pipe.PipeRaw,
+    } {
+        let home = "/tmp/pe-stay-test-home-${std.sys.Process.pid()}"
+        // Windows address MUST be a validated `\\.\pipe\pe-res-...` name (never `/tmp/...sock`)
+        let win_addr = match stay_channel_address_for_os(home, true) {
+            .Ok(a) => a
+            .Err(_) => { assert false; return }
+        }
+        assert win_addr.starts_with("\\\\.\\pipe\\pe-res-")
+        assert validate_pipe_channel_address(win_addr) is .Ok(_)
+        assert validate_channel_address_for_os(win_addr, true) is .Ok(_)
+        assert validate_channel_address_for_os("/tmp/not-a-pipe.sock", true) is .Err(_)
+
+        // POSIX address MUST be an absolute `< 100`-byte `/tmp/pe-res-....sock` path
+        let posix_addr = match stay_channel_address_for_os(home, false) {
+            .Ok(a) => a
+            .Err(_) => { assert false; return }
+        }
+        assert posix_addr.starts_with("/tmp/pe-res-") && posix_addr.ends_with(".sock") && posix_addr.len() < 100u64
+        assert validate_channel_address_for_os(posix_addr, false) is .Ok(_)
+        assert validate_channel_address_for_os("relative.sock", false) is .Err(_)
+
+        // `build_stay_offer_json_for_os` emits Windows named pipe for Windows and Unix socket for POSIX
+        let win_offer = match build_stay_offer_json_for_os(home, "local", pe_plugin.GrantSet.all(), true) {
+            .Ok(o) => o
+            .Err(_) => { assert false; return }
+        }
+        if win_offer != "null" {
+            assert win_offer.contains("\"address\":\"\\\\\\\\.\\\\pipe\\\\pe-res-")
+            assert win_offer.contains("\"actor\":\"local\"") && win_offer.contains(engine.registry_schema_digest())
+        }
+        let posix_offer = match build_stay_offer_json_for_os(home, "local", pe_plugin.GrantSet.all(), false) {
+            .Ok(o) => o
+            .Err(_) => { assert false; return }
+        }
+        if posix_offer != "null" {
+            assert posix_offer.contains("\"address\":\"/tmp/pe-res-") && posix_offer.contains(".sock\"")
+        }
+
+        // Single-claim stay-alive spawning: when already bound, `ensure_stay_service_with` returns `.Ok(false)`
+        if !channel_is_pipe() {
+            let sock = "/tmp/pe-stay-live-${std.sys.Process.pid()}.sock"
+            let _ = try std.sys.Fs.remove(sock)
+            assert !stay_channel_is_alive(sock)
+            let listener = match bind_unix_daemon_socket(sock) {
+                .Ok(fd) => move fd
+                .Err(_) => { assert false; return }
+            }
+            assert stay_channel_is_alive(sock)
+            let spawned = match ensure_stay_service_with(sock, .None, .None, 250u64) {
+                .Ok(b) => b
+                .Err(_) => { std.sys.Net.close_quiet(move listener); let _ = try std.sys.Fs.remove(sock); assert false; return }
+            }
+            assert !spawned
+            std.sys.Net.close_quiet(move listener)
+            let _ = try std.sys.Fs.remove(sock)
+
+            // Spawn a real detached stay-alive listener via `ensure_stay_service_with`, verify it claims once
+            // and reports alive, then verify a second call returns `.Ok(false)` without re-spawning!
+            let py = "/usr/bin/python3"
+            if (std.sys.Fs.exists(py) catch { _ => false }) {
+                let stop_file = "/tmp/pe-stay-stop-${std.sys.Process.pid()}"
+                let _ = try std.sys.Fs.remove(stop_file)
+                let py_code = "import os,socket,sys,time\np=sys.argv[1]; sf=sys.argv[2]\ns=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)\ns.bind(p); os.chmod(p,0o600); s.listen(4); s.settimeout(0.05)\nt0=time.time()\nwhile not os.path.exists(sf) and time.time()-t0<5.0:\n  try:\n    c,_=s.accept(); c.close()\n  except socket.timeout:\n    pass\ns.close()\ntry: os.unlink(p)\nexcept OSError: pass\n"
+                let worker = JobWorker { program: py, args: ["-c", py_code, sock.clone(), stop_file.clone()] }
+                let first_spawn = match ensure_stay_service_with(sock, .Some(worker), .None, 2000u64) {
+                    .Ok(b) => b
+                    .Err(_) => { let _ = try std.sys.Fs.write(stop_file, std.bytes.of_str("1")); assert false; return }
+                }
+                assert first_spawn && stay_channel_is_alive(sock)
+                // Second claim sees live channel and returns `.Ok(false)` immediately!
+                let second_spawn = match ensure_stay_service_with(sock, .None, .None, 500u64) {
+                    .Ok(b) => b
+                    .Err(_) => { let _ = try std.sys.Fs.write(stop_file, std.bytes.of_str("1")); assert false; return }
+                }
+                assert !second_spawn
+                let _ = try std.sys.Fs.write(stop_file, std.bytes.of_str("1"))
+                std.sys.Clock.sleep(std.time.millis(120i64))
+                let _ = try std.sys.Fs.remove(stop_file)
+                let _ = try std.sys.Fs.remove(sock)
+            }
+        }
     }
 }

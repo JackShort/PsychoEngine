@@ -14,7 +14,7 @@ struct Sheet{
     // width grows, bits of the exponent by which the film slows down.
     ids:vec4u,
 }
-// `head`: 0, how many particles are sorted, in how many stretches they stand, and the places of all particles.
+// `head`: 0, room for sheets in this draw, 0, and the places of all particles.
 struct SheetTable{head:vec4u,at:array<Sheet>}
 @group(0) @binding(9) var<storage,read> sheets:SheetTable;
 // A sprite type holds one plus the row of its sheet above these bits.

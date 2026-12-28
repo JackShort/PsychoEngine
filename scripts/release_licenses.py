@@ -73,6 +73,7 @@ REPO_GENERATED = (
     ("licenses/NOTICE.md", "NOTICE.md"),
     ("licenses/manifest.json", "manifest.json"),
     ("licenses/web/THIRD-PARTY-NOTICES.txt", "web/THIRD-PARTY-NOTICES.txt"),
+    ("web/THIRD-PARTY-NOTICES.txt", "web/THIRD-PARTY-NOTICES.txt"),
     ("licenses/native/NATIVE-THIRD-PARTY-NOTICES.txt", "native/NATIVE-THIRD-PARTY-NOTICES.txt"),
 )
 

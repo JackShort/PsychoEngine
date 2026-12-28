@@ -1,0 +1,1171 @@
+/// Comprehensive 1:1 Painter parity & Path Tracer integration tests:
+/// proves EVERY newly-wired render pass encodes real GPU shaders, pipelines, bind groups,
+/// compute dispatches, draw calls, image/buffer copies, and readbacks into `Painter`'s
+/// `pe-gpu-abi` command stream (ZERO no-ops, ZERO synthetic pixel fallbacks!).
+namespace pe_render
+
+// ---------------------------------------------------------------------------
+// Stream Inspection Helpers (Real `pe_gpu_abi` Command-Stream Verification)
+// ---------------------------------------------------------------------------
+
+priv struct StreamSummary {
+    shader_labels: Vec<str>
+    render_passes: Vec<str>
+    compute_passes: Vec<str>
+    draws: u32
+    indexed_draws: u32
+    dispatches: u32
+    image_copies: u32
+    buf_copies: u32
+    tex_to_buf: u32
+    readbacks: Vec<u32>
+}
+
+priv fn stream_text(d: pe_gpu_abi.GpuDevice, at: u64, off_word: u64) -> str {
+    let first = d.stream.cmds[at + off_word].to_u64()
+    let len = d.stream.cmds[at + off_word + 1u64].to_u64()
+    if first + len > d.stream.payload.len() { return "" }
+    let bytes = d.stream.payload.items.slice(first, first + len)
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn inspect_stream(d: pe_gpu_abi.GpuDevice) -> StreamSummary {
+    let out = StreamSummary {
+        shader_labels: []
+        render_passes: []
+        compute_passes: []
+        draws: 0u32
+        indexed_draws: 0u32
+        dispatches: 0u32
+        image_copies: 0u32
+        buf_copies: 0u32
+        tex_to_buf: 0u32
+        readbacks: []
+    }
+    let at = 0u64
+    while at < d.stream.cmds.len() {
+        let head = d.stream.cmds[at]
+        let op = head & 0xffffu32
+        let words = (head >> 16u32).to_u64()
+        if words == 0u64 { break }
+        if op == pe_gpu_abi.OP_CREATE_SHADER_MODULE {
+            out.shader_labels.push(stream_text(d, at, 4u64))
+        } else if op == pe_gpu_abi.OP_WIDE_RENDER_PASS {
+            out.render_passes.push(stream_text(d, at, 1u64))
+        } else if op == pe_gpu_abi.OP_BEGIN_COMPUTE_PASS || op == pe_gpu_abi.OP_WIDE_COMPUTE_PASS {
+            out.compute_passes.push(stream_text(d, at, 1u64))
+        } else if op == pe_gpu_abi.OP_DRAW || op == pe_gpu_abi.OP_DRAW_INDIRECT {
+            out.draws += 1u32
+        } else if op == pe_gpu_abi.OP_DRAW_INDEXED || op == pe_gpu_abi.OP_MULTI_DRAW_INDIRECT {
+            out.indexed_draws += 1u32
+        } else if op == pe_gpu_abi.OP_DISPATCH_WORKGROUPS || op == pe_gpu_abi.OP_DISPATCH_INDIRECT {
+            out.dispatches += 1u32
+        } else if op == pe_gpu_abi.OP_IMAGE_TO_IMAGE || op == pe_gpu_abi.OP_COPY_TEXTURE_TO_TEXTURE {
+            out.image_copies += 1u32
+        } else if op == pe_gpu_abi.OP_COPY_BUFFER_TO_BUFFER {
+            out.buf_copies += 1u32
+        } else if op == pe_gpu_abi.OP_COPY_TEXTURE_TO_BUFFER || op == pe_gpu_abi.OP_IMAGE_TO_BUFFER {
+            out.tex_to_buf += 1u32
+        } else if op == pe_gpu_abi.OP_MAP_ASYNC {
+            // Word 1 is request_id
+            if at + 1u64 < d.stream.cmds.len() { out.readbacks.push(d.stream.cmds[at + 1u64]) }
+        }
+        at += words
+    }
+    out
+}
+
+priv fn has_str(list: [str], needle: str) -> bool {
+    for i in 0u64..list.len() { if list[i] == needle { return true } }
+    false
+}
+
+priv fn has_str_prefix(list: [str], prefix: str) -> bool {
+    for i in 0u64..list.len() {
+        if std.text.starts_with(list[i], prefix) { return true }
+    }
+    false
+}
+
+priv fn has_u32(list: [u32], needle: u32) -> bool {
+    for i in 0u64..list.len() { if list[i] == needle { return true } }
+    false
+}
+
+priv fn parity_box_mesh() -> art.PrimitiveMesh {
+    let verts = Vec.new<art.ModelVertex>()
+    let idxs = Vec.new<u32>()
+    for f in 0u64..6u64 {
+        let axis = f / 2u64
+        let side = if f % 2u64 == 0u64 { -1.0f32 } else { 1.0f32 }
+        let n: [f32; 3] = [0.0f32; 3]
+        let c: [f32; 3] = [0.0f32; 3]
+        let u: [f32; 3] = [0.0f32; 3]
+        n[axis] = side
+        c[(axis + 1u64) % 3u64] = side
+        u[(axis + 2u64) % 3u64] = 1.0f32
+        let normal = pe_math.Vec3.from_array(n)
+        let across = pe_math.Vec3.from_array(c)
+        let up = pe_math.Vec3.from_array(u)
+        let v0 = verts.len().to_u32()
+        for (a, b, uvx, uvy) in [
+            (-1.0f32, -1.0f32, 0.0f32, 0.0f32),
+            (1.0f32, -1.0f32, 1.0f32, 0.0f32),
+            (1.0f32, 1.0f32, 1.0f32, 1.0f32),
+            (-1.0f32, 1.0f32, 0.0f32, 1.0f32),
+        ] {
+            let pos = normal.add(across.scale(a)).add(up.scale(b)).scale(0.5f32)
+            verts.push(art.ModelVertex.new(pos, normal, pe_math.Vec2.new(uvx, uvy)))
+        }
+        for i in [v0, v0 + 1u32, v0 + 2u32, v0, v0 + 2u32, v0 + 3u32] { idxs.push(i) }
+    }
+    art.PrimitiveMesh { source: "parity_box", vertices: move verts, indices: move idxs }
+}
+
+priv fn parity_picture(w: u32, h: u32, move models: Models) -> Picture {
+    let lens = Lens {
+        eye: pe_math.Vec3.new(0.0f32, 1.5f32, 3.0f32)
+        target: pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+        near: 0.1f32
+        far: 200.0f32
+        width: w
+        height: h
+    }
+    let none = pe_math.Vec4.zero()
+    let gray = pe_math.vec4(0.3f32, 0.3f32, 0.3f32, 0.0f32)
+    Picture {
+        lens
+        scenery: art.Geometry.new()
+        models: move models
+        absent: 0u32
+        sky: SkyLight {
+            sun: pe_math.vec4(0.3f32, 0.85f32, 0.42f32, 3.0f32)
+            direct: pe_math.vec4(1.0f32, 0.95f32, 0.9f32, 1.0f32)
+            solar: pe_math.vec4(0.3f32, 0.85f32, 0.42f32, 1.0f32)
+            lunar: none
+            aerial: none
+            ambient_gain: 1.0f32
+            ambient: pe_math.Vec3.one()
+            diffuse: [none; 9]
+            table: Vec.filled<u8>(256u64, 0u8)
+            table_size: [8u32, 4u32]
+        }
+        now: Conditions {
+            exposure: 1.0f32
+            display: world.Grade.default().compile().params
+            weather: none
+            fog: 0.0f32
+            land: gray
+            trail: gray
+            lake: gray
+        }
+    }
+}
+
+priv fn parity_small_sky(filtered: bool) -> Vec<u8> fails { art.ArtError } {
+    let file = Vec.new<u8>()
+    for b in [68u8, 77u8, 69u8, if filtered { 50u8 } else { 49u8 }] { file.push(b) }
+    if filtered {
+        for i in 0u32..27u32 { push_word(mut file, std.f32.to_bits(i.to_f32() * 0.25f32)) }
+        for i in 0u64..art.SKY_LUT_BYTES { file.push((i % 251u64).to_u8()) }
+    }
+    push_word(mut file, 3u32)
+    for _ in 0u32..3u32 { file.push(1u8) }
+    for i in 1u32..7u32 {
+        let n = 2048u32 >> i
+        let pixels = Vec.filled<u8>((n * n / 2u32 * 3u32).to_u64(), 120u8)
+        let packed = art.jpeg_encode_baseline(pixels.view_of(), n, n / 2u32, 3u8, 80u32)?
+        push_word(mut file, packed.len().to_u32())
+        for b in packed { file.push(b) }
+    }
+    file
+}
+
+// ---------------------------------------------------------------------------
+// 1. Sky Picture (`sky_picture.blood`)
+// ---------------------------------------------------------------------------
+
+test "painter parity: cooked sky picture installs, filters SH bands, and rebinds sky & plugin frame" {
+    let p = parity_picture(64u32, 32u32, Models.none())
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let painter = Painter.new(mut k, p, PainterOptions {})?
+    assert !painter.sky_picture_ready()
+    let bg_before = painter.sky_picture_background()
+    let raw = parity_small_sky(true)?
+    // `parity_small_sky` omits the 2048px base mip (dummy 3 bytes), matching `sky_picture_tests.blood` compact mode.
+    assert painter.install_sky_bytes(mut k, raw.view_of(), true) is .Ok(_)
+    assert painter.sky_picture_ready()
+    assert painter.sky_picture_filtered()
+    assert painter.sky_picture_background().id != bg_before.id
+
+    p.air.own = .Some(OwnSky { tint: pe_math.Vec3.new(0.8f32, 0.9f32, 1.0f32), brightness: 1.5f32, ambient: 0.6f32, yaw: 0.4f32 })
+    k.sent(1u64)
+    let _ = painter.draw(mut k, p, Onset { cut: true })?
+    // `OFF_FRAME_SKY` carries brightness/yaw when cooked sky picture is active.
+    let sky_row = painter.last.row_at(OFF_FRAME_SKY)
+    assert sky_row.x > 0.0f32 || sky_row.y > 0.0f32 || sky_row.z > 0.0f32 || sky_row.w > 0.0f32
+    let s = inspect_stream(k.dev)
+    assert has_str(s.render_passes.view_of(), "sky and forward")
+}
+
+// ---------------------------------------------------------------------------
+// 2. Flickering & IES-Profile Lamps (`lamp_sources.blood`)
+// ---------------------------------------------------------------------------
+
+test "painter parity: flickering and IES-profile SceneLamps drive GPU lamp rows and shadow plan" {
+    let p = parity_picture(64u32, 32u32, Models.none())
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let painter = Painter.new(mut k, p, PainterOptions {})?
+
+    let light_spec = world.LightSpec {
+        color: "#ffaa66"
+        lumens: 1200.0f32
+        radius: 14.0f32
+        source: .Some(.Sphere { radius: 0.12f32 })
+        shadow: .Some(.Map)
+        spot: .Some(world.SpotSpec { direction: [0.0f32, -1.0f32, 0.0f32], inner: 15.0f32, outer: 45.0f32 })
+        scattering: .Some(0.8f32)
+    }
+    let spec = LampSpec {
+        light: move light_spec
+        flicker: .Some(LampFlicker { amount: 0.45f32, rate: 8.0f32, sway: 0.25f32 })
+        profile: .Some(LampShape { asset: "lamp_ies_0", roll: 15.0f32 })
+    }
+    let rest = pe_math.Mat4.from_translation(pe_math.Vec3.new(0.0f32, 2.5f32, 0.5f32))
+    let pset = ProfileSet {
+        names: ["lamp_ies_0"]
+        profiles: [LightProfile { projected: true, channels: 1u64, texels: Vec.filled<u8>(PROFILE_SIDE * PROFILE_SIDE, 200u8), solid_angle: 1.0f32 }]
+    }
+    let prof_copy = [LightProfile { projected: true, channels: 1u64, texels: Vec.filled<u8>(PROFILE_SIDE * PROFILE_SIDE, 200u8), solid_angle: 1.0f32 }]
+    let lamps = SceneLamps.new([LampEntity { id: "torch_0", root: "torch_0", rest, spec: move spec }], move pset, true)
+    painter.attach_lamps(mut k, move lamps, prof_copy, .Standard, true)?
+    assert painter.extras.lamps.profile_count == 1u64
+    assert painter.extras.lamps.reach_place is .Some(_)
+
+    painter.sample_lamps(LampMoment { tick: 10u32, alpha: 0.0f32, whole: false }, [p.lens.eye], [])
+    let rows_a = painter.active_lamps()
+    assert rows_a.len() == 1u64
+    k.sent(1u64)
+    let _ = painter.draw(mut k, p, Onset { cut: true })?
+
+    painter.sample_lamps(LampMoment { tick: 37u32, alpha: 0.5f32, whole: false }, [p.lens.eye], [])
+    let rows_b = painter.active_lamps()
+    assert rows_b.len() == 1u64
+    // Flicker + sway must modulate either watts or position across ticks!
+    let changed = rows_a[0u64].color_watts != rows_b[0u64].color_watts || rows_a[0u64].pos_radius != rows_b[0u64].pos_radius
+    assert changed
+    k.sent(2u64)
+    let _ = painter.draw(mut k, p, Onset {})?
+    assert painter.light.lamps.shadows.plan.ids.len() == 1u64
+    assert painter.light.lamps.shadows.plan.ids[0u64].id == "torch_0"
+
+    // Both eyes must see the same moving, flickering light. Re-sampling
+    // with an empty pose list would send the second eye to the rest pose.
+    let pose = LampPose { translation: pe_math.vec3(3.0f32,1.5f32,-0.5f32) }
+    painter.sample_lamps(LampMoment { tick: 42u32, alpha: 0.25f32, whole: false }, [p.lens.eye], [.Some(pose)])
+    let displayed = painter.active_lamps()[0u64]
+    let views = [
+        SeatLens { lens: p.lens, rect: [0.0f32,0.0f32,0.5f32,1.0f32] },
+        SeatLens { lens: p.lens, rect: [0.5f32,0.0f32,0.5f32,1.0f32] },
+    ]
+    k.sent(3u64)
+    let .Ok(_) = painter.next_views(mut k, mut p, Onset { cut:true }, views, [64u32,32u32]) else { assert false; return }
+    let final_eye = painter.active_lamps()[0u64]
+    assert final_eye.pos_radius == displayed.pos_radius
+    assert final_eye.color_watts == displayed.color_watts
+    assert !painter.extras.lamps.sampled_this_frame
+    let (next_rows,_) = painter.prepare_frame_lamps(p,pe_math.Vec2.zero())
+    assert next_rows[0u64].pos_radius != displayed.pos_radius
+}
+
+// ---------------------------------------------------------------------------
+// 3. Projected Decals (`decal_rows.blood`)
+// ---------------------------------------------------------------------------
+
+test "painter parity: scene decals, runtime marks, and actor-bound bearers upload and report demand" {
+    let p = parity_picture(64u32, 32u32, Models.none())
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let painter = Painter.new(mut k, p, PainterOptions {})?
+
+    let sd = SceneDecal {
+        paint: DecalPaint { color: pe_math.Vec3.new(0.9f32, 0.2f32, 0.1f32), opacity: 0.9f32, texture: .Some(0u32) }
+        size: pe_math.Vec3.new(2.0f32, 1.0f32, 2.0f32)
+        model: pe_math.Mat4.from_translation(pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32))
+        seen: 1.0f32
+    }
+    let bearer = DecalBearer {
+        posed: .Some((pe_math.Mat4.from_translation(pe_math.Vec3.new(0.5f32, 1.0f32, 0.0f32)), 1.0f32))
+        drawn: .Some(DrawnBearer {
+            tag: 1001u32
+            mesh_world: pe_math.Mat4.identity()
+            bone_world: .Some(pe_math.Mat4.identity())
+            bone_delta: .Some(pe_math.Mat4.identity())
+            visible: true
+        })
+    }
+    let mark = GameDecal {
+        paint: DecalPaint { color: pe_math.Vec3.new(0.1f32, 0.8f32, 0.2f32), opacity: 1.0f32 }
+        translation: pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+        size: pe_math.Vec3.new(1.0f32, 1.0f32, 1.0f32)
+        born: 1u32
+        serial: 42u32
+        bearer: .Some(0u32)
+        bone: true
+        target_only: true
+        local_space: true
+    }
+    painter.set_decals([sd], [], [bearer], 5.0f32)
+    painter.push_decal_mark(mark, 5.0f32)
+
+    k.sent(1u64)
+    let _ = painter.draw(mut k, p, Onset { cut: true })?
+    let (active, textured, placed, _) = painter.decal_counts()
+    assert active == 2u64
+    assert textured >= 1u64
+    assert placed >= 1u64
+    assert painter.decals_stick()
+    let scores = Vec.filled<f32>(16u64, 0.0f32)
+    painter.decal_demand(p.lens.sight().clip, mut scores)
+    assert scores[0u64] > 0.0f32
+    assert frame_word_at(painter.last, OFF_FRAME_DECAL) > 0u32
+}
+
+// ---------------------------------------------------------------------------
+// 4. Light Under Skin / Subsurface Scattering (`skin_light.blood`)
+// ---------------------------------------------------------------------------
+
+test "painter parity: skin diffusion compiles skin.wgsl and runs only when skin is near camera" {
+    let mesh = parity_box_mesh()
+    let skin_look = Look {
+        color: pe_math.Vec3.new(0.85f32, 0.6f32, 0.5f32)
+        program: .Living
+        shading: SHADING_FAMILY_SKIN << 8u32
+        weight: 1.0f32
+    }
+    let placed = Placed {
+        mesh: 0u32
+        place: pe_math.Mat4.from_translation(pe_math.Vec3.new(0.0f32, 1.45f32, 2.6f32))
+        tag: 10u32
+        look: skin_look
+    }
+    let p = parity_picture(1280u32, 720u32, Models { meshes: [move mesh], placed: [placed] })
+    let k = Keeper.new(1280u32, 720u32, 1u64 << 30u64)
+    let painter = Painter.new(mut k, p, PainterOptions { skin: true })?
+    assert painter.signals.scatter
+    assert painter.extras.skin.scatter_view is .Some(_)
+
+    // Close skin -> triggers real `skin diffusion` render pass with `skin.wgsl`!
+    k.sent(1u64)
+    let _ = painter.draw(mut k, p, Onset { cut: true })?
+    assert painter.extras.skin.last_active
+    assert painter.extras.skin.last_reach >= FLESH_NEAR[0u64]
+    let s1 = inspect_stream(k.dev)
+    assert has_str(s1.shader_labels.view_of(), "skin diffusion")
+    assert has_str(s1.render_passes.view_of(), "skin diffusion")
+    assert frame_word_at(painter.last, OFF_FRAME_SHADING + 4u64) == 1u32
+
+    // Far away override -> skips `skin diffusion` pass cleanly!
+    painter.set_skin_reach_override(.Some(0.2f32))
+    k.sent(2u64)
+    let _ = painter.draw(mut k, p, Onset {})?
+    assert !painter.extras.skin.last_active
+    let s2 = inspect_stream(k.dev)
+    assert !has_str(s2.render_passes.view_of(), "skin diffusion")
+    assert frame_word_at(painter.last, OFF_FRAME_SHADING + 4u64) == 0u32
+}
+
+// ---------------------------------------------------------------------------
+// 5. Hair (`hair.blood`) & Blend Shapes / Morph Deltas (`VisualStream.deltas`)
+// ---------------------------------------------------------------------------
+
+test "painter parity: hair program, progressive guide tying, groom freeze, presentation sim, and morph deltas" {
+    let mesh = parity_box_mesh()
+    let hair_look = Look {
+        color: pe_math.Vec3.new(0.25f32, 0.14f32, 0.08f32)
+        program: .Hair
+        shading: SHADING_FAMILY_HAIR << 8u32
+    }
+    let placed = Placed {
+        mesh: 0u32
+        place: pe_math.Mat4.from_translation(pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+        tag: 20u32
+        look: hair_look
+    }
+    let p = parity_picture(64u32, 32u32, Models { meshes: [move mesh], placed: [placed] })
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let painter = Painter.new(mut k, p, PainterOptions {})?
+
+    // Dedicated `SurfaceProgram.Hair` pipeline created in `Surfaces.models`!
+    let has_hair_pipe = false
+    for i in 0u64..painter.surfaces.models.len() {
+        if painter.surfaces.models[i].0 == .Hair { has_hair_pipe = true }
+    }
+    assert has_hair_pipe
+
+    // Groom freeze (`liveGroom: false`) & Beer-Lambert transmittance
+    painter.set_hair_sim_settings(0u32, HairSimSettings {
+        live_groom: .Some(false), groom_sim: .None, live_cloth: .None, is_strands: true, has_detail_mesh: false
+    })
+    assert !painter.hair_should_simulate(0u32)
+    assert painter.hair_should_simulate(1u32)
+    let tr = Painter.hair_transmittance(pe_math.Vec3.new(0.4f32, 0.25f32, 0.15f32), 0.05f32, 0.01f32, 0.8f32, false)
+    assert tr.x > 0.0f32 && tr.x < 1.0f32
+
+    // Conditional level surface compilation plan
+    let waits = painter.expect_level_surfaces(SurfaceKindSet.one(.Hair), true)
+    assert waits.has(.Hair)
+
+    // Progressive AABB-tree dense hair guide binding gates `lists.frame.strands`
+    painter.let_models_move(mut k, p.models)?
+    let guides = [
+        HairGuideSegment {
+            guide_id: 0u32, seg_id: 0u32
+            p0: pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32), p1: pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+            mid: pe_math.Vec3.new(0.0f32, 0.5f32, 0.0f32)
+        }
+    ]
+    let dense_verts = [pe_math.Vec3.new(0.05f32, 0.2f32, 0.0f32), pe_math.Vec3.new(0.05f32, 0.7f32, 0.0f32)]
+    painter.start_hair_tying(0u32, guides, dense_verts)
+    assert painter.is_hair_tying()
+    painter.extras.hair.tying_budget = 1u64
+    k.sent(1u64)
+    let _ = painter.draw(mut k, p, Onset { cut: true })?
+    // Still 1 vertex remaining -> strands gated to false until tying completes
+    assert painter.is_hair_tying()
+    assert !painter.scene[0u64].lists.frame.strands
+    let _ = painter.finish_hair_tying()
+    assert !painter.is_hair_tying()
+    k.sent(2u64)
+    let _ = painter.draw(mut k, p, Onset {})?
+    assert painter.scene[0u64].lists.frame.strands
+
+    // Presentation sim (`WGSL_DEFORMATION`) rebuilds forward module with GPU deformation hooks!
+    k.sent(3u64)
+    painter.enable_presentation_sim(mut k)?
+    assert painter.signals.presentation_sim
+    let s_sim = inspect_stream(k.dev)
+    assert has_str(s_sim.shader_labels.view_of(), "visual and forward")
+
+    // Blend shapes / morph deltas upload into `@binding(26)` (`model_deltas`)!
+    let span = art.MorphSpan {
+        vertex: 0u32, vertices: 4u32, first: 0u32
+        scales: [0.25f32], ends: [4u32], blocks: [.Some(0u32)]
+    }
+    let rows = pack_morph_rows(span, 0u64, 0.75f32, 0.25f32, 2u64, 0u32)
+    let deltas = [
+        art.MorphDelta { position: [100i16, 200i16, 0i16], normal: [0i16, 0i16, 0i16] }
+        art.MorphDelta { position: [50i16, 100i16, 0i16], normal: [0i16, 0i16, 0i16] }
+        art.MorphDelta { position: [-50i16, 100i16, 0i16], normal: [0i16, 0i16, 0i16] }
+        art.MorphDelta { position: [-100i16, 200i16, 0i16], normal: [0i16, 0i16, 0i16] }
+    ]
+    painter.install_morph_deltas(mut k, [rows[0u64]], [rows[1u64]], deltas)?
+    assert painter.extras.morphs.header_rows == 2u64
+    assert painter.extras.morphs.delta_count == 4u64
+    let updated = pack_morph_rows(span, 0u64, 1.0f32, 0.75f32, 2u64, 0u32)
+    painter.update_morph_rows(mut k, [updated[0u64], updated[1u64]])?
+    k.sent(4u64)
+    let _ = painter.draw(mut k, p, Onset {})?
+    assert inspect_stream(k.dev).indexed_draws > 0u32
+}
+
+// ---------------------------------------------------------------------------
+// 6 & 7. Custom Translucent/Refractive Materials (`glass_pass` + `scene_materials`)
+//        AND Shadow-Casting Smoke / Haze (`haze_shadow` + `MaterialPass.Haze`)
+// ---------------------------------------------------------------------------
+
+test "painter parity: custom game translucent material binds scene copy and casts soft haze shadows" {
+    let mesh = parity_box_mesh()
+    let look = Look {
+        color: pe_math.Vec3.new(0.4f32, 0.8f32, 1.0f32)
+        opacity: 0.65f32
+        blend: true
+    }
+    let placed_vis = Placed {
+        mesh: 0u32
+        place: pe_math.Mat4.from_translation(pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+        tag: 30u32
+        look
+        casts: true
+    }
+    let placed_haze = Placed {
+        mesh: 0u32
+        place: pe_math.Mat4.from_translation(pe_math.Vec3.new(0.5f32, 1.0f32, 0.0f32))
+        tag: 31u32
+        look
+        casts: true
+    }
+    let p = parity_picture(64u32, 32u32, Models { meshes: [move mesh], placed: [placed_vis, placed_haze] })
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let painter = Painter.new(mut k, p, PainterOptions {})?
+    // `Painter.over` automatically created `SceneModels` because `any_clear(placed)` is true.
+    assert !painter.scene.is_empty()
+
+    // Install custom game materials (`small_materials()` has `"glow"` at master 4: translucent, unlit, `oe_bend_scene`!).
+    let lib = small_materials()
+    painter.take_materials(mut k, lib, "", MaterialSetup {})?
+    assert !painter.scene[0u64].wear.is_empty()
+    // Actor 0: visible custom translucent bending material (`MaterialPass.BlendUnlit`).
+    painter.scene[0u64].lists.groups[0u64].actors[0u64].parts[0u64].paints[0u64].custom = [4u32, 0u32, PROGRAM_UNLIT | PROGRAM_BENDS_SCENE, 0u32]
+    // Actor 1: shadow-casting smoke/haze caster (`shadow_only = true` + `blend` + custom master -> `lists.haze` & `MaterialPass.Haze`).
+    painter.scene[0u64].lists.groups[0u64].actors[1u64].parts[0u64].shadow_only = true
+    painter.scene[0u64].lists.groups[0u64].actors[1u64].parts[0u64].paints[0u64].custom = [4u32, 0u32, PROGRAM_UNLIT, 0u32]
+
+    k.sent(1u64)
+    let _ = painter.draw(mut k, p, Onset { cut: true })?
+    let s = inspect_stream(k.dev)
+    // Custom bending translucent material triggered scene copy + transparent pass + `MaterialPass.BlendUnlit`!
+    assert has_str(s.render_passes.view_of(), "transparent over the finished opaque scene")
+    assert s.image_copies >= 1u32
+    assert painter.extras.clear.custom_copy_view_id != 0u32
+    assert painter.scene[0u64].wear[0u64].programs.program(4u32, .BlendUnlit) is .Some(_)
+    assert s.indexed_draws > 0u32
+
+    // Custom translucent caster ALSO populated `lists.haze` and encoded real `"soft shadows"` pass (`MaterialPass.Haze`)!
+    assert painter.extras.haze.last_active
+    assert has_str(s.render_passes.view_of(), "soft shadows")
+    assert painter.scene[0u64].wear[0u64].programs.program(4u32, .Haze) is .Some(_)
+    assert painter.last.row_at(OFF_FRAME_HAZE + 48u64).x > 0.0f32
+}
+
+// ---------------------------------------------------------------------------
+// 8. Storm (`storm_passes.blood`)
+// ---------------------------------------------------------------------------
+
+test "painter parity: storm encodes all 10 real WGSL passes across PreCompute, SkyAndAtmosphere, and Translucent" {
+    let p = parity_picture(64u32, 32u32, Models.none())
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let painter = Painter.new(mut k, p, PainterOptions {})?
+
+    let rows = Vec.filled<[f32; 4]>(256u64, [1.0f32, 0.5f32, 0.25f32, 1.0f32])
+    let travel = Vec.filled<[f32; 4]>(144u64, [0.0f32, -1.0f32, 0.0f32, 1.0f32])
+    k.sent(1u64)
+    painter.prepare_storm(mut k, rows.view_of(), travel.view_of(), StormCounts { clouds: 2u32, grounds: 1u32, sprites: 17408u32, tick: 1u32 }, true)?
+    let _ = painter.draw(mut k, p, Onset { cut: true })?
+    let s = inspect_stream(k.dev)
+
+    // Verify real storm compute & render passes ran inside `Painter.draw`!
+    assert has_str(s.compute_passes.view_of(), "storm noise")
+    assert has_str(s.compute_passes.view_of(), "storm shape")
+    assert has_str(s.compute_passes.view_of(), "storm light")
+    assert has_str(s.compute_passes.view_of(), "storm sky")
+    assert has_str(s.compute_passes.view_of(), "storm census")
+    assert has_str(s.compute_passes.view_of(), "storm survey")
+    assert has_str(s.compute_passes.view_of(), "storm integrate")
+    assert has_str(s.render_passes.view_of(), "storm resolve")
+    assert has_str(s.compute_passes.view_of(), "storm motion")
+    assert has_str(s.render_passes.view_of(), "storm sprites")
+    assert s.image_copies >= 1u32
+    assert s.dispatches >= 8u32
+}
+
+// ---------------------------------------------------------------------------
+// 9. Custom Whole-Picture Screen Programs (`screen_programs.blood`)
+// ---------------------------------------------------------------------------
+
+test "painter parity: custom ScreenGraph injects material overrides, executes post/compute passes, and feeds resolve" {
+    let p = parity_picture(64u32, 32u32, Models.none())
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let painter = Painter.new(mut k, p, PainterOptions {})?
+
+    let graph = world.ScreenGraph {
+        version: 1u32
+        budget: world.GraphBudget { width: 512u32, height: 512u32, bytes: 16_777_216u64, operations_per_pixel: 256u32 }
+        materials: [world.GraphMaterial {
+            id: "pulse", entities: ["hero"], params: [0.2f32, 0.4f32, 0.6f32, 0.8f32]
+            source: "return SurfaceOutput(p.params.rgb, p.params.w, p.metallic, vec3f(0.));"
+        }]
+        passes: [
+            world.GraphPass {
+                id: "pre_compute", stage: .Compute, inputs: ["scene"], output: "mid"
+                params: [1.0f32, 0.5f32, 0.25f32, 1.0f32], source: "return p.color * p.params.rgb;"
+            }
+            world.GraphPass {
+                id: "grade", stage: .Post, inputs: ["mid"], output: "graded"
+                params: [1.1f32, 1.0f32, 0.9f32, 0.0f32], source: "return p.color * p.params.rgb;"
+            }
+        ]
+    }
+    k.sent(1u64)
+    painter.set_screen_graph(mut k, move graph)?
+    painter.set_screen_graph_moves(["camera", "hero"], GraphMoves {})
+    assert painter.screen_programs_report() is .Some(rep) && std.text.contains(rep, "\"executing\":true")
+    assert painter.resolved_source_view().id != painter.canvas.composed.id
+
+    let _ = painter.draw(mut k, p, Onset { cut: true })?
+    let s = inspect_stream(k.dev)
+    assert has_str(s.compute_passes.view_of(), "pre_compute")
+    assert has_str(s.render_passes.view_of(), "grade")
+    assert frame_word_at(painter.last, OFF_FRAME_MATERIAL_IDS) == 2001u32
+    assert has_str(painter.last_pass_log(), "screen programs")
+
+    painter.clear_screen_graph(mut k)?
+    assert painter.screen_programs_report() is .None
+    assert painter.resolved_source_view().id == painter.canvas.composed.id
+}
+
+// ---------------------------------------------------------------------------
+// 10. Plugin Render Stage Hook (`pe_plugin.RenderStage` 0..=8 incl. Water) + UI Atlas Overlay
+// ---------------------------------------------------------------------------
+
+test "painter parity: draw_with_stages fires all 9 RenderStages in order with live PluginFrame and Water target" {
+    let p = parity_picture(64u32, 32u32, Models.none())
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let painter = Painter.new(mut k, p, PainterOptions {})?
+
+    let seen_stages: Vec<u32> = []
+    let water_encoded = false
+    k.sent(1u64)
+    let _ = painter.draw_with_stages(mut k, p, Onset { cut: true }, { stage: pe_plugin.RenderStage, ctx: PainterStageCtx, mut e: pe_gpu_abi.CommandEncoder =>
+        seen_stages.push(stage.ordinal())
+        assert ctx.frame_layout.id != 0u32
+        assert ctx.frame_group.id != 0u32
+        assert ctx.color_view.id != 0u32
+        assert ctx.depth_view.id != 0u32
+        if stage == .Water {
+            // Simulate a Water (`pe-ocean`) plugin opening a real render pass on `ctx.color_view`!
+            e.begin_wide_pass(
+                "plugin ocean water",
+                [pe_gpu_abi.PassColor { view: ctx.color_view.id, load: pe_gpu_abi.LOAD_KEEP }],
+                .Some(pe_gpu_abi.PassDepth { view: ctx.depth_view.id, load: pe_gpu_abi.LOAD_KEEP, read_only: true }),
+                pe_gpu_abi.PassExtra {},
+            )
+            e.end_render_pass()
+            water_encoded = true
+        }
+    })?
+    assert seen_stages == [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32]
+    assert painter.last_stage_mask() == 0x1ffu32
+    assert water_encoded
+    let s = inspect_stream(k.dev)
+    assert has_str(s.render_passes.view_of(), "plugin ocean water")
+
+    // Portable `interface.Atlas` UI overlay hook with RGBA8 color emoji patch!
+    let atlas = interface.Atlas.empty()
+    atlas.size = [128u32, 128u32]
+    atlas.color_patches.push(interface.ColorPatch {
+        page: 0u64, origin: [0u32, 0u32], size: [2u32, 2u32]
+        pixels: Vec.filled<u8>(16u64, 255u8)
+    })
+    atlas.quads.push(interface.UiDraw.from_rows([
+        [4.0f32, 4.0f32, 16.0f32, 16.0f32],
+        [1.0f32, 0.0f32, 0.0f32, -1.0f32],
+        [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 64.0f32, 32.0f32],
+        [0.0f32, 0.0f32, 1.0f32, 1.0f32],
+        [1.0f32, 1.0f32, 1.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [2.0f32, 0.0f32, 0.0f32, 0.0f32],
+    ]))
+    let ui_enc = pe_gpu_abi.CommandEncoder.new()
+    let drawn_q = painter.draw_ui_atlas(mut k, mut ui_enc, mut atlas, false)?
+    let _ = k.submit(ui_enc)?
+    assert drawn_q == 1u32
+    assert has_str(painter.last_pass_log(), "ui atlas overlay")
+}
+
+// ---------------------------------------------------------------------------
+// 11. Offline Path Tracer Orchestration on `Painter`
+//     (`path_arm` / `path_start` / `path_step` / `path_show` / `path_stop` / `path_pixels` / `path_pass`)
+// ---------------------------------------------------------------------------
+
+test "painter parity: Path Tracer lifecycle compiles real WGSL kernels, traces, denoises, displays, and reads passes" {
+    let p = parity_picture(32u32, 16u32, Models.none())
+    let k = Keeper.new(32u32, 16u32, 1u64 << 30u64)
+    let painter = Painter.new(mut k, p, PainterOptions {})?
+
+    // Calling `path_start` before `path_arm` + `draw` fails cleanly.
+    assert painter.path_start_simple(mut k, "{\"samples\":8}") is .Err(_)
+
+    painter.path_arm()
+    k.sent(1u64)
+    let _ = painter.draw(mut k, p, Onset { cut: true })?
+    assert painter.extras.path.armed_drawn
+
+    // Start tracing with denoiser + light pass (`direct`) + surface view (`normals`)!
+    k.sent(2u64)
+    let start_json = match painter.path_start_simple(mut k, "{\"samples\":8,\"bounces\":4,\"denoise\":true,\"passes\":[\"color\",\"direct\",\"normals\"]}") {
+        .Ok(s) => move s
+        .Err(why) => { std.test.assert_eq_str("path_start", why, ""); return }
+    }
+    assert std.text.contains(start_json, "\"wanted\":8")
+    let s_start = inspect_stream(k.dev)
+    assert has_str(s_start.shader_labels.view_of(), "path tracer")
+    assert has_str(s_start.shader_labels.view_of(), "light baker")
+    assert has_str(s_start.shader_labels.view_of(), "path tracer picture")
+    assert has_str(s_start.shader_labels.view_of(), "path tracer noise filter")
+
+    // Step until all 8 samples + 2-pass denoiser finish!
+    k.sent(3u64)
+    let step_json = ""
+    for _ in 0u32..16u32 {
+        step_json = match painter.path_step(mut k, 500.0) {
+            .Ok(s) => move s
+            .Err(why) => { std.test.assert_eq_str("path_step", why, ""); return }
+        }
+        if std.text.contains(step_json, "\"done\":\"samples\"") { break }
+    }
+    assert std.text.contains(step_json, "\"samples\":8")
+    assert std.text.contains(step_json, "\"denoised\":true")
+    let s_step = inspect_stream(k.dev)
+    assert has_str(s_step.compute_passes.view_of(), "path tracer")
+    assert has_str(s_step.compute_passes.view_of(), "path tracer noise filter")
+    assert s_step.dispatches >= 10u32
+
+    // `path_show` -> next `draw` encodes `path_picture` + `path_resolve` and flags `ctx.path_shown == true`!
+    assert painter.path_show(mut k) is .Ok(_)
+    assert painter.path_is_shown()
+    k.sent(4u64)
+    let saw_path_shown = false
+    let _ = painter.draw_with_stages(mut k, p, Onset {}, { _stage: pe_plugin.RenderStage, ctx: PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder =>
+        if ctx.path_shown { saw_path_shown = true }
+    })?
+    assert saw_path_shown
+    let s_show = inspect_stream(k.dev)
+    assert has_str(s_show.render_passes.view_of(), "path-traced picture")
+    assert has_str(painter.last_pass_log(), "path tracer picture")
+
+    // `path_pixels` emits `PATH_PIXELS_READBACK` and normalizes real hardware bytes!
+    k.sent(5u64)
+    let raw_hdr = Vec.with_capacity<u8>(32u64 * 16u64 * 16u64)
+    for _ in 0u64..(32u64 * 16u64) {
+        push_word(mut raw_hdr, std.f32.to_bits(0.5f32))
+        push_word(mut raw_hdr, std.f32.to_bits(0.25f32))
+        push_word(mut raw_hdr, std.f32.to_bits(0.125f32))
+        push_word(mut raw_hdr, std.f32.to_bits(1.0f32))
+    }
+    let px = match painter.path_pixels(mut k, .Some(raw_hdr.view_of())) {
+        .Ok(v) => move v
+        .Err(why) => { std.test.assert_eq_str("path_pixels", why, ""); return }
+    }
+    assert px.len() == 32u64 * 16u64 * 4u64
+    assert px[0u64] == 0.5f32 && px[1u64] == 0.25f32
+    let s_px = inspect_stream(k.dev)
+    assert s_px.buf_copies >= 1u32
+    assert has_u32(s_px.readbacks.view_of(), PATH_PIXELS_READBACK)
+
+    // `path_pass("direct")` & `path_pass("normals")` (surface view compute dispatch!)
+    k.sent(6u64)
+    let direct_out = match painter.path_pass(mut k, "direct", .Some(raw_hdr.view_of())) {
+        .Ok(v) => move v
+        .Err(why) => { std.test.assert_eq_str("path_pass direct", why, ""); return }
+    }
+    assert direct_out.len() == raw_hdr.len()
+    let norm_out = match painter.path_pass(mut k, "normals", .Some(raw_hdr.view_of())) {
+        .Ok(v) => move v
+        .Err(why) => { std.test.assert_eq_str("path_pass normals", why, ""); return }
+    }
+    assert norm_out.len() == raw_hdr.len()
+    let s_pass = inspect_stream(k.dev)
+    assert has_str(s_pass.compute_passes.view_of(), "path tracer view")
+    assert has_u32(s_pass.readbacks.view_of(), PATH_PASS_READBACK)
+    // Unrequested pass fails cleanly.
+    assert painter.path_pass(mut k, "albedo", .None) is .Err(_)
+
+    // `path_stop` releases resources and returns `Painter` to real-time shading.
+    painter.path_stop(mut k)
+    assert !painter.path_is_shown()
+}
+
+// ---------------------------------------------------------------------------
+// 12. Light Baker Orchestration on `Painter`
+//     (`bake_start` / `bake_step` / `bake_take` / `bake_stop`)
+// ---------------------------------------------------------------------------
+
+test "painter parity: Light Baker encodes path_bake, path_air, and path_mirror dispatches and drains finished blocks" {
+    let p = parity_picture(32u32, 16u32, Models.none())
+    let k = Keeper.new(32u32, 16u32, 1u64 << 30u64)
+    let painter = Painter.new(mut k, p, PainterOptions {})?
+
+    let face = BakeFace {
+        id: 0u32
+        uv: [[0.0f32, 0.0f32], [4.0f32, 0.0f32], [0.0f32, 4.0f32]]
+        corners: [pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32), pe_math.Vec3.new(2.0f32, 0.0f32, 0.0f32), pe_math.Vec3.new(0.0f32, 0.0f32, 2.0f32)]
+    }
+    let part = BakePart { place: 10u32, faces: [face], size: [4u32, 4u32] }
+    let air = art.LightAirGrid { dims: [2u32, 1u32, 1u32], origin: [0.0f32, 1.0f32, 0.0f32], step: [2.0f32, 2.0f32, 2.0f32] }
+    let mirror = art.LightMirrorSpec { captures: [[0.0f32, 1.0f32, 0.0f32]], side: 16u32, levels: 2u32 }
+    let known = std.Map.new<u32, BakeFinished>()
+
+    k.sent(1u64)
+    let b_start = match painter.bake_start(
+        mut k,
+        "{\"samples\":4,\"bounces\":2,\"probeSpacing\":2.0,\"reflectionEdge\":16}",
+        [move part],
+        mut known,
+        [],
+        .Some(air),
+        .Some((move mirror, [0u64])),
+        .None,
+        PathVolumes.new(),
+    ) {
+        .Ok(s) => move s
+        .Err(why) => { std.test.assert_eq_str("bake_start", why, ""); return }
+    }
+    assert std.text.contains(b_start, "\"done\":false")
+
+    // Step 1: surface lightmap batch (`path_bake`) + absorb real rows
+    k.sent(2u64)
+    let rows = Vec.filled<[f32; 28]>(64u64, [0.0f32; 28])
+    for i in 0u64..rows.len() {
+        rows[i][12u64] = 2.0f32; rows[i][13u64] = 1.6f32; rows[i][14u64] = 1.2f32; rows[i][15u64] = 4.0f32
+        rows[i][19u64] = 3.2f32; rows[i][23u64] = 2.8f32
+    }
+    let _ = match painter.bake_step(mut k, 50.0, .Some(rows.view_of())) {
+        .Ok(s) => move s
+        .Err(why) => { std.test.assert_eq_str("bake_step 1", why, ""); return }
+    }
+    let s1 = inspect_stream(k.dev)
+    assert has_str(s1.compute_passes.view_of(), "light baker")
+    assert has_u32(s1.readbacks.view_of(), BAKE_READBACK)
+
+    // Step 2..5: advance air look + air light (`path_air`) + reflection cube (`path_mirror`) -> done!
+    let done_json = ""
+    for step_n in 0u32..6u32 {
+        k.sent(3u64 + step_n.to_u64())
+        done_json = match painter.bake_step(mut k, 50.0, .None) {
+            .Ok(s) => move s
+            .Err(why) => { std.test.assert_eq_str("bake_step extra", why, ""); return }
+        }
+        if std.text.contains(done_json, "\"done\":true") { break }
+    }
+    assert std.text.contains(done_json, "\"done\":true")
+
+    let ready = match painter.bake_take() {
+        .Ok(v) => move v
+        .Err(why) => { std.test.assert_eq_str("bake_take", why, ""); return }
+    }
+    // Should contain: surface block (place 10), air probes (place 0), AND reflection cube (place 1)!
+    assert ready.len() == 3u64
+    let (saw_surf, saw_air, saw_mirror) = (false, false, false)
+    for i in 0u64..ready.len() {
+        if ready[i].place == 10u32 { saw_surf = true }
+        else if ready[i].place == 0u32 { saw_air = true }
+        else if ready[i].place == 1u32 { saw_mirror = true }
+    }
+    assert saw_surf && saw_air && saw_mirror
+
+    painter.bake_stop(mut k)
+    assert painter.bake_take() is .Err(_)
+}
+
+// ---------------------------------------------------------------------------
+// 13. `FullRenderer` Hardware Readback Cleanup (ZERO `synthesize_headless_rgba8`!)
+// ---------------------------------------------------------------------------
+
+test "painter parity: FullRenderer uses real hardware readback decode and never fabricates synthetic pixels" {
+    let w = 16u32
+    let h = 8u32
+    let dev = pe_gpu_abi.GpuDevice.new(w, h, 1u64)
+    let cam = CameraState.default(w, h)
+    let fr = FullRenderer.new(w, h, .Standard, true)
+    let cands: [CullCandidate; 1] = [
+        CullCandidate {
+            instance_id: 1u32, mesh_id: 1u32, material_id: 1u32, index_count: 36u32, first_index: 0u32, base_vertex: 0i32
+            center: pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), radius: 1.5f32, fine_threshold_px: 20.0f32, casts_shadow: true
+        }
+    ]
+    let lights: [FroxelLight; 0] = []
+    let ui_quads: [interface.UiDraw; 0] = []
+
+    // Without mapped hardware bytes, `execute_full_frame` still emits real GPU copy+readback commands
+    // but leaves `readback_blake3` empty (no synthetic pixel fabrication!).
+    let d_none = fr.execute_full_frame(mut dev, mut cam, cands, lights, ui_quads, 0.016f32, 0.016f32, 1u32, true)?
+    assert d_none.readback_blake3 == ""
+    let s = inspect_stream(dev)
+    assert s.tex_to_buf >= 1u32
+    assert has_u32(s.readbacks.view_of(), 1u32)
+
+    // Explicit `decode_hardware_readback(.None)` fails cleanly with `ReadbackError.MissingHardwareReadback`.
+    let missing_err = try { let _ = fr.decode_hardware_readback(.None)?; false } catch {
+        ReadbackError.MissingHardwareReadback => true
+        _ => false
+    }
+    assert missing_err
+
+    // Supplying real 256-byte-aligned mapped GPU bytes decodes & hashes accurately!
+    let .Some(rl) = gpu.RowLayout.new(w, h, 4u32, gpu.WEBGPU_ROW_ALIGN) else { assert false; return }
+    let row_stride = rl.aligned_bpr()
+    let padded = Vec.filled<u8>(row_stride * h.to_u64(), 0u8)
+    let expected_tight = Vec.with_capacity<u8>((w * h * 4u32).to_u64())
+    for y in 0u64..h.to_u64() {
+        for x in 0u64..w.to_u64() {
+            let r = ((x * 13u64 + y * 7u64) & 0xffu64).to_u8()
+            let g = ((x * 5u64 + y * 19u64) & 0xffu64).to_u8()
+            let b = ((x * 23u64 + y * 3u64) & 0xffu64).to_u8()
+            let a = 255u8
+            let dst = y * row_stride + x * 4u64
+            padded[dst] = r; padded[dst + 1u64] = g; padded[dst + 2u64] = b; padded[dst + 3u64] = a
+            expected_tight.push(r); expected_tight.push(g); expected_tight.push(b); expected_tight.push(a)
+        }
+    }
+    let expected_hex = digest_tight_rgba8(w, h, expected_tight.view_of()).blake3_hex
+    let d_real = fr.execute_full_frame_with_readback(mut dev, mut cam, cands, lights, ui_quads, 0.032f32, 0.016f32, 2u32, false, .Some(padded.view_of()))?
+    std.test.assert_eq_str("real hardware readback blake3", d_real.readback_blake3, expected_hex)
+    assert fr.readback_scratch.len() == (w * h * 4u32).to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// 14. In-Place Screen-Target Resize (`Painter.resize` — 1:1 `origin/main` `Renderer::resize`)
+// ---------------------------------------------------------------------------
+
+test "painter parity: resize preserves DDGI probes, TracedScene, swapchain present, and frees old screen targets" {
+    let p = parity_picture(64u32, 32u32, Models.none())
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let painter = Painter.new(mut k, p, PainterOptions { shown: .Some([80u32, 40u32]) })?
+    assert painter.use_swapchain_present(mut k, 0u32, 0.0f32) is .Ok(_)
+
+    k.sent(1u64)
+    let _ = painter.draw(mut k, p, Onset { cut: true })?
+    k.sent(2u64)
+    let _ = painter.draw(mut k, p, Onset {})?
+    assert painter.count == 2u32
+    assert painter.lit == 2u32
+    assert painter.settled == 2u32
+
+    let probes_id = painter.light.bounced.card.probes.id
+    let rows_id = painter.light.bounced.card.rows.id
+    let exp_id = painter.finish.of.exposure.id
+    let bytes_before = k.total()
+
+    // Dynamic resolution scale step: upscaling -> 1:1 -> back to original
+    k.sent(3u64)
+    k.finished(2u64)
+    assert painter.resize(mut k, [80u32, 40u32], [80u32, 40u32]) is .Ok(_)
+    assert painter.drawn == [80u32, 40u32] && painter.shown == [80u32, 40u32]
+    assert painter.settled == 0u32
+    assert painter.lit == 2u32
+    assert painter.count == 2u32
+    assert painter.light.bounced.card.probes.id == probes_id
+    assert painter.light.bounced.card.rows.id == rows_id
+    assert painter.finish.of.exposure.id == exp_id
+    assert painter.present_to_swapchain
+    assert painter.finish.present_format == 0u32
+
+    // Drawing after resize continues DDGI convergence (`lit == 3`) and uses updated lens size
+    p.lens.width = 80u32
+    p.lens.height = 40u32
+    k.sent(4u64)
+    k.finished(3u64)
+    let _ = painter.draw(mut k, p, Onset {})?
+    assert painter.lit == 3u32
+    assert painter.count == 3u32
+    assert painter.settled == 1u32
+
+    // Resizing back to original dimensions returns `Keeper.total()` to exact starting byte count (zero leak!)
+    k.sent(5u64)
+    k.finished(4u64)
+    assert painter.resize(mut k, [64u32, 32u32], [80u32, 40u32]) is .Ok(_)
+    k.sent(6u64)
+    k.finished(6u64)
+    assert k.total() == bytes_before
+    assert k.parting == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 15. `Picture.debug`, `compact`, `ShadingOverrides`, and HDR Debug Readback
+// ---------------------------------------------------------------------------
+
+test "painter parity: Picture.debug, compact settings, and full ShadingOverrides propagate to FrameBlock and reports" {
+    let p = parity_picture(64u32, 32u32, Models.none())
+    p.tier = .Standard
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let painter = Painter.new(mut k, p, PainterOptions {})?
+
+    // 1. Default standard draw: settings=[0, fresh, 0, 0], full shading bitmask + AO + glossy enabled.
+    k.sent(1u64)
+    let _ = painter.draw(mut k, p, Onset { cut: true })?
+    assert frame_word_at(painter.last, OFF_FRAME_SETTINGS) == 0u32
+    assert frame_word_at(painter.last, OFF_FRAME_SETTINGS + 8u64) == 0u32
+    let def_feats = frame_word_at(painter.last, OFF_FRAME_SHADING)
+    assert (def_feats & SHADE_AMBIENT_OCCLUSION) != 0u32
+    assert (def_feats & SHADE_LIGHT_CLUSTERS) != 0u32
+    assert (def_feats & SHADE_AREA_LIGHTS) != 0u32
+    assert (def_feats & SHADE_LOCAL_MAPS) != 0u32
+    assert (def_feats & SHADE_LOCAL_SOFT) != 0u32
+    assert (def_feats & SHADE_LIGHT_PROFILES) != 0u32
+    assert (def_feats & SHADE_MESH_TRACING) != 0u32
+    assert (def_feats & SHADE_TSR_RCAS) != 0u32
+    assert (def_feats & SHADE_PARALLAX) != 0u32
+    assert painter.last.row_at(OFF_FRAME_OCCLUSION).z == 3.0f32
+    assert painter.last.row_at(OFF_FRAME_OCCLUSION).w == 4.0f32
+    assert painter.last.row_at(OFF_FRAME_OCCLUSION_RANGE).w > 0.0f32
+
+    // 2. Diagnostic debug view (`debug = 5` normals): settings.z == 5, glossy suppressed, linear HDR readback allowed.
+    p.debug = 5u32
+    k.sent(2u64)
+    let _ = painter.draw(mut k, p, Onset {})?
+    assert frame_word_at(painter.last, OFF_FRAME_SETTINGS + 8u64) == 5u32
+    assert painter.last.row_at(OFF_FRAME_OCCLUSION_RANGE).w == 0.0f32
+    assert painter.encode_hdr_region_readback(mut k, false, 0u32, 0u32, 16u32, 8u32) is .Ok(_)
+    painter.release_hdr_region_readback(mut k)
+
+    // 3. Full `ShadingOverrides` switching off every toggle clears `f.shading.x`, AO, refraction, mesh, detail cascade.
+    p.debug = 0u32
+    p.traces = false
+    p.shading = ShadingOverrides {
+        ambient_occlusion: .Some(false)
+        soft_shadows: .Some(false)
+        local_soft_shadows: .Some(false)
+        local_shadow_maps: .Some(false)
+        shadow_cascades: .Some(false)
+        sun_detail: .Some(false)
+        refraction: .Some(false)
+        decals: .Some(false)
+        decal_maps: .Some(false)
+        subsurface: .Some(false)
+        strands: .Some(false)
+        area_lights: .Some(false)
+        light_profiles: .Some(false)
+        mesh_tracing: .Some(false)
+        glossy_pass: .Some(false)
+        occlusion_maps: .Some(false)
+        parallax: .Some(false)
+        anisotropy: .Some(false)
+        eyes: .Some(false)
+        layer_blend: .Some(false)
+        skin_maps: .Some(false)
+        vertex_tangents: .Some(false)
+        wrinkles: .Some(false)
+        tsr_sharpening: .Some(false)
+    }
+    k.sent(3u64)
+    let _ = painter.draw(mut k, p, Onset {})?
+    let off_feats = frame_word_at(painter.last, OFF_FRAME_SHADING)
+    assert (off_feats & SHADE_AMBIENT_OCCLUSION) == 0u32
+    assert (off_feats & SHADE_MESH_TRACING) == 0u32
+    assert (off_feats & SHADE_LOCAL_SOFT) == 0u32
+    assert (off_feats & SHADE_LOCAL_MAPS) == 0u32
+    assert (off_feats & SHADE_AREA_LIGHTS) == 0u32
+    assert (off_feats & SHADE_LIGHT_PROFILES) == 0u32
+    assert (off_feats & SHADE_REFRACTION) == 0u32
+    assert (off_feats & SHADE_DECALS) == 0u32
+    assert (off_feats & SHADE_DECAL_MAPS) == 0u32
+    assert (off_feats & SHADE_SUBSURFACE) == 0u32
+    assert (off_feats & SHADE_STRANDS) == 0u32
+    assert (off_feats & SHADE_MATERIAL_DEPTH) == 0u32
+    assert (off_feats & SHADE_TSR_RCAS) == 0u32
+    assert painter.last.row_at(OFF_FRAME_OCCLUSION).x == 0.0f32
+    assert painter.last.row_at(OFF_FRAME_OCCLUSION_RANGE).w == 0.0f32
+    assert painter.last.row_at(OFF_FRAME_REFRACTION).x == 0.0f32
+    assert painter.last.row_at(OFF_FRAME_MESH_REACH).x == 0.0f32
+    assert frame_word_at(painter.last, OFF_FRAME_MESH + 8u64) == 0u32
+    assert frame_word_at(painter.last, OFF_FRAME_MESH + 12u64) == 0u32
+    let sun_rep = painter.sun_shadows_report_json()
+    assert std.text.contains(sun_rep, "\"cascades\":2")
+    assert std.text.contains(sun_rep, "\"detail\":{\"enabled\":false}")
+    assert std.text.contains(sun_rep, "\"softShadows\":false")
+    let mt_off = painter.mesh_tracing_report_json(false)
+    assert std.text.contains(mt_off, "\"requested\":false")
+    assert std.text.contains(mt_off, "\"enabled\":false")
+    assert std.text.contains(mt_off, "\"glossyPass\":{\"enabled\":false")
+
+    // 4. Low AO quality sets 2 slices x 3 steps per side in `f.occlusion`.
+    p.shading = ShadingOverrides { ambient_occlusion: .Some(true), ambient_occlusion_low: .Some(true) }
+    k.sent(4u64)
+    let _ = painter.draw(mut k, p, Onset {})?
+    assert painter.last.row_at(OFF_FRAME_OCCLUSION).z == 2.0f32
+    assert painter.last.row_at(OFF_FRAME_OCCLUSION).w == 3.0f32
+
+    // 5. Compact profile writes `settings.x == 1` and reports unavailable mesh tracing reason.
+    let pc = parity_picture(64u32, 32u32, Models.none())
+    pc.tier = .Compact
+    pc.traces = false
+    let kc = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let cp = Painter.new(mut kc, pc, PainterOptions {})?
+    kc.sent(1u64)
+    let _ = cp.draw(mut kc, pc, Onset { cut: true })?
+    assert frame_word_at(cp.last, OFF_FRAME_SETTINGS) == 1u32
+    let mt_compact = cp.mesh_tracing_report_json(true)
+    assert std.text.contains(mt_compact, "\"enabled\":false")
+    assert std.text.contains(mt_compact, "\"available\":false")
+    assert std.text.contains(mt_compact, "\"unavailable\":")
+}
+
+test "diffuse probe receiver redirects all grids without turning the camera or its shadows" {
+    let picture = parity_picture(64u32, 32u32, Models.none())
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let painter = Painter.new(mut k, picture, PainterOptions { shown: .Some([64u32, 32u32]) })?
+    k.sent(1u64)
+    let _ = painter.draw(mut k, picture, Onset { cut: true })?
+    let screen = painter.last.read_row(OFF_FRAME_EYE)
+    let near = painter.last.read_row(OFF_FRAME_SUN_NEAR)
+    let far = painter.last.read_row(OFF_FRAME_SUN_FAR)
+    let clusters = painter.last.read_row(OFF_FRAME_CLUSTER_Y)
+    let receiver = pe_math.Vec3.new(2.0f32, 7.0f32, -16.0f32)
+    picture.lens.probe_target = .Some(receiver)
+    k.sent(2u64)
+    let _ = painter.draw(mut k, picture, Onset {})?
+    assert painter.last.read_row(OFF_FRAME_EYE) == screen
+    assert painter.last.read_row(OFF_FRAME_SUN_NEAR) == near
+    assert painter.last.read_row(OFF_FRAME_SUN_FAR) == far
+    assert painter.last.read_row(OFF_FRAME_CLUSTER_Y) == clusters
+    for i in 0u64..3u64 {
+        let level = painter.light.bounced.grids.levels[i]
+        assert painter.light.bounced.grids.first[i] == level.first(receiver)
+        assert painter.last.read_row(OFF_FRAME_GRID_REACH + i * 16u64).truncate() == level.centre(receiver)
+    }
+    picture.lens.probe_target = .None
+    k.sent(3u64)
+    let _ = painter.draw(mut k, picture, Onset {})?
+    assert painter.last.read_row(OFF_FRAME_GRID_REACH).truncate() == painter.light.bounced.grids.levels[0u64].centre(picture.lens.target)
+}
+
+
+test "a traced distant stand keeps a cone distinct from a cylinder of identical bounds and colour" {
+    let picture = parity_picture(32u32, 32u32, Models.none())
+    let p = world.Project.new(world.Game.default("trees", "Trees"), world.SceneData.new("main"))
+    let parts = Vec.new<TraceCellPart>()
+    for kind in ["cone", "cylinder", "cone"] {
+        let v = world.VisualSpec.default()
+        v.kind = kind.clone()
+        v.color = "#448831"
+        v.size = [4.0f32, 16.0f32, 4.0f32]
+        let at = pe_math.Mat4.from_translation(pe_math.Vec3.new(parts.len().to_f32() * 12.0f32, 8.0f32, -64.0f32))
+        let key = art.scene_mesh_key(v)
+        parts.push(TraceCellPart { visual: move v, at, mesh: move key })
+    }
+    let cells = Vec.new<TraceCell>()
+    cells.push(TraceCell { key: "c0_0_-1", distant: true, parts: move parts })
+    let mask = append_traced_cells(mut picture, p, Library.none(), move cells)
+    assert mask.live.is_empty() && mask.distant.contains("c0_0_-1")
+    assert picture.models.placed.len() == 3u64
+    assert picture.models.meshes.len() == 2u64
+    assert picture.models.placed[0u64].mesh == picture.models.placed[2u64].mesh
+    assert picture.models.placed[0u64].mesh != picture.models.placed[1u64].mesh
+    assert picture.models.meshes[0u64].indices.len() == 144u64
+    assert picture.models.placed[2u64].place.transform_point3(pe_math.Vec3.zero()) == pe_math.Vec3.new(24.0f32, 8.0f32, -64.0f32)
+}
+
+test "a mapped cell lamp arriving in a dark stream gets shadow views before its first draw" {
+    let p = parity_picture(64u32, 32u32, Models.none())
+    p.live = true
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let t = Painter.new(mut k, p, PainterOptions {})?
+    t.attach_lamps(mut k, SceneLamps.new([], ProfileSet.none(), true), [], .Standard, true)?
+    assert t.light.lamps.shadows.poses.is_empty()
+    let source = r##"{"cell":[0,0,0],"name":"west","size":64,"segments":2,"heights":[0,0,0,0,0,0,0,0,0],"lamps":[{"entity":"beam","root":"beam","translation":[0,2,0],"light":{"color":"#ff6040","lumens":200000,"radius":20,"shadow":"map"}}]}"##
+    assert t.extras.far_field.install_data(source) is .Ok(_)
+    t.extras.far_field.reach = 64.0f32
+    let live = world.StreamLive.new(world.CellCoord.zero())
+    let cfg = world.StreamConfig.default()
+    let first = 0u32
+    for tick in [7u32, 8u32] {
+        let at = LampMoment { tick, alpha: 1.0f32, whole: true }
+        t.sync_far_lamps(live, cfg, at)
+        t.sample_lamps(at, [p.lens.eye], [])
+        assert t.active_lamps().len() == 1u64
+        k.sent((tick - 6u32).to_u64())
+        let _ = t.draw(mut k, p, Onset { cut: true })?
+        assert !t.light.lamps.shadows.poses.is_empty()
+        assert t.light.lamps.shadows.plan.requested > 0u64
+        assert t.light.lamps.shadows.plan.ids[0u64].mode == .Map
+        assert t.casters.lamps.len() == t.light.lamps.shadows.poses.len()
+        if tick == 7u32 {
+            first = t.light.lamps.shadows.poses[0u64].id
+            t.reset_cell_lamps()
+            t.invalidate_shadow_maps()
+        } else {
+            assert first == t.light.lamps.shadows.poses[0u64].id
+        }
+    }
+}

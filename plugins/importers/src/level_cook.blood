@@ -1,0 +1,317 @@
+/// Exchange files and derived models share one geometry pipeline.
+/// Budget each source primitive before merging opaque material slots.
+namespace pe_importers
+
+priv struct PreparedCookPiece {
+    targets: Vec<MorphTargetData>
+    tress: Option<art.Tress>
+    fine: ReducedMesh
+    coarse: ReducedMesh
+    combined: bool = false
+    node_opt: Option<u64>
+    skin_opt: Option<u64>
+    material: art.Finish
+    material_name: Option<str>
+    grown: Option<GrownStrandsResult>
+}
+
+priv struct LevelCook {
+    merge_static: bool
+    input_triangles: u64
+    prepared_pieces: Vec<PreparedCookPiece>
+    batches: Map<str, u64>
+    welded: u64 = 0u64
+    coarse_error: f32 = 0.0f32
+    use_detail: bool = false
+}
+
+fn LevelCook.new(merge_static: bool, input_triangles: u64) -> LevelCook {
+    LevelCook { merge_static, input_triangles, prepared_pieces: [], batches: Map.new<str, u64>() }
+}
+
+priv fn push_level_piece(
+    mut cook: LevelCook, levels: ImportLevels, move fine_verts: Vec<art.ModelVertex>,
+    move fine_idx: Vec<u32>, move raw_targets: Vec<MorphTargetData>, node_opt: Option<u64>,
+    skin_opt: Option<u64>, move fin: art.Finish, move slot_name: Option<str>,
+    move grown_opt: Option<GrownStrandsResult>, tress: Option<art.Tress>, override: Option<u64>,
+) fails { ImportError } {
+    let targets = raw_targets.view_of()
+    let coarse_limit = if levels.coarse < levels.fine { levels.coarse } else { levels.fine }
+    let count = fine_idx.len() / 3u64
+    let budget = import_piece_budget(levels.fine, count, cook.input_triangles)
+    let fine = import_reduce(fine_verts.view_of(), fine_idx.view_of(), targets, [],
+        skin_opt is .Some(_), fin, levels, budget, false)?
+    let coarse = import_reduce(fine.vertices.view_of(), fine.indices.view_of(), targets, fine.source.view_of(),
+        skin_opt is .Some(_), fin, levels, override ?? import_piece_budget(coarse_limit, count, cook.input_triangles), true)?
+    cook.coarse_error = pe_math.f32_max(cook.coarse_error, coarse.error)
+    cook.use_detail = cook.use_detail || fine.indices.len() != coarse.indices.len() || grown_opt is .Some(_)
+    if cook.merge_static && tress is .None && !fin.blend && fin.color[3u64] >= 1.0f32 {
+        let key = MoJson.with_capacity(320u64)
+        key.finish_obj(fin)
+        if slot_name is .Some(slot) { key.str_val(slot) }
+        let material = key.into_str()
+        if cook.batches.get_cloned(material) is .Some(at) {
+            cook.prepared_pieces[at].fine.append(move fine)
+            cook.prepared_pieces[at].coarse.append(move coarse)
+            cook.prepared_pieces[at].combined = true
+            return
+        }
+        cook.batches.insert(material, cook.prepared_pieces.len())
+    }
+    cook.prepared_pieces.push(PreparedCookPiece {
+        targets: move raw_targets, fine: move fine, coarse: move coarse, tress,
+        node_opt, skin_opt, material: move fin, material_name: move slot_name,
+        grown: move grown_opt,
+    })
+}
+
+/// Finalize page ranges and derive the unaddressed model payload. A scene
+/// assigns source and vertex addresses when it installs the asset.
+priv fn finish_levels(
+    move cook: LevelCook, levels: ImportLevels, move base_stream: art.VisualStream,
+    move rig: world.Rig, move maps: Vec<Vec<u8>>, pixels: f32,
+) -> (art.ModelFile, u64, f32) fails { ImportError } {
+    let merge_static = cook.merge_static
+    let use_detail = cook.use_detail
+    let welded = cook.welded
+    let error = cook.coarse_error
+    let prepared_pieces = move cook.prepared_pieces
+    let fine_stream = art.VisualStream.new()
+    if merge_static { rig = world.Rig.none() }
+    if !use_detail && !levels.between.is_empty() {
+        fail .InvalidData { reason: "levels has nothing to go between: this model has no more than coarseTriangles" }
+    }
+    let pieces = Vec.with_capacity<art.Piece>(prepared_pieces.len() * 2u64)
+    let detail_ranges = Vec.with_capacity<[u32; 2]>(prepared_pieces.len() * 2u64)
+    for pp in move prepared_pieces {
+        if merge_static && pp.tress is .None && !pp.material.blend && pp.material.color[3u64] >= 1.0f32 {
+            welded += weld_model_vertices(mut pp.fine.vertices, mut pp.fine.indices)
+            if pp.combined || pp.fine.indices.len() >= 3072u64 {
+                pp.fine.reorder()?
+                if pp.fine.indices.len() == pp.coarse.indices.len() {
+                    pp.coarse.vertices = pp.fine.vertices.clone()
+                    pp.coarse.indices = pp.fine.indices.clone()
+                } else {
+                    let _ = weld_model_vertices(mut pp.coarse.vertices, mut pp.coarse.indices)
+                    pp.coarse.reorder()?
+                }
+            }
+        }
+        let (plo, phi) = mo_piece_bounds(pp.fine.vertices.view_of(), pp.fine.indices.view_of())
+        let targets = pp.targets.view_of()
+        let (first, count, morph) = append_reduced(mut base_stream, pp.coarse, targets)
+        let detail_morph: Option<art.MorphSpan> = .None
+        if use_detail {
+            let (at, size, span) = append_reduced(mut fine_stream, pp.fine, targets)
+            detail_ranges.push([at, size])
+            detail_morph = move span
+        }
+        pieces.push(art.Piece {
+            first, count, min: plo, max: phi,
+            node: pp.node_opt, skin: pp.skin_opt,
+            morph: move morph, detail_morph: move detail_morph,
+            material: move pp.material, material_name: pp.material_name.clone(),
+            tress: pp.tress,
+        })
+        if use_detail {
+            // 4c. Append grown strands piece (`Tress::Strands`: stub in `base_stream`, full strands in `fine_stream`)
+            if move pp.grown is .Some(gr) {
+                let (slo, shi) = mo_piece_bounds(gr.vertices.view_of(), gr.indices.view_of())
+                let sf_vbase = fine_stream.vertices.len().to_u32()
+                let sf_ibase = fine_stream.indices.len().to_u32()
+                for vi in 0u64..gr.vertices.len() { fine_stream.vertices.push(gr.vertices[vi]) }
+                for ii in 0u64..gr.indices.len() { fine_stream.indices.push(gr.indices[ii] + sf_vbase) }
+                detail_ranges.push([sf_ibase, gr.indices.len().to_u32()])
+                let strand_detail_morph: Option<art.MorphSpan> = if !targets.is_empty() {
+                    .Some(mo_build_anchored_morph_span(sf_vbase, gr.anchors.view_of(), targets, mut fine_stream.deltas))
+                } else { .None }
+
+                let sb_vbase = base_stream.vertices.len().to_u32()
+                let sb_ibase = base_stream.indices.len().to_u32()
+                base_stream.vertices.push(gr.stub_vertex)
+                base_stream.indices.push(sb_vbase)
+                base_stream.indices.push(sb_vbase)
+                base_stream.indices.push(sb_vbase)
+                let strand_coarse_morph: Option<art.MorphSpan> = if !targets.is_empty() {
+                    let stub_ancs: [GroomAnchor; 1] = [gr.stub_anchor]
+                    .Some(mo_build_anchored_morph_span(sb_vbase, stub_ancs, targets, mut base_stream.deltas))
+                } else { .None }
+
+                pieces.push(art.Piece {
+                    first: sb_ibase
+                    count: 3u32
+                    min: slo
+                    max: shi
+                    node: pp.node_opt
+                    skin: pp.skin_opt
+                    morph: move strand_coarse_morph
+                    detail_morph: move strand_detail_morph
+                    material: move gr.material
+                    material_name: match pp.material_name { .Some(mn) => .Some(mn.clone()), .None => .None }
+                    tress: .Some(.Strands)
+                })
+            }
+        }
+    }
+    let steps = between_steps(mut fine_stream, pieces.view_of(), detail_ranges.view_of(), levels)?
+
+    if pieces.is_empty() {
+        fail .InvalidData { reason: "cooked model has zero valid pieces" }
+    }
+
+    let model = art.Model {
+        // A standalone VMD1 has no catalog address or project-relative path.
+        // Both are assigned when a scene installs the model into its catalog.
+        source: ""
+        mesh_id: ""
+        vertex_base: 0u32
+        vertex_count: 0u32
+        detail_vertex_count: 0u32
+        detail: if use_detail {
+            .Some(art.ModelDetail { page: 0u32, threshold: levels.threshold, ranges: move detail_ranges })
+        } else { .None }
+        page: .None
+        pieces: move pieces
+        rig: move rig
+        correction: .None
+        strand_pixels: pixels
+        steps: move steps
+    }
+
+    let mf = art.ModelFile {
+        model: move model
+        stream: move base_stream
+        detail: move fine_stream
+        maps: move maps
+    }
+    (move mf, welded, error)
+}
+
+fn level_warnings(mut warnings: Vec<str>, mf: art.ModelFile, levels: ImportLevels) {
+    let delivered = mf.stream.indices.len() / 3u64
+    if delivered > levels.coarse + levels.coarse / 10u64 {
+        if levels.lock_borders || levels.max_error is .Some(_) {
+            warnings.push("Coarse simplification stopped at $delivered triangles (requested ${levels.coarse}) to honor locked borders / error bound.")
+        } else {
+            warnings.push("Surface islands constrained coarse simplification. See coarseTriangles for the delivered count.")
+        }
+    }
+}
+
+/// Expand just the addressed fine range into a private index space. This
+/// drops old intermediate pages without duplicating seams or losing sparse
+/// blend-shape deltas. Re-use the lookup across pieces of large scenes.
+struct RawPrimitive {
+    vertices: Vec<art.ModelVertex>
+    indices: Vec<u32>
+    targets: Vec<MorphTargetData>
+}
+
+fn raw_primitive(mf: art.ModelFile, index: u64, mut lookup: Vec<u32>, finest: bool = true) -> RawPrimitive {
+    let detail = finest && mf.model.detail is .Some(_)
+    let (first, count) = mo_piece_range(mf.model, detail, index)
+    let part = mf.model.pieces[index]
+    let stream = if detail { mf.detail } else { mf.stream }
+    let vertices = Vec.new<art.ModelVertex>()
+    let indices = Vec.with_capacity<u32>(count)
+    let targets: Vec<MorphTargetData> = []
+    for _ in 0u64..mo_piece_target_count(part, detail) {
+        targets.push(MorphTargetData { name: "", rest_weight: 0.0f32, deltas: [] })
+    }
+    for i in first..(first + count) {
+        let id = stream.indices[i]
+        let old = id.to_u64()
+        if lookup[old] == 0xffff_ffffu32 {
+            lookup[old] = vertices.len().to_u32()
+            vertices.push(stream.vertices[old])
+            for target in 0u64..targets.len() {
+                let delta = if detail && part.detail_morph is .Some(span) {
+                    let d = mo_span_delta(span, stream, target, id)
+                    MorphDeltaRaw { position: d.displacement(span.scales[target]).to_array(), normal: d.direction().to_array() }
+                } else if part.morph is .Some(span) {
+                    let d = mo_span_delta(span, stream, target, id)
+                    MorphDeltaRaw { position: d.displacement(span.scales[target]).to_array(), normal: d.direction().to_array() }
+                } else { MorphDeltaRaw.zero() }
+                targets[target].deltas.push(delta)
+            }
+        }
+        indices.push(lookup[old])
+    }
+    for i in first..(first + count) { lookup[stream.indices[i].to_u64()] = 0xffff_ffffu32 }
+    RawPrimitive { vertices, indices, targets }
+}
+
+fn rebuild_levels(
+    mut mf: art.ModelFile, settings: std.json.Value, plan: ImportLevels, allocation: [u64],
+    move edits: Vec<RawPrimitive>, move groom: Vec<Option<GrownStrandsResult>>,
+) -> (u64, u64, u64, f32) fails { ImportError } {
+    let detail = mf.model.detail is .Some(_)
+    let source_count = if detail { mf.detail.vertices.len() } else { mf.stream.vertices.len() }
+    let lookup = Vec.filled<u32>(if edits.is_empty() { source_count } else { 0u64 }, 0xffff_ffffu32)
+    if !plan.between.is_empty() && !mf.model.rig.morphs.is_empty() {
+        fail .InvalidData { reason: "levels needs a model without blend shapes and baked UVs" }
+    }
+    let merge_static = mo_json_bool(settings, "mergeStatic", true) && allocation.is_empty()
+        && mf.model.rig.clips.is_empty() && mf.model.rig.morphs.is_empty() && mf.model.rig.skins.is_empty()
+    let transforms = if merge_static { mf.model.rig.at_rest() } else { Vec.new<pe_math.Mat4>() }
+    let triangles = 0u64
+    if !edits.is_empty() && edits.len() != mf.model.pieces.len() {
+        fail .InvalidData { reason: "edited geometry missing material sections" }
+    }
+    for i in 0u64..mf.model.pieces.len() {
+        let indices = if edits.is_empty() { mo_piece_range(mf.model, detail, i).1 } else { edits[i].indices.len() }
+        triangles += indices / 3u64
+    }
+    let vertices = 0u64
+    let cook = LevelCook.new(merge_static, triangles)
+    if !allocation.is_empty() && allocation.len() != mf.model.pieces.len() {
+        fail .InvalidData { reason: "coarseAllocation needs one target for each material section" }
+    }
+    for i in 0u64..mf.model.pieces.len() {
+        let piece = mf.model.pieces[i]
+        let raw = if edits.is_empty() { raw_primitive(mf, i, mut lookup) } else {
+            std.mem.replace(mut edits[i], RawPrimitive { vertices: [], indices: [], targets: [] })
+        }
+        if raw.indices.is_empty() { continue }
+        // Topology repairs and UV projection can invalidate a source tangent.
+        // Regenerate only missing values before any weld or simplification.
+        let _ = art.tangent_generate(mut raw.vertices, raw.indices.view_of())
+        vertices += raw.vertices.len()
+        let node = piece.node
+        if merge_static {
+            if node is .Some(n) {
+                if n >= transforms.len() { fail .InvalidData { reason: "model piece references a missing node" } }
+                bake_piece_transform(mut raw.vertices, mut raw.indices, transforms[n])?
+                node = .None
+            }
+            if piece.tress is .None {
+                cook.welded += weld_model_vertices(mut raw.vertices, mut raw.indices)
+            }
+        }
+        let material = mo_clone_finish(piece.material)
+        let slot = piece.material_name ?? "default"
+        if mo_mat_option(settings, slot, "material") is .Some(value) {
+            if value.is_null() { material.material_ref = .None }
+            else if value.as_str() is .Some(id) && world.valid_id(id) { material.material_ref = .Some(id.clone()) }
+            else { fail .InvalidData { reason: "materials.${slot}.material must be a valid material or surface ID, or null" } }
+        }
+        let limit: Option<u64> = if allocation.is_empty() { .None } else { .Some(allocation[i]) }
+        let grown: Option<GrownStrandsResult> = if i < groom.len() { groom[i].take() } else { .None }
+        push_level_piece(mut cook, plan, move raw.vertices, move raw.indices, move raw.targets, node, piece.skin,
+            move material, piece.material_name.clone(), move grown, piece.tress, limit)?
+    }
+
+    let base = art.VisualStream.new()
+    base.keys = std.mem.replace(mut mf.stream.keys, Vec.new<world.RigKey>())
+    base.packed = mf.stream.packed.clone()
+    let rig = std.mem.replace(mut mf.model.rig, world.Rig.none())
+    let maps = std.mem.replace(mut mf.maps, Vec.new<Vec<u8>>())
+    let (output, welded, error) = finish_levels(move cook, plan, move base, move rig,
+        move maps, mf.model.strand_pixels)?
+    output.model.correction = .Some(mo_correction(mf.model))
+    mf.model = move output.model
+    mf.stream = move output.stream
+    mf.detail = move output.detail
+    mf.maps = move output.maps
+    (triangles, vertices, welded, error)
+}

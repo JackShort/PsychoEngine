@@ -214,6 +214,8 @@ pub struct ProbeGrids {
     cells: Vec<u8>
     /// Frames a due probe has waited for its rays.
     waited: Vec<u8>
+    /// Remaining updates around a substantial change of local light.
+    flash: Vec<u8>
     /// New probes whose old record is already marked invalid.
     void: Vec<bool>
     /// Kept for the room they have.
@@ -268,6 +270,7 @@ pub fn ProbeGrids.new(compact: bool) -> ProbeGrids {
         turns: Vec.filled<u8>(count, 0u8)
         cells: Vec.filled<u8>(count, 0u8)
         waited: Vec.filled<u8>(count, 0u8)
+        flash: Vec.filled<u8>(count, 0u8)
         void: Vec.filled<bool>(count, false)
         limit: if compact { 5_958u32 } else { 27_492u32 }
         list: Vec.with_capacity<u32>(count)
@@ -289,6 +292,7 @@ pub fn ProbeGrids.clear(mut f: ProbeGrids) {
     for v in mut f.void { v = false }
     // Or the order of the first rays would tell of the scene before.
     for v in mut f.waited { v = 0u8 }
+    for v in mut f.flash { v = 0u8 }
     f.clouds = [[0.0f32; 2]; 3]
 }
 
@@ -321,7 +325,7 @@ pub fn ProbeGrids.follow(mut f: ProbeGrids, focus: pe_math.Vec3) {
             }
         }
         if !kept {
-            for i in start..start + count { f.samples[i] = 0u8 }
+            for i in start..start + count { f.samples[i] = 0u8; f.flash[i] = 0u8 }
         } else if new != old {
             for y in 0i32..size.y {
                 for z in 0i32..size.z {
@@ -329,7 +333,9 @@ pub fn ProbeGrids.follow(mut f: ProbeGrids, focus: pe_math.Vec3) {
                         let cell = new.add(grid_cell(x, y, z))
                         let was = cell.sub(old)
                         if was.x < 0i32 || was.y < 0i32 || was.z < 0i32 || was.x >= size.x || was.y >= size.y || was.z >= size.z {
-                            f.samples[start + level.slot(cell)] = 0u8
+                            let slot = start + level.slot(cell)
+                            f.samples[slot] = 0u8
+                            f.flash[slot] = 0u8
                         }
                     }
                 }
@@ -338,6 +344,31 @@ pub fn ProbeGrids.follow(mut f: ProbeGrids, focus: pe_math.Vec3) {
         start += count
     }
     f.placed = true
+}
+
+/// Follow the peak and the fade for six actual updates. The near and middle
+/// levels each sample the eight neighbours and the layer below them, clipped
+/// before indexing so an off-grid lamp cannot wrap around the volume.
+priv const FLASH_UPDATES: u8 = 6u8
+
+@overflow(wrap)
+pub fn ProbeGrids.flash_at(mut f: ProbeGrids, p: pe_math.Vec3) {
+    for k in 0u64..2u64 {
+        let (level, first, start) = (f.levels[k], f.first[k], f.offset(k))
+        let low = level.place(first)
+        let c = whole_cell(floored(p.sub(low).div(level.step)))
+        let size = level.size()
+        if c.x < -1i32 || c.y < -1i32 || c.z < -1i32 || c.x >= size.x || c.y > size.y || c.z >= size.z { continue }
+        let lo = c.sub(grid_cell(0i32, 1i32, 0i32)).max(grid_cell(0i32, 0i32, 0i32))
+        let hi = c.add(grid_cell(1i32, 1i32, 1i32)).min(level.last())
+        for y in lo.y..hi.y + 1i32 {
+            for z in lo.z..hi.z + 1i32 {
+                for x in lo.x..hi.x + 1i32 {
+                    f.flash[start + level.slot(first.add(grid_cell(x, y, z)))] = FLASH_UPDATES
+                }
+            }
+        }
+    }
 }
 
 /// Take every probe back to `samples`, if it holds more.
@@ -532,7 +563,7 @@ priv fn ProbeGrids.gather_due(f: ProbeGrids, mut due: Vec<u32>, k: u64, start: u
             let own = (turn % REST_TURNS).to_f32()
             (turn + frame) % REST_TURNS == 0u32 || (own >= from && own < to) || own + REST_TURNS.to_f32() < to
         }
-        if !ready && waited[at] == 0u8 { continue }
+        if !ready && waited[at] == 0u8 && f.flash[start + at] == 0u8 { continue }
         let wants = if n == 0u8 && new_ask { 1u32 }
             else if at / 64u64 < shone.len() { ((shone[at / 64u64] >> (at % 64u64)) & 1u64).to_u32() }
             else { 0u32 }
@@ -559,6 +590,7 @@ priv fn ProbeGrids.take(mut f: ProbeGrids, i: u64, factor: u32) {
     if before <= SAMPLES_AROUND && n > SAMPLES_AROUND && turn <= SAMPLES_AROUND { n += level.hold }
     f.samples[i] = std.num.min(n, last)
     f.waited[i] = 0u8
+    if f.flash[i] != 0u8 { f.flash[i] -= 1u8 }
     f.void[i] = false
     f.scheduled += if factor == ENTRY_MORE { f.rays * 4u32 } else { f.rays }
     f.list.push(probe_entry(i.to_u32(), factor, held.to_u32(), turn))
@@ -582,6 +614,7 @@ priv fn ProbeGrids.schedule_film(mut f: ProbeGrids, rays: u32) {
         start += level.dims[3].to_u64()
     }
     for v in mut f.waited { v = 0u8 }
+    for v in mut f.flash { v = 0u8 }
     for v in mut f.void { v = false }
 }
 
@@ -612,7 +645,8 @@ priv fn ProbeGrids.queue(mut f: ProbeGrids, mut due: Vec<u32>, cold: bool) {
         } else {
             let settled = (if f.levels[k].held(n) >= SAMPLES_URGENT { 6u64 } else { 0u64 }) + (if n >= rest[k] { 6u64 } else { 0u64 })
             let entered = if n == 0u8 { ENTERED_AHEAD } else { 0u64 }
-            258u64 + ENTERED_AHEAD + (cells & 127u8).to_u64() + settled - entered - f.waited[i].to_u64()
+            let priority = if n == 0u8 || f.flash[i] == 0u8 { 0u64 } else { 10u64 + 2u64 * f.flash[i].to_u64() }
+            258u64 + ENTERED_AHEAD + (cells & 127u8).to_u64() + settled - entered - priority - f.waited[i].to_u64()
         }
         ends[key] += 1u32
         keys.push(key.to_u16())

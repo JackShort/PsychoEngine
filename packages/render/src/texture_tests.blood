@@ -456,3 +456,73 @@ test "finer maps of a model's own file load on a reader under the number of thei
         art.PackFiles.close(move files)
     }
 }
+
+test "virtual texture bindings 40..=43 are only emitted when tiles are linked in the shader" {
+    let layer = art.MaterialLayer.default_slot(0u32, "wall", art.MAT_FLAG_MODEL)
+    layer.virtual_edge = .Some(4096u32)
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let room = TextureRoom.of(k.limits, .Standard)
+    let s = TextureStore.new(mut k, [move layer], .Bc7, false, room)?
+    assert s.has_tiles()
+
+    let without_vt: Vec<pe_gpu_abi.BindGroupEntry> = []
+    s.entries(false, mut without_vt)
+    let worn_no_vt = worn_of(without_vt.view_of())
+    for i in 0u64..without_vt.len() {
+        assert without_vt[i].binding < 40u32 || without_vt[i].binding > 43u32
+    }
+    for i in 0u64..worn_no_vt.len() {
+        assert worn_no_vt[i].binding < 40u32 || worn_no_vt[i].binding > 43u32
+    }
+
+    let with_vt: Vec<pe_gpu_abi.BindGroupEntry> = []
+    s.entries(true, mut with_vt)
+    let worn_vt = worn_of(with_vt.view_of())
+    for b in [40u32, 41u32, 42u32, 43u32] {
+        let found_e = false
+        for i in 0u64..with_vt.len() { if with_vt[i].binding == b { found_e = true } }
+        assert found_e
+        let found_w = false
+        for i in 0u64..worn_vt.len() { if worn_vt[i].binding == b { found_w = true } }
+        assert found_w
+    }
+
+    // Diagnostic observation shaders link `material_virtual.wgsl` iff `tiles == true`, matching `t.reads`.
+    let diag_no_vt = join_text([Signals {}.link(forward_text(ForwardText { detail: false, tiles: false })?)?, WGSL_DIAGNOSTICS])
+    let diag_with_vt = join_text([Signals {}.link(forward_text(ForwardText { detail: false, tiles: true })?)?, WGSL_DIAGNOSTICS])
+    assert !diag_no_vt.contains("@binding(40)")
+    assert diag_with_vt.contains("@binding(40)") && diag_with_vt.contains("@binding(41)") && diag_with_vt.contains("@binding(42)") && diag_with_vt.contains("@binding(43)")
+}
+
+test "web detail rows retain the preceding maps until the final turn and reject a stale cursor" {
+    let layers = wanting([1024u32])
+    let pair = pair_bytes(.Bc7)
+    let room = TextureRoom { pool: pair[0u64], tiles: 0u64, layers: 256u32 }
+    let k = Keeper.new(64u32, 64u32, 32u64 * 1024u64 * 1024u64)
+    let s = TextureStore.new(mut k, layers.view_of(), .Bc7, false, room)?
+    let packet = |edge: u32| -> Vec<u8> {
+        let out = head_of(0u32, edge, art.MAT_FLAG_MODEL, .Bc7)
+        let more = 2u64 * art.pyramid_bytes(.Bc7, edge) + 4u64 * art.ALBEDO_EDGE.to_u64() * art.ALBEDO_EDGE.to_u64()
+        out.append_copy(Vec.filled<u8>(more, 0u8))
+        out
+    }
+    s.place(mut k, 0u32, packet(512u32))?
+    let all = packet(1024u32)
+    let first = all.view_of()[0u64..(art.PREPARED_HEADER_BYTES + TEXTURE_SLICE)]
+    let .Ok(cursor) = s.material_slice(mut k, 0u32, 1024u32, first, all.len(), 0u64) else { assert false; return }
+    // The first pyramid completes, then as many whole 4px BC7 strips
+    // of the second map as still fit in the remaining budget.
+    let colour = art.pyramid_bytes(.Bc7, 1024u32)
+    let strip = art.BlockFormat.Bc7.bytes(1024u32, 4u32)
+    assert cursor.to_u64() == art.PREPARED_HEADER_BYTES + colour + ((TEXTURE_SLICE - colour) / strip) * strip
+    assert s.uploading() == .Some(0u32) && s.held(0u32) == 512u32
+    let rest = all.view_of()[cursor.to_u64()..all.len()]
+    assert s.material_slice(mut k, 0u32, 1024u32, rest, all.len(), cursor.to_u64() + 4u64) is .Err(_)
+    assert s.material_slice(mut k, 1u32, 1024u32, rest, all.len(), cursor.to_u64()) is .Err(_)
+    assert s.material_slice(mut k, 0u32, 2048u32, rest, all.len(), cursor.to_u64()) is .Err(_)
+    assert s.held(0u32) == 512u32
+    let .Ok(next) = s.material_slice(mut k, 0u32, 1024u32, rest, all.len(), cursor.to_u64()) else { assert false; return }
+    assert next == 0u32 && s.held(0u32) == 1024u32
+    assert s.uploading() is .None
+    assert s.material_slice(mut k, 0u32, 1024u32, rest, all.len(), cursor.to_u64()) is .Err(_)
+}

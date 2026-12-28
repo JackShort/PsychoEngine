@@ -34,7 +34,10 @@ pub fn BreakableModels.of(project: world.Project) -> BreakableModels {
         // Only a scene in which something breaks needs them.
         if rows.is_empty() { rows = rows_of_entities(project) }
         match try read_breakable(project, e, text, rows, mut known, out.models) {
-            .Ok(def) => { let _ = out.models.defs.insert(e.id.clone(), move def) }
+            .Ok(def) => {
+                if def.traits.remove_after_ticks > 0u32 { out.models.removes_sleepers = true }
+                let _ = out.models.defs.insert(e.id.clone(), move def)
+            }
             .Err(why) => out.faults.push(ModelFault { entity: e.id.clone(), message: why.message.clone() })
         }
     }
@@ -149,15 +152,14 @@ priv fn note_issue(mut issues: Vec<world.Issue>, path: str, message: str) {
     issues.push(world.Issue { path: path.clone(), message: message.clone() })
 }
 
-/// What `main` finds wrong, and what this version cannot play yet
+/// Report invalid records with the path to the original section.
 pub fn breaking_issues(project: world.Project) -> Vec<world.Issue> {
     let out = Vec.new<world.Issue>()
     let found = BreakableModels.of(project)
     let text = match project.game.plugin_configs.get_view("destruction") { .Some(written) => written.to_owned(), .None => "null" }
     match try read_settings(text) {
-        .Ok((config, assemblies)) => {
+        .Ok(config) => {
             if (try config.validate()) is .Err(why) { note_issue(mut out, CONFIG_PATH, why.message) }
-            if assemblies { note_issue(mut out, "${CONFIG_PATH}.assemblies", "this version cannot play assemblies yet") }
         }
         .Err(why) => note_issue(mut out, CONFIG_PATH, "invalid destruction plugin config: ${why.message}")
     }
@@ -170,19 +172,14 @@ pub fn breaking_issues(project: world.Project) -> Vec<world.Issue> {
         for name in COMPONENT_NAMES {
             if name == "Breakable" || !e.plugin_data.contains("destruction.${name}") { continue }
             let path = "scene.entities.${e.id}.components.PluginData.destruction.${name}"
-            note_issue(mut out, path, "this version cannot play assemblies yet")
+            if e.plugin_data.get_view("destruction.${name}") is .Some(raw) {
+                if (try validate_section(name, raw)) is .Err(why) { note_issue(mut out, path, why.message) }
+            }
         }
     }
     out
 }
 
-/// The settings, and whether they name assemblies, which `DestructionConfig.read` passes over
-priv fn read_settings(text: str) -> (DestructionConfig, bool) fails { DestructionError } {
-    let written = parse_json_str(text)?
-    let config = DestructionConfig.read(written)?
-    let named = match jget(written, "assemblies") {
-        .Some(.List { items }) => items.len() > 0u64
-        _ => false
-    }
-    (move config, named)
+priv fn read_settings(text: str) -> DestructionConfig fails { DestructionError } {
+    DestructionConfig.read(parse_json_str(text)?)?
 }

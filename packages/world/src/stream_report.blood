@@ -1,0 +1,136 @@
+/// Values used by the level API, the run ledger and the guest's level view.
+/// Distances are metres to the nearest point of a cell, rounded to mm.
+namespace world
+
+fn JsonBuf.cell(mut out: JsonBuf, at: CellCoord) {
+    out.push_byte(91u8)
+    out.push_i64(at.x.to_i64())
+    out.push_byte(44u8)
+    out.push_i64(at.y.to_i64())
+    out.push_byte(44u8)
+    out.push_i64(at.z.to_i64())
+    out.push_byte(93u8)
+}
+
+priv fn JsonBuf.cells(mut out: JsonBuf, cells: [CellCoord]) {
+    out.push_byte(91u8)
+    for i in 0u64..cells.len() {
+        if i != 0u64 { out.push_byte(44u8) }
+        out.cell(cells[i])
+    }
+    out.push_byte(93u8)
+}
+
+fn StreamLive.changed(mut st: StreamLive, tick: u32, delta: StreamStepDelta) {
+    let out = JsonBuf.with_capacity(100u64)
+    out.push_raw("{\"tick\":")
+    out.push_u32(tick)
+    out.push_raw(",\"loaded\":")
+    out.cells(delta.added.view_of())
+    out.push_raw(",\"released\":")
+    out.cells(delta.removed.view_of())
+    out.push_byte(125u8)
+    st.last = out.into_str()
+}
+
+priv fn JsonBuf.stream_ids(mut out: JsonBuf, ids: [str]) {
+    out.push_byte(91u8)
+    for i in 0u64..ids.len() {
+        if i != 0u64 { out.push_byte(44u8) }
+        out.push_str(ids[i])
+    }
+    out.push_byte(93u8)
+}
+
+fn StreamLive.view_json(st: StreamLive, grid: CellGrid, cfg: StreamConfig, mut out: JsonBuf) {
+    let primary = if st.foci.is_empty() { st.origin } else { st.foci[0u64].cell }
+    out.push_raw("{\"focus\":")
+    out.push_str(grid.find_name(primary) ?? stream_cell_name(primary))
+    out.push_raw(",\"origin\":")
+    out.cell(st.origin)
+    out.push_raw(",\"size\":")
+    out.push_u32(grid.size)
+    out.push_raw(",\"live\":[")
+    let load = cfg.load_radius(grid.size)
+    for i in 0u64..st.cells.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let r = st.cells[i]
+        let nearest = 0.0f64
+        for k in 0u64..st.foci.len() {
+            let d = stream_gap2(st.foci[k], r.cell, grid.size)
+            if k == 0u64 || d < nearest { nearest = d }
+        }
+        let d = std.f64.sqrt(nearest)
+        out.push_raw("{\"cell\":")
+        out.cell(r.cell)
+        out.push_raw(",\"name\":")
+        out.push_str(grid.find_name(r.cell) ?? stream_cell_name(r.cell))
+        out.push_raw(",\"since\":")
+        out.push_u32(r.since)
+        out.push_raw(",\"distance\":")
+        out.push_f64(std.f64.round(d * 1000.0f64) / 1000.0f64)
+        out.push_raw(",\"reason\":")
+        out.push_str(if d <= load { "near" } else { "retained" })
+        out.push_byte(125u8)
+    }
+    out.push_raw("],\"pending\":[")
+    for i in 0u64..st.pending.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_raw("{\"cell\":")
+        out.cell(st.pending[i].cell)
+        out.push_raw(",\"reason\":")
+        out.push_str(st.pending[i].reason)
+        out.push_byte(125u8)
+    }
+    out.push_raw("],\"released\":[")
+    for i in 0u64..st.released.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_raw("{\"cell\":")
+        out.cell(st.released[i].cell)
+        out.push_raw(",\"tick\":")
+        out.push_u32(st.released[i].tick)
+        out.push_raw(",\"reason\":")
+        out.push_str(st.released[i].reason)
+        out.push_byte(125u8)
+    }
+    out.push_raw("],\"parked\":[")
+    for i in 0u64..st.parked.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_raw("{\"id\":")
+        out.push_str(st.parked[i].id)
+        out.push_raw(",\"cell\":")
+        out.cell(st.parked[i].at.cell)
+        out.push_raw(",\"since\":")
+        out.push_u32(st.parked[i].since)
+        out.push_byte(125u8)
+    }
+    out.push_raw("],\"absent\":")
+    out.stream_ids(st.absent.view_of())
+    out.push_raw(",\"visitors\":")
+    out.stream_ids(st.visitors.view_of())
+    out.push_raw(",\"rebases\":")
+    out.push_u32(st.rebases)
+    out.push_raw(",\"changes\":")
+    out.push_u32(st.changes)
+    out.push_raw(",\"last\":")
+    out.push_raw(if st.last.is_empty() { "null" } else { st.last })
+    out.push_raw(",\"load\":")
+    out.push_f64(load)
+    out.push_raw(",\"release\":")
+    out.push_f64(cfg.release_radius(grid.size))
+    out.push_raw(",\"recenter\":")
+    out.push_u32(cfg.recenter_cells())
+    out.push_raw(",\"budget\":{\"maxLive\":")
+    out.push_u32(cfg.budget.max_live)
+    out.push_raw(",\"loadsPerTick\":")
+    out.push_u32(cfg.budget.loads_per_tick)
+    out.push_raw(",\"maxEntities\":")
+    out.push_u32(cfg.budget.max_entities)
+    out.push_raw(",\"maxParked\":")
+    out.push_u32(cfg.budget.max_parked)
+    if cfg.budget.navigation_cache_kib > 0u32 {
+        out.push_raw(",\"navigationCacheKib\":")
+        out.push_u32(cfg.budget.navigation_cache_kib)
+    }
+    out.push_raw("}}")
+}

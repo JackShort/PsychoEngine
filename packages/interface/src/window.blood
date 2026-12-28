@@ -57,3 +57,360 @@ pub fn virtual_window_scroll_target(
     }
     f64_clamp(target, 0.0, scroll_limit.to_f64())
 }
+
+/// Pure-Venom equivalent of `ui.psy::virtualize`: builds spacer + mounted overscan rows
+/// and records window metadata (`from`, `to`, `index`, `rowHeight`, `count`, `total`, `keys`)
+/// into `windows_obj`.
+pub fn virtualize_window(
+    id: str,
+    item_keys: [str],
+    row_height: f64,
+    count: u64,
+    overscan: u64,
+    scroll_px: f32,
+    make_row: (u64, str) -> Piece,
+    mut windows_obj: std.json.Value,
+) -> Vec<Piece> fails { UiError } {
+    let (_,from,to) = virtual_window_range(id,item_keys.len(),row_height,count,overscan,scroll_px)?
+    let mounted = Vec.with_capacity<Piece>(to-from)
+    for i in from..to { mounted.push(make_row(i,item_keys[i])) }
+    mounted_virtual_window(id,item_keys,row_height,count,overscan,scroll_px,move mounted,mut windows_obj)?
+}
+
+/// The visible range is shared by the native JSX evaluator and direct UI
+/// programs so only mounted rows are evaluated, including overscan.
+pub fn virtual_window_range(
+    id: str, total: u64, row_height: f64, count: u64, overscan: u64, scroll_px: f32,
+) -> (u64,u64,u64) fails { UiError } {
+    if id.len() == 0u64 || count == 0u64 || !std.f64.is_finite(row_height) || row_height <= 0.0
+        || total.to_f64() * row_height > 1.0e9
+    {
+        fail UiError.Invalid("Invalid virtual window ${id}")
+    }
+    let max_index = if total > count { total - count } else { 0u64 }
+    let scroll_v = if std.f32.is_finite(scroll_px) { scroll_px.to_f64() / row_height } else { 0.0 }
+    let position = f64_clamp(scroll_v, 0.0, max_index.to_f64())
+    let index = std.f64.floor(position).to_u64()
+    let from = if index > overscan { index - overscan } else { 0u64 }
+    let to = u64_min(total, std.f64.ceil(position).to_u64() + u64_min(count,total) + u64_min(overscan,total))
+
+    (index,from,to)
+}
+
+pub fn mounted_virtual_window(
+    id: str, item_keys: [str], row_height: f64, count: u64, overscan: u64, scroll_px: f32,
+    move mounted: Vec<Piece>, mut windows_obj: std.json.Value,
+) -> Vec<Piece> fails { UiError } {
+    let total = item_keys.len()
+    let (index,from,to) = virtual_window_range(id,total,row_height,count,overscan,scroll_px)?
+    if mounted.len() != to-from || j_has(windows_obj,id) { fail UiError.Invalid("Invalid virtual window ${id}") }
+    let rows = Vec.new<Piece>()
+    if from > 0u64 {
+        let sp_st = std.json.object()
+        sp_st.push("height", j_str("${fmt_u64((from.to_f64() * row_height).to_u64())}px"))
+        sp_st.push("flexShrink", j_i64(0i64))
+        let sp_p = std.json.object()
+        sp_p.push("id", j_str("${id}/gap-top"))
+        sp_p.push("style", sp_st.finish())
+        rows.push(Piece.element("spacer", sp_p.finish(), "", Vec.new<Piece>()))
+    }
+    for i in from..to {
+        let key = item_keys[i]
+        let row = std.mem.replace(mut mounted[i-from],Piece.empty())
+        let p = row.props
+        let p1 = if j_has(p, "key") { move p } else { j_set(p, "key", j_str(key)) }
+        let p2 = j_set(p1, "virtualList", j_str(id))
+        let p3 = j_set(p2, "virtualKey", j_str(key))
+        let p4 = j_set(p3, "virtualIndex", j_u64(i))
+        row.props = j_set(p4, "virtualCount", j_u64(total))
+        rows.push(move row)
+    }
+    let tail = total - to
+    if tail > 0u64 {
+        let sp_st = std.json.object()
+        sp_st.push("height", j_str("${fmt_u64((tail.to_f64() * row_height).to_u64())}px"))
+        sp_st.push("flexShrink", j_i64(0i64))
+        let sp_p = std.json.object()
+        sp_p.push("id", j_str("${id}/gap-bot"))
+        sp_p.push("style", sp_st.finish())
+        rows.push(Piece.element("spacer", sp_p.finish(), "", Vec.new<Piece>()))
+    }
+
+    let rec = std.json.object()
+    rec.push("from", j_u64(from))
+    rec.push("to", j_u64(to))
+    rec.push("index", j_u64(index))
+    rec.push("rowHeight", j_f64(row_height))
+    rec.push("count", j_u64(count))
+    rec.push("total", j_u64(total))
+    if total <= 65536u64 {
+        let ks = Vec.with_capacity<std.json.Value>(total)
+        for i in 0u64..total { ks.push(j_str(item_keys[i])) }
+        rec.push("keys", j_list(ks))
+    } else {
+        rec.push("keys", j_list(Vec.new<std.json.Value>()))
+    }
+    windows_obj = j_set(windows_obj, id, rec.finish())
+    rows
+}
+
+/// Summary report of all mounted virtual windows (`window.rs::Surface::window_report`).
+pub fn Surface.window_report(s: Surface) -> std.json.Value {
+    let out = std.json.object()
+    match s.windows {
+        .Object { keys, values } => {
+            let n = u64_min(keys.len(), values.len())
+            for i in 0u64..n {
+                let id = keys.get(i)
+                let w = values.get(i)
+                let rec = std.json.object()
+                rec.push("from", j_get(w, "from"))
+                rec.push("to", j_get(w, "to"))
+                rec.push("index", j_get(w, "index"))
+                rec.push("rowHeight", j_get(w, "rowHeight"))
+                rec.push("count", j_get(w, "count"))
+                rec.push("total", j_get(w, "total"))
+                if s.tree.find_index(id) is .Some(ni) {
+                    rec.push("scroll", j_f32(s.tree.nodes[ni].scroll))
+                    rec.push("limit", j_f32(s.tree.nodes[ni].scroll_limit))
+                }
+                out.push(id, rec.finish())
+            }
+        }
+        _ => {}
+    }
+    out.finish()
+}
+
+priv fn window_query_key_str(v: std.json.Value) -> Option<str> {
+    if v.as_str() is .Some(s) { return .Some(s) }
+    if v.as_i64() is .Some(n) { return .Some(fmt_i64(n)) }
+    if v.as_u64() is .Some(n) { return .Some(fmt_u64(n)) }
+    .None
+}
+
+/// Looks up a virtual item by `(list, key)` and computes its scroll `delta`, mounted `node`,
+/// and hit `point` (`window.rs::Surface::item`).
+pub fn Surface.item(s: Surface, query: std.json.Value) -> std.json.Value fails { UiError } {
+    let list_id = match j_get_str(query, "list") {
+        .Some(id) => id
+        .None => fail UiError.Invalid("item query requires a list id")
+    }
+    let key_str = match window_query_key_str(j_get(query, "key")) {
+        .Some(k) => k
+        .None => fail UiError.Invalid("item query requires a string or integer key")
+    }
+    if !j_has(s.windows, list_id) {
+        fail UiError.NotFound("unknown virtual window ${list_id}")
+    }
+    let w = j_get(s.windows, list_id)
+    let row_h = match j_get_f64(w, "rowHeight") {
+        .Some(v) => if std.f64.is_finite(v) && v > 0.0 { v } else { fail UiError.Invalid("invalid virtual window rowHeight") }
+        .None => fail UiError.Invalid("invalid virtual window rowHeight")
+    }
+    let total = j_get_u64(w, "total") ?? 0u64
+    let from = j_get_u64(w, "from") ?? 0u64
+    let to = j_get_u64(w, "to") ?? 0u64
+
+    let found_idx: Option<u64> = .None
+    match w.get_view("keys") {
+        .Some(kv) => match kv {
+            .List { items } => {
+                if items.len() > 0u64 {
+                    for i in 0u64..items.len() {
+                        if items.get(i).as_str() is .Some(sv) {
+                            if sv == key_str { found_idx = .Some(i); break }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        .None => {}
+    }
+    if found_idx is .None {
+        // Positional fallback for >65536 rows or integer index keys
+        if parse_u64_strict(key_str) is .Some(n) {
+            if n < total { found_idx = .Some(n) }
+        }
+    }
+    // Check mounted nodes in tree too
+    let mounted_node: Option<u64> = .None
+    for i in 0u64..s.tree.nodes.len() {
+        let n = s.tree.nodes[i]
+        let vl_match = match n.attr("virtualList") { .Some(vl) => vl == list_id, .None => false }
+        let vk_match = match n.attr("virtualKey") { .Some(vk) => vk == key_str, .None => false }
+        if vl_match && vk_match {
+            mounted_node = .Some(i)
+            if found_idx is .None {
+                found_idx = j_get_u64(n.props, "virtualIndex")
+            }
+            break
+        }
+    }
+
+    let idx = match found_idx {
+        .Some(i) => i
+        .None => fail UiError.NotFound("item ${key_str} not found in virtual window ${list_id}")
+    }
+    let list_idx = match s.tree.find_index(list_id) {
+        .Some(i) => i
+        .None => fail UiError.NotFound("virtual list node ${list_id} not mounted")
+    }
+    let ln = s.tree.nodes[list_idx]
+    let target = virtual_window_scroll_target(idx, row_h, ln.scroll, ln.content.height, ln.scroll_limit)
+    let delta_css = (target - ln.scroll.to_f64()) * s.tree.viewport.scale.to_f64()
+
+    let out = std.json.object()
+    out.push("list", j_str(list_id))
+    out.push("key", j_str(key_str))
+    out.push("index", j_u64(idx))
+    out.push("mounted", j_bool((mounted_node is .Some(_)) || (idx >= from && idx < to)))
+    out.push("target", j_f64(target))
+    out.push("delta", j_f64(delta_css))
+    if mounted_node is .Some(mi) {
+        out.push("node", j_str(s.tree.nodes[mi].id))
+        if s.tree.hit_point(mi) is .Some(hp) {
+            out.push("point", j_f32_arr2(hp))
+        }
+    }
+    out.finish()
+}
+
+/// Scrolls `list` to reveal `key` (`window.rs::Surface::scroll_to`).
+pub fn Surface.scroll_to(mut s: Surface, list: str, key: std.json.Value, event: std.json.Value) -> bool fails { UiError } {
+    let q = std.json.object()
+    q.push("list", j_str(list))
+    q.push("key", key)
+    let info = s.item(q.finish())?
+    let delta = j_get_f64(info, "delta") ?? 0.0
+    if std.f64.abs(delta) > 0.01 {
+        let se = std.json.object()
+        se.push("type", j_str("scroll"))
+        se.push("node", j_str(list))
+        se.push("delta", j_f64(delta))
+        if j_has(event, "source") { se.push("source", j_get(event, "source")) }
+        let _ = s.router.route(s.tree, se.finish(), s.package.config.hot_keys)?
+        return true
+    }
+    false
+}
+
+/// Handles a `"reveal"` event `{type:"reveal", list, key}` (`window.rs::Surface::reveal`).
+pub fn Surface.reveal(mut s: Surface, event: std.json.Value) -> bool fails { UiError } {
+    let list = match j_get_str(event, "list") {
+        .Some(l) => l
+        .None => fail UiError.Invalid("reveal requires list and key")
+    }
+    if !j_has(event, "key") { fail UiError.Invalid("reveal requires list and key") }
+    let _ = s.scroll_to(list, j_get(event, "key"), event)?
+    true
+}
+
+/// Virtual window boundary traversal pre-hook (`window.rs::Surface::traverse_window`):
+/// when navigating past the first/last mounted row of a virtualized list, scrolls to
+/// bring the next/previous virtual item into view.
+pub fn Surface.traverse_window(mut s: Surface, event: std.json.Value) -> bool fails { UiError } {
+    let focused = s.router.input.focus.clone()
+    let fi = match s.tree.find_index(focused) { .Some(i) => i, .None => return false }
+    let fn_node = s.tree.nodes[fi]
+    let list_id = match fn_node.attr("virtualList") { .Some(l) => l, .None => return false }
+    let v_idx = match j_get_u64(fn_node.props, "virtualIndex") { .Some(v) => v, .None => return false }
+    let v_cnt = match j_get_u64(fn_node.props, "virtualCount") { .Some(v) => v, .None => return false }
+    if !j_has(s.windows, list_id) { return false }
+
+    let ty = j_get_str(event, "type") ?? ""
+    let key = j_get_str(event, "key") ?? ""
+    let step: i64 = if ty == "tab" {
+        if j_get_flag(event, "reverse") { -1i64 } else { 1i64 }
+    } else if key == "Tab" {
+        if j_get_flag(event, "shift") { -1i64 } else { 1i64 }
+    } else if key == "DPadDown" || key == "ArrowDown" || key == "Next" {
+        1i64
+    } else if key == "DPadUp" || key == "ArrowUp" || key == "Previous" {
+        -1i64
+    } else {
+        return false
+    }
+
+    let next_i = v_idx.to_i64() + step
+    if next_i < 0i64 || next_i >= v_cnt.to_i64() { return false }
+    let target_idx = next_i.to_u64()
+
+    // Check if target_idx is already mounted in tree; if so let normal router focus move
+    for i in 0u64..s.tree.nodes.len() {
+        let n = s.tree.nodes[i]
+        let vl_match = match n.attr("virtualList") { .Some(vl) => vl == list_id, .None => false }
+        if vl_match && j_get_u64(n.props, "virtualIndex") == .Some(target_idx) && n.visible {
+            return false
+        }
+    }
+
+    // Target is outside mounted window -> scroll list to reveal target_idx
+    let w = j_get(s.windows, list_id)
+    let key_val: std.json.Value = match w.get_view("keys") {
+        .Some(kv) => match kv {
+            .List { items } => if target_idx < items.len() { items.get(target_idx).clone() } else { j_u64(target_idx) }
+            _ => j_u64(target_idx)
+        }
+        .None => j_u64(target_idx)
+    }
+    let _ = s.scroll_to(list_id, key_val, event)?
+    s.needs_view = true
+    true
+}
+
+/// Virtual window boundary traversal with immediate bound-model re-step and focus transfer
+/// (matching `crates/interface/src/window.rs::Surface::traverse_window`, ER-122).
+pub fn Surface.traverse_window_with_program<P: UiProgram>(
+    mut s: Surface,
+    mut program: P,
+    event: std.json.Value,
+) -> bool fails { UiError } {
+    let focused = s.router.input.focus.clone()
+    let fi = match s.tree.find_index(focused) { .Some(i) => i, .None => return false }
+    let fn_node = s.tree.nodes[fi]
+    let list_id = match fn_node.attr("virtualList") { .Some(l) => l, .None => return false }
+    let v_idx = match j_get_u64(fn_node.props, "virtualIndex") { .Some(v) => v, .None => return false }
+    let v_cnt = match j_get_u64(fn_node.props, "virtualCount") { .Some(v) => v, .None => return false }
+    if !j_has(s.windows, list_id) { return false }
+
+    if !s.traverse_window(event)? { return false }
+    let model = s.bound_model()
+    let rv = s.requested_view.clone_vp()
+    let lm = s.last_ms
+    let lmat = s.last_matrix
+    s.step_program(mut program, model, rv, lm, lmat)?
+    s.needs_view = true
+
+    let ty = j_get_str(event, "type") ?? ""
+    let key = j_get_str(event, "key") ?? ""
+    let step: i64 = if ty == "tab" {
+        if j_get_flag(event, "reverse") { -1i64 } else { 1i64 }
+    } else if key == "Tab" {
+        if j_get_flag(event, "shift") { -1i64 } else { 1i64 }
+    } else if key == "DPadDown" || key == "ArrowDown" || key == "Next" {
+        1i64
+    } else if key == "DPadUp" || key == "ArrowUp" || key == "Previous" {
+        -1i64
+    } else {
+        return false
+    }
+    let next_i = v_idx.to_i64() + step
+    if next_i < 0i64 || next_i >= v_cnt.to_i64() { return false }
+    let target_idx = next_i.to_u64()
+
+    for i in 0u64..s.tree.nodes.len() {
+        let n = s.tree.nodes[i]
+        let vl_match = match n.attr("virtualList") { .Some(vl) => vl == list_id, .None => false }
+        if vl_match && j_get_u64(n.props, "virtualIndex") == .Some(target_idx) && n.visible && n.focusable && !n.disabled && s.tree.in_scope(i) {
+            let fe = std.json.object()
+            fe.push("type", j_str("focus"))
+            fe.push("node", j_str(n.id))
+            if j_has(event, "source") { fe.push("source", j_get(event, "source")) }
+            let _ = s.router.route(s.tree, fe.finish(), s.package.config.hot_keys)?
+            return true
+        }
+    }
+    false
+}

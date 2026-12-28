@@ -1,42 +1,80 @@
-// Pure-Venom authoring script converted from `examples/programs/cinema-monitor.psy` (`caps: []`, `@deterministic`).
-// Choose a receipt metric and optionally inspect the source frames behind
-// its extrema. This never schedules a render or reads the game clock.
-
-@derive(Copy, Eq, Show)
-pub struct SceneRig {
-    pub eye: Vec3
-    pub target: Vec3
-    pub fov: f32
-    pub sun: Vec3
-}
+// Pure-Venom receipt metric monitor & extrema inspector (`examples/programs/cinema-monitor.venom`, `caps: []`, `@deterministic`).
+// Queries `film.metrics` for a chosen metric (default `visibleFraction` for subject or `lightChangeStops`),
+// deduplicates and sorts extrema frames (including `frame - 1` for stop-change metrics), and optionally builds `film.inspect`.
 
 @deterministic
-pub fn default_rig() -> SceneRig {
-    SceneRig {
-        eye: Vec3.new(0.0f32, 4.0f32, 10.0f32)
-        target: Vec3.new(0.0f32, 1.0f32, 0.0f32)
-        fov: 50.0f32
-        sun: Vec3.new(-0.5f32, 0.8f32, 0.4f32)
+pub fn extrema_frames(field: str, frames_in: Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let include_prev = field == "lightChangeStops" || field == "exposureChangeStops"
+    for f in frames_in {
+        if include_prev {
+            let prev = f - 1i64
+            if !out.contains(prev) { out.push(prev) }
+        }
+        if !out.contains(f) { out.push(f) }
     }
-}
-
-priv fn push_payload(mut out: std.bytes.Bytes) {
-    out.push_str("{\"script\":\"examples/programs/cinema-monitor.venom\",\"name\":\"cinema-monitor\",\"opCount\":1,\"entityCount\":0,\"routes\":[],\"calls\":[{\"op\":\"film.metrics\",\"args\":{\"fields\":[\"lightChangeStops\"],\"limit\":0}}]}")
+    out.sort()
+    out
 }
 
 @deterministic
 pub fn run(state: str, input: str) -> Result<str, str> {
     let _ = state
-    let cur = std.json.Cursor.new(input)
-    let seed = cur.u64_or("seed", 0u64) catch { _ => 0u64 }
-    let rig = default_rig()
-    let look = rig.target - rig.eye
-    let look_dist = look.length()
-    let sun_len = rig.sun.length()
-    let sun_dir = if sun_len > 0.0001f32 { rig.sun * (1.0f32 / sun_len) } else { Vec3.UP }
-    let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("{\"seed\":${seed},\"hasCamera\":false,\"camera\":{\"eye\":[${rig.eye.x},${rig.eye.y},${rig.eye.z}],\"target\":[${rig.target.x},${rig.target.y},${rig.target.z}],\"fov\":${rig.fov},\"distance\":${look_dist}},\"sunDir\":[${sun_dir.x},${sun_dir.y},${sun_dir.z}],\"plan\":")
-    push_payload(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+    let req = std.json.Value.parse(input) catch { _ => return .Err("invalid input JSON") }
+    let plan = match req.get_view("plan") { .Some(v) => v.as_str() ?? "", .None => "" }
+    if plan.len() == 0u64 { return .Err("Supply a film plan ID") }
+    let has_subject = match req.get_view("subject") { .Some(v) => (v.as_str() ?? "").len() > 0u64, .None => false }
+    let field = match req.get_view("field") {
+        .Some(v) => {
+            let s = v.as_str() ?? ""
+            if s.len() > 0u64 { s } else if has_subject { "visibleFraction" } else { "lightChangeStops" }
+        }
+        .None => if has_subject { "visibleFraction" } else { "lightChangeStops" }
+    }
+    let want_images = match req.get_view("images") { .Some(v) => v.as_bool() ?? false, .None => false }
+    let tile_width = match req.get_view("tileWidth") { .Some(v) => v.as_u64() ?? 320u64, .None => 320u64 }
+    let channels_json = match req.get_view("channels") {
+        .Some(v) => std.json.encode(v.to_owned())
+        .None => "[\"png\"]"
+    }
+
+    // If caller passes summary extrema from `film.metrics`, compute deduplicated sorted frames directly.
+    if req.get_view("summary") is .Some(sum) {
+        let raw_frames: Vec<i64> = []
+        if sum.get_view(field) is .Some(metric) {
+            for pt_key in ["first", "min", "max", "last"] {
+                if metric.get_view(pt_key) is .Some(pt) {
+                    if pt.get_view("frame") is .Some(fv) {
+                        if fv.as_i64() is .Some(fr) { raw_frames.push(fr) }
+                    }
+                }
+            }
+        }
+        let sorted = extrema_frames(field, raw_frames)
+        return .Ok("{\"plan\":${std.json.encode(plan)},\"field\":${std.json.encode(field)},\"frames\":${std.json.encode(sorted)},\"images\":${want_images}}")
+    }
+
+    let args = std.bytes.Bytes.with_capacity(512u64)
+    args.push_str("{\"plan\":${std.json.encode(plan)},\"fields\":[${std.json.encode(field)}],\"limit\":0")
+    for k in ["shot", "subject", "viewShot", "range", "frames"] {
+        if req.get_view(k) is .Some(kv) {
+            if !kv.is_null() { args.push_str(",${std.json.encode(k)}:${std.json.encode(kv.to_owned())}") }
+        }
+    }
+    if req.get_view("test") is .Some(tv) {
+        if tv.is_object() {
+            let op_s = match tv.get_view("op") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let val_s = match tv.get_view("value") { .Some(v) => std.json.encode(v.to_owned()), .None => "0" }
+            args.push_str(",\"test\":{\"field\":${std.json.encode(field)},\"op\":${std.json.encode(op_s)},\"value\":${val_s}}")
+        }
+    }
+    args.push_byte(125u8)
+
+    let calls = std.bytes.Bytes.with_capacity(1024u64)
+    calls.push_str("[{\"op\":\"film.metrics\",\"args\":${args.into_str_lossy()}}")
+    if want_images {
+        calls.push_str(",{\"op\":\"film.inspect\",\"args\":{\"plan\":${std.json.encode(plan)},\"frames\":\"$$extrema\",\"channels\":${channels_json},\"tileWidth\":${tile_width}}}")
+    }
+    calls.push_byte(93u8)
+    .Ok("{\"script\":\"examples/programs/cinema-monitor.venom\",\"plan\":${std.json.encode(plan)},\"field\":${std.json.encode(field)},\"calls\":${calls.into_str_lossy()}}")
 }

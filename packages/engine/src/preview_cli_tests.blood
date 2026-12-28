@@ -1,0 +1,910 @@
+/// Comprehensive tests for real preview capture (`preview.blood`), warm Unix-socket
+/// preview worker lifecycle/crash/timeout/restart recovery, real GPU `psychoengine-player`
+/// scene-sensitive capture, and 100% 1:1 `origin/main` CLI registry/positional parsing
+/// (`registry.blood`).
+namespace engine
+
+// ---------------------------------------------------------------------------
+// 1. Preview Backend Resolution & Honest Refusal (Zero Fake ok:true Fallbacks)
+// ---------------------------------------------------------------------------
+
+test "preview_cli_backend_resolution_and_honest_refusal_without_player" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        // Argument / env / default precedence matching origin/main preview.rs:2118
+        let empty = match parse_json_obj("{}") { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let br_obj = match parse_json_obj("{\"backend\":\"browser\"}") { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let bad_obj = match parse_json_obj("{\"backend\":\"vulkan\"}") { .Ok(v) => move v, .Err(_) => { assert false; return } }
+
+        assert parse_preview_backend_from_args(empty, .None) is .Ok(.Auto)
+        assert parse_preview_backend_from_args(empty, .Some("native")) is .Ok(.Native)
+        assert parse_preview_backend_from_args(empty, .Some("browser")) is .Ok(.Browser)
+        assert parse_preview_backend_from_args(br_obj, .Some("native")) is .Ok(.Browser)
+        assert parse_preview_backend_from_args(bad_obj, .None) is .Err(_)
+
+        // Native without player returns exact origin/main message naming psychoengine-player
+        match resolve_preview_backend(.Native, .None) {
+            .Err(f) => {
+                assert f.code == "missing_player"
+                assert f.message.contains("psychoengine-player")
+                assert f.message.contains("./scripts/native.sh")
+                assert f.message.contains("PSYCHOENGINE_PLAYER_BIN")
+            }
+            .Ok(_) => assert false
+        }
+
+        // Auto without player resolves fallback_reason, AND execute_preview_capture MUST REFUSE
+        // (NEVER fake ok:true with 0 frames!)
+        let dummy_req = PreviewRequest {
+            id: "cap_missing", session_id: "s1", revision: "r_0", stage_key: "stg_x",
+            worker_dir: "/tmp/pe-missing-player-test", width: 320u32, height: 180u32, frames: 2u32,
+            graphics_memory_mib: .None, self_test: false,
+            camera_eye: [0.0f32, 4.0f32, 8.0f32], camera_target: [0.0f32, 1.0f32, 0.0f32],
+        }
+        match execute_preview_capture_with_player(.None, dummy_req, .Auto) {
+            .Err(f) => assert f.code == "missing_player" && f.message.contains("psychoengine-player")
+            .Ok(_) => assert false
+        }
+        match execute_preview_capture_with_player(.None, dummy_req, .Native) {
+            .Err(f) => assert f.code == "missing_player" && f.message.contains("psychoengine-player")
+            .Ok(_) => assert false
+        }
+        match execute_preview_capture_with_player(.None, dummy_req, .Browser) {
+            .Err(f) => assert f.code == "browser_preview_unavailable" && f.message.contains("browser verify")
+            .Ok(_) => assert false
+        }
+
+        // execute_render_capture_with_player also refuses honestly when no player exists
+        let svc = EngineService.local("/tmp/pe-no-player-svc", Project.blank("no-player", "No Player"))
+        let (sess_np, _) = match svc.store.open_session("local", .None, "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) {
+            .Ok(x) => move x
+            .Err(_) => { assert false; return }
+        }
+        let sid = sess_np.id.clone()
+        match execute_render_capture_with_player(mut svc, .None, .None, "{\"session\":\"${sid}\",\"resolution\":[320,180]}") {
+            .Err(f) => assert f.code == "missing_player" && f.message.contains("psychoengine-player")
+            .Ok(_) => assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. RenderCaptureSettings, Pass Codes, Clip Bounds & Routing Matrix (`preview.rs` 1:1)
+// ---------------------------------------------------------------------------
+
+test "preview_cli_settings_passes_clips_and_routing_match_origin_main" {
+    // All pass codes + aliases
+    assert preview_pass_code("beauty") is .Ok(("beauty", 0u32))
+    assert preview_pass_code("direct") is .Ok(("direct", 1u32))
+    assert preview_pass_code("indirect") is .Ok(("indirect", 2u32))
+    assert preview_pass_code("specular") is .Ok(("specular", 3u32))
+    assert preview_pass_code("normals") is .Ok(("normals", 5u32))
+    assert preview_pass_code("shadow") is .Ok(("shadows", 6u32))
+    assert preview_pass_code("shadows") is .Ok(("shadows", 6u32))
+    assert preview_pass_code("albedo") is .Ok(("albedo", 7u32))
+    assert preview_pass_code("bounce") is .Ok(("bounce", 8u32))
+    assert preview_pass_code("emission") is .Ok(("emission", 10u32))
+    assert preview_pass_code("fog") is .Ok(("fog", 13u32))
+    assert preview_pass_code("material") is .Ok(("material", 15u32))
+    assert preview_pass_code("localRadiance") is .Ok(("localRadiance", 17u32))
+    assert preview_pass_code("airVisibility") is .Ok(("airVisibility", 18u32))
+    assert preview_pass_code("skin") is .Ok(("skin", 19u32))
+    assert preview_pass_code("cloud") is .Ok(("cloud", 25u32))
+    assert preview_pass_code("unknown") is .Err(_)
+
+    // Clip frames & duration validation
+    let j = |s: str| -> std.json.Value { match parse_json_obj(s) { .Ok(v) => move v, .Err(_) => std.json.Value.Null } }
+    assert validate_clip_frames(j("{}"), 24u32) is .Ok(1u32)
+    assert validate_clip_frames(j("{\"frames\":48}"), 24u32) is .Ok(48u32)
+    assert validate_clip_frames(j("{\"frames\":36000}"), 60u32) is .Ok(36000u32)
+    assert validate_clip_frames(j("{\"duration\":2.0}"), 24u32) is .Ok(48u32)
+    assert validate_clip_frames(j("{\"frames\":10,\"duration\":1.0}"), 24u32) is .Err(_)
+    assert validate_clip_frames(j("{\"frames\":36001}"), 60u32) is .Err(_)
+    assert validate_clip_frames(j("{\"duration\":0.0}"), 24u32) is .Err(_)
+    assert validate_clip_frames(j("{\"duration\":0.01}"), 24u32) is .Err(_)
+
+    // 4K, 8K, 16K stills, 8x 4K contact sheets, and 4K 36,000-frame clips pass
+    assert RenderCaptureSettings.parse("render.capture", j("{\"resolution\":[3840,2160]}"), .None) is .Ok(_)
+    assert RenderCaptureSettings.parse("render.capture", j("{\"resolution\":[7680,4320]}"), .None) is .Ok(_)
+    assert RenderCaptureSettings.parse("render.capture", j("{\"resolution\":[16384,16384]}"), .None) is .Ok(_)
+    assert RenderCaptureSettings.parse("render.capture", j("{\"resolution\":[3840,2160],\"views\":[null,null,null,null,null,null,null,null]}"), .None) is .Ok(_)
+    assert RenderCaptureSettings.parse("render.capture", j("{\"resolution\":[3840,2160],\"frames\":36000,\"fps\":240,\"warmup\":600}"), .None) is .Ok(_)
+
+    // Oversized dimensions / pixel budgets / invalid combinations rejected
+    assert RenderCaptureSettings.parse("render.capture", j("{\"resolution\":[16385,2160]}"), .None) is .Err(_)
+    assert RenderCaptureSettings.parse("render.capture", j("{\"resolution\":[63,720]}"), .None) is .Err(_)
+    assert RenderCaptureSettings.parse("render.capture", j("{\"resolution\":[16384,16384],\"frames\":2000,\"fps\":24}"), .None) is .Err(_)
+    assert RenderCaptureSettings.parse("render.capture", j("{\"resolution\":[16384,16384],\"views\":[null,null]}"), .None) is .Err(_)
+    match RenderCaptureSettings.parse("render.capture", j("{\"source\":\"live\",\"backend\":\"native\"}"), .None) {
+        .Err(f) => assert f.message.contains("backend \"native\" cannot be used with source \"live\"")
+        .Ok(_) => assert false
+    }
+    match RenderCaptureSettings.parse("render.capture", j("{\"passes\":[\"not_a_pass\"],\"backend\":\"browser\"}"), .None) {
+        .Err(f) => assert f.message.contains("unsupported pass not_a_pass")
+        .Ok(_) => assert false
+    }
+    match RenderCaptureSettings.parse("render.capture", j("{\"passes\":[\"depth\"],\"frames\":10}"), .None) {
+        .Err(f) => assert f.message.contains("cannot be combined with multi-pass diagnostic buffers")
+        .Ok(_) => assert false
+    }
+    match preview_diagnostic_channels(j("{\"passes\":\"all\"}")) {
+        .Ok(ch) => assert ch.len() == 34u64
+        .Err(_) => assert false
+    }
+    match preview_diagnostic_channels(j("{\"passes\":[\"objectIds\",\"shadows\",\"depth\"]}")) {
+        .Ok(ch) => assert ch.len() == 3u64 && ch[0u64] == "ids" && ch[1u64] == "shadow" && ch[2u64] == "depth"
+        .Err(_) => assert false
+    }
+
+    // Routing matrix matching origin/main preview.rs:2151
+    assert is_preview_frame_capture("render.capture", j("{\"passes\":[\"depth\"]}"))
+    assert is_preview_frame_capture("render.capture", j("{\"source\":\"live\",\"attachment\":\"a_1\"}"))
+    assert is_preview_frame_capture("render.capture", j("{\"previewStops\":{\"direct\":1.0}}"))
+    assert is_preview_frame_capture("render.capture", j("{\"pass\":\"geomNormals\"}"))
+    assert !is_preview_frame_capture("render.capture", j("{\"pass\":\"normals\"}"))
+    assert !is_preview_frame_capture("render.sweep", j("{\"passes\":[\"depth\"]}"))
+}
+
+// ---------------------------------------------------------------------------
+// 3. Real Warm Unix-Socket Preview Worker Lifecycle: Reuse, Heartbeats, Error, Crash, Restart, Stall
+// ---------------------------------------------------------------------------
+
+priv fn find_python3() -> Option<str> needs { std.sys.Fs } {
+    let candidates: [str; 3] = ["/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"]
+    for i in 0u64..3u64 {
+        if (std.sys.Fs.exists(candidates[i]) catch { _ => false }) {
+            return .Some(candidates[i].clone())
+        }
+    }
+    .None
+}
+
+test "preview_cli_warm_worker_protocol_reuse_errors_crash_restart_and_stall" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let .Some(py) = find_python3() else { assert false; return }
+        let base = "/tmp/pe-pw-proto-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(base)
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        assert (try std.sys.Fs.make_dir_all(base)).is_ok()
+
+        // Write a real warm persistent `--preview-worker <DIR>` harness reading preview_request.json & stdin lines
+        let script = "${base}/mock_worker.py"
+        let py_buf = std.bytes.Bytes.with_capacity(2048u64)
+        py_buf.push_str("import json, os, sys, time\n")
+        py_buf.push_str("if len(sys.argv) < 3 or sys.argv[1] != '--preview-worker':\n")
+        py_buf.push_str("    sys.stderr.write('missing --preview-worker arg\\n'); sys.exit(2)\n")
+        py_buf.push_str("d = sys.argv[2]\n")
+        py_buf.push_str("if os.path.exists(os.path.join(os.path.dirname(d), 'FAIL_START')):\n")
+        py_buf.push_str("    sys.stderr.write('simulated startup failure\\n'); sys.stderr.flush(); sys.exit(7)\n")
+        py_buf.push_str("def send(obj):\n")
+        py_buf.push_str("    sys.stdout.write(json.dumps(obj) + '\\n'); sys.stdout.flush()\n")
+        py_buf.push_str("send({'ready': True, 'pid': os.getpid()})\n")
+        py_buf.push_str("reqs = 0\n")
+        py_buf.push_str("for raw in sys.stdin:\n")
+        py_buf.push_str("    raw = raw.strip()\n")
+        py_buf.push_str("    if not raw: continue\n")
+        py_buf.push_str("    req = json.loads(raw)\n")
+        py_buf.push_str("    if req.get('close'): sys.exit(0)\n")
+        py_buf.push_str("    req_file = os.path.join(d, 'preview_request.json')\n")
+        py_buf.push_str("    file_ok = os.path.isfile(req_file)\n")
+        py_buf.push_str("    reqs += 1\n")
+        py_buf.push_str("    act = req.get('action', 'ok')\n")
+        py_buf.push_str("    if act == 'error':\n")
+        py_buf.push_str("        send({'error': 'No WebGPU'})\n")
+        py_buf.push_str("        continue\n")
+        py_buf.push_str("    if act == 'crash':\n")
+        py_buf.push_str("        send({'steps': 1, 'progress': {'phase': 'frames', 'completed': 1, 'total': 4}})\n")
+        py_buf.push_str("        sys.stderr.write('gpu device lost fatal\\n'); sys.stderr.flush()\n")
+        py_buf.push_str("        os._exit(9)\n")
+        py_buf.push_str("    if act == 'stall':\n")
+        py_buf.push_str("        for _ in range(10):\n")
+        py_buf.push_str("            send({'steps': 1, 'progress': {'phase': 'frames', 'completed': 1, 'total': 9}})\n")
+        py_buf.push_str("            time.sleep(0.05)\n")
+        py_buf.push_str("        continue\n")
+        py_buf.push_str("    send({'steps': 1, 'progress': {'phase': 'replay'}})\n")
+        py_buf.push_str("    send({'steps': 2, 'progress': {'phase': 'frames', 'completed': 1, 'total': 2}})\n")
+        py_buf.push_str("    send({'ok': True, 'pid': os.getpid(), 'seq': reqs, 'reqFileExists': file_ok, 'channel': req.get('channel'), 'debugDraw': bool(req.get('debugDraw')), 'frames': req.get('frames', 1)})\n")
+        assert (try std.sys.Fs.write(script, py_buf.into_vec())).is_ok()
+
+        let pool = WarmPreviewPipePool.new("${base}/workers")
+        let pat = PreviewWorkerPatience {
+            startup_ns: 5_000_000_000u64
+            silence_ns: 5_000_000_000u64
+            stall_ns: 200_000_000u64
+            max_line_bytes: 1_048_576u64
+        }
+        let extra: [str; 1] = [script.clone()]
+
+        // 1. Cold start -> receives monotonic progress heartbeats + real reply JSON + preview_request.json on disk
+        let (r1, prog1) = match pool.send_request("sess_a", py, extra, "{\"action\":\"ok\",\"debugDraw\":true,\"frames\":2}", pat) {
+            .Ok(x) => move x
+            .Err(_) => { pool.close_all(); assert false; return }
+        }
+        assert prog1.len() == 2u64 && prog1[0u64] == "replay" && prog1[1u64] == "frames, 1 of 2"
+        assert r1.contains("\"ok\": true") && r1.contains("\"seq\": 1") && r1.contains("\"reqFileExists\": true") && r1.contains("\"debugDraw\": true")
+        let .Some(pid1) = pool.worker_pid_for("sess_a") else { pool.close_all(); assert false; return }
+
+        // 2. Second request reuses the SAME warm worker process (same PID, seq == 2!)
+        let (r2, _) = match pool.send_request("sess_a", py, extra, "{\"action\":\"ok\",\"frames\":1}", pat) {
+            .Ok(x) => move x
+            .Err(_) => { pool.close_all(); assert false; return }
+        }
+        assert r2.contains("\"seq\": 2")
+        assert pool.worker_pid_for("sess_a") == .Some(pid1)
+
+        // 3. Worker JSON error ("No WebGPU") returns exact Preview failed prefix AND keeps warm worker alive
+        match pool.send_request("sess_a", py, extra, "{\"action\":\"error\"}", pat) {
+            .Err(f) => assert f.code == "preview_failed" && f.message == "Preview failed: No WebGPU"
+            .Ok(_) => { pool.close_all(); assert false; return }
+        }
+        assert pool.worker_pid_for("sess_a") == .Some(pid1)
+
+        // 4. Mid-request crash reports Preview worker stopped + last stderr + evicts dead worker
+        match pool.send_request("sess_a", py, extra, "{\"action\":\"crash\"}", pat) {
+            .Err(f) => {
+                assert f.code == "preview_worker_stopped"
+                assert f.message.contains("Preview worker stopped (frames, 1 of 4)")
+                assert f.message.contains("gpu device lost fatal")
+            }
+            .Ok(_) => { pool.close_all(); assert false; return }
+        }
+        assert pool.worker_pid_for("sess_a") is .None
+
+        // 5. Very next request automatically spawns a fresh warm worker (new PID, seq == 1!)
+        let (r3, _) = match pool.send_request("sess_a", py, extra, "{\"action\":\"ok\"}", pat) {
+            .Ok(x) => move x
+            .Err(_) => { pool.close_all(); assert false; return }
+        }
+        assert r3.contains("\"seq\": 1")
+        let .Some(pid2) = pool.worker_pid_for("sess_a") else { pool.close_all(); assert false; return }
+        assert pid2 != pid1
+
+        // 6. Worker stall (repeated steps:1 past stall_ns) fails cleanly with progress place and evicts worker
+        match pool.send_request("sess_a", py, extra, "{\"action\":\"stall\"}", pat) {
+            .Err(f) => assert f.code == "preview_worker_stalled" && f.message.contains("no progress") && f.message.contains("frames, 1 of 9")
+            .Ok(_) => { pool.close_all(); assert false; return }
+        }
+        assert pool.worker_pid_for("sess_a") is .None
+
+        // 7. Spawn fresh worker and close_session cleanly removes it
+        assert pool.send_request("sess_a", py, extra, "{\"action\":\"ok\"}", pat) is .Ok(_)
+        assert pool.close_session("sess_a")
+        assert pool.active_count() == 0u64
+
+        // 8. Early startup crash reports exact PREVIEW_UNBORN_MSG + stderr
+        assert (try std.sys.Fs.write("${base}/workers/FAIL_START", std.bytes.of_str("1"))).is_ok()
+        match pool.send_request("sess_fail", py, extra, "{\"action\":\"ok\"}", pat) {
+            .Err(f) => {
+                assert f.code == "preview_worker_unborn"
+                assert f.message.contains(PREVIEW_UNBORN_MSG)
+                assert f.message.contains("simulated startup failure")
+            }
+            .Ok(_) => { pool.close_all(); assert false; return }
+        }
+        pool.close_all()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Real GPU `execute_render_capture` Subprocess Proof (Changes With Scene!)
+// ---------------------------------------------------------------------------
+
+test "preview_cli_execute_render_capture_renders_real_scene_sensitive_png" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+        let .Some(player_bin) = discover_native_player_bin(".") else {
+            // If no local desktop player is built on this machine, verify honest refusal instead of faking!
+            let svc_np = EngineService.local("/tmp/pe-cap-no-player", Project.blank("cap-np", "Cap NP"))
+            let (s_np, _) = match svc_np.store.open_session("local", .None, "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) {
+                .Ok(x) => move x
+                .Err(_) => { assert false; return }
+            }
+            assert execute_render_capture(mut svc_np, ".", "{\"session\":\"${s_np.id}\"}") is .Err(_)
+            return
+        }
+
+        let work_root = "/tmp/pe-real-render-capture-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(work_root)
+        defer { let _ = try std.sys.Fs.remove_tree(work_root) }
+
+        // Build a real project with an opening camera + bright pillar, then mutate the scene!
+        let svc = EngineService.local(work_root, Project.blank("cap-scene", "Capture Scene"))
+        svc.folder = .Some(ProjectFolder { root: work_root.clone(), handle: 0u64, notices: Vec.new<StoreNotice>(), unfinished: .None })
+        let (sess, _) = match svc.store.open_session("local", .None, "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) {
+            .Ok(x) => move x
+            .Err(_) => { assert false; return }
+        }
+        let sid = sess.id.clone()
+        let r0 = match svc.store.branch_head(sess.branch) { .Ok(r) => r, .Err(_) => { assert false; return } }
+
+        // Revision 1: camera looking at a bright red pillar
+        let patch1 = "{\"ops\":[{\"op\":\"create\",\"id\":\"cam\",\"at\":[0,2,6],\"components\":{\"Camera\":{\"target\":[0,1,0],\"fov\":50}}},{\"op\":\"create\",\"id\":\"pillar\",\"at\":[0,1,0],\"components\":{\"Visual\":{\"kind\":\"box\",\"size\":[2,2,2],\"color\":\"#ff2020\"}}}]}"
+        let p1 = match svc.store.read_revision(r0) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+        let p1_args = match parse_json_obj(patch1) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        assert apply_patch_batch(mut p1, p1_args) is .Ok(_)
+        let rev1 = match svc.store.commit_tree(sess, r0, .None, p1, "scene-a") { .Ok(r) => move r, .Err(_) => { assert false; return } }
+        let r1 = rev1.id
+
+        let cap1_s = match execute_render_capture_with_player(
+            mut svc,
+            .Some(player_bin.clone()),
+            .None,
+            "{\"session\":\"${sid}\",\"revision\":\"${r1}\",\"resolution\":[160,96],\"requestKey\":\"cap-a\"}",
+        ) {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        let cap1_v = match parse_json_obj(cap1_s) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        assert j_opt_bool(cap1_v, "ok", false)
+        assert j_opt_str(cap1_v, "backend") == .Some("native")
+        assert cap1_v.get_view("debugDraw") is .None
+        assert (match j_opt_u64(cap1_v, "width", 0u64) { .Ok(n) => n, .Err(_) => 0u64 }) == 160u64
+        assert (match j_opt_u64(cap1_v, "height", 0u64) { .Ok(n) => n, .Err(_) => 0u64 }) == 96u64
+        let manifest1 = match j_req_str(cap1_v, "manifest") { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert (std.sys.Fs.exists(manifest1) catch { _ => false })
+        let prev1 = match cap1_v.get_view("previews") {
+            .Some(.List { items }) if items.len() > 0u64 => match items[0u64] { .Str { value } => value.clone(), _ => "" }
+            _ => ""
+        }
+        assert prev1.len() > 0u64 && (std.sys.Fs.exists(prev1) catch { _ => false })
+        let sha1 = match j_req_str(cap1_v, "pngSha256") { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let b3_1 = match j_req_str(cap1_v, "pngBlake3") { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert is_hex_64(sha1) && is_hex_64(b3_1)
+        let req_path1 = match j_req_str(cap1_v, "requestPath") { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert (std.sys.Fs.exists(req_path1) catch { _ => false })
+        let ev1_id = match cap1_v.get_view("image") {
+            .Some(iv) => match j_req_str(iv, "id") { .Ok(s) => s, .Err(_) => { assert false; return } }
+            .None => { assert false; return }
+        }
+        let ev1_dig = match cap1_v.get_view("image") {
+            .Some(iv) => match j_req_str(iv, "digest") { .Ok(s) => s, .Err(_) => { assert false; return } }
+            .None => { assert false; return }
+        }
+        assert ev1_id.starts_with("ev_")
+        assert (std.sys.Fs.exists("${work_root}/.engine/evidence/${ev1_dig}") catch { _ => false })
+        // Retained artifact is readable via EvidenceStore
+        assert svc.evidence.read_artifact_json(ev1_id, .Some(0u64), .Some(64u64)) is .Ok(_)
+
+        // Idempotent retry with same requestKey returns exact cached result
+        let retry_s = match execute_render_capture_with_player(
+            mut svc,
+            .Some(player_bin.clone()),
+            .None,
+            "{\"session\":\"${sid}\",\"revision\":\"${r1}\",\"resolution\":[160,96],\"requestKey\":\"cap-a\"}",
+        ) {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        assert retry_s == cap1_s
+
+        // Revision 2: change pillar to bright cyan and larger -> PNG digest MUST change!
+        let patch2 = "{\"ops\":[{\"op\":\"component.set\",\"entity\":\"pillar\",\"component\":\"Visual\",\"value\":{\"kind\":\"box\",\"size\":[4,3,2],\"color\":\"#00f0ff\"}}]}"
+        let p2 = match svc.store.read_revision(r1) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+        let p2_args = match parse_json_obj(patch2) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        assert apply_patch_batch(mut p2, p2_args) is .Ok(_)
+        let rev2 = match svc.store.commit_tree(sess, r1, .None, p2, "scene-b") { .Ok(r) => move r, .Err(_) => { assert false; return } }
+        let r2 = rev2.id
+
+        let cap2_s = match execute_render_capture_with_player(
+            mut svc,
+            .Some(player_bin),
+            .None,
+            "{\"session\":\"${sid}\",\"revision\":\"${r2}\",\"resolution\":[160,96],\"requestKey\":\"cap-b\"}",
+        ) {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        let cap2_v = match parse_json_obj(cap2_s) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let sha2 = match j_req_str(cap2_v, "pngSha256") { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert is_hex_64(sha2) && sha2 != sha1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Complete 1:1 `origin/main` CLI Positional, Typed Flag & I/O Parsing Tests
+// ---------------------------------------------------------------------------
+
+test "preview_cli_all_31_origin_main_positional_ops_and_rejections" {
+    // Every single positional mapping from origin/main crates/engine/src/registry.rs:750-766
+    let expected: [(str, str); 32] = [
+        ("fork.status", "path"),
+        ("fork.init", "path"),
+        ("guide", "topic"),
+        ("search", "query"),
+        ("fab.search", "query"),
+        ("fab.sellers", "query"),
+        ("describe", "name"),
+        ("schema.describe", "name"),
+        ("rule.explain", "rule"),
+        ("session.open", "project"),
+        ("project.create", "path"),
+        ("serve", "path"),
+        ("verify", "path"),
+        ("export.web", "path"),
+        ("export.native", "path"),
+        ("export.zip", "path"),
+        ("zip", "path"),
+        ("route.play", "route"),
+        ("cook", "project"),
+        ("export", "project"),
+        ("dev.route", "project"),
+        ("play", "project"),
+        ("job.wait", "job"),
+        ("job.status", "job"),
+        ("job.cancel", "job"),
+        ("fab.inspect", "uid"),
+        ("fab.contents", "digest"),
+        ("material.presets", "id"),
+        ("material.inspect", "id"),
+        ("material.remove", "id"),
+        ("script.run", "source"),
+        ("script.submit", "source"),
+    ]
+    for i in 0u64..32u64 {
+        let (op_name, want_key) = expected[i]
+        assert positional_key_for_op(op_name) == .Some(want_key.clone())
+        match parse_cli([op_name.clone(), "val_123"]) {
+            .Ok(.Run(run)) => {
+                assert run.op == op_name
+                assert run.data_json == "{\"${want_key}\":\"val_123\"}"
+            }
+            _ => assert false
+        }
+    }
+    // Venom CLI `pack` positional
+    assert positional_key_for_op("pack") == .Some("path")
+
+    // `fork status DIR` joins into `fork.status` with `path: DIR`
+    match parse_cli(["fork", "status", "/work/fork"]) {
+        .Ok(.Run(run)) => {
+            assert run.op == "fork.status"
+            assert run.data_json == "{\"path\":\"/work/fork\"}"
+        }
+        _ => assert false
+    }
+
+    // Non-positional operations reject bare words with exact origin/main message!
+    match parse_cli(["project.inspect", "stray"]) {
+        .Err(f) => assert f.message == "unexpected positional argument. Use --help or describe"
+        .Ok(_) => assert false
+    }
+    match parse_cli(["branch.list", "extra"]) {
+        .Err(f) => assert f.message == "unexpected positional argument. Use --help or describe"
+        .Ok(_) => assert false
+    }
+}
+
+test "preview_cli_typed_flags_booleans_json_session_before_op_and_duplicates" {
+    // --socket + --session BEFORE command + positional job ID + typed integer flag
+    match parse_cli(["--socket", "/tmp/pe.sock", "--session", "s_9", "job.wait", "j_42", "--timeout-ms", "5000"]) {
+        .Ok(.Run(run)) => {
+            assert run.socket == .Some("/tmp/pe.sock")
+            assert run.op == "job.wait"
+            assert run.data_json == "{\"job\":\"j_42\",\"session\":\"s_9\",\"timeoutMs\":5000}"
+        }
+        _ => assert false
+    }
+
+    // Schema boolean flags (bare & explicit false), verify --hosted lookahead, export bools
+    match parse_cli(["session.list", "--closed"]) {
+        .Ok(.Run(run)) => assert run.data_json == "{\"closed\":true}"
+        _ => assert false
+    }
+    match parse_cli(["scene.patch", "--session", "s_1", "--base", "r_0", "--dry-run", "--ops", "[]"]) {
+        .Ok(.Run(run)) => assert run.data_json == "{\"base\":\"r_0\",\"dryRun\":true,\"ops\":[],\"session\":\"s_1\"}"
+        _ => assert false
+    }
+    match parse_cli(["scene.patch", "--dry-run", "false", "--ops=[]"]) {
+        .Ok(.Run(run)) => assert run.data_json == "{\"dryRun\":false,\"ops\":[]}"
+        _ => assert false
+    }
+    match parse_cli(["verify", "--hosted", "dist/web", "--profile=static-10mib"]) {
+        .Ok(.Run(run)) => assert run.data_json == "{\"deliveryProfile\":\"static-10mib\",\"hosted\":true,\"path\":\"dist/web\"}"
+        _ => assert false
+    }
+
+    // Comma-separated shorthand arrays (`capabilities`, `domains`, `fields`, `tags`)
+    match parse_cli(["session.open", "/work/game", "--capabilities", "read,stage"]) {
+        .Ok(.Run(run)) => assert run.data_json == "{\"capabilities\":[\"read\",\"stage\"],\"project\":\"/work/game\"}"
+        _ => assert false
+    }
+    match parse_cli(["toolset.load", "--session=s_1", "--domains", "scene,asset", "--key", "k1"]) {
+        .Ok(.Run(run)) => assert run.data_json == "{\"domains\":[\"scene\",\"asset\"],\"key\":\"k1\",\"session\":\"s_1\"}"
+        _ => assert false
+    }
+
+    // Typed numbers, integers, objects, arrays, `any`, and `heapMiB` / snake_case camelCase
+    assert kebab_to_camel("heap-mib") == "heapMiB"
+    assert kebab_to_camel("max_file_bytes") == "maxFileBytes"
+    match parse_cli([
+        "--session", "s_1", "render.capture", "--camera", "camera", "--tick", "160",
+        "--resolution", "[960,540]", "--duration", "2.5", "--audio", "true", "--debug-draw",
+        "--path-trace", "{\"samples\":64}", "--key", "cap-1",
+    ]) {
+        .Ok(.Run(run)) => {
+            let v = match parse_json_obj(run.data_json) { .Ok(x) => move x, .Err(_) => { assert false; return } }
+            assert j_opt_str(v, "session") == .Some("s_1")
+            assert j_opt_str(v, "camera") == .Some("camera")
+            assert (match j_opt_u64(v, "tick", 0u64) { .Ok(n) => n, .Err(_) => 0u64 }) == 160u64
+            assert j_opt_bool(v, "audio", false)
+            assert j_opt_bool(v, "debugDraw", false)
+            assert j_opt_f64(v, "duration", 0.0) == 2.5
+            assert v.get_view("resolution") is .Some(.List { .. })
+            assert v.get_view("pathTrace") is .Some(.Object { .. })
+        }
+        _ => assert false
+    }
+
+    // Inline JSON positional merged with flags, plus duplicate-argument rejection
+    match parse_cli(["--session", "s_1", "scene.query", "{\"component\":\"Light\",\"limit\":3}", "--tag", "lamp"]) {
+        .Ok(.Run(run)) => assert run.data_json == "{\"component\":\"Light\",\"limit\":3,\"session\":\"s_1\",\"tag\":\"lamp\"}"
+        _ => assert false
+    }
+    match parse_cli(["scene.query", "--limit", "3", "--limit", "5"]) {
+        .Err(f) => assert f.message == "duplicate argument limit"
+        .Ok(_) => assert false
+    }
+    match parse_cli(["scene.query", "{\"limit\":3}", "--limit", "5"]) {
+        .Err(f) => assert f.message == "duplicate argument limit"
+        .Ok(_) => assert false
+    }
+
+    // Invalid JSON for typed flag and missing value
+    match parse_cli(["scene.query", "--limit", "notanint"]) {
+        .Err(f) => assert f.message == "expected JSON for --limit"
+        .Ok(_) => assert false
+    }
+    match parse_cli(["scene.query", "--limit"]) {
+        .Err(f) => assert f.message == "missing value for --limit"
+        .Ok(_) => assert false
+    }
+
+    // Repeated --tools, --direct, --grants validation, --pretty, --no-output-schema
+    match parse_cli(["--pretty", "--no-output-schema", "--tools", "scene,asset", "--tools", "live", "--direct", "--grants", "read,stage", "mcp"]) {
+        .Ok(.Run(run)) => {
+            assert run.pretty && !run.output && run.op == "mcp"
+            assert run.domains.len() == 4u64 && run.domains[3u64] == "*"
+            assert run.allowed is .Some(_)
+        }
+        _ => assert false
+    }
+    assert parse_cli(["--grants", "stage", "mcp"]) is .Err(_)
+}
+
+test "preview_cli_io_reads_args_file_script_file_and_formats_oversized_error" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess } {
+        let dir = "/tmp/pe-cli-io-test-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
+
+        let args_file = "${dir}/args.json"
+        let script_file = "${dir}/demo.venom"
+        assert (try std.sys.Fs.write(args_file, std.bytes.of_str("{\"component\":\"Light\",\"limit\":7}"))).is_ok()
+        assert (try std.sys.Fs.write(script_file, std.bytes.of_str("pub fn run(s: str, _i: str) -> Result<str, str> { .Ok(s) }"))).is_ok()
+
+        match parse_cli_io(["--root", dir.clone(), "--session", "s_1", "scene.query", "--args", args_file]) {
+            .Ok(.Run(run)) => {
+                assert run.op == "scene.query"
+                assert run.scope is .Some(_)
+                assert run.data_json == "{\"component\":\"Light\",\"limit\":7,\"session\":\"s_1\"}"
+            }
+            _ => assert false
+        }
+        match parse_cli_io(["--session", "s_1", "script.run", script_file, "--key", "r1"]) {
+            .Ok(.Run(run)) => {
+                assert run.op == "script.run"
+                assert run.data_json.contains("pub fn run")
+                assert run.data_json.contains("\"session\":\"s_1\"")
+            }
+            _ => assert false
+        }
+
+        // Oversized input diagnostics matching origin/main registry.rs:887
+        let msg1 = format_oversized_input_error(
+            "scene.patch",
+            75_000_000u64,
+            .Some("{\"base\":\"r_1\",\"ops\":[{\"op\":\"create\",\"id\":\"a\",\"pad\":\"xx\"},{\"op\":\"create\",\"id\":\"ground\",\"pad\":\"yyyyyyyy\"}]}"),
+        )
+        assert msg1.contains("the input of scene.patch is 75000000 bytes and may take 67108864 (64 MiB)")
+        assert msg1.contains("ops[1] (create ground)")
+        let msg2 = format_oversized_input_error("render.capture", 70_000_000u64, .Some("{\"candidate\":{\"scripts\":{\"game\":\"abc\"}}}"))
+        assert msg2.contains("`candidate` takes") && msg2.contains("scene.patch")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Full E2E Contract Tests: manifest, previews, render.export, render.sweep,
+//    debugDraw omission, interfaceLayers, pathTrace+passes, and evidence on disk
+// ---------------------------------------------------------------------------
+
+test "preview_cli_capture_manifest_export_sweep_and_debug_draw_contracts" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let .Some(py) = find_python3() else { assert false; return }
+        let work_root = "/tmp/pe-e2e-contracts-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(work_root)
+        defer { let _ = try std.sys.Fs.remove_tree(work_root) }
+        assert (try std.sys.Fs.make_dir_all(work_root)).is_ok()
+
+        // Create an executable mock authoring preview-worker script matching the exact `--preview-worker` protocol
+        let worker_sh = "${work_root}/mock_authoring_player.sh"
+        let worker_py = "${work_root}/mock_authoring_player.py"
+        let py_src = std.bytes.Bytes.with_capacity(4096u64)
+        py_src.push_str("import hashlib, json, os, struct, sys, zlib\n")
+        py_src.push_str("def make_png(w, h, r, g, b, a=255):\n")
+        py_src.push_str("    row = b'\\x00' + bytes([r, g, b, a]) * w\n")
+        py_src.push_str("    raw = row * h\n")
+        py_src.push_str("    def ck(t, d): return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)\n")
+        py_src.push_str("    return b'\\x89PNG\\r\\n\\x1a\\n' + ck(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0)) + ck(b'IDAT', zlib.compress(raw)) + ck(b'IEND', b'')\n")
+        py_src.push_str("wdir = sys.argv[sys.argv.index('--preview-worker') + 1]\n")
+        py_src.push_str("req = json.loads(open(os.path.join(wdir, 'preview_request.json')).read())\n")
+        py_src.push_str("op = req.get('op', 'capture')\n")
+        py_src.push_str("w, h = req.get('resolution', [128, 72])\n")
+        py_src.push_str("out_dir = req.get('outDir', wdir)\n")
+        py_src.push_str("os.makedirs(out_dir, exist_ok=True)\n")
+        py_src.push_str("if op == 'sweep':\n")
+        py_src.push_str("    cols = req.get('columns') or 2\n")
+        py_src.push_str("    tiles = []\n")
+        py_src.push_str("    idx = 0\n")
+        py_src.push_str("    for s in req.get('series', [{'samples': [{'tick': 0, 'label': 'a'}, {'tick': 5, 'label': 'b'}]}]):\n")
+        py_src.push_str("        for smp in s.get('samples', []):\n")
+        py_src.push_str("            fn = f'tile-{idx}.png'\n")
+        py_src.push_str("            b = make_png(w, h, (40 + idx * 30) % 255, 120, 200)\n")
+        py_src.push_str("            open(os.path.join(out_dir, fn), 'wb').write(b)\n")
+        py_src.push_str("            tiles.append({'index': idx, 'label': smp.get('label', f't{idx}'), 'tick': smp.get('tick', 0), 'file': fn, 'sha256': hashlib.sha256(b).hexdigest()})\n")
+        py_src.push_str("            idx += 1\n")
+        py_src.push_str("    sw, sh = w * min(cols, max(len(tiles), 1)), h + 32\n")
+        py_src.push_str("    out_png = req.get('outputPng', os.path.join(out_dir, 'sweep.png'))\n")
+        py_src.push_str("    open(out_png, 'wb').write(make_png(sw, sh, 20, 40, 80))\n")
+        py_src.push_str("    resp = {'ok': True, 'op': 'sweep', 'image': out_png, 'width': sw, 'height': sh, 'tileWidth': w, 'tileHeight': h, 'columns': min(cols, max(len(tiles), 1)), 'viewCount': len(tiles), 'tiles': tiles}\n")
+        py_src.push_str("else:\n")
+        py_src.push_str("    out_png = req.get('outputPng', os.path.join(wdir, 'image.png'))\n")
+        py_src.push_str("    dd = bool(req.get('debugDraw', False))\n")
+        py_src.push_str("    b = make_png(w, h, 255 if dd else 60, 100, 180)\n")
+        py_src.push_str("    open(out_png, 'wb').write(b)\n")
+        py_src.push_str("    tick = req.get('tick', 0)\n")
+        py_src.push_str("    digest = 'aa' * 32\n")
+        py_src.push_str("    resp = {'ok': True, 'op': 'capture', 'image': out_png, 'width': w, 'height': h, 'tick': tick, 'digest': digest}\n")
+        py_src.push_str("    if dd: resp['debugDraw'] = True\n")
+        py_src.push_str("    if req.get('interface') == 'layer':\n")
+        py_src.push_str("        lp = os.path.join(out_dir, 'interface_layer.png')\n")
+        py_src.push_str("        open(lp, 'wb').write(make_png(w, h, 255, 128, 0, 128))\n")
+        py_src.push_str("        resp['interfaceLayer'] = lp\n")
+        py_src.push_str("    if req.get('pathTrace'):\n")
+        py_src.push_str("        pt = req['pathTrace']\n")
+        py_src.push_str("        samps = pt.get('samples', 4) if isinstance(pt, dict) else 4\n")
+        py_src.push_str("        resp['pathTrace'] = [{'samples': samps, 'wanted': samps, 'done': 'samples', 'noise': 0.01, 'traceMs': 12.5, 'notTraced': []}]\n")
+        py_src.push_str("    passes = req.get('passes') or []\n")
+        py_src.push_str("    if passes:\n")
+        py_src.push_str("        fs = {'tick': tick, 'digest': digest, 'viewport': {'width': w, 'height': h}}\n")
+        py_src.push_str("        open(os.path.join(out_dir, 'beauty.png'), 'wb').write(b)\n")
+        py_src.push_str("        files = {'beauty': {'preview': {'file': 'beauty.png', 'sha256': hashlib.sha256(b).hexdigest(), 'metadata': {'width': w, 'height': h, 'frameStamp': fs}}}}\n")
+        py_src.push_str("        sight_z = zlib.compress(struct.pack('<2I2f', 1, 66, 6.0, 0.1) * (w * h))\n")
+        py_src.push_str("        open(os.path.join(out_dir, 'sight.bin'), 'wb').write(sight_z)\n")
+        py_src.push_str("        sight_sha = hashlib.sha256(sight_z).hexdigest()\n")
+        py_src.push_str("        for p in passes:\n")
+        py_src.push_str("            pb = make_png(w, h, 90, 90, 90)\n")
+        py_src.push_str("            open(os.path.join(out_dir, f'{p}.png'), 'wb').write(pb)\n")
+        py_src.push_str("            row = {'preview': {'file': f'{p}.png', 'sha256': hashlib.sha256(pb).hexdigest(), 'metadata': {'width': w, 'height': h, 'frameStamp': fs}}}\n")
+        py_src.push_str("            if p in ('depth', 'ids', 'materialIds', 'deviceDepth'):\n")
+        py_src.push_str("                row['buffers'] = {'file': 'sight.bin', 'sha256': sight_sha, 'metadata': {'width': w, 'height': h, 'pixelFormat': 'u32,u32,f32,f32', 'stride': 16, 'frameStamp': fs}}\n")
+        py_src.push_str("            else:\n")
+        py_src.push_str("                fb = zlib.compress(struct.pack('<4f', 0.0, 0.0, 1.0, 1.0) * (w * h))\n")
+        py_src.push_str("                open(os.path.join(out_dir, f'{p}.bin'), 'wb').write(fb)\n")
+        py_src.push_str("                row['buffers'] = {'file': f'{p}.bin', 'sha256': hashlib.sha256(fb).hexdigest(), 'metadata': {'width': w, 'height': h, 'pixelFormat': '4xf32', 'stride': 16, 'frameStamp': fs}}\n")
+        py_src.push_str("            files[p] = row\n")
+        py_src.push_str("        fj = os.path.join(out_dir, 'frame.json')\n")
+        py_src.push_str("        open(fj, 'w').write(json.dumps({'frameStamp': fs, 'files': files}))\n")
+        py_src.push_str("        resp['frameJson'] = fj\n")
+        py_src.push_str("        resp['manifest'] = out_dir\n")
+        py_src.push_str("open(os.path.join(wdir, 'preview_response.json'), 'w').write(json.dumps(resp) + '\\n')\n")
+        assert (try std.sys.Fs.write(worker_py, py_src.into_vec())).is_ok()
+        assert (try std.sys.Fs.write(worker_sh, std.bytes.of_str("#!/bin/sh\nexec \"${py}\" \"${worker_py}\" \"$@\"\n"))).is_ok()
+        let chmod_cmd = std.sys.command("/bin/chmod")
+        std.sys.arg(mut chmod_cmd, "+x")
+        std.sys.arg(mut chmod_cmd, worker_sh)
+        assert (try std.sys.Process.run_status(chmod_cmd)).is_ok()
+
+        let proj_root = "${work_root}/project"
+        let svc = EngineService.local(proj_root, Project.blank("contracts", "Contracts"))
+        svc.folder = .Some(ProjectFolder { root: proj_root.clone(), handle: 0u64, notices: Vec.new<StoreNotice>(), unfinished: .None })
+        let (sess, _) = match svc.store.open_session("local", .None, "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) {
+            .Ok(x) => move x
+            .Err(_) => { assert false; return }
+        }
+        let sid = sess.id.clone()
+
+        // 1. Plain capture omits debugDraw, returns manifest on disk, previews on disk, evidence/<digest> on disk
+        let plain_s = match execute_render_capture_with_player(
+            mut svc, .Some(worker_sh.clone()), .None,
+            "{\"session\":\"${sid}\",\"resolution\":[128,72],\"tick\":12,\"jitter\":false,\"requestKey\":\"plain\"}",
+        ) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let plain_v = match parse_json_obj(plain_s) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        assert plain_v.get_view("debugDraw") is .None
+        assert j_opt_str(plain_v, "digest") == .Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        let plain_manifest = match j_req_str(plain_v, "manifest") { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert (std.sys.Fs.exists(plain_manifest) catch { _ => false })
+        let plain_dig = match plain_v.get_view("image") {
+            .Some(iv) => match j_req_str(iv, "digest") { .Ok(s) => s, .Err(_) => { assert false; return } }
+            .None => { assert false; return }
+        }
+        assert (std.sys.Fs.exists("${proj_root}/.engine/evidence/${plain_dig}") catch { _ => false })
+
+        // 2. debugDraw: true sets debugDraw: true and preserves sim digest
+        let marked_s = match execute_render_capture_with_player(
+            mut svc, .Some(worker_sh.clone()), .None,
+            "{\"session\":\"${sid}\",\"resolution\":[128,72],\"tick\":12,\"jitter\":false,\"debugDraw\":true,\"requestKey\":\"marked\"}",
+        ) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let marked_v = match parse_json_obj(marked_s) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        assert j_opt_bool(marked_v, "debugDraw", false)
+        assert j_opt_str(marked_v, "digest") == j_opt_str(plain_v, "digest")
+
+        // 3. interface: "layer" returns interfaceLayers[0].path on disk
+        let layer_s = match execute_render_capture_with_player(
+            mut svc, .Some(worker_sh.clone()), .None,
+            "{\"session\":\"${sid}\",\"resolution\":[128,72],\"tick\":12,\"interface\":\"layer\",\"requestKey\":\"layer\"}",
+        ) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let layer_v = match parse_json_obj(layer_s) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let il_path = match layer_v.get_view("interfaceLayers") {
+            .Some(.List { items }) if items.len() > 0u64 => j_opt_str(items[0u64], "path") ?? ""
+            _ => ""
+        }
+        assert il_path.len() > 0u64 && (std.sys.Fs.exists(il_path) catch { _ => false })
+
+        // 4. pathTrace validation rejects samples: 0 with "samples", accepts pathTrace + passes
+        match execute_render_capture_with_player(
+            mut svc, .Some(worker_sh.clone()), .None,
+            "{\"session\":\"${sid}\",\"resolution\":[128,72],\"pathTrace\":{\"samples\":0}}",
+        ) {
+            .Err(f) => assert f.message.contains("samples")
+            .Ok(_) => assert false
+        }
+        let passes_s = match execute_render_capture_with_player(
+            mut svc, .Some(worker_sh.clone()), .None,
+            "{\"session\":\"${sid}\",\"resolution\":[128,72],\"tick\":60,\"passes\":[\"depth\",\"ids\",\"normals\"],\"pathTrace\":{\"samples\":4},\"requestKey\":\"passes\"}",
+        ) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let passes_v = match parse_json_obj(passes_s) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        assert passes_v.get_view("pathTrace") is .Some(.List { .. })
+        let buf_depth = match passes_v.get_view("buffers") { .Some(b) => j_opt_str(b, "depth") ?? "", .None => "" }
+        let buf_oids = match passes_v.get_view("buffers") { .Some(b) => j_opt_str(b, "objectIds") ?? "", .None => "" }
+        assert buf_depth.len() > 0u64 && buf_depth == buf_oids
+        let p_manifest = match j_req_str(passes_v, "manifest") { .Ok(s) => s, .Err(_) => { assert false; return } }
+
+        // 5. render.export writes frame.json + beauty.png + sight.bin + normals.bin, rejects ../bad with "single directory", rejects duplicates
+        match execute_render_export(mut svc, "{\"session\":\"${sid}\",\"manifest\":\"${p_manifest}\",\"path\":\"../bad\",\"requestKey\":\"bad-exp\"}") {
+            .Err(f) => assert f.message.contains("single directory")
+            .Ok(_) => assert false
+        }
+        let exp_s = match execute_render_export(mut svc, "{\"session\":\"${sid}\",\"manifest\":\"${p_manifest}\",\"path\":\"./drawn\",\"requestKey\":\"exp1\"}") {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        let exp_v = match parse_json_obj(exp_s) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let exp_dir = match j_req_str(exp_v, "path") { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert exp_dir == "${proj_root}/.engine/captures/drawn"
+        assert (std.sys.Fs.exists("${exp_dir}/frame.json") catch { _ => false })
+        assert (std.sys.Fs.exists("${exp_dir}/beauty.png") catch { _ => false })
+        assert (std.sys.Fs.exists("${exp_dir}/sight.bin") catch { _ => false })
+        assert (std.sys.Fs.exists("${exp_dir}/normals.bin") catch { _ => false })
+        // Duplicate destination rejected with fresh key
+        match execute_render_export(mut svc, "{\"session\":\"${sid}\",\"manifest\":\"${p_manifest}\",\"path\":\"drawn\",\"requestKey\":\"exp2\"}") {
+            .Err(f) => assert f.message.contains("fresh capture directory")
+            .Ok(_) => assert false
+        }
+
+        // 6. render.sweep emits previews[0] PNG on disk, tiles, image, manifest, columns, count
+        let sw_s = match execute_render_sweep_with_player(
+            mut svc, .Some(worker_sh), .None,
+            "{\"session\":\"${sid}\",\"resolution\":[128,72],\"columns\":2,\"warmup\":1,\"series\":[{\"samples\":[{\"tick\":0,\"label\":\"start\"},{\"tick\":10,\"label\":\"cut\"}]}],\"requestKey\":\"sw1\"}",
+        ) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let sw_v = match parse_json_obj(sw_s) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        assert j_opt_bool(sw_v, "ok", false)
+        assert (match j_opt_u64(sw_v, "count", 0u64) { .Ok(n) => n, .Err(_) => 0u64 }) == 2u64
+        let sw_prev = match sw_v.get_view("previews") {
+            .Some(.List { items }) if items.len() > 0u64 => match items[0u64] { .Str { value } => value.clone(), _ => "" }
+            _ => ""
+        }
+        assert sw_prev.len() > 0u64 && (std.sys.Fs.exists(sw_prev) catch { _ => false })
+        let sw_manifest = match j_req_str(sw_v, "manifest") { .Ok(s) => s, .Err(_) => { assert false; return } }
+        assert (std.sys.Fs.exists(sw_manifest) catch { _ => false })
+
+        // 7. render.close succeeds
+        let cl_s = match execute_render_close(mut svc, "{\"session\":\"${sid}\"}") {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        assert cl_s.contains("\"closed\":true")
+    }
+}
+
+test "native preview honors explicit binaries named like a shipping player before sibling discovery" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let base = "/tmp/pe-player-location-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(base)
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let name = DesktopTarget.host().player_filename()
+        let folder = "${base}/target/native"
+        let direct = "${folder}/${name}"
+        let author = "${folder}/authoring/${name}"
+        let alternative = "${base}/build/${name}"
+        for d in ["${folder}/authoring", "${base}/build"] {
+            std.sys.Fs.make_dir_all(d) catch { _ => { assert false; return } }
+        }
+        for path in [direct.clone(), author.clone(), alternative.clone()] {
+            std.sys.Fs.write(path, std.bytes.of_str(path)) catch { _ => { assert false; return } }
+        }
+        assert local_preview_player(base, .None, .Some(direct.clone()), .Some(alternative.clone())) == .Some(direct.clone())
+        assert local_preview_player(base, .None, .Some("${base}/missing"), .Some(alternative.clone())) == .Some(author.clone())
+        std.sys.Fs.remove(author) catch { _ => { assert false; return } }
+        assert local_preview_player(base, .None, .None, .Some(alternative.clone())) == .Some(alternative.clone())
+        assert local_preview_player(base, .None, .None, .None) == .Some(direct.clone())
+        std.sys.Fs.remove(direct) catch { _ => { assert false; return } }
+        assert local_preview_player(base, .Some("${base}/build/engine"), .None, .None) == .Some(alternative.clone())
+    }
+}
+
+test "preview_discover_authoring_player_upgrades_shipping_player_for_sweep_and_capture" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let base = "/tmp/pe-auth-upgrade-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(base)
+        let rel_dir = "${base}/target/release"
+        let auth_dir = "${base}/target/native/authoring"
+        let proj_root = "${base}/proj"
+        std.sys.Fs.make_dir_all(rel_dir) catch { _ => { assert false; return } }
+        std.sys.Fs.make_dir_all(auth_dir) catch { _ => { assert false; return } }
+        std.sys.Fs.make_dir_all(proj_root) catch { _ => { assert false; return } }
+
+        // Shipping player rejects `--preview-worker` exactly like `cutscene_pictures.py:132`
+        let ship_bin = "${rel_dir}/psychoengine-player"
+        let ship_src = "#!/bin/sh\necho 'Unknown option --preview-worker' >&2\nexit 1\n"
+        std.sys.Fs.write(ship_bin, std.bytes.of_str(ship_src)) catch { _ => { assert false; return } }
+
+        // Authoring sibling handles `--preview-worker` cleanly via Python script (no shell `$` escaping ambiguity)
+        let auth_py = "${base}/auth_worker.py"
+        let py_b = std.bytes.Bytes.with_capacity(512u64)
+        py_b.push_str("import json, os, struct, sys, zlib\n")
+        py_b.push_str("wdir = sys.argv[2]\n")
+        py_b.push_str("req = json.load(open(os.path.join(wdir, 'preview_request.json')))\n")
+        py_b.push_str("out = req['outputPng']\n")
+        py_b.push_str("def ck(t, d): return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)\n")
+        py_b.push_str("w, h = 128, 72\n")
+        py_b.push_str("raw = b''.join(b'\\x00' + b'\\x20\\x90\\x40\\xff' * w for _ in range(h))\n")
+        py_b.push_str("png = b'\\x89PNG\\r\\n\\x1a\\n' + ck(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0)) + ck(b'IDAT', zlib.compress(raw)) + ck(b'IEND', b'')\n")
+        py_b.push_str("open(out, 'wb').write(png)\n")
+        py_b.push_str("resp = {'ok': True, 'op': 'sweep', 'image': out, 'width': w, 'height': h, 'columns': 1, 'tiles': [{'index': 0, 'label': 't0', 'tick': 0, 'file': 'tile-0.png'}]}\n")
+        py_b.push_str("open(os.path.join(wdir, 'preview_response.json'), 'w').write(json.dumps(resp) + '\\n')\n")
+        std.sys.Fs.write(auth_py, py_b.into_vec()) catch { _ => { assert false; return } }
+        let py_bin = if is_regular_file("/usr/bin/python3") { "/usr/bin/python3" } else { "python3" }
+        let auth_bin = "${auth_dir}/psychoengine-player"
+        std.sys.Fs.write(auth_bin, std.bytes.of_str("#!/bin/sh\nexec \"${py_bin}\" \"${auth_py}\" \"$@\"\n")) catch { _ => { assert false; return } }
+        let ch_cmd = std.sys.command("/bin/chmod")
+        std.sys.arg(mut ch_cmd, "+x")
+        std.sys.arg(mut ch_cmd, ship_bin)
+        std.sys.arg(mut ch_cmd, auth_bin)
+        assert (try std.sys.Process.run_status(ch_cmd)).is_ok()
+
+        // 1. discover_authoring_player_bin upgrades target/release/psychoengine-player -> target/native/authoring/psychoengine-player
+        assert discover_authoring_player_bin(base, ship_bin) == .Some(auth_bin.clone())
+
+        // 2. render.sweep given the shipping binary upgrades automatically and succeeds with previews[0]!
+        let svc = EngineService.local(proj_root, Project.blank("cutscene-test", "Cutscene"))
+        let (sess, _) = match svc.store.open_session("local", .None, "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) {
+            .Ok(x) => move x
+            .Err(_) => { assert false; return }
+        }
+        let sid = sess.id.clone()
+        let sw_s = match execute_render_sweep_with_player(
+            mut svc, .Some(ship_bin), .None,
+            "{\"session\":\"${sid}\",\"resolution\":[128,72],\"columns\":1,\"warmup\":1,\"series\":[{\"samples\":[{\"tick\":0,\"label\":\"t0\"}]}],\"requestKey\":\"sw-upgrade\"}",
+        ) {
+            .Ok(s) => s
+            .Err(f) => { assert f.message == ""; return }
+        }
+        let sw_v = match parse_json_obj(sw_s) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        assert j_opt_bool(sw_v, "ok", false)
+        let sw_prev = match sw_v.get_view("previews") {
+            .Some(.List { items }) if items.len() > 0u64 => match items[0u64] { .Str { value } => value.clone(), _ => "" }
+            _ => ""
+        }
+        assert sw_prev.len() > 0u64 && (std.sys.Fs.exists(sw_prev) catch { _ => false })
+        let _ = try std.sys.Fs.remove_tree(base)
+    }
+}

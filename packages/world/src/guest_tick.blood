@@ -1,0 +1,58 @@
+/// A host that runs a dynamically loaded guest holds its own rollback copy
+/// (including its plugin handles). It must still use exactly one pre-script
+/// phase and one commit phase, in the same order as a statically linked game.
+namespace world
+
+pub struct GuestTick {
+    pub tick: u32
+    pub commands: u32
+    pub events: Vec<SimEvent>
+    pub receipts: Vec<Receipt>
+    due: Option<(Lens, Vec<(str, StagedPose)>)>
+}
+
+pub fn SimState.begin_guest_tick(mut state: SimState, commands: [Command]) -> Result<GuestTick, str> {
+    if state.result is .Some(_) { return .Err("match_finished") }
+    let tick = state.tick + 1u32
+    let events = Vec.new<SimEvent>()
+    let receipts = Vec.new<Receipt>()
+    state.play.poses.stage()
+    let due = state.play.step_pre_scripts_compiled(tick, state.player, commands, mut events, mut receipts)?
+    state.play.metrics.stamp(1u64)
+    .Ok(GuestTick { tick, commands: commands.len().to_u32(), events: move events, receipts: move receipts, due: move due })
+}
+
+pub fn SimState.begin_linked_guest_tick<P: PluginSet>(
+    mut state: SimState, mut plugins: P, commands: [Command],
+) -> Result<GuestTick, str> {
+    let frame = state.begin_guest_tick(commands)?
+    state.play.sense_people(mut plugins, frame.tick, state.seed)?
+    .Ok(move frame)
+}
+
+pub fn SimState.finish_guest_tick<P: PluginSet>(
+    mut state: SimState, mut plugins: P, move frame: GuestTick,
+) -> Result<SimStep, str> {
+    let GuestTick { tick, commands, events, receipts, due } = move frame
+    state.play.metrics.stamp(2u64)
+    state.play.step_post_scripts(mut plugins, tick, state.seed, move due, true, mut events)?
+    state.play.poses.finish_tick()
+    state.play.record_emitters(tick)
+    let progress = state.play.progress.take_returned()
+    state.tick = tick
+    state.orders += commands
+    if state.tick >= state.limit {
+        state.result = .Some(MatchEnd { winner: .None, reason: "tick_limit", tick, active: [1u64] })
+    }
+    .Ok(SimStep { events: move events, receipts: move receipts, progress: move progress })
+}
+
+pub fn Run.publish_guest_tick<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, commands: [Command], move step: SimStep) -> Result<(), str> {
+    let tick = r.state.tick
+    let delta = r.state.play.stream_project(r.template, mut r.plugins, tick, mut step.events)?
+    if r.template is .Some(proj) { r.state.play.complete_stream(proj, delta) }
+    if PluginSet.has_own_water(r.plugins) { r.state.play.water_records = PluginSet.surface_records(r.plugins) }
+    r.paused_error = .None
+    r.commit_stepped(tick, commands, move step)
+    r.cross_program()
+}

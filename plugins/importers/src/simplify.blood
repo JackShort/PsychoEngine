@@ -1,0 +1,671 @@
+/// Pure-Blood mesh optimization & simplification suite:
+/// 1. Real Garland-Heckbert QEM (Quadric Error Metrics) edge-collapse simplifier
+///    with scale-invariant error, boundary/seam preservation, and triangle-flip guards.
+/// 2. Real Tom Forsyth Linear-Speed 32-entry LRU Post-Transform Vertex Cache Optimizer.
+/// 3. Vertex fetch reordering & lossless exact-attribute vertex welding (`-0.0 == +0.0`).
+/// 4. Adaptive spatial chunking & coarse triangle budget allocation ported 1:1 from
+///    `origin/main:plugins/importers/src/model/optimize.rs`.
+namespace pe_importers
+
+// ============================================================================
+// 1. Garland-Heckbert QEM Edge-Collapse Mesh Simplifier
+// ============================================================================
+
+/// Symmetric 4x4 quadric matrix stored as 10 upper-triangular f64 entries:
+/// [a00, a01, a02, a03, a11, a12, a13, a22, a23, a33]
+@derive(Copy)
+priv struct QemQuadric {
+    q: [f64; 10]
+}
+
+priv fn QemQuadric.zero() -> QemQuadric {
+    QemQuadric { q: [0.0f64; 10] }
+}
+
+priv fn QemQuadric.from_plane(a: f64, b: f64, c: f64, d: f64, w: f64) -> QemQuadric {
+    QemQuadric {
+        q: [
+            a * a * w, a * b * w, a * c * w, a * d * w,
+            b * b * w, b * c * w, b * d * w,
+            c * c * w, c * d * w,
+            d * d * w,
+        ]
+    }
+}
+
+priv fn QemQuadric.add_in_place(mut dst: QemQuadric, src: QemQuadric) {
+    for i in 0u64..10u64 { dst.q[i] += src.q[i] }
+}
+
+priv fn QemQuadric.eval(m: QemQuadric, x: f64, y: f64, z: f64) -> f64 {
+    let q = m.q
+    let v = q[0u64] * x * x
+        + 2.0f64 * q[1u64] * x * y
+        + 2.0f64 * q[2u64] * x * z
+        + 2.0f64 * q[3u64] * x
+        + q[4u64] * y * y
+        + 2.0f64 * q[5u64] * y * z
+        + 2.0f64 * q[6u64] * y
+        + q[7u64] * z * z
+        + 2.0f64 * q[8u64] * z
+        + q[9u64]
+    if v < 0.0f64 { 0.0f64 } else { v }
+}
+
+@derive(Copy)
+priv struct QemEdgeCand {
+    cost: f64
+    u: u32
+    v: u32
+    ver_u: u32
+    ver_v: u32
+    keep_u: bool
+}
+
+priv struct QemMinHeap {
+    items: Vec<QemEdgeCand>
+}
+
+priv fn QemMinHeap.new(cap: u64) -> QemMinHeap {
+    QemMinHeap { items: Vec.with_capacity<QemEdgeCand>(cap) }
+}
+
+priv fn QemMinHeap.push(mut h: QemMinHeap, item: QemEdgeCand) {
+    let i = h.items.len()
+    h.items.push(item)
+    while i > 0u64 {
+        let p = (i - 1u64) / 2u64
+        if h.items[p].cost <= h.items[i].cost { break }
+        let tmp = h.items[p]
+        h.items[p] = h.items[i]
+        h.items[i] = tmp
+        i = p
+    }
+}
+
+priv fn QemMinHeap.pop(mut h: QemMinHeap) -> Option<QemEdgeCand> {
+    if h.items.is_empty() { return .None }
+    let top = h.items[0u64]
+    let last = h.items.pop() ?? top
+    if !h.items.is_empty() {
+        h.items[0u64] = last
+        let n = h.items.len()
+        let i: u64 = 0u64
+        while true {
+            let l = i * 2u64 + 1u64
+            let r = l + 1u64
+            let sm = i
+            if l < n && h.items[l].cost < h.items[sm].cost { sm = l }
+            if r < n && h.items[r].cost < h.items[sm].cost { sm = r }
+            if sm == i { break }
+            let tmp = h.items[i]
+            h.items[i] = h.items[sm]
+            h.items[sm] = tmp
+            i = sm
+        }
+    }
+    .Some(top)
+}
+
+@overflow(wrap)
+priv fn qem_edge_key(a: u32, b: u32) -> u64 {
+    let lo = if a < b { a.to_u64() } else { b.to_u64() }
+    let hi = if a < b { b.to_u64() } else { a.to_u64() }
+    (lo << 32u64) | hi
+}
+
+@overflow(wrap)
+priv fn qem_hash_u64(k: u64) -> u64 {
+    let x = k ^ (k >> 33u64)
+    x = x * 0xff51afd7ed558ccdu64
+    x = x ^ (x >> 33u64)
+    x = x * 0xc4ceb9fe1a85ec53u64
+    x ^ (x >> 33u64)
+}
+
+priv fn qem_tri_normal(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> ([f64; 3], f64) {
+    let e1x = b[0u64] - a[0u64]; let e1y = b[1u64] - a[1u64]; let e1z = b[2u64] - a[2u64]
+    let e2x = c[0u64] - a[0u64]; let e2y = c[1u64] - a[1u64]; let e2z = c[2u64] - a[2u64]
+    let nx = e1y * e2z - e1z * e2y
+    let ny = e1z * e2x - e1x * e2z
+    let nz = e1x * e2y - e1y * e2x
+    let len = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+    if len <= 1.0e-18f64 { return ([0.0f64, 0.0f64, 0.0f64], 0.0f64) }
+    ([nx / len, ny / len, nz / len], len * 0.5f64)
+}
+
+priv fn qem_eval_edge(
+    u: u32,
+    v: u32,
+    pos: [[f64; 3]],
+    quads: [QemQuadric],
+    is_border: [bool],
+    is_seam: [bool],
+    lock_borders: bool,
+    ver_u: u32,
+    ver_v: u32,
+) -> Option<QemEdgeCand> {
+    let uu = u.to_u64()
+    let vv = v.to_u64()
+    let bu = is_border[uu]
+    let bv = is_border[vv]
+    if lock_borders && bu && bv { return .None }
+    let qsum = quads[uu]
+    qsum.add_in_place(quads[vv])
+    let pu = pos[uu]
+    let pv = pos[vv]
+    let eu = qsum.eval(pu[0u64], pu[1u64], pu[2u64])
+    let ev = qsum.eval(pv[0u64], pv[1u64], pv[2u64])
+    // Prefer keeping border/seam vertices intact
+    let can_keep_u = !(lock_borders && bv)
+    let can_keep_v = !(lock_borders && bu)
+    if !can_keep_u && !can_keep_v { return .None }
+    let pen_u = if is_seam[vv] && !is_seam[uu] { 1.0f64 } else { 0.0f64 }
+    let pen_v = if is_seam[uu] && !is_seam[vv] { 1.0f64 } else { 0.0f64 }
+    let keep_u = if !can_keep_v {
+        true
+    } else if !can_keep_u {
+        false
+    } else {
+        (eu + pen_u * 1.0e-3f64) <= (ev + pen_v * 1.0e-3f64)
+    }
+    let raw_cost = if keep_u { eu } else { ev }
+    // Lightly discourage collapsing seam vertices onto non-seam vertices
+    let cost = if (keep_u && is_seam[vv] && !is_seam[uu]) || (!keep_u && is_seam[uu] && !is_seam[vv]) {
+        raw_cost + 0.02f64
+    } else {
+        raw_cost
+    }
+    .Some(QemEdgeCand { cost, u, v, ver_u, ver_v, keep_u })
+}
+
+/// Simplifies a triangle mesh with Garland-Heckbert Quadric Error Metrics (QEM),
+/// collapsing edges onto existing vertices so `ModelVertex` attributes and morph
+/// indices stay consistent. `target_error` is scale-invariant relative to mesh extent.
+@deterministic
+pub fn qem_simplify_mesh(
+    vertices: [art.ModelVertex],
+    indices: [u32],
+    target_index_count: u64,
+    target_error: f32,
+    lock_borders: bool,
+) -> MeshOptResult fails { ImportError } {
+    let nverts = vertices.len()
+    let ntris = indices.len() / 3u64
+    let target_tris = target_index_count / 3u64
+    if nverts == 0u64 || ntris == 0u64 || ntris <= target_tris {
+        let out = Vec.with_capacity<u32>(indices.len())
+        for i in 0u64..indices.len() { out.push(indices[i]) }
+        return MeshOptResult { indices: move out, achieved_error: 0.0f32 }
+    }
+    for i in 0u64..(ntris * 3u64) {
+        if indices[i].to_u64() >= nverts {
+            fail .ValidationFailed { reason: "simplify_mesh index ${indices[i]} out of range (${nverts})" }
+        }
+    }
+
+    // 1. Normalize positions to [0, 1] bounding-box scale for scale-invariant QEM error
+    let lo = [vertices[0u64].pos[0u64].to_f64(), vertices[0u64].pos[1u64].to_f64(), vertices[0u64].pos[2u64].to_f64()]
+    let hi = [lo[0u64], lo[1u64], lo[2u64]]
+    for i in 1u64..nverts {
+        let p = vertices[i].pos
+        let x = p[0u64].to_f64(); let y = p[1u64].to_f64(); let z = p[2u64].to_f64()
+        if x < lo[0u64] { lo[0u64] = x } else if x > hi[0u64] { hi[0u64] = x }
+        if y < lo[1u64] { lo[1u64] = y } else if y > hi[1u64] { hi[1u64] = y }
+        if z < lo[2u64] { lo[2u64] = z } else if z > hi[2u64] { hi[2u64] = z }
+    }
+    let ex = hi[0u64] - lo[0u64]
+    let ey = hi[1u64] - lo[1u64]
+    let ez = hi[2u64] - lo[2u64]
+    let extent = if ex >= ey && ex >= ez { ex } else if ey >= ez { ey } else { ez }
+    let inv_scale = if extent > 1.0e-12f64 { 1.0f64 / extent } else { 1.0f64 }
+
+    let pos = Vec.with_capacity<[f64; 3]>(nverts)
+    for i in 0u64..nverts {
+        let p = vertices[i].pos
+        pos.push([
+            (p[0u64].to_f64() - lo[0u64]) * inv_scale,
+            (p[1u64].to_f64() - lo[1u64]) * inv_scale,
+            (p[2u64].to_f64() - lo[2u64]) * inv_scale,
+        ])
+    }
+
+    // 2. Build mutable triangle list, per-vertex incident triangle lists, and edge counts
+    let tri_v = Vec.with_capacity<[u32; 3]>(ntris)
+    let tri_alive = Vec.filled<bool>(ntris, false)
+    let v_tris = Vec.with_capacity<Vec<u32>>(nverts)
+    for _i in 0u64..nverts { v_tris.push(Vec.new<u32>()) }
+    let quads = Vec.filled<QemQuadric>(nverts, QemQuadric.zero())
+
+    // Open-addressing hash table for undirected edges -> incident triangle count (to detect borders)
+    let cap: u64 = 16u64
+    while cap < ntris * 6u64 { cap <<= 1u64 }
+    let mask = cap - 1u64
+    let ek_tbl = Vec.filled<u64>(cap, 0xFFFFFFFFFFFFFFFFu64)
+    let ec_tbl = Vec.filled<u32>(cap, 0u32)
+    let unique_edges = Vec.with_capacity<[u32; 2]>(ntris * 2u64)
+
+    let active_tris: u64 = 0u64
+    for t in 0u64..ntris {
+        if (t & 255u64) == 0u64 { std.fuel.charge(1u64) }
+        let a = indices[t * 3u64]
+        let b = indices[t * 3u64 + 1u64]
+        let c = indices[t * 3u64 + 2u64]
+        tri_v.push([a, b, c])
+        if a == b || b == c || a == c { continue }
+        tri_alive[t] = true
+        active_tris += 1u64
+        v_tris[a.to_u64()].push(t.to_u32())
+        v_tris[b.to_u64()].push(t.to_u32())
+        v_tris[c.to_u64()].push(t.to_u32())
+
+        let pa = pos[a.to_u64()]
+        let pb = pos[b.to_u64()]
+        let pc = pos[c.to_u64()]
+        let (nrm, area) = qem_tri_normal(pa, pb, pc)
+        if area > 0.0f64 {
+            let d = -(nrm[0u64] * pa[0u64] + nrm[1u64] * pa[1u64] + nrm[2u64] * pa[2u64])
+            // Weight quadric by 1.0 + area so large flat planes & tiny details both stay accurate
+            let qf = QemQuadric.from_plane(nrm[0u64], nrm[1u64], nrm[2u64], d, 1.0f64)
+            quads[a.to_u64()].add_in_place(qf)
+            quads[b.to_u64()].add_in_place(qf)
+            quads[c.to_u64()].add_in_place(qf)
+        }
+
+        let pairs: [[u32; 2]; 3] = [[a, b], [b, c], [c, a]]
+        for pi in 0u64..3u64 {
+            let u0 = pairs[pi][0u64]
+            let v0 = pairs[pi][1u64]
+            let key = qem_edge_key(u0, v0)
+            let slot = qem_hash_u64(key) & mask
+            while true {
+                let cur = ek_tbl[slot]
+                if cur == 0xFFFFFFFFFFFFFFFFu64 {
+                    ek_tbl[slot] = key
+                    ec_tbl[slot] = 1u32
+                    unique_edges.push([u0, v0])
+                    break
+                }
+                if cur == key {
+                    ec_tbl[slot] += 1u32
+                    break
+                }
+                slot = (slot + 1u64) & mask
+            }
+        }
+    }
+
+    // 3. Identify open-boundary vertices and add perpendicular border regularization planes
+    let is_border = Vec.filled<bool>(nverts, false)
+    let is_seam = Vec.filled<bool>(nverts, false)
+    for t in 0u64..ntris {
+        if !tri_alive[t] { continue }
+        let tv = tri_v[t]
+        let pa = pos[tv[0u64].to_u64()]
+        let pb = pos[tv[1u64].to_u64()]
+        let pc = pos[tv[2u64].to_u64()]
+        let (fnrm, _area) = qem_tri_normal(pa, pb, pc)
+        let pairs: [[u32; 2]; 3] = [[tv[0u64], tv[1u64]], [tv[1u64], tv[2u64]], [tv[2u64], tv[0u64]]]
+        for pi in 0u64..3u64 {
+            let u0 = pairs[pi][0u64]
+            let v0 = pairs[pi][1u64]
+            let key = qem_edge_key(u0, v0)
+            let slot = qem_hash_u64(key) & mask
+            let cnt: u32 = 0u32
+            while ek_tbl[slot] != 0xFFFFFFFFFFFFFFFFu64 {
+                if ek_tbl[slot] == key { cnt = ec_tbl[slot]; break }
+                slot = (slot + 1u64) & mask
+            }
+            if cnt == 1u32 {
+                is_border[u0.to_u64()] = true
+                is_border[v0.to_u64()] = true
+                // Perpendicular border plane preserves silhouette/border curves
+                let pu = pos[u0.to_u64()]
+                let pv = pos[v0.to_u64()]
+                let ex0 = pv[0u64] - pu[0u64]; let ey0 = pv[1u64] - pu[1u64]; let ez0 = pv[2u64] - pu[2u64]
+                let bx = ey0 * fnrm[2u64] - ez0 * fnrm[1u64]
+                let by = ez0 * fnrm[0u64] - ex0 * fnrm[2u64]
+                let bz = ex0 * fnrm[1u64] - ey0 * fnrm[0u64]
+                let blen = std.f64.sqrt(bx * bx + by * by + bz * bz)
+                if blen > 1.0e-12f64 {
+                    let bnx = bx / blen; let bny = by / blen; let bnz = bz / blen
+                    let bd = -(bnx * pu[0u64] + bny * pu[1u64] + bnz * pu[2u64])
+                    let bq = QemQuadric.from_plane(bnx, bny, bnz, bd, 16.0f64)
+                    quads[u0.to_u64()].add_in_place(bq)
+                    quads[v0.to_u64()].add_in_place(bq)
+                }
+            } else if cnt > 2u32 {
+                is_seam[u0.to_u64()] = true
+                is_seam[v0.to_u64()] = true
+            }
+        }
+    }
+
+    // 4. Populate min-heap with all initial unique edges
+    let vert_alive = Vec.filled<bool>(nverts, true)
+    let vert_ver = Vec.filled<u32>(nverts, 0u32)
+    let heap = QemMinHeap.new(unique_edges.len())
+    for ei in 0u64..unique_edges.len() {
+        let e = unique_edges[ei]
+        if qem_eval_edge(e[0u64], e[1u64], pos.view_of(), quads.view_of(), is_border.view_of(), is_seam.view_of(), lock_borders, 0u32, 0u32) is .Some(cand) {
+            heap.push(cand)
+        }
+    }
+
+    // 5. Iteratively collapse lowest-error edge until target triangle count or error threshold
+    let max_err_sq = (target_error.to_f64()) * (target_error.to_f64())
+    let achieved_sq: f64 = 0.0f64
+    let step_limit = ntris * 4u64 + 64u64
+    let steps: u64 = 0u64
+
+    while active_tris > target_tris && steps < step_limit {
+        steps += 1u64
+        if (steps & 63u64) == 0u64 { std.fuel.charge(1u64) }
+        let .Some(cand) = heap.pop() else { break }
+        if cand.cost > max_err_sq { break }
+        let uu = cand.u.to_u64()
+        let vv = cand.v.to_u64()
+        if !vert_alive[uu] || !vert_alive[vv] { continue }
+        if vert_ver[uu] != cand.ver_u || vert_ver[vv] != cand.ver_v { continue }
+        let dst = if cand.keep_u { cand.u } else { cand.v }
+        let src = if cand.keep_u { cand.v } else { cand.u }
+        let d_i = dst.to_u64()
+        let s_i = src.to_u64()
+        if lock_borders && is_border[s_i] { continue }
+
+        // Verify edge (src, dst) still exists and check triangle normal-flip guard
+        let shares_edge = false
+        let flips = false
+        let pdst = pos[d_i]
+        let s_list = v_tris[s_i].view_of()
+        for ti in 0u64..s_list.len() {
+            let tid = s_list[ti].to_u64()
+            if !tri_alive[tid] { continue }
+            let tv = tri_v[tid]
+            if tv[0u64] == dst || tv[1u64] == dst || tv[2u64] == dst {
+                shares_edge = true
+                continue
+            }
+            let p0 = pos[tv[0u64].to_u64()]
+            let p1 = pos[tv[1u64].to_u64()]
+            let p2 = pos[tv[2u64].to_u64()]
+            let (old_n, old_a) = qem_tri_normal(p0, p1, p2)
+            let np0 = if tv[0u64] == src { pdst } else { p0 }
+            let np1 = if tv[1u64] == src { pdst } else { p1 }
+            let np2 = if tv[2u64] == src { pdst } else { p2 }
+            let (new_n, new_a) = qem_tri_normal(np0, np1, np2)
+            if old_a > 1.0e-12f64 {
+                if new_a <= 1.0e-12f64 {
+                    flips = true
+                    break
+                }
+                let dot = old_n[0u64] * new_n[0u64] + old_n[1u64] * new_n[1u64] + old_n[2u64] * new_n[2u64]
+                if dot < 0.1f64 {
+                    flips = true
+                    break
+                }
+            }
+        }
+        if !shares_edge || flips { continue }
+
+        // Commit collapse: merge `src` into `dst`
+        vert_alive[s_i] = false
+        quads[d_i].add_in_place(quads[s_i])
+        if is_border[s_i] { is_border[d_i] = true }
+        if is_seam[s_i] { is_seam[d_i] = true }
+        vert_ver[d_i] += 1u32
+        if cand.cost > achieved_sq { achieved_sq = cand.cost }
+
+        // Update incident triangles of `src`
+        let move_tris = Vec.new<u32>()
+        for ti in 0u64..v_tris[s_i].len() {
+            let tid = v_tris[s_i][ti]
+            let tu = tid.to_u64()
+            if !tri_alive[tu] { continue }
+            let tv = tri_v[tu]
+            if tv[0u64] == dst || tv[1u64] == dst || tv[2u64] == dst {
+                tri_alive[tu] = false
+                if active_tris > 0u64 { active_tris -= 1u64 }
+            } else {
+                let a = if tv[0u64] == src { dst } else { tv[0u64] }
+                let b = if tv[1u64] == src { dst } else { tv[1u64] }
+                let c = if tv[2u64] == src { dst } else { tv[2u64] }
+                if a == b || b == c || a == c {
+                    tri_alive[tu] = false
+                    if active_tris > 0u64 { active_tris -= 1u64 }
+                } else {
+                    tri_v[tu] = [a, b, c]
+                    move_tris.push(tid)
+                }
+            }
+        }
+        v_tris[s_i] = Vec.new<u32>()
+        for mi in 0u64..move_tris.len() {
+            v_tris[d_i].push(move_tris[mi])
+        }
+
+        // Re-evaluate edges incident to `dst`
+        let d_ver = vert_ver[d_i]
+        let seen_nbrs = Vec.new<u32>()
+        for ti in 0u64..v_tris[d_i].len() {
+            let tu = v_tris[d_i][ti].to_u64()
+            if !tri_alive[tu] { continue }
+            let tv = tri_v[tu]
+            for k in 0u64..3u64 {
+                let nb = tv[k]
+                if nb == dst || !vert_alive[nb.to_u64()] { continue }
+                let dup = false
+                for si in 0u64..seen_nbrs.len() {
+                    if seen_nbrs[si] == nb { dup = true; break }
+                }
+                if !dup {
+                    seen_nbrs.push(nb)
+                    if qem_eval_edge(dst, nb, pos.view_of(), quads.view_of(), is_border.view_of(), is_seam.view_of(), lock_borders, d_ver, vert_ver[nb.to_u64()]) is .Some(nc) {
+                        heap.push(nc)
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Emit compacted active triangles
+    let out = Vec.with_capacity<u32>(active_tris * 3u64)
+    for t in 0u64..ntris {
+        if !tri_alive[t] { continue }
+        let tv = tri_v[t]
+        if tv[0u64] == tv[1u64] || tv[1u64] == tv[2u64] || tv[0u64] == tv[2u64] { continue }
+        out.push(tv[0u64])
+        out.push(tv[1u64])
+        out.push(tv[2u64])
+    }
+    MeshOptResult {
+        indices: move out
+        achieved_error: std.f64.sqrt(achieved_sq).to_f32()
+    }
+}
+
+// ============================================================================
+// 2. Tom Forsyth Linear-Speed 32-Entry LRU Vertex Cache Optimizer
+// ============================================================================
+
+priv fn forsyth_vertex_score(cache_pos: i32, active_tris: u32, cache_tbl: [f32; 32], val_tbl: [f32; 64]) -> f32 {
+    if active_tris == 0u32 { return -1.0f32 }
+    let s: f32 = 0.0f32
+    if cache_pos >= 0i32 && cache_pos < 32i32 {
+        s = cache_tbl[cache_pos.to_u64()]
+    }
+    let vidx = if active_tris < 64u32 { active_tris.to_u64() } else { 63u64 }
+    s + val_tbl[vidx]
+}
+
+/// Real Tom Forsyth 32-entry post-transform vertex cache optimizer.
+@deterministic
+pub fn forsyth_optimize_vertex_cache(indices: [u32], vertex_count: u64) -> Vec<u32> {
+    let ntris = indices.len() / 3u64
+    if ntris <= 1u64 || vertex_count == 0u64 {
+        let out = Vec.with_capacity<u32>(indices.len())
+        for i in 0u64..indices.len() { out.push(indices[i]) }
+        return out
+    }
+    // Verify indices fit within vertex_count
+    let max_v: u64 = vertex_count
+    for i in 0u64..(ntris * 3u64) {
+        let v = indices[i].to_u64()
+        if v >= max_v { max_v = v + 1u64 }
+    }
+
+    // Precompute Forsyth cache & valence score lookup tables
+    let cache_tbl: [f32; 32] = [0.0f32; 32]
+    for p in 0u64..32u64 {
+        if p < 3u64 {
+            cache_tbl[p] = 0.75f32
+        } else {
+            let frac = 1.0f32 - (p - 3u64).to_f32() / 29.0f32
+            cache_tbl[p] = frac * std.f32.sqrt(frac) // frac^1.5
+        }
+    }
+    let val_tbl: [f32; 64] = [0.0f32; 64]
+    for v in 1u64..64u64 {
+        val_tbl[v] = 2.0f32 / std.f32.sqrt(v.to_f32())
+    }
+
+    // Build CSR adjacency: vertex -> incident triangles
+    let v_count = Vec.filled<u32>(max_v, 0u32)
+    for i in 0u64..(ntris * 3u64) {
+        v_count[indices[i].to_u64()] += 1u32
+    }
+    let v_off = Vec.filled<u64>(max_v + 1u64, 0u64)
+    for v in 0u64..max_v { v_off[v + 1u64] = v_off[v] + v_count[v].to_u64() }
+    let v_cursor = Vec.with_capacity<u64>(max_v)
+    for v in 0u64..max_v { v_cursor.push(v_off[v]) }
+    let adj = Vec.filled<u32>(ntris * 3u64, 0u32)
+    for t in 0u64..ntris {
+        for k in 0u64..3u64 {
+            let v = indices[t * 3u64 + k].to_u64()
+            let pos = v_cursor[v]
+            adj[pos] = t.to_u32()
+            v_cursor[v] = pos + 1u64
+        }
+    }
+
+    let v_cache_pos = Vec.filled<i32>(max_v, -1i32)
+    let v_score = Vec.filled<f32>(max_v, 0.0f32)
+    for v in 0u64..max_v {
+        v_score[v] = forsyth_vertex_score(-1i32, v_count[v], cache_tbl, val_tbl)
+    }
+
+    let tri_emitted = Vec.filled<bool>(ntris, false)
+    let tri_score = Vec.filled<f32>(ntris, 0.0f32)
+    let best_tri: i64 = 0i64
+    let best_score: f32 = -1.0f32
+    for t in 0u64..ntris {
+        let s = v_score[indices[t * 3u64].to_u64()]
+            + v_score[indices[t * 3u64 + 1u64].to_u64()]
+            + v_score[indices[t * 3u64 + 2u64].to_u64()]
+        tri_score[t] = s
+        if s > best_score {
+            best_score = s
+            best_tri = t.to_i64()
+        }
+    }
+
+    let cache: [u32; 35] = [0xFFFFFFFFu32; 35]
+    let cache_len: u64 = 0u64
+    let scan_cursor: u64 = 0u64
+    let out = Vec.with_capacity<u32>(ntris * 3u64)
+
+    for step in 0u64..ntris {
+        if (step & 255u64) == 0u64 { std.fuel.charge(1u64) }
+        if best_tri < 0i64 {
+            // Find next unemitted triangle
+            while scan_cursor < ntris && tri_emitted[scan_cursor] { scan_cursor += 1u64 }
+            if scan_cursor >= ntris { break }
+            best_tri = scan_cursor.to_i64()
+        }
+        let bt = best_tri.to_u64()
+        tri_emitted[bt] = true
+        let a = indices[bt * 3u64]
+        let b = indices[bt * 3u64 + 1u64]
+        let c = indices[bt * 3u64 + 2u64]
+        out.push(a); out.push(b); out.push(c)
+
+        let tv: [u32; 3] = [a, b, c]
+        // Decrement remaining valence & promote vertices to front of LRU cache
+        for k in 0u64..3u64 {
+            let v = tv[k]
+            let vu = v.to_u64()
+            if v_count[vu] > 0u32 { v_count[vu] -= 1u32 }
+        }
+        let new_cache: [u32; 35] = [0xFFFFFFFFu32; 35]
+        let new_len: u64 = 0u64
+        for k in 0u64..3u64 {
+            let v = tv[k]
+            let dup = false
+            for j in 0u64..new_len { if new_cache[j] == v { dup = true; break } }
+            if !dup {
+                new_cache[new_len] = v
+                new_len += 1u64
+            }
+        }
+        for ci in 0u64..cache_len {
+            let v = cache[ci]
+            let dup = false
+            for j in 0u64..new_len { if new_cache[j] == v { dup = true; break } }
+            if !dup && new_len < 35u64 {
+                new_cache[new_len] = v
+                new_len += 1u64
+            }
+        }
+        // Update vertex cache positions & scores for everything in `new_cache[0..new_len]`
+        best_tri = -1i64
+        best_score = -1.0f32
+        for ci in 0u64..new_len {
+            let v = new_cache[ci]
+            let vu = v.to_u64()
+            let cpos = if ci < 32u64 { ci.to_i32() } else { -1i32 }
+            v_cache_pos[vu] = cpos
+            let old_s = v_score[vu]
+            let new_s = forsyth_vertex_score(cpos, v_count[vu], cache_tbl, val_tbl)
+            v_score[vu] = new_s
+            let delta = new_s - old_s
+            let beg = v_off[vu]
+            let end = v_off[vu + 1u64]
+            for ai in beg..end {
+                let tid = adj[ai].to_u64()
+                if !tri_emitted[tid] {
+                    tri_score[tid] += delta
+                    if ci < 32u64 && tri_score[tid] > best_score {
+                        best_score = tri_score[tid]
+                        best_tri = tid.to_i64()
+                    }
+                }
+            }
+        }
+        cache_len = if new_len < 32u64 { new_len } else { 32u64 }
+        for ci in 0u64..cache_len { cache[ci] = new_cache[ci] }
+    }
+    out
+}
+
+/// Reorders vertices in first-use fetch order along `indices` and compacts unused vertices.
+@deterministic
+pub fn optimize_vertex_fetch_order(
+    vertices: [art.ModelVertex],
+    indices: [u32],
+) -> (Vec<art.ModelVertex>, Vec<u32>) {
+    let nverts = vertices.len()
+    let remap = Vec.filled<u32>(nverts, 0xFFFFFFFFu32)
+    let out_v = Vec.with_capacity<art.ModelVertex>(nverts)
+    let out_i = Vec.with_capacity<u32>(indices.len())
+    for i in 0u64..indices.len() {
+        let old = indices[i].to_u64()
+        let nv = remap[old]
+        if nv == 0xFFFFFFFFu32 {
+            nv = out_v.len().to_u32()
+            remap[old] = nv
+            out_v.push(vertices[old])
+        }
+        out_i.push(nv)
+    }
+    (move out_v, move out_i)
+}

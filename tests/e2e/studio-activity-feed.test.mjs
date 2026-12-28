@@ -142,7 +142,7 @@ test('createStudioBroker drives real engine revision.list, revision.diff, view.c
           {
             op: 'script.set',
             id: 'game',
-            source: 'return { step(f) { return { state: { version: 1, tick: f.tick } }; } };',
+            source: '@deterministic\npub fn step(_state: str, input: str) -> Result<str, str> {\n    let ci = std.json.Cursor.new(input)\n    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }\n    .Ok("{\\"state\\":{\\"version\\":1,\\"tick\\":${tick}}}")\n}',
           },
         ],
       }),
@@ -173,7 +173,7 @@ test('createStudioBroker drives real engine revision.list, revision.diff, view.c
           {
             op: 'script.set',
             id: 'game',
-            source: 'return { step(f) { return { state: { version: 2, tick: f.tick } }; } };',
+            source: '@deterministic\npub fn step(_state: str, input: str) -> Result<str, str> {\n    let ci = std.json.Cursor.new(input)\n    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }\n    .Ok("{\\"state\\":{\\"version\\":2,\\"tick\\":${tick}}}")\n}',
           },
         ],
       }),

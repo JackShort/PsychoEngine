@@ -6,6 +6,7 @@ namespace pe_render
 
 pub struct ScenePages {
     pub pages: ModelPages
+    pub baked: Vec<BakedPage> = []
     pub catalogue: art.Catalogue
     /// That of the level, for the names of its files
     prefix: str
@@ -26,7 +27,14 @@ pub fn ScenePages.new(mut k: Keeper, move catalogue: art.Catalogue, prefix: str,
         ModelPages.new(mut k, catalogue, base, mut held, setup)?
     }
     let ahead = ModelAhead.new(catalogue.groups, breaks)
-    ScenePages { pages: move pages, catalogue: move catalogue, prefix: prefix.clone(), ahead: move ahead }
+    let baked = Vec.new<BakedPage>()
+    if catalogue.light is .Some(light) {
+        light.check(catalogue.slots.len()) catch {
+            _ => fail PagesRefused { why: "invalid baked light metadata" }
+        }
+        if light.layers > 0u32 { baked.push(BakedPage.new(mut k,light)?) }
+    }
+    ScenePages { pages: move pages, catalogue: move catalogue, prefix: prefix.clone(), ahead: move ahead, baked: move baked }
 }
 
 /// Has the painter load finer triangles from now on.
@@ -39,15 +47,16 @@ pub fn Painter.load_models(mut t: Painter, move p: ScenePages) {
 /// `eye` and `sight` are those of the next one. `most` are the bytes that pages may take, if that changed.
 pub fn Painter.stream_models(mut t: Painter, mut k: Keeper, mut files: art.PackFiles, p: Picture, most: Option<u64>) fails { ShaderError, KeepError, pe_gpu_abi.AbiError } {
     if t.scene.is_empty() || t.scene[0u64].pages.is_empty() { return }
-    t.scene[0u64].stream(mut k, mut files, p, most)?
+    if t.scene[0u64].stream(mut k, mut files, p, most)? { t.invalidate_shadow_maps() }
 }
 
-fn SceneModels.stream(mut m: SceneModels, mut k: Keeper, mut files: art.PackFiles, p: Picture, most: Option<u64>) fails { ShaderError, KeepError, pe_gpu_abi.AbiError } {
-    let own = m.pages.pop() catch { _ => return }
+fn SceneModels.stream(mut m: SceneModels, mut k: Keeper, mut files: art.PackFiles, p: Picture, most: Option<u64>) -> bool fails { ShaderError, KeepError, pe_gpu_abi.AbiError } {
+    let own = m.pages.pop() catch { _ => return false }
     let s = move own
     defer { m.pages.push(move s) }
     s.pages.scene.clear()
     s.pages.scene.append_copy(m.lists.requests)
+    if !s.baked.is_empty() && !s.baked[0].ready && s.catalogue.light is .Some(l) { s.pages.scene.push(l.page) }
     m.look_ahead(mut s, p)
     let held: Option<Cuts> = .None
     let rest = lend_cut(mut m.cuts, mut held)
@@ -69,7 +78,19 @@ fn SceneModels.stream(mut m: SceneModels, mut k: Keeper, mut files: art.PackFile
     }
     let news = std.mem.take(mut s.pages.news)
     for i in 0u64..news.len() { m.refine(mut k, news[i])? }
+    // A pooled mesh can move or be evicted during the same batch that
+    // installs it. Publish the final location after every arrival was consumed.
+    for (slot, part) in s.pages.changed_slots {
+        let first = s.pages.first_word(slot, part)
+        m.lists.models[slot].moved_page(part, first)
+        m.lists.forget_model(slot)
+        if !m.living.is_empty() { m.living[0u64].light.touch_model(slot) }
+    }
+    let changed = !news.is_empty() || !s.pages.changed_slots.is_empty()
+    s.pages.changed_slots.clear()
+    s.light_bytes(mut k)?
     s.pages.others.clear()
+    changed
 }
 
 /// What models would be drawn from if they broke now.
@@ -89,13 +110,29 @@ priv fn SceneModels.look_ahead(m: SceneModels, mut s: ScenePages, p: Picture) {
     s.handy = move handy
 }
 
-/// A finer mesh has come to stay.
+fn DrawModel.moved_page(mut m: DrawModel, part: ModelPart, first: Option<u32>) {
+    match part { .Own => m.base = first, .Detail => m.loaded = first }
+}
+
+/// Base pages of streamed cells fill the same draw model as a mesh from
+/// foundation.mesh. Their indices begin at an offset in the shared pool.
+fn DrawModel.installed_page(mut m: DrawModel, model: art.Model, n: ModelNews) {
+    let _ = m.place(model, n.stream, own_ranges(model), n.first, [], .None)
+}
+
+/// A requested model has reached the device.
 priv fn SceneModels.refine(mut m: SceneModels, mut k: Keeper, n: ModelNews) fails { pe_gpu_abi.AbiError } {
-    if n.part != .Detail || m.living.is_empty() { return }
+    if m.living.is_empty() { return }
+    if n.part == .Own {
+        m.lists.models[n.slot].installed_page(m.living[0u64].models[n.slot].model, n)
+        m.lists.forget_model(n.slot)
+        m.living[0u64].light.touch_model(n.slot)
+        return
+    }
     let ranges: Vec<[u32; 2]> = []
     if m.living[0u64].models[n.slot].model.detail is .Some(d) { ranges.append_copy(d.ranges) }
     if ranges.is_empty() { return }
     m.living[0u64].refine(mut k, n)?
     m.lists.models[n.slot].refine(n.stream, ranges, n.first)
-    m.lists.forget()
+    m.lists.forget_model(n.slot)
 }

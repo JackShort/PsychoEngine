@@ -1,0 +1,109 @@
+/// Each reduced or wrapped surface can have a private atlas. Keep material
+/// slots unique across levels and carry the alternatives in the VMD1 piece.
+namespace pe_modeler
+
+@derive(std.Json)
+pub struct LevelMaps {
+    pub texels:u64
+    pub texel:f64
+    pub filled:f64
+    pub missed:f64
+    pub back:f64
+}
+
+priv fn level_open(piece:MeshPiece,middle:bool)->bool {
+    bake_bound(piece) is .None && !(middle && !piece.morphs.is_empty())
+}
+
+priv fn level_baked(w:LevelWant)->bool {w.maps is .Some(_) || w.shell==.Some(true)}
+
+/// A second model.levels call can replace earlier maps. Copy only the
+/// streams still referenced by the original, finest pieces.
+priv fn level_original_maps(set:MeshSet)->(Vec<Vec<u8>>,u32) fails {pe_plugin.PluginError} {
+    let referenced=Vec.new<u32>()
+    for p in set.pieces {
+        let f=piece_finish(p,!set.maps.is_empty())
+        for slot in [f.texture,f.emissive_map,f.relief_map,f.layer_map,f.compressed_map,f.stretched_map] {
+            if slot is .Some(id) && !referenced.contains(id) {referenced.push(id)}
+        }
+    }
+    let before=Vec.new<Vec<u8>>()
+    let next=0u32
+    for stream in set.maps {
+        let spans=art.parse_material_stream(stream) catch {e=>fail pe_plugin.refused("bad_texture","Stored material stream: $e","{}")}
+        let keep=false
+        for span in spans {if referenced.contains(span.slot) {keep=true;break}}
+        if !keep {continue}
+        for span in spans {next=std.num.max(next,span.slot+1)}
+        before.push(stream.clone())
+    }
+    (move before,next)
+}
+
+/// At least 1.8 texels to a visible pixel at the level's nearest size.
+priv fn level_map_size(set:MeshSet,selected:[u64],pixel:f64,hint:u64)->u64 {
+    if hint!=0 {return hint}
+    let area=0.0
+    for i in selected {
+        let p=set.pieces[i]
+        for tri in p.triangles {
+            let a=p.positions[tri[0].to_u64()]
+            let b=p.positions[tri[1].to_u64()]
+            let c=p.positions[tri[2].to_u64()]
+            area+=DVec3.cross(b-a,c-a).length()*0.5
+        }
+    }
+    let need=(std.f64.sqrt(area/0.55)/kernel.max(pixel,1.0e-9)*1.8).to_u64()
+    if need<=512 {512} else if need<=1024 {1024} else {2048}
+}
+
+priv fn level_apply_maps(high:MeshSet,mut low:MeshSet,row:LodRow,want:LevelWant,middle:bool,body:[u64],mut packets:Vec<Vec<u8>>,
+                         mut next:u32,mut finishes:Vec<Option<art.Finish>>)->Option<LevelMaps> fails {pe_plugin.PluginError} {
+    let selected=Vec.new<u64>()
+    for i in 0..low.pieces.len() {
+        if low.pieces[i].triangles.is_empty() {continue}
+        if row.way=="shell" {
+            if i<body.len() && body[i]<body.len() {selected.push(i)}
+        } else if level_open(low.pieces[i],middle) {selected.push(i)}
+    }
+    if selected.is_empty() {return .None}
+    let bounds=low.bounds() ?? kernel.Bounds{min:DVec3.ZERO,max:DVec3.ONE}
+    let pixel=bounds.size().length()/std.num.max(row.good_to,1u64).to_f64()
+    let edge=level_map_size(low,selected,pixel,want.maps ?? 0u64)
+    let near=kernel.max(row.error*1.25,pixel).to_f32()
+    bake_unwrap(mut low,selected,edge)?
+    let detailed=mesh_rest(high)
+    let drawn=mesh_rest(low)
+    // Project within the same moving body and shader family. Objects
+    // that can move apart must never pick up paint from their neighbours.
+    for i in 0..high.pieces.len() {
+        let p=high.pieces[i]
+        let name=if row.way=="shell" && i<body.len() {"body${body[i]}"} else {
+            let shader=level_shading(p)
+            let node=p.node ?? high.rig.nodes.len()
+            let skin=p.skin ?? high.rig.skins.len()
+            "$node-$skin-$shader"
+        }
+        detailed.pieces[i].name=if row.way=="shell" || level_open(p,middle) {name.clone()} else {"fixed$i"}
+        drawn.pieces[i].name=move name
+    }
+    let source=bake_surface(detailed)
+    if row.way=="shell" && (for k in 0..body.len() {if body[k]<body.len() && level_clear(detailed.pieces[k]) {break true}} else {false}) {
+        source.behind=.Some(level_behind(detailed,source))
+    }
+    let dest=bake_surface(drawn)
+    let tiles=bake_tiles(high)?
+    let ask=BakeAsk{edge,fine:if edge<=512 {4} else {2},rays:64,far:source.size*0.2f32,near:source.size*0.01f32,
+                    maps:["normal","albedo","roughness","metallic","occlusion","emission"],files:[],apart:true,
+                    sky:false,thickness:false,curvature:false}
+    let cage=bake_cage(drawn,dest,detailed,source,true,.Some(near),.Some(near))
+    let sheet=bake_sheet(ask,detailed,source,tiles,drawn,dest,cage,drawn,[],selected)?
+    low.maps=[]
+    next=bake_dress(mut low,selected,sheet,next)?
+    for packet in low.maps {packets.push(packet.clone())}
+    low.maps=[]
+    for i in selected {finishes[i]=low.pieces[i].finish.clone()}
+    let t=sheet.tally
+    .Some(LevelMaps{texels:edge,texel:bake_metres(sheet.texel),filled:bake_ratio(t.filled,edge*edge),
+                    missed:bake_ratio(t.missed,t.rays),back:bake_ratio(t.back,t.rays)})
+}

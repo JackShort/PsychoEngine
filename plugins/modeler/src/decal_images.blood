@@ -1,0 +1,106 @@
+/// The recipe names pictures by path. An evaluated part names a specific
+/// edition of that picture, so two revisions can share a filename without
+/// inadvertently sharing the pixels.
+namespace pe_modeler
+
+priv fn decal_key(name:str,digest:str) -> str {
+    let end=std.num.min(12u64,digest.len())
+    "$name@${digest[0..end]}"
+}
+
+fn decal_names(mut doc:recipe.Doc,images:Map<str,str>) {
+    for i in 0..doc.parts.len() {
+        for j in 0..doc.parts[i].decals.len() {
+            let .Some(name)=doc.parts[i].decals[j].image else {continue}
+            if images.get_cloned(name) is .Some(digest) {
+                let key=decal_key(name,digest)
+                doc.parts[i].decals[j].image=.Some(move key)
+            }
+        }
+    }
+}
+
+fn decal_files(images:Map<str,str>,kept:Map<str,Kept>) -> Map<str,str> {
+    let known=Map.new<str,str>()
+    for i in 0..images.len() {
+        let digest=images.values_view()[i]
+        let _=known.insert(decal_key(images.keys_view()[i],digest),digest.clone())
+    }
+    for k in kept.values_view() {
+        for i in 0..k.images.len() {let _=known.insert(k.images.keys_view()[i].clone(),k.images.values_view()[i].clone())}
+    }
+    known
+}
+
+fn decal_pieces(record:Record,doc:recipe.Doc) -> Map<str,str> {
+    let known=decal_files(record.images,record.kept)
+    let found=Map.new<str,str>()
+    for part in doc.parts {
+        for decal in part.decals {
+            let .Some(path)=decal.image else {continue}
+            if known.get_cloned(path) is .Some(digest) {let _=found.insert(path.clone(),digest.clone())}
+        }
+    }
+    found
+}
+
+priv fn decal_changed(mut ctx:pe_plugin.AuthorCtx,name:str,digest:str) -> bool fails {pe_plugin.PluginError} {
+    match try ctx.script("model.image","decal",name) {
+        .Ok(current) => current!=digest
+        .Err(.Waiting) => fail pe_plugin.PluginError.Waiting
+        .Err(_) => false
+    }
+}
+
+fn decal_resolve(mut ctx:pe_plugin.AuthorCtx,mut doc:recipe.Doc,prior:Option<Record>,fresh:bool,
+    mut notices:Vec<str>) -> Map<str,str> fails {pe_plugin.PluginError} {
+    let images=Map.new<str,str>()
+    let stale=Vec.new<str>()
+    for part in doc.parts {
+        for decal in part.decals {
+            let .Some(name)=decal.image else {continue}
+            if images.contains(name) {continue}
+            if !fresh && prior is .Some(old) && old.images.get_cloned(name) is .Some(digest) {
+                if ctx.project_backed && decal_changed(mut ctx,name,digest)? {stale.push(name.clone())}
+                let _=images.insert(name.clone(),digest.clone())
+                continue
+            }
+            let digest=ctx.script("model.image","decal",name)?
+            let .Some(bytes)=ctx.stored(digest,"image")? else {
+                fail pe_plugin.refused("picture_missing","A decal shows $name, and the project has no such file.",
+                    "{\"fix\":\"Give a path from the project folder and put the PNG there first.\"}")
+            }
+            if bytes.len()>16u64*1024*1024 {
+                fail pe_plugin.refused("picture_too_large","$name exceeds 16 MiB.","{\"fix\":\"Save it smaller. 1024 pixels across is plenty for most decals.\"}")
+            }
+            let _=images.insert(name.clone(),ctx.keep("png",move bytes))
+        }
+    }
+    if !stale.is_empty() {
+        notices.push("${std.text.join(stale,", ")} changed since this recipe was given. The model keeps the old picture. Pass source or path to use the new one.")
+    }
+    decal_names(mut doc,images)
+    images
+}
+
+fn decal_bytes(mut ctx:pe_plugin.AuthorCtx,doc:recipe.Doc,images:Map<str,str>,kept:Map<str,Kept>)
+    -> std.BTreeMap<str,Vec<u8>> fails {pe_plugin.PluginError} {
+    let known=decal_files(images,kept)
+    let out=std.BTreeMap.new<str,Vec<u8>>()
+    for part in doc.parts {
+        for decal in part.decals {
+            let .Some(full)=decal.image else {continue}
+            if out.contains(full) {continue}
+            let digest=known.get_cloned(full) ?? (images.get_cloned(full) ?? "")
+            if !digest.is_empty() && ctx.stored(digest,"png")? is .Some(bytes) {
+                let _=out.insert(full.clone(),move bytes)
+                continue
+            }
+            let name=if full.len()>13 && full[full.len()-13..full.len()-12]=="@" {full[0..full.len()-13].clone()} else {full.clone()}
+            let why=Fields.new()
+            why.put("fix","Copy .engine/blobs or assets/data from where the model was built, or pass source or path to use $name as it is now.")
+            fail pe_plugin.refused("picture_lost","The stored copy of $name is missing from this project.",why.text())
+        }
+    }
+    out
+}

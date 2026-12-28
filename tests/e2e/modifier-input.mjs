@@ -26,14 +26,37 @@ const controls={move:false,actions:[
   {id:'chord',key:'Control+Shift+KeyJ'},{id:'plain',key:'KeyQ'},{id:'bind',key:'KeyR'}
 ]}
 const play={sdk:{version:1},state:{click:0,altClick:0,combo:0,chord:0,plain:0},controls}
-const script=`
-function step(f){
-  const s=f.state
-  for(const k of ['click','altClick','combo','chord','plain'])if(f.pressed[k])s[k]++
-  for(const e of f.uiEvents||[])if(e.kind==='pointer')s.flags=e.flags
-  return {ui:s}
+const script=`@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+    let click = cs.u64_or("click", 0u64) catch { _ => 0u64 }
+    let alt_click = cs.u64_or("altClick", 0u64) catch { _ => 0u64 }
+    let combo = cs.u64_or("combo", 0u64) catch { _ => 0u64 }
+    let chord = cs.u64_or("chord", 0u64) catch { _ => 0u64 }
+    let plain = cs.u64_or("plain", 0u64) catch { _ => 0u64 }
+    let flags_raw = std.text.from_utf8_lossy(cs.field("flags").raw() catch { _ => "null" })
+    let inp = ci.field("input") catch { _ => std.json.Cursor.new("{}") }
+    let pr = inp.field("pressed") catch { _ => std.json.Cursor.new("[]") }
+    while (pr.next_elem() catch { _ => .None }) is .Some(ev) {
+        let name = ev.as_str() catch { _ => "" }
+        if name == "click" { click += 1u64 }
+        else if name == "altClick" { alt_click += 1u64 }
+        else if name == "combo" { combo += 1u64 }
+        else if name == "chord" { chord += 1u64 }
+        else if name == "plain" { plain += 1u64 }
+    }
+    let ui_it = ci.field("uiEvents") catch { _ => std.json.Cursor.new("[]") }
+    while (ui_it.next_elem() catch { _ => .None }) is .Some(ev) {
+        let kind = ev.str_or("kind", "") catch { _ => "" }
+        if kind == "pointer" {
+            flags_raw = std.text.from_utf8_lossy(ev.field("flags").raw() catch { _ => "null" })
+        }
+    }
+    let st = "{\\"click\\":\${click},\\"altClick\\":\${alt_click},\\"combo\\":\${combo},\\"chord\\":\${chord},\\"plain\\":\${plain},\\"flags\\":\${flags_raw}}"
+    .Ok("{\\"state\\":\${st},\\"ui\\":\${st}}")
 }
-return {step}`
+`
 const ui={
   css:'screen{padding:12px;gap:8px}button{width:140px;height:40px;background:#283644;color:white}',
   jsx:`

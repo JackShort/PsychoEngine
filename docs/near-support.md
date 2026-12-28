@@ -6,23 +6,11 @@ An agent can request extra source faces on an eligible asset. Use this when a pr
 
 For an existing model or prototype, use `models.refinement` in `mode:"on"`. Read the prepared digest from `asset.inspect`. The following `script.run` body retains an existing custom refinement policy. It previews the change before applying it on the same revision.
 
-```js
-const base = ctx.revision
-const id = ctx.input.id
-const {asset} = await call("asset.inspect", {id, revision:base, verify:true})
-const previous = asset.settings?.clustered
-const prior = previous && typeof previous === "object" ? previous : {}
-const policy = {
-  base, id, digest:asset.digest, mode:"on",
-  settings:{...prior, contourSupport:true, nearSupportKiB:20}
+```venom
+@deterministic
+pub fn run(_s: str, _i: str) -> Result<str, str> {
+    .Ok(r#"{"calls":[{"op":"asset.inspect","args":{"id":"$input.id","revision":"$revision","verify":true}},{"op":"models.refinement","args":{"base":"$revision","id":"$input.id","digest":"$calls.0.asset.digest","mode":"on","settings":{"$spread":"$calls.0.asset.settings.clustered","contourSupport":true,"nearSupportKiB":20},"dryRun":true,"requestKey":"$task/preview"}},{"op":"models.refinement","when":"$calls.1.details.changed","args":{"base":"$revision","id":"$input.id","digest":"$calls.0.asset.digest","mode":"on","settings":{"$spread":"$calls.0.asset.settings.clustered","contourSupport":true,"nearSupportKiB":20},"requestKey":"$task/apply"}}],"return":{"revision":"$revision","details":"$last.details"}}"#)
 }
-const preview = await call("models.refinement", {
-  ...policy, dryRun:true, requestKey:ctx.task+"/preview"
-})
-if (!preview.details.changed) return preview
-return await call("models.refinement", {
-  ...policy, requestKey:ctx.task+"/apply"
-})
 ```
 
 `nearSupportKiB` accepts an integer from 0 through 32. It requests up to that many extra KiB of uncompressed vertices and indices per asset at build time. Omitting it or supplying zero leaves the earlier selection intact. Explicit mode replaces the whole policy. Preserve the other settings when editing one option. Use `mode:"auto"` without settings to remove an override, or restore the previous policy from the receipt. A prepared digest mismatch or invalid policy fails before mutation. Save changes and rebuild before inspecting results.

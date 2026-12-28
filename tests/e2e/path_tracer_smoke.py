@@ -25,24 +25,62 @@ FLUIDS = root / "plugins/fluids"
 SIZE = [640, 360]
 FIRE = dict(eye=[1.9, 1.25, 3], target=[0, .85, 0], fov=44)
 SMOKE = dict(eye=[3.6, 2.6, 6.4], target=[-.4, 1.2, 0], fov=44)
-PLUME = r"""
-const {source,on}=ctx.input
-const {plan}=await call("fluids.compile",{source})
-let {revision}=await call("fluids.configure",{base:ctx.revision,value:{},requestKey:ctx.task+"/plugin"})
-revision=(await call("scene.patch",{base:revision,requestKey:ctx.task+"/scene",ops:[
-  {op:"terrain.configure",value:{form:"flat",water:"dry"}},
-  {op:"game.set",field:"environment",value:{sun:[.7,.75,.1],clouds:0,fog:0,vegetation:0}},
-  {op:"game.set",field:"play",value:{sdk:{version:1},state:{calls:on?plan.calls:[]}}},
-  {op:"create",id:"slab",components:{Transform:{translation:[0,.02,0]},Visual:{kind:"box",size:[9,.04,7],color:"#b9b4a8"}}},
-  {op:"create",id:"post",components:{Transform:{translation:[-1.7,.6,-1.2]},Visual:{kind:"box",size:[.4,1.2,.4],color:"#a8402c"}}},
-  {op:"game.set",field:"rules",value:"game"},
-  {op:"script.set",id:"game",source:`return {step(f){
-    const m=f.plugin("fluids").methods
-    if(f.tick===1)for(const [i,c] of f.state.calls.entries())m[c.method]("init"+i,c.args)
-    return {state:f.state}
-  }}`}]})).revision
-return {revision}
+PLUME_GAME = """@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    let on = cs.bool_or("on", true) catch { _ => true }
+    if tick == 1u64 && on {
+        let buf = std.bytes.Bytes.with_capacity(512u64)
+        buf.push_str("{\\"state\\":${state},\\"pluginCommands\\":[")
+        let i = 0u64
+        let it = cs.field("calls") catch { _ => std.json.Cursor.new("[]") }
+        while (it.next_elem() catch { _ => .None }) is .Some(c) {
+            let meth = c.str_or("method", "") catch { _ => "" }
+            let args_raw = std.text.from_utf8_lossy(c.field("args").raw() catch { _ => "{}" })
+            if i > 0u64 { buf.push_str(",") }
+            buf.push_str("{\\"plugin\\":\\"fluids\\",\\"method\\":\\"${meth}\\",\\"key\\":\\"init${i}\\",\\"args\\":${args_raw}}")
+            i += 1u64
+        }
+        buf.push_str("]}")
+        return .Ok(buf.into_str_lossy())
+    }
+    .Ok("{\\"state\\":${state}}")
+}
 """
+PLUME = (
+    "@deterministic\n"
+    "pub fn run(_s: str, _i: str) -> Result<str, str> {\n"
+    "    .Ok(r##\""
+    + json.dumps(
+        {
+            "calls": [
+                {"op": "fluids.compile", "args": {"source": "$input.source"}},
+                {"op": "fluids.configure", "args": {"base": "$revision", "value": {}, "requestKey": "$task/plugin"}},
+                {
+                    "op": "scene.patch",
+                    "args": {
+                        "base": "$revision",
+                        "requestKey": "$task/scene",
+                        "ops": [
+                            {"op": "terrain.configure", "value": {"form": "flat", "water": "dry"}},
+                            {"op": "game.set", "field": "environment", "value": {"sun": [0.7, 0.75, 0.1], "clouds": 0, "fog": 0, "vegetation": 0}},
+                            {"op": "game.set", "field": "play", "value": {"sdk": {"version": 1}, "state": {"on": "$input.on", "calls": "$calls.0.plan.calls"}}},
+                            {"op": "create", "id": "slab", "components": {"Transform": {"translation": [0, 0.02, 0]}, "Visual": {"kind": "box", "size": [9, 0.04, 7], "color": "#b9b4a8"}}},
+                            {"op": "create", "id": "post", "components": {"Transform": {"translation": [-1.7, 0.6, -1.2]}, "Visual": {"kind": "box", "size": [0.4, 1.2, 0.4], "color": "#a8402c"}}},
+                            {"op": "game.set", "field": "rules", "value": "game"},
+                            {"op": "script.set", "id": "game", "source": PLUME_GAME},
+                        ],
+                    },
+                },
+            ],
+            "return": {"revision": "$revision"},
+        },
+        separators=(",", ":"),
+    )
+    + "\"##)\n}\n"
+)
 
 
 class Studio:
@@ -110,7 +148,15 @@ def campfire(engine, out):
         shutil.copy(got["videoPath"], out / "campfire-traced.webm")
     finally:
         s.client("session.close", requestKey="close")
-    told = got["pathTrace"][-1]
+    frames = got["pathTrace"]
+    assert len(frames) == 30, len(frames)
+    for frame in frames:
+        assert frame["samples"] == 16 and len(frame["points"]) == 3 and not frame["notTraced"], frame
+    # The plume rises through the probe then recedes. Replaying a single
+    # volume at every frame would still pass a last-frame color check.
+    radiance = [frame["points"][0]["rgb"][0] for frame in frames]
+    assert max(radiance[1:-1]) > 1.25 * max(radiance[0], radiance[-1]), radiance
+    told = frames[-1]
     flame, sky, ground = (p["rgb"] for p in told["points"])
     print("campfire", dict(flame=flame, sky=sky, ground=ground, notTraced=told["notTraced"]))
     assert not told["notTraced"], told["notTraced"]

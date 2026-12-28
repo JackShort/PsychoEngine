@@ -32,10 +32,17 @@ pub struct TextureRoom {
     pub tiles: u64
     /// The most layers of an array
     pub layers: u32
+    /// Largest 2D texture dimension supported by the card
+    pub max_tex_2d: u32 = 8192u32
 }
 
 pub fn TextureRoom.of(limits: PoolLimits, tier: QualityTier) -> TextureRoom {
-    TextureRoom { pool: limits.own[0u64], tiles: std.num.min(tier.virtual_budget(), limits.own[0u64]), layers: MOST_LAYERS }
+    TextureRoom {
+        pool: limits.own[0u64]
+        tiles: std.num.min(limits.tiles ?? tier.virtual_budget(), limits.own[0u64])
+        layers: MOST_LAYERS
+        max_tex_2d: 8192u32
+    }
 }
 
 /// Bytes of one pair of maps of each finer size
@@ -109,7 +116,7 @@ fn PairCursor.next(mut c: PairCursor, budget: u64) -> Option<PairRows> {
 }
 
 /// A packet that is on its way to the card. Its pair is taken until the last row is there.
-priv struct PairUpload { slot: u32, bank: u64, pair: u32, cursor: PairCursor, packet: Vec<u8> }
+priv struct PairUpload { slot: u32, bank: u64, pair: u32, cursor: PairCursor, total: u64, packet: Vec<u8> }
 
 pub struct TextureStore {
     pub format: art.BlockFormat
@@ -133,18 +140,24 @@ pub struct TextureStore {
     owners: [Vec<Option<u32>>; 2]
     pairs: Vec<u32>
     upload: Option<PairUpload> = .None
+    interrupted: Option<u32> = .None
     /// Whether some level once had no room for all. Its maps are then asked for again and again.
     ranked: bool
     /// Whether the shaders in use know finer maps
     known: bool = true
     rebind: bool = false
     changed: bool = false
+    coverage_changed: bool = false
     /// Slots whose finer maps cannot be had
     gone: Vec<bool>
     most: u32
     /// Bytes for tiles and for finer maps
     pub limits: [u64; 2]
     pub evictions: u64 = 0u64
+    /// Bounded virtual tile cache + feedback residency for 4K/8K materials
+    pub tiles: VirtualTiles
+    /// Fixed base-array + table bytes counted outside the streaming pool
+    pub base_bytes: u64
 }
 
 /// The arrays of a level, still empty. `compact` is for small devices, which have no finer maps.
@@ -159,6 +172,8 @@ pub fn TextureStore.new(mut k: Keeper, layers: [art.MaterialLayer], format: art.
     let desc = pe_gpu_abi.ImageDesc { width: edge, height: edge, layers: count, mips: 32u32 - std.u32.leading_zeros(edge), format: texture_format(stored), usage: STORED }
     let (color, seen) = k.seen(.Rest, "surface RGB + opacity", desc, pe_gpu_abi.VIEW_2D_ARRAY)?
     let (response, felt) = k.seen(.Rest, "normal roughness metal", desc, pe_gpu_abi.VIEW_2D_ARRAY)?
+    let tiles = VirtualTiles.new(mut k, layers, stored, limits[0u64], room.max_tex_2d)?
+    let base_bytes = 2u64 * (image_bytes(desc) ?? 0u64) + art.MAX_LAYERS * 16u64 + tiles.table_bytes()
     let plan = TexturePlan.new(layers, layout, limits[1u64], pair_bytes(stored), room.layers / 2u32)
     let links = Vec.filled<[u32; 2]>(art.MAX_LAYERS, [0u32; 2])
     for i in 0u64..layers.len() {
@@ -179,6 +194,7 @@ pub fn TextureStore.new(mut k: Keeper, layers: [art.MaterialLayer], format: art.
         rows: Vec.filled<[f32; 4]>(art.MAX_LAYERS, [0.0f32; 4]), base: Vec.filled<[f32; 4]>(art.MAX_LAYERS, [0.0f32; 4]), links: move links
         owners: [empty_places(plan.room[0u64]), empty_places(plan.room[1u64])], pairs: Vec.filled<u32>(art.MAX_LAYERS, 0u32), gone: Vec.filled<bool>(art.MAX_LAYERS, false)
         ranked: !plan.whole, layout: move layout, plan: move plan, most: room.layers / 2u32, limits
+        tiles: move tiles, base_bytes
     }
 }
 
@@ -187,13 +203,20 @@ priv fn empty_places(n: u32) -> Vec<Option<u32>> { Vec.filled<Option<u32>>(n.to_
 /// Whether surfaces of the level have finer maps.
 pub fn TextureStore.has_finer(s: TextureStore) -> bool { s.edge == TEXTURE_EDGE && s.layout.bytes > 0u64 }
 
+/// Whether any surface streams virtual tiles.
+pub fn TextureStore.has_tiles(s: TextureStore) -> bool { s.tiles.active() }
+
 /// What a shader reads that shows surfaces, without the sampler at 9 and the response at 11.
-fn TextureStore.entries(s: TextureStore, mut to: Vec<pe_gpu_abi.BindGroupEntry>) {
+/// Virtual tile bindings (`40..=43`) are included only when `tiles` is true (i.e. `signals.feedback`
+/// linked `material_virtual.wgsl` into the shader module).
+fn TextureStore.entries(s: TextureStore, tiles: bool, mut to: Vec<pe_gpu_abi.BindGroupEntry>) {
     to.push(view(10u32, s.seen[0u64]))
     to.push(whole(12u32, s.table))
-    if !s.has_finer() { return }
-    // Nothing reads an array that is not there yet, so any other stands in for it.
-    for i in 0u64..2u64 { to.push(view(35u32 + i.to_u32(), match s.banks[i] { .Some(b) => b.view, .None => s.seen[0u64] })) }
+    if s.has_finer() {
+        // Nothing reads an array that is not there yet, so any other stands in for it.
+        for i in 0u64..2u64 { to.push(view(35u32 + i.to_u32(), match s.banks[i] { .Some(b) => b.view, .None => s.seen[0u64] })) }
+    }
+    if tiles && s.has_tiles() { s.tiles.entries(mut to) }
 }
 
 /// Texels along a side of the finest maps that a slot has on the card, or 0
@@ -211,7 +234,7 @@ pub fn TextureStore.place_of(s: TextureStore, slot: u32, map: u64) -> (pe_gpu_ab
 priv fn bank_of(edge: u32) -> Option<u64> { if edge == 1024u32 { .Some(0u64) } else if edge == 2048u32 { .Some(1u64) } else { .None } }
 
 /// The row of a slot among the arrays that hold every surface, whichever maps it shows
-priv fn TextureStore.base_row(s: TextureStore, slot: u32) -> [f32; 4] {
+fn TextureStore.base_row(s: TextureStore, slot: u32) -> [f32; 4] {
     let i = slot.to_u64()
     if s.rows[i][0u64] > 512.0f32 { s.base[i] } else { s.rows[i] }
 }
@@ -277,6 +300,7 @@ pub fn TextureStore.install(mut s: TextureStore, mut k: Keeper, slot: u32, packe
             side = side / 2u32
         }
     }
+    s.coverage_changed = true
     s.set_base_row(slot, [edge.to_f32(), first.to_f32(), (head.flags & 255u32).to_f32(), s.edge.to_f32()])
     s.publish(mut k)?
 }
@@ -348,6 +372,22 @@ pub fn TextureStore.finer_bytes(s: TextureStore) -> u64 {
     let sum = 0u64
     for i in 0u64..2u64 { if !(s.banks[i] is .None) { sum += s.owners[i].len() * pair[i] } }
     sum
+}
+
+/// Bytes of the physical virtual tile cache currently allocated.
+pub fn TextureStore.tiles_bytes(s: TextureStore) -> u64 { s.tiles.cache_bytes() }
+
+/// Combined texture-pool evictions across virtual tiles and detail arrays.
+pub fn TextureStore.pool_evictions(s: TextureStore) -> u64 { s.tiles.evictions() + s.evictions }
+
+/// Combined surfaces/layers below wanted quality across virtual tiles and detail arrays.
+pub fn TextureStore.pool_below(s: TextureStore) -> u64 { s.tiles.below() + s.below() }
+
+/// Updates virtual tile residency & uploads staged tiles once per frame.
+pub fn TextureStore.update_tiles(mut s: TextureStore, mut k: Keeper) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+    let rebind = s.tiles.update(mut k)?
+    if rebind { s.rebind = true }
+    rebind
 }
 
 /// Whether some surface lost finer maps since the last call
@@ -449,7 +489,10 @@ priv fn TextureStore.cancel(mut s: TextureStore) {
 pub fn TextureStore.resize(mut s: TextureStore, mut k: Keeper, layers: [art.MaterialLayer], room: TextureRoom) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
     if s.edge != TEXTURE_EDGE { return false }
     s.limits = share_textures(layers, s.layout, s.format, room)
-    s.resize_finer(mut k, s.limits[1u64])?
+    let tiles_rebind = s.tiles.resize(mut k, s.limits[0u64])?
+    let finer_rebind = s.resize_finer(mut k, s.limits[1u64])?
+    s.rebind = s.rebind || tiles_rebind || finer_rebind
+    tiles_rebind || finer_rebind
 }
 
 /// The same for the finer maps alone.
@@ -462,6 +505,7 @@ pub fn TextureStore.resize_finer(mut s: TextureStore, mut k: Keeper, bytes: u64)
     s.plan.resize(s.layout, bytes, pair_bytes(s.format), s.most, halfway)
     if s.plan.room == before { return false }
     s.ranked = s.ranked || !s.plan.whole
+    if s.upload is .Some(p) && p.packet.is_empty() { s.interrupted = .Some(p.slot) }
     s.cancel()
     s.plan.assign(held.view_of())
     let old = s.banks
@@ -518,7 +562,13 @@ priv fn TextureStore.wants(s: TextureStore, slot: u32, edge: u32, flags: u32) ->
 /// Takes a packet with finer maps, which `step` then places part by part. Gives false if they are
 /// not wanted any more or have no room.
 pub fn TextureStore.offer(mut s: TextureStore, mut k: Keeper, slot: u32, edge: u32, move packet: Vec<u8>) -> bool fails { KeepError, pe_gpu_abi.AbiError, TextureError } {
-    let cursor = PairCursor.begin(packet.view_of(), packet.len(), slot, edge)?
+    let total = packet.len()
+    let cursor = PairCursor.begin(packet.view_of(), total, slot, edge)?
+    s.begin_pair(mut k, slot, total, move cursor, move packet)?
+}
+
+priv fn TextureStore.begin_pair(mut s: TextureStore, mut k: Keeper, slot: u32, total: u64, move cursor: PairCursor, move packet: Vec<u8>) -> bool fails { KeepError, pe_gpu_abi.AbiError, TextureError } {
+    let edge = cursor.edge
     if cursor.format.compressed() && cursor.format != s.format { fail .Unfit { slot } }
     if !s.wants(slot, edge, cursor.flags)? { return false }
     let .Some(bank) = bank_of(edge) else { fail .Unfit { slot } }
@@ -531,7 +581,8 @@ pub fn TextureStore.offer(mut s: TextureStore, mut k: Keeper, slot: u32, edge: u
         return false
     }
     let .Some(pair) = s.claim(mut k, bank, slot)? else { return false }
-    s.upload = .Some(PairUpload { slot, bank, pair, cursor: move cursor, packet: move packet })
+    s.interrupted = .None
+    s.upload = .Some(PairUpload { slot, bank, pair, cursor: move cursor, total, packet: move packet })
     true
 }
 
@@ -541,13 +592,59 @@ pub fn TextureStore.uploading(s: TextureStore) -> Option<u32> { match s.upload {
 /// Places up to `budget` bytes of the packet that `offer` took. A shader sees it when all of it is
 /// there. Gives false when nothing is left to do.
 pub fn TextureStore.step(mut s: TextureStore, mut k: Keeper, budget: u64) -> bool fails { pe_gpu_abi.AbiError } {
+    if s.upload is .Some(p) && p.packet.is_empty() { return true }
+    s.transfer(mut k, budget, [], 0u64)?
+}
+
+/// Keeps the transferred array in the browser. Each call supplies a single
+/// contiguous window at the cursor previously returned, including the packet
+/// header on the first call. Only whole strips of texels are ever published.
+pub fn TextureStore.material_slice(
+    mut s: TextureStore, mut k: Keeper, slot: u32, edge: u32, window: [u8],
+    total: u64, offset: u64,
+) -> Result<u32, str> {
+    if offset == 0u64 {
+        if total < art.PREPARED_HEADER_BYTES { return .Err("incomplete detail header") }
+        let cursor = PairCursor.begin(window, total, slot, edge) catch {
+            _ => return .Err("prepared detail does not match the requested slot and edge")
+        }
+        if cursor.format.compressed() && cursor.format != s.format { return .Err("incompatible detail format") }
+        if window.len() < std.num.min(total, cursor.at + TEXTURE_SLICE) { return .Err("incomplete detail window") }
+        let take = s.begin_pair(mut k, slot, total, move cursor, []) catch {
+            _ => return .Err("could not reserve detail maps for slot ${slot}")
+        }
+        if !take { return .Ok(0u32) }
+    } else if s.interrupted == .Some(slot) {
+        s.interrupted = .None
+        return .Ok(0u32)
+    }
+    {
+        let .Some(p) = s.upload else { return .Err("no matching detail upload in this material set") }
+        if p.slot != slot || p.cursor.edge != edge || !p.packet.is_empty() || (offset != 0u64 && offset != p.cursor.at) {
+            return .Err("stale or out-of-order detail upload")
+        }
+        if p.total != total {
+            s.cancel()
+            return .Err("detail buffer changed during upload")
+        }
+        if window.len() < std.num.min(total - offset, TEXTURE_SLICE) { return .Err("incomplete detail window") }
+    }
+    let more = s.transfer(mut k, TEXTURE_SLICE, window, offset) catch {
+        _ => return .Err("could not write detail rows for slot ${slot}")
+    }
+    if more && s.upload is .Some(p) { return .Ok(p.cursor.at.to_u32()) }
+    .Ok(0u32)
+}
+
+priv fn TextureStore.transfer(mut s: TextureStore, mut k: Keeper, budget: u64, window: [u8], offset: u64) -> bool fails { pe_gpu_abi.AbiError } {
     let .Some(p) = std.mem.take(mut s.upload) else { return false }
     let left = budget
     if s.banks[p.bank] is .Some(bank) {
         loop {
             let .Some(rows) = p.cursor.next(left) else { break }
             let level = std.u32.leading_zeros(rows.side) - std.u32.leading_zeros(p.cursor.edge)
-            s.write(mut k, bank.image, level, 2u32 * p.pair + rows.map, rows, p.packet.view_of()[rows.from..rows.to], p.cursor.format.compressed())?
+            let data = if p.packet.is_empty() { window[(rows.from - offset)..(rows.to - offset)] } else { p.packet.view_of()[rows.from..rows.to] }
+            s.write(mut k, bank.image, level, 2u32 * p.pair + rows.map, rows, data, p.cursor.format.compressed())?
             left -= rows.to - rows.from
         }
     }
@@ -560,6 +657,7 @@ pub fn TextureStore.step(mut s: TextureStore, mut k: Keeper, budget: u64) -> boo
         .Some(old) => { s.owners[old][s.pairs[i].to_u64()] = .None }
         .None => { s.base[i] = s.rows[i] }
     }
+    s.coverage_changed = true
     s.pairs[i] = p.pair
     s.rows[i] = pair_row(p.pair, p.cursor.edge, p.cursor.flags)
     s.publish(mut k)?
@@ -647,7 +745,10 @@ pub fn TextureStore.inherit(mut s: TextureStore, mut k: Keeper, from: TextureSto
 }
 
 /// Makes the groups again that name arrays of textures, if one of these is another.
-fn Painter.follow_textures(mut t: Painter, mut k: Keeper) fails { ShaderError, pe_gpu_abi.AbiError } {
+fn Painter.follow_textures(mut t: Painter, mut k: Keeper) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    let _ = t.wear.update_tiles(mut k)?
+    let changed = t.wear.take_changed()
+    if std.mem.replace(mut t.wear.coverage_changed, false) || changed { t.invalidate_shadow_maps() }
     if t.wear.take_rebind() { t.wear_again(mut k)? }
 }
 
@@ -655,7 +756,7 @@ fn Painter.follow_textures(mut t: Painter, mut k: Keeper) fails { ShaderError, p
 fn Textures.on_card(t: Textures, mut k: Keeper, tier: QualityTier) -> TextureStore fails { KeepError, pe_gpu_abi.AbiError, TextureError } {
     let layers = [t.all[i].layer.clone() for i in 0u64..t.all.len()]
     let s = TextureStore.new(mut k, layers.view_of(), t.format, tier.is_compact(), TextureRoom.of(k.limits, tier))?
-    for i in 0u64..t.all.len() { s.install(mut k, t.all[i].layer.slot, t.all[i].packet.view_of())? }
+    for i in 0u64..t.all.len() { if !t.all[i].pending { s.install(mut k, t.all[i].layer.slot, t.all[i].packet.view_of())? } }
     move s
 }
 
@@ -664,15 +765,19 @@ fn worn_of(reads: [pe_gpu_abi.BindGroupEntry]) -> Vec<pe_gpu_abi.BindGroupEntry>
     let out = Vec.new<pe_gpu_abi.BindGroupEntry>()
     for i in 0u64..reads.len() {
         let at = reads[i].binding
-        if at == 9u32 || at == 10u32 || at == 12u32 || at == 35u32 || at == 36u32 { out.push(reads[i]) }
+        if at == 9u32 || at == 10u32 || at == 12u32 || at == 35u32 || at == 36u32
+            || at == 40u32 || at == 41u32 || at == 42u32 || at == 43u32
+        {
+            out.push(reads[i])
+        }
     }
     out
 }
 
 /// Makes the groups again that name arrays of textures, after one of these is another.
-priv fn Painter.wear_again(mut t: Painter, mut k: Keeper) fails { ShaderError, pe_gpu_abi.AbiError } {
+fn Painter.wear_again(mut t: Painter, mut k: Keeper) fails { ShaderError, pe_gpu_abi.AbiError } {
     let now = Vec.new<pe_gpu_abi.BindGroupEntry>()
-    t.wear.entries(mut now)
+    t.wear.entries(t.signals.feedback, mut now)
     for i in 0u64..t.reads.len() {
         for j in 0u64..now.len() { if t.reads[i].binding == now[j].binding { t.reads[i] = now[j] } }
     }
@@ -683,6 +788,7 @@ priv fn Painter.wear_again(mut t: Painter, mut k: Keeper) fails { ShaderError, p
     t.rebind_particles(mut k)?
     t.casters.wear(mut k, t.light, t.frame, t.crowd, worn.view_of())?
     worn.push(whole(0u32, t.frame))
+    if t.signals.feedback { worn.push(whole(29u32, t.light.lamps.cells)) }
     k.let_go([t.coverage.1.lease])
     t.coverage.1 = k.dev.create_bind_group(t.coverage.0.id, auto, 0u32, worn.view_of())?
     if t.pierced is .Some((pierced, group)) {

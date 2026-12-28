@@ -73,6 +73,30 @@ test "levels keep lists short where the fixed grid was too small" {
     assert c.lookup(pe_math.vec3(200.0f32, 0.0f32, 0.0f32)).contains(22u32)
 }
 
+test "compact can light a long street without folding lamps into the same edge cell" {
+    let lamps: Vec<FroxelLight> = [grid_lamp(70.0f32 + i.to_f32() * 6.0f32, 3.0f32, (i % 3u64).to_f32() * 4.0f32, 7.0f32) for i in 0u64..150u64]
+    let c = LightClusters.new()
+    let base = ClusterLayout.for_view(true, true, false)
+    assert base == ClusterLayout.new(true, true)
+    assert base.height_slices() == 1u64
+    c.build(base, pe_math.Vec3.zero(), base.height_slices(), lamps.view_of())
+    assert !c.omitted.is_empty()
+    let wide = ClusterLayout.for_view(true, true, true)
+    assert wide.extent() == 2048.0f32 && wide.height_slices() == 4u64
+    for focus in [pe_math.vec3(0.0f32, 0.0f32, 0.0f32), pe_math.vec3(180.0f32, 31.0f32, -20.0f32), pe_math.vec3(575.0f32, 62.0f32, 135.0f32)] {
+        c.build(wide, focus, wide.height_slices(), lamps.view_of())
+        assert c.overflow == 0u32
+        assert c.fits(wide, focus, wide.height_slices())
+        assert !c.fits(base, focus, base.height_slices())
+        for i in 0u64..lamps.len() {
+            let l = lamps[i]
+            assert c.lookup(pe_math.vec3(l.x, l.y, l.z)).contains(i.to_u32())
+        }
+    }
+    assert ClusterLayout.for_view(true, false, true) == ClusterLayout.new(true, false)
+    assert ClusterLayout.for_view(false, true, true) == ClusterLayout.new(false, true)
+}
+
 test "a wide field of lamps gives short lists and a crowd of large ones loses none" {
     let dice = pe_math.Dice.new(3u32)
     let zero = pe_math.Vec3.zero()
@@ -199,4 +223,36 @@ test "a full cell keeps the lamps that give its middle the most light" {
     assert found.len() == 255u64 && c.overflow == 45u32
     for bright in 260u32..300u32 { assert found.contains(bright) }
     assert c.words.len() <= CLUSTER_WORDS
+}
+
+test "cluster reports count active shadow modes, fallback lamps, proxy budgets and dense overlap" {
+    let lamps = [
+        art.RadianceLight.point(pe_math.vec3(i.to_f32() * 0.5f32, 2.0f32, 0.0f32), 5.0f32, pe_math.Vec3.one(), 200.0f32, 0.0f32)
+        for i in 0u64..9u64
+    ]
+    let rows = [FroxelLight.of(lamps[i]) for i in 0u64..9u64]
+    let c = grid_of(fine(), pe_math.Vec3.zero(), 1u64, rows.view_of())
+    let active = [true, true, true, true, true, true, true, true, false]
+    let report = |modes: [u8], maps: bool, fallback: [bool]| -> str {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        c.write_shadow_telemetry(mut w, modes, active, maps, fallback, 6381u64, 24972u64, true)
+        w.end_object()
+        w.finish()
+    }
+    let modes = [0u8, 0u8, 0u8, 0u8, 0u8, 2u8, 2u8, 1u8, 0u8]
+    let dense = report(modes, true, [])
+    assert dense.contains("\"proxyTraced\":5") && dense.contains("\"unshadowed\":2")
+    assert dense.contains("\"mapped\":1") && dense.contains("\"mappedFallback\":0")
+    assert dense.contains("\"maxTracedLightsPerCell\":5") && dense.contains("\"status\":\"warn\"")
+    assert dense.contains("24972-row mesh BVH")
+    let clean = report([2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 1u8, 0u8], true, [])
+    assert clean.contains("\"unshadowed\":7") && clean.contains("\"proxyTraced\":0")
+    assert clean.contains("\"maxTracedLightsPerCell\":0") && clean.contains("\"status\":\"ok\"")
+    let limited = report([3u8, 3u8, 0u8, 3u8, 0u8, 2u8, 2u8, 1u8, 0u8], false, [])
+    assert limited.contains("\"proxyTraced\":5") && limited.contains("\"meshTraced\":2")
+    assert limited.contains("\"proxyOnlyBudgeted\":3") && limited.contains("\"mappedFallback\":1")
+    assert limited.contains("\"maxTracedLightsPerCell\":6")
+    let pending = report(modes, true, [false, false, false, false, false, false, false, true])
+    assert pending.contains("\"mappedFallback\":1") && pending.contains("\"maxTracedLightsPerCell\":6")
 }

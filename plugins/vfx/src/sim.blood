@@ -1,7 +1,7 @@
 /// Native Tier-1 deterministic VFX simulation (`VfxState`, `VfxSimPlugin: pe_plugin.SimPlugin`,
 /// `PluginState` with byte-exact `b"PEVX"` v2 snapshots, `LightFeed`, `@world_coord`
 /// `shift_frame(delta)`, `WaterField` / `AtmosphereField` / `PoseProvider` coupling,
-/// and all 29 Psychoscript runtime methods).
+/// and all 29 script runtime methods).
 /// 1:1 port of `plugins/vfx/src/sim.rs` (`f51dca77f`).
 /// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
 namespace pe_vfx
@@ -60,6 +60,57 @@ pub fn VfxState.effective_slots(s: VfxState) -> u64 {
     let b = s.budgets.max_slots
     let m = if a > b { a } else { b }
     if m > 1u32 { m.to_u64() } else { 1u64 }
+}
+
+/// Deep independent copy of `VfxState` for deterministic world checkpoints, `fork`, and `seek`.
+pub fn VfxState.duplicate(s: VfxState) -> VfxState {
+    let en = Vec.with_capacity<str>(s.emitter_names.len())
+    for i in 0u64..s.emitter_names.len() { en.push(s.emitter_names[i].clone()) }
+    let ps = pe_codec.SortedMap.new<u32>()
+    let pks = s.param_slots.keys_cloned()
+    for i in 0u64..pks.len() {
+        if s.param_slots.get_cloned(pks[i]) is .Some(v) { let _ = ps.insert(pks[i].clone(), v) }
+    }
+    let ek = pe_codec.SortedMap.new<str>()
+    let eks = s.entity_keys.keys_cloned()
+    for i in 0u64..eks.len() {
+        if s.entity_keys.get_cloned(eks[i]) is .Some(v) { let _ = ek.insert(eks[i].clone(), move v) }
+    }
+    let et = pe_codec.SortedMap.new<EntityTransform>()
+    let ets = s.entity_transforms.keys_cloned()
+    for i in 0u64..ets.len() {
+        if s.entity_transforms.get_cloned(ets[i]) is .Some(v) { let _ = et.insert(ets[i].clone(), v) }
+    }
+    VfxState {
+        tick: s.tick
+        world_seed: s.world_seed
+        config_hash: s.config_hash
+        budgets: s.budgets
+        plan: s.plan.duplicate()
+        previous_plan: match s.previous_plan { .Some(p) => .Some(p.duplicate()), .None => .None }
+        presentation_code: s.presentation_code.clone()
+        surfaces_table: s.surfaces_table.clone()
+        bank: s.bank.duplicate()
+        emitter_names: move en
+        param_slots: move ps
+        entity_keys: move ek
+        entity_transforms: move et
+        runtime: s.runtime.duplicate()
+        world_anchor: VfxWorldAnchor {
+            frame: s.world_anchor.frame
+            primary_instance: s.world_anchor.primary_instance
+            primary_particle: s.world_anchor.primary_particle
+            primary_light: s.world_anchor.primary_light
+            live_instances: s.world_anchor.live_instances
+            live_particles: s.world_anchor.live_particles
+        }
+        prior_lamps: s.prior_lamps.clone()
+        active_lights: s.active_lights.clone()
+        packed_rows: s.packed_rows.clone()
+        packed_extras: s.packed_extras.clone()
+        packed_veils: s.packed_veils.clone()
+        packed_display: s.packed_display.clone()
+    }
 }
 
 pub fn VfxState.sync_world_anchor(mut s: VfxState) {
@@ -446,8 +497,8 @@ priv fn quat_to_axes(q_in: [f32; 4], scale: [f32; 3]) -> [[f32; 3]; 3] {
     [[ax.x, ax.y, ax.z], [ay.x, ay.y, ay.z], [az.x, az.y, az.z]]
 }
 
-impl VfxEnvironment for VfxWorldEnv {
-    fn anchor(mut e: VfxWorldEnv, owner: u32, socket: Socket) -> Result<Anchor, u32> {
+impl VfxEnvironment<()> for VfxWorldEnv {
+    fn anchor(mut e: VfxWorldEnv, _ctx: (), owner: u32, socket: Socket) -> Result<Anchor, u32> {
         let k = "${owner}"
         let .Some(id) = e.entity_keys.get_cloned(k) else { return .Err(STATUS_MISSING) }
         let .Some(tr) = e.entity_transforms.get_cloned(id) else { return .Err(STATUS_MISSING) }
@@ -457,7 +508,7 @@ impl VfxEnvironment for VfxWorldEnv {
 
     fn pose_tick(e: VfxWorldEnv) -> Option<u32> { .Some(e.tick) }
 
-    fn terrain(mut e: VfxWorldEnv, _previous: [f32; 3], position: [f32; 3]) -> Option<Surface> {
+    fn terrain(mut e: VfxWorldEnv, _ctx: (), _previous: [f32; 3], position: [f32; 3]) -> Option<Surface> {
         let .Some(h) = e.terrain_plane_y else { return .None }
         .Some(Surface {
             tick: e.tick, wet: 1u32, point: [position[0u64], h, position[2u64]],
@@ -465,7 +516,7 @@ impl VfxEnvironment for VfxWorldEnv {
         })
     }
 
-    fn sweep(mut e: VfxWorldEnv, previous: [f32; 3], current: [f32; 3], rule: PlanModule, _owner: u32) -> Option<Surface> {
+    fn sweep(mut e: VfxWorldEnv, _ctx: (), previous: [f32; 3], current: [f32; 3], rule: PlanModule, _owner: u32) -> Option<Surface> {
         if e.casts_submitted >= e.max_casts {
             e.casts_denied = sat_add_u32(e.casts_denied, 1u32)
             return .None
@@ -491,7 +542,7 @@ impl VfxEnvironment for VfxWorldEnv {
         .Some(Surface { tick: e.tick, wet: 0u32, point: [0.0f32; 3], normal: [0.0f32; 3], velocity: [0.0f32; 3] })
     }
 
-    fn wind(mut e: VfxWorldEnv, _position: [f32; 3]) -> Option<[f32; 3]> {
+    fn wind(mut e: VfxWorldEnv, _ctx: (), _position: [f32; 3]) -> Option<[f32; 3]> {
         e.wind_override
     }
 
@@ -535,19 +586,36 @@ pub fn step_with_atmosphere<A: pe_plugin.AtmosphereField>(
     s.step_tick_env(tick, mut env)?
 }
 
-pub fn VfxState.step_tick_env<E: VfxEnvironment>(mut s: VfxState, tick: u32, mut env: E) fails { pe_plugin.PluginError } {
+pub fn VfxState.step_tick_env_ctx<C, E: VfxEnvironment<C>>(mut s: VfxState, tick: u32, mut env: E, ctx: C) fails { pe_plugin.PluginError } {
     let emitted = Vec.new<RankedLamp>()
     let _ = s.runtime.collect_lamps(s.plan, mut emitted)
-    let prior = Vec.with_capacity<PriorLamp>(emitted.len())
+    let ranked = Vec.with_capacity<(u64, u32, f32)>(emitted.len())
     for i in 0u64..emitted.len() {
-        prior.push(PriorLamp { id: emitted[i].particle.id, lumens: emitted[i].spec.lumens * emitted[i].particle.tint[3u64] })
+        ranked.push((emitted[i].rank, emitted[i].particle.id, emitted[i].spec.lumens * emitted[i].particle.tint[3u64]))
     }
-    s.runtime.step(s.plan, tick, mut env)
+    let ri: u64 = 1u64
+    while ri < ranked.len() {
+        let rj: u64 = ri
+        while rj > 0u64 && ranked[rj - 1u64].0 > ranked[rj].0 {
+            ranked.swap(rj - 1u64, rj)
+            rj -= 1u64
+        }
+        ri += 1u64
+    }
+    let prior = Vec.with_capacity<PriorLamp>(ranked.len())
+    for i in 0u64..ranked.len() {
+        prior.push(PriorLamp { id: ranked[i].1, lumens: ranked[i].2 })
+    }
+    s.runtime.step_ctx(s.plan, tick, mut env, ctx)
     if s.runtime.fault != 0u32 {
         fail pe_plugin.PluginError.ValidationFailed { reason: "pe-vfx runtime fault code ${s.runtime.fault}" }
     }
     s.tick = tick
     s.rebuild_derived_outputs(prior.view_of())
+}
+
+pub fn VfxState.step_tick_env<E: VfxEnvironment<()>>(mut s: VfxState, tick: u32, mut env: E) fails { pe_plugin.PluginError } {
+    s.step_tick_env_ctx(tick, mut env, ())?
 }
 
 // ============================================================================
@@ -609,7 +677,7 @@ impl pe_plugin.SimPlugin<VfxState> for VfxSimPlugin {
 }
 
 // ============================================================================
-// All 29 Psychoscript Runtime Methods (21 Commands + 8 Queries)
+// All 29 Script Runtime Methods (21 Commands + 8 Queries)
 // ============================================================================
 
 pub fn vfx_script_method_names() -> Vec<str> {
@@ -762,7 +830,7 @@ priv fn tr_report_to_json(r: TransitionReport) -> std.json.Value {
     o.build()
 }
 
-/// Executes any of the 8 Psychoscript runtime queries on `VfxState` (1:1 parity with `sim.rs`).
+/// Executes any of the 8 script runtime queries on `VfxState` (1:1 parity with `sim.rs`).
 pub fn vfx_script_query(s: VfxState, method: str, args: std.json.Value) -> std.json.Value fails { VfxError } {
     let p = s.plan
     let rt = s.runtime
@@ -927,8 +995,15 @@ pub fn vfx_script_query(s: VfxState, method: str, args: std.json.Value) -> std.j
     fail vfx_err("pe-vfx: unknown script query '${method}'")
 }
 
-/// Executes any of the 21 Psychoscript runtime commands on `VfxState` (1:1 parity with `sim.rs`).
-pub fn vfx_script_command(mut s: VfxState, method: str, args: std.json.Value) -> std.json.Value fails { VfxError } {
+/// Executes any of the 21 script runtime commands on `VfxState` against a caller-provided
+/// `VfxEnvironment<C>` and borrowed context `ctx` (resolving live transforms, animated sockets, and skins).
+pub fn vfx_script_command_with_env_ctx<C, E: VfxEnvironment<C>>(
+    mut s: VfxState,
+    method: str,
+    args: std.json.Value,
+    mut env: E,
+    ctx: C,
+) -> std.json.Value fails { VfxError } {
     if method == "reconfigure" {
         let doc = if jget(args, "effect") is .Some(eff) {
             eff
@@ -946,8 +1021,11 @@ pub fn vfx_script_command(mut s: VfxState, method: str, args: std.json.Value) ->
     }
     if method == "startPriority" {
         let owner = sarg_u32(args, "owner")
-        if owner != 0u32 && !s.entity_keys.contains("${owner}") {
-            return reply_to_json(Reply { status: STATUS_MISSING, handle: 0u32 })
+        if owner != 0u32 {
+            let check = VfxEnvironment.anchor(mut env, ctx, owner, Socket.default())
+            if check is .Err(_) && !s.entity_keys.contains("${owner}") {
+                return reply_to_json(Reply { status: STATUS_MISSING, handle: 0u32 })
+            }
         }
         let .Some(ov) = sarg_param_overrides(args) else {
             return reply_to_json(Reply { status: STATUS_REJECTED, handle: 0u32 })
@@ -960,8 +1038,11 @@ pub fn vfx_script_command(mut s: VfxState, method: str, args: std.json.Value) ->
     if method == "play" || method == "playSet" || method == "start" || method == "startSet" {
         let effect = if method == "start" || method == "startSet" { sarg_u32(args, "effect") } else { 0u32 }
         let owner = sarg_u32(args, "owner")
-        if owner != 0u32 && !s.entity_keys.contains("${owner}") {
-            return reply_to_json(Reply { status: STATUS_MISSING, handle: 0u32 })
+        if owner != 0u32 {
+            let check = VfxEnvironment.anchor(mut env, ctx, owner, Socket.default())
+            if check is .Err(_) && !s.entity_keys.contains("${owner}") {
+                return reply_to_json(Reply { status: STATUS_MISSING, handle: 0u32 })
+            }
         }
         if method == "playSet" || method == "startSet" {
             let .Some(ov) = sarg_param_overrides(args) else {
@@ -1014,8 +1095,7 @@ pub fn vfx_script_command(mut s: VfxState, method: str, args: std.json.Value) ->
         if owner == 0u32 || sock.part == 0u32 || !sk.valid() {
             return reply_to_json(Reply { status: STATUS_REJECTED, handle: 0u32 })
         }
-        let env = VfxWorldEnv.from_state(s, s.tick)
-        if attachment_sample(mut env, owner, sock, sk) is .Err(code) {
+        if attachment_sample_ctx(mut env, ctx, owner, sock, sk) is .Err(code) {
             let o = JObj.new()
             o.put("status", ju32(STATUS_MISSING)); o.put("handle", ju32(h)); o.put("attachmentStatus", ju32(code))
             return o.build()
@@ -1033,8 +1113,7 @@ pub fn vfx_script_command(mut s: VfxState, method: str, args: std.json.Value) ->
         if owner == 0u32 || (method == "socket" && sock.part == 0u32) {
             return reply_to_json(Reply { status: STATUS_REJECTED, handle: 0u32 })
         }
-        let env = VfxWorldEnv.from_state(s, s.tick)
-        if VfxEnvironment.anchor(mut env, owner, sock) is .Err(code) {
+        if VfxEnvironment.anchor(mut env, ctx, owner, sock) is .Err(code) {
             let o = JObj.new()
             o.put("status", ju32(STATUS_MISSING)); o.put("handle", ju32(h)); o.put("attachmentStatus", ju32(code))
             return o.build()
@@ -1053,4 +1132,10 @@ pub fn vfx_script_command(mut s: VfxState, method: str, args: std.json.Value) ->
         }))
     }
     fail vfx_err("pe-vfx: unknown script command '${method}'")
+}
+
+/// Executes any of the 21 script runtime commands on `VfxState` using its standalone `VfxWorldEnv`.
+pub fn vfx_script_command(mut s: VfxState, method: str, args: std.json.Value) -> std.json.Value fails { VfxError } {
+    let env = VfxWorldEnv.from_state(s, s.tick)
+    vfx_script_command_with_env_ctx(mut s, method, args, mut env, ())?
 }

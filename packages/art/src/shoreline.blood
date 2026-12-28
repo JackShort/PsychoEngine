@@ -1,0 +1,68 @@
+/// A static water provider for the landscape. A custom build that omits
+/// water plugins still honours the terrain's own shoreline.
+namespace art
+
+struct Shoreline<S> {
+    service: S
+    level: f32
+    active: bool
+}
+
+priv fn shore<S: world.PluginServices>(p: world.Project, move service: S) -> Shoreline<S> {
+    let active = world.PluginServices.has_water(service)
+    Shoreline { service: move service, level: p.game.environment.water_y, active }
+}
+
+impl<S: world.PluginServices> LandscapeWater for Shoreline<S> {
+    fn bank(w: Shoreline<S>, t: world.Terrain, x: f32, z: f32) -> f32 {
+        if w.active { return world.PluginServices.water_bank(w.service, x, z) }
+        t.bank(x, z, w.level)
+    }
+
+    fn sand_fraction(w: Shoreline<S>, t: world.Terrain, x: f32, z: f32, height: f32, noise: f32) -> f32 {
+        if w.active { return world.PluginServices.water_sand_fraction(w.service, x, z, height, noise) }
+        t.sand(height, w.level, noise)
+    }
+}
+
+pub fn cook_in_water<S: world.PluginServices>(
+    p: world.Project, sources: pe_codec.SortedMap<Result<Vec<u8>, str>>, move service: S,
+    patch: Option<CellTerrainPatch>, move looks: Option<StreamCellLooks>,
+    library: world.MaterialLibrary = world.MaterialLibrary {},
+) -> CookedScene fails { ArtError } {
+    let water = shore(p, move service)
+    cook_scene_core(p, sources, patch, move looks, library, water)?
+}
+
+/// In a sealed pack the renderer appends finite terrain after loading the
+/// authored foundation. It can then choose compact or full density without
+/// duplicating generated ground in the archive and its ray hierarchy.
+pub fn cook_player_scene<S: world.PluginServices>(
+    p: world.Project, sources: pe_codec.SortedMap<Result<Vec<u8>, str>>, move service: S,
+    patch: Option<CellTerrainPatch>, move looks: Option<StreamCellLooks>,
+    library: world.MaterialLibrary = world.MaterialLibrary {},
+) -> CookedScene fails { ArtError } {
+    let water = shore(p, move service)
+    cook_scene_core(p, sources, patch, move looks, library, water, true)?
+}
+
+pub fn landscape_in_water<S: world.PluginServices>(
+    project: world.Project, compact: bool, mut prototypes: Vec<Prototype>, patch: Option<CellTerrainPatch>, move service: S,
+) -> Geometry {
+    let water = shore(project, move service)
+    let land = landscape_at_water(project, compact, mut prototypes, patch, water)
+    let terrain = project.game.terrain_or_default()
+    if patch is .None && terrain.form != .Void && terrain.water == .River {
+        let river = landscape_river_ribbon(project.game.environment.water_y, 0x2a6a82u32, 48u32, 8u32)
+        land.add(river, 1004u32, 0u32, SCENE_FIXED, 0u32)
+    }
+    move land
+}
+
+pub fn fixed_in_water<S: world.PluginServices>(
+    p: world.Project, sources: pe_codec.SortedMap<Result<Vec<u8>, str>>, native: bool, move service: S,
+    compact: Option<bool> = .None,
+) -> FixedScenery fails { ArtError } {
+    let water = shore(p, move service)
+    make_fixed_scenery(p, sources, native, water, compact)?
+}

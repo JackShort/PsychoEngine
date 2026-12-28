@@ -1,0 +1,135 @@
+/// Inspect the public f32 collider, independently of its generating planes.
+namespace pe_destruction
+
+priv fn shape_field(data: std.json.Value, path: [str]) -> std.json.Value fails { DestructionError } {
+    let node = jclone(data)
+    for name in path {
+        let .Some(child) = jget(node, name) else { fail destr_err("missing ${name}") }
+        node = move child
+    }
+    move node
+}
+
+priv fn prove_cut_shape(shape: std.json.Value) -> () needs { std.test.Asserts } fails { DestructionError } {
+    assert jget_str(shape, "type") == .Some("convex")
+    let .Some(.List { items: vertices }) = shape.get_view("vertices") else { fail destr_err("missing vertices") }
+    let .Some(.List { items: triangles }) = shape.get_view("triangles") else { fail destr_err("missing triangles") }
+    let pts = Vec.with_capacity<[f64; 3]>(vertices.len())
+    for i in 0u64..vertices.len() {
+        let p = cook_vec3(vertices[i], "vertex", -1e4f64, 1e4f64)?
+        pts.push([p[0u64].to_f32().to_f64(), p[1u64].to_f32().to_f64(), p[2u64].to_f32().to_f64()])
+    }
+    assert pts.len() <= 256u64 && pts.len() >= 4u64
+    let volume = 0.0f64
+    let edges = std.Set.new<u64>()
+    let kept = std.Set.new<u64>()
+    for i in 0u64..triangles.len() {
+        let .List { items: face } = triangles[i] else { fail destr_err("expected triangle") }
+        assert face.len() == 3u64
+        let ids = [0u64, 0u64, 0u64]
+        for k in 0u64..3u64 {
+            ids[k] = face[k].as_u64() ?? pts.len()
+            assert ids[k] < pts.len()
+            let _ = kept.insert(ids[k])
+        }
+        let a = pts[ids[0u64]]
+        let b = pts[ids[1u64]]
+        let c = pts[ids[2u64]]
+        let n = v64_unit(v64_cross(v64_sub(b,a), v64_sub(c,a)))?
+        for p in pts { assert v64_dot(n, v64_sub(p, a)) <= 2e-5f64 }
+        volume += v64_dot(a, v64_cross(b,c)) / 6.0f64
+        for k in 0u64..3u64 {
+            let edge = ids[k] * 256u64 + ids[(k + 1u64) % 3u64]
+            assert !edges.contains(edge)
+            let _ = edges.insert(edge)
+        }
+    }
+    assert volume > 0.0f64 && kept.len() == pts.len()
+    for i in 0u64..pts.len() {
+        for j in 0u64..pts.len() {
+            if edges.contains(i * 256u64 + j) { assert edges.contains(j * 256u64 + i) }
+        }
+    }
+}
+
+priv fn compile_cut_pattern(pattern: str, mode: str) -> std.json.Value fails { DestructionError } {
+    let source = cook_solid_example()?
+    jset(mut source, "pattern", parse_json_str(pattern)?)
+    jset(mut source, "collision", jstr(mode))
+    let request = JObj.new()
+    request.put("source", move source)
+    cook_handle("compileSolid", request.build())?
+}
+
+test "cut solid sends the same closed convex collider to every owner and the probe" {
+    let args = parse_json_str(r#"{"ops":[{"op":"add","path":"/collision","value":"convex"}]}"#)?
+    let response = cook_handle("compileSolid", args)?
+    assert shape_field(response, ["collision", "box"])?.as_u64() == .Some(0u64)
+    let products = shape_field(response, ["products"])?
+    let .Object { keys, values } = shape_field(products, ["binding", "actors"])? else { assert false; return }
+    let .List { items } = shape_field(products, ["probe", "entities"])? else { assert false; return }
+    assert keys.len() == 9u64
+    for i in 0u64..keys.len() {
+        let shape = shape_field(values[i], ["body", "shape"])?
+        prove_cut_shape(shape)?
+        let matched = false
+        for j in 0u64..items.len() {
+            if jget_str(items[j],"id") == .Some(keys[i].clone()) {
+                assert shape_field(items[j], ["body", "shape"])?.encode() == shape.encode()
+                matched = true
+            }
+        }
+        assert matched
+    }
+    let .List { items: local } = shape_field(products, ["binding","records","tablet","Collection","local"])? else { assert false; return }
+    let p = cook_vec3(local[0u64], "first bounds centre", -10.0f64, 10.0f64)?
+    assert (p[0u64] + 0.5177f64).abs() < 1e-12f64 && p[1u64].abs() < 1e-12f64
+}
+
+test "cut solid does not fill across openings" {
+    let pattern = r#"{"type":"masonry","courses":2,"blocks":2,"stagger":0}"#
+    assert (try compile_cut_pattern(pattern, "convex")).is_err()
+    let response = compile_cut_pattern(pattern, "auto")?
+    assert shape_field(response, ["collision","box"])?.as_u64() == .Some(4u64)
+    let binding = shape_field(response, ["products","binding"])?
+    let .Object { keys, values } = shape_field(binding, ["controller","bodies"])? else { assert false; return }
+    let count = 0u64
+    for i in 0u64..keys.len() {
+        let bits = shape_field(values[i], ["members"])?.as_u64() ?? 0u64
+        let shape = shape_field(binding, ["actors", keys[i].clone(), "body","shape"])?
+        if bits == 7u64 || bits == 11u64 || bits == 13u64 || bits == 14u64 {
+            assert jget_str(shape, "type") == .Some("box")
+            count += 1u64
+        } else { prove_cut_shape(shape)? }
+    }
+    assert count == 4u64
+}
+
+test "cut solid preserves winding and volume for forty seeded fracture patterns" {
+    for seed in 1u64..11u64 {
+        for pattern in [
+            "{\"type\":\"radial\",\"divisions\":7,\"normal\":[1,1,2],\"centre\":[0,0,0],\"seed\":${seed},\"variation\":0.17}",
+            "{\"type\":\"voronoi\",\"count\":6,\"seed\":${seed}}",
+            "{\"type\":\"masonry\",\"blocks\":2,\"courses\":2,\"stagger\":0.5,\"seed\":${seed},\"variation\":0.1}",
+            "{\"type\":\"directional\",\"grain\":[0.2,0.5,1],\"count\":5,\"seed\":${seed}}",
+        ] {
+            let response = compile_cut_pattern(pattern, "auto")?
+            let parts = shape_field(response, ["parts"])?.as_u64() ?? 0u64
+            let all = (1u64 << parts) - 1u64
+            let .Object { keys, values } = shape_field(response, ["products","geometry","hulls"])? else { assert false; return }
+            assert keys.len() > parts && parts > 1u64
+            let actors = shape_field(response, ["products","binding","actors"])?
+            for i in 0u64..keys.len() {
+                let mask = shape_field(values[i], ["mask"])?.as_u64() ?? 0u64
+                assert mask != 0u64
+                let exact = jget_bool(values[i], "exact") ?? false
+                if mask == all || (mask & (mask - 1u64)) == 0u64 { assert exact }
+                if exact {
+                    prove_cut_shape(shape_field(actors, [keys[i].clone(),"body","shape"])?)?
+                    let ratio = shape_field(values[i], ["volumeRatio"])?.as_f64() ?? 0.0f64
+                    assert (ratio - 1.0f64).abs() < 1e-6f64
+                }
+            }
+        }
+    }
+}

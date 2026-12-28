@@ -9,6 +9,26 @@ turbulence({ strength: 2, scale: 0.4 })
 wind([0.4, 0, 0])
 ```
 
+A Venom recipe can use functions, loops and type checking. Save it as a `.venom` file inside the project and pass `path`, or pass the program directly as `source`. Expressions such as the example above work in either field too.
+
+```venom
+pub fn run(_state: str, input: str) -> Result<str, str> {
+    let s = Studio.new(input)
+    let size = s.number("size", 0.2)
+    s.fluid(cell: 0.02, seconds: 3.0, warm: 1.0)
+    s.ground()
+    s.source("fire", cone(size, size * 0.6, 0.12).at([0.0, 0.07, 0.0]),
+        fuel: 0.6, heat: 1200.0, rough: 0.7)
+    s.turbulence(strength: 3.0, scale: 0.25, speed: 2.0)
+    s.finish()
+}
+```
+
+`Studio.new(input)` takes the supplied overrides. Declare a parameter with `s.number("size", 0.2)`, `s.text("soil", "#8f8373")`, `s.flag("hot", false)` or `s.param` for JSON. Use `s.log("message")` to record a message. The last expression is `s.finish()`. A script has no access to files or programs.
+
+Use the functions in `fluid api` as methods of `s`, with named options and floating-point numbers. Shape constructors are free functions. Pass a vector to `.at` or `.turn` and a list of `key(time, position)` to `.path`. A model takes either a uniform `scale` or a three-axis `stretch`. For repeatable variation, create `let r = random(8.0)` and call `r.next()` or `r.pick(0.1, 0.4)`.
+
+
 1. Start with `quality: "draft"`. It answers in seconds and shows whether the shape and the speed are right.
 2. Look at the strip of moments first. Change one thing at a time with `params`.
 3. Go to `standard` when the draft moves well. Smaller cells give finer curls, not another motion.

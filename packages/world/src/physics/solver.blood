@@ -105,6 +105,37 @@ pub struct Rigid {
     pub supported_up: bool
     pub frame: Option<u64>
     pub up: pe_math.DVec3
+    pub plane: Option<Plane>
+    pub ccd: bool
+}
+
+@deterministic
+pub fn Rigid.clone_rigid(r: Rigid) -> Rigid {
+    Rigid {
+        id: r.id.clone(), entry_idx: r.entry_idx, kind: r.kind,
+        shape: r.shape.clone_shape(), built: r.built.duplicate(),
+        sensor: r.sensor, layer: r.layer, mask: r.mask, group: r.group, terrain_on: r.terrain_on,
+        friction: r.friction, restitution: r.restitution, gravity_scale: r.gravity_scale,
+        linear_damping: r.linear_damping, angular_damping: r.angular_damping,
+        lock_rotation: r.lock_rotation, can_sleep: r.can_sleep, buoyancy: r.buoyancy,
+        com: r.com, inertia_orientation: r.inertia_orientation,
+        surface: match r.surface { .Some(s) => .Some(s.clone()), .None => .None },
+        p: r.p, q: r.q, v: r.v, w: r.w, force: r.force, torque: r.torque,
+        mass_inv: r.mass_inv, moments: r.moments, inverse: r.inverse,
+        enabled: r.enabled, quiet: r.quiet, sleeping: r.sleeping, lift: r.lift,
+        has_support: r.has_support, support_idx: r.support_idx, support_y: r.support_y,
+        supported_up: r.supported_up, frame: r.frame, up: r.up, plane: r.plane, ccd: r.ccd,
+    }
+}
+
+@deterministic
+@inline(always)
+pub fn rigid_inv_inertia(q: pe_math.DQuat, moments: pe_math.DVec3, orientation: Option<[f32; 4]>, plane: Option<Plane>) -> pe_math.DMat3 {
+    if dvec3_is_zero(moments) { return pe_math.DMat3.zero() }
+    match plane {
+        .Some(pl) => pe_math.DMat3.from_diagonal(dvec3_over(pl.normal(), moments.x))
+        .None => inv_inertia_world(q, moments, orientation)
+    }
 }
 
 @deterministic
@@ -171,6 +202,7 @@ pub fn Rigid.to_solver_body(r: Rigid, global: u64) -> SolverBody {
         v: r.v, w: r.w, dp: pe_math.DVec3.zero(), p0: r.p, q: r.q, q0: r.q,
         mass_inv: r.mass_inv, inv_inertia: r.inverse, com: r.com, up: r.up,
         global: global.to_u32(), dynamic: r.is_dynamic(), sleeping: r.sleeping, woken: false,
+        plane: r.plane,
     }
 }
 
@@ -181,6 +213,7 @@ pub fn Rigid.to_immovable_solver_body(r: Rigid, global: u64) -> SolverBody {
         p0: r.p, q: r.q, q0: r.q,
         mass_inv: 0.0, inv_inertia: pe_math.DMat3.zero(), com: r.com, up: r.up,
         global: global.to_u32(), dynamic: false, sleeping: true, woken: false,
+        plane: r.plane,
     }
 }
 
@@ -237,7 +270,7 @@ pub fn Rigid.drift_solver_body(r: Rigid, entries: [BodyEntry], mut sb: SolverBod
             sb.q = dq.mul_quat(sb.q).normalize()
             sb.v = fm.to.v.add(fm.to.w.cross(p_new.sub(fm.to.p)))
             sb.w = fm.to.w
-            sb.inv_inertia = inv_inertia_world(sb.q, r.moments, r.inertia_orientation)
+            sb.inv_inertia = rigid_inv_inertia(sb.q, r.moments, r.inertia_orientation, r.plane)
             return r.check_solver_body_in(entries, mut sb)
         }
         let p_loc = fm.from.q.conjugate().mul_vec3(p_cur.sub(fm.from.p))
@@ -254,7 +287,7 @@ pub fn Rigid.drift_solver_body(r: Rigid, entries: [BodyEntry], mut sb: SolverBod
         let p_new = fm.to.p.add(fm.to.q.mul_vec3(p_loc_next))
         sb.dp = p_new.sub(sb.p0)
         sb.q = fm.to.q.mul_quat(q_loc_next).normalize()
-        sb.inv_inertia = inv_inertia_world(sb.q, r.moments, r.inertia_orientation)
+        sb.inv_inertia = rigid_inv_inertia(sb.q, r.moments, r.inertia_orientation, r.plane)
         sb.v = fm.to.v.add(fm.to.w.cross(p_new.sub(fm.to.p))).add(fm.to.q.mul_vec3(v_loc))
         sb.w = fm.to.w.add(fm.to.q.mul_vec3(w_loc_next))
         return r.check_solver_body_in(entries, mut sb)
@@ -268,7 +301,7 @@ pub fn Rigid.drift_solver_body(r: Rigid, entries: [BodyEntry], mut sb: SolverBod
         let (nq, nw) = drift_body_rotation(sb.q, sb.w, r.moments, r.inertia_orientation, dt)
         sb.q = nq
         sb.w = nw
-        sb.inv_inertia = inv_inertia_world(sb.q, r.moments, r.inertia_orientation)
+        sb.inv_inertia = rigid_inv_inertia(sb.q, r.moments, r.inertia_orientation, r.plane)
     }
     r.check_solver_body_in(entries, mut sb)
 }
@@ -283,7 +316,7 @@ pub fn Rigid.drift_free(mut r: Rigid, entries: [BodyEntry], dt: f64) -> Result<(
         r.q = nq
         r.w = nw
         if !dvec3_is_zero(r.moments) {
-            r.inverse = inv_inertia_world(r.q, r.moments, r.inertia_orientation)
+            r.inverse = rigid_inv_inertia(r.q, r.moments, r.inertia_orientation, r.plane)
         }
     }
     r.check_state_in(entries)
@@ -300,7 +333,7 @@ fn Rigid.drift_in_frame(mut r: Rigid, entries: [BodyEntry], fm: FrameStep, dt: f
         r.v = fm.to.v.add(fm.to.w.cross(r.p.sub(fm.to.p)))
         r.w = fm.to.w
         if !dvec3_is_zero(r.moments) {
-            r.inverse = inv_inertia_world(r.q, r.moments, r.inertia_orientation)
+            r.inverse = rigid_inv_inertia(r.q, r.moments, r.inertia_orientation, r.plane)
         }
         return r.check_state_in(entries)
     }
@@ -318,7 +351,7 @@ fn Rigid.drift_in_frame(mut r: Rigid, entries: [BodyEntry], fm: FrameStep, dt: f
     r.p = fm.to.p.add(fm.to.q.mul_vec3(p_loc_next))
     r.q = fm.to.q.mul_quat(q_loc_next).normalize()
     if !dvec3_is_zero(r.moments) {
-        r.inverse = inv_inertia_world(r.q, r.moments, r.inertia_orientation)
+        r.inverse = rigid_inv_inertia(r.q, r.moments, r.inertia_orientation, r.plane)
     }
     r.v = fm.to.v.add(fm.to.w.cross(r.p.sub(fm.to.p))).add(fm.to.q.mul_vec3(v_loc))
     r.w = fm.to.w.add(fm.to.q.mul_vec3(w_loc_next))
@@ -399,7 +432,7 @@ fn relative_speeds(a: Rigid, b: Rigid, c: Contact) -> (f64, f64) {
 }
 
 @deterministic
-priv fn uf_root(mut parent: [u64], i_in: u64) -> u64 {
+fn uf_root(mut parent: [u64], i_in: u64) -> u64 {
     let i = i_in
     while parent[i] != i {
         let gp = parent[parent[i]]
@@ -429,7 +462,7 @@ priv fn find_cached_manifold(cached: [CachedManifold], a_id: str, b_id: str) -> 
 }
 
 @deterministic
-priv fn estimated_accel(bodies: [Rigid], r: Rigid, gravity: pe_math.DVec3) -> pe_math.DVec3 {
+fn estimated_accel(bodies: [Rigid], r: Rigid, gravity: pe_math.DVec3) -> pe_math.DVec3 {
     if !r.is_dynamic() || r.sleeping { return pe_math.DVec3.zero() }
     let g = match r.frame { .Some(fi) => bodies[fi].q.mul_vec3(gravity), .None => gravity }
     g.scale(r.gravity_scale.to_f64()).add(r.force.scale(r.mass_inv))
@@ -439,21 +472,21 @@ priv fn estimated_accel(bodies: [Rigid], r: Rigid, gravity: pe_math.DVec3) -> pe
 @inline(always)
 fn rigid_bounds(entries: [BodyEntry], r: Rigid) -> Bounds {
     if r.entry_idx == NONE_U32 {
-        shape_bounds(r.shape, r.built, r.origin(), r.q)
+        shape_bounds_in(r.shape, r.built, r.origin(), r.q, r.plane)
     } else {
         let e = entries[r.entry_idx.to_u64()]
-        shape_bounds(e.body.shape, e.built, r.origin(), r.q)
+        shape_bounds_in(e.body.shape, e.built, r.origin(), r.q, r.plane)
     }
 }
 
 @deterministic
 @inline(always)
-priv fn rigid_swept_bounds(entries: [BodyEntry], r: Rigid, d: pe_math.DVec3, wdt: pe_math.DVec3) -> Bounds {
+fn rigid_swept_bounds(entries: [BodyEntry], r: Rigid, d: pe_math.DVec3, wdt: pe_math.DVec3) -> Bounds {
     if r.entry_idx == NONE_U32 {
-        shape_swept_bounds(r.shape, r.built, r.origin(), r.q, d, wdt, r.com)
+        shape_swept_bounds_in(r.shape, r.built, r.origin(), r.q, d, wdt, r.com, r.plane)
     } else {
         let e = entries[r.entry_idx.to_u64()]
-        shape_swept_bounds(e.body.shape, e.built, r.origin(), r.q, d, wdt, r.com)
+        shape_swept_bounds_in(e.body.shape, e.built, r.origin(), r.q, d, wdt, r.com, r.plane)
     }
 }
 
@@ -610,7 +643,17 @@ priv fn patch_at_pair(entries: [BodyEntry], bodies: [Rigid], terrain: Terrain, i
     } else {
         let b = bodies[j]
         let be = entries[b.entry_idx.to_u64()]
-        pair_contacts(ae.body.shape, ae.built, a.origin(), a.q, be.body.shape, be.built, b.origin(), b.q, margin)
+        pair_contacts_in(ae.body.shape, ae.built, a.origin(), a.q, be.body.shape, be.built, b.origin(), b.q, margin, a.plane)
+    }
+}
+
+/// Only these narrow phases retain their distance tolerance at larger margins.
+/// A cone or cylinder's flat cap can grow a contact patch too early.
+@deterministic
+priv fn allows_extended_margin(shape: Shape) -> bool {
+    match shape {
+        .Sphere { .. } | .Capsule { .. } | .Box { .. } | .Convex { .. } | .Mesh { .. } => true
+        _ => false
     }
 }
 
@@ -626,8 +669,8 @@ priv fn patch_tick_pair(entries: [BodyEntry], bodies: [Rigid], terrain: Terrain,
     if patch.count > 0u64 || spec_cfg <= 0.0 { return patch }
     let end = bodies.len() - 1u64
     let is_terrain = j == end
-    // A compound looks no farther ahead at another body, only at the ground
-    if !is_terrain && (entries[a.entry_idx.to_u64()].body.shape is .Compound { .. } || entries[b.entry_idx.to_u64()].body.shape is .Compound { .. }) {
+    if !is_terrain && (!allows_extended_margin(entries[a.entry_idx.to_u64()].body.shape)
+        || !allows_extended_margin(entries[b.entry_idx.to_u64()].body.shape)) {
         return patch
     }
     let va = a.v.add(estimated_accel(bodies, a, gravity).scale(tick_dt))
@@ -1380,21 +1423,56 @@ fn export_small_contacts(
 // Large-Island Graph-Colored 4-Wide SoA Solver (`SimPool` + `ColorGraphProof`!)
 // ---------------------------------------------------------------------------
 
-priv struct JointColorBatch {
+/// Pre-allocated per-joint group inside a graph-colored `JointColorBatch` for zero-alloc
+/// lock-free `SimPool.par_chunks_mut` stepping (disjoint dynamic bodies per color).
+priv struct JointColorGroup {
     pub rows: Vec<JointRow>
-    pub grp_lo: Vec<u64>
-    pub grp_hi: Vec<u64>
-    pub grp_pair: Vec<LocalPair>
-    pub grp_state: Vec<u32>
+    pub pair: LocalPair
+    pub state_idx: u32
+    pub out_va: pe_math.DVec3
+    pub out_wa: pe_math.DVec3
+    pub out_woken_a: bool
+    pub out_dyn_a: bool
+    pub out_vb: pe_math.DVec3
+    pub out_wb: pe_math.DVec3
+    pub out_woken_b: bool
+    pub out_dyn_b: bool
+    pub out_change: f64
 }
 
 @deterministic
-priv fn JointColorBatch.new() -> JointColorBatch {
-    JointColorBatch {
-        rows: Vec.new<JointRow>()
-        grp_lo: Vec.new<u64>(), grp_hi: Vec.new<u64>()
-        grp_pair: Vec.new<LocalPair>(), grp_state: Vec.new<u32>()
+priv fn JointColorGroup.new() -> JointColorGroup {
+    let z = pe_math.DVec3.zero()
+    JointColorGroup {
+        rows: Vec.with_capacity<JointRow>(8u64)
+        pair: LocalPair { a: 0u32, b: 0u32 }
+        state_idx: 0u32
+        out_va: z, out_wa: z, out_woken_a: false, out_dyn_a: false
+        out_vb: z, out_wb: z, out_woken_b: false, out_dyn_b: false
+        out_change: 0.0
     }
+}
+
+priv const JOINT_COLOR_PAR_THRESHOLD: u64 = 24u64
+
+priv struct JointColorBatch {
+    pub groups: Vec<JointColorGroup>
+    pub active: u64
+    pub parallel: bool
+}
+
+@deterministic
+priv fn JointColorBatch.new(parallel: bool) -> JointColorBatch {
+    JointColorBatch {
+        groups: Vec.new<JointColorGroup>()
+        active: 0u64
+        parallel: parallel
+    }
+}
+
+@deterministic
+priv fn JointColorBatch.clear(mut b: JointColorBatch) {
+    b.active = 0u64
 }
 
 @deterministic
@@ -1407,60 +1485,145 @@ priv fn JointColorBatch.build(
     moving: [SolverBody],
     h: f64, dt: f64, is_first: bool,
 ) {
-    b.rows.clear(); b.grp_lo.clear(); b.grp_hi.clear(); b.grp_pair.clear(); b.grp_state.clear()
+    b.active = 0u64
     for k in 0u64..bucket.len() {
         let ji = bucket[k].to_u64()
         let st = states[ji]
         let orig = st.pair
         let ba = moving[orig.a.to_u64()]
         let bb = moving[orig.b.to_u64()]
-        let start = b.rows.len()
+        let slot = b.active
+        if slot == b.groups.len() { b.groups.push(JointColorGroup.new()) }
+        b.groups[slot].rows.clear()
         st.pair = LocalPair { a: 0u32, b: 1u32 }
-        build_substep_rows(joints[links[st.joint_index.to_u64()].joint_idx], mut st, ba, bb, h, dt, is_first, mut b.rows)
+        build_substep_rows(joints[links[st.joint_index.to_u64()].joint_idx], mut st, ba, bb, h, dt, is_first, mut b.groups[slot].rows)
         st.pair = orig
         states[ji] = st
-        let end = b.rows.len()
-        if end > start {
-            b.grp_lo.push(start)
-            b.grp_hi.push(end)
-            b.grp_pair.push(orig)
-            b.grp_state.push(ji.to_u32())
+        if !b.groups[slot].rows.is_empty() {
+            b.groups[slot].pair = orig
+            b.groups[slot].state_idx = ji.to_u32()
+            b.active += 1u64
+        }
+    }
+}
+
+@deterministic @inline(always)
+priv fn warm_start_joint_group_readonly(mut grp: JointColorGroup, moving: [SolverBody]) {
+    let ai = grp.pair.a.to_u64()
+    let bi = grp.pair.b.to_u64()
+    let va = solver_vel_load(moving, ai)
+    let vb = solver_vel_load(moving, bi)
+    let rows_v = grp.rows.view_of()
+    for i in 0u64..rows_v.len() {
+        let j = rows_v[i].impulse
+        if j == 0.0 || std.f64.abs(j) < 1.0e-14 { continue }
+        let n = rows_v[i].axis.n
+        va.apply_axis_impulse(n, rows_v[i].axis.ia, j, 1.0)
+        vb.apply_axis_impulse(n, rows_v[i].axis.ib, j, -1.0)
+    }
+    grp.out_va = va.v; grp.out_wa = va.w; grp.out_woken_a = va.woken; grp.out_dyn_a = va.dynamic
+    grp.out_vb = vb.v; grp.out_wb = vb.w; grp.out_woken_b = vb.woken; grp.out_dyn_b = vb.dynamic
+}
+
+@deterministic @inline(always)
+priv fn solve_joint_group_readonly(mut grp: JointColorGroup, moving: [SolverBody], inv_h: f64, use_bias: bool, measure: bool) {
+    let ai = grp.pair.a.to_u64()
+    let bi = grp.pair.b.to_u64()
+    let va = solver_vel_load(moving, ai)
+    let vb = solver_vel_load(moving, bi)
+    let nr = grp.rows.len()
+    if !measure {
+        solve_joint_group_vel(mut grp.rows.slice_mut(0u64, nr), mut va, mut vb, inv_h, use_bias)
+        grp.out_change = 0.0
+    } else {
+        let av = va.v; let aw = va.w; let bv = vb.v; let bw = vb.w
+        solve_joint_group_vel(mut grp.rows.slice_mut(0u64, nr), mut va, mut vb, inv_h, use_bias)
+        grp.out_change = pe_math.f64_max(vel_change_size(va.v.sub(av), va.w.sub(aw)), vel_change_size(vb.v.sub(bv), vb.w.sub(bw)))
+    }
+    grp.out_va = va.v; grp.out_wa = va.w; grp.out_woken_a = va.woken; grp.out_dyn_a = va.dynamic
+    grp.out_vb = vb.v; grp.out_wb = vb.w; grp.out_woken_b = vb.woken; grp.out_dyn_b = vb.dynamic
+}
+
+@deterministic @inline(always)
+priv fn scatter_joint_group_vels(groups: [JointColorGroup], mut moving: [SolverBody]) {
+    for g in 0u64..groups.len() {
+        if groups[g].out_dyn_a {
+            let ai = groups[g].pair.a.to_u64()
+            moving[ai].v = groups[g].out_va
+            moving[ai].w = groups[g].out_wa
+            moving[ai].woken = groups[g].out_woken_a
+        }
+        if groups[g].out_dyn_b {
+            let bi = groups[g].pair.b.to_u64()
+            moving[bi].v = groups[g].out_vb
+            moving[bi].w = groups[g].out_wb
+            moving[bi].woken = groups[g].out_woken_b
         }
     }
 }
 
 @deterministic
-priv fn JointColorBatch.warm_start(b: JointColorBatch, mut moving: [SolverBody]) {
-    let rows_v = b.rows.view_of()
-    for g in 0u64..b.grp_lo.len() {
-        let lo = b.grp_lo[g]
-        let hi = b.grp_hi[g]
-        let p = b.grp_pair[g]
-        warm_start_joint_rows_pair(rows_v[lo..hi], mut moving, p.a.to_u64(), p.b.to_u64())
+priv fn JointColorBatch.warm_start(mut b: JointColorBatch, mut moving: [SolverBody]) {
+    let ng = b.active
+    if ng == 0u64 { return }
+    let threads = std.sync.SimPool.configured_threads()
+    if b.parallel && ng >= JOINT_COLOR_PAR_THRESHOLD && threads > 1u64 {
+        let gsl = b.groups.slice_mut(0u64, ng)
+        let chunk_raw = (ng + threads * 2u64 - 1u64) / (threads * 2u64)
+        let cl = if chunk_raw < 12u64 { 12u64 } else { chunk_raw }
+        std.sync.SimPool.par_chunks_mut(mut gsl, cl, |_ci, mut chunk| {
+            for k in 0u64..chunk.len() {
+                warm_start_joint_group_readonly(mut chunk[k], moving)
+            }
+        })
+        scatter_joint_group_vels(b.groups.view_of()[0u64..ng], mut moving)
+    } else {
+        for g in 0u64..ng {
+            let p = b.groups[g].pair
+            warm_start_joint_rows_pair(b.groups[g].rows.view_of(), mut moving, p.a.to_u64(), p.b.to_u64())
+        }
     }
 }
 
 @deterministic
 priv fn JointColorBatch.sweep(mut b: JointColorBatch, mut moving: [SolverBody], inv_h: f64, use_bias: bool, forward: bool, measure: bool) -> f64 {
-    let ng = b.grp_lo.len()
+    let ng = b.active
     if ng == 0u64 { return 0.0 }
+    let threads = std.sync.SimPool.configured_threads()
+    if b.parallel && ng >= JOINT_COLOR_PAR_THRESHOLD && threads > 1u64 {
+        // Within one conflict-free color, all dynamic bodies are disjoint so sweep order has zero effect.
+        let gsl = b.groups.slice_mut(0u64, ng)
+        let chunk_raw = (ng + threads * 2u64 - 1u64) / (threads * 2u64)
+        let cl = if chunk_raw < 12u64 { 12u64 } else { chunk_raw }
+        std.sync.SimPool.par_chunks_mut(mut gsl, cl, |_ci, mut chunk| {
+            for k in 0u64..chunk.len() {
+                solve_joint_group_readonly(mut chunk[k], moving, inv_h, use_bias, measure)
+            }
+        })
+        scatter_joint_group_vels(b.groups.view_of()[0u64..ng], mut moving)
+        let change: f64 = 0.0
+        if measure {
+            for g in 0u64..ng {
+                if b.groups[g].out_change > change { change = b.groups[g].out_change }
+            }
+        }
+        return change
+    }
     let change: f64 = 0.0
     if forward {
         for g in 0u64..ng {
-            let lo = b.grp_lo[g]
-            let hi = b.grp_hi[g]
-            let p = b.grp_pair[g]
-            let c = solve_joint_measured_at(mut b.rows.slice_mut(lo, hi), mut moving, p.a.to_u64(), p.b.to_u64(), inv_h, use_bias, measure)
+            let p = b.groups[g].pair
+            let nr = b.groups[g].rows.len()
+            let c = solve_joint_measured_at(mut b.groups[g].rows.slice_mut(0u64, nr), mut moving, p.a.to_u64(), p.b.to_u64(), inv_h, use_bias, measure)
             if c > change { change = c }
         }
     } else {
         let g = ng
         while g > 0u64 {
             g -= 1u64
-            let lo = b.grp_lo[g]
-            let hi = b.grp_hi[g]
-            let p = b.grp_pair[g]
-            let c = solve_joint_measured_at(mut b.rows.slice_mut(lo, hi), mut moving, p.a.to_u64(), p.b.to_u64(), inv_h, use_bias, measure)
+            let p = b.groups[g].pair
+            let nr = b.groups[g].rows.len()
+            let c = solve_joint_measured_at(mut b.groups[g].rows.slice_mut(0u64, nr), mut moving, p.a.to_u64(), p.b.to_u64(), inv_h, use_bias, measure)
             if c > change { change = c }
         }
     }
@@ -1469,12 +1632,86 @@ priv fn JointColorBatch.sweep(mut b: JointColorBatch, mut moving: [SolverBody], 
 
 @deterministic
 priv fn JointColorBatch.commit(b: JointColorBatch, mut states: [JointState]) {
-    for g in 0u64..b.grp_lo.len() {
-        let lo = b.grp_lo[g]
-        let hi = b.grp_hi[g]
-        let ji = b.grp_state[g].to_u64()
-        commit_substep_impulses(b.rows.view_of()[lo..hi], mut states[ji])
+    for g in 0u64..b.active {
+        let ji = b.groups[g].state_idx.to_u64()
+        commit_substep_impulses(b.groups[g].rows.view_of(), mut states[ji])
     }
+}
+
+@deterministic
+priv fn assembly_begin_substep(
+    mut a: JointAssembly,
+    moving: [SolverBody],
+    joints: [Joint],
+    links: [LinkItem],
+    h: f64,
+    tick_dt: f64,
+    first: bool,
+) {
+    assembly_pull_bodies(mut a, moving, true)
+    let nb_a = a.bodies.len()
+    a.ws.begin(a.bodies.view_of())
+    for si in 0u64..a.states.len() {
+        let st = a.states[si]
+        let ba = a.bodies[st.pair.a.to_u64()]
+        let bb = a.bodies[st.pair.b.to_u64()]
+        build_substep_rows(joints[links[st.joint_index.to_u64()].joint_idx], mut st, ba, bb, h, tick_dt, first, mut a.ws.rows)
+        a.states[si] = st
+    }
+    warm_start_joint_rows(a.ws.rows.view_of(), mut a.bodies.slice_mut(0u64, nb_a))
+}
+
+@deterministic
+priv fn assembly_solve_there_step(mut a: JointAssembly, moving: [SolverBody], inv_h: f64, free: bool) {
+    assembly_pull_bodies(mut a, moving, false)
+    let nb_a = a.bodies.len()
+    a.ws.solve_there(mut a.bodies.slice_mut(0u64, nb_a), inv_h, free)
+}
+
+@deterministic
+priv fn assembly_solve_back_step(
+    mut a: JointAssembly,
+    moving: [SolverBody],
+    inv_h: f64,
+    pass: u64,
+    bias_iters: u64,
+    joint_passes: JointPasses,
+    free: bool,
+) {
+    assembly_pull_bodies(mut a, moving, false)
+    let nb_a = a.bodies.len()
+    let ch = a.ws.solve_back(mut a.bodies.slice_mut(0u64, nb_a), inv_h, pass, joint_passes, free)
+    let settled = joint_passes.is_settled(ch)
+    a.busy = !settled && joint_passes.bias > bias_iters
+    if a.busy && pass + 1u64 == bias_iters {
+        if !a.ws.settle(mut a.bodies.slice_mut(0u64, nb_a), inv_h, bias_iters, joint_passes) {
+            a.ws.solve_there(mut a.bodies.slice_mut(0u64, nb_a), inv_h, free)
+        } else if free {
+            a.busy = false
+        } else {
+            a.ws.guided = false
+            a.ws.gradient.interrupt()
+        }
+    }
+}
+
+@deterministic
+priv fn assembly_solve_busy_step(mut a: JointAssembly, moving: [SolverBody], inv_h: f64, joint_passes: JointPasses, free: bool) {
+    assembly_pull_bodies(mut a, moving, false)
+    let nb_a = a.bodies.len()
+    if a.busy {
+        let _ = a.ws.solve_back(mut a.bodies.slice_mut(0u64, nb_a), inv_h, joint_passes.bias - 1u64, joint_passes, free)
+    } else {
+        let nr = a.ws.rows.len()
+        let _ = solve_rows_dir(mut a.ws.rows.slice_mut(0u64, nr), mut a.bodies.slice_mut(0u64, nb_a), inv_h, true, false, false)
+    }
+}
+
+@deterministic
+priv fn assembly_relax_step(mut a: JointAssembly, moving: [SolverBody], inv_h: f64, joint_passes: JointPasses) {
+    assembly_pull_bodies(mut a, moving, true)
+    let nb_a = a.bodies.len()
+    a.ws.relax(mut a.bodies.slice_mut(0u64, nb_a), inv_h, joint_passes, true)
 }
 
 priv fn solve_large_island(
@@ -1611,10 +1848,18 @@ priv fn solve_large_island(
 
     let active_j_colors: u64 = if use_colored_joints { cg.joints.active_colors } else { 0u64 }
     let joint_batches = Vec.with_capacity<JointColorBatch>(active_j_colors)
-    for _ in 0u64..active_j_colors { joint_batches.push(JointColorBatch.new()) }
-    let joint_overflow = JointColorBatch.new()
+    for _ in 0u64..active_j_colors { joint_batches.push(JointColorBatch.new(true)) }
+    let joint_overflow = JointColorBatch.new(false)
     let (ov_j_lo, ov_j_hi) = cg.joints.bucket_range(OVERFLOW_COLOR)
     let colored_ws = JointWorkspace.new()
+    let threads = std.sync.SimPool.configured_threads()
+    let par_assemblies = na >= 2u64 && threads > 1u64 && (na >= 4u64 || lc >= 12u64)
+    let assem_chunk = if par_assemblies {
+        let c_raw = (na + threads * 2u64 - 1u64) / (threads * 2u64)
+        if c_raw < 1u64 { 1u64 } else { c_raw }
+    } else {
+        1u64
+    }
 
     // A rider also turns when it has no spin of its own, so all touching points are renewed
     let has_frame = false
@@ -1646,16 +1891,15 @@ priv fn solve_large_island(
                     mut joint_states.slice_mut(0u64, lc), moving.view_of(), h, tick_dt, s == 0u64,
                 )
             } else {
-                joint_overflow.rows.clear(); joint_overflow.grp_lo.clear(); joint_overflow.grp_hi.clear()
-                joint_overflow.grp_pair.clear(); joint_overflow.grp_state.clear()
+                joint_overflow.clear()
             }
             colored_ws.begin(moving.view_of())
             for c in 0u64..active_j_colors {
                 joint_batches[c].warm_start(mut moving.slice_mut(0u64, nm))
-                if !joint_batches[c].grp_lo.is_empty() { has_joint_rows = true }
+                if joint_batches[c].active > 0u64 { has_joint_rows = true }
             }
             joint_overflow.warm_start(mut moving.slice_mut(0u64, nm))
-            if !joint_overflow.grp_lo.is_empty() { has_joint_rows = true }
+            if joint_overflow.active > 0u64 { has_joint_rows = true }
         } else if na == 1u64 {
             assemblies[0u64].ws.begin(moving.view_of())
             for si in 0u64..assemblies[0u64].states.len() {
@@ -1668,20 +1912,25 @@ priv fn solve_large_island(
             warm_start_joint_rows(assemblies[0u64].ws.rows.view_of(), mut moving.slice_mut(0u64, nm))
             has_joint_rows = !assemblies[0u64].ws.rows.is_empty()
         } else if na > 1u64 {
-            for ai in 0u64..na {
-                assembly_pull_bodies(mut assemblies[ai], moving.view_of(), true)
-                let nb_a = assemblies[ai].bodies.len()
-                assemblies[ai].ws.begin(assemblies[ai].bodies.view_of())
-                for si in 0u64..assemblies[ai].states.len() {
-                    let st = assemblies[ai].states[si]
-                    let a = assemblies[ai].bodies[st.pair.a.to_u64()]
-                    let b = assemblies[ai].bodies[st.pair.b.to_u64()]
-                    build_substep_rows(w_config.joints[links[st.joint_index.to_u64()].joint_idx], mut st, a, b, h, tick_dt, s == 0u64, mut assemblies[ai].ws.rows)
-                    assemblies[ai].states[si] = st
+            if par_assemblies {
+                let mov_ro = moving.view_of()
+                let joints_ro = w_config.joints.view_of()
+                let asl = assemblies.slice_mut(0u64, na)
+                std.sync.SimPool.par_chunks_mut(mut asl, assem_chunk, |_ci, mut chunk| {
+                    for k in 0u64..chunk.len() {
+                        assembly_begin_substep(mut chunk[k], mov_ro, joints_ro, links, h, tick_dt, s == 0u64)
+                    }
+                })
+                for ai in 0u64..na {
+                    assembly_push_bodies(assemblies[ai], mut moving.slice_mut(0u64, nm))
+                    if !assemblies[ai].ws.rows.is_empty() { has_joint_rows = true }
                 }
-                warm_start_joint_rows(assemblies[ai].ws.rows.view_of(), mut assemblies[ai].bodies.slice_mut(0u64, nb_a))
-                assembly_push_bodies(assemblies[ai], mut moving.slice_mut(0u64, nm))
-                if !assemblies[ai].ws.rows.is_empty() { has_joint_rows = true }
+            } else {
+                for ai in 0u64..na {
+                    assembly_begin_substep(mut assemblies[ai], moving.view_of(), w_config.joints.view_of(), links, h, tick_dt, s == 0u64)
+                    assembly_push_bodies(assemblies[ai], mut moving.slice_mut(0u64, nm))
+                    if !assemblies[ai].ws.rows.is_empty() { has_joint_rows = true }
+                }
             }
         }
 
@@ -1704,11 +1953,18 @@ priv fn solve_large_island(
             for pass in 0u64..bias_iters {
                 if na == 1u64 {
                     assemblies[0u64].ws.solve_there(mut moving.slice_mut(0u64, nm), inv_h, free)
+                } else if par_assemblies {
+                    let mov_ro = moving.view_of()
+                    let asl = assemblies.slice_mut(0u64, na)
+                    std.sync.SimPool.par_chunks_mut(mut asl, assem_chunk, |_ci, mut chunk| {
+                        for k in 0u64..chunk.len() {
+                            assembly_solve_there_step(mut chunk[k], mov_ro, inv_h, free)
+                        }
+                    })
+                    for ai in 0u64..na { assembly_push_bodies(assemblies[ai], mut moving.slice_mut(0u64, nm)) }
                 } else {
                     for ai in 0u64..na {
-                        assembly_pull_bodies(mut assemblies[ai], moving.view_of(), false)
-                        let nb_a = assemblies[ai].bodies.len()
-                        assemblies[ai].ws.solve_there(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, free)
+                        assembly_solve_there_step(mut assemblies[ai], moving.view_of(), inv_h, free)
                         assembly_push_bodies(assemblies[ai], mut moving.slice_mut(0u64, nm))
                     }
                 }
@@ -1727,23 +1983,18 @@ priv fn solve_large_island(
                             assemblies[0u64].ws.gradient.interrupt()
                         }
                     }
+                } else if par_assemblies {
+                    let mov_ro = moving.view_of()
+                    let asl = assemblies.slice_mut(0u64, na)
+                    std.sync.SimPool.par_chunks_mut(mut asl, assem_chunk, |_ci, mut chunk| {
+                        for k in 0u64..chunk.len() {
+                            assembly_solve_back_step(mut chunk[k], mov_ro, inv_h, pass, bias_iters, joint_passes, free)
+                        }
+                    })
+                    for ai in 0u64..na { assembly_push_bodies(assemblies[ai], mut moving.slice_mut(0u64, nm)) }
                 } else {
                     for ai in 0u64..na {
-                        assembly_pull_bodies(mut assemblies[ai], moving.view_of(), false)
-                        let nb_a = assemblies[ai].bodies.len()
-                        let ch = assemblies[ai].ws.solve_back(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, pass, joint_passes, free)
-                        let settled = joint_passes.is_settled(ch)
-                        assemblies[ai].busy = !settled && joint_passes.bias > bias_iters
-                        if assemblies[ai].busy && pass + 1u64 == bias_iters {
-                            if !assemblies[ai].ws.settle(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, bias_iters, joint_passes) {
-                                assemblies[ai].ws.solve_there(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, free)
-                            } else if free {
-                                assemblies[ai].busy = false
-                            } else {
-                                assemblies[ai].ws.guided = false
-                                assemblies[ai].ws.gradient.interrupt()
-                            }
-                        }
+                        assembly_solve_back_step(mut assemblies[ai], moving.view_of(), inv_h, pass, bias_iters, joint_passes, free)
                         assembly_push_bodies(assemblies[ai], mut moving.slice_mut(0u64, nm))
                     }
                 }
@@ -1759,16 +2010,18 @@ priv fn solve_large_island(
                         let nr = assemblies[0u64].ws.rows.len()
                         let _ = solve_rows_dir(mut assemblies[0u64].ws.rows.slice_mut(0u64, nr), mut moving.slice_mut(0u64, nm), inv_h, true, false, false)
                     }
+                } else if par_assemblies {
+                    let mov_ro = moving.view_of()
+                    let asl = assemblies.slice_mut(0u64, na)
+                    std.sync.SimPool.par_chunks_mut(mut asl, assem_chunk, |_ci, mut chunk| {
+                        for k in 0u64..chunk.len() {
+                            assembly_solve_busy_step(mut chunk[k], mov_ro, inv_h, joint_passes, free)
+                        }
+                    })
+                    for ai in 0u64..na { assembly_push_bodies(assemblies[ai], mut moving.slice_mut(0u64, nm)) }
                 } else {
                     for ai in 0u64..na {
-                        assembly_pull_bodies(mut assemblies[ai], moving.view_of(), false)
-                        let nb_a = assemblies[ai].bodies.len()
-                        if assemblies[ai].busy {
-                            let _ = assemblies[ai].ws.solve_back(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, joint_passes.bias - 1u64, joint_passes, free)
-                        } else {
-                            let nr = assemblies[ai].ws.rows.len()
-                            let _ = solve_rows_dir(mut assemblies[ai].ws.rows.slice_mut(0u64, nr), mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, true, false, false)
-                        }
+                        assembly_solve_busy_step(mut assemblies[ai], moving.view_of(), inv_h, joint_passes, free)
                         assembly_push_bodies(assemblies[ai], mut moving.slice_mut(0u64, nm))
                     }
                 }
@@ -1847,11 +2100,18 @@ priv fn solve_large_island(
                 }
             } else if na == 1u64 {
                 assemblies[0u64].ws.relax(mut moving.slice_mut(0u64, nm), inv_h, joint_passes, true)
+            } else if par_assemblies {
+                let mov_ro = moving.view_of()
+                let asl = assemblies.slice_mut(0u64, na)
+                std.sync.SimPool.par_chunks_mut(mut asl, assem_chunk, |_ci, mut chunk| {
+                    for k in 0u64..chunk.len() {
+                        assembly_relax_step(mut chunk[k], mov_ro, inv_h, joint_passes)
+                    }
+                })
+                for ai in 0u64..na { assembly_push_bodies(assemblies[ai], mut moving.slice_mut(0u64, nm)) }
             } else {
                 for ai in 0u64..na {
-                    assembly_pull_bodies(mut assemblies[ai], moving.view_of(), true)
-                    let nb_a = assemblies[ai].bodies.len()
-                    assemblies[ai].ws.relax(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, joint_passes, true)
+                    assembly_relax_step(mut assemblies[ai], moving.view_of(), inv_h, joint_passes)
                     assembly_push_bodies(assemblies[ai], mut moving.slice_mut(0u64, nm))
                 }
             }
@@ -2092,11 +2352,11 @@ priv fn plan_character_moves(mut w: Physics, terrain: Terrain, is_partial: bool,
         return w.plan_walks(QueryIndex.none(w), terrain, mover_globals.view_of(), requests.view_of())
     }
     if !w.fixed_bvh_valid {
-        w.fixed_bvh = build_fixed_query_bvh(w.entries.view_of())
+        w.fixed_bvh = build_fixed_query_bvh(w.entries.view_of(), w.config.plane)
         w.fixed_bvh_valid = true
     }
     if !w.resting_bvh_valid {
-        w.resting_bvh = build_resting_query_bvh(w.entries.view_of())
+        w.resting_bvh = build_resting_query_bvh(w.entries.view_of(), w.config.plane)
         w.resting_bvh_valid = true
     }
     let index = w.query_index()
@@ -2127,7 +2387,86 @@ pub fn Physics.step_at_with_water<W: pe_plugin.WaterField>(
     step_in(mut w, terrain, water_y, .Some(tick), field)
 }
 
+/// Keep this loose body at its current pose for one step, retaining its
+/// velocity, rotation and warm starts while other bodies move and collide.
+pub fn Physics.hold_piece_for_step(mut w: Physics, id: str) {
+    if w.piece_owner(id) is .Some(owner) && owner != id {
+        let _ = w.held_pieces.insert(id.clone(), true)
+    }
+}
+
+priv fn still_for_hold(w: Physics, id: str) -> bool {
+    if w.held_pieces.contains(id) { return true }
+    if w.find_body_present(id) is .Some(i) { return w.entries[i].body.kind is .Static }
+    true
+}
+
+priv fn held_pair(w: Physics, a: str, b: str) -> bool {
+    (w.held_pieces.contains(a) && still_for_hold(w, b)) ||
+        (w.held_pieces.contains(b) && still_for_hold(w, a))
+}
+
 priv fn step_in<W: pe_plugin.WaterField>(
+    mut w: Physics,
+    terrain: Terrain,
+    water_y: f32,
+    water_tick: Option<u32>,
+    field: W,
+) -> Result<(), str> {
+    if w.held_pieces.is_empty() {
+        return solve_step(mut w, terrain, water_y, water_tick, field)
+    }
+    let scratch = w.clone_physics()
+    scratch.forget_sleep_groups()
+    scratch.held_pieces.clear()
+    let keep = Vec.with_capacity<u64>(w.held_pieces.len())
+    for id in w.held_pieces.keys_view() {
+        let .Some(i) = scratch.find_body_present(id) else { continue }
+        if scratch.entries[i].body.kind is .Static { continue }
+        keep.push(i)
+        scratch.hold_body(i)
+    }
+    solve_step(mut scratch, terrain, water_y, water_tick, field)?
+    for i in keep { std.mem.swap(mut scratch.entries[i], mut w.entries[i]) }
+
+    // Static pairs disappear from the solver. Retain their old warm starts
+    // and their contact phase without publishing another impact.
+    let impulses = Vec.new<CachedManifold>()
+    let fresh = std.mem.replace(mut scratch.contact_impulses, Vec.new<CachedManifold>())
+    for m in move fresh {
+        if !held_pair(w, m.a, m.b) { impulses.push(move m) }
+    }
+    for m in w.contact_impulses {
+        if held_pair(w, m.a, m.b) { impulses.push(m.clone_manifold()) }
+    }
+    sort_manifolds(mut impulses)
+    scratch.contact_impulses = move impulses
+    let events = Vec.new<ContactEvent>()
+    let next = std.mem.replace(mut scratch.events, Vec.new<ContactEvent>())
+    for e in move next {
+        if !held_pair(w, e.a, e.b) { events.push(move e) }
+    }
+    for e in w.events {
+        if e.phase is .End || !held_pair(w, e.a, e.b) { continue }
+        let contact = e.clone_event()
+        contact.phase = .Stay
+        contact.impulse = 0.0f32
+        contact.tangent_impulse = 0.0f32
+        contact.closing_speed = 0.0f32
+        contact.tangent_speed = 0.0f32
+        events.push(move contact)
+    }
+    let count = events.len()
+    std.slice.sort_unstable_by(mut events.slice_mut(0u64, count), |x, y| {
+        cmp_pair_str(x.a, x.b, y.a, y.b)
+    })
+    scratch.events = move events
+    scratch.forget_sleep_groups()
+    w = move scratch
+    .Ok(())
+}
+
+priv fn solve_step<W: pe_plugin.WaterField>(
     mut w: Physics,
     terrain: Terrain,
     water_y: f32,
@@ -2156,14 +2495,22 @@ priv fn step_in<W: pe_plugin.WaterField>(
         w.sleep_groups.refresh()
         let mover_globals = Vec.new<u32>()
         let mover_results = Vec.new<Movement>()
+        let wheel_plan = WheelPlan.empty()
         if w.sleep_groups.asked {
             mover_results = plan_character_moves(mut w, terrain, true, mut mover_globals)?
+            wheel_plan = w.plan_wheels(terrain, true)?
+        }
+        for fi in 0u64..wheel_plan.force_bodies.len() {
+            let gi = wheel_plan.force_bodies[fi].to_u64()
+            if w.has_sleep_groups && !w.sleep_groups.touch_body(gi) {
+                w.forget_sleep_groups()
+            }
         }
         let partial_ok = false
         while w.has_sleep_groups {
             w.sleep_groups.asked = false
             w.sleep_groups.refresh()
-            match step_subset(mut w, terrain, water_y, water_tick, field, true, mover_globals.view_of(), mover_results.view_of()) {
+            match step_subset(mut w, terrain, water_y, water_tick, field, true, mover_globals.view_of(), mover_results.view_of(), wheel_plan) {
                 .Ok(true) => {
                     partial_ok = true
                     break
@@ -2184,7 +2531,8 @@ priv fn step_in<W: pe_plugin.WaterField>(
 
     let mover_globals = Vec.new<u32>()
     let mover_results = plan_character_moves(mut w, terrain, false, mut mover_globals)?
-    let _ = step_subset(mut w, terrain, water_y, water_tick, field, false, mover_globals.view_of(), mover_results.view_of())?
+    let wheel_plan = w.plan_wheels(terrain, false)?
+    let _ = step_subset(mut w, terrain, water_y, water_tick, field, false, mover_globals.view_of(), mover_results.view_of(), wheel_plan)?
     .Ok(())
 }
 
@@ -2211,11 +2559,11 @@ priv fn TickRules.new(config: PhysicsConfig, water_y: f32, water_tick: Option<u3
     let tick_dt: f64 = 1.0 / HZ.to_f64()
     let substeps = config.substeps.to_u64()
     let bias_iters_raw = (config.iterations.to_u64() + substeps - 1u64) / substeps
-    let spec_cfg = config.speculative_distance.to_f64()
+    let spec_cfg = if config.plane is .Some(_) { 0.0 } else { config.speculative_distance.to_f64() }
     TickRules {
-        gravity: vec3_d(config.gravity)
+        gravity: vec3_d(config.effective_gravity())
         water_y: water_y.to_f64()
-        water_tick: water_tick
+        water_tick: if config.plane is .None { water_tick } else { .None }
         tick_dt: tick_dt
         substeps: substeps
         h: tick_dt / substeps.to_f64()
@@ -2244,7 +2592,7 @@ fn find_pairs(
     let tick_dt = rules.tick_dt
     let use_broad_bvh = !is_partial && end >= 64u64
     if use_broad_bvh && !w.static_broad_valid {
-        w.static_broad_bvh = build_static_broad_bvh(w.entries.view_of())
+        w.static_broad_bvh = build_static_broad_bvh(w.entries.view_of(), w.config.plane)
         w.static_broad_valid = true
     }
     let mobile_ivs = Vec.new<BroadInterval>()
@@ -2269,7 +2617,7 @@ fn find_pairs(
             } else {
                 rigid_bounds(ev_broad, r).grow(pad)
             }
-            if r.terrain_on && !(terrain.form is .Void) && (w.config.terrain_layer & r.mask) != 0u32 {
+            if (w.config.plane is .None) && r.terrain_on && !(terrain.form is .Void) && (w.config.terrain_layer & r.mask) != 0u32 {
                 if !flat || b.min.y <= elev + PHYS_MARGIN {
                     candidates.push(BodyPair { a: i, b: end })
                 }
@@ -3266,6 +3614,7 @@ priv fn step_subset<W: pe_plugin.WaterField>(
     is_partial: bool,
     mover_globals: [u32],
     mover_results: [Movement],
+    wheel_plan: WheelPlan,
 ) -> Result<bool, str> {
     let n_entries = w.entries.len()
     let list = Vec.new<u32>()
@@ -3348,15 +3697,22 @@ priv fn step_subset<W: pe_plugin.WaterField>(
             }
             .None => .None
         }
+        let pl = w.config.plane
         let is_dyn = e.body.kind is .Dynamic
-        let moments = if is_dyn && !e.body.lock_rotation { e.moments } else { pe_math.DVec3.zero() }
-        let inv_i = if !dvec3_is_zero(moments) { inv_inertia_world(q, moments, e.principal) } else { pe_math.DMat3.zero() }
+        let moments = if is_dyn && !e.body.lock_rotation {
+            match pl { .Some(axis) => pe_math.DVec3.splat(axis.moment(e.body)), .None => e.moments }
+        } else {
+            pe_math.DVec3.zero()
+        }
+        let inv_i = rigid_inv_inertia(q, moments, e.principal, pl)
         let com = vec3_d(e.body.center_of_mass)
+        let p_eff = match pl { .Some(axis) => axis.project(p), .None => p }
+        let v_eff = match pl { .Some(axis) => axis.project(v), .None => v }
         let light_shape: Shape = match e.body.shape {
             .Sphere { radius } => .Sphere { radius }
             .Box { half_extents } => .Box { half_extents }
             .Capsule { radius, half_height } => .Capsule { radius, half_height }
-            .Mesh { .. } | .Convex { .. } | .Compound { .. } => .Sphere { radius: 0.0f32 }
+            .Mesh { .. } | .Cylinder { .. } | .Cone { .. } | .Convex { .. } | .Compound { .. } => .Sphere { radius: 0.0f32 }
         }
         bodies.push(Rigid {
             id: ""
@@ -3373,13 +3729,14 @@ priv fn step_subset<W: pe_plugin.WaterField>(
             lock_rotation: e.body.lock_rotation, can_sleep: e.body.can_sleep, buoyancy: e.body.buoyancy
             com: com, inertia_orientation: e.principal
             surface: .None
-            p: p.add(q.mul_vec3(com)), q: q, v: v, w: av
+            p: p_eff.add(q.mul_vec3(com)), q: q, v: v_eff, w: av
             force: vec3_d(e.force), torque: vec3_d(e.torque)
             mass_inv: if is_dyn { 1.0 / e.body.mass.to_f64() } else { 0.0 }
             moments: moments, inverse: inv_i
             enabled: e.pose.enabled, quiet: e.quiet, sleeping: e.pose.sleeping
             lift: e.lift, has_support: false, support_idx: 0u64, support_y: 0.0
             supported_up: false, frame: frame_idx, up: pe_math.DVec3.unit_y()
+            plane: pl, ccd: e.body.ccd
         })
     }
     bodies.push(Rigid {
@@ -3400,6 +3757,7 @@ priv fn step_subset<W: pe_plugin.WaterField>(
         enabled: true, quiet: 0u16, sleeping: false, lift: .None
         has_support: false, support_idx: 0u64, support_y: 0.0, supported_up: false
         frame: .None, up: pe_math.DVec3.unit_y()
+        plane: w.config.plane, ccd: false
     })
 
     // Apply reference-frame velocity carry (`crates/world/src/physics/solver.rs:1855`)
@@ -3433,6 +3791,15 @@ priv fn step_subset<W: pe_plugin.WaterField>(
                     bodies[i].v = v_f_now.add(v_rel)
                     bodies[i].w = fw.add(w_rel)
                 }
+            }
+        }
+    }
+    if !wheel_plan.force_bodies.is_empty() {
+        for i in 0u64..end {
+            if wheel_plan.force_for(list[i]) is .Some((wf, wt)) {
+                bodies[i].force = bodies[i].force.add(wf)
+                bodies[i].torque = bodies[i].torque.add(wt)
+                bodies[i].wake()
             }
         }
     }
@@ -3507,9 +3874,20 @@ priv fn step_subset<W: pe_plugin.WaterField>(
             if bodies[i].enabled && bodies[i].is_dynamic() && bodies[i].buoyancy > 0.0f32 { in_water = true; break }
         }
     }
-    let all_here = if deck_pushed || in_water {
+    let any_ccd = false
+    for i in 0u64..end {
+        if bodies[i].enabled && bodies[i].ccd { any_ccd = true; break }
+    }
+    let is_planar = w.config.plane is .Some(_)
+    let needs_ccd_toi = (any_ccd
+        && (is_planar
+            || in_water
+            || deck_pushed
+            || needs_bullet_toi(w.entries.view_of(), w.config.joints.view_of(), links.view_of(), excluded.view_of(), rules, bodies.view_of())))
+        || (is_partial && w.sleep_groups.has_ccd && (is_planar || in_water || deck_pushed))
+    let all_here = if needs_ccd_toi || deck_pushed || in_water || is_planar {
         solve_substeps(
-            mut w, rules, terrain, field, is_partial, links.view_of(), excluded.view_of(), mut bodies,
+            mut w, rules, terrain, field, is_partial, needs_ccd_toi, links.view_of(), excluded.view_of(), mut bodies,
             mut impulses_push, mut impulses_twist, mut peak_push, mut peak_twist, mut finds,
         )?
     } else {
@@ -3646,8 +4024,16 @@ priv fn step_subset<W: pe_plugin.WaterField>(
             hold_vec(mut pv, MAX_SPEED)
             hold_vec(mut pw, MAX_SPIN)
             let new_t = vector_snap(r.origin())
+            if r.plane is .Some(pl) {
+                new_t[pl.depth()] = w.entries[gi].pose.translation[pl.depth()]
+            }
             let new_r = rotation_snap(r.q)
             let m_slot = local_mover[i]
+            let w_contacts = Vec.new<WheelContact>()
+            if wheel_plan.contacts_for(list[i]) is .Some(wi) {
+                let src = wheel_plan.contacts[wi]
+                for k in 0u64..src.len() { w_contacts.push(src[k].clone_wheel_contact()) }
+            }
             let pose = Pose {
                 translation: new_t
                 rotation: new_r
@@ -3659,6 +4045,18 @@ priv fn step_subset<W: pe_plugin.WaterField>(
                 support: move support
                 frame: move frame_opt
                 movement: if m_slot != NONE_U32 { .Some(mover_results[m_slot.to_u64()].clone_movement()) } else { .None }
+                wheels: move w_contacts
+            }
+            if !pose.grounded {
+                for wi in 0u64..pose.wheels.len() {
+                    if pose.wheels[wi].hit is .Some(wh) {
+                        if wh.normal[1u64] >= 0.55f32 {
+                            pose.grounded = true
+                            pose.support = .Some(wh.id.clone())
+                            break
+                        }
+                    }
+                }
             }
             if m_slot != NONE_U32 {
                 let m = mover_results[m_slot.to_u64()]
@@ -3793,11 +4191,15 @@ priv fn step_subset<W: pe_plugin.WaterField>(
                 p_cur += 1u64
             }
         }
-        let sa: Option<str> = match ev_events[bodies[obs.pair.a].entry_idx.to_u64()].body.surface { .Some(s) => .Some(s.clone()), .None => .None }
+        let part_a: Option<u16> = if obs.feature.part_a == 0xffffffffu32 { .None } else { .Some(obs.feature.part_a.to_u16()) }
+        let part_b: Option<u16> = if obs.feature.part == 0xffffffffu32 { .None } else { .Some(obs.feature.part.to_u16()) }
+        let tri_a: Option<u32> = if obs.feature.triangle_a == 0xffffffffu32 { .None } else { .Some(obs.feature.triangle_a) }
+        let tri_b: Option<u32> = if obs.feature.triangle == 0xffffffffu32 { .None } else { .Some(obs.feature.triangle) }
+        let sa: Option<str> = ev_events[bodies[obs.pair.a].entry_idx.to_u64()].body.resolve_surface(tri_a, part_a)
         let sb: Option<str> = if obs.pair.b == end {
-            match w.config.terrain_surface { .Some(s) => .Some(s.clone()), .None => .None }
+            resolve_terrain_surface(terrain, w.config.terrain_surface, obs.contact.p, obs.contact.n)
         } else {
-            match ev_events[bodies[obs.pair.b].entry_idx.to_u64()].body.surface { .Some(s) => .Some(s.clone()), .None => .None }
+            ev_events[bodies[obs.pair.b].entry_idx.to_u64()].body.resolve_surface(tri_b, part_b)
         }
         let ev = ContactEvent {
             a: a_id.clone(), b: b_id.clone()
@@ -3810,8 +4212,7 @@ priv fn step_subset<W: pe_plugin.WaterField>(
             tangent_impulse: snap_f64(obs.tangent_impulse, 1048576.0)
             closing_speed: snap_f64(obs.closing_speed, 1048576.0)
             tangent_speed: snap_f64(obs.tangent_speed, 1048576.0)
-            part_a: if obs.feature.part_a == 0xffffffffu32 { .None } else { .Some(obs.feature.part_a.to_u16()) }
-            part_b: if obs.feature.part == 0xffffffffu32 { .None } else { .Some(obs.feature.part.to_u16()) }
+            part_a, part_b,
             surface_a: move sa, surface_b: move sb,
         }
         if track_notes {
@@ -3936,8 +4337,10 @@ priv fn step_subset<W: pe_plugin.WaterField>(
                     && std.f32.to_bits(e.torque[2u64]) == std.f32.to_bits(zero_f[2u64])
                     && (e.target is .None)
                     && (e.controller is .None)
+                    && e.wheels.is_empty()
                     && (e.frame_motion is .None)
                     && (e.pose.movement is .None)
+                    && e.pose.wheels.is_empty()
                 if !same_static {
                     changed[i] = true
                 }
@@ -4000,6 +4403,7 @@ priv fn step_subset<W: pe_plugin.WaterField>(
                     }
                 }
             }
+            w.entries[gi].prev_pose = .Some((w.entries[gi].pose.translation, w.entries[gi].pose.rotation))
             w.entries[gi].pose = np.clone_pose()
             w.entries[gi].quiet = quiet[i]
             w.entries[gi].lift = out_lifts[i]
@@ -4009,6 +4413,7 @@ priv fn step_subset<W: pe_plugin.WaterField>(
         w.entries[gi].torque = [0.0f32, 0.0f32, 0.0f32]
         w.entries[gi].target = .None
         w.entries[gi].controller = .None
+        w.entries[gi].wheels.clear()
     }
 
     if w.config.joints.is_empty() {

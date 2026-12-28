@@ -1,0 +1,187 @@
+/// Authoring pages bind the cursor to the actual revision, subject and
+/// canonical query. The client may change its page size between calls.
+namespace pe_modeler
+
+fn model_page(rows:[str],rev:str,digest:str,args:std.json.Value,mut out:Fields)->(u64,u64) fails {pe_plugin.PluginError} {
+    let fields=Fields.new()
+    if args is .Object {keys,values} {
+        for i in 0..keys.len() {
+            if is_listed(["cursor","limit","session","revision","requestKey","waitMs","background"],keys[i]) {continue}
+            fields.raw(keys[i],values[i].encode())
+        }
+    }
+    let canonical=pe_codec.canonicalize_json(fields.text()) catch {_=>fail pe_plugin.refused("invalid_request","The query is not valid JSON.","{}")}
+    let bind=pe_codec.digest_str("[${std.json.encode(rev)},${std.json.encode(digest)},$canonical]")
+    let offset=0u64
+    if text_arg(args,"cursor") is .Some(token) {
+        let words=token.split(":")
+        if words.len()!=2 {fail pe_plugin.refused("invalid_request","Invalid cursor.","{}")}
+        if words[0]!=bind {fail pe_plugin.refused("cursor_expired","Read the current revision or tick again.","{\"current\":\"$bind\"}")}
+        offset=std.num.parse_u64(words[1]) catch {_=>fail pe_plugin.refused("invalid_request","Invalid cursor position.","{}")}
+        if offset>rows.len() {fail pe_plugin.refused("invalid_request","Invalid cursor position.","{}")}
+    }
+    let limit=std.num.clamp(u64_arg(args,"limit",25),1u64,250u64)
+    let size=0u64
+    let page:Vec<str>=[]
+    for i in offset..std.num.min(offset+limit,rows.len()) {
+        if size+rows[i].len()>65536 && !page.is_empty() {break}
+        size+=rows[i].len()
+        page.push(rows[i].clone())
+    }
+    let end=offset+page.len()
+    out.raw("rows","[${std.text.join(page,",")}]")
+    out.put("total",rows.len())
+    out.put("source",bind)
+    out.put("truncated",end<rows.len())
+    if end<rows.len() {out.put("cursor","$bind:$end")} else {out.raw("cursor","null")}
+    (offset,end)
+}
+
+fn inspect_parts_rows(rec:Record,rev:str,args:std.json.Value,mut out:Fields) fails {pe_plugin.PluginError} {
+    let rows:Vec<str>=[]
+    for p in rec.parts {
+        if p.reach is .Some(r) && r.pieces is .Some(pair) && pair[1]!=0 {continue}
+        let rf=Fields.new()
+        rf.put("name",p.name)
+        rf.put("size",[tidy(x) for x in p.size()])
+        rf.put("center",[tidy(x) for x in p.center()])
+        rf.put("triangles",p.triangles)
+        rf.put("material",std.text.join(p.materials,"+"))
+        if p.parent is .Some(parent) {rf.put("parent",parent)}
+        if p.joint is .Some(_) {rf.put("joint",joint_words(p))}
+        if reach_words(p) is .Some(reach) {rf.put("reach",reach)}
+        if !p.sockets.is_empty() {rf.put("sockets",[s.name.clone() for s in p.sockets])}
+        if rec.kept.get_cloned(p.name) is .Some(k) {rf.put("restored",k.revision)}
+        rows.push(rf.text())
+    }
+    let _=model_page(rows,rev,rec.digest,args,mut out)?
+    out.put("size",rec.size)
+    out.put("triangles",rec.triangles)
+    out.put("materials",[name.clone() for name in rec.materials.keys_view()])
+    if !rec.shared.is_empty() {out.put("shared",rec.shared)}
+    if !rec.clips.is_empty() {out.put("clips",rec.clips)}
+}
+
+struct EdgeGroup {
+    count: u64
+    length: f64
+    angle: f64
+    convex: bool
+    closed: bool
+    center: DVec3
+}
+
+fn inspect_edges(solid:kernel.Solid,shift:kernel.Affine,mut rows:Vec<str>) {
+    let groups=std.BTreeMap.new<str,EdgeGroup>()
+    for c in kernel.edges.chains(solid) {
+        let name=c.label(solid)
+        let points=c.points()
+        let sum=DVec3.ZERO
+        for i in points {sum=sum+solid.points[i.to_u64()]}
+        let center=kernel.over(sum,std.num.max(points.len(),1u64).to_f64())
+        let g=groups.get_cloned(name) ?? EdgeGroup {count:0,length:0.0,angle:c.angle(),convex:c.convex,closed:c.closed,center}
+        g.count+=1
+        g.length+=c.length(solid)
+        groups.insert(name,move g)
+    }
+    for (name,g) in move groups.entries_cloned() {
+        let row=Fields.new()
+        row.put("edge",name)
+        row.put("length",tidy(g.length))
+        row.put("angle",kernel.round(kernel.degrees(g.angle)*10.0)/10.0)
+        row.put("convex",g.convex)
+        row.put("center",tidy3(shift.point(g.center)))
+        if g.closed {row.put("loop",true)}
+        if g.count>1 {row.put("count",g.count)}
+        rows.push(row.text())
+    }
+}
+
+fn inspect_wall_rows(model:kernel.Model,args:std.json.Value,mut out:Fields) fails {pe_plugin.PluginError} {
+    let wanted=text_arg(args,"part")
+    if wanted is .Some(name) && model.find(name) is .None {fail explained(unknown("part",name,[p.name.clone() for p in model.parts]))}
+    let rows:Vec<(f64,str)>=[]
+    for r in kernel.check.table(model) {
+        if wanted is .Some(name) && name!=r.name {continue}
+        if r.thinnest is .Some(t) {
+            let row=Fields.new()
+            row.put("part",r.name)
+            row.put("thinnest",tidy(t))
+            rows.push((t,row.text()))
+        }
+    }
+    rows.sort_by(|a:(f64,str),b:(f64,str)|->Ordering {if a.0<b.0 {.Less} else if a.0>b.0 {.Greater} else {.Equal}})
+    out.put("total",rows.len())
+    let page=[rows[i].1.clone() for i in 0..std.num.min(rows.len(),24u64)]
+    let walls="[${std.text.join(page,",")}]"
+    out.raw("walls",walls)
+    out.raw("rows",walls)
+}
+
+fn inspect_part_details(mut pf:Fields,pr:PartRow,model:kernel.Model,index:u64,report:kernel.check.Report) {
+    if index<report.parts.len() && report.parts[index].to_json() is .Object {keys,values} {
+        for i in 0..keys.len() {pf.raw(keys[i],values[i].encode())}
+    }
+    if pr.joint is .Some(j) {
+        pf.put("joint",joint_words(pr))
+        pf.put("axis",j.axis)
+        if !j.physics.is_empty() {pf.put("physics",j.physics)}
+    }
+    if reach_words(pr) is .Some(text) {pf.put("reach",text)}
+    if !pr.sockets.is_empty() {
+        let sockets:Vec<str>=[]
+        for socket in pr.sockets {
+            let r=socket.rotation
+            let q=kernel.Quat {x:r[0],y:r[1],z:r[2],w:r[3]}
+            let row=Fields.new()
+            row.put("name",socket.name)
+            row.put("at",tidy3(DVec3.from_array(pr.origin)+DVec3.from_array(socket.translation)))
+            row.put("normal",tidy3(q.vec(DVec3.Y)))
+            row.put("accepts",socket.accepts)
+            sockets.push(row.text())
+        }
+        pf.raw("sockets","[${std.text.join(sockets,",")}]")
+    }
+    if pr.fits is .Some(fits) {
+        let colliders:Vec<str>=[]
+        for f in fits {
+            let row=Fields.new()
+            if f.shape.get_view("type") is .Some(t) {row.raw("type",t.encode())} else {row.raw("type","null")}
+            row.put("error",f.error)
+            colliders.push(row.text())
+        }
+        pf.raw("collidersMade","[${std.text.join(colliders,",")}]")
+    }
+    pf.put("children",[p.name.clone() for p in model.parts if p.parent==.Some(index)])
+    let owners=model.parts[index].solid.owner.view_of()
+    let used=Vec.filled<bool>(model.parts[index].solid.surfaces.len(),false)
+    let n=0u64
+    for owner in owners {let k=owner.to_u64();if !used[k] {used[k]=true;n+=1}}
+    pf.put("surfaces",n)
+    if !pr.touches.is_empty() {pf.put("touches",pr.touches)}
+    if !pr.colliders.is_empty() {pf.put("colliders",pr.colliders)}
+    if !pr.coats.is_empty() {pf.put("coats",pr.coats)}
+}
+
+fn model_compare_views(
+    mut ctx:pe_plugin.AuthorCtx,id:str,args:std.json.Value,style:PictureStyle,mut out:Fields,
+    earlier:kernel.Model,old_grade:Quality,later:kernel.Model,new_grade:Quality,
+) fails {pe_plugin.PluginError} {
+    let sheets:Vec<Picture>=[]
+    for word in ["before","after"] {
+        let shots:Vec<PreviewShot> = if args.get_view("views") is .None && args.get_view("poses") is .None {
+            [PreviewShot.named("hero"),PreviewShot.named("front")]
+        } else if word=="before" {parse_preview_shots(earlier,args,[])?}
+        else {parse_preview_shots(later,args,[])?}
+        if shots.is_empty() {return}
+        for i in 0..shots.len() {shots[i].label="$word: ${shots[i].label}"}
+        let sheet=if word=="before" {draw_requested(mut ctx,id,earlier,old_grade,shots,style,[],mut out)?}
+            else {draw_requested(mut ctx,id,later,new_grade,shots,style,[],mut out)?}
+        sheets.push(move sheet)
+    }
+    let sheet=join_model_sheets(sheets)
+    let (_,path,thumb)=keep_preview_picture(mut ctx,sheet,"compare")
+    let paths:Vec<str>=[path]
+    out.put("previews",paths)
+    out.raw("thumbnails","[$thumb]")
+}

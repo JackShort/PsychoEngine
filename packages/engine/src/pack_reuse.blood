@@ -1,11 +1,13 @@
-/// Content-addressed BLAKE3 deduplication and incremental build reuse matching
-/// `crates/engine/src/pack_reuse.rs`.
+/// Content-addressed BLAKE3 deduplication, full incremental build reuse across sealed builds
+/// (`crates/engine/src/pack_reuse.rs`), and browser Cache Storage continuity across updates
+/// (`origin/main` commit `498759fe2`: *"Keep a game's files in the browser from one build to the next"*).
 namespace engine
 
 @derive(Copy, Eq, Show)
 pub enum ReuseMode {
     DevImmutable
     ReleaseStrict
+    Isolated
 }
 
 /// Content-addressed payload store deduplicating identical byte blobs by 64-hex BLAKE3 digest.
@@ -88,4 +90,386 @@ pub fn plan_incremental_reuse(
         }
     }
     ReusePlanReport { mode, reused_files, fresh_files, reused_bytes, fresh_bytes }
+}
+
+// ---------------------------------------------------------------------------
+// Real Incremental Build Reuse Engine (`crates/engine/src/pack_reuse.rs`)
+// ---------------------------------------------------------------------------
+
+/// Metadata of one logical file from a prior sealed build's `manifest.json`.
+pub struct PreviousFileMeta {
+    pub logical_path: str
+    pub delivery_path: str
+    pub sha256: str
+    pub raw_bytes: u64
+    pub transfer_bytes: u64
+    pub gzip_sha256: Option<str>
+    pub brotli_bytes: Option<u64>
+    pub brotli_sha256: Option<str>
+    pub brotli_direct: bool
+    pub brotli_only: bool
+    pub startup: bool
+    pub mime: str
+}
+
+pub fn PreviousFileMeta.clone_meta(m: PreviousFileMeta) -> PreviousFileMeta {
+    PreviousFileMeta {
+        logical_path: m.logical_path.clone()
+        delivery_path: m.delivery_path.clone()
+        sha256: m.sha256.clone()
+        raw_bytes: m.raw_bytes
+        transfer_bytes: m.transfer_bytes
+        gzip_sha256: match m.gzip_sha256 { .Some(s) => .Some(s.clone()), .None => .None }
+        brotli_bytes: m.brotli_bytes
+        brotli_sha256: match m.brotli_sha256 { .Some(s) => .Some(s.clone()), .None => .None }
+        brotli_direct: m.brotli_direct
+        brotli_only: m.brotli_only
+        startup: m.startup
+        mime: m.mime.clone()
+    }
+}
+
+/// A prior sealed build directory and its parsed manifest (`pack_reuse.rs::Previous`).
+pub struct PreviousBuild {
+    pub root: str
+    pub build_id: str
+    pub wire_format: str
+    pub mode: ReuseMode
+    pub files: pe_codec.SortedMap<PreviousFileMeta>
+}
+
+pub fn PreviousBuild.from_manifest_json(root: str, manifest_json: str, mode: ReuseMode) -> Result<PreviousBuild, EngineFault> {
+    let mv = parse_json_obj(manifest_json)?
+    let build_id = j_req_str(mv, "build")?
+    let wire_format = j_opt_str(mv, "wire") ?? ""
+    let files = pe_codec.SortedMap.new<PreviousFileMeta>()
+    if mv.get_view("files") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let lpath = keys[i].clone()
+            let fv = values[i]
+            let dpath = match j_opt_str(fv, "path") { .Some(s) => s, .None => continue }
+            let sha = match j_opt_str(fv, "sha256") { .Some(s) => s, .None => continue }
+            let raw_bytes = match j_opt_u64(fv, "bytes", 0u64) { .Ok(n) => n, .Err(_) => continue }
+            let transfer_bytes = match j_opt_u64(fv, "transfer", raw_bytes) { .Ok(n) => n, .Err(_) => raw_bytes }
+            let gz_sha = j_opt_str(fv, "gzipSha256")
+            let startup = j_opt_bool(fv, "startup", false)
+            let mime = j_opt_str(fv, "type") ?? mime_for_path(lpath)
+            let br_bytes: Option<u64> = .None
+            let br_sha: Option<str> = .None
+            let br_direct = false
+            let br_only = false
+            if fv.get_view("brotli") is .Some(bv) {
+                if bv.is_object() {
+                    if j_opt_u64(bv, "bytes", 0u64) is .Ok(bb) && bb > 0u64 { br_bytes = .Some(bb) }
+                    br_sha = j_opt_str(bv, "sha256")
+                    br_direct = match j_opt_u64(bv, "direct", 0u64) { .Ok(v) => v == 1u64, .Err(_) => false }
+                    br_only = match j_opt_u64(bv, "only", 0u64) { .Ok(v) => v == 1u64, .Err(_) => false }
+                }
+            }
+            let _ = files.insert(lpath.clone(), PreviousFileMeta {
+                logical_path: lpath
+                delivery_path: dpath
+                sha256: sha
+                raw_bytes
+                transfer_bytes
+                gzip_sha256: move gz_sha
+                brotli_bytes: br_bytes
+                brotli_sha256: move br_sha
+                brotli_direct: br_direct
+                brotli_only: br_only
+                startup
+                mime
+            })
+        }
+    }
+    .Ok(PreviousBuild { root: root.clone(), build_id, wire_format, mode, files: move files })
+}
+
+pub fn PreviousBuild.load_dir(dir: str, mode: ReuseMode) -> Result<Option<PreviousBuild>, EngineFault> needs { std.sys.Fs } {
+    if dir.is_empty() { return .Ok(.None) }
+    let mpath = "${dir}/manifest.json"
+    if !(std.sys.Fs.exists(mpath) catch { std.sys.IoError { .. } => false }) {
+        return .Ok(.None)
+    }
+    let text = std.sys.Fs.read_text(mpath) catch {
+        _ => return .Ok(.None)
+    }
+    match PreviousBuild.from_manifest_json(dir, text, mode) {
+        .Ok(prev) => .Ok(.Some(move prev))
+        .Err(_) => .Ok(.None)
+    }
+}
+
+/// Verified payloads reused from a prior sealed build without re-running Gzip or Brotli encoders.
+pub struct ReusedPayloads {
+    pub raw: Vec<u8>
+    pub gzip: Option<Vec<u8>>
+    pub brotli: Option<Vec<u8>>
+    pub meta: PreviousFileMeta
+}
+
+/// Mutable incremental reuse tracker for one build (`pack_reuse.rs::Reuse`).
+pub struct ReuseState {
+    pub previous: Option<PreviousBuild>
+    pub originals: bool
+    pub hits: u64
+    pub linked_files: u64
+    pub linked_bytes: u64
+    pub input_bytes: u64
+    pub output_bytes: u64
+    pub misses: u64
+}
+
+pub fn ReuseState.new(move previous: Option<PreviousBuild>, originals: bool) -> ReuseState {
+    ReuseState {
+        previous: move previous
+        originals
+        hits: 0u64
+        linked_files: 0u64
+        linked_bytes: 0u64
+        input_bytes: 0u64
+        output_bytes: 0u64
+        misses: 0u64
+    }
+}
+
+pub fn ReuseState.could_lend(r: ReuseState, byte_len: u64) -> bool {
+    match r.previous {
+        .Some(prev) => {
+            let min_bytes: u64 = if prev.mode == .DevImmutable { 4096u64 } else { 32768u64 }
+            byte_len >= min_bytes
+        }
+        .None => false
+    }
+}
+
+/// Checks if `previous` holds an exact reusable match for `(key, data, startup)` (`pack_reuse.rs::entry`).
+pub fn ReuseState.find_entry(r: ReuseState, key: str, data: [u8], startup: bool) -> Option<PreviousFileMeta> {
+    if !r.could_lend(data.len()) { return .None }
+    let .Some(prev) = r.previous else { return .None }
+    if prev.wire_format != WIRE_FORMAT { return .None }
+    let .Some(item) = prev.files.get_view(key) else { return .None }
+    let expected_path = "app-${prev.build_id}/${key}"
+    let same_originals = (item.gzip_sha256 is .None) == r.originals
+    let ok = item.startup == startup
+        && !item.brotli_only
+        && same_originals
+        && item.mime == mime_for_path(key)
+        && item.raw_bytes == data.len()
+        && item.delivery_path == expected_path
+        && item.sha256 == pe_codec.sha256(data)
+    if ok { .Some(item.clone_meta()) } else { .None }
+}
+
+pub fn ReuseState.lends(r: ReuseState, key: str, data: [u8], startup: bool) -> bool {
+    r.find_entry(key, data, startup) is .Some(_)
+}
+
+/// Attempts verified byte-exact reuse of raw + `.gz` + `.br` payloads from `previous.root` on disk.
+/// Any missing, length-mismatched, or SHA-256-corrupted source increments `r.misses` and returns
+/// `.None` so the caller transparently falls back to re-encoding from `data` (`pack_reuse.rs::copy_item`).
+pub fn ReuseState.try_reuse_from_disk(
+    mut r: ReuseState,
+    key: str,
+    data: [u8],
+    startup: bool,
+) -> Option<ReusedPayloads> needs { std.sys.Fs } {
+    let .Some(item) = r.find_entry(key, data, startup) else { return .None }
+    let .Some(prev) = r.previous else { return .None }
+
+    let verify_file = |rel: str, expected_len: u64, expected_sha: str| -> Option<Vec<u8>> {
+        let full = "${prev.root}/${rel}"
+        let st = std.sys.Fs.lstat(full) catch { std.sys.IoError { .. } => return .None }
+        if !(st.kind is std.sys.FileKind.File) || st.len != expected_len { return .None }
+        let bytes = std.sys.Fs.read(full) catch { std.sys.IoError { .. } => return .None }
+        if bytes.len() != expected_len || pe_codec.sha256(bytes.view_of()) != expected_sha { return .None }
+        .Some(move bytes)
+    }
+
+    let .Some(raw_buf) = verify_file(item.delivery_path, item.raw_bytes, item.sha256) else {
+        r.misses += 1u64
+        return .None
+    }
+    let out_bytes = raw_buf.len()
+
+    let gz_opt: Option<Vec<u8>> = .None
+    if item.gzip_sha256 is .Some(gz_sha) {
+        let .Some(gz_buf) = verify_file("${item.delivery_path}.gz", item.transfer_bytes, gz_sha) else {
+            r.misses += 1u64
+            return .None
+        }
+        out_bytes += gz_buf.len()
+        gz_opt = .Some(move gz_buf)
+    }
+
+    let br_opt: Option<Vec<u8>> = .None
+    if item.brotli_bytes is .Some(bb) && item.brotli_sha256 is .Some(bsha) {
+        let .Some(br_buf) = verify_file("${item.delivery_path}.br", bb, bsha) else {
+            r.misses += 1u64
+            return .None
+        }
+        out_bytes += br_buf.len()
+        br_opt = .Some(move br_buf)
+    }
+
+    r.hits += 1u64
+    r.input_bytes += data.len()
+    r.output_bytes += out_bytes
+    if prev.mode == .DevImmutable {
+        r.linked_files += 1u64
+        r.linked_bytes += out_bytes
+    }
+
+    .Some(ReusedPayloads {
+        raw: move raw_buf
+        gzip: move gz_opt
+        brotli: move br_opt
+        meta: move item
+    })
+}
+
+pub fn ReuseState.summary_json(r: ReuseState) -> str {
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"source\":")
+    match r.previous {
+        .Some(prev) => jb.push_str(prev.build_id)
+        .None => jb.push_raw("null")
+    }
+    jb.push_raw(",\"mode\":")
+    match r.previous {
+        .Some(prev) => jb.push_str(if prev.mode == .DevImmutable { "devImmutable" } else { "isolated" })
+        .None => jb.push_raw("null")
+    }
+    jb.push_raw(",\"files\":")
+    jb.push_u64(r.hits)
+    jb.push_raw(",\"linkedFiles\":")
+    jb.push_u64(r.linked_files)
+    jb.push_raw(",\"linkedBytes\":")
+    jb.push_u64(r.linked_bytes)
+    jb.push_raw(",\"inputBytes\":")
+    jb.push_u64(r.input_bytes)
+    jb.push_raw(",\"outputBytes\":")
+    jb.push_u64(r.output_bytes)
+    jb.push_raw(",\"failedCopies\":")
+    jb.push_u64(r.misses)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+// ---------------------------------------------------------------------------
+// Browser Cache Continuity Across Builds (`origin/main` commit `498759fe2`)
+// ---------------------------------------------------------------------------
+
+/// Canonical browser Cache Storage module (`web/keep.mjs`, commit `498759fe2`) bundled into
+/// portable web exports so returning visitors keep unchanged files by SHA-256 content digest
+/// across `app-<build>/` updates.
+pub const KEEP_MJS_SOURCE: str = "// Files of the game that the browser keeps from one build to the next. Every build has a folder\n// of its own, so after an update the browser's own cache knows none of its addresses. This store\n// knows the files by their contents. One store belongs to the folder that holds the builds.\nconst prefix='game files ',month=30*24*3600*1000\nconst local=host=>/^(.*\\.)?localhost$|^127\\.|^\\[::1\\]$/.test(host)\n\nexport async function openKept(wanted,base,store=globalThis.caches,storage=globalThis.navigator?.storage){\n  const folder=new URL('../',base)\n  if(wanted===false||wanted!==true&&local(folder.hostname)||!store||!storage?.estimate)return null\n  const name=prefix+folder.pathname\n  let late\n  try{\n    const known=await Promise.race([store.has(name),new Promise((_,no)=>{late=setTimeout(no,1000)})])\n    return new Kept(store,storage,name,known?await store.open(name):null)\n  }catch{return null}\n  finally{clearTimeout(late)}\n}\nexport class Kept{\n  constructor(store,storage,name,cache){\n    this.store=store;this.storage=storage;this.name=name;this.cache=cache\n    this.old=cache\n    this.fresh=new Map();this.writing=null;this.closed=false;this.sizes=null;this.misses=0;this.room=0;this.copied=0;this.last=0\n  }\n  async read(sum){\n    try{return await this.old?.match('/'+sum,{ignoreVary:true})}catch{}\n  }\n  drop(sum){this.old?.delete('/'+sum).catch(()=>{})}\n  add(sum,url){if(!this.closed)this.fresh.set(sum,url)}\n  write(manifest){\n    if(this.closed||this.writing||this.sizes&&!this.fresh.size)return\n    this.writing=this.copy(manifest).catch(()=>{this.closed=true;this.fresh.clear()}).finally(()=>{this.writing=null})\n  }\n  async copy(manifest){\n    this.cache??=await this.store.open(this.name)\n    if(!this.sizes){this.sizes=sizes(manifest.files);await this.clear(manifest.build)}\n    const now=performance.now(),most=Math.min(16,Math.max(1,(now-this.last)/8))\n    this.last=now\n    for(let i=0;i<most&&this.fresh.size;i++){\n      if(this.copied++%64===0){\n        const {usage,quota}=await this.storage.estimate()\n        this.room=quota/4-usage\n      }\n      const [[sum,url]]=this.fresh\n      this.fresh.delete(sum)\n      const answer=await fetch(url,{cache:'only-if-cached',mode:'same-origin'}).catch(()=>null)\n      if(!answer?.ok){\n        if(++this.misses===3)throw Error('The browser does not cache this game')\n        continue\n      }\n      this.misses=0\n      this.room-=this.sizes.get(sum)??0\n      if(this.room<0)throw Error('No room')\n      await this.cache.put('/'+sum,answer)\n    }\n  }\n  async clear(build){\n    const last=await this.cache.match('/last').then(answer=>answer?.json()).catch(()=>null)\n    if(last?.build!==build)for(const {url} of await this.cache.keys())\n      if(!this.sizes.has(new URL(url).pathname.slice(1)))await this.cache.delete(url)\n    await this.cache.put('/last',new Response(JSON.stringify({build,at:Date.now()})))\n    for(const name of await this.store.keys()){\n      if(!name.startsWith(prefix)||name===this.name)continue\n      const {at=0}=await this.store.open(name).then(cache=>cache.match('/last')).then(answer=>answer?.json()).catch(()=>null)??{}\n      if(Date.now()-at>month)await this.store.delete(name)\n    }\n  }\n}\nexport function sizes(files){\n  const all=new Map()\n  for(const {sha256,bytes,brotli} of Object.values(files)){\n    all.set(sha256,bytes)\n    if(brotli)all.set(brotli.sha256,brotli.bytes)\n  }\n  return all\n}\n"
+
+/// Content-addressed map (`sha256 -> byte_len`) of every original & Brotli file in `manifest_json`,
+/// matching `web/keep.mjs::sizes(manifest.files)` (`498759fe2`) 1:1.
+pub fn manifest_content_sizes(manifest_json: str) -> Result<pe_codec.SortedMap<u64>, EngineFault> {
+    let mv = parse_json_obj(manifest_json)?
+    let out = pe_codec.SortedMap.new<u64>()
+    if mv.get_view("files") is .Some(.Object { keys: _, values }) {
+        for i in 0u64..values.len() {
+            let fv = values[i]
+            if j_opt_str(fv, "sha256") is .Some(sha) {
+                let sz = j_opt_u64(fv, "bytes", 0u64)?
+                let _ = out.insert(sha, sz)
+            }
+            if fv.get_view("brotli") is .Some(bv) {
+                if bv.is_object() {
+                    if j_opt_str(bv, "sha256") is .Some(bsha) {
+                        let bsz = j_opt_u64(bv, "bytes", 0u64)?
+                        let _ = out.insert(bsha, bsz)
+                    }
+                }
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+pub struct BrowserKeepReport {
+    pub prev_build: str
+    pub next_build: str
+    pub cached_files: u64
+    pub fetched_files: u64
+    pub cached_bytes: u64
+    pub fetched_bytes: u64
+    pub evicted_hashes: Vec<str>
+}
+
+pub fn BrowserKeepReport.to_json(r: BrowserKeepReport) -> str {
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"prevBuild\":"); jb.push_str(r.prev_build)
+    jb.push_raw(",\"nextBuild\":"); jb.push_str(r.next_build)
+    jb.push_raw(",\"keptFiles\":"); jb.push_u64(r.cached_files)
+    jb.push_raw(",\"fetchedFiles\":"); jb.push_u64(r.fetched_files)
+    jb.push_raw(",\"keptBytes\":"); jb.push_u64(r.cached_bytes)
+    jb.push_raw(",\"fetchedBytes\":"); jb.push_u64(r.fetched_bytes)
+    jb.push_raw(",\"evictedFiles\":"); jb.push_u64(r.evicted_hashes.len())
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Computes exact browser Cache Storage reuse & eviction across two sealed builds (`498759fe2`).
+pub fn analyze_browser_cache_continuity(prev_manifest_json: str, next_manifest_json: str) -> Result<BrowserKeepReport, EngineFault> {
+    let pm = parse_json_obj(prev_manifest_json)?
+    let nm = parse_json_obj(next_manifest_json)?
+    let prev_build = j_opt_str(pm, "build") ?? ""
+    let next_build = j_opt_str(nm, "build") ?? ""
+    let prev_sizes = manifest_content_sizes(prev_manifest_json)?
+    let next_sizes = manifest_content_sizes(next_manifest_json)?
+
+    let cached_files: u64 = 0u64
+    let fetched_files: u64 = 0u64
+    let cached_bytes: u64 = 0u64
+    let fetched_bytes: u64 = 0u64
+    if nm.get_view("files") is .Some(.Object { keys: _, values }) {
+        for i in 0u64..values.len() {
+            let fv = values[i]
+            let use_br = false
+            let key_sha = j_opt_str(fv, "sha256") ?? ""
+            let sz = j_opt_u64(fv, "bytes", 0u64)?
+            if fv.get_view("brotli") is .Some(bv) && bv.is_object() {
+                let only = (j_opt_u64(bv, "only", 0u64)?) == 1u64
+                let direct = (j_opt_u64(bv, "direct", 0u64)?) == 1u64
+                if only || direct {
+                    if j_opt_str(bv, "sha256") is .Some(bs) {
+                        use_br = true
+                        key_sha = bs
+                        sz = j_opt_u64(bv, "bytes", sz)?
+                    }
+                }
+            }
+            let _ = use_br
+            if prev_sizes.contains(key_sha) {
+                cached_files += 1u64
+                cached_bytes += sz
+            } else {
+                fetched_files += 1u64
+                fetched_bytes += sz
+            }
+        }
+    }
+
+    let evicted = Vec.new<str>()
+    for i in 0u64..prev_sizes.len() {
+        if prev_sizes.key_at(i) is .Some(k) {
+            if !next_sizes.contains(k) {
+                evicted.push(k.to_owned())
+            }
+        }
+    }
+
+    .Ok(BrowserKeepReport {
+        prev_build
+        next_build
+        cached_files
+        fetched_files
+        cached_bytes
+        fetched_bytes
+        evicted_hashes: move evicted
+    })
 }

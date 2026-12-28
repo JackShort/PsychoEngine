@@ -171,3 +171,70 @@ pub fn opening_is_slip(opens_since: Option<f32>, events: [std.json.Value], time:
     }
     has_press && !has_explicit
 }
+
+/// Computes whether the engine's built-in opening panel should appear when `opening` is active
+/// and the game's view did not read `opening` (`opening.rs::Surface::untold`).
+pub fn opening_untold(opening_val: std.json.Value, view_read_opening: bool) -> Option<Opening> {
+    if view_read_opening || (opening_val is .Null) { return .None }
+    match opening_val {
+        .Object { .. } => {
+            let kind = j_get_str(opening_val, "kind") ?? ""
+            if kind != "load" && kind != "replay" { return .None }
+            let tick = j_get_u64(opening_val, "tick") ?? 0u64
+            let ticks = j_get_u64(opening_val, "ticks") ?? 0u64
+            let pct = if ticks == 0u64 { 0u64 } else { u64_min(tick * 100u64 / ticks, 100u64) }
+            .Some(Opening { replay: kind == "replay", percent: pct })
+        }
+        _ => .None
+    }
+}
+
+/// Updates `opens_since` timer when opening starts/stops (`opening.rs::Surface::opens`).
+pub fn Surface.opens(mut s: Surface, opening: Option<Opening>, time: f32) {
+    match opening {
+        .Some(op) => {
+            if s.opens_since is .None { s.opens_since = .Some(time) }
+            s.shown_opening = .Some(op)
+        }
+        .None => {
+            s.opens_since = .None
+            s.shown_opening = .None
+        }
+    }
+}
+
+/// Intercepts events aimed at the built-in opening panel (`engine-opening*`), keeping them
+/// invisible to the game, ignoring backdrop clicks, applying the 400 ms slip guard, and
+/// queueing `command("cancelLoad")` on explicit cancel (`opening.rs::Surface::hear_panel`).
+pub fn Surface.hear_panel(mut s: Surface) {
+    if s.shown_opening is .None { return }
+    let kept = Vec.new<std.json.Value>()
+    let panel_evs = Vec.new<std.json.Value>()
+    let cancel_requested = false
+    for i in 0u64..s.router.events.len() {
+        let ev = s.router.events[i]
+        let id = j_get_str(ev, "id") ?? ""
+        let cur = j_get_str(ev, "current") ?? ""
+        let action = j_get_str(ev, "action") ?? ""
+        if opening_owns(id) || opening_owns(cur) || action == OPENING_CANCEL {
+            panel_evs.push(ev.clone())
+            let kind = j_get_str(ev, "kind") ?? ""
+            let is_backdrop = kind == "dismiss" && j_get_str(j_get(ev, "detail"), "reason") == .Some("backdrop")
+            if !is_backdrop && (action == OPENING_CANCEL || kind == "dismiss") {
+                cancel_requested = true
+            }
+        } else {
+            kept.push(ev.clone())
+        }
+    }
+    s.router.events = move kept
+    if cancel_requested && !opening_is_slip(s.opens_since, panel_evs.view_of(), s.last_ms) {
+        let cmd = std.json.object()
+        cmd.push("kind", j_str("platform"))
+        cmd.push("name", j_str("cancelLoad"))
+        cmd.push("data", j_empty_obj())
+        if s.commands.len() < MAX_COMMANDS {
+            s.commands.push(cmd.finish())
+        }
+    }
+}

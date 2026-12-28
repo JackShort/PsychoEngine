@@ -16,6 +16,21 @@ priv const CHANNEL_GLANCE_NS: u64 = 5_000_000u64
 /// Whether the private channel is a named pipe on this system.
 priv fn channel_is_pipe() -> bool { std.os.target() is .Windows }
 
+/// Validates a Windows named pipe address via `engine.validate_windows_pipe_name`
+/// (`packages/engine/src/transport.blood:130`), normalizing fault code to `"invalid_socket"`.
+pub fn validate_pipe_channel_address(address: str) -> Result<str, engine.EngineFault> {
+    match engine.validate_windows_pipe_name(address) {
+        .Ok(valid) => .Ok(valid)
+        .Err(f) => .Err(engine.EngineFault.new("invalid_socket", f.message))
+    }
+}
+
+/// Validates and builds an owner-only Windows SDDL security descriptor for a named pipe
+/// via `engine.build_pipe_sddl` (`packages/engine/src/transport.blood:147`).
+pub fn validate_pipe_owner_sddl(sid: str) -> Result<str, engine.EngineFault> {
+    engine.build_pipe_sddl(sid)
+}
+
 /// Sends one request to the service at `address` and returns its answer.
 pub fn ask_over_channel(address: str, request_json: str) -> Result<str, engine.EngineFault>
 needs { std.sys.Unix, std.sys.Net, pe.ffi.pipe.PipeRaw } {
@@ -76,11 +91,12 @@ priv fn pipe_exchange(address: str, request_json: str) -> Result<str, engine.Eng
 
 /// Opens the pipe of the service, sends one line and returns the open end.
 priv fn send_over_pipe(address: str, line: str) -> Result<u64, engine.EngineFault> needs { pe.ffi.pipe.PipeRaw } {
+    let valid_addr = validate_pipe_channel_address(address)?
     let framed = engine.encode_framed_line(line)?
-    let name: [u8] = address
+    let name: [u8] = valid_addr
     let r = pe.ffi.pipe.no_result()
     let pipe = pe.ffi.pipe.PipeRaw.connect(name, PIPE_PATIENCE_MS, mut r)
-    if pipe == 0u64 { return .Err(pipe_fault(address, r)) }
+    if pipe == 0u64 { return .Err(pipe_fault(valid_addr, r)) }
     let sent: u64 = 0u64
     while sent < framed.len() {
         pe.ffi.pipe.PipeRaw.send(pipe, framed.view_of()[sent..framed.len()], mut r)
@@ -90,7 +106,7 @@ priv fn send_over_pipe(address: str, line: str) -> Result<u64, engine.EngineFaul
         }
         if r.status != pe.ffi.pipe.PIPE_OK {
             close_pipe(pipe)
-            return .Err(pipe_fault(address, r))
+            return .Err(pipe_fault(valid_addr, r))
         }
         sent += r.bytes
     }
@@ -129,10 +145,11 @@ priv fn read_pipe_answer(address: str, pipe: u64) -> Result<str, engine.EngineFa
 /// Takes the name `address` for this service. There is no file to clean up: the name is free again when
 /// the process ends, however it ends.
 priv fn listen_at_pipe(address: str) -> Result<u64, engine.EngineFault> needs { pe.ffi.pipe.PipeRaw } {
-    let name: [u8] = address
+    let valid_addr = validate_pipe_channel_address(address)?
+    let name: [u8] = valid_addr
     let r = pe.ffi.pipe.no_result()
     let door = pe.ffi.pipe.PipeRaw.listen(name, mut r)
-    if door == 0u64 { return .Err(pipe_fault(address, r)) }
+    if door == 0u64 { return .Err(pipe_fault(valid_addr, r)) }
     .Ok(door)
 }
 
@@ -231,4 +248,363 @@ needs { std.sys.Poll, std.sys.Net, pe.ffi.pipe.PipeRaw } {
     c.tx.clear()
     c.tx_off = 0u64
     if c.close_after_tx { close_and_deregister_client(mut poller, mut c, mut slots) }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-Platform Stay-Alive Service (`pe __stay` & `pe __resident`)
+// ---------------------------------------------------------------------------
+
+/// Run-oriented operations that route automatically through `pe __resident` when
+/// `ENGINE_RESIDENT != "0"` and no explicit `--socket`/`ENGINE_SOCKET` is given,
+/// matching `origin/main:crates/engine/src/transport/resident.rs::CALLS` 1:1.
+pub const RESIDENT_CALLS: [str; 21] = [
+    "run.start", "run.input", "run.step", "run.until", "run.seek", "run.fork", "run.restore", "run.reload",
+    "run.intervene", "run.stop", "run.snapshot", "run.subscribe", "run.inspect", "run.interventions", "run.events",
+    "run.query", "play.inspect", "play.actors", "play.why", "physics.query", "trace.explain",
+]
+
+/// Threshold (500 ms) above which an unset `ENGINE_RESIDENT` spawns a stay-alive resident,
+/// matching `origin/main:crates/engine/src/runner/warm.rs::SLOW`.
+pub const RESIDENT_SLOW_NS: u64 = 500_000_000u64
+
+/// Returns true iff `op` is eligible for automatic stay-alive resident forwarding.
+pub fn is_resident_call(op: str) -> bool {
+    for i in 0u64..RESIDENT_CALLS.len() {
+        if RESIDENT_CALLS[i] == op { return true }
+    }
+    false
+}
+
+/// Computes the platform-native stay-alive channel address for `home`:
+/// - Windows (`is_windows == true`): validated `\\.\pipe\pe-res-<16hex>` via `engine.validate_windows_pipe_name`
+/// - POSIX (`is_windows == false`): owner-only (`0o600`) Unix domain socket `/tmp/pe-res-<16hex>.sock`
+pub fn stay_channel_address_for_os(home: str, is_windows: bool) -> Result<str, engine.EngineFault> {
+    let key = engine.short_digest(pe_codec.digest_str("pe-resident:${engine.ENGINE_VERSION}:${home}"), 16u64)
+    if is_windows {
+        return validate_pipe_channel_address("${engine.WINDOWS_PIPE_PREFIX}pe-res-${key}")
+    }
+    let sock = "/tmp/pe-res-${key}.sock"
+    if sock.len() >= 100u64 {
+        return .Err(engine.EngineFault.new("invalid_socket", "resident socket path exceeds 99 bytes"))
+    }
+    .Ok(sock)
+}
+
+/// Computes the stay-alive channel address for the current host OS.
+pub fn stay_channel_address(home: str) -> Result<str, engine.EngineFault> {
+    stay_channel_address_for_os(home, channel_is_pipe())
+}
+
+/// Computes the process- and environment-scoped stay-alive channel address matching
+/// `origin/main:crates/engine/src/transport/resident.rs::address` + `unix.rs::address`:
+/// hashes the engine version, `home`, executable path/size/mtime, and sorted
+/// `ENGINE_*`/`PSYCHOENGINE_*`/`PE_*`/`PHYSICS_*`/`VFX_*` env vars (excluding
+/// `ENGINE_STATE`, which travels per request, and `ENGINE_RESIDENT`, which is caller-only).
+pub fn resident_channel_address_for_process(home: str, is_windows: bool) -> Result<str, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let env_map = pe_codec.SortedMap.new<str>()
+    let raw_vars = std.sys.Env.vars_bytes()
+    for i in 0u64..raw_vars.len() {
+        let k = std.text.from_utf8_lossy(raw_vars[i].key.view_of())
+        let low = engine.ascii_lower(k)
+        if low == "engine_state" || low == "engine_resident" { continue }
+        let ours = low.starts_with("engine_")
+            || low.starts_with("psychoengine_")
+            || low.starts_with("pe_")
+            || low.starts_with("physics_")
+            || low.starts_with("vfx_")
+        if ours {
+            let v = std.text.from_utf8_lossy(raw_vars[i].value.view_of())
+            let _ = env_map.insert(k, v)
+        }
+    }
+    let exe_path = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "" }
+    let exe_meta = if !exe_path.is_empty() {
+        match (try std.sys.Fs.stat(exe_path)) {
+            .Ok(st) => "${st.len}:${st.modified.ns}"
+            .Err(_) => ""
+        }
+    } else {
+        ""
+    }
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    buf.push_str("pe-resident:${engine.ENGINE_VERSION}\n")
+    buf.push_str("home=${home}\n")
+    buf.push_str("exe=${exe_path}\n")
+    buf.push_str("meta=${exe_meta}\n")
+    for i in 0u64..env_map.len() {
+        if env_map.key_at(i) is .Some(ek) {
+            buf.push_str("${ek.len()}:${ek}=${env_map.val(i).len()}:${env_map.val(i)}\n")
+        }
+    }
+    let key = engine.short_digest(pe_codec.digest_str(buf.into_str_lossy()), 16u64)
+    if is_windows {
+        return validate_pipe_channel_address("${engine.WINDOWS_PIPE_PREFIX}pe-res-${key}")
+    }
+    let sock = "/tmp/pe-res-${key}.sock"
+    if sock.len() >= 100u64 {
+        return .Err(engine.EngineFault.new("invalid_socket", "resident socket path exceeds 99 bytes"))
+    }
+    .Ok(sock)
+}
+
+/// Validates a private channel address for the target OS (`\\.\pipe\...` on Windows,
+/// absolute `< 100` byte Unix socket path on POSIX).
+pub fn validate_channel_address_for_os(address: str, is_windows: bool) -> Result<str, engine.EngineFault> {
+    if is_windows {
+        return validate_pipe_channel_address(address)
+    }
+    if !address.starts_with("/") {
+        return .Err(engine.EngineFault.new("invalid_socket", "socket path must be absolute: '${address}'"))
+    }
+    if address.len() >= 100u64 {
+        return .Err(engine.EngineFault.new("invalid_socket", "socket path exceeds 99 bytes (macOS sun_path limit)"))
+    }
+    .Ok(address.clone())
+}
+
+/// Returns true iff a live service is currently accepting connections on `address`.
+pub fn stay_channel_is_alive(address: str) -> bool needs { std.sys.Unix, std.sys.Net, pe.ffi.pipe.PipeRaw } {
+    if channel_is_pipe() {
+        if validate_pipe_channel_address(address) is .Err(_) { return false }
+        let name: [u8] = address
+        let r = pe.ffi.pipe.no_result()
+        let pipe = pe.ffi.pipe.PipeRaw.connect(name, 50u32, mut r)
+        if pipe == 0u64 { return false }
+        close_pipe(pipe)
+        return true
+    }
+    match try std.sys.Unix.connect(address) {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+/// Ensures a stay-alive resident daemon is listening on `address`:
+/// - Returns `.Ok(false)` immediately if one is already running (single-claim guarantee!)
+/// - Otherwise spawns `<self> __resident <address>` (or `worker_override`) detached in its own
+///   process group and waits up to `wait_ms` for it to claim the channel and accept connections,
+///   returning `.Ok(true)` once live.
+pub fn ensure_stay_service_with(
+    address: str,
+    worker_override: Option<JobWorker>,
+    project_dir: Option<str>,
+    wait_ms: u64,
+) -> Result<bool, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, pe.ffi.pipe.PipeRaw } {
+    let valid_addr = validate_channel_address_for_os(address, channel_is_pipe())?
+    if stay_channel_is_alive(valid_addr) {
+        return .Ok(false)
+    }
+    let program = ""
+    let extra_args = Vec.new<str>()
+    match worker_override {
+        .Some(w) => {
+            program = w.program.clone()
+            extra_args = w.args.clone()
+        }
+        .None => {
+            program = std.sys.Process.self_path() catch {
+                std.sys.IoError { .. } => return .Err(engine.EngineFault.new("stay_start_failed", "cannot resolve current pe executable path"))
+            }
+            extra_args.push("__resident")
+            extra_args.push(valid_addr.clone())
+            if project_dir is .Some(pdir) {
+                extra_args.push("--project")
+                extra_args.push(pdir.clone())
+            }
+        }
+    }
+    let cmd = std.sys.command(program)
+    for i in 0u64..extra_args.len() { std.sys.arg(mut cmd, extra_args[i]) }
+    let sopts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    }
+    let child = std.sys.spawn_io(cmd, sopts) catch {
+        _ => return .Err(engine.EngineFault.new("stay_start_failed", "failed to spawn stay-alive resident daemon '${program}'"))
+    }
+    let deadline_ns = std.perf.now_ns() + wait_ms * 1_000_000u64
+    let ready = false
+    let child_exited = false
+    loop {
+        if stay_channel_is_alive(valid_addr) {
+            ready = true
+            break
+        }
+        if !child_exited {
+            match (child.try_wait() catch { _ => .Some(std.sys.Exit.Unknown) }) {
+                .Some(std.sys.Exit.Code { code: 0u8 }) => {
+                    // Another concurrent caller won the single-claim lock; keep waiting briefly
+                    // for the winning resident to finish binding `valid_addr`.
+                    child_exited = true
+                }
+                .Some(_) => {
+                    ready = stay_channel_is_alive(valid_addr)
+                    break
+                }
+                .None => {}
+            }
+        }
+        if std.perf.now_ns() >= deadline_ns { break }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    // Detach child cleanly without killing it when ready; abort if it failed to claim in time.
+    if ready {
+        match move child.detach() {
+            .Ok(_) => return .Ok(true)
+            .Err(de) => {
+                let std.sys.IoDetachError { child: back, error: _ } = move de
+                back.abort()
+                return .Err(engine.EngineFault.new("stay_start_failed", "failed detaching stay-alive resident daemon"))
+            }
+        }
+    }
+    child.abort()
+    .Err(engine.EngineFault.new("stay_start_failed", "stay-alive service did not claim '${valid_addr}' within ${wait_ms} ms"))
+}
+
+/// Builds the cross-platform `pe __stay` offer JSON for an explicit `addr` and optional `--root` `scope`,
+/// matching `origin/main:crates/engine/src/transport/resident.rs::offer` 1:1.
+pub fn build_stay_offer_json_for_address(
+    addr: str,
+    home: str,
+    actor: str,
+    grants: pe_plugin.GrantSet,
+    scope: str,
+) -> Result<str, engine.EngineFault> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("ENGINE_SOCKET") is .Some(s) {
+        if s.len() > 0u64 { return .Ok("null") }
+    }
+    if std.sys.Env.var("ENGINE_RESIDENT") is .Some(w) {
+        if w == "0" { return .Ok("null") }
+    }
+    let gnames = engine.grant_set_names(grants)
+    let state_dir = user_state_folder(home)
+    let jb = engine.JsonOut.with_capacity(384u64)
+    jb.push_raw("{\"address\":")
+    jb.push_str(addr)
+    jb.push_raw(",\"request\":{\"api\":")
+    jb.push_u64(engine.ENGINE_API.to_u64())
+    jb.push_raw(",\"id\":\"run\",\"schema\":")
+    jb.push_str(engine.registry_schema_digest())
+    jb.push_raw(",\"actor\":")
+    jb.push_str(actor)
+    jb.push_raw(",\"grants\":")
+    jb.push_str_list(gnames.view_of())
+    jb.push_raw(",\"root\":")
+    if scope.is_empty() { jb.push_raw("null") } else { jb.push_str(scope) }
+    jb.push_raw(",\"state\":")
+    jb.push_str(state_dir)
+    jb.push_raw("}}")
+    .Ok(jb.into_str())
+}
+
+/// Builds the cross-platform `pe __stay` offer JSON matching `origin/main` `transport/resident.rs::offer`:
+/// - Returns `"null"` if `ENGINE_SOCKET` is set or `ENGINE_RESIDENT=0`
+/// - Uses `\\.\pipe\pe-res-...` on Windows (validated by `engine.validate_windows_pipe_name`) and
+///   a `0o600` POSIX Unix socket path on macOS/Linux.
+pub fn build_stay_offer_json_for_os(
+    home: str,
+    actor: str,
+    grants: pe_plugin.GrantSet,
+    is_windows: bool,
+) -> Result<str, engine.EngineFault> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("ENGINE_SOCKET") is .Some(s) {
+        if s.len() > 0u64 { return .Ok("null") }
+    }
+    if std.sys.Env.var("ENGINE_RESIDENT") is .Some(w) {
+        if w == "0" { return .Ok("null") }
+    }
+    let addr = stay_channel_address_for_os(home, is_windows)?
+    build_stay_offer_json_for_address(addr, home, actor, grants, "")
+}
+
+/// Entrypoint helper called from `main.blood` so `pe __stay` uses the platform-native channel
+/// (`\\.\pipe\...` on Windows, `0o600` Unix socket on POSIX) and ensures the stay-alive resident
+/// service is spawned and claimed once, while `pe __resident` without an explicit address on Windows
+/// receives its validated Windows named pipe address instead of a POSIX `/tmp/...sock` path.
+pub fn prepare_stay_or_resident_cli(
+    raw_args: [str],
+) -> (Option<u8>, Vec<str>)
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, pe.ffi.pipe.PipeRaw } {
+    let copied = Vec.with_capacity<str>(raw_args.len())
+    for i in 0u64..raw_args.len() { copied.push(raw_args[i].clone()) }
+    if raw_args.len() == 0u64 { return (.None, move copied) }
+
+    // Locate the first positional subcommand (skipping global flags before it).
+    // Note: `collect_cli_args()` collects `std.sys.Env.arg(0u64..)`, where index 0 is the first CLI argument.
+    let op_idx: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < raw_args.len() {
+        let a = raw_args[i]
+        if a == "--socket" || a == "--session" || a == "--actor" || a == "--grants" || a == "--plugins" || a == "--root" {
+            i += 2u64
+            continue
+        }
+        if a.starts_with("-") {
+            i += 1u64
+            continue
+        }
+        op_idx = .Some(i)
+        break
+    }
+    let .Some(pos) = op_idx else { return (.None, move copied) }
+    let op = raw_args[pos]
+
+    if op == "__resident" && channel_is_pipe() {
+        let has_addr = pos + 1u64 < raw_args.len() && !raw_args[pos + 1u64].starts_with("-")
+        if !has_addr {
+            let home = resolve_home_dir()
+            if resident_channel_address_for_process(home, true) is .Ok(pipe_addr) {
+                let rewritten = Vec.with_capacity<str>(raw_args.len() + 1u64)
+                for k in 0u64..(pos + 1u64) { rewritten.push(raw_args[k].clone()) }
+                rewritten.push(pipe_addr)
+                for k in (pos + 1u64)..raw_args.len() { rewritten.push(raw_args[k].clone()) }
+                return (.None, move rewritten)
+            }
+        }
+        return (.None, move copied)
+    }
+
+    if op != "__stay" { return (.None, move copied) }
+    if has_flag(raw_args, "--help") || has_flag(raw_args, "-h") { return (.None, move copied) }
+
+    let home = resolve_home_dir()
+    let actor = extract_flag_value(raw_args, "actor") ?? "local"
+    let scope = extract_flag_value(raw_args, "root") ?? ""
+    let grants = match extract_flag_value(raw_args, "grants") {
+        .Some(gcsv) => match engine.parse_grant_set(gcsv.split(",").view_of()) {
+            .Ok(gs) => gs
+            .Err(_) => pe_plugin.GrantSet.all()
+        }
+        .None => pe_plugin.GrantSet.all()
+    }
+    let addr = match resident_channel_address_for_process(home, channel_is_pipe()) {
+        .Ok(a) => a
+        .Err(f) => {
+            let _ = try std.sys.Stdio.write_out("${f.to_envelope_json("__stay")}\n")
+            return (.Some(1u8), move copied)
+        }
+    }
+    let offer = match build_stay_offer_json_for_address(addr, home, actor, grants, scope) {
+        .Ok(o) => o
+        .Err(f) => {
+            let _ = try std.sys.Stdio.write_out("${f.to_envelope_json("__stay")}\n")
+            return (.Some(1u8), move copied)
+        }
+    }
+    if offer != "null" && !has_flag(raw_args, "--no-spawn") {
+        let proj_opt = extract_flag_value(raw_args, "project")
+        let _ = ensure_stay_service_with(addr, .None, proj_opt, 1500u64)
+    }
+    let _ = try std.sys.Stdio.write_out("${offer}\n")
+    (.Some(0u8), move copied)
 }

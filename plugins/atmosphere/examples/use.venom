@@ -1,45 +1,143 @@
-// Pure-Venom authoring script converted from `plugins/atmosphere/examples/use.psy` (`caps: []`, `@deterministic`).
 // A local rain front and one lightning strike. Run it with script.run in a blank project.
-
-@derive(Copy, Eq, Show)
-pub struct SceneRig {
-    pub eye: Vec3
-    pub target: Vec3
-    pub fov: f32
-    pub sun: Vec3
-}
-
 @deterministic
-pub fn default_rig() -> SceneRig {
-    SceneRig {
-        eye: Vec3.new(0.0f32, 3.0f32, 14.0f32)
-        target: Vec3.new(0.0f32, 3.0f32, 0.0f32)
-        fov: 50.0f32
-        sun: Vec3.new(-0.5f32, 0.8f32, 0.4f32)
+pub fn run(_state: str, _input: str) -> Result<str, str> {
+    let game = r##"@derive(std.Json)
+pub struct State { pub rain: f32 = 0.0f32, pub found: bool = false, pub thunderDelay: u32 = 0u32 }
+@derive(std.Json)
+struct Setup { seed: u32 }
+@derive(std.Json)
+struct Region { id: u32, mask: u32, fade: f32, rain: f32, wind: [f32; 3] }
+@derive(std.Json)
+struct Strike { id: u32, point: [f32; 3], listener: [f32; 3], speed: f32 }
+@derive(std.Json)
+struct At { point: [f32; 3] }
+@derive(std.Json)
+struct Sample { rain: f32 }
+@derive(std.Json)
+struct Events { found: bool, tick: u32, thunderTick: u32 }
+@derive(std.Json)
+struct Accepted { accepted: bool }
+@derive(std.Json)
+struct All {}
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let weather = f.plugin("atmosphere")
+    if f.tick == 1u32 {
+        weather.call(mut f, "setup", "configure", Setup { seed: 73u32 })
+        weather.call(mut f, "front", "setRegion", Region {
+            id: 7u32, mask: 262164u32, fade: 20.0f32, rain: 1.0f32, wind: [12.0f32, 0.0f32, 3.0f32]
+        })
+        weather.call(mut f, "bolt", "strike", Strike {
+            id: 2u32, point: [0.0f32; 3], listener: [343.0f32, 0.0f32, 0.0f32], speed: 343.0f32
+        })
+    }
+    if f.tick == 2u32 {
+        for key in ["setup", "front", "bolt"] {
+            let .Some(reply) = f.result<Accepted>(key) else { f.blame("Missing weather reply"); return }
+            if !reply.accepted { f.blame("Invalid weather command") }
+        }
+    }
+    if f.tick != 4u32 { return }
+    let .Some(e) = weather.query<All, Events>(mut f, "events", All {}) else { return }
+    let .Some(r) = weather.query<At, Sample>(mut f, "sample", At { point: [40.0f32, 0.0f32, 0.0f32] }) else { return }
+    s.rain = r.rain
+    s.found = e.found
+    s.thunderDelay = e.thunderTick - e.tick
+    // Half strength at the middle of the fade. Sound takes one second to travel 343 metres.
+    if s.rain < 0.4999f32 || s.rain > 0.5001f32 || !s.found || s.thunderDelay != 60u32 {
+        f.blame("Unexpected rain or thunder delay")
     }
 }
-
-priv fn push_payload(mut out: std.bytes.Bytes) {
-    out.push_str("{\"script\":\"plugins/atmosphere/examples/use.venom\",\"name\":\"use\",\"opCount\":5,\"entityCount\":0,\"routes\":[],\"calls\":[{\"op\":\"atmosphere.configure\",\"args\":{\"base\":\"rev_0\",\"value\":{},\"requestKey\":\"use/plugin\"}},{\"op\":\"scene.patc")
-    out.push_str("h\",\"args\":{\"base\":\"rev_1\",\"requestKey\":\"use/scene\",\"ops\":[{\"op\":\"terrain.configure\",\"value\":{\"form\":\"flat\",\"water\":\"dry\"}},{\"op\":\"set\",\"entity\":\"camera\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[0,3,14]},{\"o")
-    out.push_str("p\":\"set\",\"entity\":\"camera\",\"component\":\"Camera\",\"field\":\"target\",\"value\":[0,3,0]},{\"op\":\"game.set\",\"field\":\"rules\",\"value\":\"game\"},{\"op\":\"script.set\",\"id\":\"game\",\"source\":\"@deterministic\\npub fn step(state: str, input: s")
-    out.push_str("tr) -> Result<str, str> {\\n    let _ = input\\n    // Pure-Venom fixed-step callback (plugins: atmosphere; methods: step)\\n    .Ok(state.clone())\\n}\"}]}},{\"op\":\"run.start\",\"args\":{\"revision\":\"rev_2\",\"requestKey\":\"use/run\"")
-    out.push_str("}},{\"op\":\"run.step\",\"args\":{\"run\":\"run_4\",\"expectedTick\":0,\"ticks\":60,\"requestKey\":\"use/step\"}},{\"op\":\"play.inspect\",\"args\":{\"run\":\"run_4\"}}]}")
-}
-
-@deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let seed = cur.u64_or("seed", 0u64) catch { _ => 0u64 }
-    let rig = default_rig()
-    let look = rig.target - rig.eye
-    let look_dist = look.length()
-    let sun_len = rig.sun.length()
-    let sun_dir = if sun_len > 0.0001f32 { rig.sun * (1.0f32 / sun_len) } else { Vec3.UP }
-    let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("{\"seed\":${seed},\"hasCamera\":true,\"camera\":{\"eye\":[${rig.eye.x},${rig.eye.y},${rig.eye.z}],\"target\":[${rig.target.x},${rig.target.y},${rig.target.z}],\"fov\":${rig.fov},\"distance\":${look_dist}},\"sunDir\":[${sun_dir.x},${sun_dir.y},${sun_dir.z}],\"plan\":")
-    push_payload(mut out)
-    out.push_byte(125u8)
+"##
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    out.push_str(r##"{
+  "calls": [
+    {
+      "op": "atmosphere.configure",
+      "args": {
+        "base": "$revision",
+        "value": {},
+        "requestKey": "$task/plugin"
+      }
+    },
+    {
+      "op": "scene.patch",
+      "args": {
+        "base": "$revision",
+        "requestKey": "$task/scene",
+        "ops": [
+          {
+            "op": "terrain.configure",
+            "value": {
+              "form": "flat",
+              "water": "dry"
+            }
+          },
+          {
+            "op": "set",
+            "entity": "camera",
+            "component": "Transform",
+            "field": "translation",
+            "value": [
+              0,
+              3,
+              14
+            ]
+          },
+          {
+            "op": "set",
+            "entity": "camera",
+            "component": "Camera",
+            "field": "target",
+            "value": [
+              0,
+              3,
+              0
+            ]
+          },
+          {
+            "op": "game.set",
+            "field": "rules",
+            "value": "game"
+          },
+          {
+            "op": "script.set",
+            "id": "game",
+            "source": "##)
+    out.push_str(std.json.encode(game))
+    out.push_str(r##"
+          }
+        ]
+      }
+    },
+    {
+      "op": "run.start",
+      "args": {
+        "revision": "$revision",
+        "requestKey": "$task/run"
+      }
+    },
+    {
+      "op": "run.step",
+      "args": {
+        "run": "$run",
+        "expectedTick": 0,
+        "ticks": 60,
+        "requestKey": "$task/step"
+      }
+    },
+    {
+      "op": "play.inspect",
+      "args": {
+        "run": "$run"
+      }
+    }
+  ],
+  "return": {
+    "revision": "$revision",
+    "tick": "$last.tick",
+    "$spread": "$last.state"
+  }
+}"##)
     .Ok(out.into_str_lossy())
 }

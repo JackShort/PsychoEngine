@@ -1,0 +1,164 @@
+/// Parsing and serialization shared by character assembly and inspection.
+namespace pe_importers
+
+fn ch_error(message: str) -> pe_plugin.PluginError {
+    pe_plugin.refused("invalid_request",message,"{}")
+}
+
+fn ch_get(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) { .Some(x) => x.to_owned(), .None => .Null }
+}
+
+fn ch_num(x: f32) -> std.json.Value {
+    .Number { value: std.json.Number { text: pe_codec.fmt_f64_json(x.to_f64()) } }
+}
+
+fn ch_numbers(v: [f32]) -> std.json.Value {
+    let row = Vec.with_capacity<std.json.Value>(v.len())
+    for x in v { row.push(ch_num(x)) }
+    j_list(move row)
+}
+
+fn ch_vec3(v: [f32;3]) -> std.json.Value { ch_numbers(v) }
+
+fn ch_uints(v: [u64]) -> std.json.Value {
+    let row = Vec.with_capacity<std.json.Value>(v.len())
+    for x in v { row.push(j_u64(x)) }
+    j_list(move row)
+}
+
+fn ch_strings(v: [str]) -> std.json.Value {
+    let row = Vec.with_capacity<std.json.Value>(v.len())
+    for x in v { row.push(j_str(x)) }
+    j_list(move row)
+}
+
+fn ch_bool(v: std.json.Value, key: str, fallback: bool) -> bool fails { pe_plugin.PluginError } {
+    match v.get_view(key) {
+        .None => fallback
+        .Some(.Bool { value }) => value
+        _ => fail ch_error("${key} must be a boolean")
+    }
+}
+
+fn ch_text(v: std.json.Value, field: str) -> str fails { pe_plugin.PluginError } {
+    if v is .Str { value } { return value.clone() }
+    fail ch_error("${field} must be a string")
+}
+
+fn ch_id(s: str) fails { pe_plugin.PluginError } {
+    if !pe_plugin.valid_id(s) { fail ch_error("invalid ID '${s}'") }
+}
+
+fn ch_f32(v: std.json.Value, field: str) -> f32 fails { pe_plugin.PluginError } {
+    if v.as_f64() is .Some(x) && std.f32.is_finite(x.to_f32()) { return x.to_f32() }
+    fail ch_error("${field} requires a finite number")
+}
+
+fn ch_xyz(v: std.json.Value, field: str) -> [f32;3] fails { pe_plugin.PluginError } {
+    if v is .List { items } && items.len()==3u64 {
+        return [ch_f32(items[0],field)?,ch_f32(items[1],field)?,ch_f32(items[2],field)?]
+    }
+    fail ch_error("${field} requires three components")
+}
+
+fn ch_vector(v: std.json.Value, key: str, default_value: [f32;3]) -> [f32;3] fails { pe_plugin.PluginError } {
+    if v.get_view(key) is .Some(x) { return ch_xyz(x,key)? }
+    default_value
+}
+
+fn ch_quaternion(v: std.json.Value) -> [f32;4] fails { pe_plugin.PluginError } {
+    let .Some(arr) = v.get_view("rotation") else { return [0.0f32,0.0f32,0.0f32,1.0f32] }
+    if arr is .List { items } && items.len()==4u64 {
+        let v4 = [0.0f32;4]
+        for i in 0u64..4u64 { v4[i] = ch_f32(items[i],"rotation")? }
+        return v4
+    }
+    fail ch_error("rotation requires four components")
+}
+
+fn ch_rotation(q: [f32;4]) -> pe_math.Quat fails { pe_plugin.PluginError } {
+    let r = pe_math.Quat.from_array(q)
+    if !r.is_finite() || r.length_squared()<0.000001f32 || r.length_squared()>1000000.0f32 {
+        fail ch_error("invalid rotation quaternion")
+    }
+    r.normalize()
+}
+
+fn ch_fields(value: std.json.Value, allowed: [str], field: str) fails { pe_plugin.PluginError } {
+    let .Object { keys, .. } = value else { fail ch_error("${field} must be an object") }
+    for ki in 0u64..keys.len() {
+        let key = keys[ki]
+        let found = false
+        for name in allowed { if key == name { found = true; break } }
+        if !found { fail ch_error("unknown field '${key}' in ${field}") }
+    }
+}
+
+fn ch_indices(v: std.json.Value, max: u64, field: str) -> Vec<u64> fails { pe_plugin.PluginError } {
+    let out = Vec.new<u64>()
+    if v is .Null {
+        for i in 0u64..max { out.push(i) }
+        return move out
+    }
+    let .List { items } = v else { fail ch_error("${field} must be an array") }
+    if items.len()==0u64 || items.len()>max { fail ch_error("invalid ${field}") }
+    let seen = Vec.filled<bool>(max,false)
+    for i in 0u64..items.len() {
+        let item = items[i]
+        let k = item.as_u64() ?? max
+        if k>=max || seen[k] { fail ch_error("${field} needs unique existing piece indices") }
+        seen[k] = true
+        out.push(k)
+    }
+    move out
+}
+
+fn ch_map(v: std.json.Value, key: str) -> pe_codec.SortedMap<std.json.Value> fails { pe_plugin.PluginError } {
+    let map = pe_codec.SortedMap.new<std.json.Value>()
+    let .Some(val) = v.get_view(key) else { return move map }
+    let .Object { keys, values } = val else { fail ch_error("${key} must be an object") }
+    for i in 0u64..keys.len() {
+        let _ = map.insert(keys[i].clone(),values[i].clone())
+    }
+    move map
+}
+
+fn ch_map_json(map: pe_codec.SortedMap<std.json.Value>) -> std.json.Value {
+    let o = std.json.object()
+    for i in 0u64..map.len() { o.push(map.keys_view()[i].clone(),map.val(i).to_owned()) }
+    o.finish()
+}
+
+fn ch_texts(v: std.json.Value, key: str) -> Vec<str> fails { pe_plugin.PluginError } {
+    let out = Vec.new<str>()
+    let .Some(values) = v.get_view(key) else { return move out }
+    let .List { items } = values else { fail ch_error("${key} must be an array") }
+    for i in 0u64..items.len() { out.push(ch_text(items[i],key)?) }
+    move out
+}
+
+fn ch_contains(words: [str], value: str) -> bool {
+    for x in words { if x==value { return true } }
+    false
+}
+
+fn ch_has(indices: [u64], value: u64) -> bool {
+    for i in indices { if i==value { return true } }
+    false
+}
+
+fn ch_text_map(m: pe_codec.SortedMap<str>) -> std.json.Value {
+    let obj = std.json.object()
+    for i in 0u64..m.len() { obj.push(m.keys_view()[i].clone(),j_str(m.val(i).to_owned())) }
+    obj.finish()
+}
+
+fn ch_read_map(v: std.json.Value, key: str) -> pe_codec.SortedMap<str> fails { pe_plugin.PluginError } {
+    let obj = ch_map(v,key)?
+    let m = pe_codec.SortedMap.new<str>()
+    for i in 0u64..obj.len() {
+        let _ = m.insert(obj.keys_view()[i].clone(),ch_text(obj.val(i),key)?)
+    }
+    move m
+}

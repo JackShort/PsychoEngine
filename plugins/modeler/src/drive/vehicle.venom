@@ -1,21 +1,176 @@
-// Pure-Venom module converted from `plugins/modeler/src/drive/vehicle.psy` (`caps: []`, `@deterministic`).
-// Drives every car that was placed with `drive: true`. The `vehicles` plugin has
-// its springs, tires, brakes and motor. The wheels you see are children of the
-// body and are moved here.
-// `car` has the numbers of one model and is written again with the model.
-
-priv fn push_module_manifest(mut out: std.bytes.Bytes) {
-    out.push_str("{\"module\":\"plugins/modeler/src/drive/vehicle.venom\",\"kind\":\"authoring-library\",\"exports\":[\"onTick\",\"follow\"],\"functions\":[\"pose\",\"hold\",\"onTick\",\"follow\",\"turn\",\"both\",\"clamp\",\"facing\"],\"constants\":{},\"sourceLines\":89}")
+// The vehicles plugin simulates the springs, tires and engine. Each wheel
+// mesh is a child of the chassis and follows the simulated wheel below it.
+@derive(std.Json)
+pub struct Wheel {
+    pub id: str
+    pub at: [f32; 3]
+    pub axle: [f32; 3]
+    pub stand: f32
+    pub hub: Option<str> = .None
+    pub pivot: Option<[f32; 3]> = .None
 }
 
-@deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let op = cur.str_or("op", "describe") catch { _ => "describe" }
-    let out = std.bytes.Bytes.with_capacity(1024u64)
-    out.push_str("{\"op\":\"${op}\",\"module\":")
-    push_module_manifest(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+@derive(std.Json)
+pub struct Helm {
+    pub id: str
+    pub axis: [f32; 3]
+    pub at: [f32; 3]
+    pub turn: f32
+}
+
+@derive(std.Json)
+pub struct Door {
+    pub id: str
+    pub way: f32
+    pub torque: f32
+}
+
+@derive(std.Json)
+pub struct Car {
+    pub size: [f32; 3]
+    pub lock: f32
+    pub base: f32
+    pub bend: f32
+    pub bounce: f32
+    pub wheels: Vec<Wheel>
+    pub doors: Vec<Door> = []
+    pub helm: Option<Helm> = .None
+}
+
+@derive(std.Json)
+pub struct Tune {
+    pub power: f32 = 1.0f32
+    pub brakes: f32 = 1.0f32
+    pub steering: f32 = 1.0f32
+    pub top: f32 = 40.0f32
+    pub bounce: f32 = 1.6f32
+    pub player: bool = true
+}
+
+@derive(std.Json)
+pub struct Params {
+    pub car: Car
+    pub tune: Tune = Tune {}
+}
+
+@derive(std.Json)
+pub struct State {
+    pub open: bool = false
+    pub spot: Option<[f32; 3]> = .None
+}
+
+@derive(std.Json)
+priv struct Target { target: str }
+@derive(std.Json)
+priv struct Slot { target: str, index: u32 }
+@derive(std.Json)
+priv struct Tire { state: [f32; 4] }
+@derive(std.Json)
+priv struct Reading { signedSpeed: f32, rack: f32, requested: [f32; 4] }
+@derive(std.Json)
+priv struct Request { target: str, throttle: f32, steer: f32, brake: f32, park: f32 }
+@derive(std.Json)
+priv struct Swing { motorSpeed: f32, maxTorque: f32 }
+
+priv fn clamp(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn turn(axis: [f32; 3], angle: f32) -> [f32; 4] {
+    let s = std.f32.sin(angle * 0.5f32)
+    [axis[0]*s, axis[1]*s, axis[2]*s, std.f32.cos(angle * 0.5f32)]
+}
+
+priv fn both(q: [f32; 4], v: [f32; 4]) -> [f32; 4] {
+    let (a,b,c,d) = (q[0],q[1],q[2],q[3])
+    let (x,y,z,w) = (v[0],v[1],v[2],v[3])
+    [d*x + a*w + b*z - c*y, d*y - a*z + b*w + c*x,
+     d*z + a*y - b*x + c*w, d*w - a*x - b*y - c*z]
+}
+
+priv fn pose(mut f: pe.Frame, car: Car, vehicles: pe.Plugin, rack: f32) {
+    let target = f.id()
+    for i in 0..car.wheels.len() {
+        let w = car.wheels[i]
+        let args = Slot { target: target.clone(), index: i.to_u32() }
+        let .Some(tire) = vehicles.query<Slot, Tire>(mut f, "wheel", args) else { continue }
+        let seen = tire.state
+        let (rise, steer, rolled) = if seen[0] > 0.0f32 { (w.stand - seen[0], seen[1], seen[3]) }
+            else { (0.0f32, 0.0f32, 0.0f32) }
+        let p = w.pivot ?? w.at
+        let (x, z) = (w.at[0] - p[0], w.at[2] - p[2])
+        let (s, k) = (std.f32.sin(-steer), std.f32.cos(steer))
+        let swing = turn([0.0f32, 1.0f32, 0.0f32], -steer)
+        f.set_translation(w.id, [p[0] + x*k + z*s, w.at[1] + rise, p[2] - x*s + z*k])
+        f.set_rotation(w.id, both(swing, turn(w.axle, -rolled)))
+        if w.hub is .Some(hub) {
+            f.set_translation(hub, [p[0], p[1] + rise, p[2]])
+            f.set_rotation(hub, swing)
+        }
+    }
+    if car.helm is .Some(h) {
+        f.set_translation(h.id, h.at)
+        let angle = if car.lock != 0.0f32 { -rack / car.lock * h.turn } else { 0.0f32 }
+        f.set_rotation(h.id, turn(h.axis, angle))
+    }
+}
+
+// Hold a parked car on a slope while still allowing an external push.
+priv fn hold(mut f: pe.Frame, mut state: State, parked: bool) {
+    let id = f.me()
+    let body = f.body(id)
+    let v = body.velocity
+    if !parked || v[0]*v[0] + v[1]*v[1] + v[2]*v[2] > 0.0025f32 {
+        state.spot = .None
+        return
+    }
+    let actor = f.pose(id)
+    let q = actor.rotation
+    let way = std.f32.atan2(2.0f32*(q[0]*q[2]+q[3]*q[1]), 1.0f32-2.0f32*(q[0]*q[0]+q[1]*q[1]))
+    let here = [actor.translation[0], actor.translation[2], way]
+    let spot = state.spot ?? here
+    let (dx,dz,off) = (spot[0]-here[0], spot[1]-here[1], spot[2]-way)
+    let back = std.f32.atan2(std.f32.sin(off), std.f32.cos(off))
+    if dx*dx + dz*dz > 0.0004f32 || std.f32.abs(back) > 0.02f32 { state.spot = .Some(here) }
+    else {
+        state.spot = .Some(spot)
+        f.set_velocity(id, [dx*10.0f32, v[1], dz*10.0f32])
+        f.set_angular_velocity(id, [body.angular_velocity[0], back*10.0f32, body.angular_velocity[2]])
+    }
+}
+
+pub fn on_tick(mut me: pe.Own<State, Params>, mut f: pe.Frame) {
+    let vehicles = f.plugin("vehicles")
+    let id = f.id()
+    let args = Target { target: id.clone() }
+    let .Some(reading) = vehicles.query<Target, Reading>(mut f, "telemetry", args) else { return }
+    let car = me.params.car
+    let tune = me.params.tune
+    pose(mut f, car, vehicles, reading.rack)
+    hold(mut f, mut me.state, reading.requested[3] > 0.5f32)
+    if !tune.player { return }
+    let push = f.input("moveY")
+    let speed = reading.signedSpeed
+    let stopping = push * speed < -0.5f32
+    let top = if push < 0.0f32 { tune.top * 0.25f32 } else { tune.top }
+    let left = 1.0f32 - std.f32.abs(speed) / top
+    let throttle = if stopping { 0.0f32 } else { push * tune.power * clamp(left * 4.0f32, 0.0f32, 1.0f32) }
+    let coast = if stopping { std.f32.abs(push) } else if push != 0.0f32 { 0.0f32 } else { 0.03f32 }
+    let pressure = f.input("brake")
+    let brake = (if coast > pressure { coast } else { pressure }) * tune.brakes
+    let most = std.f32.atan2(car.base * car.bend, if speed*speed > 0.01f32 { speed*speed } else { 0.01f32 })
+    let rack = if car.lock != 0.0f32 { clamp(most / car.lock, 0.0f32, 1.0f32) } else { 0.0f32 }
+    let steer = f.input("moveX") * tune.steering * rack
+    let park = if push == 0.0f32 && std.f32.abs(speed) < 0.5f32 { 1.0f32 } else { 0.0f32 }
+    vehicles.call(mut f, "drive", "drive", Request {
+        target: id, throttle: clamp(throttle*0.5f32, -1.0f32, 1.0f32),
+        steer: clamp(steer, -1.0f32, 1.0f32), brake: clamp(brake*0.5f32, 0.0f32, 1.0f32), park
+    })
+    if f.pressed("doors") {
+        me.state.open = !me.state.open
+        let rate = if me.state.open { 1.8f32 } else { -1.8f32 }
+        for door in car.doors {
+            f.tune_joint(door.id, Swing { motorSpeed: rate * door.way, maxTorque: door.torque })
+        }
+    }
 }

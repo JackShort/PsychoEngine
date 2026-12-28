@@ -135,7 +135,7 @@ def scenario():
         inspect=tool(send,"call",session=sid,name="project.inspect",args={})
         assert inspect==cli("project.inspect",session=sid)
         assert inspect["entities"]>=1
-        code='const r=await call("scene.query",{component:"Camera",fields:["name"]}); return r.rows.map(e=>e.id)'
+        code='@deterministic\npub fn run(_s: str, _i: str) -> Result<str, str> {\n    .Ok(r#"{"calls":[{"op":"scene.query","args":{"component":"Camera","fields":["name"]}}],"return":["$last.rows.0.id"]}"#)\n}\n'
         first=tool(send,"script_run",session=sid,source=code,requestKey="query")
         assert first["result"]==["camera"],first
         assert cli("script.run",{"source":code,"requestKey":"query"},sid)==first

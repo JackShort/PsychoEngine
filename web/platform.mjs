@@ -566,6 +566,12 @@ function command(c,list){
       break
     case 'cursor':{
       const mode=d.mode==='default'?cursorDefault:d.mode
+      if(d.untilRelease!==undefined){
+        if(mode!=='captured'||d.persist||!Number.isInteger(d.untilRelease)||d.untilRelease<0||d.untilRelease>4){
+          sample(errors,'Expected temporary mouse capture with button 0 through 4',24)
+        }else if(inGame())cursor.drag(d.untilRelease)
+        break
+      }
       const leavingLock=cursor.locked&&mode!=='captured'
       if(!cursor.set(mode)){sample(errors,'Expected visible, hidden, captured or default cursor',24);break}
       if(leavingLock)resetInput()
@@ -761,10 +767,17 @@ function actions(){
   // mouse events also include every button in a chord. Never route the
   // frozen screen position into the active UI under the cursor.
   document.addEventListener('mousemove',e=>{
-    if(cursor.locked&&inGame()&&controls.look)look(e)
+    if(!cursor.locked||!inGame())return
+    const drag=cursor.dragBy(e.movementX,e.movementY)
+    if(drag)route({type:'pointermove',device:'mouse',...drag,...pointerFlags(e)})
+    else if(controls.look)look(e)
   })
   for(const name of ['mousedown','mouseup'])document.addEventListener(name,e=>{
     if(!cursor.locked||!inGame())return
+    if(name==='mouseup'){
+      const up=cursor.endDrag(e.button)
+      if(up){route({type:'pointerup',device:'mouse',...up,...pointerFlags(e)});return}
+    }
     if(name==='mousedown'){
       sound()
       if(lastTickTimeMs!==null)rules?.setSubtick?.(Math.max(0,Math.min(0.999,((e.timeStamp||now())-lastTickTimeMs)/(1000/60))))
@@ -776,6 +789,7 @@ function actions(){
   function point(e){
      const {clientX:x,clientY:y,button,pointerType:device,type}=e
      if(device==='mouse'&&cursor.locked)return
+     cursor.press?.(e)
      let clicks
      if(type==='pointerdown'){
        if(bindingState.listening&&device==='mouse'&&(e.shiftKey||systemKey(e))){
@@ -938,7 +952,7 @@ function receive({data:d}){
          const change=resolution.update(d,cadence.selected)
          if(change){view.scale=resolution.scale;mark('game-resolution',change)}
       }
-      mark('game-passes',d);telemetry={output:d.output,virtualTexture:d.virtualTexture,level:d.level,inheritedMaterials:d.inheritedMaterials,renderer:d.renderer,plane:d.plane,interface:d.interface,internal:d.internal,upscaling:d.upscaling,shading:d.shading,jitter:d.jitter,profile:d.profile,memory:d.bytes,sky:d.sky,lighting:d.gi,lights:d.lights,grade:d.grade,optics:d.optics,localShadows:d.localShadows,localLightShadowModes:d.localLightShadowModes,sunCascadeRefresh:d.sunCascadeRefresh,sunShadows:d.sunShadows,sunShadowAttribution:d.sunShadowAttribution,opaqueTriangles:d.opaqueTriangles,overdraw:d.overdraw,timing:d.timing,probes:d.probes,terrainLayers:d.terrainLayers,effects:d.effects,budgets:d.budgets,surfaceFamilies:d.visibility?.visuals?.surfaceFamilies,presentationSim:d.visibility?.presentationSim,programs:d.programs,atmosphere:d.atmosphere,frame:d.frame,tick:d.tick};break
+      mark('game-passes',d);telemetry={output:d.output,virtualTexture:d.virtualTexture,level:d.level,inheritedMaterials:d.inheritedMaterials,renderer:d.renderer,plane:d.plane,interface:d.interface,internal:d.internal,upscaling:d.upscaling,shading:d.shading,jitter:d.jitter,profile:d.profile,memory:d.bytes,sky:d.sky,lighting:d.gi,lights:d.lights,...(d.omittedLights&&{omittedLights:d.omittedLights}),grade:d.grade,optics:d.optics,localShadows:d.localShadows,localLightShadowModes:d.localLightShadowModes,sunCascadeRefresh:d.sunCascadeRefresh,sunShadows:d.sunShadows,sunShadowAttribution:d.sunShadowAttribution,opaqueTriangles:d.opaqueTriangles,overdraw:d.overdraw,timing:d.timing,probes:d.probes,terrainLayers:d.terrainLayers,effects:d.effects,budgets:d.budgets,surfaceFamilies:d.visibility?.visuals?.surfaceFamilies,presentationSim:d.visibility?.presentationSim,programs:d.programs,atmosphere:d.atmosphere,frame:d.frame,tick:d.tick};break
    }
    case 'snapshot':{
       d.tick??=d.hud.tick;d.camera=camera;d.nextId=nextId
@@ -997,7 +1011,7 @@ function receive({data:d}){
         const signature=JSON.stringify(frame.values)
         if(frame.values?.xr===null)xrClearPending=false
         if(frame.pulse||signature!==sentControls){
-          sample(actionTrace,{tick:frame.tick+1,frame:d.frame,levels:frame.values,pulse:frame.pulse},64)
+          sample(actionTrace,{tick:d.inputTick??frame.tick+1,frame:d.frame,levels:frame.values,pulse:frame.pulse},64)
           sentControls=frame.pulse?'':signature
         }
         rules.commit()
@@ -1031,6 +1045,10 @@ function receive({data:d}){
       timings.push([d.frame,frame.time,tick,frame.ms,d.simulation,d.encode,d.stream,...d.breakdown,
         d.worker,arrival-frame.submitted,now()-arrival,d.memory,frame.scale,frame.speed,d.alpha,d.sequence,frame.hz,frame.displayMs,frame.busyCallbacks,frame.heldCallbacks,frame.submitted-frame.time])
       if(timings.length===16){mark('game-frames',timings);timings=[]}
+      // Coalesce all missed callbacks into at most one opportunity. Sample
+      // fresh input and the actual submission time. The cadence gate still
+      // applies, even when a worker completes just before the next refresh.
+      if(busyCallbacks && !stereo && frame.phase===phase && phase==='playing') step(now(),null,true)
       break
    }
  }
@@ -1045,9 +1063,12 @@ function loop(time){
 }
 // One frame request, with headset eyes when `eyes` is given. Returns its
 // sequence number, or 0 when no frame was requested.
-function step(time,eyes){
- const scan=time-lastDisplay;lastDisplay=time
- cadence.callback(scan)
+function step(time,eyes,after=false){
+ if(!after){
+   const scan=time-lastDisplay;lastDisplay=time
+   cadence.callback(scan)
+   if(!eyes&&time<=previous)return 0
+ }
  if(!ready||!eyes&&document.hidden){busyCallbacks=heldCallbacks=0;return 0}
  if(busy){busyCallbacks++;return 0}
  // The game stands still while a save opens.

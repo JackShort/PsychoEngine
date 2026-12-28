@@ -1,0 +1,115 @@
+/// Haptics stay on the page. A seek, restore, replay or late batch must never vibrate a controller.
+namespace pe_player_web
+
+pub struct PageHaptics {
+    seen: Vec<str> = []
+    cursor: u64 = 0u64
+    delivered: u32 = 0u32
+    late: u32 = 0u32
+    muted: u32 = 0u32
+    invalid: u32 = 0u32
+    last: str = "null"
+    reached: Option<u32> = .None
+}
+
+priv fn PageHaptics.remember(mut h: PageHaptics, move id: str) -> bool {
+    for i in 0u64..h.seen.len() {
+        if h.seen[i] == id { return false }
+    }
+    if h.seen.len() < 256u64 {
+        h.seen.push(move id)
+    } else {
+        h.seen[h.cursor] = move id
+        h.cursor = (h.cursor + 1u64) % 256u64
+    }
+    true
+}
+
+priv fn accepted_detail(text: str) -> Option<str> {
+    let detail = std.json.Value.parse(text) catch { _ => return .None }
+    let .Some(ticks) = detail.get_view("ticks") else { return .None }
+    if ticks.as_f64() is .None { return .None }
+    if detail.get_view("seat") is .Some(seat) {
+        let .Some(index) = seat.as_u64() else { return .None }
+        if index >= world.LOCAL_SEATS.to_u64() { return .None }
+    }
+    if detail.get_view("hand") is .Some(field) {
+        let .Str { value } = field else { return .None }
+        if value != "left" && value != "right" && value != "both" { return .None }
+    }
+    .Some(detail.encode())
+}
+
+/// Add a property, preserving a game-supplied tick and replacing a previous device count.
+priv fn haptic_property(object: str, name: str, value: str, replace: bool) -> str {
+    let jb = world.JsonBuf.with_capacity(96u64)
+    jb.push_byte(123u8)
+    jb.push_key(name)
+    jb.push_raw(value)
+    if (try std.json.Value.parse(object)) is .Ok(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if keys[i] == name {
+                if !replace { return object.clone() }
+                continue
+            }
+            jb.push_byte(44u8)
+            jb.push_key(keys[i])
+            jb.push_raw(values[i].encode())
+        }
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+fn PageHaptics.accept(mut h: PageHaptics, v: std.json.Value) -> Result<str, str> {
+    let .Some(.List { items }) = v.get_view("events") else { return .Err("haptic events must be an array") }
+    let live = j_bool_or(v, "live", false) && !j_bool_or(v, "all", false)
+    let tick = j_f64_or(v, "tick", 1e308)
+    let jb = world.JsonBuf.with_capacity(128u64)
+    jb.push_byte(91u8)
+    let comma = false
+    for i in 0u64..items.len() {
+        let e = items[i]
+        if page_text(e, "kind") != "haptic" { continue }
+        let at = match e.get_view("tick") { .Some(t) => t.encode(), _ => "null" }
+        let detail = match e.get_view("detail") {
+            .Some(.Str { value }) => value.clone()
+            .Some(obj) => obj.encode()
+            _ => "null"
+        }
+        let id = match e.get_view("id") {
+            .Some(.Str { value }) => value.clone()
+            _ => "${at}/${i}/${detail}"
+        }
+        if !h.remember(move id) { continue }
+        if !live { h.muted += 1u32; continue }
+        let when = j_f64_or(e, "tick", -1e308)
+        if tick - when > 12.0 { h.late += 1u32; continue }
+        let .Some(raw) = accepted_detail(detail) else { h.invalid += 1u32; continue }
+        h.last = haptic_property(raw, "tick", at, false)
+        h.reached = .None
+        h.delivered += 1u32
+        if comma { jb.push_byte(44u8) }
+        comma = true
+        jb.push_raw(raw)
+    }
+    jb.push_byte(93u8)
+    .Ok(jb.into_str())
+}
+
+fn PageHaptics.mark(mut h: PageHaptics, count: u32) { h.reached = .Some(count) }
+
+fn PageHaptics.inspect(h: PageHaptics) -> str {
+    let jb = world.JsonBuf.with_capacity(160u64)
+    jb.push_raw("{\"enabled\":true,\"delivered\":"); jb.push_u32(h.delivered)
+    jb.push_raw(",\"late\":"); jb.push_u32(h.late)
+    jb.push_raw(",\"muted\":"); jb.push_u32(h.muted)
+    jb.push_raw(",\"invalid\":"); jb.push_u32(h.invalid)
+    jb.push_raw(",\"last\":")
+    match h.reached {
+        .Some(n) => jb.push_raw(haptic_property(h.last, "reached", "${n}", true))
+        _ => jb.push_raw(h.last)
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}

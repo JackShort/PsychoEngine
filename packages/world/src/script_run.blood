@@ -18,6 +18,11 @@ pub struct ScriptCost {
     pub steps: u64
     pub budget: u32
     pub commands: u64
+    owner: str = ""
+    started: u64 = 0u64
+    finished: u64 = 0u64
+    first_told: u64 = 0u64
+    after_told: u64 = 0u64
 }
 
 /// What a script told the tools: `TELL_BEGIN` and `TELL_END` of a span, or the value of a counter, a gauge or a track.
@@ -46,6 +51,7 @@ pub struct ScriptRun<P> {
     spoiled: str
     pub costs: Vec<ScriptCost>
     pub told: Vec<ScriptTold>
+    pub measure_calls: bool = false
     /// The commands of the tick, and whose they are.
     rows: Vec<pe.CommandRow>
     data: std.bytes.Bytes
@@ -62,10 +68,23 @@ pub struct ScriptKept {
 /// Make the first states of all scripts. `program` has the behaviors of the plan in the order of their names.
 pub fn ScriptRun.start<P: pe.Program>(move plan: ScriptPlan, move program: P, seed: u32, move methods: Vec<ScriptMethod>) -> Result<ScriptRun<P>, str> {
     let r = ScriptRun.idle(move plan, move program, seed, move methods)
-    if r.disagrees() is .Some(e) { return .Err(e) }
-    if r.make_world("", "{}") is .Some(e) { return .Err(e) }
-    for b in 0u32..r.plan.bindings.len().to_u32() { if r.make_binding(b) is .Some(e) { return .Err(e) } }
+    if r.disagrees() is .Some(e) { r.program.close(); return .Err(e) }
+    if r.make_world("", "{}") is .Some(e) { r.program.close(); return .Err(e) }
+    for b in 0u32..r.plan.bindings.len().to_u32() {
+        if r.make_binding(b) is .Some(e) { r.program.close(); return .Err(e) }
+    }
     .Ok(move r)
+}
+
+/// Start a fresh execution of already-loaded code on the calling worker.
+/// The worker owns its mutable program state and closes it before returning.
+pub trait ProgramWorker {
+    fn worker_program(p: Self) -> Result<Self, str> from {};
+}
+
+pub fn ScriptRun.on_worker<P: pe.Program + ProgramWorker>(r: ScriptRun<P>, seed: u32) -> Result<ScriptRun<P>, str> from {} {
+    let program = r.program.worker_program()?
+    ScriptRun.start<P>(r.plan.clone(), move program, seed, r.methods.clone())
 }
 
 priv fn ScriptRun.idle<P: pe.Program>(move plan: ScriptPlan, move program: P, seed: u32, move methods: Vec<ScriptMethod>) -> ScriptRun<P> {
@@ -91,6 +110,40 @@ pub fn ScriptRun.term<P>(mut r: ScriptRun<P>, name: str) -> u32 {
     w
 }
 
+/// Updates the deterministic RNG seed used for script calls (e.g. on `Run.reset`).
+pub fn ScriptRun.set_seed<P>(mut r: ScriptRun<P>, seed: u32) {
+    r.seed = seed
+}
+
+/// Total metered script steps consumed in the most recent `ScriptRun.step`.
+pub fn ScriptRun.last_steps_used<P>(r: ScriptRun<P>) -> u64 {
+    let total = 0u64
+    for i in 0u64..r.costs.len() { total += r.costs[i].steps }
+    total
+}
+
+/// Applies non-empty initial world state fields from `game.play.state` over the script's `start()` state.
+pub fn ScriptRun.apply_initial_world_state<P: pe.Program>(mut r: ScriptRun<P>, state_json: str) -> Option<str> {
+    let trimmed = state_json.trim()
+    if trimmed.is_empty() || trimmed == "{}" || trimmed == "null" { return .None }
+    let .Ok(over_v) = json_parse(trimmed) else { return .Some("world.state: invalid JSON") }
+    if !over_v.is_object() { return .None }
+    let .Object { keys: over_k, values: _ } = over_v else { return .None }
+    if over_k.len() == 0u64 { return .None }
+    let (cur_json, streams) = match r.state_of(OWNER_WORLD) {
+        .Ok(pair) => move pair
+        .Err(e) => return .Some(e)
+    }
+    let merged_json = match json_parse(cur_json) {
+        .Ok(base_v) if base_v.is_object() => {
+            let merged = arcade_merge_json_objs(base_v, over_v)
+            std.json.encode<std.json.Value>(merged)
+        }
+        _ => trimmed.clone()
+    }
+    r.make_world(merged_json, streams)
+}
+
 // --- Calls
 
 /// Make one call. The world lies on the desk while the script runs.
@@ -98,10 +151,12 @@ priv fn ScriptRun.enter<P: pe.Program, W: ScriptWorld + std.Storable>(mut r: Scr
     let desk = std.hot.box_new<ScriptDesk<W>>(ScriptDesk {
         world: move w, plan: std.mem.replace(mut r.plan, ScriptPlan.none()), components: std.mem.take(mut r.store.components)
         methods: std.mem.take(mut r.methods), terms: std.mem.replace(mut r.terms, pe_codec.SortedMap.new<u32>())
-        module: call.module, open: call.mode == pe.MODE_STEP, rows: [], data: std.bytes.Bytes.new(), rest: []
+        module: call.module, open: call.mode == pe.MODE_STEP, rows: [], data: std.bytes.Bytes.new(), rest: [], now: [0u32, 0u32]
     })
     let code = go<P, W>(mut r.program, mut r.view, mut seen, call, owners, desk)
-    let ScriptDesk { world, plan, components, methods, terms, rows, data, .. } = std.hot.box_into_inner<ScriptDesk<W>>(desk)
+    let ScriptDesk { world, plan, components, methods, terms, rows, data, now, .. } = std.hot.box_into_inner<ScriptDesk<W>>(desk)
+    r.view.now[0] = now[0]
+    r.view.now[1] = now[1]
     r.plan = move plan
     r.store.components = move components
     r.methods = move methods
@@ -112,7 +167,34 @@ priv fn ScriptRun.enter<P: pe.Program, W: ScriptWorld + std.Storable>(mut r: Scr
 priv fn go<P: pe.Program, W: ScriptWorld + std.Storable>(mut program: P, mut view: ScriptView, mut seen: ScriptSeen, call: pe.CallRow, owners: pe.Span, desk: u64) -> i64 {
     view.now[0] = 0u32
     view.now[1] = 0u32
-    let l = view.lend(mut seen, call, owners, desk, { d: u64, k: u32, q: [u8], mut o: [u8] => desk_ask<W>(d, k, q, mut o) }, { d: u64, rows: [pe.CommandRow], b: [u8] => desk_take<W>(d, rows, b) })
+    let val_end = if call.module == 0u32 { view.values.len() } else { view.shared }
+    let l = pe.Lent {
+        call, shape: pe.shape()
+        texts: view.words.texts.slice_mut(0u64, view.words.texts.len())
+        words: view.words.spans.slice_mut(0u64, view.words.spans.len())
+        index: view.words.index.slice_mut(0u64, view.words.index.len())
+        holders: view.words.holders.slice_mut(0u64, view.words.holders.len())
+        actors: view.actors.slice_mut(0u64, view.actors.len())
+        poses: seen.poses.slice_mut(0u64, seen.poses.len())
+        bodies: seen.bodies.slice_mut(0u64, seen.bodies.len())
+        looks: seen.looks.slice_mut(0u64, seen.looks.len())
+        links: view.links.slice_mut(0u64, view.links.len())
+        order: view.order.slice_mut(0u64, view.order.len())
+        owners: view.owners.slice_mut(owners.from.to_u64(), owners.to.to_u64())
+        due: view.due.slice_mut(0u64, view.due.len())
+        messages: view.messages.slice_mut(0u64, view.messages.len())
+        contacts: view.contacts.slice_mut(0u64, view.contacts.len())
+        values: view.values.slice_mut(0u64, val_end)
+        notes: view.notes.slice_mut(0u64, view.notes.len())
+        controls: view.controls.slice_mut(0u64, view.controls.len())
+        pools: view.pools.slice_mut(0u64, view.pools.len())
+        methods: view.methods.slice_mut(0u64, view.methods.len())
+        mark: { d: u64, a: u32, h: u32 => desk_mark<W>(d, a, h) }
+        data: view.data.slice_mut(0u64, view.data.len())
+        desk
+        ask: { d: u64, k: u32, q: [u8], mut o: [u8] => desk_ask<W>(d, k, q, mut o) }
+        take: { d: u64, rows: [pe.CommandRow], b: [u8] => desk_take<W>(d, rows, b) }
+    }
     program.enter(move l)
 }
 
@@ -154,6 +236,27 @@ priv fn ScriptRun.bring<P: pe.Program>(mut r: ScriptRun<P>, b: u32, mode: u32, s
     c.version = r.plan.config.modules[(c.module - 1u32).to_u64()].version
     if r.plain(c) is .Err(e) { return .Some(at_path("${r.plan.bindings[b.to_u64()].owner}.state", e)) }
     .None
+}
+
+/// Evaluate standalone rules before dispatch, retaining their commands until
+/// all typed behaviors have read the same immutable world. The program's
+/// checkpoint includes both the JSON state and every typed binding.
+pub fn ScriptRun.json_world_turn<P: pe.Program>(
+    mut r: ScriptRun<P>, mut a: Arcade, tick: u32, seat: u8, seed: u32,
+) -> Result<Vec<ScriptIntent>, str> {
+    if r.plan.json_rules.is_empty() || script_keeps_its_state(r.plan.json_rules) { return .Ok([]) }
+    let m = VenomScriptModule.for_script(r.plan.json_rules, r.plan.config.main)
+    let (state, streams) = r.state_of(OWNER_WORLD)?
+    m.state_json = move state
+    let view = a.make_world_view(tick, seat, seed, .None)
+    let me = ActorRef { world_id: a.sdk.world_id.clone(), id: "world", generation: 0u32 }
+    let ctx = HookCtx.new(move view, "", "", move me, StepBudget.new(DEFAULT_GAMEPLAY_MAX_STEPS))
+    let started = a.metrics.now_ns()
+    let before = ctx.budget
+    if m.step(mut ctx) is .Err(e) { return .Err(e.message()) }
+    if a.metrics.enabled { a.record_hook("world", tick, "step", 1u64, "world", started, before, ctx.budget) }
+    if r.make_world(m.state_json, streams) is .Some(why) { return .Err(why) }
+    .Ok(move ctx.intents)
 }
 
 /// The state and the streams of an owner as JSON.
@@ -249,10 +352,12 @@ priv fn ScriptRun.turn<P: pe.Program, W: ScriptWorld + std.Storable>(mut r: Scri
     for c in calls {
         let (call, owners) = c
         if r.pay(call, owners) is .Some(e) { return (move here, r.spoil(e)) }
+        let started = if r.measure_calls { profile_clock_ns() } else { 0u64 }
         let out = r.enter<P, W>(move here, mut seen, call, owners)
+        let finished = if r.measure_calls { profile_clock_ns() } else { 0u64 }
         let DeskOutcome { world: back, code, rows, data } = move out
         here = move back
-        if r.gather(call, owners, code, move rows, move data) is .Some(e) { return (move here, r.spoil(e)) }
+        if r.gather(call, owners, code, move rows, move data, started, finished) is .Some(e) { return (move here, r.spoil(e)) }
     }
     let groups = r.grouped()
     let leaving: Vec<bool> = []
@@ -264,10 +369,12 @@ priv fn ScriptRun.turn<P: pe.Program, W: ScriptWorld + std.Storable>(mut r: Scri
     for c in late {
         let (call, owners) = c
         if r.pay(call, owners) is .Some(e) { return (move here, r.spoil(e)) }
+        let started = if r.measure_calls { profile_clock_ns() } else { 0u64 }
         let out = r.enter<P, W>(move here, mut seen, call, owners)
+        let finished = if r.measure_calls { profile_clock_ns() } else { 0u64 }
         let DeskOutcome { world: back, code, rows, data } = move out
         here = move back
-        if r.gather(call, owners, code, move rows, move data) is .Some(e) { return (move here, r.spoil(e)) }
+        if r.gather(call, owners, code, move rows, move data, started, finished) is .Some(e) { return (move here, r.spoil(e)) }
     }
     if late.len() > 0u64 { groups = r.grouped() }
     let input = CommitInput { rows: std.mem.take(mut r.rows), data: std.mem.take(mut r.data), owners: move groups, reload }
@@ -381,6 +488,8 @@ priv fn ScriptRun.listen_contacts<P>(mut r: ScriptRun<P>, seen: ScriptSeen, mut 
         r.view.contacts.push(row)
     }
     h.all_contacts = pe.Span { from: 0u32, to: r.view.contacts.len().to_u32() }
+    // World-only scripts have no behavior bindings to receive per-actor contact lists.
+    if r.plan.config.modules.is_empty() || r.plan.bindings.is_empty() { return }
     // Both sides of all contacts, by their actor and then in the order of the physics.
     let sides: Vec<(u32, u32)> = []
     for i in 0u64..seen.contacts.len() {
@@ -420,7 +529,7 @@ priv fn ScriptRun.plan_calls<P>(mut r: ScriptRun<P>, seen: ScriptSeen, h: Heard,
     base.seed = r.seed
     base.sequence = h.sequence
     if r.plan.config.uses_graph() { base.flags = pe.CALL_GRAPH }
-    if mode != pe.MODE_DESTROY {
+    if mode != pe.MODE_DESTROY && r.plan.json_rules.is_empty() {
         let c = base
         c.steps = 250000u64 * r.plan.limits.vm_scale().to_u64()
         c.version = r.plan.config.version
@@ -438,6 +547,7 @@ priv fn ScriptRun.plan_calls<P>(mut r: ScriptRun<P>, seen: ScriptSeen, h: Heard,
         })
         calls.push((c, pe.Span { from, to: from + 1u32 }))
     }
+    if r.plan.config.modules.is_empty() || r.plan.bindings.is_empty() { return calls }
     // Sort the owners by behavior. Those of a behavior stay in the order of their actors.
     let lists: Vec<Vec<u32>> = [Vec.new<u32>() for _ in 0u64..r.plan.config.modules.len()]
     for b in r.plan.binding_order() {
@@ -521,7 +631,8 @@ priv fn ScriptRun.pay<P>(mut r: ScriptRun<P>, call: pe.CallRow, owners: pe.Span)
 priv fn mode_name(mode: u32) -> str { if mode == pe.MODE_DESTROY { "destroy" } else if mode == pe.MODE_RELOAD { "reload" } else { "step" } }
 
 /// Take in what a call handed over. The answer is why it failed, if it did.
-priv fn ScriptRun.gather<P: pe.Program>(mut r: ScriptRun<P>, call: pe.CallRow, owners: pe.Span, code: i64, move rows: Vec<pe.CommandRow>, move data: std.bytes.Bytes) -> Option<str> {
+priv fn ScriptRun.gather<P: pe.Program>(mut r: ScriptRun<P>, call: pe.CallRow, owners: pe.Span, code: i64, move rows: Vec<pe.CommandRow>, move data: std.bytes.Bytes, started: u64, finished: u64) -> Option<str> {
+    let first_told = r.told.len()
     let name = if call.module == 0u32 { "world" } else { r.plan.config.modules[(call.module - 1u32).to_u64()].name.clone() }
     if code < 0i64 {
         let why = r.program.stopped()
@@ -568,8 +679,23 @@ priv fn ScriptRun.gather<P: pe.Program>(mut r: ScriptRun<P>, call: pe.CallRow, o
     }
     r.rows = move out
     if base == 0u32 { r.data = move data } else { r.data.push_bytes(data.view_of()) }
-    r.costs.push(ScriptCost { module: name, mode: mode_name(call.mode), owners: owners.len(), steps, budget: call.steps.to_u32(), commands: count })
+    let owner = if !r.measure_calls { "" } else if owners.len() != 1u64 { "batch" } else { r.plan.owner_name(r.replies[first.to_u64()]) }
+    r.costs.push(ScriptCost {
+        module: name, mode: mode_name(call.mode), owners: owners.len(), steps, budget: call.steps.to_u32(), commands: count
+        owner: move owner, started, finished, first_told, after_told: r.told.len()
+    })
     .None
+}
+
+/// Measurements belong to the tentative arcade until the enclosing tick commits.
+/// A single module call may have several owners and several tool marks.
+pub fn ScriptRun.record_calls<P>(r: ScriptRun<P>, mut a: Arcade, tick: u32) {
+    if !a.metrics.enabled || !r.measure_calls { return }
+    for c in r.costs {
+        let costs = "{\"instructionBudget\":${c.budget},\"instructions\":${c.steps},\"commands\":${c.commands}}"
+        a.record_module(c.module, tick, c.mode, c.owners, c.owner, c.started, c.finished, costs)
+        if c.first_told < c.after_told { a.metrics.marks(r.told[c.first_told..c.after_told]) }
+    }
 }
 
 priv fn is_final(op: u32) -> bool {
@@ -704,9 +830,68 @@ pub fn ScriptRun.forget<P: pe.Program>(mut r: ScriptRun<P>, move kept: ScriptKep
 
 /// Everything that lasts, as JSON: `{"state":…,"sdk":{…}}`. Equal games give equal texts.
 pub fn ScriptRun.save<P: pe.Program>(mut r: ScriptRun<P>) -> Result<str, str> {
+    let (text, _, _) = r.collect_save()?
+    .Ok(move text)
+}
+
+/// The world state has already been encoded by MODE_GIVE. Keep its exact
+/// boundary so the host never has to ask the guest to encode it a second time.
+fn ScriptRun.checkpoint<P: pe.Program>(mut r: ScriptRun<P>) -> Result<(str, u64), str> {
+    let (text, state, _) = r.collect_save()?
+    .Ok((move text, state.len()))
+}
+
+/// The actor inspector and intervention API share the committed SDK values.
+/// Use the values already fetched from the guest for this checkpoint.
+pub fn ScriptRun.save_for_play<P: pe.Program>(mut r: ScriptRun<P>, mut game: Arcade) -> Result<str, str> {
+    let (_, text) = r.state_and_save_for_play(mut game)?
+    .Ok(move text)
+}
+
+/// The root state and the full checkpoint come from the same guest pass.
+/// Timer, message and sequence callbacks all run before this point. A step
+/// may mutate the state in place or replace it completely.
+pub fn ScriptRun.state_and_save_for_play<P: pe.Program>(mut r: ScriptRun<P>, mut game: Arcade) -> Result<(str, str), str> {
+    let (text, root, states) = r.collect_save()?
+    let data = r.plan.config.components
+    if data.is_empty() && r.plan.bindings.is_empty() { return .Ok((move root, move text)) }
+    for actor in r.plan.order {
+        let i = actor.to_u64()
+        if !r.store.live[i] { continue }
+        let own = r.plan.own[i]
+        if data.is_empty() && own.from == own.to { continue }
+        let .Some(ai) = game.actor_index(r.plan.actors[i].id) else { continue }
+        for name in data.keys_view() {
+            if r.store.components[i].get_view(name) is .Some(saved) {
+                if game.sdk.actors[ai].components.get_view(name) is .Some(prior) && prior == saved { continue }
+                let _ = game.sdk.actors[ai].components.insert(name.clone(), saved.to_owned())
+            } else {
+                let _ = game.sdk.actors[ai].components.remove(name)
+            }
+        }
+        for b in own.from.to_u64()..own.to.to_u64() {
+            let key = r.plan.bindings[b].key
+            for bi in 0u64..game.sdk.actors[ai].bindings.len() {
+                if game.sdk.actors[ai].bindings[bi].name != key { continue }
+                if game.sdk.actors[ai].bindings[bi].state_json != states[b].0 {
+                    game.sdk.actors[ai].bindings[bi].state_json = states[b].0.clone()
+                }
+                break
+            }
+        }
+    }
+    .Ok((move root, move text))
+}
+
+fn world_state_prefix() -> str { "{\"state\":" }
+
+priv fn ScriptRun.collect_save<P: pe.Program>(mut r: ScriptRun<P>) -> Result<(str, str, Vec<(str, str)>), str> {
     let world = match r.state_of(OWNER_WORLD) {
         .Ok(t) => move t
         .Err(e) => { return .Err(move e) }
+    }
+    if !r.plan.limits.is_unconstrained() {
+        check_state_size("state", world.0, 64u64 * r.plan.limits.vm_scale().to_u64())?
     }
     let states: Vec<(str, str)> = []
     for b in 0u32..r.plan.bindings.len().to_u32() {
@@ -720,12 +905,13 @@ pub fn ScriptRun.save<P: pe.Program>(mut r: ScriptRun<P>) -> Result<str, str> {
         }
     }
     let out = std.bytes.Bytes.new()
-    out.push_str("{\"state\":")
+    out.push_str(world_state_prefix())
     out.push_str(world.0)
     out.push_str(",\"sdk\":")
     r.store.write(r.plan, states, world.1, mut out)
     out.push_str("}")
-    .Ok(std.text.from_utf8_lossy(out.view_of()))
+    let (root, _) = move world
+    .Ok((std.text.from_utf8_lossy(out.view_of()), move root, move states))
 }
 
 /// Go on from a save. If it does not fit, the scripts are of no use until another one does.
@@ -782,6 +968,40 @@ pub fn ScriptRun.reload<P: pe.Program, W: ScriptWorld + std.Storable>(mut r: Scr
 /// Let go of the scripts, at the end of a game.
 pub fn ScriptRun.close<P: pe.Program>(mut r: ScriptRun<P>) {
     r.program.close()
+    r.spoiled = "the scripts are closed"
+}
+
+/// Clones this `ScriptRun<P>` into an independent handle using `ProgramFork.fork_program`
+/// (preserving all lasting term IDs, `ScriptStore`, seed, order, and watchers).
+pub fn ScriptRun.fork_run<P: pe.Program + ProgramFork>(r: ScriptRun<P>) -> ScriptRun<P> from {} {
+    let plan = r.plan.clone()
+    let commit = ScriptCommit.new(plan)
+    let view = r.view.clone()
+    view.stale = true
+    ScriptRun {
+        plan
+        store: r.store.clone_store()
+        program: r.program.fork_program()
+        view
+        commit
+        methods: r.methods.clone()
+        terms: r.terms.clone()
+        seed: r.seed
+        order: r.order.clone()
+        watchers: r.watchers.clone()
+        spoiled: r.spoiled.clone()
+        costs: r.costs.clone()
+        told: r.told.clone()
+        rows: []
+        data: std.bytes.Bytes.new()
+        replies: []
+        steps_left: 0u64
+    }
+}
+
+/// Releases only this forked run's live program state without closing shared code (`dlclose`).
+pub fn ScriptRun.drop_fork<P: pe.Program + ProgramFork>(mut r: ScriptRun<P>) {
+    r.program.drop_fork()
     r.spoiled = "the scripts are closed"
 }
 

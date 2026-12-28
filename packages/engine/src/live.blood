@@ -82,6 +82,10 @@ pub fn studio_broker_ops(editable: bool, controls: bool) -> Vec<str> {
 
 pub struct LiveSessionHost {
     pub games: LiveGames
+    /// Only a named service sets this process-local endpoint. The F1 broker
+    /// must send edits to the service holding the project's writer lock.
+    /// The endpoint is never part of a project, launch receipt or export.
+    pub broker_service: Option<str> = .None
     pub instances: pe_codec.SortedMap<LiveInstance>
     pub drafts: DraftStore
     pub next_id: u64
@@ -652,4 +656,234 @@ pub fn HandEditorState.is_build_checked(h: HandEditorState, build_id: str) -> bo
 /// Records the last reloaded game parameter line for agent inspection (`16cabe6cf`).
 pub fn HandEditorState.record_parameter_reload(mut h: HandEditorState, line: str) {
     h.last_parameter_line = line.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Live Host Graphics Validation & Studio Launch Config (`crates/engine/src/live.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn live_check_level(name: str, v: std.json.Value) -> Result<std.json.Value, EngineFault> {
+    let .Some(s) = v.as_str() else {
+        return .Err(EngineFault.new("invalid_request", "expected ${name} to be auto, low, medium or high"))
+    }
+    if s != "auto" && s != "low" && s != "medium" && s != "high" {
+        return .Err(EngineFault.new("invalid_request", "expected ${name} to be auto, low, medium or high"))
+    }
+    .Ok(text_value(s))
+}
+
+priv fn live_check_toggle(name: str, v: std.json.Value) -> Result<std.json.Value, EngineFault> {
+    match v {
+        .Bool { value } => .Ok(text_value(if value { "on" } else { "off" }))
+        .Str { value } if value == "auto" || value == "off" || value == "on" => .Ok(text_value(value))
+        _ => .Err(EngineFault.new("invalid_request", "expected ${name} to be auto, off or on"))
+    }
+}
+
+/// Validates a `runtime.graphics` request (`crates/engine/src/live.rs::validate_graphics_request` 1:1).
+/// Returns `(mutating, patch_obj)` where `mutating` is `true` iff at least one override/reset key was supplied.
+pub fn validate_live_graphics_args(a: std.json.Value) -> Result<(bool, std.json.Value), EngineFault> {
+    let patch = empty_object()
+    let mutating = false
+
+    if a.get_view("quality") is .Some(v) {
+        let .Some(s) = v.as_str() else { return .Err(EngineFault.new("invalid_request", "expected quality string")) }
+        if s != "auto" && s != "mobile" && s != "compact" && s != "standard" && s != "high" && s != "ultra" {
+            return .Err(EngineFault.new("invalid_request", "expected quality auto, mobile, compact, standard, high or ultra"))
+        }
+        set_member(mut patch, "quality", text_value(s))
+        mutating = true
+    }
+    if a.get_view("outputResolution") is .Some(v) {
+        let .Some(s) = v.as_str() else { return .Err(EngineFault.new("invalid_request", "expected outputResolution string")) }
+        let ok = s == "auto" || s == "540p" || s == "720p" || s == "900p" || s == "1080p"
+            || s == "1440p" || s == "2160p" || s == "2880p" || s == "4320p" || s == "native"
+        if !ok {
+            return .Err(EngineFault.new("invalid_request", "expected outputResolution auto, 540p-4320p or native"))
+        }
+        set_member(mut patch, "outputResolution", text_value(s))
+        mutating = true
+    }
+    if a.get_view("resolution") is .Some(v) {
+        match v {
+            .Str { value } if value == "auto" => {
+                set_member(mut patch, "resolution", text_value("auto"))
+                mutating = true
+            }
+            _ => match v.as_f64() {
+                .Some(scale) if std.f64.is_finite(scale) && scale >= 0.46 && scale <= 2.0 => {
+                    set_member(mut patch, "resolution", v.to_owned())
+                    mutating = true
+                }
+                _ => return .Err(EngineFault.new("invalid_request", "expected resolution \"auto\" or a scale between 0.46 and 2"))
+            }
+        }
+    }
+    if a.get_view("antiAliasing") is .Some(v) {
+        let .Some(s) = v.as_str() else { return .Err(EngineFault.new("invalid_request", "expected antiAliasing string")) }
+        if s != "tsr" && s != "fxaa" && s != "off" {
+            return .Err(EngineFault.new("invalid_request", "expected antiAliasing tsr, fxaa or off"))
+        }
+        set_member(mut patch, "antiAliasing", text_value(s))
+        mutating = true
+    }
+    if a.get_view("frameLimit") is .Some(v) {
+        match v {
+            .Str { value } if value == "auto" => {
+                set_member(mut patch, "frameLimit", text_value("auto"))
+                mutating = true
+            }
+            _ => match v.as_u64() {
+                .Some(hz) if hz == 30u64 || hz == 40u64 || hz == 60u64 || hz == 90u64 || hz == 120u64
+                    || hz == 144u64 || hz == 165u64 || hz == 240u64 || hz == 360u64 => {
+                    set_member(mut patch, "frameLimit", std.json.Value.from_u64(hz))
+                    mutating = true
+                }
+                _ => return .Err(EngineFault.new("invalid_request", "expected frameLimit auto, 30, 40, 60, 90, 120, 144, 165, 240 or 360"))
+            }
+        }
+    }
+    if a.get_view("output") is .Some(v) {
+        let .Some(s) = v.as_str() else { return .Err(EngineFault.new("invalid_request", "expected output string")) }
+        if s != "auto" && s != "sdr" && s != "hdr" {
+            return .Err(EngineFault.new("invalid_request", "expected output auto, sdr or hdr"))
+        }
+        set_member(mut patch, "output", text_value(s))
+        mutating = true
+    }
+    if a.get_view("shadowCacheMiB") is .Some(v) {
+        match v {
+            .Str { value } if value == "auto" => {
+                set_member(mut patch, "shadowCacheMiB", text_value("auto"))
+                mutating = true
+            }
+            _ => match v.as_u64() {
+                .Some(mib) if mib <= std.u32.MAX.to_u64() => {
+                    set_member(mut patch, "shadowCacheMiB", std.json.Value.from_u64(mib))
+                    mutating = true
+                }
+                _ => return .Err(EngineFault.new("invalid_request", "expected shadowCacheMiB auto or a whole MiB value"))
+            }
+        }
+    }
+    if a.get_view("vsync") is .Some(v) {
+        let .Some(s) = v.as_str() else { return .Err(EngineFault.new("invalid_request", "expected vsync string")) }
+        if s != "on" && s != "adaptive" && s != "off" {
+            return .Err(EngineFault.new("invalid_request", "expected vsync on, adaptive or off"))
+        }
+        set_member(mut patch, "vsync", text_value(s))
+        mutating = true
+    }
+    let lvl_keys: [str; 5] = ["shadows", "reflections", "geometry", "surfaceDetail", "postProcess"]
+    for i in 0u64..5u64 {
+        let k = lvl_keys[i]
+        if a.get_view(k) is .Some(v) {
+            set_member(mut patch, k, live_check_level(k, v.to_owned())?)
+            mutating = true
+        }
+    }
+    if a.get_view("ambientOcclusion") is .Some(v) {
+        let .Some(s) = v.as_str() else {
+            return .Err(EngineFault.new("invalid_request", "expected ambientOcclusion to be auto, off, low or high"))
+        }
+        if s != "auto" && s != "off" && s != "low" && s != "high" {
+            return .Err(EngineFault.new("invalid_request", "expected ambientOcclusion to be auto, off, low or high"))
+        }
+        set_member(mut patch, "ambientOcclusion", text_value(s))
+        mutating = true
+    }
+    let tog_keys: [str; 7] = ["bloom", "motionBlur", "depthOfField", "outerSunCascade", "distantCasterLod", "extendedLightGrid", "tsrSharpening"]
+    for i in 0u64..7u64 {
+        let k = tog_keys[i]
+        if a.get_view(k) is .Some(v) {
+            set_member(mut patch, k, live_check_toggle(k, v.to_owned())?)
+            mutating = true
+        }
+    }
+    let bool_keys: [str; 3] = ["keepOverrides", "reset", "resetAll"]
+    for i in 0u64..3u64 {
+        let k = bool_keys[i]
+        if a.get_view(k) is .Some(v) {
+            let .Some(b) = v.as_bool() else {
+                return .Err(EngineFault.new("invalid_request", "${k} must be a boolean"))
+            }
+            if b || k == "keepOverrides" {
+                set_member(mut patch, k, std.json.Value.Bool { value: b })
+                mutating = true
+            }
+        }
+    }
+    if a.get_view("persist") is .Some(v) {
+        if v.as_bool() is .None {
+            return .Err(EngineFault.new("invalid_request", "persist must be a boolean"))
+        }
+    }
+    .Ok((mutating, move patch))
+}
+
+/// Builds the JSON launch config consumed by `tools/live/host.mjs` (`live.rs::studio_launch_config` 1:1).
+pub fn build_live_launch_config_json(
+    build_root: str,
+    build_id: str,
+    instance: str,
+    revision: str,
+    controls: bool,
+    editable: bool,
+    project_root: str,
+    session_id: str,
+    actor: str,
+    engine_bin: Option<str>,
+    socket_path: str,
+    channel_token: str,
+    width: u64,
+    height: u64,
+    visible: bool,
+    profile: Option<str>,
+    idle_ms: u64,
+) -> str {
+    let broker_enabled = editable && controls
+    let ops = studio_broker_ops(editable, controls)
+    let jb = JsonOut.with_capacity(768u64)
+    jb.push_raw("{\"root\":"); jb.push_str(build_root)
+    jb.push_raw(",\"build\":"); jb.push_str(build_id)
+    jb.push_raw(",\"instance\":"); jb.push_str(instance)
+    jb.push_raw(",\"revision\":"); jb.push_str(revision)
+    jb.push_raw(",\"controls\":"); jb.push_bool(controls)
+    jb.push_raw(",\"editable\":"); jb.push_bool(editable)
+    jb.push_raw(",\"brokerOps\":"); jb.push_str_list(ops.view_of())
+    jb.push_raw(",\"projectRoot\":")
+    if broker_enabled { jb.push_str(project_root) } else { jb.push_raw("null") }
+    jb.push_raw(",\"session\":")
+    if broker_enabled { jb.push_str(session_id) } else { jb.push_raw("null") }
+    jb.push_raw(",\"actor\":")
+    if broker_enabled { jb.push_str(actor) } else { jb.push_raw("null") }
+    jb.push_raw(",\"engineBin\":")
+    if broker_enabled {
+        match engine_bin { .Some(b) => jb.push_str(b), .None => jb.push_raw("null") }
+    } else {
+        jb.push_raw("null")
+    }
+    jb.push_raw(",\"socket\":"); jb.push_str(socket_path)
+    jb.push_raw(",\"token\":"); jb.push_str(channel_token)
+    jb.push_raw(",\"width\":"); jb.push_u64(width)
+    jb.push_raw(",\"height\":"); jb.push_u64(height)
+    jb.push_raw(",\"visible\":"); jb.push_bool(visible)
+    jb.push_raw(",\"profile\":")
+    match profile { .Some(p) => jb.push_str(p), .None => jb.push_raw("null") }
+    jb.push_raw(",\"idleMs\":"); jb.push_u64(idle_ms)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+test "validate_live_graphics_args accepts distantCasterLod, extendedLightGrid, and tsrSharpening toggles (ER-129, ER-131)" {
+    let .Ok(req) = try std.json.Value.parse("{\"distantCasterLod\":true,\"extendedLightGrid\":true,\"tsrSharpening\":\"off\"}") else { assert false; return }
+    let .Ok((mutating, patch)) = validate_live_graphics_args(req) else { assert false; return }
+    assert mutating
+    assert (patch.get_view("distantCasterLod") ?? std.json.Value.Null).as_str() == .Some("on")
+    assert (patch.get_view("extendedLightGrid") ?? std.json.Value.Null).as_str() == .Some("on")
+    assert (patch.get_view("tsrSharpening") ?? std.json.Value.Null).as_str() == .Some("off")
+    let .Ok(bad) = try std.json.Value.parse("{\"distantCasterLod\":\"ultra\"}") else { assert false; return }
+    assert validate_live_graphics_args(bad) is .Err(_)
+    let .Ok(bad2) = try std.json.Value.parse("{\"extendedLightGrid\":\"wide\"}") else { assert false; return }
+    assert validate_live_graphics_args(bad2) is .Err(_)
 }

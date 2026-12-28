@@ -1,0 +1,165 @@
+/// Resolve a goal in a streamed cell to the next reachable point in the
+/// current mesh. Keep blocked seams until the script withdraws the goal.
+namespace pe_walk
+
+priv fn near_tile_floor(layer: NavLayer, at: [f32; 3]) -> Option<[f32; 3]> {
+    let .Some(column) = layer.grid.column(at) else { return .None }
+    let best: Option<u32> = .None
+    let score = 0.0f32
+    for dz in -2i32..3i32 {
+        for dx in -2i32..3i32 {
+            let .Some(c) = layer.grid.offset(column, dx, dz) else { continue }
+            for n in layer.columns[c] {
+                let p = layer.at(n)
+                let x = p[0u64] - at[0u64]
+                let z = p[2u64] - at[2u64]
+                let d = (x * x + z * z) * 4.0f32 + std.f32.abs(p[1u64] - at[1u64])
+                if best is .None || d < score || (d == score && n < (best ?? 0u32)) {
+                    best = .Some(n)
+                    score = d
+                }
+            }
+        }
+    }
+    match best { .Some(k) => .Some(layer.at(k)), .None => .None }
+}
+
+priv fn near_tile_seam(layer: NavLayer, span: CellRange, mark: [f32; 3], vertical: bool) -> Option<[f32; 3]> {
+    let best: Option<u32> = .None
+    let distance = 0.0f32
+    for n in span.start..span.end {
+        let p = layer.at(n)
+        let x = p[0u64] - mark[0u64]
+        let y = p[1u64] - mark[1u64]
+        let z = p[2u64] - mark[2u64]
+        let horizontal = x * x + z * z
+        let d = if vertical { horizontal + y * y } else { horizontal }
+        if best is .None || total_cmp_f32(d, distance) is .Less {
+            best = .Some(n)
+            distance = d
+        }
+    }
+    match best { .Some(k) => .Some(layer.at(k)), .None => .None }
+}
+
+priv fn CoarsePlan.bar(mut p: CoarsePlan, pair: CellPair) {
+    for b in p.blocked { if b == pair { return } }
+    p.blocked.push(pair)
+    p.blocked.sort_by(|a: CellPair, b: CellPair| -> Ordering {
+        if a.a == b.a { cmp_c3(a.b, b.b) } else { cmp_c3(a.a, b.a) }
+    })
+    p.revision = ""
+}
+
+/// Plan over signed cell coordinates, then select the closest usable
+/// floor within the furthest resident cell on the path.
+fn CoarsePlan.steer(
+    mut p: CoarsePlan, mesh: NavMesh, t: TiledInfo, layer: NavLayer,
+    goal: Goal, at: [f32; 3], failed: bool, current: Option<[f32; 3]>,
+) -> Goal {
+    let target = goal.to
+    if goal.cell is .Some(c) {
+        for k in 0u64..3u64 {
+            let delta = c[k].to_i64() - t.origin[k].to_i64()
+            target[k] = (delta.to_f64() * t.size.to_f64() + goal.to[k].to_f64()).to_f32()
+        }
+    }
+    let end = goal.cell ?? t.cell_of(target)
+    if goal.cell is .Some(_) && t.live(end) && layer.pick(target) is .None {
+        target = near_tile_floor(layer, target) ?? target
+    }
+    if t.live(end) && layer.pick(target) is .Some(_) {
+        p.status = "local"
+        p.path.clear()
+        p.seam = .None
+        p.goal = .Some(end)
+    } else {
+        if failed && p.seam.take() is .Some(b) { p.bar(b) }
+        let start = t.cell_of(at)
+        if p.goal != .Some(end) || p.revision != mesh.revision || p.path.is_empty() || p.path[0u64] != start {
+            p.goal = .Some(end)
+            p.revision = mesh.revision.clone()
+            p.replans += 1u32
+            p.path = coarse_route(t, start, end, p.blocked.view_of()) ?? Vec.new<[i32; 3]>()
+        }
+        let live = 0u64
+        while live < p.path.len() && t.live(p.path[live]) { live += 1u64 }
+        if p.path.len() < 2u64 {
+            p.status = "noRoute"
+            p.seam = .None
+        } else if live == p.path.len() {
+            p.status = "local"
+            p.seam = .None
+        } else {
+            p.status = if live == 0u64 { "outside" } else { "seam" }
+            let edge = if live == 0u64 { 1u64 } else { live }
+            let l = p.path[edge - 1u64]
+            let n = p.path[edge]
+            p.seam = .Some(canonical_cell_pair(l, n))
+            let centre = t.offset(l)
+            let half = t.size.to_f32() * 0.5f32
+            let vertical = n[1u64] != l[1u64]
+            let mark = [
+                centre[0u64] + (n[0u64] - l[0u64]).to_f32() * half,
+                if vertical { centre[1u64] + (n[1u64] - l[1u64]).to_f32() * half } else { at[1u64] },
+                centre[2u64] + (n[2u64] - l[2u64]).to_f32() * half,
+            ]
+            let point: Option<[f32; 3]> = .None
+            if t.ranges.get_view(goal.profile) is .Some(ranges) {
+                for i in 0u64..ranges.len() {
+                    if ranges[i].cell == l {
+                        point = near_tile_seam(layer, ranges[i], mark, vertical)
+                        break
+                    }
+                }
+            }
+            if point is .Some(k) { target = k } else { p.status = "noRoute" }
+        }
+    }
+    if current is .Some(q) && pe_math.Vec3.from_array(target).distance(pe_math.Vec3.from_array(q)) < 0.001f32 { target = q }
+    let aim = goal.clone_goal()
+    aim.to = target
+    aim.cell = .None
+    aim.to_level = .None
+    aim.exit = .None
+    move aim
+}
+
+fn NavAgents.stream_goals<B: WalkBodies>(
+    mut a: NavAgents, mesh: NavMesh, tiles: TiledInfo, physics: B,
+    goals: pe_codec.SortedMap<Goal>, frame: LevelFrame,
+) -> pe_codec.SortedMap<Goal> fails { NavError } {
+    let out = pe_codec.SortedMap.with_capacity<Goal>(goals.len())
+    for i in 0u64..goals.len() {
+        let .Some(id) = goals.key_at(i) else { continue }
+        let .Some(goal) = goals.val_at_view(i) else { continue }
+        let desired = goal.clone_goal()
+        if goal.to_level is .Some(name) {
+            if goal.exit is .Some(_) || goal.cell is .Some(_) {
+                fail nav_err("in a streamed world give toLevel or cell, without an exit")
+            }
+            let named: Option<[i32; 3]> = match frame.grid {
+                .Some(g) => g.origins.get_cloned(name)
+                .None => .None
+            }
+            let .Some(cell) = named else { fail nav_err("unknown streamed cell ${name}") }
+            if !tiles.cell_exists(cell) { fail nav_err("unknown streamed cell ${name}") }
+            desired.cell = .Some(cell)
+            desired.to_level = .None
+        }
+        let layer = mesh.layer_view(desired.profile)?
+        let .Some(place) = physics.find(id) else { fail nav_err("unknown navigation actor ${id}") }
+        let feet = layer.profile.check_place(physics, place)?
+        let current: Option<[f32; 3]> = .None
+        let failed = false
+        if a.followers.get_view(id) is .Some(agent) {
+            current = .Some(agent.goal.to)
+            failed = agent.track.status == "blocked" && !agent.exhausted()
+        }
+        let plan = a.long_plans.remove(id) ?? CoarsePlan.empty()
+        let aim = plan.steer(mesh, tiles, layer, desired, feet, failed, current)
+        let _ = a.long_plans.insert(id.to_owned(), move plan)
+        let _ = out.insert(id.to_owned(), move aim)
+    }
+    move out
+}

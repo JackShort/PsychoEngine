@@ -1,0 +1,292 @@
+/// Validate a complete input or edit before making any change in the browser.
+namespace pe
+
+priv fn live_bad(why: str) -> engine.EngineFault { engine.EngineFault.new("invalid_request", why) }
+
+priv fn live_check_edit(args: std.json.Value) -> Result<(), engine.EngineFault> {
+    for name in ["historyOpen", "freezeShadows", "resampleShadows"] {
+        if args.get_view(name) is .Some(v) && !(v is .Bool { .. }) {
+            return .Err(live_bad("${name} must be a boolean"))
+        }
+    }
+    if args.get_view("shadowHighlight") is .Some(hl) && !(hl is .Null) {
+        let .Object { keys, values } = hl else { return .Err(live_bad("shadowHighlight must be an object or null")) }
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let .Str { value: text } = values[i] else { return .Err(live_bad("shadowHighlight.${k} must be a string")) }
+            if text.is_empty() || text.len() > 256u64 { return .Err(live_bad("shadowHighlight.${k} must be 1–256 bytes")) }
+            let ok = match k {
+                "rowId" | "asset" => true
+                "cascade" => text == "near" || text == "far" || text == "distant0" || text == "distant1" || text == "detail"
+                "lod" => text == "fine" || text == "coarse" || text == "foundation" || text == "static"
+                "bucket" => text == "static" || text == "dynamic"
+                _ => return .Err(live_bad("unknown shadowHighlight field ${k}"))
+            }
+            if !ok { return .Err(live_bad("invalid shadowHighlight.${k}")) }
+        }
+    }
+    if args.get_view("select") is .Some(select) {
+        let .List { items } = select else { return .Err(live_bad("select must be an array of entity IDs")) }
+        if items.len() > 256u64 { return .Err(live_bad("select up to 256 entities")) }
+        for i in 0u64..items.len() {
+            let .Str { value: text } = items[i] else { return .Err(live_bad("select entries must be entity ID strings")) }
+            if text.is_empty() || text.len() > 128u64 { return .Err(live_bad("invalid entity ID in select")) }
+        }
+    }
+    .Ok(())
+}
+
+priv fn live_check_input(args: std.json.Value) -> Result<(), engine.EngineFault> {
+    let .Some(.List { items }) = args.get_view("actions") else { return .Err(live_bad("expected actions")) }
+    if items.len() == 0u64 || items.len() > 512u64 { return .Err(live_bad("use 1..512 actions")) }
+    let wait = 0u64
+    for i in 0u64..items.len() {
+        let action = items[i]
+        match engine.j_req_str(action, "type")? {
+            "down" | "up" | "press" => {
+                if engine.j_req_str(action, "key")?.len() > 50u64 { return .Err(live_bad("invalid input key")) }
+            }
+            "wait" => {
+                wait += std.num.min(60000u64, engine.j_opt_u64(action, "ms", 50u64)?)
+                if wait > 300000u64 { return .Err(live_bad("wait limit is 300000 ms per batch")) }
+            }
+            "reveal" => {
+                let _ = engine.j_req_str(action, "node")?
+                let key = live_field(action, "key")
+                if !(key is .Str { .. }) && key.as_i64() is .None { return .Err(live_bad("reveal requires a virtual item key")) }
+            }
+            "gamepad" => {
+                let key = engine.j_req_str(action, "key")?
+                match key {
+                    "DPadUp" | "DPadDown" | "DPadLeft" | "DPadRight" | "Accept" | "Back" | "Previous" | "Next" => {}
+                    _ => return .Err(live_bad("invalid UI controller key"))
+                }
+            }
+            "activate" | "focus" => { let _ = engine.j_req_str(action, "node")? }
+            "text" => {
+                if engine.j_req_str(action, "text")?.len() > 4096u64 { return .Err(live_bad("Text input requires a string of at most 4 KiB in UTF-8")) }
+            }
+            "click" | "pointer" | "pointerdown" | "pointerup" | "wheel" | "tab" | "viewport" | "preview" | "push" | "pop" => {}
+            _ => return .Err(live_bad("unsupported input action"))
+        }
+    }
+    if live_encoded(args).len() > 4194304u64 { return .Err(live_bad("input batch exceeds 4 MiB")) }
+    .Ok(())
+}
+
+priv fn live_check_watch(args: std.json.Value) -> Result<(), engine.EngineFault> {
+    if args.get_view("entities") is .Some(rows) {
+        let .List { items } = rows else { return .Err(live_bad("entities must be an array of entity IDs")) }
+        if items.len() > 256u64 { return .Err(live_bad("watch up to 256 entities")) }
+        for i in 0u64..items.len() {
+            let .Str { value } = items[i] else { return .Err(live_bad("expected entity ID string")) }
+            let _ = engine.check_id(value.clone())?
+        }
+    }
+    .Ok(())
+}
+
+priv fn live_check_observation(op: str, args: std.json.Value, watching: bool) -> Result<(), engine.EngineFault> {
+    let limit = engine.j_opt_u64(args, "limit", 32u64)?
+    if limit < 1u64 || limit > 2048u64 { return .Err(live_bad("limit must be 1..2048")) }
+    if args.get_view("hdrPoints") is .Some(points) {
+        let .List { items } = points else { return .Err(live_bad("hdrPoints must contain [u,v] pairs")) }
+        let message = "supply 1–2048 normalized [u,v] pairs"
+        if items.len() < 1u64 || items.len() > 2048u64 { return .Err(live_bad(message)) }
+        for i in 0u64..items.len() {
+            let .List { items: xy } = items[i] else { return .Err(live_bad(message)) }
+            if xy.len() != 2u64 { return .Err(live_bad(message)) }
+            for k in 0u64..2u64 {
+                let .Some(x) = xy[k].as_f64() else { return .Err(live_bad(message)) }
+                if !(x >= 0.0 && x <= 1.0) { return .Err(live_bad(message)) }
+            }
+        }
+    }
+    if args.get_view("parts") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let name = items[i].as_str() ?? ""
+            match name {
+                "camera" | "input" | "gameplay" | "renderer" | "display" | "lights" | "shadows" | "memory" | "passes"
+                    | "entities" | "groups" | "physics" | "events" | "ui" | "audio" => {}
+                _ => return .Err(live_bad("unknown part ${live_encoded(items[i])}"))
+            }
+        }
+    }
+    if op == "poll" {
+        let mode = engine.j_opt_str(args, "mode") ?? "frames"
+        if mode != "frames" && mode != "inputs" && mode != "events" { return .Err(live_bad("unknown stream mode")) }
+        let interval = engine.j_opt_u64(args, "interval", 1u64)?
+        if interval == 0u64 || interval > 10000u64 || engine.j_opt_u64(args, "timeoutMs", 0u64)? > 10000u64 {
+            return .Err(live_bad("interval must be 1..10000, timeoutMs 0..10000"))
+        }
+        if !watching { return .Err(live_bad("call runtime.subscribe before polling")) }
+    }
+    .Ok(())
+}
+
+priv fn live_frame_identity(mut result: std.json.Value) {
+    if engine.j_opt_str(result, "liveBuild") is .Some(b) { cli_set_member(mut result, "build", cli_text(b)) }
+    if engine.j_opt_str(result, "liveRevision") is .Some(r) { cli_set_member(mut result, "revision", cli_text(r)) }
+}
+
+priv fn live_selection_components(mut result: std.json.Value, project: engine.Project) {
+    let .Some(.List { items }) = cli_remove_member(mut result, "selection") else { return }
+    let updated = Vec.with_capacity<std.json.Value>(items.len())
+    for i in 0u64..items.len() {
+        let row = items[i].clone()
+        if engine.j_opt_str(row, "entity") is .Some(id) && project.find_entity_index(id) is .Some(idx) {
+            let entity = project.scene.entities[idx]
+            let obj = std.json.object()
+            for k in 0u64..entity.components.len() {
+                let raw = entity.components.val(k)
+                if (try std.json.decode<std.json.Value>(raw)) is .Ok(component) {
+                    obj.push(entity.components.keys_view()[k].clone(), component)
+                }
+            }
+            cli_set_member(mut row, "components", obj.finish())
+        }
+        updated.push(move row)
+    }
+    cli_set_member(mut result, "selection", cli_list_value(move updated))
+}
+
+priv fn live_trace(mut svc: engine.EngineService, rec: LiveGameDiskRecord, mut result: std.json.Value) -> Result<(), engine.EngineFault> {
+    let .Some(.Str { value }) = cli_remove_member(mut result, "gzip") else { return .Err(live_bad("missing trace header")) }
+    let bytes = pe_codec.base64_decode(value) catch { _ => return .Err(live_bad("invalid trace encoding")) }
+    if bytes.len() < 2u64 || bytes[0u64] != 31u8 || bytes[1u64] != 139u8 { return .Err(live_bad("missing trace header")) }
+    let meta = std.json.object()
+    meta.push("source", cli_text("Perfetto Chrome trace events"))
+    meta.push("instance", cli_text(rec.instance))
+    meta.push("build", cli_text(rec.build))
+    meta.push("window", live_field(result, "window"))
+    meta.push("filename", cli_text("game.trace.json.gz"))
+    meta.push("encoding", cli_text("gzip"))
+    let desc = svc.retain_evidence(rec.revision, "application/gzip", bytes.view_of(), live_encoded(meta.finish()))?
+    cli_set_member(mut result, "artifact", engine.parse_json_obj(desc.to_json())?)
+    .Ok(())
+}
+
+
+priv fn live_watch(
+    pdir: str, mut svc: engine.EngineService, mut db: Option<engine.SqliteProjectStore>, rec: LiveGameDiskRecord,
+    move link: LiveLinkDiskRecord, op: str, raw: str, key: str, hash: str,
+) -> Result<str, engine.EngineFault>
+needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    let root = live_build_root(svc)
+    let detach = op == "detach"
+    let result = if detach && !(std.sys.Fs.exists(rec.socket) catch { _ => false }) {
+        let closed = std.json.object()
+        closed.push("instance", cli_text(rec.instance))
+        closed.push("build", cli_text(rec.build))
+        closed.push("detached", .Bool { value: true })
+        closed.finish()
+    } else {
+        live_send_unlocked(pdir, mut svc, mut db, rec, op, raw, 20000u64)?
+    }
+    if detach {
+        let _ = try std.sys.Fs.remove("${live_links_dir(root)}/${link.attachment}.json")
+        let event = std.json.object()
+        event.push("instance", cli_text(rec.instance))
+        event.push("session", cli_text(link.client))
+        event.push("attachment", cli_text(link.attachment))
+        let _ = svc.store.emit_event("runtime.detach", svc.actor, live_encoded(event.finish()))
+    } else {
+        // A different process may have closed the attachment during the IPC.
+        let _ = read_live_link_record(root, link.client, link.attachment)?
+        link.watching = true
+        write_live_link_record(root, link)?
+    }
+    live_save_result(mut svc, "runtime.${op}", key, hash, move result)
+}
+
+priv fn live_action(
+    pdir: str, mut svc: engine.EngineService, mut db: Option<engine.SqliteProjectStore>,
+    rec: LiveGameDiskRecord, link: LiveLinkDiskRecord, op: str, args: std.json.Value, key: str, hash: str,
+) -> Result<str, engine.EngineFault>
+needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    let audit = std.json.object()
+    audit.push("instance", cli_text(rec.instance))
+    audit.push("build", cli_text(rec.build))
+    audit.push("session", cli_text(link.client))
+    audit.push("attachment", cli_text(link.attachment))
+    let data = if op == "graphics" {
+        let (mutating, patch) = engine.validate_live_graphics_args(args)?
+        if !mutating {
+            let read = live_send_unlocked(pdir, mut svc, mut db, rec, op, "{}", 90000u64)?
+            return .Ok(live_encoded(read))
+        }
+        let _ = svc.session_with(args, .Execute)?
+        if link.access != "control" || !rec.controls {
+            return .Err(engine.EngineFault.new("runtime_read_only", "Changing live graphics settings requires an opted-in control attachment"))
+        }
+        let persist = engine.j_opt_bool(args, "persist", false)
+        audit.push("patch", patch)
+        audit.push("persist", .Bool { value: persist })
+        audit.push("source", cli_text("development graphics"))
+        let command = std.json.object()
+        command.push("patch", patch)
+        command.push("persist", .Bool { value: persist })
+        command.finish()
+    } else {
+        let _ = svc.session_with(args, .Execute)?
+        if link.access != "control" || !rec.controls {
+            return .Err(engine.EngineFault.new("runtime_read_only", "This attachment is read-only. Control requires an opted-in host, execute and an explicit control attachment"))
+        }
+        live_check_input(args)?
+        audit.push("key", cli_text(key))
+        audit.push("actions", live_field(args, "actions"))
+        audit.push("source", cli_text("development intervention"))
+        let req = args.clone()
+        cli_set_member(mut req, "requestKey", cli_text(hash))
+        move req
+    }
+    let name = "runtime.${op}"
+    if !key.is_empty() && svc.store.check_receipt(svc.actor, name, key, hash)? is .Some(prev) { return .Ok(prev) }
+    let seq = svc.store.emit_event("${name}.request", svc.actor, live_encoded(audit.finish()))
+    let timeout = if op == "graphics" { 90000u64 } else { 320000u64 }
+    let response = live_send_unlocked(pdir, mut svc, mut db, rec, op, live_encoded(data), timeout)
+    let detail = std.json.object()
+    detail.push("request", std.json.Value.from_u64(seq))
+    let result = match move response {
+        .Ok(value) => move value
+        .Err(e) => {
+            detail.push("reason", cli_text(e.message))
+            let _ = svc.store.emit_event("${name}.failed", svc.actor, live_encoded(detail.finish()))
+            if save_changes(db, mut svc) is .Some(problem) { return .Err(problem) }
+            return .Err(e)
+        }
+    }
+    if op == "graphics" { detail.push("applied", live_field(result, "applied")) } else { detail.push("observed", result) }
+    let audit_id = svc.store.emit_event(name, svc.actor, live_encoded(detail.finish()))
+    cli_set_member(mut result, "audit", std.json.Value.from_u64(audit_id))
+    if key.is_empty() { return .Ok(live_encoded(result)) }
+    live_save_result(mut svc, name, key, hash, move result)
+}
+
+priv fn live_read_editor(
+    pdir: str, mut svc: engine.EngineService, mut db: Option<engine.SqliteProjectStore>, rec: LiveGameDiskRecord,
+    link: LiveLinkDiskRecord, op: str, args: std.json.Value, raw: str, branch: str,
+) -> Result<str, engine.EngineFault>
+needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    if op == "edit" {
+        let _ = svc.session_with(args, .Execute)?
+        if link.access != "control" || !rec.controls {
+            return .Err(engine.EngineFault.new("runtime_read_only", "Live editing requires an opted-in control attachment"))
+        }
+        live_check_edit(args)?
+    }
+    let timeout = if op == "edit" { 20000u64 } else { 90000u64 }
+    let out = live_send_unlocked(pdir, mut svc, mut db, rec, op, raw, timeout)?
+    live_frame_identity(mut out)
+    if op == "selection" {
+        let head = svc.store.branch_head(branch)?
+        if svc.store.read_revision(head) is .Ok(project) {
+            live_selection_components(mut out, project)
+        }
+        cli_set_member(mut out, "headRevision", cli_text(head))
+        if engine.j_opt_bool(args, "capture", false) {
+            live_retain_frame(mut svc, rec, .Some(head), mut out)?
+        }
+    }
+    .Ok(live_encoded(out))
+}

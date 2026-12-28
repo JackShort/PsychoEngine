@@ -1,0 +1,379 @@
+/// Audio file decoding budget analyzer (`origin/main:crates/engine/src/audio/budget.rs`).
+/// Matches the player's sequential load order (music -> ambient -> cues in JS integer-index order)
+/// and counts unique decoded files from actual cooked PCM16 WAV / streamed IMA-ADPCM / FLAC headers.
+/// Zero capabilities (`caps: []`), zero FFI, Wasm32-clean, deterministic.
+namespace sound
+
+priv const STREAM_ADPCM_PER_BLOCK: u64 = 2041u64
+
+/// Parsed header format of a cooked audio asset (plain PCM16 WAV or block-streamed ADPCM/FLAC).
+@derive(Copy, Eq, Show)
+pub struct AudioFileFormat {
+    pub channels: u64
+    pub rate: u64
+    pub frames: u64
+    pub bytes: u64
+    pub stream: Option<BankStreamCodec>
+}
+
+pub fn AudioFileFormat.decoded_bytes(f: AudioFileFormat) -> u64 {
+    let frames = if f.stream is .Some(_) {
+        let win = f.rate * STREAM_WINDOW_SECONDS
+        if f.frames < win { f.frames } else { win }
+    } else {
+        f.frames
+    }
+    frames * f.channels * 4u64
+}
+
+@inline
+priv fn bdg_le_u16(d: [u8], i: u64) -> u16 {
+    d[i].to_u16() | (d[i + 1u64].to_u16() << 8u16)
+}
+
+@inline
+priv fn bdg_le_u32(d: [u8], i: u64) -> u32 {
+    d[i].to_u32() | (d[i + 1u64].to_u32() << 8u32) | (d[i + 2u64].to_u32() << 16u32) | (d[i + 3u64].to_u32() << 24u32)
+}
+
+priv fn bdg_tag4(d: [u8], at: u64, t: [u8; 4]) -> bool {
+    at + 4u64 <= d.len()
+        && d[at] == t[0u64] && d[at + 1u64] == t[1u64] && d[at + 2u64] == t[2u64] && d[at + 3u64] == t[3u64]
+}
+
+/// Parses a cooked WAV or streamed audio payload into `AudioFileFormat`.
+pub fn AudioFileFormat.parse(data: [u8]) -> Result<AudioFileFormat, str> {
+    if data.len() >= 4u64 && bdg_tag4(data, 0u64, b"fLaC") {
+        let pcm = PcmAsset.decode(data)?
+        return .Ok(AudioFileFormat {
+            channels: pcm.channels.to_u64()
+            rate: pcm.hz.to_u64()
+            frames: pcm.frames.to_u64()
+            bytes: data.len()
+            stream: .Some(.Flac)
+        })
+    }
+    if data.len() < 12u64 { return .Err("truncated WAV header") }
+    if !bdg_tag4(data, 0u64, b"RIFF") || !bdg_tag4(data, 8u64, b"WAVE") {
+        return .Err("expected RIFF/WAVE")
+    }
+    let body = bdg_le_u32(data, 4u64).to_u64()
+    let end = body + 8u64
+    if end > data.len() { return .Err("truncated RIFF") }
+    let p = 12u64
+    let have_fmt = false
+    let fmt_tag = 0u16
+    let channels = 0u64
+    let rate = 0u64
+    let have_data = false
+    let data_len = 0u64
+    while p + 8u64 <= end {
+        let tag_pos = p
+        let len = bdg_le_u32(data, p + 4u64).to_u64()
+        p += 8u64
+        if len > end - p { return .Err("invalid WAV chunk") }
+        if bdg_tag4(data, tag_pos, b"fmt ") {
+            if have_fmt || len < 16u64 { return .Err("expected one 16-bit PCM format") }
+            fmt_tag = bdg_le_u16(data, p)
+            if fmt_tag == 0x11u16 {
+                let pcm = PcmAsset.decode(data)?
+                return .Ok(AudioFileFormat {
+                    channels: pcm.channels.to_u64()
+                    rate: pcm.hz.to_u64()
+                    frames: pcm.frames.to_u64()
+                    bytes: data.len()
+                    stream: .Some(.ImaAdpcm)
+                })
+            }
+            if fmt_tag != 1u16 || bdg_le_u16(data, p + 14u64) != 16u16 {
+                return .Err("expected one 16-bit PCM format")
+            }
+            channels = bdg_le_u16(data, p + 2u64).to_u64()
+            let align = bdg_le_u16(data, p + 12u64).to_u64()
+            if channels < 1u64 || channels > 2u64 || align != 2u64 * channels {
+                return .Err("invalid channels or WAV alignment")
+            }
+            rate = bdg_le_u32(data, p + 4u64).to_u64()
+            have_fmt = true
+        } else if bdg_tag4(data, tag_pos, b"data") {
+            if have_data { return .Err("multiple PCM streams") }
+            have_data = true
+            data_len = len
+        }
+        p += len + (len & 1u64)
+    }
+    if !have_fmt { return .Err("missing WAV format") }
+    if !have_data { return .Err("missing PCM stream") }
+    let stride = 2u64 * channels
+    if rate < 8000u64 || rate > 96000u64 || data_len == 0u64 || data_len % stride != 0u64 {
+        return .Err("invalid sampling rate or PCM size")
+    }
+    .Ok(AudioFileFormat {
+        channels
+        rate
+        frames: data_len / stride
+        bytes: data.len()
+        stream: .None
+    })
+}
+
+priv fn bdg_js_array_index(s: str) -> Option<u32> {
+    let b: [u8] = s
+    if b.is_empty() || b.len() > 10u64 { return .None }
+    if b.len() > 1u64 && b[0u64] == 48u8 { return .None }
+    let acc = 0u64
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+        if acc >= 4294967295u64 { return .None }
+    }
+    .Some(acc.to_u32())
+}
+
+/// Visits `music`, `ambient` (object or array), and `cues` in JS enumeration order.
+pub fn audio_budget_entries(audio: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let refs = Vec.new<(str, std.json.Value)>()
+    refs.push(("music", sound_part(audio, "music")))
+    let amb = sound_part(audio, "ambient")
+    if amb is .List { items } {
+        for i in 0u64..items.len() {
+            refs.push(("ambient[${i}]", items[i].clone()))
+        }
+    } else {
+        refs.push(("ambient", move amb))
+    }
+    let cues = sound_part(audio, "cues")
+    if cues is .Object { keys, values } {
+        let idx_list = Vec.with_capacity<u64>(keys.len())
+        for i in 0u64..keys.len() { idx_list.push(i) }
+        // Stable insertion sort: integer indices in ascending numeric order first, then others in order.
+        for i in 1u64..idx_list.len() {
+            let k = i
+            while k > 0u64 {
+                let ia = idx_list[k - 1u64]
+                let ib = idx_list[k]
+                let ka = bdg_js_array_index(keys[ia]) ?? 4294967295u32
+                let kb = bdg_js_array_index(keys[ib]) ?? 4294967295u32
+                if ka <= kb { break }
+                idx_list.swap(k - 1u64, k)
+                k -= 1u64
+            }
+        }
+        for i in 0u64..idx_list.len() {
+            let orig = idx_list[i]
+            refs.push(("cues.${keys[orig]}", values[orig].clone()))
+        }
+    }
+    refs
+}
+
+/// Analyzes the cooked audio file budget matching `origin/main:crates/engine/src/audio/budget.rs::analyze_with_budget`.
+/// `load_file(id)` resolves each unique referenced WAV/stream ID to its parsed `AudioFileFormat` or error message.
+pub fn audio_budget_inspect(
+    audio: std.json.Value,
+    ab: AudioBudgets,
+    load_file: |str| -> Result<AudioFileFormat, str>,
+) -> str {
+    let single = ab.max_audio_file_bytes
+    let decoded_cap = ab.max_audio_decoded_bytes
+    let max_files = ab.max_audio_files
+    let max_seconds = ab.max_audio_seconds
+    let streams_cap = ab.max_audio_stream_bytes
+    let stream_file_cap = ab.max_file_bytes
+
+    let entries = audio_budget_entries(audio)
+    let order = Vec.new<str>()
+    let users = pe_codec.SortedMap.new<Vec<str>>()
+    let issue_jsons = Vec.new<str>()
+
+    for i in 0u64..entries.len() {
+        let path = entries[i].0
+        let entry = entries[i].1
+        if entry.get_view("file") is .None { continue }
+        let file_id_opt: Option<str> = match sound_text(entry, "file") {
+            .Some(id) if is_sound_name(id) => .Some(id)
+            _ => .None
+        }
+        let .Some(id) = file_id_opt else {
+            let ij = SoundJson.with_capacity(96u64)
+            ij.raw("{\"path\":"); ij.str_val(path)
+            ij.raw(",\"reason\":\"invalid file ID\"}")
+            issue_jsons.push(ij.into_str())
+            continue
+        }
+        if !users.contains(id) {
+            order.push(id.clone())
+            let list = Vec.new<str>()
+            list.push(path.clone())
+            let _ = users.insert(id, move list)
+        } else {
+            if users.get_view(id) is .Some(prev) {
+                let copy = Vec.with_capacity<str>(prev.len() + 1u64)
+                for k in 0u64..prev.len() { copy.push(prev[k].clone()) }
+                copy.push(path.clone())
+                let _ = users.insert(id, move copy)
+            }
+        }
+    }
+
+    let encoded = 0u64
+    let decoded = 0u64
+    let remaining = decoded_cap
+    let file_jsons = Vec.with_capacity<str>(order.len())
+    let loaded = 0u64
+    let streamed = 0u64
+    let rates = Vec.new<u64>()
+
+    for index in 0u64..order.len() {
+        let id = order[index]
+        let cues = match users.get_view(id) {
+            .Some(v) => {
+                let c = Vec.with_capacity<str>(v.len())
+                for k in 0u64..v.len() { c.push(v[k].clone()) }
+                move c
+            }
+            .None => Vec.new<str>()
+        }
+        let failures = Vec.new<str>()
+        if index >= max_files {
+            failures.push("exceeds ${max_files} audio file limit")
+        }
+        let rj = SoundJson.with_capacity(256u64)
+        rj.raw("{\"id\":"); rj.str_val(id)
+        rj.raw(",\"cues\":[")
+        for ci in 0u64..cues.len() {
+            if ci > 0u64 { rj.byte(44u8) }
+            rj.str_val(cues[ci])
+        }
+        rj.raw("],\"remainingBeforeBytes\":"); rj.u64_val(remaining)
+
+        match load_file(id) {
+            .Err(err) => {
+                failures.push(err)
+            }
+            .Ok(v) => {
+                let bytes = v.decoded_bytes()
+                encoded += v.bytes
+                decoded += bytes
+                rj.raw(",\"channels\":"); rj.u64_val(v.channels)
+                rj.raw(",\"sourceRate\":"); rj.u64_val(v.rate)
+                rj.raw(",\"sourceFrames\":"); rj.u64_val(v.frames)
+                rj.raw(",\"seconds\":"); rj.f64_val(v.frames.to_f64() / v.rate.to_f64())
+                rj.raw(",\"encodedBytes\":"); rj.u64_val(v.bytes)
+                rj.raw(",\"decodedBytes\":"); rj.u64_val(bytes)
+                if v.stream is .Some(codec) {
+                    rj.raw(",\"stream\":true,\"codec\":"); rj.str_val(codec.as_str())
+                    let rem_stream = if streams_cap > streamed { streams_cap - streamed } else { 0u64 }
+                    let budget_bytes = if stream_file_cap < rem_stream { stream_file_cap } else { rem_stream }
+                    let max_sec_pos = match codec {
+                        .ImaAdpcm => ((budget_bytes / (1024u64 * v.channels)) * STREAM_ADPCM_PER_BLOCK).to_f64() / v.rate.to_f64()
+                        .Flac => {
+                            let bps = v.bytes.to_f64() * v.rate.to_f64() / v.frames.to_f64()
+                            let denom = if bps > 1.0f64 { bps } else { 1.0f64 }
+                            let sec = budget_bytes.to_f64() / denom
+                            let cap_s = BUDGET_SAFE_MAX_SECONDS.to_f64()
+                            if sec < cap_s { sec } else { cap_s }
+                        }
+                    }
+                    rj.raw(",\"maxSecondsAtThisPosition\":"); rj.f64_val(max_sec_pos)
+                    if v.bytes > stream_file_cap {
+                        failures.push("streamed file exceeds ${stream_file_cap / 1048576u64} MiB")
+                    } else if streamed + v.bytes > streams_cap {
+                        failures.push("streamed files exceed ${streams_cap / 1048576u64} MiB together")
+                    }
+                } else {
+                    let denom_s = (v.rate * v.channels * 4u64).to_f64()
+                    let max_sec_pos = if denom_s > 0.0f64 {
+                        let s = remaining.to_f64() / denom_s
+                        let m = max_seconds.to_f64()
+                        if s < m { s } else { m }
+                    } else { 0.0f64 }
+                    rj.raw(",\"maxSecondsAtThisPosition\":"); rj.f64_val(max_sec_pos)
+                    if v.bytes > single {
+                        failures.push("encoded file exceeds ${single / 1048576u64} MiB by ${v.bytes - single} bytes")
+                    } else if v.bytes > remaining {
+                        failures.push("encoded file exceeds remaining decode budget")
+                    }
+                }
+                if bytes > remaining {
+                    failures.push("decoded PCM exceeds remaining budget by ${bytes - remaining} bytes")
+                }
+                if v.stream is .None && v.frames > v.rate * max_seconds {
+                    failures.push("duration exceeds ${max_seconds} seconds")
+                }
+                if failures.is_empty() {
+                    let have_r = false
+                    for ri in 0u64..rates.len() { if rates[ri] == v.rate { have_r = true; break } }
+                    if !have_r {
+                        rates.push(v.rate)
+                        let rk = rates.len() - 1u64
+                        while rk > 0u64 && rates[rk - 1u64] > rates[rk] {
+                            rates.swap(rk - 1u64, rk)
+                            rk -= 1u64
+                        }
+                    }
+                    loaded += 1u64
+                    remaining -= bytes
+                    if v.stream is .Some(_) { streamed += v.bytes }
+                }
+            }
+        }
+        if !failures.is_empty() {
+            let ij = SoundJson.with_capacity(192u64)
+            ij.raw("{\"file\":"); ij.str_val(id)
+            ij.raw(",\"cues\":[")
+            for ci in 0u64..cues.len() {
+                if ci > 0u64 { ij.byte(44u8) }
+                ij.str_val(cues[ci])
+            }
+            ij.raw("],\"reasons\":[")
+            for fi in 0u64..failures.len() {
+                if fi > 0u64 { ij.byte(44u8) }
+                ij.str_val(failures[fi])
+            }
+            ij.raw("]}")
+            issue_jsons.push(ij.into_str())
+        }
+        rj.raw(",\"wouldLoad\":"); rj.bool_val(failures.is_empty())
+        rj.byte(125u8)
+        file_jsons.push(rj.into_str())
+    }
+
+    let j = SoundJson.with_capacity(512u64)
+    j.raw("{\"verdict\":"); j.str_val(if issue_jsons.is_empty() { "pass" } else { "fail" })
+    j.raw(",\"issues\":[")
+    for i in 0u64..issue_jsons.len() {
+        if i > 0u64 { j.byte(44u8) }
+        j.raw(issue_jsons[i])
+    }
+    j.raw("],\"files\":[")
+    for i in 0u64..file_jsons.len() {
+        if i > 0u64 { j.byte(44u8) }
+        j.raw(file_jsons[i])
+    }
+    j.raw("],\"decodedBytes\":"); j.u64_val(decoded)
+    j.raw(",\"encodedBytes\":"); j.u64_val(encoded)
+    j.raw(",\"estimate\":\"Original PCM frames as Float32 per channel\"")
+    j.raw(",\"remainingBytes\":"); j.u64_val(if decoded_cap > decoded { decoded_cap - decoded } else { 0u64 })
+    j.raw(",\"decodePolicy\":\"source\",\"decodeRate\":")
+    if rates.len() == 1u64 { j.u64_val(rates[0u64]) } else { j.raw("null") }
+    j.raw(",\"decodeRates\":[")
+    for i in 0u64..rates.len() {
+        if i > 0u64 { j.byte(44u8) }
+        j.u64_val(rates[i])
+    }
+    j.raw("],\"expectedLoadedFiles\":"); j.u64_val(loaded)
+    j.raw(",\"expectedLoadedBytes\":"); j.u64_val(decoded_cap - remaining)
+    j.raw(",\"overBudgetBytes\":"); j.u64_val(if decoded > decoded_cap { decoded - decoded_cap } else { 0u64 })
+    j.raw(",\"streamBytes\":"); j.u64_val(streamed)
+    j.raw(",\"limits\":{\"fileBytes\":"); j.u64_val(single)
+    j.raw(",\"decodedBytes\":"); j.u64_val(decoded_cap)
+    j.raw(",\"files\":"); j.u64_val(max_files)
+    j.raw(",\"seconds\":"); j.u64_val(max_seconds)
+    j.raw(",\"streamFileBytes\":"); j.u64_val(stream_file_cap)
+    j.raw(",\"streamBytes\":"); j.u64_val(streams_cap)
+    j.raw(",\"streamWindowSeconds\":"); j.u64_val(STREAM_WINDOW_SECONDS)
+    j.raw("}}")
+    j.into_str()
+}

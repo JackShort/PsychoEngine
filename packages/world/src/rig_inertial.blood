@@ -1,0 +1,145 @@
+/// Decay a single target pose's offset and velocity toward its own trajectory.
+/// The four boundary samples are evaluated only when the frozen inputs change.
+/// A rebuilt cache samples the same immutable cuts after a seek.
+namespace world
+
+struct InertialOffsets {
+    nodes: Vec<NodeInertialOffset> = []
+    morphs: Vec<Vec<(f32, f32)>> = []
+}
+
+struct InertialCache {
+    cuts: Vec<InertialCut> = []
+    speed: f32 = 0.0f32
+    looping: bool = false
+    offsets: InertialOffsets = InertialOffsets {}
+}
+
+/// Compare the frozen inputs directly. Only the elapsed time of the newest
+/// cut changes while a cached trajectory plays.
+priv fn InertialCache.matches(c: InertialCache, cuts: [InertialCut], speed: f32, looping: bool, nodes: u64) -> bool {
+    if c.speed != speed || c.looping != looping || c.cuts.len() != cuts.len() || c.offsets.nodes.len() != nodes { return false }
+    for i in 0u64..cuts.len() {
+        if c.cuts[i].serial != cuts[i].serial || c.cuts[i].duration != cuts[i].duration { return false }
+        if i + 1u64 < cuts.len() && c.cuts[i].elapsed != cuts[i].elapsed { return false }
+        if c.cuts[i].source != cuts[i].source || c.cuts[i].destination != cuts[i].destination { return false }
+    }
+    true
+}
+
+priv fn cut_pose(r: Rig, tracks: RigTracks, clips: [CutSample], offset: f32, speed: f32, looping: bool) -> RigPose {
+    let total = 0.0f32
+    let out = RigPose.none()
+    let stats = RigMotion {}
+    for sample in clips {
+        if !(sample.weight > 0.0f32) || !std.f32.is_finite(sample.seconds) { continue }
+        let clip: Option<u64> = match sample.clip { .Some(name) => r.clip(name), .None => .None }
+        let repeat = sample.looping && (looping || !sample.scaled)
+        let seconds = sample.seconds + offset * sample.rate
+        let time = if sample.scaled { rig_clock(r, clip, seconds, speed, repeat) } else { seconds }
+        let next = r.pose(tracks, clip, time, repeat)
+        if total > 0.0f32 { mix_from(mut next, out, sample.weight / (total + sample.weight), mut stats) }
+        total += sample.weight
+        out = move next
+    }
+    if total == 0.0f32 { out.turn_to(r, tracks, .None, 0.0f32, true) }
+    move out
+}
+
+priv fn cut_delta(x: pe_math.Vec3, v: pe_math.Vec3, elapsed: f32, duration: f32) -> (pe_math.Vec3, pe_math.Vec3) {
+    let (a, da) = quintic_decay(x.x, v.x, elapsed, duration)
+    let (b, db) = quintic_decay(x.y, v.y, elapsed, duration)
+    let (c, dc) = quintic_decay(x.z, v.z, elapsed, duration)
+    (pe_math.Vec3.new(a, b, c), pe_math.Vec3.new(da, db, dc))
+}
+
+priv fn cut_velocity(new: [f32; 3], old: [f32; 3]) -> pe_math.Vec3 {
+    pe_math.Vec3.from_array(new).sub(pe_math.Vec3.from_array(old)).scale(HZ.to_f32())
+}
+
+priv fn cut_angular(new: [f32; 4], old: [f32; 4]) -> pe_math.Vec3 {
+    let a = pe_math.Quat.from_array(new).normalize()
+    let b = pe_math.Quat.from_array(old).normalize()
+    visual_quat_log(a.mul_quat(b.conjugate()).normalize()).scale(HZ.to_f32())
+}
+
+priv fn cut_offsets(r: Rig, tracks: RigTracks, cuts: [InertialCut], speed: f32, looping: bool) -> InertialOffsets {
+    let prior = InertialOffsets {}
+    let dt = 1.0f32 / HZ.to_f32()
+    for j in 0u64..cuts.len() {
+        let before = cut_pose(r, tracks, cuts[j].source.view_of(), -dt, speed, looping)
+        let from = cut_pose(r, tracks, cuts[j].source.view_of(), 0.0f32, speed, looping)
+        let to = cut_pose(r, tracks, cuts[j].destination.view_of(), 0.0f32, speed, looping)
+        let after = cut_pose(r, tracks, cuts[j].destination.view_of(), dt, speed, looping)
+        let offsets = InertialOffsets {}
+        for i in 0u64..r.nodes.len() {
+            let f = from.locals[i]
+            let t = to.locals[i]
+            let vp = cut_velocity(f.translation, before.locals[i].translation)
+            let vs = cut_velocity(f.scale, before.locals[i].scale)
+            let vr = cut_angular(f.rotation, before.locals[i].rotation)
+            if j > 0u64 {
+                let elapsed = cuts[j - 1u64].elapsed
+                let duration = cuts[j - 1u64].duration
+                let prior_off: view NodeInertialOffset = prior.nodes[i]
+                let (dp, dvp) = cut_delta(prior_off.pos, prior_off.pos_vel, elapsed, duration)
+                let (ds, dvs) = cut_delta(prior_off.scale, prior_off.scale_vel, elapsed, duration)
+                let (dr, dvr) = cut_delta(prior_off.rot, prior_off.rot_vel, elapsed, duration)
+                f.translation = pe_math.Vec3.from_array(f.translation).add(dp).to_array()
+                f.scale = pe_math.Vec3.from_array(f.scale).add(ds).to_array()
+                f.rotation = visual_quat_exp(dr).mul_quat(pe_math.Quat.from_array(f.rotation).normalize()).normalize().to_array()
+                vp = vp.add(dvp)
+                vs = vs.add(dvs)
+                vr = vr.add(dvr)
+            }
+            let off = capture_inertial_offset(f, vp, vr, t, cut_velocity(after.locals[i].translation, t.translation), cut_angular(after.locals[i].rotation, t.rotation))
+            let scale_velocity = vs.sub(cut_velocity(after.locals[i].scale, t.scale))
+            let length = scale_velocity.length()
+            off.scale_vel = if length > VISUAL_MAX_LIN_VEL { scale_velocity.scale(VISUAL_MAX_LIN_VEL / length) } else { scale_velocity }
+            offsets.nodes.push(move off)
+        }
+        for i in 0u64..to.weights.len() {
+            let row = Vec.with_capacity<(f32, f32)>(to.weights[i].len())
+            for k in 0u64..to.weights[i].len() {
+                let source = from.weights[i][k]
+                let velocity = (source - before.weights[i][k]) * HZ.to_f32()
+                if j > 0u64 {
+                    let (x, v) = prior.morphs[i][k]
+                    let (dx, dv) = quintic_decay(x, v, cuts[j - 1u64].elapsed, cuts[j - 1u64].duration)
+                    source += dx
+                    velocity += dv
+                }
+                let dest = to.weights[i][k]
+                let delta = velocity - (after.weights[i][k] - dest) * HZ.to_f32()
+                row.push((source - dest, pe_math.f32_clamp(delta, -VISUAL_MAX_LIN_VEL, VISUAL_MAX_LIN_VEL)))
+            }
+            offsets.morphs.push(move row)
+        }
+        prior = move offsets
+    }
+    move prior
+}
+
+fn RigPose.inertialized(mut p: RigPose, r: Rig, tracks: RigTracks, cuts: [InertialCut], speed: f32, looping: bool) -> bool {
+    if cuts.len() == 0u64 { return false }
+    let elapsed = pe_math.f32_max(cuts[cuts.len() - 1u64].elapsed, 0.0f32)
+    let duration = cuts[cuts.len() - 1u64].duration
+    if !(duration > elapsed) { return false }
+    if !p.inertia.matches(cuts, speed, looping, r.nodes.len()) {
+        p.inertia = InertialCache {
+            cuts: [c.clone() for c in cuts], speed, looping
+            offsets: cut_offsets(r, tracks, cuts, speed, looping)
+        }
+    }
+    for i in 0u64..p.locals.len() {
+        p.locals[i] = apply_inertial_offset(p.locals[i], p.inertia.offsets.nodes[i], elapsed, duration)
+    }
+    for i in 0u64..p.weights.len() {
+        for k in 0u64..p.weights[i].len() {
+            let (x, v) = p.inertia.offsets.morphs[i][k]
+            let (amount, _) = quintic_decay(x, v, elapsed, duration)
+            p.weights[i][k] = pe_math.f32_clamp(p.weights[i][k] + amount, -VISUAL_MORPH_LIMIT, VISUAL_MORPH_LIMIT)
+        }
+    }
+    true
+}

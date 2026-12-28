@@ -1,0 +1,639 @@
+/// Vegetation as a live plugin of a game's world (`packages/world/src/plugin_contract.blood`,
+/// 1:1 with `impl SimPlugin for VegetationPlugin` in `origin/main:plugins/vegetation/src/sim.rs`).
+///
+/// Exposes the required `pe_vegetation.SimState` (`PluginState` + `PluginServices`) and
+/// `pe_vegetation.Sim<O>` (`WorldPlugin<SimState, O>`) so `world.Run.start_with` drives
+/// vegetation ecology over real `world.Terrain`, consumes live sibling `AtmosphereField` wind &
+/// precipitation and `WaterField` shorelines/waves, reacts to live moving `world.Physics` bodies
+/// and `world.Poses` tramplers, supports floating-origin `shift_frame`, deterministic `PEVG` v2
+/// `snapshot`/`restore` + `refresh`, and all 17 script commands & queries.
+namespace pe_vegetation
+
+pub struct SimState {
+    pub vegetation: VegetationState
+}
+
+pub fn SimState.clone_state(s: SimState) -> SimState {
+    let src = s.vegetation
+    let roster = pe_codec.SortedMap.new<PlotRegistration>()
+    for i in 0u64..src.roster.len() {
+        if src.roster.key_at(i) is .Some(k) && src.roster.val_at_view(i) is .Some(v) {
+            let _ = roster.insert(k.to_owned(), v.clone_val())
+        }
+    }
+    let plants = Vec.with_capacity<Plant>(src.plants.len())
+    for i in 0u64..src.plants.len() { plants.push(src.plants[i].clone_val()) }
+    let dormant = Vec.with_capacity<Plant>(src.dormant.len())
+    for i in 0u64..src.dormant.len() { dormant.push(src.dormant[i].clone_val()) }
+    let retired = Vec.with_capacity<[u32; 3]>(src.retired.len())
+    retired.append_copy(src.retired)
+    let tramplers = pe_codec.SortedMap.new<TramplerRegistration>()
+    for i in 0u64..src.tramplers.len() {
+        if src.tramplers.key_at(i) is .Some(k) && src.tramplers.val_at_view(i) is .Some(v) {
+            let _ = tramplers.insert(k.to_owned(), v.clone_val())
+        }
+    }
+    let body_prev_xz = pe_codec.SortedMap.new<[f32; 2]>()
+    for i in 0u64..src.body_prev_xz.len() {
+        if src.body_prev_xz.key_at(i) is .Some(k) && src.body_prev_xz.val_at_view(i) is .Some(v) {
+            let _ = body_prev_xz.insert(k.to_owned(), [v[0u64], v[1u64]])
+        }
+    }
+    let contacts = Vec.with_capacity<BendContact>(src.contacts.len())
+    contacts.append_copy(src.contacts)
+    let stand_entities = Vec.with_capacity<StandEntityEntry>(src.stand_entities.len())
+    for i in 0u64..src.stand_entities.len() { stand_entities.push(src.stand_entities[i].clone_val()) }
+    let gpu_instances = Vec.with_capacity<GpuFoliageInstance>(src.gpu_instances.len())
+    gpu_instances.append_copy(src.gpu_instances)
+    let gpu_bend_sources = Vec.with_capacity<GpuBendSource>(src.gpu_bend_sources.len())
+    gpu_bend_sources.append_copy(src.gpu_bend_sources)
+
+    let out = VegetationState {
+        tick: src.tick
+        world_seed: src.world_seed
+        water_y: src.water_y
+        config: src.config.clone_val()
+        climate: src.climate.clone_val()
+        day: src.day
+        year: src.year
+        interval: src.interval
+        days: src.days
+        last: src.last
+        steps: src.steps
+        dirty: src.dirty
+        losses: src.losses
+        recruits: src.recruits
+        edits: src.edits
+        elapsed: src.elapsed
+        visits: src.visits
+        deferred: src.deferred
+        epoch: src.epoch
+        book: src.book.clone_val()
+        roster: move roster
+        plants: move plants
+        dormant: move dormant
+        retired: move retired
+        tramplers: move tramplers
+        body_prev_xz: move body_prev_xz
+        contacts: move contacts
+        resolved_wind: src.resolved_wind
+        resolved_wetness: src.resolved_wetness
+        resolved_snow: src.resolved_snow
+        frame: src.frame
+        front: src.front
+        world_anchor: VegetationWorldAnchor.zero()
+        stand_entities: move stand_entities
+        terrain_snapshot: src.terrain_snapshot.clone_val()
+        gpu_instances: move gpu_instances
+        gpu_instances_generation: src.gpu_instances_generation
+        gpu_bend_sources: move gpu_bend_sources
+        provisional: src.provisional
+    }
+    out.sync_world_anchor()
+    SimState { vegetation: move out }
+}
+
+@derive(Copy)
+pub struct Sim<O> {}
+
+// ============================================================================
+// Reading `world.Project`, `world.Terrain`, `world.Physics`, and `world.Poses`
+// ============================================================================
+
+/// Read raw JSON text for `PluginData["vegetation.<kind>"]`, falling back to legacy
+/// `Extensions.vegetation.<kind>` in `custom_json` when present (matches `read_entity_component_raw`).
+priv fn read_world_veg_comp_raw(e: world.Entity, kind: str) -> Option<str> {
+    let key = "vegetation.${kind}"
+    if e.plugin_data.get_cloned(key) is .Some(text) {
+        return .Some(text)
+    }
+    if e.custom_json.get_view("Extensions") is .Some(ext_raw) {
+        let parsed = std.json.Value.parse(ext_raw) catch { _ => return .None }
+        if jget(parsed, "vegetation") is .Some(vobj) {
+            if jget(vobj, kind) is .Some(val) {
+                return .Some(jencode_canonical(val))
+            }
+        }
+    }
+    .None
+}
+
+priv fn world_veg_config_wanted(project: world.Project) -> bool {
+    let .Some(raw) = project.game.plugin_configs.get_view("vegetation") else { return false }
+    let parsed = std.json.Value.parse(raw) catch { _ => return true }
+    match parsed {
+        .Bool { value } => value
+        .Object { .. } => !(parsed.get_view("enabled") is .Some(.Bool { value: false }))
+        _ => true
+    }
+}
+
+/// Whether `project` activates `pe-vegetation` via `game.pluginConfigs.vegetation` or any
+/// `vegetation.*` entity component (`origin/main:schema.rs::VegetationConfig::is_project_active`).
+pub fn world_project_uses_vegetation(project: world.Project) -> bool {
+    if world_veg_config_wanted(project) { return true }
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        if read_world_veg_comp_raw(e, "Plot") is .Some(_)
+            || read_world_veg_comp_raw(e, "Stand") is .Some(_)
+            || read_world_veg_comp_raw(e, "Trampler") is .Some(_)
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Compute local half-extents of a `world.Shape` for automatic physics body trampling radius.
+priv fn shape_half_extents(shape: world.Shape) -> [f32; 3] {
+    match shape {
+        .Box { half_extents } => half_extents
+        .Sphere { radius } => [radius, radius, radius]
+        .Capsule { radius, half_height } => [radius, half_height + radius, radius]
+        .Cylinder { .. } | .Cone { .. } => {
+            match shape.revolved_bounds() {
+                .Some((lo, hi)) => [
+                    pe_math.f32_max((hi[0u64] - lo[0u64]) * 0.5f32, 0.05f32),
+                    pe_math.f32_max((hi[1u64] - lo[1u64]) * 0.5f32, 0.05f32),
+                    pe_math.f32_max((hi[2u64] - lo[2u64]) * 0.5f32, 0.05f32),
+                ]
+                .None => [0.5f32, 0.5f32, 0.5f32]
+            }
+        }
+        .Convex { vertices, .. } => mesh_half_extents(vertices.view_of())
+        .Mesh { vertices, .. } => mesh_half_extents(vertices.view_of())
+        .Compound { parts } => {
+            let hx = 0.25f32
+            let hy = 0.25f32
+            let hz = 0.25f32
+            for i in 0u64..parts.len() {
+                let p = shape_half_extents(parts[i])
+                if p[0u64] > hx { hx = p[0u64] }
+                if p[1u64] > hy { hy = p[1u64] }
+                if p[2u64] > hz { hz = p[2u64] }
+            }
+            [hx, hy, hz]
+        }
+    }
+}
+
+priv fn mesh_half_extents(vertices: [[f32; 3]]) -> [f32; 3] {
+    if vertices.is_empty() { return [0.5f32, 0.5f32, 0.5f32] }
+    let min_x = vertices[0u64][0u64]
+    let max_x = min_x
+    let min_y = vertices[0u64][1u64]
+    let max_y = min_y
+    let min_z = vertices[0u64][2u64]
+    let max_z = min_z
+    for i in 1u64..vertices.len() {
+        let v = vertices[i]
+        if v[0u64] < min_x { min_x = v[0u64] }
+        if v[0u64] > max_x { max_x = v[0u64] }
+        if v[1u64] < min_y { min_y = v[1u64] }
+        if v[1u64] > max_y { max_y = v[1u64] }
+        if v[2u64] < min_z { min_z = v[2u64] }
+        if v[2u64] > max_z { max_z = v[2u64] }
+    }
+    [(max_x - min_x) * 0.5f32, (max_y - min_y) * 0.5f32, (max_z - min_z) * 0.5f32]
+}
+
+/// Extract live `VegPhysics` from all bodies in `world.Physics`.
+pub fn build_veg_physics(physics: world.Physics) -> VegPhysics {
+    let out = VegPhysics.new()
+    for i in 0u64..physics.ref_count() {
+        let .Some(bref) = physics.ref_at(i) else { continue }
+        let .Some(e) = physics.body_at(bref) else { continue }
+        out.insert(e.id, VegBodyPose {
+            enabled: e.pose.enabled && e.body.enabled
+            translation: e.pose.translation
+            velocity: e.pose.velocity
+            half_extents: shape_half_extents(e.body.shape)
+        })
+    }
+    out
+}
+
+/// Extract live actor translation map from `world.Poses`.
+pub fn build_veg_poses(poses: world.Poses) -> pe_codec.SortedMap<[f32; 3]> {
+    let out = pe_codec.SortedMap.new<[f32; 3]>()
+    for i in 0u64..poses.len() {
+        if poses.key_at(i) is .Some(id) && poses.val_at_view(i) is .Some(ap) {
+            let _ = out.insert(id.to_owned(), ap.at.translation)
+        }
+    }
+    out
+}
+
+/// Build `VegStageWeather` from a `world.Environment`.
+pub fn stage_weather_from_env(env: world.Environment) -> VegStageWeather {
+    veg_weather(env.weather())
+}
+
+priv fn veg_weather(w: world.Weather) -> VegStageWeather {
+    VegStageWeather {
+        sun: w.sun
+        sun_strength: w.sun_strength
+        clouds: w.clouds
+        rain: w.rain
+        snow: w.snow
+        wind: w.wind
+        wetness: w.wetness
+        snow_cover: w.snow_cover
+    }
+}
+
+/// Build `VegStage` from real `world.Terrain`, `world.PluginTick`, and live baseline weather.
+priv fn build_veg_stage(terrain: world.Terrain, at: world.PluginTick) -> VegStage {
+    let w = veg_weather(at.weather.current())
+    VegStage {
+        terrain: VegTerrain.of_world(terrain)
+        water_y: at.water_y
+        weather: w
+    }
+}
+
+/// Build a `VegProject` directly from a live `world.Project` and real `world.Terrain`.
+pub fn veg_project_from_world(project: world.Project, terrain: world.Terrain) -> VegProject fails { VegError } {
+    let proj = VegProject {
+        plugin_configs: pe_codec.SortedMap.new<std.json.Value>()
+        entities: Vec.with_capacity<VegEntity>(project.scene.entities.len())
+        terrain: VegTerrain.of_world(terrain)
+        water_y: project.game.environment.water_y
+        rain: project.game.environment.rain
+        weather: stage_weather_from_env(project.game.environment)
+        level_ids: Vec.new<str>()
+    }
+    if project.game.plugin_configs.get_cloned("vegetation") is .Some(raw) {
+        let val = parse_json_str(raw)?
+        let _ = proj.plugin_configs.insert("vegetation", move val)
+    }
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        let plot_raw = read_world_veg_comp_raw(e, "Plot")
+        let stand_raw = read_world_veg_comp_raw(e, "Stand")
+        let tramp_raw = read_world_veg_comp_raw(e, "Trampler")
+        if (plot_raw is .None) && (stand_raw is .None) && (tramp_raw is .None) {
+            continue
+        }
+        let pos = project.position_on_ground(e, terrain)
+        let ve = VegEntity.new(e.id, pos)
+        if plot_raw is .Some(t) { ve.with_component(COMP_PLOT, parse_json_str(t)?) }
+        if stand_raw is .Some(t) { ve.with_component(COMP_STAND, parse_json_str(t)?) }
+        if tramp_raw is .Some(t) { ve.with_component(COMP_TRAMPLER, parse_json_str(t)?) }
+        proj.entities.push(move ve)
+    }
+    proj
+}
+
+/// Validate a live `world.Project` for `pe-vegetation` (`WorldPlugin.validate_project`).
+pub fn vegetation_world_issues(project: world.Project) -> Vec<world.Issue> {
+    let out = Vec.new<world.Issue>()
+    let terrain = project.game.terrain_or_default()
+    let proj = VegProject {
+        plugin_configs: pe_codec.SortedMap.new<std.json.Value>()
+        entities: Vec.new<VegEntity>()
+        terrain: VegTerrain.of_world(terrain)
+        water_y: project.game.environment.water_y
+        rain: project.game.environment.rain
+        weather: stage_weather_from_env(project.game.environment)
+        level_ids: Vec.new<str>()
+    }
+    if project.game.plugin_configs.get_cloned("vegetation") is .Some(raw) {
+        match try parse_json_str(raw) {
+            .Ok(v) => { let _ = proj.plugin_configs.insert("vegetation", move v) }
+            .Err(e) => {
+                out.push(world.Issue {
+                    path: "game.pluginConfigs.vegetation"
+                    message: "invalid JSON in vegetation plugin config: ${e.message}"
+                })
+            }
+        }
+    }
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        let plot_raw = read_world_veg_comp_raw(e, "Plot")
+        let stand_raw = read_world_veg_comp_raw(e, "Stand")
+        let tramp_raw = read_world_veg_comp_raw(e, "Trampler")
+        if (plot_raw is .None) && (stand_raw is .None) && (tramp_raw is .None) {
+            continue
+        }
+        let ve = VegEntity.new(e.id, e.transform.translation)
+        if plot_raw is .Some(t) {
+            match try parse_json_str(t) {
+                .Ok(v) => ve.with_component(COMP_PLOT, move v)
+                .Err(err) => out.push(world.Issue { path: "scene.entities.${e.id}.Plot", message: err.message })
+            }
+        }
+        if stand_raw is .Some(t) {
+            match try parse_json_str(t) {
+                .Ok(v) => ve.with_component(COMP_STAND, move v)
+                .Err(err) => out.push(world.Issue { path: "scene.entities.${e.id}.Stand", message: err.message })
+            }
+        }
+        if tramp_raw is .Some(t) {
+            match try parse_json_str(t) {
+                .Ok(v) => ve.with_component(COMP_TRAMPLER, move v)
+                .Err(err) => out.push(world.Issue { path: "scene.entities.${e.id}.Trampler", message: err.message })
+            }
+        }
+        proj.entities.push(move ve)
+    }
+    let issues = VegetationConfig.validate_project_issues(proj)
+    for i in 0u64..issues.len() {
+        out.push(world.Issue { path: issues[i].path.clone(), message: issues[i].message.clone() })
+    }
+    out
+}
+
+// ============================================================================
+// All 17 Script Method Descriptors (8 commands + 9 queries, 1:1 with `sim.rs`)
+// ============================================================================
+
+priv const VEG_AREA_ARGS: str = r#"{"type":"object","properties":{"center":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"radius":{"type":"number"},"amount":{"type":"number"}}}"#
+priv const VEG_AREA_RES: str = r#"{"type":"object","properties":{"affected":{"type":"number"},"effectiveTick":{"type":"number"},"ids":{"type":"array","items":{"type":"number"}},"truncated":{"type":"boolean"}},"required":["affected","effectiveTick","ids","truncated"]}"#
+
+priv fn is_veg_command(method: str) -> bool {
+    method == "species" || method == "remove" || method == "airflow" || method == "climate"
+        || method == "calendar" || method == "disturb" || method == "sow" || method == "trample"
+}
+
+priv fn is_veg_query(method: str) -> bool {
+    method == "page" || method == "progress" || method == "phenotype" || method == "flow"
+        || method == "status" || method == "plant" || method == "site" || method == "survey"
+        || method == "bend"
+}
+
+/// Complete catalog of all 17 script methods (8 commands + 9 queries, 1:1 with `sim.rs::build_script_schema`).
+pub fn vegetation_methods() -> Vec<world.PluginMethod> {
+    [
+        world.PluginMethod {
+            name: "species", command: true
+            about: r##"Register a species trait profile in a 1-based slot (species >= 5, guild 1..=4)."##
+            args_json: r##"{"type":"object","properties":{"slot":{"type":"number"},"species":{"type":"number"},"guild":{"type":"number"},"matureDays":{"type":"number"},"heightM":{"type":"number"},"radiusM":{"type":"number"},"winterCover":{"type":"number"},"leafOn":{"type":"vec2"},"leafOff":{"type":"vec2"},"flower":{"type":"vec2"},"sizeAtQuarters":{"type":"vec4"},"summerColor":{"type":"vec3"},"fallColor":{"type":"vec3"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"effectiveTick":{"type":"number"}},"required":["accepted","effectiveTick"]}"##
+        },
+        world.PluginMethod {
+            name: "remove", command: true
+            about: r##"Permanently retire an active plot's stable ID with a unique nonzero event ID."##
+            args_json: r##"{"type":"object","properties":{"plot":{"type":"entity"},"event":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"stable":{"type":"number"},"effectiveTick":{"type":"number"},"event":{"type":"number"}},"required":["accepted","stable","effectiveTick","event"]}"##
+        },
+        world.PluginMethod {
+            name: "airflow", command: true
+            about: r##"Supply optional external wind, gust, and response ticks for plot ecology and wind queries."##
+            args_json: r##"{"type":"object","properties":{"enabled":{"type":"boolean"},"mean":{"type":"vec3"},"gust":{"type":"vec3"},"sourceTick":{"type":"number"},"responseTicks":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"}},"required":["accepted"]}"##
+        },
+        world.PluginMethod {
+            name: "climate", command: true
+            about: r##"Configure climate temperature, rainfall, water table, solar irradiance, and weather coupling."##
+            args_json: r##"{"type":"object","properties":{"mean":{"type":"number"},"amplitude":{"type":"number"},"rain":{"type":"number"},"waterTable":{"type":"number"},"solar":{"type":"number"},"weather":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"}},"required":["accepted"]}"##
+        },
+        world.PluginMethod {
+            name: "calendar", command: true
+            about: r##"Set day of year (0..=364), tick interval (1..=3600), and days advanced per pulse (0..=7)."##
+            args_json: r##"{"type":"object","properties":{"day":{"type":"number"},"interval":{"type":"number"},"days":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"effectiveTick":{"type":"number"}},"required":["accepted","effectiveTick"]}"##
+        },
+        world.PluginMethod {
+            name: "disturb", command: true
+            about: r##"Apply localized disturbance/clearing dose over an XZ disk."##
+            args_json: r##"{"type":"object","properties":{"center":{"type":"vec2"},"radius":{"type":"number"},"amount":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"affected":{"type":"number"},"effectiveTick":{"type":"number"},"ids":{"type":"array","items":{"type":"number"}},"truncated":{"type":"boolean"}},"required":["affected","effectiveTick","ids","truncated"]}"##
+        },
+        world.PluginMethod {
+            name: "sow", command: true
+            about: r##"Sow propagules of a guild (1..=4) over an XZ disk."##
+            args_json: r##"{"type":"object","properties":{"center":{"type":"vec2"},"radius":{"type":"number"},"amount":{"type":"number"},"guild":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"affected":{"type":"number"},"effectiveTick":{"type":"number"},"ids":{"type":"array","items":{"type":"number"}},"truncated":{"type":"boolean"}},"required":["affected","effectiveTick","ids","truncated"]}"##
+        },
+        world.PluginMethod {
+            name: "trample", command: true
+            about: r##"Emit an explicit swept-disk trampling contact bending nearby grass and understory."##
+            args_json: r##"{"type":"object","properties":{"from":{"type":"vec2"},"to":{"type":"vec2"},"point":{"type":"vec2"},"radius":{"type":"number"},"strength":{"type":"number"},"heading":{"type":"vec2"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"activeContacts":{"type":"number"}},"required":["accepted","activeContacts"]}"##
+        },
+        world.PluginMethod {
+            name: "page", command: false
+            about: r##"Read up to 32 active plot records starting at offset (padded to 32)."##
+            args_json: r##"{"type":"object","properties":{"offset":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"tick":{"type":"number"},"total":{"type":"number"},"count":{"type":"number"},"next":{"type":"number"},"plots":{"type":"array","items":{"type":"entity"}},"stable":{"type":"array","items":{"type":"number"}},"species":{"type":"array","items":{"type":"number"}},"removed":{"type":"array","items":{"type":"boolean"}},"ageDays":{"type":"array","items":{"type":"number"}},"size":{"type":"array","items":{"type":"number"}},"leaves":{"type":"array","items":{"type":"number"}},"flowering":{"type":"array","items":{"type":"number"}},"health":{"type":"array","items":{"type":"number"}},"tint":{"type":"array","items":{"type":"vec3"}}},"required":["tick","total","count","next","plots","stable","species","removed","ageDays","size","leaves","flowering","health","tint"]}"##
+        },
+        world.PluginMethod {
+            name: "progress", command: false
+            about: r##"Inspect simulation clock, pulse schedule, neighbour visit counts, profiles, removals, and dormant plots."##
+            args_json: r##"{"type":"object","properties":{}}"##
+            result_json: r##"{"type":"object","properties":{"tick":{"type":"number"},"seed":{"type":"number"},"elapsedDays":{"type":"number"},"interval":{"type":"number"},"days":{"type":"number"},"paused":{"type":"boolean"},"nextUpdate":{"type":"number"},"visits":{"type":"number"},"deferred":{"type":"number"},"visitLimit":{"type":"number"},"plotLimit":{"type":"number"},"speciesLimit":{"type":"number"},"profiles":{"type":"number"},"removed":{"type":"number"},"dormant":{"type":"number"},"dormantLimit":{"type":"number"}},"required":["tick","seed","elapsedDays","interval","days","paused","nextUpdate","visits","deferred","visitLimit","plotLimit","speciesLimit","profiles","removed","dormant","dormantLimit"]}"##
+        },
+        world.PluginMethod {
+            name: "phenotype", command: false
+            about: r##"Inspect stable specimen identity, profile, age, flowering, seasonal transition day, seed bank, and removal state."##
+            args_json: r##"{"type":"object","properties":{"plot":{"type":"entity"}}}"##
+            result_json: r##"{"type":"object","properties":{"found":{"type":"boolean"},"tick":{"type":"number"},"stable":{"type":"number"},"patch":{"type":"boolean"},"profile":{"type":"number"},"guild":{"type":"number"},"species":{"type":"number"},"ageDays":{"type":"number"},"normalizedAge":{"type":"number"},"flowering":{"type":"number"},"nextDay":{"type":"number"},"seedBank":{"type":"vec4"},"removed":{"type":"boolean"},"event":{"type":"number"}},"required":["found","tick","stable","patch","profile","guild","species","ageDays","normalizedAge","flowering","nextDay","seedBank","removed","event"]}"##
+        },
+        world.PluginMethod {
+            name: "flow", command: false
+            about: r##"Inspect the active script-supplied wind channel state."##
+            args_json: r##"{"type":"object","properties":{}}"##
+            result_json: r##"{"type":"object","properties":{"ready":{"type":"boolean"},"active":{"type":"boolean"},"tick":{"type":"number"},"sourceTick":{"type":"number"},"receivedTick":{"type":"number"},"responseTicks":{"type":"number"},"mean":{"type":"vec3"},"gust":{"type":"vec3"},"requested":{"type":"vec3"},"wind":{"type":"vec3"},"clipped":{"type":"boolean"}},"required":["ready","active","tick","sourceTick","receivedTick","responseTicks","mean","gust","requested","wind","clipped"]}"##
+        },
+        world.PluginMethod {
+            name: "status", command: false
+            about: r##"Inspect committed day, year, season, step totals, living/lost/recruited counts, mean soil water, and cover."##
+            args_json: r##"{"type":"object","properties":{}}"##
+            result_json: r##"{"type":"object","properties":{"tick":{"type":"number"},"day":{"type":"number"},"year":{"type":"number"},"season":{"type":"number"},"steps":{"type":"number"},"plots":{"type":"number"},"living":{"type":"number"},"losses":{"type":"number"},"recruits":{"type":"number"},"edits":{"type":"number"},"meanWater":{"type":"number"},"meanCover":{"type":"number"}},"required":["tick","day","year","season","steps","plots","living","losses","recruits","edits","meanWater","meanCover"]}"##
+        },
+        world.PluginMethod {
+            name: "plant", command: false
+            about: r##"Inspect ecological state (height, radius, competition, soil water, snow, humus, light, size, leaves) for one plot."##
+            args_json: r##"{"type":"object","properties":{"plot":{"type":"entity"}}}"##
+            result_json: r##"{"type":"object","properties":{"found":{"type":"boolean"},"age":{"type":"number"},"height":{"type":"number"},"radius":{"type":"number"},"competition":{"type":"number"},"snow":{"type":"number"},"humus":{"type":"number"},"seedBank":{"type":"vec4"},"recoveryDays":{"type":"number"},"species":{"type":"number"},"biome":{"type":"number"},"water":{"type":"number"},"health":{"type":"number"},"light":{"type":"number"},"size":{"type":"number"},"leaves":{"type":"number"}},"required":["found","age","height","radius","competition","snow","humus","seedBank","recoveryDays","species","biome","water","health","light","size","leaves"]}"##
+        },
+        world.PluginMethod {
+            name: "site", command: false
+            about: r##"Evaluate terrain habitat suitability, shoreline flood, soil moisture, and guild scores at one XZ point."##
+            args_json: r##"{"type":"object","properties":{"point":{"type":"vec2"}}}"##
+            result_json: r##"{"type":"object","properties":{"ground":{"type":"boolean"},"biome":{"type":"number"},"height":{"type":"number"},"slope":{"type":"number"},"temperature":{"type":"number"},"rain":{"type":"number"},"sun":{"type":"number"},"soil":{"type":"number"},"flood":{"type":"number"},"scores":{"type":"vec4"}},"required":["ground","biome","height","slope","temperature","rain","sun","soil","flood","scores"]}"##
+        },
+        world.PluginMethod {
+            name: "survey", command: false
+            about: r##"Batch-evaluate habitat biome and guild suitability scores at XZ points (padded to at least 16)."##
+            args_json: r##"{"type":"object","properties":{"points":{"type":"array","items":{"type":"vec2"}}}}"##
+            result_json: r##"{"type":"object","properties":{"biomes":{"type":"array","items":{"type":"number"}},"scores":{"type":"array","items":{"type":"vec4"}}},"required":["biomes","scores"]}"##
+        },
+        world.PluginMethod {
+            name: "bend", command: false
+            about: r##"Query live swept-disk trampling bend vector, quaternion rotation, wetness, snow cover, and resolved wind at an XZ point."##
+            args_json: r##"{"type":"object","properties":{"point":{"type":"vec2"}}}"##
+            result_json: r##"{"type":"object","properties":{"bend":{"type":"vec2"},"angle":{"type":"number"},"rotation":{"type":"vec4"},"clipped":{"type":"boolean"},"wetness":{"type":"number"},"snowCover":{"type":"number"},"wind":{"type":"vec3"}},"required":["bend","angle","rotation","clipped","wetness","snowCover","wind"]}"##
+        },
+    ]
+}
+
+// ============================================================================
+// Trait Implementations: `PluginState`, `PluginServices`, `WorldPlugin`
+// ============================================================================
+
+impl pe_plugin.PluginState for SimState {
+    fn snapshot(s: SimState) -> Vec<u8> {
+        pe_plugin.PluginState.snapshot(s.vegetation)
+    }
+
+    fn restore(mut s: SimState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        pe_plugin.PluginState.restore(mut s.vegetation, bytes)?
+    }
+}
+
+impl world.PluginServices for SimState {}
+
+priv fn veg_refused(e: VegError) -> pe_plugin.PluginError {
+    .ValidationFailed { reason: e.message.clone() }
+}
+
+priv fn parse_veg_world_args(args_json: str) -> std.json.Value fails { pe_plugin.PluginError } {
+    let trimmed = args_json.trim()
+    if trimmed.is_empty() || trimmed == "null" { return jobj_empty() }
+    parse_json_str(trimmed) catch {
+        VegError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message }
+    }
+}
+
+impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
+    fn id(_p: Sim<O>) -> str { "vegetation" }
+
+    fn dependencies(_p: Sim<O>) -> Vec<str> { Vec.new<str>() }
+
+    fn optional_dependencies(_p: Sim<O>) -> Vec<str> { ["atmosphere", "ocean"] }
+
+    fn is_active(_p: Sim<O>, project: world.Project) -> bool {
+        world_project_uses_vegetation(project)
+    }
+
+    fn validate_project(_p: Sim<O>, project: world.Project) -> Vec<world.Issue> {
+        vegetation_world_issues(project)
+    }
+
+    fn components(_p: Sim<O>) -> Vec<world.PluginComponent> { script_components() }
+
+    fn methods(_p: Sim<O>) -> Vec<world.PluginMethod> {
+        vegetation_methods()
+    }
+
+    fn start(
+        _p: Sim<O>,
+        project: world.Project,
+        config_json: str,
+        seed: u32,
+        terrain: world.Terrain,
+    ) -> SimState fails { pe_plugin.PluginError } {
+        let trimmed = config_json.trim()
+        let cfg = if trimmed.is_empty() || trimmed == "null" || trimmed == "true" {
+            VegetationConfig.default()
+        } else if trimmed == "false" {
+            let d = VegetationConfig.default()
+            d.active = false
+            d
+        } else {
+            let val = parse_json_str(trimmed) catch { e => fail veg_refused(e) }
+            VegetationConfig.from_json(val) catch { e => fail veg_refused(e) }
+        }
+        let proj = veg_project_from_world(project, terrain) catch { e => fail veg_refused(e) }
+        let vegetation = VegetationState.from_project(proj, move cfg, seed) catch { e => fail veg_refused(e) }
+        SimState { vegetation: move vegetation }
+    }
+
+    fn pre_physics(
+        _p: Sim<O>,
+        mut state: SimState,
+        _at: world.PluginTick,
+        _terrain: world.Terrain,
+        _others: O,
+        mut physics: world.Physics,
+        mut poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        let phys = build_veg_physics(physics)
+        let pose_map = build_veg_poses(poses)
+        state.vegetation.snapshot_pre_physics_tramplers(phys, pose_map)
+    }
+
+    fn post_physics(
+        _p: Sim<O>,
+        mut state: SimState,
+        at: world.PluginTick,
+        terrain: world.Terrain,
+        others: O,
+        mut physics: world.Physics,
+        mut poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        let stage = build_veg_stage(terrain, at)
+        let phys = build_veg_physics(physics)
+        let pose_map = build_veg_poses(poses)
+        state.vegetation.climate.wind.advance()
+        state.vegetation.update_environment_coupling_services<O>(at.tick, stage, others)
+        state.vegetation.update_trampling_contacts(at.tick, stage, phys, pose_map)
+        state.vegetation.pulse_with_services<O>(at.tick, at.seed, stage, phys, pose_map, others) catch {
+            e => fail veg_refused(e)
+        }
+    }
+
+    fn shift_frame(_p: Sim<O>, mut state: SimState, delta: [f32; 3]) fails { pe_plugin.PluginError } {
+        state.vegetation.shift(delta)
+    }
+
+    fn refresh(
+        _p: Sim<O>,
+        mut state: SimState,
+        terrain: world.Terrain,
+        _physics: world.Physics,
+        _poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        state.vegetation.terrain_snapshot = VegTerrain.of_world(terrain)
+        state.vegetation.rebuild_derived_plain()
+        state.vegetation.sync_world_anchor()
+        state.vegetation.provisional = true
+    }
+
+    fn query(
+        _p: Sim<O>,
+        state: SimState,
+        method: str,
+        args_json: str,
+        at: world.PluginTick,
+        terrain: world.Terrain,
+        others: O,
+        _physics: world.Physics,
+        _poses: world.Poses,
+    ) -> str fails { pe_plugin.PluginError } {
+        if !is_veg_query(method) {
+            fail pe_plugin.PluginError.UnknownMethod { plugin: "vegetation", method: method.clone() }
+        }
+        let args = parse_veg_world_args(args_json)?
+        let stage = build_veg_stage(terrain, at)
+        let out = state.vegetation.execute_query_with_services<O>(method, args, at.tick, stage, others) catch {
+            VegError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message }
+        }
+        jencode_canonical(out)
+    }
+
+    fn command(
+        _p: Sim<O>,
+        mut state: SimState,
+        method: str,
+        args_json: str,
+        at: world.PluginTick,
+        _terrain: world.Terrain,
+        _others: O,
+        mut _physics: world.Physics,
+        mut _poses: world.Poses,
+    ) -> str fails { pe_plugin.PluginError } {
+        if !is_veg_command(method) {
+            fail pe_plugin.PluginError.UnknownMethod { plugin: "vegetation", method: method.clone() }
+        }
+        let args = parse_veg_world_args(args_json)?
+        let out = state.vegetation.execute_command(method, args, at.tick) catch {
+            VegError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message }
+        }
+        jencode_canonical(out)
+    }
+}

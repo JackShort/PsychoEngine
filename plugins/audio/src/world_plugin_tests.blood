@@ -1,0 +1,214 @@
+/// Live `world.Run.start_with` integration tests for `pe_audio.Sim<O>` (`WorldPlugin`)
+/// and `pe_audio.SimState` (`PluginState` + `PluginServices`), testing real `world.Physics`
+/// ray-fan occlusion, portal bypass, sibling Atmosphere/Water service coupling, floating-origin
+/// `shift_frame`, `snapshot`/`restore`/seek/fork determinism, and zero-cost dormancy.
+namespace pe_audio
+
+// ============================================================================
+// Single-Plugin & Multi-Plugin Sibling `world.PluginSet` Harnesses
+// ============================================================================
+
+struct AudioWithEnv {
+    pub audio: Option<SimState>
+    pub wind: [f32; 3]
+    pub rain: f32
+    pub water_y: Option<f32>
+}
+
+fn AudioWithEnv.new(wind: [f32; 3], rain: f32, water_y: Option<f32>) -> AudioWithEnv {
+    AudioWithEnv { audio: .None, wind, rain, water_y }
+}
+
+impl world.PluginServices for AudioWithEnv {
+    fn has_water(s: AudioWithEnv) -> bool { s.water_y is .Some(_) }
+
+    fn air(s: AudioWithEnv, _point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.AtmosphereSample> {
+        let a = pe_plugin.AtmosphereSample.default()
+        a.wind = pe_math.Vec3.from_array(s.wind)
+        a.rain = s.rain
+        a.wetness = s.rain
+        .Some(a)
+    }
+
+    fn water(s: AudioWithEnv, _point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        let .Some(wy) = s.water_y else { return .None }
+        let ws = pe_plugin.WaterSurfaceSample.default()
+        ws.height = wy
+        ws.velocity = pe_math.Vec3.new(2.0f32, 0.0f32, 0.0f32)
+        ws.foam = 0.5f32
+        .Some(ws)
+    }
+}
+
+impl world.PluginSet for AudioWithEnv {
+    fn start(like: AudioWithEnv, project: world.Project, seed: u32, terrain: world.Terrain) -> Result<AudioWithEnv, Vec<world.Issue>> {
+        let issues = Vec.new<world.Issue>()
+        let roll = world.PluginRoll.new()
+        roll.enter<SimState, AudioWithEnv, Sim<AudioWithEnv>>(Sim {}, project, mut issues)
+        let s = AudioWithEnv.new(like.wind, like.rain, like.water_y)
+        if !roll.order(project, mut issues).is_empty() {
+            s.audio = world.start_plugin<SimState, AudioWithEnv, Sim<AudioWithEnv>>(Sim {}, project, seed, terrain, mut issues)
+        }
+        if issues.is_empty() { .Ok(move s) } else { .Err(move issues) }
+    }
+
+    fn duplicate(s: AudioWithEnv) -> AudioWithEnv {
+        AudioWithEnv {
+            audio: match s.audio { .Some(st) => .Some(st.duplicate()), .None => .None }
+            wind: s.wind
+            rain: s.rain
+            water_y: s.water_y
+        }
+    }
+
+    fn run(
+        mut s: AudioWithEnv, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<(), str> {
+        if std.mem.replace(mut s.audio, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<AudioWithEnv> = Sim {}
+            let done = world.run_plugin(plugin, mut own, phase, at, terrain, s, mut physics, mut poses)
+            s.audio = .Some(move own)
+            done?
+        }
+        .Ok(())
+    }
+
+    fn refresh(mut s: AudioWithEnv, terrain: world.Terrain, physics: world.Physics, poses: world.Poses) -> Result<(), str> {
+        if std.mem.replace(mut s.audio, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<AudioWithEnv> = Sim {}
+            let done = world.refresh_plugin(plugin, mut own, terrain, physics, poses)
+            s.audio = .Some(move own)
+            done?
+        }
+        .Ok(())
+    }
+
+    fn step_physics(_s: AudioWithEnv, mut physics: world.Physics, terrain: world.Terrain, water_y: f32, tick: u32) -> Result<(), str> {
+        physics.step_at(terrain, water_y, tick)
+    }
+
+    fn states(s: AudioWithEnv) -> pe_plugin.PluginStateStore {
+        let out = pe_plugin.PluginStateStore.new()
+        if s.audio is .Some(st) { out.put_state("audio", st) }
+        out
+    }
+
+    fn query(
+        s: AudioWithEnv, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        physics: world.Physics, poses: world.Poses,
+    ) -> Result<str, str> {
+        let plugin: Sim<AudioWithEnv> = Sim {}
+        if id == "audio" && s.audio is .Some(st) {
+            return world.ask_plugin(plugin, st, method, args_json, at, terrain, s, physics, poses)
+        }
+        .Err("inactive plugin ${id}")
+    }
+
+    fn query_rows(
+        _s: AudioWithEnv, id: str, _method: str, _args_json: str, _at: world.PluginTick, _terrain: world.Terrain,
+        _physics: world.Physics, _poses: world.Poses,
+    ) -> Result<world.PluginRows, str> { .Err("inactive plugin ${id}") }
+
+    fn command(
+        mut s: AudioWithEnv, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<str, str> {
+        if id == "audio" && std.mem.replace(mut s.audio, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<AudioWithEnv> = Sim {}
+            let answer = world.tell_plugin(plugin, mut own, method, args_json, at, terrain, s, mut physics, mut poses)
+            s.audio = .Some(move own)
+            return answer
+        }
+        .Err("inactive plugin ${id}")
+    }
+}
+
+priv fn make_audio_world_project(plugin_cfg: str, extra_entities: str) -> world.Project {
+    let game_json = "{\"schema\":1,\"id\":\"audio-world\",\"name\":\"Audio World\",\"scene\":\"main\",\"seed\":17,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{\"waterY\":-10},\"terrain\":{\"form\":\"flat\",\"elevation\":0.0},\"play\":{\"state\":{},\"controls\":{\"move\":false}},\"pluginConfigs\":${plugin_cfg}}"
+    let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"camera\",\"components\":{\"Transform\":{\"translation\":[0,3,9]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}}${extra_entities}]}"
+    let texts = world.ProjectTexts.new(game_json)
+    let _ = texts.scenes.insert("main", scene_json)
+    let _ = texts.scripts.insert("game", "")
+    let r = world.read_project(texts)
+    assert r.issues.is_empty()
+    r.project.clone_project()
+}
+
+test "audio_world_plugin_dormancy_on_blank_and_disabled_projects" {
+    let blank = make_audio_world_project("{}", "")
+    let .Ok(run0) = world.Run.start_with(blank, "", world.StillModule.new(), AudioWithEnv.new([0.0f32, 0.0f32, 0.0f32], 0.0f32, .None), 17u32) else { assert false; return }
+    assert run0.plugins.audio is .None
+    assert run0.step_n(2u32) is .Ok(_)
+    assert run0.plugins.audio is .None
+
+    let disabled = make_audio_world_project("{\"audio\":{\"enabled\":false}}", "")
+    let .Ok(run1) = world.Run.start_with(disabled, "", world.StillModule.new(), AudioWithEnv.new([0.0f32, 0.0f32, 0.0f32], 0.0f32, .None), 17u32) else { assert false; return }
+    assert run1.plugins.audio is .None
+}
+
+test "audio_world_plugin_real_physics_wall_occlusion_portal_bypass_and_sibling_env" {
+    // Wall is a REAL static world.Physics box at x=0 between listener (-5, 1.5, 0) in "street"
+    // and emitter "organ" (+5, 1.5, 0) in "nave", with a portal "gate" at (0, 1.5, 4)!
+    let wall_ent = ",{\"id\":\"stone_wall\",\"name\":\"stone_wall\",\"components\":{\"Transform\":{\"translation\":[0,2,0]},\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[0.4,3.0,3.0]}},\"PluginData\":{\"audio.Barrier\":{\"lossDb\":26.0,\"cutoffHz\":700.0}}}}"
+    let cfg = "{\"audio\":{\"revision\":\"v1\",\"acoustics\":{\"rays\":5,\"mask\":4294967295,\"terrain\":false,\"rooms\":{\"street\":{\"send\":0.2,\"size\":0.3},\"nave\":{\"send\":0.7,\"size\":0.8}},\"portals\":{\"gate\":{\"from\":\"street\",\"to\":\"nave\",\"at\":[0,1.5,4],\"open\":false,\"lossDb\":1.5,\"cutoffHz\":14000}},\"emitters\":{\"organ\":{\"voice\":\"organ_voice\",\"at\":[5,1.5,0],\"room\":\"nave\",\"enabled\":true,\"radius\":0.3,\"range\":40,\"reference\":1,\"gain\":1}}},\"environment\":{\"enabled\":true,\"underwaterCutoffHz\":420,\"underwaterGain\":0.35},\"soundscapes\":[{\"id\":\"storm\",\"cue\":\"storm_amb\",\"windGain\":0.6,\"rainGain\":0.5,\"waterGain\":0.4,\"underwaterGain\":0.9}]}}"
+    let proj = make_audio_world_project(cfg, wall_ent)
+    let terrain = proj.game.terrain_or_default()
+    // Sibling Atmosphere (12 m/s wind, 0.8 rain) + Water (surface at y=5.0 -> listener at y=1.5 is SUBMERGED!)
+    let set = AudioWithEnv.new([12.0f32, 0.0f32, 0.0f32], 0.8f32, .Some(5.0f32))
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), set, 17u32) else { assert false; return }
+    assert run.plugins.audio is .Some(_)
+
+    let t0 = world.PluginTick.at(0u32, 17u32, -10.0f32)
+    // Place listener in "street" at (-5, 1.5, 0) behind the real world.Physics stone_wall!
+    let _ = world.PluginSet.command(mut run.plugins, "audio", "setListener", "{\"at\":[-5,1.5,0],\"room\":\"street\"}", t0, terrain, mut run.state.play.physics, mut run.state.play.poses)
+    assert run.step() is .Ok(_)
+
+    // 1. With portal closed, real world.Physics box "stone_wall" occludes all 5 rays!
+    let t1 = world.PluginTick.at(run.state.tick, 17u32, -10.0f32)
+    let .Ok(em_closed_txt) = world.PluginSet.query(run.plugins, "audio", "emitter", "{\"id\":\"organ\"}", t1, terrain, run.state.play.physics, run.state.play.poses) else { assert false; return }
+    let em_closed = jparse_str(em_closed_txt) catch { AudioError { .. } => jobj_empty() }
+    let closed_obs: f32 = match jget(em_closed, "facts") { .Some(f) => match jget(f, "obstruction") { .Some(v) => jas_f32(v) ?? 0.0f32, .None => 0.0f32 }, .None => 0.0f32 }
+    assert closed_obs > 0.9f32
+    assert em_closed_txt.contains("stone_wall")
+    let closed_amp: f32 = match jget(em_closed, "controls") { .Some(c) => match jget(c, "amp") { .Some(v) => jas_f32(v) ?? 0.0f32, .None => 0.0f32 }, .None => 0.0f32 }
+
+    // 2. Sibling Atmosphere + Water services coupled into submerged environment + soundscape gain!
+    let .Ok(env_txt) = world.PluginSet.query(run.plugins, "audio", "environment", "{}", t1, terrain, run.state.play.physics, run.state.play.poses) else { assert false; return }
+    let env_v = jparse_str(env_txt) catch { AudioError { .. } => jobj_empty() }
+    assert jget(env_v, "submerged") == .Some(jbool(true))
+    assert (match jget(env_v, "windSpeed") { .Some(v) => jas_f32(v) ?? 0.0f32, .None => 0.0f32 }) > 11.0f32
+    assert (match jget(env_v, "underwaterCutoffHz") { .Some(v) => jas_f32(v) ?? 20000.0f32, .None => 20000.0f32 }) < 500.0f32
+
+    // 3. Open portal "gate" via step command -> acoustic energy routes through portal, boosting organ_amp!
+    let .Ok(_) = world.PluginSet.command(mut run.plugins, "audio", "step", "{\"portals\":{\"gate\":true}}", t1, terrain, mut run.state.play.physics, mut run.state.play.poses) else { assert false; return }
+    let .Ok(em_open_txt) = world.PluginSet.query(run.plugins, "audio", "emitter", "{\"id\":\"organ\"}", t1, terrain, run.state.play.physics, run.state.play.poses) else { assert false; return }
+    let em_open = jparse_str(em_open_txt) catch { AudioError { .. } => jobj_empty() }
+    let open_amp: f32 = match jget(em_open, "controls") { .Some(c) => match jget(c, "amp") { .Some(v) => jas_f32(v) ?? 0.0f32, .None => 0.0f32 }, .None => 0.0f32 }
+    assert open_amp > closed_amp * 5.0f32
+    assert em_open_txt.contains("\"gate\"")
+
+    // 4. Snapshot/restore/seek/fork determinism on live world.Run
+    let snap = run.save_snapshot()
+    let d1 = run.digest()
+    assert run.step_n(5u32) is .Ok(_)
+    let d6 = run.digest()
+    assert run.restore_snapshot(snap) == .Ok(d1.clone())
+    assert run.step_n(5u32) is .Ok(_)
+    assert run.digest() == d6
+
+    // 5. Floating-origin shift_frame preserves relative listener-emitter distance
+    if run.plugins.audio is .Some(st_before) {
+        let .Some(e0) = st_before.audio.emitters.get_view("organ") else { assert false; return }
+        let dist0 = pe_math.Vec3.from_array(e0.at).sub(pe_math.Vec3.from_array(st_before.audio.listener.at)).length()
+        let copy = st_before.duplicate()
+        let plugin: Sim<AudioWithEnv> = Sim {}
+        assert (try world.WorldPlugin.shift_frame(plugin, mut copy, [250.0f32, -12.0f32, -180.0f32])).is_ok()
+        let .Some(e1) = copy.audio.emitters.get_view("organ") else { assert false; return }
+        let dist1 = pe_math.Vec3.from_array(e1.at).sub(pe_math.Vec3.from_array(copy.audio.listener.at)).length()
+        assert std.f32.abs(dist1 - dist0) < 1.0e-4f32
+    }
+}

@@ -1,0 +1,171 @@
+/// Static placements share one vertex/index stream with the landscape. The
+/// per-picture placement rows and cluster choices also feed depth and shadows.
+namespace pe_render
+
+const PROP_FEEDBACK: u32 = 36u32
+
+struct PropField {
+    actors: PropInstances
+    groups: Vec<art.ClusterGroup>
+    jobs: CutJobs
+    cuts: Option<Cuts>
+    capacity: u64 = 1u64
+    excluded: Vec<u32> = []
+}
+
+/// Merge ordinary detail pages at their true offsets. A cluster page may
+/// consist entirely of refinement nodes and have no direct draw ranges.
+pub fn insert_scenery_pages(mut base: art.Geometry, pages: [(u32, art.Geometry)], limit: u64) -> Result<Vec<[u32; 3]>, str> {
+    let offsets: Vec<[u32; 3]> = []
+    let nv = base.mesh.verts.len()
+    let ni = base.mesh.indices.len()
+    for entry in pages {
+        let page = entry.0
+        let start = ni
+        nv += entry.1.mesh.verts.len()
+        ni += entry.1.mesh.indices.len()
+        if ni * 4u64 > limit || nv > std.u32.MAX.to_u64() { return .Err("scenery geometry exceeds the adapter buffer limit") }
+        for c in entry.1.clusters {
+            let found = false
+            for i in 0u64..base.clusters.len() {
+                let a = base.clusters[i].coarse
+                if a[2u64] != c.coarse[2u64] || a[3u64] != page { continue }
+                if base.clusters[i].fine[1u64] != 0u32 || c.coarse[1u64] == 0u32 { return .Err("invalid scenery detail coverage") }
+                base.clusters[i].fine[0u64] = start.to_u32() + c.coarse[0u64]
+                base.clusters[i].fine[1u64] = c.coarse[1u64]
+                found = true
+                break
+            }
+            if !found { return .Err("missing scenery detail parent") }
+        }
+        for c in base.clusters {
+            if c.coarse[3u64] == page && c.fine[1u64] == 0u32 { return .Err("incomplete scenery detail page") }
+        }
+        base.mesh.join(entry.1.mesh)
+        offsets.push([page, start.to_u32(), (ni - start).to_u32()])
+    }
+    .Ok(move offsets)
+}
+
+pub fn Painter.place_scenery(
+    mut t: Painter, mut k: Keeper, base: art.Geometry, groups: [art.Prototype],
+    trees: [art.ClusterGroup], offsets: [[u32; 3]], setup: CutSetup,
+) fails { CutRefused, ShaderError, KeepError, pe_gpu_abi.AbiError } {
+    if groups.is_empty() { return }
+    let (count, _) = check_props(groups, setup.native, setup.binding) catch {
+        PropError.Placements => fail CutRefused { why: "invalid or excessive scenery placements" }
+        PropError.TooLarge => fail CutRefused { why: "scenery placement buffer exceeds adapter limit" }
+    }
+    if count == 0u64 { return }
+    let ids = [tree.slot for tree in trees]
+    let jobs = CutJobs {}
+    for group in groups {
+        for i in 0u64..ids.len() {
+            if group.id != ids[i] { continue }
+            for v in group.instances { let _ = jobs.add(i, v.tag) }
+            break
+        }
+    }
+    let actors = PropInstances.new(groups, ids.view_of())
+    actors.wear(base.clusters.view_of())
+    let cuts = Cuts.new(mut k, trees, jobs, [], setup)?
+    if std.mem.take(mut cuts) is .Some(made) {
+        let cut = move made
+        for row in offsets { cut.install(mut k, row[0u64], row[1u64], row[2u64])? }
+        cuts = .Some(move cut)
+    }
+    t.scenery.props.push(PropField { actors: move actors, groups: [g.copied() for g in trees], jobs: move jobs, cuts: move cuts })
+}
+
+fn Scenery.prepare_copies(
+    mut s: Scenery, mut k: Keeper, p: Picture, look: Sight, maps: [OrthoFrustum; 5], lamps: bool, pair: f32,
+) fails { pe_gpu_abi.AbiError } {
+    if s.props.is_empty() { return }
+    let sight = ListSight.of(ListView { eye: p.lens.eye, clip: look.clip, px: look.pixels, compact: p.tier.is_compact() })
+    s.props[0u64].actors.update(sight, .Some(maps), lamps, p.lens.light_focus(), pair, s.props[0u64].excluded.view_of())
+    if std.mem.take(mut s.props[0u64].cuts) is .Some(c) {
+        let cut = move c
+        s.props[0u64].jobs.reset()
+        for v in s.props[0u64].actors.cuts {
+            let matrix = pe_math.Mat4.from_cols_array(s.props[0u64].actors.items[v.row.to_u64()].place)
+            s.props[0u64].jobs.submit(v.job.to_u64(), v.row, matrix, CutLooks {})
+        }
+        cut.prepare(mut k, s.props[0u64].jobs, p.cluster_error ?? -1.0f32, false, p.cluster_error_scale)?
+        s.props[0u64].cuts = .Some(move cut)
+    }
+}
+
+fn Scenery.send_copies(mut s: Scenery, mut k: Keeper, actions: [CascadeAction; 5], wind: [bool; 5]) fails { KeepError, pe_gpu_abi.AbiError } {
+    if s.props.is_empty() { return }
+    s.props[0u64].actors.commit(actions, wind)
+    let rows = s.props[0u64].actors.items.len()
+    if rows > s.props[0u64].capacity {
+        let fresh = k.buffer(.Geometry, "scenery places", rows * PROP_ROW_BYTES, gpu.BUF_VERTEX)?
+        k.release_buffer(.Geometry, s.places)
+        s.places = fresh
+        s.props[0u64].capacity = rows
+    }
+    k.dev.queue_write_buffer(s.places, 0u32, s.props[0u64].actors.bytes())?
+}
+
+fn Scenery.refine(
+    mut s: Scenery, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder,
+    frame: pe_gpu_abi.Buffer, z: CutDepth, again: bool, cluster_depth: bool,
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    if s.props.is_empty() || (again && !cluster_depth) { return }
+    let .Some(c) = std.mem.take(mut s.props[0u64].cuts) else { return }
+    let cut = move c
+    let src = CutSources { uniform: frame, indices: s.indices, joints: .None }
+    cut.clear(mut e, again)
+    e.begin_wide_compute(if again { "scenery depth refinement" } else { "scenery refinement" }, .None)
+    cut.encode(mut k, mut e, src, z, again, 0u64)?
+    e.end_compute_pass()
+    if again || !cluster_depth { let _ = cut.schedule(mut e, PROP_FEEDBACK) }
+    s.props[0u64].cuts = .Some(move cut)
+}
+
+fn Scenery.draw_copies(s: Scenery, mut e: pe_gpu_abi.CommandEncoder, shadow: bool, cascade: Option<u64>, factor: u32) {
+    if s.props.is_empty() { return }
+    let field: view PropField = s.props[0u64]
+    let list = if !shadow { field.actors.draws.view_of() }
+        else if cascade is .Some(c) { field.actors.cascades[c].view_of() } else { field.actors.shadows.view_of() }
+    for span in list { e.draw_indexed(span.count * factor, span.to - span.from, span.first * factor, 0i32, span.from) }
+    if !shadow && factor == 1u32 && field.cuts is .Some(cut) { cut.draw(mut e, s.places, PROP_ROW_BYTES.to_u32(), .None) }
+}
+
+fn Scenery.instanced_triangles(s: Scenery) -> u64 {
+    if s.props.is_empty() { return 0u64 }
+    s.props[0u64].actors.triangles + if s.props[0u64].cuts is .Some(c) { c.triangles() } else { 0u64 }
+}
+
+fn Scenery.capture(
+    s: Scenery, p: Picture, mut props: Vec<PathPropGpu>, mut list: PathChunkList, mut next: u32,
+) {
+    let eye = PathEye { at: p.lens.eye, px: p.lens.sight().pixels, near: p.lens.near, coarser: 1.0f32, limit: p.cluster_error }
+    if s.props.is_empty() {
+        path_scene_scenery(p.scenery.clusters.view_of(), [], .None, [], eye, mut props, mut list, mut next)
+    } else {
+        let rows = s.props[0u64].actors.path_rows()
+        path_scene_scenery(p.scenery.clusters.view_of(), rows.view_of(), s.props[0u64].cuts, s.props[0u64].groups.view_of(), eye, mut props, mut list, mut next)
+    }
+}
+
+/// A picture without a running scene (movie frame, still or bake) retains
+/// the placement recipes so a device retry recreates the same rows.
+pub struct SceneryRecipes {
+    pub prototypes: Vec<art.Prototype>
+    pub groups: Vec<art.ClusterGroup>
+    pub offsets: Vec<[u32; 3]>
+    pub binding: u64
+}
+
+pub fn Picture.take_scenery(mut p: Picture, move fixed: art.FixedScenery, binding: u64) -> Result<(), str> {
+    let art.FixedScenery { base, pages, prototypes, groups, proxies } = move fixed
+    let offsets = insert_scenery_pages(mut base, pages.view_of(), binding)?
+    p.scenery = move base
+    p.still = move proxies
+    if !prototypes.is_empty() {
+        p.recipes.push(.Ok(SceneryRecipes { prototypes: move prototypes, groups: move groups, offsets: move offsets, binding }))
+    }
+    .Ok(())
+}

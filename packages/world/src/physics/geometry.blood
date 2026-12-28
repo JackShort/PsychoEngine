@@ -1026,10 +1026,13 @@ pub fn shape_bounds(shape: Shape, built: Built, p: pe_math.DVec3, q: pe_math.DQu
                 _ => Bounds.point(p)
             }
         }
-        .Convex { .. } | .Compound { .. } => {
+        .Cylinder { .. } | .Cone { .. } | .Convex { .. } | .Compound { .. } => {
             match built {
                 .Hulls { set } => set.bounds(p, q)
-                _ => Bounds.point(p)
+                _ => match shape.frustum() {
+                    .Some(f) => f.placed(q, p).bounds()
+                    .None => Bounds.point(p)
+                }
             }
         }
     }
@@ -1061,6 +1064,31 @@ pub fn shape_angular_travel(shape: Shape, built: Built, q: pe_math.DQuat, w: pe_
             std.f64.sqrt(pe_math.f64_max(pe_math.f64_max(s0, s1), pe_math.f64_max(s2, s3)))
         }
         _ => 0.0
+    }
+}
+
+@deterministic
+pub fn shape_bounds_in(shape: Shape, built: Built, p: pe_math.DVec3, q: pe_math.DQuat, plane: Option<Plane>) -> Bounds {
+    match plane {
+        .Some(pl) => planar_bounds(shape, p, q, pl)
+        .None => shape_bounds(shape, built, p, q)
+    }
+}
+
+@deterministic
+pub fn shape_swept_bounds_in(
+    shape: Shape,
+    built: Built,
+    p: pe_math.DVec3,
+    q: pe_math.DQuat,
+    d: pe_math.DVec3,
+    w: pe_math.DVec3,
+    center: pe_math.DVec3,
+    plane: Option<Plane>,
+) -> Bounds {
+    match plane {
+        .Some(pl) => planar_envelope(shape, p, q, d, w, center, pl)
+        .None => shape_swept_bounds(shape, built, p, q, d, w, center)
     }
 }
 
@@ -1180,7 +1208,7 @@ pub fn surface_contacts(shape: Shape, built: Built, p: pe_math.DVec3, q: pe_math
             }
         }
         .Mesh { .. } => {}
-        .Convex { .. } | .Compound { .. } => {
+        .Cylinder { .. } | .Cone { .. } | .Convex { .. } | .Compound { .. } => {
             if built is .Hulls { set } { set.on_ground(p, q, t, flat, margin, mut patch) }
         }
     }
@@ -1220,7 +1248,7 @@ pub fn shape_primitive(shape: Shape, p: pe_math.DVec3, q: pe_math.DQuat) -> Prim
             .Round { r: Round { a: p.sub(h), b: p.add(h), r: radius.to_f64() } }
         }
         .Box { half_extents } => .Poly { p: .Box { obb: Obb.new(p, q, vec3_d(half_extents)) } }
-        .Mesh { .. } | .Convex { .. } | .Compound { .. } => .Round { r: Round { a: p, b: p, r: 0.0 } }
+        .Mesh { .. } | .Cylinder { .. } | .Cone { .. } | .Convex { .. } | .Compound { .. } => .Round { r: Round { a: p, b: p, r: 0.0 } }
     }
 }
 
@@ -1338,6 +1366,20 @@ priv fn gather_mesh_contacts(
                 )
             }
         }
+    }
+}
+
+/// Narrow-phase pair contact generation with optional planar 2D dispatch (`geometry.rs::contacts_in`).
+@deterministic
+pub fn pair_contacts_in(
+    shape_a: Shape, built_a: Built, pa: pe_math.DVec3, qa: pe_math.DQuat,
+    shape_b: Shape, built_b: Built, pb: pe_math.DVec3, qb: pe_math.DQuat,
+    margin: f64,
+    plane: Option<Plane>,
+) -> Patch {
+    match plane {
+        .Some(pl) => planar_contacts(shape_a, pa, qa, shape_b, pb, qb, pl, margin)
+        .None => pair_contacts(shape_a, built_a, pa, qa, shape_b, built_b, pb, qb, margin)
     }
 }
 

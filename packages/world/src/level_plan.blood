@@ -3,7 +3,7 @@
 /// nobody names belongs to the level that begins.
 namespace world
 
-/// `game.play.levels`, as far as it says who belongs where.
+/// `game.play.levels`, as far as it says who belongs where (discrete scenes AND streamed cells).
 @derive(Eq, Show)
 pub struct LevelPlan {
     pub version: i64
@@ -14,6 +14,10 @@ pub struct LevelPlan {
     pub shared: Vec<str>
     /// Whether the levels are cells of one large world, which gives an entity to a level by its place.
     pub streamed: bool
+    /// Cell grid size in metres (`cells.size`) when authored, 0 if not a cell world.
+    pub cell_size: u32 = 0u32
+    /// Raw JSON of `cells` config when authored (for building `CellGrid` + `StreamConfig`).
+    pub cells_json: Option<str> = .None
 }
 
 @derive(Eq, Show)
@@ -23,6 +27,7 @@ pub struct LevelScene {
     pub tags: Vec<str>
     /// The camera that the level opens with. Without one it is the first that the level has.
     pub camera: Option<str>
+    pub terrain_json: Option<str> = .None
 }
 
 pub fn LevelPlan.clone_plan(p: LevelPlan) -> LevelPlan {
@@ -33,6 +38,7 @@ pub fn LevelPlan.clone_plan(p: LevelPlan) -> LevelPlan {
             id: s.id.clone()
             roots: s.roots.clone()
             tags: s.tags.clone()
+            terrain_json: match s.terrain_json { .Some(t) => .Some(t.clone()), .None => .None }
             camera: match s.camera { .Some(c) => .Some(c.clone()), .None => .None }
         })
     }
@@ -42,6 +48,8 @@ pub fn LevelPlan.clone_plan(p: LevelPlan) -> LevelPlan {
         scenes: move scenes
         shared: p.shared.clone()
         streamed: p.streamed
+        cell_size: p.cell_size
+        cells_json: match p.cells_json { .Some(s) => .Some(s.clone()), .None => .None }
     }
 }
 
@@ -58,15 +66,172 @@ fn read_level_plan(move f: Fields, mut issues: Vec<Issue>) -> LevelPlan {
     let scenes = f.members("scenes")
     for (id, v) in move scenes {
         let .Some(s) = Fields.of(move v, "${f.path}.scenes.${id}", mut f.found) else { continue }
-        p.scenes.push(LevelScene { id: move id, roots: s.texts("roots"), tags: s.texts("tags"), camera: s.maybe_text("camera") })
+        p.scenes.push(LevelScene { id: move id, roots: s.texts("roots"), tags: s.texts("tags"), camera: s.maybe_text("camera"),
+            terrain_json: match move s.maybe("terrain") { .Some(t) => .Some(t.encode()), .None => .None } })
         s.leave(mut f.found)
     }
-    if f.object("cells") is .Some(c) {
-        p.streamed = !(c.maybe("stream") is .None)
-        c.leave(mut f.found)
+    if f.maybe("cells") is .Some(cv) {
+        p.cells_json = .Some(cv.encode())
+        if cv.get_view("size") is .Some(sv) {
+            if sv.as_f64() is .Some(sz) && sz >= 8.0 { p.cell_size = sz.to_u32() }
+        }
+        p.streamed = !(cv.get_view("stream") is .None)
     }
     f.leave(mut issues)
     p
+}
+
+/// Builds a deterministic `CellGrid` (including `StreamConfig`, named origins, focus, extent,
+/// load/release radii, recenter threshold, and budgets) from `LevelPlan.cells_json`.
+pub fn LevelPlan.build_cell_grid(plan: LevelPlan) -> Result<Option<CellGrid>, str> {
+    let .Some(raw) = plan.cells_json else { return .Ok(.None) }
+    let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return .Err("invalid levels.cells JSON") }
+    if !v.is_object() { return .Err("levels.cells must be an object") }
+    let size_f = if v.get_view("size") is .Some(sv) { sv.as_f64() ?? 64.0 } else { 64.0 }
+    let size = size_f.to_u32()
+    let _ = valid_cell_size(size)?
+    let grid = CellGrid.new(size)
+    if v.get_view("focus") is .Some(fv) { if fv.as_str() is .Some(s) { grid.focus = .Some(move s) } }
+    if v.get_view("origins") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if values[i] is .List { items } && items.len() == 3u64 {
+                let x = (items[0u64].as_f64() ?? 0.0).to_i32()
+                let y = (items[1u64].as_f64() ?? 0.0).to_i32()
+                let z = (items[2u64].as_f64() ?? 0.0).to_i32()
+                grid.add_origin(keys[i].clone(), CellCoord { x, y, z })?
+            }
+        }
+    }
+    if v.get_view("stream") is .Some(sv) && sv.is_object() {
+        let cfg = StreamConfig.default()
+        if sv.get_view("load") is .Some(x) { if x.as_f64() is .Some(n) { cfg.load = .Some(n.to_f32()) } }
+        if sv.get_view("release") is .Some(x) { if x.as_f64() is .Some(n) { cfg.release = .Some(n.to_f32()) } }
+        if sv.get_view("recenter") is .Some(x) { if x.as_f64() is .Some(n) { cfg.recenter = .Some(n.to_u32()) } }
+        if sv.get_view("assign") is .Some(.Bool { value }) { cfg.assign = value }
+        if sv.get_view("focus") is .Some(.List { items }) {
+            for i in 0u64..items.len() { if items[i].as_str() is .Some(id) { cfg.focus.push(move id) } }
+        }
+        if sv.get_view("extent") is .Some(ev) && ev.is_object() {
+            if ev.get_view("min") is .Some(.List { items: lo }) && ev.get_view("max") is .Some(.List { items: hi }) {
+                if lo.len() == 3u64 && hi.len() == 3u64 {
+                    cfg.extent = .Some(StreamExtent {
+                        min: CellCoord {
+                            x: (lo[0u64].as_f64() ?? 0.0).to_i32()
+                            y: (lo[1u64].as_f64() ?? 0.0).to_i32()
+                            z: (lo[2u64].as_f64() ?? 0.0).to_i32()
+                        }
+                        max: CellCoord {
+                            x: (hi[0u64].as_f64() ?? 0.0).to_i32()
+                            y: (hi[1u64].as_f64() ?? 0.0).to_i32()
+                            z: (hi[2u64].as_f64() ?? 0.0).to_i32()
+                        }
+                    })
+                }
+            }
+        }
+        if sv.get_view("budget") is .Some(bv) && bv.is_object() {
+            if bv.get_view("maxLive") is .Some(x) { if x.as_f64() is .Some(n) { cfg.budget.max_live = n.to_u32() } }
+            if bv.get_view("loadsPerTick") is .Some(x) { if x.as_f64() is .Some(n) { cfg.budget.loads_per_tick = n.to_u32() } }
+            if bv.get_view("maxEntities") is .Some(x) { if x.as_f64() is .Some(n) { cfg.budget.max_entities = n.to_u32() } }
+            if bv.get_view("maxParked") is .Some(x) { if x.as_f64() is .Some(n) { cfg.budget.max_parked = n.to_u32() } }
+        }
+        if sv.get_view("far") is .Some(fv) && fv.is_object() {
+            if fv.get_view("cells") is .Some(x) { if x.as_f64() is .Some(n) { cfg.far.cells = n.to_u32() } }
+            if fv.get_view("standins") is .Some(x) { if x.as_f64() is .Some(n) { cfg.far.standins = n.to_u32() } }
+        }
+        cfg.validate(size)?
+        grid.stream = .Some(move cfg)
+    }
+    .Ok(.Some(move grid))
+}
+
+/// Resolves which entities belong to `resident_cells` (plus `plan.shared` roots) in a streamed
+/// cell world (`tests/e2e/levels_stream.py`). Entities are assigned by their root transform's cell
+/// coordinate when `cells.stream.assign` is true, or by explicit level origin / cell name.
+pub fn Project.stream_cell_entities(
+    p: Project,
+    plan: LevelPlan,
+    grid: CellGrid,
+    resident_cells: [CellCoord],
+) -> Result<Vec<u64>, str> {
+    let rows = p.stream_layout(plan, grid)?
+    .Ok(stream_resident_indices(rows.view_of(), resident_cells))
+}
+
+/// All children follow the same root and belong to its cell. Roots shared by
+/// levels have no home and must survive every residency change.
+@derive(Copy)
+pub struct StreamMember {
+    pub root: u64
+    pub home: Option<CellAddress>
+    pub mobile: bool
+}
+
+fn stream_resident_indices(rows: [StreamMember], cells: [CellCoord]) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for i in 0u64..rows.len() {
+        if rows[i].home is .Some(at) {
+            let live = for ci in 0u64..cells.len() {
+                if cells[ci] == at.cell { break true }
+            } else { false }
+            if !live { continue }
+        }
+        out.push(i)
+    }
+    move out
+}
+
+fn Project.stream_layout(p: Project, plan: LevelPlan, grid: CellGrid) -> Result<Vec<StreamMember>, str> {
+    let entities = p.scene.entities.view_of()
+    let places = std.Map.new<str, u64>()
+    for i in 0u64..entities.len() { let _ = places.insert(entities[i].id.clone(), i) }
+
+    let is_shared = Vec.filled<bool>(entities.len(), false)
+    for i in 0u64..plan.shared.len() {
+        if places.lookup(plan.shared[i]) is .Some(at) { is_shared[at] = true }
+    }
+    // Map explicit named scene roots/tags to their cell origin if declared in grid.origins
+    let root_cell: Vec<Option<CellCoord>> = Vec.with_capacity<Option<CellCoord>>(entities.len())
+    for _ in 0u64..entities.len() { root_cell.push(.None) }
+    for k in 0u64..plan.scenes.len() {
+        let sc = plan.scenes[k]
+        let .Some(coord) = grid.find_origin(sc.id) else { continue }
+        for ri in 0u64..sc.roots.len() {
+            if places.lookup(sc.roots[ri]) is .Some(at) { root_cell[at] = .Some(coord) }
+        }
+        for ei in 0u64..entities.len() {
+            if entities[ei].parent is .None && has_tag(entities[ei], sc.tags.view_of()) {
+                root_cell[ei] = .Some(coord)
+            }
+        }
+    }
+
+    let assign_by_pos = match grid.stream { .Some(sc) => sc.assign, .None => false }
+    let origin = grid.find_origin(plan.initial) ?? CellCoord.zero()
+    let out = Vec.with_capacity<StreamMember>(entities.len())
+    for i in 0u64..entities.len() {
+        // Walk up to root
+        let root = i
+        let steps: u64 = 0u64
+        while entities[root].parent is .Some(up) && steps <= entities.len() {
+            let .Some(next) = places.lookup(up) else { break }
+            root = next
+            steps += 1u64
+        }
+        let entity = entities[root]
+        let home: Option<CellAddress> = if is_shared[root] || entity.camera is .Some(_) {
+            .None
+        } else if root_cell[root] is .Some(named) {
+            .Some(CellAddress { cell: named, local: entity.transform.translation })
+        } else if assign_by_pos {
+            .Some(CellAddress.new(origin, entity.transform.translation, grid.size)?)
+        } else {
+            .Some(CellAddress { cell: origin, local: entity.transform.translation })
+        }
+        let mobile = entity.driver is .Some(_) || (entity.body is .Some(b) && !(b.kind is .Static))
+        out.push(StreamMember { root, home, mobile })
+    }
+    .Ok(move out)
 }
 
 /// The entities of the level that a project begins with, as places in `scene.entities`. The camera
@@ -117,7 +282,7 @@ pub fn Project.level_entities(p: Project, plan: LevelPlan, level: str) -> Result
 }
 
 /// The level of every entity, in the order of the scene. A shared one has an empty name.
-priv fn Project.level_owners(p: Project, plan: LevelPlan) -> Result<Vec<str>, str> {
+fn Project.level_owners(p: Project, plan: LevelPlan) -> Result<Vec<str>, str> {
     let has_initial = false
     let names_fit = true
     for i in 0u64..plan.scenes.len() {
@@ -195,13 +360,13 @@ priv fn give_root(entities: [Entity], mut owners: Vec<str>, mut owned: Vec<bool>
     .Ok(())
 }
 
-priv fn has_tag(e: Entity, tags: [str]) -> bool {
+fn has_tag(e: Entity, tags: [str]) -> bool {
     for i in 0u64..e.tags.len() {
         for k in 0u64..tags.len() { if e.tags[i] == tags[k] { return true } }
     }
     false
 }
 
-priv fn is_level_label(s: str) -> bool {
+fn is_level_label(s: str) -> bool {
     valid_id(s) && s != "constructor" && s != "prototype" && s != "__proto__"
 }

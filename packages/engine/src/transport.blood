@@ -51,11 +51,21 @@ pub fn decode_framed_line(buffer: [u8]) -> Result<Option<(str, u64)>, EngineFaul
 /// Handles one versioned daemon envelope (`{"api":1,"id":...,"actor":...,"schema":...,"op":...,"args":{...}}`)
 /// against `svc`, matching `transport.rs::handle` 1:1.
 pub fn handle_daemon_envelope(mut svc: EngineService, raw_json: str) -> str needs { Errands } {
+    handle_daemon_envelope_with(mut svc, raw_json,
+        |mut s: EngineService, op: str, args: str| -> Result<str, EngineFault> { s.run(op, args) })
+}
+
+/// Hosted calls obey the same actor, schema, API and correlation checks.
+pub fn handle_daemon_envelope_with(
+    mut svc: EngineService, raw_json: str,
+    dispatch: |mut EngineService, str, str| -> Result<str, EngineFault>,
+) -> str {
     let req = match parse_json_obj(raw_json) {
         .Ok(v) => move v
         .Err(_) => return "{\"error\":\"invalid envelope\"}"
     }
-    let schema = registry_schema_digest()
+    svc.plugins.prepare_catalog()
+    let schema = svc.plugins.catalog_digest()
     let id_json = match j_field_json(req, "id") { .Some(s) => s, .None => "null" }
 
     let api = match j_opt_u64(req, "api", 0u64) { .Ok(v) => v, .Err(_) => 0u64 }
@@ -70,7 +80,7 @@ pub fn handle_daemon_envelope(mut svc: EngineService, raw_json: str) -> str need
         .Err(EngineFault.new("invalid_request", "local service actor mismatch"))
     } else {
         let schema_ok = match j_opt_str(req, "schema") {
-            .Some(s) => s == schema
+            .Some(s) => s == schema || s == registry_schema_digest()
             .None => true
         }
         if !schema_ok {
@@ -79,7 +89,7 @@ pub fn handle_daemon_envelope(mut svc: EngineService, raw_json: str) -> str need
             .Err(EngineFault.new("invalid_request", "missing op"))
         } else {
             let args_json = match j_field_json(req, "args") { .Some(a) => a, .None => "{}" }
-            svc.run(op_name, args_json)
+            dispatch(mut svc, op_name, args_json)
         }
     }
 

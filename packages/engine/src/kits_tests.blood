@@ -1,4 +1,5 @@
-/// Kits, with those that come with the engine and with small ones made here.
+/// Kits, with all 6 Pure-Venom kits (`saves`, `inventory`, `quest`, `dialogue`, `actions`, `cadence` + `rhythm`),
+/// live Pure-Venom `kit.generate` execution via `pe-script`, migrations, and manifest safety checks.
 namespace engine
 
 fn kit_text(name: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("kits/${name}.json") catch { _ => "{}" } }
@@ -138,7 +139,7 @@ test "a kit that is not whole, or wants too much, is refused" {
 }
 
 test "a kit is read from a file of the project's folder" {
-    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, ShaderCompiler.Unavailable, Errands.Folder(words()) } {
         ended_well(reads_a_kit_file())
     }
 }
@@ -158,4 +159,142 @@ fn reads_a_kit_file() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, pe
     assert done.contains("\"id\":\"cells\"") && done.contains(request_hash(kit)) && head_of(svc) != head
     assert folder_asks(mut svc, "kit.apply", ask) == done
     end_service(mut svc, db)
+}
+
+test "all 6 Pure-Venom kits apply, inspect, bundle, upgrade and remove cleanly" {
+    provide { std.sys.SystemFs } {
+        let .Some((svc, sid)) = yard_service() else { assert false; return }
+        let order: [str; 7] = [
+            "saves/1.1.0",
+            "inventory/1.0.0",
+            "quest/1.0.0",
+            "dialogue/1.0.0",
+            "actions/1.0.0",
+            "cadence/rhythm",
+            "cadence/1.0.0",
+        ]
+        for i in 0u64..order.len() {
+            let text = kit_text(order[i])
+            assert text.len() > 20u64
+            assert changed_with(mut svc, sid, "{\"op\":\"kit.apply\",\"manifest\":${text}}")
+        }
+        let listed = read_with(mut svc, sid, "kit.list", "")
+        for id in ["saves", "inventory", "quest", "dialogue", "actions", "rhythm", "cadence"] {
+            assert listed.contains("\"${id}\"")
+            let desc = read_with(mut svc, sid, "kit.describe", ",\"id\":\"${id}\"")
+            assert desc.contains("\"id\":\"${id}\"")
+        }
+        let bundle = read_with(mut svc, sid, "kit.bundle", ",\"id\":\"cadence\"")
+        assert bundle.contains("\"id\":\"cadence\"") && bundle.contains("\"id\":\"rhythm\"")
+
+        // Upgrade cadence 1.0.0 -> 2.0.0 cleanly
+        assert changed_with(mut svc, sid, "{\"op\":\"kit.apply\",\"manifest\":${kit_text("cadence/2.0.0")}}")
+        assert read_with(mut svc, sid, "kit.describe", ",\"id\":\"cadence\"").contains("\"version\":\"2.0.0\"")
+
+        // Remove all 7 in reverse dependency order
+        for id in ["cadence", "rhythm", "actions", "dialogue", "quest", "inventory", "saves"] {
+            assert changed_with(mut svc, sid, "{\"op\":\"kit.remove\",\"id\":\"${id}\"}")
+        }
+        let empty_list = read_with(mut svc, sid, "kit.list", "")
+        assert !empty_list.contains("\"cadence\"") && !empty_list.contains("\"saves\"")
+    }
+}
+
+test "kit.generate compiles and executes Pure-Venom cadence line generator live via pe-script" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw } {
+        let .Some((svc, sid)) = yard_service() else { assert false; return }
+        assert changed_with(mut svc, sid, "{\"op\":\"kit.apply\",\"manifest\":${kit_text("cadence/rhythm")}}")
+        assert changed_with(mut svc, sid, "{\"op\":\"kit.apply\",\"manifest\":${kit_text("cadence/1.0.0")}}")
+        // Add an origin entity to verify `entities` selection + `scene.read`
+        assert changed_with(mut svc, sid, "{\"op\":\"create\",\"id\":\"anchor\",\"components\":{\"Transform\":{\"translation\":[10.0,5.0,-4.0]}}}")
+        let rev_before = head_of(svc)
+        let p_before = match svc.store.read_revision(rev_before) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+        let base_entities = p_before.scene.entities.len()
+
+        // 1. Default params (count=3, space=1.5 around [0,2,0])
+        let out1_str = match svc.kit_generate("{\"session\":\"${sid}\",\"id\":\"cadence\",\"generator\":\"line\"}") {
+            .Ok(s) => s
+            .Err(f) => { std.test.assert_eq("cadence_default_err", f.message, ""); return }
+        }
+        let out1 = match parse_json_obj(out1_str) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        assert (j_opt_str(out1, "id") ?? "") == "cadence"
+        assert (j_opt_str(out1, "version") ?? "") == "1.0.0"
+        assert (j_opt_str(out1, "generator") ?? "") == "line"
+        assert !j_opt_bool(out1, "committed", true)
+        assert out1_str.contains("\"signal-0\"") && out1_str.contains("\"signal-1\"") && out1_str.contains("\"signal-2\"")
+        assert out1_str.contains("\"entities\":${base_entities + 3u64}")
+        // Verify source revision was NOT mutated by preview
+        assert head_of(svc) == rev_before
+
+        // 2. Custom params + selected entity origin (`anchor` at [10, 5, -4])
+        let out2_str = match svc.kit_generate("{\"session\":\"${sid}\",\"id\":\"cadence\",\"generator\":\"line\",\"params\":{\"count\":4,\"space\":2.0},\"entities\":[\"anchor\"]}") {
+            .Ok(s) => s
+            .Err(f) => { std.test.assert_eq("cadence_anchor_err", f.message, ""); return }
+        }
+        assert out2_str.contains("\"signal-0\"") && out2_str.contains("\"signal-3\"")
+        assert out2_str.contains("\"at\":[7,5,-4]") || out2_str.contains("\"at\":[7.0,5.0,-4.0]")
+        assert out2_str.contains("\"at\":[13,5,-4]") || out2_str.contains("\"at\":[13.0,5.0,-4.0]")
+        assert out2_str.contains("\"entities\":${base_entities + 4u64}")
+
+        // 3. Commit the generated ops via `scene.patch`, then upgrade cadence 1.0.0 -> 2.0.0
+        //    and verify cadence.Clock.ticks migrated to cadence.Clock.elapsed on every generated signal!
+        let out2 = match parse_json_obj(out2_str) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let ops_json = match j_field_json(out2, "ops") { .Some(s) => s, .None => { assert false; return } }
+        let patch_req = "{\"session\":\"${sid}\",\"base\":\"${rev_before}\",\"requestKey\":\"apply-line\",\"ops\":${ops_json}}"
+        assert svc.call("scene.patch", patch_req) is .Ok(_)
+        assert changed_with(mut svc, sid, "{\"op\":\"kit.apply\",\"manifest\":${kit_text("cadence/2.0.0")}}")
+        let p_v2 = match svc.store.read_revision(head_of(svc)) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+        let scene_file = "scenes/${p_v2.game.scene}.scene.json"
+        let scene_text = file_text_of(p_v2.files, scene_file)
+        assert scene_text.contains("\"signal-0\"") && scene_text.contains("\"signal-3\"")
+        let sig0_driver = value_at(p_v2.files, scene_file, "entities/signal-0/components/Driver")
+        let sig3_driver = value_at(p_v2.files, scene_file, "entities/signal-3/components/Driver")
+        assert sig0_driver.contains("\"elapsed\":0") && sig3_driver.contains("\"elapsed\":0") && !scene_text.contains("\"ticks\"")
+
+        // 4. Previewing `cadence` 2.0.0 `line` while `signal-0..3` already exist catches the ID collision;
+        //    after clearing `signal-0..3`, executing `cadence` 2.0.0 generator succeeds cleanly!
+        assert svc.kit_generate("{\"session\":\"${sid}\",\"id\":\"cadence\",\"generator\":\"line\",\"params\":{\"count\":2,\"space\":1.0}}") is .Err(_)
+        assert changed_with(mut svc, sid, "{\"op\":\"remove\",\"entity\":\"signal-0\"},{\"op\":\"remove\",\"entity\":\"signal-1\"},{\"op\":\"remove\",\"entity\":\"signal-2\"},{\"op\":\"remove\",\"entity\":\"signal-3\"}")
+        let out3 = match svc.kit_generate("{\"session\":\"${sid}\",\"id\":\"cadence\",\"generator\":\"line\",\"params\":{\"count\":2,\"space\":1.0}}") {
+            .Ok(s) => s
+            .Err(f) => { std.test.assert_eq("cadence_v2_err", f.message, ""); return }
+        }
+        assert out3.contains("\"version\":\"2.0.0\"") && out3.contains("\"signal-0\"") && out3.contains("\"signal-1\"")
+
+        // 5. Reject invalid params (`count: 0` violates minimum 1), unknown generator, and missing entity
+        assert svc.kit_generate("{\"session\":\"${sid}\",\"id\":\"cadence\",\"generator\":\"line\",\"params\":{\"count\":0}}") is .Err(_)
+        assert svc.kit_generate("{\"session\":\"${sid}\",\"id\":\"cadence\",\"generator\":\"missing\"}") is .Err(_)
+        assert svc.kit_generate("{\"session\":\"${sid}\",\"id\":\"cadence\",\"generator\":\"line\",\"entities\":[\"no-such\"]}") is .Err(_)
+    }
+}
+
+test "kit.generate refuses disallowed operations and confined generator sources" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw } {
+        let .Some((svc, sid)) = yard_service() else { assert false; return }
+        // A generator that tries to smuggle a `script.set` op must be blocked by the allowlist!
+        let smug_src = "pub fn step(_state: str, _input: str) -> Result<str, str> { .Ok(\"{\\\"ops\\\":[{\\\"op\\\":\\\"script.set\\\",\\\"id\\\":\\\"hack\\\",\\\"source\\\":\\\"pub fn step(s: str, _i: str) -> Result<str, str> { .Ok(s) }\\\"}]}\") }"
+        let smug_kit = "{\"id\":\"smug\",\"version\":\"1.0.0\",\"engineApi\":1,\"targets\":[\"headless\",\"web\"],\"permissions\":[\"scene.stage\"],\"license\":\"Test\",\"generators\":{\"bad\":{\"params\":{\"type\":\"object\"},\"source\":${kit_json_str(smug_src)}}}}"
+        assert changed_with(mut svc, sid, "{\"op\":\"kit.apply\",\"manifest\":${smug_kit}}")
+        let err_smug = match svc.kit_generate("{\"session\":\"${sid}\",\"id\":\"smug\",\"generator\":\"bad\"}") {
+            .Ok(_) => ""
+            .Err(f) => f.message.clone()
+        }
+        assert err_smug.contains("unsupported generator operation")
+
+        // Without `scene.read`, passing `entities` is refused
+        let err_read = match svc.kit_generate("{\"session\":\"${sid}\",\"id\":\"smug\",\"generator\":\"bad\",\"entities\":[\"camera\"]}") {
+            .Ok(_) => ""
+            .Err(f) => f.message.clone()
+        }
+        assert err_read.contains("scene.read")
+
+        // A generator touching `std.sys.Fs` is refused at install time by static confinement
+        let bad_conf = "{\"id\":\"evil\",\"version\":\"1.0.0\",\"engineApi\":1,\"targets\":[\"headless\",\"web\"],\"permissions\":[\"scene.stage\"],\"license\":\"Test\",\"generators\":{\"steal\":{\"params\":{\"type\":\"object\"},\"source\":\"pub fn step(_s: str, _i: str) -> Result<str, str> { let _ = std.sys.Fs.read_text(\\\"/etc/passwd\\\"); .Ok(\\\"{}\\\") }\"}}}"
+        let h_conf = head_of(svc)
+        let bad_patch = "{\"session\":\"${sid}\",\"base\":\"${h_conf}\",\"requestKey\":\"bad-conf\",\"ops\":[{\"op\":\"kit.apply\",\"manifest\":${bad_conf}}]}"
+        match svc.call("scene.patch", bad_patch) {
+            .Ok(_) => assert false
+            .Err(f) => assert f.code == "invalid_patch" && f.detail_json.contains("\"code\":\"confinement_denied\"")
+        }
+    }
 }

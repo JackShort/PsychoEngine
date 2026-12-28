@@ -1,0 +1,1358 @@
+/// Animated rig bindings (`poseBinding`), controlled skeleton evaluation, bone/socket world queries,
+/// and posed hit regions for 60 Hz deterministic gameplay simulation.
+///
+/// Exact 1:1 pure-Venom port of `origin/main:crates/world/src/visual/bones/asset.rs`,
+/// `crates/world/src/physics/animated.rs`, `crates/world/src/visual/evaluator/motion.rs` (`aim`,
+/// `solve`, `controlled_staged`), and `crates/world/src/visual/film.rs` (`Joint::apply`, `shown`).
+/// Zero capabilities (`caps: []`), zero `std.Unsafe`, zero FFI, Wasm32-clean, `@deterministic`.
+namespace world
+
+pub const POSE_BINDING_FIELD: str = "poseBinding"
+
+// ---------------------------------------------------------------------------
+// Little-Endian Binary & Math Helpers
+// ---------------------------------------------------------------------------
+
+priv fn anim_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+priv fn anim_read_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1u64].to_u32() << 8u32)
+        | (bytes[at + 2u64].to_u32() << 16u32)
+        | (bytes[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn anim_encode_keys_bytes(keys: [RigKey]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(keys.len() * 20u64)
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        anim_push_u32_le(mut out, k.time.to_bits())
+        anim_push_u32_le(mut out, k.value[0u64].to_bits())
+        anim_push_u32_le(mut out, k.value[1u64].to_bits())
+        anim_push_u32_le(mut out, k.value[2u64].to_bits())
+        anim_push_u32_le(mut out, k.value[3u64].to_bits())
+    }
+    out
+}
+
+priv fn anim_decode_keys_bytes(bytes: [u8]) -> Result<Vec<RigKey>, str> {
+    if bytes.len() % 20u64 != 0u64 {
+        return .Err("poseBinding keys byte length must be a multiple of 20")
+    }
+    let n = bytes.len() / 20u64
+    let out = Vec.with_capacity<RigKey>(n)
+    for i in 0u64..n {
+        let off = i * 20u64
+        out.push(RigKey {
+            time: std.f32.from_bits(anim_read_u32_le(bytes, off))
+            value: [
+                std.f32.from_bits(anim_read_u32_le(bytes, off + 4u64)),
+                std.f32.from_bits(anim_read_u32_le(bytes, off + 8u64)),
+                std.f32.from_bits(anim_read_u32_le(bytes, off + 12u64)),
+                std.f32.from_bits(anim_read_u32_le(bytes, off + 16u64)),
+            ]
+        })
+    }
+    .Ok(move out)
+}
+
+priv fn anim_encode_u32_bytes(words: [u32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(words.len() * 4u64)
+    for i in 0u64..words.len() { anim_push_u32_le(mut out, words[i]) }
+    out
+}
+
+priv fn anim_decode_u32_bytes(bytes: [u8]) -> Result<Vec<u32>, str> {
+    if bytes.len() % 4u64 != 0u64 {
+        return .Err("poseBinding packed byte length must be a multiple of 4")
+    }
+    let n = bytes.len() / 4u64
+    let out = Vec.with_capacity<u32>(n)
+    for i in 0u64..n { out.push(anim_read_u32_le(bytes, i * 4u64)) }
+    .Ok(move out)
+}
+
+@deterministic
+fn anim_mat4_inverse(m: pe_math.Mat4) -> pe_math.Mat4 {
+    let m3 = pe_math.Mat3.from_cols(m.x_axis.truncate(), m.y_axis.truncate(), m.z_axis.truncate())
+    let inv3 = m3.inverse()
+    let t = m.w_axis.truncate()
+    let nt = inv3.mul_vec3(t).neg()
+    pe_math.Mat4 {
+        x_axis: pe_math.Vec4.new(inv3.x_axis.x, inv3.x_axis.y, inv3.x_axis.z, 0.0f32)
+        y_axis: pe_math.Vec4.new(inv3.y_axis.x, inv3.y_axis.y, inv3.y_axis.z, 0.0f32)
+        z_axis: pe_math.Vec4.new(inv3.z_axis.x, inv3.z_axis.y, inv3.z_axis.z, 0.0f32)
+        w_axis: pe_math.Vec4.new(nt.x, nt.y, nt.z, 1.0f32)
+    }
+}
+
+@deterministic
+fn anim_mat4_is_finite(m: pe_math.Mat4) -> bool {
+    m.x_axis.is_finite() && m.y_axis.is_finite() && m.z_axis.is_finite() && m.w_axis.is_finite()
+}
+
+@deterministic
+fn anim_angle_from_dot(dot: f32) -> f32 {
+    let c = pe_math.f32_clamp(dot, -1.0f32, 1.0f32)
+    let s = std.f32.sqrt(pe_math.f32_max(1.0f32 - c * c, 0.0f32))
+    std.f32.atan2(s, c)
+}
+
+/// Shortest-arc unit quaternion turning unit vector `from` onto unit vector `to`
+/// (exact 1:1 equivalent of `glam::Quat::from_rotation_arc`).
+@deterministic
+fn anim_quat_from_rotation_arc(from: pe_math.Vec3, to: pe_math.Vec3) -> pe_math.Quat {
+    let one_minus_eps = 1.0f32 - 2.0f32 * 1.1920929e-7f32
+    let dot = from.dot(to)
+    if dot > one_minus_eps {
+        return pe_math.Quat.identity()
+    }
+    if dot < -one_minus_eps {
+        let ax = if std.f32.abs(from.x) < 0.9f32 { pe_math.Vec3.unit_x() } else { pe_math.Vec3.unit_y() }
+        let ortho = from.cross(ax).normalize()
+        return pe_math.Quat.from_axis_angle(ortho, 3.14159265f32)
+    }
+    let c = from.cross(to)
+    pe_math.Quat.from_xyzw(c.x, c.y, c.z, 1.0f32 + dot).normalize()
+}
+
+@deterministic
+priv fn anim_standing(b: BoneTrs) -> pe_math.Mat4 {
+    pe_math.Mat4.from_scale_rotation_translation(
+        pe_math.Vec3.from_array(b.scale),
+        pe_math.Quat.from_xyzw(b.rotation[0u64], b.rotation[1u64], b.rotation[2u64], b.rotation[3u64]).normalize(),
+        pe_math.Vec3.from_array(b.translation),
+    )
+}
+
+@deterministic
+fn anim_try_normalize(v: pe_math.Vec3) -> Option<pe_math.Vec3> {
+    let lsq = v.length_squared()
+    if lsq > 1e-12f32 && std.f32.is_finite(lsq) {
+        let inv = 1.0f32 / std.f32.sqrt(lsq)
+        .Some(v.scale(inv))
+    } else {
+        .None
+    }
+}
+
+@deterministic
+priv fn anim_any_orthonormal(v: pe_math.Vec3) -> pe_math.Vec3 {
+    let alt = if std.f32.abs(v.x) < 0.9f32 { pe_math.Vec3.unit_x() } else { pe_math.Vec3.unit_y() }
+    v.cross(alt).normalize()
+}
+
+// ---------------------------------------------------------------------------
+// Pose Binding Identity, Encoding & Decoding (`visual/bones/asset.rs`)
+// ---------------------------------------------------------------------------
+
+/// Converts a 64-hex BLAKE3 meshId into eight little-endian 32-bit words (`bones/asset.rs::words`).
+pub fn pose_binding_mesh_words(mesh_id: str) -> Result<[u32; 8], str> {
+    let bytes = pe_codec.hex_decode(mesh_id) catch { _ => return .Err("meshId must be 64 lowercase hex characters") }
+    if bytes.len() != 32u64 || pe_codec.hex_encode(bytes.view_of()) != mesh_id {
+        return .Err("meshId must be 64 lowercase hex characters")
+    }
+    let out = [0u32; 8]
+    for i in 0u64..8u64 {
+        let w: u32 = bytes[i * 4u64].to_u32()
+            | (bytes[i * 4u64 + 1u64].to_u32() << 8u32)
+            | (bytes[i * 4u64 + 2u64].to_u32() << 16u32)
+            | (bytes[i * 4u64 + 3u64].to_u32() << 24u32)
+        out[i] = w
+    }
+    .Ok(out)
+}
+
+/// Deterministic 64-hex BLAKE3 identity of a rig + animation keys/packed curves + correction matrix.
+pub fn rig_identity(
+    rig: Rig,
+    keys: [RigKey],
+    packed: [u32],
+    correction: Option<[f32; 16]>,
+) -> str {
+    let kbytes = anim_encode_keys_bytes(keys)
+    let kdig = pe_codec.digest(kbytes.view_of())
+    let jb = JsonBuf.with_capacity(512u64)
+    jb.push_byte(91u8)
+    jb.push_str(if !packed.is_empty() { "rig-v2" } else { "rig-v1" })
+    jb.push_byte(44u8)
+    jb.push_raw(rig.to_json())
+    jb.push_byte(44u8)
+    match correction {
+        .Some(c) => {
+            jb.push_byte(91u8)
+            for i in 0u64..16u64 {
+                if i > 0u64 { jb.push_byte(44u8) }
+                jb.push_f32(c[i])
+            }
+            jb.push_byte(93u8)
+        }
+        .None => jb.push_raw("null")
+    }
+    jb.push_byte(44u8)
+    if !packed.is_empty() {
+        let pbytes = anim_encode_u32_bytes(packed)
+        let pdig = pe_codec.digest(pbytes.view_of())
+        jb.push_byte(91u8)
+        jb.push_str(kdig)
+        jb.push_byte(44u8)
+        jb.push_str(pdig)
+        jb.push_byte(93u8)
+    } else {
+        jb.push_str(kdig)
+    }
+    jb.push_byte(93u8)
+    let text = jb.into_str()
+    let tb: [u8] = text
+    pe_codec.digest(tb)
+}
+
+/// Encodes a model's rig, keys, optional packed curves, and correction into the canonical
+/// `settings.poseBinding` JSON object (`visual/bones/asset.rs::encode_packed`).
+pub fn encode_pose_binding_json(
+    source_digest: str,
+    mesh_id: str,
+    rig_id_opt: Option<str>,
+    rig: Rig,
+    keys: [RigKey],
+    packed: [u32],
+    correction: Option<[f32; 16]>,
+) -> Result<str, str> {
+    if rig.fault(keys, packed) is .Some(why) { return .Err(why) }
+    let rig_id = match rig_id_opt {
+        .Some(rid) if rid.len() == 64u64 => rid
+        _ => rig_identity(rig, keys, packed, correction)
+    }
+    let rig_json = rig.to_json()
+    let rig_bytes: [u8] = rig_json
+    let rig_b64 = pe_codec.base64_encode(rig_bytes)
+    let kbytes = anim_encode_keys_bytes(keys)
+    let keys_b64 = if !kbytes.is_empty() { pe_codec.base64_encode(kbytes.view_of()) } else { "" }
+    let pbytes = anim_encode_u32_bytes(packed)
+    let packed_b64 = if !pbytes.is_empty() { pe_codec.base64_encode(pbytes.view_of()) } else { "" }
+    let version = if !packed.is_empty() { 2u32 } else { 1u32 }
+
+    let jb = JsonBuf.with_capacity(256u64 + rig_b64.len() + keys_b64.len() + packed_b64.len())
+    jb.push_raw("{\"version\":")
+    jb.push_u32(version)
+    jb.push_raw(",\"sourceDigest\":")
+    jb.push_str(source_digest)
+    jb.push_raw(",\"meshId\":")
+    jb.push_str(mesh_id)
+    jb.push_raw(",\"rigId\":")
+    jb.push_str(rig_id)
+    if correction is .Some(c) {
+        jb.push_raw(",\"correction\":[")
+        for i in 0u64..16u64 {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_f32(c[i])
+        }
+        jb.push_byte(93u8)
+    }
+    jb.push_raw(",\"rig\":")
+    jb.push_str(rig_b64)
+    if !keys_b64.is_empty() {
+        jb.push_raw(",\"keys\":")
+        jb.push_str(keys_b64)
+    }
+    if !packed_b64.is_empty() {
+        jb.push_raw(",\"packed\":")
+        jb.push_str(packed_b64)
+    }
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+// ---------------------------------------------------------------------------
+// Bound Asset & Animated Catalog Data Structures
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct RigSocket {
+    pub node: str
+    pub offset: [f32; 3]
+    pub rotation: [f32; 4]
+}
+
+pub fn RigSocket.clone_socket(s: RigSocket) -> RigSocket {
+    RigSocket { node: s.node.clone(), offset: s.offset, rotation: s.rotation }
+}
+
+pub struct BoundAsset {
+    pub source_digest: str
+    pub mesh_id: str
+    pub rig_id: str
+    pub rig: Rig
+    pub tracks: RigTracks
+    pub correction: Option<pe_math.Mat4>
+    pub sockets: pe_codec.SortedMap<RigSocket>
+    pub roles: pe_codec.SortedMap<u64>
+}
+
+priv fn clone_rig(r: Rig) -> Rig {
+    let nodes = Vec.with_capacity<RigNode>(r.nodes.len())
+    for i in 0u64..r.nodes.len() {
+        let n = r.nodes[i]
+        nodes.push(RigNode { name: n.name.clone(), parent: n.parent, rest: n.rest, matrix: n.matrix })
+    }
+    let skins = Vec.with_capacity<RigSkin>(r.skins.len())
+    for i in 0u64..r.skins.len() {
+        let s = r.skins[i]
+        let js = Vec.with_capacity<u64>(s.joints.len())
+        for k in 0u64..s.joints.len() { js.push(s.joints[k]) }
+        let inv = Vec.with_capacity<pe_math.Mat4>(s.inverse.len())
+        for k in 0u64..s.inverse.len() { inv.push(s.inverse[k]) }
+        skins.push(RigSkin { joints: move js, inverse: move inv })
+    }
+    let clips = Vec.with_capacity<RigClip>(r.clips.len())
+    for i in 0u64..r.clips.len() {
+        let c = r.clips[i]
+        let chs = Vec.with_capacity<RigChannel>(c.channels.len())
+        for k in 0u64..c.channels.len() { chs.push(c.channels[k]) }
+        clips.push(RigClip { name: c.name.clone(), length: c.length, channels: move chs })
+    }
+    let packed = Vec.with_capacity<[u32; 2]>(r.packed.len())
+    for i in 0u64..r.packed.len() { packed.push(r.packed[i]) }
+    let morphs = Vec.with_capacity<MorphRow>(r.morphs.len())
+    for i in 0u64..r.morphs.len() {
+        let m = r.morphs[i]
+        let ts = Vec.with_capacity<MorphTarget>(m.targets.len())
+        for k in 0u64..m.targets.len() {
+            ts.push(MorphTarget { name: m.targets[k].name.clone(), weight: m.targets[k].weight, wrinkle: m.targets[k].wrinkle })
+        }
+        morphs.push(MorphRow { node: m.node, targets: move ts })
+    }
+    Rig { nodes: move nodes, skins: move skins, clips: move clips, packed: move packed, morphs: move morphs }
+}
+
+priv fn clone_tracks(t: RigTracks) -> RigTracks {
+    let exact = Vec.with_capacity<RigKey>(t.exact.len())
+    for i in 0u64..t.exact.len() { exact.push(t.exact[i]) }
+    let packed = Vec.with_capacity<u32>(t.packed.len())
+    for i in 0u64..t.packed.len() { packed.push(t.packed[i]) }
+    RigTracks { exact: move exact, packed: move packed }
+}
+
+pub fn BoundAsset.clone_asset(b: BoundAsset) -> BoundAsset {
+    let sockets = pe_codec.SortedMap.new<RigSocket>()
+    for i in 0u64..b.sockets.len() {
+        if b.sockets.key_at(i) is .Some(k) && b.sockets.val_at_view(i) is .Some(v) {
+            let _ = sockets.insert(k.to_owned(), v.clone_socket())
+        }
+    }
+    let roles = pe_codec.SortedMap.new<u64>()
+    for i in 0u64..b.roles.len() {
+        if b.roles.key_at(i) is .Some(k) && b.roles.val_at_view(i) is .Some(v) {
+            let _ = roles.insert(k.to_owned(), v + 0u64)
+        }
+    }
+    BoundAsset {
+        source_digest: b.source_digest.clone()
+        mesh_id: b.mesh_id.clone()
+        rig_id: b.rig_id.clone()
+        rig: clone_rig(b.rig)
+        tracks: clone_tracks(b.tracks)
+        correction: b.correction
+        sockets: move sockets
+        roles: move roles
+    }
+}
+
+/// Decodes a `settings.poseBinding` JSON object into a validated `BoundAsset`.
+pub fn decode_pose_binding(binding: std.json.Value) -> Result<BoundAsset, str> {
+    if !binding.is_object() { return .Err("poseBinding must be an object") }
+    let source_digest = match binding.get_view("sourceDigest") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let mesh_id = match binding.get_view("meshId") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let rig_id = match binding.get_view("rigId") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let rig_b64 = match binding.get_view("rig") { .Some(v) => v.as_str() ?? "", .None => "" }
+    if rig_b64.is_empty() || rig_b64 == "pinned" {
+        return .Err("poseBinding missing encoded rig payload")
+    }
+    let rig_bytes = pe_codec.base64_decode(rig_b64) catch {
+        _ => return .Err("poseBinding has invalid base64 rig payload")
+    }
+    let rig_text = std.text.from_utf8_slice(rig_bytes.view_of()) catch {
+        _ => return .Err("poseBinding rig payload is not valid UTF-8")
+    }
+    let issues = Vec.new<Issue>()
+    let .Some(f) = Fields.of_text(rig_text, "poseBinding.rig", mut issues) else {
+        return .Err("poseBinding rig payload is not valid JSON")
+    }
+    let rig = Rig.read(move f, mut issues)
+    if !issues.is_empty() {
+        return .Err("poseBinding.rig: ${issues[0u64].message}")
+    }
+    let keys = Vec.new<RigKey>()
+    if binding.get_view("keys") is .Some(.Str { value: kb64 }) && !kb64.is_empty() {
+        let kraw = pe_codec.base64_decode(kb64) catch {
+            _ => return .Err("poseBinding has invalid base64 keys payload")
+        }
+        keys = anim_decode_keys_bytes(kraw.view_of())?
+    }
+    let packed = Vec.new<u32>()
+    if binding.get_view("packed") is .Some(.Str { value: pb64 }) && !pb64.is_empty() {
+        let praw = pe_codec.base64_decode(pb64) catch {
+            _ => return .Err("poseBinding has invalid base64 packed payload")
+        }
+        packed = anim_decode_u32_bytes(praw.view_of())?
+    }
+    let correction: Option<pe_math.Mat4> = match binding.get_view("correction") {
+        .Some(.List { items }) if items.len() == 16u64 => {
+            let arr = [0.0f32; 16]
+            for i in 0u64..16u64 { arr[i] = (items[i].as_f64() ?? 0.0).to_f32() }
+            let m = pe_math.Mat4.from_cols_array(arr)
+            if anim_mat4_is_finite(m) { .Some(m) } else { .None }
+        }
+        _ => .None
+    }
+    if rig.fault(keys.view_of(), packed.view_of()) is .Some(why) {
+        return .Err("poseBinding rig invalid: ${why}")
+    }
+    .Ok(BoundAsset {
+        source_digest: move source_digest
+        mesh_id: move mesh_id
+        rig_id: move rig_id
+        rig: move rig
+        tracks: RigTracks { exact: move keys, packed: move packed }
+        correction
+        sockets: pe_codec.SortedMap.new<RigSocket>()
+        roles: pe_codec.SortedMap.new<u64>()
+    })
+}
+
+/// Returns sorted unique node names from a `poseBinding` JSON object (`bones/asset.rs::node_names`).
+pub fn pose_binding_node_names(binding: std.json.Value) -> Result<Vec<str>, str> {
+    let ba = decode_pose_binding(binding)?
+    let seen = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..ba.rig.nodes.len() {
+        let nm = ba.rig.nodes[i].name
+        if !nm.is_empty() { let _ = seen.insert(nm.clone(), true) }
+    }
+    .Ok(seen.keys_cloned())
+}
+
+pub struct ActorModel {
+    pub asset_id: str
+    pub default_clip: Option<str>
+    pub speed: f32
+    pub looping: bool
+    pub visual_translation: [f32; 3]
+    pub visual_rotation: [f32; 4]
+    pub visual_scale: [f32; 3]
+    pub visual_size: [f32; 3]
+}
+
+pub fn ActorModel.clone_model(m: ActorModel) -> ActorModel {
+    ActorModel {
+        asset_id: m.asset_id.clone()
+        default_clip: match m.default_clip { .Some(c) => .Some(c.clone()), .None => .None }
+        speed: m.speed
+        looping: m.looping
+        visual_translation: m.visual_translation
+        visual_rotation: m.visual_rotation
+        visual_scale: m.visual_scale
+        visual_size: m.visual_size
+    }
+}
+
+/// Runtime catalog of all pose-bound model assets and actor-to-model links in a `Project`.
+/// Never serialized in `Arcade.append_snapshot_json` (purely derived from immutable `Project` data).
+pub struct AnimatedCatalog {
+    pub assets: pe_codec.SortedMap<BoundAsset>
+    pub actors: pe_codec.SortedMap<ActorModel>
+}
+
+pub fn AnimatedCatalog.empty() -> AnimatedCatalog {
+    AnimatedCatalog {
+        assets: pe_codec.SortedMap.new<BoundAsset>()
+        actors: pe_codec.SortedMap.new<ActorModel>()
+    }
+}
+
+pub fn AnimatedCatalog.is_empty(c: AnimatedCatalog) -> bool {
+    c.assets.is_empty() || c.actors.is_empty()
+}
+
+pub fn AnimatedCatalog.clone_catalog(c: AnimatedCatalog) -> AnimatedCatalog {
+    let assets = pe_codec.SortedMap.new<BoundAsset>()
+    for i in 0u64..c.assets.len() {
+        if c.assets.key_at(i) is .Some(k) && c.assets.val_at_view(i) is .Some(v) {
+            let _ = assets.insert(k.to_owned(), v.clone_asset())
+        }
+    }
+    let actors = pe_codec.SortedMap.new<ActorModel>()
+    for i in 0u64..c.actors.len() {
+        if c.actors.key_at(i) is .Some(k) && c.actors.val_at_view(i) is .Some(v) {
+            let _ = actors.insert(k.to_owned(), v.clone_model())
+        }
+    }
+    AnimatedCatalog { assets: move assets, actors: move actors }
+}
+
+priv fn parse_asset_sockets(settings_v: std.json.Value) -> pe_codec.SortedMap<RigSocket> {
+    let out = pe_codec.SortedMap.new<RigSocket>()
+    if settings_v.get_view("sockets") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let sv = values[i]
+            let node = match sv.get_view("node") { .Some(nv) => nv.as_str() ?? "", .None => "" }
+            if node.is_empty() { continue }
+            let offset = seq_json_f32_3(sv, "offset", [0.0f32, 0.0f32, 0.0f32])
+            let rotation: [f32; 4] = match sv.get_view("rotation") {
+                .Some(.List { items }) if items.len() == 4u64 => [
+                    (items[0u64].as_f64() ?? 0.0).to_f32(),
+                    (items[1u64].as_f64() ?? 0.0).to_f32(),
+                    (items[2u64].as_f64() ?? 0.0).to_f32(),
+                    (items[3u64].as_f64() ?? 1.0).to_f32(),
+                ]
+                _ => IDENTITY_QUAT
+            }
+            let _ = out.insert(keys[i].clone(), RigSocket { node: move node, offset, rotation })
+        }
+    }
+    out
+}
+
+priv fn parse_asset_roles(settings_v: std.json.Value) -> pe_codec.SortedMap<u64> {
+    let out = pe_codec.SortedMap.new<u64>()
+    if settings_v.get_view("character") is .Some(cv) {
+        if cv.get_view("skeleton") is .Some(sv) {
+            if sv.get_view("roles") is .Some(.Object { keys, values }) {
+                for i in 0u64..keys.len() {
+                    if values[i].as_f64() is .Some(n) && n >= 0.0 {
+                        let _ = out.insert(keys[i].clone(), n.to_u64())
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Builds an `AnimatedCatalog` from `project.assets` (`poseBinding`) and `project.scene.entities`.
+pub fn AnimatedCatalog.from_project(project: Project) -> AnimatedCatalog {
+    let cat = AnimatedCatalog.empty()
+    for i in 0u64..project.assets.len() {
+        if project.assets.key_at(i) is .Some(aid) && project.assets.val_at_view(i) is .Some(asset) {
+            if asset.settings.is_empty() || !asset.settings.contains(POSE_BINDING_FIELD) {
+                continue
+            }
+            let .Ok(sv) = json_parse(asset.settings) else { continue }
+            let .Some(pb) = sv.get_view(POSE_BINDING_FIELD) else { continue }
+            if decode_pose_binding(pb.to_owned()) is .Ok(ba) {
+                ba.sockets = parse_asset_sockets(sv)
+                ba.roles = parse_asset_roles(sv)
+                let _ = cat.assets.insert(aid.to_owned(), move ba)
+            }
+        }
+    }
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        if e.visual is .Some(v) {
+            if v.asset is .Some(aid) && cat.assets.contains(aid) {
+                let _ = cat.actors.insert(e.id.clone(), ActorModel {
+                    asset_id: aid.clone()
+                    default_clip: match v.clip { .Some(c) => .Some(c.clone()), .None => .None }
+                    speed: v.speed
+                    looping: v.looping
+                    visual_translation: v.translation
+                    visual_rotation: v.rotation
+                    visual_scale: v.scale
+                    visual_size: v.size
+                })
+            }
+        }
+    }
+    cat
+}
+
+/// Resolves a rig node label (`#N`, `role:<role>`, or unambiguous node name) on `actor_id`'s bound rig.
+pub fn AnimatedCatalog.resolve_bone_index(cat: AnimatedCatalog, actor_id: str, label: str) -> Option<u64> {
+    let .Some(am) = cat.actors.get_view(actor_id) else { return .None }
+    let .Some(ba) = cat.assets.get_view(am.asset_id) else { return .None }
+    ba.resolve_node(label)
+}
+
+pub fn AnimatedCatalog.asset_id_of(cat: AnimatedCatalog, actor_id: str) -> Option<str> {
+    match cat.actors.get_view(actor_id) {
+        .Some(am) => .Some(am.asset_id.clone())
+        .None => .None
+    }
+}
+
+pub fn BoundAsset.resolve_node(ba: BoundAsset, label: str) -> Option<u64> {
+    if label.starts_with("role:") {
+        let rname = label[5u64..label.len()]
+        if ba.roles.get_view(rname) is .Some(idx) {
+            if idx < ba.rig.nodes.len() { return .Some(idx + 0u64) }
+        }
+        return .None
+    }
+    ba.rig.node(label)
+}
+
+// ---------------------------------------------------------------------------
+// Controlled Skeleton Evaluation (`motion.rs::controlled_staged`, `film.rs`)
+// ---------------------------------------------------------------------------
+
+fn apply_staged_joint(j: StagedJoint, mut locals: Vec<BoneTrs>) -> bool {
+    let idx = j.node.to_u64()
+    if !(j.weight > 0.0f32) || idx >= locals.len() { return false }
+    let w = pe_math.f32_clamp(j.weight, 0.0f32, 1.0f32)
+    let dst = locals[idx]
+    if j.translation is .Some(v) {
+        let a = pe_math.Vec3.from_array(dst.translation)
+        let b = pe_math.Vec3.from_array(v)
+        dst.translation = if j.additive {
+            a.add(b.scale(w)).to_array()
+        } else {
+            a.lerp(b, w).to_array()
+        }
+    }
+    if j.rotation is .Some(v) {
+        let a = pe_math.Quat.from_xyzw(dst.rotation[0u64], dst.rotation[1u64], dst.rotation[2u64], dst.rotation[3u64]).normalize()
+        let b = pe_math.Quat.from_xyzw(v[0u64], v[1u64], v[2u64], v[3u64]).normalize()
+        let rq = if j.additive {
+            a.mul_quat(pe_math.Quat.identity().slerp(b, w))
+        } else {
+            a.slerp(b, w)
+        }.normalize()
+        dst.rotation = [rq.x, rq.y, rq.z, rq.w]
+    }
+    if j.scale is .Some(v) {
+        let a = pe_math.Vec3.from_array(dst.scale)
+        let b = pe_math.Vec3.from_array(v)
+        let target = if j.additive { pe_math.Vec3.new(a.x * b.x, a.y * b.y, a.z * b.z) } else { b }
+        dst.scale = a.lerp(target, w).to_array()
+    }
+    locals[idx] = dst
+    true
+}
+
+@deterministic
+fn compose_rig_world(rig: Rig, locals: [BoneTrs], from: u64, mut world_out: Vec<pe_math.Mat4>) {
+    let n = rig.nodes.len()
+    if world_out.len() < n {
+        world_out.clear()
+        for _ in 0u64..n { world_out.push(pe_math.Mat4.identity()) }
+    }
+    let start = if from < n { from } else { n }
+    for i in start..n {
+        let own = rig.nodes[i].matrix ?? anim_standing(locals[i])
+        world_out[i] = match rig.nodes[i].parent {
+            .Some(up) => world_out[up].mul_mat4(own)
+            .None => own
+        }
+    }
+}
+
+fn node_in_subtree(rig: Rig, node: u64, mask_root: u64) -> bool {
+    let cur: Option<u64> = .Some(node)
+    while cur is .Some(idx) {
+        if idx == mask_root { return true }
+        cur = rig.nodes[idx].parent
+    }
+    false
+}
+
+/// Shortest swing in parent space preserving authored twist (`motion.rs::Rig::aim`).
+@deterministic
+fn rig_aim_node(
+    rig: Rig,
+    mut locals: Vec<BoneTrs>,
+    mut rig_world: Vec<pe_math.Mat4>,
+    i: u64,
+    axis: pe_math.Vec3,
+    target_rig: pe_math.Vec3,
+    weight: f32,
+    limit: f32,
+) -> bool {
+    if i >= rig.nodes.len() || rig.nodes[i].matrix is .Some(_) { return false }
+    let local = locals[i]
+    let parent_w = match rig.nodes[i].parent {
+        .Some(j) => rig_world[j]
+        .None => pe_math.Mat4.identity()
+    }
+    let to_raw = anim_mat4_inverse(parent_w).transform_point3(target_rig).sub(pe_math.Vec3.from_array(local.translation))
+    let q = pe_math.Quat.from_xyzw(local.rotation[0u64], local.rotation[1u64], local.rotation[2u64], local.rotation[3u64]).normalize()
+    let scaled_axis = pe_math.Vec3.new(local.scale[0u64] * axis.x, local.scale[1u64] * axis.y, local.scale[2u64] * axis.z)
+    let from_raw = q.mul_vec3(scaled_axis)
+    let .Some(from) = anim_try_normalize(from_raw) else { return false }
+    let .Some(to) = anim_try_normalize(to_raw) else { return false }
+    let delta = anim_quat_from_rotation_arc(from, to)
+    let angle = anim_angle_from_dot(from.dot(to))
+    if angle > 1e-6f32 {
+        let fraction = weight * pe_math.f32_min(limit / angle, 1.0f32)
+        let rq = pe_math.Quat.identity().slerp(delta, fraction).mul_quat(q).normalize()
+        locals[i].rotation = [rq.x, rq.y, rq.z, rq.w]
+        compose_rig_world(rig, locals.view_of(), i, mut rig_world)
+    }
+    true
+}
+
+/// Shared by hit regions, support contacts and the displayed skeleton.
+@deterministic
+fn rig_solve_nodes(
+    rig: Rig, mut locals: Vec<BoneTrs>, mut rig_world: Vec<pe_math.Mat4>, chain: LimbTarget,
+    inverse_model: pe_math.Mat4, i: u64, j: u64, k: u64,
+) -> bool {
+    if rig.nodes[j].parent != .Some(i) || rig.nodes[k].parent != .Some(j) { return false }
+    if rig.nodes[i].matrix is .Some(_) || rig.nodes[j].matrix is .Some(_) || rig.nodes[k].matrix is .Some(_) {
+        return false
+    }
+    let a = rig_world[i].w_axis.truncate()
+    let b = rig_world[j].w_axis.truncate()
+    let c = rig_world[k].w_axis.truncate()
+    let len1 = b.sub(a).length()
+    let len2 = c.sub(b).length()
+    let goal = inverse_model.transform_point3(pe_math.Vec3.from_array(chain.target))
+    if !goal.is_finite() || !std.f32.is_finite(len1) || !std.f32.is_finite(len2) || pe_math.f32_min(len1, len2) < 1e-7f32 {
+        return false
+    }
+    let direction = match anim_try_normalize(goal.sub(a)) {
+        .Some(d) => d
+        .None => match anim_try_normalize(c.sub(a)) { .Some(d2) => d2, .None => pe_math.Vec3.unit_x() }
+    }
+    let reach = pe_math.f32_clamp(goal.sub(a).length(), pe_math.f32_max(std.f32.abs(len1 - len2), 1e-7f32), len1 + len2)
+    let pole = match chain.pole {
+        .Some(p) => inverse_model.transform_point3(pe_math.Vec3.from_array(p))
+        .None => b
+    }
+    let p_a = pole.sub(a)
+    let p_proj = p_a.sub(direction.scale(p_a.dot(direction)))
+    let side = match anim_try_normalize(p_proj) {
+        .Some(s) => s
+        .None => {
+            let b_a = b.sub(a)
+            let b_proj = b_a.sub(direction.scale(b_a.dot(direction)))
+            match anim_try_normalize(b_proj) { .Some(s2) => s2, .None => anim_any_orthonormal(direction) }
+        }
+    }
+    let x = (len1 * len1 - len2 * len2 + reach * reach) / (2.0f32 * reach)
+    let h = std.f32.sqrt(pe_math.f32_max(len1 * len1 - x * x, 0.0f32))
+    let elbow = a.add(direction.scale(x)).add(side.scale(h))
+    let wrist = a.add(direction.scale(reach))
+    let saved_i = locals[i]
+    let saved_j = locals[j]
+    let first = pe_math.Vec3.from_array(locals[j].translation)
+    let second = pe_math.Vec3.from_array(locals[k].translation)
+    let pi = 3.14159265f32
+    let solved = rig_aim_node(rig, mut locals, mut rig_world, i, first, elbow, 1.0f32, pi)
+        && rig_aim_node(rig, mut locals, mut rig_world, j, second, wrist, 1.0f32, pi)
+    if !solved || chain.weight < 1.0f32 {
+        let w = if solved { pe_math.f32_clamp(chain.weight, 0.0f32, 1.0f32) } else { 0.0f32 }
+        locals[i] = BoneTrs.lerp(saved_i, locals[i], w)
+        locals[j] = BoneTrs.lerp(saved_j, locals[j], w)
+        compose_rig_world(rig, locals.view_of(), i, mut rig_world)
+    }
+    solved
+}
+
+/// Evaluates `model_mat` and rig-space node world matrices for `pose` on `ba`, folding
+/// `pose.animation` and `pose.staged` (cutscene pose) without mutating `pose`.
+@deterministic
+pub fn BoundAsset.evaluate_nodes(
+    ba: BoundAsset,
+    am: ActorModel,
+    pose: ActorPose,
+) -> (pe_math.Mat4, Vec<pe_math.Mat4>) {
+    let actor_m = pe_math.Mat4.from_scale_rotation_translation(
+        pe_math.Vec3.from_array(pose.at.scale),
+        pe_math.Quat.from_xyzw(pose.at.rotation[0u64], pose.at.rotation[1u64], pose.at.rotation[2u64], pose.at.rotation[3u64]).normalize(),
+        pe_math.Vec3.from_array(pose.at.translation),
+    )
+    let vis_m = pe_math.Mat4.from_scale_rotation_translation(
+        pe_math.Vec3.from_array(am.visual_scale),
+        pe_math.Quat.from_xyzw(am.visual_rotation[0u64], am.visual_rotation[1u64], am.visual_rotation[2u64], am.visual_rotation[3u64]).normalize(),
+        pe_math.Vec3.from_array(am.visual_translation),
+    )
+    let fit_m = vis_m.mul_mat4(pe_math.Mat4.from_scale(pe_math.Vec3.from_array(am.visual_size)))
+    let base_m = actor_m.mul_mat4(fit_m)
+    let model_mat = match ba.correction {
+        .Some(c) => base_m.mul_mat4(c)
+        .None => base_m
+    }
+
+    let shown = pose.sample(pose, pose.seconds, 1.0f32)
+    let repeat = am.looping
+    if shown.animation is .Some(current) {
+        let anim = current.clone()
+        if anim.locomotion is .Some(gait) { repeat = gait.looping }
+        if !ba.roles.is_empty() { ba.resolve_controls(mut anim) }
+        shown.animation = .Some(move anim)
+    }
+
+    let clip_name: Option<str> = match pose.clip {
+        .Some(c) if !c.is_empty() => .Some(c.clone())
+        _ => match am.default_clip { .Some(c) if !c.is_empty() => .Some(c.clone()), _ => .None }
+    }
+    let clip_idx: Option<u64> = match clip_name {
+        .Some(nm) => ba.rig.clip(nm)
+        .None => .None
+    }
+
+    let seconds = rig_clock(ba.rig, clip_idx, shown.seconds, am.speed, repeat)
+    let sampled = ba.rig.pose(ba.tracks, clip_idx, seconds, repeat)
+    let _ = sampled.controlled(ba.rig, ba.tracks, shown, model_mat, am.speed, am.looping)
+    (model_mat, move sampled.nodes)
+}
+
+/// Bindings may name semantic roles. The shared sampler takes node names or
+/// explicit indices so duplicate imported names remain unambiguous.
+priv fn BoundAsset.role_label(ba: BoundAsset, name: str) -> str {
+    if name.starts_with("role:") && ba.resolve_node(name) is .Some(id) { return "#${id}" }
+    name.clone()
+}
+
+priv fn BoundAsset.resolve_controls(ba: BoundAsset, mut a: Animation) {
+    for i in 0u64..a.layers.len() {
+        if a.layers[i].mask is .Some(name) { a.layers[i].mask = .Some(ba.role_label(name)) }
+    }
+    for i in 0u64..a.look.len() { a.look[i].node = ba.role_label(a.look[i].node) }
+    for i in 0u64..a.ik.len() {
+        a.ik[i].root = ba.role_label(a.ik[i].root)
+        a.ik[i].joint = ba.role_label(a.ik[i].joint)
+        a.ik[i].end = ba.role_label(a.ik[i].end)
+    }
+    for i in 0u64..a.fbik.len() {
+        for j in 0u64..a.fbik[i].chain.len() { a.fbik[i].chain[j] = ba.role_label(a.fbik[i].chain[j]) }
+    }
+    for i in 0u64..a.constraints.len() {
+        a.constraints[i].node = ba.role_label(a.constraints[i].node)
+        a.constraints[i].target = ba.role_label(a.constraints[i].target)
+    }
+}
+
+@deterministic
+priv fn mat4_to_bone_transform(world_m: pe_math.Mat4, visible: bool, socket: bool) -> BoneTransform {
+    let (_, rot, tr) = world_m.to_scale_rotation_translation()
+    let rq = rot.normalize()
+    BoneTransform {
+        translation: zero3([tr.x, tr.y, tr.z])
+        rotation: zero4([rq.x, rq.y, rq.z, rq.w])
+        matrix: world_m.to_cols_array()
+        visible
+        socket
+    }
+}
+
+/// Evaluates the world-space `BoneTransform` of `bone_label` (node, `#index`, `role:...`, or socket)
+/// on `actor_id` at the current tick's `poses`.
+pub fn AnimatedCatalog.bone_world(
+    cat: AnimatedCatalog,
+    actor_id: str,
+    bone_label: str,
+    poses: Poses,
+) -> Option<BoneTransform> {
+    let .Some(pose) = poses.get_view(actor_id) else { return .None }
+    let .Some(am) = cat.actors.get_view(actor_id) else { return .None }
+    let .Some(ba) = cat.assets.get_view(am.asset_id) else { return .None }
+    let (model_mat, rig_world) = ba.evaluate_nodes(am, pose)
+    if ba.sockets.get_view(bone_label) is .Some(sock) {
+        let .Some(ni) = ba.resolve_node(sock.node) else { return .None }
+        let sock_m = pe_math.Mat4.from_scale_rotation_translation(
+            pe_math.Vec3.one(),
+            pe_math.Quat.from_array(sock.rotation).normalize(),
+            pe_math.Vec3.from_array(sock.offset),
+        )
+        let world_m = model_mat.mul_mat4(rig_world[ni]).mul_mat4(sock_m)
+        return .Some(mat4_to_bone_transform(world_m, pose.visible, true))
+    }
+    let .Some(ni) = ba.resolve_node(bone_label) else { return .None }
+    let world_m = model_mat.mul_mat4(rig_world[ni])
+    .Some(mat4_to_bone_transform(world_m, pose.visible, false))
+}
+
+@deterministic
+priv fn scale_hit_shape(s: Shape, sc: pe_math.Vec3) -> Shape {
+    let sx = pe_math.f32_max(std.f32.abs(sc.x), 1e-4f32)
+    let sy = pe_math.f32_max(std.f32.abs(sc.y), 1e-4f32)
+    let sz = pe_math.f32_max(std.f32.abs(sc.z), 1e-4f32)
+    let smax = pe_math.f32_max(sx, pe_math.f32_max(sy, sz))
+    match s {
+        .Sphere { radius } => .Sphere { radius: radius * smax }
+        .Box { half_extents } => .Box { half_extents: [half_extents[0u64] * sx, half_extents[1u64] * sy, half_extents[2u64] * sz] }
+        .Capsule { radius, half_height } => .Capsule { radius: radius * pe_math.f32_max(sx, sz), half_height: half_height * sy }
+        .Cylinder { radius, half_height, center, axis } => .Cylinder {
+            radius: radius * pe_math.f32_max(sx, sz)
+            half_height: half_height * sy
+            center: [center[0u64] * sx, center[1u64] * sy, center[2u64] * sz]
+            axis
+        }
+        _ => s.clone_shape()
+    }
+}
+
+priv fn pose_link_regions(
+    cat: AnimatedCatalog,
+    link: HitRegionLink,
+    poses: Poses,
+) -> Option<ActorRegions> {
+    let .Some(pose) = poses.get_view(link.actor) else { return .None }
+    if !pose.visible { return .None }
+    let has_bound = match cat.actors.get_view(link.actor) {
+        .Some(am) => cat.assets.contains(am.asset_id)
+        .None => false
+    }
+    let out = Vec.with_capacity<PosedHitRegion>(link.regions.len())
+    if has_bound {
+        let .Some(am) = cat.actors.get_view(link.actor) else { return .None }
+        let .Some(ba) = cat.assets.get_view(am.asset_id) else { return .None }
+        let (model_mat, rig_world) = ba.evaluate_nodes(am, pose)
+        for ri in 0u64..link.regions.len() {
+            let r = link.regions[ri]
+            let bone_m_opt: Option<pe_math.Mat4> = if ba.sockets.get_view(r.bone) is .Some(sock) {
+                match ba.resolve_node(sock.node) {
+                    .Some(ni) => {
+                        let sock_m = pe_math.Mat4.from_scale_rotation_translation(
+                            pe_math.Vec3.one(),
+                            pe_math.Quat.from_array(sock.rotation).normalize(),
+                            pe_math.Vec3.from_array(sock.offset),
+                        )
+                        .Some(model_mat.mul_mat4(rig_world[ni]).mul_mat4(sock_m))
+                    }
+                    .None => .None
+                }
+            } else {
+                match ba.resolve_node(r.bone) {
+                    .Some(ni) => .Some(model_mat.mul_mat4(rig_world[ni]))
+                    .None => .None
+                }
+            }
+            let .Some(bone_m) = bone_m_opt else { continue }
+            let (bsc, brot, btr) = bone_m.to_scale_rotation_translation()
+            let bq = brot.normalize()
+            let off_v = pe_math.Vec3.from_array(r.offset)
+            let world_pos = if r.inherit_scale {
+                bone_m.transform_point3(off_v)
+            } else {
+                btr.add(bq.mul_vec3(off_v))
+            }
+            let rq = bq.mul_quat(pe_math.Quat.from_array(r.rotation).normalize()).normalize()
+            let surf: Option<str> = match r.surface {
+                .Some(s) => .Some(s.clone())
+                .None => match link.surface { .Some(ls) => .Some(ls.clone()), .None => .None }
+            }
+            let shape = if r.inherit_scale { scale_hit_shape(r.shape, bsc) } else { r.shape.clone_shape() }
+            out.push(PosedHitRegion {
+                name: r.name.clone()
+                bone: r.bone.clone()
+                surface: move surf
+                layer: r.layer ?? link.layer
+                translation: zero3([world_pos.x, world_pos.y, world_pos.z])
+                rotation: zero4([rq.x, rq.y, rq.z, rq.w])
+                shape: move shape
+            })
+        }
+    } else {
+        // Unbound actor fallback (root transform)
+        let q = quat_d(pose.at.rotation)
+        let rt = vec3_d(pose.at.translation)
+        for ri in 0u64..link.regions.len() {
+            let r = link.regions[ri]
+            let pos = arr_f32(rt.add(q.mul_vec3(vec3_d(r.offset))))
+            let rot = rotation_snap(q.mul_quat(quat_d(r.rotation)).normalize())
+            let surf: Option<str> = match r.surface {
+                .Some(s) => .Some(s.clone())
+                .None => match link.surface { .Some(ls) => .Some(ls.clone()), .None => .None }
+            }
+            out.push(PosedHitRegion {
+                name: r.name.clone()
+                bone: r.bone.clone()
+                surface: move surf
+                layer: r.layer ?? link.layer
+                translation: pos
+                rotation: rot
+                shape: r.shape.clone_shape()
+            })
+        }
+    }
+    .Some(ActorRegions { actor: link.actor.clone(), replace_body: link.replace_body, regions: move out })
+}
+
+/// Evaluates posed hit regions for a single `actor_id` (for `{"type":"hitRegions","actor":...}`).
+pub fn AnimatedCatalog.actor_hit_regions(
+    cat: AnimatedCatalog,
+    actor_id: str,
+    physics: Physics,
+    poses: Poses,
+) -> Vec<PosedHitRegion> {
+    for i in 0u64..physics.config.hit_regions.len() {
+        if physics.config.hit_regions[i].actor == actor_id {
+            if pose_link_regions(cat, physics.config.hit_regions[i], poses) is .Some(ar) {
+                return ar.regions
+            }
+            return Vec.new<PosedHitRegion>()
+        }
+    }
+    Vec.new<PosedHitRegion>()
+}
+
+/// Validates that every configured `game.play.physics.hitRegions` link resolves to an actor
+/// and that every non-`"root"` bone resolves on a model carrying a valid `poseBinding`
+/// (`origin/main:crates/world/src/physics.rs::check_hit_regions` + `animated.rs::Catalog::prepare`).
+pub fn check_hit_regions(project: Project) -> Result<(), str> {
+    let .Some(play) = project.game.play else { return .Ok(()) }
+    if play.physics.hit_regions.is_empty() { return .Ok(()) }
+    let cat = AnimatedCatalog.from_project(project)
+    for li in 0u64..play.physics.hit_regions.len() {
+        let link = play.physics.hit_regions[li]
+        let found_ent: Option<u64> = .None
+        for ei in 0u64..project.scene.entities.len() {
+            if project.scene.entities[ei].id == link.actor {
+                found_ent = .Some(ei)
+                break
+            }
+        }
+        let .Some(ei) = found_ent else {
+            return .Err("hitRegions.${link.actor}: unknown actor '${link.actor}'")
+        }
+        let ent = project.scene.entities[ei]
+        let asset_id_opt: Option<str> = match ent.visual {
+            .Some(v) => match v.asset {
+                .Some(aid) if !aid.is_empty() => .Some(aid.clone())
+                _ => .None
+            }
+            .None => .None
+        }
+        let bound_opt: Option<str> = match asset_id_opt {
+            .Some(aid) => {
+                if cat.assets.contains(aid) {
+                    .Some(aid)
+                } else {
+                    // Check if the asset exists and had a corrupt poseBinding
+                    if project.assets.get_view(aid) is .Some(asset) {
+                        if !asset.settings.is_empty() && asset.settings.contains(POSE_BINDING_FIELD) {
+                            if json_parse(asset.settings) is .Ok(sv) {
+                                if sv.get_view(POSE_BINDING_FIELD) is .Some(pb) {
+                                    if decode_pose_binding(pb.to_owned()) is .Err(why) {
+                                        return .Err("hitRegions.${link.actor}: model ${aid}: ${why}")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .None
+                }
+            }
+            .None => .None
+        }
+        if bound_opt is .Some(aid) {
+            let .Some(ba) = cat.assets.get_view(aid) else { continue }
+            if ent.visual is .Some(v) {
+                if v.clip is .Some(cname) && !cname.is_empty() && ba.rig.clip(cname) is .None {
+                    return .Err("hitRegions.${link.actor}: model ${aid} has no clip ${cname}")
+                }
+            }
+            for ri in 0u64..link.regions.len() {
+                let r = link.regions[ri]
+                let ok = if ba.sockets.get_view(r.bone) is .Some(sock) {
+                    ba.resolve_node(sock.node) is .Some(_)
+                } else {
+                    ba.resolve_node(r.bone) is .Some(_)
+                }
+                if !ok {
+                    return .Err("hitRegions.${link.actor}: model ${aid} has no bone ${r.bone}")
+                }
+            }
+        } else {
+            for ri in 0u64..link.regions.len() {
+                let r = link.regions[ri]
+                if r.bone != "root" {
+                    return .Err("hitRegions.${link.actor}: bone \"${r.bone}\" requires a pose binding (run plugin.animation.bind on the actor's model, or import or replace it with rebind: true) or use bone \"root\"")
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Evaluates posed hit regions for all configured `physics.config.hit_regions` links.
+pub fn AnimatedCatalog.active_hit_regions(
+    cat: AnimatedCatalog,
+    physics: Physics,
+    poses: Poses,
+) -> Vec<ActorRegions> {
+    let out = Vec.with_capacity<ActorRegions>(physics.config.hit_regions.len())
+    for i in 0u64..physics.config.hit_regions.len() {
+        if pose_link_regions(cat, physics.config.hit_regions[i], poses) is .Some(ar) {
+            out.push(move ar)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Canonical JSON Encoders for `bone` & `hitRegions` Query Results
+// ---------------------------------------------------------------------------
+
+pub fn encode_bone_transform_json(bt: Option<BoneTransform>) -> str {
+    let .Some(b) = bt else { return "null" }
+    let jb = JsonBuf.with_capacity(256u64)
+    jb.push_raw("{\"translation\":")
+    jb.push_f32_3(b.translation)
+    jb.push_raw(",\"rotation\":")
+    jb.push_f32_4(b.rotation)
+    jb.push_raw(",\"matrix\":[")
+    for i in 0u64..16u64 {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_f32(zero_f32(b.matrix[i]))
+    }
+    jb.push_raw("],\"visible\":")
+    jb.push_bool(b.visible)
+    jb.push_raw(",\"socket\":")
+    jb.push_bool(b.socket)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+pub fn encode_posed_hit_regions_json(regions: [PosedHitRegion]) -> str {
+    let jb = JsonBuf.with_capacity(64u64 + regions.len() * 192u64)
+    jb.push_byte(91u8)
+    for i in 0u64..regions.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let r = regions[i]
+        jb.push_raw("{\"name\":")
+        jb.push_str(r.name)
+        jb.push_raw(",\"bone\":")
+        jb.push_str(r.bone)
+        if r.surface is .Some(sf) {
+            jb.push_raw(",\"surface\":")
+            jb.push_str(sf)
+        }
+        jb.push_raw(",\"layer\":")
+        jb.push_u32(r.layer)
+        jb.push_raw(",\"translation\":")
+        jb.push_f32_3(r.translation)
+        jb.push_raw(",\"rotation\":")
+        jb.push_f32_4(r.rotation)
+        jb.push_raw(",\"shape\":")
+        push_shape_json(mut jb, r.shape)
+        jb.push_byte(125u8)
+    }
+    jb.push_byte(93u8)
+    jb.into_str()
+}
+
+// ---------------------------------------------------------------------------
+// Unit & End-to-End Parity Tests (`animated-regions-export.mjs` 1:1 coverage)
+// ---------------------------------------------------------------------------
+
+priv fn test_bend_arm_rig(elbow_name: str, turn: f32) -> (Rig, Vec<RigKey>) {
+    let rig = Rig.none()
+    rig.nodes.push(RigNode {
+        name: "root"
+        parent: .None
+        rest: BoneTrs { translation: [0.0f32, 0.0f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], scale: [1.0f32, 1.0f32, 1.0f32] }
+        matrix: .None
+    })
+    rig.nodes.push(RigNode {
+        name: elbow_name.clone()
+        parent: .Some(0u64)
+        rest: BoneTrs { translation: [0.0f32, 1.0f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], scale: [1.0f32, 1.0f32, 1.0f32] }
+        matrix: .None
+    })
+    // Bend elbow from 0 deg at t=0 to `turn * 90 deg` around +X at t=0.5s (moves local +Y [0,0.75,0] toward +Z when turn > 0!)
+    let half = turn * 0.7853981633974483f32
+    let sx = std.f32.sin(half)
+    let cx = std.f32.cos(half)
+    let keys = Vec.new<RigKey>()
+    keys.push(RigKey { time: 0.0f32, value: [0.0f32, 0.0f32, 0.0f32, 1.0f32] })
+    keys.push(RigKey { time: 0.5f32, value: [sx, 0.0f32, 0.0f32, cx] })
+    let chs = Vec.new<RigChannel>()
+    chs.push(RigChannel { node: 1u64, path: .Rotation, curve: .Linear, first: 0u64, count: 2u64 })
+    rig.clips.push(RigClip { name: "bend", length: 0.5f32, channels: move chs })
+    (move rig, move keys)
+}
+
+priv fn test_arm_asset_json(elbow_name: str, turn: f32) -> str {
+    let (rig, keys) = test_bend_arm_rig(elbow_name, turn)
+    let digest = pe_codec.digest_str("arm:${elbow_name}:${turn}")
+    let rig_id = rig_identity(rig, keys.view_of(), [], .None)
+    let pin = match encode_pose_binding_json(digest, digest, .Some(rig_id), rig, keys.view_of(), [], .None) {
+        .Ok(j) => move j
+        .Err(_) => "{}"
+    }
+    "{\"digest\":\"${digest}\",\"format\":\"model\",\"source\":\"assets/data/${digest}.model\",\"license\":\"CC0\",\"author\":\"Test\",\"distribute\":true,\"bytes\":64,\"settings\":{\"visual\":true,\"poseBinding\":${pin}}}"
+}
+
+test "animated: poseBinding encode/decode round-trip and check_hit_regions validation" {
+    let (rig, keys) = test_bend_arm_rig("elbow", 1.0f32)
+    let digest = pe_codec.digest_str("roundtrip-arm")
+    let rig_id = rig_identity(rig, keys.view_of(), [], .None)
+    let .Ok(pin_json) = encode_pose_binding_json(digest, digest, .Some(rig_id.clone()), rig, keys.view_of(), [], .None) else {
+        assert false; return
+    }
+    let .Ok(pin_val) = json_parse(pin_json) else { assert false; return }
+    let .Ok(ba) = decode_pose_binding(pin_val.clone()) else { assert false; return }
+    assert ba.mesh_id == digest && ba.rig_id == rig_id && ba.rig.nodes.len() == 2u64 && ba.tracks.exact.len() == 2u64
+    let .Ok(names) = pose_binding_node_names(pin_val) else { assert false; return }
+    assert names.len() == 2u64 && names[0u64] == "elbow" && names[1u64] == "root"
+
+    // 1. Bound project with valid `elbow` bone passes `check_hit_regions`
+    let game_ok = "{\"schema\":1,\"id\":\"hr-ok\",\"name\":\"HR\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"play\":{\"sdk\":{\"version\":1},\"state\":{},\"controls\":{\"move\":false},\"physics\":{\"hitRegions\":[{\"actor\":\"arm\",\"layer\":4,\"surface\":\"enamel\",\"regions\":[{\"name\":\"tip\",\"bone\":\"elbow\",\"offset\":[0,0.75,0],\"shape\":{\"type\":\"sphere\",\"radius\":0.125}}]}]}}}"
+    let scene_ok = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"camera\",\"components\":{\"Transform\":{\"translation\":[0,1,4]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}},{\"id\":\"arm\",\"name\":\"arm\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Driver\":{\"receive\":false},\"Visual\":{\"kind\":\"model\",\"asset\":\"tube\",\"clip\":\"bend\",\"gi\":false}}}]}"
+    let texts_ok = ProjectTexts.new(game_ok)
+    let _ = texts_ok.scenes.insert("main", scene_ok.clone())
+    let _ = texts_ok.assets.insert("tube", test_arm_asset_json("elbow", 1.0f32))
+    let p_ok = read_project_playable(texts_ok).project
+    assert check_hit_regions(p_ok) is .Ok(_)
+
+    // 2. Unbound asset fails with `hitRegions.arm` + `rebind: true`
+    let texts_unbound = ProjectTexts.new(game_ok)
+    let _ = texts_unbound.scenes.insert("main", scene_ok.clone())
+    let _ = texts_unbound.assets.insert("tube", "{\"digest\":\"${digest}\",\"format\":\"model\",\"source\":\"assets/data/${digest}.model\",\"license\":\"CC0\",\"author\":\"Test\",\"distribute\":true,\"bytes\":64,\"settings\":{\"visual\":true}}")
+    let p_unbound = read_project_playable(texts_unbound).project
+    match check_hit_regions(p_unbound) {
+        .Err(why) => {
+            assert why.contains("hitRegions.arm") && why.contains("rebind: true")
+        }
+        .Ok(_) => { assert false }
+    }
+
+    // 3. Renamed bone (`forearm` instead of `elbow`) fails with `hitRegions.arm` + `tube has no bone elbow`
+    let texts_ren = ProjectTexts.new(game_ok)
+    let _ = texts_ren.scenes.insert("main", scene_ok.clone())
+    let _ = texts_ren.assets.insert("tube", test_arm_asset_json("forearm", -1.0f32))
+    let p_ren = read_project_playable(texts_ren).project
+    match check_hit_regions(p_ren) {
+        .Err(why) => {
+            assert why.contains("hitRegions.arm") && why.contains("tube has no bone elbow")
+        }
+        .Ok(_) => { assert false }
+    }
+}
+
+test "animated: hitRegions + raycast + bone queries + level switch match animated-regions-export.mjs" {
+    let region_script = r##"@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    let sec = tick.to_f64() / 60.0f64
+    let lid = ci.field("level").str_or("id", "") catch { _ => "" }
+    let tip_res = ci.field("results").field("tip").index(0) catch { _ => std.json.Cursor.new("{}") }
+    let pose_raw = std.text.from_utf8_lossy(tip_res.field("translation").raw() catch { _ => std.text.from_utf8_lossy(cs.field("pose").raw() catch { _ => "null" }) })
+    let px = tip_res.field("translation").index(0).as_f64() catch { _ => 0.0f64 }
+    let py = tip_res.field("translation").index(1).as_f64() catch { _ => 0.0f64 }
+    let pz = tip_res.field("translation").index(2).as_f64() catch { _ => 0.0f64 }
+    let ray_z = pz + 2.0f64
+    let ray_res = ci.field("results").field("ray").index(0) catch { _ => std.json.Cursor.new("{}") }
+    let hit_id = ray_res.str_or("id", "") catch { _ => "" }
+    let hit_raw = std.text.from_utf8_lossy(cs.field("hit").raw() catch { _ => "null" })
+    if hit_id != "" {
+        let hit_reg = ray_res.str_or("region", "") catch { _ => "" }
+        let hit_bone = ray_res.str_or("bone", "") catch { _ => "" }
+        let hit_surf = ray_res.str_or("surface", "") catch { _ => "" }
+        hit_raw = "[\"${hit_id}\",\"${hit_reg}\",\"${hit_bone}\",\"${hit_surf}\"]"
+    }
+    let reqs = "{\"tip\":{\"type\":\"hitRegions\",\"actor\":\"arm\"},\"ray\":{\"type\":\"ray\",\"origin\":[${px},${py},${ray_z}],\"direction\":[0,0,-1],\"distance\":3,\"filter\":{\"terrain\":false,\"hitRegions\":true,\"mask\":4,\"limit\":1}}}"
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"state\":{\"pose\":${pose_raw},\"hit\":${hit_raw},\"level\":\"${lid}\"},\"requests\":${reqs},\"actors\":{\"arm\":{\"clip\":\"bend\",\"seconds\":${sec},\"animation\":{\"rate\":0}}}")
+    if tick == 4u64 {
+        out.push_str(",\"level\":{\"to\":\"vault\"}")
+    }
+    out.push_str("}")
+    .Ok(out.into_str_lossy())
+}
+"##
+    let game_j = "{\"schema\":1,\"id\":\"arm-reg\",\"name\":\"ArmReg\",\"scene\":\"main\",\"seed\":7,\"rules\":\"game\",\"play\":{\"sdk\":{\"version\":1},\"state\":{},\"controls\":{\"move\":false},\"physics\":{\"hitRegions\":[{\"actor\":\"arm\",\"layer\":4,\"surface\":\"enamel\",\"regions\":[{\"name\":\"tip\",\"bone\":\"elbow\",\"offset\":[0,0.75,0],\"shape\":{\"type\":\"sphere\",\"radius\":0.125}}]}]},\"levels\":{\"version\":1,\"initial\":\"shore\",\"shared\":[\"camera\",\"arm\"],\"references\":[\"arm\"],\"scenes\":{\"shore\":{},\"vault\":{\"tags\":[\"vault\"]}}}}}"
+    let scene_j = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"camera\",\"components\":{\"Transform\":{\"translation\":[0,1,4]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}},{\"id\":\"arm\",\"name\":\"arm\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Driver\":{\"receive\":false},\"Visual\":{\"kind\":\"model\",\"asset\":\"tube\",\"clip\":\"bend\",\"gi\":false}}}]}"
+    let texts = ProjectTexts.new(game_j)
+    let _ = texts.scenes.insert("main", scene_j)
+    let _ = texts.scripts.insert("game", region_script)
+    let _ = texts.assets.insert("tube", test_arm_asset_json("elbow", 1.0f32))
+    let proj = read_project_playable(texts).project
+    let vmod = VenomScriptModule.for_project(proj)
+    let .Ok(run) = Run.start_with(proj, "", move vmod, NoPlugins {}, 7u32) else { assert false; return }
+
+    assert run.step_n(5u32) is .Ok(5u32)
+    let early_st = run.module.snapshot_state_json()
+    let .Ok(early_v) = json_parse(early_st) else { assert false; return }
+    assert !(early_v.get_view("pose") is .None) && !(early_v.get_view("pose") is .Some(.Null))
+
+    assert run.step_n(25u32) is .Ok(30u32)
+    let last_st = run.module.snapshot_state_json()
+    let .Ok(last_v) = json_parse(last_st) else { assert false; return }
+    std.test.assert_eq("level switched to vault", last_v.get_view("level") ?? std.json.Value.Null, std.json.Value.Str { value: "vault" })
+    assert std.json.encode<std.json.Value>(early_v.get_view("pose") ?? std.json.Value.Null) != std.json.encode<std.json.Value>(last_v.get_view("pose") ?? std.json.Value.Null)
+    std.test.assert_eq("ray hit region", std.json.encode<std.json.Value>(last_v.get_view("hit") ?? std.json.Value.Null), "[\"arm\",\"tip\",\"elbow\",\"enamel\"]")
+    if last_v.get_view("pose") is .Some(.List { items }) && items.len() == 3u64 {
+        let pz = items[2u64].as_f64() ?? 0.0
+        assert pz > 0.5
+    } else {
+        assert false
+    }
+}
+
+test "animated: cutscene actor look + additive joints staging and skip restore match animated-regions-export.mjs" {
+    let cutscene_script = r##"@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    let joint_res = ci.field("results").field("joint") catch { _ => std.json.Cursor.new("null") }
+    let matrix_raw = std.text.from_utf8_lossy(joint_res.field("matrix").raw() catch { _ => std.text.from_utf8_lossy(cs.field("matrix").raw() catch { _ => "null" }) })
+    let own_raw = std.text.from_utf8_lossy(ci.field("actors").field("arm").field("animation").raw() catch { _ => "null" })
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"state\":{\"matrix\":${matrix_raw},\"own\":${own_raw}},\"requests\":{\"joint\":{\"type\":\"bone\",\"actor\":\"arm\",\"bone\":\"elbow\"}},\"actors\":{\"arm\":{\"clip\":\"bend\",\"seconds\":0.4,\"animation\":{\"rate\":0}}}")
+    if tick == 59u64 {
+        out.push_str(",\"sequence\":{\"play\":\"point\",\"skip\":true}")
+    } else if tick == 95u64 {
+        out.push_str(",\"sequence\":{\"skip\":true}")
+    }
+    out.push_str("}")
+    .Ok(out.into_str_lossy())
+}
+"##
+    let seq_j = "{\"version\":1,\"fps\":[60,1],\"shots\":[{\"id\":\"point\",\"range\":[0,40],\"tracks\":{\"eye\":[0,1,6],\"target\":[0,1,0],\"focalMm\":50},\"actors\":{\"arm\":{\"pose\":{\"look\":[{\"node\":\"elbow\",\"axis\":[0,1,0],\"limit\":3,\"target\":{\"keys\":[{\"frame\":0,\"value\":[2,1,0]},{\"frame\":30,\"value\":[-1,3,1]}]},\"weight\":{\"keys\":[{\"frame\":0,\"value\":0},{\"frame\":10,\"value\":1}]}}],\"joints\":[{\"node\":\"elbow\",\"additive\":true,\"rotation\":[0,0.6,0,0.8],\"weight\":{\"keys\":[{\"frame\":10,\"value\":0},{\"frame\":30,\"value\":1}]}}]}}}}]}"
+    let game_j = "{\"schema\":1,\"id\":\"arm-seq\",\"name\":\"ArmSeq\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"play\":{\"sdk\":{\"version\":1},\"state\":{},\"controls\":{\"move\":false},\"sequences\":{\"point\":${seq_j}}}}"
+    let scene_j = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"camera\",\"components\":{\"Transform\":{\"translation\":[0,1,6]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}},{\"id\":\"arm\",\"name\":\"arm\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Driver\":{},\"Visual\":{\"kind\":\"model\",\"asset\":\"tube\",\"clip\":\"bend\",\"gi\":false}}}]}"
+    let texts = ProjectTexts.new(game_j)
+    let _ = texts.scenes.insert("main", scene_j)
+    let _ = texts.scripts.insert("game", cutscene_script)
+    let _ = texts.assets.insert("tube", test_arm_asset_json("elbow", 1.0f32))
+    let proj = read_project_playable(texts).project
+    let vmod = VenomScriptModule.for_project(proj)
+    let .Ok(run) = Run.start_with(proj, "", move vmod, NoPlugins {}, 1u32) else { assert false; return }
+
+    let tip_of = |st_json: str| -> ([f64; 3], str) {
+        let .Ok(sv) = json_parse(st_json) else { return ([0.0, 0.0, 0.0], "") }
+        let own = match sv.get_view("own") { .Some(ov) => std.json.encode<std.json.Value>(ov), .None => "" }
+        if sv.get_view("matrix") is .Some(.List { items }) && items.len() == 16u64 {
+            let m = [0.0f64; 16]
+            for i in 0u64..16u64 { m[i] = items[i].as_f64() ?? 0.0 }
+            return ([m[4u64] * 0.75 + m[12u64], m[5u64] * 0.75 + m[13u64], m[6u64] * 0.75 + m[14u64]], move own)
+        }
+        ([0.0, 0.0, 0.0], move own)
+    }
+
+    assert run.step_n(50u32) is .Ok(50u32)
+    let (before_tip, before_own) = tip_of(run.module.snapshot_state_json())
+    assert before_own != "null" && before_own.contains("\"rate\":0")
+
+    // Tick 61 reads frame 0 (weight 0 -> matches before_tip!)
+    assert run.step_n(11u32) is .Ok(61u32)
+    let (f0_tip, f0_own) = tip_of(run.module.snapshot_state_json())
+    std.test.assert_eq("f0 own animation unchanged", f0_own, before_own)
+    let d0 = std.f64.sqrt((f0_tip[0u64] - before_tip[0u64]) * (f0_tip[0u64] - before_tip[0u64]) + (f0_tip[1u64] - before_tip[1u64]) * (f0_tip[1u64] - before_tip[1u64]) + (f0_tip[2u64] - before_tip[2u64]) * (f0_tip[2u64] - before_tip[2u64]))
+    assert d0 < 1e-6
+
+    // Tick 91 reads frame 30 (full look + additive joint -> moved > 0.3m!)
+    assert run.step_n(30u32) is .Ok(91u32)
+    let (f30_tip, f30_own) = tip_of(run.module.snapshot_state_json())
+    std.test.assert_eq("f30 own animation unchanged", f30_own, before_own)
+    let d30 = std.f64.sqrt((f30_tip[0u64] - before_tip[0u64]) * (f30_tip[0u64] - before_tip[0u64]) + (f30_tip[1u64] - before_tip[1u64]) * (f30_tip[1u64] - before_tip[1u64]) + (f30_tip[2u64] - before_tip[2u64]) * (f30_tip[2u64] - before_tip[2u64]))
+    assert d30 > 0.3
+
+    // Tick 95 requests skip -> tick 96 clears staged -> tick 97 matches before_tip!
+    assert run.step_n(6u32) is .Ok(97u32)
+    let (after_tip, after_own) = tip_of(run.module.snapshot_state_json())
+    std.test.assert_eq("after own animation unchanged", after_own, before_own)
+    let da = std.f64.sqrt((after_tip[0u64] - before_tip[0u64]) * (after_tip[0u64] - before_tip[0u64]) + (after_tip[1u64] - before_tip[1u64]) * (after_tip[1u64] - before_tip[1u64]) + (after_tip[2u64] - before_tip[2u64]) * (after_tip[2u64] - before_tip[2u64]))
+    assert da < 1e-6
+}

@@ -1,23 +1,27 @@
 # Making models from recipes
 
-An agent, or a person, can make a 3D model by describing it. A recipe is a short JavaScript program that names parts, joints and materials. `model.build` runs it, measures the result, draws it and stores it as an ordinary model asset. `model.inspect` looks at what was built. There is no visual editor and no outside program.
+A model recipe is a Venom program that names parts, joints and materials. `model.build` runs the program, measures the result, draws it and stores it as a model asset. Use `model.inspect` to measure parts, check motion, compare revisions or request another view.
 
 Both commands are in the `model` toolset. MCP clients load it with `toolset.load` and `{"domain":"model"}`, or call either command through the generic `call` tool. The commands for imported files are in [`models`](models.md), which also works on built models.
 
-The commands are a compiled plugin, [`plugins/modeler`](../plugins/modeler), and the standard `pe` includes it. Its [`src/kernel`](../plugins/modeler/src/kernel) holds the recipe language and everything that turns a recipe into a mesh, and knows nothing of the engine: the engine and the commands come with the feature `author`, and without it the kernel compiles and is tested alone. A finished model is an ordinary asset, so a build without the plugin still opens, plays and exports a project with built models. It cannot build models, or join two edits of one model by part.
+The standard `pe` includes [Modeler](../plugins/modeler). Its [recipe library](../packages/recipe/src) and [geometry kernel](../packages/kernel/src) also build and run independently. A build without Modeler can still open, play and export projects with finished assets. Building models and merging their parts require the plugin. Save the following program as `recipes/cupboard.venom` in the project.
 
-```js
-const oak = material("oak", "wood")
-const body = part("body", box(0.6, 0.8, 0.4).on([0, 0, 0])
-  .cut(box(0.56, 0.76, 0.4).at([0, 0.4, -0.02]), "inside"), { material: oak })
-const door = part("door", box(0.594, 0.794, 0.02).at([0, 0.4, -0.212]), {
-  parent: body, material: oak,
-  joint: hinge({ axis: "y", at: [-0.3, 0.4, -0.202], limits: [0, 110] }) })
-part("knob", sphere(0.015).at([0.25, 0.4, -0.236]), { parent: door, material: material("brass") })
+```venom
+pub fn model() needs { Recipe } {
+    let oak = material("oak", .Wood)
+    let body = box(0.6, 0.8, 0.4).on(ground())
+        .cut(box(0.56, 0.76, 0.4).center_at([0.0, 0.4, -0.02]), label: "inside")
+    part("body", body, material: oak)
+    let door = box(0.594, 0.794, 0.02).center_at([0.0, 0.4, -0.212])
+    let pin = point([-0.3, 0.4, -0.202])
+    part("door", door, parent: "body", material: oak, joint: hinge(UP, pin, limits: [0.0, 110.0]))
+    let knob = sphere(0.015).center_at([0.25, 0.4, -0.236])
+    part("knob", knob, parent: "door", material: material("brass", .Brass))
+}
 ```
 
 ```sh
-pe --session "$SID" model.build --base "$REV" --id cupboard --path recipes/cupboard.js --key cupboard-1
+pe --session "$SID" model.build --base "$REV" --id cupboard --path recipes/cupboard.venom --key cupboard-1
 ```
 
 Read `pe guide model` for the way to work and `pe guide "model api"` for every function. Smaller topics are `model shapes`, `model edges`, `model placing`, `model joints`, `model materials`, `model shading`, `model coats`, `model checks`, `model lint`, `model levels`, `model baking` and `model workflow`. `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` and `model creatures` give sizes and methods for one type of thing. `model examples` lists the finished recipes in [`plugins/modeler/recipes`](../plugins/modeler/recipes), and `model example rifle` reads one. The function list has one source, [`plugins/modeler/recipes/API.md`](../plugins/modeler/recipes/API.md), which also belongs to the recipe language.
@@ -29,7 +33,7 @@ Read `pe guide model` for the way to work and `pe guide "model api"` for every f
 | Argument | Meaning |
 | --- | --- |
 | `source`, `path` | The recipe, or a file inside the project that holds it. Leave out both to rebuild the stored recipe. |
-| `params` | Values for the recipe's `params()`. Without a new recipe they are added to the stored ones, and `null` returns one to its default. |
+| `params` | Overrides for parameters declared with `param`, `param_flag` or `param_word`. Without a new recipe they are added to the stored ones, and `null` returns one to its default. |
 | `only` | Draw a few parts and save nothing. |
 | `views`, `poses` | Which pictures to draw. By default the model is drawn from four sides. One with joints is also drawn from behind and with its joints open. `views:[]` draws none. |
 | `reference` | Compare the model with a picture, through the camera of a photograph if there is one. |
@@ -41,7 +45,7 @@ Read `pe guide model` for the way to work and `pe guide "model api"` for every f
 
 The answer holds the revision, digest, size, triangle count, findings, what changed by part, times in milliseconds and the pictures. MCP attaches the pictures as images, like `render.capture`. On the command line `previews` lists PNG files.
 
-A recipe that fails returns `code`, `message`, a `fix`, and the `part` and `line` where it went wrong. Nothing is saved. Findings from the checks do not stop a build.
+A recipe that fails returns `code`, `message`, a `fix`, and the `part` and `line` where it went wrong. Nothing is saved. By default checks report findings alongside the model. With `strict: true` any problem stops the build. Use `log("message")` to include up to 20 lines in the reply. Each line holds up to 200 characters.
 
 A running engine, such as `pe mcp` or `pe daemon`, keeps shapes in memory for the session, so a change to one part rebuilds that part. Single command line calls start fresh each time, except for colliders: those are stored with the model and fitted again only for a part whose shape changed. `ms.reused` says how many shapes and colliders were not worked out again.
 
@@ -77,16 +81,17 @@ The restored part stays in later builds for as long as the recipe's own version 
 
 ## Parts libraries
 
-A recipe can use pieces that others made. This gives the cupboard above a handle instead of its knob:
+A recipe can use pieces that others made. To give the cupboard a handle, replace both lines about the knob with these three lines inside `model`.
 
-```js
-const stock = use("stock@1")
-part("handle", stock.handle({ width: 0.16 }).turn("z", 90).against(door, "front").move([0.2, 0, 0]), { parent: door })
+```venom
+let stock = use("stock@1")
+let pull = stock.handle(width: 0.16).turn(.Z, 90.0).against(door, "front")
+part("handle", pull.shift([0.2, 0.0, 0.0]), parent: "door")
 ```
 
 `stock` comes with the engine and has 24 entries. `model.parts` searches the libraries a project can use and draws their entries. With `entry` it shows one in full: parameters with ranges, pieces that move, pictures and the line that uses it. An unknown library, version, entry or parameter, or a value outside its range, fails with the nearest right one.
 
-A library is one recipe file with a `library(id, { version, license, about })` line and an `entry(name, { about, tags, params }, make)` for each piece. It is confined like a recipe: no files, network, clock, unseeded randomness or regular expressions. `kit.apply {path: "parts/fence.psy"}` wraps the file as a [kit](kits.md) and installs it after building every entry, so it is versioned, pinned in `game.lock`, bundled and carried between projects like any other kit. A project's own parts are simply a kit of its own. Libraries may use other libraries.
+A library is one Venom file. The `// library` line names its ID, receiver type, version and license. Each `// entry` line describes a function and the options it takes. Close each entry with `// end`. The [library guide](../plugins/modeler/src/guide.md#library) includes a complete file. Save it as `parts/fence.venom` and call `kit.apply` with `path: "parts/fence.venom"` to install it. The engine builds every entry, checks its metadata and pins the library in `game.lock`. Use [kit bundles](kits.md) to carry it between projects.
 
 A model stores the version, licence and digest of each library it used, with the code of the entries it called. An old revision therefore builds the same model after the library is upgraded or removed. A plain rebuild stays on the stored version and mentions a newer one in `notices`. `update: true`, or a list of names, moves to the newest.
 
@@ -102,7 +107,7 @@ A material can carry up to six layers, such as paint over primer over steel. Eac
 
 `anisotropy` stretches highlights as on brushed metal. The recipe's `rotation` counts from the grain of each piece, or from its longest side. The model keeps the direction in one image for all its materials, so it does not turn where the texture is cut, and dirt and paint over the metal are not brushed. The engine puts it in the relief map that the baked shade already uses.
 
-A recipe can also name one of the project's own materials: `material("hull", { shared: "painted_steel" })`, with the ID of a [Material or MaterialInstance](custom-materials.md). The build binds that slot through the importer's `settings.materials.hull.material`, so the engine draws the material as it is now, and a change to it needs no new build. The modeler paints nothing for those faces. It lays them out in real size, where one unit is one metre, upright on walls and along a piece's grain where the recipe sets one, and `repeat` in the material counts per metre. Nothing else may stand beside `shared`: looks belong to the project's material or an instance of it, and `wear`, `dirt`, `layers` and decals to a material that the recipe makes. An unknown ID fails with the project's list. If the material is missing later, for example after a merge, the build and `model.inspect` report `shared_material_missing` and the game draws those faces plain white. The quick pictures and `model.export` use its colour, roughness and metallic alone, and say so. `look: "game"` draws the real one.
+A recipe can also name one of the project's own materials: `shared_material("hull", "painted_steel")`, with the ID of a [Material or MaterialInstance](custom-materials.md). The build binds that slot through the importer's `settings.materials.hull.material`, so the engine draws the material as it is now, and a change to it needs no new build. The modeler paints nothing for those faces. It lays them out in real size, where one unit is one metre, upright on walls and along a piece's grain where the recipe sets one, and `repeat` in the material counts per metre. Nothing else may stand beside `shared`: looks belong to the project's material or an instance of it, and `wear`, `dirt`, `layers` and decals to a material that the recipe makes. An unknown ID fails with the project's list. If the material is missing later, for example after a merge, the build and `model.inspect` report `shared_material_missing` and the game draws those faces plain white. The quick pictures and `model.export` use its colour, roughness and metallic alone, and say so. `look: "game"` draws the real one.
 
 A decal's `image` is a PNG path inside the project, up to 16 MiB. The bytes are kept with the revision, so rebuilding or restoring an old one shows the old picture even when the file changed or is gone. Passing `source` or `path` reads the files again. Without them the stored pictures stay, and a notice names those that differ. The stored copies are files in `assets/data` like other asset sources, and a game never contains them.
 
@@ -110,15 +115,16 @@ A decal's `image` is a PNG path inside the project, up to 16 MiB. The bytes are 
 
 A part can wear feathers, down, fur, scales, shingles, leaves, straw or pieces of a shape of its own:
 
-```js
-part("body", skin, { coat: { kind: "fur", length: 0.02, flow: "back", bare: eyes, triangles: 20000 } })
+```venom
+let fur = coat(.Fur, length: 0.02, flow: [toward(BACK)], bare: [patch_inside(eyes)], triangles: 20000)
+part("body", skin, coats: [fur])
 ```
 
 The pieces hang on the finished surface. They follow it from root to tip, point where `flow` says, take their colour from the paint below and go with the bones of the skin they grow on. Feathers, down, fur, leaves and straw are small sheets of 4 to 8 triangles with a cut-out picture that the modeler draws, with single barbs and hairs. Scales and shingles are thin plates with a rim. On a roof shingles and straw lie face by face from the eave up, end at the edges and cover each ridge and hip with a row of its own. All pieces of one kind share one more material, `fur.coat` and so on, with vertex colours.
 
 A coat is only for looking at. Shapes are cut, bevelled and unwrapped without it, and colliders, weight, `touches` and the checks read the body alone. The same recipe always gives the same coat, and a changed colour moves no piece.
 
-A model with a coat gets two cheaper levels unless `finish({ levels })` says otherwise. In the first some pieces are gone and the others wider, so that the coat covers as much and keeps its colour. With less than a fifth of its pieces it would look worse than none, so the last level is the painted body alone. `guide "model coats"` has every option.
+A model with a coat gets two cheaper levels unless `finish(levels: levels)` says otherwise. In the first some pieces are gone and the others wider, so that the coat covers as much and keeps its colour. With less than a fifth of its pieces it would look worse than none, so the last level is the painted body alone. `guide "model coats"` has every option.
 
 ## Inspect
 
@@ -219,8 +225,8 @@ A scene tells 32 pieces of one asset apart, where a piece is one part in one mat
 
 Every model asset has a finest mesh, which loads near the camera, and a coarse one, which is always in memory. Levels put cheaper versions of your choice in place of the coarse one and between the two. Built and imported models get them from the same code, so they behave the same:
 
-```js
-finish({ levels: [6000, { triangles: 800, error: mm(8) }] })
+```venom
+finish(levels: [far(6000), far(800, error: mm(8.0))])
 ```
 
 ```json
@@ -251,8 +257,8 @@ In the asset, each piece has `level_materials` beside `material`: one entry for 
 
 A roof of single tiles or a wall of loose stones cannot lose many triangles as it is: whole tiles go, and one looks through the gap. Seen from far away only the outer surface counts. So a level can be a shell: one closed surface around the model, which is reduced, laid out anew and painted with the rays of a level's own maps.
 
-```js
-finish({ levels: [8000, { triangles: 2000, maps: true }, { triangles: 600, shell: true }] })
+```venom
+finish(levels: [far(8000), far(2000, maps: 512), far(600, shell: true)])
 ```
 
 With `maps`, and for a level without them that would be torn or hardly ever show, both ways are made with the same number of triangles and measured alike. The one with the higher `goodTo` stays. `way` says which it was, `shell` or `reduced`, and `otherGoodTo` how far the other one was good. `shell: true` or `shell: false` decides by hand.

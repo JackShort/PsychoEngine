@@ -352,6 +352,76 @@ priv fn parse_xr_ray(val: std.json.Value) -> Option<(pe_math.Vec3, pe_math.Vec3)
 // Standalone `Surface` Orchestrator (`lib.rs` without `world::Rules` VM dep)
 // ---------------------------------------------------------------------------
 
+/// Snapshot of VM-visible interaction inputs for lazy view caching (`crates/interface/src/lib.rs::VmInputKey`).
+pub struct VmInputKey {
+    pub scroll: pe_codec.SortedMap<f32>
+    pub focus: str
+    pub hover: str
+    pub drag: str
+    pub over: str
+    pub pointer: [f32; 2]
+}
+
+priv fn sorted_f32_map_clone(m: pe_codec.SortedMap<f32>) -> pe_codec.SortedMap<f32> {
+    let out = pe_codec.SortedMap.with_capacity<f32>(m.len())
+    for i in 0u64..m.len() {
+        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(v) {
+            let _ = out.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    out
+}
+
+priv fn sorted_f32_map_eq(a: pe_codec.SortedMap<f32>, b: pe_codec.SortedMap<f32>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        match (a.key_at(i), b.key_at(i), a.val_at_view(i), b.val_at_view(i)) {
+            (.Some(k1), .Some(k2), .Some(v1), .Some(v2)) => {
+                if k1 != k2 || std.f32.to_bits(v1.to_owned()) != std.f32.to_bits(v2.to_owned()) {
+                    return false
+                }
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+pub fn VmInputKey.of(input: Interaction) -> VmInputKey {
+    VmInputKey {
+        scroll: sorted_f32_map_clone(input.scroll)
+        focus: input.focus.clone()
+        hover: input.hover.clone()
+        drag: input.drag.clone()
+        over: input.over.clone()
+        pointer: input.pointer
+    }
+}
+
+/// Whether the view would read the same interaction values, by what it read of its UI record.
+pub fn VmInputKey.reads_like(now: VmInputKey, last: VmInputKey, read: std.Set<str>) -> bool {
+    for k in read.items_view() {
+        if k == "scroll" {
+            if !sorted_f32_map_eq(now.scroll, last.scroll) { return false }
+        } else if k == "focus" {
+            if now.focus != last.focus { return false }
+        } else if k == "hover" {
+            if now.hover != last.hover { return false }
+        } else if k == "drag" {
+            if now.drag != last.drag { return false }
+        } else if k == "over" {
+            if now.over != last.over { return false }
+        } else if k == "pointer" {
+            if std.f32.to_bits(now.pointer[0u64]) != std.f32.to_bits(last.pointer[0u64])
+                || std.f32.to_bits(now.pointer[1u64]) != std.f32.to_bits(last.pointer[1u64])
+            {
+                return false
+            }
+        }
+    }
+    true
+}
+
 pub struct Surface {
     pub package: Package
     pub tree: Tree
@@ -360,18 +430,36 @@ pub struct Surface {
     pub local: std.json.Value
     pub windows: std.json.Value
     pub roots: Vec<Piece>
+    pub model: std.json.Value
+    // An immutable snapshot for the state slot of a live model. Only
+    // inspection, serialization and explicit rebinding need an owned tree (ER-122).
+    pub live_state: Option<std.json.Value>
+    pub live_state_rev: u64
     pub view: Viewport
     pub requested_view: Viewport
     pub revision: u32
     pub state_version: u64
     pub commands: Vec<std.json.Value>
     pub overlays: Vec<std.json.Value>
+    pub needs_view: bool
+    pub view_cache_valid: bool
+    pub last_model_keys: Vec<str>
+    pub last_read_keys: std.Set<str>
+    pub last_state_reads: std.Set<str>
+    pub last_ui_reads: std.Set<str>
+    pub last_vm_input: Option<VmInputKey>
+    pub takes_state_whole: bool
+    pub view_evals: u64
     pub last_matrix: Option<[f32; 16]>
     pub diegetic: Option<Diegetic>
     pub last_ms: f32
     pub strings: Fields
     pub shown_opening: Option<Opening>
     pub opens_since: Option<f32>
+    pub rejection: Option<std.json.Value>
+    /// Zero or one complete interface. A rejected handler must not leave
+    /// behind a partially edited text field, a layout or a state mutation.
+    priv backup: Vec<Surface>
 }
 
 pub fn Surface.new(move pkg: Package) -> Surface {
@@ -384,19 +472,258 @@ pub fn Surface.new(move pkg: Package) -> Surface {
         local: j_empty_obj()
         windows: j_empty_obj()
         roots: Vec.new<Piece>()
+        model: .Null
+        live_state: .None
+        live_state_rev: 0u64
         view: Viewport.default()
         requested_view: Viewport.default()
         revision: 1u32
         state_version: 1u64
         commands: Vec.new<std.json.Value>()
         overlays: Vec.new<std.json.Value>()
+        needs_view: true
+        view_cache_valid: false
+        last_model_keys: Vec.new<str>()
+        last_read_keys: Set.new<str>()
+        last_state_reads: Set.new<str>()
+        last_ui_reads: Set.new<str>()
+        last_vm_input: .None
+        takes_state_whole: false
+        view_evals: 0u64
         last_matrix: .None
         diegetic: .None
         last_ms: 0.0f32
         strings: Fields.new()
         shown_opening: .None
         opens_since: .None
+        rejection: .None
+        backup: Vec.new<Surface>()
     }
+}
+
+/// Reconstructs the owned view model, re-attaching `live_state` into the `"state"` slot
+/// in-place (preserving key order) only when needed for inspection, serialization, or rebinding.
+pub fn Surface.bound_model(s: Surface) -> std.json.Value {
+    let model = s.model.clone()
+    if s.live_state is .Some(st) {
+        return j_set(model, "state", st.clone())
+    }
+    model
+}
+
+pub fn Surface.invalidate_cache(mut s: Surface) {
+    s.view_cache_valid = false
+    s.needs_view = true
+}
+
+pub fn Surface.reads_input_like(s: Surface, now: VmInputKey) -> bool {
+    match s.last_vm_input {
+        .Some(last) => now.reads_like(last, s.last_ui_reads)
+        .None => false
+    }
+}
+
+priv fn reads_state_compare(
+    old: std.json.Value,
+    now: std.json.Value,
+    takes_whole: bool,
+    last_state_reads: std.Set<str>,
+) -> bool {
+    if !takes_whole && old.is_object() && now.is_object() {
+        if !j_object_keys_same_order(old, now) { return false }
+        for k in last_state_reads.items_view() {
+            match (old.get_view(k), now.get_view(k)) {
+                (.Some(v), .Some(w)) => {
+                    if !json_same_order(v, w) { return false }
+                }
+                (.None, .None) => {}
+                _ => return false
+            }
+        }
+        return true
+    }
+    json_same_order(old, now)
+}
+
+/// Whether all that the last view read of `game.state` is still the same, preserving JS
+/// key enumeration order at every depth (including objects inside arrays, ER-122).
+pub fn Surface.reads_state_like(s: Surface, state: std.json.Value, state_rev: u64) -> bool {
+    if state_rev != 0u64 && s.live_state_rev == state_rev && (s.live_state is .Some(_)) {
+        return true
+    }
+    if s.live_state is .Some(old_live) {
+        return reads_state_compare(old_live, state, s.takes_state_whole, s.last_state_reads)
+    }
+    match s.model.get_view("state") {
+        .Some(old_st) => reads_state_compare(old_st, state, s.takes_state_whole, s.last_state_reads)
+        .None => false
+    }
+}
+
+/// Whether all that the last view read of `game` is still the same (ER-122).
+pub fn Surface.reads_game_like(
+    s: Surface,
+    game: std.json.Value,
+    live: Option<std.json.Value>,
+    live_rev: u64,
+) -> bool {
+    match game {
+        .Object { keys, .. } => {
+            if keys.len() != s.last_model_keys.len() { return false }
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let found = false
+                for j in 0u64..s.last_model_keys.len() {
+                    if s.last_model_keys[j] == k { found = true; break }
+                }
+                if !found { return false }
+            }
+            for k in s.last_read_keys.items_view() {
+                if k == "state" {
+                    if game.get_view("state") is .Some(st) {
+                        let ok = match live {
+                            .Some(lv) => s.reads_state_like(lv, live_rev)
+                            .None => s.reads_state_like(st, 0u64)
+                        }
+                        if !ok { return false }
+                    } else {
+                        if s.live_state is .Some(_) { return false }
+                        if s.model.get_view("state") is .Some(_) { return false }
+                    }
+                } else {
+                    match (game.get_view(k), s.model.get_view(k)) {
+                        (.Some(v), .Some(w)) => {
+                            if !json_same_order(v, w) { return false }
+                        }
+                        (.None, .None) => {}
+                        _ => return false
+                    }
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn Surface.can_skip_view_common(
+    s: Surface,
+    opening_val: std.json.Value,
+    view: Viewport,
+    vm_input: VmInputKey,
+) -> bool {
+    if !s.view_cache_valid
+        || s.needs_view
+        || s.router.events.len() > 0u64
+        || !Viewport.eq_vp(view, s.view)
+        || !Viewport.eq_vp(view, s.tree.viewport)
+        || !s.reads_input_like(vm_input)
+    {
+        return false
+    }
+    let read_opening = s.last_read_keys.contains("opening")
+    let untold = opening_untold(opening_val, read_opening)
+    untold == s.shown_opening
+}
+
+pub fn Surface.can_skip_vm_model(s: Surface, model: std.json.Value, view: Viewport, vm_input: VmInputKey) -> bool {
+    if !s.can_skip_view_common(j_get(model, "opening"), view, vm_input) { return false }
+    s.reads_game_like(model, .None, 0u64)
+}
+
+pub fn Surface.can_skip_vm_live(
+    s: Surface,
+    bound_model: std.json.Value,
+    live_state: Option<std.json.Value>,
+    live_state_rev: u64,
+    view: Viewport,
+    vm_input: VmInputKey,
+) -> bool {
+    if !s.can_skip_view_common(j_get(bound_model, "opening"), view, vm_input) { return false }
+    s.reads_game_like(bound_model, live_state, live_state_rev)
+}
+
+/// Writes the committed world fields onto `platform_model`, matching `bind_world` / `bind_state`
+/// in `crates/interface/src/lib.rs` (ER-122). When `lent` is `true`, writes `"state": null`
+/// in place so `"state"` keeps its exact enumeration position while the live snapshot is lent.
+pub fn bind_world_model(
+    platform_model: std.json.Value,
+    tick: u32,
+    outcome: std.json.Value,
+    play_state: Option<std.json.Value>,
+    hud: Option<std.json.Value>,
+    camera: Option<std.json.Value>,
+    level: Option<std.json.Value>,
+    caption: Option<str>,
+    lent: bool,
+) -> std.json.Value {
+    let m = j_set(platform_model, "tick", j_u64(tick.to_u64()))
+    m = j_set(m, "outcome", outcome)
+    if play_state is .Some(st) {
+        m = j_set(m, "state", if lent { .Null } else { st.clone() })
+        m = j_set(m, "hud", match hud { .Some(h) => h.clone(), .None => j_empty_obj() })
+        m = j_set(m, "camera", match camera { .Some(c) => c.clone(), .None => .Null })
+        if level is .Some(lv) {
+            m = j_set(m, "level", lv.clone())
+        }
+    }
+    if caption is .Some(line) {
+        m = j_set(m, "caption", j_str(line))
+    }
+    m
+}
+
+/// Opens a checked `PUI0001\n` binary package and constructs a fresh `Surface` (`lib.rs::Surface::load`).
+pub fn Surface.load(data: [u8]) -> Surface fails { UiError } {
+    let pkg = Package.open_pui(data)?
+    Surface.new(move pkg)
+}
+
+pub fn Surface.has_commands(s: Surface) -> bool { s.commands.len() > 0u64 }
+
+pub fn Surface.can_rollback(s: Surface) -> bool { !s.backup.is_empty() }
+
+pub fn Surface.set_windows(mut s: Surface, windows: std.json.Value) fails { UiError } {
+    validate_windows(windows)?
+    s.windows = windows.clone()
+}
+
+/// Validates a UI command packet (`input`, `platform`, `event`) matching `lib.rs:798-830`.
+pub fn validate_ui_command(cmd: std.json.Value) fails { UiError } {
+    let kind = match j_get_str(cmd, "kind") {
+        .Some(k) => k
+        .None => fail UiError.Invalid("command requires kind")
+    }
+    if kind == "input" {
+        let name = j_get_str(cmd, "name") ?? ""
+        if !valid_id(name) { fail UiError.Invalid("invalid input command name ${name}") }
+        let v = j_get_f64(cmd, "value") ?? 1.0
+        if !std.f64.is_finite(v) || std.f64.abs(v) > 1.0 {
+            fail UiError.Invalid("input command value must be in [-1, 1]")
+        }
+    } else if kind == "platform" {
+        let name = j_get_str(cmd, "name") ?? ""
+        if !valid_id(name) { fail UiError.Invalid("invalid platform command name ${name}") }
+    } else if kind == "event" {
+        match j_get(cmd, "event") {
+            .Object { .. } => {}
+            _ => fail UiError.Invalid("event command requires an object payload")
+        }
+    } else {
+        fail UiError.Invalid("unknown UI command kind ${kind}")
+    }
+}
+
+/// Pushes a validated UI command into `s.commands`, applying the opening slip guard on `cancelLoad`.
+pub fn Surface.push_command(mut s: Surface, cmd: std.json.Value, source_events: [std.json.Value]) fails { UiError } {
+    validate_ui_command(cmd)?
+    if j_get_str(cmd, "kind") == .Some("platform") && j_get_str(cmd, "name") == .Some("cancelLoad") {
+        if opening_is_slip(s.opens_since, source_events, s.last_ms) { return }
+    }
+    if s.commands.len() >= MAX_COMMANDS {
+        fail UiError.LimitExceeded("UI command queue exceeds ${fmt_u64(MAX_COMMANDS)}")
+    }
+    s.commands.push(cmd.clone())
 }
 
 pub fn Surface.set_diegetic(mut s: Surface, diegetic: Option<Diegetic>) fails { UiError } {
@@ -434,8 +761,8 @@ pub fn Surface.resolve_viewport(s: Surface, view_in: Viewport) -> Viewport fails
     view
 }
 
-priv fn Surface.locale_strings(s: Surface, locale: str) -> Fields {
-    let out = match s.package.config.strings.get_view("en") {
+priv fn Package.locale_strings(pkg: Package, locale: str) -> Fields {
+    let out = match pkg.config.strings.get_view("en") {
         .Some(f) => f.clone_map()
         .None => Fields.new()
     }
@@ -443,14 +770,14 @@ priv fn Surface.locale_strings(s: Surface, locale: str) -> Fields {
         .Some(dash) => locale[0u64..dash].clone()
         .None => locale.clone()
     }
-    if s.package.config.strings.get_view(lang) is .Some(rf) {
+    if pkg.config.strings.get_view(lang) is .Some(rf) {
         for i in 0u64..rf.len() {
             if rf.key_at(i) is .Some(k) && rf.val_at_view(i) is .Some(v) {
                 let _ = out.insert(move k.to_owned(), v.to_owned())
             }
         }
     }
-    if s.package.config.strings.get_view(locale) is .Some(lf) {
+    if pkg.config.strings.get_view(locale) is .Some(lf) {
         for i in 0u64..lf.len() {
             if lf.key_at(i) is .Some(k) && lf.val_at_view(i) is .Some(v) {
                 let _ = out.insert(move k.to_owned(), v.to_owned())
@@ -458,6 +785,34 @@ priv fn Surface.locale_strings(s: Surface, locale: str) -> Fields {
         }
     }
     out
+}
+priv fn Surface.locale_strings(s: Surface, locale: str) -> Fields {
+    s.package.locale_strings(locale)
+}
+
+/// Detached host data passed to JSX handlers and views. A staged replacement
+/// resolves its own localized strings against the current display settings.
+pub fn Surface.script_context(s: Surface, pkg: Package, view: Viewport, time_ms: f32) -> std.json.Value {
+    let data = std.json.object()
+    data.push("viewport", snapshot_view(view))
+    data.push("strings", fields_to_json(pkg.locale_strings(view.locale)))
+    data.push("rtl", j_bool(view.rtl()))
+    data.push("reducedMotion", j_bool(view.reduced_motion))
+    data.push("timeMs", j_f32(time_ms))
+    data.push("focus", j_str(s.router.input.focus))
+    data.push("hover", j_str(s.router.input.hover))
+    data.push("drag", j_str(s.router.input.drag))
+    data.push("over", j_str(s.router.input.over))
+    data.push("pointer", j_f32_arr2(s.router.input.pointer))
+    data.push("events", j_list(s.router.events))
+    let scroll = std.json.object()
+    for i in 0u64..s.router.input.scroll.len() {
+        if s.router.input.scroll.key_at(i) is .Some(k) && s.router.input.scroll.val_at_view(i) is .Some(val) {
+            scroll.push(k.to_owned(),j_f32(val))
+        }
+    }
+    data.push("scroll",scroll.finish())
+    data.finish()
 }
 
 /// Mounts & resolves a piece tree for the given viewport, time, and optional camera VP matrix.
@@ -468,14 +823,18 @@ pub fn Surface.update_pieces(
     time: f32,
     matrix: Option<[f32; 16]>,
 ) fails { UiError } {
+    if !std.f32.is_finite(time) || time < 0.0f32 {
+        fail UiError.Invalid("UI clock requires a finite non-negative time")
+    }
     s.requested_view = view_in.clone_vp()
     let view = s.resolve_viewport(view_in)?
     s.strings = s.locale_strings(view.locale)
     s.view = view.clone_vp()
     s.roots = move roots
 
-    let effective = Vec.with_capacity<Piece>(s.roots.len() + 1u64)
+    let effective = Vec.with_capacity<Piece>(s.roots.len() + s.overlays.len() + 1u64)
     for i in 0u64..s.roots.len() { effective.push(s.roots[i].clone_piece()) }
+    for i in 0u64..s.overlays.len() { effective.push(Piece.from_json(s.overlays[i])) }
     if s.shown_opening is .Some(op) {
         effective.push(op.piece(view.locale))
     }
@@ -525,6 +884,7 @@ pub fn Surface.event(mut s: Surface, e: std.json.Value) -> bool fails { UiError 
 }
 
 pub fn Surface.event_with_point(mut s: Surface, e: std.json.Value, point: Option<RoutePoint>) -> bool fails { UiError } {
+    s.needs_view = true
     s.state_version += 1u64
     let ty = match j_get_str(e, "type") { .Some(t) => t, .None => "" }
     if ty == "push" {
@@ -540,14 +900,46 @@ pub fn Surface.event_with_point(mut s: Surface, e: std.json.Value, point: Option
         s.overlays.truncate(s.overlays.len() - 1u64)
         return true
     }
+    if ty == "reveal" {
+        return s.reveal(e)?
+    }
+    if ty == "key" || ty == "keydown" || ty == "gamepad" || ty == "tab" {
+        if s.traverse_window(e)? {
+            return true
+        }
+    }
     let routed = s.router.route_point(s.tree, e, s.package.config.hot_keys, point)?
+    s.hear_panel()
     for i in 0u64..s.router.outbox.len() {
         if s.commands.len() < MAX_COMMANDS {
             s.commands.push(s.router.outbox[i].clone())
         }
     }
     s.router.outbox = Vec.new<std.json.Value>()
+
+    // Post-event out-of-sight focus re-layout (`lib.rs:472-476`): if focus just scrolled
+    // or moved to a node that was not yet visible, re-resolve immediately so the next key works!
+    if s.router.input.focus.len() > 0u64 && s.roots.len() > 0u64 {
+        let need_relayout = match s.tree.find_index(s.router.input.focus) {
+            .Some(fi) => !s.tree.nodes[fi].visible
+            .None => false
+        }
+        if need_relayout {
+            let roots_copy = Vec.with_capacity<Piece>(s.roots.len())
+            for i in 0u64..s.roots.len() { roots_copy.push(s.roots[i].clone_piece()) }
+            let rv = s.requested_view.clone_vp()
+            let lm = s.last_ms
+            let lmat = s.last_matrix
+            s.update_pieces(move roots_copy, rv, lm, lmat)?
+            s.needs_view = true
+        }
+    }
     routed
+}
+
+/// Convenience wrapper for scene picking with terrain only (`pick.rs::Surface::event_in_world`).
+pub fn Surface.event_in_world<T: HeightfieldTerrain>(mut s: Surface, event: std.json.Value, terrain: T) -> bool fails { UiError } {
+    s.event_in_scene(event, terrain, NoPhysics {})?
 }
 
 /// Routes a desktop pointer or WebXR 3D laser-pointer event against the UI tree + scene terrain/physics.
@@ -711,4 +1103,828 @@ pub fn Surface.digest(s: Surface) -> str {
         h.update_str(canon_json_str(s.overlays[i]))
     }
     h.finish_hex()
+}
+
+priv fn snapshot_view(v: Viewport) -> std.json.Value {
+    let out = std.json.object()
+    out.push("size",j_f32_arr2(v.size))
+    out.push("safeArea",j_f32_arr4(v.safe_area))
+    out.push("scale",j_f32(v.scale))
+    out.push("textScale",j_f32(v.text_scale))
+    out.push("pixelRatio",j_f32(v.pixel_ratio))
+    out.push("locale",j_str(v.locale))
+    out.push("theme",j_str(v.theme))
+    out.push("reducedMotion",j_bool(v.reduced_motion))
+    out.push("contrast",j_bool(v.contrast))
+    if v.screen_reader { out.push("screenReader",j_bool(true)) }
+    out.push("variables",fields_to_json(v.variables))
+    out.finish()
+}
+
+priv fn snapshot_number(v: std.json.Value) -> f32 fails { UiError } {
+    let .Some(n) = v.as_f64() else { fail UiError.Invalid("invalid numeric value in UI snapshot") }
+    let x = n.to_f32()
+    if !std.f32.is_finite(x) { fail UiError.Invalid("non-finite value in UI snapshot") }
+    x
+}
+
+priv fn snapshot_tuple(v: std.json.Value, size: u64) -> [f32;16] fails { UiError } {
+    let .List { items } = v else { fail UiError.Invalid("invalid array in UI snapshot") }
+    if items.len()!=size || size>16u64 { fail UiError.Invalid("wrong array length in UI snapshot") }
+    let values = [0.0f32;16]
+    for i in 0u64..size { values[i] = snapshot_number(items[i])? }
+    values
+}
+
+priv fn snapshot_pair(v: std.json.Value) -> [f32;2] fails { UiError } {
+    let values = snapshot_tuple(v,2u64)?
+    [values[0u64],values[1u64]]
+}
+
+priv fn restore_view(v: std.json.Value) -> Viewport fails { UiError } {
+    let .Object { keys, values } = v else { fail UiError.Invalid("invalid UI viewport snapshot") }
+    let out = Viewport.default()
+    for i in 0u64..u64_min(keys.len(),values.len()) {
+        let name = keys[i]
+        let value = values[i]
+        if name=="size" { out.size = snapshot_pair(value)? }
+        else if name=="safeArea" {
+            let dims = snapshot_tuple(value,4u64)?
+            for k in 0u64..4u64 { out.safe_area[k] = dims[k] }
+        } else if name=="scale" { out.scale = snapshot_number(value)? }
+        else if name=="textScale" { out.text_scale = snapshot_number(value)? }
+        else if name=="pixelRatio" { out.pixel_ratio = snapshot_number(value)? }
+        else if name=="locale" || name=="theme" {
+            let .Some(text) = value.as_str() else { fail UiError.Invalid("invalid UI viewport preference") }
+            if name=="locale" { out.locale = text.clone() } else { out.theme = text.clone() }
+        } else if name=="reducedMotion" || name=="contrast" || name=="screenReader" {
+            let .Bool { value: enabled } = value else { fail UiError.Invalid("invalid UI viewport setting") }
+            if name=="reducedMotion" { out.reduced_motion = enabled }
+            else if name=="contrast" { out.contrast = enabled }
+            else { out.screen_reader = enabled }
+        } else if name=="variables" && value.is_object() { out.variables = fields_from_json(value) }
+        else { fail UiError.Invalid("invalid viewport field in UI snapshot") }
+    }
+    out.validate()?
+    move out
+}
+
+priv fn restore_contact(id: str, item: std.json.Value) -> Contact fails { UiError } {
+    let origin = if j_has(item,"origin") { snapshot_pair(j_get(item,"origin"))? } else { [0.0f32;2] }
+    let .Some(target) = j_get_str(item,"target") else { fail UiError.Invalid("invalid contact target") }
+    let .Some(drag) = j_get_bool(item,"drag") else { fail UiError.Invalid("invalid contact drag") }
+    Contact { id:id.clone(), target, drag, origin, moved:j_get_flag(item,"moved") }
+}
+
+priv fn restore_ray_hit(hit: std.json.Value) -> RayHit fails { UiError } {
+    let .Some(panel) = j_get_str(hit,"panel") else { fail UiError.Invalid("invalid ray panel") }
+    let point = snapshot_tuple(j_get(hit,"point"),3u64)?
+    RayHit {
+        panel
+        local:snapshot_pair(j_get(hit,"local"))?
+        uv:snapshot_pair(j_get(hit,"uv"))?
+        point:[point[0u64],point[1u64],point[2u64]]
+        distance:snapshot_number(j_get(hit,"distance"))?
+        device:j_get_str(hit,"device") ?? ""
+        hand:j_get_str(hit,"hand") ?? ""
+    }
+}
+
+/// Captures a deterministic JSON snapshot of UI state, interaction, focus stack, scope,
+/// virtual windows, and overlays (`lib.rs::Surface::snapshot`).
+pub fn Surface.snapshot(s: Surface) -> std.json.Value {
+    let inp = std.json.object()
+    inp.push("focus", j_str(s.router.input.focus))
+    inp.push("hover", j_str(s.router.input.hover))
+    inp.push("active", j_str(s.router.input.active))
+    inp.push("capture", j_str(s.router.input.capture))
+    inp.push("drag", j_str(s.router.input.drag))
+    inp.push("pointer", j_f32_arr2(s.router.input.pointer))
+    inp.push("composing", j_str(s.router.input.composing))
+    if s.router.input.column is .Some(col) { inp.push("column", j_f32(col)) }
+    if s.router.input.pinned { inp.push("pinned",j_bool(true)) }
+    if !s.router.input.popup.is_empty() { inp.push("popup",j_str(s.router.input.popup)) }
+    if s.router.input.highlight>0u64 { inp.push("highlight",j_u64(s.router.input.highlight)) }
+    if !s.router.input.typed.is_empty() { inp.push("typed",j_str(s.router.input.typed)) }
+    if s.router.input.typed_at!=0.0f32 { inp.push("typedAt",j_f32(s.router.input.typed_at)) }
+    if !s.router.input.carry.is_empty() { inp.push("carry",j_str(s.router.input.carry)) }
+    if !s.router.input.over.is_empty() { inp.push("over",j_str(s.router.input.over)) }
+    if s.router.input.ray_hit is .Some(hit) {
+        let ray = std.json.object()
+        ray.push("panel",j_str(hit.panel))
+        ray.push("local",j_f32_arr2(hit.local))
+        ray.push("uv",j_f32_arr2(hit.uv))
+        ray.push("point",j_f32_arr3(hit.point))
+        ray.push("distance",j_f32(hit.distance))
+        if !hit.device.is_empty() { ray.push("device",j_str(hit.device)) }
+        if !hit.hand.is_empty() { ray.push("hand",j_str(hit.hand)) }
+        inp.push("rayHit",ray.finish())
+    }
+    if !s.router.input.contacts.is_empty() {
+        let cs = std.json.object()
+        for c in s.router.input.contacts {
+            let co = std.json.object()
+            co.push("target",j_str(c.target))
+            co.push("drag",j_bool(c.drag))
+            if c.origin[0u64]!=0.0f32 || c.origin[1u64]!=0.0f32 { co.push("origin",j_f32_arr2(c.origin)) }
+            if c.moved { co.push("moved",j_bool(true)) }
+            cs.push(c.id.clone(),co.finish())
+        }
+        inp.push("contacts",cs.finish())
+    }
+    inp.push("text", fields_to_json(s.router.input.text))
+    let sels = std.json.object()
+    for i in 0u64..s.router.input.selections.len() {
+        if s.router.input.selections.key_at(i) is .Some(k) && s.router.input.selections.val_at_view(i) is .Some(sel) {
+            let so = std.json.object()
+            so.push("anchor", j_u64(sel.anchor))
+            so.push("caret", j_u64(sel.caret))
+            so.push("upstream", j_bool(sel.upstream))
+            sels.push(k.to_owned(), so.finish())
+        }
+    }
+    if s.router.input.selections.len()>0u64 { inp.push("selections", sels.finish()) }
+    let scs = std.json.object()
+    for i in 0u64..s.router.input.scroll.len() {
+        if s.router.input.scroll.key_at(i) is .Some(k) && s.router.input.scroll.val_at_view(i) is .Some(val) {
+            scs.push(k.to_owned(), j_f32(val))
+        }
+    }
+    inp.push("scroll", scs.finish())
+
+    let out = std.json.object()
+    out.push("version",j_u64(s.package.config.version.to_u64()))
+    out.push("state",s.state)
+    out.push("local",s.local)
+    if s.windows is .Object { keys, .. } && keys.len()>0u64 { out.push("windows",s.windows) }
+    out.push("interaction",inp.finish())
+    out.push("focusStack",fields_to_json(s.router.saved_focus))
+    out.push("scope",j_str(s.router.scope))
+    out.push("overlays",j_list(s.overlays))
+    out.push("serial",j_u64(s.router.serial))
+    out.push("model",s.bound_model())
+    out.push("view",snapshot_view(s.view))
+    out.push("timeMs",j_f32(s.last_ms))
+    if s.last_matrix is .Some(mat) {
+        let projection = Vec.with_capacity<std.json.Value>(16u64)
+        for i in 0u64..16u64 { projection.push(j_f32(mat[i])) }
+        out.push("projection",j_list(projection))
+    } else { out.push("projection",std.json.Value.Null) }
+    out.finish()
+}
+
+/// Restores a snapshot produced by `Surface.snapshot()` with full limit & finiteness checks
+/// (`lib.rs::Surface::restore`).
+pub fn Surface.restore(mut s: Surface, save: std.json.Value) fails { UiError } {
+    match save {
+        .Object { .. } => {}
+        _ => fail UiError.Invalid("UI snapshot must be an object")
+    }
+    // Early Venom exports wrote input/savedFocus without a version. Keep
+    // those saves readable while writing the engine's versioned wire format.
+    let legacy = !j_has(save,"version") && j_has(save,"input") && j_has(save,"savedFocus")
+    if !legacy && j_get_u64(save,"version")!=.Some(s.package.config.version.to_u64()) {
+        fail UiError.Invalid("incompatible UI state version")
+    }
+    let inp_v = j_get(save,if legacy { "input" } else { "interaction" })
+    let focus_stack = j_get(save,if legacy { "savedFocus" } else { "focusStack" })
+    if !inp_v.is_object() || !focus_stack.is_object() || !j_get(save,"state").is_object()
+        || !j_get(save,"local").is_object() || !(j_get(save,"overlays") is .List { .. }) {
+        fail UiError.Invalid("invalid UI snapshot")
+    }
+    let view = if legacy { s.view.clone_vp() } else { restore_view(j_get(save,"view"))? }
+    let time_ms = if j_has(save,"timeMs") { snapshot_number(j_get(save,"timeMs"))? } else { 0.0f32 }
+    if time_ms<0.0f32 { fail UiError.Invalid("UI clock requires a finite non-negative time") }
+    let matrix: Option<[f32;16]> = if j_get(save,"projection") is .Null { .None }
+        else { .Some(snapshot_tuple(j_get(save,"projection"),16u64)?) }
+    let next_in = Interaction.default()
+    next_in.focus = j_get_str(inp_v, "focus") ?? ""
+    next_in.hover = j_get_str(inp_v, "hover") ?? ""
+    next_in.active = j_get_str(inp_v, "active") ?? ""
+    next_in.capture = j_get_str(inp_v, "capture") ?? ""
+    next_in.drag = j_get_str(inp_v, "drag") ?? ""
+    next_in.composing = j_get_str(inp_v, "composing") ?? ""
+    if j_get_f64(inp_v, "column") is .Some(c) {
+        if !std.f64.is_finite(c) { fail UiError.Invalid("non-finite snapshot column") }
+        next_in.column = .Some(c.to_f32())
+    }
+    next_in.pinned = j_get_flag(inp_v, "pinned")
+    next_in.popup = j_get_str(inp_v, "popup") ?? ""
+    next_in.highlight = j_get_u64(inp_v, "highlight") ?? 0u64
+    next_in.typed = j_get_str(inp_v, "typed") ?? ""
+    let tat = j_get_f64(inp_v, "typedAt") ?? 0.0
+    if !std.f64.is_finite(tat) { fail UiError.Invalid("non-finite snapshot typedAt") }
+    next_in.typed_at = tat.to_f32()
+    next_in.carry = j_get_str(inp_v, "carry") ?? ""
+    next_in.over = j_get_str(inp_v, "over") ?? ""
+
+    if next_in.composing.len()>EDITING_MAX_BYTES || next_in.popup.len()>MAX_ID_LEN
+        || next_in.carry.len()>MAX_ID_LEN || next_in.over.len()>MAX_ID_LEN
+        || next_in.highlight>MAX_CHOICES || next_in.typed.len()>1024u64
+        || !std.f32.is_finite(next_in.typed_at) {
+        fail UiError.Invalid("invalid UI text field snapshot")
+    }
+    if next_in.column is .Some(column) && !std.f32.is_finite(column) {
+        fail UiError.Invalid("invalid UI text column")
+    }
+    if j_has(inp_v,"pointer") { next_in.pointer = snapshot_pair(j_get(inp_v,"pointer"))? }
+    if !(j_get(inp_v,"rayHit") is .Null) {
+        next_in.ray_hit = .Some(restore_ray_hit(j_get(inp_v,"rayHit"))?)
+    }
+    if inp_v.get_view("contacts") is .Some(cv) {
+        match cv {
+            .Object { keys,values } => {
+                let n = u64_min(keys.len(),values.len())
+                if n>MAX_CONTACTS { fail UiError.LimitExceeded("snapshot contact limit exceeded") }
+                for i in 0u64..n { next_in.upsert_contact(restore_contact(keys[i],values[i])?) }
+            }
+            .List { items } => {
+                if !legacy { fail UiError.Invalid("invalid snapshot contact map") }
+                if items.len()>MAX_CONTACTS { fail UiError.LimitExceeded("snapshot contact limit exceeded") }
+                for i in 0u64..items.len() {
+                    let it = items.get(i)
+                    next_in.upsert_contact(restore_contact(j_get_str(it,"id") ?? "",it)?)
+                }
+            }
+            _ => fail UiError.Invalid("invalid snapshot contact map")
+        }
+    }
+    next_in.text = fields_from_json(j_get(inp_v, "text"))
+    for i in 0u64..next_in.text.len() {
+        if next_in.text.val_at_view(i) is .Some(tv) {
+            if tv.len() > EDITING_MAX_BYTES { fail UiError.LimitExceeded("snapshot text exceeds 4 MiB") }
+        }
+    }
+    match inp_v.get_view("selections") {
+        .Some(sv) => match sv {
+            .Object { keys, values } => {
+                let n = u64_min(keys.len(), values.len())
+                if n > MAX_SELECTIONS { fail UiError.LimitExceeded("snapshot selection limit exceeded") }
+                for i in 0u64..n {
+                    let it = values.get(i)
+                    let anchor = j_get_u64(it,"anchor") ?? (EDITING_MAX_BYTES+1u64)
+                    let caret = j_get_u64(it,"caret") ?? (EDITING_MAX_BYTES+1u64)
+                    if keys[i].is_empty() || keys[i].len()>MAX_ID_LEN
+                        || anchor>EDITING_MAX_BYTES || caret>EDITING_MAX_BYTES {
+                        fail UiError.Invalid("invalid UI text field snapshot")
+                    }
+                    let _ = next_in.selections.insert(keys.get(i).clone(), Selection {
+                        anchor
+                        caret
+                        upstream: j_get_flag(it, "upstream")
+                    })
+                }
+            }
+            _ => {}
+        }
+        .None => {}
+    }
+    match inp_v.get_view("scroll") {
+        .Some(sv) => match sv {
+            .Object { keys, values } => {
+                let n = u64_min(keys.len(), values.len())
+                for i in 0u64..n {
+                    let v = values.get(i).as_f64() ?? 0.0
+                    if !std.f64.is_finite(v) || v < 0.0 { fail UiError.Invalid("invalid scroll offset in snapshot") }
+                    let _ = next_in.scroll.insert(keys.get(i).clone(), v.to_f32())
+                }
+            }
+            _ => {}
+        }
+        .None => {}
+    }
+
+    let next_overlays = Vec.new<std.json.Value>()
+    match save.get_view("overlays") {
+        .Some(ov) => match ov {
+            .List { items } => {
+                if items.len() > MAX_OVERLAYS { fail UiError.LimitExceeded("snapshot overlay limit exceeded") }
+                for i in 0u64..items.len() { next_overlays.push(items.get(i).clone()) }
+            }
+            _ => {}
+        }
+        .None => {}
+    }
+
+    let next_windows = j_get(save, "windows")
+    if next_windows.is_object() { validate_windows(next_windows)? }
+
+    s.state = j_get(save, "state")
+    s.local = j_get(save, "local")
+    s.windows = if next_windows.is_object() { next_windows } else { j_empty_obj() }
+    s.model = j_get(save, "model")
+    s.live_state = .None
+    s.live_state_rev = 0u64
+    s.router.input = move next_in
+    s.router.saved_focus = fields_from_json(focus_stack)
+    s.router.serial = j_get_u64(save,"serial") ?? 0u64
+    s.view = view.clone_vp()
+    s.requested_view = move view
+    s.last_matrix = matrix
+    s.last_ms = time_ms
+    s.router.scope = j_get_str(save, "scope") ?? ""
+    s.router.events.clear()
+    s.overlays = move next_overlays
+    s.commands.clear()
+    s.invalidate_cache()
+    s.state_version += 1u64
+}
+
+/// Live-edit atomic package replacement with atlas validation & 1-deep rollback backup
+/// (`lib.rs::Surface::replace`). Preserves live state, focus, and scroll on success;
+/// leaves `s` untouched on error.
+pub fn Surface.replace(mut s: Surface, data: [u8]) fails { UiError } {
+    let next_pkg = Package.open_pui(data)?
+    let _ = s.replace_with_atlas(move next_pkg)?
+}
+
+/// Install a decoded package and return the validated atlas for its first
+/// draw. Native hosts can inspect code and presentation before committing
+/// without picking a separate error policy for image or layout failures.
+pub fn Surface.replace_with_atlas(mut s: Surface, move next_pkg: Package) -> Atlas fails { UiError } {
+    s.replace_mounted(move next_pkg,.None)?
+}
+
+/// A host that has already evaluated the incoming program can validate its
+/// new tree directly. A JavaScript host mounts its new tree synchronously
+/// after this call and undoes the install on an exception.
+pub fn Surface.replace_mounted(
+    mut s: Surface, move next_pkg: Package, move mounted: Option<Vec<Piece>>,
+) -> Atlas fails { UiError } {
+    let atlas = s.stage_replacement(move next_pkg,move mounted)?
+    s.accept_replacement()
+    move atlas
+}
+
+/// Defer dismissal of the previous rollback point until a host with its
+/// own script runtime has also verified mounting, input and draw data.
+pub fn Surface.stage_replacement(
+    mut s: Surface, move next_pkg: Package, move mounted: Option<Vec<Piece>>,
+) -> Atlas fails { UiError } {
+    if (next_pkg.config.plane is .Some(_)) != (s.package.config.plane is .Some(_)) {
+        fail UiError.Invalid("switching between spatial and planar rendering requires a new player")
+    }
+    let candidate = Surface.new(move next_pkg)
+    candidate.router = s.router.clone_r()
+    candidate.restore(s.snapshot())?
+    candidate.revision = s.revision + 1u32
+    candidate.shown_opening = s.shown_opening
+    candidate.opens_since = s.opens_since
+    candidate.requested_view = s.requested_view.clone_vp()
+    candidate.last_ms = s.last_ms
+    candidate.last_matrix = s.last_matrix
+    let roots = match move mounted {
+        .Some(pieces) => move pieces
+        .None => {
+            let copied = Vec.with_capacity<Piece>(s.roots.len())
+            for old in s.roots { copied.push(old.clone_piece()) }
+            move copied
+        }
+    }
+    if !roots.is_empty() {
+        candidate.update_pieces(move roots,s.requested_view,s.last_ms,s.last_matrix)?
+    }
+    if candidate.has_commands() { fail UiError.Invalid("UI replacements cannot emit commands during mounting") }
+    let atlas = Atlas.from_package(candidate.package)?
+    atlas.prepare(candidate)?
+    if atlas.dropped>0u64 {
+        fail UiError.LimitExceeded("replacement exceeds the UI atlas or draw budget")
+    }
+    let old = std.mem.replace(mut s,move candidate)
+    // At most one previous surface and its fallback during a synchronous
+    // mount, even if a host did not explicitly finish its last replacement.
+    old.accept_replacement()
+    s.backup.push(move old)
+    move atlas
+}
+
+pub fn Surface.accept_replacement(mut s: Surface) {
+    if !s.backup.is_empty() { s.backup[0u64].backup.clear() }
+}
+
+pub fn Surface.cancel_replacement(mut s: Surface) -> bool {
+    let previous = s.backup.pop() catch { _ => return false }
+    s = move previous
+    true
+}
+
+priv fn rejected_ui_trigger(s: Surface) -> std.json.Value {
+    if s.router.events.is_empty() { return .Null }
+    let idx = s.router.events.len()-1u64
+    for i in 0u64..s.router.events.len() {
+        if !(j_get(s.router.events[i],"action") is .Null) { idx = i }
+    }
+    let ev = s.router.events[idx]
+    let target = j_get_str(ev,"current") ?? (j_get_str(ev,"id") ?? "")
+    let out = std.json.object()
+    out.push("kind",j_get(ev,"kind"))
+    out.push("action",j_get(ev,"action"))
+    out.push("node",j_str(target))
+    match s.tree.find_index(target) {
+        .Some(ni) => out.push("source",j_str(s.tree.nodes[ni].path))
+        .None => out.push("source",std.json.Value.Null)
+    }
+    out.finish()
+}
+
+/// Recover the whole prior surface at the current game tick. Transient
+/// pointer ownership and commands from the rejected event are consumed.
+pub fn Surface.rollback(mut s: Surface, reason: str) -> bool {
+    let previous = s.backup.pop() catch { _ => return false }
+    let bytes: [u8] = reason
+    let end = 0u64
+    for _ in 0u64..2048u64 {
+        if end>=bytes.len() { break }
+        end = decode_utf8_at(bytes,end).end
+    }
+    let report = std.json.object()
+    report.push("rejected",j_str(s.package.digest))
+    report.push("restored",j_str(previous.package.digest))
+    report.push("revision",j_u64(s.revision.to_u64()))
+    report.push("reason",j_str(reason[0u64..end].clone()))
+    report.push("trigger",rejected_ui_trigger(s))
+    report.push("scope",j_str("UI state at the last swap. Gameplay remains at its committed tick."))
+    previous.backup.clear()
+    previous.router.input.contacts.clear()
+    previous.router.input.capture = ""
+    previous.router.input.active = ""
+    previous.router.input.drag = ""
+    previous.router.input.composing = ""
+    previous.router.events.clear()
+    previous.commands.clear()
+    previous.rejection = .Some(report.finish())
+    previous.invalidate_cache()
+    s = move previous
+    true
+}
+
+/// Full UI inspection report matching `crates/interface/src/lib.rs::Surface::inspect`.
+pub fn Surface.inspect(s: Surface, start: u64, limit: u64, hidden: bool) -> std.json.Value {
+    let base = s.tree.inspect(s.router.input, start, limit, hidden)
+    let out = j_set(base, "revision", j_u64(s.revision.to_u64()))
+    out = j_set(out, "focus", j_str(s.router.input.focus))
+    out = j_set(out, "hover", j_str(s.router.input.hover))
+    out = j_set(out, "active", j_str(s.router.input.active))
+    out = j_set(out, "drag", j_str(s.router.input.drag))
+    out = j_set(out, "over", j_str(s.router.input.over))
+    out = j_set(out, "state", s.state)
+    out = j_set(out, "windows", s.window_report())
+    out = j_set(out, "bindings", s.bound_model())
+    out = j_set(out, "semantics", j_list(s.tree.semantics()))
+    out = j_set(out, "trace", j_list(s.router.trace))
+    if s.rejection is .Some(rej) {
+        out = j_set(out, "rejection", rej)
+        out = j_set(out, "rejectedEdit", rej)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Venom Portable UI Runtime Context (`UiContext`, `UiProgram`)
+// Replaces `ui.psy` without Psychoscript: `t`, `local`, `emit`, `command`, `send`, `virtualize`!
+// ---------------------------------------------------------------------------
+
+pub struct UiContext {
+    pub game: std.json.Value
+    /// Optional lent live `game.state` snapshot shared into the lazy view without copying
+    /// into `ctx.game` (ER-122).
+    pub live_state: Option<std.json.Value>
+    pub state: std.json.Value
+    pub local: std.json.Value
+    pub viewport: Viewport
+    pub strings: Fields
+    pub scroll: pe_codec.SortedMap<f32>
+    pub windows: std.json.Value
+    pub commands: Vec<std.json.Value>
+    pub read_opening: bool
+    pub read_game_keys: std.Set<str>
+    pub read_state_keys: std.Set<str>
+    pub read_ui_keys: std.Set<str>
+    pub read_state_whole: bool
+    pub tracked_reads: bool
+}
+
+pub fn UiContext.t(ctx: UiContext, key: str, fallback: str) -> str {
+    match ctx.strings.get_cloned(key) {
+        .Some(v) => v
+        .None => if fallback.len() > 0u64 { fallback.clone() } else { key.clone() }
+    }
+}
+
+pub fn UiContext.emit(mut ctx: UiContext, name: str, value: f64) {
+    let o = std.json.object()
+    o.push("kind", j_str("input"))
+    o.push("name", j_str(name))
+    o.push("value", j_f64(value))
+    ctx.commands.push(o.finish())
+}
+
+pub fn UiContext.command(mut ctx: UiContext, name: str, data: std.json.Value) {
+    let o = std.json.object()
+    o.push("kind", j_str("platform"))
+    o.push("name", j_str(name))
+    o.push("data", data)
+    ctx.commands.push(o.finish())
+}
+
+pub fn UiContext.send(mut ctx: UiContext, event: std.json.Value) {
+    let o = std.json.object()
+    o.push("kind", j_str("event"))
+    o.push("event", event)
+    ctx.commands.push(o.finish())
+}
+
+pub fn UiContext.read_game_opening(mut ctx: UiContext) -> std.json.Value {
+    ctx.read_opening = true
+    let _ = ctx.read_game_keys.insert("opening")
+    j_get(ctx.game, "opening")
+}
+
+/// Marks a lazy dependency on a top-level field of `u.game` (ER-122). When `key == "state"`,
+/// reads from `ctx.live_state` if present (otherwise `ctx.game["state"]`) and marks whole state read.
+pub fn UiContext.read_game_field(mut ctx: UiContext, key: str) -> std.json.Value {
+    ctx.tracked_reads = true
+    let _ = ctx.read_game_keys.insert(key.clone())
+    if key == "opening" { ctx.read_opening = true }
+    if key == "state" {
+        ctx.read_state_whole = true
+        return match ctx.live_state {
+            .Some(lv) => lv.clone()
+            .None => j_get(ctx.game, "state")
+        }
+    }
+    j_get(ctx.game, key)
+}
+
+/// Marks a lazy dependency on a single field `key` of `u.game.state` without cloning unread
+/// state fields (parted state view matching `crates/world/src/rules/view.rs::Scope::part`, ER-122).
+pub fn UiContext.read_game_state_field(mut ctx: UiContext, key: str) -> Option<std.json.Value> {
+    ctx.tracked_reads = true
+    let _ = ctx.read_game_keys.insert("state")
+    let _ = ctx.read_state_keys.insert(key.clone())
+    if ctx.live_state is .Some(lv) {
+        return match lv.get_view(key) {
+            .Some(v) => .Some(v.to_owned())
+            .None => .None
+        }
+    }
+    match ctx.game.get_view("state") {
+        .Some(st) => match st.get_view(key) {
+            .Some(v) => .Some(v.to_owned())
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+/// Reads the entire `u.game.state` value (for whole-state operations such as `JSON.stringify`
+/// or `structuredClone`), recording `read_state_whole = true` (ER-122).
+pub fn UiContext.read_game_state_whole(mut ctx: UiContext) -> std.json.Value {
+    ctx.tracked_reads = true
+    let _ = ctx.read_game_keys.insert("state")
+    ctx.read_state_whole = true
+    match ctx.live_state {
+        .Some(lv) => lv.clone()
+        .None => j_get(ctx.game, "state")
+    }
+}
+
+/// Returns the keys of `u.game.state` in JS enumeration order (array indices first, then insertion order).
+pub fn UiContext.game_state_keys(mut ctx: UiContext) -> Vec<str> {
+    ctx.tracked_reads = true
+    let _ = ctx.read_game_keys.insert("state")
+    if ctx.live_state is .Some(lv) {
+        return json_js_key_order(lv)
+    }
+    match ctx.game.get_view("state") {
+        .Some(st) => json_js_key_order(st)
+        .None => Vec.new<str>()
+    }
+}
+
+/// Returns the keys of `u.game` in JS enumeration order (keeping `"state"` in its slot even when lent).
+pub fn UiContext.game_keys(ctx: UiContext) -> Vec<str> {
+    json_js_key_order(ctx.game)
+}
+
+/// Marks a lazy dependency on an interaction field of the UI record (`scroll`, `focus`, `hover`,
+/// `drag`, `over`, `pointer`, `events`).
+pub fn UiContext.read_ui_field(mut ctx: UiContext, key: str) {
+    ctx.tracked_reads = true
+    let _ = ctx.read_ui_keys.insert(key.clone())
+}
+
+pub trait UiProgram {
+    fn handle(mut p: Self, event: std.json.Value, mut ctx: UiContext) fails { UiError }
+    fn view(mut p: Self, mut ctx: UiContext) -> Vec<Piece> fails { UiError }
+}
+
+priv fn Surface.finish_cached_step(
+    mut s: Surface,
+    view_in: Viewport,
+    time: f32,
+    matrix: Option<[f32; 16]>,
+) fails { UiError } {
+    // Re-resolve CSS/layout/reconcile on existing roots (e.g. `:hover` or pointer motion)
+    // without re-evaluating `program.view()` or cloning `game.state`!
+    let roots_copy = Vec.with_capacity<Piece>(s.roots.len())
+    for i in 0u64..s.roots.len() { roots_copy.push(s.roots[i].clone_piece()) }
+    s.update_pieces(move roots_copy, view_in, time, matrix)?
+}
+
+priv fn Surface.eval_and_commit_program<P: UiProgram>(
+    mut s: Surface,
+    mut program: P,
+    game: std.json.Value,
+    live_state: Option<std.json.Value>,
+    live_state_rev: u64,
+    view_in: Viewport,
+    time: f32,
+    matrix: Option<[f32; 16]>,
+) fails { UiError } {
+    if !std.f32.is_finite(time) || time < 0.0f32 {
+        fail UiError.Invalid("UI clock requires a finite non-negative time")
+    }
+    let resolved_view = s.resolve_viewport(view_in.clone_vp())?
+    let strings = s.locale_strings(resolved_view.locale)
+    let vm_input = VmInputKey.of(s.router.input)
+    let had_events = s.router.events.len() > 0u64
+    let read_opening_last = s.last_read_keys.contains("opening")
+    let opening_same = opening_untold(j_get(game, "opening"), read_opening_last) == s.shown_opening
+
+    let known = s.view_cache_valid
+        && Viewport.eq_vp(resolved_view, s.view)
+        && Viewport.eq_vp(resolved_view, s.tree.viewport)
+        && fields_eq(strings, s.strings)
+        && !s.last_ui_reads.contains("events")
+        && s.reads_input_like(vm_input)
+        && opening_same
+        && s.reads_game_like(game, live_state, live_state_rev)
+
+    if known && !had_events {
+        s.model = game.clone()
+        match live_state {
+            .Some(lv) => {
+                if live_state_rev == 0u64 || s.live_state_rev != live_state_rev || (s.live_state is .None) {
+                    s.live_state = .Some(lv.clone())
+                    s.live_state_rev = live_state_rev
+                }
+            }
+            .None => {
+                s.live_state = .None
+                s.live_state_rev = 0u64
+            }
+        }
+        s.needs_view = false
+        s.last_vm_input = .Some(move vm_input)
+        s.finish_cached_step(view_in, time, matrix)?
+        return
+    }
+
+    let scroll_copy = sorted_f32_map_clone(s.router.input.scroll)
+    let ctx = UiContext {
+        game: game.clone()
+        live_state: match live_state { .Some(lv) => .Some(lv.clone()), .None => .None }
+        state: s.state.clone()
+        local: s.local.clone()
+        viewport: resolved_view
+        strings: strings.clone_map()
+        scroll: move scroll_copy
+        windows: j_empty_obj()
+        commands: Vec.new<std.json.Value>()
+        read_opening: false
+        read_game_keys: Set.new<str>()
+        read_state_keys: Set.new<str>()
+        read_ui_keys: Set.new<str>()
+        read_state_whole: false
+        tracked_reads: false
+    }
+
+    let pending = Vec.with_capacity<std.json.Value>(s.router.events.len())
+    for i in 0u64..s.router.events.len() { pending.push(s.router.events[i].clone()) }
+    s.router.events.clear()
+
+    for i in 0u64..pending.len() {
+        program.handle(pending[i], mut ctx)?
+    }
+    for i in 0u64..ctx.commands.len() {
+        s.push_command(ctx.commands[i], pending.view_of())?
+    }
+
+    let roots = program.view(mut ctx)?
+    s.view_evals += 1u64
+    validate_windows(ctx.windows)?
+    let state_mutated = !json_same_order(ctx.state, s.state) || !json_same_order(ctx.local, s.local)
+    s.state = ctx.state
+    s.local = ctx.local
+    s.windows = ctx.windows
+
+    let untold = opening_untold(j_get(game, "opening"), ctx.read_opening)
+    s.opens(untold, time)
+
+    s.model = game.clone()
+    match live_state {
+        .Some(lv) => {
+            if live_state_rev == 0u64 || s.live_state_rev != live_state_rev || (s.live_state is .None) {
+                s.live_state = .Some(lv.clone())
+                s.live_state_rev = live_state_rev
+            }
+        }
+        .None => {
+            s.live_state = .None
+            s.live_state_rev = 0u64
+        }
+    }
+    s.needs_view = false
+    s.last_vm_input = .Some(move vm_input)
+    s.takes_state_whole = ctx.read_state_whole
+    if ctx.tracked_reads {
+        s.last_model_keys = j_object_keys(s.model)
+        s.last_read_keys = move ctx.read_game_keys
+        s.last_state_reads = move ctx.read_state_keys
+        s.last_ui_reads = move ctx.read_ui_keys
+        s.view_cache_valid = !state_mutated
+    } else {
+        s.view_cache_valid = false
+    }
+
+    s.update_pieces(move roots, view_in, time, matrix)?
+}
+
+/// Runs one full UI frame for a pure-Venom `UiProgram` with an owned `game` model
+/// (matching `Surface::update` in `crates/interface/src/lib.rs`, ER-122):
+/// 1. Fast-skips `program.view()` when all tracked read dependencies (preserving JS key order)
+///    are unchanged.
+/// 2. Drains pending router events into `program.handle(event, mut ctx)`.
+/// 3. Validates & queues commands (with opening slip-guard enforcement).
+/// 4. Builds piece tree via `program.view(mut ctx)`, checks `opening_untold`, validates windows,
+///    clears any lent `live_state`, and resolves layout/styles/hit-test/a11y!
+pub fn Surface.step_program<P: UiProgram>(
+    mut s: Surface,
+    mut program: P,
+    game: std.json.Value,
+    view_in: Viewport,
+    time: f32,
+    matrix: Option<[f32; 16]>,
+) fails { UiError } {
+    if !std.f32.is_finite(time) || time < 0.0f32 {
+        fail UiError.Invalid("UI clock requires a finite non-negative time")
+    }
+    let resolved_view = if s.view_cache_valid && Viewport.eq_vp(view_in, s.requested_view) {
+        s.view.clone_vp()
+    } else {
+        s.resolve_viewport(view_in.clone_vp())?
+    }
+    let vm_input = VmInputKey.of(s.router.input)
+    if s.can_skip_vm_model(game, resolved_view, vm_input) {
+        s.model = game.clone()
+        s.live_state = .None
+        s.live_state_rev = 0u64
+        s.finish_cached_step(view_in, time, matrix)?
+        return
+    }
+    s.eval_and_commit_program(mut program, game, .None, 0u64, view_in, time, matrix)?
+}
+
+/// Runs one full UI frame directly against a lent live simulation `state` without copying
+/// `game.state` into `s.model` (matching `Surface::update_with_world` in `crates/interface/src/lib.rs`, ER-122).
+/// `bound_model` should have `"state": null` (e.g. from `bind_world_model(..., lent: true)`) so
+/// `"state"` keeps its exact JS enumeration slot while its value is read from `live_state`.
+pub fn Surface.step_program_live<P: UiProgram>(
+    mut s: Surface,
+    mut program: P,
+    bound_model: std.json.Value,
+    live_state: Option<std.json.Value>,
+    live_state_rev: u64,
+    view_in: Viewport,
+    time: f32,
+    matrix: Option<[f32; 16]>,
+) fails { UiError } {
+    if !std.f32.is_finite(time) || time < 0.0f32 {
+        fail UiError.Invalid("UI clock requires a finite non-negative time")
+    }
+    let resolved_view = if s.view_cache_valid && Viewport.eq_vp(view_in, s.requested_view) {
+        s.view.clone_vp()
+    } else {
+        s.resolve_viewport(view_in.clone_vp())?
+    }
+    let vm_input = VmInputKey.of(s.router.input)
+    if s.can_skip_vm_live(bound_model, live_state, live_state_rev, resolved_view, vm_input) {
+        s.model = bound_model.clone()
+        match live_state {
+            .Some(lv) => {
+                if live_state_rev == 0u64 || s.live_state_rev != live_state_rev || (s.live_state is .None) {
+                    s.live_state = .Some(lv.clone())
+                    s.live_state_rev = live_state_rev
+                }
+            }
+            .None => {
+                s.live_state = .None
+                s.live_state_rev = 0u64
+            }
+        }
+        s.finish_cached_step(view_in, time, matrix)?
+        return
+    }
+    s.eval_and_commit_program(mut program, bound_model, live_state, live_state_rev, view_in, time, matrix)?
 }

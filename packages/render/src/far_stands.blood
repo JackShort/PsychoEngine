@@ -1,0 +1,250 @@
+/// Distant static models whose real meshes would exceed the frame budget.
+/// A cell's fallback stays visible until every view it needs is ready.
+namespace pe_render
+
+@derive(Copy)
+struct StandRow {
+    look: u64
+    cell: u32
+    at: pe_math.Vec3
+    turn: pe_math.Quat
+}
+
+struct StandCell {
+    key: str
+    offset: pe_math.Vec3
+    start: u64
+    end: u64
+    bounds: PieceBounds
+    shelter: [f32; 2]
+}
+
+struct StandLook {
+    key: str
+    shape: StandShape
+    copies: u64 = 0u64
+    picture: Option<StandPicture> = .None
+}
+
+struct StandPlan {
+    ids: pe_codec.SortedMap<u64> = pe_codec.SortedMap.new<u64>()
+    looks: Vec<StandLook> = []
+    cells: Vec<StandCell> = []
+    rows: Vec<StandRow> = []
+}
+
+fn StandPlan.collect(
+    mut p: StandPlan, mut cast: SceneCast, scene: SceneModels, slots: pe_codec.SortedMap<StreamedSlot>,
+    visuals: [FarVisualRef], key: str, off: pe_math.Vec3, size: f32,
+) {
+    if visuals.is_empty() || p.rows.len() + visuals.len() > STAND_LIMIT { return }
+    let start = p.rows.len()
+    let bounds = PieceBounds {}
+    let area = 0.0f32
+    let tall = 0.0f32
+    for v in visuals {
+        let .Some(slot) = slots.get_view(v.mesh) else { p.rows.truncate(start); return }
+        if !slot.ready { p.rows.truncate(start); return }
+        let which = v.stand_key()
+        let look = if p.ids.get_cloned(which) is .Some(id) { id } else {
+            let .Ok(actor) = cast.streamed(v, slot.slot, scene.living[0u64].models, scene.books[0u64], 0u32, pe_math.Mat4.identity()) else {
+                p.rows.truncate(start)
+                return
+            }
+            let .Some(shape) = StandShape.from_actor(actor, scene.lists.models) else { p.rows.truncate(start); return }
+            let id = p.looks.len()
+            let _ = p.ids.insert(which.clone(), id)
+            p.looks.push(StandLook { key: move which, shape: move shape })
+            id
+        }
+        let shape: view StandShape = p.looks[look].shape
+        let at = pe_math.Vec3.from_array(v.translation)
+        let turn = far_safe_quat(v.rotation)
+        let centre = off.add(at).add(turn.mul_vec3(shape.centre))
+        let radius = pe_math.Vec3.splat(std.f32.sqrt(shape.high * shape.high + shape.wide * shape.wide))
+        bounds.join(PieceBounds { lo: centre.sub(radius), hi: centre.add(radius) })
+        let one = 0.3f32 * 2.0f32 * shape.wide * 2.0f32 * shape.high
+        area += one
+        tall += one * 2.0f32 * shape.high
+        p.rows.push(StandRow { look, cell: p.cells.len().to_u32(), at, turn })
+    }
+    for i in start..p.rows.len() { p.looks[p.rows[i].look].copies += 1u64 }
+    let top = tall / std.num.max(area, 0.000001f32)
+    let shelter = [area / (size * size * std.num.max(top, 0.001f32)), top]
+    p.cells.push(StandCell { key: key.clone(), offset: off, start, end: p.rows.len(), bounds, shelter })
+}
+
+@derive(Copy)
+struct StandRange {
+    group: pe_gpu_abi.BindGroup
+    start: u32
+    count: u32
+    casts: bool
+}
+
+@derive(Copy)
+struct StandTable {
+    rows: pe_gpu_abi.Buffer
+    rows_bytes: u64
+    cells: pe_gpu_abi.Buffer
+    cells_bytes: u64
+    group: pe_gpu_abi.BindGroup
+}
+
+@derive(Copy)
+struct StandBounds {
+    key: u64
+    bounds: PieceBounds
+    count: u32
+    cell: u32
+}
+
+struct StandField {
+    pictures: pe_codec.SortedMap<StandPicture> = pe_codec.SortedMap.new<StandPicture>()
+    baker: Option<StandBaker> = .None
+    layout: Option<StandLayouts> = .None
+    table: Option<StandTable> = .None
+    ranges: Vec<StandRange> = []
+    visible: Vec<StandBounds> = []
+    homes: Vec<u32> = []
+    maps: Vec<(u32, [f32; 4])> = []
+    programs: Option<StandPipelines> = .None
+    bytes: u64 = 0u64
+    painted: u64 = 0u64
+    pixels: f32 = 0.0f32
+    retry: bool = false
+    expired: bool = false
+    shadows: [u32; 5] = [0u32; 5]
+    furthest: [u32; 5] = [0u32; 5]
+    sunlight: [pe_math.Vec4; 5] = [pe_math.Vec4.splat(0.0f32); 5]
+}
+
+fn StandField.stale(s: StandField, textures: TextureStore, pixels: f32) -> bool {
+    if s.retry || s.expired { return true }
+    if s.pictures.is_empty() { return false }
+    if pixels > s.pixels * 1.2f32 || pixels < s.pixels * 0.8f32 { return true }
+    for pair in s.maps { if textures.base_row(pair.0) != pair.1 { return true } }
+    false
+}
+
+fn StandField.make(
+    mut s: StandField, mut k: Keeper, mut plan: StandPlan, geometry: ModelGeometry, textures: TextureStore,
+    samplers: Samplers, pixels: f32, release: f32, mut taken: pe_codec.SortedMap<bool>,
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    if s.expired {
+        for i in 0u64..s.pictures.len() { s.pictures.val(i).release(mut k) }
+        s.pictures = pe_codec.SortedMap.new<StandPicture>()
+        s.expired = false
+    }
+    s.pixels = pixels
+    s.retry = false
+    s.bytes = 0u64
+    s.maps.clear()
+    let wants = Vec.with_capacity<(u32, u64)>(plan.looks.len())
+    for look in plan.looks {
+        let held = if s.pictures.get_view(look.key) is .Some(old) { old.edge } else { 0u32 }
+        let edge = if look.copies > 0u64 { stand_size(look.shape.high, pixels, release, held) } else { 0u32 }
+        wants.push((edge, look.copies))
+    }
+    let edges = stand_share(wants.view_of(), STAND_BUDGET)
+    let next = pe_codec.SortedMap.new<StandPicture>()
+    for i in 0u64..plan.looks.len() {
+        let edge = edges[i]
+        if edge == 0u32 { continue }
+        let look: view StandLook = plan.looks[i]
+        for p in look.shape.pieces {
+            if p.paint.texture is .Some(layer) && layer.to_u64() < textures.rows.len() {
+                s.maps.push((layer, textures.base_row(layer)))
+            }
+        }
+        let .Some(maps) = look.shape.maps(textures) else { s.retry = true; continue }
+        let previous = s.pictures.remove(look.key)
+        let picture: StandPicture = if previous is .Some(old) && old.edge == edge && old.maps == maps { old } else {
+            if previous is .Some(old) { old.release(mut k) }
+            // Include temporary form, depth and bend sheets while baking. The
+            // shared pool may be smaller than the per-feature limit.
+            let width = (edge * STAND_FRAMES).to_u64()
+            if k.left(.Textures) < stand_bytes(edge) + width * width * 11u64 { continue }
+            if s.baker is .None { s.baker = .Some(StandBaker.new(mut k)?) }
+            if s.layout is .None { s.layout = .Some(StandLayouts.new(mut k)?) }
+            let .Some(baker) = s.baker else { continue }
+            let .Some(layout) = s.layout else { continue }
+            s.painted += 1u64
+            baker.bake(mut k, geometry, textures, samplers, layout.look, look.shape, edge, maps)?
+        }
+        let _ = next.insert(look.key.clone(), picture)
+        s.bytes += stand_bytes(edge)
+        plan.looks[i].picture = .Some(picture)
+    }
+    for i in 0u64..s.pictures.len() { s.pictures.val(i).release(mut k) }
+    s.pictures = move next
+    s.upload(mut k, plan, mut taken)?
+}
+
+fn StandRow.write(r: StandRow, mut bytes: Vec<u8>) {
+    for f in r.at.to_array() { far_push_f32_le(mut bytes, f) }
+    far_push_u32_le(mut bytes, r.cell)
+    for _i in 0u64..3u64 { far_push_f32_le(mut bytes, 1.0f32) }
+    for f in r.turn.to_array() {
+        let word = std.f32.round(f.clamp(-1.0f32, 1.0f32) * 32767.0f32).to_i32().to_u32()
+        bytes.push(word.to_u8())
+        bytes.push((word >> 8u32).to_u8())
+    }
+}
+
+fn StandField.upload(mut s: StandField, mut k: Keeper, plan: StandPlan, mut taken: pe_codec.SortedMap<bool>) fails { KeepError, pe_gpu_abi.AbiError } {
+    s.ranges.clear()
+    s.visible.clear()
+    s.homes.clear()
+    let cells = Vec.with_capacity<u8>(plan.cells.len() * 32u64)
+    let ordered = Vec.with_capacity<StandRow>(plan.rows.len())
+    for i in 0u64..plan.cells.len() {
+        let cell = plan.cells[i]
+        let complete = true
+        for k in cell.start..cell.end {
+            if plan.looks[plan.rows[k].look].picture is .None { complete = false; break }
+        }
+        if complete {
+            let key = s.painted
+            for f in cell.offset.to_array() { key = far_hash_mix(key, std.f32.to_bits(f).to_u64()) }
+            let count = (cell.end - cell.start).to_u32()
+            s.visible.push(StandBounds { key, bounds: cell.bounds, count, cell: i.to_u32() })
+            let _ = taken.insert(cell.key.clone(), true)
+            for k in cell.start..cell.end { ordered.push(plan.rows[k]) }
+        }
+        for f in cell.offset.to_array() { far_push_f32_le(mut cells, f) }
+        for f in [1.0f32, cell.shelter[0u64], cell.shelter[1u64], 0.5f32, 0.0f32] { far_push_f32_le(mut cells, f) }
+    }
+    if ordered.is_empty() { return }
+    let .Some(layout) = s.layout else { return }
+    ordered.sort_by { a, b => if a.look == b.look { a.cell.cmp(b.cell) } else { a.look.cmp(b.look) } }
+    let rows = Vec.with_capacity<u8>(ordered.len() * 36u64)
+    let at = 0u64
+    while at < ordered.len() {
+        let start = at
+        let index = ordered[at].look
+        while at < ordered.len() && ordered[at].look == index {
+            ordered[at].write(mut rows)
+            s.homes.push(ordered[at].cell)
+            at += 1u64
+        }
+        let look = plan.looks[index]
+        if look.picture is .Some(pic) {
+            s.ranges.push(StandRange { group: pic.group, start: start.to_u32(), count: (at - start).to_u32(), casts: look.shape.casts })
+        }
+    }
+    if s.table is .Some(old) {
+        if old.rows_bytes >= rows.len() && old.cells_bytes >= cells.len() {
+            k.dev.queue_write_buffer(old.rows, 0u32, rows.view_of())?
+            k.dev.queue_write_buffer(old.cells, 0u32, cells.view_of())?
+            return
+        }
+        k.let_go([old.group.lease])
+        k.release_buffer(.Geometry, old.rows)
+        k.release_buffer(.Geometry, old.cells)
+    }
+    let vb = far_upload_buffer(mut k, "far models", rows.view_of(), gpu.BUF_VERTEX)?
+    let cb = far_upload_buffer(mut k, "far cells", cells.view_of(), gpu.BUF_STORAGE)?
+    let group = k.dev.create_bind_group(layout.cells.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 2u32, [whole(0u32, cb)])?
+    s.table = .Some(StandTable { rows: vb, rows_bytes: rows.len(), cells: cb, cells_bytes: cells.len(), group })
+}

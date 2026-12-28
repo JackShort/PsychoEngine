@@ -14,6 +14,8 @@ mod dxil_cache;
 #[cfg(windows)]
 mod loss;
 mod stream;
+mod timing;
+mod wgsl;
 
 use context::{Context, Wanted};
 use std::{
@@ -71,6 +73,17 @@ pub struct AdapterInfo {
     features: u32,
     name_len: u32,
     name: [u8; 96],
+}
+#[repr(C)]
+pub struct SurfaceInfo {
+    present: u32,
+    extended: u32,
+    coarse: u32,
+    potential: f32,
+    current: f32,
+    peak: f32,
+    white: f32,
+    headroom: f32,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -327,6 +340,16 @@ pub extern "C" fn pe_wgpu_context_is_device_lost(id: u64) -> u32 {
     context(id).map_or(1, |c| u32::from(c.is_lost()))
 }
 
+/// Toggle detailed timestamps without replacing the device or losing pending frames.
+/// Returns zero if this card cannot measure pass timings.
+#[unsafe(no_mangle)]
+pub extern "C" fn pe_wgpu_context_measure_gpu(id: u64, on: u32) -> u32 {
+    let Some(context) = context(id) else { return 0 };
+    let Some(clock) = context.timing.as_ref() else { return 0 };
+    clock.measure(on != 0);
+    1
+}
+
 /// The first error of the last stream of a context and the last one after it, or
 /// why none opened for context 0. Answers its
 /// whole length without room for it.
@@ -339,6 +362,15 @@ pub unsafe extern "C" fn pe_wgpu_context_last_error(id: u64, out: *mut u8, cap: 
     let n = text.floor_char_boundary(room.len());
     room[..n].copy_from_slice(&text.as_bytes()[..n]);
     if room.is_empty() { text.len() as u64 } else { n as u64 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pe_wgpu_context_surface_info(id: u64, hdr: u32, out: *mut SurfaceInfo) -> i32 {
+    // SAFETY: the caller supplies writable storage for one result.
+    let (Some(c), Some(out)) = (context(id), unsafe { out.as_mut() }) else { return -1 };
+    let Some(info) = c.surface_info(hdr != 0) else { return -2 };
+    *out = info;
+    0
 }
 
 #[unsafe(no_mangle)]
@@ -406,9 +438,52 @@ pub unsafe extern "C" fn pe_wgpu_compile_wgsl(id: u64, label: *const u8, label_l
     // SAFETY: the caller's promise.
     let (label, code) = unsafe { (std::str::from_utf8(list(label, label_len)), std::str::from_utf8(list(code, len))) };
     let (Some(c), Ok(code)) = (context(id), code) else { return -1 };
-    if code.is_empty() || c.is_lost() {
+    if c.is_lost() {
         return -1;
     }
+    if let Ok(lbl) = label {
+        if lbl == "__pe_present:defer" {
+            c.present_deferred.store(true, Relaxed);
+            return 0;
+        }
+        if lbl == "__pe_present:now" {
+            c.present_deferred.store(false, Relaxed);
+            return 0;
+        }
+        if lbl == "__pe_capture:arm" {
+            c.capture_armed.store(true, Relaxed);
+            return 0;
+        }
+        if lbl == "__pe_ray_probes:off" {
+            *c.ray_probes.lock().unwrap() = None;
+            return 0;
+        }
+        if let Some(rest) = lbl.strip_prefix("__pe_ray_probes:") {
+            let mut parts = rest.split(':');
+            let (Some(tlas_id), Some(rows_id)) = (parts.next().and_then(|s| s.parse::<u32>().ok()), parts.next().and_then(|s| s.parse::<u32>().ok())) else {
+                return -1;
+            };
+            if code.is_empty() {
+                return -1;
+            }
+            c.errors.lock().unwrap().start();
+            if c.shader(Some("probe traversal"), code).is_some() {
+                *c.ray_probes.lock().unwrap() = Some(context::RayProbeHook {
+                    tlas_id,
+                    rows_id,
+                    hw_wgsl: code.to_owned(),
+                    probe_module_id: None,
+                    probe_pipe_id: None,
+                });
+                return 0;
+            }
+            return -2;
+        }
+    }
+    if code.is_empty() {
+        return -1;
+    }
+    c.errors.lock().unwrap().start();
     if c.shader(label.ok(), code).is_some() { 0 } else { -2 }
 }
 
@@ -448,8 +523,33 @@ pub unsafe extern "C" fn pe_wgpu_record_stream(id: u64, words: *const u32, word_
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pe_wgpu_take_readback(id: u64, request: u32, out: *mut u8, cap: usize) -> i64 {
     let Some(c) = context(id) else { return -1 };
+    if request == timing::REQ_RAY_DEVICE_ERROR {
+        let guard = c.ray_device_error.lock().unwrap();
+        let Some(msg) = guard.as_deref() else { return -3 };
+        let bytes = msg.as_bytes();
+        if out.is_null() || cap == 0 {
+            return bytes.len() as i64;
+        }
+        if cap < bytes.len() {
+            return -2;
+        }
+        // SAFETY: the caller's promise.
+        let room = unsafe { room(out, cap) };
+        room[..bytes.len()].copy_from_slice(bytes);
+        return bytes.len() as i64;
+    }
     let _ = c.device.poll(w::PollType::Poll);
-    let mut answers = c.readbacks.lock().unwrap();
+    let answers = &mut c.readbacks.lock().unwrap().ready;
+    if request == timing::REQ_GPU_TIMINGS && !answers.contains_key(&request) {
+        if let Some(bytes) = c.timing.as_ref().and_then(|t| t.drain_bytes()) {
+            answers.insert(request, Ok(bytes));
+        }
+    }
+    if request == timing::REQ_SCREEN_TIMINGS && !answers.contains_key(&request) {
+        if let Some(bytes) = c.timing.as_ref().and_then(|t| t.drain_screen_bytes()) {
+            answers.insert(request, Ok(bytes));
+        }
+    }
     let len = match answers.get(&request) {
         None => return -3,
         Some(Err(())) => {
@@ -528,6 +628,12 @@ pub extern "C" fn pe_wgpu_clear_resources(id: u64) {
         c.slots.write().unwrap().clear();
         c.readbacks.lock().unwrap().clear();
         c.lists.lock().unwrap().clear();
+        *c.ray_probes.lock().unwrap() = None;
+        c.present_deferred.store(false, Relaxed);
+        c.capture_armed.store(false, Relaxed);
+        if let Some(t) = &c.timing {
+            t.reset();
+        }
     }
 }
 

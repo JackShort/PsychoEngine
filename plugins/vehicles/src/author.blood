@@ -159,10 +159,37 @@ impl pe_plugin.AuthorPlugin for VehiclesAuthorPlugin {
             }
             let cfg = VehiclesConfig.from_json(raw) catch { VehiclesError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message } }
             cfg.validate() catch { VehiclesError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message } }
-            let cfg_str = jencode_sorted(cfg.to_json_norm0())
+            let level_opt: Option<str> = match jget(args, "level") { .Some(v) => j_as_str(v), .None => .None }
+            let cfg_val = cfg.to_json_norm0()
+            let cfg_str = jencode_sorted(jclone(cfg_val))
+            let game_rec = ctx.record("game.json")?
+            if game_rec is .Some(game_text) {
+                let game = std.json.Value.parse(game_text) catch {
+                    std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid game.json record" }
+                }
+                if level_opt is .Some(level_id) {
+                    let play_opt = jget(game, "play")
+                    let levels_opt: Option<std.json.Value> = match play_opt { .Some(p) => jget(p, "levels"), .None => .None }
+                    let scenes_opt: Option<std.json.Value> = match levels_opt { .Some(l) => jget(l, "scenes"), .None => .None }
+                    let .Some(scenes) = scenes_opt else {
+                        fail pe_plugin.PluginError.InvalidCommand { reason: "set level.configure first" }
+                    }
+                    if !jhas(scenes, level_id) {
+                        fail pe_plugin.PluginError.InvalidCommand { reason: "unknown level ${level_id}" }
+                    }
+                }
+                let pcfgs = match jget(game, "pluginConfigs") {
+                    .Some(pc) => if j_is_object(pc) { pc } else { jobj_empty() }
+                    .None => jobj_empty()
+                }
+                jset(mut pcfgs, "vehicles", move cfg_val)
+                jset(mut game, "pluginConfigs", move pcfgs)
+                ctx.write("game.json", jencode_ordered(game))
+            }
             let _ = ctx.plugin_configs.insert("vehicles", move cfg_str)
             let o = JObj.new()
             o.put("op", jstr(cmd))
+            o.put("level", match level_opt { .Some(l) => jstr(l), .None => jnull() })
             o.put("enabled", jbool(cfg.enabled))
             o.put("surfaces", ju64(cfg.surfaces.len()))
             o.put("vehicles", ju64(cfg.vehicles.len()))
@@ -172,27 +199,127 @@ impl pe_plugin.AuthorPlugin for VehiclesAuthorPlugin {
         }
         if cmd == "vehicles.clear" {
             ctx.require_grant(.Stage, cmd)?
-            if ctx.plugin_configs.remove("vehicles").is_none() {
-                fail pe_plugin.PluginError.InvalidCommand { reason: "no configured vehicles plugin to clear" }
+            let level_opt: Option<str> = match jget(args, "level") { .Some(v) => j_as_str(v), .None => .None }
+            let game_rec = ctx.record("game.json")?
+            if game_rec is .Some(game_text) {
+                let game = std.json.Value.parse(game_text) catch {
+                    std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid game.json record" }
+                }
+                if level_opt is .Some(level_id) {
+                    let play_opt = jget(game, "play")
+                    let levels_opt: Option<std.json.Value> = match play_opt { .Some(p) => jget(p, "levels"), .None => .None }
+                    let scenes_opt: Option<std.json.Value> = match levels_opt { .Some(l) => jget(l, "scenes"), .None => .None }
+                    let .Some(scenes) = scenes_opt else {
+                        fail pe_plugin.PluginError.InvalidCommand { reason: "set level.configure first" }
+                    }
+                    if !jhas(scenes, level_id) {
+                        fail pe_plugin.PluginError.InvalidCommand { reason: "unknown level ${level_id}" }
+                    }
+                }
+                let pcfgs = match jget(game, "pluginConfigs") {
+                    .Some(pc) => if j_is_object(pc) { pc } else { jobj_empty() }
+                    .None => jobj_empty()
+                }
+                if !jhas(pcfgs, "vehicles") {
+                    fail pe_plugin.PluginError.InvalidCommand { reason: "no configured vehicles plugin to clear" }
+                }
+                jremove(mut pcfgs, "vehicles")
+                jset(mut game, "pluginConfigs", move pcfgs)
+                ctx.write("game.json", jencode_ordered(game))
+                let _ = ctx.plugin_configs.remove("vehicles")
+            } else {
+                if ctx.plugin_configs.remove("vehicles").is_none() {
+                    fail pe_plugin.PluginError.InvalidCommand { reason: "no configured vehicles plugin to clear" }
+                }
             }
             let o = JObj.new()
             o.put("op", jstr(cmd))
+            o.put("level", match level_opt { .Some(l) => jstr(l), .None => jnull() })
             o.put("configured", jbool(false))
             return jencode_sorted(o.build())
         }
         if cmd == "vehicles.inspect" {
             ctx.require_grant(.Read, cmd)?
-            let configured = ctx.plugin_configs.contains("vehicles")
+            let level_opt: Option<str> = match jget(args, "level") { .Some(v) => j_as_str(v), .None => .None }
+            let game_rec = ctx.record("game.json")?
+            let cfg_opt = Option<VehiclesConfig>.None
+            let cfg_json = jnull()
+            let scene_name = "main"
+            if game_rec is .Some(game_text) {
+                let game = std.json.Value.parse(game_text) catch {
+                    std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid game.json record" }
+                }
+                if jget(game, "scene") is .Some(sc) {
+                    if j_as_str(sc) is .Some(sn) { scene_name = sn }
+                }
+                if level_opt is .Some(level_id) {
+                    let play_opt = jget(game, "play")
+                    let levels_opt: Option<std.json.Value> = match play_opt { .Some(p) => jget(p, "levels"), .None => .None }
+                    let scenes_opt: Option<std.json.Value> = match levels_opt { .Some(l) => jget(l, "scenes"), .None => .None }
+                    let .Some(scenes) = scenes_opt else {
+                        fail pe_plugin.PluginError.InvalidCommand { reason: "set level.configure first" }
+                    }
+                    let .Some(lvl_sc) = jget(scenes, level_id) else {
+                        fail pe_plugin.PluginError.InvalidCommand { reason: "unknown level ${level_id}" }
+                    }
+                    if j_as_str(lvl_sc) is .Some(sn) { scene_name = sn }
+                }
+                if jget(game, "pluginConfigs") is .Some(pcfgs) {
+                    if jget(pcfgs, "vehicles") is .Some(raw_cfg) {
+                        let parsed_cfg = VehiclesConfig.from_json(raw_cfg) catch {
+                            VehiclesError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                        }
+                        cfg_json = parsed_cfg.to_json_norm0()
+                        cfg_opt = .Some(move parsed_cfg)
+                    }
+                }
+            } else if ctx.plugin_configs.get_view("vehicles") is .Some(raw_str) {
+                let parsed = std.json.Value.parse(raw_str.to_owned()) catch { std.json.Bad { .. } => jnull() }
+                if !j_is_null(parsed) {
+                    let parsed_cfg = VehiclesConfig.from_json(parsed) catch {
+                        VehiclesError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                    }
+                    cfg_json = parsed_cfg.to_json_norm0()
+                    cfg_opt = .Some(move parsed_cfg)
+                }
+            }
+            let vehicles_set = pe_codec.SortedMap.new<bool>()
+            let roads_set = pe_codec.SortedMap.new<bool>()
+            let budgets = VehiclesBudgets.default()
+            if cfg_opt is .Some(c) {
+                budgets = c.budgets
+                for i in 0u64..c.vehicles.len() {
+                    if c.vehicles.key_at(i) is .Some(id) { let _ = vehicles_set.insert(id.to_owned(), true) }
+                }
+                for i in 0u64..c.roads.len() {
+                    if c.roads.key_at(i) is .Some(id) { let _ = roads_set.insert(id.to_owned(), true) }
+                }
+            }
+            if game_rec is .Some(_) {
+                if ctx.record("scenes/${scene_name}.scene.json")? is .Some(scene_text) {
+                    let scene = std.json.Value.parse(scene_text) catch { std.json.Bad { .. } => jobj_empty() }
+                    if jget(scene, "entities") is .Some(.List { items }) {
+                        for i in 0u64..items.len() {
+                            let e = items[i]
+                            let eid_opt: Option<str> = match jget(e, "id") { .Some(v) => j_as_str(v), .None => .None }
+                            let .Some(eid) = eid_opt else { continue }
+                            let comps = jget(e, "components") ?? jobj_empty()
+                            let pd = jget(comps, "PluginData") ?? jobj_empty()
+                            if jhas(pd, "vehicles.Vehicle") { let _ = vehicles_set.insert(eid.clone(), true) }
+                            if jhas(pd, "vehicles.Road") { let _ = roads_set.insert(eid.clone(), true) }
+                        }
+                    }
+                }
+            }
+            let veh_ids = vehicles_set.keys_cloned()
+            let road_ids = roads_set.keys_cloned()
             let o = JObj.new()
             o.put("revision", jstr(ctx.revision))
-            o.put("configured", jbool(configured))
-            if ctx.plugin_configs.get_view("vehicles") is .Some(raw_str) {
-                let parsed = std.json.Value.parse(raw_str.to_owned()) catch { std.json.Bad { .. } => jnull() }
-                o.put("config", move parsed)
-            } else {
-                o.put("config", jnull())
-            }
-            o.put("budgets", VehiclesBudgets.default().to_json())
+            o.put("configured", jbool(cfg_opt.is_some()))
+            o.put("config", move cfg_json)
+            o.put("vehicles", jstr_slice(veh_ids.view_of()))
+            o.put("roads", jstr_slice(road_ids.view_of()))
+            o.put("budgets", budgets.to_json())
             o.put("clockHz", ju32(WORLD_HZ))
             return jencode_sorted(o.build())
         }

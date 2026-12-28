@@ -1,0 +1,400 @@
+/// The export catalog and the live simulation draw from the same cell-local
+/// coordinates and PRNG sequence, including failed spacing attempts.
+namespace world
+
+@overflow(wrap)
+priv fn stream_mix_u32(x_in: u32) -> u32 {
+    let x = x_in ^ (x_in >> 16u32)
+    x = x.wrapping_mul(0x7feb352du32)
+    x = x ^ (x >> 15u32)
+    x = x.wrapping_mul(0x846ca68bu32)
+    x ^ (x >> 16u32)
+}
+
+@overflow(wrap)
+priv fn stream_rotl_u32(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32u32 - n))
+}
+
+@overflow(wrap)
+priv fn stream_stamp_cell_key(c: CellCoord) -> u32 {
+    let z = stream_rotl_u32(stream_mix_u32(c.z.to_u32()), 11u32)
+    let y = stream_rotl_u32(stream_mix_u32(c.y.to_u32() ^ z), 7u32)
+    stream_mix_u32(c.x.to_u32() ^ y)
+}
+
+priv fn stream_stamp_unit(h: u32) -> f32 {
+    (h >> 8u32).to_f32() / 16777216.0f32
+}
+
+@overflow(wrap)
+priv fn stream_stamp_salt(id: str) -> u32 {
+    let b: [u8] = id
+    let a: u32 = 0x811c9dc5u32
+    for i in 0u64..b.len() {
+        a = (a ^ b[i].to_u32()).wrapping_mul(0x01000193u32)
+    }
+    a
+}
+
+pub struct StreamStampNode {
+    pub path: str
+    pub parent_idx: Option<u64>
+    pub entity: Entity
+}
+
+pub struct StreamStampTemplate {
+    pub id: str
+    pub prefab: str
+    pub has_cells: bool
+    pub cells_min: CellCoord
+    pub cells_max: CellCoord
+    pub count: u32
+    pub chance: f32
+    pub seed: u32
+    pub margin: f32
+    pub spacing: f32
+    pub scale: [f32; 2]
+    pub yaw: bool
+    pub lift: f32
+    pub skip_initial: bool
+    pub tags: Vec<str>
+    pub nodes: Vec<StreamStampNode>
+}
+
+priv fn stamp_coord(v: std.json.Value) -> Option<CellCoord> {
+    let .List { items } = v else { return .None }
+    if items.len() != 3u64 { return .None }
+    let x = items[0u64].as_i64()?
+    let y = items[1u64].as_i64()?
+    let z = items[2u64].as_i64()?
+    if x < -2147483648i64 || y < -2147483648i64 || z < -2147483648i64 || x > 2147483647i64 || y > 2147483647i64 || z > 2147483647i64 { return .None }
+    .Some(CellCoord.new(x.to_i32(), y.to_i32(), z.to_i32()))
+}
+
+priv fn stamp_number(st: std.json.Value, key: str, fallback: f64) -> f64 {
+    match st.get_view(key) { .Some(v) => v.as_f64() ?? 1e12f64, .None => fallback }
+}
+
+pub fn stream_parse_stamp_templates(world_proj: Project, stream_v: std.json.Value, size: u32) -> Result<Vec<StreamStampTemplate>, str> {
+    let out = Vec.new<StreamStampTemplate>()
+    let .Some(stamps) = stream_v.get_view("stamps") else { return .Ok(move out) }
+    let .List { items } = stamps else { return .Err("cells.stream.stamps must be an array") }
+    let used = std.Set.new<str>()
+    for si in 0u64..items.len() {
+        let st = items[si]
+        let sid = match st.get_view("id") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let prefab_name = match st.get_view("prefab") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if !valid_id(sid) || sid.len() > 24u64 || sid.contains(".") || used.contains(sid) {
+            return .Err("stamp ${sid}: use a unique ID of up to 24 characters without dots")
+        }
+        let _ = used.insert(sid.clone())
+        let tags = Vec.new<str>()
+        if st.get_view("tags") is .Some(raw) {
+            let .List { items: list } = raw else { return .Err("stamp ${sid}: tags must be a list") }
+            if list.len() > 128u64 { return .Err("stamp ${sid}: too many tags") }
+            for j in 0u64..list.len() {
+                let t = list[j]
+                let .Some(tag) = t.as_str() else { return .Err("stamp ${sid}: invalid tag") }
+                if tag.is_empty() || tag.len() > 128u64 { return .Err("stamp ${sid}: invalid tag") }
+                tags.push(move tag)
+            }
+        }
+        let parts = match world_proj.scene.expand_prefab(prefab_name) {
+            .Ok(ps) => move ps
+            .Err(_) => return .Err("stamp ${sid}: unknown prefab ${prefab_name}")
+        }
+        if parts.is_empty() { return .Err("stamp ${sid}: empty prefab") }
+        let nodes = Vec.with_capacity<StreamStampNode>(parts.len())
+        let issues = Vec.new<Issue>()
+        for pi in 0u64..parts.len() {
+            let p_idx: Option<u64> = match parts[pi].parent {
+                .Some(pp) => {
+                    let found: Option<u64> = .None
+                    for k in 0u64..pi {
+                        if parts[k].path == pp { found = .Some(k); break }
+                    }
+                    found
+                }
+                .None => .None
+            }
+            let ent = parts[pi].entity(prefab_name, "stamp.${sid}", mut issues)
+            if ent.camera is .Some(_) { return .Err("stamp ${sid}: a stamped prefab cannot hold a camera") }
+            if ent.plugin_data.get_view("driver.pool") is .Some(_) {
+                return .Err("stamp ${sid}: stamped prefabs cannot belong to a spawn pool")
+            }
+            nodes.push(StreamStampNode {
+                path: parts[pi].path.clone()
+                parent_idx: p_idx
+                entity: move ent
+            })
+        }
+        let has_cells = false
+        let cmin = CellCoord.zero()
+        let cmax = CellCoord.zero()
+        if st.get_view("cells") is .Some(cv) && cv.is_object() {
+            if cv.get_view("min") is .Some(lo_v) && cv.get_view("max") is .Some(hi_v) {
+                if stamp_coord(lo_v) is .Some(lo) && stamp_coord(hi_v) is .Some(hi) {
+                    has_cells = true
+                    cmin = lo
+                    cmax = hi
+                }
+            }
+        }
+        let count = match st.get_view("count") { .Some(cv) => (cv.as_u64() ?? 0u64).to_u32(), .None => 0u32 }
+        let chance = stamp_number(st, "chance", 1.0f64).to_f32()
+        let margin = stamp_number(st, "margin", 0.0f64).to_f32()
+        let spacing = stamp_number(st, "spacing", 0.0f64).to_f32()
+        let lift = stamp_number(st, "lift", 0.0f64).to_f32()
+        if st.get_view("cells") is .Some(_) && (!has_cells || cmin.x > cmax.x || cmin.y > cmax.y || cmin.z > cmax.z) {
+            return .Err("stamp ${sid}: invalid cells")
+        }
+        let scale: [f32; 2] = [1.0f32, 1.0f32]
+        if st.get_view("scale") is .Some(.List { items: sc }) && sc.len() == 2u64 {
+            scale = [(sc[0u64].as_f64() ?? 1.0f64).to_f32(), (sc[1u64].as_f64() ?? 1.0f64).to_f32()]
+        }
+        if count < 1u32 || count > 4096u32 || chance < 0.0f32 || chance > 1.0f32 ||
+            margin < 0.0f32 || margin >= size.to_f32() * 0.5f32 || spacing < 0.0f32 || spacing > size.to_f32() ||
+            scale[0u64] < 0.01f32 || scale[1u64] > 100.0f32 || scale[1u64] < scale[0u64] || std.f32.abs(lift) > 100.0f32 {
+            return .Err("stamp ${sid}: invalid count, chance, margin, spacing, scale or lift")
+        }
+        if nodes.len() > 1u64 && scale != [1.0f32, 1.0f32] { return .Err("stamp ${sid}: nested prefab trees require unit scale [1,1]") }
+        out.push(StreamStampTemplate {
+            tags: move tags
+            id: sid
+            prefab: prefab_name
+            has_cells
+            cells_min: cmin
+            cells_max: cmax
+            count
+            chance
+            seed: match st.get_view("seed") { .Some(sv) => (sv.as_u64() ?? 0u64).to_u32(), .None => 0u32 }
+            margin
+            spacing
+            scale
+            yaw: st.get_view("yaw") is .Some(.Bool { value: true })
+            lift
+            skip_initial: st.get_view("skipInitial") is .Some(.Bool { value: true })
+            nodes: move nodes
+        })
+    }
+    .Ok(move out)
+}
+
+pub fn stream_expand_stamps_for_cell(
+    stamps: [StreamStampTemplate],
+    cell: CellCoord,
+    initial_cell: CellCoord,
+    size: u32,
+) -> Vec<Vec<Entity>> {
+    let out = Vec.new<Vec<Entity>>()
+    if stamps.is_empty() { return move out }
+    let cname = stream_cell_name(cell)
+    for si in 0u64..stamps.len() {
+        let st = stamps[si]
+        if st.skip_initial && cell == initial_cell { continue }
+        if st.has_cells {
+            if cell.x < st.cells_min.x || cell.x > st.cells_max.x
+                || cell.y < st.cells_min.y || cell.y > st.cells_max.y
+                || cell.z < st.cells_min.z || cell.z > st.cells_max.z
+            {
+                continue
+            }
+        }
+        let salt = stream_stamp_salt(st.id)
+        let h = stream_mix_u32(stream_stamp_cell_key(cell) ^ stream_mix_u32(st.seed) ^ salt)
+        if st.chance < 1.0f32 {
+            h = stream_mix_u32(h.wrapping_add(0x9e3779b9u32))
+            if stream_stamp_unit(h) >= st.chance { continue }
+        }
+        let half = size.to_f32() * 0.5f32 - st.margin
+        let spacing2 = st.spacing * st.spacing
+        let placed_x = Vec.new<f32>()
+        let placed_z = Vec.new<f32>()
+        for k in 0u32..st.count {
+            let found = false
+            let px = 0.0f32
+            let pz = 0.0f32
+            for _ in 0u64..6u64 {
+                h = stream_mix_u32(h.wrapping_add(0x9e3779b9u32))
+                let x = (stream_stamp_unit(h) * 2.0f32 - 1.0f32) * half
+                h = stream_mix_u32(h.wrapping_add(0x9e3779b9u32))
+                let z = (stream_stamp_unit(h) * 2.0f32 - 1.0f32) * half
+                let clear = true
+                for pi in 0u64..placed_x.len() {
+                    let dx = placed_x[pi] - x
+                    let dz = placed_z[pi] - z
+                    if dx * dx + dz * dz < spacing2 { clear = false; break }
+                }
+                if clear {
+                    px = x
+                    pz = z
+                    found = true
+                    break
+                }
+            }
+            let yaw = if st.yaw {
+                h = stream_mix_u32(h.wrapping_add(0x9e3779b9u32))
+                stream_stamp_unit(h) * 6.283185307179586f32
+            } else {
+                0.0f32
+            }
+            h = stream_mix_u32(h.wrapping_add(0x9e3779b9u32))
+            let s = st.scale[0u64] + (st.scale[1u64] - st.scale[0u64]) * stream_stamp_unit(h)
+            if !found { continue }
+            placed_x.push(px)
+            placed_z.push(pz)
+
+            let root_id = "${st.id}.${cname}.${k}"
+            let half_yaw = yaw * 0.5f32
+            let rot: [f32; 4] = [0.0f32, std.f32.sin(half_yaw), 0.0f32, std.f32.cos(half_yaw)]
+            let tree = Vec.with_capacity<Entity>(st.nodes.len())
+            let ids = Vec.with_capacity<str>(st.nodes.len())
+            for ni in 0u64..st.nodes.len() {
+                let node = st.nodes[ni]
+                let eid = if node.path.is_empty() {
+                    root_id.clone()
+                } else {
+                    let cand = "${root_id}--${node.path.replace("/", "--")}"
+                    if cand.len() <= 96u64 && valid_id(cand) {
+                        cand
+                    } else {
+                        let bytes = JsonBuf.with_capacity(160u64)
+                        bytes.push_byte(91u8)
+                        bytes.push_str(root_id)
+                        bytes.push_byte(44u8)
+                        bytes.push_str(node.path)
+                        bytes.push_byte(93u8)
+                        let d = pe_codec.digest_str(bytes.into_str())
+                        "${root_id}--n_${d[0u64..16u64]}"
+                    }
+                }
+                let ent = node.entity.clone_entity()
+                ent.id = eid.clone()
+                if ni == 0u64 {
+                    let base_t = ent.transform
+                    ent.transform = Transform {
+                        translation: [px, st.lift + base_t.translation[1u64], pz]
+                        rotation: rot
+                        scale: [base_t.scale[0u64] * s, base_t.scale[1u64] * s, base_t.scale[2u64] * s]
+                    }
+                    for tag in st.tags {
+                        let known = for t in ent.tags { if t == tag { break true } } else { false }
+                        if !known { ent.tags.push(tag.clone()) }
+                    }
+                    ent.parent = .None
+                } else {
+                    ent.parent = match node.parent_idx {
+                        .Some(pidx) => .Some(ids[pidx].clone())
+                        .None => .Some(root_id.clone())
+                    }
+                }
+                ids.push(move eid)
+                tree.push(move ent)
+            }
+            out.push(move tree)
+        }
+    }
+    move out
+}
+
+
+/// Decode the home cell of a stamped root or a generated child ID.
+pub fn stream_stamp_home(id: str) -> Option<CellCoord> {
+    let raw: [u8] = id
+    let first = 0u64
+    let second = 0u64
+    let stop = raw.len()
+    for i in 0u64..raw.len() {
+        if raw[i] == 45u8 && i + 1u64 < raw.len() && raw[i + 1u64] == 45u8 { stop = i; break }
+        if raw[i] == 46u8 {
+            if first == 0u64 { first = i }
+            else if second == 0u64 { second = i }
+            else { return .None }
+        }
+    }
+    if first == 0u64 || second <= first + 1u64 || stop <= second + 1u64 { return .None }
+    let index = 0u64
+    for i in second + 1u64..stop {
+        if raw[i] < 48u8 || raw[i] > 57u8 { return .None }
+        index = index * 10u64 + raw[i].to_u64() - 48u64
+        if index > 4294967295u64 { return .None }
+    }
+    stream_parse_cell(std.text.from_utf8_lossy(raw[first + 1u64..second]))
+}
+
+priv fn remember_cell(mut cells: Vec<CellCoord>, c: CellCoord) {
+    for cell in cells { if c == cell { return } }
+    cells.push(c)
+}
+
+fn StreamLive.stamp_scope(mut st: StreamLive, project: Project, grid: CellGrid, drops: [CellCoord]) -> Result<Project, str> {
+    let .Some(play) = project.game.play else { return .Err("missing play config") }
+    let .Some(plan) = play.levels else { return .Err("missing levels") }
+    let .Some(raw) = plan.cells_json else { return .Err("missing cell grid") }
+    let config = std.json.Value.parse(raw) catch { _ => return .Err("invalid levels.cells JSON") }
+    let .Some(stream) = config.get_view("stream") else { return .Err("missing cells.stream") }
+    let templates = stream_parse_stamp_templates(project, stream, grid.size)?
+    let initial = grid.find_origin(plan.initial) ?? CellCoord.zero()
+    let cells = Vec.new<CellCoord>()
+    for r in st.cells { cells.push(r.cell) }
+    for c in drops { remember_cell(mut cells, c) }
+    for p in st.parked { if stream_stamp_home(p.id) is .Some(c) { remember_cell(mut cells, c) } }
+    for id in st.visitors { if stream_stamp_home(id) is .Some(c) { remember_cell(mut cells, c) } }
+    let scope = Project.new(project.game.clone_game(), project.scene.clone_scene())
+    st.layout.truncate(scope.scene.entities.len())
+    for c in cells {
+        let batches = stream_expand_stamps_for_cell(templates.view_of(), c, initial, grid.size)
+        for tree in batches {
+            if tree.is_empty() { continue }
+            let root = scope.scene.entities.len()
+            let home: Option<CellAddress> = .Some(CellAddress { cell: c, local: tree[0u64].transform.translation })
+            let mobile = tree[0u64].driver is .Some(_) || (tree[0u64].body is .Some(b) && !(b.kind is .Static))
+            for node in tree {
+                if project.find_entity(node.id) is .Some(_) { return .Err("${node.id}: authored IDs cannot use a stamp's ID pattern") }
+                scope.scene.entities.push(node.clone_entity())
+                st.layout.push(StreamMember { root, home, mobile })
+            }
+        }
+    }
+    .Ok(move scope)
+}
+
+fn StreamLive.needs_stamps(st: StreamLive, a: Arcade, delta: StreamStepDelta, size: u32, old: CellCoord) -> bool {
+    if !st.stamped { return false }
+    if !delta.removed.is_empty() || !delta.added.is_empty() { return true }
+    for row in a.sdk.actors {
+        if !row.active || !row.id.contains(".c") { continue }
+        if stream_stamp_home(row.id) is .None { continue }
+        if CellAddress.new(old, row.translation, size) is .Ok(at) && !st.is_resident(at.cell) { return true }
+    }
+    false
+}
+
+fn Arcade.open_stamps(mut a: Arcade, project: Project, tick: u32) -> Result<(), str> {
+    let .Some(lv) = a.runtime.levels else { return .Ok(()) }
+    if !(lv.stream is .Some(live) && live.stamped) { return .Ok(()) }
+    let owned = lv.clone_level()
+    let .Some(st) = owned.stream else { return .Ok(()) }
+    let .Some(grid) = lv.grid else { return .Err("missing grid") }
+    let scope = st.stamp_scope(project, grid, [])?
+    let setup = ActorSetup.read(scope, mut a.sdk)
+    for i in project.scene.entities.len()..st.layout.len() {
+        if st.layout[i].root == i {
+            let _ = a.stream_spawn(scope, grid, st, i, .None, mut setup)?
+        }
+    }
+    a.sdk_on = a.sdk_on || setup.enabled
+    let indices = Vec.with_capacity<u64>(a.sdk.actors.len())
+    for actor in a.sdk.actors {
+        if scope.find_entity(actor.id) is .Some(i) { indices.push(i) }
+    }
+    a.hierarchy = build_hierarchy_links(scope.scene.entities.view_of(), indices.view_of())
+    a.open_emitters(scope, indices, tick)
+    let (tb, ta, ts, tst) = a.physics.body_counts()
+    a.telemetry.bodies = tb
+    a.telemetry.bodies_active = ta
+    a.telemetry.bodies_sleeping = ts
+    a.telemetry.bodies_static = tst
+    .Ok(())
+}

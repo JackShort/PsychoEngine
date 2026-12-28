@@ -1,0 +1,258 @@
+/// Browser-only evidence comes from the exported player on the measured device.
+namespace engine
+
+fn is_browser_measurement(op: str) -> bool {
+    op == "view.capture" || op == "view.visibility" || op == "gi.inspect" || op == "gi.measure"
+        || op == "gi.cost" || op == "profile.measure" || op == "profile.forward" || op == "geometry.residency"
+}
+
+priv fn probe_input_error(why: str) -> EngineFault { EngineFault.new("invalid_request", why) }
+
+priv fn validate_measurement(op: str, args: std.json.Value) -> Result<(), EngineFault> {
+    if j_opt_str(args, "profile") is .Some(profile) && profile != "compact" && profile != "standard" {
+        return .Err(probe_input_error("choose compact or standard"))
+    }
+    for k in ["tick", "ticks"] {
+        if j_opt_u64(args, k, 0u64)? > 2147483647u64 { return .Err(probe_input_error("diagnostic exceeds work limits")) }
+    }
+    let timing = op == "gi.cost" || op == "profile.forward"
+    for k in ["width", "height"] {
+        let size = j_opt_u64(args, k, 720u64)?
+        if size < 64u64 || size > 16384u64 { return .Err(probe_input_error("capture dimension must be 64 to 16384 pixels")) }
+        if timing && size > 8192u64 { return .Err(probe_input_error("timing is limited to 8192x8192")) }
+    }
+    if op == "gi.cost" {
+        let count = j_opt_u64(args, "pairs", 48u64)?
+        if count < 16u64 || count > 256u64 || count % 2u64 != 0u64 {
+            return .Err(probe_input_error("GI timing needs an even 16 to 256 pairs"))
+        }
+    }
+    if timing || op == "profile.measure" {
+        if args.get_view("scale") is .Some(value) {
+            let .Some(s) = value.as_f64() else { return .Err(probe_input_error("expected a numeric scale")) }
+            if s < 0.46 || s > 2.0 { return .Err(probe_input_error("scale must be 0.46 to 2.0")) }
+        }
+    }
+    if op == "profile.forward" {
+        let count = j_opt_u64(args, "pairs", 8u64)?
+        if count < 4u64 || count > 64u64 || count % 2u64 != 0u64 {
+            return .Err(probe_input_error("forward timing needs an even 4 to 64 pairs"))
+        }
+        if args.get_view("features") is .Some(v) {
+            let .List { items } = v else { return .Err(probe_input_error("expected an array of shading feature names")) }
+            if items.len() == 0u64 || items.len() > 16u64 { return .Err(probe_input_error("specify 1 to 16 shading features")) }
+            for i in 0u64..items.len() {
+                let .Some(k) = items[i].as_str() else { return .Err(probe_input_error("feature names must be strings")) }
+                if !is_one_of(k, ["meshTracing", "softShadows", "localSoftShadows", "ambientOcclusion", "sunDetail", "lightClusters",
+                    "shadowCascades", "localShadowMaps", "areaLights", "lightProfiles", "refraction", "decals", "subsurface",
+                    "strands", "occlusionMaps", "parallax", "anisotropy", "decalMaps", "eyes", "layerBlend", "skinMaps",
+                    "vertexTangents", "wrinkles"]) { return .Err(probe_input_error("unknown shading feature ${k}")) }
+            }
+        }
+    }
+    if op == "profile.measure" {
+        if args.get_view("frameLimit") is .Some(v) {
+            match v.as_u64() ?? 0u64 {
+                30u64 | 40u64 | 60u64 | 90u64 | 120u64 | 144u64 | 165u64 | 240u64 | 360u64 => {}
+                _ => return .Err(probe_input_error("profile frameLimit must be 30, 40, 60, 90, 120, 144, 165, 240 or 360"))
+            }
+        }
+        if args.get_view("start") is .Some(_) { let _ = check_id(j_req_str(args, "start")?)? }
+        if args.get_view("actions") is .Some(actions) {
+            let .List { items } = actions else { return .Err(probe_input_error("expected a schedule of input actions")) }
+            if items.len() > 128u64 { return .Err(probe_input_error("use at most 128 profile actions")) }
+            let previous = 0.0f64
+            for i in 0u64..items.len() {
+                let .Some(at) = picture_field(items[i], "at").as_f64() else { return .Err(probe_input_error("each action needs a fractional at")) }
+                if at < previous || at > 1.0 { return .Err(probe_input_error("profile actions must be in order between 0 and 1")) }
+                previous = at
+                let found = 0u64
+                for k in ["node", "key", "down", "up"] {
+                    if items[i].get_view(k) is .Some(_) {
+                        found += 1u64
+                        let _ = check_id(j_req_str(items[i], k)?)?
+                    }
+                }
+                if found != 1u64 { return .Err(probe_input_error("each action needs one of node, key, down or up")) }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv struct ProbeCapture {
+    label: str
+    kind: str
+    meta: str
+    bytes: Vec<u8>
+}
+
+priv fn read_probe_captures(dir: str, report: std.json.Value, op: str, build: str) -> Result<Vec<ProbeCapture>, EngineFault> needs { std.sys.Fs } {
+    let files: Vec<ProbeCapture> = []
+    let .Some(.List { items }) = report.get_view("captures") else { return .Ok(move files) }
+    if items.len() > 1024u64 { return .Err(EngineFault.new("invalid_capture", "capture count exceeded")) }
+    let total = 0u64
+    for i in 0u64..items.len() {
+        let label = check_id(j_req_str(items[i], "label")?)?
+        let path = j_req_str(items[i], "file")?
+        let webm = j_opt_str(items[i], "type") == .Some("video/webm")
+        let kind = if webm { "video/webm" } else { "image/png" }
+        let bytes = read_project_file(dir, path, EVIDENCE_MAX_BYTES)?
+        total += bytes.len()
+        if total > 2147483648u64 { return .Err(EngineFault.new("invalid_capture", "capture budget exceeded")) }
+        if !webm {
+            let _ = art.png_decode_rgba(bytes.view_of()) catch { _ => return .Err(EngineFault.new("invalid_capture", "invalid PNG from browser")) }
+        }
+        let meta = empty_object()
+        set_member(mut meta, "label", text_value(label))
+        set_member(mut meta, "build", text_value(build))
+        set_member(mut meta, "operation", text_value(op))
+        for k in ["camera", "profile", "tick"] { set_member(mut meta, k, picture_field(report, k)) }
+        set_member(mut meta, "debug", picture_field(items[i], "debug"))
+        files.push(ProbeCapture { label, kind, meta: meta.encode(), bytes })
+    }
+    .Ok(move files)
+}
+
+/// The player reads the immutable app directory. Check each delivered original
+/// against its sealed metadata, including compressed-only releases.
+priv fn check_probe_build(dir: str, build: str, digest: str) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    let app = "app-${build}"
+    let text = read_project_file(dir, "${app}/manifest.json", EVIDENCE_MAX_BYTES)?
+    if pe_codec.sha256(text.view_of()) != digest { return .Err(EngineFault.new("seal_mismatch", "player and root manifests differ")) }
+    let manifest = parse_json_obj(std.text.from_utf8_lossy(text.view_of()))?
+    let .Some(.Object { keys, values }) = manifest.get_view("files") else {
+        return .Err(EngineFault.new("invalid_build", "missing player file list"))
+    }
+    for i in 0u64..keys.len() {
+        let path = "${app}/${keys[i]}"
+        if !art.is_plain_name(keys[i]) || j_opt_str(values[i], "path") != .Some(path.clone()) {
+            return .Err(EngineFault.new("invalid_build", "invalid delivery path for ${keys[i]}"))
+        }
+        let br = picture_field(values[i], "brotli")
+        let only = j_opt_u64(br, "only", 0u64)? == 1u64
+        let data = read_project_file(dir, if only { "${path}.br" } else { path }, std.u64.MAX)?
+        let expected = if only { j_req_str(br, "sha256")? } else { j_req_str(values[i], "sha256")? }
+        if pe_codec.sha256(data.view_of()) != expected {
+            return .Err(EngineFault.new("seal_mismatch", "file differs from the sealed build: ${keys[i]}"))
+        }
+    }
+    .Ok(())
+}
+
+pub fn EngineService.measure_with_host(
+    mut svc: EngineService, op: str, args_json: str,
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let args = parse_json_obj(args_json)?
+    let session = svc.session_with(args, .Execute)?
+    if !session.active { return .Err(EngineFault.new("session_closed", "Session is already closed")) }
+    let key = extract_request_key(args)?
+    let hash = request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, op, key, hash)? is .Some(prior) { return .Ok(prior) }
+    validate_measurement(op, args)?
+    let build = j_req_str(args, "build")?
+    let .Some(folder) = svc.folder else { return .Err(EngineFault.new("no_folder", "measurements need a project folder")) }
+    let root = folder.root.clone()
+    let (dir, digest) = svc_route_locate_sealed_build(root, build)?
+    let .Some(seal) = svc.jobs.seals.get_view(build) else { return .Err(EngineFault.new("unknown_build", "unknown build '${build}'")) }
+    if digest != seal.manifest_sha256 { return .Err(EngineFault.new("seal_mismatch", "changed manifest for '${build}'")) }
+    let revision = seal.revision.clone()
+    if j_opt_str(args, "revision") is .Some(wanted) && wanted != revision {
+        return .Err(probe_input_error("build and revision do not match"))
+    }
+    check_probe_build(dir, build, digest)?
+    let work = "${root}/.engine/work/${svc.store.mint_token("probe")}"
+    defer { let _ = try std.sys.Fs.remove_tree(work) }
+    let clean = svc_route_clean_args(args)
+    let input = empty_object()
+    set_member(mut input, "operation", text_value(op))
+    set_member(mut input, "args", clean.clone())
+    let report = run_browser_harness(discover_engine_home(.None), dir, digest, work, input)?
+    let captures = read_probe_captures(work, report, op, build)?
+    let refs = empty_object()
+    for c in captures {
+        let desc = svc.retain_evidence(revision, c.kind, c.bytes.view_of(), c.meta)?
+        set_member(mut refs, c.label, text_value(desc.id))
+        if c.kind == "image/png" && report.get_view("image") is .None { set_member(mut report, "image", text_value(desc.id)) }
+    }
+    set_member(mut report, "captures", move refs)
+    set_member(mut report, "operation", text_value(op))
+    set_member(mut report, "revision", text_value(revision))
+    set_member(mut report, "build", text_value(build))
+    set_member(mut report, "request", move clean)
+    let meta = empty_object()
+    for field in ["operation", "build", "verdict", "profile", "captures"] {
+        set_member(mut meta, field, picture_field(report, field))
+    }
+    let document = svc.retain_evidence(revision, "application/json", std.bytes.of_str(report.encode()), meta.encode())?
+    let summary = empty_object()
+    set_member(mut summary, "evidence", text_value(document.id))
+    for field in ["verdict", "runner", "backend", "backendFallback", "warm", "loaded", "reloaded", "revision", "build", "profile",
+        "tick", "route", "checks", "status", "image", "captures", "cause", "reason", "error", "visibleFraction", "occluders",
+        "metrics", "pacing", "gpuPasses", "qualityRelief", "breakdown", "baseline", "counters", "explainedGpuMs", "residualGpuMs",
+        "summary", "browser", "adapter", "viewport", "probe", "geometry"] {
+        if report.get_view(field) is .Some(v) && v.encode().len() <= 32768u64 { set_member(mut summary, field, v.to_owned()) }
+    }
+    let answer = summary.encode()
+    let event = empty_object()
+    set_member(mut event, "operation", text_value(op))
+    set_member(mut event, "revision", text_value(revision))
+    set_member(mut event, "evidence", text_value(document.id))
+    set_member(mut event, "verdict", picture_field(report, "verdict"))
+    let _ = svc.store.emit_event("evidence.created", svc.actor, event.encode())
+    answer = svc.store.commit_receipt(svc.actor, op, key, hash, answer)?
+    .Ok(move answer)
+}
+
+fn measurement_unavailable(op: str, args: std.json.Value) -> Result<str, EngineFault> {
+    validate_measurement(op, args)?
+    .Err(EngineFault.new("preview_unavailable", "${op} requires a sealed build and the browser measurement host"))
+}
+
+priv fn performance_report(es: EvidenceStore, id: str) -> Result<std.json.Value, EngineFault> {
+    let .Some(desc) = es.descriptors.get_view(id) else { return .Err(EngineFault.new("not_found", "unknown evidence '${id}'")) }
+    if desc.kind != "application/json" { return .Err(probe_input_error("expected evidence report")) }
+    let .Some(raw) = es.blobs.get_view(desc.digest) else { return .Err(EngineFault.new("not_found", "missing report '${id}'")) }
+    if pe_codec.digest(raw.view_of()) != desc.digest { return .Err(EngineFault.new("corrupt_evidence", "artifact checksum failed")) }
+    let doc = parse_json_obj(std.text.from_utf8_lossy(raw.view_of()))?
+    if j_opt_str(doc, "operation") != .Some("profile.measure") { return .Err(probe_input_error("expected performance reports")) }
+    .Ok(move doc)
+}
+
+fn compare_profiles(es: EvidenceStore, args: std.json.Value) -> Result<str, EngineFault> {
+    let left = performance_report(es, j_req_str(args, "left")?)?
+    let right = performance_report(es, j_req_str(args, "right")?)?
+    let mismatches = Vec.new<str>()
+    for k in ["profile", "adapter", "viewport", "browser", "settings", "platform", "harness", "profileHarness"] {
+        let a = picture_field(left, k)
+        let b = picture_field(right, k)
+        if a.is_null() || b.is_null() || !same_json(a, b) { mismatches.push(k.clone()) }
+    }
+    let differences = empty_object()
+    if mismatches.len() == 0u64 {
+        let .Some(.Object { keys, values }) = left.get_view("metrics") else { return .Err(probe_input_error("missing performance data")) }
+        let values_right = picture_field(right, "metrics")
+        for i in 0u64..keys.len() {
+            if values[i].as_f64() is .Some(x) && picture_field(values_right, keys[i]).as_f64() is .Some(y) {
+                set_member(mut differences, keys[i], std.json.Value.from_f64(y - x))
+            }
+        }
+    }
+    let changes = empty_object()
+    for k in ["build", "seal", "module", "revision"] {
+        let a = picture_field(left, k)
+        let b = picture_field(right, k)
+        if !same_json(a, b) {
+            let pair = Vec.new<std.json.Value>()
+            pair.push(move a)
+            pair.push(move b)
+            set_member(mut changes, k, list_value(move pair))
+        }
+    }
+    let out = empty_object()
+    set_member(mut out, "comparable", .Bool { value: mismatches.len() == 0u64 })
+    set_member(mut out, "mismatches", texts_value(mismatches.view_of()))
+    set_member(mut out, "changes", move changes)
+    set_member(mut out, "differences", move differences)
+    .Ok(out.encode())
+}

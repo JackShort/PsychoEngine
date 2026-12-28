@@ -1,0 +1,378 @@
+/// Fluid Studio Simulation & Painting Order Executor — exact 1:1 port of
+/// `origin/main:plugins/fluid-studio/src/worker.rs`.
+/// Runs `Take` simulation (with memory-cap handling, loop seam measurement, and kept volumes),
+/// renders all requested shots via `Painter` (including `passing: true` deterministic replay
+/// with digest verification), and encodes film channels (`Light`, `Glow`, `Ground`) to f16 bytes.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_fluid_studio
+
+/// Result of executing a simulation + rendering `Order`.
+pub struct SimWorkResult {
+    pub run: SimRun
+    pub volumes: Vec<(u32, Volume)>
+    pub pictures_rgba: Vec<Option<PaintPicture>>
+    pub pictures_f16: Vec<Option<Vec<u8>>>
+    pub tops: Vec<f32>
+}
+
+@deterministic
+priv fn run_end_frame(run: SimRun) -> u32 {
+    match run.limited {
+        .Some(l) => l.frame
+        .None => std.u32.MAX
+    }
+}
+
+priv fn u32_list_contains(xs: [u32], val: u32) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == val { return true }
+    }
+    false
+}
+
+priv fn find_cached_vol(vols: [(u32, Volume)], frame: u32) -> Option<u64> {
+    for i in 0u64..vols.len() {
+        if vols[i].0 == frame { return .Some(i) }
+    }
+    .None
+}
+
+@deterministic
+priv fn widen_bounds(cur: Option<BoundsRange>, more: Option<BoundsRange>) -> Option<BoundsRange> {
+    let .Some(b) = more else { return cur }
+    match cur {
+        .None => .Some(b)
+        .Some(a) => .Some(BoundsRange {
+            lo: [
+                pe_math.f32_min(a.lo[0u64], b.lo[0u64]),
+                pe_math.f32_min(a.lo[1u64], b.lo[1u64]),
+                pe_math.f32_min(a.lo[2u64], b.lo[2u64]),
+            ]
+            hi: [
+                pe_math.f32_max(a.hi[0u64], b.hi[0u64]),
+                pe_math.f32_max(a.hi[1u64], b.hi[1u64]),
+                pe_math.f32_max(a.hi[2u64], b.hi[2u64]),
+            ]
+        })
+    }
+}
+
+@deterministic
+pub fn encode_f16_quads(numbers: [[f32; 4]]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(numbers.len() * 8u64)
+    for i in 0u64..numbers.len() {
+        for k in 0u64..4u64 {
+            let bits = pe_math.Half.from_f32(numbers[i][k]).bits
+            out.push((bits & 255u16).to_u8())
+            out.push(((bits >> 8u16) & 255u16).to_u8())
+        }
+    }
+    out
+}
+
+@deterministic
+pub fn decode_f16_quads(bytes: [u8]) -> Vec<[f32; 4]> {
+    let n = bytes.len() / 8u64
+    let out = Vec.with_capacity<[f32; 4]>(n)
+    for i in 0u64..n {
+        let base = i * 8u64
+        let q: [f32; 4] = [0.0f32; 4]
+        for k in 0u64..4u64 {
+            let b0 = bytes[base + 2u64 * k].to_u16()
+            let b1 = bytes[base + 2u64 * k + 1u64].to_u16()
+            q[k] = pe_math.Half.from_bits(b0 | (b1 << 8u16)).to_f32()
+        }
+        out.push(q)
+    }
+    out
+}
+
+priv struct PaintEasel {
+    painter: Painter
+    range: BoundsRange
+    pictures_rgba: Vec<Option<PaintPicture>>
+    pictures_f16: Vec<Option<Vec<u8>>>
+    tops: Vec<f32>
+}
+
+priv fn PaintEasel.paint_frame(mut e: PaintEasel, doc: Doc, shots: [Shot], frame: u32, vol: Volume) -> Result<(), str> {
+    let lit_lamps = Vec.new<PaintLamps>()
+    let lit_scenes = Vec.new<PaintScene>()
+    for i in 0u64..shots.len() {
+        let sh = shots[i]
+        if sh.frame != frame { continue }
+        if sh.channel == .Ground {
+            let nums = e.painter.ground(doc, vol, sh.camera)
+            e.pictures_f16[i] = .Some(encode_f16_quads(nums.view_of()))
+            continue
+        }
+        let lamps = PaintLamps.of(sh.channel, sh.camera)
+        let sc_idx: Option<u64> = .None
+        for li in 0u64..lit_lamps.len() {
+            if lit_lamps[li] == lamps { sc_idx = .Some(li); break }
+        }
+        let idx = match sc_idx {
+            .Some(k) => k
+            .None => {
+                let sc = match e.painter.scene(doc, vol, e.range, lamps) {
+                    .Ok(s) => s
+                    .Err(err) => return .Err(err)
+                }
+                let k = lit_scenes.len()
+                lit_lamps.push(lamps)
+                lit_scenes.push(move sc)
+                k
+            }
+        }
+        if sh.channel.is_film() {
+            let nums = e.painter.numbers(lit_scenes[idx], sh.camera, sh.channel)
+            e.pictures_f16[i] = .Some(encode_f16_quads(nums.view_of()))
+        } else {
+            let pic = e.painter.draw(lit_scenes[idx], sh.camera, sh.channel)
+            e.tops[i] = pic.most
+            e.pictures_rgba[i] = .Some(move pic)
+        }
+    }
+    .Ok(())
+}
+
+@deterministic
+priv fn simulate_order(doc: Doc, frames: [u32]) -> Result<(SimRun, Vec<(u32, Volume)>), str> {
+    let end = doc.frames()
+    let take = match Take.new(doc.clone_doc()) {
+        .Ok(t) => t
+        .Err(reason) => return .Err(reason)
+    }
+    let run = SimRun.default()
+    let kept_vols = Vec.new<(u32, Volume)>()
+    let ends = Vec.new<Volume>()
+    let first = -(doc.warm_frames().to_i64())
+    let end_i = end.to_i64()
+    let frame = first
+    while frame <= end_i {
+        if frame > first {
+            match take.advance() {
+                .Ok(_) => {}
+                .Err(.Full { bricks, room }) => {
+                    if frame <= 0i64 {
+                        let mem = take.solver.memory(bricks)
+                        let rem = mem % 256u64
+                        let rec = if rem == 0u64 { mem } else { mem + (256u64 - rem) }
+                        return .Err("the memory is full before the first picture: ${bricks} bricks and room for ${room}. Give fluid({ memory: ${rec} }) in MiB, larger cells, or a shorter warm")
+                    }
+                    run.limited = .Some(Limited {
+                        frame: frame.to_u32(), bricks, room, needs: take.solver.memory(bricks),
+                    })
+                    break
+                }
+                .Err(.Failed { reason }) => return .Err(reason)
+            }
+        }
+        if frame >= 0i64 {
+            let n = frame.to_u32()
+            if n < end || doc.repeat is .None {
+                let m = take.solver.moment()
+                m.frame = n
+                run.range = widen_bounds(run.range, m.visible)
+                run.moments.push(move m)
+            }
+            let closes = (doc.repeat is .Some(_)) && (n < 2u32 || n + 2u32 > end)
+            let kept = u32_list_contains(frames, n)
+            if kept || closes || n == end {
+                let vol = take.solver.volume()
+                run.digest = vol.digest()
+                if kept {
+                    kept_vols.push((n, vol.clone_vol()))
+                    run.kept.push(n)
+                }
+                if closes {
+                    ends.push(move vol)
+                }
+            }
+        }
+        frame += 1i64
+    }
+    if ends.len() == 4u64 {
+        let seam_d = ends[3u64].differs(ends[0u64])
+        let step_d = (ends[0u64].differs(ends[1u64]) + ends[2u64].differs(ends[3u64])) * 0.5f32
+        run.seam = .Some(Seam { seam: seam_d, step: step_d })
+    }
+    run.tally = clone_tally(take.solver.tally)
+    .Ok((move run, move kept_vols))
+}
+
+@deterministic
+priv fn replay_order(mut easel: PaintEasel, doc: Doc, shots: [Shot], shown: [u32], run: SimRun) -> Result<(), str> {
+    let take = match Take.new(doc.clone_doc()) {
+        .Ok(t) => t
+        .Err(reason) => return .Err(reason)
+    }
+    let end_f = run_end_frame(run)
+    let end_minus = if end_f > 0u32 { end_f - 1u32 } else { 0u32 }
+    let doc_f = doc.frames()
+    let last = if end_minus < doc_f { end_minus } else { doc_f }
+    let first = -(doc.warm_frames().to_i64())
+    let last_i = last.to_i64()
+    let frame = first
+    while frame <= last_i {
+        if frame > first {
+            match take.advance() {
+                .Ok(_) => {}
+                .Err(.Full { .. }) => return .Err("the memory was full earlier than the first time")
+                .Err(.Failed { reason }) => return .Err(reason)
+            }
+        }
+        if frame >= 0i64 {
+            let n = frame.to_u32()
+            let is_shown = u32_list_contains(shown, n)
+            if is_shown || n == last {
+                let vol = take.solver.volume()
+                if is_shown {
+                    match easel.paint_frame(doc, shots, n, vol) {
+                        .Ok(_) => {}
+                        .Err(err) => return .Err(err)
+                    }
+                }
+                if n == last && run.limited is .None && vol.digest() != run.digest {
+                    return .Err("the second simulation came out different from the first, so a film of it would not fit")
+                }
+            }
+        }
+        frame += 1i64
+    }
+    .Ok(())
+}
+
+/// Executes a complete simulation and painting `Order` (reusing cached run/volumes if ready,
+/// or simulating via `Take`, and rendering all `order.shots` directly or via `passing` replay).
+@deterministic
+pub fn execute_order(
+    order: Order,
+    cached_run: Option<SimRun>,
+    cached_vols: [(u32, Volume)],
+) -> Result<SimWorkResult, str> {
+    let frames = order.frames()
+    let use_cached = match cached_run {
+        .Some(r) => {
+            let lim = run_end_frame(r)
+            let ok = true
+            for i in 0u64..frames.len() {
+                let f = frames[i]
+                if f < lim {
+                    if !u32_list_contains(r.kept.view_of(), f) || find_cached_vol(cached_vols, f) is .None {
+                        ok = false
+                        break
+                    }
+                }
+            }
+            ok
+        }
+        .None => false
+    }
+
+    let (run, volumes) = if use_cached {
+        let .Some(r) = cached_run else { return .Err("missing cached run") }
+        let vout = Vec.with_capacity<(u32, Volume)>(cached_vols.len())
+        for i in 0u64..cached_vols.len() {
+            vout.push((cached_vols[i].0, cached_vols[i].1.clone_vol()))
+        }
+        // Clone `SimRun`
+        let moms = Vec.with_capacity<Moment>(r.moments.len())
+        for i in 0u64..r.moments.len() {
+            let m = r.moments[i]
+            moms.push(Moment {
+                frame: m.frame, bricks: m.bricks, smoke: m.smoke, hottest: m.hottest,
+                fastest: m.fastest, fuel: m.fuel, visible: m.visible, whole: m.whole,
+            })
+        }
+        let kept = Vec.with_capacity<u32>(r.kept.len())
+        for i in 0u64..r.kept.len() { kept.push(r.kept[i]) }
+        let rcopy = SimRun {
+            digest: r.digest.clone(), card: r.card.clone(), backend: r.backend.clone(),
+            moments: move moms, kept: move kept, range: r.range,
+            tally: clone_tally(r.tally), limited: r.limited, seam: r.seam,
+        }
+        (move rcopy, move vout)
+    } else {
+        match simulate_order(order.doc, frames.view_of()) {
+            .Ok(pair) => pair
+            .Err(err) => return .Err(err)
+        }
+    }
+
+    let range = match run.range {
+        .Some(rng) => rng
+        .None => BoundsRange { lo: [-0.5f32, 0.0f32, -0.5f32], hi: [0.5f32, 1.0f32, 0.5f32] }
+    }
+    let shot_n = order.shots.len()
+    let pics_rgba = Vec.with_capacity<Option<PaintPicture>>(shot_n)
+    let pics_f16 = Vec.with_capacity<Option<Vec<u8>>>(shot_n)
+    for _ in 0u64..shot_n {
+        pics_rgba.push(.None)
+        pics_f16.push(.None)
+    }
+    let easel = PaintEasel {
+        painter: Painter.new()
+        range
+        pictures_rgba: move pics_rgba
+        pictures_f16: move pics_f16
+        tops: Vec.filled<f32>(shot_n, 0.0f32)
+    }
+
+    // Unique sorted shot frames before `run_end_frame(run)`
+    let lim = run_end_frame(run)
+    let raw_shown = Vec.new<u32>()
+    for i in 0u64..shot_n {
+        let f = order.shots[i].frame
+        if f < lim { raw_shown.push(f) }
+    }
+    let si: u64 = 1u64
+    while si < raw_shown.len() {
+        let sj = si
+        while sj > 0u64 && raw_shown[sj - 1u64] > raw_shown[sj] {
+            raw_shown.swap(sj - 1u64, sj)
+            sj -= 1u64
+        }
+        si += 1u64
+    }
+    let shown = Vec.with_capacity<u32>(raw_shown.len())
+    for i in 0u64..raw_shown.len() {
+        if i == 0u64 || raw_shown[i] != raw_shown[i - 1u64] { shown.push(raw_shown[i]) }
+    }
+
+    let needs_replay = false
+    if order.passing {
+        for i in 0u64..shown.len() {
+            if !u32_list_contains(run.kept.view_of(), shown[i]) {
+                needs_replay = true
+                break
+            }
+        }
+    }
+    if needs_replay {
+        match replay_order(mut easel, order.doc, order.shots.view_of(), shown.view_of(), run) {
+            .Ok(_) => {}
+            .Err(err) => return .Err(err)
+        }
+    } else {
+        for i in 0u64..shown.len() {
+            let f = shown[i]
+            if u32_list_contains(run.kept.view_of(), f) {
+                if find_cached_vol(volumes.view_of(), f) is .Some(vi) {
+                    match easel.paint_frame(order.doc, order.shots.view_of(), f, volumes[vi].1) {
+                        .Ok(_) => {}
+                        .Err(err) => return .Err(err)
+                    }
+                }
+            }
+        }
+    }
+
+    .Ok(SimWorkResult {
+        run: move run
+        volumes: move volumes
+        pictures_rgba: move easel.pictures_rgba
+        pictures_f16: move easel.pictures_f16
+        tops: move easel.tops
+    })
+}

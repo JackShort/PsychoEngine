@@ -447,18 +447,49 @@ pub fn ProbeField.write_frame_uniforms(
 }
 
 // ---------------------------------------------------------------------------
-// GI Probe Update Compute Pass (`probes.wgsl`)
+// GI Probe Update Compute Pass (`probes.wgsl` + `probe_carry.wgsl` via `linked_text`)
 // ---------------------------------------------------------------------------
 
-pub const PROBES_UPDATE_BODY_WGSL: str = "@compute @workgroup_size(64) fn update_probes(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id.x; }\n"
+/// Links the real `probes.wgsl` multi-bounce DDGI compute shader with full lighting declarations
+/// (`global.wgsl` + `world/illumination/{local,sun}.wgsl` + `sources.wgsl` + `light.wgsl` +
+/// `area.wgsl` + `trace*.wgsl`, zero stand-in WGSL).
+pub fn probes_shader_wgsl() -> str fails { ShaderError } {
+    linked_text(WGSL_PROBES, TextOptions { lighting: true })?
+}
 
 pub struct ProbePipelines {
+    pub frame_buf: pe_gpu_abi.Buffer
     pub probe_buf: pe_gpu_abi.Buffer
+    pub next_probe_buf: pe_gpu_abi.Buffer
     pub schedule_buf: pe_gpu_abi.Buffer
-    pub bgl: pe_gpu_abi.BindGroupLayout
-    pub pipe_layout: pe_gpu_abi.PipelineLayout
+    pub nodes_buf: pe_gpu_abi.Buffer
+    pub lamps_buf: pe_gpu_abi.Buffer
+    pub cells_buf: pe_gpu_abi.Buffer
+    pub shadow_book_buf: pe_gpu_abi.Buffer
+    pub lamp_tables_buf: pe_gpu_abi.Buffer
+    pub carry_by_buf: pe_gpu_abi.Buffer
+    pub sky_img: pe_gpu_abi.Image
+    pub sky_view: pe_gpu_abi.ImageView
+    pub local_radiance_img: pe_gpu_abi.Image
+    pub local_radiance_view: pe_gpu_abi.ImageView
+    pub shadow_atlas_img: pe_gpu_abi.Image
+    pub shadow_atlas_view: pe_gpu_abi.ImageView
+    pub sun_wide_img: pe_gpu_abi.Image
+    pub sun_wide_view: pe_gpu_abi.ImageView
+    pub sun_pair_img: pe_gpu_abi.Image
+    pub sun_pair_view: pe_gpu_abi.ImageView
+    pub profiles_img: pe_gpu_abi.Image
+    pub profiles_view: pe_gpu_abi.ImageView
+    pub clouds_img: pe_gpu_abi.Image
+    pub clouds_view: pe_gpu_abi.ImageView
+    pub nearer_sampler: pe_gpu_abi.Sampler
+    pub tile_sampler: pe_gpu_abi.Sampler
+    pub shader_module: pe_gpu_abi.ShaderModule
+    pub carry_module: pe_gpu_abi.ShaderModule
     pub bg: pe_gpu_abi.BindGroup
+    pub carry_bg: pe_gpu_abi.BindGroup
     pub update_pipe: pe_gpu_abi.ComputePipeline
+    pub carry_pipe: pe_gpu_abi.ComputePipeline
 }
 
 pub fn ProbePipelines.create(
@@ -466,48 +497,148 @@ pub fn ProbePipelines.create(
     frame_buf: pe_gpu_abi.Buffer,
     total_probes: u64,
 ) -> ProbePipelines fails { pe_gpu_abi.AbiError } {
-    let p_bytes = (if total_probes > 0u64 { total_probes } else { 1u64 }) * 64u64
-    let s_bytes = (if total_probes > 0u64 { total_probes } else { 1u64 }) * 4u64
+    let global_frame = if frame_buf.size >= GLOBAL_FRAME_BYTES {
+        frame_buf
+    } else {
+        device.create_buffer("pe_probes_global_frame", gpu.BufferDesc {
+            size: GLOBAL_FRAME_BYTES
+            usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+        })?
+    }
+    let count = if total_probes > 0u64 { total_probes } else { 1u64 }
+    let p_bytes = count * 64u64
+    let s_bytes = count * 4u64
     let probe_buf = device.create_buffer("pe_gi_probes", gpu.BufferDesc {
-        size: p_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+        size: p_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)
+    })?
+    let next_probe_buf = device.create_buffer("pe_gi_probes_next", gpu.BufferDesc {
+        size: p_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC)
     })?
     let schedule_buf = device.create_buffer("pe_gi_probe_schedule", gpu.BufferDesc {
         size: s_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
     })?
-    let bgl_entries: [pe_gpu_abi.BindGroupLayoutEntry; 3] = [
-        pe_gpu_abi.BindGroupLayoutEntry { binding: 0u32, visibility: pe_gpu_abi.STAGE_COMPUTE, kind: pe_gpu_abi.RES_BUFFER, aux: 0u32 },
-        pe_gpu_abi.BindGroupLayoutEntry { binding: 6u32, visibility: pe_gpu_abi.STAGE_COMPUTE, kind: pe_gpu_abi.RES_BUFFER, aux: 2u32 },
-        pe_gpu_abi.BindGroupLayoutEntry { binding: 7u32, visibility: pe_gpu_abi.STAGE_COMPUTE, kind: pe_gpu_abi.RES_BUFFER, aux: 1u32 },
-    ]
-    let bgl = device.create_bind_group_layout(bgl_entries)?
-    let bgls: [pe_gpu_abi.BindGroupLayout; 1] = [bgl]
-    let pipe_layout = device.create_pipeline_layout(bgls)?
-    let bg_entries: [pe_gpu_abi.BindGroupEntry; 3] = [
-        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: frame_buf.id, offset: 0u32, size: std.Pod.pod_size<FrameUniforms>().to_u32() },
-        pe_gpu_abi.BindGroupEntry { binding: 6u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: probe_buf.id, offset: 0u32, size: p_bytes.to_u32() },
-        pe_gpu_abi.BindGroupEntry { binding: 7u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: schedule_buf.id, offset: 0u32, size: s_bytes.to_u32() },
-    ]
-    let bg = device.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, bg_entries)?
-    let wgsl = link_shader(PROBES_UPDATE_BODY_WGSL, ShaderLinkOpts {
-        lighting: false, enable_f16: false, disable_derivative_uniformity: false, ray_query: false,
-    })
-    let sm = device.create_shader_module("pe_probes", wgsl)?
-    let update_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "update_probes", true)?
-    ProbePipelines { probe_buf, schedule_buf, bgl, pipe_layout, bg, update_pipe }
+    let nodes_buf = device.create_buffer("pe_gi_scene_nodes", gpu.BufferDesc {
+        size: 64u64 * 48u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let lamps_buf = device.create_buffer("pe_gi_lamps", gpu.BufferDesc {
+        size: 64u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let cells_buf = device.create_buffer("pe_gi_lamp_cells", gpu.BufferDesc {
+        size: 64u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let shadow_book_buf = device.create_buffer("pe_gi_lamp_book", gpu.BufferDesc {
+        size: LAMP_BOOK_BYTES, usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    })?
+    let lamp_tables_buf = device.create_buffer("pe_gi_lamp_tables", gpu.BufferDesc {
+        size: LAMP_TABLE_BYTES, usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    })?
+    let carry_by_buf = device.create_buffer("pe_gi_carry_by", gpu.BufferDesc {
+        size: 16u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    })?
+
+    let sky_img = device.create_image("pe_gi_sky", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_SAMPLED
+    })?
+    let sky_view = device.create_image_view(sky_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+
+    let local_radiance_img = device.create_image("pe_gi_local_radiance", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, layers: 6u32, format: pe_gpu_abi.FMT_RGBA16FLOAT
+        usage: gpu.TEX_SAMPLED | gpu.TEX_STORAGE
+    })?
+    let local_radiance_view = device.create_image_view(local_radiance_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D_ARRAY })?
+
+    let shadow_atlas_img = device.create_image("pe_gi_shadow_atlas", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT
+        usage: gpu.TEX_SAMPLED | gpu.TEX_RENDER_ATTACHMENT
+    })?
+    let shadow_atlas_view = device.create_image_view(shadow_atlas_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+
+    let sun_wide_img = device.create_image("pe_gi_sun_wide", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, layers: 3u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT
+        usage: gpu.TEX_SAMPLED | gpu.TEX_RENDER_ATTACHMENT
+    })?
+    let sun_wide_view = device.create_image_view(sun_wide_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D_ARRAY })?
+
+    let sun_pair_img = device.create_image("pe_gi_sun_pair", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, layers: 2u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT
+        usage: gpu.TEX_SAMPLED | gpu.TEX_RENDER_ATTACHMENT
+    })?
+    let sun_pair_view = device.create_image_view(sun_pair_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D_ARRAY })?
+
+    let profiles_img = device.create_image("pe_gi_profiles", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, layers: 1u32, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_SAMPLED
+    })?
+    let profiles_view = device.create_image_view(profiles_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D_ARRAY })?
+
+    let clouds_img = device.create_image("pe_gi_clouds", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_SAMPLED
+    })?
+    let clouds_view = device.create_image_view(clouds_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+
+    let nearer_sampler = device.create_wide_sampler(pe_gpu_abi.SamplerWide {
+        mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR, compare: pe_gpu_abi.CMP_LESS_EQUAL
+    })?
+    let tile_sampler = device.create_wide_sampler(pe_gpu_abi.SamplerWide {
+        mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR, mip: pe_gpu_abi.LINEAR
+        wrap: [pe_gpu_abi.WRAP_REPEAT, pe_gpu_abi.WRAP_REPEAT, pe_gpu_abi.WRAP_REPEAT]
+    })?
+
+    let wgsl = probes_shader_wgsl() catch { _ => fail pe_gpu_abi.AbiError.InvalidLayout }
+    let shader_module = device.create_shader_module("pe_probes", wgsl)?
+    let carry_module = device.create_shader_module("pe_probe_carry", WGSL_PROBE_CARRY)?
+    let update_pipe = device.create_compute_pipeline(0u32, shader_module, "update_probes", false)?
+    let carry_pipe = device.create_compute_pipeline(0u32, carry_module, "carry_probes", false)?
+
+    // Exact 19 bindings of `probes.wgsl::update_probes` (matching `bounce.blood` + `painter.blood`)
+    let bg = device.create_bind_group(update_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, global_frame), sampler(3u32, nearer_sampler), whole(6u32, probe_buf),
+        whole(7u32, next_probe_buf), whole(10u32, schedule_buf), whole(13u32, nodes_buf),
+        view(22u32, sky_view), sampler(23u32, tile_sampler), whole(28u32, lamps_buf),
+        whole(29u32, cells_buf), view(32u32, local_radiance_view), view(33u32, shadow_atlas_view),
+        sampler(34u32, nearer_sampler), view(37u32, sun_wide_view), view(39u32, sun_pair_view),
+        whole(44u32, shadow_book_buf), view(45u32, profiles_view), whole(46u32, lamp_tables_buf),
+        view(47u32, clouds_view),
+    ])?
+    let carry_bg = device.create_bind_group(carry_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, probe_buf), whole(1u32, next_probe_buf), whole(2u32, carry_by_buf),
+    ])?
+    ProbePipelines {
+        frame_buf: global_frame, probe_buf, next_probe_buf, schedule_buf
+        nodes_buf, lamps_buf, cells_buf, shadow_book_buf, lamp_tables_buf, carry_by_buf
+        sky_img, sky_view, local_radiance_img, local_radiance_view
+        shadow_atlas_img, shadow_atlas_view, sun_wide_img, sun_wide_view
+        sun_pair_img, sun_pair_view, profiles_img, profiles_view, clouds_img, clouds_view
+        nearer_sampler, tile_sampler, shader_module, carry_module
+        bg, carry_bg, update_pipe, carry_pipe
+    }
 }
 
+/// Encodes `probes.wgsl::update_probes` (`PROBE_LANES = 16` threads per probe) and copies
+/// updated `next_probe_buf` into `probe_buf`.
 pub fn encode_probe_update(
     pp: ProbePipelines,
     mut enc: pe_gpu_abi.CommandEncoder,
     scheduled_count: u32,
 ) {
     if scheduled_count == 0u32 { return }
-    let no_dyn: [u32; 0] = []
-    enc.begin_compute_pass("gi_probes_update")
-    enc.set_compute_pipeline(pp.update_pipe)
-    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, pp.bg, no_dyn)
-    enc.dispatch_workgroups((scheduled_count + 63u32) / 64u32, 1u32, 1u32)
-    enc.end_compute_pass()
+    let groups = (scheduled_count * PROBE_LANES + 63u32) / 64u32
+    run_over(mut enc, "gi_probes_update", pp.update_pipe, pp.bg, groups, 1u32)
+    enc.copy_buffer_to_buffer(pp.next_probe_buf, 0u32, pp.probe_buf, 0u32, pp.probe_buf.size.to_u32())
+}
+
+/// Encodes `probe_carry.wgsl::carry_probes` for floating-origin rebasing of all probe positions.
+pub fn encode_probe_carry(
+    pp: ProbePipelines,
+    mut device: pe_gpu_abi.GpuDevice,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    by: pe_math.Vec3,
+    total_probes: u32,
+) fails { pe_gpu_abi.AbiError } {
+    if total_probes == 0u32 { return }
+    let bytes = Vec.with_capacity<u8>(16u64)
+    for v in [by.x, by.y, by.z, 0.0f32] { push_word(mut bytes, std.f32.to_bits(v)) }
+    device.queue_write_buffer(pp.carry_by_buf, 0u32, bytes.view_of())?
+    run_over(mut enc, "gi_probes_carry", pp.carry_pipe, pp.carry_bg, (total_probes + 63u32) / 64u32, 1u32)
 }
 
 // ---------------------------------------------------------------------------

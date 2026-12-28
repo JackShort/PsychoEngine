@@ -1,0 +1,27 @@
+/// The snapshot used for baking must be the one used for export and for
+/// validating an existing bake, including functions called by materials.
+namespace engine
+
+fn Project.asset_records(p: Project) -> pe_codec.SortedMap<str> {
+    let records = pe_codec.SortedMap.new<str>()
+    for id in p.assets.keys_view() {
+        if p.record("assets/${id}.asset.json") is .Some(raw) { let _ = records.insert(id.clone(),move raw) }
+    }
+    records
+}
+
+pub fn Project.bake_inputs(p: Project, mut ctx: pe_plugin.AuthorCtx) {
+    ctx.project_backed = true
+    ctx.material_masters = p.materials.clone_map()
+    ctx.material_instances = p.material_instances.clone_map()
+    ctx.material_functions = p.material_functions.clone_map()
+    ctx.asset_records = p.asset_records()
+}
+
+fn Project.select_bake(p: Project, mut scene: world.Project, level: Option<str>) {
+    if !art.has_light_record(scene) { return }
+    let game = std.json.Value.parse(p.record("game.json") ?? "{}") catch { _ => .Null }
+    let raw = std.json.Value.parse(p.record("scenes/${p.game.scene}.scene.json") ?? "{}") catch { _ => .Null }
+    let around = art.compute_around(scene,game,raw,p.materials,p.material_instances,p.material_functions,p.asset_records())
+    art.select_baked_light(mut scene,level,art.fingerprint_around(around))
+}

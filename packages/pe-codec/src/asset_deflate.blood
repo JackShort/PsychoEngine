@@ -1,0 +1,455 @@
+/// Canonical raw DEFLATE for the MAT1 and kept visual asset formats.
+/// Asset IDs cover the encoded stream. Match choices, tie breaks, block
+/// boundaries and the stored-block heuristic therefore affect every pin.
+/// Based on miniz_oxide 0.8.9 (MIT, see licenses/ported/miniz-oxide-mit.txt).
+/// This one-shot encoder reads the original slice directly. Only its search
+/// index needs a ring. The standard library handles all decompression.
+namespace pe_codec
+
+priv struct AssetBits {
+    data: Vec<u8> = [],
+    pending: u32 = 0u32,
+    used: u32 = 0u32,
+}
+
+@inline
+priv fn AssetBits.write(mut bits: AssetBits, value: u32, width: u32) {
+    bits.pending |= value << bits.used
+    bits.used += width
+    while bits.used >= 8u32 {
+        bits.data.push((bits.pending & 255u32).to_u8())
+        bits.pending >>= 8u32
+        bits.used -= 8u32
+    }
+}
+
+priv fn AssetBits.pad(mut bits: AssetBits) {
+    if bits.used > 0u32 { bits.write(0u32, 8u32 - bits.used) }
+}
+
+priv struct AssetCode {
+    code: u32 = 0u32,
+    size: u32 = 0u32,
+}
+
+priv fn asset_alphabet(sizes: [u32]) -> Vec<AssetCode> {
+    let next = [0u32; 16]
+    for size in sizes {
+        if size > 0u32 { next[size.to_u64()] += 1u32 }
+    }
+    let start = 0u32
+    for i in 1u64..16u64 {
+        let count = next[i]
+        next[i] = start
+        start = (start + count) << 1u32
+    }
+    let book = Vec.with_capacity<AssetCode>(sizes.len())
+    for size in sizes {
+        let i = size.to_u64()
+        let word = next[i]
+        next[i] += 1u32
+        let rev = 0u32
+        for _ in 0u32..size {
+            rev = (rev << 1u32) | (word & 1u32)
+            word >>= 1u32
+        }
+        book.push(AssetCode { code: rev, size })
+    }
+    book
+}
+
+@inline
+priv fn AssetBits.symbol(mut bits: AssetBits, word: AssetCode) {
+    bits.write(word.code, word.size)
+}
+
+/// The alphabet is small (at most 288 entries). Build a Huffman tree with
+/// two ordered queues. Ties go to the next leaf. A final assignment by rank
+/// gives the shorter of two equal-frequency codes to the higher symbol.
+priv fn asset_lengths(freq: [u32], limit: u32) -> Vec<u32> {
+    let symbols = Vec.with_capacity<u64>(freq.len())
+    for i in 0u64..freq.len() {
+        if freq[i] == 0u32 { continue }
+        let k = symbols.len()
+        symbols.push(i)
+        while k > 0u64 && freq[symbols[k - 1u64]] > freq[i] {
+            symbols[k] = symbols[k - 1u64]
+            k -= 1u64
+        }
+        symbols[k] = i
+    }
+    let sizes = Vec.filled<u32>(freq.len(), 0u32)
+    let n = symbols.len()
+    if n < 2u64 {
+        if n == 1u64 { sizes[symbols[0]] = 1u32 }
+        return sizes
+    }
+    let total = n * 2u64 - 1u64
+    let weight = Vec.filled<u32>(total, 0u32)
+    let parent = Vec.filled<u64>(total, 0u64)
+    for i in 0u64..n { weight[i] = freq[symbols[i]] }
+    let leaf = 0u64
+    let branch = n
+    for i in n..total {
+        let sum = 0u32
+        for _ in 0u64..2u64 {
+            let index = if leaf >= n || (branch < i && weight[branch] < weight[leaf]) {
+                branch += 1u64
+                branch - 1u64
+            } else {
+                leaf += 1u64
+                leaf - 1u64
+            }
+            parent[index] = i
+            sum += weight[index]
+        }
+        weight[i] = sum
+    }
+    let counts = [0u32; 16]
+    weight[total - 1u64] = 0u32
+    let i = total - 1u64
+    let space = 0u32
+    while i > 0u64 {
+        i -= 1u64
+        let depth = weight[parent[i]] + 1u32
+        weight[i] = depth
+        if i < n {
+            let width = std.num.min(limit, depth)
+            counts[width.to_u64()] += 1u32
+            space += 1u32 << (limit - width)
+        }
+    }
+    // Each excess slot costs one leaf at max depth. Split the deepest
+    // available shorter leaf to preserve the original symbol count.
+    while space > (1u32 << limit) {
+        let k = limit.to_u64() - 1u64
+        while counts[k] == 0u32 { k -= 1u64 }
+        counts[k] -= 1u32
+        counts[k + 1u64] += 2u32
+        counts[limit.to_u64()] -= 1u32
+        space -= 1u32
+    }
+    let left = n
+    for k in 1u64..(limit.to_u64() + 1u64) {
+        for _ in 0u32..counts[k] {
+            left -= 1u64
+            sizes[symbols[left]] = k.to_u32()
+        }
+    }
+    sizes
+}
+
+priv const ASSET_ORDER: [u64; 19] = [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15]
+
+/// Code-length codes 16, 17 and 18 have 2, 3 and 7 extra bits respectively.
+priv fn asset_header(mut bits: AssetBits, lit: [u32], dist: [u32]) {
+    let nl = 286u64
+    while nl > 257u64 && lit[nl - 1u64] == 0u32 { nl -= 1u64 }
+    let nd = 30u64
+    while nd > 1u64 && dist[nd - 1u64] == 0u32 { nd -= 1u64 }
+    let seq = Vec.with_capacity<u32>(nl + nd)
+    for i in 0u64..nl { seq.push(lit[i]) }
+    for i in 0u64..nd { seq.push(dist[i]) }
+    let packed: Vec<(u64, u32)> = []
+    let freq = [0u32; 19]
+    let i = 0u64
+    while i < seq.len() {
+        let k = seq[i].to_u64()
+        let end = i + 1u64
+        while end < seq.len() && seq[end] == seq[i] { end += 1u64 }
+        if k != 0u64 {
+            packed.push((k, 0u32))
+            freq[k] += 1u32
+            i += 1u64
+        }
+        while end - i >= 3u64 {
+            let long = k == 0u64 && end - i > 10u64
+            let id = if long { 18u64 } else if k == 0u64 { 17u64 } else { 16u64 }
+            let max_run = if long { 138u64 } else if k == 0u64 { 10u64 } else { 6u64 }
+            let count = std.num.min(end - i, max_run)
+            let base = if long { 11u64 } else { 3u64 }
+            packed.push((id, (count - base).to_u32()))
+            freq[id] += 1u32
+            i += count
+        }
+        while i < end {
+            packed.push((k, 0u32))
+            freq[k] += 1u32
+            i += 1u64
+        }
+    }
+    let lengths = asset_lengths(freq, 7u32)
+    let book = asset_alphabet(lengths.view_of())
+    let nh = 19u64
+    while nh > 4u64 && lengths[ASSET_ORDER[nh - 1u64]] == 0u32 { nh -= 1u64 }
+    bits.write(2u32, 2u32)
+    bits.write((nl - 257u64).to_u32(), 5u32)
+    bits.write((nd - 1u64).to_u32(), 5u32)
+    bits.write((nh - 4u64).to_u32(), 4u32)
+    for j in 0u64..nh { bits.write(lengths[ASSET_ORDER[j]], 3u32) }
+    for pair in packed {
+        bits.symbol(book[pair.0])
+        if pair.0 >= 16u64 {
+            bits.write(pair.1, if pair.0 == 16u64 { 2u32 } else if pair.0 == 17u64 { 3u32 } else { 7u32 })
+        }
+    }
+}
+
+priv struct AssetLz {
+    words: Vec<u32> = [],
+    literal: [u32; 288] = [0u32; 288],
+    distance: [u32; 32] = [0u32; 32],
+    // Track the legacy token buffer cost (one flag byte per eight tokens).
+    cost: u64 = 1u64,
+    start: u64 = 0u64,
+    size: u64 = 0u64,
+}
+
+@inline
+priv fn AssetLz.literal_byte(mut block: AssetLz, value: u8) {
+    block.words.push(value.to_u32())
+    block.literal[value.to_u64()] += 1u32
+    block.cost += if (block.words.len() & 7u64) == 0u64 { 2u64 } else { 1u64 }
+    block.size += 1u64
+}
+
+@inline
+priv fn asset_length_id(n: u32) -> u32 {
+    if n == 258u32 { return 285u32 }
+    let x = n - 3u32
+    if x < 8u32 { return 257u32 + x }
+    let pad = 29u32 - x.leading_zeros()
+    257u32 + (pad << 2u32) + (x >> pad)
+}
+
+@inline
+priv fn asset_distance_id(d: u32) -> u32 {
+    let x = d - 1u32
+    if x < 4u32 { return x }
+    let pad = 30u32 - x.leading_zeros()
+    (pad << 1u32) + (x >> pad)
+}
+
+priv fn AssetLz.pair(mut block: AssetLz, n: u64, distance: u64) {
+    block.words.push(n.to_u32() | (distance.to_u32() << 9u32))
+    block.literal[asset_length_id(n.to_u32()).to_u64()] += 1u32
+    block.distance[asset_distance_id(distance.to_u32()).to_u64()] += 1u32
+    block.cost += if (block.words.len() & 7u64) == 0u64 { 4u64 } else { 3u64 }
+    block.size += n
+}
+
+priv fn AssetLz.emit(block: AssetLz, mut bits: AssetBits, fixed: bool) {
+    let lit: Vec<u32> = []
+    let dst: Vec<u32> = []
+    if fixed {
+        bits.write(1u32, 2u32)
+        for i in 0u32..288u32 {
+            lit.push(if i < 144u32 { 8u32 } else if i < 256u32 { 9u32 } else if i < 280u32 { 7u32 } else { 8u32 })
+        }
+        dst = Vec.filled<u32>(32u64, 5u32)
+    } else {
+        lit = asset_lengths(block.literal, 15u32)
+        dst = asset_lengths(block.distance, 15u32)
+        asset_header(mut bits, lit.view_of(), dst.view_of())
+    }
+    let codes = asset_alphabet(lit.view_of())
+    let distances = asset_alphabet(dst.view_of())
+    for token in block.words {
+        if token < 256u32 {
+            bits.symbol(codes[token.to_u64()])
+        } else {
+            let n = token & 511u32
+            let d = token >> 9u32
+            let length = asset_length_id(n)
+            let offset = asset_distance_id(d)
+            bits.symbol(codes[length.to_u64()])
+            if length >= 265u32 && length != 285u32 {
+                let width = (length - 261u32) >> 2u32
+                bits.write((n - 3u32) & ((1u32 << width) - 1u32), width)
+            }
+            bits.symbol(distances[offset.to_u64()])
+            if offset >= 4u32 {
+                let width = (offset >> 1u32) - 1u32
+                bits.write((d - 1u32) & ((1u32 << width) - 1u32), width)
+            }
+        }
+    }
+    bits.symbol(codes[256])
+}
+
+priv fn AssetLz.flush(mut block: AssetLz, mut bits: AssetBits, raw: [u8], can_store: bool, last: bool) {
+    bits.write(if last { 1u32 } else { 0u32 }, 1u32)
+    let before = bits.data.len()
+    let pending = bits.pending
+    let used = bits.used
+    block.literal[256] = 1u32
+    block.emit(mut bits, block.size < 48u64)
+    if can_store && block.size > 32u64 && bits.data.len() - before + 1u64 >= block.size {
+        bits.data.truncate(before)
+        bits.pending = pending
+        bits.used = used
+        bits.write(0u32, 2u32)
+        bits.pad()
+        bits.write(block.size.to_u32(), 16u32)
+        bits.write(65535u32 - block.size.to_u32(), 16u32)
+        for j in block.start..(block.start + block.size) { bits.data.push(raw[j]) }
+    }
+    block.words.clear()
+    block.literal = [0u32; 288]
+    block.distance = [0u32; 32]
+    block.cost = 1u64
+    block.start += block.size
+    block.size = 0u64
+}
+
+
+priv struct AssetSearch {
+    head: Vec<u16>,
+    prev: Vec<u16>,
+    indexed: u64 = 0u64,
+}
+
+/// Only the low 16 bits of an index are stored. Zero is the end marker,
+/// including when the low half of a real index wraps back to zero.
+priv fn AssetSearch.index_to(mut search: AssetSearch, raw: [u8], pos: u64) {
+    let p = search.indexed
+    while p <= pos {
+        let hash = ((raw[p].to_u64() << 10u64) ^ (raw[p + 1u64].to_u64() << 5u64) ^ raw[p + 2u64].to_u64()) & 32767u64
+        search.prev[p & 32767u64] = search.head[hash]
+        search.head[hash] = (p & 65535u64).to_u16()
+        p += 1u64
+    }
+    search.indexed = p
+}
+
+@inline
+priv fn asset_common(raw: [u8], a: u64, b: u64, start: u64, end: u64) -> u64 {
+    let k = start
+    while k < end && raw[a + k] == raw[b + k] { k += 1u64 }
+    k
+}
+
+/// Probe up to three preceding entries per round, stopping to compare
+/// whenever a candidate shares the two bytes at the current best length.
+priv fn AssetSearch.find(search: AssetSearch, raw: [u8], pos: u64, window: u64, limit: u64, saved: u64, probes: u64) -> (u64, u64) {
+    let best = std.num.max(2u64, saved)
+    let distance = 0u64
+    let candidate = pos
+    let rounds = ((if best >= 32u64 { probes / 4u64 } else { probes }) + 2u64) / 3u64
+    for _ in 0u64..rounds {
+        if best >= limit { break }
+        let found = false
+        for _ in 0u64..3u64 {
+            let next = search.prev[candidate & 32767u64].to_u64()
+            let d = (pos + 65536u64 - next) & 65535u64
+            if next == 0u64 || d > window || d == 0u64 { return (best, distance) }
+            candidate = pos - d
+            if raw[candidate + best] == raw[pos + best] && raw[candidate + best - 1u64] == raw[pos + best - 1u64] {
+                found = true
+                break
+            }
+        }
+        if !found || raw[pos] != raw[candidate] || raw[pos + 1u64] != raw[candidate + 1u64] { continue }
+        let n = asset_common(raw, pos, candidate, 2u64, limit)
+        if n > best {
+            best = n
+            distance = pos - candidate
+        }
+    }
+    (best, distance)
+}
+
+priv fn asset_lazy(raw: [u8], mut bits: AssetBits, probes: u64, greedy: bool) {
+    let block = AssetLz {}
+    let search = AssetSearch { head: Vec.filled<u16>(32768u64, 0u16), prev: Vec.filled<u16>(32768u64, 0u16) }
+    let saved = 0u64
+    let back = 0u64
+    let pos = 0u64
+    while pos < raw.len() {
+        let limit = std.num.min(258u64, raw.len() - pos)
+        let window = std.num.min(pos, 32768u64 - limit)
+        let (length, dist) = if limit >= 3u64 {
+            search.index_to(raw, pos)
+            search.find(raw, pos, window, limit, saved, probes)
+        } else { (0u64, 0u64) }
+        if (length == 3u64 && dist >= 8192u64) || (pos & 32767u64) == dist { dist = 0u64 }
+        let step = 1u64
+        if saved > 0u64 && (dist == 0u64 || length <= saved) {
+            block.pair(saved, back)
+            step = saved - 1u64
+            saved = 0u64
+        } else {
+            if saved > 0u64 { block.literal_byte(raw[pos - 1u64]) }
+            if dist == 0u64 {
+                block.literal_byte(raw[pos])
+            } else if greedy || length >= 128u64 {
+                block.pair(length, dist)
+                saved = 0u64
+                step = length
+            } else {
+                saved = length
+                back = dist
+            }
+        }
+        pos += step
+        if block.cost > 65528u64 || (block.size > 31744u64 && (block.cost * 115u64) / 128u64 >= block.size) {
+            block.flush(mut bits, raw, pos - block.start <= window + step, false)
+        }
+    }
+    block.flush(mut bits, raw, block.size <= 32768u64, true)
+}
+
+/// Level 1 uses independent 4096-byte lookaheads with a single rolling
+/// hash index. The final three bytes in each batch are always literals.
+priv fn asset_fast(raw: [u8], mut bits: AssetBits) {
+    let block = AssetLz {}
+    let head = Vec.filled<u16>(4096u64, 0u16)
+    // A filled output vector caused the reference encoder to return to
+    // its caller, then refill the fast lookahead at the current position.
+    // Track those offsets independently of the actual output capacity.
+    let capacity = std.num.max(2u64, raw.len() / 2u64)
+    let pos = 0u64
+    while pos < raw.len() {
+        let end = std.num.min(raw.len(), pos + 4096u64)
+        while pos < end {
+            let length = 1u64
+            let dist = 0u64
+            if end - pos >= 4u64 {
+                let key = raw[pos].to_u64() | (raw[pos + 1u64].to_u64() << 8u64) | (raw[pos + 2u64].to_u64() << 16u64)
+                let hash = (key ^ (key >> 17u64)) & 4095u64
+                dist = (pos + 65536u64 - head[hash].to_u64()) & 65535u64
+                head[hash] = (pos & 65535u64).to_u16()
+                if dist > 0u64 && dist <= pos && dist <= 32768u64 - (end - pos) {
+                    let n = asset_common(raw, pos, pos - dist, 0u64, std.num.min(258u64, end - pos))
+                    if n > 3u64 || (n == 3u64 && dist < 8192u64) { length = n }
+                }
+            }
+            if length == 1u64 { block.literal_byte(raw[pos]) }
+            else { block.pair(length, dist) }
+            pos += length
+            if block.cost > 65528u64 {
+                block.flush(mut bits, raw, end - block.start <= 32768u64, false)
+                if bits.data.len() > capacity {
+                    while capacity < bits.data.len() + 30u64 { capacity *= 2u64 }
+                    break
+                }
+            }
+        }
+    }
+    block.flush(mut bits, raw, block.size <= 32768u64, true)
+}
+
+/// Canonical encoding for content-addressed assets. Cutout masks use
+/// level 1, surface alpha/metalness level 5, and kept view planes level 6.
+pub fn asset_deflate(raw: [u8], level: u8) -> Vec<u8> {
+    if level == 0u8 { return std.compress.deflate.deflate_level(raw, 0u8) }
+    let bits = AssetBits {}
+    if level == 1u8 {
+        asset_fast(raw, mut bits)
+    } else {
+        let attempts: [u64; 11] = [0, 1, 6, 32, 16, 32, 128, 256, 512, 768, 1500]
+        asset_lazy(raw, mut bits, attempts[std.num.min(level.to_u64(), 10u64)], level <= 3u8)
+    }
+    bits.pad()
+    bits.data
+}

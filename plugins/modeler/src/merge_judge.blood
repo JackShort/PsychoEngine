@@ -1,0 +1,121 @@
+/// Check every candidate against evaluated item fingerprints. A successful
+/// line merge alone does not establish that all dependent changes survived.
+namespace pe_modeler
+
+struct MergeVerdict {
+    clash: Vec<str> = []
+    lost: Vec<str> = []
+    combined: Vec<str> = []
+}
+
+fn merge_shows(doc:recipe.Doc,key:str) -> Vec<str> {
+    let paths = Vec.new<str>()
+    for part in doc.parts {
+        if part.name != key { continue }
+        for d in part.decals { if d.image is .Some(path) && !paths.contains(path) { paths.push(path.clone()) } }
+    }
+    paths.sort()
+    paths
+}
+
+fn merge_judge(c:MergeCase,doc:recipe.Doc,dropping:bool) -> MergeVerdict fails { pe_plugin.PluginError } {
+    let got = merge_marks(doc)?
+    let keys = c.keys.clone()
+    let extra = [k.clone() for k in got.keys_view() if !c.by.contains(k)]
+    extra.sort()
+    for k in move extra {keys.push(move k)}
+    let out = MergeVerdict {}
+    for k in keys {
+        let by = c.owner(k)
+        let now = got.get_cloned(k)
+        let ours = c.views[0].marks.get_cloned(k)
+        let theirs = c.views[1].marks.get_cloned(k)
+        let old = c.views[2].marks.get_cloned(k)
+        if now is .None && k.starts_with("material:") { continue }
+        if by == .Neither || by == .Both {
+            if now != ours && now != theirs && (by == .Both || now != old) { out.lost.push(k.clone()) }
+        } else if by is .Chosen(side) {
+            if now != c.views[side].marks.get_cloned(k) { out.lost.push(k.clone()) }
+        } else if by is .One(side) {
+            let expected = c.views[side].marks.get_cloned(k)
+            if now == expected { continue }
+            if now is .Some(_) && expected is .Some(_) && now != old && !k.contains(":") &&
+                merge_shows(doc,k) == merge_shows(c.views[side].doc,k) {
+                out.combined.push(k.clone())
+            } else {out.lost.push(k.clone())}
+        } else if dropping || now is .None || now == old || now == ours || now == theirs {
+            out.clash.push(k.clone())
+        } else { out.combined.push(k.clone()) }
+    }
+    out
+}
+
+priv fn merge_value(doc:recipe.Doc,key:str) -> Option<str> {
+    if key.starts_with("param:") && doc.params.get_cloned(key[6..key.len()]) is .Some(p) { return .Some(p.value.encode()) }
+    for mat in doc.materials { if "material:${mat.name}" == key { return .Some(std.json.encode(mat)) } }
+    for clip in doc.clips {
+        if "clip:${clip.name}" != key { continue }
+        let f = Fields.new()
+        f.put("seconds",clip.seconds)
+        f.put("loop",clip.looping)
+        f.put("tracks",[t.part.clone() for t in clip.tracks])
+        return .Some(f.text())
+    }
+    .None
+}
+
+priv fn merge_flat(a:std.json.Value,b:std.json.Value) -> str {
+    let keys = std.BTreeSet.new<str>()
+    if a is .Object { keys:list,.. } { for i in 0..list.len() { let _ = keys.insert(list[i].clone()) } }
+    if b is .Object { keys:list,.. } { for i in 0..list.len() { let _ = keys.insert(list[i].clone()) } }
+    let rows = Vec.new<str>()
+    keys.for_each { k =>
+        let x = a.get_view(k)
+        let y = b.get_view(k)
+        let left = if x is .Some(v) {v.encode()} else {"nothing"}
+        let right = if y is .Some(v) {v.encode()} else {"nothing"}
+        if left != right {
+            if x is .Some(first) && first is .Object {..} && y is .Some(last) && last is .Object {..} {
+                rows.push(merge_flat(first,last))
+            } else { rows.push("$k $left → $right") }
+        }
+    }
+    std.text.join(rows,"; ")
+}
+
+priv fn merge_describe(old:recipe.Doc,new:recipe.Doc,key:str) -> str {
+    let a = merge_value(old,key)
+    let b = merge_value(new,key)
+    let .Some(x) = a else { return if b is .Some(_) {"added"} else {"changed"} }
+    let .Some(y) = b else { return "deleted" }
+    if x == y { return "changed its keys or range" }
+    if x.starts_with("{") && y.starts_with("{") {
+        if (try std.json.Value.parse(x)) is .Ok(va) && (try std.json.Value.parse(y)) is .Ok(vb) { return merge_flat(va,vb) }
+    }
+    "$x → $y"
+}
+
+priv fn merge_children(view:MergeView,key:str) -> Vec<str> {
+    let names = Vec.new<str>()
+    for p in view.doc.parts { if p.parent is .Some(k) && k == key { names.push("`${p.name}`") } }
+    names.sort()
+    names
+}
+
+fn merge_tell(c:MergeCase,key:str,side:u64) -> str {
+    let old = c.views[2]
+    let new = c.views[side]
+    if key.contains(":") { return merge_describe(old.doc,new.doc,key) }
+    let .Some(i) = old.record.find(key) else { return if new.record.find(key) is .Some(_) {"added"} else {"changed"} }
+    let .Some(j) = new.record.find(key) else { return "deleted" }
+    let why = reasons(old.record.parts[i],new.record.parts[j])
+    if !why.is_empty() { return std.text.join(why,"; ") }
+    let was = merge_children(old,key)
+    let now = merge_children(new,key)
+    let more = [k.clone() for k in now if !was.contains(k)]
+    if more.is_empty() { "changed" } else { "hung ${std.text.join(more,", ")} on it" }
+}
+
+fn merge_clashes(c:MergeCase,keys:[str]) -> Vec<MergeConflict> {
+    [MergeConflict {item:k.clone(),ours:merge_tell(c,k,0),theirs:merge_tell(c,k,1)} for k in keys]
+}

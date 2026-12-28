@@ -62,6 +62,18 @@ pub fn ImageAsset.new(name: str, size: [u32; 2], move pixels: Vec<u8>) -> ImageA
     ImageAsset { name: name.clone(), size, pixels }
 }
 
+/// Decodes a real project PNG file into a validated RGBA8 `ImageAsset`.
+pub fn ImageAsset.from_png(name: str, bytes: [u8]) -> ImageAsset fails { UiError } {
+    let (size, pixels) = png_decode_rgba(bytes)?
+    ImageAsset.new(name, size, move pixels)?
+}
+
+/// Decodes & rasterizes a real project uncompressed SVG file into a validated RGBA8 `ImageAsset`.
+pub fn ImageAsset.from_svg(name: str, bytes: [u8]) -> ImageAsset fails { UiError } {
+    let (size, pixels) = svg_decode_rgba(bytes)?
+    ImageAsset.new(name, size, move pixels)?
+}
+
 pub struct Package {
     pub config: PackageConfig
     pub sheet: Sheet
@@ -85,9 +97,6 @@ pub fn Package.empty() -> Package {
 }
 
 pub fn Package.add_image(mut pkg: Package, move img: ImageAsset) fails { UiError } {
-    if pkg.images.len() >= MAX_IMAGES {
-        fail UiError.LimitExceeded("UI image budget exceeded")
-    }
     let existing: Option<u64> = .None
     for i in 0u64..pkg.images.len() {
         if pkg.images[i].name == img.name {
@@ -97,8 +106,49 @@ pub fn Package.add_image(mut pkg: Package, move img: ImageAsset) fails { UiError
     }
     match existing {
         .Some(i) => pkg.images[i] = move img
-        .None => pkg.images.push(move img)
+        .None => {
+            if pkg.images.len() >= MAX_IMAGES {
+                fail UiError.LimitExceeded("UI image budget exceeded")
+            }
+            // Insert in sorted name order matching Rust `BTreeMap<String, Image>`
+            let ins: u64 = 0u64
+            while ins < pkg.images.len() && pkg.images[ins].name < img.name { ins += 1u64 }
+            pkg.images.push(move img)
+            let j = pkg.images.len() - 1u64
+            while j > ins {
+                pkg.images.swap(j - 1u64, j)
+                j -= 1u64
+            }
+        }
     }
+    let sizes = Vec.with_capacity<[u32; 2]>(pkg.images.len())
+    for i in 0u64..pkg.images.len() { sizes.push(pkg.images[i].size) }
+    pkg.atlas_size = image_atlas_size(sizes.view_of(), NATIVE_MAX_EDGE)?
+}
+
+pub fn Package.add_png_image(mut pkg: Package, name: str, bytes: [u8]) fails { UiError } {
+    let img = ImageAsset.from_png(name, bytes)?
+    pkg.add_image(move img)?
+}
+
+pub fn Package.add_svg_image(mut pkg: Package, name: str, bytes: [u8]) fails { UiError } {
+    let img = ImageAsset.from_svg(name, bytes)?
+    pkg.add_image(move img)?
+}
+
+pub fn Package.add_font(mut pkg: Package, name: str, move bytes: Vec<u8>) fails { UiError } {
+    pkg.fonts.add(name, move bytes)?
+}
+
+pub fn Package.add_font_face(mut pkg: Package, name: str, move bytes: Vec<u8>, face_index: u32) fails { UiError } {
+    pkg.fonts.add_face(name, move bytes, face_index)?
+}
+
+pub fn Package.refresh_atlas_size(mut pkg: Package, native: bool) fails { UiError } {
+    let max_edge = if native { NATIVE_MAX_EDGE } else { ATLAS_MAX_EDGE }
+    let sizes = Vec.with_capacity<[u32; 2]>(pkg.images.len())
+    for i in 0u64..pkg.images.len() { sizes.push(pkg.images[i].size) }
+    pkg.atlas_size = image_atlas_size(sizes.view_of(), max_edge)?
 }
 
 pub fn Package.find_image_size(pkg: Package, name: str) -> Option<[u32; 2]> {
@@ -178,16 +228,74 @@ priv fn fields_from_json(v: std.json.Value) -> Fields {
     out
 }
 
+priv fn nested_fields_to_json(m: pe_codec.SortedMap<Fields>) -> std.json.Value {
+    let o = std.json.object()
+    for i in 0u64..m.len() {
+        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(v) {
+            o.push(k.to_owned(), fields_to_json(v.clone_map()))
+        }
+    }
+    o.finish()
+}
+
+priv fn nested_fields_from_json(v: std.json.Value, limit: u64, require_css_vars: bool) -> pe_codec.SortedMap<Fields> fails { UiError } {
+    let out = pe_codec.SortedMap.new<Fields>()
+    match v {
+        .Object { keys, values } => {
+            let n = u64_min(keys.len(), values.len())
+            if n > limit { fail UiError.LimitExceeded("UI config map exceeds limit") }
+            for i in 0u64..n {
+                let f = fields_from_json(values.get(i))
+                if require_css_vars {
+                    for fi in 0u64..f.len() {
+                        if f.key_at(fi) is .Some(fk) {
+                            if !str_starts_with(fk.to_owned(), "--") {
+                                fail UiError.Invalid("theme overrides must be CSS variables (--*)")
+                            }
+                        }
+                    }
+                }
+                let _ = out.insert(keys.get(i).clone(), move f)
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 /// Encodes a `Package` into the checked `PUI0001\n` binary envelope with JSON metadata
 /// + length-prefixed code, fonts, and RGBA images.
 pub fn Package.encode_pui(pkg: Package, raw_css: str) -> Vec<u8> fails { UiError } {
+    pkg.encode_pui_for(raw_css, true)?
+}
+
+/// Encodes a `Package` with web (128 MiB / 4096px) or native (512 MiB / 16384px) budgets.
+pub fn Package.encode_pui_for(pkg: Package, raw_css: str, native: bool) -> Vec<u8> fails { UiError } {
+    let limit = if native { NATIVE_MAX_PACKAGE_BYTES } else { MAX_PACKAGE_BYTES }
+    let max_edge = if native { NATIVE_MAX_EDGE } else { ATLAS_MAX_EDGE }
+    if pkg.fonts.faces.len() > MAX_FONT_FACES { fail UiError.LimitExceeded("UI font budget exceeded") }
+    if pkg.images.len() > MAX_IMAGES { fail UiError.LimitExceeded("UI image budget exceeded") }
+    if pkg.config.strings.len() > MAX_LOCALES { fail UiError.LimitExceeded("UI locale budget exceeded") }
+    if pkg.config.themes.len() > MAX_THEMES { fail UiError.LimitExceeded("UI theme budget exceeded") }
+
+    let sizes = Vec.with_capacity<[u32; 2]>(pkg.images.len())
+    for i in 0u64..pkg.images.len() { sizes.push(pkg.images[i].size) }
+    let _ = image_atlas_size(sizes.view_of(), max_edge)?
+
     let meta = std.json.object()
     meta.push("version", j_u64(pkg.config.version.to_u64()))
     meta.push("theme", j_str(pkg.config.theme))
     meta.push("locale", j_str(pkg.config.locale))
+    meta.push("entry", j_str(pkg.config.entry))
     meta.push("css", j_str(raw_css))
     meta.push("initial", pkg.config.initial)
     meta.push("hotKeys", fields_to_json(pkg.config.hot_keys))
+    if pkg.config.fonts.len() > 0u64 { meta.push("fontsMap", fields_to_json(pkg.config.fonts)) }
+    if pkg.config.images.len() > 0u64 { meta.push("imagesMap", fields_to_json(pkg.config.images)) }
+    if pkg.config.strings.len() > 0u64 { meta.push("strings", nested_fields_to_json(pkg.config.strings)) }
+    if pkg.config.themes.len() > 0u64 { meta.push("themes", nested_fields_to_json(pkg.config.themes)) }
+    if !(pkg.config.presentation is .Null) { meta.push("presentation", pkg.config.presentation) }
+    if pkg.config.plane is .Some(pl) { meta.push("plane", pl.to_json()) }
 
     let font_names = Vec.with_capacity<std.json.Value>(pkg.fonts.faces.len())
     for i in 0u64..pkg.fonts.faces.len() {
@@ -218,8 +326,8 @@ pub fn Package.encode_pui(pkg: Package, raw_css: str) -> Vec<u8> fails { UiError
     for i in 0u64..pkg.images.len() {
         push_pui_record(mut out, pkg.images[i].pixels.view_of())
     }
-    if out.len() > NATIVE_MAX_PACKAGE_BYTES {
-        fail UiError.LimitExceeded("UI package exceeds 512 MiB")
+    if out.len() > limit {
+        fail UiError.LimitExceeded("UI package exceeds ${fmt_u64(limit >> 20u64)} MiB")
     }
     out
 }
@@ -243,8 +351,17 @@ pub fn Package.open_pui(data: [u8]) -> Package fails { UiError } {
     if j_get_u64(hdr_val, "version") is .Some(v) { cfg.version = v.to_u32() }
     if j_get_str(hdr_val, "theme") is .Some(t) { cfg.theme = t }
     if j_get_str(hdr_val, "locale") is .Some(l) { cfg.locale = l }
+    if j_get_str(hdr_val, "entry") is .Some(en) { cfg.entry = en }
     if j_has(hdr_val, "initial") { cfg.initial = j_get(hdr_val, "initial") }
     if j_has(hdr_val, "hotKeys") { cfg.hot_keys = fields_from_json(j_get(hdr_val, "hotKeys")) }
+    if j_has(hdr_val, "fontsMap") { cfg.fonts = fields_from_json(j_get(hdr_val, "fontsMap")) }
+    if j_has(hdr_val, "imagesMap") { cfg.images = fields_from_json(j_get(hdr_val, "imagesMap")) }
+    if j_has(hdr_val, "strings") { cfg.strings = nested_fields_from_json(j_get(hdr_val, "strings"), MAX_LOCALES, false)? }
+    if j_has(hdr_val, "themes") { cfg.themes = nested_fields_from_json(j_get(hdr_val, "themes"), MAX_THEMES, true)? }
+    if j_has(hdr_val, "presentation") { cfg.presentation = j_get(hdr_val, "presentation") }
+    if j_has(hdr_val, "plane") && !(j_get(hdr_val, "plane") is .Null) {
+        cfg.plane = .Some(PlaneConfig.from_json(j_get(hdr_val, "plane"))?)
+    }
 
     let css_src = match j_get_str(hdr_val, "css") { .Some(s) => s, .None => "" }
     let sheet = Sheet.parse(css_src)?
@@ -257,6 +374,7 @@ pub fn Package.open_pui(data: [u8]) -> Package fails { UiError } {
     match hdr_val.get_view("fonts") {
         .Some(fv) => match fv {
             .List { items } => {
+                if items.len() > MAX_FONT_FACES { fail UiError.LimitExceeded("UI font budget exceeded") }
                 for i in 0u64..items.len() {
                     let fname = match items.get(i).as_str() { .Some(s) => s, .None => fail UiError.Invalid("invalid font entry") }
                     let fb = pui_take_record(data, mut pos)?
@@ -275,6 +393,7 @@ pub fn Package.open_pui(data: [u8]) -> Package fails { UiError } {
     match hdr_val.get_view("images") {
         .Some(iv) => match iv {
             .List { items } => {
+                if items.len() > MAX_IMAGES { fail UiError.LimitExceeded("UI image budget exceeded") }
                 for i in 0u64..items.len() {
                     let item = items.get(i)
                     let iname = match j_get_str(item, "name") { .Some(s) => s, .None => fail UiError.Invalid("invalid image entry") }
@@ -292,9 +411,32 @@ pub fn Package.open_pui(data: [u8]) -> Package fails { UiError } {
     }
     if pos != data.len() { fail UiError.Invalid("unexpected UI data") }
 
+    // Sort images by name for deterministic atlas packing
+    let ni = images.len()
+    let si: u64 = 1u64
+    while si < ni {
+        let sj = si
+        while sj > 0u64 && images[sj - 1u64].name > images[sj].name {
+            images.swap(sj - 1u64, sj)
+            sj -= 1u64
+        }
+        si += 1u64
+    }
+
     let sizes = Vec.with_capacity<[u32; 2]>(images.len())
-    for i in 0u64..images.len() { sizes.push(images[i].size) }
+    let img_set = Fields.new()
+    let dims = Vec.with_capacity<InlineImageDim>(images.len())
+    for i in 0u64..images.len() {
+        sizes.push(images[i].size)
+        let _ = img_set.insert(images[i].name.clone(), "1")
+        dims.push(InlineImageDim { name: images[i].name.clone(), size: images[i].size })
+    }
     let atlas_size = image_atlas_size(sizes.view_of(), NATIVE_MAX_EDGE)?
+
+    if cfg.plane is .Some(pl) {
+        pl.check(img_set, MAX_QUADS)?
+        pl.check_sizes(dims.view_of())?
+    }
 
     Package {
         config: move cfg
@@ -305,4 +447,66 @@ pub fn Package.open_pui(data: [u8]) -> Package fails { UiError } {
         atlas_size
         digest: pe_codec.digest(data)
     }
+}
+
+/// Builds a real project `Package` directly from project config JSON, CSS source,
+/// real font bytes (`(name, ttf/otf/ttc/uirg)`), and real image bytes (`(name, format, bytes)`
+/// where format is `"png"`, `"svg"`, or `"rgba"`).
+pub fn Package.from_project_assets(
+    config_json: std.json.Value,
+    css_src: str,
+    move code: Vec<u8>,
+    move font_files: Vec<(str, Vec<u8>)>,
+    image_files: [(str, str, Vec<u8>)],
+    native: bool,
+) -> Package fails { UiError } {
+    let pkg = Package.empty()
+    if j_get_u64(config_json, "version") is .Some(v) { pkg.config.version = v.to_u32() }
+    if j_get_str(config_json, "theme") is .Some(t) { pkg.config.theme = t }
+    if j_get_str(config_json, "locale") is .Some(l) { pkg.config.locale = l }
+    if j_get_str(config_json, "entry") is .Some(en) { pkg.config.entry = en }
+    if j_has(config_json, "initial") { pkg.config.initial = j_get(config_json, "initial") }
+    if j_has(config_json, "hotKeys") { pkg.config.hot_keys = fields_from_json(j_get(config_json, "hotKeys")) }
+    if j_has(config_json, "fonts") { pkg.config.fonts = fields_from_json(j_get(config_json, "fonts")) }
+    if j_has(config_json, "images") { pkg.config.images = fields_from_json(j_get(config_json, "images")) }
+    if j_has(config_json, "strings") { pkg.config.strings = nested_fields_from_json(j_get(config_json, "strings"), MAX_LOCALES, false)? }
+    if j_has(config_json, "themes") { pkg.config.themes = nested_fields_from_json(j_get(config_json, "themes"), MAX_THEMES, true)? }
+    if j_has(config_json, "presentation") { pkg.config.presentation = j_get(config_json, "presentation") }
+    if j_has(config_json, "plane") && !(j_get(config_json, "plane") is .Null) {
+        pkg.config.plane = .Some(PlaneConfig.from_json(j_get(config_json, "plane"))?)
+    }
+    pkg.sheet = Sheet.parse(css_src)?
+    pkg.code = move code
+    while font_files.len() > 0u64 {
+        // Keep caller order by taking from front via index swap? Pop after reversing!
+        break
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = if font_files.len() > 0u64 { font_files.len() - 1u64 } else { 0u64 }
+    while lo < hi { font_files.swap(lo, hi); lo += 1u64; hi -= 1u64 }
+    while font_files.len() > 0u64 {
+        let (fname, fbytes) = font_files.pop() catch { NotFound => break }
+        pkg.fonts.add(fname, move fbytes)?
+    }
+    if pkg.fonts.faces.len() == 0u64 { fail UiError.Invalid("UI package needs at least one font") }
+    for i in 0u64..image_files.len() {
+        let (iname, fmt, ibytes) = image_files[i]
+        let fl = unicode_to_lower(fmt)
+        if fl == "png" || str_ends_with(fl, ".png") {
+            pkg.add_png_image(iname, ibytes.view_of())?
+        } else if fl == "svg" || str_ends_with(fl, ".svg") {
+            pkg.add_svg_image(iname, ibytes.view_of())?
+        } else {
+            fail UiError.Unsupported("unsupported UI image format ${fmt}")
+        }
+    }
+    pkg.refresh_atlas_size(native)?
+    if pkg.config.plane is .Some(pl) {
+        let img_set = Fields.new()
+        for i in 0u64..pkg.images.len() { let _ = img_set.insert(pkg.images[i].name.clone(), "1") }
+        pl.check(img_set, MAX_QUADS)?
+        pl.check_sizes(pkg.inline_image_dims().view_of())?
+    }
+    pkg.refresh_digest()
+    pkg
 }

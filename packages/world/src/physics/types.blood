@@ -14,6 +14,8 @@ pub const MAX_POSITION: f32 = 100000.0f32
 /// child or a camera beside it before their own limit at `MAX_POSITION` (`eb89a7473`).
 pub const EDGE: f32 = MAX_POSITION - 1000.0f32
 pub const MAX_FORCE: f32 = 1.0e8f32
+pub const NO_SURFACE: u16 = 65535u16
+pub const MAX_UV: f32 = 10000.0f32
 
 /// Whether a body has come so far that it goes no farther (`crates/world/src/physics.rs::at_edge`).
 @deterministic
@@ -34,10 +36,15 @@ pub enum BodyKind {
     Kinematic
 }
 
+@derive(Eq, Show)
 pub enum Shape {
     Sphere { radius: f32 }
     Box { half_extents: [f32; 3] }
     Capsule { radius: f32, half_height: f32 }
+    /// A solid capped cylinder of length 2 * half_height along unit local `axis` through `center`.
+    Cylinder { radius: f32, half_height: f32, center: [f32; 3], axis: [f32; 3] }
+    /// A solid right circular cone with base disc at `center - axis * half_height` and apex at `center + axis * half_height`.
+    Cone { radius: f32, half_height: f32, center: [f32; 3], axis: [f32; 3] }
     /// A thin sheet with two sides, for bodies that no force moves
     Mesh { vertices: Vec<[f32; 3]>, triangles: Vec<[u16; 3]> }
     /// A filled solid without dents. The triangles close it and face outwards
@@ -51,6 +58,8 @@ pub fn Shape.clone_shape(s: Shape) -> Shape {
         .Sphere { radius } => .Sphere { radius }
         .Box { half_extents } => .Box { half_extents }
         .Capsule { radius, half_height } => .Capsule { radius, half_height }
+        .Cylinder { radius, half_height, center, axis } => .Cylinder { radius, half_height, center, axis }
+        .Cone { radius, half_height, center, axis } => .Cone { radius, half_height, center, axis }
         .Mesh { vertices, triangles } => {
             let vs = Vec.with_capacity<[f32; 3]>(vertices.len())
             for i in 0u64..vertices.len() { vs.push(vertices[i]) }
@@ -74,9 +83,15 @@ pub fn Shape.clone_shape(s: Shape) -> Shape {
 }
 
 /// The same shape without a negative zero, so that equal shapes have equal texts.
-priv fn Shape.canonical(s: Shape) -> Shape {
+fn Shape.canonical(s: Shape) -> Shape {
     match s {
         .Capsule { radius, half_height } => .Capsule { radius, half_height: zero_f32(half_height) }
+        .Cylinder { radius, half_height, center, axis } => .Cylinder {
+            radius, half_height, center: zero3(center), axis: zero3(axis)
+        }
+        .Cone { radius, half_height, center, axis } => .Cone {
+            radius, half_height, center: zero3(center), axis: zero3(axis)
+        }
         .Mesh { vertices, triangles } => {
             let vs = Vec.with_capacity<[f32; 3]>(vertices.len())
             for i in 0u64..vertices.len() { vs.push(zero3(vertices[i])) }
@@ -100,6 +115,7 @@ priv fn Shape.canonical(s: Shape) -> Shape {
     }
 }
 
+@derive(Eq)
 pub struct Body {
     pub kind: BodyKind
     pub shape: Shape
@@ -125,10 +141,18 @@ pub struct Body {
     pub can_sleep: bool
     pub buoyancy: f32
     pub surface: Option<str>
+    /// Optional per-part surface overrides for `Shape.Compound` (empty or `parts.len()`).
+    pub part_surfaces: Vec<Option<str>>
+    /// Optional surface palette for `Shape.Mesh` (`triangle_surfaces` indexes into this).
+    pub surfaces: Vec<str>
+    /// Optional per-triangle surface palette index for `Shape.Mesh` (`NO_SURFACE` = fallback to `surface`).
+    pub triangle_surfaces: Vec<u16>
     /// The number of the section that each face of a mesh belongs to, which hits report. Or empty
     pub triangle_sections: Vec<u16>
     /// Whether each section is a solid of its own, see `Body.add_solid`
     pub separate_sections: bool
+    /// Optional per-vertex UV coordinates for `Shape.Mesh` (`vertices.len()`).
+    pub uvs: Vec<[f32; 2]>
     pub frame: Option<str>
 }
 
@@ -158,15 +182,29 @@ pub fn Body.default() -> Body {
         can_sleep: true
         buoyancy: 0.0f32
         surface: .None
+        part_surfaces: Vec.new<Option<str>>()
+        surfaces: Vec.new<str>()
+        triangle_surfaces: Vec.new<u16>()
         triangle_sections: Vec.new<u16>()
         separate_sections: false
+        uvs: Vec.new<[f32; 2]>()
         frame: .None
     }
 }
 
 pub fn Body.clone_body(b: Body) -> Body {
+    let ps = Vec.with_capacity<Option<str>>(b.part_surfaces.len())
+    for i in 0u64..b.part_surfaces.len() {
+        ps.push(match b.part_surfaces[i] { .Some(s) => .Some(s.clone()), .None => .None })
+    }
+    let surfs = Vec.with_capacity<str>(b.surfaces.len())
+    for i in 0u64..b.surfaces.len() { surfs.push(b.surfaces[i].clone()) }
+    let tsurfs = Vec.with_capacity<u16>(b.triangle_surfaces.len())
+    for i in 0u64..b.triangle_surfaces.len() { tsurfs.push(b.triangle_surfaces[i]) }
     let sections = Vec.with_capacity<u16>(b.triangle_sections.len())
     for i in 0u64..b.triangle_sections.len() { sections.push(b.triangle_sections[i]) }
+    let uvs = Vec.with_capacity<[f32; 2]>(b.uvs.len())
+    for i in 0u64..b.uvs.len() { uvs.push(b.uvs[i]) }
     Body {
         kind: b.kind
         shape: b.shape.clone_shape()
@@ -192,10 +230,128 @@ pub fn Body.clone_body(b: Body) -> Body {
         can_sleep: b.can_sleep
         buoyancy: b.buoyancy
         surface: match b.surface { .Some(s) => .Some(s.clone()), .None => .None }
+        part_surfaces: move ps
+        surfaces: move surfs
+        triangle_surfaces: move tsurfs
         triangle_sections: move sections
         separate_sections: b.separate_sections
+        uvs: move uvs
         frame: match b.frame { .Some(s) => .Some(s.clone()), .None => .None }
     }
+}
+
+/// Resolves the physical surface identifier from triangle -> part -> body (`query.rs::body_surface`).
+pub fn Body.resolve_surface(b: Body, triangle: Option<u32>, part: Option<u16>) -> Option<str> {
+    if triangle is .Some(t) {
+        let ti = t.to_u64()
+        if ti < b.triangle_surfaces.len() {
+            let idx = b.triangle_surfaces[ti]
+            if idx != NO_SURFACE && idx.to_u64() < b.surfaces.len() {
+                return .Some(b.surfaces[idx.to_u64()].clone())
+            }
+        }
+        return match b.surface { .Some(s) => .Some(s.clone()), .None => .None }
+    }
+    if part is .Some(p) {
+        let pi = p.to_u64()
+        if pi < b.part_surfaces.len() {
+            if b.part_surfaces[pi] is .Some(s) {
+                return .Some(s.clone())
+            }
+        }
+        return match b.surface { .Some(s) => .Some(s.clone()), .None => .None }
+    }
+    match b.surface { .Some(s) => .Some(s.clone()), .None => .None }
+}
+
+/// Exact barycentric weights `(wa, wb, wc)` of the closest point on triangle `(a, b, c)` to `p`.
+@deterministic
+priv fn triangle_barycentric(p: pe_math.DVec3, a: pe_math.DVec3, b: pe_math.DVec3, c: pe_math.DVec3) -> [f64; 3] {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return [1.0, 0.0, 0.0] }
+
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 { return [0.0, 1.0, 0.0] }
+
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3)
+        return [1.0 - v, v, 0.0]
+    }
+
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 { return [0.0, 0.0, 1.0] }
+
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6)
+        return [1.0 - w, 0.0, w]
+    }
+
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return [0.0, 1.0 - w, w]
+    }
+
+    let denom = va + vb + vc
+    if denom <= 0.0 { return [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0] }
+    let inv = 1.0 / denom
+    let v = vb * inv
+    let w = vc * inv
+    [1.0 - v - w, v, w]
+}
+
+/// Barycentric-interpolated UV coordinates on a mesh triangle (`query.rs::mesh_uv`).
+@deterministic
+pub fn Body.interpolate_uv(b: Body, p: pe_math.DVec3, q: pe_math.DQuat, tri: u32, world_point: pe_math.DVec3) -> Option<[f32; 2]> {
+    if b.uvs.is_empty() { return .None }
+    let .Mesh { vertices, triangles } = b.shape else { return .None }
+    let ti = tri.to_u64()
+    if ti >= triangles.len() { return .None }
+    let idx = triangles[ti]
+    let i0 = idx[0u64].to_u64()
+    let i1 = idx[1u64].to_u64()
+    let i2 = idx[2u64].to_u64()
+    if i0 >= vertices.len() || i1 >= vertices.len() || i2 >= vertices.len() { return .None }
+    if i0 >= b.uvs.len() || i1 >= b.uvs.len() || i2 >= b.uvs.len() { return .None }
+    let local_p = q.conjugate().mul_vec3(world_point.sub(p))
+    let w = triangle_barycentric(local_p, vec3_d(vertices[i0]), vec3_d(vertices[i1]), vec3_d(vertices[i2]))
+    let ua = b.uvs[i0]
+    let ub = b.uvs[i1]
+    let uc = b.uvs[i2]
+    let u = zero_f32((ua[0u64].to_f64() * w[0u64] + ub[0u64].to_f64() * w[1u64] + uc[0u64].to_f64() * w[2u64]).to_f32())
+    let v = zero_f32((ua[1u64].to_f64() * w[0u64] + ub[1u64].to_f64() * w[1u64] + uc[1u64].to_f64() * w[2u64]).to_f32())
+    .Some([u, v])
+}
+
+/// Resolves terrain physical surface at `point` and `normal` (`query.rs::terrain_surface`).
+pub fn resolve_terrain_surface(terrain: Terrain, fallback: Option<str>, point: pe_math.DVec3, normal: pe_math.DVec3) -> Option<str> {
+    if terrain.surfaces is .Some(s) {
+        let x = point.x.to_f32()
+        let z = point.z.to_f32()
+        if s.rock is .Some(rock) {
+            if normal.y < 0.73 { return .Some(rock.material.clone()) }
+        }
+        if s.shore is .Some(shore) {
+            if terrain.water != .Dry && terrain.bank(x, z, 0.0f32) < 0.6f32 {
+                return .Some(shore.material.clone())
+            }
+        }
+        if s.trail is .Some(trail) {
+            if terrain.road(x, z) < 1.0f32 { return .Some(trail.material.clone()) }
+        }
+        return .Some(s.ground.material.clone())
+    }
+    match fallback { .Some(f) => .Some(f.clone()), .None => .None }
 }
 
 /// The principal axes of a body in one form: of `q` and `-q` the one whose last number other than 0
@@ -224,6 +380,7 @@ pub fn Body.canonicalize(mut b: Body) {
     b.linear_damping = zero_f32(b.linear_damping)
     b.angular_damping = zero_f32(b.angular_damping)
     b.buoyancy = zero_f32(b.buoyancy)
+    for i in 0u64..b.uvs.len() { b.uvs[i] = zero2(b.uvs[i]) }
     let shape = b.shape.canonical()
     b.shape = move shape
 }
@@ -379,6 +536,7 @@ pub fn Joint.canonicalize(mut j: Joint) {
 
 @derive(Eq, Show)
 pub struct PhysicsConfig {
+    pub plane: Option<Plane>
     pub gravity: [f32; 3]
     pub substeps: u8
     pub iterations: u8
@@ -391,10 +549,13 @@ pub struct PhysicsConfig {
     pub contact_speed: f32
     pub speculative_distance: f32
     pub joints: Vec<Joint>
+    pub ragdolls: Vec<RagdollLink>
+    pub hit_regions: Vec<HitRegionLink>
 }
 
 pub fn PhysicsConfig.default() -> PhysicsConfig {
     PhysicsConfig {
+        plane: .None
         gravity: [0.0f32, -9.81f32, 0.0f32]
         substeps: 4u8
         iterations: 4u8
@@ -407,13 +568,28 @@ pub fn PhysicsConfig.default() -> PhysicsConfig {
         contact_speed: DEFAULT_CONTACT_SPEED
         speculative_distance: DEFAULT_SPECULATIVE_DISTANCE
         joints: Vec.new<Joint>()
+        ragdolls: Vec.new<RagdollLink>()
+        hit_regions: Vec.new<HitRegionLink>()
     }
+}
+
+pub fn PhysicsConfig.effective_gravity(c: PhysicsConfig) -> [f32; 3] {
+    let g = c.gravity
+    if c.plane is .Some(axis) {
+        g[axis.depth()] = 0.0f32
+    }
+    g
 }
 
 pub fn PhysicsConfig.clone_config(c: PhysicsConfig) -> PhysicsConfig {
     let joints = Vec.with_capacity<Joint>(c.joints.len())
     for i in 0u64..c.joints.len() { joints.push(c.joints[i].clone_joint()) }
+    let ragdolls = Vec.with_capacity<RagdollLink>(c.ragdolls.len())
+    for i in 0u64..c.ragdolls.len() { ragdolls.push(c.ragdolls[i].clone_link()) }
+    let hit_regions = Vec.with_capacity<HitRegionLink>(c.hit_regions.len())
+    for i in 0u64..c.hit_regions.len() { hit_regions.push(c.hit_regions[i].clone_link()) }
     PhysicsConfig {
+        plane: c.plane
         gravity: c.gravity
         substeps: c.substeps
         iterations: c.iterations
@@ -426,6 +602,8 @@ pub fn PhysicsConfig.clone_config(c: PhysicsConfig) -> PhysicsConfig {
         contact_speed: c.contact_speed
         speculative_distance: c.speculative_distance
         joints: move joints
+        ragdolls: move ragdolls
+        hit_regions: move hit_regions
     }
 }
 
@@ -439,6 +617,12 @@ pub fn PhysicsConfig.canonicalize(mut c: PhysicsConfig) {
     c.speculative_distance = zero_f32(c.speculative_distance)
     for i in 0u64..c.joints.len() {
         c.joints[i].canonicalize()
+    }
+    for i in 0u64..c.ragdolls.len() {
+        c.ragdolls[i].canonicalize()
+    }
+    for i in 0u64..c.hit_regions.len() {
+        c.hit_regions[i].canonicalize()
     }
 }
 
@@ -480,6 +664,12 @@ pub struct Hit {
     pub part: Option<u16>
     /// The section of a mesh that the triangle belongs to
     pub section: Option<u32>
+    /// Barycentric-interpolated UV coordinates for `Shape.Mesh` hits when UVs are present.
+    pub uv: Option<[f32; 2]>
+    /// Hit region name when this hit struck an animated hit region (serialized as `"region"` in JSON).
+    pub hit_region: Option<str>
+    /// Rig node/bone name carrying the hit region.
+    pub bone: Option<str>
 }
 
 pub fn Hit.clone_hit(h: Hit) -> Hit {
@@ -495,6 +685,9 @@ pub fn Hit.clone_hit(h: Hit) -> Hit {
         triangle: h.triangle
         part: h.part
         section: h.section
+        uv: h.uv
+        hit_region: match h.hit_region { .Some(s) => .Some(s.clone()), .None => .None }
+        bone: match h.bone { .Some(s) => .Some(s.clone()), .None => .None }
     }
 }
 
@@ -537,9 +730,12 @@ pub struct Pose {
     pub support: Option<str>
     pub frame: Option<str>
     pub movement: Option<Movement>
+    pub wheels: Vec<WheelContact>
 }
 
 pub fn Pose.clone_pose(p: Pose) -> Pose {
+    let ws = Vec.with_capacity<WheelContact>(p.wheels.len())
+    for i in 0u64..p.wheels.len() { ws.push(p.wheels[i].clone_wheel_contact()) }
     Pose {
         translation: p.translation
         rotation: p.rotation
@@ -551,6 +747,7 @@ pub fn Pose.clone_pose(p: Pose) -> Pose {
         support: match p.support { .Some(s) => .Some(s.clone()), .None => .None }
         frame: match p.frame { .Some(s) => .Some(s.clone()), .None => .None }
         movement: match p.movement { .Some(m) => .Some(m.clone_movement()), .None => .None }
+        wheels: move ws
     }
 }
 
@@ -655,6 +852,7 @@ pub enum BodyAction {
     Teleport { translation: [f32; 3], rotation: [f32; 4] }
     KinematicTarget { translation: [f32; 3], rotation: [f32; 4] }
     MoveAndSlide { request: CharacterMove }
+    Wheel { wheel: Wheel }
     Frame { frame: Option<str> }
     /// What is left out stays.
     CollisionFilter { layer: Option<u32>, mask: Option<u32>, group: Option<u32> }
@@ -678,17 +876,74 @@ pub struct BodyEntry {
     pub quiet: u16
     pub target: Option<([f32; 3], [f32; 4])>
     pub controller: Option<CharacterMove>
+    pub wheels: Vec<Wheel>
     pub frame_motion: Option<([f32; 3], [f32; 3])>
     pub lift: Option<f32>
     /// The entity that this body came off, see `pieces.blood`
     pub owner: Option<str>
+    /// An immutable boundary surface. This is independent of detached piece ownership.
+    pub cell_owner: Option<str> = .None
+    /// Previous committed tick `(translation, rotation)` for deterministic subtick query interpolation.
+    /// Excluded from `snapshot_json`.
+    pub prev_pose: Option<([f32; 3], [f32; 4])>
+}
+
+/// Body snapshot hash-bucket index thresholds (`crates/world/src/shared/blocks.rs`, ER-113 `e4131bbf3`, `4afe466c7`).
+/// Built on `clone_physics` (or `prepare_reads`) when `entries.len() >= 128` (`2 * MOST`) so bodyless
+/// actor lookups terminate on an empty bucket and colliding names probe up to `BODY_SLOT_PROBES`
+/// neighbours before falling back to ordered binary search.
+priv const BODY_SLOT_THRESHOLD: u64 = 128u64
+priv const BODY_SLOT_EMPTY: u32 = 4294967295u32
+priv const BODY_SLOT_PROBES: u64 = 4u64
+
+@inline @deterministic
+priv fn body_slot_bucket(id: str, mask: u64) -> u64 {
+    pe.hash_text(id) & mask
+}
+
+@deterministic
+priv fn build_body_slots(entries: [BodyEntry]) -> Vec<u32> {
+    let n = entries.len()
+    if n < BODY_SLOT_THRESHOLD { return Vec.new<u32>() }
+    let pow2 = 1u64
+    while pow2 < n { pow2 = pow2 << 1u64 }
+    let count = pow2 << 1u64
+    let mask = count - 1u64
+    let slots = Vec.filled<u32>(count, BODY_SLOT_EMPTY)
+    for i in 0u64..n {
+        let first = body_slot_bucket(entries[i].id, mask)
+        for offset in 0u64..BODY_SLOT_PROBES {
+            let at = (first + offset) & mask
+            if slots[at] == BODY_SLOT_EMPTY {
+                slots[at] = i.to_u32()
+                break
+            }
+        }
+    }
+    slots
+}
+
+priv fn clone_body_slots(slots: [u32], entries: [BodyEntry]) -> Vec<u32> {
+    if entries.len() < BODY_SLOT_THRESHOLD { return Vec.new<u32>() }
+    if !slots.is_empty() {
+        let out = Vec.with_capacity<u32>(slots.len())
+        for i in 0u64..slots.len() { out.push(slots[i]) }
+        return out
+    }
+    // Start indexing on the next snapshot, never in the middle of a batch of edits.
+    build_body_slots(entries)
 }
 
 pub struct Physics {
+    /// Pre-physics requests, consumed by the solver and never included in a snapshot.
+    held_pieces: pe_codec.SortedMap<bool> = pe_codec.SortedMap.new<bool>()
     pub config: PhysicsConfig
     pub water_tick: Option<u32>
     /// Bodies kept in strict lexicographical UTF-8 byte order by `id` (matching Rust `BTreeMap`).
     pub entries: Vec<BodyEntry>
+    /// Read-only hash-bucket lookup hints built on snapshot clones for large worlds (`>= 128` bodies).
+    /// Cleared whenever bodies are inserted or removed; preserved across value-only mutations.
+    body_slots: Vec<u32>
     pub events: Vec<ContactEvent>
     pub broken_joints: Vec<JointBreakEvent>
     pub joint_impulses: Vec<[f32; 6]>
@@ -705,6 +960,7 @@ pub struct Physics {
     indices: BodyIndices
     pub fixed_bvh: QueryBvh
     pub fixed_bvh_valid: bool
+    pub probe_fixed: ProbeFixed
     pub resting_bvh: QueryBvh
     pub resting_bvh_valid: bool
     pub static_broad_bvh: QueryBvh
@@ -723,6 +979,7 @@ pub fn Physics.new(move config: PhysicsConfig) -> Result<Physics, str> {
         config: move config
         water_tick: .None
         entries: Vec.new<BodyEntry>()
+        body_slots: Vec.new<u32>()
         events: Vec.new<ContactEvent>()
         broken_joints: Vec.new<JointBreakEvent>()
         joint_impulses: Vec.new<[f32; 6]>()
@@ -736,6 +993,7 @@ pub fn Physics.new(move config: PhysicsConfig) -> Result<Physics, str> {
         indices: BodyIndices.new()
         fixed_bvh: QueryBvh.empty()
         fixed_bvh_valid: false
+        probe_fixed: ProbeFixed.empty()
         resting_bvh: QueryBvh.empty()
         resting_bvh_valid: false
         static_broad_bvh: QueryBvh.empty()
@@ -753,6 +1011,7 @@ pub fn Physics.default() -> Physics {
         config: PhysicsConfig.default()
         water_tick: .None
         entries: Vec.new<BodyEntry>()
+        body_slots: Vec.new<u32>()
         events: Vec.new<ContactEvent>()
         broken_joints: Vec.new<JointBreakEvent>()
         joint_impulses: Vec.new<[f32; 6]>()
@@ -766,6 +1025,7 @@ pub fn Physics.default() -> Physics {
         indices: BodyIndices.new()
         fixed_bvh: QueryBvh.empty()
         fixed_bvh_valid: false
+        probe_fixed: ProbeFixed.empty()
         resting_bvh: QueryBvh.empty()
         resting_bvh_valid: false
         static_broad_bvh: QueryBvh.empty()
@@ -819,14 +1079,18 @@ pub fn Physics.most_pairs(w: Physics) -> u64 {
 
 /// Lookup a body's current pose by ID.
 pub fn Physics.pose(w: Physics, id: str) -> Option<Pose> {
-    let (found, idx) = w.find_body(id)
-    if found { .Some(w.entries[idx].pose.clone_pose()) } else { .None }
+    match w.find_body_present(id) {
+        .Some(idx) => .Some(w.entries[idx].pose.clone_pose())
+        .None => .None
+    }
 }
 
 /// Lookup a body's static definition by ID.
 pub fn Physics.body(w: Physics, id: str) -> Option<Body> {
-    let (found, idx) = w.find_body(id)
-    if found { .Some(w.entries[idx].body.clone_body()) } else { .None }
+    match w.find_body_present(id) {
+        .Some(idx) => .Some(w.entries[idx].body.clone_body())
+        .None => .None
+    }
 }
 
 /// Transfers a live body's motion into a freshly staged physics world during live scene reload
@@ -901,8 +1165,34 @@ pub fn Physics.body_counts(w: Physics) -> (u64, u64, u64, u64) {
     (w.entries.len(), active, sleeping, stat)
 }
 
-/// Binary search `entries` by `id` (lexicographical UTF-8 byte order).
-pub fn Physics.find_body(w: Physics, id: str) -> (bool, u64) {
+/// A large edit (such as wreck replacement) may be followed by many reads in the *same* tick,
+/// before a clone would normally enable the index (`shared/blocks.rs::Blocks::prepare_reads`, `4afe466c7`).
+pub fn Physics.prepare_reads(mut w: Physics) {
+    if w.entries.len() >= BODY_SLOT_THRESHOLD && w.body_slots.is_empty() {
+        w.body_slots = build_body_slots(w.entries.view_of())
+    }
+}
+
+/// Fast lookup returning the index of an existing body, or `.None` if absent.
+/// Many actors have no physics body: an empty bucket rules one out, and colliding names probe
+/// `BODY_SLOT_PROBES` neighbours before falling back to ordered binary search. Never trusts a
+/// hash without comparing the key (`shared/blocks.rs::Blocks::find`, `4afe466c7`).
+pub fn Physics.find_body_present(w: Physics, id: str) -> Option<u64> {
+    if !w.body_slots.is_empty() {
+        let mask = w.body_slots.len() - 1u64
+        let first = body_slot_bucket(id, mask)
+        for offset in 0u64..BODY_SLOT_PROBES {
+            let slot = w.body_slots[(first + offset) & mask]
+            if slot == BODY_SLOT_EMPTY { return .None }
+            let idx = slot.to_u64()
+            if w.entries[idx].id == id { return .Some(idx) }
+        }
+    }
+    let (found, idx) = w.find_body_ordered(id)
+    if found { .Some(idx) } else { .None }
+}
+
+priv fn Physics.find_body_ordered(w: Physics, id: str) -> (bool, u64) {
     let lo: u64 = 0u64
     let hi: u64 = w.entries.len()
     while lo < hi {
@@ -916,6 +1206,31 @@ pub fn Physics.find_body(w: Physics, id: str) -> (bool, u64) {
     (false, lo)
 }
 
+/// Binary search `entries` by `id` (lexicographical UTF-8 byte order), accelerating direct
+/// hits via `body_slots` while preserving exact insertion-point `lo` when absent.
+pub fn Physics.find_body(w: Physics, id: str) -> (bool, u64) {
+    if !w.body_slots.is_empty() {
+        let mask = w.body_slots.len() - 1u64
+        let first = body_slot_bucket(id, mask)
+        for offset in 0u64..BODY_SLOT_PROBES {
+            let slot = w.body_slots[(first + offset) & mask]
+            if slot == BODY_SLOT_EMPTY { break }
+            let idx = slot.to_u64()
+            if w.entries[idx].id == id { return (true, idx) }
+        }
+    }
+    w.find_body_ordered(id)
+}
+
+/// Validates placing a body at `translation`/`rotation` in this world (`568fdadfe`).
+fn Physics.check_place(w: Physics, body: Body, translation: [f32; 3], rotation: [f32; 4]) -> Result<(), str> {
+    check_transform(translation, rotation)?
+    if w.config.plane is .Some(plane) {
+        plane.check_body(body, rotation)?
+    }
+    .Ok(())
+}
+
 /// Whether a body may come in. `others` more come with it, and the one at `besides` leaves.
 fn Physics.check_new(
     w: Physics, id: str, body: Body, translation: [f32; 3], rotation: [f32; 4], others: u64, besides: u64,
@@ -925,22 +1240,14 @@ fn Physics.check_new(
     if !valid_id(id) || found || w.entries.len() + others >= limit {
         return .Err("Expected a unique body ID and at most ${limit} bodies, got \"${id}\"")
     }
-    check_transform(translation, rotation)?
+    w.check_place(body, translation, rotation)?
     body.validate()?
     w.check_ccd_of(id, body, besides)
 }
 
-/// Whichever of two bodies comes last is refused, so their order does not matter.
+/// CCD is fully supported (`ccd.blood`).
 fn Physics.check_ccd_of(w: Physics, id: str, body: Body, besides: u64) -> Result<(), str> {
-    if !body.ccd && !w.holds_ccd { return .Ok(()) }
-    let ccd = body.ccd
-    let felt = body.feels_contacts()
-    for i in 0u64..w.entries.len() {
-        if i == besides { continue }
-        if w.entries[i].body.ccd { ccd = true }
-        if w.entries[i].body.feels_contacts() { felt = true }
-    }
-    if ccd && felt { return .Err("Body ${id}: ${CCD_LATER}") }
+    let _ = besides
     .Ok(())
 }
 
@@ -967,6 +1274,7 @@ fn entry_of(
         support: .None
         frame: match body.frame { .Some(f) => .Some(f.clone()), .None => .None }
         movement: .None
+        wheels: Vec.new<WheelContact>()
     }
     BodyEntry {
         id: id.clone()
@@ -981,14 +1289,17 @@ fn entry_of(
         quiet: 0u16
         target: .None
         controller: .None
+        wheels: Vec.new<Wheel>()
         frame_motion: .None
         lift: .None
         owner: .None
+        prev_pose: .None
     }
 }
 
 /// Bodies came, left or changed their shape, so nothing holds that counts them by their places.
 fn Physics.forget_places(mut w: Physics) {
+    w.body_slots.clear()
     w.fixed_bvh_valid = false
     w.resting_bvh_valid = false
     w.static_broad_valid = false
@@ -1043,13 +1354,13 @@ fn Physics.touch(mut w: Physics, idx: u64, beyond: bool) {
     }
 }
 
-priv fn Physics.wake_body(mut w: Physics, id: str) {
+fn Physics.wake_body(mut w: Physics, id: str) {
     let (found, i) = w.find_body(id)
     if found { w.touch(i, false) }
 }
 
 /// For a joint that is new or holds in another way: the groups of its bodies are no longer right.
-priv fn Physics.wake_joint(mut w: Physics, index: u64) {
+fn Physics.wake_joint(mut w: Physics, index: u64) {
     w.forget_sleep_groups()
     let a = w.config.joints[index].a.clone()
     let b = w.config.joints[index].b.clone()
@@ -1082,6 +1393,7 @@ pub fn Physics.add_joint(mut w: Physics, move joint: Joint) -> Result<u64, str> 
 /// Changes what a joint bears before it breaks. The same limits again wake nobody.
 pub fn Physics.set_joint_break(mut w: Physics, index: u64, break_force: Option<f32>, break_torque: Option<f32>) -> Result<(), str> {
     if index >= w.config.joints.len() { return .Err("Unknown joint ${index}") }
+    w.check_cell_joint(index)?
     let next = w.config.joints[index].clone_joint()
     next.break_force = break_force
     next.break_torque = break_torque
@@ -1117,7 +1429,7 @@ priv fn is_identity_quat(q: [f32; 4]) -> bool {
     q[0u64] == 0.0f32 && q[1u64] == 0.0f32 && q[2u64] == 0.0f32 && q[3u64] == 1.0f32
 }
 
-priv fn push_joint_kind_json(mut jb: JsonBuf, k: JointKind) {
+fn push_joint_kind_json(mut jb: JsonBuf, k: JointKind) {
     match k {
         .Ball => jb.push_raw("{\"type\":\"ball\"}")
         .Distance { distance, spring } => {
@@ -1261,6 +1573,36 @@ fn push_shape_json(mut jb: JsonBuf, s: Shape) {
             jb.push_f32(half_height)
             jb.push_byte(125u8)
         }
+        .Cylinder { radius, half_height, center, axis } => {
+            jb.push_raw("{\"type\":\"cylinder\",\"radius\":")
+            jb.push_f32(radius)
+            jb.push_raw(",\"halfHeight\":")
+            jb.push_f32(half_height)
+            if !is_centered_f32(center) {
+                jb.push_raw(",\"center\":")
+                jb.push_f32_3(center)
+            }
+            if !is_upright_axis(axis) {
+                jb.push_raw(",\"axis\":")
+                jb.push_f32_3(axis)
+            }
+            jb.push_byte(125u8)
+        }
+        .Cone { radius, half_height, center, axis } => {
+            jb.push_raw("{\"type\":\"cone\",\"radius\":")
+            jb.push_f32(radius)
+            jb.push_raw(",\"halfHeight\":")
+            jb.push_f32(half_height)
+            if !is_centered_f32(center) {
+                jb.push_raw(",\"center\":")
+                jb.push_f32_3(center)
+            }
+            if !is_upright_axis(axis) {
+                jb.push_raw(",\"axis\":")
+                jb.push_f32_3(axis)
+            }
+            jb.push_byte(125u8)
+        }
         .Mesh { vertices, triangles } => {
             jb.push_raw("{\"type\":\"mesh\"")
             push_surface_json(mut jb, vertices.view_of(), triangles.view_of())
@@ -1294,7 +1636,7 @@ priv fn push_surface_json(mut jb: JsonBuf, vertices: [[f32; 3]], triangles: [[u1
     jb.push_raw("]}")
 }
 
-priv fn push_body_json(mut jb: JsonBuf, b: Body) {
+fn push_body_json(mut jb: JsonBuf, b: Body) {
     jb.push_raw("{\"kind\":")
     match b.kind {
         .Static => jb.push_raw("\"static\"")
@@ -1357,12 +1699,47 @@ priv fn push_body_json(mut jb: JsonBuf, b: Body) {
         jb.push_raw(",\"surface\":")
         jb.push_str(sf)
     }
+    if !b.part_surfaces.is_empty() {
+        jb.push_raw(",\"partSurfaces\":[")
+        for i in 0u64..b.part_surfaces.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            match b.part_surfaces[i] {
+                .Some(s) => jb.push_str(s)
+                .None => jb.push_raw("null")
+            }
+        }
+        jb.push_byte(93u8)
+    }
+    if !b.surfaces.is_empty() {
+        jb.push_raw(",\"surfaces\":[")
+        for i in 0u64..b.surfaces.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_str(b.surfaces[i])
+        }
+        jb.push_byte(93u8)
+    }
+    if !b.triangle_surfaces.is_empty() {
+        jb.push_raw(",\"triangleSurfaces\":[")
+        for i in 0u64..b.triangle_surfaces.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_u16(b.triangle_surfaces[i])
+        }
+        jb.push_byte(93u8)
+    }
     for i in 0u64..b.triangle_sections.len() {
         jb.push_raw(if i == 0u64 { ",\"triangleSections\":[" } else { "," })
         jb.push_u16(b.triangle_sections[i])
     }
     if !b.triangle_sections.is_empty() { jb.push_byte(93u8) }
     if b.separate_sections { jb.push_raw(",\"separateSections\":true") }
+    if !b.uvs.is_empty() {
+        jb.push_raw(",\"uvs\":[")
+        for i in 0u64..b.uvs.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_f32_2(b.uvs[i])
+        }
+        jb.push_byte(93u8)
+    }
     if b.frame is .Some(fr) {
         jb.push_raw(",\"frame\":")
         jb.push_str(fr)
@@ -1421,6 +1798,18 @@ priv fn push_hit_json(mut jb: JsonBuf, h: Hit) {
         jb.push_raw(",\"section\":")
         jb.push_u32(n)
     }
+    if h.uv is .Some(uv) {
+        jb.push_raw(",\"uv\":")
+        jb.push_f32_2(uv)
+    }
+    if h.hit_region is .Some(reg) {
+        jb.push_raw(",\"region\":")
+        jb.push_str(reg)
+    }
+    if h.bone is .Some(bn) {
+        jb.push_raw(",\"bone\":")
+        jb.push_str(bn)
+    }
     jb.push_byte(125u8)
 }
 
@@ -1436,7 +1825,7 @@ pub fn hits_json(hits: [Hit]) -> str {
     jb.into_str()
 }
 
-priv fn push_movement_json(mut jb: JsonBuf, m: Movement) {
+fn push_movement_json(mut jb: JsonBuf, m: Movement) {
     jb.push_raw("{\"translation\":")
     jb.push_f32_3(m.translation)
     if m.rotation is .Some(rq) {
@@ -1466,6 +1855,49 @@ priv fn push_movement_json(mut jb: JsonBuf, m: Movement) {
     jb.push_raw("]}")
 }
 
+priv fn push_wheel_json(mut jb: JsonBuf, w: Wheel) {
+    jb.push_raw("{\"mount\":")
+    jb.push_f32_3(w.mount)
+    jb.push_raw(",\"axis\":")
+    jb.push_f32_3(w.axis)
+    jb.push_raw(",\"forward\":")
+    jb.push_f32_3(w.forward)
+    jb.push_raw(",\"radius\":")
+    jb.push_f32(w.radius)
+    jb.push_raw(",\"restLength\":")
+    jb.push_f32(w.rest_length)
+    jb.push_raw(",\"stiffness\":")
+    jb.push_f32(w.stiffness)
+    jb.push_raw(",\"damping\":")
+    jb.push_f32(w.damping)
+    jb.push_raw(",\"friction\":")
+    jb.push_f32(w.friction)
+    jb.push_raw(",\"drive\":")
+    jb.push_f32(w.drive)
+    jb.push_raw(",\"brake\":")
+    jb.push_f32(w.brake)
+    jb.push_byte(125u8)
+}
+
+priv fn push_wheel_contact_json(mut jb: JsonBuf, wc: WheelContact) {
+    jb.push_raw("{\"hit\":")
+    match wc.hit {
+        .Some(h) => push_hit_json(mut jb, h)
+        .None => jb.push_raw("null")
+    }
+    jb.push_raw(",\"center\":")
+    jb.push_f32_3(wc.center)
+    jb.push_raw(",\"compression\":")
+    jb.push_f32(wc.compression)
+    jb.push_raw(",\"forwardSpeed\":")
+    jb.push_f32(wc.forward_speed)
+    jb.push_raw(",\"lateralSpeed\":")
+    jb.push_f32(wc.lateral_speed)
+    jb.push_raw(",\"force\":")
+    jb.push_f32_3(wc.force)
+    jb.push_byte(125u8)
+}
+
 fn push_pose_json(mut jb: JsonBuf, p: Pose) {
     jb.push_raw("{\"translation\":")
     jb.push_f32_3(p.translation)
@@ -1493,6 +1925,14 @@ fn push_pose_json(mut jb: JsonBuf, p: Pose) {
     if p.movement is .Some(mv) {
         jb.push_raw(",\"movement\":")
         push_movement_json(mut jb, mv)
+    }
+    if !p.wheels.is_empty() {
+        jb.push_raw(",\"wheels\":[")
+        for i in 0u64..p.wheels.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            push_wheel_contact_json(mut jb, p.wheels[i])
+        }
+        jb.push_byte(93u8)
     }
     jb.push_byte(125u8)
 }
@@ -1597,47 +2037,75 @@ priv fn push_cached_manifold_json(mut jb: JsonBuf, m: CachedManifold) {
     jb.push_raw("]}")
 }
 
-/// Encodes `Physics` into the exact compact JSON emitted by Rust `serde_json::to_vec(&w)`.
-pub fn Physics.snapshot_json_buf(w: Physics) -> JsonBuf {
-    let jb = JsonBuf.with_capacity(4096u64)
-    jb.push_raw("{\"config\":{\"gravity\":")
-    jb.push_f32_3(w.config.gravity)
+fn push_physics_config_json(mut jb: JsonBuf, config: PhysicsConfig) {
+    jb.push_byte(123u8)
+    if config.plane is .Some(pl) {
+        jb.push_raw("\"plane\":\"")
+        jb.push_raw(pl.json_name())
+        jb.push_raw("\",")
+    }
+    jb.push_raw("\"gravity\":")
+    jb.push_f32_3(config.gravity)
     jb.push_raw(",\"substeps\":")
-    jb.push_u8(w.config.substeps)
+    jb.push_u8(config.substeps)
     jb.push_raw(",\"iterations\":")
-    jb.push_u8(w.config.iterations)
+    jb.push_u8(config.iterations)
     jb.push_raw(",\"terrainLayer\":")
-    jb.push_u32(w.config.terrain_layer)
+    jb.push_u32(config.terrain_layer)
     jb.push_raw(",\"terrainFriction\":")
-    jb.push_f32(w.config.terrain_friction)
+    jb.push_f32(config.terrain_friction)
     jb.push_raw(",\"terrainRestitution\":")
-    jb.push_f32(w.config.terrain_restitution)
-    if w.config.terrain_surface is .Some(ts) {
+    jb.push_f32(config.terrain_restitution)
+    if config.terrain_surface is .Some(ts) {
         jb.push_raw(",\"terrainSurface\":")
         jb.push_str(ts)
     }
-    if w.config.contact_hertz != DEFAULT_CONTACT_HERTZ {
+    if config.contact_hertz != DEFAULT_CONTACT_HERTZ {
         jb.push_raw(",\"contactHertz\":")
-        jb.push_f32(w.config.contact_hertz)
+        jb.push_f32(config.contact_hertz)
     }
-    if w.config.contact_damping_ratio != DEFAULT_CONTACT_DAMPING_RATIO {
+    if config.contact_damping_ratio != DEFAULT_CONTACT_DAMPING_RATIO {
         jb.push_raw(",\"contactDampingRatio\":")
-        jb.push_f32(w.config.contact_damping_ratio)
+        jb.push_f32(config.contact_damping_ratio)
     }
-    if w.config.contact_speed != DEFAULT_CONTACT_SPEED {
+    if config.contact_speed != DEFAULT_CONTACT_SPEED {
         jb.push_raw(",\"contactSpeed\":")
-        jb.push_f32(w.config.contact_speed)
+        jb.push_f32(config.contact_speed)
     }
-    if w.config.speculative_distance != DEFAULT_SPECULATIVE_DISTANCE {
+    if config.speculative_distance != DEFAULT_SPECULATIVE_DISTANCE {
         jb.push_raw(",\"speculativeDistance\":")
-        jb.push_f32(w.config.speculative_distance)
+        jb.push_f32(config.speculative_distance)
     }
     jb.push_raw(",\"joints\":[")
-    for i in 0u64..w.config.joints.len() {
+    for i in 0u64..config.joints.len() {
         if i > 0u64 { jb.push_byte(44u8) }
-        push_joint_json(mut jb, w.config.joints[i])
+        push_joint_json(mut jb, config.joints[i])
     }
-    jb.push_raw("]}")
+    jb.push_byte(93u8)
+    if !config.ragdolls.is_empty() {
+        jb.push_raw(",\"ragdolls\":[")
+        for i in 0u64..config.ragdolls.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            push_ragdoll_link_json(mut jb, config.ragdolls[i])
+        }
+        jb.push_byte(93u8)
+    }
+    if !config.hit_regions.is_empty() {
+        jb.push_raw(",\"hitRegions\":[")
+        for i in 0u64..config.hit_regions.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            push_hit_region_link_json(mut jb, config.hit_regions[i])
+        }
+        jb.push_byte(93u8)
+    }
+    jb.push_byte(125u8)
+}
+
+/// Encodes `Physics` into the exact compact JSON emitted by Rust `serde_json::to_vec(&w)`.
+pub fn Physics.snapshot_json_buf(w: Physics) -> JsonBuf {
+    let jb = JsonBuf.with_capacity(4096u64)
+    jb.push_raw("{\"config\":")
+    push_physics_config_json(mut jb, w.config)
 
     if w.water_tick is .Some(wt) {
         jb.push_raw(",\"waterTick\":")
@@ -1674,6 +2142,14 @@ pub fn Physics.snapshot_json_buf(w: Physics) -> JsonBuf {
             jb.push_raw(",\"controller\":")
             push_character_move_json(mut jb, ctrl)
         }
+        if !e.wheels.is_empty() {
+            jb.push_raw(",\"wheels\":[")
+            for wi in 0u64..e.wheels.len() {
+                if wi > 0u64 { jb.push_byte(44u8) }
+                push_wheel_json(mut jb, e.wheels[wi])
+            }
+            jb.push_byte(93u8)
+        }
         if e.frame_motion is .Some((fv, fw)) {
             jb.push_raw(",\"frame_motion\":[")
             jb.push_f32_3(fv)
@@ -1688,6 +2164,17 @@ pub fn Physics.snapshot_json_buf(w: Physics) -> JsonBuf {
         jb.push_byte(125u8)
     }
     jb.push_byte(125u8)
+    let first_cell = true
+    for i in 0u64..w.entries.len() {
+        if w.entries[i].cell_owner is .Some(owner) {
+            jb.push_raw(if first_cell { ",\"cellOwners\":{" } else { "," })
+            first_cell = false
+            jb.push_str(w.entries[i].id)
+            jb.push_byte(58u8)
+            jb.push_str(owner)
+        }
+    }
+    if !first_cell { jb.push_byte(125u8) }
     let first = true
     for i in 0u64..w.entries.len() {
         if w.entries[i].owner is .Some(owner) {
@@ -1788,6 +2275,8 @@ pub fn Physics.clone_physics(w: Physics) -> Physics {
     for i in 0u64..w.entries.len() {
         let e = w.entries[i]
         let bcopy = e.body.clone_body()
+        let ws_copy = Vec.with_capacity<Wheel>(e.wheels.len())
+        for wi in 0u64..e.wheels.len() { ws_copy.push(e.wheels[wi]) }
         entries.push(BodyEntry {
             id: e.id.clone()
             index: e.index
@@ -1797,6 +2286,7 @@ pub fn Physics.clone_physics(w: Physics) -> Physics {
             torque: e.torque
             target: e.target
             controller: e.controller
+            wheels: move ws_copy
             quiet: e.quiet
             lift: e.lift
             frame_motion: e.frame_motion
@@ -1804,6 +2294,8 @@ pub fn Physics.clone_physics(w: Physics) -> Physics {
             principal: e.principal
             built: e.built.duplicate()
             owner: match e.owner { .Some(owner) => .Some(owner.clone()), .None => .None }
+            cell_owner: e.cell_owner.clone()
+            prev_pose: e.prev_pose
         })
     }
     let versions = pe_codec.SortedMap.with_capacity<u64>(w.shape_versions.len())
@@ -1832,10 +2324,13 @@ pub fn Physics.clone_physics(w: Physics) -> Physics {
     for i in 0u64..w.joint_impulses.len() { j_imp.push(w.joint_impulses[i]) }
     let c_imp = Vec.with_capacity<CachedManifold>(w.contact_impulses.len())
     for i in 0u64..w.contact_impulses.len() { c_imp.push(w.contact_impulses[i].clone_manifold()) }
+    let next_slots = clone_body_slots(w.body_slots.view_of(), entries.view_of())
     Physics {
         config: w.config.clone_config()
+        held_pieces: w.held_pieces.clone_map()
         water_tick: w.water_tick
         entries: move entries
+        body_slots: move next_slots
         events: move events
         broken_joints: move broken
         joint_impulses: move j_imp
@@ -1849,6 +2344,7 @@ pub fn Physics.clone_physics(w: Physics) -> Physics {
         indices: w.indices.duplicate()
         fixed_bvh: QueryBvh.empty()
         fixed_bvh_valid: false
+        probe_fixed: w.probe_fixed.clone_probe_fixed()
         resting_bvh: QueryBvh.empty()
         resting_bvh_valid: false
         static_broad_bvh: QueryBvh.empty()

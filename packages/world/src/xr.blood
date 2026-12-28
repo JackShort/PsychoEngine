@@ -1,0 +1,385 @@
+/// Quantized six-degree-of-freedom XR input. The simulation stores integer
+/// coordinates and analog channels. Script frames receive metres, unit axes,
+/// directional vectors and edges measured against the previous tick.
+namespace world
+
+@derive(Copy, Eq)
+struct XrPose {
+    position: [i32; 3]
+    orientation: [i16; 4]
+}
+
+@derive(Copy, Eq)
+struct XrHand {
+    wrist: XrPose
+    thumb: XrPose
+    index_tip: XrPose
+    pinch: u16
+    pinching: bool
+}
+
+@derive(Copy, Eq)
+struct XrController {
+    aim: Option<XrPose> = .None
+    grip: Option<XrPose> = .None
+    trigger: u16 = 0u16
+    squeeze: u16 = 0u16
+    stick: [i16; 2] = [0i16; 2]
+    buttons: u32 = 0u32
+    select: bool = false
+    squeeze_pressed: bool = false
+    hand: Option<XrHand> = .None
+}
+
+@derive(Copy, Eq)
+struct XrState {
+    floor: bool
+    yaw: i32
+    head: Option<XrPose>
+    left: Option<XrController>
+    right: Option<XrController>
+}
+
+priv fn xr_object(row: std.json.Value, fields: [str], label: str) -> Result<(), str> {
+    let .Object { keys, .. } = row else { return .Err("${label} requires an object") }
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        let known = false
+        for name in fields { if key == name { known = true; break } }
+        if !known { return .Err("${label}: unknown field '${key}'") }
+        for j in 0u64..i { if keys[j] == key { return .Err("${label}.${key} appears twice") } }
+    }
+    .Ok(())
+}
+
+priv fn xr_vector(row: std.json.Value, key: str, n: u64, lo: f64, hi: f64) -> Result<[f64; 4], str> {
+    let .Some(.List { items }) = row.get_view(key) else { return .Err("xr.${key} needs ${n} values") }
+    if items.len() != n { return .Err("xr.${key} needs ${n} values") }
+    let result = [0.0f64; 4]
+    for i in 0u64..n {
+        let .Some(v) = items[i].as_f64() else { return .Err("xr.${key} must be numeric") }
+        if !std.f64.is_finite(v) || v < lo || v > hi { return .Err("xr.${key} is out of range") }
+        result[i] = v
+    }
+    .Ok(result)
+}
+
+priv fn xr_scalar(row: std.json.Value, key: str, low: f64, high: f64) -> Result<f64, str> {
+    let .Some(field) = row.get_view(key) else { return .Ok(0.0f64) }
+    let .Some(n) = field.as_f64() else { return .Err("xr.${key} must be a number") }
+    if !(n >= low && n <= high) { return .Err("xr.${key} must be in ${low}..${high}") }
+    .Ok(n)
+}
+
+priv fn xr_unit(row: std.json.Value, key: str) -> Result<u16, str> {
+    .Ok(std.f64.round(xr_scalar(row, key, 0.0, 1.0)? * 1000.0).to_u16())
+}
+
+priv fn xr_bool(row: std.json.Value, key: str) -> Result<bool, str> {
+    let .Some(field) = row.get_view(key) else { return .Ok(false) }
+    let .Some(on) = field.as_bool() else { return .Err("xr.${key} must be a boolean") }
+    .Ok(on)
+}
+
+priv fn xr_pose(row: std.json.Value, key: str) -> Result<Option<XrPose>, str> {
+    let .Some(v) = row.get_view(key) else { return .Ok(.None) }
+    if v is .Null { return .Ok(.None) }
+    xr_object(v, ["position", "orientation"], "xr.${key}")?
+    let p = xr_vector(v, "position", 3u64, -1000.0, 1000.0)?
+    let q = xr_vector(v, "orientation", 4u64, -2.0, 2.0)?
+    let norm = 0.0f64
+    for x in q { norm += x * x }
+    if std.f64.abs(norm - 1.0) > 0.05 { return .Err("xr.${key}.orientation must be a unit quaternion") }
+    let length = std.f64.sqrt(norm)
+    let position = [0i32; 3]
+    let orientation = [0i16; 4]
+    for i in 0u64..3u64 { position[i] = std.f64.round(p[i] * 10000.0).to_i32() }
+    for i in 0u64..4u64 { orientation[i] = std.f64.round(q[i] / length * 10000.0).to_i16() }
+    .Ok(.Some(XrPose { position, orientation }))
+}
+
+priv fn xr_controller(row: std.json.Value, side: str) -> Result<Option<XrController>, str> {
+    let .Some(v) = row.get_view(side) else { return .Ok(.None) }
+    if v is .Null { return .Ok(.None) }
+    xr_object(v, ["aim", "grip", "trigger", "squeeze", "thumbstick", "buttons", "select", "squeezePressed", "hand"], "xr.${side}")?
+    let c = XrController {
+        aim: xr_pose(v, "aim")?, grip: xr_pose(v, "grip")?
+        trigger: xr_unit(v, "trigger")?, squeeze: xr_unit(v, "squeeze")?
+        select: xr_bool(v, "select")?, squeeze_pressed: xr_bool(v, "squeezePressed")?
+    }
+    if v.get_view("buttons") is .Some(b) {
+        let .Some(n) = b.as_u64() else { return .Err("xr.buttons must be a 32-bit unsigned integer") }
+        if n > 4294967295u64 { return .Err("xr.buttons must be a 32-bit unsigned integer") }
+        c.buttons = n.to_u32()
+    }
+    if v.get_view("thumbstick") is .Some(_) {
+        let xy = xr_vector(v, "thumbstick", 2u64, -1.0, 1.0)?
+        for i in 0u64..2u64 { c.stick[i] = std.f64.round(xy[i] * 1000.0).to_i16() }
+    }
+    if v.get_view("hand") is .Some(hand) && !(hand is .Null) {
+        xr_object(hand, ["wrist", "thumbTip", "indexTip", "pinch", "pinching"], "xr.${side}.hand")?
+        let .Some(wrist) = xr_pose(hand, "wrist")? else { return .Err("xr.hand requires wrist") }
+        let .Some(thumb) = xr_pose(hand, "thumbTip")? else { return .Err("xr.hand requires thumbTip") }
+        let .Some(index_tip) = xr_pose(hand, "indexTip")? else { return .Err("xr.hand requires indexTip") }
+        c.hand = .Some(XrHand { wrist, thumb, index_tip, pinch: xr_unit(hand, "pinch")?, pinching: xr_bool(hand, "pinching")? })
+    }
+    .Ok(.Some(c))
+}
+
+fn XrState.read(row: std.json.Value) -> Result<Option<XrState>, str> {
+    if row is .Null { return .Ok(.None) }
+    if !row.is_object() || row.encode().len() > 8192u64 { return .Err("xr input must be an object up to 8192 bytes") }
+    xr_object(row, ["space", "yawOffset", "head", "left", "right"], "xr")?
+    let floor = false
+    if row.get_view("space") is .Some(v) {
+        let space = v.as_str() ?? ""
+        if space != "local" && space != "local-floor" { return .Err("xr.space must be local or local-floor") }
+        floor = space == "local-floor"
+    }
+    let yaw = std.f64.round(xr_scalar(row, "yawOffset", -100.0, 100.0)? * 10000.0).to_i32()
+    .Ok(.Some(XrState { floor, yaw, head: xr_pose(row, "head")?, left: xr_controller(row, "left")?, right: xr_controller(row, "right")? }))
+}
+
+priv fn xr_channel(mut jb: JsonBuf, units: i64, divisor: f64, state: bool) {
+    if state { jb.push_i64(units) } else { jb.push_f64(units.to_f64() / divisor) }
+}
+
+priv fn XrPose.write(p: XrPose, mut jb: JsonBuf, direction: str, state: bool) {
+    jb.push_raw("{\"position\":[")
+    for i in 0u64..3u64 {
+        if i > 0u64 { jb.push_byte(44u8) }
+        xr_channel(mut jb, p.position[i].to_i64(), 10000.0, state)
+    }
+    jb.push_raw("],\"orientation\":[")
+    let q = [0.0f64; 4]
+    for i in 0u64..4u64 {
+        if i > 0u64 { jb.push_byte(44u8) }
+        xr_channel(mut jb, p.orientation[i].to_i64(), 10000.0, state)
+        q[i] = p.orientation[i].to_f64() / 10000.0
+    }
+    jb.push_byte(93u8)
+    if !state && !direction.is_empty() {
+        let (x, y, z, w) = (q[0u64], q[1u64], q[2u64], q[3u64])
+        let d = [-2.0 * (x * z + w * y), -2.0 * (y * z - w * x), -(1.0 - 2.0 * (x * x + y * y))]
+        let n = std.f64.sqrt(d[0u64] * d[0u64] + d[1u64] * d[1u64] + d[2u64] * d[2u64])
+        jb.push_raw(",\"${direction}\":[")
+        for i in 0u64..3u64 {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_f64(std.f64.round(d[i] / n * 10000.0) / 10000.0)
+        }
+        jb.push_byte(93u8)
+    }
+    jb.push_byte(125u8)
+}
+
+priv fn XrController.down(c: XrController) -> [bool; 5] {
+    let pinch = match c.hand { .Some(h) => h.pinching, .None => false }
+    [
+        c.select || (c.buttons & 1u32) != 0u32 || c.trigger >= 500u16 || pinch,
+        c.squeeze_pressed || (c.buttons & 2u32) != 0u32 || c.squeeze >= 500u16,
+        pinch, (c.buttons & 16u32) != 0u32, (c.buttons & 32u32) != 0u32
+    ]
+}
+
+priv fn XrController.write(c: XrController, mut jb: JsonBuf, previous: Option<XrController>, state: bool) {
+    let now = c.down()
+    jb.push_byte(123u8)
+    if c.aim is .Some(p) {
+        jb.push_raw("\"aim\":")
+        p.write(mut jb, "direction", state)
+        jb.push_byte(44u8)
+    }
+    if c.grip is .Some(p) {
+        jb.push_raw("\"grip\":")
+        p.write(mut jb, "", state)
+        jb.push_byte(44u8)
+    }
+    jb.push_raw("\"trigger\":")
+    xr_channel(mut jb, c.trigger.to_i64(), 1000.0, state)
+    jb.push_raw(",\"squeeze\":")
+    xr_channel(mut jb, c.squeeze.to_i64(), 1000.0, state)
+    jb.push_raw(",\"thumbstick\":[")
+    xr_channel(mut jb, c.stick[0u64].to_i64(), 1000.0, state)
+    jb.push_byte(44u8)
+    xr_channel(mut jb, c.stick[1u64].to_i64(), 1000.0, state)
+    jb.push_raw("],\"buttons\":")
+    jb.push_u32(c.buttons)
+    jb.push_raw(",\"select\":")
+    jb.push_bool(if state { c.select } else { now[0u64] })
+    jb.push_raw(",\"squeezePressed\":")
+    jb.push_bool(if state { c.squeeze_pressed } else { now[1u64] })
+    if c.hand is .Some(h) {
+        jb.push_raw(",\"hand\":{\"wrist\":")
+        h.wrist.write(mut jb, "", state)
+        jb.push_raw(",\"thumbTip\":")
+        h.thumb.write(mut jb, "", state)
+        jb.push_raw(",\"indexTip\":")
+        h.index_tip.write(mut jb, "", state)
+        jb.push_raw(",\"pinch\":")
+        xr_channel(mut jb, h.pinch.to_i64(), 1000.0, state)
+        jb.push_raw(",\"pinching\":")
+        jb.push_bool(h.pinching)
+        jb.push_byte(125u8)
+    }
+    if !state {
+        let old = match previous { .Some(p) => p.down(), .None => [false; 5] }
+        let names = ["select", "squeeze", "pinch", "primary", "secondary"]
+        for press in [true, false] {
+            jb.push_raw(if press { ",\"pressed\":{" } else { ",\"released\":{" })
+            for i in 0u64..5u64 {
+                if i > 0u64 { jb.push_byte(44u8) }
+                jb.push_key(names[i])
+                jb.push_bool(now[i] != old[i] && now[i] == press)
+            }
+            jb.push_byte(125u8)
+        }
+    }
+    jb.push_byte(125u8)
+}
+
+fn XrState.write(s: XrState, mut jb: JsonBuf, previous: Option<XrState>, state: bool) {
+    jb.push_byte(123u8)
+    if !state { jb.push_raw("\"active\":true,") }
+    jb.push_raw("\"space\":")
+    jb.push_str(if s.floor { "local-floor" } else { "local" })
+    jb.push_raw(",\"yawOffset\":")
+    xr_channel(mut jb, s.yaw.to_i64(), 10000.0, state)
+    if s.head is .Some(p) { jb.push_raw(",\"head\":"); p.write(mut jb, "forward", state) }
+    if s.left is .Some(c) {
+        jb.push_raw(",\"left\":")
+        c.write(mut jb, match previous { .Some(prev) => prev.left, .None => .None }, state)
+    }
+    if s.right is .Some(c) {
+        jb.push_raw(",\"right\":")
+        c.write(mut jb, match previous { .Some(prev) => prev.right, .None => .None }, state)
+    }
+    jb.push_byte(125u8)
+}
+
+fn xr_frame(current: Option<XrState>, previous: Option<XrState>) -> Option<str> {
+    let .Some(s) = current else { return .None }
+    let jb = JsonBuf.with_capacity(1100u64)
+    s.write(mut jb, previous, false)
+    .Some(jb.into_str())
+}
+
+const XR_AXES: [str; 12] = [
+    "xrLeftTrigger", "xrLeftSqueeze", "xrLeftPinch", "xrLeftSelect", "xrLeftPrimary", "xrLeftSecondary",
+    "xrRightTrigger", "xrRightSqueeze", "xrRightPinch", "xrRightSelect", "xrRightPrimary", "xrRightSecondary",
+]
+
+fn xr_axis(state: Option<XrState>, name: str) -> i64 {
+    let .Some(xr) = state else { return 0i64 }
+    if !name.starts_with("xr") { return 0i64 }
+    for i in 0u64..XR_AXES.len() {
+        if name != XR_AXES[i] { continue }
+        let side = if i < 6u64 { xr.left } else { xr.right }
+        let .Some(c) = side else { return 0i64 }
+        let j = i % 6u64
+        if j == 0u64 { return c.trigger.to_i64() }
+        if j == 1u64 { return c.squeeze.to_i64() }
+        if j == 2u64 { return match c.hand { .Some(h) => h.pinch.to_i64(), .None => 0i64 } }
+        let button = if j == 3u64 { 0u64 } else { j - 1u64 }
+        return if c.down()[button] { 1000i64 } else { 0i64 }
+    }
+    0i64
+}
+
+test "XR controls: quantized poses, action edges, omitted fields and null reset" {
+    let controls = ControlsState.default()
+    controls.begin_tick()
+    let pose = r##"{"position":[0,1.60002,-0.12346],"orientation":[0,0,0,1]}"##
+    let hand = "{\"wrist\":${pose},\"indexTip\":${pose},\"thumbTip\":${pose},\"pinching\":true,\"pinch\":0.80032}"
+    let right = "{\"aim\":${pose},\"hand\":${hand},\"trigger\":0.43567,\"squeeze\":0.51,\"buttons\":16,\"thumbstick\":[0.2,-0.7]}"
+    let input = "{\"xr\":{\"space\":\"local-floor\",\"yawOffset\":0.111111,\"head\":${pose},\"right\":${right}}}"
+    assert controls.apply(input) is .Ok(_)
+    assert controls.axis("xrRightTrigger") == 0.436f32
+    assert controls.axis("xrRightPinch") == 0.8f32
+    assert controls.pressed("xrRightSelect") && controls.pressed("xrRightPrimary")
+    let .Some(frame) = controls.xr_json else { assert false; return }
+    let .Ok(root) = json_parse(frame) else { assert false; return }
+    let .Some(head) = root.get_view("head") else { assert false; return }
+    let .Some(ctrl) = root.get_view("right") else { assert false; return }
+    let .Some(aim) = ctrl.get_view("aim") else { assert false; return }
+    assert xr_vector(head, "forward", 3u64, -1.0, 1.0) == .Ok([0.0, 0.0, -1.0, 0.0])
+    assert xr_vector(aim, "direction", 3u64, -1.0, 1.0) == .Ok([0.0, 0.0, -1.0, 0.0])
+    assert frame.contains("\"pressed\":{\"select\":true,\"squeeze\":true,\"pinch\":true")
+    let out = JsonBuf.with_capacity(1000u64)
+    controls.push_state(mut out)
+    let raw = out.into_str()
+    assert raw.contains("\"yawOffset\":1111") && raw.contains("\"position\":[0,16000,-1235]")
+    assert raw.contains("\"trigger\":436") && raw.contains("\"pinch\":800")
+    controls.begin_tick()
+    assert controls.is_held("xrRightSelect") && !controls.pressed("xrRightSelect")
+    assert controls.apply("{\"xrRightTrigger\":0.7}") is .Ok(_)
+    assert controls.axis("xrRightTrigger") == 0.7f32
+    let replay = controls.clone_controls()
+    replay.begin_tick()
+    assert replay.apply("{\"xr\":null}") is .Ok(_)
+    assert replay.xr_json is .None && replay.released("xrRightSelect")
+    assert controls.is_held("xrRightSelect")
+}
+
+test "XR controls: reject invalid input before replacing held state" {
+    let controls = ControlsState.default()
+    controls.begin_tick()
+    assert controls.apply("{\"xr\":{\"left\":{\"trigger\":1}}}") is .Ok(_)
+    for bad in [
+        r##"{"space":"bogus"}"##,
+        r##"{"head":[0,1.7,0]}"##,
+        r##"{"head":{"position":[0,1.7,0],"orientation":[0,0,0,2]}}"##,
+        r##"{"yawOffset":101}"##,
+        r##"{"left":{"trigger":-0.01}}"##,
+        r##"{"right":{"thumbstick":[0,1.1]}}"##,
+        r##"{"right":{"hand":{"pinching":true}}}"##,
+        r##"{"right":{"unknown":1}}"##,
+    ] {
+        assert controls.apply("{\"xr\":${bad}}") is .Err(_)
+        assert controls.is_held("xrLeftSelect")
+    }
+}
+
+/// Return a quantized controller or hand sample in the tracking origin's
+/// space. The display compares it with a newer headset sample. This does
+/// not advance controls, consume a button edge, or edit a recording.
+pub fn ControlsState.xr_tracking_pose(
+    c: ControlsState, right: bool, space: str,
+) -> Option<([f32;3],[f32;4])> {
+    let .Some(xr) = c.xr else { return .None }
+    let side = if right { xr.right } else { xr.left }
+    let .Some(ctrl) = side else { return .None }
+    let wrist: Option<XrPose> = match ctrl.hand { .Some(h) => .Some(h.wrist), .None => .None }
+    let pose = ctrl.grip
+    if space == "aim" {
+        pose = ctrl.aim
+        if pose is .None { pose = ctrl.grip }
+        if pose is .None { pose = wrist }
+    } else if space == "wrist" {
+        pose = wrist
+        if pose is .None { pose = ctrl.grip }
+        if pose is .None { pose = ctrl.aim }
+    } else if space == "grip" {
+        if pose is .None { pose = wrist }
+        if pose is .None { pose = ctrl.aim }
+    } else { return .None }
+    let .Some(p) = pose else { return .None }
+    let at = [0.0f32;3]
+    let orientation = [0.0f32;4]
+    for i in 0u64..3u64 { at[i] = (p.position[i].to_f64()/10000.0f64).to_f32() }
+    for i in 0u64..4u64 { orientation[i] = (p.orientation[i].to_f64()/10000.0f64).to_f32() }
+    .Some((at, orientation))
+}
+
+test "xrHands uses prior tick wrist before aim for a missing grip" {
+    let c = ControlsState.default()
+    let wrist = r#"{"position":[0.60003,0.4,-1],"orientation":[0,0,0,1]}"#
+    let packet = "{\"xr\":{\"left\":{\"aim\":{\"position\":[1,2,3],\"orientation\":[0,0,0,1]},\"hand\":{\"wrist\":${wrist},\"indexTip\":${wrist},\"thumbTip\":${wrist}}}}}"
+    assert c.apply(packet) is .Ok(_)
+    assert c.xr_tracking_pose(true, "grip") is .None
+    let .Some((at,q)) = c.xr_tracking_pose(false,"grip") else { assert false; return }
+    assert at == [0.6f32,0.4f32,-1.0f32] && q == [0.0f32,0.0f32,0.0f32,1.0f32]
+    let .Some((aim,_)) = c.xr_tracking_pose(false,"aim") else { assert false; return }
+    assert aim == [1.0f32,2.0f32,3.0f32]
+    assert c.apply(r#"{"xr":null}"#) is .Ok(_)
+    assert c.xr_tracking_pose(false, "grip") is .None
+}

@@ -15,7 +15,8 @@ pub const PROBE_WORDS: u64 = 16u64
 pub const MAX_PROBES: u64 = 131_072u64
 pub const MOST_VOLUMES: u64 = 42u64
 pub const MAX_REFLECTION_PROBES: u64 = 64u64
-pub const BAKED_LIGHT_FORMAT: str = "baked-light"
+/// Matches `crates/engine/src/baked_light.rs::FORMAT` and `packages/engine/src/assets.blood`.
+pub const BAKED_LIGHT_FORMAT: str = "light"
 
 // ============================================================================
 // Compile-Time Verified GPU Probe Layout (`light.wgsl::Probe`, 64 B `std430`)
@@ -693,6 +694,38 @@ pub fn Kept.push(mut k: Kept, digest: str, size: [u32; 2], texels: [u32]) fails 
     for i in 0u64..texels.len() { k.texels.push(texels[i]) }
 }
 
+pub fn Kept.push_with_bounds(
+    mut k: Kept,
+    digest: str,
+    size: [u32; 2],
+    bounds: Option<[f32; 6]>,
+    texels: [u32],
+) fails { pe_plugin.PluginError } {
+    if texels.len() != k.part_words(size) {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "the light of a part has the wrong size" }
+    }
+    k.blocks.push(Part { digest: digest.clone(), size, bounds })
+    for i in 0u64..texels.len() { k.texels.push(texels[i]) }
+}
+
+/// Returns the `(start, end)` range inside `k.texels` for block `block_idx` (`Kept::parts` 1:1).
+pub fn Kept.part_range(k: Kept, block_idx: u64) -> (u64, u64) {
+    let at: u64 = 0u64
+    for i in 0u64..block_idx {
+        at += k.part_words(k.blocks[i].size)
+    }
+    let len = k.part_words(k.blocks[block_idx].size)
+    (at, at + len)
+}
+
+/// Copies the texel slice for block `block_idx` from `Kept`.
+pub fn Kept.part_texels(k: Kept, block_idx: u64) -> Vec<u32> {
+    let (from, to) = k.part_range(block_idx)
+    let out = Vec.with_capacity<u32>(to - from)
+    for i in from..to { out.push(k.texels[i]) }
+    out
+}
+
 /// Splits an `rgb9e5` word into 4 smooth byte planes matching `kept.rs::split` bit-for-bit.
 @inline
 priv fn split_rgb9e5(t: u32) -> [u8; 4] {
@@ -804,7 +837,7 @@ pub fn Kept.write(k: Kept) -> Vec<u8> {
         }
     }
 
-    let compressed = std.compress.deflate.deflate_level(body.view_of(), 6u8)
+    let compressed = pe_codec.asset_deflate(body.view_of(), 6u8)
     let out = Vec.with_capacity<u8>(12u64 + head_bytes.len() + compressed.len())
     for i in 0u64..8u64 { out.push(MAGIC_KEPT[i]) }
     push_u32_le(mut out, head_bytes.len().to_u32())

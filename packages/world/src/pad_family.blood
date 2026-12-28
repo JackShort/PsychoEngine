@@ -1,0 +1,116 @@
+namespace world
+
+priv fn pad_hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    .None
+}
+
+/// The makes whose buttons have names of their own (`origin/main:crates/render/src/input/family.rs`).
+@derive(Copy, Eq, Show)
+pub enum PadFamily {
+    /// A maker nobody knows. Most of them copy the letters of an Xbox controller.
+    Other
+    Xbox
+    PlayStation
+    /// The PlayStation 5 controller, which has Create instead of Share.
+    DualSense
+    Nintendo
+}
+
+/// From USB vendor/product IDs.
+pub fn PadFamily.made(vendor: u16, product: u16) -> Option<PadFamily> {
+    if vendor == 0x054cu16 {
+        if product == 0x0ce6u16 || product == 0x0df2u16 { return .Some(.DualSense) }
+        return .Some(.PlayStation)
+    }
+    if vendor == 0x057eu16 { return .Some(.Nintendo) }
+    if vendor == 0x045eu16 { return .Some(.Xbox) }
+    .None
+}
+
+priv fn parse_hex_u16_prefix(s: str) -> Option<u16> {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8) { i += 1u64 }
+    let start = i
+    let val: u32 = 0u32
+    let digits: u64 = 0u64
+    while i < b.len() {
+        let .Some(d) = pad_hex_digit(b[i]) else { break }
+        if digits >= 4u64 { return .None }
+        val = (val << 4u32) | d.to_u32()
+        digits += 1u64
+        i += 1u64
+    }
+    if i == start { .None } else { .Some(val.to_u16()) }
+}
+
+priv fn hex_after_key(lower: str, key: str) -> Option<u16> {
+    let at = std.text.find(lower, key) catch { _ => return .None }
+    let b: [u8] = lower
+    let from = at + key.len()
+    if from >= b.len() { return .None }
+    parse_hex_u16_prefix(std.text.from_utf8_lossy(b[from..b.len()]))
+}
+
+/// Identifies controller family from the device name (exact port of `family.rs::Family::of`).
+pub fn PadFamily.of(id: str) -> PadFamily {
+    let lower = std.text.lower(id)
+    let vp: Option<(u16, u16)> = match (hex_after_key(lower, "vendor:"), hex_after_key(lower, "product:")) {
+        (.Some(v), .Some(p)) => .Some((v, p))
+        _ => {
+            let parts = lower.split("-")
+            if parts.len() >= 2u64 {
+                match (parse_hex_u16_prefix(parts[0u64]), parse_hex_u16_prefix(parts[1u64])) {
+                    (.Some(v), .Some(p)) => .Some((v, p))
+                    _ => .None
+                }
+            } else { .None }
+        }
+    }
+    if vp is .Some((v, p)) {
+        if PadFamily.made(v, p) is .Some(known) { return known }
+    }
+    if lower.contains("dualsense") || lower.contains("ps5") || lower.contains("playstation 5") { return .DualSense }
+    if lower.contains("dualshock") || lower.contains("ps4") || lower.contains("ps3") || lower.contains("playstation") || lower.contains("sony") { return .PlayStation }
+    if lower.contains("nintendo") || lower.contains("switch pro") || lower.contains("joy-con") { return .Nintendo }
+    if lower.contains("xbox") || lower.contains("x-box") || lower.contains("xinput") { return .Xbox }
+    .Other
+}
+
+/// The word that a game/UI reads for this controller family.
+pub fn PadFamily.name(f: PadFamily) -> str {
+    match f {
+        .Other => "other"
+        .Xbox => "xbox"
+        .PlayStation | .DualSense => "playstation"
+        .Nintendo => "nintendo"
+    }
+}
+
+/// The 16 standard-layout button labels for this controller make.
+pub fn PadFamily.buttons(f: PadFamily) -> [str; 16] {
+    match f {
+        .Other | .Xbox => ["A", "B", "X", "Y", "LB", "RB", "LT", "RT", "Back", "Start", "LS", "RS", "D-pad up", "D-pad down", "D-pad left", "D-pad right"]
+        .PlayStation => ["Cross", "Circle", "Square", "Triangle", "L1", "R1", "L2", "R2", "Share", "Options", "L3", "R3", "D-pad up", "D-pad down", "D-pad left", "D-pad right"]
+        .DualSense => ["Cross", "Circle", "Square", "Triangle", "L1", "R1", "L2", "R2", "Create", "Options", "L3", "R3", "D-pad up", "D-pad down", "D-pad left", "D-pad right"]
+        .Nintendo => ["B", "A", "Y", "X", "L", "R", "ZL", "ZR", "Minus", "Plus", "LS", "RS", "D-pad up", "D-pad down", "D-pad left", "D-pad right"]
+    }
+}
+
+/// JSON description `{"family":"...","buttons":[...]}` matching `family.rs::Family::describe`.
+pub fn PadFamily.describe_json(f: PadFamily) -> str {
+    let jb = JsonBuf.with_capacity(256u64)
+    jb.push_raw("{\"family\":")
+    jb.push_str(f.name())
+    jb.push_raw(",\"buttons\":[")
+    let btns = f.buttons()
+    for i in 0u64..16u64 {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_str(btns[i])
+    }
+    jb.push_raw("]}")
+    jb.into_str()
+}

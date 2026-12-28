@@ -1,0 +1,894 @@
+/// Real Apple M2 Max Metal / Vulkan / DX12 GPU integration tests for the real WGSL
+/// Path Tracer (`path_capture.wgsl`, `path_trace.wgsl`, `path_show.wgsl`, `path_clean.wgsl`,
+/// `surface_views.wgsl`) AND real WGSL Light Baker (`path_bake.wgsl`: `path_bake`, `path_air`,
+/// `path_mirror`) executed directly on hardware `wgpu` with `validation_errors == 0`.
+namespace pe_player_desktop
+
+priv fn pt_test_luma(c: [f64; 3]) -> f64 {
+    0.2126 * c[0u64] + 0.7152 * c[1u64] + 0.0722 * c[2u64]
+}
+
+priv fn pt_test_project(eye: [f32; 3], tgt: [f32; 3], fov: f32, w: u32, h: u32, pt: [f32; 3]) -> [f32; 2] {
+    let e = pe_math.Vec3.from_array(eye)
+    let t = pe_math.Vec3.from_array(tgt)
+    let p = pe_math.Vec3.from_array(pt)
+    let ahead = t.sub(e).normalize()
+    let right = ahead.cross(pe_math.Vec3.unit_y()).normalize()
+    let up = right.cross(ahead)
+    let to = p.sub(e)
+    let far = to.dot(ahead)
+    let tall = std.f32.tan(fov * (std.f32.PI / 360.0f32))
+    let asp = w.to_f32() / h.to_f32()
+    [0.5f32 + to.dot(right) / (2.0f32 * far * tall * asp), 0.5f32 - to.dot(up) / (2.0f32 * far * tall)]
+}
+
+priv fn pt_test_scene_json(entities: [str]) -> str {
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_str("{\"schema\":1,\"scene\":\"main\",\"entities\":[")
+    for i in 0u64..entities.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str(entities[i])
+    }
+    b.push_str("]}")
+    b.into_str_lossy()
+}
+
+priv fn pt_test_write_project(dir: str, game_json: str, scene_json: str) -> Result<(), str> needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("${dir}/scenes") catch { _ => return .Err("mkdir scenes failed") }
+    std.sys.Fs.make_dir_all("${dir}/scripts") catch { _ => return .Err("mkdir scripts failed") }
+    let script_src = "@deterministic\npub fn step(state: str, input: str) -> Result<str, str> {\n    let _ = input\n    .Ok(state)\n}\n"
+    std.sys.Fs.write("${dir}/game.json", std.bytes.of_str(game_json)) catch { _ => return .Err("write game.json failed") }
+    std.sys.Fs.write("${dir}/scenes/main.scene.json", std.bytes.of_str(scene_json)) catch { _ => return .Err("write scene failed") }
+    std.sys.Fs.write("${dir}/scripts/game.venom", std.bytes.of_str(script_src)) catch { _ => return .Err("write script failed") }
+    .Ok(())
+}
+
+priv fn pt_test_render_direct(
+    mut backend: NativeGpuBackend,
+    proj_dir: str,
+    w: u32,
+    h: u32,
+    req: pe_render.PathTraceRequest,
+    extra_passes: [str],
+) -> Result<GpuPathTraceOutput, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    let read = read_folder(proj_dir)
+    let proj = move read.project
+    let (pic, limits, _lacks) = opening_picture(proj_dir, proj, backend, w, h)
+    let air = pe_render.FirstAir.of(proj, backend.largest_binding(), false)
+    gpu_path_trace_scene(mut backend, pic, proj, .None, limits, move air, req, extra_passes, .None)
+}
+
+test "gpu_path_tracer_furnace_metal_gpu" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+    } {
+        let wdir = "/tmp/pe-test-gpu-pt-furnace"
+        let _ = try std.sys.Fs.remove_tree(wdir)
+        defer { let _ = try std.sys.Fs.remove_tree(wdir) }
+
+        let game_json = "{\"schema\":1,\"id\":\"pt-furnace\",\"name\":\"Furnace\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"environment\":{\"sun\":[-0.4,0.8,0.3],\"sunStrength\":0,\"sky\":{\"brightness\":0,\"ambient\":0},\"clouds\":0,\"fog\":0,\"vegetation\":0,\"wind\":0,\"exposure\":1},\"terrain\":{\"form\":\"void\",\"water\":\"dry\"}}"
+        let scene_json = pt_test_scene_json([
+            "{\"id\":\"camera\",\"name\":\"Cam\",\"components\":{\"Transform\":{\"translation\":[0,2,3.6]},\"Camera\":{\"target\":[0,2,0],\"fov\":60}}}",
+            "{\"id\":\"floor\",\"name\":\"f\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[8,0.1,8],\"color\":\"#808080\",\"roughness\":1,\"emission\":1}}}",
+            "{\"id\":\"roof\",\"name\":\"r\",\"components\":{\"Transform\":{\"translation\":[0,4,0]},\"Visual\":{\"kind\":\"box\",\"size\":[8,0.1,8],\"color\":\"#808080\",\"roughness\":1,\"emission\":1}}}",
+            "{\"id\":\"north\",\"name\":\"n\",\"components\":{\"Transform\":{\"translation\":[0,2,-4]},\"Visual\":{\"kind\":\"box\",\"size\":[8,4,0.1],\"color\":\"#808080\",\"roughness\":1,\"emission\":1}}}",
+            "{\"id\":\"south\",\"name\":\"s\",\"components\":{\"Transform\":{\"translation\":[0,2,4]},\"Visual\":{\"kind\":\"box\",\"size\":[8,4,0.1],\"color\":\"#808080\",\"roughness\":1,\"emission\":1}}}",
+            "{\"id\":\"west\",\"name\":\"w\",\"components\":{\"Transform\":{\"translation\":[-4,2,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.1,4,8],\"color\":\"#808080\",\"roughness\":1,\"emission\":1}}}",
+            "{\"id\":\"east\",\"name\":\"e\",\"components\":{\"Transform\":{\"translation\":[4,2,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.1,4,8],\"color\":\"#808080\",\"roughness\":1,\"emission\":1}}}",
+            "{\"id\":\"plain\",\"name\":\"plain\",\"components\":{\"Transform\":{\"translation\":[-1.8,2,0]},\"Visual\":{\"kind\":\"sphere\",\"size\":[1,1,1],\"color\":\"#ffffff\",\"roughness\":1,\"metallic\":0}}}",
+            "{\"id\":\"metal\",\"name\":\"metal\",\"components\":{\"Transform\":{\"translation\":[-0.6,2,0]},\"Visual\":{\"kind\":\"sphere\",\"size\":[1,1,1],\"color\":\"#ffffff\",\"roughness\":0.5,\"metallic\":1}}}",
+            "{\"id\":\"mirror\",\"name\":\"mirror\",\"components\":{\"Transform\":{\"translation\":[0.6,2,0]},\"Visual\":{\"kind\":\"sphere\",\"size\":[1,1,1],\"color\":\"#ffffff\",\"roughness\":0.05,\"metallic\":1}}}",
+            "{\"id\":\"glass\",\"name\":\"glass\",\"components\":{\"Transform\":{\"translation\":[1.8,2,0]},\"Visual\":{\"kind\":\"sphere\",\"size\":[1,1,1],\"color\":\"#ffffff\",\"shading\":{\"family\":\"glass\",\"weight\":1,\"roughness\":0,\"ior\":1.5}}}}",
+        ])
+        assert pt_test_write_project(wdir, game_json, scene_json) is .Ok(_)
+
+        let w = 192u32; let h = 108u32
+        let backend = NativeGpuBackend.open_headless(w, h, .None)
+        defer { backend.close() }
+        assert backend.has_wgpu_native && backend.wgpu_ctx != 0u64
+
+        let eye: [f32; 3] = [0.0f32, 2.0f32, 3.6f32]
+        let tgt: [f32; 3] = [0.0f32, 2.0f32, 0.0f32]
+        let uv_pts: [[f32; 2]; 5] = [
+            pt_test_project(eye, tgt, 60.0f32, w, h, [0.0f32, 3.3f32, -3.9f32]),
+            pt_test_project(eye, tgt, 60.0f32, w, h, [-1.8f32, 2.0f32, 0.5f32]),
+            pt_test_project(eye, tgt, 60.0f32, w, h, [-0.6f32, 2.0f32, 0.5f32]),
+            pt_test_project(eye, tgt, 60.0f32, w, h, [0.6f32, 2.0f32, 0.5f32]),
+            pt_test_project(eye, tgt, 60.0f32, w, h, [1.8f32, 2.0f32, 0.5f32]),
+        ]
+        let req = pe_render.PathTraceRequest {
+            core: pe_render.PathTraceOptions { samples: 128u32, bounces: 16u32, seed: 3u32, ..pe_render.PathTraceOptions {} }
+            ..pe_render.PathTraceRequest {}
+        }
+        let .Ok(out) = pt_test_render_direct(mut backend, wdir, w, h, req, []) else {
+            std.sys.Stdio.eprintln("furnace GPU render failed")
+            assert false
+            return
+        }
+        assert out.validation_errors == 0u32
+        assert out.compute_dispatches > 10u32
+        assert out.triangles > 100u32
+        assert out.solid_glass > 0u64
+        assert out.rgba.len() == w.to_u64() * h.to_u64() * 4u64
+
+        let pts = pe_render.sample_path_points(out.sums.view_of(), [w, h], out.samples, uv_pts)
+        let wall_l = pt_test_luma(pts[0u64].rgb)
+        let plain_l = pt_test_luma(pts[1u64].rgb)
+        let metal_l = pt_test_luma(pts[2u64].rgb)
+        let mirror_l = pt_test_luma(pts[3u64].rgb)
+        let glass_l = pt_test_luma(pts[4u64].rgb)
+        std.sys.Stdio.eprintln(
+            "[gpu_path_tracer_furnace] adapter=${backend.gpu_adapter} trace_ms=${out.trace_ms} dispatches=${out.compute_dispatches} tris=${out.triangles} solid_glass=${out.solid_glass} wall=${wall_l} plain=${plain_l / wall_l} metal=${metal_l / wall_l} mirror=${mirror_l / wall_l} glass=${glass_l / wall_l}",
+        )
+        assert wall_l > 0.1
+        assert std.f64.abs(plain_l / wall_l - 1.0) <= 0.04
+        assert std.f64.abs(metal_l / wall_l - 1.0) <= 0.04
+        assert std.f64.abs(mirror_l / wall_l - 1.0) <= 0.04
+        assert std.f64.abs(glass_l / wall_l - 1.0) <= 0.04
+    }
+}
+
+test "gpu_path_tracer_glass_pane_and_mirror_metal_gpu" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+    } {
+        let wdir = "/tmp/pe-test-gpu-pt-pane-mirror"
+        let _ = try std.sys.Fs.remove_tree(wdir)
+        defer { let _ = try std.sys.Fs.remove_tree(wdir) }
+
+        let game_json = "{\"schema\":1,\"id\":\"pt-pm\",\"name\":\"PM\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"environment\":{\"sun\":[-0.4,0.8,0.3],\"sunStrength\":0,\"sky\":{\"brightness\":0,\"ambient\":0},\"clouds\":0,\"fog\":0,\"vegetation\":0,\"wind\":0,\"exposure\":1},\"terrain\":{\"form\":\"void\",\"water\":\"dry\"}}"
+
+        // 1. Thin glass pane: glowing white wall behind thin box (size=[3,3,0.1]) -> through / open == 0.96 / 1.04
+        let pane_dir = "${wdir}/pane"
+        let pane_scene = pt_test_scene_json([
+            "{\"id\":\"camera\",\"name\":\"Cam\",\"components\":{\"Transform\":{\"translation\":[0,2,6]},\"Camera\":{\"target\":[0,2,0],\"fov\":45}}}",
+            "{\"id\":\"wall\",\"name\":\"Wall\",\"components\":{\"Transform\":{\"translation\":[0,2,-0.5]},\"Visual\":{\"kind\":\"box\",\"size\":[8,5,0.1],\"color\":\"#ffffff\",\"roughness\":1,\"emission\":2}}}",
+            "{\"id\":\"pane\",\"name\":\"Pane\",\"components\":{\"Transform\":{\"translation\":[1.5,2,1.5]},\"Visual\":{\"kind\":\"box\",\"size\":[3,3,0.1],\"color\":\"#ffffff\",\"shading\":{\"family\":\"glass\",\"weight\":1,\"roughness\":0,\"ior\":1.5}}}}",
+        ])
+        assert pt_test_write_project(pane_dir, game_json, pane_scene) is .Ok(_)
+
+        let w = 160u32; let h = 90u32
+        let backend = NativeGpuBackend.open_headless(w, h, .None)
+        defer { backend.close() }
+        assert backend.has_wgpu_native && backend.wgpu_ctx != 0u64
+
+        let p_req = pe_render.PathTraceRequest {
+            core: pe_render.PathTraceOptions { samples: 128u32, bounces: 0u32, seed: 5u32, ..pe_render.PathTraceOptions {} }
+            ..pe_render.PathTraceRequest {}
+        }
+        let .Ok(p_out) = pt_test_render_direct(mut backend, pane_dir, w, h, p_req, []) else {
+            assert false; return
+        }
+        assert p_out.validation_errors == 0u32
+        assert p_out.compute_dispatches > 0u32
+        assert p_out.pane_faces > 0u64
+        let p_uv: [[f32; 2]; 2] = [
+            pt_test_project([0.0f32, 2.0f32, 6.0f32], [0.0f32, 2.0f32, 0.0f32], 45.0f32, w, h, [-1.5f32, 2.0f32, 0.0f32]),
+            pt_test_project([0.0f32, 2.0f32, 6.0f32], [0.0f32, 2.0f32, 0.0f32], 45.0f32, w, h, [1.5f32, 2.0f32, 0.0f32]),
+        ]
+        let p_pts = pe_render.sample_path_points(p_out.sums.view_of(), [w, h], p_out.samples, p_uv)
+        let ratio = pt_test_luma(p_pts[1u64].rgb) / pe_math.f64_max(pt_test_luma(p_pts[0u64].rgb), 1.0e-6)
+        let wanted_pane: f64 = 0.96 / 1.04
+        std.sys.Stdio.eprintln(
+            "[gpu_path_tracer_pane] trace_ms=${p_out.trace_ms} pane_faces=${p_out.pane_faces} ratio=${ratio} wanted=${wanted_pane}",
+        )
+        assert std.f64.abs(ratio / wanted_pane - 1.0) <= 0.025
+
+        // 2. Smooth mirror reflecting red & blue glowing panels with bounces=1 vs direct view with bounces=0
+        let mir_dir = "${wdir}/mirror"
+        let mir_scene = pt_test_scene_json([
+            "{\"id\":\"camera\",\"name\":\"Cam\",\"components\":{\"Transform\":{\"translation\":[0,1.5,1.2]},\"Camera\":{\"target\":[0,1.5,0],\"fov\":50}}}",
+            "{\"id\":\"mirror\",\"name\":\"Mirror\",\"components\":{\"Transform\":{\"translation\":[0,1.5,0]},\"Visual\":{\"kind\":\"box\",\"size\":[4,3,0.1],\"color\":\"#ffffff\",\"roughness\":0,\"metallic\":1}}}",
+            "{\"id\":\"red_panel\",\"name\":\"Red\",\"components\":{\"Transform\":{\"translation\":[-0.8,1.5,3]},\"Visual\":{\"kind\":\"box\",\"size\":[1.2,2,0.1],\"color\":\"#ff2020\",\"roughness\":1,\"emission\":2}}}",
+            "{\"id\":\"blue_panel\",\"name\":\"Blue\",\"components\":{\"Transform\":{\"translation\":[0.8,1.5,3]},\"Visual\":{\"kind\":\"box\",\"size\":[1.2,2,0.1],\"color\":\"#2040ff\",\"roughness\":1,\"emission\":2}}}",
+        ])
+        assert pt_test_write_project(mir_dir, game_json, mir_scene) is .Ok(_)
+        let m_req = pe_render.PathTraceRequest {
+            core: pe_render.PathTraceOptions { samples: 64u32, bounces: 1u32, seed: 7u32, ..pe_render.PathTraceOptions {} }
+            ..pe_render.PathTraceRequest {}
+        }
+        let .Ok(m_out) = pt_test_render_direct(mut backend, mir_dir, w, h, m_req, []) else {
+            assert false; return
+        }
+        assert m_out.validation_errors == 0u32
+        assert m_out.compute_dispatches > 0u32
+        let m_uv: [[f32; 2]; 2] = [[0.34f32, 0.5f32], [0.66f32, 0.5f32]]
+        let m_pts = pe_render.sample_path_points(m_out.sums.view_of(), [w, h], m_out.samples, m_uv)
+        let left_rgb = m_pts[0u64].rgb
+        let right_rgb = m_pts[1u64].rgb
+        std.sys.Stdio.eprintln(
+            "[gpu_path_tracer_mirror] trace_ms=${m_out.trace_ms} left=(${left_rgb[0u64]},${left_rgb[1u64]},${left_rgb[2u64]}) right=(${right_rgb[0u64]},${right_rgb[1u64]},${right_rgb[2u64]})",
+        )
+        assert left_rgb[0u64] > 0.5 && left_rgb[0u64] > 4.0 * left_rgb[2u64]
+        assert right_rgb[2u64] > 0.5 && right_rgb[2u64] > 4.0 * right_rgb[0u64]
+    }
+}
+
+test "gpu_path_tracer_denoiser_noise_passes_and_views_metal_gpu" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+    } {
+        let wdir = "/tmp/pe-test-gpu-pt-denoise-views"
+        let _ = try std.sys.Fs.remove_tree(wdir)
+        defer { let _ = try std.sys.Fs.remove_tree(wdir) }
+
+        let game_json = "{\"schema\":1,\"id\":\"pt-dn\",\"name\":\"DN\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"environment\":{\"sun\":[-0.4,0.8,0.3],\"sunStrength\":0,\"sky\":{\"brightness\":0,\"ambient\":0},\"clouds\":0,\"fog\":0,\"vegetation\":0,\"wind\":0,\"exposure\":1},\"terrain\":{\"form\":\"void\",\"water\":\"dry\"}}"
+        let scene_json = pt_test_scene_json([
+            "{\"id\":\"camera\",\"name\":\"Cam\",\"components\":{\"Transform\":{\"translation\":[0,2,4.5]},\"Camera\":{\"target\":[0,1.5,0],\"fov\":55}}}",
+            "{\"id\":\"floor\",\"name\":\"f\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[8,0.2,8],\"color\":\"#d0d0d0\",\"roughness\":0.9}}}",
+            "{\"id\":\"back\",\"name\":\"b\",\"components\":{\"Transform\":{\"translation\":[0,2,-3]},\"Visual\":{\"kind\":\"box\",\"size\":[8,4,0.2],\"color\":\"#d0d0d0\",\"roughness\":0.9}}}",
+            "{\"id\":\"left\",\"name\":\"l\",\"components\":{\"Transform\":{\"translation\":[-3,2,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.2,4,8],\"color\":\"#c03020\",\"roughness\":0.9}}}",
+            "{\"id\":\"right\",\"name\":\"r\",\"components\":{\"Transform\":{\"translation\":[3,2,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.2,4,8],\"color\":\"#20a030\",\"roughness\":0.9}}}",
+            "{\"id\":\"ball\",\"name\":\"ball\",\"components\":{\"Transform\":{\"translation\":[0,1,0]},\"Visual\":{\"kind\":\"sphere\",\"size\":[1.4,1.4,1.4],\"color\":\"#e8c860\",\"roughness\":0.4,\"metallic\":0.3}}}",
+            "{\"id\":\"lamp\",\"name\":\"lamp\",\"components\":{\"Transform\":{\"translation\":[0,3.2,0.5]},\"Light\":{\"color\":\"#fff4e0\",\"lumens\":2400,\"radius\":12}}}",
+        ])
+        assert pt_test_write_project(wdir, game_json, scene_json) is .Ok(_)
+
+        let w = 160u32; let h = 90u32
+        let backend = NativeGpuBackend.open_headless(w, h, .None)
+        defer { backend.close() }
+
+        let extra: [str; 8] = ["color", "direct", "indirect", "emission", "albedo", "normals", "position", "sight"]
+        let req_plain = pe_render.PathTraceRequest {
+            core: pe_render.PathTraceOptions { samples: 32u32, bounces: 4u32, seed: 42u32, denoise: false, ..pe_render.PathTraceOptions {} }
+            ..pe_render.PathTraceRequest {}
+        }
+        let req_clean = pe_render.PathTraceRequest {
+            core: pe_render.PathTraceOptions { samples: 32u32, bounces: 4u32, seed: 42u32, denoise: true, ..pe_render.PathTraceOptions {} }
+            ..pe_render.PathTraceRequest {}
+        }
+        let .Ok(out_plain) = pt_test_render_direct(mut backend, wdir, w, h, req_plain, extra) else { assert false; return }
+        let .Ok(out_clean) = pt_test_render_direct(mut backend, wdir, w, h, req_clean, extra) else { assert false; return }
+
+        assert out_plain.validation_errors == 0u32 && out_clean.validation_errors == 0u32
+        assert out_plain.compute_dispatches > 0u32 && out_clean.compute_dispatches > out_plain.compute_dispatches
+        assert !out_plain.denoised && out_clean.denoised && out_clean.denoise_ms > 0.0
+        assert out_clean.noise is .Some(_)
+        match out_clean.noise {
+            .Some(nv) => {
+                std.sys.Stdio.eprintln(
+                    "[gpu_path_tracer_denoise] trace_ms=${out_clean.trace_ms} denoise_ms=${out_clean.denoise_ms} noise=${nv} gpu_views=${out_clean.gpu_views.len()}",
+                )
+                assert nv > 0.0 && nv < 2.0
+            }
+            .None => assert false
+        }
+
+        // Unfiltered linear sample points MUST be identical between denoise=false and denoise=true (`path_tracer.py:317`)
+        let uv_c: [[f32; 2]; 2] = [[0.5f32, 0.5f32], [0.25f32, 0.7f32]]
+        let pts_p = pe_render.sample_path_points(out_plain.sums.view_of(), [w, h], out_plain.samples, uv_c)
+        let pts_c = pe_render.sample_path_points(out_clean.sums.view_of(), [w, h], out_clean.samples, uv_c)
+        for k in 0u64..2u64 {
+            for ch in 0u64..3u64 {
+                assert std.f64.abs(pts_p[k].rgb[ch] - pts_c[k].rgb[ch]) < 1.0e-5
+            }
+        }
+
+        // Verify light part decomposition: direct + indirect + emission == sums
+        let n_px = w.to_u64() * h.to_u64()
+        assert out_clean.direct.len() == n_px && out_clean.indirect.len() == n_px && out_clean.emission.len() == n_px
+        let max_part_err = 0.0f32
+        let sum_ind = 0.0f64
+        for p in 0u64..n_px {
+            for ch in 0u64..3u64 {
+                let tot = out_clean.sums[p][ch]
+                let rec = out_clean.direct[p][ch] + out_clean.indirect[p][ch] + out_clean.emission[p][ch]
+                let err = std.f32.abs(tot - rec)
+                if err > max_part_err { max_part_err = err }
+                sum_ind += out_clean.indirect[p][ch].to_f64()
+            }
+        }
+        assert max_part_err < 1.0e-3f32
+        assert sum_ind > 1.0
+
+        // Verify denoised RGBA differs from raw noisy RGBA (denoiser modified the output!)
+        let rgba_diff: u64 = 0u64
+        for i in 0u64..out_clean.rgba.len() {
+            let a = out_plain.rgba[i].to_i32()
+            let b = out_clean.rgba[i].to_i32()
+            rgba_diff += (if a >= b { a - b } else { b - a }).to_u64()
+        }
+        assert rgba_diff > 100u64
+
+        // Verify real GPU `pt_view` surface view readbacks (`albedo`, `normals`, `position`, `sight`)
+        assert out_clean.gpu_views.len() == 4u64
+        let got_norm = false
+        for vi in 0u64..out_clean.gpu_views.len() {
+            let (vn, raw) = out_clean.gpu_views[vi]
+            assert raw.len() == n_px * 16u64
+            if vn == "normals" {
+                let v4 = pe_render.gpu_pt_bytes_to_vec4f(raw.view_of())
+                let center = v4[(h.to_u64() / 2u64) * w.to_u64() + (w.to_u64() / 2u64)]
+                let nlen = std.f32.sqrt(center[0u64] * center[0u64] + center[1u64] * center[1u64] + center[2u64] * center[2u64])
+                assert nlen > 0.9f32 && nlen < 1.1f32
+                got_norm = true
+            }
+        }
+        assert got_norm
+    }
+}
+
+test "gpu_path_tracer_light_bake_surface_air_mirror_metal_gpu" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+    } {
+        let wdir = "/tmp/pe-test-gpu-pt-light-bake"
+        let _ = try std.sys.Fs.remove_tree(wdir)
+        defer { let _ = try std.sys.Fs.remove_tree(wdir) }
+        let pdir = "${wdir}/project"
+        let scratch = "${wdir}/scratch"
+        std.sys.Fs.make_dir_all(scratch) catch { _ => { assert false; return } }
+
+        let game_json = "{\"schema\":1,\"id\":\"gpu-bake\",\"name\":\"GpuBake\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"environment\":{\"sun\":[-0.4,0.8,0.3],\"sunStrength\":2.0,\"sky\":{\"brightness\":0.8,\"ambient\":0.25},\"clouds\":0,\"fog\":0,\"vegetation\":0,\"wind\":0,\"exposure\":1,\"reflectionProbes\":[{\"id\":\"room\",\"center\":[0,1.6,0],\"halfExtents\":[3,1.5,3],\"capture\":[0.2,1.5,0.4],\"fade\":0.05}]},\"terrain\":{\"form\":\"void\",\"water\":\"dry\"}}"
+        let scene_json = pt_test_scene_json([
+            "{\"id\":\"camera\",\"name\":\"Cam\",\"components\":{\"Transform\":{\"translation\":[0,1.7,2.4]},\"Camera\":{\"target\":[0,1.1,-2],\"fov\":70}}}",
+            "{\"id\":\"floor\",\"name\":\"floor\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[6,0.2,6],\"color\":\"#dcdcdc\",\"roughness\":0.9}}}",
+            "{\"id\":\"roof\",\"name\":\"roof\",\"components\":{\"Transform\":{\"translation\":[0,3.2,0]},\"Visual\":{\"kind\":\"box\",\"size\":[6,0.2,6],\"color\":\"#e0e0e0\",\"roughness\":0.9}}}",
+            "{\"id\":\"west\",\"name\":\"west\",\"components\":{\"Transform\":{\"translation\":[-3,1.6,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.2,3.2,6],\"color\":\"#c82820\",\"roughness\":0.9}}}",
+            "{\"id\":\"east\",\"name\":\"east\",\"components\":{\"Transform\":{\"translation\":[3,1.6,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.2,3.2,6],\"color\":\"#24a832\",\"roughness\":0.9}}}",
+            "{\"id\":\"north\",\"name\":\"north\",\"components\":{\"Transform\":{\"translation\":[0,1.6,-3]},\"Visual\":{\"kind\":\"box\",\"size\":[6,3.2,0.2],\"color\":\"#dcdcdc\",\"roughness\":0.9}}}",
+            "{\"id\":\"lamp\",\"name\":\"lamp\",\"components\":{\"Transform\":{\"translation\":[0,2.7,0]},\"Light\":{\"color\":\"#ffeedd\",\"lumens\":3000,\"radius\":14}}}",
+            "{\"id\":\"ball\",\"name\":\"ball\",\"components\":{\"Transform\":{\"translation\":[0,0.6,0.5]},\"Visual\":{\"kind\":\"sphere\",\"size\":[0.6,0.6,0.6],\"color\":\"#ffffff\",\"roughness\":0.5},\"Driver\":{}}}",
+        ])
+        assert pt_test_write_project(pdir, game_json, scene_json) is .Ok(_)
+
+        let read = read_folder(pdir)
+        let proj = move read.project
+        let ask = pe_light_baker.Ask { texels_per_meter: 4.0f32, ..pe_light_baker.Ask.default() }
+        let trace = pe_light_baker.TraceOptions {
+            samples: 32u32, bounces: 4u32, seed: 7u32, probe_spacing: 1.0f32, reflection_edge: 16u32,
+            ..pe_light_baker.TraceOptions.default()
+        }
+        let .Ok(bake_scene) = pe_light_baker.extract_bake_scene(
+            proj, read.library, pe_codec.SortedMap.new<art.ModelFile>(), pe_codec.SortedMap.new<bool>(), .None, ask,
+        ) else {
+            assert false; return
+        }
+        let .Ok(session) = try pe_light_baker.SceneBakeSession.start(
+            move bake_scene, pe_codec.SortedMap.new<str>(), "light-main", .None, ask, trace,
+            .None, 32u64 * 1024u64 * 1024u64, 1.0f32, .None,
+        ) else {
+            assert false; return
+        }
+
+        // Write `GBS1` scene binary and initialize warm GPU light baker host (`path_bake.wgsl` on Metal!)
+        let scene_bin = "${scratch}/scene.gbs1"
+        let scene_bytes = pe_light_baker.encode_bake_scene_bin(session.scene)
+        assert (try std.sys.Fs.write(scene_bin, scene_bytes)).is_ok()
+
+        let backend = NativeGpuBackend.open_headless(64u32, 64u32, .None)
+        defer { backend.close() }
+        assert backend.has_wgpu_native && backend.wgpu_ctx != 0u64
+
+        let .Ok(host) = gpu_bake_host_init(mut backend, pdir, scene_bin) else {
+            std.sys.Stdio.eprintln("gpu_bake_host_init failed")
+            assert false; return
+        }
+        defer { gpu_bake_host_close(host) }
+
+        let surface_chunks = 0u32
+        let air_chunks = 0u32
+        let mirror_chunks = 0u32
+        let total_gpu_ms = 0.0
+        let total_val_errs = 0u32
+        let chunk_idx = 0u64
+
+        loop {
+            let chunk = session.next_gpu_work(2048u64)
+            let step_res: pe_light_baker.BakeStepResult = match move chunk {
+                .StepReady { step } => move step
+                .Surface { part_index: _, place: _, is_probe: _, samples, bounces, seed, clamp, rows, item_count } => {
+                    let ip = "${scratch}/in_${chunk_idx}.bin"
+                    let op = "${scratch}/out_${chunk_idx}.bin"
+                    assert (try std.sys.Fs.write(ip, pe_light_baker.encode_gpu_f32_bin(rows.view_of()))).is_ok()
+                    let .Ok((ms, ve)) = gpu_bake_host_dispatch_chunk(mut host, "surface", ip, op, item_count, samples, bounces, seed, clamp ?? 0.0f32, 0.0f32) else {
+                        assert false; return
+                    }
+                    total_gpu_ms += ms; total_val_errs += ve; surface_chunks += 1u32
+                    let out_raw = std.sys.Fs.read(op) catch { _ => { assert false; return } }
+                    let .Ok(out_f) = pe_light_baker.decode_gpu_f32_bin(out_raw.view_of()) else { assert false; return }
+                    chunk_idx += 1u64
+                    session.absorb_gpu_work(out_f.view_of())
+                }
+                .Air { is_look: _, samples, bounces, seed, clamp, reach, rows, item_count } => {
+                    let ip = "${scratch}/in_${chunk_idx}.bin"
+                    let op = "${scratch}/out_${chunk_idx}.bin"
+                    assert (try std.sys.Fs.write(ip, pe_light_baker.encode_gpu_f32_bin(rows.view_of()))).is_ok()
+                    let .Ok((ms, ve)) = gpu_bake_host_dispatch_chunk(mut host, "air", ip, op, item_count, samples, bounces, seed, clamp ?? 0.0f32, reach) else {
+                        assert false; return
+                    }
+                    total_gpu_ms += ms; total_val_errs += ve; air_chunks += 1u32
+                    let out_raw = std.sys.Fs.read(op) catch { _ => { assert false; return } }
+                    let .Ok(out_f) = pe_light_baker.decode_gpu_f32_bin(out_raw.view_of()) else { assert false; return }
+                    chunk_idx += 1u64
+                    session.absorb_gpu_work(out_f.view_of())
+                }
+                .Mirror { vol_index: _, is_probe: _, samples, bounces, seed, clamp, rows, item_count } => {
+                    let ip = "${scratch}/in_${chunk_idx}.bin"
+                    let op = "${scratch}/out_${chunk_idx}.bin"
+                    assert (try std.sys.Fs.write(ip, pe_light_baker.encode_gpu_f32_bin(rows.view_of()))).is_ok()
+                    let .Ok((ms, ve)) = gpu_bake_host_dispatch_chunk(mut host, "mirror", ip, op, item_count, samples, bounces, seed, clamp ?? 0.0f32, 0.0f32) else {
+                        assert false; return
+                    }
+                    total_gpu_ms += ms; total_val_errs += ve; mirror_chunks += 1u32
+                    let out_raw = std.sys.Fs.read(op) catch { _ => { assert false; return } }
+                    let .Ok(out_f) = pe_light_baker.decode_gpu_f32_bin(out_raw.view_of()) else { assert false; return }
+                    chunk_idx += 1u64
+                    session.absorb_gpu_work(out_f.view_of())
+                }
+            }
+            if step_res is .AllDone { break }
+        }
+
+        assert total_val_errs == 0u32
+        assert surface_chunks > 0u32 && air_chunks > 0u32 && mirror_chunks > 0u32
+        assert host.total_dispatches > 0u64
+
+        let .Ok(done) = try session.finish(false) else {
+            assert false; return
+        }
+        assert done.kept.blocks.len() >= 5u64
+        assert done.kept.air is .Some(_)
+        assert done.kept.mirror is .Some(_)
+        if session.probes_inside is .Some(ins) {
+            if done.kept.air is .Some(a) {
+                assert ins * 3u64 < a.count()
+            }
+        }
+        let .Ok(unpacked) = try pe_light_baker.Kept.read(done.kept_bytes.view_of()) else {
+            assert false; return
+        }
+        // Verify positive GPU-traced radiance in surface lightmap, air probes, AND reflection cubemap!
+        let lm_nonzero = 0u64
+        for i in 0u64..unpacked.texels.len() { if unpacked.texels[i] != 0u32 { lm_nonzero += 1u64 } }
+        let pr_nonzero = 0u64
+        for i in 0u64..unpacked.probes.len() { if unpacked.probes[i] != 0u32 { pr_nonzero += 1u64 } }
+        let ref_nonzero = 0u64
+        for i in 0u64..unpacked.cubes.len() { if unpacked.cubes[i] != 0u32 { ref_nonzero += 1u64 } }
+        std.sys.Stdio.eprintln(
+            "[gpu_path_tracer_light_bake] adapter=${backend.gpu_adapter} gpu_ms=${total_gpu_ms} dispatches=${host.total_dispatches} chunks=(surf=${surface_chunks},air=${air_chunks},mir=${mirror_chunks}) parts=${done.kept.blocks.len()} lm_nz=${lm_nonzero} pr_nz=${pr_nonzero} ref_nz=${ref_nonzero}",
+        )
+        assert lm_nonzero > 100u64
+        assert pr_nonzero > 10u64
+        assert ref_nonzero > 100u64
+    }
+}
+
+test "gpu_path_tracer_preview_worker_controls_and_gaps" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+    } {
+        let wdir = "/tmp/pe-test-gpu-pt-controls"
+        let _ = try std.sys.Fs.remove_tree(wdir)
+        defer { let _ = try std.sys.Fs.remove_tree(wdir) }
+        let pdir = "${wdir}/project"
+
+        let game_json = "{\"schema\":1,\"id\":\"pt-ctrl\",\"name\":\"Ctrl\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"environment\":{\"sun\":[-0.4,0.8,0.3],\"sunStrength\":2,\"sky\":{\"brightness\":0.5,\"ambient\":0.2},\"clouds\":0,\"fog\":0,\"vegetation\":0,\"wind\":0,\"exposure\":1},\"terrain\":{\"form\":\"void\",\"water\":\"dry\"}}"
+        let scene_json = pt_test_scene_json([
+            "{\"id\":\"camera\",\"name\":\"Cam\",\"components\":{\"Transform\":{\"translation\":[0,2,5]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}}",
+            "{\"id\":\"floor\",\"name\":\"f\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[10,0.2,10],\"color\":\"#cccccc\",\"roughness\":0.8}}}",
+            "{\"id\":\"cube\",\"name\":\"c\",\"components\":{\"Transform\":{\"translation\":[0,1,0]},\"Visual\":{\"kind\":\"box\",\"size\":[1.4,1.4,1.4],\"color\":\"#e08030\",\"roughness\":0.5}}}",
+            "{\"id\":\"lamp\",\"name\":\"l\",\"components\":{\"Transform\":{\"translation\":[2,3.5,2]},\"Light\":{\"color\":\"#ffffff\",\"lumens\":3000,\"radius\":15}}}",
+            "{\"id\":\"steam\",\"name\":\"s\",\"components\":{\"Transform\":{\"translation\":[0,1,0]},\"Emitter\":{\"kind\":\"mist\",\"rate\":40,\"color\":\"#678baa\"}}}",
+        ])
+        assert pt_test_write_project(pdir, game_json, scene_json) is .Ok(_)
+
+        let sess = PreviewWorkerSession.open(wdir, 128u32, 72u32, .None)
+        defer { sess.close() }
+
+        // 1. Determinism (same seed -> identical PNG bytes; different seed -> different PNG bytes)
+        let (r1, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${pdir}\",\"resolution\":[128,72],\"pathTrace\":{\"samples\":12,\"bounces\":2,\"seed\":0},\"outputPng\":\"${wdir}/s1.png\"}")
+        let (r2, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${pdir}\",\"resolution\":[128,72],\"pathTrace\":{\"samples\":12,\"bounces\":2,\"seed\":0},\"outputPng\":\"${wdir}/s2.png\"}")
+        let (r3, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${pdir}\",\"resolution\":[128,72],\"pathTrace\":{\"samples\":12,\"bounces\":2,\"seed\":1},\"outputPng\":\"${wdir}/s3.png\"}")
+        assert r1.contains("\"ok\":true") && r2.contains("\"ok\":true") && r3.contains("\"ok\":true")
+        assert r1.contains("\"feature\":\"particles\"")
+        let b1 = std.sys.Fs.read("${wdir}/s1.png") catch { _ => { assert false; return } }
+        let b2 = std.sys.Fs.read("${wdir}/s2.png") catch { _ => { assert false; return } }
+        let b3 = std.sys.Fs.read("${wdir}/s3.png") catch { _ => { assert false; return } }
+        assert b1.len() == b2.len()
+        let same_12 = true
+        for i in 0u64..b1.len() { if b1[i] != b2[i] { same_12 = false; break } }
+        assert same_12
+        let same_13 = b1.len() == b3.len()
+        if same_13 {
+            for i in 0u64..b1.len() { if b1[i] != b3[i] { same_13 = false; break } }
+        }
+        assert !same_13
+
+        // 2. Noise target early stop (`done == "noise"`)
+        let (rn, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${pdir}\",\"resolution\":[96,54],\"pathTrace\":{\"samples\":512,\"bounces\":2,\"noise\":0.25},\"outputPng\":\"${wdir}/noise.png\"}")
+        assert rn.contains("\"ok\":true") && rn.contains("\"done\":\"noise\"")
+
+        // 3. Time limit early stop (`done == "time"`)
+        let (rt, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${pdir}\",\"resolution\":[96,54],\"pathTrace\":{\"samples\":65536,\"bounces\":2,\"timeLimit\":0.05},\"outputPng\":\"${wdir}/time.png\"}")
+        assert rt.contains("\"ok\":true") && rt.contains("\"done\":\"time\"")
+
+        // 4. Reject samples=0
+        let (r0, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${pdir}\",\"resolution\":[64,36],\"pathTrace\":{\"samples\":0}}")
+        assert r0.contains("\"ok\":false") && r0.contains("samples")
+        std.sys.Stdio.eprintln("[gpu_path_tracer_controls] determinism + noise + timeLimit + notTraced(particles) + samples=0 PASSED")
+    }
+}
+
+test "gpu_path_tracer_light_bake_json_ops_and_partial_rebake" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+    } {
+        let wdir = "/tmp/pe-test-gpu-pt-bake-json-partial"
+        let _ = try std.sys.Fs.remove_tree(wdir)
+        defer { let _ = try std.sys.Fs.remove_tree(wdir) }
+        let pdir = "${wdir}/project"
+        let scratch = "${wdir}/scratch"
+        std.sys.Fs.make_dir_all(scratch) catch { _ => { assert false; return } }
+
+        let game_json = "{\"schema\":1,\"id\":\"gpu-bake-p\",\"name\":\"GpuBakeP\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"environment\":{\"sun\":[-0.4,0.8,0.3],\"sunStrength\":2.0,\"sky\":{\"brightness\":0.6,\"ambient\":0.2},\"clouds\":0,\"fog\":0,\"vegetation\":0,\"wind\":0,\"exposure\":1},\"terrain\":{\"form\":\"void\",\"water\":\"dry\"}}"
+        let make_room = |stool_x: str| -> str {
+            pt_test_scene_json([
+                "{\"id\":\"camera\",\"name\":\"Cam\",\"components\":{\"Transform\":{\"translation\":[0,1.7,2.4]},\"Camera\":{\"target\":[0,1.1,-2],\"fov\":70}}}",
+                "{\"id\":\"floor\",\"name\":\"floor\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[12,0.2,12],\"color\":\"#dcdcdc\",\"roughness\":0.9}}}",
+                "{\"id\":\"far_wall\",\"name\":\"fw\",\"components\":{\"Transform\":{\"translation\":[-5.5,1.6,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.2,3.2,12],\"color\":\"#c82820\",\"roughness\":0.9}}}",
+                "{\"id\":\"near_wall\",\"name\":\"nw\",\"components\":{\"Transform\":{\"translation\":[5.5,1.6,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.2,3.2,12],\"color\":\"#24a832\",\"roughness\":0.9}}}",
+                "{\"id\":\"back_wall\",\"name\":\"bw\",\"components\":{\"Transform\":{\"translation\":[0,1.6,-5.5]},\"Visual\":{\"kind\":\"box\",\"size\":[12,3.2,0.2],\"color\":\"#dcdcdc\",\"roughness\":0.9}}}",
+                "{\"id\":\"stool\",\"name\":\"stool\",\"components\":{\"Transform\":{\"translation\":[${stool_x},0.35,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.6,0.5,0.6],\"color\":\"#a07040\",\"roughness\":0.8}}}",
+                "{\"id\":\"lamp\",\"name\":\"lamp\",\"components\":{\"Transform\":{\"translation\":[0,3.0,0]},\"Light\":{\"color\":\"#ffeedd\",\"lumens\":3000,\"radius\":18}}}",
+            ])
+        }
+        assert pt_test_write_project(pdir, game_json, make_room("4.2")) is .Ok(_)
+
+        let ask = pe_light_baker.Ask { texels_per_meter: 2.0f32, ..pe_light_baker.Ask.default() }
+        let trace = pe_light_baker.TraceOptions {
+            samples: 16u32, bounces: 3u32, seed: 11u32, probe_spacing: 2.0f32, reflection_edge: 16u32,
+            ..pe_light_baker.TraceOptions.default()
+        }
+
+        let sess = PreviewWorkerSession.open(wdir, 64u32, 64u32, .None)
+        defer { sess.close() }
+        let bake_host: Option<GpuBakeHostSession> = .None
+        defer { if bake_host is .Some(old) { gpu_bake_host_close(old) } }
+
+        let run_via_json_ops = |mut ss: PreviewWorkerSession, mut bh: Option<GpuBakeHostSession>, tag: str, move old_kept: Option<pe_light_baker.Kept>| -> (pe_light_baker.SceneBakeOutcome, u64, u64, u64) {
+            let rd = read_folder(pdir)
+            let .Ok(bs) = pe_light_baker.extract_bake_scene(
+                rd.project, rd.library, pe_codec.SortedMap.new<art.ModelFile>(), pe_codec.SortedMap.new<bool>(), .None, ask,
+            ) else { assert false; return (pe_light_baker.SceneBakeOutcome { kept: pe_light_baker.Kept.default(), kept_bytes: [], uv_sidecar_bytes: [], digest: "", report: .Null, report_without_transient: .Null, worst_png: .None }, 0u64, 0u64, 0u64) }
+            let .Ok(bsess) = try pe_light_baker.SceneBakeSession.start(
+                move bs, pe_codec.SortedMap.new<str>(), "light-main", .None, ask, trace,
+                move old_kept, 32u64 * 1024u64 * 1024u64, 1.0f32, .None,
+            ) else { assert false; return (pe_light_baker.SceneBakeOutcome { kept: pe_light_baker.Kept.default(), kept_bytes: [], uv_sidecar_bytes: [], digest: "", report: .Null, report_without_transient: .Null, worst_png: .None }, 0u64, 0u64, 0u64) }
+
+            let sbin = "${scratch}/scene_${tag}.gbs1"
+            assert (try std.sys.Fs.write(sbin, pe_light_baker.encode_bake_scene_bin(bsess.scene))).is_ok()
+            let (r_init, _) = pwe_dispatch_with_bake(mut ss, mut bh, "{\"op\":\"light-bake-init\",\"project\":\"${pdir}\",\"sceneBin\":\"${sbin}\"}")
+            assert r_init.contains("\"ok\":true") && r_init.contains("\"validationErrors\":0")
+
+            let cidx = 0u64
+            loop {
+                let step_res: pe_light_baker.BakeStepResult = match bsess.next_gpu_work(2048u64) {
+                    .StepReady { step } => move step
+                    .Surface { part_index: _, place: _, is_probe: _, samples, bounces, seed, clamp, rows, item_count } => {
+                        let ip = "${scratch}/${tag}_in_${cidx}.bin"
+                        let op = "${scratch}/${tag}_out_${cidx}.bin"
+                        assert (try std.sys.Fs.write(ip, pe_light_baker.encode_gpu_f32_bin(rows.view_of()))).is_ok()
+                        let cv = clamp ?? 0.0f32
+                        let (r_ch, _) = pwe_dispatch_with_bake(mut ss, mut bh, "{\"op\":\"light-bake-chunk\",\"kind\":\"surface\",\"inBin\":\"${ip}\",\"outBin\":\"${op}\",\"count\":${item_count},\"samples\":${samples},\"bounces\":${bounces},\"seed\":${seed},\"clamp\":${cv},\"reach\":0}")
+                        assert r_ch.contains("\"ok\":true") && r_ch.contains("\"validationErrors\":0")
+                        let raw = std.sys.Fs.read(op) catch { _ => Vec.new<u8>() }
+                        let .Ok(out_f) = pe_light_baker.decode_gpu_f32_bin(raw.view_of()) else { assert false; break }
+                        cidx += 1u64
+                        bsess.absorb_gpu_work(out_f.view_of())
+                    }
+                    .Air { is_look: _, samples, bounces, seed, clamp, reach, rows, item_count } => {
+                        let ip = "${scratch}/${tag}_in_${cidx}.bin"
+                        let op = "${scratch}/${tag}_out_${cidx}.bin"
+                        assert (try std.sys.Fs.write(ip, pe_light_baker.encode_gpu_f32_bin(rows.view_of()))).is_ok()
+                        let cv = clamp ?? 0.0f32
+                        let (r_ch, _) = pwe_dispatch_with_bake(mut ss, mut bh, "{\"op\":\"light-bake-chunk\",\"kind\":\"air\",\"inBin\":\"${ip}\",\"outBin\":\"${op}\",\"count\":${item_count},\"samples\":${samples},\"bounces\":${bounces},\"seed\":${seed},\"clamp\":${cv},\"reach\":${reach}}")
+                        assert r_ch.contains("\"ok\":true") && r_ch.contains("\"validationErrors\":0")
+                        let raw = std.sys.Fs.read(op) catch { _ => Vec.new<u8>() }
+                        let .Ok(out_f) = pe_light_baker.decode_gpu_f32_bin(raw.view_of()) else { assert false; break }
+                        cidx += 1u64
+                        bsess.absorb_gpu_work(out_f.view_of())
+                    }
+                    .Mirror { vol_index: _, is_probe: _, samples, bounces, seed, clamp, rows, item_count } => {
+                        let ip = "${scratch}/${tag}_in_${cidx}.bin"
+                        let op = "${scratch}/${tag}_out_${cidx}.bin"
+                        assert (try std.sys.Fs.write(ip, pe_light_baker.encode_gpu_f32_bin(rows.view_of()))).is_ok()
+                        let cv = clamp ?? 0.0f32
+                        let (r_ch, _) = pwe_dispatch_with_bake(mut ss, mut bh, "{\"op\":\"light-bake-chunk\",\"kind\":\"mirror\",\"inBin\":\"${ip}\",\"outBin\":\"${op}\",\"count\":${item_count},\"samples\":${samples},\"bounces\":${bounces},\"seed\":${seed},\"clamp\":${cv},\"reach\":0}")
+                        assert r_ch.contains("\"ok\":true") && r_ch.contains("\"validationErrors\":0")
+                        let raw = std.sys.Fs.read(op) catch { _ => Vec.new<u8>() }
+                        let .Ok(out_f) = pe_light_baker.decode_gpu_f32_bin(raw.view_of()) else { assert false; break }
+                        cidx += 1u64
+                        bsess.absorb_gpu_work(out_f.view_of())
+                    }
+                }
+                if step_res is .AllDone { break }
+            }
+            let (r_cl, _) = pwe_dispatch_with_bake(mut ss, mut bh, "{\"op\":\"light-bake-close\"}")
+            assert r_cl.contains("\"ok\":true")
+            let kept_n = bsess.kept_parts
+            let traced_n = bsess.traced_texels
+            let total_t = bsess.total_texels
+            let .Ok(out) = try bsess.finish(false) else {
+                assert false
+                return (pe_light_baker.SceneBakeOutcome { kept: pe_light_baker.Kept.default(), kept_bytes: [], uv_sidecar_bytes: [], digest: "", report: .Null, report_without_transient: .Null, worst_png: .None }, 0u64, 0u64, 0u64)
+            }
+            (move out, kept_n, traced_n, total_t)
+        }
+
+        // Pass 1: initial full GPU bake via JSON protocol
+        let no_old: Option<pe_light_baker.Kept> = .None
+        let (out1, kept1, traced1, total1) = run_via_json_ops(mut sess, mut bake_host, "first", move no_old)
+        assert kept1 == 0u64 && traced1 > 0u64 && out1.kept.blocks.len() >= 5u64
+
+        // Pass 2: move `stool` slightly near east wall -> incremental partial rebake keeps unaffected far wall(s)!
+        assert pt_test_write_project(pdir, game_json, make_room("4.5")) is .Ok(_)
+        let prev_kept: Option<pe_light_baker.Kept> = .Some(move out1.kept)
+        let (out2, kept2, traced2, total2) = run_via_json_ops(mut sess, mut bake_host, "partial", move prev_kept)
+        std.sys.Stdio.eprintln(
+            "[gpu_path_tracer_bake_json_partial] first=(traced=${traced1}/${total1}) partial=(kept=${kept2}/${out2.kept.blocks.len()}, traced=${traced2}/${total2})",
+        )
+        assert kept2 > 0u64 && kept2 < out2.kept.blocks.len()
+        assert traced2 < total2
+    }
+}
+
+priv fn pt_test_apart_rgba8(a: [u8], b: [u8]) -> f64 {
+    let n = std.num.min(a.len(), b.len()) / 4u64
+    if n == 0u64 { return 999.0 }
+    let sum: u64 = 0u64
+    for i in 0u64..n {
+        let o = i * 4u64
+        for k in 0u64..3u64 {
+            let va = a[o + k].to_u64()
+            let vb = b[o + k].to_u64()
+            sum += if va >= vb { va - vb } else { vb - va }
+        }
+    }
+    sum.to_f64() / (n * 3u64).to_f64()
+}
+
+test "gpu_path_tracer_cancel_file_instant_abort" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+    } {
+        let wdir = "/tmp/pe-test-gpu-pt-cancel"
+        let _ = try std.sys.Fs.remove_tree(wdir)
+        defer { let _ = try std.sys.Fs.remove_tree(wdir) }
+        let pdir = "${wdir}/project"
+        let game_json = "{\"schema\":1,\"id\":\"pt-cancel\",\"name\":\"Cancel\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"environment\":{\"sun\":[-0.4,0.8,0.3],\"sunStrength\":2,\"sky\":{\"brightness\":0.5,\"ambient\":0.2},\"clouds\":0,\"fog\":0,\"vegetation\":0,\"wind\":0,\"exposure\":1},\"terrain\":{\"form\":\"void\",\"water\":\"dry\"}}"
+        let scene_json = pt_test_scene_json([
+            "{\"id\":\"camera\",\"name\":\"Cam\",\"components\":{\"Transform\":{\"translation\":[0,2,5]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}}",
+            "{\"id\":\"floor\",\"name\":\"f\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[10,0.2,10],\"color\":\"#cccccc\",\"roughness\":0.8}}}",
+        ])
+        assert pt_test_write_project(pdir, game_json, scene_json) is .Ok(_)
+
+        let cancel_file = "${wdir}/cancel"
+        assert (try std.sys.Fs.write(cancel_file, std.bytes.of_str("1"))).is_ok()
+
+        let sess = PreviewWorkerSession.open(wdir, 128u32, 72u32, .None)
+        defer { sess.close() }
+        let t0 = std.perf.now_ns()
+        let (rc, _) = pwe_dispatch_request(
+            mut sess,
+            "{\"op\":\"capture\",\"project\":\"${pdir}\",\"resolution\":[128,72],\"pathTrace\":{\"samples\":65536,\"bounces\":4,\"cancelFile\":\"${cancel_file}\"},\"outputPng\":\"${wdir}/c.png\"}",
+        )
+        let ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+        std.sys.Stdio.eprintln("[gpu_path_tracer_cancel] 65536-spp cancelled in ${ms}ms reply=${rc}")
+        assert rc.contains("\"ok\":false") && rc.contains("cancelled")
+        assert ms < 1000.0
+    }
+}
+
+test "gpu_path_tracer_baked_light_e2e_room_parity" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+    } {
+        let wdir = "/tmp/pe-test-gpu-pt-baked-e2e-room"
+        let _ = try std.sys.Fs.remove_tree(wdir)
+        defer { let _ = try std.sys.Fs.remove_tree(wdir) }
+        let pdir = "${wdir}/project"
+        let scratch = "${wdir}/scratch"
+        std.sys.Fs.make_dir_all(scratch) catch { _ => { assert false; return } }
+
+        // Exact `tests/fixtures/baked-light.venom` room!
+        let game_json = "{\"schema\":1,\"id\":\"baked-light\",\"name\":\"Baked light\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"environment\":{\"sun\":[-0.35,0.55,0.75],\"sunStrength\":1,\"sky\":{\"brightness\":1,\"ambient\":1},\"clouds\":0,\"fog\":0,\"vegetation\":0,\"wind\":0,\"exposure\":1.6,\"reflectionProbes\":[{\"id\":\"room\",\"center\":[0,1.55,0],\"halfExtents\":[3,1.45,3],\"capture\":[0.2,1.5,0.6],\"fade\":0.05}]},\"terrain\":{\"form\":\"void\",\"water\":\"dry\"}}"
+        let scene_json = pt_test_scene_json([
+            "{\"id\":\"camera\",\"name\":\"Cam\",\"components\":{\"Transform\":{\"translation\":[0,1.7,2.4]},\"Camera\":{\"target\":[0,1.2,-3],\"fov\":70}}}",
+            "{\"id\":\"ground\",\"name\":\"ground\",\"components\":{\"Transform\":{\"translation\":[0,-0.15,0]},\"Visual\":{\"kind\":\"box\",\"size\":[24,0.3,24],\"color\":\"#8a8578\",\"roughness\":0.95}}}",
+            "{\"id\":\"floor\",\"name\":\"floor\",\"components\":{\"Transform\":{\"translation\":[0,0.05,0]},\"Visual\":{\"kind\":\"box\",\"size\":[6.4,0.1,6.4],\"color\":\"#b9a88e\",\"roughness\":0.95}}}",
+            "{\"id\":\"roof\",\"name\":\"roof\",\"components\":{\"Transform\":{\"translation\":[0,3.1,0]},\"Visual\":{\"kind\":\"box\",\"size\":[6.8,0.2,6.8],\"color\":\"#d8d4cc\",\"roughness\":0.95}}}",
+            "{\"id\":\"west\",\"name\":\"west\",\"components\":{\"Transform\":{\"translation\":[-3.1,1.5,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.2,3,6.4],\"color\":\"#b03020\",\"roughness\":0.95}}}",
+            "{\"id\":\"east\",\"name\":\"east\",\"components\":{\"Transform\":{\"translation\":[3.1,1.5,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.2,3,6.4],\"color\":\"#d8d4cc\",\"roughness\":0.95}}}",
+            "{\"id\":\"north\",\"name\":\"north\",\"components\":{\"Transform\":{\"translation\":[0,1.5,-3.1]},\"Visual\":{\"kind\":\"box\",\"size\":[6.4,3,0.2],\"color\":\"#d8d4cc\",\"roughness\":0.95}}}",
+            "{\"id\":\"south_left\",\"name\":\"south_left\",\"components\":{\"Transform\":{\"translation\":[-1.9,1.5,3.1]},\"Visual\":{\"kind\":\"box\",\"size\":[2.6,3,0.2],\"color\":\"#d8d4cc\",\"roughness\":0.95}}}",
+            "{\"id\":\"south_right\",\"name\":\"south_right\",\"components\":{\"Transform\":{\"translation\":[1.9,1.5,3.1]},\"Visual\":{\"kind\":\"box\",\"size\":[2.6,3,0.2],\"color\":\"#d8d4cc\",\"roughness\":0.95}}}",
+            "{\"id\":\"lintel\",\"name\":\"lintel\",\"components\":{\"Transform\":{\"translation\":[0,2.6,3.1]},\"Visual\":{\"kind\":\"box\",\"size\":[1.2,0.8,0.2],\"color\":\"#d8d4cc\",\"roughness\":0.95}}}",
+            "{\"id\":\"table\",\"name\":\"table\",\"components\":{\"Transform\":{\"translation\":[1.2,0.1,-1.2]},\"Visual\":{\"kind\":\"group\",\"parts\":[{\"kind\":\"box\",\"translation\":[0,0.74,0],\"size\":[1.5,0.06,0.9],\"color\":\"#77553a\",\"roughness\":0.8},{\"kind\":\"box\",\"translation\":[-0.68,0.355,-0.38],\"size\":[0.07,0.71,0.07],\"color\":\"#77553a\",\"roughness\":0.8},{\"kind\":\"box\",\"translation\":[0.68,0.355,-0.38],\"size\":[0.07,0.71,0.07],\"color\":\"#77553a\",\"roughness\":0.8},{\"kind\":\"box\",\"translation\":[-0.68,0.355,0.38],\"size\":[0.07,0.71,0.07],\"color\":\"#77553a\",\"roughness\":0.8},{\"kind\":\"box\",\"translation\":[0.68,0.355,0.38],\"size\":[0.07,0.71,0.07],\"color\":\"#77553a\",\"roughness\":0.8}]}}}",
+            "{\"id\":\"stool_0\",\"name\":\"stool_0\",\"components\":{\"Transform\":{\"translation\":[0.2,0.1,-0.4]},\"Visual\":{\"kind\":\"cylinder\",\"segments\":24,\"size\":[0.42,0.46,0.42],\"translation\":[0,0.23,0],\"color\":\"#3d6a8c\",\"roughness\":0.7}}}",
+            "{\"id\":\"stool_1\",\"name\":\"stool_1\",\"components\":{\"Transform\":{\"translation\":[-1.6,0.1,-1.9]},\"Visual\":{\"kind\":\"cylinder\",\"segments\":24,\"size\":[0.42,0.46,0.42],\"translation\":[0,0.23,0],\"color\":\"#3d6a8c\",\"roughness\":0.7}}}",
+            "{\"id\":\"window\",\"name\":\"window\",\"components\":{\"Transform\":{\"translation\":[-1.6,1.4,1.2]},\"Visual\":{\"kind\":\"box\",\"size\":[0.8,0.8,0.02],\"color\":\"#ffffff\",\"shading\":{\"family\":\"glass\",\"weight\":1,\"roughness\":0,\"ior\":1.5}}}}",
+            "{\"id\":\"ball\",\"name\":\"ball\",\"components\":{\"Transform\":{\"translation\":[1.2,1.2,-1.2]},\"Visual\":{\"kind\":\"sphere\",\"segments\":32,\"size\":[0.3,0.3,0.3],\"color\":\"#dddddd\",\"roughness\":0.6},\"Body\":{\"kind\":\"dynamic\",\"shape\":{\"type\":\"sphere\",\"radius\":0.15}}}}",
+            "{\"id\":\"plate\",\"name\":\"plate\",\"components\":{\"Transform\":{\"translation\":[2.985,1.5,-0.6]},\"Visual\":{\"kind\":\"box\",\"size\":[0.03,1.2,1.2],\"color\":\"#ffffff\",\"metallic\":1,\"roughness\":0.12,\"shading\":{\"family\":\"standard\",\"conductor\":true}}}}",
+            "{\"id\":\"lamp\",\"name\":\"lamp\",\"components\":{\"Transform\":{\"translation\":[-1.8,2.4,-1.6]},\"Light\":{\"color\":\"#ffd9a0\",\"lumens\":900,\"radius\":9}}}",
+        ])
+        assert pt_test_write_project(pdir, game_json, scene_json) is .Ok(_)
+
+        // 1. Run REAL Metal GPU `path_bake.wgsl` (`samples=128, bounces=6, texelsPerMeter=8, probeSpacing=0.5, reflectionEdge=64`)
+        let t_b0 = std.perf.now_ns()
+        let read = read_folder(pdir)
+        let proj = move read.project
+        let ask = pe_light_baker.Ask { texels_per_meter: 8.0f32, ..pe_light_baker.Ask.default() }
+        let trace = pe_light_baker.TraceOptions {
+            samples: 128u32, bounces: 6u32, seed: 0u32, probe_spacing: 0.5f32, reflection_edge: 64u32,
+            ..pe_light_baker.TraceOptions.default()
+        }
+        let .Ok(bake_scene) = pe_light_baker.extract_bake_scene(
+            proj, read.library, pe_codec.SortedMap.new<art.ModelFile>(), pe_codec.SortedMap.new<bool>(), .None, ask,
+        ) else { assert false; return }
+        let .Ok(bsess) = try pe_light_baker.SceneBakeSession.start(
+            move bake_scene, pe_codec.SortedMap.new<str>(), "baked-light", .None, ask, trace,
+            .None, 32u64 * 1024u64 * 1024u64, 1.6f32, .None,
+        ) else { assert false; return }
+
+        let scene_bin = "${scratch}/room.gbs1"
+        assert (try std.sys.Fs.write(scene_bin, pe_light_baker.encode_bake_scene_bin(bsess.scene))).is_ok()
+        let backend = NativeGpuBackend.open_headless(320u32, 180u32, .None)
+        defer { backend.close() }
+        let .Ok(host) = gpu_bake_host_init(mut backend, pdir, scene_bin) else { assert false; return }
+        let bake_val_errs = 0u32
+        let cidx = 0u64
+        loop {
+            let step_res: pe_light_baker.BakeStepResult = match bsess.next_gpu_work(4096u64) {
+                .StepReady { step } => move step
+                .Surface { part_index: _, place: _, is_probe: _, samples, bounces, seed, clamp, rows, item_count } => {
+                    let ip = "${scratch}/s_in_${cidx}.bin"; let op = "${scratch}/s_out_${cidx}.bin"
+                    assert (try std.sys.Fs.write(ip, pe_light_baker.encode_gpu_f32_bin(rows.view_of()))).is_ok()
+                    let .Ok((_, ve)) = gpu_bake_host_dispatch_chunk(mut host, "surface", ip, op, item_count, samples, bounces, seed, clamp ?? 0.0f32, 0.0f32) else { assert false; return }
+                    bake_val_errs += ve; cidx += 1u64
+                    let .Ok(out_f) = pe_light_baker.decode_gpu_f32_bin((std.sys.Fs.read(op) catch { _ => Vec.new<u8>() }).view_of()) else { assert false; return }
+                    bsess.absorb_gpu_work(out_f.view_of())
+                }
+                .Air { is_look: _, samples, bounces, seed, clamp, reach, rows, item_count } => {
+                    let ip = "${scratch}/a_in_${cidx}.bin"; let op = "${scratch}/a_out_${cidx}.bin"
+                    assert (try std.sys.Fs.write(ip, pe_light_baker.encode_gpu_f32_bin(rows.view_of()))).is_ok()
+                    let .Ok((_, ve)) = gpu_bake_host_dispatch_chunk(mut host, "air", ip, op, item_count, samples, bounces, seed, clamp ?? 0.0f32, reach) else { assert false; return }
+                    bake_val_errs += ve; cidx += 1u64
+                    let .Ok(out_f) = pe_light_baker.decode_gpu_f32_bin((std.sys.Fs.read(op) catch { _ => Vec.new<u8>() }).view_of()) else { assert false; return }
+                    bsess.absorb_gpu_work(out_f.view_of())
+                }
+                .Mirror { vol_index: _, is_probe: _, samples, bounces, seed, clamp, rows, item_count } => {
+                    let ip = "${scratch}/m_in_${cidx}.bin"; let op = "${scratch}/m_out_${cidx}.bin"
+                    assert (try std.sys.Fs.write(ip, pe_light_baker.encode_gpu_f32_bin(rows.view_of()))).is_ok()
+                    let .Ok((_, ve)) = gpu_bake_host_dispatch_chunk(mut host, "mirror", ip, op, item_count, samples, bounces, seed, clamp ?? 0.0f32, 0.0f32) else { assert false; return }
+                    bake_val_errs += ve; cidx += 1u64
+                    let .Ok(out_f) = pe_light_baker.decode_gpu_f32_bin((std.sys.Fs.read(op) catch { _ => Vec.new<u8>() }).view_of()) else { assert false; return }
+                    bsess.absorb_gpu_work(out_f.view_of())
+                }
+            }
+            if step_res is .AllDone { break }
+        }
+        gpu_bake_host_close(host)
+        let bake_s = (std.perf.now_ns() - t_b0).to_f64() / 1.0e9
+        assert bake_val_errs == 0u32
+
+        let .Ok((kept_bytes, uv_bytes, cams)) = try bsess.pack_for_compare() else { assert false; return }
+        let kept_bin = "${scratch}/kept.bin"; let uv_bin = "${scratch}/uv.bin"; let worst_png = "${scratch}/worst.png"
+        assert (try std.sys.Fs.write(kept_bin, kept_bytes.clone())).is_ok()
+        assert (try std.sys.Fs.write(uv_bin, uv_bytes.clone())).is_ok()
+
+        // 2. Compare the game rasterizer and the denoised reference view.
+        let t_c0 = std.perf.now_ns()
+        let .Ok((worst_json_s, cmp_val_errs)) = gpu_bake_compare_views(
+            mut backend, pdir, kept_bin, bsess.ask, cams.view_of(),
+            [160u32, 90u32], [320u32, 180u32], 16u32, 48u32, 6u32, worst_png,
+        ) else { assert false; return }
+        let cmp_s = (std.perf.now_ns() - t_c0).to_f64() / 1.0e9
+        assert cmp_val_errs == 0u32
+        std.sys.Stdio.eprintln("[baked_light_e2e_room] GPU bake=${bake_s}s GPU compare=${cmp_s}s worst=${worst_json_s}")
+        let .Ok(wv) = (try std.json.Value.parse(worst_json_s)) else { assert false; return }
+        let w_views = match wv.get_view("views") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+        let w_mean = match wv.get_view("mean") { .Some(v) => v.as_f64() ?? 99.0, .None => 99.0 }
+        assert w_views > 4u64 && w_mean > 0.0 && w_mean < 6.0
+
+        // 3. Compare ALL 4 `baked_light.py` cameras (`inside`, `corner`, `table`, `plate`) at 320x180!
+        let .Ok(kept_art) = art.KeptLight.read(kept_bytes.view_of()) else { assert false; return }
+        let views: [(str, [f32; 3], [f32; 3], f32); 4] = [
+            ("inside", [0.0f32, 1.7f32, 2.7f32], [0.0f32, 1.1f32, -3.0f32], 75.0f32),
+            ("corner", [2.6f32, 1.9f32, -2.6f32], [-2.2f32, 0.8f32, 1.6f32], 75.0f32),
+            ("table", [-0.6f32, 1.5f32, 0.8f32], [1.2f32, 0.5f32, -1.4f32], 60.0f32),
+            ("plate", [1.4f32, 1.7f32, 0.3f32], [3.0f32, 1.5f32, -0.6f32], 40.0f32),
+        ]
+        for vi in 0u64..4u64 {
+            let (vname, veye, vtgt, vfov) = views[vi]
+            let (pic, lim, _) = opening_picture(pdir, proj, backend, 320u32, 180u32)
+            pic.lens.eye = pe_math.Vec3.from_array(veye)
+            pic.lens.target = pe_math.Vec3.from_array(vtgt)
+            pic.lens.fov = vfov
+
+            // Live GPU `Painter` (`warmup=48`)
+            let air_l = pe_render.FirstAir.of(proj, backend.largest_binding(), false)
+            let .Ok(seen_live) = backend.view_within(pic, lim, StillOptions { warmup: 48u32, jitter: false }, move air_l) else { assert false; return }
+
+            // GPU `path_trace.wgsl` (`samples=256, bounces=8, denoise=true`)
+            let air_t = pe_render.FirstAir.of(proj, backend.largest_binding(), false)
+            let pt_req = pe_render.PathTraceRequest.default()
+            pt_req.core.samples = 256u32
+            pt_req.core.bounces = 8u32
+            pt_req.core.denoise = true
+            let no_passes: [str; 0] = []
+            let .Ok(out_tr) = gpu_path_trace_scene(mut backend, pic, proj, .None, lim, move air_t, pt_req, no_passes, .None) else { assert false; return }
+            assert out_tr.validation_errors == 0u32
+
+            // GPU `path_baked_view` (`PELIGHT1` + `PBUV1`)
+            let air_b = pe_render.FirstAir.of(proj, backend.largest_binding(), false)
+            let .Ok(out_bk) = gpu_path_render_baked_scene(mut backend, pic, proj, .None, lim, move air_b, kept_art, .Some(uv_bytes.clone())) else { assert false; return }
+            assert out_bk.validation_errors == 0u32 && out_bk.matched_tris > 10u64
+
+            let live_diff = pt_test_apart_rgba8(seen_live.rgba.view_of(), out_tr.rgba.view_of())
+            let baked_diff = pt_test_apart_rgba8(out_bk.rgba.view_of(), out_tr.rgba.view_of())
+            std.sys.Stdio.eprintln("[baked_light_e2e_room] ${vname}: live=${live_diff} baked=${baked_diff} (matched_tris=${out_bk.matched_tris})")
+            if vname == "plate" {
+                assert baked_diff < 6.0 && baked_diff < live_diff
+            } else {
+                assert baked_diff < 3.0 && baked_diff < live_diff * 0.6
+            }
+        }
+    }
+}

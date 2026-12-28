@@ -1,0 +1,126 @@
+/// Shadow coverage and substrate material tests (`crates/render/src/substrate_tests.rs`, ER-132).
+namespace pe_render
+
+priv fn sub_fract(x: f32) -> f32 { x - std.f32.floor(x) }
+
+/// Exact `global.wgsl::hash2` used by `visual_cutout` for faded/blended shadow dithering.
+priv fn sub_hash2(vx: f32, vy: f32) -> f32 {
+    let ax = sub_fract(vx * 0.1031f32)
+    let ay = sub_fract(vy * 0.1030f32)
+    let az = sub_fract(vx * 0.0973f32)
+    let d = ax * (ay + 33.33f32) + ay * (az + 33.33f32) + az * (ax + 33.33f32)
+    let bx = ax + d
+    let by = ay + d
+    let bz = az + d
+    sub_fract((bx + by) * bz)
+}
+
+/// Exact `main.wgsl` / `custom_gbuf.wgsl` `even_dots` 4x4 ordered Bayer pattern for glass shadows.
+priv fn sub_even_dots(px: f32, py: f32) -> f32 {
+    let x = px.to_u32()
+    let y = py.to_u32()
+    let qx = x >> 1u32
+    let qy = y >> 1u32
+    let fine = (((x ^ y) & 1u32) << 1u32) | (y & 1u32)
+    let wide = (((qx ^ qy) & 1u32) << 1u32) | (qy & 1u32)
+    ((fine * 4u32 + wide).to_f32() + 0.5f32) / 16.0f32
+}
+
+/// Exact `main.wgsl::model_shadow` + `visual_cutout` shadow texel coverage for an untextured quad.
+priv fn shadow_texel_covered(obj: ObjectRow, vert_alpha_u8: u8, px: f32, py: f32) -> bool {
+    let va = vert_alpha_u8.to_f32() / 255.0f32
+    let mask = obj.glow[3u64] > 0.0f32 && obj.response[3u64] < 0.5f32
+    let family = (obj.refs[2u64] >> 8u32) & 7u32
+    let tint_alpha = obj.tint[3u64] * (if family == 2u32 { -1.0f32 } else { 1.0f32 })
+    let solid = tint_alpha >= 0.9999f32 && obj.response[3u64] < 0.5f32 && obj.glow[3u64] == 0.0f32
+    let separate = mask || solid
+    let op_x = tint_alpha * (if separate { 1.0f32 } else { va })
+    let op_y = obj.glow[3u64]
+    let op_z = obj.response[3u64]
+    let op_w = if separate { va } else { 1.0f32 }
+    // `NO_TEXTURE` => `model_alpha` returns 1.0.
+    let coverage = op_w
+    if coverage < op_y || (op_y == 0.0f32 && op_w < 0.005f32) {
+        return false
+    }
+    let opacity = std.f32.abs(op_x) * (if op_z > 0.5f32 { coverage } else { 1.0f32 })
+    let thresh = if op_x < 0.0f32 {
+        sub_even_dots(px, py)
+    } else {
+        sub_hash2(std.f32.floor(px), std.f32.floor(py))
+    }
+    if opacity < 1.0f32 && opacity < thresh {
+        return false
+    }
+    true
+}
+
+test "gpu_solid_vertex_data_does_not_stipple_shadows" {
+    // 1. Verify both `main.wgsl` and `custom_gbuf.wgsl` (and their linked sources) carry the exact
+    // ER-132 opaque vertex-alpha shadow coverage logic.
+    let solid_stmt = "let solid=tint_alpha>=.9999&&instance.response.w<.5&&instance.glow.w==0.;"
+    let sep_stmt = "let separate=mask||solid;"
+    let op_stmt = "vec4f(tint_alpha*select(v.color.a,1.,separate),instance.glow.w,instance.response.w,select(1.,v.color.a,separate))"
+    let cut_stmt = "if coverage<v.opacity.y||(v.opacity.y==0.&&v.opacity.w<.005){discard;}"
+    assert WGSL_MAIN.contains(solid_stmt) && WGSL_MAIN.contains(sep_stmt)
+    assert WGSL_MAIN.contains(op_stmt) && WGSL_MAIN.contains(cut_stmt)
+    assert WGSL_CUSTOM_GBUF.contains(solid_stmt) && WGSL_CUSTOM_GBUF.contains(sep_stmt)
+    assert WGSL_CUSTOM_GBUF.contains(op_stmt) && WGSL_CUSTOM_GBUF.contains(cut_stmt)
+
+    let main_linked = linked_text(forward_text(ForwardText {})?, TextOptions {})?
+    assert main_linked.contains(solid_stmt) && main_linked.contains(cut_stmt)
+    let k = Keeper.new(32u32, 32u32, 64u64 << 20u64)
+    let mod_id = k.dev.create_shader_module("er132 shadow", main_linked)?
+    let _pipe = caster_pipeline(mut k.dev, mod_id, "visual_near", "visual_cutout", crowd_layout())?
+
+    // 2. Build the 5 vertex-alpha quads matching `crates/render/src/substrate_tests.rs`.
+    let verts = Vec.new<art.ModelVertex>()
+    let indices = Vec.new<u32>()
+    for alpha in [0u8, 1u8, 2u8, 128u8, 255u8] {
+        let base = verts.len().to_u32()
+        for (x, y) in [(-2.0f32, -2.0f32), (2.0f32, -2.0f32), (2.0f32, 2.0f32), (-2.0f32, 2.0f32)] {
+            let v = art.ModelVertex.new(pe_math.vec3(x, y, 0.0f32), pe_math.vec3(0.0f32, 0.0f32, 1.0f32), pe_math.vec2(0.5f32, 0.5f32))
+            v.color[3u64] = alpha
+            verts.push(v)
+        }
+        for i in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] { indices.push(i + base) }
+    }
+    assert verts.len() == 20u64 && indices.len() == 30u64
+
+    // Read across a full 32-texel row. A single correct texel would not catch stippling.
+    let size = 32u64
+    let mid_y = (size / 2u64).to_f32() + 0.5f32
+    let covered = |quad: u64, tint: f32, cutoff: f32, blend: f32, family: world.ShadingFamily| -> u64 {
+        let shading = world.Shading { family }
+        let slots = slot_words(NO_TEXTURE, NO_TEXTURE, shading.packed() << 8u32, 0u32, 0u32)
+        let obj = ObjectRow {
+            current: place_rows(pe_math.Mat4.identity())
+            previous: place_rows(pe_math.Mat4.identity())
+            tint: [1.0f32, 1.0f32, 1.0f32, tint]
+            glow: [0.0f32, 0.0f32, 0.0f32, cutoff]
+            response: [0.85f32, 0.0f32, 1.0f32, blend]
+            refs: [tag_word(2001u32, 0.0f32), 0u32, slots[0u64], slots[1u64]]
+            uv: [1.0f32, 1.0f32, 0.0f32, 0.0f32]
+            custom: [0u32, 0u32, slots[2u64], 0u32]
+        }
+        let v_alpha = verts[quad * 4u64].color[3u64]
+        let hits = 0u64
+        for x in 0u64..size {
+            if shadow_texel_covered(obj, v_alpha, x.to_f32() + 0.5f32, mid_y) {
+                hits += 1u64
+            }
+        }
+        hits
+    }
+
+    let full = size
+    let solid = |q: u64| -> u64 { covered(q, 1.0f32, 0.0f32, 0.0f32, .Standard) }
+    assert [solid(0u64), solid(1u64), solid(2u64), solid(3u64), solid(4u64)] == [0u64, 0u64, full, full, full]
+    assert covered(3u64, 1.0f32, 0.6f32, 0.0f32, .Standard) == 0u64
+    assert covered(3u64, 1.0f32, 0.4f32, 0.0f32, .Standard) == full
+    let faded = covered(4u64, 0.5f32, 0.0f32, 0.0f32, .Standard)
+    assert faded >= 1u64 && faded < full
+    let blended = covered(3u64, 1.0f32, 0.0f32, 1.0f32, .Standard)
+    assert blended >= 1u64 && blended < full
+    assert covered(3u64, 1.0f32, 0.0f32, 0.0f32, .Glass) == full / 2u64
+}

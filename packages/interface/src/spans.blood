@@ -26,12 +26,29 @@ priv fn lookup_inline_image(images: [InlineImageDim], name: str) -> Option<[u32;
 priv fn apply_text_transform(text: str, fields: Fields) -> str {
     match fields.get_cloned("text-transform") {
         .Some(tf) => {
-            if tf == "uppercase" { std.text.upper(text) }
-            else if tf == "lowercase" { std.text.lower(text) }
+            if tf == "uppercase" { unicode_to_upper(text) }
+            else if tf == "lowercase" { unicode_to_lower(text) }
             else { text.clone() }
         }
         .None => text.clone()
     }
+}
+
+/// Exact camelCase -> kebab-case matching Rust `tree.rs:498-503` (leading uppercase produces
+/// leading `'-'` and underscores are preserved so invalid keys are rejected).
+priv fn js_style_key_to_css(k: str) -> str {
+    let b: [u8] = k
+    let out = std.bytes.Bytes.with_capacity(b.len() + 4u64)
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(45u8) // '-'
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn push_inline_run(
@@ -73,7 +90,7 @@ pub fn parse_inline_style(props: std.json.Value) -> Fields fails { UiError } {
                 let k = keys.get(i)
                 let v = values.get(i)
                 if v.is_null() { continue }
-                let css_key = std.text.camel_case(k, 45u8) // '-'
+                let css_key = js_style_key_to_css(k)
                 if !css_property(css_key) {
                     fail UiError.Invalid("unknown inline style ${k}")
                 }

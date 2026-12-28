@@ -3,6 +3,12 @@
 namespace engine
 
 /// Runs an operation of the engine, also one that needs the folder.
+///
+/// Any non-`workspace.*` operation that advances `main` automatically syncs the committed `main`
+/// head back into the project's files on disk when this service owns the project folder. If an
+/// external disk edit or missing asset file blocks automatic write-back, the committed revision
+/// remains safely stored in `.engine/venom.sqlite` so callers can inspect via `workspace.status`,
+/// merge via `workspace.import`, and finalize via `workspace.sync`.
 pub fn EngineService.run(mut svc: EngineService, op: str, args_json: str) -> Result<str, EngineFault> needs { Errands } {
     svc.check_change(op, parse_json_obj(args_json)?)?
     if op == "session.open" { return svc.open_asked_project(args_json) }
@@ -13,14 +19,139 @@ pub fn EngineService.run(mut svc: EngineService, op: str, args_json: str) -> Res
     if op == "workspace.import" { return svc.import_workspace(args_json) }
     if op == "workspace.compact" { return svc.compact_workspace(args_json) }
     if op == "project.create" { return svc.create_project(args_json) }
-    if op == "dependencies.compare" { return svc.compare_builds(args_json) }
-    if is_dependency_read(op) { return svc.dependencies_with_builds(op, args_json) }
-    if op == "asset.inspect" { return svc.inspect_asset_file(args_json) }
-    if op == "kit.apply" { return svc.apply_kit_file(args_json) }
-    if op == "asset.import" { return svc.import_asset(args_json) }
-    if is_library_command(op) { return svc.use_library(op, args_json) }
-    if op == "qa.check" { return svc.check_with_host(args_json) }
-    svc.call(op, args_json)
+    let before_main = match svc.store.branch_head("main") { .Ok(h) => h, .Err(_) => "" }
+    let result = if is_browser_measurement(op) {
+        Errands.measure(mut svc, op, args_json)
+    } else if op == "view.compare" || op == "material.measure" {
+        svc.image_read(op, args_json)
+    } else if op == "dependencies.compare" {
+        svc.compare_builds(args_json)
+    } else if is_dependency_read(op) {
+        svc.dependencies_with_builds(op, args_json)
+    } else if op == "asset.inspect" {
+        svc.inspect_asset_file(args_json)
+    } else if op == "kit.apply" {
+        svc.apply_kit_file(args_json)
+    } else if op == "asset.import" {
+        svc.import_asset(args_json)
+    } else if op == "plugin.animation.bind" {
+        svc.bind_pose_with_errands(args_json)
+    } else if is_library_command(op) {
+        svc.use_library(op, args_json)
+    } else if op == "qa.check" {
+        svc.check_with_host(args_json)
+    } else if op == "route.play" {
+        svc.route_play_with_errands(args_json)
+    } else if op == "sdk.invoke" {
+        svc.sdk_invoke_with_errands(args_json)
+    } else if op == "audio.inspect" || op == "audio.render" {
+        svc.preload_audio_blobs_for_args(args_json)
+        svc.call(op, args_json)
+    } else {
+        svc.call_checked(op, args_json)
+    }
+    if result is .Ok(_) && svc.folder is .Some(_) && svc.jobs.hold.ours {
+        let after_main = match svc.store.branch_head("main") { .Ok(h) => h, .Err(_) => "" }
+        if !after_main.is_empty() && after_main != before_main {
+            let _ = svc.flush_workspace_on_commit()
+        }
+    }
+    result
+}
+
+/// Writes the current `main` head of `svc` into the project's files on disk (or resumes a matching
+/// unfinished save) through `Errands.save`, emitting `"workspace.synced"` when files change.
+pub fn EngineService.sync_main_to_disk(mut svc: EngineService) -> Result<FilesSaved, EngineFault> needs { Errands } {
+    svc.check_hold()?
+    let head = svc.store.branch_head("main")?
+    let .Some(folder) = svc.folder.take() else { return .Err(no_folder()) }
+    let before = svc.store.checkout_files.clone_map()
+    let done = Errands.save(mut svc.store, mut folder, head)
+    svc.folder = .Some(move folder)
+    let saved = done?
+    let changed = changes_in_order(before, svc.store.checkout_files)
+    if !changed.is_empty() {
+        let jb = JsonOut.with_capacity(256u64)
+        jb.push_raw("{\"revision\":")
+        jb.push_str(head)
+        jb.push_raw(",\"paths\":")
+        jb.push_str_list(changed.view_of())
+        jb.push_raw(",\"disk\":")
+        jb.push_str(folder_digest(svc.store.checkout_files))
+        jb.push_raw(",\"head\":")
+        jb.push_str(head)
+        jb.push_byte(125u8)
+        let _ = svc.store.emit_event("workspace.synced", svc.actor, jb.into_str())
+    }
+    .Ok(move saved)
+}
+
+/// Automatic commit write-back hook: if `svc` owns a project folder and `main` head differs from
+/// `checkout_revision` (or an unfinished save is pending), writes `main` back to the project's files.
+pub fn EngineService.flush_workspace_on_commit(mut svc: EngineService) -> Result<Option<FilesSaved>, EngineFault> needs { Errands } {
+    if svc.defer_workspace || !svc.jobs.hold.ours { return .Ok(.None) }
+    let needs_sync = match svc.folder {
+        .Some(folder) => {
+            let head = svc.store.branch_head("main")?
+            head != svc.store.checkout_revision || folder.unfinished is .Some(_)
+        }
+        .None => return .Ok(.None)
+    }
+    if !needs_sync { return .Ok(.None) }
+    .Ok(.Some(svc.sync_main_to_disk()?))
+}
+
+/// Preloads stored WAV/audio blobs from `.engine/blobs/<digest>` or project source files into
+/// `svc.evidence.blobs` via `Errands` so `audio.inspect` and `audio.render` read real cooked bytes
+/// across CLI and MCP process boundaries.
+priv fn EngineService.preload_audio_blobs_for_args(mut svc: EngineService, args_json: str) needs { Errands } {
+    let root = match svc.folder {
+        .Some(folder) => folder.root.clone()
+        .None => svc.store.root_label.clone()
+    }
+    if root.is_empty() { return }
+    let .Ok(args) = parse_json_obj(args_json) else { return }
+    let rev_opt: Option<str> = match j_opt_str(args, "revision") {
+        .Some(r) if !r.is_empty() => .Some(r)
+        _ => match j_opt_str(args, "run") {
+            .Some(rid) => match svc.store.runs.get_view(rid) {
+                .Some(rr) => .Some(rr.revision.clone())
+                .None => match svc.runner.runs.get_view(rid) {
+                    .Some(mr) => .Some(mr.revision.clone())
+                    .None => .None
+                }
+            }
+            .None => match j_opt_str(args, "session") {
+                .Some(sid) => match svc.store.get_session(svc.actor, sid) {
+                    .Ok(sess) => match svc.store.branch_head(sess.branch) { .Ok(h) => .Some(h), .Err(_) => .None }
+                    .Err(_) => .None
+                }
+                .None => match svc.store.branch_head("main") { .Ok(h) => .Some(h), .Err(_) => .None }
+            }
+        }
+    }
+    let .Some(rev) = rev_opt else { return }
+    let .Ok(p) = svc.store.read_revision(rev) else { return }
+    for i in 0u64..p.assets.len() {
+        let .Some(asset) = p.assets.val_at_view(i) else { continue }
+        if asset.format != "wav" && asset.format != "flac" && asset.format != "ogg" { continue }
+        let dig = asset.digest.clone()
+        if dig.is_empty() || svc.evidence.blobs.contains(dig) { continue }
+        let loaded: Option<Vec<u8>> = match Errands.run(root, pe_plugin.Ask.Stored { digest: dig.clone(), format: asset.format.clone() }) {
+            .Bytes { bytes } => .Some(bytes.clone())
+            _ => if !asset.source.is_empty() {
+                match Errands.bring(root, asset.source, 134_217_728u64) {
+                    .Ok(raw) => .Some(move raw)
+                    .Err(_) => .None
+                }
+            } else {
+                .None
+            }
+        }
+        if loaded is .Some(raw) {
+            let _ = svc.evidence.blobs.insert(move dig, move raw)
+        }
+    }
 }
 
 /// The full path of the project's folder. Empty if it has none.
@@ -160,7 +291,7 @@ priv fn EngineService.sync_workspace(mut svc: EngineService, args_json: str) -> 
     jb.push_byte(125u8)
     let out = jb.into_str()
     let _ = svc.store.emit_event("workspace.synced", svc.actor, out)
-    svc.store.save_receipt(svc.actor, op, key, rhash, out)
+    out = svc.store.commit_receipt(svc.actor, op, key, rhash, out)?
     .Ok(out)
 }
 
@@ -264,7 +395,7 @@ priv fn EngineService.import_workspace(mut svc: EngineService, args_json: str) -
         return .Err(f)
     }
     let answer = std.json.encode<std.json.Value>(out)
-    svc.store.save_receipt(svc.actor, op, key, rhash, answer)
+    answer = svc.store.commit_receipt(svc.actor, op, key, rhash, answer)?
     .Ok(answer)
 }
 
@@ -303,6 +434,6 @@ priv fn EngineService.compact_workspace(mut svc: EngineService, args_json: str) 
     if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
     let (before, after) = match svc.folder { .Some(folder) => Errands.compact(folder)?, .None => return .Err(no_folder()) }
     let out = "{\"trees\":0,\"bytesBefore\":${before},\"bytesAfter\":${after}}"
-    svc.store.save_receipt(svc.actor, op, key, rhash, out)
+    out = svc.store.commit_receipt(svc.actor, op, key, rhash, out)?
     .Ok(out)
 }

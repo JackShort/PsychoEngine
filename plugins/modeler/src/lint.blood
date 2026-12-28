@@ -1,0 +1,204 @@
+/// Audit what is drawn, both at rest and at selected moments of a saved run.
+/// Geometry, baseline matching and pictures are pure. The host supplies only
+/// records, stored models, replayed actor poses and named baseline files.
+namespace pe_modeler
+
+fn lint_names() -> Vec<str> {
+    ["moving","inside","floats","buried","flicker","hidden","dark","texture","near","built","collider","coarse"]
+}
+
+fn lint_info(kind: str) -> bool { kind == "near" || kind == "built" || kind == "collider" || kind == "coarse" }
+
+fn lint_invalid(reason: str) -> pe_plugin.PluginError { pe_plugin.refused("invalid_request", reason, "{}") }
+
+fn lint_length(m: f64) -> str {
+    if m < 0.01 { return "${kernel.fixed(m * 1000.0, 1)} mm" }
+    if m < 1.0 { "${kernel.fixed(m * 1000.0, 0)} mm" } else { "${kernel.fixed(m, 2)} m" }
+}
+
+struct LintAsk {
+    kinds: Vec<str> = []
+    count: bool = false
+    near: f64 = 0.0
+    allow: Vec<[str; 2]> = []
+}
+
+fn lint_ask(args: std.json.Value) -> LintAsk fails { pe_plugin.PluginError } {
+    let runs = text_arg(args, "run") is .Some(_)
+    if !runs && args.get_view("ticks") is .Some(_) {
+        fail lint_invalid("`ticks` needs a `run`: start one with run.start, move it with run.step and give its ID.")
+    }
+    let all = lint_names()
+    let ask = LintAsk {}
+    if args.get_view("kinds") is .Some(value) {
+        let .List { items } = value else { fail lint_invalid("`kinds` is a list, such as [\"moving\", \"floats\"]") }
+        for i in 0..items.len() {
+            let name = match items[i] { .Str { value: s } => s.clone(), _ => "" }
+            if !all.contains(name) {
+                let names = std.text.join(all, ", ")
+                fail lint_invalid("There is no kind `$name`. There are $names.")
+            }
+            if !ask.kinds.contains(name) { ask.kinds.push(move name) }
+        }
+    } else {
+        ask.count = true
+        for name in all { if !lint_info(name) || name == "built" { ask.kinds.push(name.clone()) } }
+    }
+    if args.get_view("near") is .Some(_) {
+        let mm = f64_arg(args, "near", 0.0)
+        if mm < 0.1 || mm > 1000.0 { fail lint_invalid("`near` is a gap in millimetres, 0.1 to 1000") }
+        if !runs { fail lint_invalid("`near` looks at things that move, so it needs a `run`.") }
+        if !ask.kinds.contains("near") { ask.kinds.push("near") }
+        ask.near = mm / 1000.0
+    } else if ask.kinds.contains("near") { fail lint_invalid("Give the gap in millimetres as `near`.") }
+    if !runs && !ask.count && ask.kinds.contains("moving") { fail lint_invalid("`moving` needs a `run`.") }
+    if args.get_view("allow") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if items[i] is .List { items: pair } && pair.len() == 2 {
+                if pair[0] is .Str { value: a } && pair[1] is .Str { value: b } {
+                    ask.allow.push([a.clone(), b.clone()])
+                    continue
+                }
+            }
+            fail lint_invalid("`allow` is a list of pairs of names, such as [[\"nozzle\", \"hearth\"], [\"rope*\", \"*\"]]")
+        }
+    }
+    ask
+}
+
+@derive(std.Json)
+struct LintWho {
+    id: str
+    what: str
+    at: [f64; 3]
+}
+
+struct LintFinding {
+    kind: str
+    who: Vec<LintWho>
+    mm: f64
+    at: DVec3
+    ticks: Option<[u32; 2]> = .None
+    worst: Option<u32> = .None
+    message: str
+    hint: str
+}
+
+fn lint_finding(kind: str, move who: Vec<LintWho>, metres: f64, at: DVec3, message: str, hint: str) -> LintFinding {
+    LintFinding { kind: kind.clone(), who, mm: metres * 1000.0, at, message: message.clone(), hint: hint.clone() }
+}
+
+fn lint_issue(f: LintFinding) -> str {
+    let row = Fields.new()
+    row.put("severity", if lint_info(f.kind) { "info" } else { "warning" })
+    row.put("kind", f.kind)
+    row.put("target", f.who[0].id)
+    row.put("message", f.message)
+    row.put("hint", f.hint)
+    row.put("at", [kernel.check.tidied(x, 1000.0) for x in [f.at.x, f.at.y, f.at.z]])
+    row.put(if f.kind == "flicker" { "cm2" } else { "mm" }, kernel.check.tidied(f.mm, 10.0))
+    if f.who.len() >= 2 { row.put("with", f.who[1].id) }
+    if f.ticks is .Some(ticks) { row.put("ticks", ticks); row.put("worstAt", f.worst) }
+    row.text()
+}
+
+fn lint_rank(kind: str) -> u64 {
+    match kind {
+        "moving" => 0
+        "inside" => 1
+        "floats" => 2
+        "buried" => 3
+        "flicker" => 4
+        "hidden" => 5
+        "dark" => 6
+        "texture" => 7
+        "near" => 8
+        "built" => 9
+        "collider" => 10
+        _ => 11
+    }
+}
+
+fn lint_order(a: LintFinding, b: LintFinding) -> Ordering {
+    if a.kind != b.kind { return unwrap.u64_cmp(lint_rank(a.kind), lint_rank(b.kind)) }
+    if a.mm != b.mm { return unwrap.f64_total_cmp(b.mm, a.mm) }
+    for i in 0..std.num.min(a.who.len(), b.who.len()) {
+        if a.who[i].id != b.who[i].id { return if a.who[i].id < b.who[i].id { .Less } else { .Greater } }
+    }
+    unwrap.u64_cmp(a.who.len(), b.who.len())
+}
+
+fn lint_problems(s: LintScene, ask: LintAsk, mut skipped: std.BTreeMap<(u64,u64),bool>) -> Vec<LintFinding> {
+    let out = Vec.new<LintFinding>()
+    lint_rest(s, ask, mut out, mut skipped)
+    if !s.ticks.is_empty() { lint_motion(s, ask, mut out, mut skipped) }
+    if ask.kinds.contains("flicker") { lint_flush(s, ask, mut out, mut skipped) }
+    if ask.kinds.contains("floats") || ask.kinds.contains("buried") { lint_standing(s, mut out) }
+    if ask.kinds.contains("dark") { lint_lamps(s, ask, mut out) }
+    if ask.kinds.contains("collider") { lint_colliders(s, mut out) }
+    if ask.kinds.contains("texture") { lint_textures(s, mut out) }
+    if ask.kinds.contains("coarse") { lint_coarse(s, mut out) }
+    out.sort_by { a, b => lint_order(a, b) }
+    out
+}
+
+pub fn scene_lint_cmd(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { pe_plugin.PluginError } {
+    let args = std.json.Value.parse(args_json) catch { _ => fail lint_invalid("Arguments are not valid JSON.") }
+    let ask = lint_ask(args)?
+    let limit = std.num.clamp(u64_arg(args, "limit", 20), 1u64, 200u64)
+    let old = lint_load(mut ctx, args)?
+    let (project,original) = lint_project(mut ctx, args)?
+    let s = lint_gather(mut ctx, project, text_arg(args, "run") is .Some(_), ask.kinds.contains("collider"),
+                        kernel.lint.TRIANGLES, original, text_arg(args,"level") ?? "")?
+    if text_arg(args, "run") is .Some(_) { lint_moments(mut ctx, mut s)? }
+    let skipped = std.BTreeMap.new<(u64,u64),bool>()
+    let all = lint_problems(s, ask, mut skipped)
+    let found = Vec.new<LintFinding>()
+    let counts = std.BTreeMap.new<str,u64>()
+    for f in move all {
+        if !ask.kinds.contains(f.kind) { continue }
+        let count = counts.get_cloned(f.kind) ?? 0u64
+        counts.insert(f.kind.clone(), count + 1)
+        if !ask.count || f.kind != "built" { found.push(move f) }
+    }
+    let listed = [k.clone() for k in lint_names() if ask.kinds.contains(k) && (!ask.count || k != "built")]
+    let reply = Fields.new()
+    reply.put("revision", ctx.revision)
+    reply.put("things", s.things.len())
+    let totals = Fields.new()
+    for (name, n) in move counts.entries_cloned() { totals.put(name, n) }
+    reply.raw("counts", totals.text())
+    if old is .Some(before) {
+        let name = text_arg(args, "against") ?? ""
+        reply.raw("against", lint_against(name, before, mut found, listed, project))
+    }
+    let ok = true
+    let issues = Vec.new<str>()
+    for f in found {
+        if !lint_info(f.kind) { ok = false }
+        if issues.len() < limit { issues.push(lint_issue(f)) }
+    }
+    reply.put("ok", ok)
+    reply.raw("issues", glb_list(issues))
+    let notes = Vec.new<str>()
+    if found.len() > limit { notes.push("${found.len() - limit} more. Ask for one kind with `kinds`, or for more with `limit`.") }
+    if ask.count && counts.get_cloned("built") is .Some(n) {
+        notes.push("$n pairs of fixed things stand in each other, which is mostly how things are built. `kinds: [\"built\"]` lists them, the deepest first.")
+    }
+    if !skipped.is_empty() {
+        let pairs = Vec.new<[str; 2]>()
+        for (pair, _) in move skipped.entries_cloned() {
+            if pairs.len() >= 20 { break }
+            pairs.push([s.things[pair.0].id.clone(), s.things[pair.1].id.clone()])
+        }
+        notes.push("${skipped.len()} pairs were given up: over ${kernel.lint.PAIRS} pairs of their triangles lie at the same place. Simpler models, or model.levels, would let them be measured.")
+        reply.put("givenUp", pairs)
+    }
+    reply.put("notes", notes)
+    if !s.left.is_empty() { reply.raw("left", lint_left(s.left)) }
+    if args.get_view("pictures") is .Some(_) && bool_arg(args, "pictures", true) {
+        lint_pictures(mut ctx, s, found, std.num.clamp(u64_arg(args, "pictures", 6), 1u64, 12u64), mut reply)
+    }
+    if text_arg(args, "save") is .Some(name) { lint_save(mut ctx, name, found, listed, mut reply)? }
+    reply.text()
+}

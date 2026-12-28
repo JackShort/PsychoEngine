@@ -1,0 +1,927 @@
+/// Comprehensive pure-Venom test suite for Rows #3 & #20:
+/// - Multi-level opening-entity filtering & `carry` transitions
+/// - Streamed cell loading/unloading & atomic floating-origin rebase (`levels_stream.py`)
+/// - Real `pe-play` `ScriptRun<S>` execution inside `Arcade` (`docs/scripts-in-the-world.md`)
+/// - Behavior-before-physics ordering + `EchoGame` golden digest invariance
+/// - Parent-child hierarchy (`locals` propagation & `sync_hierarchy_after_physics`)
+/// - Cutscene sequences (shots, cuts, follow/lookAt, `SteadyControl`, lights, `StagedPose`, `voters` skip)
+/// - Controls (`presentation.controls`, player rebindings, `subtick`, `voters`, `params`, `triggers`, `xr`, `seats`)
+/// - Animation graphs, expressions -> morphs, locomotion, delayed sounds / `soundEvents` / audio params,
+///   and `Policy`/`Spot`/`npc_json`/`sdk_json`/`Driver` project parsing.
+namespace world
+
+// ---------------------------------------------------------------------------
+// Test 1: Multi-Level Initial Entity Filtering & Level Switch (`carry`)
+// ---------------------------------------------------------------------------
+
+test "multi_level_arcade_starts_only_opening_level_and_switches_with_carry" {
+    let game = r##"{
+        "schema":1,"id":"two-levels","name":"Two Levels","scene":"main","seed":3,"tickLimit":600,"rules":"game",
+        "environment":{},"terrain":{"form":"flat"},
+        "play":{
+            "levels":{
+                "version":1,"initial":"yard","shared":["hero"],
+                "scenes":{
+                    "yard":{"roots":["yard_box","yard_cam"],"camera":"yard_cam"},
+                    "cave":{"roots":["cave_pillar","cave_cam"],"camera":"cave_cam"}
+                }
+            }
+        }
+    }"##
+    let scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"hero","name":"Hero","components":{"Transform":{"translation":[0,1,0]},"Driver":{},"Body":{"kind":"dynamic","shape":{"type":"sphere","radius":0.5},"mass":1}}},
+            {"id":"yard_box","name":"Yard Box","components":{"Transform":{"translation":[3,1,0]},"Visual":{"kind":"box"},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.5,0.5,0.5]}}}},
+            {"id":"yard_cam","name":"Yard Cam","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[0,0,0],"fov":50}}},
+            {"id":"cave_pillar","name":"Cave Pillar","components":{"Transform":{"translation":[-4,2,0]},"Visual":{"kind":"box"},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[1,2,1]}}}},
+            {"id":"cave_cam","name":"Cave Cam","components":{"Transform":{"translation":[0,8,-12]},"Camera":{"target":[0,1,0],"fov":40}}}
+        ]
+    }"##
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", scene)
+    let _ = texts.scripts.insert("game", "")
+    let Reading { project, issues, .. } = read_project_playable(texts)
+    std.test.assert_eq("playable issues", issues.len(), 0u64)
+
+    let arc = match Arcade.from_project(project) { .Ok(a) => move a, .Err(e) => { std.test.assert_eq("from_project", e, ""); return } }
+    // ONLY yard + shared entities start! Cave pillar MUST NOT exist yet!
+    assert arc.poses.contains("hero")
+    assert arc.poses.contains("yard_box")
+    assert !arc.poses.contains("cave_pillar")
+    assert arc.physics.body("yard_box") is .Some(_)
+    assert arc.physics.body("cave_pillar") is .None
+    std.test.assert_eq("yard fov", arc.camera.fov, 50.0f32)
+    std.test.assert_eq("seen level yard", arc.seen_level_json(), "[\"yard\",0]")
+
+    // Move hero & impart velocity before switching to cave with `carry = ["hero"]`
+    let hero_idx = match arc.actor_index("hero") { .Some(i) => i, .None => { assert false; return } }
+    let move_ch = ActorChange.none()
+    move_ch.translation = .Some([2.5f32, 3.0f32, -1.0f32])
+    move_ch.velocity = .Some([4.0f32, 0.0f32, -2.0f32])
+    move_ch.snap = true
+    assert arc.wish_actor(hero_idx, move move_ch) is .Ok(_)
+    assert arc.carry_out_actors() is .Ok(_)
+
+    assert arc.switch_level(project, "cave", ["hero"], 10u32) is .Ok(_)
+    assert arc.poses.contains("hero")
+    assert arc.poses.contains("cave_pillar")
+    assert !arc.poses.contains("yard_box")
+    assert arc.physics.body("cave_pillar") is .Some(_)
+    assert arc.physics.body("yard_box") is .None
+    std.test.assert_eq("cave fov", arc.camera.fov, 40.0f32)
+    assert arc.camera.cut
+    std.test.assert_eq("seen level cave", arc.seen_level_json(), "[\"cave\",10]")
+
+    // Carried hero preserved both live translation and velocity!
+    let .Some(hp) = arc.poses.get_view("hero") else { assert false; return }
+    std.test.assert_eq("carried x", hp.at.translation[0u64], 2.5f32)
+    let .Some(hbp) = arc.physics.pose("hero") else { assert false; return }
+    std.test.assert_eq("carried vx", hbp.velocity[0u64], 4.0f32)
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: Streamed Cell World & Atomic Floating-Origin Rebase (`levels_stream.py`)
+// ---------------------------------------------------------------------------
+
+test "streamed_cells_load_unload_and_rebase_floating_origin" {
+    let game = r##"{
+        "schema":1,"id":"stream-world","name":"Stream World","scene":"main","seed":1,"tickLimit":600,"rules":"game",
+        "environment":{},"terrain":{"form":"flat"},
+        "play":{
+            "levels":{
+                "version":1,"initial":"c0_0_0","shared":["walker","cam"],
+                "scenes":{"c0_0_0":{}},
+                "cells":{
+                    "size":64,"focus":"walker",
+                    "origins":{"c0_0_0":[0,0,0],"c1_0_0":[1,0,0],"c2_0_0":[2,0,0]},
+                    "stream":{
+                        "load":40,"release":56,"recenter":1,"focus":["walker"],"assign":true,
+                        "extent":{"min":[0,0,0],"max":[3,0,0]}
+                    }
+                }
+            }
+        }
+    }"##
+    let scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"walker","name":"Walker","components":{"Transform":{"translation":[0,1,0]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"sphere","radius":0.5}}}},
+            {"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,10,16]},"Camera":{"target":[0,0,0],"fov":45}}},
+            {"id":"near_post","name":"Near Post","components":{"Transform":{"translation":[4,1,0]},"Visual":{"kind":"box"},"Driver":{}}},
+            {"id":"far_tower","name":"Far Tower","components":{"Transform":{"translation":[130,2,0]},"Visual":{"kind":"box"},"Driver":{}}}
+        ]
+    }"##
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", scene)
+    let _ = texts.scripts.insert("game", "")
+    let Reading { project, issues, .. } = read_project_playable(texts)
+    std.test.assert_eq("stream issues", issues.len(), 0u64)
+
+    let arc = match Arcade.from_project(project) { .Ok(a) => move a, .Err(e) => { std.test.assert_eq("stream start", e, ""); return } }
+    assert arc.poses.contains("walker")
+    assert arc.poses.contains("near_post")
+    assert !arc.poses.contains("far_tower")
+
+    // Move walker to x=130 (cell [2,0,0], distance 2 > recenter 1 -> triggers floating-origin rebase by 128 m!)
+    let w_idx = match arc.actor_index("walker") { .Some(i) => i, .None => { assert false; return } }
+    let move_w = ActorChange.none()
+    move_w.translation = .Some([130.0f32, 1.0f32, 0.0f32])
+    move_w.snap = true
+    assert arc.wish_actor(w_idx, move move_w) is .Ok(_)
+    assert arc.carry_out_actors() is .Ok(_)
+
+    let delta_opt = match arc.step_stream_levels(project, 5u32) {
+        .Ok(d) => move d
+        .Err(e) => { std.test.assert_eq("step_stream", e, ""); return }
+    }
+    let .Some(delta) = move delta_opt else { assert false; return }
+    let .Some(shift) = delta.rebased_shift else { assert false; return }
+    std.test.assert_eq("rebase shift x", shift.x, 128.0f64)
+
+    // Walker & camera rebased atomically by -128 m!
+    let .Some(wp) = arc.poses.get_view("walker") else { assert false; return }
+    std.test.assert_eq("rebased walker x", wp.at.translation[0u64], 2.0f32)
+    std.test.assert_eq("rebased cam eye x", arc.camera.eye[0u64], -128.0f32)
+    // Far tower is now resident & placed at 130 - 128 = 2.0 m!
+    let .Some(ftp) = arc.poses.get_view("far_tower") else { assert false; return }
+    std.test.assert_eq("far_tower local x", ftp.at.translation[0u64], 2.0f32)
+    assert ftp.visible
+    // Rust removes the pose and member altogether. On return this entity
+    // gets its own original transform and membership again.
+    assert arc.poses.get_view("near_post") is .None
+    assert arc.sdk.find_actor("near_post") is .None
+    let back = ActorChange.none()
+    back.translation = .Some([-128.0f32, 1.0f32, 0.0f32])
+    back.snap = true
+    let .Some(walker) = arc.actor_index("walker") else { assert false; return }
+    assert arc.wish_actor(walker, move back) is .Ok(_)
+    assert arc.carry_out_actors() is .Ok(_)
+    assert arc.step_stream_levels(project, 6u32) is .Ok(_)
+    assert arc.poses.get_view("far_tower") is .None
+    assert arc.poses.get_view("near_post") is .Some(v) && v.visible && v.at.translation[0u64] == 4.0f32
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: Behavior-Before-Physics Ordering & `EchoGame` Digest Invariance
+// ---------------------------------------------------------------------------
+
+priv struct BatchPushModule {
+    pushed: bool
+}
+
+impl GameplayModule for BatchPushModule {
+    fn abi_tag(_m: BatchPushModule) -> ScriptAbiTag { ScriptAbiTag.new("batch_push", "bp_v1", SCRIPT_FLAG_DETERMINISTIC) }
+    fn module_id(_m: BatchPushModule) -> str { "batch_push" }
+    fn clone_module(m: BatchPushModule) -> BatchPushModule { BatchPushModule { pushed: m.pushed } }
+    fn snapshot_state_json(m: BatchPushModule) -> str { if m.pushed { "{\"p\":true}" } else { "{\"p\":false}" } }
+    fn restore_state_json(mut m: BatchPushModule, json: str) -> Result<(), ScriptError> {
+        m.pushed = json.contains("true")
+        .Ok(())
+    }
+    fn step(mut _m: BatchPushModule, mut ctx: HookCtx) -> Result<(), ScriptError> { ctx.charge(1u64) }
+    fn on_world_timer(mut _m: BatchPushModule, mut _ctx: HookCtx, _t: TimerEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_world_message(mut _m: BatchPushModule, mut _ctx: HookCtx, _msg: MessageEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_spawn(mut _m: BatchPushModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_tick(mut _m: BatchPushModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_trigger(mut _m: BatchPushModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _h: TriggerHit) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_batch(mut m: BatchPushModule, mn: str, mut ctx: HookCtx, mut rows: [BehaviorRow]) -> Result<(), ScriptError> {
+        ctx.charge(2u64)?
+        if mn == "pusher" && !m.pushed && rows.len() > 0u64 {
+            m.pushed = true
+            // Move kinematic collider onto the sensor pad BEFORE physics runs on tick 1!
+            ctx.change_translation(rows[0u64].me, [0.0f32, 0.5f32, 0.0f32])
+        }
+        .Ok(())
+    }
+    fn on_behavior_message(mut _m: BatchPushModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _msg: MessageEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_timer(mut _m: BatchPushModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _t: TimerEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_destroy(mut _m: BatchPushModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+}
+
+test "behavior_batch_runs_before_physics_and_echo_digest_is_preserved" {
+    // 1. Batched behavior moving a kinematic collider onto a sensor MUST produce a contact during tick 1's physics step!
+    let cfg = PhysicsConfig.default()
+    cfg.gravity = [0.0f32, 0.0f32, 0.0f32]
+    let phys = match Physics.new(move cfg) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+    let kin = Body.default()
+    kin.kind = .Kinematic
+    kin.terrain = false
+    kin.shape = .Sphere { radius: 0.5f32 }
+    assert phys.insert("mover", kin, [-5.0f32, 0.5f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    let sens = Body.default()
+    sens.kind = .Static
+    sens.sensor = true
+    sens.terrain = false
+    sens.shape = .Box { half_extents: [1.0f32, 1.0f32, 1.0f32] }
+    assert phys.insert("pad", sens, [0.0f32, 0.5f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+
+    let sdk = SdkStore.new("main")
+    sdk.register_behavior("pusher", true)
+    let binds = Vec.new<BehaviorBinding>()
+    binds.push(BehaviorBinding { name: "p", module: "pusher", params_json: "{}", state_json: "{}", initial_state_json: "{}" })
+    sdk.register_actor(SdkActor {
+        id: "mover", pool: .None, active: true, generation: 1u32
+        translation: [-5.0f32, 0.5f32, 0.0f32], rotation: IDENTITY_QUAT, scale: [1.0f32, 1.0f32, 1.0f32]
+        visible: true, components: pe_codec.SortedMap.new<str>(), bindings: move binds
+    })
+    let arc = Arcade.bare(move phys, Terrain.default(), -1000.0f32, move sdk)
+    arc.poses.set("mover", ActorPose.new(Presentation { translation: [-5.0f32, 0.5f32, 0.0f32], rotation: IDENTITY_QUAT, scale: [1.0f32, 1.0f32, 1.0f32] }))
+
+    let run = match Run.new(SimState.new(move arc, 1u32, 600u32, 0u8), BatchPushModule { pushed: false }, "bp") {
+        .Ok(r) => move r
+        .Err(_) => { assert false; return }
+    }
+    match run.step() {
+        .Ok(_) => {}
+        .Err(e) => { std.test.assert_eq("pool-cast step 1", e, ""); return }
+    }
+    // On tick 1 ITSELF, `mover` moved from x=-5 to x=0 before physics and triggered sensor `pad`!
+    assert run.state.play.physics.events.len() >= 1u64
+    let .Some(pose) = run.state.play.physics.pose("mover") else { assert false; return }
+    std.test.assert_eq("mover moved tick 1", pose.translation[0u64], 0.0f32)
+
+    // 2. Verify G12 `EchoGame` route `switches` still hits `ECHO_SWITCHES_DIGEST64` bit-exact!
+    let earc = match echo_build_arcade() { .Ok(a) => move a, .Err(_) => { assert false; return } }
+    let erun = match Run.new(SimState.new(move earc, 1u32, 3600u32, 0u8), EchoGame.new(), "echo") {
+        .Ok(r) => move r
+        .Err(_) => { assert false; return }
+    }
+    assert erun.input(Command.input("m1", 1u32, 0u8, "{\"moveX\":1,\"record\":1}")) is .Ok(_)
+    assert erun.input(Command.input("m61", 61u32, 0u8, "{}")) is .Ok(_)
+    assert erun.step_n(150u32) is .Ok(_)
+    assert erun.module.state.open
+    let d_hex = erun.digest()
+    assert d_hex.starts_with(ECHO_SWITCHES_DIGEST64)
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: Real `pe-play` `ScriptRun<S>` Execution inside `Arcade` (`ScriptedRun`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct ArcadeTestProgram {
+    fail_on_tick: u32
+}
+
+impl pe.Game for ArcadeTestProgram {
+    fn enter(mut p: ArcadeTestProgram, move lent: pe.Lent) -> i64 {
+        let mode = lent.call.mode
+        if mode == pe.MODE_ABOUT {
+            // World (module 0) + 1 batched behavior "mover" with onBatch
+            let data = std.bytes.Bytes.new()
+            data.push_str("[{\"name\":\"mover\",\"hooks\":[\"onBatch\"]}]")
+            let take = lent.take
+            let _ = take(lent.desk, [], data.view_of())
+            return 0i64
+        }
+        if mode == pe.MODE_MAKE || mode == pe.MODE_DROP || mode == pe.MODE_MOVE || mode == pe.MODE_RELOAD {
+            return 0i64
+        }
+        if mode == pe.MODE_GIVE {
+            let data = std.bytes.Bytes.new()
+            data.push_str("{}")
+            let row = pe.CommandRow {
+                op: 0u32, field: 0u32, owner: 0u32, call: 1u32, target: pe.Id.none()
+                number: 0u32, flags: 0u32, at: [0.0f32; 4]
+                key: pe.Span { from: 0u32, to: 2u32 }, data: pe.Span { from: 0u32, to: 2u32 }
+            }
+            let take = lent.take
+            let _ = take(lent.desk, [row], data.view_of())
+            return 0i64
+        }
+        if mode != pe.MODE_STEP { return 0i64 }
+        if p.fail_on_tick > 0u32 && lent.call.tick == p.fail_on_tick {
+            let data = std.bytes.Bytes.new()
+            data.push_str("script_boom")
+            let row = pe.CommandRow {
+                op: 0u32, field: 0u32, owner: 0u32, call: 1u32, target: pe.Id.none()
+                number: 0u32, flags: 0u32, at: [0.0f32; 4]
+                key: pe.Span.empty(), data: pe.Span { from: 0u32, to: data.len().to_u32() }
+            }
+            let take = lent.take
+            let _ = take(lent.desk, [row], data.view_of())
+            return -1i64
+        }
+
+        // Batched behavior (module == 1): pushes owned dynamic actor forward BEFORE physics!
+        if lent.call.module == 1u32 {
+            let rows = Vec.new<pe.CommandRow>()
+            let data = std.bytes.Bytes.new()
+            for oi in 0u64..lent.owners.len() {
+                let ow = lent.owners[oi]
+                let id = pe.Id { index: ow.actor, generation: lent.actors[ow.actor.to_u64()].generation }
+                let row = pe.CommandRow {
+                    op: pe.OP_CHANGE, field: pe.FIELD_VELOCITY, owner: oi.to_u32(), call: (oi + 1u64).to_u32()
+                    target: id, number: 0u32, flags: 0u32, at: [6.0f32, 0.0f32, 0.0f32, 0.0f32]
+                    key: pe.Span.empty(), data: pe.Span.empty()
+                }
+                rows.push(row)
+            }
+            let take = lent.take
+            let _ = take(lent.desk, rows.view_of(), data.view_of())
+            return 0i64
+        }
+
+        // World script (module == 0): emits actor changes, UI, weather, progress, named sound,
+        // delayed sound, decals, bends, rumble, event, and finishes on tick 4!
+        let rows = Vec.new<pe.CommandRow>()
+        let data = std.bytes.Bytes.new()
+        let call_n: u32 = 1u32
+
+        // Find "lamp" actor index
+        let lamp_idx = pe.NONE
+        for ai in 0u64..lent.actors.len() {
+            let ws = lent.words[lent.actors[ai].name.to_u64()]
+            if pe.reads(lent.texts[ws.from.to_u64()..ws.to.to_u64()], "lamp") {
+                lamp_idx = ai.to_u32()
+                break
+            }
+        }
+        if lent.call.tick == 1u32 && lamp_idx != pe.NONE {
+            let lid = pe.Id { index: lamp_idx, generation: lent.actors[lamp_idx.to_u64()].generation }
+            // Edit light lumens & color
+            let lj = "{\"color\":\"#ffcc66\",\"lumens\":450}"
+            let l0 = data.len().to_u32()
+            data.push_str(lj)
+            rows.push(pe.CommandRow {
+                op: pe.OP_CHANGE, field: pe.FIELD_LIGHT, owner: 0u32, call: call_n, target: lid
+                number: 0u32, flags: pe.ROW_JSON, at: [0.0f32; 4]
+                key: pe.Span.empty(), data: pe.Span { from: l0, to: data.len().to_u32() }
+            })
+            call_n += 1u32
+
+            // Edit animation expressions + locomotion
+            let aj = "{\"fade\":0.2,\"expressions\":{\"smile\":0.75},\"locomotion\":{\"velocity\":[2.8,0,0],\"grounded\":true}}"
+            let a0 = data.len().to_u32()
+            data.push_str(aj)
+            rows.push(pe.CommandRow {
+                op: pe.OP_CHANGE, field: pe.FIELD_ANIMATION, owner: 0u32, call: call_n, target: lid
+                number: 0u32, flags: pe.ROW_JSON, at: [0.0f32; 4]
+                key: pe.Span.empty(), data: pe.Span { from: a0, to: data.len().to_u32() }
+            })
+            call_n += 1u32
+
+            // PUT_UI
+            let uj = "{\"score\":42}"
+            let u0 = data.len().to_u32()
+            data.push_str(uj)
+            rows.push(pe.CommandRow {
+                op: pe.OP_PUT, field: pe.PUT_UI, owner: 0u32, call: call_n, target: pe.Id.none()
+                number: 0u32, flags: pe.ROW_JSON | pe.ROW_DIRECT, at: [0.0f32; 4]
+                key: pe.Span.empty(), data: pe.Span { from: u0, to: data.len().to_u32() }
+            })
+            call_n += 1u32
+
+            // PUT_WEATHER
+            let wj = "{\"wind\":5.5,\"rain\":0.8}"
+            let w0 = data.len().to_u32()
+            data.push_str(wj)
+            rows.push(pe.CommandRow {
+                op: pe.OP_PUT, field: pe.PUT_WEATHER, owner: 0u32, call: call_n, target: pe.Id.none()
+                number: 0u32, flags: pe.ROW_JSON | pe.ROW_DIRECT, at: [0.0f32; 4]
+                key: pe.Span.empty(), data: pe.Span { from: w0, to: data.len().to_u32() }
+            })
+            call_n += 1u32
+
+            // PUT_DECALS
+            let dj = "[{\"id\":\"scorch\",\"position\":[1,0,2],\"material\":\"ash\",\"ticks\":5}]"
+            let d0 = data.len().to_u32()
+            data.push_str(dj)
+            rows.push(pe.CommandRow {
+                op: pe.OP_PUT, field: pe.PUT_DECALS, owner: 0u32, call: call_n, target: pe.Id.none()
+                number: 0u32, flags: pe.ROW_JSON | pe.ROW_DIRECT, at: [0.0f32; 4]
+                key: pe.Span.empty(), data: pe.Span { from: d0, to: data.len().to_u32() }
+            })
+            call_n += 1u32
+
+            // PUT_RUMBLE
+            let rj = "{\"low\":0.6,\"high\":0.9,\"ticks\":3}"
+            let r0 = data.len().to_u32()
+            data.push_str(rj)
+            rows.push(pe.CommandRow {
+                op: pe.OP_PUT, field: pe.PUT_RUMBLE, owner: 0u32, call: call_n, target: pe.Id.none()
+                number: 0u32, flags: pe.ROW_JSON | pe.ROW_DIRECT, at: [0.0f32; 4]
+                key: pe.Span.empty(), data: pe.Span { from: r0, to: data.len().to_u32() }
+            })
+            call_n += 1u32
+
+            // OP_SOUND (delayed sound scheduled for tick 3 -> sample = 2400!)
+            let sj = "{\"cue\":\"chime\",\"sample\":2400}"
+            let s0 = data.len().to_u32()
+            data.push_str(sj)
+            rows.push(pe.CommandRow {
+                op: pe.OP_SOUND, field: 0u32, owner: 0u32, call: call_n, target: pe.Id.none()
+                number: 0u32, flags: pe.ROW_JSON, at: [0.0f32; 4]
+                key: pe.Span.empty(), data: pe.Span { from: s0, to: data.len().to_u32() }
+            })
+            call_n += 1u32
+
+            // OP_EVENT
+            let ek0 = data.len().to_u32()
+            data.push_str("lit")
+            let ek1 = data.len().to_u32()
+            data.push_str("{\"ok\":true}")
+            rows.push(pe.CommandRow {
+                op: pe.OP_EVENT, field: 0u32, owner: 0u32, call: call_n, target: pe.Id.none()
+                number: 0u32, flags: pe.ROW_JSON, at: [0.0f32; 4]
+                key: pe.Span { from: ek0, to: ek1 }, data: pe.Span { from: ek1, to: data.len().to_u32() }
+            })
+            call_n += 1u32
+        }
+        if lent.call.tick == 4u32 {
+            let fj = "{\"win\":true,\"reason\":\"done\"}"
+            let f0 = data.len().to_u32()
+            data.push_str(fj)
+            rows.push(pe.CommandRow {
+                op: pe.OP_FINISH, field: 0u32, owner: 0u32, call: call_n, target: pe.Id.none()
+                number: 0u32, flags: pe.ROW_JSON, at: [0.0f32; 4]
+                key: pe.Span.empty(), data: pe.Span { from: f0, to: data.len().to_u32() }
+            })
+        }
+        let take = lent.take
+        let _ = take(lent.desk, rows.view_of(), data.view_of())
+        0i64
+    }
+}
+
+test "arcade_executes_pe_play_scripts_with_all_outputs_and_atomic_rollback" {
+    let game = r##"{
+        "schema":1,"id":"scripted-world","name":"Scripted World","scene":"main","seed":9,"tickLimit":600,"rules":"game",
+        "environment":{},"terrain":{"form":"flat"},
+        "play":{
+            "physics":{"gravity":[0,0,0]},
+            "npc":{"budget":16},
+            "audio":{"cues":{"chime":{"pitch":1}},"soundEvents":{"steps":{"cues":["step_a","step_b"],"selection":"sequential"}},"parameters":{"tension":{"min":0,"max":1,"default":0.2}}},
+            "sdk":{
+                "version":1,
+                "behaviors":{
+                    "mover":{"script":"mover","batch":true,"write":["Body"],"hooks":["onBatch"]}
+                }
+            }
+        }
+    }"##
+    let scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"sled","name":"Sled","components":{
+                "Transform":{"translation":[0,1,0]},
+                "Driver":{"bindings":{"m":{"module":"mover"}}},
+                "Body":{"kind":"dynamic","shape":{"type":"sphere","radius":0.5},"mass":1},
+                "Policy":{"role":"guard"}
+            }},
+            {"id":"lamp","name":"Lamp","components":{
+                "Transform":{"translation":[2,2,0]},
+                "Driver":{},
+                "Light":{"color":"#ffffff","lumens":100,"radius":8},
+                "Spot":{"kind":"cover","capacity":2}
+            }},
+            {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[0,0,0],"fov":45}}}
+        ]
+    }"##
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", scene)
+    let _ = texts.scripts.insert("game", "")
+    let _ = texts.scripts.insert("mover", "")
+    let Reading { project, issues, .. } = read_project_playable(texts)
+    std.test.assert_eq("scripted playable issues", issues.len(), 0u64)
+
+    // Verify `npc_json`, `sdk_json`, `Policy`, and `Spot` were preserved cleanly!
+    let .Some(play) = project.game.play else { assert false; return }
+    assert play.npc_json is .Some(_) && play.sdk_json is .Some(_)
+    assert project.scene.entities[0u64].plugin_data.contains("npc.Policy")
+    assert project.scene.entities[1u64].plugin_data.contains("npc.Spot")
+
+    let run = match ScriptedRun.start(project.clone_project(), pe.BuiltIn.new(ArcadeTestProgram { fail_on_tick: 0u32 }), NoPlugins {}, 9u32) {
+        .Ok(r) => move r
+        .Err(e) => { std.test.assert_eq("ScriptedRun.start", e, ""); return }
+    }
+
+    // Tick 1: batched behavior pushes `sled` BEFORE physics + world script edits lamp, UI, weather, decals, rumble, delayed sound!
+    match run.step() {
+        .Ok(_) => {}
+        .Err(e) => { std.test.assert_eq("scripted step 1 failed: ${e}", e, ""); return }
+    }
+    let .Some(sled_pose) = run.arcade.physics.pose("sled") else { assert false; return }
+    assert sled_pose.translation[0u64] > 0.08f32
+    let .Some(lamp_pose) = run.arcade.poses.get_view("lamp") else { assert false; return }
+    let .Some(lamp_light) = lamp_pose.light else { assert false; return }
+    std.test.assert_eq("light color", lamp_light.color, "#ffcc66")
+    std.test.assert_eq("light lumens", lamp_light.lumens, 450.0f32)
+    let .Some(lamp_anim) = lamp_pose.animation else { assert false; return }
+    assert lamp_anim.morphs.len() == 1u64 && lamp_anim.morphs[0u64].target == "smile" && lamp_anim.morphs[0u64].weight == 0.75f32
+    let .Some(motion) = lamp_anim.locomotion else { assert false; return }
+    assert motion.request.velocity == .Some([2.8f32, 0.0f32, 0.0f32]) && motion.request.grounded
+    // A locomotion request takes an optional velocity vector. Scalar speed belongs to the samples.
+    let .Ok(invalid_motion) = json_parse("{\"speed\":2.8,\"grounded\":true}") else { assert false; return }
+    assert LocomotionRequest.from_json_value(invalid_motion) is .Err(_)
+    std.test.assert_eq("ui json", run.arcade.ui_json, "{\"score\":42}")
+    std.test.assert_eq("weather wind", run.arcade.weather.wind, 5.5f32)
+    std.test.assert_eq("decals count", run.arcade.runtime.decals.len(), 1u64)
+    std.test.assert_eq("rumble count", run.arcade.runtime.rumble.len(), 1u64)
+    // Delayed sound (sample 2400 -> tick 3) MUST NOT have fired on tick 1!
+    std.test.assert_eq("delayed queued", run.arcade.runtime.sound_rt.delayed.len(), 1u64)
+    let audio_t1 = 0u64
+    let lit_ev = false
+    for i in 0u64..run.events.len() {
+        if run.events[i].kind == "audio" { audio_t1 += 1u64 }
+        if run.events[i].kind == "game.lit" { lit_ev = true }
+    }
+    std.test.assert_eq("no delayed audio at tick 1", audio_t1, 0u64)
+    assert lit_ev
+
+    // Tick 2 -> still queued; Tick 3 -> delayed sound fires on exact tick 3!
+    match run.step() {
+        .Ok(_) => {}
+        .Err(e) => { std.test.assert_eq("scripted step 2 failed: ${e}", e, ""); return }
+    }
+    match run.step() {
+        .Ok(_) => {}
+        .Err(e) => { std.test.assert_eq("scripted step 3 failed: ${e}", e, ""); return }
+    }
+    std.test.assert_eq("delayed drained", run.arcade.runtime.sound_rt.delayed.len(), 0u64)
+    let fired_t3 = false
+    for i in 0u64..run.events.len() {
+        if run.events[i].kind == "audio" && run.events[i].tick == 3u32 && run.events[i].detail.contains("\"chime\"") {
+            fired_t3 = true
+        }
+    }
+    assert fired_t3
+
+    // Tick 4 -> OP_FINISH concludes the match + recording seals intact!
+    match run.step() {
+        .Ok(_) => {}
+        .Err(e) => { std.test.assert_eq("scripted step 4 failed: ${e}", e, ""); return }
+    }
+    assert run.result is .Some(_)
+    let rec = run.saved_recording()
+    assert rec.is_intact() && rec.ticks == 4u32
+
+    // Atomic rollback test: script fails on tick 2 -> state stays bit-identical to tick 1!
+    let bad = match ScriptedRun.start(project, pe.BuiltIn.new(ArcadeTestProgram { fail_on_tick: 2u32 }), NoPlugins {}, 9u32) {
+        .Ok(r) => move r
+        .Err(_) => { assert false; return }
+    }
+    assert bad.step() is .Ok(_)
+    let d1 = bad.digest()
+    assert bad.step() is .Err(_)
+    std.test.assert_eq("rollback tick", bad.tick, 1u32)
+    std.test.assert_eq("rollback digest", bad.digest(), d1)
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: Parent-Child Hierarchy Propagation (`locals`)
+// ---------------------------------------------------------------------------
+
+test "parent_child_locals_propagate_before_and_sync_after_physics" {
+    let game = r##"{"schema":1,"id":"hier","name":"Hier","scene":"main","seed":1,"tickLimit":600,"rules":"game","environment":{},"terrain":{"form":"flat"},"play":{"physics":{"gravity":[0,0,0]}}}"##
+    let scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"ship","name":"Ship","components":{"Transform":{"translation":[0,1,0]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"box","halfExtents":[1,0.5,1]}}}},
+            {"id":"turret","name":"Turret","parent":"ship","components":{"Transform":{"translation":[0,2,0]},"Driver":{},"Visual":{"kind":"box"}}},
+            {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[0,0,0],"fov":45}}}
+        ]
+    }"##
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", scene)
+    let _ = texts.scripts.insert("game", "")
+    let Reading { project, .. } = read_project_playable(texts)
+    let run = match Run.start(project, "", StillModule.new(), 1u32) { .Ok(r) => move r, .Err(_) => { assert false; return } }
+
+    let ship_i = match run.state.play.actor_index("ship") { .Some(i) => i, .None => { assert false; return } }
+    let move_s = ActorChange.none()
+    move_s.translation = .Some([10.0f32, 3.0f32, -4.0f32])
+    move_s.snap = true
+    assert run.state.play.wish_actor(ship_i, move move_s) is .Ok(_)
+    match run.step() {
+        .Ok(_) => {}
+        .Err(e) => { std.test.assert_eq("pool-cast step 1", e, ""); return }
+    }
+
+    // Child `turret` followed `ship` via `locals` ([0,2,0]) -> world [10, 5, -4]!
+    let .Some(tp) = run.state.play.poses.get_view("turret") else { assert false; return }
+    std.test.assert_eq("turret x", tp.at.translation[0u64], 10.0f32)
+    std.test.assert_eq("turret y", tp.at.translation[1u64], 5.0f32)
+    std.test.assert_eq("turret z", tp.at.translation[2u64], -4.0f32)
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: Cutscene Sequences, Steady Horizon, StagedPose & `voters` Skip Voting
+// ---------------------------------------------------------------------------
+
+test "cutscene_sequences_drive_shots_lights_staged_poses_and_voters_skip" {
+    let game = r##"{
+        "schema":1,"id":"cutscene","name":"Cutscene","scene":"main","seed":1,"tickLimit":600,"rules":"game",
+        "environment":{},"terrain":{"form":"flat"},
+        "play":{
+            "sequences":{
+                "intro":{
+                    "durationTicks":20,"skippable":true,"skipControl":"skip",
+                    "shots":[
+                        {"id":"s1","fromTick":0,"toTick":5,"follow":"hero","followOffset":[0,2,6],"lookAt":"hero","fov":50,"steady":true,"lights":[{"id":"key","color":"#ffeecc","lumens":300,"radius":10,"position":[1,4,2]}],"staged":[{"actor":"hero","part":"upper","asset":"hero.glb","clip":"wave","inherit":true}]},
+                        {"id":"s2","fromTick":6,"toTick":20,"eye":[12,6,12],"target":[0,1,0],"fov":35}
+                    ],
+                    "events":[{"tick":6,"name":"cut_to_wide"}]
+                }
+            }
+        }
+    }"##
+    let scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"hero","name":"Hero","components":{"Transform":{"translation":[1,0,0]},"Driver":{},"Visual":{"kind":"box"}}},
+            {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[0,0,0],"fov":45}}}
+        ]
+    }"##
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", scene)
+    let _ = texts.scripts.insert("game", "")
+    let Reading { project, issues, .. } = read_project_playable(texts)
+    std.test.assert_eq("cutscene issues", issues.len(), 0u64)
+
+    let run = match Run.start(project, "", StillModule.new(), 1u32) { .Ok(r) => move r, .Err(_) => { assert false; return } }
+    assert run.state.play.runtime.sequences.command("{\"action\":\"play\",\"sequence\":\"intro\"}", 0u32) is .Ok(_)
+
+    // Tick 1: Shot 1 active -> follows hero ([1,2,6] -> [1,0,0]), shot light active, `StagedPose` applied!
+    match run.step() {
+        .Ok(_) => {}
+        .Err(e) => { std.test.assert_eq("pool-cast step 1", e, ""); return }
+    }
+    std.test.assert_eq("shot1 eye x", run.state.play.camera.eye[0u64], 1.0f32)
+    std.test.assert_eq("shot1 fov", run.state.play.camera.fov, 50.0f32)
+    std.test.assert_eq("shot1 lights", run.state.play.runtime.sequences.active_shot_lights.len(), 1u64)
+    let .Some(hp) = run.state.play.poses.get_view("hero") else { assert false; return }
+    assert hp.staged is .Some(sp) && sp.part == "upper" && sp.layers.len() == 1u64 && sp.layers[0u64].clip == "wave"
+
+    // Advance to tick 7 (elapsed_ticks == 6 from tick 1 start) -> hard cut to Shot 2 (fov 35, cut == true, event `cut_to_wide` emitted!)
+    assert run.step_n(6u32) is .Ok(7u32)
+    std.test.assert_eq("shot2 fov", run.state.play.camera.fov, 35.0f32)
+    assert run.state.play.camera.cut
+    assert run.state.play.runtime.sequences.tick_events.len() == 1u64
+    std.test.assert_eq("shot2 event", run.state.play.runtime.sequences.tick_events[0u64], "cut_to_wide")
+
+    // Press `skip` with `voters: [0]` on tick 8 -> sequence skips cleanly and isolates `skip` from gameplay scripts!
+    assert run.input(Command.input("sk", 8u32, 0u8, "{\"skip\":1,\"voters\":[0]}")) is .Ok(_)
+    match run.step() {
+        .Ok(_) => {}
+        .Err(e) => { std.test.assert_eq("pool-cast step 1", e, ""); return }
+    }
+    assert !run.state.play.runtime.sequences.is_active()
+    assert !run.state.play.runtime.sequences.skip_isolation.consume_for_script("skip")
+    assert run.state.play.runtime.sequences.skip_isolation.consume_for_script("moveX")
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: Controls (`presentation.controls`, Player Rebindings, `params`/`xr`/`seats`)
+// ---------------------------------------------------------------------------
+
+test "controls_presentation_fallback_rebindings_and_rich_inputs" {
+    let g = Game.default("ctrl", "Ctrl")
+    g.play = .Some(Play.default())
+    let p = Project.new(move g, SceneData.new("main"))
+    p.ui = r##"{"presentation":{"controls":{"move":false,"actions":[{"id":"fire","key":"KeyE"},{"id":"jump","key":"Space"}]}}}"##
+
+    // Resolves `presentation.controls` fallback + applies player rebinding (`fire+` -> KeyF, invertY, sensitivity)
+    let plan = match resolve_project_controls(p, r##"{"invertY":true,"sensitivity":1.75,"bindings":{"fire+":{"keys":["KeyF"],"button":2}}}"##) {
+        .Ok(c) => move c
+        .Err(e) => { std.test.assert_eq("rebind", e, ""); return }
+    }
+    assert plan.invert_y
+    std.test.assert_eq("sensitivity", plan.sensitivity, 1.75f64)
+    std.test.assert_eq("bindings len", plan.bindings.len(), 2u64)
+    std.test.assert_eq("rebound fire key", plan.bindings[0u64].keys[0u64].name(), "KeyF")
+    assert plan.bindings[0u64].button == .Some(2u32)
+
+    // Invalid chord rejected (duplicate/unknown modifier or invalid key id)
+    assert plan.apply_rebindings(r##"{"bindings":{"fire+":"BadMod+KeyA"}}"##) is .Err(_)
+    assert plan.apply_rebindings(r##"{"bindings":{"fire+":"bad key!"}}"##) is .Err(_)
+
+    // Rich input fields: `params`, `triggers`, `xr`, `seats`, `voters`, `subtick`
+    let cs = ControlsState.default()
+    cs.begin_tick()
+    assert cs.apply(r##"{"moveX":0.5,"subtick":{"moveX":0.25},"voters":[0,1],"params":{"fov":1.2},"triggers":["ping"],"xr":{"head":{"position":[0,1.7,0],"orientation":[0,0,0,1]}},"seats":{"1":{"jump":1}}}"##) is .Ok(_)
+    std.test.assert_eq("seat 0 moveX", cs.axis("moveX"), 0.5f32)
+    std.test.assert_eq("seat 1 jump", cs.seat_axis(1u8, "jump"), 1.0f32)
+    assert cs.xr_json is .Some(_)
+    assert cs.input_triggers.len() == 1u64 && cs.input_triggers[0u64] == "ping"
+    assert cs.input_params.contains("fov")
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: Animation Graph Machine, Locomotion & Audio EventBank / Parameters
+// ---------------------------------------------------------------------------
+
+test "animation_graph_transitions_and_audio_events_in_live_tick" {
+    let arc = Arcade.bare(Physics.default(), Terrain.default(), -1000.0f32, SdkStore.new("main"))
+    let pose = ActorPose.new(Presentation.default())
+    pose.clip = .Some("idle")
+    pose.animation = .Some(Animation {
+        graph: .Some("idle")
+        graph_params: [NamedWeight { name: "speed", value: 3.5f32 }]
+        locomotion: .Some(Locomotion { velocity: [2.8f32, 0.0f32, 0.0f32], scale: 1.0f32, ..Locomotion.default() })
+    })
+    arc.poses.set("runner", move pose)
+
+    // Attach an `AnimGraphMachine` that transitions idle -> run when speed > 2.0
+    let gm = AnimGraphMachine.new("idle")
+    gm.states.push(AnimGraphState { name: "idle", clip: "idle", looping: true, speed: 1.0f32 })
+    gm.states.push(AnimGraphState { name: "run", clip: "run", looping: true, speed: 1.2f32 })
+    gm.edges.push(AnimGraphEdge {
+        from_state: "idle", to_state: "run"
+        conditions: [AnimCondition { param: "speed", op: .Gt, rhs: .Float(2.0f32) }]
+        fade_duration: 0.25f32, priority: 1i32
+    })
+    let _ = arc.runtime.anim_graphs.insert("runner", move gm)
+
+    // Configure soundEvents + audio parameters
+    arc.runtime.sound_rt = SoundRuntime.from_audio_json(
+        r##"{"soundEvents":{"footstep":{"cues":["left_step","right_step"],"selection":"sequential"}},"parameters":{"tension":{"min":0,"max":1,"default":0.1}}}"##,
+        42u32,
+    )
+    arc.effects.order(r##"{"event":"footstep"}"##)
+    arc.effects.order(r##"{"event":"footstep"}"##)
+    arc.effects.order(r##"{"parameter":"tension","value":0.85}"##)
+
+    let evs = Vec.new<SimEvent>()
+    assert arc.effects.tell_with_runtime(1u32, arc.sound_sources, mut arc.named_sounds, mut arc.runtime.sound_rt, mut evs) is .Ok(_)
+    std.test.assert_eq("sound events emitted", evs.len(), 3u64)
+    assert evs[0u64].detail.contains("\"left_step\"")
+    assert evs[1u64].detail.contains("\"right_step\"")
+    std.test.assert_eq("tension param", arc.runtime.sound_rt.parameters.get_cloned("tension") ?? 0.0f32, 0.85f32)
+
+    // Step animation clocks + graph transition!
+    arc.poses.begin_tick()
+    arc.runtime.step_animation_subsystems(mut arc.poses)
+    let .Some(after) = arc.poses.get_view("runner") else { assert false; return }
+    std.test.assert_eq("graph switched clip", after.clip ?? "", "run")
+    let .Some(an) = after.animation else { assert false; return }
+    assert an.transition is .Some(tr) && tr.duration == 0.25f32
+    assert an.locomotion is .Some(loc) && loc.velocity[0u64] > 0.0f32
+}
+
+// ---------------------------------------------------------------------------
+// Test 9: Named Sounds, Progress, Pooled Spawn/Destroy, Live Cast & Weather Transition
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct PoolAndCastProgram {
+    cast_hit_actor: u32
+}
+
+impl pe.Game for PoolAndCastProgram {
+    fn enter(mut p: PoolAndCastProgram, move lent: pe.Lent) -> i64 {
+        let mode = lent.call.mode
+        if mode == pe.MODE_ABOUT {
+            let data = std.bytes.Bytes.new()
+            data.push_str("[]")
+            let take = lent.take
+            let _ = take(lent.desk, [], data.view_of())
+            return 0i64
+        }
+        if mode == pe.MODE_MAKE || mode == pe.MODE_DROP || mode == pe.MODE_MOVE || mode == pe.MODE_RELOAD {
+            return 0i64
+        }
+        if mode == pe.MODE_GIVE {
+            let data = std.bytes.Bytes.new()
+            data.push_str("{}")
+            let row = pe.CommandRow {
+                op: 0u32, field: 0u32, owner: 0u32, call: 1u32, target: pe.Id.none()
+                number: 0u32, flags: 0u32, at: [0.0f32; 4]
+                key: pe.Span { from: 0u32, to: 2u32 }, data: pe.Span { from: 0u32, to: 2u32 }
+            }
+            let take = lent.take
+            let _ = take(lent.desk, [row], data.view_of())
+            return 0i64
+        }
+        if mode != pe.MODE_STEP || lent.call.module != 0u32 { return 0i64 }
+
+        let rows = Vec.new<pe.CommandRow>()
+        let data = std.bytes.Bytes.new()
+        let call_n: u32 = 1u32
+
+        if lent.call.tick == 1u32 {
+            // 1. Live raycast through `ArcadeScriptWorld.cast` downward onto static `floor_box`!
+            let ask = lent.ask
+            let qrow = pe.CastRow {
+                origin: [0.0f32, 5.0f32, 0.0f32], direction: [0.0f32, -1.0f32, 0.0f32], distance: 20.0f32
+                subtick: 0.0f32, layer: 0xffffffffu32, mask: 0xffffffffu32, ignore: pe.NONE, flags: pe.CAST_TERRAIN, limit: 4u32
+                spare: [0u32; 3]
+            }
+            let qbytes = std.pod.to_bytes<pe.CastRow>(qrow)
+            let ans_buf = Vec.filled<u8>(512u64, 0u8)
+            let got = ask(lent.desk, pe.ASK_CAST, qbytes.view_of(), mut ans_buf.slice_mut(0u64, 512u64))
+            if got > 0i64 { p.cast_hit_actor = 1u32 }
+
+            // 2. Spawn pooled actor `spark_0` from pool `"spark"`
+            let spawn_target = pe.Id.none()
+            for pi in 0u64..lent.pools.len() {
+                let pr = lent.pools[pi]
+                let ws = lent.words[pr.name.to_u64()]
+                if pe.reads(lent.texts[ws.from.to_u64()..ws.to.to_u64()], "spark") && pr.free.len() > 0u64 {
+                    let slot = lent.links[pr.free.from.to_u64()]
+                    spawn_target = pe.Id { index: slot, generation: lent.actors[slot.to_u64()].generation + 1u32 }
+                    break
+                }
+            }
+            let pk0 = data.len().to_u32()
+            data.push_str("spark")
+            rows.push(pe.CommandRow {
+                op: pe.OP_SPAWN, field: 0u32, owner: 0u32, call: call_n, target: spawn_target
+                number: 0u32, flags: 0u32, at: [3.0f32, 1.0f32, 0.0f32, 0.0f32]
+                key: pe.Span { from: pk0, to: data.len().to_u32() }, data: pe.Span.empty()
+            })
+            call_n += 1u32
+
+            // 3. Start a tracked named sound cursor (`SoundTransport`)
+            let sj = "{\"instance\":\"bgm\",\"cue\":\"tone\",\"loop\":true}"
+            let s0 = data.len().to_u32()
+            data.push_str(sj)
+            rows.push(pe.CommandRow {
+                op: pe.OP_SOUND, field: 0u32, owner: 0u32, call: call_n, target: pe.Id.none()
+                number: 0u32, flags: pe.ROW_JSON, at: [0.0f32; 4]
+                key: pe.Span.empty(), data: pe.Span { from: s0, to: data.len().to_u32() }
+            })
+            call_n += 1u32
+
+            // 4. Write player progress (`PUT_PROGRESS`)
+            let pj = "{\"sections\":{\"stage\":{\"version\":1,\"data\":{\"id\":\"yard\"}}}}"
+            let p0 = data.len().to_u32()
+            data.push_str(pj)
+            rows.push(pe.CommandRow {
+                op: pe.OP_PUT, field: pe.PUT_PROGRESS, owner: 0u32, call: call_n, target: pe.Id.none()
+                number: 0u32, flags: pe.ROW_JSON | pe.ROW_DIRECT, at: [0.0f32; 4]
+                key: pe.Span.empty(), data: pe.Span { from: p0, to: data.len().to_u32() }
+            })
+            call_n += 1u32
+
+            // 5. Start a smooth 4-tick weather transition
+            let wj = "{\"wind\":9.0,\"rain\":1.0,\"durationTicks\":4}"
+            let w0 = data.len().to_u32()
+            data.push_str(wj)
+            rows.push(pe.CommandRow {
+                op: pe.OP_PUT, field: pe.PUT_WEATHER, owner: 0u32, call: call_n, target: pe.Id.none()
+                number: 0u32, flags: pe.ROW_JSON | pe.ROW_DIRECT, at: [0.0f32; 4]
+                key: pe.Span.empty(), data: pe.Span { from: w0, to: data.len().to_u32() }
+            })
+        }
+        let take = lent.take
+        let _ = take(lent.desk, rows.view_of(), data.view_of())
+        0i64
+    }
+}
+
+test "scripted_run_live_cast_named_sound_progress_spawn_and_weather_transition" {
+    let game = r##"{
+        "schema":1,"id":"pool-cast","name":"Pool Cast","scene":"main","seed":5,"tickLimit":600,"rules":"game",
+        "environment":{"wind":1.0,"rain":0.0},"terrain":{"form":"flat"},
+        "play":{
+            "audio":{"graphs":{"tone":{"duration":2.0}},"cues":{"tone":{"graph":"tone"}}},
+            "sdk":{"version":1}
+        }
+    }"##
+    let scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"floor_box","name":"Floor","components":{"Transform":{"translation":[0,0,0]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[4,0.5,4]}}}},
+            {"id":"spark_0","name":"Spark 0","components":{"Transform":{"translation":[0,0,0]},"Driver":{"pool":"spark","hidden":true},"Visual":{"kind":"sphere","visible":true}}},
+            {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[0,0,0],"fov":45}}}
+        ]
+    }"##
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", scene)
+    let _ = texts.scripts.insert("game", "")
+    let Reading { project, issues, .. } = read_project_playable(texts)
+    std.test.assert_eq("pool-cast issues", issues.len(), 0u64)
+
+    let run = match ScriptedRun.start(project, pe.BuiltIn.new(PoolAndCastProgram { cast_hit_actor: 0u32 }), NoPlugins {}, 5u32) {
+        .Ok(r) => move r
+        .Err(e) => { std.test.assert_eq("start pool-cast", e, ""); return }
+    }
+    match run.step() {
+        .Ok(_) => {}
+        .Err(e) => { std.test.assert_eq("pool-cast step 1", e, ""); return }
+    }
+    // 1. Named sound cursor `bgm` started and is playing!
+    assert run.arcade.named_sounds.cursors().len() == 1u64
+    std.test.assert_eq("bgm playing", run.arcade.named_sounds.cursors()[0u64].instance, "bgm")
+    // 2. Progress wish captured!
+    assert run.arcade.progress.returned is .Some(_)
+    // 3. Pooled `spark_0` spawned and visible!
+    let .Some(sp_pose) = run.arcade.poses.get_view("spark_0") else { assert false; return }
+    assert sp_pose.visible
+
+    // 4. Advance 4 more ticks -> weather smoothly reaches wind=9.0, rain=1.0 AND named sound advances!
+    assert run.step_n(4u32) is .Ok(5u32)
+    std.test.assert_eq("weather end wind", run.arcade.weather.wind, 9.0f32)
+    std.test.assert_eq("weather end rain", run.arcade.weather.rain, 1.0f32)
+    assert run.arcade.named_sounds.cursors()[0u64].source_sample > 0u32
+
+    // 5. Verify IK + cone clamp + framing helpers remain 100% deterministic
+    let ik_out = solve_two_bone_ik(
+        pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        pe_math.Vec3.new(0.0f32, 2.0f32, 0.0f32),
+        pe_math.Vec3.new(1.2f32, 1.0f32, 0.0f32),
+        pe_math.Vec3.new(0.0f32, 0.0f32, 1.0f32),
+    )
+    assert ik_out.1.sub(pe_math.Vec3.new(1.2f32, 1.0f32, 0.0f32)).length() < 0.05f32
+    let fbox = FramingBox3.empty()
+    fbox.add_point(pe_math.DVec3.new(-1.0, 0.0, -1.0))
+    fbox.add_point(pe_math.DVec3.new(1.0, 2.0, 1.0))
+    std.test.assert_eq("framing center y", fbox.center().y, 1.0f64)
+}

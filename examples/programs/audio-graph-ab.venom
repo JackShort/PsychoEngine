@@ -1,43 +1,91 @@
-// Pure-Venom authoring script converted from `examples/programs/audio-graph-ab.psy` (`caps: []`, `@deterministic`).
-// Try alternate graph samples on a running development host. A and A2
-// use the installed graph. Only B receives the packet from this revision.
-// Requires an opted-in control attachment. The game revision stays intact.
+// Pure-Venom audio graph A/B audition program (`examples/programs/audio-graph-ab.venom`, `caps: []`, `@deterministic`).
+// Validates 1..=32 sampleBindings, cue presence in events, non-empty buses, emits the A/B/A2
+// capture-audition-restore-verify call sequence, and evaluates completed capture results when provided.
 
-@derive(Copy, Eq, Show)
-pub struct SceneRig {
-    pub eye: Vec3
-    pub target: Vec3
-    pub fov: f32
-    pub sun: Vec3
-}
-
-@deterministic
-pub fn default_rig() -> SceneRig {
-    SceneRig {
-        eye: Vec3.new(0.0f32, 4.0f32, 10.0f32)
-        target: Vec3.new(0.0f32, 1.0f32, 0.0f32)
-        fov: 50.0f32
-        sun: Vec3.new(-0.5f32, 0.8f32, 0.4f32)
-    }
-}
-
-priv fn push_payload(mut out: std.bytes.Bytes) {
-    out.push_str("{\"script\":\"examples/programs/audio-graph-ab.venom\",\"name\":\"audio-graph-ab\",\"opCount\":1,\"entityCount\":0,\"routes\":[],\"calls\":[{\"op\":\"runtime.audio\",\"args\":{}}]}")
+priv fn opt_str(v: std.json.Value, k: str, fallback: str) -> str {
+    match v.get_view(k) { .Some(x) => x.as_str() ?? fallback.clone(), .None => fallback.clone() }
 }
 
 @deterministic
 pub fn run(state: str, input: str) -> Result<str, str> {
     let _ = state
-    let cur = std.json.Cursor.new(input)
-    let seed = cur.u64_or("seed", 0u64) catch { _ => 0u64 }
-    let rig = default_rig()
-    let look = rig.target - rig.eye
-    let look_dist = look.length()
-    let sun_len = rig.sun.length()
-    let sun_dir = if sun_len > 0.0001f32 { rig.sun * (1.0f32 / sun_len) } else { Vec3.UP }
-    let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("{\"seed\":${seed},\"hasCamera\":false,\"camera\":{\"eye\":[${rig.eye.x},${rig.eye.y},${rig.eye.z}],\"target\":[${rig.target.x},${rig.target.y},${rig.target.z}],\"fov\":${rig.fov},\"distance\":${look_dist}},\"sunDir\":[${sun_dir.x},${sun_dir.y},${sun_dir.z}],\"plan\":")
-    push_payload(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+    let req = std.json.Value.parse(input) catch { _ => return .Err("invalid input JSON") }
+    let attachment = opt_str(req, "attachment", "")
+    let cue = opt_str(req, "cue", "")
+    let graph = opt_str(req, "graph", cue)
+    let revision = opt_str(req, "revision", "rev_0")
+    let task = opt_str(req, "task", "audio-graph-ab")
+    let frames = match req.get_view("frames") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    let lead_samples = match req.get_view("leadSamples") { .Some(v) => v.as_u64() ?? 8192u64, .None => 8192u64 }
+
+    if frames == 0u64 { return .Err("Supply a positive capture frame count") }
+    let sb_ok = match req.get_view("sampleBindings") {
+        .Some(sb) => match sb.to_owned() {
+            .Object { keys, values: _ } => keys.len() >= 1u64 && keys.len() <= 32u64
+            _ => false
+        }
+        .None => false
+    }
+    if !sb_ok { return .Err("Supply 1-32 sampleBindings") }
+
+    let has_cue = match req.get_view("events") {
+        .Some(ev) => match ev.to_owned() {
+            .List { items } => {
+                let found = false
+                for i in 0u64..items.len() {
+                    if opt_str(items[i], "cue", "") == cue && cue.len() > 0u64 {
+                        found = true
+                        break
+                    }
+                }
+                found
+            }
+            _ => false
+        }
+        .None => false
+    }
+    if !has_cue { return .Err("Schedule the cue under review in events") }
+
+    let has_buses = match req.get_view("buses") {
+        .Some(bv) => match bv.to_owned() {
+            .List { items } => items.len() > 0u64
+            _ => false
+        }
+        .None => false
+    }
+    if !has_buses { return .Err("Choose the audible bus or master") }
+
+    // If caller provides completed A/B/A2 captures, compute exact restore and change verdict.
+    if req.get_view("before") is .Some(before) {
+        if req.get_view("after") is .Some(after) {
+            if req.get_view("restored") is .Some(restored) {
+                let b_pcm = match before.get_view("pcm") { .Some(p) => opt_str(p.to_owned(), "sha256", ""), .None => "" }
+                let a_pcm = match after.get_view("pcm") { .Some(p) => opt_str(p.to_owned(), "sha256", ""), .None => "" }
+                let r_pcm = match restored.get_view("pcm") { .Some(p) => opt_str(p.to_owned(), "sha256", ""), .None => "" }
+                let b_lis = match before.get_view("listener") { .Some(l) => std.json.encode(l.to_owned()), .None => "null" }
+                let a_lis = match after.get_view("listener") { .Some(l) => std.json.encode(l.to_owned()), .None => "null" }
+                let r_lis = match restored.get_view("listener") { .Some(l) => std.json.encode(l.to_owned()), .None => "null" }
+                let listener_matched = b_lis == a_lis && b_lis == r_lis
+                let changed = b_pcm.len() > 0u64 && a_pcm.len() > 0u64 && b_pcm != a_pcm
+                let exact_restore = b_pcm.len() > 0u64 && r_pcm.len() > 0u64 && b_pcm == r_pcm
+                let complete = (match after.get_view("complete") { .Some(v) => v.as_bool() ?? false, .None => false })
+                    && (match restored.get_view("complete") { .Some(v) => v.as_bool() ?? false, .None => false })
+                return .Ok("{\"complete\":${complete},\"previewRevision\":${std.json.encode(revision)},\"frames\":${frames},\"listenerMatched\":${listener_matched},\"changed\":${changed},\"exactRestore\":${exact_restore}}")
+            }
+        }
+    }
+
+    let sb_json = match req.get_view("sampleBindings") { .Some(v) => std.json.encode(v.to_owned()), .None => "{}" }
+    let ev_json = match req.get_view("events") { .Some(v) => std.json.encode(v.to_owned()), .None => "[]" }
+    let bus_json = match req.get_view("buses") { .Some(v) => std.json.encode(v.to_owned()), .None => "[]" }
+    let sha_part = match req.get_view("sha256") {
+        .Some(v) => if v.is_null() { "" } else { ",\"sha256\":${std.json.encode(v.to_owned())}" }
+        .None => ""
+    }
+
+    let cap = |name: str| -> str {
+        "{\"op\":\"runtime.audioCapture\",\"args\":{\"attachment\":${std.json.encode(attachment)},\"listener\":\"camera\",\"frames\":${frames},\"buses\":${bus_json},\"events\":${ev_json},\"leadSamples\":${lead_samples},\"requestKey\":${std.json.encode("${task}/${name}")}}}"
+    }
+    let calls = "[{\"op\":\"runtime.audio\",\"args\":{\"attachment\":${std.json.encode(attachment)}}},${cap("before")},{\"op\":\"runtime.audition\",\"args\":{\"attachment\":${std.json.encode(attachment)},\"cue\":${std.json.encode(cue)},\"graph\":${std.json.encode(graph)},\"sampleBindings\":${sb_json},\"revision\":${std.json.encode(revision)},\"action\":\"preview\",\"requestKey\":${std.json.encode("${task}/bind")}${sha_part}}},${cap("after")},{\"op\":\"runtime.audition\",\"args\":{\"attachment\":${std.json.encode(attachment)},\"action\":\"restore\",\"preview\":\"$$swap.preview\",\"requestKey\":${std.json.encode("${task}/restore")}}},${cap("restored")}]"
+    .Ok("{\"script\":\"examples/programs/audio-graph-ab.venom\",\"cue\":${std.json.encode(cue)},\"graph\":${std.json.encode(graph)},\"frames\":${frames},\"leadSamples\":${lead_samples},\"calls\":${calls}}")
 }

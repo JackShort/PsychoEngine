@@ -1,0 +1,403 @@
+/// Model authoring uses a scratch project and the same warm native worker as
+/// film. Only the finished image and the retained evidence leave this stage.
+namespace pe
+
+priv fn model_failure(reason:str)->engine.EngineFault {
+    engine.EngineFault.new("preview_failed",reason)
+}
+
+priv fn model_jpeg(png:[u8])->Result<Vec<u8>,engine.EngineFault> {
+    let pic=art.png_decode_rgba(png) catch { _=>return .Err(model_failure("The model preview was not a valid PNG.")) }
+    let (w,h)=(pic.width,pic.height)
+    loop {
+        let rgb=Vec.with_capacity<u8>(w.to_u64()*h.to_u64()*3)
+        for i in 0..(w.to_u64()*h.to_u64()) {
+            rgb.push(pic.rgba[i*4]); rgb.push(pic.rgba[i*4+1]); rgb.push(pic.rgba[i*4+2])
+        }
+        for quality in [88u32,76] {
+            let jpeg=art.jpeg_encode_baseline(rgb,w,h,3,quality) catch { _=>return .Err(model_failure("The model thumbnail could not be encoded.")) }
+            if jpeg.len()<=262144 {return .Ok(move jpeg)}
+        }
+        let (nw,nh)=(w*3/4,h*3/4)
+        if nw<=64 || nh<=64 {return .Err(model_failure("The preview cannot be made small enough to send."))}
+        pic.rgba=art.vt_resize_rgba_triangle(pic.rgba,w,h,nw,nh)
+        w=nw; h=nh
+    }
+}
+
+/// The plugin passes digests to its host. The host returns a permanent local
+/// path and a JPEG evidence ID for every model sheet, including dry runs.
+fn retain_model_previews(mut svc:engine.EngineService,root:str,rev:str,output:str,kept:[pe_plugin.KeptFile])->Result<str,engine.EngineFault> needs {std.sys.Fs} {
+    let parsed=engine.parse_json_obj(output)?
+    // A bake with views: [] can still deliver a set of full-resolution
+    // material maps. Retain each of these even when no preview was asked for.
+    let items:Vec<std.json.Value> = match parsed.get_view("thumbnails") {
+        .Some(.List{items:rows})=>[rows[i].clone() for i in 0..rows.len()]
+        _=>[]
+    }
+    if items.len()==0u64 && parsed.get_view("files") is .None {return .Ok(output.clone())}
+    let previews:Vec<str>=[]
+    let thumbs:Vec<str>=[]
+    let about=pe_modeler.Fields.new()
+    if engine.j_opt_str(parsed,"id") is .Some(id) {about.put("model",id)}
+    for key in ["digest","look","views","passes"] {if parsed.get_view(key) is .Some(v) {about.raw(key,v.encode())}}
+    for i in 0..items.len() {
+        let .Some(digest)=engine.j_opt_str(items[i],"digest") else {return .Ok(output.clone())}
+        let index=for j in 0..kept.len() {if kept[j].format=="png" && kept[j].digest==digest {break j}} else {kept.len()}
+        if index==kept.len() {return .Err(model_failure("No PNG for the requested model preview."))}
+        let png=kept[index].bytes.view_of()
+        let image=svc.retain_evidence(rev,"image/png",png,about.text())?
+        let path=".engine/previews/${image.id}.png"
+        if has_disk_project_root(root) {
+            let file=engine.resolve_project_path(root,path)?
+            write_file_atomic(file,kept[index].bytes.clone())?
+            previews.push(file)
+        } else {previews.push(path)}
+        let jpg=model_jpeg(png)?
+        let small=svc.retain_evidence(rev,"image/jpeg",jpg,"{\"previewOf\":\"${image.id}\"}")?
+        thumbs.push(small.id)
+    }
+    let out=pe_modeler.Fields.new()
+    if parsed is .Object {keys,values} {for i in 0..keys.len() {out.raw(keys[i],values[i].encode())}}
+    if parsed.get_view("files") is .Some(.Object{keys,values}) {
+        let files=pe_modeler.Fields.new()
+        for i in 0..keys.len() {
+            let .Some(digest)=engine.j_opt_str(values[i],"digest") else {files.raw(keys[i],values[i].encode());continue}
+            let index=for j in 0..kept.len() {if kept[j].format=="png" && kept[j].digest==digest {break j}} else {kept.len()}
+            if index==kept.len() {return .Err(model_failure("Missing a requested baked material map."))}
+            about.put("map",keys[i])
+            let image=svc.retain_evidence(rev,"image/png",kept[index].bytes.view_of(),about.text())?
+            let path=".engine/previews/${image.id}.png"
+            let row=pe_modeler.Fields.new()
+            if has_disk_project_root(root) {
+                let file=engine.resolve_project_path(root,path)?
+                write_file_atomic(file,kept[index].bytes.clone())?
+                row.put("file",file)
+            } else {row.put("file",path)}
+            row.put("artifact",image.id)
+            if values[i].get_view("range") is .Some(range) {row.raw("range",range.encode())}
+            files.raw(keys[i],row.text())
+        }
+        out.raw("files",files.text())
+    }
+    if !items.is_empty() {
+        out.put("previews",previews)
+        out.put("thumbnails",thumbs)
+    }
+    .Ok(out.text())
+}
+
+/// Comparisons may refer to an earlier revision whose material definitions
+/// changed independently of the geometry.
+fn model_revision_materials(project: engine.Project) -> str {
+    let out = pe_modeler.Fields.new()
+    let masters = pe_modeler.Fields.new()
+    let instances = pe_modeler.Fields.new()
+    for id in project.materials.keys_view() {
+        if project.materials.get_view(id) is .Some(text) { masters.raw(id, text.to_owned()) }
+    }
+    for id in project.material_instances.keys_view() {
+        if project.material_instances.get_view(id) is .Some(text) { instances.raw(id, text.to_owned()) }
+    }
+    out.raw("masters", masters.text())
+    out.raw("instances", instances.text())
+    out.text()
+}
+
+/// A preview has one subject and no unrelated dependencies. Make the
+/// scene use the revision being inspected, even while another revision is
+/// checked out on disk. Surface bytes remain content addressed.
+priv fn model_materials(
+    root: str, dir: str, mut stage: engine.Project, from: engine.Project, bindings: std.json.Value,
+) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    let .Object { values, .. } = bindings else { return .Ok(()) }
+    if values.len() == 0u64 { return .Ok(()) }
+    let issues = Vec.new<world.Issue>()
+    let library = world.MaterialLibrary.from_texts(from.material_functions, from.materials, from.material_instances, mut issues)
+    for name in from.material_functions.keys_view() {
+        let path = "material-functions/${name}.json"
+        stage.put_record(path, from.record(path))?
+    }
+    for k in 0u64..values.len() {
+        let .Some(id) = engine.j_opt_str(values[k], "material") else { continue }
+        let .Some(selected) = library.resolve(id) else { continue }
+        let master = library.masters.keys_view()[selected.master]
+        let path = "materials/${master}.json"
+        stage.put_record(path, from.record(path))?
+        if selected.instance is .Some(_) {
+            let own = "material-instances/${id}.json"
+            stage.put_record(own, from.record(own))?
+        }
+    }
+    let used = world.MaterialLibrary.from_texts(stage.material_functions, stage.materials, stage.material_instances, mut issues)
+    for id in used.surfaces() {
+        let .Some(asset) = from.assets.get_view(id) else { continue }
+        let path = "assets/${id}.asset.json"
+        let bytes = engine.read_verified_project_asset(root, id, asset)?
+        stage.put_record(path, from.record(path))?
+        let file = pe_plugin.KeptFile { digest: asset.digest.clone(), format: asset.format.clone(), bytes: move bytes }
+        engine.keep_stored(dir, file)?
+        let _ = engine.place_stored(dir, file.digest, file.format)?
+    }
+    .Ok(())
+}
+
+priv fn model_stage(root:str,dir:str,view:std.json.Value,metal:bool,kept:[pe_plugin.KeptFile],from:Option<engine.Project>,request:std.json.Value)->Result<(),engine.EngineFault> needs {std.sys.Fs} {
+    let digest=engine.j_req_str(view,"digest")?
+    let index=for i in 0..kept.len() {if kept[i].format=="model" && kept[i].digest==digest {break i}} else {kept.len()}
+    if index==kept.len() {return .Err(model_failure("The player needs the cooked model for this pose."))}
+    let stage=engine.Project.blank("model-stage","Model preview")
+    let settings = pe_modeler.Fields.new()
+    let bindings: Option<std.json.Value> = if view.get_view("bindings") is .Some(b) { .Some(b.to_owned()) }
+        else { match request.get_view("bindings") { .None => .None, .Some(b) => .Some(b.to_owned()) } }
+    if bindings is .Some(slots) && from is .Some(project) {
+        model_materials(root, dir, mut stage, project, slots)?
+        settings.raw("materials", slots.encode())
+    }
+    let id = "subject"
+    while stage.assets.contains(id) { id.push("_") }
+    let at=engine.j_field_json(view,"at") ?? "[0,0,0]"
+    let transform="{\"translation\":$at,\"rotation\":[0,0,0,1],\"scale\":[1,1,1]}"
+    // A scripted project needs its opening lens before the worker can apply
+    // the requested shot. Retain the default camera alongside the subject.
+    let blank_scene = engine.parse_json_obj(stage.record("scenes/main.scene.json") ?? "{}")?
+    let .Some(.List {items}) = blank_scene.get_view("entities") else {return .Err(model_failure("The preview project has no opening camera."))}
+    if items.len() == 0u64 {return .Err(model_failure("The preview project has no opening camera."))}
+    let opening = items[0].encode()
+    let scene="{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"body0\",\"name\":\"Model\",\"tags\":[],\"components\":{\"Transform\":$transform,\"Visual\":{\"kind\":\"model\",\"asset\":\"$id\"}}},$opening]}"
+    stage.put_record("scenes/main.scene.json",.Some(scene))?
+    let game=stage.record("game.json") ?? "{}"
+    let grey="{\"turf\":\"#8f8f8c\",\"trail\":\"#8f8f8c\",\"beach\":\"#8f8f8c\"}"
+    let g=pe_modeler.Fields.new()
+    let blank=engine.parse_json_obj(game)?
+    if blank is .Object {keys,values} {for i in 0..keys.len() {g.raw(keys[i],values[i].encode())}}
+    g.raw("terrain",grey)
+    if metal && view.get_view("probe") is .Some(p) {
+        g.raw("environment","{\"sunStrength\":3.6,\"fog\":0.7,\"exposure\":1.05,\"reflectionProbes\":[${p.encode()}]}")
+    }
+    stage.put_record("game.json",.Some(g.text()))?
+    let source="assets/data/${digest}.model"
+    let asset="{\"digest\":\"$digest\",\"format\":\"model\",\"source\":\"$source\",\"author\":\"modeler\",\"license\":\"Original work made for this project\",\"distribute\":false,\"bytes\":${kept[index].bytes.len()},\"settings\":${settings.text()}}"
+    stage.put_record("assets/${id}.asset.json",.Some(asset))?
+    let _=engine.write_project_dir(dir,stage)?
+    write_file_atomic("$dir/$source",kept[index].bytes.clone())?
+    .Ok(())
+}
+
+priv fn model_buffer(dir:str,name:str,count:u64)->Result<Vec<u8>,engine.EngineFault> needs {std.sys.Fs} {
+    let frame=std.sys.Fs.read("$dir/frame.json") catch {_=>return .Err(model_failure("The player returned no frame manifest."))}
+    let manifest=engine.parse_json_obj(std.text.from_utf8_lossy(frame.view_of()))?
+    let invalid=model_failure("The player returned invalid $name metadata.")
+    let .Some(files)=manifest.get_view("files") else {return .Err(invalid)}
+    let .Some(file)=files.get_view(name) else {return .Err(invalid)}
+    let .Some(buffers)=file.get_view("buffers") else {return .Err(invalid)}
+    let .Some(meta)=buffers.get_view("metadata") else {return .Err(invalid)}
+    let format=engine.j_req_str(meta,"pixelFormat")?
+    let stride=pe_modeler.u64_arg(meta,"stride",0)
+    let supported=if name=="sight" {format=="u32,u32,f32,f32" && stride==16}
+        else {(format=="4xf16" && stride==8) || (format=="4xf32" && stride==16)}
+    if !supported {return .Err(invalid)}
+    let data=std.sys.Fs.read("$dir/${name}.bin") catch { _=>return .Err(model_failure("The player returned no $name buffer.")) }
+    let raw=std.compress.deflate.inflate_zlib(data,std.compress.deflate.Options {max_out:count*stride,max_blocks:std.u64.MAX,size_hint:count*stride}) catch {
+        _=>return .Err(model_failure("The player returned an invalid $name buffer."))
+    }
+    if raw.len()!=count*stride {return .Err(model_failure("Incomplete $name buffer."))}
+    if stride==8 {
+        let expanded=Vec.with_capacity<u8>(count*16)
+        for i in 0..(count*4) {
+            let bits=raw[i*2].to_u16()|(raw[i*2+1].to_u16()<<8u16)
+            art.push_f32_le(mut expanded,pe_math.f16_to_f32(bits))
+        }
+        return .Ok(move expanded)
+    }
+    .Ok(move raw)
+}
+
+priv fn model_tile(dir:str,pass:str,size:[u32;2],sight:[u8])->Result<pe_modeler.Picture,engine.EngineFault> needs {std.sys.Fs} {
+    let count=size[0].to_u64()*size[1].to_u64()
+    if pass=="beauty" || pass=="wireframe" || pass=="cost" {
+        let png=std.sys.Fs.read("$dir/${pass}.png") catch {_=>return .Err(model_failure("The player returned no $pass picture."))}
+        let image=art.png_decode_rgba(png) catch {_=>return .Err(model_failure("The player returned an invalid $pass picture."))}
+        if image.width!=size[0] || image.height!=size[1] {return .Err(model_failure("Wrong picture size."))}
+        let rgba=move image.rgba
+        if pass!="beauty" {
+            for i in 0..count {
+                if art.read_u32_le(sight,i*16+4)<=64 {rgba[i*4]=24; rgba[i*4+1]=26; rgba[i*4+2]=31}
+            }
+        }
+        return .Ok(pe_modeler.Picture {width:size[0],height:size[1],rgba:move rgba})
+    }
+    let buffer=pe_modeler.view_buffer(pass)
+    let raw: Vec<u8>=if buffer=="sight" {[]} else {model_buffer(dir,buffer,count)?}
+    let values=Vec.filled<[f32;4]>(count,[0.0f32;4])
+    let near=1.0e30f32; let far=0.0f32
+    if buffer=="sight" {
+        for i in 0..count {
+            if art.read_u32_le(sight,i*16+4)<=64 {continue}
+            let d=art.read_f32_le(sight,i*16+8)
+            near=pe_math.f32_min(d,near); far=pe_math.f32_max(d,far)
+        }
+        if far>near && near>0.0f32 {near=near*0.98f32;far=far*1.02f32} else {near=0.07f32;far=490.0f32}
+    }
+    let surface=pe_modeler.quick_pass(pass) || buffer=="sight" || buffer=="material"
+    for i in 0..count {
+        let off=i*16
+        let kind=art.read_u32_le(sight,off+4)
+        if surface && kind<=64 {continue}
+        if buffer!="sight" {
+            values[i]=[art.read_f32_le(raw,off),art.read_f32_le(raw,off+4),art.read_f32_le(raw,off+8),art.read_f32_le(raw,off+12)]
+        } else if pass=="ids" || pass=="materialIds" {
+            let c=pe_modeler.model_palette(if pass=="ids" {art.read_u32_le(sight,off)} else {kind-1})
+            values[i]=[c[0].to_f32()/255.0f32,c[1].to_f32()/255.0f32,c[2].to_f32()/255.0f32,1.0f32]
+        } else {
+            let d=if pass=="deviceDepth" {std.f32.sqrt(std.f32.sqrt(pe_math.f32_max(0.0f32,art.read_f32_le(sight,off+12))))}
+                else {1.0f32-pe_math.libm_log_f32(art.read_f32_le(sight,off+8)/near)/pe_math.libm_log_f32(far/near)}
+            values[i]=[d,d,d,1.0f32]
+        }
+    }
+    .Ok(pe_modeler.display_pass(pass,size,values,1.05f32,[24,26,31]))
+}
+
+priv fn model_trace_report(mut about:pe_modeler.Fields,traces:[std.json.Value],settings:std.json.Value) {
+    let samples=65536u64
+    let noise=0.0
+    let denoised=true
+    let trace_ms=0.0
+    let setup_ms=0.0
+    let late=0u64
+    let gaps:Vec<str>=[]
+    for row in traces {
+        samples=std.num.min(samples,pe_modeler.u64_arg(row,"samples",0))
+        noise=pe_math.f64_max(noise,pe_modeler.f64_arg(row,"noise",0.0))
+        denoised=denoised && pe_modeler.bool_arg(row,"denoised",false)
+        trace_ms+=pe_modeler.f64_arg(row,"traceMs",0.0)
+        setup_ms=pe_math.f64_max(setup_ms,pe_modeler.f64_arg(row,"setupMs",0.0))
+        if engine.j_opt_str(row,"done")==.Some("time") {late+=1}
+        if row.get_view("notTraced") is .Some(.List {items}) {
+            for i in 0..items.len() {
+                let gap=items[i].encode()
+                if !gaps.contains(gap) {gaps.push(gap)}
+            }
+        }
+    }
+    about.put("samples",samples)
+    about.put("noise",std.f64.round(noise*10000.0)/10000.0)
+    about.put("bounces",pe_modeler.u64_arg(settings,"bounces",8))
+    about.put("denoised",denoised)
+    about.put("traceMs",std.f64.round(trace_ms))
+    about.put("setupMs",std.f64.round(setup_ms))
+    about.raw("notTraced","[${std.text.join(gaps,",")}]")
+    if late>0 { about.put("stopped","$late of ${traces.len()} pictures ended at the time limit, before ${pe_modeler.u64_arg(settings,"samples",256)} samples. Give `trace: {timeLimit}` more seconds or ask with `background: true`.") }
+}
+
+fn model_player_preview(root:str,input:str,kept:[pe_plugin.KeptFile],from:Option<engine.Project>,store:engine.ProjectStore)->Result<(str,str,Vec<u8>),engine.EngineFault> needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+    let start=std.perf.now_ns()
+    let req=engine.parse_json_obj(input)?
+    let look=engine.j_req_str(req,"look")?
+    let traced=look=="traced"
+    let dims=engine.j_field_json(req,"size") ?? "[]"
+    let size=std.json.decode<[u32;2]>(dims) catch {_=>return .Err(model_failure("Invalid preview size."))}
+    let .Some(.List {items:views})=req.get_view("views") else {return .Err(model_failure("No preview views."))}
+    let passes=std.json.decode<Vec<str>>(engine.j_field_json(req,"passes") ?? "[]") catch {_=>return .Err(model_failure("Invalid preview passes."))}
+    let raw_pairs=pe_modeler.bool_arg(req,"rawPairs",false)
+    let labeled=!passes.is_empty()
+    if passes.is_empty() {passes.push("beauty")}
+    let buffers:Vec<str>=[]
+    for pass in passes {
+        if pass=="beauty" {continue}
+        let name=pe_modeler.view_buffer(pass)
+        if !buffers.contains(name) {buffers.push(name)}
+    }
+    if !buffers.is_empty() && !buffers.contains("sight") {buffers.push("sight")}
+    let home=engine.discover_engine_home(.None)
+    let bin=if engine.discover_native_player_bin(home) is .Some(p) {p} else {engine.discover_native_player_bin(root) ?? ""}
+    if bin.is_empty() {return .Err(model_failure("The native preview worker is missing."))}
+    let work=if has_disk_project_root(root) {"$root/.engine/work/model-${std.sys.Process.pid()}-$start"} else {"/tmp/pe-model-${std.sys.Process.pid()}-$start"}
+    if (try std.sys.Fs.make_dir_all(work)).is_err() {return .Err(model_failure("The preview workspace could not be created."))}
+    defer { let _=try std.sys.Fs.remove_tree(work) }
+    let workers=Vec.new_linear<CinemaWarmNativeWorker>()
+    defer {cinema_drop_workers(move workers)}
+    workers.push(CinemaWarmNativeWorker.spawn(bin,"$work/worker",size[0],size[1])?)
+    let tiles:Vec<pe_modeler.Picture>=[]
+    let traces:Vec<std.json.Value>=[]
+    let use_probe=pe_modeler.bool_arg(req,"metal",false)
+    for i in 0..views.len() {
+        let v=views[i]
+        let dir="$work/view$i"
+        let stage="$dir/project"
+        if engine.j_opt_str(v, "materialsAt") is .Some(revision) {
+            let historical = store.read_revision(revision)?
+            model_stage(root, stage, v, use_probe, kept, .Some(move historical), req)?
+        } else { model_stage(root, stage, v, use_probe, kept, from, req)? }
+        let ask=pe_modeler.Fields.new()
+        ask.put("op","capture")
+        ask.put("project",stage)
+        ask.put("outDir",dir)
+        ask.put("outputPng","$dir/beauty.png")
+        ask.put("width",size[0]); ask.put("height",size[1])
+        ask.put("tick",0u64); ask.put("warmup",2u64)
+        ask.put("frames",1u64); ask.put("jitter",false)
+        ask.put("profile","standard")
+        ask.raw("camera",engine.j_field_json(v,"camera") ?? "{}")
+        if !buffers.is_empty() {ask.put("passes",buffers)}
+        let timeout=180_000_000_000u64
+        if req.get_view("trace") is .Some(t) {
+            ask.raw("pathTrace",t.encode())
+            timeout=((pe_modeler.f64_arg(t,"timeLimit",86400.0)+180.0)*1.0e9).to_u64()
+        }
+        let response=cinema_worker_request(mut workers,ask.text(),timeout)?
+        if response.get_view("pathTrace") is .Some(.List {items}) && items.len()>0u64 {traces.push(items[0].clone())}
+        let sight:Vec<u8>=if !buffers.is_empty() {model_buffer(dir,"sight",size[0].to_u64()*size[1].to_u64())?} else {[]}
+        for pass in passes {
+            let tile=model_tile(dir,pass,size,sight)?
+            // The comparison tool masks both sides, measures the untouched
+            // pixels, then adds its own rulers, names and distance column.
+            if !raw_pairs {
+                pe_modeler.draw_ruler(mut tile,pe_modeler.f64_arg(v,"scale",1.0),true,true)
+                let part=if labeled {" $pass"} else {""}
+                let label=engine.j_opt_str(v,"label") ?? ""
+                pe_modeler.stamp_label(mut tile,"$look$part: $label")
+            }
+            tiles.push(move tile)
+        }
+    }
+    if traced && traces.len()!=views.len() {return .Err(model_failure("This player cannot trace pictures. Build one as new as the engine."))}
+    let cols=if raw_pairs {2u64} else if passes.len()>1 && views.len()>1 {passes.len()} else {pe_modeler.grid_columns(tiles.len())}
+    let sheet=pe_modeler.picture_grid(tiles,cols)
+    let about=pe_modeler.Fields.new()
+    about.put("renderer",if traced {"path tracer of the native player"} else {"native player"})
+    about.put("warm",views.len()>1)
+    about.put("ms",(std.perf.now_ns()-start).to_f64()/1.0e6)
+    if req.get_view("trace") is .Some(t) {model_trace_report(mut about,traces,t)}
+    if pe_modeler.bool_arg(req,"unique",false) {about.put("note","This pose or focus needed an asset of its own, made like the stored one. A placed model gets there with a clip or a script.")}
+    let digest=pe_codec.digest(sheet.rgba)
+    let response=pe_modeler.Fields.new()
+    response.raw("about",about.text())
+    response.put("width",sheet.width); response.put("height",sheet.height); response.put("digest",digest)
+    .Ok((response.text(),digest,move sheet.rgba))
+}
+
+/// Binary references and decals remain inside the project, including when
+/// the client sends the absolute path reported by a previous preview.
+fn model_picture_file(svc:engine.EngineService,root:str,kind:str,name:str)->Result<Vec<u8>,engine.EngineFault> needs {std.sys.Fs} {
+    let max_bytes=if kind=="decal" {16u64*1024*1024} else {32u64*1024*1024}
+    if kind=="artifact" {
+        if svc.evidence.descriptors.get_view(name) is .Some(desc) {
+            if svc.evidence.blobs.get_view(desc.digest) is .Some(bytes) {
+                if bytes.len()>max_bytes {return .Err(engine.EngineFault.new("file_too_large","A reference picture may be at most 32 MiB."))}
+                if pe_codec.digest(bytes.view_of())!=desc.digest {return .Err(engine.EngineFault.new("corrupt_evidence","The reference picture has changed."))}
+                return .Ok(bytes.to_owned())
+            }
+        }
+        return .Err(engine.EngineFault.new("unknown_artifact","No photograph was retained as `$name`."))
+    }
+    if !has_disk_project_root(root) {return .Err(engine.EngineFault.new("no_folder","A photograph needs a project folder."))}
+    let relative=name.clone()
+    if name.starts_with("/") || name.starts_with(root) {
+        let home=std.sys.Fs.resolve(root) catch {_=>return .Err(engine.EngineFault.new("io_error","The project folder cannot be read."))}
+        let full=std.sys.Fs.resolve(name) catch {_=>return .Err(engine.EngineFault.new("missing_file","No picture at `$name`."))}
+        if !full.starts_with("$home/") {return .Err(engine.EngineFault.new("invalid_request","The picture must be inside the project."))}
+        relative=full[(home.len()+1)..full.len()].clone()
+    }
+    engine.read_project_file(root,relative,max_bytes)
+}

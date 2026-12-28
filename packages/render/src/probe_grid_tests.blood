@@ -576,3 +576,53 @@ test "a rest schedules the same rays as the other engine" {
     assert rested_grids(true) == 16386747839769709631u64
     assert drifted() == 12020242384411650805u64
 }
+
+test "strong lamp changes get local updates in a full queue" {
+    let p = pe_math.vec3(2.1f32, 1.98f32, 2.7f32)
+    let a = art.RadianceLight {
+        pos_radius: p.extend(16.0f32).to_array()
+        color_watts: [1.0f32, 0.6f32, 0.3f32, 300.0f32]
+        direction: [0.0f32; 4]
+        cone: [0.0f32; 4]
+    }
+    let b = a
+    b.color_watts[3] = 280.0f32
+    for compact in [true, false] {
+        let f = ProbeGrids.new(compact)
+        let rays = if compact { 9u32 } else { 12u32 }
+        f.follow(pe_math.Vec3.unit_y())
+        for v in mut f.samples { v = SAMPLES_AROUND }
+        for i in 0u32..32u32 {
+            f.wake_all(SAMPLES_AROUND)
+            f.schedule(i, rays, false, [])
+        }
+        f.flash_at(p.add(pe_math.vec3(500.0f32, 0.0f32, 0.0f32)))
+        wake_lamp_probes(mut f, [a, b], 1u64)
+        let sway = b
+        sway.pos_radius[0] += 0.24f32
+        wake_lamp_probes(mut f, [a, sway], 1u64)
+        for n in f.flash { assert n == 0u8 }
+        wake_lamp_probes(mut f, [a, sway], 0u64)
+        let active = false
+        for n in mut f.flash { if n != 0u8 { active = true }; n = 0u8 }
+        assert active
+        wake_lamp_probes(mut f, [a], 1u64)
+        let slots: Vec<u64> = [i for i in 0u64..f.count() if f.flash[i] != 0u8]
+        assert slots.len() == 24u64
+        for i in slots { assert f.level_of(i) != 2u64 }
+        for frame in 0u8..FLASH_UPDATES {
+            f.wake_all(SAMPLES_AROUND)
+            f.schedule(32u32 + frame.to_u32(), rays, false, [p.extend(13.0f32)])
+            assert f.scheduled <= f.limit
+            for i in slots {
+                assert f.flash[i] == FLASH_UPDATES - frame - 1u8
+                let listed = false
+                for e in f.list { if (e & 0xffffu32).to_u64() == i { listed = true } }
+                assert listed
+            }
+        }
+        f.flash_at(p)
+        f.follow(pe_math.vec3(500.0f32, 0.0f32, 0.0f32))
+        for n in f.flash { assert n == 0u8 }
+    }
+}

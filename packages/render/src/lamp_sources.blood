@@ -250,20 +250,41 @@ pub fn SceneLamps.sample(mut l: SceneLamps, at: LampMoment, eyes: [pe_math.Vec3]
     l.current.clear()
     l.film_names.clear()
     let seconds = (at.tick.to_f64() + at.alpha.to_f64()) / world.HZ.to_f64()
-    for i in 0u64..l.sources.len() {
-        let s = l.sources[i]
-        let (lamp, flicker) = s.lit(poses)
-        if flicker is .Some(f) {
-            let (glow, way) = f.at(s.seed, seconds)
-            lamp.color_watts[3u64] *= glow
-            lamp.pos_radius[0u64] += way.x
-            lamp.pos_radius[1u64] += way.y
-            lamp.pos_radius[2u64] += way.z
-        }
-        l.current.push(lamp)
+    // `LampRows.choose` discards every non-fixed lamp with zero power.
+    // The current visibility bit also wins at a transition, while emissive meshes own fixed rows (`cd544c3ae`).
+    let shared = l.rows.shared()
+    let count = l.sources.len()
+    if count >= 256u64 && prepare_parallel() {
+        // Each batch fills its assigned source slots. Row choice, streamed lights and
+        // shadow ownership still see exactly the input order, including a short last batch.
+        let current = std.mem.take(mut l.current)
+        let sources: [LampOrigin] = l.sources
+        current.reserve(count)
+        while current.len() < count { current.push(dark_lamp()) }
+        pe_codec.PreparePool.par_chunks_mut<art.RadianceLight>(mut current.slice_mut(0u64, count), 32u64, |batch: u64, mut slots: [art.RadianceLight]| {
+            for j in 0u64..slots.len() { slots[j] = sources[batch * 32u64 + j].sampled(poses, shared, seconds) }
+        })
+        l.current = move current
+    } else {
+        for i in 0u64..count { l.current.push(l.sources[i].sampled(poses, shared, seconds)) }
     }
     l.rows.choose(mut l.current, eyes, at.whole)
     l.cells.sample(at, eyes, poses[std.num.min(l.fixed_asks, poses.len())..], mut l.current)
+}
+
+priv fn LampOrigin.sampled(s: LampOrigin, poses: [Option<LampPose>], shared: bool, seconds: f64) -> art.RadianceLight {
+    if shared && !s.spec.emissive && s.root.to_u64() < poses.len() {
+        if poses[s.root.to_u64()] is .Some(pose) && !pose.visible { return dark_lamp() }
+    }
+    let (lamp, flicker) = s.lit(poses)
+    if flicker is .Some(f) {
+        let (glow, way) = f.at(s.seed, seconds)
+        lamp.color_watts[3u64] *= glow
+        lamp.pos_radius[0u64] += way.x
+        lamp.pos_radius[1u64] += way.y
+        lamp.pos_radius[2u64] += way.z
+    }
+    lamp
 }
 
 /// Its row before it flickers, and how it does.
@@ -364,6 +385,91 @@ pub fn SceneLamps.bind_tables(mut l: SceneLamps, mut slots: [u32], mut out: Reac
 /// How the lamps fare, and how many of the level itself shine but found no row.
 pub fn SceneLamps.report(l: SceneLamps) -> (CellReport, u64) { (l.cells.report(), l.rows.waiting) }
 
+/// One active light entry for frame telemetry (`lamps.rs::Lamps::report_limited`).
+@derive(Eq, Show)
+pub struct LampReportEntry {
+    pub index: u64
+    pub kind: str
+    pub position: [f32; 3]
+    pub radius: f32
+    pub watts: f32
+    pub linear_rgb: [f32; 3]
+    pub scattering: f32
+    pub direction: [f32; 3]
+    pub inner: f32
+    pub outer: f32
+    pub overridden: bool
+    pub film_light: Option<str>
+    pub shadow: str
+    pub id: Option<str>
+    pub root: Option<str>
+}
+
+/// Returns all active lights in `current`, skipping inactive shared slots.
+pub fn SceneLamps.report_lights(l: SceneLamps) -> Vec<LampReportEntry> {
+    l.report_lights_limited(std.u64.MAX).0
+}
+
+/// Returns at most `limit` active lights in `current` and the count of omitted active lights.
+pub fn SceneLamps.report_lights_limited(l: SceneLamps, limit: u64) -> (Vec<LampReportEntry>, u64) {
+    let list: Vec<LampReportEntry> = []
+    let omitted = 0u64
+    let shared_count = l.rows.count(l.sources.len())
+    for i in 0u64..l.current.len() {
+        let light = l.current[i]
+        let src_id: Option<str> = .None
+        let src_root: Option<str> = .None
+        let src_shadow: world.LightShadowMode = .Proxy
+        if !l.overridden {
+            if i < shared_count {
+                match l.rows.lamp(i) {
+                    .Some(s_idx) => {
+                        src_id = .Some(l.sources[s_idx].id.clone())
+                        src_root = .Some(l.asked[l.sources[s_idx].root.to_u64()].clone())
+                        src_shadow = l.sources[s_idx].spec.light.shadow ?? .Proxy
+                    }
+                    .None => continue
+                }
+            } else if i - shared_count < l.cells.row_count() {
+                let .Some((id, root, mode)) = l.cells.listed(i - shared_count) else { continue }
+                src_id = .Some(move id)
+                src_root = move root
+                src_shadow = mode
+            }
+        }
+        if list.len() >= limit {
+            omitted += 1u64
+            continue
+        }
+        let spot = light.cone[0u64] > 0.0f32
+        let shadow = match src_shadow {
+            .Proxy => "proxy"
+            .Map => "map"
+            .None => "none"
+        }
+        let begin = std.u64.saturating_sub(l.current.len(), l.film_names.len())
+        let degrees = |x: f32| std.f32.acos(pe_math.f32_clamp(x, -1.0f32, 1.0f32)) * (180.0f32 / std.f32.PI)
+        list.push(LampReportEntry {
+            index: i
+            kind: if spot { "spot" } else { "point" }
+            position: [light.pos_radius[0u64], light.pos_radius[1u64], light.pos_radius[2u64]]
+            radius: light.pos_radius[3u64]
+            watts: light.color_watts[3u64]
+            linear_rgb: [light.color_watts[0u64], light.color_watts[1u64], light.color_watts[2u64]]
+            scattering: light.cone[1u64]
+            direction: [light.direction[0u64], light.direction[1u64], light.direction[2u64]]
+            inner: if spot { degrees(light.cone[0u64]) } else { 0.0f32 }
+            outer: if spot { degrees(light.direction[3u64]) } else { 0.0f32 }
+            overridden: l.overridden
+            film_light: if i >= begin { .Some(l.film_names[i - begin].clone()) } else { .None }
+            shadow
+            id: move src_id
+            root: move src_root
+        })
+    }
+    (move list, omitted)
+}
+
 /// Writes one name, if it is another than before.
 fn name_row(mut names: Vec<LampSource>, at: u64, id: str, mode: world.LightShadowMode) {
     if at == names.len() {
@@ -372,4 +478,54 @@ fn name_row(mut names: Vec<LampSource>, at: u64, id: str, mode: world.LightShado
     }
     if names[at].id != id { names[at].id = id.clone() }
     names[at].mode = mode
+}
+
+priv fn lamp_vec3(mut w: std.json.Writer, key: str, v: [f32; 3]) {
+    w.key(key)
+    w.begin_array()
+    for component in v { w.f64(component.to_f64()) }
+    w.end_array()
+}
+
+/// Local lights and the streaming ledger for the same frame. A bounded
+/// summary contains just the first 32 live entries, including their row IDs.
+pub fn Painter.write_lamp_report(p: Painter, summary: FrameTelemetryReport, mut w: std.json.Writer) {
+    w.key("localLights")
+    w.begin_array()
+    for row in summary.lights {
+        w.begin_object()
+        if row.id is .Some(id) { w.field_str("id", id) } else { w.field_null("id") }
+        w.field_u64("index", row.index)
+        if row.root is .Some(root) { w.field_str("root", root) } else { w.field_null("root") }
+        lamp_vec3(mut w, "position", row.position)
+        w.field_f64("radius", row.radius.to_f64())
+        lamp_vec3(mut w, "linearRgb", row.linear_rgb)
+        w.field_f64("scattering", row.scattering.to_f64())
+        w.field_f64("intensity", row.watts.to_f64())
+        w.field_str("kind", row.kind)
+        w.field_str("shadow", row.shadow)
+        w.field_bool("override", row.overridden)
+        if row.kind == "spot" {
+            lamp_vec3(mut w, "direction", row.direction)
+            w.field_f64("inner", row.inner.to_f64())
+            w.field_f64("outer", row.outer.to_f64())
+        }
+        if row.film_light is .Some(id) { w.field_str("filmLight", id) }
+        w.end_object()
+    }
+    w.end_array()
+    if summary.omitted_lights > 0u64 { w.field_u64("omittedLights", summary.omitted_lights) }
+    let (cells, waiting) = match p.extras.lamps.sources {
+        .Some(lamps) => lamps.report()
+        .None => (CellReport { lamps: 0u64, distant: 0u64, enclosed: 0u64, room: 0u64, without_room: 0u64 }, 0u64)
+    }
+    w.key("cellLights")
+    w.begin_object()
+    w.field_u64("lamps", cells.lamps)
+    w.field_u64("distant", cells.distant)
+    w.field_u64("enclosed", cells.enclosed)
+    w.field_u64("room", cells.room)
+    w.field_u64("withoutRoom", cells.without_room)
+    w.field_u64("sharedWithoutRoom", waiting)
+    w.end_object()
 }

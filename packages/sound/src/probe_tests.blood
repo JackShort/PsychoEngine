@@ -1,0 +1,70 @@
+namespace sound
+
+priv fn acoustic_fixture() -> world.Arcade {
+    let physics = world.Physics.default()
+    let wall = world.Body.default()
+    wall.kind = .Static
+    wall.layer = 4u32
+    wall.shape = .Box { half_extents: [0.2f32, 1.0f32, 1.0f32] }
+    let at = world.Presentation.default()
+    at.translation = [3.0f32, 2.0f32, 0.0f32]
+    assert physics.insert("blocker", wall, at.translation, world.IDENTITY_QUAT) is .Ok(())
+    let game = world.Arcade.bare(move physics, world.Terrain.default(), -1000.0f32, world.SdkStore.new("hall"))
+    game.sdk_on = false
+    game.poses.set("blocker", world.ActorPose.new(at))
+    move game
+}
+
+test "acoustic probes: direct, portal, layer and terrain rays share an immutable scene" {
+    let game = acoustic_fixture()
+    let before = game.physics.fingerprint()
+    let q = game.physics.query_index()
+    let cfg = ProbeSettings {}
+    let .Ok(raw) = (try std.json.Value.parse("{\"materials\":{\"stone\":{\"transmission\":0.2,\"lowpass\":710}},\"layers\":[{\"mask\":4,\"material\":\"stone\"}]}")) else { assert false; return }
+    assert cfg.read(raw) is .Ok(())
+    let ear = bv3(0.0f32, 2.0f32, 0.0f32)
+    let target = bv3(6.0f32, 2.0f32, 0.0f32)
+    let tracer = ProbeTrace { shift: bv3_zero() }
+    let .Ok((wall, blocker)) = tracer.direct(q, game.physics, game.terrain, cfg, ear, target) else { assert false; return }
+    assert wall.pass == 0.2f32 && wall.hz == 710.0f32 && blocker == .Some("blocker") && tracer.rays == 5u32
+    let .Ok(.Some(path)) = tracer.diffract(q, game.physics, game.terrain, cfg, ear, target, "blocker") else { assert false; return }
+    assert path.length > 6.0f32 && path.gain > 0.0f32 && path.lowpass < 20000.0f32
+    let door = bv3(5.0f32, 2.0f32, 4.0f32)
+    let door2 = bv3(1.0f32, 2.0f32, 4.0f32)
+    let route = BankRoute { hops: 2u64, legs: [door, door2, bv3_zero(), bv3_zero()], first: door, point: door2, length: 10.0f32, gain: 1.0f32, hz: 20000.0f32, radius: 0.2f32 }
+    let .Ok(bent) = tracer.bent(q, game.physics, game.terrain, cfg, ear, target, route) else { assert false; return }
+    assert bent.pass == 1.0f32 && bent.hz == 20000.0f32
+    cfg.rays = 1u32
+    let .Ok((ground, _)) = tracer.direct(q, game.physics, game.terrain, cfg, ear, bv3(0.0f32, -2.0f32, 0.0f32)) else { assert false; return }
+    assert ground.pass == 0.03f32 && ground.hz == 500.0f32
+    assert game.physics.fingerprint() == before
+}
+
+test "acoustic probes: tied room speed, fade, pose rewind and strongest send" {
+    let game = acoustic_fixture()
+    let .Ok(bank) = GraphBank.compile("{\"graphs\":{\"hum\":{\"continuous\":true,\"nodes\":[{\"id\":\"n\",\"type\":\"oscillator\",\"hz\":330}]}},\"graphMix\":{\"zones\":[{\"id\":\"cab\",\"entity\":\"blocker\",\"center\":[0,0,0],\"halfExtents\":[1,1,1],\"send\":0.5}]}}") else { assert false; return }
+    let .Some(tracker) = RoomTracker.new(bank.routing.zones.view_of()) else { assert false; return }
+    tracker.tick(game, 1u32)
+    assert tracker.rooms().len() == 1u64
+    assert tracker.strongest(bv3(3.0f32, 2.0f32, 0.0f32)) == .Some(("cab",0.5f32))
+    let pose = world.ActorPose.new(world.Presentation.default())
+    pose.at.translation = [4.0f32,2.0f32,0.0f32]
+    game.poses.set("blocker", pose.clone_pose())
+    tracker.tick(game, 2u32)
+    assert tracker.rooms()[0u64].velocity == [60.0f32,0.0f32,0.0f32]
+    tracker.tick(game, 2u32)
+    assert tracker.rooms()[0u64].velocity == [60.0f32,0.0f32,0.0f32]
+    pose.visible = false
+    game.poses.set("blocker", move pose)
+    tracker.tick(game, 7u32)
+    assert tracker.rooms()[0u64].level > 0.66f32 && tracker.rooms()[0u64].level < 0.67f32
+    tracker.tick(game, 1u32)
+    assert tracker.rooms().is_empty()
+}
+
+test "acoustic probes: malformed layers, surfaces and ray budgets are refused by the bank" {
+    assert GraphBank.compile("{\"graphMix\":{\"spatial\":{\"occlusion\":{\"rays\":65}}}}") is .Err(_)
+    assert GraphBank.compile("{\"graphMix\":{\"spatial\":{\"occlusion\":{\"budget\":0}}}}") is .Err(_)
+    assert GraphBank.compile("{\"graphMix\":{\"spatial\":{\"occlusion\":{\"surfaces\":{\"wall\":\"missing\"}}}}}") is .Err(_)
+    assert GraphBank.compile("{\"graphMix\":{\"spatial\":{\"occlusion\":{\"layers\":[{\"mask\":2,\"material\":\"missing\"}]}}}}") is .Err(_)
+}

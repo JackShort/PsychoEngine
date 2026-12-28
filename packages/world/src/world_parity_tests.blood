@@ -441,3 +441,263 @@ test "verify_pbt_world_parity_cell_rebase_quintic_and_grading" {
         out.x >= 0.0f32 && out.y >= 0.0f32 && out.z >= 0.0f32 && out.x <= 4.01f32 && out.y <= 4.01f32 && out.z <= 4.01f32
     }
 }
+
+priv fn pad3(i: u64) -> str { if i < 10u64 { "00${i}" } else if i < 100u64 { "0${i}" } else { "${i}" } }
+priv fn pad4(i: u64) -> str { if i < 10u64 { "000${i}" } else if i < 100u64 { "00${i}" } else if i < 1000u64 { "0${i}" } else { "${i}" } }
+
+@derive(Eq, Show)
+priv struct RefillRow {
+    name: str
+    list: Vec<u32>
+}
+
+priv fn make_refill_row(n: u64) -> RefillRow {
+    let list = Vec.with_capacity<u32>(3u64)
+    list.push(n.to_u32())
+    list.push(n.to_u32() + 1u32)
+    list.push(n.to_u32() + 2u32)
+    RefillRow { name: "row-${n}", list: move list }
+}
+
+priv fn make_refill_map(count: u64, shift: u64) -> pe_codec.SortedMap<RefillRow> {
+    let m = pe_codec.SortedMap.with_capacity<RefillRow>(count)
+    for i in 0u64..count {
+        let _ = m.insert(pad3(i), make_refill_row(i + shift))
+    }
+    m
+}
+
+priv fn refill_row_into(mut dst: RefillRow, src: RefillRow) {
+    dst.name = src.name.clone()
+    dst.list.clear()
+    dst.list.append_copy(src.list)
+}
+
+test "along seeks across sparse runs without skipping neighbours" {
+    let map = pe_codec.SortedMap.with_capacity<u64>(500u64)
+    let names = Vec.with_capacity<str>(500u64)
+    let i = 0u64
+    while i < 1000u64 {
+        let k = "i${pad4(i)}"
+        let _ = map.insert(k.clone(), i)
+        names.push(move k)
+        i += 2u64
+    }
+    let cur = AlongCursor.from(map, "i0002")
+    let amap = ActorNameMap.build(names.view_of())
+    let acur = amap.cursor()
+    let probes: [u64; 14] = [2u64, 4u64, 5u64, 6u64, 30u64, 32u64, 357u64, 358u64, 726u64, 993u64, 994u64, 998u64, 999u64, 1600u64]
+    for pi in 0u64..probes.len() {
+        let key = "i${pad4(probes[pi])}"
+        let got: Option<u64> = match cur.seek(map, key) {
+            .Some(idx) => match map.val_at_view(idx) { .Some(v) => .Some(v.to_owned()), .None => .None }
+            .None => .None
+        }
+        std.test.assert_eq("AlongCursor ${key}", got, map.get_cloned(key))
+        std.test.assert_eq("ActorNameMap.along ${key}", amap.along(mut acur, key), amap.find(key))
+    }
+}
+
+test "replacing a late key in a same length map preserves the other rows" {
+    let destination = make_refill_map(500u64, 2u64)
+    let source = make_refill_map(500u64, 3u64)
+    let _ = source.remove("491")
+    let _ = source.insert("497b", make_refill_row(11u64))
+    std.sync.SimPool.with_threads<()>(1u64, || {
+        assert refill_sorted_map_edit(mut destination, source, refill_row_into, |mut _r: RefillRow| {})
+    })
+    assert destination.len() == source.len()
+    for i in 0u64..source.len() {
+        assert destination.key_at(i) == source.key_at(i)
+        assert destination.val(i) == source.val(i)
+    }
+}
+
+test "editing fresh copies matches a separate visit even when keys change" {
+    for threads in [1u64, 4u64] {
+        std.sync.SimPool.with_threads<()>(threads, || {
+            for changes in [0u64, 1u64, 400u64] {
+                let original = make_refill_map(700u64, 1u64)
+                let spare = original.clone_map()
+                for i in (700u64 - changes)..700u64 {
+                    let _ = spare.remove(pad3(i))
+                    let _ = spare.insert("z${pad3(i)}", make_refill_row(i))
+                }
+                let _ = spare.insert("004", RefillRow { name: "row-5", list: [] })
+                let expected = make_refill_map(700u64, 1u64)
+                let (ek, ev) = expected.into_parts()
+                for i in 0u64..ev.len() { ev[i].name.push("!") }
+                let expected_m = pe_codec.SortedMap.from_sorted(move ek, move ev)
+
+                refill_or_clone_sorted_map_edit(mut spare, original, refill_row_into, |mut row: RefillRow| {
+                    row.name.push("!")
+                })
+                assert spare.len() == expected_m.len()
+                for i in 0u64..expected_m.len() {
+                    assert spare.key_at(i) == expected_m.key_at(i)
+                    assert spare.val(i) == expected_m.val(i)
+                    assert original.val(i).name == "row-${i + 1u64}"
+                }
+            }
+        })
+    }
+}
+
+test "levels: Run.step TRIP shore->vault->shore and CROSSING streamed c4_0_0 parity" {
+    // 1. Exact `tests/e2e/film_audio.py::TRIP`:
+    //    shore (0..11) -> tick 10 requests vault (leadTicks=2 -> due tick 12) -> vault (12..31)
+    //    -> tick 30 requests shore (leadTicks=2 -> due tick 32) -> shore (32..50) + deterministic seek!
+    let trip_game = r##"{
+        "schema":1,"id":"trip-e2e","name":"Trip","scene":"main","seed":1,"tickLimit":600,"rules":"game",
+        "environment":{},"terrain":{"form":"flat","water":"dry"},
+        "play":{
+            "state":{},
+            "controls":{"move":false,"look":false},
+            "levels":{
+                "version":1,"initial":"shore","shared":["camera"],"leadTicks":2,"references":[],
+                "scenes":{
+                    "shore":{},
+                    "vault":{"tags":["vault"]}
+                }
+            },
+            "audio":{"reverb":0,"graphs":{"clap":{"duration":0.05,"gain":0.9,"nodes":[{"id":"n","type":"noise","seed":8}]}}}
+        }
+    }"##
+    let trip_scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"camera","name":"Cam","components":{"Transform":{"translation":[0,3,8]},"Camera":{"target":[0,1,0],"fov":50}}},
+            {"id":"key","name":"Key","components":{"Transform":{"translation":[0,2.5,-1]},"Visual":{"kind":"box","size":[6,5,2],"color":"#E55525"}}},
+            {"id":"gate","name":"Gate","tags":["vault"],"components":{"Transform":{"translation":[0,3,-1]},"Visual":{"kind":"sphere","size":[6,5,2],"color":"#138AD0"}}}
+        ]
+    }"##
+    let trip_script = r#"@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0i64) catch { _ => 0i64 }
+    if tick == 4i64 || tick == 24i64 {
+        return .Ok("{\"camera\":{\"eye\":[9,5,14],\"target\":[0,2,0],\"fov\":50},\"sounds\":[{\"cue\":\"clap\"}]}")
+    }
+    if tick == 10i64 {
+        return .Ok("{\"camera\":{\"eye\":[9,5,14],\"target\":[0,2,0],\"fov\":50},\"level\":{\"to\":\"vault\"}}")
+    }
+    if tick == 30i64 {
+        return .Ok("{\"camera\":{\"eye\":[9,5,14],\"target\":[0,2,0],\"fov\":50},\"level\":{\"to\":\"shore\"}}")
+    }
+    .Ok("{\"camera\":{\"eye\":[9,5,14],\"target\":[0,2,0],\"fov\":50}}")
+}
+"#
+    let t_texts = ProjectTexts.new(trip_game)
+    let _ = t_texts.scenes.insert("main", trip_scene)
+    let _ = t_texts.scripts.insert("game", trip_script.clone())
+    let Reading { project: trip_proj, .. } = read_project_playable(t_texts)
+    let .Ok(run) = Run.start(trip_proj, trip_script, VenomScriptModule.for_script(trip_script, "game"), 1u32) else { assert false; return }
+
+    // Initial tick 0: shore (`key` present, `gate` absent)
+    assert run.state.play.seen_level_json() == "[\"shore\",0]"
+    assert (run.state.play.sdk.find_actor("key") is .Some(_)) && (run.state.play.sdk.find_actor("gate") is .None)
+
+    // Tick 5: still shore
+    assert run.step_n(5u32) == .Ok(5u32)
+    let d5 = run.digest()
+    assert run.state.play.seen_level_json() == "[\"shore\",0]"
+
+    // Tick 10 queues vault (due tick 12); tick 11 still shore
+    assert run.step_n(6u32) == .Ok(11u32)
+    assert run.state.play.seen_level_json() == "[\"shore\",0]"
+    assert (run.state.play.sdk.find_actor("key") is .Some(_)) && (run.state.play.sdk.find_actor("gate") is .None)
+
+    // Tick 12 activates vault (`gate` present, `key` absent)
+    assert run.step() is .Ok(_)
+    assert run.state.tick == 12u32
+    assert run.state.play.seen_level_json() == "[\"vault\",12]"
+    assert (run.state.play.sdk.find_actor("gate") is .Some(_)) && (run.state.play.sdk.find_actor("key") is .None)
+
+    // Tick 20: still vault
+    assert run.step_n(8u32) == .Ok(20u32)
+    let d20 = run.digest()
+    assert run.state.play.seen_level_json() == "[\"vault\",12]"
+    assert (run.state.play.sdk.find_actor("gate") is .Some(_)) && (run.state.play.sdk.find_actor("key") is .None)
+
+    // Tick 30 queues shore (due tick 32); tick 31 still vault
+    assert run.step_n(11u32) == .Ok(31u32)
+    assert run.state.play.seen_level_json() == "[\"vault\",12]"
+
+    // Tick 32 activates shore (`key` present, `gate` absent)
+    assert run.step() is .Ok(_)
+    assert run.state.tick == 32u32
+    assert run.state.play.seen_level_json() == "[\"shore\",32]"
+    assert (run.state.play.sdk.find_actor("key") is .Some(_)) && (run.state.play.sdk.find_actor("gate") is .None)
+
+    // Tick 45: still shore; verify backward seeks match exact digests & active levels!
+    assert run.step_n(13u32) == .Ok(45u32)
+    assert run.state.play.seen_level_json() == "[\"shore\",32]"
+    assert run.seek(20u32) == .Ok(d20)
+    assert run.state.play.seen_level_json() == "[\"vault\",12]"
+    assert (run.state.play.sdk.find_actor("gate") is .Some(_)) && (run.state.play.sdk.find_actor("key") is .None)
+    assert run.seek(5u32) == .Ok(d5)
+    assert run.state.play.seen_level_json() == "[\"shore\",0]"
+    assert (run.state.play.sdk.find_actor("key") is .Some(_)) && (run.state.play.sdk.find_actor("gate") is .None)
+
+    // 2. Exact `tests/e2e/film_audio.py::CROSSING`:
+    //    streamed cell world `start` -> tick 20 requests `c4_0_0` with `carry: {"entities": ["hero"]}` -> due tick 22!
+    let cross_game = r##"{
+        "schema":1,"id":"crossing-e2e","name":"Crossing","scene":"main","seed":1,"tickLimit":600,"rules":"game",
+        "environment":{},"terrain":{"form":"flat","water":"dry"},
+        "play":{
+            "state":{},
+            "controls":{"move":false,"look":false},
+            "physics":{"gravity":[0,0,0]},
+            "levels":{
+                "version":1,"initial":"start","shared":["camera","hero"],"leadTicks":2,"references":["hero"],
+                "scenes":{"start":{}},
+                "cells":{
+                    "size":32,"origins":{"start":[0,0,0]},"focus":"hero",
+                    "stream":{
+                        "extent":{"min":[-2,0,-2],"max":[6,0,2]},"assign":true,
+                        "budget":{"maxLive":25,"loadsPerTick":4,"maxEntities":4096,"maxParked":32}
+                    }
+                }
+            }
+        }
+    }"##
+    let cross_scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"camera","name":"Cam","components":{"Transform":{"translation":[0,2,6]},"Camera":{"target":[0,1,0],"fov":50}}},
+            {"id":"hero","name":"Hero","components":{"Transform":{"translation":[0,2,0]},"Driver":{}}}
+        ]
+    }"##
+    let cross_script = r#"@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0i64) catch { _ => 0i64 }
+    if tick == 20i64 {
+        return .Ok("{\"camera\":{\"eye\":[0,2,6],\"target\":[0,1,0],\"fov\":50},\"level\":{\"to\":\"c4_0_0\",\"carry\":{\"entities\":[\"hero\"]}}}")
+    }
+    .Ok("{\"camera\":{\"eye\":[0,2,6],\"target\":[0,1,0],\"fov\":50}}")
+}
+"#
+    let c_texts = ProjectTexts.new(cross_game)
+    let _ = c_texts.scenes.insert("main", cross_scene)
+    let _ = c_texts.scripts.insert("game", cross_script.clone())
+    let Reading { project: cross_proj, .. } = read_project_playable(c_texts)
+    let .Ok(crun) = Run.start(cross_proj, cross_script, VenomScriptModule.for_script(cross_script, "game"), 1u32) else { assert false; return }
+
+    assert crun.state.play.seen_level_json() == "[\"start\",0]"
+    assert crun.step_n(21u32) == .Ok(21u32)
+    assert crun.state.play.seen_level_json() == "[\"start\",0]"
+
+    // Tick 22 activates `c4_0_0` carrying `hero`
+    assert crun.step() is .Ok(_)
+    assert crun.state.tick == 22u32
+    assert crun.state.play.seen_level_json() == "[\"c4_0_0\",22]"
+    assert crun.state.play.poses.contains("hero")
+
+    // Tick 40: streamed cells around [4,0,0] settled (`pending` empty!)
+    assert crun.step_n(18u32) == .Ok(40u32)
+    let .Some(clv) = crun.state.play.runtime.levels else { assert false; return }
+    assert clv.active_level == "c4_0_0"
+    let .Some(cst) = clv.stream else { assert false; return }
+    assert cst.origin == CellCoord.new(4i32, 0i32, 0i32)
+    assert cst.pending.is_empty()
+    assert cst.cells.len() > 1u64
+}

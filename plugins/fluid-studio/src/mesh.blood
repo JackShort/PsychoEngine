@@ -1,16 +1,18 @@
 /// Mesh binary codec (`PEMODEL1`), closed-surface union-find & wall thickness probe,
-/// Ericson 2005 closest-point-on-triangle SDF voxelizer, exact scanline winding parity (`Rows`),
-/// and thin-wall protection (`Field`), matching `plugins/fluid-studio/src/mesh.rs` (`f51dca77f`) 1:1.
+/// Ericson 2005 closest-point-on-triangle SDF voxelizer, exact scanline winding parity (`MeshRows`),
+/// thin-wall protection (`wall: true`), and moving surface velocity field (`MeshField`),
+/// matching `origin/main:plugins/fluid-studio/src/mesh.rs` 1:1.
 /// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
 namespace pe_fluid_studio
 
 pub const MESH_MAGIC: [u8; 8] = [80u8, 69u8, 77u8, 79u8, 68u8, 69u8, 76u8, 49u8] // "PEMODEL1"
 pub const MESH_MOST: u64 = 4_000_000u64
 priv const FIELD_ROOM: u64 = 16_777_216u64 // 1 << 24
+priv const THIN_REACH: f32 = 0.8661f32
 
 pub fn mesh_filename(name: str) -> str { "${name}.mesh" }
 
-@derive(Eq)
+@derive(Eq, Show)
 pub struct StudioMesh {
     pub triangles: Vec<[u32; 3]>
     pub poses: Vec<Vec<[f32; 3]>>
@@ -25,6 +27,18 @@ pub fn StudioMesh.default() -> StudioMesh {
         seconds: 0.0f32
         once: false
     }
+}
+
+pub fn StudioMesh.clone_mesh(m: StudioMesh) -> StudioMesh {
+    let tris = Vec.with_capacity<[u32; 3]>(m.triangles.len())
+    for i in 0u64..m.triangles.len() { tris.push(m.triangles[i]) }
+    let poses = Vec.with_capacity<Vec<[f32; 3]>>(m.poses.len())
+    for p in 0u64..m.poses.len() {
+        let row = Vec.with_capacity<[f32; 3]>(m.poses[p].len())
+        for v in 0u64..m.poses[p].len() { row.push(m.poses[p][v]) }
+        poses.push(move row)
+    }
+    StudioMesh { triangles: move tris, poses: move poses, seconds: m.seconds, once: m.once }
 }
 
 pub fn StudioMesh.moves(m: StudioMesh) -> bool { m.poses.len() > 1u64 }
@@ -174,7 +188,6 @@ pub fn StudioMesh.closed(m: StudioMesh) -> Vec<bool> {
             group[hi.to_u64()] = lo
         }
     }
-    // Shell sort edges by (a, b)
     let n = edges.len()
     let gap = n / 2u64
     while gap > 0u64 {
@@ -219,6 +232,7 @@ pub fn StudioMesh.closed(m: StudioMesh) -> Vec<bool> {
 
 /// Closest point barycentric weights on triangle `(a, b, c)` (Ericson 2005, exact port of `mesh.rs::nearest`).
 @deterministic
+@inline
 pub fn nearest_triangle_bary(p: pe_math.Vec3, a: pe_math.Vec3, b: pe_math.Vec3, c: pe_math.Vec3) -> pe_math.Vec3 {
     let ab = b.sub(a)
     let ac = c.sub(a)
@@ -256,6 +270,7 @@ pub fn nearest_triangle_bary(p: pe_math.Vec3, a: pe_math.Vec3, b: pe_math.Vec3, 
 
 /// Segment-triangle intersection test (matching `mesh.rs::through`).
 @deterministic
+@inline
 pub fn segment_through_tri(p: pe_math.Vec3, q: pe_math.Vec3, a: pe_math.Vec3, b: pe_math.Vec3, c: pe_math.Vec3) -> bool {
     let ab = b.sub(a)
     let ac = c.sub(a)
@@ -272,7 +287,110 @@ pub fn segment_through_tri(p: pe_math.Vec3, q: pe_math.Vec3, a: pe_math.Vec3, b:
     t >= -eps && t <= 1.0f32 + eps && v >= -eps && w >= -eps && (v + w) <= 1.0f32 + eps
 }
 
-@derive(Eq)
+/// Wall thickness probe on closed surfaces (400 area-weighted rays, 5th percentile),
+/// matching `origin/main:plugins/fluid-studio/src/mesh.rs::thickness` 1:1.
+@deterministic
+pub fn mesh_thickness(mesh: StudioMesh, closed: [bool]) -> Option<f32> {
+    if mesh.poses.is_empty() || mesh.triangles.is_empty() { return .None }
+    let pose0 = mesh.poses[0u64]
+    let corners = Vec.with_capacity<pe_math.Vec3>(pose0.len())
+    let bb_min = pe_math.Vec3.splat(1.0e30f32)
+    let bb_max = pe_math.Vec3.splat(-1.0e30f32)
+    for i in 0u64..pose0.len() {
+        let p = pe_math.Vec3.from_array(pose0[i])
+        bb_min = bb_min.min(p)
+        bb_max = bb_max.max(p)
+        corners.push(p)
+    }
+    let box_size = bb_max.sub(bb_min).length()
+    if box_size <= 1.0e-12f32 { return .None }
+
+    let all = Vec.new<[pe_math.Vec3; 3]>()
+    let areas = Vec.new<f32>()
+    let sum: f32 = 0.0f32
+    for ti in 0u64..mesh.triangles.len() {
+        if !closed[ti] { continue }
+        let t = mesh.triangles[ti]
+        let a = corners[t[0u64].to_u64()]
+        let b = corners[t[1u64].to_u64()]
+        let c = corners[t[2u64].to_u64()]
+        let ar = b.sub(a).cross(c.sub(a)).length()
+        all.push([a, b, c])
+        areas.push(ar)
+        sum += ar
+    }
+    if all.is_empty() || sum <= 0.0f32 { return .None }
+
+    let points: u64 = 400u64
+    let picks = Vec.with_capacity<[pe_math.Vec3; 3]>(points)
+    let seen: f32 = 0.0f32
+    for i in 0u64..all.len() {
+        seen += areas[i]
+        while picks.len() < points && ((picks.len().to_f32() + 0.5f32) / points.to_f32()) * sum < seen {
+            picks.push(all[i])
+        }
+    }
+    if picks.is_empty() { return .None }
+
+    let np = picks.len()
+    let found = Vec.filled<f32>(np, 1.0e38f32)
+    let eval_pick = |k: u64| -> f32 {
+        let t = picks[k]
+        let n = t[1u64].sub(t[0u64]).cross(t[2u64].sub(t[0u64])).normalize_or_zero()
+        let p = t[0u64].scale(0.38f32).add(t[1u64].scale(0.35f32)).add(t[2u64].scale(0.27f32))
+        let from = p.sub(n.scale(box_size * 1.0e-5f32))
+        let way = n.scale(-box_size)
+        let best: f32 = 1.0e38f32
+        for ai in 0u64..all.len() {
+            let tri = all[ai]
+            let ab = tri[1u64].sub(tri[0u64])
+            let ac = tri[2u64].sub(tri[0u64])
+            let m = ab.cross(ac)
+            let d = -way.dot(m)
+            if std.f32.abs(d) < 1.0e-20f32 { continue }
+            let ap = from.sub(tri[0u64])
+            let th = ap.dot(m) / d
+            if th <= 0.0f32 || th * box_size >= best { continue }
+            let e = ap.cross(way).scale(1.0f32 / d)
+            let v = ac.dot(e)
+            let w = -ab.dot(e)
+            if v >= 0.0f32 && w >= 0.0f32 && v + w <= 1.0f32 {
+                best = th * box_size
+            }
+        }
+        best
+    }
+    if np >= 16u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<f32>(mut found.slice_mut(0u64, np), 8u64, |ci: u64, mut slot: [f32]| {
+            let base = ci * 8u64
+            for j in 0u64..slot.len() {
+                slot[j] = eval_pick(base + j)
+            }
+        })
+    } else {
+        for k in 0u64..np { found[k] = eval_pick(k) }
+    }
+    // Shell sort `found`
+    let gap = np / 2u64
+    while gap > 0u64 {
+        let i = gap
+        while i < np {
+            let tmp = found[i]
+            let j = i
+            while j >= gap && found[j - gap] > tmp {
+                found[j] = found[j - gap]
+                j -= gap
+            }
+            found[j] = tmp
+            i += 1u64
+        }
+        gap /= 2u64
+    }
+    let idx = np / 20u64
+    if idx < np && found[idx] < 1.0e37f32 { .Some(found[idx]) } else { .None }
+}
+
+@derive(Eq, Show)
 pub struct SolidMesh {
     pub mesh: StudioMesh
     pub closed: Vec<bool>
@@ -281,7 +399,182 @@ pub struct SolidMesh {
 
 pub fn SolidMesh.new(move mesh: StudioMesh, hollow: bool) -> SolidMesh {
     let closed = if hollow { Vec.filled<bool>(mesh.triangles.len(), false) } else { mesh.closed() }
-    SolidMesh { mesh: move mesh, closed: move closed, thick: .None }
+    let has_open = false
+    for i in 0u64..closed.len() {
+        if !closed[i] { has_open = true; break }
+    }
+    let thick: Option<f32> = if has_open { Option.None } else { mesh_thickness(mesh, closed.view_of()) }
+    SolidMesh { mesh: move mesh, closed: move closed, thick }
+}
+
+pub fn SolidMesh.clone_sm(s: SolidMesh) -> SolidMesh {
+    let cl = Vec.with_capacity<bool>(s.closed.len())
+    for i in 0u64..s.closed.len() { cl.push(s.closed[i]) }
+    SolidMesh { mesh: s.mesh.clone_mesh(), closed: move cl, thick: s.thick }
+}
+
+/// Where a model stands among grid cells at a moment (`mesh.rs::Stand`).
+pub struct MeshStand {
+    pub solid: SolidMesh
+    pub time: f32
+    pub pace: f32
+    pub scale: pe_math.Vec3
+    pub turn: pe_math.Quat
+    pub at: pe_math.Vec3
+    pub speed: pe_math.Vec3
+    pub cell: f32
+}
+
+/// Exact scanline winding-parity rows along X (`mesh.rs::Rows`).
+priv struct RowHit {
+    x: f32
+    dir: i32
+}
+
+priv struct MeshRows {
+    low: [i32; 3]
+    size: [i32; 3]
+    list: Vec<Vec<RowHit>>
+}
+
+@inline
+priv fn mesh_i32_min(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+
+@inline
+priv fn mesh_i32_max(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+@inline
+priv fn mesh_f64_min(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+@inline
+priv fn mesh_f64_max(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+@deterministic
+@inline
+priv fn perp_dot_f64(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    ax * by - ay * bx
+}
+
+@deterministic
+priv fn MeshRows.new(
+    low: [i32; 3],
+    size: [i32; 3],
+    corners: [pe_math.Vec3],
+    triangles: [[u32; 3]],
+    closed: [bool],
+) -> MeshRows {
+    let tall = size[1u64] * BRICK_EDGE
+    let deep = size[2u64] * BRICK_EDGE
+    let n_rows = (tall * deep).to_u64()
+    let list = Vec.with_capacity<Vec<RowHit>>(n_rows)
+    for _ in 0u64..n_rows { list.push(Vec.new<RowHit>()) }
+    let off_y: f64 = 1.7e-4
+    let off_z: f64 = 2.9e-4
+    let low_y = (low[1u64] * BRICK_EDGE).to_f64() + 0.5 + off_y
+    let low_z = (low[2u64] * BRICK_EDGE).to_f64() + 0.5 + off_z
+
+    for ti in 0u64..triangles.len() {
+        if !closed[ti] { continue }
+        let t = triangles[ti]
+        let c0 = corners[t[0u64].to_u64()]
+        let c1 = corners[t[1u64].to_u64()]
+        let c2 = corners[t[2u64].to_u64()]
+        let p0x = c0.y.to_f64() - low_y
+        let p0y = c0.z.to_f64() - low_z
+        let p1x = c1.y.to_f64() - low_y
+        let p1y = c1.z.to_f64() - low_z
+        let p2x = c2.y.to_f64() - low_y
+        let p2y = c2.z.to_f64() - low_z
+        let px: [f64; 3] = [p0x, p1x, p2x]
+        let py: [f64; 3] = [p0y, p1y, p2y]
+        let tx: [f64; 3] = [c0.x.to_f64(), c1.x.to_f64(), c2.x.to_f64()]
+
+        let area = perp_dot_f64(p1x - p0x, p1y - p0y, p2x - p0x, p2y - p0y)
+        let dir: i32 = if area > 0.0 { 1i32 } else { -1i32 }
+        let lo_y_f = mesh_f64_min(mesh_f64_min(p0x, p1x), p2x)
+        let hi_y_f = mesh_f64_max(mesh_f64_max(p0x, p1x), p2x)
+        let lo_z_f = mesh_f64_min(mesh_f64_min(p0y, p1y), p2y)
+        let hi_z_f = mesh_f64_max(mesh_f64_max(p0y, p1y), p2y)
+
+        let z0_f = mesh_f64_max(std.f64.ceil(lo_z_f), 0.0)
+        let z1_f = mesh_f64_min(std.f64.floor(hi_z_f), (deep - 1i32).to_f64())
+        let y0_f = mesh_f64_max(std.f64.ceil(lo_y_f), 0.0)
+        let y1_f = mesh_f64_min(std.f64.floor(hi_y_f), (tall - 1i32).to_f64())
+        if z0_f > z1_f || y0_f > y1_f { continue }
+        let z0 = z0_f.to_i32()
+        let z1 = z1_f.to_i32()
+        let y0 = y0_f.to_i32()
+        let y1 = y1_f.to_i32()
+
+        let edge_side = |a: u64, b: u64, qx: f64, qy: f64| -> f64 {
+            let fx: f64 = if t[a] < t[b] { px[a] } else { px[b] }
+            let fy: f64 = if t[a] < t[b] { py[a] } else { py[b] }
+            let lx: f64 = if t[a] < t[b] { px[b] } else { px[a] }
+            let ly: f64 = if t[a] < t[b] { py[b] } else { py[a] }
+            let way: f64 = if t[a] < t[b] { 1.0 } else { -1.0 }
+            let e = perp_dot_f64(lx - fx, ly - fy, qx - fx, qy - fy)
+            (if e == 0.0 { 1.0e-300 } else { e }) * way
+        }
+
+        let z = z0
+        while z <= z1 {
+            let qy = z.to_f64()
+            let y = y0
+            while y <= y1 {
+                let qx = y.to_f64()
+                let e0 = edge_side(1u64, 2u64, qx, qy)
+                let e1 = edge_side(2u64, 0u64, qx, qy)
+                let e2 = edge_side(0u64, 1u64, qx, qy)
+                if (e0 > 0.0 && e1 > 0.0 && e2 > 0.0) || (e0 < 0.0 && e1 < 0.0 && e2 < 0.0) {
+                    let all = e0 + e1 + e2
+                    let x_hit = if std.f64.abs(all) > 1.0e-30 {
+                        (e0 * tx[0u64] + e1 * tx[1u64] + e2 * tx[2u64]) / all
+                    } else {
+                        tx[0u64]
+                    }
+                    list[(z * tall + y).to_u64()].push(RowHit { x: x_hit.to_f32(), dir })
+                }
+                y += 1i32
+            }
+            z += 1i32
+        }
+    }
+    for ri in 0u64..n_rows {
+        let len = list[ri].len()
+        if len > 1u64 {
+            let i: u64 = 1u64
+            while i < len {
+                let tmp = list[ri][i]
+                let j = i
+                while j > 0u64 && list[ri][j - 1u64].x > tmp.x {
+                    list[ri][j] = list[ri][j - 1u64]
+                    j -= 1u64
+                }
+                list[ri][j] = tmp
+                i += 1u64
+            }
+        }
+    }
+    MeshRows { low, size, list: move list }
+}
+
+@deterministic
+@inline
+priv fn MeshRows.inside(r: MeshRows, c: [i32; 3]) -> bool {
+    let px = c[0u64] - r.low[0u64] * BRICK_EDGE
+    let py = c[1u64] - r.low[1u64] * BRICK_EDGE
+    let pz = c[2u64] - r.low[2u64] * BRICK_EDGE
+    if px < 0i32 || py < 0i32 || pz < 0i32 || py >= r.size[1u64] * BRICK_EDGE || pz >= r.size[2u64] * BRICK_EDGE {
+        return false
+    }
+    let x = c[0u64].to_f32() + 0.5f32
+    let row = r.list[(pz * r.size[1u64] * BRICK_EDGE + py).to_u64()]
+    let sum: i32 = 0i32
+    for i in 0u64..row.len() {
+        if row[i].x > x { break }
+        sum += row[i].dir
+    }
+    sum != 0i32
 }
 
 /// Signed distance & surface-velocity brick field (`plugins/fluid-studio/src/mesh.rs::Field`).
@@ -300,17 +593,327 @@ pub fn MeshField.default() -> MeshField {
     }
 }
 
+pub fn MeshField.clone_field(f: MeshField) -> MeshField {
+    let tbl = Vec.with_capacity<u32>(f.table.len())
+    for i in 0u64..f.table.len() { tbl.push(f.table[i]) }
+    let cells = Vec.with_capacity<[f32; 4]>(f.cells.len())
+    for i in 0u64..f.cells.len() { cells.push(f.cells[i]) }
+    MeshField { low: f.low, size: f.size, table: move tbl, cells: move cells, thin: f.thin }
+}
+
+@inline
 priv fn div_floor_8(v: i32) -> i32 {
     if v >= 0i32 { v / 8i32 } else { (v - 7i32) / 8i32 }
 }
 
+@inline
 priv fn rem_euclid_8(v: i32) -> i32 {
     let r = v % 8i32
     if r < 0i32 { r + 8i32 } else { r }
 }
 
+@inline
+priv fn brick_of_pt(p: pe_math.Vec3) -> [i32; 3] {
+    [
+        std.f32.floor(p.x / 8.0f32).to_i32(),
+        std.f32.floor(p.y / 8.0f32).to_i32(),
+        std.f32.floor(p.z / 8.0f32).to_i32(),
+    ]
+}
+
+@derive(Copy)
+priv struct RawCellDist {
+    d: f32
+    tri: u32
+}
+
+/// Voxelizes a `MeshStand` into a sparse brick signed-distance & surface-velocity field
+/// within `band` cells, with optional thin-wall closure (`wall: true`), matching
+/// `origin/main:plugins/fluid-studio/src/mesh.rs::Field::new` 1:1.
+@deterministic
+pub fn MeshField.new(s: MeshStand, band: f32, wall: bool) -> Result<MeshField, str> {
+    let mesh = s.solid.mesh
+    let closed = s.solid.closed
+    let (raw_corners, raw_speeds) = mesh.at(s.time)
+    let corners = Vec.with_capacity<pe_math.Vec3>(raw_corners.len())
+    let speeds = Vec.with_capacity<pe_math.Vec3>(raw_speeds.len())
+    let inv_cell = 1.0f32 / s.cell
+    for i in 0u64..raw_corners.len() {
+        let placed = s.turn.mul_vec3(raw_corners[i].mul(s.scale))
+        corners.push(placed.add(s.at).scale(inv_cell))
+        let v_placed = s.turn.mul_vec3(raw_speeds[i].mul(s.scale))
+        speeds.push(v_placed.scale(s.pace).add(s.speed))
+    }
+    if mesh.triangles.is_empty() || corners.is_empty() {
+        return .Ok(MeshField.default())
+    }
+    let lo = pe_math.Vec3.splat(1.0e30f32)
+    let hi = pe_math.Vec3.splat(-1.0e30f32)
+    for ti in 0u64..mesh.triangles.len() {
+        let t = mesh.triangles[ti]
+        for k in 0u64..3u64 {
+            let p = corners[t[k].to_u64()]
+            lo = lo.min(p)
+            hi = hi.max(p)
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() || hi.sub(lo).max_element() > 1.0e7f32 {
+        return .Err("a model is larger than any grid")
+    }
+    let low = brick_of_pt(lo.sub(pe_math.Vec3.splat(band + 1.0f32)))
+    let high = brick_of_pt(hi.add(pe_math.Vec3.splat(band + 1.0f32)))
+    let size: [i32; 3] = [high[0u64] - low[0u64] + 1i32, high[1u64] - low[1u64] + 1i32, high[2u64] - low[2u64] + 1i32]
+    let many_i64 = size[0u64].to_i64() * size[1u64].to_i64() * size[2u64].to_i64()
+    if many_i64 <= 0i64 || many_i64.to_u64() > FIELD_ROOM {
+        return .Err("a model is ${size[0u64] * 8i32} by ${size[1u64] * 8i32} by ${size[2u64] * 8i32} cells large, which is too many. Use larger cells")
+    }
+    let many = many_i64.to_u64()
+    let sx = size[0u64]
+    let sy = size[1u64]
+    let sz = size[2u64]
+    let brick_num = |bx: i32, by: i32, bz: i32| -> u64 {
+        ((bx - low[0u64]) + sx * ((by - low[1u64]) + sy * (bz - low[2u64]))).to_u64()
+    }
+
+    // Collect candidate triangles per brick within `band` + plane reach
+    let near = Vec.with_capacity<Vec<u32>>(many)
+    for _ in 0u64..many { near.push(Vec.new<u32>()) }
+    let half = 4.0f32
+    for n in 0u64..mesh.triangles.len() {
+        let t = mesh.triangles[n]
+        let a = corners[t[0u64].to_u64()]
+        let b = corners[t[1u64].to_u64()]
+        let c = corners[t[2u64].to_u64()]
+        let from_b = brick_of_pt(a.min(b).min(c).sub(pe_math.Vec3.splat(band)))
+        let to_b = brick_of_pt(a.max(b).max(c).add(pe_math.Vec3.splat(band)))
+        let normal = b.sub(a).cross(c.sub(a)).normalize_or_zero()
+        let na = normal.abs()
+        let reach = half * (na.x + na.y + na.z) + band
+        let bz = from_b[2u64]
+        while bz <= to_b[2u64] {
+            let by = from_b[1u64]
+            while by <= to_b[1u64] {
+                let bx = from_b[0u64]
+                while bx <= to_b[0u64] {
+                    let mid = pe_math.Vec3.new((bx.to_f32() + 0.5f32) * 8.0f32, (by.to_f32() + 0.5f32) * 8.0f32, (bz.to_f32() + 0.5f32) * 8.0f32)
+                    if std.f32.abs(mid.sub(a).dot(normal)) <= reach {
+                        near[brick_num(bx, by, bz)].push(n.to_u32())
+                    }
+                    bx += 1i32
+                }
+                by += 1i32
+            }
+            bz += 1i32
+        }
+    }
+
+    let rows = MeshRows.new(low, size, corners.view_of(), mesh.triangles.view_of(), closed.view_of())
+    let list = Vec.new<u64>()
+    for n in 0u64..many {
+        if !near[n].is_empty() { list.push(n) }
+    }
+    let first_of = |n_u64: u64| -> [i32; 3] {
+        let n = n_u64.to_i32()
+        [
+            (low[0u64] + (n % sx)) * 8i32,
+            (low[1u64] + ((n / sx) % sy)) * 8i32,
+            (low[2u64] + (n / (sx * sy))) * 8i32,
+        ]
+    }
+
+    let n_list = list.len()
+    let raw = Vec.with_capacity<Vec<RawCellDist>>(n_list)
+    for _ in 0u64..n_list { raw.push(Vec.new<RawCellDist>()) }
+    let band2 = band * band
+
+    let eval_brick_sdf = |k: u64| -> Vec<RawCellDist> {
+        let b_idx = list[k]
+        let from = first_of(b_idx)
+        let out = Vec.filled<RawCellDist>(BRICK_CELLS, RawCellDist { d: band2, tri: std.u32.MAX })
+        let cand = near[b_idx]
+        for ci in 0u64..cand.len() {
+            let tn = cand[ci]
+            let t = mesh.triangles[tn.to_u64()]
+            let ta = corners[t[0u64].to_u64()]
+            let tb = corners[t[1u64].to_u64()]
+            let tc = corners[t[2u64].to_u64()]
+            let normal = tb.sub(ta).cross(tc.sub(ta)).normalize_or_zero()
+            let tlo = ta.min(tb).min(tc).sub(pe_math.Vec3.splat(band + 0.5f32))
+            let thi = ta.max(tb).max(tc).add(pe_math.Vec3.splat(band - 0.5f32))
+            let lx0 = mesh_i32_max(std.f32.ceil(tlo.x).to_i32() - from[0u64], 0i32)
+            let ly0 = mesh_i32_max(std.f32.ceil(tlo.y).to_i32() - from[1u64], 0i32)
+            let lz0 = mesh_i32_max(std.f32.ceil(tlo.z).to_i32() - from[2u64], 0i32)
+            let lx1 = mesh_i32_min(std.f32.floor(thi.x).to_i32() - from[0u64], 7i32)
+            let ly1 = mesh_i32_min(std.f32.floor(thi.y).to_i32() - from[1u64], 7i32)
+            let lz1 = mesh_i32_min(std.f32.floor(thi.z).to_i32() - from[2u64], 7i32)
+            let z = lz0
+            while z <= lz1 {
+                let y = ly0
+                while y <= ly1 {
+                    let x = lx0
+                    while x <= lx1 {
+                        let idx = (x + 8i32 * (y + 8i32 * z)).to_u64()
+                        let best_d = out[idx].d
+                        let p = pe_math.Vec3.new((from[0u64] + x).to_f32() + 0.5f32, (from[1u64] + y).to_f32() + 0.5f32, (from[2u64] + z).to_f32() + 0.5f32)
+                        let pn = p.sub(ta).dot(normal)
+                        if pn * pn > best_d {
+                            x += 1i32
+                            continue
+                        }
+                        let w = nearest_triangle_bary(p, ta, tb, tc)
+                        let q = ta.scale(w.x).add(tb.scale(w.y)).add(tc.scale(w.z))
+                        let d2 = p.distance_squared(q)
+                        if d2 < best_d {
+                            out[idx] = RawCellDist { d: d2, tri: tn }
+                        }
+                        x += 1i32
+                    }
+                    y += 1i32
+                }
+                z += 1i32
+            }
+        }
+        for i in 0u64..BRICK_CELLS {
+            let far = std.f32.sqrt(out[i].d)
+            let sx_i = (i % 8u64).to_i32()
+            let sy_i = ((i / 8u64) % 8u64).to_i32()
+            let sz_i = (i / 64u64).to_i32()
+            let c: [i32; 3] = [from[0u64] + sx_i, from[1u64] + sy_i, from[2u64] + sz_i]
+            out[i].d = if rows.inside(c) { -pe_math.f32_max(far, 1.0e-3f32) } else { far }
+        }
+        out
+    }
+
+    if n_list >= 4u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<Vec<RawCellDist>>(mut raw.slice_mut(0u64, n_list), 1u64, |k: u64, mut slot: [Vec<RawCellDist>]| {
+            slot[0u64] = eval_brick_sdf(k)
+        })
+    } else {
+        for k in 0u64..n_list { raw[k] = eval_brick_sdf(k) }
+    }
+
+    let place_of = Vec.filled<u32>(many, std.u32.MAX)
+    for k in 0u64..n_list { place_of[list[k]] = k.to_u32() }
+
+    let far_of = |c: [i32; 3]| -> f32 {
+        let kx = div_floor_8(c[0u64]) - low[0u64]
+        let ky = div_floor_8(c[1u64]) - low[1u64]
+        let kz = div_floor_8(c[2u64]) - low[2u64]
+        if kx < 0i32 || ky < 0i32 || kz < 0i32 || kx >= sx || ky >= sy || kz >= sz {
+            return band
+        }
+        let pn = place_of[(kx + sx * (ky + sy * kz)).to_u64()]
+        if pn == std.u32.MAX {
+            return if rows.inside(c) { -band } else { band }
+        }
+        let lx = rem_euclid_8(c[0u64]).to_u64()
+        let ly = rem_euclid_8(c[1u64]).to_u64()
+        let lz = rem_euclid_8(c[2u64]).to_u64()
+        raw[pn.to_u64()][lx + 8u64 * (ly + 8u64 * lz)].d
+    }
+
+    let added = Vec.with_capacity<Vec<u64>>(n_list)
+    for _ in 0u64..n_list { added.push(Vec.new<u64>()) }
+    if wall {
+        let eval_brick_wall = |k: u64| -> Vec<u64> {
+            let b_idx = list[k]
+            let from = first_of(b_idx)
+            let cand = near[b_idx]
+            let out = Vec.new<u64>()
+            for i in 0u64..BRICK_CELLS {
+                let d = raw[k][i].d
+                if d < 0.0f32 || d > 2.0f32 * THIN_REACH { continue }
+                let cx = from[0u64] + (i % 8u64).to_i32()
+                let cy = from[1u64] + ((i / 8u64) % 8u64).to_i32()
+                let cz = from[2u64] + (i / 64u64).to_i32()
+                let p = pe_math.Vec3.new(cx.to_f32() + 0.5f32, cy.to_f32() + 0.5f32, cz.to_f32() + 0.5f32)
+                let parted = false
+                for ni in 0i32..27i32 {
+                    if ni == 13i32 { continue }
+                    let ox = cx + (ni % 3i32) - 1i32
+                    let oy = cy + ((ni / 3i32) % 3i32) - 1i32
+                    let oz = cz + (ni / 9i32) - 1i32
+                    let other = far_of([ox, oy, oz])
+                    if other < 0.0f32 { continue }
+                    let own = d < other || (d == other && (cz < oz || (cz == oz && (cy < oy || (cy == oy && cx < ox)))))
+                    if !own { continue }
+                    let q = pe_math.Vec3.new(ox.to_f32() + 0.5f32, oy.to_f32() + 0.5f32, oz.to_f32() + 0.5f32)
+                    let seg_lo = p.min(q).sub(pe_math.Vec3.splat(1.0e-3f32))
+                    let seg_hi = p.max(q).add(pe_math.Vec3.splat(1.0e-3f32))
+                    for ci in 0u64..cand.len() {
+                        let t = mesh.triangles[cand[ci].to_u64()]
+                        let ta = corners[t[0u64].to_u64()]
+                        let tb = corners[t[1u64].to_u64()]
+                        let tc = corners[t[2u64].to_u64()]
+                        let tmin = ta.min(tb).min(tc)
+                        let tmax = ta.max(tb).max(tc)
+                        if tmin.x <= seg_hi.x && tmin.y <= seg_hi.y && tmin.z <= seg_hi.z
+                            && tmax.x >= seg_lo.x && tmax.y >= seg_lo.y && tmax.z >= seg_lo.z
+                            && segment_through_tri(p, q, ta, tb, tc)
+                        {
+                            parted = true
+                            break
+                        }
+                    }
+                    if parted { break }
+                }
+                if parted { out.push(i) }
+            }
+            out
+        }
+        if n_list >= 4u64 && std.sync.SimPool.configured_threads() > 1u64 {
+            std.sync.SimPool.par_chunks_mut<Vec<u64>>(mut added.slice_mut(0u64, n_list), 1u64, |k: u64, mut slot: [Vec<u64>]| {
+                slot[0u64] = eval_brick_wall(k)
+            })
+        } else {
+            for k in 0u64..n_list { added[k] = eval_brick_wall(k) }
+        }
+    }
+
+    let thin_count: u64 = 0u64
+    for k in 0u64..n_list { thin_count += added[k].len() }
+    let table = Vec.filled<u32>(many, 0u32)
+    for n in 0u64..many {
+        let at = place_of[n]
+        if at != std.u32.MAX {
+            table[n] = at + 2u32
+        } else {
+            let f0 = first_of(n)
+            table[n] = if rows.inside([f0[0u64] + 4i32, f0[1u64] + 4i32, f0[2u64] + 4i32]) { 1u32 } else { 0u32 }
+        }
+    }
+    let cells = Vec.with_capacity<[f32; 4]>(n_list * BRICK_CELLS)
+    let moves = mesh.moves()
+    for k in 0u64..n_list {
+        let from = first_of(list[k])
+        let start = cells.len()
+        for i in 0u64..BRICK_CELLS {
+            let rc = raw[k][i]
+            let v = s.speed
+            if rc.tri != std.u32.MAX && moves {
+                let ids = mesh.triangles[rc.tri.to_u64()]
+                let sx_i = (i % 8u64).to_i32()
+                let sy_i = ((i / 8u64) % 8u64).to_i32()
+                let sz_i = (i / 64u64).to_i32()
+                let p = pe_math.Vec3.new((from[0u64] + sx_i).to_f32() + 0.5f32, (from[1u64] + sy_i).to_f32() + 0.5f32, (from[2u64] + sz_i).to_f32() + 0.5f32)
+                let w = nearest_triangle_bary(p, corners[ids[0u64].to_u64()], corners[ids[1u64].to_u64()], corners[ids[2u64].to_u64()])
+                v = speeds[ids[0u64].to_u64()].scale(w.x)
+                    .add(speeds[ids[1u64].to_u64()].scale(w.y))
+                    .add(speeds[ids[2u64].to_u64()].scale(w.z))
+            }
+            cells.push([v.x, v.y, v.z, rc.d])
+        }
+        for ai in 0u64..added[k].len() {
+            let idx = start + added[k][ai]
+            cells[idx][3u64] = -0.25f32
+        }
+    }
+    .Ok(MeshField { low, size, table: move table, cells: move cells, thin: thin_count })
+}
+
 /// Queries the signed cell distance of cell `c` from the voxelized mesh surface.
 @deterministic
+@inline
 pub fn MeshField.get(f: MeshField, c: [i32; 3]) -> f32 {
     let kx = div_floor_8(c[0u64]) - f.low[0u64]
     let ky = div_floor_8(c[1u64]) - f.low[1u64]
@@ -326,6 +929,67 @@ pub fn MeshField.get(f: MeshField, c: [i32; 3]) -> f32 {
     let ly = rem_euclid_8(c[1u64]).to_u64()
     let lz = rem_euclid_8(c[2u64]).to_u64()
     f.cells[(code.to_u64() - 2u64) * BRICK_CELLS + lx + 8u64 * (ly + 8u64 * lz)][3u64]
+}
+
+/// Queries full `[vx, vy, vz, dist_cells]` for cell `c` (`field.wgsl::field`).
+@deterministic
+@inline
+pub fn MeshField.sample(f: MeshField, c: [i32; 3], body_speed: [f32; 3]) -> [f32; 4] {
+    let kx = div_floor_8(c[0u64]) - f.low[0u64]
+    let ky = div_floor_8(c[1u64]) - f.low[1u64]
+    let kz = div_floor_8(c[2u64]) - f.low[2u64]
+    if kx < 0i32 || ky < 0i32 || kz < 0i32 || kx >= f.size[0u64] || ky >= f.size[1u64] || kz >= f.size[2u64] {
+        return [0.0f32, 0.0f32, 0.0f32, 1.0e6f32]
+    }
+    let idx = (kx + f.size[0u64] * (ky + f.size[1u64] * kz)).to_u64()
+    let code = f.table[idx]
+    if code == 0u32 { return [body_speed[0u64], body_speed[1u64], body_speed[2u64], 1.0e6f32] }
+    if code == 1u32 { return [body_speed[0u64], body_speed[1u64], body_speed[2u64], -1.0e6f32] }
+    let lx = rem_euclid_8(c[0u64]).to_u64()
+    let ly = rem_euclid_8(c[1u64]).to_u64()
+    let lz = rem_euclid_8(c[2u64]).to_u64()
+    f.cells[(code.to_u64() - 2u64) * BRICK_CELLS + lx + 8u64 * (ly + 8u64 * lz)]
+}
+
+/// Returns all bricks with at least one cell nearer than `reach` cells (or inside),
+/// matching `origin/main:plugins/fluid-studio/src/mesh.rs::Field::within`.
+@deterministic
+pub fn MeshField.within(f: MeshField, reach: f32) -> Vec<[i32; 3]> {
+    let out = Vec.new<[i32; 3]>()
+    let sx = f.size[0u64]
+    let sy = f.size[1u64]
+    for i in 0u64..f.table.len() {
+        let code = f.table[i]
+        let near = if code == 0u32 {
+            false
+        } else if code == 1u32 {
+            true
+        } else {
+            let base = (code.to_u64() - 2u64) * BRICK_CELLS
+            let hit = false
+            for c in 0u64..BRICK_CELLS {
+                if f.cells[base + c][3u64] < reach { hit = true; break }
+            }
+            hit
+        }
+        if near {
+            let iu = i.to_i32()
+            out.push([f.low[0u64] + (iu % sx), f.low[1u64] + ((iu / sx) % sy), f.low[2u64] + (iu / (sx * sy))])
+        }
+    }
+    out
+}
+
+/// Highest surface speed across all cells in the field (`mesh.rs::Field::fastest`).
+@deterministic
+pub fn MeshField.fastest(f: MeshField) -> f32 {
+    let best: f32 = 0.0f32
+    for i in 0u64..f.cells.len() {
+        let c = f.cells[i]
+        let sp = std.f32.sqrt(c[0u64] * c[0u64] + c[1u64] * c[1u64] + c[2u64] * c[2u64])
+        if sp > best { best = sp }
+    }
+    best
 }
 
 /// Packs all model `MeshField`s into the contiguous `array<vec4u>` format read by `field.wgsl`,

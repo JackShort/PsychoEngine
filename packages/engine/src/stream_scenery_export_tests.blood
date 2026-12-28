@@ -1,0 +1,59 @@
+/// End-to-end pure-memory tests for streamed-world scenery cooking (`visuals.cells`,
+/// per-model `Model.page` + `scenery/{digest32}.mesh`, startup bundle flags, and verification).
+namespace engine
+
+test "streamed export cooks shell scenery with visuals.cells and paged pillar mesh" {
+    let p = Project.blank("stream-paged-model", "Stream Paged Model")
+    let g = value_or_empty(p.files, "game.json")
+    set_member(mut g, "terrain", object_value("{\"form\":\"flat\",\"water\":\"dry\"}"))
+    set_member(
+        mut g,
+        "play",
+        object_value("{\"state\":{},\"physics\":{\"gravity\":[0,-9.81,0]},\"levels\":{\"version\":1,\"initial\":\"start\",\"shared\":[\"camera\",\"hero\"],\"references\":[\"hero\"],\"scenes\":{\"start\":{}},\"cells\":{\"size\":64,\"origins\":{\"start\":[0,0,0]},\"focus\":\"hero\",\"terrain\":{\"segments\":8,\"seed\":9,\"relief\":1.2,\"ridges\":10},\"stream\":{\"extent\":{\"min\":[-2,0,-2],\"max\":[1,0,1]},\"assign\":true,\"stamps\":[{\"id\":\"crate\",\"prefab\":\"crate\",\"count\":3,\"seed\":4,\"margin\":2,\"spacing\":3,\"yaw\":true,\"skipInitial\":true},{\"id\":\"pillar\",\"prefab\":\"pillar\",\"count\":1,\"chance\":0.35,\"seed\":7,\"margin\":4,\"skipInitial\":true},{\"id\":\"cart\",\"prefab\":\"cart\",\"count\":1,\"chance\":0.12,\"seed\":8,\"margin\":3}],\"budget\":{\"maxLive\":25,\"loadsPerTick\":4,\"maxEntities\":4096,\"maxParked\":64},\"far\":{\"cells\":24,\"standins\":2048}}}}}"),
+    )
+    assert p.put_record("game.json", .Some(std.json.encode<std.json.Value>(g))) is .Ok(_)
+
+    let scene = "{\"schema\":1,\"scene\":\"main\",\"prefabs\":{\"crate\":{\"Transform\":{\"translation\":[0,0.6,0]},\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[0.6,0.6,0.6]}},\"Visual\":{\"kind\":\"box\",\"size\":[1.2,1.2,1.2],\"color\":\"#A0703C\"}},\"pillar\":{\"Transform\":{\"translation\":[0,4,0]},\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[0.8,4,0.8]}},\"Visual\":{\"kind\":\"group\",\"parts\":[{\"kind\":\"box\",\"size\":[1.6,8,1.6],\"color\":\"#D8D2C4\"},{\"kind\":\"sphere\",\"size\":[1.5,1.5,1.5],\"segments\":64,\"color\":\"#D8D2C4\",\"translation\":[0,4.5,0]}]}},\"cart\":{\"Transform\":{\"translation\":[0,0.5,0]},\"Driver\":{},\"Visual\":{\"kind\":\"box\",\"size\":[1.2,1.0,2.2],\"color\":\"#2F7FC8\"}}},\"entities\":[{\"id\":\"camera\",\"name\":\"Camera\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[-9,7,11],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Camera\":{\"target\":[0,1,0],\"fov\":55}}},{\"id\":\"hero\",\"name\":\"Hero\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,0.9,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Driver\":{},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.3,\"halfHeight\":0.6}},\"Visual\":{\"kind\":\"capsule\",\"size\":[0.6,1.8,0.6],\"color\":\"#E04A2F\"}}},{\"id\":\"well\",\"name\":\"Well\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[6,0.5,-5],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[1,0.5,1]}},\"Visual\":{\"kind\":\"cylinder\",\"size\":[2,1,2],\"color\":\"#7A7F88\"}}}]}"
+    assert p.put_record("scenes/main.scene.json", .Some(scene)) is .Ok(_)
+
+    let cooked = match cook_project_streamed_scenery_mem_with_threshold(p, pe_codec.SortedMap.new<Vec<u8>>(), 4096u64, true) {
+        .Ok(c) => move c
+        .Err(f) => { std.test.assert_eq("streamed cook failed", f.message, ""); return }
+    }
+
+    let .Some(scenery_bytes) = cooked.files.get_view("scenery.json") else { assert false; return }
+    let cat = match (try art.Catalogue.read(scenery_bytes.view_of())) {
+        .Ok(c) => move c
+        .Err(e) => { std.test.assert_eq("Catalogue.read failed", "${e}", ""); return }
+    }
+
+    // Shell holds only shared `hero` in `visuals.slots`; authored `well` + stamped prefabs live in `visuals.cells`.
+    assert cat.slots.len() == 1u64
+    assert cat.cells.len() == 3u64
+    for i in 0u64..cat.labels.len() {
+        assert !cat.labels[i].1.starts_with("cell~look~")
+    }
+
+    // Exact assertion from `tests/e2e/levels_stream.py:187-189`: exactly 1 model with `page`.
+    let own = Vec.new<u32>()
+    for i in 0u64..cat.models.len() {
+        if cat.models[i].page is .Some(pg) { own.push(pg) }
+    }
+    assert own.len() == 1u64
+    let page_id = own[0u64]
+    let .Some(pidx) = cat.scene.page_at(page_id) else { assert false; return }
+    let pmeta = cat.scene.pages[pidx]
+    let ppath = "scenery/${pmeta.name}.mesh"
+    assert cooked.files.contains(ppath)
+    assert !pmeta.name.starts_with("foundation")
+    // Non-foundation model pages are streamed on demand (`startup == false`).
+    assert !is_startup_bundle_file(ppath, false)
+    assert is_startup_bundle_file("scenery/foundation.mesh", false)
+
+    // Verify foundation parts check succeeds cleanly with paged model present.
+    let present = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..cooked.files.len() {
+        if cooked.files.key_at(i) is .Some(k) { let _ = present.insert(k.to_owned(), true) }
+    }
+    assert verify_scenery_foundation_parts(std.text.from_utf8_lossy(scenery_bytes.view_of()), present) is .Ok(_)
+}

@@ -260,11 +260,43 @@ pub fn WreckPart.reach(p: WreckPart, way: [f32; 3]) -> f32 {
     d + h
 }
 
+/// Cost and bearing area from each end of a join. The load on a join
+/// changes with each collapse, but the geometry of standing pieces does not.
+@derive(Copy, Eq, Show)
+pub struct Route {
+    pub step: [f32; 2]
+    pub part: [f32; 2]
+    pub lever: f32
+}
+
+@deterministic
+pub fn Route.new(way: [f32; 3], area: f32) -> Route {
+    let wx = way[0u64]
+    let wy = way[1u64]
+    let wz = way[2u64]
+    let side = std.f32.sqrt(wx * wx + wz * wz)
+    let long_len = pe_math.f32_max(std.f32.sqrt(side * side + wy * wy), 1.0e-3f32)
+    let ny = -wy
+    Route {
+        step: [
+            if wy >= 0.0f32 { wy + 2.5f32 * side } else { 3.0f32 * side - 5.0f32 * wy },
+            if ny >= 0.0f32 { ny + 2.5f32 * side } else { 3.0f32 * side - 5.0f32 * ny },
+        ]
+        part: [
+            area * (0.15f32 + pe_math.f32_max(-wy / long_len, 0.0f32)),
+            area * (0.15f32 + pe_math.f32_max(-ny / long_len, 0.0f32)),
+        ]
+        lever: 1.0f32 + 1.5f32 * side / long_len
+    }
+}
+
 @derive(Copy, Eq, Show)
 pub struct WreckJoin {
     pub a: u64
     pub b: u64
     pub area: f32
+    /// Geometry used in every support pass, in both directions.
+    pub route: Route
     pub level: u8
     pub strength: f32
 }
@@ -751,9 +783,16 @@ pub fn WreckTable.read(v: std.json.Value, place_in: pe_math.Mat4) -> WreckTable 
         let idx_u32 = joins.len().to_u32()
         touch[a].push(idx_u32)
         touch[b].push(idx_u32)
+        let area = pe_math.f32_max(area_raw * wide, 1.0e-4f32)
+        let route = Route.new([
+            parts[b].center[0u64] - parts[a].center[0u64],
+            parts[b].center[1u64] - parts[a].center[1u64],
+            parts[b].center[2u64] - parts[a].center[2u64],
+        ], area)
         joins.push(WreckJoin {
             a, b
-            area: pe_math.f32_max(area_raw * wide, 1.0e-4f32)
+            area
+            route
             level: jlevel
             strength: jstr_mult
         })
@@ -1115,7 +1154,7 @@ priv fn min_heap_pop(mut h: Vec<HeapItem>) -> Option<HeapItem> {
 }
 
 /// Deterministic merge sort descending by `cost[idx]` (total_cmp), tie-broken ascending by `idx`.
-priv fn sort_order_desc(mut order: Vec<u64>, cost: [f32]) {
+fn sort_order_desc(mut order: Vec<u64>, cost: [f32]) {
     let n = order.len()
     if n <= 1u64 { return }
     let buf = Vec.with_capacity<u64>(n)
@@ -1158,9 +1197,9 @@ pub fn carry_anchored_masks(t: WreckTable, stands: [bool], joined: [bool], ancho
     let inf = 1.0f32 / 0.0f32
     let cost = Vec.with_capacity<f32>(count)
     for _ in 0u64..count { cost.push(inf) }
-    let heap = Vec.new<HeapItem>()
+    let heap = Vec.with_capacity<HeapItem>(count)
     for i in 0u64..count {
-        if anchored[i] && stands[i] {
+        if stands[i] && anchored[i] {
             cost[i] = 0.0f32
             min_heap_push(mut heap, HeapItem { bits: 0u32, idx: i })
         }
@@ -1171,13 +1210,11 @@ pub fn carry_anchored_masks(t: WreckTable, stands: [bool], joined: [bool], ancho
         let adj = t.touch[at]
         for k in 0u64..adj.len() {
             let ji = adj[k].to_u64()
-            let to = t.joins[ji].other(at)
-            if !joined[ji] || !stands[to] { continue }
-            let wx = t.parts[to].center[0u64] - t.parts[at].center[0u64]
-            let wy = t.parts[to].center[1u64] - t.parts[at].center[1u64]
-            let wz = t.parts[to].center[2u64] - t.parts[at].center[2u64]
-            let side = std.f32.sqrt(wx * wx + wz * wz)
-            let step = if wy >= 0.0f32 { wy + 2.5f32 * side } else { 3.0f32 * side - 5.0f32 * wy }
+            let join = t.joins[ji]
+            let to = join.other(at)
+            if cost[to] <= cost[at] || !joined[ji] || !stands[to] { continue }
+            let dir: u64 = if at == join.b { 1u64 } else { 0u64 }
+            let step = join.route.step[dir]
             let next = cost[at] + step + 0.01f32
             if next < cost[to] {
                 cost[to] = next
@@ -1186,48 +1223,45 @@ pub fn carry_anchored_masks(t: WreckTable, stands: [bool], joined: [bool], ancho
         }
     }
     let order = Vec.new<u64>()
-    let weight = Vec.with_capacity<f32>(count)
     let held = Vec.with_capacity<bool>(count)
     for i in 0u64..count {
         let fin = std.f32.is_finite(cost[i])
         held.push(fin)
-        if fin {
+        if fin && cost[i] != 0.0f32 {
             order.push(i)
-            weight.push(t.mass[i])
-        } else {
-            weight.push(0.0f32)
         }
     }
     sort_order_desc(mut order, cost.view_of())
+    let weight = Vec.with_capacity<f32>(count)
+    for i in 0u64..count { weight.push(t.mass[i]) }
     let force = Vec.with_capacity<f32>(t.joins.len())
     for _ in 0u64..t.joins.len() { force.push(0.0f32) }
+    let wj = Vec.new<u64>()
+    let wto = Vec.new<u64>()
+    let wpart = Vec.new<f32>()
+    let wlev = Vec.new<f32>()
     for oi in 0u64..order.len() {
         let at = order[oi]
-        if cost[at] == 0.0f32 { continue }
         let adj = t.touch[at]
-        let wj = Vec.new<u64>()
-        let wto = Vec.new<u64>()
-        let wpart = Vec.new<f32>()
-        let wlev = Vec.new<f32>()
+        wj.clear()
+        wto.clear()
+        wpart.clear()
+        wlev.clear()
         let all: f32 = 0.0f32
         for k in 0u64..adj.len() {
             let ji = adj[k].to_u64()
             let join = t.joins[ji]
             let to = join.other(at)
-            if !joined[ji] || !stands[to] || cost[to] >= cost[at] { continue }
-            let wx = t.parts[to].center[0u64] - t.parts[at].center[0u64]
-            let wy = t.parts[to].center[1u64] - t.parts[at].center[1u64]
-            let wz = t.parts[to].center[2u64] - t.parts[at].center[2u64]
-            let side = std.f32.sqrt(wx * wx + wz * wz)
-            let long_len = pe_math.f32_max(std.f32.sqrt(side * side + wy * wy), 1.0e-3f32)
-            let down = pe_math.f32_max(-wy / long_len, 0.0f32)
-            let part_w = join.area * (0.15f32 + down)
-            let lever = 1.0f32 + 1.5f32 * side / long_len
-            wj.push(ji)
-            wto.push(to)
-            wpart.push(part_w)
-            wlev.push(lever)
-            all += part_w
+            // A lower finite cost already implies the neighbour stands.
+            if cost[to] < cost[at] && joined[ji] {
+                let dir: u64 = if at == join.b { 1u64 } else { 0u64 }
+                let part_w = join.route.part[dir]
+                all += part_w
+                wj.push(ji)
+                wto.push(to)
+                wpart.push(part_w)
+                wlev.push(join.route.lever)
+            }
         }
         for wi in 0u64..wj.len() {
             let on = weight[at] * wpart[wi] / all

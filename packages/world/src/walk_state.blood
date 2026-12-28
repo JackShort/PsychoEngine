@@ -1,0 +1,267 @@
+/// Navigation checkpoints represent the planner, not the entire baked mesh.
+/// Followers carry the ticket or unfinished search that determines their
+/// next movement. Reports expose only information available to the actor.
+namespace world
+
+priv fn nav_cell(mut b: JsonBuf, p: [i32; 3]) {
+    b.push_byte(91u8); b.push_i64(p[0u64].to_i64())
+    b.push_byte(44u8); b.push_i64(p[1u64].to_i64())
+    b.push_byte(44u8); b.push_i64(p[2u64].to_i64()); b.push_byte(93u8)
+}
+
+priv fn nav_pair(mut b: JsonBuf, p: pe_walk.CellPair) {
+    b.push_byte(91u8); nav_cell(mut b, p.a); b.push_byte(44u8); nav_cell(mut b, p.b); b.push_byte(93u8)
+}
+
+priv fn nav_string(mut b: JsonBuf, value: Option<str>) {
+    if value is .Some(text) { b.push_str(text) } else { b.push_raw("null") }
+}
+
+priv fn nav_reason(mut b: JsonBuf, reason: pe_walk.Block) {
+    b.push_raw("{\"reason\":"); b.push_str(reason.reason)
+    if reason.body is .Some(id) { b.push_raw(",\"body\":"); b.push_str(id) }
+    if reason.link is .Some(id) { b.push_raw(",\"link\":"); b.push_str(id) }
+    b.push_byte(125u8)
+}
+
+priv fn nav_goal(mut b: JsonBuf, g: pe_walk.Goal) {
+    b.push_raw("{\"profile\":"); b.push_str(g.profile)
+    b.push_raw(",\"to\":"); b.push_f32_3(g.to)
+    b.push_raw(",\"speed\":"); b.push_f32(g.speed)
+    b.push_raw(",\"acceptance\":"); b.push_f32(g.acceptance)
+    if g.cell is .Some(c) { b.push_raw(",\"cell\":"); nav_cell(mut b,c) }
+    if !g.avoid { b.push_raw(",\"avoid\":false") }
+    if g.priority != 1.0f32 { b.push_raw(",\"priority\":"); b.push_f32(g.priority) }
+    if g.look_ahead != 0.0f32 { b.push_raw(",\"lookAhead\":"); b.push_f32(g.look_ahead) }
+    if g.partial { b.push_raw(",\"partial\":true") }
+    if g.budget is .Some(n) { b.push_raw(",\"budget\":"); b.push_u64(n) }
+    if g.to_level is .Some(level) { b.push_raw(",\"toLevel\":"); b.push_str(level) }
+    if g.exit is .Some(p) { b.push_raw(",\"exit\":"); b.push_f32_3(p) }
+    b.push_byte(125u8)
+}
+
+pub fn append_walk_ticket(mut b: JsonBuf, t: pe_walk.Ticket) {
+    b.push_raw("{\"meshRevision\":"); b.push_str(t.mesh_revision)
+    b.push_raw(",\"navigationRevision\":"); b.push_str(t.navigation_revision)
+    b.push_raw(",\"profile\":"); b.push_str(t.profile)
+    if t.actor is .Some(id) { b.push_raw(",\"actor\":"); b.push_str(id) }
+    b.push_raw(",\"cells\":[")
+    for i in 0u64..t.cells.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_u32(t.cells[i])
+    }
+    b.push_raw("],\"links\":{")
+    for i in 0u64..t.links.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_key("${t.links[i].index}"); b.push_u16(t.links[i].link_id)
+    }
+    b.push_raw("},\"to\":"); b.push_f32_3(t.to); b.push_byte(125u8)
+}
+
+priv fn nav_search(mut b: JsonBuf, id: str, s: pe_walk.NavSearch) {
+    b.push_raw("{\"start\":"); b.push_u32(s.start)
+    if s.stood is .Some(c) { b.push_raw(",\"stood\":"); b.push_u32(c) }
+    b.push_raw(",\"end\":"); b.push_u32(s.end)
+    b.push_raw(",\"started_on\":"); b.push_str(s.started_on.text(.Some(id.clone())))
+    if s.tiled_revision is .Some(rev) { b.push_raw(",\"tiled_revision\":"); b.push_str(rev) }
+    b.push_raw(",\"open\":[")
+    // The heap and hash table layouts are private. Native serialization
+    // orders ranks lexicographically and labels by numeric cell index.
+    let open = s.frontier()
+    open.sort_by(|x: pe_walk.OpenRank, y: pe_walk.OpenRank| -> Ordering {
+        if x.f != y.f { return if x.f < y.f { .Less } else { .Greater } }
+        if x.h != y.h { return if x.h < y.h { .Less } else { .Greater } }
+        if x.cell == y.cell { .Equal } else if x.cell < y.cell { .Less } else { .Greater }
+    })
+    for i in 0u64..open.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_byte(91u8); b.push_u32(open[i].f); b.push_byte(44u8)
+        b.push_u32(open[i].h); b.push_byte(44u8); b.push_u32(open[i].cell); b.push_byte(93u8)
+    }
+    b.push_raw("],\"labels\":{")
+    let labels = s.labels.items.clone()
+    labels.sort_by(|x: pe_walk.SearchLabel, y: pe_walk.SearchLabel| -> Ordering {
+        if x.cell == y.cell { .Equal } else if x.cell < y.cell { .Less } else { .Greater }
+    })
+    for i in 0u64..labels.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        let item = labels[i]
+        b.push_key("${item.cell}"); b.push_raw("{\"cost\":"); b.push_u32(item.cost)
+        b.push_raw(",\"parent\":"); b.push_u32(item.parent)
+        b.push_raw(",\"link\":")
+        if item.link is .Some(v) { b.push_u16(v) } else { b.push_raw("null") }
+        b.push_raw(",\"closed\":"); b.push_bool(item.closed); b.push_byte(125u8)
+    }
+    b.push_raw("},\"expansions\":"); b.push_u64(s.expansions)
+    b.push_raw(",\"blockers\":[")
+    for i in 0u64..s.blockers.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        nav_reason(mut b, s.blockers[i])
+    }
+    b.push_byte(93u8)
+    if s.leave is .Some(l) {
+        b.push_raw(",\"leave\":{\"toward\":"); b.push_f32_3(l.toward)
+        b.push_raw(",\"open\":[")
+        for i in 0u64..4u64 {
+            if i > 0u64 { b.push_byte(44u8) }
+            b.push_bool(l.open[i])
+        }
+        b.push_raw("],\"half\":")
+        if l.half is .Some(h) { b.push_f32(h) } else { b.push_raw("null") }
+        b.push_raw(",\"best\":")
+        if l.has_best {
+            b.push_byte(91u8); b.push_u32(l.best_cost); b.push_byte(44u8); b.push_u32(l.best_cell); b.push_byte(93u8)
+        } else { b.push_raw("null") }
+        b.push_byte(125u8)
+    }
+    if s.near is .Some(p) { b.push_raw(",\"near\":"); b.push_f32_3(p) }
+    if s.partial { b.push_raw(",\"partial\":true") }
+    b.push_byte(125u8)
+}
+
+priv fn nav_tracking(mut b: JsonBuf, id: str, t: pe_walk.AgentTrack) {
+    b.push_raw("{\"status\":"); b.push_str(t.status)
+    b.push_raw(",\"phase\":"); b.push_str(match t.phase {
+        .Ground => "ground", .Board => "board", .Ride => "ride", .Depart => "depart", .Hop => "hop", .Fall => "fall",
+    })
+    b.push_raw(",\"link\":"); nav_string(mut b, t.link)
+    b.push_raw(",\"next\":")
+    if t.next is .Some(pos) { b.push_f32_3(pos) } else { b.push_raw("null") }
+    b.push_raw(",\"navigationRevision\":")
+    if t.seen is .Some(v) { b.push_str(v.text(.Some(id.clone()))) } else { b.push_str("") }
+    b.push_raw(",\"blocked\":")
+    if t.blocked is .Some(r) { nav_reason(mut b, r) } else { b.push_raw("null") }
+    b.push_raw(",\"invalidated\":")
+    if t.invalidated is .Some(r) { nav_reason(mut b, r) } else { b.push_raw("null") }
+    b.push_raw(",\"expansions\":"); b.push_u64(t.expansions)
+    b.push_raw(",\"totalExpansions\":"); b.push_u64(t.total_expansions)
+    b.push_raw(",\"plans\":"); b.push_u32(t.plans)
+    b.push_raw(",\"invalidations\":"); b.push_u32(t.invalidations)
+    b.push_raw(",\"index\":"); b.push_u64(t.index)
+    b.push_raw(",\"points\":"); b.push_u64(t.points)
+    b.push_raw(",\"stuck\":"); b.push_u8(t.stuck)
+    if t.hop != 0u16 { b.push_raw(",\"hop\":"); b.push_u16(t.hop) }
+    if t.handoff is .Some(h) {
+        b.push_raw(",\"handoff\":{\"level\":"); b.push_str(h.level)
+        b.push_raw(",\"exit\":"); b.push_f32_3(h.exit)
+        if h.remaining is .Some(n) { b.push_raw(",\"remaining\":"); b.push_f32(n) }
+        b.push_byte(125u8)
+    }
+}
+
+priv fn nav_steering(s: pe_walk.SteerState) -> bool {
+    s.sent[0u64] != 0.0f32 || s.sent[1u64] != 0.0f32 || s.stall != 0u8 || s.give != 0u16
+        || s.loose != 0u8 || s.pressed || s.crowded || s.neighbors != 0u8 || s.nearest is .Some(_)
+}
+
+priv fn nav_follower(mut b: JsonBuf, id: str, a: pe_walk.NavAgent) {
+    b.push_raw("{\"goal\":"); nav_goal(mut b, a.goal)
+    b.push_raw(",\"track\":"); nav_tracking(mut b, id, a.track)
+    b.push_raw("},\"route\":")
+    if a.route is .Some(t) { append_walk_ticket(mut b, t) } else { b.push_raw("null") }
+    b.push_raw(",\"search\":")
+    if a.search is .Some(s) { nav_search(mut b, id, s) } else { b.push_raw("null") }
+    if a.board_offset is .Some(p) { b.push_raw(",\"board_offset\":"); b.push_f32_3(p) }
+    b.push_raw(",\"last\":"); b.push_f32_3(a.last)
+    let steer = a.steer
+    if nav_steering(steer) {
+        b.push_raw(",\"steer\":{\"sent\":"); b.push_f32_2(steer.sent)
+        b.push_raw(",\"stall\":"); b.push_u8(steer.stall)
+        b.push_raw(",\"give\":"); b.push_u16(steer.give)
+        b.push_raw(",\"loose\":"); b.push_u8(steer.loose)
+        b.push_raw(",\"pressed\":"); b.push_bool(steer.pressed)
+        b.push_raw(",\"crowded\":"); b.push_bool(steer.crowded)
+        b.push_raw(",\"neighbors\":"); b.push_u8(steer.neighbors)
+        if steer.nearest is .Some(n) { b.push_raw(",\"nearest\":"); b.push_str(n) }
+        b.push_byte(125u8)
+    }
+    if a.spending is .Some(v) {
+        b.push_raw(",\"spending\":{\"spent\":"); b.push_u64(v.spent)
+        b.push_raw(",\"wait\":"); b.push_u8(v.wait); b.push_byte(125u8)
+    }
+    b.push_byte(125u8)
+}
+
+priv fn nav_long(mut b: JsonBuf, p: pe_walk.CoarsePlan, report: bool) {
+    b.push_raw(if report { "{\"goalCell\":" } else { "{\"goal\":" })
+    if p.goal is .Some(c) { nav_cell(mut b, c) } else { b.push_raw("null") }
+    if report {
+        b.push_raw(",\"cells\":"); b.push_u64(p.path.len())
+        b.push_raw(",\"next\":")
+        if p.path.len() > 1u64 { nav_cell(mut b, p.path[1u64]) } else { b.push_raw("null") }
+    } else if !p.path.is_empty() {
+        b.push_raw(",\"path\":[")
+        for i in 0u64..p.path.len() {
+            if i > 0u64 { b.push_byte(44u8) }
+            nav_cell(mut b, p.path[i])
+        }
+        b.push_byte(93u8)
+    }
+    if report || !p.blocked.is_empty() {
+        b.push_raw(",\"blocked\":[")
+        for i in 0u64..p.blocked.len() {
+            if i > 0u64 { b.push_byte(44u8) }
+            nav_pair(mut b, p.blocked[i])
+        }
+        b.push_byte(93u8)
+    }
+    if !report { b.push_raw(",\"revision\":"); b.push_str(p.revision) }
+    if p.seam is .Some(seam) { b.push_raw(",\"seam\":"); nav_pair(mut b,seam) }
+    else if report { b.push_raw(",\"seam\":null") }
+    b.push_raw(",\"status\":"); b.push_str(p.status)
+    b.push_raw(",\"replans\":"); b.push_u32(p.replans); b.push_byte(125u8)
+}
+
+priv fn nav_report(mut b: JsonBuf, id: str, a: pe_walk.NavAgent, all: pe_walk.NavAgents) {
+    nav_tracking(mut b, id, a.track)
+    b.push_raw(",\"target\":"); b.push_f32_3(a.goal.to)
+    b.push_raw(",\"profile\":"); b.push_str(a.goal.profile)
+    b.push_raw(",\"speed\":"); b.push_f32(a.goal.speed)
+    if a.goal.to_level is .Some(level) { b.push_raw(",\"toLevel\":"); b.push_str(level) }
+    if a.goal.budget is .Some(cap) && a.spending is .Some(v) {
+        b.push_raw(",\"search\":{\"budget\":"); b.push_u64(cap)
+        b.push_raw(",\"spent\":"); b.push_u64(v.spent)
+        b.push_raw(",\"retryIn\":"); b.push_u8(v.wait); b.push_byte(125u8)
+    }
+    if a.goal.partial && a.route is .Some(t) && t.to != a.goal.to { b.push_raw(",\"partial\":true") }
+    let steer = a.steer
+    if nav_steering(steer) {
+        b.push_raw(",\"avoidance\":{\"neighbors\":"); b.push_u8(steer.neighbors)
+        b.push_raw(",\"nearest\":"); nav_string(mut b, steer.nearest)
+        b.push_raw(",\"steering\":"); b.push_bool(steer.pressed)
+        b.push_raw(",\"yielding\":"); b.push_bool(steer.give > 0u16)
+        b.push_raw(",\"stalled\":"); b.push_u8(steer.stall); b.push_byte(125u8)
+    }
+    if all.long_plans.get_view(id) is .Some(p) { b.push_raw(",\"longRange\":"); nav_long(mut b,p,true) }
+    b.push_byte(125u8)
+}
+
+fn nav_followers(mut b: JsonBuf, a: pe_walk.NavAgents, report: bool) {
+    b.push_byte(123u8)
+    for i in 0u64..a.followers.len() {
+        if a.followers.key_at(i) is .Some(id) && a.followers.val_at_view(i) is .Some(agent) {
+            if i > 0u64 { b.push_byte(44u8) }
+            b.push_key(id)
+            if report { nav_report(mut b,id,agent,a) } else { nav_follower(mut b,id,agent) }
+        }
+    }
+    b.push_byte(125u8)
+}
+
+pub fn append_walk_state(mut b: JsonBuf, a: pe_walk.NavAgents) {
+    b.push_raw("{\"tick\":"); b.push_u32(a.tick)
+    b.push_raw(",\"spent\":"); b.push_u64(a.spent)
+    b.push_raw(",\"queries\":"); b.push_u64(a.queries)
+    b.push_raw(",\"followers\":"); nav_followers(mut b,a,false)
+    if !a.long_plans.is_empty() {
+        b.push_raw(",\"long\":{")
+        for i in 0u64..a.long_plans.len() {
+            if a.long_plans.key_at(i) is .Some(id) && a.long_plans.val_at_view(i) is .Some(p) {
+                if i > 0u64 { b.push_byte(44u8) }
+                b.push_key(id); nav_long(mut b,p,false)
+            }
+        }
+        b.push_byte(125u8)
+    }
+    b.push_byte(125u8)
+}

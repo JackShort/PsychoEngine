@@ -1,14 +1,66 @@
-/// Clean pure-Blood `NetTransport` trait seam + deterministic simulated impaired link
-/// (`plugins/network/src/wire.rs`) + in-memory loopback bus.
+/// Clean pure-Venom `NetTransport` trait seam + real OS `HostRequest`/`HostReply`
+/// transport contract (`host.rs`) + deterministic simulated impaired link (`wire.rs`)
+/// + real OS TCP/UDP transport over capability-gated `std.sys.Net`.
 ///
-/// Native hosts (`targets/pe`, `targets/player-desktop`) implement `NetTransport` over
-/// `ffi/net-tls` (`pe.ffi.net-tls` UDP/TCP/TLS/QUIC), while `pe-network` itself stays
-/// 100% pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+/// Native hosts (`targets/pe`, `targets/player-desktop`) connect audited OpenSSL TLS
+/// via `ffi/net-tls` (`pe.ffi.net-tls`), while `pe-network` itself stays 100% pure Venom
+/// (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean with `0` host imports).
 namespace pe_network
 
 pub const MAX_PACKET_BYTES: u64  = 4u64 * 1024u64 * 1024u64
 pub const CHANNEL_MAX_QUEUE: u64 = 256u64
 pub const CHANNEL_MAX_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+pub const BINARY_DELTA_MIME: str = "application/x-pe-delta-b1"
+
+/// Untrusted inbound request received by a `HostTransport` (`host.rs::HostRequest`).
+pub enum HostRequest {
+    Message { invitation: str, body: Vec<u8> }
+    Read { invitation: Option<str>, path: str }
+    Invalid
+}
+
+/// Reply returned by the room authority to a `HostTransport` (`host.rs::HostReply`).
+pub struct HostReply {
+    pub status: u16
+    pub content_type: str
+    pub body: Vec<u8>
+}
+
+pub fn HostReply.json(status: u16, json_text: str) -> HostReply {
+    let jb: [u8] = json_text
+    let body = Vec.with_capacity<u8>(jb.len())
+    push_bytes(mut body, jb)
+    HostReply { status, content_type: "application/json", body: move body }
+}
+
+pub fn HostReply.binary(move bytes: Vec<u8>) -> HostReply {
+    HostReply { status: 200u16, content_type: BINARY_DELTA_MIME, body: move bytes }
+}
+
+pub fn HostReply.text(status: u16, content_type: str, text: str) -> HostReply {
+    let tb: [u8] = text
+    let body = Vec.with_capacity<u8>(tb.len())
+    push_bytes(mut body, tb)
+    HostReply { status, content_type: content_type.clone(), body: move body }
+}
+
+pub fn HostReply.invalid() -> HostReply {
+    HostReply.json(404u16, "{\"message\":\"The host could not find this room or invitation.\"}")
+}
+
+pub fn HostReply.duplicate(r: HostReply) -> HostReply {
+    let body = Vec.with_capacity<u8>(r.body.len())
+    push_bytes(mut body, r.body.view_of())
+    HostReply { status: r.status, content_type: r.content_type.clone(), body: move body }
+}
+
+/// Outbound WebSocket frame sent from a host/relay worker to a peer connection.
+pub enum WsOut {
+    Text { text: str }
+    Binary { data: Vec<u8> }
+    Pong { data: Vec<u8> }
+    Close { code: u16 }
+}
 
 @derive(Eq, Show)
 pub struct NetEndpoint {
@@ -89,7 +141,7 @@ pub fn NativeTransportSpec.webtransport_local(port: u16, spki_pin_hex: str) -> N
 // Deterministic Simulated Impaired Channel (`wire.rs::Channel` + dup/reorder)
 // ============================================================================
 
-priv struct SimPacket {
+struct SimPacket {
     pub data: Vec<u8>
     pub id: u32
     pub start: u32
@@ -109,7 +161,7 @@ pub struct SimulatedChannel {
     pub reliable: bool
     pub connected: bool
     pub mtu: u64
-    priv queue: Vec<SimPacket>
+    queue: Vec<SimPacket>
     pub queued_bytes: u64
     pub stats: TransportCounts
 }

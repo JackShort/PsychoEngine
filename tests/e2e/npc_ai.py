@@ -41,47 +41,63 @@ def exercise(binary, temp):
     created = call("project.create", template="blank", path=str(project), requestKey="new")
     session = call("session.open", project=str(project), requestKey="open")["session"]
 
-    game_script = r"""
-    return {
-      step(f) {
-        const actors = {}
-        const npc = {}
-        const watcher = f.npc.agents.watcher
-        if (f.tick === 1) {
-          f.request("bestCover", {
-            type: "spots",
-            actor: "watcher",
-            from: {kind: "spots", tags: ["cover"], unclaimed: true},
-            criteria: [
-              {kind: "reachable", filter: true},
-              {kind: "coverFrom", from: "enemy", filter: true, weight: 2.0},
-              {kind: "exposure", max: 4.0, weight: 1.5}
-            ]
-          })
-          // Move squad leader so child formation slot follows its live world transform!
-          actors.leader = {translation: [2, 0.9, 1]}
-          npc.claims = [{agent: "watcher", spot: "slot_left"}]
+    game_script = r"""@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0i64) catch { _ => 0i64 }
+    let npc_in = ci.field("npc") catch { _ => std.json.Cursor.new("{}") }
+    let agents_c = npc_in.field("agents") catch { _ => std.json.Cursor.new("{}") }
+    let watcher_c = agents_c.field("watcher") catch { _ => std.json.Cursor.new("{}") }
+    let policy_c = watcher_c.field("policy") catch { _ => std.json.Cursor.new("{}") }
+    let mode = policy_c.str_or("mode", "") catch { _ => "" }
+    let reason_c = policy_c.field("reason") catch { _ => std.json.Cursor.new("null") }
+    let reason_json = std.text.from_utf8_lossy(reason_c.raw() catch { _ => "null" })
+    let spots_c = npc_in.field("spots") catch { _ => std.json.Cursor.new("{}") }
+    let slot_c = spots_c.field("slot_left") catch { _ => std.json.Cursor.new("{}") }
+    let slot_pos_c = slot_c.field("position") catch { _ => std.json.Cursor.new("[0,0,0]") }
+    let slot_pos_json = std.text.from_utf8_lossy(slot_pos_c.raw() catch { _ => "[0,0,0]" })
+    let claimed_buf = std.bytes.Bytes.with_capacity(128u64)
+    claimed_buf.push_str("[")
+    let first_cl = true
+    let claims_it = watcher_c.field("claims") catch { _ => std.json.Cursor.new("[]") }
+    while (claims_it.next_elem() catch { _ => .None }) is .Some(cl) {
+        let sp = cl.str_or("spot", "") catch { _ => "" }
+        if !first_cl {
+            claimed_buf.push_str(",")
         }
-        if (f.tick === 2 && f.results.bestCover?.candidates?.length) {
-          npc.releases = [{agent: "watcher", spot: "slot_left"}]
-          npc.claims = [{agent: "watcher", spot: f.results.bestCover.candidates[0].id}]
-          // Hide enemy so tick 3+ triggers chase -> search once minTicks elapses.
-          actors.enemy = {visible: false}
-        }
-        return {
-          actors,
-          npc,
-          state: {
-            mode: watcher.policy.mode,
-            reason: watcher.policy.reason,
-            coverPick: f.results.bestCover?.candidates?.[0]?.id ?? f.state.coverPick ?? null,
-            claimed: watcher.claims.map(c => c.spot),
-            slotPos: f.npc.spots.slot_left.position
-          }
-        }
-      }
+        claimed_buf.push_str("\"${sp}\"")
+        first_cl = false
     }
-    """
+    claimed_buf.push_str("]")
+    let claimed_json = claimed_buf.into_str_lossy()
+    let res_c = ci.field("results") catch { _ => std.json.Cursor.new("{}") }
+    let best_c = res_c.field("bestCover") catch { _ => std.json.Cursor.new("{}") }
+    let cands_c = best_c.field("candidates") catch { _ => std.json.Cursor.new("[]") }
+    let cand0_c = cands_c.index(0u64) catch { _ => std.json.Cursor.new("{}") }
+    let cand_id = cand0_c.str_or("id", "") catch { _ => "" }
+    let prev_pick = cs.str_or("coverPick", "") catch { _ => "" }
+    let cover_pick_json = "null"
+    if !cand_id.is_empty() {
+        cover_pick_json = "\"${cand_id}\""
+    } else if !prev_pick.is_empty() {
+        cover_pick_json = "\"${prev_pick}\""
+    }
+    let actors_json = "{}"
+    let npc_out_json = "{}"
+    let req_json = "null"
+    if tick == 1i64 {
+        req_json = "{\"bestCover\":{\"type\":\"spots\",\"actor\":\"watcher\",\"from\":{\"kind\":\"spots\",\"tags\":[\"cover\"],\"unclaimed\":true},\"criteria\":[{\"kind\":\"reachable\",\"filter\":true},{\"kind\":\"coverFrom\",\"from\":\"enemy\",\"filter\":true,\"weight\":2.0},{\"kind\":\"exposure\",\"max\":4.0,\"weight\":1.5}]}}"
+        actors_json = "{\"leader\":{\"translation\":[2,0.9,1]}}"
+        npc_out_json = "{\"claims\":[{\"agent\":\"watcher\",\"spot\":\"slot_left\"}]}"
+    }
+    if tick == 2i64 && !cand_id.is_empty() {
+        npc_out_json = "{\"releases\":[{\"agent\":\"watcher\",\"spot\":\"slot_left\"}],\"claims\":[{\"agent\":\"watcher\",\"spot\":\"${cand_id}\"}]}"
+        actors_json = "{\"enemy\":{\"visible\":false}}"
+    }
+    .Ok("{\"actors\":${actors_json},\"npc\":${npc_out_json},\"requests\":${req_json},\"state\":{\"mode\":\"${mode}\",\"reason\":${reason_json},\"coverPick\":${cover_pick_json},\"claimed\":${claimed_json},\"slotPos\":${slot_pos_json}}}")
+}
+"""
 
     base = created["revision"]
     patched = call(

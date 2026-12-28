@@ -23,6 +23,9 @@ pub struct LookPreview {
 /// One direction of a control. An action has only one.
 @derive(Eq, Show)
 pub struct Binding {
+    /// The browser can supply a concrete action reference and a fractional button weight.
+    pub supplied_ref: Option<str> = .None
+    pub supplied_sign: Option<f64> = .None
     /// The name under which the script sees it
     pub id: str
     pub backwards: bool
@@ -40,6 +43,7 @@ pub struct Binding {
 
 @derive(Eq, Show)
 pub struct ControlPlan {
+    pub suffixes: Vec<str> = []
     pub bindings: Vec<Binding>
     pub walks: bool
     pub looks: bool
@@ -81,6 +85,7 @@ pub fn ControlPlan.clone_plan(p: ControlPlan) -> ControlPlan {
     for i in 0u64..p.bindings.len() { bindings.push(p.bindings[i].clone_binding()) }
     ControlPlan {
         bindings: move bindings
+        suffixes: [name.clone() for name in p.suffixes]
         walks: p.walks
         looks: p.looks
         look_delta: p.look_delta
@@ -99,6 +104,8 @@ pub fn Binding.clone_binding(b: Binding) -> Binding {
     let keys = Vec.with_capacity<Chord>(b.keys.len())
     for i in 0u64..b.keys.len() { keys.push(b.keys[i].clone_chord()) }
     Binding {
+        supplied_ref: if b.supplied_ref is .Some(name) { .Some(name.clone()) } else { .None }
+        supplied_sign: b.supplied_sign
         id: b.id.clone(), backwards: b.backwards, label: b.label.clone(), keys: move keys, button: b.button,
         mouse: b.mouse, stick: b.stick, is_action: b.is_action, touch: b.touch
     }
@@ -111,11 +118,72 @@ pub fn Binding.reference(b: Binding) -> str { if b.backwards { "${b.id}-" } else
 priv struct Draft {
     bindings: Vec<Binding>
     claimed: pe_codec.SortedMap<str>
+    remap: std.json.Value
     look_delta: bool
 }
 
 /// Controls that say nothing about `move` want it.
 fn read_controls(move f: Fields, mut issues: Vec<Issue>) -> ControlPlan {
+    read_controls_proposal(move f, .Null, mut issues)
+}
+
+/// Resolve a page proposal before assigning physical slots. A remap can fix a conflict in the
+/// source itself, replace only a primary key, or explicitly clear the keys, mouse or button.
+pub fn ControlPlan.resolve(source: str, overrides: str) -> Result<ControlPlan, str> {
+    let layout = std.json.Value.parse(source) catch { _ => return .Err("invalid controls JSON") }
+    let remap = std.json.Value.parse(overrides) catch { _ => return .Err("invalid rebindings JSON") }
+    if !(remap is .Null || remap.is_object()) { return .Err("remap must be an object indexed by binding reference") }
+    let issues = Vec.new<Issue>()
+    let plan = if layout is .Null {
+        ControlPlan.none()
+    } else {
+        let .Some(f) = Fields.of(move layout, "controls", mut issues) else { return .Err("controls must be an object") }
+        read_controls_proposal(move f, remap.clone(), mut issues)
+    }
+    for i in 0u64..issues.len() {
+        // Project validation diagnoses unknown project fields. Resolving a page mapping reads
+        // only the controls it knows, including layouts that carry other presentation settings.
+        let issue = issues[i]
+        let message = issue.message
+        if message == "unknown field" {
+            if issue.path.starts_with("controls.lookPreview.") {
+                let key = issue.path.replace("controls.lookPreview.", "")
+                return .Err("unknown controls.lookPreview field ${key}")
+            }
+            continue
+        }
+        if message.contains(" cannot belong to both ") {
+            return .Err(message.replace(" cannot belong to both ", " cannot be assigned to both "))
+        }
+        if message.starts_with("invalid ") || message.starts_with("unknown override on ") { return .Err(message.clone()) }
+        if issue.path == "controls.lookDelta" {
+            if message.starts_with("needs `") { return .Err("controls.lookDelta requires look:true") }
+            return .Err("controls.lookDelta expects a boolean")
+        }
+        if issue.path == "controls.lookPreview" {
+            if message.starts_with("needs `") { return .Err("controls.lookPreview requires lookDelta:true") }
+            return .Err("controls.lookPreview expects a boolean or config object")
+        }
+        if issue.path == "controls.lookPreview.viewmodel" { return .Err("controls.lookPreview.viewmodel expects a boolean") }
+        if issue.path == "controls.players" {
+            if message.contains("512") { return .Err("controls with these players exceed 512 input axes") }
+            if !message.starts_with("`") { return .Err("controls.players expects 1 to 16") }
+        }
+        return .Err("${issue.path} ${message}")
+    }
+    if remap is .Object { keys, values: _ } {
+        for i in 0u64..keys.len() {
+            let found = false
+            for j in 0u64..plan.bindings.len() {
+                if plan.bindings[j].reference() == keys[i] { found = true; break }
+            }
+            if !found { return .Err("no binding ${keys[i]}") }
+        }
+    }
+    .Ok(move plan)
+}
+
+priv fn read_controls_proposal(move f: Fields, move remap: std.json.Value, mut issues: Vec<Issue>) -> ControlPlan {
     let p = ControlPlan.none()
     p.walks = f.flag("move", true)
     p.looks = f.flag("look", false)
@@ -129,7 +197,7 @@ fn read_controls(move f: Fields, mut issues: Vec<Issue>) -> ControlPlan {
         _ => .Visible
     }
 
-    let d = Draft { bindings: Vec.new<Binding>(), claimed: pe_codec.SortedMap.new<str>(), look_delta: p.look_delta }
+    let d = Draft { remap: move remap, bindings: Vec.new<Binding>(), claimed: pe_codec.SortedMap.new<str>(), look_delta: p.look_delta }
     if p.walks {
         // Who looks around has the arrows for that
         d.add(fixed("moveY", true, "Back", "KeyS", "ArrowDown", 1u32, p.looks), "move", mut f)
@@ -317,6 +385,43 @@ priv fn maybe_list(mut f: Fields, name: str) -> Vec<std.json.Value> {
     Vec.new<std.json.Value>()
 }
 
+priv fn apply_control_override(mut b: Binding, proposal: std.json.Value, place: str, mut f: Fields) {
+    let name = b.reference()
+    let .Some(change) = proposal.get_view(name) else { return }
+    match change {
+        .Null => {}
+        .Str { value } => {
+            let .Some(first) = Chord.parse(value.clone()) else { f.issue(place, "invalid key chord ${value}"); return }
+            let keys = Vec.new<Chord>()
+            keys.push(first.clone_chord())
+            for i in 1u64..b.keys.len() {
+                if b.keys[i] != first { keys.push(b.keys[i].clone_chord()) }
+            }
+            b.keys = move keys
+        }
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                match keys[i] {
+                    "keys" => b.keys = read_keys(values[i], place, mut f)
+                    "mouse" | "button" => {
+                        let device = keys[i]
+                        let limit = if device == "mouse" { 4u64 } else { 31u64 }
+                        let n: Option<u32> = .None
+                        if !(values[i] is .Null) {
+                            let .Some(number) = values[i].as_u64() else { f.issue(place, "invalid ${device} for ${name}"); continue }
+                            if number > limit { f.issue(place, "invalid ${device} for ${name}"); continue }
+                            n = .Some(number.to_u32())
+                        }
+                        if device == "mouse" { b.mouse = n } else { b.button = n }
+                    }
+                    _ => f.issue(place, "unknown override on ${name}")
+                }
+            }
+        }
+        _ => f.issue(place, "invalid remap for ${name}")
+    }
+}
+
 /// Takes a control into the plan. Two of them cannot lie on the same key.
 priv fn Draft.add(mut d: Draft, move b: Binding, place: str, mut f: Fields) {
     if !valid_id(b.id) {
@@ -335,6 +440,7 @@ priv fn Draft.add(mut d: Draft, move b: Binding, place: str, mut f: Fields) {
             return
         }
     }
+    apply_control_override(mut b, d.remap, place, mut f)
     let slots = Vec.new<str>()
     for i in 0u64..b.keys.len() {
         let of_key = b.keys[i].slots()

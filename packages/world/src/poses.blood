@@ -294,6 +294,17 @@ pub fn Poses.before(p: Poses, id: str) -> Option<ActorPose> {
     .Some(move out)
 }
 
+/// The old rows are available even before finish_tick, when post-physics
+/// questions run and changed() still describes the previous commit.
+fn Poses.previous_transforms(p: Poses, mut out: pe_codec.SortedMap<([f32; 3], [f32; 4])>) {
+    for i in 0u64..p.old.len() {
+        let place = p.old[i].place.to_u64()
+        let .Some(id) = p.key_at(place) else { continue }
+        let at = p.old[i].pose.at
+        let _ = out.insert(id.to_owned(), (at.translation, at.rotation))
+    }
+}
+
 pub fn Poses.seconds_before(p: Poses, place: u64) -> f32 {
     if place < p.clocks.len() { p.clocks[place] } else { 0.0f32 }
 }
@@ -504,7 +515,9 @@ priv fn Poses.rearrange(mut p: Poses, index: u64, move pose: Option<ActorPose>) 
 
 /// The poses of the last tick become the previous ones, and all clocks go on. Actors that somebody
 /// writes from here on differ from the tick before.
-pub fn Poses.begin_tick(mut p: Poses) {
+pub fn Poses.begin_tick(mut p: Poses) { p.begin_with_locks(.None, false) }
+
+fn Poses.begin_with_locks(mut p: Poses, locks: Option<ExperimentLocks>, animation_locked: bool) {
     for i in 0u64..p.old.len() { p.old_rows[p.old[i].place.to_u64()] = NOWHERE }
     if p.undo.on {
         std.mem.swap(mut p.undo.old, mut p.old)
@@ -513,9 +526,47 @@ pub fn Poses.begin_tick(mut p: Poses) {
     p.old.clear()
     p.clocks.clear()
     p.moved_on = true
+    // Preserve the order of old rows and the undo log before lending any
+    // actors. Helpers only mutate their disjoint present poses. Experiments
+    // that lock individual actors keep the ordinary filtered walk.
+    if !animation_locked && p.now.len() >= 2048u64 && pe_codec.PreparePool.tick_workers() {
+        let locked = locks is .Some(selected) && !selected.actors.is_empty()
+        if !locked {
+            let n = p.now.len()
+            for place in 0u64..n {
+                let was = p.now[place].seconds
+                p.clocks.push(was)
+                let rate = 1.0f32
+                let runs = false
+                if p.now[place].animation is .Some(a) {
+                    rate = a.rate
+                    runs = a.runs()
+                }
+                if runs { p.keep(place) }
+                if p.now[place].clip is .Some(_) && advance_seconds(was, rate) != was { p.mark(place, WRITTEN) }
+            }
+            pe_codec.PreparePool.par_chunks_mut<ActorPose>(mut p.now.slice_mut(0u64, n), 128u64, |_: u64, mut poses: [ActorPose]| {
+                for pose in mut poses {
+                    let was = pose.seconds
+                    let rate = 1.0f32
+                    let runs = false
+                    if pose.animation is .Some(a) {
+                        rate = a.rate
+                        runs = a.runs()
+                    }
+                    if runs { pose.advance_animation() }
+                    let next = advance_seconds(was, rate)
+                    if next != was { pose.seconds = next }
+                }
+            })
+            return
+        }
+    }
     for place in 0u64..p.now.len() {
         let was = p.now[place].seconds
         p.clocks.push(was)
+        if animation_locked { continue }
+        if locks is .Some(l) && !l.actors.is_empty() && p.key_at(place) is .Some(id) && l.actor(id) { continue }
         let rate: f32 = 1.0f32
         let runs = false
         if p.now[place].animation is .Some(a) {

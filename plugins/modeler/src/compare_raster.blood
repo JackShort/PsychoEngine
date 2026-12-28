@@ -1,0 +1,107 @@
+/// Seven common orthographic windows. Each records both ends of a line
+/// of sight. The silhouette includes edges too thin to cover a pixel centre.
+namespace pe_modeler
+
+priv const PROOF_EDGE:u64=512
+priv const PROOF_PIXELS:u64=262144
+priv const PROOF_EMPTY:f32= -3.4028234e38f32
+
+@derive(Copy)
+priv struct CompareWindow {
+    right:DVec3
+    up:DVec3
+    ahead:DVec3
+    middle:DVec3
+    scale:f64
+}
+
+priv struct CompareDepth {
+    near:Vec<f32>
+    far:Vec<f32>
+}
+
+priv struct CompareCover {
+    depth:CompareDepth
+    touched:Vec<bool>
+    paint:Vec<u32>
+    outer:Vec<f32>
+}
+
+priv fn compare_window(index:u64,bounds:kernel.Bounds)->CompareWindow {
+    let way=[DVec3.Z,DVec3.X,-DVec3.Y,DVec3.new(-1.0,-0.6,1.0),DVec3.new(1.0,-0.6,1.0),
+             DVec3.new(-1.0,0.6,1.0),DVec3.new(1.0,0.6,1.0)]
+    let ahead=kernel.normalize_or(way[index],DVec3.Z)
+    let basis=if std.f64.abs(ahead.y)>0.99 {-DVec3.Z} else {DVec3.Y}
+    let right=kernel.normalize_or(DVec3.cross(ahead,basis),DVec3.X)
+    CompareWindow{right,up:DVec3.cross(right,ahead),ahead,middle:bounds.center(),scale:508.0/kernel.max(bounds.size().length(),1.0e-6)}
+}
+
+@inline
+priv fn compare_screen(w:CompareWindow,p:DVec3)->DVec3 {
+    let d=(p-w.middle)*w.scale
+    DVec3.new(DVec3.dot(d,w.right)+256.0,256.0-DVec3.dot(d,w.up),-DVec3.dot(d,w.ahead))
+}
+
+@inline
+priv fn proof_pixel(v:f64)->u64 {kernel.clamp(v,0.0,511.0).to_u64()}
+
+priv fn compare_shows(w:CompareWindow,depth:CompareDepth,p:DVec3)->bool {
+    let s=compare_screen(w,p)
+    let i=proof_pixel(s.y)*PROOF_EDGE+proof_pixel(s.x)
+    s.z.to_f32()+3.0f32>=depth.near[i] || 3.0f32-s.z.to_f32()>=depth.far[i]
+}
+
+priv fn compare_cover(g:CompareGround,w:CompareWindow,names:[u32],coats:[bool])->CompareCover {
+    let pts=[compare_screen(w,p) for p in g.body.points]
+    let front=Vec.filled<f32>(PROOF_PIXELS,PROOF_EMPTY)
+    let back=Vec.filled<f32>(PROOF_PIXELS,PROOF_EMPTY)
+    let outer=Vec.filled<f32>(PROOF_PIXELS*2,PROOF_EMPTY)
+    let paint=Vec.filled<u32>(PROOF_PIXELS*2,0u32)
+    let touched=Vec.filled<bool>(PROOF_PIXELS,false)
+    for k in 0..g.body.triangles.len() {
+        let tri=g.body.triangles[k]
+        let a=pts[tri[0].to_u64()]
+        let b=pts[tri[1].to_u64()]
+        let c=pts[tri[2].to_u64()]
+        let corners=[a,b,c]
+        for e in 0..3 {
+            let p=corners[e]
+            let d=corners[(e+1)%3]-p
+            let steps=std.num.max(std.f64.ceil(std.f64.sqrt(d.x*d.x+d.y*d.y)*2.0).to_u64(),1u64)
+            for j in 0..(steps+1) {
+                let t=j.to_f64()/steps.to_f64()
+                touched[proof_pixel(p.y+d.y*t)*PROOF_EDGE+proof_pixel(p.x+d.x*t)]=true
+            }
+        }
+        let area=(b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x)
+        if std.f64.abs(area)<1.0e-9 {continue}
+        let left=proof_pixel(std.f64.ceil(kernel.min(a.x,kernel.min(b.x,c.x))-0.5))
+        let right=proof_pixel(kernel.max(a.x,kernel.max(b.x,c.x))-0.5)
+        let top=proof_pixel(std.f64.ceil(kernel.min(a.y,kernel.min(b.y,c.y))-0.5))
+        let bottom=proof_pixel(kernel.max(a.y,kernel.max(b.y,c.y))-0.5)
+        if bottom<top || right<left {continue}
+        let end=if area<0.0 {0u64} else {PROOF_PIXELS}
+        let other=PROOF_PIXELS-end
+        let part=g.faces[k].piece
+        let label=names[part]
+        let inside=if coats[part] {label} else {1u32}
+        for row in top..(bottom+1) {
+            let y=row.to_f64()+0.5
+            for col in left..(right+1) {
+                let x=col.to_f64()+0.5
+                let u=((b.x-x)*(c.y-y)-(b.y-y)*(c.x-x))/area
+                let v=((c.x-x)*(a.y-y)-(c.y-y)*(a.x-x))/area
+                let t=1.0-u-v
+                if u<0.0 || v<0.0 || t<0.0 {continue}
+                let depth=(a.z*u+b.z*v+c.z*t).to_f32()
+                let i=row*PROOF_EDGE+col
+                if depth>front[i] {front[i]=depth}
+                if -depth>back[i] {back[i]= -depth}
+                let d=if end==0 {depth} else {-depth}
+                if d>outer[end+i] {outer[end+i]=d;paint[end+i]=label}
+                if outer[other+i]==PROOF_EMPTY {paint[other+i]=inside}
+            }
+        }
+    }
+    CompareCover{depth:CompareDepth{near:move front,far:move back},touched:move touched,paint:move paint,outer:move outer}
+}

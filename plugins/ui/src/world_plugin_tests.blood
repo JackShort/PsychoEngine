@@ -1,0 +1,177 @@
+/// Live `world.Run.start_with` integration tests for `pe_ui.Sim<O>` (`WorldPlugin`)
+/// and `pe_ui.SimState` (`PluginState` + `PluginServices`).
+namespace pe_ui
+
+struct OneUi {
+    pub ui: Option<SimState>
+}
+
+fn OneUi.new() -> OneUi { OneUi { ui: .None } }
+
+impl world.PluginServices for OneUi {}
+
+impl world.PluginSet for OneUi {
+    fn start(_like: OneUi, project: world.Project, seed: u32, terrain: world.Terrain) -> Result<OneUi, Vec<world.Issue>> {
+        let issues = Vec.new<world.Issue>()
+        let roll = world.PluginRoll.new()
+        roll.enter<SimState, OneUi, Sim<OneUi>>(Sim {}, project, mut issues)
+        let s = OneUi.new()
+        if !roll.order(project, mut issues).is_empty() {
+            s.ui = world.start_plugin<SimState, OneUi, Sim<OneUi>>(Sim {}, project, seed, terrain, mut issues)
+        }
+        if issues.is_empty() { .Ok(move s) } else { .Err(move issues) }
+    }
+
+    fn duplicate(s: OneUi) -> OneUi {
+        OneUi { ui: match s.ui { .Some(st) => .Some(st.duplicate()), .None => .None } }
+    }
+
+    fn run(
+        mut s: OneUi, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<(), str> {
+        if std.mem.replace(mut s.ui, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<OneUi> = Sim {}
+            let done = world.run_plugin(plugin, mut own, phase, at, terrain, s, mut physics, mut poses)
+            s.ui = .Some(move own)
+            done?
+        }
+        .Ok(())
+    }
+
+    fn refresh(mut s: OneUi, terrain: world.Terrain, physics: world.Physics, poses: world.Poses) -> Result<(), str> {
+        if std.mem.replace(mut s.ui, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<OneUi> = Sim {}
+            let done = world.refresh_plugin(plugin, mut own, terrain, physics, poses)
+            s.ui = .Some(move own)
+            done?
+        }
+        .Ok(())
+    }
+
+    fn step_physics(_s: OneUi, mut physics: world.Physics, terrain: world.Terrain, water_y: f32, tick: u32) -> Result<(), str> {
+        physics.step_at(terrain, water_y, tick)
+    }
+
+    fn states(s: OneUi) -> pe_plugin.PluginStateStore {
+        let out = pe_plugin.PluginStateStore.new()
+        if s.ui is .Some(st) { out.put_state("ui", st) }
+        out
+    }
+
+    fn query(
+        s: OneUi, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        physics: world.Physics, poses: world.Poses,
+    ) -> Result<str, str> {
+        let plugin: Sim<OneUi> = Sim {}
+        if id == "ui" && s.ui is .Some(st) {
+            return world.ask_plugin(plugin, st, method, args_json, at, terrain, s, physics, poses)
+        }
+        .Err("inactive plugin ${id}")
+    }
+
+    fn query_rows(
+        _s: OneUi, id: str, _method: str, _args_json: str, _at: world.PluginTick, _terrain: world.Terrain,
+        _physics: world.Physics, _poses: world.Poses,
+    ) -> Result<world.PluginRows, str> { .Err("inactive plugin ${id}") }
+
+    fn command(
+        mut s: OneUi, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<str, str> {
+        if id == "ui" && std.mem.replace(mut s.ui, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<OneUi> = Sim {}
+            let answer = world.tell_plugin(plugin, mut own, method, args_json, at, terrain, s, mut physics, mut poses)
+            s.ui = .Some(move own)
+            return answer
+        }
+        .Err("inactive plugin ${id}")
+    }
+}
+
+priv fn make_ui_world_project(plugin_cfg: str, ui_json: str, with_panel: bool) -> world.Project {
+    let game_json = "{\"schema\":1,\"id\":\"ui-world\",\"name\":\"UI World\",\"scene\":\"main\",\"seed\":11,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{\"waterY\":-10},\"terrain\":{\"form\":\"flat\",\"elevation\":2.0},\"play\":{\"state\":{},\"controls\":{\"move\":false}},\"pluginConfigs\":${plugin_cfg}}"
+    let panel_ent = if with_panel {
+        ",{\"id\":\"signpost\",\"name\":\"signpost\",\"components\":{\"Transform\":{\"translation\":[3,1,0]},\"Body\":{\"kind\":\"dynamic\",\"shape\":{\"type\":\"box\",\"halfExtents\":[0.5,0.5,0.5]}},\"PluginData\":{\"ui.Panel\":{\"size\":[2.5,1.2],\"visible\":true}}}}"
+    } else { "" }
+    let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"camera\",\"components\":{\"Transform\":{\"translation\":[0,3,9]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}}${panel_ent}]}"
+    let texts = world.ProjectTexts.new(game_json)
+    let _ = texts.scenes.insert("main", scene_json)
+    let _ = texts.scripts.insert("game", "")
+    texts.ui = ui_json.clone()
+    let r = world.read_project(texts)
+    assert r.issues.is_empty()
+    r.project.clone_project()
+}
+
+test "ui_world_plugin_zero_cost_dormancy_in_live_world_run" {
+    let blank = make_ui_world_project("{}", "", false)
+    let .Ok(run0) = world.Run.start_with(blank, "", world.StillModule.new(), OneUi.new(), 11u32) else { assert false; return }
+    assert run0.plugins.ui is .None
+    assert run0.step_n(3u32) is .Ok(_)
+    assert run0.plugins.ui is .None
+
+    let disabled = make_ui_world_project("{\"ui\":{\"enabled\":false}}", "{\"jsx\":\"function view(){return <screen/>}\"}", false)
+    let .Ok(run1) = world.Run.start_with(disabled, "", world.StillModule.new(), OneUi.new(), 11u32) else { assert false; return }
+    assert run1.plugins.ui is .None
+}
+
+test "ui_world_plugin_live_tree_input_events_commands_queries_and_world_panel_shift" {
+    let ui_src = "{\"jsx\":\"function view(u){return <screen id='menu'><button id='begin' onPress='start'>Play</button><button id='opts' onPress='menu'>Options</button></screen>}\",\"css\":\"screen { display:flex; flex-direction:column; width:100%; height:100%; background:#12161c } button { width:200px; height:48px; background:#e5cd97; color:#12161c }\",\"presentation\":{\"controls\":{\"cursor\":\"captured\",\"actions\":[{\"id\":\"jump\",\"label\":\"Jump\",\"key\":\"Space\"}]}}}"
+    let proj = make_ui_world_project("{\"ui\":{\"enabled\":true,\"initialScreen\":\"menu\"}}", ui_src, true)
+    let terrain = proj.game.terrain_or_default()
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), OneUi.new(), 11u32) else { assert false; return }
+    assert run.plugins.ui is .Some(st0) && st0.ui.has_ui && st0.ui.active_screen == "menu" && st0.world_panels.len() == 1u64
+
+    // Step 2 ticks so body moves under gravity and world panel tracks entity pose
+    assert run.step_n(2u32) is .Ok(_)
+    let tick_ctx = world.PluginTick.at(run.state.tick, 11u32, -10.0f32)
+
+    // Query live status, inspect, bindings, and worldPanels via PluginSet
+    let .Ok(st_json) = world.PluginSet.query(run.plugins, "ui", "status", "{}", tick_ctx, terrain, run.state.play.physics, run.state.play.poses) else { assert false; return }
+    assert interface.str_contains(st_json, "\"activeScreen\":\"menu\"")
+    assert interface.str_contains(st_json, "\"updateCount\":2")
+
+    let .Ok(elem_json) = world.PluginSet.query(run.plugins, "ui", "element", "{\"id\":\"begin\"}", tick_ctx, terrain, run.state.play.physics, run.state.play.poses) else { assert false; return }
+    assert interface.str_contains(elem_json, "\"id\":\"begin\"")
+
+    let .Ok(bind_json) = world.PluginSet.query(run.plugins, "ui", "bindings", "{}", tick_ctx, terrain, run.state.play.physics, run.state.play.poses) else { assert false; return }
+    assert interface.str_contains(bind_json, "captured") && interface.str_contains(bind_json, "Space")
+
+    // Route real focus + activate input events through WorldPlugin.command -> switches activeScreen to "playing" and emits "start"!
+    let .Ok(ev1) = world.PluginSet.command(mut run.plugins, "ui", "event", "{\"type\":\"focus\",\"node\":\"begin\",\"atMs\":40}", tick_ctx, terrain, mut run.state.play.physics, mut run.state.play.poses) else { assert false; return }
+    assert interface.str_contains(ev1, "\"focus\":\"begin\"")
+    let .Ok(ev2) = world.PluginSet.command(mut run.plugins, "ui", "event", "{\"type\":\"activate\",\"node\":\"begin\",\"atMs\":56}", tick_ctx, terrain, mut run.state.play.physics, mut run.state.play.poses) else { assert false; return }
+    assert interface.str_contains(ev2, "\"activeScreen\":\"playing\"")
+
+    let .Ok(cmds_json) = world.PluginSet.query(run.plugins, "ui", "commands", "{}", tick_ctx, terrain, run.state.play.physics, run.state.play.poses) else { assert false; return }
+    assert interface.str_contains(cmds_json, "\"name\":\"start\"")
+
+    // Snapshot/restore/seek/fork determinism on live world.Run
+    let snap = run.save_snapshot()
+    let d_at_2 = run.digest()
+    assert run.step_n(4u32) is .Ok(_)
+    let d_at_6 = run.digest()
+    assert d_at_6 != d_at_2
+    assert run.restore_snapshot(snap) == .Ok(d_at_2.clone())
+    assert run.step_n(4u32) is .Ok(_)
+    assert run.digest() == d_at_6
+
+    // Floating-origin shift_frame translates world-space UI panels accurately
+    if run.plugins.ui is .Some(st_before) {
+        let .Some(p0) = st_before.world_panels.get_view("signpost") else { assert false; return }
+        let x0 = p0.position[0u64]
+        let y0 = p0.position[1u64]
+        let z0 = p0.position[2u64]
+        let owned = st_before.duplicate()
+        let plugin: Sim<OneUi> = Sim {}
+        assert (try world.WorldPlugin.shift_frame(plugin, mut owned, [-100.0f32, 5.0f32, 42.0f32])).is_ok()
+        let .Some(p1) = owned.world_panels.get_view("signpost") else { assert false; return }
+        assert std.f32.abs(p1.position[0u64] - (x0 - 100.0f32)) < 1.0e-4f32
+        assert std.f32.abs(p1.position[1u64] - (y0 + 5.0f32)) < 1.0e-4f32
+        assert std.f32.abs(p1.position[2u64] - (z0 + 42.0f32)) < 1.0e-4f32
+    }
+}

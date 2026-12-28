@@ -33,32 +33,64 @@ pub fn DesktopTarget.label(t: DesktopTarget) -> str {
     "${os_s}-${arch_s}"
 }
 
+/// Whether `t` belongs to the locked shipping desktop matrix (`macos-arm64`, `linux-x64`, `windows-x64`).
+pub fn DesktopTarget.is_shipping_matrix(t: DesktopTarget) -> bool {
+    match t.os {
+        .Macos => t.arm64
+        .Linux => !t.arm64
+        .Windows => !t.arm64
+    }
+}
+
+pub fn DesktopTarget.player_filename(t: DesktopTarget) -> str {
+    match t.os {
+        .Windows => "psychoengine-player.exe"
+        .Macos | .Linux => "psychoengine-player"
+    }
+}
+
+pub fn DesktopTarget.player_folder(t: DesktopTarget, home: str) -> str {
+    let base = "${home}/target/native"
+    if t == DesktopTarget.host() { base } else { "${base}/${t.label()}" }
+}
+
 pub fn DesktopTarget.parse(text: str) -> Result<DesktopTarget, EngineFault> {
     if text == "native" { return .Ok(DesktopTarget.host()) }
     let .Some((os_s, arch_s)) = split_once_byte(text, 45u8) else {
-        return .Err(EngineFault.new("invalid_target", "no desktop target '${text}'"))
+        return .Err(EngineFault.new("invalid_target", "no desktop target '${text}'. Use native, macos-arm64, macos-x64, windows-x64, windows-arm64, linux-x64 or linux-arm64"))
     }
     let os = if os_s == "macos" { TargetOs.Macos }
         else if os_s == "windows" { TargetOs.Windows }
         else if os_s == "linux" { TargetOs.Linux }
-        else { return .Err(EngineFault.new("invalid_target", "unknown OS '${os_s}'")) }
+        else { return .Err(EngineFault.new("invalid_target", "no desktop target '${text}': unknown OS '${os_s}'")) }
     let arm64 = if arch_s == "arm64" || arch_s == "aarch64" { true }
         else if arch_s == "x64" || arch_s == "x86_64" { false }
-        else { return .Err(EngineFault.new("invalid_target", "unknown arch '${arch_s}'")) }
+        else { return .Err(EngineFault.new("invalid_target", "no desktop target '${text}': unknown arch '${arch_s}'")) }
     .Ok(DesktopTarget { os, arm64 })
 }
 
-/// Checks Windows reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`).
+/// Checks Windows reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM0..9`, `LPT0..9`),
+/// matching `desktop/windows.rs::reserved`.
 pub fn is_windows_reserved_name(name: str) -> bool {
-    let stem = match split_once_byte(name, 46u8) { .Some((s, _)) => ascii_lower(s), .None => ascii_lower(name) }
+    let raw_stem = match split_once_byte(name, 46u8) { .Some((s, _)) => s, .None => name.clone() }
+    let sb: [u8] = raw_stem
+    let end = sb.len()
+    while end > 0u64 && (sb[end - 1u64] == 32u8 || sb[end - 1u64] == 9u8) { end -= 1u64 }
+    let stem = ascii_lower(std.text.from_utf8_lossy(sb[0u64..end]))
     if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" { return true }
     let b: [u8] = stem
     if b.len() == 4u64 {
         let prefix = std.text.from_utf8_lossy(b[0u64..3u64])
         let d = b[3u64]
-        if (prefix == "com" || prefix == "lpt") && d >= 49u8 && d <= 57u8 { return true }
+        if (prefix == "com" || prefix == "lpt") && d >= 48u8 && d <= 57u8 { return true }
     }
     false
+}
+
+/// Page shell files that exist only in the browser (`pack.rs::browser_only`).
+pub fn is_browser_only_file(name: str) -> bool {
+    let ext = match rsplit_once_byte(name, 46u8) { .Some((_, e)) => ascii_lower(e), .None => "" }
+    ext == "mjs" || ext == "js" || ext == "wasm" || ext == "css" || ext == "svg" || ext == "html" || ext == "woff2"
 }
 
 /// Computes the safe executable filename for a project on target `t` (`desktop.rs::executable`).
@@ -66,7 +98,10 @@ pub fn DesktopTarget.executable_name(t: DesktopTarget, project_id: str) -> str {
     match t.os {
         .Windows => {
             if is_windows_reserved_name(project_id) {
-                "${project_id}-game.exe"
+                match split_once_byte(project_id, 46u8) {
+                    .Some((base, rest)) => "${base}-game.${rest}.exe"
+                    .None => "${project_id}-game.exe"
+                }
             } else {
                 "${project_id}.exe"
             }
@@ -223,8 +258,10 @@ pub struct DesktopPackage {
     pub file_count: u64
 }
 
-/// Assembles a shipping desktop package (verifying target binary header + zero authoring markers,
-/// bundling world/notices/player executable into deterministic ZIP for Windows/macOS or USTAR TAR for Linux).
+/// Assembles a shipping in-memory desktop package (verifying target binary header + zero authoring
+/// markers, bundling cooked `content/` scenery, materials, `interface.pui`, pure-Venom scripts,
+/// `content/manifest.json` with `kind: "local-native"`, `THIRD-PARTY-NOTICES.txt`, and `0o755`
+/// player executable into deterministic ZIP for Windows/macOS or USTAR TAR for Linux).
 pub fn assemble_desktop_bundle(
     p: Project,
     target: DesktopTarget,
@@ -250,22 +287,58 @@ pub fn assemble_desktop_bundle(
     let bundle = pack_project_bundle(p, pe_codec.SortedMap.new<Vec<u8>>(), opts)?
     let exe_name = target.executable_name(p.game.id)
     let pkg_files = pe_codec.SortedMap.new<Vec<u8>>()
+    let exec_modes = pe_codec.SortedMap.new<bool>()
+    let _ = exec_modes.insert(exe_name.clone(), true)
 
     let bin_copy = Vec.with_capacity<u8>(player_binary.len())
     bin_copy.push_bytes(player_binary)
     let _ = pkg_files.insert(exe_name.clone(), move bin_copy)
 
-    for i in 0u64..bundle.files.len() {
-        if bundle.files.key_at(i) is .Some(k) && bundle.files.val_at_view(i) is .Some(v) {
-            let copy = Vec.with_capacity<u8>(v.len())
-            copy.push_bytes(v.view_of())
-            let _ = pkg_files.insert("data/${k.to_owned()}", move copy)
-        }
+    // Strip browser-only files and write cooked content into `content/` + `content/manifest.json` (`local-native`)
+    let content_names = Vec.new<str>()
+    let mj = JsonOut.with_capacity(2048u64)
+    mj.push_raw("{\"kind\":\"local-native\",\"schema\":1,\"source\":")
+    mj.push_str(bundle.manifest_sha256)
+    mj.push_raw(",\"build\":"); mj.push_str(bundle.build_id)
+    mj.push_raw(",\"project\":"); mj.push_str(bundle.project_id)
+    mj.push_raw(",\"version\":"); mj.push_str(ENGINE_VERSION)
+    mj.push_raw(",\"target\":"); mj.push_str(target.label())
+    mj.push_raw(",\"files\":{")
+
+    let first_f = true
+    for i in 0u64..bundle.entries.len() {
+        let e = bundle.entries[i]
+        if is_browser_only_file(e.logical_path) { continue }
+        let .Some(v) = bundle.files.get_view(e.delivery_path) else { continue }
+        let copy = Vec.with_capacity<u8>(v.len())
+        copy.push_bytes(v.view_of())
+        let _ = pkg_files.insert("content/${e.logical_path}", move copy)
+        content_names.push(e.logical_path.clone())
+        if !first_f { mj.push_byte(44u8) }
+        first_f = false
+        mj.push_str(e.logical_path)
+        mj.push_raw(":{\"path\":"); mj.push_str(e.logical_path)
+        mj.push_raw(",\"sha256\":"); mj.push_str(e.sha256)
+        mj.push_raw(",\"bytes\":"); mj.push_u64(e.raw_bytes)
+        mj.push_raw(",\"type\":"); mj.push_str(e.mime)
+        mj.push_byte(125u8)
     }
+    mj.push_raw("}}")
+
+    if target.os == .Windows {
+        check_windows_export_names(content_names.view_of())?
+    }
+
+    let _ = pkg_files.insert("content/manifest.json", std.bytes.of_str(mj.into_str()))
+    let _ = pkg_files.insert(
+        NOTICES_FILENAME.clone(),
+        std.bytes.of_str("PsychoEngine desktop player (${target.label()})\nThird-party notices bundled per release.\n"),
+    )
+
     let file_count = pkg_files.len()
     let (fmt, archive_bytes) = match target.os {
-        .Linux => ("tar", write_tar_archive(pkg_files)?)
-        .Macos | .Windows => ("zip", write_zip_archive(pkg_files))
+        .Linux => ("tar", write_tar_archive_with_modes(pkg_files, exec_modes)?)
+        .Macos | .Windows => ("zip", write_zip_archive_with_modes(pkg_files, exec_modes))
     }
     let sha = pe_codec.sha256(archive_bytes.view_of())
     .Ok(DesktopPackage {

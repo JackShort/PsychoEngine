@@ -1494,8 +1494,17 @@ pub fn dsp_link_and_validate(audio_val: std.json.Value, lib: std.json.Value) -> 
                                     let .Some(def) = jget(lib_nodes, pnode) else {
                                         fail audio_err("unknown DSP library node ${pnode}")
                                     }
-                                    // Validate control names & parameter refs
+                                    // Validate control names & parameter refs, and collect resolved control values
                                     let def_ctrls = jget(def, "controls")
+                                    let resolved_ctrls = pe_codec.SortedMap.new<std.json.Value>()
+                                    if def_ctrls is .Some(dco) && dco is .Object { keys: dks, values: dvs } {
+                                        let dn = if dks.len() < dvs.len() { dks.len() } else { dvs.len() }
+                                        for di in 0u64..dn {
+                                            if jget(dvs[di], "default") is .Some(def_v) {
+                                                let _ = resolved_ctrls.insert(dks[di].clone(), move def_v)
+                                            }
+                                        }
+                                    }
                                     if jget(node, "controls") is .Some(ncv) && ncv is .Object { keys: cks, values: cvs } {
                                         let cn = if cks.len() < cvs.len() { cks.len() } else { cvs.len() }
                                         for ci in 0u64..cn {
@@ -1505,9 +1514,10 @@ pub fn dsp_link_and_validate(audio_val: std.json.Value, lib: std.json.Value) -> 
                                             if jget(cvs[ci], "parameter") is .Some(prv) && jas_str(prv) is .Some(pname) {
                                                 if !declared_params.contains(pname) { fail audio_err("undeclared parameter ${pname}") }
                                             }
+                                            let _ = resolved_ctrls.insert(ck.clone(), jclone(cvs[ci]))
                                         }
                                     }
-                                    // Expand library body nodes with prefixed ids
+                                    // Expand library body nodes with prefixed ids, rewritten wires, and substituted controls
                                     let def_out = jreq_str(def, "output", "dsp.${pnode}")?
                                     let wires = pe_codec.SortedMap.new<str>()
                                     if jget(node, "inputs") is .Some(inv) && inv is .Object { keys: iks, values: ivs } {
@@ -1534,6 +1544,36 @@ pub fn dsp_link_and_validate(audio_val: std.json.Value, lib: std.json.Value) -> 
                                                 if jget(bn, wk) is .Some(wv) && jas_str(wv) is .Some(wref) {
                                                     if wires.get_view(wref) is .Some(mid) { jset(mut bn, wk, jstr(mid.to_owned())) }
                                                 }
+                                            }
+                                            if jget(bn, "inputs") is .Some(.List { items: min_items }) {
+                                                let mapped_ins = Vec.with_capacity<std.json.Value>(min_items.len())
+                                                for mi in 0u64..min_items.len() {
+                                                    if jas_str(min_items[mi]) is .Some(wref) && wires.get_view(wref) is .Some(mid) {
+                                                        mapped_ins.push(jstr(mid.to_owned()))
+                                                    } else {
+                                                        mapped_ins.push(jclone(min_items[mi]))
+                                                    }
+                                                }
+                                                jset(mut bn, "inputs", jlist(move mapped_ins))
+                                            }
+                                            // Substitute {"control":"..."} fields
+                                            let sub_keys = Vec.new<str>()
+                                            let sub_vals = Vec.new<std.json.Value>()
+                                            if bn is .Object { keys: bks, values: bvs } {
+                                                let bn_n = if bks.len() < bvs.len() { bks.len() } else { bvs.len() }
+                                                for bi in 0u64..bn_n {
+                                                    if bvs[bi] is .Object { keys: rks, .. } && rks.len() == 1u64 && rks[0u64] == "control" {
+                                                        if jget(bvs[bi], "control") is .Some(cv) && jas_str(cv) is .Some(cname) {
+                                                            if resolved_ctrls.get_view(cname) is .Some(cval) {
+                                                                sub_keys.push(bks[bi].clone())
+                                                                sub_vals.push(jclone(cval.to_owned()))
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            for si in 0u64..sub_keys.len() {
+                                                jset(mut bn, sub_keys[si], jclone(sub_vals[si]))
                                             }
                                             expanded.push(move bn)
                                         }

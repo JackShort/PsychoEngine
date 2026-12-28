@@ -1,0 +1,214 @@
+/// Counts for model.export are derived from the indexed scene, including
+/// instance transforms. Stored counts also include lower-resolution meshes.
+namespace pe_modeler
+
+@derive(std.Json)
+priv struct GlbCost {
+    pub name:str
+    pub triangles:u64
+    pub vertices:u64
+    pub bytes:u64
+}
+
+@derive(std.Json)
+priv struct GlbPicture {
+    pub name:str
+    pub size:[u64;2]
+    pub bytes:u64
+}
+
+priv struct GlbInspection {
+    lo:DVec3
+    hi:DVec3
+    flat:u64 = 0
+    open:u64 = 0
+    crowded:u64 = 0
+    doubled:u64 = 0
+    outside:u64 = 0
+    uv:bool = false
+    shown:Vec<u8> = []
+    dense:Vec<(f64,f64,str)> = []
+    parts:Vec<GlbCost> = []
+    worst:[u64;4] = [0u64;4]
+    names:Vec<str> = []
+}
+
+priv fn glb_weighted(values:Vec<(f64,f64,str)>,q:f64,name:Option<str>)->f64 {
+    let target=0.0
+    for v in values {if name is .Some(s) && v.2!=s {continue};target+=v.1}
+    target*=q
+    for v in values {
+        if name is .Some(s) && v.2!=s {continue}
+        target-=v.1
+        if target<=0.0 {return kernel.round(v.0*10.0)/10.0}
+    }
+    0.0
+}
+
+priv fn glb_coverage(mut report:GlbInspection,uv:[[f32;2];3],area:f64,side:u64,name:str) {
+    report.uv=true
+    let a=DVec2.new(uv[0][0].to_f64(),uv[0][1].to_f64())
+    let b=DVec2.new(uv[1][0].to_f64(),uv[1][1].to_f64())
+    let c=DVec2.new(uv[2][0].to_f64(),uv[2][1].to_f64())
+    let cross=|p:DVec2,q:DVec2|->f64 {p.x*q.y-p.y*q.x}
+    let det=cross(b-a,c-a)
+    if area>1.0e-20 && side>0 {
+        report.dense.push((std.f64.sqrt(std.f64.abs(det)*0.5/area)*side.to_f64(),area,name.clone()))
+    }
+    let left=kernel.min(a.x,kernel.min(b.x,c.x))
+    let right=kernel.max(a.x,kernel.max(b.x,c.x))
+    let bottom=kernel.min(a.y,kernel.min(b.y,c.y))
+    let top=kernel.max(a.y,kernel.max(b.y,c.y))
+    if left < -1.0e-6 || bottom < -1.0e-6 || right > 1.000001 || top > 1.000001 {report.outside+=1;return}
+    if std.f64.abs(det)<1.0e-14 || side==0 {return}
+    let pixel=|x:f64|->u64{kernel.clamp(std.f64.floor(x*256.0),0.0,255.0).to_u64()}
+    for y in pixel(bottom)..pixel(top)+1 {
+        for x in pixel(left)..pixel(right)+1 {
+            let q=DVec2.new((x.to_f64()+0.5)/256.0,(y.to_f64()+0.5)/256.0)-a
+            let u=cross(q,c-a)/det
+            let v=cross(b-a,q)/det
+            if u<=1.0e-9 || v<=1.0e-9 || u+v>=1.0-1.0e-9 {continue}
+            let i=x+y*256
+            if report.shown[i]<2u8 {report.shown[i]+=1u8}
+        }
+    }
+}
+
+priv fn glb_inspect_piece(mut report:GlbInspection,p:MeshPiece,mat:pe_math.Mat4,edge:u64,bytes:u64) {
+    let points=Vec.with_capacity<DVec3>(p.positions.len())
+    let unique=Map.new<(u32,u32,u32),u32>()
+    let ids=Vec.new<u32>()
+    for x in p.positions {
+        let v=mat.transform_point3(pe_math.Vec3.from_array(motion_xyz(x)))
+        let pos=DVec3.new(v.x.to_f64(),v.y.to_f64(),v.z.to_f64())
+        points.push(pos)
+        report.lo=kernel.min3(report.lo,pos)
+        report.hi=kernel.max3(report.hi,pos)
+        let bits=|f:f32|->u32{if f==0.0f32 {0u32} else {f.to_bits()}}
+        let key=(bits(v.x),bits(v.y),bits(v.z))
+        if unique.get_cloned(key) is .Some(old) {ids.push(old)} else {
+            let index=unique.len().to_u32()
+            unique.insert(key,index)
+            ids.push(index)
+        }
+    }
+    let edges=Map.new<(u32,u32),u64>()
+    let faces=Map.new<(u32,u32,u32),bool>()
+    let faults=[0u64;4]
+    for tri in p.triangles {
+        let i=tri[0].to_u64()
+        let j=tri[1].to_u64()
+        let k=tri[2].to_u64()
+        let area=(points[j]-points[i]).cross(points[k]-points[i]).length()*0.5
+        if area<=1.0e-16 {faults[0]+=1}
+        let a=ids[i]
+        let b=ids[j]
+        let c=ids[k]
+        let face=if a<=b && a<=c {(a,b,c)} else if b<=c {(b,c,a)} else {(c,a,b)}
+        if faces.contains(face) {faults[3]+=1} else {faces.insert(face,true)}
+        for pair in [(a,b),(b,c),(c,a)] {
+            if pair.0==pair.1 {continue}
+            let key=(std.num.min(pair.0,pair.1),std.num.max(pair.0,pair.1))
+            let count=edges.get_cloned(key) ?? 0u64
+            edges.insert(key,count+1)
+        }
+        if p.uvs.len()==points.len() {
+            glb_coverage(mut report,[p.uvs[i],p.uvs[j],p.uvs[k]],area,edge,p.material_name)
+        }
+    }
+    for n in edges.values_view() {if n==1 {faults[1]+=1} else if n>2 {faults[2]+=1}}
+    report.flat+=faults[0]
+    report.open+=faults[1]
+    report.crowded+=faults[2]
+    report.doubled+=faults[3]
+    for k in 0..4 {
+        if faults[k]>report.worst[k] {report.worst[k]=faults[k];report.names[k]=p.name.clone()}
+    }
+    report.parts.push(GlbCost{name:p.name.clone(),triangles:p.triangles.len(),vertices:p.positions.len(),bytes})
+}
+
+priv fn glb_contents(set:MeshSet,lower:[MeshSet],src:GlbArchive,file:GlbFile,bones:u64)->(str,Vec<GlbCost>) {
+    let bound=DVec3.new(1.0e30,1.0e30,1.0e30)
+    let report=GlbInspection{lo:bound,hi:-bound,shown:Vec.filled<u8>(256*256,0u8),names:["","","",""]}
+    let rest=set.rig.at_rest()
+    let edge=if src.images.is_empty() {0u64} else {src.images[0].size[0]}
+    let total_vertices=set.vertex_count()
+    let geometry=[0u64 for _ in set.pieces]
+    let levels_size=[0u64 for _ in 0..lower.len()]
+    for r in src.ranges {
+        let bytes=0u64
+        for i in r.2..r.3 {bytes+=file.sizes[i]}
+        if r.0==0 {geometry[r.1]+=bytes} else {levels_size[r.0-1]+=bytes}
+    }
+    for j in 0..set.pieces.len() {
+        let p=set.pieces[j]
+        let transform=if p.node is .Some(i) && i<rest.len() && p.skin is .None {rest[i]} else {pe_math.Mat4.identity()}
+        let bytes=geometry[j]
+        glb_inspect_piece(mut report,p,transform,edge,bytes)
+    }
+    let receipt=Fields.new()
+    receipt.put("triangles",set.triangle_count())
+    receipt.put("vertices",total_vertices)
+    receipt.put("min",tidy3(report.lo))
+    receipt.put("max",tidy3(report.hi))
+    receipt.put("materials",src.materials.len())
+    receipt.put("bones",bones)
+    let triangles=set.triangle_count()
+    let vertices=total_vertices
+    for coarse in lower {triangles+=coarse.triangle_count();vertices+=coarse.vertex_count()}
+    receipt.raw("stored","{\"triangles\":$triangles,\"vertices\":$vertices}")
+    let levels=Vec.new<GlbCost>()
+    for i in 0..lower.len() {
+        let count=lower[i].vertex_count()
+        let bytes=levels_size[i]
+        levels.push(GlbCost{name:"level ${i+1}",triangles:lower[i].triangle_count(),vertices:count,bytes})
+    }
+    if !levels.is_empty() {receipt.put("levels",levels)}
+    let cost=Fields.new()
+    cost.put("all",file.bytes.len())
+    cost.put("geometry",file.geometry)
+    cost.put("levels",file.levels)
+    cost.put("animation",file.animation)
+    cost.put("textures",file.textures)
+    cost.put("other",file.bytes.len()-file.geometry-file.levels-file.animation-file.textures)
+    if !src.images.is_empty() {
+        let images=[GlbPicture{name:img.name.clone(),size:img.size,bytes:img.png.len()} for img in src.images]
+        images.sort_by(|a:GlbPicture,b:GlbPicture|->Ordering{Ord.cmp(b.bytes,a.bytes)})
+        if images.len()>12 {cost.put("moreImages",images.len()-12);images.truncate(12)}
+        cost.put("images",images)
+    }
+    receipt.raw("bytes",cost.text())
+    let faults=Fields.new()
+    faults.put("flat",report.flat);faults.put("open",report.open)
+    faults.put("crowded",report.crowded);faults.put("doubled",report.doubled)
+    let worst=Fields.new()
+    let labels=["flat","open","crowded","doubled"]
+    for k in 0..4 {if report.worst[k]>0 {worst.put(labels[k],report.names[k])}}
+    if !worst.is_empty() {faults.raw("worst",worst.text())}
+    receipt.raw("mesh",faults.text())
+    if report.uv {
+        let seen=0u64
+        let shared=0u64
+        for n in report.shown {if n>0u8 {seen+=1};if n>1u8 {shared+=1}}
+        let uv=Fields.new()
+        uv.put("outside",report.outside)
+        uv.put("shared",kernel.round(shared.to_f64()*1000.0/std.num.max(1u64,seen).to_f64())/1000.0)
+        receipt.raw("uv",uv.text())
+    }
+    if !report.dense.is_empty() {
+        report.dense.sort_by(|a:(f64,f64,str),b:(f64,f64,str)|->Ordering{if a.0<b.0 {.Less} else if a.0>b.0 {.Greater} else {.Equal}})
+        let texels=Fields.new()
+        texels.put("least",glb_weighted(report.dense,0.05,.None))
+        texels.put("middle",glb_weighted(report.dense,0.5,.None))
+        texels.put("most",glb_weighted(report.dense,0.95,.None))
+        let lowest=1.0e30
+        let coarsest=""
+        for p in set.pieces {
+            let d=glb_weighted(report.dense,0.5,.Some(p.material_name.clone()))
+            if d<lowest {coarsest=p.name.clone();lowest=d}
+        }
+        texels.put("coarsest",coarsest)
+        receipt.raw("texels",texels.text())
+    }
+    (receipt.text(),move report.parts)
+}

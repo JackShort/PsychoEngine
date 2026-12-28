@@ -11,10 +11,16 @@ namespace pe_render
 /// What a painter is made for.
 @derive(Copy, Eq, Show)
 pub struct PainterOptions {
+    /// The current device accepts WGSL f16 instructions in image formation.
+    pub half_floats: bool = false
     /// Without it every picture stands alone
     pub smooth: AntiAliasing = AntiAliasing.Tsr
     /// The size that is shown, if other than the one that is drawn
     pub shown: Option<[u32; 2]> = .None
+    /// Diffuse light on skin kept apart for subsurface diffusion when skin is near the camera
+    pub skin: bool = true
+    /// Links GPU vertex deformation streaming (`WGSL_DEFORMATION`) for live cloth and hair strands
+    pub presentation_sim: bool = false
 }
 
 /// How a picture begins.
@@ -42,6 +48,14 @@ struct Surfaces {
 }
 
 pub struct Painter {
+    ids: Option<IdPrograms> = .None
+    film_capture: Vec<FilmCapture> = []
+    journal: FrameJournal = FrameJournal {}
+    visibility: Vec<ModelVisibility> = []
+    visibility_drawn: bool = false
+    pub shadow_samples: Vec<ShadowSample> = []
+    /// Last main view, in milliseconds. View setup, instance lists, light and material setup.
+    pub cpu_ms: [f32; 3] = [0.0f32; 3]
     drawn: [u32; 2]
     shown: [u32; 2]
     smooth: AntiAliasing
@@ -84,6 +98,7 @@ pub struct Painter {
     compose: (pe_gpu_abi.RenderPipeline, [pe_gpu_abi.BindGroup; 2], pe_gpu_abi.BindGroup)
     compose_reads: Vec<pe_gpu_abi.BindGroupEntry>
     samplers: Samplers
+    blank: Blank
     /// Puts pictures together, for each half of the history
     together: (pe_gpu_abi.RenderPipeline, [pe_gpu_abi.BindGroup; 2])
     alone: (pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)
@@ -96,17 +111,41 @@ pub struct Painter {
     glass: GlassPass
     /// What light and air are joined with besides that: light held apart, and light from near by
     beside: [pe_gpu_abi.ImageView; 2]
+    /// Virtual tile feedback attachment (`FMT_R32UINT`) when `signals.feedback` is active
+    feedback_view: Option<pe_gpu_abi.ImageView>
     /// At most one. `bring` makes it.
     pub particles: Vec<SceneParticles>
     /// At most one. `follow_models` makes it, and then `crowd` shows nothing.
     pub scene: Vec<SceneModels>
+    /// Complete pass wiring (plugin frame, storm, screen programs, skin, hair, morphs, lamps, decals, haze, path tracer)
+    pub extras: PainterExtras
+    /// When true, `Finish.record` presents directly to swapchain view `0` in its configured format
+    /// (`Bgra8Unorm` SDR or `Rgba16Float` extended-range HDR), avoiding 8-bit clamping.
+    present_to_swapchain: bool
+    /// SDR white scale written to `f.grid_params.w` (`0.0` when shader encodes sRGB / extended sRGB).
+    surface_white: f32
+    /// Index in `canvas.history` holding the last resolved linear HDR picture (`shown_image`).
+    last_shown_turn: u64
+    seats: SeatSurfaces = SeatSurfaces {}
+    atlas: Option<RttAtlas> = .None
+    target_plan: Option<TargetPlan> = .None
+    common_light: Vec<FrameBlock> = []
+    preparing_targets: bool = false
+    /// Lazy compute pipeline & temporary resource leases for exact `resolvedPixels` / `linearPixels` readback.
+    hdr_reader_pipe: Option<pe_gpu_abi.ComputePipeline>
+    hdr_read_leases: Vec<gpu.ResourceId>
 }
 
-priv fn drawing(mut d: pe_gpu_abi.GpuDevice, p: pe_gpu_abi.RenderPipeline, at: u32, entries: [pe_gpu_abi.BindGroupEntry]) -> pe_gpu_abi.BindGroup fails { pe_gpu_abi.AbiError } {
+/// Readback request ID for `Painter.encode_hdr_region_readback` (`resolvedPixels` / `linearPixels`).
+pub const HDR_REGION_READBACK_ID: u32 = 0x4844_5252u32
+
+priv const WGSL_HDR_REGION_READBACK: str = "struct ReadParams { x: u32, y: u32, w: u32, h: u32 }\n@group(0) @binding(0) var src_tex: texture_2d<f32>;\n@group(0) @binding(1) var<storage, read_write> dst_rgb: array<f32>;\n@group(0) @binding(2) var<uniform> params: ReadParams;\n@compute @workgroup_size(8, 8)\nfn read_hdr_rgb(@builtin(global_invocation_id) gid: vec3u) {\n    if (gid.x >= params.w || gid.y >= params.h) { return; }\n    let c = textureLoad(src_tex, vec2i(i32(params.x + gid.x), i32(params.y + gid.y)), 0);\n    let base = (gid.y * params.w + gid.x) * 3u;\n    dst_rgb[base] = c.r;\n    dst_rgb[base + 1u] = c.g;\n    dst_rgb[base + 2u] = c.b;\n}\n"
+
+fn drawing(mut d: pe_gpu_abi.GpuDevice, p: pe_gpu_abi.RenderPipeline, at: u32, entries: [pe_gpu_abi.BindGroupEntry]) -> pe_gpu_abi.BindGroup fails { pe_gpu_abi.AbiError } {
     d.create_bind_group(p.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, at, entries)?
 }
 
-priv fn Surfaces.new(mut d: pe_gpu_abi.GpuDevice, signals: Signals, module: pe_gpu_abi.ShaderModule, absent: u32, reads: [pe_gpu_abi.BindGroupEntry], crowd: Crowd) -> Surfaces fails { pe_gpu_abi.AbiError } {
+fn Surfaces.new(mut d: pe_gpu_abi.GpuDevice, signals: Signals, module: pe_gpu_abi.ShaderModule, absent: u32, reads: [pe_gpu_abi.BindGroupEntry], crowd: Crowd) -> Surfaces fails { pe_gpu_abi.AbiError } {
     let scenery = forward_pipeline(mut d, signals, module, "scenery", "surface", .Surface, absent, scenery_layout())?
     let all = [reads[i] for i in 0u64..reads.len()]
     let scenery_group = drawing(mut d, scenery, 0u32, all.view_of())?
@@ -133,7 +172,7 @@ fn Surfaces.bind(mut s: Surfaces, mut k: Keeper, reads: [pe_gpu_abi.BindGroupEnt
 }
 
 /// The groups that join light and air: in what they read, only the clouds are different.
-priv fn composing(mut d: pe_gpu_abi.GpuDevice, compose: pe_gpu_abi.RenderPipeline, reads: [pe_gpu_abi.BindGroupEntry], o: Outlook) -> [pe_gpu_abi.BindGroup; 2] fails { pe_gpu_abi.AbiError } {
+fn composing(mut d: pe_gpu_abi.GpuDevice, compose: pe_gpu_abi.RenderPipeline, reads: [pe_gpu_abi.BindGroupEntry], o: Outlook) -> [pe_gpu_abi.BindGroup; 2] fails { pe_gpu_abi.AbiError } {
     let made = Vec.new<pe_gpu_abi.BindGroup>()
     for i in 0u64..2u64 {
         let all = o.seen_in(reads)
@@ -145,7 +184,7 @@ priv fn composing(mut d: pe_gpu_abi.GpuDevice, compose: pe_gpu_abi.RenderPipelin
 
 /// The program that puts pictures together. Making a finer picture than the input and smoothing
 /// one that is as fine are different work, so each has its own.
-priv fn temporal(mut d: pe_gpu_abi.GpuDevice, screen: pe_gpu_abi.ShaderModule, finer: bool, held: bool) -> pe_gpu_abi.RenderPipeline fails { pe_gpu_abi.AbiError } {
+fn temporal(mut d: pe_gpu_abi.GpuDevice, screen: pe_gpu_abi.ShaderModule, finer: bool, held: bool) -> pe_gpu_abi.RenderPipeline fails { pe_gpu_abi.AbiError } {
     let yes = |b: bool| -> f64 { if b { 1.0f64 } else { 0.0f64 } }
     d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
         label: "temporal", vertex: screen, vertex_entry: "fullscreen", fragment: .Some(screen), fragment_entry: "temporal",
@@ -154,17 +193,58 @@ priv fn temporal(mut d: pe_gpu_abi.GpuDevice, screen: pe_gpu_abi.ShaderModule, f
     })?
 }
 
+/// Optional signal attachment views extracted in `Signals.formats()` order from `Canvas.more`.
+struct SignalViews {
+    feedback: Option<pe_gpu_abi.ImageView>
+    skin: Option<pe_gpu_abi.ImageView>
+    glossy_notes: pe_gpu_abi.ImageView
+    indirect: pe_gpu_abi.ImageView
+}
+
+fn signal_views(signals: Signals, canvas: Canvas, blank: Blank) -> SignalViews {
+    let feedback: Option<pe_gpu_abi.ImageView> = .None
+    let skin: Option<pe_gpu_abi.ImageView> = .None
+    let glossy_notes = blank.flat
+    let indirect = blank.numbers
+    let sig_idx = 0u64
+    if signals.normals { sig_idx += 1u64 }
+    if signals.ids { sig_idx += 1u64 }
+    if signals.material_ids { sig_idx += 1u64 }
+    if signals.feedback {
+        feedback = .Some(canvas.more[sig_idx])
+        sig_idx += 1u64
+    }
+    if signals.scatter {
+        skin = .Some(canvas.more[sig_idx])
+        glossy_notes = canvas.more[sig_idx]
+        sig_idx += 1u64
+    }
+    if signals.notes_apart() {
+        glossy_notes = canvas.more[sig_idx]
+        sig_idx += 1u64
+    }
+    if signals.indirect {
+        indirect = canvas.more[sig_idx]
+    }
+    SignalViews { feedback, skin, glossy_notes, indirect }
+}
+
 /// Everything for pictures of `p`, whose lens says at which size it is drawn.
 pub fn Painter.new(mut k: Keeper, p: Picture, options: PainterOptions) -> Painter fails { TextureError, KeepError, ShaderError, TableError, pe_gpu_abi.AbiError } {
     Painter.over(mut k, p, options, p.traced())?
 }
 
 /// The same with the triangles that rays meet, for a scene whose models come into lists.
-pub fn Painter.over(mut k: Keeper, p: Picture, options: PainterOptions, move traced: TracedScene) -> Painter fails { TextureError, KeepError, ShaderError, TableError, pe_gpu_abi.AbiError } {
+pub fn Painter.over(mut k: Keeper, p: Picture, options: PainterOptions, move traced: TracedScene, probes: Option<pe_gpu_abi.Buffer> = .None) -> Painter fails { TextureError, KeepError, ShaderError, TableError, pe_gpu_abi.AbiError } {
     let (width, height) = (p.lens.width, p.lens.height)
     let shown = options.shown ?? [width, height]
     let compact = p.tier.is_compact()
-    let signals = Signals {}.with_indirect(!compact).with_glossy(!compact)
+    let wear = p.textures.on_card(mut k, p.tier)?
+    let signals = Signals { presentation_sim: options.presentation_sim, baked: probes is .Some(_) }
+        .with_skin(options.skin)
+        .with_feedback(wear.has_tiles())
+        .with_indirect(!compact)
+        .with_glossy(!compact)
     let samplers = Samplers.new(mut k.dev)?
     let blank = Blank.new(mut k)?
     let light = Light.new(mut k, p, move traced)?
@@ -174,12 +254,11 @@ pub fn Painter.over(mut k: Keeper, p: Picture, options: PainterOptions, move tra
     let last = FrameBlock.new()
     let frame = k.buffer(.Rest, "frame", last.bytes.len(), gpu.BUF_UNIFORM)?
     let noise = grain(mut k)?
-    let wear = p.textures.on_card(mut k, p.tier)?
-    let exposure = k.buffer(.Rest, "exposure", 272u64, gpu.BUF_STORAGE)?
+    let exposure = k.buffer(.Rest, "exposure", 272u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
 
-    let lighting = signals.link(forward_text(ForwardText { detail: wear.has_finer() })?)?
+    let lighting = signals.link(forward_text(ForwardText { detail: wear.has_finer(), tiles: signals.feedback, pictures: !p.targets.is_empty() })?)?
     let module = k.dev.create_shader_module("visual and forward", linked_text(lighting, TextOptions { lighting: true })?)?
-    let screen = k.dev.create_shader_module("image formation", linked_text(screen_text(), TextOptions {})?)?
+    let screen = k.dev.create_shader_module("image formation", post_process_shader_wgsl(options.half_floats)?)?
     let reads: Vec<pe_gpu_abi.BindGroupEntry> = [
         whole(0u32, frame), sampler(3u32, samplers.nearer), whole(6u32, light.bounced.card.probes), view(8u32, noise), sampler(9u32, samplers.tile),
         view(11u32, wear.seen[1u64]), whole(13u32, light.bounced.card.rows), view(22u32, light.sky),
@@ -187,7 +266,10 @@ pub fn Painter.over(mut k: Keeper, p: Picture, options: PainterOptions, move tra
         sampler(34u32, samplers.nearer), view(37u32, light.sun.wide), view(39u32, light.sun.pair), whole(44u32, light.lamps.shadows.book),
         view(45u32, light.lamps.shadows.profiles), whole(46u32, light.lamps.shadows.tables), view(47u32, blank.flat),
     ]
-    wear.entries(mut reads)
+    let atlas = RttAtlas.new(mut k, p, screen, samplers.smooth)?
+    if atlas is .Some(a) { a.entries(mut reads) }
+    wear.entries(signals.feedback, mut reads)
+    if probes is .Some(b) { reads.push(whole(63u32,b)) }
     let worn = worn_of(reads.view_of())
     let surfaces = Surfaces.new(mut k.dev, signals, module, p.lacking(), reads.view_of(), crowd)?
     let casters = ShadowCast.new(mut k, module, light, frame, crowd, worn.view_of())?
@@ -203,6 +285,7 @@ pub fn Painter.over(mut k: Keeper, p: Picture, options: PainterOptions, move tra
         atlas: light.lamps.shadows.atlas, book: light.lamps.shadows.book, profiles: light.lamps.shadows.profiles, tables: light.lamps.shadows.tables
         smooth: samplers.smooth, tile: samplers.tile
     }, light.sky, blank.flat)?
+    scenery.order_scene(mut k, p.scenery, air.visibility, frame, air.pyramid.fine)?
     let outlook = air.outlook()
 
     let sky = forward_pipeline(mut k.dev, signals, module, "fullscreen", "sky", .Sky, 0u32, [])?
@@ -210,24 +293,36 @@ pub fn Painter.over(mut k: Keeper, p: Picture, options: PainterOptions, move tra
     let coverage = forward_pipeline(mut k.dev, signals, module, "scenery", "coverage", .Depth, 0u32, scenery_layout())?
     let coverage_entries: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, frame)]
     coverage_entries.append_copy(worn)
+    if signals.feedback { coverage_entries.push(whole(29u32, light.lamps.cells)) }
     let coverage_group = drawing(mut k.dev, coverage, 0u32, coverage_entries.view_of())?
-    let solid = forward_pipeline(mut k.dev, signals, module, "visual_depth", "solid_depth", .Depth, 0u32, crowd_layout())?
+    let has_tags = signals.ids || signals.material_ids || signals.feedback
+    let solid_vs = if has_tags { "visual" } else { "visual_depth" }
+    let solid_fs = if has_tags { "solid_coverage" } else { "solid_depth" }
+    let solid = forward_pipeline(mut k.dev, signals, module, solid_vs, solid_fs, .Depth, 0u32, crowd_layout())?
     let solid_entries: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, frame)]
     crowd.entries(mut solid_entries)
+    if signals.feedback {
+        solid_entries.push(whole(29u32, light.lamps.cells))
+        if wear.tiles.table_entry() is .Some(te) { solid_entries.push(te) }
+    }
     let solid_group = drawing(mut k.dev, solid, 0u32, solid_entries.view_of())?
     let pierced: Option<(pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)> = .None
     if crowd.has(|r: Run| r.holes) {
-        let made = forward_pipeline(mut k.dev, signals, module, signals.lit_vertex(), "coverage", .Depth, 0u32, crowd_layout())?
-        solid_entries.append_copy(worn)
-        pierced = .Some((made, drawing(mut k.dev, made, 0u32, solid_entries.view_of())?))
+        let made = forward_pipeline(mut k.dev, signals, module, "visual", "coverage", .Depth, 0u32, crowd_layout())?
+        let pierced_entries: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, frame)]
+        crowd.entries(mut pierced_entries)
+        pierced_entries.append_copy(worn)
+        if signals.feedback { pierced_entries.push(whole(29u32, light.lamps.cells)) }
+        pierced = .Some((made, drawing(mut k.dev, made, 0u32, pierced_entries.view_of())?))
     }
 
     let contact = Contact.new(mut k, screen, width, height, [
         whole(0u32, frame), view(2u32, canvas.motion), view(3u32, canvas.depth), view(8u32, light.sun.pair), sampler(34u32, samplers.nearer),
     ])?
-    let (near, near_seen, indirect): (Option<NearLight>, pe_gpu_abi.ImageView, pe_gpu_abi.ImageView) = (.None, blank.flat, blank.numbers)
+    let sv = signal_views(signals, canvas, blank)
+    let (near, near_seen): (Option<NearLight>, pe_gpu_abi.ImageView) = (.None, blank.flat)
+    let (feedback_view, skin_view, glossy_notes, indirect) = (sv.feedback, sv.skin, sv.glossy_notes, sv.indirect)
     if signals.indirect {
-        indirect = canvas.more[canvas.more.len() - 1u64]
         let made = NearLight.new(mut k, screen, width, height, NearLightInputs {
             frame, color: canvas.color, motion: canvas.motion, depth: canvas.depth, indirect, history: canvas.history, between: samplers.smooth
         })?
@@ -244,8 +339,9 @@ pub fn Painter.over(mut k: Keeper, p: Picture, options: PainterOptions, move tra
     ]
     if signals.kept() is .Some(kept) {
         let programs = GlossyPrograms.new(mut k.dev, kept)?
+        let glossy_sep = if kept == .LightInSkin { skin_view ?? blank.flat } else { indirect }
         let made = Glossy.new(mut k, programs, width, height, GlossyInputs {
-            frame, depth: canvas.depth, color: canvas.color, motion: canvas.motion, notes: canvas.more[0u64], separated: indirect, between: samplers.smooth
+            frame, depth: canvas.depth, color: canvas.color, motion: canvas.motion, notes: glossy_notes, separated: glossy_sep, between: samplers.smooth
         }, glossy_reads.view_of())?
         glossy = .Some((programs, move made))
     }
@@ -273,12 +369,16 @@ pub fn Painter.over(mut k: Keeper, p: Picture, options: PainterOptions, move tra
         ])?)
     }
     let under = LayerReads { frame, history: canvas.history, motion: canvas.motion, sampler: samplers.smooth, bloom: [finish.bloom.half, finish.bloom.quarter], exposure }
+    let extras = PainterExtras.new(mut k, frame, light, outlook, samplers, skin_view, p.tier, options.smooth, height.to_f32())?
+    extras.clear.ensure_scene(mut k)?
     let out = Painter {
         drawn: [width, height], shown, smooth: options.smooth, signals, last: move last, settled: 0u32, lit: 0u32, count: 0u32, frame
         light: move light, scenery: move scenery, crowd: move crowd, canvas: move canvas, module, reads: move reads, surfaces, wear: move wear, casters: move casters
         coverage: (coverage, coverage_group), solid: (solid, solid_group), pierced, sky: (sky, sky_group), air: move air, outlook, bounce, bounce_reads: move bounce_reads, contact, near, glossy: move glossy, glossy_reads: move glossy_reads
-        compose: (compose, compose_groups, compose_more), compose_reads: move compose_reads, samplers, together: (together, [joins[0u64], joins[1u64]]), alone: (alone, alone_group)
-        finish: move finish, pixels: .None, screen, under, veil: blank.flat, glass: GlassPass {}, beside: [indirect, near_seen], particles: [], scene: []
+        compose: (compose, compose_groups, compose_more), compose_reads: move compose_reads, samplers, blank, together: (together, [joins[0u64], joins[1u64]]), alone: (alone, alone_group)
+        finish: move finish, pixels: .None, screen, under, veil: blank.flat, glass: GlassPass {}, beside: [indirect, near_seen], feedback_view, particles: [], scene: []
+        extras: move extras, atlas: move atlas
+        present_to_swapchain: false, surface_white: 0.0f32, last_shown_turn: 0u64, hdr_reader_pipe: .None, hdr_read_leases: []
     }
     // Only lists know the order in which see-through pieces draw.
     if any_clear(p.models.placed) { out.let_models_move(mut k, p.models)? }
@@ -290,157 +390,499 @@ priv fn any_clear(placed: [Placed]) -> bool {
     false
 }
 
-/// Draws what one can see through, over the solid scene.
-priv fn Painter.draw_clear(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, absent: u32) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
-    if t.scene.is_empty() || !t.scene[0u64].shows_clear() { t.glass.rest(mut e); return }
-    if t.glass.prepare(mut k, mut t.scene[0u64], t.module, t.screen, t.canvas, t.drawn, absent, t.reads.view_of(), t.samplers)? {
-        if t.glass.veil is .Some((_, seen)) { t.veil = seen }
+/// Draws what one can see through, over the solid scene (both built-in glass/sheer AND custom game materials).
+priv fn Painter.draw_clear(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, absent: u32, allow_refract: bool) fails { KeepError, ShaderError, MaterialGroupError, pe_gpu_abi.AbiError } {
+    if t.scene.is_empty() || !t.scene[0u64].shows_clear() { t.extras.clear.rest(mut e); return }
+    if t.extras.clear.prepare(mut k, mut t.scene[0u64], t.module, t.screen, t.canvas, t.drawn, absent, t.reads.view_of(), t.samplers, t.light, allow_refract)? {
+        if t.extras.clear.veil is .Some((_, seen)) { t.veil = seen }
         k.let_go([t.compose.2.lease])
         t.compose.2 = drawing(mut k.dev, t.compose.0, 1u32, [view(0u32, t.beside[0u64]), view(1u32, t.beside[1u64]), view(2u32, t.veil)])?
         t.rebind_particles(mut k)?
     }
-    t.glass.record(mut e, t.scene[0u64], t.canvas)
+    t.extras.clear.record(mut e, t.scene[0u64], t.canvas, allow_refract)
+    t.journal.add(if t.extras.clear.last_refracted { FramePass.Refraction } else { .Transparent })
+    t.extras.last_passes.push("transparent")
 }
 
-/// Light and occlusion that hang on the size of the picture and on what the painter can do.
-priv fn Painter.enter_quality(t: Painter, mut f: FrameBlock, glossy: bool) {
-    f.row(OFF_FRAME_OCCLUSION, pe_math.Vec4.new(1.1f32, 1.0f32, 3.0f32, 4.0f32))
-    f.row(OFF_FRAME_OCCLUSION_RANGE, pe_math.Vec4.new(80.0f32, 112.0f32, pe_math.f32_max(0.18f32 * t.drawn[1u64].to_f32(), 8.0f32), if glossy { GLOSSY_FROM } else { 0.0f32 }))
-    f.row(OFF_FRAME_REFRACTION, pe_math.Vec4.new(8.0f32, 0.005f32, 0.25f32, 0.75f32))
+/// Light and occlusion that hang on the size of the picture, resolved shading overrides, and what the painter can do.
+priv fn Painter.enter_quality(t: Painter, mut f: FrameBlock, q: ShadingQuality, glossy: bool) {
+    let _ = t
+    f.row(OFF_FRAME_OCCLUSION, pe_math.Vec4.from_array(q.occlusion))
+    f.row(OFF_FRAME_OCCLUSION_RANGE, pe_math.Vec4.new(
+        q.occlusion_range[0u64],
+        q.occlusion_range[1u64],
+        q.occlusion_range[2u64],
+        if glossy { q.occlusion_range[3u64] } else { 0.0f32 },
+    ))
+    f.row(OFF_FRAME_REFRACTION, pe_math.Vec4.from_array(q.refraction))
 }
 
 /// Puts everything that draws `p` on the device's stream and sends it. Its lens has the size that
 /// the painter was made for, and its ground, models and textures are those that it was made with.
 pub fn Painter.draw(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> gpu.Fence fails { KeepError, ShaderError, MaterialGroupError, pe_gpu_abi.AbiError } {
+    t.draw_with_stages(mut k, p, how, { _stage: pe_plugin.RenderStage, _ctx: PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder => })?
+}
+
+/// Complete 1:1 `origin/main` render-graph frame draw invoking `on_stage` at every canonical
+/// `pe_plugin.RenderStage` (`PreCompute`, `VertexDeform`, `PreShadow`, `Opaque`, `SkyAndAtmosphere`,
+/// `Water`, `Translucent`, `PostLinear`, `Overlay`) with a live `@group(0)` `PluginFrame`.
+pub fn Painter.draw_with_stages(
+    mut t: Painter,
+    mut k: Keeper,
+    p: Picture,
+    how: Onset,
+    on_stage: |pe_plugin.RenderStage, PainterStageCtx, mut pe_gpu_abi.CommandEncoder| -> (),
+) -> gpu.Fence fails { KeepError, ShaderError, MaterialGroupError, pe_gpu_abi.AbiError } {
+    let prepare_ns = world.profile_clock_ns()
+    t.extras.last_stage_mask = 0u32
+    t.extras.last_passes.clear()
+    t.journal.order.clear()
+    let q = p.resolved_shading(t.smooth, t.drawn[1u64].to_f32())
+    let compact = p.tier.is_compact()
     let eye = t.last.row_at(OFF_FRAME_EYE).truncate()
-    let fresh = how.cut || t.settled == 0u32 || !t.smooth.is_temporal() || p.lens.eye.distance(eye) > jump_limit(p.lens.eye.distance(p.lens.target))
+    let ids = p.debug == 4u32 || p.debug == 12u32
+    let debug_changed = p.debug != frame_word_at(t.last, OFF_FRAME_SETTINGS + 8u64)
+    let secondary = !(t.target_plan is .None)
+    let jump = if secondary { 8.0f32 } else { jump_limit(p.lens.eye.distance(p.lens.target)) }
+    let pair = match p.lens.film { .Some(film) => film.previous, .None => false }
+    let fresh = how.cut || how.relight || debug_changed || t.settled == 0u32 ||
+        (!q.offline && !secondary && !t.smooth.is_temporal()) || (!pair && p.lens.eye.distance(eye) > jump)
     if fresh { t.settled = 0u32 }
     if how.relight { t.lit = 0u32 }
+    let cloud_turn = t.count
     t.count += 1u32
-    let turn = (t.count % 2u32).to_u64()
+    let turn = ((if secondary { t.settled } else { t.count }) % 2u32).to_u64()
     let scale = t.drawn[0u64].to_f32() / t.shown[0u64].to_f32()
-    let aside = if how.jitter && t.smooth.is_temporal() { place_of(t.settled, scale, t.drawn[0u64], t.drawn[1u64]) } else { pe_math.Vec2.new(0.0f32, 0.0f32) }
-    let f = next_frame(p.lens, p.sky, p.now, Onward { fresh, settled: t.settled, lit: t.lit, aside, scale, shown: t.shown, bounce: p.bounce }, t.last)
+    let aside = if p.lens.film is .Some(shot) { shot.offset(t.drawn) }
+        else if how.jitter && t.smooth.is_temporal() && p.debug == 0u32 { place_of(t.settled, scale, t.drawn[0u64], t.drawn[1u64]) }
+        else { pe_math.Vec2.new(0.0f32, 0.0f32) }
+    let f = next_frame(p.lens, p.sky, p.now, Onward { fresh, settled: t.settled, lit: t.lit, aside, scale, shown: t.shown, bounce: p.bounce, compact, debug: p.debug }, t.last)
     f.word(OFF_FRAME_COUNTS, p.scenery.clusters.len().to_u32())
+    if t.surface_white != 0.0f32 { f.float(OFF_FRAME_GRID_PARAMS + 12u64, t.surface_white) }
     match p.tiles { .Some(g) => g.enter(mut f, p.now.land), .None => p.textures.color_ground(mut f, p.now.land) }
+    t.light.update_sky(mut k, p.sky)?
     t.follow_textures(mut k)?
-    let glossy = !(t.glossy is .None) && p.traces
-    t.enter_quality(mut f, glossy)
+    let glossy = !secondary && !(t.glossy is .None) && q.occlusion_range[3u64] > 0.0f32 && p.debug == 0u32
+    t.enter_quality(mut f, q, glossy)
     if !p.tier.lens_effects() { p.tier.without_lens(mut f) }
-    let ask = sun_ask(p, t.count, fresh)
+    let ask = sun_ask(p, q, t.count, fresh)
+    ask.offline = q.offline
+    ask.skip = q.offline && (p.debug == 4u32 || p.debug == 12u32)
+    // An eye may leave out cascades whose texels are finer than a screen
+    // pixel only when no split seat or render target shares those shadows.
+    if !secondary && !t.preparing_targets && t.common_light.is_empty() && t.seats.active is .None && !ask.skip {
+        let px = p.lens.sight().pixels
+        ask.eye = .Some(SunEye { away: p.lens.eye.distance(ask.center), pixel: [0.0f32, 1.0f32 / px] })
+    }
     let views = t.light.sun.look(ask)
     views.bind(mut f, t.light.sun.side)
+    if q.distant_caster_lod {
+        for layer in 0u64..CASCADE_DISTANT {
+            let k = 2u64 + layer
+            if views.frustums[k].active {
+                views.frustums[k].caster_texels_per_m = t.light.sun.images[1u64].width.to_f32() / CascadePlan.width(layer)
+            }
+        }
+    }
+    let poses_ns = world.profile_clock_ns()
+    let _ = t.step_hair_tying(t.extras.hair.tying_budget)
+    let haze_view = HazeView.new(p.lens.target, p.sky.sun.truncate(), p.lens.eye.distance(p.lens.target), t.air.haze.side)
+    let (lamp_rows, lamp_feats) = t.prepare_frame_lamps(p, aside)
+    if (lamp_feats & FWD_ABSENT_LOCAL_DEPTH) != 0u32 && t.light.lamps.shadows.plan.faces == 0u64 {
+        t.light.lamps.shadows.first_maps(mut k)?
+        let worn = worn_of(t.reads.view_of())
+        t.casters.wear(mut k, t.light, t.frame, t.crowd, worn.view_of())?
+        t.rebind_lamp_resources(mut k)?
+    }
     let moves = !t.scene.is_empty()
+    t.visibility_drawn = false
+    if moves {
+        let active = !how.unseen && q.has(SHADE_VIS_BUFFER) && p.debug != 4u32 && p.debug != 12u32 && !p.inspect_geometry
+        t.scene[0u64].begin_visibility(active, q.has(SHADE_DECALS), p.air, t.extras.decals)
+    }
+    let shadow_primary = !secondary && (t.seats.active ?? 0u64) == 0u64 && t.common_light.is_empty()
+    let shadow_request = shadow_primary && (p.shadow_attribution || p.freeze_shadow_attribution)
+    let shadow_collect = shadow_request && (!p.freeze_shadow_attribution || t.shadow_samples.is_empty())
+    if moves { t.scene[0u64].lists.frame.attribute_sun = shadow_collect }
+    if !t.scenery.props.is_empty() { t.scenery.props[0u64].actors.attribute_sun = shadow_collect }
+    t.scenery.prepare_copies(mut k, p, p.lens.sight_beside(aside), views.frustums, t.light.lamps.shadows.plan.faces > 0u64, q.cascades.pair())?
     // Before the lamps, whose maps depend on what of the models has moved.
     if moves {
+        let bias = live_model_bias(q.offline, p.live, compact, p.cluster_error_scale)
+        let room = dynamic_box_budget(p.still.len(), 0u64)
+        t.scene[0u64].lists.set_model_bias(bias)
+        t.scene[0u64].lists.frame.split_limit = effective_split_limit(room, bias)
+        if !t.scene[0u64].living.is_empty() { t.scene[0u64].living[0u64].light.set_model_bias(room, bias) }
+        t.scene[0u64].lists.frame.haze = .Some(haze_view.frustum)
+        t.scene[0u64].lists.frame.strands = !t.is_hair_tying() && q.has(SHADE_STRANDS)
+        if t.signals.baked { t.follow_bake(mut k,p.sky)? }
         t.light.lamps.shadows.plan.detail = t.scene[0u64].turn(mut k, p, p.lens.sight().clip, !t.smooth.is_temporal())?
-        t.scene[0u64].look(mut k, p, p.lens.sight_beside(aside), views.frustums, t.light.lamps.shadows.plan, t.count, fresh)?
+        if t.extras.lamps.sources is .Some(_) {
+            scene_models_look_with_lamps(mut t.scene[0u64], mut k, p, p.lens.sight_beside(aside), views.frustums, q.cascades, t.light.lamps.shadows.plan, lamp_rows.view_of(), t.count, fresh)?
+        } else {
+            t.scene[0u64].look(mut k, p, p.lens.sight_beside(aside), views.frustums, q.cascades, t.light.lamps.shadows.plan, t.count, fresh)?
+        }
     }
+    let instances_ns = world.profile_clock_ns()
     let e = pe_gpu_abi.CommandEncoder.new()
-    t.air.enter(mut k, mut e, mut f, p, t.light.lamps.cells, t.wear.links.view_of(), t.samplers.smooth, t.count, fresh)?
-    if moves {
-        look_from_lamps(mut k, mut t.light.lamps, mut f, p, t.scene[0u64].lists.keys.view_of(), t.scene[0u64].lists.movers.view_of())?
-    } else {
-        // Everything stands still and is drawn into every map, so the plan need not know what it is.
-        look_from_lamps(mut k, mut t.light.lamps, mut f, p, [], [])?
+    t.restore_view(mut e, turn, fresh)
+    if !secondary {
+        t.air.enter(mut k, mut e, mut f, p, q, t.scene, t.light.lamps.cells, t.wear.links.view_of(), t.samplers.smooth, cloud_turn, fresh)?
+        t.apply_extra_decals(mut k, mut f, p, q)?
+        if moves {
+            let still = t.scene[0u64].lists.keys.clone()
+            let movers = t.scene[0u64].lists.movers.clone()
+            t.commit_frame_lamps(mut k, mut e, mut f, p, q, lamp_rows.view_of(), still.view_of(), movers.view_of())?
+        } else {
+            // Everything stands still and is drawn into every map, so the plan need not know what it is.
+            t.commit_frame_lamps(mut k, mut e, mut f, p, q, lamp_rows.view_of(), [], [])?
+        }
     }
-    t.light.bounced.grids.hurry = how.unseen
-    f.word(OFF_FRAME_SHADING, frame_word_at(f, OFF_FRAME_SHADING) | t.smooth.shading_bit())
+    t.light.bounced.grids.hurry = how.unseen && !t.preparing_targets
+    let flesh = t.compute_flesh_reach(p)
+    t.extras.skin.last_reach = flesh
+    let spread_skin = if t.signals.scatter && q.has(SHADE_SUBSURFACE) && p.debug == 0u32 {
+        f.leave_skin(flesh)
+    } else {
+        f.word(OFF_FRAME_SHADING + 4u64, 0u32)
+        false
+    }
+    if t.extras.screen.programs is .Some(sp) {
+        write_graph_targets(mut f.bytes, sp.graph, t.extras.screen.entities.view_of(), t.extras.screen.moves)
+    }
     let relit = t.lit == 0u32 || p.bounce != t.last.read_word(OFF_FRAME_SETTINGS + 12u64) || light_jumped(f, t.last)
-    if moves && !t.scene[0u64].living.is_empty() { t.scene[0u64].look_around(mut k, mut t.light, mut f, p, relit)? } else { look_around(mut k, mut t.light, mut f, p, relit)? }
+    let traces_on = q.has(SHADE_MESH_TRACING)
+    let follower = (t.seats.active ?? 0u64) > 0u64 || !t.common_light.is_empty()
+    if !t.common_light.is_empty() {
+        f.share_illumination(t.common_light[0u64])
+    } else if follower {
+        f.share_illumination(t.seats.screens[0u64].previous)
+    } else if moves && !t.scene[0u64].living.is_empty() {
+        t.scene[0u64].look_around(mut k, mut t.light, mut f, p, relit, traces_on)?
+    } else {
+        look_around_with_lamps(mut k, mut t.light, mut f, p, lamp_rows.view_of(), relit, traces_on)?
+    }
     // Lamps of a kind that was not there before need their code, and so do banks of fog.
-    let absent = p.lacking()
+    let absent = p.lacking() & ~lamp_feats
     if t.surfaces.absent & ~absent != 0u32 {
         t.surfaces = Surfaces.new(mut k.dev, t.signals, t.module, t.surfaces.absent & absent, t.reads.view_of(), t.crowd)?
     }
-    t.air.reach(mut k, mut f, p.lamps.view_of())?
-    t.look_out(mut k)?
-    let state = t.sun_state()
+    f.light_air(lamp_rows.view_of())
+    f.reach_air(t.air.grid.size[2u64])
+    t.restore_view_air(mut k, mut e, f, turn, fresh)?
+    let state = t.sun_state(p, views.frustums)
+    t.extras.far_field.sun_casters(views, mut state)
     let nothing = [SunCasters { stills: [], movers: [] }, SunCasters { stills: [], movers: [] }]
-    let budget = ShadowBudget.new(.None, .None, p.tier.is_compact(), 0u64, t.light.sun.side)
-    t.light.sun.prepare(mut k, mut f, budget, ask, views, state, if moves { t.scene[0u64].lists.casters } else { nothing })?
+    f.word(OFF_FRAME_MESH + 12u64, q.mesh_visits)
+    f.row(OFF_FRAME_MESH_REACH, pe_math.Vec4.from_array(q.mesh))
+    let budget = t.shadow_budget(p, k)
+    if !t.common_light.is_empty() {
+        f.share_cascades(t.common_light[0u64])
+    } else if follower {
+        f.share_cascades(t.seats.screens[0u64].previous)
+    } else {
+        t.light.sun.prepare(mut k, mut f, budget, ask, views, state, if moves { t.scene[0u64].lists.casters } else { nothing })?
+    }
+    t.scenery.send_copies(mut k, t.light.sun.actions, state.wind)?
+    if !secondary {
+        let _ = t.prepare_haze_atlas(mut k, mut f, haze_view)?
+        t.look_out(mut k)?
+    }
     if moves {
         t.scene[0u64].send(mut k, t.light, state)?
         t.scene[0u64].bind(mut k, t.signals, t.module, absent, t.frame, t.solid.0, t.casters, t.light, t.reads.view_of())?
-        t.scene[0u64].dress(mut k, t.light, MaterialSurroundings { signals: t.signals, module: t.module, absent: t.surfaces.absent, size: t.drawn, depth: t.canvas.depth, reads: t.reads.clone() })?
+        t.scene[0u64].dress(mut k, t.light, MaterialSurroundings { ids, signals: t.signals, module: t.module, absent: t.surfaces.absent, size: t.drawn, depth: t.canvas.depth, reads: t.reads.clone() })?
+        t.prepare_haze_materials(mut k)?
+    }
+    if t.atlas is .Some(a) {
+        let mask = a.populated | (a.changed << 16u32)
+        if t.target_plan is .Some(plan) {
+            f.enter_target(t.common_light[0u64], plan, mask, t.settled)
+        } else { f.words(OFF_FRAME_RTT, [0u32, mask, 0u32, 0u32]) }
     }
     k.dev.queue_write_buffer(t.frame, 0u32, f.bytes.view_of())?
+    if shadow_primary {
+        if !shadow_request || shadow_collect { t.shadow_samples.clear() }
+        if shadow_collect {
+            t.scenery.index_shadow_ground(p)
+            let sample = t.collect_shadows(p, state.wind)
+            t.shadow_samples.push(move sample)
+        }
+        if !t.shadow_samples.is_empty() { t.shadow_samples[0u64].frozen = p.freeze_shadow_attribution }
+    }
+    t.prepare_far_field_frame(mut k, f)?
+    if !secondary {
+        t.cpu_ms = [
+            (poses_ns - prepare_ns).to_f32() / 1.0e6f32,
+            (instances_ns - poses_ns).to_f32() / 1.0e6f32,
+            (world.profile_clock_ns() - instances_ns).to_f32() / 1.0e6f32,
+        ]
+    }
 
-    t.air.record_sky(mut e, f)
+    // Stage 0: PreCompute (plugin compute + storm clouds)
+    t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.PreCompute.ordinal()
+    on_stage(.PreCompute, t.make_stage_ctx(.PreCompute, t.canvas.painted, t.canvas.color, t.drawn, turn), mut e)
+    if !secondary && t.extras.storm.active {
+        if t.extras.storm.programs is .Some(sp) {
+            let taken_st = std.mem.replace(mut t.extras.storm.storm, Option<Storm>.None)
+            if taken_st is .Some(st) {
+                st.record_clouds(mut e, sp, t.extras.plugin_group)
+                t.extras.storm.storm = .Some(move st)
+                t.extras.last_passes.push("storm clouds")
+                t.journal.add(.Plugin(GRAPH_STORM, .PreCompute))
+            }
+        }
+    }
+    // Stage 1: VertexDeform (cloth/hair/morph compute plugins)
+    t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.VertexDeform.ordinal()
+    on_stage(.VertexDeform, t.make_stage_ctx(.VertexDeform, t.canvas.painted, t.canvas.color, t.drawn, turn), mut e)
+
+    if !secondary {
+        let before_sky = e.stream.compute_dispatches
+        t.air.record_sky(mut e, f)
+        if e.stream.compute_dispatches != before_sky { t.journal.add(.CloudShadow) }
+        let before_haze = e.stream.cmd_count
+        t.record_haze(mut e, f)
+        if e.stream.cmd_count != before_haze { t.journal.add(.HazeShadow) }
+    }
+    if t.preparing_targets {
+        draw_shadows(mut t.light, t.casters, t.scenery, t.crowd, t.scene.view_of(), t.extras.far_field, state.wind, mut e)
+        t.light.bounced.record(mut k.dev, mut e, t.bounce)?
+        t.last = move f
+        return k.submit(e)?
+    }
     // The depth of the last picture tells what probably shows, and that of what was drawn then what else
     // does. The maps of shadows fit between the two.
-    if moves { t.scene[0u64].cull(mut k, mut e, t.frame, t.air.hidden(), false)? }
-    t.draw_depth(mut e)
-    if moves { t.scene[0u64].note(mut e, false) }
-    draw_shadows(mut t.light, t.casters, t.scenery, t.crowd, t.scene.view_of(), mut e)
-    t.air.record_hidden(mut e)
-    if moves {
-        t.scene[0u64].cull(mut k, mut e, t.frame, t.air.hidden(), true)?
-        t.scene[0u64].ask(mut e)
-        t.draw_late(mut e)
-        t.scene[0u64].write_surfaces(mut e, t.canvas.depth)
+    let before_cull = e.stream.compute_dispatches
+    if moves { t.scene[0u64].cull(mut k, mut e, t.frame, t.air.hidden(), false, !ids && p.cluster_depth)? }
+    if !t.scenery.order.is_empty() { t.scenery.order[0u64].encode(mut k, mut e, t.frame, t.air.pyramid.fine)? }
+    t.scenery.refine(mut k, mut e, t.frame, t.air.hidden(), false, !ids && p.cluster_depth)?
+    if e.stream.compute_dispatches != before_cull { t.journal.add(.Visibility) }
+    if !ids { t.draw_depth(mut e); t.journal.add(.Depth) }
+    if moves && !ids { t.scene[0u64].note(mut e, false) }
+    // Stage 2: PreShadow
+    t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.PreShadow.ordinal()
+    on_stage(.PreShadow, t.make_stage_ctx(.PreShadow, t.canvas.painted, t.canvas.color, t.drawn, turn), mut e)
+    if !follower { draw_shadows(mut t.light, t.casters, t.scenery, t.crowd, t.scene.view_of(), t.extras.far_field, state.wind, mut e) }
+    if !follower { t.journal.shadows(t.light) }
+    if !ids {
+        t.air.record_hidden(mut e)
+        t.journal.add(.Refine)
+        t.scenery.refine(mut k, mut e, t.frame, t.air.hidden(), true, p.cluster_depth)?
     }
-    t.light.bounced.record(mut k.dev, mut e, t.bounce)?
+    if moves && !ids {
+        t.scene[0u64].cull(mut k, mut e, t.frame, t.air.hidden(), true, p.cluster_depth)?
+        t.scene[0u64].ask(mut e)
+        t.record_visibility(mut k, mut e)?
+        if t.visibility_drawn { t.journal.add(.VisRaster) }
+        t.draw_late(mut e)
+        let before_custom = e.stream.cmd_count
+        t.scene[0u64].write_surfaces(mut e, t.canvas.depth)
+        if before_custom != e.stream.cmd_count { t.journal.add(.CustomGbuf) }
+    }
+    if !follower {
+        let before_light = e.stream.compute_dispatches
+        t.light.bounced.record(mut k.dev, mut e, t.bounce)?
+        if before_light != e.stream.compute_dispatches { t.journal.add(.Bounce) }
+    }
+    t.extras.last_quality = q
+    t.extras.last_sun_near = ask.near_width
     if how.unseen {
+        t.extras.last_glossy_drawn = false
         t.last = move f
         t.lit = t.lit.saturating_add(1u32)
         return k.submit(e)?
     }
-    if moves { t.scene[0u64].light_surfaces(mut e, t.canvas.depth) }
-    t.air.record_air(mut e, f, turn)
-    t.forward(mut e)
-    if t.smooth.is_temporal() { t.finish.glow(mut k, mut e, f, turn, if t.particles.is_empty() { .None } else { t.particles[0u64].shown_before() })? }
+    if moves && !ids { t.scene[0u64].light_surfaces(mut e, t.canvas.depth) }
+    if !secondary {
+        t.air.record_air(mut e, f, turn)
+        if f.has_air() { t.journal.add(.Volume) }
+        t.keep_view_air(mut e, f, turn)
+    }
+    if ids { t.draw_ids(mut k, mut e)? } else { t.forward_with_stage(mut e, turn, on_stage) }
+    t.journal.add(.Forward)
+    if !secondary && t.feedback_view is .Some(fb) {
+        if t.wear.has_tiles() { t.wear.tiles.encode(mut k, mut e, fb, t.drawn)? }
+    }
+    let before_glow = e.stream.cmd_count
+    if !q.offline && !secondary && t.smooth.is_temporal() { t.finish.glow(mut k, mut e, f, turn, if t.particles.is_empty() { .None } else { t.particles[0u64].shown_before() })? }
+    if before_glow != e.stream.cmd_count { t.journal.add(.Glow) }
+    let before_glossy = e.stream.cmd_count
     if glossy { if t.glossy is .Some(both) { both.1.record(mut e, both.0, turn, t.canvas.color) } }
-    t.draw_clear(mut k, mut e, absent)?
+    // Light spreads under skin before anything see-through draws over it and before glass copies the scene.
+    if before_glossy != e.stream.cmd_count { t.journal.add(.Glossy) }
+    let before_skin = e.stream.cmd_count
+    t.record_skin_diffusion(mut k, mut e, spread_skin)?
+    if before_skin != e.stream.cmd_count { t.journal.add(.Subsurface) }
+    if ids { t.glass.rest(mut e) } else { t.draw_clear(mut k, mut e, absent, q.has(SHADE_REFRACTION))? }
     t.contact.record(mut e)
-    if t.near is .Some(near) && frame_word_at(f, OFF_FRAME_SETTINGS + 12u64) != 3u32 { near.record(mut e, turn) }
+    t.journal.add(.Occlusion)
+    if !secondary && t.near is .Some(near) && frame_word_at(f, OFF_FRAME_SETTINGS + 12u64) != 3u32 && p.debug == 0u32 { near.record(mut e, turn) }
+    let before_clouds = e.stream.compute_dispatches
     t.air.record_clouds(mut e, f, turn)
+    if before_clouds != e.stream.compute_dispatches { t.journal.add(.Clouds) }
     // Those that bounce look for the ground in the depth of this picture.
     let flies = !t.particles.is_empty()
-    if flies { t.particles[0u64].move_all(mut k, mut e)? }
-    let apart = t.smooth.is_temporal()
+    let before_particles = e.stream.compute_dispatches
+    if flies {
+        if secondary { t.rebind_particles(mut k)? }
+        if secondary || (t.seats.active ?? 0u64) > 0u64 {
+            t.particles[0u64].draw_again(mut k, mut e)?
+        } else { t.particles[0u64].move_all(mut k, mut e)? }
+    }
+    if before_particles != e.stream.compute_dispatches { t.journal.add(.Particles) }
+    let apart = !q.offline && t.smooth.is_temporal() && !secondary
     let (compose, joined, joined_more) = t.compose
+    t.journal.add(.Compose)
     e.begin_wide_pass("contact, atmosphere, water and particles", [pe_gpu_abi.PassColor { view: t.canvas.composed.id }], .None, pe_gpu_abi.PassExtra {})
     e.set_render_pipeline(compose)
     e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, joined[turn], [])
     e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, joined_more, [])
     e.draw(3u32, 1u32, 0u32, 0u32)
+    if !secondary { t.record_path_picture_overlay(mut e) }
     if !apart && flies && t.particles[0u64].card.any() { t.particles[0u64].draw_within(mut e) }
     e.end_render_pass()
+
+    let comp_img = match t.extras.storm.composed_img { .Some(pair) => pair.0, .None => t.canvas.composed_image }
+    // Stage 4: SkyAndAtmosphere (storm clouds/sky resolve + atmosphere plugins)
+    if !secondary && t.extras.storm.active {
+        if t.extras.storm.programs is .Some(sp) {
+            if t.extras.storm.storm is .Some(st) {
+                if t.extras.storm.composed_img is .Some(pair) {
+                    st.record_sky(mut e, sp, t.extras.plugin_group, pair)
+                    t.extras.last_passes.push("storm sky")
+                    t.journal.add(.Plugin(GRAPH_STORM, .SkyAndAtmosphere))
+                }
+            }
+        }
+    }
+    t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.SkyAndAtmosphere.ordinal()
+    on_stage(.SkyAndAtmosphere, t.make_stage_ctx(.SkyAndAtmosphere, comp_img, t.canvas.composed, t.drawn, turn), mut e)
+
+    // Stage 5: Water (e.g. `pe-ocean` surface & underwater over composed linear HDR)
+    t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.Water.ordinal()
+    on_stage(.Water, t.make_stage_ctx(.Water, comp_img, t.canvas.composed, t.drawn, turn), mut e)
+
+    // Stage 6: Translucent (storm rain/snow/lightning drops + translucent plugins)
+    if !secondary && t.extras.storm.active {
+        if t.extras.storm.programs is .Some(sp) {
+            if t.extras.storm.storm is .Some(st) {
+                if t.extras.storm.composed_img is .Some(pair) {
+                    st.record_drops(mut e, sp, t.extras.plugin_group, pair, t.canvas.motion)
+                    t.extras.last_passes.push("storm drops")
+                    t.journal.add(.Plugin(GRAPH_STORM, .Translucent))
+                }
+            }
+        }
+    }
+    t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.Translucent.ordinal()
+    on_stage(.Translucent, t.make_stage_ctx(.Translucent, comp_img, t.canvas.composed, t.drawn, turn), mut e)
+
+    if t.target_plan is .Some(plan) && t.atlas is .Some(a) {
+        if plan.taa {
+            cover(mut e, "secondary temporal", t.together.0, [t.together.1[turn]], t.canvas.history[turn])
+        }
+        a.resolve(mut e, plan, turn)
+        t.last = move f
+        t.settled = t.settled.saturating_add(1u32)
+        return k.submit(e)?
+    }
+
+    // Stage 7: PostLinear + Custom Whole-Picture Screen Programs (`screen_programs.blood`)
+    t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.PostLinear.ordinal()
+    on_stage(.PostLinear, t.make_stage_ctx(.PostLinear, comp_img, t.canvas.composed, t.drawn, turn), mut e)
+    if t.extras.screen.programs is .Some(sp) {
+        sp.record(mut e)
+        if !sp.over_budget() { for i in 0u64..sp.graph.passes.len() { t.journal.add(.Program(i.to_u32())) } }
+        if !sp.over_budget() && !sp.graph.passes.is_empty() { t.extras.last_passes.push("screen programs") }
+    }
+
     let laid = false
     if apart && flies { laid = t.particles[0u64].draw_apart(mut k, mut e, t.drawn, t.shown, t.under, turn)? }
-    if apart {
+    if laid { t.journal.add(.ParticleLayer) }
+    if t.record_path_resolve(mut e, t.canvas.history[turn]) {
+        t.journal.add(.PathResolve)
+        // Traced picture copies directly without real-time temporal smearing.
+    } else if apart {
         let (together, history) = t.together
+        t.journal.add(.Temporal)
         cover(mut e, "motion reprojection and upscale", together, [history[turn]], t.canvas.history[turn])
     } else {
         let (alone, group) = t.alone
+        t.journal.add(.Spatial)
         cover(mut e, "spatial resolve", alone, [group], t.canvas.history[turn])
     }
-    if laid && t.finish.is_done(f) {
+    // Stage 8: Overlay (resolved HDR overlays before grading/present)
+    t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.Overlay.ordinal()
+    on_stage(.Overlay, t.make_stage_ctx(.Overlay, t.canvas.picture, t.canvas.history[turn], t.shown, turn), mut e)
+    if q.offline && !how.read {
+        // The shutter samples the reconstructed HDR image, without display
+        // grading or acquisition of a swapchain image.
+        t.last_shown_turn = if laid { t.particles[0u64].lay(mut e, turn) } else { turn }
+        if laid { t.journal.add(.ParticleOverlay) }
+    } else if laid && t.finish.is_done(f) && !t.present_to_swapchain && t.seats.active is .None {
+        t.last_shown_turn = turn
         t.particles[0u64].present(mut e, t.canvas.shown.id, turn)
+        t.journal.add(.PresentAloft)
     } else {
         // Whatever still changes the picture changes the particles in it too.
         let from = if laid { t.particles[0u64].lay(mut e, turn) } else { turn }
-        t.finish.record(mut k, mut e, f, from, t.canvas.shown)?
+        t.last_shown_turn = from
+        if laid { t.journal.add(.ParticleOverlay) }
+        if f.row_at(OFF_FRAME_DISPLAY + 48u64).z > 0.0f32 && !t.finish.bloom.ready { t.journal.add(.Bloom) }
+        t.journal.add(.Present)
+        let target_view = if t.present_to_swapchain {
+            pe_gpu_abi.ImageView { id: 0u32, lease: t.canvas.shown.lease }
+        } else {
+            t.picture_view()
+        }
+        if t.seats.active is .Some(i) {
+            t.finish.record_port(mut k, mut e, f, from, target_view, .Some(t.seats.screens[i].size.port), i > 0u64)?
+        } else {
+            t.finish.record(mut k, mut e, f, from, target_view)?
+        }
     }
+    t.keep_view(mut e)
     if how.read { t.read(mut k, mut e)? }
+    if t.extras.path.armed { t.extras.path.armed_drawn = true }
+    t.extras.last_quality = q
+    t.extras.last_glossy_drawn = glossy
+    t.extras.last_sun_near = ask.near_width
     t.last = move f
     t.settled += 1u32
     t.lit = t.lit.saturating_add(1u32)
     k.submit(e)?
 }
 
+/// Same as `look_around` using explicit active lamp rows (e.g. from `SceneLamps`).
+priv fn look_around_with_lamps(mut k: Keeper, mut light: Light, mut f: FrameBlock, p: Picture, rows: [art.RadianceLight], fresh: bool, traces: bool) fails { pe_gpu_abi.AbiError } {
+    light.traced.follow(mut k.dev, light.bounced.card.rows, p.models.placed.view_of())?
+    let others = light.traced.enter(mut f, traces)
+    light.boxes.begin()
+    for i in 0u64..p.models.placed.len() {
+        let one = p.models.placed[i]
+        let covered = traces && light.traced.covers(i)
+        match one.piece {
+            .Some(n) => light.boxes.put(one, p.models.pieces[n.to_u64()], covered)
+            .None => light.boxes.put(one, light.shapes[one.mesh.to_u64()], covered)
+        }
+    }
+    light.boxes.settle()
+    light.bounced.follow(mut k, mut f, light.lamps.cells, BounceAsk { focus: p.lens.light_focus(), receiver: p.lens.probe_target, fresh, others, film: p.lens.rays }, p.terrain, p.ground(), light.boxes, p.extra_boxes.view_of(), rows)?
+}
+
 /// Whether bounced light would still change with another unseen picture after the last one.
 pub fn Painter.light_settling(t: Painter) -> bool { t.light.bounced.grids.settling() }
 
-priv fn draw_shadows(mut light: Light, casters: ShadowCast, scenery: Scenery, crowd: Crowd, scene: [SceneModels], mut e: pe_gpu_abi.CommandEncoder) {
+priv fn draw_shadows(mut light: Light, casters: ShadowCast, scenery: Scenery, crowd: Crowd, scene: [SceneModels], far: FarField, wind: [bool; 5], mut e: pe_gpu_abi.CommandEncoder) {
     light.sun.record(mut e, { mut e: pe_gpu_abi.CommandEncoder, c: u64, which: SunDraw =>
         let of = if c == 1u64 { 1u64 } else { 0u64 }
         // Wind turns the ground into something that moves.
-        let sways = !scene.is_empty() && scene[0u64].wind[c]
-        if which == .All || (which == .Moving) == sways { casters.draw_ground(mut e, of, casters.sun[c], scenery) }
+        let sways = wind[c]
+        if which == .All || (which == .Moving) == sways { casters.draw_ground(mut e, of, casters.sun[c], scenery, .Some(c)) }
         if which != .Moving { casters.draw_crowd(mut e, of, casters.sun[c], crowd) }
         if !scene.is_empty() { scene[0u64].cast_sun(mut e, casters, c, which) }
+        far.cast_sun(mut e, c, which)
     })
     light.lamps.shadows.record(mut e, { mut e: pe_gpu_abi.CommandEncoder, face: LampDraw, which: SunDraw =>
         if which != .Moving {
@@ -452,11 +894,13 @@ priv fn draw_shadows(mut light: Light, casters: ShadowCast, scenery: Scenery, cr
 }
 
 /// What throws a shadow, and whether the maps of the sun may keep its depth.
-priv fn Painter.sun_state(t: Painter) -> SunState {
-    if t.scene.is_empty() { return SunState { static_counts: [(t.scenery.casts.len() + t.crowd.casts.len()).to_u32(); 5] } }
+priv fn Painter.sun_state(t: Painter, p: Picture, maps: [OrthoFrustum; 5]) -> SunState {
     let indices = 0u32
     for i in 0u64..t.scenery.casts.len() { indices += t.scenery.casts[i][1u64] }
-    t.scene[0u64].lists.sun_state(OtherCasters { meshes: indices })
+    let others = if !t.scenery.props.is_empty() { t.scenery.props[0u64].actors.casters(indices) } else { OtherCasters { meshes: indices } }
+    if !t.scene.is_empty() { return t.scene[0u64].lists.sun_state(others) }
+    let initial = SunState { static_counts: [t.crowd.casts.len().to_u32(); 5] }
+    others.sun_state(initial, maps, false, p.now.weather.x, p.lens.seconds)
 }
 
 /// Binds the images of the sky, the shadow of clouds and the clouds again, if one is another one.
@@ -477,10 +921,32 @@ priv fn Painter.look_out(mut t: Painter, mut k: Keeper) fails { KeepError, Shade
         let (programs, made) = both
         t.glossy = .Some((programs, made.lit_by(mut k, programs, o.seen_in(t.glossy_reads.view_of()).view_of())?))
     }
+    if !t.air.clouds.is_empty() {
+        let of = CloudInputs { frame: t.frame, clear: o.background, tile: t.samplers.tile }
+        t.air.store.rebind(mut k, t.air.clouds[0u64].programs, of)?
+    }
+    t.rebind_plugin_frame(mut k)?
+}
+
+priv fn Painter.depth_targets(t: Painter, keep_tags: bool) -> Vec<pe_gpu_abi.PassColor> {
+    let out = Vec.new<pe_gpu_abi.PassColor>()
+    let has_tags = t.signals.ids || t.signals.material_ids || t.signals.feedback
+    if !has_tags { return out }
+    let c = t.canvas
+    out.push(pe_gpu_abi.PassColor { view: c.color.id })
+    out.push(pe_gpu_abi.PassColor { view: c.motion.id })
+    let formats = t.signals.formats()
+    for i in 0u64..c.more.len() {
+        let is_tag = formats[i + 2u64] == pe_gpu_abi.FMT_R32UINT
+        let load = if keep_tags && is_tag { pe_gpu_abi.LOAD_KEEP } else { pe_gpu_abi.LOAD_CLEAR }
+        out.push(pe_gpu_abi.PassColor { view: c.more[i].id, load })
+    }
+    out
 }
 
 priv fn Painter.draw_depth(t: Painter, mut e: pe_gpu_abi.CommandEncoder) {
-    e.begin_wide_pass("depth prepass", [], .Some(pe_gpu_abi.PassDepth { view: t.canvas.depth.id }), pe_gpu_abi.PassExtra {})
+    let into = t.depth_targets(false)
+    e.begin_wide_pass("depth prepass", into.view_of(), .Some(pe_gpu_abi.PassDepth { view: t.canvas.depth.id }), pe_gpu_abi.PassExtra {})
     let (coverage, coverage_group) = t.coverage
     let (solid, solid_group) = t.solid
     t.scenery.draw(mut e, coverage, coverage_group, t.scenery.runs.view_of())
@@ -494,17 +960,28 @@ priv fn Painter.draw_depth(t: Painter, mut e: pe_gpu_abi.CommandEncoder) {
 priv fn Painter.draw_late(t: Painter, mut e: pe_gpu_abi.CommandEncoder) {
     let late = t.scene[0u64].has_late()
     if late {
-        e.begin_wide_pass("depth of late pieces", [], .Some(pe_gpu_abi.PassDepth { view: t.canvas.depth.id, load: pe_gpu_abi.LOAD_KEEP }), pe_gpu_abi.PassExtra {})
+        let into = t.depth_targets(true)
+        e.begin_wide_pass("depth of late pieces", into.view_of(), .Some(pe_gpu_abi.PassDepth { view: t.canvas.depth.id, load: pe_gpu_abi.LOAD_KEEP }), pe_gpu_abi.PassExtra {})
         t.scene[0u64].draw_depth(mut e, t.solid.0, .Late)
         e.end_render_pass()
     }
     if late || t.scene[0u64].has_late_clumps() { t.scene[0u64].note(mut e, true) }
 }
 
-priv fn Painter.forward(t: Painter, mut e: pe_gpu_abi.CommandEncoder) {
+priv fn Painter.forward_with_stage(
+    mut t: Painter,
+    mut e: pe_gpu_abi.CommandEncoder,
+    turn: u64,
+    on_stage: |pe_plugin.RenderStage, PainterStageCtx, mut pe_gpu_abi.CommandEncoder| -> (),
+) {
     let c = t.canvas
+    let formats = t.signals.formats()
     let into: Vec<pe_gpu_abi.PassColor> = [pe_gpu_abi.PassColor { view: c.color.id }, pe_gpu_abi.PassColor { view: c.motion.id }]
-    for i in 0u64..c.more.len() { into.push(pe_gpu_abi.PassColor { view: c.more[i].id }) }
+    for i in 0u64..c.more.len() {
+        let is_tag = formats[i + 2u64] == pe_gpu_abi.FMT_R32UINT
+        let load = if is_tag { pe_gpu_abi.LOAD_KEEP } else { pe_gpu_abi.LOAD_CLEAR }
+        into.push(pe_gpu_abi.PassColor { view: c.more[i].id, load })
+    }
     e.begin_wide_pass("sky and forward", into.view_of(), .Some(pe_gpu_abi.PassDepth { view: c.depth.id, load: pe_gpu_abi.LOAD_KEEP }), pe_gpu_abi.PassExtra {})
     t.scenery.draw(mut e, t.surfaces.scenery, t.surfaces.scenery_group, t.scenery.runs.view_of())
     for i in 0u64..t.surfaces.models.len() {
@@ -512,36 +989,441 @@ priv fn Painter.forward(t: Painter, mut e: pe_gpu_abi.CommandEncoder) {
         t.crowd.draw(mut e, pipeline, group, t.crowd.draws.view_of(), |r: Run| r.program == program)
     }
     if !t.scene.is_empty() { t.scene[0u64].draw_lit(mut e) }
+    t.resolve_visibility(mut e)
+    t.draw_far_field(mut e)
     let (sky, sky_group) = t.sky
     e.set_render_pipeline(sky)
     e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, sky_group, [])
     e.draw(3u32, 1u32, 0u32, 0u32)
     e.end_render_pass()
+    // Stage 3: Opaque plugin passes rendered into color/motion/depth before glossy/skin/transparent
+    t.extras.last_stage_mask |= 1u32 << pe_plugin.RenderStage.Opaque.ordinal()
+    on_stage(.Opaque, t.make_stage_ctx(.Opaque, c.painted, c.color, t.drawn, turn), mut e)
 }
 
-priv fn Painter.read(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder) fails { KeepError, pe_gpu_abi.AbiError } {
-    let (width, height) = (t.shown[0u64], t.shown[1u64])
+fn Painter.read(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder) fails { KeepError, pe_gpu_abi.AbiError } {
+    let (image, image_size) = match t.seats.output {
+        .Some((img, _)) => (img, t.seats.display)
+        .None => (t.canvas.picture, t.shown)
+    }
+    let (width, height) = (image_size[0u64], image_size[1u64])
     let row_bytes = (width * 4u32 + 255u32) / 256u32 * 256u32
     let size = row_bytes.to_u64() * height.to_u64()
     if t.pixels is .None { t.pixels = .Some(k.buffer(.Rest, "picture pixels", size, gpu.BUF_MAP_READ)?) }
     let .Some(pixels) = t.pixels else { return }
     e.copy_image(
-        .Image { image: t.canvas.picture.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+        .Image { image: image.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
         .Texels { buffer: pixels.id, offset: 0u32, row_bytes, rows: height },
         [width, height, 1u32],
     )
     e.request_readback(PICTURE_READBACK, pixels, 0u32, size.to_u32())
 }
 
+/// Live memory-pool & virtual-texture telemetry snapshot from `Painter` (`pools_report` / `tiles.report`).
+@derive(Copy, Eq, Show)
+pub struct PainterPoolReport {
+    pub tiles_bytes: u64 = 0u64
+    pub arrays_bytes: u64 = 0u64
+    pub base_bytes: u64 = 0u64
+    pub texture_evictions: u64 = 0u64
+    pub texture_below: u64 = 0u64
+    pub geometry_used: u64 = 0u64
+    pub geometry_allocated: u64 = 0u64
+    pub geometry_evictions: u64 = 0u64
+    pub geometry_deferred: u64 = 0u64
+    pub geometry_resizes: u64 = 0u64
+    pub shadows_used: u64 = 0u64
+    pub shadows_live: u64 = 0u64
+    pub shadows_copies: u64 = 0u64
+    pub shadows_evictions: u64 = 0u64
+    pub other_used: u64 = 0u64
+    pub total_bytes: u64 = 0u64
+    pub vt: VirtualTileReport = VirtualTileReport {}
+}
+
+/// Reads live memory pool accounting and virtual texture telemetry from the painter & keeper.
+pub fn Painter.pool_report(t: Painter, k: Keeper) -> PainterPoolReport {
+    let tiles_bytes = t.wear.tiles_bytes()
+    let arrays_bytes = t.wear.finer_bytes()
+    let held = tiles_bytes + arrays_bytes
+    let geo_used = 0u64
+    let geo_alloc = 0u64
+    let geo_ev = 0u64
+    let geo_def = 0u64
+    let geo_res = 0u64
+    if !t.scene.is_empty() && !t.scene[0u64].pages.is_empty() {
+        let p: view PagePool = t.scene[0u64].pages[0u64].pages.pool
+        geo_used = p.used()
+        geo_alloc = p.bytes()
+        geo_ev = p.evictions
+        geo_def = p.deferred
+        geo_res = p.resizes
+    }
+    let shadows_used = k.bytes[2u64]
+    let total = k.total()
+    let other_used = std.u64.saturating_sub(total, held + geo_alloc + shadows_used)
+    let vt = t.wear.tiles.report()
+    vt.feedback = t.signals.feedback || !vt.enabled
+    PainterPoolReport {
+        tiles_bytes
+        arrays_bytes
+        base_bytes: t.wear.base_bytes
+        texture_evictions: t.wear.pool_evictions()
+        texture_below: t.wear.pool_below()
+        geometry_used: geo_used
+        geometry_allocated: geo_alloc
+        geometry_evictions: geo_ev
+        geometry_deferred: geo_def
+        geometry_resizes: geo_res
+        shadows_used
+        shadows_live: std.u64.saturating_sub(shadows_used, t.light.sun.static_bytes())
+        shadows_copies: t.light.sun.static_bytes()
+        shadows_evictions: t.light.sun.policy.evictions
+        other_used
+        total_bytes: total
+        vt
+    }
+}
+
+/// Resizes texture, virtual tile cache, and geometry pools to match `next` budgets (e.g. on
+/// OS graphics-memory pressure or recovery), rebinding any replaced GPU views immediately.
+pub fn Painter.resize_pools(
+    mut t: Painter,
+    mut k: Keeper,
+    layers: [art.MaterialLayer],
+    next: RenderBudgets,
+    card: Option<GpuCard>,
+) -> Result<bool, str> {
+    let hardware_card = k.limits.card
+    let next_limits = PoolLimits.of(next, card)
+    k.limits = PoolLimits { card: std.num.max(hardware_card, next_limits.card), ..next_limits }
+    if !t.scene.is_empty() && !t.scene[0u64].pages.is_empty() {
+        t.scene[0u64].pages[0u64].pages.pool.retarget(next.geometry_budget)
+    }
+    let changed = t.wear.resize(mut k, layers, TextureRoom.of(k.limits, next.tier)) catch {
+        KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
+        KeepError.Format { label, format } => return .Err("${label} has the format ${format}, whose size nobody entered")
+        e => return .Err("pool resize failed: ${e}")
+    }
+    if t.wear.take_rebind() {
+        t.wear_again(mut k) catch {
+            ShaderError.Mark { mark, found } => return .Err("the shader holds the mark ${mark} ${found} times")
+            e => return .Err("pool rebind failed: ${e}")
+        }
+    }
+    .Ok(changed)
+}
+
+/// Selects the resolve anti-aliasing mode for subsequent frames without recreating steady scene state.
+pub fn Painter.set_anti_aliasing(mut t: Painter, smooth: AntiAliasing) {
+    if t.smooth != smooth {
+        t.smooth = smooth
+        t.settled = 0u32
+        for i in 0u64..t.seats.screens.len() { t.seats.screens[i].generation = 0u32 }
+    }
+}
+
+/// Recreates only screen-sized targets and dependent bind groups for `(drawn, shown)` — matching
+/// `origin/main:crates/render/src/render.rs::Renderer::resize` (`Targets::new` + `self.generation = 0`).
+/// Preserves `light` (`BouncedLight` DDGI probes, `TracedScene` BVH, `SunShadows`, `LampLight`, `Sky`),
+/// `lit`, `count`, `scenery`, `crowd`, `wear`, `scene`, `frame`, `finish.of.exposure`, `present_to_swapchain`,
+/// and `surface_white` intact while retiring all old screen-sized GPU targets via `Keeper`.
+pub fn Painter.resize_targets(mut t: Painter, mut k: Keeper, drawn_in: [u32; 2], shown_in: [u32; 2]) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    let drawn = [std.num.max(drawn_in[0u64], 1u32), std.num.max(drawn_in[1u64], 1u32)]
+    let shown = [std.num.max(shown_in[0u64], 1u32), std.num.max(shown_in[1u64], 1u32)]
+    if t.drawn == drawn && t.shown == shown { return }
+    if t.drawn != drawn { t.release_visibility(mut k) }
+
+    t.release_hdr_region_readback(mut k)
+    if t.pixels is .Some(buf) {
+        k.release_buffer(.Rest, buf)
+        t.pixels = .None
+    }
+
+    let (old_drawn, old_shown) = (t.drawn, t.shown)
+    let (width, height) = (drawn[0u64], drawn[1u64])
+    let next_canvas = Canvas.new(mut k, t.signals, width, height, shown)?
+    if t.extras.storm.composed_img is .Some((old_img, old_view)) {
+        let pair = k.seen(.Rest, "composed for storm", pe_gpu_abi.ImageDesc {
+            width, height, format: HDR, usage: DRAWN | gpu.TEX_COPY_SRC
+        }, pe_gpu_abi.VIEW_2D)?
+        k.let_go([old_view.lease])
+        k.release(.Rest, old_img)
+        t.extras.storm.composed_img = .Some(pair)
+        next_canvas.composed = pair.1
+    }
+
+    let sv = signal_views(t.signals, next_canvas, t.blank)
+    let old_canvas = std.mem.replace(mut t.canvas, move next_canvas)
+    t.drawn = drawn
+    t.shown = shown
+    t.journal.order.clear()
+    t.settled = 0u32
+    t.last_shown_turn = 0u64
+    t.feedback_view = sv.feedback
+
+    t.air.resize(mut k, drawn, t.canvas.depth, t.samplers.smooth) catch {
+        e => { old_canvas.leave(mut k); fail e }
+    }
+    t.outlook = t.air.outlook()
+
+    t.contact.resize(mut k, width, height, [
+        whole(0u32, t.frame), view(2u32, t.canvas.motion), view(3u32, t.canvas.depth), view(8u32, t.light.sun.pair), sampler(34u32, t.samplers.nearer),
+    ]) catch {
+        e => { old_canvas.leave(mut k); fail e }
+    }
+
+    let near_seen = t.blank.flat
+    if std.mem.replace(mut t.near, Option<NearLight>.None) is .Some(near_in) {
+        let near = move near_in
+        near.resize(mut k, width, height, NearLightInputs {
+            frame: t.frame, color: t.canvas.color, motion: t.canvas.motion, depth: t.canvas.depth,
+            indirect: sv.indirect, history: t.canvas.history, between: t.samplers.smooth,
+        }) catch {
+            e => { t.near = .Some(move near); old_canvas.leave(mut k); fail e }
+        }
+        near_seen = near.seen
+        t.near = .Some(move near)
+    }
+
+    if std.mem.replace(mut t.glossy, Option<(GlossyPrograms, Glossy)>.None) is .Some((programs, old_glossy)) {
+        let kept = t.signals.kept() ?? Kept.Apart
+        let glossy_sep = if kept == .LightInSkin { sv.skin ?? t.blank.flat } else { sv.indirect }
+        let made = Glossy.new(mut k, programs, width, height, GlossyInputs {
+            frame: t.frame, depth: t.canvas.depth, color: t.canvas.color, motion: t.canvas.motion,
+            notes: sv.glossy_notes, separated: glossy_sep, between: t.samplers.smooth,
+        }, t.outlook.seen_in(t.glossy_reads.view_of()).view_of()) catch {
+            e => { t.glossy = .Some((programs, move old_glossy)); old_canvas.leave(mut k); fail e }
+        }
+        old_glossy.leave(mut k)
+        t.glossy = .Some((programs, move made))
+    }
+
+    t.extras.clear.release_targets(mut k)
+    t.extras.clear.ensure_scene(mut k)?
+    t.glass.release_targets(mut k)
+    t.veil = t.blank.flat
+
+    for i in 0u64..t.compose_reads.len() {
+        let b = t.compose_reads[i].binding
+        if b == 1u32 { t.compose_reads[i] = view(1u32, t.canvas.color) }
+        else if b == 2u32 { t.compose_reads[i] = view(2u32, t.canvas.motion) }
+        else if b == 3u32 { t.compose_reads[i] = view(3u32, t.canvas.depth) }
+        else if b == 7u32 { t.compose_reads[i] = view(7u32, t.contact.seen) }
+    }
+    let next_compose_groups = composing(mut k.dev, t.compose.0, t.compose_reads.view_of(), t.outlook) catch {
+        e => { old_canvas.leave(mut k); fail e }
+    }
+    let next_compose_more = drawing(mut k.dev, t.compose.0, 1u32, [view(0u32, sv.indirect), view(1u32, near_seen), view(2u32, t.veil)]) catch {
+        e => { old_canvas.leave(mut k); fail e }
+    }
+    k.let_go([t.compose.1[0u64].lease, t.compose.1[1u64].lease, t.compose.2.lease])
+    t.compose.1 = next_compose_groups
+    t.compose.2 = next_compose_more
+    t.beside = [sv.indirect, near_seen]
+
+    t.finish.resize(mut k, FinishInputs {
+        frame: t.frame, exposure: t.finish.of.exposure, motion: t.canvas.motion,
+        pictures: t.canvas.history, blank: t.blank.flat, between: t.samplers.smooth, size: shown,
+    }) catch {
+        e => { old_canvas.leave(mut k); fail e }
+    }
+    t.under = LayerReads {
+        frame: t.frame, history: t.canvas.history, motion: t.canvas.motion,
+        sampler: t.samplers.smooth, bloom: [t.finish.bloom.half, t.finish.bloom.quarter], exposure: t.under.exposure,
+    }
+
+    let was_upscaling = (old_drawn[0u64].to_f32() / old_shown[0u64].to_f32()) < 0.99f32
+    let is_upscaling = (drawn[0u64].to_f32() / shown[0u64].to_f32()) < 0.99f32
+    if was_upscaling != is_upscaling {
+        let next_together = temporal(mut k.dev, t.screen, is_upscaling, false) catch {
+            e => { old_canvas.leave(mut k); fail e }
+        }
+        k.let_go([t.together.0.lease])
+        t.together.0 = next_together
+    }
+
+    if !t.particles.is_empty() {
+        t.particles[0u64].resize(mut k, t.frame, t.light.bounced.card.rows, t.canvas.depth) catch {
+            e => { old_canvas.leave(mut k); fail e }
+        }
+    }
+    if !t.scene.is_empty() {
+        for i in 0u64..2u64 {
+            if t.scene[0u64].clear[i] is .Some(c) { t.scene[0u64].clear[i] = .Some(c.unbound(mut k, false)) }
+        }
+        if !t.scene[0u64].wear.is_empty() {
+            t.scene[0u64].wear[0u64].release_screen_targets(mut k)
+            t.scene[0u64].wear[0u64].look_through(t.veil, t.canvas.depth, t.samplers.smooth)
+        }
+    }
+
+    t.extras.skin.scatter_view = sv.skin
+    if t.extras.skin.pass is .Some((sl, old_bg)) {
+        k.let_go([old_bg.lease])
+        t.extras.skin.pass = match sv.skin {
+            .Some(skin_v) => {
+                let bg = sl.bind(mut k.dev, t.frame, skin_v, t.canvas.depth) catch {
+                    e => { old_canvas.leave(mut k); fail e }
+                }
+                .Some((sl, bg))
+            }
+            .None => .None
+        }
+    }
+    if t.extras.storm.programs is .Some(sp) {
+        if std.mem.replace(mut t.extras.storm.storm, Option<Storm>.None) is .Some(st_in) {
+            let st = move st_in
+            st.resize(mut k, sp, StormView { width, height, depth: t.canvas.depth }) catch {
+                e => { t.extras.storm.storm = .Some(move st); old_canvas.leave(mut k); fail e }
+            }
+            t.extras.storm.storm = .Some(move st)
+        }
+    }
+
+    t.rebind_composed_consumers(mut k) catch {
+        e => { old_canvas.leave(mut k); fail e }
+    }
+
+    old_canvas.leave(mut k)
+    let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
+}
+
+/// `Painter.resize_targets` with its failure in words.
+pub fn Painter.resize(mut t: Painter, mut k: Keeper, drawn: [u32; 2], shown: [u32; 2]) -> Result<(), str> {
+    t.close_views(mut k)
+    t.move_screen(mut k, drawn, shown)
+}
+
+fn Painter.move_screen(mut t: Painter, mut k: Keeper, drawn: [u32; 2], shown: [u32; 2]) -> Result<(), str> {
+    t.resize_targets(mut k, drawn, shown) catch {
+        KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
+        KeepError.Format { label, format } => return .Err("${label} has the format ${format}, whose size nobody entered")
+        ShaderError.Mark { mark, found } => return .Err("the shader holds the mark ${mark} ${found} times")
+        e => return .Err("failed to resize screen targets: ${e}")
+    }
+    .Ok(())
+}
+
 /// The finished picture, for a pass that brings it into a window. It is always the same one.
-pub fn Painter.picture_view(t: Painter) -> pe_gpu_abi.ImageView { t.canvas.shown }
+pub fn Painter.picture_view(t: Painter) -> pe_gpu_abi.ImageView {
+    match t.seats.output { .Some((_, shown)) => shown, .None => t.canvas.shown }
+}
+
+/// Routes `Finish`'s final `present` pass directly to swapchain view `0` in `format` (`0u32` = host
+/// configured swapchain format, e.g. `Bgra8Unorm` in SDR or `Rgba16Float` in extended-range HDR),
+/// preserving values above 1.0 without inflating `Keeper`'s tracked memory estimate.
+pub fn Painter.use_swapchain_present(mut t: Painter, mut k: Keeper, format: u32, surface_white: f32) -> Result<(), str> {
+    t.finish.retarget_present(mut k, format) catch {
+        e => return .Err("failed to retarget present pass: ${e}")
+    }
+    t.present_to_swapchain = true
+    t.surface_white = surface_white
+    .Ok(())
+}
+
+/// Encodes an exact GPU readback of `width x height` linear HDR RGB `f32` triplets from either:
+/// - `resolved == true`: `canvas.history[last_shown_turn]` (post-reconstruction HDR before display transform/UI, 1:1 `resolvedPixels`), or
+/// - `resolved == false`: `canvas.color` (pre-resolve linear HDR color target, 1:1 `linearPixels`).
+/// Uses temporary untracked device buffers so `Keeper` memory accounting and `Painter.count` stay untouched.
+pub fn Painter.encode_hdr_region_readback(
+    mut t: Painter,
+    mut k: Keeper,
+    resolved: bool,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Result<u32, str> {
+    t.encode_view_readback(mut k, 0u32, resolved, x, y, width, height)
+}
+
+pub fn Painter.encode_view_readback(
+    mut t: Painter, mut k: Keeper, index: u32, resolved: bool, x: u32, y: u32, width: u32, height: u32,
+) -> Result<u32, str> {
+    if index.to_u64() >= std.num.max(1u64, t.seats.screens.len()) { return .Err("no such view") }
+    if resolved && t.count == 0u32 {
+        return .Err("expected a presented game frame")
+    }
+    let (src_view, img_w, img_h) = if !t.seats.screens.is_empty() {
+        let s = t.seats.screens[index.to_u64()]
+        let dims = if resolved { s.size.shown } else { s.size.drawn }
+        (if resolved { s.history.1 } else { s.color.1 }, dims[0u64], dims[1u64])
+    } else if resolved {
+        (t.canvas.history[t.last_shown_turn], t.shown[0u64], t.shown[1u64])
+    } else {
+        (t.canvas.color, t.drawn[0u64], t.drawn[1u64])
+    }
+    if x >= img_w || y >= img_h || width == 0u32 || height == 0u32 || width > img_w - x || height > img_h - y {
+        return .Err("invalid capture region")
+    }
+    t.release_hdr_region_readback(mut k)
+    let byte_len_u64 = width.to_u64() * height.to_u64() * 12u64
+    if byte_len_u64 == 0u64 || byte_len_u64 > 268_435_456u64 {
+        return .Err("invalid capture region")
+    }
+    let byte_len = byte_len_u64.to_u32()
+    let res = try {
+        let pipe = match t.hdr_reader_pipe {
+            .Some(p) => p
+            .None => {
+                let sh = k.dev.create_shader_module("hdr region readback", WGSL_HDR_REGION_READBACK)?
+                let made = k.dev.create_compute_pipeline(0u32, sh, "read_hdr_rgb", false)?
+                k.let_go([sh.lease])
+                t.hdr_reader_pipe = .Some(made)
+                made
+            }
+        }
+        let params_buf = k.dev.create_buffer(
+            "hdr readback params",
+            gpu.BufferDesc { size: 16u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST) },
+        )?
+        let pbytes = Vec.with_capacity<u8>(16u64)
+        push_word(mut pbytes, x)
+        push_word(mut pbytes, y)
+        push_word(mut pbytes, width)
+        push_word(mut pbytes, height)
+        k.dev.queue_write_buffer(params_buf, 0u32, pbytes.view_of())?
+        let dst_buf = k.dev.create_buffer(
+            "hdr readback rgb",
+            gpu.BufferDesc { size: byte_len_u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC) },
+        )?
+        let staging_buf = k.dev.create_buffer(
+            "hdr readback staging",
+            gpu.BufferDesc { size: byte_len_u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_DST | gpu.BUF_MAP_READ) },
+        )?
+        let bg = computing(mut k.dev, pipe, [view(0u32, src_view), whole(1u32, dst_buf), whole(2u32, params_buf)])?
+        let e = pe_gpu_abi.CommandEncoder.new()
+        run_over(mut e, "hdr region readback", pipe, bg, (width + 7u32) / 8u32, (height + 7u32) / 8u32)
+        e.copy_buffer_to_buffer(dst_buf, 0u32, staging_buf, 0u32, byte_len)
+        e.read_later(HDR_REGION_READBACK_ID, staging_buf, 0u32, byte_len)
+        let _ = k.submit(e)?
+        t.hdr_read_leases.push(bg.lease)
+        t.hdr_read_leases.push(params_buf.lease)
+        t.hdr_read_leases.push(dst_buf.lease)
+        t.hdr_read_leases.push(staging_buf.lease)
+        Result<u32, str>.Ok(byte_len)
+    } catch {
+        e => Result<u32, str>.Err("failed to encode HDR region readback: ${e}")
+    }
+    res
+}
+
+/// Releases temporary GPU buffers and bind groups created by `encode_hdr_region_readback`.
+pub fn Painter.release_hdr_region_readback(mut t: Painter, mut k: Keeper) {
+    if t.hdr_read_leases.is_empty() { return }
+    k.let_go(t.hdr_read_leases.view_of())
+    t.hdr_read_leases.clear()
+    let e = pe_gpu_abi.CommandEncoder.new()
+    let _ = try k.submit(e)
+}
 
 /// `Painter.new` with its failure in words.
 pub fn Painter.open(mut k: Keeper, p: Picture, options: PainterOptions) -> Result<Painter, str> { Painter.opened(mut k, p, options, p.traced()) }
 
 /// `Painter.over` with its failure in words.
-pub fn Painter.opened(mut k: Keeper, p: Picture, options: PainterOptions, move traced: TracedScene) -> Result<Painter, str> {
-    let made = Painter.over(mut k, p, options, move traced) catch {
+pub fn Painter.opened(mut k: Keeper, p: Picture, options: PainterOptions, move traced: TracedScene, probes: Option<pe_gpu_abi.Buffer> = .None) -> Result<Painter, str> {
+    let made = Painter.over(mut k, p, options, move traced, probes) catch {
         KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
         KeepError.Format { label, format } => return .Err("${label} has the format ${format}, whose size nobody entered")
         TextureError.Unfit { slot } => return .Err("the texture in slot ${slot} is broken, or of another format than the arrays")
@@ -549,6 +1431,20 @@ pub fn Painter.opened(mut k: Keeper, p: Picture, options: PainterOptions, move t
         ShaderError.Mark { mark, found } => return .Err("the shader holds the mark ${mark} ${found} times")
         TableError { bytes, width, height } => return .Err("the table of the sky has ${bytes} bytes, which is not ${width} by ${height}")
         e => return .Err("the list of commands for the graphics card is full or wrong: ${e}")
+    }
+    for recipe in p.recipes {
+        let .Ok(r) = recipe else {
+            if recipe is .Err(why) { return .Err(why.clone()) }
+            continue
+        }
+        let setup = CutSetup { prototype: true, budget: p.tier.cut_indices(), native: true, binding: r.binding }
+        made.place_scenery(mut k, p.scenery, r.prototypes.view_of(), r.groups.view_of(), r.offsets.view_of(), setup) catch {
+            CutRefused { why } => return .Err(why)
+            KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
+            KeepError.Format { label, format } => return .Err("${label} has an unknown format ${format}")
+            ShaderError.Mark { mark, found } => return .Err("the shader holds the mark ${mark} ${found} times")
+            e => return .Err("could not place scenery: ${e}")
+        }
     }
     .Ok(move made)
 }
@@ -563,4 +1459,168 @@ pub fn Painter.next(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> Re
         e => return .Err("the list of commands for the graphics card is full or wrong: ${e}")
     }
     .Ok(sent)
+}
+
+/// `Painter.draw_with_stages` with its failure in words.
+pub fn Painter.next_with_stages(
+    mut t: Painter,
+    mut k: Keeper,
+    p: Picture,
+    how: Onset,
+    on_stage: |pe_plugin.RenderStage, PainterStageCtx, mut pe_gpu_abi.CommandEncoder| -> (),
+) -> Result<gpu.Fence, str> {
+    let sent = t.draw_with_stages(mut k, p, how, on_stage) catch {
+        KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
+        KeepError.Format { label, format } => return .Err("${label} has the format ${format}, whose size nobody entered")
+        ShaderError.Mark { mark, found } => return .Err("the shader holds the mark ${mark} ${found} times")
+        MaterialGroupError.Missing { binding, reader } => return .Err("${reader} reads binding ${binding}, and nothing stands for it")
+        e => return .Err("the list of commands for the graphics card is full or wrong: ${e}")
+    }
+    .Ok(sent)
+}
+
+/// Compact `localShadows` report section (`render.rs`, ER-128) with `waitingForDepth`.
+pub fn Painter.local_shadows_summary_json(t: Painter) -> str {
+    t.light.lamps.shadows.plan.local_shadows_summary_json()
+}
+
+/// Full local-shadow diagnostics report (`shadows.rs::Plan::report`, ER-128).
+pub fn Painter.local_shadows_report_json(t: Painter) -> str {
+    t.light.lamps.shadows.plan.report_json()
+}
+
+/// Resolved `ShadingQuality` applied during the last draw.
+pub fn Painter.last_quality(t: Painter) -> ShadingQuality {
+    t.extras.last_quality
+}
+
+/// Whether the last draw ran refractive scene copies for glass / translucent surfaces.
+pub fn Painter.refraction_drawn(t: Painter) -> bool {
+    t.extras.clear.last_refracted
+}
+
+/// Whether the last draw ran the screen-space subsurface skin diffusion pass.
+pub fn Painter.subsurface_drawn(t: Painter) -> bool {
+    t.extras.skin.last_active
+}
+
+/// Number of active local lights uploaded during the last draw (`lighting.lights`).
+pub fn Painter.active_lamp_count(t: Painter) -> u64 {
+    t.light.lamps.filled
+}
+
+/// Local light shadow-mode breakdown matching `origin/main` `localLightShadowModes`.
+pub fn Painter.local_light_shadow_modes_json(t: Painter) -> str {
+    let traced_active = t.extras.last_quality.has(SHADE_MESH_TRACING) && t.light.traced.mesh.tree > 0u32
+    t.light.lamps.shadows.plan.shadow_modes_report_json(traced_active)
+}
+
+/// Exact `origin/main` `shading.meshTracing` report JSON backed by live `TracedScene` and `Glossy`.
+pub fn Painter.mesh_tracing_report_json(t: Painter, compact: bool) -> str {
+    let q = t.extras.last_quality
+    let requested = q.has(SHADE_MESH_TRACING)
+    let enabled = requested && t.light.traced.mesh.tree > 0u32
+    let glossy_bytes: u64 = match t.glossy {
+        .Some((_, g)) => g.bytes()
+        .None => 0u64
+    }
+    let scene_json = t.light.traced.mesh.summary(
+        t.light.traced.rows, t.light.traced.capacity, compact, .None, t.light.traced.refits,
+    )
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("requested", requested)
+    w.field_bool("enabled", enabled)
+    w.field_u64("probeVisits", q.mesh_visits.to_u64())
+    w.field_f64("reflectionReachM", q.mesh[0u64].to_f64())
+    w.key("reflectionRoughness")
+    w.begin_array()
+    w.f64(q.mesh[1u64].to_f64())
+    w.f64(q.mesh[2u64].to_f64())
+    w.end_array()
+    w.field_f64("reflectionVisits", q.mesh[3u64].to_f64())
+    w.field_u64("lampVisits", q.mesh_lamp_visits.to_u64())
+    w.key("glossyPass")
+    w.begin_object()
+    w.field_bool("enabled", q.occlusion_range[3u64] > 0.0f32)
+    w.field_f64("fromRoughness", q.occlusion_range[3u64].to_f64())
+    w.field_str("resolution", "half")
+    w.field_bool("drawn", t.extras.last_glossy_drawn)
+    w.field_u64("targetBytes", glossy_bytes)
+    w.field_bool("rayQueries", false)
+    w.end_object()
+    jw_field_json(mut w, "scene", scene_json)
+    w.field_str("appliesTo", "irradiance probe rays, glossy reflections, and bright proxy-shadowed lamp rays against static opaque models and scenery; box proxies elsewhere")
+    w.end_object()
+    w.finish()
+}
+
+/// Admit backups after the local depth atlas has grown. Existing backups do
+/// not consume the headroom used to decide whether those same backups fit.
+priv fn Painter.shadow_budget(t: Painter, p: Picture, k: Keeper) -> ShadowBudget {
+    let side = std.num.max(t.light.sun.side, t.light.sun.images[1u64].width)
+    let non_cache = std.u64.saturating_sub(k.total(), t.light.sun.static_bytes())
+    if p.gpu_budget_mib is .Some(total) {
+        return ShadowBudget.new(p.shadow_cache_mib, .Some(total), p.tier.is_compact(), non_cache, side)
+    }
+    let live = t.light.sun.live_bytes() + t.light.lamps.shadows.depth_bytes()
+    let total: Option<(u32, u64)> = .None
+    if p.tier.is_compact() {
+        let cap = if k.limits.tiles is .Some(_) { (k.limits.sum / 1048576u64).to_u32() } else { p.tier.gpu_budget_mib() }
+        total = .Some((cap, non_cache))
+    }
+    let pool = if k.limits.tiles is .Some(_) { k.limits.own[2u64] } else { p.tier.shadow_pool() }
+    ShadowBudget.pooled(p.shadow_cache_mib, pool, live, total, side)
+}
+
+pub fn Painter.write_sun_refresh(t: Painter, mut w: std.json.Writer) {
+    let total = 0u64
+    for draws in t.light.sun.draws { total += draws.to_u64() }
+    t.light.sun.write_refresh_totals(mut w, t.extras.last_quality.cascades, ["near", "far", "distant0", "distant1", "detail"], total)
+}
+
+pub fn Painter.refraction_scene_bytes(t: Painter) -> u64 {
+    let .Some(c) = t.extras.clear.copy else { return 0u64 }
+    image_bytes(pe_gpu_abi.ImageDesc {
+        width: c.size[0u64], height: c.size[1u64], format: pe_gpu_abi.FMT_RGBA16FLOAT
+        mips: refraction_scene_mip_levels(c.size[0u64], c.size[1u64]), usage: gpu.TEX_SAMPLED
+    }) ?? 0u64
+}
+
+/// Exact `origin/main` `shading.sunShadows` report JSON backed by live `SunShadows`.
+pub fn Painter.sun_shadows_report_json(t: Painter) -> str {
+    t.light.sun.report_json(t.extras.last_quality.cascades, t.extras.last_sun_near)
+}
+
+/// Exact `origin/main` `shading.lightClusters` report JSON backed by live `LightClusters`.
+pub fn Painter.light_clusters_report_json(t: Painter) -> str {
+    let q = t.extras.last_quality
+    let lamps: view LampLight = t.light.lamps
+    let fallback = Vec.filled<bool>(lamps.active.len(), false)
+    for e in lamps.shadows.plan.entries {
+        if !e.valid && e.key.lamp.to_u64() < fallback.len() { fallback[e.key.lamp.to_u64()] = true }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    lamps.lists.write_report(mut w, q.has(SHADE_LIGHT_CLUSTERS), q.proxy_lamp_visits)
+    lamps.lists.write_shadow_telemetry(
+        mut w, lamps.shadows.plan.modes, lamps.active, q.has(SHADE_LOCAL_MAPS), fallback,
+        t.light.bounced.nodes.len(), t.light.traced.rows, q.has(SHADE_MESH_TRACING) && t.light.traced.mesh.tree > 0u32,
+    )
+    w.end_object()
+    w.finish()
+}
+
+/// Exact `origin/main` `shading.decals` report JSON backed by live `GroundDecals`.
+pub fn Painter.decals_report_json(t: Painter) -> str {
+    t.air.decals.report_json(t.extras.last_quality.has(SHADE_DECALS))
+}
+
+
+/// Secondary cameras and following eyes need the analytic particles and the
+/// order for this eye. Stateful flights only advance once for the display.
+priv fn SceneParticles.draw_again(mut s: SceneParticles, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder) fails { pe_gpu_abi.AbiError } {
+    s.card.send(mut k, s.flights, s.air)?
+    s.card.move_on(mut e, s.programs, mut s.flights, false)
+    s.card.sort(mut e, s.programs)
 }

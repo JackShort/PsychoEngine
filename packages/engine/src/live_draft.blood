@@ -56,10 +56,11 @@ pub fn BuildParts.with_world(
     }
     pe_codec.sort_strings(mut names)
 
+    let target_ok = manifest_target == expected_target || (!originals && manifest_target == "any")
     let same = names.len() == parts.digests.len()
         && wire == WIRE_FORMAT
         && version == ENGINE_VERSION
-        && manifest_target == expected_target
+        && target_ok
         && entry_sha == expected_entry_sha
     if !same {
         return .Ok(.None)
@@ -795,11 +796,18 @@ pub fn DraftStore.create_draft(
         })
     }
 
-    // Check compiled script digest if the base build carries `orders.psbc`
+    // Check compiled script digest if the base build carries `orders.venom` or `orders.psbc`
     if compiled_script_bytes is .Some(prog) {
         let base_mv = parse_json_obj(base_snap.manifest_json)?
         if base_mv.get_view("files") is .Some(fv) {
-            if fv.get_view("orders.psbc") is .Some(ov) {
+            let ov_opt = match fv.get_view("orders.venom") {
+                .Some(ov) => Option<std.json.Value>.Some(ov.to_owned())
+                .None => match fv.get_view("orders.psbc") {
+                    .Some(ov) => Option<std.json.Value>.Some(ov.to_owned())
+                    .None => Option<std.json.Value>.None
+                }
+            }
+            if ov_opt is .Some(ov) {
                 if j_opt_str(ov, "sha256") is .Some(base_sha) {
                     if pe_codec.sha256(prog.view_of()) != base_sha {
                         return .Ok(DraftOutcome {
@@ -888,4 +896,131 @@ pub fn DraftStore.rollback_draft(mut ds: DraftStore, draft_build_id: str) -> boo
     ds.order = move next_order
     if existed { ds.rollbacks += 1u64 }
     existed
+}
+
+// ---------------------------------------------------------------------------
+// Portable HUD Live-Swap Budget Preflight (`crates/engine/src/live/update.rs`, ER-111)
+// ---------------------------------------------------------------------------
+
+/// Structured issue emitted when a live UI swap exceeds the target's `interface.pui` budget.
+pub struct UiSwapBudgetIssue {
+    pub domain: str
+    pub code: str
+    pub id: str
+    pub message: str
+}
+
+pub fn UiSwapBudgetIssue.to_json(issue: UiSwapBudgetIssue) -> str {
+    let jb = JsonOut.with_capacity(128u64)
+    jb.push_raw("{\"domain\":")
+    jb.push_str(issue.domain)
+    jb.push_raw(",\"code\":")
+    jb.push_str(issue.code)
+    jb.push_raw(",\"id\":")
+    jb.push_str(issue.id)
+    jb.push_raw(",\"message\":")
+    jb.push_str(issue.message)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Returns the portable `interface.pui` package byte ceiling for the target build kind
+/// (`512 MiB` for native desktop builds, `128 MiB` for browser builds).
+pub fn ui_swap_package_limit(manifest_kind: str) -> u64 {
+    if manifest_kind == "local-native" || manifest_kind == "native" {
+        interface.NATIVE_MAX_PACKAGE_BYTES
+    } else {
+        interface.MAX_PACKAGE_BYTES
+    }
+}
+
+/// Checks whether a live UI swap from `old_manifest_json` to `next_manifest_json` stays within
+/// the target package budget (`crates/engine/src/live/update.rs::plan_between_with_pose`, ER-111).
+/// A failed UI step would otherwise undo earlier program/scene steps, so preflight rejects
+/// oversized `interface.pui` packages upfront with `restartRequired: true` and `code: "ui_too_large"`.
+pub fn check_ui_swap_budget(
+    old_manifest_json: str,
+    next_manifest_json: str,
+    ui_config_changed: bool,
+) -> Result<Option<UiSwapBudgetIssue>, EngineFault> {
+    let old_mv = parse_json_obj(old_manifest_json)?
+    let next_mv = parse_json_obj(next_manifest_json)?
+
+    let old_ui_sha: Option<str> = match old_mv.get_view("files") {
+        .Some(fv) => match fv.get_view("interface.pui") {
+            .Some(uv) => j_opt_str(uv, "sha256")
+            .None => .None
+        }
+        .None => .None
+    }
+    let next_ui_entry: Option<std.json.Value> = match next_mv.get_view("files") {
+        .Some(fv) => match fv.get_view("interface.pui") {
+            .Some(uv) => .Some(uv.to_owned())
+            .None => .None
+        }
+        .None => .None
+    }
+    let next_ui_sha: Option<str> = match next_ui_entry {
+        .Some(uv) => j_opt_str(uv, "sha256")
+        .None => .None
+    }
+
+    let ui_changed = old_ui_sha != next_ui_sha || (old_ui_sha is .Some(_) && ui_config_changed)
+    if !ui_changed || (next_ui_sha is .None) {
+        return .Ok(.None)
+    }
+
+    let kind = j_opt_str(next_mv, "kind") ?? "web"
+    let limit = ui_swap_package_limit(kind)
+    let bytes_opt: Option<u64> = match next_ui_entry {
+        .Some(uv) => match uv.get_view("bytes") {
+            .Some(bv) => bv.as_u64()
+            .None => .None
+        }
+        .None => .None
+    }
+    if bytes_opt is .Some(n) && n > limit {
+        let mib = limit >> 20u64
+        return .Ok(.Some(UiSwapBudgetIssue {
+            domain: "ui"
+            code: "ui_too_large"
+            id: "interface.pui"
+            message: "UI package exceeds ${mib} MiB"
+        }))
+    }
+    .Ok(.None)
+}
+
+test "live_draft_ui_swap_limit_matches_the_target_package_budget" {
+    let cases: [(str, u64); 2] = [
+        ("web", interface.MAX_PACKAGE_BYTES),
+        ("local-native", interface.NATIVE_MAX_PACKAGE_BYTES),
+    ]
+    for ci in 0u64..2u64 {
+        let (kind, limit) = cases[ci]
+        let old_m = "{\"kind\":\"${kind}\",\"files\":{\"interface.pui\":{\"sha256\":\"old\",\"bytes\":1024}}}"
+        let sizes: [u64; 3] = [69u64 << 20u64, limit, limit + 1u64]
+        for si in 0u64..3u64 {
+            let bytes = sizes[si]
+            let next_m = "{\"kind\":\"${kind}\",\"files\":{\"interface.pui\":{\"sha256\":\"new\",\"bytes\":${bytes}}}}"
+            let res = match check_ui_swap_budget(old_m, next_m, false) {
+                .Ok(r) => move r
+                .Err(_) => { assert false; return }
+            }
+            if bytes > limit {
+                match res {
+                    .Some(issue) => {
+                        assert issue.domain == "ui"
+                        assert issue.code == "ui_too_large"
+                        assert issue.id == "interface.pui"
+                        assert issue.message == "UI package exceeds ${limit >> 20u64} MiB"
+                        assert issue.to_json().contains("\"code\":\"ui_too_large\"")
+                    }
+                    .None => assert false
+                }
+            } else {
+                assert res is .None
+            }
+        }
+    }
 }

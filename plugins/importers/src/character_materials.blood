@@ -1,0 +1,120 @@
+/// Named body regions and part coatings. Pin surface bytes alongside the
+/// model so reassembling a character cannot pick up replacement textures.
+namespace pe_importers
+
+fn ch_paint_fields(style: std.json.Value) fails { pe_plugin.PluginError } {
+    ch_fields(style,["surface","surfaceDigest","color","roughness","metallic","wetness","repeat","glow"],"material")?
+    let surface=ch_get(style,"surface")
+    if !(surface is .Null) { ch_id(ch_text(surface,"surface")?)? }
+    if !(ch_get(style,"surfaceDigest") is .Null) && surface is .Null { fail ch_error("surfaceDigest requires surface") }
+    let color=ch_get(style,"color")
+    if !(color is .Null) && !world.valid_color(ch_text(color,"color")?) { fail ch_error("invalid region color. Use #RRGGBB") }
+    let glow=ch_get(style,"glow")
+    if !(glow is .Null) {
+        let rgb=ch_xyz(glow,"glow")?
+        for x in rgb { if x<0.0f32 || x>4096.0f32 { fail ch_error("region glow must be linear RGB in 0..4096") } }
+    }
+    for name in ["roughness","metallic","wetness","repeat"] {
+        let value=ch_get(style,name)
+        if value is .Null { continue }
+        let x=ch_f32(value,name)?
+        if name=="repeat" {
+            if x<=0.0f32 || x>4096.0f32 { fail ch_error("region repeat must be positive and at most 4096") }
+        } else if x<0.0f32 || x>1.0f32 { fail ch_error("region roughness, metallic and wetness must be in 0..1") }
+    }
+}
+
+fn ch_asset_record(mut ctx: pe_plugin.AuthorCtx,id: str) -> Option<std.json.Value> fails { pe_plugin.PluginError } {
+    ch_id(id)?
+    let .Some(text) = ctx.record("assets/${id}.asset.json")? else { return .None }
+    let asset = std.json.Value.parse(text) catch { _ => fail ch_error("corrupt asset record ${id}") }
+    .Some(move asset)
+}
+
+fn ch_surface(
+    mut ctx: pe_plugin.AuthorCtx, name: str, mut maps: Vec<Vec<u8>>, mut style: std.json.Value, mut remaining: u64,
+) -> (u32,u32,[f32;3]) fails { pe_plugin.PluginError } {
+    let .Some(asset) = ch_asset_record(mut ctx,name)? else { fail ch_error("unknown region surface ${name}") }
+    let digest=mo_json_str(asset,"digest","")
+    if style.get_view("surfaceDigest") is .Some(.Str { value }) && value!=digest {
+        fail ch_error("surface ${name} has changed. Supply a new material to accept the replacement")
+    }
+    if mo_json_str(asset,"format","")!="surface" { fail ch_error("expected a surface") }
+    let n=mo_json_u64(asset,"bytes",0u64)
+    if n>remaining { fail ch_error("surface reads exceed assembly input budget") }
+    let sources=ModelInputs.new()
+    let layer=prepared_surface(mut ctx,mut sources,name)?
+    let flags=layer.flags
+    let average=layer.average
+    let raw=move layer.bytes
+    let charge=std.num.max(n,raw.len())
+    if charge>remaining { fail ch_error("surface reads exceed assembly input budget") }
+    remaining-=charge
+    style=imp_json_obj_set(style,"surfaceDigest",j_str(digest))
+    for i in 0u64..maps.len() { if maps[i]==raw { return (i.to_u32(),flags,average) } }
+    let index=maps.len()
+    if index>=art.MAX_LAYERS { fail ch_error("model exceeds ${art.MAX_LAYERS} unique material layers") }
+    maps.push(move raw)
+    (index.to_u32(),flags,average)
+}
+
+fn ch_paint(
+    mut ctx: pe_plugin.AuthorCtx, mut maps: Vec<Vec<u8>>, mut pieces: Vec<ChPair>, indices: [u64],
+    mut style: std.json.Value, mut remaining: u64,
+) fails { pe_plugin.PluginError } {
+    ch_paint_fields(style)?
+    let texture: Option<(u32,u32,[f32;3])> = .None
+    let surface=ch_get(style,"surface")
+    if surface is .Str { value } { texture=.Some(ch_surface(mut ctx,value,mut maps,mut style,mut remaining)?) }
+    for i in indices {
+        let m=mo_clone_finish(pieces[i].material)
+        m.proxy_albedo=pieces[i].material.proxy_albedo
+        if texture is .Some((index,flags,average)) {
+            m.texture=.Some(index)
+            m.average=average
+            m.metallic=1.0f32
+            m.roughness=1.0f32
+            m.cutoff=if (flags&art.MAT_FLAG_ALPHA)!=0u32 { 0.5f32 } else { 0.0f32 }
+            m.blend=false
+        }
+        if style.get_view("color") is .Some(.Str { value }) {
+            let .Ok(rgb)=world.parse_hex_color_linear(value) else { fail ch_error("invalid region color. Use #RRGGBB") }
+            for k in 0u64..3u64 { m.color[k]=rgb[k] }
+        }
+        m.roughness=mo_json_f32(style,"roughness",m.roughness)
+        m.metallic=mo_json_f32(style,"metallic",m.metallic)
+        m.wetness=mo_json_f32(style,"wetness",m.wetness)
+        m.repeat=mo_json_f32(style,"repeat",m.repeat)
+        if !(ch_get(style,"glow") is .Null) { m.glow=ch_xyz(ch_get(style,"glow"),"glow")? }
+        pieces[i].material=move m
+    }
+}
+
+fn ch_validate_profile(v: std.json.Value, count: u64) fails { pe_plugin.PluginError } {
+    ch_fields(v,["roles","sockets","expressions","actions","regions","materials","measurePieces","capsule"],"profile")?
+    for entry in [("roles",512u64),("sockets",512u64),("expressions",1024u64),("actions",world.MAX_RIG_CLIPS),("regions",1024u64)] {
+        let names=ch_map(v,entry.0)?
+        if names.len()>entry.1 { fail ch_error("character profile exceeds role, socket, expression, action or region limits") }
+        for name in names.keys_view() { ch_id(name)? }
+    }
+    if !(ch_get(v,"measurePieces") is .Null) { let _ = ch_indices(ch_get(v,"measurePieces"),count,"measurePieces")? }
+    let regions=ch_map(v,"regions")?
+    let materials=ch_map(v,"materials")?
+    let painted=Vec.filled<bool>(count,false)
+    for i in 0u64..regions.len() {
+        let name=regions.keys_view()[i]
+        if regions.val(i) is .Null { fail ch_error("invalid region ${name}") }
+        let which=ch_indices(regions.val(i),count,"region ${name}")?
+        if materials.contains(name) {
+            for j in which {
+                if painted[j] { fail ch_error("body piece ${j} is assigned two materials") }
+                painted[j]=true
+            }
+        }
+    }
+    for i in 0u64..materials.len() {
+        let name=materials.keys_view()[i]
+        ch_paint_fields(materials.val(i))?
+        if !regions.contains(name) { fail ch_error("unknown material region ${name}") }
+    }
+}

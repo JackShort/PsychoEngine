@@ -1,0 +1,180 @@
+/// Version resolution is per model. Its author may opt into a new edition,
+/// while old revisions can be rebuilt without the kit still installed.
+namespace pe_modeler
+
+struct ShelfProgram {
+    source: str
+    pins: Map<str,std.json.Value> = Map.new<str,std.json.Value>()
+    notices: Vec<str> = []
+}
+
+pub fn available_libraries(mut ctx:pe_plugin.AuthorCtx) -> Map<str,PartLibrary> fails {pe_plugin.PluginError} {
+    let books=Map.new<str,PartLibrary>()
+    let _=books.insert("stock",read_part_library(STOCK_SOURCE)?)
+    let .Some(text)=ctx.record("game.json")? else {return books}
+    let game=place_value(text)?
+    for id in library_texts(game,"requirements") {
+        let .Some(data)=ctx.record("kits/${id}.json")? else {continue}
+        let kit=place_value(data)?
+        if kit.get_view("models") is .Some(models) {
+            let book=verified_library(kit,models)?
+            let _=books.insert(id.clone(),move book)
+        }
+    }
+    books
+}
+
+pub fn verified_library(kit:std.json.Value,models:std.json.Value) -> PartLibrary fails {pe_plugin.PluginError} {
+    let id=text_arg(kit,"id") ?? ""
+    let bad=|| library_problem("bad_kit","`models` in kit $id holds the text of a parts library.","models: {\"source\": \"// library ...\"}")
+    if !(models is .Object {keys,..} && keys.len()==1) {fail bad()}
+    let .Some(source)=text_arg(models,"source") else {fail bad()}
+    let book=read_part_library(source)?
+    if id!=book.id || text_arg(kit,"version")!=.Some(book.version.clone()) || text_arg(kit,"license")!=.Some(book.license.clone()) {
+        fail library_problem("bad_kit","The library in kit $id calls itself ${book.id} ${book.version} (${book.license}). Its id, version and license must match the kit's.","")
+    }
+    book
+}
+
+fn library_updates(args:std.json.Value) -> Vec<str> fails {pe_plugin.PluginError} {
+    let .Some(update)=args.get_view("update") else {return []}
+    if update is .Bool {value} {return if value {["*"]} else {[]}}
+    if update is .Str {value} {return [value.clone()]}
+    if update is .List {items} {
+        let ids=library_texts(args,"update")
+        if ids.len()==items.len() {return ids}
+    }
+    fail library_problem("bad_update","update is true or a list of library names.","update: [\"stock\"]")
+}
+
+priv fn library_fits(version:str,want:str) -> bool {
+    want.is_empty() || version==want || version.split(".")[0]==want
+}
+
+priv fn library_newer(then:str,now:str) -> bool {
+    let a=then.split(".")
+    let b=now.split(".")
+    for i in 0..std.num.min(a.len(),b.len()) {
+        let left=(try std.num.parse_u64(a[i])).ok() ?? 0u64
+        let right=(try std.num.parse_u64(b[i])).ok() ?? 0u64
+        if left!=right {return right>left}
+    }
+    false
+}
+
+priv fn library_discover(call:LibraryCall,available:Map<str,PartLibrary>,pins:Map<str,std.json.Value>,updates:[str])
+    -> PartLibrary fails {pe_plugin.PluginError} {
+    let id=call.id
+    let installed=available.get_view(id)
+    let fits=installed is .Some(b) && library_fits(b.version,call.want)
+    let rising=fits && (is_listed(updates,"*") || is_listed(updates,id))
+    if !rising && pins.get_view(id) is .Some(pin) {
+        let version=text_arg(pin,"version") ?? ""
+        if library_fits(version,call.want) {
+            let digest=text_arg(pin,"digest") ?? ""
+            if installed is .Some(now) && now.digest==digest {return now.to_owned()}
+            let book=read_part_library(text_arg(pin,"source") ?? "")?
+            if book.id!=id || book.version!=version {fail library_problem("bad_library","The stored library $id has an inconsistent version.","")}
+            book.partial=true
+            book.digest=digest.clone()
+            if installed is .Some(now) && library_newer(version,now.version) {book.newer=now.version.clone()}
+            return book
+        }
+    }
+    let detail=Fields.new()
+    detail.put("line",call.line)
+    if installed is .Some(now) {
+        if fits {return now.to_owned()}
+        detail.put("fix","use(\"$id@${now.version.split(".")[0]}\")")
+        fail pe_plugin.refused("library_version","The recipe asks for ${call.spec}. This project has $id ${now.version}.",detail.text())
+    }
+    let names=library_ids(available)
+    let list=Vec.new<str>()
+    for name in names {
+        if available.get_view(name) is .Some(other) {list.push("$name@${other.version}")}
+    }
+    if kernel.nearest(id,names) is .Some(nearest) && available.get_view(nearest) is .Some(other) {
+        detail.put("fix","use(\"$nearest@${other.version.split(".")[0]}\")")
+    } else {detail.put("fix","Install $id with kit.apply, or look through model.parts.")}
+    fail pe_plugin.refused("unknown_library","There is no library `$id` in this project. There is ${std.text.join(list,", ")}.",detail.text())
+}
+
+/// Compute a transitive closure of method references before binding names.
+/// The digest is always of the full source even for a one-method pin.
+fn library_program(source:str,available:Map<str,PartLibrary>,pins:Map<str,std.json.Value>,updates:[str])
+    -> ShelfProgram fails {pe_plugin.PluginError} {
+    let open=library_imports(source)?
+    let books=Map.new<str,PartLibrary>()
+    let used=Map.new<str,Vec<str>>()
+    while (try open.pop()).ok() is .Some(call) {
+        let id=call.id.clone()
+        if !books.contains(id) {
+            if books.len()>=16 {fail library_problem("too_many_libraries","A recipe can use at most 16 libraries.","")}
+            let book=library_discover(call,available,pins,updates)?
+            let _=books.insert(id.clone(),move book)
+        }
+        let .Some(book)=books.get_view(id) else {continue}
+        if !library_fits(book.version,call.want) {
+            fail library_problem("library_version","The recipe asks for ${call.spec}, but $id ${book.version} is already in use.","")
+        }
+        let chosen=used.get_cloned(id) ?? Vec.new<str>()
+        let old=chosen.len()
+        let methods=if call.methods.is_empty() {library_names(book)} else {call.methods.clone()}
+        for name in methods {if !chosen.contains(name) {chosen.push(name.clone())}}
+        if chosen.len()==old && used.contains(id) {continue}
+        let selected=library_reach(book,chosen)?
+        let text=library_selection(book,selected)
+        let _=used.insert(id.clone(),move selected)
+        for next in move library_imports(text)? {open.push(move next)}
+    }
+    let built=ShelfProgram {source:library_bind(source,books)?}
+    let files:Vec<str>=[built.source.clone()]
+    for id in library_ids(books) {
+        let .Some(book)=books.get_view(id) else {continue}
+        let selected=used.get_cloned(id) ?? Vec.new<str>()
+        let text=library_selection(book,selected)
+        let pin=Fields.new()
+        pin.put("version",book.version)
+        pin.put("license",book.license)
+        pin.put("digest",book.digest)
+        pin.put("source",text)
+        let _=built.pins.insert(id.clone(),place_value(pin.text())?)
+        if !book.newer.is_empty() {
+            built.notices.push("$id ${book.newer} is available. This model keeps ${book.version}. Build with update: [\"$id\"] to move to it.")
+        }
+        files.push(library_bind(text,books)?)
+    }
+    built.source=std.text.join(files,"\n\n")
+    built
+}
+
+fn live_program(mut ctx:pe_plugin.AuthorCtx,source:str,pins:Map<str,std.json.Value>,args:std.json.Value)
+    -> ShelfProgram fails {pe_plugin.PluginError} {
+    let updates=library_updates(args)?
+    if !source.contains("use") || library_imports(source)?.is_empty() {return ShelfProgram {source:source.clone()}}
+    library_program(source,available_libraries(mut ctx)?,pins,updates)?
+}
+
+fn stored_recipe(mut ctx:pe_plugin.AuthorCtx,source:str,params_json:str,pins:Map<str,std.json.Value>)
+    -> recipe.Report fails {pe_plugin.PluginError} {
+    if pins.is_empty() {return run_recipe(mut ctx,source,params_json)?}
+    let program=library_program(source,Map.new<str,PartLibrary>(),pins,[])?
+    run_recipe(mut ctx,program.source,params_json)?
+}
+
+fn library_versions(pins:Map<str,std.json.Value>,details:bool,mut out:Fields) {
+    if pins.is_empty() {return}
+    let versions=Fields.new()
+    for i in 0..pins.len() {
+        let name=pins.keys_view()[i]
+        let pin=pins.values_view()[i]
+        let version=text_arg(pin,"version") ?? ""
+        if details {
+            let data=Fields.new()
+            data.put("version",version)
+            data.put("license",text_arg(pin,"license") ?? "")
+            versions.raw(name,data.text())
+        } else {versions.put(name,version)}
+    }
+    out.raw("libraries",versions.text())
+}

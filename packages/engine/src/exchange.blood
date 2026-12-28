@@ -1,0 +1,96 @@
+/// Uncompressed glTF documents can be retained as project assets for both
+/// legacy mesh props and model visuals. Asset digests and pose pins still
+/// address the original bytes, even when a game needs the cooked VMD1.
+namespace engine
+
+fn keep_exchange_document(ending: str, bytes: [u8], settings: std.json.Value, max_bytes: u64) -> bool {
+    if !pe_plugin.model_exchange_format(ending) || bytes.len() > max_bytes { return false }
+    if j_opt_bool(settings, "visual", false) || j_opt_bool(settings, "measure", false) { return false }
+    for field in ["rig", "animations", "retarget", "topology", "uv", "locomotion"] {
+        if settings.get_view(field) is .Some(_) { return false }
+    }
+    let begin = 0u64
+    let end = bytes.len()
+    if ending == "glb" {
+        // The BIN chunk may contain arbitrary bytes, including extension
+        // names. Only the JSON chunk determines which decoder is required.
+        if end < 20u64 || bytes[0u64] != 103u8 || bytes[1u64] != 108u8
+            || bytes[2u64] != 84u8 || bytes[3u64] != 70u8
+            || bytes[16u64] != 74u8 || bytes[17u64] != 83u8
+            || bytes[18u64] != 79u8 || bytes[19u64] != 78u8 { return false }
+        let len = bytes[12u64].to_u64() | (bytes[13u64].to_u64() << 8u64)
+            | (bytes[14u64].to_u64() << 16u64) | (bytes[15u64].to_u64() << 24u64)
+        begin = 20u64
+        if len > end - begin { return false }
+        end = begin + len
+    }
+    let text = std.text.from_utf8_lossy(bytes[begin..end])
+    for extension in ["KHR_draco_mesh_compression", "EXT_meshopt_compression", "KHR_mesh_quantization", "KHR_texture_basisu"] {
+        if text.contains(extension) { return false }
+    }
+    true
+}
+
+fn package_imported_model(
+    project: Project, ending: str, bytes: [u8], digest: str, move settings: std.json.Value, move cooked: CookedModelAsset,
+) -> Result<AssetFile, EngineFault> {
+    let limit = pe_project.game_project_playable(project.files).project.budgets().assets.max_file_bytes
+    if !keep_exchange_document(ending, bytes, settings, limit) {
+        if cooked.vmd1_bytes.len() > limit {
+            return .Err(EngineFault.new("file_too_large", "cooked asset exceeds game.budgets.assets.maxFileBytes (${limit})"))
+        }
+        return package_cooked_model(digest, move settings, move cooked)
+    }
+    // Validate exactly the same model used for rendering before retaining the source.
+    let prepared = package_cooked_model(digest, settings.clone(), move cooked)?
+    let _ = drop_member(mut settings, "motion")
+    if prepared.settings.get_view("motion") is .Some(timing) {
+        set_member(mut settings, "motion", timing.to_owned())
+    }
+    set_member(mut settings, "report", prepared.report.clone())
+    .Ok(AssetFile {
+        format: ending.clone()
+        settings: move settings
+        report: move prepared.report
+        importer: prepared.importer
+        exchange: move prepared.cooked
+    })
+}
+
+fn model_source_bytes(reader: Option<pe_plugin.ModelReader>, asset: AssetRecord, move raw: Vec<u8>) -> Result<Vec<u8>, EngineFault> {
+    let bytes = pe_plugin.decode_model_source(reader, asset.source, asset.format, asset.digest, asset.settings_json, move raw) catch {
+        e => return .Err(plugin_error_to_fault(e))
+    }
+    .Ok(move bytes)
+}
+
+/// Cached models are strictly an optimization. Verify the original document
+/// before this call, and ask the selected importer on any miss.
+pub fn renderer_asset_bytes(
+    project_dir: str, id: str, asset: AssetRecord, reader: Option<pe_plugin.ModelReader>,
+) -> Result<Vec<u8>, EngineFault> needs { std.sys.Fs } {
+    let raw = read_verified_project_asset(project_dir, id, asset)?
+    if !pe_plugin.model_exchange_format(asset.format) { return .Ok(move raw) }
+    if pe_project.cached_model(project_dir, asset.digest, asset.format, asset.settings_json) is .Some(hit) {
+        return .Ok(move hit)
+    }
+    model_source_bytes(reader, asset, move raw)
+}
+
+/// A preview is a new revision-scoped scratch project. Keep its exchange
+/// originals and hand only the renderer the verified cooked geometry. The
+/// original project's cache is optional and never mutated during a read.
+pub fn stage_exchange_models(
+    source_root: str, stage_dir: str, p: Project, reader: Option<pe_plugin.ModelReader>,
+) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    for i in 0u64..p.assets.len() {
+        let .Some(asset) = p.assets.val_at_view(i) else { continue }
+        if !pe_plugin.model_exchange_format(asset.format) { continue }
+        let id = p.assets.keys_view()[i]
+        let cooked = renderer_asset_bytes(source_root, id, asset, reader)?
+        if !pe_project.cache_model(stage_dir, asset.digest, asset.format, asset.settings_json, cooked.view_of()) {
+            return .Err(EngineFault.new("io_error", "cannot stage model '${id}' for preview"))
+        }
+    }
+    .Ok(())
+}

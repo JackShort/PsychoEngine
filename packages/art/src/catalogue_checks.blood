@@ -70,6 +70,55 @@ pub fn Catalogue.placement_counts(c: Catalogue, native: bool) -> [u64; 2] fails 
     [parts, joints]
 }
 
+/// Moves the trailing slots of `c.slots` (one per bare cell visual part, in `keys` order) into
+/// `c.cells` with their reserved live counts from `places`, halving posed cell models' `places`
+/// until `placement_counts(native)` fits (`origin/main:crates/art/src/visual.rs::bind_cells_for`).
+pub fn Catalogue.bind_cells(mut c: Catalogue, keys: [str], places: pe_codec.SortedMap<u32>, native: bool) fails { ArtError } {
+    if keys.len() > c.slots.len() { fail .InvalidData("missing cell model slots") }
+    let first = c.slots.len() - keys.len()
+    let map = pe_codec.SortedMap.new<CellModel>()
+    for i in 0u64..c.cells.len() {
+        let _ = map.insert(c.cells[i].0.clone(), c.cells[i].1)
+    }
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        let slot = c.slots[first + i]
+        let count = places.get_cloned(key) ?? 1u32
+        let clamped = if count < 1u32 { 1u32 } else { count }
+        let _ = map.insert(key.clone(), CellModel { slot, places: clamped })
+    }
+    c.slots.truncate(first)
+    c.cells.clear()
+    for i in 0u64..map.len() {
+        if map.key_at(i) is .Some(k) && map.val_at_view(i) is .Some(v) {
+            c.cells.push((k.to_owned(), CellModel { slot: v.slot, places: v.places }))
+        }
+    }
+    loop {
+        match (try c.placement_counts(native)) {
+            .Ok(_) => return
+            .Err(err) => {
+                let best_idx: Option<u64> = .None
+                let best_places: u32 = 0u32
+                for i in 0u64..c.cells.len() {
+                    let cm = c.cells[i].1
+                    if cm.places <= 1u32 || cm.slot.to_u64() >= c.models.len() { continue }
+                    let m = c.models[cm.slot.to_u64()]
+                    let posed = !m.rig.is_empty() || m.morph_rows() > 0u64
+                    if posed && cm.places >= best_places {
+                        best_places = cm.places
+                        best_idx = .Some(i)
+                    }
+                }
+                match best_idx {
+                    .Some(bi) => { c.cells[bi].1.places /= 2u32 }
+                    .None => fail err
+                }
+            }
+        }
+    }
+}
+
 priv fn check_max_parts(native: bool) -> u64 { if native { NATIVE_MAX_PARTS } else { VISUAL_MAX_PARTS } }
 
 /// Rows of weights that one copy of a model needs.
@@ -425,6 +474,7 @@ priv fn finish_fault(f: Finish) -> Option<str> {
     if f.vertex_layers is .Some(l) {
         for k in 0u64..4u64 { if past(l[k], 1.0f32) is .Some(i) { return .Some("material.vertexLayers[${k * 3u64 + i}] is ${l[k][i]}, expected 0..=1") } }
     }
+    if f.proxy_albedo is .Some(c) { if past(c, 1.0f32) is .Some(i) { return .Some("material.proxyAlbedo[${i}] is ${c[i]}, expected 0..=1") } }
     if f.emissive_average is .Some(c) { if past(c, 1.0f32) is .Some(i) { return .Some("material.emissiveAverage[${i}] is ${c[i]}, expected 0..=1") } }
     if past(f.glow, 4096.0f32) is .Some(i) { return .Some("material.glow[${i}] is ${f.glow[i]}, expected 0..=4096") }
     for (name, v) in [("roughness", f.roughness), ("metallic", f.metallic), ("cutoff", f.cutoff), ("wetness", f.wetness)] {

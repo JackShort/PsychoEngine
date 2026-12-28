@@ -1,0 +1,155 @@
+/// Views shared by model.build and model.inspect. The same surface channels
+/// and names are used for the player, the path tracer and the studio.
+namespace pe_modeler
+
+pub const SURFACE_PASSES: [str;14] = [
+    "normals","geomNormals","tangents","bitangents","tangentSign","uv","uvChecker",
+    "backfaces","position","albedo","roughness","metallic","ao","matcap"
+]
+pub const GAME_PASSES: [str;32] = [
+    "color","direct","indirect","specular","shadow","albedo","bounce","emission","fog",
+    "normals","material","localRadiance","airVisibility","skin",
+    "uv","position","geomNormals","tangents","bitangents","tangentSign","backfaces","matcap",
+    "roughness","metallic","ao","uvChecker","depth","deviceDepth","ids","materialIds","wireframe","cost"
+]
+
+pub struct PictureStyle {
+    pub look: str
+    pub passes: Vec<str>
+    pub settings: str
+}
+
+pub fn quick_pass(name: str) -> bool {
+    name=="beauty" || is_listed(SURFACE_PASSES,name)
+}
+pub fn view_buffer(name: str) -> str {
+    match name {
+        "ao" | "roughness" | "metallic" => "material"
+        "uvChecker" => "uv"
+        "ids" | "materialIds" | "depth" | "deviceDepth" => "sight"
+        _ => name.clone()
+    }
+}
+priv fn wrong_pass(why: str) -> pe_plugin.PluginError {
+    explained(kernel.Fault.new("bad_pass",why).with_fix("Such as `passes: [\"beauty\", \"geomNormals\", \"uvChecker\"]`. The guide `model passes` says which shows what."))
+}
+priv fn wrong_trace(why: str) -> pe_plugin.PluginError {
+    explained(kernel.Fault.new("bad_trace",why).with_fix("Such as `trace: {samples: 1024, timeLimit: 120}`."))
+}
+
+priv fn trace_settings(args: std.json.Value, passes: [str]) -> str fails { pe_plugin.PluginError } {
+    let all=Fields.new()
+    let trace: std.json.Value = if args.get_view("trace") is .Some(t) { t.to_owned() } else { std.json.Value.parse("{}") catch { _ => fail wrong_trace("Invalid object") } }
+    let .Object { keys,values } = trace else { fail wrong_trace("`trace` is an object of settings.") }
+    let samples=u64_arg(trace,"samples",256)
+    let denoise=bool_arg(trace,"denoise",samples>=8)
+    if denoise && samples<8 { fail wrong_trace("`trace` denoise needs at least 8 samples") }
+    if !bool_arg(args,"background",false) { all.put("timeLimit",30.0f64) }
+    all.put("samples",samples)
+    all.put("denoise",denoise)
+    all.put("bounces",8u64)
+    all.put("seed",0u64)
+    all.put("showLamps",false)
+    for i in 0..keys.len() {
+        let k=keys[i]; let v=values[i]
+        let bad=wrong_trace("Invalid value for `trace.$k`.")
+        if k=="samples" || k=="bounces" || k=="seed" {
+            let .Some(n)=v.as_u64() else { fail bad }
+            if n>4294967295 || (k=="bounces" && n>64) || (k=="samples" && (n<1 || n>65536)) { fail bad }
+        } else if k=="denoise" || k=="showLamps" {
+            if !(v is .Bool { .. }) { fail bad }
+        } else if k=="timeLimit" || k=="noise" || k=="clamp" {
+            let .Some(n)=v.as_f64() else { fail bad }
+            if !(n>0.0) || n>3.402823466e38 || (k=="timeLimit" && n>86400.0) || (k=="noise" && n>=1.0) { fail bad }
+        } else if k=="points" { fail wrong_trace("A model's pictures give no `points`.") }
+        else { fail wrong_trace("Unknown `trace` setting `$k`.") }
+        all.raw(k,v.encode())
+    }
+    let lit=passes.is_empty()
+    for p in passes {
+        if !is_listed(SURFACE_PASSES,p) && view_buffer(p)!="sight" { lit=true }
+    }
+    if !lit { all.put("samples",1u64); all.put("denoise",false) }
+    all.text()
+}
+
+pub fn picture_style(args: std.json.Value) -> PictureStyle fails { pe_plugin.PluginError } {
+    let look=if args.get_view("look") is .Some(_) { text_arg(args,"look") ?? "" } else { "quick" }
+    if !is_listed(["quick","game","traced"],look) { fail explained(unknown("look",look,["quick","game","traced"])) }
+    let traced=look=="traced"
+    let known: Vec<str>=[]
+    if traced {
+        for name in ["color","direct","indirect","emission"] { known.push(name.clone()) }
+        for name in SURFACE_PASSES { known.push(name.clone()) }
+        for name in ["depth","ids","materialIds"] { known.push(name.clone()) }
+    } else { for name in GAME_PASSES { known.push(name.clone()) } }
+    let raw: Vec<str>=[]
+    let all=text_arg(args,"passes")==.Some("all")
+    if args.get_view("pass") is .Some(v) {
+        if args.get_view("passes") is .Some(_) { fail wrong_pass("Give pass or passes, not both.") }
+        let .Str { value }=v else { fail wrong_pass("A pass is a name.") }
+        raw.push(value.clone())
+    } else if all {
+        for n in known { if look!="quick" || quick_pass(n) { raw.push(n.clone()) } }
+    } else if args.get_view("passes") is .Some(v) {
+        raw=std.json.decode<Vec<str>>(v.encode()) catch { _ => fail wrong_pass("passes is a list of names, or \"all\"") }
+    }
+    let passes: Vec<str>=[]
+    for p in raw {
+        let name=match p { "objectIds"=>"ids","shadows"=>"shadow",_=>p.clone() }
+        if name!="beauty" && !known.contains(name) { fail wrong_pass("No pass $name. Choose beauty, ${std.text.join(known,", ")}") }
+        if passes.contains(name) { fail wrong_pass("duplicate pass $name") }
+        if look=="quick" && !quick_pass(name) {
+            fail explained(kernel.Fault.new("real_only","The quick preview has no `$name`.").with_fix("Add `look: \"game\"` or `look: \"traced\"`."))
+        }
+        passes.push(name)
+    }
+    if !traced {
+        for k in ["trace","background"] {
+            if args.get_view(k) is .Some(v) && !(v is .Bool { value:false }) {
+                fail explained(kernel.Fault.new("traced_only","`$k` belongs to the traced pictures.").with_fix("Add `look: \"traced\"`, or leave it out."))
+            }
+        }
+    }
+    if look!="quick" && (args.get_view("mask") is .Some(_) || args.get_view("layer") is .Some(_)) {
+        fail pe_plugin.refused("quick_only","A single layer or mask needs the quick preview.","{}")
+    }
+    let settings=if traced { trace_settings(args,passes)? } else { "{}" }
+    PictureStyle { look,passes:move passes,settings }
+}
+
+pub fn pass_legend(passes: [str]) -> str {
+    let labels=Fields.new()
+    for p in passes { labels.put(p,pass_label(p)) }
+    labels.text()
+}
+
+pub fn pass_label(name: str) -> str {
+    match name {
+        "beauty" => "The picture itself, with all its light"
+        "geomNormals" => "World XYZ × 0.5 + 0.5 of the mesh's own smooth normals, before any normal map"
+        "tangents" => "World XYZ × 0.5 + 0.5 of the direction of +U that normal maps are read along"
+        "bitangents" => "World XYZ × 0.5 + 0.5 of the direction up the image, −V, that normal maps are read along"
+        "tangentSign" => "Blue: the texture lies as painted. Orange: mirrored. Magenta: the mesh's stored sign contradicts its texture coordinates. Grey: the coordinates have no area."
+        "uv" => "U in red and V in green, each from 0 to 1 and over again. Blue marks coordinates outside 0 to 1."
+        "uvChecker" => "Eight by eight squares a texture. The digits are column and row from the image's top left, and the arrow points up the image. Plain grey: no coordinates."
+        "backfaces" => "Blue: the front of the face. Red: its back."
+        "position" => "World X, Y and Z in red, green and blue, from the lowest to the highest in the picture"
+        "roughness" | "metallic" | "ao" => "Linear grey from 0 to 1"
+        "matcap" => "Matte clay lit from the camera's upper left, by the mesh's own smooth normals"
+        "color" | "direct" | "indirect" | "specular" | "localRadiance" | "emission" | "bounce" | "fog" => "Nearest surface. Player filmic curve on linear RGB × exposure × 0.87, sRGB transfer. Uncovered transparent. No temporal or screen effects."
+        "material" => "Display channels roughness, metallic, ambient occlusion"
+        "normals" => "World XYZ × 0.5 + 0.5"
+        "velocity" => "Direction hue, gray at rest, +X red, +Y green, −X cyan, −Y violet. Strength log2(1 + 4 × pixel magnitude) / 5."
+        "ids" | "materialIds" => "Stable cyclic palette. See coverage or materials table for exact tags and RGB."
+        "depth" => "Inverse logarithmic axial metres in the shared depthRange. Near is white."
+        "deviceDepth" => "device depth to the quarter power"
+        "cost" => "Fixed heat ramp on log2(1 + raster fragments) / 5"
+        "albedo" => "Linear base color with sRGB transfer"
+        "shadow" => "Linear direct light visibility"
+        "airVisibility" => "Linear RGB. R is geometric light visibility, G is cloud transmission, B is clear air transmission to the camera."
+        "cloud" => "Volumetric clouds. Filmic cloud luminance in R/G/B tinted by transmittance and weighted depth; uncovered clear/occluded pixels are transparent."
+        "skin" => "Linear RGB on skin, black elsewhere. R is thinness of the body under the surface, G is the share of scattering left to the screen filter, B is the scattering radius in pixels over 8."
+        _ => "WebGPU stroke coverage over a dimmed presentation or isolated nearest color"
+    }
+}

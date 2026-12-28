@@ -1,0 +1,206 @@
+/// End-to-end tests for real Pure-Venom `sdk.invoke` execution (`sdk_invoke.blood`)
+/// exercising all 5 shipped kits (`saves`, `inventory`, `quest`, `dialogue`, `actions`),
+/// custom user libraries, multi-script kit imports, caching, confinement, and `StepExceeded` fuel budgeting.
+namespace pe_script
+
+priv fn read_kit_file(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch { _ => "" }
+}
+
+priv fn dialogue_kit_bundle() -> Vec<SdkLibraryFile> needs { std.sys.Fs } {
+    [
+        SdkLibraryFile { id: "saves.slots", script_id: "saves.slots", source: read_kit_file("kits/saves/slots.venom") }
+        SdkLibraryFile { id: "inventory.rules", script_id: "inventory.rules", source: read_kit_file("kits/inventory/rules.venom") }
+        SdkLibraryFile { id: "quest.rules", script_id: "quest.rules", source: read_kit_file("kits/quest/rules.venom") }
+        SdkLibraryFile { id: "dialogue.rules", script_id: "dialogue.rules", source: read_kit_file("kits/dialogue/rules.venom") }
+    ]
+}
+
+test "sdk.invoke executes kits/dialogue/rules.venom::inspect (clean & broken), exercise, view, choose, save, restore, saves, and StepExceeded" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, ScriptDlRaw } {
+        let libs = dialogue_kit_bundle()
+        assert libs.len() == 4u64
+        for l in libs { assert l.source.len() > 100u64 }
+
+        let items_json = read_kit_file("kits/inventory/example.json")
+        let tasks_json = read_kit_file("kits/quest/example.json")
+        let book_json = read_kit_file("kits/dialogue/example.json")
+        assert items_json.len() > 50u64 && tasks_json.len() > 50u64 && book_json.len() > 50u64
+
+        let cache = "/tmp/pe-sdk-invoke-test-cache"
+        let others_json = "{\"inventory\":${items_json},\"quests\":${tasks_json}}"
+
+        // 1. Clean `dialogue.rules::inspect` returns exact `{"ok":true,"issues":[]}`
+        let r_ok = match invoke_sdk_library(cache, libs, "dialogue.rules", "inspect", "[${book_json},${others_json}]", 250_000u64) {
+            .Ok(r) => move r
+            .Err(.CompileFailed { message }) => { std.test.assert_eq("compile failed: ${message}", "err", "ok"); return }
+            .Err(.RuntimeFailed { message }) => { std.test.assert_eq("runtime failed: ${message}", "err", "ok"); return }
+            .Err(.InvalidArgs { message }) => { std.test.assert_eq("invalid args: ${message}", "err", "ok"); return }
+            .Err(.Host { message }) => { std.test.assert_eq("host failed: ${message}", "err", "ok"); return }
+            .Err(.Confined { message }) => { std.test.assert_eq("confined: ${message}", "err", "ok"); return }
+            .Err(.NotFound { message }) => { std.test.assert_eq("not found: ${message}", "err", "ok"); return }
+            .Err(.StepExceeded { budget, .. }) => { std.test.assert_eq("step exceeded ${budget}", "err", "ok"); return }
+        }
+        std.test.assert_eq("dialogue inspect clean", r_ok.result_json, "{\"ok\":true,\"issues\":[]}")
+        assert r_ok.fuel_used > 0u64 && r_ok.fuel_used < 200_000u64
+
+        // 2. Broken dialogue book catches locale, quest, and no_exit issues (matching tests/plugins/dialogue.py:22-28!)
+        let bad_book = book_json
+            .replace("\"buy\": \"Comprar una hierba.\",", "")
+            .replace("\"warned\": { \"speaker\": \"keeper\", \"text\": \"keeper.warned\" }", "\"warned\": { \"speaker\": \"keeper\", \"text\": \"keeper.warned\", \"next\": \"warned\" }")
+            .replace("\"effects\": [{ \"start\": { \"quest\": \"gate\" } }]", "\"effects\": [{ \"start\": { \"quest\": \"ghost\" } }]")
+        let r_bad = match invoke_sdk_library(cache, libs, "dialogue.rules", "inspect", "[${bad_book},${others_json}]", 250_000u64) {
+            .Ok(r) => move r
+            .Err(_) => { assert false; return }
+        }
+        assert r_bad.cache_hit
+        std.test.assert_eq(
+            "dialogue inspect broken",
+            r_bad.result_json,
+            "{\"ok\":false,\"issues\":[{\"code\":\"locale\",\"path\":\"keeper.shop.buy.es\"},{\"code\":\"quest\",\"path\":\"keeper.thanks.gate.effects.0\"},{\"code\":\"no_exit\",\"path\":\"keeper.warned\"}]}",
+        )
+
+        // 3. `initial` across all 4 kits (`dialogue.rules`, `inventory.rules`, `quest.rules`, `saves.slots`) — all cache hits!
+        let .Ok(r_talk0) = invoke_sdk_library(cache, libs, "dialogue.rules", "initial", "[${book_json}]", 250_000u64) else { assert false; return }
+        let .Ok(r_inv0) = invoke_sdk_library(cache, libs, "inventory.rules", "initial", "[${items_json}]", 250_000u64) else { assert false; return }
+        let .Ok(r_q0) = invoke_sdk_library(cache, libs, "quest.rules", "initial", "[${tasks_json}]", 250_000u64) else { assert false; return }
+        let .Ok(r_sav0) = invoke_sdk_library(cache, libs, "saves.slots", "initial", "[]", 250_000u64) else { assert false; return }
+        let .Ok(r_sav_small) = invoke_sdk_library(cache, libs, "saves.slots", "initial", "[{\"slots\":2}]", 250_000u64) else { assert false; return }
+        assert r_talk0.cache_hit && r_inv0.cache_hit && r_q0.cache_hit && r_sav0.cache_hit && r_sav_small.cache_hit
+        assert r_inv0.result_json.contains("\"version\":1") && r_inv0.result_json.contains("\"hero\"")
+        assert r_sav0.result_json.contains("\"format\":1")
+        assert r_sav_small.result_json.contains("\"slots\":2")
+
+        // 4. `dialogue.rules::exercise` (open -> view es -> trade -> choose buy) + `inventory.rules::count` + `quest.rules::stage`
+        let world_json = "{\"tick\":2,\"inventory\":{\"book\":${items_json},\"state\":${r_inv0.result_json}},\"quests\":{\"book\":${tasks_json},\"state\":${r_q0.result_json}}}"
+        let .Ok(r_open) = invoke_sdk_library(cache, libs, "dialogue.rules", "exercise", "[${book_json},${r_talk0.result_json},{\"kind\":\"open\",\"dialogue\":\"keeper\"},${world_json}]", 250_000u64) else { assert false; return }
+        assert r_open.result_json.contains("\"ok\":true") && r_open.result_json.contains("\"node\":\"greet\"")
+        let open_v = std.json.Value.parse(r_open.result_json) catch { _ => { assert false; return } }
+        let .Some(talk1_v) = open_v.get_view("state") else { assert false; return }
+        let talk1_json = std.json.encode(talk1_v.to_owned())
+
+        let .Ok(r_view_es) = invoke_sdk_library(cache, libs, "dialogue.rules", "view", "[${book_json},${talk1_json},\"es\",${world_json}]", 250_000u64) else { assert false; return }
+        assert r_view_es.result_json.contains("¿Qué le pasa al farol?")
+        assert r_view_es.fuel_used < 30_000u64
+
+        // Move to shop node, then exercise `choose` directly (matching `dialogue.py` bench.cost choose check)
+        let .Ok(r_trade) = invoke_sdk_library(cache, libs, "dialogue.rules", "exercise", "[${book_json},${talk1_json},{\"kind\":\"choose\",\"choice\":\"trade\",\"turn\":1},${world_json}]", 250_000u64) else { assert false; return }
+        let trade_v = std.json.Value.parse(r_trade.result_json) catch { _ => { assert false; return } }
+        let .Some(talk_shop_v) = trade_v.get_view("state") else { assert false; return }
+        let talk_shop_json = std.json.encode(talk_shop_v.to_owned())
+
+        let .Ok(r_choose) = invoke_sdk_library(cache, libs, "dialogue.rules", "choose", "[${book_json},${talk_shop_json},\"buy\",2,${world_json}]", 250_000u64) else { assert false; return }
+        assert r_choose.result_json.contains("\"ok\":true") && r_choose.result_json.contains("\"node\":\"shop\"")
+        assert r_choose.fuel_used < 30_000u64
+
+        let .Ok(r_cnt) = invoke_sdk_library(cache, libs, "inventory.rules", "count", "[${items_json},${r_inv0.result_json},\"hero\",\"coin\"]", 250_000u64) else { assert false; return }
+        std.test.assert_eq("hero starting coins", r_cnt.result_json, "12")
+
+        let .Ok(r_qst) = invoke_sdk_library(cache, libs, "quest.rules", "status", "[${tasks_json},${r_q0.result_json},\"lamp\"]", 250_000u64) else { assert false; return }
+        std.test.assert_eq("lamp initial status", r_qst.result_json, "\"available\"")
+
+        // 5. `save` + `restore` roundtrip, broken node rejection, newer version rejection
+        let .Ok(r_sec) = invoke_sdk_library(cache, libs, "dialogue.rules", "save", "[${talk_shop_json}]", 250_000u64) else { assert false; return }
+        let .Ok(r_rest) = invoke_sdk_library(cache, libs, "dialogue.rules", "restore", "[${book_json},${r_sec.result_json}]", 250_000u64) else { assert false; return }
+        assert r_rest.result_json.contains("\"ok\":true") && r_rest.result_json.contains("\"node\":\"shop\"")
+        assert r_rest.fuel_used < 30_000u64
+
+        let bad_node_sec = r_sec.result_json.replace("\"node\":\"shop\"", "\"node\":\"cellar\"")
+        let .Ok(r_bad_node) = invoke_sdk_library(cache, libs, "dialogue.rules", "restore", "[${book_json},${bad_node_sec}]", 250_000u64) else { assert false; return }
+        assert r_bad_node.result_json.contains("\"ok\":false") && r_bad_node.result_json.contains("\"reason\":\"node\"")
+
+        let newer_sec = r_sec.result_json.replace("\"version\":1", "\"version\":2")
+        let .Ok(r_newer) = invoke_sdk_library(cache, libs, "dialogue.rules", "restore", "[${book_json},${newer_sec}]", 250_000u64) else { assert false; return }
+        assert r_newer.result_json.contains("\"ok\":false") && r_newer.result_json.contains("\"reason\":\"newer\"")
+
+        // 6. `saves.slots` write / exportSlot / importSlot / load / schema (camelCase aliases & optional args)
+        let .Ok(r_s_inv) = invoke_sdk_library(cache, libs, "inventory.rules", "schema", "[${items_json}]", 250_000u64) else { assert false; return }
+        let .Ok(r_s_q) = invoke_sdk_library(cache, libs, "quest.rules", "schema", "[${tasks_json}]", 250_000u64) else { assert false; return }
+        let .Ok(r_s_d) = invoke_sdk_library(cache, libs, "dialogue.rules", "schema", "[${book_json}]", 250_000u64) else { assert false; return }
+        let shapes_json = "{\"inventory\":${r_s_inv.result_json},\"quest\":${r_s_q.result_json},\"dialogue\":${r_s_d.result_json}}"
+        let .Ok(r_s_sav) = invoke_sdk_library(cache, libs, "saves.slots", "schema", "[${shapes_json}]", 250_000u64) else { assert false; return }
+        assert r_s_sav.result_json.contains("\"maxItems\":32")
+
+        let .Ok(r_ex_w) = invoke_sdk_library(
+            cache,
+            libs,
+            "saves.slots",
+            "exercise",
+            "[${r_sav0.result_json},{\"kind\":\"write\",\"slot\":\"stall\",\"label\":\"At the stall\"},{\"tick\":9,\"sections\":{\"dialogue\":${r_sec.result_json}}}]",
+            250_000u64,
+        ) else { assert false; return }
+        assert r_ex_w.result_json.contains("\"ok\":true") && r_ex_w.result_json.contains("\"slot\":\"stall\"")
+        let ex_w_v = std.json.Value.parse(r_ex_w.result_json) catch { _ => { assert false; return } }
+        let .Some(sav1_v) = ex_w_v.get_view("state") else { assert false; return }
+        let sav1_json = std.json.encode(sav1_v.to_owned())
+
+        let .Ok(r_exp) = invoke_sdk_library(cache, libs, "saves.slots", "exportSlot", "[${sav1_json},\"stall\"]", 250_000u64) else { assert false; return }
+        assert r_exp.result_json.contains("\"ok\":true") && r_exp.result_json.contains("\"document\":")
+        let exp_v = std.json.Value.parse(r_exp.result_json) catch { _ => { assert false; return } }
+        let .Some(doc_v) = exp_v.get_view("document") else { assert false; return }
+        let doc_json = std.json.encode(doc_v.to_owned())
+
+        let .Ok(r_imp) = invoke_sdk_library(
+            cache,
+            libs,
+            "saves.slots",
+            "exercise",
+            "[${r_sav0.result_json},{\"kind\":\"importSlot\",\"document\":${doc_json}},{\"tick\":0,\"sections\":{}}]",
+            250_000u64,
+        ) else { assert false; return }
+        assert r_imp.result_json.contains("\"ok\":true") && r_imp.result_json.contains("\"slot\":\"stall\"")
+
+        let .Ok(r_load) = invoke_sdk_library(cache, libs, "saves.slots", "load", "[${sav1_json},\"stall\"]", 250_000u64) else { assert false; return }
+        assert r_load.result_json.contains("\"ok\":true") && r_load.result_json.contains("\"node\":\"shop\"")
+
+        // 7. Tight fuel budget returns `StepExceeded` cleanly
+        assert invoke_sdk_library(cache, libs, "dialogue.rules", "inspect", "[${book_json},${others_json}]", 64u64) is .Err(.StepExceeded { .. })
+
+        // 8. Unknown method returns `NotFound` cleanly
+        assert invoke_sdk_library(cache, libs, "dialogue.rules", "no_such_method", "[]", 250_000u64) is .Err(.NotFound { .. })
+    }
+}
+
+test "sdk.invoke executes kits/actions/rules.venom and custom user libraries with confinement enforcement" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, ScriptDlRaw } {
+        let cache = "/tmp/pe-sdk-invoke-test-cache"
+
+        // 1. Shipped `actions.rules` kit
+        let actions_src = read_kit_file("kits/actions/rules.venom")
+        let actions_book = read_kit_file("kits/actions/example.json")
+        assert actions_src.len() > 100u64 && actions_book.len() > 50u64
+        let alibs: Vec<SdkLibraryFile> = [SdkLibraryFile { id: "actions.rules", script_id: "actions.rules", source: actions_src }]
+        let .Ok(ra_ok) = invoke_sdk_library(cache, alibs, "actions.rules", "inspect", "[${actions_book}]", 250_000u64) else {
+            assert false
+            return
+        }
+        std.test.assert_eq("actions inspect clean", ra_ok.result_json, "{\"ok\":true,\"issues\":[]}")
+        let .Ok(ra_init) = invoke_sdk_library(cache, alibs, "actions.rules", "initial", "[${actions_book}]", 250_000u64) else {
+            assert false
+            return
+        }
+        assert ra_init.cache_hit && ra_init.result_json.contains("\"version\":1")
+
+        // 2. Custom user library with primitive args & step(state, input)
+        let custom_src = "pub fn add(a: i64, b: i64) -> i64 { a + b }\npub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state.clone()) }\n"
+        let clibs: Vec<SdkLibraryFile> = [SdkLibraryFile { id: "math.helper", script_id: "math.helper", source: custom_src }]
+        let .Ok(r_add) = invoke_sdk_library(cache, clibs, "math.helper", "add", "[19, 23]", 10_000u64) else {
+            assert false
+            return
+        }
+        std.test.assert_eq("custom add", r_add.result_json, "42")
+        let .Ok(r_step) = invoke_sdk_library(cache, clibs, "math.helper", "step", "[{\"hp\":7}, {}]", 10_000u64) else {
+            assert false
+            return
+        }
+        std.test.assert_eq("custom step", r_step.result_json, "{\"hp\":7}")
+
+        // 3. Hostile library rejected by confinement BEFORE compilation
+        let hostile: Vec<SdkLibraryFile> = [SdkLibraryFile {
+            id: "evil.lib"
+            script_id: "evil.lib"
+            source: "pub fn peek() -> str { std.sys.Fs.read_text(\"/etc/passwd\") catch { _ => \"\" } }\n"
+        }]
+        assert invoke_sdk_library(cache, hostile, "evil.lib", "peek", "[]", 10_000u64) is .Err(.Confined { .. })
+    }
+}

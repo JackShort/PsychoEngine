@@ -1,0 +1,161 @@
+/// Keep both original levels of each garment. Re-simplifying a donor at
+/// assembly time can erase UV seams or change weights at a shared joint.
+namespace pe_importers
+
+struct ChPair {
+    low: RawPrimitive
+    high: RawPrimitive
+    node: Option<u64>
+    skin: Option<u64>
+    material: art.Finish
+    material_name: Option<str>
+    tress: Option<art.Tress>
+}
+
+fn ch_lookup(m: art.ModelFile) -> Vec<u32> {
+    Vec.filled<u32>(std.num.max(m.stream.vertices.len(),m.detail.vertices.len()),0xffffffffu32)
+}
+
+fn ch_pair(m: art.ModelFile, i: u64, mut lookup: Vec<u32>) -> ChPair {
+    let p = m.model.pieces[i]
+    let finish = mo_clone_finish(p.material)
+    finish.proxy_albedo = p.material.proxy_albedo
+    ChPair {
+        low: raw_primitive(m,i,mut lookup,false)
+        high: raw_primitive(m,i,mut lookup,true)
+        node: p.node, skin: p.skin, material: move finish
+        material_name: match p.material_name { .Some(s) => .Some(s.clone()), .None => .None }
+        tress: p.tress
+    }
+}
+
+fn ch_bake_vertices(mut raw: RawPrimitive, m: pe_math.Mat4, scalar_spare: bool) fails { pe_plugin.PluginError } {
+    if m.to_cols_array() == pe_math.Mat4.identity().to_cols_array() { return }
+    let det = mat4_determinant(m)
+    if !std.f32.is_finite(det) { fail ch_error("invalid static node matrix") }
+    let x = m.x_axis.truncate()
+    let y = m.y_axis.truncate()
+    let z = m.z_axis.truncate()
+    let sign = if std.f32.to_bits(det)>>31u32 == 1u32 { -1.0f32 } else { 1.0f32 }
+    let normal = pe_math.Mat3.from_cols(y.cross(z).scale(sign),z.cross(x).scale(sign),x.cross(y).scale(sign))
+    let linear = art.mat3_from_mat4(m)
+    for i in 0u64..raw.vertices.len() {
+        let v = raw.vertices[i]
+        v.pos = m.transform_point3(pe_math.Vec3.from_array(v.pos)).to_array()
+        let before = pe_math.Vec3.new(v.normal[0].to_f32(),v.normal[1].to_f32(),v.normal[2].to_f32())
+        let along: Option<pe_math.Vec3> = if scalar_spare { .None } else { art.flow_decode(v.normal) }
+        let spare = v.normal[3]
+        let n = art.vec3_normalize_or(normal.mul_vec3(before),pe_math.Vec3.unit_y())
+        for k in 0u64..raw.targets.len() {
+            let d = raw.targets[k].deltas[i]
+            let shifted = before.scale(1.0f32/127.0f32).add(pe_math.Vec3.from_array(d.normal))
+            d.position = m.transform_vector3(pe_math.Vec3.from_array(d.position)).to_array()
+            d.normal = art.vec3_normalize_or(normal.mul_vec3(shifted),n).sub(n).to_array()
+            raw.targets[k].deltas[i] = d
+        }
+        v.normal = [
+            std.f32.round(n.x*127.0f32).to_i8(),std.f32.round(n.y*127.0f32).to_i8(),
+            std.f32.round(n.z*127.0f32).to_i8(),0i8
+        ]
+        v = art.tangent_transform(mut v,linear)
+        if scalar_spare { v.normal[3] = spare }
+        else if along is .Some(a) { v.normal[3] = art.flow_encode(v.normal,m.transform_vector3(a)) }
+        raw.vertices[i] = v
+    }
+    if det<0.0f32 {
+        for i in 0u64..(raw.indices.len()/3u64) { raw.indices.swap(i*3u64+1u64,i*3u64+2u64) }
+    }
+}
+
+fn ChPair.bake(mut pair: ChPair, m: pe_math.Mat4) fails { pe_plugin.PluginError } {
+    let scalar = pair.material.wind is .Some(_) || (pair.material.shading is .Some(sh) && sh.family == .Skin)
+    ch_bake_vertices(mut pair.low,m,scalar)?
+    ch_bake_vertices(mut pair.high,m,scalar)?
+}
+
+fn ch_copy_map(
+    index: Option<u32>, mut offsets: Vec<Option<u32>>, mut donor: Vec<Vec<u8>>, mut maps: Vec<Vec<u8>>,
+) -> Option<u32> fails { pe_plugin.PluginError } {
+    let .Some(n) = index else { return .None }
+    let i = n.to_u64()
+    if i>=offsets.len() { fail ch_error("unknown donor texture") }
+    if offsets[i] is .Some(_) { return offsets[i] }
+    for j in 0u64..maps.len() {
+        if maps[j]==donor[i] { offsets[i] = .Some(j.to_u32()); return offsets[i] }
+    }
+    if maps.len()>=art.MAX_LAYERS { fail ch_error("model exceeds ${art.MAX_LAYERS} unique material layers") }
+    offsets[i] = .Some(maps.len().to_u32())
+    maps.push(std.mem.take(mut donor[i]))
+    offsets[i]
+}
+
+fn ch_maps(mut maps: Vec<Vec<u8>>, move donor: Vec<Vec<u8>>, mut pairs: Vec<ChPair>) fails { pe_plugin.PluginError } {
+    let slots = Vec.filled<Option<u32>>(donor.len(),.None)
+    for i in 0u64..pairs.len() {
+        pairs[i].material.texture = ch_copy_map(pairs[i].material.texture,mut slots,mut donor,mut maps)?
+        pairs[i].material.emissive_map = ch_copy_map(pairs[i].material.emissive_map,mut slots,mut donor,mut maps)?
+        pairs[i].material.relief_map = ch_copy_map(pairs[i].material.relief_map,mut slots,mut donor,mut maps)?
+        pairs[i].material.layer_map = ch_copy_map(pairs[i].material.layer_map,mut slots,mut donor,mut maps)?
+        pairs[i].material.stretched_map = ch_copy_map(pairs[i].material.stretched_map,mut slots,mut donor,mut maps)?
+        pairs[i].material.compressed_map = ch_copy_map(pairs[i].material.compressed_map,mut slots,mut donor,mut maps)?
+    }
+}
+
+fn ch_append(mut stream: art.VisualStream, move raw: RawPrimitive) -> (u32,u32,Option<art.MorphSpan>) {
+    let base = stream.vertices.len().to_u32()
+    let first = stream.indices.len().to_u32()
+    let count = raw.indices.len().to_u32()
+    let _ = art.tangent_generate(mut raw.vertices,raw.indices.view_of())
+    let span: Option<art.MorphSpan> = if raw.targets.is_empty() { .None } else {
+        .Some(mo_build_morph_span_and_deltas(base,raw.vertices.len(),raw.targets.view_of(),.None,mut stream.deltas))
+    }
+    stream.vertices.append_move(move raw.vertices)
+    for index in raw.indices { stream.indices.push(base+index) }
+    (first,count,move span)
+}
+
+fn ch_finish(
+    move pairs: Vec<ChPair>, move rig: world.Rig, move keys: Vec<world.RigKey>, move packed: Vec<u32>,
+    move maps: Vec<Vec<u8>>, xf: pe_math.Mat4, threshold: f32,
+) -> art.ModelFile fails { pe_plugin.PluginError } {
+    let fine = 0u64
+    let coarse = 0u64
+    let detail = false
+    for p in pairs {
+        fine += p.high.indices.len()/3u64
+        coarse += p.low.indices.len()/3u64
+        detail = detail || p.low.indices.len()!=p.high.indices.len()
+    }
+    if fine>500000u64 || coarse>500000u64 { fail ch_error("assembled character exceeds 500,000 triangles per level") }
+    if fine==0u64 { fail ch_error("no triangle geometry matched the selected scene or nodes") }
+    let base = art.VisualStream.new()
+    let high = art.VisualStream.new()
+    let ranges = Vec.new<[u32;2]>()
+    base.keys = move keys
+    base.packed = move packed
+    let model = art.Model.none()
+    model.rig = move rig
+    model.correction = .Some(xf)
+    for pair in move pairs {
+        let (lo,hi) = mo_piece_bounds(pair.low.vertices.view_of(),pair.low.indices.view_of())
+        let (min_f,max_f) = mo_piece_bounds(pair.high.vertices.view_of(),pair.high.indices.view_of())
+        for k in 0u64..3u64 {
+            lo[k] = std.f32.min(lo[k],min_f[k])
+            hi[k] = std.f32.max(hi[k],max_f[k])
+        }
+        let (first,count,morph) = ch_append(mut base,move pair.low)
+        let detail_morph: Option<art.MorphSpan> = .None
+        if detail {
+            let (start,n,span) = ch_append(mut high,move pair.high)
+            ranges.push([start,n])
+            detail_morph = move span
+        }
+        model.pieces.push(art.Piece {
+            first,count,min: lo,max: hi,node: pair.node,skin: pair.skin,morph: move morph,
+            detail_morph: move detail_morph,material: move pair.material,material_name: move pair.material_name,tress: pair.tress
+        })
+    }
+    if detail { model.detail = .Some(art.ModelDetail { page: 0u32,threshold,ranges: move ranges }) }
+    if model.rig.fault(base.keys.view_of(),base.packed.view_of()) is .Some(why) { fail ch_error(why) }
+    art.ModelFile { model: move model,stream: move base,detail: move high,maps: move maps }
+}

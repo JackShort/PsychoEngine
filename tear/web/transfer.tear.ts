@@ -48,7 +48,7 @@ function makePayload(kind: number, len: number, seed: number): Uint8Array {
   };
   if (kind === 0) {
     // Structured numeric/binary records (avoids English static-dictionary words since Node zlib
-    // always enables the RFC 7932 static dictionary, whereas PsychoEngine disables it via pack_wire.rs).
+    // always enables the RFC 7932 static dictionary, whereas PsychoEngine disables it in its pack wire codec).
     for (let i = 0; i < len; i++) {
       out[i] = ((i % 7) + ((i >> 8) & 3)) * 19 + (seed & 7);
     }

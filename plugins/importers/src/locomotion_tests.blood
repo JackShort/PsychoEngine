@@ -1,0 +1,503 @@
+/// Pure-Venom unit & integration tests for 1:1 locomotion preparation, motion matching,
+/// retargeting, controlled posing (`layers`/`look`/`ik`/`locomotion`), sole geometry clearance,
+/// and `tests/plugins/model_locomotion.py` end-to-end authoring parity.
+namespace pe_importers
+
+priv struct LocoTestStore {
+    rec_paths: Vec<str>
+    rec_texts: Vec<str>
+    blob_digests: Vec<str>
+    blob_bytes: Vec<Vec<u8>>
+    rev_num: u64
+}
+
+priv fn LocoTestStore.new() -> LocoTestStore {
+    LocoTestStore {
+        rec_paths: Vec.new<str>()
+        rec_texts: Vec.new<str>()
+        blob_digests: Vec.new<str>()
+        blob_bytes: Vec.new<Vec<u8>>()
+        rev_num: 1u64
+    }
+}
+
+priv fn LocoTestStore.put_blob(mut s: LocoTestStore, move bytes: Vec<u8>) {
+    let dig = pe_codec.digest(bytes.view_of())
+    for i in 0u64..s.blob_digests.len() { if s.blob_digests[i] == dig { return } }
+    s.blob_digests.push(move dig)
+    s.blob_bytes.push(move bytes)
+}
+
+priv fn LocoTestStore.put_record(mut s: LocoTestStore, path: str, text: Option<str>) {
+    for i in 0u64..s.rec_paths.len() {
+        if s.rec_paths[i] == path {
+            s.rec_texts[i] = match text { .Some(t) => t.clone(), .None => "" }
+            return
+        }
+    }
+    if text is .Some(t) {
+        s.rec_paths.push(path.clone())
+        s.rec_texts.push(t.clone())
+    }
+}
+
+priv fn LocoTestStore.get_record(s: LocoTestStore, path: str) -> Option<str> {
+    for i in 0u64..s.rec_paths.len() {
+        if s.rec_paths[i] == path && !s.rec_texts[i].is_empty() { return .Some(s.rec_texts[i].clone()) }
+    }
+    .None
+}
+
+priv fn LocoTestStore.get_blob(s: LocoTestStore, digest: str) -> Option<Vec<u8>> {
+    for i in 0u64..s.blob_digests.len() {
+        if s.blob_digests[i] == digest { return .Some(s.blob_bytes[i].clone()) }
+    }
+    .None
+}
+
+priv fn LocoTestStore.run_cmd(
+    mut s: LocoTestStore,
+    ap: ImportersAuthorPlugin,
+    reg: pe_plugin.CommandRegistry,
+    cmd: str,
+    args_json: str,
+) -> str fails { pe_plugin.PluginError } {
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r_${s.rev_num}")
+    for _step in 0u64..32u64 {
+        let res = try pe_plugin.dispatch_author_command(ap, reg, mut ctx, cmd, args_json)
+        match res {
+            .Ok(out) => {
+                for ki in 0u64..ctx.kept.len() { s.put_blob(ctx.kept[ki].bytes.clone()) }
+                for ci in 0u64..ctx.changed.len() { s.put_record(ctx.changed[ci].path, ctx.changed[ci].text.clone()) }
+                if ctx.changed.is_empty() { return "${out}" }
+                s.rev_num += 1u64
+                return "{\"revision\":\"r_${s.rev_num}\",\"details\":${out}}"
+            }
+            .Err(pe_plugin.PluginError.Waiting) => {
+                let .Some(ask) = ctx.take_open() else {
+                    fail pe_plugin.PluginError.InvalidCommand { reason: "Waiting without open Ask" }
+                }
+                let ans: pe_plugin.Answer = match ask {
+                    .Record { path } => match s.get_record(path) { .Some(t) => .Text { text: t }, .None => .Nothing }
+                    .Stored { digest, format: _ } => match s.get_blob(digest) { .Some(b) => .Bytes { bytes: move b }, .None => .Nothing }
+                    _ => .Nothing
+                }
+                ctx.answer(move ask, move ans)
+            }
+            .Err(e) => fail e
+        }
+    }
+    fail pe_plugin.PluginError.InvalidCommand { reason: "LocoTestStore ask loop exceeded 32 steps" }
+}
+
+priv fn lt_str_contains(hay: str, needle: str) -> bool {
+    hay.contains(needle)
+}
+
+priv fn lt_legs_clip_json(name: str, period: f32, amplitude: f32, phase: f32) -> std.json.Value {
+    let times = Vec.with_capacity<f32>(37u64)
+    let time_vals = Vec.with_capacity<std.json.Value>(37u64)
+    for k in 0u64..37u64 {
+        let t = period * k.to_f32() / 36.0f32
+        times.push(t)
+        time_vals.push(mo_f32_json(t))
+    }
+    let chans = Vec.new<std.json.Value>()
+    let sides: [str; 2] = ["L", "R"]
+    let signs: [f32; 2] = [1.0f32, -1.0f32]
+    for si in 0u64..2u64 {
+        let side = sides[si]
+        let sign = signs[si]
+        let thigh_q = Vec.with_capacity<std.json.Value>(37u64)
+        let knee_q = Vec.with_capacity<std.json.Value>(37u64)
+        let ankle_q = Vec.with_capacity<std.json.Value>(37u64)
+        let arm_q = Vec.with_capacity<std.json.Value>(37u64)
+        let mk_q = |ang: f32| -> std.json.Value {
+            let qs = Vec.with_capacity<std.json.Value>(4u64)
+            qs.push(mo_f32_json(std.f32.sin(ang * 0.5f32)))
+            qs.push(mo_f32_json(0.0f32))
+            qs.push(mo_f32_json(0.0f32))
+            qs.push(mo_f32_json(std.f32.cos(ang * 0.5f32)))
+            j_list(move qs)
+        }
+        for k in 0u64..37u64 {
+            let theta = times[k] / period * LOCO_TAU + phase
+            let swing = sign * std.f32.sin(theta)
+            let neg_cos = -sign * std.f32.cos(theta)
+            let bend = 0.04f32 + 0.58f32 * amplitude * (if neg_cos > 0.0f32 { neg_cos } else { 0.0f32 })
+            thigh_q.push(mk_q(amplitude * swing - bend * 0.5f32))
+            knee_q.push(mk_q(bend))
+            ankle_q.push(mk_q(-amplitude * swing - bend * 0.5f32))
+            arm_q.push(mk_q(-0.6f32 * amplitude * swing))
+        }
+        let bones: [str; 4] = ["thigh.${side}", "knee.${side}", "ankle.${side}", "arm.${side}"]
+        let vals_all = Vec.with_capacity<std.json.Value>(4u64)
+        vals_all.push(j_list(move thigh_q))
+        vals_all.push(j_list(move knee_q))
+        vals_all.push(j_list(move ankle_q))
+        vals_all.push(j_list(move arm_q))
+        for bi in 0u64..4u64 {
+            let co = std.json.object()
+            co.push("node", j_str(bones[bi]))
+            co.push("path", j_str("rotation"))
+            co.push("times", j_list(time_vals.clone()))
+            co.push("values", vals_all[bi].clone())
+            chans.push(co.finish())
+        }
+    }
+    let clip = std.json.object()
+    clip.push("name", j_str(name))
+    clip.push("channels", j_list(move chans))
+    clip.finish()
+}
+
+priv fn lt_build_robot_prepare_args() -> str {
+    // Exact geometry + 16-bone rig + `wave` clip from `tests/plugins/visual_diagnostics.py::make_character()`
+    // plus the 7 procedural locomotion clips, `locomotion`, and `markers` from `tests/plugins/model_locomotion.py::robot()`.
+    let base_json = r##"{
+        "id": "walker",
+        "author": "Engine diagnostics",
+        "license": "Original test geometry",
+        "distribute": true,
+        "geometry": {
+            "parts": [
+                {"kind":"capsule","translation":[0,1.085,0],"size":[0.54,0.65,0.39],"color":"#e8e5dc","roughness":0.34,"metallic":0.19,"segments":12},
+                {"kind":"box","translation":[0,1.08,0.18],"size":[0.31,0.21,0.07],"color":"#fa6228","roughness":0.34,"metallic":0.19,"segments":8,"bevel":0.17},
+                {"kind":"cylinder","translation":[0,1.42,0],"size":[0.22,0.2,0.22],"color":"#252e42","roughness":0.16,"metallic":0.6,"segments":12},
+                {"kind":"box","translation":[0,1.7,0],"size":[0.72,0.51,0.51],"color":"#e8e5dc","roughness":0.34,"metallic":0.19,"segments":8,"bevel":0.22},
+                {"kind":"box","translation":[0,0.79,0],"size":[0.43,0.21,0.3],"color":"#252e42","roughness":0.34,"metallic":0.19,"segments":8,"bevel":0.13},
+                {"kind":"capsule","translation":[0.408,1.132,0],"size":[0.16,0.266,0.16],"color":"#e8e5dc","segments":10},
+                {"kind":"capsule","translation":[0.425,0.888,0],"size":[0.174,0.217,0.17],"color":"#e8e5dc","segments":10},
+                {"kind":"sphere","translation":[0.425,0.73,0.015],"size":[0.178,0.207,0.19],"color":"#252e42","segments":10},
+                {"kind":"capsule","translation":[0.15,0.577,0],"size":[0.21,0.326,0.217],"color":"#e8e5dc","segments":10},
+                {"kind":"capsule","translation":[0.158,0.27,0],"size":[0.19,0.276,0.205],"color":"#e8e5dc","segments":10},
+                {"kind":"box","translation":[0.16,0.085,0.051],"size":[0.242,0.17,0.369],"color":"#fa6228","segments":8,"bevel":0.17},
+                {"kind":"capsule","translation":[-0.408,1.132,0],"size":[0.16,0.266,0.16],"color":"#e8e5dc","segments":10},
+                {"kind":"capsule","translation":[-0.425,0.888,0],"size":[0.174,0.217,0.17],"color":"#e8e5dc","segments":10},
+                {"kind":"sphere","translation":[-0.425,0.73,0.015],"size":[0.178,0.207,0.19],"color":"#252e42","segments":10},
+                {"kind":"capsule","translation":[-0.15,0.577,0],"size":[0.21,0.326,0.217],"color":"#e8e5dc","segments":10},
+                {"kind":"capsule","translation":[-0.158,0.27,0],"size":[0.19,0.276,0.205],"color":"#e8e5dc","segments":10},
+                {"kind":"box","translation":[-0.16,0.085,0.051],"size":[0.242,0.17,0.369],"color":"#fa6228","segments":8,"bevel":0.17}
+            ]
+        },
+        "settings": {
+            "rig": {
+                "type": "custom",
+                "smooth": 1,
+                "softness": 0.24,
+                "testPose": false,
+                "joints": [
+                    {"name":"hip","position":[0,0.78,0],"radius":0.22},
+                    {"name":"spine","parent":"hip","position":[0,1.02,0],"radius":0.33},
+                    {"name":"neck","parent":"spine","position":[0,1.37,0]},
+                    {"name":"head","parent":"neck","position":[0,1.59,0],"tip":[0,1.91,0],"radius":0.3},
+                    {"name":"arm.L","parent":"spine","position":[0.33,1.27,0],"radius":0.11},
+                    {"name":"elbow.L","parent":"arm.L","position":[0.425,1.02,0],"radius":0.12},
+                    {"name":"wrist.L","parent":"elbow.L","position":[0.425,0.78,0],"tip":[0.425,0.7,0.02],"radius":0.135},
+                    {"name":"thigh.L","parent":"hip","position":[0.14,0.72,0]},
+                    {"name":"knee.L","parent":"thigh.L","position":[0.153,0.44,0.012]},
+                    {"name":"ankle.L","parent":"knee.L","position":[0.16,0.135,0],"tip":[0.16,0.07,0.163]},
+                    {"name":"arm.R","parent":"spine","position":[-0.33,1.27,0],"radius":0.11},
+                    {"name":"elbow.R","parent":"arm.R","position":[-0.425,1.02,0],"radius":0.12},
+                    {"name":"wrist.R","parent":"elbow.R","position":[-0.425,0.78,0],"tip":[-0.425,0.7,0.02],"radius":0.135},
+                    {"name":"thigh.R","parent":"hip","position":[-0.14,0.72,0]},
+                    {"name":"knee.R","parent":"thigh.R","position":[-0.153,0.44,0.012]},
+                    {"name":"ankle.R","parent":"knee.R","position":[-0.16,0.135,0],"tip":[-0.16,0.07,0.163]}
+                ]
+            },
+            "animations": [
+                {
+                    "name": "wave",
+                    "channels": [
+                        {"node":"arm.L","path":"rotation","times":[0,0.75,1.5],"values":[[0,0,0,1],[0,0,0.38941834,0.921061],[0,0,0,1]]},
+                        {"node":"elbow.L","path":"rotation","times":[0,0.75,1.5],"values":[[0,0,0,1],[0,0,0.39860933,0.9171208],[0,0,0,1]]},
+                        {"node":"neck","path":"rotation","times":[0,0.75,1.5],"values":[[0,0,0,1],[0,0,-0.059964006,0.99820054],[0,0,0,1]]}
+                    ]
+                }
+            ],
+            "locomotion": {
+                "fps": 30,
+                "clips": {
+                    "walk": {"velocity":[0,1.18]},
+                    "run": {"velocity":[0,3.03],"followJoint":{"ankle.L":1,"ankle.R":0.5}},
+                    "idle": {},
+                    "wave": {"kind":"action"},
+                    "start": {"kind":"start","velocity":[0,1.18]},
+                    "stop": {"kind":"stop","velocity":[0,1.18],"contacts":{"ankle.L":[[0.16,0.31]]}},
+                    "left": {"kind":"turn","yaw":-1.57,"contacts":{"ankle.L":[[0,0.14],[0.35,0.52]],"ankle.R":[[0.14,0.35]]}},
+                    "right": {"kind":"turn","yaw":1.57,"contacts":{"ankle.L":[[0,0.14],[0.35,0.52]],"ankle.R":[[0.14,0.35]]}}
+                }
+            },
+            "markers": {
+                "walk": [{"name":"left","time":0.19},{"name":"right","time":0.74}]
+            },
+            "threshold": 48,
+            "triangles": 22000,
+            "coarseTriangles": 3000
+        }
+    }"##
+    let root = imp_json_parse(base_json)
+    let settings = match root.get_view("settings") { .Some(s) => s.to_owned(), .None => std.json.object().finish() }
+    let anims = Vec.new<std.json.Value>()
+    if settings.get_view("animations") is .Some(.List { items }) {
+        for i in 0u64..items.len() { anims.push(items[i].clone()) }
+    }
+    anims.push(lt_legs_clip_json("idle", 2.0f32, 0.0f32, 0.0f32))
+    anims.push(lt_legs_clip_json("walk", 1.1f32, 0.37f32, 0.0f32))
+    anims.push(lt_legs_clip_json("run", 0.68f32, 0.61f32, 2.76f32))
+    anims.push(lt_legs_clip_json("start", 0.34f32, 0.14f32, 0.0f32))
+    anims.push(lt_legs_clip_json("stop", 0.31f32, 0.14f32, LOCO_PI))
+    anims.push(lt_legs_clip_json("left", 0.52f32, 0.18f32, LOCO_PI))
+    anims.push(lt_legs_clip_json("right", 0.52f32, 0.18f32, 0.0f32))
+    settings = imp_json_obj_set(settings, "animations", j_list(move anims))
+    root = imp_json_obj_set(root, "settings", settings)
+    encode_json_val(root)
+}
+
+test "locomotion_canonical_bone_names_match_origin_main" {
+    assert canonical_bone_name("mixamorig:Hips") == "pelvis"
+    assert canonical_bone_name("hip") == "pelvis"
+    assert canonical_bone_name("mixamorig:LeftUpLeg") == "thighl"
+    assert canonical_bone_name("bip001_LeftFoot") == "footl"
+    assert canonical_bone_name("r_foot") == "footr"
+    assert canonical_bone_name("ankle.L") == "footl"
+    assert canonical_bone_name("ankle.R") == "footr"
+    assert canonical_bone_name("knee.L") == "kneel"
+    assert canonical_bone_name("wrist.R") == "handr"
+    assert canonical_bone_name("arm.L") == "upperarml"
+    assert canonical_bone_name("elbow.R") == "lowerarmr"
+}
+
+test "locomotion_one_editable_toe_holds_pitch_without_dropping_twist" {
+    // 1:1 port of `origin/main:crates/world/src/visual/evaluator/plant.rs::tests::one_editable_toe_can_hold_pitch_without_dropping_twist`
+    let nodes = Vec.new<world.RigNode>()
+    nodes.push(world.RigNode { name: "ankle", parent: .None, rest: world.BoneTrs.identity(), matrix: .None })
+    nodes.push(world.RigNode { name: "mixamorig:LeftToeBase", parent: .Some(0u64), rest: world.BoneTrs.identity(), matrix: .None })
+    nodes.push(world.RigNode { name: "ToeEnd", parent: .Some(0u64), rest: world.BoneTrs.identity(), matrix: .None })
+    let rig = world.Rig { nodes: move nodes, skins: Vec.new<world.RigSkin>(), clips: Vec.new<world.RigClip>(), packed: Vec.new<[u32; 2]>(), morphs: Vec.new<world.MorphRow>() }
+    assert pe_toe_node(rig, 0u64, .None) == .Some(1u64)
+    rig.nodes.push(world.RigNode { name: "ball_l", parent: .Some(0u64), rest: world.BoneTrs.identity(), matrix: .None })
+    assert pe_toe_node(rig, 0u64, .None) == .None
+    assert pe_toe_node(rig, 0u64, .Some("ball_l")) == .Some(3u64)
+    assert pe_toe_node(rig, 0u64, .Some("ankle")) == .None
+
+    let pl = LocoPlant {
+        foot: GaitFoot {
+            node: "ankle", root: "hip", joint: "knee", toe: .Some("ball_l"),
+            height: 0.09f32, up: [0.0f32, 1.0f32, 0.0f32], sole: [0.0f32, -0.09f32, 0.0f32], forward: [0.0f32, 0.0f32, 1.0f32],
+        }
+        support: "plane", contact: true, since: 11u32, weight: 1.0f32
+        origin: [0.0f32, 0.0f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        normal: [0.0f32, 1.0f32, 0.0f32], anchor: [0.0f32, 0.0f32, 0.0f32]
+        target: [0.0f32, 0.09f32, 0.0f32], raw: [0.0f32, 0.0f32, 0.0f32]
+        local: [0.0f32, 0.0f32, 0.0f32], raw_drift: 0.0f32, bend: [0.0f32, 0.0f32, 1.0f32]
+        follow_joint: 0.0f32
+    }
+    let yaw = pe_math.Quat.from_rotation_y(0.3f32)
+    let q = yaw.mul_quat(pe_math.Quat.from_rotation_x(0.35f32))
+    let weights: [f32; 3] = [0.0f32, 0.5f32, 1.0f32]
+    let tracks = world.RigTracks { exact: Vec.new<world.RigKey>(), packed: Vec.new<u32>() }
+    for wi in 0u64..3u64 {
+        let w = weights[wi]
+        let p = eval_controlled_pose(rig, tracks, .None, 0.0f32, false, pe_math.Mat4.identity(), .None)
+        p.locals[3u64].rotation = q.to_array()
+        pe_compose(rig, mut p, 3u64)
+        let .Some(row) = pe_plant_toe(rig, mut p, 0u64, pl, w, pe_math.Mat4.identity()) else { assert false; return }
+        let toe = p.nodes[3u64]
+        assert toe.transform_vector3(pe_math.Vec3.unit_x()).distance(yaw.mul_vec3(pe_math.Vec3.unit_x())) < 1.0e-5f32
+        assert std.f32.abs(row.raw_angle - 0.35f32) < 1.0e-5f32
+        let pitch = loco_angle_from_dot(toe.transform_vector3(pe_math.Vec3.unit_y()).dot(pe_math.Vec3.unit_y()))
+        assert std.f32.abs(pitch - 0.35f32 * (1.0f32 - w)) < 1.0e-4f32
+    }
+}
+
+test "locomotion_model_locomotion_py_end_to_end_parity" {
+    let ap = ImportersAuthorPlugin.new()
+    let reg = pe_plugin.CommandRegistry.new()
+    let reg_res = try ap.register_commands(mut reg)
+    assert reg_res.is_ok()
+    let store = LocoTestStore.new()
+
+    // 1. `seed()`: prepare `walker` with full rig, 8 clips, locomotion DB, and markers
+    let prep_out = store.run_cmd(ap, reg, "models.prepare", lt_build_robot_prepare_args()) catch { _ => { assert false; return } }
+    let prep_v = imp_json_parse(prep_out)
+    let .Some(details_v) = prep_v.get_view("details") else { assert false; return }
+    let .Some(report_v) = details_v.get_view("report") else { assert false; return }
+    let .Some(loco_v) = report_v.get_view("locomotion") else { assert false; return }
+    let .Some(rig_v) = loco_v.get_view("rig") else { assert false; return }
+    let .Some(.List { items: feet_items }) = rig_v.get_view("feet") else { assert false; return }
+    assert feet_items.len() == 2u64
+    assert mo_json_u64(loco_v, "samples", 0u64) > 100u64
+    assert mo_json_u64(loco_v, "matchFeatureBytes", 0u64) > mo_json_u64(loco_v, "graphFeatureBytes", 0u64)
+
+    // 2. `search()`: walk -> run across 16 phases + transitions + action + motion table + invalid request
+    let match_pos_sum: f32 = 0.0f32
+    let graph_pos_sum: f32 = 0.0f32
+    let seen_frames = Vec.new<u64>()
+    for i in 0u64..16u64 {
+        let sec = 0.089f32 * i.to_f32()
+        let qargs = "{\"id\":\"walker\",\"clip\":\"walk\",\"seconds\":${sec},\"iterations\":4,\"query\":{\"velocity\":[0,0,3.03],\"facing\":[0,1]}}"
+        let m_out = store.run_cmd(ap, reg, "models.match", qargs) catch { _ => { assert false; return } }
+        let mv = imp_json_parse(m_out)
+        let .Some(m_obj) = mv.get_view("match") else { assert false; return }
+        let .Some(g_obj) = mv.get_view("graph") else { assert false; return }
+        assert mo_json_str(m_obj, "clip", "") == "run"
+        assert mo_json_str(g_obj, "clip", "") == "run"
+        assert mo_json_u64(m_obj, "candidates", 0u64) > mo_json_u64(g_obj, "candidates", 0u64)
+        let .Some(mc) = m_obj.get_view("cost") else { assert false; return }
+        let .Some(gc) = g_obj.get_view("cost") else { assert false; return }
+        assert mo_json_f32(mc, "total", 99.0f32) <= mo_json_f32(gc, "total", -99.0f32) + 1.0e-5f32
+        match_pos_sum += mo_json_f32(m_obj, "positionRms", 0.0f32)
+        graph_pos_sum += mo_json_f32(g_obj, "positionRms", 0.0f32)
+        let fr = mo_json_u64(m_obj, "frame", 0u64)
+        let dup = false
+        for fi in 0u64..seen_frames.len() { if seen_frames[fi] == fr { dup = true; break } }
+        if !dup { seen_frames.push(fr) }
+    }
+    assert match_pos_sum < graph_pos_sum
+    assert seen_frames.len() >= 3u64
+
+    // Start, stop, right, left, and action=wave transitions
+    let t_inits: [str; 4] = ["idle", "run", "walk", "walk"]
+    let t_vels: [str; 4] = ["[0,0,1.2]", "[0,0,0]", "[0,0,0.1]", "[0,0,0.1]"]
+    let t_faces: [str; 4] = ["[0,1]", "[0,1]", "[1,0]", "[-1,0]"]
+    let t_want: [str; 4] = ["start", "stop", "right", "left"]
+    for ti in 0u64..4u64 {
+        let qargs = "{\"id\":\"walker\",\"clip\":\"${t_inits[ti]}\",\"seconds\":0.178,\"iterations\":2,\"query\":{\"velocity\":${t_vels[ti]},\"facing\":${t_faces[ti]}}}"
+        let m_out = store.run_cmd(ap, reg, "models.match", qargs) catch { _ => { assert false; return } }
+        let mv = imp_json_parse(m_out)
+        let .Some(m_obj) = mv.get_view("match") else { assert false; return }
+        let .Some(g_obj) = mv.get_view("graph") else { assert false; return }
+        assert mo_json_str(m_obj, "clip", "") == t_want[ti]
+        assert mo_json_str(g_obj, "clip", "") == t_want[ti]
+    }
+    let wave_out = store.run_cmd(ap, reg, "models.match", "{\"id\":\"walker\",\"clip\":\"walk\",\"seconds\":0.23,\"query\":{\"action\":\"wave\"}}") catch { _ => { assert false; return } }
+    let wave_v = imp_json_parse(wave_out)
+    let .Some(wm) = wave_v.get_view("match") else { assert false; return }
+    assert mo_json_str(wm, "clip", "") == "wave"
+
+    // `models.inspect(table="motion")` cursor pagination & `path == [0,0,0]`
+    let m_page1 = store.run_cmd(ap, reg, "models.inspect", "{\"id\":\"walker\",\"table\":\"motion\",\"clip\":\"walk\",\"limit\":7}") catch { _ => { assert false; return } }
+    let mp1 = imp_json_parse(m_page1)
+    let .Some(.List { items: r1 }) = mp1.get_view("rows") else { assert false; return }
+    assert r1.len() == 7u64
+    let .Some(.List { items: p0 }) = r1[0u64].get_view("path") else { assert false; return }
+    assert p0.len() == 3u64
+    assert std.f32.abs(mo_val_f32(p0[0u64], 9.0f32)) < 1.0e-5f32
+    assert std.f32.abs(mo_val_f32(p0[1u64], 9.0f32)) < 1.0e-5f32
+    assert std.f32.abs(mo_val_f32(p0[2u64], 9.0f32)) < 1.0e-5f32
+    let cur1 = mo_json_str(mp1, "cursor", "")
+    assert !cur1.is_empty()
+    let m_page2 = store.run_cmd(ap, reg, "models.inspect", "{\"id\":\"walker\",\"table\":\"motion\",\"clip\":\"walk\",\"limit\":7,\"cursor\":\"${cur1}\"}") catch { _ => { assert false; return } }
+    let mp2 = imp_json_parse(m_page2)
+    let .Some(.List { items: r2 }) = mp2.get_view("rows") else { assert false; return }
+    assert mo_json_u64(r2[0u64], "frame", 0u64) == 7u64
+
+    // Reject invalid locomotion request
+    let bad_match = try store.run_cmd(ap, reg, "models.match", "{\"id\":\"walker\",\"query\":{\"minRate\":3,\"maxRate\":0.3}}")
+    assert bad_match.is_err()
+    if bad_match is .Err(pe_plugin.PluginError.Refused { message, .. }) {
+        assert lt_str_contains(message, "invalid locomotion")
+    } else {
+        assert false
+    }
+
+    // `models.pose` with elevated `floor: 0.08` and manual locomotion
+    let p_floor_out = store.run_cmd(ap, reg, "models.pose", "{\"id\":\"walker\",\"clip\":\"idle\",\"seconds\":0.17,\"floor\":0.08,\"animation\":{\"locomotion\":{\"mode\":\"manual\"}},\"limit\":3}") catch { _ => { assert false; return } }
+    let pf_v = imp_json_parse(p_floor_out)
+    let .Some(pf_sum) = pf_v.get_view("summary") else { assert false; return }
+    let .Some(pf_loco) = pf_sum.get_view("locomotion") else { assert false; return }
+    assert mo_json_u64(pf_loco, "plants", 0u64) == 2u64
+    let .Some(.List { items: pf_contacts }) = pf_loco.get_view("contacts") else { assert false; return }
+    assert pf_contacts.len() == 2u64
+    for ci in 0u64..pf_contacts.len() {
+        assert mo_json_f32(pf_contacts[ci], "error", 9.0f32) < 0.005f32
+    }
+    let .Some(.List { items: pf_surfs }) = pf_loco.get_view("surfaces") else { assert false; return }
+    assert pf_surfs.len() == 2u64
+
+    // 3. `retarget()`: derive `shorter` (`fitHeight: 1.54`, `clips: ["idle"]`, retarget `walk` -> `short-walk`, re-index)
+    let short_args = r##"{
+        "id": "shorter",
+        "source": "walker",
+        "settings": {
+            "clips": ["idle"],
+            "fitHeight": 1.54,
+            "retarget": {"source": "walker", "clips": ["walk"], "prefix": "short-"},
+            "locomotion": {"clips": {"short-walk": {"kind": "cycle", "velocity": [0, 0.93]}}}
+        }
+    }"##
+    let short_out = store.run_cmd(ap, reg, "models.prepare", short_args) catch { _ => { assert false; return } }
+    let short_v = imp_json_parse(short_out)
+    let .Some(sd) = short_v.get_view("details") else { assert false; return }
+    let .Some(sr) = sd.get_view("report") else { assert false; return }
+    let .Some(sloco) = sr.get_view("locomotion") else { assert false; return }
+    let .Some(.List { items: stracks }) = sloco.get_view("tracks") else { assert false; return }
+    assert stracks.len() == 1u64
+    assert mo_json_str(stracks[0u64], "clip", "") == "short-walk"
+
+    // Verify retargeted hip height < 0.9 * source hip height
+    let sm_out = store.run_cmd(ap, reg, "models.inspect", "{\"id\":\"shorter\",\"table\":\"motion\",\"clip\":\"short-walk\",\"limit\":1}") catch { _ => { assert false; return } }
+    let wm_out = store.run_cmd(ap, reg, "models.inspect", "{\"id\":\"walker\",\"table\":\"motion\",\"clip\":\"walk\",\"limit\":1}") catch { _ => { assert false; return } }
+    let .Some(.List { items: sm_rows }) = imp_json_parse(sm_out).get_view("rows") else { assert false; return }
+    let .Some(.List { items: wm_rows }) = imp_json_parse(wm_out).get_view("rows") else { assert false; return }
+    let .Some(sm_pts) = sm_rows[0u64].get_view("points") else { assert false; return }
+    let .Some(wm_pts) = wm_rows[0u64].get_view("points") else { assert false; return }
+    let .Some(.List { items: sm_hip }) = sm_pts.get_view("hip") else { assert false; return }
+    let .Some(.List { items: wm_hip }) = wm_pts.get_view("hip") else { assert false; return }
+    assert mo_val_f32(sm_hip[1u64], 9.0f32) < mo_val_f32(wm_hip[1u64], 0.0f32) * 0.9f32
+
+    // Verify markers transferred intact onto `short-walk`
+    let sc_out = store.run_cmd(ap, reg, "models.inspect", "{\"id\":\"shorter\",\"table\":\"clips\"}") catch { _ => { assert false; return } }
+    let .Some(.List { items: sc_rows }) = imp_json_parse(sc_out).get_view("rows") else { assert false; return }
+    let found_sw = false
+    for ci in 0u64..sc_rows.len() {
+        if mo_json_str(sc_rows[ci], "name", "") == "short-walk" {
+            let .Some(.List { items: mks }) = sc_rows[ci].get_view("markers") else { assert false; return }
+            assert mks.len() == 2u64
+            assert mo_json_str(mks[0u64], "name", "") == "left"
+            assert mo_json_str(mks[1u64], "name", "") == "right"
+            found_sw = true
+        }
+    }
+    assert found_sw
+
+    // Verify `models.compatibility(mode="mesh")` rejects `incompatible_motion_basis`
+    let cmp_out = store.run_cmd(ap, reg, "models.compatibility", "{\"id\":\"walker\",\"replacement\":\"shorter\",\"mode\":\"mesh\"}") catch { _ => { assert false; return } }
+    let cmp_v = imp_json_parse(cmp_out)
+    assert !mo_json_bool(cmp_v, "compatible", true)
+    let .Some(.List { items: cmp_issues }) = cmp_v.get_view("issues") else { assert false; return }
+    let has_basis_err = false
+    for ii in 0u64..cmp_issues.len() {
+        if mo_json_str(cmp_issues[ii], "code", "") == "incompatible_motion_basis" { has_basis_err = true }
+    }
+    assert has_basis_err
+
+    // Verify full controlled `models.pose` (locomotion + masked wave layer + head look + right arm IK)
+    let pose_args = r##"{
+        "id": "walker",
+        "clip": "idle",
+        "seconds": 0.42,
+        "limit": 2,
+        "animation": {
+            "locomotion": {"mode": "manual"},
+            "layers": [{"clip": "wave", "mask": "spine", "weight": 0.6}],
+            "look": [{"node": "head", "target": [0.15, 1.42, 1]}],
+            "ik": [{"root": "arm.R", "joint": "elbow.R", "end": "wrist.R", "target": [-0.46, 1.19, 0.3], "pole": [-0.65, 0.95, 0]}]
+        }
+    }"##
+    let pose_out = store.run_cmd(ap, reg, "models.pose", pose_args) catch { _ => { assert false; return } }
+    let pose_v = imp_json_parse(pose_out)
+    let .Some(ps) = pose_v.get_view("summary") else { assert false; return }
+    assert mo_json_u64(ps, "look", 0u64) == 1u64
+    assert mo_json_u64(ps, "layers", 0u64) == 1u64
+    assert mo_json_u64(ps, "ik", 0u64) == 1u64
+    assert mo_json_u64(ps, "unresolvedTargets", 99u64) == 0u64
+    let .Some(ploco) = ps.get_view("locomotion") else { assert false; return }
+    assert mo_json_u64(ploco, "plants", 0u64) == 2u64
+    let .Some(.List { items: pcontacts }) = ploco.get_view("contacts") else { assert false; return }
+    assert pcontacts.len() == 2u64
+    for ci in 0u64..pcontacts.len() {
+        assert mo_json_f32(pcontacts[ci], "error", 9.0f32) < 0.005f32
+    }
+}

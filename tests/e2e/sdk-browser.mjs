@@ -17,7 +17,7 @@ try{
     const {Game,default:initialize}=await import('./player.js')
     const [module,world,code]=await Promise.all([
        WebAssembly.compileStreaming(fetch('./player_bg.wasm')),fetch('./world.json').then(r=>r.text()),
-       fetch('./orders.psbc').then(r=>r.arrayBuffer())])
+       fetch('./orders.venom').then(r=>r.ok?r.arrayBuffer():fetch('./orders.psbc').then(p=>p.arrayBuffer()))])
     await initialize({module_or_path:module})
     const make=()=>new Game(world,new Uint8Array(code))
     const primary=make()

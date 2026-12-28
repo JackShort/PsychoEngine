@@ -1,0 +1,262 @@
+/// Seals used by interactive play, the editor pipe and headless playback.
+namespace pe_player_desktop
+
+/// The main script can import helpers or bind one behavior per actor.
+priv fn project_program_sha(p: world.Project) -> str {
+    let h = pe_codec.Sha256Hasher.new()
+    h.update_str("${p.game.rules.len()}:${p.game.rules}")
+    for i in 0u64..p.scripts.len() {
+        let name = p.scripts.keys_view()[i]
+        let .Some(text) = p.scripts.val_at_view(i) else { continue }
+        h.update_str("${name.len()}:${name}${text.len()}:")
+        h.update_str(text)
+    }
+    h.finish_hex()
+}
+
+priv fn desktop_sealed_bytes(
+    root: str, manifest: std.json.Value, name: str,
+) -> Result<Vec<u8>,str> needs { std.sys.Fs } {
+    if !art.is_plain_name(name) { return .Err("Invalid build file name '${name}'") }
+    let path = manifest_file_path(root,manifest,name)
+    let folder = std.sys.Fs.resolve(root) catch { _ => return .Err("Cannot resolve build '${root}'") }
+    let actual = std.sys.Fs.resolve(path) catch { _ => return .Err("Missing ${name} in sealed build '${root}'") }
+    if !actual.starts_with("${folder}/") && !actual.starts_with("${folder}\\") {
+        return .Err("Build file '${name}' is outside '${folder}'")
+    }
+    let bytes = std.sys.Fs.read(actual) catch { _ => return .Err("Cannot read ${name} in sealed build '${root}'") }
+    if manifest.get_view("files") is .Some(rows) && rows.get_view(name) is .Some(pin) {
+        if pin.get_view("bytes") is .Some(length) && length.as_u64() != .Some(bytes.len()) {
+            return .Err("Length mismatch for ${name} in '${root}'")
+        }
+        let .Some(expected) = opt_str_field(pin,"sha256") else { return .Err("Missing digest for ${name}") }
+        if pe_codec.sha256(bytes.view_of()) != expected {
+            return .Err("Digest mismatch for ${name} in '${root}'")
+        }
+    }
+    .Ok(move bytes)
+}
+
+/// Resolve and verify the source files before loading native code. An older
+/// export can supply only orders.venom. A current build also carries the
+/// individual files for compiled native behaviors and their helper imports.
+priv fn load_live_sources(
+    root: str, manifest: std.json.Value, mut project: world.Project,
+) -> Result<(),str> needs { std.sys.Fs } {
+    let .Some(.Object { keys, values }) = manifest.get_view("files") else { return .Ok(()) }
+    let source = ""
+    for i in 0u64..keys.len() {
+        let name = keys[i]
+        if !art.is_plain_name(name) { return .Err("Invalid sealed file name ${name}") }
+        if opt_str_field(values[i],"path") is .Some(rel) && !art.is_plain_name(rel) {
+            return .Err("Invalid sealed file path for ${name}")
+        }
+        if desktop_virtual_page(name) {
+            if !valid_desktop_page(name) { return .Err("Invalid virtual texture page name ${name}") }
+            let .Some(bytes) = values[i].get_view("bytes") else { return .Err("No length supplied for ${name}") }
+            if (bytes.as_u64() ?? 0u64)==0u64 { return .Err("Empty virtual texture page ${name}") }
+        }
+        let orders = name == "orders.venom"
+        if !orders && !(name.starts_with("scripts/") && name.ends_with(".venom")) { continue }
+        let data = desktop_sealed_bytes(root,manifest,name)?
+        let text = std.text.from_utf8(data) catch { _ => return .Err("${name} is not valid UTF-8") }
+        if orders { source = move text; continue }
+        if name=="scripts/game_entry.venom" { continue }
+        if name.len()<=14u64 { return .Err("Missing script ID in ${name}") }
+        let id = name[8u64..name.len()-6u64].clone()
+        if !world.valid_id(id) { return .Err("Invalid script ID in ${name}") }
+        if project.scripts.get_view(id) is .Some(written) && written != text {
+            return .Err("The source in world.json differs from ${name}")
+        }
+        let _ = project.scripts.insert(id, move text)
+    }
+    if !source.is_empty() && !project.scripts.contains(project.game.rules) {
+        let script = world.extract_rules_script(source,project.game.rules)
+        let _ = project.scripts.insert(project.game.rules.clone(),move script)
+    }
+    .Ok(())
+}
+
+priv fn desktop_virtual_page(name: str) -> bool {
+    if !name.ends_with(".mat") || !name.contains("-v") { return false }
+    name.starts_with("materials/") || (name.starts_with("levels/") && name.contains("/materials/"))
+}
+
+priv fn valid_desktop_page(name: str) -> bool {
+    let parts = name.split("/")
+    if parts.len()==4u64 {
+        if parts[0u64]!="levels" || parts[2u64]!="materials" || parts[1u64].len()!=20u64 { return false }
+        let hex: [u8] = parts[1u64]
+        for i in 0u64..hex.len() {
+            if !(hex[i]>=48u8 && hex[i]<=57u8) && !(hex[i]>=97u8 && hex[i]<=102u8) { return false }
+        }
+    } else if parts.len()!=2u64 || parts[0u64]!="materials" { return false }
+    let tail = parts[parts.len()-1u64]
+    if tail.len()<6u64 { return false }
+    let stem = tail[0u64..tail.len()-4u64].clone()
+    let pair = stem.split("-v")
+    if pair.len()!=2u64 { return false }
+    let nums = pair[1u64].split("-")
+    if nums.len()!=3u64 { return false }
+    nums.push(pair[0u64].clone())
+    for i in 0u64..nums.len() {
+        let digits: [u8] = nums[i]
+        if digits.len()==0u64 { return false }
+        for j in 0u64..digits.len() { if digits[j]<48u8 || digits[j]>57u8 { return false } }
+        let num = std.num.parse_u64(nums[i]) catch { _ => return false }
+        if num>4294967295u64 { return false }
+    }
+    true
+}
+
+priv struct DesktopAssetSeals {
+    models: str
+    materials: str
+    virtuals: str
+    pages: u64
+}
+
+/// The page sequence matters as well as the geometry bytes. Two pages of
+/// equal content can move to new indices while all filenames stay intact.
+priv fn desktop_geometry_layout(raw: str) -> str {
+    let .Ok(doc) = try std.json.Value.parse(raw) else { return pe_codec.sha256_str(raw) }
+    let .Some(.List { items }) = doc.get_view("pages") else { return "" }
+    let layout = ""
+    for i in 0u64..items.len() {
+        let .Some(id) = items[i].get_view("id") else { return pe_codec.sha256_str(raw) }
+        let .Some(hash) = opt_str_field(items[i],"digest") else { return pe_codec.sha256_str(raw) }
+        layout.push("${std.json.Value.encode(id.to_owned())}:${hash.len()}:${hash}")
+    }
+    layout
+}
+
+priv fn desktop_asset_seals(
+    root: str, manifest: std.json.Value,
+) -> DesktopAssetSeals needs { std.sys.Fs } {
+    let pins = pe_codec.SortedMap.new<str>()
+    if manifest.get_view("files") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let name = keys[i]
+            if name=="world.sky" || name.starts_with("materials/") || name.contains("/materials/")
+                || (name.starts_with("scenery/") && name.ends_with(".mesh")) {
+                let _ = pins.insert(name.clone(),opt_str_field(values[i],"sha256") ?? "")
+            }
+        }
+    }
+    for name in ["scenery/foundation.mesh","materials/coarse.mat","world.sky"] {
+        if !pins.contains(name) {
+            let seal = file_sha_if_exists("${root}/${name}")
+            if !seal.is_empty() { let _ = pins.insert(name.clone(),seal) }
+        }
+    }
+    let models = pe_codec.Sha256Hasher.new()
+    let materials = pe_codec.Sha256Hasher.new()
+    let tiles = pe_codec.Sha256Hasher.new()
+    let count = 0u64
+    let scenery = text_or(manifest_file_path(root,manifest,"scenery.json"),"")
+    if !scenery.is_empty() { models.update_str(desktop_geometry_layout(scenery)) }
+    for i in 0u64..pins.len() {
+        let name = pins.keys_view()[i]
+        let row = "${name.len()}:${name}:${pins.val(i)}"
+        if name.starts_with("scenery/") { models.update_str(row) }
+        else { materials.update_str(row) }
+        if desktop_virtual_page(name) { tiles.update_str(row); count+=1u64 }
+    }
+    DesktopAssetSeals { models:models.finish_hex(), materials:materials.finish_hex(), virtuals:tiles.finish_hex(),pages:count }
+}
+
+/// An unsealed editor target uses the same validated package, asset bytes
+/// and program identity on open, swap, history validation and recovery.
+priv fn desktop_local_ui(root: str, project: world.Project, home: Option<str>) -> Result<Option<Vec<u8>>,str> needs { std.sys.Fs } {
+    let path = "${root}/interface.pui"
+    if std.sys.Fs.exists(path) catch { _ => false } {
+        let b = std.sys.Fs.read(path) catch { _ => return .Err("Could not read '${path}'") }
+        if b.len()>interface.NATIVE_MAX_PACKAGE_BYTES {
+            return .Err("UI package exceeds ${interface.NATIVE_MAX_PACKAGE_BYTES >> 20u64} MiB")
+        }
+        return .Ok(.Some(move b))
+    }
+    let jsx = std.sys.Fs.exists("${root}/ui/game.jsx") catch { _ => false }
+    let js = std.sys.Fs.exists("${root}/ui/game.js") catch { _ => false }
+    if !jsx && !js { return .Ok(.None) }
+    let (pkg,css,_) = load_project_ui_assets(root,project.assets,true,home)?
+    if pkg.code.is_empty() { return .Err("Empty UI program in '${root}/ui'") }
+    let b = pkg.encode_pui(css) catch { e => return .Err(e.message()) }
+    .Ok(.Some(move b))
+}
+
+/// Reopening an undo path must recover the bytes the editor recorded.
+priv fn read_live_checkpoint(s: LiveBuildSnapshot, home: Option<str> = .None) -> Result<LoadedLiveTarget,str> needs { std.sys.Fs } {
+    let target = read_live_target(s.path, home)?
+    let next = target.snap.clone_snap()
+    if s.world_sha != next.world_sha || s.scenery_sha != next.scenery_sha
+        || s.materials_sha != next.materials_sha || s.models_sha != next.models_sha
+        || s.script_sha != next.script_sha || s.ui_sha != next.ui_sha || s.virtual_sha != next.virtual_sha {
+        return .Err("The saved live build at '${s.path}' changed on disk")
+    }
+    target.snap.build = s.build.clone()
+    .Ok(move target)
+}
+
+
+/// The desktop's compressed page cache and the card's decoded tiles have
+/// separate budgets. Only this compressed cache has a 256 MiB floor.
+priv fn desktop_transfer_limit(project: world.Project) -> u64 {
+    let mib = 0u32
+    if project.game.budgets is .Some(budget) {
+        mib = match budget.resolve() {
+            .Ok(live) => live.rendering.virtual_cache_mib
+            .Err(_) => budget.rendering.virtual_cache_mib ?? 0u32
+        }
+    }
+    if mib<256u32 { mib=256u32 }
+    mib.to_u64()<<20u64
+}
+
+priv fn desktop_transfer_json(v: pe_render.VirtualTransferStats) -> std.json.Value {
+    let o = std.json.object()
+    o.push("requested",interface.j_u64(v.requested))
+    o.push("fetched",interface.j_u64(v.fetched))
+    o.push("fetchedBytes",interface.j_u64(v.fetched_bytes))
+    o.push("decoded",interface.j_u64(v.decoded))
+    o.push("hits",interface.j_u64(v.hits))
+    o.push("failed",interface.j_u64(v.failed))
+    o.push("applied",interface.j_u64(v.applied))
+    o.push("droppedStale",interface.j_u64(v.dropped_stale))
+    o.push("cacheResets",interface.j_u64(v.cache_resets))
+    o.push("peakCached",interface.j_u64(v.peak_cached))
+    o.push("cachedBytes",interface.j_u64(v.cached_bytes))
+    o.push("cachedPages",interface.j_u64(v.cached_pages))
+    o.push("limit",interface.j_u64(v.limit))
+    o.push("active",interface.j_u64(v.active))
+    // A prepared page goes straight to VirtualTiles.receive in the same call.
+    o.push("ready",interface.j_u64(0u64))
+    o.push("failedPages",interface.j_u64(v.failed_pages))
+    o.finish()
+}
+
+/// Keep the checked foundation and material arrays until the display adopts
+/// this change. A later file edit cannot replace bytes between validation and
+/// use. Detail pages remain streamed from the verified manifest as usual.
+pub struct LiveSealedScene {
+    pub manifest: art.PackManifest
+    pub pack: pe_stage.ScenePack
+    pub level: str
+}
+
+pub fn prepare_live_sealed_scene(
+    root: str, project: world.Project, play: Option<view world.Arcade>, format: art.BlockFormat,
+) -> Result<LiveSealedScene,str> needs { std.sys.Fs } {
+    let level = desktop_active_level_id(project,play)
+    let prefix = desktop_level_prefix(root,level)
+    let text = text_or("${root}/manifest.json","")
+    let manifest = art.PackManifest.read(root,std.bytes.of_str(text)) catch {
+        e => return .Err("Invalid scene manifest: ${e}")
+    }
+    let bytes = manifest.load("world.json") catch { e => return .Err("Cannot load scene: ${e}") }
+    let words = std.text.from_utf8_lossy(bytes)
+    let reading = world.read_world(words)
+    desktop_scope_project_for_level(mut reading.project,play,words,level,false)
+    let pack = pe_stage.ScenePack.of(move reading,manifest,prefix,format)?
+    .Ok(LiveSealedScene { manifest: move manifest, pack: move pack, level: move level })
+}

@@ -328,3 +328,30 @@ test "equal layered shading shares a row, and one that nobody wears is given to 
     assert r.row(coat(1.0f32)) == a
     assert r.rows.len() == 6u64
 }
+
+test "procedural proxy albedo replaces vertex paint without tinting instances or shadows" {
+    let (tables, slabs) = (PaintTables.new(), SlabRows.new())
+    let rgb = [0.32f32, 0.41f32, 0.52f32]
+    let vertex = pe_math.vec3(12.0f32, 24.0f32, 48.0f32).scale(1.0f32 / 255.0f32)
+    let ask = PaintAsk { part: PartFinish { imported: true }, vertex_mean: vertex, material: .Some(PieceMaterial { programmable: true }) }
+    let own = art.Finish { average: [0.5f32; 3] }
+    let (original, before) = paint_piece(ask, own, own, tables, mut slabs)
+    own.proxy_albedo = .Some(rgb)
+    let (paint, gives) = paint_piece(ask, own, own, tables, mut slabs)
+    let state = ActorState {}
+    let response = gives.under(paint, state)
+    assert response.albedo == rgb
+    assert response.coverage == before.under(original, state).coverage
+    assert paint.tinted(state.tint) == pe_math.Vec3.one()
+    assert paint.seen == vertex && paint.mean == pe_math.Vec3.splat(0.5f32)
+    let replacement = SurfaceLook { slot: 0u32 }
+    ask.part.surface = .Some(replacement)
+    assert paint_piece(ask, own, own, tables, mut slabs).1.proxy_albedo is .None
+    ask.part.surface = .None
+    ask.material = .Some(PieceMaterial { surface: .Some(replacement) })
+    assert paint_piece(ask, own, own, tables, mut slabs).1.proxy_albedo is .None
+    ask.material = .None
+    own.metallic = 1.0f32
+    let (metal, reflect) = paint_piece(ask, own, own, tables, mut slabs)
+    assert reflect.under(metal, ActorState { tint: pe_math.Vec3.splat(0.5f32) }).albedo == pe_math.Vec3.from_array(rgb).scale(0.375f32).to_array()
+}

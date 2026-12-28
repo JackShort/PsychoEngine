@@ -261,7 +261,10 @@ export function installGameAudio(readMixer,mainUrl,worklet,sealed){
     const failed=unavailable=>({...initial,buses,requested,available:false,unavailable,
       droppedRanges:[requested],missingFrames:a.frames})
     if(stop<=now)return failed('Requested output has already elapsed. No retrospective recording.')
-    if(stop-now>rate*12)throw Error('Choose an interval ending in the next twelve seconds')
+    // Keep the worklet allocation bounded, including explicit future ranges.
+    if(!Number.isSafeInteger(a.frames)||a.frames<1||a.frames>Math.max(rate,48000)*600||
+       !Number.isSafeInteger(start)||start<0||stop-now>Math.max(rate,48000)*660)
+      throw Error('Invalid game audio interval')
     if(queue.length&&start+queue[0].offset<now+Math.ceil(.015*rate))
       return failed('Earliest trigger needs 15 ms scheduling lead')
     const node=new AudioWorkletNode(ctx,'development-game-tap-v1',{
@@ -277,7 +280,7 @@ export function installGameAudio(readMixer,mainUrl,worklet,sealed){
         if(s.sample!==stamps.at(-1).sample)stamps.push(s)
       }
     }
-    const monitor=setInterval(history,66)
+    const monitor=setInterval(history,Math.max(66,Math.ceil(1000*(stop-now)/(rate*191))))
     try{
       const result=new Promise(resolve=>{
         timer=setTimeout(()=>resolve({failure:'Timeout or suspended audio clock'}),
@@ -317,9 +320,6 @@ export function installGameAudio(readMixer,mainUrl,worklet,sealed){
     const meters=sampled.meters.map(({bus,sum,peak,inactive})=>({bus,peak,
       rmsDbfs:sum>0?10*Math.log10(sum/(2*frames)):null,inactiveFrames:inactive}))
     const final=inspect(m,'camera')
-    let str=''
-    for(let offset=0;offset<pcm.length;offset+=16384)
-      str+=String.fromCharCode(...pcm.subarray(offset,offset+16384))
     const before=initial.mixer?.graphs?.continuous,after=final.mixer?.graphs?.continuous
     const count=read=>{
       const a=read(before?.timing),b=read(after?.timing)
@@ -346,7 +346,7 @@ export function installGameAudio(readMixer,mainUrl,worklet,sealed){
         streamReanchors:count(v=>v?.device?.reanchors),
         streamResets:count(v=>v?.epoch),
         physicalOutput:'unmeasured',deviceUnderruns:null,processorTimingAvailable:!!tapProcessing},
-      pcm:btoa(str)}
+      pcm}
   }
   globalThis.__developmentAudio=async({op,args:a,media})=>{
     if(op==='detach')return undo(a,true)

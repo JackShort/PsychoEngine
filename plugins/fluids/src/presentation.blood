@@ -1,0 +1,69 @@
+namespace pe_fluids
+
+/// Per-renderer state. No pipelines, buffers or textures are allocated until
+/// the game exposes a visible fluid, and only one view advances a given tick.
+pub struct FluidsPresentation {
+    pub active: Vec<FluidsRenderInst> = []
+    first_error: Option<str> = .None
+    stepped: bool = false
+}
+
+pub fn FluidsPresentation.prepare(
+    mut p: FluidsPresentation, mut k: pe_render.Keeper, painter: pe_render.Painter,
+    picture: pe_render.Picture, sim: FluidsState, alpha: f32, restart: bool = false,
+) -> Result<(), str> {
+    p.first_error = .None
+    p.stepped = false
+    let fresh = p.active.is_empty()
+    if fresh {
+        let inst = FluidsRenderInst.new_with_frame_layout(mut k.dev, painter.plugin_frame_layout()) catch {
+            why => return .Err("create fluids: ${why}")
+        }
+        p.active.push(move inst)
+    }
+    let plugin = FluidsRenderPlugin {}
+    pe_plugin.RenderPlugin.resize(plugin, mut p.active[0u64], mut k.dev, painter.drawn[0u64], painter.drawn[1u64]) catch {
+        why => return .Err("resize fluids: ${why}")
+    }
+    let frame = painter.frame_view(picture, fresh || restart)
+    frame.tick = sim.tick
+    frame.alpha = alpha
+    frame.restart = fresh || restart
+    pe_plugin.RenderPlugin.prepare(plugin, mut p.active[0u64], mut k.dev, sim, frame) catch {
+        why => return .Err("prepare fluids: ${why}")
+    }
+    .Ok(())
+}
+
+pub fn FluidsPresentation.encode(
+    mut p: FluidsPresentation, stage: pe_plugin.RenderStage,
+    ctx: pe_render.PainterStageCtx, mut e: pe_gpu_abi.CommandEncoder,
+) {
+    if p.active.is_empty() || p.first_error is .Some(_) { return }
+    if stage == .PreCompute {
+        if p.stepped { return }
+        p.stepped = true
+    } else if stage != .Translucent { return }
+    p.active[0u64].encode_with_frame(stage, mut e, ctx.pass_ctx, .Some(ctx.frame_group), .Some(ctx.color_image.id)) catch {
+        why => { p.first_error = .Some("draw fluids: ${why}") }
+    }
+}
+
+pub fn FluidsPresentation.check(p: FluidsPresentation) -> Result<(), str> {
+    if p.first_error is .Some(why) { return .Err(why.clone()) }
+    .Ok(())
+}
+
+/// Run the pre-compute stage without drawing or touching the color targets.
+/// A screenshot, film and clip must advance through the exact same grid ticks.
+pub fn FluidsPresentation.advance(mut p: FluidsPresentation, mut k: pe_render.Keeper, picture: pe_render.Picture) -> Result<(), str> {
+    if p.active.is_empty() || p.stepped { return .Ok(()) }
+    p.stepped = true
+    let e = pe_gpu_abi.CommandEncoder.new()
+    p.active[0u64].encode_with_frame(.PreCompute, mut e, pe_plugin.RenderPassCtx {
+        color_view_id: 0u32, depth_view_id: 0u32, width: picture.lens.width, height: picture.lens.height,
+        origin: pe_math.Vec3.zero()
+    }, .None) catch { why => return .Err("advance fluids: ${why}") }
+    let _ = k.submit(e) catch { why => return .Err("submit fluids: ${why}") }
+    .Ok(())
+}

@@ -1,0 +1,311 @@
+/// One display transform for native frame exports, capture and Studio.
+namespace pe_render
+
+priv fn diag_u16_le(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1u64].to_u16() << 8u16)
+}
+
+priv fn diag_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1u64].to_u32() << 8u32)
+        | (b[at + 2u64].to_u32() << 16u32)
+        | (b[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn diag_counts_at(b: [u8], at: u64) -> [u32; 4] {
+    [
+        diag_u32_le(b, at),
+        diag_u32_le(b, at + 4u64),
+        diag_u32_le(b, at + 8u64),
+        diag_u32_le(b, at + 12u64),
+    ]
+}
+
+priv fn diag_float_at(raw: [u8], off: u64, stride: u64) -> [f32; 4] {
+    let v = [0.0f32; 4]
+    for j in 0u64..4u64 {
+        v[j] = if stride == 8u64 {
+            pe_math.f16_to_f32(diag_u16_le(raw, off + j * 2u64))
+        } else {
+            std.f32.from_bits(diag_u32_le(raw, off + j * 4u64))
+        }
+    }
+    v
+}
+
+priv fn diag_clamp_byte(x: f32) -> u8 {
+    let c = pe_math.f32_clamp(x, 0.0f32, 1.0f32)
+    (c * 255.0f32 + 0.5f32).to_u8()
+}
+
+priv fn diag_srgb_byte(x: f32) -> u8 {
+    let c = pe_math.f32_clamp(x, 0.0f32, 1.0f32)
+    let s = if c <= 0.0031308f32 { 12.92f32 * c } else { 1.055f32 * std.f32.pow(c, 1.0f32 / 2.4f32) - 0.055f32 }
+    diag_clamp_byte(s)
+}
+
+priv fn diag_filmic(x: f32) -> f32 {
+    let v = pe_math.f32_max(x, 0.0f32)
+    (v * (2.51f32 * v + 0.03f32)) / (v * (2.43f32 * v + 0.59f32) + 0.14f32)
+}
+
+pub fn diag_palette(tag: u32) -> [u8; 3] {
+    let a = ((tag.to_u64() * 0x9e3779b9u64) & 0xffff_ffffu64).to_f64() / 4294967295.0
+    let tau = 6.283185307179586
+    let ph = tau * a
+    let r = (140.0 + 106.0 * std.f64.cos(ph) + 0.5).to_u8()
+    let g = (140.0 + 106.0 * std.f64.cos(ph - tau / 3.0) + 0.5).to_u8()
+    let b = (140.0 + 106.0 * std.f64.cos(ph - tau * 2.0 / 3.0) + 0.5).to_u8()
+    [r, g, b]
+}
+
+priv fn diag_velocity_rgb(x: f32, y: f32) -> [u8; 3] {
+    let mag = std.f32.sqrt(x * x + y * y)
+    let strength = pe_math.f32_min(std.f32.log2(1.0f32 + 4.0f32 * mag), 5.0f32) * 0.2f32
+    let denom = pe_math.f32_max(mag, 1.0e-5f32)
+    let a0 = x
+    let a1 = -0.5f32 * x + 0.8660254f32 * y
+    let a2 = -0.5f32 * x - 0.8660254f32 * y
+    [
+        diag_clamp_byte(0.29f32 + strength * (0.27f32 + 0.43f32 * a0 / denom)),
+        diag_clamp_byte(0.29f32 + strength * (0.27f32 + 0.43f32 * a1 / denom)),
+        diag_clamp_byte(0.29f32 + strength * (0.27f32 + 0.43f32 * a2 / denom)),
+    ]
+}
+
+priv fn diag_heat_rgb(t_in: f32) -> [u8; 3] {
+    let anchors: [[f32; 3]; 7] = [
+        [16.0f32, 21.0f32, 40.0f32],
+        [51.0f32, 55.0f32, 159.0f32],
+        [20.0f32, 158.0f32, 194.0f32],
+        [105.0f32, 221.0f32, 157.0f32],
+        [255.0f32, 215.0f32, 83.0f32],
+        [248.0f32, 81.0f32, 36.0f32],
+        [255.0f32, 232.0f32, 240.0f32],
+    ]
+    let x = pe_math.f32_clamp(t_in, 0.0f32, 1.0f32) * 6.0f32
+    let i_raw = x.to_u64()
+    let i = if i_raw > 5u64 { 5u64 } else { i_raw }
+    let f = x - i.to_f32()
+    [
+        (anchors[i][0u64] + (anchors[i + 1u64][0u64] - anchors[i][0u64]) * f + 0.5f32).to_u8(),
+        (anchors[i][1u64] + (anchors[i + 1u64][1u64] - anchors[i][1u64]) * f + 0.5f32).to_u8(),
+        (anchors[i][2u64] + (anchors[i + 1u64][2u64] - anchors[i][2u64]) * f + 0.5f32).to_u8(),
+    ]
+}
+
+priv fn diag_fract_pos(x: f32) -> f32 {
+    let r = x - std.f32.floor(x)
+    if r < 0.0f32 { r + 1.0f32 } else { r }
+}
+
+priv fn diag_uv_coordinates(u: f32, v: f32) -> [u8; 3] {
+    let fu = if u >= 0.0f32 && u <= 1.0f32 { u } else { diag_fract_pos(u) }
+    let fv = if v >= 0.0f32 && v <= 1.0f32 { v } else { diag_fract_pos(v) }
+    let outside = u < -1.0e-4f32 || u > 1.0001f32 || v < -1.0e-4f32 || v > 1.0001f32
+    [diag_clamp_byte(fu), diag_clamp_byte(fv), if outside { 140u8 } else { 0u8 }]
+}
+
+priv fn diag_digit(n: u64, left: u64, a: u64, b: u64) -> bool {
+    if b < 6u64 || b >= 11u64 || a < left || a >= left + 3u64 { return false }
+    let digits: [[u8; 5]; 8] = [
+        [7u8, 5u8, 5u8, 5u8, 7u8], [2u8, 6u8, 2u8, 2u8, 7u8],
+        [7u8, 1u8, 7u8, 4u8, 7u8], [7u8, 1u8, 3u8, 1u8, 7u8],
+        [5u8, 5u8, 7u8, 1u8, 1u8], [7u8, 4u8, 7u8, 1u8, 7u8],
+        [7u8, 4u8, 7u8, 5u8, 7u8], [7u8, 1u8, 2u8, 2u8, 2u8],
+    ]
+    ((digits[n][b - 6u64] >> (left + 2u64 - a).to_u8()) & 1u8) != 0u8
+}
+
+/// Each cell has an upward arrow and its zero-based column and row.
+/// They reverse along with the underlying UVs on a flipped projection.
+priv fn diag_uv_checker_cell(u: f32, v: f32) -> [f32; 3] {
+    let fx = diag_fract_pos(u) * 8.0f32
+    let fy = diag_fract_pos(v) * 8.0f32
+    let col = if fx >= 8.0f32 { 7u64 } else { fx.to_u64() }
+    let row = if fy >= 8.0f32 { 7u64 } else { fy.to_u64() }
+    let light = ((col + row) & 1u64) == 0u64
+    let a = (diag_fract_pos(fx) * 12.0f32).to_u64()
+    let b = (diag_fract_pos(fy) * 12.0f32).to_u64()
+    let arrow = if b >= 1u64 && b <= 3u64 {
+        a + b >= 6u64 && a <= b + 5u64
+    } else { b == 4u64 && (a == 5u64 || a == 6u64) }
+    if arrow || diag_digit(col, 2u64, a, b) || diag_digit(row, 7u64, a, b) {
+        return if light { [0.02f32; 3] } else { [0.85f32; 3] }
+    }
+    let warm = col.to_f32() / 7.0f32
+    let cool = row.to_f32() / 7.0f32
+    let tone = if light { 0.62f32 } else { 0.16f32 }
+    [tone * (0.62f32 + 0.38f32 * warm), tone * (0.86f32 - 0.14f32 * warm), tone * (0.62f32 + 0.38f32 * cool)]
+}
+
+/// Estimate one axis of a pixel's footprint from the nearest valid
+/// derivative. Sampling across a UV seam would bleed the opposite island.
+priv fn diag_uv_delta(raw: [u8], stride: u64, source: [f32; 4], next: u64, prev: u64) -> [f32; 2] {
+    let best = [0.0f32, 0.0f32]
+    let least = std.f32.MAX
+    for dir in 0u64..2u64 {
+        let j = if dir == 0u64 { next } else { prev }
+        if j >= raw.len() / stride { continue }
+        let other = diag_float_at(raw, j * stride, stride)
+        if other[3u64] <= 0.0f32 { continue }
+        let sign = if dir == 0u64 { 1.0f32 } else { -1.0f32 }
+        let dx = (other[0u64] - source[0u64]) * sign
+        let dy = (other[1u64] - source[1u64]) * sign
+        let dist = std.f32.sqrt(dx * dx + dy * dy)
+        if dist < least && dist <= source[2u64] * 1.5f32 + 1.0e-6f32 {
+            least = dist
+            best = [dx, dy]
+        }
+    }
+    best
+}
+
+priv fn diag_uv_checker_pixel(raw: [u8], stride: u64, width: u64, i: u64, source: [f32; 4]) -> [f32; 3] {
+    if source[2u64] < 1.0e-8f32 { return [0.16f32; 3] }
+    let count = raw.len() / stride
+    let x = i % width
+    let across = diag_uv_delta(raw, stride, source,
+        if x + 1u64 < width { i + 1u64 } else { count }, if x == 0u64 { count } else { i - 1u64 })
+    let down = diag_uv_delta(raw, stride, source, i + width, if i < width { count } else { i - width })
+    let sum = [0.0f32; 3]
+    for k in 0u64..16u64 {
+        let a = ((k % 4u64).to_f32() + 0.5f32) * 0.25f32 - 0.5f32
+        let b = ((k / 4u64).to_f32() + 0.5f32) * 0.25f32 - 0.5f32
+        let c = diag_uv_checker_cell(source[0u64] + across[0u64] * a + down[0u64] * b,
+            source[1u64] + across[1u64] * a + down[1u64] * b)
+        for n in 0u64..3u64 { sum[n] += c[n] }
+    }
+    for n in 0u64..3u64 { sum[n] *= 0.0625f32 }
+    sum
+}
+
+priv fn diag_tangent_sign_rgb(hand: f32, turn: f32, stored: f32) -> [u8; 3] {
+    if turn == 0.0f32 { return [110u8; 3] }
+    if stored > 0.5f32 && hand * turn < 0.0f32 { return [232u8, 32u8, 168u8] }
+    if hand < 0.0f32 { [240u8, 150u8, 48u8] } else { [70u8, 128u8, 214u8] }
+}
+
+/// Convert lossless native GPU rows to an RGBA image. Sight and cost
+/// carry four words, surface and light passes four half or full floats,
+/// and line passes carry RGBA8 with straight alpha.
+pub fn diag_render_preview_rgba(
+    key: str,
+    raw: [u8],
+    stride: u64,
+    width: u32,
+    exposure: f32,
+    near_m: f32,
+    far_m: f32,
+    bg_rgba: Option<[u8]>,
+) -> Vec<u8> {
+    if width == 0u32 || (stride != 4u64 && stride != 8u64 && stride != 16u64) || raw.len() < stride || raw.len() % stride != 0u64 { return Vec.new<u8>() }
+    if (key == "ids" || key == "materialIds" || key == "depth" || key == "deviceDepth" || key == "cost") && stride != 16u64 { return Vec.new<u8>() }
+    let count = raw.len() / stride
+    let out = Vec.filled<u8>(count * 4u64, 0u8)
+
+    // Precompute world position extent when rendering `position`
+    let pos_lo: [f32; 3] = [std.f32.MAX; 3]
+    let pos_hi: [f32; 3] = [-std.f32.MAX; 3]
+    if key == "position" && stride >= 8u64 {
+        for i in 0u64..count {
+            let v = diag_float_at(raw, i * stride, stride)
+            if v[3u64] > 0.0f32 {
+                for c in 0u64..3u64 {
+                    let f = v[c]
+                    if f < pos_lo[c] { pos_lo[c] = f }
+                    if f > pos_hi[c] { pos_hi[c] = f }
+                }
+            }
+        }
+        for c in 0u64..3u64 {
+            if !(pos_hi[c] > pos_lo[c]) { pos_hi[c] = pos_lo[c] + 1.0f32 }
+        }
+    }
+
+    let safe_near = pe_math.f32_max(near_m, 1.0e-4f32)
+    let safe_far = pe_math.f32_max(far_m, safe_near * 1.01f32)
+    let log_span = pe_math.f32_max(std.f32.ln(safe_far / safe_near), 1.0e-4f32)
+
+    for i in 0u64..count {
+        let off = i * stride
+        let po = i * 4u64
+        if key == "ids" || key == "materialIds" || key == "depth" || key == "deviceDepth" {
+            let cs = diag_counts_at(raw, off)
+            if cs[1u64] == 0u32 { continue }
+            let rgb: [u8; 3] = if key == "ids" {
+                diag_palette(cs[0u64])
+            } else if key == "materialIds" {
+                diag_palette(cs[1u64] - 1u32)
+            } else if key == "depth" {
+                let z = pe_math.f32_max(std.f32.from_bits(cs[2u64]), safe_near)
+                let d = diag_clamp_byte(1.0f32 - std.f32.ln(z / safe_near) / log_span)
+                [d, d, d]
+            } else {
+                let dz = pe_math.f32_max(std.f32.from_bits(cs[3u64]), 0.0f32)
+                let q = diag_clamp_byte(std.f32.sqrt(std.f32.sqrt(dz)))
+                [q, q, q]
+            }
+            out[po] = rgb[0u64]; out[po + 1u64] = rgb[1u64]; out[po + 2u64] = rgb[2u64]; out[po + 3u64] = 255u8
+        } else if key == "cost" {
+            let cs = diag_counts_at(raw, off)
+            let rgb = diag_heat_rgb(std.f32.log2(1.0f32 + cs[0u64].to_f32()) / 5.0f32)
+            out[po] = rgb[0u64]; out[po + 1u64] = rgb[1u64]; out[po + 2u64] = rgb[2u64]; out[po + 3u64] = 255u8
+        } else if stride == 8u64 || stride == 16u64 {
+            let vals = diag_float_at(raw, off, stride)
+            let (x, y, z, m) = (vals[0u64], vals[1u64], vals[2u64], vals[3u64])
+            if m == 0.0f32 { continue }
+            let rgb: [u8; 3] = if key == "normals" || key == "geomNormals" || key == "tangents" || key == "bitangents" {
+                [diag_clamp_byte(0.5f32 + 0.5f32 * x), diag_clamp_byte(0.5f32 + 0.5f32 * y), diag_clamp_byte(0.5f32 + 0.5f32 * z)]
+            } else if key == "roughness" {
+                let b = diag_clamp_byte(x); [b, b, b]
+            } else if key == "metallic" {
+                let b = diag_clamp_byte(y); [b, b, b]
+            } else if key == "ao" {
+                let b = diag_clamp_byte(z); [b, b, b]
+            } else if key == "tangentSign" {
+                diag_tangent_sign_rgb(x, y, z)
+            } else if key == "backfaces" {
+                if x > 0.5f32 { [74u8, 122u8, 190u8] } else { [222u8, 58u8, 44u8] }
+            } else if key == "uv" {
+                diag_uv_coordinates(x, y)
+            } else if key == "uvChecker" {
+                let c = diag_uv_checker_pixel(raw, stride, width.to_u64(), i, vals)
+                [diag_srgb_byte(c[0u64]), diag_srgb_byte(c[1u64]), diag_srgb_byte(c[2u64])]
+            } else if key == "matcap" || key == "albedo" {
+                [diag_srgb_byte(x), diag_srgb_byte(y), diag_srgb_byte(z)]
+            } else if key == "position" {
+                [
+                    diag_clamp_byte((x - pos_lo[0u64]) / (pos_hi[0u64] - pos_lo[0u64])),
+                    diag_clamp_byte((y - pos_lo[1u64]) / (pos_hi[1u64] - pos_lo[1u64])),
+                    diag_clamp_byte((z - pos_lo[2u64]) / (pos_hi[2u64] - pos_lo[2u64])),
+                ]
+            } else if key == "material" || key == "shadow" || key == "airVisibility" || key == "skin" {
+                [diag_clamp_byte(x), diag_clamp_byte(y), diag_clamp_byte(z)]
+            } else if key == "cloud" {
+                let lum = diag_srgb_byte(diag_filmic(x * exposure * 0.87f32))
+                let tb = diag_clamp_byte(1.0f32 - y) / 3u8
+                let db = diag_clamp_byte(pe_math.f32_clamp(z / 25.0f32, 0.0f32, 1.0f32)) / 2u8
+                [lum, if lum > tb { lum } else { tb }, if lum > db { lum } else { db }]
+            } else if key == "velocity" {
+                diag_velocity_rgb(x, y)
+            } else {
+                [diag_srgb_byte(diag_filmic(x * exposure * 0.87f32)), diag_srgb_byte(diag_filmic(y * exposure * 0.87f32)), diag_srgb_byte(diag_filmic(z * exposure * 0.87f32))]
+            }
+            out[po] = rgb[0u64]; out[po + 1u64] = rgb[1u64]; out[po + 2u64] = rgb[2u64]; out[po + 3u64] = 255u8
+        } else {
+            // RGBA8 overlay / wireframe composited over dimmed `bg_rgba` (or dark navy backdrop)
+            let a = raw[off + 3u64].to_f32() / 255.0f32
+            let bg_rgb: [f32; 3] = [13.0f32, 18.0f32, 28.0f32]
+            if bg_rgba is .Some(bg) && po + 4u64 <= bg.len() && bg[po + 3u64] > 0u8 {
+                bg_rgb = [bg[po].to_f32() * 0.48f32, bg[po + 1u64].to_f32() * 0.48f32, bg[po + 2u64].to_f32() * 0.48f32]
+            }
+            for c in 0u64..3u64 {
+                let v = raw[off + c].to_f32() * a + bg_rgb[c] * (1.0f32 - a)
+                out[po + c] = pe_math.f32_clamp(v + 0.5f32, 0.0f32, 255.0f32).to_u8()
+            }
+            out[po + 3u64] = 255u8
+        }
+    }
+    out
+}

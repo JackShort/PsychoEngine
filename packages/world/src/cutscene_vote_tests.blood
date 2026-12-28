@@ -1,0 +1,178 @@
+/// Unit tests for v1 cutscene `shots[].range`/`tracks`, per-play `holdInput`/`skip`/`skipBy`,
+/// multi-seat `fireP2` skip voting, `voters` persistence & seat-leave pruning, `skipVotes`,
+/// and `holdInput`/`spent_control` gameplay control isolation (`tests/e2e/desktop_split.py` 1:1).
+namespace world
+
+priv fn cutscene_vote_fixture_script() -> str {
+    r##"@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+    let th = cs.field("thumps") catch { _ => std.json.Cursor.new("[0,0]") }
+    let t0 = th.index(0).as_u64() catch { _ => 0u64 }
+    let t1 = th.index(1).as_u64() catch { _ => 0u64 }
+    let inp = ci.field("input") catch { _ => std.json.Cursor.new("{}") }
+    let f0 = false
+    let f1 = false
+    let pr = inp.field("pressed") catch { _ => std.json.Cursor.new("[]") }
+    while (pr.next_elem() catch { _ => .None }) is .Some(ev) {
+        let name = ev.as_str() catch { _ => "" }
+        if name == "fire" { f0 = true }
+        if name == "fireP2" { f1 = true }
+    }
+    if f0 { t0 += 1u64 }
+    if f1 { t1 += 1u64 }
+    let msg = ""
+    let seq_c = ci.field("sequence") catch { _ => std.json.Cursor.new("null") }
+    let sv_c = seq_c.field("skipVotes") catch { _ => std.json.Cursor.new("null") }
+    let of_n = sv_c.u64_or("of", 0u64) catch { _ => 0u64 }
+    if of_n > 0u64 {
+        let sc = 0u64
+        let seats_it = sv_c.field("seats") catch { _ => std.json.Cursor.new("[]") }
+        while (seats_it.next_elem() catch { _ => .None }) is .Some(_el) {
+            sc += 1u64
+        }
+        msg = "${sc} of ${of_n} want to skip"
+    }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"state\":{\"thumps\":[${t0},${t1}]}")
+    if f1 && t1 == 2u64 {
+        out.push_str(",\"sequence\":{\"play\":\"post\",\"holdInput\":true,\"skip\":\"fire\",\"skipBy\":\"all\"}")
+    }
+    out.push_str(",\"ui\":{\"message\":\"${msg}\",\"stats\":[{\"label\":\"One\",\"value\":${t0}},{\"label\":\"Two\",\"value\":${t1}}]}}")
+    .Ok(out.into_str_lossy())
+}"##
+}
+
+test "cutscene_vote: v1 range/tracks, holdInput, skipBy all, multi-seat fireP2, voters persistence, and skipVotes" {
+    let world_json = r##"{
+        "game": {
+            "schema": 1, "id": "split", "name": "Split", "scene": "main", "seed": 1, "tickLimit": 600, "rules": "game",
+            "environment": {}, "terrain": {"form": "void", "water": "dry"},
+            "play": {
+                "physics": {"gravity": [0, 0, 0]},
+                "controls": {"cursor": "visible", "move": true, "look": false, "players": 2, "actions": [{"id": "fire", "label": "Thump", "key": "Space", "button": 0}]},
+                "state": {"thumps": [0, 0]},
+                "sequences": {
+                    "post": {
+                        "version": 1,
+                        "fps": [60, 1],
+                        "shots": [
+                            {"id": "post", "range": [0, 3600], "tracks": {"eye": [3, 2, 0], "target": [0, 1, -4], "fov": 40}}
+                        ]
+                    }
+                }
+            }
+        },
+        "scene": {
+            "schema": 1, "scene": "main",
+            "entities": [
+                {"id": "camera", "name": "Camera", "tags": [], "components": {"Transform": {"translation": [0, 7.5, 9], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1]}, "Camera": {"target": [0, 0.5, 0], "fov": 48}}}
+            ]
+        }
+    }"##
+    let read = read_world(world_json)
+    std.test.assert_eq("read_world issues", read.issues.len(), 0u64)
+    let script_src = cutscene_vote_fixture_script()
+    let module = VenomScriptModule.for_script(script_src, "game")
+    let run = match Run.start_with(read.project, script_src, move module, NoPlugins {}, 1u32) {
+        .Ok(r) => move r
+        .Err(_) => { assert false; return }
+    }
+
+    // Verify v1 sequence parsed `duration_ticks == 3600` and shot tracks `[3,2,0] -> [0,1,-4]` fov 40.
+    let .Some(sp) = run.state.play.runtime.sequences.sequences.get_view("post") else { assert false; return }
+    std.test.assert_eq("v1 duration_ticks", sp.duration_ticks, 3600u32)
+    std.test.assert_eq("v1 shot count", sp.shots.len(), 1u64)
+    std.test.assert_eq("v1 shot to_tick", sp.shots[0u64].to_tick, 3600u32)
+    std.test.assert_eq("v1 shot eye x", sp.shots[0u64].eye[0u64], 3.0f32)
+    std.test.assert_eq("v1 shot target z", sp.shots[0u64].target[2u64], -4.0f32)
+    std.test.assert_eq("v1 shot fov", sp.shots[0u64].fov, 40.0f32)
+
+    // Tick 1: P2 fire #1 -> thumps=[0,1]
+    assert run.input(Command.input("i1", 1u32, 0u8, "{\"fireP2\":1,\"voters\":[0,1]}")) is .Ok(_)
+    assert run.step() is .Ok(_)
+    assert run.input(Command.input("i2", 2u32, 0u8, "{\"voters\":[0,1]}")) is .Ok(_)
+    assert run.step() is .Ok(_)
+
+    // Tick 3: P1 fire -> thumps=[1,1]
+    assert run.input(Command.input("i3", 3u32, 0u8, "{\"fire\":1,\"voters\":[0,1]}")) is .Ok(_)
+    assert run.step() is .Ok(_)
+    assert run.input(Command.input("i4", 4u32, 0u8, "{\"voters\":[0,1]}")) is .Ok(_)
+    assert run.step() is .Ok(_)
+    assert run.state.play.ui_json.contains("\"label\":\"One\",\"value\":1")
+    assert run.state.play.ui_json.contains("\"label\":\"Two\",\"value\":1")
+
+    // Tick 5: P2 fire #2 -> thumps=[1,2] and starts cutscene `post` (`holdInput: true, skip: "fire", skipBy: "all"`)
+    assert run.input(Command.input("i5", 5u32, 0u8, "{\"fireP2\":1,\"voters\":[0,1]}")) is .Ok(_)
+    assert run.step() is .Ok(_)
+    assert run.state.play.runtime.sequences.is_active()
+
+    // Tick 6: release P2 fire + pass `voters: [0,1]` -> cutscene drives camera [3,2,0], fov 40, skipVotes 0 of 2
+    assert run.input(Command.input("i6", 6u32, 0u8, "{\"voters\":[0,1]}")) is .Ok(_)
+    assert run.step() is .Ok(_)
+    assert run.state.play.runtime.sequences.is_active()
+    std.test.assert_eq("cutscene eye x", run.state.play.camera.eye[0u64], 3.0f32)
+    std.test.assert_eq("cutscene fov", run.state.play.camera.fov, 40.0f32)
+    assert run.state.play.runtime.sequences.state_json().contains("\"skipVotes\":{\"seats\":[],\"of\":2,\"needed\":2}")
+
+    // Step 80 ticks WITHOUT resending `voters` -> proves 3600-tick duration doesn't expire at 60 AND `voters` persists!
+    assert run.step_n(80u32) is .Ok(86u32)
+    assert run.state.play.runtime.sequences.is_active()
+
+    // Tick 87: P1 presses `fire` (WITHOUT resending `voters`!) -> vote [0] recorded, `1 of 2 want to skip`, `holdInput` keeps thumps[0] == 1!
+    assert run.input(Command.input("v1", 87u32, 0u8, "{\"fire\":1}")) is .Ok(_)
+    assert run.step() is .Ok(_)
+    assert run.state.play.runtime.sequences.is_active()
+    assert run.state.play.runtime.sequences.state_json().contains("\"skipVotes\":{\"seats\":[0],\"of\":2,\"needed\":2}")
+    assert run.state.play.ui_json.contains("\"message\":\"1 of 2 want to skip\"")
+    assert run.state.play.ui_json.contains("\"label\":\"One\",\"value\":1")
+
+    // Tick 88: P1 releases `fire` -> vote persists (`1 of 2 want to skip`)
+    assert run.input(Command.input("v1r", 88u32, 0u8, "{}")) is .Ok(_)
+    assert run.step() is .Ok(_)
+    assert run.state.play.runtime.sequences.is_active()
+    assert run.state.play.ui_json.contains("\"message\":\"1 of 2 want to skip\"")
+
+    // Tick 89: P2 presses `fireP2` -> 2 of 2 reached -> SKIPS cutscene, clears message, AND `spent_control` prevents phantom thump on P2!
+    assert run.input(Command.input("v2", 89u32, 0u8, "{\"fireP2\":1}")) is .Ok(_)
+    assert run.step() is .Ok(_)
+    assert !run.state.play.runtime.sequences.is_active()
+    assert run.state.play.ui_json.contains("\"message\":\"\"")
+    assert run.state.play.ui_json.contains("\"label\":\"One\",\"value\":1")
+    assert run.state.play.ui_json.contains("\"label\":\"Two\",\"value\":2")
+
+    // Tick 90: P2 still holds `fireP2` -> already held in `before`, still no phantom thump!
+    assert run.step() is .Ok(_)
+    assert run.state.play.ui_json.contains("\"label\":\"Two\",\"value\":2")
+}
+
+test "cutscene_vote: majority threshold and seat-departure vote pruning match origin/main" {
+    let rt = CutsceneRuntime.from_sequences_json(r##"{
+        "intro": {"version": 1, "fps": [60, 1], "shots": [{"id": "s", "range": [0, 600], "tracks": {"eye": [0, 2, 5], "target": [0, 0, 0], "fov": 50}}]}
+    }"##)
+    assert rt.command(r##"{"play":"intro","holdInput":true,"skip":"fire","skipBy":"majority"}"##, 0u32) is .Ok(_)
+    let poses = Poses.new()
+
+    // 3 voters `[0, 1, 2]` -> majority needs `3 / 2 + 1 == 2`
+    let c = ControlsState.default()
+    c.begin_tick()
+    assert c.apply(r##"{"fireP2":1,"voters":[0,1,2]}"##) is .Ok(_)
+    let _ = rt.advance(1u32, c, poses)
+    assert rt.is_active()
+    assert rt.state_json().contains("\"skipVotes\":{\"seats\":[1],\"of\":3,\"needed\":2}")
+
+    // Seat 1 leaves -> `voters: [0, 2]` prunes seat 1's vote (`seats: []`, `of: 2`, `needed: 2`)
+    c.begin_tick()
+    assert c.apply(r##"{"voters":[0,2]}"##) is .Ok(_)
+    let _ = rt.advance(2u32, c, poses)
+    assert rt.is_active()
+    assert rt.state_json().contains("\"skipVotes\":{\"seats\":[],\"of\":2,\"needed\":2}")
+
+    // Seat 0 and seat 2 both press -> skips cleanly (`spent_control == Some("fire")`)
+    c.begin_tick()
+    assert c.apply(r##"{"fire":1,"fireP3":1}"##) is .Ok(_)
+    let _ = rt.advance(3u32, c, poses)
+    assert !rt.is_active()
+    assert rt.skip_isolation.spent_control == .Some("fire")
+}

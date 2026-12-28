@@ -555,33 +555,55 @@ pub fn ActorPose.decode(mut r: BinReader, data: [u8]) -> ActorPose fails { AnimE
 
 // ============================================================================
 // Pure-Blood World Adapter (`AnimTerrain`, `AnimPhysics`, `AnimPresentation`)
-// Matches `world::Terrain`, `world::physics::Physics`, `world::arcade::Presentation`.
+// Wraps real `world.Terrain`, `world.Physics`, and `world.Poses` when running in
+// `world.Run`, while preserving lightweight flat/local mode for unit tests.
 // ============================================================================
 
-@derive(Copy, Eq, Show)
 pub struct AnimTerrain {
     pub void_floor: bool
     pub elevation: f32
     pub slope_x: f32
     pub slope_z: f32
+    pub world_terrain: Option<world.Terrain>
 }
 
 pub fn AnimTerrain.flat(elevation: f32) -> AnimTerrain {
-    AnimTerrain { void_floor: false, elevation, slope_x: 0.0f32, slope_z: 0.0f32 }
+    AnimTerrain { void_floor: false, elevation, slope_x: 0.0f32, slope_z: 0.0f32, world_terrain: .None }
 }
 
 pub fn AnimTerrain.void() -> AnimTerrain {
-    AnimTerrain { void_floor: true, elevation: 0.0f32, slope_x: 0.0f32, slope_z: 0.0f32 }
+    AnimTerrain { void_floor: true, elevation: 0.0f32, slope_x: 0.0f32, slope_z: 0.0f32, world_terrain: .None }
+}
+
+pub fn AnimTerrain.of_world(t: world.Terrain) -> AnimTerrain {
+    AnimTerrain {
+        void_floor: t.form is .Void
+        elevation: t.elevation
+        slope_x: 0.0f32
+        slope_z: 0.0f32
+        world_terrain: .Some(t.clone_terrain())
+    }
 }
 
 @deterministic
 pub fn AnimTerrain.height(t: AnimTerrain, x: f32, z: f32) -> f32 {
+    if t.world_terrain is .Some(wt) {
+        return wt.height(x, z)
+    }
     t.elevation + t.slope_x * x + t.slope_z * z
 }
 
 @deterministic
 pub fn AnimTerrain.normal(t: AnimTerrain) -> [f32; 3] {
     normalized3([-t.slope_x, 1.0f32, -t.slope_z], UP)
+}
+
+@deterministic
+pub fn AnimTerrain.normal_at(t: AnimTerrain, x: f32, z: f32) -> [f32; 3] {
+    if t.world_terrain is .Some(wt) {
+        return wt.normal(x, z).to_array()
+    }
+    t.normal()
 }
 
 @derive(Copy, Eq, Show)
@@ -692,12 +714,69 @@ pub struct AnimBodyEntry {
 pub struct AnimPhysics {
     pub gravity: [f32; 3]
     pub entries: pe_codec.SortedMap<AnimBodyEntry>
+    pub world_physics: Option<world.Physics>
+    pub applied_actions: Vec<(str, AnimBodyAction)>
 }
 
 pub fn AnimPhysics.new() -> AnimPhysics {
     AnimPhysics {
         gravity: [0.0f32, -9.81f32, 0.0f32]
         entries: pe_codec.SortedMap.new<AnimBodyEntry>()
+        world_physics: .None
+        applied_actions: Vec.new<(str, AnimBodyAction)>()
+    }
+}
+
+priv fn anim_shape_of_world(s: world.Shape) -> AnimShape {
+    match s {
+        .Sphere { radius } => .Sphere { radius }
+        .Box { half_extents } => .Box { half_extents }
+        .Capsule { radius, half_height } => .Capsule { radius, half_height }
+        _ => .Box { half_extents: [0.5f32, 0.5f32, 0.5f32] }
+    }
+}
+
+priv fn anim_kind_of_world(k: world.BodyKind) -> AnimBodyKind {
+    match k {
+        .Static => .Static
+        .Kinematic => .Kinematic
+        .Dynamic => .Dynamic
+    }
+}
+
+/// Builds a live `AnimPhysics` backed directly by `world.Physics` (for real raycasts,
+/// capsule overlaps, body poses, and flushing PD ragdoll forces/impulses back onto `world.Physics`).
+pub fn AnimPhysics.from_world(src: world.Physics) -> AnimPhysics {
+    let entries = pe_codec.SortedMap.with_capacity<AnimBodyEntry>(src.entries.len())
+    for i in 0u64..src.entries.len() {
+        let e = src.entries[i]
+        let body = AnimBody {
+            kind: anim_kind_of_world(e.body.kind)
+            shape: anim_shape_of_world(e.body.shape)
+            mass: e.body.mass
+            layer: e.body.layer
+            sensor: e.body.sensor
+        }
+        let pose = AnimBodyPose {
+            translation: e.pose.translation
+            rotation: e.pose.rotation
+            velocity: e.pose.velocity
+            angular_velocity: e.pose.angular_velocity
+            enabled: e.pose.enabled
+        }
+        let _ = entries.insert(e.id.clone(), AnimBodyEntry {
+            id: e.id.clone()
+            body
+            pose
+            force_acc: ZERO_V3
+            torque_acc: ZERO_V3
+        })
+    }
+    AnimPhysics {
+        gravity: src.gravity()
+        entries: move entries
+        world_physics: .Some(src.clone_physics())
+        applied_actions: Vec.new<(str, AnimBodyAction)>()
     }
 }
 
@@ -721,6 +800,7 @@ pub fn AnimPhysics.pose_view(p: AnimPhysics, id: str) -> Option<AnimBodyPose> {
 
 @deterministic
 pub fn AnimPhysics.apply(mut p: AnimPhysics, id: str, action: AnimBodyAction) {
+    p.applied_actions.push((id.clone(), action))
     let .Some(old) = p.entries.remove(id) else { return }
     let entry = old
     if entry.body.kind is .Dynamic && entry.pose.enabled {
@@ -810,6 +890,32 @@ pub fn AnimPhysics.query_ray(
     ignore: Option<str>,
     include_terrain: bool,
 ) -> Option<AnimHit> {
+    if p.world_physics is .Some(wp) && terrain.world_terrain is .Some(wt) {
+        let filter = world.QueryFilter {
+            layer: 0xffff_ffffu32
+            mask
+            ignore: clone_opt_str(ignore)
+            sensors: false
+            terrain: include_terrain
+            limit: 1u64
+        }
+        let q = world.PhysicsQuery.Ray {
+            origin
+            direction
+            distance: max_dist
+            filter: move filter
+        }
+        if wp.query(wt, q) is .Ok(hits) && !hits.is_empty() {
+            let h = hits[0u64]
+            return .Some(AnimHit {
+                id: h.id.clone()
+                point: h.point
+                normal: h.normal
+                distance: h.distance
+            })
+        }
+        return .None
+    }
     let dir = normalized3(direction, [0.0f32, -1.0f32, 0.0f32])
     let best_d = max_dist + 1.0f32
     let best: Option<AnimHit> = .None
@@ -917,6 +1023,26 @@ pub fn AnimPhysics.query_overlap_capsule(
     mask: u32,
     ignore: Option<str>,
 ) -> bool {
+    if p.world_physics is .Some(wp) {
+        let filter = world.QueryFilter {
+            layer: 0xffff_ffffu32
+            mask
+            ignore: clone_opt_str(ignore)
+            sensors: false
+            terrain: false
+            limit: 1u64
+        }
+        let q = world.PhysicsQuery.Overlap {
+            shape: .Capsule { radius, half_height }
+            translation
+            rotation: IDENTITY
+            filter: move filter
+        }
+        if wp.query(world.Terrain.flat(0.0f32), q) is .Ok(hits) {
+            return !hits.is_empty()
+        }
+        return false
+    }
     let cap_lo = translation[1u64] - half_height
     let cap_hi = translation[1u64] + half_height
     for i in 0u64..p.entries.len() {

@@ -1,0 +1,560 @@
+/// End-to-end verification tests for Desktop Player Runtime, Saves, Crash Journal, Progress Store,
+/// Real Audio File Loading & Cutscene/Tension Routing, Live Frame/UI/Settings/Rumble/Keybindings,
+/// GPU Device-Loss Recovery, and Live Editing Player Parity (Rows #14, #15, #17, #21).
+namespace pe_player_desktop
+
+priv fn fixture_root(name: str) -> str needs { std.sys.Fs } {
+    let at_root = "tests/fixtures/${name}"
+    let found: Option<str> = try std.sys.Fs.read_text("${at_root}/game.json")
+    if found is .Some(_) { return at_root }
+    "../../tests/fixtures/${name}"
+}
+
+priv fn make_test_wav_sine(rate: u32, frames: u64, hz: f64) -> Vec<u8> {
+    let samples = Vec.with_capacity<f32>(frames * 2u64)
+    for i in 0u64..frames {
+        let phase = 2.0f64 * 3.141592653589793f64 * hz * (i.to_f64() / rate.to_f64())
+        let v = (std.f64.sin(phase) * 0.4f64).to_f32()
+        samples.push(v)
+        samples.push(v)
+    }
+    sound.wav_of(samples.view_of(), rate)
+}
+
+priv fn json_files_for_fixture(name: str, extra_script: Option<str>, scene_override: Option<str>) -> str needs { std.sys.Fs, std.test.Asserts } {
+    let root = fixture_root(name)
+    let jb = world.JsonBuf.with_capacity(8192u64)
+    jb.push_byte(123u8)
+    let game_text = std.sys.Fs.read_text("${root}/game.json") catch { _ => "" }
+    let scene_text = match scene_override {
+        .Some(ov) => ov.clone()
+        .None => std.sys.Fs.read_text("${root}/scenes/main.scene.json") catch { _ => "" }
+    }
+    let script_text = match extra_script {
+        .Some(sc) => sc.clone()
+        .None => std.sys.Fs.read_text("${root}/scripts/game.venom") catch { _ => "" }
+    }
+    assert !game_text.is_empty() && !scene_text.is_empty() && !script_text.is_empty()
+    jb.push_key("game.json")
+    jb.push_str(game_text)
+    jb.push_byte(44u8)
+    jb.push_key("scenes/main.scene.json")
+    jb.push_str(scene_text)
+    jb.push_byte(44u8)
+    jb.push_key("scripts/game.venom")
+    jb.push_str(script_text)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+// ---------------------------------------------------------------------------
+// Row #15 — Saves, Sidecar State, Damaged Generation Fallback & Crash Journal
+// ---------------------------------------------------------------------------
+
+test "play_runtime: a_damaged_generation_falls_back_to_the_previous_one with sidecar state" {
+    provide { std.sys.SystemFs } {
+        let root = fixture_root("first-game")
+        let read = read_folder(root)
+        let .Ok(run) = pe_project.start_game(read, .None) else { assert false; return }
+        let data = fresh_saves("pr-damaged-sidecar")
+        let folder = SaveFolder.new(data)
+        let sim = run.simulation.clone()
+        let s = Saves.new("game", "build-1", sim, SaveFolder.new(data))
+
+        // Commit generation 1 at tick 4 with a real checksummed sidecar `.state` file beside it
+        assert run.step_n(4u32) is .Ok(4u32)
+        let dig4 = run.digest()
+        let sidecar1 = pack_sidecar_state("build-1", run)
+        let .Ok(k1) = s.commit_with_state("local", PlayedSave.of(4u64, run.recording_text()), sidecar1.view_of()) else {
+            assert false; return
+        }
+        assert k1.tick == 4u64 && k1.place is .Some(p1) && p1.generation == 1u64
+
+        // Commit generation 2 at tick 9 with its own sidecar `.state`
+        assert run.step_n(5u32) is .Ok(9u32)
+        let sidecar2 = pack_sidecar_state("build-1", run)
+        let .Ok(k2) = s.commit_with_state("local", PlayedSave.of(9u64, run.recording_text()), sidecar2.view_of()) else {
+            assert false; return
+        }
+        assert k2.tick == 9u64 && k2.place is .Some(p2) && p2.generation == 2u64
+
+        // Damage generation 2's primary JSON on disk
+        let key = "game.game.save-v1.${sim}.1.local"
+        let text = folder.get(key) ?? ""
+        assert text.contains("\"tick\":9")
+        assert folder.set(key, std.text.replace(text, "\"tick\":9", "\"tick\":8"))
+
+        // Opening must fall back cleanly to generation 1 AND read generation 1's intact sidecar!
+        let .Some(opened) = s.open("local") else { assert false; return }
+        assert opened.played.tick == 4u64 && opened.recovered
+        let .Some(sf1) = s.state_file_of("local", opened) else { assert false; return }
+        let raw_sc = sf1.read()
+        let .Some(unpacked) = unpack_sidecar_state(raw_sc.view_of(), "build-1", sim) else { assert false; return }
+        assert unpacked.tick == 4u32 && unpacked.digest == dig4
+
+        // Saving generation 3 must NOT overwrite the good generation 1 slot
+        assert run.step_n(3u32) is .Ok(12u32)
+        let .Ok(k3) = s.commit("local", PlayedSave.of(12u64, run.recording_text())) else {
+            assert false; return
+        }
+        assert k3.place is .Some(p3) && p3.generation == 3u64
+        let left = s.read_file(sim, "local", 0u64)
+        assert left is .Some(before) && before.played.tick == 4u64
+        let _ = try std.sys.Fs.remove_tree(data)
+    }
+}
+
+test "play_runtime: save across player restart restores exact tick, digest, sidecar and progress" {
+    provide { std.sys.SystemFs, std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw } {
+        let root = fixture_root("first-game")
+        let data = fresh_saves("pr-restart-save")
+        let t0: u64 = 10_000_000_000u64
+
+        // 1. Start session #1, advance 18 ticks, save slot `"camp"`, close cleanly.
+        let read1 = read_folder(root)
+        let proj1 = read1.project.clone_project()
+        let s1 = PlaySession.open(root, read1, data, "build-test", t0)
+        assert s1.has_started()
+        let dev1 = DeviceInput.new(controls_of(proj1), true)
+        let spk1 = SoundOutput.open(.File, quiet_plan(), sound.SoundPrefs.new())
+        s1.begin_sound(mut spk1)
+        let t1 = s1.step_turn(150_000_000u64, mut dev1, false, mut spk1, t0 + 150_000_000u64)
+        let t2 = s1.step_turn(150_000_000u64, mut dev1, false, mut spk1, t0 + 300_000_000u64)
+        assert t1 == 9u32 && t2 == 9u32 && s1.tick() == 18u32
+        let saved_digest = s1.digest()
+        s1.ui.slot_name = "camp"
+        s1.ui.notice = "checkpoint alpha"
+
+        let .Ok(kept) = s1.save_slot("camp", t0 + 400_000_000u64) else { assert false; return }
+        assert kept.slot == "camp" && kept.tick == 18u64
+        assert s1.saves.open("camp") is .Some(fc) && s1.saves.state_file_of("camp", fc) is .Some(_)
+
+        // Persist a progress section through the live run's `wish_progress` -> `take_progress`
+        if s1.run.take() is .Some(r1) {
+            r1.state.play.progress.most = 4096u64
+            assert r1.state.play.wish_progress("{\"sections\":{\"purse\":{\"version\":1,\"data\":{\"coins\":42}}}}") is .Ok(())
+            assert r1.step() is .Ok(())
+            let _ = s1.progress.sync_run(mut r1, 10_500u64)
+            s1.run = .Some(move r1)
+        }
+        s1.close(mut dev1, t0 + 500_000_000u64)
+        SoundOutput.close(move spk1)
+
+        // 2. Simulate full desktop player restart: open fresh PlaySession pointing at SAME `data`.
+        let read2 = read_folder(root)
+        let proj2 = read2.project.clone_project()
+        let s2 = PlaySession.open(root, read2, data, "build-test", t0 + 2_000_000_000u64)
+        assert s2.has_started() && s2.tick() == 0u32
+        // Stored progress was offered back to the live run on startup!
+        assert s2.progress.progress.offer(true) is .Some(doc) && doc.text().contains("\"coins\":42")
+
+        let spk2 = SoundOutput.open(.File, quiet_plan(), sound.SoundPrefs.new())
+        s2.begin_sound(mut spk2)
+        let .Ok(loaded) = s2.load_slot("camp", mut spk2, t0 + 2_100_000_000u64) else { assert false; return }
+        assert loaded.item.played.tick == 18u64 && s2.tick() == 18u32
+        assert s2.digest() == saved_digest
+        assert loaded.sidecar_verified
+        assert s2.ui.slot_name == "camp"
+
+        let dev2 = DeviceInput.new(controls_of(proj2), true)
+        s2.close(mut dev2, t0 + 2_200_000_000u64)
+        SoundOutput.close(move spk2)
+        let _ = try std.sys.Fs.remove_tree(data)
+    }
+}
+
+test "play_runtime: crash journal rolling ring, periodic sidecar, truncated tail, and restart recovery" {
+    provide { std.sys.SystemFs } {
+        let root = fixture_root("first-game")
+        let data = fresh_saves("pr-crash-journal")
+        let read = read_folder(root)
+        let .Ok(run) = pe_project.start_game(read, .None) else { assert false; return }
+        let saves = Saves.new("first-game", "build-j", run.simulation, SaveFolder.new(data))
+        let t0: u64 = 5_000_000_000u64
+        let journal = CrashJournal.new(saves.journal_path(), "build-j", t0)
+
+        // Advance 20 ticks -> stretch #1 written after 2 seconds
+        assert run.step_n(20u32) is .Ok(20u32)
+        assert journal.keep_run(run, 1u64, "{}", .None, t0 + 2_000_000_000u64, false)
+        assert journal.ring.len() == 1u64 && journal.tick == 20u32
+
+        // Inject input, advance 25 more ticks -> stretch #2 + periodic sidecar `.state` after 65 seconds
+        assert run.issue(world.Command.input("move-1", 21u32, 0u8, "{\"move_x\":0.5}")) is .Ok(21u32)
+        assert run.step_n(25u32) is .Ok(45u32)
+        let crash_digest = run.digest()
+        assert journal.keep_run(run, 2u64, "{\"eye\":[0,4,7]}", .None, t0 + 65_000_000_000u64, false)
+        assert journal.ring.len() == 2u64 && journal.tick == 45u32
+
+        // Simulate abrupt crash mid-write by appending a truncated JSON line to the journal file!
+        let existing = std.sys.Fs.read_text(saves.journal_path()) catch { _ => "" }
+        assert !existing.is_empty()
+        let corrupted = "${existing}{\"version\":1,\"ticks\":99,\"trunc"
+        let _ = try std.sys.Fs.write(saves.journal_path(), std.bytes.of_str(corrupted))
+
+        // Restart with a fresh `Saves` & `CrashJournal` -> `take` recovers tick 45 + moves sidecar!
+        let saves2 = Saves.new("first-game", "build-j", run.simulation, SaveFolder.new(data))
+        let journal2 = CrashJournal.new(saves2.journal_path(), "build-j", t0 + 70_000_000_000u64)
+        assert journal2.take(mut saves2)
+        let .Some(rec) = saves2.recovery() else { assert false; return }
+        assert rec.item.played.tick == 45u64
+        assert saves2.state_file_of("recovery", rec.item) is .Some(_)
+
+        // Load the recovered save into a fresh Run and verify exact pre-crash tick & digest!
+        let read_fresh = read_folder(root)
+        let .Ok(run2) = pe_project.start_game(read_fresh, .None) else { assert false; return }
+        let .Ok(loaded) = saves2.load_run("recovery", mut run2) else { assert false; return }
+        assert loaded.item.played.tick == 45u64 && run2.state.tick == 45u32
+        assert run2.digest() == crash_digest
+        assert loaded.sidecar_verified
+
+        // Clean `end` removes journal files cleanly
+        let _ = journal2.keep_run(run2, 3u64, "{}", .None, t0 + 75_000_000_000u64, true)
+        journal2.end(.None, t0 + 76_000_000_000u64)
+        assert !(std.sys.Fs.exists(saves2.journal_path()) catch { _ => false })
+        let _ = try std.sys.Fs.remove_tree(data)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Row #17 (desktop half) — Real WAV Loading, Tension & Cutscene Gains
+// ---------------------------------------------------------------------------
+
+test "play_runtime: SoundOutput.load_file decodes real WAV and heard_from_arcade routes tension & cutscene gains" {
+    provide { std.sys.Threads.Live, pe.ffi.sdl3.Sdl3Raw } {
+        let plan_json = "{\"reverb\":0,\"music\":{},\"ambient\":[],\"cues\":{\"chime\":{\"file\":\"chime\",\"gain\":0.9}}}"
+        let plan = match sound.SoundPlan.read(plan_json) { .Ok(p) => move p, .Err(_) => sound.SoundPlan.new() }
+        let s = SoundOutput.open(.File, move plan, sound.SoundPrefs.new())
+        let wav_in = make_test_wav_sine(48000u32, 4800u64, 440.0f64)
+        let .Ok(rec) = s.load_file("chime", wav_in.view_of()) else { assert false; return }
+        assert rec.frames == 4800u64 && rec.rate == 48000.0f64
+
+        s.phase(.Playing, 0u32)
+        s.play("chime")
+        assert wait_for_mix(mut s, 9600u64)
+        let out_wav = s.wav()
+        assert out_wav.len() > 9600u64 * 4u64 && out_wav[0u64] == 82u8
+        let non_zero = false
+        for i in 44u64..out_wav.len() { if out_wav[i] != 0u8 { non_zero = true; break } }
+        assert non_zero
+        SoundOutput.close(move s)
+
+        // Verify `heard_from_arcade` routes music `tension` & cutscene `gains`
+        let .Ok(phys) = world.Physics.new(world.PhysicsConfig.default()) else { assert false; return }
+        let a = world.Arcade.bare(move phys, world.Terrain.flat(0.0f32), -100.0f32, world.SdkStore.new("t"))
+        let _ = a.runtime.sound_rt.parameters.insert("tension", 0.78f32)
+        let _ = a.runtime.sound_rt.parameters.insert("gain.ambient", 0.25f32)
+        let _ = a.runtime.sound_rt.parameters.insert("gain.effects", 0.6f32)
+        a.ui_json = "{\"camera\":{\"gains\":{\"music\":0.5}}}"
+        let heard = heard_from_arcade(a)
+        assert std.f64.abs(heard.tension - 0.78f64) < 0.001f64
+        assert std.f64.abs(heard.gains[0u64] - 0.5f64) < 0.001f64
+        assert std.f64.abs(heard.gains[1u64] - 0.25f64) < 0.001f64
+        assert std.f64.abs(heard.gains[2u64] - 0.6f64) < 0.001f64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Row #14 — Controller Families, Button Glyphs, Keybindings, Rumble, UI, GPU Recovery
+// ---------------------------------------------------------------------------
+
+test "play_runtime: DeviceInput families, glyphs, custom keybindings persistence, and rumble" {
+    provide { std.sys.SystemFs, pe.ffi.sdl3.Sdl3Raw } {
+        assert world.PadFamily.made(0x045eu16, 0x0b12u16) == .Some(.Xbox)
+        assert world.PadFamily.made(0x054cu16, 0x0ce6u16) == .Some(.DualSense)
+        assert world.PadFamily.made(0x054cu16, 0x09ccu16) == .Some(.PlayStation)
+        assert world.PadFamily.made(0x057eu16, 0x2009u16) == .Some(.Nintendo)
+        assert world.PadFamily.of("Xbox Series X Controller") == .Xbox
+        assert world.PadFamily.of("DualSense Wireless Controller") == .DualSense
+        assert world.PadFamily.of("DualShock 4") == .PlayStation
+        assert world.PadFamily.of("Nintendo Switch Pro Controller") == .Nintendo
+        assert world.PadFamily.buttons(.PlayStation)[0u64] == "Cross"
+        assert world.PadFamily.buttons(.Nintendo)[1u64] == "A"
+        assert world.PadFamily.describe_json(.DualSense).contains("\"family\":\"playstation\"")
+        assert world.PadFamily.describe_json(.DualSense).contains("\"Create\"")
+        assert key_glyph("Space") == "Space" && key_glyph("KeyE") == "E" && key_glyph("ArrowUp") == "Up"
+
+        let .Ok(plan) = world.ControlPlan.of_text("{\"actions\":[{\"id\":\"record\",\"key\":\"Space\",\"label\":\"Record\"}]}") else { assert false; return }
+        let dev = DeviceInput.new(plan.clone_plan(), true)
+        assert dev.rebind("record", "F11") is .Err(_) // system-reserved key rejected
+        assert dev.rebind("record", "Escape") is .Err(_)
+        assert dev.rebind("record", "KeyR") is .Ok(())
+        assert dev.binding_glyph("record") == "R"
+
+        let data = fresh_saves("pr-bindings")
+        let folder = SaveFolder.new(data)
+        assert dev.save_bindings(folder, "testgame")
+        let dev2 = DeviceInput.new(plan.clone_plan(), true)
+        assert dev2.load_bindings(folder, "testgame") > 0u64
+        assert dev2.binding_glyph("record") == "R"
+        dev2.reset_bindings()
+        assert dev2.binding_glyph("record") != "R"
+
+        // Rumble application & silence are safe with or without physical gamepads
+        let pulses: [world.RumbleState; 1] = [world.RumbleState { seat: 0u8, low: 0.8f32, high: 0.4f32, remaining_ticks: 10u32 }]
+        let _ = dev2.apply_rumble(pulses)
+        dev2.stop_rumble()
+        let _ = try std.sys.Fs.remove_tree(data)
+    }
+}
+
+test "play_runtime: PlayerUi pause menu, settings persistence, TextEntry, clipboard, and accessibility" {
+    provide { std.sys.SystemFs, pe.ffi.sdl3.Sdl3Raw } {
+        let root = fixture_root("first-game")
+        let read = read_folder(root)
+        let proj = read.project.clone_project()
+        let ui = PlayerUi.new(proj)
+        let settings = PlayerSettings.default()
+        let dev = DeviceInput.new(controls_of(proj), true)
+
+        ui.open_pause()
+        let .Ok(n_quads) = ui.update(proj.game.name, "{\"score\":7}", settings, dev, 640u32, 360u32, 1.0f32, 16.0f32) else {
+            assert false; return
+        }
+        assert n_quads > 0u64 && !ui.atlas.quads.is_empty()
+        let sem_list = ui.accessibility_semantics()
+        let sem = ""
+        for i in 0u64..sem_list.len() { sem = "${sem}${std.json.encode<std.json.Value>(sem_list[i])}" }
+        assert sem.contains("pause-resume") && sem.contains("pause-save") && sem.contains("pause-slot")
+
+        // Edit the save-slot field (`"local"`) via live `EV_TEXT_INPUT` and Backspace (SDL scancode 42)
+        ui.surface.router.input.focus = "pause-slot"
+        let seen = pe.ffi.sdl3.PeSdlWindowState {
+            flags: pe.ffi.sdl3.SEEN_FOCUSED, pixel_w: 640u32, pixel_h: 360u32, logical_w: 640u32, logical_h: 360u32,
+            pos_x: 0i32, pos_y: 0i32, scale: 1.0f32, mode: pe.ffi.sdl3.MODE_WINDOWED, refresh_hz: 60.0f32,
+        }
+        let type_ev = zero_sdl_event()
+        type_ev.kind = pe.ffi.sdl3.EV_TEXT_INPUT
+        let tb: [u8] = "slot2"
+        type_ev.text_len = tb.len().to_u32()
+        for i in 0u64..tb.len() { type_ev.text[i] = tb[i] }
+        let (took, _) = ui.hear(type_ev, seen, mut dev, mut settings)
+        assert took && ui.slot_name == "localslot2"
+        // Refresh retained UI tree on the next frame before Backspace
+        let _ = ui.update(proj.game.name, "{\"score\":7}", settings, dev, 640u32, 360u32, 1.0f32, 24.0f32)
+
+        let bs_ev = zero_sdl_event()
+        bs_ev.kind = pe.ffi.sdl3.EV_KEY_DOWN
+        bs_ev.id_a = 42i64
+        let (took_bs, _) = ui.hear(bs_ev, seen, mut dev, mut settings)
+        assert took_bs && ui.slot_name == "localslot"
+
+        // Navigate to Settings, mutate settings, persist & reload
+        ui.open_settings()
+        let .Ok(settings_quads) = ui.update(proj.game.name, "", settings, dev, 640u32, 360u32, 1.0f32, 32.0f32) else {
+            assert false; return
+        }
+        assert settings_quads > 0u64
+        settings.sound.on = false
+        settings.sound.volume = 0.45f64
+        settings.rumble_enabled = false
+        settings.window_mode = .Borderless
+        let data = fresh_saves("pr-settings")
+        let folder = SaveFolder.new(data)
+        assert settings.save(folder, "first-game")
+        let reloaded = PlayerSettings.load(folder, "first-game")
+        assert !reloaded.sound.on && std.f64.abs(reloaded.sound.volume - 0.45f64) < 0.001f64
+        assert !reloaded.rumble_enabled && reloaded.window_mode == .Borderless
+        let _ = try std.sys.Fs.remove_tree(data)
+    }
+}
+
+test "play_runtime: GpuRecovery allows 2 recoveries, resets after 60s, and gives up on 3rd within 60s" {
+    let rec = GpuRecovery.new()
+    // Non-loss errors fail immediately without retry
+    assert rec.check_loss("shader validation failed", 10u32, 20u32, 1_000_000_000u64) is .Err(_)
+
+    // Loss 1 at t=10s -> recovers at exact same tick
+    let .Ok(said1) = rec.check_loss("the graphics card was lost: Vulkan VK_ERROR_DEVICE_LOST", 42u32, 100u32, 10_000_000_000u64) else {
+        assert false; return
+    }
+    assert said1.contains("VK_ERROR_DEVICE_LOST") && rec.recoveries == 1u32
+    rec.note_recovered(42u32, 100u32)
+
+    // Loss 2 at t=25s -> recovers again
+    let .Ok(said2) = rec.check_loss("device_lost: Metal timeout", 42u32, 101u32, 25_000_000_000u64) else {
+        assert false; return
+    }
+    assert said2.contains("Metal timeout") && rec.recoveries == 2u32
+    rec.note_recovered(42u32, 101u32)
+
+    // Loss 3 at t=40s (within 60s window!) -> gives up cleanly with driver reason
+    let third = rec.check_loss("the graphics card was lost: driver reset", 42u32, 102u32, 40_000_000_000u64)
+    assert third is .Err(msg) && msg.contains("three times") && msg.contains("driver reset")
+
+    // After 60+ seconds of quiet operation (e.g. laptop sleep/wake), counter resets cleanly
+    let after_sleep = rec.check_loss("the graphics card was lost: display wake", 99u32, 500u32, 120_000_000_000u64)
+    assert after_sleep is .Ok(_) && rec.recoveries == 1u32
+    assert GpuRecovery.failed_reopen("driver hung", "no adapter").contains("driver hung")
+}
+
+test "play_runtime: ShownScene live RunningScene interpolation and real UI overlay pass" {
+    provide {
+        std.sys.SystemFs,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+        pe.ffi.sdl3.Sdl3Raw,
+    } {
+        let backend = NativeGpuBackend.open_headless(256u32, 144u32, .None)
+        if !backend.has_wgpu_native || backend.wgpu_ctx == 0u64 { return }
+        defer { backend.close() }
+        let root = fixture_root("first-game")
+        let read = read_folder(root)
+        let proj = read.project.clone_project()
+        let .Ok(run) = pe_project.start_game(read, .None) else { assert false; return }
+
+        let read_cook = read_folder(root)
+        let .Ok((pack, files, _)) = cooked_scene(root, move read_cook, backend.texture_format()) else { assert false; return }
+        let (choice, limits) = backend.level(pack.project)
+        pe.ffi.wgpu.WgpuRaw.clear_resources(backend.wgpu_ctx)
+        let keeper = pe_render.Keeper.within(256u32, 144u32, limits)
+        let opts = pe_stage.SceneOptions {
+            drawn: [256u32, 144u32], shown: [256u32, 144u32], tier: choice.tier, binding: backend.largest_binding(),
+            notes: (backend.features & pe.ffi.wgpu.FEAT_PRIMITIVE_INDEX) != 0u32,
+        }
+        let opened = ShownScene.open_stage(mut keeper, move pack, run.state.play, move opts)
+        match move opened {
+            .Ok(scene) => {
+                assert scene.is_staged()
+                // Advance simulation and move camera so interpolation is observable
+                assert run.step_n(3u32) is .Ok(3u32)
+                run.state.play.previous_camera.eye = [0.0f32, 4.0f32, 10.0f32]
+                run.state.play.camera.eye = [2.0f32, 6.0f32, 10.0f32]
+                run.state.play.camera.cut = false
+                scene.tick(run.state.play)
+                assert scene.stream_stage(mut keeper, mut files) is .Ok(())
+                assert scene.draw(mut keeper, run.state.play, 0.5f32) is .Ok(())
+                assert scene.ticks == 1u32 && scene.frames_drawn == 1u32
+                assert std.f32.abs(scene.last_eye[0u64] - 1.0f32) < 0.01f32
+                assert std.f32.abs(scene.last_eye[1u64] - 5.0f32) < 0.01f32
+
+                // Composite live Pause UI atlas via real `ui.wgsl` overlay pipeline!
+                let ui = PlayerUi.new(proj)
+                let dev = DeviceInput.new(controls_of(proj), true)
+                ui.open_pause()
+                let _ = ui.update(proj.game.name, "{\"score\":9}", PlayerSettings.default(), dev, 256u32, 144u32, 1.0f32, 16.0f32)
+                let ui_res = scene.draw_ui(mut keeper, mut ui.atlas, [256u32, 144u32])
+                assert ui_res is .Ok(q) && q > 0u32 && scene.ui_quads_drawn == q
+
+                let (status, report) = send_stream(backend.wgpu_ctx, mut keeper)
+                assert status == 0i32 && report.validation_errors == 0u32
+                art.PackFiles.close(move files)
+            }
+            .Err(why) => {
+                art.PackFiles.close(move files)
+                std.test.assert_eq("open_stage", why, "")
+            }
+        }
+        pe.ffi.wgpu.WgpuRaw.clear_resources(backend.wgpu_ctx)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Row #21 (desktop half) — Live Editing Player: Real Scripts, Params, World Query,
+// O(N) Look/Visibility Swap, and Time Rewind Across Live Edits
+// ---------------------------------------------------------------------------
+
+test "play_runtime: LiveSession executes real bell-yard .venom script with live input injection" {
+    provide { std.sys.SystemFs } {
+        let session = LiveSession.new()
+        let files_json = json_files_for_fixture("bell-yard", .None, .None)
+        let started = session.answer("{\"id\":\"1\",\"op\":\"start\",\"revision\":\"r0\",\"files\":${files_json}}")
+        assert started.contains("\"ok\":true") && session.has_started()
+
+        // Hold throw for 10 ticks -> script charges `charge` up to 10!
+        let inp1 = session.answer("{\"id\":\"2\",\"op\":\"input\",\"controls\":{\"throw\":true}}")
+        assert inp1.contains("\"ok\":true")
+        let st1 = session.answer("{\"id\":\"3\",\"op\":\"step\",\"ticks\":10,\"parts\":[\"state\",\"ui\"]}")
+        assert st1.contains("\"ok\":true") && st1.contains("\"charge\":10")
+
+        // Release throw -> script launches ball, increments attempts=1, sets air=1, emits "throw" sound!
+        let inp2 = session.answer("{\"id\":\"4\",\"op\":\"input\",\"controls\":{\"throw\":false}}")
+        assert inp2.contains("\"ok\":true")
+        let st2 = session.answer("{\"id\":\"5\",\"op\":\"step\",\"ticks\":1,\"parts\":[\"state\",\"ui\",\"entities\"],\"entity\":\"ball\"}")
+        assert st2.contains("\"ok\":true") && st2.contains("\"attempts\":1") && st2.contains("\"air\":1")
+        assert st2.contains("\"entity\":{\"id\":\"ball\"")
+    }
+}
+
+test "play_runtime: LiveSession world query, live params, O(N) look/visibility swap, and rewind over edit" {
+    provide { std.sys.SystemFs } {
+        let root = fixture_root("first-game")
+        let raw_scene = std.sys.Fs.read_text("${root}/scenes/main.scene.json") catch { _ => "" }
+        assert raw_scene.contains("\"crate\"")
+        // Give `"crate"` a `Visual` component so we test O(N) live color/emission/visibility swap directly
+        let orig_scene = std.text.replace(
+            raw_scene,
+            "\"buoyancy\": 1.5\n        }",
+            "\"buoyancy\": 1.5\n        },\n        \"Visual\": {\"kind\": \"box\", \"size\": [1, 1, 1], \"color\": \"#c86d3b\", \"visible\": true}",
+        )
+        assert orig_scene != raw_scene
+        let files_v1 = json_files_for_fixture("first-game", .None, .Some(orig_scene.clone()))
+
+        let session = LiveSession.new()
+        let r0 = session.answer("{\"id\":\"s\",\"op\":\"start\",\"revision\":\"rev_1\",\"files\":${files_v1}}")
+        assert r0.contains("\"ok\":true") && r0.contains("\"revision\":\"rev_1\"")
+
+        // Step 5 ticks and capture pre-edit tick-5 digest & world parts
+        let s5 = session.answer("{\"id\":\"t5\",\"op\":\"step\",\"ticks\":5,\"parts\":[\"entities\",\"camera\",\"params\",\"physics\",\"events\"]}")
+        assert s5.contains("\"ok\":true") && s5.contains("\"tick\":5")
+        assert s5.contains("\"world\":{") && s5.contains("\"camera\":{") && s5.contains("\"physics\":{")
+        let digest_t5_before = session.digest()
+        let rec_t5 = match session.run { .Some(r) => r.recording_text(), .None => "" }
+        assert !rec_t5.is_empty()
+
+        // Step to tick 10
+        assert session.answer("{\"id\":\"t10\",\"op\":\"step\",\"ticks\":5}").contains("\"tick\":10")
+
+        // Mutate live parameters & fire trigger at tick 10
+        let pr = session.answer("{\"id\":\"p1\",\"op\":\"param.set\",\"params\":{\"windScale\":2.5,\"skyTint\":[0.2,0.5,0.9]},\"triggers\":[\"storm\"]}")
+        assert pr.contains("\"ok\":true") && pr.contains("\"windScale\":2.5") && pr.contains("\"storm\":10")
+
+        // Apply O(N) live look/visibility edit on existing entity `"crate"` in `preserve` mode!
+        let edited_scene = std.text.replace(
+            orig_scene,
+            "\"color\": \"#c86d3b\", \"visible\": true",
+            "\"color\": \"#ff0000\", \"visible\": false, \"emission\": 3.5",
+        )
+        assert edited_scene != orig_scene
+        let files_v2 = json_files_for_fixture("first-game", .None, .Some(edited_scene))
+        let ch = session.answer("{\"id\":\"c1\",\"op\":\"change\",\"from\":\"rev_1\",\"to\":\"rev_2\",\"pose\":\"preserve\",\"files\":${files_v2}}")
+        assert ch.contains("\"ok\":true") && ch.contains("\"fastPath\":true") && ch.contains("\"revision\":\"rev_2\"")
+
+        // Verify `"crate"` immediately shows new look & visibility without restart!
+        let q_after = session.answer("{\"id\":\"q1\",\"op\":\"query\",\"entity\":\"crate\",\"parts\":[\"params\",\"epochs\"]}")
+        assert q_after.contains("\"visible\":false") && q_after.contains("\"emission\":3.5")
+        assert q_after.contains("\"windScale\":2.5")
+
+        // Step forward to tick 15 and record post-edit digest
+        let s15 = session.answer("{\"id\":\"t15\",\"op\":\"step\",\"ticks\":5}")
+        assert s15.contains("\"tick\":15")
+        let digest_t15_after = session.digest()
+
+        // REWIND over the live edit back to tick 5!
+        let rew = session.answer("{\"id\":\"rw\",\"op\":\"seek\",\"tick\":5,\"entity\":\"crate\",\"parts\":[\"params\"]}")
+        assert rew.contains("\"ok\":true") && rew.contains("\"tick\":5")
+        assert rew.contains("\"revision\":\"rev_1\"")
+        assert rew.contains("\"visible\":true")
+        assert !rew.contains("\"windScale\":2.5")
+        std.test.assert_eq("pre-edit tick-5 digest restored identically", session.digest(), digest_t5_before)
+
+        // SEEK FORWARD back across the live edit to tick 15!
+        let fwd = session.answer("{\"id\":\"fw\",\"op\":\"seek\",\"tick\":15,\"entity\":\"crate\",\"parts\":[\"params\"]}")
+        assert fwd.contains("\"ok\":true") && fwd.contains("\"tick\":15")
+        assert fwd.contains("\"revision\":\"rev_2\"")
+        assert fwd.contains("\"visible\":false") && fwd.contains("\"windScale\":2.5")
+        std.test.assert_eq("post-edit tick-15 digest replayed identically", session.digest(), digest_t15_after)
+
+        // Test `op: "restore"` from canonical tick-5 recording text
+        let jb = world.JsonBuf.with_capacity(rec_t5.len() + 64u64)
+        jb.push_raw("{\"id\":\"rs\",\"op\":\"restore\",\"recording\":")
+        jb.push_str(rec_t5)
+        jb.push_byte(125u8)
+        let restored = session.answer(jb.into_str())
+        assert restored.contains("\"ok\":true") && restored.contains("\"tick\":5")
+        std.test.assert_eq("restored tick-5 digest matches", session.digest(), digest_t5_before)
+    }
+}

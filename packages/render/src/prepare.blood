@@ -1,0 +1,69 @@
+/// Split CPU-only draw-list work between workers (`crates/render/src/prepare.rs`, `ad4d2e515`).
+/// The render worker always participates and determines canonical output order.
+/// None of the workers owns the renderer, a GPU resource, or a JS handle.
+///
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero-import `wasm32`-clean).
+namespace pe_render
+
+/// Whether CPU draw preparation has more than one worker thread available.
+@inline
+pub fn prepare_parallel() -> bool {
+    pe_codec.PreparePool.configured_threads() > 1u64
+}
+
+/// Visits every element of `items` with its canonical index. Runs across worker threads
+/// when `items.len() >= threshold && prepare_parallel()`, otherwise sequentially on the
+/// caller without waking any workers.
+pub fn prepare_fill<T>(mut items: [T], threshold: u64, f: |u64, mut T| -> ()) {
+    let n = items.len()
+    if n >= threshold && prepare_parallel() {
+        pe_codec.PreparePool.par_chunks_mut<T>(mut items, 1u64, |index: u64, mut slot: [T]| {
+            f(index, mut slot[0u64])
+        })
+    } else {
+        for i in 0u64..n {
+            f(i, mut items[i])
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "prepare_fill visits every item with canonical indices across thread counts and reentry" {
+    for threads in [1u64, 2u64, 4u64] {
+        std.sync.SimPool.with_threads<()>(threads, || {
+            assert prepare_parallel() == (threads > 1u64)
+            for turn in 1u64..=16u64 {
+                let rows = Vec.filled<u64>(191u64, 0u64)
+                prepare_fill<u64>(mut rows.slice_mut(0u64, rows.len()), 3u64, |i: u64, mut row: u64| {
+                    row += i + turn
+                })
+                for i in 0u64..rows.len() {
+                    assert rows[i] == i + turn
+                }
+            }
+            // Below threshold stays sequential and still visits every element.
+            let small = Vec.filled<u64>(2u64, 10u64)
+            prepare_fill<u64>(mut small.slice_mut(0u64, small.len()), 3u64, |i: u64, mut v: u64| {
+                v += i * 5u64
+            })
+            assert small[0u64] == 10u64 && small[1u64] == 15u64
+            // Nested/reentrant prepare_fill completes cleanly without deadlock.
+            let nested = Vec.filled<u64>(8u64, 0u64)
+            prepare_fill<u64>(mut nested.slice_mut(0u64, nested.len()), 2u64, |i: u64, mut v: u64| {
+                let inner = Vec.filled<u64>(4u64, 0u64)
+                prepare_fill<u64>(mut inner.slice_mut(0u64, inner.len()), 2u64, |j: u64, mut x: u64| {
+                    x = i * 10u64 + j
+                })
+                let sum = 0u64
+                for k in 0u64..inner.len() { sum += inner[k] }
+                v = sum
+            })
+            for i in 0u64..nested.len() {
+                assert nested[i] == i * 40u64 + 6u64
+            }
+        })
+    }
+}

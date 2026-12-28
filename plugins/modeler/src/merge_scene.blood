@@ -1,0 +1,222 @@
+/// Reconcile generated placements as well as recipes. Rebuilding against
+/// each branch's own field stamps leaves the same new geometry on all three
+/// sides. Manual overrides and movement still have normal three-way history.
+namespace pe_modeler
+
+priv fn merge_root(name:str) -> str {
+    let words=name.split(".")
+    if words.is_empty() {name.clone()} else {words[0].clone()}
+}
+
+priv fn merge_shown(p:MergePoint,id:str) -> Vec<str> fails {pe_plugin.PluginError} {
+    let scene=place_value(p.scene)?
+    let out=Vec.new<str>()
+    if scene.get_view("entities") is .Some(.List {items}) {
+        for i in 0..items.len() {
+            let c=place_child(items[i],"components")
+            if c.get_view("Body") is .None || text_arg(place_child(c,"Visual"),"asset")!=.Some(id.clone()) {continue}
+            let name=merge_root(text_arg(items[i],"id") ?? "")
+            if !name.is_empty() && !out.contains(name) {out.push(name.clone())}
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn merge_joints(p:MergePoint) -> Vec<std.json.Value> fails {pe_plugin.PluginError} {
+    let physics=place_child(place_child(place_value(p.game)?,"play"),"physics")
+    let found=Vec.new<std.json.Value>()
+    if physics.get_view("joints") is .Some(.List {items}) {
+        for i in 0..items.len() {found.push(items[i].clone())}
+    }
+    found
+}
+
+priv fn merge_standing(p:MergePoint,name:str) -> str fails {pe_plugin.PluginError} {
+    let scene=place_value(p.scene)?
+    let rows=Fields.new()
+    if scene.get_view("entities") is .Some(.List {items}) {
+        for i in 0..items.len() {
+            let key=text_arg(items[i],"id") ?? ""
+            if merge_root(key)!=name {continue}
+            let c=place_child(items[i],"components")
+            let row=Fields.new()
+            if c is .Object {keys,values} {
+                for k in 0..keys.len() {
+                    let kind=keys[k]
+                    if kind=="Body" || kind=="Visual" || kind.contains(".") {row.raw(kind,values[k].encode())}
+                }
+            }
+            rows.raw(key,row.text())
+        }
+    }
+    for j in move merge_joints(p)? {
+        let key=text_arg(j,"id") ?? ""
+        if merge_root(key)==name {rows.raw("joint:$key",j.encode())}
+    }
+    rows.text()
+}
+
+priv fn merge_move(mut ctx:pe_plugin.AuthorCtx,mut p:MergePoint,id:str,model:kernel.Model,
+    record:Record,fits:[Vec<FitRow>],name:str) -> PlaceResult fails {pe_plugin.PluginError} {
+    let scene=text_arg(place_value(p.game)?,"scene") ?? "main"
+    ctx.write("game.json",p.game)
+    ctx.write("scenes/${scene}.scene.json",p.scene)
+    for i in 0..p.scripts.len() {ctx.write(p.scripts.keys_view()[i],p.scripts.values_view()[i])}
+    let before=place_value(p.assets.get_cloned(id) ?? "{}")?
+    let stamps=place_child(place_child(before,"settings"),"modelerPlacement")
+    let args=Fields.new()
+    args.put("as",name)
+    let placed=build_placement(mut ctx,id,model,record,fits,place_value(args.text())?,stamps)?
+    p.scene=placed.scene.clone()
+    if !placed.game.is_empty() {p.game=placed.game.clone()}
+    for k in placed.files.keys_view() {
+        let .Some(source)=placed.files.get_view(k) else {continue}
+        let _=p.scripts.insert(k.clone(),source.to_owned())
+        let _=p.writes.insert(k.clone(),source.to_owned())
+    }
+    move placed
+}
+
+fn merge_placements(mut ctx:pe_plugin.AuthorCtx,mut points:Vec<MergePoint>,id:str,cooked:str,mut note:Fields)
+    -> str fails {pe_plugin.PluginError} {
+    let ours=merge_shown(points[0],id)?
+    let theirs=merge_shown(points[1],id)?
+    let was=merge_shown(points[2],id)?
+    let remaining=Vec.new<str>()
+    let names=ours.clone()
+    for name in theirs {if !names.contains(name) {names.push(name.clone())}}
+    names.sort()
+    let value=place_value(cooked)?
+    let settings=place_child(value,"settings")
+    let stamps=place_fields(place_child(settings,"modelerPlacement"))
+    for name in names {
+        if !ours.contains(name) || !theirs.contains(name) {
+            if !was.contains(name) {remaining.push(name.clone())}
+            if !ours.contains(name) && theirs.contains(name) {
+                let other=place_value(points[1].assets.get_cloned(id) ?? "{}")?
+                let theirs=place_child(place_child(other,"settings"),"modelerPlacement")
+                if theirs.get_view(name) is .Some(mark) {stamps.raw(name,mark.encode())}
+            }
+            continue
+        }
+        let old=merge_standing(points[2],name)?
+        let left=merge_standing(points[0],name)?
+        let right=merge_standing(points[1],name)?
+        if left==right || left==old || right==old {remaining.push(name.clone());continue}
+        let loaded=load_modeler_asset(mut ctx,id)?
+        let rebuilt=rebuild_record_model(mut ctx,loaded.record,.None)?
+        let (_,_,fits)=build_model_facts(rebuilt.model)
+        for side in 0..3 {
+            if side==2 && !was.contains(name) {continue}
+            let placed=merge_move(mut ctx,mut points[side],id,rebuilt.model,loaded.record,fits,name)?
+            if side==0 {
+                note.put("placed",name)
+                if !placed.notices.is_empty() {note.put("notices",placed.notices)}
+                let data=place_value(placed.stamps)?
+                if data.get_view(name) is .Some(mark) {stamps.raw(name,mark.encode())}
+            }
+        }
+    }
+    if !remaining.is_empty() {
+        let list=std.text.join(["`$n`" for n in remaining],", ")
+        note.put("notice","$list in the scene still has colliders and joints from before the merge. Refresh with model.build {\"id\": \"$id\", \"place\": {\"as\": \"${remaining[0]}\"}}.")
+    }
+    if stamps.is_empty() {return cooked.clone()}
+    let updated=place_fields(settings)
+    updated.raw("modelerPlacement",stamps.text())
+    let asset=place_fields(value)
+    asset.raw("settings",updated.text())
+    asset.text()
+}
+
+priv fn merge_joint_key(v:std.json.Value) -> str {
+    if text_arg(v,"id") is .Some(k) {"name:$k"} else {v.encode()}
+}
+
+priv fn merge_joint_at(items:[std.json.Value],key:str) -> Option<str> {
+    for j in items {if merge_joint_key(j)==key {return .Some(j.encode())}}
+    .None
+}
+
+priv fn merge_field_at(v:std.json.Value,key:str) -> Option<str> {
+    if v.get_view(key) is .Some(x) {.Some(x.encode())} else {.None}
+}
+
+/// Return a reconciled value, or leave the entire disputed joint for the
+/// project merger to report. Objects with different kinds are indivisible.
+priv fn merge_joint_field(base:Option<str>,left:Option<str>,right:Option<str>)
+    -> (bool,Option<str>) fails {pe_plugin.PluginError} {
+    if left==right || base==right {return (true,left.clone())}
+    if base==left {return (true,right.clone())}
+    let b=place_value(base ?? "null")?
+    let o=place_value(left ?? "null")?
+    let t=place_value(right ?? "null")?
+    let keys=Vec.new<str>()
+    for v in [b.clone(),o.clone(),t.clone()] {
+        let .Object {keys:names,..}=v else {return (false,.None)}
+        if text_arg(v,"type")!=text_arg(b,"type") {return (false,.None)}
+        for i in 0..names.len() {if !keys.contains(names[i]) {keys.push(names[i].clone())}}
+    }
+    let out=Fields.new()
+    for k in keys {
+        let (ok,field)=merge_joint_field(merge_field_at(b,k),merge_field_at(o,k),merge_field_at(t,k))?
+        if !ok {return (false,.None)}
+        if field is .Some(x) {out.raw(k,x)}
+    }
+    (true,.Some(out.text()))
+}
+
+priv fn merge_tied(mut point:MergePoint,rows:Vec<str>) fails {pe_plugin.PluginError} {
+    let game=place_value(point.game)?
+    let .Some(play)=game.get_view("play") else {return}
+    let physics=place_fields(place_child(play,"physics"))
+    physics.raw("joints","[${std.text.join(rows,",")}]")
+    let data=place_fields(play);data.raw("physics",physics.text())
+    let root=place_fields(game);root.raw("play",data.text())
+    point.game=root.text()
+}
+
+/// A hand-authored joint can omit its anchors, contacts and motor limits.
+/// Reading project.inspect and resubmitting that same joint writes its
+/// defaults explicitly. Compare all three editions with the physics decoder.
+priv fn merge_joint_defaults(mut rows:Vec<std.json.Value>) fails {pe_plugin.PluginError} {
+    let data=place_value("{\"joints\":${std.json.encode(rows)}}")?
+    let issues=Vec.new<world.Issue>()
+    let .Some(config)=world.PhysicsConfig.from_json(data,"game.play.physics",mut issues) else {return}
+    if !issues.is_empty() {return}
+    let physics=place_value(config.settings_json())?
+    if physics.get_view("joints") is .Some(.List {items}) && items.len()==rows.len() {
+        for i in 0..rows.len() {rows[i]=items[i].clone()}
+    }
+}
+
+fn merge_tie(mut points:Vec<MergePoint>) fails {pe_plugin.PluginError} {
+    let ours=merge_joints(points[0])?
+    let theirs=merge_joints(points[1])?
+    let old=merge_joints(points[2])?
+    if same_json(ours,theirs) || same_json(old,ours) || same_json(old,theirs) {return}
+    merge_joint_defaults(mut ours)?
+    merge_joint_defaults(mut theirs)?
+    merge_joint_defaults(mut old)?
+    let keys=[merge_joint_key(v) for v in ours]
+    for item in theirs {
+        let key=merge_joint_key(item)
+        if !keys.contains(key) {keys.push(move key)}
+    }
+    let a=Vec.new<str>()
+    let b=Vec.new<str>()
+    for key in keys {
+        let left=merge_joint_at(ours,key)
+        let right=merge_joint_at(theirs,key)
+        let (ok,chosen)=merge_joint_field(merge_joint_at(old,key),left,right)?
+        if ok {
+            if chosen is .Some(value) {a.push(value.clone());b.push(value.clone())}
+        } else {
+            if left is .Some(value) {a.push(value.clone())}
+            if right is .Some(value) {b.push(value.clone())}
+        }
+    }
+    merge_tied(mut points[0],a)?
+    merge_tied(mut points[1],b)?
+}

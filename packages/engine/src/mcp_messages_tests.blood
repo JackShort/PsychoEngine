@@ -25,3 +25,113 @@ test "nobody waits for the answer to a notification" {
         }
     }
 }
+
+@derive(Copy, Eq, Show)
+priv struct EnrichedTestPlugin {}
+
+impl pe_plugin.AuthorPlugin for EnrichedTestPlugin {
+    fn id(_p: EnrichedTestPlugin) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked("enriched-test")
+    }
+    fn register_commands(_p: EnrichedTestPlugin, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+        reg.register(pe_plugin.CommandDef {
+            name: "models.refinement"
+            domain: "models"
+            grant: .Some(.Stage)
+            effect: .Edit
+            signature: "base id digest mode settings?:object"
+            result: "revision details:object"
+            summary: "Change streaming layout on a prepared model."
+        })?
+    }
+    fn enrich_input_schema(_p: EnrichedTestPlugin, name: str, schema: std.json.Value) -> std.json.Value {
+        if name != "models.refinement" { return schema.clone() }
+        let root = schema.clone()
+        let props = take_object(mut root, "properties") ?? empty_object()
+        set_member(mut props, "mode", object_value("{\"type\":\"string\",\"enum\":[\"auto\",\"on\",\"off\"]}"))
+        set_member(mut props, "settings", object_value("{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"contourSupport\":{\"type\":\"boolean\",\"default\":false},\"nearSupportKiB\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":32,\"default\":0}}}"))
+        set_member(mut root, "properties", move props)
+        move root
+    }
+    fn execute_command(_p: EnrichedTestPlugin, mut _ctx: pe_plugin.AuthorCtx, cmd: str, _args: str) -> str fails { pe_plugin.PluginError } {
+        fail pe_plugin.PluginError.UnknownMethod { plugin: "enriched-test", method: cmd.clone() }
+    }
+}
+
+test "mcp tools/list, toolset.schemas, and describe expose enriched plugin inputSchema" {
+    let svc = EngineService.local("/projects/schema-parity", Project.blank("schema-parity", "Schema Parity"))
+    let plug = EnrichedTestPlugin {}
+    assert svc.plugins.register_plugin<EnrichedTestPlugin>(plug) is .Ok(1u64)
+    assert svc.plugins.index_command("enriched-test", "models.refinement") is .Ok(())
+
+    let mcp = McpServer.compact(["models"], .None, true)
+    provide { Errands.Folderless } {
+        let raw_list = match mcp.handle_raw_with_plugin<EnrichedTestPlugin>(
+            mut svc,
+            .Some(plug),
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}",
+        ) {
+            .Some(s) => s
+            .None => { assert false; return }
+        }
+        let parsed = match parse_json_obj(raw_list) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let tools_val = value_below(parsed, ["result", "tools"])
+        let found: Option<std.json.Value> = .None
+        if tools_val is .List { items } {
+            for i in 0u64..items.len() {
+                if j_opt_str(items[i], "name") == .Some("models_refinement") {
+                    found = .Some(items[i].clone())
+                    break
+                }
+            }
+        }
+        let .Some(entry) = found else { assert false; return }
+        assert value_below(entry, ["annotations", "readOnlyHint"]).as_bool() == .Some(false)
+        assert value_below(entry, ["annotations", "destructiveHint"]).as_bool() == .Some(true)
+        let in_schema = value_below(entry, ["inputSchema"])
+        assert value_below(in_schema, ["additionalProperties"]).as_bool() == .Some(false)
+        assert value_below(in_schema, ["properties", "settings", "properties", "contourSupport", "type"]).as_str() == .Some("boolean")
+        assert value_below(in_schema, ["properties", "settings", "properties", "nearSupportKiB", "maximum"]).as_u64() == .Some(32u64)
+        assert value_below(in_schema, ["properties", "session", "type"]).as_str() == .Some("string")
+        assert value_below(in_schema, ["properties", "dryRun", "type"]).as_str() == .Some("boolean")
+        assert value_below(in_schema, ["anyOf"]).len() == 2u64
+
+        // `describe` and `toolset.schemas` must expose the exact same enriched `inputSchema`.
+        let desc_raw = match svc.call("describe", "{\"name\":\"models.refinement\"}") { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let desc_v = match parse_json_obj(desc_raw) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        assert std.json.encode<std.json.Value>(value_below(desc_v, ["inputSchema"])) == std.json.encode<std.json.Value>(in_schema)
+
+        let opened = match svc.call("session.open", "{\"branch\":\"main\",\"capabilities\":[\"read\",\"stage\",\"commit\",\"execute\"]}") { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let sid = match parse_json_obj(opened) { .Ok(v) => j_opt_str(v, "session") ?? "", .Err(_) => "" }
+        assert svc.call("toolset.load", "{\"session\":\"${sid}\",\"domains\":[\"models\"],\"requestKey\":\"load-m\"}") is .Ok(_)
+        let ts_raw = match svc.call("toolset.schemas", "{\"session\":\"${sid}\",\"limit\":100}") { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let ts_v = match parse_json_obj(ts_raw) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let ts_match: Option<std.json.Value> = .None
+        if value_below(ts_v, ["rows"]) is .List { items } {
+            for i in 0u64..items.len() {
+                if j_opt_str(items[i], "name") == .Some("models.refinement") {
+                    ts_match = .Some(items[i].clone())
+                    break
+                }
+            }
+        }
+        let .Some(ts_row) = ts_match else { assert false; return }
+        assert std.json.encode<std.json.Value>(value_below(ts_row, ["inputSchema"])) == std.json.encode<std.json.Value>(in_schema)
+
+        // Declarative `script.run` supports `$spread` object merging and `when` conditional skipping.
+        let spread_src = r##"@deterministic
+pub fn run(_s: str, _i: str) -> Result<str, str> {
+    .Ok(r#"{"calls":[{"op":"project.inspect","args":{}},{"op":"scene.query","when":"$input.runSecond","args":{"limit":1}}],"return":{"merged":{"$spread":"$input.prior","contourSupport":true,"nearSupportKiB":20},"last":"$last"}}"#)
+}
+"##
+        let s1_raw = match svc.call("script.run", "{\"session\":\"${sid}\",\"source\":${json_str_literal(spread_src)},\"input\":{\"prior\":{\"contourSupport\":true,\"pageKiB\":144},\"runSecond\":false},\"requestKey\":\"sp-1\"}") {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        let s1 = match parse_json_obj(s1_raw) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        assert value_below(s1, ["calls"]).as_u64() == .Some(1u64)
+        assert value_below(s1, ["result", "merged", "pageKiB"]).as_u64() == .Some(144u64)
+        assert value_below(s1, ["result", "merged", "nearSupportKiB"]).as_u64() == .Some(20u64)
+        assert value_below(s1, ["result", "merged", "contourSupport"]).as_bool() == .Some(true)
+    }
+}

@@ -1,0 +1,235 @@
+/// PNG evidence and project-relative references share the same crop and analysis.
+namespace engine
+
+priv struct MeasuredPicture {
+    image: art.RgbaImage
+    meta: std.json.Value
+    external: bool
+}
+
+fn picture_field(doc: std.json.Value, key: str) -> std.json.Value {
+    match doc.get_view(key) { .Some(v) => v.to_owned(), .None => .Null }
+}
+
+priv fn read_image_artifact(es: EvidenceStore, id: str) -> Result<MeasuredPicture, EngineFault> {
+    let current = id.clone()
+    for hop in 0u64..2u64 {
+        let .Some(desc) = es.descriptors.get_view(current) else {
+            return .Err(EngineFault.new("not_found", "unknown evidence artifact '${current}'"))
+        }
+        let .Some(raw) = es.blobs.get_view(desc.digest) else {
+            return .Err(EngineFault.new("not_found", "missing evidence data for '${current}'"))
+        }
+        if pe_codec.digest(raw.view_of()) != desc.digest {
+            return .Err(EngineFault.new("corrupt_evidence", "private artifact is corrupted"))
+        }
+        if hop == 0u64 && desc.kind == "application/json" {
+            let doc = parse_json_obj(std.text.from_utf8_lossy(raw.view_of()))?
+            current = j_req_str(doc, "image")?
+            continue
+        }
+        if desc.kind != "image/png" { return .Err(EngineFault.new("invalid_request", "expected PNG capture")) }
+        let image = art.png_decode_rgba(raw.view_of()) catch { e => return .Err(EngineFault.new("invalid_request", "invalid PNG capture: ${e}")) }
+        return .Ok(MeasuredPicture { image, meta: parse_json_obj(desc.metadata_json)?, external: false })
+    }
+    .Err(EngineFault.new("invalid_request", "expected PNG capture"))
+}
+
+priv fn EngineService.read_picture(svc: EngineService, name: str, reference: bool) -> Result<MeasuredPicture, EngineFault> needs { Errands } {
+    if !reference && name.starts_with("ev_") { return read_image_artifact(svc.evidence, name) }
+    let root = match svc.folder { .Some(f) => f.root.clone(), .None => svc.store.root_label.clone() }
+    let data = match Errands.bring(root, name, EVIDENCE_MAX_BYTES) {
+        .Ok(bytes) => move bytes
+        .Err(f) => return .Err(EngineFault.new(f.code, "'${name}' is neither the ID of a capture nor the path of a PNG in the project. ${f.message}"))
+    }
+    let image = art.png_decode_rgba(data.view_of()) catch {
+        _ => return .Err(EngineFault.new("invalid_request", "'${name}' is neither the ID of a capture nor the path of a PNG in the project"))
+    }
+    let meta = empty_object()
+    set_member(mut meta, "operation", text_value("external.reference"))
+    set_member(mut meta, "path", text_value(name))
+    set_member(mut meta, "sha256", text_value(pe_codec.digest(data.view_of())))
+    .Ok(MeasuredPicture { image, meta, external: true })
+}
+
+priv fn picture_bounds(args: std.json.Value, img: art.RgbaImage) -> Result<[u32; 4], EngineFault> {
+    let .Some(value) = args.get_view("region") else { return .Ok([0u32, 0u32, img.width, img.height]) }
+    let invalid = || EngineFault.new("invalid_request", "region [x,y,width,height] exceeds image")
+    let .List { items } = value else { return .Err(invalid()) }
+    if items.len() != 4u64 { return .Err(invalid()) }
+    let bounds = [0u32; 4]
+    for i in 0u64..4u64 {
+        let .Some(n) = items[i].as_u64() else { return .Err(invalid()) }
+        if n > 4294967295u64 { return .Err(invalid()) }
+        bounds[i] = n.to_u32()
+    }
+    let (x, y, w, h) = (bounds[0u64], bounds[1u64], bounds[2u64], bounds[3u64])
+    if x >= img.width || y >= img.height || w == 0u32 || h == 0u32 || w > img.width - x || h > img.height - y {
+        return .Err(invalid())
+    }
+    .Ok(bounds)
+}
+
+priv fn measured_tone(a: MeasuredPicture, args: std.json.Value) -> Result<str, EngineFault> {
+    let bounds = picture_bounds(args, a.image)?
+    let out = parse_json_obj(a.image.image_tone(bounds).to_json())?
+    let n = bounds[2u64].to_u64() * bounds[3u64].to_u64()
+    set_member(mut out, "region", object_value(std.json.encode<[u32; 4]>(bounds)))
+    set_member(mut out, "pixels", std.json.Value.Number { value: std.json.Number { text: "${n}" } })
+    set_member(mut out, "space", text_value("display sRGB 0-255"))
+    .Ok(out.encode())
+}
+
+priv fn picture_differs(a: std.json.Value, b: std.json.Value, key: str) -> bool {
+    !same_json(picture_field(a, key), picture_field(b, key))
+}
+
+priv fn sweep_tile(meta: std.json.Value) -> bool {
+    j_opt_str(meta, "operation") == .Some("render.sweep") && meta.get_view("sample") is .Some(.Object { .. })
+}
+
+priv fn compare_tile_side(meta: std.json.Value) -> std.json.Value {
+    let out = empty_object()
+    for key in ["build", "candidate"] { set_member(mut out, key, picture_field(meta, key)) }
+    let sample = picture_field(meta, "sample")
+    for key in ["sha256", "label", "digest", "tick", "frame"] { set_member(mut out, key, picture_field(sample, key)) }
+    out
+}
+
+priv fn compare_sweep_tiles(a: std.json.Value, b: std.json.Value, mut mismatches: Vec<str>) -> std.json.Value {
+    if !sweep_tile(a) && !sweep_tile(b) { return .Null }
+    if !sweep_tile(a) || !sweep_tile(b) {
+        mismatches.push("operation")
+        let out = empty_object()
+        set_member(mut out, "unavailable", text_value("expected two retained sweep tiles"))
+        return out
+    }
+    let missing: Vec<str> = []
+    for group in ["capture", "sample"] {
+        let l = picture_field(a, group)
+        let r = picture_field(b, group)
+        let fields: [str; 6] = if group == "capture" {
+            ["profile", "device", "browser", "jitter", "resolution", "exposure"]
+        } else {
+            ["tick", "lens", "internal", "seed", "seat", "commandDigest"]
+        }
+        for k in fields {
+            if picture_field(l, k).is_null() || picture_field(r, k).is_null() { missing.push(k.clone()) }
+            if picture_differs(l, r, k) { mismatches.push(k.clone()) }
+        }
+    }
+    if picture_differs(a, b, "quality") && !is_one_of("profile", mismatches.view_of()) { mismatches.push("profile") }
+    if !missing.is_empty() { mismatches.push("missingCaptureMetadata") }
+    let out = empty_object()
+    set_member(mut out, "left", compare_tile_side(a))
+    set_member(mut out, "right", compare_tile_side(b))
+    set_member(mut out, "missing", texts_value(missing.view_of()))
+    set_member(mut out, "matched", std.json.Value.Bool { value: mismatches.is_empty() })
+    out
+}
+
+priv fn compare_diagnostic_conditions(a: std.json.Value, b: std.json.Value, mut mismatches: Vec<str>) -> std.json.Value {
+    if j_opt_str(a, "operation") != .Some("view.diagnose") && j_opt_str(b, "operation") != .Some("view.diagnose") {
+        return .Null
+    }
+    for k in ["operation", "build", "revision", "module", "adapter", "browser", "platform", "harness", "probeModule",
+        "inputs", "digest", "matrix", "exposure", "previewStops", "sampling", "poseDigest", "residency", "subject",
+        "xray", "navigation", "groundY", "shadowHighlight", "depthRange"] {
+        if picture_differs(a, b, k) { mismatches.push(k.clone()) }
+    }
+    if mismatches.is_empty() && picture_differs(a, b, "conditions") { mismatches.push("conditions") }
+    let out = empty_object()
+    set_member(mut out, "left", picture_field(a, "scope"))
+    set_member(mut out, "right", picture_field(b, "scope"))
+    let paired = picture_differs(a, b, "scope") && mismatches.is_empty()
+    set_member(mut out, "paired", std.json.Value.Bool { value: paired })
+    out
+}
+
+priv fn compare_pictures(l: MeasuredPicture, r: MeasuredPicture, args: std.json.Value) -> Result<str, EngineFault> {
+    if l.image.width != r.image.width || l.image.height != r.image.height {
+        return .Err(EngineFault.new("invalid_request", "The pictures are ${l.image.width}x${l.image.height} and ${r.image.width}x${r.image.height}. Both need one size: capture again with the same resolution"))
+    }
+    let bounds = picture_bounds(args, l.image)?
+    let n = bounds[2u64].to_f64() * bounds[3u64].to_f64()
+    let threshold = j_opt_f64(args, "threshold", 2.0)
+    if !std.f64.is_finite(threshold) || threshold < 0.0 || threshold > 255.0 {
+        return .Err(EngineFault.new("invalid_request", "threshold must be an sRGB code difference from 0 to 255"))
+    }
+    let external = l.external || r.external
+    let alpha = !external && (j_opt_str(l.meta, "operation") == .Some("view.diagnose") || j_opt_str(r.meta, "operation") == .Some("view.diagnose"))
+    let c = art.image_codes(l.image, r.image, bounds, threshold, alpha)
+    let peak = if alpha { std.num.max(c.peak, c.peak_alpha) } else { c.peak }
+    let mismatches: Vec<str> = []
+    let sweep = std.json.Value.Null
+    let scopes = std.json.Value.Null
+    if external {
+        mismatches.push("externalReference")
+    } else {
+        for k in ["profile", "camera", "tick", "debug", "label"] {
+            if picture_differs(l.meta, r.meta, k) { mismatches.push(k.clone()) }
+        }
+        sweep = compare_sweep_tiles(l.meta, r.meta, mut mismatches)
+        scopes = compare_diagnostic_conditions(l.meta, r.meta, mut mismatches)
+    }
+    let analysis = parse_json_obj(art.image_difference(l.image, r.image, bounds, c))?
+    set_member(mut analysis, "edgeAlignment", std.json.Value.Number { value: std.json.Number { text: pe_codec.fmt_f64_shortest(c.alignment) } })
+    let verdict = if c.changed == 0u64 { "pass" } else { "fail" }
+    let out = JsonOut.with_capacity(2048u64)
+    out.push_raw("{\"verdict\":\"${verdict}\",\"region\":")
+    out.push_raw(std.json.encode<[u32; 4]>(bounds))
+    out.push_raw(",\"conditionsMatch\":")
+    out.push_bool(mismatches.is_empty())
+    out.push_raw(",\"mismatches\":")
+    out.push_str_list(mismatches.view_of())
+    out.push_raw(",\"sweep\":")
+    out.push_raw(sweep.encode())
+    out.push_raw(",\"scopes\":")
+    out.push_raw(scopes.encode())
+    out.push_raw(",\"analysis\":")
+    out.push_raw(analysis.encode())
+    out.push_raw(",\"difference\":{\"meanAbsolute\":")
+    out.push_f64(c.mean)
+    out.push_raw(",\"alphaMeanAbsolute\":")
+    out.push_f64(c.alpha_mean)
+    out.push_raw(",\"alphaChanged\":${c.alpha_changed},\"includeAlpha\":")
+    out.push_bool(alpha)
+    out.push_raw(",\"peak\":${peak},\"threshold\":")
+    out.push_f64(threshold)
+    out.push_raw(",\"changed\":${c.changed},\"fraction\":")
+    out.push_f64(c.changed.to_f64() / n)
+    out.push_byte(125u8)
+    if external {
+        out.push_raw(",\"externalReference\":true,\"reference\":")
+        out.push_raw(r.meta.encode())
+    }
+    out.push_byte(125u8)
+    .Ok(out.into_str())
+}
+
+priv fn comparison_inputs(args: std.json.Value) -> Result<(str, str, bool), EngineFault> {
+    let right = j_opt_str(args, "right")
+    let reference = j_opt_str(args, "reference")
+    if (right is .Some(_)) == (reference is .Some(_)) {
+        return .Err(EngineFault.new("invalid_request", "provide either right (artifact ID) or reference (project-relative PNG path)"))
+    }
+    let external = reference is .Some(_)
+    let other = right ?? reference ?? ""
+    .Ok((j_req_str(args, "left")?, move other, external))
+}
+
+fn retained_image_read(es: EvidenceStore, op: str, args: std.json.Value) -> Result<str, EngineFault> {
+    if op == "material.measure" { return measured_tone(read_image_artifact(es, j_req_str(args, "artifact")?)?, args) }
+    let (left, right, external) = comparison_inputs(args)?
+    if external { return .Err(EngineFault.new("no_folder", "reading a reference requires a project folder")) }
+    compare_pictures(read_image_artifact(es, left)?, read_image_artifact(es, right)?, args)
+}
+
+fn EngineService.image_read(mut svc: EngineService, op: str, raw: str) -> Result<str, EngineFault> needs { Errands } {
+    let args = parse_json_obj(raw)?
+    let _ = svc.session_with(args, .Read)?
+    svc.hydrate_evidence_from_store()
+    if op == "material.measure" { return measured_tone(svc.read_picture(j_req_str(args, "artifact")?, false)?, args) }
+    let (left, right, external) = comparison_inputs(args)?
+    compare_pictures(svc.read_picture(left, false)?, svc.read_picture(right, external)?, args)
+}

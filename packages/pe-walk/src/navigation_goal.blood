@@ -1,0 +1,70 @@
+/// The same goal travels through an actor movement wish or the navigation
+/// command channel. Only the latter carries an actor name alongside it.
+namespace pe_walk
+
+pub fn Goal.from_value(v: std.json.Value, profile: str, command: bool) -> Goal fails { NavError } {
+    let .Object { keys, values } = v else { fail nav_err("navigate expects an object") }
+    let goal = Goal.to_point([0.0f32, 0.0f32, 0.0f32])
+    goal.profile = profile.clone()
+    let has_to = false
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        let value = values[i]
+        for j in 0u64..i { if keys[j] == key { fail nav_err("duplicate navigate field '${key}'") } }
+        if command && key == "actor" { continue }
+        if key == "to" {
+            goal.to = parse_f32_array3(value)?
+            has_to = true
+        } else if key == "profile" {
+            let .Str { value: name } = value else { fail nav_err("navigate.profile expects string") }
+            goal.profile = name.clone()
+        } else if key == "speed" || key == "acceptance" || key == "priority" || key == "lookAhead" {
+            let .Number { value: n } = value else { fail nav_err("navigate.${key} expects number") }
+            let f = parse_num_f32(n.text)?
+            if key == "speed" { goal.speed = f }
+            if key == "acceptance" { goal.acceptance = f }
+            if key == "priority" { goal.priority = f }
+            if key == "lookAhead" { goal.look_ahead = f }
+        } else if key == "avoid" || key == "partial" {
+            let .Bool { value: b } = value else { fail nav_err("navigate.${key} expects boolean") }
+            if key == "avoid" { goal.avoid = b } else { goal.partial = b }
+        } else if key == "budget" {
+            if !value.is_null() { goal.budget = .Some(parse_u64_num(value)?) }
+        } else if key == "toLevel" {
+            if value.is_null() { continue }
+            let .Str { value: name } = value else { fail nav_err("navigate.toLevel expects string") }
+            goal.to_level = .Some(name.clone())
+        } else if key == "cell" {
+            if value.is_null() { continue }
+            let .List { items } = value else { fail nav_err("navigate.cell expects three integers") }
+            if items.len() != 3u64 { fail nav_err("navigate.cell expects three integers") }
+            let cell = [0i32, 0i32, 0i32]
+            for axis in 0u64..3u64 {
+                let .Some(n) = items[axis].as_i64() else { fail nav_err("navigate.cell expects three integers") }
+                if n < -2147483648i64 || n > 2147483647i64 { fail nav_err("navigate.cell outside signed 32-bit range") }
+                cell[axis] = n.to_i32()
+            }
+            goal.cell = .Some(cell)
+        } else if key == "exit" {
+            if !value.is_null() { goal.exit = .Some(parse_f32_array3(value)?) }
+        } else {
+            fail nav_err("unknown navigate field '${key}'")
+        }
+    }
+    if !has_to { fail nav_err("navigate.to is required") }
+    goal.validate()?
+    move goal
+}
+
+test "follow goals keep cell, handoff, priority and a bounded search" {
+    let spec = std.json.Value.parse(r#"{"to":[1,2,3],"toLevel":"outpost","exit":[-8,0,1.5],"cell":[3,0,-6],"budget":18,"lookAhead":0.45,"priority":1.7,"avoid":false,"partial":true}"#) catch { _ => { assert false; return } }
+    let .Ok(g) = try Goal.from_value(spec, "walk", false) else { assert false; return }
+    assert g.to == [1.0f32,2.0f32,3.0f32] && g.exit == .Some([-8.0f32,0.0f32,1.5f32])
+    assert g.to_level == .Some("outpost") && g.cell == .Some([3i32,0i32,-6i32])
+    assert g.budget == .Some(18u64) && g.priority == 1.7f32 && g.look_ahead == 0.45f32
+    assert !g.avoid && g.partial
+    for text in [r#"{"to":[0,0,0],"speed":55}"#,r#"{"to":[1,0,1],"cell":[2,0.5,2]}"#,r#"{"to":[1,0,1],"unknown":0}"#,r#"{"speed":1.0}"#] {
+        let bad = std.json.Value.parse(text) catch { _ => { assert false; return } }
+        assert (try Goal.from_value(bad, "walk", false)) is .Err(_)
+    }
+}

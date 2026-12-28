@@ -67,35 +67,31 @@ def mcp(exe, cwd, env):
             proc.stdin.close()
             assert proc.wait(timeout=14) == 0
 
-AUTHOR = """
-const {presets} = await call("ocean.describe",{})
-const sea = {...presets.shore,level:-.14,wind:[-3,2],current:[-.32,.1],seed:11}
-const setup = await call("water.configure",{base:ctx.revision,value:{spectral:sea},requestKey:ctx.task+"/sea"})
-const change = await call("scene.patch",{base:setup.revision,requestKey:ctx.task+"/scene",ops:[
-  {op:"game.set",field:"play.controls",value:{move:true}},
-  {op:"game.set",field:"play.sdk",value:{version:1}},
-  {op:"terrain.configure",value:{form:"flat",water:"dry",elevation:-12}},
-  {op:"set",entity:"camera",component:"Transform",field:"translation",value:[0,1.8,5]},
-  {op:"set",entity:"camera",component:"Camera",field:"target",value:[0,1,0]},
-  {op:"create",id:"seed",at:[0,1,0],components:{Driver:{},
-    Body:{kind:"kinematic",shape:{type:"capsule",radius:.59,halfHeight:.41}},Visual:{
-    kind:"capsule",size:[1.18,2,1.18],segments:32,color:"#eb6825",roughness:.34}}},
-  {op:"create",id:"pedestal",at:[0,-.08,0],components:{Visual:{
-    kind:"cylinder",size:[4,.16,4],segments:32,color:"#243b50",bevel:.04}}},
-  {op:"game.set",field:"rules",value:"game"},
-  {op:"script.set",id:"game",source:ctx.input.game}
-]})
-return {revision:change.revision}
-"""
-GAME = """
-return {step(f) {
-  const s=f.state
-  const {wet,height}=f.plugin("ocean").methods.surface({point:[0,0,0]})
-  s.wet=wet
-  s.wave=height
-  s.travel=(s.travel||0)+(f.input.moveY||0)
-  return {state:s,actors:{seed:{translation:[Math.min(1,s.travel*.025),1,0]}}}
-}}
+AUTHOR = r'''@deterministic
+pub fn run(_state: str, _input: str) -> Result<str, str> {
+    .Ok(r##"{"calls":[{"op":"ocean.describe","args":{}},{"op":"water.configure","args":{"base":"$revision","requestKey":"$task/sea","value":{"spectral":{"level":-0.14,"wind":[-3,2],"current":[-0.32,0.1],"seed":11,"density":"$calls.0.presets.shore.density","fetch":"$calls.0.presets.shore.fetch","foamLife":"$calls.0.presets.shore.foamLife","sources":"$calls.0.presets.shore.sources","swellA":"$calls.0.presets.shore.swellA","swellB":"$calls.0.presets.shore.swellB","weather":"$calls.0.presets.shore.weather"}}}},{"op":"scene.patch","args":{"base":"$revision","requestKey":"$task/scene","ops":[{"op":"game.set","field":"play.controls","value":{"move":true}},{"op":"game.set","field":"play.sdk","value":{"version":1}},{"op":"terrain.configure","value":{"form":"flat","water":"dry","elevation":-12}},{"op":"set","entity":"camera","component":"Transform","field":"translation","value":[0,1.8,5]},{"op":"set","entity":"camera","component":"Camera","field":"target","value":[0,1,0]},{"op":"create","id":"seed","at":[0,1,0],"components":{"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.59,"halfHeight":0.41}},"Visual":{"kind":"capsule","size":[1.18,2,1.18],"segments":32,"color":"#eb6825","roughness":0.34}}},{"op":"create","id":"pedestal","at":[0,-0.08,0],"components":{"Visual":{"kind":"cylinder","size":[4,0.16,4],"segments":32,"color":"#243b50","bevel":0.04}}},{"op":"game.set","field":"rules","value":"game"},{"op":"script.set","id":"game","source":"$input.game"},{"op":"route.set","id":"wave","route":{"ticks":30,"seat":0,"commands":[],"expect":{"state/wet":true}}}]}}],"return":{"revision":"$revision"}}"##)
+}
+'''
+GAME = r"""@derive(std.Json)
+pub struct State { pub wet: bool = false, pub wave: f32 = 0.0f32, pub travel: f32 = 0.0f32 }
+@derive(std.Json)
+struct At { point: [f32; 3] }
+@derive(std.Json)
+struct Surface { wet: bool, height: f32, normal: [f32; 3] }
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let ocean = f.plugin("ocean")
+    let at = At { point: [0.0f32; 3] }
+    let .Some(water) = ocean.query<At, Surface>(mut f, "surface", at) else {
+        f.blame("Missing ocean surface")
+        return
+    }
+    s.wet = water.wet
+    s.wave = water.height
+    s.travel += f.input("moveY")
+    let x = s.travel * 0.025f32
+    f.set_translation("seed", [if x > 1.0f32 { 1.0f32 } else { x }, 1.0f32, 0.0f32])
+}
 """
 class Trial:
     def __init__(self, args):
@@ -226,9 +222,11 @@ class Trial:
                     observed["mcp-equals"] = version("--args="+str(request))
                     # Exercise a larger JSON packet and raw script stdin independently.
                     text = "x"*98304
-                    packet = dict(session=sid,source="return ctx.input.length",input=text,requestKey="json")
-                    assert invoke("script.run","--args","-",data=json.dumps(packet))["result"]==len(text)
-                    assert invoke("script.run","-","--session",sid,"--key","raw",data="return 6*7")["result"]==42
+                    echo_src = '@deterministic\npub fn run(_s: str, _i: str) -> Result<str, str> {\n    .Ok(r#"{"return":"$input"}"#)\n}\n'
+                    packet = dict(session=sid,source=echo_src,input=text,requestKey="json")
+                    assert invoke("script.run","--args","-",data=json.dumps(packet))["result"]==text
+                    raw_src = '@deterministic\npub fn run(_s: str, _i: str) -> Result<str, str> {\n    .Ok("42")\n}\n'
+                    assert invoke("script.run","-","--session",sid,"--key","raw",data=raw_src)["result"]==42
             finally:
                 self.pe("--session",sid,"session.close","--key","close-"+name)
         assert set(observed.values())=={self.version},observed
@@ -318,6 +316,34 @@ class Trial:
             stale.write_bytes(original)
         report["rejected"] = denied
 
+    def cinema(self, build):
+        # Use only the installed launcher. A missing worker, transitive JS import
+        # or unmanaged Chromium fallback must surface as a release failure.
+        sequence = dict(version=1,title="Capsule at sea",sensorMm=36,aspect=[16,9],fps=[24,1],
+                        shots=[dict(id="deck",camera="camera",range=[0,3])])
+        plan = self.call("film.plan",build=build,take="wave",sequence=sequence,
+                         width=320,height=180,preset="review",warmup=2,spatial=1,temporal=1,
+                         outputs=["png","exr"],passes=[],requestKey=str(uuid.uuid4()))["id"]
+        submitted = self.call("film.render",plan=plan,backend="browser",requestKey=str(uuid.uuid4()))
+        job = self.call("job.wait",job=submitted["id"],timeoutMs=180000)
+        assert job["state"] == "succeeded", job
+        result = job["result"]
+        profile = result["profile"]
+        assert result["backend"] == "browser", result
+        assert profile["browserBatches"] > 0 and profile["readbackBytes"] > 0, profile
+        assert self.call("film.verify",plan=plan)["valid"]
+        sheet = self.call("film.inspect",plan=plan,frames=[0,1,2],tileWidth=240)
+        assert sheet["channels"] == ["png","beauty"]
+        assert [row["frame"] for row in sheet["rows"]] == [0,1,2]
+        for row in sheet["rows"]:
+            beauty = row["channels"]["beauty"]
+            assert beauty["linear"] and [beauty["width"],beauty["height"]] == [320,180], beauty
+            assert all(beauty["channels"][c]["nonzero"] for c in "RGB"), beauty
+            assert len(row["channels"]["png"]["sha256"]) == 64
+        write(self.out/"cinema.json",dict(build=build,plan=plan,profile=profile,frames=sheet["rows"]))
+        return dict(plan=plan,backend=result["backend"],frames=len(sheet["rows"]),
+                    readbackBytes=profile["readbackBytes"],browserBatches=profile["browserBatches"])
+
     def browser(self):
         prep = json.loads((self.out/"prepared.json").read_bytes())
         self.sid = prep["session"]
@@ -346,6 +372,18 @@ class Trial:
             assert state["wet"] and state["wave"] != prep["state"]["wave"]
             assert stamp["tick"] == captured["gameplay"]["tick"] > 1
             assert stamp["gpuFrame"] == captured["renderer"]["frame"] == captured["passes"]["graph"]["frame"]
+            graph = captured["passes"]["graph"]
+            assert graph["tick"] == stamp["tick"]
+            stages = [stage["name"] for stage in graph["stages"]]
+            assert stages.index("forward") < stages.index("atmosphere") < stages.index("transfer")
+            assert all(stage["index"] == i for i, stage in enumerate(graph["stages"]))
+            textures = {tex["id"]: tex for tex in graph["textures"]}
+            assert textures["display"]["format"] == captured["renderer"]["output"]["format"]
+            assert textures["display"]["extent"] == [stamp["width"], stamp["height"]]
+            assert textures["opaque"]["firstUse"] <= stages.index("forward")
+            assert textures["opaque"]["lastUse"] >= stages.index("atmosphere")
+            assert graph["logicalBytes"] == graph["physicalBytes"] + graph["savedBytes"]
+            assert graph["physicalBytes"] >= textures["opaque"]["bytes"] > 0
             assert captured["artifact"]["kind"]=="image/png" and captured["input"]["held"]["moveY"]==1
             assert state["travel"] > 0, state
             change("input",attachment=control,actions=[dict(type="up",key="w")])
@@ -373,11 +411,12 @@ class Trial:
         standalone = run([path("node"),ROOT/"tests/plugins/standalone.mjs",self.project/"dist/capsule"],
                          self.out,dict(self.env,PSYCHOENGINE_PLAYWRIGHT=path("playwright"),CHROMIUM=path("chromium")))
         assert prep["build"] in standalone
+        cinema = self.cinema(prep["build"])
         report = dict(build=prep["build"],instance=instance,state=state,before=before["stamp"],
                       frame=stamp,reconnected=view["stamp"],standalone=standalone.strip(),
-                      image=captured["artifact"]["id"],passes=captured["passes"]["names"])
+                      image=captured["artifact"]["id"],passes=captured["passes"]["names"],cinema=cinema)
         write(self.out/"browser.json",report)
-        print("WebGPU, input, installation switch, session reconnect and standalone passed",report["build"])
+        print("WebGPU, input, installation switch, reconnect, standalone and browser film passed",report["build"])
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)

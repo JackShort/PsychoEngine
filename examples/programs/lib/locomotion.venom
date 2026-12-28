@@ -1,21 +1,127 @@
-// Pure-Venom indexed locomotion preparation helper (`examples/programs/lib/locomotion.venom`, `caps: []`).
-// Validates source/id distinctness and emits a `models.prepare` request preserving triangle/merge
-// recipe parameters alongside `locomotion: profile` without altering the original clip source.
+// Pure-Venom indexed locomotion preparation helper (`examples/programs/lib/locomotion.venom`, `caps: []`, `@deterministic`).
+// Validates source/id distinctness, extracts preserved recipe settings (`triangles`, `coarseTriangles`,
+// `mergeStatic`, `threshold`), verifies skinned-clip provenance & deep recipe equality, and emits `models.prepare`.
+
+@derive(std.Json)
+pub struct AssetGrant {
+    pub id: str = ""
+    pub format: str = ""
+    pub digest: str = ""
+    pub author: str = ""
+    pub license: str = ""
+    pub distribute: bool = false
+    pub skins: u64 = 0u64
+    pub clips: u64 = 0u64
+    pub locomotionSamples: u64 = 0u64
+    pub parentId: str = ""
+    pub parentDigest: str = ""
+    pub inputCount: u64 = 0u64
+    pub recipe: std.json.Value = std.json.Value.Null
+}
+
+priv fn canonical_json(v: std.json.Value) -> str {
+    match v {
+        .Object { keys, values } => {
+            let order: Vec<u64> = [i for i in 0u64..keys.len()]
+            order.sort_by({ a: u64, b: u64 => keys[a].cmp(keys[b]) })
+            let out = std.bytes.Bytes.new()
+            out.push_byte(123u8)
+            for idx in 0u64..order.len() {
+                if idx > 0u64 { out.push_byte(44u8) }
+                let k = order[idx]
+                out.push_str(std.json.encode(keys[k]))
+                out.push_byte(58u8)
+                out.push_str(canonical_json(values[k]))
+            }
+            out.push_byte(125u8)
+            out.into_str_lossy()
+        }
+        .List { items } => {
+            let out = std.bytes.Bytes.new()
+            out.push_byte(91u8)
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_byte(44u8) }
+                out.push_str(canonical_json(items[i]))
+            }
+            out.push_byte(93u8)
+            out.into_str_lossy()
+        }
+        other => std.json.encode(other)
+    }
+}
+
+/// Deep structural JSON equality independent of object key order.
+@deterministic
+pub fn same_json(a: std.json.Value, b: std.json.Value) -> bool {
+    canonical_json(a) == canonical_json(b)
+}
+
+/// Verifies that an indexed locomotion model matches its parent source grant, digest, and recipe.
+@deterministic
+pub fn verify_indexed(original: AssetGrant, indexed: AssetGrant, expected_settings: std.json.Value) -> Result<bool, str> {
+    if original.format != "model" || original.skins == 0u64 || original.clips == 0u64 {
+        return .Err("Expected a prepared skinned model with animation clips")
+    }
+    let ok = indexed.format == "model"
+        && indexed.parentId == original.id
+        && indexed.parentDigest == original.digest
+        && indexed.inputCount == 1u64
+        && same_json(expected_settings, indexed.recipe)
+        && indexed.author == original.author
+        && indexed.license == original.license
+        && indexed.distribute == original.distribute
+        && indexed.locomotionSamples > 0u64
+    if !ok {
+        return .Err("Motion data, source or recipe changed. Choose an unused ID and review the new asset.")
+    }
+    .Ok(true)
+}
 
 @deterministic
 pub fn run(state: str, input: str) -> Result<str, str> {
     let _ = state
-    let cur = std.json.Cursor.new(input)
-    let source = cur.str_or("source", "") catch { _ => "" }
-    let id = cur.str_or("id", "") catch { _ => "" }
-    let base = cur.str_or("base", "") catch { _ => "" }
-    let profile = cur.bool_or("profile", true) catch { _ => true }
+    let req = std.json.Value.parse(input) catch { _ => return .Err("invalid input JSON") }
+    let source = match req.get_view("source") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let id = match req.get_view("id") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let base = match req.get_view("base") { .Some(v) => v.as_str() ?? "rev_0", .None => "rev_0" }
+    let task = match req.get_view("task") { .Some(v) => v.as_str() ?? "author", .None => "author" }
+    let profile = match req.get_view("profile") { .Some(v) => v.to_owned(), .None => std.json.Value.Bool(true) }
 
-    if id.is_empty() || source.is_empty() || id == source {
+    if id.len() == 0u64 || source.len() == 0u64 || id == source {
         return .Err("Choose different source and motion asset IDs")
     }
 
-    let out = std.bytes.Bytes.with_capacity(512u64)
-    out.push_str("{\"op\":\"models.prepare\",\"id\":\"${id}\",\"source\":\"${source}\",\"base\":\"${base}\",\"requestKey\":\"locomotion/${id}\",\"settings\":{\"locomotion\":${profile}},\"preserveKeys\":[\"triangles\",\"coarseTriangles\",\"mergeStatic\",\"threshold\"],\"verifyProvenance\":[\"author\",\"license\",\"distribute\"]}")
-    .Ok(out.into_str_lossy())
+    let settings_b = std.bytes.Bytes.with_capacity(256u64)
+    settings_b.push_byte(123u8)
+    let first = true
+    if req.get_view("earlier") is .Some(earlier) {
+        for k in ["triangles", "coarseTriangles", "mergeStatic", "threshold"] {
+            if earlier.get_view(k) is .Some(kv) {
+                if !first { settings_b.push_byte(44u8) }
+                first = false
+                settings_b.push_str("${std.json.encode(k)}:${std.json.encode(kv.to_owned())}")
+            }
+        }
+    }
+    if !first { settings_b.push_byte(44u8) }
+    settings_b.push_str("\"locomotion\":${std.json.encode(profile)}}")
+    let settings_json = settings_b.into_str_lossy()
+
+    if req.get_view("original") is .Some(ov) {
+        if req.get_view("indexed") is .Some(iv) {
+            let orig = match try std.json.decode<AssetGrant>(std.json.encode(ov.to_owned())) {
+                .Ok(g) => move g
+                .Err(e) => return .Err("invalid original asset: ${e.format()}")
+            }
+            let idx = match try std.json.decode<AssetGrant>(std.json.encode(iv.to_owned())) {
+                .Ok(g) => move g
+                .Err(e) => return .Err("invalid indexed asset: ${e.format()}")
+            }
+            let expected = std.json.Value.parse(settings_json) catch { _ => std.json.Value.Null }
+            let _ = verify_indexed(orig, idx, expected)?
+            return .Ok("{\"ok\":true,\"id\":${std.json.encode(id)},\"digest\":${std.json.encode(idx.digest)},\"samples\":${idx.locomotionSamples}}")
+        }
+    }
+
+    .Ok("{\"calls\":[{\"op\":\"asset.inspect\",\"args\":{\"revision\":${std.json.encode(base)},\"id\":${std.json.encode(source)},\"verify\":true}},{\"op\":\"asset.list\",\"args\":{\"revision\":${std.json.encode(base)},\"search\":${std.json.encode(id)},\"limit\":64}},{\"op\":\"models.prepare\",\"args\":{\"base\":${std.json.encode(base)},\"id\":${std.json.encode(id)},\"source\":${std.json.encode(source)},\"settings\":${settings_json},\"requestKey\":${std.json.encode("${task}/locomotion/${id}")}}},{\"op\":\"asset.inspect\",\"args\":{\"revision\":\"$$prepare.revision\",\"id\":${std.json.encode(id)},\"verify\":true}}]}")
 }

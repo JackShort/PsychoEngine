@@ -1,18 +1,43 @@
-// Pure-Venom module converted from `plugins/modeler/src/drive/camera.psy` (`caps: []`, `@deterministic`).
-// The rules of the game go here. For now it keeps the camera behind `CAR_ID`.
-
-priv fn push_module_manifest(mut out: std.bytes.Bytes) {
-    out.push_str("{\"module\":\"plugins/modeler/src/drive/camera.venom\",\"kind\":\"runtime-library\",\"exports\":[\"step\"],\"functions\":[\"step\"],\"constants\":{},\"sourceLines\":8}")
+// Follow the car around a turn along the shortest arc.
+@derive(std.Json)
+pub struct State {
+    pub heading: Option<f32> = .None
 }
 
-@deterministic
-pub fn step(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let op = cur.str_or("op", "describe") catch { _ => "describe" }
-    let out = std.bytes.Bytes.with_capacity(1024u64)
-    out.push_str("{\"op\":\"${op}\",\"module\":")
-    push_module_manifest(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+@derive(std.Json)
+priv struct Arm {
+    ignore: str
+    radius: f32 = 0.2f32
+    minimum: f32 = 2.0f32
+}
+
+@derive(std.Json)
+priv struct Camera {
+    eye: [f32; 3]
+    target: [f32; 3]
+    fov: f32
+    arm: Arm
+}
+
+pub fn follow(mut f: pe.Frame, mut old: Option<f32>, id: str, size: [f32; 3],
+              distance: f32 = 1.7f32, height: f32 = 0.6f32, fov: f32 = 55.0f32) {
+    let .Some(actor) = f.try_pose(id) else { return }
+    let p = actor.translation
+    let q = actor.rotation
+    let way = std.f32.atan2(2.0f32*(q[0]*q[2]+q[3]*q[1]), 1.0f32-2.0f32*(q[0]*q[0]+q[1]*q[1]))
+    let before = old ?? way
+    let off = way - before
+    let delta = std.f32.atan2(std.f32.sin(off), std.f32.cos(off))
+    let heading = before + delta * (1.0f32 - std.f32.exp(-4.0f32 * f.dt))
+    old = .Some(heading)
+    let far = size[2] * distance
+    let top = p[1] + size[1] + 0.1f32
+    f.camera(Camera {
+        eye: [p[0] + std.f32.sin(heading) * far, top + size[1] * height, p[2] + std.f32.cos(heading) * far],
+        target: [p[0], top, p[2]], fov, arm: Arm { ignore: id.clone() }
+    })
+}
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    follow(mut f, mut s.heading, "CAR_ID", [1.8f32, 1.8f32, 4.5f32])
 }

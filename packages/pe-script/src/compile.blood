@@ -13,6 +13,8 @@ pub struct CompileOptions {
     pub venom_version: str
     /// The words that the script is written in, if they are not only those of Venom.
     pub library: Option<ScriptLibrary>
+    /// Compilation target triple (`""` for native host cdylib, or `"wasm32-unknown-unknown"`).
+    pub target: str = ""
 }
 
 pub fn CompileOptions.default(cache_dir: str, module_id: str, state_schema: str) -> CompileOptions {
@@ -26,7 +28,13 @@ pub fn CompileOptions.default(cache_dir: str, module_id: str, state_schema: str)
         fuel_limit: world.DEFAULT_GAMEPLAY_MAX_STEPS
         venom_version: VENOM_TOOLCHAIN.clone()
         library: .None
+        target: ""
     }
+}
+
+/// Returns `opts.target` when explicitly configured, or the native `host_target_triple()` otherwise.
+pub fn CompileOptions.effective_target(opts: CompileOptions) -> str {
+    if opts.target.is_empty() { host_target_triple() } else { opts.target.clone() }
 }
 
 pub struct CompiledArtifact {
@@ -80,7 +88,7 @@ pub fn compute_cache_key(opts: CompileOptions, script_source: str) -> str {
     )
     let st_name = match opts.state_type { .Some(s) => s.clone(), .None => "" }
     let library = match opts.library { .Some(l) => "${l.digest()}\n", .None => "" }
-    let payload = "${opts.venom_version}\nwrapper:${WRAPPER_VERSION}\n${host_target_triple()}\n${opts.module_id}\n${tag.abi_version}:${tag.state_layout_hash}:${tag.module_hash}\n${st_name}\n${opts.fuel_limit}\n${library}---\n${script_source}"
+    let payload = "${opts.venom_version}\nwrapper:${WRAPPER_VERSION}\n${opts.effective_target()}\n${opts.module_id}\n${tag.abi_version}:${tag.state_layout_hash}:${tag.module_hash}\n${st_name}\n${opts.fuel_limit}\n${library}---\n${script_source}"
     let b: [u8] = payload
     pe_codec.digest(b)
 }
@@ -180,13 +188,16 @@ pub fn generate_wrapper_source(
 
 /// The folder in `~/.blood/toolchains` with the Venom that this engine needs, as in
 /// `scripts/venom.pin`. `scripts/get-venom.sh` installs it.
-pub const VENOM_TOOLCHAIN: str = "venom-v7"
+pub const VENOM_TOOLCHAIN: str = "venom-v8"
 
 /// The compiler and its library: `VENOM_BIN` and `BLOOD_STD_STORE` if they are set, else those of
 /// [[VENOM_TOOLCHAIN]].
 pub fn venom_toolchain() -> (str, str) needs { std.sys.Env } {
     let set = |name: str| -> Option<str> {
         match std.sys.Env.var(name) { .Some(v) if v.len() > 0u64 => .Some(v), _ => .None }
+    }
+    if set("PE_INSTALLED_TOOLCHAIN") is .Some(runtime) && set("VENOM_BIN") is .None {
+        return ("${runtime}/sdk", set("BLOOD_STD_STORE") ?? "${runtime}/std-store")
     }
     let home = "${std.sys.Env.var("HOME") ?? ""}/.blood/toolchains/$VENOM_TOOLCHAIN"
     (set("VENOM_BIN") ?? "$home/venom", set("BLOOD_STD_STORE") ?? "$home/std-store")

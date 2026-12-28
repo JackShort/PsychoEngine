@@ -1,0 +1,241 @@
+/// Neighbor collision is part of the authored level projection. Borrowed
+/// shapes are never actors, SDK slots or renderable objects.
+namespace world
+
+priv struct CellSolidSpec {
+    tags: Vec<str>
+    margin: f32 = 2.0f32
+    limit: u64 = 128u64
+    triangles: u64 = 32768u64
+    vertices: u64 = 65536u64
+}
+
+priv const CELL_SOLID_LIMITS: str = "cells.collision needs 1–32 tags, margin 0–size m, limit 1–256, maxTriangles 1–131072 and maxVertices 3–262144"
+
+priv fn CellSolidSpec.read(v: std.json.Value, size: u32) -> Result<CellSolidSpec, str> {
+    let .Object { keys, values } = v else { return .Err(CELL_SOLID_LIMITS) }
+    let spec = CellSolidSpec { tags: Vec.new<str>() }
+    for i in 0u64..keys.len() {
+        match keys[i] {
+            "tags" => {
+                let .List { items } = values[i] else { return .Err(CELL_SOLID_LIMITS) }
+                for j in 0u64..items.len() {
+                    let .Some(tag) = items[j].as_str() else { return .Err(CELL_SOLID_LIMITS) }
+                    if !is_level_label(tag) { return .Err(CELL_SOLID_LIMITS) }
+                    spec.tags.push(move tag)
+                }
+            }
+            "margin" => spec.margin = (values[i].as_f64() ?? -1.0).to_f32()
+            "limit" => spec.limit = values[i].as_u64() ?? 0u64
+            "maxTriangles" => spec.triangles = values[i].as_u64() ?? 0u64
+            "maxVertices" => spec.vertices = values[i].as_u64() ?? 0u64
+            _ => return .Err("cells.collision: unknown field ${keys[i]}")
+        }
+    }
+    if spec.tags.is_empty() || spec.tags.len() > 32u64 || spec.margin < 0.0f32 || spec.margin > size.to_f32()
+        || spec.limit < 1u64 || spec.limit > 256u64 || spec.triangles < 1u64 || spec.triangles > 131072u64
+        || spec.vertices < 3u64 || spec.vertices > 262144u64 { return .Err(CELL_SOLID_LIMITS) }
+    .Ok(move spec)
+}
+
+priv fn cell_visual_moves(v: VisualSpec) -> bool {
+    if v.clip is .Some(_) { return true }
+    for part in v.parts { if cell_visual_moves(part) { return true } }
+    false
+}
+
+/// Mesh buffers may have unused vertices. Only referenced vertices contribute
+/// to the broad-phase bounds. All allocated slots count toward the budget.
+priv fn Shape.cell_bounds(s: Shape, q: pe_math.DQuat) -> Bounds {
+    match s {
+        .Mesh { vertices, triangles } => {
+            let b = Bounds.point(q.mul_vec3(vec3_d(vertices[triangles[0u64][0].to_u64()])))
+            for tri in triangles {
+                for i in 0u64..3u64 { b = b.with_pt(q.mul_vec3(vec3_d(vertices[tri[i].to_u64()]))) }
+            }
+            b
+        }
+        .Convex { vertices, .. } => {
+            let b = Bounds.point(q.mul_vec3(vec3_d(vertices[0u64])))
+            for i in 1u64..vertices.len() { b = b.with_pt(q.mul_vec3(vec3_d(vertices[i]))) }
+            b
+        }
+        .Compound { parts } => {
+            let b = parts[0u64].cell_bounds(q)
+            for i in 1u64..parts.len() { b = b.union_b(parts[i].cell_bounds(q)) }
+            b
+        }
+        _ => shape_bounds(s, .None, pe_math.DVec3.zero(), q)
+    }
+}
+
+priv fn Shape.cell_cost(s: Shape) -> (u64, u64) {
+    match s {
+        .Mesh { triangles, vertices } => (triangles.len(), vertices.len())
+        .Convex { triangles, vertices } => (triangles.len(), vertices.len())
+        .Compound { parts } => {
+            let nt = 0u64
+            let nv = 0u64
+            for part in parts {
+                let (t, v) = part.cell_cost()
+                nt += t
+                nv += v
+            }
+            (nt, nv)
+        }
+        _ => (0u64, 0u64)
+    }
+}
+
+@derive(Copy)
+priv struct CellSolidBound {
+    index: u64
+    rotation: [f32; 4]
+    bounds: Bounds
+    triangles: u64
+    vertices: u64
+}
+
+priv struct CellSolidSource {
+    bodies: Vec<CellSolidBound>
+    active: u64 = 0u64
+}
+
+priv fn cell_solid_bound(e: Entity, i: u64, owner: str, tiled: bool, half: f32) -> Result<CellSolidBound, str> {
+    if owner.is_empty() { return .Err("cells.collision cannot select shared root ${e.id}") }
+    let bad = "cells.collision ${e.id} requires an enabled static solid root without a Driver or animated Visual"
+    let .Some(body) = e.body else { return .Err(bad) }
+    if !(body.kind is .Static) || body.sensor || !body.enabled || e.parent is .Some(_) || e.driver is .Some(_)
+        || (e.visual is .Some(v) && cell_visual_moves(v)) { return .Err(bad) }
+    let pos = e.transform.translation
+    if tiled && (std.f32.abs(pos[0]) > half || std.f32.abs(pos[2]) > half) {
+        return .Err("cells.collision ${e.id}: tiled solid pivot must lie inside ${owner}")
+    }
+    if body.shape.validate() is .Err(why) { return .Err("cells.collision ${e.id}: ${why}") }
+    let rotation = unit_quat(e.transform.rotation)
+    let (triangles, vertices) = body.shape.cell_cost()
+    let bounds = body.shape.cell_bounds(quat_d(rotation))
+    .Ok(CellSolidBound { index: i, rotation, bounds, triangles, vertices })
+}
+
+/// Input is the complete authored project and the active level's physical
+/// bodies. Validate every level first so activation can never drop a shape.
+pub fn Project.install_cell_solids(p: Project, mut physics: Physics, ground: Terrain, level: str) -> Result<(), str> {
+    let .Some(play) = p.game.play else { return .Ok(()) }
+    let .Some(plan) = play.levels else { return .Ok(()) }
+    let .Some(raw) = plan.cells_json else { return .Ok(()) }
+    let .Ok(cells) = json_parse(raw) else { return .Err("invalid levels.cells JSON") }
+    let .Some(collision) = cells.get_view("collision") else { return .Ok(()) }
+    if collision.is_null() { return .Ok(()) }
+    if plan.streamed { return .Err("cells.stream cannot be combined with cells.collision") }
+    let .Some(grid) = plan.build_cell_grid()? else { return .Err("cells.collision requires a level grid") }
+    let spec = CellSolidSpec.read(collision, grid.size)?
+    if play.physics.plane is .Some(_) { return .Err("cells.collision requires a 3D world") }
+    let target = if level.is_empty() { plan.initial.clone() } else { level.clone() }
+    let owners = p.level_owners(plan)?
+    let tiled = cells.get_view("terrain") is .Some(t) && !t.is_null()
+    let half = grid.size.to_f32() * 0.5f32
+    let edge = half.to_f64() + spec.margin.to_f64()
+    let names = pe_codec.SortedMap.new<u64>()
+    let local = Vec.with_capacity<CellSolidSource>(grid.origins.len())
+    for i in 0u64..grid.origins.len() {
+        let _ = names.insert(grid.origins[i].level.clone(), i)
+        local.push(CellSolidSource { bodies: [] })
+    }
+    for s in plan.scenes {
+        if names.get_view(s.id) is .None { return .Err("cells.origins lacks level ${s.id}") }
+    }
+    let .Some(current) = names.get_cloned(target) else { return .Err("unknown cell ${target}") }
+    let shared = 0u64
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        let selected = has_tag(e, spec.tags.view_of())
+        if !selected && e.body is .None { continue }
+        if owners[i].is_empty() {
+            if selected { return .Err("cells.collision cannot select shared root ${e.id}") }
+            shared += 1u64
+            continue
+        }
+        let .Some(at) = names.get_cloned(owners[i]) else { return .Err("cells.origins lacks level ${owners[i]}") }
+        local[at].active += 1u64
+        if selected { local[at].bodies.push(cell_solid_bound(e, i, owners[i], tiled, half)?) }
+    }
+    let near = Vec.new<(CellSolidBound, [f32; 3])>()
+    let cap = p.budgets().world.bodies
+    for name in names.keys_view() {
+        let n = names.get_cloned(name) ?? 0u64
+        let origin = grid.origins[n].cell
+        let count = 0u64
+        let triangles = 0u64
+        let vertices = 0u64
+        let neighbors = grid.neighbors(name)
+        neighbors.sort_by(|a: str, b: str| -> Ordering { pe_codec.cmp_str_bytes(a,b) })
+        for owner in neighbors {
+            let j = names.get_cloned(owner) ?? 0u64
+            if grid.origins[j].cell.y != origin.y { continue }
+            for shape in local[j].bodies {
+                let e = p.scene.entities[shape.index]
+                let at = grid.rebase_point(owner, name, e.transform.translation)?
+                let box = shape.bounds.translated(vec3_d(at))
+                if box.max.x < -edge || box.min.x > edge || box.max.z < -edge || box.min.z > edge { continue }
+                count += 1u64
+                triangles += shape.triangles
+                vertices += shape.vertices
+                if count > spec.limit || triangles > spec.triangles || vertices > spec.vertices {
+                    return .Err("cells.collision on ${name} exceeds its budget at ${e.id} (${count}/${spec.limit} bodies, ${triangles}/${spec.triangles} triangles, ${vertices}/${spec.vertices} vertices)")
+                }
+                if n == current { near.push((shape, at)) }
+            }
+        }
+        if count > 0u64 && shared + local[n].active + count > cap {
+            return .Err("cells.collision on ${name} exceeds the physics body limit (${cap})")
+        }
+    }
+    for shape in local[current].bodies { physics.bind_cell(p.scene.entities[shape.index].id, target)? }
+    near.sort_by(|a: (CellSolidBound, [f32; 3]), b: (CellSolidBound, [f32; 3])| -> Ordering {
+        pe_codec.cmp_str_bytes(p.scene.entities[a.0.index].id, p.scene.entities[b.0.index].id)
+    })
+    for item in near {
+        let index = item.0.index
+        let e = p.scene.entities[index]
+        let .Some(body) = e.body else { return .Err("missing cell body ${e.id}") }
+        let at = item.1
+        if ground.field is .Some(f) && f.window is .Some(_) {
+            at[1] += ground.height(at[0], at[2])
+        } else {
+            let source = p.scene_ground(plan, owners[index])?
+            let x = e.transform.translation
+            at[1] += source.height(x[0], x[2])
+        }
+        physics.insert(e.id, body, at, item.0.rotation)?
+        physics.bind_cell(e.id, owners[index])?
+    }
+    .Ok(())
+}
+
+pub fn Physics.cell_owner(w: Physics, id: str) -> Option<str> {
+    let .Some(i) = w.find_body_present(id) else { return .None }
+    w.entries[i].cell_owner.clone()
+}
+
+fn Physics.check_cell(w: Physics, i: u64, owner: str) -> Result<(), str> {
+    let e = w.entries[i]
+    if !valid_id(owner) || w.config.plane is .Some(_) || !(e.body.kind is .Static) || e.body.sensor || !e.body.enabled || !e.pose.enabled {
+        return .Err("${e.id}: cell collision requires an enabled static solid in 3D with a valid owner")
+    }
+    .Ok(())
+}
+
+fn Physics.bind_cell(mut w: Physics, id: str, owner: str) -> Result<(), str> {
+    let .Some(i) = w.find_body_present(id) else { return .Err("${id}: missing cell solid") }
+    w.check_cell(i, owner)?
+    w.entries[i].cell_owner = .Some(owner.clone())
+    .Ok(())
+}
+
+fn Physics.check_cell_joint(w: Physics, index: u64) -> Result<(), str> {
+    let joint = w.config.joints[index]
+    if w.cell_owner(joint.a) is .Some(owner) { return .Err("joint ${index}: immutable cell collision owned by ${owner}") }
+    if w.cell_owner(joint.b) is .Some(owner) { return .Err("joint ${index}: immutable cell collision owned by ${owner}") }
+    .Ok(())
+}

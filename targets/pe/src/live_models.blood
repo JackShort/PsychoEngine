@@ -1,0 +1,364 @@
+/// Model publication is separate from replacing a whole scene. A live model
+/// must fit the existing rig, animation clocks, and running collision world.
+namespace pe
+
+priv fn live_same_field(a: std.json.Value, b: std.json.Value, key: str) -> bool {
+    if a.get_view(key) is .Some(x) {
+        let .Some(y) = b.get_view(key) else { return x is .Null }
+        return x == y || engine.route_canonical_json(x) == engine.route_canonical_json(y)
+    }
+    match b.get_view(key) { .None => true, .Some(v) => v is .Null }
+}
+
+priv fn live_index_entities(doc: std.json.Value) -> pe_codec.SortedMap<std.json.Value> {
+    let out = pe_codec.SortedMap.new<std.json.Value>()
+    if doc.get_view("scene") is .Some(scene) && scene.get_view("entities") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if engine.j_opt_str(items[i], "id") is .Some(id) {
+                let _ = out.insert(id, items[i].clone())
+            }
+        }
+    }
+    move out
+}
+
+priv fn live_collider_shape(index: pe_codec.SortedMap<std.json.Value>, id: str) -> Option<str> {
+    let .Some(e) = index.get_view(id) else { return .None }
+    let .Some(comps) = e.get_view("components") else { return .None }
+    let collider = live_field(comps, "Collider")
+    let body = live_field(comps, "Body")
+    if collider is .Null && body is .Null { return .None }
+    let shape = live_field(body, "shape")
+    .Some("${engine.route_canonical_json(collider)}:${engine.route_canonical_json(shape)}")
+}
+
+priv fn live_index_union(a: [str], b: [str]) -> Vec<str> {
+    let keys = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..a.len() { let _ = keys.insert(a[i].clone(), true) }
+    for i in 0u64..b.len() { let _ = keys.insert(b[i].clone(), true) }
+    keys.keys_cloned()
+}
+
+priv fn live_edit_entities(a: std.json.Value, b: std.json.Value, mut issues: Vec<std.json.Value>) -> Vec<str> {
+    let out = Vec.new<str>()
+    if a.get_view("scene") is .Some(x) && b.get_view("scene") is .Some(y) && live_same_field(x, y, "entities") {
+        return move out
+    }
+    let old = live_index_entities(a)
+    let next = live_index_entities(b)
+    let ids = live_index_union(old.keys_view(), next.keys_view())
+    for i in 0u64..ids.len() {
+        let k = ids[i]
+        if old.get_view(k) is .Some(x) && next.get_view(k) is .Some(y)
+            && (x == y || engine.route_canonical_json(x) == engine.route_canonical_json(y)) { continue }
+        out.push(k.clone())
+        if live_collider_shape(old, k) != live_collider_shape(next, k) {
+            issues.push(live_issue("", "collider_changed", .Some(k.clone()), "Physical collision geometry changed. A model swap cannot change the running physics world"))
+        }
+    }
+    issues.push(live_issue("", "scene_changed", .Some("scene"), "Keep the same entities, references and components for a live model swap"))
+    move out
+}
+
+priv fn live_visual_uses(visual: std.json.Value, id: str) -> bool {
+    if engine.j_opt_str(visual, "asset") == .Some(id.clone()) { return true }
+    if visual.get_view("parts") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if live_visual_uses(items[i], id) { return true }
+        }
+    }
+    false
+}
+
+priv fn live_model_users(p: engine.Project, id: str) -> (bool, Vec<str>) {
+    let legacy = false
+    let colliders = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        if e.components.get_view("Prop") is .Some(raw) && engine.parse_json_obj(raw) is .Ok(prop) {
+            if engine.j_opt_str(prop, "asset") == .Some(id.clone()) { legacy = true }
+        }
+        let .Some(raw) = e.components.get_view("Visual") else { continue }
+        let .Ok(v) = engine.parse_json_obj(raw) else { continue }
+        if !live_visual_uses(v, id) { continue }
+        let index = i
+        for _ in 0u64..p.scene.entities.len() {
+            let parent = p.scene.entities[index]
+            if parent.components.contains("Body") || parent.components.contains("Collider") {
+                let _ = colliders.insert(parent.id.clone(), true)
+                break
+            }
+            let .Some(name) = parent.parent else { break }
+            let .Some(next) = p.find_entity_index(name) else { break }
+            index = next
+        }
+    }
+    (legacy, colliders.keys_cloned())
+}
+
+/// Keep comparison of expression groups even on readers that only hydrate
+/// basic morph targets. The validated VMD1 description is length-prefixed.
+priv fn live_expression_groups(bytes: [u8]) -> Result<str, engine.EngineFault> {
+    let len = bytes[4u64].to_u64() + bytes[5u64].to_u64() * 256u64
+        + bytes[6u64].to_u64() * 65536u64 + bytes[7u64].to_u64() * 16777216u64
+    let text = std.text.from_utf8_lossy(bytes[20u64..(20u64 + len)])
+    let header = engine.parse_json_obj(text)?
+    if header.get_view("rig") is .Some(rig) && rig.get_view("expressions") is .Some(groups) {
+        return .Ok(engine.route_canonical_json(groups))
+    }
+    .Ok("[]")
+}
+
+priv fn live_decode_model(root: str, id: str, record: engine.AssetRecord) -> Result<(art.ModelFile, str), engine.EngineFault>
+needs { std.sys.Fs } {
+    let raw = engine.read_verified_project_asset(root, id, record)?
+    let bytes = if record.format == "model" {
+        move raw
+    } else {
+        let cooked = cook_model_via_importers(record.source, raw.view_of(), record.settings_json)?
+        cooked.vmd1_bytes
+    }
+    let model = art.ModelFile.read(bytes.view_of()) catch {
+        e => return .Err(engine.EngineFault.new("invalid_model", "${id}: ${e}"))
+    }
+    .Ok((move model, live_expression_groups(bytes.view_of())?))
+}
+
+priv struct LiveReview {
+    entities: Vec<str>
+    changed: Vec<std.json.Value>
+    models: Vec<std.json.Value>
+    issues: Vec<std.json.Value>
+    warnings: Vec<std.json.Value>
+    surfaces_only: bool
+}
+
+priv fn live_format_model(f: str) -> bool { f == "glb" || f == "gltf" || f == "model" }
+
+priv fn live_check_pair(
+    root: str, old: engine.Project, id: str, a: engine.AssetRecord, b: engine.AssetRecord,
+    keep: bool, mut review: LiveReview,
+) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    let (legacy, colliders) = live_model_users(old, id)
+    if legacy {
+        review.issues.push(live_issue("", "legacy_prop", .Some(id.clone()), "Only Visual references support live mesh replacement. Convert this Prop to Visual before rebuilding"))
+    }
+    let (prior, before) = live_decode_model(root, id, a)?
+    let (candidate, after) = live_decode_model(root, id, b)?
+    let (rest, clocks, refit, row) = review_live_model_host(id, prior, candidate, colliders.view_of())?
+    if rest is .Some(why) {
+        review.issues.push(live_issue("", "incompatible_rig", .Some(id.clone()), why))
+    } else if before != after {
+        review.issues.push(live_issue("", "incompatible_rig", .Some(id.clone()), "expression groups changed"))
+    }
+    if clocks is .Some(why) {
+        review.issues.push(live_issue("", "incompatible_clips", .Some(id.clone()), why))
+    }
+    if refit {
+        let warning = live_issue("", "collider_fit", .Some(id.clone()), "Visual bind bounds changed. Review the existing collision shapes. Refit them in a separate build or set keepCollider to retain the current shapes.")
+        cli_set_member(mut warning, "colliders", live_field(row, "colliders"))
+        cli_set_member(mut warning, "maxExtentChange", live_field(row, "maxExtentChange"))
+        if keep { review.warnings.push(move warning) } else { review.issues.push(move warning) }
+    }
+    review.models.push(move row)
+    .Ok(())
+}
+
+priv fn live_check_fits(old: std.json.Value, next: std.json.Value, keep: bool, mut review: LiveReview) {
+    let .List { items: current } = live_fit_rows(next) else { return }
+    if current.len() == 0u64 { return }
+    let .List { items: prior } = live_fit_rows(old) else { return }
+    for i in 0u64..current.len() {
+        let row = current[i]
+        let seen = false
+        for j in 0u64..prior.len() {
+            if prior[j] == row { seen = true; break }
+        }
+        if seen { continue }
+        let warning = live_issue("", "stale_collision_fit", engine.j_opt_str(row, "id"), "A fitted collider references the previous mesh. Set keepCollider to retain it, then regenerate with geometry.fit when needed.")
+        cli_set_member(mut warning, "fit", row.clone())
+        if keep { review.warnings.push(move warning) } else { review.issues.push(move warning) }
+    }
+}
+
+priv fn live_check_assets(
+    root: str, old: engine.Project, next: engine.Project, keep: bool, mut review: LiveReview,
+) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    let ids = live_index_union(old.assets.keys_view(), next.assets.keys_view())
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        let a = old.assets.get_view(id)
+        let b = next.assets.get_view(id)
+        if a is .Some(x) && b is .Some(y) && x.to_json() == y.to_json() { continue }
+        if engine.asset_users(old, id).is_empty() && engine.asset_users(next, id).is_empty() { continue }
+        let surface_a = match a { .Some(x) => x.format == "surface", .None => true }
+        let surface_b = match b { .Some(y) => y.format == "surface", .None => true }
+        if surface_a && surface_b {
+            if a is .Some(x) && b is .Some(y) {
+                let left = engine.parse_json_obj(x.settings_json)?
+                let right = engine.parse_json_obj(y.settings_json)?
+                if !live_same_field(left, right, "slot") {
+                    review.issues.push(live_issue("", "slot_changed", .Some(id.clone()), "A named PBR surface must keep its original slot"))
+                }
+            }
+        } else {
+            review.surfaces_only = false
+            if a is .Some(x) && b is .Some(y) && live_format_model(x.format) && live_format_model(y.format) {
+                live_check_pair(root, old, id, x, y, keep, mut review)?
+            } else {
+                review.issues.push(live_issue("", "incompatible_asset", .Some(id.clone()), "Only Visual models and PBR surface data can change in this operation"))
+            }
+        }
+        let row = std.json.object()
+        row.push("id", cli_text(id))
+        row.push("from", match a { .Some(x) => cli_text(x.digest), .None => .Null })
+        row.push("to", match b { .Some(y) => cli_text(y.digest), .None => .Null })
+        review.changed.push(row.finish())
+    }
+    .Ok(())
+}
+
+priv fn live_model_review(
+    root: str, old: LiveSnapshot, next: LiveSnapshot, keep: bool, explicit: bool,
+) -> Result<LiveReview, engine.EngineFault> needs { std.sys.Fs } {
+    let issues = Vec.new<std.json.Value>()
+    let entities = live_edit_entities(old.doc, next.doc, mut issues)
+    let review = LiveReview {
+        entities: move entities
+        issues: move issues
+        changed: Vec.new<std.json.Value>()
+        models: Vec.new<std.json.Value>()
+        warnings: Vec.new<std.json.Value>()
+        surfaces_only: true
+    }
+    live_check_fits(old.doc, next.doc, keep, mut review)
+    let sim = !live_same_field(old.doc, next.doc, "game") || !live_same_field(old.doc, next.doc, "scene")
+    if explicit && old.project is .Some(a) && next.project is .Some(b) && a.simulation_id() != b.simulation_id() {
+        sim = true
+    }
+    if sim {
+        review.issues.push(live_issue("", "simulation_changed", .Some("game"), "Game settings, rules, replay inputs or motion timing changed"))
+    }
+    if explicit && !live_same_field(old.doc, next.doc, "ui") {
+        review.warnings.push(live_issue("", "ui_unchanged", .None, "The active interface stays in place. Use ui.reload for interface changes."))
+    }
+    if !live_same_field(old.doc, next.doc, "assets") && old.project is .Some(a) && next.project is .Some(b) {
+        live_check_assets(root, a, b, keep, mut review)?
+    }
+    if explicit {
+        let old_code = live_models_code_name(old)
+        let new_code = live_models_code_name(next)
+        if old_code != new_code || live_file_sha(old,old_code) != live_file_sha(next,new_code) {
+            review.issues.push(live_issue("", "program_changed", .Some(new_code), "Use builds from the same player and gameplay program"))
+        }
+        for file in ["player_bg.wasm", "player.js", "runtime.mjs"] {
+            if !live_same_file(old.files, next.files, file) {
+                review.issues.push(live_issue("", "program_changed", .Some(file.clone()), "Use builds from the same player and gameplay program"))
+            }
+        }
+    }
+    .Ok(move review)
+}
+
+priv fn live_model_preflight(
+    root: str, old: LiveSnapshot, next: LiveSnapshot, args: std.json.Value,
+) -> Result<std.json.Value, engine.EngineFault> needs { std.sys.Fs } {
+    let report = live_model_review(root, old, next, engine.j_opt_bool(args, "keepCollider", false), true)?
+    let histories = ["visuals", "materials", "motionVectors", "shadows", "depthHistory", "temporalAA", "indirectLighting"]
+    let out = std.json.object()
+    out.push("compatible", .Bool { value: report.issues.is_empty() })
+    out.push("issues", cli_list_value(report.issues))
+    out.push("warnings", cli_list_value(report.warnings))
+    out.push("models", cli_list_value(report.models))
+    out.push("invalidates", live_strings(histories))
+    out.push("changed", cli_list_value(report.changed))
+    out.push("fromBuild", cli_text(old.id))
+    out.push("fromRevision", cli_text(old.revision))
+    out.push("modelBuild", cli_text(next.id))
+    out.push("modelRevision", cli_text(next.revision))
+    .Ok(out.finish())
+}
+
+/// Custom players may omit the geometry authoring plugin and still open
+/// projects with recorded fits. The recorded matrix includes parent transforms
+/// and terrain under the root, so a move of an ancestor can invalidate a fit.
+priv fn live_fit_matches(p: engine.Project, index: u64, source: std.json.Value, ground: world.Terrain) -> bool {
+    let .Some(.List { items }) = source.get_view("matrix") else { return false }
+    if items.len() != 16u64 { return false }
+    let chain = Vec.new<u64>()
+    let current = index
+    for _ in 0u64..p.scene.entities.len() {
+        chain.push(current)
+        let .Some(parent) = p.scene.entities[current].parent else { break }
+        let .Some(up) = p.find_entity_index(parent) else { break }
+        current = up
+    }
+    let m = pe_math.Mat4.identity()
+    let j = chain.len()
+    while j > 0u64 {
+        j -= 1u64
+        let t = p.scene.entities[chain[j]].transform
+        if j + 1u64 == chain.len() && !(ground.form is .Void) {
+            t.translation[1u64] += ground.height(t.translation[0u64], t.translation[2u64])
+        }
+        m = m.mul_mat4(pe_math.Mat4.from_scale_rotation_translation(
+            pe_math.Vec3.from_array(t.scale), pe_math.Quat.from_array(t.rotation).normalize(),
+            pe_math.Vec3.from_array(t.translation),
+        ))
+    }
+    let actual = m.to_cols_array()
+    for i in 0u64..items.len() {
+        let .Some(v) = items[i].as_f64() else { return false }
+        if std.f32.abs(v.to_f32() - actual[i]) > 0.00001f32 { return false }
+    }
+    true
+}
+
+priv fn live_fit_without_pcg(doc: std.json.Value) -> std.json.Value {
+    let rows = Vec.new<std.json.Value>()
+    let .Some(scene) = doc.get_view("scene") else { return cli_list_value(move rows) }
+    let .Some(.Object { keys, values }) = scene.get_view("recipes") else { return cli_list_value(move rows) }
+    let .Ok(p) = engine.Project.from_json(live_encoded(doc)) else { return cli_list_value(move rows) }
+    let terrain = world.Terrain.default()
+    if doc.get_view("game") is .Some(game) && game.get_view("terrain") is .Some(v) {
+        if world.Terrain.from_text(live_encoded(v)) is .Ok(value) { terrain = move value }
+    }
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        if !key.starts_with("geometry.output.") || engine.j_opt_str(values[i], "kind") != .Some("collision") { continue }
+        let info = live_field(values[i], "info")
+        let source = live_field(info, "source")
+        let issues = Vec.new<std.json.Value>()
+        if engine.j_opt_str(source, "entity") is .Some(id) {
+            if p.find_entity_index(id) is .Some(index) {
+                let fingerprint: Option<str> = match p.scene.entities[index].components.get_view("Visual") {
+                    .Some(raw) => .Some(engine.request_hash(raw))
+                    .None => .None
+                }
+                if fingerprint != engine.j_opt_str(source, "visual") { issues.push(cli_text("${id}: Visual changed")) }
+                if !live_fit_matches(p, index, source, terrain) { issues.push(cli_text("${id}: placement changed")) }
+            } else {
+                issues.push(cli_text("${id}: source removed"))
+            }
+        }
+        if source.get_view("assets") is .Some(.List { items }) {
+            for k in 0u64..items.len() {
+                let a = items[k]
+                let .Some(id) = engine.j_opt_str(a, "id") else { continue }
+                if p.assets.get_view(id) is .Some(b) && engine.j_opt_str(a, "digest") == .Some(b.digest.clone())
+                    && engine.j_opt_str(a, "license") == .Some(b.license.clone())
+                    && engine.j_opt_str(a, "author") == .Some(b.author.clone())
+                    && engine.j_opt_bool(a, "distribute", false) == b.distribute { continue }
+                issues.push(cli_text("${id}: source asset changed or removed"))
+            }
+        }
+        if issues.is_empty() { continue }
+        let row = std.json.object()
+        row.push("id", cli_text(key[16u64..key.len()].clone()))
+        row.push("shapeCount", live_field(info, "shapeCount"))
+        row.push("digest", live_field(info, "digest"))
+        row.push("issues", cli_list_value(move issues))
+        rows.push(row.finish())
+    }
+    cli_list_value(move rows)
+}

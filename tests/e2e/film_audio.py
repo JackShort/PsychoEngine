@@ -17,15 +17,21 @@ from author import Client, await_build, root
 from geometry_pool import read_png
 
 
-SCRIPT = """
-function step(f){
-  const t=f.tick
-  const sounds=t===1?[{cue:'motor',instance:'craft',at:[-3,1,0],velocity:[0,0,0]}]:
-    t===8?[{move:'craft',at:[3,1,0],velocity:[1,0,0]}]:
-    t===15?[{stop:'craft'}]:[]
-  return {sounds,camera:{eye:[0,1,1],target:[0,1,0],fov:50}}
+SCRIPT = r"""@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let t = ci.i64_or("tick", 0i64) catch { _ => 0i64 }
+    if t == 1i64 {
+        return .Ok("{\"sounds\":[{\"cue\":\"motor\",\"instance\":\"craft\",\"at\":[-3,1,0],\"velocity\":[0,0,0]}],\"camera\":{\"eye\":[0,1,1],\"target\":[0,1,0],\"fov\":50}}")
+    }
+    if t == 8i64 {
+        return .Ok("{\"sounds\":[{\"move\":\"craft\",\"at\":[3,1,0],\"velocity\":[1,0,0]}],\"camera\":{\"eye\":[0,1,1],\"target\":[0,1,0],\"fov\":50}}")
+    }
+    if t == 15i64 {
+        return .Ok("{\"sounds\":[{\"stop\":\"craft\"}],\"camera\":{\"eye\":[0,1,1],\"target\":[0,1,0],\"fov\":50}}")
+    }
+    .Ok("{\"sounds\":[],\"camera\":{\"eye\":[0,1,1],\"target\":[0,1,0],\"fov\":50}}")
 }
-return {step}
 """
 
 
@@ -90,13 +96,20 @@ def check(client, folder):
         print(backend, "source crossed the listener and stopped", before, after, stopped)
 
 
-ROOM = """
-return {step(f){
-  // The room stands around the listener, then 90 m away.
-  const out={actors:{hut:{translation:[f.tick<50?0:90,0,0]}},camera:{eye:[0,1,1],target:[0,1,0],fov:50}}
-  if([2,20,62].includes(f.tick))out.sounds=[{cue:'clap'}]
-  return out
-}}
+ROOM = r"""@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    // The room stands around the listener, then 90 m away.
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0i64) catch { _ => 0i64 }
+    let hx = 90i64
+    if tick < 50i64 {
+        hx = 0i64
+    }
+    if tick == 2i64 || tick == 20i64 || tick == 62i64 {
+        return .Ok("{\"actors\":{\"hut\":{\"translation\":[${hx},0,0]}},\"camera\":{\"eye\":[0,1,1],\"target\":[0,1,0],\"fov\":50},\"sounds\":[{\"cue\":\"clap\"}]}")
+    }
+    .Ok("{\"actors\":{\"hut\":{\"translation\":[${hx},0,0]}},\"camera\":{\"eye\":[0,1,1],\"target\":[0,1,0],\"fov\":50}}")
+}
 """
 
 
@@ -133,14 +146,28 @@ def room(client, folder):
     assert all(abs(n / b - 1) < .01 for n, b in list(zip(*tails.values()))[:2]), tails
 
 
-WALL = """
-return {step(f){
-  // The wall stands at z=-2. The first sound of each pair is behind it, the second as far away in the open.
-  const t=f.tick,far=[0,1,-4],open=[0,1,6]
-  const sounds=t===10?[{cue:'clap',at:far}]:t===20?[{cue:'clap',at:open}]:
-    t===30?[{cue:'hum',instance:'h',at:far}]:t===42?[{move:'h',at:open}]:t===54?[{stop:'h'}]:[]
-  return {sounds,camera:{eye:[0,1,1],target:[0,1,0],fov:50}}
-}}
+WALL = r"""@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    // The wall stands at z=-2. The first sound of each pair is behind it, the second as far away in the open.
+    let ci = std.json.Cursor.new(input)
+    let t = ci.i64_or("tick", 0i64) catch { _ => 0i64 }
+    if t == 10i64 {
+        return .Ok("{\"sounds\":[{\"cue\":\"clap\",\"at\":[0,1,-4]}],\"camera\":{\"eye\":[0,1,1],\"target\":[0,1,0],\"fov\":50}}")
+    }
+    if t == 20i64 {
+        return .Ok("{\"sounds\":[{\"cue\":\"clap\",\"at\":[0,1,6]}],\"camera\":{\"eye\":[0,1,1],\"target\":[0,1,0],\"fov\":50}}")
+    }
+    if t == 30i64 {
+        return .Ok("{\"sounds\":[{\"cue\":\"hum\",\"instance\":\"h\",\"at\":[0,1,-4]}],\"camera\":{\"eye\":[0,1,1],\"target\":[0,1,0],\"fov\":50}}")
+    }
+    if t == 42i64 {
+        return .Ok("{\"sounds\":[{\"move\":\"h\",\"at\":[0,1,6]}],\"camera\":{\"eye\":[0,1,1],\"target\":[0,1,0],\"fov\":50}}")
+    }
+    if t == 54i64 {
+        return .Ok("{\"sounds\":[{\"stop\":\"h\"}],\"camera\":{\"eye\":[0,1,1],\"target\":[0,1,0],\"fov\":50}}")
+    }
+    .Ok("{\"sounds\":[],\"camera\":{\"eye\":[0,1,1],\"target\":[0,1,0],\"fov\":50}}")
+}
 """
 
 
@@ -183,12 +210,27 @@ def tension(client, folder):
     """The crowd swells towards 2.6 times its level as in play, and back, in clips and in a film.
     A film from the middle starts at the level of its first tick."""
     beds = {}
-    for name, value in ("calm", "0"), ("tense", "f.tick>=10&&f.tick<40?1:0"):
+    calm_script = r"""@deterministic
+pub fn step(_state: str, _input: str) -> Result<str, str> {
+    .Ok("{\"ui\":{\"tension\":0},\"camera\":{\"eye\":[0,1,1],\"target\":[0,1,0],\"fov\":50}}")
+}
+"""
+    tense_script = r"""@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0i64) catch { _ => 0i64 }
+    let level = 0i64
+    if tick >= 10i64 && tick < 40i64 {
+        level = 1i64
+    }
+    .Ok("{\"ui\":{\"tension\":${level}},\"camera\":{\"eye\":[0,1,1],\"target\":[0,1,0],\"fov\":50}}")
+}
+"""
+    for name, source in ("calm", calm_script), ("tense", tense_script):
         client.session = None
         client("project.create", path=str(folder / name), template="blank", requestKey="create-" + name)
         opened = client("session.open", project=str(folder / name), requestKey="open-" + name)
         client.session = opened["session"]
-        source = "return {step(f){return {ui:{tension:%s},camera:{eye:[0,1,1],target:[0,1,0],fov:50}}}}" % value
         play = dict(state={}, audio=dict(reverb=0, ambient=dict(preset="crowd", gain=.3)))
         ops = [dict(op="game.set", field="play", value=play), dict(op="script.set", id="game", source=source)]
         revision = client("scene.patch", base=opened["revision"], ops=ops, requestKey=name)["revision"]
@@ -236,13 +278,21 @@ def tension(client, folder):
         assert len(rise) == len(want) and all(abs(a - b) < .05 for a, b in zip(rise, want)), (kind, rise, want)
 
 
-TRIP = """
-return {step(f){
-  const out={camera:{eye:[9,5,14],target:[0,2,0],fov:50}}
-  if(f.tick===4||f.tick===24)out.sounds=[{cue:'clap'}]
-  if(f.tick===10||f.tick===30)out.level={to:f.tick===10?'vault':'shore'}
-  return out
-}}
+TRIP = r"""@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0i64) catch { _ => 0i64 }
+    if tick == 4i64 || tick == 24i64 {
+        return .Ok("{\"camera\":{\"eye\":[9,5,14],\"target\":[0,2,0],\"fov\":50},\"sounds\":[{\"cue\":\"clap\"}]}")
+    }
+    if tick == 10i64 {
+        return .Ok("{\"camera\":{\"eye\":[9,5,14],\"target\":[0,2,0],\"fov\":50},\"level\":{\"to\":\"vault\"}}")
+    }
+    if tick == 30i64 {
+        return .Ok("{\"camera\":{\"eye\":[9,5,14],\"target\":[0,2,0],\"fov\":50},\"level\":{\"to\":\"shore\"}}")
+    }
+    .Ok("{\"camera\":{\"eye\":[9,5,14],\"target\":[0,2,0],\"fov\":50}}")
+}
 """
 
 
@@ -287,13 +337,18 @@ def trip(client, folder):
     assert all(min(claps) > 1e6 for claps in heard.values()), heard
 
 
-CROSSING = """
-return {step(f){
-  const out={camera:{eye:[0,2,6],target:[0,1,0],fov:50}}
-  if(f.tick===4||f.tick===34)out.sounds=[{cue:'clap'}]
-  if(f.tick===20)out.level={to:'c4_0_0',carry:{entities:['hero']}}
-  return out
-}}
+CROSSING = r"""@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0i64) catch { _ => 0i64 }
+    if tick == 4i64 || tick == 34i64 {
+        return .Ok("{\"camera\":{\"eye\":[0,2,6],\"target\":[0,1,0],\"fov\":50},\"sounds\":[{\"cue\":\"clap\"}]}")
+    }
+    if tick == 20i64 {
+        return .Ok("{\"camera\":{\"eye\":[0,2,6],\"target\":[0,1,0],\"fov\":50},\"level\":{\"to\":\"c4_0_0\",\"carry\":{\"entities\":[\"hero\"]}}}")
+    }
+    .Ok("{\"camera\":{\"eye\":[0,2,6],\"target\":[0,1,0],\"fov\":50}}")
+}
 """
 
 
@@ -346,15 +401,35 @@ def crossing(client, folder):
     print("film crossed into c4_0_0 with both claps")
 
 
-VOYAGE = """
-return {step(f){
-  // The origin of the frame follows the hero. The view cuts to the far side of the sound and back.
-  const [x]=f.actors.hero.translation,far=f.tick>=30&&f.tick<44,ahead=x+4+(f.tick===2?0:.5)
-  const out={camera:{eye:[x+(far?9:0),2,6],target:[x+3,1,0],fov:50,cut:f.tick===30||f.tick===44}}
-  if(f.tick===2)out.sounds=[{cue:'motor',instance:'craft',at:[ahead,1,0],velocity:[60,0,0]}]
-  if(f.tick%20===0)out.sounds=[{move:'craft',at:[ahead,1,0],velocity:[60,0,0]}]
-  return out
-}}
+VOYAGE = r"""@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    // The origin of the frame follows the hero. The view cuts to the far side of the sound and back.
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0i64) catch { _ => 0i64 }
+    let actors_c = ci.field("actors") catch { _ => std.json.Cursor.new("{}") }
+    let hero_c = actors_c.field("hero") catch { _ => std.json.Cursor.new("{}") }
+    let tr_c = hero_c.field("translation") catch { _ => std.json.Cursor.new("[0,0,0]") }
+    let x_c = tr_c.index(0u64) catch { _ => std.json.Cursor.new("0") }
+    let hx = x_c.as_f64() catch { _ => 0.0f64 }
+    let eye_x = hx
+    if tick >= 30i64 && tick < 44i64 {
+        eye_x = hx + 9.0f64
+    }
+    let tgt_x = hx + 3.0f64
+    let ahead = hx + 4.5f64
+    if tick == 2i64 {
+        ahead = hx + 4.0f64
+    }
+    let is_cut = tick == 30i64 || tick == 44i64
+    let rem = tick % 20i64
+    if tick == 2i64 {
+        return .Ok("{\"camera\":{\"eye\":[${eye_x},2,6],\"target\":[${tgt_x},1,0],\"fov\":50,\"cut\":${is_cut}},\"sounds\":[{\"cue\":\"motor\",\"instance\":\"craft\",\"at\":[${ahead},1,0],\"velocity\":[60,0,0]}]}")
+    }
+    if rem == 0i64 {
+        return .Ok("{\"camera\":{\"eye\":[${eye_x},2,6],\"target\":[${tgt_x},1,0],\"fov\":50,\"cut\":${is_cut}},\"sounds\":[{\"move\":\"craft\",\"at\":[${ahead},1,0],\"velocity\":[60,0,0]}]}")
+    }
+    .Ok("{\"camera\":{\"eye\":[${eye_x},2,6],\"target\":[${tgt_x},1,0],\"fov\":50,\"cut\":${is_cut}}}")
+}
 """
 
 

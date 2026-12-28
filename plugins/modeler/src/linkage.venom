@@ -1,0 +1,141 @@
+// Followers are listed in dependency order so a cascade can predict every
+// motor's next target from the current tick of its first driving joint.
+@derive(std.Json)
+pub struct Link {
+    pub joint: str
+    pub travel: bool = false
+    pub climb: f64 = 1.0
+    pub middle: f64 = 0.0
+    pub stops: Option<[f64; 2]> = .None
+    pub head: Option<u64> = .None
+    pub after: Option<u64> = .None
+    pub times: f64 = 1.0
+    pub points: Vec<Vec<f64>> = []
+    pub round: bool = false
+    pub free: bool = false
+}
+
+@derive(std.Json)
+pub struct Params {
+    pub heads: Vec<Link>
+    pub rows: Vec<Link>
+}
+
+@derive(std.Json)
+pub struct State {
+    pub heads: Vec<f64> = []
+    pub own: Vec<f64> = []
+    pub rates: Vec<f64> = []
+    pub tick: Option<u32> = .None
+}
+
+@derive(std.Json)
+priv struct JointRead { angle: Option<f64> = .None, travel: Option<f64> = .None }
+@derive(std.Json)
+priv struct Motor { motorSpeed: f64 }
+
+priv const TAU: f64 = 6.283185307179586
+
+priv fn wrap(x: f64) -> f64 { x - TAU * std.f64.floor(x / TAU + 0.5) }
+
+priv fn within(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn mapped(row: Link, input: f64) -> f64 {
+    let p = row.points
+    if p.is_empty() { return row.times * input }
+    let a = 0u64
+    let b = p.len() - 1
+    let x = input
+    let add = 0.0
+    if row.round {
+        let turns = std.f64.floor((x - p[0][0]) / TAU)
+        x -= turns * TAU
+        add = turns * (p[b][1] - p[0][1])
+    }
+    if x <= p[0][0] { return add + p[0][1] }
+    if x >= p[b][0] { return add + p[b][1] }
+    while b - a > 1 {
+        let m = (a+b)/2
+        if p[m][0] <= x { a=m } else { b=m }
+    }
+    let (y,z) = (p[a][1],p[b][1])
+    let h = p[b][0] - p[a][0]
+    let t = (x-p[a][0])/h
+    if p[a].len() < 3 || p[b].len() < 3 { return add + y + (z-y)*t }
+    add + y + (z-y)*t*t*(3.0-2.0*t) + h*t*(1.0-t)*((1.0-t)*p[a][2] - t*p[b][2])
+}
+
+priv fn read_joint(mut f: pe.Frame, row: Link, previous: Option<f64>) -> Option<f64> {
+    let .Some(v) = f.joint<JointRead>(row.joint) else { return .None }
+    if row.travel {
+        let .Some(x) = v.travel else { return .None }
+        if row.climb == 0.0 { return .None }
+        return .Some(x / row.climb)
+    }
+    let .Some(a) = v.angle else { return .None }
+    let near = previous ?? row.middle
+    .Some(near + wrap(a-near))
+}
+
+priv fn update(mut me: pe.Own<State, Params>, mut f: pe.Frame) {
+    if me.state.tick == .Some(f.tick) { return }
+    me.state.tick = .Some(f.tick)
+    let heads: Vec<Option<[f64; 2]>> = []
+    let seen: Vec<f64> = []
+    for i in 0..me.params.heads.len() {
+        let link = me.params.heads[i]
+        let last = (try me.state.heads.get(i)).ok()
+        let .Some(x) = read_joint(mut f,link,last) else {
+            seen.push(last ?? 0.0)
+            heads.push(.None)
+            continue
+        }
+        seen.push(x)
+        let to = x + (x - (last ?? x))
+        if link.stops is .Some(stops) {
+            let low = if stops[0] < x { stops[0] } else { x }
+            let high = if stops[1] > x { stops[1] } else { x }
+            to = within(to,low,high)
+        }
+        heads.push(.Some([x,to]))
+    }
+    let own: Vec<f64> = []
+    let rates: Vec<f64> = []
+    let solved: Vec<Option<[f64; 2]>> = []
+    let moving = false
+    for i in 0..me.params.rows.len() {
+        let r = me.params.rows[i]
+        let old = me.state.rates.get(i) ?? 0.0
+        let source: Option<[f64;2]> = if r.after is .Some(k) { solved[k] }
+            else if r.head is .Some(k) { heads[k] } else { .None }
+        let .Some(x) = source else { solved.push(.None); rates.push(old); continue }
+        let at = [mapped(r,x[0]), mapped(r,x[1])]
+        solved.push(.Some(at))
+        let .Some(now) = read_joint(mut f,r,(try me.state.own.get(i)).ok()) else { rates.push(old); continue }
+        own.push(now)
+        let off = if r.free { wrap(at[0]-now) } else { at[0]-now }
+        let speed = (at[1]-at[0])/f.dt.to_f64()
+        let rest = std.f64.abs(speed)<1.0e-5 && std.f64.abs(off)<1.0e-4
+        let rate = if rest { 0.0 } else { speed + within(0.8*off/f.dt.to_f64(),-10.0,10.0) }
+        if rate != old { f.tune_joint(r.joint, Motor { motorSpeed: rate }) }
+        if rate != 0.0 { moving=true }
+        rates.push(rate)
+    }
+    me.state.heads=move seen
+    me.state.own=if own.len()==me.params.rows.len() { move own } else { [] }
+    me.state.rates=move rates
+    if moving { f.schedule("look",1u32,false) }
+}
+
+pub fn on_batch(mut all: Vec<pe.Own<State, Params>>, mut f: pe.Frame) {
+    for i in 0..all.len() {
+        f.speak_for(all[i].owner)
+        update(mut all[i],mut f)
+    }
+}
+
+pub fn on_timer(mut me: pe.Own<State, Params>, mut f: pe.Frame, _event: pe.Timer) {
+    update(mut me,mut f)
+}

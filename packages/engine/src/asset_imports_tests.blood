@@ -1,10 +1,70 @@
-/// Files that become assets, read and brought into a project.
+/// Files that become assets, read and brought into a project:
+/// photometry/projected light profiles, WAV recordings, streamed IMA-ADPCM/FLAC recordings,
+/// fonts (`interface.Fonts.add`), UI PNG/SVG (`interface.ImageAsset`), scene PNG panels,
+/// PBR surfaces (PNG/JPEG/TGA/ZIP -> `MAT1`), pre-cooked `VMD1` `.model` passthrough,
+/// and the zero-plugin-dep `AssetCooker` model cook seam.
 namespace engine
 
 /// What a lamp gives that is brighter towards its sides, with a tilt table to pass over.
 priv const SIDEWAYS: str = "IESNA:LM-63-2002\n[TEST] fixture\nTILT=INCLUDE\n1\n2\n0 90\n1 1\n1 1000 2 4 3 1 2 0.5 1.2 0.1\n1.0 1.0 40\n0 30 60 90\n0 90 180\n100 120 60 0\n100 200 150 0\n100 120 60 0\n"
 
 priv fn near(a: f32, b: f32, most: f32) -> bool { std.f32.abs(a - b) <= most }
+
+/// Builds a valid minimal 1m x 1m `VMD1` binary model via `art.ModelFile.write`.
+priv fn make_test_vmd1_quad(name: str) -> Vec<u8> {
+    let m = art.Model.none()
+    m.source = name.clone()
+    m.pieces.push(art.Piece { first: 0u32, count: 6u32, min: [-0.5f32, -0.5f32, 0.0f32], max: [0.5f32, 0.5f32, 0.0f32] })
+    let s = art.VisualStream.new()
+    s.vertices.push(art.ModelVertex.new(pe_math.Vec3.new(-0.5f32, -0.5f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(0.0f32, 1.0f32)))
+    s.vertices.push(art.ModelVertex.new(pe_math.Vec3.new(0.5f32, -0.5f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(1.0f32, 1.0f32)))
+    s.vertices.push(art.ModelVertex.new(pe_math.Vec3.new(0.5f32, 0.5f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(1.0f32, 0.0f32)))
+    s.vertices.push(art.ModelVertex.new(pe_math.Vec3.new(-0.5f32, 0.5f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(0.0f32, 0.0f32)))
+    s.indices.push(0u32); s.indices.push(1u32); s.indices.push(2u32)
+    s.indices.push(0u32); s.indices.push(2u32); s.indices.push(3u32)
+    let mf = art.ModelFile { model: move m, stream: move s, detail: art.VisualStream.new(), maps: [] }
+    mf.write()
+}
+
+/// Builds a tiny 4x4 uncompressed 32-bit BGRA TGA image.
+priv fn make_test_tga_4x4(r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(18u64 + 64u64)
+    out.push(0u8); out.push(0u8); out.push(2u8) // uncompressed truecolor
+    for _ in 0u64..9u64 { out.push(0u8) }
+    out.push(4u8); out.push(0u8) // width 4
+    out.push(4u8); out.push(0u8) // height 4
+    out.push(32u8); out.push(32u8) // 32-bit, top-left origin
+    for _ in 0u64..16u64 { out.push(b); out.push(g); out.push(r); out.push(a) }
+    move out
+}
+
+/// Builds a 48 kHz stereo sine wave WAV with `frames` frames.
+priv fn make_test_sine_wav(frames: u64, freq_hz: f64) -> Vec<u8> {
+    let pcm = Vec.with_capacity<[f32; 2]>(frames)
+    for i in 0u64..frames {
+        let t = i.to_f64() / 48000.0
+        let l = (std.f64.sin(6.283185307179586 * freq_hz * t) * 0.5).to_f32()
+        let r = (std.f64.cos(6.283185307179586 * freq_hz * t) * 0.4).to_f32()
+        pcm.push([l, r])
+    }
+    match encode_wav_48k_stereo(pcm.view_of()) {
+        .Ok(w) => move w
+        .Err(_) => Vec.new<u8>()
+    }
+}
+
+priv layer TestQuadModelCooker: AssetCooker {
+    fn cook_model(file: str, raw: [u8], _settings_json: str) -> Result<CookedModelAsset, EngineFault> {
+        if raw.len() == 0u64 {
+            return .Err(EngineFault.new("invalid_request", "empty model source '${file}'"))
+        }
+        let vmd = make_test_vmd1_quad(file)
+        let digest = pe_codec.digest(vmd.view_of())
+        let mf = art.ModelFile.read(vmd.view_of()) catch { e => return .Err(art_fault(e)) }
+        let rep = std.json.encode<std.json.Value>(build_vmd1_report(mf, digest))
+        .Ok(CookedModelAsset { vmd1_bytes: move vmd, digest, report_json: rep })
+    }
+}
 
 test "the light of a lamp is read from its photometry" {
     let m = match read_ies(SIDEWAYS) { .Ok(v) => move v, .Err(f) => { std.test.assert_eq("error", f.message, ""); return } }
@@ -37,7 +97,6 @@ test "a measured profile keeps how the light is spread, and how much there is" {
     let p = measured_profile(m)
     assert p.peak_candela == 400.0f32 && p.texels.len() == 16384u64 && p.channels == 1u64 && !p.projected
     assert near(p.lumens, 1155.872f32, 0.5f32) && near(p.solid_angle, 2.8901f32, 0.003f32)
-    // The flux and the solid angle tell the same
     let per_lumen = 1.0f32 / p.solid_angle
     assert near(per_lumen, p.peak_candela / p.lumens, 0.01f32 * per_lumen)
     assert p.texels[0u64] == 188u8 && p.texels[30u64 * 128u64 + 32u64] == 242u8 && p.texels[100u64 * 128u64] == 0u8
@@ -51,7 +110,6 @@ priv fn sum_of_bytes(bytes: [u8]) -> u64 {
 }
 
 test "measured profiles have the bytes that the Rust version makes" {
-    // The sum of the bytes, the bits of the solid angle and those of the lumens, as commit 01d63e8e gives them
     let lamps: [(str, u64, u32, u32); 5] = [
         (SIDEWAYS, 16382623834386579097u64, 1077475177u32, 1150319590u32),
         ("TILT=NONE\n1 -1 1 3 1 1 2 0 0 0\n1 1 10\n0 45 90\n0\n50 25 0\n", 11138185091567380005u64, 1074931372u32, 1122259553u32),
@@ -70,7 +128,6 @@ test "measured profiles have the bytes that the Rust version makes" {
 }
 
 test "a projected profile is the mean of the picture under each texel" {
-    // White and black squares of 64 pixels
     let rgba = Vec.with_capacity<u8>(262144u64)
     for y in 0u64..256u64 {
         for x in 0u64..256u64 {
@@ -97,32 +154,101 @@ priv fn report_of(name: str, raw: [u8], settings: str) -> str {
     }
 }
 
-test "recordings, fonts and pictures tell what is in them" {
+test "recordings, fonts, SVG, surfaces, streamed audio and VMD1 models tell what is in them" {
     provide { std.sys.SystemFs } {
         let silence: [[f32; 2]; 240] = [[0.0f32; 2]; 240]
         let .Ok(wav) = move encode_wav_48k_stereo(silence) else { assert false; return }
         assert report_of("a.wav", wav.view_of(), "{}") == "{\"rate\":48000,\"seconds\":0.005,\"channels\":2,\"frames\":240}"
         assert report_of("a.wav", wav.view_of()[0u64..wav.len() - 2u64], "{}").contains("truncated RIFF")
         assert report_of("a.wav", b"a sound", "{}").contains("truncated WAV header")
-        // Samples of 24 bits
-        wav[34u64] = 24u8
-        assert report_of("a.wav", wav.view_of(), "{}").contains("16-bit PCM")
+        let bad_wav = wav.clone()
+        bad_wav[34u64] = 24u8
+        assert report_of("a.wav", bad_wav.view_of(), "{}").contains("16-bit PCM")
 
+        // Real font via `interface.Fonts.add`
         let font = std.sys.Fs.read("tests/fixtures/folio.ui/Hack-Regular.ttf") catch { _ => Vec.new<u8>() }
         std.test.assert_eq("font", report_of("hack.ttf", font.view_of(), "{}"), "{\"kind\":\"font\",\"glyphs\":1573,\"bytes\":${font.len()}}")
 
-        // Two pixels beside each other, of which the right one is not there
+        // Real PNG (UI image via `interface.ImageAsset.from_png` and scene panel)
         let png = art.png_encode_rgba([200u8, 100u8, 50u8, 255u8, 0u8, 0u8, 0u8, 0u8], 2u32, 1u32) catch { _ => Vec.new<u8>() }
         assert report_of("sign.png", png.view_of(), "{\"interface\":true}").starts_with("{\"kind\":\"image\",\"size\":[2,1],")
         let panel = report_of("sign.png", png.view_of(), "{}")
         assert panel.starts_with("{\"vertices\":8,\"triangles\":4,\"sphere\":[-0.5,0.5,0") && panel.contains("0.7071")
         assert report_of("sign.png", b"no picture at all, but long enough to be one", "{}").contains("PNG")
 
-        // What waits for its importer says so, and nobody takes it for a broken file
-        for name in ["car.glb", "car.fbx", "logo.svg"] { assert report_of(name, b"x", "{}").starts_with("not_ported\n") }
-        assert report_of("wall.png", png.view_of(), "{\"kind\":\"surface\"}").starts_with("not_ported\n")
-        assert report_of("song.wav", wav.view_of(), "{\"stream\":true}").starts_with("not_ported\n")
+        // Real SVG via `interface.ImageAsset.from_svg`
+        let svg_text = "<svg width=\"32\" height=\"16\" viewBox=\"0 0 32 16\"><rect x=\"2\" y=\"2\" width=\"28\" height=\"12\" fill=\"#2a6df4\"/></svg>"
+        let svg_bytes: [u8] = svg_text
+        let svg_rep = report_of("logo.svg", svg_bytes, "{}")
+        assert svg_rep == "{\"kind\":\"image\",\"size\":[64,32],\"bytes\":${svg_bytes.len()}}"
+        assert report_of("bad.svg", b"not an svg", "{}").starts_with("invalid_request\n")
+
+        // Real PBR surface from PNG and TGA -> valid MAT1 stream
+        let surf_file = match read_asset_file("wall.png", "png", png.view_of(), object_value("{\"kind\":\"surface\"}")) {
+            .Ok(f) => move f
+            .Err(e) => { std.test.assert_eq("surface_err", e.message, ""); return }
+        }
+        assert surf_file.format == "surface"
+        let surf_rep = std.json.encode<std.json.Value>(surf_file.report)
+        assert surf_rep.contains("\"kind\":\"surface\"") && surf_rep.contains("\"levels\":[64,256,512]") && surf_rep.contains("\"alpha\":true")
+        let .Some(mat1) = surf_file.cooked else { assert false; return }
+        let spans = art.parse_material_stream(mat1.view_of()) catch { _ => { assert false; return } }
+        assert spans.len() == 3u64 && spans[0u64].edge == 64u32 && spans[2u64].edge == 512u32
+
+        let tga = make_test_tga_4x4(180u8, 120u8, 90u8, 255u8)
+        let tga_rep = report_of("brick.tga", tga.view_of(), "{\"kind\":\"surface\"}")
+        assert tga_rep.contains("\"kind\":\"surface\"") && tga_rep.contains("\"sourceSize\":[4,4]") && tga_rep.contains("\"alpha\":false")
+        assert report_of("wall.png", png.view_of(), "{\"kind\":\"surface\",\"interface\":true}").starts_with("invalid_request\n")
+
+        // Real streamed WAV -> IMA-ADPCM (`0x11`) AND lossless RFC 9639 FLAC (`fLaC` + SEEKTABLE)
+        let tone = make_test_sine_wav(4800u64, 440.0)
+        let adpcm_f = match read_asset_file("song.wav", "wav", tone.view_of(), object_value("{\"stream\":true,\"cue\":\"music\"}")) {
+            .Ok(f) => move f
+            .Err(e) => { std.test.assert_eq("adpcm_err", e.message, ""); return }
+        }
+        assert adpcm_f.format == "wav"
+        let .Some(adpcm_bytes) = adpcm_f.cooked else { assert false; return }
+        let .Ok(.Some(adpcm_info)) = parse_cooked_stream(adpcm_bytes.view_of()) else { assert false; return }
+        assert adpcm_info.codec == .ImaAdpcm && adpcm_info.rate == 48000u64 && adpcm_info.channels == 2u64 && adpcm_info.frames == 4800u64
+        assert std.json.encode<std.json.Value>(adpcm_f.report).contains("\"codec\":\"ima-adpcm\"")
+
+        let flac_f = match read_asset_file("song.wav", "wav", tone.view_of(), object_value("{\"stream\":true,\"codec\":\"flac\",\"mono\":true,\"cue\":\"music\"}")) {
+            .Ok(f) => move f
+            .Err(e) => { std.test.assert_eq("flac_err", e.message, ""); return }
+        }
+        let .Some(flac_bytes) = flac_f.cooked else { assert false; return }
+        let .Ok(.Some(flac_info)) = parse_cooked_stream(flac_bytes.view_of()) else { assert false; return }
+        assert flac_info.codec == .Flac && flac_info.rate == 48000u64 && flac_info.channels == 1u64 && flac_info.frames == 4800u64
+        assert std.json.encode<std.json.Value>(flac_f.report).contains("\"codec\":\"flac\"")
+
+        // Pre-cooked VMD1 `.model` direct passthrough
+        let vmd = make_test_vmd1_quad("crate")
+        let vmd_rep = report_of("crate.model", vmd.view_of(), "{}")
+        assert vmd_rep.contains("\"triangles\":2") && vmd_rep.contains("\"vertices\":4") && vmd_rep.contains("\"pieces\":1")
+
+        // Unbound raw model extensions still report `not_ported`, and unknown extensions report `invalid_request`
+        for name in ["car.glb", "car.fbx"] { assert report_of(name, b"x", "{}").starts_with("not_ported\n") }
         assert report_of("notes.txt", b"x", "{}").starts_with("invalid_request\n")
+    }
+}
+
+test "streamed audio cooks real FLAC through native CodecsRaw miniaudio" {
+    provide { pe.ffi.codecs.CodecsRaw } {
+        // First cook a valid RFC 9639 FLAC from a sine WAV, then re-import that FLAC via CodecsRaw!
+        let wav = make_test_sine_wav(4800u64, 400.0)
+        let first = match read_asset_file("tone.wav", "wav", wav.view_of(), object_value("{\"stream\":true,\"codec\":\"flac\",\"cue\":\"tone\"}")) {
+            .Ok(f) => move f
+            .Err(e) => { std.test.assert_eq("flac_make", e.message, ""); return }
+        }
+        let .Some(flac_raw) = first.cooked else { assert false; return }
+        let second = match read_asset_file_with_codecs("tone.flac", "flac", flac_raw.view_of(), object_value("{\"stream\":true,\"codec\":\"adpcm\",\"cue\":\"tone\"}")) {
+            .Ok(f) => move f
+            .Err(e) => { std.test.assert_eq("flac_decode", e.message, ""); return }
+        }
+        assert second.format == "wav"
+        let .Some(adpcm_out) = second.cooked else { assert false; return }
+        let .Ok(.Some(info)) = parse_cooked_stream(adpcm_out.view_of()) else { assert false; return }
+        assert info.codec == .ImaAdpcm && info.rate == 48000u64 && info.channels == 2u64 && info.frames == 4800u64
     }
 }
 
@@ -139,7 +265,7 @@ test "a source is a file beneath the assets of the project" {
 }
 
 test "a file is imported with its rights, and stays when the file is gone" {
-    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, ShaderCompiler.Unavailable, Errands.Folder(words()) } {
         ended_well(imports_a_lamp())
     }
 }
@@ -178,6 +304,85 @@ fn imports_a_lamp() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, pe.f
     end_service(mut svc, db)
 }
 
+test "asset.import end-to-end imports SVG, multi-map ZIP surface, streamed audio, VMD1 and AssetCooker model seam" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, ShaderCompiler.Unavailable, Errands.Folder(words()), TestQuadModelCooker } {
+        ended_well(imports_all_asset_kinds())
+    }
+}
+
+fn imports_all_asset_kinds() -> Result<(), EngineFault> needs { Errands, AssetCooker, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_folder("imports-full")?
+    assert (try std.sys.Fs.make_dir_all("${db.root}/assets/in")).is_ok()
+
+    // 1. SVG icon
+    write_text(db.root, "assets/in/badge.svg", "<svg width=\"24\" height=\"24\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"10\" fill=\"#ffaa00\"/></svg>")
+    let h0 = head_of(svc)
+    let r_svg = folder_asks(mut svc, "asset.import", "\"session\":\"${sid}\",\"base\":\"${h0}\",\"id\":\"badge\",\"path\":\"assets/in/badge.svg\",\"author\":\"Art\",\"license\":\"CC0-1.0\",\"distribute\":true,\"requestKey\":\"svg1\"")
+    assert r_svg.contains("\"kind\":\"image\"") && r_svg.contains("\"size\":[48,48]")
+
+    // 2. Multi-map ZIP PBR surface (`_albedo` + `_normal` + `_roughness` + `_ao`) -> MAT1 blob
+    let col_png = art.png_encode_rgba([160u8, 120u8, 90u8, 255u8, 170u8, 130u8, 100u8, 255u8, 150u8, 110u8, 80u8, 255u8, 165u8, 125u8, 95u8, 255u8], 2u32, 2u32) catch { _ => Vec.new<u8>() }
+    let nrm_png = art.png_encode_rgba([128u8, 128u8, 255u8, 255u8, 128u8, 128u8, 255u8, 255u8, 128u8, 128u8, 255u8, 255u8, 128u8, 128u8, 255u8, 255u8], 2u32, 2u32) catch { _ => Vec.new<u8>() }
+    let rgh_png = art.png_encode_rgba([200u8, 200u8, 200u8, 255u8, 200u8, 200u8, 200u8, 255u8, 200u8, 200u8, 200u8, 255u8, 200u8, 200u8, 200u8, 255u8], 2u32, 2u32) catch { _ => Vec.new<u8>() }
+    let zip_entries = pe_codec.SortedMap.new<Vec<u8>>()
+    let _ = zip_entries.insert("stone_albedo.png", move col_png)
+    let _ = zip_entries.insert("stone_normal.png", move nrm_png)
+    let _ = zip_entries.insert("stone_roughness.png", move rgh_png)
+    let surf_zip = write_zip_archive(zip_entries)
+    assert (try std.sys.Fs.write("${db.root}/assets/in/stone.zip", surf_zip)).is_ok()
+    let h1 = head_of(svc)
+    let r_surf = folder_asks(mut svc, "asset.import", "\"session\":\"${sid}\",\"base\":\"${h1}\",\"id\":\"stone\",\"path\":\"assets/in/stone.zip\",\"author\":\"Art\",\"license\":\"CC0-1.0\",\"distribute\":true,\"settings\":{\"kind\":\"surface\"},\"requestKey\":\"surf1\"")
+    assert r_surf.contains("\"kind\":\"surface\"") && r_surf.contains("\"normal\":true") && r_surf.contains("\"roughness\":true") && r_surf.contains("\"slot\":0")
+
+    // Second surface automatically takes slot 1 (no collision!)
+    let wall_png = art.png_encode_rgba([80u8, 90u8, 110u8, 255u8, 80u8, 90u8, 110u8, 255u8, 80u8, 90u8, 110u8, 255u8, 80u8, 90u8, 110u8, 255u8], 2u32, 2u32) catch { _ => Vec.new<u8>() }
+    assert (try std.sys.Fs.write("${db.root}/assets/in/wall.png", wall_png)).is_ok()
+    let h2 = head_of(svc)
+    let r_surf2 = folder_asks(mut svc, "asset.import", "\"session\":\"${sid}\",\"base\":\"${h2}\",\"id\":\"wall\",\"path\":\"assets/in/wall.png\",\"author\":\"Art\",\"license\":\"CC0-1.0\",\"distribute\":true,\"settings\":{\"kind\":\"surface\"},\"requestKey\":\"surf2\"")
+    assert r_surf2.contains("\"slot\":1")
+
+    // 3. Streamed audio recording (`settings.stream: true`, FLAC)
+    let music_wav = make_test_sine_wav(4800u64, 330.0)
+    assert (try std.sys.Fs.write("${db.root}/assets/in/theme.wav", music_wav)).is_ok()
+    let h3 = head_of(svc)
+    let r_stream = folder_asks(mut svc, "asset.import", "\"session\":\"${sid}\",\"base\":\"${h3}\",\"id\":\"theme\",\"path\":\"assets/in/theme.wav\",\"author\":\"Audio\",\"license\":\"CC0-1.0\",\"distribute\":true,\"settings\":{\"stream\":true,\"codec\":\"flac\",\"cue\":\"music.theme\"},\"requestKey\":\"stm1\"")
+    assert r_stream.contains("\"stream\":true") && r_stream.contains("\"codec\":\"flac\"") && r_stream.contains("\"frames\":4800")
+
+    // 4. Pre-cooked VMD1 `.model` direct passthrough + `rebind: true`
+    let vmd = make_test_vmd1_quad("prop_direct")
+    let vmd_digest = pe_codec.digest(vmd.view_of())
+    assert (try std.sys.Fs.write("${db.root}/assets/in/prop.model", vmd)).is_ok()
+    let h4 = head_of(svc)
+    let r_vmd = folder_asks(mut svc, "asset.import", "\"session\":\"${sid}\",\"base\":\"${h4}\",\"id\":\"prop_direct\",\"path\":\"assets/in/prop.model\",\"author\":\"Art\",\"license\":\"CC0-1.0\",\"distribute\":true,\"rebind\":true,\"requestKey\":\"vmd1\"")
+    assert r_vmd.contains("\"triangles\":2") && r_vmd.contains("\"bound\":true") && r_vmd.contains(vmd_digest)
+
+    // 5. Zero-plugin-dep `AssetCooker` seam cooking raw `.glb` -> `VMD1` bytes + digest + `details["report"]`
+    write_text(db.root, "assets/in/hero.glb", "glTF-placeholder-source")
+    let h5 = head_of(svc)
+    let glb_args = "{\"session\":\"${sid}\",\"base\":\"${h5}\",\"id\":\"hero_model\",\"path\":\"assets/in/hero.glb\",\"author\":\"Art\",\"license\":\"CC0-1.0\",\"distribute\":true,\"requestKey\":\"glb1\"}"
+    let r_glb = svc.import_asset_with_cooker(glb_args)?
+    assert r_glb.contains("\"format\":\"model\"") && r_glb.contains("\"triangles\":2") && r_glb.contains("\"importer\":2")
+    let p_after = svc.store.read_revision(head_of(svc))?
+    let .Some(hero_rec) = p_after.assets.get_view("hero_model") else { assert false; return .Ok(()) }
+    assert hero_rec.format == "model" && hero_rec.settings_json.contains("\"sourceDigest\":")
+    let blob_raw = std.sys.Fs.read("${db.root}/.engine/blobs/${hero_rec.digest}") catch { _ => Vec.new<u8>() }
+    assert blob_raw.len() > 20u64 && blob_raw[0u64] == 86u8 && blob_raw[1u64] == 77u8 && blob_raw[2u64] == 68u8 && blob_raw[3u64] == 49u8
+    let _ = art.ModelFile.read(blob_raw.view_of()) catch { _ => { assert false; return .Ok(()) } }
+
+    // 6. Direct closure callback seam (`import_asset_with`) roundtrip
+    write_text(db.root, "assets/in/crate.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")
+    let h6 = head_of(svc)
+    let obj_args = "{\"session\":\"${sid}\",\"base\":\"${h6}\",\"id\":\"crate_cb\",\"path\":\"assets/in/crate.obj\",\"author\":\"Art\",\"license\":\"CC0-1.0\",\"distribute\":true,\"requestKey\":\"obj1\"}"
+    let r_obj = svc.import_asset_with(obj_args, |file: str, _raw: [u8], _settings_json: str| -> Result<CookedModelAsset, EngineFault> {
+        let cooked = make_test_vmd1_quad(file)
+        let d = pe_codec.digest(cooked.view_of())
+        .Ok(CookedModelAsset { vmd1_bytes: move cooked, digest: d, report_json: "" })
+    })?
+    assert r_obj.contains("\"format\":\"model\"") && r_obj.contains("\"triangles\":2")
+
+    end_service(mut svc, db)
+}
+
 test "a recording needs a cue, and only a recording has one" {
     let p = Project.blank("cues", "Cues")
     let digest = pe_codec.digest_str("x")
@@ -196,4 +401,150 @@ test "a recording needs a cue, and only a recording has one" {
         let told = wrong(p.validate())
         std.test.assert_eq(settings, if why.is_empty() { told } else if told.contains(why) { "" } else { "(${told})" }, "")
     }
+}
+
+/// Test `Errands` layer simulating macOS `/var -> /private/var` where `whole_path` only resolves
+/// directories (matching `Errands.Folder`) and refuses regular files.
+priv layer MockVarSymlinkErrands: Errands {
+    fn compile_shader(_source: str) -> Result<Option<str>, EngineFault> { .Ok(.None) }
+    fn run(_root: str, _ask: pe_plugin.Ask) -> pe_plugin.Answer { .Nothing }
+    fn try_script(_source: str) -> pe_plugin.Answer { .Nothing }
+    fn try_game(_game: str, _scripts: pe_script.GameScripts) -> pe_plugin.Answer { .Nothing }
+    fn measure(mut _svc: EngineService, _op: str, _args_json: str) -> Result<str, EngineFault> { .Err(no_folder()) }
+    fn bring(_root: str, _path: str, _most: u64) -> Result<Vec<u8>, EngineFault> { .Err(no_folder()) }
+    fn keep(_root: str, _file: pe_plugin.KeptFile) -> Result<(), EngineFault> { .Err(no_folder()) }
+    fn cache_exchange(_root: str, _asset: AssetRecord, _bytes: [u8]) {}
+    fn whole_path(folder: str) -> Result<str, EngineFault> {
+        let norm = folder.replace("\\", "/")
+        // Only directories resolve — regular file paths like `.../chair.glb` must fail like `Errands.Folder`!
+        if norm.ends_with(".glb") || norm.ends_with(".wav") || norm.ends_with(".ies") || norm.contains("no-such-dir") {
+            return .Err(EngineFault.new("no_such_folder", "There is no folder '${folder}'."))
+        }
+        if norm == "/var" || norm.starts_with("/var/") {
+            return .Ok("/private${norm}")
+        }
+        .Ok(norm)
+    }
+    fn save(mut _st: ProjectStore, mut _to: ProjectFolder, _revision: str) -> Result<FilesSaved, EngineFault> { .Err(no_folder()) }
+    fn look(_root: str) -> Result<pe_codec.SortedMap<str>, EngineFault> { .Err(no_folder()) }
+    fn read_files(_root: str, _found: pe_codec.SortedMap<str>) -> Result<Project, EngineFault> { .Err(no_folder()) }
+    fn note_files(mut _st: ProjectStore, mut _to: ProjectFolder, _revision: str) -> Result<bool, EngineFault> { .Err(no_folder()) }
+    fn compact(_to: ProjectFolder) -> Result<(u64, u64), EngineFault> { .Err(no_folder()) }
+    fn library_items(_shelf: str) -> Result<Vec<str>, EngineFault> { .Err(no_library()) }
+    fn library_read(_shelf: str, _name: str) -> Result<Option<Vec<u8>>, EngineFault> { .Err(no_library()) }
+    fn library_keep(_shelf: str, _name: str, _bytes: Vec<u8>) -> Result<(), EngineFault> { .Err(no_library()) }
+    fn create(_what: NewProject) -> Result<str, EngineFault> { .Err(no_folder()) }
+    fn note_session(_state: str, _session: str, _note: SessionNote) -> Result<(), EngineFault> { .Ok(()) }
+    fn other_sessions(_state: str, _actor: str, _own: str) -> Result<Vec<NotedSession>, EngineFault> { .Ok(Vec.new<NotedSession>()) }
+}
+
+test "asset.import resolves absolute paths through symlinked parent dirs and rejects outside paths" {
+    provide { MockVarSymlinkErrands } {
+        let root_canon = "/private/var/folders/ab/T/pe-hand/desks"
+        let root_alias = "/var/folders/ab/T/pe-hand/desks"
+
+        // Absolute path via `/var/...` while project root is `/private/var/...` (exact macOS hand-editing.test.mjs case)
+        let r1 = resolve_source_in_project(root_canon, "/var/folders/ab/T/pe-hand/desks/assets/chair.glb")
+        assert r1 is .Ok("assets/chair.glb")
+
+        // Reverse: project root is `/var/...` while path is `/private/var/...`
+        let r2 = resolve_source_in_project(root_alias, "/private/var/folders/ab/T/pe-hand/desks/assets/in/chair.glb")
+        assert r2 is .Ok("assets/in/chair.glb")
+
+        // Missing subdirectory inside `assets/` walks up to existing ancestor dir and still resolves cleanly
+        let r3 = resolve_source_in_project(root_canon, "/var/folders/ab/T/pe-hand/desks/assets/no-such-dir/gone.glb")
+        assert r3 is .Ok("assets/no-such-dir/gone.glb")
+
+        // Relative paths still work identically
+        let r4 = resolve_source_in_project(root_canon, "assets/chair.glb")
+        assert r4 is .Ok("assets/chair.glb")
+
+        // External absolute paths, traversal, and assets/data/ are rejected
+        assert resolve_source_in_project(root_canon, "/etc/passwd") is .Err(EngineFault { code: "invalid_request", .. })
+        assert resolve_source_in_project(root_canon, "/var/folders/ab/T/other/assets/chair.glb") is .Err(EngineFault { code: "invalid_request", .. })
+        assert resolve_source_in_project(root_canon, "/var/folders/ab/T/pe-hand/desks/assets/../chair.glb") is .Err(EngineFault { code: "invalid_request", .. })
+        assert resolve_source_in_project(root_canon, "/var/folders/ab/T/pe-hand/desks/assets/data/abc.glb") is .Err(EngineFault { code: "invalid_request", .. })
+        assert resolve_source_in_project(root_canon, "/var/folders/ab/T/pe-hand/desks/outside.glb") is .Err(EngineFault { code: "invalid_request", .. })
+    }
+}
+
+test "asset.import accepts real absolute paths via canonicalized root and cooks without workspace.sync" {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test,
+        pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
+        pe_script.LibraryScripts.Live, ShaderCompiler.Unavailable, Errands.Folder(words()), TestQuadModelCooker,
+    } {
+        ended_well(imports_absolute_path_and_cooks_from_blobs())
+    }
+}
+
+fn imports_absolute_path_and_cooks_from_blobs() -> Result<(), EngineFault>
+needs { Errands, AssetCooker, std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_folder("imports-abs")?
+    // Canonicalize `root_label` just like `session.open` does on macOS (`/tmp` -> `/private/tmp`)
+    svc.store.root_label = Errands.whole_path(db.root)?
+    assert (try std.sys.Fs.make_dir_all("${db.root}/assets")).is_ok()
+
+    // Write chair.glb and tone.wav under the un-canonicalized `db.root` (e.g. `/tmp/...`)
+    write_text(db.root, "assets/chair.glb", "glTF-chair-abs-source")
+    let wav = make_test_sine_wav(2400u64, 440.0)
+    assert (try std.sys.Fs.write("${db.root}/assets/probe.wav", wav)).is_ok()
+
+    if !(std.os.target() is .Windows) {
+        let intermediate = "${db.root}/assets/mirrored"
+        let file = "${db.root}/assets/linked.glb"
+        assert (try std.sys.Fs.symlink(".", intermediate)).is_ok()
+        assert (try std.sys.Fs.symlink("chair.glb", file)).is_ok()
+        for alias in [file.clone(), "${intermediate}/chair.glb"] {
+            let rel = resolve_source_in_project(svc.store.root_label, alias)?
+            let .Err(e) = Errands.bring(svc.store.root_label, rel, 100u64) else { assert false; return .Ok(()) }
+            assert e.code == "invalid_request" && e.message.contains("symbolic")
+        }
+        assert (try std.sys.Fs.remove(intermediate)).is_ok()
+        assert (try std.sys.Fs.remove(file)).is_ok()
+    }
+
+    // 1. Import model using absolute un-canonicalized path through `import_asset_with_host`
+    let h0 = head_of(svc)
+    let abs_chair = "${db.root}/assets/chair.glb"
+    let r_chair = svc.import_asset_with_host("{\"session\":\"${sid}\",\"base\":\"${h0}\",\"id\":\"office-chair\",\"path\":\"${abs_chair}\",\"author\":\"Test\",\"license\":\"CC0-1.0\",\"distribute\":true,\"settings\":{\"visual\":true},\"requestKey\":\"abs-chair\"}")?
+    assert r_chair.contains("\"format\":\"model\"") && r_chair.contains("\"triangles\":2")
+
+    // 2. Import WAV using absolute un-canonicalized path through `import_asset_with_cooker`
+    let h1 = head_of(svc)
+    let abs_wav = "${db.root}/assets/probe.wav"
+    let r_wav = svc.import_asset_with_cooker("{\"session\":\"${sid}\",\"base\":\"${h1}\",\"id\":\"source\",\"path\":\"${abs_wav}\",\"author\":\"Test\",\"license\":\"CC0-1.0\",\"distribute\":true,\"settings\":{\"cue\":\"bed\"},\"requestKey\":\"abs-wav\"}")?
+    assert r_wav.contains("\"format\":\"wav\"")
+
+    // 3. Missing file inside assets/ via absolute path reports `missing_file` (not `invalid_request`)
+    let h2 = head_of(svc)
+    let abs_gone = "${db.root}/assets/no-such-dir/gone.glb"
+    let gone_err = match svc.import_asset_with_host("{\"session\":\"${sid}\",\"base\":\"${h2}\",\"id\":\"gone\",\"path\":\"${abs_gone}\",\"author\":\"Test\",\"license\":\"CC0-1.0\",\"distribute\":true,\"requestKey\":\"abs-gone\"}") {
+        .Ok(_) => ""
+        .Err(f) => f.code.clone()
+    }
+    std.test.assert_eq("abs missing file code", gone_err, "missing_file")
+
+    // 4. Confirm blobs live in `.engine/blobs/<digest>` and NOT yet in `assets/data/`, then run `export_web_project`!
+    let p = svc.store.read_revision(h2)?
+    let .Some(chair_rec) = p.assets.get_view("office-chair") else { assert false; return .Ok(()) }
+    let .Some(wav_rec) = p.assets.get_view("source") else { assert false; return .Ok(()) }
+    assert !(std.sys.Fs.exists("${db.root}/${chair_rec.source}") catch { _ => true })
+    assert !(std.sys.Fs.exists("${db.root}/${wav_rec.source}") catch { _ => true })
+    assert (std.sys.Fs.exists("${db.root}/.engine/blobs/${chair_rec.digest}") catch { _ => false })
+    assert (std.sys.Fs.exists("${db.root}/.engine/blobs/${wav_rec.digest}") catch { _ => false })
+
+    let game_v = value_or_empty(p.files, "game.json")
+    set_member(mut game_v, "play", object_value("{\"state\":{},\"audio\":{\"cues\":{\"bed\":{\"file\":\"source\",\"bus\":\"music\"}}}}"))
+    p.put_record("game.json", .Some(std.json.encode<std.json.Value>(game_v)))?
+    let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Cam\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,2,6],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Camera\":{\"target\":[0,0,0],\"fov\":50}}},{\"id\":\"chair\",\"name\":\"Chair\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,0,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Visual\":{\"kind\":\"model\",\"asset\":\"office-chair\",\"size\":[1,1,1]}}}]}"
+    p.put_record("scenes/main.scene.json", .Some(scene_json))?
+
+    let out_dir = "${db.root}/.engine/builds/test-out"
+    let req = WebExportRequest.defaults(db.root, out_dir)
+    req.include_frontend = false
+    let rep = export_web_project(p, req)?
+    assert rep.cooked_models >= 1u64 && rep.cooked_audio == 1u64
+    assert (std.sys.Fs.exists("${out_dir}/app-${rep.build_id}/audio/source.wav") catch { _ => false })
+    end_service(mut svc, db)
 }

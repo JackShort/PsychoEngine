@@ -329,6 +329,7 @@ pub fn gas_pixel_apart(p: [f32; 4]) -> [f32; 4] {
 
 pub struct FluidStudioState {
     pub doc: Doc
+    pub solver: Option<Solver>
     pub tick: u32
     pub frame: i64
     pub time: f32
@@ -344,6 +345,7 @@ pub struct FluidStudioState {
 pub fn FluidStudioState.default() -> FluidStudioState {
     FluidStudioState {
         doc: Doc.default()
+        solver: .None
         tick: 0u32
         frame: 0i64
         time: 0.0f32
@@ -364,8 +366,13 @@ pub fn FluidStudioState.from_doc(move doc: Doc) -> FluidStudioState {
     vol.cell = doc.cell
     vol.origin = [0.0f32, match doc.ground { .Some(g) => g, .None => 0.0f32 }, 0.0f32]
     vol.time = t0
+    let solver_opt: Option<Solver> = match Solver.new(doc.clone_doc()) {
+        .Ok(sol) => .Some(move sol)
+        .Err(_) => .None
+    }
     FluidStudioState {
         doc: move doc
+        solver: move solver_opt
         tick: 0u32
         frame: -warm
         time: t0
@@ -379,66 +386,66 @@ pub fn FluidStudioState.from_doc(move doc: Doc) -> FluidStudioState {
     }
 }
 
-/// Advances the deterministic fluid studio state by one fixed step (updates brick counts,
-/// smoke/heat/fuel accumulation in `volume`, and `tally`).
+pub fn clone_tally(t: Tally) -> Tally {
+    Tally {
+        steps: t.steps
+        hurried: t.hurried
+        bricks_most: t.bricks_most
+        cells_most: t.cells_most
+        woken: t.woken
+        freed: t.freed
+        bytes: t.bytes
+        swelling: t.swelling
+        swelling_share: t.swelling_share
+        swelling_mean: t.swelling_mean
+        dropped: t.dropped
+        corrected: t.corrected
+        warmed: t.warmed
+        work: t.work
+        seconds: t.seconds
+    }
+}
+
+/// Advances the deterministic fluid studio state by `dt` seconds using the real 3D sparse-brick
+/// Navier-Stokes + Multigrid `Solver` (MacCormack advection, buoyancy, vorticity confinement,
+/// curl turbulence/breakup, combustion, solid/moving colliders, and Red-Black Gauss-Seidel V-cycle projection).
 @deterministic
 pub fn FluidStudioState.step_frame(mut s: FluidStudioState, dt: f32) {
-    if !s.active { return }
+    if !s.active || dt <= 0.0f32 { return }
+    let sol_taken: Option<Solver> = match move s.solver {
+        .Some(sol) => .Some(move sol)
+        .None => match Solver.new(s.doc.clone_doc()) {
+            .Ok(sol) => .Some(move sol)
+            .Err(_) => .None
+        }
+    }
+    let .Some(sol) = move sol_taken else {
+        s.solver = .None
+        return
+    }
+    let h = sol.doc.cell
+    let need = std.f32.ceil(sol.speed * dt / (1.8f32 * h)).to_u32()
+    let many: u32 = if need < 1u32 { 1u32 } else if need > 8u32 { 8u32 } else { need }
+    if sol.speed * dt > 1.8f32 * h * 8.0f32 {
+        sol.tally.hurried += 1u32
+    }
+    let sub_dt = dt / many.to_f32()
+    for _ in 0u32..many {
+        match sol.step(sub_dt) {
+            .Ok(_) => {}
+            .Err(_) => break
+        }
+    }
     s.tick += 1u32
     s.frame += 1i64
-    s.time += dt
-    s.tally.steps += 1u32
-
-    // Collect active bricks touched by enabled sources at `s.time`
-    let edge = s.doc.cell * BRICK_EDGE.to_f32()
-    let live = Vec.new<[i32; 3]>()
-    for i in 0u64..s.doc.sources.len() {
-        let src = s.doc.sources[i]
-        let on = s.time >= src.start && match src.stop { .Some(sp) => s.time < sp, .None => true }
-        if !on { continue }
-        let (pos, _vel) = src.body.place(s.time)
-        let bx = std.f32.floor((pos.x - s.volume.origin[0u64]) / edge).to_i32()
-        let by = std.f32.floor((pos.y - s.volume.origin[1u64]) / edge).to_i32()
-        let bz = std.f32.floor((pos.z - s.volume.origin[2u64]) / edge).to_i32()
-        let by_clamped = if s.doc.ground is .Some(_) && by < 0i32 { 0i32 } else { by }
-        let dup = for j in 0u64..live.len() {
-            if live[j][0u64] == bx && live[j][1u64] == by_clamped && live[j][2u64] == bz { break true }
-        } else {
-            false
-        }
-        if !dup { live.push([bx, by_clamped, bz]) }
-    }
-    let solved = grow_bricks(live.view_of())
-    let all = grow_bricks(solved.view_of())
-    s.solved_bricks = solved.len().to_u32()
-    s.active_bricks = all.len().to_u32()
-    if s.active_bricks > s.tally.bricks_most { s.tally.bricks_most = s.active_bricks }
-    let cells_now = s.active_bricks.to_u64() * BRICK_CELLS
-    if cells_now > s.tally.cells_most { s.tally.cells_most = cells_now }
-    s.tally.work += cells_now.to_f64()
-
-    // Populate deterministic sparse `Volume` bricks from `live`
-    s.volume.time = s.time
-    s.volume.places = move live
-    let n = s.volume.places.len()
-    s.volume.gas = Vec.filled<[pe_math.Half; 4]>(n * BRICK_CELLS, [pe_math.HALF_ZERO; 4])
-    s.volume.motion = Vec.filled<[pe_math.Half; 4]>(n * BRICK_CELLS, [pe_math.HALF_ZERO; 4])
-    for bi in 0u64..n {
-        let src_idx = if bi < s.doc.sources.len() { bi } else { 0u64 }
-        let src = s.doc.sources[src_idx]
-        let hs = pe_math.Half.from_f32(src.smoke)
-        let hh = pe_math.Half.from_f32(src.heat)
-        let hf = pe_math.Half.from_f32(src.fuel)
-        let hfl = pe_math.Half.from_f32(if src.fuel > 0.0f32 { 0.8f32 } else { 0.0f32 })
-        let vx = pe_math.Half.from_f32(src.velocity[0u64] + s.doc.wind[0u64])
-        let vy = pe_math.Half.from_f32(src.velocity[1u64] + s.doc.wind[1u64])
-        let vz = pe_math.Half.from_f32(src.velocity[2u64] + s.doc.wind[2u64])
-        // Center cell (4,4,4) of each live brick
-        let cidx = bi * BRICK_CELLS + 4u64 + 8u64 * (4u64 + 8u64 * 4u64)
-        s.volume.gas[cidx] = [hs, hh, hf, hfl]
-        s.volume.motion[cidx] = [vx, vy, vz, pe_math.Half.from_f32(s.doc.gas.swirl)]
-    }
-    s.volume.bound()
+    s.time = sol.time
+    s.active_bricks = sol.active.len().to_u32()
+    s.solved_bricks = sol.solved
+    s.keep = sol.keep
+    s.turn = sol.turn
+    s.tally = clone_tally(sol.tally)
+    s.volume = sol.volume()
+    s.solver = .Some(move sol)
 }
 
 /// Builds the exact 272-byte `StepUniformGpu` packet for `common.wgsl::Step`.
@@ -511,6 +518,7 @@ impl pe_plugin.PluginState for FluidStudioState {
         s.keep = [std.f32.from_bits(read_u32_le(bytes, 24u64)), std.f32.from_bits(read_u32_le(bytes, 28u64))]
         s.active = read_u32_le(bytes, 32u64) != 0u32
         s.volume = move vol
+        s.solver = .None
     }
 }
 
@@ -618,12 +626,16 @@ priv fn alloc_studio_gpu(mut device: pe_gpu_abi.GpuDevice) -> FluidStudioGpu fai
     ]
     let bind_group = device.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, bg_entries) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 
-    let sm = device.create_shader_module("pe_fluid_studio_wgsl", "// plugins/fluid-studio/src/shaders/*.wgsl") catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let solver_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "matter", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let project_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "relax", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let advect_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "gas_there", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let light_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "sun_depth", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let draw_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "draw", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let sm_matter = device.create_shader_module("pe_fluid_studio_matter", sim_kernel_wgsl("matter")) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let sm_relax = device.create_shader_module("pe_fluid_studio_relax", grid_kernel_wgsl("relax")) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let sm_advect = device.create_shader_module("pe_fluid_studio_gas_there", sim_kernel_wgsl("gas_there")) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let sm_light = device.create_shader_module("pe_fluid_studio_sun_depth", paint_kernel_wgsl("sun_depth")) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let sm_draw = device.create_shader_module("pe_fluid_studio_draw", paint_kernel_wgsl("draw")) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let solver_pipe = device.create_compute_pipeline(pipe_layout.id, sm_matter, "matter", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let project_pipe = device.create_compute_pipeline(pipe_layout.id, sm_relax, "relax", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let advect_pipe = device.create_compute_pipeline(pipe_layout.id, sm_advect, "gas_there", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let light_pipe = device.create_compute_pipeline(pipe_layout.id, sm_light, "sun_depth", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let draw_pipe = device.create_compute_pipeline(pipe_layout.id, sm_draw, "draw", false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 
     FluidStudioGpu {
         step_buf, view_buf, level_buf, things_buf, forces_buf,
@@ -631,6 +643,52 @@ priv fn alloc_studio_gpu(mut device: pe_gpu_abi.GpuDevice) -> FluidStudioGpu fai
         bgl, pipe_layout, bind_group,
         solver_pipe, project_pipe, advect_pipe, light_pipe, draw_pipe,
     }
+}
+
+/// Opens and registers EVERY real WGSL compute pipeline across solver (18), multigrid (5),
+/// and painter (8) on `device` — 31 real WGSL pipelines from `plugins/fluid-studio/src/shaders/*.wgsl`
+/// (matching `tests/simulate.rs::every_pipeline_opens` 1:1).
+pub fn open_all_studio_gpu_pipelines(mut device: pe_gpu_abi.GpuDevice) -> u32 fails { pe_plugin.PluginError } {
+    let cs = pe_gpu_abi.STAGE_COMPUTE
+    let bgl_entries: [pe_gpu_abi.BindGroupLayoutEntry; 1] = [
+        pe_gpu_abi.BindGroupLayoutEntry { binding: 0u32, visibility: cs, kind: 0u32, aux: 0u32 },
+    ]
+    let bgl = device.create_bind_group_layout(bgl_entries) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let layouts: [pe_gpu_abi.BindGroupLayout; 1] = [bgl]
+    let pl = device.create_pipeline_layout(layouts) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let opened: u32 = 0u32
+    for i in 0u64..18u64 {
+        let name = SIM_KERNEL_NAMES[i]
+        let wgsl = sim_kernel_wgsl(name)
+        if wgsl.len() == 0u64 {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "missing sim WGSL for ${name}" }
+        }
+        let sm = device.create_shader_module("fs_sim_${name}", wgsl) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        let _ = device.create_compute_pipeline(pl.id, sm, name, false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        opened += 1u32
+    }
+    for i in 0u64..5u64 {
+        let name = GRID_KERNEL_NAMES[i]
+        let wgsl = grid_kernel_wgsl(name)
+        if wgsl.len() == 0u64 {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "missing grid WGSL for ${name}" }
+        }
+        let sm = device.create_shader_module("fs_grid_${name}", wgsl) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        let _ = device.create_compute_pipeline(pl.id, sm, name, false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        opened += 1u32
+    }
+    for i in 0u64..8u64 {
+        let name = PAINT_KERNEL_NAMES[i]
+        let wgsl = paint_kernel_wgsl(name)
+        if wgsl.len() == 0u64 {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "missing paint WGSL for ${name}" }
+        }
+        let sm = device.create_shader_module("fs_paint_${name}", wgsl) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        let _ = device.create_compute_pipeline(pl.id, sm, name, false) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+        opened += 1u32
+    }
+    opened
 }
 
 @derive(Copy, Eq, Show)

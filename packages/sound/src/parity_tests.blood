@@ -1,0 +1,352 @@
+/// Real-time callback zero-allocation & hang-resilience tests (`crates/desktop/src/audio/load_tests.rs`),
+/// deterministic offline clip & film audio mixdown tests (`crates/desktop/src/preview_worker/audio_mix.rs`,
+/// `tests/e2e/film_audio.py`, `plugins/cinema/src/{sound,audio}.rs`), and `SoundBank` parity tests
+/// (`tests/plugins/audio.py`).
+namespace sound
+
+/// Strict zero-allocation real-time mix step enforcing `max_heap_allocs: 0` across both
+/// regular mixer voices, reverb rooms, AND live endless/continuous procedural sound graphs!
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn rt_callback_render_part(mut b: Booth, pace: Pace, look: RingLook) -> BoothStep {
+    let step = b.next(pace, look, 0u64)
+    if step.due { b.mix() }
+    step
+}
+
+/// Port of `origin/main:crates/desktop/src/audio/load_tests.rs:364`:
+/// `the_callback_uses_no_heap_and_goes_on_while_the_game_hangs`.
+///
+/// Exercises the audio booth + ring callback with active `wind` ambience, repeated `impact` triggers,
+/// AND a live continuous procedural sound graph while the game thread repeatedly hangs for 50 ms
+/// (5 full 10 ms device periods). Enforces `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` on
+/// EVERY render callback and verifies uninterrupted audible playback with zero ring underruns!
+test "the_callback_uses_no_heap_and_goes_on_while_the_game_hangs" {
+    let audio = "{\"parameters\":{\"hum\":{\"default\":0.4,\"min\":0,\"max\":1,\"smoothMs\":20}},\"ambient\":{\"preset\":\"wind\",\"gain\":0.7},\"graphs\":{\"drone\":{\"continuous\":true,\"gain\":0.45,\"fade\":0.005,\"nodes\":[{\"id\":\"o\",\"type\":\"oscillator\",\"wave\":\"triangle\",\"hz\":{\"parameter\":\"hum\",\"scale\":180,\"bias\":110}},{\"id\":\"f\",\"type\":\"filter\",\"mode\":\"lowpass\",\"input\":\"o\",\"hz\":900},{\"id\":\"r\",\"type\":\"reverb\",\"input\":\"f\",\"room\":0.4,\"damping\":0.5,\"mix\":0.25}],\"output\":\"r\"}}}"
+    let plan = match move SoundPlan.read(audio) { .Ok(p) => move p, .Err(e) => { std.test.assert_eq("plan", e, ""); return } }
+    let prefs = SoundPrefs.new()
+    prefs.volume = 0.9f64
+    let c = Conductor.new(move plan, prefs, 48000.0f64)
+    let m = Mixer.new(48000.0f64, 0.2f32)
+    let b = Booth.new(move m)
+    let ring = TestRing.new()
+    ring.asked = 480u64
+
+    // Start playing + launch live endless graph + initial impact
+    c.scene(.Playing, 1u32)
+    let n1 = Vec.new<SoundNews>()
+    cue_news(mut n1, 1i64, "{\"cue\":\"drone\",\"instance\":\"bed\"}")
+    cue_news(mut n1, 1i64, "{\"cue\":\"impact\"}")
+    c.state(1u32, SoundScene.new(), n1.view_of(), false)
+    b.take(mut c.orders, ring.written)
+    assert b.mixer.stream.active_count() == 1u64
+
+    // Warm up the ring ahead of the device (100 callbacks of 480 frames = 1.0 second)
+    let loud_periods = 0u64
+    let ended = Vec.new<u64>()
+    for period in 0u64..100u64 {
+        // Simulate the game hanging for 50 ms (5 device periods) between each command burst!
+        if period % 6u64 == 0u64 && period > 0u64 {
+            ended.clear()
+            b.tell(mut ended)
+            c.look(b.mixer.frame, b.mixer.frame + ring.look().owed(48000.0f64), ended.view_of())
+            c.play("impact")
+            b.take(mut c.orders, ring.written)
+        }
+        // Pump the booth with strict ZERO heap allocations until ring is filled ahead of the device!
+        let guard = 0u64
+        while guard < 64u64 {
+            let look = ring.look()
+            let step = rt_callback_render_part(mut b, .Device, look)
+            if step.skip is .Some(frame) { ring.skip = frame }
+            if !step.due { break }
+            if step.push {
+                for i in 0u64..PART { ring.samples.push(b.part[2u64 * i]) }
+                ring.written += PART
+            }
+            guard += 1u64
+        }
+        // Device callback consumes 480 frames from the ring (10 ms at 48 kHz)
+        let before_read = ring.read
+        ring.ask(480u64)
+        let peak = 0.0f32
+        let end_idx = if ring.read < ring.samples.len() { ring.read } else { ring.samples.len() }
+        for k in before_read..end_idx {
+            let a = std.f32.abs(ring.samples[k])
+            if a > peak { peak = a }
+        }
+        if period >= 20u64 && peak > 0.001f32 { loud_periods += 1u64 }
+    }
+    assert ring.gaps == 0u64 && loud_periods >= 75u64 && b.mixer.stream.active_count() == 1u64
+}
+
+test "nothing_is_lost_when_the_game_sends_more_than_fits" {
+    // Port of `origin/main:crates/desktop/src/audio/load_tests.rs::nothing_is_lost_when_the_game_sends_more_than_fits`
+    let m = Mixer.new(48000.0f64, 0.0f32)
+    m.exact = true
+    m.turn(.Master, 0u64, Turn.Set { level: 1.0f32 })
+    m.clips.push(Clip { channels: 1u64, rate: 48000.0f64, frames: 480u64, data: Vec.filled<f32>(480u64, 0.5f32) })
+    let orders = Orders.new()
+    for id in 1u64..301u64 {
+        let v = Voice.new(id, .Effects)
+        let src = Source.new(Origin.Recorded { clip: 0u64 }, 0u64)
+        src.looping = true
+        v.sources.push(move src)
+        orders.begin(move v)
+        orders.push(Order.Adjust { knob: Knob.Gain { voice: id }, at: 0u64, turn: Turn.Set { level: id.to_f32() } })
+    }
+    let _ = m.obey(mut orders)
+    assert m.voice_count() == 300u64
+    let buf = Vec.filled<f32>(512u64, 0.0f32)
+    m.render(mut buf.items.slice_mut(0u64, 512u64), 2u64)
+    for id in 1u64..301u64 { orders.push(Order.End { voice: id, at: 0u64 }) }
+    let _ = m.obey(mut orders)
+    for _ in 0u64..50u64 { m.render(mut buf.items.slice_mut(0u64, 512u64), 2u64) }
+    let ended = m.take_ended()
+    assert m.voice_count() == 0u64 && ended.len() == 300u64
+}
+
+test "another_device_takes_the_mix_at_its_own_pace_and_the_music_goes_on" {
+    // Port of `load_tests.rs`: continuous graph + looping clip resampled across 44.1 / 48 / 96 / 192 kHz!
+    let rates: [(f64, u64); 4] = [(44100.0f64, 441u64), (96000.0f64, 700u64), (48000.0f64, 144u64), (192000.0f64, 1920u64)]
+    for ri in 0u64..4u64 {
+        let (rate, block_frames) = rates[ri]
+        let plan = match move SoundPlan.read("{\"graphs\":{\"hum\":{\"continuous\":true,\"gain\":0.5,\"fade\":0.001,\"nodes\":[{\"id\":\"o\",\"type\":\"oscillator\",\"wave\":\"sine\",\"hz\":220}]}}}") {
+            .Ok(p) => move p
+            .Err(_) => { assert false; return }
+        }
+        let prefs = SoundPrefs.new()
+        prefs.volume = 1.0f64
+        let c = Conductor.new(move plan, prefs, rate)
+        let m = Mixer.new(rate, 0.0f32)
+        m.exact = true
+        c.scene(.Playing, 1u32)
+        let n1 = Vec.new<SoundNews>()
+        cue_news(mut n1, 1i64, "{\"cue\":\"hum\",\"instance\":\"h\"}")
+        c.state(1u32, SoundScene.new(), n1.view_of(), false)
+        let _ = m.obey(mut c.orders)
+
+        let buf = Vec.filled<f32>(block_frames * 2u64, 0.0f32)
+        let loud = 0u64
+        let rendered_all = Vec.with_capacity<f32>(block_frames * 2u64 * 30u64)
+        for p in 0u64..30u64 {
+            m.render(mut buf.items.slice_mut(0u64, block_frames * 2u64), 2u64)
+            let peak = 0.0f32
+            for k in 0u64..buf.len() {
+                rendered_all.push(buf[k])
+                let a = std.f32.abs(buf[k])
+                if a > peak { peak = a }
+            }
+            if p >= 5u64 && peak > 0.1f32 { loud += 1u64 }
+        }
+        assert loud >= 24u64
+        // Verify resampler preserves exact 220 Hz pitch on the last 20 blocks at every device rate!
+        let tail_start = block_frames * 2u64 * 10u64
+        let tail = rendered_all.view_of()[tail_start..rendered_all.len()]
+        let tail_sec = (block_frames * 20u64).to_f64() / rate
+        let expected_cycles = 220.0f64 * tail_sec
+        let got_cycles = count_rising_crossings(tail, 2u64, 0u64).to_f64()
+        assert std.f64.abs(got_cycles - expected_cycles) <= 2.5f64
+    }
+}
+
+test "offline_mixer_renders_deterministic_nonzero_stereo_wav_with_exact_guard_timing" {
+    // Exact 1:1 port of `origin/main:crates/desktop/src/preview_worker/audio_mix.rs` unit test!
+    let config = "{\"cues\":{\"hit\":{\"preset\":\"beep\",\"gain\":0.8}}}"
+    let om = match move OfflineMixer.new(config, 48000.0f64) { .Ok(v) => move v, .Err(e) => { std.test.assert_eq("om", e, ""); return } }
+    om.start(0u32, GUARD_SAMPLES)
+    assert om.report(.None).max_drift_samples is .None
+
+    let samples = 4800u64 // 100 ms = 6 ticks
+    let need = GUARD_SAMPLES + samples
+    let rendered = 0u64
+    let out = Vec.with_capacity<f32>(samples * 2u64)
+    let scene = SoundScene.new()
+    scene.ear = .Some(Ear.new([0.0f64, 2.0f64, 5.0f64], [0.0f64, 0.0f64, 0.0f64]))
+
+    for t in 0u32..6u32 {
+        let news = Vec.new<SoundNews>()
+        if t == 0u32 {
+            cue_news(mut news, 0i64, "{\"cue\":\"hit\"}")
+        } else if t == 3u32 {
+            let mid = om.report(.None)
+            assert mid.late == 0u64 && mid.max_drift_samples == .Some(0u64)
+            cue_news(mut news, 1i64, "{\"cue\":\"hit\"}")
+            cue_news(mut news, 3i64, "{\"cue\":\"nothing\"}")
+        }
+        let frame = GUARD_SAMPLES + t.to_u64() * SAMPLES_PER_TICK
+        om.tick(t, frame, scene, news.view_of(), Vec.new<NamedSound>(), t == 0u32)
+        let rem = need - rendered
+        let step = if SAMPLES_PER_TICK < rem { SAMPLES_PER_TICK } else { rem }
+        let block = om.render_frames(step)
+        let seg_start = rendered
+        let seg_end = seg_start + step
+        let lo = if seg_start > GUARD_SAMPLES { seg_start } else { GUARD_SAMPLES }
+        let hi = if seg_end < need { seg_end } else { need }
+        if hi > lo {
+            for k in ((lo - seg_start) * 2u64)..((hi - seg_start) * 2u64) { out.push(block[k]) }
+        }
+        rendered = seg_end
+    }
+    if rendered < need {
+        let rem = om.render_frames(need - rendered)
+        for k in 0u64..rem.len() { out.push(rem[k]) }
+    }
+
+    let enc = match move encode_wav_pcm16(out.view_of()) { .Ok(v) => move v, .Err(e) => { std.test.assert_eq("enc", e, ""); return } }
+    assert enc.wav.len() == 44u64 + samples * 4u64
+    assert enc.peak > 0.01f64 && enc.rms > 0.001f64
+    let rep = om.report(.Some(EncodedWav { wav: Vec.new<u8>(), peak: enc.peak, rms: enc.rms, clipped: enc.clipped, samples: enc.samples }))
+    assert rep.events == 3u64 && rep.cues == 2u64 && rep.dropped == 1u64
+    assert rep.late == 1u64 && rep.max_drift_samples == .Some(2u64 * SAMPLES_PER_TICK)
+}
+
+test "film_audio_moving_source_crosses_listener_and_zone_reverb_tails" {
+    // Port of `origin/main:tests/e2e/film_audio.py`:
+    // Part A: moving continuous `motor` crosses listener from left to right and stops.
+    let cfg_move = "{\"graphs\":{\"motor\":{\"continuous\":true,\"gain\":0.7,\"fade\":0.01,\"spatial\":{\"distance\":{\"model\":\"inverse\",\"min\":3,\"max\":100,\"rolloff\":0.05}},\"nodes\":[{\"type\":\"oscillator\",\"id\":\"hum\",\"hz\":450}]}},\"graphMix\":{\"spatial\":{\"panning\":\"pan\"}}}"
+    let events = Vec.new<SoundNews>()
+    cue_news(mut events, 1i64, "{\"cue\":\"motor\",\"instance\":\"m\",\"at\":[-6,0,-2]}")
+    cue_news(mut events, 9i64, "{\"move\":\"m\",\"at\":[6,0,-2],\"velocity\":[0,0,0]}")
+    cue_news(mut events, 15i64, "{\"stop\":\"m\"}")
+    let shots = Vec.new<FilmShot>()
+    let sh = FilmShot.new("s1", 0u32, 10u32, 0.0f64)
+    sh.ear = .Some(Ear.new([0.0f64, 0.0f64, 0.0f64], [0.0f64, 0.0f64, -1.0f64]))
+    shots.push(move sh)
+    let no_files: [FilmAudioFile; 0] = []
+    let no_spans: [FilmNamedSpan; 0] = []
+    let res = match move render_film_mix(cfg_move, no_files, shots.view_of(), events.view_of(), no_spans, 30.0f64, 10u32, .None) {
+        .Ok(r) => move r
+        .Err(e) => { std.test.assert_eq("film move", e, ""); return }
+    }
+    let slice_energy = |pcm: [f32], tick: u64| -> (f64, f64) {
+        let a = tick * 800u64 * 2u64
+        let b = (tick + 2u64) * 800u64 * 2u64
+        let sub = pcm[a..b]
+        (channel_energy(sub, 2u64, 0u64), channel_energy(sub, 2u64, 1u64))
+    }
+    let (bl, br) = slice_energy(res.pcm.view_of(), 4u64)
+    let (al, ar) = slice_energy(res.pcm.view_of(), 11u64)
+    let (sl, sr) = slice_energy(res.pcm.view_of(), 18u64)
+    assert bl > br && ar > al
+    let stopped_max = std.f64.max(sl, sr)
+    let active_min = std.f64.min(bl, ar)
+    assert stopped_max * 100.0f64 < active_min
+
+    // Part B: acoustic reverb zone rings inside the hall and stays dry 90 m away!
+    let cfg_zone = "{\"reverb\":0,\"graphs\":{\"clap\":{\"duration\":0.05,\"gain\":0.9,\"nodes\":[{\"id\":\"n\",\"type\":\"noise\",\"seed\":8}]}},\"graphMix\":{\"zones\":[{\"id\":\"hut\",\"center\":[0,1,0],\"halfExtents\":[3,2,3],\"send\":1,\"fade\":2,\"room\":0.8}]}}"
+    let z_events = Vec.new<SoundNews>()
+    cue_news(mut z_events, 2i64, "{\"cue\":\"clap\"}")
+    cue_news(mut z_events, 32i64, "{\"cue\":\"clap\"}")
+    let z_shots = Vec.new<FilmShot>()
+    let sh_in = FilmShot.new("in", 0u32, 15u32, 0.0f64)
+    sh_in.ear = .Some(Ear.new([0.0f64, 1.0f64, 1.0f64], [0.0f64, 1.0f64, 0.0f64]))
+    let sh_out = FilmShot.new("out", 15u32, 30u32, 30.0f64)
+    sh_out.ear = .Some(Ear.new([90.0f64, 1.0f64, 1.0f64], [90.0f64, 1.0f64, 0.0f64]))
+    z_shots.push(move sh_in)
+    z_shots.push(move sh_out)
+    let zres = match move render_film_mix(cfg_zone, no_files, z_shots.view_of(), z_events.view_of(), no_spans, 30.0f64, 30u32, .None) {
+        .Ok(r) => move r
+        .Err(e) => { std.test.assert_eq("film zone", e, ""); return }
+    }
+    // Tail after tick 2 clap (ticks 8..16, inside room) vs tail after tick 32 clap (ticks 38..46, 90 m away)
+    let tail_in = channel_energy(zres.pcm.view_of()[(8u64 * 1600u64)..(16u64 * 1600u64)], 2u64, 0u64)
+    let tail_out = channel_energy(zres.pcm.view_of()[(38u64 * 1600u64)..(46u64 * 1600u64)], 2u64, 0u64)
+    assert tail_in > 0.05f64 && tail_out * 20.0f64 < tail_in
+}
+
+test "film_audio_mixdown_reclocks_named_sounds_across_cuts_speeds_fades_ducks_and_stems" {
+    let audio = "{\"reverb\":0,\"cues\":{\"speech\":{\"file\":\"line\",\"bus\":\"dialogue\",\"duck\":true},\"score\":{\"file\":\"pad\",\"bus\":\"music\"},\"hit\":{\"preset\":\"knock\",\"bus\":\"effects\"}}}"
+    let speech_wav = make_test_wav_pcm16(48000u32, 1u64, 48000u64, 320.0f64)
+    let pad_wav = make_test_wav_pcm16(48000u32, 2u64, 48000u64, 180.0f64)
+    let files = Vec.new<FilmAudioFile>()
+    files.push(FilmAudioFile { id: "line", bytes: move speech_wav })
+    files.push(FilmAudioFile { id: "pad", bytes: move pad_wav })
+
+    let shots = Vec.new<FilmShot>()
+    shots.push(FilmShot.new("cut_a", 0u32, 15u32, 0.0f64))
+    let sh_b = FilmShot.new("cut_b", 15u32, 30u32, 30.0f64)
+    sh_b.speed = 1.5f64
+    shots.push(move sh_b)
+    let sh_mute = FilmShot.new("muted", 30u32, 36u32, 75.0f64)
+    sh_mute.mute_events = true
+    shots.push(move sh_mute)
+
+    let spans = Vec.new<FilmNamedSpan>()
+    spans.push(FilmNamedSpan {
+        instance: "dlg", cue: "speech", generation: 1u32, revision: 1u32
+        start_tick: 5.0f64, end_tick: 60.0f64, start_source_sample: 0.0f64
+        source_rate: 48000u32, frames: 48000u64, speed: 1.0f64, looping: true
+        gain: 0.7f64, fade_in_s: 0.02f64, fade_out_s: 0.02f64, ducks: true, at: .None, bus: .Some(.Dialogue)
+    })
+    spans.push(FilmNamedSpan {
+        instance: "bed", cue: "score", generation: 2u32, revision: 1u32
+        start_tick: 0.0f64, end_tick: 90.0f64, start_source_sample: 0.0f64
+        source_rate: 48000u32, frames: 48000u64, speed: 1.0f64, looping: true
+        gain: 0.5f64, fade_in_s: 0.01f64, fade_out_s: 0.01f64, ducks: false, at: .None, bus: .Some(.Music)
+    })
+
+    // Verify re-clocking produces 2 spans for `dlg` (one in cut_a at 1.0x, one in cut_b at 1.5x) and 0 in muted shot!
+    let scheduled = schedule_film_named_sounds(30.0f64, shots.view_of(), spans.view_of())
+    assert scheduled.len() == 4u64
+    let saw_retime = false
+    for i in 0u64..scheduled.len() {
+        assert scheduled[i].shot_id != "muted"
+        if scheduled[i].shot_id == "cut_b" && scheduled[i].instance == "dlg" {
+            assert std.f64.abs(scheduled[i].effective_rate - 1.5f64) < 1e-6f64
+            saw_retime = true
+        }
+    }
+    assert saw_retime
+
+    let events = Vec.new<SoundNews>()
+    cue_news(mut events, 2i64, "{\"cue\":\"hit\"}")
+    cue_news(mut events, 76i64, "{\"cue\":\"hit\"}") // falls inside muted shot -> must not sound
+
+    let master = match move render_film_mix(audio, files.view_of(), shots.view_of(), events.view_of(), spans.view_of(), 30.0f64, 36u32, .None) {
+        .Ok(r) => move r
+        .Err(e) => { std.test.assert_eq("film master", e, ""); return }
+    }
+    let stem_m = match move render_film_mix(audio, files.view_of(), shots.view_of(), events.view_of(), spans.view_of(), 30.0f64, 36u32, .Some(.Music)) {
+        .Ok(r) => move r
+        .Err(e) => { std.test.assert_eq("stem music", e, ""); return }
+    }
+    let stem_e = match move render_film_mix(audio, files.view_of(), shots.view_of(), events.view_of(), spans.view_of(), 30.0f64, 36u32, .Some(.Effects)) {
+        .Ok(r) => move r
+        .Err(e) => { std.test.assert_eq("stem effects", e, ""); return }
+    }
+    let stem_d = match move render_film_mix(audio, files.view_of(), shots.view_of(), events.view_of(), spans.view_of(), 30.0f64, 36u32, .Some(.Dialogue)) {
+        .Ok(r) => move r
+        .Err(e) => { std.test.assert_eq("stem dialogue", e, ""); return }
+    }
+
+    assert master.meter.samples == 57600u64 && master.meter.peak > 0.05f64 && master.meter.rms > 0.01f64
+    // Muted shot (ticks 60..72 -> frames 48000..57600) must be quiet!
+    let muted_e = channel_energy(master.pcm.view_of()[(49000u64 * 2u64)..(57600u64 * 2u64)], 2u64, 0u64)
+    assert muted_e < 1e-4f64
+    // Stems must sum back to master within floating-point rounding!
+    let max_diff = 0.0f32
+    for i in 0u64..master.pcm.len() {
+        let sum = stem_m.pcm[i] + stem_e.pcm[i] + stem_d.pcm[i]
+        let diff = std.f32.abs(master.pcm[i] - sum)
+        if diff > max_diff { max_diff = diff }
+    }
+    assert max_diff < 1e-4f32
+}
+
+test "sound_bank_mix_reproduces_clips_stems_and_digests" {
+    // Port of `origin/main:tests/plugins/audio.py` `SoundBank` WASM/native parity contract!
+    let cfg = "{\"graphs\":{\"bell\":{\"duration\":0.2,\"gain\":0.6,\"bus\":\"effects\",\"nodes\":[{\"id\":\"o\",\"type\":\"oscillator\",\"wave\":\"triangle\",\"hz\":660},{\"id\":\"e\",\"type\":\"envelope\",\"input\":\"o\",\"attack\":0.005,\"decay\":0.08,\"sustain\":0.2,\"release\":0.05}],\"output\":\"e\"},\"air\":{\"duration\":0.1,\"gain\":0.3,\"bus\":\"ambient\",\"nodes\":[{\"id\":\"n\",\"type\":\"noise\",\"color\":\"pink\",\"seed\":5}],\"output\":\"n\"}},\"cues\":{\"answer\":{\"graph\":\"bell\",\"bus\":\"ui\",\"pitch\":1.25}},\"ambient\":[{\"graph\":\"air\"}],\"graphMix\":{\"zones\":[{\"id\":\"hall\",\"center\":[0,0,0],\"halfExtents\":[10,10,10],\"send\":0.5}]}}"
+    let mix_req = "{\"samples\":24000,\"offset\":0,\"loops\":true,\"listeners\":[{\"eye\":[0,1,2],\"target\":[0,1,0]}],\"events\":[{\"cue\":\"bell\",\"tick\":3,\"offsetSamples\":120},{\"cue\":\"answer\",\"tick\":10}]}"
+
+    let b1 = match move SoundBank.new(cfg) { .Ok(b) => move b, .Err(e) => { std.test.assert_eq("b1", e, ""); return } }
+    let b2 = match move SoundBank.new(cfg) { .Ok(b) => move b, .Err(e) => { std.test.assert_eq("b2", e, ""); return } }
+    let r1 = match move b1.mix(mix_req) { .Ok(r) => move r, .Err(e) => { std.test.assert_eq("mix1", e, ""); return } }
+    let r2 = match move b2.mix(mix_req) { .Ok(r) => move r, .Err(e) => { std.test.assert_eq("mix2", e, ""); return } }
+    assert r1.samples == 24000u64 && r1.pcm.len() == 48000u64 && r1.scheduled == 2u64 && r1.dropped == 0u64
+    assert r1.peak > 0.05f32 && r1.clipped == 0u64
+    std.test.assert_eq("bank mix digest determinism", r1.digest, r2.digest)
+
+    // Verify multi-bus `stream_buses` outputs exact 10-channel (5 stereo lanes) or 20-channel spatial buffers!
+    let bus_pcm = match move b1.stream_buses("[]", 128u64) { .Ok(v) => move v, .Err(e) => { std.test.assert_eq("buses", e, ""); return } }
+    assert bus_pcm.len() == 128u64 * 10u64
+}

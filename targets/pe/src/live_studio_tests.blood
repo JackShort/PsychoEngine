@@ -1,0 +1,97 @@
+/// Host-side checks for the editable WebGPU Studio. These use the same
+/// requests as the runtime and do not require a browser or GPU.
+namespace pe
+
+priv fn studio_args(raw: str) -> std.json.Value {
+    let .Ok(value) = engine.parse_json_obj(raw) else { assert false; return cli_empty_obj() }
+    move value
+}
+
+test "live_studio_virtual_page_routes_reset_collisions_and_unload" {
+    assert live_page_slot("materials/1-v2-3-4.mat") == .Some(1u32)
+    assert live_page_slot("levels/0123456789abcdef0123/materials/9-v4-1-2.mat") == .Some(9u32)
+    assert live_page_slot("levels/../materials/9-v4-1-2.mat") is .None
+    assert live_page_slot("materials/1-v2-3-4.mat/../other") is .None
+    assert live_page_slot("materials/1-v2-3-4294967296.mat") is .None
+    let one = studio_args(r#"{"files":{"materials/1-v0-2-3.mat":{"bytes":40,"sha256":"0000000000000000000000000000000000000000000000000000000000000000"}}}"#)
+    let two = studio_args(r#"{"files":{"materials/1-v0-2-3.mat":{"bytes":40,"sha256":"1111111111111111111111111111111111111111111111111111111111111111"},"materials/2-v0-0-0.mat":{"bytes":30,"sha256":"1111111111111111111111111111111111111111111111111111111111111111"}}}"#)
+    let bad = studio_args(r#"{"files":{"materials/1-v0-2-3.mat":{"bytes":40,"sha256":"short"}}}"#)
+    let empty = live_inventory(cli_empty_obj(),"a")
+    let old = live_inventory(one,"b")
+    let next = live_inventory(two,"c")
+    assert live_inventory(bad,"d").issues.len() == 1u64
+    assert !live_page_change(old,old).reset
+    let diff = live_page_change(old,next)
+    assert diff.reset && diff.active
+    assert live_encoded(live_field(diff.summary,"collidingSlots")) == "[1]"
+    assert live_encoded(live_field(diff.forward,"slots")) == "[1,2]"
+    assert live_encoded(live_field(diff.reverse,"slots")) == "[1]"
+    assert engine.j_opt_bool(live_page_change(empty,old).summary,"admitsVirtual",false)
+    assert engine.j_opt_bool(live_page_change(old,empty).summary,"dropsVirtual",false)
+}
+
+test "live_studio_parameter_replacement_order_and_preview_undo" {
+    let old = studio_args(r#"{"removed":{"type":"number","min":1,"max":3},"no":{"type":"number","writers":["script"]}}"#)
+    let next = studio_args(r#"{"added":{"type":"number","min":1,"max":3},"tint":{"type":"color"},"no":{"type":"number","writers":["script"]}}"#)
+    let steps = Vec.new<LivePlannedStep>()
+    let warnings = Vec.new<std.json.Value>()
+    let errors = Vec.new<std.json.Value>()
+    steps.push(live_step("programSwap",cli_empty_obj()))
+    let args = studio_args(r##"{"preview":true,"params":{"removed":2.5,"added":2,"tint":"#0080ff"}}"##)
+    live_parameter_steps(args,old,next,mut steps,mut errors,mut warnings)
+    assert errors.len() == 0u64 && warnings.len() == 1u64 && steps.len() == 3u64
+    assert steps[0u64].kind=="paramSwap" && steps[1u64].kind=="programSwap" && steps[2u64].kind=="paramSwap"
+    assert live_encoded(live_field(steps[0u64].summary,"keys")) == "[\"removed\"]"
+    assert live_encoded(live_field(steps[2u64].summary,"keys")) == "[\"added\",\"tint\"]"
+    let .Some(values) = steps[2u64].param_values else { assert false;return }
+    let .Some(.List {items}) = values.get_view("tint") else { assert false;return }
+    assert items.len()==3u64 && std.f64.abs((items[1u64].as_f64() ?? 0.0)-(128.0/255.0)*(128.0/255.0))<1e-6
+    let results = [
+        studio_args(r#"{"rollback":{"removed":2},"clearPreview":[]}"#),
+        cli_empty_obj(),
+        studio_args(r#"{"rollback":{"tint":[1,1,1],"added":1},"clearPreview":["added"]}"#),
+    ]
+    let undo = live_host_build_rollback_json("attachment","old","new",false,true,["paramSwap","programSwap","paramSwap"],results)
+    let params = live_field(undo,"params")
+    assert params.get_view("added") is .None && params.get_view("removed") is .Some(_) && params.get_view("tint") is .Some(_)
+    assert live_encoded(live_field(undo,"clearPreview")) == "[\"added\"]"
+    assert engine.j_opt_str(undo,"fromBuild") == .Some("new")
+    let invalid = studio_args(r#"{"preview":true,"params":{"no":2,"added":4,"absent":false},"clearPreview":["added"]}"#)
+    live_parameter_steps(invalid,old,next,mut steps,mut errors,mut warnings)
+    assert errors.len() == 4u64 && steps.len() == 3u64
+}
+
+test "live_studio_clip_bounds_path_trace_exclusivity_and_stamp" {
+    let .Ok(.Some(clip)) = live_clip_request(studio_args(r#"{"duration":0.3,"fps":25,"audio":true,"buses":["ui"]}"#)) else { assert false;return }
+    assert clip.frames==8u64 && clip.fps==25u64 && clip.audio && clip.buses[0u64]=="ui"
+    assert live_clip_request(studio_args("{\"fps\":30}")) is .Ok(.None)
+    for bad in [
+        "{\"frames\":-1}", "{\"frames\":18001}", "{\"frames\":601,\"fps\":1}",
+        "{\"duration\":0.01}", "{\"fps\":241}", "{\"audio\":true}", "{\"durationMs\":100,\"frames\":4}",
+        "{\"frames\":2,\"buses\":[\"master\"]}", "{\"format\":\"gif\"}", "{\"audio\":\"yes\"}",
+    ] { assert live_clip_request(studio_args(bad)).is_err() }
+    assert live_path_requested(studio_args("{\"pathTrace\":true,\"frames\":2}")).is_err()
+    assert live_path_requested(studio_args("{\"pathTrace\":{\"samples\":4}}")) is .Ok(true)
+    let size = live_still_size(studio_args("{\"width\":7680,\"height\":4320}"))
+    assert live_encoded(size) == "[3840,2160]"
+}
+
+test "live_studio_rejects_malformed_batches_before_any_action" {
+    assert live_check_edit(studio_args(r#"{"shadowHighlight":{"cascade":"near","lod":"fine","bucket":"static"},"select":["box"]}"#)).is_ok()
+    assert live_check_edit(studio_args(r#"{"shadowHighlight":{"cascade":"wrong"}}"#)).is_err()
+    assert live_check_edit(studio_args(r#"{"select":["box",false]}"#)).is_err()
+    assert live_check_input(studio_args(r#"{"actions":[{"type":"press","key":"F1"},{"type":"bogus"}]}"#)).is_err()
+    assert live_check_input(studio_args(r#"{"actions":[{"type":"wait","ms":-1}]}"#)).is_err()
+    assert live_check_observation("poll",cli_empty_obj(),false).is_err()
+    assert live_check_observation("poll",studio_args("{\"timeoutMs\":10001}"),true).is_err()
+    assert live_check_observation("query",studio_args("{\"hdrPoints\":[[1,-0.1]]}"),false).is_err()
+}
+
+test "live_studio selects the same compiled script as web runtime before the orders fallback" {
+    let one = studio_args(r#"{"gameWasm":"scripts/guest.wasm","files":{"scripts/guest.wasm":{"sha256":"guest"},"scripts/game.wasm":{"sha256":"default"},"orders.venom":{"sha256":"source"}}}"#)
+    let two = studio_args(r#"{"gameWasm":"missing","files":{"scripts/game.wasm":{"sha256":"default"},"orders.venom":{"sha256":"source"}}}"#)
+    let legacy = studio_args(r#"{"files":{"orders.venom":{"sha256":"source"}}}"#)
+    assert live_guest_name(one,live_inventory(one,"one")) == .Some("scripts/guest.wasm")
+    assert live_guest_name(two,live_inventory(two,"two")) == .Some("scripts/game.wasm")
+    assert live_guest_name(legacy,live_inventory(legacy,"legacy")) is .None
+}

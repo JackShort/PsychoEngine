@@ -1,0 +1,230 @@
+/// VP8 spatial prediction, edge filtering and YUV 4:2:0 reconstruction.
+/// See webp_vp8.blood and ../LICENSE-image-webp.
+namespace art
+
+@inline
+priv fn vp_clip(x:i32)->u8 {std.num.clamp(x,0i32,255i32).to_u8()}
+
+@inline
+priv fn vp_signed(x:i32)->i32 {std.num.clamp(x,-128i32,127i32)}
+
+@inline
+priv fn vp_avg(a:i32,b:i32)->i32 {(a+b+1)/2}
+
+@inline
+priv fn vp_smooth(a:i32,b:i32,c:i32)->i32 {(a+2*b+c+2)/4}
+
+/// The edge runs from bottom-left up to the corner (index 4), and right
+/// through the eight top neighbors. At the rightmost block the four extra
+/// samples belong to the preceding macroblock row.
+priv fn vp_intra(e:[i32;13],mode:u64,x:u64,y:u64,dc:i32)->i32 {
+    if mode==0 {return dc}
+    if mode==1 {return std.num.clamp(e[3-y]+e[5+x]-e[4],0i32,255i32)}
+    if mode==2 {return vp_smooth(e[4+x],e[5+x],e[6+x])}
+    if mode==3 {return vp_smooth(e[4-y],e[3-y],e[if y==3 {0u64} else {2-y}])}
+    if mode==4 {
+        let k=5+x+y
+        return vp_smooth(e[k],e[k+1],e[std.num.min(12u64,k+2)])
+    }
+    if mode==5 {
+        let k=3+x-y
+        return vp_smooth(e[k],e[k+1],e[k+2])
+    }
+    if mode==6 || mode==8 {
+        let d=if mode==6 {2*x.to_i32()-y.to_i32()} else {2*y.to_i32()-x.to_i32()}
+        let k=if d<0 {4+d} else {4+d/2}
+        let a=|i:i32|->i32 {e[(if mode==6 {i} else {8-i}).to_u64()]}
+        if d>=0 && d%2==0 {return vp_avg(a(k),a(k+1))}
+        return vp_smooth(a(k),a(k+1),a(k+2))
+    }
+    if mode==7 {
+        let d=2*x+y
+        if d==9 {return vp_smooth(e[10],e[11],e[12])}
+        let k=5+d/2
+        if d%2==0 && d<8 {return vp_avg(e[k],e[k+1])}
+        return vp_smooth(e[k],e[k+1],e[k+2])
+    }
+    let d=2*y+x
+    if d>=6 {return e[0]}
+    let k=3-d/2
+    if d%2==0 {return vp_avg(e[k],e[k-1])}
+    vp_smooth(e[k],e[k-1],e[if k>1 {k-2} else {0u64}])
+}
+
+priv fn vp_predict(
+    mut plane:Vec<u8>,stride:u64,bx:u64,by:u64,channel:u64,
+    mb:VpBlock,blocks:[[i32;16];24],
+) {
+    let side=if channel==0 {16u64} else {8u64}
+    let base=if channel==0 {0u64} else if channel==1 {16u64} else {20u64}
+    let origin=by*side*stride+bx*side
+    let mode=if channel==0 {mb.luma} else {mb.chroma}
+    let t=[127i32;20]
+    let l=[129i32;16]
+    if by!=0 {
+        for k in 0..side+4 {
+            let col=std.num.min(stride-1,bx*side+k)
+            t[k]=plane[(by*side-1)*stride+col].to_i32()
+        }
+    }
+    if bx!=0 {for k in 0..side {l[k]=plane[origin+k*stride-1].to_i32()}}
+    let corner=if by==0 {127i32} else if bx==0 {129i32} else {plane[origin-stride-1].to_i32()}
+    if mode!=4 {
+        let sum=0i32;let n=0i32
+        for k in 0..side {
+            if by!=0 {sum+=t[k];n+=1}
+            if bx!=0 {sum+=l[k];n+=1}
+        }
+        let dc=if n==0 {128i32} else {(sum+n/2)/n}
+        for y in 0..side {
+            for x in 0..side {
+                let guess=if mode==0 {dc} else if mode==1 {t[x]} else if mode==2 {l[y]} else {std.num.clamp(t[x]+l[y]-corner,0i32,255i32)}
+                let block=base+y/4*(side/4)+x/4
+                plane[origin+y*stride+x]=vp_clip(guess+blocks[block][(y%4)*4+x%4])
+            }
+        }
+        return
+    }
+    for i in 0..16u64 {
+        let x0=(i%4)*4;let y0=(i/4)*4
+        let at=origin+y0*stride+x0
+        let e=[0i32;13]
+        e[4]=if y0==0 {if x0==0 {corner} else {t[x0-1]}} else if x0==0 {l[y0-1]} else {plane[at-stride-1].to_i32()}
+        for k in 0..4u64 {e[3-k]=if x0==0 {l[y0+k]} else {plane[at+stride*k-1].to_i32()}}
+        for k in 0..8u64 {e[5+k]=if y0==0 || x0+k>=16 {t[x0+k]} else {plane[at-stride+k].to_i32()}}
+        let sum=4i32
+        for k in 0..4u64 {sum+=e[k]+e[k+5]}
+        for y in 0..4u64 {for x in 0..4u64 {
+            let predicted=vp_intra(e,mb.intra[i],x,y,sum/8)
+            plane[at+y*stride+x]=vp_clip(predicted+blocks[i][4*y+x])
+        }}
+    }
+}
+
+@derive(Copy)
+priv struct VpFilter {
+    level:i32
+    interior:i32
+    threshold:i32
+    simple:bool
+    subblocks:bool
+}
+
+priv fn vp_strength(header:VpHeader,mb:VpBlock)->VpFilter {
+    let level=header.segment[mb.segment].level+header.reference
+    if mb.luma==4 {level+=header.mode}
+    level=if header.filter {std.num.clamp(level,0i32,63i32)} else {0i32}
+    let inside=level
+    if header.sharp!=0 {
+        inside=inside>>(if header.sharp>4 {2i32} else {1i32})
+        inside=std.num.min(inside,9-header.sharp)
+    }
+    VpFilter {level,interior:std.num.max(inside,1i32),threshold:if level>=40 {2} else if level>=15 {1} else {0},
+        simple:header.simple,subblocks:mb.luma==4 || mb.nonzero}
+}
+
+priv fn vp_edge(mut plane:Vec<u8>,at:u64,delta:u64,filter:VpFilter,outer:bool) {
+    let off=at-delta*4
+    let p=[0i32;8]
+    for i in 0..8u64 {p[i]=plane[off+i*delta].to_i32()}
+    let limit=filter.level*2+filter.interior+(if outer {4i32} else {0i32})
+    if 2*abs_i32(p[3]-p[4])+abs_i32(p[2]-p[5])/2>limit {return}
+    if !filter.simple {
+        for i in 0..3u64 {
+            if abs_i32(p[i]-p[i+1])>filter.interior || abs_i32(p[7-i]-p[6-i])>filter.interior {return}
+        }
+    }
+    let sharp=filter.simple || abs_i32(p[2]-p[3])>filter.threshold || abs_i32(p[5]-p[4])>filter.threshold
+    let use_sides=sharp || outer
+    let weight=vp_signed(3*(p[4]-p[3])+(if use_sides {vp_signed(p[2]-p[5])} else {0i32}))
+    if outer && !sharp {
+        for i in 0..3u64 {
+            let change=vp_signed(((27-9*i.to_i32())*weight+63)>>7i32)
+            plane[off+(3-i)*delta]=vp_clip(p[3-i]+change)
+            plane[off+(4+i)*delta]=vp_clip(p[4+i]-change)
+        }
+    } else {
+        let change=vp_signed(weight+4)>>3i32
+        plane[at]=vp_clip(p[4]-change)
+        plane[at-delta]=vp_clip(p[3]+(vp_signed(weight+3)>>3i32))
+        if !sharp {
+            let half=(change+1)>>1i32
+            plane[at+delta]=vp_clip(p[5]-half)
+            plane[at-2*delta]=vp_clip(p[2]+half)
+        }
+    }
+}
+
+priv fn vp_filter(mut plane:Vec<u8>,stride:u64,bx:u64,by:u64,side:u64,filter:VpFilter) {
+    if filter.level==0 || (side==8 && filter.simple) {return}
+    let origin=by*side*stride+bx*side
+    for direction in 0..2u64 {
+        let delta=if direction==0 {1u64} else {stride}
+        let step=if direction==0 {stride} else {1u64}
+        for k in 0..(side/4) {
+            if k==0 && ((direction==0 && bx==0) || (direction==1 && by==0)) {continue}
+            if k>0 && !filter.subblocks {break}
+            for j in 0..side {vp_edge(mut plane,origin+k*4*delta+j*step,delta,filter,k==0)}
+        }
+    }
+}
+
+@inline
+priv fn vp_chroma(src:[u8],stride:u64,x:u64,y:u64,other_x:u64,other_y:u64)->i32 {
+    let a=src[y*stride+x].to_i32()
+    let b=src[y*stride+other_x].to_i32()
+    let c=src[other_y*stride+x].to_i32()
+    let d=src[other_y*stride+other_x].to_i32()
+    (9*a+3*b+3*c+d+8)/16
+}
+
+priv fn web_lossy(src:[u8],width:u64,height:u64)->Vec<u8> fails {ArtError} {
+    let header=vp_header(src)?
+    let w=(width+15)/16;let h=(height+15)/16
+    let y=Vec.filled<u8>(w*h*256,0)
+    let u=Vec.filled<u8>(w*h*64,0)
+    let v=Vec.filled<u8>(w*h*64,0)
+    let top=Vec.filled<VpContext>(w,VpContext {})
+    let filters=Vec.with_capacity<VpFilter>(w*h)
+    for by in 0..h {
+        let left=VpContext {}
+        let part=by%header.residual.len()
+        let reader=header.residual[part]
+        for bx in 0..w {
+            let prior=top[bx]
+            let mb=vp_modes(mut header,src,mut prior,mut left)
+            let segment=header.segment[mb.segment]
+            let blocks=vp_residue(mut reader,src,header.probs.view_of(),segment,mut prior,mut left,mut mb)
+            if reader.short || header.control.short {fail .Truncated("short VP8 macroblock")}
+            top[bx]=prior
+            vp_predict(mut y,w*16,bx,by,0,mb,blocks)
+            vp_predict(mut u,w*8,bx,by,1,mb,blocks)
+            vp_predict(mut v,w*8,bx,by,2,mb,blocks)
+            filters.push(vp_strength(header,mb))
+        }
+        header.residual[part]=reader
+    }
+    for by in 0..h {for bx in 0..w {
+        let filter=filters[by*w+bx]
+        vp_filter(mut y,w*16,bx,by,16,filter)
+        vp_filter(mut u,w*8,bx,by,8,filter)
+        vp_filter(mut v,w*8,bx,by,8,filter)
+    }}
+    let rgba=Vec.with_capacity<u8>(width*height*4)
+    for row in 0..height {
+        let cy=row/2
+        let alt_y=if row==0 || (row+1==height && row%2==1) {cy} else if row%2==0 {cy-1} else {cy+1}
+        for col in 0..width {
+            let cx=col/2
+            let alt_x=if col==0 || (col+1==width && col%2==1) {cx} else if col%2==0 {cx-1} else {cx+1}
+            let a=vp_chroma(u,w*8,cx,cy,alt_x,alt_y)
+            let b=vp_chroma(v,w*8,cx,cy,alt_x,alt_y)
+            let luma=(y[row*w*16+col].to_i32()*19077)>>8i32
+            rgba.push(vp_clip((luma+((b*26149)>>8i32)-14234)>>6i32))
+            rgba.push(vp_clip((luma-((a*6419)>>8i32)-((b*13320)>>8i32)+8708)>>6i32))
+            rgba.push(vp_clip((luma+((a*33050)>>8i32)-17685)>>6i32))
+            rgba.push(255u8)
+        }
+    }
+    move rgba
+}

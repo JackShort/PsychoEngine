@@ -21,7 +21,7 @@ function player(config,initial={ready:0,total:2}){
     events:[],feedback:{},loads:{now:null},startup:{hidden:false},document:{body:{dataset:{phase:'loading'}}},
     commands:[],command:c=>ctx.commands.push(c),now:()=>ctx.time,firstMenuAt:undefined,
     audio:null,mark(){},cursorSync(){},accessibility(){},settleStereo(){},surface:{focus(){}},
-    sample(){},presented:[],timings:[]
+    sample(){},presented:[],timings:[],busyCallbacks:0,stereo:null,resolution:{present(){}},cadence:{refresh:8.33}
   }
   const block=(a,b)=>host.slice(host.indexOf(a),host.indexOf(b,host.indexOf(a)))
   const api=vm.runInNewContext([
@@ -109,4 +109,21 @@ test('missing cold observation is unavailable',()=>{
   }
   assert.equal(startupTransfer(m,start,null).wire,null)
   assert.throws(()=>startupTransfer(m,[...start,file(camera.path,-1)],86))
+})
+
+test('an outstanding display opportunity is consumed at most once after a frame',()=>{
+  const {ctx,frame}=player()
+  const steps=[]
+  ctx.step=(...args)=>{steps.push(args);ctx.busyCallbacks=0}
+  ctx.busyCallbacks=4
+  frame(7)
+  assert.equal(steps.length,0)
+  ctx.phase='playing'
+  frame(23)
+  frame(27)
+  assert.deepEqual(steps,[[23,null,true]])
+  ctx.busyCallbacks=1
+  ctx.stereo={}
+  frame(36)
+  assert.equal(steps.length,1)
 })

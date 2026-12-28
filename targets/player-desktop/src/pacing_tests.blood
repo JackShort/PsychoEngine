@@ -1,0 +1,101 @@
+/// The same costs, window lengths and scale changes as desktop/pacing.rs.
+namespace pe_player_desktop
+
+priv fn timing_rows(window: u32, ms: f64, spikes: bool) -> Vec<f32> {
+    let rows = Vec.filled<f32>(32u64 * 12u64, 0.0f32)
+    for i in 0u64..32u64 {
+        rows[12u64 * i] = (window * 32u32 + i.to_u32() + 1u32).to_f32()
+        rows[12u64 * i + 1u64] = if spikes && (i + 1u64) % 10u64 == 0u64 { 300.0f32 } else { ms.to_f32() }
+    }
+    rows
+}
+
+priv fn pacing_changes(scene: str, n: u32) -> DesktopResolution {
+    let r = DesktopResolution {}
+    r.fit([2560u32, 1440u32], true)
+    for w in 0u32..n {
+        let ms = if scene == "pixels" { 40.0f64 * r.scale * r.scale }
+        else if scene == "spikes" { 12.0f64 * r.scale * r.scale }
+        else if scene == "calm" { (if w < 4u32 { 45.0f64 } else { 12.0f64 }) * r.scale * r.scale }
+        else if scene == "bursts" && w % 10u32 >= 5u32 { 12.0f64 * r.scale * r.scale }
+        else if scene == "little" { 14.0f64 }
+        else { 40.0f64 }
+        let rows = timing_rows(w, ms, scene == "spikes")
+        r.update((w + 1u32) * 32u32, DesktopPaceMemory { held: 104857600.0f64 }, rows, true, 60.0f64)
+    }
+    move r
+}
+
+priv fn expect_step(r: DesktopResolution, i: u64, frame: u64, reason: str, before: f64, after: f64) needs { std.test.Asserts } {
+    let row = r.history[i]
+    assert interface.j_get_str(row, "reason") == .Some(reason.clone())
+    let .Some(f) = row.get_view("frame") else { assert false; return }
+    let .Some(a) = row.get_view("from") else { assert false; return }
+    let .Some(b) = row.get_view("to") else { assert false; return }
+    assert f.as_u64() == .Some(frame)
+    assert a.as_f64() == .Some(before)
+    assert b.as_f64() == .Some(after)
+}
+
+test "desktop adaptive resolution lowers costly pixels, discounts spikes and restores unhelpful trials" {
+    let p = pacing_changes("pixels", 12u32)
+    assert p.history.len() == 1u64
+    expect_step(p, 0u64, 32u64, "gpu far over", 0.88f64, 0.5f64)
+    let spikes = pacing_changes("spikes", 12u32)
+    assert spikes.history.is_empty()
+    for scenario in ["fixed", "bursts"] {
+        let v = pacing_changes(scenario, 60u32)
+        assert v.history.len() == 2u64
+        expect_step(v, 0u64, 32u64, "gpu far over", 0.88f64, 0.5f64)
+        expect_step(v, 1u64, 96u64, "little gain", 0.5f64, 0.88f64)
+    }
+    let little = pacing_changes("little", 40u32)
+    assert little.history.len() == 2u64
+    expect_step(little, 0u64, 64u64, "gpu", 0.88f64, 0.76f64)
+    expect_step(little, 1u64, 128u64, "little gain", 0.76f64, 0.88f64)
+    let calm = pacing_changes("calm", 20u32)
+    assert calm.history.len() == 3u64
+    expect_step(calm, 0u64, 32u64, "gpu far over", 0.88f64, 0.5f64)
+    expect_step(calm, 1u64, 320u64, "headroom", 0.5f64, 0.55f64)
+    expect_step(calm, 2u64, 512u64, "headroom", 0.55f64, 0.60f64)
+}
+
+test "desktop adaptive resolution reduces display lines before shading and honors manual settings" {
+    let v = DesktopVideo {}
+    v.pacing.fit([3840u32, 2160u32], true)
+    v.pacing.scale = 0.5f64
+    for w in 0u32..2u32 {
+        for i in 1u32..33u32 { v.pacing.present(w * 32u32 + i, 19.0f64, 16.66f64) }
+        v.pacing.update(w * 32u32 + 32u32, DesktopPaceMemory {}, timing_rows(w, 17.0f64, false), true, 60.0f64)
+    }
+    assert v.pacing.relief.fewer && v.pacing.relief.step == 0u32
+    assert v.pacing.scale == 0.65f64
+    assert v.pacing.size() == [2560u32, 1440u32]
+    v.configure(interface.j_f64(1.5f64))
+    assert v.scale == .Some(1.5f64) && !v.pacing.relief.active()
+    assert v.pacing.size() == [3840u32, 2160u32]
+    assert v.drawn([640u32, 480u32]) == [960u32, 720u32]
+    v.configure(interface.j_str("auto"))
+    assert v.scale is .None && v.pacing.scale == 0.88f64
+}
+
+test "desktop adaptive resolution honors measured memory and actual high-refresh displays" {
+    let r = DesktopResolution {}
+    r.fit([1920u32, 1080u32], true)
+    let no_times = Vec.new<f32>()
+    r.update(1u32, DesktopPaceMemory { held: 450.0f64, budget: 390.0f64, scalable: 200.0f64 }, no_times, false, 60.0f64)
+    expect_step(r, 0u64, 1u64, "memory", 0.88f64, 0.76f64)
+    let stuck = DesktopResolution {}
+    stuck.update(1u32, DesktopPaceMemory { held: 450.0f64, budget: 390.0f64, scalable: 10.0f64 }, no_times, false, 60.0f64)
+    assert stuck.scale == 0.88f64 && stuck.memory_stuck
+    for hz in [0.0f64, 59.94f64, 144.0f64, 240.0f64, 360.0f64] {
+        let c = DesktopCadence {}
+        c.display_rate(hz)
+        for i in 0u32..6u32 { c.feedback(i * 32u32 + 32u32, timing_rows(i, 2.0f64, false)) }
+        let expected = if hz <= 60.0f64 { 60.0f64 } else { hz }
+        assert c.selected == expected
+        c.configure(false, .Some(90.0f64), 192u32)
+        c.feedback(224u32, timing_rows(6u32, 60.0f64, false))
+        assert c.selected == 90.0f64
+    }
+}

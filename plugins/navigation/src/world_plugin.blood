@@ -1,0 +1,662 @@
+/// Navigation as a plugin of a game's world (`impl WorldPlugin for Sim<O>` on
+/// `packages/world/src/plugin_contract.blood`, 1:1 port of `origin/main:plugins/navigation/src/sim.rs`).
+///
+/// - Real navmesh baking & incremental dynamic repair (`pe_walk.MeshKeeper`) directly on `world.Terrain`
+///   (flat, hills, island, valley, brushes, heightfield, water) and `world.Physics` (zero full body copy)
+/// - Live sibling `PluginServices` (`walkable`, `floor`, `has_profile`, `travel`, `without_tables`/`take_tables`)
+/// - Plugin water coupling (`others.water(...)`) and optional `"ocean"` dependency ordering
+/// - Script queries (`walkable`, `floor`, `snap`, `route`, `check`, `inspect`, `regions`, `status`, `agent`)
+///   and commands (`navigate`, `stop`, `clear`, `repair`)
+/// - Canonical `PENV` v1 binary `pe_plugin.PluginState` snapshot/restore + `@world_coord` `shift_frame`.
+/// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_navigation
+
+pub struct SimState {
+    pub nav: NavPluginState
+    pub walk_config: Option<pe_walk.WalkConfig>
+    /// Baked & incrementally repaired 3D walking mesh. Kept out of tick copies via
+    /// `without_tables`/`take_tables` and not serialized into `PENV` bytes.
+    pub keeper: Option<pe_walk.MeshKeeper>
+    /// Live navigation followers driven by script `navigate` commands.
+    pub agents: pe_walk.NavAgents
+    pub goals: pe_codec.SortedMap<pe_walk.Goal>
+    /// Cached `world.BodyRef` handles for `nav.blocker_ids` (populated in `refresh`, zero per-tick lookups).
+    pub blocker_refs: Vec<Option<world.BodyRef>>
+    /// Real `world.Terrain` for non-flat / brushed / heightfield terrain-only walkability queries.
+    pub world_terrain: Option<world.Terrain>
+    pub profile_name: str
+    pub water_y: f32
+    pub baked_live: bool
+}
+
+@derive(Copy)
+pub struct Sim<O> {}
+
+// ============================================================================
+// Project & Physics Helpers
+// ============================================================================
+
+/// Builds initial `world.Physics` containing scene bodies placed on `terrain` for tick-0 baking.
+pub fn project_initial_physics(project: world.Project, terrain: world.Terrain) -> world.Physics fails { pe_plugin.PluginError } {
+    let cfg = match project.game.play {
+        .Some(pl) => pl.physics.clone_config()
+        .None => world.PhysicsConfig.default()
+    }
+    let .Ok(phys) = world.Physics.new(cfg) else {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "invalid physics config for navigation" }
+    }
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        let .Some(b) = e.body else { continue }
+        let wp = world.authored_world_pose(project, terrain, i)
+        if phys.insert(e.id, b, wp.translation, wp.rotation) is .Err(why) {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "navigation body ${e.id}: ${why}" }
+        }
+    }
+    phys
+}
+
+/// Whether `game.pluginConfigs.navigation` is explicitly disabled (`false` or `{"enabled":false}`).
+priv fn nav_explicitly_disabled(project: world.Project) -> bool {
+    let .Some(raw) = project.game.plugin_configs.get_view(pe_walk.NAV_PLUGIN_ID) else { return false }
+    let trimmed = raw.trim()
+    if trimmed == "false" { return true }
+    let parsed = std.json.Value.parse(trimmed) catch { _ => return false }
+    match parsed {
+        .Bool { value } => !value
+        .Object { .. } => parsed.get_view("enabled") is .Some(.Bool { value: false })
+        _ => false
+    }
+}
+
+/// Parses optional `game.play.navigation` JSON into a validated `pe_walk.WalkConfig`.
+priv fn project_walk_config(project: world.Project) -> Option<pe_walk.WalkConfig> fails { pe_walk.NavError } {
+    let .Some(pl) = project.game.play else { return .None }
+    let .Some(text) = pl.navigation_json else { return .None }
+    let val = std.json.Value.parse(text) catch { _ => fail pe_walk.nav_err("game.play.navigation is invalid JSON") }
+    .Some(pe_walk.WalkConfig.from_json_value(val)?)
+}
+
+priv fn nav_refused(e: pe_walk.NavError) -> pe_plugin.PluginError {
+    .ValidationFailed { reason: e.message.clone() }
+}
+
+priv fn clone_goals(src: pe_codec.SortedMap<pe_walk.Goal>) -> pe_codec.SortedMap<pe_walk.Goal> {
+    let out = pe_codec.SortedMap.with_capacity<pe_walk.Goal>(src.len())
+    for i in 0u64..src.len() {
+        if src.key_at(i) is .Some(k) && src.val_at_view(i) is .Some(g) {
+            let _ = out.insert(k.to_owned(), g.clone_goal())
+        }
+    }
+    out
+}
+
+/// The gameplay query and movement batch debit the same per-tick budget.
+/// Restore the independent plugin follower state even on a refused query.
+pub fn linked_route<O: world.PluginServices>(
+    mut state: SimState, method: str, query: std.json.Value,
+    at: world.PluginTick, others: O, mut game: world.Arcade,
+) -> Result<str, str> {
+    let .Some(agents) = game.navigation.take() else { return .Err("route queries need play.navigation") }
+    std.mem.swap(mut state.agents, mut agents)
+    let result = scene_route(mut state, method, query, at, others, game)
+    std.mem.swap(mut state.agents, mut agents)
+    game.navigation = .Some(move agents)
+    result
+}
+
+/// Searches and followers share the live mesh and one expansion allowance.
+/// Keep the repair frontier when multiple queries happen in one tick.
+pub fn scene_route<O: world.PluginServices>(
+    mut state: SimState, method: str, query: std.json.Value,
+    at: world.PluginTick, others: O, game: world.Arcade,
+) -> Result<str, str> {
+    let .Some(k) = state.keeper.take() else { return .Err("route queries need play.navigation") }
+    let water: world.WalkWater<O> = world.WalkWater { services: others, water_y: at.water_y, supplied: world.PluginServices.has_water(others) }
+    let result = try run_scene_route(mut k, mut state, method, query, at.tick, water, game)
+    state.keeper = .Some(move k)
+    match result {
+        .Ok(text) => .Ok(move text)
+        .Err(.ValidationFailed { reason }) => .Err(move reason)
+        .Err(.InvalidCommand { reason }) => .Err(move reason)
+        .Err(e) => .Err("navigation: ${e}")
+    }
+}
+
+priv fn run_scene_route<O: world.PluginServices>(
+    mut k: pe_walk.MeshKeeper, mut state: SimState, method: str, query: std.json.Value,
+    tick: u32, water: world.WalkWater<O>, game: world.Arcade,
+) -> str fails { pe_plugin.PluginError } {
+    state.agents.begin(tick)
+    let prior = k.repair.epoch
+    k.step(game.terrain, game.physics, water, tick) catch { e => fail nav_refused(e) }
+    if k.repair.epoch != prior {
+        let grid = WalkabilityGrid.from_mesh(k.mesh(), game.terrain, game.physics, state.profile_name) catch { e => fail nav_refused(e) }
+        state.nav.grid = .Some(move grid)
+        state.nav.mesh_revision = .Some(k.mesh().revision.clone())
+    }
+    state.agents.queries += 1u64
+    if method == "check" { return scene_check_json(k.mesh(), game.terrain, game.physics, query)? }
+    let available = k.mesh().config.expansions_per_tick.saturating_sub(state.agents.spent)
+    let frame = if query.get_view("toLevel") is .Some(_) { game.navigation_frame() } else { pe_walk.LevelFrame.empty() }
+    let (response, expanded) = scene_route_json(k.mesh(), game.terrain, game.physics, query, state.profile_name, available, frame)?
+    state.agents.spent += expanded
+    move response
+}
+
+/// Script methods exposed by `pe-navigation` (`WorldPlugin.methods`).
+pub fn navigation_methods() -> Vec<world.PluginMethod> {
+    let out = Vec.with_capacity<world.PluginMethod>(13u64)
+    out.push(world.PluginMethod {
+        name: "walkable", command: false
+        about: "Test whether a world-space foot point [x,y,z] is currently walkable."
+        args_json: "{\"type\":\"object\",\"required\":[\"point\"],\"properties\":{\"point\":{\"type\":\"array\",\"minItems\":3,\"maxItems\":3}}}"
+        result_json: "{\"type\":\"object\",\"properties\":{\"walkable\":{\"type\":\"boolean\"}}}"
+    })
+    out.push(world.PluginMethod {
+        name: "floor", command: false
+        about: "Follow the walkable floor height from one foot point to another across decks and stairs."
+        args_json: "{\"type\":\"object\",\"required\":[\"from\",\"to\"],\"properties\":{\"from\":{\"type\":\"array\"},\"to\":{\"type\":\"array\"}}}"
+        result_json: "{\"type\":\"object\",\"properties\":{\"floor\":{\"type\":[\"number\",\"null\"]}}}"
+    })
+    out.push(world.PluginMethod {
+        name: "snap", command: false
+        about: "Snap a world-space foot point to the nearest walkable cell within maxRadius."
+        args_json: "{\"type\":\"object\",\"required\":[\"point\"],\"properties\":{\"profile\":{\"type\":\"string\"},\"point\":{\"type\":\"array\"},\"maxRadius\":{\"type\":\"number\"}}}"
+        result_json: "{\"type\":\"object\",\"properties\":{\"point\":{\"type\":[\"array\",\"null\"]}}}"
+    })
+    out.push(world.PluginMethod {
+        name: "route", command: false
+        about: "Plan a bounded 3D navigation route and return path, funnel, cost, and ticket."
+        args_json: "{\"type\":\"object\",\"required\":[\"to\"],\"properties\":{\"profile\":{\"type\":\"string\"},\"actor\":{\"type\":\"string\"},\"from\":{\"type\":\"array\"},\"to\":{\"type\":\"array\"},\"budget\":{\"type\":\"integer\"},\"polygons\":{\"type\":\"boolean\"}}}"
+        result_json: "{\"type\":\"object\"}"
+    })
+    out.push(world.PluginMethod {
+        name: "check", command: false
+        about: "Verify a navigation route ticket against the live mesh and dynamic obstacles."
+        args_json: "{\"type\":\"object\",\"required\":[\"ticket\"],\"properties\":{\"ticket\":{\"type\":\"object\"},\"fromIndex\":{\"type\":\"integer\"}}}"
+        result_json: "{\"type\":\"object\"}"
+    })
+    out.push(world.PluginMethod {
+        name: "inspect", command: false
+        about: "Inspect the baked mesh summary or paged tables (polygons, cells, portals, blockers, traversals, regions)."
+        args_json: "{\"type\":\"object\",\"properties\":{\"profile\":{\"type\":\"string\"},\"actor\":{\"type\":\"string\"},\"table\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"source\":{\"type\":\"boolean\"}}}"
+        result_json: "{\"type\":\"object\"}"
+    })
+    out.push(world.PluginMethod {
+        name: "regions", command: false
+        about: "Inspect strongly connected navigation regions and reachability from an actor or point."
+        args_json: "{\"type\":\"object\",\"properties\":{\"profile\":{\"type\":\"string\"},\"actor\":{\"type\":\"string\"},\"from\":{\"type\":\"array\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}}}"
+        result_json: "{\"type\":\"object\"}"
+    })
+    out.push(world.PluginMethod {
+        name: "status", command: false
+        about: "Read current navigation plugin state summary, tick, mesh revision, and active followers."
+        args_json: "{\"type\":\"object\"}"
+        result_json: "{\"type\":\"object\"}"
+    })
+    out.push(world.PluginMethod {
+        name: "agent", command: false
+        about: "Read live follower status, remaining path, and avoidance diagnostics for one actor."
+        args_json: "{\"type\":\"object\",\"required\":[\"actor\"],\"properties\":{\"actor\":{\"type\":\"string\"}}}"
+        result_json: "{\"type\":\"object\"}"
+    })
+    out.push(world.PluginMethod {
+        name: "navigate", command: true
+        about: "Assign a 3D navigation goal for a kinematic actor; driven automatically each tick."
+        args_json: "{\"type\":\"object\",\"required\":[\"actor\",\"to\"],\"properties\":{\"actor\":{\"type\":\"string\"},\"to\":{\"type\":\"array\"},\"profile\":{\"type\":\"string\"},\"speed\":{\"type\":\"number\"},\"acceptance\":{\"type\":\"number\"},\"lookAhead\":{\"type\":\"number\"},\"priority\":{\"type\":\"number\"},\"avoid\":{\"type\":\"boolean\"},\"partial\":{\"type\":\"boolean\"}}}"
+        result_json: "{\"type\":\"object\",\"properties\":{\"accepted\":{\"type\":\"boolean\"}}}"
+    })
+    out.push(world.PluginMethod {
+        name: "stop", command: true
+        about: "Clear the active navigation goal for one actor."
+        args_json: "{\"type\":\"object\",\"required\":[\"actor\"],\"properties\":{\"actor\":{\"type\":\"string\"}}}"
+        result_json: "{\"type\":\"object\",\"properties\":{\"accepted\":{\"type\":\"boolean\"}}}"
+    })
+    out.push(world.PluginMethod {
+        name: "clear", command: true
+        about: "Clear all active navigation goals and follower state."
+        args_json: "{\"type\":\"object\"}"
+        result_json: "{\"type\":\"object\",\"properties\":{\"accepted\":{\"type\":\"boolean\"}}}"
+    })
+    out.push(world.PluginMethod {
+        name: "repair", command: true
+        about: "Step incremental navmesh rebake for moved static bodies."
+        args_json: "{\"type\":\"object\"}"
+        result_json: "{\"type\":\"object\",\"properties\":{\"epoch\":{\"type\":\"integer\"},\"pending\":{\"type\":\"integer\"}}}"
+    })
+    out
+}
+
+// ============================================================================
+// Trait Implementations (`PluginState`, `PluginServices`, `WorldPlugin`)
+// ============================================================================
+
+impl pe_plugin.PluginState for SimState {
+    fn snapshot(s: SimState) -> Vec<u8> {
+        pe_plugin.PluginState.snapshot(s.nav)
+    }
+
+    fn restore(mut s: SimState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        pe_plugin.PluginState.restore(mut s.nav, bytes)?
+        s.blocker_refs.clear()
+        s.agents = pe_walk.NavAgents.new()
+        s.goals.clear()
+        s.baked_live = false
+    }
+}
+
+impl world.PluginServices for SimState {
+    fn current_walk(s: SimState) -> Option<world.WalkView> {
+        let .Some(k) = s.keeper else { return .None }
+        .Some(world.WalkView { keeper: k })
+    }
+
+    fn walkable(s: SimState, point: pe_math.Vec3) -> Option<bool> {
+        .Some(s.nav.is_walkable_world(point, s.world_terrain))
+    }
+
+    fn floor(s: SimState, from: pe_math.Vec3, to: pe_math.Vec3) -> Option<f32> {
+        s.nav.floor_world(from, to, s.world_terrain)
+    }
+
+    fn has_profile(s: SimState, profile: str) -> bool {
+        match s.keeper {
+            .Some(k) => k.mesh().layers.contains(profile)
+            .None => false
+        }
+    }
+
+    fn without_tables(s: SimState) -> Option<SimState> {
+        .Some(SimState {
+            nav: s.nav.clone_state()
+            walk_config: match s.walk_config { .Some(wc) => .Some(wc.clone_config()), .None => .None }
+            keeper: .None
+            agents: s.agents.clone()
+            goals: clone_goals(s.goals)
+            blocker_refs: s.blocker_refs.clone()
+            world_terrain: match s.world_terrain { .Some(t) => .Some(t.clone_terrain()), .None => .None }
+            profile_name: s.profile_name.clone()
+            water_y: s.water_y
+            baked_live: s.baked_live
+        })
+    }
+
+    fn take_tables(mut s: SimState, mut from: SimState) {
+        // Tick staging borrows the active mesh. A checkpoint already owns the
+        // mesh at its own tick, including partial repairs and their revision.
+        if s.keeper is .None { std.mem.swap(mut s.keeper, mut from.keeper) }
+    }
+}
+
+priv fn parse_json_args(text: str) -> std.json.Value fails { pe_plugin.PluginError } {
+    let trimmed = text.trim()
+    std.json.Value.parse(if trimmed.is_empty() || trimmed == "null" { "{}" } else { trimmed }) catch {
+        _ => fail pe_plugin.PluginError.InvalidCommand { reason: "invalid JSON arguments for navigation" }
+    }
+}
+
+priv fn json_opt_str_field(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) { .Some(.Str { value }) => .Some(value.clone()), _ => .None }
+}
+
+priv fn json_opt_f32_field(v: std.json.Value, key: str) -> Option<f32> fails { pe_plugin.PluginError } {
+    let .Some(fv) = v.get_view(key) else { return .None }
+    match fv {
+        .Null => .None
+        .Number { value } => {
+            let n = pe_walk.parse_num_f32(value.text) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } }
+            .Some(n)
+        }
+        _ => fail pe_plugin.PluginError.InvalidCommand { reason: "navigation.${key} expects a number" }
+    }
+}
+
+priv fn json_opt_u64_field(v: std.json.Value, key: str) -> Option<u64> fails { pe_plugin.PluginError } {
+    let .Some(fv) = v.get_view(key) else { return .None }
+    match fv {
+        .Null => .None
+        .Number { value } => {
+            let n = pe_walk.parse_num_f32(value.text) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } }
+            if !std.f32.is_finite(n) || n < 0.0f32 { fail pe_plugin.PluginError.InvalidCommand { reason: "navigation.${key} expects a non-negative integer" } }
+            .Some(n.to_u64())
+        }
+        _ => fail pe_plugin.PluginError.InvalidCommand { reason: "navigation.${key} expects an integer" }
+    }
+}
+
+priv fn json_opt_bool_field(v: std.json.Value, key: str, default_val: bool) -> bool fails { pe_plugin.PluginError } {
+    let .Some(fv) = v.get_view(key) else { return default_val }
+    match fv {
+        .Bool { value } => value
+        .Null => default_val
+        _ => fail pe_plugin.PluginError.InvalidCommand { reason: "navigation.${key} expects a boolean" }
+    }
+}
+
+priv fn json_req_vec3(v: std.json.Value, key: str) -> [f32; 3] fails { pe_plugin.PluginError } {
+    let .Some(fv) = v.get_view(key) else {
+        fail pe_plugin.PluginError.InvalidCommand { reason: "navigation requires ${key}: [x,y,z]" }
+    }
+    pe_walk.parse_f32_array3(fv) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } }
+}
+
+/// Parses a `pe_walk.Goal` from JSON arguments (`{to, profile?, speed?, acceptance?, lookAhead?, priority?, avoid?, partial?, budget?, toLevel?, exit?}`).
+pub fn parse_goal_json(v: std.json.Value, default_profile: str) -> pe_walk.Goal fails { pe_plugin.PluginError } {
+    let to = json_req_vec3(v, "to")?
+    let g = pe_walk.Goal.to_point(to)
+    g.profile = json_opt_str_field(v, "profile") ?? default_profile.clone()
+    if json_opt_f32_field(v, "speed")? is .Some(sp) { g.speed = sp }
+    if json_opt_f32_field(v, "acceptance")? is .Some(ac) { g.acceptance = ac }
+    if json_opt_f32_field(v, "lookAhead")? is .Some(la) { g.look_ahead = la }
+    if json_opt_f32_field(v, "priority")? is .Some(pr) { g.priority = pr }
+    g.avoid = json_opt_bool_field(v, "avoid", true)?
+    g.partial = json_opt_bool_field(v, "partial", false)?
+    g.budget = json_opt_u64_field(v, "budget")?
+    g.to_level = json_opt_str_field(v, "toLevel")
+    if v.get_view("exit") is .Some(ev) && !(ev is .Null) {
+        let ex = pe_walk.parse_f32_array3(ev) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } }
+        g.exit = .Some(ex)
+    }
+    g.validate() catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } }
+    g
+}
+
+impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
+    fn id(_p: Sim<O>) -> str { pe_walk.NAV_PLUGIN_ID.clone() }
+
+    fn optional_dependencies(_p: Sim<O>) -> Vec<str> { ["ocean"] }
+
+    fn is_active(_p: Sim<O>, project: world.Project) -> bool {
+        if nav_explicitly_disabled(project) { return false }
+        if project.game.plugin_configs.contains(pe_walk.NAV_PLUGIN_ID) { return true }
+        match project.game.play {
+            .Some(pl) => pl.navigation_json is .Some(_)
+            .None => false
+        }
+    }
+
+    fn validate_project(_p: Sim<O>, project: world.Project) -> Vec<world.Issue> {
+        let issues = Vec.new<world.Issue>()
+        if project.game.plugin_configs.get_view(pe_walk.NAV_PLUGIN_ID) is .Some(raw) {
+            if (try pe_walk.NavConfig.from_json_str(raw.to_owned())) is .Err(e) {
+                issues.push(world.Issue { path: "game.pluginConfigs.navigation", message: e.message })
+            }
+        }
+        if project.game.play is .Some(pl) {
+            if pl.navigation_json is .Some(ntext) {
+                match try std.json.Value.parse(ntext) {
+                    .Ok(val) => {
+                        if (try pe_walk.WalkConfig.from_json_value(val)) is .Err(e) {
+                            issues.push(world.Issue { path: "game.play.navigation", message: e.message })
+                        }
+                    }
+                    .Err(_) => issues.push(world.Issue { path: "game.play.navigation", message: "invalid JSON" })
+                }
+            }
+        }
+        issues
+    }
+
+    fn methods(_p: Sim<O>) -> Vec<world.PluginMethod> { navigation_methods() }
+
+    fn start(
+        _p: Sim<O>, project: world.Project, config_json: str, seed: u32, terrain: world.Terrain,
+    ) -> SimState fails { pe_plugin.PluginError } {
+        let cfg = pe_walk.NavConfig.from_json_str(config_json) catch { e => fail nav_refused(e) }
+        let walk_cfg = project_walk_config(project) catch { e => fail nav_refused(e) }
+        let water_y = project.game.environment.water_y
+        let init_phys = project_initial_physics(project, terrain)?
+        let (nav_state, baked_mesh, prof_name) = NavPluginState.from_world_scene(
+            terrain, water_y, walk_cfg, init_phys, cfg, seed, .None,
+        ) catch { e => fail nav_refused(e) }
+        let keeper: Option<pe_walk.MeshKeeper> = match move baked_mesh {
+            .Some(m) => .Some(pe_walk.MeshKeeper.new(move m))
+            .None => .None
+        }
+        SimState {
+            nav: move nav_state
+            walk_config: move walk_cfg
+            keeper: move keeper
+            agents: pe_walk.NavAgents.new()
+            goals: pe_codec.SortedMap.new<pe_walk.Goal>()
+            blocker_refs: Vec.new<Option<world.BodyRef>>()
+            world_terrain: .Some(terrain.clone_terrain())
+            profile_name: prof_name
+            water_y
+            baked_live: false
+        }
+    }
+
+    fn refresh(
+        _p: Sim<O>, mut state: SimState, terrain: world.Terrain, physics: world.Physics, _poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        state.world_terrain = .Some(terrain.clone_terrain())
+        state.nav.terrain = world_terrain_to_nav(terrain)
+        state.blocker_refs.clear()
+        for i in 0u64..state.nav.blocker_ids.len() {
+            state.blocker_refs.push(physics.body_ref(state.nav.blocker_ids[i]))
+        }
+        // Re-sync live blockers directly from live `world.Physics` via `BodyRef` handles (zero copy).
+        state.nav.sync_world_blockers(physics, state.blocker_refs.view_of())
+        // If we had no baked mesh yet (e.g. restored from `PENV` bytes or fresh live edit), rebuild if walk_config present.
+        if state.keeper is .None && state.walk_config is .Some(wc) {
+            let ws = pe_walk.NavWaterSource.from_terrain(terrain, state.water_y)
+            let mesh = pe_walk.NavMesh.bake_with_water(wc, terrain, state.water_y, physics, ws) catch {
+                e => fail nav_refused(e)
+            }
+            state.keeper = .Some(pe_walk.MeshKeeper.new(move mesh))
+        }
+    }
+
+    fn refresh_services(
+        _p: Sim<O>, mut state: SimState, terrain: world.Terrain, physics: world.Physics, others: O,
+    ) fails { pe_plugin.PluginError } {
+        if state.baked_live { return }
+        if world.PluginServices.has_water(others) && state.walk_config is .Some(config) {
+            let field: world.WalkWater<O> = world.WalkWater { services: others, water_y: state.water_y, supplied: world.PluginServices.has_water(others) }
+            let mesh = pe_walk.NavMesh.bake_with_water(config, terrain, state.water_y, physics, field) catch { e => fail nav_refused(e) }
+            let grid = WalkabilityGrid.from_mesh(mesh, terrain, physics, state.profile_name) catch { e => fail nav_refused(e) }
+            state.nav.grid = .Some(move grid)
+            state.nav.mesh_revision = .Some(mesh.revision.clone())
+            state.keeper = .Some(pe_walk.MeshKeeper.new(move mesh))
+        }
+        state.baked_live = true
+    }
+
+    fn pre_physics(
+        _p: Sim<O>, mut state: SimState, at: world.PluginTick, terrain: world.Terrain, others: O,
+        mut physics: world.Physics, mut _poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        state.nav.tick = at.tick
+        state.nav.water_y = pe_walk.canon_f32(at.water_y)
+        state.water_y = at.water_y
+        state.nav.sync_world_blockers(physics, state.blocker_refs.view_of())
+
+        let water: world.WalkWater<O> = world.WalkWater { services: others, water_y: at.water_y, supplied: world.PluginServices.has_water(others) }
+
+        // Incremental dynamic repair for moved baked static bodies (`rebakePerTick`).
+        if state.keeper.take() is .Some(k) {
+            let prev_ep = k.repair.epoch
+            k.step(terrain, physics, water, at.tick) catch {
+                e => { state.keeper = .Some(move k); fail nav_refused(e) }
+            }
+            if k.repair.epoch != prev_ep {
+                let grid = WalkabilityGrid.from_mesh(k.mesh(), terrain, physics, state.profile_name) catch {
+                    e => { state.keeper = .Some(move k); fail nav_refused(e) }
+                }
+                state.nav.grid = .Some(move grid)
+                state.nav.mesh_revision = .Some(k.mesh().revision.clone())
+            }
+            // Drive active script `navigate` goals on the repaired mesh via `WalkRow` batch!
+            let travel_err: Option<pe_plugin.PluginError> = .None
+            if !state.goals.is_empty() {
+                match try state.agents.travel(
+                    k.mesh(), terrain, physics, at.tick, state.goals, pe_walk.LevelFrame.empty(), water,
+                ) {
+                    .Ok(moves) => {
+                        let rows = Vec.with_capacity<world.WalkRow>(moves.len())
+                        for i in 0u64..moves.len() {
+                            if moves.key_at(i) is .Some(aid) && moves.val_at_view(i) is .Some(mv) {
+                                if physics.body_ref(aid) is .Some(bref) {
+                                    rows.push(world.WalkRow {
+                                        body: bref
+                                        displacement: mv.displacement
+                                        step_height: mv.step_height
+                                        snap_distance: mv.snap_distance
+                                        max_slope_degrees: mv.max_slope_degrees
+                                        max_slides: 4u32
+                                        carry: mv.carry
+                                    })
+                                }
+                            }
+                        }
+                        if !rows.is_empty() {
+                            let _ = physics.walk_rows_each(rows.view_of())
+                        }
+                    }
+                    .Err(e) => { travel_err = .Some(nav_refused(e)) }
+                }
+            }
+            state.keeper = .Some(move k)
+            if travel_err is .Some(err) { fail err }
+        }
+    }
+
+    fn post_physics(
+        _p: Sim<O>, mut state: SimState, at: world.PluginTick, _terrain: world.Terrain, _others: O,
+        mut physics: world.Physics, mut _poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        state.nav.tick = at.tick
+        state.nav.sync_world_blockers(physics, state.blocker_refs.view_of())
+    }
+
+    fn shift_frame(_p: Sim<O>, mut state: SimState, delta: [f32; 3]) fails { pe_plugin.PluginError } {
+        let d = pe_math.Vec3.from_array(delta)
+        pe_plugin.SimPlugin.shift_frame(NavigationSimPlugin {}, mut state.nav, d)?
+        let gkeys = state.goals.keys_cloned()
+        for i in 0u64..gkeys.len() {
+            let k = gkeys[i]
+            if state.goals.remove(k) is .Some(g) {
+                pe_plugin.shift_place(mut g.to, delta)
+                if g.exit is .Some(ex) {
+                    let s_ex = ex
+                    pe_plugin.shift_place(mut s_ex, delta)
+                    g.exit = .Some(s_ex)
+                }
+                let _ = state.goals.insert(k.clone(), move g)
+            }
+        }
+    }
+
+    fn query(
+        _p: Sim<O>, state: SimState, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        _others: O, physics: world.Physics, _poses: world.Poses,
+    ) -> str fails { pe_plugin.PluginError } {
+        let args = parse_json_args(args_json)?
+        if method == "walkable" {
+            let pt = json_req_vec3(args, "point")?
+            let ok = state.nav.is_walkable_world(pe_math.Vec3.from_array(pt), .Some(terrain.clone_terrain()))
+            return "{\"walkable\":${if ok { "true" } else { "false" }}}"
+        }
+        if method == "floor" {
+            let from = json_req_vec3(args, "from")?
+            let to = json_req_vec3(args, "to")?
+            let fy = state.nav.floor_world(pe_math.Vec3.from_array(from), pe_math.Vec3.from_array(to), .Some(terrain.clone_terrain()))
+            return match fy {
+                .Some(y) => "{\"floor\":${pe_codec.fmt_f32_shortest(pe_walk.canon_f32(y))}}"
+                .None => "{\"floor\":null}"
+            }
+        }
+        if method == "status" {
+            let mesh_rev = match state.keeper {
+                .Some(k) => "\"${k.mesh().revision}\""
+                .None => match state.nav.mesh_revision { .Some(r) => "\"${r}\"", .None => "null" }
+            }
+            let repair_epoch: u32 = match state.keeper { .Some(k) => k.repair.epoch, .None => 0u32 }
+            let repair_pending: u64 = match state.keeper { .Some(k) => k.repair.pending(), .None => 0u64 }
+            return "{\"tick\":${state.nav.tick},\"enabled\":${if state.nav.config.enabled { "true" } else { "false" }},\"profile\":\"${state.profile_name}\",\"meshRevision\":${mesh_rev},\"activeGoals\":${state.goals.len()},\"liveBlockers\":${state.nav.live_blockers.len()},\"repairEpoch\":${repair_epoch},\"repairPending\":${repair_pending}}"
+        }
+        if method == "agent" {
+            let .Some(actor) = json_opt_str_field(args, "actor") else {
+                fail pe_plugin.PluginError.InvalidCommand { reason: "navigation.agent requires string actor" }
+            }
+            let .Some(ag) = state.agents.followers.get_view(actor) else { return "null" }
+            return "{\"actor\":\"${actor}\",\"status\":\"${ag.track.status}\",\"invalidations\":${ag.track.invalidations},\"expansions\":${ag.track.expansions}}"
+        }
+        let .Some(k) = state.keeper else {
+            fail pe_plugin.PluginError.InvalidCommand { reason: "navigation.${method} requires a baked play.navigation mesh" }
+        }
+        let mesh = k.mesh()
+        if method == "snap" {
+            let prof = json_opt_str_field(args, "profile") ?? state.profile_name.clone()
+            let pt = json_req_vec3(args, "point")?
+            let max_r = json_opt_f32_field(args, "maxRadius")? ?? 4.0f32
+            let sn = mesh.snap(prof, pt, max_r) catch { e => fail nav_refused(e) }
+            return match sn {
+                .Some(p) => "{\"point\":${nav_fmt_pt_json(p)}}"
+                .None => "{\"point\":null}"
+            }
+        }
+        if method == "route" {
+            return nav_route_response_json(mesh, terrain, physics, args, "live", "", at.tick, state.profile_name)?
+        }
+        if method == "check" {
+            return nav_check_response_json(mesh, terrain, physics, args, "live", "", at.tick)?
+        }
+        if method == "inspect" {
+            return nav_inspect_response_json(mesh, terrain, physics, args, "live", "", at.tick, state.profile_name)?
+        }
+        if method == "regions" {
+            let prof = json_opt_str_field(args, "profile") ?? state.profile_name.clone()
+            let actor = json_opt_str_field(args, "actor")
+            let from: Option<[f32; 3]> = if args.get_view("from") is .Some(fv) && !(fv is .Null) {
+                .Some(pe_walk.parse_f32_array3(fv) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } })
+            } else { .None }
+            let offset = json_opt_u64_field(args, "offset")? ?? 0u64
+            let limit = json_opt_u64_field(args, "limit")? ?? 64u64
+            let reg = mesh.regions(terrain, physics, prof, actor, from, offset, limit) catch { e => fail nav_refused(e) }
+            return nav_regions_to_json(reg, "live", "", at.tick)
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: pe_walk.NAV_PLUGIN_ID, method: method.clone() }
+    }
+
+    fn command(
+        _p: Sim<O>, mut state: SimState, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        others: O, mut physics: world.Physics, mut _poses: world.Poses,
+    ) -> str fails { pe_plugin.PluginError } {
+        let args = parse_json_args(args_json)?
+        if method == "navigate" {
+            let .Some(actor) = json_opt_str_field(args, "actor") else {
+                fail pe_plugin.PluginError.InvalidCommand { reason: "navigation.navigate requires string actor" }
+            }
+            let goal = parse_goal_json(args, state.profile_name)?
+            let _ = state.goals.insert(actor.clone(), move goal)
+            return "{\"accepted\":true,\"actor\":\"${actor}\"}"
+        }
+        if method == "stop" {
+            let .Some(actor) = json_opt_str_field(args, "actor") else {
+                fail pe_plugin.PluginError.InvalidCommand { reason: "navigation.stop requires string actor" }
+            }
+            let removed = state.goals.remove(actor) is .Some(_)
+            let _ = state.agents.followers.remove(actor)
+            return "{\"accepted\":true,\"stopped\":${if removed { "true" } else { "false" }}}"
+        }
+        if method == "clear" {
+            state.goals.clear()
+            state.agents = pe_walk.NavAgents.new()
+            return "{\"accepted\":true}"
+        }
+        if method == "repair" {
+            let .Some(k) = state.keeper.take() else { return "{\"epoch\":0,\"pending\":0}" }
+            let water: world.WalkWater<O> = world.WalkWater { services: others, water_y: at.water_y, supplied: world.PluginServices.has_water(others) }
+            let res = try k.step(terrain, physics, water, at.tick)
+            let ep = k.repair.epoch
+            let pend = k.repair.pending()
+            state.keeper = .Some(move k)
+            if res is .Err(e) { fail nav_refused(e) }
+            return "{\"epoch\":${ep},\"pending\":${pend}}"
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: pe_walk.NAV_PLUGIN_ID, method: method.clone() }
+    }
+}

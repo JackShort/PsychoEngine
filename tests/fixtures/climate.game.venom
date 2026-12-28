@@ -5,12 +5,37 @@ pub fn step(state: str, input: str) -> Result<str, str> {
     let cs = std.json.Cursor.new(state)
     let ci = std.json.Cursor.new(input)
     let t = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
-    let phase = cs.str_or("phase", "Clear") catch { _ => "Clear" }
+    let phase = cs.str_or("phase", "Dry") catch { _ => "Dry" }
+    let wet = cs.bool_or("wet", false) catch { _ => false }
+    let wc = ci.field("weather") catch { _ => std.json.Cursor.new("{}") }
+    let w_rain = wc.f64_or("rain", 0.0f64) catch { _ => 0.0f64 }
+    let w_snow = wc.f64_or("snow", 0.0f64) catch { _ => 0.0f64 }
+    let w_light = wc.f64_or("lightning", 0.0f64) catch { _ => 0.0f64 }
     let weather = "null"
-    if t == 80u64 { weather = "{\"rain\":1,\"clouds\":0.9,\"wind\":1.8,\"fog\":1.5,\"wetness\":1,\"durationTicks\":45}" }
-    if t == 126u64 { phase = "Rain" }
-    if t == 166u64 { weather = "{\"lightning\":1}"; phase = "Flash" }
-    if t == 182u64 { weather = "{\"lightning\":0,\"rain\":0,\"snow\":1,\"snowCover\":1,\"wind\":0.4,\"wetness\":0.2,\"durationTicks\":60}" }
-    if t == 243u64 { phase = "Snow" }
-    .Ok("{\"state\":{\"phase\":\"${phase}\"},\"weather\":${weather},\"ui\":{\"title\":\"${phase}\"}}")
+    let flash = false
+    if t == 80u64 {
+        weather = "{\"rain\":1,\"clouds\":0.9,\"wind\":1.8,\"fog\":1.5,\"wetness\":1,\"durationTicks\":45}"
+    }
+    if t == 126u64 {
+        phase = "Rain"
+        wet = w_rain == 1.0f64
+    }
+    if t == 166u64 {
+        weather = "{\"lightning\":1}"
+        phase = "Flash"
+        flash = true
+    }
+    if t == 182u64 {
+        weather = "{\"lightning\":0,\"rain\":0,\"snow\":1,\"snowCover\":1,\"wind\":0.4,\"wetness\":0.2,\"durationTicks\":60}"
+    }
+    if t == 243u64 {
+        phase = "Snow"
+    }
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    out.push_str("{\"state\":{\"phase\":\"${phase}\",\"wet\":${wet}},\"weather\":${weather}")
+    if flash {
+        out.push_str(",\"events\":[{\"kind\":\"flash\",\"detail\":{}}]")
+    }
+    out.push_str(",\"ui\":{\"title\":\"${phase}\",\"rain\":${w_rain},\"snow\":${w_snow},\"lightning\":${w_light}}}")
+    .Ok(out.into_str_lossy())
 }

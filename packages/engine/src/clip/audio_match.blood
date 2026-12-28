@@ -1,0 +1,240 @@
+/// Stereo waveform cross-correlation matching `crates/engine/src/clip/audio_match.rs`.
+/// Compares the decoded soundtrack from an encoded delivery (MP4/WebM) against the master
+/// 48 kHz 16-bit stereo PCM WAV so silent, clipped, or delayed audio tracks are caught.
+namespace engine
+
+priv const WAVEFORM_BLOCK: u64 = 2048u64
+
+pub struct WaveformAnchor {
+    pub sample: u64
+    pub length: u64
+    pub offset_samples: i32
+    pub correlation: f64
+    pub at_zero: f64
+    pub relative_power: f64
+    pub reference_dbfs: f64
+}
+
+pub struct WaveformReport {
+    pub status: str
+    pub method: str
+    pub tolerance_samples: u32
+    pub search_radius_samples: u64
+    pub sample_rate: u32
+    pub quiet_intervals: u64
+    pub peak_offset_samples: Option<u32>
+    pub minimum_correlation: Option<f64>
+    pub anchors: Vec<WaveformAnchor>
+}
+
+pub fn WaveformReport.to_json(r: WaveformReport) -> str {
+    let jb = JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"status\":"); jb.push_str(r.status)
+    jb.push_raw(",\"method\":"); jb.push_str(r.method)
+    jb.push_raw(",\"toleranceSamples\":"); jb.push_u64(r.tolerance_samples.to_u64())
+    jb.push_raw(",\"searchRadiusSamples\":"); jb.push_u64(r.search_radius_samples)
+    jb.push_raw(",\"sampleRate\":"); jb.push_u64(r.sample_rate.to_u64())
+    jb.push_raw(",\"quietIntervals\":"); jb.push_u64(r.quiet_intervals)
+    jb.push_raw(",\"peakOffsetSamples\":")
+    match r.peak_offset_samples { .Some(p) => jb.push_u64(p.to_u64()), .None => jb.push_raw("null") }
+    jb.push_raw(",\"minimumCorrelation\":")
+    match r.minimum_correlation { .Some(c) => jb.push_f64(c), .None => jb.push_raw("null") }
+    jb.push_raw(",\"anchors\":[")
+    for i in 0u64..r.anchors.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let a = r.anchors[i]
+        jb.push_raw("{\"sample\":"); jb.push_u64(a.sample)
+        jb.push_raw(",\"length\":"); jb.push_u64(a.length)
+        jb.push_raw(",\"offsetSamples\":"); jb.push_i64(a.offset_samples.to_i64())
+        jb.push_raw(",\"correlation\":"); jb.push_f64(a.correlation)
+        jb.push_raw(",\"atZero\":"); jb.push_f64(a.at_zero)
+        jb.push_raw(",\"relativePower\":"); jb.push_f64(a.relative_power)
+        jb.push_raw(",\"referenceDbFs\":"); jb.push_f64(a.reference_dbfs)
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("]}")
+    jb.into_str()
+}
+
+priv fn stereo_energy(samples: [[i16; 2]]) -> f64 {
+    let total = 0.0
+    for i in 0u64..samples.len() {
+        let l = samples[i][0u64].to_f64()
+        let r = samples[i][1u64].to_f64()
+        total += l * l + r * r
+    }
+    total
+}
+
+priv fn read_stereo_i16_slice(bytes: [u8], byte_offset: u64, frame_count: u64) -> Vec<[i16; 2]> {
+    let out = Vec.with_capacity<[i16; 2]>(frame_count)
+    for i in 0u64..frame_count {
+        let off = byte_offset + i * 4u64
+        let l = (bytes[off].to_u16() | (bytes[off + 1u64].to_u16() << 8u16)).to_i16()
+        let r = (bytes[off + 2u64].to_u16() | (bytes[off + 3u64].to_u16() << 8u16)).to_i16()
+        out.push([l, r])
+    }
+    out
+}
+
+priv fn abs_i32_to_u32(v: i32) -> u32 {
+    if v < 0i32 { (-(v.to_i64())).to_u32() } else { v.to_u32() }
+}
+
+/// Returns `(signed_lag_samples, best_correlation, zero_lag_correlation, relative_power)`.
+/// Prefers the smaller lag magnitude when a periodic signal is ambiguous within `1e-5`.
+pub fn best_waveform_window(source: [[i16; 2]], candidate: [[i16; 2]], origin: u64) -> (i32, f64, f64, f64) {
+    let x = stereo_energy(source)
+    let prefix = Vec.with_capacity<f64>(candidate.len() + 1u64)
+    prefix.push(0.0)
+    for i in 0u64..candidate.len() {
+        let l = candidate[i][0u64].to_f64()
+        let r = candidate[i][1u64].to_f64()
+        let prev = prefix[i]
+        prefix.push(prev + l * l + r * r)
+    }
+    let score = |k: u64| -> (f64, f64) {
+        let y = prefix[k + source.len()] - prefix[k]
+        if x <= 0.0 || y <= 0.0 { return (0.0, 0.0) }
+        let dot = 0i64
+        for j in 0u64..source.len() {
+            let a = source[j]
+            let b = candidate[k + j]
+            dot += a[0u64].to_i64() * b[0u64].to_i64() + a[1u64].to_i64() * b[1u64].to_i64()
+        }
+        let corr = dot.to_f64() / std.f64.sqrt(x * y)
+        let clamped = if corr < -1.0 { -1.0 } else if corr > 1.0 { 1.0 } else { corr }
+        (clamped, y / x)
+    }
+    let (zero, level) = score(origin)
+    let best_shift = 0i32
+    let best_corr = zero
+    let best_power = level
+    if zero < 0.999999 && candidate.len() >= source.len() {
+        let limit = candidate.len() - source.len()
+        for k in 0u64..(limit + 1u64) {
+            let shift = (k.to_i64() - origin.to_i64()).to_i32()
+            let (coeff, power) = score(k)
+            let diff = std.f64.abs(coeff - best_corr)
+            if coeff > best_corr + 1.0e-5
+                || (diff <= 1.0e-5 && abs_i32_to_u32(shift) < abs_i32_to_u32(best_shift))
+            {
+                best_shift = shift
+                best_corr = coeff
+                best_power = power
+            }
+        }
+    }
+    (best_shift, best_corr, zero, best_power)
+}
+
+/// Compares the master 48 kHz 16-bit stereo WAV (`wav_path`) against the decoded stereo PCM16
+/// stream (`raw_path`) over up to 12 energetic anchor windows across the track.
+pub fn compare_waveforms(
+    wav_path: str,
+    raw_path: str,
+    expected: u64,
+    decoded: u64,
+    frame_tolerance: u32,
+) -> Result<WaveformReport, EngineFault> needs { std.sys.Fs } {
+    let source_bytes = std.sys.Fs.read(wav_path) catch {
+        std.sys.IoError { .. } => return .Err(EngineFault.new("clip_io", "cannot read master WAV at '${wav_path}'"))
+    }
+    let movie_bytes = std.sys.Fs.read(raw_path) catch {
+        std.sys.IoError { .. } => return .Err(EngineFault.new("clip_io", "cannot read decoded PCM at '${raw_path}'"))
+    }
+    if source_bytes.len() != 44u64 + 4u64 * expected || movie_bytes.len() != 4u64 * decoded {
+        return .Err(EngineFault.new("clip_audio_mismatch", "audio comparison needs stereo PCM16"))
+    }
+    let length = std.num.min(expected, decoded)
+    if length == 0u64 {
+        return .Err(EngineFault.new("clip_audio_mismatch", "cannot compare an empty track"))
+    }
+    let count_raw = (length + 47999u64) / 48000u64
+    let count = std.num.min(count_raw, 12u64)
+    let radius_raw = frame_tolerance.to_u64() * 2u64
+    let radius = if radius_raw < 512u64 { 512u64 } else if radius_raw > 4096u64 { 4096u64 } else { radius_raw }
+
+    let anchors = Vec.new<WaveformAnchor>()
+    let peak = 0u32
+    let weakest = 1.0
+    let quiet = 0u64
+    let src_v = source_bytes.view_of()
+    let mov_v = movie_bytes.view_of()
+
+    for n in 0u64..count {
+        let i = n * length / count
+        let end = (n + 1u64) * length / count
+        let chosen_idx = i
+        let chosen_strength = 0.0
+        let chosen_win = Vec.new<[i16; 2]>()
+        while i < end {
+            let take = std.num.min(WAVEFORM_BLOCK, end - i)
+            let samples = read_stereo_i16_slice(src_v, 44u64 + i * 4u64, take)
+            let strength = stereo_energy(samples.view_of())
+            if chosen_win.is_empty() || strength > chosen_strength {
+                chosen_idx = i
+                chosen_strength = strength
+                chosen_win = move samples
+            }
+            i += take
+        }
+        let wlen = chosen_win.len()
+        let rms = std.f64.sqrt(chosen_strength / (2u64 * wlen).to_f64())
+        let offset = if chosen_idx > radius { chosen_idx - radius } else { 0u64 }
+        let bound = std.num.min(chosen_idx + wlen + radius, decoded)
+        let excerpt = read_stereo_i16_slice(mov_v, offset * 4u64, bound - offset)
+        let origin = chosen_idx - offset
+        if rms < 8.0 {
+            quiet += 1u64
+            let slice_e = stereo_energy(excerpt.view_of()[origin..(origin + wlen)])
+            let dec_rms = std.f64.sqrt(slice_e / (2u64 * wlen).to_f64())
+            if dec_rms >= 500.0 {
+                return .Err(EngineFault.new("clip_audio_mismatch", "unexpected signal in silent delivery"))
+            }
+            continue
+        }
+        let (lag, correlation, zero, relative) = best_waveform_window(chosen_win.view_of(), excerpt.view_of(), origin)
+        if !(relative > 1.0e-6 || rms < 64.0) {
+            return .Err(EngineFault.new("clip_audio_mismatch", "decoded soundtrack is silent at sample ${chosen_idx}"))
+        }
+        let abs_lag = abs_i32_to_u32(lag)
+        if !(abs_lag <= frame_tolerance || correlation < 0.8 || correlation - zero < 0.05) {
+            return .Err(EngineFault.new(
+                "clip_audio_mismatch",
+                "decoded waveform delayed by ${lag} samples at ${chosen_idx}, exceeding a video frame",
+            ))
+        }
+        if correlation < weakest { weakest = correlation }
+        if abs_lag > peak { peak = abs_lag }
+        let dbfs = 20.0 * std.f64.log10(rms / 32768.0)
+        anchors.push(WaveformAnchor {
+            sample: chosen_idx
+            length: wlen
+            offset_samples: lag
+            correlation
+            at_zero: zero
+            relative_power: relative
+            reference_dbfs: dbfs
+        })
+    }
+
+    let status = if anchors.is_empty() {
+        "quiet"
+    } else if weakest < 0.8 {
+        "lowConfidence"
+    } else {
+        "compared"
+    }
+    .Ok(WaveformReport {
+        status
+        method: "normalized stereo cross-correlation on energetic PCM windows"
+        tolerance_samples: frame_tolerance
+        search_radius_samples: radius
+        sample_rate: 48000u32
+        quiet_intervals: quiet
+        peak_offset_samples: if anchors.is_empty() { .None } else { .Some(peak) }
+        minimum_correlation: if anchors.is_empty() { .None } else { .Some(weakest) }
+        anchors: move anchors
+    })
+}

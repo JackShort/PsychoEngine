@@ -1,0 +1,244 @@
+/// Inspect the actual, cooked UVs in bind space, independent of how the
+/// charts were made. Connectivity uses exact positions before repetition.
+namespace pe_importers
+
+const UV_EDGE: f64 = 512.0f64
+const UV_MAX_WORK: u64 = 32_000_000u64
+const UV_MAX_PAIRS: u64 = 16_384u64
+
+@derive(Copy)
+struct UvTriangle {
+    piece: u64
+    layer: Option<u32>
+    xyz: [pe_math.Vec3; 3]
+    uv: [pe_math.Vec2; 3]
+    lo: pe_math.Vec2
+    hi: pe_math.Vec2
+    area: f64
+    projected: f64
+    chart: u64 = 0u64
+}
+
+fn uv_cross(a: pe_math.DVec2, b: pe_math.DVec2) -> f64 { a.x * b.y - a.y * b.x }
+
+fn uv_orientation(tri: [pe_math.Vec2; 3]) -> f64 {
+    let p = tri[0u64].as_dvec2()
+    uv_cross(tri[1u64].as_dvec2().sub(p), tri[2u64].as_dvec2().sub(p))
+}
+
+priv fn uv_separated(a: [pe_math.Vec2; 3], b: [pe_math.Vec2; 3]) -> bool {
+    let sign = if uv_orientation(a) < 0.0f64 { -1.0f64 } else { 1.0f64 }
+    for k in 0u64..3u64 {
+        let origin = a[k].as_dvec2()
+        let edge = a[(k + 1u64) % 3u64].as_dvec2().sub(origin)
+        for point in b {
+            if uv_cross(edge, point.as_dvec2().sub(origin)) * sign > 0.0f64 { break }
+        } else { return true }
+    }
+    false
+}
+
+/// Strict interiors. An edge or vertex may touch another triangle without
+/// taking any of its texels, even along a reversed shared edge.
+fn uv_intersect(a: [pe_math.Vec2; 3], b: [pe_math.Vec2; 3]) -> bool {
+    !uv_separated(a, b) && !uv_separated(b, a)
+}
+
+fn UvTriangle.new(piece: u64, layer: Option<u32>, xyz: [pe_math.Vec3; 3], uv: [pe_math.Vec2; 3]) -> UvTriangle {
+    let lo = uv[0u64].min(uv[1u64]).min(uv[2u64])
+    let hi = uv[0u64].max(uv[1u64]).max(uv[2u64])
+    let area = xyz[1u64].sub(xyz[0u64]).cross(xyz[2u64].sub(xyz[0u64])).length().to_f64() * 0.5f64
+    let projected = std.f64.abs(uv_orientation(uv)) * 0.5f64
+    UvTriangle { piece, layer, xyz, uv, lo, hi, area, projected }
+}
+
+fn uv_pair(value: pe_math.Vec2) -> std.json.Value {
+    j_list([mo_f32_json(value.x), mo_f32_json(value.y)])
+}
+
+fn UvTriangle.row(face: UvTriangle, index: u64) -> std.json.Value {
+    let row = std.json.object()
+    row.push("face", j_u64(index))
+    row.push("piece", j_u64(face.piece))
+    row.push("chart", j_u64(face.chart))
+    row.push("uv", j_list([uv_pair(face.uv[0u64]), uv_pair(face.uv[1u64]), uv_pair(face.uv[2u64])]))
+    row.finish()
+}
+
+@derive(Copy)
+struct UvIsland {
+    first: u64
+    lo: pe_math.Vec2
+    hi: pe_math.Vec2
+    area: f64 = 0.0f64
+    projected: f64 = 0.0f64
+    faces: u64 = 0u64
+    outside: u64 = 0u64
+    overlaps: u64 = 0u64
+}
+
+fn UvIsland.collect(mut island: UvIsland, face: UvTriangle) {
+    island.lo = island.lo.min(face.lo)
+    island.hi = island.hi.max(face.hi)
+    island.area += face.area
+    island.projected += face.projected
+    island.faces += 1u64
+    if face.lo.x < 0.0f32 || face.lo.y < 0.0f32 || face.hi.x > 1.0f32 || face.hi.y > 1.0f32 { island.outside += 1u64 }
+}
+
+fn UvIsland.border(island: UvIsland) -> f64 {
+    let lo = pe_math.f32_min(island.lo.x, island.lo.y)
+    let hi = pe_math.f32_max(island.hi.x, island.hi.y)
+    pe_math.f32_min(lo, 1.0f32 - hi).to_f64() * UV_EDGE
+}
+
+fn uv_density(area: f64, projected: f64) -> std.json.Value {
+    if area > 0.0f64 { measure_number(UV_EDGE * std.f64.sqrt(projected / area)) } else { .Null }
+}
+
+fn UvIsland.row(c: UvIsland, id: u64, faces: [UvTriangle]) -> std.json.Value {
+    let f = faces[c.first]
+    let d = c.hi.sub(c.lo)
+    let row = std.json.object()
+    row.push("index", j_u64(id))
+    row.push("piece", j_u64(f.piece))
+    row.push("texture", if f.layer is .Some(tex) { j_u64(tex.to_u64()) } else { .Null })
+    row.push("firstTriangle", j_u64(c.first))
+    row.push("triangles", j_u64(c.faces))
+    row.push("min", uv_pair(c.lo))
+    row.push("max", uv_pair(c.hi))
+    row.push("areaSquareMetres", measure_number(c.area))
+    row.push("uvArea", measure_number(c.projected))
+    row.push("chartCoverage", if d.x > 0.0f32 && d.y > 0.0f32 { measure_number(c.projected / (d.x.to_f64() * d.y.to_f64())) } else { .Null })
+    row.push("texelsPerMetre", uv_density(c.area, c.projected))
+    row.push("outsideTriangles", j_u64(c.outside))
+    row.push("overlapPairs", j_u64(c.overlaps))
+    row.push("borderPixels", measure_number(c.border()))
+    row.finish()
+}
+
+@derive(Copy)
+struct UvSide {
+    face: u64
+    a: u64
+    b: u64
+}
+
+fn UvSide.row(side: UvSide, faces: [UvTriangle]) -> std.json.Value {
+    let f = faces[side.face]
+    let row = std.json.object()
+    row.push("face", j_u64(side.face))
+    row.push("piece", j_u64(f.piece))
+    row.push("chart", j_u64(f.chart))
+    row.push("uv", j_list([uv_pair(f.uv[side.a]), uv_pair(f.uv[side.b])]))
+    row.finish()
+}
+
+@derive(Copy)
+struct UvLink {
+    first: UvSide
+    other: Option<UvSide> = .None
+    extra: bool = false
+}
+
+fn UvLink.reason(link: UvLink, faces: [UvTriangle]) -> str {
+    if link.extra { return "nonManifold" }
+    let .Some(other) = link.other else { return "boundary" }
+    let a = faces[link.first.face]
+    let b = faces[other.face]
+    if a.layer != b.layer || a.piece != b.piece { return "material" }
+    if a.uv[link.first.a] != b.uv[other.a] || a.uv[link.first.b] != b.uv[other.b] { return "split" }
+    ""
+}
+
+fn UvLink.row(link: UvLink, faces: [UvTriangle]) -> std.json.Value {
+    let f = faces[link.first.face]
+    let a = f.xyz[link.first.a]
+    let b = f.xyz[link.first.b]
+    let row = std.json.object()
+    row.push("kind", j_str(link.reason(faces)))
+    row.push("from", mo_vec3_json(a.to_array()))
+    row.push("to", mo_vec3_json(b.to_array()))
+    row.push("lengthMetres", mo_f32_json(a.distance(b)))
+    row.push("first", link.first.row(faces))
+    row.push("other", if link.other is .Some(s) { s.row(faces) } else { .Null })
+    row.finish()
+}
+
+fn uv_position_key(p: pe_math.Vec3) -> str {
+    let x = std.f32.to_bits(canonical_f32_zero(p.x))
+    let y = std.f32.to_bits(canonical_f32_zero(p.y))
+    let z = std.f32.to_bits(canonical_f32_zero(p.z))
+    "${x}:${y}:${z}"
+}
+
+priv fn uv_adjacency(faces: [UvTriangle]) -> Vec<UvLink> {
+    let vertices = std.Map.new<str, u32>()
+    let edges = std.Map.new<u64, u64>()
+    let links: Vec<UvLink> = []
+    let count = 0u32
+    for i in 0u64..faces.len() {
+        let points = [0u32; 3]
+        for k in 0u64..3u64 {
+            let key = uv_position_key(faces[i].xyz[k])
+            if vertices.lookup(key) is .Some(id) { points[k] = id }
+            else {
+                points[k] = count
+                vertices.insert(move key, count)
+                count += 1u32
+            }
+        }
+        for k in 0u64..3u64 {
+            let next = (k + 1u64) % 3u64
+            let (a, b) = if points[k] < points[next] { (k, next) } else { (next, k) }
+            let side = UvSide { face: i, a, b }
+            let key = topo_edge(points[a], points[b])
+            if edges.lookup(key) is .Some(id) {
+                if links[id].other is .None { links[id].other = .Some(side) }
+                else { links[id].extra = true }
+            } else {
+                edges.insert(key, links.len())
+                links.push(UvLink { first: side })
+            }
+        }
+    }
+    move links
+}
+
+fn uv_leader(mut groups: Vec<u64>, index: u64) -> u64 {
+    let i = index
+    while groups[i] != i {
+        let parent = groups[i]
+        groups[i] = groups[parent]
+        i = groups[i]
+    }
+    i
+}
+
+priv fn uv_segment(mut faces: Vec<UvTriangle>) -> (Vec<UvIsland>, Vec<UvLink>) {
+    let links = uv_adjacency(faces.view_of())
+    let seams = Vec.new<UvLink>()
+    let groups = Vec.with_capacity<u64>(faces.len())
+    for i in 0u64..faces.len() { groups.push(i) }
+    for edge in links {
+        if !edge.reason(faces.view_of()).is_empty() { seams.push(edge); continue }
+        if edge.other is .Some(other) {
+            let a = uv_leader(mut groups, edge.first.face)
+            let b = uv_leader(mut groups, other.face)
+            if a > b { groups[a] = b } else { groups[b] = a }
+        }
+    }
+    let remap = Vec.filled<u64>(faces.len(), std.u64.MAX)
+    let islands = Vec.new<UvIsland>()
+    for i in 0u64..faces.len() {
+        let root = uv_leader(mut groups, i)
+        if remap[root] == std.u64.MAX {
+            remap[root] = islands.len()
+            islands.push(UvIsland { first: i, lo: faces[i].lo, hi: faces[i].hi })
+        }
+        let id = remap[root]
+        faces[i].chart = id
+        islands[id].collect(faces[i])
+    }
+    (move islands, move seams)
+}

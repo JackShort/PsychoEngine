@@ -1,0 +1,91 @@
+/// A window with a dark room behind it can become part of an opaque wrap.
+/// A free-standing pane stays transparent and keeps its own geometry.
+namespace pe_modeler
+
+priv struct LevelBehind {
+    scene:kernel.finish.Scene
+    source:Vec<u64>
+    lift:f32
+}
+
+priv fn level_clear(p:MeshPiece)->bool {
+    let .Some(f)=p.finish else {return false}
+    f.cutoff<=0.0f32 && f.material_ref is .None && f.wind is .None && p.tress is .None &&
+    f.layer_map is .None && (f.blend || f.shading is .Some(s) && s.transmission()>0.0f32)
+}
+
+priv fn level_behind(set:MeshSet,mesh:BakeSurface)->LevelBehind {
+    let solid=[level_open(p,false) for p in set.pieces]
+    let from=Vec.new<u64>()
+    for i in 0..mesh.faces.len() {if solid[mesh.faces[i].piece] {from.push(i)}}
+    let scene=kernel.finish.Scene.new([mesh.corners[i] for i in from])
+    LevelBehind{scene:move scene,source:move from,lift:mesh.size*1.0e-5f32}
+}
+
+priv fn level_sky(behind:LevelBehind,p:Vec3,n:Vec3)->f32 {
+    let (a,b)=kernel.any_orthonormal_pair(kernel.single.wide(n))
+    let (s,c)=pe_math.libm_sin_cos(bake_phase(0,11).to_f64())
+    let u=kernel.single.of(a*c+b*s)
+    let v=kernel.single.of(b*c-a*s)
+    let from=p+n*behind.lift
+    let far=behind.lift*1.0e9f32
+    let shut=0.0f32
+    for i in 0..24 {
+        let r=std.f32.sqrt((i.to_f32()+0.5f32)/24.0f32)
+        let (y,x)=pe_math.libm_sin_cos((i.to_f32()*2.3999632f32).to_f64())
+        let way=u*(r*x.to_f32())+v*(r*y.to_f32())+n*kernel.single.max(0.02f32,std.f32.sqrt(1.0f32-r*r))
+        let near=1.0f32-behind.scene.reach(from,way,far)/far
+        shut+=std.f32.sqrt(kernel.single.max(near,0.0f32))
+    }
+    1.0f32-shut/24.0f32
+}
+
+priv fn level_panes(high:MeshSet,middle:bool)->Vec<bool> {
+    let clear=[level_clear(p) && !(middle && !p.morphs.is_empty()) for p in high.pieces]
+    if !clear.contains(true) {return clear}
+    let mesh=bake_surface(high)
+    let behind=level_behind(high,mesh)
+    let all=Vec.filled<f64>(clear.len(),0.0)
+    let backed=Vec.filled<f64>(clear.len(),0.0)
+    for i in 0..mesh.faces.len() {
+        let face=mesh.faces[i]
+        let k=face.piece
+        if !clear[k] {continue}
+        let t=mesh.corners[i]
+        let p=(t[0]+t[1]+t[2])*(1.0f32/3.0f32)
+        if level_sky(behind,p,face.normal)<=0.5f32 {continue}
+        let area=tri_cross(level_face(high.pieces[k],face.tri)).length()
+        all[k]+=area
+        backed[k]+=area*(1.0f32-level_sky(behind,p,-face.normal)).to_f64()
+    }
+    [all[i]>0.0 && backed[i]>=0.7*all[i] for i in 0..clear.len()]
+}
+
+priv fn level_glazed(high:MeshSet,mesh:BakeSurface,behind:LevelBehind,hit:BakeFound,
+                     tiles:[art.MaterialTile],mut paint:BakePaint) {
+    let target=mesh.faces[hit.face]
+    let .Some(f)=high.pieces[target.piece].finish else {return}
+    let transmission=if f.shading is .Some(s) {s.transmission()} else {0.0f32}
+    let through=kernel.single.max(transmission,if f.blend {1.0f32-f.color[3]} else {0.0f32})
+    if through<=0.0f32 {return}
+    let color=Vec3.ZERO
+    let glow=Vec3.ZERO
+    let n=target.normal
+    if behind.scene.first(hit.place-n*behind.lift,-n,std.f32.INFINITY,|_i:u32,_front:bool|->bool{true}) is .Some(found) {
+        let i=behind.source[found.triangle.to_u64()]
+        let face=mesh.faces[i]
+        let at=Vec3.new(1.0f32-found.at[0]-found.at[1],found.at[0],found.at[1])
+        let own=bake_paint(high.pieces[face.piece],face.tri,at,tiles)
+        let t=mesh.corners[i]
+        let p=t[0]*at.x+t[1]*at.y+t[2]*at.z
+        let open=level_sky(behind,p,if Vec3.dot(n,face.normal)<0.0f32 {-face.normal} else {face.normal})
+        let tint=if f.blend {Vec3.ONE} else {paint.color}
+        color=own.color*tint*open
+        glow=own.glow*tint
+    }
+    let solid=if transmission>0.0f32 && f.shading is .Some(s) {1.0f32-kernel.single.share(s.weight)} else {1.0f32-through}
+    paint.color=paint.color*solid+color*through
+    paint.glow=paint.glow*(1.0f32-through)+glow*through
+    paint.metal*=1.0f32-through
+    paint.alpha=1.0f32
+}

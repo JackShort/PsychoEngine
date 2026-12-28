@@ -909,6 +909,25 @@ pub struct WorldHooks<S> {
     pub migrate: Option<fn(move std.json.Value, u32) -> S>
 }
 
+/// In a mixed game the host runs the JSON rules against the same pre-commit
+/// world as typed drivers. Keep their state in the same checkpoint as the drivers.
+pub struct JsonRoot { pub state: str }
+
+pub fn JsonRoot.enter(mut root: JsonRoot, move l: Lent) -> i64 {
+    let mode = l.call.mode
+    if mode == MODE_MAKE || mode == MODE_MOVE {
+        let state = l.data_text(l.call.state)
+        if !state.is_empty() && (try std.json.Value.parse(state)) is .Err(_) {
+            return refuse(l, "invalid JSON world state")
+        }
+        root.state = if state.is_empty() { "{}" } else { state.clone() }
+        return 1i64
+    }
+    if mode == MODE_DROP { root.state = "{}"; return 1i64 }
+    if mode == MODE_GIVE { return give(l, root.state, []) }
+    refuse(l, "the host must dispatch the standalone JSON rules")
+}
+
 /// Give the state and the streams of an instance to the engine. The names of streams come in order.
 priv fn give(l: Lent, state: str, streams: Vec<Stream>) -> i64 {
     let order: Vec<u64> = [i for i in 0u64..streams.len()]
@@ -1257,9 +1276,9 @@ priv fn run_owners_for<S: std.Storable, P: std.Storable>(mut own: Vec<Own<S, P>>
 /// Note which hook of the speaker runs.
 @inline
 priv fn Frame.mark(mut f: Frame, hook: u32) {
-    if f.l.now.len() < 2u64 || f.fault.len() > 0u64 { return }
-    f.l.now[0] = f.at
-    f.l.now[1] = hook
+    if f.fault.len() > 0u64 { return }
+    let mark = f.l.mark
+    mark(f.l.desk, f.at, hook)
 }
 priv fn Frame.accepts(f: Frame, hook: u32) -> bool { f.l.call.flags & CALL_HOOKS == 0u32 || f.l.call.hooks & hook != 0u32 }
 
@@ -1877,7 +1896,7 @@ pub fn Id.none() -> Id { Id { index: NONE, generation: 0u32 } }
 pub fn Id.is_none(id: Id) -> bool { id.index == NONE }
 
 /// A part of a list, from the first to before the last.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct Span {
     pub from: u32
     pub to: u32
@@ -1895,7 +1914,7 @@ pub const ACTOR_BODY: u32 = 4u32
 pub const ACTOR_LIGHT: u32 = 8u32
 pub const ACTOR_EMITTER: u32 = 16u32
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct ActorRow {
     pub name: u32
     /// Its name in the scene.
@@ -1915,7 +1934,7 @@ pub struct ActorRow {
     pub components: Span
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct Pose {
     pub translation: [f32; 3]
     pub rotation: [f32; 4]
@@ -1926,7 +1945,7 @@ pub fn Pose.identity() -> Pose {
     Pose { translation: [0.0f32, 0.0f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], scale: [1.0f32, 1.0f32, 1.0f32] }
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct Body {
     pub velocity: [f32; 3]
     pub angular_velocity: [f32; 3]
@@ -1943,7 +1962,7 @@ pub fn Body.none() -> Body {
     Body { velocity: zero, angular_velocity: zero, mass: 0.0f32, enabled: false, sleeping: false, grounded: false, support: NONE }
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct Look {
     pub tint: [f32; 3]
     pub emission: f32
@@ -1993,7 +2012,7 @@ pub const CALL_HOOKS: u32 = 16u32
 /// stopped where it is then, so that the line can be told.
 pub const CALL_ALONE: u32 = 32u32
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct CallRow {
     pub mode: u32
     /// 0 is the world script. Behaviors follow in the order of their names.
@@ -2043,7 +2062,7 @@ pub const OWNER_SCHEDULED: u32 = 8u32
 pub const OWNER_DECIDES: u32 = 16u32
 
 /// One instance of a behavior on an actor, or the world.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct OwnerRow {
     /// `actor/binding`, or `world`.
     pub name: u32
@@ -2068,7 +2087,7 @@ pub struct OwnerRow {
 }
 
 /// A timer that ran out. [[Frame.is]] compares its key, and [[Frame.data]] reads what it carries.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct Timer {
     pub key: u32
     pub due: u32
@@ -2076,7 +2095,7 @@ pub struct Timer {
     pub data: Span
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct Message {
     pub name: u32
     /// `actor/binding`, or `world`.
@@ -2089,7 +2108,7 @@ pub struct Message {
 }
 
 /// A marker of a clip that was passed, or an event of a sequence.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct Note { pub data: Span }
 
 pub const PHASE_BEGIN: u32 = 0u32
@@ -2097,7 +2116,7 @@ pub const PHASE_STAY: u32 = 1u32
 pub const PHASE_END: u32 = 2u32
 
 /// Two bodies that touch. For a behavior `me` is its own actor. For the world script it is the first of both.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct Contact {
     pub me: Id
     /// None if no script knows it. Its name stands in `other_name` then.
@@ -2122,7 +2141,7 @@ pub struct Contact {
 }
 
 /// A value as JSON that few scripts read, by what it is and its name.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct ValueRow {
     pub area: u32
     pub key: u32
@@ -2155,7 +2174,7 @@ pub const CONTROL_RELEASED: u32 = 4u32
 pub const CONTROL_TIMED: u32 = 8u32
 
 /// A control of the game and what a player does with it.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct ControlRow {
     pub name: u32
     pub seat: u32
@@ -2165,7 +2184,7 @@ pub struct ControlRow {
     pub flags: u32
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct PoolRow {
     pub name: u32
     /// Actors in `links` that can be spawned, in the order in which they are given out.
@@ -2173,7 +2192,7 @@ pub struct PoolRow {
 }
 
 /// A method of a plugin of the engine.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct MethodRow {
     pub plugin: u32
     pub name: u32
@@ -2182,7 +2201,7 @@ pub struct MethodRow {
 }
 
 /// What a script asks for. A command that needs several rows gives all of them the same number in `call`.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct CommandRow {
     pub op: u32
     /// What an actor's row sets, or which output a value goes to.
@@ -2282,7 +2301,7 @@ pub const ASK_REST: u32 = 6u32
 /// A byte of a text. A frame lends its texts as rows of these. With plain bytes the compiler would have to
 /// assume that a call which may write to the frame keeps the text of its argument in there, and would refuse
 /// a text that is put together right in the call.
-@derive(Copy, Eq, Show, std.Pod)
+@derive(Copy, Eq, Show, std.Pod, std.Json)
 @repr(C)
 pub struct Letter { pub byte: u8 }
 
@@ -2322,37 +2341,37 @@ pub struct Lent {
     pub methods: [MethodRow]
     /// Where the scripts are: the place of the owner in `owners` and the hook, or 0 for a step. A script that
     /// stops halfway cannot say it any more.
-    pub now: [u32]
+    pub mark: fn(u64, u32, u32) -> ()
     pub data: [Letter]
-    /// Where the engine's side of the call is, for the two functions below.
+    /// Where the engine's side of the call is, for the functions below.
     pub desk: u64
     pub ask: fn(u64, u32, [u8], mut [u8]) -> i64
     pub take: fn(u64, [CommandRow], [u8]) -> bool
 }
 
-/// Lists for a [[Lent]] without rows. A library that gets the address of the engine's rows starts with it and
-/// puts those in its place. Hooks take a frame that they may write to, and the compiler asks that whatever such
-/// a frame holds comes from a list that may be written.
+/// Lists for a [[Lent]] without rows.
+@derive(std.Json)
 pub struct Blank {
-    texts: Vec<Letter>, words: Vec<Span>, index: Vec<u32>, holders: Vec<u32>, actors: Vec<ActorRow>, poses: Vec<Pose>, bodies: Vec<Body>
-    looks: Vec<Look>, links: Vec<u32>, order: Vec<u32>, owners: Vec<OwnerRow>, due: Vec<Timer>, messages: Vec<Message>, contacts: Vec<Contact>
-    values: Vec<ValueRow>, notes: Vec<ValueRow>, controls: Vec<ControlRow>, pools: Vec<PoolRow>, methods: Vec<MethodRow>, now: Vec<u32>, data: Vec<Letter>
+    pub texts: Vec<Letter>, pub words: Vec<Span>, pub index: Vec<u32>, pub holders: Vec<u32>, pub actors: Vec<ActorRow>, pub poses: Vec<Pose>, pub bodies: Vec<Body>
+    pub looks: Vec<Look>, pub links: Vec<u32>, pub order: Vec<u32>, pub owners: Vec<OwnerRow>, pub due: Vec<Timer>, pub messages: Vec<Message>, pub contacts: Vec<Contact>
+    pub values: Vec<ValueRow>, pub notes: Vec<ValueRow>, pub controls: Vec<ControlRow>, pub pools: Vec<PoolRow>, pub methods: Vec<MethodRow>, pub data: Vec<Letter>
 }
 pub fn Blank.new() -> Blank {
     Blank {
         texts: [], words: [], index: [], holders: [], actors: [], poses: [], bodies: [], looks: [], links: [], order: [], owners: [], due: [], messages: []
-        contacts: [], values: [], notes: [], controls: [], pools: [], methods: [], now: [], data: []
+        contacts: [], values: [], notes: [], controls: [], pools: [], methods: [], data: []
     }
 }
-pub fn Lent.blank(mut b: Blank) -> Lent {
+pub fn Lent.blank(b: Blank) -> Lent {
     Lent {
         call: CallRow.new(0u32), shape: 0u64, texts: b.texts, words: b.words, index: b.index, holders: b.holders, actors: b.actors, poses: b.poses
         bodies: b.bodies, looks: b.looks, links: b.links, order: b.order, owners: b.owners, due: b.due, messages: b.messages, contacts: b.contacts
-        values: b.values, notes: b.notes, controls: b.controls, pools: b.pools, methods: b.methods, now: b.now, data: b.data, desk: 0u64, ask: ask_nobody, take: take_nothing
+        values: b.values, notes: b.notes, controls: b.controls, pools: b.pools, methods: b.methods, mark: mark_nobody, data: b.data, desk: 0u64, ask: ask_nobody, take: take_nothing
     }
 }
-fn ask_nobody(_desk: u64, _kind: u32, _question: [u8], mut _answer: [u8]) -> i64 { -1i64 }
-fn take_nothing(_desk: u64, _rows: [CommandRow], _data: [u8]) -> bool { false }
+pub fn mark_nobody(_desk: u64, _at: u32, _hook: u32) {}
+pub fn ask_nobody(_desk: u64, _kind: u32, _question: [u8], mut _answer: [u8]) -> i64 { -1i64 }
+pub fn take_nothing(_desk: u64, _rows: [CommandRow], _data: [u8]) -> bool { false }
 
 /// Changes with any row that both sides share.
 pub fn shape() -> u64 {
@@ -2377,6 +2396,340 @@ pub fn hash_text(b: [u8]) -> u64 {
     let h = 14695981039346656037u64
     for c in b { h = std.u64.wrapping_mul(h ^ c.to_u64(), 1099511628211u64) }
     h ^ (h >> 29)
+}
+"#
+
+priv const PLAY_TRANSPORT: str = r#"/// A bounded call across two freestanding Wasm instances. Function pointers and
+/// borrowed slices never cross the boundary. The guest receives the rows of just
+/// one call, the states of its owners and the answers to any synchronous reads.
+/// Repeating a call after a read starts from the same states and random streams.
+/// Only the completed call hands commands back to the host's normal validator.
+namespace pe
+
+@derive(std.Json)
+pub struct WireState {
+    pub module: u32
+    pub slot: u32
+    pub state: str
+    pub params: str
+    pub streams: str
+}
+
+@derive(std.Json)
+priv struct WireQuestion {
+    kind: u32
+    data: Vec<u8>
+    capacity: u64
+}
+
+@derive(std.Json)
+priv struct WireAnswer {
+    code: i64
+    data: Vec<u8>
+}
+
+@derive(std.Json)
+priv struct WireCall {
+    call: CallRow
+    rows: Blank
+    owners: Vec<WireState>
+    answers: Vec<WireAnswer>
+}
+
+@derive(std.Json)
+priv struct WireReply {
+    code: i64
+    rows: Vec<CommandRow>
+    data: Vec<u8>
+    owners: Vec<WireState>
+    ask: Option<WireQuestion>
+    at: u32
+    hook: u32
+}
+
+priv fn WireReply.empty() -> WireReply {
+    WireReply { code: 1i64, rows: [], data: [], owners: [], ask: .None, at: 0u32, hook: 0u32 }
+}
+
+priv fn WireReply.failure(why: str) -> str {
+    let b: [u8] = why
+    let r = WireReply.empty()
+    r.code = -1i64
+    r.data = b.to_vec()
+    std.json.encode(r)
+}
+
+priv struct GuestDesk {
+    out: WireReply
+    answers: Vec<WireAnswer>
+    used: u64
+}
+
+priv fn guest_mark(handle: u64, at: u32, hook: u32) {
+    let _ = std.hot.try_with_box_mut<GuestDesk, bool>(handle, { mut d: GuestDesk =>
+        d.out.at = at
+        d.out.hook = hook
+        true
+    })
+}
+
+priv fn guest_take(handle: u64, rows: [CommandRow], data: [u8]) -> bool {
+    let .Some(d) = std.hot.try_box_take<GuestDesk>(handle) else { return false }
+    d.out.rows = rows.to_vec()
+    d.out.data = data.to_vec()
+    std.hot.box_put<GuestDesk>(handle, move d)
+    true
+}
+
+priv fn guest_ask(handle: u64, kind: u32, question: [u8], mut answer: [u8]) -> i64 {
+    let .Some(d) = std.hot.try_box_take<GuestDesk>(handle) else { return -1i64 }
+    defer { std.hot.box_put<GuestDesk>(handle, move d) }
+    if d.used == d.answers.len() {
+        if d.out.ask is .None {
+            d.out.ask = .Some(WireQuestion { kind, data: question.to_vec(), capacity: answer.len() })
+        }
+        return -1i64
+    }
+    let i = d.used
+    d.used += 1u64
+    let a = d.answers[i]
+    if a.data.len() != answer.len() { return -1i64 }
+    for j in 0u64..a.data.len() { answer[j] = a.data[j] }
+    a.code
+}
+
+priv fn guest_call<G: Game>(mut game: G, call: CallRow, mut rows: Blank, move answers: Vec<WireAnswer>) -> WireReply {
+    let handle = std.hot.box_new<GuestDesk>(GuestDesk { out: WireReply.empty(), answers, used: 0u64 })
+    let l = Lent {
+        call, shape: shape(), desk: handle, mark: guest_mark, ask: guest_ask, take: guest_take
+        texts: rows.texts.slice_mut(0u64, rows.texts.len())
+        words: rows.words.slice_mut(0u64, rows.words.len())
+        index: rows.index.slice_mut(0u64, rows.index.len())
+        holders: rows.holders.slice_mut(0u64, rows.holders.len())
+        actors: rows.actors.slice_mut(0u64, rows.actors.len())
+        poses: rows.poses.slice_mut(0u64, rows.poses.len())
+        bodies: rows.bodies.slice_mut(0u64, rows.bodies.len())
+        looks: rows.looks.slice_mut(0u64, rows.looks.len())
+        links: rows.links.slice_mut(0u64, rows.links.len())
+        order: rows.order.slice_mut(0u64, rows.order.len())
+        owners: rows.owners.slice_mut(0u64, rows.owners.len())
+        due: rows.due.slice_mut(0u64, rows.due.len())
+        messages: rows.messages.slice_mut(0u64, rows.messages.len())
+        contacts: rows.contacts.slice_mut(0u64, rows.contacts.len())
+        values: rows.values.slice_mut(0u64, rows.values.len())
+        notes: rows.notes.slice_mut(0u64, rows.notes.len())
+        controls: rows.controls.slice_mut(0u64, rows.controls.len())
+        pools: rows.pools.slice_mut(0u64, rows.pools.len())
+        methods: rows.methods.slice_mut(0u64, rows.methods.len())
+        data: rows.data.slice_mut(0u64, rows.data.len())
+    }
+    let code = game.enter(move l)
+    let d = std.hot.box_into_inner<GuestDesk>(handle)
+    d.out.code = code
+    move d.out
+}
+
+priv fn Blank.keep_text(mut b: Blank, value: str) -> Span {
+    let start = b.data.len().to_u32()
+    put_letters(mut b.data, value)
+    Span { from: start, to: b.data.len().to_u32() }
+}
+
+/// Run a request with a fresh copy of the generated scripts. The next request
+/// is independent of that copy, so a failed tick cannot leave partial state.
+pub fn wire_invoke<G: Game>(mut game: G, message: str) -> str {
+    let packet = match try std.json.decode<WireCall>(message) {
+        .Ok(v) => move v
+        .Err(e) => return WireReply.failure("invalid game call: ${e.format()}")
+    }
+    for i in 0u64..packet.owners.len() {
+        let state = packet.owners[i]
+        let rows = Blank.new()
+        let call = CallRow.new(MODE_MAKE)
+        call.module = state.module
+        call.slot = state.slot
+        call.state = rows.keep_text(state.state)
+        call.params = rows.keep_text(state.params)
+        call.streams = rows.keep_text(state.streams)
+        let made = guest_call(mut game, call, mut rows, [])
+        if made.code < 0i64 { return std.json.encode(made) }
+    }
+    let result = guest_call(mut game, packet.call, mut packet.rows, move packet.answers)
+    if result.code < 0i64 || result.ask is .Some(_) { return std.json.encode(result) }
+    // A transfer has no prior owner in the candidate program. Read back
+    // the state actually accepted (or transformed) by the new module.
+    if packet.call.mode == MODE_MOVE {
+        packet.owners.push(WireState {
+            module: packet.call.module, slot: packet.call.slot, state: "", streams: ""
+            params: ""
+        })
+    }
+    for i in 0u64..packet.owners.len() {
+        let state = packet.owners[i]
+        let rows = Blank.new()
+        let call = CallRow.new(MODE_GIVE)
+        call.module = state.module
+        call.slot = state.slot
+        let answer = guest_call(mut game, call, mut rows, [])
+        if answer.code < 0i64 { return std.json.encode(answer) }
+        if answer.rows.len() != 1u64 { return WireReply.failure("script did not return its state") }
+        let row = answer.rows[0]
+        let b = answer.data.view_of()
+        result.owners.push(WireState {
+            module: state.module, slot: state.slot, params: state.params.clone()
+            state: std.text.from_utf8_lossy(b[row.key.from.to_u64()..row.key.to.to_u64()])
+            streams: std.text.from_utf8_lossy(b[row.data.from.to_u64()..row.data.to.to_u64()])
+        })
+    }
+    std.json.encode(result)
+}
+
+/// Pending work for one script tick. All responses are local to this transaction.
+/// A failed tick discards the transaction. The caller supplies one response at a time.
+pub struct WireExchange {
+    pending: str
+    replies: Vec<WireReply>
+    cursor: u64
+}
+
+pub fn WireExchange.new() -> WireExchange { WireExchange { pending: "", replies: [], cursor: 0u64 } }
+
+pub fn WireExchange.begin(mut x: WireExchange) {
+    x.pending = ""
+    x.cursor = 0u64
+}
+
+pub fn WireExchange.request(x: WireExchange) -> str { x.pending.clone() }
+
+pub fn WireExchange.answer(mut x: WireExchange, text: str) -> Result<(), str> {
+    if x.pending.is_empty() { return .Err("no pending game call") }
+    let reply = match try std.json.decode<WireReply>(text) {
+        .Ok(r) => move r
+        .Err(e) => return .Err("invalid game reply: ${e.format()}")
+    }
+    x.replies.push(move reply)
+    x.pending = ""
+    .Ok(())
+}
+
+pub struct WireProgram {
+    bridge: u64
+    about: str
+    initial: str
+    states: Vec<WireState>
+    kept: Vec<Option<Vec<WireState>>>
+}
+
+pub fn WireProgram.new(bridge: u64, about: str, initial: str) -> WireProgram {
+    WireProgram { bridge, about: about.clone(), initial: initial.clone(), states: [], kept: [] }
+}
+
+priv fn WireProgram.find(p: WireProgram, module: u32, slot: u32) -> Option<u64> {
+    for i in 0u64..p.states.len() {
+        if p.states[i].module == module && p.states[i].slot == slot { return .Some(i) }
+    }
+    .None
+}
+
+priv fn WireProgram.put(mut p: WireProgram, move state: WireState) {
+    if p.find(state.module, state.slot) is .Some(i) { p.states[i] = move state }
+    else { p.states.push(move state) }
+}
+
+priv fn capture_rows(l: Lent) -> Blank {
+    Blank {
+        texts: l.texts.to_vec(), words: l.words.to_vec(), index: l.index.to_vec(), holders: l.holders.to_vec()
+        actors: l.actors.to_vec(), poses: l.poses.to_vec(), bodies: l.bodies.to_vec(), looks: l.looks.to_vec()
+        links: l.links.to_vec(), order: l.order.to_vec(), owners: l.owners.to_vec(), due: l.due.to_vec()
+        messages: l.messages.to_vec(), contacts: l.contacts.to_vec(), values: l.values.to_vec(), notes: l.notes.to_vec()
+        controls: l.controls.to_vec(), pools: l.pools.to_vec(), methods: l.methods.to_vec(), data: l.data.to_vec()
+    }
+}
+
+priv fn WireProgram.dispatch(mut p: WireProgram, l: Lent) -> i64 {
+    let .Some(x) = std.hot.try_box_take<WireExchange>(p.bridge) else { return refuse(l, "no live script exchange") }
+    defer { std.hot.box_put<WireExchange>(p.bridge, move x) }
+    let answers = Vec.new<WireAnswer>()
+    while x.cursor < x.replies.len() {
+        let at = x.cursor
+        x.cursor += 1u64
+        let out = x.replies[at]
+        if out.ask is .Some(q) {
+            let ask = l.ask
+            if q.capacity > 64u64 * 1024u64 * 1024u64 { return refuse(l, "script answer exceeds capacity") }
+            let bytes = Vec.filled<u8>(q.capacity, 0u8)
+            let code = ask(l.desk, q.kind, q.data.view_of(), mut bytes.slice_mut(0u64, q.capacity))
+            answers.push(WireAnswer { code, data: move bytes })
+            continue
+        }
+        let mark = l.mark
+        mark(l.desk, out.at, out.hook)
+        if out.code >= 0i64 {
+            for i in 0u64..out.owners.len() {
+                let owner = out.owners[i].clone()
+                if l.call.mode == MODE_MOVE { owner.params = l.data_text(l.call.params) }
+                p.put(move owner)
+            }
+        }
+        let take = l.take
+        if !take(l.desk, out.rows.view_of(), out.data.view_of()) { return -1i64 }
+        return out.code
+    }
+    let owners = Vec.new<WireState>()
+    let count = if l.call.mode == MODE_MOVE { 0u64 } else { l.owners.len() }
+    for i in 0u64..count {
+        let .Some(at) = p.find(l.call.module, l.owners[i].slot) else { return refuse(l, "script owner has no state") }
+        owners.push(p.states[at].clone())
+    }
+    let packet = WireCall { call: l.call, rows: capture_rows(l), owners, answers }
+    x.pending = std.json.encode(packet)
+    -1i64
+}
+
+impl Program for WireProgram {
+    fn enter(mut p: WireProgram, move l: Lent) -> i64 {
+        let c = l.call
+        let take = l.take
+        if c.mode == MODE_ABOUT { return if take(l.desk, [], p.about) { 1i64 } else { -1i64 } }
+        if c.mode == MODE_MAKE {
+            let state = l.data_text(c.state)
+            p.put(WireState {
+                module: c.module, slot: c.slot
+                state: if c.module == 0u32 && state.is_empty() { p.initial.clone() } else { state.clone() }
+                params: l.data_text(c.params)
+                streams: l.data_text(c.streams)
+            })
+            return 1i64
+        }
+        if c.mode == MODE_DROP {
+            if p.find(c.module, c.slot) is .Some(i) { let _ = try p.states.remove(i) }
+            return 1i64
+        }
+        if c.mode == MODE_GIVE {
+            let .Some(i) = p.find(c.module, c.slot) else { return refuse(l, "missing script owner") }
+            let owner = p.states[i]
+            let row = row_of(OP_PUT, 0u32, 0u32)
+            row.key = Span { from: 0u32, to: owner.state.len().to_u32() }
+            let data = "${owner.state}${owner.streams}"
+            row.data = Span { from: row.key.to, to: data.len().to_u32() }
+            return if take(l.desk, [row], data) { 1i64 } else { -1i64 }
+        }
+        if c.mode == MODE_WHERE { return -1i64 }
+        p.dispatch(l)
+    }
+    fn stopped(_p: WireProgram) -> str { "" }
+    fn keep(mut p: WireProgram) -> u64 {
+        let slot = p.kept.len()
+        p.kept.push(.Some(p.states.clone()))
+        slot
+    }
+    fn back(mut p: WireProgram, kept: u64) -> bool {
+        if kept >= p.kept.len() { return false }
+        if p.kept[kept] is .Some(v) { p.states = v.clone(); return true }
+        false
+    }
+    fn forget(mut p: WireProgram, kept: u64) { if kept < p.kept.len() { p.kept[kept] = .None } }
+    fn close(mut p: WireProgram) { p.states.clear(); p.kept.clear() }
 }
 "#
 
@@ -2421,18 +2774,59 @@ pub const FIELD_CENTER_OF_MASS: u32 = 33u32
 pub const FIELD_MASS_PROPERTIES: u32 = 34u32
 pub const FIELD_SECTION_MASK: u32 = 35u32
 pub const FIELD_FRAME: u32 = 36u32
-pub const FIELD_COUNT: u32 = 37u32
+pub const FIELD_BILLBOARD: u32 = 37u32
+pub const FIELD_COUNT: u32 = 38u32
 
 /// The name of a field, as the project's files write it.
 pub fn field_name(field: u32) -> str {
-    let names: [str; 37] = ["translation", "rotation", "scale", "snap", "flight", "clip", "seconds", "animation", "visible", "opacity"
+    let names: [str; 38] = ["translation", "rotation", "scale", "snap", "flight", "clip", "seconds", "animation", "visible", "opacity"
         , "sortOffset", "tint", "emission", "roughness", "metallic", "wetness", "wetnessDirect", "layerBlend", "layerBlendOffset"
         , "materials", "light", "emitter", "enabled", "velocity", "angularVelocity", "impulse", "force", "torque", "actions", "navigate"
-        , "mass", "inertia", "inertiaOrientation", "centerOfMass", "massProperties", "sectionMask", "frame"]
+        , "mass", "inertia", "inertiaOrientation", "centerOfMass", "massProperties", "sectionMask", "frame", "billboard"]
     if field < FIELD_COUNT { names[field.to_u64()].clone() } else { "" }
 }
 pub fn field_of(name: str) -> Option<u32> {
-    for i in 0u32..FIELD_COUNT { if field_name(i) == name { break .Some(i) } } else { .None }
+    match name {
+        "translation" => .Some(FIELD_TRANSLATION)
+        "rotation" => .Some(FIELD_ROTATION)
+        "scale" => .Some(FIELD_SCALE)
+        "snap" => .Some(FIELD_SNAP)
+        "flight" => .Some(FIELD_FLIGHT)
+        "clip" => .Some(FIELD_CLIP)
+        "seconds" => .Some(FIELD_SECONDS)
+        "animation" => .Some(FIELD_ANIMATION)
+        "visible" => .Some(FIELD_VISIBLE)
+        "opacity" => .Some(FIELD_OPACITY)
+        "sortOffset" => .Some(FIELD_SORT_OFFSET)
+        "tint" => .Some(FIELD_TINT)
+        "emission" => .Some(FIELD_EMISSION)
+        "roughness" => .Some(FIELD_ROUGHNESS)
+        "metallic" => .Some(FIELD_METALLIC)
+        "wetness" => .Some(FIELD_WETNESS)
+        "wetnessDirect" => .Some(FIELD_WETNESS_DIRECT)
+        "layerBlend" => .Some(FIELD_LAYER_BLEND)
+        "layerBlendOffset" => .Some(FIELD_LAYER_BLEND_OFFSET)
+        "materials" => .Some(FIELD_MATERIALS)
+        "light" => .Some(FIELD_LIGHT)
+        "emitter" => .Some(FIELD_EMITTER)
+        "enabled" => .Some(FIELD_ENABLED)
+        "velocity" => .Some(FIELD_VELOCITY)
+        "angularVelocity" => .Some(FIELD_ANGULAR_VELOCITY)
+        "impulse" => .Some(FIELD_IMPULSE)
+        "force" => .Some(FIELD_FORCE)
+        "torque" => .Some(FIELD_TORQUE)
+        "actions" => .Some(FIELD_ACTIONS)
+        "navigate" => .Some(FIELD_NAVIGATE)
+        "mass" => .Some(FIELD_MASS)
+        "inertia" => .Some(FIELD_INERTIA)
+        "inertiaOrientation" => .Some(FIELD_INERTIA_ORIENTATION)
+        "centerOfMass" => .Some(FIELD_CENTER_OF_MASS)
+        "massProperties" => .Some(FIELD_MASS_PROPERTIES)
+        "sectionMask" => .Some(FIELD_SECTION_MASK)
+        "frame" => .Some(FIELD_FRAME)
+        "billboard" => .Some(FIELD_BILLBOARD)
+        _ => .None
+    }
 }
 
 /// A value that stands for nothing, for a message or a timer that carries none.
@@ -2592,6 +2986,8 @@ priv fn Frame.set_maybe(mut f: Frame, site: std.Site, id: Id, field: u32, v: Opt
 }
 /// Which sections of its model can be seen, one bit for each. Only the step of the world script may set it, and `frame` too.
 pub fn Frame.set_section_mask<W: Who>(mut f: Frame, who: W, v: u32, @caller site: std.Site) { let id = f.need(site, who); f.set(site, id, FIELD_SECTION_MASK, ZERO, v, 0u32) }
+pub fn Frame.set_frame<W: Who>(mut f: Frame, who: W, frame: Option<str>, @caller site: std.Site) { let id = f.need(site, who); f.set_text(site, id, FIELD_FRAME, std.json.encode(frame)) }
+pub fn Frame.set_billboard<W: Who, T: std.Json>(mut f: Frame, who: W, billboard: T, @caller site: std.Site) { let id = f.need(site, who); f.set_text(site, id, FIELD_BILLBOARD, std.json.encode(billboard)) }
 pub fn Frame.set_clip<W: Who>(mut f: Frame, who: W, clip: str, @caller site: std.Site) { let id = f.need(site, who); f.set_text(site, id, FIELD_CLIP, std.json.encode(clip)) }
 pub fn Frame.set_seconds<W: Who>(mut f: Frame, who: W, v: f32, @caller site: std.Site) { let id = f.need(site, who); f.set(site, id, FIELD_SECONDS, one(v), 0u32, 0u32) }
 /// Whether its body takes part in the physics.
@@ -2936,12 +3332,13 @@ pub fn Frame.track(mut f: Frame, name: str, value: f64, unit: str) { f.tell(TELL
 "#
 
 /// Every file above with its place in the package.
-pub const PLAY_FILES: [(str, str); 7] = [
+pub const PLAY_FILES: [(str, str); 8] = [
     ("package.blood", PLAY_PACKAGE),
     ("src/asks.blood", PLAY_ASKS),
     ("src/frame.blood", PLAY_FRAME),
     ("src/program.blood", PLAY_PROGRAM),
     ("src/query.blood", PLAY_QUERY),
     ("src/rows.blood", PLAY_ROWS),
+    ("src/transport.blood", PLAY_TRANSPORT),
     ("src/wishes.blood", PLAY_WISHES),
 ]

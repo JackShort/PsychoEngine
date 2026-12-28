@@ -1,6 +1,6 @@
 #!/bin/sh
 # tear/run.sh [FLAGS...]: run Pure-Venom `pe-verify` PBT, exhaustive BFS MBT, concurrent
-# SimPool CAS, fail-first `verify.breaks` mutation gates, and the 19-plugin gauntlet
+# SimPool CAS, fail-first `verify.breaks` mutation gates, and the 15-WorldPlugin + 22-AuthorPlugin gauntlet
 # (zero Cargo / zero Rust!).
 #
 # Examples:
@@ -82,9 +82,10 @@ if [ "$plant_bug" -eq 1 ]; then
   exec python3 -B "$ROOT/scripts/check-faults.py"
 fi
 
-set -- test --release --db "$DB_DIR" packages/pe-verify
 if [ "$list_only" -eq 1 ]; then
-  set -- "$@" --list
+  set -- test --db "$DB_DIR" packages/pe-verify --list
+else
+  set -- test --release --db "$DB_DIR" packages/pe-verify
 fi
 if [ -n "$filter" ]; then
   set -- "$@" -k "$filter"

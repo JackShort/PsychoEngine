@@ -129,15 +129,52 @@ struct Recorder {
     render: Option<w::RenderPass<'static>>,
     compute: Option<w::ComputePass<'static>>,
     encoder: Option<w::CommandEncoder>,
+    capture: Option<crate::timing::FrameCapture>,
+    capture_tried: bool,
 }
 impl Recorder {
     fn encoder(&mut self, c: &Context) -> &mut w::CommandEncoder {
         (self.render, self.compute) = (None, None);
         self.encoder.get_or_insert_with(|| c.device.create_command_encoder(&Default::default()))
     }
-    fn finish(&mut self) -> Option<w::CommandBuffer> {
+    fn auto_time<'a>(&mut self, c: &'a Context, recording: bool, name: &str) -> Option<(&'a w::QuerySet, Option<u32>, Option<u32>)> {
+        if recording || name.is_empty() {
+            return None;
+        }
+        let timing = c.timing.as_ref()?;
+        if !self.capture_tried {
+            self.capture_tried = true;
+            self.capture = timing.try_begin();
+        }
+        let cap = self.capture.as_mut()?;
+        let (a, b) = timing.record_pass(cap, name)?;
+        Some((&timing.queries, a, b))
+    }
+    fn finish(&mut self, c: &Context) -> (Option<w::CommandBuffer>, Option<crate::timing::FrameCapture>) {
         (self.render, self.compute) = (None, None);
-        self.encoder.take().map(|e| e.finish())
+        self.capture_tried = false;
+        let cap = self.capture.take();
+        match self.encoder.take() {
+            Some(mut encoder) => {
+                let resolved = match (&c.timing, cap) {
+                    (Some(timing), Some(cap)) => timing.resolve(cap, &mut encoder),
+                    _ => None,
+                };
+                (Some(encoder.finish()), resolved)
+            }
+            None => {
+                if let (Some(timing), Some(cap)) = (&c.timing, cap) {
+                    timing.cancel(cap);
+                }
+                (None, None)
+            }
+        }
+    }
+    fn cancel_capture(&mut self, c: &Context) {
+        self.capture_tried = false;
+        if let (Some(timing), Some(cap)) = (&c.timing, self.capture.take()) {
+            timing.cancel(cap);
+        }
     }
 }
 
@@ -156,15 +193,21 @@ struct Run<'a> {
 pub fn execute(c: &Context, commands: &[u32], payload: &[u8], report: &mut Report) -> Step<u64> {
     c.errors.lock().unwrap().start();
     let mut run = Run { c, report, list: Recorder::default(), waiting: vec![], recording: false, last_submission: 0 };
-    run.all(commands, payload)?;
+    let res = run.all(commands, payload);
+    run.list.cancel_capture(c);
+    res?;
     Ok(run.last_submission)
 }
 
 /// Make one command list. Several threads can do this at the same time.
 pub fn record(c: &Context, commands: &[u32], payload: &[u8], report: &mut Report) -> Step<Option<w::CommandBuffer>> {
     let mut run = Run { c, report, list: Recorder::default(), waiting: vec![], recording: true, last_submission: 0 };
-    run.all(commands, payload)?;
-    let list = c.checked(|| run.list.finish());
+    let res = run.all(commands, payload);
+    if res.is_err() {
+        run.list.cancel_capture(c);
+        return Err(res.unwrap_err());
+    }
+    let list = c.checked(|| run.list.finish(c).0);
     run.report.validation_errors += u32::from(list.is_none());
     Ok(list.flatten())
 }
@@ -335,7 +378,30 @@ impl Run<'_> {
             }
             5 => {
                 let (id, code, name) = (r.u()?, r.text()?, r.text()?);
-                self.keep(id, c.shader(label(name), code).map(Slot::Module));
+                let swapped = if name == "probe traversal" {
+                    let mut hook = c.ray_probes.lock().unwrap();
+                    if let Some(h) = hook.as_mut() {
+                        h.probe_module_id = Some(id);
+                        Some(h.hw_wgsl.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let base_wgsl = swapped.as_deref().unwrap_or(code);
+                const F32_ALIASES: &str = "alias hp = f32;\nalias hp2 = vec2f;\nalias hp3 = vec3f;\nalias hp4 = vec4f;";
+                const F16_ALIASES: &str = "enable f16;\nalias hp = f16;\nalias hp2 = vec2<f16>;\nalias hp3 = vec3<f16>;\nalias hp4 = vec4<f16>;";
+                let made = if (c.features & (1 << 1)) != 0 && name == "image formation" && base_wgsl.starts_with(F32_ALIASES) {
+                    let f16_wgsl = format!("{F16_ALIASES}{}", &base_wgsl[F32_ALIASES.len()..]);
+                    c.shader(label(name), &f16_wgsl).or_else(|| {
+                        c.errors.lock().unwrap().start();
+                        c.shader(label(name), base_wgsl)
+                    })
+                } else {
+                    c.shader(label(name), base_wgsl)
+                };
+                self.keep(id, made.map(Slot::Module));
             }
             6 => {
                 let id = r.u()?;
@@ -426,7 +492,16 @@ impl Run<'_> {
                 let (id, to, bytes) = (r.u()?, r.u()?, r.bytes()?);
                 let table = slots();
                 let to_buffer = buffer(&table, id);
-                let done = to_buffer.and_then(|b| c.checked(|| c.queue.write_buffer(b, u64::from(to), bytes)));
+                let done = to_buffer.and_then(|b| {
+                    let off = u64::from(to);
+                    let len = bytes.len() as u64;
+                    if b.usage().contains(w::BufferUsages::COPY_DST) && off % 4 == 0 && len % 4 == 0 && off.saturating_add(len) <= b.size() {
+                        c.queue.write_buffer(b, off, bytes);
+                        Some(())
+                    } else {
+                        c.checked(|| c.queue.write_buffer(b, off, bytes))
+                    }
+                });
                 self.upload(id, to_buffer.is_some(), done, |r| &mut r.buffer_writes);
             }
             15 => {
@@ -448,7 +523,11 @@ impl Run<'_> {
             // 64: lists that `record` made, in this order, after what is here already.
             64 => {
                 let n = r.count(2)?;
-                let mut lists: Vec<_> = c.checked(|| self.list.finish()).flatten().into_iter().collect();
+                let (head, cap) = match c.checked(|| self.list.finish(c)) {
+                    Some(pair) => pair,
+                    None => (None, None),
+                };
+                let mut lists: Vec<_> = head.into_iter().collect();
                 let mut kept = c.lists.lock().unwrap();
                 for _ in 0..n {
                     let id = u64::from(r.u()?) | u64::from(r.u()?) << 32;
@@ -458,7 +537,7 @@ impl Run<'_> {
                     }
                 }
                 drop(kept);
-                self.send(lists);
+                self.send(lists, cap);
             }
             35 => {
                 // Every error is counted already, whatever scope a stream opens.
@@ -563,7 +642,21 @@ impl Run<'_> {
             _ => return Err(Stop::Broken),
         };
         let mut trees = Vec::new();
-        let wanted = (0..n).map(|_| many::<5>(r)).collect::<Step<Vec<_>>>()?;
+        let mut wanted = (0..n).map(|_| many::<5>(r)).collect::<Step<Vec<_>>>()?;
+        if kind == 2 && at == 0 {
+            let extra = {
+                let hook = c.ray_probes.lock().unwrap();
+                hook.as_ref().filter(|h| h.probe_pipe_id == Some(owner)).map(|h| (h.tlas_id, h.rows_id))
+            };
+            if let Some((tlas_id, rows_id)) = extra {
+                if !wanted.iter().any(|e| e[0] == 58) {
+                    wanted.push([58, 13, tlas_id, 0, 0]);
+                }
+                if !wanted.iter().any(|e| e[0] == 59) {
+                    wanted.push([59, 1, rows_id, 0, 0]);
+                }
+            }
+        }
         for [_, kind, id, ..] in &wanted {
             if *kind == 13
                 && let Some(Slot::Tlas(t)) = table.get(*id as usize)
@@ -608,6 +701,12 @@ impl Run<'_> {
             })
         });
         drop(table);
+        if made.is_some() && entry == "update_probes" {
+            let mut hook = c.ray_probes.lock().unwrap();
+            if let Some(h) = hook.as_mut() && h.probe_module_id == Some(code) {
+                h.probe_pipe_id = Some(id);
+            }
+        }
         self.keep(id, made.map(Slot::Compute));
     }
 
@@ -730,25 +829,38 @@ impl Run<'_> {
     }
 
     fn submit(&mut self, show: bool) {
-        let list = self.list.finish();
+        let (list, cap) = self.list.finish(self.c);
         if let Some(list) = list {
-            self.send(vec![list]);
+            self.send(vec![list], cap);
+        } else if let (Some(timing), Some(cap)) = (&self.c.timing, cap) {
+            timing.cancel(cap);
         }
         if show && self.c.present() {
             self.report.surfaces_presented += 1;
         }
         self.answer();
     }
-    fn send(&mut self, lists: Vec<w::CommandBuffer>) {
+    fn send(&mut self, lists: Vec<w::CommandBuffer>, cap: Option<crate::timing::FrameCapture>) {
         if lists.is_empty() || self.c.is_lost() {
+            if let (Some(timing), Some(cap)) = (&self.c.timing, cap) {
+                timing.cancel(cap);
+            }
             return;
         }
         match self.c.checked(|| self.c.submit(lists)) {
             Some(id) => {
                 self.last_submission = id;
                 self.report.submits += 1;
+                if let (Some(timing), Some(cap)) = (&self.c.timing, cap) {
+                    timing.map_after_submit(cap);
+                }
             }
-            None => self.refuse(),
+            None => {
+                if let (Some(timing), Some(cap)) = (&self.c.timing, cap) {
+                    timing.cancel(cap);
+                }
+                self.refuse();
+            }
         }
         self.answer();
     }
@@ -763,7 +875,7 @@ impl Run<'_> {
             c.fetch(request, &buffer, from, size);
             if now {
                 let _ = c.device.poll(w::PollType::wait_indefinitely());
-                match c.readbacks.lock().unwrap().get(&request) {
+                match c.readbacks.lock().unwrap().ready.get(&request) {
                     Some(Ok(_)) => self.report.readbacks_completed += 1,
                     _ => self.report.validation_errors += 1,
                 }
@@ -792,6 +904,7 @@ impl Run<'_> {
                     return Ok(());
                 };
                 let load = if clear != 0 { w::LoadOp::Clear(value) } else { w::LoadOp::Load };
+                let auto = self.list.auto_time(c, self.recording, name);
                 let pass = self.list.encoder(c).begin_render_pass(&w::RenderPassDescriptor {
                     label: label(name),
                     color_attachments: &[Some(w::RenderPassColorAttachment { view: color, depth_slice: None, resolve_target: None, ops: w::Operations { load, store: w::StoreOp::Store } })],
@@ -800,6 +913,7 @@ impl Run<'_> {
                         depth_ops: Some(w::Operations { load: if clear_depth != 0 { w::LoadOp::Clear(far) } else { w::LoadOp::Load }, store: w::StoreOp::Store }),
                         stencil_ops: None,
                     }),
+                    timestamp_writes: auto.map(|(query_set, a, b)| w::RenderPassTimestampWrites { query_set, beginning_of_pass_write_index: a, end_of_pass_write_index: b }),
                     ..Default::default()
                 });
                 self.list.render = Some(pass.forget_lifetime());
@@ -809,8 +923,10 @@ impl Run<'_> {
             18 | 45 => {
                 let name = r.text()?;
                 let times = if op == 45 { times(r, slots)? } else { None };
+                let auto = if times.is_none() { self.list.auto_time(c, self.recording, name) } else { None };
+                let chosen = times.or(auto);
                 let timestamp_writes =
-                    times.map(|(query_set, a, b)| w::ComputePassTimestampWrites { query_set, beginning_of_pass_write_index: a, end_of_pass_write_index: b });
+                    chosen.map(|(query_set, a, b)| w::ComputePassTimestampWrites { query_set, beginning_of_pass_write_index: a, end_of_pass_write_index: b });
                 let pass = self.list.encoder(c).begin_compute_pass(&w::ComputePassDescriptor { label: label(name), timestamp_writes });
                 self.list.compute = Some(pass.forget_lifetime());
                 self.report.compute_passes += 1;
@@ -1048,11 +1164,13 @@ impl Run<'_> {
             depth_ops: some(depth_load).map(|how| w::Operations { load: if how == 2 { w::LoadOp::Clear(far) } else { w::LoadOp::Load }, store: store(depth_keeps) }),
             stencil_ops: some(stencil_load).map(|how| w::Operations { load: if how == 2 { w::LoadOp::Clear(stencil_value) } else { w::LoadOp::Load }, store: store(stencil_keeps) }),
         });
+        let auto = if times.is_none() { self.list.auto_time(c, self.recording, name) } else { None };
+        let chosen = times.or(auto);
         let pass = self.list.encoder(c).begin_render_pass(&w::RenderPassDescriptor {
             label: label(name),
             color_attachments: &colors,
             depth_stencil_attachment,
-            timestamp_writes: times.map(|(query_set, a, b)| w::RenderPassTimestampWrites { query_set, beginning_of_pass_write_index: a, end_of_pass_write_index: b }),
+            timestamp_writes: chosen.map(|(query_set, a, b)| w::RenderPassTimestampWrites { query_set, beginning_of_pass_write_index: a, end_of_pass_write_index: b }),
             occlusion_query_set: queries(slots, occlusion),
             multiview_mask: None,
         });

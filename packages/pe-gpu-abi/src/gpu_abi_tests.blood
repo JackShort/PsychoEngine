@@ -50,6 +50,36 @@ test "all_36_opcodes_encode_validate_and_cover_1_through_36" {
     }
 }
 
+test "clip resource retention follows the lease even when the GPU reuses an ID" {
+    let dev = GpuDevice.new(80u32, 45u32, 17u64)
+    let desc = gpu.BufferDesc { size: 256u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST) }
+    let transient = dev.create_buffer("frame", desc)?
+    let original = dev.create_buffer("old", desc)?
+    let before = dev.live_resources()
+    assert dev.retire_resource(original.lease)
+    let history = dev.create_buffer("new", desc)?
+    assert original.id == history.id
+    assert original.lease != history.lease
+    let keep = ResourceSet {}
+    keep.include_new(dev, before)
+    let enc = CommandEncoder.new()
+    enc.clear_buffer(transient, 0u32, 256u32)
+    enc.clear_buffer(history, 0u32, 256u32)
+    let fence = dev.queue_submit(enc)?
+    let before_count = dev.stream.cmd_count
+    dev.retire_except(keep)
+    assert !dev.leases.is_live(transient.lease)
+    assert dev.leases.is_live(history.lease)
+    assert dev.stream.cmd_count == before_count
+    assert dev.complete_fence(fence)
+    assert dev.stream.cmd_count == before_count + 1u32
+    assert dev.retire_resource(history.lease)
+    let after = dev.create_buffer("unrelated", desc)?
+    assert history.id == after.id
+    dev.retire_except(keep)
+    assert dev.leases.live_count() == 0u64
+}
+
 test "deferred_lease_destruction_via_pkg_gpu_lease_tracker_and_frame_ring" {
     let dev = GpuDevice.new(640u32, 480u32, 7u64)
     dev.begin_frame()

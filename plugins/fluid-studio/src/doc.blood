@@ -61,6 +61,7 @@ pub struct ModelSpec {
     pub low: [f32; 3]
     pub high: [f32; 3]
     pub thick_raw: Option<f32>
+    pub solid: Option<SolidMesh>
 }
 
 pub fn ModelSpec.default(name: str) -> ModelSpec {
@@ -77,6 +78,7 @@ pub fn ModelSpec.default(name: str) -> ModelSpec {
         low: [0.0f32; 3]
         high: [0.0f32; 3]
         thick_raw: .None
+        solid: .None
     }
 }
 
@@ -96,6 +98,7 @@ pub fn ModelSpec.clone_m(m: ModelSpec) -> ModelSpec {
         low: m.low
         high: m.high
         thick_raw: m.thick_raw
+        solid: match m.solid { .Some(s) => .Some(s.clone_sm()), .None => .None }
     }
 }
 
@@ -112,7 +115,14 @@ pub fn ModelSpec.layer_m(m: ModelSpec, cell: f32) -> f32 {
 
 @deterministic
 pub fn ModelSpec.thick(m: ModelSpec) -> f32 {
-    let .Some(t) = m.thick_raw else { return 0.0f32 }
+    let t_opt: Option<f32> = match m.solid {
+        .Some(s) => match s.thick {
+            .Some(v) => .Some(v)
+            .None => m.thick_raw
+        }
+        .None => m.thick_raw
+    }
+    let .Some(t) = t_opt else { return 0.0f32 }
     let ms = pe_math.f32_min(pe_math.f32_min(m.scale[0u64], m.scale[1u64]), m.scale[2u64])
     t * ms
 }
@@ -481,8 +491,41 @@ pub fn Doc.burns(d: Doc) -> bool {
     false
 }
 
+/// All source bodies followed by all collider bodies, matching `doc.rs::Doc::bodies`.
+pub fn Doc.bodies(d: Doc) -> Vec<Body> {
+    let out = Vec.with_capacity<Body>(d.sources.len() + d.colliders.len())
+    for i in 0u64..d.sources.len() { out.push(d.sources[i].body.clone_b()) }
+    for i in 0u64..d.colliders.len() { out.push(d.colliders[i].body.clone_b()) }
+    out
+}
+
+priv fn hash_body_into(mut h: pe_codec.Blake3Hasher, b: Body) {
+    for k in 0u64..3u64 { h.update_f32_le(b.at[k]); h.update_f32_le(b.turn[k]) }
+    h.update_u64_le(b.path.len())
+    for pi in 0u64..b.path.len() {
+        h.update_f32_le(b.path[pi].time)
+        for k in 0u64..3u64 { h.update_f32_le(b.path[pi].at[k]) }
+    }
+    match b.shape {
+        .Sphere { radius } => { h.update_u32_le(0u32); h.update_f32_le(radius) }
+        .Box { size } => { h.update_u32_le(1u32); for k in 0u64..3u64 { h.update_f32_le(size[k]) } }
+        .Capsule { radius, height } => { h.update_u32_le(2u32); h.update_f32_le(radius); h.update_f32_le(height) }
+        .Ring { radius, thick } => { h.update_u32_le(3u32); h.update_f32_le(radius); h.update_f32_le(thick) }
+        .Cone { radius, top, height } => { h.update_u32_le(4u32); h.update_f32_le(radius); h.update_f32_le(top); h.update_f32_le(height) }
+        .Model(m) => {
+            h.update_u32_le(5u32)
+            h.update_str(m.name); h.update_str(m.file)
+            for k in 0u64..3u64 { h.update_f32_le(m.scale[k]) }
+            h.update_f32_le(m.pace)
+            h.update_u32_le(if m.once { 1u32 } else { 0u32 })
+            h.update_u32_le(if m.hollow { 1u32 } else { 0u32 })
+            h.update_f32_le(match m.layer { .Some(v) => v, .None => -1.0f32 })
+        }
+    }
+}
+
 /// Deterministic canonical digest of the simulation-affecting fields of `Doc`
-/// (excluding `look`, matching `author/tool.rs::place`).
+/// (excluding `look` and `detail` numeric knobs, matching `author/tool.rs::place`).
 @deterministic
 pub fn Doc.sim_key(d: Doc) -> str {
     let h = pe_codec.Blake3Hasher.new()
@@ -491,6 +534,7 @@ pub fn Doc.sim_key(d: Doc) -> str {
     h.update_f32_le(d.fps)
     h.update_u32_le(d.seed)
     h.update_f32_le(d.warm)
+    h.update_u32_le(match d.memory { .Some(m) => m, .None => 0u32 })
     h.update_f32_le(d.air)
     h.update_f32_le(match d.ground { .Some(g) => g, .None => -1.0e30f32 })
     for k in 0u64..3u64 { h.update_f32_le(d.wind[k]) }
@@ -499,15 +543,37 @@ pub fn Doc.sim_key(d: Doc) -> str {
     h.update_f32_le(d.burning.rate); h.update_f32_le(d.burning.ignition); h.update_f32_le(d.burning.heat)
     h.update_f32_le(d.burning.soot); h.update_f32_le(d.burning.expand); h.update_f32_le(d.burning.flame)
     h.update_f32_le(d.burning.glow); h.update_f32_le(d.burning.smother)
+    h.update_f32_le(d.turbulence.strength); h.update_f32_le(d.turbulence.scale); h.update_f32_le(d.turbulence.speed); h.update_f32_le(d.turbulence.settle)
+    h.update_f32_le(d.breakup.strength); h.update_f32_le(d.breakup.scale); h.update_f32_le(d.breakup.speed); h.update_f32_le(d.breakup.settle)
     h.update_u64_le(d.sources.len())
     for i in 0u64..d.sources.len() {
         let s = d.sources[i]
         h.update_str(s.name)
+        hash_body_into(mut h, s.body)
         h.update_f32_le(s.smoke); h.update_f32_le(s.heat); h.update_f32_le(s.fuel)
-        for k in 0u64..3u64 { h.update_f32_le(s.body.at[k]); h.update_f32_le(s.velocity[k]) }
+        h.update_u32_le(if s.add { 1u32 } else { 0u32 })
+        for k in 0u64..3u64 { h.update_f32_le(s.velocity[k]) }
+        h.update_f32_le(s.spread); h.update_f32_le(s.pressure)
+        h.update_f32_le(s.start); h.update_f32_le(match s.stop { .Some(sp) => sp, .None => -1.0e30f32 })
+        h.update_f32_le(s.rough); h.update_f32_le(s.grain); h.update_f32_le(s.flicker)
     }
     h.update_u64_le(d.colliders.len())
+    for i in 0u64..d.colliders.len() {
+        h.update_str(d.colliders[i].name)
+        hash_body_into(mut h, d.colliders[i].body)
+    }
     h.update_u64_le(d.forces.len())
+    for i in 0u64..d.forces.len() {
+        let f = d.forces[i]
+        h.update_u32_le(match f.kind { .Push => 0u32, .Vortex => 1u32, .Attract => 2u32, .Drag => 3u32, .Shock => 4u32 })
+        for k in 0u64..3u64 { h.update_f32_le(f.at[k]); h.update_f32_le(f.axis[k]) }
+        h.update_f32_le(f.strength); h.update_f32_le(f.radius); h.update_f32_le(f.start)
+        h.update_f32_le(match f.stop { .Some(sp) => sp, .None => -1.0e30f32 }); h.update_f32_le(f.speed)
+    }
+    match d.repeat {
+        .Some(r) => { h.update_u32_le(1u32); h.update_f32_le(r.seconds); h.update_f32_le(r.blend) }
+        .None => h.update_u32_le(0u32)
+    }
     h.update_u32_le(if d.detail is .Some(_) { 1u32 } else { 0u32 })
     let hex = h.finish_hex()
     hex[0u64..24u64].clone()

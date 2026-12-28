@@ -1,7 +1,7 @@
 #!/bin/sh
 # tear/check.sh: Pure-Venom Tear verification gate (zero Cargo!).
-# Runs Venom `pe-verify` (4,560+ PBT trials, 5,378 BFS states, 8/8 fail-first mutation gates,
-# 19-plugin gauntlet) + `pe-examples` + `pe-kits`, and JS/TS Tear models in `tear/web/`.
+# Runs Venom `pe-verify` (PBT + exhaustive BFS + 8/8 fail-first mutation gates,
+# live 15-WorldPlugin + 22-AuthorPlugin gauntlet) + `pe-examples` + `pe-kits`, and JS/TS Tear models in `tear/web/`.
 #
 # Usage:
 #   ./tear/check.sh
@@ -18,7 +18,7 @@ fi
 DB_DIR="${VENOM_DB:-$ROOT/target/venom-db}"
 mkdir -p "$DB_DIR"
 
-echo "==> [tear] Pure-Venom pe-verify suite (PBT + exhaustive BFS + 8/8 verify.breaks + 19-plugin gauntlet)"
+echo "==> [tear] Pure-Venom pe-verify suite (PBT + exhaustive BFS + 8/8 verify.breaks + 15-WorldPlugin & 22-AuthorPlugin gauntlet)"
 "$ROOT/tear/run.sh" "$@"
 
 echo "==> [tear] Pure-Venom pe-examples + pe-kits verification"

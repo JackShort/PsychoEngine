@@ -227,3 +227,250 @@ test "more changes of one actor in a tick are one, and the last value counts" {
     let .Some(pose) = run.state.play.poses.get_view("crate") else { assert false; return }
     assert pose.tint == [1.0f32, 0.0f32, 0.0f32] && pose.opacity == 0.5f32
 }
+
+test "a billboard preserves the simulated pose and clears explicitly" {
+    let script = r#"
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let inp = std.json.Cursor.new(input)
+    let tick = inp.i64_or("tick", 0)
+    if tick == 1 {
+        return .Ok("{\"actors\":{\"crate\":{\"translation\":[2,3,4],\"billboard\":{\"anchor\":0.2,\"clearance\":2,\"roll\":-0.3,\"sortCenter\":0.5,\"sortClearance\":3}}}}")
+    }
+    if tick == 2 {
+        return .Ok("{\"actors\":{\"crate\":{\"scale\":[2,2,2]}}}")
+    }
+    return .Ok("{\"actors\":{\"crate\":{\"billboard\":null}}}")
+}
+"#
+    let texts = ProjectTexts.new(CHANGES_GAME)
+    let _ = texts.scenes.insert("main", CHANGES_SCENE.clone())
+    let _ = texts.scripts.insert("game", script.clone())
+    let r = read_project(texts)
+    let .Ok(run) = Run.start(r.project, script, VenomScriptModule.for_script(script, "game"), 1u32) else { assert false; return }
+    assert run.step_n(2u32) is .Ok(_)
+    let .Some(pose) = run.state.presentation("crate", 0.5f32) else { assert false; return }
+    assert pose.at.translation[0u64] == 2.0f32 && pose.at.translation[2u64] == 4.0f32
+    assert pose.at.scale == [1.5f32, 1.5f32, 1.5f32]
+    let .Some(bb) = pose.billboard else { assert false; return }
+    assert bb.anchor == 0.2f32 && bb.roll == -0.3f32
+        && bb.clearance == 2.0f32 && bb.sort_center == 0.5f32 && bb.sort_clearance == .Some(3.0f32)
+
+    let jb = JsonBuf.with_capacity(256u64)
+    push_actor_pose_json(mut jb, pose, pose.seconds)
+    let saved = jb.into_str()
+    assert saved.contains("\"billboard\":")
+    let parsed_v = std.json.Value.parse(saved) catch { _ => { assert false; return } }
+    let .Some(bb_v) = parsed_v.get_view("billboard") else { assert false; return }
+    assert Billboard.from_value(bb_v.to_owned()) == .Ok(bb)
+
+    assert run.step() is .Ok(_)
+    let .Some(cleared) = run.state.presentation("crate", 1.0f32) else { assert false; return }
+    assert cleared.billboard is .None
+    let jb2 = JsonBuf.with_capacity(256u64)
+    push_actor_pose_json(mut jb2, cleared, cleared.seconds)
+    assert !jb2.into_str().contains("billboard")
+
+    // Invalid billboard payloads must be rejected deterministically.
+    for bad in [
+        "{\"clearance\":-1}",
+        "{\"roll\":101}",
+        "{\"sortClearance\":99999}",
+        "{\"anchor\":500}",
+        "{\"foo\":1}",
+        "true",
+    ] {
+        assert Billboard.from_json(bad) is .Err(_)
+        let bad_script = "pub fn step(state: str, input: str) -> Result<str, str> { return .Ok(\"{\\\"actors\\\":{\\\"crate\\\":{\\\"billboard\\\":${bad.replace("\"", "\\\"")}}}}\") }"
+        let bt = ProjectTexts.new(CHANGES_GAME)
+        let _ = bt.scenes.insert("main", CHANGES_SCENE.clone())
+        let _ = bt.scripts.insert("game", bad_script.clone())
+        let br = read_project(bt)
+        let .Ok(brun) = Run.start(br.project, bad_script, VenomScriptModule.for_script(bad_script, "game"), 1u32) else { assert false; return }
+        assert brun.step() is .Err(_)
+    }
+
+    // Invalid billboard set directly via ActorChange reports the exact error sentence.
+    let bad_bb = ActorChange.none()
+    bad_bb.billboard = .Some(.Some(Billboard { anchor: 0.0f32, roll: 101.0f32, clearance: 0.0f32, sort_center: 0.0f32, sort_clearance: .None }))
+    assert answer_to("crate", move bad_bb) == "actors.crate: invalid billboard anchor, roll, sortCenter or clearance"
+}
+
+test "a picture shows every actor as a search for it does" {
+    let .Ok(run) = changes_run() else { assert false; return }
+    assert run.step_n(2u32) is .Ok(_)
+    for i in 0u64..9u64 {
+        let p = ActorPose.new(Presentation {
+            translation: [0.0f32, 0.0f32, i.to_f32()]
+            rotation: IDENTITY_QUAT
+            scale: [1.0f32, 1.0f32, 1.0f32]
+        })
+        p.roughness = .Some(0.25f32)
+        if i == 6u64 { p.visible = false }
+        run.state.play.poses.set("n${i}", p.clone_pose())
+        // n4 is new in this tick; n5 was hidden in the tick before and became visible now.
+        if i != 4u64 {
+            let prev = p.clone_pose()
+            prev.at.translation[2u64] += 1.0f32
+            prev.visible = i != 5u64
+            if run.state.play.poses.ref_of("n${i}") is .Some(who) && run.state.play.poses.place_of(who) is .Some(pl) {
+                run.state.play.poses.set_before(pl, move prev)
+            }
+        }
+    }
+    for id in ["before", "n1", "n2", "n4a", "n6", "n8", "z"] {
+        let b = Body.default()
+        b.enabled = id == "n2"
+        assert run.state.play.physics.insert(id, b, [0.0f32, 0.0f32, 0.0f32], IDENTITY_QUAT) is .Ok(_)
+    }
+    let names: [str; 14] = ["camera", "crate", "lift", "n0", "n1", "n2", "n3", "n4", "n4a", "n5", "n6", "n7", "n8", "nobody"]
+    for alpha in [-0.25f32, 0.0f32, 0.3f32, 1.0f32, 1.5f32] {
+        let shown = run.state.shown(alpha)
+        // The hint might have come from any other worker.
+        for from in 0u64..=shown.rows.len() {
+            for ni in 0u64..names.len() {
+                let id = names[ni]
+                let expected: Option<u64> = for r in 0u64..shown.rows.len() {
+                    if run.state.play.poses.key_at(shown.rows[r].place) is .Some(k) && k == id { break .Some(r) }
+                } else { .None }
+                std.test.assert_eq("find ${id} from ${from}", shown.find(run.state.play, id, from), expected)
+            }
+        }
+        // Forward, reverse, and non-monotonic random jumps.
+        let queries = Vec.new<str>()
+        for ni in 0u64..names.len() { queries.push(names[ni].clone()) }
+        let rev = names.len()
+        while rev > 0u64 {
+            rev -= 1u64
+            queries.push(names[rev].clone())
+        }
+        for extra in ["n3", "n3", "n7", "", "n0"] { queries.push(extra.clone()) }
+        for qi in 0u64..queries.len() {
+            let id = queries[qi]
+            let seen = shown.get(run.state.play, id)
+            let found = run.state.presentation(id, alpha)
+            if id == "n6" {
+                let .Some(s) = seen else { assert false; return }
+                let .Some(f) = found else { assert false; return }
+                let expected_hidden = ActorPose.new(f.at)
+                expected_hidden.visible = false
+                assert s.looks_like(expected_hidden)
+                continue
+            }
+            match (seen, found) {
+                (.None, .None) => {}
+                (.Some(s), .Some(f)) => assert s.looks_like(f) && s.seconds == f.seconds
+                _ => assert false
+            }
+        }
+        // Reserved actors can appear or disappear between two frames.
+        // Replay stale indices, then hit the same slot on the next call.
+        let hint = 18446744073709551615u64
+        for id in ["n6", "n6", "n1", "n1", "missing", "n8", "mover", "n6"] {
+            let ha = shown.hidden_at(run.state.play, id, mut hint)
+            let hb = shown.hidden(run.state.play, id)
+            match (ha, hb) {
+                (.None, .None) => {}
+                (.Some(x), .Some(y)) => assert x.looks_like(y) && x.seconds == y.seconds
+                _ => assert false
+            }
+            let ga = shown.get_at(run.state.play, id, mut hint)
+            let gb = shown.get(run.state.play, id)
+            match (ga, gb) {
+                (.None, .None) => {}
+                (.Some(x), .Some(y)) => assert x.looks_like(y) && x.seconds == y.seconds
+                _ => assert false
+            }
+            let expected: Option<u64> = for r in 0u64..shown.rows.len() {
+                if run.state.play.poses.key_at(shown.rows[r].place) is .Some(k) && k == id { break .Some(r) }
+            } else { .None }
+            if expected is .Some(exp) { std.test.assert_eq("hint for ${id}", hint, exp) }
+        }
+        assert shown.hidden(run.state.play, "n5") is .None
+        assert shown.hidden(run.state.play, "n6") is .Some(h) && h.at.translation[2u64] == 6.0f32
+        assert shown.hidden(run.state.play, "n1") is .None
+        assert shown.hidden(run.state.play, "missing") is .None
+        // A disabled body still supplies its interpolated display fields.
+        let .Some(disabled) = shown.get(run.state.play, "n1") else { assert false; return }
+        assert !disabled.visible && disabled.roughness == .Some(0.25f32)
+        assert disabled.at.translation[2u64] == 2.0f32 - pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+        let .Some(n5) = shown.get(run.state.play, "n5") else { assert false; return }
+        assert n5.at.translation[2u64] == 5.0f32
+    }
+}
+
+test "runtime decals expire in-place without disturbing surviving decals" {
+    let rt = ArcadeRuntime.empty()
+    rt.decals.push(RuntimeDecal {
+        id: "_d0", position: [0.0f32, 0.0f32, 0.0f32], normal: [0.0f32, 1.0f32, 0.0f32], size: [1.0f32, 1.0f32, 1.0f32]
+        material: "scorch", opacity: 1.0f32, remaining_ticks: 4u32
+    })
+    rt.decals.push(RuntimeDecal {
+        id: "scorch", position: [1.0f32, 0.0f32, 0.0f32], normal: [0.0f32, 1.0f32, 0.0f32], size: [2.0f32, 2.0f32, 2.0f32]
+        material: "scorch", opacity: 0.8f32, remaining_ticks: 0u32
+    })
+    rt.decals.push(RuntimeDecal {
+        id: "_d1", position: [2.0f32, 0.0f32, 0.0f32], normal: [0.0f32, 1.0f32, 0.0f32], size: [1.5f32, 1.5f32, 1.5f32]
+        material: "ash", opacity: 0.5f32, remaining_ticks: 6u32
+    })
+    let weather = TickWeather.of(Environment.default())
+    let controls = ControlsState.default()
+    let params = ParamStore.new()
+    let events = Vec.new<SimEvent>()
+    for tick in 1u32..4u32 {
+        rt.step_pre_tick(tick, controls, mut weather, mut params, mut events)
+        assert rt.decals.len() == 3u64
+        assert rt.decals[0u64].id == "_d0" && rt.decals[0u64].remaining_ticks == 4u32 - tick
+        assert rt.decals[1u64].id == "scorch" && rt.decals[1u64].remaining_ticks == 0u32
+        assert rt.decals[2u64].id == "_d1" && rt.decals[2u64].remaining_ticks == 6u32 - tick
+    }
+    // Tick 4: _d0 (remaining_ticks==1) expires; scorch and _d1 survive in exact order.
+    rt.step_pre_tick(4u32, controls, mut weather, mut params, mut events)
+    assert rt.decals.len() == 2u64
+    assert rt.decals[0u64].id == "scorch" && rt.decals[0u64].remaining_ticks == 0u32
+    assert rt.decals[1u64].id == "_d1" && rt.decals[1u64].remaining_ticks == 2u32
+}
+
+priv fn burn_decal_id(i: u64) -> str {
+    if i < 10u64 { "burn-000${i}" } else if i < 100u64 { "burn-00${i}" } else if i < 1000u64 { "burn-0${i}" } else { "burn-${i}" }
+}
+
+test "runtime decals expire across snapshots without changing previous ticks" {
+    // 1:1 port of `crates/world/src/arcade/decals.rs::runtime_decals_expire_across_blocks_without_changing_previous_ticks` (`4afe466c7`).
+    let rt = ArcadeRuntime.empty()
+    for i in 0u64..720u64 {
+        rt.decals.push(RuntimeDecal {
+            id: burn_decal_id(i)
+            position: [i.to_f32(), 0.0f32, 0.0f32]
+            normal: [0.0f32, 1.0f32, 0.0f32]
+            size: [1.0f32, 1.0f32, 1.0f32]
+            material: "scorch"
+            opacity: 1.0f32
+            remaining_ticks: (1u64 + i % 3u64).to_u32()
+        })
+    }
+    let original = rt.clone_runtime()
+    let weather = TickWeather.of(Environment.default())
+    let controls = ControlsState.default()
+    let params = ParamStore.new()
+    let events = Vec.new<SimEvent>()
+    // Tick 1: remaining_ticks == 1 (i % 3 == 0) expire -> 480 remain.
+    rt.step_pre_tick(13u32, controls, mut weather, mut params, mut events)
+    let middle = rt.clone_runtime()
+    std.test.assert_eq("middle decals", middle.decals.len(), 480u64)
+    // Tick 2: i % 3 == 1 expire -> 240 remain.
+    rt.step_pre_tick(14u32, controls, mut weather, mut params, mut events)
+    std.test.assert_eq("after tick 14", rt.decals.len(), 240u64)
+    // Tick 3: all 240 remaining expire via fast clear -> 0 remain.
+    rt.step_pre_tick(15u32, controls, mut weather, mut params, mut events)
+    assert rt.decals.is_empty()
+    std.test.assert_eq("original unchanged", original.decals.len(), 720u64)
+    std.test.assert_eq("middle unchanged", middle.decals.len(), 480u64)
+    let mi = 0u64
+    for i in 0u64..720u64 {
+        if i % 3u64 != 0u64 {
+            std.test.assert_eq("middle id ${i}", middle.decals[mi].id, original.decals[i].id)
+            mi += 1u64
+        }
+    }
+    std.test.assert_eq("checked all middle", mi, 480u64)
+}

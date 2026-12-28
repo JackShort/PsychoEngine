@@ -1,7 +1,5 @@
 /// Presses and releases on their way into the ticks of a game (`crates/render/src/input/queue.rs`). A
 /// short tap must not vanish between two ticks, so every change of a control waits until one has used it.
-///
-/// Not compiled yet.
 namespace world
 
 /// So many changes of one control can wait
@@ -10,6 +8,7 @@ priv const MOST_WAITING: u64 = 24u64
 /// What one key, button or finger does to a control
 @derive(Eq, Show)
 struct Press {
+    reference: str = ""
     /// The name that the script knows
     id: str
     /// 1, or -1 for the backwards half of an axis
@@ -17,14 +16,19 @@ struct Press {
     is_action: bool
 }
 
-fn Press.clone_press(p: Press) -> Press { Press { id: p.id.clone(), sign: p.sign, is_action: p.is_action } }
+fn Press.clone_press(p: Press) -> Press { Press { reference: p.reference.clone(), id: p.id.clone(), sign: p.sign, is_action: p.is_action } }
 
 /// The same key means a control of its own at each seat.
-fn Binding.press(b: Binding, seat: u32) -> Press {
-    Press { id: "${b.id}${seat_suffix(seat)}", sign: if b.backwards { -1.0 } else { 1.0 }, is_action: b.is_action }
+fn Binding.press(b: Binding, seat: u32) -> Press { b.with_suffix(seat_suffix(seat)) }
+
+fn Binding.with_suffix(b: Binding, suffix: str) -> Press {
+    let sign = b.supplied_sign ?? (if b.backwards { -1.0 } else { 1.0 })
+    let id = "${b.id}${suffix}"
+    let reference = if suffix.is_empty() && b.supplied_ref is .Some(name) { name.clone() }
+        else if sign < 0.0 { "${id}-" } else { "${id}+" }
+    Press { id: move id, reference: move reference, sign, is_action: b.is_action }
 }
 
-/// What the names of a seat end with. The first one has them as they are.
 fn seat_suffix(seat: u32) -> str { if seat == 0u32 { "" } else { "P${seat + 1u32}" } }
 
 /// A number that a control can have
@@ -57,11 +61,23 @@ priv struct WaitingControl {
     /// What the last tick was given
     confirmed: f64
     levels: Vec<f64>
+    stamps: Vec<Option<u16>> = []
     /// What the last sample offered, until a tick takes it
     offered: Option<f64>
 }
 
+pub struct InputChange {
+    pub source: str
+    pub reference: str
+    pub id: str
+    pub down: bool
+    pub value: f64
+}
+
 pub struct ActionQueue {
+    pub record_changes: bool = false
+    changes: Vec<InputChange> = []
+    subtick: Option<u16> = .None
     sources: Vec<HeldSource>
     controls: Vec<WaitingControl>
     /// Changes that had no room any more
@@ -76,6 +92,7 @@ pub fn ActionQueue.new() -> ActionQueue {
 pub fn ActionQueue.clear(mut q: ActionQueue) {
     q.sources.clear()
     q.controls.clear()
+    q.subtick = .None
 }
 
 priv fn ActionQueue.place_of(q: ActionQueue, source: str) -> Option<u64> {
@@ -87,16 +104,17 @@ priv fn ActionQueue.place_of(q: ActionQueue, source: str) -> Option<u64> {
 fn ActionQueue.hold(mut q: ActionQueue, source: str, move press: Press, required: Modifiers) {
     if q.place_of(source) is .Some(_) { return }
     let id = press.id.clone()
+    let reference = if q.record_changes { press.reference.clone() } else { "" }
     let is_action = press.is_action
     q.sources.push(HeldSource { source: source.clone(), press: move press, required })
-    q.settle(id, is_action)
+    q.settle(id, is_action, source, reference, true)
 }
 
 /// A source comes up. It gives back exactly what it had pressed: by now its key could mean another control.
 fn ActionQueue.release(mut q: ActionQueue, source: str) {
     let .Some(at) = q.place_of(source) else { return }
     let gone = q.sources.remove(at) catch { _ => return }
-    q.settle(gone.press.id, gone.press.is_action)
+    q.settle(gone.press.id, gone.press.is_action, source, gone.press.reference, false)
 }
 
 /// A key came up that others needed held.
@@ -113,10 +131,14 @@ fn ActionQueue.release_needing(mut q: ActionQueue, released: Modifiers, held: Mo
 }
 
 /// Queues the new level of a control if it has one.
-priv fn ActionQueue.settle(mut q: ActionQueue, id: str, is_action: bool) {
-    let sum = 0.0
-    for i in 0u64..q.sources.len() { if q.sources[i].press.id == id { sum += q.sources[i].press.sign } }
+priv fn ActionQueue.settle(mut q: ActionQueue, id: str, is_action: bool, source: str, reference: str, down: bool) {
+    // The empty floating-point sum used by the source trace is negative zero.
+    let sum = -0.0
+    for i in 0u64..q.sources.len() { if q.sources[i].press.id == id && std.f64.is_finite(q.sources[i].press.sign) { sum += q.sources[i].press.sign } }
     let value = control_level(sum)
+    if q.record_changes { q.changes.push(InputChange {
+        source: source.clone(), reference: reference.clone(), id: id.clone(), down, value
+    }) }
     let at = q.controls.len()
     for i in 0u64..q.controls.len() { if q.controls[i].id == id { at = i } }
     if at == q.controls.len() {
@@ -128,18 +150,22 @@ priv fn ActionQueue.settle(mut q: ActionQueue, id: str, is_action: bool) {
     let n = q.controls[at].levels.len()
     if !is_action && n > 0u64 {
         let prior = if n >= 2u64 { q.controls[at].levels[n - 2u64] } else { q.controls[at].confirmed }
-        if value * prior < 0.0 && q.controls[at].levels[n - 1u64] == 0.0 { q.controls[at].levels.truncate(n - 1u64) }
+        if value * prior < 0.0 && q.controls[at].levels[n - 1u64] == 0.0 { q.controls[at].levels.truncate(n - 1u64); q.controls[at].stamps.truncate(n - 1u64) }
     }
     if q.controls[at].levels.len() >= MOST_WAITING {
         // A press and its release, so that nothing stays held. The first one was offered already.
-        for _ in 0u32..2u32 { let _ = q.controls[at].levels.remove(1u64) catch { _ => return } }
+        for _ in 0u32..2u32 {
+            let _ = q.controls[at].levels.remove(1u64) catch { _ => return }
+            let _ = q.controls[at].stamps.remove(1u64) catch { _ => return }
+        }
         q.dropped += 2u32
     }
     q.controls[at].levels.push(value)
+    q.controls[at].stamps.push(if down && value != 0.0 { q.subtick } else { .None })
 }
 
 /// What the next tick gets, with the `levels` of sticks and the like. The same again until `commit`.
-fn ActionQueue.sample(mut q: ActionQueue, levels: pe_codec.SortedMap<f64>) -> pe_codec.SortedMap<f64> {
+pub fn ActionQueue.sample(mut q: ActionQueue, levels: pe_codec.SortedMap<f64>) -> pe_codec.SortedMap<f64> {
     let sums = levels.clone_map()
     for i in 0u64..q.controls.len() {
         let waits = !q.controls[i].levels.is_empty()
@@ -166,6 +192,62 @@ fn ActionQueue.commit(mut q: ActionQueue) {
         q.controls[i].confirmed = v
         if !q.controls[i].levels.is_empty() && q.controls[i].levels[0u64] == v {
             let _ = q.controls[i].levels.remove(0u64) catch { _ => return }
+            let _ = q.controls[i].stamps.remove(0u64) catch { _ => return }
         }
+    }
+}
+
+pub fn ActionQueue.set(mut q: ActionQueue, source: str, id: str, reference: str, sign: f64, action: bool, down: bool) {
+    if down {
+        q.hold(source, Press { id: id.clone(), reference: reference.clone(), sign, is_action: action }, Modifiers.none())
+    } else { q.release(source) }
+}
+
+pub fn ActionQueue.sources(q: ActionQueue) -> Vec<str> { [held.source.clone() for held in q.sources] }
+
+pub fn ActionQueue.source(q: ActionQueue, source: str) -> Option<str> {
+    let .Some(at) = q.place_of(source) else { return .None }
+    let b = q.sources[at].press
+    let j = JsonBuf.with_capacity(80u64)
+    j.push_raw("{\"id\":"); j.push_str(b.id)
+    j.push_raw(",\"ref\":"); j.push_str(b.reference)
+    j.push_raw(",\"sign\":"); j.push_f64(b.sign)
+    j.push_raw(",\"action\":"); j.push_bool(b.is_action)
+    j.push_byte(125u8)
+    .Some(j.into_str())
+}
+
+pub fn ActionQueue.take_changes(mut q: ActionQueue) -> Vec<InputChange> {
+    std.mem.replace(mut q.changes, Vec.new<InputChange>())
+}
+
+pub fn ActionQueue.set_subtick(mut q: ActionQueue, fraction: Option<f64>) {
+    q.subtick = if fraction is .Some(f) && std.f64.is_finite(f) {
+        .Some(std.f64.floor(std.num.clamp(f, 0.0, 1.0) * 1000.0 + 0.5).to_u16())
+    } else { .None }
+}
+
+pub fn ActionQueue.subticks(q: ActionQueue) -> pe_codec.SortedMap<f64> {
+    let stamps = pe_codec.SortedMap.new<f64>()
+    for i in 0u64..q.controls.len() {
+        let key = q.controls[i]
+        if !key.levels.is_empty() && key.levels[0u64] != 0.0 && key.stamps[0u64] is .Some(stamp) {
+            let _ = stamps.insert(key.id.clone(), stamp.to_f64() / 1000.0)
+        }
+    }
+    move stamps
+}
+
+pub fn PlayerInput.axis(mut p: PlayerInput, name: str, level: f64) {
+    let source = "ui${name}"
+    if p.queue.place_of(source) is .Some(idx) && p.queue.sources[idx].press.sign != level {
+        p.queue.release(source)
+    }
+    if level != 0.0 {
+        let action = false
+        for i in 0u64..p.plan.bindings.len() {
+            if p.plan.bindings[i].id == name && p.plan.bindings[i].is_action { action = true; break }
+        }
+        p.queue.set(source, name, "", level, action, true)
     }
 }

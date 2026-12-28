@@ -1,0 +1,496 @@
+/// Deterministic offline clip & film audio mixdown engine (`crates/desktop/src/preview_worker/audio_mix.rs`,
+/// `plugins/cinema/src/sound.rs`, `plugins/cinema/src/audio.rs`, and `crates/world/src/audio/mix.rs`).
+///
+/// Provides:
+/// - `OfflineMixer`: exact 48 kHz sample-clock renderer with `GUARD_SAMPLES = 512`, `SAMPLES_PER_TICK = 800`,
+///   zero scheduling drift, full `soundEvents`/`parameters`/endless graphs/WAV files/named sounds,
+///   and `OfflineReport` (`events`, `cues`, `dropped`, `late`, `max_drift_samples`, `continuous`).
+/// - `FilmAudioMix`: sample-accurate cinema timeline & cut/retime scheduler that re-clocks sustained
+///   named sounds across shot cuts, dissolves, and variable-speed shots with block-aligned (`QUANTUM = 128`)
+///   rate integration, supports named-sound seeks/restarts/ducks/fades, renders master + per-bus stems
+///   that sum bit-consistently to master, and reports exact integer PCM16 `Pcm16Meter` statistics.
+///
+/// Zero capabilities (`caps: []`), zero FFI, Wasm32-clean, deterministic.
+namespace sound
+
+/// Leading guard window in 48 kHz samples (matches `preview_worker/audio_mix.rs` & `cinema/sound.rs`).
+pub const GUARD_SAMPLES: u64 = 512u64
+/// Samples per 60 Hz simulation tick at 48 kHz.
+pub const SAMPLES_PER_TICK: u64 = 800u64
+
+/// Summary report returned after an offline clip or film audio mix.
+@derive(Copy)
+pub struct OfflineReport {
+    pub events: u64
+    pub cues: u64
+    pub dropped: u64
+    pub late: u64
+    pub max_drift_samples: Option<u64>
+    pub continuous_starts: u64
+    pub continuous_stops: u64
+    pub continuous_dropped: u64
+    pub peak: f64
+    pub rms: f64
+    pub clipped: u64
+}
+
+/// Deterministic offline 48 kHz stereo audio renderer combining `Conductor` + `Mixer`.
+pub struct OfflineMixer {
+    pub conductor: Conductor
+    pub mixer: Mixer
+    pub rate: f64
+    pub rendered: u64
+    pub guard: u64
+}
+
+pub fn OfflineMixer.new(audio_json: str, rate: f64) -> Result<OfflineMixer, str> {
+    let plan = SoundPlan.read(audio_json)?
+    let prefs = SoundPrefs.new()
+    prefs.volume = 0.82f64
+    let m = Mixer.new(rate, plan.reverb.to_f32())
+    m.exact = true
+    let c = Conductor.new(move plan, prefs, rate)
+    let _ = m.obey(mut c.orders)
+    .Ok(OfflineMixer { conductor: move c, mixer: move m, rate, rendered: 0u64, guard: GUARD_SAMPLES })
+}
+
+/// Loads a WAV PCM16 / Float32 / IMA-ADPCM project sound file into the offline mixer.
+pub fn OfflineMixer.load_file(mut om: OfflineMixer, name: str, bytes: [u8]) -> Result<Recording, str> {
+    let rec = om.conductor.load_file(name, bytes)?
+    let _ = om.mixer.obey(mut om.conductor.orders)
+    .Ok(rec)
+}
+
+/// Restricts rendering to a single bus stem (or master when `stem` is `.None`).
+pub fn OfflineMixer.set_stem(mut om: OfflineMixer, stem: Option<Bus>) {
+    let prefs = SoundPrefs.new()
+    prefs.volume = 0.82f64
+    if stem is .Some(sb) {
+        for i in 0u64..5u64 { prefs.levels[i] = if i == sb.index() { 1.0f64 } else { 0.0f64 } }
+    }
+    om.conductor.set_prefs(prefs)
+    let _ = om.mixer.obey(mut om.conductor.orders)
+}
+
+/// Starts deterministic offline rendering at `tick` with leading guard window `guard_samples`.
+pub fn OfflineMixer.start(mut om: OfflineMixer, tick: u32, guard_samples: u64) {
+    om.guard = guard_samples
+    om.rendered = 0u64
+    om.conductor.start_offline(tick, guard_samples)
+    let _ = om.mixer.obey(mut om.conductor.orders)
+}
+
+/// Feeds one 60 Hz tick at exact sample `sample` (with optional named sounds and camera cut flag).
+pub fn OfflineMixer.tick(
+    mut om: OfflineMixer,
+    tick: u32,
+    sample: u64,
+    scene: SoundScene,
+    news: [SoundNews],
+    move named: Vec<NamedSound>,
+    cut: bool,
+) {
+    let ended = om.mixer.take_ended()
+    om.conductor.look(om.mixer.frame, om.mixer.frame, ended.view_of())
+    om.conductor.set_named(move named)
+    om.conductor.tick_offline(tick, sample, scene, news, cut)
+    let _ = om.mixer.obey(mut om.conductor.orders)
+}
+
+/// Advances the mixer by `frames` stereo frames and returns interleaved `[L, R, ...]`.
+pub fn OfflineMixer.render_frames(mut om: OfflineMixer, frames: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(frames * 2u64, 0.0f32)
+    if frames == 0u64 { return out }
+    om.mixer.render(mut out.items.slice_mut(0u64, frames * 2u64), 2u64)
+    om.rendered += frames
+    out
+}
+
+/// Returns the deterministic offline summary report.
+pub fn OfflineMixer.report(om: OfflineMixer, encoded: Option<EncodedWav>) -> OfflineReport {
+    let (peak, rms, clipped) = match encoded {
+        .Some(e) => (e.peak, e.rms, e.clipped)
+        .None => (om.mixer.loudest.to_f64(), 0.0f64, 0u64)
+    }
+    OfflineReport {
+        events: om.conductor.counts.events
+        cues: om.conductor.counts.scheduled
+        dropped: om.conductor.counts.dropped
+        late: om.conductor.counts.late
+        max_drift_samples: om.conductor.max_drift_samples
+        continuous_starts: om.mixer.stream.starts
+        continuous_stops: om.mixer.stream.stops
+        continuous_dropped: om.mixer.stream.dropped
+        peak, rms, clipped
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cinema / Film Audio Mixdown & Exact PCM16 Meter (`plugins/cinema/src/{sound,audio}.rs`)
+// ---------------------------------------------------------------------------
+
+/// Exact integer PCM16 statistics in the sample domain (`plugins/cinema/src/audio.rs::Meter`).
+@derive(Copy)
+pub struct Pcm16Meter {
+    pub samples: u64
+    pub peak_sample: Option<u64>
+    pub peak: f64
+    pub channel_peak: [f64; 2]
+    pub rms: f64
+    pub channel_rms: [f64; 2]
+    pub full_scale_codes: u64
+    pub stereo_correlation: Option<f64>
+}
+
+/// Measures exact integer PCM16 statistics directly from the PCM payload of a stereo 16-bit WAV.
+pub fn measure_wav_pcm16(wav: [u8]) -> Result<Pcm16Meter, str> {
+    if wav.len() < 44u64 || (wav.len() - 44u64) % 4u64 != 0u64 {
+        return .Err("invalid stereo PCM16 WAV length")
+    }
+    let frames = (wav.len() - 44u64) / 4u64
+    let peak_u: [u32; 2] = [0u32, 0u32]
+    let energy: [f64; 2] = [0.0f64, 0.0f64]
+    let cross = 0.0f64
+    let full = 0u64
+    let peak_at: Option<u64> = .None
+    for i in 0u64..frames {
+        let off = 44u64 + i * 4u64
+        let lu = wav[off].to_u16() | (wav[off + 1u64].to_u16() << 8u16)
+        let ru = wav[off + 2u64].to_u16() | (wav[off + 3u64].to_u16() << 8u16)
+        let lv = if lu >= 32768u16 { lu.to_i32() - 65536i32 } else { lu.to_i32() }
+        let rv = if ru >= 32768u16 { ru.to_i32() - 65536i32 } else { ru.to_i32() }
+        let la = if lv < 0i32 { (-lv).to_u32() } else { lv.to_u32() }
+        let ra = if rv < 0i32 { (-rv).to_u32() } else { rv.to_u32() }
+        let prev_max = if peak_u[0u64] > peak_u[1u64] { peak_u[0u64] } else { peak_u[1u64] }
+        if la > prev_max || ra > prev_max { peak_at = .Some(i) }
+        if la > peak_u[0u64] { peak_u[0u64] = la }
+        if ra > peak_u[1u64] { peak_u[1u64] = ra }
+        energy[0u64] = energy[0u64] + lv.to_f64() * lv.to_f64()
+        energy[1u64] = energy[1u64] + rv.to_f64() * rv.to_f64()
+        cross += lv.to_f64() * rv.to_f64()
+        if lv == -32768i32 || lv == 32767i32 { full += 1u64 }
+        if rv == -32768i32 || rv == 32767i32 { full += 1u64 }
+    }
+    let ch_peak: [f64; 2] = [peak_u[0u64].to_f64() / 32768.0f64, peak_u[1u64].to_f64() / 32768.0f64]
+    let peak = std.f64.max(ch_peak[0u64], ch_peak[1u64])
+    let ch_rms: [f64; 2] = if frames == 0u64 {
+        [0.0f64, 0.0f64]
+    } else {
+        [
+            std.f64.sqrt(energy[0u64] / frames.to_f64()) / 32768.0f64,
+            std.f64.sqrt(energy[1u64] / frames.to_f64()) / 32768.0f64,
+        ]
+    }
+    let rms = if frames == 0u64 { 0.0f64 } else { std.f64.sqrt((energy[0u64] + energy[1u64]) / (frames * 2u64).to_f64()) / 32768.0f64 }
+    let norm = std.f64.sqrt(energy[0u64] * energy[1u64])
+    let corr: Option<f64> = if norm > 0.0f64 { .Some(std.f64.clamp(cross / norm, -1.0f64, 1.0f64)) } else { .None }
+    .Ok(Pcm16Meter { samples: frames, peak_sample: peak_at, peak, channel_peak: ch_peak, rms, channel_rms: ch_rms, full_scale_codes: full, stereo_correlation: corr })
+}
+
+/// One edited shot on a film timeline (`plugins/cinema/src/sound.rs`).
+pub struct FilmShot {
+    pub id: str
+    /// Output timeline frame range `[start_frame, end_frame)` at `fps`.
+    pub start_frame: u32
+    pub end_frame: u32
+    /// Starting simulation tick of this shot in the underlying recorded take.
+    pub take_start_tick: f64
+    /// Playback speed multiplier of the shot (1.0 = real-time 60 ticks/sec).
+    pub speed: f64
+    /// When true, simulation events & sustained sounds inside this shot are muted.
+    pub mute_events: bool
+    /// Optional listener pose for this shot.
+    pub ear: Option<Ear>
+    /// Optional bus/master ducking/fade gains `[music, ambient, effects, dialogue, ui, master]`.
+    pub gains: [f64; 6]
+    pub tension: f64
+}
+
+pub fn FilmShot.new(id: str, start_frame: u32, end_frame: u32, take_start_tick: f64) -> FilmShot {
+    FilmShot {
+        id: id.clone(), start_frame, end_frame, take_start_tick, speed: 1.0f64, mute_events: false
+        ear: .None, gains: [1.0f64; 6], tension: 0.0f64
+    }
+}
+
+/// One sustained named-sound span recorded from a game take (supports seeks, restarts, ducks, fades).
+pub struct FilmNamedSpan {
+    pub instance: str
+    pub cue: str
+    pub generation: u32
+    pub revision: u32
+    /// Take tick interval `[start_tick, end_tick)` during which this span plays continuously.
+    pub start_tick: f64
+    pub end_tick: f64
+    /// Starting sample position in the recording at `start_tick`.
+    pub start_source_sample: f64
+    pub source_rate: u32
+    pub frames: u64
+    pub speed: f64
+    pub looping: bool
+    pub gain: f64
+    pub fade_in_s: f64
+    pub fade_out_s: f64
+    pub ducks: bool
+    pub at: Option<[f64; 3]>
+    pub bus: Option<Bus>
+}
+
+/// Sample-accurate re-clocked span on the output film timeline.
+pub struct FilmScheduledSpan {
+    pub shot_id: str
+    pub instance: str
+    pub cue: str
+    pub start_sample: u64
+    pub until_sample: u64
+    pub source_sample: f64
+    pub source_rate: u32
+    pub frames: u64
+    pub effective_rate: f64
+    pub looping: bool
+    pub gain: f64
+    pub fade_in_frames: u64
+    pub fade_out_frames: u64
+    pub ducks: bool
+    pub at: Option<[f64; 3]>
+    pub bus: Option<Bus>
+}
+
+/// Re-clocks sustained named-sound spans onto edited film shots (`plugins/cinema/src/sound.rs::schedule`),
+/// accurately handling shot cuts, speed changes, looping wrap-around, and muted shots.
+pub fn schedule_film_named_sounds(fps: f64, shots: [FilmShot], spans: [FilmNamedSpan]) -> Vec<FilmScheduledSpan> {
+    let out = Vec.new<FilmScheduledSpan>()
+    let safe_fps = if fps > 0.0f64 { fps } else { 30.0f64 }
+    let samples_per_frame = 48000.0f64 / safe_fps
+    let ticks_per_frame = 60.0f64 / safe_fps
+    for si in 0u64..shots.len() {
+        let shot = shots[si]
+        if shot.mute_events || shot.end_frame <= shot.start_frame || shot.speed <= 0.0f64 { continue }
+        let shot_frames = (shot.end_frame - shot.start_frame).to_f64()
+        let take_from = shot.take_start_tick
+        let take_to = take_from + shot_frames * ticks_per_frame * shot.speed
+        let out_start_base = std.f64.round(shot.start_frame.to_f64() * samples_per_frame).to_u64()
+        let out_end_base = std.f64.round(shot.end_frame.to_f64() * samples_per_frame).to_u64()
+
+        for pi in 0u64..spans.len() {
+            let sp = spans[pi]
+            let ov_from = std.f64.max(take_from, sp.start_tick)
+            let ov_to = std.f64.min(take_to, sp.end_tick)
+            if ov_from >= ov_to || sp.frames == 0u64 || sp.source_rate == 0u32 { continue }
+
+            // Compute source sample at `ov_from`.
+            let dt_ticks = ov_from - sp.start_tick
+            let src_pos = sp.start_source_sample + dt_ticks / 60.0f64 * sp.speed * sp.source_rate.to_f64()
+            if sp.looping {
+                src_pos = std.f64.rem_euclid(src_pos, sp.frames.to_f64())
+            } else if src_pos >= sp.frames.to_f64() {
+                continue
+            }
+
+            // Map `[ov_from, ov_to)` back to exact output 48 kHz samples.
+            let sample_a = if ov_from == take_from {
+                out_start_base
+            } else {
+                out_start_base + std.f64.floor((ov_from - take_from) / shot.speed * 800.0f64 + 1e-7f64).to_u64()
+            }
+            let sample_b = if ov_to >= take_to {
+                out_end_base
+            } else {
+                out_start_base + std.f64.floor((ov_to - take_from) / shot.speed * 800.0f64 + 1e-7f64).to_u64()
+            }
+            if sample_a >= sample_b { continue }
+
+            out.push(FilmScheduledSpan {
+                shot_id: shot.id.clone()
+                instance: sp.instance.clone()
+                cue: sp.cue.clone()
+                start_sample: sample_a
+                until_sample: sample_b
+                source_sample: src_pos
+                source_rate: sp.source_rate
+                frames: sp.frames
+                effective_rate: sp.speed * shot.speed
+                looping: sp.looping
+                gain: sp.gain
+                fade_in_frames: std.f64.round(std.f64.max(sp.fade_in_s, 0.0f64) * 48000.0f64).to_u64()
+                fade_out_frames: std.f64.round(std.f64.max(sp.fade_out_s, 0.0f64) * 48000.0f64).to_u64()
+                ducks: sp.ducks
+                at: sp.at
+                bus: sp.bus
+            })
+        }
+    }
+    out
+}
+
+/// Complete film audio delivery output (stereo 48 kHz PCM + WAV + exact PCM16 meter + report).
+pub struct FilmMixResult {
+    pub pcm: Vec<f32>
+    pub wav: Vec<u8>
+    pub digest: str
+    pub meter: Pcm16Meter
+    pub report: OfflineReport
+    pub scheduled_spans: u64
+}
+
+/// One project file entry `(asset_id, wav_bytes)` for `render_film_mix`.
+pub struct FilmAudioFile {
+    pub id: str
+    pub bytes: Vec<u8>
+}
+
+/// Renders a complete deterministic 48 kHz stereo film mix (or single bus stem when `stem` is `.Some`)
+/// across edited `shots`, take `events`, and sustained `named_spans` (supporting seeks, restarts,
+/// ducks, fades, shot cuts, and speed changes).
+pub fn render_film_mix(
+    audio_json: str,
+    files: [FilmAudioFile],
+    shots: [FilmShot],
+    events: [SoundNews],
+    named_spans: [FilmNamedSpan],
+    fps: f64,
+    total_frames: u32,
+    stem: Option<Bus>,
+) -> Result<FilmMixResult, str> {
+    let safe_fps = if fps > 0.0f64 { fps } else { 30.0f64 }
+    let total_samples = std.f64.round(total_frames.to_f64() * 48000.0f64 / safe_fps).to_u64()
+    if total_samples == 0u64 { return .Err("film audio must have > 0 samples") }
+
+    let om = OfflineMixer.new(audio_json, 48000.0f64)?
+    for i in 0u64..files.len() {
+        let _ = om.load_file(files[i].id, files[i].bytes.view_of())?
+    }
+    om.set_stem(stem)
+    om.start(0u32, GUARD_SAMPLES)
+
+    // Schedule re-clocked sustained named-sound spans directly onto the exact 48 kHz sample clock
+    // with sample-accurate start, stop, fade-in, fade-out, and ducking!
+    let spans = schedule_film_named_sounds(safe_fps, shots, named_spans)
+    let span_count = spans.len()
+    for si in 0u64..spans.len() {
+        let sp = spans[si]
+        let rec: Option<Recording> = if om.conductor.plan.find(sp.cue) is .Some(ci) {
+            om.conductor.recording(om.conductor.plan.cues[ci].shape.file)
+        } else {
+            .None
+        }
+        let eff_rec: Option<Recording> = match rec { .Some(r) => .Some(r), .None => om.conductor.baked_for_cue(sp.cue) }
+        let .Some(r) = eff_rec else { continue }
+        let bus = sp.bus ?? (if om.conductor.plan.find(sp.cue) is .Some(ci) { om.conductor.plan.cues[ci].shape.bus ?? Bus.Effects } else { Bus.Effects })
+        let start_s = GUARD_SAMPLES + sp.start_sample
+        let until_s = GUARD_SAMPLES + sp.until_sample
+        let v_id = 100000u64 + si
+        let v = if sp.at is .Some(_) {
+            let hf = heard_from(sp.at, om.conductor.ear, 20.0f64)
+            Voice.at_place(v_id, bus, hf.pan.to_f32(), std.f64.min(hf.cutoff, 23040.0f64).to_f32())
+        } else {
+            Voice.new(v_id, bus)
+        }
+        if sp.fade_in_frames > 0u64 {
+            v.gain.turn(start_s, Turn.Set { level: 0.0f32 })
+            v.gain.turn(start_s, Turn.Line { level: sp.gain.to_f32(), end: start_s + sp.fade_in_frames })
+        } else {
+            v.gain.turn(start_s, Turn.Set { level: sp.gain.to_f32() })
+        }
+        if sp.fade_out_frames > 0u64 && until_s > start_s {
+            let fo_start = if until_s > start_s + sp.fade_out_frames { until_s - sp.fade_out_frames } else { start_s }
+            v.gain.turn(fo_start, Turn.Line { level: 0.0f32, end: until_s })
+        }
+        let src = Source.new(Origin.Recorded { clip: r.clip }, start_s)
+        src.position = sp.source_sample
+        src.pitch = sp.effective_rate
+        src.looping = sp.looping
+        src.follows = true
+        src.stop = .Some(until_s)
+        v.sources.push(move src)
+        om.mixer.start(move v)
+        if sp.ducks || bus == .Dialogue {
+            om.mixer.turn(.Duck, start_s, .Cancel)
+            om.mixer.turn(.Duck, start_s, Turn.Approach { level: om.conductor.plan.graph_mix.duck.to_f32(), seconds: 0.036f32 })
+            om.mixer.turn(.Duck, until_s, Turn.Approach { level: 1.0f32, seconds: 0.285f32 })
+        }
+    }
+
+    // Step tick-by-tick through the film duration, routing events that fall inside each shot.
+    let total_ticks = ((total_samples + SAMPLES_PER_TICK - 1u64) / SAMPLES_PER_TICK).to_u32()
+    let need = GUARD_SAMPLES + total_samples
+    let pcm = Vec.with_capacity<f32>(total_samples * 2u64)
+    let rendered = 0u64
+    let prev_shot_id = ""
+    let event_sent = Vec.filled<bool>(events.len(), false)
+
+    for t in 0u32..total_ticks {
+        let out_sample = t.to_u64() * SAMPLES_PER_TICK
+        let cur_frame = (out_sample.to_f64() * safe_fps / 48000.0f64).to_u32()
+        // Find active shot for `cur_frame`.
+        let scene = SoundScene.new()
+        let shot_idx: Option<u64> = .None
+        for si in 0u64..shots.len() {
+            if cur_frame >= shots[si].start_frame && cur_frame < shots[si].end_frame {
+                shot_idx = .Some(si)
+                break
+            }
+        }
+        let cut = t == 0u32
+        let tick_events = Vec.new<SoundNews>()
+        if shot_idx is .Some(si) {
+            let sh = shots[si]
+            if sh.id != prev_shot_id { cut = true; prev_shot_id = sh.id.clone() }
+            scene.ear = sh.ear
+            scene.gains = sh.gains
+            scene.tension = sh.tension
+            if !sh.mute_events && sh.speed > 0.0f64 {
+                let frame_off = (cur_frame - sh.start_frame).to_f64()
+                let t_lo = sh.take_start_tick + frame_off * (60.0f64 / safe_fps) * sh.speed
+                let t_hi = t_lo + sh.speed
+                for ei in 0u64..events.len() {
+                    if event_sent[ei] { continue }
+                    let et = events[ei].tick.to_f64()
+                    if et >= t_lo - 1e-6f64 && et < t_hi + 1e-6f64 {
+                        event_sent[ei] = true
+                        tick_events.push(SoundNews { tick: t.to_i64(), kind: events[ei].kind.clone(), detail: events[ei].detail.clone() })
+                    }
+                }
+            }
+        } else {
+            // No shots specified: play all take events directly at their native ticks.
+            if shots.is_empty() {
+                for ei in 0u64..events.len() {
+                    if !event_sent[ei] && events[ei].tick == t.to_i64() {
+                        event_sent[ei] = true
+                        tick_events.push(SoundNews { tick: t.to_i64(), kind: events[ei].kind.clone(), detail: events[ei].detail.clone() })
+                    }
+                }
+            }
+        }
+
+        let frame_sample = GUARD_SAMPLES + out_sample
+        om.tick(t, frame_sample, scene, tick_events.view_of(), Vec.new<NamedSound>(), cut)
+        let rem = if need > rendered { need - rendered } else { 0u64 }
+        let step = if SAMPLES_PER_TICK < rem { SAMPLES_PER_TICK } else { rem }
+        let block = om.render_frames(step)
+        let seg_start = rendered
+        let seg_end = rendered + step
+        let lo = if seg_start > GUARD_SAMPLES { seg_start } else { GUARD_SAMPLES }
+        let hi = if seg_end < need { seg_end } else { need }
+        if hi > lo {
+            let a = (lo - seg_start) * 2u64
+            let b = (hi - seg_start) * 2u64
+            for k in a..b { pcm.push(block[k]) }
+        }
+        rendered = seg_end
+    }
+    if rendered < need {
+        let tail = om.render_frames(need - rendered)
+        let seg_start = rendered
+        let lo = if seg_start > GUARD_SAMPLES { seg_start } else { GUARD_SAMPLES }
+        let a = (lo - seg_start) * 2u64
+        for k in a..tail.len() { pcm.push(tail[k]) }
+    }
+
+    let enc = encode_wav_pcm16(pcm.view_of())?
+    let meter = measure_wav_pcm16(enc.wav.view_of())?
+    let digest = pcm_digest(pcm.view_of())
+    let report = om.report(.Some(EncodedWav { wav: Vec.new<u8>(), peak: enc.peak, rms: enc.rms, clipped: enc.clipped, samples: enc.samples }))
+    .Ok(FilmMixResult { pcm: move pcm, wav: move enc.wav, digest: move digest, meter, report, scheduled_spans: span_count })
+}

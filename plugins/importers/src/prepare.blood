@@ -1,0 +1,70 @@
+/// Prepare a derived asset without changing its source. Every path, including
+/// measured LOD planning, reads the same revision and publishes through the
+/// common attribution and budget checks.
+namespace pe_importers
+
+fn prepare_model(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> std.json.Value fails { pe_plugin.PluginError } {
+    ctx.require_grant(.Stage, "models.prepare")?
+    let id = mo_json_str(args, "id", "")
+    if !world.valid_id(id) { fail pe_plugin.refused("invalid_request", "models.prepare requires a valid id", "{}") }
+    if ctx.record("assets/${id}.asset.json")? is .Some(_) {
+        fail pe_plugin.refused("invalid_request", "choose a new derived asset ID. Use models.replace to update a stable reference", "{}")
+    }
+    let inputs = ModelInputs.new()
+    if args.get_view("derivedFrom") is .Some(pins) { inputs.include_pins(mut ctx, pins.to_owned())? }
+    let recipe = match args.get_view("settings") {
+        .Some(v) => v.to_owned()
+        .None => std.json.object().finish()
+    }
+    if !recipe.is_object() { fail pe_plugin.refused("invalid_request", "settings must be an object", "{}") }
+    if recipe.get_view("lodAdvice") is .Some(_) || recipe.get_view("coarseAllocation") is .Some(_) {
+        return prepare_lod(mut ctx, id, args, recipe, mut inputs)?
+    }
+    let source = mo_json_opt_str(args, "source")?
+    let inherited = std.json.Value.Null
+    let addresses = Vec.new<bool>()
+    let model = if source is .Some(name) && args.get_view("geometry") is .None {
+        inputs.include(mut ctx, name)?
+        let loaded = load_project_model(mut ctx, name)?
+        inherited = input_field(imp_json_parse(loaded.settings_json), "motion")
+        move loaded.model_file
+    } else if args.get_view("geometry") is .Some(geom) && source is .None {
+        // Project-backed authoring requires explicit origins. A caller using
+        // only the standalone geometry library gets a private in-memory asset.
+        let author = mo_json_opt_str(args, "author")?
+        let license = mo_json_opt_str(args, "license")?
+        if ctx.project_backed && (author is .None || license is .None) {
+            fail pe_plugin.refused("invalid_request", "inline geometry requires author and license", "{}")
+        }
+        let (visual, digest) = inline_model(ctx, geom.to_owned(), mut addresses)?
+        inputs.inline_source(digest, author ?? "Author", license ?? "Custom",
+            mo_json_bool(args, "distribute", false))
+        move visual
+    } else {
+        fail pe_plugin.refused("invalid_request", "provide either source asset ID or inline geometry with author, license and distribute", "{}")
+    }
+    if mo_json_opt_str(recipe, "surface")? is .Some(surface) {
+        let layer = prepared_surface(mut ctx, mut inputs, surface)?
+        apply_prepared_surface(mut model, move layer)?
+    }
+    let donor: Option<(art.ModelFile, std.json.Value)> = .None
+    if recipe.get_view("retarget") is .Some(request) && !request.is_null() {
+        let name = mo_json_str(request, "source", "")
+        inputs.include(mut ctx, name)?
+        let loaded = load_project_model(mut ctx, name)?
+        donor = .Some((move loaded.model_file, imp_json_parse(loaded.settings_json)))
+    }
+    if recipe.get_view("rig") is .Some(rig) && rig.get_view("weightCopies") is .Some(_) &&
+        (recipe.get_view("topology") is .Some(_) || recipe.get_view("uv") is .Some(_)) {
+        fail pe_plugin.refused("invalid_request", "rig.weightCopies requires authored mesh topology and UVs. Omit settings.topology and settings.uv", "{}")
+    }
+    if ctx.project_backed && recipe.get_view("rig") is .Some(rig) && rig.get_view("weightCopies") is .Some(copies) {
+        check_inline_addresses(copies.to_owned(), addresses.view_of(), source is .Some(_))?
+    }
+    let (bytes, _, report, motion) = prepare_model_file(mut model, recipe, mut inherited, donor)?
+    let metadata = std.json.object()
+    metadata.push("recipe", recipe)
+    metadata.push("importer", j_u64(2u64))
+    if motion is .Some(m) { metadata.push("motion", m) }
+    inputs.publish(mut ctx, id, metadata.finish(), report, move bytes)?
+}

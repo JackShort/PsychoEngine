@@ -9,6 +9,10 @@ namespace pe_stage
 
 /// What the window, the card and the player's settings say about the pictures.
 pub struct SceneOptions {
+    pub half_floats: bool = false
+    /// Desktop live pictures retain only what a future gameplay arm may need.
+    pub retain_arm: bool = false
+    pub max_texture_side: u32 = 16384u32
     /// The size that surfaces are drawn at, and the one that is shown
     pub drawn: [u32; 2]
     pub shown: [u32; 2]
@@ -36,16 +40,22 @@ pub struct SceneOptions {
 priv struct Carried { own: str, root: str }
 
 pub struct RunningScene {
+    pub directives: pe_render.SceneDirectives = pe_render.SceneDirectives {}
+    decals: pe_render.DecalSites
+    /// Hand placements for only the next tracked picture. Neither a
+    /// presentation failure nor an ordinary mono draw can retain them.
+    pub xr_actors: pe_render.XrOverrides = pe_render.XrOverrides {}
+    arm_source: Vec<ArmSource> = []
     pub painter: pe_render.Painter
     pub picture: pe_render.Picture
     pub options: SceneOptions
     /// Brings the finer maps of its surfaces
     pub feed: pe_render.TextureFeed
     sky: SceneSky
-    lamps: pe_render.SceneLamps
     book: world.EmitterBook
     /// Of each place in the book, and of each source and each top that the particles ask for
-    mounts: Vec<str>
+    mounts: Vec<world.EmitterMount>
+    mount_places: Vec<Option<u64>> = []
     flights: Vec<Carried>
     tops: Vec<str>
     /// Ticks since the start
@@ -58,42 +68,54 @@ pub struct RunningScene {
     clearing: bool = true
     /// The tick whose jump of the camera was already shown
     jumped: Option<u32> = .None
+    last_shown: Option<u32> = .None
+    /// Decoded `LBP1` baked light sheet (coordinates, texels, air probes, mirror cubemaps)
+    pub baked_light: Option<art.BakedLightSheet> = .None
+    /// Baked light atlas metadata from `scenery.json`
+    pub light_meta: Option<art.BakedLight> = .None
+    /// Scenery prototypes with scattered and authored placements
+    pub prototypes: Vec<art.Prototype> = []
+    /// Scenery prototype cluster trees (`prototypeHierarchy`)
+    pub scenery_groups: Vec<art.ClusterGroup> = []
+    /// Loaded scenery detail pages (`1..31`, props and prototypes)
+    pub scenery_pages: Vec<(u32, art.Geometry)> = []
 }
 
-/// Which camera a picture is taken with, and how its pixels are read.
-@derive(Copy)
-priv struct Seen { eye: pe_math.Vec3, target: pe_math.Vec3, fov: f32, roll: f32, cut: bool }
+/// Whether this running scene carries a decoded baked-light atlas sheet.
+pub fn RunningScene.has_baked_light(s: RunningScene) -> bool { !(s.baked_light is .None) || s.painter.has_baked_light() }
 
-priv fn mixed(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
-
-/// The camera on its way from one tick to the next. Nothing lies between the two sides of a jump.
-priv fn seen_between(a: world.Lens, b: world.Lens, t: f32) -> Seen {
-    let (eye, target) = (pe_math.Vec3.from_array(b.eye), pe_math.Vec3.from_array(b.target))
-    if b.cut || t >= 1.0f32 { return Seen { eye, target, fov: b.fov, roll: b.roll, cut: b.cut } }
-    Seen { eye: pe_math.Vec3.from_array(a.eye).lerp(eye, t), target: pe_math.Vec3.from_array(a.target).lerp(target, t), fov: mixed(a.fov, b.fov, t), roll: mixed(a.roll, b.roll, t), cut: false }
+/// Evaluates directional baked air-probe irradiance from `RunningScene.baked_light` at `(pos, normal)`.
+pub fn RunningScene.sample_baked_air(s: RunningScene, pos: pe_math.Vec3, normal: pe_math.Vec3) -> Option<pe_math.Vec3> {
+    let .Some(sheet) = s.baked_light else { return .None }
+    let .Some(meta) = s.light_meta else { return .None }
+    let .Some(air) = meta.air else { return .None }
+    if sheet.air.is_empty() { return .None }
+    .Some(stage_sample_air_probes(air, sheet.air.view_of(), pos, normal))
 }
 
-priv fn emitter_pose(p: world.ActorPose, off: bool) -> world.EmitterPose {
-    world.EmitterPose {
-        translation: p.at.translation, rotation: p.at.rotation, scale: p.at.scale, visible: p.visible && !off, tint: p.tint, emission: p.emission, opacity: p.opacity
-    }
+/// Evaluates a box-projected reflection cubemap from `RunningScene.baked_light` at `(pos, refl, roughness)`.
+pub fn RunningScene.sample_baked_mirror(s: RunningScene, pos: pe_math.Vec3, refl: pe_math.Vec3, roughness: f32) -> Option<pe_math.Vec3> {
+    let .Some(sheet) = s.baked_light else { return .None }
+    let .Some(meta) = s.light_meta else { return .None }
+    let .Some(mir) = meta.mirror else { return .None }
+    if sheet.mirror.is_empty() { return .None }
+    stage_sample_mirror(s.picture.volumes.view_of(), mir, sheet.mirror.view_of(), pos, refl, roughness)
 }
 
-/// How an actor is shown between two ticks, for what hangs from it.
+/// Number of resident scenery clusters (ground, mountains, river, props, prototypes).
+pub fn RunningScene.scenery_cluster_count(s: RunningScene) -> u64 { s.picture.scenery.clusters.len() }
+
+/// How an actor is shown between two ticks, for what hangs from it (ER-133: root pose only,
+/// never requesting fracture piece joints for attached lights, decals, or emitters).
 priv fn carried_pose(a: world.Arcade, id: str, t: f32) -> Option<world.EmitterPose> {
-    let .Some(who) = a.poses.ref_of(id) else { return .None }
-    let .Some(place) = a.poses.place_of(who) else { return .None }
-    let .Some(shown) = a.shown(place, t) else { return .None }
-    .Some(emitter_pose(shown, false))
+    let .Some(shown) = a.root_presentation(id, t) else { return .None }
+    .Some(world.emitter_pose(shown, false))
 }
 
-/// Who carries an emitter after a tick, and before it.
-priv fn mount_of(p: world.Poses, id: str) -> world.EmitterMount {
-    let none = world.EmitterMount { pose: .None, before: .None }
-    let .Some(who) = p.ref_of(id) else { return none }
-    let .Some(place) = p.place_of(who) else { return none }
-    let (.Some(now), .Some(old)) = (p.val_at_view(place), p.before_at(place)) else { return none }
-    world.EmitterMount { pose: .Some(emitter_pose(now, p.is_off(place))), before: .Some(emitter_pose(old, false)) }
+/// Static sites have no driver. Several child emitters can share a driver.
+/// Verify the name before reusing a row after scene changes and actor reordering.
+fn follow_emitters(p: world.Poses, places: [world.EmitterPlace], mut slots: Vec<Option<u64>>, mut mounts: Vec<world.EmitterMount>) {
+    world.follow_emitters(p, places, mut slots, mut mounts)
 }
 
 /// Before each of its pictures: puts finer triangles, maps and rows of the sky in place that were read, and
@@ -117,49 +139,233 @@ priv fn stream_files(mut s: RunningScene, mut k: pe_render.Keeper, mut files: ar
 /// Whether the next pictures may get finer triangles, maps or a finer sky without anything moving in them.
 pub fn RunningScene.is_loading(s: RunningScene, files: art.PackFiles) -> bool { s.clearing || !s.feed.idle() || files.pages_waiting() > 0u64 }
 
+/// Cut temporal history in the stage too, including split views. A cut in
+/// the outer camera controller alone does not reach the render passes.
+pub fn RunningScene.reset_cut(mut s: RunningScene) {
+    s.fresh = true
+    s.jumped = .None
+    s.last_shown = .None
+}
+
+/// A named move within the loaded stream retains the scene, geometry and
+/// texture pools. Nothing lit or emitted at the old place follows the move.
+/// A different project always takes the full scene-opening path.
+pub fn RunningScene.relocate(mut s: RunningScene, a: world.Arcade, tick: u32) {
+    s.reset_cut()
+    s.lit = false
+    s.ticks = tick
+    s.painter.extras.far_field.relocate()
+    s.painter.reset_cell_lamps()
+    s.painter.invalidate_shadow_maps()
+    s.picture.terrain = a.terrain.clone_terrain()
+    let places = std.mem.replace(mut s.book.places, Vec.new<world.EmitterPlace>())
+    s.book = world.EmitterBook.new(move places)
+    s.mount_places.clear()
+    follow_emitters(a.poses, s.book.places, mut s.mount_places, mut s.mounts)
+    s.book.record(tick, s.mounts)
+    if !s.painter.scene.is_empty() && !s.painter.scene[0u64].living.is_empty() {
+        s.painter.scene[0u64].living[0u64].tick(a.poses)
+    }
+}
+
 /// The world has taken a tick.
 pub fn RunningScene.tick(mut s: RunningScene, a: world.Arcade) {
     s.ticks += 1u32
-    if !s.painter.scene.is_empty() { s.painter.scene[0u64].living[0u64].tick(a.poses) }
-    let mounts = [mount_of(a.poses, id) for id in s.mounts]
-    s.book.record(s.ticks, mounts)
+    if a.terrain.field is .Some(field) && field.window is .Some(w) && w.streamed {
+        let same_origin = s.picture.terrain.field is .Some(held) && held.window is .Some(old) && old.origin == w.origin
+        if !same_origin { s.picture.terrain = a.terrain.clone_terrain() }
+    }
+    if !s.painter.scene.is_empty() && !s.painter.scene[0u64].living.is_empty() { s.painter.scene[0u64].living[0u64].tick(a.poses) }
+    if a.history is .Some(history) && history.book.same_sources(s.book) { return }
+    follow_emitters(a.poses, s.book.places, mut s.mount_places, mut s.mounts)
+    s.book.record(s.ticks, s.mounts)
 }
 
 /// Draws what lies the part `alpha` of the way from the tick before to the last one. `into` is the image of
 /// the window, if the picture has to go there.
 pub fn RunningScene.draw(mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, alpha: f32) -> Result<gpu.Fence, str> {
-    let sent = s.drawn(mut k, a, alpha, false)?
-    s.fresh = false
-    s.lit = true
-    .Ok(sent)
+    s.draw_lens(mut k, a, alpha, .None)
+}
+
+/// A presentation controller may supply a resolved eye without touching the
+/// world or displacing the camera the script sees on its next tick.
+pub fn RunningScene.draw_lens(
+    mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, alpha: f32, lens: Option<world.Lens>,
+    chosen: bool = false, reduced_motion: bool = false,
+) -> Result<gpu.Fence, str> {
+    s.drawn(mut k, a, alpha, false, !chosen, lens, { _stage: pe_plugin.RenderStage, _ctx: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder => }, reduced_motion, chosen)
+}
+
+/// Draw the same interpolated game frame with render plugins attached to the
+/// command encoder, preserving seats, shared views, lights and post-processing.
+pub fn RunningScene.draw_with_stages(
+    mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, alpha: f32,
+    on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder| -> (),
+    lens: Option<world.Lens> = .None, chosen: bool = false, reduced_motion: bool = false,
+) -> Result<gpu.Fence, str> {
+    s.drawn(mut k, a, alpha, false, !chosen, lens, on_stage, reduced_motion, chosen)
+}
+
+/// For hosts that supply their own display cameras, including a single
+/// editor viewport inspecting a game that normally uses a split display.
+pub fn RunningScene.draw_single(mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, alpha: f32) -> Result<gpu.Fence, str> {
+    s.drawn(mut k, a, alpha, false, false, .None, { _stage: pe_plugin.RenderStage, _ctx: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder => })
 }
 
 /// Lets light bounce as in a picture that nobody sees, for one that waits until it has come to rest. The
 /// next picture begins like the first one. `Painter.light_settling` says whether more of this would help.
 pub fn RunningScene.settle(mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade) -> Result<gpu.Fence, str> {
-    let sent = s.drawn(mut k, a, 1.0f32, true)?
-    s.fresh = true
+    s.drawn(mut k, a, 1.0f32, true, false, .None, { _stage: pe_plugin.RenderStage, _ctx: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder => })
+}
+
+priv fn RunningScene.drawn(mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, alpha: f32, unseen: bool, seats: bool, lens: Option<world.Lens>, on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder| -> (), reduced_motion: bool = false, chosen: bool = false) -> Result<gpu.Fence, str> {
+    let t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+    let seen = lens ?? a.camera.interpolated(a.previous_camera, t)
+    let whole = std.u32.saturating_sub(s.ticks, 1u32)
+    let seconds = if t >= 1.0f32 { s.ticks.to_f32() / world.HZ.to_f32() } else { ((whole.to_f64() + t.to_f64()) / world.HZ.to_f64()).to_f32() }
+    s.picture.lens.apply_game(seen)
+    if reduced_motion { s.picture.lens.roll = 0.0f32 }
+    if seen.far_meters is .None {
+        s.picture.lens.far = s.painter.extras.far_field.model_horizon(s.picture.lens.far)
+    }
+    s.picture.lens.seconds = seconds
+    if s.picture.lens.film is .Some(observation) { observation.apply(mut s.picture.lens)? }
+    s.resolve_weather(a.weather.current(), a.water_y, s.picture.lens.eye, s.picture.lens.seconds)
+    // A jump is one for the first picture after its tick, and not for others that follow before the next.
+    let shown = s.last_shown ?? 0u32
+    let missed = !unseen && a.runtime.missed_camera_cut(shown, s.ticks)
+    let cut = (if unseen { !s.lit } else { s.fresh }) || missed || (seen.cut && s.jumped != .Some(s.ticks))
+    let how = pe_render.Onset { cut, jitter: s.options.jitter, read: s.options.read && !unseen, unseen }
+    let views = Vec.new<pe_render.SeatLens>()
+    if seats && a.runtime.view_count() > 0u32 {
+        let cameras = a.runtime.seat_views(t, s.options.shown[0u64], s.options.shown[1u64])
+        for i in 0u64..cameras.len() {
+            let v = pe_render.SeatLens.of(s.picture.lens, cameras[i])
+            if reduced_motion { v.lens.roll = 0.0f32 }
+            v.cut = (v.cut && s.last_shown != .Some(s.ticks)) || a.runtime.missed_view_cut(i, shown, s.ticks)
+            views.push(v)
+        }
+        how.cut = s.fresh
+    }
+    if (seats || chosen) && !s.picture.targets.is_empty() { s.picture.target_states = a.runtime.target_views(alpha) }
+    let current_grade = if seen.grade is .Some(_) { seen.grade } else { a.runtime.post_grade }
+    if !chosen && (current_grade is .Some(_) || seen.optics is .Some(_)) {
+        let saved = s.picture.now
+        let effects = s.options.tier.lens_effects() && s.picture.lens.film is .None
+        let optics: Option<world.CameraOptics> = if effects { seen.optics } else { .None }
+        if optics is .Some(o) { s.picture.now.optics = o.compile(seen.fov, 1.0f32)? }
+        if current_grade is .Some(grade) {
+            s.picture.now.graded = true
+            s.picture.now.display = grade.compile().params
+            s.picture.now.adapts = grade.adapts()
+            s.picture.now.streaks = if effects { grade.streaks(optics) } else { pe_math.Vec4.zero() }
+        } else if optics is .Some(_) {
+            let streaks = world.Grade.default().streaks(optics)
+            if s.picture.now.streaks.x <= 0.0f32 { s.picture.now.streaks = streaks }
+            s.picture.now.streaks.z = streaks.z
+        }
+        let result = s.resolve_with_stages(mut k, a, t, cut, how, views.view_of(), s.options.shown, on_stage)
+        s.picture.now = saved
+        return result
+    }
+    s.resolve_with_stages(mut k, a, t, cut, how, views.view_of(), s.options.shown, on_stage)
+}
+
+/// Draws a resolved lens from the game, editor or XR host. Projected overrides
+/// must still use the same interpolation, lights and particle history as the
+/// main camera. Only a successful visible presentation consumes a fresh cut.
+pub fn RunningScene.draw_resolved(
+    mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, t: f32,
+    cut: bool, how: pe_render.Onset, views: [pe_render.SeatLens], display: [u32; 2],
+) -> Result<gpu.Fence, str> {
+    s.resolve_with_stages(mut k, a, t, cut, how, views, display, { _stage: pe_plugin.RenderStage, _ctx: pe_render.PainterStageCtx, mut _e: pe_gpu_abi.CommandEncoder => })
+}
+
+/// Install the complete next set, including an empty set when the control
+/// has been released. The boxes belong to this picture's probe pass.
+pub fn RunningScene.direct(mut s: RunningScene, move next: pe_render.SceneDirectives) {
+    s.picture.extra_boxes = std.mem.take(mut next.boxes)
+    s.directives = move next
+}
+
+priv fn RunningScene.refresh_layer(mut s: RunningScene, a: world.Arcade) {
+    if !s.painter.scene.is_empty() && !s.painter.scene[0u64].living.is_empty() {
+        s.painter.scene[0u64].living[0u64].tick(a.poses, true)
+    }
+}
+
+@inline(never)
+priv fn layered_picture(a: world.Arcade, layers: std.json.Value, t: f32) -> Result<std.Box<world.Arcade>, str> {
+    let sample = std.Box.new(a.clone_arcade())
+    let slot = sample.view_of_mut()
+    slot[0u64].direct_film(layers, t)?
+    .Ok(move sample)
+}
+
+priv fn RunningScene.resolve_with_stages(
+    mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, t: f32,
+    cut: bool, how: pe_render.Onset, views: [pe_render.SeatLens], display: [u32; 2],
+    on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder| -> (),
+) -> Result<gpu.Fence, str> {
+    // A preview is consumed once. A later capture or a failed device frame
+    // cannot compound its turn on the next camera.
+    let hands = std.mem.replace(mut s.xr_actors, pe_render.XrOverrides {})
+    let target = s.picture.lens.target
+    let pivot: Option<pe_math.Mat4> = .None
+    if s.picture.lens.look_preview.take() is .Some(preview) && views.is_empty() && !how.unseen {
+        let (turned, correction) = preview.apply(s.picture.lens.eye, target)?
+        s.picture.lens.target = turned
+        pivot = correction
+    }
+    let result = if s.directives.actors is .Some(layers) {
+        // The game and the next sample retain the original pose. The
+        // presentation must also restore actors that stayed still between ticks.
+        match layered_picture(a, layers, t) {
+            .Err(e) => .Err(e)
+            .Ok(sample) => {
+                s.refresh_layer(sample.view_of()[0u64])
+                let shown = s.draw_presented(mut k, sample.view_of()[0u64], t, cut, how, views, display, pivot, hands, on_stage)
+                s.refresh_layer(a)
+                move shown
+            }
+        }
+    } else { s.draw_presented(mut k, a, t, cut, how, views, display, pivot, hands, on_stage) }
+    s.picture.lens.target = target
+    result
+}
+
+priv fn RunningScene.draw_presented(
+    mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, t: f32,
+    cut: bool, how: pe_render.Onset, views: [pe_render.SeatLens], display: [u32; 2],
+    pivot: Option<pe_math.Mat4>, hands: pe_render.XrOverrides,
+    on_stage: |pe_plugin.RenderStage, pe_render.PainterStageCtx, mut pe_gpu_abi.CommandEncoder| -> (),
+) -> Result<gpu.Fence, str> {
+    let seconds = s.picture.lens.seconds
+    s.painter.sample_materials(a.runtime, t)
+    sample_scene_lamps(mut s.painter, a, s.picture.lens.eye, pe_render.LampMoment { tick: s.ticks, alpha: t, whole: !s.picture.live }, hands)
+    s.directives.illuminate(mut s.painter, s.picture.lens)?
+    if s.painter.extras.lamps.sources is .Some(lamps) {
+        for i in 0u64..std.num.min(s.picture.lamps.len(), lamps.current.len()) { s.picture.lamps[i].light = lamps.current[i] }
+    }
+    if !s.painter.scene.is_empty() { s.painter.scene[0u64].step_living(a.poses, t, seconds, cut, pivot, hands) }
+    s.decals.sample(a, s.ticks, t, mut s.picture.air, hands)
+    s.sample_particles(mut k, a, t)?
+    let sent = s.painter.next_views_with_stages(mut k, mut s.picture, how, views, display, on_stage)?
+    if !how.unseen {
+        s.last_shown = .Some(s.ticks)
+        if cut { s.jumped = .Some(s.ticks) }
+    }
+    s.fresh = how.unseen
     s.lit = true
     .Ok(sent)
 }
 
-priv fn RunningScene.drawn(mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, alpha: f32, unseen: bool) -> Result<gpu.Fence, str> {
-    let t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
-    let seen = seen_between(a.previous_camera, a.camera, t)
-    let whole = std.u32.saturating_sub(s.ticks, 1u32)
-    let seconds = if t >= 1.0f32 { s.ticks.to_f32() / world.HZ.to_f32() } else { ((whole.to_f64() + t.to_f64()) / world.HZ.to_f64()).to_f32() }
-    s.picture.lens.eye = seen.eye
-    s.picture.lens.target = seen.target
-    s.picture.lens.fov = seen.fov
-    s.picture.lens.roll = seen.roll * (std.f32.PI / 180.0f32)
-    s.picture.lens.seconds = seconds
-    let gain = s.sky.shine(seen.eye, seconds, mut s.picture.sky)
-    s.picture.sky.exposure_gain = gain
-    s.light_lamps(a, seen.eye, t)
-    // A jump is one for the first picture after its tick, and not for others that follow before the next.
-    let cut = (if unseen { !s.lit } else { s.fresh }) || (seen.cut && s.jumped != .Some(s.ticks))
-    if seen.cut { s.jumped = .Some(s.ticks) }
-    if !s.painter.scene.is_empty() { s.painter.scene[0u64].living[0u64].step(a.poses, t, seconds, cut) }
+/// Live views and held diagnostic frames must sample the same emitter
+/// history, transforms and water field without advancing the simulation.
+pub fn RunningScene.sample_particles(
+    mut s: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, t: f32,
+    reset: Option<bool> = .None,
+) -> Result<(), str> {
     let poses: Vec<Option<pe_render.FlightPose>> = []
     for f in s.flights {
         let own = carried_pose(a, f.own, t)
@@ -168,25 +374,39 @@ priv fn RunningScene.drawn(mut s: RunningScene, mut k: pe_render.Keeper, a: worl
         poses.push(match pose { .Some(p) => .Some(pe_render.FlightPose { pose: p, direct: direct || f.own == f.root }), .None => .None })
     }
     let tops = [carried_pose(a, id, t) for id in s.tops]
-    s.painter.fly(s.picture, s.book, poses, tops, pe_render.Airborne { tick: s.ticks, alpha: t, fresh: s.fresh, shown: s.options.effects })
-    s.painter.next(mut k, s.picture, pe_render.Onset { cut, jitter: s.options.jitter, read: s.options.read && !unseen, unseen })
+    s.painter.particle_water(mut k, a.water_records)?
+    let flight = pe_render.Airborne { tick: s.ticks, alpha: t, fresh: reset ?? s.fresh, shown: s.options.effects }
+    if a.history is .Some(history) && history.book.same_sources(s.book) {
+        s.painter.fly(s.picture, history.book, poses, tops, flight)
+    } else {
+        s.painter.fly(s.picture, s.book, poses, tops, flight)
+    }
+    .Ok(())
 }
 
 /// Brings the lamps to where they are now, and lets them flicker.
-priv fn RunningScene.light_lamps(mut s: RunningScene, a: world.Arcade, eye: pe_math.Vec3, t: f32) {
-    if s.picture.lamps.is_empty() { return }
+pub fn RunningScene.sample_decals(mut s: RunningScene, a: world.Arcade, alpha: f32) {
+    s.decals.sample(a, s.ticks, alpha, mut s.picture.air)
+}
+
+pub fn sample_scene_lamps(mut painter: pe_render.Painter, a: world.Arcade, eye: pe_math.Vec3, at: pe_render.LampMoment, hands: pe_render.XrOverrides = pe_render.XrOverrides {}) {
+    if painter.extras.lamps.sources is .None { return }
+    if a.runtime.levels is .Some(lv) && lv.grid is .Some(grid) && grid.stream is .Some(cfg) && lv.stream is .Some(st) {
+        painter.sync_far_lamps(st, cfg, at)
+    }
     let poses: Vec<Option<pe_render.LampPose>> = []
-    for id in s.lamps.asked {
-        poses.push(match carried_pose(a, id, t) {
+    let .Some(lamps) = painter.extras.lamps.sources else { return }
+    for id in lamps.asked {
+        poses.push(match hands.lookup(a, id, at.alpha) {
             .Some(p) => .Some(pe_render.LampPose {
-                scale: pe_math.Vec3.from_array(p.scale), translation: pe_math.Vec3.from_array(p.translation), visible: p.visible
-                rotation: pe_math.Quat.from_xyzw(p.rotation[0u64], p.rotation[1u64], p.rotation[2u64], p.rotation[3u64])
+                scale: pe_math.Vec3.from_array(p.at.scale), translation: pe_math.Vec3.from_array(p.at.translation), visible: p.visible
+                rotation: pe_math.Quat.from_array(p.at.rotation)
+                light: match p.light { .Some(light) => .Some(pe_render.LampSpec.of(light)), .None => .None }
             })
             .None => .None
         })
     }
-    s.lamps.sample(pe_render.LampMoment { tick: s.ticks, alpha: t }, [eye], poses)
-    for i in 0u64..s.picture.lamps.len() { s.picture.lamps[i].light = s.lamps.current[i] }
+    painter.sample_lamps(at, [eye], poses)
 }
 
 /// What the card still has to answer, each with its number and how many bytes that has.
@@ -194,3 +414,39 @@ pub fn RunningScene.awaits(s: RunningScene) -> Vec<(u32, u64)> { s.painter.await
 
 /// Takes one of those answers, or nothing where the card failed to give it.
 pub fn RunningScene.hear(mut s: RunningScene, request: u32, answer: [u8]) { s.painter.hear(request, answer) }
+
+/// Live memory-pool & virtual-texture telemetry snapshot from the active painter & keeper.
+pub fn RunningScene.pool_report(s: RunningScene, k: pe_render.Keeper) -> pe_render.PainterPoolReport {
+    s.painter.pool_report(k)
+}
+
+/// Dynamically resizes texture, virtual-tile, and geometry pools to `next` budgets.
+pub fn RunningScene.resize_pools(mut s: RunningScene, mut k: pe_render.Keeper, next: pe_render.RenderBudgets, card: Option<pe_render.GpuCard>) -> Result<bool, str> {
+    s.options.pages = .Some(next.geometry_budget)
+    s.painter.resize_pools(mut k, s.feed.layers_view(), next, card)
+}
+
+/// The same sky solver serves the game camera, custom views and GI warmup.
+/// In particular a script edit must change the clouds and surface as well as the
+/// frame uniforms, and clearing a camera override must restore the live weather.
+pub fn RunningScene.resolve_weather(mut s: RunningScene, w: world.Weather, water_y: f32, eye: pe_math.Vec3, seconds: f32) {
+    s.sky.weather = w
+    let gain = s.sky.shine(eye, seconds, mut s.picture.sky)
+    s.picture.sky.exposure_gain = gain
+    s.picture.air.clouds = .Some(s.sky.clouds())
+    apply_conditions(mut s.picture, w, water_y)
+}
+
+pub fn apply_conditions(mut picture: pe_render.Picture, w: world.Weather, water_y: f32) {
+    picture.now.weather = pe_math.Vec4.new(w.wind, w.clouds, w.rain, water_y)
+    picture.now.exposure = w.exposure
+    picture.now.fog = w.fog
+    picture.air.weather = pe_render.FogWeather { snow: w.snow, lightning: w.lightning, wetness: w.wetness, snow_cover: w.snow_cover }
+    picture.air.ambient_gain = pe_atmosphere.ambient_gain(w)
+}
+
+
+/// True for a camera cut between the last frame shown and this one.
+pub fn RunningScene.missed_camera_cut(s:RunningScene,a:world.Arcade)->bool {
+    a.runtime.missed_camera_cut(s.last_shown ?? 0u32,s.ticks)
+}

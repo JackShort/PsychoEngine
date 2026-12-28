@@ -1,0 +1,181 @@
+/// The packed table belongs to the derived model, including the part
+/// numbers of its skin. Runtime, editing and recooking all use that order.
+namespace pe_destruction
+
+struct WProduct {
+    model: art.ModelFile
+    table: std.json.Value
+    report: std.json.Value
+}
+
+fn wr_number(v: f32) -> std.json.Value {
+    jf64(std.f64.round(v.to_f64()*1000.0f64)/1000.0f64)
+}
+
+fn wr_numbers(values: [f32]) -> std.json.Value {
+    let row = Vec.with_capacity<std.json.Value>(values.len())
+    for v in values { row.push(wr_number(v)) }
+    jlist(move row)
+}
+
+fn wr_matter(m: std.json.Value) -> std.json.Value {
+    let row = Vec.with_capacity<std.json.Value>(4u64)
+    for key in ["density","friction","restitution","brittleness"] {
+        row.push(jget(m,key) ?? jnull())
+    }
+    jlist(move row)
+}
+
+fn wr_materials(palette: [str], fallback: std.json.Value) -> std.json.Value {
+    let values = Vec.with_capacity<std.json.Value>(palette.len())
+    for name in palette {
+        let m = material_resolve(name,.None) catch { DestructionError { .. } => jclone(fallback) }
+        let preset = Matter.preset(name)
+        let o = JObj.new()
+        o.put("name",jstr(name))
+        o.put("traits",wr_matter(m))
+        o.put("resistance",jget(m,"resistance") ?? jnull())
+        o.put("retention",jget(m,"retention") ?? jnull())
+        o.put("style",ju32(preset.style.to_u32()))
+        o.put("count",ju32(preset.count.to_u32()))
+        o.put("color",wr_numbers(preset.color))
+        o.put("finish",wr_numbers(preset.finish))
+        values.push(o.build())
+    }
+    jlist(move values)
+}
+
+fn wr_shell_table(cut: WCut, parts: WParts) -> std.json.Value {
+    let points = Vec.with_capacity<Vec<[f32;3]>>(parts.parts.len())
+    for _ in parts.parts { points.push([]) }
+    for i in 0u64..cut.triangles.len() {
+        let own = parts.owners[i].to_u64()
+        if own >= points.len() { continue }
+        for c in cut.triangles[i].corners { points[own].push(c.p.to_array()) }
+    }
+    let rows = Vec.with_capacity<std.json.Value>(points.len())
+    for group in points {
+        let hull = wreck_hull_around(group.view_of())
+        let coordinates = Vec.with_capacity<std.json.Value>(hull.points.len())
+        for x in hull.points { coordinates.push(ji32(x)) }
+        let indices = Vec.with_capacity<std.json.Value>(hull.triangles.len())
+        for j in hull.triangles { indices.push(ju32(j.to_u32())) }
+        let row = Vec.with_capacity<std.json.Value>(2u64)
+        row.push(jlist(move coordinates))
+        row.push(jlist(move indices))
+        rows.push(jlist(move row))
+    }
+    jlist(move rows)
+}
+
+fn wr_table(model: art.ModelFile, cut: WCut, parts: WParts, palette: [str], traits: WTraits, mounds: [WreckMound], r: WRecipe) -> std.json.Value fails { DestructionError } {
+    let v2 = traits.levels > 0u32 || palette.len() > 1u64 || r.ops.len() > 0u64
+    let matter = material_resolve(r.material,.None)?
+    let table = JObj.new()
+    table.put("version",ju32(if v2 { 2u32 } else { 1u32 }))
+    table.put("material",jstr(r.material))
+    table.put("matter",wr_matter(matter))
+    table.put("fit",match model.model.correction { .Some(m) => jf32_list(m.to_cols_array()), .None => jnull() })
+    let bounds = Vec.with_capacity<std.json.Value>(2u64)
+    bounds.push(wr_numbers(cut.lo.to_array()))
+    bounds.push(wr_numbers(cut.hi.to_array()))
+    table.put("bounds",jlist(move bounds))
+    let rows = Vec.with_capacity<std.json.Value>(parts.parts.len())
+    for p in parts.parts {
+        let row = Vec.with_capacity<std.json.Value>(8u64)
+        for x in p.center().to_array() { row.push(wr_number(x)) }
+        for x in p.hi.sub(p.lo).scale(0.5f32).to_array() { row.push(wr_number(x)) }
+        row.push(wr_number(p.volume))
+        let foot = if p.foot { 1u32 } else { 0u32 }
+        row.push(ju32(if p.lies { foot+1u32 } else { foot }))
+        rows.push(jlist(move row))
+    }
+    table.put("parts",jlist(move rows))
+    table.put("shells",wr_shell_table(cut,parts))
+    let joins = Vec.with_capacity<std.json.Value>(parts.joins.len())
+    for j in 0u64..parts.joins.len() {
+        let edge = parts.joins[j]
+        let row = Vec.with_capacity<std.json.Value>(5u64)
+        row.push(ju32(edge.a))
+        row.push(ju32(edge.b))
+        row.push(wr_number(edge.area))
+        if v2 {
+            row.push(ju32(traits.join_level(edge)))
+            row.push(wr_number(traits.strength[j]))
+        }
+        joins.push(jlist(move row))
+    }
+    table.put("joins",jlist(move joins))
+    let heaps = Vec.with_capacity<std.json.Value>(mounds.len())
+    for h in mounds { heaps.push(wr_numbers([h.at[0],h.at[1],h.at[2],h.radius,h.volume])) }
+    table.put("mounds",jlist(move heaps))
+    table.put("rubble",wr_number(r.rubble))
+    if traits.levels > 0u32 {
+        let clusters = Vec.with_capacity<std.json.Value>(traits.clusters.len())
+        for row in traits.clusters {
+            let values = Vec.with_capacity<std.json.Value>(traits.levels.to_u64())
+            for k in 0u64..traits.levels.to_u64() { values.push(ju32(row[k])) }
+            clusters.push(jlist(move values))
+        }
+        table.put("levels",ju32(traits.levels))
+        table.put("clusters",jlist(move clusters))
+    }
+    if v2 {
+        table.put("materials",wr_materials(palette,matter))
+        table.put("partMaterials",ju32_list(traits.material.view_of()))
+        let colors = Vec.with_capacity<std.json.Value>(traits.colors.len())
+        for c in traits.colors { colors.push(wr_numbers(c)) }
+        table.put("partColors",jlist(move colors))
+    }
+    table.build()
+}
+
+fn wr_report(model: art.ModelFile, cut: WCut, parts: WParts, palette: [str], traits: WTraits, heaps: u64) -> std.json.Value {
+    let standing = 0u64
+    let ground = 0u64
+    let open = 0u64
+    let volume = 0.0f32
+    for p in parts.parts {
+        if p.lies { ground += 1u64 } else if p.foot { standing += 1u64 }
+        volume += p.volume
+    }
+    for s in cut.solids { if !s.closed { open += 1u64 } }
+    let o = JObj.new()
+    o.put("pieces",ju64(parts.parts.len()))
+    o.put("joins",ju64(parts.joins.len()))
+    o.put("standing",ju64(standing))
+    o.put("onGround",ju64(ground))
+    o.put("heaps",ju64(heaps))
+    o.put("sourceTriangles",ju64(cut.source_triangles))
+    o.put("triangles",ju64(model.stream.indices.len()/3u64))
+    o.put("cutTriangles",ju64(cut.cut_triangles))
+    o.put("breakFaces",ju64(cut.break_faces))
+    o.put("patches",ju64(cut.patches))
+    o.put("vertices",ju64(model.stream.vertices.len()))
+    o.put("solids",ju64(cut.solids.len()))
+    o.put("openSolids",ju64(open))
+    o.put("size",wr_numbers(cut.size.to_array()))
+    o.put("volume",wr_number(volume))
+    if traits.levels > 0u32 {
+        o.put("levels",ju32(traits.levels))
+        o.put("clustersPerLevel",ju32_list(traits.counts.view_of()))
+    }
+    if palette.len() > 1u64 { o.put("materials",jstr_list(palette)) }
+    o.build()
+}
+
+fn wr_product(move data: art.ModelFile, r: WRecipe) -> WProduct fails { DestructionError } {
+    let cut = wr_cut_mesh(data,r)?
+    let (palette,ids) = wr_resolve(data,r)
+    let parts = wr_gather(cut,ids.view_of())
+    let traits = wr_paint(cut.triangles.view_of(),parts,ids.view_of())
+    wr_cluster(mut traits,parts,cut.pitch,r)
+    wr_modify(mut traits,mut parts,mut palette,r.ops.view_of())
+    let mounds = wr_heaps(mut cut,mut parts,r)
+    let joints = parts.parts.len()+mounds.len()
+    if joints > 65535u64 { fail destr_err("too many pieces") }
+    let model = wr_assemble(move data,cut.triangles.view_of(),parts.owners.view_of(),joints)?
+    let table = wr_table(model,cut,parts,palette.view_of(),traits,mounds.view_of(),r)?
+    let report = wr_report(model,cut,parts,palette.view_of(),traits,mounds.len())
+    WProduct { model: move model,table: move table,report: move report }
+}

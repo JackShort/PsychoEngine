@@ -1,0 +1,285 @@
+/// Command discovery for CLI, MCP and the typed client. Commands come from
+/// the active engine and its linked plugins. Pared-down profiles leave their
+/// absent commands and patch operations out of the public catalog.
+namespace engine
+
+fn command_allows_script(name: str) -> bool {
+    name != "script.run" && name != "script.submit" && name != "project.create"
+        && name != "session.open" && name != "session.list" && name != "session.close"
+}
+
+fn command_cost(effect: str, grant: Option<pe_plugin.Grant>) -> str {
+    match effect {
+        "job" | "test" | "export" => "worker"
+        "program" => "metered"
+        "catalog" | "acquire" => "network"
+        "run" | "edit" => "bounded"
+        "read" if grant == .Some(.Execute) => "replay"
+        _ => "local"
+    }
+}
+
+/// A field override replaces its generic type (oneOf and nullable fields may
+/// have no single JSON type). Retain all other fields of the signature.
+fn apply_schema_detail(base: str, detail: Option<str>) -> str {
+    let .Some(text) = detail else { return base.clone() }
+    let schema = object_value(base)
+    let extra = object_value(text)
+    if take_object(mut extra, "properties") is .Some(changes) {
+        let properties = take_object(mut schema, "properties") ?? empty_object()
+        if changes is .Object { keys, values } {
+            for i in 0u64..keys.len() { set_member(mut properties, keys[i], values[i].clone()) }
+        }
+        set_member(mut schema, "properties", move properties)
+        let _ = drop_member(mut extra, "properties")
+    }
+    overlay_json(mut schema, extra)
+    std.json.encode<std.json.Value>(schema)
+}
+
+fn public_output_schema(host: EnginePluginHost, name: str, result: str) -> str {
+    let fields = if result == "object" { "" } else { result.clone() }
+    let schema = apply_schema_detail(build_input_schema_from_sig(fields, false, false, false, true), published_output(name))
+    linked_schema(host, fields, schema)
+}
+
+fn linked_command(host: EnginePluginHost, def: pe_plugin.CommandDef) -> CommandSpec {
+    let effect = def.effect.name()
+    if host.owners.get_view(def.name) is .Some(pid) {
+        if missing_plugin_for_operation(def.name) == .Some(pid.to_owned()) {
+            if published_command(def.name) is .Some(spec) { effect = spec.effect.clone() }
+        }
+    }
+    CommandSpec {
+        name: def.name.clone(), domain: plugin_command_toolset_domain(def)
+        grant: def.grant, effect, signature: def.signature.clone(), result: def.result.clone()
+        summary: def.summary.clone(), needs_session: def.grant is .Some(_)
+    }
+}
+
+fn command_catalog(host: EnginePluginHost) -> Vec<CommandSpec> {
+    let rows = all_core_commands()
+    let names = host.commands_names()
+    for name in names {
+        if host.commands.get_view(name) is .Some(def) { rows.push(linked_command(host, def)) }
+    }
+    move rows
+}
+
+// The operation enum depends on which authoring plugins are loaded. Resolve
+// it after registration, so registration order cannot hide later plugins.
+fn linked_schema(host: EnginePluginHost, signature: str, schema: str) -> str {
+    if !signature.contains("ops:array") && !signature.contains("ops?:array") { return schema.clone() }
+    let jb = JsonOut.with_capacity(2048u64)
+    jb.push_raw("{\"properties\":{\"ops\":{\"type\":\"array\",\"items\":")
+    push_ops_items_schema(mut jb, linked_patch_ops(host))
+    jb.push_raw("}}}")
+    apply_schema_detail(schema, .Some(jb.into_str()))
+}
+
+fn public_input_schema(host: EnginePluginHost, spec: CommandSpec) -> str {
+    if host.commands.get_view(spec.name) is .Some(def) { return plugin_command_input_schema_json(host, def) }
+    linked_schema(host, spec.signature, ops_enriched_input_schema_json(spec))
+}
+
+fn catalog_description(host: EnginePluginHost, spec: CommandSpec, digest: str) -> str {
+    let jb = JsonOut.with_capacity(1024u64)
+    jb.push_raw("{\"name\":")
+    jb.push_str(spec.name)
+    jb.push_raw(",\"version\":1,\"kind\":\"operation\",\"domain\":")
+    jb.push_str(spec.domain)
+    jb.push_raw(",\"grant\":")
+    match spec.grant { .Some(g) => jb.push_str(g.name()), .None => jb.push_str("") }
+    jb.push_raw(",\"effect\":")
+    jb.push_str(spec.effect)
+    jb.push_raw(",\"summary\":")
+    jb.push_str(spec.summary)
+    jb.push_raw(",\"inputSchema\":")
+    jb.push_raw(public_input_schema(host, spec))
+    jb.push_raw(",\"outputSchema\":")
+    jb.push_raw(public_output_schema(host, spec.name, spec.result))
+    jb.push_raw(",\"cost\":")
+    jb.push_str(command_cost(spec.effect, spec.grant))
+    jb.push_raw(",\"targets\":[\"cli\",\"mcp\"")
+    if command_allows_script(spec.name) { jb.push_raw(",\"venom\"") }
+    jb.push_raw("],\"examples\":[")
+    jb.push_raw(published_example(spec.name) ?? ops_command_example_json(spec))
+    jb.push_raw("],\"errors\":[\"invalid_request\",\"capability_denied\",\"request_key_mismatch\",\"validation_failed\",\"revision_conflict\"]")
+    if spec.name == "scene.patch" || spec.name == "scene.plan" {
+        jb.push_raw(",\"operations\":")
+        jb.push_raw(linked_patch_ops_json(host))
+    }
+    jb.push_raw(",\"schemaDigest\":")
+    jb.push_str(digest)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Public schema identity includes the active component schemas, plugin
+/// commands and their enriched fields. Keep the transport ABI version
+/// separate so a lean client can still discover a differently linked host.
+pub fn EnginePluginHost.catalog_digest(host: EnginePluginHost) -> str {
+    if host.catalog_cache is .Some(found) { return found.clone() }
+    let core = registry_schema_digest()
+    if host.commands.len() == 0u64 && host.schemas.len() == 0u64 { return core }
+    let hash = pe_codec.Blake3Hasher.new()
+    hash.update_str(core)
+    for name in host.commands_names() {
+        let .Some(def) = host.commands.get_view(name) else { continue }
+        let spec = linked_command(host, def)
+        hash.update_str(catalog_description(host, spec, ""))
+    }
+    for key in host.schemas.names() {
+        if host.schemas.get_view(key) is .Some(schema) {
+            hash.update_str(json_str_literal(key))
+            hash.update_str(json_str_literal(schema.plugin.raw))
+            hash.update_str(json_str_literal(schema.summary))
+            hash.update_str(schema.schema_json)
+        }
+    }
+    hash.update_str(linked_patch_ops_json(host))
+    hash.finish_hex()
+}
+
+pub fn EnginePluginHost.prepare_catalog(mut host: EnginePluginHost) {
+    if host.catalog_cache is .None {
+        let digest = host.catalog_digest()
+        host.catalog_cache = .Some(move digest)
+    }
+}
+
+pub fn public_commands_json(host: EnginePluginHost) -> str {
+    let cmds = command_catalog(host)
+    let digest = host.catalog_digest()
+    let jb = JsonOut.with_capacity(cmds.len() * 1200u64)
+    jb.push_byte(91u8)
+    for i in 0u64..cmds.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw(catalog_description(host, cmds[i], digest))
+    }
+    jb.push_byte(93u8)
+    jb.into_str()
+}
+
+priv fn catalog_type_schema(mut text: std.bytes.Bytes, schema: std.json.Value, omit_session: bool) {
+    text.push_str("{ ")
+    if schema.get_view("properties") is .Some(.Object { keys, values }) {
+        for j in 0u64..keys.len() {
+            let key = keys[j]
+            if omit_session && key == "session" { continue }
+            let required = false
+            if schema.get_view("required") is .Some(.List { items }) {
+                for i in 0u64..items.len() {
+                    if items[i].as_str() == .Some(key.clone()) { required = true; break }
+                }
+            }
+            text.push_str(key)
+            text.push_str(if required { ": " } else { "?: " })
+            let ty = match j_opt_str(values[j], "type") ?? "" {
+                "integer" | "number" => "number"
+                "object" => "Record<string, unknown>"
+                "array" => "unknown[]"
+                "string" => "string"
+                "boolean" => "boolean"
+                _ => "unknown"
+            }
+            text.push_str(ty)
+            text.push_str(", ")
+        }
+    }
+    text.push_str("}")
+}
+
+fn append_command_declaration(mut text: std.bytes.Bytes, name: str, desc: std.json.Value) {
+    if !command_allows_script(name) { return }
+    text.push_str("declare function call(name: ")
+    text.push_str(json_str_literal(name))
+    text.push_str(", args: ")
+    catalog_type_schema(mut text, value_below(desc, ["inputSchema"]), true)
+    text.push_str("): Promise<")
+    catalog_type_schema(mut text, value_below(desc, ["outputSchema"]), false)
+    text.push_str(">\n")
+}
+
+pub fn command_declarations(host: EnginePluginHost) -> str {
+    let out = std.bytes.Bytes.with_capacity(16384u64)
+    out.push_str(PREVIEW_TYPES)
+    let rows = command_catalog(host)
+    for i in 0u64..rows.len() {
+        let spec = rows[i]
+        if !command_allows_script(spec.name) { continue }
+        let desc = empty_object()
+        set_member(mut desc, "inputSchema", object_value(public_input_schema(host, spec)))
+        set_member(mut desc, "outputSchema", object_value(public_output_schema(host, spec.name, spec.result)))
+        append_command_declaration(mut out, spec.name, desc)
+    }
+    append_gameplay_declarations(mut out)
+    append_plugin_declarations(mut out, host)
+    out.into_str_lossy()
+}
+
+priv const PREVIEW_TYPES: str = r###"declare const ctx: { session:string, revision:string, task:string, input:unknown, profile:"interactive"|"background" }
+declare function checkpoint(percent:number, data?:unknown):Promise<{percent:number}>
+type PreviewCamera = string | {eye:number[], target:number[], fov?:number, roll?:number,
+  nearMeters?:number, farMeters?:number, viewmodelFov?:number, viewmodelNearMeters?:number, viewmodel?:boolean,
+  grade?:object, optics?:object}
+type PreviewPass = "beauty"|"direct"|"indirect"|"specular"|"normals"|"shadow"|"shadows"|"albedo"|"bounce"|"emission"|"fog"|"material"|"localRadiance"|"airVisibility"|"cloud"|"skin"
+  |"color"|"velocity"|"objectIds"|"ids"|"materialIds"|"depth"|"wireframe"|"cost"
+  |"geomNormals"|"tangents"|"bitangents"|"tangentSign"|"uv"|"uvChecker"|"backfaces"|"position"|"roughness"|"metallic"|"ao"|"matcap"
+interface PreviewOptions {
+  camera?:PreviewCamera, views?:PreviewCamera[], resolution?:[number,number], warmup?:number,
+  revision?:string, build?:string, backend?:"auto"|"native"|"browser", tick?:number, recording?:object,
+  frames?:number, duration?:number, durationMs?:number, fps?:number,
+  audio?:boolean, buses?:string[], format?:"webm"|"mp4",
+  pass?:PreviewPass,
+  source?:"replay"|"live", attachment?:string, passes?:PreviewPass[]|"all", pathTrace?:boolean|object,
+  hdrPoints?:[number,number][], previewStops?:Record<string,number>
+}
+interface PreviewResult {
+  revision:string, build:string, tick:number, digest?:string, image:{id:string},
+  previews?:string[], thumbnails:string[],
+  video?:{id:string}, videoPath?:string, audio?:{id:string}, audioPath?:string,
+  hasAudio?:boolean, audioUnavailable?:string, format?:"webm"|"mp4", duration?:number,
+  encoding?:{decoded:number,verified:boolean,video?:string,audio?:string|null},
+  warm?:boolean, loaded?:boolean, reloaded?:boolean|string, backend?:"native"|"browser", backendFallback?:string
+}
+interface FilmShot {
+  camera?:string|Pick<Exclude<PreviewCamera,string>,"eye"|"target"|"fov"|"roll"|"nearMeters"|"farMeters">,
+  tick?:number, duration?:number, focus?:number|string, aperture?:number,
+  stabilization?:{version:1, mode:"transport"|"worldUp", up?:[number,number,number]},
+  nearMeters?:number, farMeters?:number
+}
+interface FilmOptions {
+  quality?:"preview"|"review"|"master", resolution?:"720p"|"1080p"|"4k"|[number,number],
+  format?:"webm"|"mp4"|"png", audio?:boolean, waitMs?:number, benchmark?:boolean,
+  frame?:number, frames?:number[], temporal?:number, spatial?:number, warmup?:number,
+  passes?:string[], rays?:number, shadows?:number, contactSheet?:object, samplingSeed?:number,
+  subjects?:string[], measures?:string[], safe?:[number,number,number,number], radius?:number, focusTolerancePx?:number
+}
+interface FilmSource extends FilmShot {
+  sequence?:string|object, shots?:(FilmShot & {id?:string,dissolve?:number,tracks?:object})[],
+  title?:string, fps?:number, shutter?:number, take?:string, recording?:object, recordingText?:string,
+  revision?:string, build?:string, fromPreview?:string
+}
+interface FilmResult {
+  plan:string, build:string, state?:string, job?:string, error?:object, imagePath?:string, videoPath?:string, audioPath?:string,
+  apertureSampling?:{limitPx:number, samplesPerView:number, pupilSampled:boolean, mode:string},
+  previews?:string[], thumbnails?:string[], encoding?:{decoded:number,verified:boolean}, estimate?:object
+}
+interface FilmActions<T> {
+  preview(options?:T):Promise<FilmResult>, still(options?:T):Promise<FilmResult>,
+  estimate(options?:T):Promise<FilmResult>, render(options?:T):Promise<FilmResult>
+}
+interface FilmStudio extends FilmActions<FilmSource & FilmOptions> {
+  shot(options:FilmSource):FilmActions<FilmOptions & {fps?:number}>,
+  sequence(shots:NonNullable<FilmSource["shots"]>, options?:FilmSource):FilmActions<FilmOptions>,
+  promote(preview:FilmResult|string, options?:FilmOptions):Promise<FilmResult>,
+  wait(ticket:FilmResult|string, timeoutMs?:number):Promise<FilmResult>
+}
+declare function studio(): {
+  film:FilmStudio,
+  scene:{snapshot():string, update(ops:object[]):Promise<{revision:string}>, undo(edit?:string):Promise<{revision:string}>},
+  render:{capture(options?:PreviewOptions):Promise<PreviewResult>, close():Promise<{closed:boolean}>,
+    compare(left:PreviewResult,right:PreviewResult):Promise<{verdict:string,conditionsMatch:boolean,difference:{changed:number}}>}
+}
+"###

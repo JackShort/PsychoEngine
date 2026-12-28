@@ -1,0 +1,785 @@
+/// Preflight and rollback for a running development browser. Changes are
+/// planned against the two sealed snapshots before contacting any consumer.
+namespace pe
+
+priv fn live_field(obj: std.json.Value, key: str) -> std.json.Value {
+    match obj.get_view(key) {
+        .Some(v) => v.to_owned()
+        .None => .Null
+    }
+}
+
+priv fn live_encoded(v: std.json.Value) -> str {
+    std.json.encode<std.json.Value>(v)
+}
+
+priv fn live_strings(names: [str]) -> std.json.Value {
+    let values = Vec.with_capacity<std.json.Value>(names.len())
+    for k in 0u64..names.len() { values.push(cli_text(names[k])) }
+    cli_list_value(move values)
+}
+
+priv fn live_issue(domain: str, code: str, id: Option<str>, message: str) -> std.json.Value {
+    let obj = std.json.object()
+    if !domain.is_empty() { obj.push("domain", cli_text(domain)) }
+    obj.push("code", cli_text(code))
+    if id is .Some(name) { obj.push("id", cli_text(name)) }
+    obj.push("message", cli_text(message))
+    obj.finish()
+}
+
+/// Index names once. A large world with a materials atlas can have thousands
+/// of pages. Repeated linear JSON key searches made preflight quadratic.
+priv struct LiveFile {
+    sha: str
+    bytes: u64
+}
+
+priv struct LiveFiles {
+    rows: pe_codec.SortedMap<LiveFile>
+    pages: pe_codec.SortedMap<u32>
+    slots: pe_codec.SortedMap<u32>
+    issues: Vec<std.json.Value>
+}
+
+priv fn live_page_number(s: str) -> Option<u32> {
+    let bytes: [u8] = s
+    if bytes.is_empty() { return .None }
+    for i in 0u64..bytes.len() {
+        if bytes[i] < 48u8 || bytes[i] > 57u8 { return .None }
+    }
+    let n = std.num.parse_u64(s) catch { _ => return .None }
+    if n > 4294967295u64 { return .None }
+    .Some(n.to_u32())
+}
+
+/// Both materials/slot-vlevel-x-y.mat and their per-level counterparts.
+priv fn live_page_slot(name: str) -> Option<u32> {
+    let tail = name.clone()
+    if tail.starts_with("levels/") {
+        let parts = name.split("/")
+        if parts.len() != 4u64 || !engine.is_valid_build_id(parts[1u64]) || engine.ascii_lower(parts[1u64]) != parts[1u64] { return .None }
+        tail = "${parts[2u64]}/${parts[3u64]}"
+    }
+    if !tail.starts_with("materials/") || !tail.ends_with(".mat") { return .None }
+    let b: [u8] = tail
+    let stem = std.text.from_utf8_lossy(b[10u64..(b.len() - 4u64)])
+    let pair = stem.split("-v")
+    if pair.len() != 2u64 { return .None }
+    let tiles = pair[1u64].split("-")
+    if tiles.len() != 3u64 { return .None }
+    for i in 0u64..3u64 {
+        if live_page_number(tiles[i]) is .None { return .None }
+    }
+    live_page_number(pair[0u64])
+}
+
+priv fn live_looks_like_page(name: str) -> bool {
+    if !name.ends_with(".mat") || !name.contains("-v") { return false }
+    if name.starts_with("materials/") { return true }
+    if name.starts_with("levels/") {
+        let parts = name.split("/")
+        return parts.len() >= 4u64 && parts[2u64] == "materials"
+    }
+    false
+}
+
+/// Decimal keys of fixed width keep slots sorted numerically.
+priv fn live_slot_key(slot: u32) -> str {
+    let digits = "0000000000${slot}"
+    let b: [u8] = digits
+    std.text.from_utf8_lossy(b[(b.len()-10u64)..b.len()])
+}
+
+priv fn live_slots(values: pe_codec.SortedMap<u32>) -> std.json.Value {
+    let ids = Vec.with_capacity<std.json.Value>(values.len())
+    for i in 0u64..values.len() { ids.push(std.json.Value.from_u64(values.val(i).to_owned().to_u64())) }
+    cli_list_value(move ids)
+}
+
+priv fn live_inventory(manifest: std.json.Value, build: str) -> LiveFiles {
+    let native = engine.j_opt_str(manifest, "kind") == .Some("local-native")
+    let index = LiveFiles {
+        rows: pe_codec.SortedMap.new<LiveFile>()
+        pages: pe_codec.SortedMap.new<u32>()
+        slots: pe_codec.SortedMap.new<u32>()
+        issues: Vec.new<std.json.Value>()
+    }
+    if manifest.get_view("files") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let name = keys[i]
+            let row = values[i]
+            let bytes = match row.get_view("bytes") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+            let sha = engine.j_opt_str(row, "sha256") ?? ""
+            let _ = index.rows.insert(name.clone(), LiveFile { bytes, sha: sha.clone() })
+            if !live_looks_like_page(name) { continue }
+            let .Some(slot) = live_page_slot(name) else {
+                index.issues.push(live_issue("materials", "invalid_virtual_page", .Some(name.clone()), "Malformed virtual texture page name \"${name}\""))
+                continue
+            }
+            let path = engine.j_opt_str(row, "path") ?? name.clone()
+            let why = if bytes == 0u64 || bytes > 536870912u64 {
+                "has invalid byte length ${bytes}"
+            } else if !engine.is_hex_64(sha) || engine.ascii_lower(sha) != sha {
+                "is missing a valid SHA-256 seal"
+            } else if path != name && (native || path != "app-${build}/${name}") {
+                "path \"${path}\" does not match build ${build}"
+            } else {
+                ""
+            }
+            if !why.is_empty() {
+                index.issues.push(live_issue("materials", "invalid_virtual_page", .Some(name.clone()), "Virtual texture page \"${name}\" ${why}"))
+                continue
+            }
+            let _ = index.pages.insert(name.clone(), slot)
+            let _ = index.slots.insert(live_slot_key(slot), slot)
+        }
+    }
+    move index
+}
+
+priv fn live_same_file(old: LiveFiles, next: LiveFiles, name: str) -> bool {
+    let .Some(a) = old.rows.get_view(name) else { return !next.rows.contains(name) }
+    let .Some(b) = next.rows.get_view(name) else { return false }
+    a.sha == b.sha
+}
+
+priv struct LivePageChange {
+    active: bool
+    reset: bool
+    summary: std.json.Value
+    forward: std.json.Value
+    reverse: std.json.Value
+    slots: pe_codec.SortedMap<u32>
+}
+
+priv fn live_page_route(file_set: LiveFiles, reset: bool) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("resetCache", .Bool { value: reset })
+    obj.push("pageCount", std.json.Value.from_u64(file_set.pages.len()))
+    obj.push("slots", live_slots(file_set.slots))
+    obj.finish()
+}
+
+priv fn live_page_change(old: LiveFiles, next: LiveFiles) -> LivePageChange {
+    let added = 0u64
+    let modified = 0u64
+    let removed = 0u64
+    let unchanged = 0u64
+    let colliding = pe_codec.SortedMap.new<u32>()
+    let slots = pe_codec.SortedMap.new<u32>()
+    for i in 0u64..next.pages.len() {
+        let name = next.pages.keys_view()[i]
+        let slot = next.pages.val(i).to_owned()
+        let key = live_slot_key(slot)
+        let _ = slots.insert(key.clone(), slot)
+        if !old.pages.contains(name) {
+            added += 1u64
+            if old.slots.contains(key) { let _ = colliding.insert(key, slot) }
+        } else if live_same_file(old, next, name) {
+            unchanged += 1u64
+        } else {
+            modified += 1u64
+            let _ = colliding.insert(key, slot)
+        }
+    }
+    for i in 0u64..old.pages.len() {
+        let slot = old.pages.val(i).to_owned()
+        let key = live_slot_key(slot)
+        let _ = slots.insert(key.clone(), slot)
+        if !next.pages.contains(old.pages.keys_view()[i]) {
+            removed += 1u64
+            if next.slots.contains(key) { let _ = colliding.insert(key, slot) }
+        }
+    }
+    let reset = added + removed + modified > 0u64
+    let o = std.json.object()
+    o.push("oldPages", std.json.Value.from_u64(old.pages.len()))
+    o.push("nextPages", std.json.Value.from_u64(next.pages.len()))
+    o.push("added", std.json.Value.from_u64(added))
+    o.push("removed", std.json.Value.from_u64(removed))
+    o.push("modified", std.json.Value.from_u64(modified))
+    o.push("unchanged", std.json.Value.from_u64(unchanged))
+    o.push("oldSlots", live_slots(old.slots))
+    o.push("nextSlots", live_slots(next.slots))
+    o.push("collidingSlots", live_slots(colliding))
+    o.push("admitsVirtual", .Bool { value: old.pages.is_empty() && !next.pages.is_empty() })
+    o.push("dropsVirtual", .Bool { value: !old.pages.is_empty() && next.pages.is_empty() })
+    o.push("cacheResetRequired", .Bool { value: reset })
+    LivePageChange {
+        active: !slots.is_empty()
+        reset
+        summary: o.finish()
+        forward: live_page_route(next, reset)
+        reverse: live_page_route(old, reset)
+        slots: move slots
+    }
+}
+
+/// Validate host writes using the declaration stored with this exact revision.
+/// Keep writer permissions, color conversion and scalar limits aligned with
+/// world::ParamSpec. Values in an undo request may refer to an outgoing parameter.
+priv fn live_params(world_doc: std.json.Value) -> std.json.Value {
+    if world_doc.get_view("game") is .Some(game) && game.get_view("play") is .Some(play) {
+        return live_field(play, "params")
+    }
+    .Null
+}
+
+priv fn live_host_writer(spec: std.json.Value) -> bool {
+    if spec.get_view("writers") is .Some(.List { items }) && items.len() > 0u64 {
+        for i in 0u64..items.len() {
+            if items[i] is .Str { value } && value == "host" { return true }
+        }
+        return false
+    }
+    true
+}
+
+priv fn live_param_number(name: str, spec: std.json.Value, value: f64, color: bool) -> Result<std.json.Value, str> {
+    if !(value >= -1e7 && value <= 1e7) {
+        return .Err("parameter ${name} must be finite within ±1e7")
+    }
+    let f = value.to_f32()
+    let lo = engine.j_opt_f64(spec, "min", if color { 0.0 } else { -1e7 }).to_f32()
+    let hi = engine.j_opt_f64(spec, "max", if color { 64.0 } else { 1e7 }).to_f32()
+    if f < lo { return .Err("parameter ${name} value ${f} is below min ${lo}") }
+    if f > hi { return .Err("parameter ${name} value ${f} exceeds max ${hi}") }
+    .Ok(.Number { value: std.json.Number { text: pe_codec.fmt_f32_shortest(f) } })
+}
+
+priv fn live_parse_param(name: str, spec: std.json.Value, raw: std.json.Value) -> Result<std.json.Value, str> {
+    let kind = engine.j_opt_str(spec, "type") ?? ""
+    if kind == "bool" {
+        if raw is .Bool { .. } { return .Ok(raw.clone()) }
+        return .Err("parameter ${name} expects a boolean")
+    }
+    if kind == "number" {
+        let .Some(n) = raw.as_f64() else { return .Err("parameter ${name} expects a number") }
+        return live_param_number(name, spec, n, false)
+    }
+    let color = kind == "color"
+    let output = Vec.new<std.json.Value>()
+    if color && raw is .Str { value } {
+        let .Ok(rgb) = world.parse_hex_color_linear(value) else {
+            return .Err("parameter ${name} color \"${value}\" must be #RRGGBB or [r, g, b]")
+        }
+        for i in 0u64..3u64 { output.push(live_param_number(name, spec, rgb[i].to_f64(), true)?) }
+        return .Ok(cli_list_value(move output))
+    }
+    let (count, expected) = match kind {
+        "vec2" => (2u64, "[x, y]")
+        "vec3" => (3u64, "[x, y, z]")
+        "vec4" => (4u64, "[x, y, z, w]")
+        "color" => (3u64, "#RRGGBB or [r, g, b]")
+        _ => return .Err("unknown parameter type ${kind}")
+    }
+    if raw is .List { items } && items.len() == count {
+        for i in 0u64..items.len() {
+            let .Some(n) = items[i].as_f64() else { return .Err("non-numeric ${kind}") }
+            output.push(live_param_number(name, spec, n, color)?)
+        }
+        return .Ok(cli_list_value(move output))
+    }
+    .Err("parameter ${name} expects ${expected}")
+}
+
+priv fn live_param_step(values: std.json.Value, names: [str], preview: bool, move clear: Vec<str>) -> LivePlannedStep {
+    let obj = std.json.object()
+    obj.push("kind", cli_text("paramSwap"))
+    obj.push("keys", live_strings(names))
+    obj.push("preview", .Bool { value: preview })
+    obj.push("clearPreview", live_strings(clear.view_of()))
+    LivePlannedStep {
+        kind: "paramSwap"
+        summary: obj.finish()
+        param_values: .Some(values.clone())
+        param_preview: preview
+        param_clear: move clear
+    }
+}
+
+priv fn live_parameter_steps(
+    args: std.json.Value, old: std.json.Value, next: std.json.Value,
+    mut steps: Vec<LivePlannedStep>, mut issues: Vec<std.json.Value>, mut warnings: Vec<std.json.Value>,
+) {
+    let preview = engine.j_opt_bool(args, "preview", false)
+    let initial = issues.len()
+    let leaving = cli_empty_obj()
+    let keeping = cli_empty_obj()
+    let removed_keys = Vec.new<str>()
+    let kept_keys = Vec.new<str>()
+    if args.get_view("params") is .Some(params) {
+        let .Object { keys, values } = params else {
+            issues.push(live_issue("params", "invalid_params", .None, "params must be a JSON object"))
+            return
+        }
+        for i in 0u64..keys.len() {
+            let name = keys[i]
+            let stays = next.get_view(name) is .Some(_)
+            let spec = if stays { live_field(next, name) } else { live_field(old, name) }
+            if spec is .Null {
+                issues.push(live_issue("params", "unknown_param", .Some(name.clone()), "unknown runtime parameter \"${name}\""))
+                continue
+            }
+            if !live_host_writer(spec) {
+                issues.push(live_issue("params", "writer_denied", .Some(name.clone()), "host writer not allowed for parameter \"${name}\""))
+                continue
+            }
+            match live_parse_param(name, spec, values[i]) {
+                .Err(why) => issues.push(live_issue("params", "invalid_param_value", .Some(name.clone()), why))
+                .Ok(parsed) => {
+                    if stays {
+                        cli_set_member(mut keeping, name.clone(), move parsed)
+                        kept_keys.push(name.clone())
+                    } else {
+                        cli_set_member(mut leaving, name.clone(), move parsed)
+                        removed_keys.push(name.clone())
+                    }
+                }
+            }
+        }
+    }
+    let removed_clear = Vec.new<str>()
+    let kept_clear = Vec.new<str>()
+    if args.get_view("clearPreview") is .Some(.List { items }) {
+        if items.len() > 0u64 && !preview {
+            let issue = live_issue("params", "clear_requires_preview", .None, "clearPreview requires preview: true")
+            cli_set_member(mut issue, "id", .Null)
+            issues.push(move issue)
+        }
+        for i in 0u64..items.len() {
+            let .Str { value: name } = items[i] else {
+                let issue = live_issue("params", "invalid_params", .None, "clearPreview must list parameter names")
+                cli_set_member(mut issue, "id", items[i].clone())
+                issues.push(move issue)
+                continue
+            }
+            if old.get_view(name) is .None && next.get_view(name) is .None {
+                issues.push(live_issue("params", "unknown_param", .Some(name.clone()), "unknown runtime parameter \"${name}\""))
+            } else if args.get_view("params") is .Some(p) && p.get_view(name) is .Some(_) {
+                issues.push(live_issue("params", "param_conflict", .Some(name.clone()), "\"${name}\" is in both params and clearPreview"))
+            } else if next.get_view(name) is .Some(_) {
+                kept_clear.push(name.clone())
+            } else {
+                removed_clear.push(name.clone())
+            }
+        }
+    }
+    if issues.len() != initial { return }
+    pe_codec.sort_strings(mut removed_keys)
+    pe_codec.sort_strings(mut kept_keys)
+    for i in 0u64..removed_keys.len() {
+        let k = removed_keys[i]
+        warnings.push(live_issue("params", "param_removed", .Some(k.clone()), "The new build does not declare runtime parameter \"${k}\", so its value goes with it"))
+    }
+    if !removed_keys.is_empty() || !removed_clear.is_empty() {
+        let first = live_param_step(leaving, removed_keys.view_of(), preview, move removed_clear)
+        let ordered = Vec.with_capacity<LivePlannedStep>(steps.len() + 1u64)
+        ordered.push(move first)
+        let prior = std.mem.replace(mut steps, Vec.new<LivePlannedStep>())
+        for step in move prior { ordered.push(move step) }
+        steps = move ordered
+    }
+    if !kept_keys.is_empty() || !kept_clear.is_empty() {
+        steps.push(live_param_step(keeping, kept_keys.view_of(), preview, move kept_clear))
+    }
+}
+
+/// The journal binds an immutable revision and manifest digest to each build.
+/// The browser can name a build, never a filesystem path or a digest to trust.
+priv struct LiveSnapshot {
+    id: str
+    root: str
+    draft: bool
+    seal: str
+    revision: str
+    manifest: std.json.Value
+    files: LiveFiles
+    project: Option<engine.Project>
+    doc: std.json.Value
+    pages: Option<str>
+}
+
+priv fn live_page_list(raw: str) -> Option<str> {
+    let .Ok(doc) = engine.parse_json_obj(raw) else { return .None }
+    let .Some(pages) = doc.get_view("pages") else { return .Some("") }
+    let .List { items } = pages else { return .None }
+    let out = ""
+    for i in 0u64..items.len() {
+        let .Some(digest) = engine.j_opt_str(items[i], "digest") else { return .None }
+        let .Some(num) = items[i].get_view("id") else { return .None }
+        let .Some(id) = num.as_u64() else { return .None }
+        if id > 4294967295u64 { return .None }
+        out.push("${id}:${digest.len()}:${digest}")
+    }
+    .Some(move out)
+}
+
+priv fn live_manifest_path(root: str, s: LiveSnapshot, file: str) -> Result<str, engine.EngineFault> needs { std.sys.Fs } {
+    let .Some(path) = live_host_resolve_manifest_file_path(root, s.root, s.draft, s.manifest, file) else {
+        return .Err(engine.EngineFault.new("invalid_manifest", "missing path for ${file}"))
+    }
+    .Ok(path)
+}
+
+priv fn live_disk_snapshot(root: str, id: str) -> Result<LiveSnapshot, engine.EngineFault> needs { std.sys.Fs } {
+    let (dir, draft, sha, manifest) = live_host_manifest_bundle(root, id)?
+    if engine.j_req_str(manifest, "build")? != id {
+        return .Err(engine.EngineFault.new("invalid_manifest", "wrong build ID"))
+    }
+    let files = live_inventory(manifest, id)
+    .Ok(LiveSnapshot {
+        id: id.clone()
+        root: dir
+        draft
+        seal: sha
+        revision: ""
+        manifest: move manifest
+        files: move files
+        project: .None
+        doc: .Null
+        pages: .None
+    })
+}
+
+priv fn live_build_root(svc: engine.EngineService) -> str {
+    match svc.folder { .Some(f) => f.root.clone(), .None => svc.store.root_label.clone() }
+}
+
+priv fn live_sealed_snapshot(svc: engine.EngineService, root: str, build: str) -> Result<LiveSnapshot, engine.EngineFault>
+needs { std.sys.Fs } {
+    let rev = engine.revision_for_build_or_draft(svc.jobs, svc.live.drafts, build)?
+    let s = live_disk_snapshot(root, build)?
+    let expected = if svc.jobs.seals.get_view(build) is .Some(rec) {
+        if s.draft { return .Err(engine.EngineFault.new("unknown_build", "missing finished build ${build}")) }
+        rec.manifest_sha256.clone()
+    } else if svc.jobs.sealed_builds.get_view(build) is .Some(rec) {
+        if s.draft { return .Err(engine.EngineFault.new("unknown_build", "missing finished build ${build}")) }
+        rec.manifest_sha256.clone()
+    } else if s.draft && svc.live.drafts.drafts.get_view(build) is .Some(rec) {
+        if engine.j_opt_str(s.manifest, "base") != .Some(rec.base.clone()) {
+            return .Err(engine.EngineFault.new("invalid_draft", "wrong draft base"))
+        }
+        rec.seal.clone()
+    } else {
+        return .Err(engine.EngineFault.new("unknown_build", "unsealed build ${build}"))
+    }
+    if expected != s.seal {
+        let message = if s.draft { "the draft of build ${build} changed on the drive" } else { "the menu of build ${build} changed on the drive" }
+        return .Err(engine.EngineFault.new("digest_mismatch", message))
+    }
+    let p = svc.store.read_revision(rev)?
+    if engine.j_opt_str(s.manifest, "project") != .Some(p.game.id.clone()) {
+        return .Err(engine.EngineFault.new("invalid_manifest", "build project mismatch"))
+    }
+    s.doc = engine.parse_json_obj(p.played_json())?
+    s.project = .Some(move p)
+    s.revision = rev
+    .Ok(move s)
+}
+
+priv fn live_known_build(root: str, build: str) -> bool needs { std.sys.Fs } {
+    let dir = live_games_dir(root)
+    let entries = std.sys.Fs.list(dir) catch { _ => return false }
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if !name.ends_with(".json") { continue }
+        let raw = std.sys.Fs.read_text("${dir}/${name}") catch { _ => continue }
+        let .Ok(rec) = engine.parse_json_obj(raw) else { continue }
+        let state = engine.j_opt_str(rec, "state") ?? ""
+        if state != "starting" && state != "running" { continue }
+        let known = engine.j_opt_str_list(rec, "checked")
+        if known.contains(build) { return true }
+    }
+    false
+}
+
+priv fn live_verify_whole(s: LiveSnapshot, copies: bool, checked: Option<str>) -> Result<(), engine.EngineFault>
+needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
+    let report = engine.verify_web_export_dir(s.root, .None, copies, checked)?
+    if report.manifest_sha256 != s.seal || report.build_id != s.id {
+        return .Err(engine.EngineFault.new("digest_mismatch", "build seal changed during preflight"))
+    }
+    .Ok(())
+}
+
+priv fn live_next_snapshot(
+    svc: engine.EngineService, root: str, old: LiveSnapshot, build: str,
+) -> Result<LiveSnapshot, engine.EngineFault> needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
+    let next = live_sealed_snapshot(svc, root, build)?
+    if next.draft {
+        let base = engine.j_req_str(next.manifest, "base")?
+        if !live_known_build(root, base) {
+            let whole = live_sealed_snapshot(svc, root, base)?
+            if whole.draft { return .Err(engine.EngineFault.new("invalid_draft", "draft base must be a finished build")) }
+            live_verify_whole(whole, true, .None)?
+        }
+        let path = live_manifest_path(root, next, "world.json")?
+        let bytes = std.sys.Fs.read(path) catch {
+            _ => return .Err(engine.EngineFault.new("digest_mismatch", "digest mismatch: world.json of a draft"))
+        }
+        if live_manifest_file_field(next.manifest, "world.json", "sha256") != .Some(pe_codec.sha256(bytes.view_of())) {
+            return .Err(engine.EngineFault.new("digest_mismatch", "digest mismatch: world.json of a draft"))
+        }
+    } else if engine.j_opt_str(next.manifest, "kind") == .Some("local-native") {
+        live_host_verify_changed_files(root, old.manifest, next.root, false, next.manifest)?
+    } else {
+        let checked: Option<str> = if live_known_build(root, old.id) { .Some(live_encoded(old.manifest)) } else { .None }
+        live_verify_whole(next, true, checked)?
+    }
+    .Ok(move next)
+}
+
+priv fn live_scenery_pages(root: str, s: LiveSnapshot) -> Option<str>
+needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
+    let .Ok(path) = live_manifest_path(root, s, "scenery.json") else { return .None }
+    let .Some(files) = s.manifest.get_view("files") else { return .None }
+    let .Some(row) = files.get_view("scenery.json") else { return .None }
+    if !path.ends_with("/scenery.json") { return .None }
+    let dir = path[0u64..(path.len() - 13u64)]
+    let .Ok(bytes) = engine.read_logical_export_file(dir, "scenery.json", .Some(row.to_owned())) else { return .None }
+    live_page_list(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+priv fn live_snapshot_pair(
+    svc: engine.EngineService, args: std.json.Value,
+) -> Result<(LiveSnapshot, LiveSnapshot), engine.EngineFault> needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
+    let root = live_build_root(svc)
+    let old = live_sealed_snapshot(svc, root, engine.j_req_str(args, "fromBuild")?)?
+    let next = live_next_snapshot(svc, root, old, engine.j_req_str(args, "build")?)?
+    if !live_same_file(old.files, next.files, "scenery.json") {
+        old.pages = live_scenery_pages(root, old)
+        next.pages = live_scenery_pages(root, next)
+    }
+    .Ok((move old, move next))
+}
+
+/// Select the same code that web/runtime.mjs instantiates. Orders also
+/// contain the generated glue, so their digest does not identify the live
+/// guest when the manifest supplies a compiled game.
+priv fn live_guest_name(manifest: std.json.Value, files: LiveFiles) -> Option<str> {
+    if engine.j_opt_str(manifest,"gameWasm") is .Some(name) && files.rows.contains(name) {
+        return .Some(name.clone())
+    }
+    if files.rows.contains("scripts/game.wasm") { .Some("scripts/game.wasm") } else { .None }
+}
+
+priv fn live_models_code_name(s: LiveSnapshot) -> str {
+    if live_guest_name(s.manifest,s.files) is .Some(name) { return name }
+    if s.files.rows.contains("orders.venom") { "orders.venom" } else { "orders.psbc" }
+}
+
+priv fn live_file_sha(s: LiveSnapshot, name: str) -> Option<str> {
+    match s.files.rows.get_view(name) { .Some(x) => .Some(x.sha.clone()), .None => .None }
+}
+
+priv fn live_material_file(name: str) -> bool {
+    name == "scenery.json" || name == "world.sky" || name.starts_with("materials/") || name.contains("/materials/")
+}
+
+priv fn live_manifest_delta(old: LiveSnapshot, next: LiveSnapshot) -> (bool, bool, std.json.Value, std.json.Value) {
+    let same_geometry = live_same_file(old.files, next.files, "scenery.json") || (old.pages is .Some(_) && old.pages == next.pages)
+    let materials = false
+    let reused_n = 0u64
+    let reused_b = 0u64
+    let rebuilt_n = 0u64
+    let rebuilt_b = 0u64
+    for i in 0u64..next.files.rows.len() {
+        let name = next.files.rows.keys_view()[i]
+        let bytes = next.files.rows.val(i).bytes
+        if live_same_file(old.files, next.files, name) {
+            reused_n += 1u64
+            reused_b += bytes
+        } else {
+            rebuilt_n += 1u64
+            rebuilt_b += bytes
+            if live_material_file(name) { materials = true }
+            if name.starts_with("scenery/") && name.ends_with(".mesh") { same_geometry = false }
+        }
+    }
+    for i in 0u64..old.files.rows.len() {
+        let name = old.files.rows.keys_view()[i]
+        if next.files.rows.contains(name) { continue }
+        if live_material_file(name) { materials = true }
+        if name.starts_with("scenery/") && name.ends_with(".mesh") { same_geometry = false }
+    }
+    let reused = std.json.object()
+    reused.push("files", std.json.Value.from_u64(reused_n))
+    reused.push("bytes", std.json.Value.from_u64(reused_b))
+    let rebuilt = std.json.object()
+    rebuilt.push("files", std.json.Value.from_u64(rebuilt_n))
+    rebuilt.push("bytes", std.json.Value.from_u64(rebuilt_b))
+    (same_geometry, materials, reused.finish(), rebuilt.finish())
+}
+
+priv struct LiveUpdatePlan {
+    steps: Vec<LivePlannedStep>
+    pages: LivePageChange
+    compatible: bool
+    report: std.json.Value
+}
+
+priv fn live_step(kind: str, move summary: std.json.Value) -> LivePlannedStep {
+    cli_set_member(mut summary, "kind", cli_text(kind))
+    LivePlannedStep {
+        kind: kind.clone()
+        summary: move summary
+        param_values: .None
+        param_preview: false
+        param_clear: Vec.new<str>()
+    }
+}
+
+priv fn live_geometry_step(
+    move changed: Vec<std.json.Value>, material: bool, keep: bool,
+) -> LivePlannedStep {
+    let summary = std.json.object()
+    summary.push("changed", cli_list_value(move changed))
+    if !material { summary.push("keepCollider", .Bool { value: keep }) }
+    live_step(if material { "materialSwap" } else { "modelSwap" }, summary.finish())
+}
+
+priv fn live_scene_difference(
+    old: LiveSnapshot, next: LiveSnapshot, game_changed: bool, a: std.json.Value, b: std.json.Value,
+) -> Option<str> {
+    let old_renderer = engine.j_opt_str(old.manifest, "renderer") ?? "spatial"
+    let next_renderer = engine.j_opt_str(next.manifest, "renderer") ?? "spatial"
+    if old_renderer != next_renderer { return .Some("Renderer mode changed (spatial vs planar); restart required") }
+    if game_changed || !live_same_field(a, b, "scene") {
+        return .Some("Game identity, scene ID or simulation mode changed; restart required")
+    }
+    .None
+}
+
+priv fn live_plan(
+    root: str, old: LiveSnapshot, next: LiveSnapshot, args: std.json.Value,
+) -> Result<LiveUpdatePlan, engine.EngineFault> needs { std.sys.Fs } {
+    let (same_geometry, manifest_materials, reused, rebuilt) = live_manifest_delta(old, next)
+    let issues = Vec.new<std.json.Value>()
+    let warnings = Vec.new<std.json.Value>()
+    let steps = Vec.new<LivePlannedStep>()
+    let restart = false
+    let keep = engine.j_opt_bool(args, "keepCollider", false)
+    let pose = engine.j_opt_str(args, "poseMode") ?? "preserve"
+    if pose != "" && pose != "preserve" && pose != "authored" && pose != "bakeSettled" && pose != "bake_settled" {
+        issues.push(live_issue("scene", "invalid_pose_mode", .None, "unknown poseMode \"${pose}\", expected preserve, authored or bakeSettled"))
+    }
+    let old_native = engine.j_opt_str(old.manifest, "kind") == .Some("local-native")
+    let next_kind = engine.j_opt_str(next.manifest, "kind") ?? ""
+    let native = next_kind == "local-native"
+    if old_native != native {
+        restart = true
+        issues.push(live_issue("program", "target_kind_changed", .None, "Build target kind changed (web vs local-native); restart required"))
+    } else if !native {
+        for file in ["player_bg.wasm", "player.js", "runtime.mjs"] {
+            if !old.files.rows.contains(file) || !live_same_file(old.files, next.files, file) {
+                restart = true
+                issues.push(live_issue("program", "program_changed", .Some(file.clone()), "Player runtime changed (${file}); restart required"))
+            }
+        }
+    }
+    let pages = live_page_change(old.files, next.files)
+    for i in 0u64..next.files.issues.len() { issues.push(next.files.issues[i].clone()) }
+    for i in 0u64..old.files.issues.len() {
+        let row = old.files.issues[i]
+        let why = engine.j_opt_str(row, "message") ?? ""
+        warnings.push(live_issue("", "rollback_virtual_page_invalid", engine.j_opt_str(row, "id"), "Prior build has invalid virtual page entry: ${why}"))
+    }
+    let a = live_field(old.doc, "game")
+    let b = live_field(next.doc, "game")
+    let identity = !live_same_field(a, b, "id") || ((live_field(a, "play") is .Null) != (live_field(b, "play") is .Null))
+    let previous_code = live_models_code_name(old)
+    let code = live_models_code_name(next)
+    let was_guest = live_guest_name(old.manifest,old.files) is .Some(_)
+    let is_guest = live_guest_name(next.manifest,next.files) is .Some(_)
+    let program: Option<LivePlannedStep> = .None
+    if was_guest != is_guest {
+        restart = true
+        issues.push(live_issue("program","program_changed",.Some(code.clone()),"Script runtime changed between a guest and source code. Restart required"))
+    } else if live_file_sha(old,previous_code) != live_file_sha(next,code) {
+        if live_file_sha(old, previous_code) is .Some(from) && live_file_sha(next, code) is .Some(to) {
+            if identity {
+                restart = true
+                issues.push(live_issue("program", "program_changed", .Some(code.clone()), "Gameplay mode changed alongside ${code}; restart required"))
+            } else {
+                let obj = std.json.object()
+                obj.push("from", cli_text(from))
+                obj.push("to", cli_text(to))
+                program = .Some(live_step("programSwap", obj.finish()))
+            }
+        } else {
+            restart = true
+            issues.push(live_issue("program", "program_changed", .Some(code.clone()), "Missing ${code} seal; restart required"))
+        }
+    }
+    let review = live_model_review(root, old, next, keep, false)?
+    for i in 0u64..review.warnings.len() { warnings.push(review.warnings[i].clone()) }
+    let materials = !live_same_field(old.doc, next.doc, "materials")
+        || !live_same_field(old.doc, next.doc, "materialInstances")
+        || !live_same_field(old.doc, next.doc, "materialFunctions")
+        || !live_same_field(a, b, "gpu")
+    if !materials && review.issues.is_empty() {
+        if !review.changed.is_empty() || !same_geometry {
+            let surfaces = review.surfaces_only && same_geometry
+            steps.push(live_geometry_step(review.changed, surfaces, keep))
+        } else if pages.reset || manifest_materials {
+            let changed = Vec.new<std.json.Value>()
+            for i in 0u64..pages.slots.len() {
+                let row = std.json.object()
+                row.push("slot", std.json.Value.from_u64(pages.slots.val(i).to_owned().to_u64()))
+                row.push("virtualTexture", .Bool { value: true })
+                changed.push(row.finish())
+            }
+            steps.push(live_geometry_step(move changed, true, keep))
+        }
+    } else {
+        if live_scene_difference(old, next, identity, a, b) is .Some(why) {
+            restart = true
+            issues.push(live_issue("scene", "incompatible_scene_swap", .None, why))
+        } else {
+            let summary = std.json.object()
+            summary.push("changedEntities", live_strings(review.entities.view_of()))
+            summary.push("environmentChanged", .Bool { value: !live_same_field(a, b, "environment") })
+            summary.push("poseMode", cli_text(pose))
+            steps.push(live_step("sceneSwap", summary.finish()))
+        }
+    }
+    if program is .Some(step) { steps.push(move step) }
+    let ui = "interface.pui"
+    if !live_same_file(old.files, next.files, ui) || (old.files.rows.contains(ui) && !live_same_field(old.doc, next.doc, "ui")) {
+        if next.files.rows.get_view(ui) is .Some(entry) {
+            let limit = engine.ui_swap_package_limit(next_kind)
+            if entry.bytes > limit {
+                restart = true
+                let mb = limit >> 20u64
+                issues.push(live_issue("ui", "ui_too_large", .Some(ui.clone()), "UI package exceeds ${mb} MiB"))
+            }
+            let obj = std.json.object()
+            obj.push("digest", cli_text(entry.sha))
+            obj.push("path", cli_text(live_manifest_file_field(next.manifest, ui, "path") ?? ui.clone()))
+            steps.push(live_step("uiSwap", obj.finish()))
+        } else {
+            restart = true
+            issues.push(live_issue("ui", "ui_removed", .Some(ui.clone()), "Target build omits portable interface.pui; restart required"))
+        }
+    }
+    live_parameter_steps(args, live_params(old.doc), live_params(next.doc), mut steps, mut issues, mut warnings)
+    let summaries = Vec.with_capacity<std.json.Value>(steps.len())
+    for i in 0u64..steps.len() { summaries.push(steps[i].summary.clone()) }
+    let compatible = issues.is_empty()
+    let report = std.json.object()
+    report.push("fromBuild", cli_text(old.id))
+    report.push("build", cli_text(next.id))
+    report.push("fromRevision", cli_text(old.revision))
+    report.push("revision", cli_text(next.revision))
+    report.push("compatible", .Bool { value: compatible })
+    report.push("restartRequired", .Bool { value: restart })
+    report.push("steps", cli_list_value(move summaries))
+    report.push("reused", reused)
+    report.push("rebuilt", rebuilt)
+    report.push("issues", cli_list_value(move issues))
+    report.push("warnings", cli_list_value(move warnings))
+    if pages.active { report.push("virtualTexture", pages.summary.clone()) }
+    .Ok(LiveUpdatePlan { steps: move steps, pages: move pages, compatible, report: report.finish() })
+}

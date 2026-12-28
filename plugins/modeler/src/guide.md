@@ -1,9 +1,9 @@
 # Modelling guide
 
-`model.build` turns a recipe, a short JavaScript program, into a model asset. It returns pictures, checks and what changed. `model.inspect` measures and compares. Read `guide "model api"` once before the first recipe: it lists every function. `model driving` is about cars in a game. Smaller topics: `model shapes`, `model edges`, `model placing`, `model joints`, `model materials`, `model shading` for skin, hair, eyes and cloth, `model coats` for feathers, fur, scales, shingles, leaves and straw, `model checks`, `model levels` for cheaper versions of any model and for comparing two, `model baking` for normal and other maps from a detailed model, `model workflow`, `model library` for ready-made parts, `model together` for several agents on one model. By type: `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` for people, `model creatures` for animals, birds and cartoon figures. `model examples` lists finished recipes to learn from.
+`model.build` turns a recipe, a Venom program with a `pub fn model() needs { Recipe }` entry point, into a model asset. It returns pictures, checks and what changed. `model.inspect` measures and compares. Read `guide "model api"` once before the first recipe: it lists every function. `model driving` is about cars in a game. Smaller topics: `model shapes`, `model edges`, `model placing`, `model joints`, `model reach` for rams, struts, chains and hoses between two moving parts, `model materials`, `model shading` for skin, hair, eyes and cloth, `model coats` for feathers, fur, scales, shingles, leaves and straw, `model checks`, `model levels` for cheaper versions of any model and for comparing two, `model baking` for normal and other maps from a detailed model, `model export` for files with a budget, `model workflow`, `model library` for ready-made parts, `model together` for several agents on one model. By type: `model weapons`, `model vehicles`, `model furniture`, `model buildings`, `model characters` for people, `model creatures` for animals, birds and cartoon figures. `model examples` lists finished recipes to learn from.
 
 ```json
-{"name":"model.build","args":{"base":"r_…","id":"chair","source":"part(\"seat\", box(0.45, 0.04, 0.45).on([0, 0.43, 0]))","requestKey":"chair-1"}}
+{"name": "model.build", "args": {"base": "r_…", "id": "chair", "source": "pub fn model() needs { Recipe } { part(\"seat\", box(0.45, 0.04, 0.45).shift([0.0, 0.45, 0.0])) }", "requestKey": "chair-1"}}
 ```
 
 - `source` is the recipe, or `path` a file in the project. Omit both to rebuild the stored recipe with new `params`.
@@ -16,7 +16,7 @@
 - A rig bends the same way: `"pose": {"forearm_right": [0, 0, 90]}` turns a bone about x, y and z, and `"focus": ["forearm_right"]` looks at it closely. `{"forearm_right": {"reach": [0.1, 1.3, -0.3], "pole": [1, -1, 0]}}` puts the wrist there. `{"view": "front", "clip": "wave", "time": 0.5}` draws a clip. Bend elbows, knees, shoulders and hips far before you call a character done.
 - `reference: {"path": "assets/photo.png", "view": "front"}` lays both outlines over each other and scores them. A photograph is better compared through its own camera, `{"path": …, "camera": {…}}`: see `model workflow`.
 - `restore: {"part": "seat", "revision": "r_…"}` brings one part back and leaves the rest alone.
-- `place: {"as": "chair_1", "at": [0, 0, 2], "turn": 90}` puts it in the scene with colliders and working joints. The height in `at` counts from the ground there, also on terrain from `terrain.build`. A model with bones gets a kinematic capsule for `moveAndSlide` and plays its first clip, or `"clip": "walk"`.
+- `place: {"as": "chair_1", "at": [0, 0, 2], "turn": 90}` puts it in the scene with colliders and working joints. The height in `at` counts from the ground there, also on terrain from `terrain.build`. Grass of the ground stays out of its floor by a `Clearing` component. A model with bones gets a kinematic capsule for `moveAndSlide` and plays its first clip, or `"clip": "walk"`.
 - `update: true` moves a model to the newest version of the libraries it uses.
 - `quality`: `draft`, `standard`, `high` or `ultra` textures. `draft` also leaves out the fine bumps of `displace`, so rough models rebuild faster. It stays until you name another.
 - `ms` in the answer says where the time went. Most of a large model goes to `textures` and `levels`. Both are kept with the project while the shapes, masks and level settings stay, so a build that only changes colours is quick, also from a new command. Settle the shapes with `quality: "draft"` or `only` first.
@@ -39,7 +39,7 @@
 | `look: "traced"` | the same views with exact light, for final pictures |
 | `passes: ["geomNormals", "uvChecker"]` | what the mesh holds: normals, texture layout, turned faces |
 
-`model.export {id, path: "dist/chair.glb"}` writes the model for other programs.
+`model.export {id, path: "dist/chair.glb"}` writes the model for other programs and tells what is in the file. It takes a budget: guide `model export`.
 
 **Your work is private until you hand it over.** A session opens on a branch of its own, so a model you build and place is saved there and nowhere else: the project's files and other sessions do not have it. When it is finished, open `main`, merge your branch into it, and write the files. `session.attach` names your branch.
 
@@ -81,12 +81,67 @@ One photograph says nothing of what it does not show, and a wrong depth can hide
 
 A model reads as real when parts have thickness, joints have gaps, and big calm areas sit beside small dense ones. Boxes with sharp edges in one flat colour do not.
 
+## reach
+
+A part that reaches begins at a place on one part and turns to face a place on another: the two halves of a ram, a gas strut, a steering rod, a lift chain, a hose. It has no joint of its own. Whatever moves its ends takes it along: a joint, a clip, a script or physics.
+
+```venom
+pub fn model() needs { Recipe } {
+    let post = part("post", box(0.2, 1.0, 0.2).on(ground()).mark("pin", [0.0, 0.3,-0.1], FRONT))
+    let bar = box(0.12, 0.12, 1.2).center_at([0.0, 0.9,-0.7]).mark("pin", [0.0, 0.84,-0.8], DOWN)
+    let arm = part("arm", bar, parent: "post", touches: ["post"],
+                   joint: hinge(RIGHT, point([0.0, 0.9,-0.1]), limits: [-10.0, 35.0]))
+    let eye = cylinder(0.04, 0.06, axis: .X)
+    part("barrel", [eye, cylinder(0.035, 0.6).center_at([0.0, 0.33, 0.0])],
+         reach: reach(post.at("pin"), arm.at("pin")))
+    part("rod", [eye, cylinder(0.02, 0.6).center_at([0.0, 0.33, 0.0])],
+         reach: reach(arm.at("pin"), post.at("pin")))
+}
+```
+
+- **Model it upright, from the origin.** y = 0 goes to `from`, and up points at `to`. The front of the shape stays in front. The build puts it in its place, so `on`, `at` and `parent` are not needed. Afterwards `barrel.at("top")` is a place in the model, as with any part.
+- Both places are on other parts: `mark("pin", [x, y, z], FRONT)` on a shape names one, and `boom.at("pin")` finds it. The two parts must move against each other, or the build says `reach_still`.
+- **A ram is two parts** that reach for each other's end and slide into each other. Together they must cover the longest way, and neither may be longer than the shortest. The checks go through the range of all joints between the two places: `reach_apart` names the joint value and the gap, `reach_too_long` says that one comes out behind.
+- **`stretch: 0.0` is for what gets longer**: a hose, a cable, a rubber boot. It is not pulled out, which would draw out its texture. It is laid in equal pieces that slide over each other, up to 24, named `hose`, `hose_2` and so on. Model one piece no longer than the shortest way between the places. The longer it is, the fewer it takes. A shape that is the same all along its length hides where they overlap.
+- **`stretch: 0.05` is for a pattern**: the metres after which it repeats, as the links of a chain or the teeth of a rack. Model a whole number of repeats, `link.row(12, [0, 0.05, 0])`. Pieces shift by whole links, so links keep their size and lie on each other. The far end then runs past `to` by up to one repeat. Let that vanish in an anchor or behind a wheel.
+- A chain or hose over a wheel is two parts, one on each side, both `from` the wheel.
+- Pose the ends to look at it: `poses: [{"arm": 35}]`. A name of a part that reaches is no pose, and no clip moves it.
+- In a scene each is a child of the body it begins on, and the script `reach` moves it after the joints. It weighs on that body, collides with nothing and holds nothing up: a ram looks as if it lifted the arm, and the joint does it. Drive the joint, with `motorSpeed` and `maxTorque`.
+- In a file of `model.export` the clips carry it along. Without a clip it stays as it was modelled.
+- It is straight. A slack hose that hangs or bends is not among this: draw it with `spline` as a part of one side, or let it run over a wheel.
+
+## linkage
+
+A joint that moves with another one says which in `follows`. Then only the one that leads has a value: poses, clips, the checks and the game move that joint, and the others go along. Without it the check moves every joint alone and finds gaps and collisions that never happen.
+
+```venom
+pub fn model() needs { Recipe } {
+    let post = box(0.1, 2.2, 0.1).center_at([-1.05, 1.1, 0.0]).mirror(.X)
+    let lintel = box(2.2, 0.1, 0.1).center_at([0.0, 2.25, 0.0])
+    part("frame", union([post, lintel]))
+    let leaf = box(0.99, 2.15, 0.04)
+    part("left", leaf.center_at([-0.5, 1.1, 0.0]), parent: "frame",
+         joint: hinge(UP, point([-1.0, 1.1,-0.02]), limits: [0.0, 95.0]))
+    part("right", leaf.center_at([0.5, 1.1, 0.0]), parent: "frame",
+         joint: hinge(UP, point([1.0, 1.1,-0.02]), follows: "left", times: -1.0))
+}
+```
+
+- `follows: "left"` moves by the same amount. `follows: "left", times: -1.0` is a ratio in recipe units: this one's degrees or metres for each of the other's. The second leaf of a door is -1, a gear with twice the teeth -0.5, a rack `times: 6.283185307179586 * r / 360.0`, the crossing arm of a scissor lift -2 about the middle of the first arm, and its deck 1 about the end of the second, which keeps it level.
+- `follows: "lever", values: [[-25.0,-16.0], [-10.0,-6.0], [0.0, 0.0]]` lists pairs of the other's value and its own, with straight lines between. They cover the whole range of the other joint and have 0 at 0. For a cam on a `spin` they cover one turn: `[[0, 0], [180, 0.04], [360, 0]]`.
+- **`follows: "lever", keeps: "link"` is for bars that push each other.** `link` is a part with `reach` from one to the other and without `stretch`. This joint then goes wherever `link` keeps the length it has at rest: a lever and the board it lifts, a crank and its piston, steering rods, folding legs. It stays on the side to which it is bent in the model. If all is in line at rest it could go either way: build it a little bent, or give this joint limits to one side. If the leader goes further than the link allows, the error names the value where it ends.
+- Leave out `limits` for a joint that follows. They come from the one that leads, and `model.inspect` shows them.
+- One can follow another that follows a third. Each fold of a bellows follows the board: `follows: "board", times: (i + 0.5) / 4.0`.
+- What leads is a hinge, slider, spin or screw. A ball leads nothing, and neither a ball nor a screw follows. For a screw that follows, use a `spin` and a slider that follows it by the pitch / 360.
+- `touches` still names parts that rub on each other where the loop closes, such as a roller under a deck.
+- In a scene the script `linkage` moves those that follow, with the motors of their own joints. Drive only the leader: `f.tune_joint("gate.left", Swing { motorSpeed: 1.0f32, maxTorque: 40.0f32 })`. **It works one way.** A push on the second leaf does not move the first, and a load on the deck does not weigh on the arm that leads, so give the leader the strength that looks right.
+
 ## levels
 
 A game needs a detailed model near the camera and a cheap one far away. Both kinds of model, built and imported, get their levels the same way.
 
-```js
-finish({ levels: [6000, { triangles: 800, error: mm(8) }, { triangles: 300, maps: true }] })
+```venom
+finish(levels: [far(6000), far(800, error: mm(8.0)), far(300, maps: 512)])
 ```
 
 ```json
@@ -106,7 +161,7 @@ finish({ levels: [6000, { triangles: 800, error: mm(8) }, { triangles: 300, maps
 - `model.export` writes the levels of a recipe into the file with `MSFT_lod`, so programs that do not know it show the full model. `level: 1` writes one level as a file of its own.
 - Importing a model again starts without levels. Send `model.levels` once more.
 
-**From your own numbers.** `model.mesh` makes an asset from lists that a script computed, and `mesh(points, faces, { crease: 40 })` a solid inside a recipe, where edges that turn by more than `crease` are hard. Without it `mesh` finds the flat and the round surfaces by itself:
+**From your own numbers.** `model.mesh` makes an asset from lists that a script computed, and `mesh(points, faces, crease: 40.0)` a solid inside a recipe, where edges that turn by more than `crease` are hard. Without it `mesh` finds the flat and the round surfaces by itself:
 
 ```json
 {"name":"model.mesh","args":{"base":"r_…","id":"wedge","mesh":{"positions":[0,0,0, 1,0,0, 0,1,0, 0,0,1],"triangles":[0,2,1, 0,1,3, 0,3,2, 1,2,3]},"materials":[{"name":"steel","color":"#8a8f98","metallic":1}],"requestKey":"wedge-1"}}
@@ -160,13 +215,20 @@ Tangents are what a normal map is read along: red, green and blue are x, y and z
 
 A material can use the engine's own surfaces. The model then looks the same in every game it is placed in, with no import settings.
 
-```js
-const skin = material("skin", { color: "#d39a76", shading: { family: "skin", weight: 0.6 } })
-const coat = material("coat", "fabric", { color: "#8c2430", shading: { family: "fabric", weight: 0.7, roughness: 0.6 } })
-const hair = material("hair", { color: "#4a2f1c", shading: { family: "hair", weight: 0.8, roughness: 0.35 } })
-const eye = material("eye", { iris: "#4a7a9c", shading: { family: "eye", ior: 1.376 } })
-const car = material("body", "paint", { color: "#8a1420", shading: { family: "standard", coat: { weight: 1, roughness: 0.05 } } })
-const plate = material("plate", "steel", { anisotropy: { strength: 0.7, rotation: 0 } })
+```venom
+pub fn model() needs { Recipe } {
+    let skin = material("skin", .Skin, color: "#d39a76", surface: surface(.Skin, weight: 0.6))
+    let cloth = material("coat", .Fabric, color: "#8c2430", surface: surface(.Fabric, weight: 0.7, roughness: 0.6))
+    let hair = material("hair", .Plain, color: "#4a2f1c", surface: surface(.Hair, weight: 0.8, roughness: 0.35))
+    let eye = material("eye", .Plain, iris: "#4a7a9c", surface: surface(.Eye, ior: 1.376))
+    let car = material("body", .Paint, color: "#8a1420",
+                       surface: surface(.Standard, coat: ClearCoat { weight: 1.0, roughness: 0.05 }))
+    let plate = material("plate", .Steel, brushed: 0.7, brushed_turn: 0.5)
+    let finishes = [skin, cloth, hair, eye, car, plate]
+    for i in 0..finishes.len() {
+        part("sample_$i", sphere(0.05).shift([0.12*i.to_f64(), 0.05, 0.0]), material: finishes[i])
+    }
+}
 ```
 
 | Family | Use it for |
@@ -182,7 +244,7 @@ const plate = material("plate", "steel", { anisotropy: { strength: 0.7, rotation
 
 - `weight`, `roughness` (both 0 to 1) and `ior` (1 to 2.5) belong to the family's own layer. The material's `roughness` stays that of the surface. On skin, leave `roughness` out to keep the surface's.
 - `coat: { weight, roughness, ior, tint, normalScale }` is a clear layer over any family, for wet lips, lacquer or car paint. `sheen: { weight, roughness, color }` adds fuzz: velvet, dust, peach skin. `tint` and `color` are linear `[r, g, b]`, not `"#..."`.
-- **Eyes.** Paint a ball: `ellipsoid(0.024, 0.024, 0.024).at([0.032, 1.62, -0.085]).mirror("x").paint(eye)`. `color` is the white, `iris` the iris, `pupil: 0.38` how much of the iris the pupil takes, from 0.05 to 0.95, and there is nothing else to draw. Lids and sockets may cover part of it. It looks to the front, or straight out of the head when it sits on the side. `gaze: "front"`, `gaze: "out"` or a point `gaze: [0, 1.6, -3]` says otherwise. Flat, square or melted shapes cannot carry an eye, and the build refuses them. A flat cartoon eye is a disc with a smaller dark one on it, in plain materials.
+- **Eyes.** Paint a ball: `ellipsoid(0.024, 0.024, 0.024).center_at([0.032, 1.62, -0.085]).mirror(.X).paint(eye)`. `color` is the white, `iris` the iris, `pupil: 0.38` how much of the iris the pupil takes, from 0.05 to 0.95, and there is nothing else to draw. Lids and sockets may cover part of it. It looks to the front, or straight out of the head when it sits on the side. `gaze: "front"`, `gaze: "out"` or a point `gaze: [0, 1.6, -3]` says otherwise. Flat, square or melted shapes cannot carry an eye, and the build refuses them. A flat cartoon eye is a disc with a smaller dark one on it, in plain materials.
 - `iris` inside `shading` is the radius in the eye's picture, 0.16 for a person. 0.25 makes a big animal or cartoon eye.
 - `anisotropy` stretches the highlight of brushed metal. `rotation` is in radians. It works on `standard` and `clearcoat`.
 - `blendMask` needs a second layer, which only an import setting can add. `displacementScale` moves the drawn surface by up to that many metres, so keep it far below the wall thickness.
@@ -193,17 +255,22 @@ docs/materials.md explains every field.
 
 `coat` covers a part with feathers, down, fur, scales, shingles, leaves or straw. Never lay such pieces one by one: a coat is cheaper, sits on the skin, bends with the bones and thins out far away.
 
-```js
-const ginger = material("ginger", { color: "#a8622c", roughness: 0.8 }), cream = material("cream", { color: "#eadfca", roughness: 0.8 })
-const cub = blend([
-  ellipsoid(0.2, 0.2, 0.32).at([0, 0.14, 0.04]),
-  ellipsoid(0.15, 0.14, 0.15).at([0, 0.26, -0.13]),
-], 0.05).reduce(6000).paint(ginger).paint(cream, ellipsoid(0.12, 0.2, 0.3).at([0, 0.1, -0.12]))
-const eyes = sphere(0.009).at([0.035, 0.285, -0.187]).mirror("x")
-const spine = { along: [[0, 0.27, -0.21], [0, 0.33, -0.13], [0, 0.24, 0], [0, 0.2, 0.18]] }   // from the nose over the back
-part("cub", cub.add(eyes.paint(material("eye", { color: "#15100d", roughness: 0.1 }))), {
-  coat: { kind: "fur", length: 0.028, flow: [spine, { at: [0, 0.05, 0], way: "back" }], bare: eyes.scale(1.4), triangles: 20000 },
-})
+```venom
+pub fn model() needs { Recipe } {
+    let ginger = material("ginger", .Plain, color: "#a8622c", roughness: 0.8)
+    let cream = material("cream", .Plain, color: "#eadfca", roughness: 0.8)
+    let cub = blend([
+        ellipsoid(0.2, 0.2, 0.32).center_at([0.0, 0.14, 0.04]),
+        ellipsoid(0.15, 0.14, 0.15).center_at([0.0, 0.26,-0.13]),
+    ], 0.05).reduce(6000).paint(ginger)
+      .paint_inside(cream, ellipsoid(0.12, 0.2, 0.3).center_at([0.0, 0.1,-0.12]))
+    let eyes = sphere(0.009).center_at([0.035, 0.285,-0.187]).mirror(.X)
+    let eye = material("eye", .Plain, color: "#15100d", roughness: 0.2)
+    let spine = flow_along([[0.0, 0.27,-0.21], [0.0, 0.33,-0.13], [0.0, 0.24, 0.0], [0.0, 0.2, 0.18]])
+    part("cub", cub.add(eyes.paint(eye)), coats: [
+        coat(.Fur, length: 0.024, width: 0.018, flow: spine, bare: [patch_inside(eyes.scale(1.5))], triangles: 20000),
+    ])
+}
 ```
 
 - **Color** comes from the paint under each root, so paint the part first, with `paint` and shapes as in `model creatures`. The pieces differ a little by themselves (`vary`, 0 to 1). `color` replaces the paint, `tip` is what the ends fade to. `wear` and `dirt` show too: set both to 0 on an animal.
@@ -214,46 +281,53 @@ part("cub", cub.add(eyes.paint(material("eye", { color: "#15100d", roughness: 0.
 - **Your own piece**: `coat: { piece: shape }` in place of `kind`. Model it lying flat, front as the tip, with few triangles.
 - **Budget**: `triangles` is the most a coat may have, 40,000 if you do not say. Feathers, fur, down, leaves and straw take 4 to 8 for a piece, scales and shingles some 20. Too few are made wider, up to three times. Beyond that the build says what would fit.
 - A coat is only for looking at. Colliders, weight and checks read the body, so `bevel`, `cut` and `paint` go before it, on the shape. `touches` is not needed for it.
-- Without `finish({ levels })` a model with a coat gets two: one with fewer and wider pieces, and the painted skin alone. That is why the paint should look right by itself.
+- Without `finish(levels: levels)` a model with a coat gets two: one with fewer and wider pieces, and the painted skin alone. That is why the paint should look right by itself.
 - Look close at `look: "game"`: at the eyes, at a parting, along the outline, and with each bone bent far. A bald spot wants more `cover`, a hard comb-like edge more `lift` or `vary`.
 
-`model example guinea_pig` is an animal in fur, `model example duck` one in feathers. A roof: `part("roof", extrude([[-1.3, 0], [1.3, 0], [0, 1]], 3, { axis: "z" }), { coat: { kind: "shingles", length: 0.34 } })`, and thatch is `straw` the same way. Give it the bare body of the roof. The rows run from the eave up, end at the edges and get a row of pieces over each ridge and hip. The underside stays bare unless `on` names it.
+`model example guinea_pig` is an animal in fur, `model example duck` one in feathers. For a tiled roof, use `coats: [coat(.Shingles, length: 0.32, width: 0.2, flow: [toward(DOWN)])]` on the roof part.
 
 ## layers
 
 `wear` and `dirt` are enough for most things. Use layers when you want to say what lies on what, such as paint over primer over steel:
 
-```js
-const drum = material("drum", "steel", { wear: 0, layers: [
-  { name: "primer", preset: "paint", color: "#8c8a80", except: { edges: { width: mm(9), strength: 0.75 } } },
-  { name: "coat", preset: "paint", color: "#2c5f8f", except: { edges: { width: mm(14), strength: 0.85 } } },
-  { name: "dust", color: "#a3967f", roughness: 1, amount: 0.7, on: { slope: "top" } },
-] })
+```venom
+pub fn model() needs { Recipe } {
+    let drum = material("drum", .Steel, wear: 0.0, layers: [
+        layer("primer", preset: .Paint, color: "#8c8a80", except: [on_edges(mm(9.0), strength: 0.75)]),
+        layer("coat", preset: .Paint, color: "#2c5f8f", except: [on_edges(mm(14.0), strength: 0.85)]),
+        layer("dust", color: "#a3967f", roughness: 1.0, amount: 0.7, on: [on_slope(UP)]),
+    ])
+    part("drum", cylinder(0.29, 0.88).on(ground()), material: drum)
+}
 ```
 
 - The list goes from the bottom up, at most 6. A layer takes `preset`, `color`, `roughness`, `metallic`, `relief`, `scale`, `seed` and `wear` like a material. Without a preset it is one flat colour.
 - `on` says where it lies, `except` where it is gone. Several masks in one of them add up. With neither it covers everything.
 - `edges`, `corners` and `cavities` take a width, `mm(8)`, or `{ width, strength }`. Edges are outer ones, corners inner ones, and cavities are places that see little of the sky. `strength` is the share that is covered: 0.5 on `edges` leaves half of each edge bare.
-- `height: { below: 0.1 }` or `{ above: 0.6 }` counts from the model's lowest point, and `width` is how softly it ends. `slope: "top"` takes faces that look up, `{ way: "front", angle: 30 }` those within 30 degrees of a side. `near: { part: "pipe", width: cm(3) }` follows another part.
+- `height: { below: 0.1 }` or `{ above: 0.6 }` counts from the model's lowest point, and `width` is how softly it ends. `slope: "top"` takes faces that look up, `{ way: "front", angle: 30 }` those within 30 degrees of a side. `on_near("pipe", width: cm(3.0))` follows another part.
 - `amount` thins the whole layer. `soft: 1` fades where 0 breaks off in chips, `uneven: 0` removes the noise and `thick: mm(1)` raises it.
 - On a large model such as a house, wide walls and floors repeat a sharp image of their own. A material with layers or `anisotropy` can not, and turns blurry there. Give wide faces a plain material, where `dirt` still gathers but edges do not wear, and small parts the layered one. The build says when this happens.
 - To let an under-layer show around the bare metal, give it the narrower `edges`.
 
 Look before you tune: `model.inspect {id, mask: "coat"}` draws in white where a layer lies, `{id, layer: "coat"}` what it looks like alone, and `{id, mask: "edges"}` a mask of the shape. A layer that shows nowhere is reported by the build.
 
+Old brick needs no layer. `material("hearth", .Brick, mortar: "#6b6258", wear: 0.7, dirt: 0.7)`: above 0.2, `wear` rounds the bricks, breaks pieces off and washes out the joints, and `dirt` darkens the joints and leaves clouds of smoke on the wall. `mortar` is the colour of the joints, for this preset only. Soot around a fire is a layer that follows a part: `{ name: "soot", color: "#120f0d", roughness: 1, amount: 0.95, uneven: 0.8, on: { near: { part: "fire", width: 0.45 } } }`.
+
 Brushed metal: `anisotropy: { strength: 0.7 }` stretches highlights along the grain, on every face alike. The previews do not draw it. The game does.
 
-`finish({ masks: true })` adds one more texture to the model for a shader of your own: edges in red, corners and cavities in green, height in blue, up in alpha. It costs a texture, so leave it out unless something reads it.
+`finish(masks: true)` adds one more texture to the model for a shader of your own: edges in red, corners and cavities in green, height in blue, up in alpha. It costs a texture, so leave it out unless something reads it.
 
 ## shared
 
 When several models should share a look, or a surface needs a shader, use a material of the project. Make it once with `material.set` (`guide materials`) and name it in the recipe:
 
-```js
-const hull = material("hull", { shared: "painted_steel" })
-const rubber = material("rubber")
-const tank = part("tank", box(2, 0.8, 1.2).bevel("all", cm(3)), { material: hull })
-part("seal", box(2.02, 0.04, 1.22).at([0, 0.2, 0]), { parent: tank, material: rubber })
+```venom
+pub fn model() needs { Recipe } {
+    let hull = shared_material("hull", "painted_steel")
+    let rubber = material("rubber", .Rubber)
+    part("tank", box(2.0, 0.8, 1.2).bevel("all", cm(3.0)), material: hull)
+    part("seal", box(2.02, 0.04, 1.22).center_at([0.0, 0.2, 0.0]), parent: "tank", material: rubber)
+}
 ```
 
 - `shared` takes the ID of a Material or a MaterialInstance. Every face with `hull` then uses it. Change it with `material.set` and every model that names it changes in the game, without a new build.
@@ -268,9 +342,32 @@ Every build is measured. `problem` means it is broken or will misbehave, `warnin
 
 - **Overlap**: also tested through the whole movement of each joint. Move the parts, narrow the limits, or list the part in `touches` when it is meant, like a pin in its hole.
 - **Floating**: a part touches nothing. Sink it in a few millimetres with `gap: -0.003`, or set its parent.
-- **Size and budget**: `budget({ size, triangles })` in the recipe is checked every time. Use it when the size is known.
+- **Size and budget**: `budget(size: size, triangles: triangles)` in the recipe is checked every time. Use it when the size is known.
 
 Findings do not block a build. Leave one alone only when you can say why.
+
+## lint
+
+`scene.lint` finds what a picture of a scene hides. It measures the surfaces that the game draws, of models from recipes, imported ones and primitives alike. `scene.audit` looks at the colliders instead, so a scene wants both.
+
+- `moving`: something goes into another thing while the game runs, with how deep, where, and from which tick to which.
+- `inside`: a body that is not fixed stands in something at rest.
+- `floats`: a thing hangs less than half a metre above what is under it and touches nothing. Higher up it counts as hung there.
+- `buried`: most of it is under the ground.
+- `flicker`: two surfaces lie in one plane, look the same way, and somebody on the floor could see them.
+- `hidden`: a thing lies in another as a whole.
+- `dark`: a lamp stands inside something, its light ends within 5 cm, or nothing is near enough to be lit.
+- `texture`: a picture without coordinates, or pulled to more than eight times its length over a fifth of the surface.
+
+Two more only answer when you name them in `kinds`, since much of what they say is meant. `collider` tells how far each collider stands out of what is drawn, so that a player bumps into nothing, or falls short of it, so that they walk into the thing. `coarse` names models with less than an eighth of the texels per metre of the solid things beside them.
+
+At rest it needs nothing but the scene. For what moves, start a run, step it through what you want to see (open the door, work the bellows), and pass `run` with `ticks: [from, to, step]`. `near: 5` then also tells where something passes another thing with less than 5 mm between them.
+
+Two fixed things that stand in each other are only counted, since walls, posts and rocks are built that way and no measurement tells a band across a door from a gate in its frame. Look at them once with `kinds: ["built"], pictures: true`. Parts of one placement, and things that a joint holds together, are never told against each other: the checks of `model.build` do that. Name other pairs that are meant in `allow`.
+
+Work with a baseline in a scene that has old faults: `save: "monday"` keeps what is there, `against: "monday"` tells only what is new or got more than a millimetre and a tenth deeper, and what is solved. A thing that was renamed is found again if the same asset stands within 5 cm.
+
+It leaves out models past three million triangles in sum and pairs whose surfaces are too tangled to follow, such as two dense trees in one place, and says which (`left`, `givenUp`). A character with bones is measured in the pose it was modeled in, and a thing that changes its size during a run is not measured there.
 
 ## weapons
 
@@ -297,7 +394,7 @@ Read `model example rifle` or `model example sword` first. Millimetres, off two 
 - Notches over the whole top. Leave a plain spine between two rails.
 - Hard bends in a magazine: give the curve 8 steps.
 - Grooves longer than the flat between two bevels end in black holes.
-- A grip socket that accepts `"hand"` says that it is held, so it need not stand. Without one, write `budget({ held: true })`.
+- A grip socket that accepts `"hand"` says that it is held, so it need not stand. Without one, write `budget(held: true)`.
 
 **Triangles**: rifle 9,000 to 16,000, sword 4,000 to 7,000.
 
@@ -346,9 +443,9 @@ Read `model example pickup` first. Metres.
 
 **Tune it** in `Driver.bindings.vehicle.params.tune`: `power` and `brakes` are 1 as made and 2 at most, `steering` 1 at most, `top` is the highest speed in metres per second. `bounce` is how stiff the springs are, in swings per second: 1.6 as made, 0.8 for a soft old car, 4 to 6 for a machine with solid tires, such as a forklift. `player: false` parks a car. Only the first car listens to the keys. All of these also go into the build, `"drive": {"bounce": 5, "top": 4}`, and are kept when it is placed again. A new `bounce` needs that, since the springs are made then. In `PluginData["vehicles.Vehicle"]`, `abs`, `traction`, `stability`, `steerRate`, `terrain` and `wetLoss` are yours too. Other values there follow the model until you change one. Say in the recipe what the real car weighs, with `mass` on the body, doors and wheels, since a recipe draws sheet metal thick. The springs, motor and brakes are chosen for that, or for the `Body.mass` you set in the scene. Place it again after a change. Never edit `params.car`, which is written again.
 
-**Your own rules**: write them in the game script and keep the camera line, `camera: useLibrary("vehicle").follow(f, "truck", f.state.chase ??= {}, { size })`. `distance` and `height` are in car lengths and heights, `fov` in degrees. Doors and lids hold against braking and bends until a script moves them: `joints: {"truck.tailgate": {motorSpeed: 1.5, maxTorque: 200}}`.
+**Your own rules.** Keep the camera call in the generated script, `follow(mut f, mut s.heading, "truck", [1.8f32, 1.8f32, 4.5f32])`. Its last argument is the vehicle size in metres. The optional `distance` and `height` use car lengths and heights, and `fov` uses degrees. Tune a door with `f.tune_joint` and the motor limits returned by the build.
 
-**Let something else drive**: set `player: false` and give the body a second behavior with `plugins: ["vehicles"]`. What it keeps in `c.state` has to be declared in the behavior's `state`, or the tick that sets it fails. Each tick it calls `c.plugin("vehicles").drive("go", { target: c.id, throttle: 0.4, steer: 0, brake: 0, park: 0 })`. Throttle runs from -1 to 1, where 0.5 is a `power` of 1, and steer to the right is above 0.
+**Let something else drive.** Set `player: false` and give the body a second behavior with `plugins: ["vehicles"]`. Reuse the typed `Request` record from the generated vehicle behavior. Each tick, call `vehicles.call(mut f, "drive", "drive", Request { target: id, throttle: 0.4f32, steer: 0.0f32, brake: 0.0f32, park: 0.0f32 })` on `f.plugin("vehicles")`. The generated behavior still poses the wheels and doors from telemetry.
 
 **On a hill** it is placed as steep as the ground under its wheels, and its handbrake holds it.
 
@@ -366,7 +463,7 @@ Read `model example desk` first. Metres.
 | Boards | sides 0.022, rails 0.018, drawer box 0.011, top 0.032 |
 | Gaps | 1.5 mm round each drawer and door |
 
-**Build it like a joiner.** Every board is its own box, bevelled 2 mm, sunk 3 mm into its neighbour: wood grain runs along its longest side, or as `.paint(oak, { grain: "x" })` says. Write one function for a frame with panels, and one `drawer(name, x, bottom, height, width)` that returns a part. Take each front from its opening, less the gap.
+**Build it like a joiner.** Every board is its own box, bevelled 2 mm, sunk 3 mm into its neighbour: wood grain runs along its longest side, or as `.paint(oak, grain: .Some(.X))` says. Write one function for a frame with panels, and one `drawer(name, x, bottom, height, width)` that returns a part. Take each front from its opening, less the gap.
 
 **Methods**
 - Raised panel: `loft` from the full rectangle to a smaller one 8 mm up, with `axis: "z"`. A bevel cannot make the wide slope.
@@ -403,7 +500,7 @@ Read `model example cottage` first. Metres.
 **Methods**
 - Wall: draw the outline with its holes, `extrude` by the thickness, and turn it to its side. One function takes the outline, windows and timbers.
 - Slope: lay it flat with the ridge at z = 0, tile it, then tip it by the pitch. Tip each tile by asin(thickness / shown) so it rests on the next.
-- Tiles, shingles, leaves: `scatter([tile_a, tile_b], places, { seed, turn, shift })`. A loop that turns and paints 800 tiles one by one passes the limit of 5,000 nodes.
+- Tiles, shingles, leaves: `scatter([tile_a, tile_b], places, seed: seed, turn: turn, shift: shift)`. A loop that turns and paints 800 tiles one by one passes the limit of 5,000 nodes.
 - Trim only the tiles a chimney or dormer touches. Cutting them all is slow.
 
 **What moves**: door `hinge` y. Hung on its -X side it opens outward at 0 to 95, on +X at -95 to 0. Pivot in front of the leaf.
@@ -414,7 +511,7 @@ Read `model example cottage` first. Metres.
 
 **Mistakes to avoid**
 - Braces that end in plaster look painted on. Run them into a post.
-- Everything level and equal. Vary width, depth and angle by 1 to 5% with `random(7)`.
+- Everything level and equal. Vary width, depth and angle by 1 to 5% with `random("7")`.
 - Flat glass on the wall. Set it 6 cm back, with frame, sill and bars.
 - Open eaves. Add boards under the tiles, rafters, and bargeboards.
 
@@ -422,17 +519,20 @@ Read `model example cottage` first. Metres.
 
 ## creatures
 
+Put these four code blocks in order inside `pub fn model() needs { Recipe } { … }`.
+
 For animals, birds and cartoon figures. Read `model example duck` first: it has everything below. People and armour are in `model characters`, surfaces in `model shading`.
 
 **1. Measure.** From the photo write down the height and, as shares of it: where the head, neck, belly and feet are, how wide and how deep the body is, how big the head, the eyes and the feet are. A front view gives widths only, so guess depths from the kind of animal. Use the real height in metres.
 
 **2. One body.** Blend 3 to 6 soft forms, each a bit too large where it goes into the next, and give it an even skin:
 
-```js
-const body = blend([
-  ellipsoid(0.36, 0.5, 0.34).at([0, 0.34, 0]),                              // belly
-  limb([[0, 0.5, 0], [0, 0.62, -0.01], [0, 0.7, -0.03]], [0.13, 0.09, 0.08]), // neck
-  ellipsoid(0.19, 0.18, 0.21).at([0, 0.74, -0.03]),                         // head
+```venom
+let fur = material("fur", .Plain, color: "#884322", roughness: 0.8)
+let body = blend([
+    ellipsoid(0.36, 0.5, 0.34).center_at([0.0, 0.34, 0.0]),
+    limb([[0.0, 0.5, 0.0], [0.0, 0.62,-0.01], [0.0, 0.7,-0.03]], [0.13, 0.09, 0.08]),
+    ellipsoid(0.19, 0.18, 0.21).center_at([0.0, 0.74,-0.03]),
 ], 0.08).reduce(9000).paint(fur)
 ```
 
@@ -440,41 +540,45 @@ The radius of `blend` is how wide the fillet between two forms gets. Tail, ears 
 
 **3. The coat.** `paint` takes a shape as the region: what lies inside it gets the color, with a clean curved border and no step. Later ones win.
 
-```js
-const coat = body
-  .paint(cream, ellipsoid(0.3, 0.6, 0.3).at([0, 0.32, -0.16])) // belly, from the front only
-  .paint(orange, ellipsoid(0.08, 0.1, 0.1).at([0.09, 0.71, 0]).mirror("x")) // cheeks
+```venom
+let cream = material("cream", .Plain, color: "#eadfca")
+let orange = material("orange", .Plain, color: "#ce6523")
+let coat = body
+    .paint_inside(cream, ellipsoid(0.3, 0.6, 0.3).center_at([0.0, 0.32,-0.16]))
+    .paint_inside(orange, ellipsoid(0.08, 0.1, 0.1).center_at([0.09, 0.71, 0.0]).mirror(.X))
 ```
 
 Push the region into the body from the side where you want the patch. A box makes a straight border, an ellipsoid a round one, a `limb` a stripe, a `blend` anything. Each color needs a material of its own.
 
 **4. Eyes.** One small ball for each, from `ellipsoid(d, d, d)`, set into the skin until a third of it shows, less in a flat face, or it bulges. Add it after the coat:
 
-```js
-const eye = material("eye", { color: "#241d18", iris: "#6b4322", shading: { family: "eye", iris: 0.24 } })
-part("body", coat.add(ellipsoid(0.03, 0.03, 0.03).at([0.065, 0.765, -0.088]).mirror("x").paint(eye)))
+```venom
+let eye = material("eye", .Plain, color: "#241d18", iris: "#6b4322", surface: surface(.Eye, iris: 0.24))
+part("body", coat.add(ellipsoid(0.03, 0.03, 0.03).center_at([0.065, 0.765,-0.088]).mirror(.X).paint(eye)))
 ```
 
 They look to the front by themselves, or outwards on the side of a head. `color` is what lies around the iris: white for people and cartoons, dark for most animals. `pupil: 0.7` opens the pupil wide, as an owl's or a cat's at night. See `model shading`.
 
 **5. Beak, wings, feet** are parts of their own, so they can be hard or thin.
 
-- Beak or horn: `loft` of 4 or 5 ellipses with `smooth: true, axis: "z"`, the last one tiny, then `.turn("y", 180)`, because lofts run to the back. An upper and a lower half that open need two.
-- Wing or flipper: a flat `ellipsoid`, or `limb(..., { flat: 0.3 })`, blended with a few long feathers. `flat` thins an upright limb from front to back, so turn a flipper at the side by `.turn("y", 90)`. Lay it against the body, sunk in a little.
+- Beak or horn: `loft` of 4 or 5 ellipses with `smooth: true, axis: "z"`, the last one tiny, then `.turn(.Y, 180.0)`, because lofts run to the back. An upper and a lower half that open need two.
+- Wing or flipper: a flat `ellipsoid`, or `limb(points, radii, flat: 0.3)`, blended with a few long feathers. `flat` thins an upright limb from front to back, so turn a flipper at the side by `.turn(.Y, 90.0)`. Lay it against the body, sunk in a little.
 - Webbed foot: an `outline` through the toes with `curve` between them, extruded 5 mm, blended with one thin `limb` for each toe. Paws are 4 ellipsoids in a blend.
 - Fur, feathers and scales are a `coat` on the part, see `model coats`. A mane: thick locks, `limb` with a thin end, 6 to 20 in a small `blend`, with the family `hair`.
 
-**6. Bones** go through the middle of what they move, parents first: hips, spine, neck, head, tail, then `mirror: true` pairs for wing, thigh, shin and foot. A soft part bends by itself. `part("beak", shape, { bone: "head" })` is carried whole. Give a bone that only carries whole parts `radius: 0`, or it drags the skin beside it along. A part and a bone cannot share a name. Draw knees and heels slightly bent, or name a `pole`. Feet go below the middle of the belly, or the checks say that it tips over.
+**6. Bones** go through the middle of what they move, parents first: hips, spine, neck, head, tail, then `mirror: true` pairs for wing, thigh, shin and foot. A soft part bends by itself. `part("beak", shape, bone: "head")` is carried whole. Give a bone that only carries whole parts `radius: 0`, or it drags the skin beside it along. A part and a bone cannot share a name. Draw knees and heels slightly bent, or name a `pole`. Feet go below the middle of the belly, or the checks say that it tips over.
 
-```js
+```venom
 rig([
-  { name: "hips", head: [0, 0.2, 0], tail: [0, 0.45, 0] },
-  { name: "neck", parent: "hips", tail: [0, 0.68, -0.02] },
-  { name: "head", parent: "neck", tail: [0, 0.74, -0.13] },
+    bone("hips", [0.0, 0.45, 0.0], head: [0.0, 0.2, 0.0]),
+    bone("neck", [0.0, 0.68,-0.02], parent: "hips"),
+    bone("head", [0.0, 0.74,-0.13], parent: "neck"),
 ])
-clip("look", { seconds: 2, loop: true, tracks: { head: [
-  { time: 0, rotate: [0, -25, 0], ease: "smooth" }, { time: 1, rotate: [0, 25, 0], ease: "smooth" }, { time: 2, rotate: [0, -25, 0] },
-] } })
+clip("look", [track("head", [
+    pose(0.0, rotate: [0.0,-25.0, 0.0], ease: .Smooth),
+    pose(1.0, rotate: [0.0, 25.0, 0.0], ease: .Smooth),
+    pose(2.0, rotate: [0.0,-25.0, 0.0]),
+])], seconds: 2.0, loops: true)
 ```
 
 **7. Move it.** Turns are about the model's axes at rest: `[x, 0, 0]` looks up, `[0, y, 0]` aside, `[0, 0, z]` leans. Every key says something, `rotate: [0, 0, 0]` for rest. On the right side (+X) a positive z lifts a wing, on the left a negative one. For a walk place the ankles with `reach` on the shins and the toes with `aim`, so that feet stay on the ground while the hips sway. Lift a foot by a tenth of the leg: a joint folded past 90° creases. The `walk` of the duck can be copied: change the numbers, not the method.
@@ -502,7 +606,7 @@ Read `model example guard` for armour, `model example ranger` for cloth. Metres.
 
 **Order**: joints as constants, body with `blend` and `limb`, clothes, bones, bend, and only then detail. Draw an arm hanging straight down, then swing it out 40° with one helper that bones use too.
 
-**Soft or hard.** Skin and cloth: one blended part, bent by the `rig`. Metal, helmets, boots and shields: `part(..., { bone: "forearm" })`, carried whole. One part per bone: a scene tells 32 pieces apart, one for each material of each part.
+**Soft or hard.** Skin and cloth: one blended part, bent by the `rig`. Metal, helmets, boots and shields: `part("bracer", shape, bone: "forearm")`, carried whole. One part per bone: a scene tells 32 pieces apart, one for each material of each part.
 
 **Methods**
 - Plate: `loft` of a keeled outline at 5 or 6 heights, `smooth: true`. The same rows, 5 mm larger, cut to a band, make trim that always fits.
@@ -518,7 +622,7 @@ Read `model example guard` for armour, `model example ranger` for cloth. Metres.
 - Rigging late. Plates that touch at rest cut in when bent. Try elbow 110, thigh 40, knee 60, and see it from behind.
 - A skirt narrower than the thighs. Flare it, and open it in front.
 - A shield on the elbow. Hang it 0.12 outside the forearm, or the arm comes through.
-- `bend("x", ...)` curls what runs along x. For an upright shield that is its width. The middle stays, and `hold: 0` keeps the low end, as on a horn.
+- `bend(.X, angle)` curls what runs along x. For an upright shield that is its width. The middle stays, and `hold: 0` keeps the low end, as on a horn.
 
 **Triangles**: 25,000 to 40,000 in cloth, 80,000 in full plate.
 
@@ -530,7 +634,7 @@ Give a cheap mesh the look of a detailed one. Rays go inward from every texel of
 {"name":"model.bake","args":{"base":"r_…","id":"statue_game","high":"statue","low":"statue_low","size":2048,"requestKey":"statue-bake"}}
 ```
 
-For a cheaper version of the same model you do not need this: `levels: [{ triangles: 1500, maps: true }]` makes the mesh, the layout and the maps in one step (guide `model levels`). Bake when the cheap mesh is one you made yourself, or when several detailed models become one.
+For a cheaper version of the same model you do not need this: `finish(levels: [far(1500, maps: 512)])` makes the mesh, the layout and the maps in one step (guide `model levels`). Bake when the cheap mesh is one you made yourself, or when several detailed models become one.
 
 1. **Both must lie over each other.** `high` is a model, a level of one, a mesh in lists, or a list of up to 8 of these. `low` is any one of them. Neither changes. The result keeps the parts, joints, skin and clips of `low`.
 2. **Look at `rays` and `advice` first**, then at the pictures: detailed, cheap with its maps, and the distance. `worst` names the places where most rays failed, and two of them are in the pictures.
@@ -550,29 +654,73 @@ For a cheaper version of the same model you do not need this: `levels: [{ triang
 - `to: "vertices"` puts the colours into the corners of the mesh and needs no texture. Good for things that stay small or far away. It cannot hold anything smaller than a triangle.
 - `slots` bakes only some materials of the cheap model. Glass, leaves, hair and materials of the project always keep their own.
 
+## export
+
+One GLB beneath `dist`, for other programs. It works for recipes and for imported models.
+
+```json
+{"name":"model.export","args":{"id":"chair","path":"dist/chair.glb","budget":{"triangles":20000,"bytes":3000000,"maxTexture":1024},"requestKey":"chair-glb"}}
+```
+
+**Say what the file may hold.** There is no budget unless you give one. With `triangles`, `vertices`, `bytes`, `materials` or `bones` in it, a file that holds more is not written: the error `over_budget` has the excess in `over`, the costliest parts, images and levels in `costs`, and what to try first in `fix`. `maxTexture` is different. It halves larger images until they fit, in the file only. A start for one model, to be shared out if many are on the screen:
+
+| For | triangles | bytes | materials | bones | maxTexture |
+| --- | --- | --- | --- | --- | --- |
+| a web page | 50000 | 3000000 | 4 | 60 | 1024 |
+| a phone, main figure | 15000 | 2000000 | 2 | 60 | 1024 |
+| a phone, small thing | 2000 | 300000 | 1 | 0 | 512 |
+| a PC, main figure | 100000 | 30000000 | 8 | 150 | 2048 |
+| a PC, small thing | 10000 | 5000000 | 3 | 0 | 1024 |
+
+**Read `contents`.** It counts what a reader finds in the file:
+
+- `triangles` and `vertices` as shown, so a mesh that three parts share counts three times. In `stored` it counts once, with the cheaper `levels`.
+- `bytes`: `geometry`, `levels`, `textures` with each of the `images`, `animation`, and `other`, which is text.
+- `mesh`: `flat` triangles without area, `open` edges with one face, `crowded` edges with more than two, and `doubled` triangles that lie on another one and face the same way, which flickers. `worst` names a part for each. Cloth, leaves and cards are open on purpose. A recipe's solids are closed.
+- `uv`: triangles `outside` the image, and the `shared` part of the image that several faces show although it holds painted shadows. `of` names the materials.
+- `texels` for a metre: a twentieth of the surface has fewer than `least`, half has fewer than `middle`. 500 is plenty for a thing in a room, and 1000 for one in the hand. `coarsest` is the material to look at first.
+
+**Too large?** In this order:
+
+1. `level: 1` writes a cheaper version alone, if the recipe has `levels`. `levels: false` leaves them out.
+2. `maxTexture`. Half the edge is about a quarter of the bytes.
+3. `compress: true` packs meshes and clips to about a quarter, and images a little. The reader needs `EXT_meshopt_compression` and `KHR_mesh_quantization`, which most web viewers and this engine have and many editors do not. `compressed.moved` is the most that a point moves, in metres, and never more than 0.00005.
+
+- Surfaces with a map of normals get tangents, so that light bends the same everywhere. `tangents: true` gives them to all surfaces with an image, `false` to none.
+- In a recipe's file every part has `mass` in kilograms and `centerOfMass` in its own space in its `extras`, beside its `joint`.
+- An imported model goes out as the game has it, with its nodes, skins, blend shapes and clips. `level` chooses one of its levels. `notices` says what a file cannot hold, such as wind.
+
 ## library
 
 Do not model a bolt, hinge, handle, wheel or pipe yourself. `model.parts {"query": "door handle"}` finds one, with a picture. `model.parts {"entry": "stock.hinge"}` gives its parameters, ranges and the line to copy.
 
-```js
-const stock = use("stock@1")
-part("hinge", stock.hinge({ height: 0.08 }).at([0.3, 1.2, 0]), { parent: "frame", touches: ["frame"] })
-part("bolt", stock.bolt({ size: 0.01 }).on([0.1, 0.02, 0]), { parent: "frame" })
+```venom
+pub fn model() needs { Recipe } {
+    let stock = use("stock@1")
+    part("frame", box(0.6, 2.0, 0.08).on(ground()))
+    part("hinge", stock.hinge(height: 0.08).shift([0.3, 1.2, 0.0]), parent: "frame", touches: ["frame"])
+    part("bolt", stock.bolt(size: 0.01).on(point([0.1, 0.02, 0.0])), parent: "frame")
+}
 ```
 
 An entry is an ordinary shape, or an assembly whose moving pieces become parts of their own: `hinge` and `hinge_leaf`. A model keeps the library version it was built with, in every revision. `model.build {id, update: true}` takes the newest.
 
-To write one, put this in a file of the project:
+Save the following library as `parts/fence.venom` inside the project. The library line declares its stable ID, its Venom receiver type, a three-part version and the license. Each entry starts with a JSON comment and ends at `// end`. Define shared helpers before the first entry.
 
-```js
-library("fence", { version: "1.0.0", license: "MIT", about: "Fence pieces" })
-entry("post", {
-  about: "A post with a pointed cap", tags: ["wood", "garden"],
-  params: { height: { value: 1.2, min: 0.4, max: 2.5 } },
-}, ({ height }) => box(0.09, height, 0.09).on([0, 0, 0]).paint(material("oak", "wood")))
+```venom
+// library {"id":"fence","type":"Fence","version":"1.0.0","license":"MIT","about":"Fence pieces"}
+@derive(Copy)
+pub struct Fence {}
+
+// entry {"name":"post","about":"An oak post","tags":["wood","garden"],"params":{"height":{"value":1.2,"min":0.4,"max":2.5}}}
+pub struct PostSize { height: f64 = 1.2 }
+pub fn Fence.post(_f: Fence, size: PostSize = PostSize {}) -> Shape needs { Recipe } {
+    box(0.09, size.height, 0.09).on(ground()).paint(material("oak", .Wood))
+}
+// end
 ```
 
-An entry returns a shape or `assembly(…)` and calls neither `part` nor `params`. Look with `model.parts {path, entry: "post", params}` at the smallest, the usual and the largest values. Then `kit.apply {path}` installs it, and `use("fence@1")` works in every recipe of the project. Raise `version` with every change. `kit.bundle` carries it to another project. A big recipe is best split this way too.
+An entry returns a shape or `assembly(…)` and leaves `part` and `param` to the calling model. Look with `model.parts {path, entry: "post", params}` at the smallest, the usual and the largest values. Then `kit.apply {path}` installs it, and `use("fence@1")` works in every recipe of the project. Raise `version` with every change. `kit.bundle` carries it to another project. A big recipe is best split this way too.
 
 ## together
 
@@ -593,3 +741,71 @@ If both sides changed one thing in different ways, nothing is saved and `model_c
 `"ours"` is the branch you merge into. `{"cabinet": "ours"}` settles every conflict in that model. Items are part names, `param:…`, `material:…`, `clip:…`, `asset:license`, `asset:author` and `asset:distribute`. Settle a `param:` first: often the parts follow it.
 
 Usually the merged recipe makes the merged model. If two rewritten recipes cannot be joined, one stays and the other side's things are stored beside it, listed under `kept` and by `model.inspect {id, what: "recipe"}`. They survive later builds until the recipe's own version of them changes. Write them into the recipe when you next edit them.
+
+## sizes
+
+From one to the next at `scale: 1`, in millimetres. `scale: 2` doubles it.
+
+- steel, silver, brass, bronze, copper, gold: brush marks 0.7
+- stainless: brush marks 0.5
+- gunmetal, titanium: brush marks 0.6
+- iron: dents 17
+- aluminium: brush marks 0.9
+- rust: flakes 28
+- paint: ripples 3.5
+- plastic: grains 1.1
+- rubber: grains 2.4
+- carbon: tows 3.2 across, and the twill repeats after 4
+- wood: year rings 8.5 on a board 120 wide
+- oak: year rings 5.5 on a board 120 wide
+- walnut: year rings 7.5 on a board 120 wide
+- leather: pebbles 3.6
+- fabric: threads 2.1
+- ceramic: pools of glaze 30
+- concrete: sand grains 3.5
+- stone: chips 34
+- brick: bricks 225 long and 75 high with their joint
+- skin: lines 3.2
+- bone: grooves 4.5
+- plaster: trowel sweeps 160
+- rooftile: tiles 165 wide in courses of 100
+- foliage: leaves 24
+
+`relief` has sizes of its own, whatever the `scale`: `cast` 4.5, `sand` 1.8, `hammered` 16.
+
+A texture shows what is at least four texels large. Threads, tows, pebbles, leaves and the lines of skin grow up to 3 times and a relief up to 4 times until they are. `texture` in the answer of a build says so when they are 1.5 times as large or more, or when a pattern is lost that the material needs or whose `scale` you set.
+
+## shapes
+
+All shape methods return a new shape. Dimensions are metres. Y points up and the front faces −Z. When sweeping an outline, its x axis points right along the path and its y axis points up. For example, `rect(0.1, 0.02)` on a level path produces a flat strip 0.1 m wide. On a path starting vertically, the strip's x axis stays on the model's x axis.
+
+## edges
+
+Use named surfaces to keep bevels and shells stable through edits. Request `model.inspect {id, what: "surfaces", part}` to read names, lengths and corner angles. A convex edge loses material when bevelled. A concave one gains it. Use `curve: 0.0` for a straight chamfer, `curve: 1.0` for a rounding or fillet, and `curve: -1.0` for a hollow or bead. A single segment makes a flat chamfer.
+
+```venom
+pub fn model() needs { Recipe } {
+    let block = box(0.2, 0.08, 0.15).bevel("all", 0.006)
+    let bore = cylinder(0.02, 0.12)
+    let rim = edges(between: ["top", "bore"])
+    part("block", block.cut(bore, label: "bore").bevel(rim, 0.002))
+}
+```
+
+Bevel the large form first. Then cut smaller holes and bevel their rims by the labels of the cuts. The width of each bevel must fit the faces beside it. For an internal corner use `.bevel("concave", 0.01, curve: 1.0)`.
+
+## joints
+
+A positive angle about `UP` turns the front toward the left by the right-hand rule. Measure limits from the modelled pose and inspect both endpoints with `poses`. A scalar on a ball joint leans about x. Use a clip with `rotate: [x, 0.0, z]` to lean in another direction. A clip moves an unjointed part around its nearest ancestor joint, or the origin if none exists. Parts attached to a placed, articulated assembly follow its runtime bodies. Give a moving part a joint or attach it to its moving parent.
+
+`screw(UP, neck.at("top"), 0.004, limits: [0.0, 1800.0])` rises 20 mm in five turns. A placed screw uses a hinge, a slider, an intermediate body and the generated `turn_screws` function. The returned game script shows where to set a speed in radians per second. The slider follows the rotation with one tick of delay. An axial push alone leaves the screw angle unchanged.
+
+`model.build {id, place: {as: "door_1", at: [0, 0, 2]}}` groups rigidly connected pieces into bodies. The base is fixed unless `fixed: false`. Joint IDs take the form `door_1.leaf`. Read the angle in radians and travel in metres from `f.joint` in a game script. Send a typed patch with `f.tune_joint`. A joint can start with `physics: [setting("motorSpeed", 1.0f64), setting("maxTorque", 20.0f64)]`. A zero motor speed with positive torque holds an angle. Use `maxForce` for a slider. A spring takes stiffness, damping and its rest angle or travel. Release a holding motor when the spring takes over.
+
+The build reports resistance under `holds` and mass estimates under `weighs`. Solid volume and the material preset determine the estimated mass. For a hollow object use `part("door", shape, mass: 32.0)` to specify kilograms at model scale. A scene override of `Body.mass` takes priority. Repeat `place` with just `as` to update an existing placement. The result lists conflicts with manual scene edits.
+
+See `model reach` for rods that extend between parts and `model linkage` for joints that follow one another.
+
+## materials
+
+Quick previews show colors in the sun of a new project. Test the installed model in its scene with the intended light. For metal, provide a reflection probe covering the room or a sky image. Placement adds a probe to an empty scene. Transparent glass and materials with opacity below 0.6 can use an explicit shadow setting. See `model shading` for skin, hair and other special surfaces and `model coats` for geometric fur and feathers.

@@ -1,0 +1,51 @@
+/// When reducing a closed wrap, count intersections and slits around the
+/// contracted edge against the nearby faces both before and after the move.
+namespace pe_modeler
+
+@derive(Copy)
+priv struct LevelFace {
+    ids:[u32;3]
+    at:[DVec3;3]
+}
+
+priv fn level_crosses(a:LevelFace,b:LevelFace)->bool {
+    kernel.organic.crossed(a.ids,a.at,b.ids,b.at) || kernel.organic.slit(a.ids,a.at,b.ids,b.at)
+}
+
+priv fn level_cross_count(w:LevelsWeb,room:kernel.organic.Room3,fan:[u32],own:[LevelFace],enough:u64)->u64 {
+    let count=0u64
+    for i in 0..own.len() {
+        let face=own[i]
+        for k in 0..i {if level_crosses(face,own[k]) {count+=1}}
+        for t in room.near(face.at) {
+            if w.triangles[t.to_u64()][0]==LEVELS_NONE || slice_contains_u32(fan,t) {continue}
+            if level_crosses(face,LevelFace{ids:w.ids(t),at:w.place(t)}) {count+=1}
+        }
+        if count>enough {break}
+    }
+    count
+}
+
+priv fn level_tangles(w:LevelsWeb,plan:LevelsPlan,sides:[u32])->bool {
+    let .Some(room)=w.room else {return false}
+    let fan=Vec.new<u32>()
+    let before=Vec.new<LevelFace>()
+    let after=Vec.new<LevelFace>()
+    for p in [plan.kept,plan.gone] {
+        for t in w.around[p.to_u64()] {
+            if w.triangles[t.to_u64()][0]==LEVELS_NONE || fan.contains(t) {continue}
+            fan.push(t)
+            let face=LevelFace{ids:w.ids(t),at:w.place(t)}
+            before.push(face)
+            if slice_contains_u32(sides,t) {continue}
+            for i in 0..3 {
+                if face.ids[i]==plan.gone {face.ids[i]=plan.kept}
+                if face.ids[i]==plan.kept {face.at[i]=plan.at}
+            }
+            after.push(face)
+        }
+    }
+    if level_cross_count(w,room,fan,after,0)==0 {return false}
+    let original=level_cross_count(w,room,fan,before,std.u64.MAX)
+    level_cross_count(w,room,fan,after,original)>original
+}

@@ -1,0 +1,111 @@
+/// A streamed preview uses the same pinned pages, manifests, bundles and
+/// cell geometry as the desktop player. Never reuse a different revision.
+namespace engine
+
+fn preview_stream_root(
+    svc: EngineService, project: Project, revision: str, explicit: Option<str>, work: str, stage: str,
+) -> Result<Option<str>, EngineFault> needs { std.sys.Fs } {
+    let .Some(levels) = levels_of(project)? else { return .Ok(.None) }
+    if !is_streamed_levels(levels.config) { return .Ok(.None) }
+    preview_pack_root(svc, project, revision, explicit, work, stage)
+}
+
+/// Clustered visual assets use exactly the same immutable catalogue and mesh
+/// pages in the preview and the player. Keep non-streamed scenes separate so
+/// they never advertise a cell ledger or attempt to load levels.json.
+fn preview_clustered_root(
+    svc: EngineService, project: Project, revision: str, explicit: Option<str>, work: str, stage: str,
+) -> Result<Option<str>, EngineFault> needs { std.sys.Fs } {
+    if levels_of(project)? is .Some(_) { return .Ok(.None) }
+    for i in 0u64..project.assets.len() {
+        let .Some(asset) = project.assets.val_at_view(i) else { continue }
+        if asset.format != "model" && !pe_plugin.model_exchange_format(asset.format) && asset.format != "prototype" { continue }
+        let .Ok(settings) = try std.json.Value.parse(asset.settings_json) else { continue }
+        if settings.get_view("clustered") is .Some(clustered) && (clustered.is_object() || clustered is .Bool { value: true }) {
+            return preview_pack_root(svc, project, revision, explicit, work, stage)
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn preview_pack_root(
+    svc: EngineService, project: Project, revision: str, explicit: Option<str>, work: str, stage: str,
+) -> Result<Option<str>, EngineFault> needs { std.sys.Fs } {
+    let source = stage.clone()
+    if svc.folder is .Some(folder) {
+        source = folder.root.clone()
+        let chosen: Option<u64> = .None
+        let newest = 0u64
+        for i in 0u64..svc.jobs.seals.len() {
+            let .Some(seal) = svc.jobs.seals.val_at_view(i) else { continue }
+            if explicit is .Some(bid) && bid != seal.build_id { continue }
+            if seal.revision != revision {
+                if explicit is .Some(_) { return .Err(EngineFault.new("invalid_request", "build and revision do not match")) }
+                continue
+            }
+            if !is_valid_build_id(seal.build_id) || seal.created < newest { continue }
+            newest = seal.created
+            chosen = .Some(i)
+        }
+        if chosen is .Some(i) && svc.jobs.seals.val_at_view(i) is .Some(seal) {
+            let place = build_place(folder.root, seal.build_id)
+            // The export root holds the entry page. PackManifest resolves logical
+            // names relative to the immutable application folder.
+            let app = "${place}/app-${seal.build_id}"
+            let root = if is_regular_file("${app}/manifest.json") { app } else { place }
+            let path = "${root}/manifest.json"
+            if is_regular_file(path) {
+                let text = std.sys.Fs.read_text(path) catch {
+                    _ => return .Err(EngineFault.new("io_error", "cannot read the stream manifest '${path}'"))
+                }
+                if pe_codec.sha256_str(text) != seal.manifest_sha256 {
+                    return .Err(EngineFault.new("verify_failed", "stream manifest differs from the sealed build '${seal.build_id}'"))
+                }
+                return .Ok(.Some(root))
+            }
+        }
+        if explicit is .Some(bid) { return .Err(EngineFault.new("unknown_build", "cannot open streamed build '${bid}'")) }
+    }
+
+    // A revision can be previewed before its first published build. The
+    // scenery cooker owns page boundaries, cell ownership and geometry.
+    let root = "${work}/stream-preview"
+    let cooked = cook_project_scenery_disk(project, source, true, svc.plugins.model_reader)?
+    let world_text = project.played_json()
+    let bytes = std.bytes.of_str(world_text)
+    let build = short_digest(project.fingerprint(), 20u64)
+    let manifest = JsonOut.with_capacity(4096u64)
+    manifest.push_raw("{\"schema\":1,\"build\":")
+    manifest.push_str(build)
+    manifest.push_raw(",\"project\":")
+    manifest.push_str(project.game.id)
+    manifest.push_raw(",\"revision\":")
+    manifest.push_str(revision)
+    manifest.push_raw(",\"target\":\"native\",\"files\":{")
+    write_preview_stream_part(root, "world.json", bytes.view_of(), mut manifest)?
+    for i in 0u64..cooked.files.len() {
+        let .Some(name) = cooked.files.key_at(i) else { continue }
+        let .Some(data) = cooked.files.val_at_view(i) else { continue }
+        manifest.push_byte(44u8)
+        write_preview_stream_part(root, name, data.view_of(), mut manifest)?
+    }
+    manifest.push_raw("}}")
+    let raw = std.bytes.of_str(manifest.into_str())
+    write_export_file_disk(root, "manifest.json", raw.view_of())?
+    .Ok(.Some(root))
+}
+
+priv fn write_preview_stream_part(root: str, name: str, data: [u8], mut manifest: JsonOut) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    write_export_file_disk(root, name, data)?
+    let entry = PackedFileEntry {
+        logical_path: name.clone(), delivery_path: name.clone()
+        sha256: pe_codec.sha256(data), blake3: pe_codec.digest(data)
+        raw_bytes: data.len(), transfer_bytes: data.len(), gzip_sha256: .None
+        brotli_bytes: .None, brotli_sha256: .None, brotli_direct: false, brotli_only: false
+        startup: is_startup_bundle_file(name, false), mime: mime_for_path(name)
+    }
+    manifest.push_str(name)
+    manifest.push_byte(58u8)
+    manifest.push_raw(entry.to_json())
+    .Ok(())
+}

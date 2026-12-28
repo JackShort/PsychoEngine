@@ -1,4 +1,4 @@
-"""Unified release driver for PsychoEngine."""
+"""Unified Pure-Venom release driver for PsychoEngine."""
 import argparse
 import json
 import os
@@ -11,20 +11,32 @@ import subprocess as sp
 import sys
 import tempfile
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
 from assemble import build_assets
-from product import ROOT, TRIPLES, encode, require, sha, write
+from product import ROOT, TRIPLES, encode, require, sha, venom_pin, verify_wasm_zero_imports, write
 from signing import check, fixture_key, openssl
+import trial
 
 REPO = "JackShort/PsychoEngine"
 REPO_PATTERN = re.compile(r"[a-zA-Z0-9-]{1,39}/[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,99}")
 SUBCOMMANDS = ("engine",)
 TRUST = ROOT / "scripts/release/signing-public.pem"
+VERSION_FILE = Path("packages/engine/src/lib.blood")
+ENGINE_VERSION_RE = re.compile(r'^(pub\s+const\s+ENGINE_VERSION\s*:\s*str\s*=\s*")([^"]+)(")', re.M)
 PY = [sys.executable, "-B"]
 SEMVER = r"(?:0|[1-9][0-9]*)"
 IDENT = r"(?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][a-zA-Z0-9-]*)"
 VERSION = re.compile(rf"{SEMVER}\.{SEMVER}\.{SEMVER}(?:-{IDENT}(?:\.{IDENT})*)?")
 STABLE_TAG = re.compile(rf"^v({SEMVER})\.({SEMVER})\.({SEMVER})$")
-HOSTS = {"arm64": "macos-arm64", "x86_64": "macos-x64"}
+# Locked shipping host matrix (macOS Intel x86_64 and Linux musl retired).
+HOSTS = {"arm64": "macos-arm64"}
+HOST_MATRIX = {
+    ("Darwin", "arm64"): "macos-arm64",
+    ("Linux", "x86_64"): "linux-x64",
+}
 
 
 def validate_repo(repo):
@@ -33,9 +45,11 @@ def validate_repo(repo):
 
 
 def validate_version_text(text, prerelease=False):
-    require(isinstance(text, str) and "\n" not in text and "\r" not in text
-            and VERSION.fullmatch(text) and len(text) <= 80,
-            "Pass a version such as 0.1.0 without a v prefix")
+    require(
+        isinstance(text, str) and "\n" not in text and "\r" not in text
+        and VERSION.fullmatch(text) and len(text) <= 80,
+        "Pass a version such as 0.1.0 without a v prefix",
+    )
     if "-" in text and not prerelease:
         raise ValueError("Use --prerelease for a pre-release version")
     return text
@@ -80,20 +94,45 @@ def latest_stable_tag(tags):
 
 
 def _add_engine_flags(parser):
-    parser.add_argument("version", nargs="?", default=None,
-                        help="Optional explicit release version (e.g. 0.3.0); omit to use --bump or interactive prompt")
-    parser.add_argument("--bump", choices=("patch", "minor", "major"),
-                        help="Compute next version from origin's latest vX.Y.Z tag (or Cargo.toml before first tag)")
-    parser.add_argument("--dry-run", action="store_true",
-                        help="Rehearse end-to-end with disposable key, PSYCHOENGINE_BUILD_VERSION and zero git/GitHub writes")
-    parser.add_argument("--prerelease", action="store_true",
-                        help="Mark a prerelease and keep latest unchanged")
-    parser.add_argument("--target", choices=tuple(TRIPLES), action="append",
-                        help="Limit a rehearsal to specified target(s)")
+    parser.add_argument(
+        "version",
+        nargs="?",
+        default=None,
+        help="Optional explicit release version (e.g. 0.3.0); omit to use --bump or interactive prompt",
+    )
+    parser.add_argument(
+        "--bump",
+        choices=("patch", "minor", "major"),
+        help="Compute next version from origin's latest vX.Y.Z tag (or packages/engine/src/lib.blood before first tag)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Rehearse end-to-end with disposable key, isolated staging and zero git/GitHub writes",
+    )
+    parser.add_argument(
+        "--prerelease",
+        action="store_true",
+        help="Mark a prerelease and keep latest unchanged",
+    )
+    parser.add_argument(
+        "--target",
+        choices=tuple(TRIPLES),
+        action="append",
+        help="Limit a rehearsal to specified target(s) from the locked matrix (macos-arm64, linux-x64, windows-x64)",
+    )
     parser.add_argument("--output", type=Path, help="New folder for artifacts and local evidence")
     parser.add_argument("--jobs", type=int, choices=(1, 2), default=2)
-    parser.add_argument("--bootstrap", action="store_true",
-                        help="Fetch missing rustup-pinned standard libraries for cross-compilation")
+    parser.add_argument(
+        "--bootstrap",
+        action="store_true",
+        help="Accepted for CLI compatibility; Venom uses sealed BLOOD_STD_STORE from scripts/venom.pin",
+    )
+    parser.add_argument(
+        "--use-prebuilt",
+        action="store_true",
+        help="Dry-run only: stage existing target/release/engine, target/native/psychoengine-player & target/client/*",
+    )
     parser.add_argument("--repo", default=REPO, help=f"GitHub repository OWNER/REPO (default: {REPO})")
 
 
@@ -106,11 +145,11 @@ def options(argv):
 
     cli = argparse.ArgumentParser(
         prog="release.sh",
-        description="Verified release CLI for PsychoEngine. Omitting the subcommand defaults to `engine`.",
+        description="Verified Pure-Venom release CLI for PsychoEngine. Omitting the subcommand defaults to `engine`.",
     )
     sub = cli.add_subparsers(dest="command", required=True)
 
-    p_engine = sub.add_parser("engine", help="Verify, build, sign and publish engine binaries")
+    p_engine = sub.add_parser("engine", help="Verify, build, sign and publish Pure-Venom engine releases")
     _add_engine_flags(p_engine)
 
     args = cli.parse_args(argv)
@@ -130,13 +169,15 @@ def options(argv):
             cli.error(str(err))
     if args.target and not args.dry_run:
         cli.error("Single-platform packaging is for --dry-run only")
+    if args.use_prebuilt and not args.dry_run:
+        cli.error("--use-prebuilt is for --dry-run rehearsals only")
     args.targets = sorted(set(args.target or TRIPLES))
     args.tag = ("v" + args.version) if args.version is not None else None
     return args
 
 
-def read(*cmd, root=ROOT):
-    return sp.check_output(cmd, cwd=root, text=True).strip()
+def read(*cmd, root=ROOT, env=None):
+    return sp.check_output(cmd, cwd=root, text=True, env=env).strip()
 
 
 def run(*cmd, env=None, root=ROOT):
@@ -144,27 +185,31 @@ def run(*cmd, env=None, root=ROOT):
 
 
 def workspace_version(root=ROOT):
-    workspace = (Path(root) / "Cargo.toml").read_text(encoding="utf-8")
-    section = workspace.split("[workspace.package]", 1)[1].split("\n[", 1)[0]
-    match = re.search(r'^version\s*=\s*"([^"]+)"', section, re.M)
-    require(match is not None, "Missing [workspace.package] version in Cargo.toml")
-    return match[1]
+    """Read `ENGINE_VERSION` from Pure-Venom `packages/engine/src/lib.blood`."""
+    manifest = Path(root) / VERSION_FILE
+    require(manifest.is_file(), f"Missing Venom version file {VERSION_FILE}")
+    text = manifest.read_text(encoding="utf-8")
+    match = ENGINE_VERSION_RE.search(text)
+    require(match is not None, f"Missing ENGINE_VERSION constant in {VERSION_FILE}")
+    return match.group(2)
 
 
-def update_workspace_version_text(cargo_toml_text, new_version):
-    """Update only `[workspace.package].version` in Cargo.toml text."""
+def update_workspace_version_text(lib_blood_text, new_version):
+    """Update only `pub const ENGINE_VERSION: str = \"...\"` in `packages/engine/src/lib.blood`."""
     validate_version_text(new_version, prerelease="-" in new_version)
-    head, sep, rest = cargo_toml_text.partition("[workspace.package]")
-    require(bool(sep), "Missing [workspace.package] section in Cargo.toml")
-    section, sep2, tail = rest.partition("\n[")
-    updated, count = re.subn(
-        r'(?m)^version\s*=\s*"[^"]+"',
-        f'version = "{new_version}"',
-        section,
-        count=2,
-    )
-    require(count == 1, "Expected exactly one version field in [workspace.package]")
-    return head + sep + updated + (sep2 + tail if sep2 else "")
+    updated, count = ENGINE_VERSION_RE.subn(rf'\g<1>{new_version}\g<3>', lib_blood_text, count=2)
+    require(count == 1, f"Expected exactly one ENGINE_VERSION constant in {VERSION_FILE}")
+    return updated
+
+
+def resolve_host_target():
+    sys_name = platform.system()
+    machine = platform.machine()
+    host = HOST_MATRIX.get((sys_name, machine))
+    if sys_name == "Darwin" and machine == "x86_64":
+        raise ValueError("Intel macOS (x86_64) is retired; run on Apple Silicon macOS (arm64)")
+    require(host is not None, f"Unsupported release host {sys_name}/{machine} (expected macOS arm64 or Linux x86_64)")
+    return host
 
 
 def repo_status(root=ROOT):
@@ -177,13 +222,19 @@ def repo_status(root=ROOT):
 
 def validate_source(repo=REPO, root=ROOT):
     root = Path(root).resolve()
-    require(Path(read("git", "rev-parse", "--show-toplevel", root=root)).resolve() == root,
-            "Run from the PsychoEngine Git checkout")
+    require(
+        Path(read("git", "rev-parse", "--show-toplevel", root=root)).resolve() == root,
+        "Run from the PsychoEngine Git checkout",
+    )
     remote = read("git", "remote", "get-url", "--push", "--all", "origin", root=root)
-    require(remote in {f"https://github.com/{repo}.git", f"https://github.com/{repo}", f"git@github.com:{repo}.git"},
-            "The release remote must be " + repo)
-    require(not read("git", "status", "--porcelain", "--untracked-files=normal", root=root),
-            "Commit the exact release source first")
+    require(
+        remote in {f"https://github.com/{repo}.git", f"https://github.com/{repo}", f"git@github.com:{repo}.git"},
+        "The release remote must be " + repo,
+    )
+    require(
+        not read("git", "status", "--porcelain", "--untracked-files=normal", root=root),
+        "Commit the exact release source first",
+    )
     revision = read("git", "rev-parse", "HEAD", root=root)
     upstream = read("git", "ls-remote", "--exit-code", "origin", "refs/heads/main", root=root)
     require(upstream.split() == [revision, "refs/heads/main"], "HEAD must match the remote main branch")
@@ -213,7 +264,7 @@ def origin_tags(dry_run=False, root=ROOT):
 
 def resolve_engine_version(args, *, current_workspace=None, tag_source=None, prompt_fn=None, is_tty=None):
     """Resolve target release version from explicit arg, --bump, or interactive prompt."""
-    cargo_ver = current_workspace if current_workspace is not None else workspace_version()
+    ws_ver = current_workspace if current_workspace is not None else workspace_version()
     if args.version is not None:
         chosen = validate_version_text(args.version, prerelease=args.prerelease)
         source = "explicit"
@@ -222,8 +273,8 @@ def resolve_engine_version(args, *, current_workspace=None, tag_source=None, pro
     else:
         tags, tag_origin = tag_source() if tag_source is not None else origin_tags(dry_run=args.dry_run)
         latest_tag = latest_stable_tag(tags)
-        base = latest_tag or cargo_ver
-        base_source = f"tag:v{latest_tag}" if latest_tag else "Cargo.toml"
+        base = latest_tag or ws_ver
+        base_source = f"tag:v{latest_tag}" if latest_tag else str(VERSION_FILE)
         if args.bump:
             chosen = bump_version(base, args.bump)
             source = f"bump:{args.bump}:{base_source}"
@@ -234,12 +285,12 @@ def resolve_engine_version(args, *, current_workspace=None, tag_source=None, pro
             minor_v = bump_version(base, "minor")
             major_v = bump_version(base, "major")
             prompt_text = (
-                f"Current Cargo.toml version: {cargo_ver}\n"
+                f"Current {VERSION_FILE} version: {ws_ver}\n"
                 f"Latest {tag_origin} tag: {'v' + latest_tag if latest_tag else '(none)'}\n"
                 f"  [1] patch   -> {patch_v} (default)\n"
                 f"  [2] minor   -> {minor_v}\n"
                 f"  [3] major   -> {major_v}\n"
-                f"  [c] current -> {cargo_ver}\n"
+                f"  [c] current -> {ws_ver}\n"
                 f"Choose next version [1/2/3/c or X.Y.Z] (default {patch_v}): "
             )
             answer = (prompt_fn or input)(prompt_text).strip()
@@ -251,8 +302,8 @@ def resolve_engine_version(args, *, current_workspace=None, tag_source=None, pro
                 "minor": minor_v,
                 "3": major_v,
                 "major": major_v,
-                "c": cargo_ver,
-                "current": cargo_ver,
+                "c": ws_ver,
+                "current": ws_ver,
             }
             if answer.lower() in mapping:
                 chosen = mapping[answer.lower()]
@@ -260,13 +311,13 @@ def resolve_engine_version(args, *, current_workspace=None, tag_source=None, pro
                 chosen = validate_version_text(answer, prerelease=args.prerelease or ("-" in answer))
             source = f"prompt:{base_source}"
 
-    needs_bump = semver_key(chosen) > semver_key(cargo_ver)
-    if not args.dry_run and semver_key(chosen) < semver_key(cargo_ver):
-        raise ValueError(f"Target version {chosen} is older than Cargo.toml version {cargo_ver}")
+    needs_bump = semver_key(chosen) > semver_key(ws_ver)
+    if not args.dry_run and semver_key(chosen) < semver_key(ws_ver):
+        raise ValueError(f"Target version {chosen} is older than {VERSION_FILE} version {ws_ver}")
     return {
         "version": chosen,
         "tag": "v" + chosen,
-        "cargoVersion": cargo_ver,
+        "workspaceVersion": ws_ver,
         "latestTag": ("v" + latest_tag) if latest_tag else None,
         "tagOrigin": tag_origin,
         "needsBump": needs_bump,
@@ -275,20 +326,28 @@ def resolve_engine_version(args, *, current_workspace=None, tag_source=None, pro
 
 
 def bump_workspace_version(new_version, root=ROOT):
-    """Update Cargo.toml [workspace.package].version, refresh Cargo.lock offline, commit and push."""
-    cargo_toml = Path(root) / "Cargo.toml"
-    updated = update_workspace_version_text(cargo_toml.read_text(encoding="utf-8"), new_version)
-    cargo_toml.write_text(updated, encoding="utf-8")
-    sp.run(["cargo", "metadata", "--format-version", "1", "--offline"],
-           cwd=root, stdout=sp.DEVNULL, check=True)
-    sp.run(["cargo", "metadata", "--format-version", "1", "--locked", "--offline"],
-           cwd=root, stdout=sp.DEVNULL, check=True)
-    changed = {line[3:].strip() for line in read("git", "status", "--porcelain", root=root).splitlines() if line.strip()}
-    require(changed <= {"Cargo.toml", "Cargo.lock"} and "Cargo.toml" in changed,
-            f"Unexpected files changed during version bump: {sorted(changed)}")
-    to_add = [f for f in ("Cargo.toml", "Cargo.lock") if f in changed]
-    run("git", "add", *to_add, root=root)
-    run("git", "commit", "-m", f"Release v{new_version}: bump workspace version", root=root)
+    """Update `packages/engine/src/lib.blood` ENGINE_VERSION, check with Venom, commit and push."""
+    import release_env
+    root = Path(root).resolve()
+    version_path = root / VERSION_FILE
+    updated = update_workspace_version_text(version_path.read_text(encoding="utf-8"), new_version)
+    version_path.write_text(updated, encoding="utf-8")
+    env = release_env.tool_environment(os.environ)
+    venom = env["VENOM_BIN"]
+    require(Path(venom).is_file(), f"Venom compiler not found at VENOM_BIN={venom}")
+    with tempfile.TemporaryDirectory(prefix="pe-bump-db-") as db:
+        run(venom, "check", "--all-errors", "--db", db, "packages/engine", "targets/pe", env=env, root=root)
+    changed = {
+        line[3:].strip()
+        for line in read("git", "status", "--porcelain", root=root).splitlines()
+        if line.strip()
+    }
+    require(
+        changed == {VERSION_FILE.as_posix()},
+        f"Unexpected files changed during version bump: {sorted(changed)}",
+    )
+    run("git", "add", VERSION_FILE.as_posix(), root=root)
+    run("git", "commit", "-m", f"Release v{new_version}: bump workspace ENGINE_VERSION", root=root)
     run("git", "-c", "push.followTags=false", "push", "origin", "HEAD:refs/heads/main", root=root)
     return read("git", "rev-parse", "HEAD", root=root)
 
@@ -299,27 +358,36 @@ def signing_key():
     raw = Path(value)
     require(raw.is_absolute() and raw.is_file() and not raw.is_symlink(), "Expected an absolute signing key file")
     path = raw.resolve()
-    require(ROOT not in path.parents and not stat.S_IMODE(path.stat().st_mode) & 0o077,
-            "The private key must live outside the repository and be readable by its owner only")
-    require(TRUST.is_file() and not TRUST.is_symlink() and openssl("rsa", "-in", path, "-pubout") == TRUST.read_bytes(),
-            "No matching reviewed signing-public.pem")
+    require(
+        ROOT not in path.parents and not stat.S_IMODE(path.stat().st_mode) & 0o077,
+        "The private key must live outside the repository and be readable by its owner only",
+    )
+    require(
+        TRUST.is_file() and not TRUST.is_symlink() and openssl("rsa", "-in", path, "-pubout") == TRUST.read_bytes(),
+        "No matching reviewed signing-public.pem",
+    )
     return path
 
 
 def publication_commands(tag, assets, destination, prerelease, repo=REPO):
-    create = ["gh", "release", "create", tag, "--repo", repo, "--verify-tag",
-              "--title", "PsychoEngine " + tag, "--generate-notes"]
+    create = [
+        "gh", "release", "create", tag, "--repo", repo, "--verify-tag",
+        "--title", "PsychoEngine " + tag, "--generate-notes",
+    ]
     if prerelease:
         create += ["--prerelease", "--latest=false"]
     return create + [str(p) for p in sorted(assets.iterdir())], [
-        "gh", "release", "download", tag, "--repo", repo, "--dir", str(destination)]
+        "gh", "release", "download", tag, "--repo", repo, "--dir", str(destination),
+    ]
 
 
 def publish(args, revision, assets, expected):
     """The only mutating remote engine release path. Dry runs never enter this function."""
     repo = getattr(args, "repo", REPO)
-    require(not args.dry_run and set(args.targets) == set(TRIPLES) and args.version and args.tag,
-            "Ineligible for release")
+    require(
+        not args.dry_run and set(args.targets) == set(TRIPLES) and args.version and args.tag,
+        "Ineligible for release",
+    )
     require(validate_source(repo=repo) == revision, "Source changed during build")
     require(check(assets, TRUST) == expected, "Signed asset set changed")
     tag = args.tag
@@ -338,66 +406,172 @@ def publish(args, revision, assets, expected):
 
 
 def tests(out, build_env=None):
-    print("Testing Rust, browser logic, packaging and toolchains", flush=True)
+    print("Testing Pure-Venom workspace, browser logic, packaging and toolchains", flush=True)
     import release_env
     run(*PY, "scripts/check-privacy.py", "--all")
     env = release_env.tool_environment(build_env if build_env is not None else os.environ)
-    run("cargo", "test", "--locked", "--workspace", "--", "--test-threads=2", env=env)
+    venom = env["VENOM_BIN"]
+    require(Path(venom).is_file(), f"Venom compiler not found at VENOM_BIN={venom}")
+    require(Path(env["BLOOD_STD_STORE"]).is_dir(),
+            f"Venom std-store not found at BLOOD_STD_STORE={env['BLOOD_STD_STORE']}")
+    # Keep scripts/wgpu.sh cleanly for ffi/wgpu/native (libpe_wgpu.a).
+    run("sh", "scripts/wgpu.sh", env=env)
+    db_dir = Path(env.get("VENOM_DB") or (out / "venom-db"))
+    db_dir.mkdir(parents=True, exist_ok=True)
+    run(venom, "check", "--all-errors", "--db", str(db_dir), "packages/", "plugins/", "ffi/", "targets/", env=env)
+    run(
+        venom, "test", "--release", "--db", str(db_dir),
+        "packages/", "plugins/", "ffi/", "targets/pe", "targets/player-desktop",
+        env=env,
+    )
     suite = json.loads((ROOT / "package.json").read_bytes())["scripts"]["test"].split()
     require(suite[:2] == ["node", "--test"], "Review the web test command")
-    run(*suite)
-    for test in ["cross_build", "release_licenses", "release_driver"]:
-        run(*PY, "tests/unit/" + test + ".py")
-    write(out / "checked.json", encode({"workspace": True, "web": suite[2:],
-                                        "tests": ["cross_build", "release_licenses", "release_driver"]}))
+    run(*suite, env=env)
+    unit_tests = ["cross_build", "release_licenses", "release_driver"]
+    if (ROOT / "tests/unit/release_venom.py").is_file():
+        unit_tests.append("release_venom")
+    for test in unit_tests:
+        run(*PY, "tests/unit/" + test + ".py", env=env)
+    write(out / "checked.json", encode({
+        "toolchain": "venom",
+        "workspace": True,
+        "web": suite[2:],
+        "tests": unit_tests,
+    }))
 
 
 def compile_targets(out, args, host, build_env=None):
-    env = dict(build_env if build_env is not None else os.environ)
-    run("scripts/build.sh", env=env)
+    import release_env
+    env = release_env.tool_environment(build_env if build_env is not None else os.environ)
+    db_dir = Path(env.get("VENOM_DB") or (out / "venom-db"))
+    db_dir.mkdir(parents=True, exist_ok=True)
+    env["VENOM_DB"] = str(db_dir)
+    env["PE_WASM_DB"] = str(out / "venom-db-wasm")
+
+    use_prebuilt = bool(getattr(args, "use_prebuilt", False) and args.dry_run)
+    build_root = ROOT
+    if use_prebuilt:
+        native = ROOT / "target/release/engine"
+        player_dir = ROOT / "target/client"
+        native_desktop = ROOT / "target/native" / ("psychoengine-player.exe" if host == "windows-x64" else "psychoengine-player")
+        require(native.is_file(), f"Missing prebuilt CLI at {native}; run ./scripts/build.sh first")
+        require((player_dir / "player_bg.wasm").is_file() and (player_dir / "player.js").is_file(),
+                f"Missing prebuilt Wasm player under {player_dir}; run ./scripts/wasm.sh web first")
+        verify_wasm_zero_imports(player_dir / "player_bg.wasm", require_zero_names=False)
+    elif args.dry_run and args.version != workspace_version():
+        # Stamp the dry-run version in an isolated workspace copy without mutating ROOT.
+        build_root = trial.prepare(out / "staged-source", version=args.version, root=ROOT)
+        native = build_root / "target/release/engine"
+        native.parent.mkdir(parents=True, exist_ok=True)
+        run("sh", str(build_root / "scripts/build.sh"), env=dict(env, ENGINE_HOME=str(build_root)), root=build_root)
+        player_dir = build_root / "target/client"
+        native_desktop = None
+        if host in args.targets:
+            run("sh", str(ROOT / "scripts/wgpu.sh"), env=env, root=ROOT)
+            run("sh", str(build_root / "scripts/native.sh"), env=dict(env, ENGINE_HOME=str(build_root)), root=build_root)
+            native_desktop = build_root / "target/native/psychoengine-player"
+    else:
+        run("sh", "scripts/build.sh", env=env)
+        native = ROOT / "target/release/engine"
+        player_dir = ROOT / "target/client"
+        native_desktop = None
+        if host in args.targets:
+            run("sh", "scripts/wgpu.sh", env=env)
+            run("sh", "scripts/native.sh", env=env)
+            native_desktop = ROOT / "target/native" / ("psychoengine-player.exe" if host == "windows-x64" else "psychoengine-player")
+
+    require(json.loads(read(native, "version", env=env))["version"] == args.version, "Unexpected host version")
     binaries = {}
+    desktop_players = {}
     inspections = {}
-    native = ROOT / "target/release/engine"
-    require(json.loads(read(native, "version"))["version"] == args.version, "Unexpected host version")
     for target in args.targets:
         binary = out / "bin" / target / ("pe.exe" if target == "windows-x64" else "pe")
         binary.parent.mkdir(parents=True)
         if target == host:
             shutil.copy2(native, binary)
         else:
-            cmd = [*PY, "scripts/cross_build.py", "--target", target, "--output", binary, "--jobs", str(args.jobs)]
+            cmd = [
+                *PY, "scripts/cross_build.py", "--package", "engine",
+                "--target", target, "--output", str(binary), "--jobs", str(args.jobs),
+            ]
             if args.bootstrap:
                 cmd.append("--bootstrap")
-            result = json.loads(sp.check_output(cmd, cwd=ROOT, text=True, env=env).strip())
-            require(result["sha256"] == sha(binary) and result["triple"] == TRIPLES[target],
-                    "Cross-build receipt and native file disagree")
-        info = json.loads(read(*PY, "tests/unit/cross_build.py", "--inspect", target, binary))
+            result = json.loads(sp.check_output(cmd, cwd=build_root, text=True, env=env).strip())
+            require(
+                result["sha256"] == sha(binary) and result["triple"] == TRIPLES[target],
+                "Cross-build receipt and native file disagree",
+            )
+        info = json.loads(read(*PY, "tests/unit/cross_build.py", "--inspect", target, str(binary)))
         info["ran"] = target == host
         if info["ran"]:
-            require(json.loads(read(binary, "version"))["version"] == args.version, "Wrong native version")
+            require(json.loads(read(binary, "version", env=env))["version"] == args.version, "Wrong native version")
+
+        # Stage matching target desktop player (`psychoengine-player`) when available / built.
+        player_bin = out / "player" / target / ("psychoengine-player.exe" if target == "windows-x64" else "psychoengine-player")
+        if target == host and native_desktop is not None and native_desktop.is_file():
+            player_bin.parent.mkdir(parents=True)
+            shutil.copy2(native_desktop, player_bin)
+            desktop_players[target] = player_bin
+            info["desktopPlayer"] = json.loads(
+                read(*PY, "tests/unit/cross_build.py", "--inspect", target, str(player_bin))
+            )
+        elif target != host and not use_prebuilt:
+            player_bin.parent.mkdir(parents=True)
+            pcmd = [
+                *PY, "scripts/cross_build.py", "--package", "desktop",
+                "--target", target, "--output", str(player_bin), "--jobs", str(args.jobs),
+            ]
+            presult = json.loads(sp.check_output(pcmd, cwd=build_root, text=True, env=env).strip())
+            require(
+                presult["sha256"] == sha(player_bin) and presult["triple"] == TRIPLES[target],
+                "Desktop player cross-build receipt and file disagree",
+            )
+            desktop_players[target] = player_bin
+            info["desktopPlayer"] = json.loads(
+                read(*PY, "tests/unit/cross_build.py", "--inspect", target, str(player_bin))
+            )
         inspections[target] = info
         binaries[target] = binary
     write(out / "binaries.json", encode(inspections))
-    return native, binaries, inspections
+    return native, binaries, inspections, desktop_players, player_dir
 
 
 def install_local(assets, version, out):
     home = out / "verification home"
     home.mkdir()
-    env = dict(HOME=str(home), PATH="/usr/bin:/bin:/usr/sbin:/sbin", PSYCHOENGINE_NO_PATH="1",
-               PSYCHOENGINE_BROWSER_OFFLINE="1", PSYCHOENGINE_RELEASE_DIR=str(out))
+    env = dict(
+        HOME=str(home),
+        PATH="/usr/bin:/bin:/usr/sbin:/sbin",
+        PSYCHOENGINE_NO_PATH="1",
+        PSYCHOENGINE_BROWSER_OFFLINE="1",
+        PSYCHOENGINE_RELEASE_DIR=str(out),
+    )
     sp.run(["/bin/sh", assets / "install.sh", version], check=True, cwd=home, env=env)
-    exe = home / ".local/share/psychoengine/bin/pe"
+    prefix = home / ".local/share/psychoengine"
+    exe = prefix / "bin/pe"
+    version_home = prefix / "versions" / version
     env["PATH"] = str(exe.parent)
 
-    def installed(*args):
-        return json.loads(sp.check_output([exe, *args], env=env, cwd=home))
+    def installed(*args, extra_env=None):
+        call_env = dict(env, **(extra_env or {}))
+        return json.loads(sp.check_output([exe, *args], env=call_env, cwd=home))
 
+    ver_info = installed("version")
+    require(ver_info["version"] == version, f"Installed pe version mismatch: {ver_info}")
     doctor = installed("doctor")
-    require(doctor["ready"] and doctor["inventory"]["verified"] and doctor["version"] == version,
-            "Local installation failed")
+    if doctor.get("mode") != "distribution":
+        # Pre-dispatcher CLI fallback: explicitly point ENGINE_HOME at the installed release dir
+        # so the native CLI still verifies every file in distribution.json.
+        doctor = installed("doctor", extra_env={"ENGINE_HOME": str(version_home)})
+    inv = doctor.get("inventory") or {}
+    require(
+        doctor.get("mode") == "distribution"
+        and inv.get("verified") is True
+        and doctor.get("version") == version,
+        "Local installation inventory verification failed",
+    )
     require(installed("api")["schema"] == doctor["schema"], "Installed schema mismatch")
-    return doctor["inventory"]
+    return inv
 
 
 def make_output_dir(output_arg, prefix):
@@ -412,22 +586,23 @@ def make_output_dir(output_arg, prefix):
 
 def confirm_action(prompt_text, expected_token, *, prompt_fn=None, is_tty=None):
     tty = sys.stdin.isatty() if is_tty is None else is_tty
-    require(tty and (prompt_fn or input)(prompt_text) == expected_token,
-            "Publication not confirmed. For a rehearsal use --dry-run")
+    require(
+        tty and (prompt_fn or input)(prompt_text) == expected_token,
+        "Publication not confirmed. For a rehearsal use --dry-run",
+    )
 
 
 def require_default_target_dir():
-    override = os.environ.get("CARGO_TARGET_DIR")
+    override = os.environ.get("PE_TARGET_DIR")
     if override and Path(override).resolve() != (ROOT / "target").resolve():
         require(False, "The build scripts use the checkout's target directory")
 
 
 def execute_engine(args, *, resolved=None, confirmed=False, out_override=None):
-    require(platform.system() == "Darwin" and platform.machine() in HOSTS, "Run on the release Mac")
+    host = resolve_host_target()
     require_default_target_dir()
     repo = getattr(args, "repo", REPO)
     validate_repo(repo)
-    host = HOSTS[platform.machine()]
 
     version_info = resolved if resolved is not None else resolve_engine_version(args)
     args.version = version_info["version"]
@@ -440,11 +615,13 @@ def execute_engine(args, *, resolved=None, confirmed=False, out_override=None):
     if not args.dry_run:
         production = signing_key()
         revision = validate_source(repo=repo)
-        require(not read("git", "ls-remote", "--tags", "origin", "refs/tags/" + args.tag),
-                f"The remote tag {args.tag} already exists")
+        require(
+            not read("git", "ls-remote", "--tags", "origin", "refs/tags/" + args.tag),
+            f"The remote tag {args.tag} already exists",
+        )
         if not confirmed:
             bump_note = (
-                f" (will bump Cargo.toml {version_info['cargoVersion']} -> {args.version}, commit & push first)"
+                f" (will bump {VERSION_FILE} {version_info['workspaceVersion']} -> {args.version}, commit & push first)"
                 if version_info["needsBump"] else ""
             )
             confirm_action(
@@ -462,22 +639,43 @@ def execute_engine(args, *, resolved=None, confirmed=False, out_override=None):
     print("Local output", out, flush=True)
     assets = out / args.tag
 
-    os.environ.update(CARGO_BUILD_JOBS=str(args.jobs), ENGINE_HOME=str(ROOT),
-                      ENGINE_STATE=str(out / "test-state"), PYTHONDONTWRITEBYTECODE="1")
-    for name in ["ENGINE_SOCKET", "PSYCHOENGINE_VERSION", "PSYCHOENGINE_HOME",
-                 "PSYCHOENGINE_SIGNING_KEY", "PSYCHOENGINE_BUILD_VERSION"]:
+    os.environ.update(
+        ENGINE_HOME=str(ROOT),
+        ENGINE_STATE=str(out / "test-state"),
+        PYTHONDONTWRITEBYTECODE="1",
+    )
+    for name in [
+        "ENGINE_SOCKET",
+        "PSYCHOENGINE_VERSION",
+        "PSYCHOENGINE_HOME",
+        "PSYCHOENGINE_SIGNING_KEY",
+        "PSYCHOENGINE_BUILD_VERSION",
+    ]:
         os.environ.pop(name, None)
 
     build_env = dict(os.environ)
     if args.dry_run and args.version != workspace_version():
         build_env["PSYCHOENGINE_BUILD_VERSION"] = args.version
 
-    tests(out, build_env=build_env)
-    native, binaries, inspected = compile_targets(out, args, host, build_env=build_env)
+    if not getattr(args, "use_prebuilt", False):
+        tests(out, build_env=build_env)
+    compiled = compile_targets(out, args, host, build_env=build_env)
+    if len(compiled) == 5:
+        native, binaries, inspected, desktop_players, player_dir = compiled
+    else:
+        native, binaries, inspected = compiled
+        desktop_players = None
+        player_dir = ROOT / "target/client"
+
     with tempfile.TemporaryDirectory() as tmp:
         key = fixture_key(Path(tmp)) if args.dry_run else production
-        receipt = build_assets(ROOT, assets, args.version, native, ROOT / "target/client",
-                               binaries, key, fixture=args.dry_run)
+        build_kwargs = dict(fixture=args.dry_run, include_runtime=True)
+        if desktop_players:
+            build_kwargs["desktop_players"] = desktop_players
+        receipt = build_assets(
+            ROOT, assets, args.version, native, player_dir,
+            binaries, key, **build_kwargs,
+        )
         signed = receipt["signed"]
         trusted = assets / "signing-public.pem" if args.dry_run else TRUST
         require(check(assets, trusted) == signed, "Asset verification failed")
@@ -486,6 +684,8 @@ def execute_engine(args, *, resolved=None, confirmed=False, out_override=None):
         write(out / "latest", (args.tag + "\n").encode())
     result = dict(
         command="engine",
+        toolchain="venom",
+        venomPin=venom_pin(ROOT),
         version=args.version,
         versionResolution=version_info,
         prerelease=args.prerelease,

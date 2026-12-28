@@ -1,0 +1,334 @@
+/// Proper edge crossings in the posed mesh. A bounds overlap alone, grazing
+/// contact, or two coplanar layers do not count as a clothing intersection.
+namespace pe_importers
+
+@derive(Copy)
+struct ChFace {
+    p: [pe_math.Vec3;3]
+    piece: u64
+    index: u64
+    lo: pe_math.Vec3
+    hi: pe_math.Vec3
+}
+
+fn ChFace.new(p: [pe_math.Vec3;3], piece: u64, index: u64) -> ChFace {
+    ChFace { p, piece, index, lo: p[0].min(p[1]).min(p[2]), hi: p[0].max(p[1]).max(p[2]) }
+}
+
+fn ChFace.overlaps(f: ChFace, a: pe_math.Vec3, b: pe_math.Vec3) -> bool {
+    f.hi.x>=a.x && f.hi.y>=a.y && f.hi.z>=a.z && f.lo.x<=b.x && f.lo.y<=b.y && f.lo.z<=b.z
+}
+
+fn ChFace.segment(f: ChFace, u: pe_math.Vec3, v: pe_math.Vec3) -> Option<pe_math.Vec3> {
+    let a=f.p[0]
+    let x=f.p[1].sub(a)
+    let y=f.p[2].sub(a)
+    let n=x.cross(y)
+    let eps=1.0e-6f32
+    let tolerance=eps*n.length()
+    let h=n.dot(u.sub(a))
+    let k=n.dot(v.sub(a))
+    if !((h>tolerance && k< -tolerance) || (h< -tolerance && k>tolerance)) { return .None }
+    let t=h/(h-k)
+    let p=rig_section_lerp(u,v,t)
+    let i=p.sub(a).cross(y).dot(n)
+    let j=x.cross(p.sub(a)).dot(n)
+    let area=n.length_squared()
+    if i>eps*area && j>eps*area && i+j<(1.0f32-eps)*area { .Some(p) } else { .None }
+}
+
+fn ChFace.crosses(a: ChFace, b: ChFace) -> Option<pe_math.Vec3> {
+    if !a.overlaps(b.lo,b.hi) { return .None }
+    for i in 0u64..3u64 {
+        let j=(i+1u64)%3u64
+        if a.segment(b.p[i],b.p[j]) is .Some(p) { return .Some(p) }
+        if b.segment(a.p[i],a.p[j]) is .Some(p) { return .Some(p) }
+    }
+    .None
+}
+
+@derive(Copy)
+struct ChBranch {
+    lo: pe_math.Vec3
+    hi: pe_math.Vec3
+    begin: u64
+    end: u64
+    left: u64 = 0u64
+    right: u64 = 0u64
+}
+
+struct ChTree {
+    faces: Vec<ChFace> = []
+    nodes: Vec<ChBranch> = []
+}
+
+fn ch_face_before(a: ChFace,b: ChFace,axis: u64) -> bool {
+    let x=a.lo.to_array()[axis]+a.hi.to_array()[axis]
+    let y=b.lo.to_array()[axis]+b.hi.to_array()[axis]
+    if x==y {
+        let ax=std.f32.to_bits(x)
+        let by=std.f32.to_bits(y)
+        if ax!=by { return ax>by }
+        return a.index<b.index
+    }
+    x<y
+}
+
+/// The index makes equal centers distinct. Bound partition work even
+/// when an asset lists its triangles in adversarial order.
+fn ch_partition(mut faces: Vec<ChFace>,begin: u64,end: u64,mid: u64,axis: u64) {
+    let start=begin
+    let stop=end
+    let budget=(end-begin)*6u64
+    while stop-start>1u64 {
+        if stop-start>budget {
+            let sorted=Vec.with_capacity<ChFace>(stop-start)
+            for k in start..stop { sorted.push(faces[k]) }
+            sorted.sort_by(|a,b| if a.index==b.index { .Equal } else if ch_face_before(a,b,axis) { .Less } else { .Greater })
+            for k in start..stop { faces[k]=sorted[k-start] }
+            return
+        }
+        budget-=stop-start
+        let center=(start+stop)/2u64
+        let last=stop-1u64
+        if ch_face_before(faces[center],faces[start],axis) { faces.swap(center,start) }
+        if ch_face_before(faces[last],faces[start],axis) { faces.swap(last,start) }
+        if ch_face_before(faces[last],faces[center],axis) { faces.swap(last,center) }
+        let pivot=faces[center]
+        faces.swap(center,last)
+        let mark=start
+        for k in start..last {
+            if ch_face_before(faces[k],pivot,axis) {
+                if mark!=k { faces.swap(mark,k) }
+                mark+=1u64
+            }
+        }
+        faces.swap(mark,last)
+        if mark==mid { return }
+        if mark<mid { start=mark+1u64 } else { stop=mark }
+    }
+}
+
+fn ChTree.build(mut tree: ChTree,begin: u64,end: u64) -> u64 {
+    let lo=pe_math.Vec3.splat(std.f32.from_bits(0x7f7fffffu32))
+    let hi=lo.scale(-1.0f32)
+    for k in begin..end {
+        lo=lo.min(tree.faces[k].lo)
+        hi=hi.max(tree.faces[k].hi)
+    }
+    let slot=tree.nodes.len()
+    tree.nodes.push(ChBranch { lo,hi,begin,end })
+    if end-begin>8u64 {
+        let mid=(begin+end)/2u64
+        let span=hi.sub(lo)
+        let axis=if span.x>=span.y && span.x>=span.z { 0u64 } else if span.y>=span.z { 1u64 } else { 2u64 }
+        ch_partition(mut tree.faces,begin,end,mid,axis)
+        let a=tree.build(begin,mid)
+        let b=tree.build(mid,end)
+        tree.nodes[slot].left=a
+        tree.nodes[slot].right=b
+    }
+    slot
+}
+
+struct ChTrials {
+    visits: u64 = 8000000u64
+    tests: u64 = 2000000u64
+    triangles: u64 = 0u64
+}
+
+fn ChTrials.exhausted(b: ChTrials) -> bool { b.visits==0u64 || b.tests==0u64 }
+
+struct ChCounter {
+    pairs: u64 = 0u64
+    count: u64 = 0u64
+    crossing: u64 = 0u64
+    samples: Vec<std.json.Value> = []
+}
+
+fn ChTree.visit(tree: ChTree,node: u64,probe: ChFace,mut result: ChCounter,mut budget: ChTrials) {
+    if budget.exhausted() { return }
+    budget.visits-=1u64
+    let branch=tree.nodes[node]
+    if !probe.overlaps(branch.lo,branch.hi) { return }
+    if branch.left!=0u64 {
+        tree.visit(branch.left,probe,mut result,mut budget)
+        tree.visit(branch.right,probe,mut result,mut budget)
+        return
+    }
+    for k in branch.begin..branch.end {
+        if budget.exhausted() { return }
+        budget.tests-=1u64
+        let f=tree.faces[k]
+        if f.crosses(probe) is .Some(p) {
+            result.pairs+=1u64
+            if result.samples.len()<8u64 {
+                let o=std.json.object()
+                o.push("bodyPiece",j_u64(f.piece))
+                o.push("bodyTriangle",j_u64(f.index))
+                o.push("partPiece",j_u64(probe.piece))
+                o.push("partTriangle",j_u64(probe.index))
+                o.push("position",ch_vec3(p.to_array()))
+                result.samples.push(o.finish())
+            }
+        }
+    }
+}
+
+fn ChTree.index_body(
+    m: art.ModelFile,pose: world.RigPose,mut surface: ChSurface,visible: [bool],
+) -> ChTree fails { pe_plugin.PluginError } {
+    let tree=ChTree {}
+    for i in 0u64..visible.len() {
+        if !visible[i] { continue }
+        let (first,count)=mo_piece_range(m.model,surface.fine,i)
+        for k in 0u64..(count/3u64) {
+            let tri=surface.triangle(m,pose,i,first+3u64*k)?
+            let index=tree.faces.len()
+            tree.faces.push(ChFace.new(tri,i,index))
+        }
+    }
+    let len=tree.faces.len()
+    let _=tree.build(0u64,len)
+    move tree
+}
+
+fn ChCounter.probe(mut r: ChCounter,tree: ChTree,part: u64,p: [pe_math.Vec3;3],mut budget: ChTrials) {
+    let before=r.pairs
+    let face=ChFace.new(p,part,r.count)
+    tree.visit(0u64,face,mut r,mut budget)
+    r.count+=1u64
+    if r.pairs!=before { r.crossing+=1u64 }
+}
+
+fn ChCounter.report(r: ChCounter,tree: ChTree) -> std.json.Value {
+    let o=std.json.object()
+    o.push("testedPartTriangles",j_u64(r.count))
+    o.push("bodyTriangles",j_u64(tree.faces.len()))
+    o.push("crossingPartTriangles",j_u64(r.crossing))
+    o.push("crossingPairs",j_u64(r.pairs))
+    o.finish()
+}
+
+fn ChTrials.check(
+    mut budget: ChTrials,m: art.ModelFile,rest: world.RigPose,hidden: [bool],pairs: [ChPair],
+    donor: art.ModelFile,donor_pose: world.RigPose,socket: Option<u64>,limit: u64,
+) -> std.json.Value fails { pe_plugin.PluginError } {
+    if limit>500000u64 { fail ch_error("maxCrossingTriangles cannot exceed 500,000") }
+    let visible=Vec.new<bool>()
+    for h in hidden { visible.push(!h) }
+    let o=std.json.object()
+    o.push("limit",j_u64(limit))
+    let xf=mo_correction(m.model)
+    let msg="assembly bind fit budget exhausted. Reduce trial geometry or candidates"
+    for key in ["coarse","fine"] {
+        let fine=key=="fine"
+        let surface=ChSurface.of(m,fine)
+        for i in 0u64..visible.len() {
+            if visible[i] { budget.triangles+=mo_piece_range(m.model,surface.fine,i).1/3u64 }
+        }
+        for pair in pairs {
+            let len=if fine { pair.high.indices.len() } else { pair.low.indices.len() }
+            budget.triangles+=len/3u64
+        }
+        if budget.triangles>4000000u64 || budget.exhausted() { fail ch_error(msg) }
+        let tree=ChTree.index_body(m,rest,mut surface,visible.view_of())?
+        let r=ChCounter {}
+        for i in 0u64..pairs.len() {
+            let pair=pairs[i]
+            let raw=if fine { pair.high } else { pair.low }
+            let part=art.Piece {
+                first: 0u32,count: 0u32,min: [0.0f32;3],max: [0.0f32;3],
+                skin: pair.skin,node: if socket is .Some(_) { socket } else { pair.node }
+            }
+            let pose=if socket is .Some(_) { donor_pose } else { rest }
+            let row: Option<u64> = match pair.node {
+                .None => .None
+                .Some(n) => if socket is .Some(_) { mo_find_morph_row(donor.model.rig,n) } else { mo_find_morph_row(m.model.rig,n) }
+            }
+            let points=Vec.with_capacity<pe_math.Vec3>(raw.vertices.len())
+            for j in 0u64..raw.vertices.len() {
+                let v=raw.vertices[j]
+                let local=pe_math.Vec3.from_array(v.pos)
+                if row is .Some(k) && k<pose.weights.len() {
+                    let n=std.num.min(raw.targets.len(),pose.weights[k].len())
+                    for d in 0u64..n {
+                        let delta=pe_math.Vec3.from_array(raw.targets[d].deltas[j].position)
+                        local=local.add(delta.scale(pose.weights[k][d]))
+                    }
+                }
+                let p=mo_model_point(xf,part,rest,v,local)
+                if !p.is_finite() { fail ch_error("nonfinite ${key} part vertex") }
+                points.push(p)
+            }
+            for k in 0u64..(raw.indices.len()/3u64) {
+                let first=k*3u64
+                let p=[points[raw.indices[first].to_u64()],points[raw.indices[first+1u64].to_u64()],points[raw.indices[first+2u64].to_u64()]]
+                r.probe(tree,i,p,mut budget)
+                if budget.exhausted() { fail ch_error(msg) }
+                if r.crossing>limit { fail ch_error("${key} bind pose exceeds ${limit} crossing part triangles against the visible body") }
+            }
+        }
+        o.push(key,r.report(tree))
+    }
+    o.finish()
+}
+
+fn ch_fit_rows(
+    m: art.ModelFile,character: std.json.Value,pose: world.RigPose,fine: bool,
+) -> Vec<std.json.Value> fails { pe_plugin.PluginError } {
+    let parts=ch_map(character,"parts")?
+    let rows=Vec.new<std.json.Value>()
+    if parts.len()==0u64 { return move rows }
+    let surface=ChSurface.of(m,fine)
+    let n=m.model.pieces.len()
+    let visible=Vec.filled<bool>(n,false)
+    if character.get_view("bodyPieces") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i] is .Null { continue }
+            let k=items[i].as_u64() ?? n
+            if k>=n { fail ch_error("invalid body piece in character record") }
+            visible[k]=true
+        }
+    }
+    let tree=ChTree.index_body(m,pose,mut surface,visible.view_of())?
+    let budget=ChTrials {}
+    for i in 0u64..parts.len() {
+        let part=parts.val(i)
+        let start=budget.tests
+        let r=ChCounter {}
+        let pieces=ch_indices(ch_get(part,"pieces"),n,"pieces")?
+        pieces.sort_by(|a,b| a.cmp(b))
+        for j in pieces {
+            if budget.exhausted() { break }
+            let (first,count)=mo_piece_range(m.model,surface.fine,j)
+            for k in 0u64..(count/3u64) {
+                if budget.exhausted() { break }
+                let p=surface.triangle(m,pose,j,first+3u64*k)?
+                r.probe(tree,j,p,mut budget)
+            }
+        }
+        let row=r.report(tree)
+        row=imp_json_obj_set(row,"slot",j_str(parts.keys_view()[i]))
+        row=imp_json_obj_set(row,"asset",ch_get(ch_get(part,"choice"),"asset"))
+        row=imp_json_obj_set(row,"complete",j_bool(!budget.exhausted()))
+        row=imp_json_obj_set(row,"method",j_str("properEdgeTriangleCrossing"))
+        row=imp_json_obj_set(row,"candidatePairs",j_u64(start-budget.tests))
+        row=imp_json_obj_set(row,"examples",j_list(move r.samples))
+        rows.push(move row)
+    }
+    move rows
+}
+
+test "character crossing test is two-sided and excludes touches and coplanar layers" {
+    let z=pe_math.Vec3.unit_z()
+    let y=pe_math.Vec3.unit_y()
+    let b=ChFace.new([pe_math.Vec3.zero(),pe_math.Vec3.unit_x(),y],0u64,0u64)
+    let c=pe_math.Vec3.new(0.3f32,0.2f32,0.0f32)
+    let p=ChFace.new([c.sub(z),c.add(z),y],1u64,1u64)
+    let hit=b.crosses(p) ?? pe_math.Vec3.zero()
+    assert(hit.sub(c).length()<1.0e-5f32)
+    assert(p.crosses(b) is .Some(_))
+    assert(b.crosses(b) is .None)
+    assert(b.crosses(ChFace.new([c,c.add(z),y],1u64,2u64)) is .None)
+}

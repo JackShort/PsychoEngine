@@ -1376,6 +1376,60 @@ priv fn reg_cmd(
     })?
 }
 
+priv fn crowds_json_obj_set(obj: std.json.Value, key: str, move val: std.json.Value) -> std.json.Value {
+    let o = JObj.new()
+    if obj is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            o.put(keys[i], jclone(values[i]))
+        }
+    }
+    o.put(key, move val)
+    o.build()
+}
+
+priv fn crowds_json_obj_remove(obj: std.json.Value, key: str) -> (std.json.Value, bool) {
+    let o = JObj.new()
+    let removed = false
+    if obj is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] == key { removed = true; continue }
+            o.put(keys[i], jclone(values[i]))
+        }
+    }
+    (o.build(), removed)
+}
+
+priv fn crowds_resolve_scene_name(game_val: std.json.Value, level_opt: Option<str>) -> str {
+    if level_opt is .Some(lvl) {
+        if jget(game_val, "levels") is .Some(lvls) {
+            if jget(lvls, lvl) is .Some(lo) {
+                if jget(lo, "scene") is .Some(.Str { value: sc }) { return sc }
+            }
+        }
+        return lvl.clone()
+    }
+    match jget(game_val, "scene") {
+        .Some(.Str { value: sc }) => sc
+        _ => "main"
+    }
+}
+
+priv fn count_scene_crowds_components(scene_text: str) -> (u64, u64) {
+    let members: u64 = 0u64
+    let obstacles: u64 = 0u64
+    let val = parse_json_str(scene_text) catch { _ => return (0u64, 0u64) }
+    let .Some(.List { items }) = jget(val, "entities") else { return (0u64, 0u64) }
+    for i in 0u64..items.len() {
+        if jget(items[i], "components") is .Some(comps) {
+            if jget(comps, "PluginData") is .Some(pd) {
+                if jget(pd, "crowds.Member") is .Some(_) { members += 1u64 }
+                if jget(pd, "crowds.Obstacle") is .Some(_) { obstacles += 1u64 }
+            }
+        }
+    }
+    (members, obstacles)
+}
+
 impl pe_plugin.AuthorPlugin for CrowdsAuthorPlugin {
     fn id(_p: Self) -> pe_plugin.PluginId {
         pe_plugin.PluginId.from_str_unchecked(PLUGIN_ID)
@@ -1458,7 +1512,20 @@ impl pe_plugin.AuthorPlugin for CrowdsAuthorPlugin {
             let cfg = CrowdsConfig.from_value(raw) catch {
                 CrowdsError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
             }
+            let cfg_val = cfg.to_json_value()
             let serialized = cfg.to_serde_json_str()
+            if ctx.record("game.json")? is .Some(game_text) {
+                let game_val = parse_json_str(game_text) catch {
+                    CrowdsError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                let pcs = match jget(game_val, "pluginConfigs") {
+                    .Some(v) if v is .Object { .. } => v
+                    _ => JObj.new().build()
+                }
+                let pcs2 = crowds_json_obj_set(pcs, PLUGIN_ID, move cfg_val)
+                let game_val2 = crowds_json_obj_set(game_val, "pluginConfigs", move pcs2)
+                ctx.write("game.json", std.json.Value.encode(game_val2))
+            }
             let _ = ctx.plugin_configs.insert(PLUGIN_ID.clone(), move serialized)
             let details = JObj.new()
             details.put("op", jstr(cmd))
@@ -1474,8 +1541,27 @@ impl pe_plugin.AuthorPlugin for CrowdsAuthorPlugin {
         }
         if cmd == "crowds.clear" {
             ctx.require_grant(.Stage, cmd)?
-            if ctx.plugin_configs.remove(PLUGIN_ID) is .None {
-                fail pe_plugin.PluginError.ValidationFailed { reason: "no configured crowds plugin to clear" }
+            if ctx.record("game.json")? is .Some(game_text) {
+                let game_val = parse_json_str(game_text) catch {
+                    CrowdsError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                let removed = false
+                if jget(game_val, "pluginConfigs") is .Some(pcs) {
+                    let (pcs2, rem) = crowds_json_obj_remove(pcs, PLUGIN_ID)
+                    removed = rem
+                    if removed {
+                        let game_val2 = crowds_json_obj_set(game_val, "pluginConfigs", move pcs2)
+                        ctx.write("game.json", std.json.Value.encode(game_val2))
+                    }
+                }
+                let _ = ctx.plugin_configs.remove(PLUGIN_ID)
+                if !removed {
+                    fail pe_plugin.PluginError.ValidationFailed { reason: "no configured crowds plugin to clear" }
+                }
+            } else {
+                if ctx.plugin_configs.remove(PLUGIN_ID) is .None {
+                    fail pe_plugin.PluginError.ValidationFailed { reason: "no configured crowds plugin to clear" }
+                }
             }
             let details = JObj.new()
             details.put("op", jstr(cmd))
@@ -1487,10 +1573,43 @@ impl pe_plugin.AuthorPlugin for CrowdsAuthorPlugin {
         }
         if cmd == "crowds.inspect" {
             ctx.require_grant(.Read, cmd)?
-            let configured = ctx.plugin_configs.contains(PLUGIN_ID)
-            let cfg_val = match ctx.plugin_configs.get_view(PLUGIN_ID) {
-                .Some(s) => match try parse_json_str(s.to_owned()) { .Ok(v) => v, .Err(_) => jnull() }
-                .None => jnull()
+            let level_opt: Option<str> = match jget(args, "level") { .Some(.Str { value }) => .Some(value), _ => .None }
+            let configured = false
+            let active = false
+            let cfg_val = jnull()
+            let scene_members: u64 = 0u64
+            let scene_obstacles: u64 = 0u64
+            if ctx.record("game.json")? is .Some(game_text) {
+                let game_val = parse_json_str(game_text) catch {
+                    CrowdsError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                if jget(game_val, "pluginConfigs") is .Some(pcs) {
+                    if jget(pcs, PLUGIN_ID) is .Some(cv) {
+                        configured = true
+                        active = match cv {
+                            .Bool { value } => value
+                            .Object { .. } => match jget(cv, "active") { .Some(.Bool { value }) => value, _ => true }
+                            _ => true
+                        }
+                        cfg_val = cv
+                    }
+                }
+                let scene_name = crowds_resolve_scene_name(game_val, level_opt)
+                if ctx.record("scenes/${scene_name}.scene.json")? is .Some(sc_text) {
+                    let (m_cnt, o_cnt) = count_scene_crowds_components(sc_text)
+                    scene_members = m_cnt
+                    scene_obstacles = o_cnt
+                    if !configured && (scene_members > 0u64 || scene_obstacles > 0u64) {
+                        active = true
+                    }
+                }
+            } else {
+                configured = ctx.plugin_configs.contains(PLUGIN_ID)
+                active = configured
+                cfg_val = match ctx.plugin_configs.get_view(PLUGIN_ID) {
+                    .Some(s) => match try parse_json_str(s.to_owned()) { .Ok(v) => v, .Err(_) => jnull() }
+                    .None => jnull()
+                }
             }
             let lim = JObj.new()
             lim.put("members", ju64(DEFAULT_MAX_MEMBERS))
@@ -1506,7 +1625,9 @@ impl pe_plugin.AuthorPlugin for CrowdsAuthorPlugin {
             let resp = JObj.new()
             resp.put("revision", jstr(ctx.revision))
             resp.put("configured", jbool(configured))
-            resp.put("active", jbool(configured))
+            resp.put("active", jbool(active))
+            resp.put("members", ju64(scene_members))
+            resp.put("obstacles", ju64(scene_obstacles))
             resp.put("config", cfg_val)
             resp.put("limits", lim.build())
             resp.put("clockHz", ju32(HZ_U32))
@@ -1514,12 +1635,34 @@ impl pe_plugin.AuthorPlugin for CrowdsAuthorPlugin {
         }
         if cmd == "crowds.query" {
             ctx.require_grant(.Execute, cmd)?
+            let active = ctx.plugin_configs.contains(PLUGIN_ID)
+            let members: u64 = 0u64
+            let logical: u64 = 0u64
+            let ambient: u64 = 0u64
+            if ctx.record("game.json")? is .Some(game_text) {
+                if (try parse_json_str(game_text)) is .Ok(game_val) {
+                    if jget(game_val, "pluginConfigs") is .Some(pcs) {
+                        if jget(pcs, PLUGIN_ID) is .Some(cv) {
+                            if (try CrowdsConfig.from_value(cv)) is .Ok(cfg) {
+                                active = cfg.active
+                                for si in 0u64..cfg.streams.len() { logical += cfg.streams[si].count.to_u64() }
+                                if cfg.audience is .Some(a) { ambient = a.count.to_u64() }
+                            }
+                        }
+                    }
+                    let scene_name = crowds_resolve_scene_name(game_val, .None)
+                    if ctx.record("scenes/${scene_name}.scene.json")? is .Some(sc_text) {
+                        let (m_cnt, _) = count_scene_crowds_components(sc_text)
+                        members = m_cnt
+                    }
+                }
+            }
             let resp = JObj.new()
             resp.put("tick", ju32(0u32))
-            resp.put("active", jbool(ctx.plugin_configs.contains(PLUGIN_ID)))
-            resp.put("members", ju32(0u32))
-            resp.put("logical", ju32(0u32))
-            resp.put("ambient", ju32(0u32))
+            resp.put("active", jbool(active))
+            resp.put("members", ju64(members))
+            resp.put("logical", ju64(logical))
+            resp.put("ambient", ju64(ambient))
             return jencode_sorted(resp.build())
         }
         fail pe_plugin.PluginError.UnknownMethod { plugin: PLUGIN_ID, method: cmd.clone() }

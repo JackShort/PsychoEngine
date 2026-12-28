@@ -1,0 +1,141 @@
+/// The material order is part of the Debris component's persistent format.
+namespace pe_destruction
+
+priv fn cook_appearance(kind: str) -> ([f64; 3], [f64; 4]) {
+    match kind {
+        "glass" => ([0.55, 0.82, 0.89], [0.13, 0.01, 0.78, 0.10])
+        "metal" => ([0.26, 0.32, 0.35], [0.32, 0.91, 0.0, 0.10])
+        "concrete" => ([0.57, 0.55, 0.49], [0.89, 0.02, 0.0, 0.18])
+        "wood" => ([0.53, 0.29, 0.12], [0.68, 0.0, 0.0, 0.22])
+        "brick" => ([0.52, 0.17, 0.06], [0.78, 0.01, 0.0, 0.19])
+        "ceramic" => ([0.87, 0.68, 0.43], [0.25, 0.01, 0.04, 0.07])
+        "ice" => ([0.57, 0.81, 0.91], [0.19, 0.0, 0.62, 0.16])
+        "crystal" => ([0.46, 0.27, 0.77], [0.15, 0.12, 0.52, 0.12])
+        _ => ([0.68, 0.54, 0.39], [0.81, 0.01, 0.0, 0.26])
+    }
+}
+
+
+priv fn cook_palette_color(raw: std.json.Value) -> [f64; 3] fails { DestructionError } {
+    let .Some(rgb) = raw.as_str() else { return cook_vec3(raw, "palette.color", 0.0, 1.0)? }
+    if rgb.len() != 7u64 || !rgb.starts_with("#") { fail destr_err("Expected a #rrggbb palette color") }
+    let bytes = pe_codec.hex_decode(rgb[1u64..7u64]) catch { _ => fail destr_err("Expected a #rrggbb palette color") }
+    let linear = [0.0f64, 0.0f64, 0.0f64]
+    for i in 0u64..3u64 {
+        let s = bytes[i].to_f64() / 255.0f64
+        let v = if s <= 0.04045f64 { s / 12.92f64 } else { pe_math.libm_pow((s + 0.055f64) / 1.055f64, 2.4f64) }
+        linear[i] = v.to_f32().to_f64()
+    }
+    linear
+}
+
+priv fn cook_effect_tuple(value: std.json.Value, key: str) -> [f64; 4] fails { DestructionError } {
+    let .List { items } = value else { fail destr_err("${key} expects four numbers") }
+    if items.len() != 4u64 { fail destr_err("${key} expects four numbers") }
+    let (low, high): ([f64; 4], [f64; 4]) = match key {
+        "launch" => ([-1.0e4,-1.0e4,-1.0e4,0.0], [1.0e4,1.0e4,1.0e4,1.0e4])
+        "physics" => ([1.0e-4,-1.0e4,0.01,0.0], [1.0e2,1.0e4,1.0e4,1.0])
+        "cleanup" => ([0.0,0.0,0.01,0.0], [1.0e4,60.0,60.0,2.0])
+        _ => ([0.0,0.0,0.0,0.0], [1.0,1.0,1.0,1.0])
+    }
+    let out = [0.0f64, 0.0f64, 0.0f64, 0.0f64]
+    for i in 0u64..4u64 { out[i] = cook_number(items[i], "${key}[${i}]", low[i], high[i])? }
+    if key == "cleanup" && std.f64.floor(out[3u64]) != out[3u64] { fail destr_err("Cleanup mode must be 0, 1 or 2") }
+    out
+}
+
+priv fn cook_style(row: std.json.Value, preset: std.json.Value) -> (u32, u32) fails { DestructionError } {
+    let raw = jget(row, "style") ?? (jget(preset, "style") ?? jnull())
+    let style = raw.as_str() ?? ""
+    let count = cook_uint(row, "count", 0u32, 1024u32, cook_uint(preset, "count", 0u32, 1024u32, 0u32)?)?
+    for i in 0u64..6u64 { if COOK_STYLES[i] == style { return (i.to_u32(), count) } }
+    fail destr_err("Unknown palette.style")
+}
+
+fn cook_pad(move values: Vec<std.json.Value>, count: u64, empty: std.json.Value) -> std.json.Value {
+    while values.len() < count { values.push(jclone(empty)) }
+    jlist(move values)
+}
+
+priv fn cook_override(mut rules: pe_codec.SortedMap<(u32, u32, u32)>, presets: std.json.Value, palette: std.json.Value, key: u32, kind: str, physics: std.json.Value) fails { DestructionError } {
+    let row = jget(palette, kind) ?? jobj_empty()
+    let preset = jget(presets, kind) ?? jobj_empty()
+    let base = cook_style(row, jget(preset, "cosmetic") ?? jobj_empty())?
+    let actual = cook_style(row, jget(physics, "cosmetic") ?? jobj_empty())?
+    if base == actual { return }
+    let number = cook_hex(key)
+    if rules.contains(number) { fail destr_err("Duplicate cosmetic source") }
+    let _ = rules.insert(move number, (key, actual.0, actual.1))
+}
+
+
+fn cook_debris(mut records: JObj, a: CookAssembly, revision: u32) fails { DestructionError } {
+    let kinds = pe_codec.SortedMap.new<bool>()
+    for p in a.parts { let _ = kinds.insert(p.profile.clone(), true) }
+    for j in a.joins { let _ = kinds.insert(j.material.clone(), true) }
+    if kinds.len() > MAX_DEBRIS_PALETTE { fail destr_err("Debris palette exceeds ${MAX_DEBRIS_PALETTE} materials") }
+    let effects = a.effects
+    cook_check_keys(effects, ["palette","launch","physics","cleanup","floor","wind","cues","splash"], "effects")?
+    let palette = jget(effects, "palette") ?? jobj_empty()
+    let .Object { keys, values } = palette else { fail destr_err("effects.palette expects a material map") }
+    for i in 0u64..keys.len() {
+        if !kinds.contains(keys[i]) { fail destr_err("Unused debris material ${keys[i]}") }
+        cook_check_keys(values[i], ["color","style","count","finish"], "effects.palette.${keys[i]}")?
+    }
+    let presets = material_presets_json()
+    let materials = Vec.new<std.json.Value>()
+    let styles = Vec.new<std.json.Value>()
+    let finish = Vec.new<std.json.Value>()
+    let counts = Vec.new<std.json.Value>()
+    for name in kinds.keys_view() {
+        let preset = jget(presets, name) ?? jobj_empty()
+        let row = jget(palette, name) ?? jobj_empty()
+        let (rgb, f) = cook_appearance(name)
+        if jget(row, "color") is .Some(v) { rgb = cook_palette_color(v)? }
+        if jget(row, "finish") is .Some(v) { f = cook_effect_tuple(v, "palette.finish")? }
+        let (style, count) = cook_style(row, jget(preset, "cosmetic") ?? jobj_empty())?
+        let entries = Vec.new<std.json.Value>()
+        for c in rgb { entries.push(jf64(c)) }
+        entries.push(ju32(style))
+        materials.push(ju32(cook_tag_u32(jstr(name))))
+        styles.push(jlist(move entries))
+        finish.push(jvec4_f64(f))
+        counts.push(ju32(count))
+    }
+    let empty = parse_json_str("[0,0,0,0]")?
+    let out = JObj.new()
+    out.put("revision", ju32(revision))
+    out.put("materials", cook_pad(move materials, DEBRIS_PALETTE, ju32(0u32)))
+    out.put("styles", cook_pad(move styles, DEBRIS_PALETTE, empty))
+    out.put("finish", cook_pad(move finish, DEBRIS_PALETTE, empty))
+    out.put("counts", cook_pad(move counts, DEBRIS_PALETTE, ju32(0u32)))
+    out.put("capacity", ju32(a.capacity))
+    for key in ["launch","physics","cleanup"] {
+        if jget(effects, key) is .Some(v) { out.put(key, jvec4_f64(cook_effect_tuple(v, key)?)) }
+    }
+    if effects.get_view("wind") is .Some(_) { out.put("wind", jf64(cook_field(effects, "wind", 0.0, 4.0, 0.1)?)) }
+    if effects.get_view("floor") is .Some(_) { out.put("floor", jf64(cook_field(effects, "floor", -1.0e5, 1.0e5, 0.0)?)) }
+    if effects.get_view("cues") is .Some(_) { out.put("cues", ju32(cook_uint(effects, "cues", 0u32, 32u32, 2u32)?)) }
+    if effects.get_view("splash") is .Some(_) { out.put("splash", jbool(cook_flag(effects, "splash", false)?)) }
+    records.put("Debris", out.build())
+    let rules = pe_codec.SortedMap.new<(u32, u32, u32)>()
+    for p in a.parts { cook_override(mut rules, presets, palette, p.key, p.profile, p.physics)? }
+    for j in a.joins { cook_override(mut rules, presets, palette, j.key, j.material, j.physics)? }
+    if rules.len() > 0u64 {
+        let policy_keys = Vec.new<std.json.Value>()
+        let policy_styles = Vec.new<std.json.Value>()
+        let policy_counts = Vec.new<std.json.Value>()
+        for i in 0u64..rules.len() {
+            let item = rules.val(i)
+            policy_keys.push(ju32(item.0))
+            policy_styles.push(ju32(item.1))
+            policy_counts.push(ju32(item.2))
+        }
+        let policy = JObj.new()
+        policy.put("length", ju64(rules.len()))
+        policy.put("keys", cook_pad(move policy_keys, N + B, ju32(0u32)))
+        policy.put("styles", cook_pad(move policy_styles, N + B, ju32(0u32)))
+        policy.put("counts", cook_pad(move policy_counts, N + B, ju32(0u32)))
+        records.put("FragmentPolicy", policy.build())
+    }
+}

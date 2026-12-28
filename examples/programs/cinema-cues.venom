@@ -1,43 +1,64 @@
-// Pure-Venom authoring script converted from `examples/programs/cinema-cues.psy` (`caps: []`, `@deterministic`).
-// Inspect an onset against its picture. The cue ledger is shared by the
-// master and stems. A stem changes which PCM samples the meter reads.
-
-@derive(Copy, Eq, Show)
-pub struct SceneRig {
-    pub eye: Vec3
-    pub target: Vec3
-    pub fov: f32
-    pub sun: Vec3
-}
+// Pure-Venom cinema cue-onset & PCM sample verification (`examples/programs/cinema-cues.venom`, `caps: []`, `@deterministic`).
+// Queries `film.audio` cue ledger with optional shot/range/stem/cue filters, verifies onset sample alignment
+// against the PCM frame window, and optionally captures the matching PNG frame via `film.inspect`.
 
 @deterministic
-pub fn default_rig() -> SceneRig {
-    SceneRig {
-        eye: Vec3.new(0.0f32, 4.0f32, 10.0f32)
-        target: Vec3.new(0.0f32, 1.0f32, 0.0f32)
-        fov: 50.0f32
-        sun: Vec3.new(-0.5f32, 0.8f32, 0.4f32)
+pub fn verify_onset_window(
+    start_sample: u64,
+    end_sample: u64,
+    file_sample_row: u64,
+    in_frame: u64,
+    onset_sample: u64,
+    onset_file_sample: u64,
+    rate: f64,
+) -> Result<f64, str> {
+    if start_sample + in_frame != onset_sample
+        || file_sample_row + in_frame != onset_file_sample
+        || onset_sample >= end_sample
+    {
+        return .Err("Cue and PCM window disagree")
     }
-}
-
-priv fn push_payload(mut out: std.bytes.Bytes) {
-    out.push_str("{\"script\":\"examples/programs/cinema-cues.venom\",\"name\":\"cinema-cues\",\"opCount\":2,\"entityCount\":0,\"routes\":[],\"calls\":[{\"op\":\"film.audio\",\"args\":{\"view\":\"cues\",\"offset\":0,\"limit\":1}},{\"op\":\"film.audio\",\"args\":{\"frame\":0}}")
-    out.push_str("]}")
+    if !(rate > 0.0) { return .Err("Invalid audio sample rate") }
+    .Ok(onset_file_sample.to_f64() / rate)
 }
 
 @deterministic
 pub fn run(state: str, input: str) -> Result<str, str> {
     let _ = state
-    let cur = std.json.Cursor.new(input)
-    let seed = cur.u64_or("seed", 0u64) catch { _ => 0u64 }
-    let rig = default_rig()
-    let look = rig.target - rig.eye
-    let look_dist = look.length()
-    let sun_len = rig.sun.length()
-    let sun_dir = if sun_len > 0.0001f32 { rig.sun * (1.0f32 / sun_len) } else { Vec3.UP }
-    let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("{\"seed\":${seed},\"hasCamera\":false,\"camera\":{\"eye\":[${rig.eye.x},${rig.eye.y},${rig.eye.z}],\"target\":[${rig.target.x},${rig.target.y},${rig.target.z}],\"fov\":${rig.fov},\"distance\":${look_dist}},\"sunDir\":[${sun_dir.x},${sun_dir.y},${sun_dir.z}],\"plan\":")
-    push_payload(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+    let req = std.json.Value.parse(input) catch { _ => return .Err("invalid input JSON") }
+    let plan = match req.get_view("plan") { .Some(v) => v.as_str() ?? "", .None => "" }
+    if plan.len() == 0u64 { return .Err("Supply a film plan ID") }
+    let offset = match req.get_view("offset") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    let want_images = match req.get_view("images") { .Some(v) => v.as_bool() ?? false, .None => false }
+
+    // If caller provides onset + PCM row, verify sample alignment directly.
+    if req.get_view("onset") is .Some(ov) {
+        if req.get_view("row") is .Some(rv) {
+            let start_s = match rv.get_view("startSample") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+            let end_s = match rv.get_view("endSample") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+            let file_r = match rv.get_view("fileSample") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+            let in_f = match ov.get_view("inFrame") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+            let on_s = match ov.get_view("sample") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+            let on_fs = match ov.get_view("fileSample") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+            let rate = match req.get_view("rate") { .Some(v) => v.as_f64() ?? 48000.0, .None => 48000.0 }
+            let secs = verify_onset_window(start_s, end_s, file_r, in_f, on_s, on_fs, rate)?
+            return .Ok("{\"plan\":${std.json.encode(plan)},\"aligned\":true,\"seconds\":${secs}}")
+        }
+    }
+
+    let opts = std.bytes.Bytes.with_capacity(256u64)
+    opts.push_str("{\"plan\":${std.json.encode(plan)},\"view\":\"cues\",\"offset\":${offset},\"limit\":1")
+    for k in ["shot", "range", "stem", "cue"] {
+        if req.get_view(k) is .Some(kv) {
+            if !kv.is_null() { opts.push_str(",${std.json.encode(k)}:${std.json.encode(kv.to_owned())}") }
+        }
+    }
+    opts.push_byte(125u8)
+    let calls = std.bytes.Bytes.with_capacity(512u64)
+    calls.push_str("[{\"op\":\"film.audio\",\"args\":${opts.into_str_lossy()}},{\"op\":\"film.audio\",\"args\":{\"plan\":${std.json.encode(plan)},\"frame\":\"$$onset.frame\",\"stem\":\"$$events.stem\"}}")
+    if want_images {
+        calls.push_str(",{\"op\":\"film.inspect\",\"args\":{\"plan\":${std.json.encode(plan)},\"frame\":\"$$onset.frame\",\"channels\":[\"png\"]}}")
+    }
+    calls.push_byte(93u8)
+    .Ok("{\"script\":\"examples/programs/cinema-cues.venom\",\"plan\":${std.json.encode(plan)},\"images\":${want_images},\"calls\":${calls.into_str_lossy()}}")
 }

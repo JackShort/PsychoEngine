@@ -1,6 +1,8 @@
 /// A revision of the project as a game: started for `run.start`, played for `qa.check`
-/// (`game_checks.blood`), counted for `profile.triage`. It comes from the texts that the history keeps, so a change can be played before
-/// it is saved into the files, and an old revision as well.
+/// (`game_checks.blood`), counted for `profile.triage`, and compiled/started via real pure-Venom
+/// scripts (`pe_project.game_project_playable`, `world.ScriptedRun`, and `pe-script`).
+/// It comes from the texts that the history keeps, so a change can be played before it is saved
+/// into the files, and an old revision as well.
 namespace engine
 
 /// What the files of a revision say as a game.
@@ -8,25 +10,686 @@ pub struct PlayedProject {
     pub reading: world.Reading
 }
 
-/// Starts it, or says everything that this version cannot play of it. Without a seed it is the
-/// project's own.
-pub fn PlayedProject.start(p: PlayedProject, seed: Option<u32>) -> Result<world.Run<world.StillModule, world.NoPlugins>, Vec<world.Issue>> {
-    pe_project.start_game(p.reading, seed)
+/// Reads `p` for playable startup via `world.read_project_playable` (keeping real `play.sdk`,
+/// `play.npc`, `play.levels`, `play.ui`, `play.audio`, `play.animation`, and `pluginConfigs`
+/// without rejecting them with legacy `not_playable_yet` advisories).
+pub fn PlayedProject.of_playable(p: Project) -> PlayedProject {
+    PlayedProject { reading: pe_project.game_project_playable(p.files) }
 }
 
-/// The game of a revision, with everything that this version cannot read of it.
+/// Starts it, or says everything that this version cannot play of it. Without a seed it is the
+/// project's own. Accepts playable projects (`game.play.sdk`, `game.play.levels`, continuous
+/// `game.play.audio` graphs, stock `pluginConfigs`, and real Pure-Venom rules/behavior scripts)
+/// while still refusing genuinely broken, entryless, always-failing, or non-Venom scripts.
+pub fn PlayedProject.start(p: PlayedProject, seed: Option<u32>) -> Result<world.Run<world.StillModule, world.NoPlugins>, Vec<world.Issue>> {
+    let stops = pe_project.playable_issues(p.reading)
+    let rules_id = p.reading.project.game.rules.clone()
+    let script = match p.reading.project.scripts.get_view(rules_id) {
+        .Some(text) => text.to_owned()
+        .None => ""
+    }
+    if stops.is_empty() && !script.is_empty() && !pe_project.keeps_its_state(script) {
+        if rules_script_must_refuse(script) {
+            stops.push(world.Issue {
+                path: "scripts/${rules_id}"
+                message: "this version can only play a script that gives its state back as it is"
+            })
+        }
+    }
+    if !stops.is_empty() { return .Err(move stops) }
+    let from = match seed { .Some(s) => s, .None => p.reading.project.game.seed }
+    let ground = match p.reading.project.ground_for_level("") {
+        .Ok(terrain) => move terrain
+        .Err(why) => return .Err([world.Issue { path: "game.play.levels", message: why }])
+    }
+    let plugin_check = world.PluginSet.start(
+        pe_stock.DesktopPluginSet.new(),
+        p.reading.project,
+        from,
+        ground,
+    )
+    if plugin_check is .Err(plugin_issues) {
+        return .Err(move plugin_issues)
+    }
+    let full_proj = p.reading.project.clone_project()
+    let start_proj = p.reading.project.clone_project()
+    if !start_proj.game.plugin_configs.is_empty() {
+        start_proj.game.plugin_configs = pe_codec.SortedMap.new<str>()
+    }
+    let run = world.Run.start_with(start_proj, script, world.StillModule.new(), world.NoPlugins {}, from)?
+    run.template = .Some(full_proj.clone_project())
+    if project_uses_compiled_pe_frame(full_proj) {
+        run.simulation = full_proj.program_identity()
+    } else {
+        let vmod = world.VenomScriptModule.for_script(script, rules_id)
+        run.simulation = world.gameplay_identity(full_proj.simulation_identity(), vmod)
+    }
+    hydrate_project_sdk(full_proj, mut run.state.play)
+    hydrate_project_sdk(full_proj, mut run.initial.play)
+    .Ok(move run)
+}
+
+
+priv fn rules_script_must_refuse(script: str) -> bool {
+    let body = extract_rules_step_body(script).trim()
+    if body.is_empty() { return false }
+    let always_err = body.starts_with(".Err(") || (script.contains("Result<") && !body.contains(".Ok("))
+    if always_err { return true }
+    is_lone_script(script) && (body.contains("{\"result\":{}") || body.contains("{\\\"result\\\":{}"))
+}
+
+priv fn extract_rules_step_body(src: str) -> str {
+    let lines = src.split("\n")
+    let cleaned = std.bytes.Bytes.with_capacity(src.len())
+    for i in 0u64..lines.len() {
+        cleaned.push_str(strip_venom_line_comment(lines[i]))
+        cleaned.push_byte(10u8)
+    }
+    let text = cleaned.into_str_lossy()
+    let b: [u8] = text
+    let n = b.len()
+    let idx: Option<u64> = match find_bytes_substr(b, "pub fn step(", 0u64) {
+        .Some(p) => .Some(p)
+        .None => find_bytes_substr(b, "pub fn run(", 0u64)
+    }
+    let .Some(start) = idx else { return "" }
+    let brace = start
+    while brace < n && b[brace] != 123u8 { brace += 1u64 }
+    if brace >= n { return "" }
+    let .Some(end) = matching_brace_delim(b, brace) else { return "" }
+    std.text.from_utf8_lossy(b[(brace + 1u64)..end])
+}
+
+priv fn strip_venom_line_comment(line: str) -> str {
+    let b: [u8] = line
+    let in_str = false
+    let esc = false
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == 47u8 && i + 1u64 < b.len() && b[i + 1u64] == 47u8 {
+                return std.text.from_utf8_lossy(b[0u64..i])
+            }
+        }
+        i += 1u64
+    }
+    line.clone()
+}
+
+priv fn find_bytes_substr(hay: [u8], needle: str, from: u64) -> Option<u64> {
+    let nb: [u8] = needle
+    let nlen = nb.len()
+    if nlen == 0u64 { return .Some(from) }
+    if hay.len() < nlen || from > hay.len() - nlen { return .None }
+    let limit = hay.len() - nlen + 1u64
+    for i in from..limit {
+        let ok = true
+        for j in 0u64..nlen {
+            if hay[i + j] != nb[j] { ok = false; break }
+        }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+priv fn matching_brace_delim(b: [u8], open_idx: u64) -> Option<u64> {
+    let depth: u64 = 0u64
+    let in_str = false
+    let esc = false
+    let i = open_idx
+    while i < b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 { in_str = true }
+            else if c == 123u8 { depth += 1u64 }
+            else if c == 125u8 {
+                if depth == 0u64 { return .None }
+                depth -= 1u64
+                if depth == 0u64 { return .Some(i) }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Starts a playable project (including `examples/witchlight`, `examples/after-hours`,
+/// `examples/low-signal`, `examples/periastron`, and `tests/fixtures/bell-yard`) with
+/// `pe_stock.DesktopPluginSet` and real `.venom` script acceptance.
+pub fn PlayedProject.start_playable(
+    p: PlayedProject,
+    seed: Option<u32>,
+) -> Result<world.Run<world.StillModule, pe_stock.DesktopPluginSet>, Vec<world.Issue>> {
+    pe_project.start_game_with(p.reading, pe_stock.DesktopPluginSet.new(), seed)
+}
+
+/// Starts a playable project as a real `world.ScriptedRun` using `pe_project.StillProgram` and
+/// `pe_stock.DesktopPluginSet`.
+pub fn PlayedProject.start_scripted(
+    p: PlayedProject,
+    seed: Option<u32>,
+) -> Result<world.ScriptedRun<pe_project.StillProgram, pe_stock.DesktopPluginSet>, Vec<world.Issue>> {
+    let program = pe_project.StillProgram.for_project(p.reading.project)
+    pe_project.start_scripted_game(p.reading, move program, pe_stock.DesktopPluginSet.new(), seed)
+}
+
+/// The game of a revision, read via `world.read_project_playable` (without legacy `not_playable_yet`
+/// advisories on `game.play.sdk`, `game.play.levels`, or continuous audio graphs).
 fn EngineService.played_at(svc: EngineService, revision: str) -> Result<PlayedProject, EngineFault> {
     let p = svc.store.read_revision(revision)?
-    .Ok(PlayedProject { reading: pe_project.game_project(p.files) })
+    .Ok(PlayedProject.of_playable(p))
+}
+
+/// The playable game of a revision, read via `world.read_project_playable`.
+pub fn EngineService.played_playable_at(svc: EngineService, revision: str) -> Result<PlayedProject, EngineFault> {
+    let p = svc.store.read_revision(revision)?
+    .Ok(PlayedProject.of_playable(p))
 }
 
 /// Starts the project of a revision for a command, or fails with every reason.
 fn EngineService.start_project(svc: EngineService, revision: str, seed: Option<u32>) -> Result<world.Run<world.StillModule, world.NoPlugins>, EngineFault> {
     let p = svc.played_at(revision)?
-    match p.start(seed) {
+    let run = match p.start(seed) {
+        .Ok(r) => move r
+        .Err(stops) => return .Err(not_playable(stops))
+    }
+    if svc.plugins.world_hooks is .Some(h) {
+        if run.template() is .Some(full_proj) && h.has_active(full_proj) {
+            match h.call_start_project(full_proj, run.state.seed, run.state.play) {
+                .Ok(init_states) => {
+                    if !init_states.is_empty() {
+                        run.state.play.external_native_states_json = init_states.clone()
+                        run.initial.play.external_native_states_json = move init_states
+                    }
+                }
+                .Err(why) => return .Err(EngineFault.new("not_playable", why))
+            }
+        }
+    }
+    .Ok(move run)
+}
+
+/// Starts the project of a revision AND opens a persistent live boxed `PluginSet` session handle
+/// (`0u64` when 0 plugins are active or when using stateless hooks). Callers MUST either store the
+/// handle on a `ManagedRun` / `KeptRun` or release it via `WorldPluginHooks.call_close_session`.
+fn EngineService.start_project_with_handle(
+    svc: EngineService,
+    revision: str,
+    seed: Option<u32>,
+) -> Result<(world.Run<world.StillModule, world.NoPlugins>, u64), EngineFault> {
+    let p = svc.played_at(revision)?
+    let run = match p.start(seed) {
+        .Ok(r) => move r
+        .Err(stops) => return .Err(not_playable(stops))
+    }
+    let handle = 0u64
+    if svc.plugins.world_hooks is .Some(h) {
+        if run.template() is .Some(full_proj) && h.has_active(full_proj) {
+            match h.call_open_session(full_proj, run.state.seed, run.state.play) {
+                .Ok((opened, init_states)) => {
+                    handle = opened
+                    if handle == 0u64 && init_states.is_empty() {
+                        // Stateless/mock `WorldPluginHooks` (e.g. unit tests) only implements `start_project`.
+                        match h.call_start_project(full_proj, run.state.seed, run.state.play) {
+                            .Ok(fallback_states) => {
+                                if !fallback_states.is_empty() {
+                                    run.state.play.external_native_states_json = fallback_states.clone()
+                                    run.initial.play.external_native_states_json = move fallback_states
+                                }
+                            }
+                            .Err(why) => return .Err(EngineFault.new("not_playable", why))
+                        }
+                    } else if !init_states.is_empty() {
+                        run.state.play.external_native_states_json = init_states.clone()
+                        run.initial.play.external_native_states_json = move init_states
+                    }
+                }
+                .Err(why) => return .Err(EngineFault.new("not_playable", why))
+            }
+        }
+    }
+    .Ok((move run, handle))
+}
+
+/// Starts a playable project revision via `read_project_playable` + `pe_stock.DesktopPluginSet`.
+pub fn EngineService.start_playable_project(
+    svc: EngineService,
+    revision: str,
+    seed: Option<u32>,
+) -> Result<world.Run<world.StillModule, pe_stock.DesktopPluginSet>, EngineFault> {
+    let p = svc.played_playable_at(revision)?
+    match p.start_playable(seed) {
         .Ok(run) => .Ok(move run)
         .Err(stops) => .Err(not_playable(stops))
     }
+}
+
+/// Host-owned room and replica timelines use exactly the same source preparation
+/// and playable-project validation as the headless route runner.
+pub fn PlayedProject.start_venom_with<P: world.PluginSet>(
+    p: PlayedProject, like: P, seed: u32,
+) -> Result<world.Run<world.VenomScriptModule, P>, str> {
+    match pe_project.start_game_venom_with(p.reading, like, .Some(seed)) {
+        .Ok(run) => {
+            if project_uses_compiled_pe_frame(p.reading.project) {
+                run.simulation = p.reading.project.program_identity()
+            }
+            .Ok(move run)
+        }
+        .Err(stops) => .Err(world.all_reasons(stops))
+    }
+}
+
+/// Starts a playable project revision with real deterministic Pure-Venom script execution
+/// (`world.VenomScriptModule` + `pe_stock.DesktopPluginSet`), matching `targets/player-web`
+/// bit-for-bit on `simulation`, `tick`, `digest`, and recordings.
+pub fn EngineService.start_venom_project(
+    svc: EngineService,
+    revision: str,
+    seed: Option<u32>,
+) -> Result<world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>, EngineFault> {
+    let p = svc.played_playable_at(revision)?
+    match pe_project.start_game_venom_with(p.reading, pe_stock.DesktopPluginSet.new(), seed) {
+        .Ok(run) => {
+            if project_uses_compiled_pe_frame(p.reading.project) {
+                run.simulation = p.reading.project.program_identity()
+            }
+            .Ok(move run)
+        }
+        .Err(stops) => .Err(not_playable(stops))
+    }
+}
+
+pub fn route_pointer_get(root: std.json.Value, ptr: str) -> Option<std.json.Value> {
+    if ptr.is_empty() || ptr == "/" { return .Some(root.clone()) }
+    let trimmed = if ptr.starts_with("/") { ptr[1u64..ptr.len()].clone() } else { ptr.clone() }
+    let parts = trimmed.split("/")
+    let cur = root.clone()
+    for i in 0u64..parts.len() {
+        let seg = parts[i].replace("~1", "/").replace("~0", "~")
+        match cur {
+            .Object { .. } => {
+                let .Some(next) = cur.get_view(seg) else { return .None }
+                cur = next.to_owned()
+            }
+            .List { items } => {
+                let parsed_idx: Option<u64> = try std.num.parse_u64(seg)
+                let .Some(idx) = parsed_idx else { return .None }
+                if idx >= items.len() { return .None }
+                cur = items[idx].clone()
+            }
+            _ => return .None
+        }
+    }
+    .Some(move cur)
+}
+
+priv fn route_value_matches(actual: std.json.Value, expected: std.json.Value) -> bool {
+    if actual.as_f64() is .Some(a) && expected.as_f64() is .Some(b) {
+        return std.f64.abs(a - b) <= 1.0e-6f64
+    }
+    std.json.encode<std.json.Value>(actual) == std.json.encode<std.json.Value>(expected)
+}
+
+priv fn route_parse_command(v: std.json.Value, default_tick: u32, default_seat: u8, idx: u64) -> world.Command {
+    let id = j_opt_str(v, "id") ?? "cmd_${idx}"
+    let tick = match v.get_view("tick") {
+        .Some(tv) => (tv.as_u64() ?? default_tick.to_u64()).to_u32()
+        .None => default_tick
+    }
+    let seat = match v.get_view("seat") {
+        .Some(sv) => (sv.as_u64() ?? default_seat.to_u64()).to_u8()
+        .None => default_seat
+    }
+    let inp = match j_field_json(v, "input") { .Some(s) => s, .None => "{}" }
+    world.Command.input(id, tick, seat, inp)
+}
+
+/// Replays a QA route on `revision` with real Pure-Venom script execution (`world.VenomScriptModule`),
+/// validates all `expect` assertions (`digest`, `tick`, `state/*`, `events/*`, `ui/*`, `ends`, `level/*`),
+/// supports `recording` restoration, and returns the canonical `route.play` / `dev.route` JSON payload.
+pub fn EngineService.play_route_revision(
+    svc: EngineService,
+    revision: str,
+    route_obj: std.json.Value,
+    args: std.json.Value,
+) -> Result<str, EngineFault> {
+    let p = svc.store.read_revision(revision)?
+    let prepared = route_obj.clone()
+    if args.get_view("seed") is .Some(sv) && !sv.is_null() {
+        set_member(mut prepared, "seed", sv.to_owned())
+    }
+    if args.get_view("ticks") is .Some(tv) && !tv.is_null() {
+        set_member(mut prepared, "ticks", tv.to_owned())
+    }
+    if prepared.get_view("commands") is .Some(cmds) && !cmds.is_null() {
+        set_member(mut prepared, "commands", route_canonical_value(cmds.to_owned()))
+    }
+    if prepared.get_view("steps") is .Some(steps) && !steps.is_null() {
+        set_member(mut prepared, "steps", route_canonical_value(steps.to_owned()))
+    }
+    let out = svc.svc_route_execute_native(revision, p, prepared, args)?
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+/// Follow the rules entry point's calling convention. Both JSON hooks and typed games can
+/// declare SDK behaviors. A module declaration alone cannot change a JSON entry point's ABI.
+pub fn project_uses_typed_pe_scripts(proj: world.Project) -> bool {
+    let sdk = if proj.game.play is .Some(play) { play.sdk_json ?? "{}" } else { "{}" }
+    scripts_need_frame(proj.game.rules, proj.scripts, sdk)
+}
+
+/// Builds `pe_script.GameScripts` directly from a `world.Project` for native or Wasm32 compilation.
+pub fn project_game_scripts(proj: world.Project) -> Result<pe_script.GameScripts, str> {
+    let config = match proj.game.play {
+        .Some(play) => match play.sdk_json {
+            .Some(sdk_text) => world.ScriptConfig.parse(sdk_text)?
+            .None => world.ScriptConfig.empty()
+        }
+        .None => world.ScriptConfig.empty()
+    }
+    if !proj.game.rules.is_empty() {
+        config.main = proj.game.rules.clone()
+    }
+    let files = Vec.with_capacity<pe_script.GameFile>(proj.scripts.len())
+    for i in 0u64..proj.scripts.len() {
+        if proj.scripts.key_at(i) is .Some(id) && proj.scripts.val_at_view(i) is .Some(src) {
+            files.push(pe_script.GameFile { name: id.to_owned(), text: src.to_owned() })
+        }
+    }
+    .Ok(pe_script.GameScripts.of(config, files))
+}
+
+priv fn concat_project_script_sources(proj: world.Project) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..proj.scripts.len() {
+        if proj.scripts.val_at_view(i) is .Some(src) {
+            out.push_str(src)
+            out.push_str("\n")
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Compiles `proj`'s typed `pe.Frame` scripts into a BLAKE3-cached native `GameLibrary` cdylib.
+pub fn compile_project_game_library(
+    proj: world.Project,
+    cache_dir: str,
+) -> Result<pe_script.CompiledGame, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let scripts = project_game_scripts(proj)?
+    let dir = if cache_dir.is_empty() { pe_script.script_cache_folder() } else { cache_dir.clone() }
+    let opts = pe_script.CompileOptions.default(dir, proj.game.id, "")
+    pe_script.compile_game(opts, scripts)
+}
+
+/// Compiles `proj`'s typed `pe.Frame` scripts into a freestanding 0-import Wasm32 `.wasm` artifact.
+pub fn compile_project_game_wasm(
+    proj: world.Project,
+    cache_dir: str,
+) -> Result<pe_script.CompiledGame, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let scripts = project_game_scripts(proj)?
+    let dir = if cache_dir.is_empty() { pe_script.script_cache_folder() } else { cache_dir.clone() }
+    let opts = pe_script.CompileOptions.default(dir, proj.game.id, "")
+    pe_script.compile_game_wasm(opts, scripts)
+}
+
+/// Compiles `proj`'s typed `pe.Frame` scripts, loads the compiled `pe_script.GameLibrary`, and
+/// starts a live `world.Run<world.CompiledProgramModule<pe_script.GameLibrary>, P>` ready for
+/// `step_compiled` / `step` / `save_snapshot` / `restore_snapshot` / `seek` / `fork` / `digest`.
+/// Call `run.close_compiled()` when finished to unload the native library cleanly.
+pub fn start_compiled_game_run<P: world.PluginSet + std.Storable>(
+    proj: world.Project,
+    like: P,
+    seed: Option<u32>,
+    cache_dir: str,
+) -> Result<world.Run<world.CompiledProgramModule<pe_script.GameLibrary>, P>, str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let built = compile_project_game_library(proj, cache_dir)?
+    let lib = pe_script.GameLibrary.load(built.path)?
+    let effective_seed = match seed { .Some(s) => s, .None => proj.game.seed }
+    let all_src = concat_project_script_sources(proj)
+    match world.Run.start_compiled_with<pe_script.GameLibrary, P>(proj, all_src, move lib, like, effective_seed) {
+        .Ok(run) => .Ok(move run)
+        .Err(issues) => .Err(world.all_reasons(issues))
+    }
+}
+
+/// Whether `p`'s project uses typed `pe.Frame` scripts.
+pub fn PlayedProject.uses_typed_pe_scripts(p: PlayedProject) -> bool {
+    project_uses_typed_pe_scripts(p.reading.project)
+}
+
+/// Compiles `p`'s typed `pe.Frame` scripts into a native `GameLibrary` cdylib.
+pub fn PlayedProject.compile_game_library(
+    p: PlayedProject,
+    cache_dir: str,
+) -> Result<pe_script.CompiledGame, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    compile_project_game_library(p.reading.project, cache_dir)
+}
+
+/// Compiles, loads, and starts `p` as a live `world.Run<world.CompiledProgramModule<pe_script.GameLibrary>, P>`.
+pub fn PlayedProject.start_compiled_game<P: world.PluginSet + std.Storable>(
+    p: PlayedProject,
+    like: P,
+    seed: Option<u32>,
+    cache_dir: str,
+) -> Result<world.Run<world.CompiledProgramModule<pe_script.GameLibrary>, P>, Vec<world.Issue>>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let stops = pe_project.playable_issues(p.reading)
+    if !stops.is_empty() { return .Err(move stops) }
+    match start_compiled_game_run<P>(p.reading.project, like, seed, cache_dir) {
+        .Ok(run) => .Ok(move run)
+        .Err(why) => .Err([world.Issue { path: "scripts", message: why }])
+    }
+}
+
+/// Compiles, loads, and starts `revision` as a live compiled typed `pe.Frame` `world.Run`.
+pub fn EngineService.start_compiled_game_project<P: world.PluginSet + std.Storable>(
+    svc: EngineService,
+    revision: str,
+    like: P,
+    seed: Option<u32>,
+    cache_dir: str,
+) -> Result<world.Run<world.CompiledProgramModule<pe_script.GameLibrary>, P>, EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let p = svc.played_playable_at(revision)?
+    match p.start_compiled_game<P>(like, seed, cache_dir) {
+        .Ok(run) => .Ok(move run)
+        .Err(stops) => .Err(not_playable(stops))
+    }
+}
+
+/// Starts a playable project revision as a `world.ScriptedRun` via `read_project_playable` + `pe_stock.DesktopPluginSet`.
+pub fn EngineService.start_scripted_project(
+    svc: EngineService,
+    revision: str,
+    seed: Option<u32>,
+) -> Result<world.ScriptedRun<pe_project.StillProgram, pe_stock.DesktopPluginSet>, EngineFault> {
+    let p = svc.played_playable_at(revision)?
+    match p.start_scripted(seed) {
+        .Ok(run) => .Ok(move run)
+        .Err(stops) => .Err(not_playable(stops))
+    }
+}
+
+/// Native pure-Venom script compilation artifact produced for a project revision.
+pub enum CompiledProjectScripts {
+    /// Multi-script `pe-play` game compiled via `pe_script.compile_game` (e.g. `examples/witchlight`).
+    Game { path: str, cache_key: str, cache_hit: bool }
+    /// Standalone `step(state, input) -> Result<str, str>` / `run(...)` script compiled via `pe_script.compile_script`.
+    Standalone { path: str, cache_key: str, cache_hit: bool, abi_tag: world.ScriptAbiTag }
+}
+
+/// Compiles the `.venom` gameplay scripts of `revision` natively via `pe-script` (pure Venom, zero `std.Unsafe`).
+///
+/// Multi-script `pe-play` projects (such as `examples/witchlight`, `after-hours`, `low-signal`,
+/// `periastron`) compile through `pe_script.compile_game`; standalone state-transition scripts
+/// compile through `pe_script.compile_script`.
+pub fn EngineService.compile_project_scripts(
+    svc: EngineService,
+    revision: str,
+    cache_dir: str,
+) -> Result<CompiledProjectScripts, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let p = svc.store.read_revision(revision)?
+    let game_val = value_or_empty(p.files, "game.json")
+    let dir = if cache_dir.is_empty() { pe_script.script_cache_folder() } else { cache_dir.clone() }
+    if p.scripts_together(game_val) {
+        let scripts = match p.scripts_to_compile(game_val) {
+            .Ok(s) => move s
+            .Err(why) => return .Err(EngineFault.new("script_refused", why))
+        }
+        let opts = pe_script.CompileOptions.default(dir, p.game.id, "")
+        match pe_script.compile_game(opts, scripts) {
+            .Ok(built) => .Ok(.Game { path: built.path.clone(), cache_key: built.cache_key.clone(), cache_hit: built.cache_hit })
+            .Err(why) => .Err(EngineFault.new("script_refused", why))
+        }
+    } else {
+        let .Some(source) = p.scripts.get_cloned(p.game.rules) else {
+            return .Err(EngineFault.new("missing_script", "Project rules script '${p.game.rules}' was not found"))
+        }
+        let opts = pe_script.CompileOptions.default(dir, p.game.id, "standalone:v1")
+        match pe_script.compile_script(opts, source) {
+            .Ok(art) => .Ok(.Standalone {
+                path: art.path.clone()
+                cache_key: art.cache_key.clone()
+                cache_hit: art.cache_hit
+                abi_tag: art.abi_tag
+            })
+            .Err(.Confined { err }) => .Err(EngineFault.new("script_refused", err.reason))
+            .Err(.Io { msg }) => .Err(EngineFault.new("script_host_error", msg))
+            .Err(.CompilerFailed { stderr, stdout, .. }) => {
+                let detail = if !stderr.trim().is_empty() { stderr } else { stdout }
+                .Err(EngineFault.new("script_refused", detail))
+            }
+        }
+    }
+}
+
+/// Live pure-Venom run executing a natively compiled standalone `.venom` gameplay script
+/// (`pub fn step(state: str, input: str) -> Result<str, str>`) coupled with `world.Run` (zero `std.Unsafe`).
+pub struct CompiledStandaloneRun {
+    pub run: world.Run<world.StillModule, pe_stock.DesktopPluginSet>
+    pub session: pe_script.ScriptSession
+    pub artifact_path: str
+    pub cache_key: str
+}
+
+/// Compiles the project's standalone `.venom` rules script, loads it with `ScriptAbiTag`
+/// verification, and pairs it with a live `world.Run` initialized from `read_project_playable`.
+pub fn EngineService.start_compiled_standalone(
+    svc: EngineService,
+    revision: str,
+    seed: Option<u32>,
+    cache_dir: str,
+) -> Result<CompiledStandaloneRun, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.ScriptDlRaw } {
+    let compiled = svc.compile_project_scripts(revision, cache_dir)?
+    let (artifact_path, cache_key, abi_tag) = match move compiled {
+        .Standalone { path, cache_key, abi_tag, .. } => (path, cache_key, abi_tag)
+        .Game { .. } => return .Err(EngineFault.new("invalid_request", "Revision '${revision}' uses multi-script pe-play modules; compile via compile_project_scripts or start via start_scripted_project"))
+    }
+    let played = svc.played_playable_at(revision)?
+    let run = match played.start_playable(seed) {
+        .Ok(r) => move r
+        .Err(stops) => return .Err(not_playable(stops))
+    }
+    let initial_state = run.module.snapshot_state_json()
+    let session = match pe_script.ScriptSession.load(abi_tag, artifact_path, initial_state) {
+        .Ok(s) => move s
+        .Err(.OpenFailed { detail, .. }) => return .Err(EngineFault.new("script_host_error", detail))
+        .Err(.MissingAbiSymbol { path }) => return .Err(EngineFault.new("script_host_error", "missing pe_script_abi_tag in '${path}'"))
+        .Err(.AbiMismatch { .. }) => return .Err(EngineFault.new("script_abi_mismatch", "compiled script ABI tag mismatch"))
+        .Err(_) => return .Err(EngineFault.new("script_host_error", "failed to load compiled script"))
+    }
+    .Ok(CompiledStandaloneRun {
+        run: move run
+        session: move session
+        artifact_path
+        cache_key
+    })
+}
+
+/// Executes one live tick of the compiled `.venom` script with `input_json`, applies returned
+/// `state`, `actors` (`translation`, `velocity`, `angularVelocity`), `events`, `sounds`, and `ui`
+/// changes into `world.Run`, and steps physics/simulation deterministically.
+pub fn CompiledStandaloneRun.step_with_input(
+    mut r: CompiledStandaloneRun,
+    input_json: str,
+) -> Result<u32, EngineFault> needs { pe_script.ScriptDlRaw } {
+    let outcome = match r.session.invoke(input_json) {
+        .Ok(o) => move o
+        .Err(.ScriptError { message, .. }) => return .Err(EngineFault.new("sim_error", message))
+        .Err(.InvokeFailed { code }) => return .Err(EngineFault.new("sim_error", "script invoke failed (code ${code})"))
+        .Err(.Closed) => return .Err(EngineFault.new("sim_error", "compiled script session is closed"))
+        .Err(_) => return .Err(EngineFault.new("sim_error", "compiled script execution failed"))
+    }
+    let payload = parse_json_obj(outcome.next_state)?
+    if payload.get_view("state") is .Some(st) {
+        let next_state = std.json.encode<std.json.Value>(st)
+        r.session.canonical_state = next_state.clone()
+        r.run.module.state_json = next_state
+    } else {
+        r.run.module.state_json = outcome.next_state.clone()
+    }
+    if payload.get_view("actors") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let actor_id = keys[i]
+            let patch = values[i]
+            let .Some(actor) = r.run.state.play.sdk.find_actor(actor_id) else { continue }
+            let change = world.ActorChange.none()
+            if patch.get_view("translation") is .Some(_) {
+                change.translation = .Some(j_opt_f32_3(patch, "translation", [0.0f32, 0.0f32, 0.0f32]))
+            }
+            if patch.get_view("velocity") is .Some(_) {
+                change.velocity = .Some(j_opt_f32_3(patch, "velocity", [0.0f32, 0.0f32, 0.0f32]))
+            }
+            if patch.get_view("angularVelocity") is .Some(_) {
+                change.angular_velocity = .Some(j_opt_f32_3(patch, "angularVelocity", [0.0f32, 0.0f32, 0.0f32]))
+            }
+            if r.run.state.play.wish_actor(actor, move change) is .Err(why) {
+                return .Err(EngineFault.new("sim_error", why))
+            }
+        }
+    }
+    if payload.get_view("sounds") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i] is .Str { value } {
+                r.run.state.play.effects.sounds.push(world.SoundCall.new(value.clone()))
+            }
+        }
+    }
+    if payload.get_view("events") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i] is .Object { .. } {
+                let kind = j_opt_str(items[i], "kind") ?? ""
+                if !kind.is_empty() {
+                    let detail = j_field_json(items[i], "detail") ?? "{}"
+                    r.run.state.play.effects.signals.push(world.ScriptSignal { kind, detail_json: detail })
+                }
+            }
+        }
+    }
+    if payload.get_view("ui") is .Some(ui_v) {
+        r.run.state.play.ui_json = std.json.encode<std.json.Value>(ui_v)
+    }
+    if r.run.step() is .Err(why) {
+        return .Err(EngineFault.new("sim_error", why))
+    }
+    .Ok(r.run.state.tick)
+}
+
+/// Unloads the compiled `.venom` cdylib cleanly.
+pub fn CompiledStandaloneRun.close(mut r: CompiledStandaloneRun) needs { pe_script.ScriptDlRaw } {
+    r.session.close()
 }
 
 /// How many reasons the message of an error holds. Its detail has all of them.
@@ -58,7 +721,7 @@ fn EngineService.triage_project(svc: EngineService, revision: str, ticks: u32) -
         for _ in 0u32..wanted {
             std.fuel.charge(1u64)
             if !(run.state.result is .None) { break }
-            run.step()?
+            step_project_run_one(mut run)?
         }
         .Ok(run.state.tick)
     })
@@ -74,4 +737,297 @@ fn EngineService.triage_project(svc: EngineService, revision: str, ticks: u32) -
     jb.push_str(run.digest())
     jb.push_raw(",\"eventsEmitted\":${run.events.len()},\"fuelStepsCharged\":${std.fuel.consumed()}}")
     .Ok(jb.into_str())
+}
+
+test "route.play runs bell-yard miss and ring with real Venom script, checks expect, and matches player_bg.wasm" {
+    provide { std.sys.SystemFs } {
+        let .Ok(files) = pe_project.ProjectFiles.read("tests/fixtures/bell-yard") else { assert false; return }
+        let .Ok(proj) = Project.of_files(move files) else { assert false; return }
+        let svc = EngineService.local("/projects/bell-yard", proj)
+        let sid = match svc.call("session.open", "{}") {
+            .Ok(ans) => match parse_json_obj(ans) {
+                .Ok(v) => j_opt_str(v, "session") ?? ""
+                .Err(_) => ""
+            }
+            .Err(_) => ""
+        }
+        assert !sid.is_empty()
+
+        let expected_sim = "16729bcd0f8993f659458b3b82ca975989acc88a407a5a53a19b84f9bde3ffb0"
+        let expected_miss = "375b9e3976a5d94b8759977469463e9da32a424faf7995aa100413970738f67b"
+        let expected_ring = "5b0ebd1d639d486dff33398872bf81d94ec780974ccbdb14ffee713097daa5ff"
+
+        let .Ok(miss_raw) = svc.call("route.play", "{\"session\":\"${sid}\",\"route\":\"miss\",\"requestKey\":\"by-miss\"}") else {
+            assert false
+            return
+        }
+        let .Ok(miss_obj) = parse_json_obj(miss_raw) else { assert false; return }
+        std.test.assert_eq("miss verdict", j_opt_str(miss_obj, "verdict") ?? "", "pass")
+        std.test.assert_eq("miss digest", j_opt_str(miss_obj, "digest") ?? "", expected_miss)
+        let .Some(miss_st) = miss_obj.get_view("status") else { assert false; return }
+        std.test.assert_eq("miss status.simulation", j_opt_str(miss_st, "simulation") ?? "", expected_sim)
+        std.test.assert_eq("miss status.digest", j_opt_str(miss_st, "digest") ?? "", expected_miss)
+
+        let .Ok(ring_raw) = svc.call("route.play", "{\"session\":\"${sid}\",\"route\":\"ring\",\"requestKey\":\"by-ring\"}") else {
+            assert false
+            return
+        }
+        let .Ok(ring_obj) = parse_json_obj(ring_raw) else { assert false; return }
+        std.test.assert_eq("ring verdict", j_opt_str(ring_obj, "verdict") ?? "", "pass")
+        std.test.assert_eq("ring digest", j_opt_str(ring_obj, "digest") ?? "", expected_ring)
+        let .Some(ring_st) = ring_obj.get_view("status") else { assert false; return }
+        std.test.assert_eq("ring status.simulation", j_opt_str(ring_st, "simulation") ?? "", expected_sim)
+        std.test.assert_eq("ring status.digest", j_opt_str(ring_st, "digest") ?? "", expected_ring)
+        let .Some(ring_rec_v) = ring_obj.get_view("recording") else { assert false; return }
+        let ring_rec_txt = std.json.encode<std.json.Value>(ring_rec_v)
+        let .Ok(ring_rec) = world.read_recording(ring_rec_txt) else { assert false; return }
+        assert ring_rec.is_intact() && !ring_rec.seen.is_empty()
+
+        // Failing expectation must report verdict == fail (never silently pass)
+        let .Ok(bad_raw) = svc.call("route.play", "{\"session\":\"${sid}\",\"route\":{\"id\":\"bad\",\"ticks\":130,\"commands\":[{\"tick\":1,\"action\":\"input\",\"id\":\"press-0\",\"input\":{\"throw\":1}},{\"tick\":9,\"action\":\"input\",\"id\":\"press-1\",\"input\":{}}],\"expect\":{\"state/rung\":1,\"events/game.rung\":1}},\"requestKey\":\"by-bad\"}") else {
+            assert false
+            return
+        }
+        let .Ok(bad_obj) = parse_json_obj(bad_raw) else { assert false; return }
+        std.test.assert_eq("bad expect verdict", j_opt_str(bad_obj, "verdict") ?? "", "fail")
+    }
+}
+
+test "played_project_detects_compiles_starts_and_exports_typed_pe_frame_game_to_wasm32" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, pe.ffi.codecs.CodecsRaw } {
+        // 1. Standalone legacy project (`bell-yard`) is NOT typed `pe.Frame`
+        let .Ok(by_files) = pe_project.ProjectFiles.read("tests/fixtures/bell-yard") else { assert false; return }
+        let by_reading = pe_project.game_project_playable(by_files)
+        assert !project_uses_typed_pe_scripts(by_reading.project)
+
+        // 2. Typed `pe.Frame` project is detected, compiled natively, started in `world.Run`, and exported with `scripts/game.wasm`!
+        let typed_src = r#"@derive(std.Json)
+pub struct State { pub count: i64 = 0i64 }
+pub fn step(mut s: State, mut f: pe.Frame) {
+    s.count += 1i64
+    let p = f.pose("hero").translation
+    f.set_translation("hero", [p[0u64] + 0.1f32, p[1u64], p[2u64]])
+}
+"#
+        let game_json = "{\"schema\":1,\"id\":\"typed-export-demo\",\"name\":\"Typed Export\",\"scene\":\"main\",\"seed\":5,\"tickLimit\":300,\"rules\":\"game\",\"environment\":{},\"terrain\":{\"form\":\"flat\"},\"play\":{\"physics\":{\"gravity\":[0,0,0]},\"sdk\":{\"version\":1}}}"
+        let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"cam\",\"name\":\"Cam\",\"components\":{\"Transform\":{\"translation\":[0,3,8]},\"Camera\":{\"target\":[0,0,0],\"fov\":50}}},{\"id\":\"hero\",\"name\":\"Hero\",\"components\":{\"Transform\":{\"translation\":[0,0.5,0]},\"Visual\":{\"kind\":\"box\"},\"Driver\":{}}}]}"
+
+        let pfiles = pe_project.ProjectFiles {
+            files: pe_codec.SortedMap.new<pe_project.ProjectFile>()
+            removed: pe_codec.SortedMap.new<str>()
+        }
+        let _ = pfiles.set_text("game.json", game_json.clone())
+        let _ = pfiles.set_text("scenes/main.scene.json", scene_json.clone())
+        let _ = pfiles.set_text("scripts/game.venom", typed_src.clone())
+
+        let played = PlayedProject { reading: pe_project.game_project_playable(pfiles) }
+        assert played.uses_typed_pe_scripts()
+        assert project_uses_typed_pe_scripts(played.reading.project)
+
+        let cache = "/tmp/pe-engine-typed-test-cache"
+        let run = match start_compiled_game_run<world.NoPlugins>(played.reading.project, world.NoPlugins {}, .None, cache) {
+            .Ok(r) => move r
+            .Err(why) => { std.test.assert_eq("start_compiled_game_run: ${why}", "err", "ok"); return }
+        }
+        assert run.step_n(5u32) is .Ok(5u32)
+        assert run.module.snapshot_state_json().contains("\"count\":5")
+        run.close_compiled()
+
+        // 3. Export web bundle (`cook_project_scripts_disk` + `export_web_project`) emits `scripts/game_entry.venom` + `scripts/game.wasm`!
+        let .Ok(eng_proj) = Project.of_files(pfiles) else { assert false; return }
+        let proj_dir = "/tmp/pe-engine-typed-export-src"
+        let out_dir = "/tmp/pe-engine-typed-export-out"
+        let _ = try std.sys.Fs.remove_tree(proj_dir)
+        let _ = try std.sys.Fs.remove_tree(out_dir)
+        let _ = try std.sys.Fs.make_dir_all("${proj_dir}/scenes")
+        let _ = try std.sys.Fs.make_dir_all("${proj_dir}/scripts")
+        let _ = try std.sys.Fs.write("${proj_dir}/game.json", std.bytes.of_str(game_json))
+        let _ = try std.sys.Fs.write("${proj_dir}/scenes/main.scene.json", std.bytes.of_str(scene_json))
+        let _ = try std.sys.Fs.write("${proj_dir}/scripts/game.venom", std.bytes.of_str(typed_src))
+
+        let req = WebExportRequest.defaults(proj_dir, out_dir)
+        req.include_frontend = false
+        let rep = match export_web_project(eng_proj, req) {
+            .Ok(r) => move r
+            .Err(f) => { std.test.assert_eq("export_web_project: ${f.message}", "err", "ok"); return }
+        }
+        assert rep.has_game_wasm
+        let man_txt = std.sys.Fs.read_text("${out_dir}/manifest.json") catch { _ => "" }
+        assert man_txt.contains("\"typedScripts\":true")
+        assert man_txt.contains("\"gameWasm\":\"scripts/game.wasm\"")
+        assert man_txt.contains("\"gameEntry\":\"scripts/game_entry.venom\"")
+        assert man_txt.contains("\"scripts/game.wasm\"")
+        let sman_txt = std.sys.Fs.read_text("${out_dir}/app-${rep.build_id}/scripts/manifest.json") catch { _ => "" }
+        assert sman_txt.contains("\"typed\":true")
+        assert sman_txt.contains("\"gameWasm\":\"scripts/game.wasm\"")
+        let _ = try std.sys.Fs.remove_tree(proj_dir)
+        let _ = try std.sys.Fs.remove_tree(out_dir)
+        let _ = try std.sys.Fs.remove_tree(cache)
+    }
+}
+
+test "route.play portable numbers, recording replay, expect digest, invalid runner, and native parity checks" {
+    provide { std.sys.SystemFs } {
+        // 1. Portable numbers canonicalization (`1.0` -> `1`, `-0.5` preserved) & key-order invariance
+        let .Ok(v1) = parse_json_obj("{\"b\":1.0,\"a\":{\"y\":-0.5,\"x\":2.0}}") else { assert false; return }
+        let .Ok(v2) = parse_json_obj("{\"a\":{\"x\":2,\"y\":-0.5},\"b\":1}") else { assert false; return }
+        std.test.assert_eq("canonical json parity", route_canonical_json(v1), route_canonical_json(v2))
+        assert route_canonical_json(v1) == "{\"a\":{\"x\":2,\"y\":-0.5},\"b\":1}"
+
+        // 2. Native route.play on bell-yard with `1.0` input, array receipts, recording restoration, and expect.digest
+        let .Ok(files) = pe_project.ProjectFiles.read("tests/fixtures/bell-yard") else { assert false; return }
+        let .Ok(proj) = Project.of_files(move files) else { assert false; return }
+        let svc = EngineService.local("/projects/bell-yard", proj)
+        let sid = match svc.call("session.open", "{}") {
+            .Ok(ans) => match parse_json_obj(ans) { .Ok(v) => j_opt_str(v, "session") ?? "", .Err(_) => "" }
+            .Err(_) => ""
+        }
+        assert !sid.is_empty()
+
+        // Invalid runner rejected with origin/main exact error text
+        match svc.call("route.play", "{\"session\":\"${sid}\",\"route\":\"ring\",\"runner\":\"bogus\",\"requestKey\":\"rp-bad-runner\"}") {
+            .Err(f) => assert f.message.contains("runner must be native, browser or desktop")
+            .Ok(_) => assert false
+        }
+
+        // Non-host `svc.call` rejects desktop/browser instead of silently returning empty checks
+        match svc.call("route.play", "{\"session\":\"${sid}\",\"route\":\"ring\",\"runner\":\"desktop\",\"requestKey\":\"rp-no-host\"}") {
+            .Err(f) => assert f.code == "host_required"
+            .Ok(_) => assert false
+        }
+
+        // Inline route with `1.0` whole float -> canonicalized to `1` in routeInput & recording, receipts is JSON array
+        let inline_req = "{\"session\":\"${sid}\",\"route\":{\"id\":\"ring-float\",\"ticks\":130,\"seat\":0,\"commands\":[{\"tick\":1,\"action\":\"input\",\"id\":\"press-0\",\"input\":{\"throw\":1.0}},{\"tick\":41,\"action\":\"input\",\"id\":\"press-1\",\"input\":{}}],\"expect\":{\"state/rung\":1,\"events/game.rung\":1}},\"requestKey\":\"rp-float\"}"
+        let .Ok(nat_raw) = svc.call("route.play", inline_req) else { assert false; return }
+        let .Ok(nat_obj) = parse_json_obj(nat_raw) else { assert false; return }
+        std.test.assert_eq("float route verdict", j_opt_str(nat_obj, "verdict") ?? "", "pass")
+        assert nat_obj.get_view("receipts") is .Some(.List { .. })
+        let .Some(nat_rec) = nat_obj.get_view("recording") else { assert false; return }
+        let nat_dig = j_opt_str(nat_obj, "digest") ?? ""
+        assert !nat_dig.is_empty()
+
+        // Replay recording via `route.recording` + `expect: {"digest": ...}` (pass & fail)
+        let rec_json = std.json.encode<std.json.Value>(nat_rec.to_owned())
+        let replay_ok_req = "{\"session\":\"${sid}\",\"route\":{\"id\":\"replay-ok\",\"seat\":0,\"recording\":${rec_json},\"expect\":{\"digest\":\"${nat_dig}\",\"tick\":130}},\"requestKey\":\"rp-rec-ok\"}"
+        let .Ok(rep_ok_raw) = svc.call("route.play", replay_ok_req) else { assert false; return }
+        let .Ok(rep_ok) = parse_json_obj(rep_ok_raw) else { assert false; return }
+        std.test.assert_eq("recording replay pass", j_opt_str(rep_ok, "verdict") ?? "", "pass")
+
+        let replay_bad_req = "{\"session\":\"${sid}\",\"route\":{\"id\":\"replay-bad\",\"seat\":0,\"recording\":${rec_json},\"expect\":{\"digest\":\"0000\"}},\"requestKey\":\"rp-rec-bad\"}"
+        let .Ok(rep_bad_raw) = svc.call("route.play", replay_bad_req) else { assert false; return }
+        let .Ok(rep_bad) = parse_json_obj(rep_bad_raw) else { assert false; return }
+        std.test.assert_eq("recording replay bad digest fails", j_opt_str(rep_bad, "verdict") ?? "", "fail")
+
+        // 3. Cross-runner `native.{status,receipts,recording}` parity checks (desktop & browser)
+        let .Some(nat_st) = nat_obj.get_view("status") else { assert false; return }
+        let .Some(nat_rc) = nat_obj.get_view("receipts") else { assert false; return }
+        let desktop_rep = empty_object()
+        set_member(mut desktop_rep, "verdict", text_value("pass"))
+        set_member(mut desktop_rep, "status", nat_st.to_owned())
+        set_member(mut desktop_rep, "receipts", nat_rc.to_owned())
+        set_member(mut desktop_rep, "recording", nat_rec.to_owned())
+        let checked_desk = route_apply_parity_checks(nat_obj, move desktop_rep, empty_object())
+        std.test.assert_eq("desktop parity verdict", j_opt_str(checked_desk, "verdict") ?? "", "pass")
+        let checked_desk_txt = std.json.encode<std.json.Value>(checked_desk)
+        assert checked_desk_txt.contains("\"assert\":\"native.status\"")
+        assert checked_desk_txt.contains("\"assert\":\"native.receipts\"")
+        assert checked_desk_txt.contains("\"assert\":\"native.recording\"")
+
+        // Browser status with extra host-runtime identity metadata still matches deterministic status
+        let br_st = nat_st.to_owned()
+        set_member(mut br_st, "runtime", text_value("venom-wasm32"))
+        set_member(mut br_st, "scriptRuntime", text_value("venom-script"))
+        set_member(mut br_st, "activePlugins", list_value(Vec.new<std.json.Value>()))
+        set_member(mut br_st, "issues", std.json.Value.from_u64(0u64))
+        let browser_rep = empty_object()
+        set_member(mut browser_rep, "verdict", text_value("pass"))
+        set_member(mut browser_rep, "status", move br_st)
+        set_member(mut browser_rep, "receipts", nat_rc.to_owned())
+        set_member(mut browser_rep, "recording", nat_rec.to_owned())
+        let checked_br = route_apply_parity_checks(nat_obj, move browser_rep, empty_object())
+        std.test.assert_eq("browser parity verdict", j_opt_str(checked_br, "verdict") ?? "", "pass")
+
+        // Mismatching status digest fails parity check with verdict == "fail"
+        let bad_st = nat_st.to_owned()
+        set_member(mut bad_st, "digest", text_value("deadbeef"))
+        let bad_rep = empty_object()
+        set_member(mut bad_rep, "verdict", text_value("pass"))
+        set_member(mut bad_rep, "status", move bad_st)
+        set_member(mut bad_rep, "receipts", nat_rc.to_owned())
+        set_member(mut bad_rep, "recording", nat_rec.to_owned())
+        let checked_bad = route_apply_parity_checks(nat_obj, move bad_rep, empty_object())
+        std.test.assert_eq("mismatched status fails", j_opt_str(checked_bad, "verdict") ?? "", "fail")
+    }
+}
+
+test "route_play_with_host invokes desktop runner on sealed build and verifies native parity" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        if std.os.target() is .Windows { return }
+        let root = "/tmp/pe-route-host-test-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let .Ok(files) = pe_project.ProjectFiles.read("tests/fixtures/bell-yard") else { assert false; return }
+        let .Ok(proj) = Project.of_files(move files) else { assert false; return }
+        let svc = EngineService.local(root, proj)
+        let sid = match svc.call("session.open", "{}") {
+            .Ok(ans) => match parse_json_obj(ans) { .Ok(v) => j_opt_str(v, "session") ?? "", .Err(_) => "" }
+            .Err(_) => ""
+        }
+        assert !sid.is_empty()
+
+        // First compute exact native output for bell-yard `ring`
+        let .Ok(nat_raw) = svc.call("route.play", "{\"session\":\"${sid}\",\"route\":\"ring\",\"requestKey\":\"rh-nat\"}") else {
+            assert false; return
+        }
+        let .Ok(nat_obj) = parse_json_obj(nat_raw) else { assert false; return }
+        let expected_report = empty_object()
+        set_member(mut expected_report, "verdict", text_value("pass"))
+        set_member(mut expected_report, "route", text_value("ring"))
+        set_member(mut expected_report, "runner", text_value("desktop"))
+        set_member(mut expected_report, "tick", std.json.Value.from_u64(130u64))
+        set_member(mut expected_report, "digest", text_value(j_opt_str(nat_obj, "digest") ?? ""))
+        set_member(mut expected_report, "restored", std.json.Value.Bool { value: true })
+        if nat_obj.get_view("status") is .Some(v) { set_member(mut expected_report, "status", v.to_owned()) }
+        if nat_obj.get_view("receipts") is .Some(v) { set_member(mut expected_report, "receipts", v.to_owned()) }
+        if nat_obj.get_view("recording") is .Some(v) { set_member(mut expected_report, "recording", v.to_owned()) }
+
+        // Stage a sealed build dir + fake executable desktop player under temp root
+        let bid = "bld_route_host_01"
+        let bdir = "${root}/.engine/builds/${bid}"
+        assert (try std.sys.Fs.make_dir_all(bdir)).is_ok()
+        assert (try std.sys.Fs.write("${bdir}/manifest.json", std.bytes.of_str("{\"build\":\"${bid}\"}"))).is_ok()
+        let canned_path = "${root}/canned_report.json"
+        assert (try std.sys.Fs.write(canned_path, std.bytes.of_str(std.json.encode<std.json.Value>(expected_report)))).is_ok()
+
+        let fake_home = "${root}/home"
+        let pfolder = DesktopTarget.host().player_folder(fake_home)
+        let ppath = "${pfolder}/${DesktopTarget.host().player_filename()}"
+        assert (try std.sys.Fs.make_dir_all(pfolder)).is_ok()
+        let sh_body = "#!/bin/sh\nset -e\nREP=\"\"\nwhile [ $$# -gt 0 ]; do\n  if [ \"$$1\" = \"--report\" ]; then REP=\"$$2\"; shift 2; else shift; fi\ndone\ncp \"${canned_path}\" \"$$REP\"\n"
+        assert (try std.sys.Fs.write(ppath, std.bytes.of_str(sh_body))).is_ok()
+        let chmod_cmd = std.sys.command("/bin/chmod")
+        std.sys.arg(mut chmod_cmd, "+x")
+        std.sys.arg(mut chmod_cmd, ppath)
+        let _ = try std.sys.Process.run_status(chmod_cmd)
+
+        let req = "{\"session\":\"${sid}\",\"build\":\"${bid}\",\"route\":\"ring\",\"runner\":\"desktop\",\"requestKey\":\"rh-desk\"}"
+        let desk_raw = match svc.route_play_with_host(fake_home, req) {
+            .Ok(r) => r
+            .Err(f) => {
+                let _ = try std.sys.Fs.remove_tree(root)
+                std.test.assert_eq("route_play_with_host err: ${f.message}", "err", "ok")
+                return
+            }
+        }
+        let .Ok(desk_obj) = parse_json_obj(desk_raw) else { assert false; return }
+        std.test.assert_eq("host desktop verdict", j_opt_str(desk_obj, "verdict") ?? "", "pass")
+        std.test.assert_eq("host desktop runner", j_opt_str(desk_obj, "runner") ?? "", "desktop")
+        std.test.assert_eq("host desktop build", j_opt_str(desk_obj, "build") ?? "", bid)
+        assert !(j_opt_str(desk_obj, "seal") ?? "").is_empty()
+        assert !(j_opt_str(desk_obj, "evidence") ?? "").is_empty()
+        assert desk_raw.contains("\"assert\":\"native.status\"")
+        assert desk_raw.contains("\"assert\":\"native.receipts\"")
+        assert desk_raw.contains("\"assert\":\"native.recording\"")
+        // Verify temp work dir was cleaned up
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
 }

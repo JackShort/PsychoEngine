@@ -1,0 +1,172 @@
+/// Orient transparent mesh cards once per picture, after camera interpolation.
+/// Work on the renderer's copy, keeping the attachment in the simulated world.
+///
+/// Port of `crates/render/src/visual_billboard.rs` (ER-114).
+namespace pe_render
+
+@inline
+priv fn try_normalize(v: pe_math.Vec3) -> Option<pe_math.Vec3> {
+    let rcp = 1.0f32 / v.length()
+    if std.f32.is_finite(rcp) && rcp > 0.0f32 { .Some(v.scale(rcp)) } else { .None }
+}
+
+@inline
+priv fn normalize_or(v: pe_math.Vec3, fallback: pe_math.Vec3) -> pe_math.Vec3 {
+    try_normalize(v) ?? fallback
+}
+
+/// Exact `glam::Vec3::any_orthonormal_vector` (Duff et al. branchless basis).
+@inline
+priv fn any_orthonormal_vector(v: pe_math.Vec3) -> pe_math.Vec3 {
+    let sign = if v.z >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+    let a = -1.0f32 / (sign + v.z)
+    let b = v.x * v.y * a
+    pe_math.vec3(b, sign + v.y * v.y * a, -v.y)
+}
+
+@derive(Copy)
+pub struct BillboardFacing {
+    eye: pe_math.Vec3
+    rotation: pe_math.Quat
+    back: pe_math.Vec3
+    perspective: bool
+}
+
+pub fn BillboardFacing.from_view(v: ListView) -> BillboardFacing {
+    let x = pe_math.vec3(v.clip.x_axis.x, v.clip.y_axis.x, v.clip.z_axis.x)
+    let y = pe_math.vec3(v.clip.x_axis.y, v.clip.y_axis.y, v.clip.z_axis.y)
+    let w = pe_math.vec3(v.clip.x_axis.w, v.clip.y_axis.w, v.clip.z_axis.w)
+    // The W row is the viewing direction for perspective. Removing its
+    // component from X keeps a jittered projection from rotating cards.
+    let forward = try_normalize(w)
+    let back = match forward {
+        .Some(d) => d.neg()
+        .None => normalize_or(x.cross(y), pe_math.Vec3.unit_z())
+    }
+    let right = try_normalize(x.sub(back.scale(x.dot(back)))) ?? any_orthonormal_vector(back)
+    let rotation = pe_math.Quat.from_rotation_axes(right, back.cross(right), back)
+    BillboardFacing {
+        eye: v.eye
+        rotation
+        back
+        perspective: !(forward is .None)
+    }
+}
+
+/// Applies billboard orientation, clearance lift, perspective scale compensation, and sort
+/// compensation to an `ActorState` in place.
+pub fn BillboardFacing.place_state(f: BillboardFacing, mut state: ActorState, b: world.Billboard) {
+    let rotation = f.rotation.mul_quat(pe_math.Quat.from_rotation_z(b.roll))
+    let scale = state.scale
+    let point = state.translation
+    let to_eye = f.eye.sub(point)
+    let distance = to_eye.length()
+    let towards = if f.perspective { normalize_or(to_eye, f.back) } else { f.back }
+    // Keep the ground clearance constant when the viewing angle changes.
+    // When looking along the horizon, cap the lift. Never cross the eye.
+    let lift = |d: f32| -> f32 { pe_math.f32_min(d / pe_math.f32_max(std.f32.abs(towards.y), 0.3f32), 0.45f32 * distance) }
+    let pull = lift(b.clearance)
+    point = point.add(towards.scale(pull))
+    if f.perspective && distance > 0.0f32 {
+        scale = scale.scale(1.0f32 - pull / distance)
+    }
+    let up = rotation.mul_vec3(pe_math.Vec3.unit_y()).scale(scale.y)
+    let origin = point.sub(up.scale(b.anchor))
+    if b.sort_clearance is .Some(clearance) {
+        // Sorting by attachment keeps different frames of one expanding
+        // cloud together, even when their mesh centres climb apart.
+        let center = origin.add(up.scale(b.sort_center))
+        state.sort_offset += distance - lift(clearance) - center.distance(f.eye)
+    }
+    state.translation = origin
+    state.rotation = rotation
+    state.scale = scale
+}
+
+/// Applies billboard orientation to a `world.ActorPose` in place.
+pub fn BillboardFacing.place_pose(f: BillboardFacing, mut pose: world.ActorPose, b: world.Billboard) {
+    let state = ActorState {
+        translation: pe_math.Vec3.from_array(pose.at.translation)
+        rotation: pe_math.Quat.from_array(pose.at.rotation)
+        scale: pe_math.Vec3.from_array(pose.at.scale)
+        sort_offset: pose.sort_offset
+    }
+    f.place_state(mut state, b)
+    pose.at.translation = state.translation.to_array()
+    pose.at.rotation = state.rotation.to_array()
+    pose.at.scale = state.scale.to_array()
+    pose.sort_offset = state.sort_offset
+}
+
+// ---------------------------------------------------------------------------
+// Tests (ported 1:1 from `crates/render/src/visual_billboard.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn test_perspective_rh(fov_y_radians: f32, aspect_ratio: f32, z_near: f32, z_far: f32) -> pe_math.Mat4 {
+    let (sin_fov, cos_fov) = std.f32.sin_cos(0.5f32 * fov_y_radians)
+    let h = cos_fov / sin_fov
+    let w = h / aspect_ratio
+    let r = z_far / (z_near - z_far)
+    pe_math.Mat4.from_cols(
+        pe_math.vec4(w, 0.0f32, 0.0f32, 0.0f32),
+        pe_math.vec4(0.0f32, h, 0.0f32, 0.0f32),
+        pe_math.vec4(0.0f32, 0.0f32, r, -1.0f32),
+        pe_math.vec4(0.0f32, 0.0f32, r * z_near, 0.0f32),
+    )
+}
+
+priv fn test_project_point3(m: pe_math.Mat4, p: pe_math.Vec3) -> pe_math.Vec3 {
+    let v = m.mul_vec4(p.extend(1.0f32))
+    let inv_w = 1.0f32 / v.w
+    pe_math.vec3(v.x * inv_w, v.y * inv_w, v.z * inv_w)
+}
+
+priv fn test_card(v: ListView, p: pe_math.Vec3) -> ActorState {
+    let state = ActorState {
+        translation: p
+        scale: pe_math.Vec3.splat(20.0f32)
+        sort_offset: 1.0f32
+    }
+    let style = world.Billboard {
+        anchor: 0.2f32
+        clearance: 4.0f32
+        sort_center: 0.5f32
+        sort_clearance: .Some(0.0f32)
+        roll: 0.25f32
+    }
+    BillboardFacing.from_view(v).place_state(mut state, style)
+    state
+}
+
+test "billboard keeps projected anchor and size across a cut" {
+    let p = pe_math.vec3(-8.0f32, 0.0f32, 3.0f32)
+    let eyes = [pe_math.vec3(0.0f32, 32.0f32, 33.0f32), pe_math.vec3(12.0f32, 30.0f32, -16.0f32)]
+    for eye in eyes {
+        let clip = test_perspective_rh(1.0f32, 1.5f32, 0.1f32, 1000.0f32)
+            .mul_mat4(pe_math.Mat4.look_at_rh(eye, pe_math.Vec3.zero(), pe_math.Vec3.unit_y()))
+        let v = ListView { eye, clip, px: 100.0f32, compact: false }
+        let a = test_card(v, p)
+        let q = a.rotation
+        let point = |t: f32| -> pe_math.Vec3 { a.translation.add(q.mul_vec3(pe_math.Vec3.unit_y()).scale(a.scale.y * t)) }
+        let same_pixel = |x: pe_math.Vec3, y: pe_math.Vec3| -> bool {
+            let px = test_project_point3(clip, x)
+            let py = test_project_point3(clip, y)
+            pe_math.vec2(px.x - py.x, px.y - py.y).length() < 0.00001f32
+        }
+        assert same_pixel(point(0.2f32), p)
+        assert same_pixel(point(0.7f32), p.add(q.mul_vec3(pe_math.Vec3.unit_y()).scale(10.0f32)))
+        assert std.f32.abs(point(0.2f32).y - 4.0f32) < 0.0001f32
+        assert std.f32.abs(a.sort_offset + point(0.5f32).distance(eye) - p.distance(eye) - 1.0f32) < 0.0001f32
+        assert q.mul_vec3(pe_math.Vec3.unit_z()).dot(eye.normalize()) > 0.99999f32
+    }
+}
+
+test "billboard handles orthographic and coincident eyes" {
+    let v = ListView { eye: pe_math.Vec3.unit_z(), clip: pe_math.Mat4.identity(), px: 10.0f32, compact: false }
+    let p = test_card(v, pe_math.Vec3.unit_x())
+    assert p.scale == pe_math.Vec3.splat(20.0f32)
+    v.clip = test_perspective_rh(1.0f32, 1.5f32, 0.1f32, 1000.0f32)
+    let p2 = test_card(v, v.eye)
+    assert p2.scale == pe_math.Vec3.splat(20.0f32)
+    assert p2.translation.is_finite() && std.f32.is_finite(p2.sort_offset)
+}

@@ -8,20 +8,20 @@ pub const MAX_VOICES: u64 = 4096u64
 /// More layers of one cue are not heard.
 priv const MAX_LAYERS: u64 = 64u64
 
-priv fn sound_part(v: std.json.Value, key: str) -> std.json.Value {
+fn sound_part(v: std.json.Value, key: str) -> std.json.Value {
     match v.get_view(key) { .Some(inner) => inner.to_owned(), .None => std.json.Value.Null }
 }
 
-priv fn sound_number(v: std.json.Value, key: str) -> Option<f64> {
+fn sound_number(v: std.json.Value, key: str) -> Option<f64> {
     match v.get_view(key) { .Some(inner) => inner.as_f64(), .None => .None }
 }
 
-priv fn sound_text(v: std.json.Value, key: str) -> Option<str> {
+fn sound_text(v: std.json.Value, key: str) -> Option<str> {
     match v.get_view(key) { .Some(inner) => inner.as_str(), .None => .None }
 }
 
 /// Whether something is there that means yes.
-priv fn sound_says(v: std.json.Value, key: str) -> bool {
+fn sound_says(v: std.json.Value, key: str) -> bool {
     match sound_part(v, key) {
         .Null => false
         .Bool { value } => value
@@ -31,12 +31,12 @@ priv fn sound_says(v: std.json.Value, key: str) -> bool {
     }
 }
 
-priv fn sound_bus(v: std.json.Value) -> Option<Bus> {
+fn sound_bus(v: std.json.Value) -> Option<Bus> {
     let .Some(name) = sound_text(v, "bus") else { return .None }
     Bus.named(name)
 }
 
-priv fn sound_place(v: std.json.Value) -> Option<[f64; 3]> {
+fn sound_place(v: std.json.Value) -> Option<[f64; 3]> {
     let list = sound_part(v, "at")
     if list is .List { items } {
         if items.len() != 3u64 { return .None }
@@ -128,6 +128,20 @@ pub struct SoundPlan {
     /// How much of the sound goes into the player's own room, from 0 to 1
     pub reverb: f64
     graphs: Vec<str>
+    /// Compiled procedural sound graphs (`play.audio.graphs`).
+    pub graph_plans: Vec<GraphPlan>
+    /// Resolved cue-to-graph bindings (every compiled graph plus `cues.<k>.graph` aliases).
+    pub graph_bindings: Vec<GraphBinding>
+    /// Looping finite graph beds declared in `ambient` and `music`.
+    pub graph_beds: Vec<GraphBedSpec>
+    /// Continuous audio parameters (`play.audio.parameters`).
+    pub parameters: Vec<AudioParameter>
+    /// Compiled sound events bank (`play.audio.soundEvents` + `parameters`).
+    pub sound_events: SoundEventBank
+    /// Routing policy (`play.audio.graphMix`: voices, bus gains, duck, zones, spatial).
+    pub graph_mix: GraphMixConfig
+    /// Recording asset IDs referenced by `sample` or `ir.file` graph nodes.
+    pub sample_files: Vec<str>
 }
 
 /// The numbers of what a script or an event asks for
@@ -154,6 +168,18 @@ pub struct SoundAsk {
     /// What happens to a named sound, and its name
     pub action: str
     pub instance: str
+    /// Sound event name (`soundEvents`), deduplication `id`, and absolute future sample timestamp.
+    pub event: str
+    pub event_id: str
+    pub sample: Option<u64>
+    /// Continuous control commands: parameter modulation, stream stop, 3D move/velocity, voice name.
+    pub parameter: str
+    pub param_value: Option<f32>
+    pub stop: str
+    pub move_id: str
+    pub velocity: Option<[f32; 3]>
+    pub voice_name: str
+    pub raw: str
 }
 
 pub fn SoundAsk.new(cue: str) -> SoundAsk {
@@ -163,34 +189,69 @@ pub fn SoundAsk.new(cue: str) -> SoundAsk {
             bus: .None, gain: 1.0f64, pitch: 1.0f64, at: .None, range: .None, priority: .None, offset: .Some(0u64), control: false, named: false
         }
         action: "", instance: ""
+        event: "", event_id: "", sample: .None, parameter: "", param_value: .None
+        stop: "", move_id: "", velocity: .None, voice_name: "", raw: ""
     }
 }
 
 pub fn SoundAsk.copied(a: SoundAsk) -> SoundAsk {
-    SoundAsk { cue: a.cue.clone(), shape: a.shape, action: a.action.clone(), instance: a.instance.clone() }
+    SoundAsk {
+        cue: a.cue.clone(), shape: a.shape, action: a.action.clone(), instance: a.instance.clone()
+        event: a.event.clone(), event_id: a.event_id.clone(), sample: a.sample
+        parameter: a.parameter.clone(), param_value: a.param_value, stop: a.stop.clone(), move_id: a.move_id.clone()
+        velocity: a.velocity, voice_name: a.voice_name.clone(), raw: a.raw.clone()
+    }
 }
 
 /// Nothing if the text is no JSON.
 pub fn SoundAsk.read(text: str) -> Option<SoundAsk> {
     let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
-    .Some(ask_of(v))
+    let ask = ask_of(v)
+    ask.raw = text.clone()
+    .Some(move ask)
 }
 
 priv fn ask_of(v: std.json.Value) -> SoundAsk {
     let cursor = sound_part(v, "cursor")
+    let has_cursor = sound_says(v, "cursor")
     let late = sound_part(v, "offsetSamples")
+    let sample_part = sound_part(v, "sample")
+    let abs_sample: Option<u64> = if sample_part is .Null {
+        .None
+    } else {
+        match sample_part.as_f64() {
+            .Some(n) => if std.f64.is_finite(n) && n >= 0.0f64 && n == std.f64.floor(n) { .Some(n.to_u64()) } else { .None }
+            .None => .None
+        }
+    }
     let wait: Option<u64> = if late is .Null { .Some(0u64) } else { late.as_u64() }
     let offset: Option<u64> = if wait is .Some(n) && n < 800u64 { .Some(n) } else { .None }
+    let inst = if has_cursor { sound_text(cursor, "instance") ?? "" } else { sound_text(v, "instance") ?? "" }
+    let vel: Option<[f32; 3]> = match vec3_of(v, "velocity") {
+        .Some(p) => .Some([p[0u64].to_f32(), p[1u64].to_f32(), p[2u64].to_f32()])
+        .None => .None
+    }
+    let pval: Option<f32> = match sound_number(v, "value") { .Some(n) => .Some(n.to_f32()), .None => .None }
     SoundAsk {
         cue: sound_text(v, "cue") ?? ""
         shape: AskShape {
             bus: sound_bus(v), gain: sound_number(v, "gain") ?? 1.0f64, pitch: sound_number(v, "pitch") ?? 1.0f64
             at: sound_place(v), range: sound_number(v, "range"), priority: sound_number(v, "priority"), offset
             control: sound_says(v, "parameter") || sound_says(v, "stop") || sound_says(v, "move")
-            named: sound_says(v, "cursor")
+            named: has_cursor
         }
         action: sound_text(v, "action") ?? ""
-        instance: sound_text(cursor, "instance") ?? ""
+        instance: move inst
+        event: sound_text(v, "event") ?? ""
+        event_id: sound_text(v, "id") ?? ""
+        sample: abs_sample
+        parameter: sound_text(v, "parameter") ?? ""
+        param_value: pval
+        stop: sound_text(v, "stop") ?? ""
+        move_id: sound_text(v, "move") ?? ""
+        velocity: vel
+        voice_name: sound_text(v, "voice") ?? ""
+        raw: ""
     }
 }
 
@@ -265,6 +326,9 @@ pub fn SoundPlan.new() -> SoundPlan {
         cues: Vec.new<Cue>(), events: Vec.new<EventSound>(), ambient: Vec.new<Lasting>()
         music: Lasting { file: .None, preset: "", gain: 1.0f64, pitch: 1.0f64, rise: 0.38f64 }
         bpm: .None, transpose: 0.0f64, files: Vec.new<str>(), voices: 44u64, tracked: 32u64, reverb: 0.19f64, graphs: Vec.new<str>()
+        graph_plans: Vec.new<GraphPlan>(), graph_bindings: Vec.new<GraphBinding>(), graph_beds: Vec.new<GraphBedSpec>()
+        parameters: Vec.new<AudioParameter>(), sound_events: SoundEventBank.new(), graph_mix: GraphMixConfig.default()
+        sample_files: Vec.new<str>()
     }
 }
 
@@ -300,13 +364,103 @@ pub fn SoundPlan.read(text: str) -> Result<SoundPlan, str> {
             p.events.push(EventSound { kind: keys[i].clone(), ask: ask_of(values[i]), pause: sound_number(values[i], "minTicks") })
         }
     }
+    // Compile parameters, soundEvents, graphMix, and valid procedural sound graphs.
+    if parse_parameters(v) is .Ok(params) { p.parameters = move params }
+    if SoundEventBank.compile(v) is .Ok(ev_bank) { p.sound_events = move ev_bank }
+    p.graph_mix = parse_graph_mix(v)
     let graphs = sound_part(v, "graphs")
-    if graphs is .Object { keys, .. } { for i in 0u64..keys.len() { p.graphs.push(keys[i].clone()) } }
+    if graphs is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            p.graphs.push(keys[i].clone())
+            if GraphPlan.compile(keys[i], values[i], p.parameters.view_of()) is .Ok(plan) {
+                if plan.spatial.model == .Range && p.graph_mix.default_spatial.model != .Range {
+                    plan.spatial.model = p.graph_mix.default_spatial.model
+                    plan.spatial.min_dist = p.graph_mix.default_spatial.min_dist
+                    plan.spatial.max_dist = p.graph_mix.default_spatial.max_dist
+                    plan.spatial.rolloff = p.graph_mix.default_spatial.rolloff
+                }
+                let sids = plan.sample_ids()
+                for si in 0u64..sids.len() {
+                    let seen = false
+                    for k in 0u64..p.sample_files.len() { if p.sample_files[k] == sids[si] { seen = true } }
+                    if !seen { p.sample_files.push(sids[si].clone()) }
+                }
+                let prio = plan.priority ?? (match plan.bus { .Dialogue => 3u8, .Ui => 2u8, _ => 1u8 })
+                p.graph_bindings.push(GraphBinding {
+                    cue: plan.id.clone(), graph: plan.id.clone(), bus: plan.bus, gain: 1.0f32, pitch: 1.0f32
+                    range: plan.range, priority: prio, duck: plan.bus == .Dialogue
+                })
+                p.graph_plans.push(move plan)
+            }
+        }
+    }
+    // Resolve `cues.<k>.graph` aliases against compiled graphs.
+    if cues is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let .Some(gname) = sound_text(values[i], "graph") else { continue }
+            let .Some(pi) = p.find_graph_plan(gname) else { continue }
+            let src = p.graph_plans[pi]
+            let bus = sound_bus(values[i]) ?? src.bus
+            let gain = (sound_number(values[i], "gain") ?? 1.0f64).to_f32()
+            let pitch = (sound_number(values[i], "pitch") ?? 1.0f64).to_f32()
+            let range = (sound_number(values[i], "range") ?? src.range.to_f64()).to_f32()
+            let prio = match sound_number(values[i], "priority") {
+                .Some(n) => n.to_u8()
+                .None => src.priority ?? (match bus { .Dialogue => 3u8, .Ui => 2u8, _ => 1u8 })
+            }
+            let duck = match sound_part(values[i], "duck") { .Bool { value } => value, _ => bus == .Dialogue }
+            let binding = GraphBinding { cue: keys[i].clone(), graph: gname, bus, gain, pitch, range, priority: prio, duck }
+            let found: Option<u64> = .None
+            for k in 0u64..p.graph_bindings.len() {
+                if p.graph_bindings[k].cue == keys[i] { found = .Some(k); break }
+            }
+            if found is .Some(k) { p.graph_bindings[k] = move binding } else { p.graph_bindings.push(move binding) }
+        }
+    }
+    // Resolve looping finite graph beds in `ambient` and `music`.
+    let add_graph_bed = |mut out: Vec<GraphBedSpec>, plans: [GraphPlan], name: str, entry: std.json.Value, bus: Bus| {
+        let .Some(gname) = sound_text(entry, "graph") else { return }
+        let idx: Option<u64> = .None
+        for k in 0u64..plans.len() { if plans[k].id == gname { idx = .Some(k) } }
+        let .Some(pi) = idx else { return }
+        if plans[pi].continuous { return }
+        let gain = within(sound_number(entry, "gain") ?? 1.0f64, 0.0f64, 2.0f64).to_f32()
+        let pitch = within(sound_number(entry, "pitch") ?? 1.0f64, 0.4f64, 2.0f64).to_f32()
+        let rise = within(sound_number(entry, "rise") ?? 0.38f64, -1.0f64, 3.0f64).to_f32()
+        out.push(GraphBedSpec {
+            name: name.clone()
+            binding: GraphBinding { cue: name.clone(), graph: gname, bus, gain, pitch, range: plans[pi].range, priority: 5u8, duck: false }
+            rise
+        })
+    }
+    if ambient is .List { items } {
+        for i in 0u64..items.len() { add_graph_bed(mut p.graph_beds, p.graph_plans.view_of(), "ambient-${i}", items[i], .Ambient) }
+    } else {
+        add_graph_bed(mut p.graph_beds, p.graph_plans.view_of(), "ambient-0", ambient, .Ambient)
+    }
+    add_graph_bed(mut p.graph_beds, p.graph_plans.view_of(), "music", music, .Music)
+
     let limits = sound_part(v, "voiceLimits")
     p.voices = within(sound_number(limits, "active") ?? 44.0f64, 1.0f64, MAX_VOICES.to_f64()).to_u64()
     p.tracked = within(sound_number(limits, "tracked") ?? 32.0f64, 1.0f64, MAX_VOICES.to_f64()).to_u64()
     p.reverb = within(sound_number(v, "reverb") ?? 0.19f64, 0.0f64, 1.0f64)
     .Ok(move p)
+}
+
+pub fn SoundPlan.find_graph_plan(p: SoundPlan, name: str) -> Option<u64> {
+    for i in 0u64..p.graph_plans.len() { if p.graph_plans[i].id == name { return .Some(i) } }
+    .None
+}
+
+pub fn SoundPlan.find_graph_binding(p: SoundPlan, cue: str) -> Option<u64> {
+    for i in 0u64..p.graph_bindings.len() { if p.graph_bindings[i].cue == cue { return .Some(i) } }
+    .None
+}
+
+pub fn SoundPlan.is_continuous_cue(p: SoundPlan, cue: str) -> bool {
+    let .Some(bi) = p.find_graph_binding(cue) else { return false }
+    let .Some(pi) = p.find_graph_plan(p.graph_bindings[bi].graph) else { return false }
+    p.graph_plans[pi].continuous
 }
 
 pub fn SoundPlan.find(p: SoundPlan, name: str) -> Option<u64> {

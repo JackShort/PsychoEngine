@@ -570,6 +570,7 @@ pub struct XpbdClothSim {
     pub bend_batches: Vec<ConstraintBatch>
     pub colliders: Vec<ClothCollider>
     pub colliders_before: Vec<ClothCollider>
+    pub around: Around
     pub params: ClothParams
     pub tears: Vec<TearEvent>
     pub time: f32
@@ -603,12 +604,24 @@ pub fn XpbdClothSim.new(move topology: ClothTopology, params: ClothParams) -> Xp
         bend_batches: move topology.bend_batches
         colliders: Vec.new<ClothCollider>()
         colliders_before: Vec.new<ClothCollider>()
+        around: Around.empty()
         params
         tears: Vec.new<TearEvent>()
         time: 0.0f32
     }
     sim.recompute_normals()
     sim
+}
+
+pub fn XpbdClothSim.set_colliders(mut sim: XpbdClothSim, move next: Vec<ClothCollider>, at_once: bool) {
+    if at_once || sim.colliders.len() != next.len() {
+        let copy = Vec.with_capacity<ClothCollider>(next.len())
+        for i in 0u64..next.len() { copy.push(next[i]) }
+        sim.colliders_before = move copy
+    } else {
+        sim.colliders_before = std.mem.replace(mut sim.colliders, Vec.new<ClothCollider>())
+    }
+    sim.colliders = move next
 }
 
 pub fn XpbdClothSim.clone_sim(s: XpbdClothSim) -> XpbdClothSim {
@@ -650,6 +663,7 @@ pub fn XpbdClothSim.clone_sim(s: XpbdClothSim) -> XpbdClothSim {
         distance_constraints: move dc, distance_batches: move db,
         bend_constraints: move bc, bend_batches: move bb,
         colliders: move col, colliders_before: move col_b,
+        around: s.around.clone_around(),
         params: s.params, tears: move tears, time: s.time,
     }
 }
@@ -731,6 +745,7 @@ pub fn XpbdClothSim.shift(mut sim: XpbdClothSim, by: pe_math.Vec3) {
     }
     for ci in 0u64..sim.colliders.len() { sim.colliders[ci] = sim.colliders[ci].transform(to) }
     for ci in 0u64..sim.colliders_before.len() { sim.colliders_before[ci] = sim.colliders_before[ci].transform(to) }
+    sim.around.shift(by)
 }
 
 @deterministic
@@ -1935,10 +1950,12 @@ priv fn XpbdClothSim.step_impl(mut sim: XpbdClothSim, dt_in: f32, use_parallel: 
             }
         }
 
-        // 4. Collider push-out with Coulomb friction and velocity derivation (4-wide f32x4!)
+        // 4. Collider & surroundings push-out with Coulomb friction and velocity derivation
         let back = (left - 1u32).to_f32() / substeps.to_f32()
+        let step_frac = 1.0f32 / substeps.to_f32()
         let n_cols = sim.colliders.len()
-        if n_cols == 0u64 {
+        let has_around = !sim.around.is_empty()
+        if n_cols == 0u64 && !has_around {
             let i_c: u64 = 0u64
             while i_c + 4u64 <= n_verts {
                 let w4 = std.simd.f32x4.load_slice(inv_m_v, i_c)
@@ -1978,7 +1995,7 @@ priv fn XpbdClothSim.step_impl(mut sim: XpbdClothSim, dt_in: f32, use_parallel: 
                 }
                 i_c += 1u64
             }
-        } else {
+        } else if !has_around {
             let cols_now = Vec.with_capacity<ClothCollider>(n_cols)
             for ci in 0u64..n_cols {
                 let before = if ci < sim.colliders_before.len() { sim.colliders_before[ci] } else { sim.colliders[ci] }
@@ -2096,6 +2113,53 @@ priv fn XpbdClothSim.step_impl(mut sim: XpbdClothSim, dt_in: f32, use_parallel: 
                     vx_m[i_c] = nv.x; vy_m[i_c] = nv.y; vz_m[i_c] = nv.z
                 }
                 i_c += 1u64
+            }
+        } else {
+            let cols_now = Vec.with_capacity<ClothCollider>(n_cols)
+            for ci in 0u64..n_cols {
+                let before = if ci < sim.colliders_before.len() { sim.colliders_before[ci] } else { sim.colliders[ci] }
+                cols_now.push(sim.colliders[ci].back(before, back))
+            }
+            let meetings = Vec.new<SurrMeeting>()
+            for i_c in 0u64..n_verts {
+                if inv_m_v[i_c] <= 0.0f32 { continue }
+                let pos = pe_math.Vec3.new(px_m[i_c], py_m[i_c], pz_m[i_c])
+                let start = pe_math.Vec3.new(ppx_m[i_c], ppy_m[i_c], ppz_m[i_c])
+                let prev = start
+                for ci in 0u64..n_cols {
+                    if cols_now[ci].push_out(pos, thickness) is .Some(hit) {
+                        pos = hit.pos
+                        let disp = pos.sub(prev)
+                        let disp_n = hit.normal.scale(disp.dot(hit.normal))
+                        let disp_t = disp.sub(disp_n)
+                        let t_len = vec_len(disp_t)
+                        let damp_t = if t_len > 1.0e-6f32 {
+                            pe_math.f32_max(1.0f32 - pe_math.f32_min(friction * (0.5f32 + hit.depth / pe_math.f32_max(t_len, 1.0e-4f32)), 1.0f32), 0.0f32)
+                        } else {
+                            0.0f32
+                        }
+                        prev = pos.sub(disp_n.add(disp_t.scale(damp_t)))
+                    }
+                }
+                pos = sim.around.meet(pos, start, back, step_frac, thickness, mut meetings)
+                for mi in 0u64..meetings.len() {
+                    let m = meetings[mi]
+                    let disp = m.pos.sub(prev)
+                    let disp_n = m.normal.scale(disp.dot(m.normal))
+                    let along = m.carried.sub(m.normal.scale(m.carried.dot(m.normal)))
+                    let disp_t = disp.sub(disp_n).sub(along)
+                    let t_len = vec_len(disp_t)
+                    let damp_t = if t_len > 1.0e-6f32 {
+                        pe_math.f32_max(1.0f32 - pe_math.f32_min(friction * (0.5f32 + m.depth / pe_math.f32_max(t_len, 1.0e-4f32)), 1.0f32), 0.0f32)
+                    } else {
+                        0.0f32
+                    }
+                    prev = m.pos.sub(disp_n.add(along).add(disp_t.scale(damp_t)))
+                }
+                px_m[i_c] = pos.x; py_m[i_c] = pos.y; pz_m[i_c] = pos.z
+                ppx_m[i_c] = prev.x; ppy_m[i_c] = prev.y; ppz_m[i_c] = prev.z
+                let nv = vec_limit(pos.sub(prev).scale(inv_sub_dt), 40.0f32)
+                vx_m[i_c] = nv.x; vy_m[i_c] = nv.y; vz_m[i_c] = nv.z
             }
         }
 

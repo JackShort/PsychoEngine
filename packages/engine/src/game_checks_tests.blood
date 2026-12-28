@@ -69,9 +69,8 @@ test "a sound that nobody would hear is an error" {
             "error broken_audio_cue_reference play.sequences/intro/cue/lost",
             "error broken_audio_cue_reference script/noise/cue/absent",
             "error broken_audio_cue_reference script/noise/cue/far-*",
-            "error not_playable_yet game.play.sequences",
-            "warning sequence_unchecked play.sequences/intro",
         ])
+        assert !answer.contains("sequence_unchecked")
     }
 }
 
@@ -79,14 +78,16 @@ test "every sound that the checks know by name plays" {
     for i in 0u64..NAMED_CUES.len() { std.test.assert_eq(NAMED_CUES[i], if sound.preset(NAMED_CUES[i]).is_empty() { "silent" } else { "" }, "") }
 }
 
-test "a sound graph is no pass, and its recording has to be there" {
+test "a sound graph is validated for structure, cycles, and recordings" {
     provide { std.sys.SystemFs } {
-        let play = r##""audio":{"graphs":{"engine":{"nodes":[{"type":"sample","file":"motor"}]}},"cues":{"drive":{"graph":"engine"}},"soundEvents":{"start":{}}}"##
-        told(checked(game_with(play, []), ""), [
+        let play = r##""audio":{"graphs":{"engine":{"nodes":[{"type":"sample","file":"motor"}]},"loopy":{"nodes":[{"id":"a","type":"gain","input":"b"},{"id":"b","type":"gain","input":"a"}]}},"cues":{"drive":{"graph":"engine"}},"soundEvents":{"start":{"cue":"missing_ev"}}}"##
+        let answer = checked(game_with(play, []), "")
+        assert !answer.contains("sound_unchecked")
+        told(answer, [
             "error broken_audio_cue_reference play.audio.graphs/engine",
+            "error broken_audio_graph play.audio.graphs/loopy",
+            "error broken_audio_cue_reference play.audio.soundEvents/start",
             "error not_playable_yet game.play.audio.soundEvents",
-            "warning sound_unchecked play.audio.graphs/engine",
-            "warning sound_unchecked play.audio.soundEvents/start",
         ])
     }
 }
@@ -123,7 +124,7 @@ test "scripts, plugins and entities that the play names have to be there" {
         assert !answer.contains("navigation.blockers/crate") && !answer.contains("npc.agents/crate")
         // What this version cannot play is another matter than a mistake
         assert finds(answer, "error", "not_playable_yet", "game.play.sdk")
-        assert finds(answer, "warning", "play_unchecked", "play.params")
+        assert !answer.contains("play_unchecked")
     }
 }
 
@@ -181,8 +182,8 @@ function view(ui) {
             "error dead_ui_control ui/game.jsx:11:5",
             "error unfocusable_ui_node ui/far",
             "warning ui_missing_label ui/blank",
-            "warning interface_unchecked ui",
         ])
+        assert !answer.contains("interface_unchecked")
         assert answer.contains("\"ui\":{\"checked\":8,")
         for right in ["ui/begin", "ui/icon", "ui/name", "ui/old", "ui/quoted"] { assert !answer.contains(right) }
     }
@@ -213,12 +214,28 @@ test "a script or scene that nobody looked at is a warning" {
         let q = game_with("", [("scenes/cave.scene.json", "{\"schema\":1,\"scene\":\"cave\",\"entities\":[]}")])
         let short = checked(q, ",\"includeWarnings\":false")
         assert part_of(short, "verdict") == "warn" && short.contains("\"warnings\":1,") && short.contains("\"issues\":[]")
-        assert checked(q, ",\"level\":\"cave\"").starts_with("not_ported\n")
+        assert checked(q, ",\"level\":\"cave\"").contains("has no levels")
+
+        // Unread progress warning when a script writes progress sections without any reader
+        let prog = game_with("", [("scripts/save.venom", "pub fn step(f: str) -> str { let out = progress:{sections:{a:1}}; out }")])
+        let prog_ans = checked(prog, "")
+        assert finds(prog_ans, "warning", "unread_progress", "script/save")
+
+        // Single-level qa.check runs real scoped audit on configured levels
+        let lp = game_with("", [])
+        let (lsvc, lsid) = service_playing(lp)
+        let lhead = head_of(lsvc)
+        let configured = ask_service(mut lsvc, "scene.patch", lsid, ",\"base\":\"${lhead}\",\"requestKey\":\"lvl1\",\"ops\":[{\"op\":\"level.configure\",\"value\":{\"version\":1,\"initial\":\"yard\",\"shared\":[\"camera\"],\"scenes\":{\"yard\":{},\"cellar\":{\"terrain\":{\"form\":\"void\"}}}}}]")
+        assert configured.contains("\"revision\":\"")
+        let yard_chk = ask_service(mut lsvc, "qa.check", lsid, ",\"level\":\"yard\"")
+        assert yard_chk.contains("\"verdict\":\"pass\"")
+        let bad_lvl = ask_service(mut lsvc, "qa.check", lsid, ",\"level\":\"attic\"")
+        assert bad_lvl.starts_with("not_found\n")
     }
 }
 
 test "with a folder the check compiles scripts and looks for the files of assets" {
-    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, ShaderCompiler.Unavailable, Errands.Folder(words()) } {
         ended_well(checks_with_a_folder())
     }
 }

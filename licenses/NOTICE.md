@@ -8,10 +8,10 @@ Node.js, Playwright Core, and Chromium are provisioned separately. Demo games, e
 
 ## Architecture Summary
 
-- **Venom Workspace (`workspace.blood`):** 64 packages (zero `wasm-bindgen`). Its one Rust library is wgpu, `ffi/wgpu/native`, with the crates in `ffi/wgpu-crates.txt`.
-- **Browser WebGPU Player (`player-web`, `wasm32-unknown-unknown`):** 30 packages (12 core, 15 runtime plugins, vendored `pkg/{abi,gpu}`), `0` C-FFI packages, `0` Rust crates, `0` host imports. See [web/THIRD-PARTY-NOTICES.txt](web/THIRD-PARTY-NOTICES.txt).
-- **Desktop Player (`player-desktop`):** 39 packages (15 core, 15 runtime plugins, vendored `pkg/*`, 5 isolated `ffi/*` shims). See [native/NATIVE-THIRD-PARTY-NOTICES.txt](native/NATIVE-THIRD-PARTY-NOTICES.txt).
-- **Native CLI & MCP Daemon (`pe`):** 47 packages (18 core, 22 plugins, vendored `pkg/{abi,gpu}`, 4 isolated `ffi/*` shims + `pe-script` dynamic loader).
+- **Venom Workspace (`workspace.blood`):** 65 packages (zero `wasm-bindgen`). Its one Rust library is wgpu, `ffi/wgpu/native`, with the crates in `ffi/wgpu-crates.txt`.
+- **Browser WebGPU Player (`player-web`, `wasm32-unknown-unknown`):** 32 packages (14 core, 15 runtime plugins, vendored `pkg/{abi,gpu}`), `0` C-FFI packages, `0` Rust crates, `0` host imports. See [web/THIRD-PARTY-NOTICES.txt](web/THIRD-PARTY-NOTICES.txt).
+- **Desktop Player (`player-desktop`):** 43 packages (17 core, 17 runtime plugins, vendored `pkg/*`, 5 isolated `ffi/*` shims). See [native/NATIVE-THIRD-PARTY-NOTICES.txt](native/NATIVE-THIRD-PARTY-NOTICES.txt).
+- **Native CLI & MCP Daemon (`pe`):** 51 packages (20 core, 22 plugins, vendored `pkg/{abi,gpu}`, 5 isolated `ffi/*` shims + `pe-script` dynamic loader).
 - **Complete Combined Notice:** [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
 
 ## Review Status
@@ -42,6 +42,7 @@ For Windows releases shipping `dxcompiler.dll`, also verify Microsoft's shader c
 
 | Component | Scope | License | Notice |
 |---|---|---|---|
+| [meshoptimizer 0.25 (simplification and vertex cache ordering)](https://github.com/zeux/meshoptimizer/tree/v0.25) | packages/art/src/mesh_optimizer.blood and mesh_cache.blood | MIT | [meshoptimizer-0.25-mit.txt](ported/meshoptimizer-0.25-mit.txt) |
 | [Unicode Character Database](https://www.unicode.org/license.txt) | Venom std/unicode.blood, std/url/idna/data.blood, pkg/regex | Unicode-3.0 | [UNICODE-LICENSE.txt](venom/UNICODE-LICENSE.txt) |
 | [musl (wasm32 binary32/64 fma & fmod)](https://musl.libc.org/) | Venom compiler/llvm/runtime/wasm_math.blood & std/math/exp.blood | MIT | [THIRD-PARTY-NOTICES.md](venom/THIRD-PARTY-NOTICES.md) |
 | [FDLIBM](https://www.netlib.org/fdlibm/) | Venom std/math/special.blood & std/math/exp.blood | LicenseRef-FDLIBM | [THIRD-PARTY-NOTICES.md](venom/THIRD-PARTY-NOTICES.md) |
@@ -52,6 +53,7 @@ For Windows releases shipping `dxcompiler.dll`, also verify Microsoft's shader c
 | [Independent JPEG Group (forward transform)](http://www.ijg.org/files/jpegsr9a.zip) | packages/art/src/jpeg.blood | IJG | [ijg.txt](ported/ijg.txt) |
 | [image 0.25.10 (JPEG encoder)](https://github.com/image-rs/image) | packages/art/src/jpeg.blood | MIT | [image-mit.txt](ported/image-mit.txt) |
 | [zune-jpeg 0.5.15 (JPEG decoder)](https://github.com/etemesi254/zune-image) | packages/art/src/jpeg.blood | MIT | [zune-jpeg-mit.txt](ported/zune-jpeg-mit.txt) |
+| [miniz_oxide 0.8.9 (asset DEFLATE encoder)](https://github.com/Frommi/miniz_oxide) | packages/pe-codec/src/asset_deflate.blood | MIT | [miniz-oxide-mit.txt](ported/miniz-oxide-mit.txt) |
 | [libm 0.2.16 (mathematics with the same bits everywhere)](https://github.com/rust-lang/compiler-builtins) | packages/pe-math/src/libm.blood, libm_more.blood, libm_f32.blood | MIT AND BSD-2-Clause AND LicenseRef-FDLIBM | [libm.txt](ported/libm.txt) |
 
 ## Curated Native C-FFI Libraries (`ffi/*` — Native Only, Zero in Browser Wasm)

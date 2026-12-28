@@ -105,3 +105,208 @@ test "a model that can break asks for the level that its pieces would need" {
     // These do not break.
     assert at(4u32, -100.0f32).is_empty() && at(2u32, -100.0f32).is_empty() && at(9u32, -100.0f32).is_empty()
 }
+
+priv fn test_ticket() -> art.PackTicket {
+    let pf = art.PackFiles.new(art.PackManifest.of_files(pe_codec.SortedMap.new<Vec<u8>>()))
+    let t = pf.ask(.Maps, "", .Raw)
+    art.PackFiles.close(move pf)
+    t
+}
+
+priv fn test_tri_stream() -> art.VisualStream {
+    let mk_v = |x: f32, y: f32| art.ModelVertex {
+        pos: [x, y, 0.0f32], normal: [0i8, 0i8, 127i8, 0i8], color: [255u8; 4]
+        joints: [0u16; 4], uv: [0.0f32, 0.0f32], weights: [0u8; 4], tangent: [127i8, 0i8, 0i8, 127i8]
+    }
+    let s = art.VisualStream.new()
+    s.vertices = [mk_v(0.0f32, 0.0f32), mk_v(1.0f32, 0.0f32), mk_v(0.0f32, 1.0f32)]
+    s.indices = [0u32, 1u32, 2u32]
+    s
+}
+
+priv fn test_cluster_arrival(page: u32) -> art.PageArrival {
+    let card = art.CardPage.of(test_tri_stream(), true)
+    art.PageArrival { ticket: test_ticket(), page, body: .Ok(.Clusters(move card)) }
+}
+
+priv fn test_scene_page(id: u32, blocks: u32, indices: u32) -> art.ScenePage {
+    art.ScenePage {
+        id, name: "p${id}", digest: "", vertex_count: 0u32, index_count: 0u32
+        visual_vertices: 3u32, visual_indices: indices, visual_blocks: blocks, cluster_count: 1u32
+        bytes: 64u64, sphere: [0.0f32, 0.0f32, 0.0f32, 1.0f32], priority: 0u32, parts: []
+    }
+}
+
+priv fn test_pooled_setup() -> (Keeper, art.Catalogue, Cuts, ModelPages) fails { CutRefused, PagesRefused, ShaderError, KeepError, pe_gpu_abi.AbiError } {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    let lo = [-1.0f32; 3]
+    let hi = [1.0f32; 3]
+    // Page 32 is a streamed apex level (lower page ID, SPARE priority);
+    // Pages 33 and 34 are level-1 children of the two roots (higher priority when missing).
+    let group = art.ClusterGroup {
+        slot: 0u32, piece: 0u32, materials: [], roots: 2u32, pixels: 1.25f32
+        nodes: [
+            art.ClusterNode { min: lo, max: hi, error: 0.2f32, geometry: [0u32, 0u32, 3u32], children: [2u32, 1u32] }
+            art.ClusterNode { min: lo, max: hi, error: 0.5f32, geometry: [0u32, 0u32, 3u32], children: [3u32, 1u32] }
+            art.ClusterNode { min: lo, max: hi, error: 0.0f32, geometry: [33u32, 0u32, 3u32], children: [0u32, 0u32] }
+            art.ClusterNode { min: lo, max: hi, error: 0.0f32, geometry: [34u32, 0u32, 3u32], children: [0u32, 0u32] }
+        ]
+        apex: [
+            art.ClusterApex { page: 32u32, first: 0u32, count: 3u32, error: 0.1f32, closed: 0u32 }
+            art.ClusterApex { page: 0u32, first: 0u32, count: 3u32, error: 1.0f32, closed: 0u32 }
+        ]
+    }
+    let jobs = CutJobs {}
+    let _ = jobs.add(0u64, 2000u32)
+    let groups_for_cut: Vec<art.ClusterGroup> = [group.copied()]
+    let .Some(cuts) = Cuts.new(mut k, groups_for_cut.view_of(), jobs, [], CutSetup {
+        prototype: false, budget: 4096u64, native: false, binding: 1u64 << 24u64
+    })? else { fail PagesRefused { why: "missing cuts" } }
+
+    let sample_card = art.CardPage.of(test_tri_stream(), true)
+    let sample_sz = sample_card.size()
+    let cat = art.Catalogue.new()
+    cat.groups.push(move group)
+    cat.scene.pages.push(test_scene_page(0u32, sample_sz[0u64].to_u32(), 3u32))
+    cat.scene.pages.push(test_scene_page(32u32, sample_sz[0u64].to_u32(), 3u32))
+    cat.scene.pages.push(test_scene_page(33u32, sample_sz[0u64].to_u32(), 3u32))
+    cat.scene.pages.push(test_scene_page(34u32, sample_sz[0u64].to_u32(), 3u32))
+
+    let base = test_tri_stream()
+    base.pack()
+    let held: Option<Cuts> = .Some(move cuts)
+    let pages = ModelPages.new(mut k, cat, base, mut held, ModelPagesSetup {
+        native: false, budget: 1u64 << 20u64, vertices: 1u64 << 20u64, indices: 1u64 << 20u64, binding: 1u64 << 24u64
+    })?
+    let .Some(cuts_back) = move held else { fail PagesRefused { why: "lost cuts" } }
+    (move k, move cat, move cuts_back, move pages)
+}
+
+test "model_pages: take_released drains exact-once across trim, defer, and admission eviction" {
+    let (k, cat, cuts, pages) = test_pooled_setup()?
+    let held: Option<Cuts> = .Some(move cuts)
+
+    // Install pages 32, 33, 34 at frame 0.
+    for pid in [32u32, 33u32, 34u32] {
+        pages.take(test_cluster_arrival(pid))
+        assert pages.install_next(mut k, cat, mut held)?
+        assert pages.has(pid)
+    }
+    assert pages.take_released().is_empty()
+
+    // Advance feedback past PAGE_HOLD with only page 32 needed; lower limit via set_limit to 1 page.
+    let one_page_bytes = pages.pool.used() / 3u64
+    if std.mem.take(mut held) is .Some(c_in) {
+        let c = move c_in
+        c.frame = 20u64
+        c.reading.frame = 20u64
+        c.reading.needed = Vec.filled<u64>(35u64, 0u64)
+        c.reading.needed[32u64] = 20u64
+        held = .Some(move c)
+    }
+    let _ = pages.pool.set_limit(.Some(one_page_bytes))
+    // 1. Eviction triggered during draw_frame (`before_cut` -> `pool.trim` -> `let_go`).
+    pages.before_cut(mut k, mut held)?
+    let trimmed = pages.take_released()
+    assert trimmed == [33u32, 34u32]
+    assert !pages.has(33u32) && !pages.has(34u32) && pages.has(32u32)
+    // Second drain is empty (no 30x duplicates!).
+    assert pages.take_released().is_empty()
+
+    // 2. Deferred admission when the only resident page (32) is still protected.
+    pages.take(test_cluster_arrival(33u32))
+    assert pages.install_next(mut k, cat, mut held)?
+    assert !pages.has(33u32) && pages.has(32u32)
+    assert pages.take_released() == [33u32]
+    assert pages.take_released().is_empty()
+
+    // 3. Admission eviction inside `install_pooled` once page 32 ages past PAGE_HOLD.
+    if std.mem.take(mut held) is .Some(c_in) {
+        let c = move c_in
+        c.frame = 40u64
+        c.reading.frame = 40u64
+        held = .Some(move c)
+    }
+    pages.take(test_cluster_arrival(33u32))
+    assert pages.install_next(mut k, cat, mut held)?
+    assert pages.has(33u32) && !pages.has(32u32)
+    assert pages.take_released() == [32u32]
+    assert pages.take_released().is_empty()
+}
+
+test "model_pages: wanted_with prioritizes missing child pages ahead of lower-id spare apex pages" {
+    let (k, _cat, cuts, pages) = test_pooled_setup()?
+    let _ = k
+    // Simulate GPU feedback from `parent`:
+    //   page 32 (apex) has priority CUT_SPARE (1)
+    //   page 33 (child of root 0) has missing priority (0x80000000 | 2.0)
+    //   page 34 (child of root 1) has higher missing priority (0x80000000 | 8.0)
+    let keys = Vec.filled<u32>(35u64, 0u32)
+    keys[32u64] = CUT_SPARE
+    keys[33u64] = 0x8000_0000u32 | std.f32.to_bits(2.0f32)
+    keys[34u64] = 0x8000_0000u32 | std.f32.to_bits(8.0f32)
+    cuts.reading.needed = Vec.filled<u64>(35u64, 0u64)
+    cuts.reading.seen = Vec.filled<u64>(35u64, 0u64)
+    cuts.reading.missed = Vec.filled<u64>(35u64, 0u64)
+    cuts.reading.note_requests(keys.view_of(), 35u64, 5u64)
+    cuts.reading.frame = 5u64
+
+    let wanted: Vec<u32> = []
+    pages.wanted_with(cuts, mut wanted)
+    // Missing child pages (34, then 33) MUST precede lower-ID spare apex page 32 so `mixed-cut`
+    // loads a level-1 child page rather than an apex page.
+    assert wanted == [34u32, 33u32, 32u32]
+
+    // `report_with` observes real `cuts.reading.frame`.
+    let rep = pages.report_with(cuts)
+    assert rep.observed_frame == 5u64
+}
+
+test "output restore: diagnostic set_limit keeps pool crowd zero so CutValve returns cleanly to 1.0" {
+    // 3 pages of 1 vertex block + 4 indices each inside a generous profile budget.
+    let sizes = [[1u32, 4u32], [1u32, 4u32], [1u32, 4u32]]
+    let pool = PagePool.new(10_000u64, 48u64, sizes)
+    pool.tell_size(32u32, [1u32, 4u32])
+    pool.tell_size(33u32, [1u32, 4u32])
+    pool.tell_size(34u32, [1u32, 4u32])
+    let quiet = PageDemand { seen: 0u64, needed: [] }
+    assert pool.admit(32u32, 1u32, 4u32, 1u64, quiet) is .Some(_)
+    assert pool.admit(33u32, 1u32, 4u32, 1u64, quiet) is .Some(_)
+    assert pool.admit(34u32, 1u32, 4u32, 1u64, quiet) is .Some(_)
+
+    // Lower diagnostic ceiling via `set_limit` (60% of resident bytes) — `crowd()` MUST be 0.0.
+    let low = pool.used() * 6u64 / 10u64
+    assert pool.set_limit(.Some(low)) == low
+    let held_demand = PageDemand { seen: 30u64, needed: Vec.filled<u64>(35u64, 30u64) }
+    assert pool.crowd(held_demand, []) == 0.0f32
+
+    // Simulate 20 frames of `evict-held` under `set_limit`, then restore `set_limit(.None)`.
+    let v = CutValve {}
+    for f in 1u64..21u64 {
+        v.follow(0.0f32, pool.crowd(held_demand, []), f, f + 1u64)
+    }
+    assert v.scale == 1.0f32
+    assert pool.set_limit(.None) == 10_000u64
+
+    // Output budget test: shed -> adapt up twice (1.25^2 = 1.5625) -> restore output budget -> relax to 1.0!
+    v.follow(1.5f32, 0.0f32, 22u64, 23u64)
+    v.follow(1.5f32, 0.0f32, 23u64, 24u64)
+    assert v.scale == 1.25f32 * 1.25f32
+    for f in 24u64..40u64 {
+        v.follow(0.0f32, 0.0f32, f, f + 1u64)
+    }
+    assert v.scale == 1.0f32
+
+    // Contrast: if `pool > 1.0` poisoned `v.refused = 1.0` (as `retarget` did), relaxing from
+    // `1.25^2` stalls at `1.25^2 / 1.1^4` (~1.0672084) until `forgive()` clears `refused`.
+    let poisoned = CutValve {}
+    for f in 1u64..25u64 { poisoned.follow(0.0f32, 1.5f32, f, f + 1u64) }
+    assert poisoned.scale == 1.25f32
+    poisoned.follow(1.5f32, 0.0f32, 26u64, 27u64)
+    assert poisoned.scale == 1.25f32 * 1.25f32
+    for f in 27u64..107u64 { poisoned.follow(0.0f32, 0.0f32, f, f + 1u64) }
+    assert poisoned.scale > 1.067f32 && poisoned.scale < 1.068f32
+    poisoned.forgive()
+    poisoned.follow(0.0f32, 0.0f32, 108u64, 109u64)
+    assert poisoned.scale == 1.0f32
+}

@@ -443,14 +443,14 @@ pub fn NavMesh.layer_view(m: NavMesh, name: str) -> view NavLayer fails { NavErr
 // Baking Context, Downward Column Sampling & Volume Lattice Sampling
 // ============================================================================
 
-pub struct BakeContext<G, X, B> {
+pub struct BakeContext<G, X, B, W> {
     terrain: view G
     /// The baked bodies
     all: Among<G, X, B>
     /// Whether some of them are made of faces or parts, and the others
     soup: bool
     plain: Among<G, X, B>
-    pub water: NavWaterSource
+    pub water: view W
     pub empty: bool
     pub ground: bool
     pub vertical: [f32; 2]
@@ -510,19 +510,27 @@ fn vertical_range(boxes: [NearBox]) -> [f32; 2] {
 }
 
 @deterministic
-pub fn BakeContext.flooded<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(ctx: BakeContext<G, X, B>, p: Profile, at: [f32; 3]) -> bool {
+priv fn BakeContext.rest_height<G: Ground, X, B, W: WaterColumns>(
+    ctx: BakeContext<G, X, B, W>, x: f32, z: f32,
+) -> Option<f32> {
+    if !W.custom(ctx.water) && !G.wet_at(ctx.terrain, x, z) { return .None }
+    W.column(ctx.water, x, z)
+}
+
+@deterministic
+pub fn BakeContext.flooded<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(ctx: BakeContext<G, X, B, W>, p: Profile, at: [f32; 3]) -> bool {
     let limit = match p.wade_depth {
         .Some(w) => w
         .None => G.wade_depth(ctx.terrain)
     }
-    match ctx.water.rest_height(at[0u64], at[2u64]) {
+    match ctx.rest_height(at[0u64], at[2u64]) {
         .Some(h) => h - at[1u64] > limit + 0.0001f32
         .None => false
     }
 }
 
 @deterministic
-pub fn BakeContext.grade<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(ctx: BakeContext<G, X, B>, p: Profile, at: [f32; 3]) -> bool {
+pub fn BakeContext.grade<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(ctx: BakeContext<G, X, B, W>, p: Profile, at: [f32; 3]) -> bool {
     if !ctx.ground || !p.terrain || G.is_void(ctx.terrain) { return false }
     let x = at[0u64]
     let y = at[1u64]
@@ -536,7 +544,7 @@ pub fn BakeContext.grade<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(ctx:
 }
 
 @deterministic
-priv fn BakeContext.footprint<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(ctx: BakeContext<G, X, B>, p: Profile, at: [f32; 3], normal: [f32; 3]) -> bool {
+priv fn BakeContext.footprint<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(ctx: BakeContext<G, X, B, W>, p: Profile, at: [f32; 3], normal: [f32; 3]) -> bool {
     let r = match p.support_radius {
         .Some(sr) => sr
         .None => p.radius * 0.5f32
@@ -564,7 +572,7 @@ priv fn BakeContext.footprint<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>
 
 /// Whether a fly/swim medium admits a body with feet at `at` (`volume.rs::Context::open`).
 @deterministic
-pub fn BakeContext.volume_open<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(ctx: BakeContext<G, X, B>, p: Profile, at: [f32; 3]) -> bool {
+pub fn BakeContext.volume_open<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(ctx: BakeContext<G, X, B, W>, p: Profile, at: [f32; 3]) -> bool {
     let x = at[0u64]
     let y = at[1u64]
     let z = at[2u64]
@@ -580,7 +588,7 @@ pub fn BakeContext.volume_open<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>
             return false
         }
     }
-    let surface = ctx.water.rest_height(x, z)
+    let surface = ctx.rest_height(x, z)
     match p.medium {
         .Swim => match surface {
             .Some(h) => y + p.height * 0.5f32 <= h + 0.0001f32
@@ -595,8 +603,8 @@ pub fn BakeContext.volume_open<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>
 
 /// Samples open 3D lattice cells for one column (highest first, `volume.rs::Context::stack`).
 @deterministic
-priv fn BakeContext.volume_stack<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
-    ctx: BakeContext<G, X, B>,
+priv fn BakeContext.volume_stack<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(
+    ctx: BakeContext<G, X, B, W>,
     p: Profile,
     grid: NavGrid,
     column: u64,
@@ -631,7 +639,7 @@ priv fn BakeContext.volume_stack<G: Ground, X, B: WalkBodies + WalkQuestions<G, 
 
 /// Samples straight 3D volume passage between neighboring lattice cells (`volume.rs::Context::passage`).
 @deterministic
-pub fn BakeContext.volume_passage<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(ctx: BakeContext<G, X, B>, p: Profile, a: [f32; 3], b: [f32; 3]) -> bool {
+pub fn BakeContext.volume_passage<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(ctx: BakeContext<G, X, B, W>, p: Profile, a: [f32; 3], b: [f32; 3]) -> bool {
     let dist3 = pe_math.Vec3.from_array(b).sub(pe_math.Vec3.from_array(a)).length()
     let pieces_f = pe_math.f32_max(std.f32.ceil(dist3 / (p.volume.pitch() * 0.5f32)), 2.0f32)
     let pieces = pieces_f.to_u32()
@@ -671,8 +679,8 @@ priv fn face_under_ceiling(faces: [f32], y: f32, raised: f32, low: f32, high: f3
 
 /// Walkable floor sampling for a single grid column, highest first (`bake.rs::Context::column`).
 @deterministic
-pub fn BakeContext.sample_column<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
-    ctx: BakeContext<G, X, B>,
+pub fn BakeContext.sample_column<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(
+    ctx: BakeContext<G, X, B, W>,
     p: Profile,
     grid: NavGrid,
     column: u64,
@@ -776,7 +784,7 @@ pub fn BakeContext.sample_column<G: Ground, X, B: WalkBodies + WalkQuestions<G, 
         }
         if id == GROUND_ID {
             let bad = false
-            if !G.is_plain(t) || !G.is_dry(t) || ctx.water.has_custom {
+            if !G.is_plain(t) || !G.is_dry(t) || W.custom(ctx.water) {
                 let offsets: [[f32; 2]; 4] = [[x - r, z], [x + r, z], [x, z - r], [x, z + r]]
                 for oi in 0u64..4u64 {
                     let u = offsets[oi][0u64]
@@ -862,7 +870,7 @@ pub fn ColSampleBucket.empty() -> ColSampleBucket {
 /// Samples all columns of `layer` (using `SimPool` when multiple columns & threads are configured),
 /// merging column buckets in strict column-index order for bit-exact 1T == NT determinism!
 @deterministic
-pub fn BakeContext.bake_floors<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(ctx: BakeContext<G, X, B>, mut layer: NavLayer, limit: u64) fails { NavError } {
+pub fn BakeContext.bake_floors<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(ctx: BakeContext<G, X, B, W>, mut layer: NavLayer, limit: u64) fails { NavError } {
     let p = layer.profile
     let grid = layer.grid
     let ncols = grid.count()
@@ -926,7 +934,7 @@ pub fn BakeContext.bake_floors<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>
 
 /// Joins one 3D volume lattice cell to its neighbors across faces and edges (`volume.rs::Layer::lattice`).
 @deterministic
-pub fn NavLayer.connect_lattice_cell<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(mut layer: NavLayer, ctx: BakeContext<G, X, B>, m: u32, mut touched: Vec<u32>) {
+pub fn NavLayer.connect_lattice_cell<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(mut layer: NavLayer, ctx: BakeContext<G, X, B, W>, m: u32, mut touched: Vec<u32>) {
     let p = layer.profile
     let col = layer.spans[m.to_u64()].column
     let at = layer.spans[m.to_u64()].at
@@ -972,12 +980,12 @@ pub fn NavMesh.bake<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(config: W
 }
 
 @deterministic
-pub fn NavMesh.bake_with_water<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
+pub fn NavMesh.bake_with_water<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(
     config: WalkConfig,
     terrain: G,
     water_y: f32,
     physics: B,
-    water: NavWaterSource,
+    water: W,
 ) -> NavMesh fails { NavError } {
     NavMesh.bake_inner(config, terrain, water_y, physics, water, true)?
 }
@@ -988,12 +996,12 @@ pub fn NavMesh.bake_for_tile<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
 }
 
 @deterministic
-priv fn NavMesh.bake_inner<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
+priv fn NavMesh.bake_inner<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(
     config: WalkConfig,
     terrain: G,
     water_y: f32,
     physics: B,
-    water: NavWaterSource,
+    water: W,
     finalize: bool,
 ) -> NavMesh fails { NavError } {
     config.validate()?
@@ -1039,7 +1047,9 @@ priv fn NavMesh.bake_inner<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
         if !b.soup { plain.push(i.to_u32()) }
         boxes.push(physics.bounds(i))
     }
-    let revision: str = if finalize {
+    let revision: str = if finalize && WalkQuestions.bake_revision<B>(physics, terrain, water_y, config, places.view_of()) is .Some(full) {
+        move full
+    } else if finalize {
         let h = pe_codec.Blake3Hasher.new()
         h.update_str("walk-3:")
         h.update_str(config.fingerprint())
@@ -1073,7 +1083,7 @@ priv fn NavMesh.bake_inner<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
         let .Some(profile) = config.profiles.get_view(name) else { continue }
         let grid = NavGrid.of(config, profile)
         let layer = NavLayer.empty(grid, profile)
-        let ctx: BakeContext<G, X, B> = BakeContext {
+        let ctx: BakeContext<G, X, B, W> = BakeContext {
             terrain
             all
             soup

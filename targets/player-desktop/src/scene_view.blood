@@ -60,6 +60,42 @@ pub struct StillOptions {
     pub jitter: bool = true
 }
 
+/// The visible picture comes after the requested warmup. If model or shadow
+/// detail changed, wait for up to eight consecutive stable pictures. A
+/// streaming backlog cannot prolong the wait by more than 120 extra draws.
+struct StillWarmup {
+    count: u32 = 0u32
+    calm: u32 = 0u32
+}
+
+fn StillWarmup.more(w: StillWarmup, warmup: u32) -> bool {
+    if w.count < warmup { return true }
+    w.calm < std.num.min(warmup, 8u32) && w.count - warmup <= 120u32
+}
+
+fn StillWarmup.heard(mut w: StillWarmup, settling: bool) {
+    w.count += 1u32
+    w.calm = if settling { 0u32 } else { w.calm + 1u32 }
+}
+
+test "still keeps the requested warmup, waits for quiet detail and bounds a busy view" {
+    let still = StillWarmup {}
+    assert !still.more(0u32) && still.more(1u32)
+    still.heard(false)
+    assert !still.more(1u32)
+    for _ in 1u32..16u32 { still.heard(false) }
+    assert !still.more(16u32)
+    still.heard(true)
+    for _ in 0u32..8u32 {
+        assert still.more(16u32)
+        still.heard(false)
+    }
+    assert !still.more(16u32)
+    let busy = StillWarmup {}
+    while busy.more(2u32) { busy.heard(true) }
+    assert busy.count == 123u32
+}
+
 /// With fewer pictures than that before it, a still does not wait for its light.
 const LIGHT_WARMUP: u32 = 8u32
 /// Most pictures that this waits. Nobody sees them.

@@ -1,0 +1,429 @@
+/// Live `world.Run.start_with` integration tests for `pe_fluids.Sim<O>` (`WorldPlugin`)
+/// and `pe_fluids.SimState` (`PluginState` + `PluginServices`), modeled after
+/// `plugins/ocean/src/world_plugin_tests.blood`.
+namespace pe_fluids
+
+// ============================================================================
+// Single-Plugin `world.PluginSet` Harness (`OneFluids`)
+// ============================================================================
+
+struct OneFluids {
+    pub fluids: Option<SimState>
+}
+
+fn OneFluids.new() -> OneFluids { OneFluids { fluids: .None } }
+
+impl world.PluginServices for OneFluids {
+    fn collect_lights(s: OneFluids, mut out: Vec<pe_plugin.PluginLight>) {
+        if s.fluids is .Some(st) { world.PluginServices.collect_lights(st, mut out) }
+    }
+}
+
+impl world.PluginSet for OneFluids {
+    fn start(_like: OneFluids, project: world.Project, seed: u32, terrain: world.Terrain) -> Result<OneFluids, Vec<world.Issue>> {
+        let issues = Vec.new<world.Issue>()
+        let roll = world.PluginRoll.new()
+        roll.enter<SimState, OneFluids, Sim<OneFluids>>(Sim {}, project, mut issues)
+        let s = OneFluids.new()
+        if !roll.order(project, mut issues).is_empty() {
+            s.fluids = world.start_plugin<SimState, OneFluids, Sim<OneFluids>>(Sim {}, project, seed, terrain, mut issues)
+        }
+        if issues.is_empty() { .Ok(move s) } else { .Err(move issues) }
+    }
+
+    fn duplicate(s: OneFluids) -> OneFluids {
+        OneFluids { fluids: match s.fluids { .Some(st) => .Some(st.clone()), .None => .None } }
+    }
+
+    fn run(
+        mut s: OneFluids, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<(), str> {
+        if std.mem.replace(mut s.fluids, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<OneFluids> = Sim {}
+            let done = world.run_plugin(plugin, mut own, phase, at, terrain, s, mut physics, mut poses)
+            s.fluids = .Some(move own)
+            done?
+        }
+        .Ok(())
+    }
+
+    fn refresh(mut s: OneFluids, terrain: world.Terrain, physics: world.Physics, poses: world.Poses) -> Result<(), str> {
+        if std.mem.replace(mut s.fluids, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<OneFluids> = Sim {}
+            let done = world.refresh_plugin(plugin, mut own, terrain, physics, poses)
+            s.fluids = .Some(move own)
+            done?
+        }
+        .Ok(())
+    }
+
+    fn step_physics(_s: OneFluids, mut physics: world.Physics, terrain: world.Terrain, water_y: f32, tick: u32) -> Result<(), str> {
+        physics.step_at(terrain, water_y, tick)
+    }
+
+    fn states(s: OneFluids) -> pe_plugin.PluginStateStore {
+        let out = pe_plugin.PluginStateStore.new()
+        if s.fluids is .Some(st) { out.put_state("fluids", st) }
+        out
+    }
+
+    fn query(
+        s: OneFluids, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        physics: world.Physics, poses: world.Poses,
+    ) -> Result<str, str> {
+        let plugin: Sim<OneFluids> = Sim {}
+        if id == "fluids" && s.fluids is .Some(st) {
+            return world.ask_plugin(plugin, st, method, args_json, at, terrain, s, physics, poses)
+        }
+        .Err("inactive plugin ${id}")
+    }
+
+    fn query_rows(
+        _s: OneFluids, id: str, _method: str, _args_json: str, _at: world.PluginTick, _terrain: world.Terrain,
+        _physics: world.Physics, _poses: world.Poses,
+    ) -> Result<world.PluginRows, str> { .Err("inactive plugin ${id}") }
+
+    fn command(
+        mut s: OneFluids, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<str, str> {
+        if id == "fluids" && std.mem.replace(mut s.fluids, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<OneFluids> = Sim {}
+            let answer = world.tell_plugin(plugin, mut own, method, args_json, at, terrain, s, mut physics, mut poses)
+            s.fluids = .Some(move own)
+            return answer
+        }
+        .Err("inactive plugin ${id}")
+    }
+}
+
+// ============================================================================
+// Multi-Plugin Sibling Services Harness (`FluidsWithNeighbors`)
+// Provides live Atmosphere wind (`air`) + Ocean water (`water`) to `pe_fluids.Sim`
+// ============================================================================
+
+struct FluidsWithNeighbors {
+    pub fluids: Option<SimState>
+    pub wind: [f32; 3]
+    pub water_height: f32
+    pub water_vel: [f32; 3]
+}
+
+fn FluidsWithNeighbors.new(wind: [f32; 3], water_height: f32, water_vel: [f32; 3]) -> FluidsWithNeighbors {
+    FluidsWithNeighbors { fluids: .None, wind, water_height, water_vel }
+}
+
+impl world.PluginServices for FluidsWithNeighbors {
+    fn has_water(_s: FluidsWithNeighbors) -> bool { false }
+
+    fn water(s: FluidsWithNeighbors, _point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        let ws = pe_plugin.WaterSurfaceSample.default()
+        ws.height = s.water_height
+        ws.velocity = pe_math.Vec3.from_array(s.water_vel)
+        .Some(ws)
+    }
+
+    fn air(s: FluidsWithNeighbors, _point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.AtmosphereSample> {
+        let a = pe_plugin.AtmosphereSample.default()
+        a.wind = pe_math.Vec3.from_array(s.wind)
+        .Some(a)
+    }
+
+    fn collect_lights(s: FluidsWithNeighbors, mut out: Vec<pe_plugin.PluginLight>) {
+        if s.fluids is .Some(st) { world.PluginServices.collect_lights(st, mut out) }
+    }
+}
+
+impl world.PluginSet for FluidsWithNeighbors {
+    fn start(like: FluidsWithNeighbors, project: world.Project, seed: u32, terrain: world.Terrain) -> Result<FluidsWithNeighbors, Vec<world.Issue>> {
+        let issues = Vec.new<world.Issue>()
+        let roll = world.PluginRoll.new()
+        roll.enter<SimState, FluidsWithNeighbors, Sim<FluidsWithNeighbors>>(Sim {}, project, mut issues)
+        let s = FluidsWithNeighbors.new(like.wind, like.water_height, like.water_vel)
+        if !roll.order(project, mut issues).is_empty() {
+            s.fluids = world.start_plugin<SimState, FluidsWithNeighbors, Sim<FluidsWithNeighbors>>(Sim {}, project, seed, terrain, mut issues)
+        }
+        if issues.is_empty() { .Ok(move s) } else { .Err(move issues) }
+    }
+
+    fn duplicate(s: FluidsWithNeighbors) -> FluidsWithNeighbors {
+        FluidsWithNeighbors {
+            fluids: match s.fluids { .Some(st) => .Some(st.clone()), .None => .None }
+            wind: s.wind
+            water_height: s.water_height
+            water_vel: s.water_vel
+        }
+    }
+
+    fn run(
+        mut s: FluidsWithNeighbors, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<(), str> {
+        if std.mem.replace(mut s.fluids, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<FluidsWithNeighbors> = Sim {}
+            let done = world.run_plugin(plugin, mut own, phase, at, terrain, s, mut physics, mut poses)
+            s.fluids = .Some(move own)
+            done?
+        }
+        .Ok(())
+    }
+
+    fn refresh(mut s: FluidsWithNeighbors, terrain: world.Terrain, physics: world.Physics, poses: world.Poses) -> Result<(), str> {
+        if std.mem.replace(mut s.fluids, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<FluidsWithNeighbors> = Sim {}
+            let done = world.refresh_plugin(plugin, mut own, terrain, physics, poses)
+            s.fluids = .Some(move own)
+            done?
+        }
+        .Ok(())
+    }
+
+    fn step_physics(_s: FluidsWithNeighbors, mut physics: world.Physics, terrain: world.Terrain, water_y: f32, tick: u32) -> Result<(), str> {
+        physics.step_at(terrain, water_y, tick)
+    }
+
+    fn states(s: FluidsWithNeighbors) -> pe_plugin.PluginStateStore {
+        let out = pe_plugin.PluginStateStore.new()
+        if s.fluids is .Some(st) { out.put_state("fluids", st) }
+        out
+    }
+
+    fn query(
+        s: FluidsWithNeighbors, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        physics: world.Physics, poses: world.Poses,
+    ) -> Result<str, str> {
+        let plugin: Sim<FluidsWithNeighbors> = Sim {}
+        if id == "fluids" && s.fluids is .Some(st) {
+            return world.ask_plugin(plugin, st, method, args_json, at, terrain, s, physics, poses)
+        }
+        .Err("inactive plugin ${id}")
+    }
+
+    fn query_rows(
+        _s: FluidsWithNeighbors, id: str, _method: str, _args_json: str, _at: world.PluginTick, _terrain: world.Terrain,
+        _physics: world.Physics, _poses: world.Poses,
+    ) -> Result<world.PluginRows, str> { .Err("inactive plugin ${id}") }
+
+    fn command(
+        mut s: FluidsWithNeighbors, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<str, str> {
+        if id == "fluids" && std.mem.replace(mut s.fluids, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<FluidsWithNeighbors> = Sim {}
+            let answer = world.tell_plugin(plugin, mut own, method, args_json, at, terrain, s, mut physics, mut poses)
+            s.fluids = .Some(move own)
+            return answer
+        }
+        .Err("inactive plugin ${id}")
+    }
+}
+
+priv fn make_world_project(game: str, scene: str) -> world.Project needs { std.test.Asserts } {
+    let texts = world.ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", scene.clone())
+    let _ = texts.scripts.insert("game", "")
+    let reading = world.read_project(texts)
+    std.test.assert_eq("project read issues", reading.issues.len(), 0u64)
+    reading.project.clone_project()
+}
+
+priv fn ask_fluids(run: world.Run<world.StillModule, OneFluids>, method: str, args: str) -> Result<str, str> {
+    let play = run.state.play
+    let at = world.PluginTick.at(run.state.tick, 41u32, play.water_y)
+    world.PluginSet.query(run.plugins, "fluids", method, args, at, play.terrain, play.physics, play.poses)
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+priv const DORMANT_GAME: str = r#"{"schema":1,"id":"dry","name":"Dry","scene":"main","seed":41,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{}}"#
+priv const DISABLED_GAME: str = r#"{"schema":1,"id":"dry","name":"Dry","scene":"main","seed":41,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"fluids":false}}"#
+priv const EMPTY_SCENE: str = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,1,0],"fov":50}}}]}"#
+
+test "world_plugin: dormant and explicitly disabled projects cost zero and stay inactive" {
+    let plugin: Sim<OneFluids> = Sim {}
+    let p_none = make_world_project(DORMANT_GAME, EMPTY_SCENE)
+    assert !world.WorldPlugin.is_active(plugin, p_none)
+    let .Ok(run0) = world.Run.start_with(p_none, "", world.StillModule.new(), OneFluids.new(), 41u32) else { assert false; return }
+    assert run0.plugins.fluids is .None
+    assert run0.step_n(3u32) is .Ok(_)
+
+    let p_off = make_world_project(DISABLED_GAME, EMPTY_SCENE)
+    assert !world.WorldPlugin.is_active(plugin, p_off)
+    let .Ok(run1) = world.Run.start_with(p_off, "", world.StillModule.new(), OneFluids.new(), 41u32) else { assert false; return }
+    assert run1.plugins.fluids is .None
+}
+
+test "world_plugin: campfire preset runs in world.Run, publishes thermal lights, seeks and restores bit-exact" {
+    let game_json = "{\"schema\":1,\"id\":\"camp\",\"name\":\"Camp\",\"scene\":\"main\",\"seed\":41,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{\"waterY\":-10},\"terrain\":{\"form\":\"flat\",\"elevation\":0},\"play\":{\"state\":{},\"controls\":{\"move\":false}},\"pluginConfigs\":{\"fluids\":${PRESET_CAMPFIRE_JSON}}}"
+    let proj = make_world_project(game_json, EMPTY_SCENE)
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), OneFluids.new(), 41u32) else { assert false; return }
+    assert run.plugins.fluids is .Some(_)
+
+    assert run.step_n(15u32) is .Ok(_)
+    let d15 = run.digest()
+
+    // Snapshot matches Rust f51dca77f campfire tick-15 digest!
+    let .Some(st15) = run.plugins.fluids else { assert false; return }
+    let snap15 = pe_plugin.PluginState.snapshot(st15)
+    assert snap15.len() == 5717u64
+    assert pe_plugin.PluginState.digest(st15.fluids) == "11e5b08020d30ab7de3dd1fd9c237b9c1a890096ae5685ac0291b2bc2ac538cc"
+
+    // Step to tick 60 (past ramp-up) -> live thermal blackbody light publishes through world.PluginServices.collect_lights!
+    assert run.step_n(45u32) is .Ok(_)
+    let d60 = run.digest()
+    let lights = Vec.new<pe_plugin.PluginLight>()
+    world.PluginServices.collect_lights(run.plugins, mut lights)
+    assert lights.len() == 1u64
+    assert lights[0u64].lumens > 1.0f32
+
+    // Rewind via seek to tick 15, restore SimState from bytes, call PluginSet.refresh, and replay bit-exact to tick 60!
+    assert run.seek(15u32) == .Ok(d15.clone())
+    let fresh = SimState { fluids: FluidsState.default() }
+    pe_plugin.PluginState.restore(mut fresh, snap15.view_of())?
+    run.plugins.fluids = .Some(move fresh)
+    assert world.PluginSet.refresh(mut run.plugins, run.state.play.terrain, run.state.play.physics, run.state.play.poses) is .Ok(())
+    assert run.step_n(45u32) is .Ok(_)
+    std.test.assert_eq("restored tick 60 digest", run.digest(), d60)
+}
+
+test "world_plugin: entity components interact with live world.Terrain, moving Physics Body and Poses" {
+    let game_json = r#"{"schema":1,"id":"basin","name":"Basin","scene":"main","seed":99,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":5,"brushes":[{"center":[3,0],"radius":3,"core":0.4,"add":3}]},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{}}"#
+    let scene_json = r#"{"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"camera","components":{"Transform":{"translation":[0,8,12]},"Camera":{"target":[0,5,0],"fov":50}}},
+        {"id":"pool","name":"pool","components":{"Transform":{"translation":[-2,1,0]},"PluginData":{"fluids.Domain":{"region":1,"solver":3,"size":[14,2,4],"resolution":[28,1,8],"initialVolume":14,"terrain":true}}}},
+        {"id":"spigot","name":"spigot","components":{"Transform":{"translation":[-6,0.5,0]},"PluginData":{"fluids.Emitter":{"region":1,"id":10,"flowM3s":0.5,"velocity":[1,0,0]}}}},
+        {"id":"barge","name":"barge","components":{"Transform":{"translation":[-4,0.8,0]},"Body":{"kind":"kinematic","shape":{"type":"box","halfExtents":[0.6,0.5,0.6]},"velocity":[4,0,0]},"PluginData":{"fluids.Collider":{"region":1,"id":20,"shape":3}}}},
+        {"id":"buoy","name":"buoy","components":{"Transform":{"translation":[-6,0.2,0]},"PluginData":{"fluids.Watcher":{"region":1,"id":30,"half":[0.5,0.25,0.5],"enter":0.2,"exit":0.05}}}},
+        {"id":"fan","name":"fan","components":{"Transform":{"translation":[-5,0.5,0]},"PluginData":{"fluids.Field":{"region":1,"id":40,"kind":5,"half":[2,2,2],"vector":[1,0,0],"strength":2}}}}
+    ]}"#
+    let proj = make_world_project(game_json, scene_json)
+    let plugin: Sim<OneFluids> = Sim {}
+    assert world.WorldPlugin.is_active(plugin, proj)
+
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), OneFluids.new(), 99u32) else { assert false; return }
+    let .Some(s0) = run.plugins.fluids else { assert false; return }
+    assert s0.fluids.regions.len() == 1u64
+    // Domain sits on flat elevation 5 + local y=1 => center.y == 6.0
+    assert approx_f32(s0.fluids.regions[0u64].domain.center[1u64], 6.0f32, 1.0e-4f32)
+    // Shape=3 collider extracted exact Body halfExtents [0.6, 0.5, 0.6]
+    assert s0.fluids.regions[0u64].colliders.len() == 1u64
+    assert s0.fluids.regions[0u64].colliders[0u64].geo.shape == 1u32
+    assert approx_f32(s0.fluids.regions[0u64].colliders[0u64].geo.half[0u64], 0.6f32, 1.0e-5f32)
+    let initial_col_x = s0.fluids.regions[0u64].colliders[0u64].geo.center[0u64]
+
+    // Step 30 ticks (0.5 s): kinematic barge body moves +2.0 m in X and fluid collider tracks it!
+    assert run.step_n(30u32) is .Ok(_)
+    let .Some(s30) = run.plugins.fluids else { assert false; return }
+    let moved_col_x = s30.fluids.regions[0u64].colliders[0u64].geo.center[0u64]
+    assert moved_col_x > initial_col_x + 1.5f32
+
+    // Brushed terrain hill at x=3 stays dry while low basin at x=-6 is wet!
+    let .Ok(low_s) = ask_fluids(run, "sample", r#"{"region":1,"point":[-6,5.1,0.25]}"#) else { assert false; return }
+    let .Ok(high_s) = ask_fluids(run, "sample", r#"{"region":1,"point":[3,6,0.25]}"#) else { assert false; return }
+    let low = parse_json_str(low_s)?
+    let high = parse_json_str(high_s)?
+    assert approx_f64(j_f64(low, "bedY"), 5.0, 1.0e-4) && j_bool(low, "wet")
+    assert j_f64(high, "bedY") > 7.0 && approx_f64(j_f64(high, "depthM"), 0.0, 1.0e-5)
+
+    // Watcher recorded real immersion
+    let .Ok(cont_s) = ask_fluids(run, "contact", r#"{"region":1,"id":30}"#) else { assert false; return }
+    let cont = parse_json_str(cont_s)?
+    assert j_bool(cont, "found") && j_f64(cont, "fraction") > 0.0
+}
+
+test "world_plugin: live sibling Atmosphere wind and Ocean water couple into fluids boundaries" {
+    let game_json = r#"{"schema":1,"id":"coupled","name":"Coupled","scene":"main","seed":19,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"fluids":{}}}"#
+    let proj = make_world_project(game_json, EMPTY_SCENE)
+    let neighbors = FluidsWithNeighbors.new([8.0f32, 0.0f32, -2.0f32], 0.65f32, [1.4f32, 0.0f32, -0.3f32])
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), neighbors, 19u32) else { assert false; return }
+
+    // Create a gas3d region (unset boundary -> auto-couples Atmosphere wind) and a shallow region (provider=4 -> Ocean water)
+    assert run.state.play.wish_plugin("world", "g", "fluids", "create", r#"{"region":1,"solver":2,"size":[4,4,4],"resolution":[4,4,4],"center":[0,2,0],"initialConcentration":0.8,"initialHeat":0.5,"openFaces":3,"maxSubsteps":2}"#) is .Ok(_)
+    assert run.state.play.wish_plugin("world", "w", "fluids", "create", r#"{"region":2,"solver":3,"size":[4,2,4],"resolution":[4,1,4],"center":[10,1,0],"initialVolume":2,"openFaces":1}"#) is .Ok(_)
+    assert run.state.play.wish_plugin("world", "b", "fluids", "boundary", r#"{"region":2,"face":0,"provider":4,"stamp":0}"#) is .Ok(_)
+    assert run.step_n(4u32) is .Ok(_)
+
+    let .Some(st) = run.plugins.fluids else { assert false; return }
+    // Region 1 coupled Atmosphere wind [8, 0, -2]
+    assert st.fluids.regions[0u64].boundary.provider == 2u32
+    assert approx_f32(st.fluids.regions[0u64].boundary.wind[0u64], 8.0f32, 1.0e-5f32)
+    assert approx_f32(st.fluids.regions[0u64].boundary.wind[2u64], -2.0f32, 1.0e-5f32)
+    // Region 2 coupled Ocean water height=0.65, velocity=[1.4, 0, -0.3]
+    assert st.fluids.regions[1u64].boundary.provider == 4u32
+    assert approx_f32(st.fluids.regions[1u64].boundary.height, 0.65f32, 1.0e-5f32)
+    assert approx_f32(st.fluids.regions[1u64].boundary.velocity[0u64], 1.4f32, 1.0e-5f32)
+}
+
+test "world_plugin: script commands, queries, shift_frame, validation issues, and all 29 method schemas" {
+    // 1. All 29 WorldPlugin methods have valid JSON schemas (15 commands + 14 queries)
+    let methods = fluids_methods()
+    assert methods.len() == 29u64
+    let n_cmd: u64 = 0u64
+    let n_qry: u64 = 0u64
+    for i in 0u64..methods.len() {
+        assert (try std.json.Value.parse(methods[i].args_json)).is_ok()
+        assert (try std.json.Value.parse(methods[i].result_json)).is_ok()
+        if methods[i].command { n_cmd += 1u64 } else { n_qry += 1u64 }
+    }
+    assert n_cmd == 15u64 && n_qry == 14u64
+
+    // 2. Live script command + query + query-vs-command error diagnostics + shift_frame
+    let game_json = r#"{"schema":1,"id":"talk","name":"Talk","scene":"main","seed":41,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"fluids":{}}}"#
+    let proj = make_world_project(game_json, EMPTY_SCENE)
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), OneFluids.new(), 41u32) else { assert false; return }
+
+    assert run.state.play.wish_plugin("world", "c1", "fluids", "create", r#"{"region":1,"solver":2,"mode":3,"size":[4,4,4],"resolution":[4,4,4],"center":[2,2,0],"initialConcentration":0.7,"initialHeat":0.9,"maxSubsteps":2}"#) is .Ok(_)
+    assert run.state.play.wish_plugin("world", "r1", "fluids", "radiator", r#"{"region":1,"enabled":true,"ambientK":300,"fullHeatK":2100,"emissivity":0.85}"#) is .Ok(_)
+    assert run.step() is .Ok(_)
+
+    let ans_c1 = run.state.play.plugin_answer("world", "c1") ?? ""
+    let ans_r1 = run.state.play.plugin_answer("world", "r1") ?? ""
+    assert j_bool(parse_json_str(ans_c1)?, "accepted")
+    assert j_bool(parse_json_str(ans_r1)?, "accepted")
+    assert run.step_n(2u32) is .Ok(_)
+
+    // Command queried as query -> explicit message; query issued as command -> explicit message
+    assert ask_fluids(run, "create", "{}") is .Err(msg) && msg.contains("is a command")
+    assert ask_fluids(run, "bogus", "{}") is .Err(msg2) && msg2.contains("bogus")
+    let at = world.PluginTick.at(run.state.tick, 41u32, run.state.play.water_y)
+    let bad_cmd = world.PluginSet.command(mut run.plugins, "fluids", "volume", "{}", at, run.state.play.terrain, mut run.state.play.physics, mut run.state.play.poses)
+    assert bad_cmd is .Err(msg3) && msg3.contains("is a query, not a command")
+
+    // Floating-origin shift_frame moves domain + thermal light identically
+    let .Ok(pre_raw) = ask_fluids(run, "sample", r#"{"region":1,"point":[2,2,0]}"#) else { assert false; return }
+    let pre_s = parse_json_str(pre_raw)?
+    let pre_lights = Vec.new<pe_plugin.PluginLight>()
+    world.PluginServices.collect_lights(run.plugins, mut pre_lights)
+    assert pre_lights.len() == 1u64
+    let plugin: Sim<OneFluids> = Sim {}
+    if std.mem.replace(mut run.plugins.fluids, Option<SimState>.None) is .Some(taken) {
+        let own = move taken
+        world.WorldPlugin.shift_frame(plugin, mut own, [100.0f32, -5.0f32, 40.0f32])?
+        run.plugins.fluids = .Some(move own)
+    }
+    let .Ok(post_raw) = ask_fluids(run, "sample", r#"{"region":1,"point":[102,-3,40]}"#) else { assert false; return }
+    let post_s = parse_json_str(post_raw)?
+    assert approx_f64(j_f64(pre_s, "density"), j_f64(post_s, "density"), 1.0e-4)
+    let post_lights = Vec.new<pe_plugin.PluginLight>()
+    world.PluginServices.collect_lights(run.plugins, mut post_lights)
+    assert post_lights.len() == 1u64
+    assert approx_f32(post_lights[0u64].position.x, pre_lights[0u64].position.x + 100.0f32, 1.0e-3f32)
+
+    // 3. validate_project catches bad targets and invalid entity components with exact paths
+    let bad_game = r#"{"schema":1,"id":"bad","name":"Bad","scene":"main","seed":1,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"fluids":{"regions":[{"id":"r","solver":"shallow","material":"water","size":[4,2,4],"resolution":[4,1,4],"emitters":[{"id":"e","target":"ghost","flowM3s":1}]}]}}}"#
+    let bad_scene = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,1,0],"fov":50}}},{"id":"w","name":"w","components":{"Transform":{"translation":[0,0,0]},"PluginData":{"fluids.Watcher":{"region":1,"enter":0.2,"exit":0.5}}}}]}"#
+    let bad_proj = make_world_project(bad_game, bad_scene)
+    let issues = world.WorldPlugin.validate_project(plugin, bad_proj)
+    assert issues.len() == 2u64
+    assert issues[0u64].path == "game.pluginConfigs.fluids.regions[0].emitters[0].target"
+    assert issues[1u64].path == "scene.entities.w.components.PluginData.fluids.Watcher"
+}

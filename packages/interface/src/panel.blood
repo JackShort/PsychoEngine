@@ -300,6 +300,17 @@ pub fn Panel.build(
         fail UiError.LimitExceeded("a view supports up to ${fmt_u64(MAX_PANELS)} world surfaces")
     }
     let spec = j_get(props, "surface")
+    match spec {
+        .Object { keys, .. } => {
+            for ki in 0u64..keys.len() {
+                let k = keys.get(ki)
+                if k != "origin" && k != "right" && k != "down" && k != "twoSided" && k != "ignore" && k != "mask" {
+                    fail UiError.Invalid("unknown surface field ${k}")
+                }
+            }
+        }
+        _ => fail UiError.Invalid("surface expects origin, right and down vectors")
+    }
     let origin = match parse_vec3_json(j_get(spec, "origin")) {
         .Some(v) => v
         .None => fail UiError.Invalid("surface expects origin, right and down vectors")
@@ -312,12 +323,30 @@ pub fn Panel.build(
         .Some(v) => v
         .None => fail UiError.Invalid("surface expects origin, right and down vectors")
     }
-    let two_sided = j_get_flag(spec, "twoSided")
-    let ignore = j_get_str(spec, "ignore")
-    if ignore is .Some(ig) {
-        if !valid_id(ig) { fail UiError.Invalid("surface.ignore must name one body") }
-    }
-    let mask = match j_get_u64(spec, "mask") { .Some(m) => m.to_u32(), .None => 0xffff_ffffu32 }
+    let two_sided = if j_has(spec, "twoSided") {
+        match j_get_bool(spec, "twoSided") {
+            .Some(b) => b
+            .None => fail UiError.Invalid("surface.twoSided must be a boolean")
+        }
+    } else { false }
+    let ignore: Option<str> = if j_has(spec, "ignore") && !(j_get(spec, "ignore") is .Null) {
+        match j_get_str(spec, "ignore") {
+            .Some(ig) => {
+                if !valid_id(ig) { fail UiError.Invalid("surface.ignore must name one body") }
+                .Some(ig)
+            }
+            .None => fail UiError.Invalid("surface.ignore must name one body")
+        }
+    } else { .None }
+    let mask = if j_has(spec, "mask") && !(j_get(spec, "mask") is .Null) {
+        match j_get_u64(spec, "mask") {
+            .Some(m) => {
+                if m > 0xffff_ffffu64 { fail UiError.Invalid("surface.mask must fit u32") }
+                m.to_u32()
+            }
+            .None => fail UiError.Invalid("surface.mask must be an unsigned integer")
+        }
+    } else { 0xffff_ffffu32 }
     if !origin.is_finite() || !right.is_finite() || !down.is_finite()
         || origin.abs().max_element() > 1.0e6f32
         || right.abs().max_element() > 1.0e6f32
@@ -484,6 +513,69 @@ pub fn Panel.uniform_rows(p: Panel) -> [[f32; 4]; 8] {
     packed
 }
 
+/// Inspection record matching `crates/interface/src/panel.rs::Panel::inspect`.
+pub fn Panel.inspect(p: Panel, b: Box2, transform: Affine2) -> std.json.Value {
+    let o = std.json.object()
+    o.push("visible", j_bool(p.hidden is .None))
+    if p.hidden is .Some(reason) { o.push("hidden", j_str(reason)) }
+    if p.depth is .Some(d) { o.push("depth", j_f32(d)) }
+    o.push("twoSided", j_bool(p.two_sided))
+    if p.corners(b, transform) is .Some(cs) {
+        let arr = Vec.with_capacity<std.json.Value>(4u64)
+        for i in 0u64..4u64 { arr.push(j_f32_arr2(cs[i])) }
+        o.push("corners", j_list(arr))
+    }
+    o.finish()
+}
+
+/// Parses a `Diegetic` JSON specification with defaults and `deny_unknown_fields`.
+pub fn Diegetic.from_json(v: std.json.Value) -> Diegetic fails { UiError } {
+    match v {
+        .Object { keys, .. } => {
+            for ki in 0u64..keys.len() {
+                let k = keys.get(ki)
+                if k != "space" && k != "center" && k != "orientation" && k != "width" && k != "height"
+                    && k != "curvatureRadius" && k != "segments" && k != "depth" && k != "twoSided" && k != "floorOffset"
+                {
+                    fail UiError.Invalid("unknown diegetic panel field ${k}")
+                }
+            }
+        }
+        _ => fail UiError.Invalid("diegetic panel config must be an object")
+    }
+    let d = Diegetic.planar([0.0f32, 0.0f32, -1.5f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32], 1.6f32, 0.9f32)
+    d.space = j_get_str(v, "space") ?? "world"
+    if j_has(v, "center") {
+        let c = match parse_vec3_json(j_get(v, "center")) { .Some(vc) => vc, .None => fail UiError.Invalid("invalid diegetic center") }
+        d.center = c.to_array()
+    }
+    if j_has(v, "orientation") {
+        match j_get(v, "orientation") {
+            .List { items } => {
+                if items.len() != 4u64 { fail UiError.Invalid("invalid diegetic orientation") }
+                let q0 = match items.get(0u64).as_f64() { .Some(x) => x.to_f32(), .None => fail UiError.Invalid("invalid diegetic orientation") }
+                let q1 = match items.get(1u64).as_f64() { .Some(x) => x.to_f32(), .None => fail UiError.Invalid("invalid diegetic orientation") }
+                let q2 = match items.get(2u64).as_f64() { .Some(x) => x.to_f32(), .None => fail UiError.Invalid("invalid diegetic orientation") }
+                let q3 = match items.get(3u64).as_f64() { .Some(x) => x.to_f32(), .None => fail UiError.Invalid("invalid diegetic orientation") }
+                d.orientation = [q0, q1, q2, q3]
+            }
+            _ => fail UiError.Invalid("invalid diegetic orientation")
+        }
+    }
+    if j_get_f64(v, "width") is .Some(w) { d.width = w.to_f32() }
+    if j_get_f64(v, "height") is .Some(h) { d.height = h.to_f32() }
+    if j_get_f64(v, "curvatureRadius") is .Some(cr) { d.curvature_radius = cr.to_f32() }
+    if j_get_u64(v, "segments") is .Some(s) {
+        if s > 255u64 { fail UiError.Invalid("diegetic segments out of range") }
+        d.segments = s.to_u8()
+    }
+    d.depth = j_get_str(v, "depth") ?? "always"
+    d.two_sided = j_get_bool(v, "twoSided") ?? true
+    if j_get_f64(v, "floorOffset") is .Some(fo) { d.floor_offset = fo.to_f32() }
+    d.validate()?
+    d
+}
+
 // ---------------------------------------------------------------------------
 // Diegetic Surface (Planar or Curved Cylindrical Multi-Strip XR Panel)
 // ---------------------------------------------------------------------------
@@ -565,6 +657,11 @@ pub fn DiegeticSurface.any_visible(ds: DiegeticSurface) -> bool {
         if ds.strips[i].hidden is .None { return true }
     }
     false
+}
+
+pub fn DiegeticSurface.primary(ds: DiegeticSurface) -> Option<Panel> {
+    if ds.strips.len() == 0u64 { return .None }
+    .Some(ds.strips[ds.strips.len() / 2u64].clone_panel())
 }
 
 /// Exact 3D ray intersection against the planar or curved cylindrical headset panel.

@@ -1,0 +1,178 @@
+/// Compare the outlines in the actual camera frame. Pixel distances
+/// become lengths on the plane through the camera target.
+namespace pe_modeler
+
+@derive(Copy)
+priv struct EdgeMiss {
+    distance: f64
+    at: DVec2
+    photo: bool
+}
+
+priv fn reference_shot(model:kernel.Model,r:std.json.Value,photo:Picture)->PreviewShot fails {pe_plugin.PluginError} {
+    let v=Fields.new()
+    let camera=r.get_view("camera")
+    if camera is .Some(c) {
+        for key in ["view","azimuth","elevation"] {
+            if r.get_view(key) is .Some(_) {fail bad_view(key,"Leave `$key` out with an explicit camera.")}
+        }
+        photo_fields(c,"The camera","camera_field",["eye","target","fov","roll","aspect"])?
+        let own=photo.width.to_f64()/photo.height.to_f64()
+        let requested=f64_arg(c,"aspect",own)
+        if !(std.f64.abs(requested/own-1.0)<=0.01) {
+            fail bad_view("aspect","Use the photograph that the camera was found from, or find the camera of this one with model.camera.")
+        }
+        let long=std.num.max(photo.width,photo.height)
+        let scale=std.num.clamp(long,64u32,768u32).to_f64()/long.to_f64()
+        let size=[std.num.max(64u32,kernel.round(photo.width.to_f64()*scale).to_u32()),std.num.max(64u32,kernel.round(photo.height.to_f64()*scale).to_u32())]
+        v.put("size",size)
+        for key in ["eye","target","fov","roll"] {if c.get_view(key) is .Some(x) {v.raw(key,x.encode())}}
+    } else {
+        v.put("view",text_arg(r,"view") ?? "front")
+        for key in ["azimuth","elevation"] {if r.get_view(key) is .Some(x) {v.raw(key,x.encode())}}
+    }
+    if r.get_view("pose") is .Some(pose) {v.raw("pose",pose.encode())}
+    let shot=parse_shot(model,std.json.Value.parse(v.text()) catch {_=>fail bad_photo("Invalid reference.","Check its view.")})?
+    if camera is .Some(_) {shot.label="model"}
+    move shot
+}
+
+fn reference_silhouette(model:kernel.Model,shot:PreviewShot,w:u32,h:u32)->PhotoMask {
+    let s=shot.clone()
+    s.pass="silhouette"
+    let black=render_model_tile(model,s,w,h,[])
+    PhotoMask {width:w.to_u64(),height:h.to_u64(),fill:[black.rgba[i*4]<128u8 for i in 0..(black.rgba.len()/4)]}
+}
+
+priv fn reference_distances(from:[DVec2],to:[DVec2])->Vec<f64> {
+    kernel.check.each(from.len(),64,|i:u64|->f64 {
+        let least=kernel.INFINITY
+        for q in to {
+            let d=from[i]-q
+            least=kernel.min(least,d.dot(d))
+            if least==0.0 {break}
+        }
+        std.f64.sqrt(least)
+    })
+}
+
+priv fn reference_error(mut answer:Fields,model:kernel.Model,shot:PreviewShot,photo:Picture,ours:PhotoMask,theirs:PhotoMask,mine:[DVec2],yours:[DVec2]) {
+    answer.put("overlap",photo_round(ours.overlap(theirs),1000.0))
+    if yours.is_empty() {return}
+    let w=ours.width.to_f64()
+    let h=ours.height.to_f64()
+    let eye=shot.custom_eye ?? DVec3.ZERO
+    let target=shot.custom_target ?? DVec3.ZERO
+    let pixels=photo.height.to_f64()/h
+    let tangent=pe_math.libm_tan(kernel.radians(shot.fov_deg)*0.5)
+    let metres=2.0*(eye-target).length()*tangent/h
+    let around=shot.clone()
+    around.fov_deg=2.0*kernel.degrees(pe_math.libm_atan(2.0*tangent))
+    let wide=reference_silhouette(model,around,ours.width.to_u32()*2,ours.height.to_u32()*2)
+    let edge=wide.edge(DVec2.new(w,h)*0.5)
+    let there=reference_distances(yours,edge)
+    let here=reference_distances(mine,yours)
+    let misses:Vec<EdgeMiss>=[]
+    let sum=0.0
+    for i in 0..there.len() {
+        let d=if std.f64.is_finite(there[i]) {there[i]} else {kernel.max(w,h)}
+        sum+=d
+        if d>1.5 {misses.push(EdgeMiss {distance:d,at:yours[i],photo:true})}
+    }
+    for i in 0..here.len() {
+        let q=mine[i]
+        let d=kernel.min(here[i],kernel.min(kernel.min(q.x,q.y),kernel.min(w-q.x,h-q.y)))
+        sum+=d
+        if d>1.5 {misses.push(EdgeMiss {distance:d,at:q,photo:false})}
+    }
+    let mean=sum/(there.len()+here.len()).to_f64()
+    answer.raw("outline","{\"off\":${photo_round(mean*pixels,100.0)},\"metres\":${photo_round(mean*metres,1.0e5)}}")
+    misses.sort_by(|a:EdgeMiss,b:EdgeMiss|->Ordering {if a.distance>b.distance {.Less} else if a.distance<b.distance {.Greater} else {.Equal}})
+    let chosen:Vec<EdgeMiss>=[]
+    let worst:Vec<str>=[]
+    for m in misses {
+        let near=for old in chosen {if (old.at-m.at).length()<=kernel.max(w*0.12,old.distance) {break true}} else {false}
+        if near {continue}
+        chosen.push(m)
+        let i=m.at.y.to_u64()*ours.width+m.at.x.to_u64()
+        let inside=if m.photo {ours.fill[i]} else {!theirs.fill[i]}
+        let row=Fields.new()
+        row.put("pixel",[kernel.round(m.at.x/w*photo.width.to_f64()),kernel.round(m.at.y/h*photo.height.to_f64())])
+        row.put("off",photo_round(m.distance*pixels,10.0));row.put("metres",photo_round(m.distance*metres,1.0e4))
+        row.put("model",if inside {"too much"} else {"too little"})
+        worst.push(row.text())
+        if chosen.len()==3 {break}
+    }
+    answer.raw("worst","[${std.text.join(worst,",")}]")
+}
+
+priv fn reference_ink(mut pic:Picture,edge:[DVec2],color:[u8;3]) {
+    for q in edge {
+        let i=(q.y.to_u64()*pic.width.to_u64()+q.x.to_u64())*4
+        for k in 0..3u64 {pic.rgba[i+k]=color[k]}
+    }
+}
+
+priv fn reference_camera(model:kernel.Model,shot:PreviewShot,photo:Picture,look:Picture)->(str,Picture) {
+    let w=look.width
+    let h=look.height
+    let small=photo.resized(w,h)
+    let ours=reference_silhouette(model,shot,w,h)
+    let found=find_photo_mask(small,.Some(ours.clone()))
+    let area=ours.count()
+    let answer=Fields.new()
+    let hints:Vec<str>=[]
+    answer.put("view","camera")
+    let mine=ours.edge(DVec2.ZERO)
+    let yours:Vec<DVec2>=[]
+    if found is .Some(mask) {yours=mask.edge(DVec2.ZERO)}
+    if area==0 {
+        hints.push("The model is not in the frame at all. Check that `target` lies in the middle of the picture and the model's front is at -Z.")
+    } else if found is .Some(theirs) {
+        reference_error(mut answer,model,shot,photo,ours,theirs,mine,yours)
+    } else {
+        hints.push("The photograph has no even background, so there is no outline to score. Compare the two in the picture that is half and half.")
+    }
+    let half=small.clone()
+    for i in 0..half.rgba.len() {half.rgba[i]=((small.rgba[i].to_u32()+look.rgba[i].to_u32())/2).to_u8()}
+    reference_ink(mut half,yours,[240,130,20])
+    reference_ink(mut half,mine,[40,110,230])
+    let tiles:Vec<Picture>=[move small,look.clone(),move half]
+    if found is .Some(theirs) {
+        let lap=Picture.blank(w,h,[255,255,255,255])
+        for i in 0..ours.fill.len() {
+            let color=lapped(ours.fill[i],theirs.fill[i])
+            for k in 0..4u64 {lap.rgba[i*4+k]=color[k]}
+        }
+        tiles.push(move lap)
+        answer.put("picture","photograph, model, both half and half with their outlines (orange the photograph's, blue the model's), outlines filled (orange is missing, blue is extra)")
+    } else {answer.put("picture","photograph, model, both half and half with the model's outline")}
+    answer.put("hints",hints)
+    let cols=if tiles.len()==4 && w*2>=h {2u64} else {tiles.len()}
+    let rows=tiles.len()/cols
+    let sheet=Picture.blank(w*cols.to_u32(),h*rows.to_u32(),[255,255,255,255])
+    for i in 0..tiles.len() {sheet.place((i%cols).to_u32()*w,(i/cols).to_u32()*h,tiles[i])}
+    (answer.text(),move sheet)
+}
+
+fn compare_reference(
+    mut ctx:pe_plugin.AuthorCtx,id:str,model:kernel.Model,quality:Quality,r:std.json.Value,
+    style:PictureStyle,use_player:bool,mut out:Fields,mut previews:Vec<str>,mut thumbs:Vec<str>,
+) fails {pe_plugin.PluginError} {
+    photo_fields(r,"A reference","reference_field",["path","artifact","camera","view","azimuth","elevation","pose"])?
+    let photo=read_photo(mut ctx,r)?
+    let shot=reference_shot(model,r,photo)?
+    let moved=shot.moved(model)?
+    let (answer,sheet)=if shot.size is .Some(wh) {
+        let sheet:Option<Picture> = if use_player && style.look!="quick" {
+            .Some(draw_requested(mut ctx,id,model,quality,[shot.clone()],style,[],mut out)?)
+        } else {.None}
+        let look=if sheet is .Some(pic) && pic.width==wh[0] && pic.height==wh[1] {pic.clone()}
+            else if moved is .Some(m) {render_model_tile(m,shot,wh[0],wh[1],[])}
+            else {render_model_tile(model,shot,wh[0],wh[1],[])}
+        if moved is .Some(m) {reference_camera(m,shot,photo,look)} else {reference_camera(model,shot,photo,look)}
+    } else if moved is .Some(m) {reference_shape(m,shot,photo)?} else {reference_shape(model,shot,photo)?}
+    let (_,path,thumb)=keep_preview_picture(mut ctx,sheet,"reference")
+    previews.push(path);thumbs.push(thumb)
+    out.raw("reference",answer)
+}

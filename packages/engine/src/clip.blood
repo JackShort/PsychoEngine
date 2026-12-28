@@ -1,5 +1,8 @@
-/// Shared video-clip and 48 kHz stereo PCM WAV encoding/validation utilities + real MP4
-/// assembly pipeline (`ffmpeg` / `swiftc` `clip/mp4.swift`) matching `crates/engine/src/clip.rs`.
+/// Shared video-clip and 48 kHz stereo PCM WAV encoding/validation utilities + full 1:1 host
+/// delivery encoder (`ffmpeg` + `ffprobe` MP4/WebM with BT.709 color, Lanczos downscaling,
+/// percent-escaped frame paths, `audio_match` waveform cross-correlation, `ENGINE_FFMPEG` /
+/// `ENGINE_FFPROBE` overrides, and macOS AVFoundation `clip/mp4.swift`) matching
+/// `crates/engine/src/clip.rs`.
 namespace engine
 
 // ---------------------------------------------------------------------------
@@ -198,7 +201,6 @@ pub fn encode_rgba_png(img: RgbaImage) -> Result<Vec<u8>, EngineFault> {
         return .Err(EngineFault.new("invalid_image", "PNG RGBA buffer length mismatch"))
     }
 
-    // Build raw filtered scanlines (filter type 0 = None per row)
     let row_bytes = img.width.to_u64() * 4u64
     let raw = Vec.with_capacity<u8>((row_bytes + 1u64) * img.height.to_u64())
     for y in 0u32..img.height {
@@ -207,10 +209,9 @@ pub fn encode_rgba_png(img: RgbaImage) -> Result<Vec<u8>, EngineFault> {
         raw.push_bytes(img.rgba.view_of()[row_start..(row_start + row_bytes)])
     }
 
-    // Wrap raw scanlines in RFC 1950 zlib stream with uncompressed deflate stored blocks (max 65535 B each)
     let z = Vec.with_capacity<u8>(raw.len() + 64u64)
-    z.push(0x78u8) // CMF: deflate, 32K window
-    z.push(0x01u8) // FLG: no dict, check bits (0x7801 % 31 == 0)
+    z.push(0x78u8)
+    z.push(0x01u8)
 
     let pos: u64 = 0u64
     let n = raw.len()
@@ -243,11 +244,11 @@ pub fn encode_rgba_png(img: RgbaImage) -> Result<Vec<u8>, EngineFault> {
     let ihdr = Vec.with_capacity<u8>(13u64)
     clip_push_u32_be(mut ihdr, img.width)
     clip_push_u32_be(mut ihdr, img.height)
-    ihdr.push(8u8) // bit depth
-    ihdr.push(6u8) // RGBA
-    ihdr.push(0u8) // compression
-    ihdr.push(0u8) // filter
-    ihdr.push(0u8) // interlace
+    ihdr.push(8u8)
+    ihdr.push(6u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
     png_push_chunk(mut out, b"IHDR", ihdr.view_of())
     png_push_chunk(mut out, b"IDAT", z.view_of())
     let empty_end: [u8; 0] = []
@@ -268,8 +269,698 @@ pub fn clip_frame_filename(index: u32) -> str {
     out.into_str_lossy()
 }
 
+/// Formats the FFmpeg image2 input pattern for numbered PNG frames, escaping any `%` in `dir`
+/// as `%%` so FFmpeg does not misread folder names as sequence specifiers (`clip.rs::frame_pattern`).
+pub fn clip_frame_pattern(dir: str, subdir: str) -> str {
+    let escaped_dir = dir.replace("%", "%%")
+    let trimmed_dir = if escaped_dir.ends_with("/") { escaped_dir[0u64..(escaped_dir.len() - 1u64)].clone() } else { escaped_dir }
+    if subdir.is_empty() {
+        "${trimmed_dir}/%06d.png"
+    } else {
+        let escaped_sub = subdir.replace("%", "%%")
+        "${trimmed_dir}/${escaped_sub}/%06d.png"
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Real MP4 Clip Assembly (`ffmpeg` + optional `swiftc` `clip/mp4.swift`)
+// Encoder Binary Discovery & Container Artifact Verification
+// ---------------------------------------------------------------------------
+
+priv fn clip_fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn missing_encoder_fault(label: str, program: str) -> EngineFault {
+    let install_hint = if label == "ffmpeg" || label == "ffprobe" {
+        ". Install FFmpeg, which has both ffmpeg and ffprobe, so that PATH finds them, or name the programs in ENGINE_FFMPEG and ENGINE_FFPROBE"
+    } else {
+        ""
+    }
+    EngineFault.new(
+        "missing_encoder",
+        "${label} is unavailable, because ${program} did not start${install_hint}. Master files are intact",
+    )
+}
+
+/// Resolves the `ffmpeg` binary path honoring `ENGINE_FFMPEG` / `PE_FFMPEG_BIN` env overrides.
+/// When an override env var is explicitly set, returns `.Some(override)` only if it exists on disk.
+pub fn discover_ffmpeg_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let env_keys: [str; 2] = ["ENGINE_FFMPEG", "PE_FFMPEG_BIN"]
+    for k in 0u64..2u64 {
+        if std.sys.Env.var(env_keys[k]) is .Some(custom) && custom.len() > 0u64 {
+            return if clip_fs_exists(custom) { .Some(custom) } else { .None }
+        }
+    }
+    let preferred: [str; 3] = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]
+    for i in 0u64..3u64 {
+        if clip_fs_exists(preferred[i]) { return .Some(preferred[i].clone()) }
+    }
+    std.sys.which("ffmpeg", std.sys.WhichMode.AllowScripts)
+}
+
+/// Resolves the `ffprobe` binary path honoring `ENGINE_FFPROBE` env override.
+pub fn discover_ffprobe_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("ENGINE_FFPROBE") is .Some(custom) && custom.len() > 0u64 {
+        return if clip_fs_exists(custom) { .Some(custom) } else { .None }
+    }
+    let preferred: [str; 3] = ["/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe", "/usr/bin/ffprobe"]
+    for i in 0u64..3u64 {
+        if clip_fs_exists(preferred[i]) { return .Some(preferred[i].clone()) }
+    }
+    std.sys.which("ffprobe", std.sys.WhichMode.AllowScripts)
+}
+
+pub fn discover_swiftc_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let preferred: [str; 2] = ["/usr/bin/swiftc", "/opt/homebrew/bin/swiftc"]
+    for i in 0u64..2u64 {
+        if clip_fs_exists(preferred[i]) { return .Some(preferred[i].clone()) }
+    }
+    std.sys.which("swiftc", std.sys.WhichMode.AllowScripts)
+}
+
+pub fn discover_swift_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let preferred: [str; 2] = ["/usr/bin/swift", "/opt/homebrew/bin/swift"]
+    for i in 0u64..2u64 {
+        if clip_fs_exists(preferred[i]) { return .Some(preferred[i].clone()) }
+    }
+    std.sys.which("swift", std.sys.WhichMode.AllowScripts)
+}
+
+priv fn resolve_ffmpeg_or_fault() -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("ENGINE_FFMPEG") is .Some(custom) && custom.len() > 0u64 {
+        if !clip_fs_exists(custom) { return .Err(missing_encoder_fault("ffmpeg", custom)) }
+        return .Ok(custom)
+    }
+    if std.sys.Env.var("PE_FFMPEG_BIN") is .Some(custom) && custom.len() > 0u64 {
+        if !clip_fs_exists(custom) { return .Err(missing_encoder_fault("ffmpeg", custom)) }
+        return .Ok(custom)
+    }
+    match discover_ffmpeg_bin() {
+        .Some(p) => .Ok(p)
+        .None => .Err(missing_encoder_fault("ffmpeg", "ffmpeg"))
+    }
+}
+
+priv fn resolve_ffprobe_or_fault() -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("ENGINE_FFPROBE") is .Some(custom) && custom.len() > 0u64 {
+        if !clip_fs_exists(custom) { return .Err(missing_encoder_fault("ffprobe", custom)) }
+        return .Ok(custom)
+    }
+    match discover_ffprobe_bin() {
+        .Some(p) => .Ok(p)
+        .None => .Err(missing_encoder_fault("ffprobe", "ffprobe"))
+    }
+}
+
+/// Verifies an encoded `.mp4` starts with a valid ISO BMFF `ftyp` box and returns its digests.
+pub fn verify_mp4_artifact(path: str) -> Result<(u64, str, str), EngineFault> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return .Err(EngineFault.new("clip_missing", "encoded MP4 missing at '${path}'"))
+    }
+    let v = raw.view_of()
+    if v.len() < 32u64 || v[4u64] != 102u8 || v[5u64] != 116u8 || v[6u64] != 121u8 || v[7u64] != 112u8 {
+        return .Err(EngineFault.new("clip_invalid", "encoded MP4 at '${path}' lacks valid ISO BMFF ftyp header"))
+    }
+    .Ok((v.len(), pe_codec.digest(v), pe_codec.sha256(v)))
+}
+
+/// Verifies an encoded `.webm` starts with a valid EBML/Matroska header (`1A 45 DF A3`) and returns its digests.
+pub fn verify_webm_artifact(path: str) -> Result<(u64, str, str), EngineFault> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return .Err(EngineFault.new("clip_missing", "encoded WebM missing at '${path}'"))
+    }
+    let v = raw.view_of()
+    if v.len() < 32u64 || v[0u64] != 0x1Au8 || v[1u64] != 0x45u8 || v[2u64] != 0xDFu8 || v[3u64] != 0xA3u8 {
+        return .Err(EngineFault.new("clip_invalid", "encoded WebM at '${path}' lacks valid EBML header"))
+    }
+    .Ok((v.len(), pe_codec.digest(v), pe_codec.sha256(v)))
+}
+
+// ---------------------------------------------------------------------------
+// Full 1:1 Host Clip Delivery Encoder (`clip.rs::encode_clip` + `external`)
+// ---------------------------------------------------------------------------
+
+/// Specification for encoding and verifying a delivery video clip (`mp4` or `webm`)
+/// matching `crates/engine/src/clip.rs::ClipSpec`.
+pub struct ClipSpec {
+    pub input_dir: str
+    /// Relative folder beneath `input_dir` holding `%06d.png` frames (default `"png"`, or `""` for root).
+    pub frames_subdir: str = "png"
+    /// `"mp4"` or `"webm"`.
+    pub format: str
+    /// Optional explicit adapter (`"ffmpeg"` or `"avfoundation"`); `.None` selects host default.
+    pub adapter: Option<str> = .None
+    pub width: u32
+    pub height: u32
+    pub source_width: u32
+    pub source_height: u32
+    pub frames: u64
+    pub start: u32
+    /// Rational frame rate `[num, den]`, e.g. `[24, 1]` or `[60, 1]`.
+    pub fps: [u32; 2]
+    /// Expected stereo 48 kHz sample count in `input_dir/mix.wav`, or `.None` for video-only.
+    pub audio_samples: Option<u64> = .None
+    /// Optional explicit scratch directory; when `.None`, creates and cleans a temporary work folder.
+    pub work_dir: Option<str> = .None
+    /// Optional path to `mp4.swift` for macOS AVFoundation encoding.
+    pub swift_adapter_path: Option<str> = .None
+}
+
+/// Verified delivery clip result matching `crates/engine/src/clip.rs::encode_clip` JSON report.
+pub struct ClipDeliveryResult {
+    pub format: str
+    pub adapter: str
+    pub output_path: str
+    pub bytes: u64
+    pub blake3: str
+    pub sha256: str
+    pub video_codec: str
+    pub audio_codec: Option<str>
+    pub width: u32
+    pub height: u32
+    pub decoded_frames: u64
+    pub fps: [u32; 2]
+    pub seconds: f64
+    pub sample_rate: Option<u32>
+    pub channels: Option<u32>
+    pub decoded_samples: Option<u64>
+    pub colors: str
+    pub waveform: Option<WaveformReport>
+    pub probe_json: Option<str>
+    pub report_json: str
+    pub verified: bool
+}
+
+pub fn ClipDeliveryResult.to_json(r: ClipDeliveryResult) -> str {
+    r.report_json.clone()
+}
+
+priv fn invoke_clip_cmd(
+    cmd: std.sys.Command,
+    label: str,
+    program: str,
+    stdin_text: Option<str>,
+) -> Result<str, EngineFault> needs { std.sys.Process } {
+    if stdin_text is .Some(payload) {
+        let child = std.sys.spawn_stdin(cmd) catch {
+            std.sys.IoError { .. } => return .Err(missing_encoder_fault(label, program))
+        }
+        let sb: [u8] = payload
+        if (try child.write_all(sb)).is_err() {
+            child.abort()
+            return .Err(EngineFault.new("clip_encode_failed", "${label} failed writing settings. Master files are intact"))
+        }
+        let out = child.close() catch {
+            std.sys.IoError { .. } => return .Err(EngineFault.new("clip_encode_failed", "${label} failed waiting for exit. Master files are intact"))
+        }
+        match out.status {
+            std.sys.Exit.Code { code: 0u8 } => .Ok(out.stdout)
+            _ => {
+                let combined = "${out.stdout} ${out.stderr}".trim()
+                let clipped = combined[0u64..std.text.floor_char_boundary(combined, 3000u64)].clone()
+                .Err(EngineFault.new("clip_encode_failed", "${label} failed. Master files are intact. ${clipped}"))
+            }
+        }
+    } else {
+        let out = std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { .. } => return .Err(missing_encoder_fault(label, program))
+        }
+        match out.status {
+            std.sys.Exit.Code { code: 0u8 } => .Ok(out.stdout)
+            _ => {
+                let combined = "${out.stdout} ${out.stderr}".trim()
+                let clipped = combined[0u64..std.text.floor_char_boundary(combined, 3000u64)].clone()
+                .Err(EngineFault.new("clip_encode_failed", "${label} failed. Master files are intact. ${clipped}"))
+            }
+        }
+    }
+}
+
+priv fn clip_parse_u64_field(v: std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) {
+        .Some(.Number { value }) => (try std.num.parse_u64(value.text)).ok()
+        .Some(.Str { value }) => (try std.num.parse_u64(value.trim())).ok()
+        _ => .None
+    }
+}
+
+priv fn clip_parse_f64_field(v: std.json.Value, key: str) -> Option<f64> {
+    match v.get_view(key) {
+        .Some(.Number { value }) => (try std.num.parse_f64(value.text)).ok()
+        .Some(.Str { value }) => (try std.num.parse_f64(value.trim())).ok()
+        _ => .None
+    }
+}
+
+priv fn clip_abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn clip_move_file(src: str, dest: str) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    if rsplit_once_byte(dest, 47u8) is .Some((par, _)) {
+        if (try std.sys.Fs.make_dir_all(par)).is_err() {
+            return .Err(EngineFault.new("io_error", "failed creating delivery directory '${par}'. Master files are intact"))
+        }
+    }
+    if (try std.sys.Fs.rename(src, dest)).is_ok() {
+        return .Ok(())
+    }
+    let bytes = std.sys.Fs.read(src) catch {
+        std.sys.IoError { .. } => return .Err(EngineFault.new("clip_missing", "missing delivery output '${src}'. Master files are intact"))
+    }
+    if (try std.sys.Fs.write(dest, bytes)).is_err() {
+        return .Err(EngineFault.new("io_error", "'${dest}' cannot be replaced. Master files are intact"))
+    }
+    let _ = try std.sys.Fs.remove(src)
+    .Ok(())
+}
+
+priv fn encode_delivery_with_ffmpeg(
+    work: str,
+    spec: ClipSpec,
+) -> Result<(std.json.Value, str, Option<str>, u64, u32, u32, f64, Option<u64>, Option<str>), EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let ffmpeg = resolve_ffmpeg_or_fault()?
+    let ffprobe = resolve_ffprobe_or_fault()?
+    let has_audio = spec.audio_samples is .Some(_)
+
+    // 1. Preflight `ffprobe -version`
+    let pre = std.sys.command(ffprobe)
+    std.sys.arg(mut pre, "-version")
+    std.sys.timeout(mut pre, 30_000_000_000u64)
+    let _ = invoke_clip_cmd(pre, "ffprobe", ffprobe, .None)?
+
+    // 2. Verify required video + audio encoders exist in this ffmpeg build
+    let caps = std.sys.command(ffmpeg)
+    std.sys.arg(mut caps, "-hide_banner")
+    std.sys.arg(mut caps, "-encoders")
+    std.sys.timeout(mut caps, 30_000_000_000u64)
+    let codecs = invoke_clip_cmd(caps, "ffmpeg", ffmpeg, .None)?
+    let (video_codec, audio_codec) = if spec.format == "mp4" { ("libx264", "aac") } else { ("libvpx-vp9", "libopus") }
+    if !codecs.contains(video_codec) || (has_audio && !codecs.contains(audio_codec)) {
+        return .Err(EngineFault.new(
+            "missing_encoder",
+            "ffmpeg build lacks ${video_codec} or ${audio_codec}. Master files are intact",
+        ))
+    }
+
+    // 3. Encode MP4 (H.264/AAC) or WebM (VP9/Opus) with BT.709 color + Lanczos scale + percent-escaped path
+    let p = spec.fps[0u64]
+    let q = spec.fps[1u64]
+    let movie = "${work}/delivery.${spec.format}"
+    let cmd = std.sys.command(ffmpeg)
+    std.sys.arg(mut cmd, "-nostdin")
+    std.sys.arg(mut cmd, "-hide_banner")
+    std.sys.arg(mut cmd, "-v")
+    std.sys.arg(mut cmd, "error")
+    std.sys.arg(mut cmd, "-n")
+    std.sys.arg(mut cmd, "-framerate")
+    std.sys.arg(mut cmd, "${p}/${q}")
+    std.sys.arg(mut cmd, "-start_number")
+    std.sys.arg(mut cmd, "${spec.start}")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, clip_frame_pattern(spec.input_dir, spec.frames_subdir))
+    if has_audio {
+        std.sys.arg(mut cmd, "-i")
+        std.sys.arg(mut cmd, "${spec.input_dir}/mix.wav")
+        std.sys.arg(mut cmd, "-c:a")
+        std.sys.arg(mut cmd, audio_codec)
+        std.sys.arg(mut cmd, "-ar")
+        std.sys.arg(mut cmd, "48000")
+        std.sys.arg(mut cmd, "-b:a")
+        std.sys.arg(mut cmd, "192k")
+    }
+    std.sys.arg(mut cmd, "-frames:v")
+    std.sys.arg(mut cmd, "${spec.frames}")
+    std.sys.arg(mut cmd, "-c:v")
+    std.sys.arg(mut cmd, video_codec)
+    std.sys.arg(mut cmd, "-pix_fmt")
+    std.sys.arg(mut cmd, "yuv420p")
+    std.sys.arg(mut cmd, "-vf")
+    std.sys.arg(mut cmd, "scale=${spec.width}:${spec.height}:flags=lanczos:out_color_matrix=bt709:out_range=tv")
+    std.sys.arg(mut cmd, "-color_primaries")
+    std.sys.arg(mut cmd, "bt709")
+    std.sys.arg(mut cmd, "-colorspace")
+    std.sys.arg(mut cmd, "bt709")
+    std.sys.arg(mut cmd, "-color_trc")
+    std.sys.arg(mut cmd, "iec61966-2-1")
+    std.sys.arg(mut cmd, "-color_range")
+    std.sys.arg(mut cmd, "tv")
+    if spec.format == "mp4" {
+        std.sys.arg(mut cmd, "-crf")
+        std.sys.arg(mut cmd, "16")
+        std.sys.arg(mut cmd, "-preset")
+        std.sys.arg(mut cmd, "medium")
+        std.sys.arg(mut cmd, "-movflags")
+        std.sys.arg(mut cmd, "+faststart")
+    } else {
+        std.sys.arg(mut cmd, "-crf")
+        std.sys.arg(mut cmd, "19")
+        std.sys.arg(mut cmd, "-b:v")
+        std.sys.arg(mut cmd, "0")
+        std.sys.arg(mut cmd, "-row-mt")
+        std.sys.arg(mut cmd, "1")
+    }
+    std.sys.arg(mut cmd, movie)
+    std.sys.timeout(mut cmd, 300_000_000_000u64)
+    let _ = invoke_clip_cmd(cmd, "ffmpeg", ffmpeg, .None)?
+
+    // 4. Probe encoded file via `ffprobe -count_frames`
+    let probe = std.sys.command(ffprobe)
+    std.sys.arg(mut probe, "-v")
+    std.sys.arg(mut probe, "error")
+    std.sys.arg(mut probe, "-count_frames")
+    std.sys.arg(mut probe, "-show_entries")
+    std.sys.arg(mut probe, "stream=width,height,codec_name,codec_type,nb_read_frames,channels,sample_rate,duration:format=duration")
+    std.sys.arg(mut probe, "-of")
+    std.sys.arg(mut probe, "json")
+    std.sys.arg(mut probe, movie)
+    std.sys.timeout(mut probe, 60_000_000_000u64)
+    let probe_text = invoke_clip_cmd(probe, "ffprobe", ffprobe, .None)?
+    let probe_val = parse_json_obj(probe_text)?
+    let .Some(.List { items: streams }) = probe_val.get_view("streams") else {
+        return .Err(EngineFault.new("clip_invalid", "no encoded streams"))
+    }
+    let video_stream: Option<std.json.Value> = .None
+    let audio_stream: Option<std.json.Value> = .None
+    for i in 0u64..streams.len() {
+        let ct = j_opt_str(streams[i], "codec_type") ?? ""
+        if ct == "video" && video_stream is .None { video_stream = .Some(streams[i].clone()) }
+        if ct == "audio" && audio_stream is .None { audio_stream = .Some(streams[i].clone()) }
+    }
+    let .Some(vs) = move video_stream else {
+        return .Err(EngineFault.new("clip_invalid", "video missing"))
+    }
+    let decoded_frames = match clip_parse_u64_field(vs, "nb_read_frames") {
+        .Some(n) => n
+        .None => return .Err(EngineFault.new("clip_invalid", "missing nb_read_frames in ffprobe report"))
+    }
+    let vw = (clip_parse_u64_field(vs, "width") ?? 0u64).to_u32()
+    let vh = (clip_parse_u64_field(vs, "height") ?? 0u64).to_u32()
+    if decoded_frames != spec.frames || vw != spec.width || vh != spec.height {
+        return .Err(EngineFault.new("clip_invalid", "bad decoded frame count or extent"))
+    }
+    let seconds = match probe_val.get_view("format") {
+        .Some(fmt_obj) => clip_parse_f64_field(fmt_obj.to_owned(), "duration") ?? 0.0
+        .None => 0.0
+    }
+
+    // 5. Decode audio back to raw stereo PCM16 for sample-count and waveform verification
+    let decoded_samples: Option<u64> = .None
+    if has_audio {
+        let .Some(as_v) = move audio_stream else {
+            return .Err(EngineFault.new("clip_invalid", "audio missing"))
+        }
+        let sr = clip_parse_u64_field(as_v, "sample_rate") ?? 0u64
+        let ch = clip_parse_u64_field(as_v, "channels") ?? 0u64
+        if sr != 48000u64 || ch != 2u64 {
+            return .Err(EngineFault.new("clip_invalid", "bad audio layout"))
+        }
+        let decoded_raw = "${work}/decoded.raw"
+        let dec = std.sys.command(ffmpeg)
+        std.sys.arg(mut dec, "-nostdin")
+        std.sys.arg(mut dec, "-hide_banner")
+        std.sys.arg(mut dec, "-v")
+        std.sys.arg(mut dec, "error")
+        std.sys.arg(mut dec, "-n")
+        std.sys.arg(mut dec, "-i")
+        std.sys.arg(mut dec, movie)
+        std.sys.arg(mut dec, "-map")
+        std.sys.arg(mut dec, "0:a:0")
+        std.sys.arg(mut dec, "-vn")
+        std.sys.arg(mut dec, "-acodec")
+        std.sys.arg(mut dec, "pcm_s16le")
+        std.sys.arg(mut dec, "-ar")
+        std.sys.arg(mut dec, "48000")
+        std.sys.arg(mut dec, "-ac")
+        std.sys.arg(mut dec, "2")
+        std.sys.arg(mut dec, "-f")
+        std.sys.arg(mut dec, "s16le")
+        std.sys.arg(mut dec, decoded_raw)
+        std.sys.timeout(mut dec, 120_000_000_000u64)
+        let _ = invoke_clip_cmd(dec, "ffmpeg audio decoder", ffmpeg, .None)?
+        let stat = std.sys.Fs.stat(decoded_raw) catch {
+            std.sys.IoError { .. } => return .Err(EngineFault.new("clip_io", "missing decoded audio PCM"))
+        }
+        decoded_samples = .Some(stat.len / 4u64)
+    }
+
+    let report = empty_object()
+    set_member(mut report, "format", text_value(spec.format))
+    set_member(mut report, "adapter", text_value("ffmpeg"))
+    set_member(mut report, "decoded", std.json.Value.from_u64(decoded_frames))
+    set_member(mut report, "video", text_value(video_codec))
+    if has_audio {
+        set_member(mut report, "audio", text_value(audio_codec))
+        set_member(mut report, "sampleRate", std.json.Value.from_u64(48000u64))
+        set_member(mut report, "channels", std.json.Value.from_u64(2u64))
+        set_member(mut report, "delayCompensation", text_value("FFmpeg demux and PCM decode"))
+        if decoded_samples is .Some(ds) {
+            set_member(mut report, "samples", std.json.Value.from_u64(ds))
+        }
+    }
+    set_member(mut report, "width", std.json.Value.from_u64(vw.to_u64()))
+    set_member(mut report, "height", std.json.Value.from_u64(vh.to_u64()))
+    set_member(mut report, "seconds", std.json.Value.parse("${seconds}") catch { _ => std.json.Value.from_u64(0u64) })
+    set_member(mut report, "colors", text_value("BT.709 primaries, sRGB transfer, limited YUV"))
+    set_member(mut report, "probe", move probe_val)
+
+    .Ok((
+        move report,
+        video_codec.clone(),
+        if has_audio { .Some(audio_codec.clone()) } else { .None },
+        decoded_frames,
+        vw,
+        vh,
+        seconds,
+        decoded_samples,
+        .Some(probe_text),
+    ))
+}
+
+priv fn encode_delivery_with_avfoundation(
+    work: str,
+    spec: ClipSpec,
+) -> Result<(std.json.Value, str, Option<str>, u64, u32, u32, f64, Option<u64>, Option<str>), EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.os.target_os() != 1u8 {
+        return .Err(EngineFault.new("missing_encoder", "AVFoundation is only available on macOS. Master files are intact"))
+    }
+    if spec.format != "mp4" {
+        return .Err(EngineFault.new("invalid_request", "the AVFoundation adapter supports MP4"))
+    }
+    let swift_bin = match discover_swift_bin() {
+        .Some(s) => s
+        .None => return .Err(missing_encoder_fault("AVFoundation", "/usr/bin/swift"))
+    }
+    let swift_src = match spec.swift_adapter_path {
+        .Some(p) => p.clone()
+        .None => "packages/engine/src/clip/mp4.swift"
+    }
+    if !clip_fs_exists(swift_src) {
+        return .Err(missing_encoder_fault("AVFoundation", swift_src))
+    }
+    let abs_src = std.sys.Fs.resolve(swift_src) catch { std.sys.IoError { .. } => swift_src.clone() }
+    let frames_path = if spec.frames_subdir.is_empty() { spec.input_dir.clone() } else { "${spec.input_dir}/${spec.frames_subdir}" }
+    let abs_frames = std.sys.Fs.resolve(frames_path) catch { std.sys.IoError { .. } => frames_path.clone() }
+    let has_audio = spec.audio_samples is .Some(_)
+    let samples = spec.audio_samples ?? 0u64
+    let settings_json = "{\"frames\":${spec.frames},\"start\":${spec.start},\"width\":${spec.width},\"height\":${spec.height},\"sourceWidth\":${spec.source_width},\"sourceHeight\":${spec.source_height},\"fps\":[${spec.fps[0u64]},${spec.fps[1u64]}],\"audio\":${if has_audio { "true" } else { "false" }},\"samples\":${samples}}"
+
+    let cmd = std.sys.command(swift_bin)
+    std.sys.in_dir(mut cmd, work)
+    std.sys.arg(mut cmd, "-swift-version")
+    std.sys.arg(mut cmd, "5")
+    std.sys.arg(mut cmd, "-suppress-warnings")
+    std.sys.arg(mut cmd, "-module-cache-path")
+    std.sys.arg(mut cmd, "${work}/modules")
+    std.sys.arg(mut cmd, abs_src)
+    std.sys.arg(mut cmd, abs_frames)
+    if has_audio {
+        let wav_path = "${spec.input_dir}/mix.wav"
+        let abs_wav = std.sys.Fs.resolve(wav_path) catch { std.sys.IoError { .. } => wav_path }
+        std.sys.arg(mut cmd, abs_wav)
+    }
+    std.sys.timeout(mut cmd, 300_000_000_000u64)
+
+    let raw_out = invoke_clip_cmd(cmd, "AVFoundation", swift_bin, .Some(settings_json))?
+    let report = parse_json_obj(raw_out)?
+    if !j_opt_bool(report, "ok", false) {
+        return .Err(EngineFault.new("clip_encode_failed", "AVFoundation rejected video. Master files are intact"))
+    }
+    let decoded_frames = clip_parse_u64_field(report, "decoded") ?? 0u64
+    let vw = (clip_parse_u64_field(report, "width") ?? 0u64).to_u32()
+    let vh = (clip_parse_u64_field(report, "height") ?? 0u64).to_u32()
+    let seconds = clip_parse_f64_field(report, "seconds") ?? 0.0
+    let decoded_samples: Option<u64> = if has_audio { clip_parse_u64_field(report, "samples") } else { .None }
+    .Ok((
+        move report,
+        "H.264",
+        if has_audio { .Some("AAC") } else { .None },
+        decoded_frames,
+        vw,
+        vh,
+        seconds,
+        decoded_samples,
+        .None,
+    ))
+}
+
+/// Full 1:1 host delivery encoder matching `crates/engine/src/clip.rs::encode_clip`.
+/// Encodes MP4 (`libx264`+`aac` or macOS AVFoundation `mp4.swift`) or WebM (`libvpx-vp9`+`libopus`),
+/// probes video/audio streams, cross-correlates the decoded audio waveform against `mix.wav`,
+/// and atomically delivers the verified clip to `dest_path`.
+pub fn encode_clip_delivery(
+    spec: ClipSpec,
+    dest_path: str,
+) -> Result<ClipDeliveryResult, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if spec.format != "webm" && spec.format != "mp4" {
+        return .Err(EngineFault.new("invalid_request", "choose webm or mp4"))
+    }
+    if spec.frames < 2u64 {
+        return .Err(EngineFault.new("invalid_request", "video clip requires at least 2 frames"))
+    }
+    if spec.width < 64u32 || spec.height < 64u32 || spec.source_width < 64u32 || spec.source_height < 64u32 {
+        return .Err(EngineFault.new("invalid_request", "video dimensions must be at least 64x64"))
+    }
+    if spec.format == "mp4" && ((spec.width % 2u32) != 0u32 || (spec.height % 2u32) != 0u32) {
+        return .Err(EngineFault.new("invalid_request", "mp4 encoding requires even width and height"))
+    }
+    let p = spec.fps[0u64]
+    let q = spec.fps[1u64]
+    if p == 0u32 || q == 0u32 {
+        return .Err(EngineFault.new("invalid_request", "invalid video frame rate"))
+    }
+
+    let has_audio = spec.audio_samples is .Some(_)
+    let expected_samples = spec.audio_samples ?? 0u64
+    if has_audio {
+        let wav_path = "${spec.input_dir}/mix.wav"
+        let wav_bytes = std.sys.Fs.read(wav_path) catch {
+            std.sys.IoError { .. } => return .Err(EngineFault.new("clip_missing", "missing mix.wav for audio encoding"))
+        }
+        validate_wav_48k_stereo(wav_bytes.view_of(), expected_samples)?
+    }
+
+    let adapter = match spec.adapter {
+        .Some(a) => a.clone()
+        .None => {
+            if spec.format == "webm" {
+                "ffmpeg"
+            } else if std.os.target_os() == 1u8
+                && (std.sys.Env.var("ENGINE_FFMPEG") is .None)
+                && discover_ffmpeg_bin() is .None
+                && discover_swift_bin() is .Some(_)
+            {
+                "avfoundation"
+            } else {
+                "ffmpeg"
+            }
+        }
+    }
+    if adapter != "ffmpeg" && adapter != "avfoundation" {
+        return .Err(EngineFault.new(
+            "invalid_request",
+            "unsupported encoder '${adapter}'. Choose avfoundation on macOS or ffmpeg. Master files are intact",
+        ))
+    }
+
+    let own_work = spec.work_dir is .None
+    let work = match spec.work_dir {
+        .Some(w) => w.clone()
+        .None => {
+            let tag = pe_codec.digest_str("${dest_path}:${spec.input_dir}:${spec.format}:${spec.frames}")
+            "/tmp/pe-clip-work-${tag[0u64..16u64]}"
+        }
+    }
+    if own_work { let _ = try std.sys.Fs.remove_tree(work) }
+    if (try std.sys.Fs.make_dir_all(work)).is_err() {
+        return .Err(EngineFault.new("io_error", "failed creating clip work directory '${work}'. Master files are intact"))
+    }
+    defer {
+        if own_work { let _ = try std.sys.Fs.remove_tree(work) }
+    }
+
+    let (report, video_codec, audio_codec, decoded_frames, vw, vh, seconds, decoded_samples, probe_json) = if adapter == "avfoundation" {
+        encode_delivery_with_avfoundation(work, spec)?
+    } else {
+        encode_delivery_with_ffmpeg(work, spec)?
+    }
+
+    if decoded_frames != spec.frames || vw != spec.width || vh != spec.height {
+        return .Err(EngineFault.new("clip_invalid", "delivery decoder rejected frame count or extent"))
+    }
+    let frame_seconds = q.to_f64() / p.to_f64()
+    let expected_duration = spec.frames.to_f64() * frame_seconds
+    if std.f64.abs(seconds - expected_duration) > frame_seconds {
+        return .Err(EngineFault.new("clip_invalid", "encoded duration mismatch"))
+    }
+
+    let waveform: Option<WaveformReport> = .None
+    if has_audio {
+        let .Some(dec_s) = decoded_samples else {
+            return .Err(EngineFault.new("clip_invalid", "missing delivery sample count"))
+        }
+        let tol_f = 48000.0 * frame_seconds
+        let tol_u64 = std.f64.ceil(tol_f).to_u64()
+        if clip_abs_diff_u64(dec_s, expected_samples) > tol_u64 {
+            return .Err(EngineFault.new("clip_audio_mismatch", "decoded audio drift exceeds one video frame"))
+        }
+        let wf = compare_waveforms(
+            "${spec.input_dir}/mix.wav",
+            "${work}/decoded.raw",
+            expected_samples,
+            dec_s,
+            tol_u64.to_u32(),
+        )?
+        set_member(mut report, "waveform", object_value(wf.to_json()))
+        waveform = .Some(move wf)
+    }
+
+    let src_movie = "${work}/delivery.${spec.format}"
+    let (bytes, b3, s256) = if spec.format == "mp4" {
+        verify_mp4_artifact(src_movie)?
+    } else {
+        verify_webm_artifact(src_movie)?
+    }
+    clip_move_file(src_movie, dest_path)?
+
+    let fps_arr = Vec.with_capacity<std.json.Value>(2u64)
+    fps_arr.push(std.json.Value.from_u64(p.to_u64()))
+    fps_arr.push(std.json.Value.from_u64(q.to_u64()))
+    set_member(mut report, "fps", list_value(move fps_arr))
+    set_member(mut report, "verified", std.json.Value.Bool { value: true })
+    set_member(mut report, "bytes", std.json.Value.from_u64(bytes))
+    set_member(mut report, "blake3", text_value(b3))
+    set_member(mut report, "sha256", text_value(s256))
+    let colors = j_opt_str(report, "colors") ?? "BT.709 primaries, sRGB transfer, limited YUV"
+    let report_json = std.json.encode<std.json.Value>(report)
+
+    .Ok(ClipDeliveryResult {
+        format: spec.format.clone()
+        adapter
+        output_path: dest_path.clone()
+        bytes
+        blake3: b3
+        sha256: s256
+        video_codec
+        audio_codec
+        width: vw
+        height: vh
+        decoded_frames
+        fps: spec.fps
+        seconds
+        sample_rate: if has_audio { .Some(48000u32) } else { .None }
+        channels: if has_audio { .Some(2u32) } else { .None }
+        decoded_samples
+        colors
+        waveform: move waveform
+        probe_json
+        report_json
+        verified: true
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Legacy Direct MP4 Assembly API (`ClipEncodeOptions` / `encode_clip_mp4`)
 // ---------------------------------------------------------------------------
 
 pub struct ClipEncodeOptions {
@@ -318,71 +1009,17 @@ pub fn ClipEncodeResult.to_json(r: ClipEncodeResult) -> str {
     jb.into_str()
 }
 
-pub fn discover_ffmpeg_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let env_keys: [str; 2] = ["ENGINE_FFMPEG", "PE_FFMPEG_BIN"]
-    for k in 0u64..2u64 {
-        if std.sys.Env.var(env_keys[k]) is .Some(custom) {
-            if custom.len() > 0u64 && (std.sys.Fs.exists(custom) catch { std.sys.IoError { .. } => false }) {
-                return .Some(custom)
-            }
-        }
-    }
-    let preferred: [str; 3] = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]
-    for i in 0u64..3u64 {
-        if (std.sys.Fs.exists(preferred[i]) catch { std.sys.IoError { .. } => false }) {
-            return .Some(preferred[i].clone())
-        }
-    }
-    std.sys.which("ffmpeg", std.sys.WhichMode.AllowScripts)
-}
-
-pub fn discover_ffprobe_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var("ENGINE_FFPROBE") is .Some(custom) {
-        if custom.len() > 0u64 && (std.sys.Fs.exists(custom) catch { std.sys.IoError { .. } => false }) {
-            return .Some(custom)
-        }
-    }
-    let preferred: [str; 3] = ["/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe", "/usr/bin/ffprobe"]
-    for i in 0u64..3u64 {
-        if (std.sys.Fs.exists(preferred[i]) catch { std.sys.IoError { .. } => false }) {
-            return .Some(preferred[i].clone())
-        }
-    }
-    std.sys.which("ffprobe", std.sys.WhichMode.AllowScripts)
-}
-
-pub fn discover_swiftc_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let preferred: [str; 2] = ["/usr/bin/swiftc", "/opt/homebrew/bin/swiftc"]
-    for i in 0u64..2u64 {
-        if (std.sys.Fs.exists(preferred[i]) catch { std.sys.IoError { .. } => false }) {
-            return .Some(preferred[i].clone())
-        }
-    }
-    std.sys.which("swiftc", std.sys.WhichMode.AllowScripts)
-}
-
-/// Verifies an encoded `.mp4` starts with a valid ISO BMFF `ftyp` box and returns its digests.
-pub fn verify_mp4_artifact(path: str) -> Result<(u64, str, str), EngineFault> needs { std.sys.Fs } {
-    let raw = std.sys.Fs.read(path) catch {
-        std.sys.IoError { .. } => return .Err(EngineFault.new("clip_missing", "encoded MP4 missing at '${path}'"))
-    }
-    let v = raw.view_of()
-    if v.len() < 32u64 || v[4u64] != 102u8 || v[5u64] != 116u8 || v[6u64] != 121u8 || v[7u64] != 112u8 {
-        return .Err(EngineFault.new("clip_invalid", "encoded MP4 at '${path}' lacks valid ISO BMFF ftyp header"))
-    }
-    .Ok((v.len(), pe_codec.digest(v), pe_codec.sha256(v)))
-}
-
 priv fn encode_mp4_with_ffmpeg(
     ffmpeg_bin: str,
     opts: ClipEncodeOptions,
 ) -> Result<ClipEncodeResult, EngineFault> needs { std.sys.Fs, std.sys.Process } {
     if rsplit_once_byte(opts.output_mp4, 47u8) is .Some((par, _)) {
         if (try std.sys.Fs.make_dir_all(par)).is_err() {
-            return .Err(EngineFault.new("io_error", "failed creating MP4 parent dir '${par}'"))
+            return .Err(EngineFault.new("io_error", "failed creating MP4 parent dir '${par}'. Master files are intact"))
         }
     }
     let cmd = std.sys.command(ffmpeg_bin)
+    std.sys.arg(mut cmd, "-nostdin")
     std.sys.arg(mut cmd, "-y")
     std.sys.arg(mut cmd, "-hide_banner")
     std.sys.arg(mut cmd, "-loglevel")
@@ -392,21 +1029,41 @@ priv fn encode_mp4_with_ffmpeg(
     std.sys.arg(mut cmd, "-start_number")
     std.sys.arg(mut cmd, "${opts.start_index}")
     std.sys.arg(mut cmd, "-i")
-    std.sys.arg(mut cmd, "${opts.frames_dir}/%06d.png")
+    std.sys.arg(mut cmd, clip_frame_pattern(opts.frames_dir, ""))
     let has_audio = opts.wav_path is .Some(_)
     if opts.wav_path is .Some(wp) {
         std.sys.arg(mut cmd, "-i")
         std.sys.arg(mut cmd, wp)
     }
+    std.sys.arg(mut cmd, "-frames:v")
+    std.sys.arg(mut cmd, "${opts.frame_count}")
     std.sys.arg(mut cmd, "-c:v")
     std.sys.arg(mut cmd, "libx264")
     std.sys.arg(mut cmd, "-pix_fmt")
     std.sys.arg(mut cmd, "yuv420p")
+    if opts.width > 0u32 && opts.height > 0u32 {
+        std.sys.arg(mut cmd, "-vf")
+        std.sys.arg(mut cmd, "scale=${opts.width}:${opts.height}:flags=lanczos:out_color_matrix=bt709:out_range=tv")
+    }
+    std.sys.arg(mut cmd, "-color_primaries")
+    std.sys.arg(mut cmd, "bt709")
+    std.sys.arg(mut cmd, "-colorspace")
+    std.sys.arg(mut cmd, "bt709")
+    std.sys.arg(mut cmd, "-color_trc")
+    std.sys.arg(mut cmd, "iec61966-2-1")
+    std.sys.arg(mut cmd, "-color_range")
+    std.sys.arg(mut cmd, "tv")
+    std.sys.arg(mut cmd, "-crf")
+    std.sys.arg(mut cmd, "16")
+    std.sys.arg(mut cmd, "-preset")
+    std.sys.arg(mut cmd, "medium")
     std.sys.arg(mut cmd, "-movflags")
     std.sys.arg(mut cmd, "+faststart")
     if has_audio {
         std.sys.arg(mut cmd, "-c:a")
         std.sys.arg(mut cmd, "aac")
+        std.sys.arg(mut cmd, "-ar")
+        std.sys.arg(mut cmd, "48000")
         std.sys.arg(mut cmd, "-b:a")
         std.sys.arg(mut cmd, "192k")
         std.sys.arg(mut cmd, "-shortest")
@@ -415,16 +1072,16 @@ priv fn encode_mp4_with_ffmpeg(
     std.sys.timeout(mut cmd, 120_000_000_000u64)
 
     let out = std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { .. } => return .Err(EngineFault.new("clip_spawn", "failed to invoke ffmpeg at '${ffmpeg_bin}'"))
+        std.sys.IoError { .. } => return .Err(missing_encoder_fault("ffmpeg", ffmpeg_bin))
     }
     match out.status {
         std.sys.Exit.Code { code } => {
             if code != 0u8 {
                 let detail = out.stderr.trim()
-                return .Err(EngineFault.new("clip_encode_failed", if detail.len() > 0u64 { detail } else { "ffmpeg exited with code ${code}" }))
+                return .Err(EngineFault.new("clip_encode_failed", if detail.len() > 0u64 { "${detail}. Master files are intact" } else { "ffmpeg exited with code ${code}. Master files are intact" }))
             }
         }
-        _ => return .Err(EngineFault.new("clip_encode_failed", "ffmpeg terminated abnormally"))
+        _ => return .Err(EngineFault.new("clip_encode_failed", "ffmpeg terminated abnormally. Master files are intact"))
     }
 
     let (bytes, b3, s256) = verify_mp4_artifact(opts.output_mp4)?
@@ -450,7 +1107,7 @@ priv fn encode_mp4_with_swiftc(
         return .Err(EngineFault.new("io_error", "failed creating swift work dir '${work_dir}'"))
     }
     let bin_path = "${work_dir}/mp4_adapter"
-    if !(std.sys.Fs.exists(bin_path) catch { std.sys.IoError { .. } => false }) {
+    if !clip_fs_exists(bin_path) {
         let comp = std.sys.command(swiftc_bin)
         std.sys.arg(mut comp, "-O")
         std.sys.arg(mut comp, swift_src)
@@ -458,10 +1115,10 @@ priv fn encode_mp4_with_swiftc(
         std.sys.arg(mut comp, bin_path)
         std.sys.timeout(mut comp, 120_000_000_000u64)
         let cout = std.sys.Process.run_status(comp) catch {
-            std.sys.IoError { .. } => return .Err(EngineFault.new("clip_spawn", "failed invoking swiftc"))
+            std.sys.IoError { .. } => return .Err(missing_encoder_fault("AVFoundation", swiftc_bin))
         }
         if !(cout.status is std.sys.Exit.Code { code: 0u8 }) {
-            return .Err(EngineFault.new("clip_swiftc_failed", cout.stderr.trim()))
+            return .Err(EngineFault.new("clip_swiftc_failed", "${cout.stderr.trim()}. Master files are intact"))
         }
     }
 
@@ -488,29 +1145,29 @@ priv fn encode_mp4_with_swiftc(
     std.sys.timeout(mut run_cmd, 120_000_000_000u64)
 
     let child = std.sys.spawn_stdin(run_cmd) catch {
-        std.sys.IoError { .. } => return .Err(EngineFault.new("clip_spawn", "failed spawning swift mp4 adapter"))
+        std.sys.IoError { .. } => return .Err(EngineFault.new("clip_spawn", "failed spawning swift mp4 adapter. Master files are intact"))
     }
     let sb: [u8] = settings_json
     if (try child.write_all(sb)).is_err() {
         child.abort()
-        return .Err(EngineFault.new("clip_io", "failed writing settings to swift mp4 adapter"))
+        return .Err(EngineFault.new("clip_io", "failed writing settings to swift mp4 adapter. Master files are intact"))
     }
     let rout = child.close() catch {
-        std.sys.IoError { .. } => return .Err(EngineFault.new("clip_io", "failed waiting for swift mp4 adapter"))
+        std.sys.IoError { .. } => return .Err(EngineFault.new("clip_io", "failed waiting for swift mp4 adapter. Master files are intact"))
     }
     if !(rout.status is std.sys.Exit.Code { code: 0u8 }) {
-        return .Err(EngineFault.new("clip_encode_failed", rout.stderr.trim()))
+        return .Err(EngineFault.new("clip_encode_failed", "${rout.stderr.trim()}. Master files are intact"))
     }
 
     let delivered = "${work_dir}/delivery.mp4"
     let mp4_bytes = std.sys.Fs.read(delivered) catch {
-        std.sys.IoError { .. } => return .Err(EngineFault.new("clip_missing", "swift adapter did not emit delivery.mp4"))
+        std.sys.IoError { .. } => return .Err(EngineFault.new("clip_missing", "swift adapter did not emit delivery.mp4. Master files are intact"))
     }
     if rsplit_once_byte(opts.output_mp4, 47u8) is .Some((par, _)) {
         let _ = try std.sys.Fs.make_dir_all(par)
     }
     if (try std.sys.Fs.write(opts.output_mp4, mp4_bytes)).is_err() {
-        return .Err(EngineFault.new("io_error", "failed writing '${opts.output_mp4}'"))
+        return .Err(EngineFault.new("io_error", "failed writing '${opts.output_mp4}'. Master files are intact"))
     }
 
     let (bytes, b3, s256) = verify_mp4_artifact(opts.output_mp4)?
@@ -537,10 +1194,9 @@ pub fn encode_clip_mp4(opts: ClipEncodeOptions) -> Result<ClipEncodeResult, Engi
     }
     if opts.prefer_swift {
         if discover_swiftc_bin() is .Some(sc) {
-            if opts.swift_adapter_path is .Some(src) {
-                if (std.sys.Fs.exists(src) catch { std.sys.IoError { .. } => false }) {
-                    return encode_mp4_with_swiftc(sc, src, opts)
-                }
+            let src = opts.swift_adapter_path ?? "packages/engine/src/clip/mp4.swift"
+            if clip_fs_exists(src) {
+                return encode_mp4_with_swiftc(sc, src, opts)
             }
         }
     }
@@ -548,11 +1204,10 @@ pub fn encode_clip_mp4(opts: ClipEncodeOptions) -> Result<ClipEncodeResult, Engi
         return encode_mp4_with_ffmpeg(ff, opts)
     }
     if discover_swiftc_bin() is .Some(sc) {
-        if opts.swift_adapter_path is .Some(src) {
-            if (std.sys.Fs.exists(src) catch { std.sys.IoError { .. } => false }) {
-                return encode_mp4_with_swiftc(sc, src, opts)
-            }
+        let src = opts.swift_adapter_path ?? "packages/engine/src/clip/mp4.swift"
+        if clip_fs_exists(src) {
+            return encode_mp4_with_swiftc(sc, src, opts)
         }
     }
-    .Err(EngineFault.new("missing_encoder", "neither ffmpeg nor swiftc mp4 adapter is available"))
+    .Err(missing_encoder_fault("ffmpeg", std.sys.Env.var("ENGINE_FFMPEG") ?? "ffmpeg"))
 }

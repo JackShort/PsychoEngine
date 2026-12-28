@@ -59,11 +59,11 @@ def test(binary):
             first_schema=next(r for r in active["rows"] if r["name"]=="geometry.generate")
             assert first_schema["inputSchema"]==direct["geometry_generate"]["inputSchema"]
             assert not first_schema["permitted"] and active["grants"]==["read"]
-            via_ps=c("script.run",session=second,source="""
-              await call("toolset.load",{domains:ctx.input.domains,requestKey:"net"})
-              const catalog=await call("toolset.schemas")
-              return {names:catalog.loaded,api:catalog.declarations}
-            """,input={"domains":[alternate]},requestKey="two")["result"]
+            via_ps=c("script.run",session=second,source="""@deterministic
+pub fn run(_s: str, _i: str) -> Result<str, str> {
+    .Ok(r#"{"calls":[{"op":"toolset.load","args":{"domains":"$input.domains","requestKey":"net"}},{"op":"toolset.schemas","args":{}}],"return":{"names":"$calls.1.loaded","api":"$calls.1.declarations"}}"#)
+}
+""",input={"domains":[alternate]},requestKey="two")["result"]
             assert via_ps["names"]==[alternate] and alternate+"." in via_ps["api"]
             b=link.catalog(second)
             assert "geometry_generate" not in b and any(k.startswith(alternate+"_") for k in b)
@@ -77,7 +77,8 @@ def test(binary):
             assert reconnect.catalog()==b
             assert c("toolset.list",session=first)["loaded"]==[]
             # An older persisted catalog is the only simulated part of the test.
-            with closing(sqlite3.connect(project/".engine"/"journal.sqlite")) as db, db:
+            db_path = project/".engine"/"venom.sqlite" if (project/".engine"/"venom.sqlite").exists() else project/".engine"/"journal.sqlite"
+            with closing(sqlite3.connect(db_path)) as db, db:
                 db.execute("update toolsets set schema='v0',domains=? where session=?",(json.dumps([alternate,"retired"]),second))
             assert c("toolset.list",session=second)["stale"] is True
             fresh=reconnect.use("toolset.refresh",second,requestKey="version")

@@ -1,0 +1,47 @@
+/// Detailed timing is opt-in. The pacing controller still receives the
+/// sparse core samples after switching off, including after a device change.
+namespace pe_player_desktop
+
+test "native time queries switch between core and all named passes" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        let w = 256u32
+        let h = 144u32
+        let b = NativeGpuBackend.open_headless(w, h, .None)
+        defer { b.close() }
+        assert b.has_wgpu_native && b.wgpu_ctx != 0u64
+        let supported = (b.features & pe.ffi.wgpu.FEAT_TIMESTAMP_QUERY) != 0u32
+        assert b.measure_gpu(true) == supported
+        if !supported { return }
+        let game = world.Game.default("timers", "Timing")
+        let t = world.Terrain.default()
+        t.form = .Flat
+        t.water = .Dry
+        game.terrain = .Some(move t)
+        game.environment.vegetation = 0.0f32
+        let p = world.Project.new(move game, world.SceneData.new("main"))
+        let (pic, _) = project_picture(p, pe_render.Library.none(), w, h)
+        let (_, limits) = b.level(p)
+        let k = pe_render.Keeper.within(w, h, limits)
+        let air = pe_render.FirstAir.of(p, b.largest_binding(), false)
+        let painter = match gpu_pt_open_and_prime_painter(b.wgpu_ctx, mut k, pic, move air) {
+            .Ok(t) => move t
+            .Err(why) => { std.sys.Stdio.eprintln(why); assert false; return }
+        }
+        let detailed = 0u64
+        let core = 0u64
+        for i in 0u32..17u32 {
+            if i == 5u32 { assert b.measure_gpu(false) }
+            if i == 15u32 { assert b.measure_gpu(true) }
+            assert painter.next(mut k, pic, pe_render.Onset { jitter: false }) is .Ok(_)
+            assert send_and_wait(b.wgpu_ctx, mut k) is .Ok(_)
+            let rows = b.drain_gpu_timings()
+            for row in rows {
+                assert row.total_ms > 0.0f32
+                if row.parts_row.whole { detailed += 1u64 } else { core += 1u64 }
+            }
+        }
+        assert detailed >= 5u64 && detailed <= 8u64
+        assert core == 2u64
+    }
+}

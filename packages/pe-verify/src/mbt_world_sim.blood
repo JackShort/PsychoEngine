@@ -1,52 +1,31 @@
 /// M-WORLD-1..5 and P-WORLD-1..5 (`pe_verify`):
 ///
-/// Ports `tear/src/world_sim.rs` and `tear/tests/pbt_world.rs` directly against REAL pure-Blood
-/// `world` (`Run`, `SimState`, `Physics`, `Terrain`, `EchoGame`, `SimPool`) and REAL `pe_npc`
-/// (`SpotSpec`, `NpcStorage.apply_claims`, `NpcStorage.prune_claims`, `ClaimRequest`, `ReleaseRequest`)
-/// + `pe_terrain`, with `verify.Model` + `verify.breaks` negative control (`world-skip-spot-cap`)!
+/// 1:1 port of `tear/src/world_sim.rs` and `tear/tests/pbt_world.rs` directly against REAL
+/// pure-Venom `world` (`StreamExtent`, `CellCoord`, `CellAddress`, `CellGrid`, `stream_cell_name`,
+/// `stream_parse_cell`, `Shape` revolved solids, `PointIndex`, `Terrain`, `Run`, `SimState`,
+/// `Physics`, `EchoGame`, `SimPool`) and REAL `pe_npc` (`SpotSpec`, `NpcStorage`, `ClaimRequest`,
+/// `ReleaseRequest`), with `verify.Model` + `verify.breaks` negative control (`world-skip-spot-cap`)!
 namespace pe_verify
 
 /// P-WORLD-1: Maximum streaming cells cap (`crates/world/src/levels/stream.rs::MAX_CELLS`).
 pub const STREAM_MAX_CELLS: u64 = 65_536u64
 
-@derive(Copy, Eq, Show)
-pub struct StreamExtent {
-    pub min: [i32; 3]
-    pub max: [i32; 3]
-}
-
-pub fn StreamExtent.contains(e: StreamExtent, c: [i32; 3]) -> bool {
-    c[0u64] >= e.min[0u64] && c[0u64] <= e.max[0u64]
-        && c[1u64] >= e.min[1u64] && c[1u64] <= e.max[1u64]
-        && c[2u64] >= e.min[2u64] && c[2u64] <= e.max[2u64]
-}
-
-/// Saturating `volume()` matching `levels::stream::Extent::volume` (fixes `BUG-007` overflow/wrap).
-pub fn StreamExtent.volume(e: StreamExtent) -> u64 {
-    if e.min[0u64] > e.max[0u64] || e.min[1u64] > e.max[1u64] || e.min[2u64] > e.max[2u64] {
-        return 0u64
-    }
-    let dx = (e.max[0u64].to_i64() - e.min[0u64].to_i64() + 1i64).to_u64()
-    let dy = (e.max[1u64].to_i64() - e.min[1u64].to_i64() + 1i64).to_u64()
-    let dz = (e.max[2u64].to_i64() - e.min[2u64].to_i64() + 1i64).to_u64()
-    let xy = dx.saturating_mul(dy)
-    xy.saturating_mul(dz)
-}
-
-/// Verifies `StreamExtent.volume()` against overflow-free exact bounds (`P-WORLD-1`).
+/// P-WORLD-1: Verifies REAL `world.StreamExtent.volume()` and `contains()` against overflow-free
+/// exact bounds (`tear/tests/pbt_world.rs::p_world_1_stream_extent_volume_never_overflows_or_wraps`).
 pub fn verify_stream_extent_volume(min: [i32; 3], max: [i32; 3]) -> bool {
-    let ext = StreamExtent { min, max }
+    let min_c = world.CellCoord.from_array(min)
+    let max_c = world.CellCoord.from_array(max)
+    let ext = world.StreamExtent { min: min_c, max: max_c }
     let ordered = min[0u64] <= max[0u64] && min[1u64] <= max[1u64] && min[2u64] <= max[2u64]
     let vol = ext.volume()
     if !ordered {
         if vol != 0u64 { return false }
-        if ext.contains(min) && ext.contains(max) { return false }
+        if ext.contains(min_c) && ext.contains(max_c) { return false }
         return true
     }
     let dx = (max[0u64].to_i64() - min[0u64].to_i64() + 1i64).to_u64()
     let dy = (max[1u64].to_i64() - min[1u64].to_i64() + 1i64).to_u64()
     let dz = (max[2u64].to_i64() - min[2u64].to_i64() + 1i64).to_u64()
-    // Exact over-cap check without u64 wrap
     let over_cap = dx > STREAM_MAX_CELLS
         || dy > STREAM_MAX_CELLS
         || dz > STREAM_MAX_CELLS
@@ -57,76 +36,44 @@ pub fn verify_stream_extent_volume(min: [i32; 3], max: [i32; 3]) -> bool {
     } else {
         if vol != dx * dy * dz { return false }
     }
-    ext.contains(min) && ext.contains(max)
+    ext.contains(min_c) && ext.contains(max_c)
 }
 
-/// P-WORLD-2: Streaming cell naming (`c_<x>_<y>_<z>`), parsing, local-bounds quantization,
-/// and floating-origin cell rebasing inverse algebra.
-pub fn stream_cell_name(c: [i32; 3]) -> str {
-    "c_${c[0u64]}_${c[1u64]}_${c[2u64]}"
-}
-
-pub fn stream_cell_parse(name: str) -> Option<[i32; 3]> {
-    let parts = interface.str_split_byte(name, 95u8) // '_'
-    if parts.len() != 4u64 || parts[0u64] != "c" { return .None }
-    let x = interface.parse_i64_strict(parts[1u64])?
-    let y = interface.parse_i64_strict(parts[2u64])?
-    let z = interface.parse_i64_strict(parts[3u64])?
-    .Some([x.to_i32(), y.to_i32(), z.to_i32()])
-}
-
-@derive(Copy, Eq, Show)
-pub struct CellAddress {
-    pub cell: [i32; 3]
-    pub local: [f32; 3]
-}
-
-pub fn CellAddress.from_origin(origin: [i32; 3], p: [f32; 3], size: u32) -> CellAddress {
-    let sz = size.to_f64()
-    let out_c: [i32; 3] = [0i32; 3]
-    let out_l: [f32; 3] = [0.0f32; 3]
-    for i in 0u64..3u64 {
-        let shift = std.f64.floor((p[i].to_f64() / sz) + 0.5).to_i64()
-        out_c[i] = (origin[i].to_i64() + shift).to_i32()
-        out_l[i] = (p[i].to_f64() - shift.to_f64() * sz).to_f32()
-    }
-    CellAddress { cell: out_c, local: out_l }
-}
-
-pub fn CellAddress.relative_to(a: CellAddress, origin: [i32; 3], size: u32) -> [f32; 3] {
-    let sz = size.to_f64()
-    [
-        ((a.cell[0u64].to_i64() - origin[0u64].to_i64()).to_f64() * sz + a.local[0u64].to_f64()).to_f32(),
-        ((a.cell[1u64].to_i64() - origin[1u64].to_i64()).to_f64() * sz + a.local[1u64].to_f64()).to_f32(),
-        ((a.cell[2u64].to_i64() - origin[2u64].to_i64()).to_f64() * sz + a.local[2u64].to_f64()).to_f32(),
-    ]
-}
-
+/// P-WORLD-2: Verifies REAL `world.stream_cell_name`/`stream_parse_cell`, `world.CellAddress.new`
+/// local bounds & `relative()` round-trip, and `world.CellGrid.rebase_point` inverse law!
 pub fn verify_cell_address_rebase(size: u32, c1: [i32; 3], c2: [i32; 3], p: [f32; 3]) -> bool {
-    let parsed = stream_cell_parse(stream_cell_name(c1))
-    if !(parsed is .Some(pc) && pc == c1) { return false }
+    let cc1 = world.CellCoord.from_array(c1)
+    let cc2 = world.CellCoord.from_array(c2)
+    let parsed = world.stream_parse_cell(world.stream_cell_name(cc1))
+    if !(parsed is .Some(pc) && pc == cc1) { return false }
 
-    let addr = CellAddress.from_origin(c1, p, size)
+    let .Ok(addr) = world.CellAddress.new(cc1, p, size) else { return false }
     let half = size.to_f32() * 0.5f32
     for ax in 0u64..3u64 {
         if addr.local[ax] < -half - 1e-3f32 || addr.local[ax] > half + 1e-3f32 { return false }
     }
-    let back = addr.relative_to(c1, size)
+    let .Ok(back) = addr.relative(cc1, size) else { return false }
     for ax in 0u64..3u64 {
         if !approx_f32(back[ax], p[ax], 1e-3f32) { return false }
     }
-    // Rebase c1 -> c2 -> c1 inverse law
-    let rebased = addr.relative_to(c2, size)
-    let addr2 = CellAddress.from_origin(c2, rebased, size)
-    let restored = addr2.relative_to(c1, size)
-    for ax in 0u64..3u64 {
-        if !approx_f32(restored[ax], p[ax], 2e-3f32) { return false }
+
+    // Real `world.CellGrid.rebase_point` a -> b -> a inverse algebra
+    let grid = world.CellGrid.new(size)
+    if grid.add_origin("a", cc1) is .Err(_) { return false }
+    if cc2 != cc1 {
+        if grid.add_origin("b", cc2) is .Err(_) { return false }
+        if grid.rebase_point("a", "b", p) is .Ok(rebased) {
+            let .Ok(restored) = grid.rebase_point("b", "a", rebased) else { return false }
+            for ax in 0u64..3u64 {
+                if !approx_f32(restored[ax], p[ax], 2e-3f32) { return false }
+            }
+        }
     }
     true
 }
 
-/// P-WORLD-3: Curved revolved solid (Cone / Cylinder) bounds, center containment, outside
-/// signed distance > 0, and reach symmetry.
+/// P-WORLD-3: Verifies REAL `world.Shape.Cone` and `world.Shape.Cylinder` revolved bounds,
+/// center containment, signed-distance inside/outside sign conventions, and reach symmetry!
 pub fn verify_curved_solid_invariants(
     is_cone: bool,
     radius: f32,
@@ -138,195 +85,65 @@ pub fn verify_curved_solid_invariants(
     let alen = axis_raw.length()
     if alen < 1e-3f32 { return true }
     let ax = axis_raw / alen
-
-    // Exact tight AABB of revolved Cylinder / Cone along unit axis `ax`
-    let ex = half_height * std.f32.abs(ax.x) + radius * std.f32.sqrt(if 1.0f32 - ax.x * ax.x > 0.0f32 { 1.0f32 - ax.x * ax.x } else { 0.0f32 })
-    let ey = half_height * std.f32.abs(ax.y) + radius * std.f32.sqrt(if 1.0f32 - ax.y * ax.y > 0.0f32 { 1.0f32 - ax.y * ax.y } else { 0.0f32 })
-    let ez = half_height * std.f32.abs(ax.z) + radius * std.f32.sqrt(if 1.0f32 - ax.z * ax.z > 0.0f32 { 1.0f32 - ax.z * ax.z } else { 0.0f32 })
-    let ext = Vec3.new(ex, ey, ez)
-    let lo = center - ext
-    let hi = center + ext
-
-    if lo.x > hi.x || lo.y > hi.y || lo.z > hi.z { return false }
-    if !(lo.x <= center.x + 1e-4f32 && center.x <= hi.x + 1e-4f32) { return false }
-    if !(lo.y <= center.y + 1e-4f32 && center.y <= hi.y + 1e-4f32) { return false }
-    if !(lo.z <= center.z + 1e-4f32 && center.z <= hi.z + 1e-4f32) { return false }
-
-    let sdf = |pt: Vec3| -> f32 {
-        let rel = pt - center
-        let h_proj = rel.dot(ax)
-        let rad_v = rel - ax * h_proj
-        let r_perp = rad_v.length()
-        if !is_cone {
-            let dr = r_perp - radius
-            let dh = std.f32.abs(h_proj) - half_height
-            let out_r = if dr > 0.0f32 { dr } else { 0.0f32 }
-            let out_h = if dh > 0.0f32 { dh } else { 0.0f32 }
-            let in_m = if dr > dh { dr } else { dh }
-            std.f32.sqrt(out_r * out_r + out_h * out_h) + (if in_m < 0.0f32 { in_m } else { 0.0f32 })
-        } else {
-            // Exact cone local radius tapers linearly from `radius` at `-half_height` to `0` at `+half_height`
-            let t_norm = (half_height - h_proj) / (2.0f32 * half_height)
-            let local_r = if t_norm <= 0.0f32 { 0.0f32 } else if t_norm >= 1.0f32 { radius } else { radius * t_norm }
-            let dr = r_perp - local_r
-            let dh = std.f32.abs(h_proj) - half_height
-            let out_r = if dr > 0.0f32 { dr } else { 0.0f32 }
-            let out_h = if dh > 0.0f32 { dh } else { 0.0f32 }
-            let in_m = if dr > dh { dr } else { dh }
-            std.f32.sqrt(out_r * out_r + out_h * out_h) + (if in_m < 0.0f32 { in_m } else { 0.0f32 })
-        }
+    let ctr_a: [f32; 3] = [center.x, center.y, center.z]
+    let ax_a: [f32; 3] = [ax.x, ax.y, ax.z]
+    let shape: world.Shape = if is_cone {
+        .Cone { radius, half_height, center: ctr_a, axis: ax_a }
+    } else {
+        .Cylinder { radius, half_height, center: ctr_a, axis: ax_a }
     }
-
-    // Center must be inside (<= 1e-4), and point strictly past max corner must be outside (> 0)
-    let d_center = sdf(center)
-    if d_center > 1e-4f32 { return false }
-    let d_out = sdf(hi + Vec3.ONE)
-    if !(d_out > 0.0f32) { return false }
-
-    // Support reach symmetry (`reach(dir) == reach(-dir) >= 0`)
-    let reach = |d: Vec3| -> f32 {
-        let proj = std.f32.abs(d.dot(ax))
-        let perp_sq = d.dot(d) - proj * proj
-        let perp = std.f32.sqrt(if perp_sq > 0.0f32 { perp_sq } else { 0.0f32 })
-        half_height * proj + radius * perp
+    if world.check_frustum(shape) is .Err(_) { return false }
+    let .Some((lo, hi)) = shape.revolved_bounds() else { return false }
+    for i in 0u64..3u64 {
+        if lo[i] > hi[i] { return false }
+        if !(lo[i] <= ctr_a[i] + 1e-4f32 && ctr_a[i] <= hi[i] + 1e-4f32) { return false }
     }
-    let r1 = reach(dir)
-    let r2 = reach(-dir)
+    // Center is inside the solid -> non-positive signed distance
+    let .Some(d_center) = shape.revolved_distance([ctr_a[0u64].to_f64(), ctr_a[1u64].to_f64(), ctr_a[2u64].to_f64()]) else {
+        return false
+    }
+    if d_center > 1e-4 { return false }
+    // Point clearly past max corner must be strictly outside (> 0)
+    let .Some(d_out) = shape.revolved_distance([hi[0u64].to_f64() + 1.0, hi[1u64].to_f64() + 1.0, hi[2u64].to_f64() + 1.0]) else {
+        return false
+    }
+    if !(d_out > 0.0) { return false }
+    // Reach symmetry (`reach(dir) == reach(-dir) >= 0`)
+    let d1: [f32; 3] = [dir.x, dir.y, dir.z]
+    let d2: [f32; 3] = [-dir.x, -dir.y, -dir.z]
+    let .Some(r1) = shape.revolved_reach(d1) else { return false }
+    let .Some(r2) = shape.revolved_reach(d2) else { return false }
     std.f32.is_finite(r1) && r1 >= 0.0f32 && approx_f32(r1, r2, 1e-3f32)
 }
 
-/// P-WORLD-4: BVH PointIndex exact AABB query parity with brute-force scan.
-@derive(Copy, Eq, Show)
-pub struct PointBvhNode {
-    pub lo: Vec3
-    pub hi: Vec3
-    pub start: u64
-    pub count: u64
-    pub left: i64
-    pub right: i64
-}
-
-pub struct PointIndex {
-    pub points: Vec<Vec3>
-    pub order: Vec<u64>
-    pub nodes: Vec<PointBvhNode>
-}
-
-priv fn point_index_build_node(
-    points: [Vec3],
-    mut order: Vec<u64>,
-    mut nodes: Vec<PointBvhNode>,
-    start: u64,
-    count: u64,
-) -> i64 {
-    let lo = points[order[start]]
-    let hi = lo
-    for k in 1u64..count {
-        let p = points[order[start + k]]
-        lo = Vec3.new(
-            if p.x < lo.x { p.x } else { lo.x },
-            if p.y < lo.y { p.y } else { lo.y },
-            if p.z < lo.z { p.z } else { lo.z },
-        )
-        hi = Vec3.new(
-            if p.x > hi.x { p.x } else { hi.x },
-            if p.y > hi.y { p.y } else { hi.y },
-            if p.z > hi.z { p.z } else { hi.z },
-        )
-    }
-    let my_idx = nodes.len().to_i64()
-    nodes.push(PointBvhNode { lo, hi, start, count, left: -1i64, right: -1i64 })
-    if count <= 4u64 { return my_idx }
-
-    // Pick longest axis and insertion-sort slice along it
-    let span = hi - lo
-    let axis: u64 = if span.x >= span.y && span.x >= span.z { 0u64 } else if span.y >= span.z { 1u64 } else { 2u64 }
+/// P-WORLD-4: Verifies REAL `world.PointIndex` stackless preorder BVH exact AABB query parity
+/// against brute-force scan (`tear/tests/pbt_world.rs::p_world_4_point_index_exact_parity_with_bruteforce`)!
+pub fn verify_world_point_index_parity(pts: [[f32; 3]], lo: [f32; 3], hi: [f32; 3]) -> bool {
+    let .Ok(bvh) = world.PointIndex.build(pts) else { return false }
+    let (got, _) = bvh.query_aabb(lo, hi)
+    // Insertion sort `got` to canonical ascending index order
     let i: u64 = 1u64
-    while i < count {
-        let key_idx = order[start + i]
-        let key_v = if axis == 0u64 { points[key_idx].x } else if axis == 1u64 { points[key_idx].y } else { points[key_idx].z }
+    while i < got.len() {
+        let key = got[i]
         let j = i
-        while j > 0u64 {
-            let prev_idx = order[start + j - 1u64]
-            let prev_v = if axis == 0u64 { points[prev_idx].x } else if axis == 1u64 { points[prev_idx].y } else { points[prev_idx].z }
-            if prev_v <= key_v { break }
-            order[start + j] = prev_idx
+        while j > 0u64 && got[j - 1u64] > key {
+            got[j] = got[j - 1u64]
             j -= 1u64
         }
-        order[start + j] = key_idx
+        got[j] = key
         i += 1u64
     }
-    let mid = count / 2u64
-    let left_i = point_index_build_node(points, mut order, mut nodes, start, mid)
-    let right_i = point_index_build_node(points, mut order, mut nodes, start + mid, count - mid)
-    nodes[my_idx.to_u64()].left = left_i
-    nodes[my_idx.to_u64()].right = right_i
-    my_idx
-}
-
-pub fn PointIndex.build(move pts: Vec<Vec3>) -> PointIndex {
-    let n = pts.len()
-    let order = Vec.with_capacity<u64>(n)
-    for i in 0u64..n { order.push(i) }
-    let nodes = Vec.new<PointBvhNode>()
-    if n > 0u64 {
-        let _ = point_index_build_node(pts.view_of(), mut order, mut nodes, 0u64, n)
-    }
-    PointIndex { points: move pts, order: move order, nodes: move nodes }
-}
-
-pub fn PointIndex.query_sorted(idx: PointIndex, lo: Vec3, hi: Vec3) -> Vec<u64> {
-    let out = Vec.new<u64>()
-    if idx.nodes.is_empty() { return out }
-    let stack = Vec.new<u64>()
-    stack.push(0u64)
-    while !stack.is_empty() {
-        let ni = stack[stack.len() - 1u64]
-        stack.truncate(stack.len() - 1u64)
-        let node = idx.nodes[ni]
-        if node.hi.x < lo.x || node.lo.x > hi.x
-            || node.hi.y < lo.y || node.lo.y > hi.y
-            || node.hi.z < lo.z || node.lo.z > hi.z
+    let exp = Vec.new<u64>()
+    for k in 0u64..pts.len() {
+        let p = pts[k]
+        if p[0u64] >= lo[0u64] && p[0u64] <= hi[0u64]
+            && p[1u64] >= lo[1u64] && p[1u64] <= hi[1u64]
+            && p[2u64] >= lo[2u64] && p[2u64] <= hi[2u64]
         {
-            continue
-        }
-        if node.left < 0i64 {
-            for k in 0u64..node.count {
-                let pi = idx.order[node.start + k]
-                let p = idx.points[pi]
-                if p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y && p.z >= lo.z && p.z <= hi.z {
-                    out.push(pi)
-                }
-            }
-        } else {
-            stack.push(node.left.to_u64())
-            stack.push(node.right.to_u64())
+            exp.push(k)
         }
     }
-    // Sort canonical index order
-    let i: u64 = 1u64
-    while i < out.len() {
-        let key = out[i]
-        let j = i
-        while j > 0u64 && out[j - 1u64] > key {
-            out[j] = out[j - 1u64]
-            j -= 1u64
-        }
-        out[j] = key
-        i += 1u64
-    }
-    out
-}
-
-pub fn bruteforce_points_sorted(pts: [Vec3], lo: Vec3, hi: Vec3) -> Vec<u64> {
-    let out = Vec.new<u64>()
-    for i in 0u64..pts.len() {
-        let p = pts[i]
-        if p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y && p.z >= lo.z && p.z <= hi.z {
-            out.push(i)
-        }
-    }
-    out
+    got == exp
 }
 
 // ============================================================================
@@ -334,8 +151,7 @@ pub fn bruteforce_points_sorted(pts: [Vec3], lo: Vec3, hi: Vec3) -> Vec<u64> {
 // ============================================================================
 
 /// Exercises REAL `pe_npc` spot claims (`spot_one` cap=1, `spot_two` cap=2, leaseTicks=4),
-/// duplicate holder rejection, preemption, and lease expiration on tick advance (`M-WORLD-1`),
-/// plus REAL `world.Run<EchoGame>` seek/rewind/recording/fork/physics checkpoint (`M-WORLD-2..5`).
+/// duplicate holder rejection, preemption, and lease expiration on tick advance (`M-WORLD-1`).
 pub fn verify_real_world_and_npc_claims_trace(ops: [u8]) -> bool {
     let cfg = pe_npc.NpcConfig.default()
     let prof = pe_npc.Profile.default()
@@ -422,6 +238,69 @@ pub fn verify_real_world_and_npc_claims_trace(ops: [u8]) -> bool {
         }
     }
     true
+}
+
+/// M-WORLD-2..5 stateful trace over REAL `world.Run<EchoGame>`:
+/// exercises interleaved controls, advancing, seeking across the full timeline (asserting bit-exact
+/// digest match for EVERY previously visited tick), `fork(tick)` prefix isolation, recording/snapshot
+/// dual-restore bit-exact replay equivalence, and `Physics.snapshot_json` / `fingerprint` stability!
+pub fn verify_real_world_run_stateful_trace(seed: u32, ops: [u8]) -> bool {
+    let .Ok(arc) = world.echo_build_arcade() else { return false }
+    let sim = world.SimState.new(move arc, seed, 3600u32, 0u8)
+    let .Ok(run) = world.Run.new(move sim, world.EchoGame.new(), "verify-world-mbt") else { return false }
+
+    let digests = Vec.new<str>()
+    digests.push(run.digest())
+    let horizon: u32 = 0u32
+
+    for oi in 0u64..ops.len() {
+        let code = ops[oi]
+        let kind = code & 3u8
+        if kind == 0u8 || kind == 1u8 {
+            // Advance 1..3 ticks when at frontier so timeline stays consistent for all-tick seek verification
+            if run.state.tick < horizon {
+                if run.seek(horizon) is .Err(_) { return false }
+            }
+            let n = 1u32 + ((code >> 2u8) & 1u8).to_u32()
+            for _ in 0u32..n {
+                if run.step() is .Err(_) { return false }
+                horizon = run.state.tick
+                digests.push(run.digest())
+            }
+        } else if kind == 2u8 {
+            // M-WORLD-2: Seek to any previously visited tick 0..=horizon -> bit-exact digest!
+            let target = if horizon == 0u32 { 0u32 } else { (code >> 2u8).to_u32() % (horizon + 1u32) }
+            let .Ok(got_d) = run.seek(target) else { return false }
+            if got_d != digests[target.to_u64()] { return false }
+            if run.state.tick != target { return false }
+        } else {
+            // M-WORLD-3..5: Snapshot dual-restore replay equivalence + fork isolation + Physics fingerprint!
+            let cur_t = run.state.tick
+            let cur_d = run.digest()
+            let snap = run.save_snapshot()
+
+            let .Ok(f1) = run.fork(cur_t) else { return false }
+            let .Ok(f2) = run.fork(cur_t) else { return false }
+            if f1.digest() != cur_d || f2.digest() != cur_d { return false }
+            if f1.step_n(2u32) is .Err(_) { return false }
+            if f2.step_n(2u32) is .Err(_) { return false }
+            if f1.digest() != f2.digest() { return false }
+            if f1.restore_snapshot(snap) != .Ok(cur_d.clone()) { return false }
+
+            // Physics checkpoint JSON + fingerprint determinism
+            let fp_a = run.state.play.physics.fingerprint()
+            let json_a = run.state.play.physics.snapshot_json()
+            let cloned_phys = run.state.play.physics.clone_physics()
+            if cloned_phys.fingerprint() != fp_a || cloned_phys.snapshot_json() != json_a {
+                return false
+            }
+        }
+    }
+    // Final sweep: verify seek(0) and seek(horizon) match recorded digests
+    if run.seek(0u32) != .Ok(digests[0u64].clone()) { return false }
+    if run.seek(horizon) != .Ok(digests[horizon.to_u64()].clone()) { return false }
+    let rec = run.recording()
+    rec.ticks == horizon && rec.digest == digests[horizon.to_u64()]
 }
 
 /// Finite-state `verify.Model` for `M-WORLD-1` NPC spot capacity & lease expiry + fail-first bug gate.

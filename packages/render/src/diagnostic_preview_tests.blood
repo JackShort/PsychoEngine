@@ -1,0 +1,61 @@
+namespace pe_render
+
+priv fn diag_test_push(mut raw: Vec<u8>, x: f32) {
+    let bits = std.f32.to_bits(x)
+    for c in 0u32..4u32 { raw.push(((bits >> (8u32 * c)) & 255u32).to_u8()) }
+}
+
+test "GPU display checker marks the top of the texture and the cell indices" {
+    let ink = |x: f32, y: f32| -> bool {
+        let rgb = diag_uv_checker_cell(x / 96.0f32, y / 96.0f32)
+        rgb[0u64] == rgb[1u64] && rgb[1u64] == rgb[2u64]
+    }
+    assert ink(5.5f32, 1.5f32) && !ink(3.5f32, 1.5f32)
+    assert ink(3.5f32, 3.5f32) && ink(5.5f32, 4.5f32) && !ink(3.5f32, 4.5f32)
+    assert ink(14.5f32, 10.5f32) && ink(16.5f32, 10.5f32) && !ink(20.5f32, 8.5f32)
+    assert (diag_uv_checker_cell(0.002f32, 0.002f32)[0u64] > 0.3f32) != (diag_uv_checker_cell(0.127f32, 0.002f32)[0u64] > 0.3f32)
+    assert diag_uv_checker_cell(0.3f32, 0.7f32) == diag_uv_checker_cell(2.3f32, -0.2999999f32)
+}
+
+test "GPU display checker filters subpixel cells without crossing a seam" {
+    let raw = Vec.new<u8>()
+    for i in 0u64..64u64 {
+        diag_test_push(mut raw, (i % 8u64).to_f32() * 0.5f32 + 0.01f32)
+        diag_test_push(mut raw, (i / 8u64).to_f32() * 0.5f32 + 0.01f32)
+        diag_test_push(mut raw, 0.5f32)
+        diag_test_push(mut raw, 1.0f32)
+    }
+    let lo = std.f32.MAX
+    let hi = 0.0f32
+    for i in 0u64..64u64 {
+        let v = diag_float_at(raw.view_of(), i * 16u64, 16u64)
+        let c = diag_uv_checker_pixel(raw.view_of(), 16u64, 8u64, i, v)
+        lo = pe_math.f32_min(lo, c[1u64])
+        hi = pe_math.f32_max(hi, c[1u64])
+    }
+    assert hi - lo < 0.35f32
+    assert diag_uv_delta(raw.view_of(), 16u64, [0.01f32, 0.01f32, 0.01f32, 1.0f32], 1u64, 64u64) == [0.0f32, 0.0f32]
+}
+
+test "GPU display distinguishes handedness, wrapped UVs, movement and coverage" {
+    assert diag_tangent_sign_rgb(1.0f32, 1.0f32, 1.0f32) == [70u8, 128u8, 214u8]
+    assert diag_tangent_sign_rgb(-1.0f32, -1.0f32, 1.0f32) == [240u8, 150u8, 48u8]
+    assert diag_tangent_sign_rgb(1.0f32, -1.0f32, 1.0f32) == [232u8, 32u8, 168u8]
+    assert diag_tangent_sign_rgb(1.0f32, 0.0f32, 0.0f32) == [110u8; 3]
+    assert diag_uv_coordinates(1.25f32, 0.5f32) == [64u8, 128u8, 140u8]
+    assert diag_uv_coordinates(1.0f32, 0.0f32) == [255u8, 0u8, 0u8]
+    assert diag_uv_coordinates(1.00001f32, -0.00001f32)[2u64] == 0u8
+    let rest = diag_velocity_rgb(0.0f32, 0.0f32)
+    assert rest[0u64] == rest[1u64] && rest[0u64] == rest[2u64]
+    let side = diag_velocity_rgb(0.5f32, 0.0f32)
+    assert side[0u64] > side[1u64] + 40u8 && side[2u64] == side[1u64]
+    let rise = diag_velocity_rgb(0.0f32, 1.0f32)
+    assert rise[1u64] > rise[0u64] && rise[0u64] > rise[2u64]
+    let sight = [0u8; 32]
+    sight[20u64] = 1u8
+    let ids = diag_render_preview_rgba("ids", sight, 16u64, 2u32, 1.0f32, 0.07f32, 490.0f32, .None)
+    assert ids[3u64] == 0u8 && ids[7u64] == 255u8
+    assert [ids[4u64], ids[5u64], ids[6u64]] == diag_palette(0u32)
+    let cost = diag_render_preview_rgba("cost", sight, 16u64, 2u32, 1.0f32, 0.07f32, 490.0f32, .None)
+    assert [cost[0u64], cost[1u64], cost[2u64]] == [16u8, 21u8, 40u8]
+}

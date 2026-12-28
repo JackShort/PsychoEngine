@@ -29,7 +29,19 @@ priv fn window_kind_flag() -> u32 {
 
 /// Opens a black window with `size` in pixels of a page. It gets smaller where the screen is.
 pub fn GameWindow.open(title: str, size: (u32, u32)) -> Result<GameWindow, str> needs { pe.ffi.sdl3.Sdl3Raw } {
-    let flags = pe.ffi.sdl3.WIN_RESIZABLE | pe.ffi.sdl3.WIN_HIGH_DENSITY | pe.ffi.sdl3.WIN_FITS | pe.ffi.sdl3.WIN_HIDDEN | window_kind_flag()
+    GameWindow.open_placed(title, size, .None, false, true)
+}
+
+/// Opens a black window with optional restored outer corner, maximized state, and fit-to-screen flag.
+pub fn GameWindow.open_placed(
+    title: str,
+    size: (u32, u32),
+    pos: Option<[i32; 2]>,
+    maximized: bool,
+    fits: bool,
+) -> Result<GameWindow, str> needs { pe.ffi.sdl3.Sdl3Raw } {
+    let fit_bit = if fits { pe.ffi.sdl3.WIN_FITS } else { 0u32 }
+    let flags = pe.ffi.sdl3.WIN_RESIZABLE | pe.ffi.sdl3.WIN_HIGH_DENSITY | fit_bit | pe.ffi.sdl3.WIN_HIDDEN | window_kind_flag()
     let id = pe.ffi.sdl3.Sdl3Raw.window_create(size.0, size.1, std.bytes.of_str(title), flags)
     if id == 0u64 { return .Err("no window opens: ${pe.ffi.sdl3.why_sdl_failed()}") }
 
@@ -44,11 +56,21 @@ pub fn GameWindow.open(title: str, size: (u32, u32)) -> Result<GameWindow, str> 
     }
     // Windows leaves it white until the card draws, which takes a second or more.
     if surface.kind == pe.ffi.sdl3.SURFACE_WIN32 { pe.ffi.sdl3.Sdl3Raw.win_black_backdrop(surface.handle_a) }
+    let has_pos = if pos is .Some(_) { 1u32 } else { 0u32 }
+    let (px, py) = match pos { .Some(p) => (p[0u64], p[1u64]), .None => (0i32, 0i32) }
+    let max_u32 = if maximized { 1u32 } else { 0u32 }
+    if has_pos != 0u32 || !fits || maximized {
+        let _ = pe.ffi.sdl3.Sdl3Raw.window_set_outer_placement(id, has_pos, px, py, size.0, size.1, max_u32)
+    }
     if pe.ffi.sdl3.Sdl3Raw.window_set_visible(id, 1u32) != 0i32 {
         let why = pe.ffi.sdl3.why_sdl_failed()
         pe.ffi.sdl3.Sdl3Raw.window_destroy(id)
         return .Err("the window cannot be shown: ${why}")
     }
+    if has_pos != 0u32 {
+        let _ = pe.ffi.sdl3.Sdl3Raw.window_set_outer_placement(id, 1u32, px, py, size.0, size.1, max_u32)
+    }
+    let _ = pe.ffi.sdl3.Sdl3Raw.window_surface_handles(id, mut surface)
 
     let w = GameWindow {
         id

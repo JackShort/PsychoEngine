@@ -1,0 +1,363 @@
+/// Browse installed parts libraries, sample any entry and produce a gallery.
+/// The built-in edition is compiled into this plugin. Other editions are
+/// sampled with the same confined recipe compiler used for model.build.
+namespace pe_modeler
+
+priv fn stock_num(params: Map<str, std.json.Value>, key: str, fallback: f64) -> f64 {
+    match params.get_cloned(key) {
+        .Some(.Number { value }) => (try std.num.parse_f64(value.text)).ok() ?? fallback
+        _ => fallback
+    }
+}
+
+priv fn stock_str(params: Map<str, std.json.Value>, key: str, fallback: str) -> str {
+    match params.get_cloned(key) {
+        .Some(.Str { value }) => value.clone()
+        _ => fallback.clone()
+    }
+}
+
+/// The stock library declares one material independently of entry defaults.
+/// A caller in a project may supply any additional Material it constructs.
+fn stock_material(params: Map<str, std.json.Value>, key: str) -> recipe.Material needs { recipe.Recipe } {
+    if stock_str(params, key, "") == "stock_glass" {
+        return recipe.library_material(recipe.Material {}, "stock", "glass")
+    }
+    recipe.Material {}
+}
+
+priv fn stock_bool(params: Map<str, std.json.Value>, key: str, fallback: bool) -> bool {
+    match params.get_cloned(key) {
+        .Some(.Bool { value }) => value
+        _ => fallback
+    }
+}
+
+pub fn build_stock_entry(name: str, params: Map<str, std.json.Value>) -> (recipe.Doc, kernel.Model) fails { pe_plugin.PluginError } {
+    let report = stock_sample(name, params)
+    if !report.mistakes.is_empty() {
+        let first = report.mistakes[0]
+        let detail = Fields.new()
+        detail.put("mistakes", report.mistakes)
+        fail pe_plugin.refused(first.code, first.message, detail.text())
+    }
+    let .Some(doc) = report.document else {
+        fail pe_plugin.refused("recipe_failed", "The recipe ended without a document.", "{}")
+    }
+    let cache = kernel.eval.Cache.new()
+    let (model, _) = kernel.eval.evaluate(doc, mut cache) catch { e => fail explained(e) }
+    (move doc, move model)
+}
+
+priv fn parts_plain(v:std.json.Value) -> str {
+    if v is .Str {value} {return value.clone()}
+    v.encode()
+}
+
+priv fn parts_field(obj:std.json.Value,key:str) -> str {
+    if obj.get_view(key) is .Some(v) {parts_plain(v)} else {""}
+}
+
+priv fn parts_brief(entry:LibraryEntry) -> str {
+    let keys=[k.clone() for k in entry.params.keys_view()]
+    keys.sort()
+    let out=Vec.new<str>()
+    for key in keys {
+        let .Some(p)=entry.params.get_view(key) else {continue}
+        let def=parts_field(p,"value")
+        let value="$key=$def"
+        if p.get_view("options") is .Some(.List {items}) {
+            for i in 0..items.len() {
+                let other=parts_plain(items[i])
+                if def!=other {value="$value|$other"}
+            }
+        } else if p.get_view("min") is .Some(low) && p.get_view("max") is .Some(high) {
+            value="$value (${low.encode()}..${high.encode()})"
+        }
+        out.push(move value)
+    }
+    std.text.join(out,", ")
+}
+
+priv fn parts_type(param:std.json.Value) -> str {
+    if text_arg(param,"type") is .Some(kind) {return kind.clone()}
+    match param.get_view("value") {
+        .Some(.Number {..})=>"number"
+        .Some(.Bool {..})=>"boolean"
+        _=>"text"
+    }
+}
+
+priv fn parts_argument(key:str,param:std.json.Value,value:std.json.Value,full:str,example:str)
+    -> str fails {pe_plugin.PluginError} {
+    let kind=parts_type(param)
+    let why=|code:str,message:str|->pe_plugin.PluginError {
+        let details=Fields.new()
+        details.put("fix",example)
+        details.put("line",1u64)
+        pe_plugin.refused(code,message,details.text())
+    }
+    if kind=="material" {
+        let .Str {value: word}=value else {
+            fail why("wrong_type","$full() $key needs a material made with material(), not ${value.encode()}.")
+        }
+        if full.starts_with("stock.") && word=="stock_glass" {
+            return "library_material(Material {}, \"stock\", \"glass\")"
+        }
+        let details=Fields.new()
+        details.put("line",1u64)
+        let fix=if library_identifier(word) {"let $word = material(\"$word\", .Plain)"} else {example.clone()}
+        details.put("fix",fix)
+        let names=if full.starts_with("stock.") {"There is stock_glass."} else {"Define it in the calling recipe."}
+        fail pe_plugin.refused("unknown_material","$full() $key: there is no material called \"${word}\" yet. $names",details.text())
+    }
+    let options=library_texts(param,"options")
+    if kind=="text" && !(value is .Str {..}) {
+        let quotes=["\"$choice\"" for choice in options]
+        let expected=if options.is_empty() {"text"} else {std.text.join(quotes,", ")}
+        fail why("wrong_type","$full() $key needs $expected, not ${value.encode()}.")
+    }
+    if !options.is_empty() && !options.contains(parts_plain(value)) {
+        fail why("unknown_value","$full() $key cannot be ${value.encode()}. Use ${std.text.join(options,", ")}.")
+    }
+    if kind=="number" && value is .Number {value:n} {
+        let x=(try std.num.parse_f64(n.text)).ok() ?? std.f64.NAN
+        let low=f64_arg(param,"min",-std.f64.INFINITY)
+        let high=f64_arg(param,"max",std.f64.INFINITY)
+        let whole=bool_arg(param,"whole",false)
+        if !std.f64.is_finite(x) || x<low || x>high || (whole && std.f64.floor(x)!=x) {
+            let type_name=if whole {"a whole number"} else {"a number"}
+            fail why("out_of_range","$full() $key is ${n.text}. It needs $type_name from ${parts_field(param,"min")} to ${parts_field(param,"max")}.")
+        }
+        if whole {return "${x.to_i64()}"}
+        return pe_codec.fmt_f64_shortest(x)
+    }
+    if (kind=="boolean" && value is .Bool {..}) || (kind=="text" && value is .Str {..}) {
+        return value.encode().replace("$","$$")
+    }
+    let expected=if kind=="number" {
+        let word=if bool_arg(param,"whole",false) {"a whole number"} else {"a number"}
+        if param.get_view("min") is .Some(_) && param.get_view("max") is .Some(_) {
+            "$word from ${parts_field(param,"min")} to ${parts_field(param,"max")}"
+        } else {word.clone()}
+    } else {"true or false"}
+    fail why("wrong_type","$full() $key needs $expected, not ${value.encode()}.")
+}
+
+fn parts_use(book:PartLibrary,entry:LibraryEntry,params:Map<str,std.json.Value>)
+    -> str fails {pe_plugin.PluginError} {
+    let full="${book.id}.${entry.name}"
+    let defaults=Vec.new<str>()
+    let fields=Vec.new<str>()
+    for i in 0..entry.params.len() {
+        let key=entry.params.keys_view()[i]
+        fields.push(key.clone())
+        let p=entry.params.values_view()[i]
+        if defaults.is_empty() && parts_type(p)!="material" && p.get_view("value") is .Some(d) {
+            defaults.push("$key: ${d.encode()}")
+        }
+    }
+    let example="$full(${std.text.join(defaults,", ")})"
+    let names=[k.clone() for k in params.keys_view()]
+    names.sort()
+    let pairs=Vec.new<str>()
+    for name in names {
+        let .Some(value)=params.get_view(name) else {continue}
+        let .Some(p)=entry.params.get_view(name) else {
+            let details=Fields.new()
+            details.put("line",1u64)
+            let fix=if kernel.nearest(name,fields) is .Some(close) {"$full($close: ${value.encode()})"} else {example.clone()}
+            details.put("fix",fix)
+            fail pe_plugin.refused("unknown_option","$full() has no option \"$name\". It takes ${std.text.join(fields,", ")}.",details.text())
+        }
+        let arg=parts_argument(name,p,value,full,example)?
+        pairs.push("$name: $arg")
+    }
+    let major=book.version.split(".")[0].clone()
+    "let ${book.id} = use(\"${book.id}@$major\")\npart(\"${entry.name}\", $full(${std.text.join(pairs,", ")}))"
+}
+
+pub fn sample_part(mut ctx:pe_plugin.AuthorCtx,available:Map<str,PartLibrary>,book:PartLibrary,name:str,params:Map<str,std.json.Value>)
+    -> (recipe.Doc,kernel.Model,str) fails {pe_plugin.PluginError} {
+    let .Some(entry)=book.entries.get_view(name) else {fail explained(unknown("entry",name,library_names(book)))}
+    let snippet=parts_use(book,entry,params)?
+    if book.id=="stock" && book.source==STOCK_SOURCE {
+        let (doc,model)=build_stock_entry(name,params)?
+        return (move doc,move model,move snippet)
+    }
+    let source="pub fn model() needs { Recipe } {\n$snippet\n}"
+    let program=library_program(source,available,Map.new<str,std.json.Value>(),[])?
+    let report=run_recipe(mut ctx,program.source,"{}")?
+    let .Some(doc)=report.document else {fail pe_plugin.refused("recipe_failed","The recipe ended without a document.","{}")}
+    let cache=kernel.eval.Cache.new()
+    let (model,_)=kernel.eval.evaluate(doc,mut cache) catch {e=>fail explained(e)}
+    (move doc,move model,move snippet)
+}
+
+priv fn parts_show(args:std.json.Value) -> bool {
+    if args.get_view("views") is .Some(.List {items}) {return items.len()>0}
+    true
+}
+
+priv fn parts_picture(mut ctx:pe_plugin.AuthorCtx,pic:Picture,label:str,mut out:Fields) {
+    let (_,path,detail)=keep_preview_picture(mut ctx,pic,label)
+    let paths:Vec<str>=[path.clone()]
+    out.put("previews",paths)
+    out.raw("thumbnails","[$detail]")
+}
+
+priv fn parts_one(mut ctx:pe_plugin.AuthorCtx,available:Map<str,PartLibrary>,book:PartLibrary,name:str,args:std.json.Value)
+    -> str fails {pe_plugin.PluginError} {
+    let .Some(entry)=book.entries.get_view(name) else {fail explained(unknown("entry",name,library_names(book)))}
+    let params=library_values(args,"params")
+    let (doc,model,snippet)=sample_part(mut ctx,available,book,name,params)?
+    let out=Fields.new()
+    let full="${book.id}.$name"
+    out.put("entry",full)
+    out.put("version",book.version)
+    out.put("about",entry.about)
+    out.put("params",entry.params)
+    if model.bounds() is .Some(bounds) {out.put("size",tidy3(bounds.size()))} else {out.raw("size","null")}
+    out.put("triangles",model.triangles())
+    out.put("use",snippet)
+    if model.parts.len()>1 {
+        let list=Vec.new<str>()
+        let prefix="${name}_"
+        for i in 1..model.parts.len() {
+            let row=Fields.new()
+            let key=model.parts[i].name
+            row.put("piece",if key.starts_with(prefix) {key[prefix.len()..key.len()].clone()} else {key.clone()})
+            if model.parts[i].joint is .Some(j) {row.put("joint",j.kind.name())} else {row.raw("joint","null")}
+            list.push(row.text())
+        }
+        out.raw("pieces","[${std.text.join(list,",")}]")
+    }
+    if bool_arg(args,"source",false) {out.put("source",library_selection(book,library_reach(book,[name.clone()])?))}
+    if parts_show(args) {
+        finish_model(mut model,doc.finish,1024u32,std.BTreeMap.new(),.None) catch {e=>fail explained(e)}
+        let shots=parse_preview_shots(model,args,["hero","front","right","top"])?
+        let style=PictureStyle {look:"quick",passes:[],settings:"{}"}
+        let sheet=draw_requested(mut ctx,name,model,quality_asked("standard")?,shots,style,[],mut out)?
+        parts_picture(mut ctx,sheet,full,mut out)
+    }
+    out.text()
+}
+
+priv struct CatalogRow {
+    id:str
+    key:str
+    full:str
+    rank:u64
+    json:str
+}
+
+priv fn parts_words(query:str) -> Vec<str> {
+    let words=Vec.new<str>()
+    for raw in std.text.split_whitespace(std.text.lower(query)) {
+        let word=raw.clone()
+        while word.ends_with("s") {word=word[0..word.len()-1].clone()}
+        words.push(move word)
+    }
+    words
+}
+
+priv fn parts_rank(entry:LibraryEntry,words:[str]) -> Option<u64> {
+    let name=std.text.lower(entry.name)
+    let about=std.text.lower(entry.about)
+    let score=0u64
+    for word in words {
+        if name==word {score+=9;continue}
+        if name.contains(word) {score+=6;continue}
+        let tagged=false
+        for tag in entry.tags {if std.text.lower(tag).contains(word) {tagged=true;break}}
+        if tagged {score+=3;continue}
+        if about.contains(word) {score+=1;continue}
+        return .None
+    }
+    .Some(score)
+}
+
+priv fn parts_grid(mut ctx:pe_plugin.AuthorCtx,available:Map<str,PartLibrary>,rows:[CatalogRow])
+    -> Picture fails {pe_plugin.PluginError} {
+    let cols=std.num.min(rows.len(),6u64)
+    let across=cols.to_u32()*168u32
+    let down=((rows.len()+cols-1)/cols).to_u32()*168u32
+    let sheet=Picture.blank(across,down,[255u8;4])
+    for i in 0..rows.len() {
+        let row=rows[i]
+        let .Some(book)=available.get_view(row.id) else {continue}
+        let (_,model,_)=sample_part(mut ctx,available,book,row.key,Map.new<str,std.json.Value>())?
+        let shot=PreviewShot.named("hero")
+        shot.label=row.key.clone()
+        let tile=render_model_tile(model,shot,168,168,[])
+        sheet.place((i%cols).to_u32()*168u32,(i/cols).to_u32()*168u32,tile)
+    }
+    sheet
+}
+
+pub fn parts_cmd(mut ctx:pe_plugin.AuthorCtx,args_json:str) -> str fails {pe_plugin.PluginError} {
+    let args=std.json.Value.parse(args_json) catch {_=>fail pe_plugin.refused("invalid_request","Arguments are not valid JSON.","{}")}
+    let available=available_libraries(mut ctx)?
+    let only=text_arg(args,"library") ?? ""
+    if text_arg(args,"path") is .Some(path) {
+        let .Some(source)=ctx.file(path)? else {fail library_problem("missing_library","There is no parts library file at $path.","")}
+        let book=read_part_library(source)?
+        only=book.id.clone()
+        let _=available.insert(only.clone(),move book)
+    }
+    let names=library_ids(available)
+    if text_arg(args,"entry") is .Some(full) {
+        let split=full.split(".")
+        let id=only.clone()
+        let name=full.clone()
+        if split.len()>=2 {
+            id=split[0].clone()
+            name=full[id.len()+1..full.len()].clone()
+        } else if id.is_empty() {
+            id="stock"
+            for key in names {
+                if available.get_view(key) is .Some(book) && book.entries.contains(name) {id=key.clone();break}
+            }
+        }
+        let .Some(book)=available.get_view(id) else {fail explained(unknown("library",id,names))}
+        return parts_one(mut ctx,available,book,name,args)?
+    }
+    if !only.is_empty() && !available.contains(only) {fail explained(unknown("library",only,names))}
+    let words=parts_words(text_arg(args,"query") ?? "")
+    let books=Vec.new<str>()
+    let rows=Vec.new<CatalogRow>()
+    for id in names {
+        if !only.is_empty() && only!=id {continue}
+        let .Some(book)=available.get_view(id) else {continue}
+        let info=Fields.new()
+        info.put("library","$id@${book.version}")
+        info.put("license",book.license)
+        info.put("about",book.about)
+        info.put("entries",book.entries.len())
+        books.push(info.text())
+        for i in 0..book.entries.len() {
+            let entry=book.entries.values_view()[i]
+            let .Some(rank)=parts_rank(entry,words) else {continue}
+            let full="$id.${entry.name}"
+            let summary=Fields.new()
+            summary.put("entry",full)
+            summary.put("about",entry.about)
+            summary.put("params",parts_brief(entry))
+            rows.push(CatalogRow {id:id.clone(),key:entry.name.clone(),full,rank,json:summary.text()})
+        }
+    }
+    rows.sort_by(|a:CatalogRow,b:CatalogRow|->Ordering {
+        if a.rank==b.rank {Ord.cmp(a.full,b.full)} else {Ord.cmp(b.rank,a.rank)}
+    })
+    let out=Fields.new()
+    let libs="[${std.text.join(books,",")}]"
+    out.raw("libraries",libs)
+    let listed=[r.json.clone() for r in rows]
+    let (start,end)=model_page(listed,ctx.revision,libs,args,mut out)?
+    if rows.is_empty() {out.put("next","Nothing matches. Call model.parts without query to see everything.")}
+    else if parts_show(args) && end>start {
+        let sheet=parts_grid(mut ctx,available,rows[start..end])?
+        parts_picture(mut ctx,sheet,"parts",mut out)
+    }
+    out.text()
+}

@@ -1,0 +1,187 @@
+/// Dynamic weather in the level and between levels. Transition endpoints are
+/// preserved so every tick is evaluated from its exact start, including after a rewind.
+namespace world
+
+priv fn weather_between(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+priv fn weather_override(a: Option<f32>, b: Option<f32>, left: f32, right: f32, t: f32) -> Option<f32> {
+    if a is .None && b is .None { return .None }
+    .Some(weather_between(a ?? left, b ?? right, t))
+}
+
+priv fn weather_normal(v: pe_math.Vec3, fallback: pe_math.Vec3) -> pe_math.Vec3 {
+    let inv = 1.0f32 / v.length()
+    if std.f32.is_finite(inv) && inv > 0.0f32 { v.scale(inv) } else { fallback }
+}
+
+priv fn weather_sun(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let y = pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+    let left = pe_math.Vec3.from_array(a)
+    let right = pe_math.Vec3.from_array(b)
+    let from = weather_normal(left, y)
+    let to = weather_normal(right, y)
+    if t > 0.0f32 && t < 1.0f32 && from.dot(to) < -0.995f32 {
+        // Opposite directions need a turn through a unit tangent. A straight
+        // interpolation would pass through zero and erase the shadow direction.
+        let sign = if std.f32.to_bits(from.z) >> 31u32 == 0u32 { 1.0f32 } else { -1.0f32 }
+        let factor = -1.0f32 / (sign + from.z)
+        let mid = pe_math.Vec3.new(from.x * from.y * factor, sign + from.y * from.y * factor, -from.y)
+        let (u, v, f) = if t < 0.5f32 { (from, mid, t * 2.0f32) } else { (mid, to, t * 2.0f32 - 1.0f32) }
+        return weather_normal(u.scale(1.0f32 - f).add(v.scale(f)), mid).to_array()
+    }
+    left.lerp(right, t).to_array()
+}
+
+pub fn Weather.mix(a: Weather, b: Weather, t: f32) -> Weather {
+    Weather {
+        fog: weather_between(a.fog, b.fog, t)
+        rain: weather_between(a.rain, b.rain, t)
+        snow: weather_between(a.snow, b.snow, t)
+        clouds: weather_between(a.clouds, b.clouds, t)
+        wind: weather_between(a.wind, b.wind, t)
+        lightning: weather_between(a.lightning, b.lightning, t)
+        sun: weather_sun(a.sun, b.sun, t)
+        sun_strength: weather_between(a.sun_strength, b.sun_strength, t)
+        exposure: weather_between(a.exposure, b.exposure, t)
+        wetness: weather_override(a.wetness, b.wetness, a.rain, b.rain, t)
+        snow_cover: weather_override(a.snow_cover, b.snow_cover, a.snow, b.snow, t)
+        cloud_type: weather_override(a.cloud_type, b.cloud_type, 0.5f32, 0.5f32, t)
+        cloud_density: weather_override(a.cloud_density, b.cloud_density, 1.0f32, 1.0f32, t)
+        cirrus: weather_override(a.cirrus, b.cirrus, 0.0f32, 0.0f32, t)
+    }
+}
+
+pub fn Weather.validate(w: Weather) -> Result<(), str> {
+    let unit = [w.rain, w.snow, w.clouds, w.lightning, w.wetness ?? 0.0f32, w.snow_cover ?? 0.0f32, w.cloud_type ?? 0.0f32, w.cirrus ?? 0.0f32]
+    let ok = true
+    for x in unit { if !(x >= 0.0f32 && x <= 1.0f32) { ok = false } }
+    let density = w.cloud_density ?? 0.0f32
+    if !(ok && density >= 0.0f32 && density <= 4.0f32 && w.fog >= 0.0f32 && w.fog <= 4.0f32
+            && w.exposure >= 0.1f32 && w.exposure <= 4.0f32 && w.sun_strength >= 0.0f32 && w.sun_strength <= 10.0f32
+            && w.wind >= -10.0f32 && w.wind <= 10.0f32 && valid_direction(w.sun)) {
+        return .Err("rain, snow, clouds, lightning, wetness, snowCover, cloudType and cirrus 0..1, cloudDensity 0..4, fog 0..4, wind ±10, exposure 0.1..4, sunStrength 0..10, nonzero sun direction")
+    }
+    .Ok(())
+}
+
+/// Only commit a weather edit after the complete payload and target have passed validation.
+pub fn ArcadeRuntime.apply_weather_json(mut rt: ArcadeRuntime, mut weather: TickWeather, json_text: str) -> Result<(), str> {
+    let issues = Vec.new<Issue>()
+    let .Some(f) = Fields.of_text(json_text, "weather", mut issues) else { return .Err("weather must be an object") }
+    let next = weather
+    next.fog = f.maybe_number("fog") ?? weather.fog
+    next.rain = f.maybe_number("rain") ?? weather.rain
+    next.snow = f.maybe_number("snow") ?? weather.snow
+    next.clouds = f.maybe_number("clouds") ?? weather.clouds
+    next.wind = f.maybe_number("wind") ?? weather.wind
+    next.lightning = f.maybe_number("lightning") ?? weather.lightning
+    next.sun = f.maybe_triple("sun") ?? weather.sun
+    next.sun_strength = f.maybe_number("sunStrength") ?? weather.sun_strength
+    next.exposure = f.maybe_number("exposure") ?? weather.exposure
+    if f.flag("autoSurface", false) {
+        next.wetness = .None
+        next.snow_cover = .None
+    }
+    if f.maybe_number("wetness") is .Some(v) { next.wetness = .Some(v) }
+    if f.maybe_number("snowCover") is .Some(v) { next.snow_cover = .Some(v) }
+    if f.maybe_number("cloudType") is .Some(v) { next.cloud_type = .Some(v) }
+    if f.maybe_number("cloudDensity") is .Some(v) { next.cloud_density = .Some(v) }
+    if f.maybe_number("cirrus") is .Some(v) { next.cirrus = .Some(v) }
+    let duration = f.count("durationTicks", 0u32)
+    let linear = f.flag("linear", false)
+    f.end([], mut issues)
+    if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+    next.current().validate()?
+    if duration > 216000u32 { return .Err("weather.durationTicks must be 0..216000") }
+    if duration == 0u32 {
+        rt.weather_tx = .None
+        rt.weather_set = true
+        weather = next
+    } else {
+        rt.weather_tx = .Some(WeatherTransition { from: weather, to: next, duration, elapsed: 0u32, linear })
+    }
+    .Ok(())
+}
+
+pub fn ArcadeRuntime.advance_weather(mut rt: ArcadeRuntime, mut weather: TickWeather) {
+    let .Some(tx) = rt.weather_tx else { return }
+    tx.elapsed += 1u32
+    rt.weather_set = true
+    if tx.elapsed >= tx.duration {
+        weather = tx.to
+        rt.weather_tx = .None
+    } else {
+        let t = tx.elapsed.to_f32() / tx.duration.to_f32()
+        let f = if tx.linear { t } else { t * t * (3.0f32 - 2.0f32 * t) }
+        weather = TickWeather.from_weather(tx.from.current().mix(tx.to.current(), f))
+        rt.weather_tx = .Some(tx)
+    }
+}
+
+/// Used by snapshots and both guest interfaces, in the same order as climate::Weather.
+pub fn TickWeather.append_json(w: TickWeather, mut jb: JsonBuf) {
+    jb.push_raw("{\"fog\":")
+    jb.push_f32(w.fog)
+    jb.push_raw(",\"rain\":")
+    jb.push_f32(w.rain)
+    jb.push_raw(",\"snow\":")
+    jb.push_f32(w.snow)
+    jb.push_raw(",\"clouds\":")
+    jb.push_f32(w.clouds)
+    jb.push_raw(",\"wind\":")
+    jb.push_f32(w.wind)
+    jb.push_raw(",\"lightning\":")
+    jb.push_f32(w.lightning)
+    jb.push_raw(",\"sun\":")
+    jb.push_f32_3(w.sun)
+    jb.push_raw(",\"sunStrength\":")
+    jb.push_f32(w.sun_strength)
+    jb.push_raw(",\"exposure\":")
+    jb.push_f32(w.exposure)
+    if w.wetness is .Some(x) { jb.push_raw(",\"wetness\":"); jb.push_f32(x) }
+    if w.snow_cover is .Some(x) { jb.push_raw(",\"snowCover\":"); jb.push_f32(x) }
+    if w.cloud_type is .Some(x) { jb.push_raw(",\"cloudType\":"); jb.push_f32(x) }
+    if w.cloud_density is .Some(x) { jb.push_raw(",\"cloudDensity\":"); jb.push_f32(x) }
+    if w.cirrus is .Some(x) { jb.push_raw(",\"cirrus\":"); jb.push_f32(x) }
+    jb.push_byte(125u8)
+}
+
+pub fn TickWeather.value_json(w: TickWeather) -> str {
+    let jb = JsonBuf.with_capacity(256u64)
+    w.append_json(mut jb)
+    jb.into_str()
+}
+
+fn ArcadeRuntime.append_weather(rt: ArcadeRuntime, weather: TickWeather, mut jb: JsonBuf) {
+    if rt.weather_set {
+        jb.push_raw("\"weather\":")
+        weather.append_json(mut jb)
+        jb.push_byte(44u8)
+    }
+    if rt.weather_tx is .Some(tx) {
+        jb.push_raw("\"weatherBlend\":")
+        tx.append_json(mut jb)
+        jb.push_byte(44u8)
+    }
+}
+
+pub fn ArcadeRuntime.weather_transition_json(rt: ArcadeRuntime) -> str {
+    let .Some(tx) = rt.weather_tx else { return "null" }
+    let jb = JsonBuf.with_capacity(512u64)
+    tx.append_json(mut jb)
+    jb.into_str()
+}
+
+priv fn WeatherTransition.append_json(tx: WeatherTransition, mut jb: JsonBuf) {
+    jb.push_raw("{\"from\":")
+    tx.from.append_json(mut jb)
+    jb.push_raw(",\"target\":")
+    tx.to.append_json(mut jb)
+    jb.push_raw(",\"durationTicks\":")
+    jb.push_u64(tx.duration.to_u64())
+    jb.push_raw(",\"elapsed\":")
+    jb.push_u64(tx.elapsed.to_u64())
+    jb.push_raw(",\"linear\":")
+    jb.push_bool(tx.linear)
+    jb.push_byte(125u8)
+}

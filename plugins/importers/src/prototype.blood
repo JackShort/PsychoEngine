@@ -1,0 +1,323 @@
+/// Import two independently budgeted levels of static scenery. The stored
+/// payload is one ART1 page with a cluster for each level, coarse first.
+namespace pe_importers
+
+pub struct PrototypeAsset {
+    pub page: art.ScenePage
+    pub bytes: Vec<u8>
+    pub triangles: [u64; 2]
+}
+
+priv fn proto_unsigned(v: std.json.Value, key: str, fallback: u64) -> u64 fails { ImportError } {
+    let .Some(n) = v.get_view(key) else { return fallback }
+    let .Some(i) = n.as_u64() else { fail .ValidationFailed { reason: "expected a nonnegative integer for $key" } }
+    i
+}
+
+priv fn proto_triple(spec: std.json.Value, key: str, rest: f32) -> pe_math.Vec3 fails { ImportError } {
+    let .Some(v) = spec.get_view(key) else { return pe_math.vec3(rest, rest, rest) }
+    let triple = std.json.decode<[f32; 3]>(std.json.encode(v)) catch {
+        std.json.Bad { .. } => fail .ValidationFailed { reason: "expected three numbers for $key" }
+    }
+    for j in 0u64..3u64 {
+        if !(std.f32.abs(triple[j]) <= 100000.0f32) {
+            fail .ValidationFailed { reason: "prototype transform out of range" }
+        }
+    }
+    pe_math.Vec3.from_array(triple)
+}
+
+fn prototype_transform(spec: std.json.Value) -> pe_math.Mat4 fails { ImportError } {
+    let pos = proto_triple(spec, "position", 0.0f32)?
+    let turn = proto_triple(spec, "rotation", 0.0f32)?
+    let scale = proto_triple(spec, "scale", 1.0f32)?
+    let xf = art.trs(pos, turn, scale)
+    if !(std.f32.abs(mat4_determinant(xf)) > 1e-12f32) {
+        fail .ValidationFailed { reason: "zero scale in model" }
+    }
+    xf
+}
+
+priv fn proto_attribute(attrs: std.json.Value, key: str, accessors: [std.json.Value]) fails { ImportError } {
+    let index = proto_unsigned(attrs, key, std.u64.MAX)?
+    if index == std.u64.MAX { fail .ValidationFailed { reason: "missing $key" } }
+    if index >= accessors.len() {
+        fail .ValidationFailed { reason: "names $key accessor $index, which is missing" }
+    }
+    let a = accessors[index]
+    let kind = mo_json_str(a, "type", "")
+    let element = proto_unsigned(a, "componentType", 0u64)?
+    let valid = if key == "TEXCOORD_0" {
+        kind == "VEC2" && (element == 5126u64 || element == 5121u64 || element == 5123u64)
+    } else { kind == "VEC3" && element == 5126u64 }
+    if !valid { fail .ValidationFailed { reason: "invalid glTF vertex format" } }
+}
+
+/// Validate the original accessors before the general importer expands
+/// strips, generates normals or supplies a default UV set.
+fn prototype_check_parts(doc: std.json.Value, settings: std.json.Value) fails { ImportError } {
+    let .Some(.List { items: parts }) = settings.get_view("parts") else { fail .ValidationFailed { reason: "expected parts" } }
+    let .Some(.List { items: nodes }) = doc.get_view("nodes") else { fail .ValidationFailed { reason: "missing model node" } }
+    let .Some(.List { items: meshes }) = doc.get_view("meshes") else { fail .ValidationFailed { reason: "missing mesh under node" } }
+    let .Some(.List { items: accessors }) = doc.get_view("accessors") else { fail .ValidationFailed { reason: "missing model accessors" } }
+    if nodes.len() > 65536u64 || meshes.len() > 65536u64 || accessors.len() > 262144u64 {
+        fail .LimitExceeded { reason: "model metadata exceeds limits" }
+    }
+    for i in 0u64..accessors.len() {
+        let a = accessors[i]
+        let count = proto_unsigned(a, "count", 0u64)?
+        if a.get_view("bufferView") is .None || !(a.get_view("sparse") is .None) || count == 0u64 || count > 50331648u64 {
+            fail .ValidationFailed { reason: "invalid accessor" }
+        }
+    }
+    for i in 0u64..parts.len() {
+        let node = proto_unsigned(parts[i], "node", 0u64)?
+        if node >= nodes.len() { fail .ValidationFailed { reason: "missing model node" } }
+        let mesh = proto_unsigned(nodes[node], "mesh", std.u64.MAX)?
+        if mesh >= meshes.len() { fail .ValidationFailed { reason: "missing mesh under node" } }
+        let material = proto_unsigned(parts[i], "material", std.u64.MAX)?
+        let .Some(.List { items: primitives }) = meshes[mesh].get_view("primitives") else {
+            fail .ValidationFailed { reason: "no matching mesh part" }
+        }
+        for pi in 0u64..primitives.len() {
+            let p = primitives[pi]
+            if material != std.u64.MAX && proto_unsigned(p, "material", std.u64.MAX)? != material { continue }
+            if proto_unsigned(p, "mode", 4u64)? != 4u64 {
+                fail .ValidationFailed { reason: "only triangle mesh parts can be imported" }
+            }
+            let .Some(attrs) = p.get_view("attributes") else { fail .ValidationFailed { reason: "missing positions" } }
+            proto_attribute(attrs, "POSITION", accessors.view_of())?
+            proto_attribute(attrs, "NORMAL", accessors.view_of())?
+            proto_attribute(attrs, "TEXCOORD_0", accessors.view_of())?
+            if proto_unsigned(p, "indices", std.u64.MAX)? >= accessors.len() {
+                fail .ValidationFailed { reason: "indexed model required" }
+            }
+        }
+    }
+}
+
+priv fn proto_part(
+    scene: ImportedScene, world_matrices: [pe_math.Mat4], spec: std.json.Value, outer: pe_math.Mat4, slot: u8,
+) -> art.Mesh fails { ImportError } {
+    let node = proto_unsigned(spec, "node", 0u64)?
+    if node >= scene.nodes.len() { fail .ValidationFailed { reason: "missing model node" } }
+    let material = proto_unsigned(spec, "material", std.u64.MAX)?
+    let xf = outer.mul_mat4(prototype_transform(spec)?)
+    if !world_matrices.is_empty() { xf = xf.mul_mat4(world_matrices[node]) }
+    else if !mo_json_bool(spec, "raw", false) { xf = xf.mul_mat4(scene.nodes[node].local_mat4()) }
+    if !(std.f32.abs(mat4_determinant(xf)) > 1e-12f32) { fail .ValidationFailed { reason: "degenerate transform" } }
+    let out = art.Mesh.new()
+    out.set_xf(xf)
+    let material_class = art.surface_mat(0xffffffu32, 32u8 + slot)
+    for mi in 0u64..scene.meshes.len() {
+        let mesh = scene.meshes[mi]
+        if mesh.node_index != .Some(node.to_u32()) { continue }
+        if world_matrices.is_empty() && material != std.u64.MAX {
+            if material >= 0xffffffffu64 || mesh.material_index != .Some(material.to_u32()) { continue }
+        }
+        let n = mesh.positions.len()
+        if n != mesh.normals.len() || n != mesh.uv0.len() || out.verts.len() + n > 16777216u64 {
+            fail .ValidationFailed { reason: "inconsistent or oversized model attributes" }
+        }
+        if mesh.indices.len() % 3u64 != 0u64 || out.indices.len() + mesh.indices.len() > 50331648u64 {
+            fail .ValidationFailed { reason: "invalid index count" }
+        }
+        let (origin, tiles) = prototype_texture_domain(mesh.uv0.view_of())?
+        let first = out.verts.len().to_u32()
+        out.bone = tiles
+        for j in 0u64..n {
+            let pos = pe_math.Vec3.from_array(mesh.positions[j])
+            let normal = pe_math.Vec3.from_array(mesh.normals[j])
+            for k in 0u64..3u64 {
+                if !std.f32.is_finite(mesh.positions[j][k]) || !std.f32.is_finite(mesh.normals[j][k]) {
+                    fail .ValidationFailed { reason: "non-finite model data" }
+                }
+            }
+            let uv = pe_math.Vec2.new((mesh.uv0[j][0u64] - origin[0u64]) / tiles.to_f32(), (mesh.uv0[j][1u64] - origin[1u64]) / tiles.to_f32())
+            let _ = out.vert(pos, normal, material_class, uv)
+        }
+        for j in 0u64..mesh.indices.len() {
+            if mesh.indices[j].to_u64() >= n { fail .ValidationFailed { reason: "index outside the primitive" } }
+            out.indices.push(first + mesh.indices[j])
+        }
+    }
+    if out.indices.is_empty() { fail .ValidationFailed { reason: "no matching mesh part" } }
+    move out
+}
+
+priv fn proto_simplify(src: art.Mesh, triangles: u64) -> art.Mesh fails { ImportError } {
+    let n = src.verts.len()
+    let goal = std.num.min(triangles, src.indices.len() / 3u64) * 3u64
+    let opt = art.PureQemMeshopt {}
+    let index = Vec.new<u32>()
+    if goal == src.indices.len() { index.append_copy(src.indices) }
+    else {
+        let positions = Vec.with_capacity<f32>(n * 3u64)
+        let attributes = Vec.with_capacity<f32>(n * 5u64)
+        for i in 0u64..n {
+            let v = src.verts[i]
+            for j in 0u64..3u64 { positions.push(v.pos[j]); attributes.push(v.normal[j].to_f32() / 127.0f32) }
+            for j in 0u64..2u64 { attributes.push(v.uv[j].to_f32() / 65535.0f32) }
+        }
+        let weights = [0.005f32, 0.005f32, 0.005f32, 0.058f32, 0.058f32]
+        let locks = Vec.filled<u8>(n, 0u8)
+        let spec = art.MeshoptSimplifySpec {
+            target_index_count: goal.to_u32(), target_error: 1.0f32
+            options: art.MESHOPT_OPT_PERMISSIVE | art.MESHOPT_OPT_REGULARIZE | art.MESHOPT_OPT_PRUNE
+            vertex_stride: 12u32, vertex_count: n.to_u32(), attribute_count: 5u32
+        }
+        let (reduced, result) = art.MeshoptSeam.simplify_with_attributes(
+            opt, src.indices.view_of(), positions.view_of(), attributes.view_of(), weights, locks.view_of(), spec,
+        )
+        if result.status != 0i32 || reduced.is_empty() || reduced.len() > goal * 3u64 {
+            let (fallback, info) = art.MeshoptSeam.simplify_with_attributes(
+                opt, src.indices.view_of(), positions.view_of(), [], [], [],
+                art.MeshoptSimplifySpec { attribute_count: 0u32, options: art.MESHOPT_OPT_PERMISSIVE, ..spec },
+            )
+            if info.status != 0i32 { fail .ValidationFailed { reason: "failed to simplify prototype" } }
+            index = move fallback
+        } else { index = move reduced }
+    }
+    let cache = art.MeshoptSeam.optimize_vertex_cache(opt, index.view_of(), n)
+    let remap = Vec.filled<u32>(n, 0xffffffffu32)
+    let out = art.Mesh.new()
+    out.indices.reserve(cache.len())
+    out.verts.reserve(std.num.min(n, cache.len()))
+    for i in 0u64..cache.len() {
+        let old = cache[i].to_u64()
+        if old >= n { fail .ValidationFailed { reason: "invalid simplified prototype index" } }
+        if remap[old] == 0xffffffffu32 {
+            remap[old] = out.verts.len().to_u32()
+            out.verts.push(src.verts[old])
+        }
+        out.indices.push(remap[old])
+    }
+    move out
+}
+
+priv fn proto_normal(v: pe_math.Vec3) -> pe_math.Vec3 {
+    let n = v.normalize_or_zero()
+    if n.length_squared() > 0.0f32 { n } else { pe_math.Vec3.unit_y() }
+}
+
+/// Thin by complete, evenly spaced leaf cards so a seam never loses half
+/// its quad. Keep UVs and expand the chosen cards about their own centres.
+fn prototype_foliage(src: art.Mesh, triangles: u64, scale: f32) -> art.Mesh fails { ImportError } {
+    if src.indices.is_empty() || src.indices.len() % 6u64 != 0u64 {
+        fail .ValidationFailed { reason: "expected paired triangles for leaf cards" }
+    }
+    let leaves = src.indices.len() / 6u64
+    let count = std.num.clamp(triangles / 2u64, 1u64, leaves)
+    let bounds = src.bounds()
+    let center = pe_math.vec3(bounds[0u64], bounds[1u64], bounds[2u64])
+    let out = art.Mesh.new()
+    out.verts.reserve(count * 4u64)
+    out.indices.reserve(count * 6u64)
+    for i in 0u64..count {
+        let k = std.num.min((i * leaves + leaves / 2u64) / count, leaves - 1u64)
+        let corners = [0u32; 4]
+        let found = 0u64
+        let base = out.verts.len().to_u32()
+        for j in 0u64..6u64 {
+            let index = src.indices[k * 6u64 + j]
+            let at = 0u64
+            while at < found && corners[at] != index { at += 1u64 }
+            if at == found {
+                if found >= 4u64 || index.to_u64() >= src.verts.len() { fail .ValidationFailed { reason: "expected independent quads" } }
+                corners[found] = index
+                found += 1u64
+            }
+            out.indices.push(base + at.to_u32())
+        }
+        if found != 4u64 { fail .ValidationFailed { reason: "expected independent quads" } }
+        let p = pe_math.Vec3.zero()
+        for j in 0u64..4u64 { p = p.add(pe_math.Vec3.from_array(src.verts[corners[j].to_u64()].pos)) }
+        p = p.scale(0.25f32)
+        let dir = proto_normal(p.sub(center))
+        let color = (world.mix(k.to_u32() + 533u32) % 256u32).to_f32() / 255.0f32
+        let light = std.num.clamp(0.51f32 + dir.y * 0.21f32 + color * 0.22f32, 0.26f32, 1.0f32)
+        for j in 0u64..4u64 {
+            let v = src.verts[corners[j].to_u64()]
+            let old = pe_math.Vec3.from_array(v.pos)
+            let normal = pe_math.vec3(v.normal[0u64].to_f32(), v.normal[1u64].to_f32(), v.normal[2u64].to_f32()).scale(1.0f32 / 127.0f32)
+            let n = proto_normal(normal.scale(0.41f32).add(dir.scale(0.56f32)).add(pe_math.Vec3.unit_y().scale(0.523f32)))
+            v.pos = p.add(old.sub(p).scale(scale)).to_array()
+            v.normal = [(n.x * 127.0f32).to_i8(), (n.y * 127.0f32).to_i8(), (n.z * 127.0f32).to_i8(), 0i8]
+            v.color = [(191.0f32 + 63.0f32 * color).to_u8(), (213.0f32 + 42.0f32 * color).to_u8(),
+                (204.0f32 + 39.0f32 * color).to_u8(), (255.0f32 * light).to_u8()]
+            out.verts.push(v)
+        }
+    }
+    move out
+}
+
+priv fn proto_join(mut dst: art.Mesh, src: art.Mesh, part: std.json.Value, triangles: u64, level: u64) fails { ImportError } {
+    if triangles == 0u64 { return }
+    let cooked = if mo_json_bool(part, "leaves", false) {
+        let fraction = std.num.max(src.indices.len().to_f32() / (3.0f32 * triangles.to_f32()), 1.0f32)
+        let scale = std.f32.pow(fraction, 0.436f32)
+        if part.get_view("expand") is .Some(.List { items }) && level < items.len() && items[level].as_f64() is .Some(x) {
+            scale = x.to_f32()
+        }
+        if !(scale >= 0.1f32 && scale <= 16.0f32) { fail .ValidationFailed { reason: "invalid foliage expansion" } }
+        prototype_foliage(src, triangles, scale)?
+    } else { proto_simplify(src, triangles)? }
+    if dst.verts.len() + cooked.verts.len() > 16777216u64 || dst.indices.len() + cooked.indices.len() > 50331648u64 {
+        fail .LimitExceeded { reason: "prototype geometry budget exceeded" }
+    }
+    dst.join(cooked)
+}
+
+priv fn proto_source(
+    name: str, bytes: [u8], archive: Option<view ArchiveMap>, limits: ImportLimits, settings: std.json.Value,
+) -> ImportedScene fails { ImportError } {
+    if ascii_lower(name).ends_with(".fbx") { return parse_fbx_scene(name, bytes, limits)? }
+    parse_gltf_scene(name, bytes, archive, limits, PureFallbackCodecSeam {}, .Some(settings))?
+}
+
+/// The same path handles a raw file and a member of an acquired archive.
+/// Buffer references remain confined to the archive supplied by the caller.
+pub fn import_prototype_asset(file: str, bytes: [u8], settings: std.json.Value) -> PrototypeAsset fails { ImportError } {
+    let limits = ImportLimits.default()
+    let selected = mo_json_str(settings, "file", "")
+    if selected.is_empty() { fail .ValidationFailed { reason: "missing prototype file" } }
+    let .Some(.List { items: parts }) = settings.get_view("parts") else {
+        fail .ValidationFailed { reason: "expected parts" }
+    }
+    if parts.len() == 0u64 || parts.len() > 4096u64 { fail .ValidationFailed { reason: "expected one to 4096 model parts" } }
+    let scene = if bytes_starts_with_str(bytes, "PK") {
+        let archive = parse_zip_archive(bytes, limits.max_file_bytes)?
+        let .Some(member) = archive.files.get_view(normalize_archive_path(selected)) else {
+            fail .ValidationFailed { reason: "model file not found in archive" }
+        }
+        proto_source(selected, member.view_of(), .Some(archive), limits, settings)?
+    } else {
+        if file != selected { fail .ValidationFailed { reason: "model file not found in archive" } }
+        proto_source(file, bytes, .None, limits, settings)?
+    }
+    let matrices: Vec<pe_math.Mat4> = if ascii_lower(selected).ends_with(".fbx") { scene.compute_world_matrices() } else { [] }
+    let outer = prototype_transform(settings)?
+    let low = art.Mesh.new()
+    let high = art.Mesh.new()
+    for i in 0u64..parts.len() {
+        let spec = parts[i]
+        let slot = proto_unsigned(spec, "slot", 255u64)?
+        if slot >= 32u64 { fail .ValidationFailed { reason: "material slot 0 to 31 required" } }
+        let src = proto_part(scene, matrices.view_of(), spec, outer, slot.to_u8())?
+        let triangles = [384u64, 14000u64]
+        if spec.get_view("triangles") is .Some(t) {
+            triangles = std.json.decode<[u64; 2]>(std.json.encode(t)) catch {
+                std.json.Bad { .. } => fail .ValidationFailed { reason: "expected two triangle counts" }
+            }
+        }
+        proto_join(mut low, src, spec, triangles[0u64], 0u64)?
+        proto_join(mut high, src, spec, triangles[1u64], 1u64)?
+    }
+    if low.indices.is_empty() || high.indices.is_empty() { fail .ValidationFailed { reason: "expected two levels of geometry" } }
+    let triangles = [low.indices.len() / 3u64, high.indices.len() / 3u64]
+    let geometry = art.Geometry.new()
+    geometry.add(low, 0u32, 0u32, 0u32, 0u32)
+    geometry.add(high, 1u32, 0u32, 0u32, 0u32)
+    let (page, data) = geometry.encode(0u32, "model", 0u32)
+    PrototypeAsset { page: move page, bytes: move data, triangles }
+}

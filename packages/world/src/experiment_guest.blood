@@ -1,0 +1,71 @@
+/// Both native and freestanding owners keep the guest as a pair of world
+/// state and SDK storage. Rewrite only the requested slots in that pair.
+/// Native editor runs keep the pair alongside the state visible to the host.
+namespace world
+
+priv fn replace_guest_field(move node: std.json.Value, path: [str], depth: u64, move replacement: std.json.Value) -> Result<std.json.Value, str> {
+    if depth == path.len() { return .Ok(move replacement) }
+    let .Object { keys, values } = move node else { return .Err("invalid guest checkpoint") }
+    for i in 0u64..keys.len() {
+        if keys[i] != path[depth] { continue }
+        let old = std.mem.replace(mut values[i], std.json.Value.Null)
+        values[i] = replace_guest_field(move old, path, depth + 1u64, move replacement)?
+        return .Ok(std.json.Value.Object { keys: move keys, values: move values })
+    }
+    .Err("missing guest slot ${path[depth]}")
+}
+
+fn Arcade.edit_guest_save(a: Arcade, text: str, edited: Option<str>, components: Option<std.json.Value>) -> Result<str, str> {
+    let .Ok(root) = json_parse(text) else { return .Err("invalid guest checkpoint") }
+    if edited is .Some(patch) {
+        let .Ok(next) = json_parse(patch) else { return .Err("invalid world state") }
+        root = replace_guest_field(move root, ["state"], 0u64, move next)?
+    }
+    if components is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let id = keys[i]
+            let ai = a.live_actor(id)?
+            let .Object { keys: changed, .. } = values[i] else { return .Err("invalid component edit") }
+            for j in 0u64..changed.len() {
+                let name = changed[j]
+                let .Some(raw) = a.sdk.actors[ai].components.get_view(name) else { return .Err("no '${name}' on ${id}") }
+                let .Ok(next) = json_parse(raw) else { return .Err("invalid component state") }
+                root = replace_guest_field(move root, ["sdk", "members", id.clone(), "components", name.clone()], 0u64, move next)?
+            }
+        }
+    }
+    .Ok(root.encode())
+}
+
+fn Arcade.experiment_rules(
+    mut a: Arcade, rules: str, edited: Option<str>, components: Option<std.json.Value>,
+) -> Result<str, str> {
+    if edited is .None && components is .None { return .Ok(rules.clone()) }
+    for i in 0u64..a.plugin_answers.len() {
+        let answer = a.plugin_answers[i]
+        if answer.owner == "__pe_world_plugin__" && answer.key == "compiled_save" {
+            let .Ok(.Str { value }) = json_parse(answer.value_json) else { return .Err("invalid guest checkpoint") }
+            if value.is_empty() { continue }
+            let save = a.edit_guest_save(value, edited, components)?
+            a.plugin_answers[i].value_json = std.json.encode(save)
+        }
+    }
+    if json_has_sdk_envelope(rules) { return a.edit_guest_save(rules, edited, components) }
+    .Ok(match edited { .Some(text) => text.clone(), .None => rules.clone() })
+}
+
+/// Before the first committed guest tick the DLL owns the initial SDK save.
+/// Merge host edits made at that boundary into the initial save before restore.
+pub fn Run.guest_opening<M: GameplayModule, P: PluginSet>(r: Run<M, P>, initial: str) -> Result<str, str> {
+    if r.applied_interventions == 0u64 { return .Ok("") }
+    let save = ""
+    for i in 0u64..r.applied_interventions {
+        let .Ok(changes) = json_parse(r.interventions[i].changes) else { return .Err("invalid intervention journal") }
+        let edited: Option<str> = if changes.get_view("state") is .Some(_) { .Some(r.module.snapshot_state_json()) } else { .None }
+        let components: Option<std.json.Value> = match changes.get_view("components") { .Some(v) => .Some(v.to_owned()), .None => .None }
+        if edited is .None && components is .None { continue }
+        if save.is_empty() { save = initial.clone() }
+        save = r.state.play.edit_guest_save(save, edited, components)?
+    }
+    .Ok(move save)
+}

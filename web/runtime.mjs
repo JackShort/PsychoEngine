@@ -300,6 +300,7 @@ const normal = (v, lo, hi) => Math.max(lo,Math.min(hi,Number(v)||0))
 
 let explicitTransfer
 let brotliDecoder
+let kept=null
 function loadTransfer() {
   if (!manifest.files['transfer.mjs']) return null
   return (brotliDecoder ??= import('./transfer.mjs').then(m=>m.unpack,()=>null))
@@ -394,10 +395,12 @@ async function asset(name, module = false, signal, pending, nearingEnd, into) {
 }
 
 function nextGeneration(){
+  stopReader(false)
   streamAbort.abort()
   streamAbort=new AbortController()
   // Discard partial detail alongside completed jobs. Its GPU upload state
   // belongs to the previous material set and is never inherited.
+  for(const item of complete)item.decode?.free()
   complete.length=0
   backgroundRequest=false
   virtualPages.reset()
@@ -566,7 +569,7 @@ async function connect() {
 // ones arrive while the cells still show their form from afar.
 async function openingModels(generation){
   await Promise.all([...(renderer.cellPages?.(g)??[])].map(async id=>{
-    const file=scenery.pages.find(p=>p.id===id),url=levelPrefix+'scenery/'+file.name+'.mesh'
+    const file=pageFile(id),url=levelPrefix+'scenery/'+file.name+'.mesh'
     held.add(id)
     try{
       const bytes=await asset(url)
@@ -711,7 +714,7 @@ async function start(data) {
   const [res, bindings, {LevelStream,CellFeed,readFoundation}, pipelines] = await Promise.all([
     fetch(new URL('./manifest.json',import.meta.url)), import('./player.js'), import('./levels.mjs'), import('./pipelines.mjs')
   ])
-  const {initSync,Game}=bindings
+  const {default:init,initSync,Game}=bindings
   Renderer=bindings.Renderer
   PlanarRenderer=bindings.PlanarRenderer
   ;({pipelineBatch,compileLater}=pipelines)
@@ -731,14 +734,19 @@ async function start(data) {
   const overlap = wasmDirect && coarse?.transfer >= 262144
   let nearingEnd
   const tail = overlap ? new Promise(resolve=>{nearingEnd=resolve}) : null
-  const [module, world, code, meta, foundation, materials, skyData, uiData, levelIndex, walkTiles] = await Promise.all([
-    asset('player_bg.wasm',true,undefined,null,nearingEnd), asset('world.json',false,undefined,pending),asset('orders.psbc'),
+  const ordersKey = manifest.files['orders.venom'] ? 'orders.venom' : 'orders.psbc'
+  const gameWasmKey = (typeof manifest.gameWasm === 'string' && manifest.files[manifest.gameWasm])
+    ? manifest.gameWasm
+    : (manifest.files['scripts/game.wasm'] ? 'scripts/game.wasm' : null)
+  const [module, world, code, meta, foundation, materials, skyData, uiData, levelIndex, walkTiles, gameWasmModule] = await Promise.all([
+    asset('player_bg.wasm',true,undefined,null,nearingEnd), asset('world.json',false,undefined,pending),asset(ordersKey),
     planar?null:asset('scenery.json'),planar?null:readFoundation(manifest.files,'',(key,into)=>asset(key,false,undefined,null,undefined,into)),
     !coarse ? null : tail ? tail.then(()=>asset('materials/coarse.mat')) : asset('materials/coarse.mat'),
     !planar&&manifest.files['world.sky']?asset('world.sky'):null,
     manifest.files['interface.pui']?asset('interface.pui'):null,
     manifest.files['levels.json']?asset('levels.json'):null,
-    manifest.files['navigation.tiles']?asset('navigation.tiles'):null
+    manifest.files['navigation.tiles']?asset('navigation.tiles'):null,
+    gameWasmKey?asset(gameWasmKey,true):null
   ])
   const loaded = now()
   source = JSON.parse(text(world))
@@ -748,8 +756,15 @@ async function start(data) {
   interfacePack=uiData
   coarseMaterials=materials
   program=module
-  wasm = initSync({module})
+  if(bindings.pe_cpu_run && !self.crossOriginIsolated)
+    throw Error('This threaded player requires cross-origin isolation. Serve it with COOP same-origin and COEP require-corp, or use a standard build.')
+  wasm = typeof init==='function' ? await init({module}) : initSync({module})
+  startTicks(bindings,module,wasm.memory)
   g = walkTiles ? Game.with_navigation(text(world),code,walkTiles) : new Game(text(world),code)
+  if(gameWasmModule && typeof bindings.instantiateGameWasm==='function'){
+    const compiledGame = await bindings.instantiateGameWasm(gameWasmModule)
+    g.attachGameWasm?.(compiledGame)
+  }
   if(source.game.play?.levels){
     if(!levelIndex)throw Error('Missing level index')
     levels=new LevelStream(JSON.parse(text(levelIndex)),manifest.files,{
@@ -799,6 +814,20 @@ function blockFormat(){return renderer?.virtualFormat?.()??0}
 const packetKind=bytes=>bytes[0]===77&&bytes[1]===76&&bytes[3]===49?bytes[2]:0
 const prepared=bytes=>packetKind(bytes)===86||encoded(bytes) // MLV1, MLB1
 const encoded=bytes=>packetKind(bytes)===66
+// Page IDs can be sparse. Scanning a whole city for every request
+// costs more than dispatching the reads. Opening and live swaps may
+// retain different catalogues, each immutable for its own generation.
+const pageFiles=new WeakMap()
+function pageFile(id){
+  const pages=scenery.pages
+  let files=pageFiles.get(pages)
+  if(!files){
+    files=new Map()
+    for(const file of pages)if(!files.has(file.id))files.set(file.id,file)
+    pageFiles.set(pages,files)
+  }
+  return files.get(id)
+}
 // Hand the oldest finished read, or its next rows, to the renderer.
 function upload() {
   if (!complete.length) return false
@@ -808,7 +837,20 @@ function upload() {
      if(item.background){
         item.offset=renderer.backgroundSlice(bytes,item.offset??0)
         if(item.offset)complete.push(item)
-     }else if(id>=0)renderer.page(id,bytes)
+     }else if(id>=0){
+       // Preserve completed read order. Only uploads touch GPU memory.
+       if(item.decode){
+         let released=true
+         try{
+           if(!pageWorker||now()-item.sent>800)renderer.page(id,bytes)
+           else if(!renderer.uploadPage(item.decode)){
+             complete.unshift(item)
+             released=false
+             return false
+           }
+         }finally{if(released)item.decode.free()}
+       }else renderer.page(id,bytes)
+     }
      else if(edge>512 && renderer.materialSlice && prepared(bytes)){
         // From the decoder. Keep a single transferred packet and
         // yield to ready mesh pages between bounded whole-row uploads.
@@ -822,7 +864,7 @@ function upload() {
      else{
        failed.add(id)
        if(extra)detailJobs.delete(-1-id)
-       const page = id>=0 ? scenery.pages.find(p=>p.id===id) : null
+       const page = id>=0 ? pageFile(id) : null
        const name = page ? page.name+'.mesh' : `material-${-1-id}-${file}`
        const url = page ? levelPrefix+'scenery/'+page.name+'.mesh' : levelPrefix+'materials/'+(-1-id)+'-'+file+'.mat'
        // Only the completion queue uses negative material IDs. Retrying
@@ -871,6 +913,92 @@ function startEarly(){
     loadMaterial(materialRequests.splice(next,1)[0])
   }
 }
+// Geometry reads can finish by the dozen between pictures. Keep network
+// callbacks and the original integrity checks off the WebGPU worker. One
+// bounded set of reads is shared by the local and background paths.
+let pageReader, localReads=false
+const pageReads=new Map()
+function readLocal({id,file,url}) {
+  const job=loadGeneration
+  asset(url,false,streamAbort.signal)
+    .then(bytes=>{ if(job===loadGeneration)complete.push({id,bytes}) })
+    .catch(e=>{ if(job===loadGeneration)lostPage(id,file,url,e) })
+    .finally(()=>activePages--)
+}
+function stopReader(retry){
+  pageReader?.terminate()
+  pageReader=null
+  if(retry){
+    localReads=true
+    for(const item of pageReads.values())readLocal(item)
+  }else activePages-=pageReads.size
+  pageReads.clear()
+}
+function startReader(){
+  if(localReads||pageReader||!pageWorker)return
+  try{
+    const reader=pageReader=new Worker(readerURL,{type:'module',name:'PsychoEngine page reads'})
+    reader.onerror=reader.onmessageerror=event=>{
+      if(reader!==pageReader)return
+      event.preventDefault?.()
+      stopReader(true)
+    }
+    reader.onmessage=({data})=>{
+      if(reader!==pageReader)return
+      for(const {id,bytes,error,sum,url} of data){
+        if(sum){kept?.add(sum,url);continue}
+        const read=pageReads.get(id)
+        if(!read)continue
+        pageReads.delete(id)
+        activePages--
+        if(bytes)complete.push({id,bytes})
+        else lostPage(id,read.file,read.url,Error(error))
+      }
+    }
+  }catch{stopReader(true)}
+}
+function readPages(items){
+  if(!items.length)return
+  startReader()
+  if(!pageReader){for(const item of items)readLocal(item);return}
+  for(const item of items)pageReads.set(item.id,item)
+  try{
+    pageReader.postMessage({
+      files:items.map(({id,url})=>({id,url,pin:manifest.files[url]})),
+      decoder:!!manifest.files['transfer.mjs'],direct:!!explicitTransfer,store:!!kept,
+    })
+  }catch{stopReader(true)}
+}
+// This worker loads only the requested files. A change of scene terminates
+// it, cancelling all pending reads before another generation can see them.
+const replies=[]
+function returnPage(row){
+  replies.push(row)
+  if(replies.length===1)setTimeout(()=>{
+    const batch=replies.splice(0)
+    postMessage(batch,batch.filter(r=>r.bytes).map(r=>r.bytes.buffer))
+  },0)
+}
+let readerStore
+async function fetchPages({files,decoder,direct,store}){
+  // A hosted build may use the cross-build store. Read its old responses
+  // here. Keep the rate-limited writer and quota accounting on one worker.
+  if(store){
+    readerStore??=openPageStore().then(cache=>{
+      if(cache)cache.add=(sum,url)=>returnPage({sum,url})
+      return cache
+    }).catch(()=>null)
+    kept=await readerStore
+  }
+  manifest??={files:Object.create(null)}
+  if(decoder)manifest.files['transfer.mjs']=true
+  if(direct)explicitTransfer=loadTransfer()
+  for(const {id,url,pin} of files){
+    manifest.files[url]=pin
+    asset(url).then(bytes=>returnPage({id,bytes}),e=>returnPage({id,error:message(e)}))
+    delete manifest.files[url]
+  }
+}
 function stream(earlyOnly=false) {
   // Leave bandwidth and memory to the maps the menu waits for, then use the
   // normal camera-driven stream.
@@ -882,8 +1010,23 @@ function stream(earlyOnly=false) {
   }
   // One upload a frame, and more while the next is only a copy.
   const begin=now()
+  if(renderer.preparePage&&pageWorker){
+    // Bound the number of decoded pages and their total input. Leave very
+    // large pages on the ordinary path rather than retaining a second copy.
+    let count=0,bytes=0
+    for(const item of complete){
+      if(!isPage(item)||item.background)continue
+      if(++count>24||(bytes+=item.bytes.byteLength)>12*1024*1024)break
+      if(!item.decode){
+        item.decode=renderer.preparePage(item.id,item.bytes)
+        item.sent=now()
+        if(!item.decode)break
+      }
+    }
+  }
   const copy=item=>isPage(item)||!item.background&&encoded(item.bytes)
-  while(upload()&&now()-begin<playUploadMs&&complete.length&&copy(complete[0]));
+  const budget=pageWorker&&complete.length&&isPage(complete[0])?1:playUploadMs
+  while(upload()&&now()-begin<budget&&complete.length&&copy(complete[0]));
   // A graphics card without block formats takes a 2048 pair as 42.7 MiB with
   // mips. Then one map starts a frame, detail waits for an idle queue, and at
   // most one large packet is in flight. In blocks a pair is a quarter of that,
@@ -928,22 +1071,18 @@ function stream(earlyOnly=false) {
   if (renderer.released) for (const id of renderer.released()) held.delete(id)
   let pages = activePages+complete.filter(isPage).length
   if (pages >= playPages) return
+  const batch=[]
   for (const id of renderer.requests()) {
     if (pages >= playPages) break
     if (held.has(id) || failed.has(id)) continue
-    const file = scenery.pages.find(p=>p.id===id)
+    const file = pageFile(id)
     if (!file) continue
     held.add(id)
     pages++
     activePages++
-    const job = loadGeneration
-    const url = levelPrefix+'scenery/'+file.name+'.mesh'
-    asset(url,false,streamAbort.signal)
-     .then(bytes=>{ if (job===loadGeneration) complete.push({id,bytes}) })
-     .catch(e=>{
-       if (job===loadGeneration) lostPage(id,file,url,e)
-     }).finally(()=>activePages--)
+    batch.push({id,file,url:levelPrefix+'scenery/'+file.name+'.mesh'})
   }
+  readPages(batch)
 }
 // Maps load with the frames, which stop while the tab is hidden. The ones the
 // menu waits for go on loading here, at the loading screen's pace.
@@ -988,7 +1127,7 @@ function syncSequence(op,status){
   timeline=status.loaded?status:null
   const sample=timeline?.sample
   if(op==='load'||op==='clear'||op==='seek'){
-    carry=0;lastCommittedLook=[0,0];controlKey=null;cutTick=-1;viewCutTick=-1;rttCutTick=-1;shownTick=-1;mustRefresh=true
+    carry=0;queuedThrough=0;queuedLook.length=0;lastCommittedLook=[0,0];controlKey=null;cutTick=-1;viewCutTick=-1;rttCutTick=-1;shownTick=-1;mustRefresh=true
   }
   if(op!=='step'||!sample)return
   if(sample.shot!==prior?.sample.shot)mustRefresh=true
@@ -1013,6 +1152,28 @@ function completeLater(){
   const owner=completing=renderer
   compileLater(owner,()=>owner===renderer,turn).then(()=>{if(completing===owner)completing=null},e=>console.warn('Later pipelines:',e))
 }
+// A pointer sample for a tick already computing would invalidate all
+// outstanding work. Accept it exactly once at the first unsent tick, as on
+// desktop. Carry held inputs into further catch-up steps, never the pulse.
+function scheduleLive(data,depth){
+  const held=JSON.stringify(data.input)
+  let first=0
+  if(data.pulse||controlKey!==held){
+    const row=data.pulse?JSON.stringify({...data.input,...data.pulse}):held
+    first=ticks.queue_live(g,row,queuedThrough)
+    if(first)queuedThrough=first
+    controlKey=data.pulse?null:held
+  }
+  const count=Math.max(0,first-g.tick())
+  if(data.pulse&&count&&depth>count){
+    ticks.start(g,count)
+    const release=ticks.queue_live(g,held,queuedThrough)
+    if(release){queuedThrough=release;controlKey=held}
+  }
+  ticks.start(g,Math.max(depth,count))
+  return first
+}
+
 async function render(data) {
   // The page asked for this picture before it heard that the save is open.
   if (!renderer || suspended || data.opening&&!saveOpening.replay) { send('skip'); return }
@@ -1021,6 +1182,12 @@ async function render(data) {
   const rate = hold?0:normal(data.speed,0,16)
   const pulseLook=[Number(data.pulse?.lookDX)||0,Number(data.pulse?.lookDY)||0]
   const tickBefore=g.tick()
+  // Levels and timelines own their stepping. Never predict a seek or a pause.
+  const predict=!!(ticks&&!levels&&rate&&!timeline&&!data.menu&&!data.stereo&&data.stopAtTick===undefined)
+  if(!predict)ticks?.stop()
+  const pipeline=!!(predict&&ticks.publish_live&&source.game.play&&data.input!==undefined&&rate===1&&tickRuntime.pe_cpu_async())
+  let inputTick=0
+  const advance=n=>predict?ticks.advance(g,n):g.advance_profiled(n)
   if(timeline){
     const seconds=normal(data.elapsed,0,.24)*rate
     if(timeline.playing&&seconds>0){
@@ -1032,6 +1199,14 @@ async function render(data) {
     const maxSteps = Math.max(30,Math.ceil(rate*15))
     const steps = Math.min(maxSteps,Math.floor(carry),data.stopAtTick===undefined?maxSteps:Math.max(0,data.stopAtTick-g.tick()))
     if(steps&&levels)await stepLevels(data,steps)
+    else if(steps&&pipeline){
+      ticks.publish_live(g,steps)
+      const paid=g.tick()-tickBefore
+      carry-=paid
+      if(paid&&!g.ended()){
+        inputTick=scheduleLive(data,Math.min(4,Math.max(1,Math.floor(carry+1.34))))
+      }
+    }
     else if (steps) {
       let consumed=0
       if (source.game.play && data.input !== undefined) {
@@ -1039,29 +1214,47 @@ async function render(data) {
         if(data.pulse){
           const before=JSON.stringify({...data.input,...data.pulse})
           g.controls(before);controlKey=null
-          g.advance_profiled(1);consumed=1
+          advance(1);consumed=1
         }
         if(steps>consumed&&key!==controlKey&&!g.ended()){g.controls(key);controlKey=key}
       }
-      if(steps>consumed&&!g.ended())g.advance_profiled(steps-consumed)
-      carry-=steps
+      // Never defer a pulse or drop elapsed time. For steady playback
+      // publish the finished prefix and carry any unpaid ticks forward.
+      const defer=predict&&!data.pulse&&ticks.advance_live
+      if(steps>consumed&&!g.ended()){
+        if(defer)ticks.advance_live(g,steps-consumed)
+        else advance(steps-consumed)
+      }
+      carry-=defer&&!g.ended()?g.tick()-tickBefore:steps
     }
   }
+  if(predict&&!pipeline&&!g.ended()&&tickRuntime.pe_cpu_async())ticks.start(g,4)
   const advanced=Math.max(0,g.tick()-tickBefore)
+  // A submitted mouse delta stays in the visual preview until the camera
+  // pose contains it. The last tick contributes only its uninterpolated part.
   let uncommittedLook=[0,0]
   if(data.menu||!rate||g.ended()||timeline){
     lastCommittedLook=[0,0]
-  }else if(advanced===1){
-    lastCommittedLook=pulseLook
-  }else if(advanced>=2){
-    lastCommittedLook=[0,0]
+    queuedLook.length=0
   }else{
-    uncommittedLook=pulseLook
+    if(advanced)lastCommittedLook=[0,0]
+    if(inputTick&&(pulseLook[0]||pulseLook[1]))queuedLook.push([inputTick,pulseLook])
+    while(queuedLook.length&&queuedLook[0][0]<=g.tick()){
+      const [at,delta]=queuedLook.shift()
+      if(at===g.tick())lastCommittedLook=delta
+    }
+    if(!pipeline&&advanced===1)lastCommittedLook=pulseLook
+    if(!advanced)uncommittedLook=pulseLook
+    for(const [,delta] of queuedLook){
+      uncommittedLook[0]+=delta[0]
+      uncommittedLook[1]+=delta[1]
+    }
   }
   configureTarget(data)
   const drawn = now()
   const sample=timeline?.sample
-  const alpha=sample?.alpha??(rate && !levelHeld && !g.ended() ? Math.min(1,carry) : 1)
+  // Poses interpolate between the previous tick and this one, also when play is catching up.
+  const alpha=sample?.alpha??(rate && !levelHeld && !g.ended() ? normal(carry,0,1) : 1)
   const lens = sample?.camera ?? data.camera ?? (source.game.play ? JSON.parse(g.game_camera(alpha)) : null)
   const missed=missedCuts()
   const fresh = lens?.cut && cutTick !== g.tick()
@@ -1073,7 +1266,7 @@ async function render(data) {
   }
   const shading=data.shading||sample?.lighting?.shading?{...data.shading,...sample?.lighting?.shading}:undefined
   const opts = {...lens, ...sample?.lighting, ...(shading&&{shading}), scale, alpha,
-     seconds:sample?.seconds??(data.menu?data.time:g.tick()/60+(rate?carry/60:0)),
+     seconds:sample?.seconds??(data.menu?data.time:Math.max(0,g.tick()-1+alpha)/60),
      cut:Boolean(data.cut || mustRefresh || cut), clearGi:data.rebuild || rebuildLevel, live:true}
   if(hold)opts.tilesOnly=true
   // Only renderer preferences. Never put cache state into the simulation.
@@ -1123,7 +1316,7 @@ async function render(data) {
     }
   }
   // Surface acquisition can fail after input has already advanced the game.
-  if (!renderer.draw(g,JSON.stringify(opts))) { send('skip',{sequence:data.sequence,tick:g.tick()}); return }
+  if (!renderer.draw(g,JSON.stringify(opts))) { send('skip',{sequence:data.sequence,tick:g.tick(),...(inputTick&&{inputTick})}); return }
   if(hold){
     stream()
     hold.draws++
@@ -1131,7 +1324,7 @@ async function render(data) {
     const found=renderer.tilesFound(),ms=now()-hold.since
     if(found!==undefined)hold.until??=ms+holdMs
     if(found||ms>(hold.until??compileMs)){restored={found:!!found,draws:hold.draws,ms:Math.round(ms)};hold=null}
-    send('skip',{sequence:data.sequence,tick:g.tick()});return
+    send('skip',{sequence:data.sequence,tick:g.tick(),...(inputTick&&{inputTick})});return
   }
   shownTick=g.tick()
   // The page copies the eyes into the headset layer. Chromium 147 crashes
@@ -1158,13 +1351,14 @@ async function render(data) {
   const breakdown=renderer.cpu()
   // The first submitted frame of a resident world owns the new lighting,
   // geometry and memory figures. A skipped surface must retain the cut.
-  if(rebuildLevel||refreshed||data.reportDisplay||data.liveEdit?.requestShadowSnapshot||(data.sequence&31)===0){
+  const fullReport=rebuildLevel||refreshed||data.reportDisplay||data.liveEdit?.requestShadowSnapshot
+  if(fullReport||(data.sequence&31)===0){
      rebuildLevel=false
      // The report reads the latest timestamp row without taking it, so it goes first.
-     const snapshot=JSON.parse(renderer.report())
+     const snapshot=JSON.parse(!fullReport&&renderer.frameReport?renderer.frameReport():renderer.report())
      const cpu=g.timings(),gpu=renderer.timings()
      const budgets = typeof g.budgetTelemetry === 'function' ? JSON.parse(g.budgetTelemetry()) : undefined
-     send('statistics',{gpu,cpu,level:levels?source.game.scene:null,inheritedMaterials:snapshot.inheritedMaterials,renderer:snapshot.mode==='planar'?'planar':'spatial',plane:snapshot.plane,interface:snapshot.interface,bytes:snapshot.memoryEstimate,memoryBudgetMiB:snapshot.tier?.gpuBudgetMiB,memoryPools:snapshot.memoryPools,scalableTargetBytes:snapshot.scalableTargetBytes,gi:snapshot.lighting.bytes,lights:snapshot.localLights,pluginLights:snapshot.pluginLights,grade:snapshot.grade,optics:snapshot.optics,localShadows:snapshot.localShadows,localLightShadowModes:snapshot.localLightShadowModes,sunCascadeRefresh:snapshot.sunCascadeRefresh,sunShadows:snapshot.shading?.sunShadows,...(snapshot.sunShadowAttribution&&{sunShadowAttribution:snapshot.sunShadowAttribution}),opaqueTriangles:snapshot.opaqueTriangles,overdraw:snapshot.overdraw,timing:snapshot.timing,probes:snapshot.lighting,
+     send('statistics',{gpu,cpu,level:levels?source.game.scene:null,inheritedMaterials:snapshot.inheritedMaterials,renderer:snapshot.mode==='planar'?'planar':'spatial',plane:snapshot.plane,interface:snapshot.interface,bytes:snapshot.memoryEstimate,memoryBudgetMiB:snapshot.tier?.gpuBudgetMiB,memoryPools:snapshot.memoryPools,scalableTargetBytes:snapshot.scalableTargetBytes,gi:snapshot.lighting.bytes,lights:snapshot.localLights,...(snapshot.omittedLights&&{omittedLights:snapshot.omittedLights}),pluginLights:snapshot.pluginLights,grade:snapshot.grade,optics:snapshot.optics,localShadows:snapshot.localShadows,localLightShadowModes:snapshot.localLightShadowModes,sunCascadeRefresh:snapshot.sunCascadeRefresh,sunShadows:snapshot.shading?.sunShadows,...(snapshot.sunShadowAttribution&&{sunShadowAttribution:snapshot.sunShadowAttribution}),opaqueTriangles:snapshot.opaqueTriangles,overdraw:snapshot.overdraw,timing:snapshot.timing,probes:snapshot.lighting,
         internal:snapshot.internal,upscaling:snapshot.shading?.upscaling,shading:snapshot.shading,jitter:snapshot.jitter,sky:snapshot.sky,terrainLayers:snapshot.terrainLayers,effects:snapshot.effects,programs:snapshot.graphics,atmosphere:snapshot.atmosphere,slots:snapshot.materials,visibility:snapshot.geometry,
         profile:snapshot.profile,device:snapshot.device,frame:snapshot.frame,tick:g.tick(),output:snapshot.output,
         ...(budgets&&{budgets}),
@@ -1174,7 +1368,7 @@ async function render(data) {
   const failedDetail=failedDetails.size?[...failedDetails.values()]:[]
   const settledNow=detail&&settled()
   completeLater()
-  send('frame',{matrix,frame:renderer.frame_number(),alpha,interface:feedback?JSON.parse(feedback):null,tick:g.tick(),simulation:drawn-before,encode:submitted-drawn,stream:streamed-submitted,
+  send('frame',{matrix,frame:renderer.frame_number(),...(inputTick&&{inputTick}),alpha,interface:feedback?JSON.parse(feedback):null,tick:g.tick(),simulation:drawn-before,encode:submitted-drawn,stream:streamed-submitted,
       ...(data.earlyOnly&&{earlyMaterials:earlyMaterials()}),
       ...(cameraArm&&{cameraArm}),...((views.length||image)&&{views:JSON.parse(renderer.viewLayout()).views.map(v=>v.port)}),...(image&&{stereo:image}),
       breakdown,worker:now()-before,memory:decoders.reduce((sum,d)=>sum+d.bytes,wasm.memory.buffer.byteLength),
@@ -1193,7 +1387,7 @@ function checkpoint(id) {
 }
 function changed() {
   armActive=false
-  carry=0;lastCommittedLook=[0,0];mustRefresh=true;controlKey=null;cutTick=-1;viewCutTick=-1;rttCutTick=-1;shownTick=-1
+  carry=0;queuedThrough=0;queuedLook.length=0;lastCommittedLook=[0,0];mustRefresh=true;controlKey=null;cutTick=-1;viewCutTick=-1;rttCutTick=-1;shownTick=-1
   state(true)
 }
 function resolveControls(proposal,init=false){
@@ -1204,6 +1398,8 @@ function resolveControls(proposal,init=false){
 }
 async function handle(data) {
   const {op,id}=data
+  // A load, edit or command can change a run at the same tick.
+  if(ticks&&op!=='frame'&&op!=='unseen')ticks.stop()
   switch (op) {
     case 'init': return start(data)
     case 'frame': return render(data)
@@ -1358,4 +1554,102 @@ function turn(step){
   work=done.catch(()=>{})
   return done
 }
-self.onmessage=e=>{work=work.then(()=>handle(e.data)).catch(error=>recover(error,e.data))}
+// This worker keeps all WebGPU objects. An opt-in atomic build can run the
+// simulation on another worker with the same module and memory and its own
+// stack. The default module has no dependency on shared memory or isolation.
+async function openPageStore(){
+  const {openKept}=await import('./keep.mjs')
+  return openKept(true,import.meta.url)
+}
+let readerURL=null,readWorker=false
+try{
+  readerURL=new URL('./runtime.mjs?geometry-reads',import.meta.url)
+  readWorker=new URL(import.meta.url).search===readerURL.search
+}catch{}
+let ticks,tickRuntime,tickWorker,pageWorker,discardWorker
+const queuedLook=[]
+let queuedThrough=0
+const drawWorkers=[]
+function startDrawWorkers(bindings,module,memory){
+  if(!bindings.pe_prepare_run || drawWorkers.length)return
+  // Leave cores for the presenter, the simulation, the browser and streaming.
+  const count=Math.min(4,Math.floor(navigator.hardwareConcurrency/2)-1)
+  for(let i=0;i<count;i++){
+    let worker
+    try{
+      worker=new Worker(new URL('./runtime.mjs?prepare',import.meta.url),{type:'module',name:'PsychoEngine draw lists '+(i+1)})
+      worker.onerror=worker.onmessageerror=()=>console.warn('Draw-list worker unavailable')
+      worker.postMessage({op:'prepare-worker',module,memory,thread:bindings.pe_thread_stack?.(2)})
+      drawWorkers.push(worker)
+    }catch{
+      worker?.terminate()
+      break
+    }
+  }
+}
+function startTicks(bindings,module,memory){
+  if(!bindings.pe_cpu_run||tickWorker||navigator.hardwareConcurrency<2)return
+  try{
+    tickWorker=new Worker(new URL('./runtime.mjs?simulation',import.meta.url),{type:'module',name:'PsychoEngine simulation'})
+    const failed=()=>{
+      ticks?.free()
+      ticks=null
+      console.warn('Simulation worker unavailable. Continuing on the player worker.')
+    }
+    tickWorker.onerror=failed
+    tickWorker.onmessageerror=failed
+    tickWorker.postMessage({op:'tick-worker',module,memory,thread:bindings.pe_thread_stack?.(1)})
+    tickRuntime=bindings
+    ticks=new bindings.PendingTick()
+    startDrawWorkers(bindings,module,memory)
+    if(bindings.pe_discard_run && navigator.hardwareConcurrency>=4)startDiscard(module,memory)
+    if(bindings.pe_page_run && navigator.hardwareConcurrency>=4)startPages(module,memory)
+  }catch{
+    tickWorker?.terminate()
+    ticks=null
+  }
+}
+function startDiscard(module,memory){
+  try{
+    discardWorker=new Worker(new URL('./runtime.mjs?discard',import.meta.url),{type:'module',name:'PsychoEngine snapshot cleanup'})
+    discardWorker.onerror=discardWorker.onmessageerror=()=>console.warn('Snapshot worker unavailable. Releasing snapshots locally.')
+    discardWorker.postMessage({op:'discard-worker',module,memory,thread:tickRuntime.pe_thread_stack?.(4)})
+  }catch{
+    discardWorker?.terminate()
+  }
+}
+function startPages(module,memory){
+  try{
+    pageWorker=new Worker(new URL('./runtime.mjs?geometry',import.meta.url),{type:'module',name:'PsychoEngine geometry'})
+    pageWorker.onerror=pageWorker.onmessageerror=()=>{pageWorker=null}
+    pageWorker.postMessage({op:'page-worker',module,memory,thread:tickRuntime.pe_thread_stack?.(3)})
+  }catch{pageWorker=null}
+}
+async function runTicks({module,memory,op,thread}){
+  const bindings=await import('./player.js')
+  bindings.initSync({module,memory,thread,thread_stack_size:2097152})
+  if(op==='discard-worker')bindings.pe_discard_run()
+  else if(op==='page-worker')bindings.pe_page_run()
+  else {
+    // Panic=abort skips Rust destructors. Only this worker can know its
+    // callback has stopped. Never retire a live worker on a timeout.
+    try{
+      if(op==='prepare-worker')bindings.pe_prepare_run()
+      else bindings.pe_cpu_run()
+    }catch(error){
+      bindings.pe_prepare_stopped?.()
+      throw error
+    }
+  }
+}
+self.onmessage=e=>{
+  if(readWorker){
+    fetchPages(e.data).catch(e=>{setTimeout(()=>{throw e},0)})
+    return
+  }
+  if(e.data.op==='tick-worker'||e.data.op==='page-worker'||e.data.op==='prepare-worker'||e.data.op==='discard-worker'){
+    runTicks(e.data).catch(reason=>{setTimeout(()=>{throw reason})})
+    return
+  }
+  work=work.then(()=>handle(e.data)).catch(error=>recover(error,e.data))
+}

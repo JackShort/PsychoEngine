@@ -1,0 +1,118 @@
+/// Input sampled between ticks may face the display camera ahead of the
+/// confirmed pose. This turn never changes a world lens, a pose or an input.
+namespace pe_render
+
+@derive(Copy,Eq,Show)
+pub struct LookPreview {
+    pub yaw: f32 = 0.0f32
+    pub pitch: f32 = 0.0f32
+    pub max_pitch_deg: f32 = 89.0f32
+    pub viewmodel: bool = true
+}
+
+const LOOK_LIMIT: f32 = 6.283185307179586f32
+const INVALID_LOOK: str = "lookPreview expects finite yaw/pitch within ±2π and maxPitchDeg in 1..89.9"
+
+pub fn LookPreview.read(data:std.json.Value)->Result<LookPreview,str> {
+    let preview=LookPreview {}
+    let .Object {keys,values}=data else {return .Err("lookPreview must be an object")}
+    for i in 0u64..keys.len() {
+        let name=keys[i]
+        if name=="viewmodel" {
+            let .Bool {value}=values[i] else {return .Err("lookPreview.viewmodel must be a boolean")}
+            preview.viewmodel=value
+        } else if name=="yaw" || name=="pitch" || name=="maxPitchDeg" {
+            let .Some(number)=values[i].as_f64() else {return .Err(INVALID_LOOK.clone())}
+            if name=="yaw" {preview.yaw=number.to_f32()}
+            else if name=="pitch" {preview.pitch=number.to_f32()}
+            else {preview.max_pitch_deg=number.to_f32()}
+        } else {return .Err("unknown lookPreview field ${name}")}
+    }
+    preview.validate()?
+    .Ok(preview)
+}
+
+fn LookPreview.validate(p:LookPreview)->Result<(),str> {
+    if !(std.f32.abs(p.yaw)<=LOOK_LIMIT && std.f32.abs(p.pitch)<=LOOK_LIMIT
+        && p.max_pitch_deg>=1.0f32 && p.max_pitch_deg<=89.9f32) {
+        return .Err(INVALID_LOOK.clone())
+    }
+    .Ok(())
+}
+
+pub fn LookPreview.continuous(
+    config:world.LookPreview, pending:[f64;2], previous:[f64;2], alpha:f64, cut:bool,
+)->Option<LookPreview> {
+    let carry=if cut {0.0f64} else {std.f64.max(0.0f64,1.0f64-alpha)}
+    let x=pending[0u64]+carry*previous[0u64]
+    let y=pending[1u64]+carry*previous[1u64]
+    if x==0.0f64 && y==0.0f64 {return .None}
+    let limit=LOOK_LIMIT.to_f64()
+    .Some(LookPreview {
+        yaw:std.f64.clamp(x*config.yaw_rad,-limit,limit).to_f32()
+        pitch:std.f64.clamp(y*config.pitch_rad,-limit,limit).to_f32()
+        max_pitch_deg:config.max_pitch_deg.to_f32()
+        viewmodel:config.viewmodel
+    })
+}
+
+/// Apply the same rigid turn around the camera eye to held geometry. The
+/// side vector is computed before yaw so both rotations share a frame.
+pub fn LookPreview.apply(
+    p:LookPreview, eye:pe_math.Vec3, target:pe_math.Vec3,
+)->Result<(pe_math.Vec3,Option<pe_math.Mat4>),str> {
+    p.validate()?
+    let offset=target.sub(eye)
+    let dist=offset.length()
+    if (p.yaw==0.0f32 && p.pitch==0.0f32) || !std.f32.is_finite(dist) || dist<=0.00001f32 {
+        return .Ok((target,.None))
+    }
+    let dir=offset.scale(1.0f32/dist)
+    let base=pe_math.libm_asin(pe_math.f32_clamp(dir.y,-1.0f32,1.0f32).to_f64()).to_f32()
+    let bound=p.max_pitch_deg*(std.f32.PI/180.0f32)
+    let tilt=pe_math.f32_clamp(base+p.pitch,-bound,bound)-base
+    let side=dir.cross(pe_math.Vec3.unit_y()).normalize_or_zero()
+    if side.length_squared()==0.0f32 { side=pe_math.Vec3.unit_x() }
+    let turn=pe_math.Quat.from_rotation_y(-p.yaw).mul_quat(pe_math.Quat.from_axis_angle(side,tilt)).normalize()
+    let corrected=eye.add(turn.mul_vec3(offset))
+    if !p.viewmodel || turn==pe_math.Quat.identity() { return .Ok((corrected,.None)) }
+    let pivot=pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.one(),turn,eye)
+        .mul_mat4(pe_math.Mat4.from_translation(eye.neg()))
+    .Ok((corrected,.Some(pivot)))
+}
+
+fn preview_placement(
+    held:bool, pivot:Option<pe_math.Mat4>, parent:pe_math.Mat4, local:pe_math.Mat4,
+)->pe_math.Mat4 {
+    let place=parent.mul_mat4(local)
+    if held && pivot is .Some(turn) {return turn.mul_mat4(place)}
+    place
+}
+
+test "lookPreview turns toward the cursor, caps pitch, and pivots only the held model" {
+    let eye=pe_math.Vec3.new(4.0f32,2.0f32,-1.0f32)
+    let target=eye.sub(pe_math.Vec3.unit_z().scale(4.0f32))
+    let args=std.json.Value.parse(r#"{"yaw":0.2,"pitch":1.0,"maxPitchDeg":30}"#) catch { _=>.Null }
+    let .Ok(p)=LookPreview.read(args) else {assert false;return}
+    let .Ok((end,matrix))=p.apply(eye,target) else {assert false;return}
+    let .Some(pivot)=matrix else {assert false;return}
+    assert end.x>eye.x && std.f32.abs(end.y-eye.y-2.0f32)<0.0001f32
+    assert std.f32.abs(end.distance(eye)-4.0f32)<0.0001f32
+    assert pivot.transform_point3(eye).distance(eye)<0.0001f32
+    let parent=pe_math.Mat4.from_translation(eye)
+    let local=pe_math.Mat4.from_translation(target.sub(eye))
+    let zero=pe_math.Vec3.zero()
+    assert preview_placement(true,matrix,parent,local).transform_point3(zero).distance(end)<0.0001f32
+    assert preview_placement(false,matrix,parent,local).transform_point3(zero)==target
+    p.viewmodel=false
+    assert p.apply(eye,target)==.Ok((end,.None))
+    p.yaw=7.0f32
+    assert p.apply(eye,target) is .Err(_)
+    p.yaw=1.0f32
+    let .Ok((vertical,_))=p.apply(eye,eye.add(pe_math.Vec3.unit_y())) else {assert false;return}
+    assert std.f32.abs(vertical.distance(eye)-1.0f32)<0.0001f32
+    for text in [r#"{"maxPitchDeg":90}"#, r#"{"pitch":"1"}"#, r#"{"viewmodel":0}"#, r#"{"scale":0.4}"#] {
+        let value=std.json.Value.parse(text) catch { _=>.Null }
+        assert LookPreview.read(value) is .Err(_)
+    }
+}

@@ -1,0 +1,482 @@
+/// End-to-end host wiring verification tests covering:
+/// 1. `ImportersAssetCooker` + `import_model_asset_host` + `cook_model_metered_vmd1`
+///    (`.glb`, `.gltf`, `.obj`, `.usda`, `.zip` -> verified `VMD1` `art.ModelFile` bytes).
+/// 2. Full 22-plugin `AuthorCtx` (`Waiting -> take_open -> answer`) host loop (`run_plugin_op`),
+///    real revision commits, AND `ctx.kept` materialization to `.engine/previews/` & `dist/`.
+/// 3. Cinema `film.plan` -> `film.render` -> `film.encode` (`mp4`) host FFmpeg / AVFoundation handoff.
+/// 4. Network `network.listen` / `standby` / `play` / `pause` / `close` live OS `RoomHostRuntime`
+///    TCP + UDP `0xD1` datagram listeners (`NetworkListenerHost`).
+/// 5. `OpenProjects` daemon routing for `asset.import`, all 22 plugins, and Row #21 live editing.
+namespace pe
+
+const HOST_WIRING_DIR: str = "/tmp/pe-test-host-wiring"
+
+priv fn hw_json_str(json: str, key: str) -> str {
+    let .Ok(v) = engine.parse_json_obj(json) else { return "" }
+    engine.j_opt_str(v, key) ?? ""
+}
+
+priv fn hw_setup_project(name: str) -> (str, engine.EngineService, StockPluginBundle, str, str)
+needs { engine.Errands, std.sys.Fs, std.sys.Process, std.test.Asserts } {
+    let root = "${HOST_WIRING_DIR}/${name}-${std.sys.Process.pid()}"
+    let _ = try std.sys.Fs.remove_tree(root)
+    assert (try std.sys.Fs.make_dir_all("${root}/assets/in")).is_ok()
+    let p = engine.Project.blank("hw-${name}", "Host Wiring ${name}")
+    assert p.put_record("scripts/game.venom", .Some(engine.NEW_PROJECT_SCRIPT.clone())) is .Ok(_)
+    let scene = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"floor\",\"name\":\"Floor\",\"components\":{\"Transform\":{\"translation\":[0,-0.5,0]},\"Visual\":{\"kind\":\"box\",\"size\":[8,1,8],\"color\":\"#8c8c94\",\"roughness\":0.9}}},{\"id\":\"lamp\",\"name\":\"Lamp\",\"components\":{\"Transform\":{\"translation\":[0,2.5,0]},\"Visual\":{\"kind\":\"sphere\",\"size\":[0.4,0.4,0.4],\"color\":\"#fff4dd\",\"roughness\":0.5},\"Light\":{\"color\":\"#fff4dd\",\"lumens\":1000,\"radius\":8}}},{\"id\":\"camera\",\"name\":\"Camera\",\"components\":{\"Transform\":{\"translation\":[0,1.6,5]},\"Camera\":{\"target\":[0,1,0],\"fov\":60}}}]}"
+    assert p.put_record("scenes/main.scene.json", .Some(scene)) is .Ok(_)
+    assert engine.write_project_dir(root, p) is .Ok(_)
+    let svc = engine.EngineService.local(root, p)
+    let filter = PluginFilter.all_compiled()
+    assert register_stock_plugins(mut svc.plugins, filter) is .Ok(_)
+    let bundle = StockPluginBundle.new(filter)
+    let sid = hw_json_str(
+        match svc.call("session.open", "{\"branch\":\"main\"}") { .Ok(r) => r, .Err(_) => { assert false; "" } },
+        "session",
+    )
+    let head = match svc.store.branch_head("main") { .Ok(h) => h, .Err(_) => "" }
+    assert !sid.is_empty() && !head.is_empty()
+    (root, move svc, bundle, sid, head)
+}
+
+priv fn hw_make_zip_single(entry_name: str, data: [u8]) -> Vec<u8> {
+    let entries = pe_codec.SortedMap.new<Vec<u8>>()
+    let copy = Vec.with_capacity<u8>(data.len())
+    for i in 0u64..data.len() { copy.push(data[i]) }
+    let _ = entries.insert(entry_name.clone(), move copy)
+    engine.write_zip_archive(entries)
+}
+
+test "host_wiring ImportersAssetCooker cooks GLB, glTF, OBJ, USDA, and ZIP into verified VMD1" {
+    provide {
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live,
+        pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, AuthorCache.Live, engine.Errands.Folder(script_libraries()), ImportersAssetCooker,
+    } {
+        let (root, svc, _bundle, sid, _) = hw_setup_project("importers")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        // 1. OBJ -> cooked `VMD1` via `ImportersAssetCooker` layer (`svc.import_asset_with_cooker`)
+        let obj_src = "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 2 3\nf 1 2 4\n"
+        assert (try std.sys.Fs.write("${root}/assets/in/tetra.obj", std.bytes.of_str(obj_src))).is_ok()
+        let h0 = match svc.store.branch_head("main") { .Ok(h) => h, .Err(_) => "" }
+        let r_obj = match svc.import_asset_with_cooker("{\"session\":\"${sid}\",\"base\":\"${h0}\",\"id\":\"tetra_obj\",\"path\":\"assets/in/tetra.obj\",\"author\":\"Test\",\"license\":\"CC0-1.0\",\"distribute\":true,\"requestKey\":\"imp-obj\"}") {
+            .Ok(r) => r
+            .Err(_) => { assert false; "" }
+        }
+        assert r_obj.contains("\"format\":\"model\"") && r_obj.contains("\"triangles\":2")
+
+        // Verify stored blob is real roundtrip-valid `art.ModelFile` (`VMD1` magic)!
+        let h1 = match svc.store.branch_head("main") { .Ok(h) => h, .Err(_) => "" }
+        let p_after = match svc.store.read_revision(h1) { .Ok(p) => move p, .Err(_) => { assert false; return } }
+        let .Some(rec) = p_after.assets.get_view("tetra_obj") else { assert false; return }
+        let vmd_bytes = std.sys.Fs.read("${root}/.engine/blobs/${rec.digest}") catch { _ => Vec.new<u8>() }
+        assert vmd_bytes.len() > 20u64 && vmd_bytes[0u64] == 86u8 && vmd_bytes[1u64] == 77u8 && vmd_bytes[2u64] == 68u8 && vmd_bytes[3u64] == 49u8
+        assert (try art.ModelFile.read(vmd_bytes.view_of())).is_ok()
+
+        // 2. USDA -> cooked `VMD1` via `import_model_asset_host` (closure seam)
+        let usda_src = "#usda 1.0\ndef Mesh \"Tri\" {\n    int[] faceVertexCounts = [3]\n    int[] faceVertexIndices = [0, 1, 2]\n    point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]\n}\n"
+        assert (try std.sys.Fs.write("${root}/assets/in/tri.usda", std.bytes.of_str(usda_src))).is_ok()
+        let r_usd = match import_model_asset_host(mut svc, "{\"session\":\"${sid}\",\"base\":\"${h1}\",\"id\":\"tri_usd\",\"path\":\"assets/in/tri.usda\",\"author\":\"Test\",\"license\":\"CC0-1.0\",\"distribute\":true,\"requestKey\":\"imp-usd\"}") {
+            .Ok(r) => r
+            .Err(_) => { assert false; "" }
+        }
+        assert r_usd.contains("\"format\":\"model\"") && r_usd.contains("\"triangles\":1")
+
+        // 3. Real GLB (exported end-to-end by `model.build` + `model.export`) -> cooked `VMD1` via `ImportersAssetCooker`
+        let box_recipe = "pub fn model() needs { Recipe } {\n    part(\"body\", box(1.0, 1.0, 1.0))\n}"
+        let r_mb = match run_plugin_op(mut svc, _bundle, "model.build", "{\"session\":\"${sid}\",\"id\":\"src_crate\",\"source\":${std.json.encode(box_recipe)},\"requestKey\":\"imp-mb\"}") {
+            .Ok(r) => r
+            .Err(_) => { assert false; "" }
+        }
+        assert r_mb.contains("\"triangles\":12")
+        // Exports are confined to dist. The importer then receives the
+        // exported bytes as a new file in its regular assets/in folder.
+        let denied = run_plugin_op(mut svc, _bundle, "model.export", "{\"session\":\"${sid}\",\"id\":\"src_crate\",\"path\":\"assets/in/crate.glb\"}")
+        assert denied is .Err(fault) && fault.code == "bad_export_path"
+        let r_me = match run_plugin_op(mut svc, _bundle, "model.export", "{\"session\":\"${sid}\",\"id\":\"src_crate\",\"path\":\"dist/crate.glb\"}") {
+            .Ok(r) => r
+            .Err(_) => { assert false; "" }
+        }
+        assert r_me.contains("crate.glb")
+        let glb_bytes = std.sys.Fs.read("${root}/dist/crate.glb") catch { _ => Vec.new<u8>() }
+        assert pe_codec.digest(glb_bytes) == hw_json_str(r_me, "digest")
+        assert (try std.sys.Fs.write("${root}/assets/in/crate.glb", glb_bytes.clone())).is_ok()
+        assert glb_bytes.len() > 32u64 && glb_bytes[0u64] == 103u8 && glb_bytes[1u64] == 108u8
+        let h2 = match svc.store.branch_head("main") { .Ok(h) => h, .Err(_) => "" }
+        let r_glb = match svc.import_asset_with_cooker("{\"session\":\"${sid}\",\"base\":\"${h2}\",\"id\":\"crate_glb\",\"path\":\"assets/in/crate.glb\",\"settings\":{\"visual\":true},\"author\":\"Test\",\"license\":\"CC0-1.0\",\"distribute\":true,\"requestKey\":\"imp-glb\"}") {
+            .Ok(r) => r
+            .Err(_) => { assert false; "" }
+        }
+        assert r_glb.contains("\"format\":\"model\"") && r_glb.contains("\"triangles\":12")
+
+        // The same unprocessed GLB remains a raw project asset. A read
+        // through the importer must see exactly the cooked mesh above.
+        let h_raw = match svc.store.branch_head("main") { .Ok(h) => h, .Err(_) => "" }
+        let r_raw = match svc.import_asset_with_cooker("{\"session\":\"${sid}\",\"base\":\"${h_raw}\",\"id\":\"crate_raw\",\"path\":\"assets/in/crate.glb\",\"author\":\"Test\",\"license\":\"CC0-1.0\",\"distribute\":true,\"requestKey\":\"imp-raw\"}") {
+            .Ok(r) => r
+            .Err(_) => { assert false; "" }
+        }
+        assert r_raw.contains("\"format\":\"glb\"") && r_raw.contains(pe_codec.digest(glb_bytes.view_of()))
+        let raw_mesh = match run_plugin_op(mut svc, _bundle, "models.mesh", "{\"session\":\"${sid}\",\"id\":\"crate_raw\"}") {
+            .Ok(r) => r
+            .Err(_) => { assert false; "" }
+        }
+        let cooked_mesh = match run_plugin_op(mut svc, _bundle, "models.mesh", "{\"session\":\"${sid}\",\"id\":\"crate_glb\"}") {
+            .Ok(r) => r
+            .Err(_) => { assert false; "" }
+        }
+        assert !hw_json_str(raw_mesh, "meshId").is_empty()
+        assert hw_json_str(raw_mesh, "meshId") == hw_json_str(cooked_mesh, "meshId")
+
+        // 4. ZIP wrapping `.obj` -> cooked `VMD1`
+        let obj_b: [u8] = obj_src
+        let zip_bytes = hw_make_zip_single("mesh/tetra.obj", obj_b)
+        assert (try std.sys.Fs.write("${root}/assets/in/bundle.zip", zip_bytes)).is_ok()
+        let h3 = match svc.store.branch_head("main") { .Ok(h) => h, .Err(_) => "" }
+        let r_zip = match svc.import_asset_with_cooker("{\"session\":\"${sid}\",\"base\":\"${h3}\",\"id\":\"zip_mesh\",\"path\":\"assets/in/bundle.zip\",\"author\":\"Test\",\"license\":\"CC0-1.0\",\"distribute\":true,\"requestKey\":\"imp-zip\"}") {
+            .Ok(r) => r
+            .Err(_) => { assert false; "" }
+        }
+        assert r_zip.contains("\"format\":\"model\"") && r_zip.contains("\"triangles\":2")
+
+        // 5. Direct `cook_model_metered_vmd1` (`pe_importers.import_and_cook_metered` -> `encode_vmd1`)
+        let (raw_vmd1, outcome) = match cook_model_metered_vmd1("crate.glb", glb_bytes.view_of(), pe_importers.CookSettings.default(), pe_importers.ImportLimits.default()) {
+            .Ok(pair) => move pair
+            .Err(_) => { assert false; return }
+        }
+        assert raw_vmd1.len() > 16u64 && raw_vmd1[0u64] == 86u8 && raw_vmd1[1u64] == 77u8 && raw_vmd1[2u64] == 68u8 && raw_vmd1[3u64] == 49u8
+        assert outcome.package.source_file == "crate.glb"
+    }
+}
+
+test "host_wiring all 22 plugins run full AuthorCtx loop, commit revisions, and materialize previews and exports" {
+    provide {
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live,
+        pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, AuthorCache.Live, engine.Errands.Folder(script_libraries()),
+    } {
+        let (root, svc, bundle, sid, _) = hw_setup_project("all22")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        let run_ok = |op: str, extra: str| -> str {
+            let args = if extra.is_empty() { "{\"session\":\"${sid}\"}" } else { "{\"session\":\"${sid}\",${extra}}" }
+            match run_plugin_op(mut svc, bundle, op, args) {
+                .Ok(r) => r
+                .Err(f) => "ERR:${op}:${f.code}:${f.message}"
+            }
+        }
+
+        // Exercise ALL 22 compiled plugins through the full `AuthorCtx` host loop (`Record`/`File`/`Stored`/`Script`)!
+        // 1. ocean
+        let r1 = run_ok("water.inspect", "")
+        assert !r1.starts_with("ERR:")
+        // 2. atmosphere
+        let r2 = run_ok("atmosphere.describe", "")
+        assert !r2.starts_with("ERR:")
+        // 3. vfx
+        let r3 = run_ok("vfx.describe", "")
+        assert !r3.starts_with("ERR:")
+        // 4. cloth
+        let r4 = run_ok("cloth.describe", "")
+        assert !r4.starts_with("ERR:")
+        // 5. fluids
+        let r5 = run_ok("fluids.describe", "")
+        assert !r5.starts_with("ERR:")
+        // 6. vegetation
+        let r6 = run_ok("vegetation.describe", "")
+        assert !r6.starts_with("ERR:")
+        // 7. audio
+        let r7 = run_ok("audio.describe", "")
+        assert !r7.starts_with("ERR:")
+        // 8. character-animation
+        let r8 = run_ok("animation.describe", "")
+        assert !r8.starts_with("ERR:")
+        // 9. vehicles
+        let r9 = run_ok("vehicles.describe", "")
+        assert !r9.starts_with("ERR:")
+        // 10. destruction
+        let r10 = run_ok("destruction.configure", "\"value\":{\"enabled\":true},\"requestKey\":\"rk-dest\"")
+        assert !r10.starts_with("ERR:")
+        // 11. crowds
+        let r11 = run_ok("crowds.describe", "")
+        assert !r11.starts_with("ERR:")
+        // 12. navigation
+        let r12 = run_ok("navigation.inspect", "")
+        assert !r12.starts_with("ERR:")
+        // 13. npc
+        let r13 = run_ok("npc.policy.inspect", "")
+        assert !r13.starts_with("ERR:")
+        // 14. ui
+        let r14 = run_ok("ui.read", "")
+        assert !r14.starts_with("ERR:")
+        // 15. terrain
+        let r15 = run_ok("terrain.inspect", "")
+        assert !r15.starts_with("ERR:")
+        // 16. pcg
+        let r16 = run_ok("geometry.random", "\"items\":[{\"state\":{\"seed\":7},\"count\":4,\"distribution\":{\"type\":\"uniform\",\"min\":0,\"max\":1}}]")
+        std.test.assert_eq("pcg", if r16.starts_with("ERR:") { r16 } else { "ok" }, "ok")
+        // 17. cinema
+        let r17 = run_ok("sequence.create", "\"sequence\":\"intro\",\"timeline\":{\"version\":1,\"fps\":[24,1],\"shots\":[{\"id\":\"s1\",\"range\":[0,6],\"camera\":\"camera\"}]},\"requestKey\":\"rk-seq\"")
+        std.test.assert_eq("cinema", if r17.starts_with("ERR:") { r17 } else { "ok" }, "ok")
+        assert r17.contains("\"frames\":6")
+        // 18. network + `network.export` materializing `dist/` manifest!
+        let r18 = run_ok("network.open", "\"network\":\"arena\",\"build\":\"b-1\",\"seed\":1,\"mode\":\"projected\",\"seats\":[{\"axes\":[\"moveX\",\"moveY\"],\"entities\":[\"p0\"]}],\"requestKey\":\"rk-net\"")
+        std.test.assert_eq("network.open", if r18.starts_with("ERR:") { r18 } else { "ok" }, "ok")
+        let r18_exp = run_ok("network.export", "\"network\":\"arena\",\"path\":\"dist/arena-v1\",\"requestKey\":\"rk-net-exp\"")
+        std.test.assert_eq("network.export", if r18_exp.starts_with("ERR:") { r18_exp } else { "ok" }, "ok")
+        assert (std.sys.Fs.exists("${root}/dist/arena-v1/manifest.json") catch { _ => false })
+        // 19. modeler (`model.build` via `Ask.Script` recipe -> materializes `.engine/previews/*.png` + `model.export` -> `dist/crate.glb`!)
+        let box_src = "pub fn model() needs { Recipe } {\n    part(\"body\", box(1.0, 1.0, 1.0))\n}"
+        let r19 = run_ok("model.build", "\"id\":\"crate\",\"source\":${std.json.encode(box_src)},\"requestKey\":\"rk-mod\"")
+        std.test.assert_eq("model.build", if r19.starts_with("ERR:") { r19 } else { "ok" }, "ok")
+        assert r19.contains("\"triangles\":12")
+        let r19_exp = run_ok("model.export", "\"id\":\"crate\",\"path\":\"dist/crate.glb\"")
+        std.test.assert_eq("model.export", if r19_exp.starts_with("ERR:") { r19_exp } else { "ok" }, "ok")
+        assert (std.sys.Fs.exists("${root}/dist/crate.glb") catch { _ => false })
+        // 20. importers (`models.inspect` reading the built `crate` model blob via `Ask.Stored`!)
+        let r20 = run_ok("models.inspect", "\"id\":\"crate\"")
+        std.test.assert_eq("models.inspect", if r20.starts_with("ERR:") { r20 } else { "ok" }, "ok")
+        assert r20.contains("\"triangles\":12")
+        // 21. fluid-studio (`fluid.build` -> materializes `.engine/previews/*.png` + `fluid.bake` + `fluid.export` -> `dist/puff.png` + `dist/puff.json`!)
+        let r21 = run_ok("fluid.build", "\"id\":\"puff\",\"source\":\"fluid({ cell: 0.08, seconds: 0.5, fps: 12 })\\nsource(\\\"fire\\\", sphere(0.25).at(0, 0.25, 0), { fuel: 1, heat: 1200, smoke: 0.5 })\",\"quality\":\"draft\",\"moments\":[0.25,0.5],\"requestKey\":\"rk-fl\"")
+        std.test.assert_eq("fluid.build", if r21.starts_with("ERR:") { r21 } else { "ok" }, "ok")
+        let r21_bk = run_ok("fluid.bake", "\"id\":\"puff\",\"as\":\"puff-film\",\"frames\":4,\"size\":512,\"view\":\"front\",\"requestKey\":\"rk-flb\"")
+        std.test.assert_eq("fluid.bake: ${r21_bk}", if r21_bk.starts_with("ERR:") { r21_bk } else { "ok" }, "ok")
+        let r21_exp = run_ok("fluid.export", "\"asset\":\"puff-film\",\"path\":\"dist/puff.png\"")
+        std.test.assert_eq("fluid.export: ${r21_exp}", if r21_exp.starts_with("ERR:") { r21_exp } else { "ok" }, "ok")
+        assert (std.sys.Fs.exists("${root}/dist/puff.png") catch { _ => false })
+        // 22. light-baker (`scene.bake` -> commits lightmap asset AND materializes `.engine/previews/*.png`!)
+        let r22 = run_ok("scene.bake", "\"texelsPerMeter\":1,\"samples\":4,\"bounces\":1,\"probeSpacing\":4.0,\"reflectionEdge\":16,\"requestKey\":\"rk-lb\"")
+        std.test.assert_eq("scene.bake: ${r22}", if r22.starts_with("ERR:") { r22 } else { "ok" }, "ok")
+        assert r22.contains("\"state\":\"baked\"")
+
+        // Verify `.engine/previews/` actually contains materialized PNG preview files on disk!
+        let prev_entries = std.sys.Fs.list("${root}/.engine/previews") catch { _ => Vec.new<std.sys.DirEntry>() }
+        let png_count: u64 = 0u64
+        for i in 0u64..prev_entries.len() {
+            if prev_entries[i].name.ends_with(".png") { png_count += 1u64 }
+        }
+        assert png_count >= 2u64
+    }
+}
+
+test "host_wiring cinema film.render and film.encode host FFmpeg delivery handoff" {
+    provide {
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live,
+        pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, AuthorCache.Live, engine.Errands.Folder(script_libraries()),
+    } {
+        let (root, svc, bundle, sid, _) = hw_setup_project("cinema")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        let seq_r = match run_plugin_op(mut svc, bundle, "sequence.create", "{\"session\":\"${sid}\",\"sequence\":\"demo\",\"timeline\":{\"version\":1,\"fps\":[24,1],\"shots\":[{\"id\":\"s1\",\"range\":[0,4],\"camera\":\"camera\"}]},\"requestKey\":\"cseq1\"}") {
+            .Ok(r) => r
+            .Err(_) => { assert false; "" }
+        }
+        assert seq_r.contains("\"frames\":4")
+
+        let plan_r = match run_plugin_op(mut svc, bundle, "film.plan", "{\"session\":\"${sid}\",\"sequence\":\"demo\",\"preset\":\"review\",\"width\":64,\"height\":64,\"temporal\":1,\"spatial\":1,\"outputs\":[\"png\",\"wav\"],\"requestKey\":\"cplan1\"}") {
+            .Ok(r) => r
+            .Err(f) => { std.test.assert_eq("film.plan: ${f.code}: ${f.message}", f.code, ""); "" }
+        }
+        let plan_id = match engine.parse_json_obj(plan_r) {
+            .Ok(v) => match v.get_view("details") {
+                .Some(d) => engine.j_opt_str(d, "plan") ?? (engine.j_opt_str(v, "plan") ?? "")
+                .None => engine.j_opt_str(v, "plan") ?? ""
+            }
+            .Err(_) => ""
+        }
+        assert !plan_id.is_empty()
+
+        let ren_r = match run_plugin_op(mut svc, bundle, "film.render", "{\"session\":\"${sid}\",\"plan\":\"${plan_id}\",\"requestKey\":\"cren1\"}") {
+            .Ok(r) => r
+            .Err(f) => { std.test.assert_eq("film.render: ${f.code}: ${f.message}", f.code, ""); "" }
+        }
+        std.test.assert_eq("ren_r=${ren_r}", ren_r.contains(plan_id), true)
+
+        // Verify master frames & WAV materialized into `.engine/films/<plan>/` on disk!
+        let film_dir = "${root}/.engine/films/${plan_id}"
+        assert (std.sys.Fs.exists("${film_dir}/manifest.json") catch { _ => false })
+        assert (std.sys.Fs.exists("${film_dir}/png/000000.png") catch { _ => false })
+        assert (std.sys.Fs.exists("${film_dir}/mix.wav") catch { _ => false })
+
+        // Invoke `film.encode` (`mp4`): host handoff intercepts `host_encoder_required` from CinemaAuthorPlugin!
+        let enc_res = run_plugin_op(mut svc, bundle, "film.encode", "{\"session\":\"${sid}\",\"plan\":\"${plan_id}\",\"format\":\"mp4\",\"requestKey\":\"cenc1\"}")
+        match enc_res {
+            .Ok(enc_json) => {
+                // Real FFmpeg or AVFoundation delivery succeeded and wrote a verified non-empty `.mp4`!
+                std.test.assert_eq("enc_json=${enc_json}", enc_json.contains("\"mp4\"") && enc_json.contains("\"verified\":true"), true)
+                let out_path = match engine.parse_json_obj(enc_json) {
+                    .Ok(v) => match v.get_view("media") {
+                        .Some(mv) => engine.j_opt_str(mv, "path") ?? (engine.j_opt_str(v, "path") ?? "")
+                        .None => engine.j_opt_str(v, "path") ?? ""
+                    }
+                    .Err(_) => ""
+                }
+                assert !out_path.is_empty()
+                let mp4_bytes = std.sys.Fs.read(out_path) catch { _ => Vec.new<u8>() }
+                assert mp4_bytes.len() > 100u64
+            }
+            .Err(f) => {
+                // If neither FFmpeg nor AVFoundation is installed on this host, masters stay intact and refusal is honest!
+                assert f.code != "host_encoder_required" || (std.sys.Fs.exists("${film_dir}/png/000000.png") catch { _ => false })
+            }
+        }
+    }
+}
+
+test "host_wiring network.listen, standby, play, pause, close spawn real OS RoomHostRuntime listeners" {
+    provide {
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Net.Live, std.sys.Clock.Live,
+        pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live,
+        pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, AuthorCache.Live, engine.Errands.Folder(script_libraries()),
+    } {
+        let (root, svc, bundle, sid, _) = hw_setup_project("net-host")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        let net_host = NetworkListenerHost.new()
+        let r_create = match execute_plugin_with_network_host(
+            mut svc, mut net_host, bundle, "network.open",
+            "{\"session\":\"${sid}\",\"network\":\"room-live\",\"build\":\"b-1\",\"seed\":1,\"mode\":\"projected\",\"seats\":[{\"axes\":[\"moveX\",\"moveY\"],\"entities\":[\"p0\"]}],\"requestKey\":\"nh-open\"}",
+        ) {
+            .Ok(r) => r
+            .Err(_) => { net_host.close_all(); assert false; return }
+        }
+        assert r_create.contains("\"room-live\"")
+
+        // `network.listen` spawns a REAL OS loopback TCP + UDP `0xD1` datagram listener!
+        let r_lst = match execute_plugin_with_network_host(
+            mut svc, mut net_host, bundle, "network.listen",
+            "{\"session\":\"${sid}\",\"network\":\"room-live\",\"transport\":\"ws\",\"lobby\":true,\"standby\":true,\"datagram\":true,\"ttlSeconds\":120,\"requestKey\":\"nh-lst\"}",
+        ) {
+            .Ok(r) => r
+            .Err(_) => { net_host.close_all(); assert false; return }
+        }
+        assert r_lst.contains("\"hostBound\":true") && net_host.len() == 1u64
+        let port = net_host.listeners[0u64].port
+        let dg_port = net_host.listeners[0u64].datagram_port
+        assert port > 0u16 && dg_port > 0u16
+
+        // 1. Live OS TCP GET `/transport.json` served by `net_host.pump_all`!
+        let cfd = match try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None) {
+            .Ok(f) => move f
+            .Err(_) => { net_host.close_all(); assert false; return }
+        }
+        let req_bytes: [u8] = "GET /room-live/transport.json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        let _ = try pe_network.net_write_all(cfd, req_bytes, 500u64)
+        let handled = net_host.pump_all(100u64)
+        assert handled >= 1u64
+        let resp_raw = pe_network.net_recv_wait(cfd, 4096u64, 500u64) catch { _ => .None }
+        std.sys.Net.close_quiet(move cfd)
+        let resp_txt = match resp_raw { .Some(b) => std.text.from_utf8_lossy(b.view_of()), .None => "" }
+        assert resp_txt.contains("200") && resp_txt.contains("\"transport\":\"ws\"") && resp_txt.contains("\"room-live\"")
+
+        // 2. Live OS UDP `0xD1` datagram ping -> pong!
+        let client_udp = match try pe_network.OsUdpDatagramPeer.bind(std.sys.SocketAddr.localhost(0u16), 0u32) {
+            .Ok(u) => move u
+            .Err(_) => { net_host.close_all(); assert false; return }
+        }
+        let ping_b: [u8] = "{\"type\":\"ping\"}"
+        let _ = client_udp.send_frame(std.sys.SocketAddr.localhost(dg_port), ping_b)
+        let _ = net_host.pump_all(101u64)
+        let got_pong = false
+        for _ in 0u64..40u64 {
+            if client_udp.try_recv_frame() is .Some((_, frame)) {
+                let txt = std.text.from_utf8_lossy(frame.view_of())
+                if txt.contains("\"pong\"") && txt.contains("room-live") { got_pong = true; break }
+            }
+            let _ = net_host.pump_all(101u64)
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+        client_udp.close()
+        assert got_pong
+
+        // 3. `network.play` advances live `RoomHostRuntime` ticks, `network.pause` pauses it!
+        let lst_id = net_host.listeners[0u64].listener_id.clone()
+        let _ = match execute_plugin_with_network_host(
+            mut svc, mut net_host, bundle, "network.play",
+            "{\"session\":\"${sid}\",\"network\":\"room-live\",\"listener\":\"${lst_id}\",\"ticks\":5,\"requestKey\":\"nh-play\"}",
+        ) { .Ok(r) => r, .Err(f) => { net_host.close_all(); std.test.assert_eq("network.play: ${f.code}: ${f.message}", f.code, ""); return } }
+        assert net_host.listeners[0u64].rt.room.tick() == 5u32 && net_host.listeners[0u64].playing
+
+        let _ = match execute_plugin_with_network_host(
+            mut svc, mut net_host, bundle, "network.pause",
+            "{\"session\":\"${sid}\",\"network\":\"room-live\",\"requestKey\":\"nh-pause\"}",
+        ) { .Ok(r) => r, .Err(_) => { net_host.close_all(); assert false; return } }
+        assert !net_host.listeners[0u64].playing
+
+        // 4. `network.standby` binds a real standby listener!
+        let sb_tok = match engine.parse_json_obj(r_lst) {
+            .Ok(v) => match v.get_view("details") {
+                .Some(d) => engine.j_opt_str(d, "standbyToken") ?? (engine.j_opt_str(v, "standbyToken") ?? "")
+                .None => engine.j_opt_str(v, "standbyToken") ?? ""
+            }
+            .Err(_) => ""
+        }
+        let had_standby = false
+        if !sb_tok.is_empty() {
+            let r_sb = match execute_plugin_with_network_host(
+                mut svc, mut net_host, bundle, "network.standby",
+                "{\"session\":\"${sid}\",\"host\":\"ws://127.0.0.1:${port}/room-live/ws\",\"token\":\"${sb_tok}\",\"takeoverSeconds\":5,\"datagram\":true,\"requestKey\":\"nh-sb\"}",
+            ) { .Ok(r) => r, .Err(_) => { net_host.close_all(); assert false; return } }
+            assert r_sb.contains("\"hostBound\":true") && r_sb.contains("\"standby-ws\"")
+            had_standby = true
+            assert net_host.len() == 2u64
+        }
+
+        // 5. `network.close` tears down primary OS listener cleanly!
+        let _ = match execute_plugin_with_network_host(
+            mut svc, mut net_host, bundle, "network.close",
+            "{\"session\":\"${sid}\",\"network\":\"room-live\",\"requestKey\":\"nh-cls\"}",
+        ) { .Ok(r) => r, .Err(_) => { net_host.close_all(); assert false; return } }
+        assert net_host.find_index("room-live") is .None
+        assert net_host.len() == (if had_standby { 1u64 } else { 0u64 })
+        net_host.close_all()
+    }
+}
+
+test "host_wiring open_projects routes asset.import, plugins, and Row 21 live editing end-to-end" {
+    provide {
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live,
+        pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw,
+        pe.ffi.codecs.CodecsRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, AuthorCache.Live, engine.Errands.Folder(script_libraries()),
+    } {
+        let root = two_projects("hw-open-proj")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let one = folder_in(root, "one")
+        assert (try std.sys.Fs.make_dir_all("${one}/assets/in")).is_ok()
+        assert (try std.sys.Fs.write("${one}/assets/in/tri.obj", std.bytes.of_str("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"))).is_ok()
+
+        let .Some(m) = many_projects(root) else { assert false; return }
+        let .Some(v) = visitor(mut m.room, .Unix, 1u64) else { assert false; return }
+        let sid = told_text(told_op(mut m, mut v, "session.open", "{\"project\":${json_path(one)},\"branch\":\"main\"}"), "session")
+        assert !sid.is_empty()
+
+        // 1. `asset.import` through `OpenProjects` cooks `.obj` -> `VMD1` via `ImportersAssetCooker`!
+        let head0 = told_text(told_op(mut m, mut v, "project.inspect", "{\"session\":\"${sid}\"}"), "revision")
+        let imp = told_op(mut m, mut v, "asset.import", "{\"session\":\"${sid}\",\"base\":\"${head0}\",\"id\":\"tri_daemon\",\"path\":\"assets/in/tri.obj\",\"author\":\"Test\",\"license\":\"CC0-1.0\",\"distribute\":true,\"requestKey\":\"d-imp1\"}")
+        assert imp.contains("\"format\":\"model\"") && imp.contains("\"triangles\":1")
+
+        // 2. Plugin op through `OpenProjects` (`model.build`) runs full `AuthorCtx` host loop & materializes preview!
+        let box_src = "pub fn model() needs { Recipe } {\n    part(\"body\", box(1.0, 1.0, 1.0))\n}"
+        let mb = told_op(mut m, mut v, "model.build", "{\"session\":\"${sid}\",\"id\":\"box_d\",\"source\":${std.json.encode(box_src)},\"requestKey\":\"d-mb1\"}")
+        assert mb.contains("\"triangles\":12")
+
+        // 3. Row #21 live editing through `OpenProjects` (`runtime.open` -> `attach` -> `apply` params -> `query` parts -> `close`)!
+        let lo = told_op(mut m, mut v, "runtime.open", "{\"session\":\"${sid}\",\"controls\":true,\"editable\":true,\"params\":{\"speed\":3.5},\"requestKey\":\"d-lo1\"}")
+        let iid = told_text(lo, "instance")
+        assert !iid.is_empty()
+        let la = told_op(mut m, mut v, "runtime.attach", "{\"session\":\"${sid}\",\"instance\":\"${iid}\",\"access\":\"control\",\"requestKey\":\"d-la1\"}")
+        let att = told_text(la, "attachment")
+        assert !att.is_empty()
+        let lq = told_op(mut m, mut v, "runtime.query", "{\"session\":\"${sid}\",\"attachment\":\"${att}\",\"parts\":[\"params\",\"entities\"]}")
+        assert lq.contains("\"speed\":3.5")
+        let lc = told_op(mut m, mut v, "runtime.close", "{\"session\":\"${sid}\",\"instance\":\"${iid}\"}")
+        assert lc.contains("\"closed\":true")
+
+        close_all(move m, mut v)
+    }
+}

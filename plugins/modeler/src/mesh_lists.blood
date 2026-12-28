@@ -1,0 +1,139 @@
+/// Input accepted by model.mesh, inline model.compare and model.bake.
+namespace pe_modeler
+
+priv fn mesh_bad(message:str,fix:str="Give one entry for each vertex in the order of positions.")->pe_plugin.PluginError {
+    pe_plugin.refused("mesh_lists",message,"{\"fix\":${std.json.encode(fix)}}")
+}
+
+priv fn mesh_numbers(obj:std.json.Value,name:str,width:u64,wide:u64=0)->Vec<f64> fails {pe_plugin.PluginError} {
+    let .Some(value)=obj.get_view(name) else {return []}
+    if value is .Null {return []}
+    let .List{items}=value else {fail mesh_bad("`$name` must be a list of numbers.")}
+    let numbers=Vec.with_capacity<f64>(items.len())
+    for i in 0..items.len() {
+        if items[i] is .List{items:row} {
+            if width>0 && row.len()!=width && (wide==0 || row.len()!=wide) {
+                fail mesh_bad("`$name[$i]` has ${row.len()} numbers. Give $width numbers per entry.")
+            }
+            for j in 0..row.len() {
+                let .Some(x)=row[j].as_f64() else {fail mesh_bad("`$name[$i][$j]` must be a finite number.")}
+                if !std.f64.is_finite(x) {fail mesh_bad("`$name[$i][$j]` is not finite.")}
+                numbers.push(x)
+            }
+        } else {
+            let .Some(x)=items[i].as_f64() else {fail mesh_bad("`$name[$i]` must be a finite number.")}
+            if !std.f64.is_finite(x) {fail mesh_bad("`$name[$i]` is not finite.")}
+            numbers.push(x)
+        }
+    }
+    numbers
+}
+
+priv fn mesh_indices(obj:std.json.Value,name:str,width:u64)->Vec<u32> fails {pe_plugin.PluginError} {
+    let values=mesh_numbers(obj,name,width)?
+    let numbers=Vec.with_capacity<u32>(values.len())
+    for i in 0..values.len() {
+        let x=values[i]
+        if x<0.0 || x>=4.0e9 || x!=std.f64.floor(x) {
+            fail mesh_bad("Number $i of `$name` is $x. Give whole numbers from 0.","Count from 0.")
+        }
+        numbers.push(x.to_u32())
+    }
+    numbers
+}
+
+priv struct MeshRows {
+    values:Vec<f64>
+    width:u64
+    corners:bool
+}
+priv fn mesh_rows(obj:std.json.Value,name:str,n:u64,count:u64,width:u64,wide:u64=0)->MeshRows fails {pe_plugin.PluginError} {
+    let numbers=mesh_numbers(obj,name,width,wide)?
+    let length=numbers.len()
+    if length==0 {return MeshRows{values:[],width:0,corners:false}}
+    for by in [false,true] {
+        let rows=if by {count} else {n}
+        for w in [width,wide] {
+            if w!=0 && length==rows*w {return MeshRows{values:move numbers,width:w,corners:by}}
+        }
+    }
+    fail mesh_bad("`$name` has $length numbers. Give ${n*width} for the $n vertices, or ${count*width} for the $count corners.",
+        "Give an entry per vertex, or per corner in the order of triangles.")
+}
+priv fn mesh_value(row:MeshRows,c:u64,v:u64,k:u64)->f64 {
+    row.values[(if row.corners {c} else {v})*row.width+k]
+}
+
+priv fn mesh_uvs(obj:std.json.Value,n:u64,count:u64,chosen:Option<str>,part:str,mut notices:Vec<str>)->MeshRows fails {pe_plugin.PluginError} {
+    let names=Vec.new<str>()
+    let sets=Vec.new<MeshRows>()
+    if obj.get_view("uv") is .Some(_) {
+        let row=mesh_rows(obj,"uv",n,count,2)?
+        if row.width>0 {names.push("uv");sets.push(move row)}
+    }
+    if obj.get_view("uvs") is .Some(named) && !(named is .Null) {
+        if named is .Object{keys,..} {
+            for i in 0..keys.len() {
+                let row=mesh_rows(named,keys[i],n,count,2)?
+                if row.width>0 {names.push(keys[i].clone());sets.push(move row)}
+            }
+        } else if named is .List{..} {
+            let row=mesh_rows(obj,"uvs",n,count,2)?
+            if row.width>0 {names.push("uv");sets.push(move row)}
+        } else {fail mesh_bad("`uvs` is a list or an object with one list per UV set.")}
+    }
+    if chosen is .Some(want) {
+        for i in 0..names.len() {if names[i]==want {return sets[i].clone()}}
+        fail pe_plugin.refused("unknown_uvs","`$part` has no set of texture coordinates `$want`.","{\"known\":${std.json.encode(names)}}")
+    }
+    if names.is_empty() {return MeshRows{values:[],width:0,corners:false}}
+    if names.len()>1 {
+        notices.push("`$part` has ${names.len()} sets of UVs. The asset keeps the first, `${names[0]}`.")
+    }
+    sets[0].clone()
+}
+
+@derive(Copy)
+priv struct MeshSkin {
+    joints:[u16;4]=[0u16;4]
+    weights:[u8;4]=[255u8,0u8,0u8,0u8]
+}
+
+priv fn mesh_skin(obj:std.json.Value,n:u64,bones:u64)->Vec<MeshSkin> fails {pe_plugin.PluginError} {
+    let joints=mesh_indices(obj,"joints",0)?
+    let weights=mesh_numbers(obj,"weights",0)?
+    if joints.len()!=weights.len() {fail mesh_bad("Each entry in `joints` needs one entry in `weights`.")}
+    if joints.is_empty() {return []}
+    let per=joints.len()/n
+    if per==0 || per>16 || per*n!=joints.len() {fail mesh_bad("Give the same count of joints for each vertex, 1 to 16.")}
+    let rows=Vec.with_capacity<MeshSkin>(n)
+    for i in 0..n {
+        let best=[(0u16,0.0f64);4]
+        for k in 0..per {
+            let j=joints[i*per+k]
+            let w=weights[i*per+k]
+            if j>65535 || w<0.0 {fail mesh_bad("Vertex $i has a negative weight or a joint above 65535.")}
+            let pair=(j.to_u16(),w)
+            for m in 0..4 {
+                if pair.1>best[m].1 {
+                    let before=best[m]
+                    best[m]=pair
+                    pair=before
+                }
+            }
+        }
+        let total=best[0].1+best[1].1+best[2].1+best[3].1
+        if !(total>0.0) {fail mesh_bad("No joint moves vertex $i. Its weights are all 0.")}
+        let scaled=[(0u16,0.0f32);4]
+        for k in 0..4 {
+            if best[k].1>0.0 && best[k].0.to_u64()>=bones {
+                fail pe_plugin.refused("unknown_joint","A vertex follows joint ${best[k].0}, but there are $bones.","{}")
+            }
+            scaled[k]=(best[k].0,(best[k].1/total).to_f32())
+        }
+        let (js,ws)=pack_weights_u8(scaled)
+        for k in 0..4 {if ws[k]==0 {js[k]=0}}
+        rows.push(MeshSkin{joints:js,weights:ws})
+    }
+    rows
+}

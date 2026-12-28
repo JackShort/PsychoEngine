@@ -38,5 +38,109 @@ test "roots that joints move lead the list, and long lists fold into lines" {
     let nodes = (blocks * art.CLUSTER_BLOCK).to_u32()
     walk.plan(1u64, blocks * art.CLUSTER_BLOCK * 3u64, { _: u64 => CutPart { nodes: [0u32, nodes], live: true, posed: nodes } })
     assert walk.posed() == [WALK_WIDE.to_u32(), 2u32] && walk.groups() == [((blocks + 63u64) / 64u64).to_u32(), 1u32]
+    assert walk.direct() == [WALK_WIDE.to_u32(), 2u32]
     for i in 0u64..walk.blocks { assert walk.list[i].block == i.to_u32() }
+}
+
+test "browser cut dispatches stay direct while native keeps indirect dispatches" {
+    let walk = CutWalk {}
+    assert walk.direct() == [0u32, 0u32]
+    walk.plan(1u64, 320u64, { _: u64 => CutPart { nodes: [0u32, 300u32], live: true, posed: 0u32 } })
+    assert walk.direct() == [5u32, 1u32]
+
+    let k = Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    let dummy = k.buffer(.Geometry, "dummy walk", 16u64, gpu.BUF_STORAGE | gpu.BUF_INDIRECT)?
+
+    let web_enc = pe_gpu_abi.CommandEncoder.new()
+    web_enc.begin_wide_compute("cull and refine", .None)
+    dispatch_walk(mut web_enc, false, dummy, walk.direct())
+    dispatch_copies(mut web_enc, false, dummy, 4096u64)
+    web_enc.end_compute_pass()
+    assert web_enc.stream.compute_dispatches == 2u32
+    // Verify zero OP_DISPATCH_INDIRECT headers on the browser path.
+    let web_words = web_enc.stream.cmds.view_of()
+    let wi = 0u64
+    let web_directs = 0u64
+    while wi < web_words.len() {
+        let hdr = web_words[wi]
+        let op = hdr & 0xffffu32
+        let words = (hdr >> 16u32).to_u64()
+        assert words >= 1u64
+        assert op != pe_gpu_abi.OP_DISPATCH_INDIRECT
+        if op == pe_gpu_abi.OP_DISPATCH_WORKGROUPS { web_directs += 1u64 }
+        wi += words
+    }
+    assert web_directs == 2u64
+
+    let nat_enc = pe_gpu_abi.CommandEncoder.new()
+    nat_enc.begin_wide_compute("cull and refine", .None)
+    dispatch_walk(mut nat_enc, true, dummy, walk.direct())
+    dispatch_copies(mut nat_enc, true, dummy, 4096u64)
+    nat_enc.end_compute_pass()
+    let indirects = 0u64
+    let nat_words = nat_enc.stream.cmds.view_of()
+    let ni = 0u64
+    while ni < nat_words.len() {
+        let hdr = nat_words[ni]
+        let op = hdr & 0xffffu32
+        let words = (hdr >> 16u32).to_u64()
+        assert words >= 1u64
+        if op == pe_gpu_abi.OP_DISPATCH_INDIRECT { indirects += 1u64 }
+        ni += words
+    }
+    assert indirects == 2u64
+}
+
+test "zero-workgroup dispatches are skipped for empty walks and unposed skins" {
+    let walk = CutWalk {}
+    assert walk.posed() == [0u32, 0u32]
+    assert walk.groups() == [0u32, 0u32]
+    assert walk.direct() == [0u32, 0u32]
+
+    let k = Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    let dummy = k.buffer(.Geometry, "dummy empty walk", 16u64, gpu.BUF_STORAGE | gpu.BUF_INDIRECT)?
+
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    enc.begin_wide_compute("cull and refine", .None)
+    dispatch_walk(mut enc, false, dummy, walk.direct())
+    dispatch_copies(mut enc, false, dummy, 0u64)
+    enc.end_compute_pass()
+    assert enc.stream.compute_dispatches == 0u32
+}
+
+test "Picture cluster overrides default cleanly and accept explicit settings" {
+    let none = pe_math.Vec4.zero()
+    let gray = pe_math.vec4(0.5f32, 0.5f32, 0.5f32, 1.0f32)
+    let p = Picture {
+        lens: Lens {
+            eye: pe_math.vec3(0.0f32, 2.0f32, 5.0f32)
+            target: pe_math.vec3(0.0f32, 2.0f32, 0.0f32)
+            near: 0.1f32
+            far: 500.0f32
+            width: 640u32
+            height: 400u32
+        }
+        sky: SkyLight {
+            sun: pe_math.vec4(0.0f32, 1.0f32, 0.0f32, 3.0f32), direct: gray, solar: pe_math.vec4(0.0f32, 1.0f32, 0.0f32, 1.0f32)
+            lunar: none, aerial: none, ambient_gain: 1.0f32, ambient: pe_math.Vec3.one()
+            diffuse: [none; 9], table: Vec.filled<u8>(256u64, 0u8), table_size: [8u32, 4u32]
+        }
+        now: Conditions { exposure: 1.0f32, display: world.Grade.default().compile().params, weather: none, fog: 0.0f32, land: gray, trail: gray, lake: gray }
+        scenery: art.Geometry.new()
+        models: Models.none()
+        absent: 0u32
+    }
+    assert p.cluster_error is .None
+    assert p.cluster_error_scale == 1.0f32
+    assert p.cluster_depth
+    p.cluster_error = .Some(0.0f32)
+    p.cluster_error_scale = 4.0f32
+    p.cluster_depth = false
+    assert p.cluster_error == .Some(0.0f32) && p.cluster_error_scale == 4.0f32 && !p.cluster_depth
+}
+
+test "diagnostic cut ranges count each plain and packed index once" {
+    let (begin, count) = cut_index_span(true, 557304u32, 22620u32)
+    assert (begin, begin + count) == (557304u32, 579924u32)
+    assert cut_index_span(false, 185768u32, 7540u32) == (begin, count)
 }

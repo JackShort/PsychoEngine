@@ -1,0 +1,88 @@
+/// Reference scenes and bounds from crates/engine/src/image/measure.rs.
+namespace art
+
+priv fn image_code(x: f64) -> u8 {
+    let c = std.f64.min(std.f64.max(x, 0.0), 1.0)
+    let encoded = if c <= 0.0031308 { c * 12.92 } else { 1.055 * std.f64.pow(c, 1.0 / 2.4) - 0.055 }
+    std.f64.round(encoded * 255.0).to_u8()
+}
+
+priv fn image_fixture(w: u32, h: u32, dx: f64, dy: f64, tint: [f64; 3]) -> RgbaImage {
+    let blobs: Vec<[f64; 4]> = []
+    for i in 0u32..40u32 {
+        let r = |k: u32| -> f64 { ((i * 7919u32 + k * 104729u32) % 1009u32).to_f64() / 1009.0 }
+        blobs.push([r(1u32) * w.to_f64(), r(2u32) * h.to_f64(), 4.0 + r(3u32) * 14.0, r(4u32)])
+    }
+    let rgba = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let total = 0.0f64
+            for b in blobs {
+                let u = x.to_f64() - b[0u64] - dx
+                let v = y.to_f64() - b[1u64] - dy
+                total += b[3u64] * 0.5 * std.f64.exp(-(u * u + v * v) / (2.0 * b[2u64] * b[2u64]))
+            }
+            let value = std.f64.min(0.15 + total, 0.45)
+            for c in tint { rgba.push(image_code(value * c)) }
+            rgba.push(255u8)
+        }
+    }
+    RgbaImage { width: w, height: h, rgba: move rgba }
+}
+
+test "image analysis separates exposure, contrast and colour cast" {
+    let b = image_fixture(320u32, 200u32, 0.0, 0.0, [1.0f64; 3])
+    let w = [0u32, 0u32, 320u32, 200u32]
+    let c = image_codes(b, b, w, 2.0, false)
+    assert c.peak == 0u8 && c.psnr() is .None && c.changed == 0u64
+    assert image_difference(b, b, w, c).contains("The pictures are equal.")
+    assert std.f64.abs((image_ssim(b, b, w, []) ?? 0.0) - 1.0) < 1e-9
+    let a = image_fixture(320u32, 200u32, 0.0, 0.0, [2.0f64; 3])
+    let p = a.image_tone(w)
+    let q = b.image_tone(w)
+    assert std.f64.abs(std.f64.log2(p.light / q.light) - 1.0) < 0.02
+    assert std.f64.abs(p.cast[0u64] - q.cast[0u64]) < 0.3
+    assert image_difference(a, b, w, image_codes(a, b, w, 2.0, false)).contains("Brighter by 1.00 stops")
+    let .Some(m) = image_shift(a, b, w) else { assert false; return }
+    assert std.f64.abs(m.x) < 0.1
+    let warm = image_fixture(320u32, 200u32, 0.0, 0.0, [1.25f64, 0.963, 0.63]).image_tone(w)
+    assert std.f64.abs(std.f64.log2(warm.light / q.light)) < 0.03
+    assert warm.cast[0u64] - q.cast[0u64] > 2.0 && warm.cast[1u64] - q.cast[1u64] > 5.0
+}
+
+test "image analysis measures signed subpixel translation despite darkening" {
+    let b = image_fixture(400u32, 300u32, 0.0, 0.0, [1.0f64; 3])
+    let offsets: [[f64; 2]; 3] = [[9.0, -5.0], [2.5, 0.0], [-31.0, 17.0]]
+    for offset in offsets {
+        let a = image_fixture(400u32, 300u32, offset[0u64], offset[1u64], [0.6f64; 3])
+        let .Some(m) = image_shift(a, b, [0u32, 0u32, 400u32, 300u32]) else { assert false; return }
+        assert std.f64.abs(m.x - offset[0u64]) < 0.8 && std.f64.abs(m.y - offset[1u64]) < 0.8
+    }
+    let flat = RgbaImage { width: 64u32, height: 64u32, rgba: Vec.filled<u8>(16384u64, 90u8) }
+    assert image_shift(flat, flat, [0u32, 0u32, 64u32, 64u32]) is .None
+}
+
+test "image analysis excludes noise outside a mask and treats diagnostic opacity independently" {
+    let a = image_fixture(256u32, 256u32, 0.0, 0.0, [1.0f64; 3])
+    let b = RgbaImage { width: a.width, height: a.height, rgba: a.rgba.clone() }
+    let right: Vec<bool> = []
+    let left: Vec<bool> = []
+    for i in 0u64..65536u64 {
+        right.push(i % 256u64 > 140u64)
+        left.push(i % 256u64 <= 140u64)
+        if i % 256u64 < 128u64 {
+            for c in 0u64..3u64 {
+                let at = 4u64 * i + c
+                if (i ^ (i >> 8u64)) & 1u64 == 0u64 { b.rgba[at] += 8u8 } else { b.rgba[at] -= 8u8 }
+            }
+        } else { b.rgba[i * 4u64 + 3u64] = 0u8 }
+    }
+    let w = [0u32, 0u32, 256u32, 256u32]
+    let codes = image_codes(a, b, [0u32, 0u32, 128u32, 256u32], 8.0, false)
+    assert codes.mean == 8.0 && codes.peak == 8u8 && codes.p99 == 8u8 && codes.changed == 0u64
+    assert std.f64.abs((codes.psnr() ?? 0.0) - 20.0 * std.f64.log10(255.0 / 8.0)) < 1e-9
+    assert std.f64.abs((image_ssim(a, b, w, right.view_of()) ?? 0.0) - 1.0) < 1e-9
+    assert (image_ssim(a, b, w, left.view_of()) ?? 1.0) < 0.95
+    assert image_codes(a, b, w, 2.0, true).changed == 65536u64
+    assert image_codes(a, b, w, 2.0, false).changed == 32768u64
+}

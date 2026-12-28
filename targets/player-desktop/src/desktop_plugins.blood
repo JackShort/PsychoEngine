@@ -1,0 +1,87 @@
+namespace pe_player_desktop
+
+// ---------------------------------------------------------------------------
+// Desktop Multi-Plugin & Compiled `pe_script.GameLibrary` Integration Tests
+// ---------------------------------------------------------------------------
+
+priv fn desktop_multi_plugin_project() -> world.Project {
+    let game_json = r##"{"schema":1,"id":"desktop-multi","name":"DesktopMulti","scene":"main","seed":23,"tickLimit":600,"rules":"game","terrain":{"form":"flat"},"environment":{"waterY":0.0},"pluginConfigs":{"ocean":{"spectral":{"level":0.0,"wind":[6,0]}},"destruction":{},"vehicles":{},"navigation":{},"npc":{},"audio":{}},"play":{"state":{},"sdk":{"version":1},"npc":{"profiles":{"sentry":{"range":14,"fov":120}},"agents":{},"ambient":0.2,"traceDepth":4,"policies":{"guard":{"entry":"patrol","modes":{"patrol":{}}}}}}}"##
+    let scene_json = r##"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,6,12]},"Camera":{"target":[0,0,0],"fov":55}}},{"id":"buoy","name":"buoy","components":{"Transform":{"translation":[0,0.4,0]},"Driver":{},"Body":{"kind":"dynamic","mass":2.0,"buoyancy":1.5,"shape":{"type":"box","halfExtents":[0.5,0.5,0.5]}}}},{"id":"guard","name":"guard","components":{"Transform":{"translation":[-3,0.9,0]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}},"Policy":{"policy":"guard","profile":"sentry","targets":["buoy"],"team":"blue"}}},{"id":"cover_a","name":"cover_a","components":{"Transform":{"translation":[-4,0,2]},"Spot":{"tags":["cover"],"snapToNav":true}}}]}"##
+    let script_src = r##"pub fn step(state: str, _input: str) -> Result<str, str> { .Ok("{\"state\":${state}}") }"##
+    let texts = world.ProjectTexts.new(game_json)
+    let _ = texts.scenes.insert("main", scene_json)
+    let _ = texts.scripts.insert("game", script_src)
+    world.read_project_playable(texts).project
+}
+
+test "desktop_plugins: 6 live WorldPlugins tick together deterministically with snapshot/restore & WaterField parity" {
+    let proj = desktop_multi_plugin_project()
+    let script_src = r##"pub fn step(state: str, _input: str) -> Result<str, str> { .Ok("{\"state\":${state}}") }"##
+    let run = match world.Run.start_with(proj.clone_project(), script_src, ProjectScriptModule.new(script_src), pe_stock.DesktopPluginSet.new(), proj.game.seed) {
+        .Ok(r) => move r
+        .Err(issues) => { std.test.assert_eq("desktop Run.start_with", std.text.join(issue_lines(issues), "; "), ""); return }
+    }
+    let active = run.plugins.active_names()
+    assert active.len() >= 6u64
+    assert run.plugins.has_ocean()
+    assert world.PluginServices.has_water(run.plugins)
+
+    // Step 4 ticks -> save snapshot -> step 6 more ticks -> restore snapshot -> step 6 more ticks -> bit-exact digest!
+    assert run.step_n(4u32) is .Ok(4u32)
+    let snap = run.save_snapshot()
+    let plug_bytes = run.plugins.snapshot_bytes()
+    assert plug_bytes.len() > 32u64
+    assert run.step_n(6u32) is .Ok(10u32)
+    let digest_10 = run.digest()
+
+    assert run.restore_snapshot(snap) is .Ok(_)
+    assert run.step_n(6u32) is .Ok(10u32)
+    std.test.assert_eq("desktop 6-plugin restore digest parity", run.digest(), digest_10)
+
+    // Recording replay parity!
+    let rec = run.recording_text()
+    assert run.restore_text(rec) is .Ok(_)
+    std.test.assert_eq("desktop 6-plugin recording replay digest", run.digest(), digest_10)
+}
+
+test "desktop_plugins: real compiled pe_script.GameLibrary executes typed pe.Frame script alongside pe_stock.DesktopPluginSet" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
+        let proj = desktop_multi_plugin_project()
+        let pe_frame_src = r##"@derive(std.Json)
+pub struct State { ticks: u32 = 0u32, bonus: i64 = 10i64 }
+pub fn step(mut s: State, mut f: pe.Frame) {
+    s.ticks += 1u32
+    s.bonus += f.tick.to_i64() * 3i64
+    let p = f.pose("buoy").translation
+    f.set_translation("buoy", [p[0u64] + 0.25f32, p[1u64], p[2u64]])
+}
+"##
+        let _ = proj.scripts.insert("game", pe_frame_src.clone())
+        let srun = match start_desktop_compiled_game(proj.clone_project(), proj.game.seed) {
+            .Ok(r) => move r
+            .Err(why) => { std.test.assert_eq("start_desktop_compiled_game", why, ""); return }
+        }
+        assert srun.step_compiled_n(2u32) is .Ok(2u32)
+        let snap2 = srun.save_snapshot()
+        assert srun.step_compiled_n(2u32) is .Ok(4u32)
+        let d4 = srun.digest()
+        let .Ok((wstate, _)) = srun.module.run.state_of(0u32) else { srun.close_compiled(); assert false; return }
+        // ticks = 4, bonus = 10 + 3*(1+2+3+4) = 40
+        std.test.assert_eq("compiled pe.Frame world state", wstate, "{\"ticks\":4,\"bonus\":40}")
+        assert srun.plugins.active_names().len() >= 6u64
+
+        // Snapshot/restore parity across BOTH compiled GameLibrary AND all 6 live pe_stock.DesktopPluginSet plugins!
+        assert srun.restore_snapshot(snap2) is .Ok(_)
+        assert srun.step_compiled_n(2u32) is .Ok(4u32)
+        std.test.assert_eq("compiled pe.Frame + pe_stock.DesktopPluginSet restore digest", srun.digest(), d4)
+        srun.close_compiled()
+
+        // Fresh independent replay matches digest bit-for-bit!
+        let .Ok(srun2) = start_desktop_compiled_game(proj, proj.game.seed) else {
+            assert false; return
+        }
+        assert srun2.step_compiled_n(4u32) is .Ok(4u32)
+        std.test.assert_eq("compiled pe.Frame replay digest", srun2.digest(), d4)
+        srun2.close_compiled()
+    }
+}

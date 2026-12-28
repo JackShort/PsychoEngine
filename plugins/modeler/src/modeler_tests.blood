@@ -1,0 +1,1315 @@
+/// Comprehensive whole-command and kernel-integration test suite for `plugins/modeler`,
+/// porting the real Rust tests from `origin/main:plugins/modeler/src/**` (including
+/// `a_recipe_becomes_a_model_with_history_and_pictures`, part restoration, `only` dry-runs,
+/// all 10 `model.*` / `scene.lint` commands, VMD1 + MAT1 readback, colliders, LODs,
+/// PNG previews, stock parts library, GLB export, camera PnP, diff, and 3-way merging).
+namespace pe_modeler
+
+// ============================================================================
+// Pure-Venom Test Harness (`ModelerLab`) driving real `AuthorCtx` + `recipe.Recipe.Live`
+// ============================================================================
+
+/// Pure-Venom recipes dispatched by `ModelerLab` when `ctx.script("recipe", source, input)` runs.
+/// Every recipe executes REAL `packages/recipe` -> `packages/kernel` -> `packages/art`!
+priv fn run_test_recipe_source(source: str, input_json: str) -> str {
+    let rep = recipe.Report {}
+    provide { recipe.Recipe.Live(recipe.params_of(input_json)) } {
+        if source=="COAT_SHADING" {
+            let pane=recipe.material("pane",.Glass,recipe.MaterialMore{surface:recipe.surface(.Glass,recipe.SurfaceMore{weight:0.75,ior:1.42}),shadow:false})
+            let coat=recipe.material("coat",.Paint,recipe.MaterialMore{surface:recipe.surface(.Clearcoat,recipe.SurfaceMore{weight:0.6,roughness:0.12,ior:1.55}),brushed:0.4,brushed_turn:0.8})
+            let steel=recipe.material("solid",.Steel)
+            recipe.part("glass",recipe.box(0.2,0.2,0.1).paint(pane))
+            recipe.part("paint",recipe.box(0.2,0.2,0.1).shift([0.25,0.0,0.0]).paint(coat))
+            recipe.part("bare",recipe.box(0.2,0.2,0.1).shift([0.5,0.0,0.0]).paint(steel))
+            recipe.finish(recipe.FinishMore{bake:false})
+        } else if source == "COAT_LEVELS" {
+            let tuft=recipe.coat(.Fur,recipe.CoatMore{length:0.06,width:0.04,cover:1.5,triangles:1500,seed:9,tip:"#965332"})
+            let wood=recipe.material("oak",.Oak)
+            recipe.part("brush",recipe.box(0.4,0.3,0.25).paint(wood),recipe.PartMore{coats:[tuft]})
+            recipe.finish(recipe.FinishMore{atlas:256u32,levels:[recipe.far(640u32),recipe.far(96u32)]})
+        } else if source == "WHEELS_FIRST" {
+            let centers:[ [f64;3];4]=[[-0.5,0.2,-0.8],[0.5,0.2,-0.8],[-0.5,0.2,0.8],[0.5,0.2,0.8]]
+            for i in 0..4u64 {
+                let wheel=recipe.cylinder(0.2,0.1,axis:.X).shift(centers[i])
+                recipe.part("wheel_$i",wheel,joint:recipe.spin(recipe.RIGHT))
+            }
+            recipe.part("body",recipe.box(0.8,0.3,2.0).shift([0.0,0.45,0.0]))
+            recipe.finish(recipe.FinishMore {atlas:256u32})
+        } else if source == "CUPBOARD_V1" || source == "CUPBOARD_V1_PAGED" || source == "CUPBOARD_LOD" {
+            let w = recipe.param("width", 0.6, min: 0.4, max: 1.2)
+            let h = recipe.param("height", 0.8, min: 0.4, max: 2.0)
+            let oak = recipe.material("oak", .Oak)
+            let brass = recipe.material("brass", .Brass)
+            let wall = 0.02
+            let body = recipe.box(w, h, 0.4).shift([0.0, h / 2.0, 0.0])
+                .cut(recipe.box(w - 2.0 * wall, h - 2.0 * wall, 0.4).shift([0.0, h / 2.0, -wall]), recipe.CutMore { label: "inside" })
+                .paint(oak)
+            if source=="CUPBOARD_LOD" {
+                recipe.part("body",body,sockets:[recipe.socket("holder",recipe.point([0.0,0.8,0.0]),accepts:["post"])])
+            } else {recipe.part("body",body)}
+            let leaf = recipe.box(w - 0.006, h - 0.006, 0.02).shift([0.0, h / 2.0, -0.212]).paint(oak)
+            recipe.part("door", leaf, parent: "body", joint: recipe.hinge(recipe.UP, recipe.point([-w / 2.0, h / 2.0, -0.202]), limits: [0.0, 110.0]))
+            let knob=if source=="CUPBOARD_LOD" {recipe.sphere(0.04).shift([w/2.0-0.06,h/2.0,-0.254])} else {recipe.sphere(0.015).shift([w/2.0-0.05,h/2.0,-0.236])}
+            recipe.part("knob",knob.paint(brass),parent:"door")
+            if source=="CUPBOARD_LOD" {
+                recipe.clip("open",[recipe.track("door",[recipe.key(0.0,0.0),recipe.key(1.0,95.0)])],seconds:1.2)
+                recipe.finish(recipe.FinishMore{atlas:256u32,levels:[recipe.far(280u32),recipe.far(180u32)]})
+            } else if source=="CUPBOARD_V1_PAGED" {
+                recipe.finish(recipe.FinishMore{atlas:256u32,levels:[recipe.far(96u32)]})
+            } else {recipe.finish(recipe.FinishMore{atlas:256u32})}
+        } else if source == "CUPBOARD_V2_BAD_KNOB" {
+            let w = recipe.param("width", 0.6, min: 0.4, max: 1.2)
+            let h = recipe.param("height", 0.8, min: 0.4, max: 2.0)
+            let oak = recipe.material("oak", .Oak)
+            let brass = recipe.material("brass", .Brass)
+            let wall = 0.03
+            let body = recipe.box(w, h, 0.4).shift([0.0, h / 2.0, 0.0])
+                .cut(recipe.box(w - 2.0 * wall, h - 2.0 * wall, 0.4).shift([0.0, h / 2.0, -wall]), recipe.CutMore { label: "inside" })
+                .paint(oak)
+            recipe.part("body", body)
+            let leaf = recipe.box(w - 0.006, h - 0.006, 0.02).shift([0.0, h / 2.0, -0.212]).paint(oak)
+            recipe.part("door", leaf, parent: "body", joint: recipe.hinge(recipe.UP, recipe.point([-w / 2.0, h / 2.0, -0.202]), limits: [0.0, 110.0]))
+            recipe.part("knob", recipe.box(0.1, 0.1, 0.01).shift([w / 2.0 - 0.05, h / 2.0, -0.236]).paint(brass), parent: "door")
+            recipe.finish(recipe.FinishMore { atlas: 256u32 })
+        } else if source == "CUPBOARD_V3_THICKER_WALL" {
+            let w = recipe.param("width", 0.6, min: 0.4, max: 1.2)
+            let h = recipe.param("height", 0.8, min: 0.4, max: 2.0)
+            let oak = recipe.material("oak", .Oak)
+            let brass = recipe.material("brass", .Brass)
+            let wall = 0.035
+            let body = recipe.box(w, h, 0.4).shift([0.0, h / 2.0, 0.0])
+                .cut(recipe.box(w - 2.0 * wall, h - 2.0 * wall, 0.4).shift([0.0, h / 2.0, -wall]), recipe.CutMore { label: "inside" })
+                .paint(oak)
+            recipe.part("body", body)
+            let leaf = recipe.box(w - 0.006, h - 0.006, 0.02).shift([0.0, h / 2.0, -0.212]).paint(oak)
+            recipe.part("door", leaf, parent: "body", joint: recipe.hinge(recipe.UP, recipe.point([-w / 2.0, h / 2.0, -0.202]), limits: [0.0, 110.0]))
+            recipe.part("knob", recipe.box(0.1, 0.1, 0.01).shift([w / 2.0 - 0.05, h / 2.0, -0.236]).paint(brass), parent: "door")
+            recipe.finish(recipe.FinishMore { atlas: 256u32 })
+        } else if source == "CUPBOARD_V4_NEW_KNOB" {
+            let w = recipe.param("width", 0.6, min: 0.4, max: 1.2)
+            let h = recipe.param("height", 0.8, min: 0.4, max: 2.0)
+            let oak = recipe.material("oak", .Oak)
+            let brass = recipe.material("brass", .Brass)
+            let wall = 0.035
+            let body = recipe.box(w, h, 0.4).shift([0.0, h / 2.0, 0.0])
+                .cut(recipe.box(w - 2.0 * wall, h - 2.0 * wall, 0.4).shift([0.0, h / 2.0, -wall]), recipe.CutMore { label: "inside" })
+                .paint(oak)
+            recipe.part("body", body)
+            let leaf = recipe.box(w - 0.006, h - 0.006, 0.02).shift([0.0, h / 2.0, -0.212]).paint(oak)
+            recipe.part("door", leaf, parent: "body", joint: recipe.hinge(recipe.UP, recipe.point([-w / 2.0, h / 2.0, -0.202]), limits: [0.0, 110.0]))
+            recipe.part("knob", recipe.sphere(0.03).shift([w / 2.0 - 0.05, h / 2.0, -0.236]).paint(brass), parent: "door")
+            recipe.finish(recipe.FinishMore { atlas: 256u32 })
+        } else if source == "FAILING_RECIPE" {
+            recipe.part("a", recipe.box(1.0, 1.0, 1.0))
+            recipe.part("b", recipe.box(-1.0, 1.0, 1.0))
+        } else if source == "LAYERED_STEEL" {
+            let rust = recipe.layer("rust", recipe.LayerMore { preset: .Rust, on: [recipe.on_edges(0.04)] })
+            let steel = recipe.material("steel", .Steel, layers: [rust])
+            let base = recipe.box(0.5, 0.5, 0.5).shift([0.0, 0.25, 0.0]).paint(steel)
+            recipe.part("block", base)
+            let cap = recipe.box(0.3, 0.1, 0.3).shift([0.0, 0.75, 0.0]).paint(steel)
+            recipe.part("cap", cap, parent: "block")
+            recipe.finish(recipe.FinishMore { atlas: 256u32 })
+        } else if source == "PARAMS_AB" {
+            let w = recipe.param("w", 1.0)
+            let h = recipe.param("h", 1.0)
+            let d = recipe.param("d", 1.0)
+            recipe.part("a", recipe.box(w, h, d))
+            recipe.finish(recipe.FinishMore { atlas: 256u32 })
+        } else if source == "PARAMS_A" {
+            let w = recipe.param("w", 1.0)
+            let h = recipe.param("h", 1.0)
+            recipe.part("a", recipe.box(w, h, 1.0))
+            recipe.finish(recipe.FinishMore { atlas: 256u32 })
+        } else if source == "BRICK_WALL" {
+            let brick = recipe.material("brick", .Brick)
+            recipe.part("wall", recipe.box(1.0, 1.0, 0.1).shift([0.0, 0.5, 0.0]).paint(brick))
+        } else if source == "SHARED_BOX" {
+            recipe.log("coat")
+            let steel = recipe.shared_material("hull", "worn")
+            let gold = recipe.material("ring", .Brass)
+            let piece = recipe.box(1.0, 1.0, 1.0)
+                .paint_inside(gold, recipe.box(0.25, 0.25, 0.25).shift([0.5, 0.0, 0.0]))
+            recipe.part("tank", piece, material: steel)
+        } else if source == "SIMPLE_CRATE" {
+            let wood = recipe.material("wood", .Wood)
+            recipe.part("crate", recipe.box(0.8, 0.8, 0.8).shift([0.0, 0.4, 0.0]).paint(wood), collider: .Box)
+            recipe.finish(recipe.FinishMore { atlas: 256u32 })
+        } else {
+            recipe.part("box", recipe.box(1.0, 1.0, 1.0))
+        }
+        rep = recipe.report()
+    }
+    std.json.encode(rep)
+}
+
+/// In-memory multi-revision project harness matching `EngineService.call_plugin` + `save_edit`.
+struct ModelerLab {
+    revisions: Map<str, Map<str, str>>
+    head: str
+    next_rev: u64
+    blobs: Map<str, Vec<u8>>
+    files: Map<str, str>
+}
+
+fn ModelerLab.new() -> ModelerLab {
+    let initial = Map.new<str, str>()
+    initial.insert("scenes/main.scene.json", "{\"entities\":[]}")
+    let revs = Map.new<str, Map<str, str>>()
+    revs.insert("rev0", move initial)
+    ModelerLab { revisions: move revs, head: "rev0", next_rev: 1u64, blobs: Map.new<str, Vec<u8>>(), files: Map.new<str, str>() }
+}
+
+fn ModelerLab.write_record(mut lab: ModelerLab, path: str, text: str) {
+    let cur = lab.revisions.get_cloned(lab.head) ?? Map.new<str, str>()
+    cur.insert(path.clone(), text.clone())
+    lab.revisions.insert(lab.head.clone(), move cur)
+}
+
+fn ModelerLab.call_raw(mut lab: ModelerLab, op: str, args_json: str) -> Result<str, pe_plugin.PluginError> {
+    let args = std.json.Value.parse(args_json) catch { _ => std.json.object().finish() }
+    let target_rev = text_arg(args, "revision") ?? lab.head.clone()
+    let snap = lab.revisions.get_cloned(target_rev) ?? (lab.revisions.get_cloned(lab.head) ?? Map.new<str, str>())
+    let dry = bool_arg(args, "dryRun", false)
+
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), target_rev.clone())
+    ctx.actor = "maker"
+    for i in 0u64..snap.len() {
+        let path = snap.keys_view()[i]
+        if path.starts_with("materials/") && path.ends_with(".json") {
+            let _ = ctx.material_masters.insert(path[10..path.len()-5].clone(), snap.values_view()[i].clone())
+        }
+        if path.starts_with("material-instances/") && path.ends_with(".json") {
+            let _ = ctx.material_instances.insert(path[19..path.len()-5].clone(), snap.values_view()[i].clone())
+        }
+    }
+    let plugin = ModelerAuthorPlugin {}
+    for _step in 0u64..128u64 {
+        match (try plugin.execute_command(mut ctx, op, args_json)) {
+            .Ok(out) => {
+                // Save kept blobs into content-addressed store (mirrors `Errands.keep`).
+                for k in ctx.kept {
+                    lab.blobs.insert("${k.digest}.${k.format}", k.bytes.clone())
+                }
+                if ctx.changed.is_empty() && !ctx.lean {
+                    return .Ok(out.clone())
+                }
+                let next_snap = snap.clone()
+                let changed_any = false
+                for ch in ctx.changed {
+                    let prev = next_snap.get_cloned(ch.path)
+                    if prev != ch.text { changed_any = true }
+                    match ch.text {
+                        .Some(t) => { let _ = next_snap.insert(ch.path.clone(), t.clone()) }
+                        .None => { let _ = next_snap.remove(ch.path) }
+                    }
+                }
+                let suffix = if dry {
+                    "\"dryRun\":true"
+                } else if !changed_any {
+                    "\"revision\":\"${target_rev}\",\"unchanged\":true"
+                } else {
+                    let new_rev = "rev${lab.next_rev}"
+                    lab.next_rev += 1u64
+                    lab.revisions.insert(new_rev.clone(), move next_snap)
+                    lab.head = new_rev.clone()
+                    "\"revision\":\"${new_rev}\""
+                }
+                if ctx.lean {
+                    let t = out.trim()
+                    let b: [u8] = t
+                    let head_part = std.text.from_utf8_lossy(b[0u64..(b.len() - 1u64)])
+                    let sep = if b.len() > 2u64 { "," } else { "" }
+                    return .Ok("${head_part}${sep}${suffix}}")
+                }
+                return .Ok("{${suffix},\"details\":${out}}")
+            }
+            .Err(.Waiting) => {
+                let .Some(ask) = ctx.take_open() else { return .Err(pe_plugin.refused("plugin_error", "waited for nothing", "{}")) }
+                let ans = match ask {
+                    .Record { path } => match snap.get_cloned(path) {
+                        .Some(text) => pe_plugin.Answer.Text { text }
+                        .None => pe_plugin.Answer.Nothing
+                    }
+                    .File { path } => match lab.files.get_cloned(path) {
+                        .Some(text) => pe_plugin.Answer.Text { text }
+                        .None => pe_plugin.Answer.Nothing
+                    }
+                    .Stored { digest, format } => match lab.blobs.get_cloned("${digest}.${format}") {
+                        .Some(bytes) => pe_plugin.Answer.Bytes { bytes }
+                        .None => pe_plugin.Answer.Nothing
+                    }
+                    .Script { library, source, input } => {
+                        if library == "recipe" {
+                            pe_plugin.Answer.Text { text: run_test_recipe_source(source, input) }
+                        } else if library=="model.record" && lab.revisions.get_cloned(source) is .Some(project) {
+                            if project.get_cloned("assets/${input}.asset.json") is .Some(record) {pe_plugin.Answer.Text{text:record.clone()}}
+                            else {pe_plugin.Answer.Nothing}
+                        } else if library == "model.lint" && source == "save" {
+                            let name = text_arg(args,"save") ?? ""
+                            let _ = lab.files.insert(".engine/lint/${name}.json",input.clone())
+                            pe_plugin.Answer.Text {text:name.clone()}
+                        } else if library == "model.lint" && source == "against" {
+                            pe_plugin.Answer.Text {text:lab.files.get_cloned(".engine/lint/${input}.json") ?? ""}
+                        } else if library == "model.image" && lab.blobs.contains("${input}.image") {
+                            pe_plugin.Answer.Text {text:input.clone()}
+                        } else {
+                            pe_plugin.Answer.Nothing
+                        }
+                    }
+                }
+                ctx.answer(move ask, move ans)
+            }
+            .Err(e) => return .Err(e.clone())
+        }
+    }
+    .Err(pe_plugin.refused("plugin_error", "exceeded max AuthorCtx ask steps", "{}"))
+}
+
+fn ModelerLab.call_json(mut lab: ModelerLab, op: str, args_json: str) -> std.json.Value {
+    match lab.call_raw(op, args_json) {
+        .Ok(txt) => std.json.Value.parse(txt) catch { _ => { assert false; std.json.object().finish() } }
+        .Err(.Refused { message, .. }) => { assert message == ""; std.json.object().finish() }
+        .Err(_) => { assert false; std.json.object().finish() }
+    }
+}
+
+priv fn valid_png_dims(b: [u8]) -> (u32, u32) {
+    if b.len() < 33u64 { return (0u32, 0u32) }
+    if b[0u64] != 137u8 || b[1u64] != 80u8 || b[2u64] != 78u8 || b[3u64] != 71u8 { return (0u32, 0u32) }
+    if b[12u64] != 73u8 || b[13u64] != 72u8 || b[14u64] != 68u8 || b[15u64] != 82u8 { return (0u32, 0u32) }
+    let w = (b[16u64].to_u32() << 24u32) | (b[17u64].to_u32() << 16u32) | (b[18u64].to_u32() << 8u32) | b[19u64].to_u32()
+    let h = (b[20u64].to_u32() << 24u32) | (b[21u64].to_u32() << 16u32) | (b[22u64].to_u32() << 8u32) | b[23u64].to_u32()
+    (w, h)
+}
+
+priv fn j_str(v: std.json.Value, k: str) -> str { text_arg(v, k) ?? "" }
+priv fn j_f64(v: std.json.Value, k: str) -> f64 { f64_arg(v, k, -9999.0) }
+priv fn j_u64(v: std.json.Value, k: str) -> u64 { u64_arg(v, k, 0u64) }
+priv fn j_bool(v: std.json.Value, k: str) -> bool { bool_arg(v, k, false) }
+priv fn j_obj(v: std.json.Value, k: str) -> std.json.Value { match v.get_view(k) { .Some(c) => c.to_owned(), .None => std.json.object().finish() } }
+priv fn near(a: f64, b: f64, eps: f64) -> bool { std.f64.abs(a - b) <= eps }
+
+priv fn blob_bytes_for_preview_path(lab: ModelerLab, ppath: str) -> Option<Vec<u8>> {
+    // Preview path is `"assets/data/<digest>.png"`.
+    if !ppath.starts_with("assets/data/") { return .None }
+    let tail = ppath[12u64..ppath.len()].clone()
+    lab.blobs.get_cloned(tail)
+}
+
+// ============================================================================
+// 1. Port of `a_recipe_becomes_a_model_with_history_and_pictures`
+// ============================================================================
+
+test "a_recipe_becomes_a_model_with_history_and_pictures" {
+    let lab = ModelerLab.new()
+
+    // A small model only has a separate detail page when explicitly requested.
+    let first = lab.call_json("model.build", "{\"id\":\"cupboard\",\"source\":\"CUPBOARD_V1_PAGED\"}")
+    assert j_u64(first, "partCount") == 3u64
+    let rev1 = j_str(first, "revision")
+    assert !rev1.is_empty()
+    assert j_u64(first, "bytes") > 0u64
+    let vmd_dig = j_str(first, "vmdDigest")
+    assert vmd_dig.len() == 64u64
+
+    // Verify thumbnail & preview PNG exist and decode as real PNGs!
+    let views_len = match first.get_view("views") { .Some(.List { items }) => items.len(), _ => 0u64 }
+    // A door with limits brings the two extra views in the Rust modeler.
+    assert views_len == 6u64
+    let labels = j_obj(first, "views")
+    assert labels.encode() == r#"["hero","front","right","top","back","joints open"]"#
+    let thumbs_len = match first.get_view("thumbnails") { .Some(.List { items }) => items.len(), _ => 0u64 }
+    assert thumbs_len == 1u64
+    let preview_path = match first.get_view("previews") {
+        .Some(.List { items }) => if items.len() == 1u64 && items[0u64] is .Str { value } { value.clone() } else { "" }
+        _ => ""
+    }
+    let .Some(png_bytes) = blob_bytes_for_preview_path(lab, preview_path) else { assert false; return }
+    assert png_bytes.len() > 32u64
+    assert png_bytes[0u64] == 137u8 && png_bytes[1u64] == 80u8 && png_bytes[2u64] == 78u8 && png_bytes[3u64] == 71u8
+    let (pw, ph) = valid_png_dims(png_bytes.view_of())
+    assert pw == 1204u32 && ph == 802u32
+
+    // Verify cooked VMD1 binary reads back cleanly via `art.ModelFile.read` with all 3 parts, exact size, LODs, and MAT1 maps!
+    let .Some(vmd_bytes) = lab.blobs.get_cloned("${vmd_dig}.model") else { assert false; return }
+    let .Ok(mf) = (try art.ModelFile.read(vmd_bytes.view_of())) else { assert false; return }
+    let node_names = [n.name.clone() for n in mf.model.rig.nodes]
+    assert node_names.contains("body") && node_names.contains("door") && node_names.contains("knob")
+    assert !mf.model.pieces.is_empty()
+    let total_boxes = 0u64
+    for pc in mf.model.pieces { total_boxes += pc.boxes.len() }
+    // Transform VMD1 pieces through `rig.rest_matrices()` (matching `models.inspect`) and verify exact dimensions!
+    let mf_world = mesh_set_from_model_file(mf, 0u64)
+    let .Some(wb) = mf_world.bounds() else { assert false; return }
+    let wsize = wb.size()
+    assert near(wsize.x, 0.6, 1.0e-3) && near(wsize.y, 0.8, 1.0e-3)
+    assert !mf.stream.vertices.is_empty() && !mf.detail.vertices.is_empty()
+    assert total_boxes > 0u64
+    // Verify MAT1 texture maps packed inside VMD1 decode cleanly via `art.parse_material_stream` + `art.decode_material_tile`!
+    assert !mf.maps.is_empty()
+    let .Ok(spans) = (try art.parse_material_stream(mf.maps[0u64].view_of())) else { assert false; return }
+    assert spans.len() == 3u64
+    assert spans[0].edge==64u32 && spans[1].edge==256u32 && spans[2].edge==512u32
+    let .Ok(detail)=try art.check_detail_stack(spans.view_of()) else {assert false;return}
+    assert detail is .None
+    let game=world.Game.default("cupboard","Cupboard")
+    let terrain=world.Terrain.default()
+    terrain.form=.Void
+    game.terrain=.Some(move terrain)
+    let stage=world.SceneData.new("main")
+    let subject=world.Entity.new("body0","Model")
+    let visual=world.VisualSpec.default()
+    visual.kind="model"
+    visual.asset=.Some("subject")
+    subject.visual=.Some(move visual)
+    stage.entities.push(move subject)
+    let project=world.Project.new(move game,move stage)
+    let _=project.assets.insert("subject",world.Asset {
+        digest:vmd_dig.clone(),format:"model",source:"assets/data/${vmd_dig}.model",
+        license:"",author:"",distribute:false,bytes:vmd_bytes.len(),settings:"{}",surface:.None
+    })
+    let sources=pe_codec.SortedMap.new<Result<Vec<u8>,str>>()
+    let _=sources.insert("subject",.Ok(vmd_bytes.clone()))
+    let scene=art.cook_scene(project,sources)?
+    assert scene.faults.is_empty() && scene.lacks.is_empty()
+    let .Ok(tile) = (try art.decode_material_tile(mf.maps[0u64].view_of(), spans[0u64])) else { assert false; return }
+    assert tile.color.len() == (spans[0u64].edge.to_u64() * spans[0u64].edge.to_u64() * 4u64)
+
+    // 2. A new width moves and resizes parts; recipe source is NOT sent again!
+    let wider = lab.call_json("model.build", "{\"id\":\"cupboard\",\"params\":{\"width\":0.9}}")
+    let changed = j_obj(j_obj(wider, "changes"), "changed")
+    assert j_str(changed, "body").contains("size in x 0.6")
+    assert j_str(changed, "knob").contains("moved (0.15")
+    let w_size = parse_f64_list(j_obj(wider, "size"))
+    assert w_size.len() == 3u64 && near(w_size[0u64], 0.9, 1.0e-3)
+
+    // 3. Each revision keeps its own recipe and parameters.
+    let old_rec = lab.call_json("model.inspect", "{\"id\":\"cupboard\",\"revision\":\"${rev1}\",\"what\":\"recipe\"}")
+    let new_rec = lab.call_json("model.inspect", "{\"id\":\"cupboard\",\"what\":\"recipe\"}")
+    assert j_str(old_rec, "source") == "CUPBOARD_V1_PAGED"
+    assert near(j_f64(j_obj(j_obj(old_rec, "params"), "width"), "value"), 0.6, 1.0e-6)
+    assert near(j_f64(j_obj(j_obj(new_rec, "params"), "width"), "value"), 0.9, 1.0e-6)
+
+    // 4. Building the same thing again changes nothing!
+    let again = lab.call_json("model.build", "{\"id\":\"cupboard\"}")
+    assert j_bool(again, "unchanged")
+    assert j_u64(j_obj(again, "changes"), "unchanged") == 3u64
+
+    // 5. Placing the cupboard in the scene creates disjoint `sectionMask` bodies + 1 hinge `Joint`!
+    let placed = lab.call_json("model.build", "{\"id\":\"cupboard\",\"place\":{\"as\":\"cupboard_1\",\"at\":[1,0,2],\"turn\":30}}")
+    assert j_u64(j_obj(placed, "placed"), "joints") == 1u64
+    let snap = lab.revisions.get_cloned(lab.head) ?? Map.new<str, str>()
+    let .Some(sc_txt) = snap.get_cloned("scenes/main.scene.json") else { assert false; return }
+    let sc_val = std.json.Value.parse(sc_txt) catch { _ => std.json.object().finish() }
+    let mask_root = 0u64; let mask_door = 0u64
+    if sc_val.get_view("entities") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let e = items[i]
+            let eid = j_str(e, "id")
+            let comps = j_obj(e, "components")
+            if eid=="cupboard_1" {
+                mask_root=j_u64(j_obj(comps,"Visual"),"sectionMask")
+                assert j_str(e,"name")=="cupboard_1"
+                assert j_str(j_obj(comps,"Body"),"kind")=="static"
+                assert j_str(j_obj(j_obj(comps,"Body"),"shape"),"type")=="mesh"
+            }
+            if eid == "cupboard_1.door" {
+                mask_door = j_u64(j_obj(comps, "Visual"), "sectionMask")
+                assert j_str(j_obj(comps,"Body"),"kind")=="dynamic"
+                assert j_f64(j_obj(comps,"Body"),"mass")>0.0
+                assert comps.get_view("Joint") is .None
+                assert e.get_view("parent") is .None
+            }
+        }
+    }
+    assert mask_root > 0u64 && mask_door > 0u64
+    assert (mask_root & mask_door) == 0u64
+    let .Some(game)=snap.get_cloned("game.json") else {assert false;return}
+    let settings=std.json.Value.parse(game) catch {_=>std.json.object().finish()}
+    let physics=j_obj(j_obj(settings,"play"),"physics")
+    let .Some(.List {items:joints})=physics.get_view("joints") else {assert false;return}
+    assert joints.len()==1u64
+    assert j_str(joints[0],"a")=="cupboard_1.door"
+    assert j_str(joints[0],"b")=="cupboard_1"
+    assert j_str(j_obj(joints[0],"kind"),"type")=="hinge"
+    assert j_obj(joints[0],"kind").get_view("limits") is .Some(_)
+    assert j_obj(settings,"environment").get_view("reflectionProbes") is .Some(_)
+}
+
+// ============================================================================
+// 2. Failing recipe, `only` dry-run, forgotten params, and part restoration
+// ============================================================================
+
+test "a_failing_recipe_explains_itself_and_changes_nothing" {
+    let lab = ModelerLab.new()
+    let before = lab.head.clone()
+    let res = lab.call_raw("model.build", "{\"id\":\"thing\",\"source\":\"FAILING_RECIPE\"}")
+    match res {
+        .Err(.Refused { code, message, details }) => {
+            assert code == "out_of_range"
+            assert !message.is_empty()
+            let det = std.json.Value.parse(details) catch { _ => std.json.object().finish() }
+            assert j_u64(det, "line") > 0u64
+        }
+        _ => assert false
+    }
+    assert lab.head == before
+    let snap = lab.revisions.get_cloned(lab.head) ?? Map.new<str, str>()
+    assert snap.get_cloned("assets/thing.asset.json") is .None
+}
+
+test "a_quick_look_at_one_part_is_never_saved" {
+    let lab = ModelerLab.new()
+    let _ = lab.call_json("model.build", "{\"id\":\"cupboard\",\"source\":\"CUPBOARD_V1\",\"views\":[]}")
+    let head = lab.head.clone()
+    let look = lab.call_json("model.build", "{\"id\":\"cupboard\",\"only\":[\"door\"],\"params\":{\"height\":1.0},\"views\":[]}")
+    assert j_u64(look, "partCount") == 1u64
+    assert j_bool(look, "dryRun")
+    let only_len = match look.get_view("only") { .Some(.List { items }) => items.len(), _ => 0u64 }
+    assert only_len == 1u64
+    let rem_len = match j_obj(look, "changes").get_view("removed") { .Some(.List { items }) => items.len(), _ => 99u64 }
+    assert rem_len == 0u64
+    assert lab.head == head
+
+    match lab.call_raw("model.build", "{\"id\":\"cupboard\",\"only\":[\"dor\"],\"views\":[]}") {
+        .Err(.Refused { code, details, .. }) => {
+            assert code == "unknown_part"
+            let det = std.json.Value.parse(details) catch { _ => std.json.object().finish() }
+            assert j_str(det, "fix").contains("door")
+        }
+        _ => assert false
+    }
+}
+
+test "one_part_returns_to_an_earlier_revision_and_stays_there" {
+    let lab = ModelerLab.new()
+    let first = lab.call_json("model.build", "{\"id\":\"cupboard\",\"source\":\"CUPBOARD_V1\",\"views\":[]}")
+    let rev1 = j_str(first, "revision")
+    let good_knob = j_obj(lab.call_json("model.inspect", "{\"id\":\"cupboard\",\"part\":\"knob\"}"), "part")
+
+    // Later edit replaces sphere knob with box and thickens body wall.
+    let _ = lab.call_json("model.build", "{\"id\":\"cupboard\",\"source\":\"CUPBOARD_V2_BAD_KNOB\",\"views\":[]}")
+    let back = lab.call_json("model.build", "{\"id\":\"cupboard\",\"restore\":{\"part\":\"knob\",\"revision\":\"${rev1}\"},\"views\":[]}")
+    let changed = j_obj(j_obj(back, "changes"), "changed")
+    assert changed.get_view("knob") is .Some(_)
+    assert changed.get_view("body") is .None
+    let now_knob = j_obj(lab.call_json("model.inspect", "{\"id\":\"cupboard\",\"part\":\"knob\"}"), "part")
+    assert near(j_f64(now_knob, "volume"), j_f64(good_knob, "volume"), 1.0e-7)
+    assert j_str(now_knob, "parent") == j_str(good_knob, "parent")
+
+    // Editing another part keeps the restored knob intact!
+    let other = lab.call_json("model.build", "{\"id\":\"cupboard\",\"source\":\"CUPBOARD_V3_THICKER_WALL\",\"views\":[]}")
+    assert j_str(j_obj(other, "restored"), "knob") == rev1
+    let other_ch = j_obj(j_obj(other, "changes"), "changed")
+    assert other_ch.get_view("body") is .Some(_)
+    assert other_ch.get_view("knob") is .None
+
+    // Editing the knob itself drops restoration and notices the author!
+    let edited = lab.call_json("model.build", "{\"id\":\"cupboard\",\"source\":\"CUPBOARD_V4_NEW_KNOB\",\"views\":[]}")
+    assert edited.get_view("restored") is .None
+    let notice0 = match edited.get_view("notices") {
+        .Some(.List { items }) => if items.len() > 0u64 && items[0u64] is .Str { value } { value.clone() } else { "" }
+        _ => ""
+    }
+    assert notice0.contains("knob")
+
+    // Re-restore knob, then release it explicitly with `restore: { part: "knob" }` (no `revision`)!
+    let _ = lab.call_json("model.build", "{\"id\":\"cupboard\",\"restore\":{\"part\":\"knob\",\"revision\":\"${rev1}\"},\"views\":[]}")
+    let released = lab.call_json("model.build", "{\"id\":\"cupboard\",\"restore\":{\"part\":\"knob\"},\"views\":[]}")
+    assert released.get_view("restored") is .None
+    match lab.call_raw("model.build", "{\"id\":\"cupboard\",\"restore\":{\"part\":\"knob\"},\"views\":[]}") {
+        .Err(.Refused { code, .. }) => assert code == "nothing_restored"
+        _ => assert false
+    }
+}
+
+test "a_new_recipe_says_which_chosen_values_it_drops" {
+    let lab = ModelerLab.new()
+    let _ = lab.call_json("model.build", "{\"id\":\"box\",\"source\":\"PARAMS_AB\",\"params\":{\"w\":2,\"d\":3},\"views\":[]}")
+    // Passing null resets a chosen param back to its recipe default!
+    let reset = lab.call_json("model.build", "{\"id\":\"box\",\"params\":{\"w\":null},\"views\":[]}")
+    let rsize = parse_f64_list(j_obj(reset, "size"))
+    assert rsize.len() == 3u64 && near(rsize[0u64], 1.0, 1.0e-3) && near(rsize[2u64], 3.0, 1.0e-3)
+    let _ = lab.call_json("model.build", "{\"id\":\"box\",\"source\":\"PARAMS_AB\",\"params\":{\"w\":2,\"d\":3},\"views\":[]}")
+    let dropped = lab.call_json("model.build", "{\"id\":\"box\",\"source\":\"PARAMS_A\",\"views\":[]}")
+    let n0 = match dropped.get_view("notices") {
+        .Some(.List { items }) => if items.len() > 0u64 && items[0u64] is .Str { value } { value.clone() } else { "" }
+        _ => ""
+    }
+    assert n0.contains("`w`") && n0.contains("`d`")
+    let kept = lab.call_json("model.build", "{\"id\":\"box\",\"source\":\"PARAMS_A\",\"params\":{\"w\":2},\"views\":[]}")
+    assert kept.get_view("notices") is .None
+}
+
+// ============================================================================
+// 3. `model.inspect` (all 10 modes + layer/mask rendering)
+// ============================================================================
+
+test "model_inspect_all_modes_and_layer_mask" {
+    let lab = ModelerLab.new()
+    let r1 = lab.call_json("model.build", "{\"id\":\"crate\",\"source\":\"LAYERED_STEEL\",\"views\":[]}")
+    let rev1 = j_str(r1, "revision")
+
+    // `parts` & `part`
+    let p_all = lab.call_json("model.inspect", "{\"id\":\"crate\",\"what\":\"parts\"}")
+    assert j_u64(p_all, "total") == 2u64
+    let p_one = lab.call_json("model.inspect", "{\"id\":\"crate\",\"what\":\"part\",\"part\":\"block\"}")
+    assert j_str(j_obj(p_one, "part"), "name") == "block"
+
+    // `surfaces` (returns `rows` containing surface faces + feature edge chains)
+    let surfs = lab.call_json("model.inspect", "{\"id\":\"crate\",\"what\":\"surfaces\",\"part\":\"block\"}")
+    let surf_count = match surfs.get_view("rows") { .Some(.List { items }) => items.len(), _ => 0u64 }
+    assert surf_count >= 6u64
+
+    // `distance` between `block` (top y=0.5) and `cap` (bottom y=0.7) -> gap 0.2 m!
+    let dist = lab.call_json("model.inspect", "{\"id\":\"crate\",\"what\":\"distance\",\"part\":\"block\",\"to\":\"cap\"}")
+    assert near(j_f64(dist, "distance"), 0.2, 1.0e-3)
+
+    // `section` cut at y=0.25 -> cross-section of 0.5 x 0.5 = 0.25 m^2!
+    let sec = lab.call_json("model.inspect", "{\"id\":\"crate\",\"what\":\"section\",\"section\":{\"axis\":\"y\",\"at\":0.25},\"views\":[]}")
+    assert near(j_f64(sec, "area"), 0.25, 1.0e-2)
+
+    // `walls`
+    let walls = lab.call_json("model.inspect", "{\"id\":\"crate\",\"what\":\"walls\"}")
+    let w_rows = match walls.get_view("rows") { .Some(.List { items }) => items.len(), _ => 0u64 }
+    assert w_rows == 2u64
+
+    // `place`
+    let pl = lab.call_json("model.inspect", "{\"id\":\"crate\",\"what\":\"place\"}")
+    let ops_len = match pl.get_view("ops") { .Some(.List { items }) => items.len(), _ => 0u64 }
+    assert ops_len >= 1u64
+
+    // `compare` against rev1
+    let cmp = lab.call_json("model.inspect", "{\"id\":\"crate\",\"what\":\"compare\",\"from\":\"${rev1}\",\"views\":[]}")
+    assert j_u64(j_obj(cmp, "changes"), "unchanged") == 2u64
+
+    // `pictures`: full vs `layer: "rust"` vs `mask: "rust"` produce distinct valid PNGs!
+    let pic_full = lab.call_json("model.inspect", "{\"id\":\"crate\",\"what\":\"pictures\",\"views\":[\"hero\"]}")
+    let pic_layer = lab.call_json("model.inspect", "{\"id\":\"crate\",\"what\":\"pictures\",\"views\":[\"hero\"],\"layer\":\"rust\"}")
+    let pic_mask = lab.call_json("model.inspect", "{\"id\":\"crate\",\"what\":\"pictures\",\"views\":[\"hero\"],\"mask\":\"rust\"}")
+    let p_full = match pic_full.get_view("previews") { .Some(.List { items }) => if items[0u64] is .Str { value } { value.clone() } else { "" }, _ => "" }
+    let p_layer = match pic_layer.get_view("previews") { .Some(.List { items }) => if items[0u64] is .Str { value } { value.clone() } else { "" }, _ => "" }
+    let p_mask = match pic_mask.get_view("previews") { .Some(.List { items }) => if items[0u64] is .Str { value } { value.clone() } else { "" }, _ => "" }
+    assert !p_full.is_empty() && !p_layer.is_empty() && !p_mask.is_empty()
+    assert p_full != p_mask && p_layer != p_mask
+
+    // Unknown layer returns refused error!
+    match lab.call_raw("model.inspect", "{\"id\":\"crate\",\"what\":\"pictures\",\"layer\":\"no_such_layer\"}") {
+        .Err(.Refused { code, .. }) => assert code == "unknown_layer"
+        _ => assert false
+    }
+}
+
+// ============================================================================
+// 4. `model.parts` (stock library search & single-entry evaluation + PNG)
+// ============================================================================
+
+test "model_parts_stock_library_and_thumbnails" {
+    let lab = ModelerLab.new()
+    let list_fast = lab.call_json("model.parts", "{\"query\":\"fastener\",\"views\":[]}")
+    let n_fast = match list_fast.get_view("rows") { .Some(.List { items }) => items.len(), _ => 0u64 }
+    assert n_fast >= 4u64
+
+    let bolt = lab.call_json("model.parts", "{\"entry\":\"stock.bolt\",\"params\":{\"size\":0.012,\"length\":0.05}}")
+    assert j_str(bolt, "entry") == "stock.bolt"
+    assert j_u64(bolt, "triangles") > 12u64
+    assert j_str(bolt, "use").contains("bolt")
+    let ppath = match bolt.get_view("previews") { .Some(.List { items }) => if items[0u64] is .Str { value } { value.clone() } else { "" }, _ => "" }
+    let .Some(bpng) = blob_bytes_for_preview_path(lab, ppath) else { assert false; return }
+    assert bpng[0u64] == 137u8 && bpng[1u64] == 80u8
+
+    let hinge = lab.call_json("model.parts", "{\"entry\":\"stock.hinge\",\"views\":[]}")
+    assert j_str(hinge, "entry") == "stock.hinge"
+    assert j_u64(hinge, "triangles") > 12u64
+}
+
+// ============================================================================
+// 5. `model.export` (GLB 2.0 validation & triangle budget enforcement)
+// ============================================================================
+
+test "model_export_glb_validates_and_enforces_budget" {
+    let lab = ModelerLab.new()
+    let _ = lab.call_json("model.build", "{\"id\":\"cupboard\",\"source\":\"CUPBOARD_V1\",\"views\":[]}")
+
+    let exp = lab.call_json("model.export", "{\"id\":\"cupboard\"}")
+    assert j_str(exp, "format") == "glb"
+    assert j_u64(exp, "bytes") > 64u64
+    let issues_len = match exp.get_view("issues") { .Some(.List { items }) => items.len(), _ => 99u64 }
+    assert issues_len == 0u64
+    let gdig = j_str(exp, "digest")
+    let .Some(gbytes) = lab.blobs.get_cloned("${gdig}.glb") else { assert false; return }
+    assert gbytes[0u64] == 103u8 && gbytes[1u64] == 108u8 && gbytes[2u64] == 84u8 && gbytes[3u64] == 70u8 // "glTF"
+    let check_issues = validate_glb_bytes(gbytes.view_of())
+    assert check_issues.is_empty()
+
+    // Triangle budget refusal with `smaller` advice!
+    match lab.call_raw("model.export", "{\"id\":\"cupboard\",\"budget\":{\"triangles\":2}}") {
+        .Err(.Refused { code, details, .. }) => {
+            assert code == "over_budget"
+            assert details.contains("smaller")
+        }
+        _ => assert false
+    }
+}
+
+// ============================================================================
+// 6. `model.mesh`, `model.levels`, `model.compare`, and `model.bake`
+// ============================================================================
+
+/// Helper to build a JSON cube mesh payload for `model.mesh` (flat positions & triangles arrays).
+priv fn cube_mesh_args_json(id: str, half: f64, levels_json: str) -> str {
+    let h = half
+    "{\"id\":\"$id\",\"levels\":$levels_json,\"materials\":[{\"name\":\"paint\",\"color\":[0.7,0.3,0.2],\"roughness\":0.5,\"metallic\":0.1}],\"mesh\":{\"positions\":[-$h,-$h,-$h,$h,-$h,-$h,$h,$h,-$h,-$h,$h,-$h,-$h,-$h,$h,$h,-$h,$h,$h,$h,$h,-$h,$h,$h],\"triangles\":[0,2,1,0,3,2,4,5,6,4,6,7,0,1,5,0,5,4,2,3,7,2,7,6,1,2,6,1,6,5,3,0,4,3,4,7]}}"
+}
+
+test "model_mesh_levels_compare_and_bake" {
+    let lab = ModelerLab.new()
+
+    // 1. Create a direct mesh asset via `model.mesh` and verify VMD1 readback!
+    let m_hi = lab.call_json("model.mesh", cube_mesh_args_json("cube_hi", 0.5, "[]"))
+    assert j_u64(m_hi, "triangles") == 12u64
+    let hi_dig = j_str(m_hi, "digest")
+    let .Some(hi_bytes) = lab.blobs.get_cloned("${hi_dig}.model") else { assert false; return }
+    let .Ok(hi_mf) = (try art.ModelFile.read(hi_bytes.view_of())) else { assert false; return }
+    assert !hi_mf.stream.vertices.is_empty()
+
+    // 2. Add LODs + convex hull via `model.levels`!
+    let lv = lab.call_json("model.levels", "{\"id\":\"cube_hi\",\"levels\":[8],\"hull\":true}")
+    assert lv.get_view("hull") is .Some(_)
+    let lv_dig = j_str(lv, "digest")
+    let .Some(lv_bytes) = lab.blobs.get_cloned("${lv_dig}.model") else { assert false; return }
+    let .Ok(_) = (try art.ModelFile.read(lv_bytes.view_of())) else { assert false; return }
+
+    // 3. Create slightly smaller low-poly cube and compare high vs low via `model.compare`!
+    let _ = lab.call_json("model.mesh", cube_mesh_args_json("cube_lo", 0.48, "[]"))
+    let cmp = lab.call_json("model.compare", "{\"high\":\"cube_hi\",\"low\":\"cube_lo\"}")
+    assert j_f64(j_obj(cmp, "surface"), "mean") > 0.0
+    assert !j_str(cmp, "verdict").is_empty()
+    let cmp_prev = match cmp.get_view("previews") { .Some(.List { items }) => if items[0u64] is .Str { value } { value.clone() } else { "" }, _ => "" }
+    assert blob_bytes_for_preview_path(lab, cmp_prev) is .Some(_)
+    let .Some(sheet)=blob_bytes_for_preview_path(lab,cmp_prev) else {assert false;return}
+    let (width,height)=valid_png_dims(sheet)
+    assert width==1204 && height==1606
+    assert near(j_f64(j_obj(cmp,"heat"),"to"),0.05,0.000001)
+
+    // 4. Bake high onto low via `model.bake` and verify rays hit + MAT1 inside cooked VMD1!
+    let bk = lab.call_json("model.bake", "{\"id\":\"cube_baked\",\"high\":\"cube_hi\",\"low\":\"cube_lo\",\"size\":64}")
+    assert j_u64(j_obj(bk, "rays"), "hit") > 0u64
+    let bk_dig = j_str(bk, "digest")
+    let .Some(bk_bytes) = lab.blobs.get_cloned("${bk_dig}.model") else { assert false; return }
+    let .Ok(bk_mf) = (try art.ModelFile.read(bk_bytes.view_of())) else { assert false; return }
+    assert !bk_mf.maps.is_empty()
+    let .Ok(bk_spans) = (try art.parse_material_stream(bk_mf.maps[0u64].view_of())) else { assert false; return }
+    assert bk_spans.len() >= 3u64
+    assert (try art.check_detail_stack(bk_spans.view_of())) is .Ok(_)
+    let .Ok(bk_tile) = (try art.decode_material_tile(bk_mf.maps[0u64].view_of(), bk_spans[0u64])) else { assert false; return }
+    assert bk_tile.color.len() == (bk_spans[0u64].edge.to_u64() * bk_spans[0u64].edge.to_u64() * 4u64)
+}
+
+// ============================================================================
+// 7. `model.camera` (PnP pose solver from synthetic 3D->2D correspondences)
+// ============================================================================
+
+test "model_camera_solves_pose_from_correspondences" {
+    let lab = ModelerLab.new()
+    let _ = lab.call_json("model.build", "{\"id\":\"crate\",\"source\":\"SIMPLE_CRATE\",\"views\":[]}")
+
+    let gt = SolvedCamera {
+        eye: DVec3.new(2.0, 1.4, -2.6)
+        target: DVec3.new(0.0, 0.4, 0.0)
+        fov_deg: 48.0
+        roll_deg: 0.0
+    }
+    let w = 640.0; let h = 480.0
+    let pts3: [DVec3; 8] = [
+        DVec3.new(-0.4, 0.0, -0.4), DVec3.new(0.4, 0.0, -0.4),
+        DVec3.new(0.4, 0.8, -0.4), DVec3.new(-0.4, 0.8, -0.4),
+        DVec3.new(-0.4, 0.0, 0.4), DVec3.new(0.4, 0.0, 0.4),
+        DVec3.new(0.4, 0.8, 0.4), DVec3.new(-0.4, 0.8, 0.4),
+    ]
+    let rows: Vec<str> = []
+    for i in 0u64..8u64 {
+        let (u, v, z) = cam_project(gt, pts3[i], w, h)
+        assert z > 0.0
+        rows.push("{\"name\":\"p$i\",\"at\":[${pts3[i].x},${pts3[i].y},${pts3[i].z}],\"pixel\":[$u,$v]}")
+    }
+    let args = "{\"id\":\"crate\",\"size\":[640,480],\"fov\":48.0,\"points\":[${std.text.join(rows, ",")}]}"
+    let solved = lab.call_json("model.camera", args)
+    assert j_bool(solved, "settled")
+    assert j_f64(solved, "off") < 2.0
+    let eye = parse_f64_list(j_obj(j_obj(solved, "camera"), "eye"))
+    assert eye.len() == 3u64
+    assert DVec3.length(DVec3.new(eye[0u64], eye[1u64], eye[2u64]) - gt.eye) < 0.15
+}
+
+// ============================================================================
+// 8. `scene.lint` (fault detection, `allow` glob, `save`/`against` baselines)
+// ============================================================================
+
+test "scene_lint_detects_faults_and_baselines" {
+    let lab = ModelerLab.new()
+    let _ = lab.call_json("model.build", "{\"id\":\"crate\",\"source\":\"SIMPLE_CRATE\",\"views\":[]}")
+
+    // Write a scene with:
+    // - `a` (dynamic) & `b` (fixed) overlapping on ground (`inside`)
+    // - `floater` floating at y=0.2 (`floats`)
+    // - `buried` sunk below ground at y=-0.8 (`buried`)
+    // - `lamp` inside `a` at y=0.4 (`dark`)
+    let scene_bad = "{\"entities\":[{\"id\":\"a\",\"components\":{\"Transform\":{\"translation\":[0,0,0],\"scale\":[1,1,1]},\"Body\":{\"kind\":\"dynamic\",\"shape\":{\"type\":\"box\",\"halfExtents\":[0.4,0.4,0.4]}},\"Visual\":{\"parts\":[{\"kind\":\"model\",\"asset\":\"crate\"}]}}},{\"id\":\"b\",\"components\":{\"Transform\":{\"translation\":[0.2,0,0],\"scale\":[1,1,1]},\"Visual\":{\"parts\":[{\"kind\":\"model\",\"asset\":\"crate\"}]}}},{\"id\":\"floater\",\"components\":{\"Transform\":{\"translation\":[3,0.2,0],\"scale\":[1,1,1]},\"Visual\":{\"parts\":[{\"kind\":\"model\",\"asset\":\"crate\"}]}}},{\"id\":\"buried\",\"components\":{\"Transform\":{\"translation\":[-3,-0.8,0],\"scale\":[1,1,1]},\"Visual\":{\"parts\":[{\"kind\":\"model\",\"asset\":\"crate\"}]}}},{\"id\":\"lamp\",\"components\":{\"Transform\":{\"translation\":[0,0.4,0],\"scale\":[1,1,1]},\"Light\":{\"color\":\"#fff5e0\",\"lumens\":200,\"radius\":3}}}]}"
+    lab.write_record("scenes/main.scene.json", scene_bad)
+
+    let lint1 = lab.call_json("scene.lint", "{\"save\":\"base1\"}")
+    assert !j_str(lint1, "revision").is_empty()
+    assert j_u64(j_obj(lint1, "saved"), "findings") == j_u64(j_obj(lint1, "saved"), "issues")
+    let counts = j_obj(lint1, "counts")
+    assert j_u64(counts, "inside") >= 1u64
+    assert j_u64(counts, "floats") >= 1u64
+    assert j_u64(counts, "buried") >= 1u64
+    assert j_u64(counts, "dark") == 1u64
+
+    // `allow: [["*", "*"]]` suppresses `inside` pairs!
+    let lint_allow = lab.call_json("scene.lint", "{\"allow\":[[\"*\",\"*\"]]}")
+    assert j_u64(j_obj(lint_allow, "counts"), "inside") == 0u64
+
+    // Moving the offending things to safe positions resolves the findings.
+    let scene_clean = scene_bad.replace("[0.2,0,0]","[1.5,0,0]").replace("[3,0.2,0]","[3,0,0]").replace("[-3,-0.8,0]","[-3,0,0]").replace("[0,0.4,0]","[0,2,0]")
+    lab.write_record("scenes/main.scene.json", scene_clean)
+    let lint2 = lab.call_json("scene.lint", r#"{"against":"base1"}"#)
+    assert j_bool(lint2, "ok")
+    let against = j_obj(lint2, "against")
+    assert j_u64(against, "solved") >= 3u64 && j_u64(against, "new") == 0u64
+
+    // Deleting them instead makes the original findings inapplicable.
+    let scene_one = "{\"entities\":[{\"id\":\"a\",\"components\":{\"Transform\":{\"translation\":[0,0,0],\"scale\":[1,1,1]},\"Visual\":{\"parts\":[{\"kind\":\"model\",\"asset\":\"crate\"}]}}},{\"id\":\"sun\",\"components\":{\"Transform\":{\"translation\":[0,5.0,0],\"scale\":[1,1,1]},\"Light\":{\"kind\":\"directional\"}}}]}"
+    lab.write_record("scenes/main.scene.json", scene_one)
+    let removed = lab.call_json("scene.lint", r#"{"against":"base1"}"#)
+    assert j_bool(removed, "ok")
+    let gone = j_obj(removed, "against")
+    assert j_u64(gone, "gone") >= 3u64 && j_u64(gone, "solved") == 0u64
+}
+
+// ============================================================================
+// 9. Diff (`diff_lines`/`diff_words`), Rights Merging & 3-Way Model Merging
+// ============================================================================
+
+priv fn eval_doc_for_merge(tag: str) -> recipe.Doc {
+    let rep = recipe.Report {}
+    provide { recipe.Recipe.Live(Map.new<str, std.json.Value>()) } {
+        let oak = recipe.material("oak", .Oak)
+        let brass = recipe.material("brass", .Brass)
+        if tag == "base" {
+            recipe.part("body", recipe.box(0.6, 0.8, 0.4).shift([0.0, 0.4, 0.0]).paint(oak))
+            recipe.part("knob", recipe.sphere(0.015).shift([0.2, 0.4, -0.22]).paint(brass), parent: "body")
+        } else if tag == "ours_knob" {
+            recipe.part("body", recipe.box(0.6, 0.8, 0.4).shift([0.0, 0.4, 0.0]).paint(oak))
+            recipe.part("knob", recipe.sphere(0.025).shift([0.2, 0.4, -0.22]).paint(brass), parent: "body")
+        } else if tag == "theirs_body_and_shelf" {
+            recipe.part("body", recipe.box(0.6, 0.8, 0.5).shift([0.0, 0.4, 0.0]).paint(oak))
+            recipe.part("knob", recipe.sphere(0.015).shift([0.2, 0.4, -0.22]).paint(brass), parent: "body")
+            recipe.part("shelf", recipe.box(0.56, 0.02, 0.35).shift([0.0, 0.4, 0.0]).paint(oak), parent: "body")
+        } else {
+            // `theirs_knob_conflict`: edits knob differently from `ours_knob`!
+            recipe.part("body", recipe.box(0.6, 0.8, 0.4).shift([0.0, 0.4, 0.0]).paint(oak))
+            recipe.part("knob", recipe.box(0.04, 0.04, 0.02).shift([0.2, 0.4, -0.22]).paint(brass), parent: "body")
+        }
+        rep = recipe.report()
+    }
+    rep.document ?? recipe.Doc.empty()
+}
+
+test "diff_and_three_way_model_merge_and_rights" {
+    // 1. Line & word 3-way diff/merge tests (ported from `diff.rs`).
+    let hunks = diff_lines("one\ntwo\nthree\n", "one\nTWO\nthree\n", "one\ntwo\nthree\nfour\n")
+    assert hunks.len() == 1u64
+    let merged_w = diff_words("box(1, 2, 3)", "box(1, 4, 3)", "box(1, 2, 5)")
+    assert merged_w == .Some("box(1, 4, 5)")
+    assert diff_words("box(1, 2, 3)", "box(1, 4, 3)", "box(1, 9, 3)") is .None
+
+    // 2. Rights merging (stricter `distribute` wins; license conflict resolves with `choose`).
+    let r_base = AssetRights { author: "Alice", license: "MIT", distribute: true }
+    let r_ours = AssetRights { author: "Alice", license: "Apache-2.0", distribute: true }
+    let r_theirs = AssetRights { author: "Bob", license: "MIT", distribute: false }
+    let m1 = merge_rights(.Some(r_base.clone()), r_ours, r_theirs, Map.new<str, u64>(), .None)
+    match m1 {
+        .Ok(mr) => {
+            assert mr.rights.license == "Apache-2.0"
+            assert mr.rights.author == "Bob"
+            assert !mr.rights.distribute // stricter false wins!
+        }
+        .Err(_) => assert false
+    }
+    let r_theirs_lic = AssetRights { author: "Bob", license: "GPL-3.0", distribute: true }
+    assert merge_rights(.Some(r_base.clone()), r_ours, r_theirs_lic, Map.new<str, u64>(), .None) is .Err(_)
+    match merge_rights(.Some(r_base.clone()), r_ours, r_theirs_lic, Map.new<str, u64>(), .Some(1u64)) {
+        .Ok(mr) => assert mr.rights.license == "GPL-3.0"
+        .Err(_) => assert false
+    }
+
+    // 3. 3-way model merge: non-overlapping edits (`ours`: knob, `theirs`: body + shelf) merge cleanly!
+    let make_side = |rev: str, src: str, tag: str| -> MergeSide {
+        let doc = eval_doc_for_merge(tag)
+        let cache = kernel.eval.Cache.new()
+        let m = match (try kernel.eval.evaluate(doc, mut cache)) {
+            .Ok((mod, _)) => mod
+            .Err(_) => kernel.Model { parts: [], materials: [], clips: [], skeleton: .None, finish: .None, eyes: .None, stand_ins: [] }
+        }
+        let (facts, _, _) = build_model_facts(m)
+        let rec = Record.describe(m, facts)
+        rec.source = src.clone()
+        MergeSide { revision: rev.clone(), record: move rec, doc: move doc }
+    }
+    let base_side = make_side("rev1", "line1\nknob(0.015)\nbody(0.4)\n", "base")
+    let ours_side = make_side("rev2a", "line1\nknob(0.025)\nbody(0.4)\n", "ours_knob")
+    let theirs_side = make_side("rev2b", "line1\nknob(0.015)\nbody(0.5)\nshelf()\n", "theirs_body_and_shelf")
+    let .Ok(clean_res) = (try merge_models(base_side, ours_side, theirs_side, Map.new<str, u64>(), .None)) else { assert false; return }
+    match clean_res {
+        .Ok(plan) => {
+            assert plan.from_ours.contains("knob")
+            assert plan.from_theirs.contains("body") && plan.from_theirs.contains("shelf")
+            assert plan.source.contains("knob(0.025)") && plan.source.contains("body(0.5)") && plan.source.contains("shelf()")
+            // Evaluate merged doc through `packages/kernel` and verify all 3 parts exist!
+            let cache = kernel.eval.Cache.new()
+            let .Ok((merged_model, _)) = (try kernel.eval.evaluate(plan.doc, mut cache)) else { assert false; return }
+            assert merged_model.parts.len() == 3u64
+            let pnames = [p.name.clone() for p in merged_model.parts]
+            assert pnames.contains("body") && pnames.contains("knob") && pnames.contains("shelf")
+        }
+        .Err(_) => assert false
+    }
+
+    // 4. 3-way model merge: both sides edit `knob` -> conflict on `"knob"`, resolves cleanly with `choose["knob"] = 1`!
+    let theirs_conflict = make_side("rev2c", "line1\nknob(box)\nbody(0.4)\n", "theirs_knob_conflict")
+    let .Ok(conf_res) = (try merge_models(base_side, ours_side, theirs_conflict, Map.new<str, u64>(), .None)) else { assert false; return }
+    match conf_res {
+        .Ok(_) => assert false
+        .Err(conflicts) => {
+            assert conflicts.len() == 1u64
+            assert conflicts[0u64].item == "knob"
+        }
+    }
+    let choose = Map.new<str, u64>()
+    choose.insert("knob", 1u64)
+    let .Ok(resolved_res) = (try merge_models(base_side, ours_side, theirs_conflict, choose, .None)) else { assert false; return }
+    match resolved_res {
+        .Ok(plan) => {
+            assert plan.from_theirs.contains("knob")
+            let cache = kernel.eval.Cache.new()
+            let .Ok((m_res, _)) = (try kernel.eval.evaluate(plan.doc, mut cache)) else { assert false; return }
+            assert m_res.parts.len() == 2u64
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "modeler_enrich_input_schema_populates_enums_and_descriptions" {
+    let plug = ModelerAuthorPlugin.new()
+    let build_base = std.json.Value.parse("{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"quality\":{\"type\":\"string\"},\"look\":{\"type\":\"string\"}}}")?
+    let build_out = pe_plugin.AuthorPlugin.enrich_input_schema(plug, "model.build", build_base)
+    let build_txt = std.json.encode<std.json.Value>(build_out)
+    assert build_txt.contains("\"enum\":[\"draft\",\"standard\",\"high\",\"ultra\"]")
+    assert build_txt.contains("\"enum\":[\"quick\",\"game\",\"traced\"]")
+
+    let lint_base = std.json.Value.parse("{\"type\":\"object\",\"properties\":{\"kinds\":{\"type\":\"array\"}}}")?
+    let lint_out = pe_plugin.AuthorPlugin.enrich_input_schema(plug, "scene.lint", lint_base)
+    let lint_txt = std.json.encode<std.json.Value>(lint_out)
+    assert lint_txt.contains("\"collider\"") && lint_txt.contains("\"coarse\"") && lint_txt.contains("\"flicker\"")
+}
+
+test "vehicle placement fits each spring and switches between carried wheels and physical joints" {
+    let lab=ModelerLab.new()
+    let result=lab.call_json("model.build",r#"{"id":"cart","source":"WHEELS_FIRST","place":{"drive":true},"views":[],"quality":"draft"}"#)
+    let placed=j_obj(result,"placed")
+    assert j_u64(placed,"joints")==0
+    let how=j_obj(placed,"drives")
+    assert j_bool(how,"camera")
+    assert j_str(j_obj(how,"keys"),"brake")=="Space"
+    let .Some(view)=lab.revisions.get_cloned(lab.head) else {assert false;return}
+    let .Some(driver)=view.get_cloned("scripts/vehicle.venom") else {assert false;return}
+    assert pristine_rules(driver) && driver.contains("vehicles.call(")
+    assert !pristine_rules("$driver\n// edited")
+    let .Some(rules)=view.get_cloned("scripts/game.venom") else {assert false;return}
+    assert pristine_rules(rules) && rules.contains("mut s.heading, \"cart\"")
+    let .Some(text)=view.get_cloned("scenes/main.scene.json") else {assert false;return}
+    let scene=std.json.Value.parse(text) catch {_=>std.json.object().finish()}
+    let .Some(.List {items})=scene.get_view("entities") else {assert false;return}
+    assert items.len()==5
+    let count=0u64
+    for i in 0..items.len() {
+        let e=items[i];let c=j_obj(e,"components")
+        if j_str(e,"id")=="cart" {
+            let body=j_obj(c,"Body")
+            assert j_str(body,"kind")=="dynamic"
+            assert j_f64(body,"mass")>370.0 && j_f64(body,"mass")<372.0
+            let plugin=j_obj(c,"PluginData")
+            let car=j_obj(plugin,"vehicles.Vehicle")
+            assert j_u64(car,"count")==4
+            let .Some(.List {items:axles})=j_obj(plugin,"vehicles.Ground").get_view("axle") else {assert false;return}
+            assert axles.len()==12
+            assert axles[0].as_f64()==.Some(1.0) && axles[2].as_f64()==.Some(2.0)
+        } else {
+            assert j_str(e,"parent")=="cart" && c.get_view("Body") is .None
+            count+=1
+        }
+    }
+    assert count==4
+    let same=lab.call_json("model.inspect",r#"{"id":"cart","what":"place","place":{}}"#)
+    assert j_bool(j_obj(same,"drives"),"camera")
+    let parked=lab.call_json("model.build",r#"{"id":"cart","place":{"drive":false},"quality":"draft","views":[]}"#)
+    assert j_u64(j_obj(parked,"placed"),"joints")==4
+    let .Some(last)=lab.revisions.get_cloned(lab.head) else {assert false;return}
+    let .Some(still)=last.get_cloned("scenes/main.scene.json") else {assert false;return}
+    assert !still.contains("\"Driver\"") && !still.contains("\"parent\"") && !still.contains("\"vehicles.Vehicle\"")
+    let again=lab.call_json("model.inspect",r#"{"id":"cart","what":"place","place":{"drive":{"bounce":2.0,"top":7}}}"#)
+    assert j_bool(j_obj(again,"drives"),"camera")
+    assert lab.call_raw("model.inspect",r#"{"id":"cart","what":"place","place":{"drive":{"power":-1}}}"#).is_err()
+}
+
+test "portable GLB carries sockets, clips and progressively reduced LOD meshes" {
+    let lab=ModelerLab.new()
+    let built=lab.call_json("model.build","{\"id\":\"cupboard\",\"source\":\"CUPBOARD_LOD\",\"views\":[],\"quality\":\"draft\"}")
+    let .Some(.List{items:levels})=built.get_view("levels") else {assert false;return}
+    assert levels.len()==2 && j_u64(levels[0],"triangles")==280 && j_u64(levels[1],"triangles")==180
+    for i in 0..levels.len() {
+        let level=levels[i]
+        assert j_u64(level,"vertices")>0 && j_u64(level,"bytes")==44*j_u64(level,"vertices")+12*j_u64(level,"triangles")
+        assert j_u64(level,"goodTo")>0 && j_str(level,"way")=="reduced"
+    }
+    let .Some(native)=lab.blobs.get_cloned("${j_str(built,"vmdDigest")}.model") else {assert false;return}
+    let mf=art.ModelFile.read(native) catch {_=>{assert false;return}}
+    assert mf.model.steps.len()==1 && mf.model.detail is .Some(_)
+    assert mesh_set_from_model_file(mf,0).triangle_count()==400
+    assert mesh_set_from_model_file(mf,1).triangle_count()==280
+    assert mesh_set_from_model_file(mf,2).triangle_count()==180
+    let out=lab.call_json("model.export","{\"id\":\"cupboard\",\"path\":\"dist/test.glb\"}")
+    assert j_u64(out,"triangles")==400
+    let .Some(nodes)=out.get_view("nodes") else {assert false;return}
+    assert j_u64(nodes,"parts")==3 && j_u64(nodes,"joints")==1 && j_u64(nodes,"sockets")==1
+    assert std.json.encode(nodes).contains("\"open\"")
+    let .Some(.List{items})=out.get_view("levels") else {assert false;return}
+    assert items.len()==2
+    assert items[0].as_f64()==.Some(280.0) && items[1].as_f64()==.Some(180.0)
+    let .Some(bytes)=lab.blobs.get_cloned("${j_str(out,"digest")}.glb") else {assert false;return}
+    let jlen=art.read_u32_le(bytes,12).to_u64()
+    let document=std.text.from_utf8_lossy(bytes[20..20+jlen])
+    assert document.contains("\"MSFT_lod\"") && document.contains("\"MSFT_screencoverage\"")
+    assert document.contains("\"holder\"") && document.contains("\"animations\"")
+    assert document.contains("\"normalTexture\"") && document.contains("\"metallicRoughnessTexture\"")
+    let single=lab.call_json("model.export","{\"id\":\"cupboard\",\"level\":2,\"compress\":true,\"budget\":{\"maxTexture\":128}}")
+    assert j_u64(single,"triangles")==180
+    let .Some(compressed)=single.get_view("compressed") else {assert false;return}
+    assert j_u64(compressed,"from")>j_u64(compressed,"to")
+    assert std.json.encode(compressed).contains("EXT_meshopt_compression")
+    let invalid=lab.call_raw("model.export","{\"id\":\"cupboard\",\"budget\":{\"maxTexture\":0}}")
+    assert invalid is .Err(.Refused{code:"bad_budget",..})
+}
+
+
+test "GLB validation follows primitive index bounds and finite vertex data" {
+    let lab=ModelerLab.new()
+    let _=lab.call_json("model.build","{\"id\":\"cupboard\",\"source\":\"CUPBOARD_LOD\",\"views\":[],\"quality\":\"draft\"}")
+    let out=lab.call_json("model.export","{\"id\":\"cupboard\",\"levels\":false}")
+    let .Some(bytes)=lab.blobs.get_cloned("${j_str(out,"digest")}.glb") else {assert false;return}
+    let jlen=art.read_u32_le(bytes,12).to_u64()
+    let document=std.text.from_utf8_lossy(bytes[20..20+jlen])
+    let doc=std.json.Value.parse(document) catch {_=> {assert false;return}}
+    let accessors=glb_rows(doc,"accessors")
+    let views=glb_rows(doc,"bufferViews")
+    let nan=bytes.clone()
+    let oob=bytes.clone()
+    for a in accessors {
+        let offset=28+jlen+j_u64(views[j_u64(a,"bufferView")],"byteOffset")+j_u64(a,"byteOffset")
+        if j_str(a,"type")=="SCALAR" && j_u64(a,"componentType")!=5126 {
+            for i in 0..4 {oob[offset+i]=255u8}
+        } else if j_str(a,"type")=="VEC3" && j_u64(a,"componentType")==5126 {
+            for i in 0..4 {nan[offset+i]=255u8}
+        }
+    }
+    assert validate_glb_bytes(bytes).len()==0u64
+    assert std.json.encode(validate_glb_bytes(oob)).contains("ACCESSOR_INDEX_OOB")
+    assert std.json.encode(validate_glb_bytes(nan)).contains("ACCESSOR_INVALID_FLOAT")
+    assert validate_glb_bytes(bytes[0..bytes.len()-4]).len()>0u64
+}
+
+
+test "raw mesh hard edges UVs material ranges and weighted rigs survive native readback" {
+    let lab=ModelerLab.new()
+    let box=lab.call_json("model.mesh",cube_mesh_args_json("block",0.5,"[]"))
+    assert j_u64(box,"vertices")==24 && j_u64(box,"triangles")==12
+    let input=r##"{
+        "id":"plate","uv":"paint",
+        "materials":[{"name":"wood","color":"#7c4c2b"},{"name":"iron","metallic":0.9}],
+        "joints":[{"name":"base","head":[0,0,0]},{"name":"tilt","parent":"base","head":[0,1,0]}],
+        "mesh":{
+            "positions":[[0,0,0],[1,0,0],[1,1,0],[0,1,0]],
+            "indices":[[0,1,2],[0,2,3]],
+            "uvs":{"old":[0,0,1,0,1,1,0,1],"paint":[[0,0],[1,0],[1,1],[0.5,0],[1,1],[0,1]]},
+            "colors":[[1,0,0],[0,1,0],[0,0,1],[0.25,0.5,1]],
+            "materials":[1,0],
+            "joints":[[0,1],[0,1],[0,1],[0,1]],
+            "weights":[[1,0],[0.8,0.2],[0.4,0.6],[0,1]]
+        }
+    }"##
+    let plate=lab.call_json("model.mesh",input)
+    let .Some(bytes)=lab.blobs.get_cloned("${j_str(plate,"digest")}.model") else {assert false;return}
+    let file=art.ModelFile.read(bytes) catch {_=>{assert false;return}}
+    assert file.model.pieces.len()==2 && file.model.rig.skins.len()==1
+    let drawn=mesh_set_from_model_file(file,0,true)
+    assert drawn.pieces[0].material_name=="iron" && drawn.pieces[1].material_name=="wood"
+    assert drawn.pieces[0].metallic>0.8f32
+    assert drawn.pieces[0].node==drawn.pieces[1].node && drawn.pieces[0].skin==.Some(0u64)
+    assert drawn.pieces[1].uvs[0][0]==0.5f32
+    assert drawn.pieces[1].colors[2]==[64u8,128u8,255u8,255u8]
+    assert drawn.pieces[1].joints[2][0]==1 && drawn.pieces[1].weights[2][0]==255
+    let made=lab.call_json("model.export",r#"{"id":"plate"}"#)
+    assert j_u64(j_obj(made,"nodes"),"bones")==2
+    let missing=lab.call_raw("model.mesh",r#"{"id":"missing","mesh":{"positions":[0,0,0,1,0,0,0,1,0],"triangles":[1,2,3]}}"#)
+    assert missing is .Err(.Refused{code:"mesh_index",..})
+    let bad=lab.call_raw("model.mesh",r#"{"id":"bad","mesh":{"positions":[0,0,0,1,0,0,0,1,0],"normals":[1,0]}}"#)
+    assert bad is .Err(.Refused{code:"mesh_lists",..})
+    let cycle=lab.call_raw("model.mesh",r#"{"id":"bad","mesh":{"positions":[0,0,0,1,0,0,0,1,0]},"joints":[{"head":[0,0,0],"parent":1}]}"#)
+    assert cycle is .Err(.Refused{code:"unknown_joint",..})
+}
+
+
+test "model_mesh_levels_compare_projection_and_rights" {
+    let lab=ModelerLab.new()
+    let first=cube_mesh_args_json("cast",0.5,"[]").replace("\"levels\"",r#""author":"Carver","license":"Private","distribute":false,"levels""#)
+    let _=lab.call_json("model.mesh",first)
+    let _=lab.call_json("model.mesh",cube_mesh_args_json("blank",0.48,"[]").replace("0.7,0.3,0.2","0.1,0.3,0.9"))
+    let transfer=lab.call_json("model.bake",r#"{"id":"tile","high":{"id":"cast","revision":"rev1"},"low":"blank","size":64,"views":[],"files":["height","curvature","normal"],"distribute":true}"#)
+    assert j_str(j_obj(transfer,"maps"),"uv")=="new"
+    assert j_u64(j_obj(transfer,"rays"),"hit")>1000
+    assert j_f64(j_obj(transfer,"rays"),"missed")==0.0
+    let files=j_obj(transfer,"files")
+    for name in ["height","curvature","normal"] {
+        let digest=j_str(j_obj(files,name),"digest")
+        let .Some(png)=lab.blobs.get_cloned("${digest}.png") else {assert false;return}
+        let (w,h)=valid_png_dims(png)
+        assert w==64 && h==64
+        assert png[24]==(if name=="normal" {8u8} else {16u8})
+    }
+    let .Some(.List{items})=j_obj(files,"curvature").get_view("range") else {assert false;return}
+    assert (items[0].as_f64() ?? 0.0)< -1.0 && (items[1].as_f64() ?? 0.0)>1.0
+    let .Some(rev)=lab.revisions.get_cloned(lab.head) else {assert false;return}
+    let .Some(raw)=rev.get_cloned("assets/tile.asset.json") else {assert false;return}
+    let saved=std.json.Value.parse(raw) catch {_=>{assert false;return}}
+    assert j_str(saved,"license").contains("Private") && j_str(saved,"author").contains("Carver")
+    assert saved.get_view("distribute") is .Some(.Bool{value:false})
+    let direct=lab.call_json("model.bake",r#"{"id":"painted","high":"cast","low":"blank","to":"vertices","views":[]}"#)
+    assert direct.get_view("maps") is .None && j_u64(j_obj(direct,"rays"),"hit")>=72
+    let .Some(bytes)=lab.blobs.get_cloned("${j_str(direct,"digest")}.model") else {assert false;return}
+    let file=art.ModelFile.read(bytes) catch {_=>{assert false;return}}
+    let result=mesh_set_from_model_file(file,0,true)
+    assert result.maps.is_empty() && result.pieces.len()==1
+    for color in result.pieces[0].colors {assert color[0]>color[1] && color[1]>color[2]}
+    let bad=lab.call_raw("model.bake",r#"{"id":"wrong","high":"cast","low":"blank","to":"vertices","maps":["normal"]}"#)
+    assert bad is .Err(.Refused{code:"bake_target",..})
+    let unknown=lab.call_raw("model.compare",r#"{"high":"cast","low":{"id":"blank","level":1}}"#)
+    assert unknown is .Err(.Refused{code:"no_such_level",..})
+}
+
+
+test "model_mesh_levels_compare_surface_reference" {
+    let lab=ModelerLab.new()
+    let from=|name:str,size:f64|->str {
+        cube_mesh_args_json(name,size,"[]").replace("2,3,7,2,7,6,1,2,6,1,6,5,3,0,4,3,4,7","3,7,6,3,6,2,1,2,6,1,6,5,0,4,7,0,7,3")
+    }
+    let _=lab.call_json("model.mesh",from("large",0.5))
+    let _=lab.call_json("model.mesh",from("small",0.48))
+    let levels=lab.call_json("model.levels",r#"{"id":"large","levels":[8],"hull":"convex"}"#)
+    let .Some(.List{items})=levels.get_view("levels") else {assert false;return}
+    let level=items[0].clone()
+    assert j_u64(level,"triangles")==8 && j_u64(level,"vertices")==20 && j_u64(level,"bytes")==976
+    assert near(j_f64(level,"error"),0.40825,0.00001)
+    assert j_u64(level,"goodTo")==5
+    let cmp=lab.call_json("model.compare",r#"{"high":"large","low":"small","views":[],"samples":40000,"pixels":100}"#)
+    let s=j_obj(cmp,"surface")
+    assert near(j_f64(s,"hausdorff"),0.034641,0.000001)
+    assert near(j_f64(s,"chamfer"),0.0402466,0.000001)
+    assert near(j_f64(j_obj(s,"highToLow"),"p99"),0.0267287,0.000001)
+    assert near(j_f64(j_obj(s,"visible"),"p99"),0.025203,0.000001)
+    assert near(j_f64(j_obj(cmp,"outline"),"off"),0.0259205,0.000001)
+    assert near(j_f64(j_obj(cmp,"outline"),"gap"),0.0236768,0.000001)
+    assert near(j_f64(j_obj(cmp,"materials"),"off"),0.0170477,0.000001)
+    assert j_u64(cmp,"goodTo")==68 && !j_bool(cmp,"good")
+    let same=lab.call_json("model.compare",r#"{"high":"large","low":"large","views":[],"samples":1000}"#)
+    assert j_u64(same,"goodTo")==16384 && j_f64(j_obj(same,"surface"),"hausdorff")==0.0
+    let bad=lab.call_raw("model.compare",r#"{"high":"large","low":"small","views":[],"samples":10}"#)
+    assert bad is .Err(.Refused{code:"compare_samples",..})
+    let heat=lab.call_raw("model.compare",r#"{"high":"large","low":"small","heatTo":0,"views":["front"],"samples":1000}"#)
+    assert heat is .Err(.Refused{code:"compare_heat",..})
+}
+
+
+test "model_mesh_levels_compare_chart_edges_and_misses" {
+    let lab=ModelerLab.new()
+    let _=lab.call_json("model.mesh",cube_mesh_args_json("mould",0.5,"[]").replace("2,3,7,2,7,6,1,2,6,1,6,5,3,0,4,3,4,7","3,7,6,3,6,2,1,2,6,1,6,5,0,4,7,0,7,3"))
+    let _=lab.call_json("model.mesh",cube_mesh_args_json("cast",0.48,"[]").replace("2,3,7,2,7,6,1,2,6,1,6,5,3,0,4,3,4,7","3,7,6,3,6,2,1,2,6,1,6,5,0,4,7,0,7,3"))
+    let bake=lab.call_json("model.bake",r#"{"id":"skin","size":512,"high":"mould","low":"cast","views":[],"files":["height","curvature","normal","albedo"]}"#)
+    let maps=j_obj(bake,"maps")
+    assert j_f64(maps,"filled")==0.56 && j_f64(maps,"texel")==0.00615 && j_u64(maps,"sharpTo")==270
+    let files=j_obj(bake,"files")
+    let .Some(.List{items})=j_obj(files,"curvature").get_view("range") else {assert false;return}
+    assert near(items[1].as_f64() ?? 0.0,1.131372,0.00001)
+    let .Some(.List{items:advice})=bake.get_view("advice") else {assert false;return}
+    assert j_str(advice[0],"code")=="texels"
+    let gaps=lab.call_json("model.bake",r#"{"id":"gap","high":"mould","low":"cast","size":64,"extrude":0.001,"reach":0.001,"views":[]}"#)
+    let rays=j_obj(gaps,"rays")
+    assert j_f64(rays,"missed")==1.0 && j_f64(rays,"beyond")==1.0
+    let .Some(.List{items:trouble})=gaps.get_view("worst") else {assert false;return}
+    assert trouble.len()==3 && j_f64(trouble[0],"share")==1.0
+}
+
+
+test "model_mapped_level_retains_inventory_and_removes_obsolete_atlases" {
+    let lab=ModelerLab.new()
+    let first=cube_mesh_args_json("mapped",0.5,"[]").replace("2,3,7,2,7,6,1,2,6,1,6,5,3,0,4,3,4,7","3,7,6,3,6,2,1,2,6,1,6,5,0,4,7,0,7,3")
+    let _=lab.call_json("model.mesh",first)
+    let made=lab.call_json("model.levels",r#"{"id":"mapped","levels":[{"triangles":8,"maps":512,"shell":false}]}"#)
+    let .Some(.List{items})=made.get_view("levels") else {assert false;return}
+    let row=items[0]
+    assert j_str(row,"way")=="reduced" && j_u64(row,"triangles")==8
+    let sheet=j_obj(row,"maps")
+    assert j_u64(sheet,"texels")==512 && j_f64(sheet,"filled")>0.4
+    assert j_f64(sheet,"missed")<0.02
+    let .Some(bytes)=lab.blobs.get_cloned("${j_str(made,"digest")}.model") else {assert false;return}
+    let file=art.ModelFile.read(bytes) catch {_=>{assert false;return}}
+    assert !file.maps.is_empty() && file.model.pieces[0].material.texture is .None
+    let .Some(own)=file.model.pieces[0].level_materials[0] else {assert false;return}
+    assert own.texture is .Some(0u32)
+    let low=mesh_set_from_model_file(file,1,true)
+    assert low.baked && low.triangle_count()==8 && !low.pieces[0].uvs.is_empty()
+    let clear=lab.call_json("model.levels",r#"{"id":"mapped","levels":[]}"#)
+    let .Some(fine)=lab.blobs.get_cloned("${j_str(clear,"digest")}.model") else {assert false;return}
+    let reset=art.ModelFile.read(fine) catch {_=>{assert false;return}}
+    assert reset.maps.is_empty() && reset.model.pieces[0].level_materials.is_empty()
+}
+
+
+test "a_recipe_becomes_a_small_unpaged_model_when_no_level_is_requested" {
+    let lab=ModelerLab.new()
+    let first=lab.call_json("model.build",r#"{"id":"small","source":"CUPBOARD_V1","views":[]}"#)
+    let .Some(bytes)=lab.blobs.get_cloned("${j_str(first,"vmdDigest")}.model") else {assert false;return}
+    let file=art.ModelFile.read(bytes) catch {_=>{assert false;return}}
+    assert !file.stream.vertices.is_empty() && file.detail.vertices.is_empty()
+    assert file.model.detail is .None && file.model.steps.is_empty()
+    assert file.stream.indices.len()<=300*3 && file.stream.indices.len()>96*3
+    assert !file.maps.is_empty()
+}
+
+
+test "model_wrapped_level_simplifies_to_closed_geometry_with_private_maps" {
+    let lab=ModelerLab.new()
+    let first=cube_mesh_args_json("wrapped",0.5,"[]").replace("2,3,7,2,7,6,1,2,6,1,6,5,3,0,4,3,4,7","3,7,6,3,6,2,1,2,6,1,6,5,0,4,7,0,7,3")
+    let _=lab.call_json("model.mesh",first)
+    let bad=lab.call_raw("model.levels",r#"{"id":"wrapped","levels":[{"triangles":8,"maps":false,"shell":true}]}"#)
+    assert bad is .Err(.Refused{code:"levels_shell",..})
+    let made=lab.call_json("model.levels",r#"{"id":"wrapped","levels":[{"triangles":8,"maps":512,"shell":true}]}"#)
+    let .Some(.List{items})=made.get_view("levels") else {assert false;return}
+    let row=items[0]
+    assert j_str(row,"way")=="shell" && j_u64(row,"triangles")==8
+    let maps=j_obj(row,"maps")
+    assert j_u64(maps,"texels")==512 && j_f64(maps,"filled")>0.3 && j_f64(maps,"missed")<0.02
+    let .Some(bytes)=lab.blobs.get_cloned("${j_str(made,"digest")}.model") else {assert false;return}
+    let file=art.ModelFile.read(bytes) catch {_=>{assert false;return}}
+    let low=mesh_set_from_model_file(file,1,true)
+    assert low.baked && low.triangle_count()==8 && file.model.pieces[0].level_materials.len()==1
+    let compared=lab.call_json("model.compare",r#"{"high":"wrapped","low":{"level":1},"views":[],"samples":1000}"#)
+    assert j_u64(j_obj(compared,"low"),"openEdges")==0 && j_u64(j_obj(compared,"low"),"triangles")==8
+}
+
+
+test "model_coats_have_complete_cards_shared_pictures_and_far_levels" {
+    let lab=ModelerLab.new()
+    let made=lab.call_json("model.build",r#"{"id":"brush","source":"COAT_LEVELS","views":[]}"#)
+    let .Some(bytes)=lab.blobs.get_cloned("${j_str(made,"vmdDigest")}.model") else {assert false;return}
+    let file=art.ModelFile.read(bytes) catch {_=>{assert false;return}}
+    let hi=mesh_set_from_model_file(file,0,true)
+    assert hi.triangle_count()==1512 && hi.pieces.len()==2
+    let last=hi.pieces.len()-1
+    let coat=hi.pieces[last]
+    assert coat.material_name=="fur.coat" && coat.uvs.len()==coat.positions.len()
+    assert !coat.colors.is_empty() && coat.colors[0]!=[255u8;4]
+    let .Some(f)=coat.finish else {assert false;return}
+    assert f.texture is .Some(_) && f.cutoff==0.5f32 && hi.maps.len()>=2
+    let mid=mesh_set_from_model_file(file,1,true)
+    let far=mesh_set_from_model_file(file,2,true)
+    assert mid.triangle_count()==640 && mid.vertex_count()==968
+    assert far.triangle_count()==9 && far.pieces[last].positions.len()==1
+    assert file.model.range(.Base,last)[1]==3u32 && far.pieces[last].triangles[0]==[0u32;3]
+    let out=lab.call_json("model.export",r#"{"id":"brush"}"#)
+    let .Some(.List{items:levels})=out.get_view("levels") else {assert false;return}
+    assert levels.len()==2 && (levels[0].as_f64() ?? 0.0)==640.0 && (levels[1].as_f64() ?? 0.0)==8.0
+}
+
+
+test "model_coats_and_glass_carry_shading_to_vmd_and_glb" {
+    let lab=ModelerLab.new()
+    let made=lab.call_json("model.build",r#"{"id":"finishes","source":"COAT_SHADING","views":[]}"#)
+    let .Some(bytes)=lab.blobs.get_cloned("${j_str(made,"vmdDigest")}.model") else {assert false;return}
+    let file=art.ModelFile.read(bytes) catch {_=>{assert false;return}}
+    let all=file.model.pieces
+    assert all.len()==3
+    let .Some(pane)=all[0].material.shading else {assert false;return}
+    assert pane.family==.Glass && pane.weight==0.75f32 && pane.ior==1.42f32
+    assert !all[0].material.blend && pane.casts_shadow==.Some(false)
+    let .Some(clear)=all[1].material.shading else {assert false;return}
+    assert clear.family==.Clearcoat && clear.weight==0.6f32 && clear.roughness==0.12f32
+    let .Some(bare)=all[2].material.shading else {assert false;return}
+    assert bare.family==.Standard && bare.conductor==.Some(true)
+    let out=lab.call_json("model.export",r#"{"id":"finishes"}"#)
+    let .Some(raw)=lab.blobs.get_cloned("${j_str(out,"digest")}.glb") else {assert false;return}
+    let jlen=art.read_u32_le(raw,12).to_u64()
+    let document=std.text.from_utf8_lossy(raw[20..20+jlen])
+    let doc=std.json.Value.parse(document) catch {_=>{assert false;return}}
+    let materials=glb_rows(doc,"materials")
+    let glass=j_obj(materials[0],"extensions")
+    let coat=j_obj(materials[1],"extensions")
+    assert j_f64(j_obj(glass,"KHR_materials_transmission"),"transmissionFactor")==0.75
+    assert near(j_f64(j_obj(glass,"KHR_materials_ior"),"ior"),1.42,0.00001)
+    assert near(j_f64(j_obj(coat,"KHR_materials_clearcoat"),"clearcoatFactor"),0.6,0.00001)
+    assert j_f64(j_obj(coat,"KHR_materials_anisotropy"),"anisotropyRotation")==0.8
+    let extras=j_obj(j_obj(materials[1],"extras"),"psychoengine")
+    assert j_str(j_obj(extras,"shading"),"family")=="clearcoat"
+}
+
+
+test "shared material slots keep neutral native factors and resolve current instances for portable files" {
+    let lab = ModelerLab.new()
+    let args = r#"{"id":"tank","quality":"draft","source":"SHARED_BOX","views":[]}"#
+    if lab.call_raw("model.build", args) is .Err(.Refused {code, ..}) {
+        assert code == "unknown_shared_material"
+    } else { assert false; return }
+    lab.write_record("materials/steel.json", r##"{"color":"#1144cc","roughness":0.32,"metallic":0.5}"##)
+    lab.write_record("material-instances/worn.json", r#"{"parent":"steel","roughness":0.8}"#)
+    let built = lab.call_json("model.build", args)
+    assert j_str(j_obj(built, "shared"), "hull") == "worn"
+    assert j_obj(built, "logs").encode() == "[\"coat\"]"
+    assert j_obj(built, "painted").encode().contains("triangles more")
+    let digest = j_str(built, "vmdDigest")
+    let bytes = lab.blobs.get_cloned("${digest}.model") ?? []
+    let .Ok(file) = try art.ModelFile.read(bytes.view_of()) else { assert false; return }
+    let seen = false
+    for p in file.model.pieces {
+        if p.material_name == .Some("hull") {
+            seen = true
+            assert p.material.material_ref == .Some("worn")
+            assert p.material.color == [1.0f32; 4]
+        } else { assert p.material.material_ref is .None }
+    }
+    assert seen
+    let before = lab.call_json("model.inspect", r#"{"id":"tank","views":["front"]}"#)
+    lab.write_record("materials/steel.json", r##"{"color":"#dd2211","roughness":0.45,"metallic":0.5}"##)
+    let after = lab.call_json("model.inspect", r#"{"id":"tank","views":["front"]}"#)
+    assert j_obj(before, "previews").encode() != j_obj(after, "previews").encode()
+    let again = lab.call_json("model.build", args)
+    assert j_str(again, "vmdDigest") == digest
+    assert j_str(j_obj(again, "ms"), "reused").contains("1 of 1 colliders")
+    let project = lab.revisions.get_cloned(lab.head) ?? Map.new<str, str>()
+    let _ = project.remove("material-instances/worn.json")
+    lab.revisions.insert(lab.head.clone(), move project)
+    let missing = lab.call_json("model.build", args)
+    assert !j_bool(j_obj(missing,"report"), "ok")
+    assert missing.encode().contains("shared_material_missing")
+}

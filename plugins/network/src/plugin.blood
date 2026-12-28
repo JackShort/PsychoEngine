@@ -136,10 +136,11 @@ impl pe_plugin.PluginState for NetworkPluginState {
     }
 }
 
-priv fn decode_sim_world(raw: [u8]) -> SimWorld fails { NetworkError } {
-    if raw.len() < 26u64 || raw[0u64] != 80u8 || raw[1u64] != 69u8 || raw[2u64] != 83u8 || raw[3u64] != 87u8 || raw[4u64] != 1u8 {
+pub fn decode_sim_world(raw: [u8]) -> SimWorld fails { NetworkError } {
+    if raw.len() < 26u64 || raw[0u64] != 80u8 || raw[1u64] != 69u8 || raw[2u64] != 83u8 || raw[3u64] != 87u8 || (raw[4u64] != 1u8 && raw[4u64] != 2u8 && raw[4u64] != 3u8) {
         fail net_err("invalid PESW magic")
     }
+    let ver = raw[4u64]
     let pos: u64 = 5u64
     let tick = read_u32_le(raw, mut pos)?
     let seed = read_u32_le(raw, mut pos)?
@@ -168,6 +169,12 @@ priv fn decode_sim_world(raw: [u8]) -> SimWorld fails { NetworkError } {
         let visible = raw[pos] != 0u8
         let owner_b = raw[pos + 1u64]
         pos += 2u64
+        let parent_id: Option<str> = if ver >= 2u8 {
+            let ps = read_len_str(raw, mut pos, 96u64)?
+            if ps.is_empty() { .None } else { .Some(move ps) }
+        } else {
+            .None
+        }
         let comp_bytes = read_len_bytes(raw, mut pos, 1024u64 * 1024u64)?
         let comps = ComponentMap.from_json_bytes(comp_bytes.view_of())?
         let ent = SimEntity {
@@ -178,7 +185,7 @@ priv fn decode_sim_world(raw: [u8]) -> SimWorld fails { NetworkError } {
             velocity: vel
             angular_velocity: [0.0f32, 0.0f32, 0.0f32]
             visible
-            parent_id: .None
+            parent_id: move parent_id
             owner_seat: if owner_b == PLAYER_NONE { .None } else { .Some(owner_b.to_u64()) }
             components: move comps
         }
@@ -199,6 +206,27 @@ priv fn decode_sim_world(raw: [u8]) -> SimWorld fails { NetworkError } {
             let _ = axes.insert(move k, v)
         }
         w.set_seat_input(SeatAxisFrame { seat, axes: move axes })
+    }
+    if ver >= 2u8 && pos < raw.len() {
+        let ps = read_len_str(raw, mut pos, 4u64 * 1024u64 * 1024u64)?
+        if !ps.is_empty() { w.play_state_json = move ps }
+    }
+    if ver == 3u8 {
+        w.game_digest = read_len_str(raw, mut pos, 64u64)?
+        if w.game_digest.len() != 64u64 { fail net_err("invalid game digest") }
+        for i in 0u64..w.entities.len() {
+            for d in 0u64..3u64 { w.entities[i].angular_velocity[d] = read_f32_le(raw, mut pos)? }
+        }
+        let n = read_uvarint(raw, mut pos)?
+        if n > raw.len() / 7u64 { fail net_err("invalid game event count") }
+        for _ in 0u64..n {
+            let t = read_u32_le(raw, mut pos)?
+            let id = read_len_str(raw, mut pos, 128u64)?
+            let kind = read_len_str(raw, mut pos, 1024u64)?
+            let detail = read_len_str(raw, mut pos, 4u64 * 1024u64 * 1024u64)?
+            w.events.push(SimEvent { tick: t, id, kind, detail })
+        }
+        if pos != raw.len() { fail net_err("trailing game snapshot data") }
     }
     w
 }
@@ -336,7 +364,7 @@ impl pe_plugin.AuthorPlugin for NetworkAuthorPlugin {
             "space provider operation kind status",
             "Cancel a pending service write.")?
         reg_net_cmd(mut reg, "network.open", .Execute, .Live,
-            "build seed?:integer seats?:array snapshotTicks?:integer maxPrediction?:integer graceTicks?:integer lagTicks?:integer link?:object mode? diagnostics? relevancy?:object requestKey",
+            "build seed?:integer seats?:array snapshotTicks?:integer maxPrediction?:integer graceTicks?:integer lagTicks?:integer link?:object mode? diagnostics? diagnosticsSample?:integer relevancy?:object compactInputs?:boolean checkpointJournal?:boolean retainRecording?:boolean checkpointBytes?:integer checkpointOps?:integer requestKey",
             "network build revision tick:integer version:integer ownership:array handshake:object",
             "Start a local authoritative server from a sealed build for up to 254 seats.")?
         reg_net_cmd(mut reg, "network.join", .Execute, .Live,
@@ -377,7 +405,7 @@ impl pe_plugin.AuthorPlugin for NetworkAuthorPlugin {
             "Cancel a scheduled hot patch before its applyTick.")?
         reg_net_cmd(mut reg, "network.inspect", .Execute, .Read,
             "network client? view? fields?:array",
-            "network build revision tick:integer world:object ownership:array clients:array server:object",
+            "network build revision tick:integer world:object ownership:array clients:array server:object clock?:any",
             "Inspect server, confirmed or predicted multiplayer state.")?
         reg_net_cmd(mut reg, "network.actors", .Execute, .Read,
             "network client? view? entity? alpha?:number cursor? limit?:integer",
@@ -408,12 +436,12 @@ impl pe_plugin.AuthorPlugin for NetworkAuthorPlugin {
             "path build revision manifestSha256 files:integer bytes:integer verified:boolean requiresHost:boolean",
             "Verify the multiplayer package, sealed build, seat layout and export receipt.")?
         reg_net_cmd(mut reg, "network.listen", .Execute, .Live,
-            "network clients?:array ttlSeconds?:integer transport? package? lobby?:boolean joinCode? standby?:boolean datagram?:boolean requestKey",
-            "network url wsUrl? listener invitations:object handshake:object expiresAt:integer transport playable:boolean",
+            "network clients?:array ttlSeconds?:integer transport? package? presentation?:boolean bind? publicUrl? allowOrigins?:array relay? relayToken? lobby?:boolean joinCode? maxSpectators?:integer autoStartTicks?:integer minReady?:integer standby?:boolean datagram?:boolean datagramLoss?:integer requestKey",
+            "network url wsUrl? room? listener invitations:object handshake:object expiresAt:integer presentation:boolean transport playable:boolean lobby?:boolean joinCode? shareUrl? maxSpectators?:integer roster?:object standbyToken? datagram?:object",
             "Start a multiplayer listener for up to 254 seats (http, ws, relay, tcp-json, optional WebTransport datagrams).")?
         reg_net_cmd(mut reg, "network.standby", .Execute, .Live,
-            "host token transport? ttlSeconds?:integer takeoverSeconds?:integer datagram?:boolean requestKey",
-            "network url wsUrl listener standby:boolean following takeoverSeconds:integer expiresAt:integer handshake:object standbyToken",
+            "host token transport? bind? publicUrl? allowOrigins?:array relay? relayToken? package? presentation?:boolean ttlSeconds?:integer takeoverSeconds?:integer datagram?:boolean datagramLoss?:integer requestKey",
+            "network url wsUrl room? listener standby:boolean following takeoverSeconds:integer expiresAt:integer handshake:object standbyToken datagram?:object",
             "Follow another host's room for automatic host migration.")?
         reg_net_cmd(mut reg, "network.play", .Execute, .Live,
             "network listener ticks:integer version?:integer requestKey",
@@ -450,29 +478,6 @@ impl pe_plugin.AuthorPlugin for NetworkAuthorPlugin {
         cmd: str,
         args_json: str,
     ) -> str fails { pe_plugin.PluginError } {
-        ctx.require_grant(.Execute, cmd)?
-        let _ = std.json.Value.parse(args_json) catch {
-            std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "malformed command args JSON" }
-        }
-        if cmd == "network.open" {
-            let seats = Vec.new<SeatConfig>()
-            let s0 = SeatConfig.default()
-            s0.axes.push("moveX"); s0.axes.push("moveY"); s0.entities.push("hero_0")
-            seats.push(move s0)
-            let cfg = RoomConfig.default_with_seats(move seats, 7u32)
-            cfg.revision = ctx.revision.clone()
-            let hs = cfg.handshake_json()
-            let _ = ctx.plugin_configs.insert("network", "{\"active\":true,\"mode\":\"projected\"}")
-            return "{\"network\":\"net_01\",\"build\":\"${cfg.build}\",\"revision\":\"${cfg.revision}\",\"tick\":0,\"version\":1,\"handshake\":${hs}}"
-        } else if cmd == "network.inspect" {
-            let configured = ctx.plugin_configs.contains("network")
-            return "{\"network\":\"net_01\",\"configured\":${configured},\"protocol\":\"${PROTOCOL}\",\"maxSeats\":${MAX_SEATS}}"
-        } else if cmd == "network.services" {
-            return "{\"space\":\"default\",\"provider\":\"local\",\"configured\":true,\"pending\":0,\"total\":0,\"result\":{}}"
-        } else if cmd == "network.close" {
-            let _ = ctx.plugin_configs.remove("network")
-            return "{\"network\":\"net_01\",\"closed\":true,\"tick\":0}"
-        }
-        fail pe_plugin.PluginError.UnknownMethod { plugin: "network", method: cmd.clone() }
+        execute_network_author_command(mut ctx, cmd, args_json)?
     }
 }

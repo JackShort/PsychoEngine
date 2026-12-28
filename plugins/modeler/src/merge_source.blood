@@ -1,0 +1,194 @@
+namespace pe_modeler
+
+priv fn merge_prefer(choice:MergeChoice,key:str) -> u64 {
+    choice.items.get_cloned(key) ?? (choice.all ?? 0u64)
+}
+
+/// A value present on just one side may be newly supplied or explicitly
+/// removed. The common value distinguishes those cases.
+priv fn merge_pick<T:std.Json>(base:Option<T>,ours:Option<T>,theirs:Option<T>,side:u64) -> u64 {
+    if same_json(ours,base) { 1 }
+    else if same_json(theirs,base) || side == 0 { 0 }
+    else { 1 }
+}
+
+priv fn merge_newer_pin(a:std.json.Value,b:std.json.Value) -> bool {
+    let left = (text_arg(a,"version") ?? "").split(".")
+    let right = (text_arg(b,"version") ?? "").split(".")
+    for i in 0..3 {
+        let x = if i < left.len() { (try std.num.parse_u64(left[i])).ok() ?? 0u64 } else { 0u64 }
+        let y = if i < right.len() { (try std.num.parse_u64(right[i])).ok() ?? 0u64 } else { 0u64 }
+        if x != y { return y>x }
+    }
+    false
+}
+
+priv fn merge_pins(c:MergeCase) -> Map<str,std.json.Value> {
+    let pins = c.views[0].record.libraries.clone()
+    for k in c.views[1].record.libraries.keys_view() {
+        let .Some(b) = c.views[1].record.libraries.get_cloned(k) else { continue }
+        let .Some(a) = pins.get_cloned(k) else { let _ = pins.insert(k.clone(),b.clone()); continue }
+        let first = text_arg(a,"digest")
+        let second = text_arg(b,"digest")
+        let prior:Option<str> = if c.views[2].record.libraries.get_cloned(k) is .Some(v) { text_arg(v,"digest") } else { .None }
+        if first == second {
+            let left = text_arg(a,"source") ?? ""
+            let right = text_arg(b,"source") ?? ""
+            if left != right {
+                let joined = place_fields(a)
+                if (try library_union(left,right)) is .Ok(combined) {
+                    joined.put("source",combined)
+                    if (try place_value(joined.text())) is .Ok(v) { let _ = pins.insert(k.clone(),move v) }
+                }
+            }
+        } else if prior == first || (prior != second && merge_newer_pin(a,b)) {
+            let _ = pins.insert(k.clone(),b.clone())
+        }
+    }
+    pins
+}
+
+priv fn merge_quality(name:str) -> u64 {
+    match name { "draft" => 1, "standard" => 2, "high" => 3, "ultra" => 4, _ => 0 }
+}
+
+fn merge_seed(c:MergeCase,choice:MergeChoice) -> Record {
+    let a=c.views[0].record
+    let b=c.views[1].record
+    let old=c.views[2].record
+    let keys=std.BTreeSet.new<str>()
+    let kept=std.BTreeSet.new<str>()
+    let images=std.BTreeSet.new<str>()
+    for view in c.views {
+        for k in view.record.params.keys_view() { let _=keys.insert(k.clone()) }
+        for k in view.record.kept.keys_view() { let _=kept.insert(k.clone()) }
+        for k in view.record.images.keys_view() { let _=images.insert(k.clone()) }
+    }
+    let seed=Record {libraries:merge_pins(c)}
+    keys.for_each {k =>
+        let side=merge_pick(old.params.get_cloned(k),a.params.get_cloned(k),b.params.get_cloned(k),merge_prefer(choice,"param:$k"))
+        if c.views[side].record.params.get_cloned(k) is .Some(v) { let _=seed.params.insert(k.clone(),v.clone()) }
+    }
+    kept.for_each {k =>
+        let side=merge_pick(old.kept.get_cloned(k),a.kept.get_cloned(k),b.kept.get_cloned(k),merge_prefer(choice,k))
+        if c.views[side].record.kept.get_cloned(k) is .Some(v) { let _=seed.kept.insert(k.clone(),v.clone()) }
+    }
+    images.for_each {k =>
+        let side=merge_pick(old.images.get_cloned(k),a.images.get_cloned(k),b.images.get_cloned(k),choice.all ?? 0u64)
+        if c.views[side].record.images.get_cloned(k) is .Some(v) { let _=seed.images.insert(k.clone(),v.clone()) }
+    }
+    seed.quality=if a.quality==old.quality || (b.quality!=old.quality && merge_quality(b.quality)>merge_quality(a.quality)) {
+        b.quality.clone()
+    } else { a.quality.clone() }
+    seed
+}
+
+struct MergeTry {
+    source: str
+    own: recipe.Doc
+    verdict: MergeVerdict
+    dropping: bool
+    at: Option<Vec<u64>>
+}
+
+fn MergeTry.done(t:MergeTry) -> bool {
+    t.verdict.clash.is_empty() && t.verdict.lost.is_empty() && !(t.dropping && !t.verdict.combined.is_empty())
+}
+
+priv fn merge_better(a:MergeTry,b:MergeTry) -> bool {
+    if a.verdict.clash.len()!=b.verdict.clash.len() {return a.verdict.clash.len()<b.verdict.clash.len()}
+    if a.verdict.lost.len()!=b.verdict.lost.len() {return a.verdict.lost.len()<b.verdict.lost.len()}
+    if a.dropping != b.dropping {return !a.dropping}
+    a.verdict.combined.len()<b.verdict.combined.len()
+}
+
+fn merge_attempt(mut ctx:pe_plugin.AuthorCtx,c:MergeCase,seed:Record,source:str,dropping:bool,at:Option<Vec<u64>>)
+    -> Option<MergeTry> fails { pe_plugin.PluginError } {
+    let .Some(made) = merge_try_read(mut ctx,source,seed.params,seed.kept,seed.images,seed.libraries)? else {return .None}
+    let verdict=merge_judge(c,made.doc,dropping)?
+    .Some(MergeTry {source:source.clone(),own:made.own.clone(),verdict:move verdict,dropping,at:at.clone()})
+}
+
+priv fn merge_consider(mut ctx:pe_plugin.AuthorCtx,c:MergeCase,seed:Record,mut best:Option<MergeTry>,
+    source:str,dropping:bool,at:Option<Vec<u64>>) -> bool fails { pe_plugin.PluginError } {
+    let some = merge_attempt(mut ctx,c,seed,source,dropping,at)?
+    if some is .Some(t) {
+        if best is .Some(previous) && !merge_better(t,previous) { return false }
+        best = move some
+        return true
+    }
+    false
+}
+
+priv fn merge_line(text:str) -> str {
+    if text.is_empty() || text.ends_with("\n") { text.clone() } else { "$text\n" }
+}
+
+fn merge_ways(c:MergeCase) -> Vec<Vec<(str,bool)>> {
+    let hunks = diff_lines(c.views[2].record.source,c.views[0].record.source,c.views[1].record.source)
+    let out = Vec.new<Vec<(str,bool)>>()
+    for h in hunks {
+        let ways = Vec.new<(str,bool)>()
+        match h {
+            .Same(text) => ways.push((text.clone(),false))
+            .Clash { base,ours,theirs } => {
+                if base.trim().is_empty() {
+                    ways.push(("${merge_line(ours)}$theirs",false))
+                    ways.push(("${merge_line(theirs)}$ours",false))
+                } else if diff_words(base,ours,theirs) is .Some(both) {ways.push((both.clone(),false))}
+                ways.push((ours.clone(),true))
+                ways.push((theirs.clone(),true))
+            }
+        }
+        out.push(move ways)
+    }
+    out
+}
+
+fn merge_compose(ways:[Vec<(str,bool)>],at:[u64]) -> (str,bool) {
+    let source=""
+    let dropping=false
+    for i in 0..ways.len() {
+        source.push(ways[i][at[i]].0)
+        dropping=dropping || ways[i][at[i]].1
+    }
+    (move source,dropping)
+}
+
+/// Small conflict sets are searched exhaustively. For larger sets, improve
+/// one hunk at a time and retain the best evaluated document.
+fn merge_search(mut ctx:pe_plugin.AuthorCtx,c:MergeCase,seed:Record,ways:[Vec<(str,bool)>])
+    -> MergeTry fails { pe_plugin.PluginError } {
+    let count=1u64
+    for row in ways {count*=row.len();if count>64 {break}}
+    let at=Vec.filled<u64>(ways.len(),0)
+    let best:Option<MergeTry> = .None
+    if count<=64 {
+        for trial in 0..count {
+            let n=trial
+            for i in 0..ways.len() { at[i]=n%ways[i].len(); n/=ways[i].len() }
+            let (source,dropping)=merge_compose(ways,at)
+            let _=merge_consider(mut ctx,c,seed,mut best,source,dropping,.Some(at.clone()))?
+            if best is .Some(t) && t.done() {break}
+        }
+    } else {
+        let (source,dropping)=merge_compose(ways,at)
+        let _=merge_consider(mut ctx,c,seed,mut best,source,dropping,.Some(at.clone()))?
+        for i in 0..ways.len() {
+            for option in 1..ways[i].len() {
+                let next=at.clone()
+                next[i]=option
+                let (s,d)=merge_compose(ways,next)
+                if merge_consider(mut ctx,c,seed,mut best,s,d,.Some(next.clone()))? {at=move next}
+            }
+        }
+    }
+    if !(best is .Some(t) && t.done()) {
+        for i in 0..2 {let _=merge_consider(mut ctx,c,seed,mut best,c.views[i].record.source,true,.None)?}
+    }
+    let .Some(answer)=move best else {
+        fail pe_plugin.refused("merge_failed","Neither recipe runs with the merged parameters and libraries.",
+            r#"{"fix":"Rebuild both sides with the same library versions, then merge."}"#)
+    }
+    move answer
+}

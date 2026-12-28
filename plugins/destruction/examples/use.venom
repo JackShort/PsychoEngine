@@ -1,42 +1,137 @@
-// Pure-Venom authoring script converted from `plugins/destruction/examples/use.psy` (`caps: []`, `@deterministic`).
-// Build a brick lintel of three parts, release its free end and watch it fall. Run it with script.run in a blank project.
+// Compile a lintel, request a release during play and watch the free end fall.
+// Run with script.run in a blank project.
+priv fn game_for(revision: str, group: str) -> str {
+    let source = r##"@derive(std.Json)
+pub struct State { pub height: f32 = 0.0f32 }
+@derive(std.Json)
+struct Target { target: str }
+@derive(std.Json)
+struct Release { target: str, revision: u32, request: u32, group: u32 }
+@derive(std.Json)
+struct Commit { target: str, revision: u32, effective: u32 }
+@derive(std.Json)
+struct Transfer { effective: u32, now: Vec<Option<str>>, next: Vec<Option<str>> }
 
-@derive(Copy, Eq, Show)
-pub struct SceneRig {
-    pub eye: Vec3
-    pub target: Vec3
-    pub fov: f32
-    pub sun: Vec3
+fn has(owners: [Option<str>], id: str) -> bool {
+    for owner in owners { if owner is .Some(s) && s == id { return true } }
+    false
 }
 
-@deterministic
-pub fn default_rig() -> SceneRig {
-    SceneRig {
-        eye: Vec3.new(0.0f32, 4.0f32, 10.0f32)
-        target: Vec3.new(0.0f32, 1.0f32, 0.0f32)
-        fov: 50.0f32
-        sun: Vec3.new(-0.5f32, 0.8f32, 0.4f32)
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let stone = f.plugin("destruction")
+    let revision = @REVISIONu32
+    if f.tick == 10u32 {
+        stone.call(mut f, "fall", "detach", Release { target: "lintel", revision, request: 1u32, group: @GROUPu32 })
     }
+    let .Some(h) = stone.query<Target, Transfer>(mut f, "handoff", Target { target: "lintel" }) else {
+        f.blame("Could not read the handoff")
+        return
+    }
+    // The plugin publishes the new owners one tick ahead. Switch the bodies
+    // and their visuals at the effective tick, then confirm the transfer.
+    if h.effective == f.tick {
+        for owner in h.now {
+            if owner is .Some(id) && !has(h.next.view_of(), id) {
+                f.set_enabled(id, false)
+                f.set_visible(id, false)
+            }
+        }
+        for owner in h.next {
+            if owner is .Some(id) && !has(h.now.view_of(), id) {
+                f.set_enabled(id, true)
+                f.set_visible(id, true)
+            }
+        }
+        stone.call(mut f, "swap", "commit", Commit { target: "lintel", revision, effective: h.effective })
+    }
+    s.height = f.translation("lintel.piece6")[1u64]
+}
+"##
+    source.replace("@REVISION", revision).replace("@GROUP", group)
 }
 
-priv fn push_payload(mut out: std.bytes.Bytes) {
-    out.push_str("{\"script\":\"plugins/destruction/examples/use.venom\",\"name\":\"use\",\"opCount\":2,\"entityCount\":0,\"routes\":[],\"calls\":[{\"op\":\"destruction.compile\",\"args\":{\"preset\":\"lintel\"}},{\"op\":\"destruction.configure\",\"args\":{\"base\":\"rev_0")
-    out.push_str("\",\"value\":{},\"requestKey\":\"use/plugin\"}}]}")
+priv fn push_records(mut out: std.bytes.Bytes, records: std.json.Value) -> Result<(), str> {
+    let .Object { keys, values } = records else { return .Err("Missing destruction component records") }
+    out.push_byte(123u8)
+    for i in 0u64..keys.len() {
+        if i != 0u64 { out.push_byte(44u8) }
+        out.push_str(std.json.encode<str>("destruction.${keys[i]}"))
+        out.push_byte(58u8)
+        out.push_str(values[i].encode())
+    }
+    out.push_byte(125u8)
+    .Ok(())
+}
+
+priv fn build_scene(binding: std.json.Value) -> Result<str, str> {
+    let .Some(controller) = binding.get_view("controller") else { return .Err("Missing controller") }
+    let .Some(rev) = controller.get_view("revision") else { return .Err("Missing revision") }
+    let .Some(groups) = controller.get_view("groups") else { return .Err("Missing groups") }
+    let .Some(group) = groups.get_view("east") else { return .Err("Missing east group") }
+    let .Some(records) = binding.get_view("records") else { return .Err("Missing records") }
+    let .Some(root) = records.get_view("lintel") else { return .Err("Missing lintel") }
+    let .Some(.Object { keys, values }) = binding.get_view("actors") else { return .Err("Missing actors") }
+    let game = game_for(rev.encode(), group.encode())
+    let out = std.bytes.Bytes.with_capacity(32768u64)
+    out.push_str(r##"{"continue":true,"calls":[
+        {"op":"destruction.configure","args":{"base":"$revision","value":{},"requestKey":"$task/plugin"}},
+        {"op":"scene.patch","args":{"base":"$revision","requestKey":"$task/scene","ops":[
+            {"op":"terrain.configure","value":{"form":"flat","water":"dry"}},
+            {"op":"set","entity":"camera","component":"Transform","field":"translation","value":[1,3,7]},
+            {"op":"set","entity":"camera","component":"Camera","field":"target","value":[0,1.4,0]},
+            {"op":"create","id":"lintel","components":{"PluginData":"##)
+    push_records(mut out, root)?
+    out.push_str(r##"}},
+            {"op":"game.set","field":"rules","value":"game"},
+            {"op":"script.set","id":"game","source":"##)
+    out.push_str(std.json.encode<str>(game))
+    out.push_byte(125u8)
+    for i in 0u64..keys.len() {
+        let actor = values[i]
+        let .Some(data) = records.get_view(keys[i]) else { return .Err("Missing body record") }
+        let .Some(at) = actor.get_view("at") else { return .Err("Missing position") }
+        let .Some(visible) = actor.get_view("visible") else { return .Err("Missing visibility") }
+        let .Some(body) = actor.get_view("body") else { return .Err("Missing body") }
+        let .Some(visual) = actor.get_view("visual") else { return .Err("Missing visual") }
+        out.push_str(r##",{"op":"create","id":"##)
+        out.push_str(std.json.encode<str>(keys[i]))
+        out.push_str(r##","at":"##)
+        out.push_str(at.encode())
+        out.push_str(r##","components":{"Visual":"##)
+        out.push_str(visual.encode())
+        out.push_str(r##","Driver":{"hidden":"##)
+        out.push_str(if visible.as_bool() == .Some(true) { "false" } else { "true" })
+        out.push_str(r##"},"Body":"##)
+        out.push_str(body.encode())
+        out.push_str(r##","PluginData":"##)
+        push_records(mut out, data)?
+        out.push_str("}}")
+    }
+    out.push_str(r##"]}},
+        {"op":"run.start","args":{"revision":"$revision","requestKey":"$task/run"}},
+        {"op":"run.step","args":{"run":"$run","expectedTick":0,"ticks":60,"requestKey":"$task/step"}},
+        {"op":"play.inspect","args":{"run":"$run"}}
+    ]}"##)
+    .Ok(out.into_str_lossy())
 }
 
 @deterministic
 pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let seed = cur.u64_or("seed", 0u64) catch { _ => 0u64 }
-    let rig = default_rig()
-    let look = rig.target - rig.eye
-    let look_dist = look.length()
-    let sun_len = rig.sun.length()
-    let sun_dir = if sun_len > 0.0001f32 { rig.sun * (1.0f32 / sun_len) } else { Vec3.UP }
-    let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("{\"seed\":${seed},\"hasCamera\":false,\"camera\":{\"eye\":[${rig.eye.x},${rig.eye.y},${rig.eye.z}],\"target\":[${rig.target.x},${rig.target.y},${rig.target.z}],\"fov\":${rig.fov},\"distance\":${look_dist}},\"sunDir\":[${sun_dir.x},${sun_dir.y},${sun_dir.z}],\"plan\":")
-    push_payload(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+    if state == "{}" {
+        return .Ok(r#"{"continue":true,"calls":[{"op":"destruction.compile","args":{"preset":"lintel"}}]}"#)
+    }
+    let phase = std.json.Value.parse(input) catch { _ => return .Err("Invalid continuation") }
+    let .Some(.List { items }) = phase.get_view("lastResults") else { return .Err("Missing replies") }
+    if items.len() == 1u64 {
+        let .Some(result) = items[0u64].get_view("result") else { return .Err("Missing compile result") }
+        let .Some(binding) = result.get_view("binding") else { return .Err("Missing assembly") }
+        return build_scene(binding)
+    }
+    if items.len() != 5u64 { return .Err("Missing run results") }
+    let .Some(result) = items[4u64].get_view("result") else { return .Err("Missing inspection") }
+    let .Some(scene) = result.get_view("state") else { return .Err("Missing game state") }
+    let .Some(height) = scene.get_view("height") else { return .Err("Missing height") }
+    if (height.as_f64() ?? 2.0f64) > 1.0f64 { return .Err("The free end did not fall") }
+    let .Some(revision) = phase.get_view("revision") else { return .Err("Missing revision") }
+    .Ok("{\"revision\":${revision.encode()},\"tick\":60,\"height\":${height.encode()}}")
 }

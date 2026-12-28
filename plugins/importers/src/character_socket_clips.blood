@@ -1,0 +1,127 @@
+/// Socket accessories inherit motion from the body. Repack the requested
+/// donor shape tracks so unrelated keys and clocks stay with the donor.
+namespace pe_importers
+
+struct ChSocketTracks {
+    groups: Vec<world.MorphRow>
+    clips: Vec<world.RigClip>
+    keys: Vec<world.RigKey>
+}
+
+struct ChClipSpace {
+    names: pe_codec.SortedMap<bool>
+    clips: u64
+    keys: u64
+}
+
+fn ChClipSpace.of(m: art.ModelFile, kit: ChSkeleton) -> ChClipSpace {
+    let names = pe_codec.SortedMap.new<bool>()
+    for name in kit.actions.keys_view() { let _ = names.insert(name.clone(),true) }
+    ChClipSpace { names: move names, clips: m.model.rig.clips.len(), keys: m.stream.keys.len() }
+}
+
+fn ChClipSpace.reserve(mut s: ChClipSpace, retained: ChSocketTracks) {
+    for clip in retained.clips { let _ = s.names.insert(clip.name.clone(),true) }
+    s.clips += retained.clips.len()
+    s.keys += retained.keys.len()
+}
+
+fn ChClipSpace.select(
+    s: ChClipSpace, donor: art.ModelFile, pairs: [ChPair], socket: bool, choice: pe_codec.SortedMap<str>,
+) -> ChSocketTracks fails { pe_plugin.PluginError } {
+    let out = ChSocketTracks { groups: [], clips: [], keys: [] }
+    if !socket && !choice.is_empty() { fail ch_error("part.clips requires a socket") }
+    if !socket { return move out }
+    if s.clips+choice.len()>world.MAX_RIG_CLIPS { fail ch_error("socket clips exceed character clip budget") }
+    let rig = donor.model.rig
+    let used = Vec.filled<bool>(rig.nodes.len(),false)
+    for pair in pairs {
+        if pair.high.targets.is_empty() && pair.low.targets.is_empty() { continue }
+        let .Some(node) = pair.node else { fail ch_error("facial controls need a named morph node") }
+        used[node]=true
+    }
+    for node in 0u64..used.len() {
+        if !used[node] { continue }
+        let .Some(mi) = mo_find_morph_row(rig,node) else { fail ch_error("missing socket target group") }
+        let row = world.MorphRow { node,targets: [] }
+        for t in rig.morphs[mi].targets {
+            row.targets.push(world.MorphTarget { name: t.name.clone(), weight: t.weight, wrinkle: t.wrinkle })
+        }
+        out.groups.push(move row)
+    }
+    for i in 0u64..choice.len() {
+        let source = choice.keys_view()[i]
+        let label = choice.val(i).to_owned()
+        ch_id(label)?
+        let clash = s.names.contains(label)
+        for c in out.clips { if c.name==label { clash=true } }
+        if clash { fail ch_error("socket clip or action ${label} already exists") }
+        let .Some(idx) = rig.clip(source) else { fail ch_error("missing socket donor clip ${source}") }
+        let src = rig.clips[idx]
+        if src.channels.is_empty() { fail ch_error("empty socket donor clip ${source}") }
+        let dst = world.RigClip { name: move label,length: src.length,channels: [] }
+        for ch in src.channels {
+            if !(ch.path is .Weights { .. }) || !used[ch.node] {
+                fail ch_error("socket clip ${source} must contain only weight tracks on selected pieces")
+            }
+            let count = ch.count * (if ch.curve==.Cubic { 3u64 } else { 1u64 })
+            let first = out.keys.len()
+            if s.keys+first+count > art.VISUAL_NATIVE_MAX_KEYS { fail ch_error("too many socket keys") }
+            if ch.first+count>donor.stream.keys.len() { fail ch_error("invalid socket key span") }
+            for j in 0u64..count { out.keys.push(donor.stream.keys[ch.first+j]) }
+            dst.channels.push(world.RigChannel { node: ch.node,path: ch.path,curve: ch.curve,first,count: ch.count })
+        }
+        out.clips.push(move dst)
+    }
+    move out
+}
+
+fn ch_add_clip(mut rig: world.Rig, move clip: world.RigClip) {
+    if !rig.packed.is_empty() { rig.packed.push([0u32;2]) }
+    rig.clips.push(move clip)
+}
+
+fn ch_install_tracks(
+    move tracks: ChSocketTracks, slot: str, socket: str, mut rig: world.Rig, mut keys: Vec<world.RigKey>,
+    mut kit: ChSkeleton, mut alignment: std.json.Value, mut pairs: Vec<ChPair>,
+) fails { pe_plugin.PluginError } {
+    if tracks.groups.is_empty() { return }
+    let .Some(mount) = kit.sockets.get_view(socket) else { fail ch_error("missing socket for morph targets") }
+    let parent = mount.node
+    let groups = Vec.new<std.json.Value>()
+    let mapping = pe_codec.SortedMap.new<u64>()
+    for src in move tracks.groups {
+        let label = "part.${slot}.${src.node}"
+        for n in rig.nodes { if n.name==label { fail ch_error("reserved part node ${label} already exists") } }
+        let index = rig.nodes.len()
+        if index>=world.MAX_RIG_NODES { fail ch_error("socket part exceeds node budget") }
+        let _ = mapping.insert("${src.node}",index)
+        let row=std.json.object()
+        row.push("source",j_u64(src.node))
+        row.push("node",j_u64(index))
+        row.push("name",j_str(label))
+        row.push("controls",j_u64(src.targets.len()))
+        groups.push(row.finish())
+        rig.nodes.push(world.RigNode { name: move label,parent: .Some(parent),rest: world.BoneTrs.identity(),matrix: .None })
+        rig.morphs.push(world.MorphRow { node: index,targets: move src.targets })
+    }
+    alignment = imp_json_obj_set(alignment,"morphNodes",j_list(move groups))
+    for i in 0u64..pairs.len() {
+        if pairs[i].high.targets.is_empty() && pairs[i].low.targets.is_empty() { continue }
+        let .Some(source) = pairs[i].node else { fail ch_error("missing socket target") }
+        let .Some(node) = mapping.get_cloned("${source}") else { fail ch_error("missing socket target group") }
+        pairs[i].node=.Some(node)
+    }
+    let base = keys.len()
+    keys.append_move(move tracks.keys)
+    for clip in move tracks.clips {
+        for j in 0u64..clip.channels.len() {
+            let c = clip.channels[j]
+            let .Some(node) = mapping.get_cloned("${c.node}") else { fail ch_error("missing socket target group") }
+            clip.channels[j].node=node
+            clip.channels[j].first+=base
+        }
+        let _ = kit.actions.insert(clip.name.clone(),clip.name.clone())
+        ch_add_clip(mut rig,move clip)
+    }
+}

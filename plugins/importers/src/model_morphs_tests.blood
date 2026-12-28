@@ -1,0 +1,1196 @@
+/// End-to-end pure-Blood acceptance test porting the complete `tests/e2e/model_morphs.py`
+/// `author()` workflow AND real `AuthorCtx`/`ask` project storage across `import.model`,
+/// `models.inspect`, `models.pose`, `models.prepare` (clip authoring, QEM coarse LOD,
+/// retargeting, morph stripping), `models.compatibility`, `models.replace`, `fab.policy`,
+/// `fab.contents`, and `fab.import`.
+namespace pe_importers
+
+// ============================================================================
+// In-Memory Project Store Harness Driving the Real `AuthorCtx` / `Ask` Loop
+// ============================================================================
+
+priv struct TestProjectStore {
+    rec_paths: Vec<str>
+    rec_texts: Vec<str>
+    file_paths: Vec<str>
+    file_texts: Vec<str>
+    blob_digests: Vec<str>
+    blob_formats: Vec<str>
+    blob_bytes: Vec<Vec<u8>>
+    rev_num: u64
+}
+
+priv fn TestProjectStore.new() -> TestProjectStore {
+    TestProjectStore {
+        rec_paths: Vec.new<str>()
+        rec_texts: Vec.new<str>()
+        file_paths: Vec.new<str>()
+        file_texts: Vec.new<str>()
+        blob_digests: Vec.new<str>()
+        blob_formats: Vec.new<str>()
+        blob_bytes: Vec.new<Vec<u8>>()
+        rev_num: 1u64
+    }
+}
+
+priv fn TestProjectStore.put_file(mut s: TestProjectStore, path: str, text: str) {
+    for i in 0u64..s.file_paths.len() {
+        if s.file_paths[i] == path { s.file_texts[i] = text.clone(); return }
+    }
+    s.file_paths.push(path.clone())
+    s.file_texts.push(text.clone())
+}
+
+priv fn TestProjectStore.put_blob(mut s: TestProjectStore, format: str, move bytes: Vec<u8>) -> str {
+    let dig = pe_codec.digest(bytes.view_of())
+    for i in 0u64..s.blob_digests.len() {
+        if s.blob_digests[i] == dig { return dig }
+    }
+    s.blob_digests.push(dig.clone())
+    s.blob_formats.push(format.clone())
+    s.blob_bytes.push(move bytes)
+    dig
+}
+
+priv fn TestProjectStore.put_record(mut s: TestProjectStore, path: str, text: Option<str>) {
+    for i in 0u64..s.rec_paths.len() {
+        if s.rec_paths[i] == path {
+            match text {
+                .Some(t) => { s.rec_texts[i] = t.clone() }
+                .None => { s.rec_texts[i] = "" }
+            }
+            return
+        }
+    }
+    if text is .Some(t) {
+        s.rec_paths.push(path.clone())
+        s.rec_texts.push(t.clone())
+    }
+}
+
+priv fn TestProjectStore.get_record(s: TestProjectStore, path: str) -> Option<str> {
+    for i in 0u64..s.rec_paths.len() {
+        if s.rec_paths[i] == path && !s.rec_texts[i].is_empty() {
+            return .Some(s.rec_texts[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn TestProjectStore.get_file(s: TestProjectStore, path: str) -> Option<str> {
+    for i in 0u64..s.file_paths.len() {
+        if s.file_paths[i] == path { return .Some(s.file_texts[i].clone()) }
+    }
+    .None
+}
+
+priv fn TestProjectStore.get_blob(s: TestProjectStore, digest: str) -> Option<Vec<u8>> {
+    for i in 0u64..s.blob_digests.len() {
+        if s.blob_digests[i] == digest { return .Some(s.blob_bytes[i].clone()) }
+    }
+    .None
+}
+
+/// Executes any `ImportersAuthorPlugin` command through the real `Ask`/`Answer` suspension loop,
+/// committing `ctx.kept` blobs and `ctx.changed` project records on success and wrapping mutating
+/// responses identically to `targets/pe/src/errands.blood::commit_plugin_changes`.
+priv fn TestProjectStore.run_cmd_at(
+    mut s: TestProjectStore,
+    ap: ImportersAuthorPlugin,
+    reg: pe_plugin.CommandRegistry,
+    rev_override: Option<str>,
+    cmd: str,
+    args_json: str,
+) -> str fails { pe_plugin.PluginError } {
+    let at_rev = match rev_override {
+        .Some(r) => r
+        .None => "r_${s.rev_num}"
+    }
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), at_rev)
+    for _step in 0u64..32u64 {
+        let res = try pe_plugin.dispatch_author_command(ap, reg, mut ctx, cmd, args_json)
+        match res {
+            .Ok(out) => {
+                for ki in 0u64..ctx.kept.len() {
+                    let _ = s.put_blob(ctx.kept[ki].format, ctx.kept[ki].bytes.clone())
+                }
+                for ci in 0u64..ctx.changed.len() {
+                    s.put_record(ctx.changed[ci].path, ctx.changed[ci].text.clone())
+                }
+                if ctx.changed.is_empty() && !ctx.lean {
+                    return "${out}"
+                }
+                s.rev_num += 1u64
+                let new_rev = "r_${s.rev_num}"
+                if ctx.lean {
+                    let trimmed = out.trim()
+                    let b: [u8] = trimmed
+                    let prefix = std.text.from_utf8_lossy(b[0u64..(b.len() - 1u64)])
+                    let comma = if b.len() > 2u64 { "," } else { "" }
+                    return "${prefix}${comma}\"revision\":\"${new_rev}\"}"
+                }
+                return "{\"revision\":\"${new_rev}\",\"details\":${out}}"
+            }
+            .Err(pe_plugin.PluginError.Waiting) => {
+                let .Some(ask) = ctx.take_open() else {
+                    fail pe_plugin.PluginError.InvalidCommand { reason: "Waiting without open Ask" }
+                }
+                let ans: pe_plugin.Answer = match ask {
+                    .Record { path } => match s.get_record(path) {
+                        .Some(t) => .Text { text: t }
+                        .None => .Nothing
+                    }
+                    .File { path } => match s.get_file(path) {
+                        .Some(t) => .Text { text: t }
+                        .None => .Nothing
+                    }
+                    .Stored { digest, format: _ } => match s.get_blob(digest) {
+                        .Some(b) => .Bytes { bytes: move b }
+                        .None => .Nothing
+                    }
+                    .Script { .. } => .Nothing
+                }
+                ctx.answer(move ask, move ans)
+            }
+            .Err(pe_plugin.PluginError.Refused { code, message, details }) => {
+                fail pe_plugin.refused("${code}", "${message}", "${details}")
+            }
+            .Err(_) => fail pe_plugin.PluginError.InvalidCommand { reason: "command ${cmd} failed" }
+        }
+    }
+    fail pe_plugin.PluginError.InvalidCommand { reason: "too many Ask roundtrips" }
+}
+
+priv fn TestProjectStore.run_cmd(
+    mut s: TestProjectStore,
+    ap: ImportersAuthorPlugin,
+    reg: pe_plugin.CommandRegistry,
+    cmd: str,
+    args_json: str,
+) -> str fails { pe_plugin.PluginError } {
+    s.run_cmd_at(ap, reg, .None, cmd, args_json)?
+}
+
+// ============================================================================
+// Exact Parametric `crown.glb` Generator (from `tests/e2e/model_morphs.py`)
+// ============================================================================
+
+priv fn mm_crown_pt(u: f32, v: f32, target: i32) -> [f32; 3] {
+    let ridge = (1.0f32 + std.f32.cos(8.0f32 * u)) * 0.5f32
+    let r = 0.51f32 + (0.17f32 + 0.018f32 * std.f32.cos(16.0f32 * u)) * std.f32.cos(v)
+    let y = 0.305f32 * std.f32.sin(v) + 0.04f32 * ridge
+    let uu = u
+    if target == 0i32 { // open
+        r += 0.36f32 + 0.075f32 * std.f32.sin(v)
+        y *= 0.58f32
+    } else if target == 1i32 { // petals
+        r += (0.12f32 + 0.24f32 * std.f32.sin(v)) * ridge
+        y += 0.24f32 * ridge
+    } else if target == 2i32 { // lift (sparse: only positive sin(v)!)
+        let sv = std.f32.sin(v)
+        if sv > 0.0f32 { y += 0.16f32 * sv * sv }
+    } else if target == 3i32 { // turn
+        uu += 0.19f32 * std.f32.sin(v)
+    }
+    let x = r * std.f32.cos(uu) + (if target == 4i32 { 0.34f32 } else { 0.0f32 })
+    [x, y, -r * std.f32.sin(uu)]
+}
+
+priv fn mm_crown_surf(u: f32, v: f32, target: i32) -> ([f32; 3], [f32; 3]) {
+    let eps = 0.0005f32
+    let p = mm_crown_pt(u, v, target)
+    let pu1 = mm_crown_pt(u + eps, v, target)
+    let pu0 = mm_crown_pt(u - eps, v, target)
+    let pv1 = mm_crown_pt(u, v + eps, target)
+    let pv0 = mm_crown_pt(u, v - eps, target)
+    let du = pe_math.Vec3.new(pu1[0u64] - pu0[0u64], pu1[1u64] - pu0[1u64], pu1[2u64] - pu0[2u64])
+    let dv = pe_math.Vec3.new(pv1[0u64] - pv0[0u64], pv1[1u64] - pv0[1u64], pv1[2u64] - pv0[2u64])
+    let n = du.cross(dv)
+    let l = std.f32.sqrt(n.x * n.x + n.y * n.y + n.z * n.z)
+    let nr = if l > 1.0e-8f32 { [n.x / l, n.y / l, n.z / l] } else { [0.0f32, 1.0f32, 0.0f32] }
+    (p, nr)
+}
+
+/// Builds the sculpted crown GLB with 5 morph targets (including sparse `lift`),
+/// 2-joint skin (`base`, `rim`), rest weights `[0, 0, 0.125, 0, 0]`, and `bloom` clip!
+priv fn build_crown_morph_glb() -> Vec<u8> {
+    let angles: u64 = 48u64
+    let levels: u64 = 24u64
+    let nverts = angles * levels // 1152 verts, 2304 tris (> 4 * 420 coarseTriangles!)
+    let pi2 = 6.283185307179586f32
+
+    let base_pos = Vec.with_capacity<[f32; 3]>(nverts)
+    let base_nrm = Vec.with_capacity<[f32; 3]>(nverts)
+    let bin = Vec.new<u8>()
+    let views_js = Vec.new<str>()
+    let accs_js = Vec.new<str>()
+
+    let add_view = |mut b: Vec<u8>, raw: [u8]| -> u64 {
+        let off = ge_push_pad4(mut b)
+        push_bytes(mut b, raw)
+        let idx = views_js.len()
+        views_js.push("{\"buffer\":0,\"byteOffset\":${off},\"byteLength\":${raw.len()}}")
+        idx
+    }
+
+    // Positions & normals
+    let pos_raw = Vec.with_capacity<u8>(nverts * 12u64)
+    let nrm_raw = Vec.with_capacity<u8>(nverts * 12u64)
+    let jnt_raw = Vec.with_capacity<u8>(nverts * 4u64)
+    let wgt_raw = Vec.with_capacity<u8>(nverts * 16u64)
+    for i in 0u64..angles {
+        for j in 0u64..levels {
+            let u = pi2 * i.to_f32() / angles.to_f32()
+            let v = pi2 * j.to_f32() / levels.to_f32()
+            let (p, n) = mm_crown_surf(u, v, -1i32)
+            base_pos.push(p); base_nrm.push(n)
+            for c in 0u64..3u64 { ge_push_f32_le(mut pos_raw, p[c]); ge_push_f32_le(mut nrm_raw, n[c]) }
+            let raised = (std.f32.sin(v) + 1.0f32) * 0.5f32
+            jnt_raw.push(0u8); jnt_raw.push(1u8); jnt_raw.push(0u8); jnt_raw.push(0u8)
+            ge_push_f32_le(mut wgt_raw, 1.0f32 - raised)
+            ge_push_f32_le(mut wgt_raw, raised)
+            ge_push_f32_le(mut wgt_raw, 0.0f32)
+            ge_push_f32_le(mut wgt_raw, 0.0f32)
+        }
+    }
+    let bv_pos = add_view(mut bin, pos_raw.view_of())
+    let bv_nrm = add_view(mut bin, nrm_raw.view_of())
+    let bv_jnt = add_view(mut bin, jnt_raw.view_of())
+    let bv_wgt = add_view(mut bin, wgt_raw.view_of())
+
+    // Indices: 2304 triangles = 6912 u16s
+    let idx_raw = Vec.with_capacity<u8>(nverts * 6u64 * 2u64)
+    for i in 0u64..angles {
+        for j in 0u64..levels {
+            let i1 = (i + 1u64) % angles
+            let j1 = (j + 1u64) % levels
+            let a = (i * levels + j).to_u16()
+            let b = (i1 * levels + j).to_u16()
+            let c = (i * levels + j1).to_u16()
+            let d = (i1 * levels + j1).to_u16()
+            ge_push_u16_le(mut idx_raw, a); ge_push_u16_le(mut idx_raw, b); ge_push_u16_le(mut idx_raw, c)
+            ge_push_u16_le(mut idx_raw, c); ge_push_u16_le(mut idx_raw, b); ge_push_u16_le(mut idx_raw, d)
+        }
+    }
+    let bv_idx = add_view(mut bin, idx_raw.view_of())
+    let n_idx = angles * levels * 6u64
+
+    accs_js.push("{\"bufferView\":${bv_pos},\"componentType\":5126,\"count\":${nverts},\"type\":\"VEC3\"}") // 0
+    accs_js.push("{\"bufferView\":${bv_nrm},\"componentType\":5126,\"count\":${nverts},\"type\":\"VEC3\"}") // 1
+    accs_js.push("{\"bufferView\":${bv_jnt},\"componentType\":5121,\"count\":${nverts},\"type\":\"VEC4\"}") // 2
+    accs_js.push("{\"bufferView\":${bv_wgt},\"componentType\":5126,\"count\":${nverts},\"type\":\"VEC4\"}") // 3
+    accs_js.push("{\"bufferView\":${bv_idx},\"componentType\":5123,\"count\":${n_idx},\"type\":\"SCALAR\"}") // 4
+
+    // 5 morph targets (`lift` uses a SPARSE accessor just like `model_morphs.py`!)
+    let target_entries = Vec.new<str>()
+    for ti in 0i32..5i32 {
+        let dp_acc: u64 = 0u64
+        if ti == 2i32 {
+            // Sparse POSITION accessor for `lift`
+            let sp_ids = Vec.new<u8>()
+            let sp_vals = Vec.new<u8>()
+            let sp_cnt: u64 = 0u64
+            for i in 0u64..angles {
+                for j in 0u64..levels {
+                    let vi = i * levels + j
+                    let u = pi2 * i.to_f32() / angles.to_f32()
+                    let v = pi2 * j.to_f32() / levels.to_f32()
+                    let (p, _) = mm_crown_surf(u, v, ti)
+                    let dx = p[0u64] - base_pos[vi][0u64]
+                    let dy = p[1u64] - base_pos[vi][1u64]
+                    let dz = p[2u64] - base_pos[vi][2u64]
+                    if dx != 0.0f32 || dy != 0.0f32 || dz != 0.0f32 {
+                        ge_push_u16_le(mut sp_ids, vi.to_u16())
+                        ge_push_f32_le(mut sp_vals, dx); ge_push_f32_le(mut sp_vals, dy); ge_push_f32_le(mut sp_vals, dz)
+                        sp_cnt += 1u64
+                    }
+                }
+            }
+            let bv_si = add_view(mut bin, sp_ids.view_of())
+            let bv_sv = add_view(mut bin, sp_vals.view_of())
+            dp_acc = accs_js.len()
+            accs_js.push("{\"componentType\":5126,\"count\":${nverts},\"type\":\"VEC3\",\"sparse\":{\"count\":${sp_cnt},\"indices\":{\"bufferView\":${bv_si},\"componentType\":5123},\"values\":{\"bufferView\":${bv_sv}}}}")
+        } else {
+            let dp_raw = Vec.with_capacity<u8>(nverts * 12u64)
+            for i in 0u64..angles {
+                for j in 0u64..levels {
+                    let vi = i * levels + j
+                    let u = pi2 * i.to_f32() / angles.to_f32()
+                    let v = pi2 * j.to_f32() / levels.to_f32()
+                    let (p, _) = mm_crown_surf(u, v, ti)
+                    ge_push_f32_le(mut dp_raw, p[0u64] - base_pos[vi][0u64])
+                    ge_push_f32_le(mut dp_raw, p[1u64] - base_pos[vi][1u64])
+                    ge_push_f32_le(mut dp_raw, p[2u64] - base_pos[vi][2u64])
+                }
+            }
+            let bv_dp = add_view(mut bin, dp_raw.view_of())
+            dp_acc = accs_js.len()
+            accs_js.push("{\"bufferView\":${bv_dp},\"componentType\":5126,\"count\":${nverts},\"type\":\"VEC3\"}")
+        }
+        let dn_raw = Vec.with_capacity<u8>(nverts * 12u64)
+        for i in 0u64..angles {
+            for j in 0u64..levels {
+                let vi = i * levels + j
+                let u = pi2 * i.to_f32() / angles.to_f32()
+                let v = pi2 * j.to_f32() / levels.to_f32()
+                let (_, n) = mm_crown_surf(u, v, ti)
+                ge_push_f32_le(mut dn_raw, n[0u64] - base_nrm[vi][0u64])
+                ge_push_f32_le(mut dn_raw, n[1u64] - base_nrm[vi][1u64])
+                ge_push_f32_le(mut dn_raw, n[2u64] - base_nrm[vi][2u64])
+            }
+        }
+        let bv_dn = add_view(mut bin, dn_raw.view_of())
+        let dn_acc = accs_js.len()
+        accs_js.push("{\"bufferView\":${bv_dn},\"componentType\":5126,\"count\":${nverts},\"type\":\"VEC3\"}")
+        target_entries.push("{\"POSITION\":${dp_acc},\"NORMAL\":${dn_acc}}")
+    }
+
+    // Animation `bloom`: times=[0, 1, 2], weights=[0,0,0.125,0,0, 1,1,1,0.5,0.75, 0,0,0.125,0,0], shifts=[(0,0,0),(0,0.089,0),(0,0,0)]
+    let t_raw = Vec.new<u8>()
+    ge_push_f32_le(mut t_raw, 0.0f32); ge_push_f32_le(mut t_raw, 1.0f32); ge_push_f32_le(mut t_raw, 2.0f32)
+    let bv_t = add_view(mut bin, t_raw.view_of())
+    let acc_t = accs_js.len()
+    accs_js.push("{\"bufferView\":${bv_t},\"componentType\":5126,\"count\":3,\"type\":\"SCALAR\",\"min\":[0],\"max\":[2]}")
+
+    let w_raw = Vec.new<u8>()
+    let wvals: [f32; 15] = [
+        0.0f32, 0.0f32, 0.125f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, 1.0f32, 0.5f32, 0.75f32,
+        0.0f32, 0.0f32, 0.125f32, 0.0f32, 0.0f32,
+    ]
+    for k in 0u64..15u64 { ge_push_f32_le(mut w_raw, wvals[k]) }
+    let bv_w = add_view(mut bin, w_raw.view_of())
+    let acc_w = accs_js.len()
+    accs_js.push("{\"bufferView\":${bv_w},\"componentType\":5126,\"count\":15,\"type\":\"SCALAR\"}")
+
+    let s_raw = Vec.new<u8>()
+    let svals: [f32; 9] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.089f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    for k in 0u64..9u64 { ge_push_f32_le(mut s_raw, svals[k]) }
+    let bv_s = add_view(mut bin, s_raw.view_of())
+    let acc_s = accs_js.len()
+    accs_js.push("{\"bufferView\":${bv_s},\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}")
+
+    // Join arrays into JSON
+    let join_arr = |arr: [str]| -> str {
+        let buf = Vec.new<u8>()
+        for i in 0u64..arr.len() {
+            if i > 0u64 { buf.push(44u8) }
+            push_str_bytes(mut buf, arr[i])
+        }
+        std.text.from_utf8_lossy(buf.view_of())
+    }
+    let targets_s = join_arr(target_entries.view_of())
+    let views_s = join_arr(views_js.view_of())
+    let accs_s = join_arr(accs_js.view_of())
+
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0,1]}],\"nodes\":[{\"mesh\":0,\"skin\":0,\"name\":\"crown\",\"weights\":[0,0,0.125,0,0]},{\"name\":\"base\",\"children\":[2]},{\"name\":\"rim\"}],\"skins\":[{\"joints\":[1,2]}],\"materials\":[{\"pbrMetallicRoughness\":{\"roughnessFactor\":0.29,\"metallicFactor\":0.58}}],\"meshes\":[{\"extras\":{\"targetNames\":[\"open\",\"petals\",\"lift\",\"turn\",\"drift\"]},\"weights\":[0,0,0,0,0],\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"JOINTS_0\":2,\"WEIGHTS_0\":3},\"indices\":4,\"material\":0,\"targets\":[${targets_s}]}]}],\"animations\":[{\"name\":\"bloom\",\"samplers\":[{\"input\":${acc_t},\"output\":${acc_w}},{\"input\":${acc_t},\"output\":${acc_s}}],\"channels\":[{\"sampler\":0,\"target\":{\"node\":0,\"path\":\"weights\"}},{\"sampler\":1,\"target\":{\"node\":2,\"path\":\"translation\"}}]}],\"bufferViews\":[${views_s}],\"accessors\":[${accs_s}],\"buffers\":[{\"byteLength\":${bin.len()}}]}"
+    encode_glb_container(json, bin.view_of())
+}
+
+// ============================================================================
+// Full `tests/e2e/model_morphs.py` `author()` Acceptance Test in Pure Blood!
+// ============================================================================
+
+test "model_morphs_end_to_end_vmd1_pose_prepare_retarget_compatibility_and_fab" {
+    let ap = ImportersAuthorPlugin.new()
+    let reg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(ap, mut reg)?
+    let store = TestProjectStore.new()
+
+    // 1. Cook sculpted `crown.glb` (5 morph targets incl. sparse `lift`, 2 joints, `bloom` clip, coarseTriangles=420)
+    let crown_glb = build_crown_morph_glb()
+    let crown_b64 = pe_codec.base64_encode(crown_glb.view_of())
+    let imp_args = "{\"id\":\"crown\",\"file\":\"crown.glb\",\"dataBase64\":\"${crown_b64}\",\"author\":\"Engine test\",\"license\":\"Original\",\"distribute\":true,\"settings\":{\"visual\":true,\"triangles\":6000,\"coarseTriangles\":420,\"threshold\":64}}"
+    let imp_res = store.run_cmd(ap, reg, "import.model", imp_args)?
+    let imp_v = std.json.Value.parse(imp_res)?
+    let .Some(det) = imp_v.get_view("details") else { assert false; return }
+    let .Some(rep) = det.get_view("report") else { assert false; return }
+    assert mo_json_u64(rep, "morphTargets", 0u64) == 5u64
+    let md = mo_json_u64(rep, "morphDeltas", 0u64)
+    assert md > 0u64 && mo_json_u64(rep, "morphBytes", 0u64) == md * 12u64
+    let fine_tris = mo_json_u64(rep, "triangles", 0u64)
+    let coarse_tris = mo_json_u64(rep, "coarseTriangles", 0u64)
+    assert fine_tris > 4u64 * coarse_tris
+    assert mo_json_u64(rep, "joints", 0u64) == 2u64
+    let .Some(clips_v) = rep.get_view("clips") else { assert false; return }
+    let .List { items: clip_items } = clips_v else { assert false; return }
+    assert clip_items.len() == 1u64
+    assert mo_json_u64(clip_items[0u64], "channels", 0u64) == 3u64
+
+    // 2. `models.pose` at t=0.5 of `bloom` with `CONTROLS = drift(-0.25, mix=0.5)` -> exact `[0.5, 0.5, 0.5625, 0.25, 0.0625]`!
+    let pose_args = "{\"table\":\"morphs\",\"id\":\"crown\",\"clip\":\"bloom\",\"seconds\":0.5,\"animation\":{\"morphs\":[{\"node\":\"crown\",\"target\":\"drift\",\"weight\":-0.25,\"mix\":0.5}]}}"
+    let pose_res = store.run_cmd(ap, reg, "models.pose", pose_args)?
+    let pose_v = std.json.Value.parse(pose_res)?
+    let .Some(rows_v) = pose_v.get_view("rows") else { assert false; return }
+    let .List { items: mrows } = rows_v else { assert false; return }
+    assert mrows.len() == 5u64
+    let exp_names: [str; 5] = ["open", "petals", "lift", "turn", "drift"]
+    let exp_weights: [f32; 5] = [0.5f32, 0.5f32, 0.5625f32, 0.25f32, 0.0625f32]
+    for i in 0u64..5u64 {
+        assert mo_json_str(mrows[i], "target", "") == exp_names[i]
+        assert approx_f32(mo_json_f32(mrows[i], "weight", -99.0f32), exp_weights[i], 1.0e-5f32)
+    }
+    let .Some(sum_v) = pose_v.get_view("summary") else { assert false; return }
+    assert mo_json_u64(sum_v, "morphControls", 0u64) == 1u64
+
+    // 3. `models.inspect(table="morphs")` rest weight of `lift` == 0.125
+    let insp_res = store.run_cmd(ap, reg, "models.inspect", "{\"table\":\"morphs\",\"id\":\"crown\"}")?
+    let insp_v = std.json.Value.parse(insp_res)?
+    let .Some(irows_v) = insp_v.get_view("rows") else { assert false; return }
+    let .List { items: irows } = irows_v else { assert false; return }
+    assert approx_f32(mo_json_f32(irows[2u64], "weight", 0.0f32), 0.125f32, 1.0e-5f32)
+
+    // 4. Reject out-of-range morph weight (weight=40 > 32) with error containing "morph"
+    let bad_pose = try store.run_cmd(ap, reg, "models.pose", "{\"id\":\"crown\",\"animation\":{\"morphs\":[{\"node\":\"#0\",\"target\":\"#3\",\"weight\":40}]}}")
+    assert bad_pose.is_err()
+    if bad_pose is .Err(pe_plugin.PluginError.Refused { message, .. }) {
+        assert ge_str_contains(message, "morph")
+    } else {
+        assert false
+    }
+
+    // 5. `models.prepare` `crown-variant`: author `manual` step clip + re-simplify `coarseTriangles=300`
+    let prep_var_args = "{\"id\":\"crown-variant\",\"source\":\"crown\",\"settings\":{\"animations\":[{\"name\":\"manual\",\"channels\":[{\"node\":\"crown\",\"path\":\"weights\",\"curve\":\"step\",\"times\":[0,0.5],\"values\":[[0,0,0,0,0],[1,1,1,1,1]]}]}],\"coarseTriangles\":300,\"measure\":true}}"
+    let _ = store.run_cmd(ap, reg, "models.prepare", prep_var_args)?
+    let lods: [str; 2] = ["coarse", "fine"]
+    for li in 0u64..2u64 {
+        let q = store.run_cmd(ap, reg, "models.pose", "{\"id\":\"crown-variant\",\"table\":\"morphs\",\"lod\":\"${lods[li]}\",\"clip\":\"manual\",\"seconds\":0.5}")?
+        let qv = std.json.Value.parse(q)?
+        let .Some(qr) = qv.get_view("rows") else { assert false; return }
+        let .List { items: qrows } = qr else { assert false; return }
+        assert qrows.len() == 5u64
+        for i in 0u64..5u64 { assert approx_f32(mo_json_f32(qrows[i], "weight", 0.0f32), 1.0f32, 1.0e-5f32) }
+    }
+
+    // 6. `models.prepare` `copy`: retarget `manual` clip from `crown-variant` onto `crown`!
+    let retarget_args = "{\"id\":\"copy\",\"source\":\"crown\",\"settings\":{\"retarget\":{\"source\":\"crown-variant\",\"clips\":[\"manual\"],\"fps\":30}}}"
+    let _ = store.run_cmd(ap, reg, "models.prepare", retarget_args)?
+    let copy_q = store.run_cmd(ap, reg, "models.pose", "{\"id\":\"copy\",\"table\":\"morphs\",\"clip\":\"manual\",\"seconds\":0.5}")?
+    let copy_v = std.json.Value.parse(copy_q)?
+    let .Some(cr) = copy_v.get_view("rows") else { assert false; return }
+    let .List { items: crows } = cr else { assert false; return }
+    for i in 0u64..5u64 { assert approx_f32(mo_json_f32(crows[i], "weight", 0.0f32), 1.0f32, 1.0e-5f32) }
+
+    // 7. `models.prepare` `base`: strip all morphs (`morphs: false`) -> 0 morphs & `bloom` has 1 channel!
+    let _ = store.run_cmd(ap, reg, "models.prepare", "{\"id\":\"base\",\"source\":\"crown\",\"settings\":{\"morphs\":false}}")?
+    let bm = std.json.Value.parse(store.run_cmd(ap, reg, "models.inspect", "{\"id\":\"base\",\"table\":\"morphs\"}")?)?
+    assert mo_json_u64(bm, "total", 99u64) == 0u64
+    let bc = std.json.Value.parse(store.run_cmd(ap, reg, "models.inspect", "{\"id\":\"base\",\"table\":\"clips\"}")?)?
+    let .Some(bcr) = bc.get_view("rows") else { assert false; return }
+    let .List { items: bcrows } = bcr else { assert false; return }
+    assert mo_json_u64(bcrows[0u64], "channels", 0u64) == 1u64
+
+    // 8. `models.compatibility`: reject `base` with `"morph"` issue, accept `crown-variant` with `morphTargets == 5`!
+    let cmp_bad = std.json.Value.parse(store.run_cmd(ap, reg, "models.compatibility", "{\"id\":\"crown\",\"replacement\":\"base\",\"mode\":\"mesh\"}")?)?
+    assert !mo_json_bool(cmp_bad, "compatible", true)
+    let .Some(b_iss) = cmp_bad.get_view("issues") else { assert false; return }
+    let .List { items: iss_items } = b_iss else { assert false; return }
+    let saw_morph_issue = false
+    for i in 0u64..iss_items.len() {
+        if ge_str_contains(mo_json_str(iss_items[i], "message", ""), "morph") { saw_morph_issue = true }
+    }
+    assert saw_morph_issue
+
+    let cmp_ok = std.json.Value.parse(store.run_cmd(ap, reg, "models.compatibility", "{\"id\":\"crown\",\"replacement\":\"crown-variant\",\"mode\":\"mesh\"}")?)?
+    assert mo_json_bool(cmp_ok, "compatible", false)
+    let .Some(cm_v) = cmp_ok.get_view("models") else { assert false; return }
+    let .List { items: cmodels } = cm_v else { assert false; return }
+    assert mo_json_u64(cmodels[0u64], "morphTargets", 0u64) == 5u64
+
+    // 9. `models.replace`: refuses incompatible `base`, adopts compatible `crown-variant`
+    assert (try store.run_cmd(ap, reg, "models.replace", "{\"id\":\"crown\",\"replacement\":\"base\",\"mode\":\"mesh\"}")).is_err()
+    let rep_ok = store.run_cmd(ap, reg, "models.replace", "{\"id\":\"crown\",\"replacement\":\"crown-variant\",\"mode\":\"mesh\"}")?
+    assert ge_str_contains(rep_ok, "crown-variant")
+
+    // 10. Real `fab.policy`, `fab.contents`, and `fab.import` via `AuthorCtx` file & stored asks!
+    store.put_file("fab/policy.json", "{\"agreement\":\"fab-v2\",\"accepted\":true,\"prompt\":\"Accepted\"}")
+    let pol = std.json.Value.parse(store.run_cmd(ap, reg, "fab.policy", "{}")?)?
+    assert mo_json_bool(pol, "accepted", false) && mo_json_str(pol, "agreement", "") == "fab-v2"
+
+    let raw_dig = store.put_blob("raw", move crown_glb)
+    let fcont = std.json.Value.parse(store.run_cmd(ap, reg, "fab.contents", "{\"digest\":\"${raw_dig}\",\"file\":\"crown.glb\"}")?)?
+    assert mo_json_u64(fcont, "total", 0u64) == 1u64
+    let fimp = std.json.Value.parse(store.run_cmd(ap, reg, "fab.import", "{\"id\":\"fab-crown\",\"digest\":\"${raw_dig}\",\"file\":\"crown.glb\"}")?)?
+    assert fimp.get_view("details") is .Some(_)
+    let fm = std.json.Value.parse(store.run_cmd(ap, reg, "models.inspect", "{\"id\":\"fab-crown\",\"table\":\"morphs\"}")?)?
+    assert mo_json_u64(fm, "total", 0u64) == 5u64
+}
+
+// ============================================================================
+// Exact `tests/e2e/model_mesh.py` & `origin/main:mesh/tests.rs` Acceptance Suite
+// ============================================================================
+
+priv fn mm_mat4_mul(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
+    let out: [f32; 16] = [0.0f32; 16]
+    for j in 0u64..4u64 {
+        for i in 0u64..4u64 {
+            let s: f32 = 0.0f32
+            for k in 0u64..4u64 {
+                s += a[k * 4u64 + i] * b[j * 4u64 + k]
+            }
+            out[j * 4u64 + i] = s
+        }
+    }
+    out
+}
+
+priv fn mm_mat4_apply(m: [f32; 16], p: [f32; 3]) -> [f32; 3] {
+    [
+        m[0u64] * p[0u64] + m[4u64] * p[1u64] + m[8u64] * p[2u64] + m[12u64],
+        m[1u64] * p[0u64] + m[5u64] * p[1u64] + m[9u64] * p[2u64] + m[13u64],
+        m[2u64] * p[0u64] + m[6u64] * p[1u64] + m[10u64] * p[2u64] + m[14u64],
+    ]
+}
+
+priv fn mm_dist3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0u64] - b[0u64]
+    let dy = a[1u64] - b[1u64]
+    let dz = a[2u64] - b[2u64]
+    std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+priv fn mm_dist16(a: [f32; 16], b: [f32; 16]) -> f32 {
+    let s: f32 = 0.0f32
+    for i in 0u64..16u64 {
+        let d = a[i] - b[i]
+        s += d * d
+    }
+    std.f32.sqrt(s)
+}
+
+priv fn mm_read_f32_3(v: std.json.Value, key: str) -> [f32; 3] {
+    let out: [f32; 3] = [0.0f32; 3]
+    if v.get_view(key) is .Some(.List { items }) {
+        for i in 0u64..3u64 {
+            if i < items.len() { out[i] = mo_val_f32(items[i], 0.0f32) }
+        }
+    }
+    out
+}
+
+priv fn mm_read_f32_16(v: std.json.Value, key: str) -> [f32; 16] {
+    let out: [f32; 16] = [0.0f32; 16]
+    if v.get_view(key) is .Some(.List { items }) {
+        for i in 0u64..16u64 {
+            if i < items.len() { out[i] = mo_val_f32(items[i], 0.0f32) }
+        }
+    }
+    out
+}
+
+priv fn mm_read_u64_4(v: std.json.Value, key: str) -> [u64; 4] {
+    let out: [u64; 4] = [0u64; 4]
+    if v.get_view(key) is .Some(.List { items }) {
+        for i in 0u64..4u64 {
+            if i < items.len() { out[i] = items[i].as_u64() ?? 0u64 }
+        }
+    }
+    out
+}
+
+priv fn mm_read_u64_3(v: std.json.Value, key: str) -> [u64; 3] {
+    let out: [u64; 3] = [0u64; 3]
+    if v.get_view(key) is .Some(.List { items }) {
+        for i in 0u64..3u64 {
+            if i < items.len() { out[i] = items[i].as_u64() ?? 0u64 }
+        }
+    }
+    out
+}
+
+/// Builds the exact `tests/e2e/model_mesh.py::make_source` glTF JSON with embedded data URI,
+/// `TEXCOORD_0`, `nodes[1].translation = [0.1, 0.2, 0.3]`, `skins[0].inverseBindMatrices`,
+/// 5 morph targets (including sparse `lift`), and `bloom` clip!
+priv fn build_crown_mesh_gltf() -> Vec<u8> {
+    let angles: u64 = 96u64
+    let levels: u64 = 24u64
+    let nverts = angles * levels
+    let pi2 = 6.283185307179586f32
+
+    let base_pos = Vec.with_capacity<[f32; 3]>(nverts)
+    let base_nrm = Vec.with_capacity<[f32; 3]>(nverts)
+    let bin = Vec.new<u8>()
+    let views_js = Vec.new<str>()
+    let accs_js = Vec.new<str>()
+
+    let add_view = |mut b: Vec<u8>, raw: [u8]| -> u64 {
+        let off = ge_push_pad4(mut b)
+        push_bytes(mut b, raw)
+        let idx = views_js.len()
+        views_js.push("{\"buffer\":0,\"byteOffset\":${off},\"byteLength\":${raw.len()}}")
+        idx
+    }
+
+    let pos_raw = Vec.with_capacity<u8>(nverts * 12u64)
+    let nrm_raw = Vec.with_capacity<u8>(nverts * 12u64)
+    let uv_raw = Vec.with_capacity<u8>(nverts * 8u64)
+    let jnt_raw = Vec.with_capacity<u8>(nverts * 4u64)
+    let wgt_raw = Vec.with_capacity<u8>(nverts * 16u64)
+    for i in 0u64..angles {
+        for j in 0u64..levels {
+            let u = pi2 * i.to_f32() / angles.to_f32()
+            let v = pi2 * j.to_f32() / levels.to_f32()
+            let (p, n) = mm_crown_surf(u, v, -1i32)
+            base_pos.push(p); base_nrm.push(n)
+            for c in 0u64..3u64 { ge_push_f32_le(mut pos_raw, p[c]); ge_push_f32_le(mut nrm_raw, n[c]) }
+            ge_push_f32_le(mut uv_raw, i.to_f32() / angles.to_f32())
+            ge_push_f32_le(mut uv_raw, j.to_f32() / levels.to_f32())
+            let raised = (std.f32.sin(v) + 1.0f32) * 0.5f32
+            jnt_raw.push(0u8); jnt_raw.push(1u8); jnt_raw.push(0u8); jnt_raw.push(0u8)
+            ge_push_f32_le(mut wgt_raw, 1.0f32 - raised)
+            ge_push_f32_le(mut wgt_raw, raised)
+            ge_push_f32_le(mut wgt_raw, 0.0f32)
+            ge_push_f32_le(mut wgt_raw, 0.0f32)
+        }
+    }
+    let bv_pos = add_view(mut bin, pos_raw.view_of())
+    let bv_nrm = add_view(mut bin, nrm_raw.view_of())
+    let bv_uv = add_view(mut bin, uv_raw.view_of())
+    let bv_jnt = add_view(mut bin, jnt_raw.view_of())
+    let bv_wgt = add_view(mut bin, wgt_raw.view_of())
+
+    let idx_raw = Vec.with_capacity<u8>(nverts * 6u64 * 2u64)
+    for i in 0u64..angles {
+        for j in 0u64..levels {
+            let i1 = (i + 1u64) % angles
+            let j1 = (j + 1u64) % levels
+            let a = (i * levels + j).to_u16()
+            let b = (i1 * levels + j).to_u16()
+            let c = (i * levels + j1).to_u16()
+            let d = (i1 * levels + j1).to_u16()
+            ge_push_u16_le(mut idx_raw, a); ge_push_u16_le(mut idx_raw, b); ge_push_u16_le(mut idx_raw, c)
+            ge_push_u16_le(mut idx_raw, c); ge_push_u16_le(mut idx_raw, b); ge_push_u16_le(mut idx_raw, d)
+        }
+    }
+    let bv_idx = add_view(mut bin, idx_raw.view_of())
+    let n_idx = angles * levels * 6u64
+
+    // Inverse bind matrices matching `model_mesh.py`: translation(-0.1, -0.2, -0.3) x 2
+    let ibm_raw = Vec.with_capacity<u8>(128u64)
+    let ibm_vals: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        -0.1f32, -0.2f32, -0.3f32, 1.0f32,
+    ]
+    for _j in 0u64..2u64 {
+        for k in 0u64..16u64 { ge_push_f32_le(mut ibm_raw, ibm_vals[k]) }
+    }
+    let bv_ibm = add_view(mut bin, ibm_raw.view_of())
+
+    accs_js.push("{\"bufferView\":${bv_pos},\"componentType\":5126,\"count\":${nverts},\"type\":\"VEC3\"}") // 0
+    accs_js.push("{\"bufferView\":${bv_nrm},\"componentType\":5126,\"count\":${nverts},\"type\":\"VEC3\"}") // 1
+    accs_js.push("{\"bufferView\":${bv_uv},\"componentType\":5126,\"count\":${nverts},\"type\":\"VEC2\"}") // 2
+    accs_js.push("{\"bufferView\":${bv_jnt},\"componentType\":5121,\"count\":${nverts},\"type\":\"VEC4\"}") // 3
+    accs_js.push("{\"bufferView\":${bv_wgt},\"componentType\":5126,\"count\":${nverts},\"type\":\"VEC4\"}") // 4
+    accs_js.push("{\"bufferView\":${bv_idx},\"componentType\":5123,\"count\":${n_idx},\"type\":\"SCALAR\"}") // 5
+    accs_js.push("{\"bufferView\":${bv_ibm},\"componentType\":5126,\"count\":2,\"type\":\"MAT4\"}") // 6
+
+    let target_entries = Vec.new<str>()
+    for ti in 0i32..5i32 {
+        let dp_acc: u64 = 0u64
+        if ti == 2i32 {
+            let sp_ids = Vec.new<u8>()
+            let sp_vals = Vec.new<u8>()
+            let sp_cnt: u64 = 0u64
+            for i in 0u64..angles {
+                for j in 0u64..levels {
+                    let vi = i * levels + j
+                    let u = pi2 * i.to_f32() / angles.to_f32()
+                    let v = pi2 * j.to_f32() / levels.to_f32()
+                    let (p, _) = mm_crown_surf(u, v, ti)
+                    let dx = p[0u64] - base_pos[vi][0u64]
+                    let dy = p[1u64] - base_pos[vi][1u64]
+                    let dz = p[2u64] - base_pos[vi][2u64]
+                    if dx != 0.0f32 || dy != 0.0f32 || dz != 0.0f32 {
+                        ge_push_u16_le(mut sp_ids, vi.to_u16())
+                        ge_push_f32_le(mut sp_vals, dx); ge_push_f32_le(mut sp_vals, dy); ge_push_f32_le(mut sp_vals, dz)
+                        sp_cnt += 1u64
+                    }
+                }
+            }
+            let bv_si = add_view(mut bin, sp_ids.view_of())
+            let bv_sv = add_view(mut bin, sp_vals.view_of())
+            dp_acc = accs_js.len()
+            accs_js.push("{\"componentType\":5126,\"count\":${nverts},\"type\":\"VEC3\",\"sparse\":{\"count\":${sp_cnt},\"indices\":{\"bufferView\":${bv_si},\"componentType\":5123},\"values\":{\"bufferView\":${bv_sv}}}}")
+        } else {
+            let dp_raw = Vec.with_capacity<u8>(nverts * 12u64)
+            for i in 0u64..angles {
+                for j in 0u64..levels {
+                    let vi = i * levels + j
+                    let u = pi2 * i.to_f32() / angles.to_f32()
+                    let v = pi2 * j.to_f32() / levels.to_f32()
+                    let (p, _) = mm_crown_surf(u, v, ti)
+                    ge_push_f32_le(mut dp_raw, p[0u64] - base_pos[vi][0u64])
+                    ge_push_f32_le(mut dp_raw, p[1u64] - base_pos[vi][1u64])
+                    ge_push_f32_le(mut dp_raw, p[2u64] - base_pos[vi][2u64])
+                }
+            }
+            let bv_dp = add_view(mut bin, dp_raw.view_of())
+            dp_acc = accs_js.len()
+            accs_js.push("{\"bufferView\":${bv_dp},\"componentType\":5126,\"count\":${nverts},\"type\":\"VEC3\"}")
+        }
+        let dn_raw = Vec.with_capacity<u8>(nverts * 12u64)
+        for i in 0u64..angles {
+            for j in 0u64..levels {
+                let vi = i * levels + j
+                let u = pi2 * i.to_f32() / angles.to_f32()
+                let v = pi2 * j.to_f32() / levels.to_f32()
+                let (_, n) = mm_crown_surf(u, v, ti)
+                ge_push_f32_le(mut dn_raw, n[0u64] - base_nrm[vi][0u64])
+                ge_push_f32_le(mut dn_raw, n[1u64] - base_nrm[vi][1u64])
+                ge_push_f32_le(mut dn_raw, n[2u64] - base_nrm[vi][2u64])
+            }
+        }
+        let bv_dn = add_view(mut bin, dn_raw.view_of())
+        let dn_acc = accs_js.len()
+        accs_js.push("{\"bufferView\":${bv_dn},\"componentType\":5126,\"count\":${nverts},\"type\":\"VEC3\"}")
+        target_entries.push("{\"POSITION\":${dp_acc},\"NORMAL\":${dn_acc}}")
+    }
+
+    let t_raw = Vec.new<u8>()
+    ge_push_f32_le(mut t_raw, 0.0f32); ge_push_f32_le(mut t_raw, 1.0f32); ge_push_f32_le(mut t_raw, 2.0f32)
+    let bv_t = add_view(mut bin, t_raw.view_of())
+    let acc_t = accs_js.len()
+    accs_js.push("{\"bufferView\":${bv_t},\"componentType\":5126,\"count\":3,\"type\":\"SCALAR\",\"min\":[0],\"max\":[2]}")
+
+    let w_raw = Vec.new<u8>()
+    let wvals: [f32; 15] = [
+        0.0f32, 0.0f32, 0.125f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, 1.0f32, 0.5f32, 0.75f32,
+        0.0f32, 0.0f32, 0.125f32, 0.0f32, 0.0f32,
+    ]
+    for k in 0u64..15u64 { ge_push_f32_le(mut w_raw, wvals[k]) }
+    let bv_w = add_view(mut bin, w_raw.view_of())
+    let acc_w = accs_js.len()
+    accs_js.push("{\"bufferView\":${bv_w},\"componentType\":5126,\"count\":15,\"type\":\"SCALAR\"}")
+
+    let s_raw = Vec.new<u8>()
+    let svals: [f32; 9] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.089f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    for k in 0u64..9u64 { ge_push_f32_le(mut s_raw, svals[k]) }
+    let bv_s = add_view(mut bin, s_raw.view_of())
+    let acc_s = accs_js.len()
+    accs_js.push("{\"bufferView\":${bv_s},\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}")
+
+    let join_arr = |arr: [str]| -> str {
+        let buf = Vec.new<u8>()
+        for i in 0u64..arr.len() {
+            if i > 0u64 { buf.push(44u8) }
+            push_str_bytes(mut buf, arr[i])
+        }
+        std.text.from_utf8_lossy(buf.view_of())
+    }
+    let targets_s = join_arr(target_entries.view_of())
+    let views_s = join_arr(views_js.view_of())
+    let accs_s = join_arr(accs_js.view_of())
+    let b64 = pe_codec.base64_encode(bin.view_of())
+
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0,1]}],\"nodes\":[{\"mesh\":0,\"skin\":0,\"name\":\"crown\",\"weights\":[0,0,0.125,0,0]},{\"name\":\"base\",\"translation\":[0.1,0.2,0.3],\"children\":[2]},{\"name\":\"rim\"}],\"skins\":[{\"joints\":[1,2],\"inverseBindMatrices\":6}],\"materials\":[{\"pbrMetallicRoughness\":{\"roughnessFactor\":0.29,\"metallicFactor\":0.58}}],\"meshes\":[{\"extras\":{\"targetNames\":[\"open\",\"petals\",\"lift\",\"turn\",\"drift\"]},\"weights\":[0,0,0,0,0],\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2,\"JOINTS_0\":3,\"WEIGHTS_0\":4},\"indices\":5,\"material\":0,\"targets\":[${targets_s}]}]}],\"animations\":[{\"name\":\"bloom\",\"samplers\":[{\"input\":${acc_t},\"output\":${acc_w}},{\"input\":${acc_t},\"output\":${acc_s}}],\"channels\":[{\"sampler\":0,\"target\":{\"node\":0,\"path\":\"weights\"}},{\"sampler\":1,\"target\":{\"node\":2,\"path\":\"translation\"}}]}],\"bufferViews\":[${views_s}],\"accessors\":[${accs_s}],\"buffers\":[{\"byteLength\":${bin.len()},\"uri\":\"data:application/octet-stream;base64,${b64}\"}]}"
+    let raw: [u8] = json
+    let out = Vec.with_capacity<u8>(raw.len())
+    push_bytes(mut out, raw)
+    out
+}
+
+priv fn mm_assert_refused(res: Result<str, pe_plugin.PluginError>, needle: str) {
+    assert res.is_err()
+    match res {
+        .Err(pe_plugin.PluginError.Refused { code, message, .. }) => {
+            assert ge_str_contains(code, needle) || ge_str_contains(message, needle)
+        }
+        _ => assert false
+    }
+}
+
+test "model_mesh_e2e_full_gltf_reconstruction_all_7_tables_pose_and_refusals" {
+    let ap = ImportersAuthorPlugin.new()
+    let reg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(ap, mut reg)?
+    let store = TestProjectStore.new()
+
+    // 1. Import exact `crown.gltf` (with TEXCOORD_0, nodes[1].translation, inverseBindMatrices, 5 morphs)
+    let gltf_bytes = build_crown_mesh_gltf()
+    let gltf_b64 = pe_codec.base64_encode(gltf_bytes.view_of())
+    let imp_args = "{\"id\":\"crown\",\"file\":\"crown.gltf\",\"dataBase64\":\"${gltf_b64}\",\"author\":\"Test\",\"license\":\"Original\",\"distribute\":false,\"settings\":{\"visual\":true,\"triangles\":6000,\"coarseTriangles\":420}}"
+    let imp_res = store.run_cmd(ap, reg, "import.model", imp_args)?
+    let imp_v = std.json.Value.parse(imp_res)?
+    let rev1 = mo_json_str(imp_v, "revision", "")
+    assert !rev1.is_empty()
+    let .Some(imp_det) = imp_v.get_view("details") else { assert false; return }
+    assert imp_det.get_view("details") is .None
+    assert imp_det.get_view("revision") is .None
+
+    // 2. Top-level `models.mesh` contract + FNV-1a `assetKey` + 64-hex ids
+    let first_str = store.run_cmd(ap, reg, "models.mesh", "{\"id\":\"crown\"}")?
+    let first = std.json.Value.parse(first_str)?
+    assert mo_json_u64(first, "version", 0u64) == 1u64
+    assert mo_json_str(first, "revision", "") == rev1
+    assert mo_json_str(first, "asset", "") == "crown"
+    assert mo_json_u64(first, "assetKey", 0u64) == pe_plugin.entity_key("crown").to_u64()
+    let mesh_id = mo_json_str(first, "meshId", "")
+    let rig_id = mo_json_str(first, "rigId", "")
+    let pin = mo_json_str(first, "pin", "")
+    let digest = mo_json_str(first, "digest", "")
+    assert mesh_id.len() == 64u64 && rig_id.len() == 64u64 && pin.len() == 64u64 && digest.len() == 64u64
+    assert mo_json_str(first, "table", "") == "pieces"
+    assert mo_json_str(first, "lod", "") == "fine"
+    assert mo_json_str(first, "stream", "") == "fine"
+    assert mo_json_u64(first, "piece", 99u64) == 0u64
+    assert mo_json_u64(first, "start", 99u64) == 0u64
+    assert mo_json_u64(first, "total", 0u64) == 1u64
+    assert !mo_json_bool(first, "truncated", true)
+    assert first.get_view("cursor") is .Some(.Null)
+    let .Some(fsum) = first.get_view("summary") else { assert false; return }
+    assert mo_json_u64(fsum, "skins", 0u64) == 1u64
+    assert mo_json_u64(fsum, "joints", 0u64) == 2u64
+    let correction = mm_read_f32_16(fsum, "correction")
+
+    // 3. First page of `vertices` (`limit=3`) + cursor continuation + exact error refusals!
+    let p1_str = store.run_cmd(ap, reg, "models.mesh", "{\"id\":\"crown\",\"table\":\"vertices\",\"revision\":\"${rev1}\",\"pin\":\"${pin}\",\"limit\":3}")?
+    let p1 = std.json.Value.parse(p1_str)?
+    let p1_cursor = mo_json_str(p1, "cursor", "")
+    assert !p1_cursor.is_empty() && mo_json_bool(p1, "truncated", false)
+    let p2_str = store.run_cmd(ap, reg, "models.mesh", "{\"id\":\"crown\",\"table\":\"vertices\",\"revision\":\"${rev1}\",\"pin\":\"${pin}\",\"limit\":3,\"cursor\":\"${p1_cursor}\"}")?
+    let p2 = std.json.Value.parse(p2_str)?
+    assert mo_json_u64(p2, "start", 0u64) == 3u64
+    let .Some(.List { items: p2_rows }) = p2.get_view("rows") else { assert false; return }
+    assert mo_json_u64(p2_rows[0u64], "index", 0u64) == 3u64
+
+    mm_assert_refused(try store.run_cmd(ap, reg, "models.mesh", "{\"id\":\"crown\",\"pin\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"), "mesh_changed")
+    mm_assert_refused(try store.run_cmd(ap, reg, "models.mesh", "{\"id\":\"crown\",\"table\":\"nodes\",\"cursor\":\"${p1_cursor}\"}"), "cursor_expired")
+    mm_assert_refused(try store.run_cmd(ap, reg, "models.mesh", "{\"id\":\"crown\",\"table\":\"vertices\",\"lod\":\"coarse\",\"cursor\":\"${p1_cursor}\"}"), "cursor_expired")
+    mm_assert_refused(try store.run_cmd(ap, reg, "models.mesh", "{\"id\":\"crown\",\"piece\":999}"), "piece out of range")
+    mm_assert_refused(try store.run_cmd(ap, reg, "models.mesh", "{\"id\":\"crown\",\"clip\":\"bloom\"}"), "Unknown argument")
+    mm_assert_refused(try store.run_cmd(ap, reg, "models.mesh", "{\"id\":\"crown\",\"path\":\"../other\"}"), "Unknown argument")
+    mm_assert_refused(try store.run_cmd(ap, reg, "models.mesh", "{\"id\":\"crown\",\"limit\":0}"), "mesh limit")
+    mm_assert_refused(try store.run_cmd(ap, reg, "models.mesh", "{\"id\":\"crown\",\"limit\":4097}"), "mesh limit")
+    mm_assert_refused(try store.run_cmd(ap, reg, "models.mesh", "{\"id\":\"crown\",\"table\":\"run\"}"), "unknown mesh table")
+    mm_assert_refused(try store.run_cmd(ap, reg, "models.mesh", "{\"id\":\"crown\",\"lod\":\"mid\"}"), "mesh LOD")
+    mm_assert_refused(try store.run_cmd(ap, reg, "models.mesh", "{\"id\":\"crown\",\"cursor\":\"bad\"}"), "invalid mesh cursor")
+
+    // 4. `nodes` and `joints` tables: verify hierarchy chain & palette!
+    let nodes_v = std.json.Value.parse(store.run_cmd(ap, reg, "models.mesh", "{\"id\":\"crown\",\"table\":\"nodes\",\"pin\":\"${pin}\",\"limit\":4096}")?)?
+    let .Some(.List { items: node_rows }) = nodes_v.get_view("rows") else { assert false; return }
+    assert node_rows.len() == 3u64
+    let node_mats = Vec.with_capacity<[f32; 16]>(node_rows.len())
+    for i in 0u64..node_rows.len() {
+        let nr = node_rows[i]
+        assert mo_json_u64(nr, "index", 99u64) == i
+        assert mo_json_u64(nr, "poseKey", 99u64) == i
+        let loc = mm_read_f32_16(nr, "local")
+        let mat = mm_read_f32_16(nr, "matrix")
+        let par_mat = match nr.get_view("parent") {
+            .Some(pv) => match pv.as_u64() { .Some(pi) => node_mats[pi], .None => correction }
+            .None => correction
+        }
+        assert mm_dist16(mm_mat4_mul(par_mat, loc), mat) < 1.0e-5f32
+        node_mats.push(mat)
+    }
+
+    let joints_v = std.json.Value.parse(store.run_cmd(ap, reg, "models.mesh", "{\"id\":\"crown\",\"table\":\"joints\",\"pin\":\"${pin}\",\"limit\":4096}")?)?
+    let .Some(.List { items: joint_rows }) = joints_v.get_view("rows") else { assert false; return }
+    assert joint_rows.len() == 2u64
+    let joint_nodes = Vec.with_capacity<u64>(2u64)
+    let rest_palettes = Vec.with_capacity<[f32; 16]>(2u64)
+    for i in 0u64..joint_rows.len() {
+        let jr = joint_rows[i]
+        let jnode = mo_json_u64(jr, "node", 99u64)
+        assert mo_json_u64(jr, "poseKey", 99u64) == jnode
+        let ibm = mm_read_f32_16(jr, "inverseBind")
+        let pal = mm_read_f32_16(jr, "palette")
+        assert mm_dist16(mm_mat4_mul(node_mats[jnode], ibm), pal) < 1.0e-5f32
+        joint_nodes.push(jnode)
+        rest_palettes.push(pal)
+    }
+
+    // 5. Full CPU reconstruction of BOTH `coarse` and `fine` LODs using `models.mesh` + `models.pose`!
+    let lods: [str; 2] = ["coarse", "fine"]
+    let exp_names: [str; 5] = ["open", "petals", "lift", "turn", "drift"]
+    for li in 0u64..2u64 {
+        let lod = lods[li]
+        let pieces_v = std.json.Value.parse(store.run_cmd(ap, reg, "models.mesh", "{\"id\":\"crown\",\"table\":\"pieces\",\"lod\":\"${lod}\",\"pin\":\"${pin}\",\"limit\":4096}")?)?
+        assert mo_json_str(pieces_v, "stream", "") == lod
+        let .Some(.List { items: piece_rows }) = pieces_v.get_view("rows") else { assert false; return }
+        assert piece_rows.len() == 1u64
+        let p_verts = mo_json_u64(piece_rows[0u64], "vertices", 0u64)
+        let p_tris = mo_json_u64(piece_rows[0u64], "triangles", 0u64)
+
+        let targets_v = std.json.Value.parse(store.run_cmd(ap, reg, "models.mesh", "{\"id\":\"crown\",\"table\":\"targets\",\"lod\":\"${lod}\",\"pin\":\"${pin}\",\"limit\":4096}")?)?
+        let .Some(.List { items: target_rows }) = targets_v.get_view("rows") else { assert false; return }
+        assert target_rows.len() == 5u64
+        let t_weights: [f32; 5] = [0.0f32; 5]
+        for ti in 0u64..5u64 {
+            assert mo_json_str(target_rows[ti], "name", "") == exp_names[ti]
+            t_weights[ti] = mo_json_f32(target_rows[ti], "weight", 0.0f32)
+        }
+
+        // Fetch all vertices via cursor pagination
+        let verts = Vec.new<std.json.Value>()
+        let v_cur: Option<str> = .None
+        while true {
+            let v_args = match v_cur {
+                .Some(c) => "{\"id\":\"crown\",\"table\":\"vertices\",\"lod\":\"${lod}\",\"pin\":\"${pin}\",\"limit\":4096,\"cursor\":\"${c}\"}"
+                .None => "{\"id\":\"crown\",\"table\":\"vertices\",\"lod\":\"${lod}\",\"pin\":\"${pin}\",\"limit\":4096}"
+            }
+            let vr = std.json.Value.parse(store.run_cmd(ap, reg, "models.mesh", v_args)?)?
+            assert mo_json_u64(vr, "start", 999999u64) == verts.len()
+            let .Some(.List { items: v_items }) = vr.get_view("rows") else { assert false; return }
+            for k in 0u64..v_items.len() { verts.push(v_items[k].clone()) }
+            if !mo_json_bool(vr, "truncated", false) {
+                assert vr.get_view("cursor") is .Some(.Null)
+                break
+            }
+            v_cur = .Some(mo_json_str(vr, "cursor", ""))
+        }
+        assert verts.len() == p_verts
+
+        // Fetch all triangles via cursor pagination
+        let tris = Vec.new<std.json.Value>()
+        let t_cur: Option<str> = .None
+        while true {
+            let t_args = match t_cur {
+                .Some(c) => "{\"id\":\"crown\",\"table\":\"triangles\",\"lod\":\"${lod}\",\"pin\":\"${pin}\",\"limit\":4096,\"cursor\":\"${c}\"}"
+                .None => "{\"id\":\"crown\",\"table\":\"triangles\",\"lod\":\"${lod}\",\"pin\":\"${pin}\",\"limit\":4096}"
+            }
+            let tr = std.json.Value.parse(store.run_cmd(ap, reg, "models.mesh", t_args)?)?
+            let .Some(.List { items: t_items }) = tr.get_view("rows") else { assert false; return }
+            for k in 0u64..t_items.len() { tris.push(t_items[k].clone()) }
+            if !mo_json_bool(tr, "truncated", false) { break }
+            t_cur = .Some(mo_json_str(tr, "cursor", ""))
+        }
+        assert tris.len() == p_tris
+
+        // Verify triangle `streamIndices` map through `verts[i].streamIndex` & UV diversity > 50
+        let v_stream_idx = Vec.with_capacity<u64>(verts.len())
+        let uv_set = std.Set.new<str>()
+        let any_w1 = false
+        for i in 0u64..verts.len() {
+            v_stream_idx.push(mo_json_u64(verts[i], "streamIndex", 999999u64))
+            if verts[i].get_view("uv") is .Some(uvv) {
+                let _ = uv_set.insert(std.json.encode<std.json.Value>(uvv.to_owned()))
+            }
+            let ws = mm_read_u64_4(verts[i], "weights")
+            assert ws[0u64] + ws[1u64] + ws[2u64] + ws[3u64] == 255u64
+            if ws[1u64] > 0u64 { any_w1 = true }
+            let nrm = mm_read_f32_3(verts[i], "normal")
+            assert std.f32.abs(mm_dist3(nrm, [0.0f32, 0.0f32, 0.0f32]) - 1.0f32) < 1.0e-5f32
+        }
+        assert any_w1 && uv_set.len() > 50u64
+        for i in 0u64..tris.len() {
+            let li3 = mm_read_u64_3(tris[i], "indices")
+            let si3 = mm_read_u64_3(tris[i], "streamIndices")
+            for k in 0u64..3u64 { assert si3[k] == v_stream_idx[li3[k]] }
+        }
+
+        // `models.pose` `table="bones"` + `table="morphs"` + paginated `table="vertices"`!
+        let bones_v = std.json.Value.parse(store.run_cmd(ap, reg, "models.pose", "{\"id\":\"crown\",\"clip\":\"bloom\",\"seconds\":0.5,\"table\":\"bones\",\"lod\":\"${lod}\"}")?)?
+        let .Some(.List { items: bone_rows }) = bones_v.get_view("rows") else { assert false; return }
+        assert bone_rows.len() == 2u64
+        let pose_palettes = Vec.with_capacity<[f32; 16]>(2u64)
+        for bi in 0u64..bone_rows.len() {
+            let bm = mm_read_f32_16(bone_rows[bi], "matrix")
+            let bibm = mm_read_f32_16(bone_rows[bi], "inverseBind")
+            pose_palettes.push(mm_mat4_mul(bm, bibm))
+        }
+
+        let w_v = std.json.Value.parse(store.run_cmd(ap, reg, "models.pose", "{\"id\":\"crown\",\"clip\":\"bloom\",\"seconds\":0.5,\"table\":\"morphs\"}")?)?
+        let .Some(.List { items: w_rows }) = w_v.get_view("rows") else { assert false; return }
+        let p_weights: [f32; 5] = [0.0f32; 5]
+        for ti in 0u64..5u64 { p_weights[ti] = mo_json_f32(w_rows[ti], "weight", 0.0f32) }
+
+        // Paginate `models.pose` `table="vertices"` with `limit=250`
+        let max_sidx: u64 = 0u64
+        for i in 0u64..v_stream_idx.len() { if v_stream_idx[i] > max_sidx { max_sidx = v_stream_idx[i] } }
+        let posed_by_stream = Vec.filled<[f32; 3]>(max_sidx + 1u64, [0.0f32; 3])
+        let sample_count: u64 = 0u64
+        let first_pose_cursor: Option<str> = .None
+        let s_cur: Option<str> = .None
+        while true {
+            let s_args = match s_cur {
+                .Some(c) => "{\"id\":\"crown\",\"clip\":\"bloom\",\"seconds\":0.5,\"table\":\"vertices\",\"lod\":\"${lod}\",\"revision\":\"${rev1}\",\"limit\":250,\"cursor\":\"${c}\"}"
+                .None => "{\"id\":\"crown\",\"clip\":\"bloom\",\"seconds\":0.5,\"table\":\"vertices\",\"lod\":\"${lod}\",\"revision\":\"${rev1}\",\"limit\":250}"
+            }
+            let sr = std.json.Value.parse(store.run_cmd(ap, reg, "models.pose", s_args)?)?
+            let .Some(.List { items: s_items }) = sr.get_view("rows") else { assert false; return }
+            for k in 0u64..s_items.len() {
+                let sidx = mo_json_u64(s_items[k], "index", 0u64)
+                posed_by_stream[sidx] = mm_read_f32_3(s_items[k], "position")
+                sample_count += 1u64
+            }
+            if !mo_json_bool(sr, "truncated", false) {
+                assert sr.get_view("cursor") is .Some(.Null)
+                break
+            }
+            let nc = mo_json_str(sr, "cursor", "")
+            if first_pose_cursor is .None { first_pose_cursor = .Some(nc.clone()) }
+            s_cur = .Some(nc)
+        }
+        assert sample_count == verts.len()
+        if first_pose_cursor is .Some(pc) {
+            mm_assert_refused(try store.run_cmd(ap, reg, "models.pose", "{\"id\":\"crown\",\"clip\":\"bloom\",\"seconds\":0.75,\"table\":\"vertices\",\"lod\":\"${lod}\",\"cursor\":\"${pc}\"}"), "cursor_expired")
+        }
+
+        // Accumulate morph deltas from `models.mesh` `table="morphs"`
+        let bind_pts = Vec.with_capacity<[f32; 3]>(verts.len())
+        let local_pts = Vec.with_capacity<[f32; 3]>(verts.len())
+        for i in 0u64..verts.len() {
+            let bp = mm_read_f32_3(verts[i], "position")
+            bind_pts.push(bp)
+            local_pts.push(bp)
+        }
+        let m_cur: Option<str> = .None
+        while true {
+            let m_args = match m_cur {
+                .Some(c) => "{\"id\":\"crown\",\"table\":\"morphs\",\"lod\":\"${lod}\",\"pin\":\"${pin}\",\"limit\":4096,\"cursor\":\"${c}\"}"
+                .None => "{\"id\":\"crown\",\"table\":\"morphs\",\"lod\":\"${lod}\",\"pin\":\"${pin}\",\"limit\":4096}"
+            }
+            let mr = std.json.Value.parse(store.run_cmd(ap, reg, "models.mesh", m_args)?)?
+            let .Some(.List { items: m_items }) = mr.get_view("rows") else { assert false; return }
+            for k in 0u64..m_items.len() {
+                let row = m_items[k]
+                let vi = mo_json_u64(row, "vertex", 0u64)
+                let ti = mo_json_u64(row, "target", 0u64)
+                assert v_stream_idx[vi] == mo_json_u64(row, "streamIndex", 999999u64)
+                let d = mm_read_f32_3(row, "position")
+                for a in 0u64..3u64 {
+                    bind_pts[vi][a] += d[a] * t_weights[ti]
+                    local_pts[vi][a] += d[a] * p_weights[ti]
+                }
+            }
+            if !mo_json_bool(mr, "truncated", false) { break }
+            m_cur = .Some(mo_json_str(mr, "cursor", ""))
+        }
+
+        // Verify morphedPosition, restPosition, AND posed vertex positions match `< 2e-6`!
+        let max_rest_err: f32 = 0.0f32
+        let max_pose_err: f32 = 0.0f32
+        for i in 0u64..verts.len() {
+            let v = verts[i]
+            let mp = mm_read_f32_3(v, "morphedPosition")
+            let rp = mm_read_f32_3(v, "restPosition")
+            assert mm_dist3(mp, bind_pts[i]) < 1.0e-6f32
+            let js = mm_read_u64_4(v, "joints")
+            let ns = mm_read_u64_4(v, "nodes")
+            let ws = mm_read_u64_4(v, "weights")
+            let skin_rest: [f32; 3] = [0.0f32; 3]
+            let skin_pose: [f32; 3] = [0.0f32; 3]
+            for k in 0u64..4u64 {
+                assert joint_nodes[js[k]] == ns[k]
+                if ws[k] > 0u64 {
+                    let wf = ws[k].to_f32() / 255.0f32
+                    let pr = mm_mat4_apply(rest_palettes[js[k]], bind_pts[i])
+                    let pp = mm_mat4_apply(pose_palettes[js[k]], local_pts[i])
+                    for a in 0u64..3u64 {
+                        skin_rest[a] += pr[a] * wf
+                        skin_pose[a] += pp[a] * wf
+                    }
+                }
+            }
+            let r_err = mm_dist3(rp, skin_rest)
+            let p_err = mm_dist3(posed_by_stream[v_stream_idx[i]], skin_pose)
+            if r_err > max_rest_err { max_rest_err = r_err }
+            if p_err > max_pose_err { max_pose_err = p_err }
+        }
+        assert max_rest_err < 2.0e-6f32
+        assert max_pose_err < 2.0e-6f32
+    }
+
+    // 6. Determinism + `models.prepare` single-nested envelope + revision cursor expiry + distinct `meshId`!
+    assert first_str == store.run_cmd(ap, reg, "models.mesh", "{\"id\":\"crown\"}")?
+    let derived_str = store.run_cmd(ap, reg, "models.prepare", "{\"id\":\"second\",\"source\":\"crown\",\"settings\":{\"coarseTriangles\":200}}")?
+    let derived = std.json.Value.parse(derived_str)?
+    let rev2 = mo_json_str(derived, "revision", "")
+    assert !rev2.is_empty() && rev2 != rev1
+    let .Some(der_det) = derived.get_view("details") else { assert false; return }
+    assert der_det.get_view("details") is .None
+    assert der_det.get_view("revision") is .None
+    assert mo_json_str(der_det, "id", "") == "second"
+
+    // Old cursor fails on new head revision (`rev2`), but succeeds when explicit `revision=rev1` is passed!
+    mm_assert_refused(try store.run_cmd(ap, reg, "models.mesh", "{\"id\":\"crown\",\"table\":\"vertices\",\"cursor\":\"${p1_cursor}\"}"), "cursor_expired")
+    let pinned_old = std.json.Value.parse(store.run_cmd_at(ap, reg, .Some(rev1), "models.mesh", "{\"id\":\"crown\",\"table\":\"vertices\",\"cursor\":\"${p1_cursor}\",\"limit\":1}")?)?
+    assert mo_json_u64(pinned_old, "start", 0u64) == 3u64
+
+    // `second` rejects `crown`'s pin (`mesh_changed`) and has a distinct `meshId` (same `rigId`)!
+    mm_assert_refused(try store.run_cmd(ap, reg, "models.mesh", "{\"id\":\"second\",\"pin\":\"${pin}\"}"), "mesh_changed")
+    let second_mesh = std.json.Value.parse(store.run_cmd(ap, reg, "models.mesh", "{\"id\":\"second\"}")?)?
+    assert mo_json_str(second_mesh, "meshId", "") != mesh_id
+    assert mo_json_str(second_mesh, "rigId", "") == rig_id
+}
+
+test "model_mesh_pin_domains_and_rigid_fallback" {
+    // 1. Verify `compute_model_mesh_ids` exact domain invariance (`origin/main:mesh/tests.rs`)
+    let cooked = import_model_asset("crown.gltf", build_crown_mesh_gltf().view_of(), "{\"coarseTriangles\":420}") catch {
+        _ => { assert false; return }
+    }
+    let mf = cooked.model_file
+    let (id0, rig0) = compute_model_mesh_ids(mf)
+    assert id0 == mf.model.mesh_id && id0.len() == 64u64 && rig0.len() == 64u64
+
+    // Material texture, proxy boxes, and detail page MUST NOT change `meshId` or `rigId`!
+    mf.model.pieces[0u64].material.texture = .Some(7u32)
+    mf.model.pieces[0u64].boxes.push([[-0.1f32, -0.1f32, -0.1f32], [0.1f32, 0.1f32, 0.1f32]])
+    if mf.model.detail is .Some(d) {
+        mf.model.detail = .Some(art.ModelDetail { page: 99u32, threshold: d.threshold, ranges: d.ranges.clone() })
+    }
+    let (id1, rig1) = compute_model_mesh_ids(mf)
+    assert id1 == id0 && rig1 == rig0
+
+    // Vertex weight tweak changes `meshId` while keeping `rigId`!
+    let orig_w = mf.detail.vertices[0u64].weights
+    mf.detail.vertices[0u64].weights = [200u8, 55u8, 0u8, 0u8]
+    let (id2, rig2) = compute_model_mesh_ids(mf)
+    assert id2 != id0 && rig2 == rig0
+    mf.detail.vertices[0u64].weights = orig_w
+
+    // Rig inverse-bind or key tweak changes BOTH `rigId` and `meshId`!
+    mf.model.rig.skins[0u64].inverse[0u64] = pe_math.Mat4.from_translation(pe_math.Vec3.new(0.5f32, 0.0f32, 0.0f32))
+    let (id3, rig3) = compute_model_mesh_ids(mf)
+    assert id3 != id0 && rig3 != rig0
+
+    // 2. Verify rigid model without detail stream (`lod="fine"` -> `stream="coarse"`, `nodes=null`)
+    let ap = ImportersAuthorPlugin.new()
+    let reg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(ap, mut reg)?
+    let store = TestProjectStore.new()
+    let _ = store.run_cmd(ap, reg, "models.prepare", "{\"id\":\"panel\",\"geometry\":{\"kind\":\"plane\",\"size\":[2,1,2]}}")?
+    let rv = std.json.Value.parse(store.run_cmd(ap, reg, "models.mesh", "{\"id\":\"panel\",\"table\":\"vertices\"}")?)?
+    assert mo_json_str(rv, "lod", "") == "fine"
+    assert mo_json_str(rv, "stream", "") == "coarse"
+    let .Some(.List { items: rrows }) = rv.get_view("rows") else { assert false; return }
+    assert rrows.len() == 4u64
+    assert rrows[0u64].get_view("nodes") is .Some(.Null)
+    assert mo_json_u64(std.json.Value.parse(store.run_cmd(ap, reg, "models.mesh", "{\"id\":\"panel\",\"table\":\"targets\"}")?)?, "total", 99u64) == 0u64
+    assert mo_json_u64(std.json.Value.parse(store.run_cmd(ap, reg, "models.mesh", "{\"id\":\"panel\",\"table\":\"morphs\"}")?)?, "total", 99u64) == 0u64
+    assert mo_json_u64(std.json.Value.parse(store.run_cmd(ap, reg, "models.mesh", "{\"id\":\"panel\",\"table\":\"joints\"}")?)?, "total", 99u64) == 0u64
+}
+
+test "prototype importer stages a real Fab packet and preserves the acquired provenance" {
+    let ap = ImportersAuthorPlugin.new()
+    let reg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(ap, mut reg)?
+    let store = TestProjectStore.new()
+    let digest = store.put_blob("raw", build_plain_grid_glb())
+    store.put_file("fab/sources.json", "[{\"digest\":\"$digest\",\"file\":\"grid.glb\",\"uid\":\"grid-uid\",\"seller\":\"Test studio\",\"license\":\"CC-BY\"}]")
+    let spec = "{\"file\":\"grid.glb\",\"role\":\"panel\",\"parts\":[{\"slot\":1,\"triangles\":[128,128]}],\"page\":null,\"provenance\":null}"
+    let dry = "{\"id\":\"panel\",\"kind\":\"prototype\",\"digest\":\"$digest\",\"settings\":$spec,\"dryRun\":true}"
+    let _ = store.run_cmd(ap, reg, "fab.import", dry)?
+    assert store.get_record("assets/panel.asset.json") is .None && store.blob_digests.len() == 1u64
+    let args = "{\"id\":\"panel\",\"kind\":\"prototype\",\"digest\":\"$digest\",\"settings\":$spec}"
+    let _ = store.run_cmd(ap, reg, "fab.import", args)?
+    let .Some(record) = store.get_record("assets/panel.asset.json") else { assert false; return }
+    let rec = std.json.Value.parse(record)?
+    assert mo_json_str(rec, "format", "") == "prototype"
+    assert mo_json_str(rec, "author", "") == "Test studio"
+    assert mo_json_str(rec, "license", "") == "CC BY 4.0"
+    assert mo_json_bool(rec, "distribute", false)
+    let key = mo_json_str(rec, "digest", "")
+    assert mo_json_str(rec, "source", "") == "assets/data/${key}.prototype"
+    let .Some(raw) = store.get_blob(key) else { assert false; return }
+    let .Some(settings) = rec.get_view("settings") else { assert false; return }
+    let .Some(source) = settings.get_view("provenance") else { assert false; return }
+    assert mo_json_str(source, "uid", "") == "grid-uid"
+    assert mo_json_u64(settings, "importer", 0u64) == 1u64
+    let (a, b) = art.decode_prototype(raw.view_of(), settings)?
+    assert a.indices.len() == 384u64 && b.indices.len() == 384u64
+}

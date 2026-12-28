@@ -782,63 +782,28 @@ pub impl pe_plugin.AuthorPlugin for OceanAuthorPlugin {
             let _ = ctx.plugin_configs.remove("ocean")
             return "{\"bodies\":0,\"configured\":false,\"revision\":\"${ctx.revision}\",\"spectral\":false}"
         }
-        if cmd == "water.inspect" {
-            match ctx.plugin_configs.get_cloned("ocean") {
-                .None => {
-                    return "{\"configured\":false,\"limits\":{\"storageBytes\":${HYDRO_GPU_BYTES}},\"revision\":\"${ctx.revision}\",\"spectral\":false}"
-                }
-                .Some(s) => {
-                    let cfg = OceanConfig.from_json_str(s) catch {
-                        e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message }
-                    }
-                    let spec_s = if cfg.spectral is .Some(_) { "true" } else { "false" }
-                    return "{\"bodies\":${cfg.bodies.len()},\"configured\":true,\"limits\":{\"storageBytes\":${HYDRO_GPU_BYTES}},\"revision\":\"${ctx.revision}\",\"spectral\":${spec_s}}"
-                }
-            }
-        }
-        if cmd == "water.sample" || cmd == "water.query" {
-            let cfg = match ctx.plugin_configs.get_cloned("ocean") {
-                .Some(s) => OceanConfig.from_json_str(s) catch {
+        if cmd == "water.inspect" || cmd == "water.sample" {
+            let stored = ctx.plugin_configs.get_cloned("ocean")
+            let cfg = match stored {
+                .Some(text) => OceanConfig.from_json_str(text) catch {
                     e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message }
                 }
                 .None => OceanConfig.default()
             }
-            let tick: u32 = match obj_get(args, "tick") { .Some(v) => json_as_u32(v) ?? 0u32, _ => 0u32 }
-            let state = OceanState.new(TerrainSurface.void_dry(), cfg, 0u32, 0.0f32, .None) catch {
-                e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message }
+            let project: Option<world.Project> = if ctx.project_backed { .Some(authored_water_project(mut ctx)?) } else { .None }
+            if cmd == "water.inspect" { return water_inspection(ctx.revision, project, cfg, stored is .Some(_)) }
+            let tick = match obj_get(args, "tick") {
+                .None => 0u32
+                .Some(v) => json_as_u32(v) ?? 36_001u32
             }
-            state.tick = tick
-            state.rebuild_derived(.None)
-            let seconds = tick.to_f32() / SIM_HZ
-            let samples_s: str = "["
-            if obj_get(args, "points") is .Some(.List { items }) {
-                if items.len() > 256u64 {
-                    fail pe_plugin.PluginError.InvalidCommand { reason: "water.sample supports at most 256 points" }
-                }
-                for i in 0u64..items.len() {
-                    if i > 0u64 { samples_s.push(",") }
-                    let pt: [f32; 3] = json_as_f32_3(items[i]) ?? [0.0f32, 0.0f32, 0.0f32]
-                    validate_point(pt) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } }
-                    // Check bounded body ID if hit
-                    let b_opt = state.compiled_hydrology.sample(state.terrain_snapshot, pt, seconds)
-                    if b_opt is .Some(hs) {
-                        let sub_s = if hs.submerged { "true" } else { "false" }
-                        let h_s = pe_codec.fmt_f32_shortest(hs.height)
-                        let d_s = pe_codec.fmt_f32_shortest(hs.depth)
-                        samples_s.push("{\"depth\":${d_s},\"height\":${h_s},\"id\":\"${hs.id}\",\"submerged\":${sub_s}}")
-                    } else if pe_plugin.WaterField.sample(state, pe_math.Vec3.from_array(pt), seconds) is .Some(ws) {
-                        let depth = std.f32.max(ws.height - pt[1u64], 0.0f32)
-                        let sub_s = if depth > 0.0f32 { "true" } else { "false" }
-                        let h_s = pe_codec.fmt_f32_shortest(ws.height)
-                        let d_s = pe_codec.fmt_f32_shortest(depth)
-                        samples_s.push("{\"depth\":${d_s},\"height\":${h_s},\"id\":\"ocean\",\"submerged\":${sub_s}}")
-                    } else {
-                        samples_s.push("null")
-                    }
-                }
+            if tick > 36_000u32 {
+                fail pe_plugin.PluginError.InvalidCommand { reason: "tick must be within 0..=36000" }
             }
-            samples_s.push("]")
-            return "{\"revision\":\"${ctx.revision}\",\"samples\":${samples_s},\"tick\":${tick}}"
+            let state = authored_water_state(project, cfg, tick)?
+            return water_points(state, args, tick, .Some(ctx.revision.clone()), stored is .Some(_), false)?
+        }
+        if cmd == "water.query" {
+            fail pe_plugin.PluginError.InvalidCommand { reason: "water.query requires a live run" }
         }
         fail pe_plugin.PluginError.UnknownMethod { plugin: OCEAN_PLUGIN_ID, method: cmd.clone() }
     }

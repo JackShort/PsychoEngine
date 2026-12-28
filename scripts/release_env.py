@@ -153,6 +153,11 @@ def host(path):
         verify(path)
 
 
+def wasm_threads_flags():
+    """Return the shared-memory / atomics WebAssembly flag list from scripts/wasm-threads.flags."""
+    return (ROOT / "scripts/wasm-threads.flags").read_text(encoding="utf-8").split()
+
+
 def run(command, args, env):
     if os.name == "nt":
         raise SystemExit(subprocess.run([command, *args], env=env).returncode)
@@ -175,8 +180,13 @@ if __name__ == "__main__":
     elif command == "stack":
         for path in rest:
             print(windows_stack(path), path)
+    elif command == "venom-web-threads":
+        env = tool_environment(os.environ)
+        env["PE_WEB_THREADS"] = "1"
+        env["PE_WASM_THREADS_FLAGS"] = " ".join(wasm_threads_flags())
+        run(env["VENOM_BIN"], rest, env)
     elif command == "venom":
         env = tool_environment(os.environ)
         run(env["VENOM_BIN"], rest, env)
     else:
-        raise SystemExit("Expected verify, game, host, stack or venom")
+        raise SystemExit("Expected verify, game, host, stack, venom or venom-web-threads")

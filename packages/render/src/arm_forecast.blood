@@ -1,0 +1,159 @@
+/// Predict only the travel that has been observed. A preview can shorten
+/// the arm during steady translation. The current collision and framing tests
+/// can always reject that suggestion.
+namespace pe_render
+
+pub struct ArmPreview {
+    pub reason: str = "reset"
+    pub limit: Option<f32> = .None
+    pub applied: bool = false
+    pub entity: Option<str> = .None
+    pub sampled: bool = false
+    pub tested_faces: u64 = 0u64
+}
+
+struct ArmApproach {
+    start: pe_math.Vec3
+    forward: pe_math.Vec3
+    span: f32
+    initial: f32
+    goal: f32
+    expires: f64
+    entity: str
+}
+
+struct ArmPredictor {
+    active: bool = false
+    moved: f64 = 0.0
+    target: pe_math.Vec3
+    offset: pe_math.Vec3
+    velocity: pe_math.Vec3
+    settings: [f32; 4] = [0.0f32; 4]
+    ignore: Option<str> = .None
+    next: f64 = 0.0
+    approaches: Vec<ArmApproach> = []
+}
+
+fn ArmPredictor.new() -> ArmPredictor {
+    ArmPredictor { target: pe_math.Vec3.zero(), offset: pe_math.Vec3.zero(), velocity: pe_math.Vec3.zero() }
+}
+
+fn ArmPredictor.preview(
+    mut p: ArmPredictor, ray: ArmRay, time: f64, reset: bool, previous: Option<ArmPrevious>,
+    geometry: Option<view ArmIndex>, shift: pe_math.Vec3, unavailable: bool,
+) -> Option<ArmPreview> {
+    let horizon = ray.arm.look_ahead ?? 0.0f32
+    if horizon == 0.0f32 { p.active = false; p.approaches.clear(); return .None }
+    let out = ArmPreview {}
+    let .Some(index) = geometry else {
+        p.active = false
+        p.approaches.clear()
+        out.reason = "geometry"
+        return .Some(move out)
+    }
+    if unavailable {
+        p.active = false
+        p.approaches.clear()
+        out.reason = "geometry"
+        return .Some(move out)
+    }
+    let offset = ray.eye.sub(ray.target)
+    let settings = [horizon, ray.arm.radius, ray.arm.padding, ray.arm.minimum]
+    let last = previous ?? ArmPrevious { time, length: ray.length, retracted: false, widened: 0.0f32 }
+    let ignored = ray.arm.ignore()
+    if reset || previous is .None || time < last.time || time - last.time > 0.125
+        || !p.active || p.settings != settings || p.ignore != ignored || p.offset.distance(offset) > 0.01f32 {
+        p.active = true
+        p.moved = time
+        p.target = ray.target
+        p.offset = offset
+        p.velocity = pe_math.Vec3.zero()
+        p.settings = settings
+        p.ignore = move ignored
+        p.next = time
+        p.approaches.clear()
+        return .Some(move out)
+    }
+    let movement = ray.target.sub(p.target)
+    let dt = (time - p.moved).to_f32()
+    if movement.length_squared() < 1e-6f32 {
+        if dt > 0.05f32 { p.velocity = pe_math.Vec3.zero(); p.approaches.clear() }
+        out.reason = "stationary"
+        return .Some(move out)
+    }
+    p.moved = time
+    p.target = ray.target
+    if time <= last.time || dt < 0.001f32 || dt > 0.125f32 || movement.length() > 0.75f32 {
+        p.velocity = pe_math.Vec3.zero()
+        p.approaches.clear()
+        return .Some(move out)
+    }
+    let velocity = movement.div(pe_math.Vec3.splat(dt))
+    let direction = velocity.normalize_or_zero()
+    if p.velocity.normalize_or_zero().dot(direction) < 0.8f32 {
+        p.velocity = velocity
+        p.approaches.clear()
+        out.reason = "heading"
+        return .Some(move out)
+    }
+    p.velocity = p.velocity.lerp(velocity, 1.0f32 - std.f32.exp(-dt / 0.07f32))
+    let lead = p.velocity.scale(horizon)
+    if lead.length() > ARM_FORECAST_MAX_LEAD { lead = lead.normalize().scale(ARM_FORECAST_MAX_LEAD) }
+    if lead.length() < ARM_FORECAST_MIN_TRAVEL {
+        p.approaches.clear()
+        out.reason = "slow"
+        return .Some(move out)
+    }
+    out.reason = "tracking"
+    let keep = 0u64
+    for i in 0u64..p.approaches.len() {
+        let travel = ray.target.sub(p.approaches[i].start)
+        let forward = p.approaches[i].forward
+        if time <= p.approaches[i].expires && direction.dot(forward) >= 0.8f32
+            && travel.cross(forward).length() <= 0.15f32 && travel.dot(forward) <= p.approaches[i].span {
+            if keep != i { p.approaches.swap(keep, i) }
+            keep += 1u64
+        }
+    }
+    p.approaches.truncate(keep)
+    if time >= p.next {
+        p.next = time + ARM_FORECAST_INTERVAL
+        let uncertainty = pe_math.f32_min(p.velocity.length() * ARM_FORECAST_INTERVAL.to_f32() * 0.5f32,
+            pe_math.f32_min(ray.arm.radius * 0.05f32, ARM_FORECAST_MIN_TRAVEL * 0.5f32))
+        let predicted = ray
+        predicted.eye = ray.eye.add(lead)
+        predicted.target = ray.target.add(lead)
+        predicted.arm.radius += uncertainty
+        let hit: Option<ArmHit> = .None
+        let coverage = index.trace(predicted, shift, mut hit, true)
+        out.sampled = true
+        out.tested_faces = coverage.tested_faces
+        if coverage.bounds_fallback {
+            out.reason = "budget"
+            p.approaches.clear()
+        } else if hit is .Some(contact) && contact.distance > 0.08f32 {
+            let goal = pe_math.f32_max(contact.distance + uncertainty - ray.arm.padding, ray.arm.minimum)
+            if goal < last.length {
+                if p.approaches.len() == 8u64 {
+                    for i in 1u64..8u64 { p.approaches.swap(i - 1u64, i) }
+                    p.approaches.truncate(7u64)
+                }
+                p.approaches.push(ArmApproach {
+                    start: ray.target, forward: lead.normalize(), span: lead.length(), initial: last.length
+                    goal, expires: time + horizon.to_f64() * 1.25, entity: contact.entity.clone()
+                })
+            }
+        }
+    }
+    for hint in p.approaches {
+        let travel = ray.target.sub(hint.start).dot(hint.forward)
+        if travel <= 0.0f32 { continue }
+        let weight = pe_math.f32_min(travel / (hint.span * 0.65f32), 1.0f32)
+        let limit = hint.initial + (hint.goal - hint.initial) * weight
+        if limit < (out.limit ?? ray.length) {
+            out.limit = .Some(limit)
+            out.entity = .Some(hint.entity.clone())
+        }
+    }
+    .Some(move out)
+}

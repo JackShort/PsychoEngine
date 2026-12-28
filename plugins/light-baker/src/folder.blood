@@ -1,9 +1,10 @@
-/// Resumable bake checkpoint store (`parts.bin` & `known.bin` binary codecs + `FolderState`),
-/// matching `plugins/light-baker/src/folder.rs` (`f51dca77f`) byte-for-byte.
+/// Resumable bake checkpoint store (`parts.bin`, `known.bin`, `state.json`),
+/// matching `plugins/light-baker/src/folder.rs` byte-for-byte.
 /// A part that was cut off while being written is truncated cleanly so resumption starts right there.
-/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
 namespace pe_light_baker
 
+/// Unfinished bakes that are kept (`folder.rs::KEEP`).
 pub const KEEP_UNFINISHED_BAKES: u64 = 4u64
 
 @derive(Eq, Show)
@@ -18,11 +19,15 @@ pub fn FolderPart.clone_fp(p: FolderPart) -> FolderPart {
     FolderPart { size: p.size, texels: move ts }
 }
 
+/// Deserializable state of an in-flight bake (`folder.rs::State`).
 pub struct FolderState {
     pub sun: [f32; 4]
     pub layers: u32
+    /// The world-space AABB of each part (`[lo.x, lo.y, lo.z, hi.x, hi.y, hi.z]`), keyed by decimal `place`.
     pub bounds: pe_codec.SortedMap<[f32; 6]>
+    /// Where the probes stand, whose words are the part at place 0.
     pub air: Option<Air>
+    /// The pictures of the reflection volumes, the parts from place 1 on.
     pub mirror: Option<Mirror>
 }
 
@@ -34,6 +39,44 @@ pub fn FolderState.default() -> FolderState {
         air: .None
         mirror: .None
     }
+}
+
+pub fn FolderState.to_json(s: FolderState) -> std.json.Value {
+    let o = std.json.object()
+    o.push("sun", j_f32_arr4(s.sun))
+    o.push("layers", j_u64(s.layers.to_u64()))
+    let bo = std.json.object()
+    for i in 0u64..s.bounds.len() {
+        if s.bounds.key_at(i) is .Some(k) && s.bounds.val_at_view(i) is .Some(v) {
+            bo.push(k.to_owned(), j_f32_arr6(v.to_owned()))
+        }
+    }
+    o.push("bounds", bo.finish())
+    if s.air is .Some(a) { o.push("air", a.to_json()) }
+    if s.mirror is .Some(m) { o.push("mirror", m.to_json()) }
+    o.finish()
+}
+
+pub fn FolderState.from_json(v: std.json.Value) -> Option<FolderState> {
+    let sun = match v.get_view("sun") { .Some(x) => j_read_f32_arr4(x.to_owned())?, .None => return .None }
+    let layers = match v.get_view("layers") { .Some(x) => x.as_u64()?.to_u32(), .None => return .None }
+    let bounds = pe_codec.SortedMap.new<[f32; 6]>()
+    if v.get_view("bounds") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if j_read_f32_arr6(values[i].clone()) is .Some(b) {
+                let _ = bounds.insert(keys[i].clone(), b)
+            }
+        }
+    }
+    let air: Option<Air> = match v.get_view("air") {
+        .Some(av) => if av.is_null() { .None } else { Air.from_json(av.to_owned()) }
+        .None => .None
+    }
+    let mirror: Option<Mirror> = match v.get_view("mirror") {
+        .Some(mv) => if mv.is_null() { .None } else { Mirror.from_json(mv.to_owned()) }
+        .None => .None
+    }
+    .Some(FolderState { sun, layers, bounds: move bounds, air, mirror: move mirror })
 }
 
 pub struct PartsBinDecoded {
@@ -49,6 +92,13 @@ pub fn PartsBinDecoded.get(d: PartsBinDecoded, place: u32) -> Option<FolderPart>
         }
     }
     .None
+}
+
+pub fn PartsBinDecoded.contains(d: PartsBinDecoded, place: u32) -> bool {
+    for i in 0u64..d.places.len() {
+        if d.places[i] == place { return true }
+    }
+    false
 }
 
 /// Reads `parts.bin` / `known.bin`, dropping any trailing truncated record and returning
@@ -74,7 +124,6 @@ pub fn read_parts_bin(bytes: [u8]) -> PartsBinDecoded {
             p += 4u64
         }
         at = p
-        // Replace existing entry for `place` if present, else push
         let found: Option<u64> = .None
         for i in 0u64..places.len() {
             if places[i] == place { found = .Some(i); break }
@@ -109,11 +158,25 @@ pub fn write_parts_bin(places: [u32], parts: [FolderPart]) -> Vec<u8> {
     out
 }
 
-/// Pure-Blood in-memory resumable bake checkpoint workspace (replaces filesystem `.engine/light/<key>`).
+/// Appends one finished part record into an existing `parts.bin` buffer.
+pub fn append_part_bin(mut out: Vec<u8>, place: u32, size: [u32; 2], texels: [u32]) {
+    let area = if size[0u64] * size[1u64] > 0u32 { (size[0u64] * size[1u64]).to_u64() } else { 1u64 }
+    let layers = (texels.len() / area).to_u32()
+    push_u32_le(mut out, place)
+    push_u32_le(mut out, size[0u64])
+    push_u32_le(mut out, size[1u64])
+    push_u32_le(mut out, layers)
+    for j in 0u64..texels.len() {
+        push_u32_le(mut out, texels[j])
+    }
+}
+
+/// Pure-Venom in-memory resumable bake checkpoint workspace (mirrors `.engine/light/<key>`).
 pub struct BakeWorkspace {
     pub active_keys: Vec<str>
     pub parts_blobs: pe_codec.SortedMap<Vec<u8>>
     pub known_blobs: pe_codec.SortedMap<Vec<u8>>
+    pub state_jsons: pe_codec.SortedMap<str>
 }
 
 pub fn BakeWorkspace.new() -> BakeWorkspace {
@@ -121,6 +184,7 @@ pub fn BakeWorkspace.new() -> BakeWorkspace {
         active_keys: Vec.new<str>()
         parts_blobs: pe_codec.SortedMap.new<Vec<u8>>()
         known_blobs: pe_codec.SortedMap.new<Vec<u8>>()
+        state_jsons: pe_codec.SortedMap.new<str>()
     }
 }
 
@@ -142,13 +206,60 @@ pub fn BakeWorkspace.open(mut ws: BakeWorkspace, key: str) {
             ws.active_keys.truncate(last)
             let _ = ws.parts_blobs.remove(oldest)
             let _ = ws.known_blobs.remove(oldest)
+            let _ = ws.state_jsons.remove(oldest)
         }
     }
+}
+
+/// Reads and auto-truncates any incomplete trailing part record for `key`.
+pub fn BakeWorkspace.parts(mut ws: BakeWorkspace, key: str) -> PartsBinDecoded {
+    let .Some(raw) = ws.parts_blobs.get_view(key) else {
+        return PartsBinDecoded { places: Vec.new<u32>(), parts: Vec.new<FolderPart>(), whole_bytes: 0u64 }
+    }
+    let dec = read_parts_bin(raw.view_of())
+    if dec.whole_bytes < raw.len() {
+        let trimmed = Vec.with_capacity<u8>(dec.whole_bytes)
+        for i in 0u64..dec.whole_bytes { trimmed.push(raw[i]) }
+        let _ = ws.parts_blobs.insert(key.clone(), move trimmed)
+    }
+    dec
+}
+
+/// Records a finished part for `key` into its resumable `parts.bin` blob.
+pub fn BakeWorkspace.record_part(mut ws: BakeWorkspace, key: str, place: u32, size: [u32; 2], texels: [u32]) {
+    let blob = match ws.parts_blobs.remove(key) {
+        .Some(b) => move b
+        .None => Vec.new<u8>()
+    }
+    append_part_bin(mut blob, place, size, texels)
+    let _ = ws.parts_blobs.insert(key.clone(), move blob)
+}
+
+/// Clears `parts.bin` for `key` (when `again: true`).
+pub fn BakeWorkspace.clear_parts(mut ws: BakeWorkspace, key: str) {
+    let _ = ws.parts_blobs.remove(key)
+}
+
+/// Stores `known.bin` for incremental comparison.
+pub fn BakeWorkspace.know(mut ws: BakeWorkspace, key: str, places: [u32], parts: [FolderPart]) {
+    let blob = write_parts_bin(places, parts)
+    let _ = ws.known_blobs.insert(key.clone(), move blob)
+}
+
+pub fn BakeWorkspace.write_state(mut ws: BakeWorkspace, key: str, state: FolderState) {
+    let _ = ws.state_jsons.insert(key.clone(), state.to_json().encode())
+}
+
+pub fn BakeWorkspace.read_state(ws: BakeWorkspace, key: str) -> Option<FolderState> {
+    let .Some(raw) = ws.state_jsons.get_view(key) else { return .None }
+    let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return .None }
+    FolderState.from_json(v)
 }
 
 pub fn BakeWorkspace.close(mut ws: BakeWorkspace, key: str) {
     let _ = ws.parts_blobs.remove(key)
     let _ = ws.known_blobs.remove(key)
+    let _ = ws.state_jsons.remove(key)
     let found: Option<u64> = .None
     for i in 0u64..ws.active_keys.len() {
         if ws.active_keys[i] == key { found = .Some(i); break }

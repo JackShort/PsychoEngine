@@ -175,6 +175,7 @@ pub fn SdkStore.actor_views(s: SdkStore) -> Vec<ActorView> {
                 visible: a.visible
                 generation: a.generation
                 active: a.active
+                components: a.components.clone_map()
             })
         }
     }
@@ -205,7 +206,31 @@ pub fn SdkStore.register_actor(mut s: SdkStore, move actor: SdkActor) {
 }
 
 pub fn SdkStore.register_behavior(mut s: SdkStore, name: str, batch: bool) {
+    for i in 0u64..s.behaviors.len() {
+        if s.behaviors[i].name == name {
+            s.behaviors[i].batch = batch
+            return
+        }
+    }
     s.behaviors.push(BehaviorDef { name: name.clone(), batch: batch })
+}
+
+/// Removes duplicate behavior bindings with the same `name` on any actor (preserving first state).
+pub fn SdkStore.dedup_bindings(mut s: SdkStore) {
+    for ai in 0u64..s.actors.len() {
+        let nb = s.actors[ai].bindings.len()
+        if nb <= 1u64 { continue }
+        let kept = Vec.with_capacity<BehaviorBinding>(nb)
+        for bi in 0u64..nb {
+            let bname = s.actors[ai].bindings[bi].name
+            let seen = false
+            for ki in 0u64..kept.len() {
+                if kept[ki].name == bname { seen = true; break }
+            }
+            if !seen { kept.push(s.actors[ai].bindings[bi].clone_binding()) }
+        }
+        if kept.len() != nb { s.actors[ai].bindings = move kept }
+    }
 }
 
 pub fn SdkStore.schedule_timer(mut s: SdkStore, owner_actor: str, owner_binding: str, key: str, due_tick: u32, interval: u32, data_json: str) {
@@ -278,13 +303,20 @@ pub fn SdkStore.append_snapshot_json(s: SdkStore, mut jb: JsonBuf) {
             jb.push_raw(a.components.val_at_view(ci) ?? "null")
         }
         jb.push_raw("},\"bindings\":[")
+        let emitted_b = false
         for bi in 0u64..a.bindings.len() {
-            if bi > 0u64 { jb.push_byte(44u8) }
+            let dup = false
+            for bj in 0u64..bi {
+                if a.bindings[bj].name == a.bindings[bi].name { dup = true; break }
+            }
+            if dup { continue }
+            if emitted_b { jb.push_byte(44u8) }
             jb.push_raw("{\"name\":")
             jb.push_str(a.bindings[bi].name)
             jb.push_raw(",\"state\":")
             jb.push_raw(a.bindings[bi].state_json)
             jb.push_byte(125u8)
+            emitted_b = true
         }
         jb.push_raw("]}")
     }

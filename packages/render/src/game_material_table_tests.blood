@@ -200,3 +200,159 @@ test "equal rows are kept once, and a material without parameters reads the empt
     for i in 0u32..500u32 { assert first_row(mut t, "same_${i}") == FIRST_PARAM_ROW }
     assert first_row(mut t, "none") == ZERO_PARAM_ROW
 }
+
+test "borrowed override keys deduplicate by bits and survive scratch reuse" {
+    let masters = pe_codec.SortedMap.new<str>()
+    let _ = masters.insert("m", "{\"params\": {\"v\": {\"kind\": \"vec4\", \"default\": [0, 1, 2, 3]}}, \"surface\": \"var o = oe_surface(p); o.base = params.v.xyz; return o;\"}")
+    let l = materials_of(pe_codec.SortedMap.new<str>(), masters, pe_codec.SortedMap.new<str>())
+    let t = table_of(l, "", 1024u64)?
+    t.begin_frame(MaterialMoves {}, [], |_| 0u32)
+    let own1 = pe_codec.SortedMap.new<world.MaterialValue>()
+    let _ = own1.insert("v", .Vec4([0.0f32, 1.0f32, 2.0f32, std.f32.from_bits(19u32)]))
+    let own1_opt: Option<pe_codec.SortedMap<world.MaterialValue>> = .Some(move own1)
+    let .Some(s1) = t.slot("m", own1_opt, |_| 0u32) else { assert false; return }
+    let own2 = pe_codec.SortedMap.new<world.MaterialValue>()
+    let _ = own2.insert("v", .Vec4([-0.0f32, 1.0f32, 2.0f32, std.f32.from_bits(19u32)]))
+    let .Some(s2) = t.slot("m", .Some(own2), |_| 0u32) else { assert false; return }
+    assert s1[1u64] != s2[1u64]
+    let own3 = pe_codec.SortedMap.new<world.MaterialValue>()
+    let _ = own3.insert("v", .Vec4([0.0f32, 1.0f32, 2.0f32, std.f32.from_bits(19u32)]))
+    let .Some(s3) = t.slot("m", .Some(own3), |_| 0u32) else { assert false; return }
+    assert s3[1u64] == s1[1u64]
+    assert t.bits_at(s2[1u64].to_u64(), 0u64) == .Some(std.f32.to_bits(-0.0f32))
+    let .Some(previous) = t.own_rows(s2[1]) else { assert false; return }
+    for _ in 0u64..3u64 {
+        t.begin_frame(MaterialMoves {}, [], |_| 0u32)
+        let .Some(kept) = t.slot("m", own1_opt, |_| 0u32) else { assert false; return }
+        assert kept[1] == s1[1]
+    }
+    let nan = pe_codec.SortedMap.new<world.MaterialValue>()
+    let _ = nan.insert("v", .Vec4([std.f32.from_bits(0x7fc01234u32), 1.0f32, 2.0f32, 3.0f32]))
+    let nan_opt: Option<pe_codec.SortedMap<world.MaterialValue>> = .Some(move nan)
+    let .Some(fresh) = t.slot("m", nan_opt, |_| 0u32) else { assert false; return }
+    assert fresh[1] == s2[1]
+    assert !t.keeps(previous)
+    assert t.bits_at(fresh[1].to_u64(), 0u64) == .Some(0x7fc01234u32)
+    assert t.slot("m", nan_opt, |_| 0u32) == .Some(fresh)
+}
+
+test "material actor patches rebind inherited surfaces and clear malformed lanes" {
+    let t = table_of(small_materials(), "", 1024u64)?
+    let moves = MaterialMoves {}
+    let changed = pe_codec.SortedMap.new<world.MaterialValue>()
+    let _ = changed.insert("grain", .Text("stone"))
+    let _ = moves.current.insert("dust", move changed)
+    t.begin_frame(moves, [], |_| 7u32)
+    let own = pe_codec.SortedMap.new<world.MaterialValue>()
+    let _ = own.insert("amount", .Vec2([0.8f32, 0.1f32]))
+    let lookup = |name: str| -> u32 { if name == "stone" { 33u32 } else { 91u32 } }
+    let own_opt: Option<pe_codec.SortedMap<world.MaterialValue>> = .Some(move own)
+    let .Some(a) = t.slot("dust", own_opt, lookup) else { assert false; return }
+    assert t.bits_at(a[1].to_u64(), 0u64) == .Some(0u32)
+    assert t.bits_at(a[1].to_u64(), 1u64) == .Some(33u32)
+    t.begin_frame(MaterialMoves {}, [], |_| 7u32)
+    let .Some(b) = t.slot("dust", own_opt, lookup) else { assert false; return }
+    assert t.bits_at(b[1].to_u64(), 1u64) == .Some(91u32)
+}
+
+test "material edits: deduplicated instances split and rejoin with distinct movement stamps" {
+    let l = small_materials()
+    let t = table_of(l, "", world.MAX_MATERIAL_ROWS)?
+    let b = MaterialBook.of([])
+    t.begin_frame(MaterialMoves {}, [], some_layer)
+    t.teach(l, mut b, some_layer)
+    let .Some(root) = b.material("fence") else { assert false; return }
+    let .Some(red) = b.material("fence-red") else { assert false; return }
+    let .Some(a) = root.program else { assert false; return }
+    let .Some(z) = red.program else { assert false; return }
+    assert a.entry != z.entry && a.custom[1u64] == z.custom[1u64]
+    let rt = world.ArcadeRuntime.empty()
+    assert rt.edit_named_materials("{\"fence-red\":{\"gap\":0.8}}") is .Ok(_)
+    t.begin_frame(MaterialMoves { current: world.copy_named_materials(rt.named_materials), alpha: 0.5f32 }, [], some_layer)
+    let plain = t.paint_row(a.entry, .None, some_layer)
+    let changed = t.paint_row(z.entry, .None, some_layer)
+    assert plain.custom[1u64] != changed.custom[1u64] && changed.params != z.params
+    assert std.f32.abs(number_at(t, changed.custom[1u64]) - 0.6f32) < 0.000001f32
+    assert number_at(t, plain.custom[1u64]) == 0.4f32
+    let own = pe_codec.SortedMap.new<world.MaterialValue>()
+    let _ = own.insert("gap", world.MaterialValue.Scalar(0.25f32))
+    let actor = t.paint_row(z.entry, .Some(move own), some_layer)
+    assert number_at(t, actor.custom[1u64]) == 0.25f32 && actor.params != changed.params
+    t.begin_frame(MaterialMoves {}, [], some_layer)
+    assert t.paint_row(z.entry, .None, some_layer) == z
+}
+
+test "ER-151 cached actors renew only their current shader rows and publish replacements in actor order" {
+    let keeper = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let table = GameMaterialTable.new(mut keeper, small_materials(), "", 1024u64 * 16u64)?
+    let .Some(entry) = table.place("dust") else { assert false; return }
+    let patch = |slot: str, amount: f32| -> world.ActorMaterialSlots {
+        let slots = pe_codec.SortedMap.new<world.MaterialOverride>()
+        let edit = world.MaterialOverride.default()
+        let _ = edit.params.insert("amount", .Scalar(amount))
+        let _ = slots.insert(slot.clone(), move edit)
+        world.ActorMaterialSlots { slots: move slots }
+    }
+    let at = |_: str| -> u32 { 0u32 }
+    table.begin_frame(MaterialMoves {}, [], at)
+    let one = pe_codec.SortedMap.new<world.MaterialValue>()
+    let _ = one.insert("amount", .Scalar(0.375f32))
+    let row = table.paint_row(entry, .Some(move one), at)
+    let .Some(owner) = table.lease_for(row).owner else { assert false; return }
+    let source = art.Model.none()
+    source.pieces.push(art.Piece {
+        first: 0u32, count: 3u32, min: [-0.5f32; 3], max: [0.5f32; 3], material_name: .Some("ink")
+    })
+    let model = ShownModel { model: move source, means: [pe_math.Vec3.one()] }
+    let known = KnownMaterial { material: PieceMaterial {}, program: .Some(row), lease: table.lease_for(row) }
+    let shown = ShownActor {
+        id: "mover", entity: 0u32, movable: true, breaks: false
+        parts: [ShownPart {
+            path: "", gi: false, primary: true, clip: .None, speed: 1.0f32, looping: false
+            finish: PartFinish {}, from: [PieceFrom { known: .Some(known) }], gives: []
+        }]
+    }
+    let unit = PieceBounds { lo: pe_math.Vec3.splat(-0.5f32), hi: pe_math.Vec3.splat(0.5f32) }
+    let draw = DrawModel.of([ModelPiece { first: 0u32, count: 3u32, rest: unit }])
+    let actor = SceneActor {
+        tag: 1u32, state: .Some(0u32)
+        parts: [ActorPart {
+            model: 0u32, local: pe_math.Mat4.identity(), casts: false, gi: false
+            paints: [PiecePaint { blend: true, custom: row.custom, params: row.params }]
+        }]
+    }
+    let lists = InstanceLists.new([move draw], [move actor])
+    let eye = pe_math.vec3(0.0f32, 0.5f32, 7.0f32)
+    let clip = pe_math.Mat4.perspective_infinite_reverse_rh(0.8f32, 1.5f32, 0.1f32)
+        .mul_mat4(pe_math.Mat4.look_at_rh(eye, pe_math.Vec3.zero(), pe_math.Vec3.unit_y()))
+    lists.frame.sight.look([ListView { eye, clip, px: 500.0f32 }])
+    lists.frame.picture = 1u32
+    lists.prepare([ActorState {}], [])
+    assert lists.groups[0u64].actors[0u64].parts[0u64].moving.len() == 1u64
+    for _ in 0u64..4u64 {
+        table.begin_frame(MaterialMoves {}, [], at)
+        assert shown.holds_material_rows(mut table)
+        assert table.own_rows(row.custom[1u64]) == .Some(owner)
+    }
+    assert !shown.parts[0u64].refresh_parameters(
+        mut lists.groups[0u64].actors[0u64].parts[0u64], model, patch("paper", 0.6f32), mut table, at
+    )
+    let keys = ["ink", "0", "*"]
+    for frame in 0u32..24u32 {
+        table.begin_frame(MaterialMoves {}, [], at)
+        let amount = 0.02f32 * frame.to_f32() + 0.441f32
+        let slots = patch(keys[frame.to_u64() % 3u64], amount)
+        assert shown.parts[0u64].refresh_parameters(
+            mut lists.groups[0u64].actors[0u64].parts[0u64], model, slots, mut table, at
+        )
+        let paint = lists.groups[0u64].actors[0u64].parts[0u64].paints[0u64]
+        assert paint.params != row.params
+        assert table.bits_at(paint.custom[1u64].to_u64(), 0u64) == .Some(std.f32.to_bits(amount))
+        lists.frame.picture = frame + 2u32
+        lists.prepare([ActorState { translation: pe_math.vec3(amount, 0.0f32, 0.0f32) }], [])
+        assert lists.groups[0u64].lists.moving_hits == 1u64
+        assert lists.instances.len() > 0u64
+        assert lists.instances[0u64].custom[1u64] == paint.custom[1u64]
+    }
+    assert !table.keeps(owner)
+}

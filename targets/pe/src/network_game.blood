@@ -1,0 +1,636 @@
+/// Authoritative network simulation. A room owns one real world.Run per timeline,
+/// including all physical state, plugin instances, gameplay modules and replay inputs.
+/// Only committed poses and public component data cross the projection boundary.
+namespace pe
+
+struct NetworkTrack {
+    name: str
+    run: world.Run<world.VenomScriptModule, PeWorldPluginSet>
+    digest: str
+}
+
+struct NetworkGame {
+    authority: NetworkTrack
+    replicas: Vec<NetworkTrack>
+    sessions: Vec<engine.EngineCompiledSession>
+}
+
+priv fn network_axes(mut out: engine.JsonOut, held: pe_network.SeatAxisFrame, comma: bool) -> bool {
+    let wrote = comma
+    for i in 0u64..held.axes.len() {
+        if held.axes.key_at(i) is .Some(axis) && held.axes.val_at_view(i) is .Some(value) {
+            if wrote { out.push_byte(44u8) }
+            out.push_str(axis)
+            out.push_byte(58u8)
+            out.push_f64(value.to_owned().to_f64() / 1000.0f64)
+            wrote = true
+        }
+    }
+    wrote
+}
+
+/// Compose complete held controls after the changes for this tick. A release
+/// affects just that seat. No input command is emitted on a tick with no changes.
+priv fn network_input(
+    w: pe_network.SimWorld, cfg: pe_network.RoomConfig, changes: [pe_network.SeatAxisFrame],
+) -> Result<str, str> {
+    let out = engine.JsonOut.with_capacity(128u64)
+    let events = Vec.new<str>()
+    let bytes = 2u64
+    if cfg.compact_inputs { out.push_raw("{\"v\":2,\"seats\":") }
+    out.push_byte(123u8)
+    let comma = false
+    for seat in 0u64..cfg.seats.len() {
+        let explicit_axes = ""
+        for i in 0u64..changes.len() {
+            if changes[i].seat.to_u64() != seat || changes[i].raw_input.is_empty() { continue }
+            let fields = std.json.Value.parse(changes[i].raw_input) catch { _ => return .Err("invalid input record") }
+            let .Object { keys, values } = fields else { return .Err("expected an input object") }
+            let axes = engine.JsonOut.with_capacity(96u64)
+            let more = false
+            for j in 0u64..keys.len() {
+                if keys[j] != "uiEvents" {
+                    if !cfg.seats[seat].has_axis(keys[j]) { return .Err("input action not owned by this seat") }
+                    if more { axes.push_byte(44u8) }
+                    axes.push_str(keys[j])
+                    axes.push_byte(58u8)
+                    axes.push_raw(std.json.encode<std.json.Value>(values[j]))
+                    more = true
+                    continue
+                }
+                if !cfg.seats[seat].ui { return .Err("UI event not owned by this seat") }
+                let .List { items } = values[j] else { return .Err("uiEvents must be a list") }
+                for k in 0u64..items.len() {
+                    if events.len() >= 2048u64 { break }
+                    let .Object { keys: names, values: contents } = items[k] else { return .Err("UI event must be an object") }
+                    let event = engine.JsonOut.with_capacity(96u64)
+                    event.push_byte(123u8)
+                    let tagged = false
+                    for m in 0u64..names.len() {
+                        if m != 0u64 { event.push_byte(44u8) }
+                        event.push_str(names[m])
+                        event.push_byte(58u8)
+                        if names[m] == "seat" { event.push_u64(seat); tagged = true }
+                        else { event.push_raw(std.json.encode<std.json.Value>(contents[m])) }
+                    }
+                    if !tagged {
+                        if names.len() != 0u64 { event.push_byte(44u8) }
+                        event.push_raw("\"seat\":")
+                        event.push_u64(seat)
+                    }
+                    event.push_byte(125u8)
+                    let raw = event.into_str()
+                    let text = if cfg.portable_inputs { world.portable_json(raw) ?? raw.clone() } else { move raw }
+                    let cost = text.len() + (if events.is_empty() { 0u64 } else { 1u64 })
+                    if bytes + cost > 1048576u64 { break }
+                    bytes += cost
+                    events.push(move text)
+                }
+            }
+            explicit_axes = axes.into_str()
+        }
+        for i in 0u64..w.seat_inputs.len() {
+            let held = w.seat_inputs[i]
+            if held.seat.to_u64() != seat { continue }
+            if held.axes.is_empty() && explicit_axes.is_empty() { break }
+            if comma { out.push_byte(44u8) }
+            if cfg.compact_inputs {
+                out.push_str("${seat}")
+                out.push_raw(":{")
+            }
+            if !explicit_axes.is_empty() { out.push_raw(explicit_axes) }
+            else { let _ = network_axes(mut out, held, false) }
+            if cfg.compact_inputs { out.push_byte(125u8) }
+            comma = true
+            break
+        }
+    }
+    if cfg.compact_inputs { out.push_byte(125u8); comma = true }
+    if !events.is_empty() {
+        if comma { out.push_byte(44u8) }
+        out.push_raw("\"uiEvents\":[")
+        for i in 0u64..events.len() { if i != 0u64 { out.push_byte(44u8) }; out.push_raw(events[i]) }
+        out.push_byte(93u8)
+    }
+    out.push_byte(125u8)
+    .Ok(out.into_str())
+}
+
+priv fn network_event(ev: world.SimEvent, index: u64) -> pe_network.SimEvent {
+    let jb = engine.JsonOut.with_capacity(96u64)
+    jb.push_raw("[{\"tick\":")
+    jb.push_u64(ev.tick.to_u64())
+    jb.push_raw(",\"kind\":")
+    jb.push_str(ev.kind)
+    if !ev.detail.is_empty() {
+        jb.push_raw(",\"detail\":")
+        jb.push_str(ev.detail)
+    }
+    jb.push_raw("},")
+    jb.push_u64(index)
+    jb.push_byte(93u8)
+    let h = pe_codec.digest_str(jb.into_str())
+    pe_network.SimEvent { tick: ev.tick, id: "event_${h[0u64..24u64]}", kind: ev.kind.clone(), detail: ev.detail.clone() }
+}
+
+priv fn NetworkTrack.project(mut t: NetworkTrack, mut w: pe_network.SimWorld, cfg: pe_network.RoomConfig, first_event: u64) {
+    let a = t.run.state.play
+    let prior = pe_codec.SortedMap.new<u64>()
+    for i in 0u64..w.entities.len() { let _ = prior.insert(w.entities[i].id.clone(), i) }
+    let next = Vec.with_capacity<pe_network.SimEntity>(a.poses.len())
+    w.world_anchor.entity_positions.clear()
+    for i in 0u64..a.poses.len() {
+        let .Some(id) = a.poses.key_at(i) else { continue }
+        let .Some(pose) = a.poses.val_at_view(i) else { continue }
+        let ent = match prior.get_cloned(id) {
+            .Some(index) => w.entities[index].duplicate()
+            .None => {
+                let seat: Option<u64> = .None
+                for si in 0u64..cfg.seats.len() {
+                    if cfg.seats[si].owns_entity(id) { seat = .Some(si); break }
+                }
+                pe_network.SimEntity.new(id.to_owned(), pose.at.translation, seat)
+            }
+        }
+        ent.translation = pose.at.translation
+        ent.rotation = pose.at.rotation
+        ent.scale = pose.at.scale
+        ent.visible = pose.visible
+        if a.physics.body_ref(id) is .Some(body) && a.physics.body_at(body) is .Some(entry) {
+            ent.velocity = entry.pose.velocity
+            ent.angular_velocity = entry.pose.angular_velocity
+        } else {
+            ent.velocity = [0.0f32, 0.0f32, 0.0f32]
+            ent.angular_velocity = [0.0f32, 0.0f32, 0.0f32]
+        }
+        if a.sdk.find_actor(id) is .Some(ai) {
+            let actor = a.sdk.actors[ai]
+            if !actor.active { continue }
+            for ci in 0u64..actor.components.len() {
+                if actor.components.key_at(ci) is .Some(k) && actor.components.val_at_view(ci) is .Some(v) {
+                    ent.components.insert(k.to_owned(), v.to_owned())
+                }
+            }
+        }
+        let at = ent.translation
+        w.world_anchor.entity_positions.push(std.WorldPos { x: at[0u64].to_f64(), y: at[1u64].to_f64(), z: at[2u64].to_f64() })
+        next.push(move ent)
+    }
+    w.entities = move next
+    w.tick = t.run.state.tick
+    w.limit = t.run.state.limit
+    w.ended = !(t.run.state.result is .None) || w.tick >= w.limit
+    w.play_state_json = world.GameplayModule.snapshot_state_json(t.run.module)
+    if first_event == 0u64 { w.events.clear() }
+    for ei in first_event..t.run.events.len() { w.events.push(network_event(t.run.events[ei], ei - first_event)) }
+    t.digest = t.run.digest()
+    w.game_digest = t.digest.clone()
+}
+
+priv fn NetworkTrack.tick(
+    mut t: NetworkTrack, mut w: pe_network.SimWorld, cfg: pe_network.RoomConfig,
+    changes: [pe_network.SeatAxisFrame], mut sessions: Vec<engine.EngineCompiledSession>,
+) -> Result<(), str> {
+    let next = t.run.state.tick + 1u32
+    let before = t.run.events.len()
+    if !changes.is_empty() {
+        let cmd = world.Command.input("net-${next}", next, 0u8, network_input(w, cfg, changes)?)
+        if cfg.portable_inputs { let _ = t.run.issue(move cmd)? }
+        else { let _ = t.run.enqueue(move cmd)? }
+    }
+    engine.step_venom_session(mut t.run, mut sessions)?
+    t.project(mut w, cfg, before)
+    .Ok(())
+}
+
+priv fn NetworkGame.replay_to(g: NetworkTrack, name: str, tick: u32, mut sessions: Vec<engine.EngineCompiledSession>) -> Result<NetworkTrack, str> {
+    let run = g.run.fork_empty()?
+    for i in 0u64..g.run.inputs.commands.len() {
+        let cmd = g.run.inputs.commands[i]
+        if cmd.tick <= tick { let _ = run.enqueue(cmd.clone_cmd())? }
+    }
+    while run.state.tick < tick { engine.step_venom_session(mut run, mut sessions)? }
+    let digest = run.digest()
+    .Ok(NetworkTrack { name: name.clone(), run: move run, digest })
+}
+
+impl pe_network.RoomGame for NetworkGame {
+    fn play(mut g: NetworkGame, mut w: pe_network.SimWorld, cfg: pe_network.RoomConfig, changes: [pe_network.SeatAxisFrame], track: str) -> Result<(), str> {
+        if track.is_empty() {
+            if g.authority.run.state.tick != w.tick { return .Err("game and room clocks differ") }
+            return g.authority.tick(mut w, cfg, changes, mut g.sessions)
+        }
+        let index = for i in 0u64..g.replicas.len() {
+            if g.replicas[i].name == track { break i }
+        } else { g.replicas.len() }
+        if index == g.replicas.len() {
+            let fork = NetworkGame.replay_to(g.authority, track, w.tick, mut g.sessions)?
+            g.replicas.push(move fork)
+        } else if g.replicas[index].run.state.tick != w.tick || g.replicas[index].digest != w.game_digest {
+            g.replicas[index] = NetworkGame.replay_to(g.authority, track, w.tick, mut g.sessions)?
+        }
+        g.replicas[index].tick(mut w, cfg, changes, mut g.sessions)
+    }
+}
+
+fn NetworkGame.close(mut g: NetworkGame) {
+    for i in 0u64..g.sessions.len() { g.sessions[i].close() }
+    g.sessions.clear()
+}
+
+priv fn NetworkGame.restore(mut g: NetworkGame, mut room: pe_network.Room) -> Result<(), str> {
+    let tick = room.server.world.tick
+    if !room.server.recording_json.is_empty() {
+        let saved = world.read_recording(room.server.recording_json)?
+        if !saved.is_intact() { return .Err("room recording failed its integrity check") }
+        if saved.simulation != g.authority.run.simulation {
+            return .Err("room recording simulation ${saved.simulation} differs from installed game ${g.authority.run.simulation}")
+        }
+        if saved.ticks != tick || saved.seed != room.config.seed {
+            return .Err("room recording seed or tick does not match")
+        }
+        if saved.digest != room.server.world.game_digest { return .Err("room recording digest does not match the persisted room") }
+        for i in 0u64..saved.inputs.len() { let _ = g.authority.run.enqueue(saved.inputs[i].clone_cmd())? }
+    } else if tick != 0u32 {
+        return .Err("room recording is missing")
+    }
+    while g.authority.run.state.tick < tick { engine.step_venom_session(mut g.authority.run, mut g.sessions)? }
+    if !room.server.world.game_digest.is_empty() && room.server.world.game_digest != g.authority.run.digest() {
+        return .Err("room replay failed its game digest")
+    }
+    g.authority.project(mut room.server.world, room.config, 0u64)
+    if room.server.recording_json.is_empty() { room.refresh_game_projection() }
+    .Ok(())
+}
+
+fn NetworkGame.open(
+    project: engine.Project, mut room: pe_network.Room,
+    compile: |world.Project, u32, PeWorldPluginSet| -> Result<engine.EngineCompiledSession, str>,
+) -> Result<NetworkGame, str> {
+    let played = engine.PlayedProject.of_playable(project)
+    let run = played.start_venom_with(PeWorldPluginSet.new(), room.config.seed)?
+    let sessions = Vec.new<engine.EngineCompiledSession>()
+    if engine.project_uses_compiled_pe_frame(played.reading.project) {
+        sessions.push(compile(played.reading.project, room.config.seed, run.plugins)?)
+    }
+    let game = NetworkGame {
+        authority: NetworkTrack { name: "", run: move run, digest: "" }
+        replicas: Vec.new<NetworkTrack>()
+        sessions: move sessions
+    }
+    if game.restore(mut room) is .Err(why) {
+        game.close()
+        return .Err(move why)
+    }
+    .Ok(move game)
+}
+
+fn NetworkGame.save(g: NetworkGame, mut room: pe_network.Room) {
+    room.server.recording_json = g.authority.run.recording_text()
+}
+
+
+fn network_source_only(project: world.Project, seed: u32, plugins: PeWorldPluginSet) -> Result<engine.EngineCompiledSession, str> {
+    .Err("Typed gameplay requires the native game loader")
+}
+
+/// Capability-limited hosts may run the source interpreter, but may never
+/// silently turn a typed game into a room without gameplay.
+fn network_legacy_author(
+    mut svc: engine.EngineService, raw: str, op: str, input: str,
+) -> Result<str, engine.EngineFault> {
+    network_project_author(mut svc, raw, input, network_source_only)
+}
+
+fn network_project_author(
+    mut svc: engine.EngineService, raw: str, input: str,
+    compile: |world.Project, u32, PeWorldPluginSet| -> Result<engine.EngineCompiledSession, str>,
+) -> Result<str, engine.EngineFault> {
+    let opts = engine.parse_json_obj(input)?
+    let ticks = engine.j_opt_u64(opts, "ticks", 0u64)?
+    if ticks > 3600u64 { return .Err(engine.EngineFault.new("invalid_ticks", "advance at most 3600 ticks per request")) }
+    let settle = engine.j_opt_bool(opts, "settle", false)
+    let opening = engine.j_opt_bool(opts, "open", false)
+    let d = match pe_network.RoomDocument.read(raw) {
+        .Ok(x) => move x
+        .Err(why) => return .Err(engine.EngineFault.new("corrupt_room", why))
+    }
+    let build = d.room.config.build.clone()
+    if svc.jobs.seals.get_view(build) is .Some(seal) {
+        if !opening && (seal.manifest_sha256 != d.room.config.seal || seal.revision != d.room.config.revision) {
+            return .Err(engine.EngineFault.new("build_mismatch", "room build no longer matches its sealed revision"))
+        }
+        d.room.config.revision = seal.revision.clone()
+        d.room.config.seal = seal.manifest_sha256.clone()
+    } else if build != "build-local" {
+        return .Err(engine.EngineFault.new("unknown_build", "no sealed build '${build}' for this room"))
+    }
+    let project = svc.store.read_revision(d.room.config.revision)?
+    if opening && !engine.j_opt_bool(opts, "explicitSeed", false) {
+        let game = engine.parse_json_obj(project.record("game.json") ?? "{}")?
+        let seed = engine.j_opt_u64(game, "seed", d.room.config.seed.to_u64())?.to_u32()
+        d.room.config.seed = seed
+        d.room.server.world.seed = seed
+    }
+    let game = match NetworkGame.open(project, mut d.room, compile) {
+        .Ok(g) => move g
+        .Err(why) => return .Err(engine.EngineFault.new("game_failed", why))
+    }
+    if engine.j_opt_str(opts, "read") is .Some(cmd) && opts.get_view("args") is .Some(args) {
+        let result = game.report(d.room, d.id, cmd, args, d.clock_json(), d.version)
+        game.close()
+        return move result
+    }
+    if (try d.room.advance_game(ticks.to_u32(), settle, mut game)) is .Err(e) {
+        game.close()
+        return .Err(engine.EngineFault.new(e.code, e.message))
+    }
+    d.room.config.simulation = game.authority.run.simulation.clone()
+    game.save(mut d.room)
+    game.close()
+    .Ok(d.text())
+}
+
+fn network_author_live(
+    mut svc: engine.EngineService, raw: str, input: str,
+) -> Result<str, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    network_project_author(mut svc, raw, input,
+        |project: world.Project, seed: u32, plugins: PeWorldPluginSet| -> Result<engine.EngineCompiledSession, str> {
+            engine.EngineCompiledSession.open_with_methods(project, seed, world.plugin_script_methods(plugins))
+        })
+}
+
+fn run_network_worker_live(args: [str], stop_sig_fd: Option<std.os.BorrowedFd>) -> u8
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        pe_script.ScriptDlRaw, pe_script.GameDlRaw, std.Unsafe } {
+    run_network_worker_process(args, stop_sig_fd,
+        |project: world.Project, seed: u32, plugins: PeWorldPluginSet| -> Result<engine.EngineCompiledSession, str> {
+            engine.EngineCompiledSession.open_with_methods(project, seed, world.plugin_script_methods(plugins))
+        })
+}
+
+/// Ask for the primary's build identity before choosing *local* executable code.
+/// Never trust a remote project or assume the standby session's branch is the game.
+fn network_standby_revision(svc: engine.EngineService, url: str, token: str) -> Result<str, engine.EngineFault>
+needs { std.sys.Net, std.sys.Clock } {
+    let client = match try pe_network.WsClient.connect(url, [], 2000u64) {
+        .Ok(c) => move c
+        .Err(err) => return .Err(engine.EngineFault.new("standby_connect", err.message))
+    }
+    let request = "{\"type\":\"req\",\"id\":1,\"invitation\":${std.json.encode(token)},\"message\":{\"op\":\"standby.pull\"}}"
+    if (try client.send_text(request)) is .Err(err) {
+        client.close()
+        return .Err(engine.EngineFault.new("standby_connect", err.message))
+    }
+    let result = try client.recv_frame(3000u64)
+    client.close()
+    let .Ok(.Some(frame)) = result else { return .Err(engine.EngineFault.new("standby_connect", "no response from primary host")) }
+    let reply = engine.parse_json_obj(std.text.from_utf8_lossy(frame.payload.view_of()))?
+    if engine.j_opt_u64(reply, "status", 0u64)? != 200u64 {
+        return .Err(engine.EngineFault.new("standby_connect", "primary refused the standby token"))
+    }
+    let .Some(body) = reply.get_view("body") else { return .Err(engine.EngineFault.new("standby_connect", "no primary snapshot")) }
+    let .Some(handshake) = body.get_view("handshake") else { return .Err(engine.EngineFault.new("standby_connect", "no primary handshake")) }
+    let revision = engine.j_req_str(body, "revision")?
+    let build = engine.j_req_str(handshake, "build")?
+    if build != "build-local" {
+        let .Some(seal) = svc.jobs.seals.get_view(build) else {
+            return .Err(engine.EngineFault.new("unknown_build", "install the primary's sealed game build on this standby"))
+        }
+        if seal.revision != revision || seal.manifest_sha256 != engine.j_req_str(handshake, "manifestSha256")? {
+            return .Err(engine.EngineFault.new("build_mismatch", "standby game differs from the primary's sealed revision"))
+        }
+    }
+    .Ok(move revision)
+}
+
+priv fn network_game_query(track: NetworkTrack, args: std.json.Value, now: u32) -> Result<str, engine.EngineFault> {
+    let .Some(raw) = args.get_view("query") else {
+        return .Err(engine.EngineFault.new("missing_query", "network.query requires a query object"))
+    }
+    let issues = Vec.new<world.Issue>()
+    let query = world.PhysicsQuery.from_json(raw.to_owned(), "query", mut issues)
+    if !issues.is_empty() {
+        return .Err(engine.EngineFault.new("invalid_query", issues[0u64].message))
+    }
+    let .Some(q) = query else { return .Err(engine.EngineFault.new("invalid_query", "invalid physics query")) }
+    let a = track.run.state.play
+    let hits = match a.physics.query(a.terrain, q) {
+        .Ok(x) => world.hits_json(x.view_of())
+        .Err(msg) => return .Err(engine.EngineFault.new("invalid_query", msg))
+    }
+    let tick = track.run.state.tick
+    .Ok("{\"sampleTick\":${tick},\"ageTicks\":${now - tick},\"hits\":${hits},\"sampleDigest\":${std.json.encode(track.digest)},\"source\":\"authoritative history\"}")
+}
+
+priv fn network_event_hash(events: [world.SimEvent]) -> str {
+    let out = engine.JsonOut.with_capacity(256u64)
+    out.push_byte(91u8)
+    for i in 0u64..events.len() {
+        if i != 0u64 { out.push_byte(44u8) }
+        let row = events[i]
+        out.push_raw("{\"tick\":")
+        out.push_u64(row.tick.to_u64())
+        out.push_raw(",\"kind\":")
+        out.push_str(row.kind)
+        if !row.detail.is_empty() {
+            out.push_raw(",\"detail\":")
+            out.push_str(row.detail)
+        }
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+    pe_codec.digest_str(out.into_str())
+}
+
+priv fn network_fields(state: std.json.Value, args: std.json.Value) -> Result<str, engine.EngineFault> {
+    let .Some(.List { items }) = args.get_view("fields") else { return .Ok("") }
+    if items.len() > 64u64 { return .Err(engine.EngineFault.new("invalid_fields", "at most 64 JSON pointer fields")) }
+    let fields = pe_codec.SortedMap.new<str>()
+    for i in 0u64..items.len() {
+        let .Str { value: key } = items[i] else {
+            return .Err(engine.EngineFault.new("invalid_fields", "use JSON pointers into world state"))
+        }
+        if key.len() > 256u64 || !key.starts_with("/") {
+            return .Err(engine.EngineFault.new("invalid_fields", "use JSON pointers into world state"))
+        }
+        let row = match engine.route_pointer_get(state, key) {
+            .None => "{\"status\":\"missing\",\"reason\":\"no such state field\"}"
+            .Some(value) => {
+                let raw = std.json.encode<std.json.Value>(value)
+                let small = if raw.len() > 1024u64 {
+                    "{\"abbreviated\":true,\"digest\":\"${pe_codec.digest_str(raw)}\",\"bytes\":${raw.len()}}"
+                } else { raw.clone() }
+                "{\"status\":\"measured\",\"value\":${small}}"
+            }
+        }
+        let _ = fields.insert(key.clone(), move row)
+    }
+    .Ok(",\"fields\":${pe_network.sorted_raw_json_map(fields)}")
+}
+
+priv fn network_game_state(track: NetworkTrack, args: std.json.Value) -> Result<str, engine.EngineFault> {
+    let run = track.run
+    let snapshot = engine.parse_json_obj(run.snapshot_json())?
+    let play = run.state.play
+    let .Some(frame) = snapshot.get_view("play") else {
+        return .Err(engine.EngineFault.new("missing_play", "the network build has no game state"))
+    }
+    let data = engine.j_field_json(frame, "state") ?? "null"
+    let camera = engine.j_field_json(frame, "camera") ?? "null"
+    let ui = engine.j_field_json(frame, "ui") ?? "null"
+    let outcome = engine.j_field_json(snapshot, "result") ?? "null"
+    let error = match run.paused_error { .Some(s) => std.json.encode(s), .None => "null" }
+    let fields = network_fields(snapshot, args)?
+    let world_state = "{\"tick\":${run.state.tick},\"seed\":${run.state.seed},\"seat\":${run.state.player},\"limit\":${run.state.limit},\"outcome\":${outcome},\"orders\":${run.state.orders},\"play\":{\"actors\":${play.poses.len()},\"bodies\":${play.physics.len()},\"state\":${data},\"camera\":${camera},\"ui\":${ui}},\"digest\":${std.json.encode(track.digest)},\"simulation\":${std.json.encode(run.simulation)},\"horizon\":${run.horizon},\"events\":${run.events.len()},\"error\":${error}}"
+    .Ok("{\"world\":${world_state}${fields}}")
+}
+
+priv fn network_game_actor_rows(room: pe_network.Room, peers: Option<u64>, w: pe_network.SimWorld,
+    args: std.json.Value, view_name: str, client: str, network: str,
+) -> Result<str, engine.EngineFault> {
+    let alpha = engine.j_opt_f64(args, "alpha", 1.0f64).to_f32()
+    if alpha < 0.0f32 || alpha > 1.0f32 { return .Err(engine.EngineFault.new("invalid_alpha", "alpha must be within zero and one")) }
+    let filter = engine.j_opt_str(args, "entity")
+    let rows = Vec.new<str>()
+    let previous = ""
+    if view_name == "replicated" && peers is .Some(pi) {
+        previous = ",\"fromTick\":${room.peers[pi].previous_tick},\"alpha\":${pe_codec.fmt_f32_shortest(alpha)}"
+    }
+    for i in 0u64..w.entities.len() {
+        let ent = w.entities[i]
+        if !ent.visible { continue }
+        if filter is .Some(id) && id != ent.id { continue }
+        let at = ent.translation
+        let rot = ent.rotation
+        if view_name == "replicated" && peers is .Some(pi) {
+            let .Some(sample) = room.peers[pi].sample_pose(ent.id, alpha, 0.0f32) else { continue }
+            at = sample.at
+            rot = sample.rotation
+        }
+        let owner = match ent.owner_seat { .Some(x) => "${x}", .None => "null" }
+        let row = engine.JsonOut.with_capacity(120u64)
+        row.push_raw("{\"entity\":")
+        row.push_str(ent.id)
+        row.push_raw(",\"translation\":")
+        row.push_f32_3(at)
+        row.push_raw(",\"rotation\":")
+        row.push_f32_4(rot)
+        row.push_raw(",\"owner\":${owner}}")
+        rows.push(row.into_str())
+    }
+    let ent_id = match filter { .Some(id) => std.json.encode(id), .None => "null" }
+    let stamp = pe_codec.digest_str("[${std.json.encode(client)},${std.json.encode(view_name)},${alpha},${ent_id}]")
+    let bind = "${network}-${room.tick()}-${stamp[0u64..12u64]}"
+    let page = engine.paginate_rows(rows.view_of(), bind, engine.j_opt_str(args, "cursor"), engine.j_opt_u64(args, "limit", 25u64)?)?.to_json()
+    .Ok("${page[0u64..(page.len() - 1u64)]},\"view\":${std.json.encode(view_name)},\"sampleTick\":${w.tick}${previous}}")
+}
+
+priv fn NetworkGame.read_track(
+    mut g: NetworkGame, room: pe_network.Room, peer: Option<u64>, tick: u32, predict: bool,
+) -> Result<NetworkTrack, str> {
+    let branch = NetworkGame.replay_to(g.authority, "sample", tick, mut g.sessions)?
+    if predict && peer is .Some(index) {
+        let p = room.peers[index]
+        let w = p.confirmed.duplicate()
+        while branch.run.state.tick < p.predicted.tick {
+            let next = branch.run.state.tick + 1u32
+            let changes = Vec.new<pe_network.SeatAxisFrame>()
+            for i in 0u64..p.proposals.len() {
+                let prop = p.proposals.at(i)
+                if prop.tick != next { continue }
+                let frame = pe_network.SeatAxisFrame { seat: prop.seat.to_u8(), axes: prop.duplicate().axes, raw_input: prop.raw_input.clone() }
+                w.set_seat_input(frame.duplicate())
+                changes.push(move frame)
+            }
+            branch.tick(mut w, room.config, changes.view_of(), mut g.sessions)?
+        }
+        if branch.digest != p.predicted.digest() { return .Err("prediction replay disagrees with the speculative timeline") }
+    }
+    .Ok(move branch)
+}
+
+priv fn network_read_track(
+    track: NetworkTrack, room: pe_network.Room, id: str, op: str, args: std.json.Value, peer: Option<u64>,
+    view_name: str, client: str, clock_json: str, version: u64,
+) -> Result<str, engine.EngineFault> {
+    let client_json = std.json.encode(client)
+    let network = std.json.encode(id)
+    let prefix = "\"network\":${network},\"tick\":${room.tick()}"
+    let tick = track.run.state.tick
+    let data = if op == "network.query" {
+        network_game_query(track, args, room.tick())?
+    } else if op == "network.inspect" {
+        let game = network_game_state(track, args)?
+        let inputs = track.run.inputs.commands.len()
+        room.game_overview(client, view_name, game, inputs, clock_json, version)
+    } else if op == "network.recording" {
+        let tape = track.run.recording_text()
+        let extra = if engine.j_opt_bool(args, "lossless", false) { ",\"recordingText\":${std.json.encode(tape)}" } else { "" }
+        let event_hash = network_event_hash(track.run.events.view_of())
+        "{\"client\":${client_json},\"recording\":${tape},\"eventHash\":${std.json.encode(event_hash)},\"diagnostic\":${room.interventions > 0u32},\"sampleTick\":${tick}${extra}}"
+    } else if op == "network.actors" {
+        if peer is .Some(index) && view_name == "predicted" {
+            network_game_actor_rows(room, peer, room.peers[index].predicted, args, view_name, client, id)?
+        } else if tick == room.tick() {
+            network_game_actor_rows(room, peer, room.server.world, args, view_name, client, id)?
+        } else {
+            let w = pe_network.SimWorld.new(room.config.seed, track.run.state.limit)
+            for i in 0u64..track.run.state.play.poses.len() {
+                let poses = track.run.state.play.poses
+                let .Some(name) = poses.key_at(i) else { continue }
+                let .Some(pose) = poses.val_at_view(i) else { continue }
+                let owner: Option<u64> = for j in 0u64..room.config.seats.len() {
+                    if room.config.seats[j].owns_entity(name) { break Option<u64>.Some(j) }
+                } else { Option<u64>.None }
+                let e = pe_network.SimEntity.new(name.to_owned(), pose.at.translation, owner)
+                e.rotation = pose.at.rotation
+                e.visible = pose.visible
+                w.entities.push(move e)
+            }
+            w.tick = tick
+            network_game_actor_rows(room, peer, w, args, view_name, client, id)?
+        }
+    } else { return .Err(engine.EngineFault.new("invalid_query", "unknown network read")) }
+    .Ok("{${prefix},${data[1u64..data.len()]}")
+}
+
+fn NetworkGame.report(
+    mut g: NetworkGame, room: pe_network.Room, id: str, op: str, args: std.json.Value,
+    clock_json: str = "null", version: u64 = 0u64,
+) -> Result<str, engine.EngineFault> {
+    let tick = room.tick()
+    let client = if op == "network.query" { "server" } else { engine.j_opt_str(args, "client") ?? "server" }
+    let name = engine.j_opt_str(args, "view") ?? (if client == "server" { "server" } else { "confirmed" })
+    let prediction = name == "predicted"
+    let peer: Option<u64> = .None
+    if op == "network.query" {
+        let wanted = engine.j_opt_u64(args, "tick", tick.to_u64())?
+        if wanted > tick.to_u64() || tick.to_u64() - wanted > room.config.lag_ticks.to_u64() {
+            return .Err(engine.EngineFault.new("outside_lag_window", "tick outside lag compensation history"))
+        }
+        tick = wanted.to_u32()
+    } else if client != "server" {
+        let .Some(i) = room.find_peer(client) else { return .Err(engine.EngineFault.new("unknown_client", "unknown client")) }
+        if name != "predicted" && name != "confirmed" && name != "replicated" {
+            return .Err(engine.EngineFault.new("invalid_view", "choose client with confirmed, predicted or replicated"))
+        }
+        if prediction && !room.peers[i].has_replicas {
+            return .Err(engine.EngineFault.new("invalid_view", "diagnostic replicas are disabled for this seat"))
+        }
+        if prediction && op == "network.recording" { return .Err(engine.EngineFault.new("invalid_view", "speculation has no committed recording")) }
+        tick = room.peers[i].confirmed_tick
+        peer = .Some(i)
+    } else if name != "server" {
+        return .Err(engine.EngineFault.new("invalid_view", "use server, or choose client with confirmed, predicted or replicated"))
+    }
+    if tick == room.tick() && !prediction {
+        return network_read_track(g.authority, room, id, op, args, peer, name, client, clock_json, version)
+    }
+    let branch = match g.read_track(room, peer, tick, prediction) {
+        .Ok(t) => move t
+        .Err(why) => return .Err(engine.EngineFault.new("replay_failed", why))
+    }
+    network_read_track(branch, room, id, op, args, peer, name, client, clock_json, version)
+}

@@ -100,6 +100,7 @@ pub struct StoredTerrain {
     pub cooked: bool
     pub partition_entities: Vec<str>
     pub partition_assets: Vec<str>
+    pub material_instances: Vec<str>
 }
 
 pub fn StoredTerrain.clone_stored(s: StoredTerrain) -> StoredTerrain {
@@ -107,6 +108,8 @@ pub fn StoredTerrain.clone_stored(s: StoredTerrain) -> StoredTerrain {
     for i in 0u64..s.partition_entities.len() { pe.push(s.partition_entities[i].clone()) }
     let pa = Vec.with_capacity<str>(s.partition_assets.len())
     for i in 0u64..s.partition_assets.len() { pa.push(s.partition_assets[i].clone()) }
+    let mi = Vec.with_capacity<str>(s.material_instances.len())
+    for i in 0u64..s.material_instances.len() { mi.push(s.material_instances[i].clone()) }
     StoredTerrain {
         version: s.version
         spec: s.spec.clone_spec()
@@ -114,6 +117,7 @@ pub fn StoredTerrain.clone_stored(s: StoredTerrain) -> StoredTerrain {
         cooked: s.cooked
         partition_entities: move pe
         partition_assets: move pa
+        material_instances: move mi
     }
 }
 
@@ -134,6 +138,11 @@ pub fn StoredTerrain.to_json(s: StoredTerrain) -> std.json.Value {
         for i in 0u64..s.partition_assets.len() { pa.push(jstr(s.partition_assets[i])) }
         jpush_kv(mut ks, mut vs, "partitionAssets", jlist(move pa))
     }
+    if !s.material_instances.is_empty() {
+        let mi = Vec.with_capacity<std.json.Value>(s.material_instances.len())
+        for i in 0u64..s.material_instances.len() { mi.push(jstr(s.material_instances[i])) }
+        jpush_kv(mut ks, mut vs, "materialInstances", jlist(move mi))
+    }
     jobj(move ks, move vs)
 }
 
@@ -148,6 +157,7 @@ pub fn StoredTerrain.from_json(v: std.json.Value) -> StoredTerrain fails { Terra
     let cooked = jdef_bool(v, "cooked", false, "StoredTerrain")?
     let partition_entities = jdef_str_list(v, "partitionEntities", move Vec.new<str>(), "StoredTerrain")?
     let partition_assets = jdef_str_list(v, "partitionAssets", move Vec.new<str>(), "StoredTerrain")?
+    let material_instances = jdef_str_list(v, "materialInstances", move Vec.new<str>(), "StoredTerrain")?
     StoredTerrain {
         version
         spec: move spec
@@ -155,6 +165,7 @@ pub fn StoredTerrain.from_json(v: std.json.Value) -> StoredTerrain fails { Terra
         cooked
         partition_entities: move partition_entities
         partition_assets: move partition_assets
+        material_instances: move material_instances
     }
 }
 
@@ -170,6 +181,31 @@ pub struct TerrainAssetRecord {
     pub slots: [u64; 4]
 }
 
+/// Serializes a cooked partition asset to `assets/<id>.asset.json` format matching `world.read_project`.
+pub fn TerrainAssetRecord.to_asset_json(a: TerrainAssetRecord) -> std.json.Value {
+    let ks = Vec.new<str>()
+    let vs = Vec.new<std.json.Value>()
+    jpush_kv(mut ks, mut vs, "digest", jstr(a.digest))
+    jpush_kv(mut ks, mut vs, "format", jstr(a.format))
+    jpush_kv(mut ks, mut vs, "source", jstr(a.source))
+    jpush_kv(mut ks, mut vs, "license", jstr("original"))
+    jpush_kv(mut ks, mut vs, "author", jstr("pe-terrain"))
+    jpush_kv(mut ks, mut vs, "distribute", jbool(true))
+    jpush_kv(mut ks, mut vs, "bytes", ju64(a.bytes))
+    let sks = Vec.new<str>()
+    let svs = Vec.new<std.json.Value>()
+    jpush_kv(mut sks, mut svs, "terrain", jstr(a.terrain_id))
+    let coord_v = Vec.with_capacity<std.json.Value>(2u64)
+    coord_v.push(ju64(a.coord.x.to_u64()))
+    coord_v.push(ju64(a.coord.z.to_u64()))
+    jpush_kv(mut sks, mut svs, "partition", jlist(move coord_v))
+    let slots_v = Vec.with_capacity<std.json.Value>(4u64)
+    for k in 0u64..4u64 { slots_v.push(ju64(a.slots[k])) }
+    jpush_kv(mut sks, mut svs, "slots", jlist(move slots_v))
+    jpush_kv(mut ks, mut vs, "settings", jobj(move sks, move svs))
+    jobj(move ks, move vs)
+}
+
 pub struct TerrainEntityRecord {
     pub id: str
     pub name: str
@@ -183,8 +219,76 @@ pub struct TerrainEntityRecord {
     pub collision_triangle_surfaces: Vec<u16>
 }
 
+/// Serializes a cooked partition entity to `scenes/<scene>.scene.json` format matching
+/// `world.read_entity` / `world.Body.from_json` 1:1.
+pub fn TerrainEntityRecord.to_scene_entity_json(e: TerrainEntityRecord, include_collision: bool) -> std.json.Value {
+    let ks = Vec.new<str>()
+    let vs = Vec.new<std.json.Value>()
+    jpush_kv(mut ks, mut vs, "id", jstr(e.id))
+    jpush_kv(mut ks, mut vs, "name", jstr(e.name))
+    let tgs = Vec.with_capacity<std.json.Value>(e.tags.len())
+    for i in 0u64..e.tags.len() { tgs.push(jstr(e.tags[i])) }
+    jpush_kv(mut ks, mut vs, "tags", jlist(move tgs))
+
+    let cks = Vec.new<str>()
+    let cvs = Vec.new<std.json.Value>()
+
+    // Transform
+    let trks = Vec.new<str>(); let trvs = Vec.new<std.json.Value>()
+    jpush_kv(mut trks, mut trvs, "translation", jvec3(e.position))
+    let q = Vec.with_capacity<std.json.Value>(4u64)
+    q.push(jf32(0.0f32)); q.push(jf32(0.0f32)); q.push(jf32(0.0f32)); q.push(jf32(1.0f32))
+    jpush_kv(mut trks, mut trvs, "rotation", jlist(move q))
+    jpush_kv(mut trks, mut trvs, "scale", jvec3([1.0f32, 1.0f32, 1.0f32]))
+    jpush_kv(mut cks, mut cvs, "Transform", jobj(move trks, move trvs))
+
+    // Visual (model referencing cooked VMD1 asset + deduplicated triplanar MaterialInstance)
+    let vks = Vec.new<str>(); let vvs = Vec.new<std.json.Value>()
+    jpush_kv(mut vks, mut vvs, "kind", jstr("model"))
+    jpush_kv(mut vks, mut vvs, "asset", jstr(e.asset_id))
+    jpush_kv(mut vks, mut vvs, "material", jstr(e.material_instance))
+    jpush_kv(mut cks, mut cvs, "Visual", jobj(move vks, move vvs))
+
+    // Body (static Shape::Mesh collider when collision enabled & non-empty)
+    if include_collision && !e.collision_vertices.is_empty() && !e.collision_triangles.is_empty() {
+        let sks = Vec.new<str>(); let svs = Vec.new<std.json.Value>()
+        jpush_kv(mut sks, mut svs, "type", jstr("mesh"))
+        let cverts = Vec.with_capacity<std.json.Value>(e.collision_vertices.len())
+        for i in 0u64..e.collision_vertices.len() { cverts.push(jvec3(e.collision_vertices[i])) }
+        jpush_kv(mut sks, mut svs, "vertices", jlist(move cverts))
+        let ctris = Vec.with_capacity<std.json.Value>(e.collision_triangles.len())
+        for i in 0u64..e.collision_triangles.len() {
+            let t = Vec.with_capacity<std.json.Value>(3u64)
+            t.push(ju64(e.collision_triangles[i][0u64].to_u64()))
+            t.push(ju64(e.collision_triangles[i][1u64].to_u64()))
+            t.push(ju64(e.collision_triangles[i][2u64].to_u64()))
+            ctris.push(jlist(move t))
+        }
+        jpush_kv(mut sks, mut svs, "triangles", jlist(move ctris))
+
+        let bks = Vec.new<str>(); let bvs = Vec.new<std.json.Value>()
+        jpush_kv(mut bks, mut bvs, "kind", jstr("static"))
+        jpush_kv(mut bks, mut bvs, "shape", jobj(move sks, move svs))
+        if !e.collision_surfaces.is_empty() {
+            let sfs = Vec.with_capacity<std.json.Value>(e.collision_surfaces.len())
+            for i in 0u64..e.collision_surfaces.len() { sfs.push(jstr(e.collision_surfaces[i])) }
+            jpush_kv(mut bks, mut bvs, "surfaces", jlist(move sfs))
+        }
+        if !e.collision_triangle_surfaces.is_empty() {
+            let tsf = Vec.with_capacity<std.json.Value>(e.collision_triangle_surfaces.len())
+            for i in 0u64..e.collision_triangle_surfaces.len() { tsf.push(ju64(e.collision_triangle_surfaces[i].to_u64())) }
+            jpush_kv(mut bks, mut bvs, "triangleSurfaces", jlist(move tsf))
+        }
+        jpush_kv(mut cks, mut cvs, "Body", jobj(move bks, move bvs))
+    }
+
+    jpush_kv(mut ks, mut vs, "components", jobj(move cks, move cvs))
+    jobj(move ks, move vs)
+}
+
 /// Pure-Blood in-memory project workspace holding authored terrain documents,
-/// cooked partition `VMD1` blobs, entities, materials, and surface assets.
+/// cooked partition `VMD1` blobs, entities, materials, surface assets, and
+/// real `world.Terrain` ground reference.
 pub struct TerrainProjectStore {
     pub documents: pe_codec.SortedMap<std.json.Value>
     pub assets: pe_codec.SortedMap<TerrainAssetRecord>
@@ -193,6 +297,7 @@ pub struct TerrainProjectStore {
     pub material_instances: pe_codec.SortedMap<TerrainMaterialInstance>
     pub surface_assets: Vec<str>
     pub plugin_config: Option<std.json.Value>
+    pub legacy_terrain: world.Terrain
 }
 
 pub fn TerrainProjectStore.new() -> TerrainProjectStore {
@@ -204,6 +309,7 @@ pub fn TerrainProjectStore.new() -> TerrainProjectStore {
         material_instances: pe_codec.SortedMap.new<TerrainMaterialInstance>()
         surface_assets: Vec.new<str>()
         plugin_config: .None
+        legacy_terrain: world.Terrain.default()
     }
 }
 
@@ -276,9 +382,9 @@ pub fn store_write(mut project: TerrainProjectStore, spec: TerrainSpec) -> (Stor
         .None => .None
     }
     let plan = TerrainPlan.build(spec, prev_digests)
-    let (cooked, pe, pa) = match move prev {
-        .Some(p) => (p.cooked, move p.partition_entities, move p.partition_assets)
-        .None => (false, Vec.new<str>(), Vec.new<str>())
+    let (cooked, pe, pa, mi) = match move prev {
+        .Some(p) => (p.cooked, move p.partition_entities, move p.partition_assets, move p.material_instances)
+        .None => (false, Vec.new<str>(), Vec.new<str>(), Vec.new<str>())
     }
     let stored = StoredTerrain {
         version: 1u32
@@ -287,6 +393,7 @@ pub fn store_write(mut project: TerrainProjectStore, spec: TerrainSpec) -> (Stor
         cooked
         partition_entities: move pe
         partition_assets: move pa
+        material_instances: move mi
     }
     store_write_stored(mut project, stored.clone_stored())
     (move stored, move plan)
@@ -484,6 +591,59 @@ pub fn ensure_partition_material_in_store(
     inst_id
 }
 
+pub fn ensure_partition_material_instance(
+    mut project: TerrainProjectStore,
+    terrain_id: str,
+    spec: TerrainSpec,
+    slot_indices: [u64; 4],
+) -> str fails { TerrainError } {
+    ensure_partition_material_in_store(mut project, terrain_id, spec, slot_indices)?
+}
+
+/// Linear mean colour of each terrain material from its hex tint (matches `cook.rs::mean_colors`).
+priv fn material_mean_colors(spec: TerrainSpec) -> Vec<[f32; 3]> fails { TerrainError } {
+    let out = Vec.with_capacity<[f32; 3]>(spec.materials.len())
+    for i in 0u64..spec.materials.len() {
+        out.push(parse_hex_color(spec.materials[i].color)?)
+    }
+    out
+}
+
+/// Area-weighted linear RGB average over a partition stream's triangles (matches `cook.rs::mean_color`).
+@deterministic
+pub fn partition_mean_color(layers: [[f32; 3]; 4], stream: TerrainStream) -> [f32; 3] {
+    let sx: f32 = 0.0f32; let sy: f32 = 0.0f32; let sz: f32 = 0.0f32
+    let total: f32 = 0.0f32
+    let ntri = stream.indices.len() / 3u64
+    for ti in 0u64..ntri {
+        let v0 = stream.vertices[stream.indices[ti * 3u64].to_u64()]
+        let v1 = stream.vertices[stream.indices[ti * 3u64 + 1u64].to_u64()]
+        let v2 = stream.vertices[stream.indices[ti * 3u64 + 2u64].to_u64()]
+        let p0 = pe_math.Vec3.from_array(v0.pos)
+        let p1 = pe_math.Vec3.from_array(v1.pos)
+        let p2 = pe_math.Vec3.from_array(v2.pos)
+        let area = p1.sub(p0).cross(p2.sub(p0)).length()
+        let w0 = decode_splat_vertex_color(v0.color)
+        let w1 = decode_splat_vertex_color(v1.color)
+        let w2 = decode_splat_vertex_color(v2.color)
+        let cx: f32 = 0.0f32; let cy: f32 = 0.0f32; let cz: f32 = 0.0f32
+        for k in 0u64..4u64 {
+            let wk = (w0[k] + w1[k] + w2[k]) / 3.0f32
+            cx += layers[k][0u64] * wk
+            cy += layers[k][1u64] * wk
+            cz += layers[k][2u64] * wk
+        }
+        sx += cx * area; sy += cy * area; sz += cz * area
+        total += area
+    }
+    let denom = pe_math.f32_max(total, 1.0e-9f32)
+    [
+        pe_math.f32_clamp(sx / denom, 0.0f32, 1.0f32),
+        pe_math.f32_clamp(sy / denom, 0.0f32, 1.0f32),
+        pe_math.f32_clamp(sz / denom, 0.0f32, 1.0f32),
+    ]
+}
+
 pub fn cook_terrain(
     materialize: bool,
     mut project: TerrainProjectStore,
@@ -522,6 +682,7 @@ pub fn cook_terrain_with_field(
             cooked: false
             partition_entities: Vec.new<str>()
             partition_assets: Vec.new<str>()
+            material_instances: Vec.new<str>()
         }
         store_write_stored(mut project, stored)
         return CookReceipt {
@@ -554,6 +715,9 @@ pub fn cook_terrain_with_field(
         .None
     }
 
+    let mat_colors = material_mean_colors(spec)?
+    let legacy_ground = project.legacy_terrain.clone_terrain()
+
     let coords = grid.all_coords()
     let partition_entities = Vec.with_capacity<str>(coords.len())
     let partition_assets = Vec.with_capacity<str>(coords.len())
@@ -584,8 +748,16 @@ pub fn cook_terrain_with_field(
         }
 
         let mat_inst_id = ensure_partition_material_in_store(mut project, spec.id, spec, cooked.slot_indices)?
+        let layer_cols: [[f32; 3]; 4] = [
+            mat_colors[cooked.slot_indices[0u64]],
+            mat_colors[cooked.slot_indices[1u64]],
+            mat_colors[cooked.slot_indices[2u64]],
+            mat_colors[cooked.slot_indices[3u64]],
+        ]
         if !cooked.imported.model.pieces.is_empty() {
             cooked.imported.model.pieces[0u64].material.material_ref = .Some(mat_inst_id.clone())
+            cooked.imported.model.pieces[0u64].material.vertex_layers = .Some(layer_cols)
+            cooked.imported.model.pieces[0u64].material.average = partition_mean_color(layer_cols, cooked.imported.stream)
         }
         let _ = mat_inst_set.insert(mat_inst_id.clone(), true)
 
@@ -612,11 +784,17 @@ pub fn cook_terrain_with_field(
         for ti in 0u64..spec.tags.len() { tags.push(spec.tags[ti].clone()) }
         let col_tri_count = cooked.collision_triangles.len()
 
+        let ax = cooked.anchor[0u64]
+        let ay = cooked.anchor[1u64]
+        let az = cooked.anchor[2u64]
+        let ground_y = legacy_ground.height(ax, az)
+        let entity_pos: [f32; 3] = [ax, ay - ground_y, az]
+
         project.entities.push(TerrainEntityRecord {
             id: entity_id.clone()
             name: "${spec.id} [${coord.x},${coord.z}]"
             tags: move tags
-            position: cooked.anchor
+            position: entity_pos
             asset_id: asset_id.clone()
             material_instance: mat_inst_id.clone()
             collision_vertices: move cooked.collision_vertices
@@ -648,6 +826,9 @@ pub fn cook_terrain_with_field(
         })
     }
 
+    let mat_inst_list = mat_inst_set.keys_cloned()
+    let mat_inst_for_doc = Vec.with_capacity<str>(mat_inst_list.len())
+    for i in 0u64..mat_inst_list.len() { mat_inst_for_doc.push(mat_inst_list[i].clone()) }
     let stored = StoredTerrain {
         version: 1u32
         spec: spec.clone_spec()
@@ -655,6 +836,7 @@ pub fn cook_terrain_with_field(
         cooked: true
         partition_entities: move partition_entities
         partition_assets: move partition_assets
+        material_instances: move mat_inst_for_doc
     }
     store_write_stored(mut project, stored)
 
@@ -668,7 +850,7 @@ pub fn cook_terrain_with_field(
         total_raw_triangles
         total_collision_triangles
         total_bytes
-        material_instances: mat_inst_set.keys_cloned()
+        material_instances: move mat_inst_list
         evaluation: move evaluation
     }
 }
@@ -1040,5 +1222,97 @@ pub fn TerrainSurfaceBridge.sample_column(
         }
     }
 
+    out
+}
+
+/// Evaluates a real `world.Terrain` (Flat, Hills, Island, Valley, Void, HeightField, Brushes)
+/// into a `TerrainField` over `bounds` at `resolution`, with exact derivatives & masks.
+pub fn TerrainField.from_world_terrain(
+    t: world.Terrain,
+    bounds: TerrainBounds,
+    resolution: ResolutionSpec,
+) -> TerrainField fails { TerrainError } {
+    let spec = TerrainSpec {
+        id: "world_ground"
+        seed: t.seed
+        bounds
+        partition_size: 64.0f32
+        resolution
+        materials: default_materials()
+        regions: Vec.new<SemanticRegion>()
+        modifiers: Vec.new<TerrainModifier>()
+        tags: Vec.new<str>()
+        collision: true
+    }
+    let field = TerrainField.allocate(spec)?
+    for r in 0u64..field.rows {
+        for c in 0u64..field.cols {
+            let xz = field.cell_world_xz(c, r)
+            let wx = xz[0]
+            let wz = xz[1]
+            let idx = field.index(c, r)
+            let h = match t.ground(wx, wz) {
+                .Some(y) => pe_math.f32_clamp(y, bounds.min_y, bounds.max_y)
+                .None => bounds.min_y
+            }
+            field.heights[idx] = h
+            let road_d = t.road(wx, wz)
+            if road_d < 1.0f32 {
+                field.road_mask[idx] = pe_math.f32_clamp(1.0f32 - road_d, 0.0f32, 1.0f32)
+            }
+        }
+    }
+    field.recompute_derivatives()
+    field
+}
+
+/// Samples a real `world.Terrain` at `(x, z)` into a `TerrainSurfaceSample`, honoring
+/// `Void` (returns empty), `max_grade` walkability, `road(x, z)`, and `sand`/`turf`/`trail`.
+pub fn sample_world_terrain_surface(t: world.Terrain, water_y: f32, x: f32, z: f32) -> Option<TerrainSurfaceSample> {
+    let .Some(y) = t.ground(x, z) else { return .None }
+    let n = t.normal(x, z)
+    let slope_deg = std.f32.acos(pe_math.f32_clamp(n.y, -1.0f32, 1.0f32)) * RAD_TO_DEG_F32
+    let max_deg = std.f32.atan(t.max_grade) * RAD_TO_DEG_F32
+    let road_d = t.road(x, z)
+    let road_mask = if road_d < 1.0f32 { pe_math.f32_clamp(1.0f32 - road_d, 0.0f32, 1.0f32) } else { 0.0f32 }
+    let sand = t.sand(y, water_y, 0.5f32)
+    let dom = if road_d < 1.0f32 { "trail" } else if sand > 0.5f32 { "beach" } else { "turf" }
+    let wet = if t.water_at(x, z) && y <= water_y { 1.0f32 } else { 0.0f32 }
+    let walkable = slope_deg <= max_deg + 1.0e-3f32 && (!t.water_at(x, z) || (water_y - y) <= t.wade_depth)
+    .Some(TerrainSurfaceSample {
+        point: [x, y, z]
+        normal: [n.x, n.y, n.z]
+        slope_deg
+        curvature: 0.0f32
+        dominant_material: dom
+        walkable
+        flow: 0.0f32
+        wear: 0.0f32
+        sediment: 0.0f32
+        talus: 0.0f32
+        wetness: wet
+        sky_occlusion: 0.0f32
+        cave_interior: 0.0f32
+        overhang: 0.0f32
+        road_mask
+        regions: Vec.new<str>()
+    })
+}
+
+/// Samples all 3D mesh terrain hits at `(x, z)`, or falls back to `project.legacy_terrain`
+/// (`world.Terrain`) when no mesh terrain covers `(x, z)`.
+pub fn TerrainSurfaceBridge.sample_column_or_world(
+    mut b: TerrainSurfaceBridge,
+    project: TerrainProjectStore,
+    water_y: f32,
+    x: f32,
+    z: f32,
+) -> Vec<TerrainSurfaceSample> {
+    let hits = b.sample_column(project, x, z)
+    if !hits.is_empty() { return hits }
+    let out = Vec.new<TerrainSurfaceSample>()
+    if sample_world_terrain_surface(project.legacy_terrain, water_y, x, z) is .Some(s) {
+        out.push(move s)
+    }
     out
 }

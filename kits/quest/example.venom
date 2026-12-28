@@ -1,41 +1,144 @@
-// Pure-Venom `quest` example (`kits/quest/example.venom`, `caps: []`, `@deterministic`).
-// A quest journal driven by UI events (start, abandon, report, saves) with tick expiry checks.
+// Pure-Venom `quest` kit example (`kits/quest/example.venom`, `caps: []`, `@deterministic`).
+// A journal driven by UI events, with save slots.
+
+@derive(std.Json)
+pub struct State {
+    pub quests: quest_rules.QuestState = quest_rules.QuestState {}
+    pub saves: saves_slots.Store = saves_slots.Store {}
+    pub last: str = ""
+}
+
+@derive(std.Json)
+priv struct UiEvent {
+    pub r#type: str = ""
+    pub kind: str = ""
+    pub quest: str = ""
+    pub signal: str = ""
+    pub slot: str = ""
+    pub label: Option<str> = .None
+    pub document: Option<saves_slots.Document> = .None
+    pub r#as: Option<str> = .None
+    pub overwrite: bool = false
+}
+
+@derive(std.Json)
+priv struct UiOut {
+    pub journal: Vec<quest_rules.QuestView> = []
+    pub saves: saves_slots.StoreView = saves_slots.StoreView {}
+}
 
 @deterministic
-pub fn step(state: str, input: str) -> Result<str, str> {
-    let cs = std.json.Cursor.new(state)
-    let ci = std.json.Cursor.new(input)
+pub fn catalog() -> quest_rules.Book {
+    let quests = std.Map.new<str, quest_rules.QuestDef>()
+    let lamp_reward = std.json.Value.parse("{\"coin\":20}") catch { _ => std.json.Value.Null }
+    let _ = quests.insert("lamp", quest_rules.QuestDef {
+        reward: .Some(move lamp_reward)
+        stages: [
+            quest_rules.StageDef {
+                id: "gather"
+                objectives: [
+                    quest_rules.ObjectiveDef { id: "herbs", on: .Some("herb.picked"), target: 3u64, optional: false, fail: false },
+                    quest_rules.ObjectiveDef { id: "oil", on: .Some("oil.found"), target: 1u64, optional: true, fail: false },
+                ]
+            },
+            quest_rules.StageDef {
+                id: "deliver"
+                objectives: [
+                    quest_rules.ObjectiveDef { id: "keeper", on: .Some("keeper.met"), target: 1u64, optional: false, fail: false },
+                ]
+            },
+        ]
+    })
+    let _ = quests.insert("gate", quest_rules.QuestDef {
+        r#requires: ["lamp"]
+        stages: [
+            quest_rules.StageDef {
+                id: "cross"
+                objectives: [
+                    quest_rules.ObjectiveDef { id: "light", on: .Some("gate.lit"), target: 1u64, optional: false, fail: false },
+                    quest_rules.ObjectiveDef { id: "alarm", on: .Some("guard.alerted"), target: 2u64, optional: false, fail: true },
+                ]
+            },
+        ]
+    })
+    let _ = quests.insert("rounds", quest_rules.QuestDef {
+        repeatable: true
+        limit: .Some(50u64)
+        stages: [
+            quest_rules.StageDef {
+                id: "walk"
+                objectives: [
+                    quest_rules.ObjectiveDef { id: "posts", on: .Some("post.checked"), target: 2u64, optional: false, fail: false },
+                ]
+            },
+        ]
+    })
+    quest_rules.Book { version: quest_rules.VERSION, quests: move quests }
+}
 
-    let status = cs.str_or("status", "idle") catch { _ => "idle" }
-    let progress = cs.u64_or("progress", 0u64) catch { _ => 0u64 }
-    let saved_progress = cs.u64_or("savedProgress", 0u64) catch { _ => 0u64 }
-    let last = cs.str_or("last", "") catch { _ => "" }
+@deterministic
+pub fn start() -> State {
+    let book = catalog()
+    State { quests: quest_rules.initial(book), saves: saves_slots.initial_default(), last: "" }
+}
 
-    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
-    let ev_type = ci.str_or("type", "") catch { _ => "" }
-    let ev_kind = ci.str_or("kind", "") catch { _ => "" }
-
-    if ev_type == "quest" {
-        if ev_kind == "start" {
-            status = "active"
-            last = "ok"
-        } else if ev_kind == "abandon" {
-            status = "idle"
-            progress = 0u64
-            last = "ok"
-        } else if ev_kind == "report" && status == "active" {
-            progress += 1u64
-            last = "ok"
-        }
-    } else if ev_type == "saves" {
-        if ev_kind == "write" {
-            saved_progress = progress
-            last = "ok"
-        } else if ev_kind == "load" {
-            progress = saved_progress
-            last = "ok"
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let book = catalog()
+    let tick = f.tick.to_u64()
+    let expired = quest_rules.expire(book, mut s.quests, tick)
+    quest_rules.publish(mut f, expired.events)
+    for e in f.ui_events<UiEvent>() {
+        if e.r#type == "quest" && e.kind == "start" {
+            let reply = quest_rules.start(book, mut s.quests, e.quest, tick)
+            quest_rules.publish(mut f, reply.events)
+            s.last = if reply.ok { "ok" } else { reply.reason }
+        } else if e.r#type == "quest" && e.kind == "abandon" {
+            let reply = quest_rules.abandon(book, mut s.quests, e.quest)
+            quest_rules.publish(mut f, reply.events)
+            s.last = if reply.ok { "ok" } else { reply.reason }
+        } else if e.r#type == "happened" {
+            let reply = quest_rules.notify(book, mut s.quests, e.signal, 1u64, tick)
+            quest_rules.publish(mut f, reply.events)
+            s.last = if reply.ok { "ok" } else { reply.reason }
+        } else if e.r#type == "saves" {
+            let sections = std.Map.new<str, saves_slots.Section>()
+            let _ = sections.insert("quest", quest_rules.save(s.quests))
+            let contracts = std.Map.new<str, saves_slots.SectionContract>()
+            let _ = contracts.insert("quest", quest_rules.contract())
+            let scmd = saves_slots.Command {
+                kind: e.kind.clone()
+                slot: e.slot.clone()
+                label: e.label.clone()
+                document: e.document.clone()
+                r#as: e.r#as.clone()
+                overwrite: e.overwrite
+            }
+            let ctx = saves_slots.CommandContext {
+                tick
+                sections: move sections
+                contract: .Some(move contracts)
+            }
+            let reply = saves_slots.command(mut s.saves, scmd, ctx)
+            if reply.ok && e.kind == "load" {
+                let sec = (try reply.sections.get("quest")).ok() ?? saves_slots.Section {}
+                let back = quest_rules.restore(book, sec)
+                if back.ok {
+                    if back.state is .Some(restored) { s.quests = move restored }
+                    saves_slots.publish(mut f, reply.events)
+                    quest_rules.publish(mut f, back.events)
+                    s.last = "ok"
+                } else {
+                    quest_rules.publish(mut f, back.events)
+                    s.last = back.reason
+                }
+            } else {
+                saves_slots.publish(mut f, reply.events)
+                s.last = if reply.ok { "ok" } else { reply.reason }
+            }
         }
     }
-
-    .Ok("{\"tick\":${tick},\"state\":{\"status\":\"${status}\",\"progress\":${progress},\"savedProgress\":${saved_progress},\"last\":\"${last}\"},\"ui\":{\"journal\":{\"status\":\"${status}\",\"progress\":${progress}},\"last\":\"${last}\"}}")
+    f.ui(UiOut {
+        journal: quest_rules.journal(book, s.quests, quest_rules.JournalOptions { tick: .Some(tick), status: .None })
+        saves: saves_slots.view(s.saves)
+    })
 }

@@ -1,0 +1,415 @@
+/// Pure-Venom lazy UI view state-sharing scope & JS property enumeration order
+/// (1:1 port of `crates/world/src/rules/view.rs` `Scope` / `show_lent` / `given_order`, ER-122).
+///
+/// Leaves all Pure-Venom `ScriptPlan` / `CompiledProgramModule` / `GameplayModule` contracts
+/// untouched (`caps: []`, zero `std.Unsafe`, 0-import `wasm32`-clean, `@deterministic`).
+namespace world
+
+pub const VIEW_UI: u64 = 0u64
+pub const VIEW_GAME: u64 = 1u64
+pub const VIEW_STATE: u64 = 2u64
+
+/// Immutable shared snapshot wrapper for live simulation state values passed into a lazy view
+/// (matching `world::Lent<Value>` in `crates/world/src/shared.rs`, ER-122).
+pub struct LentJson {
+    /// Non-zero monotonic snapshot revision for O(1) sharing identity checks (`shares`).
+    pub revision: u64
+    pub value: std.json.Value
+}
+
+pub fn LentJson.new(revision: u64, move value: std.json.Value) -> LentJson {
+    LentJson { revision, value }
+}
+
+pub fn LentJson.clone_lent(l: LentJson) -> LentJson {
+    LentJson { revision: l.revision, value: l.value.clone() }
+}
+
+/// Whether both handles point to the same immutable snapshot revision (`world::Lent::shares`).
+pub fn LentJson.shares(a: LentJson, b: LentJson) -> bool {
+    a.revision != 0u64 && a.revision == b.revision
+}
+
+priv fn view_parse_u64_strict(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.len() == 0u64 || b.len() > 20u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        let d = (c - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn view_fmt_u64(v: u64) -> str {
+    let s: str = ""
+    s.push_u64(v)
+    s
+}
+
+priv fn view_array_index(key: str) -> Option<u32> {
+    if view_parse_u64_strict(key) is .Some(n) {
+        if n < 4294967295u64 && view_fmt_u64(n) == key {
+            return .Some(n.to_u32())
+        }
+    }
+    .None
+}
+
+/// The order in which a JS/UI view script sees the fields of an object: canonical whole-number
+/// array indices (`< u32::MAX`) come first in ascending numeric order, followed by remaining keys
+/// in insertion order (matching `crates/world/src/rules/view.rs::given_order`, ER-122).
+pub fn json_given_order_keys(v: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    let .Object { keys, .. } = v else { return out }
+    let idx_pairs = Vec.new<(u32, u64)>()
+    let other_slots = Vec.new<u64>()
+    for i in 0u64..keys.len() {
+        match view_array_index(keys[i]) {
+            .Some(num) => idx_pairs.push((num, i))
+            .None => other_slots.push(i)
+        }
+    }
+    if idx_pairs.len() > 1u64 {
+        idx_pairs.sort_by(|a: (u32, u64), b: (u32, u64)| -> std.Ordering {
+            if a.0 < b.0 { .Less }
+            else if a.0 > b.0 { .Greater }
+            else if a.1 < b.1 { .Less }
+            else if a.1 > b.1 { .Greater }
+            else { .Equal }
+        })
+    }
+    for i in 0u64..idx_pairs.len() {
+        out.push(keys[idx_pairs[i].1].clone())
+    }
+    for i in 0u64..other_slots.len() {
+        out.push(keys[other_slots[i]].clone())
+    }
+    out
+}
+
+/// Structural JSON equality preserving JS object key insertion order at every depth,
+/// including objects nested inside arrays (ER-122).
+pub fn view_json_same_order(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true
+        (.Bool { value: x }, .Bool { value: y }) => x == y
+        (.Str { value: x }, .Str { value: y }) => x == y
+        (.Number { value: x }, .Number { value: y }) => {
+            if x.text == y.text { return true }
+            if a.as_u64() is .Some(ux) && b.as_u64() is .Some(uy) { return ux == uy }
+            if a.as_i64() is .Some(ix) && b.as_i64() is .Some(iy) { return ix == iy }
+            match (a.as_f64(), b.as_f64()) {
+                (.Some(fx), .Some(fy)) => fx == fy
+                _ => false
+            }
+        }
+        (.List { items: xs }, .List { items: ys }) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0u64..xs.len() {
+                if !view_json_same_order(xs[i], ys[i]) { return false }
+            }
+            true
+        }
+        (.Object { keys: ak, values: av }, .Object { keys: bk, values: bv }) => {
+            let an = if ak.len() < av.len() { ak.len() } else { av.len() }
+            let bn = if bk.len() < bv.len() { bk.len() } else { bv.len() }
+            if an != bn { return false }
+            for i in 0u64..an {
+                if ak[i] != bk[i] { return false }
+                if !view_json_same_order(av[i], bv[i]) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn view_json_set_in_place(obj: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let replaced = false
+    if obj is .Object { keys, values } {
+        let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+        for i in 0u64..n {
+            if keys[i] == key {
+                if !replaced {
+                    out.push(key, val.clone())
+                    replaced = true
+                }
+            } else {
+                out.push(keys[i], values[i].clone())
+            }
+        }
+    }
+    if !replaced {
+        out.push(key, val.clone())
+    }
+    out.finish()
+}
+
+/// Returned fields and recorded lazy read sets after a view scope exits
+/// (matching `Scope::given` in `crates/world/src/rules/view.rs`, ER-122).
+pub struct ViewGiven {
+    pub ui: std.json.Value
+    pub game: std.json.Value
+    pub read_ui: std.Set<str>
+    pub read_game: std.Set<str>
+    pub read_state: std.Set<str>
+    pub parted: bool
+    pub whole: bool
+}
+
+/// Lazy invocation scope for `ui`, `game`, and `game.state` with optional lent live state
+/// (`crates/world/src/rules/view.rs::Scope`, ER-122).
+///
+/// When `live` is `.Some(_)`, `game` keeps its `"state"` key at its original enumeration position
+/// (typically with placeholder `.Null`), while reads of `game.state` and parted state fields read
+/// directly from `live` and `given()` leaves `game["state"]` untouched as supplied.
+pub struct ViewScope {
+    pub ui: std.json.Value
+    pub game: std.json.Value
+    pub state: std.json.Value
+    pub live: Option<LentJson>
+    pub read_ui: std.Set<str>
+    pub read_game: std.Set<str>
+    pub read_state: std.Set<str>
+    pub parted: bool
+    pub whole: bool
+}
+
+pub fn ViewScope.enter(
+    move ui: std.json.Value,
+    move game: std.json.Value,
+    whole: bool,
+    move live: Option<LentJson>,
+) -> ViewScope {
+    ViewScope {
+        ui
+        game
+        state: std.json.object().finish()
+        live
+        read_ui: Set.new<str>()
+        read_game: Set.new<str>()
+        read_state: Set.new<str>()
+        parted: false
+        whole
+    }
+}
+
+/// Returns the keys of scope record `which` (`VIEW_UI`, `VIEW_GAME`, or `VIEW_STATE`) in JS
+/// enumeration order (`given_order`), sourcing `VIEW_STATE` from `live` when present.
+pub fn ViewScope.keys_of(s: ViewScope, which: u64) -> Vec<str> {
+    if which == VIEW_UI { return json_given_order_keys(s.ui) }
+    if which == VIEW_GAME { return json_given_order_keys(s.game) }
+    if s.live is .Some(l) {
+        if l.value.is_object() { return json_given_order_keys(l.value) }
+    }
+    json_given_order_keys(s.state)
+}
+
+/// Looks up `key` in record `which` without mutating read tracking (`Scope::value`, ER-122).
+/// When `which == VIEW_GAME && key == "state"` and `live` is present, returns `live.value`.
+pub fn ViewScope.value(s: ViewScope, which: u64, key: str) -> Option<std.json.Value> {
+    if which == VIEW_GAME && key == "state" {
+        if s.live is .Some(l) { return .Some(l.value.clone()) }
+    }
+    if which == VIEW_UI {
+        return match s.ui.get_view(key) { .Some(v) => .Some(v.to_owned()), .None => .None }
+    }
+    if which == VIEW_GAME {
+        return match s.game.get_view(key) { .Some(v) => .Some(v.to_owned()), .None => .None }
+    }
+    if s.live is .Some(l) {
+        if l.value.is_object() {
+            return match l.value.get_view(key) { .Some(v) => .Some(v.to_owned()), .None => .None }
+        }
+    }
+    match s.state.get_view(key) { .Some(v) => .Some(v.to_owned()), .None => .None }
+}
+
+/// Gives `game.state` a place of its own when it is an object and `!whole`, without copying
+/// or disturbing `"state"`'s slot in `game` (`Scope::part`, ER-122).
+pub fn ViewScope.part(mut s: ViewScope) -> bool {
+    if s.live is .Some(l) {
+        s.parted = !s.whole && l.value.is_object()
+        return s.parted
+    }
+    if !s.parted && !s.whole {
+        let extracted: Option<std.json.Value> = match s.game.get_view("state") {
+            .Some(v) => if v.is_object() { .Some(v.to_owned()) } else { .None }
+            .None => .None
+        }
+        if extracted is .Some(st) {
+            s.state = move st
+            // Keep `"state"` in `game` at its exact original key slot.
+            s.game = view_json_set_in_place(s.game, "state", .Null)
+            s.parted = true
+        }
+    }
+    s.parted
+}
+
+/// Reads `key` from record `which` and records the lazy dependency in `read[which]`.
+pub fn ViewScope.read_field(mut s: ViewScope, which: u64, key: str) -> Option<std.json.Value> {
+    if which == VIEW_UI {
+        let _ = s.read_ui.insert(key.clone())
+        return s.value(VIEW_UI, key)
+    }
+    if which == VIEW_GAME {
+        let _ = s.read_game.insert(key.clone())
+        if key == "state" {
+            let _ = s.part()
+        }
+        return s.value(VIEW_GAME, key)
+    }
+    let _ = s.read_state.insert(key.clone())
+    s.value(VIEW_STATE, key)
+}
+
+/// Reads a single field `key` of `game.state`, parting state when possible so unread state
+/// fields stay outside the dependency set.
+pub fn ViewScope.read_state_field(mut s: ViewScope, key: str) -> Option<std.json.Value> {
+    let _ = s.read_game.insert("state")
+    let _ = s.part()
+    let _ = s.read_state.insert(key.clone())
+    s.value(VIEW_STATE, key)
+}
+
+/// Marks this view as requiring `game.state` whole (matching `Rules::show_lent`'s `UNREADABLE`
+/// fallback for built-ins like `structuredClone`, ER-122).
+pub fn ViewScope.mark_whole(mut s: ViewScope) {
+    if s.parted && (s.live is .None) {
+        s.game = view_json_set_in_place(s.game, "state", s.state.clone())
+        s.state = std.json.object().finish()
+    }
+    s.whole = true
+    s.parted = false
+}
+
+/// Checks whether a candidate value still matches the pre-handler scope entry in JS enumeration
+/// order without mutating `live` (`Before::same` in `crates/world/src/rules/view.rs`, ER-122).
+pub fn ViewScope.same_as_before(s: ViewScope, which: u64, key: str, candidate: std.json.Value) -> bool {
+    if which == VIEW_GAME && key == "state" && s.parted {
+        let expected = s.keys_of(VIEW_STATE)
+        let actual = json_given_order_keys(candidate)
+        if actual.len() != expected.len() { return false }
+        for i in 0u64..expected.len() {
+            if actual[i] != expected[i] { return false }
+            let k = expected[i]
+            match (s.value(VIEW_STATE, k), candidate.get_view(k)) {
+                (.Some(v), .Some(w)) => if !view_json_same_order(v, w) { return false }
+                _ => return false
+            }
+        }
+        return true
+    }
+    if (which == VIEW_STATE || (which == VIEW_GAME && key == "state")) && (s.live is .Some(l)) {
+        if which == VIEW_GAME {
+            return view_json_same_order(candidate, l.value)
+        }
+        return match l.value.get_view(key) {
+            .Some(v) => view_json_same_order(candidate, v)
+            .None => false
+        }
+    }
+    match s.value(which, key) {
+        .Some(v) => view_json_same_order(candidate, v)
+        .None => false
+    }
+}
+
+/// Finishes the scope, returning `ui`, `game`, and the three read sets. Reinserts parted
+/// `state` back into `game["state"]` ONLY when `live` was `.None` (`Scope::given`, ER-122).
+pub fn ViewScope.given(move s: ViewScope) -> ViewGiven {
+    let game = s.game
+    if s.parted && (s.live is .None) {
+        game = view_json_set_in_place(game, "state", s.state)
+    }
+    ViewGiven {
+        ui: s.ui
+        game
+        read_ui: s.read_ui
+        read_game: s.read_game
+        read_state: s.read_state
+        parted: s.parted
+        whole: s.whole
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests (`-k view -k rules`)
+// ---------------------------------------------------------------------------
+
+priv fn rv_parse(s: str) -> std.json.Value {
+    std.json.Value.parse(s) catch { _ => .Null }
+}
+
+test "rules_view_lent_live_state_keeps_game_key_position_and_slot_on_given" {
+    let ui = rv_parse("{\"focus\":\"btn\"}")
+    // `"state"` stands between `"phase"` and `"hud"` in enumeration order
+    let game = rv_parse("{\"phase\":\"playing\",\"state\":null,\"hud\":{\"hp\":10}}")
+    let live_val = rv_parse("{\"h\":{\"score\":\"ten\"},\"body\":[4,5]}")
+    let live = LentJson.new(7u64, live_val.clone())
+    assert LentJson.shares(live, LentJson.new(7u64, rv_parse("{}")))
+    assert !LentJson.shares(live, LentJson.new(8u64, rv_parse("{}")))
+
+    let sc = ViewScope.enter(move ui, move game, false, .Some(move live))
+    let gkeys = sc.keys_of(VIEW_GAME)
+    assert gkeys.len() == 3u64
+    assert gkeys[0u64] == "phase" && gkeys[1u64] == "state" && gkeys[2u64] == "hud"
+
+    // Reading one field of parted live state tracks only `"state"` and `"h"`
+    let h = sc.read_state_field("h")
+    assert sc.parted
+    assert h is .Some(_)
+    if h is .Some(hv) {
+        assert view_json_same_order(hv, rv_parse("{\"score\":\"ten\"}"))
+    }
+    assert sc.read_game.contains("state")
+    assert sc.read_state.contains("h")
+    assert !sc.read_state.contains("body")
+
+    // `same_as_before` checks parted state in JS enumeration order and rejects reordered keys
+    assert sc.same_as_before(VIEW_GAME, "state", rv_parse("{\"h\":{\"score\":\"ten\"},\"body\":[4,5]}"))
+    assert !sc.same_as_before(VIEW_GAME, "state", rv_parse("{\"body\":[4,5],\"h\":{\"score\":\"ten\"}}"))
+    assert sc.same_as_before(VIEW_STATE, "h", rv_parse("{\"score\":\"ten\"}"))
+
+    // `given()` leaves `game["state"]` untouched (still null) when live state was lent!
+    let out = ViewScope.given(move sc)
+    assert out.game.get_view("state") is .Some(.Null)
+    let out_keys = json_given_order_keys(out.game)
+    assert out_keys[0u64] == "phase" && out_keys[1u64] == "state" && out_keys[2u64] == "hud"
+}
+
+test "rules_view_owned_state_part_and_whole_fallback_preserve_order" {
+    let ui = rv_parse("{}")
+    let game = rv_parse("{\"phase\":\"playing\",\"state\":{\"10\":\"ten\",\"2\":\"two\",\"h\":{\"a\":1,\"b\":2}},\"hud\":{}}")
+    let sc = ViewScope.enter(move ui, move game, false, .None)
+
+    // JS enumeration order puts canonical array indices first, then insertion order
+    assert sc.part()
+    let skeys = sc.keys_of(VIEW_STATE)
+    assert skeys.len() == 3u64
+    assert skeys[0u64] == "2" && skeys[1u64] == "10" && skeys[2u64] == "h"
+
+    // Nested object order mismatch is detected
+    assert !sc.same_as_before(VIEW_STATE, "h", rv_parse("{\"b\":2,\"a\":1}"))
+    assert sc.same_as_before(VIEW_STATE, "h", rv_parse("{\"a\":1,\"b\":2}"))
+
+    // Owned `given()` restores `game["state"]` in place at its original key position
+    let out = ViewScope.given(move sc)
+    let gkeys = json_given_order_keys(out.game)
+    assert gkeys[0u64] == "phase" && gkeys[1u64] == "state" && gkeys[2u64] == "hud"
+    assert out.game.get_view("state") is .Some(.Object { .. })
+
+    // Whole-state fallback (`structuredClone` path) works with both lent and owned non-objects
+    let sc_whole = ViewScope.enter(rv_parse("{}"), rv_parse("{\"state\":null}"), false, .Some(LentJson.new(9u64, rv_parse("[1,{\"a\":1,\"b\":2}]"))))
+    assert !sc_whole.part()
+    sc_whole.mark_whole()
+    assert sc_whole.whole
+    assert sc_whole.same_as_before(VIEW_GAME, "state", rv_parse("[1,{\"a\":1,\"b\":2}]"))
+    assert !sc_whole.same_as_before(VIEW_GAME, "state", rv_parse("[1,{\"b\":2,\"a\":1}]"))
+}

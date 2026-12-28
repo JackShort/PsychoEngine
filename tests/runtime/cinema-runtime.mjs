@@ -197,7 +197,7 @@ async function load(config){
   module??=await WebAssembly.compileStreaming(fetch('player_bg.wasm'))
   const list=read('scenery.json',true)
   const [world,orders,meta,base,runtime]=await Promise.all([
-    read('world.json',true),read('orders.psbc'),list,
+    read('world.json',true),read('orders.venom').catch(()=>read('orders.psbc')),list,
     list.then(text=>foundation('',JSON.parse(text).pages)),init({module_or_path:module})
   ])
   wasm=runtime
@@ -205,8 +205,18 @@ async function load(config){
   scene=JSON.parse(world)
   const graph=JSON.parse(meta)
   levels=active=finishCells=undefined
-  const files=scene.game.play?.levels?.cells?.stream?JSON.parse(await read('manifest.json',true)).files:null
-  g=files?.['navigation.tiles']?Game.with_navigation(world,orders,await read('navigation.tiles')):new Game(world,orders)
+  const manifest=JSON.parse(await read('manifest.json',true))
+  const {files}=manifest
+  g=files['navigation.tiles']?Game.with_navigation(world,orders,await read('navigation.tiles')):new Game(world,orders)
+  // Typed projects ship their program separately from the order table. Bind
+  // exactly the guest authenticated by the worker before replaying tick zero.
+  const guest=manifest.gameWasm??(files['scripts/game.wasm']?'scripts/game.wasm':null)
+  if(guest!==null){
+    if(guest!=='scripts/game.wasm'||!files[guest]?.sha256)throw Error('missing sealed game program')
+    if(typeof player.instantiateGameWasm!=='function'||typeof g.attachGameWasm!=='function')
+      throw Error('rebuild the film player with typed script support')
+    g.attachGameWasm(await player.instantiateGameWasm(await read(guest)))
+  }
   const canvas=new OffscreenCanvas(width,height)
   r=await Renderer.connect(canvas,g,meta,base,false,width,height,1,
     undefined,undefined,undefined,'{"wholeTextures":true}',pipelineBatch())

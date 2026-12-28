@@ -1,0 +1,172 @@
+/// Move a recipe model into the pose seen by a player. A track's transform already
+/// includes the rest transform. All the joint angles that follow it are relative.
+namespace kernel.skin
+
+pub fn solved_turns(bones: [kernel.Bone], input: Map<str, std.json.Value>) -> Map<str, kernel.Quat> fails { kernel.Fault } {
+    let turns: Vec<Option<kernel.Quat>> = [.None for _ in bones]
+    let goals: Vec<Option<kernel.motion.Goal>> = [.None for _ in bones]
+    for i in 0..bones.len() {
+        let name = bones[i].name
+        let .Some(v) = input.get_cloned(name) else { continue }
+        if v is .List { .. } {
+            let degrees = std.json.decode<[f64; 3]>(v.encode()) catch {
+                _ => fail kernel.Fault.new("bad_pose", "Give `$name` three angles in degrees.").with_fix("{\"$name\":[0,0,90]}")
+            }
+            turns[i] = .Some(kernel.motion.bent(degrees))
+        } else {
+            let fields = std.json.decode<kernel.motion.Fields>(v.encode()) catch {
+                _ => fail kernel.Fault.new("bad_pose", "`$name` is a bone. Give three angles, or a place to aim, look or reach at.")
+            }
+            goals[i] = fields.goal()?
+            if goals[i] is .None { fail kernel.Fault.new("bone_goal", "`$name` has no goal.").with_fix("{ aim: [0, 1.5, -2] }") }
+        }
+    }
+    let world: Vec<kernel.Affine> = []
+    let result = Map.new<str, kernel.Quat>()
+    for i in 0..bones.len() {
+        let b = bones[i]
+        let above = if b.parent is .Some(p) { world[p] } else { kernel.Affine.IDENTITY }
+        let offset = b.head - (if b.parent is .Some(p) { bones[p].head } else { DVec3.ZERO })
+        let held = kernel.motion.Held.by(above, offset)
+        match goals[i] {
+            .Some(.Aim { at, roll }) => turns[i] = .Some(kernel.motion.aim(b, at, roll, held))
+            .Some(.Look(at)) => turns[i] = .Some(kernel.motion.look(at, held))
+            .Some(.Reach { .. }) if b.parent is .None => fail kernel.motion.alone(b)
+            _ => {}
+        }
+        for k in 0..bones.len() {
+            if bones[k].parent != .Some(i) { continue }
+            let .Some(.Reach { to, pole, roll }) = goals[k] else { continue }
+            if turns[i] is .Some(_) { fail kernel.motion.taken(b, bones[k]) }
+            let q = kernel.motion.reach(b, bones[k], to, pole, held, true)?
+            turns[i] = .Some(q[0])
+            turns[k] = .Some(q[1].mul(kernel.motion.rolled(DVec3.normalize(bones[k].tail-bones[k].head), roll)))
+        }
+        world.push(above.mul(kernel.Affine.from_rotation_translation(turns[i] ?? kernel.Quat.IDENTITY, offset)))
+        if turns[i] is .Some(t) { result.insert(b.name.clone(), t) }
+    }
+    result
+}
+
+priv fn carry_piece(mut p: kernel.coat.Pelt, piece: u64, m: kernel.Affine) {
+    let n = p.blade.points.len()
+    for k in piece*n..(piece+1)*n {
+        p.points[k] = m.point(p.points[k])
+        p.normals[k] = kernel.normalize_or(m.vector(p.normals[k]), p.normals[k])
+    }
+}
+
+priv fn bend_skin(model: kernel.Model, local: [kernel.Affine]) -> kernel.Model {
+    let out = model.clone()
+    out.eyes = .Some(kernel.eye.places(model))
+    let .Some(s) = model.skeleton else { return out }
+    let skeleton = s.clone()
+    let moves: Vec<kernel.Affine> = []
+    let world: Vec<kernel.Affine> = []
+    for i in 0..s.bones.len() {
+        let b = s.bones[i]
+        let here = if b.parent is .Some(p) { world[p].mul(local[i]) } else { local[i] }
+        world.push(here)
+        let m = here.mul(kernel.Affine.from_translation(-b.head))
+        moves.push(m)
+        skeleton.bones[i].head = m.point(b.head)
+        skeleton.bones[i].tail = m.point(b.tail)
+    }
+    let rest = model.rest()
+    for (i,weights) in s.weights.entries_cloned() {
+        let back = rest[i].inverse()
+        let old = model.parts[i]
+        for k in 0..std.num.min(old.solid.points.len(), weights.len()) {
+            let at = rest[i].point(old.solid.points[k])
+            let sum = DVec3.ZERO
+            for (bone,weight) in weights[k] { sum = sum + moves[bone.to_u64()].point(at)*weight.to_f64() }
+            out.parts[i].solid.points[k] = back.point(sum)
+        }
+        for j in 0..old.pelts.len() {
+            let hung = old.pelts[j].weights(old.solid, weights)
+            for piece in 0..hung.len() {
+                let mat = kernel.Mat3.ZERO
+                let translation = DVec3.ZERO
+                for (bone, weight) in hung[piece] {
+                    let own = moves[bone.to_u64()]
+                    mat = mat.plus(own.matrix.scale(weight.to_f64()))
+                    translation = translation + own.translation*weight.to_f64()
+                }
+                carry_piece(mut out.parts[i].pelts[j], piece, back.mul(kernel.Affine.new(mat,translation)).mul(rest[i]))
+            }
+        }
+    }
+    out.skeleton = .Some(move skeleton)
+    out
+}
+
+pub fn pose(model: kernel.Model, turns: Map<str, kernel.Quat>) -> kernel.Model {
+    let local: Vec<kernel.Affine> = []
+    if model.skeleton is .Some(s) {
+        for b in s.bones {
+            let offset = b.head - (if b.parent is .Some(p) { s.bones[p].head } else { DVec3.ZERO })
+            local.push(kernel.Affine.from_rotation_translation(turns.get(b.name) ?? kernel.Quat.IDENTITY, offset))
+        }
+    }
+    bend_skin(model, local)
+}
+
+pub fn moment(model: kernel.Model, name: str, time: f64) -> kernel.Model fails { kernel.Fault } {
+    let which = for k in 0..model.clips.len() { if model.clips[k].name == name { break k } } else { model.clips.len() }
+    if which == model.clips.len() {
+        let names = [c.name.clone() for c in model.clips]
+        let list = if names.is_empty() { "The model has none." } else { "Clips: ${std.text.join(names, ", ")}." }
+        fail kernel.Fault.new("unknown_clip", "There is no clip `$name`. $list").with_fix("Use the name of a clip in the recipe.")
+    }
+    let clip = model.clips[which]
+    if !(time >= 0.0 && time <= clip.seconds) {
+        fail kernel.Fault.new("clip_time", "Clip `$name` runs from 0 to ${clip.seconds} s, so $time s is outside it.").with_fix("${clip.seconds*0.5}")
+    }
+    let at = |target: kernel.Target, offset: DVec3| -> kernel.Affine {
+        for track in clip.tracks { if track.target == target { return track.at(time) } }
+        kernel.Affine.from_translation(offset)
+    }
+    let local: Vec<kernel.Affine> = []
+    if model.skeleton is .Some(s) {
+        for k in 0..s.bones.len() {
+            let b = s.bones[k]
+            let offset = b.head - (if b.parent is .Some(p) { s.bones[p].head } else { DVec3.ZERO })
+            local.push(at(.Bone(k), offset))
+        }
+    }
+    let out = bend_skin(model, local)
+    let world: Vec<kernel.Affine> = []
+    for i in 0..out.parts.len() {
+        let p = model.parts[i]
+        let above = if p.parent is .Some(k) { world[k] } else { kernel.Affine.IDENTITY }
+        let here = above.mul(at(.Part(i), p.origin))
+        world.push(here)
+        out.parts[i].origin = here.translation - above.translation
+        let turn = kernel.Affine.from_mat3(here.matrix)
+        if turn == kernel.Affine.IDENTITY { continue }
+        if std.f64.abs(turn.matrix.determinant()) < 1.0e-9 {
+            out.parts[i].solid = kernel.Solid.empty()
+            out.parts[i].pelts.clear()
+            continue
+        }
+        out.parts[i].solid.transform(turn)
+        for k in 0..out.parts[i].pelts.len() {
+            for j in 0..out.parts[i].pelts[k].pieces() { carry_piece(mut out.parts[i].pelts[k], j, turn) }
+        }
+        for k in 0..p.colliders.len() {
+            if p.colliders[k].solid is .Some(s) {
+                let solid = s.clone()
+                solid.transform(turn)
+                out.parts[i].colliders[k].solid = .Some(move solid)
+            }
+        }
+        for k in 0..p.sockets.len() { out.parts[i].sockets[k].frame = turn.mul(p.sockets[k].frame) }
+        for k in 0..p.decals.len() { out.parts[i].decals[k].frame = p.decals[k].frame.moved(turn) }
+        if p.joint is .Some(j) {
+            let joint = j.clone()
+            joint.axis = kernel.normalize_or(turn.vector(j.axis), j.axis)
+            out.parts[i].joint = .Some(move joint)
+        }
+    }
+    out
+}

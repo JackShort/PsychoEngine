@@ -1,0 +1,24 @@
+/// The same authored passes run on web and native. Native labels include
+/// the scratch allocation, so a completed old frame survives a resize only
+/// when the pass it actually measured is still installed.
+namespace pe_player_desktop
+
+priv const REQ_SCREEN_TIMINGS: u32 = 0xffff_ff04u32
+
+fn NativeGpuBackend.screen_timings(b: NativeGpuBackend, mut painter: pe_render.Painter) needs { pe.ffi.wgpu.WgpuRaw } {
+    if !b.has_wgpu_native || b.wgpu_ctx == 0u64 || painter.extras.screen.programs is .None { return }
+    // 64 stages, with (bind group, stage, frame, GPU milliseconds) per stage.
+    let bytes = [0u8; 1024]
+    let n = pe.ffi.wgpu.WgpuRaw.take_readback(b.wgpu_ctx, REQ_SCREEN_TIMINGS, mut bytes)
+    if n <= 0i64 || n > 1024i64 || n % 16i64 != 0i64 { return }
+    for i in 0u64..(n.to_u64() / 16u64) {
+        let at = i * 16u64
+        painter.sample_screen_pass(read_le_u32(bytes, at), read_le_u32(bytes, at + 4u64),
+            read_le_u32(bytes, at + 8u64), read_le_f32(bytes, at + 12u64))
+    }
+}
+
+fn ShownScene.screen_timings(mut s: ShownScene, b: NativeGpuBackend) needs { pe.ffi.wgpu.WgpuRaw } {
+    if !s.stage.is_empty() { b.screen_timings(mut s.stage[0u64].painter) }
+    else if !s.painter.is_empty() { b.screen_timings(mut s.painter[0u64]) }
+}

@@ -20,13 +20,47 @@ SIZE = 32
 WIDTH = 64
 GOAL = [24, 0, 9]
 
-SCRIPT = """return {step(f){
-  const h=f.actors.hero,p=h.translation,nav=h.navigation,s=f.level.stream
-  const state={cell:s.focus,live:s.live.length,pending:s.pending.length,rebases:s.rebases,changes:s.changes,
-    origin:s.origin,status:nav?nav.status:'none',long:nav&&nav.longRange?nav.longRange.status:'none'}
-  return {camera:{eye:[p[0]-9,p[1]+6.5,p[2]+11],target:[p[0],p[1]+1,p[2]],fov:55},
-    actors:{hero:{navigate:{to:[4,0,-3],cell:%s,speed:14,acceptance:0.4}}},state,ui:state}
-}}""" % json.dumps(GOAL)
+SCRIPT = r"""@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let actors_c = ci.field("actors") catch { _ => std.json.Cursor.new("{}") }
+    let hero_c = actors_c.field("hero") catch { _ => std.json.Cursor.new("{}") }
+    let tr_c = hero_c.field("translation") catch { _ => std.json.Cursor.new("[0,0,0]") }
+    let c0 = tr_c.index(0u64) catch { _ => std.json.Cursor.new("0") }
+    let c1 = tr_c.index(1u64) catch { _ => std.json.Cursor.new("0") }
+    let c2 = tr_c.index(2u64) catch { _ => std.json.Cursor.new("0") }
+    let px = c0.as_f64() catch { _ => 0.0f64 }
+    let py = c1.as_f64() catch { _ => 0.0f64 }
+    let pz = c2.as_f64() catch { _ => 0.0f64 }
+    let nav_c = hero_c.field("navigation") catch { _ => std.json.Cursor.new("{}") }
+    let nav_status = nav_c.str_or("status", "none") catch { _ => "none" }
+    let long_c = nav_c.field("longRange") catch { _ => std.json.Cursor.new("{}") }
+    let long_status = long_c.str_or("status", "none") catch { _ => "none" }
+    let lvl_c = ci.field("level") catch { _ => std.json.Cursor.new("{}") }
+    let stream_c = lvl_c.field("stream") catch { _ => std.json.Cursor.new("{}") }
+    let cell = stream_c.str_or("focus", "") catch { _ => "" }
+    let live_n = 0i64
+    let live_it = stream_c.field("live") catch { _ => std.json.Cursor.new("[]") }
+    while (live_it.next_elem() catch { _ => .None }) is .Some(_el) {
+        live_n += 1i64
+    }
+    let pending_n = 0i64
+    let pend_it = stream_c.field("pending") catch { _ => std.json.Cursor.new("[]") }
+    while (pend_it.next_elem() catch { _ => .None }) is .Some(_el) {
+        pending_n += 1i64
+    }
+    let rebases = stream_c.i64_or("rebases", 0i64) catch { _ => 0i64 }
+    let changes = stream_c.i64_or("changes", 0i64) catch { _ => 0i64 }
+    let orig_c = stream_c.field("origin") catch { _ => std.json.Cursor.new("[0,0,0]") }
+    let orig_json = std.text.from_utf8_lossy(orig_c.raw() catch { _ => "[0,0,0]" })
+    let ex = px - 9.0f64
+    let ey = py + 6.5f64
+    let ez = pz + 11.0f64
+    let ty = py + 1.0f64
+    let st = "{\"cell\":\"${cell}\",\"live\":${live_n},\"pending\":${pending_n},\"rebases\":${rebases},\"changes\":${changes},\"origin\":${orig_json},\"status\":\"${nav_status}\",\"long\":\"${long_status}\"}"
+    .Ok("{\"camera\":{\"eye\":[${ex},${ey},${ez}],\"target\":[${px},${ty},${pz}],\"fov\":55},\"actors\":{\"hero\":{\"navigate\":{\"to\":[4,0,-3],\"cell\":%s,\"speed\":14,\"acceptance\":0.4}}},\"state\":${st},\"ui\":${st}}")
+}
+""" % json.dumps(GOAL)
 
 
 def author(project):

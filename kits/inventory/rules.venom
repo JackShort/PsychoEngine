@@ -1,6 +1,6 @@
 // Pure-Venom `inventory` kit rules (`kits/inventory/rules.venom`, `caps: []`, `@deterministic`).
-// Items in stacks, slot & weight capacity, equipment slots, reach-checked player requests,
-// and versioned save/restore backed by `blood/packages/pe-kits/src/inventory.blood`.
+// Items, stacks, slot and weight capacity, equipment slots and atomic transfers between declared holders.
+// The catalog is data and the state belongs to the caller. State holds only item IDs and whole numbers.
 
 pub const VERSION: u64 = 1u64
 pub const MAX_ITEMS: u64 = 4096u64
@@ -10,45 +10,833 @@ pub const MAX_EQUIP: u64 = 64u64
 pub const MAX_TAGS: u64 = 64u64
 pub const MAX_STACK: u64 = 100_000_000u64
 pub const MAX_WEIGHT: u64 = 100_000_000u64
+pub const MAX_WHOLE: u64 = 100_000_000u64
 
-@deterministic
-pub fn free_capacity(used_slots: u64, max_slots: u64, current_weight: u64, max_weight: u64, item_stack: u64, item_weight: u64) -> u64 {
-    let by_slots = if max_slots > used_slots { (max_slots - used_slots) * item_stack } else { 0u64 }
-    let by_weight = if max_weight > 0u64 && item_weight > 0u64 {
-        if max_weight > current_weight { (max_weight - current_weight) / item_weight } else { 0u64 }
-    } else {
-        MAX_STACK
+@derive(std.Json)
+pub struct ItemDef {
+    pub stack: u64 = 1u64
+    pub weight: u64 = 0u64
+    pub tags: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct HolderDef {
+    pub slots: u64 = 1u64
+    pub weight: u64 = 0u64
+    pub equip: std.Map<str, Vec<str>> = std.Map.new<str, Vec<str>>()
+    pub start: std.Map<str, u64> = std.Map.new<str, u64>()
+    pub worn: std.Map<str, str> = std.Map.new<str, str>()
+}
+
+@derive(std.Json)
+pub struct Book {
+    pub version: u64 = VERSION
+    pub items: std.Map<str, ItemDef> = std.Map.new<str, ItemDef>()
+    pub holders: std.Map<str, HolderDef> = std.Map.new<str, HolderDef>()
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Stack {
+    pub item: str = ""
+    pub count: u64 = 0u64
+}
+
+@derive(std.Json)
+pub struct HolderState {
+    pub stacks: Vec<Stack> = []
+    pub equip: std.Map<str, str> = std.Map.new<str, str>()
+}
+
+@derive(std.Json)
+pub struct InventoryState {
+    pub version: u64 = VERSION
+    pub holders: std.Map<str, HolderState> = std.Map.new<str, HolderState>()
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Issue {
+    pub code: str = ""
+    pub path: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct InspectResult {
+    pub ok: bool = true
+    pub issues: Vec<Issue> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Space {
+    pub by_slots: u64 = 0u64
+    pub by_weight: u64 = 0u64
+    pub free: u64 = 0u64
+}
+
+@derive(std.Json)
+pub struct Event {
+    pub kind: str = ""
+    pub detail: std.json.Value = std.json.Value.Null
+}
+
+@derive(std.Json)
+pub struct Reply {
+    pub ok: bool = false
+    pub reason: str = ""
+    pub id: str = ""
+    pub holder: str = ""
+    pub from: str = ""
+    pub to: str = ""
+    pub item: str = ""
+    pub slot: str = ""
+    pub previous: str = ""
+    pub added: u64 = 0u64
+    pub removed: u64 = 0u64
+    pub moved: u64 = 0u64
+    pub left: u64 = 0u64
+    pub count: u64 = 0u64
+    pub state: Option<InventoryState> = .None
+    pub events: Vec<Event> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Ratio {
+    pub used: u64 = 0u64
+    pub limit: u64 = 0u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StackView {
+    pub item: str = ""
+    pub count: u64 = 0u64
+    pub stack: u64 = 1u64
+    pub weight: u64 = 0u64
+    pub tags: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EquipView {
+    pub slot: str = ""
+    pub item: str = ""
+    pub accepts: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HolderView {
+    pub holder: str = ""
+    pub slots: Ratio = Ratio {}
+    pub weight: Ratio = Ratio {}
+    pub stacks: Vec<StackView> = []
+    pub equip: Vec<EquipView> = []
+}
+
+@derive(std.Json)
+pub struct Command {
+    pub kind: str = ""
+    pub holder: str = ""
+    pub from: str = ""
+    pub to: str = ""
+    pub item: str = ""
+    pub slot: str = ""
+    pub count: u64 = 1u64
+    pub partial: bool = false
+}
+
+@derive(std.Json)
+pub struct ExerciseResult {
+    pub reply: Reply = Reply {}
+    pub state: InventoryState = InventoryState {}
+}
+
+priv fn fail_reply(reason: str, id: str) -> Reply {
+    Reply { ok: false, reason: reason.clone(), id: id.clone() }
+}
+
+priv fn valid_name(k: str) -> bool {
+    let b: [u8] = k
+    if b.len() == 0u64 || b.len() > 64u64 { return false }
+    let f = b[0u64]
+    let first_ok = (f >= 48u8 && f <= 57u8) || (f >= 65u8 && f <= 90u8) || (f >= 97u8 && f <= 122u8)
+    if !first_ok { return false }
+    for i in 1u64..b.len() {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 46u8 || c == 95u8 || c == 45u8
+        if !ok { return false }
     }
-    if by_slots < by_weight { by_slots } else { by_weight }
+    true
+}
+
+priv fn valid_tags(tags: Vec<str>) -> bool {
+    if tags.len() > MAX_TAGS { return false }
+    for t in tags {
+        if !valid_name(t) { return false }
+    }
+    true
+}
+
+priv fn sorted_keys_items(m: std.Map<str, ItemDef>) -> Vec<str> {
+    let ks = m.keys()
+    ks.sort()
+    ks
+}
+
+priv fn sorted_keys_holders(m: std.Map<str, HolderDef>) -> Vec<str> {
+    let ks = m.keys()
+    ks.sort()
+    ks
+}
+
+priv fn sorted_keys_hstate(m: std.Map<str, HolderState>) -> Vec<str> {
+    let ks = m.keys()
+    ks.sort()
+    ks
+}
+
+priv fn sorted_keys_equip(m: std.Map<str, Vec<str>>) -> Vec<str> {
+    let ks = m.keys()
+    ks.sort()
+    ks
+}
+
+priv fn sorted_keys_u64(m: std.Map<str, u64>) -> Vec<str> {
+    let ks = m.keys()
+    ks.sort()
+    ks
+}
+
+priv fn sorted_keys_str(m: std.Map<str, str>) -> Vec<str> {
+    let ks = m.keys()
+    ks.sort()
+    ks
+}
+
+priv fn same_sorted_keys(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn fits(accepts: Vec<str>, item: ItemDef) -> bool {
+    if accepts.len() == 0u64 { return true }
+    for tag in accepts {
+        for itag in item.tags {
+            if tag == itag { return true }
+        }
+    }
+    false
+}
+
+priv fn make_event(kind: str, detail_json: str) -> Event {
+    let v = std.json.Value.parse(detail_json) catch { _ => std.json.Value.Null }
+    Event { kind: kind.clone(), detail: move v }
+}
+
+priv fn within(book: Book, s: InventoryState, id: str) -> bool {
+    book.holders.contains(id) && s.holders.contains(id)
+}
+
+priv fn empty_state(book: Book) -> InventoryState {
+    let holders = std.Map.new<str, HolderState>()
+    for id in sorted_keys_holders(book.holders) {
+        let .Some(h) = (try book.holders.get(id)).ok() else { continue }
+        let equip = std.Map.new<str, str>()
+        for slot in sorted_keys_equip(h.equip) {
+            let worn_item = (try h.worn.get(slot)).ok() ?? ""
+            let _ = equip.insert(slot.clone(), worn_item)
+        }
+        let _ = holders.insert(id.clone(), HolderState { stacks: [], equip: move equip })
+    }
+    InventoryState { version: VERSION, holders: move holders }
 }
 
 @deterministic
+pub fn inspect(book: Book) -> InspectResult {
+    let issues: Vec<Issue> = []
+    if book.version != VERSION {
+        issues.push(Issue { code: "version", path: "version" })
+        return InspectResult { ok: false, issues: move issues }
+    }
+    let items = sorted_keys_items(book.items)
+    let holders = sorted_keys_holders(book.holders)
+    if items.len() == 0u64 || items.len() > MAX_ITEMS {
+        issues.push(Issue { code: "count", path: "items" })
+    }
+    if holders.len() == 0u64 || holders.len() > MAX_HOLDERS {
+        issues.push(Issue { code: "count", path: "holders" })
+    }
+    for id in items {
+        if !valid_name(id) { issues.push(Issue { code: "identifier", path: id.clone() }) }
+        let .Some(item) = (try book.items.get(id)).ok() else { continue }
+        if item.stack < 1u64 || item.stack > MAX_STACK || item.weight > MAX_WEIGHT {
+            issues.push(Issue { code: "item_bounds", path: id.clone() })
+        }
+        if !valid_tags(item.tags) {
+            issues.push(Issue { code: "tag", path: id.clone() })
+        }
+    }
+    for id in holders {
+        if !valid_name(id) { issues.push(Issue { code: "identifier", path: id.clone() }) }
+        let .Some(h) = (try book.holders.get(id)).ok() else { continue }
+        if h.slots < 1u64 || h.slots > MAX_SLOTS || h.weight > MAX_WHOLE {
+            issues.push(Issue { code: "holder_bounds", path: id.clone() })
+        }
+        let slots = sorted_keys_equip(h.equip)
+        if slots.len() > MAX_EQUIP {
+            issues.push(Issue { code: "count", path: "${id}.equip" })
+        }
+        for slot in slots {
+            let tags = (try h.equip.get(slot)).ok() ?? []
+            if !valid_name(slot) || !valid_tags(tags) {
+                issues.push(Issue { code: "equip", path: "${id}.${slot}" })
+            }
+        }
+        for item in sorted_keys_u64(h.start) {
+            if !book.items.contains(item) {
+                issues.push(Issue { code: "item", path: "${id}.start.${item}" })
+            } else {
+                let qty = (try h.start.get(item)).ok() ?? 0u64
+                if qty == 0u64 || qty > MAX_WHOLE {
+                    issues.push(Issue { code: "quantity", path: "${id}.start.${item}" })
+                }
+            }
+        }
+        for slot in sorted_keys_str(h.worn) {
+            let item_id = (try h.worn.get(slot)).ok() ?? ""
+            if !h.equip.contains(slot) {
+                issues.push(Issue { code: "slot", path: "${id}.worn.${slot}" })
+            } else if !book.items.contains(item_id) {
+                issues.push(Issue { code: "item", path: "${id}.worn.${slot}" })
+            } else {
+                let accepts = (try h.equip.get(slot)).ok() ?? []
+                let .Some(idef) = (try book.items.get(item_id)).ok() else { continue }
+                if valid_tags(accepts) && !fits(accepts, idef) {
+                    issues.push(Issue { code: "unfit", path: "${id}.worn.${slot}" })
+                }
+            }
+        }
+    }
+    if issues.len() == 0u64 {
+        let s = empty_state(book)
+        for id in holders {
+            let .Some(h) = (try book.holders.get(id)).ok() else { continue }
+            for item in sorted_keys_u64(h.start) {
+                let qty = (try h.start.get(item)).ok() ?? 0u64
+                if !add(book, mut s, id, item, qty, false).ok {
+                    issues.push(Issue { code: "start", path: "${id}.start.${item}" })
+                }
+            }
+        }
+        for id in holders {
+            let .Some(h) = (try book.holders.get(id)).ok() else { continue }
+            if h.weight > 0u64 && weight(book, s, id) > h.weight {
+                issues.push(Issue { code: "start", path: "${id}.worn" })
+            }
+        }
+    }
+    InspectResult { ok: issues.len() == 0u64, issues: move issues }
+}
+
+@deterministic
+pub fn initial(book: Book) -> Result<InventoryState, str> {
+    let s = empty_state(book)
+    for id in sorted_keys_holders(book.holders) {
+        let .Some(h) = (try book.holders.get(id)).ok() else { continue }
+        for item in sorted_keys_u64(h.start) {
+            let qty = (try h.start.get(item)).ok() ?? 0u64
+            if !add(book, mut s, id, item, qty, false).ok {
+                return .Err("inventory start does not fit ${id}.${item}")
+            }
+        }
+    }
+    .Ok(move s)
+}
+
+@deterministic
+pub fn schema(book: Book) -> std.json.Value {
+    let items = sorted_keys_items(book.items)
+    let items_json = std.json.encode(items)
+    let with_empty: Vec<str> = [""]
+    for it in items { with_empty.push(it.clone()) }
+    let equip_enum = std.json.encode(with_empty)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":\"object\",\"properties\":{\"holders\":{\"type\":\"object\",\"properties\":{")
+    let hids = sorted_keys_holders(book.holders)
+    for hi in 0u64..hids.len() {
+        if hi > 0u64 { out.push_str(",") }
+        let hid = hids[hi]
+        let .Some(h) = (try book.holders.get(hid)).ok() else { continue }
+        let slots = sorted_keys_equip(h.equip)
+        out.push_str("${std.json.encode(hid)}:{\"type\":\"object\",\"properties\":{\"equip\":{\"type\":\"object\",\"properties\":{")
+        for si in 0u64..slots.len() {
+            if si > 0u64 { out.push_str(",") }
+            out.push_str("${std.json.encode(slots[si])}:{\"type\":\"string\",\"enum\":${equip_enum}}")
+        }
+        out.push_str("},\"required\":${std.json.encode(slots)}},\"stacks\":{\"type\":\"array\",\"maxItems\":${h.slots},\"items\":{\"type\":\"object\",\"properties\":{\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":${MAX_STACK}},\"item\":{\"type\":\"string\",\"enum\":${items_json}}},\"required\":[\"count\",\"item\"]}}},\"required\":[\"equip\",\"stacks\"]}")
+    }
+    out.push_str("},\"required\":${std.json.encode(hids)}},\"version\":{\"type\":\"integer\",\"enum\":[${VERSION}]}},\"required\":[\"holders\",\"version\"]}")
+    std.json.Value.parse(out.into_str_lossy()) catch { _ => std.json.Value.Null }
+}
+
+@deterministic
+pub fn count(book: Book, s: InventoryState, id: str, item: str) -> u64 {
+    if !within(book, s, id) { return 0u64 }
+    let .Some(data) = (try s.holders.get(id)).ok() else { return 0u64 }
+    let n = 0u64
+    for st in data.stacks {
+        if st.item == item { n += st.count }
+    }
+    n
+}
+
+/// Worn items weigh as much as carried ones.
+@deterministic
+pub fn weight(book: Book, s: InventoryState, id: str) -> u64 {
+    if !within(book, s, id) { return 0u64 }
+    let .Some(data) = (try s.holders.get(id)).ok() else { return 0u64 }
+    let n = 0u64
+    for st in data.stacks {
+        let each = match (try book.items.get(st.item)).ok() { .Some(d) => d.weight, .None => 0u64 }
+        n += st.count * each
+    }
+    for slot in sorted_keys_str(data.equip) {
+        let worn_item = (try data.equip.get(slot)).ok() ?? ""
+        if worn_item.len() > 0u64 {
+            let each = match (try book.items.get(worn_item)).ok() { .Some(d) => d.weight, .None => 0u64 }
+            n += each
+        }
+    }
+    n
+}
+
+priv fn slack(stacks: Vec<Stack>, item: str, slots: u64, stack_cap: u64) -> u64 {
+    let free_slots = if slots > stacks.len() { slots - stacks.len() } else { 0u64 }
+    let space = free_slots * stack_cap
+    for st in stacks {
+        if st.item == item && stack_cap > st.count {
+            space += stack_cap - st.count
+        }
+    }
+    space
+}
+
+priv fn calc_space(book: Book, s: InventoryState, id: str, item: str) -> Space {
+    let .Some(def) = (try book.items.get(item)).ok() else { return Space {} }
+    let .Some(h) = (try book.holders.get(id)).ok() else { return Space {} }
+    let .Some(data) = (try s.holders.get(id)).ok() else { return Space {} }
+    let by_slots = slack(data.stacks, item, h.slots, def.stack)
+    let by_weight = if h.weight > 0u64 && def.weight > 0u64 {
+        let cur = weight(book, s, id)
+        if h.weight > cur { (h.weight - cur) / def.weight } else { 0u64 }
+    } else {
+        MAX_WHOLE
+    }
+    let free = if by_slots < by_weight { by_slots } else { by_weight }
+    Space { by_slots, by_weight, free }
+}
+
+@deterministic
+pub fn room(book: Book, s: InventoryState, id: str, item: str) -> u64 {
+    if !within(book, s, id) || !book.items.contains(item) { return 0u64 }
+    calc_space(book, s, id, item).free
+}
+
+priv fn put_stacks(mut stacks: Vec<Stack>, item: str, amount: u64, stack_cap: u64) {
+    let n = amount
+    for i in 0u64..stacks.len() {
+        if n == 0u64 { break }
+        if stacks[i].item != item || stacks[i].count >= stack_cap { continue }
+        let avail = stack_cap - stacks[i].count
+        let part = if n < avail { n } else { avail }
+        stacks[i].count += part
+        n -= part
+    }
+    while n > 0u64 {
+        let part = if n < stack_cap { n } else { stack_cap }
+        stacks.push(Stack { item: item.clone(), count: part })
+        n -= part
+    }
+}
+
+/// Take from the newest stack first so that at most one stack stays partial.
+priv fn take_stacks(mut stacks: Vec<Stack>, item: str, amount: u64) {
+    let n = amount
+    let i = stacks.len()
+    while i > 0u64 && n > 0u64 {
+        i -= 1u64
+        if stacks[i].item != item { continue }
+        let part = if n < stacks[i].count { n } else { stacks[i].count }
+        stacks[i].count -= part
+        n -= part
+    }
+    let kept: Vec<Stack> = []
+    for st in stacks {
+        if st.count > 0u64 { kept.push(st.clone()) }
+    }
+    stacks = move kept
+}
+
+priv fn changed_event(book: Book, s: InventoryState, id: str, item: str, delta: i64) -> Event {
+    let cnt = count(book, s, id, item)
+    make_event(
+        "inventory.changed",
+        "{\"count\":${cnt},\"delta\":${delta},\"holder\":${std.json.encode(id)},\"item\":${std.json.encode(item)}}",
+    )
+}
+
+priv fn worn_event(id: str, slot: str, item: str, previous: str) -> Event {
+    make_event(
+        "inventory.equipped",
+        "{\"holder\":${std.json.encode(id)},\"item\":${std.json.encode(item)},\"previous\":${std.json.encode(previous)},\"slot\":${std.json.encode(slot)}}",
+    )
+}
+
+priv fn check_known(book: Book, s: InventoryState, id: str, item: str, n: u64) -> Option<Reply> {
+    if !within(book, s, id) { return .Some(fail_reply("holder", id)) }
+    if !book.items.contains(item) { return .Some(fail_reply("item", item)) }
+    if n == 0u64 || n > MAX_WHOLE { return .Some(fail_reply("quantity", item)) }
+    .None
+}
+
+@deterministic
+pub fn add(book: Book, mut s: InventoryState, id: str, item: str, n: u64, partial: bool) -> Reply {
+    if check_known(book, s, id, item, n) is .Some(bad) { return bad }
+    let fit = calc_space(book, s, id, item)
+    let added = if partial { if n < fit.free { n } else { fit.free } } else { n }
+    if fit.free < added || added == 0u64 {
+        let why = if fit.by_slots < n { "capacity" } else { "weight" }
+        return fail_reply(why, item)
+    }
+    let .Some(def) = (try book.items.get(item)).ok() else { return fail_reply("item", item) }
+    let .Some(data) = (try s.holders.get(id)).ok() else { return fail_reply("holder", id) }
+    put_stacks(mut data.stacks, item, added, def.stack)
+    let _ = s.holders.insert(id.clone(), move data)
+    let ev = changed_event(book, s, id, item, added.to_i64())
+    Reply {
+        ok: true
+        holder: id.clone()
+        item: item.clone()
+        added
+        left: n - added
+        count: count(book, s, id, item)
+        events: [move ev]
+    }
+}
+
+@deterministic
+pub fn remove(book: Book, mut s: InventoryState, id: str, item: str, n: u64) -> Reply {
+    if check_known(book, s, id, item, n) is .Some(bad) { return bad }
+    if count(book, s, id, item) < n { return fail_reply("insufficient", item) }
+    let .Some(data) = (try s.holders.get(id)).ok() else { return fail_reply("holder", id) }
+    take_stacks(mut data.stacks, item, n)
+    let _ = s.holders.insert(id.clone(), move data)
+    let ev = changed_event(book, s, id, item, -(n.to_i64()))
+    Reply {
+        ok: true
+        holder: id.clone()
+        item: item.clone()
+        removed: n
+        count: count(book, s, id, item)
+        events: [move ev]
+    }
+}
+
+/// Atomic transfer: both sides change or neither does.
+@deterministic
+pub fn transfer(book: Book, mut s: InventoryState, from_id: str, to_id: str, item: str, n: u64) -> Reply {
+    if check_known(book, s, from_id, item, n) is .Some(bad) { return bad }
+    if check_known(book, s, to_id, item, n) is .Some(bad) { return bad }
+    if from_id == to_id { return fail_reply("same", from_id) }
+    if count(book, s, from_id, item) < n { return fail_reply("insufficient", item) }
+    let fit = calc_space(book, s, to_id, item)
+    if fit.free < n {
+        let why = if fit.by_slots < n { "capacity" } else { "weight" }
+        return fail_reply(why, item)
+    }
+    let .Some(def) = (try book.items.get(item)).ok() else { return fail_reply("item", item) }
+    let .Some(src) = (try s.holders.get(from_id)).ok() else { return fail_reply("holder", from_id) }
+    let .Some(dst) = (try s.holders.get(to_id)).ok() else { return fail_reply("holder", to_id) }
+    take_stacks(mut src.stacks, item, n)
+    put_stacks(mut dst.stacks, item, n, def.stack)
+    let _ = s.holders.insert(from_id.clone(), move src)
+    let _ = s.holders.insert(to_id.clone(), move dst)
+    let ev1 = changed_event(book, s, from_id, item, -(n.to_i64()))
+    let ev2 = changed_event(book, s, to_id, item, n.to_i64())
+    Reply {
+        ok: true
+        from: from_id.clone()
+        to: to_id.clone()
+        item: item.clone()
+        moved: n
+        events: [move ev1, move ev2]
+    }
+}
+
+@deterministic
+pub fn equip(book: Book, mut s: InventoryState, id: str, slot: str, item: str) -> Reply {
+    if !within(book, s, id) { return fail_reply("holder", id) }
+    let .Some(h) = (try book.holders.get(id)).ok() else { return fail_reply("holder", id) }
+    let .Some(accepts) = (try h.equip.get(slot)).ok() else { return fail_reply("slot", slot) }
+    let .Some(def) = (try book.items.get(item)).ok() else { return fail_reply("item", item) }
+    if !fits(accepts, def) { return fail_reply("unfit", item) }
+    let .Some(data) = (try s.holders.get(id)).ok() else { return fail_reply("holder", id) }
+    let previous = (try data.equip.get(slot)).ok() ?? ""
+    if previous == item { return fail_reply("equipped", item) }
+    if count(book, s, id, item) < 1u64 { return fail_reply("insufficient", item) }
+    let draft_stacks = data.stacks.clone()
+    take_stacks(mut draft_stacks, item, 1u64)
+    if previous.len() > 0u64 {
+        let prev_stack = match (try book.items.get(previous)).ok() { .Some(d) => d.stack, .None => 1u64 }
+        if slack(draft_stacks, previous, h.slots, prev_stack) < 1u64 {
+            return fail_reply("capacity", previous)
+        }
+        put_stacks(mut draft_stacks, previous, 1u64, prev_stack)
+    }
+    data.stacks = move draft_stacks
+    let _ = data.equip.insert(slot.clone(), item.clone())
+    let _ = s.holders.insert(id.clone(), move data)
+    let events: Vec<Event> = [
+        worn_event(id, slot, item, previous),
+        changed_event(book, s, id, item, -1i64),
+    ]
+    if previous.len() > 0u64 {
+        events.push(changed_event(book, s, id, previous, 1i64))
+    }
+    Reply {
+        ok: true
+        holder: id.clone()
+        slot: slot.clone()
+        item: item.clone()
+        previous: previous.clone()
+        events: move events
+    }
+}
+
+@deterministic
+pub fn unequip(book: Book, mut s: InventoryState, id: str, slot: str) -> Reply {
+    if !within(book, s, id) { return fail_reply("holder", id) }
+    let .Some(h) = (try book.holders.get(id)).ok() else { return fail_reply("holder", id) }
+    if !h.equip.contains(slot) { return fail_reply("slot", slot) }
+    let .Some(data) = (try s.holders.get(id)).ok() else { return fail_reply("holder", id) }
+    let previous = (try data.equip.get(slot)).ok() ?? ""
+    if previous.len() == 0u64 { return fail_reply("empty", slot) }
+    let prev_stack = match (try book.items.get(previous)).ok() { .Some(d) => d.stack, .None => 1u64 }
+    if slack(data.stacks, previous, h.slots, prev_stack) < 1u64 {
+        return fail_reply("capacity", previous)
+    }
+    put_stacks(mut data.stacks, previous, 1u64, prev_stack)
+    let _ = data.equip.insert(slot.clone(), "")
+    let _ = s.holders.insert(id.clone(), move data)
+    let ev1 = worn_event(id, slot, "", previous)
+    let ev2 = changed_event(book, s, id, previous, 1i64)
+    Reply {
+        ok: true
+        holder: id.clone()
+        slot: slot.clone()
+        item: ""
+        previous: previous.clone()
+        events: [move ev1, move ev2]
+    }
+}
+
+@deterministic
+pub fn view(book: Book, s: InventoryState, id: str) -> Option<HolderView> {
+    if !within(book, s, id) { return .None }
+    let .Some(h) = (try book.holders.get(id)).ok() else { return .None }
+    let .Some(data) = (try s.holders.get(id)).ok() else { return .None }
+    let stacks: Vec<StackView> = []
+    for st in data.stacks {
+        let def = (try book.items.get(st.item)).ok() ?? ItemDef {}
+        stacks.push(StackView {
+            item: st.item.clone()
+            count: st.count
+            stack: def.stack
+            weight: def.weight
+            tags: def.tags.clone()
+        })
+    }
+    let eq: Vec<EquipView> = []
+    for slot in sorted_keys_equip(h.equip) {
+        let accepts = (try h.equip.get(slot)).ok() ?? []
+        let worn_item = (try data.equip.get(slot)).ok() ?? ""
+        eq.push(EquipView { slot: slot.clone(), item: worn_item, accepts: move accepts })
+    }
+    .Some(HolderView {
+        holder: id.clone()
+        slots: Ratio { used: data.stacks.len(), limit: h.slots }
+        weight: Ratio { used: weight(book, s, id), limit: h.weight }
+        stacks: move stacks
+        equip: move eq
+    })
+}
+
+@deterministic
+pub fn command(book: Book, mut s: InventoryState, cmd: Command) -> Reply {
+    if cmd.kind == "add" { return add(book, mut s, cmd.holder, cmd.item, cmd.count, cmd.partial) }
+    if cmd.kind == "remove" { return remove(book, mut s, cmd.holder, cmd.item, cmd.count) }
+    if cmd.kind == "transfer" { return transfer(book, mut s, cmd.from, cmd.to, cmd.item, cmd.count) }
+    if cmd.kind == "equip" { return equip(book, mut s, cmd.holder, cmd.slot, cmd.item) }
+    if cmd.kind == "unequip" { return unequip(book, mut s, cmd.holder, cmd.slot) }
+    fail_reply("command", cmd.kind)
+}
+
+/// A player may rearrange what is within reach, never create or destroy items.
+@deterministic
+pub fn request(book: Book, mut s: InventoryState, cmd: Command, reach: Vec<str>) -> Reply {
+    if cmd.kind != "transfer" && cmd.kind != "equip" && cmd.kind != "unequip" {
+        return fail_reply("command", cmd.kind)
+    }
+    if cmd.kind == "transfer" {
+        if !reach.contains(cmd.from) { return fail_reply("reach", cmd.from) }
+        if !reach.contains(cmd.to) { return fail_reply("reach", cmd.to) }
+    } else {
+        if !reach.contains(cmd.holder) { return fail_reply("reach", cmd.holder) }
+    }
+    command(book, mut s, cmd)
+}
+
+@deterministic
+pub fn exercise(book: Book, mut s: InventoryState, cmd: Command) -> ExerciseResult {
+    let reply = command(book, mut s, cmd)
+    ExerciseResult { reply: move reply, state: s.clone() }
+}
+
+/// Reject any state the catalog could not have produced.
+@deterministic
+pub fn check(book: Book, s: InventoryState) -> Reply {
+    if s.version != VERSION { return fail_reply("state", "") }
+    let ids = sorted_keys_holders(book.holders)
+    if !same_sorted_keys(sorted_keys_hstate(s.holders), ids) {
+        return fail_reply("holder", "")
+    }
+    for id in ids {
+        let .Some(h) = (try book.holders.get(id)).ok() else { return fail_reply("holder", id) }
+        let .Some(data) = (try s.holders.get(id)).ok() else { return fail_reply("holder", id) }
+        if data.stacks.len() > h.slots { return fail_reply("capacity", id) }
+        for st in data.stacks {
+            let .Some(def) = (try book.items.get(st.item)).ok() else { return fail_reply("item", st.item) }
+            if st.count == 0u64 || st.count > def.stack || st.count > MAX_WHOLE {
+                return fail_reply("quantity", st.item)
+            }
+        }
+        let expected_slots = sorted_keys_equip(h.equip)
+        if !same_sorted_keys(sorted_keys_str(data.equip), expected_slots) {
+            return fail_reply("slot", id)
+        }
+        for slot in expected_slots {
+            let item = (try data.equip.get(slot)).ok() ?? ""
+            if item.len() == 0u64 { continue }
+            let .Some(def) = (try book.items.get(item)).ok() else { return fail_reply("item", item) }
+            let accepts = (try h.equip.get(slot)).ok() ?? []
+            if !fits(accepts, def) { return fail_reply("unfit", item) }
+        }
+        if h.weight > 0u64 && weight(book, s, id) > h.weight {
+            return fail_reply("weight", id)
+        }
+    }
+    Reply { ok: true }
+}
+
+@deterministic
+pub fn save(s: InventoryState) -> saves_slots.Section {
+    let data = std.json.Value.parse(std.json.encode(s)) catch { _ => std.json.Value.Null }
+    saves_slots.Section { version: VERSION, data: move data }
+}
+
+@deterministic
+pub fn contract() -> saves_slots.SectionContract {
+    saves_slots.SectionContract { version: .Some(VERSION), optional: false, migrations: [] }
+}
+
+@deterministic
+pub fn restore(book: Book, section: saves_slots.Section) -> Reply {
+    let r = saves_slots.upgrade(section, contract())
+    if !r.ok { return fail_reply(r.reason, r.id) }
+    let decoded = match try std.json.decode<InventoryState>(std.json.encode(r.data)) {
+        .Ok(st) => move st
+        .Err(_) => return fail_reply("state", "")
+    }
+    let checked = check(book, decoded)
+    if !checked.ok { return checked }
+    let holders = std.Map.new<str, HolderState>()
+    for id in sorted_keys_holders(book.holders) {
+        let .Some(data) = (try decoded.holders.get(id)).ok() else { return fail_reply("holder", id) }
+        let equip = std.Map.new<str, str>()
+        for slot in sorted_keys_str(data.equip) {
+            let _ = equip.insert(slot.clone(), (try data.equip.get(slot)).ok() ?? "")
+        }
+        let stacks: Vec<Stack> = []
+        for st in data.stacks {
+            stacks.push(Stack { item: st.item.clone(), count: st.count })
+        }
+        let _ = holders.insert(id.clone(), HolderState { stacks: move stacks, equip: move equip })
+    }
+    let restored = InventoryState { version: VERSION, holders: move holders }
+    let ev = make_event("inventory.restored", "{\"holders\":${restored.holders.len()}}")
+    Reply { ok: true, state: .Some(move restored), events: [move ev] }
+}
+
+pub fn publish(mut f: pe.Frame, events: Vec<Event>) {
+    for e in events {
+        f.event(e.kind, e.detail)
+        f.emit(e.kind, e.detail)
+    }
+}
+
+/// Direct JSON-driven entrypoint executing real inventory operations on caller-owned state.
+@deterministic
 pub fn step(state: str, input: str) -> Result<str, str> {
-    let cs = std.json.Cursor.new(state)
-    let ci = std.json.Cursor.new(input)
-
-    let kind = ci.str_or("kind", "view") catch { _ => "view" }
-    let holder = ci.str_or("holder", "hero") catch { _ => "hero" }
-    let item = ci.str_or("item", "herb") catch { _ => "herb" }
-    let count = ci.u64_or("count", 1u64) catch { _ => 1u64 }
-    let carried = cs.u64_or("carried", 0u64) catch { _ => 0u64 }
-    let slot_limit = cs.u64_or("slotLimit", 8u64) catch { _ => 8u64 }
-    let weight_limit = cs.u64_or("weightLimit", 100u64) catch { _ => 100u64 }
-
-    if kind == "add" {
-        let free = free_capacity(carried, slot_limit, carried, weight_limit, 10u64, 1u64)
-        if count == 0u64 || count > free {
-            return .Ok("{\"ok\":false,\"reason\":\"capacity\",\"id\":\"${item}\"}")
-        }
-        let next = carried + count
-        return .Ok("{\"ok\":true,\"holder\":\"${holder}\",\"item\":\"${item}\",\"added\":${count},\"count\":${next},\"events\":[{\"kind\":\"inventory.changed\",\"detail\":{\"holder\":\"${holder}\",\"item\":\"${item}\",\"delta\":${count},\"count\":${next}}}],\"state\":{\"version\":${VERSION},\"carried\":${next},\"slotLimit\":${slot_limit},\"weightLimit\":${weight_limit}}}")
+    let req = std.json.Value.parse(input) catch { _ => return .Err("invalid input JSON") }
+    let .Some(book_v) = req.get_view("book") else { return .Err("missing book") }
+    let book = match try std.json.decode<Book>(std.json.encode(book_v.to_owned())) {
+        .Ok(b) => move b
+        .Err(e) => return .Err("invalid book: ${e.format()}")
     }
-    if kind == "remove" {
-        if count == 0u64 || count > carried {
-            return .Ok("{\"ok\":false,\"reason\":\"insufficient\",\"id\":\"${item}\"}")
-        }
-        let next = carried - count
-        return .Ok("{\"ok\":true,\"holder\":\"${holder}\",\"item\":\"${item}\",\"removed\":${count},\"count\":${next},\"events\":[{\"kind\":\"inventory.changed\",\"detail\":{\"holder\":\"${holder}\",\"item\":\"${item}\",\"delta\":-${count},\"count\":${next}}}],\"state\":{\"version\":${VERSION},\"carried\":${next},\"slotLimit\":${slot_limit},\"weightLimit\":${weight_limit}}}")
+    let kind = match req.get_view("kind") { .Some(v) => v.as_str() ?? "view", .None => "view" }
+    if kind == "inspect" {
+        return .Ok(std.json.encode(inspect(book)))
     }
-    .Ok("{\"ok\":true,\"kit\":\"inventory\",\"version\":${VERSION},\"bounds\":{\"items\":${MAX_ITEMS},\"holders\":${MAX_HOLDERS},\"slots\":${MAX_SLOTS},\"equip\":${MAX_EQUIP},\"tags\":${MAX_TAGS},\"stack\":${MAX_STACK},\"weight\":${MAX_WEIGHT}},\"exports\":[\"VERSION\",\"inspect\",\"initial\",\"schema\",\"count\",\"weight\",\"room\",\"add\",\"remove\",\"transfer\",\"equip\",\"unequip\",\"view\",\"command\",\"request\",\"exercise\",\"check\",\"save\",\"contract\",\"restore\",\"publish\"]}")
+    if kind == "initial" {
+        let init_s = initial(book)?
+        return .Ok("{\"ok\":true,\"state\":${std.json.encode(init_s)}}")
+    }
+    if kind == "schema" {
+        return .Ok(std.json.encode(schema(book)))
+    }
+    let inv = if state.trim().len() == 0u64 || state.trim() == "{}" {
+        initial(book)?
+    } else {
+        match try std.json.decode<InventoryState>(state) {
+            .Ok(s) => move s
+            .Err(_) => initial(book)?
+        }
+    }
+    if kind == "view" {
+        let holder = match req.get_view("holder") { .Some(v) => v.as_str() ?? "", .None => "" }
+        return .Ok("{\"ok\":true,\"view\":${std.json.encode(view(book, inv, holder))},\"state\":${std.json.encode(inv)}}")
+    }
+    if kind == "check" {
+        return .Ok(std.json.encode(check(book, inv)))
+    }
+    let cmd = Command {
+        kind: kind.clone()
+        holder: match req.get_view("holder") { .Some(v) => v.as_str() ?? "", .None => "" }
+        from: match req.get_view("from") { .Some(v) => v.as_str() ?? "", .None => "" }
+        to: match req.get_view("to") { .Some(v) => v.as_str() ?? "", .None => "" }
+        item: match req.get_view("item") { .Some(v) => v.as_str() ?? "", .None => "" }
+        slot: match req.get_view("slot") { .Some(v) => v.as_str() ?? "", .None => "" }
+        count: match req.get_view("count") { .Some(v) => v.as_u64() ?? 1u64, .None => 1u64 }
+        partial: match req.get_view("partial") { .Some(v) => v.as_bool() ?? false, .None => false }
+    }
+    let reply = match req.get_view("reach") {
+        .Some(rv) => {
+            let reach = (try std.json.decode<Vec<str>>(std.json.encode(rv.to_owned()))).ok() ?? []
+            request(book, mut inv, cmd, reach)
+        }
+        .None => command(book, mut inv, cmd)
+    }
+    .Ok("{\"reply\":${std.json.encode(reply)},\"state\":${std.json.encode(inv)}}")
 }

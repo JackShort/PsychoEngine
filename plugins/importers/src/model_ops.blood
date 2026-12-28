@@ -1,0 +1,3699 @@
+/// Real `art.ModelFile` (`VMD1`) cooking, `world.Rig` pose + morph + skinning evaluation,
+/// `models.prepare` (clip authoring, retargeting, morph stripping, QEM LOD regeneration,
+/// procedural geometry), `models.inspect`, `models.pose`, `models.compatibility`, and
+/// `models.replace` — 100% pure Blood, zero `unsafe`, zero FFI, wasm32-clean.
+namespace pe_importers
+
+// ============================================================================
+// 1. Public Cooked `VMD1` Output & `import_model_asset` Entry Point
+// ============================================================================
+
+pub struct CookedModelOutput {
+    pub vmd1_bytes: Vec<u8>
+    pub digest: str
+    pub report_json: str
+    pub model_file: art.ModelFile
+}
+
+/// Top-level public API for `packages/engine` (`asset.import`) and `ImportersAuthorPlugin`:
+/// imports any supported 3D format (GLB, glTF + Draco/Meshopt/Quantization, FBX Binary/ASCII,
+/// USDA/USDC/USDZ, OBJ, STL, PLY, ZIP), cooks a validated `art.ModelFile` (`VMD1`) with real
+/// `world.Rig`, dual-LOD QEM simplification, and 12-byte `art.MorphDelta`s, and returns its
+/// bytes, BLAKE3 digest, and canonical `origin/main` JSON report.
+pub fn import_model_asset(
+    file: str,
+    bytes: [u8],
+    settings_json: str,
+) -> CookedModelOutput fails { ImportError } {
+    let scene = import_scene_auto(file, bytes, .None, ImportLimits.default(), PureFallbackCodecSeam {})?
+    cook_scene_to_model_file(move scene, settings_json)?
+}
+
+// ============================================================================
+// 2. JSON Helpers for Model Reports & Settings
+// ============================================================================
+
+priv fn mo_f32_clean(v: f32) -> f32 {
+    if !std.f32.is_finite(v) { return 0.0f32 }
+    if v == 0.0f32 { 0.0f32 } else { v }
+}
+
+priv fn mo_f32_json(v: f32) -> std.json.Value {
+    let s = pe_codec.fmt_f32_shortest(mo_f32_clean(v))
+    std.json.Value.parse(s) catch { _ => .Null }
+}
+
+priv fn mo_vec3_json(v: [f32; 3]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    items.push(mo_f32_json(v[0u64]))
+    items.push(mo_f32_json(v[1u64]))
+    items.push(mo_f32_json(v[2u64]))
+    j_list(move items)
+}
+
+priv fn mo_json_f32(v: std.json.Value, key: str, def: f32) -> f32 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_f64() is .Some(f) { return f.to_f32() }
+        if x.as_i64() is .Some(i) { return i.to_f32() }
+    }
+    def
+}
+
+priv fn mo_json_u64(v: std.json.Value, key: str, def: u64) -> u64 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_u64() is .Some(u) { return u }
+        if x.as_i64() is .Some(i) { if i >= 0i64 { return i.to_u64() } }
+        if x.as_f64() is .Some(f) { if f >= 0.0f64 { return f.to_u64() } }
+    }
+    def
+}
+
+priv fn mo_json_bool(v: std.json.Value, key: str, def: bool) -> bool {
+    if v.get_view(key) is .Some(x) {
+        if x.as_bool() is .Some(b) { return b }
+    }
+    def
+}
+
+priv fn mo_json_str(v: std.json.Value, key: str, def: str) -> str {
+    if v.get_view(key) is .Some(x) {
+        if x.as_str() is .Some(s) { return "${s}" }
+    }
+    "${def}"
+}
+
+priv fn mo_json_opt_str(v: std.json.Value, key: str) -> Option<str> fails { pe_plugin.PluginError } {
+    let .Some(x) = v.get_view(key) else { return .None }
+    if x is .Null { return .None }
+    if x.as_str() is .Some(s) { return .Some("${s}") }
+    fail pe_plugin.refused("invalid_request", "${key} must be a string", "{}")
+}
+
+priv fn mo_json_opt_i64(v: std.json.Value, key: str) -> Option<i64> fails { pe_plugin.PluginError } {
+    let .Some(x) = v.get_view(key) else { return .None }
+    if x is .Null { return .None }
+    if x.as_i64() is .Some(i) { return .Some(i) }
+    if x.as_u64() is .Some(u) { return .Some(u.to_i64()) }
+    if x.as_f64() is .Some(f) {
+        if std.f64.is_finite(f) && std.f64.trunc(f) == f { return .Some(f.to_i64()) }
+    }
+    fail pe_plugin.refused("invalid_request", "${key} must be an integer", "{}")
+}
+
+priv fn mo_val_f32(x: std.json.Value, def: f32) -> f32 {
+    if x.as_f64() is .Some(f) { return f.to_f32() }
+    if x.as_i64() is .Some(i) { return i.to_f32() }
+    def
+}
+
+// ============================================================================
+// 2b. Direct Fast JSON Writer & Exact `meshId` / `rigId` Identity Hashing
+// ============================================================================
+
+pub struct MoJson {
+    pub buf: std.bytes.Bytes
+    /// A JSON value constructed from f32 promotes its components to f64.
+    pub promoted: bool = false
+}
+
+pub fn MoJson.with_capacity(cap: u64) -> MoJson {
+    MoJson { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+pub fn MoJson.len(j: MoJson) -> u64 { j.buf.len() }
+pub fn MoJson.into_str(j: MoJson) -> str { std.text.from_utf8_lossy(j.buf.view_of()) }
+pub fn MoJson.raw(mut j: MoJson, s: str) { j.buf.push_str(s) }
+pub fn MoJson.byte(mut j: MoJson, b: u8) { j.buf.push_byte(b) }
+pub fn MoJson.u64_val(mut j: MoJson, v: u64) { j.buf.push_u64(v) }
+pub fn MoJson.i64_val(mut j: MoJson, v: i64) { j.buf.push_i64(v) }
+pub fn MoJson.bool_val(mut j: MoJson, v: bool) { j.buf.push_str(if v { "true" } else { "false" }) }
+
+pub fn MoJson.str_val(mut j: MoJson, s: str) {
+    let opt = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut j.buf, s, opt)
+}
+
+pub fn MoJson.f32_val(mut j: MoJson, v: f32) {
+    if j.promoted { j.buf.push_str(pe_codec.fmt_f64_json(v.to_f64())) }
+    else { j.buf.push_str(pe_codec.fmt_f32_shortest(mo_f32_clean(v))) }
+}
+
+pub fn MoJson.opt_u64_val(mut j: MoJson, v: Option<u64>) {
+    match v {
+        .Some(n) => j.buf.push_u64(n)
+        .None => j.buf.push_str("null")
+    }
+}
+
+pub fn MoJson.opt_u32_val(mut j: MoJson, v: Option<u32>) {
+    match v {
+        .Some(n) => j.buf.push_u64(n.to_u64())
+        .None => j.buf.push_str("null")
+    }
+}
+
+pub fn MoJson.f32_slice(mut j: MoJson, xs: [f32]) {
+    j.byte(91u8)
+    for i in 0u64..xs.len() {
+        if i > 0u64 { j.byte(44u8) }
+        j.f32_val(xs[i])
+    }
+    j.byte(93u8)
+}
+
+pub fn MoJson.u8_4(mut j: MoJson, xs: [u8; 4]) {
+    j.byte(91u8)
+    for i in 0u64..4u64 {
+        if i > 0u64 { j.byte(44u8) }
+        j.u64_val(xs[i].to_u64())
+    }
+    j.byte(93u8)
+}
+
+pub fn MoJson.i8_4(mut j: MoJson, xs: [i8; 4]) {
+    j.byte(91u8)
+    for i in 0u64..4u64 {
+        if i > 0u64 { j.byte(44u8) }
+        j.i64_val(xs[i].to_i64())
+    }
+    j.byte(93u8)
+}
+
+pub fn MoJson.u16_4(mut j: MoJson, xs: [u16; 4]) {
+    j.byte(91u8)
+    for i in 0u64..4u64 {
+        if i > 0u64 { j.byte(44u8) }
+        j.u64_val(xs[i].to_u64())
+    }
+    j.byte(93u8)
+}
+
+pub fn MoJson.u32_3(mut j: MoJson, xs: [u32; 3]) {
+    j.byte(91u8)
+    for i in 0u64..3u64 {
+        if i > 0u64 { j.byte(44u8) }
+        j.u64_val(xs[i].to_u64())
+    }
+    j.byte(93u8)
+}
+
+pub fn MoJson.u64_4(mut j: MoJson, xs: [u64; 4]) {
+    j.byte(91u8)
+    for i in 0u64..4u64 {
+        if i > 0u64 { j.byte(44u8) }
+        j.u64_val(xs[i])
+    }
+    j.byte(93u8)
+}
+
+pub fn MoJson.finish_obj(mut j: MoJson, f: art.Finish) {
+    j.raw("{\"color\":"); j.f32_slice(f.color)
+    j.raw(",\"roughness\":"); j.f32_val(f.roughness)
+    j.raw(",\"metallic\":"); j.f32_val(f.metallic)
+    if f.shading is .Some(s) { j.raw(",\"shading\":"); j.raw(s.to_json()) }
+    j.raw(",\"glow\":"); j.f32_slice(f.glow)
+    j.raw(",\"texture\":"); j.opt_u32_val(f.texture)
+    j.raw(",\"emissiveMap\":"); j.opt_u32_val(f.emissive_map)
+    if f.relief_map is .Some(rm) { j.raw(",\"reliefMap\":"); j.u64_val(rm.to_u64()) }
+    if f.height != 0.0f32 { j.raw(",\"height\":"); j.f32_val(f.height) }
+    if f.layer_map is .Some(lm) { j.raw(",\"layerMap\":"); j.u64_val(lm.to_u64()) }
+    if f.layer_edge != [0.0f32; 2] { j.raw(",\"layerEdge\":"); j.f32_slice(f.layer_edge) }
+    if f.stretched_map is .Some(sm) { j.raw(",\"stretchedMap\":"); j.u64_val(sm.to_u64()) }
+    if f.compressed_map is .Some(cm) { j.raw(",\"compressedMap\":"); j.u64_val(cm.to_u64()) }
+    if f.emissive_average is .Some(ea) { j.raw(",\"emissiveAverage\":"); j.f32_slice(ea) }
+    j.raw(",\"cutoff\":"); j.f32_val(f.cutoff)
+    j.raw(",\"blend\":"); j.bool_val(f.blend)
+    j.raw(",\"repeat\":"); j.f32_val(f.repeat)
+    j.raw(",\"average\":"); j.f32_slice(f.average)
+    if f.wind is .Some(w) {
+        j.raw(",\"wind\":{\"amplitude\":"); j.f32_val(w.amplitude)
+        j.raw(",\"flutter\":"); j.f32_val(w.flutter)
+        j.raw(",\"frequency\":"); j.f32_val(w.frequency)
+        j.byte(125u8)
+    }
+    if f.wetness != 1.0f32 { j.raw(",\"wetness\":"); j.f32_val(f.wetness) }
+    if f.load_early { j.raw(",\"loadEarly\":true") }
+    if f.material_ref is .Some(mr) { j.raw(",\"materialRef\":"); j.str_val(mr) }
+    if f.vertex_layers is .Some(vl) {
+        j.raw(",\"vertexLayers\":[")
+        for i in 0u64..4u64 {
+            if i > 0u64 { j.byte(44u8) }
+            j.f32_slice(vl[i])
+        }
+        j.byte(93u8)
+    }
+    j.byte(125u8)
+}
+
+@overflow(wrap)
+priv fn mo_popcount_u64(x: u64) -> u64 {
+    let v = x - ((x >> 1u64) & 0x5555_5555_5555_5555u64)
+    v = (v & 0x3333_3333_3333_3333u64) + ((v >> 2u64) & 0x3333_3333_3333_3333u64)
+    (((v + (v >> 4u64)) & 0x0f0f_0f0f_0f0f_0f0fu64) * 0x0101_0101_0101_0101u64) >> 56u64
+}
+
+priv fn mo_hash_str_lp(mut h: pe_codec.Blake3Hasher, s: str) {
+    let b: [u8] = s
+    h.update_u64_le(b.len())
+    h.update(b)
+}
+
+/// The same source-space identifiers are used by animation binding, mesh
+/// discovery and replacement. Keep one implementation in the art package.
+pub fn compute_rig_id(
+    rig: world.Rig, keys: [world.RigKey], packed: [u32], correction: Option<pe_math.Mat4>,
+) -> str {
+    let matrix: Option<[f32; 16]> = if correction is .Some(c) { .Some(c.to_cols_array()) } else { .None }
+    world.rig_identity(rig, keys, packed, matrix)
+}
+
+pub fn compute_model_mesh_ids(mf: art.ModelFile) -> (str, str) { art.model_mesh_ids(mf) }
+
+// ============================================================================
+// 2c. Shared Rig, Correction, Morph & Skinning Evaluation Helpers
+// ============================================================================
+
+priv fn mo_correction(m: art.Model) -> pe_math.Mat4 {
+    match m.correction {
+        .Some(c) => c
+        .None => pe_math.Mat4.identity()
+    }
+}
+
+priv fn mo_mat4_is_finite(m: pe_math.Mat4) -> bool {
+    m.x_axis.is_finite() && m.y_axis.is_finite() && m.z_axis.is_finite() && m.w_axis.is_finite()
+}
+
+priv fn mo_bone_trs_matrix(b: world.BoneTrs) -> pe_math.Mat4 {
+    pe_math.Mat4.from_scale_rotation_translation(
+        pe_math.Vec3.from_array(b.scale),
+        pe_math.Quat.from_xyzw(b.rotation[0u64], b.rotation[1u64], b.rotation[2u64], b.rotation[3u64]),
+        pe_math.Vec3.from_array(b.translation),
+    )
+}
+
+priv fn mo_rig_joint_count(rig: world.Rig) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..rig.skins.len() { n += rig.skins[i].joints.len() }
+    n
+}
+
+priv fn mo_rig_morph_count(rig: world.Rig) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..rig.morphs.len() { n += rig.morphs[i].targets.len() }
+    n
+}
+
+priv fn mo_piece_range(model: art.Model, detail: bool, piece_idx: u64) -> (u64, u64) {
+    if detail {
+        match model.detail {
+            .Some(d) => (d.ranges[piece_idx][0u64].to_u64(), d.ranges[piece_idx][1u64].to_u64())
+            .None => (model.pieces[piece_idx].first.to_u64(), model.pieces[piece_idx].count.to_u64())
+        }
+    } else {
+        (model.pieces[piece_idx].first.to_u64(), model.pieces[piece_idx].count.to_u64())
+    }
+}
+
+priv fn mo_vec3_normalize_or(v: pe_math.Vec3, fallback: pe_math.Vec3) -> pe_math.Vec3 {
+    let l2 = v.length_squared()
+    if !std.f32.is_finite(l2) || l2 <= 1.0e-12f32 { return fallback }
+    let inv = 1.0f32 / std.f32.sqrt(l2)
+    if !std.f32.is_finite(inv) { return fallback }
+    pe_math.Vec3.new(v.x * inv, v.y * inv, v.z * inv)
+}
+
+priv fn mo_span_delta(span: art.MorphSpan, stream: art.VisualStream, target: u64, vertex: u32) -> art.MorphDelta {
+    let zero = art.MorphDelta { position: [0i16; 3], normal: [0i16; 3] }
+    let blk: u64 = if span.blocks.is_empty() {
+        target
+    } else if target < span.blocks.len() {
+        match span.blocks[target] {
+            .Some(b) => b.to_u64()
+            .None => return zero
+        }
+    } else {
+        return zero
+    }
+    if vertex < span.vertex { return zero }
+    let v = (vertex - span.vertex).to_u64()
+    if v >= span.vertices.to_u64() { return zero }
+    let base = span.first.to_u64()
+    let start: u64 = 0u64
+    let end: u64 = 0u64
+    if span.ends.is_empty() {
+        start = base + blk * span.vertices.to_u64()
+        end = start + span.vertices.to_u64()
+    } else {
+        if blk >= span.ends.len() { return zero }
+        let s_rel = if blk == 0u64 { 0u64 } else { span.ends[blk - 1u64].to_u64() }
+        start = base + s_rel
+        end = base + span.ends[blk].to_u64()
+    }
+    if end <= start || end > stream.deltas.len() { return zero }
+    let rlen = end - start
+    if rlen == span.vertices.to_u64() {
+        return stream.deltas[start + v]
+    }
+    // Sparse 64-vertex group header block (`origin/main:crates/art/src/visual/morph.rs`)
+    let g_idx = start + v / 64u64
+    if g_idx >= end { return zero }
+    let hdr = stream.deltas[g_idx]
+    let offset = hdr.position[0u64].to_u16().to_u64() | (hdr.position[1u64].to_u16().to_u64() << 16u64)
+    let lo = hdr.position[2u64].to_u16().to_u64() | (hdr.normal[0u64].to_u16().to_u64() << 16u64)
+    let hi = hdr.normal[1u64].to_u16().to_u64() | (hdr.normal[2u64].to_u16().to_u64() << 16u64)
+    let mask = lo | (hi << 32u64)
+    let bit = 1u64 << (v % 64u64)
+    if (mask & bit) == 0u64 { return zero }
+    let rank = mo_popcount_u64(mask & (bit - 1u64))
+    let at = start + offset + rank
+    if at < end { stream.deltas[at] } else { zero }
+}
+
+priv fn mo_piece_target_count(part: art.Piece, detail: bool) -> u64 {
+    if detail && part.detail_morph is .Some(s) { return s.scales.len() }
+    match part.morph {
+        .Some(s) => s.scales.len()
+        .None => 0u64
+    }
+}
+
+priv fn mo_piece_deformed(
+    part: art.Piece,
+    rig: world.Rig,
+    stream: art.VisualStream,
+    detail: bool,
+    vertex: u32,
+    pose: world.RigPose,
+) -> (pe_math.Vec3, pe_math.Vec3) {
+    let v = stream.vertices[vertex.to_u64()]
+    let px = v.pos[0u64]; let py = v.pos[1u64]; let pz = v.pos[2u64]
+    let nx = v.normal[0u64].to_f32() / 127.0f32
+    let ny = v.normal[1u64].to_f32() / 127.0f32
+    let nz = v.normal[2u64].to_f32() / 127.0f32
+    let mrow_opt: Option<u64> = match part.node {
+        .Some(ni) => mo_find_morph_row(rig, ni)
+        .None => .None
+    }
+    if mrow_opt is .Some(ri) && ri < pose.weights.len() {
+        let ws = pose.weights[ri].view_of()
+        let apply_span = |ms: art.MorphSpan| {
+            for ti in 0u64..ms.scales.len() {
+                let w = if ti < ws.len() { ws[ti] } else { 0.0f32 }
+                if w == 0.0f32 { continue }
+                let d = mo_span_delta(ms, stream, ti, vertex)
+                let disp = d.displacement(ms.scales[ti])
+                let dir = d.direction()
+                px += disp.x * w; py += disp.y * w; pz += disp.z * w
+                nx += dir.x * w; ny += dir.y * w; nz += dir.z * w
+            }
+        }
+        if detail && part.detail_morph is .Some(ms) {
+            apply_span(ms)
+        } else if part.morph is .Some(ms) {
+            apply_span(ms)
+        }
+    }
+    (pe_math.Vec3.new(px, py, pz), mo_vec3_normalize_or(pe_math.Vec3.new(nx, ny, nz), pe_math.Vec3.unit_y()))
+}
+
+priv fn mo_model_point(
+    xf: pe_math.Mat4,
+    part: art.Piece,
+    pose: world.RigPose,
+    v: art.ModelVertex,
+    local_p: pe_math.Vec3,
+) -> pe_math.Vec3 {
+    let point = match part.skin {
+        .Some(sk) => {
+            let sk_base = if sk < pose.starts.len() { pose.starts[sk] } else { 0u64 }
+            let ax: f32 = 0.0f32; let ay: f32 = 0.0f32; let az: f32 = 0.0f32
+            for k in 0u64..4u64 {
+                let w = v.weights[k]
+                if w == 0u8 { continue }
+                let ji = sk_base + v.joints[k].to_u64()
+                if ji < pose.joints.len() {
+                    let tp = pose.joints[ji].transform_point3(local_p)
+                    let wf = w.to_f32() / 255.0f32
+                    ax += tp.x * wf; ay += tp.y * wf; az += tp.z * wf
+                }
+            }
+            pe_math.Vec3.new(ax, ay, az)
+        }
+        .None => match part.node {
+            .Some(ni) => if ni < pose.nodes.len() { pose.nodes[ni].transform_point3(local_p) } else { local_p }
+            .None => local_p
+        }
+    }
+    xf.transform_point3(point)
+}
+
+// ============================================================================
+// 3. Real `ImportedScene` -> `art.ModelFile` (`VMD1`) Cooker
+// ============================================================================
+
+priv fn mo_build_morph_span_and_deltas(
+    v_start: u32,
+    v_count: u64,
+    targets: [MorphTargetData],
+    vert_map: Option<[u64]>,
+    mut dst_deltas: Vec<art.MorphDelta>,
+) -> art.MorphSpan {
+    let first = dst_deltas.len().to_u32()
+    let n_t = targets.len()
+    let scales = Vec.with_capacity<f32>(n_t)
+    for ti in 0u64..n_t {
+        let t = targets[ti]
+        let max_d: f32 = 0.0f32
+        for vi in 0u64..v_count {
+            let src_i = match vert_map { .Some(vm) => vm[vi], .None => vi }
+            if src_i < t.deltas.len() {
+                let p = t.deltas[src_i].position
+                let ax = std.f32.abs(p[0u64]); let ay = std.f32.abs(p[1u64]); let az = std.f32.abs(p[2u64])
+                if ax > max_d { max_d = ax }
+                if ay > max_d { max_d = ay }
+                if az > max_d { max_d = az }
+            }
+        }
+        let scale = if max_d < 1.0e-20f32 { 1.0f32 } else { max_d }
+        scales.push(scale)
+        for vi in 0u64..v_count {
+            let src_i = match vert_map { .Some(vm) => vm[vi], .None => vi }
+            if src_i < t.deltas.len() {
+                let d = t.deltas[src_i]
+                dst_deltas.push(art.MorphDelta.pack(
+                    pe_math.Vec3.from_array(d.position),
+                    pe_math.Vec3.from_array(d.normal),
+                    scale,
+                ))
+            } else {
+                dst_deltas.push(art.MorphDelta { position: [0i16; 3], normal: [0i16; 3] })
+            }
+        }
+    }
+    art.MorphSpan {
+        vertex: v_start
+        vertices: v_count.to_u32()
+        first
+        scales: move scales
+        blocks: []
+        ends: Vec.new<u32>()
+    }
+}
+
+priv fn mo_piece_bounds(verts: [art.ModelVertex], indices: [u32]) -> ([f32; 3], [f32; 3]) {
+    if indices.is_empty() || verts.is_empty() { return ([0.0f32; 3], [0.0f32; 3]) }
+    let p0 = verts[indices[0u64].to_u64()].pos
+    let lo = [p0[0u64], p0[1u64], p0[2u64]]
+    let hi = [p0[0u64], p0[1u64], p0[2u64]]
+    for i in 1u64..indices.len() {
+        let p = verts[indices[i].to_u64()].pos
+        for c in 0u64..3u64 {
+            if p[c] < lo[c] { lo[c] = p[c] }
+            if p[c] > hi[c] { hi[c] = p[c] }
+        }
+    }
+    (lo, hi)
+}
+
+/// Topologically sorts `scene.nodes` so every parent strictly precedes its children (`parent < i`),
+/// satisfying `world.Rig.fault`. Returns `(old_to_new, new_to_old)`.
+priv fn mo_topo_sort_nodes(nodes: [SceneNode]) -> (Vec<u64>, Vec<u64>) {
+    let n = nodes.len()
+    let old_to_new = Vec.filled<u64>(n, 0u64)
+    let new_to_old = Vec.with_capacity<u64>(n)
+    let visited = Vec.filled<bool>(n, false)
+
+    // Iterative DFS/Kahn topological sort
+    let progress = true
+    while new_to_old.len() < n && progress {
+        progress = false
+        for i in 0u64..n {
+            if visited[i] { continue }
+            let ready = match nodes[i].parent {
+                .Some(p) => p.to_u64() >= n || visited[p.to_u64()]
+                .None => true
+            }
+            if ready {
+                visited[i] = true
+                old_to_new[i] = new_to_old.len()
+                new_to_old.push(i)
+                progress = true
+            }
+        }
+    }
+    // Fallback for any cyclic nodes (break cycle cleanly)
+    for i in 0u64..n {
+        if !visited[i] {
+            visited[i] = true
+            old_to_new[i] = new_to_old.len()
+            new_to_old.push(i)
+        }
+    }
+    (move old_to_new, move new_to_old)
+}
+
+/// Intermediate steps share the detail stream with the finest mesh. A
+/// report describes the visible surface, so count the fine ranges only.
+fn finest_triangles(mf: art.ModelFile) -> u64 {
+    let coarse = mf.stream.indices.len() / 3u64
+    let .Some(detail) = mf.model.detail else { return coarse }
+    let total = 0u64
+    for range in detail.ranges { total += range[1u64].to_u64() / 3u64 }
+    if total > coarse { total } else { coarse }
+}
+
+/// Builds the canonical `origin/main` JSON report for a cooked `art.ModelFile`.
+pub fn build_model_report_json(
+    mf: art.ModelFile,
+    input_triangles: u64,
+    _digest: str,
+    warnings: [str],
+) -> std.json.Value {
+    let fine_tris = finest_triangles(mf)
+    let coarse_tris: u64 = mf.stream.indices.len() / 3u64
+    let joints: u64 = 0u64
+    for i in 0u64..mf.model.rig.skins.len() { joints += mf.model.rig.skins[i].joints.len() }
+    let morph_targets: u64 = 0u64
+    for i in 0u64..mf.model.rig.morphs.len() { morph_targets += mf.model.rig.morphs[i].targets.len() }
+    let morph_deltas = mf.stream.deltas.len() + mf.detail.deltas.len()
+    let morph_bytes = morph_deltas * 12u64
+
+    // Compute overall rest bounds across pieces
+    let lo = [0.0f32; 3]
+    let hi = [0.0f32; 3]
+    if !mf.model.pieces.is_empty() {
+        lo = mf.model.pieces[0u64].min
+        hi = mf.model.pieces[0u64].max
+        for i in 1u64..mf.model.pieces.len() {
+            for c in 0u64..3u64 {
+                if mf.model.pieces[i].min[c] < lo[c] { lo[c] = mf.model.pieces[i].min[c] }
+                if mf.model.pieces[i].max[c] > hi[c] { hi[c] = mf.model.pieces[i].max[c] }
+            }
+        }
+    }
+    let sz = [hi[0u64] - lo[0u64], hi[1u64] - lo[1u64], hi[2u64] - lo[2u64]]
+
+    let clip_rows = Vec.with_capacity<std.json.Value>(mf.model.rig.clips.len())
+    for i in 0u64..mf.model.rig.clips.len() {
+        let cl = mf.model.rig.clips[i]
+        let co = std.json.object()
+        co.push("name", j_str(cl.name))
+        co.push("seconds", report_f32(cl.length))
+        co.push("channels", j_u64(cl.channels.len()))
+        clip_rows.push(co.finish())
+    }
+    let warn_rows = Vec.with_capacity<std.json.Value>(warnings.len())
+    for i in 0u64..warnings.len() { warn_rows.push(j_str(warnings[i])) }
+
+    // The digest and the mesh/rig identities belong to models.mesh.
+    // Rehashing the streams here would also put a stale digest into a
+    // report inherited by a later measured-LOD preparation.
+    let o = std.json.object()
+    o.push("textureLayers", j_u64(mf.maps.len()))
+    o.push("inputTriangles", j_u64(input_triangles))
+    o.push("triangles", j_u64(fine_tris))
+    o.push("coarseTriangles", j_u64(coarse_tris))
+    o.push("vertices", j_u64(if mf.detail.vertices.len() > mf.stream.vertices.len() { mf.detail.vertices.len() } else { mf.stream.vertices.len() }))
+    o.push("parts", j_u64(mf.model.pieces.len()))
+    o.push("nodes", j_u64(mf.model.rig.nodes.len()))
+    o.push("skins", j_u64(mf.model.rig.skins.len()))
+    o.push("joints", j_u64(joints))
+    if morph_targets > 0u64 {
+        o.push("morphTargets", j_u64(morph_targets))
+        o.push("morphDeltas", j_u64(morph_deltas))
+        o.push("morphBytes", j_u64(morph_bytes))
+    }
+    o.push("clips", j_list(move clip_rows))
+    o.push("min", mo_vec3_json(lo))
+    o.push("max", mo_vec3_json(hi))
+    o.push("size", mo_vec3_json(sz))
+    o.push("warnings", j_list(move warn_rows))
+    let (detail_v, virtual_v) = mo_maps_detail_report(mf.maps.view_of())
+    if detail_v is .Some(dv) { o.push("textureDetail", dv) }
+    if virtual_v is .Some(vv) { o.push("virtualTexture", vv) }
+    o.finish()
+}
+
+fn import_clip_report(
+    move incoming: std.json.Value, rig: world.Rig, motion: pe_codec.SortedMap<MotionClip>,
+    final_lo: pe_math.Vec3, final_hi: pe_math.Vec3,
+) -> std.json.Value {
+    let report = move incoming
+    // Update report bounds with final fitted coordinates & enrich `report.clips` with markers + rootSamples
+    report = imp_json_obj_set(report, "min", report_vector(final_lo.to_array()))
+    report = imp_json_obj_set(report, "max", report_vector(final_hi.to_array()))
+    report = imp_json_obj_set(report, "size", report_vector(final_hi.sub(final_lo).to_array()))
+
+    let enriched_clips = Vec.with_capacity<std.json.Value>(rig.clips.len())
+    for ci in 0u64..rig.clips.len() {
+        let cl = rig.clips[ci]
+        let co = std.json.object()
+        co.push("name", j_str(cl.name))
+        co.push("seconds", report_f32(cl.length))
+        co.push("channels", j_u64(cl.channels.len()))
+        let mk_vals = Vec.new<std.json.Value>()
+        let r_cnt: u64 = 0u64
+        if motion.get_view(cl.name) is .Some(mc) {
+            for mi in 0u64..mc.markers.len() {
+                let mko = std.json.object()
+                mko.push("name", j_str(mc.markers[mi].name))
+                mko.push("time", report_f32(mc.markers[mi].time))
+                mk_vals.push(mko.finish())
+            }
+            r_cnt = mc.root.len()
+        }
+        co.push("markers", j_list(move mk_vals))
+        co.push("rootSamples", j_u64(r_cnt))
+        enriched_clips.push(co.finish())
+    }
+    report = imp_json_obj_set(report, "clips", j_list(move enriched_clips))
+
+    move report
+}
+
+priv fn mo_clone_finish(f: art.Finish) -> art.Finish {
+    art.Finish {
+        color: f.color
+        roughness: f.roughness
+        metallic: f.metallic
+        shading: f.shading
+        glow: f.glow
+        texture: f.texture
+        emissive_map: f.emissive_map
+        relief_map: f.relief_map
+        height: f.height
+        layer_map: f.layer_map
+        layer_edge: f.layer_edge
+        stretched_map: f.stretched_map
+        compressed_map: f.compressed_map
+        emissive_average: f.emissive_average
+        cutoff: f.cutoff
+        blend: f.blend
+        repeat: f.repeat
+        average: f.average
+        wind: f.wind
+        wetness: f.wetness
+        load_early: f.load_early
+        material_ref: match f.material_ref { .Some(r) => .Some(r.clone()), .None => .None }
+        vertex_layers: f.vertex_layers
+    }
+}
+
+priv fn mo_build_anchored_morph_span(
+    v_start: u32,
+    anchors: [GroomAnchor],
+    targets: [MorphTargetData],
+    mut dst_deltas: Vec<art.MorphDelta>,
+) -> art.MorphSpan {
+    let first = dst_deltas.len().to_u32()
+    let v_count = anchors.len()
+    let scales = Vec.with_capacity<f32>(targets.len())
+    for ti in 0u64..targets.len() {
+        let mt = targets[ti]
+        let max_mag: f32 = 0.0f32
+        let interp_pos = Vec.with_capacity<pe_math.Vec3>(v_count)
+        let interp_nrm = Vec.with_capacity<pe_math.Vec3>(v_count)
+        for vi in 0u64..v_count {
+            let anc = anchors[vi]
+            let dp = pe_math.Vec3.zero()
+            let dn = pe_math.Vec3.zero()
+            for ci in 0u64..3u64 {
+                let idx = anc.corners[ci].to_u64()
+                if idx < mt.deltas.len() {
+                    let w = anc.weights[ci]
+                    let d = mt.deltas[idx]
+                    dp = dp.add(pe_math.Vec3.from_array(d.position).scale(w))
+                    dn = dn.add(pe_math.Vec3.from_array(d.normal).scale(w))
+                }
+            }
+            let ap = pe_math.f32_max(pe_math.f32_max(std.f32.abs(dp.x), std.f32.abs(dp.y)), std.f32.abs(dp.z))
+            if ap > max_mag { max_mag = ap }
+            interp_pos.push(dp)
+            interp_nrm.push(dn)
+        }
+        let scale = if max_mag < 1.0e-20f32 { 1.0f32 } else { max_mag }
+        scales.push(scale)
+        for vi in 0u64..v_count {
+            dst_deltas.push(art.MorphDelta.pack(interp_pos[vi], interp_nrm[vi], scale))
+        }
+    }
+    art.MorphSpan {
+        vertex: v_start
+        vertices: v_count.to_u32()
+        first
+        scales: move scales
+        blocks: []
+        ends: Vec.new<u32>()
+    }
+}
+
+priv fn mo_attach_report_extras(
+    move report: std.json.Value,
+    relief_reports: [(str, std.json.Value)],
+    groom_summary: Option<GroomSummary>,
+) -> std.json.Value {
+    if relief_reports.is_empty() && groom_summary is .None {
+        return report
+    }
+    match move report {
+        .Object { keys, values } => {
+            let ks = Vec<str> { items: keys }
+            let vs = Vec<std.json.Value> { items: values }
+            if !relief_reports.is_empty() {
+                let rm = std.json.object()
+                for i in 0u64..relief_reports.len() {
+                    rm.push(relief_reports[i].0.clone(), relief_reports[i].1.clone())
+                }
+                let ro = std.json.object()
+                ro.push("materials", rm.finish())
+                ks.push("relief")
+                vs.push(ro.finish())
+            }
+            if groom_summary is .Some(gs) {
+                ks.push("groom")
+                vs.push(gs.to_json())
+            }
+            std.json.Value.Object { keys: ks.items, values: vs.items }
+        }
+        other => other
+    }
+}
+
+/// Cooks an `ImportedScene` into a fully validated, roundtrip-verified `art.ModelFile` (`VMD1`).
+pub fn cook_scene_to_model_file(
+    move scene: ImportedScene,
+    settings_json: str,
+) -> CookedModelOutput fails { ImportError } {
+    let settings = if settings_json.is_empty() {
+        std.json.object().finish()
+    } else {
+        std.json.Value.parse(settings_json) catch { _ => std.json.object().finish() }
+    }
+    let preparing = import_preparation(settings)
+    if settings.get_view("surface") is .Some(_) {
+        fail .InvalidData { reason: "select a project surface through models.prepare" }
+    }
+    if settings.get_view("rig") is .Some(rig) && rig.get_view("weightCopies") is .Some(_)
+        && (settings.get_view("topology") is .Some(_) || settings.get_view("uv") is .Some(_)) {
+        fail .InvalidData { reason: "rig.weightCopies requires authored mesh topology and UVs. Omit settings.topology and settings.uv" }
+    }
+    let keep_morphs = mo_json_bool(settings, "morphs", true)
+    let levels = ImportLevels.read(settings)?
+    let _ = art.ClusterSettings.resolve(settings) catch { e => fail .InvalidData { reason: "$e" } }
+    let weld_verts = mo_json_bool(settings, "weldVertices", true)
+    let gen_tangents = mo_json_bool(settings, "generateTangents", true)
+
+    let input_triangles = scene.total_triangles()
+    if scene.meshes.is_empty() {
+        fail .InvalidData { reason: "cannot cook empty scene with zero meshes" }
+    }
+
+    // 1. Build topologically sorted `world.Rig`
+    let (old_to_new, new_to_old) = mo_topo_sort_nodes(scene.nodes.view_of())
+    let rig = world.Rig.none()
+    for ni in 0u64..new_to_old.len() {
+        let oi = new_to_old[ni]
+        let sn = scene.nodes[oi]
+        let parent: Option<u64> = match sn.parent {
+            .Some(op) => {
+                let np = old_to_new[op.to_u64()]
+                if np < ni { .Some(np) } else { .None }
+            }
+            .None => .None
+        }
+        let q = pe_math.Quat.from_array(sn.local.rotation).normalize_or_identity()
+        let rest = world.BoneTrs {
+            translation: sn.local.translation
+            rotation: q.to_array()
+            scale: sn.local.scale
+        }
+        let mat_opt: Option<pe_math.Mat4> = match sn.matrix {
+            .Some(m) => .Some(pe_math.Mat4.from_cols_array(m))
+            .None => .None
+        }
+        rig.nodes.push(world.RigNode {
+            name: if sn.name.is_empty() { "node_${ni}" } else { "${sn.name}" }
+            parent
+            rest
+            matrix: mat_opt
+        })
+    }
+
+    // Skins
+    for si in 0u64..scene.skins.len() {
+        let sk = scene.skins[si]
+        let joints = Vec.with_capacity<u64>(sk.joints.len())
+        let invs = Vec.with_capacity<pe_math.Mat4>(sk.joints.len())
+        for ji in 0u64..sk.joints.len() {
+            let old_j = sk.joints[ji].to_u64()
+            let new_j = if old_j < old_to_new.len() { old_to_new[old_j] } else { 0u64 }
+            joints.push(new_j)
+            let ibm = if ji < sk.inverse_bind_matrices.len() {
+                pe_math.Mat4.from_cols_array(sk.inverse_bind_matrices[ji])
+            } else {
+                pe_math.Mat4.identity()
+            }
+            invs.push(ibm)
+        }
+        if !joints.is_empty() {
+            rig.skins.push(world.RigSkin { joints: move joints, inverse: move invs })
+        }
+    }
+
+    // Collect morph rows per node (strictly sorted by new node index!)
+    let node_morph_mesh = Vec.filled<i64>(rig.nodes.len(), -1i64)
+    if keep_morphs {
+        for mi in 0u64..scene.meshes.len() {
+            let m = scene.meshes[mi]
+            if m.morph_targets.is_empty() { continue }
+            let new_node: u64 = match m.node_index {
+                .Some(on) => if on.to_u64() < old_to_new.len() { old_to_new[on.to_u64()] } else { 0u64 }
+                .None => {
+                    // Ensure a node exists for morphs
+                    if rig.nodes.is_empty() {
+                        rig.nodes.push(world.RigNode { name: "root", parent: .None, rest: world.BoneTrs.identity(), matrix: .None })
+                    }
+                    0u64
+                }
+            }
+            if new_node < node_morph_mesh.len() && node_morph_mesh[new_node] < 0i64 {
+                node_morph_mesh[new_node] = mi.to_i64()
+            }
+        }
+        for ni in 0u64..node_morph_mesh.len() {
+            let mi_i = node_morph_mesh[ni]
+            if mi_i < 0i64 { continue }
+            let m = scene.meshes[mi_i.to_u64()]
+            let sn_w = if ni < new_to_old.len() { scene.nodes[new_to_old[ni]].morph_weights.view_of() } else { Vec.new<f32>().view_of() }
+            let targets = Vec.with_capacity<world.MorphTarget>(m.morph_targets.len())
+            for ti in 0u64..m.morph_targets.len() {
+                let mt = m.morph_targets[ti]
+                let w = if ti < sn_w.len() { sn_w[ti] } else { mt.rest_weight }
+                let clamped_w = pe_math.f32_clamp(w, -world.VISUAL_MORPH_LIMIT, world.VISUAL_MORPH_LIMIT)
+                let tname = if mt.name.is_empty() { "target_${ti}" } else { "${mt.name}" }
+                targets.push(world.MorphTarget { name: tname, weight: clamped_w, wrinkle: [0.0f32; 4] })
+            }
+            rig.morphs.push(world.MorphRow { node: ni, targets: move targets })
+        }
+    }
+
+    // 2. Build clip keys into `base_stream.keys` & `rig.clips`
+    let base_stream = art.VisualStream.new()
+    for ci in 0u64..scene.animations.len() {
+        let clip = scene.animations[ci]
+        let out_chans = Vec.new<world.RigChannel>()
+        let max_len = clip.duration
+        for chi in 0u64..clip.channels.len() {
+            let ch = clip.channels[chi]
+            if ch.key_count == 0u32 { continue }
+            let new_node = if ch.node.to_u64() < old_to_new.len() { old_to_new[ch.node.to_u64()] } else { continue }
+            let rpath: world.RigPath = match ch.path {
+                .Translation => .Translation
+                .Rotation => .Rotation
+                .Scale => .Scale
+                .Weights { first_target } => {
+                    if !keep_morphs { continue }
+                    // Ensure node has this morph target
+                    let has_t = false
+                    for mri in 0u64..rig.morphs.len() {
+                        if rig.morphs[mri].node == new_node && first_target.to_u64() < rig.morphs[mri].targets.len() {
+                            has_t = true; break
+                        }
+                    }
+                    if !has_t { continue }
+                    .Weights { first: first_target.to_u32() }
+                }
+            }
+            // Skip TRS channel on nodes with fixed matrix
+            if !(rpath is .Weights { .. }) && rig.nodes[new_node].matrix is .Some(_) { continue }
+            let rcurve: world.RigCurve = match ch.curve {
+                .Step => .Step
+                .Linear => .Linear
+                .CubicSpline => .Cubic
+            }
+            let stride: u64 = if rcurve == .Cubic { 3u64 } else { 1u64 }
+            let first_k = base_stream.keys.len()
+            let added: u64 = 0u64
+            let last_t: f32 = -1.0f32
+            let src_first = ch.first_key.to_u64()
+            let kc = ch.key_count.to_u64()
+            for ki in 0u64..kc {
+                let idx = src_first + ki * stride
+                if idx + stride > clip.keys.len() { break }
+                let t = clip.keys[idx + stride / 2u64].time
+                if t < 0.0f32 { t = 0.0f32 }
+                if t <= last_t { continue }
+                last_t = t
+                if t > max_len { max_len = t }
+                for s in 0u64..stride {
+                    let kv = clip.keys[idx + s].value
+                    if rpath == .Rotation && s == stride / 2u64 {
+                        kv = pe_math.Quat.from_array(kv).normalize_or_identity().to_array()
+                    }
+                    if rpath is .Weights { .. } {
+                        for lane in 0u64..4u64 {
+                            kv[lane] = pe_math.f32_clamp(kv[lane], -world.VISUAL_MORPH_LIMIT, world.VISUAL_MORPH_LIMIT)
+                        }
+                    }
+                    base_stream.keys.push(world.RigKey { time: t, value: kv })
+                }
+                added += 1u64
+            }
+            if added > 0u64 {
+                out_chans.push(world.RigChannel {
+                    node: new_node
+                    path: rpath
+                    curve: rcurve
+                    first: first_k
+                    count: added
+                })
+            }
+        }
+        if !out_chans.is_empty() {
+            let cname = if clip.name.is_empty() { "clip_${ci}" } else { "${clip.name}" }
+            rig.clips.push(world.RigClip { name: cname, length: max_len, channels: move out_chans })
+        }
+    }
+
+    // 3. Cook materials (once per unique scene material) into `ModelMapPool` + shading/relief/groom
+    let img_cache = ModelImageCache.new(scene.images.len())
+    let map_pool = ModelMapPool.new()
+    let cooked_mats = Vec.with_capacity<Option<CookedMaterialEntry>>(scene.materials.len())
+    for _ in 0u64..scene.materials.len() { cooked_mats.push(.None) }
+    let relief_reports = Vec.new<(str, std.json.Value)>()
+    let default_cooked: Option<CookedMaterialEntry> = .None
+
+    for mi in 0u64..scene.meshes.len() {
+        let m = scene.meshes[mi]
+        if m.positions.is_empty() || m.indices.len() < 3u64 { continue }
+        if m.material_index is .Some(mti) && mti.to_u64() < scene.materials.len() {
+            let idx = mti.to_u64()
+            if cooked_mats[idx] is .None {
+                let entry = cook_pbr_material(
+                    scene.materials[idx], scene.images.view_of(), mut img_cache, mut map_pool, settings,
+                )?
+                if entry.relief_report is .Some((rn, rv)) {
+                    relief_reports.push((rn.clone(), rv.clone()))
+                }
+                cooked_mats[idx] = .Some(move entry)
+            }
+        } else if default_cooked is .None {
+            let entry = cook_pbr_material(
+                PbrMaterial.default_named("material"), scene.images.view_of(), mut img_cache, mut map_pool, settings,
+            )?
+            default_cooked = .Some(move entry)
+        }
+    }
+
+    // 3b. Prepare piece geometry & grow hair strands where `groom` is configured
+    if !levels.between.is_empty() && !rig.morphs.is_empty() {
+        fail .InvalidData { reason: "levels needs a model without blend shapes and baked UVs" }
+    }
+    let source = SourceGeometry { rows: [] }
+    let draft = art.Model.none()
+    let merge_static = !preparing && mo_json_bool(settings, "mergeStatic", true)
+        && rig.clips.is_empty() && rig.morphs.is_empty() && rig.skins.is_empty()
+    let transforms = if merge_static { rig.at_rest() } else { Vec.new<pe_math.Mat4>() }
+    let source_nodes = rig.nodes.len()
+    let cook = LevelCook.new(merge_static, input_triangles)
+    let any_groom = false
+    let groom_total = GroomSummary.zero()
+
+    for mi in 0u64..scene.meshes.len() {
+        let m = scene.meshes[mi]
+        if m.positions.is_empty() || m.indices.len() < 3u64 { continue }
+        let fine_verts = m.to_model_vertices()
+        let fine_idx = Vec.with_capacity<u32>(m.indices.len())
+        for ii in 0u64..m.indices.len() { fine_idx.push(m.indices[ii]) }
+        let has_morphs = keep_morphs && !m.morph_targets.is_empty()
+
+        let fin = art.Finish {}
+        let piece_groom: Option<GroomSetting> = .None
+        let mat_idx_opt: Option<u64> = .None
+        if m.material_index is .Some(mti) && mti.to_u64() < cooked_mats.len() {
+            let idx = mti.to_u64()
+            mat_idx_opt = .Some(idx)
+            if cooked_mats[idx] is .Some(cm) {
+                fin = mo_clone_finish(cm.finish)
+                piece_groom = cm.groom
+            }
+        } else if default_cooked is .Some(cm) {
+            fin = mo_clone_finish(cm.finish)
+            piece_groom = cm.groom
+        }
+
+        let has_groom_setting = piece_groom is .Some(_)
+        if gen_tangents && !preparing { let _ = art.tangent_generate(mut fine_verts, fine_idx.view_of()) }
+        if merge_static && m.node_index is .Some(original) && original.to_u64() < old_to_new.len() {
+            let mapped = old_to_new[original.to_u64()]
+            if mapped < transforms.len() { bake_piece_transform(mut fine_verts, mut fine_idx, transforms[mapped])? }
+        }
+        if merge_static && !has_morphs && !has_groom_setting && weld_verts {
+            cook.welded += weld_model_vertices(mut fine_verts, mut fine_idx)
+        }
+        if fin.shading is .Some(sh) && sh.family == .Hair {
+            let _ = art.flow_from_uv(mut fine_verts, fine_idx.view_of())
+        }
+
+        let grown_opt: Option<GrownStrandsResult> = match piece_groom {
+            .Some(gset) => {
+                let pig_v: Option<view GroomPigment> = match mat_idx_opt {
+                    .Some(idx) => match cooked_mats[idx] {
+                        .Some(cm) => match cm.pigment { .Some(p) => .Some(p), .None => .None }
+                        .None => .None
+                    }
+                    .None => .None
+                }
+                mo_groom_grow_piece(fine_verts.view_of(), fine_idx.view_of(), fin, gset, 1.0f32, pig_v)
+            }
+            .None => .None
+        }
+        if grown_opt is .Some(gr) {
+            any_groom = true
+            groom_total.add(gr.summary)
+        }
+
+        let node_opt: Option<u64> = match m.node_index {
+            .Some(on) => if on.to_u64() < old_to_new.len() { .Some(old_to_new[on.to_u64()]) } else { .None }
+            .None => .None
+        }
+        let skin_opt: Option<u64> = match m.skin_index {
+            .Some(sk) => if sk.to_u64() < rig.skins.len() { .Some(sk.to_u64()) } else { .None }
+            .None => .None
+        }
+        if merge_static { node_opt = .None }
+        let name = m.material_name.clone()
+        let targets = if has_morphs {
+            std.mem.replace(mut scene.meshes[mi].morph_targets, Vec.new<MorphTargetData>())
+        } else { Vec.new<MorphTargetData>() }
+        let hair: Option<art.Tress> = if grown_opt is .Some(_) { .Some(.Cards) } else { .None }
+        if preparing {
+            let raw = RawPrimitive { vertices: move fine_verts, indices: move fine_idx, targets: move targets }
+            source.add_original(mut draft, mut base_stream, move raw, move fin, move name, node_opt, skin_opt, hair, move grown_opt)?
+            continue
+        }
+        push_level_piece(mut cook, levels, move fine_verts, move fine_idx, move targets, node_opt, skin_opt,
+            move fin, move name, move grown_opt, hair, .None)?
+    }
+    let pixels = if any_groom { groom_total.pixels } else { 0.0f32 }
+    if preparing {
+        draft.rig = move rig
+        draft.strand_pixels = pixels
+        let raw = art.ModelFile { model: move draft, stream: move base_stream, detail: art.VisualStream.new(), maps: move map_pool.maps }
+        let groom: Option<GroomSummary> = if any_groom { .Some(move groom_total) } else { .None }
+        return finish_prepared_import(move source, move raw, settings, scene, relief_reports.view_of(), groom)?
+    }
+    let (mf, welded, coarse_error) = finish_levels(move cook, levels, move base_stream,
+        move rig, move map_pool.maps, pixels)?
+    let (correction, lo, hi) = mo_compute_fits(mf, settings) catch {
+        pe_plugin.PluginError.Refused { message, .. } => fail .InvalidData { reason: message.clone() }
+        _ => fail .InvalidData { reason: "invalid model transform" }
+    }
+    mf.model.correction = .Some(correction)
+    let (motion, locomotion) = import_timing(mut mf, settings, correction, lo)?
+    let vmd1 = mf.write()
+    // Strict self-check: ensure `art.ModelFile.read` accepts our VMD1 with 0 faults!
+    let verified = art.ModelFile.read(vmd1.view_of()) catch {
+        e => fail .ValidationFailed { reason: "cooked VMD1 failed ModelFile.read verification: ${e}" }
+    }
+    // Expose the addressable in-memory model to callers after validating the
+    // same bytes that an independent application will receive.
+    let (mesh_id, _) = compute_model_mesh_ids(verified)
+    verified.model.source = scene.source_file.clone()
+    verified.model.mesh_id = move mesh_id
+    verified.model.vertex_count = verified.stream.vertices.len().to_u32()
+    verified.model.detail_vertex_count = verified.detail.vertices.len().to_u32()
+    let digest = pe_codec.digest(vmd1.view_of())
+    level_warnings(mut scene.warnings, verified, levels)
+    let summary = build_model_report_json(verified, input_triangles, digest, scene.warnings.view_of())
+    let base_report = enrich_import_report(move summary, scene, verified.model, levels,
+        welded, coarse_error, source_nodes, motion, locomotion, lo, hi)
+    let groom_opt_rep: Option<GroomSummary> = if any_groom { .Some(groom_total) } else { .None }
+    let report = mo_attach_report_extras(move base_report, relief_reports.view_of(), groom_opt_rep)
+    CookedModelOutput {
+        vmd1_bytes: move vmd1
+        digest
+        report_json: std.json.encode(ordered_model_report(report))
+        model_file: move verified
+    }
+}
+
+// ============================================================================
+// 4. Pose, Morph Controls, Skinning & Deformed Bounds Evaluation (`models.pose`)
+// ============================================================================
+
+pub struct ModelPoseEval {
+    pub pose: world.RigPose
+    pub morph_controls_applied: u64
+    pub bounds_min: [f32; 3]
+    pub bounds_max: [f32; 3]
+    pub lod_used: str
+    pub triangles: u64
+}
+
+priv fn mo_resolve_target(row: world.MorphRow, label: str) -> Option<u64> {
+    if label.starts_with("#") {
+        let n_opt: Option<u64> = try std.num.parse_u64(label[1u64..label.len()])
+        if n_opt is .Some(i) { return if i < row.targets.len() { .Some(i) } else { .None } }
+    }
+    for i in 0u64..row.targets.len() {
+        if row.targets[i].name == label { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mo_find_morph_row(rig: world.Rig, node: u64) -> Option<u64> {
+    for i in 0u64..rig.morphs.len() {
+        if rig.morphs[i].node == node { return .Some(i) }
+    }
+    .None
+}
+
+/// Evaluates `world.Rig.pose`, applies validated `animation.morphs` controls, and computes
+/// exact deformed mesh bounds on the chosen `lod` (`"coarse"` or `"fine"`).
+pub fn eval_model_pose(
+    mf: art.ModelFile,
+    clip_opt: Option<str>,
+    seconds: f32,
+    looping: bool,
+    anim_opt: Option<std.json.Value>,
+    lod_req: str,
+) -> ModelPoseEval fails { pe_plugin.PluginError } {
+    let rig = mf.model.rig
+    let clip_idx: Option<u64> = match clip_opt {
+        .Some(cname) => {
+            if cname.is_empty() {
+                .None
+            } else {
+                match rig.clip(cname) {
+                    .Some(ci) => .Some(ci)
+                    .None => fail pe_plugin.refused("invalid_request", "unknown clip ${cname}", "{}")
+                }
+            }
+        }
+        .None => .None
+    }
+
+    let tracks = world.RigTracks {
+        exact: mf.stream.keys.clone()
+        packed: mf.stream.packed.clone()
+    }
+    let pose = rig.pose(tracks, clip_idx, seconds, looping)
+
+    // Apply `animation.morphs` controls with strict range validation!
+    let controls_applied: u64 = 0u64
+    if anim_opt is .Some(anim) {
+        if anim.get_view("morphs") is .Some(mv) {
+            if mv is .List { items } {
+                for i in 0u64..items.len() {
+                    let item = items[i]
+                    let nlabel = mo_json_str(item, "node", "")
+                    let tlabel = mo_json_str(item, "target", "")
+                    let .Some(node_i) = rig.node(nlabel) else {
+                        fail pe_plugin.refused("invalid_request", "morph control references unknown node ${nlabel}", "{}")
+                    }
+                    let .Some(row_i) = mo_find_morph_row(rig, node_i) else {
+                        fail pe_plugin.refused("invalid_request", "morph control node ${nlabel} has no morph targets", "{}")
+                    }
+                    let .Some(t_i) = mo_resolve_target(rig.morphs[row_i], tlabel) else {
+                        fail pe_plugin.refused("invalid_request", "morph control references unknown target ${tlabel}", "{}")
+                    }
+                    let w = mo_json_f32(item, "weight", 0.0f32)
+                    if !std.f32.is_finite(w) || std.f32.abs(w) > world.VISUAL_MORPH_LIMIT {
+                        fail pe_plugin.refused("invalid_request", "morph weight ${w} exceeds limit ${world.VISUAL_MORPH_LIMIT}", "{}")
+                    }
+                    let mix = mo_json_f32(item, "mix", 1.0f32)
+                    if !std.f32.is_finite(mix) || mix < 0.0f32 || mix > 1.0f32 {
+                        fail pe_plugin.refused("invalid_request", "morph mix ${mix} must be within [0, 1]", "{}")
+                    }
+                    let cur = pose.weights[row_i][t_i]
+                    pose.weights[row_i][t_i] = cur * (1.0f32 - mix) + w * mix
+                    controls_applied += 1u64
+                }
+            }
+        }
+    }
+
+    // Choose stream according to requested LOD
+    let use_fine = (lod_req == "fine" || lod_req.is_empty()) && (mf.model.detail is .Some(_))
+    let lod_used = if use_fine { "fine" } else { "coarse" }
+    let xf = mo_correction(mf.model)
+
+    // Evaluate deformed vertex bounds (morphs + skinning + correction transform)
+    let have_pt = false
+    let lo = [0.0f32; 3]
+    let hi = [0.0f32; 3]
+    let total_tris: u64 = 0u64
+
+    let st_vlen = if use_fine { mf.detail.vertices.len() } else { mf.stream.vertices.len() }
+    for pi in 0u64..mf.model.pieces.len() {
+        let p = mf.model.pieces[pi]
+        let (first, count) = mo_piece_range(mf.model, use_fine, pi)
+        total_tris += count / 3u64
+
+        // Visit unique vertices in this piece range
+        let seen = Vec.filled<bool>(st_vlen, false)
+        for ii in first..(first + count) {
+            let vi_u32 = if use_fine { mf.detail.indices[ii] } else { mf.stream.indices[ii] }
+            let vi = vi_u32.to_u64()
+            if seen[vi] { continue }
+            seen[vi] = true
+            let (local_p, _local_n) = if use_fine {
+                mo_piece_deformed(p, rig, mf.detail, true, vi_u32, pose)
+            } else {
+                mo_piece_deformed(p, rig, mf.stream, false, vi_u32, pose)
+            }
+            let vert = if use_fine { mf.detail.vertices[vi] } else { mf.stream.vertices[vi] }
+            let world_p = mo_model_point(xf, p, pose, vert, local_p)
+            let wp = world_p.to_array()
+            if !have_pt {
+                lo = wp; hi = wp; have_pt = true
+            } else {
+                for c in 0u64..3u64 {
+                    if wp[c] < lo[c] { lo[c] = wp[c] }
+                    if wp[c] > hi[c] { hi[c] = wp[c] }
+                }
+            }
+        }
+    }
+
+    ModelPoseEval {
+        pose: move pose
+        morph_controls_applied: controls_applied
+        bounds_min: lo
+        bounds_max: hi
+        lod_used
+        triangles: total_tris
+    }
+}
+
+// ============================================================================
+// 4b. `models.mesh` — Exact 1:1 Port of `origin/main:model/prep/mesh.rs`
+// ============================================================================
+
+pub const MODEL_MESH_VERSION: u64 = 1u64
+pub const MODEL_MESH_ROW_LIMIT: u64 = 4096u64
+pub const MODEL_MESH_PAGE_BYTES: u64 = 512u64 * 1024u64
+
+/// Validates that `args` contains only keys accepted by `models.mesh`.
+pub fn validate_models_mesh_args(args: std.json.Value) fails { pe_plugin.PluginError } {
+    let .Object { keys, .. } = args else {
+        fail pe_plugin.refused("invalid_request", "models.mesh arguments must be an object", "{}")
+    }
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let ok = k == "session" || k == "op" || k == "revision" || k == "id"
+            || k == "table" || k == "lod" || k == "piece" || k == "pin"
+            || k == "limit" || k == "cursor"
+        if !ok {
+            fail pe_plugin.refused("invalid_request", "Unknown argument '${k}'", "{}")
+        }
+    }
+}
+
+priv fn mo_valid_mesh_table(t: str) -> bool {
+    t == "pieces" || t == "nodes" || t == "joints" || t == "vertices"
+        || t == "triangles" || t == "targets" || t == "morphs"
+}
+
+/// First-reference piece-local vertex numbering (`origin/main:mesh.rs::Addresses`).
+priv struct MoAddresses {
+    by_piece: Vec<u32>
+    by_stream: Vec<u32>
+}
+
+priv fn MoAddresses.build(stream_vlen: u64, indices: [u32]) -> MoAddresses {
+    let by_piece = Vec.new<u32>()
+    let by_stream = Vec.filled<u32>(stream_vlen, 0xffff_ffffu32)
+    for i in 0u64..indices.len() {
+        let v = indices[i]
+        let vi = v.to_u64()
+        if by_stream[vi] == 0xffff_ffffu32 {
+            by_stream[vi] = by_piece.len().to_u32()
+            by_piece.push(v)
+        }
+    }
+    MoAddresses { by_piece: move by_piece, by_stream: move by_stream }
+}
+
+priv fn mo_parse_cursor(cursor_opt: Option<str>, expected_owner: str, expired_msg: str, invalid_msg: str) -> u64 fails { pe_plugin.PluginError } {
+    let .Some(cursor) = cursor_opt else { return 0u64 }
+    let .Some(colon) = str_rfind_byte(cursor, 58u8) else {
+        fail pe_plugin.refused("invalid_request", invalid_msg, "{}")
+    }
+    let binding = str_slice(cursor, 0u64, colon)
+    let offset_s = str_slice(cursor, colon + 1u64, cursor.len())
+    if binding != expected_owner {
+        fail pe_plugin.refused("cursor_expired", expired_msg, "{\"current\":\"${expected_owner}\"}")
+    }
+    let parsed = std.num.parse_u64(offset_s) catch {
+        _ => fail pe_plugin.refused("invalid_request", invalid_msg, "{}")
+    }
+    parsed
+}
+
+priv fn mo_joint_skin_index(starts: [u64], global_joint: u64) -> u64 {
+    let skin: u64 = 0u64
+    for s in 0u64..starts.len() {
+        if starts[s] <= global_joint { skin = s } else { break }
+    }
+    skin
+}
+
+priv fn mo_piece_first(model: art.Model, detail: bool, pi: u64) -> u32 {
+    if detail {
+        match model.detail { .Some(d) => d.ranges[pi][0u64], .None => model.pieces[pi].first }
+    } else {
+        model.pieces[pi].first
+    }
+}
+
+priv fn mo_piece_target_scale(part: art.Piece, detail: bool, ti: u64) -> f32 fails { pe_plugin.PluginError } {
+    if detail && part.detail_morph is .Some(s) {
+        if ti < s.scales.len() { return s.scales[ti] }
+    } else if part.morph is .Some(s) {
+        if ti < s.scales.len() { return s.scales[ti] }
+    }
+    fail pe_plugin.refused("invalid_data", "missing morph span", "{}")
+}
+
+pub struct MoRowPage {
+    pub buf: MoJson
+    pub count: u64
+    pub bytes: u64
+}
+
+pub fn MoRowPage.new(initial_bytes: u64) -> MoRowPage {
+    let b = MoJson.with_capacity(1024u64)
+    b.byte(91u8) // '['
+    MoRowPage { buf: move b, count: 0u64, bytes: initial_bytes }
+}
+
+pub fn MoRowPage.push_mesh(mut p: MoRowPage, item_str: str) -> bool fails { pe_plugin.PluginError } {
+    let add_bytes = item_str.len() + 1u64
+    if p.bytes + add_bytes > MODEL_MESH_PAGE_BYTES {
+        if p.count == 0u64 {
+            fail pe_plugin.refused("invalid_request", "a single mesh row exceeds the page budget", "{}")
+        }
+        return false
+    }
+    if p.count > 0u64 { p.buf.byte(44u8) }
+    p.buf.raw(item_str)
+    p.bytes += add_bytes
+    p.count += 1u64
+    true
+}
+
+pub fn MoRowPage.push_pose(mut p: MoRowPage, item_str: str) -> bool {
+    let len = item_str.len()
+    if p.count > 0u64 && p.bytes + len > MODEL_POSE_PAGE_BYTES {
+        return false
+    }
+    if p.count > 0u64 { p.buf.byte(44u8) }
+    p.buf.raw(item_str)
+    p.bytes += len
+    p.count += 1u64
+    true
+}
+
+pub fn MoRowPage.finish(mut p: MoRowPage) -> str {
+    p.buf.byte(93u8) // ']'
+    p.buf.into_str()
+}
+
+/// Exact 1:1 port of `origin/main:plugins/importers/src/model/prep/mesh.rs::read_asset`.
+pub fn query_model_mesh_json(
+    revision: str,
+    asset_id: str,
+    digest: str,
+    settings_json: str,
+    mf: art.ModelFile,
+    args: std.json.Value,
+) -> str fails { pe_plugin.PluginError } {
+    validate_models_mesh_args(args)?
+    let table = mo_json_opt_str(args, "table")? ?? "pieces"
+    if !mo_valid_mesh_table(table) {
+        fail pe_plugin.refused("invalid_request", "unknown mesh table", "{}")
+    }
+    let lod = mo_json_opt_str(args, "lod")? ?? "fine"
+    if lod != "coarse" && lod != "fine" {
+        fail pe_plugin.refused("invalid_request", "mesh LOD must be coarse or fine", "{}")
+    }
+    let model = mf.model
+    let rig = model.rig
+    let has_detail = model.detail is .Some(_)
+    let detail = lod == "fine" && has_detail
+    let piece_i = mo_json_opt_i64(args, "piece")? ?? 0i64
+    if piece_i < 0i64 || piece_i.to_u64() >= model.pieces.len() {
+        fail pe_plugin.refused("invalid_request", "piece out of range", "{}")
+    }
+    let piece = piece_i.to_u64()
+    let part = model.pieces[piece]
+
+    let (mesh_id, rig_id) = compute_model_mesh_ids(mf)
+    let canon_settings = pe_codec.canonicalize_json(settings_json) catch { _ => settings_json.clone() }
+    let pin = pe_codec.digest("[\"models.mesh\",${MODEL_MESH_VERSION},${std.json.encode(asset_id)},${std.json.encode(digest)},$canon_settings,${std.json.encode(mesh_id)}]")
+
+    let req_pin = mo_json_opt_str(args, "pin")?
+    if req_pin is .Some(p) && p != pin {
+        fail pe_plugin.refused(
+            "mesh_changed",
+            "Rediscover the model and restart the cook",
+            "{\"asset\":\"${asset_id}\",\"pin\":\"${pin}\",\"meshId\":\"${mesh_id}\"}",
+        )
+    }
+
+    let owner = pe_codec.digest("[${std.json.encode(revision)},${std.json.encode(pin)},${std.json.encode(lod)},${std.json.encode(table)},$piece]")
+
+    let cursor_opt = mo_json_opt_str(args, "cursor")?
+    let start = mo_parse_cursor(
+        cursor_opt,
+        owner,
+        "The revision, mesh or requested table changed",
+        "invalid mesh cursor",
+    )?
+    let limit_i = mo_json_opt_i64(args, "limit")? ?? 128i64
+    if limit_i < 1i64 || limit_i.to_u64() > MODEL_MESH_ROW_LIMIT {
+        fail pe_plugin.refused("invalid_request", "mesh limit must be 1..${MODEL_MESH_ROW_LIMIT}", "{}")
+    }
+    let limit = limit_i.to_u64()
+
+    let xf = mo_correction(model)
+    let tracks = world.RigTracks {
+        exact: mf.stream.keys.clone()
+        packed: mf.stream.packed.clone()
+    }
+    let pose = rig.pose(tracks, .None, 0.0f32, false)
+    for ni in 0u64..pose.nodes.len() {
+        if !mo_mat4_is_finite(xf.mul_mat4(pose.nodes[ni])) {
+            fail pe_plugin.refused("invalid_data", "non-finite bind pose", "{}")
+        }
+    }
+    for ji in 0u64..pose.joints.len() {
+        if !mo_mat4_is_finite(xf.mul_mat4(pose.joints[ji])) {
+            fail pe_plugin.refused("invalid_data", "non-finite bind pose", "{}")
+        }
+    }
+
+    let st_vlen = if detail { mf.detail.vertices.len() } else { mf.stream.vertices.len() }
+    let st_ilen = if detail { mf.detail.indices.len() } else { mf.stream.indices.len() }
+    let total: u64 = 0u64
+    let page = MoRowPage.new(2u64)
+
+    if table == "pieces" {
+        total = model.pieces.len()
+        if start > total { fail pe_plugin.refused("invalid_request", "mesh cursor out of range", "{}") }
+        let seen = Vec.filled<u64>(st_vlen, 0xffff_ffff_ffff_ffffu64)
+        let stop = if start + limit < total { start + limit } else { total }
+        for i in start..stop {
+            let p = model.pieces[i]
+            let (r_first, r_count) = mo_piece_range(model, detail, i)
+            let vcnt: u64 = 0u64
+            for k in r_first..(r_first + r_count) {
+                let vid = (if detail { mf.detail.indices[k] } else { mf.stream.indices[k] }).to_u64()
+                if seen[vid] != i {
+                    seen[vid] = i
+                    vcnt += 1u64
+                }
+            }
+            let rj = MoJson.with_capacity(256u64)
+            rj.raw("{\"index\":"); rj.u64_val(i)
+            rj.raw(",\"node\":"); rj.opt_u64_val(p.node)
+            rj.raw(",\"skin\":"); rj.opt_u64_val(p.skin)
+            rj.raw(",\"materialIndex\":"); rj.opt_u32_val(p.material.texture)
+            rj.raw(",\"material\":"); rj.finish_obj(p.material)
+            rj.raw(",\"streamFirst\":"); rj.u64_val(mo_piece_first(model, detail, i).to_u64())
+            rj.raw(",\"vertices\":"); rj.u64_val(vcnt)
+            rj.raw(",\"triangles\":"); rj.u64_val(r_count / 3u64)
+            rj.raw(",\"targets\":"); rj.u64_val(mo_piece_target_count(p, detail))
+            rj.byte(125u8)
+            if !page.push_mesh(rj.into_str())? { break }
+        }
+    } else if table == "nodes" {
+        total = rig.nodes.len()
+        if start > total { fail pe_plugin.refused("invalid_request", "mesh cursor out of range", "{}") }
+        let stop = if start + limit < total { start + limit } else { total }
+        for i in start..stop {
+            let node = rig.nodes[i]
+            let local = match node.matrix { .Some(m) => m, .None => mo_bone_trs_matrix(node.rest) }
+            let world_m = xf.mul_mat4(pose.nodes[i])
+            let rj = MoJson.with_capacity(384u64)
+            rj.raw("{\"index\":"); rj.u64_val(i)
+            rj.raw(",\"poseKey\":"); rj.u64_val(i)
+            rj.raw(",\"key\":"); rj.str_val("#${i}")
+            rj.raw(",\"name\":"); rj.str_val(node.name)
+            rj.raw(",\"parent\":"); rj.opt_u64_val(node.parent)
+            rj.raw(",\"local\":"); rj.f32_slice(local.to_cols_array())
+            rj.raw(",\"matrix\":"); rj.f32_slice(world_m.to_cols_array())
+            rj.byte(125u8)
+            if !page.push_mesh(rj.into_str())? { break }
+        }
+    } else if table == "joints" {
+        total = mo_rig_joint_count(rig)
+        if start > total { fail pe_plugin.refused("invalid_request", "mesh cursor out of range", "{}") }
+        let stop = if start + limit < total { start + limit } else { total }
+        for i in start..stop {
+            let skin = mo_joint_skin_index(pose.starts.view_of(), i)
+            let joint = i - pose.starts[skin]
+            let s = rig.skins[skin]
+            let node = s.joints[joint]
+            let pal = xf.mul_mat4(pose.joints[i])
+            let rj = MoJson.with_capacity(384u64)
+            rj.raw("{\"index\":"); rj.u64_val(i)
+            rj.raw(",\"skin\":"); rj.u64_val(skin)
+            rj.raw(",\"joint\":"); rj.u64_val(joint)
+            rj.raw(",\"node\":"); rj.u64_val(node)
+            rj.raw(",\"poseKey\":"); rj.u64_val(node)
+            rj.raw(",\"inverseBind\":"); rj.f32_slice(s.inverse[joint].to_cols_array())
+            rj.raw(",\"palette\":"); rj.f32_slice(pal.to_cols_array())
+            rj.byte(125u8)
+            if !page.push_mesh(rj.into_str())? { break }
+        }
+    } else if table == "targets" {
+        let mrow_opt: Option<u64> = match part.node {
+            .Some(ni) => mo_find_morph_row(rig, ni)
+            .None => .None
+        }
+        total = match mrow_opt { .Some(ri) => rig.morphs[ri].targets.len(), .None => 0u64 }
+        if start > total { fail pe_plugin.refused("invalid_request", "mesh cursor out of range", "{}") }
+        let stop = if start + limit < total { start + limit } else { total }
+        if mrow_opt is .Some(ri) {
+            let mrow = rig.morphs[ri]
+            for t in start..stop {
+                let target = mrow.targets[t]
+                let sc = mo_piece_target_scale(part, detail, t)?
+                let rj = MoJson.with_capacity(128u64)
+                rj.raw("{\"index\":"); rj.u64_val(t)
+                rj.raw(",\"node\":"); rj.opt_u64_val(part.node)
+                rj.raw(",\"name\":"); rj.str_val(target.name)
+                rj.raw(",\"weight\":"); rj.f32_val(target.weight)
+                rj.raw(",\"scale\":"); rj.f32_val(sc)
+                rj.byte(125u8)
+                if !page.push_mesh(rj.into_str())? { break }
+            }
+        }
+    } else {
+        let (r_first, r_count) = mo_piece_range(model, detail, piece)
+        let ids_slice = if detail {
+            mf.detail.indices.view_of()[r_first..(r_first + r_count)]
+        } else {
+            mf.stream.indices.view_of()[r_first..(r_first + r_count)]
+        }
+        let addr = MoAddresses.build(st_vlen, ids_slice)
+        let vertices = addr.by_piece.len()
+        if table == "triangles" {
+            total = r_count / 3u64
+            if start > total { fail pe_plugin.refused("invalid_request", "mesh cursor out of range", "{}") }
+            let stop = if start + limit < total { start + limit } else { total }
+            for i in start..stop {
+                let s0 = ids_slice[i * 3u64]
+                let s1 = ids_slice[i * 3u64 + 1u64]
+                let s2 = ids_slice[i * 3u64 + 2u64]
+                let l0 = addr.by_stream[s0.to_u64()]
+                let l1 = addr.by_stream[s1.to_u64()]
+                let l2 = addr.by_stream[s2.to_u64()]
+                let rj = MoJson.with_capacity(96u64)
+                rj.raw("{\"index\":"); rj.u64_val(i)
+                rj.raw(",\"indices\":"); rj.u32_3([l0, l1, l2])
+                rj.raw(",\"streamIndices\":"); rj.u32_3([s0, s1, s2])
+                rj.byte(125u8)
+                if !page.push_mesh(rj.into_str())? { break }
+            }
+        } else if table == "vertices" {
+            total = vertices
+            if start > total { fail pe_plugin.refused("invalid_request", "mesh cursor out of range", "{}") }
+            let stop = if start + limit < total { start + limit } else { total }
+            for i in start..stop {
+                let s_idx = addr.by_piece[i]
+                let v = if detail { mf.detail.vertices[s_idx.to_u64()] } else { mf.stream.vertices[s_idx.to_u64()] }
+                let (local_p, morphed_n) = if detail {
+                    mo_piece_deformed(part, rig, mf.detail, true, s_idx, pose)
+                } else {
+                    mo_piece_deformed(part, rig, mf.stream, false, s_idx, pose)
+                }
+                let rest_p = mo_model_point(xf, part, pose, v, local_p)
+                if !local_p.is_finite() || !rest_p.is_finite() {
+                    fail pe_plugin.refused("invalid_data", "non-finite rest position", "{}")
+                }
+                let raw_n = pe_math.Vec3.new(
+                    v.normal[0u64].to_f32() / 127.0f32,
+                    v.normal[1u64].to_f32() / 127.0f32,
+                    v.normal[2u64].to_f32() / 127.0f32,
+                )
+                let unit_n = mo_vec3_normalize_or(raw_n, pe_math.Vec3.unit_y())
+                let rj = MoJson.with_capacity(384u64)
+                rj.raw("{\"index\":"); rj.u64_val(i)
+                rj.raw(",\"streamIndex\":"); rj.u64_val(s_idx.to_u64())
+                rj.raw(",\"position\":"); rj.f32_slice(v.pos)
+                rj.raw(",\"normal\":"); rj.f32_slice(unit_n.to_array())
+                rj.raw(",\"normalBytes\":"); rj.i8_4(v.normal)
+                rj.raw(",\"uv\":"); rj.f32_slice(v.uv)
+                rj.raw(",\"color\":"); rj.u8_4(v.color)
+                rj.raw(",\"weights\":"); rj.u8_4(v.weights)
+                rj.raw(",\"joints\":"); rj.u16_4(v.joints)
+                rj.raw(",\"nodes\":")
+                match part.skin {
+                    .Some(si) => {
+                        let sk = rig.skins[si]
+                        let ns: [u64; 4] = [
+                            sk.joints[v.joints[0u64].to_u64()],
+                            sk.joints[v.joints[1u64].to_u64()],
+                            sk.joints[v.joints[2u64].to_u64()],
+                            sk.joints[v.joints[3u64].to_u64()],
+                        ]
+                        rj.u64_4(ns)
+                    }
+                    .None => rj.raw("null")
+                }
+                rj.raw(",\"restPosition\":"); rj.f32_slice(rest_p.to_array())
+                rj.raw(",\"morphedPosition\":"); rj.f32_slice(local_p.to_array())
+                rj.raw(",\"morphedNormal\":"); rj.f32_slice(morphed_n.to_array())
+                rj.byte(125u8)
+                if !page.push_mesh(rj.into_str())? { break }
+            }
+        } else if table == "morphs" {
+            let n_targets = mo_piece_target_count(part, detail)
+            total = vertices * n_targets
+            if start > total { fail pe_plugin.refused("invalid_request", "mesh cursor out of range", "{}") }
+            let stop = if start + limit < total { start + limit } else { total }
+            for i in start..stop {
+                let target = i / vertices
+                let vertex = i % vertices
+                let s_idx = addr.by_piece[vertex]
+                let delta = art.MorphDelta { position: [0i16; 3], normal: [0i16; 3] }
+                let scale: f32 = 1.0f32
+                if detail && part.detail_morph is .Some(ms) {
+                    delta = mo_span_delta(ms, mf.detail, target, s_idx)
+                    scale = ms.scales[target]
+                } else if part.morph is .Some(ms) {
+                    delta = mo_span_delta(ms, mf.stream, target, s_idx)
+                    scale = ms.scales[target]
+                } else {
+                    fail pe_plugin.refused("invalid_data", "missing morph span", "{}")
+                }
+                let disp = delta.displacement(scale)
+                if !disp.is_finite() {
+                    fail pe_plugin.refused("invalid_data", "non-finite morph displacement", "{}")
+                }
+                let dir = delta.direction()
+                let rj = MoJson.with_capacity(192u64)
+                rj.raw("{\"index\":"); rj.u64_val(i)
+                rj.raw(",\"target\":"); rj.u64_val(target)
+                rj.raw(",\"vertex\":"); rj.u64_val(vertex)
+                rj.raw(",\"streamIndex\":"); rj.u64_val(s_idx.to_u64())
+                rj.raw(",\"position\":"); rj.f32_slice(disp.to_array())
+                rj.raw(",\"normal\":"); rj.f32_slice(dir.to_array())
+                rj.byte(125u8)
+                if !page.push_mesh(rj.into_str())? { break }
+            }
+        } else {
+            fail pe_plugin.refused("invalid_request", "unknown mesh table", "{}")
+        }
+    }
+    let row_count = page.count
+    let rows_json = page.finish()
+
+    let end = start + row_count
+    let truncated = end < total
+    let out = MoJson.with_capacity(rows_json.len() + 1024u64)
+    out.raw("{\"version\":"); out.u64_val(MODEL_MESH_VERSION)
+    out.raw(",\"revision\":"); out.str_val(revision)
+    out.raw(",\"asset\":"); out.str_val(asset_id)
+    out.raw(",\"assetKey\":"); out.u64_val(pe_plugin.entity_key(asset_id).to_u64())
+    out.raw(",\"digest\":"); out.str_val(digest)
+    out.raw(",\"meshId\":"); out.str_val(mesh_id)
+    out.raw(",\"rigId\":"); out.str_val(rig_id)
+    out.raw(",\"pin\":"); out.str_val(pin)
+    out.raw(",\"table\":"); out.str_val(table)
+    out.raw(",\"lod\":"); out.str_val(lod)
+    out.raw(",\"stream\":"); out.str_val(if detail { "fine" } else { "coarse" })
+    out.raw(",\"piece\":"); out.u64_val(piece)
+    out.raw(",\"summary\":{\"pieces\":"); out.u64_val(model.pieces.len())
+    out.raw(",\"nodes\":"); out.u64_val(rig.nodes.len())
+    out.raw(",\"skins\":"); out.u64_val(rig.skins.len())
+    out.raw(",\"joints\":"); out.u64_val(mo_rig_joint_count(rig))
+    out.raw(",\"hasDetail\":"); out.bool_val(has_detail)
+    out.raw(",\"correction\":"); out.f32_slice(xf.to_cols_array())
+    out.raw(",\"streamVertices\":"); out.u64_val(st_vlen)
+    out.raw(",\"streamIndices\":"); out.u64_val(st_ilen)
+    out.raw(",\"selected\":{\"node\":"); out.opt_u64_val(part.node)
+    out.raw(",\"skin\":"); out.opt_u64_val(part.skin)
+    out.raw(",\"materialIndex\":"); out.opt_u32_val(part.material.texture)
+    out.raw(",\"streamFirst\":"); out.u64_val(mo_piece_first(model, detail, piece).to_u64())
+    out.raw("}},\"start\":"); out.u64_val(start)
+    out.raw(",\"rows\":"); out.raw(rows_json)
+    out.raw(",\"total\":"); out.u64_val(total)
+    out.raw(",\"truncated\":"); out.bool_val(truncated)
+    out.raw(",\"cursor\":")
+    if truncated { out.str_val("${owner}:${end}") } else { out.raw("null") }
+    out.byte(125u8)
+    out.into_str()
+}
+
+// ============================================================================
+// 4c. `models.inspect` / `models.pose` — Exact 1:1 Port of `origin/main:inspect.rs`
+// ============================================================================
+
+priv const MODEL_POSE_PAGE_BYTES: u64 = 65536u64
+
+priv fn mo_page_query_hash(revision: str, op: str, digest: str, args: std.json.Value) -> str {
+    let q = std.json.object()
+    if args is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if k == "cursor" || k == "limit" || k == "session" || k == "revision" || k == "op" { continue }
+            q.push(k.clone(), values[i].clone())
+        }
+    }
+    let q_canon = encode_json_val(q.finish())
+    let h = pe_codec.Blake3Hasher.new()
+    mo_hash_str_lp(mut h, "models.inspect.cursor")
+    mo_hash_str_lp(mut h, revision)
+    mo_hash_str_lp(mut h, op)
+    mo_hash_str_lp(mut h, digest)
+    mo_hash_str_lp(mut h, q_canon)
+    h.finish_hex()
+}
+
+priv fn mo_unique_u32(indices: [u32]) -> Vec<u32> {
+    let ids = Vec.with_capacity<u32>(indices.len())
+    for i in 0u64..indices.len() { ids.push(indices[i]) }
+    ids.sort()
+    let out = Vec.with_capacity<u32>(ids.len())
+    for i in 0u64..ids.len() {
+        if i == 0u64 || ids[i] != ids[i - 1u64] { out.push(ids[i]) }
+    }
+    out
+}
+
+/// Shared by inspection, posed mesh reads and modular character previews.
+/// Keep the selected time and effective clip aligned with the controlled pose.
+struct MoSample {
+    requested: Option<str>
+    clip: Option<str>
+    seconds: f32
+    decision: Option<LocoSelection>
+    locomotion: bool
+    pose: ControlledPose
+}
+
+fn mo_sample(mf: art.ModelFile,asset_settings: std.json.Value,args: std.json.Value) -> MoSample fails { pe_plugin.PluginError } {
+    let clip_opt = mo_json_opt_str(args, "clip")?
+    let seconds = mo_json_f32(args, "seconds", 0.0f32)
+    if !std.f32.is_finite(seconds) || std.f32.abs(seconds) > 1.0e6f32 {
+        fail pe_plugin.refused("invalid_request", "invalid pose time", "{}")
+    }
+    let looping = mo_json_bool(args, "looping", false)
+
+    let model = mf.model
+    let rig = model.rig
+    let xf = mo_correction(model)
+
+    let clip_idx: Option<u64> = match clip_opt {
+        .Some(cname) => {
+            if cname.is_empty() {
+                .None
+            } else {
+                match rig.clip(cname) {
+                    .Some(ci) => .Some(ci)
+                    .None => fail pe_plugin.refused("invalid_request", "unknown clip ${cname}", "{}")
+                }
+            }
+        }
+        .None => .None
+    }
+
+    let anim_opt: Option<PoseAnimationInput> = match args.get_view("animation") {
+        .Some(av) if !av.is_null() => .Some(PoseAnimationInput.parse_json(av.to_owned())?)
+        _ => .None
+    }
+
+    let eff_clip = clip_opt.clone()
+    let eff_seconds = seconds
+    let loco_decision: Option<LocoSelection> = .None
+    if anim_opt.take() is .Some(a) {
+        if a.locomotion.take() is .Some(gait) {
+            let motion = loco_tracks_from_settings(asset_settings)?
+            let db = MotionIndex.new(motion)?
+            let floor = mo_json_f32(args, "floor", 0.0f32)
+            let updated_gait = gait.clone_runtime()
+            let (p_clip, p_sec, p_rate) = db.preview(mut updated_gait, eff_clip.clone(), eff_seconds, a.rate, pe_math.Mat4.identity(), 1.0f32, floor)?
+            eff_clip = p_clip.clone()
+            eff_seconds = p_sec
+            a.rate = p_rate
+            clip_idx = match eff_clip {
+                .Some(cs) => rig.clip(cs)
+                .None => .None
+            }
+            if clip_idx is .None {
+                fail pe_plugin.refused("invalid_request", "motion index does not match the model", "{}")
+            }
+            loco_decision = match updated_gait.decision {
+                .Some(d) => .Some(d.clone_sel())
+                .None => .None
+            }
+            a.locomotion = .Some(move updated_gait)
+        }
+        anim_opt = .Some(move a)
+    }
+    let has_loco = match anim_opt {
+        .Some(a) => a.locomotion is .Some(_)
+        .None => false
+    }
+
+    let tracks = world.RigTracks {
+        exact: mf.stream.keys.clone()
+        packed: mf.stream.packed.clone()
+    }
+    let pose = eval_controlled_pose(rig, tracks, clip_idx, eff_seconds, looping, xf, anim_opt)
+
+    MoSample { requested: move clip_opt,clip: move eff_clip,seconds: eff_seconds,
+        decision: move loco_decision,locomotion: has_loco,pose: move pose }
+}
+
+/// Exact 1:1 port of `origin/main:plugins/importers/src/model/prep/inspect.rs::inspect`
+/// supporting `pieces`, `nodes`, `bones`, `morphs`, `clips`, `motion`, `triangles`, `vertices`, `weights`, `materials`
+/// with cursor pagination (`limit` 1..=250, 64 KiB page budget, `cursor_expired` enforcement),
+/// plus full controlled pose evaluation (`layers`, `look`, `ik`, `morphs`, `locomotion` + `floor` planting & sole surfaces).
+pub fn query_model_inspect_pose_json(
+    revision: str,
+    op: str,
+    asset_id: str,
+    digest: str,
+    asset_settings: std.json.Value,
+    mf: art.ModelFile,
+    args: std.json.Value,
+) -> str fails { pe_plugin.PluginError } {
+    let default_table = if op == "models.pose" { "nodes" } else { "pieces" }
+    let table = mo_json_opt_str(args, "table")? ?? default_table
+    let lod = mo_json_opt_str(args, "lod")? ?? "fine"
+    if lod != "fine" && lod != "coarse" {
+        fail pe_plugin.refused("invalid_request", "lod must be coarse or fine", "{}")
+    }
+    let fine = lod == "fine"
+    let detail = fine && (mf.model.detail is .Some(_))
+    let piece_i = mo_json_opt_i64(args, "piece")? ?? 0i64
+    let model = mf.model
+    let rig = model.rig
+    let xf = mo_correction(model)
+    let sample = mo_sample(mf,asset_settings,args)?
+    let clip_opt = move sample.requested
+    let eff_clip = move sample.clip
+    let eff_seconds = sample.seconds
+    let loco_decision = move sample.decision
+    let has_loco = sample.locomotion
+    let pose = move sample.pose
+
+    // Evaluate deformed vertex bounds on requested LOD
+    let have_pt = false
+    let bounds_min = [0.0f32; 3]
+    let bounds_max = [0.0f32; 3]
+    let st_vlen = if detail { mf.detail.vertices.len() } else { mf.stream.vertices.len() }
+    for pi in 0u64..model.pieces.len() {
+        let p = model.pieces[pi]
+        let (first, count) = mo_piece_range(model, detail, pi)
+        let seen = Vec.filled<bool>(st_vlen, false)
+        for ii in first..(first + count) {
+            let vi_u32 = if detail { mf.detail.indices[ii] } else { mf.stream.indices[ii] }
+            let vi = vi_u32.to_u64()
+            if seen[vi] { continue }
+            seen[vi] = true
+            let (local_p, _) = if detail {
+                pe_piece_deformed(p, rig, mf.detail, true, vi_u32, pose)
+            } else {
+                pe_piece_deformed(p, rig, mf.stream, false, vi_u32, pose)
+            }
+            let vert = if detail { mf.detail.vertices[vi] } else { mf.stream.vertices[vi] }
+            let wp = pe_model_point(xf, p, pose, vert, local_p).to_array()
+            if !have_pt {
+                bounds_min = wp; bounds_max = wp; have_pt = true
+            } else {
+                for c in 0u64..3u64 {
+                    if wp[c] < bounds_min[c] { bounds_min[c] = wp[c] }
+                    if wp[c] > bounds_max[c] { bounds_max[c] = wp[c] }
+                }
+            }
+        }
+    }
+
+    let bind = mo_page_query_hash(revision, op, digest, args)
+    let cursor_opt = mo_json_opt_str(args, "cursor")?
+    let start = mo_parse_cursor(cursor_opt, bind, "Model revision or sample changed", "invalid cursor")?
+    let raw_limit = mo_json_opt_i64(args, "limit")? ?? 25i64
+    let limit: u64 = if raw_limit < 1i64 { 1u64 } else if raw_limit > 250i64 { 250u64 } else { raw_limit.to_u64() }
+
+    let total: u64 = 0u64
+    let row_count: u64 = 0u64
+    let rows_json_str = ""
+    let uv_summary: Option<std.json.Value> = .None
+
+    if table == "motion" {
+        let (m_rows, m_total, m_cnt) = query_motion_table_rows(asset_settings, clip_opt.clone(), start, limit)?
+        rows_json_str = move m_rows
+        total = m_total
+        row_count = m_cnt
+    } else {
+        let rows_buf = MoJson.with_capacity(1024u64)
+        rows_buf.byte(91u8) // '['
+        let page_bytes: u64 = 0u64
+
+        let push_pose_row = |item_str: str| -> bool {
+            let len = item_str.len()
+            if row_count > 0u64 && page_bytes + len > MODEL_POSE_PAGE_BYTES {
+                return false
+            }
+            if row_count > 0u64 { rows_buf.byte(44u8) }
+            rows_buf.raw(item_str)
+            page_bytes += len
+            row_count += 1u64
+            true
+        }
+
+        if table == "nodes" || table == "joints" {
+            total = rig.nodes.len()
+            if start > total { fail pe_plugin.refused("invalid_request", "invalid model cursor", "{}") }
+            let stop = if start + limit < total { start + limit } else { total }
+            for i in start..stop {
+                let n = rig.nodes[i]
+                let world_m = xf.mul_mat4(pose.nodes[i])
+                let rj = MoJson.with_capacity(384u64)
+                rj.raw("{\"index\":"); rj.u64_val(i)
+                rj.raw(",\"name\":"); rj.str_val(n.name)
+                rj.raw(",\"key\":"); rj.str_val("#${i}")
+                rj.raw(",\"parent\":"); rj.opt_u64_val(n.parent)
+                rj.raw(",\"rest\":{\"translation\":"); rj.f32_slice(n.rest.translation)
+                rj.raw(",\"rotation\":"); rj.f32_slice(n.rest.rotation)
+                rj.raw(",\"scale\":"); rj.f32_slice(n.rest.scale)
+                rj.raw("},\"matrix\":"); rj.f32_slice(world_m.to_cols_array())
+                rj.raw(",\"position\":"); rj.f32_slice(world_m.w_axis.truncate().to_array())
+                rj.raw(",\"worldPosition\":"); rj.f32_slice(world_m.w_axis.truncate().to_array())
+                rj.raw(",\"matrixOnly\":"); rj.bool_val(n.matrix is .Some(_))
+                rj.byte(125u8)
+                if !push_pose_row(rj.into_str()) { break }
+            }
+        } else if table == "morphs" {
+            let lookup_node = Vec.new<u64>()
+            let lookup_row = Vec.new<u64>()
+            let lookup_t = Vec.new<u64>()
+            for ri in 0u64..rig.morphs.len() {
+                let mr = rig.morphs[ri]
+                for ti in 0u64..mr.targets.len() {
+                    lookup_node.push(mr.node)
+                    lookup_row.push(ri)
+                    lookup_t.push(ti)
+                }
+            }
+            total = lookup_node.len()
+            if start > total { fail pe_plugin.refused("invalid_request", "invalid model cursor", "{}") }
+            let stop = if start + limit < total { start + limit } else { total }
+            for i in start..stop {
+                let node = lookup_node[i]
+                let ri = lookup_row[i]
+                let ti = lookup_t[i]
+                let target = rig.morphs[ri].targets[ti]
+                let w = if ri < pose.weights.len() && ti < pose.weights[ri].len() { pose.weights[ri][ti] } else { target.weight }
+                let nname = if node < rig.nodes.len() { rig.nodes[node].name } else { "#${node}" }
+                let rj = MoJson.with_capacity(192u64)
+                rj.raw("{\"node\":"); rj.u64_val(node)
+                rj.raw(",\"name\":"); rj.str_val(nname)
+                rj.raw(",\"index\":"); rj.u64_val(ti)
+                rj.raw(",\"target\":"); rj.str_val(target.name)
+                rj.raw(",\"rest\":"); rj.f32_val(target.weight)
+                rj.raw(",\"weight\":"); rj.f32_val(w)
+                rj.raw(",\"key\":"); rj.str_val("#${ti}")
+                rj.byte(125u8)
+                if !push_pose_row(rj.into_str()) { break }
+            }
+        } else if table == "bones" {
+            total = mo_rig_joint_count(rig)
+            if start > total { fail pe_plugin.refused("invalid_request", "invalid model cursor", "{}") }
+            let inf_verts = Vec.filled<u64>(total, 0u64)
+            let inf_wsum = Vec.filled<f32>(total, 0.0f32)
+            for pi in 0u64..model.pieces.len() {
+                let p = model.pieces[pi]
+                let .Some(si) = p.skin else { continue }
+                let sk_base = pose.starts[si]
+                let sk_len = rig.skins[si].joints.len()
+                let (r_first, r_count) = mo_piece_range(model, detail, pi)
+                let slice = if detail {
+                    mf.detail.indices.view_of()[r_first..(r_first + r_count)]
+                } else {
+                    mf.stream.indices.view_of()[r_first..(r_first + r_count)]
+                }
+                let uids = mo_unique_u32(slice)
+                for ui in 0u64..uids.len() {
+                    let v = if detail { mf.detail.vertices[uids[ui].to_u64()] } else { mf.stream.vertices[uids[ui].to_u64()] }
+                    for k in 0u64..4u64 {
+                        let w = v.weights[k]
+                        if w == 0u8 { continue }
+                        let ji = v.joints[k].to_u64()
+                        if ji < sk_len {
+                            let g = sk_base + ji
+                            inf_verts[g] += 1u64
+                            inf_wsum[g] += w.to_f32() / 255.0f32
+                        }
+                    }
+                }
+            }
+            let stop = if start + limit < total { start + limit } else { total }
+            for i in start..stop {
+                let skin = mo_joint_skin_index(pose.starts.view_of(), i)
+                let joint = i - pose.starts[skin]
+                let s = rig.skins[skin]
+                let node = s.joints[joint]
+                let matrix = xf.mul_mat4(pose.nodes[node])
+                let rj = MoJson.with_capacity(512u64)
+                rj.raw("{\"skin\":"); rj.u64_val(skin)
+                rj.raw(",\"joint\":"); rj.u64_val(joint)
+                rj.raw(",\"node\":"); rj.u64_val(node)
+                rj.raw(",\"name\":"); rj.str_val(rig.nodes[node].name)
+                rj.raw(",\"parent\":"); rj.opt_u64_val(rig.nodes[node].parent)
+                rj.raw(",\"position\":"); rj.f32_slice(matrix.w_axis.truncate().to_array())
+                rj.raw(",\"matrix\":"); rj.f32_slice(matrix.to_cols_array())
+                rj.raw(",\"inverseBind\":"); rj.f32_slice(s.inverse[joint].to_cols_array())
+                rj.raw(",\"influencedVertices\":"); rj.u64_val(inf_verts[i])
+                rj.raw(",\"weightSum\":"); rj.f32_val(inf_wsum[i])
+                rj.byte(125u8)
+                if !push_pose_row(rj.into_str()) { break }
+            }
+        } else if table == "clips" {
+            total = rig.clips.len()
+            if start > total { fail pe_plugin.refused("invalid_request", "invalid model cursor", "{}") }
+            let stop = if start + limit < total { start + limit } else { total }
+            let motion_obj_opt = asset_settings.get_view("motion")
+            for i in start..stop {
+                let cl = rig.clips[i]
+                let markers_json = "[]"
+                let root_samples: u64 = 0u64
+                if motion_obj_opt is .Some(mv) {
+                    if mv.get_view(cl.name) is .Some(tv) {
+                        if tv.get_view("markers") is .Some(mkv) && !mkv.is_null() {
+                            markers_json = encode_json_val(mkv.to_owned())
+                        }
+                        if tv.get_view("root") is .Some(.List { items }) {
+                            root_samples = items.len()
+                        }
+                    }
+                }
+                let rj = MoJson.with_capacity(192u64)
+                rj.raw("{\"index\":"); rj.u64_val(i)
+                rj.raw(",\"name\":"); rj.str_val(cl.name)
+                rj.raw(",\"seconds\":"); rj.f32_val(cl.length)
+                rj.raw(",\"length\":"); rj.f32_val(cl.length)
+                rj.raw(",\"channels\":"); rj.u64_val(cl.channels.len())
+                rj.raw(",\"markers\":"); rj.raw(markers_json)
+                rj.raw(",\"rootSamples\":"); rj.u64_val(root_samples)
+                rj.byte(125u8)
+                if !push_pose_row(rj.into_str()) { break }
+            }
+        } else if table == "pieces" {
+            total = model.pieces.len()
+            if start > total { fail pe_plugin.refused("invalid_request", "invalid model cursor", "{}") }
+            let stop = if start + limit < total { start + limit } else { total }
+            let has_det = model.detail is .Some(_)
+            for i in start..stop {
+                let p = model.pieces[i]
+                let (_hf, hc) = mo_piece_range(model, has_det, i)
+                let rj = MoJson.with_capacity(256u64)
+                rj.raw("{\"index\":"); rj.u64_val(i)
+                rj.raw(",\"node\":"); rj.opt_u64_val(p.node)
+                rj.raw(",\"skin\":"); rj.opt_u64_val(p.skin)
+                rj.raw(",\"min\":"); rj.f32_slice(p.min)
+                rj.raw(",\"max\":"); rj.f32_slice(p.max)
+                rj.raw(",\"coarseTriangles\":"); rj.u64_val(p.count.to_u64() / 3u64)
+                rj.raw(",\"triangles\":"); rj.u64_val(hc / 3u64)
+                rj.raw(",\"material\":"); rj.finish_obj(p.material)
+                rj.byte(125u8)
+                if !push_pose_row(rj.into_str()) { break }
+            }
+        } else if table == "vertices" || table == "weights" {
+            if piece_i < 0i64 || piece_i.to_u64() >= model.pieces.len() {
+                fail pe_plugin.refused("invalid_request", "piece out of range", "{}")
+            }
+            let part_idx = piece_i.to_u64()
+            let piece = model.pieces[part_idx]
+            let (r_first, r_count) = mo_piece_range(model, detail, part_idx)
+            let slice = if detail {
+                mf.detail.indices.view_of()[r_first..(r_first + r_count)]
+            } else {
+                mf.stream.indices.view_of()[r_first..(r_first + r_count)]
+            }
+            let ids = mo_unique_u32(slice)
+            total = ids.len()
+            if start > total { fail pe_plugin.refused("invalid_request", "invalid model cursor", "{}") }
+            let stop = if start + limit < total { start + limit } else { total }
+            for i in start..stop {
+                let vid = ids[i]
+                let v = if detail { mf.detail.vertices[vid.to_u64()] } else { mf.stream.vertices[vid.to_u64()] }
+                let (point, normal) = if detail {
+                    pe_piece_deformed(piece, rig, mf.detail, true, vid, pose)
+                } else {
+                    pe_piece_deformed(piece, rig, mf.stream, false, vid, pose)
+                }
+                let world_p = pe_model_point(xf, piece, pose, v, point)
+                let rj = MoJson.with_capacity(256u64)
+                rj.raw("{\"index\":"); rj.u64_val(vid.to_u64())
+                rj.raw(",\"piece\":"); rj.u64_val(part_idx)
+                rj.raw(",\"uv\":"); rj.f32_slice(v.uv)
+                rj.raw(",\"bind\":"); rj.f32_slice(v.pos)
+                rj.raw(",\"localNormal\":"); rj.f32_slice(normal.to_array())
+                rj.raw(",\"position\":"); rj.f32_slice(world_p.to_array())
+                rj.raw(",\"influences\":[")
+                if piece.skin is .Some(si) {
+                    let first_inf = true
+                    for k in 0u64..4u64 {
+                        let w = v.weights[k]
+                        if w == 0u8 { continue }
+                        let j_local = v.joints[k].to_u64()
+                        let node_k = rig.skins[si].joints[j_local]
+                        if !first_inf { rj.byte(44u8) }
+                        first_inf = false
+                        rj.raw("{\"joint\":"); rj.u64_val(j_local)
+                        rj.raw(",\"node\":"); rj.u64_val(node_k)
+                        rj.raw(",\"name\":"); rj.str_val(rig.nodes[node_k].name)
+                        rj.raw(",\"weight\":"); rj.f32_val(w.to_f32() / 255.0f32)
+                        rj.byte(125u8)
+                    }
+                }
+                rj.raw("]}")
+                if !push_pose_row(rj.into_str()) { break }
+            }
+        } else if table == "triangles" {
+            if piece_i < 0i64 || piece_i.to_u64() >= model.pieces.len() {
+                fail pe_plugin.refused("invalid_request", "piece out of range", "{}")
+            }
+            let part_idx = piece_i.to_u64()
+            let piece = model.pieces[part_idx]
+            let (r_first, r_count) = mo_piece_range(model, detail, part_idx)
+            let slice = if detail {
+                mf.detail.indices.view_of()[r_first..(r_first + r_count)]
+            } else {
+                mf.stream.indices.view_of()[r_first..(r_first + r_count)]
+            }
+            total = r_count / 3u64
+            if start > total { fail pe_plugin.refused("invalid_request", "invalid model cursor", "{}") }
+            let stop = if start + limit < total { start + limit } else { total }
+            for i in start..stop {
+                let id0 = slice[i * 3u64]; let id1 = slice[i * 3u64 + 1u64]; let id2 = slice[i * 3u64 + 2u64]
+                let v0 = if detail { mf.detail.vertices[id0.to_u64()] } else { mf.stream.vertices[id0.to_u64()] }
+                let v1 = if detail { mf.detail.vertices[id1.to_u64()] } else { mf.stream.vertices[id1.to_u64()] }
+                let v2 = if detail { mf.detail.vertices[id2.to_u64()] } else { mf.stream.vertices[id2.to_u64()] }
+                let p0 = pe_model_point(xf, piece, pose, v0, (if detail { pe_piece_deformed(piece, rig, mf.detail, true, id0, pose) } else { pe_piece_deformed(piece, rig, mf.stream, false, id0, pose) }).0)
+                let p1 = pe_model_point(xf, piece, pose, v1, (if detail { pe_piece_deformed(piece, rig, mf.detail, true, id1, pose) } else { pe_piece_deformed(piece, rig, mf.stream, false, id1, pose) }).0)
+                let p2 = pe_model_point(xf, piece, pose, v2, (if detail { pe_piece_deformed(piece, rig, mf.detail, true, id2, pose) } else { pe_piece_deformed(piece, rig, mf.stream, false, id2, pose) }).0)
+                let nrm = p1.sub(p0).cross(p2.sub(p0))
+                let area = nrm.length() * 0.5f32
+                let unit_n = nrm.normalize_or_zero()
+                let rj = MoJson.with_capacity(256u64)
+                rj.raw("{\"index\":"); rj.u64_val(i)
+                rj.raw(",\"piece\":"); rj.u64_val(part_idx)
+                rj.raw(",\"vertices\":"); rj.u32_3([id0, id1, id2])
+                rj.raw(",\"uv\":["); rj.f32_slice(v0.uv); rj.byte(44u8); rj.f32_slice(v1.uv); rj.byte(44u8); rj.f32_slice(v2.uv)
+                rj.raw("],\"positions\":["); rj.f32_slice(p0.to_array()); rj.byte(44u8); rj.f32_slice(p1.to_array()); rj.byte(44u8); rj.f32_slice(p2.to_array())
+                rj.raw("],\"area\":"); rj.f32_val(area)
+                rj.raw(",\"normal\":"); rj.f32_slice(unit_n.to_array())
+                rj.byte(125u8)
+                if !push_pose_row(rj.into_str()) { break }
+            }
+        } else if table == "uv" || table == "charts" || table == "seams" || table == "overlaps" {
+            let analysis = UvAnalysis.read(mf, fine)?
+            total = analysis.len(table)
+            if start > total { fail pe_plugin.refused("invalid_request", "invalid model cursor", "{}") }
+            let stop = lod_cap(start + limit, total)
+            for i in start..stop {
+                if !push_pose_row(encode_json_val(analysis.row(table, i))) { break }
+            }
+            uv_summary = .Some(move analysis.summary)
+        } else if table == "materials" {
+            total = mf.maps.len()
+            if start > total { fail pe_plugin.refused("invalid_request", "invalid model cursor", "{}") }
+            let stop = if start + limit < total { start + limit } else { total }
+            for i in start..stop {
+                let rj = MoJson.with_capacity(128u64)
+                rj.raw("{\"index\":"); rj.u64_val(i)
+                rj.raw(",\"digest\":"); rj.str_val(pe_codec.digest(mf.maps[i].view_of()))
+                rj.raw(",\"variants\":[")
+                if (try art.parse_material_stream(mf.maps[i].view_of())) is .Ok(spans) {
+                    for k in 0u64..spans.len() {
+                        if k > 0u64 { rj.byte(44u8) }
+                        let span = spans[k]
+                        rj.raw("{\"edge\":"); rj.u64_val(span.edge.to_u64())
+                        rj.raw(",\"bytes\":"); rj.u64_val(span.packet_end - span.packet_start)
+                        rj.raw(",\"flags\":"); rj.u64_val(span.flags.to_u64())
+                        rj.byte(125u8)
+                    }
+                }
+                rj.raw("]}")
+                if !push_pose_row(rj.into_str()) { break }
+            }
+        } else {
+            fail pe_plugin.refused("invalid_request", "choose pieces, nodes, bones, clips, motion, triangles, vertices, weights, morphs, materials, uv, charts, seams or overlaps", "{}")
+        }
+        rows_buf.byte(93u8) // ']'
+        rows_json_str = rows_buf.into_str()
+    }
+
+    let end = start + row_count
+    let truncated = end < total
+    let coarse_tris = mf.stream.indices.len() / 3u64
+    let fine_tris = finest_triangles(mf)
+    let max_tris = if fine_tris > coarse_tris { fine_tris } else { coarse_tris }
+    let sz: [f32; 3] = [
+        bounds_max[0u64] - bounds_min[0u64],
+        bounds_max[1u64] - bounds_min[1u64],
+        bounds_max[2u64] - bounds_min[2u64],
+    ]
+    let lod_used = if detail { "fine" } else { "coarse" }
+
+    let out = MoJson.with_capacity(rows_json_str.len() + 1024u64)
+    out.raw("{\"asset\":"); out.str_val(asset_id)
+    out.raw(",\"revision\":"); out.str_val(revision)
+    out.raw(",\"digest\":"); out.str_val(digest)
+    out.raw(",\"table\":"); out.str_val(table)
+    out.raw(",\"lod\":"); out.str_val(lod)
+    out.raw(",\"source\":"); out.str_val(bind)
+    if uv_summary is .Some(summary) { out.raw(",\"uv\":"); out.raw(encode_json_val(summary)) }
+    out.raw(",\"summary\":{\"pieces\":"); out.u64_val(model.pieces.len())
+    out.raw(",\"clips\":"); out.u64_val(rig.clips.len())
+    out.raw(",\"nodes\":"); out.u64_val(rig.nodes.len())
+    out.raw(",\"skins\":"); out.u64_val(rig.skins.len())
+    out.raw(",\"joints\":"); out.u64_val(mo_rig_joint_count(rig))
+    out.raw(",\"maps\":"); out.u64_val(mf.maps.len())
+    out.raw(",\"triangles\":"); out.u64_val(max_tris)
+    out.raw(",\"coarseTriangles\":"); out.u64_val(coarse_tris)
+    out.raw(",\"lod\":"); out.str_val(lod_used)
+    out.raw(",\"min\":"); out.f32_slice(bounds_min)
+    out.raw(",\"max\":"); out.f32_slice(bounds_max)
+    out.raw(",\"size\":"); out.f32_slice(sz)
+    out.raw(",\"metres\":true,\"clip\":")
+    match eff_clip { .Some(c) => out.str_val(c), .None => out.raw("null") }
+    out.raw(",\"seconds\":"); out.f32_val(eff_seconds)
+    out.raw(",\"layers\":"); out.u64_val(pose.stats.layers)
+    out.raw(",\"look\":"); out.u64_val(pose.stats.look)
+    out.raw(",\"ik\":"); out.u64_val(pose.stats.ik)
+    out.raw(",\"morphTargets\":"); out.u64_val(mo_rig_morph_count(rig))
+    out.raw(",\"morphControls\":"); out.u64_val(pose.stats.morphs)
+    out.raw(",\"missingClips\":"); out.u64_val(pose.stats.missing_clips)
+    out.raw(",\"unresolvedTargets\":"); out.u64_val(pose.stats.unresolved)
+    if !model.steps.is_empty() {
+        out.raw(",\"levels\":[")
+        for i in 0u64..model.steps.len() {
+            if i > 0u64 { out.byte(44u8) }
+            let row = model.steps[i]
+            let count = 0u64
+            for range in row.ranges { count += range[1u64].to_u64() / 3u64 }
+            out.raw("{\"below\":"); out.f32_val(row.below)
+            out.raw(",\"triangles\":"); out.u64_val(count)
+            out.byte(125u8)
+        }
+        out.byte(93u8)
+    }
+    if has_loco {
+        out.raw(",\"locomotion\":{\"decision\":")
+        match loco_decision {
+            .Some(d) => loco_write_selection_json(mut out, d, .None)
+            .None => out.raw("null")
+        }
+        out.raw(",\"pelvisDrop\":"); out.f32_val(pose.stats.pelvis_drop)
+        out.raw(",\"plants\":"); out.u64_val(pose.stats.plants)
+        out.raw(",\"contacts\":[")
+        for fi in 0u64..pose.footprints.len() {
+            if fi > 0u64 { out.byte(44u8) }
+            pe_write_footprint_json(mut out, pose.footprints[fi])
+        }
+        out.raw("],\"surfaces\":[")
+        let first_s = true
+        for fi in 0u64..pose.footprints.len() {
+            if measure_sole_surface(mf, fine, xf, pose, pose.footprints[fi]) is .Some(sr) {
+                if !first_s { out.byte(44u8) }
+                first_s = false
+                pe_write_sole_surface_json(mut out, sr)
+            }
+        }
+        out.raw("]}")
+    }
+    out.raw("},\"rows\":"); out.raw(rows_json_str)
+    out.raw(",\"total\":"); out.u64_val(total)
+    out.raw(",\"truncated\":"); out.bool_val(truncated)
+    out.raw(",\"cursor\":")
+    if truncated { out.str_val("${bind}:${end}") } else { out.raw("null") }
+    out.byte(125u8)
+    out.into_str()
+}
+
+/// Legacy compatibility formatter delegating directly to `query_model_inspect_pose_json`.
+pub fn format_model_query_json(
+    revision: str,
+    digest: str,
+    mf: art.ModelFile,
+    _ev: ModelPoseEval,
+    table: str,
+) -> str {
+    let args = std.json.object()
+    args.push("table", j_str(if table.is_empty() { "pieces" } else { table }))
+    query_model_inspect_pose_json(revision, "models.inspect", mf.model.source, digest, std.json.object().finish(), mf, args.finish()) catch {
+        _ => "{\"rows\":[],\"total\":0}"
+    }
+}
+
+// ============================================================================
+// 5. `models.prepare`: Clip Authoring, Retargeting, Morph Strip & QEM Re-LOD
+// ============================================================================
+
+priv fn mo_strip_morphs(mut mf: art.ModelFile) {
+    mf.model.rig.morphs.clear()
+    mf.stream.deltas.clear()
+    mf.detail.deltas.clear()
+    for pi in 0u64..mf.model.pieces.len() {
+        mf.model.pieces[pi].morph = .None
+        mf.model.pieces[pi].detail_morph = .None
+    }
+}
+
+priv fn mo_clip_chosen(clips_val: std.json.Value, name: str, idx: u64) -> bool {
+    if clips_val is .List { items } {
+        for i in 0u64..items.len() {
+            let it = items[i]
+            if it.as_str() is .Some(s) && s == name { return true }
+            if it.as_u64() is .Some(u) && u == idx { return true }
+        }
+        return false
+    }
+    if clips_val.as_str() is .Some(s) { return s == name }
+    if clips_val.as_u64() is .Some(u) { return u == idx }
+    false
+}
+
+/// Exact 1:1 port of `origin/main:plugins/importers/src/model/prep/mod.rs::select_tracks`.
+priv fn mo_select_tracks(
+    mut mf: art.ModelFile,
+    recipe: std.json.Value,
+    mut inherited: std.json.Value,
+    mut warnings: Vec<str>,
+) fails { pe_plugin.PluginError } {
+    if recipe.get_view("morphs") is .Some(mv) {
+        if !(mv is .Null) && !(mv is .Bool { .. }) {
+            fail pe_plugin.refused("invalid_request", "morphs must be true or false", "{}")
+        }
+    }
+    let drop_morphs = match recipe.get_view("morphs") {
+        .Some(mv) => mv.as_bool() == .Some(false) && !mf.model.rig.morphs.is_empty()
+        .None => false
+    }
+    let clips_opt = recipe.get_view("clips")
+    let has_clips_filter = match clips_opt {
+        .Some(cv) => !(cv is .Null)
+        .None => false
+    }
+    if !has_clips_filter && !drop_morphs { return }
+
+    if drop_morphs {
+        mo_strip_morphs(mut mf)
+        warnings.push("Morphs disabled by settings. Geometry uses the base shape.")
+    }
+
+    let n_clips = mf.model.rig.clips.len()
+    let selected = Vec.filled<bool>(n_clips, true)
+    if has_clips_filter {
+        let .Some(cv) = clips_opt else { return }
+        let check_one = |entry: std.json.Value| -> bool {
+            if entry.as_u64() is .Some(u) {
+                u < n_clips
+            } else if entry.as_str() is .Some(s) {
+                let found = false
+                for ci in 0u64..n_clips { if mf.model.rig.clips[ci].name == s { found = true; break } }
+                found
+            } else {
+                false
+            }
+        }
+        if cv is .List { items } {
+            for i in 0u64..items.len() {
+                if !check_one(items[i]) {
+                    fail pe_plugin.refused("invalid_request", "unknown clip in settings.clips", "{}")
+                }
+            }
+        } else {
+            if !check_one(cv.to_owned()) {
+                fail pe_plugin.refused("invalid_request", "unknown clip in settings.clips", "{}")
+            }
+        }
+        let kept_cnt: u64 = 0u64
+        for ci in 0u64..n_clips {
+            let keep = mo_clip_chosen(cv.to_owned(), mf.model.rig.clips[ci].name, ci)
+            selected[ci] = keep
+            if keep { kept_cnt += 1u64 }
+        }
+        if kept_cnt > 128u64 {
+            fail pe_plugin.refused("invalid_request", "more than 128 selected clips. Supply settings.clips with names or indices", "{}")
+        }
+    }
+
+    let prev_keys = mf.stream.keys.clone()
+    mf.stream.keys.clear()
+    let prev_clips = Vec.with_capacity<world.RigClip>(n_clips)
+    for ci in 0u64..n_clips {
+        let cl = mf.model.rig.clips[ci]
+        prev_clips.push(world.RigClip { name: cl.name.clone(), length: cl.length, channels: cl.channels.clone() })
+    }
+    mf.model.rig.clips.clear()
+
+    for ci in 0u64..n_clips {
+        if !selected[ci] { continue }
+        let cl = prev_clips[ci]
+        let kept_ch = Vec.new<world.RigChannel>()
+        for chi in 0u64..cl.channels.len() {
+            let ch = cl.channels[chi]
+            if drop_morphs && (ch.path is .Weights { .. }) { continue }
+            let stride: u64 = if ch.curve == .Cubic { 3u64 } else { 1u64 }
+            let len = ch.count * stride
+            let first = ch.first
+            let new_first = mf.stream.keys.len()
+            for k in 0u64..len {
+                if first + k < prev_keys.len() {
+                    mf.stream.keys.push(prev_keys[first + k])
+                }
+            }
+            kept_ch.push(world.RigChannel {
+                node: ch.node
+                path: ch.path
+                curve: ch.curve
+                first: new_first
+                count: ch.count
+            })
+        }
+        if drop_morphs && kept_ch.is_empty() { continue }
+        mf.model.rig.clips.push(world.RigClip {
+            name: cl.name.clone()
+            length: cl.length
+            channels: move kept_ch
+        })
+    }
+
+    if inherited is .Object { keys, values } {
+        let out = std.json.object()
+        for i in 0u64..keys.len() {
+            if mf.model.rig.clip(keys[i]) is .Some(_) {
+                out.push(keys[i].clone(), values[i].clone())
+            }
+        }
+        inherited = out.finish()
+    }
+}
+
+priv fn mo_settings_triple(settings: std.json.Value, name: str) -> pe_math.Vec3 fails { pe_plugin.PluginError } {
+    let .Some(v) = settings.get_view(name) else { return pe_math.Vec3.zero() }
+    if v is .Null { return pe_math.Vec3.zero() }
+    let .List { items } = v else {
+        fail pe_plugin.refused("invalid_request", "invalid ${name}", "{}")
+    }
+    if items.len() != 3u64 {
+        fail pe_plugin.refused("invalid_request", "invalid ${name}", "{}")
+    }
+    let a = [0.0f32; 3]
+    for c in 0u64..3u64 {
+        let x: Option<f32> = if items[c].as_f64() is .Some(f) { .Some(f.to_f32()) }
+            else if items[c].as_i64() is .Some(i) { .Some(i.to_f32()) }
+            else { .None }
+        let .Some(fv) = x else { fail pe_plugin.refused("invalid_request", "invalid ${name}", "{}") }
+        if !std.f32.is_finite(fv) || std.f32.abs(fv) >= 1.0e6f32 {
+            fail pe_plugin.refused("invalid_request", "invalid ${name}", "{}")
+        }
+        a[c] = fv
+    }
+    pe_math.Vec3.from_array(a)
+}
+
+priv fn mo_rest_bounds_under(mf: art.ModelFile, m: pe_math.Mat4) -> (pe_math.Vec3, pe_math.Vec3) fails { pe_plugin.PluginError } {
+    let rig = mf.model.rig
+    let tracks = world.RigTracks {
+        exact: mf.stream.keys.clone()
+        packed: mf.stream.packed.clone()
+    }
+    let pose = rig.pose(tracks, .None, 0.0f32, false)
+    let high = mf.model.detail is .Some(_)
+    let st_vlen = if high { mf.detail.vertices.len() } else { mf.stream.vertices.len() }
+    let have = false
+    let lo = pe_math.Vec3.zero()
+    let hi = pe_math.Vec3.zero()
+    for pi in 0u64..mf.model.pieces.len() {
+        let p = mf.model.pieces[pi]
+        let (r_first, r_count) = mo_piece_range(mf.model, high, pi)
+        let seen = Vec.filled<bool>(st_vlen, false)
+        for ii in r_first..(r_first + r_count) {
+            let vid = if high { mf.detail.indices[ii] } else { mf.stream.indices[ii] }
+            let vi = vid.to_u64()
+            if seen[vi] { continue }
+            seen[vi] = true
+            let (local_p, _) = if high {
+                mo_piece_deformed(p, rig, mf.detail, true, vid, pose)
+            } else {
+                mo_piece_deformed(p, rig, mf.stream, false, vid, pose)
+            }
+            let v = if high { mf.detail.vertices[vi] } else { mf.stream.vertices[vi] }
+            let pt = mo_model_point(m, p, pose, v, local_p)
+            if !pt.is_finite() {
+                fail pe_plugin.refused("invalid_request", "nonfinite bind transform", "{}")
+            }
+            if !have {
+                lo = pt; hi = pt; have = true
+            } else {
+                lo = lo.min(pt); hi = hi.max(pt)
+            }
+        }
+    }
+    (lo, hi)
+}
+
+/// Exact 1:1 port of `origin/main:plugins/importers/src/model/pipeline.rs::Source::fits`.
+priv fn mo_compute_fits(
+    mf: art.ModelFile,
+    settings: std.json.Value,
+) -> (pe_math.Mat4, pe_math.Vec3, pe_math.Vec3) fails { pe_plugin.PluginError } {
+    let scale = mo_json_f32(settings, "metresPerUnit", 1.0f32)
+    if !std.f32.is_finite(scale) || scale < 1.0e-6f32 || scale > 10000.0f32 {
+        fail pe_plugin.refused("invalid_request", "invalid unit scale", "{}")
+    }
+    let up_s = mo_json_opt_str(settings, "up")? ?? "Y"
+    let up = if up_s == "Y" {
+        pe_math.Mat4.identity()
+    } else if up_s == "Z" {
+        pe_math.Mat4.from_scale_rotation_translation(
+            pe_math.Vec3.splat(1.0f32),
+            pe_math.Quat.from_rotation_x(-LOCO_FRAC_PI_2),
+            pe_math.Vec3.zero(),
+        )
+    } else if up_s == "X" {
+        pe_math.Mat4.from_scale_rotation_translation(
+            pe_math.Vec3.splat(1.0f32),
+            pe_math.Quat.from_rotation_z(LOCO_FRAC_PI_2),
+            pe_math.Vec3.zero(),
+        )
+    } else {
+        fail pe_plugin.refused("invalid_request", "up must be X, Y or Z", "{}")
+    }
+    let rot_v = mo_settings_triple(settings, "rotation")?
+    let rot_q = pe_math.Quat.from_euler_yxz(rot_v.y, rot_v.x, rot_v.z)
+    let trs = pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.splat(scale), rot_q, pe_math.Vec3.zero())
+    let m = trs.mul_mat4(up).mul_mat4(mo_correction(mf.model))
+
+    let (lo, hi) = mo_rest_bounds_under(mf, m)?
+    let span = hi.sub(lo).to_array()
+
+    let fit_names: [str; 3] = ["fitWidth", "fitHeight", "fitDepth"]
+    let fit_opt: Option<f32> = .None
+    for axis in 0u64..3u64 {
+        let fname = fit_names[axis]
+        if settings.get_view(fname) is .Some(fv) && !fv.is_null() {
+            let tv: Option<f32> = if fv.as_f64() is .Some(f) { .Some(f.to_f32()) }
+                else if fv.as_i64() is .Some(i) { .Some(i.to_f32()) }
+                else { .None }
+            let .Some(target) = tv else {
+                fail pe_plugin.refused("invalid_request", "expected a number of metres", "{}")
+            }
+            if fit_opt is .Some(_) || !std.f32.is_finite(target) || target < 1.0e-5f32 || target > 4096.0f32 || span[axis] <= 1.0e-10f32 {
+                fail pe_plugin.refused("invalid_request", "choose one positive, non-flat fitted dimension", "{}")
+            }
+            fit_opt = .Some(target / span[axis])
+        }
+    }
+    let fit = fit_opt ?? 1.0f32
+    let center = lo.add(hi).scale(0.5f32)
+    let pivot_s = mo_json_opt_str(settings, "pivot")? ?? "source"
+    let pivot = if pivot_s == "source" {
+        pe_math.Vec3.zero()
+    } else if pivot_s == "center" {
+        center
+    } else if pivot_s == "floor" {
+        pe_math.Vec3.new(center.x, lo.y, center.z)
+    } else {
+        fail pe_plugin.refused("invalid_request", "pivot must be source, center or floor", "{}")
+    }
+    let offset = mo_settings_triple(settings, "offset")?.sub(pivot.scale(fit))
+    let correction = pe_math.Mat4.from_translation(offset).mul_mat4(pe_math.Mat4.from_scale(pe_math.Vec3.splat(fit))).mul_mat4(m)
+    let lo_f = lo.scale(fit).add(offset)
+    let hi_f = hi.scale(fit).add(offset)
+    let max_coord = pe_math.f32_max(
+        pe_math.f32_max(std.f32.abs(lo_f.x), pe_math.f32_max(std.f32.abs(lo_f.y), std.f32.abs(lo_f.z))),
+        pe_math.f32_max(std.f32.abs(hi_f.x), pe_math.f32_max(std.f32.abs(hi_f.y), std.f32.abs(hi_f.z))),
+    )
+    if !(max_coord < 1.0e6f32 && mo_mat4_is_finite(correction)) {
+        fail pe_plugin.refused("invalid_request", "model out of range. Set fitHeight, fitWidth or fitDepth", "{}")
+    }
+    (correction, lo_f, hi_f)
+}
+
+priv fn mo_has_pose_basis_change(recipe: std.json.Value) -> bool {
+    let basis_keys: [str; 9] = [
+        "rotation", "up", "fitWidth", "fitHeight", "fitDepth",
+        "metresPerUnit", "offset", "pivot", "rootMotion",
+    ]
+    for i in 0u64..9u64 {
+        if recipe.get_view(basis_keys[i]) is .Some(v) && !v.is_null() { return true }
+    }
+    false
+}
+
+priv fn mo_author_animations(mut mf: art.ModelFile, anims_val: std.json.Value) fails { pe_plugin.PluginError } {
+    let .List { items } = anims_val else {
+        fail pe_plugin.refused("invalid_request", "animations must be a list of authored clips", "{}")
+    }
+    if items.len() == 0u64 || mf.model.rig.clips.len() + items.len() > 128u64 {
+        fail pe_plugin.refused("invalid_request", "provide clips within the 128-clip limit", "{}")
+    }
+    for ai in 0u64..items.len() {
+        let item = items[ai]
+        prepare_fields(item, ["name", "seconds", "channels"], "animations")?
+        let .Some(cname) = mo_json_opt_str(item, "name")? else {
+            fail pe_plugin.refused("invalid_request", "missing field `name`", "{}")
+        }
+        if !(item.get_view("channels") is .Some(.List { .. })) {
+            fail pe_plugin.refused("invalid_request", "missing channels for animation ${cname}", "{}")
+        }
+        if mf.model.rig.clip(cname) is .Some(_) {
+            fail pe_plugin.refused("invalid_request", "duplicate clip name ${cname}", "{}")
+        }
+        let explicit_sec: Option<f32> = match item.get_view("seconds") {
+            .Some(sv) if !sv.is_null() => .Some(prepare_scalar(item, "seconds", 0.0f32)?)
+            _ => .None
+        }
+        let max_len: f32 = explicit_sec ?? 0.0f32
+        let out_chans = Vec.new<world.RigChannel>()
+        if item.get_view("channels") is .Some(chv) {
+            if chv is .List { items: ch_items } {
+                for ci in 0u64..ch_items.len() {
+                    let ch = ch_items[ci]
+                    prepare_fields(ch, ["node", "path", "curve", "times", "values"], "animation channel")?
+                    let nlabel = mo_json_str(ch, "node", "")
+                    let .Some(node_i) = mf.model.rig.node(nlabel) else {
+                        fail pe_plugin.refused("invalid_request", "unknown or ambiguous node ${nlabel}", "{}")
+                    }
+                    let path_s = mo_json_str(ch, "path", "")
+                    if path_s != "translation" && path_s != "rotation" && path_s != "scale" && path_s != "weights" {
+                        fail pe_plugin.refused("invalid_request", "choose translation, rotation, scale or weights", "{}")
+                    }
+                    let curve_s = mo_json_opt_str(ch, "curve")? ?? "linear"
+                    let rcurve: world.RigCurve = if curve_s == "step" { .Step }
+                        else if curve_s == "cubic" { .Cubic }
+                        else if curve_s == "linear" { .Linear }
+                        else { fail pe_plugin.refused("invalid_request", "choose linear, step or cubic interpolation", "{}") }
+                    let stride: u64 = if rcurve == .Cubic { 3u64 } else { 1u64 }
+
+                    let times = Vec.new<f32>()
+                    if ch.get_view("times") is .Some(tv) {
+                        if tv is .List { items: titems } {
+                            for k in 0u64..titems.len() {
+                                let .Some(value) = titems[k].as_f64() else {
+                                    fail pe_plugin.refused("invalid_request", "animation times must be numbers", "{}")
+                                }
+                                times.push(value.to_f32())
+                            }
+                        }
+                    }
+                    let .Some(val_node) = ch.get_view("values") else {
+                        fail pe_plugin.refused("invalid_request", "provide one value per key or three records (in, value, out) for each cubic key", "{}")
+                    }
+                    let .List { items: vitems } = val_node else {
+                        fail pe_plugin.refused("invalid_request", "provide one value per key or three records (in, value, out) for each cubic key", "{}")
+                    }
+                    if times.is_empty() || vitems.len() != times.len() * stride {
+                        fail pe_plugin.refused("invalid_request", "provide one value per key or three records (in, value, out) for each cubic key", "{}")
+                    }
+
+                    if mf.stream.keys.len() + vitems.len() > 67_108_864u64 {
+                        fail pe_plugin.refused("invalid_request", "animation key budget exceeded", "{}")
+                    }
+                    if path_s == "weights" {
+                        let .Some(mrow_i) = mo_find_morph_row(mf.model.rig, node_i) else {
+                            fail pe_plugin.refused("invalid_request", "weights require a node with morph targets", "{}")
+                        }
+                        let n_targets = mf.model.rig.morphs[mrow_i].targets.len()
+                        if explicit_sec is .Some(es) {
+                            for k in 0u64..times.len() {
+                                if times[k] > es { fail pe_plugin.refused("invalid_request", "weight key exceeds clip length", "{}") }
+                            }
+                        } else {
+                            for k in 0u64..times.len() { if times[k] > max_len { max_len = times[k] } }
+                        }
+                        let groups = (n_targets + 3u64) / 4u64
+                        for g in 0u64..groups {
+                            let base_t = g * 4u64
+                            let first_k = mf.stream.keys.len()
+                            for vi in 0u64..vitems.len() {
+                                let v4 = [0.0f32; 4]
+                                if vitems[vi] is .List { items: row } {
+                                    if row.len() != n_targets {
+                                        fail pe_plugin.refused("invalid_request", "expected one weight per node target", "{}")
+                                    }
+                                    for lane in 0u64..4u64 {
+                                        if base_t + lane < row.len() {
+                                            let .Some(weight) = row[base_t + lane].as_f64() else {
+                                                fail pe_plugin.refused("invalid_request", "animation weights must be numbers", "{}")
+                                            }
+                                            v4[lane] = pe_math.f32_clamp(weight.to_f32(), -world.VISUAL_MORPH_LIMIT, world.VISUAL_MORPH_LIMIT)
+                                        }
+                                    }
+                                } else {
+                                    fail pe_plugin.refused("invalid_request", "expected one weight per node target", "{}")
+                                }
+                                mf.stream.keys.push(world.RigKey { time: times[vi / stride], value: v4 })
+                            }
+                            out_chans.push(world.RigChannel {
+                                node: node_i
+                                path: .Weights { first: base_t.to_u32() }
+                                curve: rcurve
+                                first: first_k
+                                count: times.len()
+                            })
+                        }
+                    } else {
+                        let rpath: world.RigPath = if path_s == "rotation" { .Rotation }
+                            else if path_s == "scale" { .Scale }
+                            else { .Translation }
+                        let expected_w: u64 = if rpath == .Rotation { 4u64 } else { 3u64 }
+                        let first_k = mf.stream.keys.len()
+                        for vi in 0u64..vitems.len() {
+                            let v4 = [0.0f32; 4]
+                            let .List { items: row } = vitems[vi] else {
+                                fail pe_plugin.refused("invalid_request", "invalid TRS value", "{}")
+                            }
+                            if row.len() != expected_w {
+                                fail pe_plugin.refused("invalid_request", "invalid TRS value", "{}")
+                            }
+                            for c in 0u64..expected_w {
+                                let .Some(component) = row[c].as_f64() else {
+                                    fail pe_plugin.refused("invalid_request", "invalid TRS value", "{}")
+                                }
+                                let fv = component.to_f32()
+                                if !std.f32.is_finite(fv) || std.f32.abs(fv) > 100000.0f32 {
+                                    fail pe_plugin.refused("invalid_request", "invalid TRS value", "{}")
+                                }
+                                v4[c] = fv
+                            }
+                            if rpath == .Rotation && (vi % stride == stride / 2u64) {
+                                let q = pe_math.Quat.from_array(v4)
+                                if q.length_squared() <= 1.0e-10f32 {
+                                    fail pe_plugin.refused("invalid_request", "zero rotation quaternion", "{}")
+                                }
+                                v4 = q.normalize().to_array()
+                            }
+                            let time = times[vi / stride]
+                            if explicit_sec is .None && time > max_len { max_len = time }
+                            mf.stream.keys.push(world.RigKey { time, value: v4 })
+                        }
+                        out_chans.push(world.RigChannel {
+                            node: node_i, path: rpath, curve: rcurve,
+                            first: first_k, count: times.len(),
+                        })
+                    }
+                }
+            }
+        }
+        mf.model.rig.clips.push(world.RigClip { name: cname, length: max_len, channels: move out_chans })
+    }
+    if mf.model.rig.fault(mf.stream.keys.view_of(), mf.stream.packed.view_of()) is .Some(reason) {
+        fail pe_plugin.refused("invalid_request", reason, "{}")
+    }
+}
+
+// ============================================================================
+// 5b. Full 1:1 Retargeting (`origin/main:plugins/importers/src/model/prep/retarget.rs`)
+// ============================================================================
+
+priv fn mo_mat4_rotation(m: pe_math.Mat4) -> pe_math.Quat fails { pe_plugin.PluginError } {
+    let det = loco_mat4_determinant(m)
+    let sign: f32 = if det < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let right = m.x_axis.truncate().scale(sign)
+    let .Some(x) = loco_vec3_try_normalize(right) else {
+        fail pe_plugin.refused("invalid_request", "singular bone basis", "{}")
+    }
+    let .Some(z) = loco_vec3_try_normalize(x.cross(m.y_axis.truncate())) else {
+        fail pe_plugin.refused("invalid_request", "singular bone basis", "{}")
+    }
+    let y = z.cross(x)
+    pe_math.Quat.from_rotation_axes(x, y, z).normalize()
+}
+
+priv fn mo_joint_node_mask(rig: world.Rig) -> Vec<bool> {
+    if rig.skins.is_empty() {
+        return Vec.filled<bool>(rig.nodes.len(), true)
+    }
+    let mask = Vec.filled<bool>(rig.nodes.len(), false)
+    for si in 0u64..rig.skins.len() {
+        let sk = rig.skins[si]
+        for ji in 0u64..sk.joints.len() {
+            if sk.joints[ji] < mask.len() { mask[sk.joints[ji]] = true }
+        }
+    }
+    mask
+}
+
+priv struct RetargetMorphLink {
+    to: u64
+    from: u64
+    indices: Vec<Option<u64>>
+}
+
+/// Exact 1:1 port of `origin/main:plugins/importers/src/model/prep/retarget.rs::transfer`.
+priv fn mo_retarget_clips(
+    mut dst: art.ModelFile,
+    donor: art.ModelFile,
+    donor_settings: std.json.Value,
+    retarget_cfg: std.json.Value,
+    mut inherited: std.json.Value,
+) -> std.json.Value fails { pe_plugin.PluginError } {
+    let .Object { keys: cfg_keys, values: cfg_vals } = retarget_cfg else {
+        fail pe_plugin.refused("invalid_request", "retarget must be an object", "{}")
+    }
+    let source_name = ""
+    let prefix = ""
+    let explicit_map = pe_codec.SortedMap.new<Option<str>>()
+    let want_clips_opt: Option<Vec<str>> = .None
+    let fps: u64 = 30u64
+    let root_opt: Option<str> = .None
+    let translation = true
+    let scale_opt: Option<f32> = .None
+    let strict = false
+
+    for i in 0u64..cfg_keys.len() {
+        let k = cfg_keys[i]; let v = cfg_vals[i]
+        if k == "source" {
+            let .Some(s) = v.as_str() else { fail pe_plugin.refused("invalid_request", "retarget.source must be a string", "{}") }
+            source_name = "${s}"
+        } else if k == "prefix" {
+            let .Some(s) = v.as_str() else { fail pe_plugin.refused("invalid_request", "retarget.prefix must be a string", "{}") }
+            prefix = "${s}"
+        } else if k == "map" {
+            let .Object { keys: mks, values: mvs } = v else { fail pe_plugin.refused("invalid_request", "retarget.map must be an object", "{}") }
+            for mi in 0u64..mks.len() {
+                if mvs[mi] is .Null {
+                    let _ = explicit_map.insert(mks[mi].clone(), .None)
+                } else if mvs[mi].as_str() is .Some(ts) {
+                    let _ = explicit_map.insert(mks[mi].clone(), .Some("${ts}"))
+                } else {
+                    fail pe_plugin.refused("invalid_request", "retarget.map values must be string or null", "{}")
+                }
+            }
+        } else if k == "clips" {
+            if !(v is .Null) {
+                let .List { items } = v else { fail pe_plugin.refused("invalid_request", "retarget.clips must be an array", "{}") }
+                let cl = Vec.with_capacity<str>(items.len())
+                for ci in 0u64..items.len() {
+                    let .Some(s) = items[ci].as_str() else { fail pe_plugin.refused("invalid_request", "retarget.clips must be strings", "{}") }
+                    cl.push("${s}")
+                }
+                want_clips_opt = .Some(move cl)
+            }
+        } else if k == "fps" {
+            let f_opt: Option<u64> = if v.as_u64() is .Some(u) { .Some(u) }
+                else if v.as_i64() is .Some(iv) && iv >= 0i64 { .Some(iv.to_u64()) }
+                else { .None }
+            let .Some(fv) = f_opt else { fail pe_plugin.refused("invalid_request", "retarget.fps must be an integer", "{}") }
+            fps = fv
+        } else if k == "root" {
+            if !(v is .Null) {
+                let .Some(s) = v.as_str() else { fail pe_plugin.refused("invalid_request", "retarget.root must be a string", "{}") }
+                root_opt = .Some("${s}")
+            }
+        } else if k == "translation" {
+            let .Some(b) = v.as_bool() else { fail pe_plugin.refused("invalid_request", "retarget.translation must be a boolean", "{}") }
+            translation = b
+        } else if k == "scale" {
+            if !(v is .Null) {
+                let sv: Option<f32> = if v.as_f64() is .Some(f) { .Some(f.to_f32()) }
+                    else if v.as_i64() is .Some(iv) { .Some(iv.to_f32()) }
+                    else { .None }
+                let .Some(sf) = sv else { fail pe_plugin.refused("invalid_request", "retarget.scale must be a number", "{}") }
+                scale_opt = .Some(sf)
+            }
+        } else if k == "strict" {
+            let .Some(b) = v.as_bool() else { fail pe_plugin.refused("invalid_request", "retarget.strict must be a boolean", "{}") }
+            strict = b
+        } else {
+            fail pe_plugin.refused("invalid_request", "unknown retarget option '${k}'", "{}")
+        }
+    }
+
+    if source_name.is_empty() || fps < 1u64 || fps > 120u64 {
+        fail pe_plugin.refused("invalid_request", "choose a source asset and fps 1..120", "{}")
+    }
+    let src_rig = donor.model.rig
+    let dst_rig = dst.model.rig
+    if src_rig.clips.is_empty() {
+        fail pe_plugin.refused("invalid_request", "no animation clips in the retarget source", "{}")
+    }
+    if want_clips_opt is .Some(names) {
+        if names.is_empty() {
+            fail pe_plugin.refused("invalid_request", "retarget.clips needs names from the source", "{}")
+        }
+        for i in 0u64..names.len() {
+            if src_rig.clip(names[i]) is .None {
+                fail pe_plugin.refused("invalid_request", "retarget.clips needs names from the source", "{}")
+            }
+        }
+    }
+
+    // 1. Bone mapping (`dst_node -> src_node`, stored as Option<u64> array indexed by dst_node)
+    let dst_to_src = Vec.filled<Option<u64>>(dst_rig.nodes.len(), .None)
+    let src_explicit = Vec.filled<bool>(src_rig.nodes.len(), false)
+    let linked_count: u64 = 0u64
+
+    let mkeys = explicit_map.keys_view()
+    for mi in 0u64..mkeys.len() {
+        let s_name = mkeys[mi]
+        let .Some(si) = src_rig.node(s_name) else {
+            fail pe_plugin.refused("invalid_request", "unknown or ambiguous source bone ${s_name}", "{}")
+        }
+        if src_explicit[si] {
+            fail pe_plugin.refused("invalid_request", "duplicate source joint", "{}")
+        }
+        src_explicit[si] = true
+        let .Some(d_name) = explicit_map.val(mi) else { continue }
+        let .Some(dj) = dst_rig.node(d_name) else {
+            fail pe_plugin.refused("invalid_request", "unknown or ambiguous target bone ${d_name}", "{}")
+        }
+        if dst_rig.nodes[dj].matrix is .Some(_) || dst_to_src[dj] is .Some(_) {
+            fail pe_plugin.refused("invalid_request", "invalid or duplicate TRS target ${d_name}", "{}")
+        }
+        dst_to_src[dj] = .Some(si)
+        linked_count += 1u64
+    }
+
+    let allowed_dst = mo_joint_node_mask(dst_rig)
+    let allowed_src = mo_joint_node_mask(src_rig)
+    let canon_targets = pe_codec.SortedMap.new<Vec<u64>>()
+    for n in 0u64..dst_rig.nodes.len() {
+        if allowed_dst[n] && dst_rig.nodes[n].matrix is .None {
+            let ck = canonical_bone_name(dst_rig.nodes[n].name)
+            let list = match canon_targets.get_cloned(ck) {
+                .Some(v) => move v
+                .None => Vec.new<u64>()
+            }
+            list.push(n)
+            let _ = canon_targets.insert(move ck, move list)
+        }
+    }
+
+    let unmatched = Vec.new<str>()
+    for n in 0u64..src_rig.nodes.len() {
+        if !allowed_src[n] || src_explicit[n] { continue }
+        let label = src_rig.nodes[n].name
+        let target: Option<u64> = match dst_rig.node(label) {
+            .Some(k) if allowed_dst[k] && dst_rig.nodes[k].matrix is .None => .Some(k)
+            _ => if !label.is_empty() {
+                match canon_targets.get_view(canonical_bone_name(label)) {
+                    .Some(ids) if ids.len() == 1u64 => .Some(ids[0u64])
+                    _ => .None
+                }
+            } else { .None }
+        }
+        if target is .Some(to) && dst_to_src[to] is .None {
+            dst_to_src[to] = .Some(n)
+            linked_count += 1u64
+        } else {
+            unmatched.push(label.clone())
+        }
+    }
+    if linked_count == 0u64 || (strict && !unmatched.is_empty()) {
+        fail pe_plugin.refused(
+            "incompatible_rig",
+            "No complete bone mapping for retargeting. Supply retarget.map from source to target names",
+            "{}",
+        )
+    }
+
+    // Root selection
+    let root_dst: Option<u64> = if !translation {
+        .None
+    } else if root_opt is .Some(rname) {
+        let .Some(snode) = src_rig.node(rname) else {
+            fail pe_plugin.refused("invalid_request", "retarget.root must name a source bone", "{}")
+        }
+        let found: Option<u64> = .None
+        for j in 0u64..dst_to_src.len() {
+            if dst_to_src[j] == .Some(snode) { found = .Some(j); break }
+        }
+        if found is .None {
+            fail pe_plugin.refused("invalid_request", "retarget.root must map to the target skeleton", "{}")
+        }
+        found
+    } else {
+        let found: Option<u64> = .None
+        for j in 0u64..dst_to_src.len() {
+            if dst_to_src[j] is .Some(si) && canonical_bone_name(src_rig.nodes[si].name) == "pelvis" {
+                found = .Some(j); break
+            }
+        }
+        if found is .None {
+            for j in 0u64..dst_to_src.len() {
+                if dst_to_src[j] is .Some(_) { found = .Some(j); break }
+            }
+        }
+        found
+    }
+
+    // 2. Morph shape mapping (`origin/main:shape_map`)
+    let shape_links = Vec.new<RetargetMorphLink>()
+    let used_morph_dst = Vec.filled<bool>(dst_rig.nodes.len(), false)
+    let skipped_morphs: u64 = 0u64
+    for sri in 0u64..src_rig.morphs.len() {
+        let smr = src_rig.morphs[sri]
+        let from_node = smr.node
+        let sname = src_rig.nodes[from_node].name
+        let to_opt: Option<u64> = .None
+        let has_expl = false
+        for mi in 0u64..mkeys.len() {
+            if src_rig.node(mkeys[mi]) == .Some(from_node) {
+                has_expl = true
+                to_opt = match explicit_map.val(mi) {
+                    .Some(tname) => dst_rig.node(tname)
+                    .None => .None
+                }
+                break
+            }
+        }
+        if has_expl && to_opt is .None { continue }
+        if !has_expl {
+            if !sname.is_empty() && src_rig.node(sname) == .Some(from_node) {
+                to_opt = dst_rig.node(sname)
+            }
+        }
+        let dst_row_opt: Option<u64> = match to_opt {
+            .Some(tn) => mo_find_morph_row(dst_rig, tn)
+            .None => .None
+        }
+        let .Some(dri) = dst_row_opt else {
+            skipped_morphs += smr.targets.len()
+            continue
+        }
+        let to_node = dst_rig.morphs[dri].node
+        let dtargets = dst_rig.morphs[dri].targets
+        let indices = Vec.with_capacity<Option<u64>>(dtargets.len())
+        let matched: u64 = 0u64
+        for ti in 0u64..dtargets.len() {
+            let tname = dtargets[ti].name
+            let pos: Option<u64> = .None
+            for si in 0u64..smr.targets.len() {
+                if smr.targets[si].name == tname { pos = .Some(si); break }
+            }
+            if pos is .Some(_) { matched += 1u64 }
+            indices.push(pos)
+        }
+        skipped_morphs += smr.targets.len() - matched
+        if matched == 0u64 { continue }
+        if used_morph_dst[to_node] {
+            fail pe_plugin.refused("invalid_request", "multiple source shape tracks map to one target mesh", "{}")
+        }
+        used_morph_dst[to_node] = true
+        shape_links.push(RetargetMorphLink { to: dri, from: sri, indices: move indices })
+    }
+    if strict && skipped_morphs > 0u64 {
+        fail pe_plugin.refused("invalid_request", "${skipped_morphs} blend shapes have no matching target", "{}")
+    }
+
+    // 3. Rest-pose transforms & height-based root scale ratio
+    let xf = mo_correction(donor.model)
+    let dst_xf = mo_correction(dst.model)
+    let src_tracks = world.RigTracks { exact: donor.stream.keys.clone(), packed: donor.stream.packed.clone() }
+    let dst_tracks = world.RigTracks { exact: dst.stream.keys.clone(), packed: dst.stream.packed.clone() }
+    let src_bind = src_rig.pose(src_tracks, .None, 0.0f32, false)
+    let dst_bind = dst_rig.pose(dst_tracks, .None, 0.0f32, false)
+
+    let (src_lo, src_hi) = mo_rest_bounds_under(donor, xf)?
+    let (dst_lo, dst_hi) = mo_rest_bounds_under(dst, dst_xf)?
+    let src_span = src_hi.sub(src_lo)
+    let dst_span = dst_hi.sub(dst_lo)
+    let src_max = pe_math.f32_max(src_span.x, pe_math.f32_max(src_span.y, src_span.z))
+    let dst_max = pe_math.f32_max(dst_span.x, pe_math.f32_max(dst_span.y, dst_span.z))
+    let ratio = scale_opt ?? (dst_max / pe_math.f32_max(src_max, 1.0e-6f32))
+    if !std.f32.is_finite(ratio) || ratio < 0.0001f32 || ratio > 10000.0f32 {
+        fail pe_plugin.refused("invalid_request", "retarget scale out of range", "{}")
+    }
+
+    let corr_q = Vec.filled<pe_math.Quat>(dst_rig.nodes.len(), pe_math.Quat.identity())
+    let corr_from = Vec.filled<pe_math.Vec3>(dst_rig.nodes.len(), pe_math.Vec3.zero())
+    let corr_to = Vec.filled<pe_math.Vec3>(dst_rig.nodes.len(), pe_math.Vec3.zero())
+    let pairs_json = Vec.new<std.json.Value>()
+    for j in 0u64..dst_to_src.len() {
+        let .Some(i) = dst_to_src[j] else { continue }
+        let src_rest = xf.mul_mat4(src_bind.nodes[i])
+        let dst_rest = dst_xf.mul_mat4(dst_bind.nodes[j])
+        corr_q[j] = mo_mat4_rotation(src_rest)?.conjugate().mul_quat(mo_mat4_rotation(dst_rest)?)
+        corr_from[j] = src_rest.w_axis.truncate()
+        corr_to[j] = dst_rest.w_axis.truncate()
+        let po = std.json.object()
+        po.push("source", j_str(src_rig.nodes[i].name))
+        po.push("target", j_str(dst_rig.nodes[j].name))
+        po.push("from", j_u64(i))
+        po.push("to", j_u64(j))
+        pairs_json.push(po.finish())
+    }
+
+    // 4. Sample and transfer each selected clip
+    let clips_report = Vec.new<std.json.Value>()
+    for dci in 0u64..src_rig.clips.len() {
+        let c = src_rig.clips[dci]
+        if want_clips_opt is .Some(names) {
+            let match_c = false
+            for wi in 0u64..names.len() { if names[wi] == c.name { match_c = true; break } }
+            if !match_c { continue }
+        }
+        let new_name = "${prefix}${c.name}"
+        if dst.model.rig.clip(new_name) is .Some(_) {
+            fail pe_plugin.refused("invalid_request", "retarget clip name ${new_name} already exists. Set retarget.prefix", "{}")
+        }
+        let steps = std.f32.ceil(c.length * fps.to_f32()).to_u64()
+        let denom: f32 = if steps > 0u64 { steps.to_f32() } else { 1.0f32 }
+        if steps > 65536u64 {
+            fail pe_plugin.refused("invalid_request", "retarget sampling budget exceeded. Select fewer clips or a lower fps", "{}")
+        }
+
+        // Collect active morph links for this clip
+        let active_shapes = Vec.new<u64>()
+        let shape_vals = Vec.new<Vec<f32>>()
+        for sli in 0u64..shape_links.len() {
+            let from_node = src_rig.morphs[shape_links[sli].from].node
+            let has_w = false
+            for chi in 0u64..c.channels.len() {
+                if c.channels[chi].node == from_node && (c.channels[chi].path is .Weights { .. }) {
+                    has_w = true; break
+                }
+            }
+            if has_w {
+                active_shapes.push(sli)
+                shape_vals.push(Vec.new<f32>())
+            }
+        }
+
+        // Allocate per-linked-dst-node rotation key lists
+        let linked_dsts = Vec.new<u64>()
+        let rot_keys = Vec.new<Vec<world.RigKey>>()
+        let dst_n_nodes = dst.model.rig.nodes.len()
+        let dst_to_rot_slot = Vec.filled<Option<u64>>(dst_n_nodes, .None)
+        for j in 0u64..dst_to_src.len() {
+            if dst_to_src[j] is .Some(_) {
+                dst_to_rot_slot[j] = .Some(linked_dsts.len())
+                linked_dsts.push(j)
+                rot_keys.push(Vec.with_capacity<world.RigKey>(steps + 1u64))
+            }
+        }
+        let trans_keys = Vec.with_capacity<world.RigKey>(steps + 1u64)
+        let shape_times = Vec.with_capacity<f32>(steps + 1u64)
+        let out_mats = Vec.with_capacity<pe_math.Mat4>(dst_n_nodes)
+
+        for step in 0u64..(steps + 1u64) {
+            let time = (step.to_f32() / denom) * c.length
+            let sample = src_rig.pose(src_tracks, .Some(dci), time, false)
+            if !active_shapes.is_empty() { shape_times.push(time) }
+            for ai in 0u64..active_shapes.len() {
+                let sl = shape_links[active_shapes[ai]]
+                let to_targets = dst.model.rig.morphs[sl.to].targets
+                for ti in 0u64..sl.indices.len() {
+                    let w = match sl.indices[ti] {
+                        .Some(si) => sample.weights[sl.from][si]
+                        .None => to_targets[ti].weight
+                    }
+                    shape_vals[ai].push(w)
+                }
+            }
+
+            out_mats.clear()
+            for j in 0u64..dst_n_nodes {
+                let node = dst.model.rig.nodes[j]
+                let parent = match node.parent {
+                    .Some(p) => out_mats[p]
+                    .None => dst_xf
+                }
+                let local = node.rest
+                if dst_to_src[j] is .Some(si) {
+                    let current = xf.mul_mat4(sample.nodes[si])
+                    let q = mo_mat4_rotation(parent)?.conjugate().mul_quat(mo_mat4_rotation(current)?).mul_quat(corr_q[j]).normalize()
+                    let .Some(slot) = dst_to_rot_slot[j] else { continue }
+                    if !rot_keys[slot].is_empty() {
+                        let last_q = pe_math.Quat.from_array(rot_keys[slot][rot_keys[slot].len() - 1u64].value)
+                        if last_q.dot(q) < 0.0f32 {
+                            q = pe_math.Quat.from_xyzw(-q.x, -q.y, -q.z, -q.w)
+                        }
+                    }
+                    local.rotation = q.to_array()
+                    rot_keys[slot].push(world.RigKey { time, value: local.rotation })
+                    if root_dst == .Some(j) {
+                        let delta = current.w_axis.truncate().sub(corr_from[j])
+                        let tr = loco_mat4_inverse(parent).transform_point3(corr_to[j].add(delta.scale(ratio)))
+                        if !tr.is_finite() {
+                            fail pe_plugin.refused("invalid_request", "invalid retargeted root", "{}")
+                        }
+                        local.translation = tr.to_array()
+                        trans_keys.push(world.RigKey { time, value: [tr.x, tr.y, tr.z, 0.0f32] })
+                    }
+                }
+                let lm = match node.matrix {
+                    .Some(m) => m
+                    .None => mo_bone_trs_matrix(local)
+                }
+                out_mats.push(parent.mul_mat4(lm))
+            }
+        }
+
+        let out_chans = Vec.new<world.RigChannel>()
+        let emit_keys = |node: u64, path: world.RigPath, keys: Vec<world.RigKey>| {
+            if keys.is_empty() { return }
+            let all_same = true
+            let first_v = keys[0u64].value
+            for k in 1u64..keys.len() {
+                if keys[k].value[0u64] != first_v[0u64] || keys[k].value[1u64] != first_v[1u64]
+                    || keys[k].value[2u64] != first_v[2u64] || keys[k].value[3u64] != first_v[3u64]
+                {
+                    all_same = false; break
+                }
+            }
+            let cnt = if all_same { 1u64 } else { keys.len() }
+            let fk = dst.stream.keys.len()
+            for k in 0u64..cnt { dst.stream.keys.push(keys[k]) }
+            out_chans.push(world.RigChannel { node, path, curve: .Linear, first: fk, count: cnt })
+        }
+        for slot in 0u64..linked_dsts.len() {
+            emit_keys(linked_dsts[slot], .Rotation, rot_keys[slot].clone())
+        }
+        if root_dst is .Some(rn) {
+            emit_keys(rn, .Translation, trans_keys.clone())
+        }
+        for ai in 0u64..active_shapes.len() {
+            let sl = shape_links[active_shapes[ai]]
+            let to_node = dst.model.rig.morphs[sl.to].node
+            let n_t = sl.indices.len()
+            let groups = (n_t + 3u64) / 4u64
+            for g in 0u64..groups {
+                let base_t = g * 4u64
+                let fk = dst.stream.keys.len()
+                for ki in 0u64..shape_times.len() {
+                    let v4 = [0.0f32; 4]
+                    for lane in 0u64..4u64 {
+                        if base_t + lane < n_t {
+                            v4[lane] = pe_math.f32_clamp(shape_vals[ai][ki * n_t + base_t + lane], -world.VISUAL_MORPH_LIMIT, world.VISUAL_MORPH_LIMIT)
+                        }
+                    }
+                    dst.stream.keys.push(world.RigKey { time: shape_times[ki], value: v4 })
+                }
+                out_chans.push(world.RigChannel {
+                    node: to_node
+                    path: .Weights { first: base_t.to_u32() }
+                    curve: .Linear
+                    first: fk
+                    count: shape_times.len()
+                })
+            }
+        }
+
+        // Copy donor motion timing into `inherited[new_name]` with locomotion cleared & root scaled!
+        if donor_settings.get_view("motion") is .Some(dmv) {
+            if dmv.get_view(c.name) is .Some(tv) && !tv.is_null() {
+                let track = loco_parse_motion_clip(tv.to_owned())?
+                track.locomotion = .None
+                if translation {
+                    for ri in 0u64..track.root.len() {
+                        track.root[ri] = [
+                            track.root[ri][0u64] * ratio,
+                            track.root[ri][1u64] * ratio,
+                            track.root[ri][2u64] * ratio,
+                        ]
+                    }
+                } else {
+                    track.root.clear()
+                }
+                let tval = std.json.Value.parse(loco_motion_clip_to_json_str(track)) catch { _ => std.json.object().finish() }
+                if !inherited.is_object() { inherited = std.json.object().finish() }
+                inherited = imp_json_obj_set(inherited, new_name.clone(), tval)
+            }
+        }
+
+        let cr = std.json.object()
+        cr.push("source", j_str(c.name))
+        cr.push("name", j_str(new_name))
+        cr.push("seconds", mo_f32_json(c.length))
+        cr.push("channels", j_u64(out_chans.len()))
+        clips_report.push(cr.finish())
+        dst.model.rig.clips.push(world.RigClip { name: new_name, length: c.length, channels: move out_chans })
+    }
+
+    let unm_vals = Vec.with_capacity<std.json.Value>(unmatched.len())
+    for i in 0u64..unmatched.len() { unm_vals.push(j_str(unmatched[i])) }
+    let rep = std.json.object()
+    rep.push("source", j_str(source_name))
+    rep.push("mapping", j_list(move pairs_json))
+    rep.push("unmatched", j_list(move unm_vals))
+    rep.push("clips", j_list(move clips_report))
+    rep.push("fps", j_u64(fps))
+    match root_dst {
+        .Some(rn) => rep.push("translationRoot", j_u64(rn))
+        .None => rep.push("translationRoot", std.json.Value.Null)
+    }
+    rep.push("scale", mo_f32_json(ratio))
+    rep.push("morphNodes", j_u64(shape_links.len()))
+    rep.push("unmatchedMorphs", j_u64(skipped_morphs))
+    rep.finish()
+}
+
+/// Merges inherited `markers` and `root` tracks onto matching-duration clips (`origin/main:keep_timing`).
+priv fn mo_merge_inherited_timing(
+    mut motion: pe_codec.SortedMap<MotionClip>,
+    inherited: std.json.Value,
+    recipe: std.json.Value,
+) {
+    if !inherited.is_object() { return }
+    let mkeys = motion.keys_cloned()
+    for i in 0u64..mkeys.len() {
+        let name = mkeys[i]
+        let .Some(orig) = inherited.get_view(name) else { continue }
+        if !orig.is_object() { continue }
+        let .Some(clip_cur) = motion.get_cloned(name) else { continue }
+        let orig_sec = mo_json_f32(orig, "seconds", -1.0f32)
+        if std.f32.abs(orig_sec - clip_cur.seconds) > 1.0e-6f32 { continue }
+        let changed = false
+        let has_recipe_markers = match recipe.get_view("markers") {
+            .Some(rm) => rm.get_view(name) is .Some(_)
+            .None => false
+        }
+        if !has_recipe_markers {
+            if orig.get_view("markers") is .Some(.List { items }) && items.len() > 0u64 {
+                let ms = Vec.with_capacity<ClipMarker>(items.len())
+                let ok = true
+                for k in 0u64..items.len() {
+                    if (try loco_parse_marker(items[k])) is .Ok(mk) {
+                        ms.push(move mk)
+                    } else { ok = false; break }
+                }
+                if ok { clip_cur.markers = move ms; changed = true }
+            }
+        }
+        if clip_cur.root.is_empty() {
+            if orig.get_view("root") is .Some(.List { items }) && items.len() > 0u64 {
+                let rs = Vec.with_capacity<[f32; 3]>(items.len())
+                let ok = true
+                for k in 0u64..items.len() {
+                    if (try loco_req_f32_3(items[k], "root")) is .Ok(p) {
+                        rs.push(p)
+                    } else { ok = false; break }
+                }
+                if ok { clip_cur.root = move rs; changed = true }
+            }
+        }
+        if changed {
+            let _ = motion.insert(name.clone(), move clip_cur)
+        }
+    }
+}
+
+/// Applies full `models.prepare` pipeline (`clips`/`morphs`, `fits`, `rig`, `animations`, `retarget`,
+/// `markers`/`rootMotion`, `locomotion`, `coarseTriangles`/`threshold`) onto a source `art.ModelFile`.
+/// Returns `(vmd1_bytes, digest, report_json_val, optional_motion_json_val)`.
+pub fn prepare_model_file(
+    mut mf: art.ModelFile,
+    settings: std.json.Value,
+    mut inherited: std.json.Value,
+    donor_opt: Option<(art.ModelFile, std.json.Value)>,
+) -> (Vec<u8>, str, std.json.Value, Option<std.json.Value>) fails { pe_plugin.PluginError } {
+    prepare_source_model(mut mf, settings, mut inherited, donor_opt, SourceGeometry { rows: [] }, "derived", [])?
+}
+
+fn prepare_source_model(
+    mut mf: art.ModelFile,
+    settings: std.json.Value,
+    mut inherited: std.json.Value,
+    donor_opt: Option<(art.ModelFile, std.json.Value)>,
+    move incoming: SourceGeometry,
+    source_file: str,
+    source_warnings: [str],
+) -> (Vec<u8>, str, std.json.Value, Option<std.json.Value>) fails { pe_plugin.PluginError } {
+    let warnings = Vec.new<str>()
+    for row in source_warnings { warnings.push(row.clone()) }
+
+    // 1. Track selection (`settings.clips` & `settings.morphs: false`)
+    mo_select_tracks(mut mf, settings, mut inherited, mut warnings)?
+
+    // 2. Coordinate / dimension fitting (`fits`) + inherited motion transform on basis change
+    let old_basis = mo_correction(mf.model)
+    let (matrix, _, _) = mo_compute_fits(mf, settings)?
+    if inherited.is_object() && mo_has_pose_basis_change(settings) {
+        if std.f32.abs(loco_mat4_determinant(old_basis)) <= 1.0e-26f32 {
+            fail pe_plugin.refused("invalid_request", "cannot resize a singular root transform", "{}")
+        }
+        let delta = matrix.mul_mat4(loco_mat4_inverse(old_basis))
+        let has_loco_req = match settings.get_view("locomotion") {
+            .Some(lv) if !lv.is_null() => true
+            _ => false
+        }
+        let tracks = loco_parse_motion_map(inherited)?
+        let tkeys = tracks.keys_cloned()
+        let next_inh = std.json.object()
+        for i in 0u64..tkeys.len() {
+            let tn = tkeys[i]
+            let .Some(mc) = tracks.get_cloned(tn) else { continue }
+            if mc.locomotion is .Some(_) {
+                mc.locomotion = .None
+                if !has_loco_req {
+                    warnings.push("Pose basis changed. Supply settings.locomotion to regenerate the locomotion index.")
+                }
+            }
+            for ri in 0u64..mc.root.len() {
+                mc.root[ri] = delta.transform_vector3(pe_math.Vec3.from_array(mc.root[ri])).to_array()
+            }
+            let cv = std.json.Value.parse(loco_motion_clip_to_json_str(mc)) catch { _ => std.json.object().finish() }
+            next_inh.push(tn, cv)
+        }
+        inherited = next_inh.finish()
+    }
+    if mo_has_pose_basis_change(settings) || !loco_mat4_abs_diff_eq(matrix, pe_math.Mat4.identity(), 0.0f32) {
+        mf.model.correction = .Some(matrix)
+    }
+
+    // 3. Procedural rigging (bakes `mf.model.correction` into vertices & clears `inherited`)
+    let rigging_report: Option<std.json.Value> = match settings.get_view("rig") {
+        .Some(rv) if !rv.is_null() => {
+            let rr = mo_apply_rig(mut mf, rv)?
+            inherited = std.json.Value.Null
+            .Some(rr)
+        }
+        _ => .None
+    }
+
+    // 4. Authored animation clips
+    let authored: Vec<std.json.Value> = []
+    if settings.get_view("animations") is .Some(av) {
+        let first = mf.model.rig.clips.len()
+        mo_author_animations(mut mf, av)?
+        for i in first..mf.model.rig.clips.len() {
+            let clip = mf.model.rig.clips[i]
+            let item = std.json.object()
+            item.push("name", j_str(clip.name))
+            item.push("seconds", report_f32(clip.length))
+            item.push("channels", j_u64(clip.channels.len()))
+            authored.push(item.finish())
+        }
+    }
+
+    // 5. Retargeting from external donor asset (with inherited timing transfer)
+    let retarget_report: Option<std.json.Value> = match settings.get_view("retarget") {
+        .Some(rv) if !rv.is_null() => {
+            let .Some((donor_mf, donor_settings)) = donor_opt else {
+                fail pe_plugin.refused("invalid_request", "retarget requires models.prepare with an imported source", "{}")
+            }
+            .Some(mo_retarget_clips(mut mf, donor_mf, donor_settings, rv, mut inherited)?)
+        }
+        _ => .None
+    }
+
+    // 6. Final pose basis & rest bounds
+    let final_matrix = mo_correction(mf.model)
+    let (final_lo, final_hi) = mo_rest_bounds_under(mf, final_matrix)?
+
+    let baseline = model_baseline(mf)?
+
+    // 7. Markers + rootMotion extraction/stripping
+    let motion = build_motion_tracks(mut mf, settings, final_matrix)?
+
+    // 8. Locomotion indexing (`settings.locomotion`)
+    let loco_report = index_motion_tracks(mf, settings, final_matrix, final_lo, mut motion, inherited)?
+
+    // 9. Keep inherited timing (`markers` & `root`) on matching-duration clips
+    mo_merge_inherited_timing(mut motion, inherited, settings)
+
+    // The same island budgets, transforms, attributes and vertex order
+    // apply whether geometry came from an exchange file or a derived asset.
+    let plan = ImportLevels.read(settings) catch {
+        e => fail pe_plugin.refused("invalid_request", e.message(), "{}")
+    }
+    let source_nodes = mf.model.rig.nodes.len()
+    let source_pieces = mf.model.pieces.len()
+    let edited = move incoming
+    if !edited.rows.is_empty() { edited.refresh(mf)? }
+    let topology: Option<std.json.Value> = .None
+    if settings.get_view("topology") is .Some(request) {
+        if edited.rows.is_empty() { edited = SourceGeometry.capture(mf)? }
+        topology = .Some(topology_rebuild(mut edited, mf, request.to_owned())?)
+        source_pieces = edited.pieces
+    }
+    let original_triangles = edited.original_triangles
+    let original_vertices = edited.original_vertices
+    let (input_triangles, source_vertices, welded, coarse_error) = rebuild_levels(mut mf, settings, plan, [], move edited.rows, move edited.grown) catch {
+        e => fail pe_plugin.refused("invalid_request", e.message(), "{}")
+    }
+    level_warnings(mut warnings, mf, plan)
+
+    // 11. Serialize & roundtrip-verify the standalone VMD1.
+    let vmd1 = mf.write()
+    let verified = art.ModelFile.read(vmd1.view_of()) catch {
+        e => fail pe_plugin.refused("internal", "prepared VMD1 failed validation: ${e}", "{}")
+    }
+    let digest = pe_codec.digest(vmd1.view_of())
+    let report = build_model_report_json(verified, input_triangles, digest, warnings.view_of())
+    report = import_clip_report(move report, verified.model.rig, motion, final_lo, final_hi)
+    report = level_report(move report, verified.model, plan, welded, coarse_error,
+        source_file, source_nodes, source_pieces)
+    report = material_summary(move report, verified.model, .Null)
+    let prep = std.json.object()
+    prep.push("sourceTriangles", j_u64(if original_triangles > 0u64 { original_triangles } else { input_triangles }))
+    prep.push("sourceVertices", j_u64(if original_vertices > 0u64 { original_vertices } else { source_vertices }))
+    if topology is .Some(t) { prep.push("topology", t) }
+    if rigging_report is .Some(rr) {
+        report = imp_json_obj_set(report, "rigging", rr.clone())
+        prep.push("rigging", rr)
+    }
+    if !authored.is_empty() { prep.push("authored", j_list(move authored)) }
+    if retarget_report is .Some(rt) { prep.push("retarget", rt) }
+    prep.push("variants", level_variants(variant_metrics(baseline, verified, true, false),
+        variant_metrics(baseline, verified, false, false)))
+    report = imp_json_obj_set(report, "preparation", prep.finish())
+    if loco_report is .Some(lr) {
+        report = imp_json_obj_set(report, "locomotion", lr)
+    }
+
+    // 12. Encode derived `motion` map for `asset.settings["motion"]` (outside `report`)
+    let motion_opt: Option<std.json.Value> = if motion.is_empty() {
+        .None
+    } else {
+        .Some(loco_motion_map_to_json_val(motion))
+    }
+
+    (move vmd1, digest, ordered_model_report(report), move motion_opt)
+}
+
+/// Checks `incompatible_motion_basis` 1:1 with `origin/main:plugins/importers/src/model/prep/replace.rs:300-312`.
+pub fn mo_has_motion_basis_mismatch(
+    mode: str,
+    target: art.ModelFile,
+    target_settings: std.json.Value,
+    donor: art.ModelFile,
+    donor_settings: std.json.Value,
+) -> bool {
+    if mode != "mesh" && mode != "animations" { return false }
+    if loco_mat4_abs_diff_eq(mo_correction(target.model), mo_correction(donor.model), 1.0e-5f32) {
+        return false
+    }
+    let timing = if mode == "mesh" { target_settings } else { donor_settings }
+    if timing.get_view("motion") is .Some(.Object { values, .. }) {
+        for i in 0u64..values.len() {
+            let c = values[i]
+            if c.get_view("locomotion") is .Some(lv) && !lv.is_null() { return true }
+            if c.get_view("root") is .Some(.List { items }) && items.len() > 0u64 { return true }
+        }
+    }
+    false
+}
+
+// ============================================================================
+// 6. `models.compatibility`: Rig + Skin + Clip + Morph Compatibility Check
+// ============================================================================
+
+/// Compares `target` against `donor` (`replacement`) across rig joints, clips, and morph targets.
+pub fn check_model_compatibility(
+    revision: str,
+    target_id: str,
+    target: art.ModelFile,
+    donor_id: str,
+    donor: art.ModelFile,
+    mode: str,
+) -> str {
+    let issues = Vec.new<std.json.Value>()
+    let add_issue = |code: str, msg: str| {
+        let io = std.json.object()
+        io.push("severity", j_str("error"))
+        io.push("code", j_str(code))
+        io.push("message", j_str(msg))
+        issues.push(io.finish())
+    }
+
+    // 1. Check morph target compatibility!
+    let target_morphs: u64 = 0u64
+    for i in 0u64..target.model.rig.morphs.len() {
+        let tr = target.model.rig.morphs[i]
+        target_morphs += tr.targets.len()
+        let nname = if tr.node < target.model.rig.nodes.len() { target.model.rig.nodes[tr.node].name } else { "#${tr.node}" }
+        match donor.model.rig.node(nname) {
+            .None => add_issue("missing_morph_node", "replacement ${donor_id} is missing morphed node ${nname}")
+            .Some(dn) => {
+                match mo_find_morph_row(donor.model.rig, dn) {
+                    .None => add_issue("missing_morph_targets", "replacement ${donor_id} has no morph targets on node ${nname} (expected ${tr.targets.len()})")
+                    .Some(dri) => {
+                        let dr = donor.model.rig.morphs[dri]
+                        for ti in 0u64..tr.targets.len() {
+                            let tname = tr.targets[ti].name
+                            if mo_resolve_target(dr, tname) is .None {
+                                add_issue("missing_morph_target", "replacement ${donor_id} is missing morph target ${tname} on node ${nname}")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Check skeletal skins / joints when target is skinned
+    for si in 0u64..target.model.rig.skins.len() {
+        let sk = target.model.rig.skins[si]
+        for ji in 0u64..sk.joints.len() {
+            let jn = target.model.rig.nodes[sk.joints[ji]].name
+            if donor.model.rig.node(jn) is .None {
+                add_issue("missing_joint", "replacement ${donor_id} is missing required joint ${jn}")
+            }
+        }
+    }
+
+    // 3. Check required clips when mode == "full"
+    if mode == "full" {
+        for ci in 0u64..target.model.rig.clips.len() {
+            let cname = target.model.rig.clips[ci].name
+            if donor.model.rig.clip(cname) is .None {
+                add_issue("missing_clip", "replacement ${donor_id} is missing animation clip ${cname}")
+            }
+        }
+    }
+
+    let donor_morphs: u64 = 0u64
+    for i in 0u64..donor.model.rig.morphs.len() { donor_morphs += donor.model.rig.morphs[i].targets.len() }
+    let donor_joints: u64 = 0u64
+    for i in 0u64..donor.model.rig.skins.len() { donor_joints += donor.model.rig.skins[i].joints.len() }
+    let donor_tris = finest_triangles(donor)
+    let donor_coarse = donor.stream.indices.len() / 3u64
+
+    let models_arr = Vec.new<std.json.Value>()
+    let mo = std.json.object()
+    mo.push("id", j_str(donor_id))
+    mo.push("target", j_str(target_id))
+    mo.push("morphTargets", j_u64(donor_morphs))
+    mo.push("joints", j_u64(donor_joints))
+    mo.push("triangles", j_u64(donor_tris))
+    mo.push("coarseTriangles", j_u64(donor_coarse))
+    mo.push("clips", j_u64(donor.model.rig.clips.len()))
+    models_arr.push(mo.finish())
+
+    let compatible = issues.is_empty()
+    let o = std.json.object()
+    o.push("revision", j_str(revision))
+    o.push("compatible", j_bool(compatible))
+    o.push("issues", j_list(move issues))
+    o.push("models", j_list(move models_arr))
+    let _ = target_morphs
+    encode_json_val(o.finish())
+}

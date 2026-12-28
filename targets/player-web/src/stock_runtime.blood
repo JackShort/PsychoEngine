@@ -403,6 +403,12 @@ pub fn StockSimWorld.new(seed: u32) -> Result<StockSimWorld, str> {
     })
 }
 
+@inline(never)
+pub fn StockSimWorld.new_boxed(seed: u32) -> Result<std.Box<StockSimWorld>, str> {
+    let w = StockSimWorld.new(seed)?
+    .Ok(std.Box.new(move w))
+}
+
 priv fn step_one_plugin_phase(mut w: StockSimWorld, pid: str, phase: pe_plugin.SimPhase, ctx: pe_plugin.SimTickCtx) -> Result<(), str> {
     let ok = if pid == "ocean" {
         match phase {
@@ -562,17 +568,18 @@ pub fn render_stock_audio_pcm() -> Vec<f32> {
     mixer.render_interleaved_f32(pe_audio.TICK_SAMPLES, false)
 }
 
-pub fn run_sim_15_plugins_slice() -> Result<(Sim15Report, StockSimWorld), str> {
-    let sim = StockSimWorld.new(73u32)?
+pub fn run_sim_15_plugins_slice() -> Result<(Sim15Report, std.Box<StockSimWorld>), str> {
+    let sim_box = StockSimWorld.new_boxed(73u32)?
+    let slots = sim_box.view_of_mut()
     let dt: f32 = 1.0f32 / 60.0f32
     for tk in 1u32..6u32 {
-        sim.step_tick(tk, dt, 73u32)?
+        slots[0u64].step_tick(tk, dt, 73u32)?
     }
 
     let svc_bytes = Vec.with_capacity<u8>(256u64)
     let svcs_ok: u32 = 0u32
 
-    match pe_plugin.WaterField.sample(sim.ocean, pe_math.Vec3.new(2.0f32, 0.0f32, -1.0f32), 5.0f32 * dt) {
+    match pe_plugin.WaterField.sample(slots[0u64].ocean, pe_math.Vec3.new(2.0f32, 0.0f32, -1.0f32), 5.0f32 * dt) {
         .Some(ws) => {
             push_f32_bytes(mut svc_bytes, ws.height)
             push_f32_bytes(mut svc_bytes, ws.normal.y)
@@ -582,7 +589,7 @@ pub fn run_sim_15_plugins_slice() -> Result<(Sim15Report, StockSimWorld), str> {
         .None => { push_u32_bytes(mut svc_bytes, 0u32); svcs_ok += 1u32 }
     }
 
-    let atmo_s = pe_plugin.AtmosphereField.sample(sim.atmosphere, pe_math.Vec3.new(0.0f32, 2.0f32, 0.0f32), 5.0f32 * dt)
+    let atmo_s = pe_plugin.AtmosphereField.sample(slots[0u64].atmosphere, pe_math.Vec3.new(0.0f32, 2.0f32, 0.0f32), 5.0f32 * dt)
     push_f32_bytes(mut svc_bytes, atmo_s.wind.x)
     push_f32_bytes(mut svc_bytes, atmo_s.wind.z)
     push_f32_bytes(mut svc_bytes, atmo_s.sun_strength)
@@ -590,9 +597,9 @@ pub fn run_sim_15_plugins_slice() -> Result<(Sim15Report, StockSimWorld), str> {
     svcs_ok += 1u32
 
     let lights = Vec.new<pe_plugin.PluginLight>()
-    pe_plugin.LightFeed.collect_lights(sim.atmosphere, mut lights)
-    pe_plugin.LightFeed.collect_lights(sim.vfx, mut lights)
-    pe_plugin.LightFeed.collect_lights(sim.fluids, mut lights)
+    pe_plugin.LightFeed.collect_lights(slots[0u64].atmosphere, mut lights)
+    pe_plugin.LightFeed.collect_lights(slots[0u64].vfx, mut lights)
+    pe_plugin.LightFeed.collect_lights(slots[0u64].fluids, mut lights)
     push_u32_bytes(mut svc_bytes, lights.len().to_u32())
     for i in 0u64..lights.len() {
         push_u32_bytes(mut svc_bytes, lights[i].id)
@@ -600,8 +607,8 @@ pub fn run_sim_15_plugins_slice() -> Result<(Sim15Report, StockSimWorld), str> {
     }
     svcs_ok += 1u32
 
-    let walkable = pe_plugin.NavProvider.is_walkable(sim.navigation, pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32))
-    let nav_y = match pe_plugin.NavProvider.floor(sim.navigation, pe_math.Vec3.zero(), pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32)) {
+    let walkable = pe_plugin.NavProvider.is_walkable(slots[0u64].navigation, pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32))
+    let nav_y = match pe_plugin.NavProvider.floor(slots[0u64].navigation, pe_math.Vec3.zero(), pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32)) {
         .Some(y) => y
         .None => -999.0f32
     }
@@ -609,14 +616,14 @@ pub fn run_sim_15_plugins_slice() -> Result<(Sim15Report, StockSimWorld), str> {
     push_f32_bytes(mut svc_bytes, nav_y)
     svcs_ok += 1u32
 
-    let pose_hit: u32 = match pe_plugin.PoseProvider.joint_world_matrix(sim.animation, "hero", 0u32) {
+    let pose_hit: u32 = match pe_plugin.PoseProvider.joint_world_matrix(slots[0u64].animation, "hero", 0u32) {
         .Some(_) => 1u32
         .None => 0u32
     }
     push_u32_bytes(mut svc_bytes, pose_hit)
     svcs_ok += 1u32
 
-    let order = sim.registry.order()
+    let order = slots[0u64].registry.order()
     let topo_csv: str = ""
     let agg = std.bytes.Bytes.with_capacity(2048u64)
     agg.push_str(pe_codec.digest(svc_bytes.view_of()))
@@ -624,21 +631,21 @@ pub fn run_sim_15_plugins_slice() -> Result<(Sim15Report, StockSimWorld), str> {
         let pid = order[i]
         if i > 0u64 { topo_csv.push(",") }
         topo_csv.push(pid)
-        let snap = if pid == "ocean" { pe_plugin.PluginState.snapshot(sim.ocean) }
-            else if pid == "atmosphere" { pe_plugin.PluginState.snapshot(sim.atmosphere) }
-            else if pid == "vfx" { pe_plugin.PluginState.snapshot(sim.vfx) }
-            else if pid == "cloth" { pe_plugin.PluginState.snapshot(sim.cloth) }
-            else if pid == "fluids" { pe_plugin.PluginState.snapshot(sim.fluids) }
-            else if pid == "vegetation" { pe_plugin.PluginState.snapshot(sim.vegetation) }
-            else if pid == "audio" { pe_plugin.PluginState.snapshot(sim.audio) }
-            else if pid == "character-animation" { pe_plugin.PluginState.snapshot(sim.animation) }
-            else if pid == "vehicles" { pe_plugin.PluginState.snapshot(sim.vehicles) }
-            else if pid == "destruction" { pe_plugin.PluginState.snapshot(sim.destruction) }
-            else if pid == "crowds" { pe_plugin.PluginState.snapshot(sim.crowds) }
-            else if pid == "navigation" { pe_plugin.PluginState.snapshot(sim.navigation) }
-            else if pid == "npc" { pe_plugin.PluginState.snapshot(sim.npc) }
-            else if pid == "ui" { pe_plugin.PluginState.snapshot(sim.ui) }
-            else { pe_plugin.PluginState.snapshot(sim.network) }
+        let snap = if pid == "ocean" { pe_plugin.PluginState.snapshot(slots[0u64].ocean) }
+            else if pid == "atmosphere" { pe_plugin.PluginState.snapshot(slots[0u64].atmosphere) }
+            else if pid == "vfx" { pe_plugin.PluginState.snapshot(slots[0u64].vfx) }
+            else if pid == "cloth" { pe_plugin.PluginState.snapshot(slots[0u64].cloth) }
+            else if pid == "fluids" { pe_plugin.PluginState.snapshot(slots[0u64].fluids) }
+            else if pid == "vegetation" { pe_plugin.PluginState.snapshot(slots[0u64].vegetation) }
+            else if pid == "audio" { pe_plugin.PluginState.snapshot(slots[0u64].audio) }
+            else if pid == "character-animation" { pe_plugin.PluginState.snapshot(slots[0u64].animation) }
+            else if pid == "vehicles" { pe_plugin.PluginState.snapshot(slots[0u64].vehicles) }
+            else if pid == "destruction" { pe_plugin.PluginState.snapshot(slots[0u64].destruction) }
+            else if pid == "crowds" { pe_plugin.PluginState.snapshot(slots[0u64].crowds) }
+            else if pid == "navigation" { pe_plugin.PluginState.snapshot(slots[0u64].navigation) }
+            else if pid == "npc" { pe_plugin.PluginState.snapshot(slots[0u64].npc) }
+            else if pid == "ui" { pe_plugin.PluginState.snapshot(slots[0u64].ui) }
+            else { pe_plugin.PluginState.snapshot(slots[0u64].network) }
         agg.push_str("|")
         agg.push_str(pid)
         agg.push_str(":")
@@ -650,17 +657,18 @@ pub fn run_sim_15_plugins_slice() -> Result<(Sim15Report, StockSimWorld), str> {
     agg.push_str("|pcm:")
     agg.push_str(pcm_b3)
     let agg_b3 = pe_codec.digest(agg.view_of())
+    let pcount = slots[0u64].registry.len()
 
     .Ok((
         Sim15Report {
-            plugin_count: sim.registry.len()
+            plugin_count: pcount
             services_verified: svcs_ok
             topo_order_csv: topo_csv
             aggregate_blake3: agg_b3
             audio_pcm_blake3: pcm_b3
             audio_samples: pcm.len()
         },
-        move sim,
+        move sim_box,
     ))
 }
 
@@ -692,6 +700,11 @@ pub fn StockRenderHost.new() -> StockRenderHost {
         crowds_inst: .None
         ui_inst: .None
     }
+}
+
+@inline(never)
+pub fn StockRenderHost.new_boxed() -> std.Box<StockRenderHost> {
+    std.Box.new(StockRenderHost.new())
 }
 
 pub fn register_9_gpu_render_plugins(mut fg: pe_render.FrameGraph) -> Result<u64, str> {
@@ -928,17 +941,40 @@ pub fn digest_cmd_stream_words(words: [u32]) -> str {
     pe_codec.digest(bytes.view_of())
 }
 
+/// Shipping-player Wave 3A 9-stage GPU frame slice (strictly EXCLUDES authoring-only `PathTracerPipelines`
+/// so ZERO path-tracer WGSL kernels ever ship inside `target/client/player_bg.wasm`!).
 pub fn run_wave3_full_pipeline_slice(
     width: u32,
     height: u32,
     ui_quads: [interface.UiDraw],
     tick: u32,
 ) -> Result<pe_render.FullFrameDigest, str> {
+    let tier = pe_render.QualityTier.Standard
+    let budgets = pe_render.resolve_render_budgets(tier, pe_render.BudgetOverrides.none(), 8192u32)
+    let compact = tier.is_compact()
     let dev = pe_gpu_abi.GpuDevice.new(width, height, 1u64)
     let cam = pe_render.CameraState.default(width, height)
-    let fr = pe_render.FullRenderer.new(width, height, .Standard, true)
-    fr.debug_list.add_box(pe_math.Vec3.zero(), pe_math.Vec3.one(), pe_math.Quat.identity(), 2.0f32, pe_math.Vec4.one(), false)
-    fr.particle_state.particles.push(pe_render.ParticleGpu.new(pe_math.Vec3.unit_y(), pe_math.Vec3.unit_y(), 0.25f32, pe_math.Vec4.one(), 0u32))
+    let graph = pe_render.FrameGraph.new(pe_render.FrameGraphConfig {
+        width, height, headless_readback: true
+        enable_shadow_pass: true, enable_transparent_pass: true, enable_ui_pass: true
+    })
+    let clusters = pe_render.LightClusters.new()
+    let probe_field = pe_render.ProbeField.new(compact)
+    let skin_palette = pe_render.SkinPalette.new(64u64)
+    let particle_state = pe_render.ParticleSystemState.new(pe_render.ParticleLook.default())
+    let debug_list = pe_render.DebugDrawList.new(512u64)
+    let shadow_caches: [pe_render.CascadeCache; 5] = [
+        pe_render.CascadeCache.new(), pe_render.CascadeCache.new(), pe_render.CascadeCache.new(),
+        pe_render.CascadeCache.new(), pe_render.CascadeCache.new(),
+    ]
+    let shadow_policy = pe_render.ShadowPolicy {}
+    let grading = pe_render.DisplayGrading.default()
+    let optics = pe_render.OpticsParams.default()
+    let exposure = pe_render.AutoExposureParams.default()
+    let occlusion = pe_render.OcclusionParams.for_tier(tier)
+
+    debug_list.add_box(pe_math.Vec3.zero(), pe_math.Vec3.one(), pe_math.Quat.identity(), 2.0f32, pe_math.Vec4.one(), false)
+    particle_state.particles.push(pe_render.ParticleGpu.new(pe_math.Vec3.unit_y(), pe_math.Vec3.unit_y(), 0.25f32, pe_math.Vec4.one(), 0u32))
 
     let cands: [pe_render.CullCandidate; 3] = [
         pe_render.CullCandidate { instance_id: 1u32, mesh_id: 1u32, material_id: 1u32, index_count: 36u32, first_index: 0u32, base_vertex: 0i32, center: pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), radius: 1.5f32, fine_threshold_px: 20.0f32, casts_shadow: true },
@@ -949,9 +985,208 @@ pub fn run_wave3_full_pipeline_slice(
         pe_render.FroxelLight { x: 0.0f32, y: 2.0f32, z: 0.0f32, radius: 12.0f32, power: 600.0f32 },
         pe_render.FroxelLight { x: -4.0f32, y: 3.0f32, z: -3.0f32, radius: 10.0f32, power: 400.0f32 },
     ]
-    let dt: f32 = 1.0f32 / 60.0f32
-    let d = fr.execute_full_frame(mut dev, mut cam, cands, lights, ui_quads, tick.to_f32() * dt, dt, tick, true) catch {
-        _ => return .Err("FullRenderer.execute_full_frame failed")
+
+    dev.begin_frame()
+    graph.journal.clear()
+    let next_frame = 1u32
+    dev.configure_surface(width, height, pe_gpu_abi.FMT_BGRA8UNORM, 0u32)
+    let tgts = match try pe_render.RenderGraphTargets.create(mut dev, width, height, true) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("RenderGraphTargets.create failed")
     }
-    .Ok(move d)
+    let pipes = match try pe_render.OpaquePipelines.create(mut dev) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("OpaquePipelines.create failed")
+    }
+    let vis = match try pe_render.VisBufferPipelines.create(mut dev, pipes.frame_buf, width, height, 64u32) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("VisBufferPipelines.create failed")
+    }
+    let refinement = match try pe_render.RefinementPipelines.create(mut dev, pipes.frame_buf) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("RefinementPipelines.create failed")
+    }
+    let scene_order = match try pe_render.SceneOrderStages.create(mut dev, pipes.frame_buf) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("SceneOrderStages.create failed")
+    }
+    let skin = match try pe_render.SkinPass.create(mut dev, pipes.frame_buf, 64u32) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("SkinPass.create failed")
+    }
+    let shadows = match try pe_render.ShadowPipelines.create(mut dev, pipes.frame_pipe_layout.id, 512u32, 1024u32) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("ShadowPipelines.create failed")
+    }
+    let probes = match try pe_render.ProbePipelines.create(mut dev, pipes.frame_buf, probe_field.total_probes) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("ProbePipelines.create failed")
+    }
+    let glossy = match try pe_render.GlossyPipelines.create(mut dev, pipes.frame_buf, width, height, .Apart) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("GlossyPipelines.create failed")
+    }
+    let medium = match try pe_render.VolumetricMediumGrid.create(mut dev, pipes.frame_buf, tier) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("VolumetricMediumGrid.create failed")
+    }
+    let particles = match try pe_render.ParticlePipelines.create(mut dev, pipes.frame_buf, 256u32) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("ParticlePipelines.create failed")
+    }
+    let post = match try pe_render.PostProcessPipelines.create(mut dev, pipes.frame_buf) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("PostProcessPipelines.create failed")
+    }
+    let debug = match try pe_render.DebugDrawPipelines.create(mut dev, 256u32) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("DebugDrawPipelines.create failed")
+    }
+    let ui_pipes = match try pe_render.UiOverlayPipelines.create(mut dev, 256u32, 256u32, 1u32, 256u64) {
+        .Ok(v) => move v
+        .Err(_) => return .Err("UiOverlayPipelines.create failed")
+    }
+
+    let dt: f32 = 1.0f32 / 60.0f32
+    let time_seconds = tick.to_f32() * dt
+    let jit = pe_render.halton_jitter_ndc(next_frame, width, height, 1.0f32)
+    cam.jitter_x = jit.x
+    cam.jitter_y = jit.y
+    let fv = cam.build_frame_view(width, height, time_seconds, dt, tick, next_frame, true)
+    let (head_u, light_u, tail_u) = pe_render.build_gpu_frame_blocks(cam, fv, width, height)
+    let focus = cam.target_vec3()
+    let eye = cam.eye_vec3()
+    let focal_px = height.to_f32() / (2.0f32 * std.f32.tan(cam.fov_y_rad * 0.5f32))
+
+    let frustum = pe_render.FrustumPlanes.from_clip(fv.clip)
+    let cull_res = pe_render.cull_and_batch_instances_parallel(cands, frustum, .None, eye, focal_px, compact)
+    let cull_b3 = pe_render.digest_cull_result(cull_res)
+
+    graph.draws.clear()
+    for bi in 0u64..cull_res.batches.len() {
+        let b = cull_res.batches[bi]
+        graph.draws.push(pe_render.OpaqueDrawItem {
+            mesh_id: b.mesh_id, material_id: b.material_id
+            vertex_buf_id: 0u32, index_buf_id: 0u32
+            index_count: b.index_count, instance_count: b.instance_count
+            first_index: b.first_index, base_vertex: b.base_vertex
+            distance_sq: b.min_distance_sq
+        })
+    }
+    graph.draws.sort_front_to_back()
+
+    let cl_layout = pe_render.ClusterLayout.new(compact, true)
+    let y_slices = cl_layout.height_slices()
+    clusters.build(cl_layout, focus, y_slices, lights)
+    let cluster_b3 = clusters.digest_blake3()
+
+    let cascades = pe_render.build_sun_cascade_set(eye, focus, fv.sun_dir, 30.0f32, budgets.sun_shadow, budgets.sun_shadow, 0.02f32)
+    head_u.sun_near = pe_render.Mat4Gpu.from_mat4(cascades.sun_near)
+    head_u.sun_far = pe_render.Mat4Gpu.from_mat4(cascades.sun_far)
+    let shadow_actions: [pe_render.CascadeAction; 5] = [.Full, .Full, .Full, .Skip, .Full]
+    for ci in 0u64..5u64 {
+        let sk = pe_render.StaticKey.new(cascades.frustums[ci].clip, fv.sun_dir, 1u64, 100u64 + ci, cull_res.visible_count)
+        let dk = pe_render.DynamicKey { hash: tick.to_u64(), count: 1u32 }
+        shadow_actions[ci] = shadow_caches[ci].decide(sk, dk, true, true, false)
+    }
+    shadow_policy.record(shadow_actions)
+
+    let scheduled_probes = probe_field.step(focus, next_frame)
+    probe_field.write_frame_uniforms(focus, mut head_u, mut tail_u)
+
+    let empty_air: [pe_render.AirCell; 0] = []
+    let (med_reach, med_on) = medium.setup(eye, empty_air, 0.002f32, 0.001f32, fv.sun_strength, lights.len().to_u32(), compact)
+    head_u.air_counts = pe_render.u32x4(0u32, lights.len().to_u32(), med_reach, if med_on { 1u32 } else { 0u32 })
+
+    let shading_mask = pe_render.default_shading_mask(tier, .Tsr)
+    let full_frame_bytes = pe_render.pack_full_global_frame_bytes(
+        head_u, light_u, tail_u, cascades, clusters, shading_mask,
+        grading.pack_display_5(),
+        optics.optics_vec4(),
+        exposure.to_vec4(),
+        optics.motion_vec4(),
+        occlusion.to_vec4(),
+        pe_render.u32x4_zero(),
+    )
+    let frame_u_b3 = pe_codec.digest(full_frame_bytes.view_of())
+
+    let q = dev.queue()
+    let u_bytes = std.pod.to_bytes<pe_render.FrameUniforms>(head_u)
+    if (try q.write_buffer(mut dev, pipes.frame_buf, 0u32, u_bytes.view_of())).is_err() {
+        return .Err("write_buffer frame uniforms failed")
+    }
+    if !skin_palette.joints.is_empty() {
+        let _ = try skin_palette.upload(mut dev, skin.joint_buf)
+    }
+
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    let present_view_id: u32 = match tgts.present_view { .Some(pv) => pv.id, .None => 0u32 }
+
+    pe_render.encode_refinement_cut(refinement, mut enc, 64u32, 4u32)
+    pe_render.encode_scene_order_compaction(scene_order, mut enc, 32u32)
+    pe_render.encode_visbuffer_compute(vis, mut enc, 8u32)
+    pe_render.encode_probe_update(probes, mut enc, scheduled_probes)
+    pe_render.encode_volumetric_medium(medium, mut enc)
+    graph.journal.record_stage(pe_render.GraphStage.PreCompute.name())
+
+    let _ = pe_render.encode_sun_shadow_passes(shadows, pipes, graph.draws, shadow_actions, mut enc)
+    graph.journal.record_stage(pe_render.GraphStage.Shadow.name())
+
+    pe_render.encode_depth_prepass(pipes, graph.draws, mut enc, tgts.hdr_view.id, tgts.depth_view.id, width, height)
+    graph.journal.record_stage(pe_render.GraphStage.Prepass.name())
+
+    pe_render.encode_opaque_pass(pipes, graph.draws, mut enc, tgts.hdr_view.id, tgts.depth_view.id, width, height)
+    pe_render.encode_visbuffer_resolve(vis, mut enc, tgts.hdr_view.id, tgts.depth_view.id)
+    pe_render.encode_glossy_reflections(glossy, mut enc, tgts.hdr_view.id, width, height)
+    pe_render.encode_skin_diffusion_pass(skin, mut enc, tgts.hdr_view.id, width, height)
+    graph.journal.record_stage(pe_render.GraphStage.Opaque.name())
+
+    graph.journal.record_stage(pe_render.GraphStage.Water.name())
+
+    let p_count = particle_state.particles.len().to_u32()
+    pe_render.encode_particles(particles, mut enc, if p_count > 0u32 { p_count } else { 16u32 }, tgts.hdr_view.id, tgts.depth_view.id, width, height)
+    graph.journal.record_stage(pe_render.GraphStage.Transparent.name())
+
+    pe_render.encode_post_compute_passes(post, mut enc, width, height, tier.lens_effects())
+    pe_render.encode_post_present_pass(pipes, mut enc, present_view_id, width, height)
+    graph.journal.record_stage(pe_render.GraphStage.PostProcess.name())
+
+    let dbg_n = debug_list.marks.len().to_u32()
+    pe_render.encode_debug_draw(debug, mut enc, dbg_n, present_view_id, width, height)
+    graph.journal.record_stage(pe_render.GraphStage.Overlay.name())
+
+    let ui_view = pe_render.UiOverlayView.screen_default(width, height, tgts.depth_view.id)
+    let empty_panels: [interface.UiDraw; 0] = []
+    if (try pe_render.encode_ui_overlay(ui_pipes, mut dev, mut enc, present_view_id, ui_view, ui_quads, empty_panels, false, false)).is_err() {
+        return .Err("encode_ui_overlay failed")
+    }
+    graph.journal.record_stage(pe_render.GraphStage.Ui.name())
+
+    if tgts.present_tex is .Some(pt) && tgts.readback_buf is .Some(rb) && tgts.readback_plan is .Some(plan) {
+        let _ = try enc.copy_texture_to_buffer(pt, 0u32, rb, 0u32, plan.layout)
+        enc.request_readback(next_frame, rb, 0u32, plan.stripe_bytes.to_u32())
+    }
+
+    let fence = match try q.submit(mut dev, enc) {
+        .Ok(f) => f
+        .Err(_) => return .Err("queue submit failed")
+    }
+    let _ = dev.complete_fence(fence)
+    graph.frames_executed = next_frame
+    let hdr = dev.finish_frame()
+    let cmd_b3 = digest_cmd_stream_words(dev.stream.cmds.view_of())
+
+    .Ok(pe_render.FullFrameDigest {
+        frame: next_frame
+        cmd_count: hdr.cmd_count
+        draw_calls: hdr.draw_calls
+        compute_dispatches: hdr.compute_dispatches
+        readback_count: hdr.readback_count
+        frame_uniform_blake3: frame_u_b3
+        cluster_blake3: cluster_b3
+        cull_blake3: cull_b3
+        cmd_stream_blake3: cmd_b3
+        readback_blake3: ""
+        stages_json: graph.describe_json()
+    })
 }

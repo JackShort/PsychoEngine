@@ -1,0 +1,219 @@
+/// Surface-area and distortion measurements for rigid model LODs. Work in
+/// double precision to avoid declaring small or heavily tiled faces singular.
+namespace pe_importers
+
+@derive(Copy)
+struct LevelCoverage {
+    area: f64 = 0.0f64
+    stretched: f64 = 0.0f64
+}
+
+fn LevelCoverage.ratio(c: LevelCoverage) -> f64 {
+    if c.area == 0.0f64 { 0.0f64 } else { c.stretched / c.area }
+}
+
+fn level_coverage(
+    vertices: [art.ModelVertex], indices: [u32], transform: Option<pe_math.Mat4>,
+) -> LevelCoverage {
+    let result = LevelCoverage {}
+    for i in 0u64..(indices.len() / 3u64) {
+        let p = [pe_math.DVec3.zero(); 3]
+        let t = [pe_math.DVec2.zero(); 3]
+        for k in 0u64..3u64 {
+            let v = vertices[indices[i * 3u64 + k].to_u64()]
+            let pos = pe_math.Vec3.from_array(v.pos)
+            if transform is .Some(xf) { pos = xf.transform_point3(pos) }
+            p[k] = pos.as_dvec3()
+            t[k] = pe_math.Vec2.from_array(v.uv).as_dvec2()
+        }
+        let x = p[1u64].sub(p[0u64])
+        let y = p[2u64].sub(p[0u64])
+        let a = t[1u64].sub(t[0u64])
+        let b = t[2u64].sub(t[0u64])
+        let area = x.cross(y).length()
+        result.area += area
+        // For tangent-to-UV singular-value ratio k, trace / det equals
+        // k + 1/k. A ratio above ten or a collapsed UV is severe.
+        let trace = x.length_squared() * b.length_squared() + y.length_squared() * a.length_squared()
+            - 2.0f64 * x.dot(y) * a.dot(b)
+        let det = area * std.f64.abs(a.x * b.y - a.y * b.x)
+        if det == 0.0f64 || trace > 10.1f64 * det { result.stretched += area }
+    }
+    result
+}
+
+priv fn mapped_bytes(count: u64, indices: [u32], targets: u64) -> u64 {
+    let seen = Vec.filled<bool>(count, false)
+    let used = 0u64
+    for id in indices {
+        if !seen[id.to_u64()] {
+            seen[id.to_u64()] = true
+            used += 1u64
+        }
+    }
+    used * (48u64 + 12u64 * targets) + 4u64 * indices.len()
+}
+
+/// Retry without crossing UV seams only when the permissive pass produced
+/// appreciable new stretch. Keep the split and limit added payload to 25%.
+fn guard_level_uv(
+    vertices: [art.ModelVertex], indices: [u32], targets: u64, move selected: Vec<u32>,
+    limit: u64, retry: || -> Result<Vec<u32>, ImportError>,
+) -> Vec<u32> fails { ImportError } {
+    let previous = level_coverage(vertices, selected.view_of(), .None)
+    if previous.ratio() < 0.005f64 { return move selected }
+    let source = level_coverage(vertices, indices, .None)
+    if previous.ratio() < source.ratio() + 0.005f64 { return move selected }
+    let next = match retry() {
+        .Ok(data) => move data
+        .Err(e) => fail e
+    }
+    if next.is_empty() || next.len() > limit || next.len() >= indices.len() { return move selected }
+    let quality = level_coverage(vertices, next.view_of(), .None)
+    if quality.area == 0.0f64 || quality.ratio() + 0.005f64 > previous.ratio()
+        || std.f64.abs(quality.area - source.area) > std.f64.abs(previous.area - source.area) + 0.01f64 * source.area {
+        return move selected
+    }
+    if mapped_bytes(vertices.len(), next.view_of(), targets) * 4u64 >
+        mapped_bytes(vertices.len(), selected.view_of(), targets) * 5u64 {
+        return move selected
+    }
+    move next
+}
+
+struct LevelAreas {
+    surface: Vec<f64>
+    textured: Vec<(f64, f64)>
+    total: f64 = 0.0f64
+    severe: f64 = 0.0f64
+}
+
+fn level_areas(
+    mf: art.ModelFile, fine: bool, transforms: [pe_math.Mat4],
+) -> LevelAreas fails { pe_plugin.PluginError } {
+    let high = fine && mf.model.detail is .Some(_)
+    let stream = if high { mf.detail } else { mf.stream }
+    let result = LevelAreas { surface: [], textured: [] }
+    for i in 0u64..mf.model.pieces.len() {
+        let piece = mf.model.pieces[i]
+        let (start, count) = mo_piece_range(mf.model, high, i)
+        let row = level_coverage(stream.vertices.view_of(), stream.indices.view_of()[start..(start + count)], .Some(transforms[i]))
+        let area = row.area * 0.5f64
+        if !std.f64.is_finite(area) { fail pe_plugin.refused("invalid_request", "nonfinite fitted surface area", "{}") }
+        result.surface.push(area)
+        if piece.material.texture is .Some(_) || piece.material.emissive_map is .Some(_) {
+            result.textured.push((area, row.ratio()))
+            result.total += area
+            result.severe += area * row.ratio()
+        }
+    }
+    move result
+}
+
+priv fn added_stretch(current: LevelAreas, reference: LevelAreas) -> f64 {
+    if reference.total == 0.0f64 { return 0.0f64 }
+    let added = 0.0f64
+    for i in 0u64..reference.textured.len() {
+        let (area, rate) = current.textured[i]
+        let (original, was) = reference.textured[i]
+        let extra = (if area == 0.0f64 { 1.0f64 } else { rate }) - was
+        if extra > 0.0f64 { added += original * extra }
+    }
+    added / reference.total
+}
+
+struct RigidModel {
+    primitives: Vec<RawPrimitive>
+    current: Vec<u64>
+    limits: Vec<u64>
+    transforms: Vec<pe_math.Mat4>
+    reference: LevelAreas
+    views: ModelBaseline
+}
+
+fn rigid_model(mf: art.ModelFile) -> RigidModel fails { pe_plugin.PluginError } {
+    let rig = mf.model.rig
+    let shaped = !rig.clips.is_empty() || !rig.skins.is_empty() || !rig.morphs.is_empty() ||
+        !mf.stream.keys.is_empty() || !mf.stream.deltas.is_empty() || !mf.detail.deltas.is_empty()
+    for part in mf.model.pieces {
+        if part.skin is .Some(_) || part.morph is .Some(_) || part.detail_morph is .Some(_) { shaped = true }
+    }
+    if shaped { fail pe_plugin.refused("invalid_request", "LOD planning requires a rigid source with no skin, morphs or clips", "{}") }
+    if !mf.model.mesh_id.is_empty() { fail pe_plugin.refused("invalid_request", "use an asset-local model before scene binding", "{}") }
+    let high = mf.model.detail is .Some(_)
+    let stream = if high { mf.detail } else { mf.stream }
+    if stream.indices.len() / 3u64 > 100_000_000u64 {
+        fail pe_plugin.refused("invalid_request", "LOD planning supports at most 100000000 detail triangles", "{}")
+    }
+    let lookup = Vec.filled<u32>(stream.vertices.len(), 0xffff_ffffu32)
+    let primitives = Vec.with_capacity<RawPrimitive>(mf.model.pieces.len())
+    let transforms: Vec<pe_math.Mat4> = []
+    let current: Vec<u64> = []
+    let limits: Vec<u64> = []
+    let pose = rig.at_rest()
+    let basis = mo_correction(mf.model)
+    if mf.model.pieces.is_empty() { fail pe_plugin.refused("invalid_request", "empty material section", "{}") }
+    for i in 0u64..mf.model.pieces.len() {
+        let piece = mf.model.pieces[i]
+        let raw = raw_primitive(mf, i, mut lookup)
+        if raw.indices.is_empty() { fail pe_plugin.refused("invalid_request", "empty material section", "{}") }
+        limits.push(raw.indices.len() / 3u64)
+        current.push(piece.count.to_u64() / 3u64)
+        transforms.push(if piece.node is .Some(node) { basis.mul_mat4(pose[node]) } else { basis })
+        if weld_model_vertices(mut raw.vertices, mut raw.indices) > 0u64 {
+            raw.indices = art.MeshoptSeam.optimize_vertex_cache(art.PureQemMeshopt {}, raw.indices.view_of(), raw.vertices.len())
+        }
+        primitives.push(move raw)
+    }
+    let reference = level_areas(mf, true, transforms.view_of())?
+    let views = model_baseline(mf)?
+    RigidModel { primitives, current, limits, transforms, reference, views }
+}
+
+fn rigid_metrics(g: RigidModel, mf: art.ModelFile, fine: bool) -> std.json.Value fails { pe_plugin.PluginError } {
+    let coverage = level_areas(mf, fine, g.transforms.view_of())?
+    let surface = 0.0f64
+    for area in coverage.surface { surface += area }
+    let severe = if coverage.total > 0.0f64 { coverage.severe / coverage.total } else { 0.0f64 }
+    let row = variant_metrics(g.views, mf, fine, true)
+    row = imp_json_obj_set(row, "severeFraction", measure_number(severe))
+    row = imp_json_obj_set(row, "addedStretch", measure_number(added_stretch(coverage, g.reference)))
+    row = imp_json_obj_set(row, "texturedSquareMetres", measure_number(coverage.total))
+    imp_json_obj_set(row, "surfaceSquareMetres", measure_number(surface))
+}
+
+/// Split only once. The source stream, exact node placements, bounds and
+/// material slots remain unchanged when trial allocations are compared.
+fn rigid_split(mut mf: art.ModelFile, threshold: u64) {
+    if mf.model.detail is .Some(detail) {
+        mf.model.detail = .Some(art.ModelDetail { page: detail.page, ranges: detail.ranges.clone(), threshold: threshold.to_f32() })
+        return
+    }
+    let ranges: Vec<[u32; 2]> = []
+    for piece in mf.model.pieces { ranges.push([piece.first, piece.count]) }
+    mf.detail = std.mem.replace(mut mf.stream, art.VisualStream.new())
+    mf.model.detail = .Some(art.ModelDetail { page: 0u32, ranges, threshold: threshold.to_f32() })
+}
+
+fn rigid_build(g: RigidModel, mut mf: art.ModelFile, targets: [u64]) fails { pe_plugin.PluginError } {
+    if g.primitives.len() != targets.len() {
+        fail pe_plugin.refused("invalid_request", "provide one target per source piece", "{}")
+    }
+    let stream = art.VisualStream.new()
+    for i in 0u64..targets.len() {
+        let raw = g.primitives[i]
+        let k = targets[i]
+        if k < 1u64 || k > g.limits[i] { fail pe_plugin.refused("invalid_request", "piece target exceeds source triangle range", "{}") }
+        let piece = mf.model.pieces[i]
+        let mesh = rigid_reduce(raw, piece.material, k) catch {
+            e => fail pe_plugin.refused("invalid_request", e.message(), "{}")
+        }
+        let (first, count, _) = append_reduced(mut stream, mesh, [])
+        mf.model.pieces[i].first = first
+        mf.model.pieces[i].count = count
+        mf.model.pieces[i].level_materials.clear()
+        mf.model.pieces[i].boxes.clear()
+        mf.model.pieces[i].slopes.clear()
+    }
+    mf.stream = move stream
+}

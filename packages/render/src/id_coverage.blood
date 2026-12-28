@@ -1,0 +1,104 @@
+/// Object and material IDs use the coverage shader directly. Light, blending
+/// and the sky cannot alter a tag. Keep equal-depth submission order identical
+/// to the forward pass, including custom masks and transparent geometry.
+namespace pe_render
+
+@derive(Copy)
+struct IdPrograms {
+    fixed: pe_gpu_abi.RenderPipeline
+    models: pe_gpu_abi.RenderPipeline
+}
+
+fn Painter.draw_ids(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder) fails { pe_gpu_abi.AbiError } {
+    let into: Vec<pe_gpu_abi.PassColor> = [pe_gpu_abi.PassColor { view: t.canvas.color.id }, pe_gpu_abi.PassColor { view: t.canvas.motion.id }]
+    for image in t.canvas.more { into.push(pe_gpu_abi.PassColor { view: image.id }) }
+    t.draw_ids_into(mut k, mut e, "object IDs", into.view_of(), t.canvas.depth)?
+}
+
+/// Reuse the exact posed and masked draw lists without replacing any
+/// attachment of the last picture or advancing its temporal history.
+fn Painter.draw_ids_into(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, label: str, into: [pe_gpu_abi.PassColor], depth: pe_gpu_abi.ImageView) fails { pe_gpu_abi.AbiError } {
+    if t.ids is .None {
+        let fixed = forward_pipeline(mut k.dev, t.signals, t.module, "scenery", "id_coverage", .Ids, 0u32, scenery_layout())?
+        let models = forward_pipeline(mut k.dev, t.signals, t.module, "visual", "id_coverage", .Ids, 0u32, crowd_layout())?
+        t.ids = .Some(IdPrograms { fixed, models })
+    }
+    let .Some(p) = t.ids else { return }
+    let worn = worn_of(t.reads.view_of())
+    let fixed: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, t.frame)]
+    fixed.append_copy(worn)
+    let base = drawing(mut k.dev, p.fixed, 0u32, fixed.view_of())?
+    let crowd: Option<pe_gpu_abi.BindGroup> = .None
+    if !t.crowd.draws.is_empty() {
+        let entries: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, t.frame)]
+        t.crowd.entries(mut entries)
+        entries.append_copy(worn)
+        crowd = .Some(drawing(mut k.dev, p.models, 0u32, entries.view_of())?)
+    }
+    let scene: Option<pe_gpu_abi.BindGroup> = .None
+    if !t.scene.is_empty() {
+        t.scene[0u64].entries(mut fixed)
+        scene = .Some(drawing(mut k.dev, p.models, 0u32, fixed.view_of())?)
+    }
+    e.begin_wide_pass(label, into, .Some(pe_gpu_abi.PassDepth { view: depth.id }), pe_gpu_abi.PassExtra {})
+    t.scenery.draw(mut e, p.fixed, base, t.scenery.runs.view_of())
+    if crowd is .Some(g) {
+        t.crowd.draw(mut e, p.models, g, t.crowd.draws.view_of(), |_r: Run| true)
+        k.let_go([g.lease])
+    }
+    if scene is .Some(g) {
+        t.scene[0u64].draw_ids(mut e, p.models, g)
+        k.let_go([g.lease])
+    }
+    e.end_render_pass()
+    k.let_go([base.lease])
+}
+
+priv fn SceneModels.bind_ids(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, program: pe_gpu_abi.RenderPipeline, group: pe_gpu_abi.BindGroup, master: u32) {
+    if master != 0u32 && !m.wear.is_empty() {
+        let w: view SceneMaterials = m.wear[0u64]
+        if w.shown.bind(mut e, w.programs, master, .Tags) { return }
+    }
+    e.set_render_pipeline(program)
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, [])
+}
+
+priv fn SceneModels.id_mesh(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder) {
+    e.set_vertex_buffer(0u32, m.rows.numbers, 0u32, 0u32)
+    e.set_index_buffer(m.geometry.indices, .U32, 0u32, 0u32)
+}
+
+priv fn SceneModels.draw_ids(m: SceneModels, mut e: pe_gpu_abi.CommandEncoder, program: pe_gpu_abi.RenderPipeline, group: pe_gpu_abi.BindGroup) {
+    m.bind_ids(mut e, program, group, 0u32)
+    for style in SurfaceProgram.all() {
+        if !m.cuts.is_empty() {
+            m.cuts[0u64].cut.draw(mut e, m.rows.numbers, 4u32, .Some(CutStyle { program: style.index().to_u32() }))
+        }
+        let span = m.lists.solid.span(style.index())
+        if span[0u64] < span[1u64] {
+            m.id_mesh(mut e)
+            m.draw_span(mut e, m.lists.solid, span)
+        }
+    }
+    for r in m.lists.solid.ranges {
+        m.bind_ids(mut e, program, group, r.master)
+        if r.from < r.to {
+            m.id_mesh(mut e)
+            m.draw_span(mut e, m.lists.solid, [r.from, r.to])
+        }
+        if r.cuts && !m.cuts.is_empty() {
+            m.cuts[0u64].cut.draw(mut e, m.rows.numbers, 4u32, .Some(r.style()))
+        }
+    }
+    if !m.lists.clear_ones.draws.is_empty() {
+        m.id_mesh(mut e)
+        let bound: Option<u32> = .None
+        for d in m.lists.clear_ones.draws {
+            if bound != .Some(d.master) {
+                m.bind_ids(mut e, program, group, d.master)
+                bound = .Some(d.master)
+            }
+            e.draw_indexed(d.count, d.to - d.from, d.first, 0i32, d.from)
+        }
+    }
+}

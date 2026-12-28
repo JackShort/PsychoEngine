@@ -1,0 +1,151 @@
+/// Observations are rounded to whole photograph pixels before fitting.
+namespace pe_modeler
+
+priv fn observed_pixel(cam:SolvedCamera,p:DVec3)->str {
+    let (x,y,z)=cam_project(cam,p,1024.0,768.0)
+    assert z>0.0
+    "[${kernel.round(x)},${kernel.round(y)}]"
+}
+
+priv fn observed_points(cam:SolvedCamera,points:[DVec3])->str {
+    let spots:Vec<str>=[]
+    for at in points {
+        spots.push("{\"at\":${std.json.encode(at.to_array())},\"pixel\":${observed_pixel(cam,at)}}")
+    }
+    std.text.join(spots,",")
+}
+
+test "photo distinguishes a frontal wall from an oblique view" {
+    let wall=[DVec3.new(-1.0,0.0,0.0),DVec3.new(1.0,0.0,0.0),DVec3.new(1.0,1.5,0.0),DVec3.new(-1.0,1.5,0.0),DVec3.new(0.3,0.8,0.0),DVec3.new(-0.4,0.3,0.0)]
+    let cam=SolvedCamera {eye:DVec3.new(0.0,0.75,-4.0),target:DVec3.new(0.0,0.75,0.0),fov_deg:35.0,roll_deg:0.0}
+    let lab=ModelerLab.new()
+    let points=observed_points(cam,wall)
+    let unsolved=lab.call_json("model.camera","{\"size\":[1024,768],\"points\":[$points]}")
+    assert !j_bool(unsolved,"settled")
+    assert j_str(unsolved,"why").contains("one plane")
+    assert j_str(unsolved,"why").contains("fov")
+    assert j_f64(j_obj(unsolved,"mayBeOff"),"fov")>=3.0
+    let fixed=lab.call_json("model.camera","{\"size\":[1024,768],\"fov\":35,\"points\":[$points]}")
+    assert j_bool(fixed,"settled")
+    assert j_f64(j_obj(fixed,"mayBeOff"),"fov")==0.0
+    let oblique=cam.clone()
+    oblique.eye=DVec3.new(2.2,1.9,-1.9)
+    oblique.roll_deg=7.2
+    let other=observed_points(oblique,wall)
+    let solved=lab.call_json("model.camera","{\"size\":[1024,768],\"points\":[$other]}")
+    assert j_bool(solved,"settled")
+    assert std.f64.abs(j_f64(j_obj(solved,"camera"),"fov")-35.0)<0.5
+    assert std.f64.abs(j_f64(j_obj(solved,"camera"),"roll")-7.2)<0.3
+    let few=observed_points(cam,wall[0..3])
+    let err=lab.call_raw("model.camera","{\"size\":[1024,768],\"points\":[$few]}")
+    assert err is .Err(.Refused {code,..}) && code=="too_few_points"
+}
+
+test "photo solves two circular rims, unknown heights, roll and lengths" {
+    let cam=SolvedCamera {eye:DVec3.new(0.0,1.1,-1.7),target:DVec3.new(0.0,0.2,0.0),fov_deg:35.0,roll_deg:2.0}
+    let rings:Vec<str>=[]
+    for h in [0.4f64,0.0] {
+        let on:Vec<str>=[]
+        for i in 0..40u64 {
+            let (s,c)=pe_math.libm_sin_cos(i.to_f64()/40.0*kernel.TAU)
+            let at=DVec3.new(0.25*c,h,-0.25*s)
+            let (_,y,_)=cam_project(cam,at,1024.0,768.0)
+            if h>0.0 || kernel.round(y)>384.0 {on.push(observed_pixel(cam,at))}
+        }
+        let y=if h>0.0 {"0.4"} else {"null"}
+        rings.push("{\"center\":[0,$y,0],\"radius\":0.25,\"axis\":\"y\",\"on\":[${std.text.join(on,",")}]}")
+    }
+    let both=std.text.join(rings,",")
+    let lab=ModelerLab.new()
+    let result=lab.call_json("model.camera","{\"size\":[1024,768],\"circles\":[$both]}")
+    assert j_bool(result,"settled")
+    assert std.f64.abs(j_f64(j_obj(result,"camera"),"fov")-35.0)<0.5
+    assert std.f64.abs(j_f64(j_obj(result,"camera"),"roll")-2.0)<0.3
+    assert result.get_view("hints") is .Some(_)
+    let .Some(.List {items})=result.get_view("circles") else {assert false;return}
+    assert items.len()==2
+    let center=parse_f64_list(j_obj(items[1],"center"))
+    assert center.len()==3 && std.f64.abs(center[1])<0.004
+    let foot=observed_pixel(cam,DVec3.new(0.5,0.0,-0.2))
+    let top=observed_pixel(cam,DVec3.new(0.5,0.35,-0.2))
+    let far=observed_pixel(cam,DVec3.new(0.74,0.0,-0.1))
+    let spots="[{\"name\":\"foot\",\"pixel\":$foot,\"at\":[0.5,0,-0.2]},{\"pixel\":$top,\"at\":[0.5,null,-0.2]},{\"pixel\":$far,\"at\":[null,0,null]}]"
+    let measured=lab.call_json("model.camera","{\"size\":[1024,768],\"circles\":[$both],\"points\":$spots,\"lengths\":[{\"between\":[\"foot\",3],\"length\":0.26}]}")
+    assert j_bool(measured,"settled")
+    assert measured.get_view("hints") is .None
+    let .Some(.List {items:points})=measured.get_view("points") else {assert false;return}
+    let upper=parse_f64_list(j_obj(points[1],"at"))
+    let distant=parse_f64_list(j_obj(points[2],"at"))
+    assert upper.len()==3 && std.f64.abs(upper[1]-0.35)<0.006
+    assert distant.len()==3 && kernel.distance(DVec3.new(distant[0],distant[1],distant[2]),DVec3.new(0.74,0.0,-0.1))<0.008
+}
+
+test "reference scores the photographed frame and marks the worst misalignments" {
+    let lab=ModelerLab.new()
+    let _=lab.call_json("model.build",r#"{"id":"cupboard","source":"CUPBOARD_V1","views":[]}"#)
+    let report=run_test_recipe_source("CUPBOARD_V1","{}")
+    let rep=std.json.decode<recipe.Report>(report)?
+    let .Some(doc)=rep.document else {assert false;return}
+    let cache=kernel.eval.Cache.new()
+    let (model,_)=kernel.eval.evaluate(doc,mut cache)?
+    let .Some(bounds)=model.bounds() else {assert false;return}
+    let camera=SolvedCamera {eye:DVec3.new(0.9,1.15,-1.5),target:DVec3.new(0.12,0.5,0.0),fov_deg:30.0,roll_deg:3.0}
+    let shot=PreviewShot.named("camera")
+    shot.custom_eye=.Some(camera.eye);shot.custom_target=.Some(camera.target)
+    shot.fov_deg=camera.fov_deg;shot.roll_deg=camera.roll_deg
+    let mask=reference_silhouette(model,shot,900,600)
+    let photo=Picture.blank(900,600,[255,255,255,255])
+    for i in 0..mask.fill.len() {
+        let wall=(236u64-(i%900)/60-(i/900)/40).to_u8()
+        let rgb:[u8;3]=if mask.fill[i] {[110,74,40]} else {[wall,wall,wall-4]}
+        for k in 0..3u64 {photo.rgba[i*4+k]=rgb[k]}
+    }
+    lab.blobs.insert("assets/cupboard.png.image",photo.png())
+    let points:Vec<str>=[]
+    let half:Vec<str>=[]
+    for i in 0..9u64 {
+        let (lo,hi)=(bounds.min,bounds.max)
+        let mut_at=DVec3.new(if i%2==0 {lo.x} else {hi.x},if (i/2)%2==0 {lo.y} else {hi.y},if i<4 {lo.z} else {hi.z})
+        let at=if i==8 {
+            let (center,_,_)=named_place(model,model.rest(),"body",1.0)?
+            center
+        } else {mut_at}
+        let name=if i==8 {"\"body\""} else {std.json.encode(at.to_array())}
+        let (x,y,_)=cam_project(camera,at,900.0,600.0)
+        points.push("{\"at\":$name,\"pixel\":[${kernel.round(x)},${kernel.round(y)}]}")
+        half.push("{\"at\":$name,\"pixel\":[${kernel.round(x)/2.0},${kernel.round(y)/2.0}]}")
+    }
+    let ask="\"id\":\"cupboard\",\"path\":\"assets/cupboard.png\""
+    let solved=lab.call_json("model.camera","{$ask,\"points\":[${std.text.join(points,",")}]}")
+    assert j_bool(solved,"settled") && j_f64(solved,"off")<0.6
+    let .Some(.List {items:given})=solved.get_view("points") else {assert false;return}
+    assert given.len()==9 && j_str(given[8],"name")=="body"
+    let .Some(.List {items:previews})=solved.get_view("previews") else {assert false;return}
+    assert previews.len()==1
+    let fitted=j_obj(solved,"camera")
+    let eye=parse_f64_list(j_obj(fitted,"eye"))
+    assert eye.len()==3 && kernel.distance(DVec3.new(eye[0],eye[1],eye[2]),camera.eye)<0.02
+    let small=lab.call_json("model.camera","{$ask,\"size\":[450,300],\"points\":[${std.text.join(half,",")}]}")
+    assert std.f64.abs(j_f64(j_obj(small,"camera"),"fov")-30.0)<0.5
+    let wrong=lab.call_raw("model.camera","{$ask,\"size\":[600,600],\"points\":[${std.text.join(points,",")}]}")
+    assert wrong is .Err(.Refused {code,..}) && code=="bad_photo"
+    let seen=lab.call_json("model.inspect","{\"id\":\"cupboard\",\"reference\":{\"path\":\"assets/cupboard.png\",\"camera\":${fitted.encode()}}}")
+    let r=j_obj(seen,"reference")
+    assert j_f64(r,"overlap")>0.985 && j_f64(j_obj(r,"outline"),"off")<1.5
+    let .Some(.List {items:sheets})=seen.get_view("previews") else {assert false;return}
+    assert sheets.len()==1
+    let missed=lab.call_json("model.inspect",r#"{"id":"cupboard","reference":{"path":"assets/cupboard.png","camera":{"eye":[0.9,1.15,-1.5],"target":[0.12,0.6,0],"fov":30,"roll":3}}}"#)
+    let off=j_obj(missed,"reference")
+    assert j_f64(off,"overlap")<0.95
+    assert off.get_view("worst") is .Some(.List {items:worst}) && worst.len()>0
+    for i in 0..mask.fill.len() {
+        let (x,y)=(i%900,i/900)
+        photo.rgba[i*4]=(x/7*97%256).to_u8()
+        photo.rgba[i*4+1]=(y/5*57%256).to_u8()
+        photo.rgba[i*4+2]=((x/9+y/11)*31%256).to_u8()
+    }
+    lab.blobs.insert("assets/noise.png.image",photo.png())
+    let busy=lab.call_json("model.inspect","{\"id\":\"cupboard\",\"reference\":{\"path\":\"assets/noise.png\",\"camera\":${fitted.encode()}}}")
+    let no_outline=j_obj(busy,"reference")
+    assert no_outline.get_view("overlap") is .None && j_obj(no_outline,"hints").encode().contains("half and half")
+}

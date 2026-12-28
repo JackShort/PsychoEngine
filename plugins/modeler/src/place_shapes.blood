@@ -1,0 +1,305 @@
+/// Collision geometry in the frame of each rigid body. A fixed shell can
+/// retain its openings as a triangle mesh. Moving parts use convex pieces.
+namespace pe_modeler
+
+priv fn body_vec(p:[f32;3])->DVec3 {DVec3.new(p[0].to_f64(),p[1].to_f64(),p[2].to_f64())}
+priv fn body_row(p:DVec3)->[f32;3] {[p.x.to_f32(),p.y.to_f32(),p.z.to_f32()]}
+
+priv fn model_mesh(solid:kernel.Solid)->pe_pcg.Mesh {
+    let mesh=pe_pcg.Mesh.default()
+    for p in solid.points {mesh.positions.push(body_row(p))}
+    for tri in solid.triangles {for index in tri {mesh.indices.push(index)}}
+    move mesh
+}
+
+/// Keep extreme points in an approximately uniform set of directions.
+priv fn body_outer(points:[DVec3],count:u64)->Vec<DVec3> {
+    let chosen:Vec<DVec3>=[]
+    for i in 0..count {
+        let y=1.0-2.0*(i.to_f64()+0.5)/count.to_f64()
+        let (s,c)=pe_math.libm_sin_cos(i.to_f64()*2.0*kernel.PI*0.618033988749895)
+        let r=std.f64.sqrt(kernel.max(1.0-y*y,0.0))
+        let d=DVec3.new(r*c,y,r*s)
+        let far= -std.f64.INFINITY
+        let at=DVec3.ZERO
+        for p in points {
+            let t=DVec3.dot(d,p)
+            if t>=far {far=t;at=p}
+        }
+        if !chosen.contains(at) {chosen.push(at)}
+    }
+    move chosen
+}
+
+priv fn body_hull(points:[DVec3])->pe_pcg.Shape fails {pe_plugin.PluginError} {
+    let settings=pe_pcg.FitSettings.default()
+    settings.kind=.Convex;settings.thickness=0.002
+    for count in [64u64,60,44,30,18] {
+        if count==64 && points.len()>64 {continue}
+        let mesh=pe_pcg.Mesh.default()
+        if count==64 {for p in points {mesh.positions.push(body_row(p))}}
+        else {for p in move body_outer(points,count) {mesh.positions.push(body_row(p))}}
+        if (try settings.fit(mesh)) is .Ok(fit) && !fit.shapes.is_empty() {
+            let shape=fit.shapes[0]
+            if shape.shape is .Convex {vertices,triangles} {
+                let at=body_vec(shape.translation)
+                return .Convex {vertices:[body_row(at+body_vec(p)) for p in vertices],triangles:triangles.clone()}
+            }
+        }
+    }
+    fail pe_plugin.refused("bad_collider","The corners of a moving collider do not form a convex volume.","{}")
+}
+
+priv fn rounded_body(radius:f64,half:f64)->Vec<DVec3> {
+    let out:Vec<DVec3>=[]
+    for end in [-1.0f64,1.0] {
+        for tilt in [0.0f64,0.6,1.1] {
+            let count=if tilt>1.0 {6u64} else {10u64}
+            let (a,b)=pe_math.libm_sin_cos(tilt)
+            for i in 0..count {
+                let (s,c)=pe_math.libm_sin_cos(i.to_f64()*2.0*kernel.PI/count.to_f64())
+                out.push(DVec3.new(b*c*radius,end*(half+a*radius),b*s*radius))
+            }
+        }
+        out.push(DVec3.Y*(end*(half+radius)))
+    }
+    move out
+}
+
+priv fn body_box(at:DVec3,turn:kernel.Quat,half:DVec3)->pe_pcg.Shape {
+    let vertices:Vec<[f32;3]>=[]
+    for i in 0..8u64 {
+        let sign=|bit:u64|->f64 {if (i&bit)==0 {-1.0} else {1.0}}
+        let p=kernel.max3(half,DVec3.ONE*0.001)*DVec3.new(sign(1),sign(2),sign(4))
+        vertices.push(body_row(at+turn.vec(p)))
+    }
+    .Convex {vertices:move vertices,triangles:[
+        [0,4,6],[0,6,2],[1,3,7],[1,7,5],[0,1,5],[0,5,4],
+        [2,6,7],[2,7,3],[0,2,3],[0,3,1],[4,5,7],[4,7,6],
+    ]}
+}
+
+priv fn body_points(shape:pe_pcg.Shape)->Vec<DVec3> {
+    match shape {
+        .Sphere {radius}=>rounded_body(radius.to_f64(),0.0)
+        .Capsule {radius,half_height}=>rounded_body(radius.to_f64(),half_height.to_f64())
+        .Mesh {vertices,..}|.Convex {vertices,..}=>[body_vec(p) for p in vertices]
+        .Cylinder {radius,half_height,center,axis}=>{
+            let n=body_vec(axis)
+            let basis=kernel.basis(n)
+            let points:Vec<DVec3>=[]
+            for i in 0..16u64 {
+                let (s,c)=pe_math.libm_sin_cos(i.to_f64()*kernel.PI/8.0)
+                let p=body_vec(center)+(basis.x_axis*c+basis.z_axis*s)*radius.to_f64()
+                points.push(p+n*half_height.to_f64());points.push(p-n*half_height.to_f64())
+            }
+            move points
+        }
+        _=>[]
+    }
+}
+
+priv fn body_piece(f:FitRow,shift:DVec3)->pe_pcg.Shape fails {pe_plugin.PluginError} {
+    let at=DVec3.from_array(f.translation)+shift
+    let q=f.rotation
+    let turn=kernel.Quat {x:q[0],y:q[1],z:q[2],w:q[3]}.normalize()
+    let shape=pe_pcg.Shape.from_json(f.shape) catch {_=>fail pe_plugin.refused("bad_collider","The model contains a collider that cannot be placed.","{}")}
+    if shape is .Box {half_extents} {return body_box(at,turn,body_vec(half_extents))}
+    if shape is .Cylinder {radius,half_height,..} {
+        return .Cylinder {radius,half_height,center:body_row(at),axis:body_row(turn.vec(DVec3.Y))}
+    }
+    let points=body_points(shape)
+    for i in 0..points.len() {points[i]=at+turn.vec(points[i])}
+    body_hull(points.view_of())?
+}
+
+priv fn body_volume(s:pe_pcg.Shape)->f64 {
+    if s is .Convex {vertices,triangles} {
+        let six=0.0
+        for tri in triangles {
+            let a=body_vec(vertices[tri[0].to_u64()])
+            let b=body_vec(vertices[tri[1].to_u64()])
+            let c=body_vec(vertices[tri[2].to_u64()])
+            six+=DVec3.dot(a,DVec3.cross(b,c))
+        }
+        return std.f64.abs(six)/6.0
+    }
+    if s is .Cylinder {radius,half_height,..} {return 2.0*kernel.PI*radius.to_f64()*radius.to_f64()*half_height.to_f64()}
+    0.0
+}
+
+priv fn body_gap(axis:DVec3,a:[DVec3],b:[DVec3])->bool {
+    let length=axis.length()
+    if length<1.0e-10 {return false}
+    let (lo,hi)=(std.f64.INFINITY,-std.f64.INFINITY)
+    for p in a {let at=DVec3.dot(p,axis);lo=kernel.min(lo,at);hi=kernel.max(hi,at)}
+    let (min_b,max_b)=(std.f64.INFINITY,-std.f64.INFINITY)
+    for p in b {let at=DVec3.dot(p,axis);min_b=kernel.min(min_b,at);max_b=kernel.max(max_b,at)}
+    min_b>=hi-length*1.0e-6 || lo>=max_b-length*1.0e-6
+}
+
+priv fn body_axes(shape:pe_pcg.Shape)->(Vec<DVec3>,Vec<DVec3>) {
+    let normals:Vec<DVec3>=[]
+    let edges:Vec<DVec3>=[]
+    if shape is .Convex {vertices,triangles} {
+        for tri in triangles {
+            let a=body_vec(vertices[tri[0].to_u64()])
+            let b=body_vec(vertices[tri[1].to_u64()])
+            let c=body_vec(vertices[tri[2].to_u64()])
+            normals.push(DVec3.cross(b-a,c-a))
+            if tri[0]<tri[1] {edges.push(b-a)}
+            if tri[1]<tri[2] {edges.push(c-b)}
+            if tri[2]<tri[0] {edges.push(a-c)}
+        }
+    }
+    (move normals,move edges)
+}
+
+priv fn body_apart(a:pe_pcg.Shape,b:pe_pcg.Shape)->bool {
+    let x=body_points(a);let y=body_points(b)
+    for n in [DVec3.X,DVec3.Y,DVec3.Z] {if body_gap(n,x,y) {return true}}
+    let (na,ea)=body_axes(a)
+    let (nb,eb)=body_axes(b)
+    for n in na {if body_gap(n,x,y) {return true}}
+    for n in nb {if body_gap(n,x,y) {return true}}
+    for p in ea {for q in eb {if body_gap(DVec3.cross(p,q),x,y) {return true}}}
+    false
+}
+
+/// Keep the outside half of a convex hull. The crossing points along edges
+/// complete the new boundary. This is used to separate intersecting pieces.
+priv fn body_cut(shape:pe_pcg.Shape,normal:DVec3,d:f64)->Option<pe_pcg.Shape> {
+    let .Convex {vertices,triangles}=shape else {return .None}
+    let pts:Vec<DVec3>=[]
+    for p in vertices {if DVec3.dot(body_vec(p),normal)>=d {pts.push(body_vec(p))}}
+    if pts.is_empty() {return .None}
+    if pts.len()==vertices.len() {return .Some(shape.clone_shape())}
+    for t in triangles {
+        for i in 0..3u64 {
+            let a=body_vec(vertices[t[i].to_u64()])
+            let b=body_vec(vertices[t[(i+1)%3].to_u64()])
+            let u=DVec3.dot(a,normal)-d;let v=DVec3.dot(b,normal)-d
+            if u<0.0 && v>0.0 {pts.push(a+(b-a)*(u/(u-v)))}
+        }
+    }
+    (try body_hull(pts.view_of())).ok()
+}
+
+priv fn body_split(a:pe_pcg.Shape,b:pe_pcg.Shape)->Option<Vec<pe_pcg.Shape>> {
+    let .Convex {vertices,triangles}=b else {return .None}
+    let out:Vec<pe_pcg.Shape>=[]
+    let rest=a.clone_shape()
+    let initial=body_volume(a)
+    let smallest=initial*0.01
+    let kept=0.0
+    for t in triangles {
+        let v=body_vec(vertices[t[0].to_u64()])
+        let p=body_vec(vertices[t[1].to_u64()])
+        let q=body_vec(vertices[t[2].to_u64()])
+        let n=kernel.unit_or_zero(DVec3.cross(p-v,q-v))
+        let d=DVec3.dot(v,n)
+        if body_cut(rest,n,d+0.000005) is .Some(piece) {
+            let volume=body_volume(piece)
+            if volume>smallest {
+                if !body_apart(piece,b) {return .None}
+                kept+=volume
+                out.push(move piece)
+            }
+        }
+        if body_cut(rest,-n,-d) is .Some(inner) && body_volume(inner)>smallest {rest=move inner} else {break}
+    }
+    if out.len()>16 || kept<initial*0.25 {return .None}
+    .Some(move out)
+}
+
+priv fn body_combine(mut list:Vec<pe_pcg.Shape>,mut notices:Vec<str>)->pe_pcg.Shape fails {pe_plugin.PluginError} {
+    if list.is_empty() {return .Sphere {radius:0.01f32}}
+    let attempts=0u64
+    while list.len()>1 {
+        let all=pe_pcg.Shape.Compound {parts:[part.clone_shape() for part in list]}
+        let a=0u64;let b=1u64
+        let best=std.f64.INFINITY
+        for i in 0..list.len() {
+            for j in i+1..list.len() {
+                if !body_apart(list[i],list[j]) {a=i;b=j;best= -1.0;break}
+                if list.len()>16 {
+                    let ai=body_points(list[i]);let bj=body_points(list[j])
+                    if ai.is_empty() || bj.is_empty() {continue}
+                    let dist=(ai[0]-bj[0]).length()
+                    if dist<best {best=dist;a=i;b=j}
+                }
+            }
+            if best<0.0 {break}
+        }
+        if best>=0.0 && list.len()<=16 && (try all.compound_properties(1.0f32,[0.0f32;3])).is_ok() {return move all}
+        if body_volume(list[a])<body_volume(list[b]) {let t=a;a=b;b=t}
+        let next=[list[i].clone_shape() for i in 0..list.len() if i!=a && i!=b]
+        if attempts<16 && best<0.0 && body_split(list[b],list[a]) is .Some(pieces) && next.len()+pieces.len()<16 {
+            next.push(list[a].clone_shape())
+            for piece in pieces {next.push(piece.clone_shape())}
+            attempts+=1
+        } else {
+            let points=body_points(list[a])
+            for p in move body_points(list[b]) {points.push(p)}
+            next.push(body_hull(points.view_of())?)
+            if !notices.contains("Intersecting or numerous collision pieces were joined into a convex hull.") {
+                notices.push("Intersecting or numerous collision pieces were joined into a convex hull.")
+            }
+        }
+        list=move next
+    }
+    list[0].clone_shape()
+}
+
+priv fn body_geometry(
+    model:kernel.Model,parts:[u64],fits:[Vec<FitRow>],world:[kernel.Affine],origin:DVec3,still:bool,mut notices:Vec<str>,
+)->pe_pcg.Shape fails {pe_plugin.PluginError} {
+    let points:Vec<[f32;3]>=[]
+    let faces:Vec<[u16;3]>=[]
+    let pieces:Vec<pe_pcg.Shape>=[]
+    for i in parts {
+        let p=model.parts[i]
+        let shift=world[i].translation-origin
+        let automatic=p.colliders.all({ c=>c.kind==.Auto && c.solid is .None })
+        let solid=p.solid
+        if still && automatic && faces.len()+solid.triangles.len()<=4000 && points.len()+solid.points.len()<=65535 {
+            let base=points.len().to_u32()
+            for v in solid.points {points.push(body_row(v+shift))}
+            for tri in solid.triangles {
+                let t=[(base+tri[0]).to_u16(),(base+tri[1]).to_u16(),(base+tri[2]).to_u16()]
+                let a=body_vec(points[t[0].to_u64()])
+                let b=body_vec(points[t[1].to_u64()])
+                let c=body_vec(points[t[2].to_u64()])
+                if DVec3.length_squared(DVec3.cross(b-a,c-a))>2.0e-16 {faces.push(t)}
+            }
+        } else {
+            if still && automatic {notices.push("The collider on `${p.name}` uses fitted shapes because its surface is too detailed for a fixed mesh.")}
+            if i<fits.len() {for f in fits[i] {pieces.push(body_piece(f,shift)?)}}
+        }
+    }
+    if !faces.is_empty() {
+        for item in pieces {
+            let piece=if item is .Convex {..} {item.clone_shape()} else {body_hull(body_points(item))?}
+            if piece is .Convex {vertices,triangles} {
+                if points.len()+vertices.len()>65535 {fail pe_plugin.refused("bad_collider","One collision mesh can hold 65,535 corners.","{}")}
+                let base=points.len().to_u16()
+                for v in vertices {points.push(v)}
+                for t in triangles {faces.push([base+t[0],base+t[1],base+t[2]])}
+            }
+        }
+        return .Mesh {vertices:move points,triangles:move faces}
+    }
+    body_combine(mut pieces,mut notices)?
+}
+
+priv fn body_label(shape:pe_pcg.Shape)->str {
+    match shape {
+        .Compound {parts}=>"${parts.len()} pieces"
+        .Mesh {triangles,..}=>"mesh, ${triangles.len()} triangles"
+        .Convex {vertices,..}=>if vertices.len()==8 {"box"} else {"hull, ${vertices.len()} corners"}
+        .Cylinder {..}=>"cylinder"
+        .Capsule {radius,half_height}=>"capsule, ${tidy(2.0*(radius+half_height).to_f64())} m tall, ${tidy(2.0*radius.to_f64())} m wide"
+        .Sphere {radius}=>if radius<=0.01f32 {"none"} else {"simple"}
+        _=>"simple"
+    }
+}

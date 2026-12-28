@@ -1,0 +1,180 @@
+/// Reassemble from immutable source pins. An explicit null detaches an
+/// accessory and restores any body geometry hidden only by that accessory.
+namespace pe_importers
+
+fn ch_record(asset: std.json.Value) -> Option<std.json.Value> fails { pe_plugin.PluginError } {
+    let settings=ch_get(asset,"settings")
+    let c=ch_get(settings,"character")
+    if mo_json_u64(c,"version",0u64)!=1u64 || mo_json_str(asset,"format","")!="model" ||
+        !(ch_get(settings,"inputs") is .List { .. }) { return .None }
+    if !(ch_get(c,"body") is .Str { .. }) || !(ch_get(c,"bodyDigest") is .Str { .. }) ||
+        !(ch_get(c,"profile") is .Object { .. }) || !(ch_get(c,"skeleton") is .Object { .. }) ||
+        !(ch_get(c,"measurements") is .Object { .. }) || !(ch_get(c,"parts") is .Object { .. }) ||
+        !(ch_get(c,"bodyPieces") is .List { .. }) { fail ch_error("invalid character metadata") }
+    if mo_json_str(asset,"digest","")!=mo_json_str(c,"digest","") {
+        fail ch_error("character metadata does not match the model digest")
+    }
+    .Some(move c)
+}
+
+fn ch_style(v: std.json.Value) -> std.json.Value fails { pe_plugin.PluginError } {
+    ch_fields(v,["surface","surfaceDigest","color","roughness","metallic","wetness","repeat","glow"],"material")?
+    let o=std.json.object()
+    for name in ["surface","surfaceDigest","color","roughness","metallic","wetness","repeat","glow"] {
+        let x=ch_get(v,name)
+        if x is .Null { o.push(name,.Null) }
+        else if name=="glow" { o.push(name,ch_vec3(ch_xyz(x,name)?)) }
+        else if name=="surface" || name=="surfaceDigest" || name=="color" { o.push(name,j_str(ch_text(x,name)?)) }
+        else { o.push(name,ch_num(ch_f32(x,name)?)) }
+    }
+    o.finish()
+}
+
+fn ch_profile(v: std.json.Value) -> std.json.Value fails { pe_plugin.PluginError } {
+    ch_fields(v,["roles","sockets","expressions","actions","regions","materials","measurePieces","capsule"],"profile")?
+    let o=std.json.object()
+    o.push("roles",ch_text_map(ch_read_map(v,"roles")?))
+    let specs=ch_map(v,"sockets")?
+    let sockets=std.json.object()
+    for i in 0u64..specs.len() {
+        let spec=specs.val(i)
+        ch_fields(spec,["node","role","offset","rotation","accepts"],"socket")?
+        let mount=std.json.object()
+        mount.push("node",ch_get(spec,"node"))
+        mount.push("role",ch_get(spec,"role"))
+        mount.push("offset",ch_vec3(ch_vector(spec,"offset",[0.0f32;3])?))
+        mount.push("rotation",ch_numbers(ch_quaternion(spec)?))
+        let accepts=ch_texts(spec,"accepts")?
+        mount.push("accepts",ch_strings(accepts.view_of()))
+        sockets.push(specs.keys_view()[i].clone(),mount.finish())
+    }
+    o.push("sockets",sockets.finish())
+    o.push("expressions",ch_map_json(ch_map(v,"expressions")?))
+    o.push("actions",ch_text_map(ch_read_map(v,"actions")?))
+    o.push("regions",ch_map_json(ch_map(v,"regions")?))
+    let paints=ch_map(v,"materials")?
+    if paints.len()>0u64 {
+        let materials=std.json.object()
+        for i in 0u64..paints.len() { materials.push(paints.keys_view()[i].clone(),ch_style(paints.val(i))?) }
+        o.push("materials",materials.finish())
+    }
+    o.push("measurePieces",ch_get(v,"measurePieces"))
+    o.push("capsule",ch_get(v,"capsule"))
+    o.finish()
+}
+
+fn ch_choice(v: std.json.Value) -> std.json.Value fails { pe_plugin.PluginError } {
+    ch_fields(v,["asset","reference","socket","kind","pieces","material","hide","map","clips",
+        "fit","maxCrossingTriangles","tolerance","translation","rotation","scale"],"part")?
+    let o=std.json.object()
+    o.push("asset",j_str(ch_text(ch_get(v,"asset"),"asset")?))
+    for name in ["reference","socket","kind"] {
+        let value=ch_get(v,name)
+        if value is .Null { o.push(name,.Null) } else { o.push(name,j_str(ch_text(value,name)?)) }
+    }
+    let pieces=ch_get(v,"pieces")
+    if pieces is .List { items } {
+        for i in 0u64..items.len() {
+            if items[i].as_u64() is .None { fail ch_error("pieces must be unsigned indices") }
+        }
+    } else if !(pieces is .Null) { fail ch_error("pieces must be an array") }
+    o.push("pieces",pieces)
+    let style=ch_get(v,"material")
+    if !(style is .Null) { o.push("material",ch_style(style)?) }
+    let hide=ch_texts(v,"hide")?
+    o.push("hide",ch_strings(hide.view_of()))
+    o.push("map",ch_text_map(ch_read_map(v,"map")?))
+    let clips=ch_read_map(v,"clips")?
+    if clips.len()>0u64 { o.push("clips",ch_text_map(clips)) }
+    let fit=ch_map(v,"fit")?
+    let ranges=std.json.object()
+    for i in 0u64..fit.len() {
+        let key=fit.keys_view()[i]
+        let .List { items }=fit.val(i) else { fail ch_error("invalid fit interval for ${key}") }
+        if items.len()!=2u64 { fail ch_error("invalid fit interval for ${key}") }
+        ranges.push(key.clone(),ch_numbers([ch_f32(items[0],key)?,ch_f32(items[1],key)?]))
+    }
+    o.push("fit",ranges.finish())
+    let limit=ch_get(v,"maxCrossingTriangles")
+    if !(limit is .Null) {
+        if limit.as_u64() is .None { fail ch_error("maxCrossingTriangles must be unsigned") }
+        o.push("maxCrossingTriangles",limit)
+    }
+    let tolerance=if v.get_view("tolerance") is .Some(t) { ch_f32(t,"tolerance")? } else { 0.02f32 }
+    o.push("tolerance",ch_num(tolerance))
+    o.push("translation",ch_vec3(ch_vector(v,"translation",[0.0f32;3])?))
+    o.push("rotation",ch_numbers(ch_quaternion(v)?))
+    o.push("scale",ch_vec3(ch_vector(v,"scale",[1.0f32;3])?))
+    o.finish()
+}
+
+struct ChSlot {
+    name: str
+    optional: bool
+    options: Vec<std.json.Value>
+}
+
+fn ch_slot(name: str,value: std.json.Value) -> ChSlot fails { pe_plugin.PluginError } {
+    let options=Vec.new<std.json.Value>()
+    let optional=false
+    if value.get_view("options") is .Some(list) {
+        ch_fields(value,["options","optional"],"slot")?
+        let .List { items }=list else { fail ch_error("slot ${name} needs an array of options") }
+        optional=ch_bool(value,"optional",false)?
+        if items.len()==0u64 { fail ch_error("slot ${name} needs at least one choice") }
+        if items.len()>512u64 { fail ch_error("at most 256 slots and 512 candidates") }
+        for i in 0u64..items.len() { options.push(ch_choice(items[i])?) }
+    } else { options.push(ch_choice(value)?) }
+    ChSlot { name: name.clone(),optional,options: move options }
+}
+
+fn ch_pinned(mut ctx: pe_plugin.AuthorCtx,id: str,digest: str) -> bool fails { pe_plugin.PluginError } {
+    let .Some(asset)=ch_asset_record(mut ctx,id)? else { return false }
+    mo_json_str(asset,"digest","")==digest
+}
+
+fn ch_recipe(
+    mut ctx: pe_plugin.AuthorCtx,name: str,args: std.json.Value,
+) -> (str,std.json.Value,Vec<ChSlot>) fails { pe_plugin.PluginError } {
+    let .Some(asset)=ch_asset_record(mut ctx,name)? else { fail ch_error("unknown character source") }
+    let profile=std.json.object().finish()
+    let body=name.clone()
+    let edits=ch_map(args,"parts")?
+    let slots=pe_codec.SortedMap.new<ChSlot>()
+    if ch_record(asset)? is .Some(c) {
+        body=mo_json_str(c,"body","")
+        if !ch_pinned(mut ctx,body,mo_json_str(c,"bodyDigest",""))? {
+            fail ch_error("original body ${body} is missing or changed. Choose the new body as source")
+        }
+        profile=ch_get(c,"profile")
+        let parts=ch_map(c,"parts")?
+        for i in 0u64..parts.len() {
+            let key=parts.keys_view()[i]
+            if edits.contains(key) { continue }
+            let part=parts.val(i)
+            let choice=ch_get(part,"choice")
+            if !ch_pinned(mut ctx,mo_json_str(choice,"asset",""),mo_json_str(part,"digest",""))? {
+                fail ch_error("source of slot ${key} is missing or changed. Supply a new choice or null for that slot")
+            }
+            let _=slots.insert(key.clone(),ch_slot(key,choice)?)
+        }
+    }
+    if args.get_view("profile") is .Some(spec) { profile=spec.to_owned() }
+    for i in 0u64..edits.len() {
+        let key=edits.keys_view()[i]
+        ch_id(key)?
+        let v=edits.val(i)
+        if !(v is .Null) { let _=slots.insert(key.clone(),ch_slot(key,v)?) }
+    }
+    let count=0u64
+    let ordered=Vec.with_capacity<ChSlot>(slots.len())
+    if slots.len()>256u64 { fail ch_error("at most 256 slots and 512 candidates") }
+    while slots.len()>0u64 {
+        let key=slots.keys_view()[0].clone()
+        let .Some(slot)=slots.remove(key) else { fail ch_error("missing slot ${key}") }
+        count+=slot.options.len()
+        if count>512u64 { fail ch_error("at most 256 slots and 512 candidates") }
+        ordered.push(move slot)
+    }
+    (move body,ch_profile(profile)?,move ordered)
+}

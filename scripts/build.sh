@@ -45,6 +45,12 @@ fi
 DB_DIR="${VENOM_DB:-$ROOT/target/venom-db}"
 mkdir -p "$ROOT/target/release" "$DB_DIR"
 
+# The command-line authoring host uses wgpu's WGSL compiler even when
+# rendering is disabled. Cargo checks the small native binding incrementally.
+# Rebuild ignored host libraries from their pinned inputs in a fresh clone.
+python3 -B "$ROOT/scripts/native_libraries.py"
+"$ROOT/scripts/wgpu.sh"
+
 out_bin="$ROOT/target/release/engine"
 tmp_bin="$out_bin.new"
 rm -f "$tmp_bin"

@@ -74,6 +74,7 @@ pub struct SolverBody {
     pub dynamic: bool
     pub sleeping: bool
     pub woken: bool
+    pub plane: Option<Plane>
 }
 
 /// Compact register-resident velocity view of `SolverBody` (eliminates 296 B ×4 copies in
@@ -246,6 +247,7 @@ priv fn compute_jacobians_raw(
     ib: pe_math.DMat3,
     ra: pe_math.DVec3,
     rb: pe_math.DVec3,
+    is_planar: bool,
 ) {
     let ra_n = ra.cross(cp.n)
     let rb_n = rb.cross(cp.n)
@@ -267,6 +269,16 @@ priv fn compute_jacobians_raw(
     cp.ia_t = ia_t
     cp.ib_t = ib_t
     let k_tt = m_sum * cp.t.length_squared() + ra_t.dot(ia_t) + rb_t.dot(ib_t)
+
+    if is_planar {
+        let z = pe_math.DVec3.zero()
+        cp.ra_u = z
+        cp.rb_u = z
+        cp.ia_u = z
+        cp.ib_u = z
+        cp.tangent_inv = [if k_tt > 1.0e-14 { 1.0 / k_tt } else { 0.0 }, 0.0, 0.0]
+        return
+    }
 
     let ra_u = ra.cross(cp.u)
     let rb_u = rb.cross(cp.u)
@@ -302,7 +314,8 @@ pub fn ContactPoint.compute_jacobians(
     let mb = if b.dynamic { b.mass_inv } else { 0.0 }
     let ia = if a.dynamic { a.inv_inertia } else { pe_math.DMat3.zero() }
     let ib = if b.dynamic { b.inv_inertia } else { pe_math.DMat3.zero() }
-    compute_jacobians_raw(mut cp, ma + mb, ia, ib, ra, rb)
+    let is_planar = (a.plane is .Some(_)) || (b.plane is .Some(_))
+    compute_jacobians_raw(mut cp, ma + mb, ia, ib, ra, rb, is_planar)
 }
 
 @deterministic
@@ -346,7 +359,7 @@ pub fn ContactConstraint.dummy() -> ContactConstraint {
 
 @deterministic
 @inline(always)
-priv fn seed_cached_point(mut cp: ContactPoint, cpt: CachedPoint, friction: f64) {
+priv fn seed_cached_point(mut cp: ContactPoint, cpt: CachedPoint, friction: f64, is_planar: bool) {
     let jn: f64 = cpt.normal_impulse.to_f64()
     if !std.f64.is_finite(jn) || jn <= 0.0 { return }
     cp.normal_impulse = jn
@@ -354,7 +367,7 @@ priv fn seed_cached_point(mut cp: ContactPoint, cpt: CachedPoint, friction: f64)
         let tw = vec3_d(cpt.tangent_impulse)
         if tw.is_finite() {
             let jt0 = tw.dot(cp.t)
-            let jt1 = tw.dot(cp.u)
+            let jt1 = if is_planar { 0.0 } else { tw.dot(cp.u) }
             let limit = friction * jn
             let norm_sq = jt0 * jt0 + jt1 * jt1
             if norm_sq > limit * limit {
@@ -389,6 +402,7 @@ priv fn init_prepared_point(
     aw: pe_math.DVec3,
     bv: pe_math.DVec3,
     bw: pe_math.DVec3,
+    plane: Option<Plane>,
 ) {
     let len2 = c.n.length_squared()
     let n = if std.f64.abs(len2 - 1.0) <= 1.0e-12 {
@@ -399,7 +413,10 @@ priv fn init_prepared_point(
     } else {
         pe_math.DVec3.unit_y()
     }
-    let t = any_orthonormal_vector(n)
+    let t = match plane {
+        .Some(pl) => pl.normal().cross(n).normalize_or_zero()
+        .None => any_orthonormal_vector(n)
+    }
     let u = n.cross(t)
 
     let pa = c.p.add(n.scale(0.5 * c.gap))
@@ -425,12 +442,56 @@ priv fn init_prepared_point(
     cp.feature_info = feat
     cp.base_sep = base_sep
     cp.touched = c.gap <= PHYS_MARGIN
-    compute_jacobians_raw(mut cp, m_sum, ia, ib, ra0, rb0)
+    compute_jacobians_raw(mut cp, m_sum, ia, ib, ra0, rb0, plane is .Some(_))
     let dv = av.sub(bv)
     cp.initial_vn = cp.n.dot(dv) + cp.ra_n.dot(aw) - cp.rb_n.dot(bw)
     let vt0 = cp.t.dot(dv) + cp.ra_t.dot(aw) - cp.rb_t.dot(bw)
     let vt1 = cp.u.dot(dv) + cp.ra_u.dot(aw) - cp.rb_u.dot(bw)
     cp.initial_vt = std.f64.sqrt(vt0 * vt0 + vt1 * vt1)
+}
+
+/// A load-bearing edge may alternate between its two ends when its normal
+/// tips slightly. Keep old anchors only while they remain on the same
+/// surface, still overlap, and have slipped by less than one contact skin.
+@deterministic
+priv fn retain_edge_support(
+    mut patch: Patch, a: SolverBody, b: SolverBody, old_normal: [f32; 3], old: [CachedPoint],
+) {
+    let c = patch.data[0u64]
+    let feat = patch.features[0u64]
+    if c.gap >= -PHYS_MARGIN || c.n.dot(vec3_d(old_normal).normalize_or_zero()) <= 0.999 { return }
+    let ao = a.origin()
+    let bo = b.origin()
+    let surface = feat.key(0u8) >> 8u64
+    let retained = false
+    for p in old {
+        if p.normal_impulse <= 0.0f32 || (p.feature >> 8u64) != surface { continue }
+        let pa = ao.add(a.q.mul_vec3(vec3_d(p.local_a)))
+        let pb = bo.add(b.q.mul_vec3(vec3_d(p.local_b)))
+        if dvec3_dist_sq(pa, c.flipped().on_b()) < FALLBACK_MATCH_DIST_SQ &&
+           dvec3_dist_sq(pb, c.on_b()) < FALLBACK_MATCH_DIST_SQ {
+            retained = true
+            break
+        }
+    }
+    if !retained { return }
+    for p in old {
+        if patch.count == 4u64 { break }
+        if p.normal_impulse <= 0.0f32 || (p.feature >> 8u64) != surface { continue }
+        let pa = ao.add(a.q.mul_vec3(vec3_d(p.local_a)))
+        let pb = bo.add(b.q.mul_vec3(vec3_d(p.local_b)))
+        let delta = pa.sub(pb)
+        let gap = delta.dot(c.n)
+        if gap >= 0.0 || gap < c.gap - PHYS_MARGIN ||
+            delta.sub(c.n.scale(gap)).length_squared() > PHYS_MARGIN * PHYS_MARGIN { continue }
+        let duplicate = false
+        for k in 0u64..patch.count {
+            let q = patch.data[k]
+            if dvec3_dist_sq(pa, q.flipped().on_b()) < FALLBACK_MATCH_DIST_SQ ||
+               dvec3_dist_sq(pb, q.on_b()) < FALLBACK_MATCH_DIST_SQ { duplicate = true; break }
+        }
+        if !duplicate { patch.add_feature(Contact { p: pa.add(pb).scale(0.5), n: c.n, gap }, feat) }
+    }
 }
 
 @deterministic
@@ -441,7 +502,7 @@ pub fn ContactConstraint.prepare(
     seen_index: u32,
     a: SolverBody,
     b: SolverBody,
-    patch: Patch,
+    fresh: Patch,
     friction: f64,
     restitution: f64,
     hertz: f64,
@@ -453,6 +514,12 @@ pub fn ContactConstraint.prepare(
     cached_pts: [CachedPoint],
 ) -> ContactConstraint {
     let softness = Softness.for_contact(hertz, damping_ratio, h, !a.dynamic || !b.dynamic)
+    let plane: Option<Plane> = match a.plane { .Some(p) => .Some(p), .None => b.plane }
+    let is_planar = plane is .Some(_)
+    let patch = fresh
+    if !is_planar && patch.count == 1u64 && cached_pts.len() > 1u64 && cached_normal_opt is .Some(normal) {
+        retain_edge_support(mut patch, a, b, normal, cached_pts)
+    }
     let a_com = a.com_pos()
     let b_com = b.com_pos()
     let a_orig = a.origin()
@@ -473,7 +540,7 @@ pub fn ContactConstraint.prepare(
         init_prepared_point(
             mut points[slot], patch.data[slot], patch.features[slot], slot,
             a_com, b_com, a_orig, b_orig, qa_inv, qb_inv, dp_delta, dp_zero,
-            m_sum, ia, ib, a.v, a.w, b.v, b.w,
+            m_sum, ia, ib, a.v, a.w, b.v, b.w, plane,
         )
     }
 
@@ -513,7 +580,7 @@ pub fn ContactConstraint.prepare(
                     let ju = best_j.to_u64()
                     used_cached = used_cached | (1u64 << ju)
                     matched_new[i] = true
-                    seed_cached_point(mut points[i], cached_pts[ju], friction)
+                    seed_cached_point(mut points[i], cached_pts[ju], friction, is_planar)
                 }
             }
             for i in 0u64..count {
@@ -540,7 +607,7 @@ pub fn ContactConstraint.prepare(
                 if best_j >= 0i64 {
                     let ju = best_j.to_u64()
                     used_cached = used_cached | (1u64 << ju)
-                    seed_cached_point(mut points[i], cached_pts[ju], friction)
+                    seed_cached_point(mut points[i], cached_pts[ju], friction, is_planar)
                 }
             }
         }
@@ -561,10 +628,11 @@ priv fn refresh_point_jacobians(
     m_sum: f64,
     ia: pe_math.DMat3,
     ib: pe_math.DMat3,
+    is_planar: bool,
 ) {
     let ra = aq.mul_vec3(cp.local_ra)
     let rb = bq.mul_vec3(cp.local_rb)
-    compute_jacobians_raw(mut cp, m_sum, ia, ib, ra, rb)
+    compute_jacobians_raw(mut cp, m_sum, ia, ib, ra, rb, is_planar)
 }
 
 @deterministic
@@ -576,8 +644,9 @@ pub fn ContactConstraint.refresh_jacobians_at(mut cc: ContactConstraint, bodies:
     let ib = if b_dyn { bodies[bi].inv_inertia } else { pe_math.DMat3.zero() }
     let aq = bodies[ai].q
     let bq = bodies[bi].q
+    let is_planar = (bodies[ai].plane is .Some(_)) || (bodies[bi].plane is .Some(_))
     for i in 0u64..cc.count {
-        refresh_point_jacobians(mut cc.points[i], aq, bq, m_sum, ia, ib)
+        refresh_point_jacobians(mut cc.points[i], aq, bq, m_sum, ia, ib, is_planar)
     }
 }
 
@@ -586,8 +655,9 @@ pub fn ContactConstraint.refresh_jacobians(mut cc: ContactConstraint, a: SolverB
     let m_sum = (if a.dynamic { a.mass_inv } else { 0.0 }) + (if b.dynamic { b.mass_inv } else { 0.0 })
     let ia = if a.dynamic { a.inv_inertia } else { pe_math.DMat3.zero() }
     let ib = if b.dynamic { b.inv_inertia } else { pe_math.DMat3.zero() }
+    let is_planar = (a.plane is .Some(_)) || (b.plane is .Some(_))
     for i in 0u64..cc.count {
-        refresh_point_jacobians(mut cc.points[i], a.q, b.q, m_sum, ia, ib)
+        refresh_point_jacobians(mut cc.points[i], a.q, b.q, m_sum, ia, ib, is_planar)
     }
 }
 
@@ -892,6 +962,7 @@ priv fn solve_contact_core(
     bdp: pe_math.DVec3,
     b_inv_zero: bool,
     b_inv_inertia: pe_math.DMat3,
+    is_planar: bool,
     mut va: SolverVel,
     mut vb: SolverVel,
     inv_h: f64,
@@ -1093,7 +1164,7 @@ priv fn solve_contact_core(
     }
 
     // Pass 3: twist & rolling resistance for single-point 3D contacts
-    if cc.count == 1u64 {
+    if cc.count == 1u64 && !is_planar {
         solve_twist_roll_point(mut cc.points[0u64], cc.friction, aq, a_inv_inertia, bq, b_inv_inertia, mut va, mut vb)
     }
 }
@@ -1112,7 +1183,8 @@ pub fn ContactConstraint.solve_at(mut cc: ContactConstraint, mut bodies: [Solver
     let b_inv_zero = dmat3_is_zero(bodies[bi].inv_inertia)
     let a_inv_i = if cc.count == 1u64 { bodies[ai].inv_inertia } else { pe_math.DMat3.zero() }
     let b_inv_i = if cc.count == 1u64 { bodies[bi].inv_inertia } else { pe_math.DMat3.zero() }
-    solve_contact_core(mut cc, aq, adp, a_inv_zero, a_inv_i, bq, bdp, b_inv_zero, b_inv_i, mut va, mut vb, inv_h, use_bias)
+    let is_planar = (bodies[ai].plane is .Some(_)) || (bodies[bi].plane is .Some(_))
+    solve_contact_core(mut cc, aq, adp, a_inv_zero, a_inv_i, bq, bdp, b_inv_zero, b_inv_i, is_planar, mut va, mut vb, inv_h, use_bias)
     solver_vel_store(mut bodies, ai, va)
     solver_vel_store(mut bodies, bi, vb)
 }
@@ -1136,7 +1208,8 @@ pub fn ContactConstraint.solve_readonly(
     let b_inv_zero = dmat3_is_zero(bodies[bi].inv_inertia)
     let a_inv_i = if cc.count == 1u64 { bodies[ai].inv_inertia } else { pe_math.DMat3.zero() }
     let b_inv_i = if cc.count == 1u64 { bodies[bi].inv_inertia } else { pe_math.DMat3.zero() }
-    solve_contact_core(mut cc, aq, adp, a_inv_zero, a_inv_i, bq, bdp, b_inv_zero, b_inv_i, mut va, mut vb, inv_h, use_bias)
+    let is_planar = (bodies[ai].plane is .Some(_)) || (bodies[bi].plane is .Some(_))
+    solve_contact_core(mut cc, aq, adp, a_inv_zero, a_inv_i, bq, bdp, b_inv_zero, b_inv_i, is_planar, mut va, mut vb, inv_h, use_bias)
 }
 
 @deterministic
@@ -1145,9 +1218,11 @@ pub fn ContactConstraint.solve_pair(mut cc: ContactConstraint, mut a: SolverBody
     if a.is_still() && b.is_still() { return }
     let va = SolverVel { v: a.v, w: a.w, mass_inv: a.mass_inv, dynamic: a.dynamic, woken: a.woken }
     let vb = SolverVel { v: b.v, w: b.w, mass_inv: b.mass_inv, dynamic: b.dynamic, woken: b.woken }
+    let is_planar = (a.plane is .Some(_)) || (b.plane is .Some(_))
     solve_contact_core(
         mut cc, a.q, a.dp, dmat3_is_zero(a.inv_inertia), a.inv_inertia,
         b.q, b.dp, dmat3_is_zero(b.inv_inertia), b.inv_inertia,
+        is_planar,
         mut va, mut vb, inv_h, use_bias,
     )
     if va.dynamic { a.v = va.v; a.w = va.w; a.woken = va.woken }
@@ -1231,6 +1306,7 @@ pub fn ContactConstraint.any_touched(cc: ContactConstraint) -> bool {
 
 pub fn ContactConstraint.export_manifold(cc: ContactConstraint, a_id: str, b_id: str, a: SolverBody, b: SolverBody) -> Option<CachedManifold> {
     if !a.dynamic && !b.dynamic { return .None }
+    let plane: Option<Plane> = match a.plane { .Some(p) => .Some(p), .None => b.plane }
     let exported = Vec.with_capacity<CachedPoint>(cc.count)
     let best_normal = pe_math.DVec3.zero()
     let best_sep: f64 = 1.0e308
@@ -1259,7 +1335,8 @@ pub fn ContactConstraint.export_manifold(cc: ContactConstraint, a_id: str, b_id:
         }
         let ni = zero_f32(ni_d.to_f32())
         if !std.f32.is_finite(ni) || ni < 0.0f32 { continue }
-        let tw = cc.points[i].t.scale(ti0).add(cc.points[i].u.scale(ti1))
+        let tw_raw = cc.points[i].t.scale(ti0).add(cc.points[i].u.scale(ti1))
+        let tw = match plane { .Some(pl) => pl.project(tw_raw), .None => tw_raw }
         let ti = arr_f32(tw)
         if !std.f32.is_finite(ti[0u64]) || !std.f32.is_finite(ti[1u64]) || !std.f32.is_finite(ti[2u64]) {
             continue
@@ -1273,7 +1350,10 @@ pub fn ContactConstraint.export_manifold(cc: ContactConstraint, a_id: str, b_id:
         })
     }
     if exported.is_empty() { return .None }
-    let bn = match dvec3_try_normalize(best_normal) { .Some(v) => v, .None => pe_math.DVec3.unit_y() }
+    let bn = match plane {
+        .Some(pl) => match dvec3_try_normalize(pl.project(best_normal)) { .Some(v) => v, .None => pe_math.DVec3.unit_x() }
+        .None => match dvec3_try_normalize(best_normal) { .Some(v) => v, .None => pe_math.DVec3.unit_y() }
+    }
     let norm_arr = arr_f32(bn)
     let l2 = vec3_d(norm_arr).length_squared()
     if !(l2 >= 0.999 && l2 <= 1.001) { return .None }

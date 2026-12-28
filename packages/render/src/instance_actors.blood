@@ -53,6 +53,8 @@ pub struct ModelStep {
 }
 
 pub struct DrawModel {
+    /// Fixed-scene actor indices that use this model, in scene order (`SourceModel.roots`, ER-113).
+    pub roots: Vec<u64> = []
     pub pieces: Vec<ModelPiece>
     pub glass: Vec<GlassPart>
     pub detail: Option<ModelDetail> = .None
@@ -96,16 +98,24 @@ pub fn DrawModel.range(m: DrawModel, step: u8, piece: u64) -> [u32; 2] {
 }
 
 /// Whether its pieces lie where their actor is, so that what was found out about one that rests stays
-/// true.
-fn DrawModel.stays(m: DrawModel) -> bool {
-    if m.rigged || m.strand_pixels > 0.0f32 { return false }
-    for p in m.pieces { if p.posed || p.skinned || p.hair != .None { return false } }
+/// true (`visual_rest.rs::Rest::new`, `73fec69e4`: also admits settled broken scenery whose GPU joint
+/// addresses stay valid for the same fracture version).
+fn DrawModel.stays(m: DrawModel, settled: bool) -> bool {
+    if m.strand_pixels > 0.0f32 || (!settled && m.rigged) { return false }
+    for p in m.pieces {
+        if p.hair != .None { return false }
+        if settled {
+            if !p.skinned || !(p.wind is .None) { return false }
+        } else {
+            if p.posed || p.skinned { return false }
+        }
+    }
     true
 }
 
 /// What a script laid over one slot of a model's materials, as far as it counts together with what the
 /// actor says in a picture. The rest of it is in the paint already.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct SlotLaid {
     pub tint: pe_math.Vec3 = pe_math.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 }
     pub opacity: f32 = 1.0f32
@@ -119,7 +129,7 @@ pub struct SlotLaid {
 
 /// How a piece looks, from its material and its part. What the actor adds changes from picture to
 /// picture and is laid over it then.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct PiecePaint {
     /// Linear, of the part and of the material
     pub tint: pe_math.Vec3 = pe_math.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 }
@@ -271,6 +281,8 @@ pub struct ActorState {
     pub sections: u32 = std.u32.MAX
     /// Metres to add to the distance by which its see-through pieces are sorted
     pub sort_offset: f32 = 0.0f32
+    /// Optional camera-facing billboard card override (ER-114).
+    pub billboard: Option<world.Billboard> = .None
     pub wear: ActorWear = ActorWear {}
     /// While it is broken, the version of where its pieces lie
     pub pieces: Option<u64> = .None
@@ -335,6 +347,8 @@ pub struct PosedPiece {
     pub simulated: bool = false
     /// Its joints and shapes as one number, see `pose_number`.
     pub pose: u64 = 0u64
+    /// Fixed GPU joint offset (`home + start + 1`) when a broken part has settled on GPU (`73fec69e4`).
+    pub settled_joints: u32 = 0u32
 }
 
 /// One number for all matrices of a skin. A crowd has tens of thousands in a picture. So each column has
@@ -402,6 +416,19 @@ struct MadePiece {
     stamp: u64
 }
 
+/// An ordinary draw whose only placement dependencies are its box, ordering, motion
+/// and glow. The shader row and all of its live material inputs must agree.
+@derive(Copy)
+struct MovingPiece {
+    made: MadePiece
+    paint: PiecePaint
+    base: u32
+    tag: u32
+    decals: bool
+    one_joint: bool
+    low_alpha: bool
+}
+
 /// What is known of a piece from picture to picture.
 @derive(Copy)
 struct PieceState {
@@ -417,6 +444,8 @@ struct PieceState {
     /// Of an actor that rests: whether `made` is up to date, and whether the piece shows at all.
     ready: bool = false
     shows: bool = false
+    /// Parameters of the program used to prepare the retained draw, excluding live clocks.
+    params: u64 = 0u64
 }
 
 /// Where the indices of a part begin: those of its model, and those of its detail and which level of
@@ -438,6 +467,8 @@ pub struct ActorPart {
     pub paints: Vec<PiecePaint>
     pub shown: bool = true
     pub casts: bool = true
+    /// Participates in illuminating the rest of the scene. This needs the ordered walk.
+    pub gi: bool = false
     pub shadow_only: bool = false
     pub decals: bool = true
     pub sort_offset: f32 = 0.0f32
@@ -453,6 +484,8 @@ pub struct ActorPart {
     pub baked_at: Vec<pe_math.Mat4> = Vec.new<pe_math.Mat4>()
     pieces: Vec<PieceState> = Vec.new<PieceState>()
     made: Vec<MadePiece> = Vec.new<MadePiece>()
+    /// At most one per moving, single-piece actor. Fixed models need no allocation.
+    moving: Vec<MovingPiece> = []
     drawn: bool = false
     /// Whether it shows its detail, and which level of that.
     high: bool = false
@@ -467,6 +500,7 @@ pub struct ActorPart {
     place_stamp: u64 = 0u64
     stamped: bool = false
     dynamic_left: u8 = 0u8
+    dynamic_reason: u32 = 0u32
     /// The picture that last had a piece of it among the moving casters of the sun, or 0.
     moved: u32 = 0u32
     /// Whether the boxes and `made` are kept, whether wind changes them, and what they were made for.
@@ -483,9 +517,14 @@ pub fn ActorPart.new(model: u32, local: pe_math.Mat4, move paints: Vec<PiecePain
 /// Which of its paints a piece wears at the level that shows, if the model has `count` pieces.
 @inline
 fn ActorPart.wears(p: ActorPart, i: u64, count: u64) -> u64 {
+    p.wears_level(i, count, p.high, p.step)
+}
+
+@inline
+fn ActorPart.wears_level(p: ActorPart, i: u64, count: u64, high: bool, step: u8) -> u64 {
     if p.paints.len() <= count { return i }
     let levels = p.paints.len() / count
-    let level = if p.high { p.step.to_u64() } else { levels - 1u64 }
+    let level = if high { step.to_u64() } else { levels - 1u64 }
     if level < levels { level * count + i } else { i }
 }
 
@@ -503,11 +542,15 @@ struct ActorLook {
 }
 
 pub struct SceneActor {
+    /// Number of this actor’s pieces submitted for the current picture.
+    audit_drawn: u32 = 0u32
     /// The same for all of its pieces, and never 0. Pictures of tags show it.
     pub tag: u32
     pub parts: Vec<ActorPart>
     /// Which of the states moves it, if the game can.
     pub state: Option<u32> = .None
+    /// Last presentation slot hint, revalidated by identity on lookup (`Root.pose_hint`, 497b59631).
+    pub pose_hint: u64 = std.u64.MAX
     /// Where it is on what moves it, and where it stands without that.
     pub relative: pe_math.Mat4 = pe_math.Mat4.identity()
     pub fallback: pe_math.Mat4 = pe_math.Mat4.identity()
@@ -522,6 +565,8 @@ pub struct SceneActor {
     /// Whether a hand or a live change has moved it since the scene was made.
     pub placed: bool = false
     look: Option<ActorLook> = .None
+    /// Last resolved parent matrix, kept current even while dormant/hidden (ER-113).
+    pub last_parent: pe_math.Mat4 = pe_math.Mat4.identity()
     /// Whether nothing of it showed in the last picture.
     hidden: bool = false
 }
@@ -534,6 +579,7 @@ fn SceneActor.wanders(a: SceneActor) -> bool { a.placed || a.state is .Some(_) }
 /// Forgets how a part was drawn while it is not.
 fn ActorPart.withdraw(mut p: ActorPart) {
     p.drawn = false
+    p.moving.clear()
     p.stamp = 0u64
     p.place_stamp = 0u64
     p.dynamic_left = 0u8

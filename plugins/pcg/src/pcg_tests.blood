@@ -474,13 +474,51 @@ test "author_plugin_21_commands_6_schemas_grants_and_examples" {
     assert denied_stage.is_err()
 
     // Allowed Read & Stage dispatch through `pe_plugin.dispatch_author_command`
+    // using the real `AuthorCtx` Ask/Answer project record loop.
     let full = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r_1")
     let rnd_ex = jencode_canonical(plugin.enrich_example("geometry.random", jobj_empty()))
     let rnd_out = pe_plugin.dispatch_author_command(plugin, reg, mut full, "geometry.random", rnd_ex) catch { _ => { assert false; return } }
     assert rnd_out.len() > 20u64
+
     let gen_ex = jencode_canonical(plugin.enrich_example("geometry.generate", jobj_empty()))
-    let gen_out = pe_plugin.dispatch_author_command(plugin, reg, mut full, "geometry.generate", gen_ex) catch { _ => { assert false; return } }
+    let gen_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r_1")
+    let records = pe_codec.SortedMap.new<str>()
+    let _ = records.insert("game.json", "{\"name\":\"pcg_test\",\"scene\":\"main\",\"terrain\":{\"kind\":\"flat\"}}")
+    let _ = records.insert("scenes/main.scene.json", "{\"entities\":[],\"prefabs\":{},\"instances\":{},\"recipes\":{}}")
+    let gen_out: str = ""
+    for _step in 0u64..16u64 {
+        match (try pe_plugin.dispatch_author_command(plugin, reg, mut gen_ctx, "geometry.generate", gen_ex)) {
+            .Ok(out) => { gen_out = out.clone(); break }
+            .Err(pe_plugin.PluginError.Waiting) => {
+                let .Some(ask) = gen_ctx.take_open() else { assert false; break }
+                match ask {
+                    .Record { path } => {
+                        let ans: pe_plugin.Answer = match records.get_view(path) {
+                            .Some(text) => .Text { text: text.to_owned() }
+                            .None => .Nothing
+                        }
+                        gen_ctx.answer(.Record { path: path.clone() }, move ans)
+                    }
+                    .Stored { digest, format } => {
+                        gen_ctx.answer(.Stored { digest: digest.clone(), format: format.clone() }, .Nothing)
+                    }
+                    .File { path } => {
+                        gen_ctx.answer(.File { path: path.clone() }, .Nothing)
+                    }
+                    .Script { library, source, input } => {
+                        gen_ctx.answer(.Script { library: library.clone(), source: source.clone(), input: input.clone() }, .Nothing)
+                    }
+                }
+            }
+            .Err(_) => { assert false; break }
+        }
+    }
     assert gen_out.len() > 20u64
+    // Verify `geometry.generate` really wrote `scenes/main.scene.json` via `AuthorCtx.write`!
+    let wrote_scene = for ci in 0u64..gen_ctx.changed.len() {
+        if gen_ctx.changed[ci].path == "scenes/main.scene.json" { break true }
+    } else { false }
+    assert wrote_scene
 
     // Full author parity report (19 executable examples + terrain rebuild + @world_coord + @state)
     let rep = run_pcg_author_digest()?

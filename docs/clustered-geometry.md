@@ -30,19 +30,11 @@ Use `models.refinement` on an existing `model` or `prototype`. This keeps the pa
 
 This `script.run` body reads the current revision, previews the change and stages it on the same base. Supply a prepared model ID in `ctx.input.id`. The optional `contourSupport` setting keeps extra source faces around outlines in coarse pages. Measure startup bytes, page handoff and coverage on representative cameras before retaining it. See the [interrupted-stream experiment](g10-interrupt.md#remaining-contour-differences).
 
-```js
-const id = ctx.input.id
-const base = ctx.revision
-const original = await call("asset.inspect", {revision:base, id, verify:true})
-const change = {
-  base, id, digest:original.asset.digest, mode:"on",
-  settings:{contourSupport:true, pageKiB:144}
+```venom
+@deterministic
+pub fn run(_s: str, _i: str) -> Result<str, str> {
+    .Ok(r#"{"calls":[{"op":"asset.inspect","args":{"revision":"$revision","id":"$input.id","verify":true}},{"op":"models.refinement","args":{"base":"$revision","id":"$input.id","digest":"$calls.0.asset.digest","mode":"on","settings":{"contourSupport":true,"pageKiB":144},"dryRun":true,"requestKey":"$task/preview"}},{"op":"models.refinement","when":"$calls.1.details.changed","args":{"base":"$revision","id":"$input.id","digest":"$calls.0.asset.digest","mode":"on","settings":{"contourSupport":true,"pageKiB":144},"requestKey":"$task/apply"}}],"return":{"revision":"$revision","details":"$last.details"}}"#)
 }
-const preview = await call("models.refinement", {
-  ...change, dryRun:true, requestKey:ctx.task+"/preview"
-})
-if (!preview.details.changed) return {revision:base, details:preview.details}
-return await call("models.refinement", {...change, requestKey:ctx.task+"/apply"})
 ```
 
 `mode:"on"` asks for clusters and replaces the whole `clustered` setting. Omitted settings use defaults. `mode:"off"` records `clustered:false`. `mode:"auto"` removes the setting, which keeps conventional levels just as `off` does. Omit `settings` in both cases. To recover a previous override, inspect `details.previous` in the response. A missing value is represented by `null`. A mismatched asset digest, invalid field or stale base fails without changing the asset. The receipt includes the verified byte hash, resolved settings and users. Whether an asked-for model keeps its hierarchy still depends on its placements in the next build.

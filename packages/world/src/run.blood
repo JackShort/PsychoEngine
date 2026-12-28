@@ -4,7 +4,83 @@
 namespace world
 
 pub const SNAP_INTERVAL: u32 = 120u32
-pub const SNAP_CAP: u64 = 48u64
+pub const SNAP_CAP: u64 = 24u64
+pub const SNAP_NEAR: u32 = 4u32
+pub const RETIRE_BIN_LIMIT: u64 = 4u64
+pub const OTHER_VERSION: str = "other_version"
+
+/// Bounded off-frame retirement queue for evicted replay snapshots (`crates/world/src/parallel.rs::retire`,
+/// ER-113 `b1a54a25b`). Pure Venom (`caps: []`, zero `std.Unsafe`, 0-import `wasm32`-clean):
+/// when closed or full (`limit` batches, default 4), `submit` drops the value on the caller;
+/// when open with capacity, the player can release retired snapshots outside the WebGPU frame.
+pub struct RetireBin<T> {
+    pub limit: u64
+    pub open: bool
+    items: Vec<T>
+}
+
+pub fn RetireBin.closed<T>() -> RetireBin<T> {
+    RetireBin { limit: RETIRE_BIN_LIMIT, open: false, items: Vec.new<T>() }
+}
+
+pub fn RetireBin.open_with<T>(limit: u64) -> RetireBin<T> {
+    RetireBin { limit, open: true, items: Vec.with_capacity<T>(limit) }
+}
+
+pub fn RetireBin.len<T>(b: RetireBin<T>) -> u64 { b.items.len() }
+
+pub fn RetireBin.is_empty<T>(b: RetireBin<T>) -> bool { b.items.is_empty() }
+
+/// Queues `value` for off-frame release if the bin is open and below `limit`.
+/// Returns `true` if queued, or `false` if dropped immediately on the caller (closed or full).
+pub fn RetireBin.submit<T>(mut b: RetireBin<T>, move value: T) -> bool {
+    if !b.open || b.items.len() >= b.limit {
+        return false
+    }
+    b.items.push(move value)
+    true
+}
+
+/// Releases one queued batch outside the frame. Returns `true` if a batch was released.
+pub fn RetireBin.release_one<T>(mut b: RetireBin<T>) -> bool {
+    let n = b.items.len()
+    if n == 0u64 { return false }
+    b.items.truncate(n - 1u64)
+    true
+}
+
+/// Releases all queued batches immediately.
+pub fn RetireBin.release_all<T>(mut b: RetireBin<T>) -> u64 {
+    let n = b.items.len()
+    b.items.clear()
+    n
+}
+
+/// Closes the bin and releases any queued values locally.
+pub fn RetireBin.close<T>(mut b: RetireBin<T>) {
+    b.open = false
+    b.items.clear()
+}
+
+@deterministic
+priv fn next_pow2_u32(n: u32) -> u32 {
+    if n <= 1u32 { return 1u32 }
+    let p: u32 = 1u32
+    while p < n && p < 0x8000_0000u32 {
+        p = p << 1u32
+    }
+    p
+}
+
+/// Progressive snapshot spacing matching `origin/main:crates/world/src/run.rs::snap_interval`.
+@deterministic
+pub fn snap_interval(tick: u32) -> u32 {
+    let span: u32 = SNAP_INTERVAL * SNAP_CAP.to_u32()
+    let ceil: u32 = if tick == 0u32 { 0u32 } else { (tick - 1u32) / span + 1u32 }
+    let mult = next_pow2_u32(ceil).to_u64()
+    let prod = SNAP_INTERVAL.to_u64() * mult
+    if prod > std.u32.MAX.to_u64() { std.u32.MAX } else { prod.to_u32() }
+}
 
 pub fn Command.clone_cmd(c: Command) -> Command {
     Command {
@@ -55,6 +131,14 @@ pub fn Tape.at_tick(t: Tape, tick: u32) -> Vec<Command> {
     out
 }
 
+pub fn Tape.count_at_tick(t: Tape, tick: u32) -> u64 {
+    let n = 0u64
+    for i in 0u64..t.commands.len() {
+        if t.commands[i].tick == tick { n += 1u64 }
+    }
+    n
+}
+
 /// Snapshot checkpoint used by `seek`, `save_snapshot`, and `restore_snapshot`.
 pub struct RunSnapshot<P> {
     pub state: SimState
@@ -64,6 +148,7 @@ pub struct RunSnapshot<P> {
     pub rules: str
     pub event_count: u64
     pub receipt_count: u64
+    pub applied_interventions: u64 = 0u64
     pub digest: str
 }
 
@@ -74,6 +159,7 @@ pub fn RunSnapshot.clone_snap<P: PluginSet>(sn: RunSnapshot<P>) -> RunSnapshot<P
         rules: sn.rules.clone()
         event_count: sn.event_count
         receipt_count: sn.receipt_count
+        applied_interventions: sn.applied_interventions
         digest: sn.digest.clone()
     }
 }
@@ -88,40 +174,60 @@ pub struct Recording {
     pub ticks: u32
     pub digest: str
     pub integrity: str
+    pub epochs: Vec<RecordingEpoch> = Vec.new<RecordingEpoch>()
+    pub seen: str = ""
 }
 
-pub fn Recording.seal(mut r: Recording) {
-    let jb = JsonBuf.with_capacity(512u64)
-    jb.push_raw("{\"version\":")
-    jb.push_u64(r.version.to_u64())
-    jb.push_raw(",\"simulation\":")
-    jb.push_str(r.simulation)
-    jb.push_raw(",\"seed\":")
-    jb.push_u64(r.seed.to_u64())
-    jb.push_raw(",\"seat\":")
-    jb.push_u64(r.seat.to_u64())
-    jb.push_raw(",\"ticks\":")
-    jb.push_u64(r.ticks.to_u64())
-    jb.push_raw(",\"digest\":")
-    jb.push_str(r.digest)
-    jb.push_raw(",\"inputs\":[")
-    for i in 0u64..r.inputs.len() {
-        if i > 0u64 { jb.push_byte(44u8) }
-        let c = r.inputs[i]
-        jb.push_raw("{\"id\":")
-        jb.push_str(c.id)
-        jb.push_raw(",\"tick\":")
-        jb.push_u64(c.tick.to_u64())
-        jb.push_raw(",\"seat\":")
-        jb.push_u64(c.seat.to_u64())
-        jb.push_raw(",\"input\":")
-        jb.push_raw(c.input_json)
-        jb.push_byte(125u8)
+pub fn Recording.to_saved(r: Recording) -> SavedRecording {
+    let inputs = Vec.with_capacity<Command>(r.inputs.len())
+    for i in 0u64..r.inputs.len() { inputs.push(r.inputs[i].clone_cmd()) }
+    let epochs = Vec.with_capacity<RecordingEpoch>(r.epochs.len())
+    for i in 0u64..r.epochs.len() { epochs.push(r.epochs[i].clone()) }
+    SavedRecording {
+        epochs: move epochs
+        version: r.version
+        simulation: r.simulation.clone()
+        seed: r.seed
+        seat: r.seat
+        inputs: move inputs
+        ticks: r.ticks
+        digest: r.digest.clone()
+        seen: r.seen.clone()
+        integrity: r.integrity.clone()
     }
-    jb.push_raw("]}")
-    let s = jb.into_str()
-    let b: [u8] = s
-    r.integrity = pe_codec.digest(b)
+}
+
+pub fn SavedRecording.to_recording(r: SavedRecording) -> Recording {
+    let inputs = Vec.with_capacity<Command>(r.inputs.len())
+    for i in 0u64..r.inputs.len() { inputs.push(r.inputs[i].clone_cmd()) }
+    let epochs = Vec.with_capacity<RecordingEpoch>(r.epochs.len())
+    for i in 0u64..r.epochs.len() { epochs.push(r.epochs[i].clone()) }
+    Recording {
+        version: r.version
+        simulation: r.simulation.clone()
+        seed: r.seed
+        seat: r.seat
+        inputs: move inputs
+        ticks: r.ticks
+        digest: r.digest.clone()
+        integrity: r.integrity.clone()
+        epochs: move epochs
+        seen: r.seen.clone()
+    }
+}
+
+/// Seals `r.integrity` using `origin/main`'s exact `SavedRecording` byte-for-byte text/checksum format.
+pub fn Recording.seal(mut r: Recording) {
+    let saved = r.to_saved()
+    r.integrity = saved.checksum()
+}
+
+pub fn Recording.text(r: Recording) -> str {
+    r.to_saved().text()
+}
+
+pub fn Recording.is_intact(r: Recording) -> bool {
+    r.to_saved().is_intact()
 }
 
 /// Authoritative deterministic simulation run parameterized over a pure-Venom `GameplayModule` and
@@ -134,6 +240,10 @@ pub struct Run<M, P> {
     pub events: Vec<SimEvent>
     pub receipts: Vec<Receipt>
     pub cache: Vec<RunSnapshot<P>>
+    pub program_epochs: Vec<ProgramEpoch<M, P>> = []
+    pub interventions: Vec<Intervention> = []
+    pub applied_interventions: u64 = 0u64
+    pub applied_programs: u64 = 0u64
     pub module: M
     pub initial_module: M
     pub plugins: P
@@ -147,12 +257,29 @@ pub struct Run<M, P> {
     pub script_code: Vec<u8>
     pub horizon: u32
     pub step_budget: u64
+    pub paused_error: Option<str> = .None
+    pub profile: RuntimeProfile = RuntimeProfile.empty()
+    /// Bounded off-frame retirement queue for evicted replay snapshot states (`parallel.rs::retire`, `b1a54a25b`).
+    evicted: RetireBin<Vec<SimState>> = RetireBin.closed<Vec<SimState>>()
     exchange: ProgressExchange
 }
 
 /// A run without plugins
 pub fn Run.new<M: GameplayModule>(move initial_state: SimState, move module: M, simulation_id: str) -> Result<Run<M, NoPlugins>, str> {
     Run.with_plugins(move initial_state, move module, NoPlugins {}, simulation_id)
+}
+
+/// Derive the same simulation identity on initial load and program migration.
+pub fn gameplay_identity<M: GameplayModule>(simulation_id: str, module: M) -> str {
+    let tag = module.abi_tag()
+    let sim_hash_jb = JsonBuf.with_capacity(128u64)
+    sim_hash_jb.push_str(simulation_id)
+    sim_hash_jb.push_str(module.module_id())
+    sim_hash_jb.push_u64(tag.state_layout_hash)
+    sim_hash_jb.push_u64(tag.module_hash)
+    let sim_s = sim_hash_jb.into_str()
+    let sim_b: [u8] = sim_s
+    pe_codec.digest(sim_b)
 }
 
 /// A run with plugins that have started already
@@ -162,19 +289,15 @@ pub fn Run.with_plugins<M: GameplayModule, P: PluginSet>(
     move plugins: P,
     simulation_id: str,
 ) -> Result<Run<M, P>, str> {
-    let tag = module.abi_tag()
-    let sim_hash_jb = JsonBuf.with_capacity(128u64)
-    sim_hash_jb.push_str(simulation_id)
-    sim_hash_jb.push_str(module.module_id())
-    sim_hash_jb.push_u64(tag.state_layout_hash)
-    sim_hash_jb.push_u64(tag.module_hash)
-    let sim_s = sim_hash_jb.into_str()
-    let sim_b: [u8] = sim_s
-    let sim_digest = pe_codec.digest(sim_b)
-
+    let sim_digest = gameplay_identity(simulation_id, module)
+    if PluginSet.has_own_water(plugins) {
+        initial_state.play.water_records = PluginSet.surface_records(plugins)
+    }
     let init_copy = initial_state.clone_state()
     let mod_copy = module.clone_module()
-    let set_copy = PluginSet.copy_without_tables(plugins)
+    // Rewinding to zero must restore mutable tables such as the navigation
+    // mesh's repair queue. Only a transient tick can borrow the live tables.
+    let set_copy = PluginSet.copy_for_checkpoint(plugins)
 
     let events = Vec.new<SimEvent>()
     events.push(SimEvent.new(0u32, "match.started", ""))
@@ -196,6 +319,7 @@ pub fn Run.with_plugins<M: GameplayModule, P: PluginSet>(
         script_code: Vec.new<u8>()
         horizon: 0u32
         step_budget: DEFAULT_GAMEPLAY_MAX_STEPS
+        evicted: RetireBin.closed<Vec<SimState>>()
         exchange: ProgressExchange.new()
     })
 }
@@ -209,7 +333,7 @@ pub fn Run.from_project<M: GameplayModule>(
     script_source: str,
     move module: M,
 ) -> Result<Run<M, NoPlugins>, str> {
-    run_of(project, script_source, move module, NoPlugins {}, project.game.seed)
+    run_of(project, script_source, move module, NoPlugins {}, Arcade.from_project(project)?, project.game.seed)
 }
 
 /// Starts the game of a project in a build without plugins. It needs what a scene to look at can do
@@ -221,15 +345,26 @@ pub fn Run.start<M: GameplayModule>(
     move module: M,
     seed: u32,
 ) -> Result<Run<M, NoPlugins>, str> {
-    match PluginSet.start(NoPlugins {}, project, seed, project.game.terrain_or_default()) {
-        .Ok(set) => start_of(project, script_source, move module, move set, seed)
+    let arc = Arcade.from_project(project)?
+    match PluginSet.start(NoPlugins {}, project, seed, arc.terrain) {
+        .Ok(set) => start_of(project, script_source, move module, move set, move arc, seed)
         .Err(issues) => .Err(all_reasons(issues))
     }
 }
 
-/// The same in a build with plugins. `like` is any set of the build. The plugins start before the
-/// bodies are there and see them in their `refresh`. Everything that keeps one of them from starting
-/// comes back with its place.
+/// Build the opening window once. Plugins must bake their tables against
+/// the same scoped ground that physics and presentation use on tick zero.
+fn opening_runtime<P: PluginSet>(project: Project, like: P, seed: u32) -> Result<(Arcade, P), Vec<Issue>> {
+    let arc = match Arcade.from_project(project) {
+        .Ok(play) => move play
+        .Err(why) => return .Err([Issue { path: "game", message: why }])
+    }
+    let plugins = PluginSet.start(like, project, seed, arc.terrain)?
+    .Ok((move arc, move plugins))
+}
+
+/// Start the plugins on the opening ground. The first refresh supplies the
+/// bodies, poses and validated level placements.
 pub fn Run.start_with<M: GameplayModule, P: PluginSet>(
     project: Project,
     script_source: str,
@@ -237,8 +372,8 @@ pub fn Run.start_with<M: GameplayModule, P: PluginSet>(
     like: P,
     seed: u32,
 ) -> Result<Run<M, P>, Vec<Issue>> {
-    match PluginSet.start(like, project, seed, project.game.terrain_or_default()) {
-        .Ok(set) => match start_of(project, script_source, move module, move set, seed) {
+    match opening_runtime(project, like, seed) {
+        .Ok((arc, set)) => match start_of(project, script_source, move module, move set, move arc, seed) {
             .Ok(run) => .Ok(move run)
             .Err(why) => .Err([Issue { path: "game", message: why }])
         }
@@ -246,18 +381,434 @@ pub fn Run.start_with<M: GameplayModule, P: PluginSet>(
     }
 }
 
+/// A static editor scene can be viewed before a game is authored. Keep
+/// plugin validation and startup identical in both paths. A playable project
+/// must use its actual script and simulation, including failures.
+pub fn Run.preview_with<M: GameplayModule, P: PluginSet>(
+    project: Project,
+    script_source: str,
+    move module: M,
+    like: P,
+    seed: u32,
+) -> Result<Run<M, P>, str> {
+    if project.game.play is .Some(_) {
+        return match Run.start_with(project, script_source, move module, like, seed) {
+            .Ok(r) => .Ok(move r)
+            .Err(issues) => .Err(all_reasons(issues))
+        }
+    }
+    match opening_runtime(project, like, seed) {
+        .Ok((arc, plugins)) => run_of(project, script_source, move module, move plugins, move arc, seed)
+        .Err(issues) => .Err(all_reasons(issues))
+    }
+}
+
+/// Starts a compiled typed `pe.Frame` game in a build without plugins (`CompiledProgramModule<S>`).
+pub fn Run.start_compiled<S: pe.Program + ProgramFork>(
+    project: Project,
+    script_source: str,
+    move program: S,
+    seed: u32,
+) -> Result<Run<CompiledProgramModule<S>, NoPlugins>, str> {
+    match Run.start_compiled_with<S, NoPlugins>(project, script_source, move program, NoPlugins {}, seed) {
+        .Ok(r) => .Ok(move r)
+        .Err(issues) => .Err(all_reasons(issues))
+    }
+}
+
+/// Starts a compiled typed `pe.Frame` game in a build with plugins (`CompiledProgramModule<S>` + `P`).
+/// Wires `ScriptPlan`, `ScriptRun<S>`, plugin methods, `Arcade`, and `WalkGround` into a full `world.Run`.
+pub fn Run.start_compiled_with<S: pe.Program + ProgramFork, P: PluginSet>(
+    project: Project,
+    script_source: str,
+    move program: S,
+    like: P,
+    seed: u32,
+) -> Result<Run<CompiledProgramModule<S>, P>, Vec<Issue>> {
+    let .Some(_) = project.game.play else { return .Err([Issue { path: "game", message: "project requires game.play" }]) }
+    let .Some(lens) = project.opening_lens() else { return .Err([Issue { path: "game", message: "a scripted world needs an opening Camera" }]) }
+    if !lens.is_valid() { return .Err([Issue { path: "game", message: "camera requires distinct eye and target and FOV 5–155 degrees" }]) }
+    let (arc, plugins) = opening_runtime(project, like, seed)?
+    let methods = plugin_script_methods(plugins)
+    let module = match CompiledProgramModule.start<S>(project, move program, move methods, seed) {
+        .Ok(m) => move m
+        .Err(why) => return .Err([Issue { path: "scripts", message: why }])
+    }
+    match run_of<CompiledProgramModule<S>, P>(project, script_source, move module, move plugins, move arc, seed) {
+        .Ok(run) => {
+            run.is_game = true
+            run.simulation = project.program_identity()
+            .Ok(move run)
+        }
+        .Err(why) => .Err([Issue { path: "game", message: why }])
+    }
+}
+
+/// Checks whether `target` names a valid discrete scene or streamed cell in `project`'s `LevelPlan`.
+priv fn level_target_exists(project: Project, lv: LevelRuntime, target: str) -> bool {
+    let .Some(play) = project.game.play else { return false }
+    let .Some(plan) = play.levels else { return false }
+    for si in 0u64..plan.scenes.len() {
+        if plan.scenes[si].id == target { return true }
+    }
+    if plan.streamed {
+        if lv.grid is .Some(g) {
+            if g.find_origin(target) is .Some(_) { return true }
+            if stream_parse_cell(target) is .Some(c) { return g.exists(c) }
+        } else if plan.build_cell_grid() is .Ok(.Some(g)) {
+            if g.find_origin(target) is .Some(_) { return true }
+            if stream_parse_cell(target) is .Some(c) { return g.exists(c) }
+        }
+    }
+    false
+}
+
+/// Polls pending level transitions before `next_tick` (`origin/main:crates/world/src/run/levels.rs::step_level`).
+/// When a transition activates on `next_tick`, returns a rollback checkpoint `(SimState, WalkGround, P)`
+/// so a failing tick leaves the prior level completely intact.
+priv fn Run.prepare_due_level_transition<M: GameplayModule, P: PluginSet>(
+    mut r: Run<M, P>,
+    next_tick: u32,
+) -> Result<Option<(SimState, WalkGround, P)>, str> {
+    let .Some(project) = r.template() else { return .Ok(.None) }
+    let .Some(play_cfg) = project.game.play else { return .Ok(.None) }
+    if play_cfg.levels is .None { return .Ok(.None) }
+    let .Some(lv0) = r.state.play.runtime.levels else { return .Ok(.None) }
+    let lv = lv0.clone_level()
+    let .Some(req) = lv.loader.pending else { return .Ok(.None) }
+    let prev_level = lv.active_level.clone()
+    let req_target = req.target_level.clone()
+    let target_exists = level_target_exists(project, lv, req_target)
+    let is_due = req.directive == .Activate && next_tick >= req.due_tick
+    if !is_due {
+        let _ = lv.loader.poll(next_tick, target_exists)
+        if lv.loader.phase == .Failed {
+            lv.requested_tick = 0u32
+            lv.last_receipt_json = level_receipt_json(next_tick, prev_level, req_target, "failed", lv.loader.last_error)
+        }
+        r.state.play.runtime.levels = .Some(move lv)
+        return .Ok(.None)
+    }
+
+    let activated: Option<str> = .None
+    let carry = Vec.new<str>()
+    for _ in 0u32..4u32 {
+        if lv.loader.poll(next_tick, target_exists) is .Some(next_lvl) {
+            activated = .Some(move next_lvl)
+            for ci in 0u64..lv.pending_carry.len() { carry.push(lv.pending_carry[ci].clone()) }
+            break
+        }
+        if lv.loader.pending is .None { break }
+    }
+    if activated is .Some(next_lvl) {
+        let saved_state = r.state.clone_state()
+        let saved_walk = r.walk.duplicate()
+        let saved_plugins = PluginSet.copy_for_checkpoint(r.plugins)
+        r.state.play.runtime.levels = .Some(move lv)
+        if r.state.play.switch_level(project, next_lvl, carry.view_of(), next_tick) is .Err(why) {
+            r.state = move saved_state
+            r.walk = move saved_walk
+            if r.state.play.runtime.levels is .Some(lv_err0) {
+                let lv_err = lv_err0.clone_level()
+                lv_err.loader.pending = .None
+                lv_err.loader.phase = .Failed
+                lv_err.loader.last_error = .Some(why.clone())
+                lv_err.pending_carry.clear()
+                lv_err.requested_tick = 0u32
+                lv_err.last_receipt_json = level_receipt_json(next_tick, prev_level, next_lvl, "failed", .Some(why))
+                r.state.play.runtime.levels = .Some(move lv_err)
+            }
+            return .Ok(.None)
+        }
+        if r.state.play.runtime.levels is .Some(lv_ok0) {
+            let lv_ok = lv_ok0.clone_level()
+            lv_ok.requested_tick = 0u32
+            lv_ok.last_receipt_json = level_receipt_json(next_tick, prev_level, next_lvl, "loaded", .None)
+            r.state.play.runtime.levels = .Some(move lv_ok)
+        }
+        if PluginSet.refresh(mut r.plugins, r.state.play.terrain, r.state.play.physics, r.state.play.poses) is .Err(why) {
+            r.state = move saved_state
+            r.walk = move saved_walk
+            r.go_back_to(saved_plugins)
+            return .Err(move why)
+        }
+        match PluginSet.walk_level(r.plugins, project, r.state.play.terrain, r.state.play.water_y, r.state.play.physics) {
+            .Ok(next_walk) => {
+                r.state.play.navigation = if next_walk.is_there() { .Some(pe_walk.NavAgents.new()) } else { .None }
+                r.walk = move next_walk
+            }
+            .Err(why) => {
+                r.state = move saved_state
+                r.walk = move saved_walk
+                r.go_back_to(saved_plugins)
+                return .Err(move why)
+            }
+        }
+        return .Ok(.Some((move saved_state, move saved_walk, move saved_plugins)))
+    }
+    if lv.loader.phase == .Failed {
+        lv.requested_tick = 0u32
+        lv.last_receipt_json = level_receipt_json(next_tick, prev_level, req_target, "failed", lv.loader.last_error)
+    }
+    r.state.play.runtime.levels = .Some(move lv)
+    .Ok(.None)
+}
+
+/// Steps a compiled `pe.Frame` run by one 60 Hz tick with live `PluginSet` query/rows/command
+/// bridging and full atomic rollback across `Arcade`, `ScriptRun<S>`, and `P`.
+pub fn Run.step_compiled<S: pe.Program + ProgramFork, P: PluginSet + std.Storable>(
+    mut r: Run<CompiledProgramModule<S>, P>,
+) -> Result<(), str> {
+    r.hand_progress()
+    if !(r.state.result is .None) { return .Err("match_finished") }
+    let next_tick = r.state.tick + 1u32
+    let cmds = r.inputs.at_tick(next_tick)
+    let observation = r.profile.begin()
+    let level_rollback = match r.prepare_due_level_transition(next_tick) {
+        .Ok(rb) => move rb
+        .Err(why) => {
+            r.paused_error = .Some(why.clone())
+            return .Err(move why)
+        }
+    }
+
+    let staged_play = r.state.play.clone_but_poses()
+    staged_play.metrics = move observation
+    std.mem.swap(mut staged_play.poses, mut r.state.play.poses)
+    std.mem.swap(mut staged_play.sound_sources, mut r.state.play.sound_sources)
+    staged_play.poses.stage()
+    let staged_mod = r.module.clone_module()
+    let staged_set = PluginSet.copy_without_tables(r.plugins)
+    PluginSet.move_tables(mut staged_set, mut r.plugins)
+    PluginSet.swap_walk(mut staged_set, mut r.walk)
+
+    let events = Vec.new<SimEvent>()
+    let receipts = Vec.new<Receipt>()
+    let finish_out: Option<MatchEnd> = .None
+    let delta: Option<StreamStepDelta> = .None
+    let ended: Result<Option<MatchEnd>, str> = match staged_play.step_pre_scripts_compiled(
+        next_tick, r.state.player, cmds.view_of(), mut events, mut receipts,
+    ) {
+        .Err(why) => .Err(move why)
+        .Ok(cutscene_cam) => {
+            staged_play.metrics.stamp(1u64)
+            let scripted: Result<(), str> = if staged_play.sense_people(mut staged_set, next_tick, r.state.seed) is .Err(why) {
+                .Err(move why)
+            } else if staged_play.runtime.frozen("scripts") {
+                .Ok(())
+            } else {
+                staged_mod.step_with_plugins<S, P>(
+                    mut staged_play, mut staged_set, next_tick, r.state.player, r.state.seed, mut events, mut finish_out,
+                )
+            }
+            match scripted {
+                .Err(why) => .Err(move why)
+                .Ok(_) => {
+                    staged_play.metrics.stamp(2u64)
+                    match staged_play.step_post_scripts(
+                    mut staged_set, next_tick, r.state.seed, cutscene_cam, true, mut events,
+                ) {
+                    .Ok(_) => match staged_play.stream_project(r.template, mut staged_set, next_tick, mut events) {
+                        .Ok(change) => {
+                            delta = move change
+                            staged_mod.commit_compiled_program()
+                            .Ok(move finish_out)
+                        }
+                        .Err(why) => {
+                            staged_mod.rollback_compiled_program()
+                            .Err(move why)
+                        }
+                    }
+                    .Err(why) => {
+                        staged_mod.rollback_compiled_program()
+                        .Err(move why)
+                    }
+                    }
+                }
+            }
+        }
+    }
+    PluginSet.swap_walk(mut staged_set, mut r.walk)
+    if ended is .Err(why) {
+        staged_mod.drop_fork()
+        staged_play.poses.roll_back()
+        std.mem.swap(mut staged_play.poses, mut r.state.play.poses)
+        std.mem.swap(mut staged_play.sound_sources, mut r.state.play.sound_sources)
+        PluginSet.move_tables(mut r.plugins, mut staged_set)
+        if level_rollback is .Some((saved_state, saved_walk, saved_plugins)) {
+            r.state = move saved_state
+            r.walk = move saved_walk
+            r.go_back_to(saved_plugins)
+        }
+        let err_msg = why.clone()
+        r.paused_error = .Some(err_msg.clone())
+        return .Err(move err_msg)
+    }
+    let finish = ended?
+    if level_rollback is .Some((old_state, _, _)) { r.retire_state(move old_state) }
+    staged_play.poses.finish_tick()
+    std.mem.swap(mut staged_play.history, mut r.state.play.history)
+    if r.template is .Some(proj) { staged_play.complete_stream(proj, delta) }
+    staged_play.record_emitters(next_tick)
+    let progress = staged_play.progress.take_returned()
+    r.state.play = move staged_play
+    r.module.drop_fork()
+    r.module = move staged_mod
+    r.plugins = move staged_set
+    r.state.tick = next_tick
+    r.state.orders += cmds.len().to_u32()
+    if finish is .Some(me) {
+        r.state.result = .Some(move me)
+    } else if r.state.tick >= r.state.limit {
+        r.state.result = .Some(MatchEnd { winner: .None, reason: "tick_limit", tick: r.state.tick, active: [1u64] })
+    }
+    if PluginSet.has_own_water(r.plugins) { r.state.play.water_records = PluginSet.surface_records(r.plugins) }
+    r.paused_error = .None
+    r.commit_stepped(next_tick, cmds.view_of(), SimStep { events: move events, receipts: move receipts, progress: move progress })
+    r.cross_interventions()?
+    .Ok(())
+}
+
+/// Steps a compiled `pe.Frame` run for up to `ticks` ticks (stopping early if the match finishes).
+pub fn Run.step_compiled_n<S: pe.Program + ProgramFork, P: PluginSet + std.Storable>(
+    mut r: Run<CompiledProgramModule<S>, P>,
+    ticks: u32,
+) -> Result<u32, str> {
+    for _ in 0u32..ticks {
+        if !(r.state.result is .None) { break }
+        r.step_compiled()?
+    }
+    .Ok(r.state.tick)
+}
+
+/// Deterministically seeks a compiled `pe.Frame` run to `target_tick <= horizon`, replaying via
+/// `Run.step_compiled()` so live `PluginSet` query/rows/command bridging is active on every tick
+/// (`origin/main:crates/world/src/run.rs::seek`).
+pub fn Run.seek_compiled<S: pe.Program + ProgramFork, P: PluginSet + std.Storable>(
+    mut r: Run<CompiledProgramModule<S>, P>,
+    target_tick: u32,
+) -> Result<str, str> {
+    if target_tick > r.horizon { return .Err("seek_past_horizon") }
+    if target_tick == r.state.tick && (r.paused_error is .None) { return .Ok(r.digest()) }
+
+    if r.state.tick > target_tick || !(r.paused_error is .None) {
+        while r.cache.len() > 0u64 && r.cache[r.cache.len() - 1u64].state.tick > target_tick {
+            r.cache.truncate(r.cache.len() - 1u64)
+        }
+        if r.cache.len() > 0u64 {
+            let sn = r.cache[r.cache.len() - 1u64].clone_snap()
+            let _ = r.restore_snapshot(sn)?
+        } else {
+            r.state = r.initial.clone_state()
+            r.module.drop_fork()
+            r.module = r.initial_module.clone_module()
+            let start = PluginSet.duplicate(r.initial_plugins)
+            r.go_back_to(start)
+            r.events.clear()
+            r.events.push(SimEvent.new(0u32, "match.started", ""))
+            r.receipts.clear()
+            r.seek_interventions(.None)
+            r.cross_interventions()?
+        }
+        r.paused_error = .None
+    }
+    while r.state.tick < target_tick && (r.state.result is .None) {
+        r.step_compiled()?
+    }
+    r.state.play.poses.jumped()
+    .Ok(r.digest())
+}
+
+/// Forks an independent compiled `pe.Frame` run branched at `tick` with live `PluginSet` replay.
+/// Call `child.close_fork()` when finished (keeps the parent's loaded library open).
+pub fn Run.fork_compiled<S: pe.Program + ProgramFork, P: PluginSet + std.Storable>(
+    mut r: Run<CompiledProgramModule<S>, P>,
+    tick: u32,
+) -> Result<Run<CompiledProgramModule<S>, P>, str> {
+    let saved_tick = r.state.tick
+    let _ = r.seek_compiled(tick)?
+    let forked_state = r.state.clone_state()
+    let forked_mod = r.module.clone_module()
+    let forked_tape = r.inputs.clone_tape()
+    forked_tape.cut(tick)
+    let child = Run.with_plugins(
+        r.initial.clone_state(), r.initial_module.clone_module(), PluginSet.duplicate(r.initial_plugins), r.simulation,
+    )?
+    child.simulation = r.simulation.clone()
+    child.copy_programs_from(r)
+    child.truncate_interventions()
+    child.state = move forked_state
+    child.state.play.poses.jumped()
+    child.plugins = PluginSet.duplicate(r.plugins)
+    child.is_game = r.is_game
+    child.walk = r.walk.duplicate()
+    child.module.drop_fork()
+    child.module = move forked_mod
+    child.inputs = move forked_tape
+    child.template = r.template()
+    let ccode = Vec.with_capacity<u8>(r.script_code.len())
+    for i in 0u64..r.script_code.len() { ccode.push(r.script_code[i]) }
+    child.script_code = move ccode
+    child.horizon = tick
+    child.step_budget = r.step_budget
+    child.events.clear()
+    for i in 0u64..r.events.len() {
+        child.events.push(SimEvent.new(r.events[i].tick, r.events[i].kind, r.events[i].detail))
+    }
+    child.receipts.clear()
+    for i in 0u64..r.receipts.len() {
+        let rc = r.receipts[i]
+        child.receipts.push(Receipt { tick: rc.tick, id: rc.id.clone(), accepted: rc.accepted, reason: rc.reason.clone() })
+    }
+    if saved_tick != tick {
+        let _ = r.seek_compiled(saved_tick)?
+    }
+    .Ok(move child)
+}
+
+/// Live hot-reload of a compiled `pe.Frame` program inside a running `world.Run`.
+pub fn Run.reload_compiled<S: pe.Program + ProgramFork, P: PluginSet + std.Storable>(
+    mut r: Run<CompiledProgramModule<S>, P>,
+    new_project: Project,
+    move new_program: S,
+) -> Result<(), str> {
+    r.module.reload<S, P>(new_project, move new_program, mut r.state.play, mut r.plugins, r.state.tick, r.state.player, r.state.seed)?
+    r.template = .Some(new_project.clone_project())
+    r.simulation = new_project.program_identity()
+    r.paused_error = .None
+    .Ok(())
+}
+
+/// Releases the active live handle and closes the loaded `pe.Program` (unloading any dylib).
+/// Call on the root owning `Run`; on a forked child sharing the same dylib, call `Run.close_fork`.
+pub fn Run.close_compiled<S: pe.Program + ProgramFork, P: PluginSet>(
+    mut r: Run<CompiledProgramModule<S>, P>,
+) {
+    r.module.drop_fork()
+    r.initial_module.close()
+}
+
+/// Releases a forked child `Run`'s live script handles without unloading the parent's dylib.
+pub fn Run.close_fork<S: pe.Program + ProgramFork, P: PluginSet>(
+    mut r: Run<CompiledProgramModule<S>, P>,
+) {
+    r.module.drop_fork()
+    r.initial_module.drop_fork()
+}
+
 priv fn start_of<M: GameplayModule, P: PluginSet>(
     project: Project,
     script_source: str,
     move module: M,
     move plugins: P,
+    move arc: Arcade,
     seed: u32,
 ) -> Result<Run<M, P>, str> {
-    let .Some(play) = project.game.play else { return .Err("project requires game.play") }
+    if project.game.play is .None { return .Err("project requires game.play") }
     let .Some(lens) = project.opening_lens() else { return .Err("a scripted world needs an opening Camera") }
     if !lens.is_valid() { return .Err("camera requires distinct eye and target and FOV 5–155 degrees") }
-    if module.restore_state_json(play.state_json) is .Err(e) { return .Err(e.message()) }
-    let run = run_of(project, script_source, move module, move plugins, seed)?
+    if module.restore_state_json(project.initial_state_json()?) is .Err(e) { return .Err(e.message()) }
+    let run = run_of(project, script_source, move module, move plugins, move arc, seed)?
     run.is_game = true
     .Ok(move run)
 }
@@ -267,14 +818,18 @@ priv fn run_of<M: GameplayModule, P: PluginSet>(
     script_source: str,
     move module: M,
     move plugins: P,
+    move arc: Arcade,
     seed: u32,
 ) -> Result<Run<M, P>, str> {
-    let arc = Arcade.from_project(project)?
+    module.bind_project(project, script_source)
     PluginSet.refresh(mut plugins, arc.terrain, arc.physics, arc.poses)?
-    let walk = WalkGround.of_level(project, arc.terrain, arc.water_y, arc.physics, PluginSet.has_own_water(plugins))?
-    if walk.is_there() { arc.walk_tick = .Some(0u32) }
+    let walk = PluginSet.walk_level(plugins, project, arc.terrain, arc.water_y, arc.physics)?
+    if walk.is_there() {
+        arc.navigation = .Some(pe_walk.NavAgents.new())
+        if project.game.play is .Some(p) { arc.walk_settings = p.navigation_json.clone() }
+    }
     let sim = SimState.new(move arc, seed, project.game.tick_limit, 0u8)
-    let r = Run.with_plugins(move sim, move module, move plugins, project.game.id)?
+    let r = Run.with_plugins(move sim, move module, move plugins, project.simulation_identity())?
     r.walk = move walk
     r.template = .Some(project.clone_project())
     let sb: [u8] = script_source
@@ -311,15 +866,57 @@ pub fn Run.template<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> Option<Pro
     }
 }
 
-pub fn Run.input<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move cmd: Command) -> Result<u32, str> {
-    // A wrong input is refused here, since in its tick it would stop the game
-    let _ = read_input(cmd.input_json)?
+/// Maximum number of recorded inputs a run accepts (`origin/main:crates/world/src/run.rs::input_capacity`).
+pub fn Run.input_capacity<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> u64 {
+    let min_ticks: u64 = 18000u64
+    let base = if r.initial.limit.to_u64() > min_ticks { r.initial.limit.to_u64() } else { min_ticks }
+    base + 1024u64
+}
+
+/// Records a new command with portable JSON number spelling (`origin/main:crates/world/src/run.rs::issue`).
+pub fn Run.issue<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move cmd: Command) -> Result<u32, str> {
+    if portable_json(cmd.input_json) is .Some(norm) {
+        cmd.input_json = move norm
+    }
+    r.enqueue(move cmd)
+}
+
+/// Queues a command preserving its exact number spelling (used by replays so `integrity` holds).
+pub fn Run.enqueue<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move cmd: Command) -> Result<u32, str> {
+    if r.module.is_compiled_program() {
+        let _ = read_input_full(cmd.input_json)?
+    } else {
+        let _ = read_input(cmd.input_json)?
+    }
     if !valid_id(cmd.id) { return .Err("invalid_input_id") }
+    // Idempotent duplicate request ID check (matching `origin/main`)
+    for i in 0u64..r.inputs.commands.len() {
+        if r.inputs.commands[i].id == cmd.id {
+            let existing_tick = r.inputs.commands[i].tick
+            let check = cmd.clone_cmd()
+            if check.tick == 0u32 { check.tick = existing_tick }
+            if same_command(r.inputs.commands[i], check) {
+                return .Ok(existing_tick)
+            }
+            return .Err("request_key_mismatch")
+        }
+    }
     if !(r.state.result is .None) { return .Err("match_finished") }
     let t = if cmd.tick == 0u32 { r.state.tick + 1u32 } else { cmd.tick }
     if t <= r.state.tick || t > r.state.limit { return .Err("invalid_input_tick") }
+    if r.inputs.commands.len() >= r.input_capacity() { return .Err("input_capacity") }
+    let on_tick: u64 = 0u64
+    for i in 0u64..r.inputs.commands.len() {
+        if r.inputs.commands[i].tick == t { on_tick += 1u64 }
+    }
+    if on_tick + 1u64 > 128u64 { return .Err("too_many_orders") }
     if r.state.tick < r.horizon {
         r.inputs.cut(r.state.tick)
+        r.program_epochs.truncate(r.applied_programs)
+        r.truncate_interventions()
+        while r.cache.len() > 0u64 && r.cache[r.cache.len() - 1u64].state.tick > r.state.tick {
+            r.cache.truncate(r.cache.len() - 1u64)
+        }
         r.horizon = r.state.tick
     }
     cmd.tick = t
@@ -327,12 +924,58 @@ pub fn Run.input<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move cmd: Co
     .Ok(t)
 }
 
+pub fn Run.input<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move cmd: Command) -> Result<u32, str> {
+    r.enqueue(move cmd)
+}
+
 pub fn Run.step<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> Result<(), str> {
     r.hand_progress()
+    if !(r.state.result is .None) { return .Err("match_finished") }
     let next_tick = r.state.tick + 1u32
     let cmds = r.inputs.at_tick(next_tick)
+    let observation = r.profile.begin()
+    let level_rollback = match r.prepare_due_level_transition(next_tick) {
+        .Ok(rb) => move rb
+        .Err(why) => {
+            r.paused_error = .Some(why.clone())
+            return .Err(move why)
+        }
+    }
+    r.state.play.metrics = move observation
+    let st = match r.state.step_in_project(cmds.view_of(), mut r.module, mut r.plugins, mut r.walk, r.step_budget, r.template) {
+        .Ok(s) => {
+            if PluginSet.has_own_water(r.plugins) { r.state.play.water_records = PluginSet.surface_records(r.plugins) }
+            r.paused_error = .None
+            move s
+        }
+        .Err(why) => {
+            if level_rollback is .Some((saved_state, saved_walk, saved_plugins)) {
+                r.state = move saved_state
+                r.walk = move saved_walk
+                r.go_back_to(saved_plugins)
+            }
+            r.paused_error = .Some(why.clone())
+            return .Err(move why)
+        }
+    }
+    if level_rollback is .Some((old_state, _, _)) { r.retire_state(move old_state) }
+    r.commit_stepped(next_tick, cmds.view_of(), move st)
+    // Freestanding guests append their owner checkpoint after the guest
+    // exchange returns. Their host crosses the edit after that write.
+    if (!r.program_epochs.is_empty() || !r.interventions.is_empty()) && r.module.compiled_plugin_slot() == 0u64 { r.cross_program()? }
+    .Ok(())
+}
+
+/// Publishes one completed step's events, receipts, progress, horizon, and periodic checkpoint
+/// snapshot (`Run.step` and `Run.take_ahead` share this path verbatim).
+fn Run.commit_stepped<M: GameplayModule, P: PluginSet>(
+    mut r: Run<M, P>,
+    next_tick: u32,
+    cmds: [Command],
+    move st: SimStep,
+) {
+    r.state.play.metrics.stamp(5u64)
     let live = next_tick > r.horizon
-    let st = r.state.step(cmds.view_of(), mut r.module, mut r.plugins, mut r.walk, r.step_budget)?
     for i in 0u64..st.events.len() {
         r.events.push(SimEvent.new(st.events[i].tick, st.events[i].kind, st.events[i].detail))
     }
@@ -341,19 +984,101 @@ pub fn Run.step<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> Result<(),
         r.receipts.push(Receipt { tick: rc.tick, id: rc.id.clone(), accepted: rc.accepted, reason: rc.reason.clone() })
     }
     if live {
-        r.keep_progress(next_tick, cmds.view_of(), std.mem.replace(mut st.progress, Option<Vec<ProgressSection>>.None))
+        r.keep_progress(next_tick, cmds, std.mem.replace(mut st.progress, Option<Vec<ProgressSection>>.None))
         r.horizon = r.state.tick
     }
-    if r.state.tick % SNAP_INTERVAL == 0u32 {
-        let sn = r.save_snapshot()
-        if r.cache.len() >= SNAP_CAP {
-            let trimmed = Vec.with_capacity<RunSnapshot<P>>(SNAP_CAP)
-            for i in 1u64..r.cache.len() { trimmed.push(r.cache[i].clone_snap()) }
-            r.cache = move trimmed
-        }
-        r.cache.push(move sn)
+    let keep_seeks = match r.template {
+        .Some(tp) => tp.game.cache_seeks ?? true
+        .None => true
     }
-    .Ok(())
+    // Opt out of retaining extra copies of a large changing world. Keep the input tape and
+    // any state a save opened on, so seeks can still replay from that state or the opening.
+    if r.state.tick % SNAP_INTERVAL == 0u32 && keep_seeks {
+        let cur = r.state.tick
+        let has_cur = false
+        for i in 0u64..r.cache.len() {
+            if r.cache[i].state.tick == cur { has_cur = true; break }
+        }
+        if !has_cur {
+            let every = snap_interval(cur)
+            let near = if cur > SNAP_NEAR * SNAP_INTERVAL { cur - SNAP_NEAR * SNAP_INTERVAL } else { 0u32 }
+            let first_tick = if r.cache.len() > 0u64 { r.cache[0u64].state.tick } else { 0u32 }
+            // Compact kept snapshots in place without cloning their `SimState`s; move evicted
+            // snapshots out through the bounded off-frame `RetireBin` (`parallel.rs`, `b1a54a25b`).
+            let kept = 0u64
+            for i in 0u64..r.cache.len() {
+                let at = r.cache[i].state.tick
+                let keep = at > cur || (i == 0u64 && at == first_tick) || (at % every == 0u32) || at > near
+                if keep {
+                    if kept != i { r.cache.swap(kept, i) }
+                    kept += 1u64
+                }
+            }
+            if kept < r.cache.len() {
+                if r.evicted.open && r.evicted.len() < r.evicted.limit {
+                    let drop_batch = Vec.with_capacity<SimState>(r.cache.len() - kept)
+                    for i in kept..r.cache.len() {
+                        let empty = SimState.new(
+                            Arcade.bare(Physics.default(), Terrain.default(), 0.0f32, SdkStore.new("")),
+                            0u32, 0u32, 0u8,
+                        )
+                        drop_batch.push(std.mem.replace(mut r.cache[i].state, move empty))
+                    }
+                    r.cache.truncate(kept)
+                    let _ = r.evicted.submit(move drop_batch)
+                } else {
+                    r.cache.truncate(kept)
+                }
+            }
+            r.cache.push(r.save_snapshot())
+            let pos = r.cache.len() - 1u64
+            while pos > 0u64 && r.cache[pos - 1u64].state.tick > cur {
+                r.cache.swap(pos - 1u64, pos)
+                pos -= 1u64
+            }
+        }
+    }
+    r.profile.finish(next_tick,mut r.state.play.metrics)
+}
+
+/// Enables or disables bounded deferred release of evicted replay snapshots (`parallel.rs::retire`, `b1a54a25b`).
+pub fn Run.set_defer_evictions<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, enable: bool) {
+    if enable {
+        if !r.evicted.open { r.evicted = RetireBin.open_with<Vec<SimState>>(RETIRE_BIN_LIMIT) }
+    } else {
+        r.evicted.close()
+    }
+}
+
+/// Take one batch out of the renderer and give it to the snapshot worker.
+pub fn Run.take_evictions<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> Option<Vec<SimState>> {
+    if r.evicted.items.is_empty() { return .None }
+    let batch = r.evicted.items.pop() catch { _ => return .None }
+    .Some(move batch)
+}
+
+/// The retiring state owns its heap, with no references into the next frame.
+/// Prefer a local drop to exceeding the bounded queue on a busy worker.
+fn Run.retire_state<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move prev: SimState) {
+    if !r.evicted.open || r.evicted.len() >= r.evicted.limit { return }
+    let batch = Vec.with_capacity<SimState>(1u64)
+    batch.push(move prev)
+    let _ = r.evicted.submit(move batch)
+}
+
+/// Number of evicted replay snapshot batches waiting for off-frame release.
+pub fn Run.pending_evictions<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> u64 {
+    r.evicted.len()
+}
+
+/// Releases one queued evicted replay snapshot batch outside the WebGPU frame.
+pub fn Run.release_evicted_batch<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> bool {
+    r.evicted.release_one()
+}
+
+/// Releases all queued evicted replay snapshot batches.
+pub fn Run.release_all_evictions<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> u64 {
+    r.evicted.release_all()
 }
 
 pub fn Run.step_n<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, ticks: u32) -> Result<u32, str> {
@@ -366,11 +1091,11 @@ pub fn Run.step_n<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, ticks: u32)
 
 /// The text of the whole state. The rules and the plugins are asked for theirs here and in no tick.
 pub fn Run.snapshot_json<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> str {
-    r.state.snapshot_json(r.module.snapshot_state_json(), PluginSet.states(r.plugins))
+    r.state.snapshot_json(r.module.snapshot_state_json(), PluginSet.states(r.plugins), r.module.snapshot_is_compiled())
 }
 
 pub fn Run.digest<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> str {
-    r.state.digest(r.module.snapshot_state_json(), PluginSet.states(r.plugins))
+    r.state.digest(r.module.snapshot_state_json(), PluginSet.states(r.plugins), r.module.snapshot_is_compiled())
 }
 
 /// The first 64 bits of the digest
@@ -380,13 +1105,16 @@ pub fn Run.digest_u64<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> u64 {
 
 pub fn Run.save_snapshot<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> RunSnapshot<P> {
     let rules = r.module.snapshot_state_json()
-    let digest = r.state.digest(rules, PluginSet.states(r.plugins))
+    let digest = r.state.digest(rules, PluginSet.states(r.plugins), r.module.snapshot_is_compiled())
+    let state = r.state.clone_state()
+    state.play.metrics = RuntimeMetrics.empty()
     RunSnapshot {
-        state: r.state.clone_state()
-        plugins: PluginSet.copy_without_tables(r.plugins)
+        state: move state
+        plugins: PluginSet.copy_for_checkpoint(r.plugins)
         rules: move rules
         event_count: r.events.len()
         receipt_count: r.receipts.len()
+        applied_interventions: r.applied_interventions
         digest: move digest
     }
 }
@@ -398,8 +1126,10 @@ pub fn Run.restore_snapshot<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, s
     }
     r.module = move restored_mod
     r.state = snap.state.clone_state()
+    r.applied_interventions = snap.applied_interventions
     r.state.play.poses.jumped()
     r.go_back_to(snap.plugins)
+    r.paused_error = .None
     if snap.event_count < r.events.len() {
         let ev = Vec.with_capacity<SimEvent>(snap.event_count)
         for i in 0u64..snap.event_count {
@@ -450,37 +1180,147 @@ pub fn Run.is_broken<M: GameplayModule, P: PluginSet + PluginServices>(r: Run<M,
 pub fn Run.hot_reload<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move new_module: M) -> Result<(), ScriptError> {
     let reloaded = hot_reload_module(r.module.clone_module(), move new_module)?
     r.module = move reloaded
+    r.paused_error = .None
     .Ok(())
 }
 
-/// Seeks deterministically to any tick `<= horizon` using the nearest checkpoint + exact replay.
-pub fn Run.seek<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, target_tick: u32) -> Result<str, str> {
-    if target_tick > r.horizon { return .Err("seek_past_horizon") }
-    if target_tick == r.state.tick { return .Ok(r.digest()) }
-
-    let best_idx: Option<u64> = .None
-    let best_tick: u32 = 0u32
-    for i in 0u64..r.cache.len() {
-        let ct = r.cache[i].state.tick
-        if ct <= target_tick && ct >= best_tick {
-            best_tick = ct
-            best_idx = .Some(i)
+/// Player-visible digest (`origin/main:crates/world/src/run/seen.rs`, kind `seen-1`).
+/// Changes with what a player notices (tick, seed, seat, outcome, active level, module state,
+/// visible poses) and stays stable across internal engine fields so saves replay across versions.
+pub fn Run.seen<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    seen_part(mut h, "seen-1")
+    h.update_u32_le(r.state.tick)
+    h.update_u32_le(r.state.seed)
+    h.update_u32_le(r.state.player.to_u32())
+    // Outcome: null or [tick, winner, reason]
+    let out_jb = JsonBuf.with_capacity(64u64)
+    match r.state.result {
+        .Some(res) => {
+            out_jb.push_raw("[")
+            out_jb.push_u32(res.tick)
+            out_jb.push_raw(",")
+            match res.winner { .Some(w) => out_jb.push_u64(w.to_u64()), .None => out_jb.push_raw("null") }
+            out_jb.push_raw(",")
+            out_jb.push_str(res.reason)
+            out_jb.push_raw("]")
+        }
+        .None => out_jb.push_raw("null")
+    }
+    seen_part(mut h, out_jb.into_str())
+    // Level (currently null when single-level; updated when level runtime is active)
+    seen_part(mut h, r.state.play.seen_level_json())
+    // Game rules state
+    seen_part(mut h, r.module.snapshot_state_json())
+    // Poses (sorted by name in Poses)
+    seen_part(mut h, "poses")
+    let n = r.state.play.poses.len()
+    for i in 0u64..n {
+        if r.state.play.poses.key_at(i) is .Some(id) && r.state.play.poses.val_at_view(i) is .Some(pose) {
+            seen_part(mut h, id.to_owned())
+            for k in 0u64..3u64 { h.update_f32_le(pose.at.translation[k]) }
+            for k in 0u64..4u64 { h.update_f32_le(pose.at.rotation[k]) }
+            for k in 0u64..3u64 { h.update_f32_le(pose.at.scale[k]) }
+            let vb: [u8; 1] = [if pose.visible { 1u8 } else { 0u8 }]
+            h.update(vb)
         }
     }
-    match best_idx {
-        .Some(ci) => {
-            let sn = r.cache[ci].clone_snap()
-            let _ = r.restore_snapshot(sn)?
+    h.finish_hex()
+}
+
+priv fn seen_part(mut h: pe_codec.Blake3Hasher, text: str) {
+    let b: [u8] = text
+    h.update_u64_le(b.len())
+    h.update(b)
+}
+
+/// The tick that `seek` would replay from to reach `tick` (`origin/main:crates/world/src/run.rs::nearest`).
+pub fn Run.nearest<M: GameplayModule, P: PluginSet>(r: Run<M, P>, tick: u32) -> u32 {
+    if r.state.tick <= tick && (r.paused_error is .None) { return r.state.tick }
+    let i = r.cache.len()
+    while i > 0u64 {
+        i -= 1u64
+        if r.cache[i].state.tick <= tick {
+            return r.cache[i].state.tick
         }
-        .None => {
+    }
+    0u32
+}
+
+/// Resets a run back to tick 0 with a new `seed` and `seat`, dropping all recorded inputs,
+/// snapshots, events, receipts, and pending progress (`origin/main:crates/world/src/run.rs::reset`).
+pub fn Run.reset<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, seed: u32, seat: u8) -> Result<(), str> {
+    let st = r.initial.clone_state()
+    st.seed = seed
+    st.player = seat
+    r.initial.seed = seed
+    r.initial.player = seat
+    r.state = move st
+    r.state.play.poses.jumped()
+    r.module.drop_compiled_fork()
+    r.module = r.initial_module.clone_module()
+    r.module.on_reset_seed(seed)
+    let start = PluginSet.duplicate(r.initial_plugins)
+    r.go_back_to(start)
+    r.inputs = Tape.new()
+    r.events.clear()
+    r.events.push(SimEvent.new(0u32, "match.started", ""))
+    r.receipts.clear()
+    r.cache.clear()
+    let _ = r.evicted.release_all()
+    r.horizon = 0u32
+    r.paused_error = .None
+    r.exchange = ProgressExchange.new()
+    .Ok(())
+}
+
+/// Creates a fresh run of the same game at tick 0 with an empty input tape
+/// (`origin/main:crates/world/src/run.rs::fork_empty`).
+pub fn Run.fork_empty<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> Result<Run<M, P>, str> {
+    let plugins = PluginSet.duplicate(r.initial_plugins)
+    let tables = PluginSet.duplicate(r.plugins)
+    PluginSet.move_tables(mut plugins, mut tables)
+    let child = Run.with_plugins(r.initial.clone_state(), r.initial_module.clone_module(), move plugins, "")?
+    child.simulation = r.simulation.clone()
+    child.copy_programs_from(r)
+    child.is_game = r.is_game
+    child.walk = r.walk.duplicate()
+    child.template = r.template()
+    let ccode = Vec.with_capacity<u8>(r.script_code.len())
+    for i in 0u64..r.script_code.len() { ccode.push(r.script_code[i]) }
+    child.script_code = move ccode
+    child.step_budget = r.step_budget
+    child.rewind_program(.None)
+    .Ok(move child)
+}
+
+/// Seeks deterministically to any tick `<= horizon` using the nearest checkpoint + exact replay
+/// (`origin/main:crates/world/src/run.rs::seek`).
+pub fn Run.seek<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, target_tick: u32) -> Result<str, str> {
+    if target_tick > r.horizon { return .Err("seek_past_horizon") }
+    if target_tick == r.state.tick && (r.paused_error is .None) { return .Ok(r.digest()) }
+
+    if r.state.tick > target_tick || !(r.paused_error is .None) {
+        while r.cache.len() > 0u64 && r.cache[r.cache.len() - 1u64].state.tick > target_tick {
+            r.cache.truncate(r.cache.len() - 1u64)
+        }
+        if r.cache.len() > 0u64 {
+            let sn = r.cache[r.cache.len() - 1u64].clone_snap()
+            r.rewind_program(.Some(sn.state.tick))
+            let _ = r.restore_snapshot(sn)?
+        } else {
             r.state = r.initial.clone_state()
+            r.module.drop_compiled_fork()
             r.module = r.initial_module.clone_module()
             let start = PluginSet.duplicate(r.initial_plugins)
             r.go_back_to(start)
             r.events.clear()
             r.events.push(SimEvent.new(0u32, "match.started", ""))
             r.receipts.clear()
+            r.rewind_program(.None)
+            r.cross_program()?
         }
+        r.paused_error = .None
     }
     while r.state.tick < target_tick && (r.state.result is .None) {
         r.step()?
@@ -503,6 +1343,9 @@ pub fn Run.fork<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, tick: u32) ->
     )?
     // It plays the same game
     child.simulation = r.simulation.clone()
+    child.copy_programs_from(r)
+    child.program_epochs.truncate(child.applied_programs)
+    child.truncate_interventions()
     child.state = move forked_state
     child.state.play.poses.jumped()
     child.plugins = PluginSet.duplicate(r.plugins)
@@ -531,25 +1374,76 @@ pub fn Run.fork<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, tick: u32) ->
     .Ok(move child)
 }
 
-pub fn Run.recording<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> Recording {
-    let cmds = Vec.new<Command>()
+/// Full `origin/main`-format `SavedRecording` including both full-state `digest` and
+/// player-visible `seen`, sealed with `origin/main`'s exact BLAKE3 checksum.
+pub fn Run.full_recording<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> SavedRecording {
+    let inputs = Vec.new<Command>()
     for i in 0u64..r.inputs.commands.len() {
-        if r.inputs.commands[i].tick <= r.state.tick {
-            cmds.push(r.inputs.commands[i].clone_cmd())
-        }
+        inputs.push(r.inputs.commands[i].clone_cmd())
     }
-    let rec = Recording {
+    let out = SavedRecording {
+        epochs: r.epoch_stamps()
         version: ENGINE_API
         simulation: r.simulation.clone()
         seed: r.state.seed
         seat: r.state.player
-        inputs: move cmds
+        inputs: move inputs
         ticks: r.state.tick
         digest: r.digest()
+        seen: r.seen()
         integrity: ""
     }
-    rec.seal()
-    rec
+    out.seal()
+    out
+}
+
+/// Byte-for-byte `origin/main` JSON text of the current run's recording.
+pub fn Run.recording_text<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> str {
+    r.full_recording().text()
+}
+
+/// Recording of ticks strictly after `after` up to `r.state.tick` alone (for a journal written
+/// while the game plays). Has no `digest` or `seen` (`origin/main:crates/world/src/run.rs::stretch`).
+pub fn Run.stretch<M: GameplayModule, P: PluginSet>(r: Run<M, P>, after: u32) -> SavedRecording {
+    let inputs = Vec.new<Command>()
+    for i in 0u64..r.inputs.commands.len() {
+        let t = r.inputs.commands[i].tick
+        if t > after && t <= r.state.tick {
+            inputs.push(r.inputs.commands[i].clone_cmd())
+        }
+    }
+    let out = SavedRecording {
+        epochs: r.epoch_stamps()
+        version: ENGINE_API
+        simulation: r.simulation.clone()
+        seed: r.state.seed
+        seat: r.state.player
+        inputs: move inputs
+        ticks: r.state.tick
+        digest: ""
+        seen: ""
+        integrity: ""
+    }
+    out
+}
+
+/// Identifies this run up to its current tick regardless of future inputs.
+pub fn Run.played<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> str {
+    r.full_recording().played(r.state.tick)
+}
+
+/// Whether this run produces exactly `rec` (`origin/main:crates/world/src/run.rs::recorded`).
+/// Older recordings lack `seen`, and journals lack both `digest` and `seen`.
+pub fn Run.recorded<M: GameplayModule, P: PluginSet>(r: Run<M, P>, rec: SavedRecording) -> bool {
+    let now = r.full_recording()
+    if rec.digest.is_empty() { now.digest = "" }
+    if rec.seen.is_empty() { now.seen = "" }
+    if rec.digest.is_empty() || rec.seen.is_empty() { now.seal() }
+    now.equals(rec)
+}
+
+pub fn Run.recording<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> Recording {
+    r.full_recording().to_recording()
 }
 
 pub fn Run.count_events<M: GameplayModule, P: PluginSet>(r: Run<M, P>, kind: str) -> u64 {

@@ -1,0 +1,500 @@
+/// Unit & integration tests for real GPU-backed `view.diagnose` protocol & ingestion,
+/// `view.records`, `view.buffer`, `view.sheet`, `RowKind.Evidence` SQLite persistence
+/// (`audio.render` -> `artifact.read` + `diag_ingest_worker_report` -> cross-process
+/// SQLite reload), browser preview runtime & unpremultiplication, and `export.native`
+/// `.Execute` grant enforcement. Zero CPU software rasterizer!
+namespace engine
+
+priv fn diag_test_open_service(db: SqliteProjectStore) -> EngineService {
+    let svc = EngineService.local(db.root, Project.blank("diag", "Diag"))
+    svc.store = db.store.clone_store()
+    svc
+}
+
+priv fn diag_test_sync_db(mut db: SqliteProjectStore, svc: EngineService) -> Result<(), EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
+    db.store = svc.store.clone_store()
+    db.sync_store()
+}
+
+priv fn diag_test_parse(raw: str) -> Result<std.json.Value, EngineFault> {
+    parse_json_obj(raw)
+}
+
+priv fn diag_test_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+priv fn diag_test_push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 255u16).to_u8())
+    out.push(((v >> 8u16) & 255u16).to_u8())
+}
+
+/// Builds a synthetic lossless GPU worker diagnostic payload (representing real GPU readbacks
+/// written by `psychoengine-player --preview-worker` or `tools/preview.mjs`) for verifying
+/// `diag_ingest_worker_report`, `view.buffer`, `view.records`, `view.sheet`, and SQLite reload.
+priv fn diag_test_make_gpu_payload(w: u32, h: u32, tick: u32) -> (str, Vec<u8>, pe_codec.SortedMap<Vec<u8>>) {
+    let px = w.to_u64() * h.to_u64()
+    // Presented RGBA8 PNG
+    let pres_rgba = Vec.filled<u8>(px * 4u64, 0u8)
+    let ctx_sight = Vec.with_capacity<u8>(px * 16u64)
+    let iso_sight = Vec.with_capacity<u8>(px * 16u64)
+    let ctx_color = Vec.with_capacity<u8>(px * 8u64)
+    let iso_color = Vec.with_capacity<u8>(px * 8u64)
+    let ctx_cost = Vec.with_capacity<u8>(px * 16u64)
+    let iso_cost = Vec.with_capacity<u8>(px * 16u64)
+    let iso_vel = Vec.with_capacity<u8>(px * 8u64)
+    let ctx_vel = Vec.with_capacity<u8>(px * 8u64)
+    let ctx_bounds = Vec.filled<u8>(px * 4u64, 0u8)
+
+    let half_zero = diag_f32_to_f16(0.0f32)
+    let half_one = diag_f32_to_f16(1.0f32)
+    let half_vx = diag_f32_to_f16(if tick > 0u32 { 0.45f32 } else { 0.0f32 })
+    let half_vy = diag_f32_to_f16(if tick > 0u32 { -0.22f32 } else { 0.0f32 })
+    let half_r = diag_f32_to_f16(0.75f32)
+    let half_g = diag_f32_to_f16(0.35f32)
+    let half_b = diag_f32_to_f16(0.18f32)
+
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let idx = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+            let in_flower = x >= 20u32 && x < 44u32 && y >= 12u32 && y < 36u32
+            let in_floor = y >= 32u32
+            let ctx_tag: u32 = if in_flower { 2001u32 } else if in_floor { 2000u32 } else { 0u32 }
+            let ctx_kind: u32 = if ctx_tag != 0u32 { 65u32 } else { 0u32 }
+            let ctx_z: f32 = if in_flower { 3.5f32 } else if in_floor { 6.0f32 } else { 0.0f32 }
+            let ctx_dz: f32 = if ctx_tag != 0u32 { 0.25f32 } else { 0.0f32 }
+
+            pres_rgba[idx] = if in_flower { 220u8 } else if in_floor { 50u8 } else { 20u8 }
+            pres_rgba[idx + 1u64] = if in_flower { 120u8 } else if in_floor { 60u8 } else { 30u8 }
+            pres_rgba[idx + 2u64] = if in_flower { 60u8 } else if in_floor { 75u8 } else { 45u8 }
+            pres_rgba[idx + 3u64] = 255u8
+
+            // Context sight & cost (`front > 0` iff `kind != 0` -> `frontMismatchPixels == 0`)
+            diag_test_push_u32_le(mut ctx_sight, ctx_tag)
+            diag_test_push_u32_le(mut ctx_sight, ctx_kind)
+            diag_test_push_u32_le(mut ctx_sight, std.f32.to_bits(ctx_z))
+            diag_test_push_u32_le(mut ctx_sight, std.f32.to_bits(ctx_dz))
+
+            let r_cnt: u32 = if ctx_kind != 0u32 { 2u32 } else { 0u32 }
+            let f_cnt: u32 = if ctx_kind != 0u32 { 1u32 } else { 0u32 }
+            diag_test_push_u32_le(mut ctx_cost, r_cnt)
+            diag_test_push_u32_le(mut ctx_cost, f_cnt)
+            diag_test_push_u32_le(mut ctx_cost, f_cnt)
+            diag_test_push_u32_le(mut ctx_cost, f_cnt)
+
+            // Context color & velocity
+            if ctx_kind != 0u32 {
+                diag_test_push_u16_le(mut ctx_color, half_r)
+                diag_test_push_u16_le(mut ctx_color, half_g)
+                diag_test_push_u16_le(mut ctx_color, half_b)
+                diag_test_push_u16_le(mut ctx_color, half_one)
+                diag_test_push_u16_le(mut ctx_vel, if in_flower { half_vx } else { half_zero })
+                diag_test_push_u16_le(mut ctx_vel, if in_flower { half_vy } else { half_zero })
+                diag_test_push_u16_le(mut ctx_vel, half_zero)
+                diag_test_push_u16_le(mut ctx_vel, half_one)
+            } else {
+                for _ in 0u64..4u64 { diag_test_push_u16_le(mut ctx_color, half_zero) }
+                for _ in 0u64..4u64 { diag_test_push_u16_le(mut ctx_vel, half_zero) }
+            }
+
+            // Isolated sight, color & velocity (flower only!)
+            if in_flower {
+                diag_test_push_u32_le(mut iso_sight, 2001u32)
+                diag_test_push_u32_le(mut iso_sight, 65u32)
+                diag_test_push_u32_le(mut iso_sight, std.f32.to_bits(3.5f32))
+                diag_test_push_u32_le(mut iso_sight, std.f32.to_bits(0.25f32))
+                diag_test_push_u32_le(mut iso_cost, 1u32)
+                diag_test_push_u32_le(mut iso_cost, 1u32)
+                diag_test_push_u32_le(mut iso_cost, 1u32)
+                diag_test_push_u32_le(mut iso_cost, 1u32)
+                diag_test_push_u16_le(mut iso_color, half_r)
+                diag_test_push_u16_le(mut iso_color, half_g)
+                diag_test_push_u16_le(mut iso_color, half_b)
+                diag_test_push_u16_le(mut iso_color, half_one)
+                diag_test_push_u16_le(mut iso_vel, half_vx)
+                diag_test_push_u16_le(mut iso_vel, half_vy)
+                diag_test_push_u16_le(mut iso_vel, half_zero)
+                diag_test_push_u16_le(mut iso_vel, half_one)
+                if x == 20u32 || x == 43u32 || y == 12u32 || y == 35u32 {
+                    ctx_bounds[idx] = 105u8; ctx_bounds[idx + 1u64] = 239u8; ctx_bounds[idx + 2u64] = 255u8; ctx_bounds[idx + 3u64] = 255u8
+                }
+            } else {
+                for _ in 0u64..4u64 { diag_test_push_u32_le(mut iso_sight, 0u32) }
+                for _ in 0u64..4u64 { diag_test_push_u32_le(mut iso_cost, 0u32) }
+                for _ in 0u64..4u64 { diag_test_push_u16_le(mut iso_color, half_zero) }
+                for _ in 0u64..4u64 { diag_test_push_u16_le(mut iso_vel, half_zero) }
+            }
+        }
+    }
+
+    let pres_png = art.png_encode_rgba(pres_rgba.view_of(), w, h) catch { _ => Vec.new<u8>() }
+    let raw_files = pe_codec.SortedMap.new<Vec<u8>>()
+    let _ = raw_files.insert("context-sight.raw", move ctx_sight)
+    let _ = raw_files.insert("context-color.raw", move ctx_color)
+    let _ = raw_files.insert("context-cost.raw", move ctx_cost)
+    let _ = raw_files.insert("context-velocity.raw", move ctx_vel)
+    let _ = raw_files.insert("context-bounds.raw", move ctx_bounds)
+    let _ = raw_files.insert("isolated-sight.raw", move iso_sight)
+    let _ = raw_files.insert("isolated-color.raw", move iso_color)
+    let _ = raw_files.insert("isolated-cost.raw", move iso_cost)
+    let _ = raw_files.insert("isolated-velocity.raw", move iso_vel)
+
+    let report_json = "{\"verdict\":\"pass\",\"runner\":\"native\",\"profile\":\"standard\",\"build\":\"test-build\",\"browser\":\"native-wgpu/wgpu-metal\",\"adapter\":\"Apple M-series\",\"platform\":\"macos arm64\",\"tick\":${tick},\"metalValidationErrors\":0,\"viewport\":{\"width\":${w},\"height\":${h}},\"camera\":{\"eye\":[1.65,3.35,4.0],\"target\":[0,0.98,0],\"fov\":34},\"subject\":{\"entity\":\"flower\",\"part\":null,\"low\":2001,\"high\":2001,\"cloth\":false},\"labels\":{\"2000\":\"floor\",\"2001\":\"flower\"},\"materialTable\":[],\"frame\":{\"frame\":7,\"tick\":${tick},\"debug\":0,\"exposure\":1.18,\"visuals\":[{\"id\":\"flower\",\"tag\":2001,\"driven\":true,\"world\":[0,1,0],\"parts\":1,\"clips\":[{\"name\":\"bloom\",\"time\":0.5}],\"drawn\":1,\"status\":\"drawn\",\"morphCount\":5,\"morphs\":[{\"node\":\"crown\",\"target\":\"open\",\"weight\":0.5},{\"node\":\"crown\",\"target\":\"petals\",\"weight\":0.5},{\"node\":\"crown\",\"target\":\"lift\",\"weight\":0.5625},{\"node\":\"crown\",\"target\":\"turn\",\"weight\":0.25},{\"node\":\"crown\",\"target\":\"drift\",\"weight\":0.0625}]}]},\"presentation\":{\"frame\":7,\"tick\":${tick},\"width\":${w},\"height\":${h},\"matrix\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],\"inverse\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],\"drawGroups\":{\"static\":{\"calls\":0,\"indexedTriangles\":0,\"instances\":0},\"visual\":{\"calls\":2,\"indexedTriangles\":1536,\"instances\":2}},\"drawDigest\":\"abc123\"},\"replay\":{\"seed\":7,\"seat\":0,\"digest\":\"deadbeef\",\"integrity\":\"cafebabe\",\"scene\":\"main\"},\"pose\":{\"available\":true,\"bounds\":[{\"tag\":2001,\"entity\":\"flower\",\"source\":\"visual\",\"min\":[-0.8,0.6,-0.8],\"max\":[0.8,1.7,0.8],\"size\":[1.6,1.1,1.6],\"drawGroups\":1,\"submittedTriangles\":1536,\"vertexSamples\":768,\"layers\":[],\"groundGap\":{\"metres\":0.6,\"point\":[0,0.6,0],\"ground\":[0,0,0],\"reference\":\"terrain\"}}],\"joints\":[],\"jointCount\":0,\"source\":\"submitted LOD vertices, blend shapes and current skin matrices\"},\"physics\":{\"bodies\":[],\"count\":0},\"navigation\":{\"available\":false},\"overlays\":{\"bounds\":{\"strokes\":14,\"omitted\":0,\"available\":true,\"reason\":null}},\"submissions\":{\"count\":2,\"omitted\":0,\"rows\":[]},\"unchanged\":{\"sameTick\":true,\"digest\":true,\"recording\":true,\"gameCamera\":true,\"sceneCameras\":true,\"sameLevel\":true,\"presentation\":true}}"
+    (report_json, move pres_png, move raw_files)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Cross-Process `RowKind.Evidence` SQLite Persistence (`film_audio.py` Flow)
+// ---------------------------------------------------------------------------
+
+test "evidence_sqlite_persistence_audio_render_and_pin_roundtrip" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } {
+        let root = "/tmp/pe-engine-diag-test-audio"
+        let _ = try std.sys.Fs.remove_tree(root)
+        assert (try std.sys.Fs.make_dir_all("${root}/.engine")).is_ok()
+        assert (try std.sys.Fs.make_dir_all("${root}/scripts")).is_ok()
+        assert write_project_dir(root, Project.blank("audio-persist", "Audio Persist")) is .Ok(_)
+
+        let db1 = match SqliteProjectStore.open(root, .None, "local", .Full) {
+            .Ok(d) => move d
+            .Err(f) => { std.test.assert_eq("open db1", "${f.code}: ${f.message}", ""); return }
+        }
+        let svc1 = diag_test_open_service(db1)
+        let (sess, _) = match svc1.store.open_session("local", .Some("main"), "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) {
+            .Ok(x) => move x
+            .Err(f) => { std.test.assert_eq("open session", "${f.code}: ${f.message}", ""); db1.close(); return }
+        }
+        let sid = sess.id.clone()
+
+        let ren_res = svc1.call("audio.render", "{\"session\":\"${sid}\",\"mix\":{\"samples\":1024,\"events\":[{\"cue\":\"chime\",\"sample\":0}]},\"requestKey\":\"wav-1\"}")
+        let ren_v = match ren_res {
+            .Ok(s) => match diag_test_parse(s) { .Ok(v) => move v, .Err(_) => { assert false; db1.close(); return } }
+            .Err(f) => { std.test.assert_eq("audio.render", "${f.code}: ${f.message}", ""); db1.close(); return }
+        }
+        let ev_id = j_opt_str(value_below(ren_v, ["artifact"]), "id") ?? ""
+        assert ev_id.starts_with("ev_")
+        assert svc1.call("evidence.pin", "{\"session\":\"${sid}\",\"id\":\"${ev_id}\",\"pinned\":true,\"requestKey\":\"pin-1\"}") is .Ok(_)
+
+        assert diag_test_sync_db(mut db1, svc1) is .Ok(_)
+        db1.close()
+
+        let db2 = match SqliteProjectStore.open(root, .None, "local", .Full) {
+            .Ok(d) => move d
+            .Err(f) => { std.test.assert_eq("open db2", "${f.code}: ${f.message}", ""); return }
+        }
+        let svc2 = diag_test_open_service(db2)
+        assert svc2.evidence.descriptors.len() == 0u64
+
+        let read_res = svc2.call("artifact.read", "{\"session\":\"${sid}\",\"id\":\"${ev_id}\"}")
+        let read_v = match read_res {
+            .Ok(s) => match diag_test_parse(s) { .Ok(v) => move v, .Err(_) => { assert false; db2.close(); return } }
+            .Err(f) => { std.test.assert_eq("artifact.read after reopen", "${f.code}: ${f.message}", ""); db2.close(); return }
+        }
+        assert j_opt_str(read_v, "encoding") == .Some("base64")
+        let b64 = j_opt_str(read_v, "data") ?? ""
+        let wav_bytes = match (try pe_codec.base64_decode(b64)) {
+            .Ok(b) => move b
+            .Err(_) => { assert false; db2.close(); return }
+        }
+        assert wav_bytes.len() == 44u64 + 1024u64 * 4u64
+        assert std.text.from_utf8_lossy(wav_bytes.view_of()[0u64..4u64]) == "RIFF"
+        assert std.text.from_utf8_lossy(wav_bytes.view_of()[8u64..12u64]) == "WAVE"
+
+        let list_res = svc2.call("artifact.list", "{\"session\":\"${sid}\"}")
+        let list_v = match list_res {
+            .Ok(s) => match diag_test_parse(s) { .Ok(v) => move v, .Err(_) => { assert false; db2.close(); return } }
+            .Err(f) => { std.test.assert_eq("artifact.list", "${f.code}: ${f.message}", ""); db2.close(); return }
+        }
+        let found_pinned = false
+        if list_v.get_view("rows") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                if j_opt_str(items[i], "id") == .Some(ev_id.clone()) && j_opt_bool(items[i], "pinned", false) {
+                    found_pinned = true
+                }
+            }
+        }
+        assert found_pinned
+        db2.close()
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. GPU Worker Report Ingestion -> `view.records` + `view.buffer` + `view.sheet`
+//    + Cross-Process SQLite Reload
+// ---------------------------------------------------------------------------
+
+test "view_diagnose_gpu_ingest_records_buffer_sheet_and_sqlite_reopen" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } {
+        let root = "/tmp/pe-engine-diag-test-ingest"
+        let _ = try std.sys.Fs.remove_tree(root)
+        assert (try std.sys.Fs.make_dir_all("${root}/.engine")).is_ok()
+        assert (try std.sys.Fs.make_dir_all("${root}/scripts")).is_ok()
+        assert write_project_dir(root, Project.blank("ingest", "Ingest")) is .Ok(_)
+
+        let db1 = match SqliteProjectStore.open(root, .None, "local", .Full) {
+            .Ok(d) => move d
+            .Err(f) => { std.test.assert_eq("open db1", "${f.code}: ${f.message}", ""); return }
+        }
+        let svc1 = diag_test_open_service(db1)
+        let (sess, _) = match svc1.store.open_session("local", .Some("main"), "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) {
+            .Ok(x) => move x
+            .Err(f) => { std.test.assert_eq("open session", "${f.code}: ${f.message}", ""); db1.close(); return }
+        }
+        let sid = sess.id.clone()
+        let rev = match svc1.store.branch_head("main") {
+            .Ok(r) => r
+            .Err(f) => { std.test.assert_eq("branch head", "${f.code}: ${f.message}", ""); db1.close(); return }
+        }
+
+        let args_str = "{\"session\":\"${sid}\",\"entity\":\"flower\",\"width\":64,\"height\":64,\"tick\":30,\"warmup\":5,\"passes\":[\"color\",\"velocity\",\"cost\"],\"overlays\":[\"bounds\"]}"
+        let args = match diag_test_parse(args_str) { .Ok(v) => move v, .Err(_) => { assert false; db1.close(); return } }
+        let req = match validate_view_diagnose_request(svc1, sid, args) {
+            .Ok(r) => move r
+            .Err(f) => { std.test.assert_eq("validate", "${f.code}: ${f.message}", ""); db1.close(); return }
+        }
+
+        let (rep_json, pres_png, raw_files) = diag_test_make_gpu_payload(64u32, 64u32, 30u32)
+        let ingested = match diag_ingest_worker_report(mut svc1, rev, req, args, rep_json, pres_png.view_of(), raw_files) {
+            .Ok(s) => s
+            .Err(f) => { std.test.assert_eq("ingest: ${f.code}: ${f.message}", "${f.code}: ${f.message}", ""); db1.close(); return }
+        }
+        let data = match diag_test_parse(ingested) { .Ok(v) => move v, .Err(_) => { assert false; db1.close(); return } }
+
+        std.test.assert_eq("verdict", j_opt_str(data, "verdict") ?? "", "pass")
+        assert j_opt_bool(value_below(data, ["summary"]), "unchanged", false)
+        assert (match j_opt_u64(value_below(data, ["measurements", "context", "cost"]), "frontMismatchPixels", 99u64) { .Ok(v) => v, .Err(_) => 99u64 }) == 0u64
+        assert (match j_opt_u64(value_below(data, ["visibility"]), "projected", 0u64) { .Ok(v) => v, .Err(_) => 0u64 }) == 24u64 * 24u64
+        assert (match j_opt_u64(value_below(data, ["visibility"]), "depthConflicts", 99u64) { .Ok(v) => v, .Err(_) => 99u64 }) == 0u64
+
+        let ev_id = j_opt_str(data, "evidence") ?? ""
+        let vel_id = j_opt_str(value_below(data, ["buffers", "isolated"]), "velocity") ?? ""
+        let col_id = j_opt_str(value_below(data, ["buffers", "context"]), "color") ?? ""
+        assert ev_id.starts_with("ev_") && vel_id.starts_with("ev_") && col_id.starts_with("ev_")
+
+        // `view.records` on `visuals` & `bounds` + cursor_expired check
+        let vis_raw = match svc1.call("view.records", "{\"session\":\"${sid}\",\"evidence\":\"${ev_id}\",\"table\":\"visuals\",\"query\":\"flower\"}") {
+            .Ok(s) => s
+            .Err(f) => { std.test.assert_eq("view.records visuals", "${f.code}: ${f.message}", ""); db1.close(); return }
+        }
+        let vis_v = match diag_test_parse(vis_raw) { .Ok(v) => move v, .Err(_) => { assert false; db1.close(); return } }
+        let .Some(.List { items: vis_rows }) = vis_v.get_view("rows") else { assert false; db1.close(); return }
+        assert vis_rows.len() == 1u64
+        assert (match j_opt_u64(vis_rows[0u64], "morphCount", 0u64) { .Ok(v) => v, .Err(_) => 0u64 }) == 5u64
+
+        let bnd_raw = match svc1.call("view.records", "{\"session\":\"${sid}\",\"evidence\":\"${ev_id}\",\"table\":\"bounds\",\"query\":\"flower\"}") {
+            .Ok(s) => s
+            .Err(f) => { std.test.assert_eq("view.records bounds", "${f.code}: ${f.message}", ""); db1.close(); return }
+        }
+        let bnd_v = match diag_test_parse(bnd_raw) { .Ok(v) => move v, .Err(_) => { assert false; db1.close(); return } }
+        let .Some(.List { items: bnd_rows }) = bnd_v.get_view("rows") else { assert false; db1.close(); return }
+        assert bnd_rows.len() == 1u64
+        assert (match j_opt_u64(bnd_rows[0u64], "submittedTriangles", 0u64) { .Ok(v) => v, .Err(_) => 0u64 }) == 1536u64
+
+        let lbl_raw = match svc1.call("view.records", "{\"session\":\"${sid}\",\"evidence\":\"${ev_id}\",\"table\":\"labels\",\"limit\":1}") {
+            .Ok(s) => s
+            .Err(f) => { std.test.assert_eq("view.records labels", "${f.code}: ${f.message}", ""); db1.close(); return }
+        }
+        let lbl_v = match diag_test_parse(lbl_raw) { .Ok(v) => move v, .Err(_) => { assert false; db1.close(); return } }
+        if j_opt_str(lbl_v, "cursor") is .Some(rcur) {
+            match svc1.call("view.records", "{\"session\":\"${sid}\",\"evidence\":\"${ev_id}\",\"table\":\"visuals\",\"limit\":1,\"cursor\":\"${rcur}\"}") {
+                .Err(f) => assert f.code == "cursor_expired"
+                .Ok(_) => assert false
+            }
+        }
+
+        // `view.buffer`: covered velocity stats, point query, region + samples pagination + cursor_expired
+        let vel_raw = match svc1.call("view.buffer", "{\"session\":\"${sid}\",\"artifact\":\"${vel_id}\",\"selection\":\"covered\"}") {
+            .Ok(s) => s
+            .Err(f) => { std.test.assert_eq("view.buffer vel", "${f.code}: ${f.message}", ""); db1.close(); return }
+        }
+        let vel_v = match diag_test_parse(vel_raw) { .Ok(v) => move v, .Err(_) => { assert false; db1.close(); return } }
+        let xp_max = j_opt_f64(value_below(vel_v, ["stats", "xPixels"]), "max", 0.0)
+        assert xp_max > 0.4
+
+        assert svc1.call("view.buffer", "{\"session\":\"${sid}\",\"artifact\":\"${col_id}\",\"points\":[[32,24]]}") is .Ok(_)
+        let reg_raw = match svc1.call("view.buffer", "{\"session\":\"${sid}\",\"artifact\":\"${col_id}\",\"region\":[20,12,16,16],\"samples\":true,\"limit\":4}") {
+            .Ok(s) => s
+            .Err(f) => { std.test.assert_eq("view.buffer region", "${f.code}: ${f.message}", ""); db1.close(); return }
+        }
+        let reg_v = match diag_test_parse(reg_raw) { .Ok(v) => move v, .Err(_) => { assert false; db1.close(); return } }
+        let cur = j_opt_str(reg_v, "cursor") ?? ""
+        assert !cur.is_empty()
+        assert svc1.call("view.buffer", "{\"session\":\"${sid}\",\"artifact\":\"${col_id}\",\"region\":[20,12,16,16],\"samples\":true,\"limit\":4,\"cursor\":\"${cur}\"}") is .Ok(_)
+        match svc1.call("view.buffer", "{\"session\":\"${sid}\",\"artifact\":\"${col_id}\",\"region\":[0,0,16,16],\"samples\":true,\"limit\":4,\"cursor\":\"${cur}\"}") {
+            .Err(f) => assert f.code == "cursor_expired"
+            .Ok(_) => assert false
+        }
+
+        // `view.sheet` contact sheet assembly from retained PNG captures
+        let caps = value_below(data, ["captures"])
+        let c_pres = j_opt_str(caps, "presented") ?? ""
+        let c_vel = j_opt_str(caps, "isolated-velocity") ?? ""
+        let c_bnd = j_opt_str(caps, "context-bounds") ?? ""
+        let sh_raw = match svc1.call("view.sheet", "{\"session\":\"${sid}\",\"tiles\":[{\"artifact\":\"${c_pres}\",\"label\":\"presented\"},{\"artifact\":\"${c_vel}\",\"label\":\"velocity\"},{\"artifact\":\"${c_bnd}\",\"label\":\"bounds\"}],\"columns\":3,\"tileWidth\":128,\"requestKey\":\"sheet-1\"}") {
+            .Ok(s) => s
+            .Err(f) => { std.test.assert_eq("view.sheet", "${f.code}: ${f.message}", ""); db1.close(); return }
+        }
+        let sh_v = match diag_test_parse(sh_raw) { .Ok(v) => move v, .Err(_) => { assert false; db1.close(); return } }
+        let sheet_img_id = j_opt_str(sh_v, "image") ?? ""
+        assert sheet_img_id.starts_with("ev_")
+
+        // Sync to SQLite, reopen in fresh service, and verify cross-process `view.records`, `view.buffer`, `artifact.read`
+        assert diag_test_sync_db(mut db1, svc1) is .Ok(_)
+        db1.close()
+
+        let db2 = match SqliteProjectStore.open(root, .None, "local", .Full) {
+            .Ok(d) => move d
+            .Err(f) => { std.test.assert_eq("open db2", "${f.code}: ${f.message}", ""); return }
+        }
+        let svc2 = diag_test_open_service(db2)
+        assert svc2.evidence.descriptors.len() == 0u64
+        assert svc2.call("view.records", "{\"session\":\"${sid}\",\"evidence\":\"${ev_id}\",\"table\":\"visuals\",\"query\":\"flower\"}") is .Ok(_)
+        assert svc2.call("view.buffer", "{\"session\":\"${sid}\",\"artifact\":\"${vel_id}\",\"selection\":\"covered\"}") is .Ok(_)
+        let sh_read = match svc2.call("artifact.read", "{\"session\":\"${sid}\",\"id\":\"${sheet_img_id}\",\"offset\":0,\"bytes\":262144}") {
+            .Ok(s) => s
+            .Err(f) => { std.test.assert_eq("artifact.read sheet", "${f.code}: ${f.message}", ""); db2.close(); return }
+        }
+        let sh_rv = match diag_test_parse(sh_read) { .Ok(v) => move v, .Err(_) => { assert false; db2.close(); return } }
+        let b64 = j_opt_str(sh_rv, "data") ?? ""
+        let png_bytes = match (try pe_codec.base64_decode(b64)) { .Ok(b) => move b, .Err(_) => { assert false; db2.close(); return } }
+        match (try art.png_decode_rgba(png_bytes.view_of())) {
+            .Ok(img) => assert img.width >= 384u32 && img.height >= 128u32
+            .Err(_) => assert false
+        }
+
+        db2.close()
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `f16` Codec, Request Budget / Horizon Validation, and Zero CPU Fallback
+// ---------------------------------------------------------------------------
+
+test "view_diagnose_validation_f16_codec_and_retired_cpu_rasterizer" {
+    let samples: [f32; 6] = [0.0f32, 1.0f32, -0.25f32, 0.5625f32, -12.5f32, 65504.0f32]
+    for i in 0u64..samples.len() {
+        let h = diag_f32_to_f16(samples[i])
+        let back = diag_f16_to_f32(h)
+        assert std.f32.abs(back - samples[i]) < 1.0e-3f32
+    }
+
+    let svc = EngineService.local("/tmp/pe-engine-diag-val", Project.blank("val", "Val"))
+    let (sess, _) = match svc.store.open_session("local", .Some("main"), "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) {
+        .Ok(x) => move x
+        .Err(_) => { assert false; return }
+    }
+    let sid = sess.id.clone()
+    let rev = match svc.store.branch_head("main") { .Ok(r) => r, .Err(_) => { assert false; return } }
+
+    // Budget rejection (`4096x4096` with many passes + `isolate: true` exceeds 1024 MiB diagnostic readback budget)
+    match svc.call("view.diagnose", "{\"session\":\"${sid}\",\"width\":4096,\"height\":4096,\"entity\":\"flower\",\"isolate\":true,\"passes\":[\"color\",\"albedo\",\"normals\",\"material\",\"direct\",\"indirect\",\"specular\",\"shadow\",\"fog\",\"emission\",\"velocity\",\"uv\",\"position\"]}") {
+        .Err(f) => assert f.code == "invalid_request" && f.message.contains("budget")
+        .Ok(_) => assert false
+    }
+    // `isolate: true` without `entity` rejected
+    match svc.call("view.diagnose", "{\"session\":\"${sid}\",\"isolate\":true}") {
+        .Err(f) => assert f.code == "invalid_request"
+        .Ok(_) => assert false
+    }
+    // Unknown backend rejected
+    match svc.call("view.diagnose", "{\"session\":\"${sid}\",\"backend\":\"cpu\"}") {
+        .Err(f) => assert f.code == "invalid_request"
+        .Ok(_) => assert false
+    }
+    // Horizon check on a run at tick 0
+    let run_id = match svc.call("run.start", "{\"session\":\"${sid}\",\"revision\":\"${rev}\",\"requestKey\":\"s0\"}") {
+        .Ok(s) => match diag_test_parse(s) { .Ok(v) => j_opt_str(v, "run") ?? "", .Err(_) => "" }
+        .Err(_) => ""
+    }
+    assert !run_id.is_empty()
+    match svc.call("view.diagnose", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"tick\":5}") {
+        .Err(f) => assert f.code == "invalid_request" && f.message.contains("horizon")
+        .Ok(_) => assert false
+    }
+    // Valid `view.diagnose` without GPU preview host MUST fail honestly (zero CPU rasterizer fallback!)
+    match svc.call("view.diagnose", "{\"session\":\"${sid}\",\"width\":128,\"height\":96,\"passes\":[\"color\"]}") {
+        .Err(f) => assert f.code == "preview_unavailable"
+        .Ok(_) => assert false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Browser Preview Runtime Discovery, Unpremultiplication, and `export.native` Grant
+// ---------------------------------------------------------------------------
+
+test "browser_preview_runtime_unpremultiply_and_export_native_execute_grant" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe.ffi.codecs.CodecsRaw } {
+        let premul: [u8; 8] = [128u8, 64u8, 0u8, 128u8, 0u8, 0u8, 0u8, 0u8]
+        let png = match browser_unpremultiply_rgba_to_png(premul, 2u32, 1u32) {
+            .Ok(b) => move b
+            .Err(f) => { std.test.assert_eq("unpremul png", "${f.code}: ${f.message}", ""); return }
+        }
+        match (try art.png_decode_rgba(png.view_of())) {
+            .Ok(img) => {
+                assert img.width == 2u32 && img.height == 1u32 && img.rgba.len() == 8u64
+                assert img.rgba[0u64] >= 254u8
+                assert img.rgba[1u64] >= 126u8 && img.rgba[1u64] <= 129u8
+                assert img.rgba[2u64] == 0u8
+                assert img.rgba[3u64] == 128u8
+                assert img.rgba[4u64] == 0u8 && img.rgba[7u64] == 0u8
+            }
+            .Err(_) => assert false
+        }
+
+        if discover_browser_preview_runtime(".") is .Some(rt) {
+            assert rt.preview_mjs.ends_with("tools/preview.mjs")
+            assert !rt.node_bin.is_empty()
+            assert !rt.chromium_bin.is_empty()
+        }
+
+        let grants = pe_plugin.GrantSet.empty().with(.Read).with(.Execute)
+        let svc = EngineService.with_actor_and_grants("local", grants, "/tmp/pe-engine-grant-test", Project.blank("grant", "Grant"))
+        let (sess, _) = match svc.store.open_session("local", .Some("main"), "main", grants, grants) {
+            .Ok(x) => move x
+            .Err(_) => { assert false; return }
+        }
+        let sid = sess.id.clone()
+        match svc.export_native_with_host("{\"session\":\"${sid}\",\"target\":\"invalid-os\"}") {
+            .Err(f) => assert f.code != "capability_denied"
+            .Ok(_) => assert true
+        }
+    }
+}
+
+test "evidence identities match main and pages bind the selected rows" {
+    let es = EvidenceStore.new()
+    // Computed with the release serde_json and world::fingerprint on origin/main.
+    let .Ok(first) = es.retain("rev1", "application/json", std.bytes.of_str(r#"{"x":10}"#), r#"{"z":0, "camera":"start", "tick":40}"#) else { assert false; return }
+    assert first.id == "ev_6f3037d29be74afa62bbe5a7079d96de"
+    let .Ok(again) = es.retain("rev2", "application/json", std.bytes.of_str(r#"{"x":10}"#), r#"{"z":0,"camera":"start","tick":40}"#) else { assert false; return }
+    assert again.id == first.id && again.revision == "rev1"
+    let .Ok(newer) = es.retain("rev2", "application/json", std.bytes.of_str("[]"), "{}") else { assert false; return }
+    let .Ok(selected) = es.list_for_revision(.Some("application/json"), .Some("rev1"), 25u64, .None) else { assert false; return }
+    assert selected.contains(first.id) && !selected.contains(newer.id)
+    let .Ok(_) = es.pin(first.id, true) else { assert false; return }
+    let .Ok(doc) = es.read_artifact_json(first.id, .None, .None) else { assert false; return }
+    assert doc.contains("\"revision\":\"rev1\"") && doc.contains("\"pinned\":true") && doc.contains("\"camera\":\"start\"")
+    assert doc.contains("\"data\":{\"x\":10}") && doc.contains("\"retained\":\"local until explicitly removed\"")
+    let .Ok(segment) = es.read_artifact_json(first.id, .Some(0u64), .Some(2u64)) else { assert false; return }
+    assert segment.contains("\"next\":2") && segment.contains("\"encoding\":\"base64\"") && segment.contains("\"revision\":\"rev1\"")
+    assert es.read_artifact_json(first.id, .Some(9u64), .None) is .Err(_)
+}
+
+test "a clip takes exactly one view and honors the recording and tick bounds" {
+    let shot = object_value(r#"{"frames":2,"fps":30,"views":[{"eye":[0,60,0.1],"target":[0,0,0],"fov":50}]}"#)
+    let .Ok(clip) = RenderCaptureSettings.parse("render.capture", shot, .None) else { assert false; return }
+    assert clip.clip_format == "webm" && clip.frames == 2u32 && clip.views_count == 1u32
+    assert clip.views_json.contains("\"eye\":[0,60,0.1]")
+    for bad in [
+        r#"{"frames":2,"views":[{},{}]}"#, r#"{"frames":2,"views":[]}"#,
+        r#"{"frames":2,"views":[{}],"camera":"camera"}"#,
+        r#"{"frames":2,"fps":30,"recording":{"ticks":1}}"#, r#"{"frames":2,"tick":2147483646}"#,
+        r#"{"tick":4294967296}"#, r#"{"resolution":[4294968320,1080]}"#,
+        r#"{"frames":2,"format":"mp4","resolution":[321,180]}"#
+    ] { assert RenderCaptureSettings.parse("render.capture", object_value(bad), .None) is .Err(_) }
+}

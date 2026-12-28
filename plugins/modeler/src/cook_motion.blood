@@ -1,0 +1,175 @@
+/// The player and portable glTF share one hierarchy and sampled channels.
+/// Bind matrices live in model space. A bound part carried by a clip needs
+/// its bones below the carrier, with the rest offset removed again.
+namespace pe_modeler
+
+priv struct RecipeMotion {
+    rig: world.Rig
+    keys: Vec<world.RigKey>
+    skins: Vec<Option<u64>>
+}
+
+priv fn motion_xyz(v: DVec3) -> [f32; 3] { [v.x.to_f32(), v.y.to_f32(), v.z.to_f32()] }
+
+priv fn motion_node(name: str, parent: Option<u64>, at: DVec3) -> world.RigNode {
+    world.RigNode {
+        name: name.clone()
+        parent
+        rest: world.BoneTrs {
+            translation: motion_xyz(at)
+            rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            scale: [1.0f32; 3]
+        }
+        matrix: .None
+    }
+}
+
+/// Equal translation tracks can share bones even when they start at different pivots.
+/// A turn or stretch must take place about the actual pivot.
+priv fn motion_paths(model: kernel.Model) -> Vec<str> {
+    let paths = Vec.new<str>()
+    for i in 0..model.parts.len() {
+        let part = model.parts[i]
+        let path = if part.parent is .Some(up) { paths[up].clone() } else { "" }
+        for j in 0..model.clips.len() {
+            for track in model.clips[j].tracks {
+                if track.target != kernel.Target.Part(i) { continue }
+                path.push("/$j:")
+                for k in track.keys {
+                    if k.rotation != kernel.Quat.IDENTITY || k.scale != DVec3.ONE {
+                        path.push("turn$i")
+                        break
+                    }
+                    let shift = k.translation - part.origin
+                    let rounded = |x:f64| -> f64 { kernel.round(x * 1.0e9) / 1.0e9 + 0.0 }
+                    path.push(std.json.encode([k.time, rounded(shift.x), rounded(shift.y), rounded(shift.z)]))
+                }
+            }
+        }
+        paths.push(move path)
+    }
+    paths
+}
+
+priv fn motion_skins(mut out:RecipeMotion, model:kernel.Model, sk:kernel.Skeleton) {
+    if sk.bones.is_empty() {return}
+    let paths = motion_paths(model)
+    let carriers = Vec.new<Option<u64>>()
+    let ways = Vec.new<str>()
+    let world_rest = model.rest()
+    let roots = 0u64
+    for bone in sk.bones { if bone.parent is .None { roots += 1 } }
+    for stationary in [true, false] {
+        for i in 0..model.parts.len() {
+            if !sk.weights.contains(i) || paths[i].is_empty() != stationary {continue}
+            let slot = for j in 0..ways.len() { if ways[j] == paths[i] { break j } } else { ways.len() }
+            if slot == ways.len() {
+                carriers.push(if stationary { .None } else { .Some(i) })
+                ways.push(paths[i].clone())
+            }
+            out.skins[i] = .Some(slot)
+        }
+    }
+    // Even a skeleton without a mesh can carry sockets and animation.
+    if carriers.is_empty() { carriers.push(.None) }
+    for slot in 0..carriers.len() {
+        let above: Option<u64> = .None
+        let prefix = ""
+        if carriers[slot] is .Some(i) {
+            above = .Some(out.rig.nodes.len())
+            if slot > 0 { prefix = "${model.parts[i].name}." }
+            out.rig.nodes.push(motion_node("${model.parts[i].name}.skeleton", .Some(i), -world_rest[i].translation))
+        } else if roots > 1 {
+            above = .Some(out.rig.nodes.len())
+            out.rig.nodes.push(motion_node("skeleton", .None, DVec3.ZERO))
+        }
+        let first = out.rig.nodes.len()
+        let skin = world.RigSkin { joints: [], inverse: [] }
+        for b in sk.bones {
+            let rest = if b.parent is .Some(up) { b.head - sk.bones[up].head } else { b.head }
+            let parent:Option<u64> = if b.parent is .Some(up) { .Some(first + up) } else { above }
+            let name = "${prefix}${b.name}"
+            if slot > 0 { while out.rig.node(name) is .Some(_) { name.push("_") } }
+            skin.joints.push(out.rig.nodes.len())
+            out.rig.nodes.push(motion_node(name, parent, rest))
+            skin.inverse.push(pe_math.Mat4.from_translation(pe_math.Vec3.from_array(motion_xyz(-b.head))))
+        }
+        // The bone lists are also used to address unbound bone animation.
+        out.rig.skins.push(move skin)
+    }
+}
+
+priv fn motion_clip(mut out:RecipeMotion, clip:kernel.Clip) {
+    if clip.name.is_empty() { return }
+    let channels = Vec.new<world.RigChannel>()
+    let length = kernel.max(clip.seconds,0.0).to_f32()
+    for ti in 0..clip.tracks.len() {
+        let track = clip.tracks[ti]
+        if track.keys.is_empty() { continue }
+        let nodes = Vec.new<u64>()
+        match track.target {
+            .Part(i) => if i < out.rig.nodes.len() { nodes.push(i) }
+            .Bone(i) => for skin in out.rig.skins { if i < skin.joints.len() { nodes.push(skin.joints[i]) } }
+        }
+        if nodes.is_empty() { continue }
+        let rest = out.rig.nodes[nodes[0]].rest.translation
+        let moves = false
+        let turns = false
+        let grows = false
+        let samples = track.keys.clone()
+        let end = samples[samples.len()-1]
+        if end.time < clip.seconds {
+            let held = end
+            held.time = clip.seconds
+            samples.push(held)
+        }
+        let times = Vec.new<f32>()
+        let previous = kernel.Quat.IDENTITY
+        for k in 0..samples.len() {
+            let key = samples[k]
+            if motion_xyz(key.translation) != rest {moves = true}
+            if key.rotation.angle_between(kernel.Quat.IDENTITY) >= 1.0e-9 {turns = true}
+            if kernel.distance(key.scale,DVec3.ONE) >= 1.0e-9 {grows = true}
+            let q = if key.rotation.dot(key.rotation) > 1.0e-20 { key.rotation.normalize() } else {kernel.Quat.IDENTITY}
+            previous = if q.dot(previous) < 0.0 {q.scale(-1.0)} else {q}
+            samples[k].rotation = previous
+            let time = pe_math.f32_max(0.0f32,key.time.to_f32())
+            if k > 0 && time <= times[k - 1] {
+                // Keep both samples of a step and satisfy strict glTF ordering.
+                time = std.f32.from_bits(times[k - 1].to_bits() + 1u32)
+            }
+            length = pe_math.f32_max(length,time)
+            times.push(time)
+        }
+        if !moves && !turns && !grows && channels.is_empty() && ti+1 == clip.tracks.len() {moves = true}
+        for component in 0..3 {
+            if !(if component == 0 {moves} else if component == 1 {turns} else {grows}) { continue }
+            let path: world.RigPath = if component == 0 { .Translation } else if component == 1 { .Rotation } else { .Scale }
+            let first = out.keys.len()
+            for k in 0..samples.len() {
+                let key = samples[k]
+                let q = key.rotation
+                let v = if component == 0 {key.translation} else {key.scale}
+                let value = if component == 1 {
+                    [q.x.to_f32(), q.y.to_f32(), q.z.to_f32(), q.w.to_f32()]
+                } else { [v.x.to_f32(), v.y.to_f32(), v.z.to_f32(), 0.0f32] }
+                out.keys.push(world.RigKey {time:times[k], value})
+            }
+            for node in nodes {
+                channels.push(world.RigChannel {node,path,curve:.Linear,first,count:samples.len()})
+            }
+        }
+    }
+    if !channels.is_empty() { out.rig.clips.push(world.RigClip{name:clip.name.clone(),length,channels:move channels}) }
+}
+
+priv fn recipe_motion(model:kernel.Model) -> RecipeMotion {
+    let out = RecipeMotion {rig:world.Rig.none(),keys:[],skins:[]}
+    for part in model.parts {
+        out.rig.nodes.push(motion_node(part.name,part.parent,part.origin))
+        out.skins.push(.None)
+    }
+    if model.skeleton is .Some(sk) {motion_skins(mut out,model,sk)}
+    for clip in model.clips {motion_clip(mut out,clip)}
+    out
+}

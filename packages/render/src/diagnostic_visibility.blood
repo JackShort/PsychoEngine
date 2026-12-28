@@ -1,0 +1,76 @@
+/// A hybrid cut writes hardware commands and a queue of software clusters.
+/// Reuse the latter as a vertex stream when inspecting the committed frame.
+/// Copying just its count into indirect arguments keeps readback asynchronous.
+namespace pe_render
+
+@pod
+@repr(C, nopad)
+priv struct DiagDraws {
+    faces: [u32; 4]
+    lines: [u32; 4]
+}
+
+@derive(Copy)
+struct DiagnosticVisibility {
+    queue: pe_gpu_abi.Buffer
+    indices: pe_gpu_abi.Buffer
+    args: pe_gpu_abi.Buffer
+}
+
+@derive(Copy)
+struct DiagnosticReplay {
+    pipe: Option<pe_gpu_abi.RenderPipeline> = .None
+    group: Option<pe_gpu_abi.BindGroup> = .None
+}
+
+fn Painter.diagnostic_visibility(
+    t: Painter, mut k: Keeper, mut batch: GpuDiagBatch, mut e: pe_gpu_abi.CommandEncoder,
+) -> Option<DiagnosticVisibility> fails { KeepError, pe_gpu_abi.AbiError } {
+    if !t.visibility_drawn || t.scene.is_empty() || t.scene[0u64].cuts.is_empty() { return .None }
+    let queue = t.scene[0u64].cuts[0u64].cut.sw_queue
+    let draws: Vec<DiagDraws> = [DiagDraws {
+        faces: [3u32 * SW_MAX_TRIS, 0u32, 0u32, 0u32]
+        lines: [6u32 * SW_MAX_TRIS, 0u32, 0u32, 0u32]
+    }]
+    let args = k.filled(.Rest, "diagnostic cluster commands", gpu.BUF_INDIRECT, std.pod.vec_as_bytes<DiagDraws>(draws))?
+    batch.buffers.push(args)
+    e.copy_buffer_to_buffer(queue, 12u32, args, 4u32, 4u32)
+    e.copy_buffer_to_buffer(queue, 12u32, args, 20u32, 4u32)
+    .Some(DiagnosticVisibility { queue, indices: t.scene[0u64].geometry.indices, args })
+}
+
+fn DiagnosticReplay.bind(
+    mut d: DiagnosticReplay, cut: Option<DiagnosticVisibility>, mut k: Keeper, mut batch: GpuDiagBatch,
+    module: pe_gpu_abi.ShaderModule, fragment: str, format: u32, depth: bool,
+    absent: Option<u32>, mut entries: Vec<pe_gpu_abi.BindGroupEntry>, lines: bool = false,
+) fails { pe_gpu_abi.AbiError } {
+    let .Some(sw) = cut else { return }
+    let layout: Vec<pe_gpu_abi.VertexLayout> = [pe_gpu_abi.VertexLayout {
+        stride: 16u32
+        step: pe_gpu_abi.STEP_INSTANCE
+        attributes: [attribute(pe_gpu_abi.ATTR_UINT32X4, 0u32, 6u32)]
+    }]
+    if d.pipe is .None {
+        let pipe = diag_make_pipeline(mut k.dev, module,
+            if lines { "diagnostic_cluster_line" } else { "diagnostic_cluster" },
+            fragment, format, depth, if lines { pe_gpu_abi.LINES } else { pe_gpu_abi.TRIANGLES },
+            absent, move layout, .None)?
+        batch.leases.push(pipe.lease)
+        d.pipe = .Some(pipe)
+    }
+    let .Some(pipe) = d.pipe else { return }
+    entries.push(whole(27u32, sw.indices))
+    let group = drawing(mut k.dev, pipe, 0u32, entries.view_of())?
+    batch.leases.push(group.lease)
+    d.group = .Some(group)
+}
+
+fn DiagnosticReplay.draw(d: DiagnosticReplay, mut e: pe_gpu_abi.CommandEncoder, cut: Option<DiagnosticVisibility>, lines: bool = false) {
+    let .Some(sw) = cut else { return }
+    let .Some(pipe) = d.pipe else { return }
+    let .Some(group) = d.group else { return }
+    e.set_render_pipeline(pipe)
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, [])
+    e.set_vertex_buffer(0u32, sw.queue, 16u32, 0u32)
+    e.draw_indirect(sw.args, if lines { 16u32 } else { 0u32 })
+}

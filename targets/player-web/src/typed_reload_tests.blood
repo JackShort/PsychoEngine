@@ -1,0 +1,54 @@
+namespace pe_player_web
+
+test "reload_program migrates atomically and replays across versions" {
+    let text = r#"{
+        "game":{"schema":1,"id":"reload","name":"Reload","scene":"stage","rules":"game","seed":12,
+            "tickLimit":200,"environment":{},"terrain":{"form":"flat"},"play":{"state":{"n":0},
+                "sdk":{"version":1,"stateSchema":{"type":"object","properties":{"n":{"type":"integer"}}}}}},
+        "scene":{"schema":1,"scene":"stage","entities":[
+            {"id":"cam","name":"Camera","components":{"Transform":{"translation":[0,3,7]},"Camera":{"target":[0,0,0],"fov":55}}}
+        ]},
+        "scripts":{"game":""}
+    }"#
+    let old = r#"pub fn step(state: str, input: str) -> Result<str,str> {
+        .Ok("{\"state\":{\"n\":4}}")
+    }"#
+    let next = r#"pub fn migrate(state: str, from: u32) -> Result<str,str> {
+        .Ok("{\"n\":9}")
+    }
+    pub fn step(state: str, input: str) -> Result<str,str> {
+        .Ok("{\"state\":{\"n\":10}}")
+    }"#
+    let old_code: [u8] = old
+    let new_code: [u8] = next
+    let .Ok(g) = WebGameSession.open(text, old_code) else { assert false; return }
+    assert g.advance(3u32) == .Ok(3u32)
+    let before = g.save_json()
+    assert g.run.module.inner.state_json == "{\"n\":4}"
+    let broken = next.replace("9", "false")
+    let invalid: [u8] = broken
+    assert g.reload_program_from(text, invalid, "bad", "one") is .Err(_)
+    assert g.save_json() == before
+    let moved = text.replace("[0,3,7]", "[0,4,7]").replace("\"form\":\"flat\"", "\"form\":\"flat\",\"elevation\":1")
+    assert g.reload_program_from(moved, new_code, "bad", "one") is .Err(_)
+    assert g.save_json() == before
+    assert g.reload_program_from(text, new_code, "two", "one") is .Ok(_)
+    assert g.run.module.inner.state_json == "{\"n\":9}"
+    assert g.run.state.tick == 3u32
+    assert g.advance(2u32) == .Ok(5u32)
+    assert g.run.module.inner.state_json == "{\"n\":10}"
+    let record = g.save_json()
+    assert record.contains("\"epochs\":[{\"tick\":3")
+    assert g.seek(2u32) == .Ok(2u32)
+    assert g.run.module.inner.state_json == "{\"n\":4}"
+    assert g.advance(1u32) == .Ok(3u32)
+    assert g.run.module.inner.state_json == "{\"n\":9}"
+    assert g.advance(2u32) == .Ok(5u32)
+    assert g.save_json() == record
+    assert g.restore_json(record) is .Ok(_)
+    assert g.save_json() == record
+    assert g.restore_json(before) is .Ok(_)
+    assert g.save_json() == before
+    assert g.advance(1u32) == .Ok(4u32)
+    assert g.run.module.inner.state_json == "{\"n\":4}"
+}

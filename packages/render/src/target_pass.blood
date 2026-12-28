@@ -1,0 +1,344 @@
+/// View-dependent images of a secondary camera. Geometry, illumination,
+/// textures, light probes and shader pipelines belong to the painter.
+namespace pe_render
+
+struct TargetPass {
+    canvas: Canvas
+    contact: Contact
+    pyramid: DepthPyramid
+    clouds: Vec<CloudView> = []
+    previous: FrameBlock
+    excluded: Vec<u32>
+    runs: Vec<[u32; 2]>
+    hides: bool
+    skin: PainterSkin
+    clear: PainterClear = PainterClear {}
+    veil: pe_gpu_abi.ImageView
+    beside: [pe_gpu_abi.ImageView; 2]
+    composition: [pe_gpu_abi.BindGroup; 2]
+    indirect: pe_gpu_abi.BindGroup
+    temporal: Vec<(pe_gpu_abi.RenderPipeline, [pe_gpu_abi.BindGroup; 2])> = []
+    blit: [pe_gpu_abi.BindGroup; 2]
+}
+
+@derive(Copy)
+struct TargetPlan {
+    slot: u64
+    state: world.RenderTargetState
+    mode: world.RttMode
+    taa: bool
+    hide: [u32; 2]
+}
+
+fn Picture.target_plan(p: Picture, slot: u64) -> TargetPlan {
+    let spec: view world.RenderTargetSpec = p.targets[slot]
+    let state = spec.state
+    if p.target_states.index_of(spec.id) is .Some(i) { state = p.target_states.val(i).to_owned() }
+    let hide = [0u32; 2]
+    for i in 0u64..std.num.min(spec.hide_tags.len(), 2u64) { hide[i] = spec.hide_tags[i] }
+    TargetPlan { slot, state, mode: spec.mode, taa: spec.taa, hide }
+}
+
+fn TargetPlan.lens(plan: TargetPlan, base: Lens, dims: [u32; 2]) -> Lens {
+    let state = plan.state.view
+    let lens = base
+    lens.eye = pe_math.Vec3.from_array(state.lens.eye)
+    lens.target = pe_math.Vec3.from_array(state.lens.target)
+    lens.near = state.near ?? 0.07f32
+    lens.far = state.far ?? 490.0f32
+    lens.fov = state.lens.fov
+    lens.roll = state.lens.roll
+    lens.width = dims[0u64]
+    lens.height = dims[1u64]
+    lens.orientation = .None
+    lens.tangents = .None
+    lens.viewmodel = .Some(false)
+    lens.viewmodel_fov = .None
+    lens.viewmodel_near = .None
+    lens
+}
+
+fn TargetPass.new(mut k: Keeper, t: Painter, p: Picture, atlas: RttAtlas, plan: TargetPlan) -> TargetPass fails { KeepError, pe_gpu_abi.AbiError } {
+    let dims = atlas.slots[plan.slot].dims
+    let (width, height) = (dims[0u64], dims[1u64])
+    let canvas = Canvas.new(mut k, t.signals, width, height, dims, false, plan.taa)?
+    let contact = Contact.new(mut k, t.screen, width, height, [
+        whole(0u32, t.frame), view(2u32, canvas.motion), view(3u32, canvas.depth), view(8u32, t.light.sun.pair), sampler(34u32, t.samplers.nearer)
+    ])?
+    let pyramid = DepthPyramid.new(mut k, t.air.pyramid_programs, width, height, canvas.depth)?
+    let sv = signal_views(t.signals, canvas, t.blank)
+    let beside = [sv.indirect, t.blank.flat]
+    let reads = [r for r in t.compose_reads]
+    for i in 0u64..reads.len() {
+        reads[i] = match reads[i].binding {
+            1u32 => view(1u32, canvas.color)
+            2u32 => view(2u32, canvas.motion)
+            3u32 => view(3u32, canvas.depth)
+            7u32 => view(7u32, contact.seen)
+            _ => reads[i]
+        }
+    }
+    let sky = t.air.outlook()
+    let clouds = Vec.new<CloudView>()
+    if !t.air.clouds.is_empty() {
+        let cloud = CloudView.new(mut k, width, height)?
+        let inputs = CloudInputs { frame: t.frame, clear: t.air.clear, tile: t.samplers.tile }
+        cloud.bind(mut k, t.air.clouds[0u64].programs, t.air.store, inputs, canvas.depth, t.samplers.smooth)?
+        sky.clouds = cloud.history
+        sky.behind = cloud.meta
+        clouds.push(move cloud)
+    }
+    let composition = composing(mut k.dev, t.compose.0, reads.view_of(), sky)?
+    let indirect = drawing(mut k.dev, t.compose.0, 1u32, [view(0u32, sv.indirect), view(1u32, t.blank.flat), view(2u32, t.blank.flat)])?
+    let temporal_pair = Vec.new<(pe_gpu_abi.RenderPipeline, [pe_gpu_abi.BindGroup; 2])>()
+    if plan.taa {
+        let pipeline = temporal(mut k.dev, t.screen, false, false)?
+        let groups = Vec.new<pe_gpu_abi.BindGroup>()
+        for i in 0u64..2u64 {
+            groups.push(drawing(mut k.dev, pipeline, 0u32, [
+                whole(0u32, t.frame), view(1u32, canvas.composed), view(2u32, canvas.motion)
+                sampler(4u32, t.samplers.smooth), view(5u32, canvas.history[1u64 - i]), whole(15u32, t.under.exposure)
+            ])?)
+        }
+        temporal_pair.push((pipeline, [groups[0u64], groups[1u64]]))
+    }
+    let blits = Vec.new<pe_gpu_abi.BindGroup>()
+    for i in 0u64..2u64 {
+        let image = if plan.taa { canvas.history[i] } else { canvas.composed }
+        blits.push(drawing(mut k.dev, atlas.blit, 0u32, [
+            whole(0u32, t.frame), view(1u32, image), sampler(4u32, t.samplers.smooth)
+            view(5u32, atlas.slots[plan.slot].levels[1u64])
+        ])?)
+    }
+    let excluded = p.targets[plan.slot].hide_tags.clone()
+    excluded.sort_by({ a: u32, b: u32 => a.cmp(b) })
+    let hides = !excluded.is_empty()
+    let runs = Vec.new<[u32; 2]>()
+    if hides {
+        for c in p.scenery.clusters {
+            if c.fine[2u64] & art.SCENE_INSTANCE == 0u32 && !target_hidden(excluded.view_of(), c.coarse[2u64]) {
+                push_run(mut runs, c.coarse[0u64], c.coarse[1u64])
+            }
+        }
+    }
+    TargetPass {
+        excluded: move excluded, runs: move runs, hides
+        canvas: move canvas, contact: move contact, pyramid: move pyramid, clouds: move clouds, previous: FrameBlock.new()
+        skin: PainterSkin { scatter_view: sv.skin }, veil: t.blank.flat, beside, composition, indirect
+        temporal: move temporal_pair, blit: [blits[0u64], blits[1u64]]
+    }
+}
+
+/// Swap only the attachments consumed by the ordinary forward and transparent
+/// passes. This keeps both the display and every active camera's history.
+fn TargetPass.exchange(mut s: TargetPass, mut t: Painter) {
+    if s.hides {
+        std.mem.swap(mut t.scenery.runs, mut s.runs)
+        if !t.scenery.order.is_empty() { t.scenery.order[0u64].hidden_tags = !t.scenery.order[0u64].hidden_tags }
+        if !t.scenery.props.is_empty() {
+            if t.scenery.props[0u64].excluded.is_empty() { t.scenery.props[0u64].excluded = s.excluded.clone() }
+            else { t.scenery.props[0u64].excluded.clear() }
+        }
+        if !t.scene.is_empty() { std.mem.swap(mut t.scene[0u64].lists.frame.excluded, mut s.excluded) }
+    }
+    std.mem.swap(mut t.canvas, mut s.canvas)
+    std.mem.swap(mut t.contact, mut s.contact)
+    std.mem.swap(mut t.air.pyramid, mut s.pyramid)
+    if !s.clouds.is_empty() && !t.air.clouds.is_empty() { std.mem.swap(mut t.air.clouds[0u64].view, mut s.clouds[0u64]) }
+    std.mem.swap(mut t.last, mut s.previous)
+    std.mem.swap(mut t.extras.skin, mut s.skin)
+    std.mem.swap(mut t.extras.clear, mut s.clear)
+    std.mem.swap(mut t.veil, mut s.veil)
+    std.mem.swap(mut t.beside, mut s.beside)
+    std.mem.swap(mut t.compose.1, mut s.composition)
+    std.mem.swap(mut t.compose.2, mut s.indirect)
+    if !s.temporal.is_empty() { std.mem.swap(mut t.together, mut s.temporal[0u64]) }
+}
+
+fn RttAtlas.resolve(a: RttAtlas, mut e: pe_gpu_abi.CommandEncoder, plan: TargetPlan, turn: u64) {
+    let slot: view RttSlot = a.slots[plan.slot]
+    cover(mut e, "secondary camera", a.blit, [slot.frames[0u64].blit[turn]], slot.levels[0u64])
+    for i in 0u64..slot.groups.len() {
+        cover(mut e, "secondary camera mip", a.mip, [slot.groups[i]], slot.levels[i + 1u64])
+    }
+}
+
+fn FrameBlock.enter_target(mut f: FrameBlock, primary: FrameBlock, plan: TargetPlan, mask: u32, generation: u32) {
+    // Keep the slot's clip matrix and its temporal data, but use the common
+    // scene parameters and lighting. Air integrates analytically at this size.
+    let camera = FrameBlock { bytes: primary.bytes.clone() }
+    camera.copy_fields(f, OFF_FRAME_CLIP, 192u64)
+    camera.copy_fields(f, OFF_FRAME_EYE, 32u64)
+    camera.copy_fields(f, OFF_FRAME_SCREEN, 32u64)
+    camera.copy_fields(f, OFF_FRAME_AUX, 16u64)
+    camera.copy_fields(f, OFF_FRAME_PREV_EYE, 12u64)
+    camera.copy_fields(f, OFF_FRAME_SETTINGS + 4u64, 4u64)
+    camera.copy_fields(f, OFF_FRAME_CLIP_PLANES, 32u64)
+    camera.word(OFF_FRAME_SETTINGS + 8u64, 0u32)
+    camera.float(OFF_FRAME_PREV_EYE + 12u64, 0.0f32)
+    camera.words(OFF_FRAME_OPTICS, [0u32; 4])
+    camera.row(OFF_FRAME_MOTION_CTRL, pe_math.Vec4.new(0.0f32, 0.0f32, 0.0f32, settling(generation, 8u32)))
+    camera.word(OFF_FRAME_AIR_COUNTS + 8u64, 0u32)
+    camera.word(OFF_FRAME_AIR_COUNTS + 12u64, 0u32)
+    camera.float(OFF_FRAME_GRADE + 4u64, plan.state.exposure)
+    camera.float(OFF_FRAME_DISPLAY + 12u64, if plan.mode == .Monitor { 1.0f32 } else { 0.0f32 })
+    camera.float(OFF_FRAME_OCCLUSION_RANGE + 12u64, 0.0f32)
+    camera.words(OFF_FRAME_RTT, [plan.slot.to_u32() + 1u32, mask, plan.hide[0u64], plan.hide[1u64]])
+    std.mem.swap(mut camera.bytes, mut f.bytes)
+}
+
+priv fn target_bytes(k: Keeper) -> u64 {
+    k.bytes[0u64] + k.bytes[1u64] + k.bytes[2u64] + k.bytes[3u64]
+}
+
+priv fn Painter.install_target(mut t: Painter, mut k: Keeper, p: Picture, plan: TargetPlan) -> Result<(), str> {
+    let .Some(a) = t.atlas else { return .Err("no render targets") }
+    if !a.slots[plan.slot].frames.is_empty() { return .Ok(()) }
+    let before = target_bytes(k)
+    let made = TargetPass.new(mut k, t, p, a, plan) catch {
+        KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
+        KeepError.Format { label, format } => return .Err("${label} has unsupported format ${format}")
+        e => return .Err("could not allocate secondary camera: ${e}")
+    }
+    if std.mem.take(mut t.atlas) is .Some(atlas) {
+        atlas.slots[plan.slot].frames.push(move made)
+        atlas.slots[plan.slot].bytes = target_bytes(k).saturating_sub(before)
+        t.atlas = .Some(move atlas)
+    }
+    .Ok(())
+}
+
+priv fn Painter.render_target(mut t: Painter, mut k: Keeper, mut p: Picture, how: Onset, plan: TargetPlan) -> Result<(), str> {
+    t.install_target(mut k, p, plan)?
+    let .Some(a) = std.mem.take(mut t.atlas) else { return .Err("no render targets") }
+    let dims = a.slots[plan.slot].dims
+    let (lens, drawn, shown, smooth) = (p.lens, t.drawn, t.shown, t.smooth)
+    let (count, lit, settled) = (t.count, t.lit, t.settled)
+    let old_debug = p.debug
+    let before = target_bytes(k)
+    t.drawn = dims
+    t.shown = dims
+    t.smooth = if plan.taa { .Tsr } else { .Off }
+    t.settled = a.slots[plan.slot].cadence.generation
+    t.target_plan = .Some(plan)
+    a.slots[plan.slot].frames[0u64].exchange(mut t)
+    t.atlas = .Some(move a)
+    p.lens = plan.lens(lens, dims)
+    p.debug = 0u32
+    let start = Onset { cut: how.cut || plan.state.view.lens.cut, jitter: how.jitter && plan.taa }
+    let sent = t.next(mut k, p, start)
+    let .Some(done) = std.mem.take(mut t.atlas) else { return .Err("lost render targets") }
+    done.slots[plan.slot].frames[0u64].exchange(mut t)
+    let advanced = t.settled
+    t.count = count
+    t.lit = lit
+    t.settled = settled
+    t.smooth = smooth
+    t.drawn = drawn
+    t.shown = shown
+    t.target_plan = .None
+    p.lens = lens
+    p.debug = old_debug
+    if sent is .Err(why) {
+        done.slots[plan.slot].cadence.generation = 0u32
+        t.atlas = .Some(move done)
+        return .Err(why.clone())
+    }
+    let early: Option<(u64, f64)> = if p.live && p.receiving { .Some((p.arrivals, done.now)) } else { .None }
+    done.slots[plan.slot].cadence = RttCadence {
+        last: .Some(count), generation: advanced, serial: plan.state.refresh_serial, early
+    }
+    done.slots[plan.slot].bytes += target_bytes(k).saturating_sub(before)
+    done.populated |= 1u32 << plan.slot.to_u32()
+    done.changed |= 1u32 << plan.slot.to_u32()
+    t.atlas = .Some(move done)
+    t.rebind_particles(mut k) catch {
+        ShaderError.Mark { mark, found } => return .Err("particle shader has ${found} copies of ${mark}")
+        e => return .Err("could not restore particles after secondary camera: ${e}")
+    }
+    .Ok(())
+}
+
+fn Painter.render_targets(mut t: Painter, mut k: Keeper, mut p: Picture, how: Onset, lenses: [SeatLens]) -> Result<(), str> {
+    t.common_light.clear()
+    if t.atlas is .None || how.unseen { return .Ok(()) }
+    let due = Vec.new<TargetPlan>()
+    let clock = world.profile_clock_ns()
+    let now = if clock > 0u64 { clock.to_f64() / 1000000.0f64 } else { p.lens.seconds.to_f64() * 1000.0f64 }
+    if std.mem.take(mut t.atlas) is .Some(a) {
+        a.now = now
+        a.watch(t, mut p)
+        a.changed = 0u32
+        if p.debug != 4u32 && p.debug != 12u32 {
+            for i in 0u64..a.slots.len() {
+                let plan = p.target_plan(i)
+                let cadence = a.slots[i].cadence
+                if cadence.due(plan.state, t.count, how.cut, p.live, (p.arrivals, p.receiving), now) { due.push(plan) }
+                else if !p.receiving && cadence.early is .Some((what, _)) && what == p.arrivals {
+                    a.slots[i].cadence.early = .None
+                }
+            }
+        }
+        t.atlas = .Some(move a)
+    }
+    if due.is_empty() { return .Ok(()) }
+    // Shadows and probe work belong to the display's camera anchor. Submit
+    // them once, ahead of all due feeds, without consuming any eye history.
+    let previous = FrameBlock { bytes: t.last.bytes.clone() }
+    let (count, lit, settled) = (t.count, t.lit, t.settled)
+    let base = p.lens
+    if !lenses.is_empty() {
+        p.lens = lenses[0u64].lens
+        p.lens.light_anchor = shared_light_anchor(lenses)
+        p.lens.probe_target = base.probe_target
+        p.lens.seconds = base.seconds
+    }
+    t.preparing_targets = true
+    let sent = t.next(mut k, p, Onset { cut: how.cut, relight: how.relight, unseen: true, jitter: how.jitter })
+    t.preparing_targets = false
+    t.count = count
+    t.lit = lit
+    t.settled = settled
+    p.lens = base
+    let light = std.mem.replace(mut t.last, move previous)
+    if sent is .Err(why) { return .Err(why.clone()) }
+    t.common_light.push(move light)
+    for plan in due { t.render_target(mut k, mut p, how, plan)? }
+    .Ok(())
+}
+
+
+fn target_hidden(tags: [u32], tag: u32) -> bool {
+    let lo = 0u64
+    let hi = tags.len()
+    while lo < hi {
+        let middle = lo + (hi - lo) / 2u64
+        let value = tags[middle]
+        if value == tag { return true }
+        if value < tag { lo = middle + 1u64 } else { hi = middle }
+    }
+    false
+}
+
+/// A still can finish as soon as the world is complete. In a live view we
+/// allow a quarter-second for adjacent packets to arrive before settling.
+priv fn RttAtlas.watch(mut a: RttAtlas, t: Painter, mut p: Picture) {
+    let f: view FarField = t.extras.far_field
+    p.arrivals = 0u64
+    p.receiving = false
+    if f.gpu is .None && f.wanting is .None { return }
+    let what = f.signature ^ f.pages.len().wrapping_mul(0x9e3779b97f4a7c15u64)
+    what ^= f.packs.len().wrapping_mul(0xbf58476d1ce4e5b9u64)
+    let waiting = f.wanting ?? true
+    if !t.scene.is_empty() && !t.scene[0u64].pages.is_empty() {
+        let models: view ModelPages = t.scene[0u64].pages[0u64].pages
+        let status = models.wants.report()
+        what ^= status.changes.wrapping_mul(0x94d049bb133111ebu64)
+        what ^= status.resident.wrapping_mul(0x2d358dccaa6c78a5u64)
+        what ^= models.pool.count().wrapping_mul(0x8bb84b93962eacc9u64)
+        waiting = waiting || status.missing > 0u64
+    }
+    if what != a.last_arrival || a.now < a.changed_at { a.changed_at = a.now; a.last_arrival = what }
+    p.arrivals = what
+    p.receiving = waiting || a.now - a.changed_at < 250.0f64
+}

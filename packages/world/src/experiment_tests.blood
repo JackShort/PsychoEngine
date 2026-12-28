@@ -1,0 +1,97 @@
+namespace world
+
+priv fn experiment_run() -> Result<Run<StillModule, NoPlugins>, str> {
+    let texts = ProjectTexts.new(r#"{"schema":1,"id":"lab","name":"Lab","scene":"main","seed":1,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat"},"play":{"state":{},"controls":{"move":false}}}"#)
+    let _ = texts.scenes.insert("main", r#"{"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"camera","components":{"Camera":{"target":[0,1,0],"fov":50},"Transform":{"translation":[0,3,9]}}},
+        {"id":"crate","name":"crate","components":{"Transform":{"translation":[0,4,0]},"Body":{"kind":"dynamic","shape":{"type":"box","halfExtents":[0.5,0.5,0.5]}}}},
+        {"id":"ball","name":"ball","components":{"Transform":{"translation":[4,4,0]},"Body":{"kind":"dynamic","shape":{"type":"sphere","radius":0.5}}}}
+    ]}"#)
+    let _ = texts.scripts.insert("game", "")
+    let r = read_project(texts)
+    Run.start(r.project, "", StillModule.new(), r.project.game.seed)
+}
+
+priv fn experiment_change(mut r: Run<StillModule, NoPlugins>, text: str) -> Result<Intervention, str> {
+    let .Ok(v) = json_parse(text) else { return .Err("invalid experiment input") }
+    r.intervene(v)
+}
+
+test "experiment edits hold momentum, blend weather and survive earlier checkpoints" {
+    let .Ok(r) = experiment_run() else { assert false; return }
+    assert r.step_n(2u32) is .Ok(_)
+    let original = r.digest()
+    let edit = r#"{"gravity":[0,-12,0],"actors":{"crate":{"translation":[0,6,0],"velocity":[3,0,0]}},"state":{"score":7},"weather":{"rain":1,"durationTicks":4,"linear":true},"freeze":{"systems":["weather"],"actors":["crate"]}}"#
+    let .Ok(e) = experiment_change(mut r, edit) else { assert false; return }
+    assert e.before == original && e.after == r.digest()
+    assert r.step_n(3u32) is .Ok(_)
+    assert r.state.play.weather.rain == 0.0f32
+    assert r.state.play.runtime.weather_tx is .Some(w) && w.elapsed == 0u32
+    assert r.state.play.physics.config.gravity[1u64] == -12.0f32
+    let .Some(crate) = r.state.play.physics.find_body_present("crate") else { assert false; return }
+    let .Some(ball) = r.state.play.physics.find_body_present("ball") else { assert false; return }
+    assert r.state.play.physics.entries[crate].pose.translation[1u64] == 6.0f32
+    assert r.state.play.physics.entries[crate].pose.velocity[0u64] == 3.0f32
+    assert r.state.play.physics.entries[ball].pose.translation[1u64] < 4.0f32
+    let held = r.digest()
+    assert experiment_change(mut r, "{\"freeze\":{}}") is .Ok(_)
+    assert r.step() is .Ok(_)
+    assert r.state.play.weather.rain == 0.25f32
+    assert r.state.play.physics.entries[crate].pose.translation[0u64] > 0.0f32
+    assert r.step_n(66u32) is .Ok(_)
+    let final_digest = r.digest()
+    assert r.seek(1u32) is .Ok(_)
+    assert r.step() is .Ok(_)
+    assert r.digest() == e.after
+    assert r.step_n(70u32) is .Ok(_)
+    assert r.digest() == final_digest
+    let .Ok(fork) = r.fork(4u32) else { assert false; return }
+    assert fork.interventions.len() == 1u64
+    assert fork.step() is .Ok(_)
+    assert fork.digest() == held
+    let .Ok(v) = json_parse(r.intervention_journal()) else { assert false; return }
+    let .Ok(replayed) = experiment_run() else { assert false; return }
+    assert replayed.trust_interventions(v) is .Ok(_)
+    assert replayed.step_n(72u32) is .Ok(_)
+    assert replayed.digest() == final_digest
+}
+
+test "experiment edits reject bad changes atomically and detect journal tampering" {
+    let .Ok(r) = experiment_run() else { assert false; return }
+    let before = r.digest()
+    for changes in ["{}", "{\"state\":{}}", "{\"state\":null}", "{\"freeze\":{\"systems\":[\"bogus\"]}}", "{\"freeze\":{\"actors\":[\"missing\"]}}",
+        "{\"weather\":{\"rain\":2}}", "{\"actors\":{\"crate\":{\"translation\":1}}}", "{\"gravity\":[1,2,3],\"state\":{\"ok\":1},\"actors\":{\"missing\":{}}}", "{\"invalid\":1}"] {
+        assert experiment_change(mut r, changes) is .Err(_)
+        assert r.digest() == before
+        assert r.interventions.is_empty()
+    }
+    assert experiment_change(mut r, r#"{"weather":{"rain":0.5},"freeze":{"systems":["physics","weather","physics"]}}"#) is .Ok(_)
+    assert r.step_n(2u32) is .Ok(_)
+    assert r.state.play.weather.rain == 0.5f32
+    let locked = r.digest()
+    assert r.snapshot_json().contains("\"systems\":[\"physics\",\"weather\"]")
+    assert r.seek(0u32) is .Ok(_)
+    assert r.state.play.weather.rain == 0.5f32
+    assert experiment_change(mut r, "{\"state\":{\"n\":1}}") is .Err(_)
+    assert r.step_n(2u32) is .Ok(_)
+    assert r.digest() == locked
+    r.interventions[0u64].after = "invalid"
+    assert r.seek(0u32) is .Err(why) && why == "post-intervention digest mismatch"
+    assert r.digest() == before
+}
+
+test "experiment replay at an exact checkpoint includes the boundary edit only once" {
+    let .Ok(r) = experiment_run() else { assert false; return }
+    assert r.step_n(60u32) is .Ok(_)
+    assert experiment_change(mut r, r#"{"state":{"score":88}}"#) is .Ok(_)
+    let checkpoint = r.digest()
+    assert r.step_n(10u32) is .Ok(_)
+    let tip = r.digest()
+    for _ in 0u64..2u64 {
+        assert r.seek(0u32) is .Ok(_)
+        assert r.seek(60u32) is .Ok(_)
+        assert r.digest() == checkpoint && r.applied_interventions == 1u64
+        assert r.seek(70u32) is .Ok(_)
+        assert r.digest() == tip
+    }
+}

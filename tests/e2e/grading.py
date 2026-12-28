@@ -12,7 +12,7 @@ def routes(c,session,data):
         assert link.use("grade.inspect",session,**data)==result
     finally:
         link.close()
-    script='return await call("grade.inspect",ctx.input)'
+    script='@deterministic\npub fn run(_s: str, _i: str) -> Result<str, str> {\n    .Ok(r#"{"calls":[{"op":"grade.inspect","args":"$input"}],"return":"$last"}"#)\n}\n'
     out=c("script.run",source=script,input=data,requestKey=str(uuid.uuid4()))["result"]
     assert len(out["rows"])==len(result["rows"])
     for a,b in zip(out["rows"],result["rows"]):

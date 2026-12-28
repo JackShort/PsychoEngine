@@ -1,0 +1,250 @@
+/// Native editor code replacement. The old library, its timers and pending
+/// plugin state remain live until every part of the new build has succeeded.
+namespace pe_player_desktop
+
+/// Only the loaded player's read-only binding can name a shipped library.
+/// Never take native code or its expected digest from content or the project.
+priv fn desktop_shipped_library(executable: str, stamp: pe_script.NativeGameStamp, source: str)
+    -> Result<str,str> needs { std.sys.Fs } {
+    if source != stamp.source { return .Err("The native game source differs from the exported program") }
+    let file = "${parent_dir_of(executable)}/${stamp.cache_key}${pe_script.host_dylib_ext()}"
+    let st = std.sys.Fs.lstat(file) catch { _ => return .Err("Missing native game library beside the executable") }
+    if !(st.kind is std.sys.FileKind.File) || st.len==0u64 || st.len>536870912u64 {
+        return .Err("Invalid native game library beside the executable")
+    }
+    let bytes = std.sys.Fs.read(file) catch { _ => return .Err("Cannot read the native game library") }
+    if bytes.len()!=st.len || pe_codec.sha256(bytes.view_of()) != stamp.sha256 {
+        return .Err("The native game library differs from the exported program")
+    }
+    .Ok(move file)
+}
+
+priv fn desktop_library(proj: world.Project) -> Result<pe_script.GameLibrary,str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    // Report script-plan errors before opening a native library handle.
+    let _ = world.ScriptPlan.from_project_full(proj)?
+    let _ = proj.initial_state_json()?
+    let scripts = desktop_project_game_scripts(proj)?
+    if pe_script.linked_native_game()? is .Some(stamp) {
+        let exe = std.sys.Process.self_path() catch { _ => return .Err("Cannot locate the exported program") }
+        if exe.is_empty() { return .Err("Cannot locate the exported program") }
+        let file = desktop_shipped_library(exe,stamp,scripts.ship_identity(proj.game.id))?
+        return pe_script.GameLibrary.load(file)
+    }
+    let opts = pe_script.CompileOptions.default(pe_script.script_cache_folder(), proj.game.id, "")
+    let built = pe_script.compile_game(opts, scripts)?
+    pe_script.GameLibrary.load(built.path)
+}
+
+/// A reload takes ownership of the old program. Work on an independently
+/// opened instance at the exact current save, never a fork sharing its code.
+priv fn stage_native_reload(
+    live: PlaySession,
+    mut staged: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
+    next: world.Project,
+) -> Result<DesktopCompiledBridge,str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let seed = staged.state.seed
+    let fresh = DesktopCompiledBridge.open(next,seed,staged.plugins,staged.state.play)?
+    // The restart action must reset to this build's defaults, even if a
+    // migration changes the state schema of the running session.
+    let initial = fresh.initial_save.clone()
+    fresh.close()
+    let .Some(old_run) = live.run else { return .Err("No live game to reload") }
+    let .Some(old) = old_run.template() else { return .Err("No prior game source to reload") }
+    let copy = DesktopCompiledBridge.open(old,seed,old_run.plugins,old_run.state.play)?
+    if copy.module.restore_state_json(live.compiled[0u64].last_save) is .Err(e) {
+        copy.close()
+        return .Err(e.message())
+    }
+    let lib = match desktop_library(next) {
+        .Ok(program) => move program
+        .Err(why) => { copy.close(); return .Err(why) }
+    }
+    if copy.module.reload<pe_script.GameLibrary,pe_stock.DesktopPluginSet>(
+        next,move lib,mut staged.state.play,mut staged.plugins,
+        staged.state.tick,staged.state.player,seed,
+    ) is .Err(why) {
+        copy.close()
+        return .Err(why)
+    }
+    copy.simulation = next.program_identity()
+    copy.initial_save = move initial
+    copy.last_save = copy.module.saved_state()
+    .Ok(move copy)
+}
+
+priv fn stage_live_program(
+    session: PlaySession,
+    mut staged: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
+    target: LoadedLiveTarget,
+) -> Result<Vec<DesktopCompiledBridge>,str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let proj = target.reading.project
+    let compiled = desktop_project_uses_compiled_pe_frame(proj)
+    // Legacy JSON callbacks and pe.Frame have different owner, timer and
+    // delivery queues. An ordinary state JSON cannot represent that change.
+    if compiled != !session.compiled.is_empty() {
+        return .Err("restart_required: incompatible game script runtimes")
+    }
+    let source = session_load_script_source(target.snap.path,target.snap.build,proj)
+    if source.trim().is_empty() && !proj.game.rules.is_empty() {
+        return .Err("Missing rules script '${proj.game.rules}'")
+    }
+    let next = world.VenomScriptModule.for_script(source,proj.game.rules)
+    next.load_behaviors(proj,source)
+    let native = Vec.new<DesktopCompiledBridge>()
+    let state = staged.module.snapshot_state_json()
+    if compiled {
+        let cb = stage_native_reload(session,mut staged,proj)?
+        match cb.module.saved_world_state() {
+            .Ok(ws) => state = move ws
+            .Err(why) => { cb.close(); return .Err(why) }
+        }
+        put_desktop_compiled_save(mut staged.state.play,cb.last_save)
+        native.push(move cb)
+    } else {
+        if !next.script_source.trim().is_empty() && !next.script_source.contains("pub fn step(") {
+            return .Err("Rules script '${proj.game.rules}' has no pub fn step")
+        }
+        if world.eval_migrate_fn(next.script_source,state,staged.module.version) is .Some(migration) {
+            state = migration?
+        }
+        let answers = staged.state.play.plugin_answers
+        for i in 0u64..answers.len() {
+            if answers[i].owner==DESKTOP_COMPILED_OWNER && answers[i].key==DESKTOP_COMPILED_KEY {
+                let _ = try staged.state.play.plugin_answers.remove(i)
+                break
+            }
+        }
+    }
+    if next.restore_state_json(state) is .Err(e) {
+        if !native.is_empty() { native[0u64].close() }
+        return .Err(e.message())
+    }
+    staged.simulation = if compiled {
+        proj.program_identity()
+    } else { world.gameplay_identity(proj.simulation_identity(), next) }
+    staged.module = move next
+    staged.template = .Some(proj.clone_project())
+    let sb: [u8] = source
+    staged.script_code = Vec.new<u8>()
+    staged.script_code.push_bytes(sb)
+    .Ok(move native)
+}
+
+/// Stage a scene and program against independent world/plugin state. A
+/// rejected migration, plugin refresh, or interface package cannot advance
+/// time, alter a pose, consume an input, or replace the live code.
+priv fn stage_desktop_swap(
+    mut session: PlaySession,
+    target: LoadedLiveTarget,
+    scene: bool,
+    graphics: bool,
+    program: bool,
+    ui: bool,
+    mode: world.PoseMode,
+) -> Result<Vec<world.SettledPoseOp>,str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let native = Vec.new<DesktopCompiledBridge>()
+    let baked = Vec.new<world.SettledPoseOp>()
+    let candidate: Option<world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>> = .None
+    if scene || program {
+        let .Some(live) = session.run else { return .Err("No active game run to swap") }
+        let staged = live.fork_empty()?
+        staged.state = live.state.clone_state()
+        staged.plugins = world.PluginSet.duplicate(live.plugins)
+        staged.module = live.module.clone_module()
+        if scene {
+            match staged.swap_scene(target.reading.project,mode) {
+                .Ok(ops) => baked = move ops
+                .Err(why) => return .Err("Live scene swap failed: ${why}")
+            }
+        }
+        if program {
+            match stage_live_program(session,mut staged,target) {
+                .Ok(cb) => native = move cb
+                .Err(why) => return .Err("Live program swap failed: ${why}")
+            }
+        }
+        candidate = .Some(move staged)
+    }
+    let picture: Option<LiveSealedScene> = .None
+    if graphics && target.snap.sealed && session.live_format is .Some(format) {
+        let play: Option<view world.Arcade> = match candidate {
+            .Some(staged) => .Some(staged.state.play)
+            .None => match session.run { .Some(r) => .Some(r.state.play), .None => .None }
+        }
+        match prepare_live_sealed_scene(target.snap.path,target.reading.project,play,format) {
+            .Ok(scene) => picture = .Some(move scene)
+            .Err(why) => {
+                if !native.is_empty() { native[0u64].close() }
+                return .Err("Live scene preparation failed: ${why}")
+            }
+        }
+    }
+    if ui {
+        let replaced = match target.ui_bytes {
+            .Some(bytes) => session.ui.swap_pui_bytes(bytes.view_of())
+            .None => session.ui.apply_project_ui(target.reading.project)
+        }
+        if move replaced is .Err(why) {
+            if !native.is_empty() { native[0u64].close() }
+            return .Err("Live UI swap failed: ${why}")
+        }
+    }
+
+    if move candidate is .Some(staged) && session.run.take() is .Some(live) {
+        live.state = move staged.state
+        live.plugins = move staged.plugins
+        live.walk = move staged.walk
+        live.module = move staged.module
+        live.template = move staged.template
+        live.cache.clear()
+        if program {
+            live.script_code = move staged.script_code
+            live.simulation = move staged.simulation
+            live.paused_error = .None
+            session.fault = ""
+            session.leave_opening()
+            session.archive_guest()
+            session.compiled = move native
+        }
+        session.run = .Some(move live)
+    }
+    if graphics { session.live_scene = move picture }
+    if graphics || ui {
+        session.refresh_cameras(target.reading.project,desktop_presentation(target.snap.path,target.reading.project))
+    }
+    .Ok(move baked)
+}
+
+
+/// Bind saves, progress and the next journal segment to the edition the
+/// player is actually running. Preserve memory-only saves for a later undo.
+priv fn adopt_live_edition(mut s: PlaySession, simulation: str) needs { std.sys.Fs } {
+    s.progress.progress.build = s.build.clone()
+    if s.journal.build!=s.build || s.saves.simulation!=simulation {
+        s.journal.build = s.build.clone()
+        s.journal.restart(std.perf.now_ns())
+    }
+    if s.saves.simulation!=simulation {
+        let next = Saves.new(s.game_id,s.build,simulation,SaveFolder.new(s.data_dir))
+        for i in 0u64..s.live_saves.len() {
+            if s.live_saves[i].simulation==simulation {
+                if (try s.live_saves.remove(i)) is .Ok(held) { next = move held }
+                break
+            }
+        }
+        let old = std.mem.replace(mut s.saves,move next)
+        if old.memory.len()>0u64 || !old.refused.is_empty() { s.live_saves.push(move old) }
+        s.other_saves=s.saves.others()
+        s.slot_available = false
+        s.last_saved_tick = .None
+        if s.saves.open("local") is .Some(slot) {
+            s.slot_available = true
+            s.last_saved_tick = .Some(slot.played.tick)
+        }
+    }
+    s.saves.build = s.build.clone()
+}

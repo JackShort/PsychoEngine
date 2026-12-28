@@ -103,7 +103,7 @@ def engine_record(engine, destination, program, parameters, ui):
         target="wasm32-unknown-unknown", graphics="WebGPU",
         engine=manifest.get("version"), cliSha256=hashlib.sha256(engine.read_bytes()).hexdigest(),
         moduleSha256=entries["player_bg.wasm"]["sha256"],
-        rulesSha256=entries["orders.psbc"]["sha256"],
+        rulesSha256=(entries.get("orders.venom") or entries["orders.psbc"])["sha256"],
         bootSha256=entries["main.mjs"]["sha256"],
         authorSha256=digest(program), inputSha256=digest(parameters),
         behaviorSha256={name:digest(source) for name,source in parameters["modules"].items()},
@@ -134,6 +134,23 @@ def with_libraries(path):
         if lib not in parts:
             parts.append(lib)
     return "\n".join([lib.read_text() for lib in parts]+[source])
+
+def program_inputs(source):
+    """Load companion programs in the same language as the authoring script."""
+    gameplay = source.with_suffix(".game" + source.suffix)
+    modules = source.with_suffix(".modules")
+    parameters = {
+        "gameplay": with_libraries(gameplay) if gameplay.is_file() else "",
+        "modules": {
+            path.stem: with_libraries(path)
+            for path in sorted(modules.glob("*" + source.suffix)) if path.is_file()
+        },
+    }
+    data = source.with_suffix(".data.json")
+    if data.is_file():
+        parameters["data"] = json.loads(data.read_text())
+    return parameters
+
 
 def author(args):
     source = args.program.resolve()
@@ -198,12 +215,7 @@ def author(args):
             client("asset.import", path=str(path), base=client("session.attach")["revision"], **asset,
                    requestKey=key+"/asset/"+asset["id"])
     program = with_libraries(source)
-    gameplay = source.with_suffix(".game.psy")
-    parameters = {"gameplay": with_libraries(gameplay) if gameplay.exists() else ""}
-    parameters["modules"] = {p.stem:with_libraries(p) for p in sorted(source.with_suffix(".modules").glob("*.psy"))}
-    data = source.with_suffix(".data.json")
-    if data.exists():
-        parameters["data"] = json.loads(data.read_text())
+    parameters = program_inputs(source)
     edit = client("script.run", source=program, input=parameters,
                   requestKey=key+"/assemble")["result"]
     rev = edit["revision"]

@@ -1,0 +1,251 @@
+/// Weld model seams and follow the inside of each closed solid at contacts.
+namespace pe_destruction
+
+@derive(Copy)
+struct WSolid {
+    lo: pe_math.Vec3
+    hi: pe_math.Vec3
+    closed: bool
+    paint: [f32; 4]
+    uv: [f32; 2]
+    piece: u32
+}
+
+@derive(Copy, Eq, Hash)
+struct WGridKey { x: i32, y: i32, z: i32 }
+
+fn WGridKey.at(p: pe_math.Vec3) -> WGridKey {
+    WGridKey {
+        x: std.f32.floor(p.x / 0.002f32).to_i32(),
+        y: std.f32.floor(p.y / 0.002f32).to_i32(),
+        z: std.f32.floor(p.z / 0.002f32).to_i32()
+    }
+}
+
+struct WWeld {
+    places: Map<WGridKey,u64>
+    rows: Vec<Vec<u32>>
+    points: Vec<pe_math.Vec3>
+}
+
+fn WWeld.new() -> WWeld {
+    WWeld { places: Map.new<WGridKey,u64>(), rows: [], points: [] }
+}
+
+/// Pick the first point within 0.5 mm, scanning the grid in z, y, x order.
+fn WWeld.add(mut w: WWeld, p: pe_math.Vec3) -> u32 {
+    let e = pe_math.Vec3.splat(0.0005f32)
+    let lo = WGridKey.at(p.sub(e))
+    let hi = WGridKey.at(p.add(e))
+    for z in lo.z.to_i64()..(hi.z.to_i64()+1i64) {
+        for y in lo.y.to_i64()..(hi.y.to_i64()+1i64) {
+            for x in lo.x.to_i64()..(hi.x.to_i64()+1i64) {
+                let key = WGridKey { x: x.to_i32(), y: y.to_i32(), z: z.to_i32() }
+                if w.places.get_cloned(key) is .Some(row) {
+                    for j in w.rows[row] {
+                        if w.points[j.to_u64()].distance_squared(p) <= 0.0005f32 * 0.0005f32 { return j }
+                    }
+                }
+            }
+        }
+    }
+    let at = WGridKey.at(p)
+    let index = w.points.len().to_u32()
+    w.points.push(p)
+    if w.places.get_cloned(at) is .Some(row) {
+        w.rows[row].push(index)
+    } else {
+        w.places.insert(at,w.rows.len())
+        let ids = Vec.new<u32>()
+        ids.push(index)
+        w.rows.push(move ids)
+    }
+    index
+}
+
+fn wr_root(mut parent: Vec<u32>, index: u32) -> u32 {
+    let i = index
+    while parent[i.to_u64()] != i {
+        let p = parent[i.to_u64()]
+        let next = parent[p.to_u64()]
+        parent[i.to_u64()] = next
+        i = next
+    }
+    i
+}
+
+fn wr_join(mut parent: Vec<u32>, x: u32, y: u32) {
+    let a = wr_root(mut parent,x)
+    let b = wr_root(mut parent,y)
+    if a < b { parent[b.to_u64()] = a } else { parent[a.to_u64()] = b }
+}
+
+@derive(Copy)
+struct WEdge {
+    a: u32
+    b: u32
+    triangle: u32
+    forward: bool
+}
+
+fn wr_edge_order(x: WEdge, y: WEdge) -> Ordering {
+    if x.a != y.a { return x.a.cmp(y.a) }
+    if x.b != y.b { return x.b.cmp(y.b) }
+    if x.triangle != y.triangle { return x.triangle.cmp(y.triangle) }
+    x.forward.cmp(y.forward)
+}
+
+@derive(Copy)
+struct WAngle {
+    angle: f32
+    opening: bool
+    triangle: u32
+}
+
+fn wr_angle_order(x: WAngle, y: WAngle) -> Ordering {
+    if x.angle < y.angle { return .Less }
+    if x.angle > y.angle { return .Greater }
+    if x.angle == 0.0f32 && std.f32.to_bits(x.angle) != std.f32.to_bits(y.angle) {
+        return std.f32.to_bits(y.angle).cmp(std.f32.to_bits(x.angle))
+    }
+    if x.opening != y.opening { return x.opening.cmp(y.opening) }
+    x.triangle.cmp(y.triangle)
+}
+
+fn wr_edge_level(t: WTriangle, a: pe_math.Vec3, along: pe_math.Vec3) -> pe_math.Vec3 {
+    let far = pe_math.Vec3.zero()
+    for c in t.corners {
+        let d = c.p.sub(a)
+        let p = d.sub(along.scale(d.dot(along)))
+        if p.length_squared() >= far.length_squared() { far = p }
+    }
+    far
+}
+
+fn wr_across(a: pe_math.Vec3, b: pe_math.Vec3, sides: [WEdge], triangles: [WTriangle], mut parent: Vec<u32>) -> bool {
+    if sides.len() == 2u64 {
+        wr_join(mut parent,sides[0].triangle,sides[1].triangle)
+        return sides[0].forward != sides[1].forward
+    }
+    if sides.len() < 2u64 { return false }
+    let along = wr_normalize(b.sub(a),pe_math.Vec3.unit_y())
+    let u = wr_normalize(wr_edge_level(triangles[sides[0].triangle.to_u64()],a,along),wr_ortho(along))
+    let v = along.cross(u)
+    let around = Vec.with_capacity<WAngle>(sides.len())
+    let tau = 2.0f32 * std.f32.PI
+    for edge in sides {
+        let d = wr_edge_level(triangles[edge.triangle.to_u64()],a,along)
+        let angle = std.f32.atan2(d.dot(v),d.dot(u))
+        if angle < 0.0f32 { angle += tau }
+        if angle > tau - 0.001f32 { angle -= tau }
+        around.push(WAngle { angle: std.f32.round(angle * 1000.0f32), opening: !edge.forward, triangle: edge.triangle })
+    }
+    // At a tie close the previous inside before starting another one.
+    around.sort_by(wr_angle_order)
+    let met = 0u64
+    for i in 0u64..around.len() {
+        if !around[i].opening { continue }
+        let depth = 1i64
+        for k in 1u64..around.len() {
+            let other = around[(i+k)%around.len()]
+            depth += if other.opening { 1i64 } else { -1i64 }
+            if depth == 0i64 {
+                wr_join(mut parent,around[i].triangle,other.triangle)
+                met += 2u64
+                break
+            }
+        }
+    }
+    met == around.len()
+}
+
+fn wr_solids(mut triangles: Vec<WTriangle>) -> Vec<WSolid> {
+    let weld = WWeld.new()
+    let edges = Vec.with_capacity<WEdge>(triangles.len()*3u64)
+    let parent = Vec.with_capacity<u32>(triangles.len())
+    for i in 0u64..triangles.len() {
+        parent.push(i.to_u32())
+        let ids = [0u32; 3]
+        for k in 0u64..3u64 {
+            let id = weld.add(triangles[i].corners[k].p)
+            ids[k] = id
+            triangles[i].corners[k].p = weld.points[id.to_u64()]
+        }
+        for k in 0u64..3u64 {
+            let a = ids[k]
+            let b = ids[(k+1u64)%3u64]
+            if a != b {
+                edges.push(WEdge {
+                    a: if a < b { a } else { b }, b: if a < b { b } else { a },
+                    triangle: i.to_u32(), forward: a < b
+                })
+            }
+        }
+    }
+    edges.sort_by(wr_edge_order)
+    let open_edges = Vec.new<u32>()
+    let first = 0u64
+    while first < edges.len() {
+        let e = edges[first]
+        let end = first+1u64
+        while end < edges.len() && edges[end].a == e.a && edges[end].b == e.b { end += 1u64 }
+        let a = weld.points[e.a.to_u64()]
+        let b = weld.points[e.b.to_u64()]
+        if !wr_across(a,b,edges.view_of()[first..end],triangles.view_of(),mut parent) {
+            for j in first..end { open_edges.push(edges[j].triangle) }
+        }
+        first = end
+    }
+    let groups = Vec.new<WSolid>()
+    let sizes = Vec.new<[f32; 2]>()
+    let labels = Vec.with_capacity<u32>(triangles.len())
+    for _ in 0u64..triangles.len() { labels.push(4294967295u32) }
+    let lo = pe_math.Vec3.splat(3.4028234663852886e38f32)
+    for i in 0u64..triangles.len() {
+        let root = wr_root(mut parent,i.to_u32()).to_u64()
+        if labels[root] == 4294967295u32 {
+            labels[root] = groups.len().to_u32()
+            groups.push(WSolid { lo, hi: lo.neg(), closed: true, paint: [0.0f32;4], uv: [0.0f32;2], piece: 0u32 })
+            sizes.push([0.0f32,-1.0f32])
+        }
+        let slot = labels[root].to_u64()
+        triangles[i].solid = labels[root]
+        let t = triangles[i].corners
+        let area = t[1].p.sub(t[0].p).cross(t[2].p.sub(t[0].p)).length() + 1.0e-9f32
+        let s = groups[slot]
+        for c in t {
+            s.lo = s.lo.min(c.p)
+            s.hi = s.hi.max(c.p)
+            for k in 0u64..4u64 { s.paint[k] += c.paint[k] * area / 3.0f32 }
+        }
+        sizes[slot][0] += area
+        if area > sizes[slot][1] {
+            sizes[slot][1] = area
+            s.uv = t[0].uv
+            s.piece = triangles[i].piece
+        }
+        groups[slot] = s
+    }
+    let volume = Vec.with_capacity<f64>(groups.len())
+    for i in 0u64..groups.len() {
+        for k in 0u64..4u64 { groups[i].paint[k] /= sizes[i][0] }
+        volume.push(0.0f64)
+    }
+    for i in open_edges { groups[triangles[i.to_u64()].solid.to_u64()].closed = false }
+    for t in triangles {
+        let i = t.solid.to_u64()
+        let origin = groups[i].lo
+        let p = t.corners[0].p.sub(origin).as_dvec3()
+        let q = t.corners[1].p.sub(origin).as_dvec3()
+        let r = t.corners[2].p.sub(origin).as_dvec3()
+        volume[i] += p.dot(q.cross(r))
+    }
+    for i in 0u64..triangles.len() {
+        let slot = triangles[i].solid.to_u64()
+        if volume[slot] < 0.0f64 && groups[slot].closed {
+            let t = triangles[i].corners
+            triangles[i].corners = [t[0],t[2],t[1]]
+        }
+    }
+    groups
+}

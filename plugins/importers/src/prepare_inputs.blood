@@ -1,0 +1,219 @@
+/// Derivatives retain the permissions and provenance of every dependency.
+/// Keep the source records until publication so a recipe can discard rejected
+/// variants without leaking their credits into the accepted model.
+namespace pe_importers
+
+struct ModelInputs {
+    records: pe_codec.SortedMap<std.json.Value>
+    authored: Option<std.json.Value> = .None
+}
+
+fn ModelInputs.new() -> ModelInputs {
+    ModelInputs { records: pe_codec.SortedMap.new<std.json.Value>() }
+}
+
+fn input_field(value: std.json.Value, key: str) -> std.json.Value {
+    if value.get_view(key) is .Some(v) { return v.to_owned() }
+    .Null
+}
+
+fn ModelInputs.include(mut inputs: ModelInputs, mut ctx: pe_plugin.AuthorCtx, id: str) fails { pe_plugin.PluginError } {
+    if inputs.records.contains(id) { return }
+    if !world.valid_id(id) {
+        fail pe_plugin.refused("invalid_request", "invalid asset id ${id}", "{}")
+    }
+    let .Some(text) = ctx.record("assets/${id}.asset.json")? else {
+        fail pe_plugin.refused("not_found", "unknown asset ${id}", "{}")
+    }
+    let rec = std.json.Value.parse(text) catch {
+        _ => fail pe_plugin.refused("invalid_data", "corrupt asset record ${id}", "{}")
+    }
+    if mo_json_str(rec, "digest", "").is_empty() {
+        fail pe_plugin.refused("invalid_data", "asset ${id} has no digest", "{}")
+    }
+    let _ = inputs.records.insert(id.clone(), move rec)
+}
+
+fn ModelInputs.include_pins(
+    mut inputs: ModelInputs, mut ctx: pe_plugin.AuthorCtx, pins: std.json.Value,
+) fails { pe_plugin.PluginError } {
+    let .List { items } = pins else {
+        fail pe_plugin.refused("invalid_request", "derivedFrom must be an array of asset pins", "{}")
+    }
+    if items.len() == 0u64 || items.len() > 64u64 {
+        fail pe_plugin.refused("invalid_request", "derivedFrom requires 1–64 source assets", "{}")
+    }
+    for i in 0u64..items.len() {
+        let row = items[i]
+        let id = mo_json_str(row, "id", "")
+        let digest = mo_json_str(row, "digest", "")
+        let exact = match row { .Object { keys, .. } => keys.len() == 2u64, _ => false }
+        if !exact || id.is_empty() || digest.is_empty() {
+            fail pe_plugin.refused("invalid_request", "derivedFrom[${i}] expects exactly id and digest", "{}")
+        }
+        if inputs.records.contains(id) {
+            fail pe_plugin.refused("invalid_request", "duplicate derivedFrom asset ${id}", "{}")
+        }
+        inputs.include(mut ctx, id)?
+        let .Some(rec) = inputs.records.get_view(id) else {
+            fail pe_plugin.refused("not_found", "unknown asset ${id}", "{}")
+        }
+        if mo_json_str(rec, "digest", "") != digest {
+            fail pe_plugin.refused("invalid_request", "derivedFrom[${i}] source digest mismatch for ${id}", "{}")
+        }
+        let payload = ctx.stored(digest, mo_json_str(rec, "format", "model"))?
+        let verified = match payload { .Some(data) => pe_codec.digest(data.view_of()) == digest, .None => false }
+        if !verified {
+            fail pe_plugin.refused("invalid_data", "derivedFrom[${i}] could not verify ${id}", "{}")
+        }
+    }
+}
+
+fn ModelInputs.inline_source(mut inputs: ModelInputs, digest: str, author: str, license: str, distribute: bool) {
+    let row = std.json.object()
+    row.push("kind", j_str("inline"))
+    row.push("digest", j_str(digest))
+    row.push("author", j_str(author))
+    row.push("license", j_str(license))
+    row.push("distribute", j_bool(distribute))
+    inputs.authored = .Some(row.finish())
+}
+
+fn model_credit(title: str, author: str, license: str, digest: str) -> std.json.Value {
+    let row = std.json.object()
+    row.push("title", j_str(title))
+    row.push("author", j_str(author))
+    row.push("license", j_str(license))
+    row.push("digest", j_str(digest))
+    row.finish()
+}
+
+fn keep_credit(mut records: pe_codec.SortedMap<std.json.Value>, credit: std.json.Value) fails { pe_plugin.PluginError } {
+    let digest = mo_json_str(credit, "digest", "")
+    if digest.is_empty() {
+        fail pe_plugin.refused("invalid_data", "missing local credit digest", "{}")
+    }
+    // Identical geometry may belong to different authors. Only coalesce a
+    // credit if both the content hash and the complete attribution match.
+    let key = digest.clone()
+    key.push(pe_codec.digest_str(encode_json_val(credit)))
+    let _ = records.insert(move key, credit.clone())
+}
+
+fn input_values(records: pe_codec.SortedMap<std.json.Value>) -> std.json.Value {
+    let values = Vec.new<std.json.Value>()
+    for i in 0u64..records.len() { values.push(records.val(i).to_owned()) }
+    j_list(move values)
+}
+
+fn joined_sources(set: pe_codec.SortedMap<bool>, separator: str) -> str {
+    let words = set.keys_view()
+    let result = ""
+    for i in 0u64..words.len() {
+        if i > 0u64 { result.push(separator) }
+        result.push(words[i])
+    }
+    result
+}
+
+fn ModelInputs.record(
+    inputs: ModelInputs, metadata: std.json.Value,
+) -> (std.json.Value, str, str, bool) fails { pe_plugin.PluginError } {
+    let sources = Vec.new<std.json.Value>()
+    let local = pe_codec.SortedMap.new<std.json.Value>()
+    let origins = pe_codec.SortedMap.new<std.json.Value>()
+    let authors = pe_codec.SortedMap.new<bool>()
+    let licenses = pe_codec.SortedMap.new<bool>()
+    let allowed = true
+    if inputs.authored is .Some(row) {
+        let author = mo_json_str(row, "author", "")
+        let license = mo_json_str(row, "license", "")
+        let digest = mo_json_str(row, "digest", "")
+        sources.push(row.clone())
+        keep_credit(mut local, model_credit("Authored geometry", author, license, digest))?
+        let _ = authors.insert(author.clone(), true)
+        let _ = licenses.insert(license.clone(), true)
+        allowed = mo_json_bool(row, "distribute", false)
+    }
+    let ids = inputs.records.keys_view()
+    for i in 0u64..ids.len() {
+        let rec = inputs.records.val(i)
+        let author = mo_json_str(rec, "author", "")
+        let license = mo_json_str(rec, "license", "")
+        let digest = mo_json_str(rec, "digest", "")
+        let distribute = mo_json_bool(rec, "distribute", false)
+        allowed = allowed && distribute
+        let _ = authors.insert(author.clone(), true)
+        let _ = licenses.insert(license.clone(), true)
+        let row = std.json.object()
+        row.push("id", j_str(ids[i]))
+        row.push("digest", j_str(digest))
+        row.push("author", j_str(author))
+        row.push("license", j_str(license))
+        row.push("distribute", j_bool(distribute))
+        sources.push(row.finish())
+        let meta = input_field(rec, "settings")
+        let provenance = input_field(meta, "provenance")
+        let fab = mo_json_str(provenance, "provider", "") == "Fab"
+        if fab {
+            let origin = std.json.object()
+            origin.push("provenance", provenance)
+            origin.push("license", j_str(license))
+            let _ = origins.insert(pe_codec.digest_str(encode_json_val(provenance)), origin.finish())
+        }
+        if meta.get_view("localCredits") is .Some(.List { items }) {
+            for k in 0u64..items.len() { keep_credit(mut local, items[k])? }
+        } else if !fab {
+            keep_credit(mut local, model_credit(ids[i], author, license, digest))?
+        }
+        if meta.get_view("origins") is .Some(.List { items }) {
+            for k in 0u64..items.len() {
+                let key = pe_codec.digest_str(encode_json_val(input_field(items[k], "provenance")))
+                let _ = origins.insert(move key, items[k].clone())
+            }
+        }
+    }
+    if sources.len() == 0u64 {
+        fail pe_plugin.refused("invalid_request", "missing model source", "{}")
+    }
+    let settings = imp_json_obj_set(metadata, "inputs", j_list(move sources))
+    if !local.is_empty() { settings = imp_json_obj_set(settings, "localCredits", input_values(local)) }
+    if !origins.is_empty() {
+        settings = imp_json_obj_set(settings, "provenance", input_field(origins.val(0u64), "provenance"))
+        settings = imp_json_obj_set(settings, "origins", input_values(origins))
+    }
+    let author = joined_sources(authors, ", ")
+    if author.len() > 256u64 { author = "Multiple authors (see inputs)" }
+    (move settings, author, joined_sources(licenses, " + "), allowed)
+}
+
+fn ModelInputs.publish(
+    inputs: ModelInputs, mut ctx: pe_plugin.AuthorCtx, id: str, metadata: std.json.Value,
+    report: std.json.Value, move vmd1: Vec<u8>,
+) -> std.json.Value fails { pe_plugin.PluginError } {
+    let (settings, author, license, distribute) = inputs.record(imp_json_obj_set(metadata, "report", report))?
+    let length = vmd1.len()
+    if ctx.project_backed {
+        if ctx.record("game.json")? is .Some(game) {
+            let budgets = input_field(imp_json_parse(game), "budgets")
+            let limit = mo_json_u64(input_field(budgets, "assets"), "maxFileBytes", world.ResolvedBudgets.default().assets.max_file_bytes)
+            if length > limit {
+                let mib = limit / 1048576u64
+                fail pe_plugin.refused("invalid_request", "derived model is over ${mib} MiB. Reduce triangle, image or animation budgets or raise game.budgets.assets.maxFileBytes", "{}")
+            }
+        }
+    }
+    let digest = ctx.keep("model", move vmd1)
+    let asset = write_project_model_record(mut ctx, id, digest, length, author, license, distribute, settings)
+    let result = std.json.object()
+    result.push("id", j_str(id))
+    result.push("digest", j_str(digest))
+    result.push("inputs", input_field(settings, "inputs"))
+    result.push("author", j_str(author))
+    result.push("license", j_str(license))
+    result.push("distribute", j_bool(distribute))
+    result.push("bytes", j_u64(length))
+    result.push("report", report)
+    result.push("asset", asset)
+    result.finish()
+}

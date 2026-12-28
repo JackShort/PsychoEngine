@@ -77,6 +77,7 @@ int32_t pe_script_dl_open_game(
 );
 
 uint64_t pe_script_dl_game_gates(void);
+int32_t pe_script_dl_game_stamp(uint8_t *out, size_t len);
 
 #ifdef __cplusplus
 }

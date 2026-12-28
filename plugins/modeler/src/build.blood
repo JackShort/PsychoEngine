@@ -1,36 +1,31 @@
-/// `model.build`: a recipe in, a model out.
-///
-/// So far a recipe is compiled and run, and its mistakes are told with their lines. The shapes of its document
-/// are built once the kernel gives those of the original for every step, see `docs/port-status.md`, row 27.
+/// `model.build`: a Venom recipe in, a real checked, textured, LOD-cooked `VMD1` model asset
+/// with fitted colliders, studio PNG previews, revision history, part restoration, and scene placement out.
 namespace pe_modeler
 
-/// The answer of a command that this version does not have yet. It never looks like a success.
-pub fn not_ready(cmd: str, what: str) -> pe_plugin.PluginError {
-    pe_plugin.refused("not_ready", "`$cmd` does not work in this version of the engine yet: $what", "{\"see\":\"docs/port-status.md\"}")
-}
-
 /// The text of an argument, or none.
-priv fn text_arg(args: std.json.Value, name: str) -> Option<str> {
+pub fn text_arg(args: std.json.Value, name: str) -> Option<str> {
     match args.get_view(name) { .Some(.Str { value }) => .Some(value.clone()), _ => .None }
 }
 
-/// The recipe: given, or read from a file of the project.
-priv fn recipe_source(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
-    let text = match (text_arg(args, "source"), text_arg(args, "path")) {
-        (.Some(_), .Some(_)) => fail pe_plugin.refused("two_recipes", "Give either source or path, not both.", "{}")
-        (.Some(t), .None) => t
-        (.None, .Some(p)) => match ctx.file(p)? {
-            .Some(t) => t
-            .None => fail pe_plugin.refused("recipe_not_found", "There is no recipe file at `$p` in the project.", "{}")
-        }
-        (.None, .None) => fail pe_plugin.refused("recipe_required", "A new model needs a recipe.", "{\"fix\":\"Pass source or path. Read guide model first.\"}")
-    }
-    if text.trim().len() == 0u64 { fail pe_plugin.refused("recipe_required", "The recipe is empty.", "{}") }
-    if text.len() > MAX_SOURCE { fail pe_plugin.refused("recipe_too_long", "A recipe may be at most ${MAX_SOURCE / 1024u64} KiB.", "{}") }
-    text
+pub fn bool_arg(args: std.json.Value, name: str, fallback: bool) -> bool {
+    match args.get_view(name) { .Some(.Bool { value }) => value, _ => fallback }
 }
 
-/// Run a recipe with values for its parameters. Its mistakes end the command.
+pub fn u64_arg(args: std.json.Value, name: str, fallback: u64) -> u64 {
+    match args.get_view(name) {
+        .Some(.Number { value }) => (try std.num.parse_u64(value.text)).ok() ?? fallback
+        _ => fallback
+    }
+}
+
+pub fn f64_arg(args: std.json.Value, name: str, fallback: f64) -> f64 {
+    match args.get_view(name) {
+        .Some(.Number { value }) => (try std.num.parse_f64(value.text)).ok() ?? fallback
+        _ => fallback
+    }
+}
+
+/// Run a recipe with values for its parameters. Its mistakes end the command with exact line numbers.
 pub fn run_recipe(mut ctx: pe_plugin.AuthorCtx, source: str, params_json: str) -> recipe.Report fails { pe_plugin.PluginError } {
     let told = ctx.script("recipe", source, params_json)?
     let report = std.json.decode<recipe.Report>(told) catch { _ => fail pe_plugin.refused("recipe_failed", "The recipe ended without a document.", "{}") }
@@ -38,15 +33,631 @@ pub fn run_recipe(mut ctx: pe_plugin.AuthorCtx, source: str, params_json: str) -
     let first = report.mistakes[0u64]
     let place = match first.line { .Some(l) => "Line $l: ", .None => "" }
     let more = if report.mistakes.len() > 1u64 { " There are ${report.mistakes.len() - 1u64} more, see `mistakes`." } else { "" }
-    fail pe_plugin.refused(first.code, "$place${first.message}$more", "{\"mistakes\":${std.json.encode(report.mistakes)}}")
+    let det = Fields.new()
+    det.put("mistakes", report.mistakes)
+    if !report.logs.is_empty() { det.put("logs", report.logs) }
+    if first.line is .Some(l) { det.put("line", l) }
+    if !first.fix.is_empty() { det.put("fix", first.fix) }
+    fail pe_plugin.refused(first.code, "$place${first.message}$more", det.text())
 }
 
-priv fn build_model(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { pe_plugin.PluginError } {
+/// Loaded asset record + modeler `Record` + revision history map from `assets/<id>.asset.json`.
+pub struct LoadedModelAsset {
+    pub asset_json: std.json.Value
+    pub record: Record
+    pub history: Map<str, str>
+    pub files: Vec<str>
+    pub vmd_digest: str
+    pub author: str
+    pub license: str
+    pub distribute: bool
+}
+
+pub fn load_modeler_asset(mut ctx: pe_plugin.AuthorCtx, id: str) -> LoadedModelAsset fails { pe_plugin.PluginError } {
+    let .Some(rtxt) = ctx.record("assets/${id}.asset.json")? else {
+        fail pe_plugin.refused("unknown_model", "There is no model `$id` at ${ctx.revision}.", "{\"fix\":\"Build it with model.build, or name another revision.\"}")
+    }
+    let val = std.json.Value.parse(rtxt) catch {
+        _ => fail pe_plugin.refused("bad_asset", "Asset record `assets/${id}.asset.json` is not valid JSON.", "{}")
+    }
+    let settings = match val.get_view("settings") { .Some(sv) => sv.to_owned(), .None => std.json.object().finish() }
+    let .Some(mval) = settings.get_view(RECORD_FIELD) else {
+        fail pe_plugin.refused("not_a_recipe_model", "`$id` was imported, not built from a recipe.", "{\"fix\":\"Use models.inspect for imported models.\"}")
+    }
+    let rec = Record.read(id, std.json.encode(mval))?
+    let history = Map.new<str, str>()
+    if settings.get_view("modelerHistory") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if values[i] is .Str { value } { history.insert(keys[i].clone(), value.clone()) }
+        }
+    }
+    let files: Vec<str> = []
+    if settings.get_view("files") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i] is .Str { value } { files.push(value.clone()) }
+        }
+    }
+    LoadedModelAsset {
+        asset_json: move val
+        record: move rec
+        history: move history
+        files: move files
+        vmd_digest: text_arg(val, "digest") ?? ""
+        author: text_arg(val, "author") ?? ctx.actor.clone()
+        license: text_arg(val, "license") ?? "Original work made for this project"
+        distribute: bool_arg(val, "distribute", true)
+    }
+}
+
+/// Load a historical `Record` snapshot for `id` at `rev` from `history` map (falling back to current record if matching).
+pub fn load_history_record(
+    mut ctx: pe_plugin.AuthorCtx,
+    id: str,
+    loaded: LoadedModelAsset,
+    rev: str,
+) -> Record fails { pe_plugin.PluginError } {
+    if rev == ctx.revision || rev == loaded.record.digest { return loaded.record.clone() }
+    if loaded.history.get_cloned(rev) is .Some(snap_digest) {
+        if ctx.stored(snap_digest, "json")? is .Some(bytes) {
+            let txt = std.text.from_utf8_lossy(bytes.view_of())
+            return Record.read(id, txt)?
+        }
+    }
+    fail pe_plugin.refused("unknown_revision", "Revision `$rev` is not in the stored history of `$id`.", "{\"fix\":\"Pass a revision returned by an earlier model.build.\"}")
+}
+
+/// Load an arbitrary `art.ModelFile` (`VMD1`) from `assets/<id>.asset.json` + `ctx.stored`.
+pub fn load_vmd1_asset(mut ctx: pe_plugin.AuthorCtx, id: str) -> (std.json.Value, art.ModelFile, Vec<u8>) fails { pe_plugin.PluginError } {
+    let .Some(rtxt) = ctx.record("assets/${id}.asset.json")? else {
+        fail pe_plugin.refused("unknown_model", "There is no model `$id` at ${ctx.revision}.", "{}")
+    }
+    let val = std.json.Value.parse(rtxt) catch {
+        _ => fail pe_plugin.refused("bad_asset", "Asset record for `$id` is corrupt.", "{}")
+    }
+    let digest = text_arg(val, "digest") ?? ""
+    let fmt = text_arg(val, "format") ?? "model"
+    let .Some(raw) = ctx.model_bytes_of(id, val)? else {
+        fail pe_plugin.refused("missing_model", "Stored $fmt payload for `$id` ($digest) is missing.", "{}")
+    }
+    let mf = art.ModelFile.read(raw.view_of()) catch {
+        e => fail pe_plugin.refused("bad_model", "Asset `$id` is not a valid VMD1 model: ${e}", "{}")
+    }
+    (move val, move mf, move raw)
+}
+
+/// Output of rebuilding a stored `Record` into a full `kernel.Model`.
+pub struct RebuiltModel {
+    pub own: recipe.Doc
+    pub doc: recipe.Doc
+    pub model: kernel.Model
+    pub notes: Vec<recipe.Note>
+    pub missing: Vec<kernel.check.Finding> = []
+    pub kept: Map<str, Kept>
+    pub notices: Vec<str>
+}
+
+/// Rebuild a `Record` into a textured `kernel.Model` (used by `model.inspect`, `model.export`, `model.build` restore).
+pub fn rebuild_record_model(
+    mut ctx: pe_plugin.AuthorCtx,
+    rec: Record,
+    only_layer: Option<kernel.finish.Only>,
+) -> RebuiltModel fails { pe_plugin.PluginError } {
+    let cache = kernel.eval.Cache.new()
+    cached_rebuild(mut cache, mut ctx, rec, only_layer)?
+}
+
+fn cached_rebuild(
+    mut cache: kernel.eval.Cache, mut ctx: pe_plugin.AuthorCtx,
+    rec: Record, only_layer: Option<kernel.finish.Only>,
+) -> RebuiltModel fails { pe_plugin.PluginError } {
+    let params_json = std.json.encode(rec.params)
+    let rep = stored_recipe(mut ctx,rec.source,params_json,rec.libraries)?
+    let .Some(own) = rep.document else {
+        fail pe_plugin.refused("recipe_failed", "The stored recipe ended without a document.", "{}")
+    }
+    decal_names(mut own,rec.images)
+    let doc = own.clone()
+    let still = Map.new<str, Kept>()
+    let notices: Vec<str> = []
+    for i in 0u64..rec.kept.len() {
+        let name = rec.kept.keys_view()[i]
+        let k = rec.kept.values_view()[i]
+        let holds = item_holds(own, name, k) catch { e => fail explained(e) }
+        if holds {
+            still.insert(name.clone(), k.clone())
+        } else {
+            notices.push("The recipe now makes a different `$name`, so the one kept from ${k.revision} was let go. Restore it again to bring it back.")
+        }
+    }
+    item_put(mut doc, still) catch { e => fail explained(e) }
+    if rec.quality == "draft" { draft_geometry(mut doc) }
+
+    let decal_pngs=decal_bytes(mut ctx,doc,rec.images,still)?
+
+    let (model, _) = kernel.eval.evaluate(doc, mut cache) catch { e => fail explained(e) }
+    let missing = settle_shared(mut ctx, mut model, .Some(rec.clone()))?
+    let q = Quality.of(rec.quality) ?? (Quality.of("standard") ?? Quality { texture: 1024u32, coarse: 10u64 })
+    finish_model(mut model, doc.finish, q.texture, decal_pngs, only_layer) catch { e => fail explained(e) }
+
+    RebuiltModel { own: move own, doc: move doc, model: move model, notes: rep.notes, missing: move missing, kept: move still, notices: move notices }
+}
+
+/// Resolve the recipe text from `source`, `path`, or an existing stored `Record`.
+priv fn resolve_recipe_source(
+    mut ctx: pe_plugin.AuthorCtx,
+    args: std.json.Value,
+    before: Option<Record>,
+) -> (str, bool) fails { pe_plugin.PluginError } {
+    let (text, fresh) = match (text_arg(args, "source"), text_arg(args, "path")) {
+        (.Some(_), .Some(_)) => fail pe_plugin.refused("two_recipes", "Give either source or path, not both.", "{}")
+        (.Some(t), .None) => (t, true)
+        (.None, .Some(p)) => match ctx.file(p)? {
+            .Some(t) => (t, true)
+            .None => fail pe_plugin.refused("recipe_not_found", "There is no recipe file at `$p` in the project.", "{}")
+        }
+        (.None, .None) => match before {
+            .Some(r) => (r.source.clone(), false)
+            .None => fail pe_plugin.refused("recipe_required", "A new model needs a recipe.", "{\"fix\":\"Pass source or path. Read guide model first.\"}")
+        }
+    }
+    if text.trim().len() == 0u64 { fail pe_plugin.refused("recipe_required", "The recipe is empty.", "{}") }
+    if text.len() > MAX_SOURCE { fail pe_plugin.refused("recipe_too_long", "A recipe may be at most ${MAX_SOURCE / 1024u64} KiB.", "{}") }
+    (move text, fresh)
+}
+
+/// Check which previously chosen params are dropped when a fresh recipe replaces an old one.
+priv fn forgotten_params_notice(
+    old_params: Map<str, std.json.Value>,
+    now_params: Map<str, std.json.Value>,
+    declared: Map<str, recipe.DocParam>,
+) -> Option<str> {
+    let msgs: Vec<str> = []
+    let back = Fields.new()
+    for i in 0u64..old_params.len() {
+        let k = old_params.keys_view()[i]
+        let v = old_params.values_view()[i]
+        if now_params.contains(k) { continue }
+        match declared.get_cloned(k) {
+            .Some(dp) => {
+                if std.json.encode(dp.value) != std.json.encode(v) {
+                    msgs.push("`$k` is ${std.json.encode(dp.value)} again, not ${std.json.encode(v)}")
+                    back.raw(k, std.json.encode(v))
+                }
+            }
+            .None => {
+                msgs.push("`$k` (${std.json.encode(v)}) is gone")
+            }
+        }
+    }
+    if msgs.is_empty() { return .None }
+    let keep = if back.is_empty() { "" } else { " To keep them, send params: ${back.text()}." }
+    .Some("A new recipe starts from its own params: ${std.text.join(msgs, ", ")}.$keep")
+}
+
+/// Format texture summary JSON matching `origin/main:plugins/modeler/src/build.rs::texture`.
+priv fn texture_summary_json(model: kernel.Model, doc: recipe.Doc, grade: str, cap: u32) -> Option<str> {
+    let .Some(f) = model.finish else { return .None }
+    let asked = doc.finish.contains("atlas")
+    let why = if f.wanted > cap {
+        let more = if f.wanted > 2048u32 { "ultra" } else if f.wanted > 1024u32 { "high" } else { "standard" }
+        "${if asked { "The recipe asks for" } else { "This model has detail for" }} ${f.wanted}. Quality `$grade` stops at $cap, `$more` does not."
+    } else if asked {
+        "The recipe asks for it."
+    } else {
+        "Enough for the area and finest detail, at ${kernel.fixed(f.texel * 1000.0, 2)} mm a texel."
+    }
+    let o = Fields.new()
+    o.put("size", f.size())
+    o.put("wanted", f.wanted)
+    o.put("why", why)
+    if f.advice() is .Some(a) { o.put("advice", a) }
+    .Some(o.text())
+}
+
+/// Format compact check report JSON for `model.build`.
+priv fn brief_report_json(rep: kernel.check.Report) -> str {
+    let o = Fields.new()
+    o.put("ok", rep.ok)
+    let findings_json: Vec<str> = []
+    let shown = std.num.min(rep.findings.len(), 12u64)
+    for i in 0u64..shown { findings_json.push(std.json.encode(rep.findings[i].to_json())) }
+    o.raw("findings", "[${std.text.join(findings_json, ",")}]")
+    if rep.findings.len() > 12u64 { o.put("more", rep.findings.len() - 12u64) }
+    o.put("size", rep.size)
+    o.put("triangles", rep.triangles)
+    o.text()
+}
+
+/// Execute `model.build` end-to-end!
+pub fn build_model(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { pe_plugin.PluginError } {
+    build_model_seeded(mut ctx,args_json,.None)?
+}
+
+/// Branch merges supply the evaluated source and grafts they selected. The
+/// original asset remains the history and permission baseline while cooking.
+fn build_model_seeded(mut ctx:pe_plugin.AuthorCtx,args_json:str,seed:Option<Record>) -> str fails { pe_plugin.PluginError } {
+    let cache = kernel.eval.Cache.new()
+    cached_build(mut cache, mut ctx, args_json, seed)?
+}
+
+fn cached_build(
+    mut cache: kernel.eval.Cache, mut ctx: pe_plugin.AuthorCtx,
+    args_json: str, seed: Option<Record>,
+) -> str fails { pe_plugin.PluginError } {
     let args = std.json.Value.parse(args_json) catch { _ => fail pe_plugin.refused("invalid_request", "The arguments are no JSON object.", "{}") }
-    if text_arg(args, "id") is .None { fail pe_plugin.refused("invalid_request", "model.build needs the `id` of the model.", "{}") }
-    let source = recipe_source(mut ctx, args)?
-    let params = match args.get_view("params") { .Some(v) => std.json.encode(v), .None => "{}" }
-    let report = run_recipe(mut ctx, source, params)?
-    let .Some(doc) = report.document else { fail pe_plugin.refused("recipe_failed", "The recipe ended without a document.", "{}") }
-    fail not_ready("model.build", "the recipe is right and describes ${doc.parts.len()} parts in ${doc.nodes.len()} steps, but its shapes are not built and nothing was saved.")
+    let .Some(id) = text_arg(args, "id") else { fail pe_plugin.refused("invalid_request", "model.build needs the `id` of the model.", "{}") }
+    if !world.valid_id(id) { fail pe_plugin.refused("invalid_id", "Model id `$id` is not a valid identifier.", "{}") }
+
+    let dry_run = bool_arg(args, "dryRun", false)
+    let strict = bool_arg(args, "strict", false)
+    let only_parts: Vec<str> = []
+    if args.get_view("only") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i] is .Str { value } { only_parts.push(value.clone()) }
+        }
+    }
+    let full = only_parts.is_empty()
+
+    let style = picture_style(args)?
+    let start_at = std.perf.now_ns()
+    // 1. Load existing model record & history (if this model ID already exists).
+    let before_loaded: Option<LoadedModelAsset> = match ctx.record("assets/${id}.asset.json")? {
+        .Some(_) => .Some(load_modeler_asset(mut ctx, id)?)
+        .None => .None
+    }
+    let before_record: Option<Record> = if seed is .Some(r) { .Some(r.clone()) }
+        else { match before_loaded { .Some(bl) => .Some(bl.record.clone()), .None => .None } }
+
+    // 2. Resolve recipe source & quality.
+    let (source, fresh_source) = resolve_recipe_source(mut ctx, args, before_record.clone())?
+    let quality_name = text_arg(args, "quality") ?? (match before_record { .Some(r) => if r.quality.is_empty() { "standard" } else { r.quality.clone() }, .None => "standard" })
+    let quality = quality_asked(quality_name)?
+
+    // 3. Merge params: omit source -> merge into prior params; fresh source -> start fresh from caller params.
+    let params = Map.new<str, std.json.Value>()
+    if !fresh_source {
+        if before_record is .Some(br) {
+            for i in 0u64..br.params.len() {
+                params.insert(br.params.keys_view()[i].clone(), br.params.values_view()[i].clone())
+            }
+        }
+    }
+    if args.get_view("params") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if values[i] is .Null {
+                let _ = params.remove(keys[i])
+            } else {
+                params.insert(keys[i].clone(), values[i].clone())
+            }
+        }
+    }
+
+    // 4. Execute recipe via `ctx.script("recipe", source, params_json)`.
+    let params_json = std.json.encode(params)
+    let pins=match before_record { .Some(br)=>br.libraries.clone(), .None=>Map.new<str,std.json.Value>() }
+    let program=live_program(mut ctx,source,pins,args)?
+    let rep=run_recipe(mut ctx,program.source,params_json)?
+    let .Some(own_doc) = rep.document else {
+        fail pe_plugin.refused("recipe_failed", "The recipe ended without a document.", "{}")
+    }
+
+    let notices=program.notices.clone()
+    if fresh_source {
+        if before_record is .Some(br) {
+            if forgotten_params_notice(br.params, params, own_doc.params) is .Some(n) { notices.push(move n) }
+        }
+    }
+
+    let image_digests = decal_resolve(mut ctx,mut own_doc,before_record,fresh_source,mut notices)?
+
+    // 5. Handle part restoration (`restore: { part, revision }` | list | "clear") + prior kept parts.
+    let kept = match before_record { .Some(br) => br.kept.clone(), .None => Map.new<str, Kept>() }
+    if args.get_view("restore") is .Some(rv) {
+        if rv is .Str { value } {
+            if value == "clear" { kept = Map.new<str, Kept>() }
+        } else {
+            let reqs: Vec<std.json.Value> = []
+            match rv {
+                .List { items } => { for i in 0u64..items.len() { reqs.push(items[i].clone()) } }
+                .Object { .. } => reqs.push(rv.to_owned())
+                _ => {}
+            }
+            let .Some(bl) = before_loaded else {
+                fail pe_plugin.refused("no_history", "Cannot restore parts of `$id` before it has been built.", "{}")
+            }
+            for req in reqs {
+                let .Some(part_name) = text_arg(req, "part") else {
+                    fail pe_plugin.refused("bad_restore", "restore needs `part` and `revision`.", "{\"fix\":\"restore: {part: \\\"knob\\\", revision: \\\"...\\\"}\"}")
+                }
+                let .Some(target_rev) = text_arg(req, "revision") else {
+                    if kept.remove(part_name) is .None {
+                        fail pe_plugin.refused("nothing_restored", "`$part_name` already follows the recipe.", "{\"fix\":\"Add the revision to bring it back from.\"}")
+                    }
+                    notices.push("`$part_name` follows the recipe again.")
+                    continue
+                }
+                let old_rec = load_history_record(mut ctx, id, bl, target_rev)?
+                let old = read_with_kept(mut ctx,old_rec.source,old_rec.params,old_rec.kept,old_rec.images,old_rec.libraries)?
+                let k = item_keep(own_doc, old.doc, part_name, target_rev) catch { e => fail explained(e) }
+                k.images = decal_pieces(old_rec,k.piece)
+                kept.insert(part_name.clone(), move k)
+            }
+        }
+    }
+
+    // Re-check kept parts against `own_doc`: edits to a kept part in the recipe win over restoration!
+    let doc = own_doc.clone()
+    let active_kept = Map.new<str, Kept>()
+    for i in 0u64..kept.len() {
+        let kname = kept.keys_view()[i]
+        let k = kept.values_view()[i]
+        let holds = item_holds(own_doc, kname, k) catch { e => fail explained(e) }
+        if holds {
+            active_kept.insert(kname.clone(), k.clone())
+        } else {
+            notices.push("The recipe now makes a different `$kname`, so the one kept from ${k.revision} was let go. Restore it again to bring it back.")
+        }
+    }
+    item_put(mut doc, active_kept) catch { e => fail explained(e) }
+
+    // 6. If `only: [parts]` is given, extract ONLY those parts (dry run, never saves!).
+    if !only_parts.is_empty() {
+        doc = extract(doc, only_parts.clone()) catch { e => fail explained(e) }
+    }
+
+    if quality_name == "draft" {
+        draft_geometry(mut doc)
+        notices.push("This is a draft: textures are small and `displace` has only its largest bumps. Build once more with quality: \"standard\" to finish.")
+    }
+
+    // 7. Load the pictures visible in the finished document, including restored pieces.
+    let decal_pngs=decal_bytes(mut ctx,doc,image_digests,active_kept)?
+
+    let shapes_at = std.perf.now_ns()
+    // 8. Evaluate geometry via `packages/kernel`!
+    let (model, eval_stats) = kernel.eval.evaluate(doc, mut cache) catch { e => fail explained(e) }
+    let check_at = std.perf.now_ns()
+    let gone = settle_shared(mut ctx, mut model, before_record)?
+    let count = model.triangles()
+    if count > 30_000u64 && (quality_name == "draft" || !full || dry_run) {
+        notices.push("The full build will take longer, mostly for textures and for levels made from $count triangles. Both are kept while shapes and masks stay, so a new colour after that is quick.")
+    }
+
+    // 9. Run geometric & motion checks via `kernel.check.check`!
+    let check_report = kernel.check.check(model, doc)
+    let painted = kernel.check.painted(doc, cache)
+    let narrowed = kernel.check.narrowed(doc, cache)
+    add_build_findings(mut check_report, full, doc, cache, rep.notes, gone, painted)
+    if strict && !check_report.ok {
+        let det = Fields.new()
+        det.raw("report", brief_report_json(check_report))
+        det.put("fix", "Repair the problems, or build without strict.")
+        fail pe_plugin.refused("model_has_problems", "The model was not saved because strict is set and the checks found problems.", det.text())
+    }
+
+    // 10. Synthesize procedural PBR texture atlas & material layers!
+    let textures_at = std.perf.now_ns()
+    finish_model(mut model, doc.finish, quality.texture, decal_pngs, .None) catch { e => fail explained(e) }
+
+    // 11. Fit real colliders & construct canonical `Record`!
+    let colliders_at = std.perf.now_ns()
+    let (facts, marks, fits_by_part, reused_fits) = model_facts_with_history(model, before_record)
+    let record = Record.describe(model, facts)
+    record.source = source.clone()
+    record.params = params.clone()
+    record.kept = active_kept.clone()
+    record.images = image_digests.clone()
+    record.libraries=program.pins.clone()
+    record.quality = quality_name.clone()
+    record.attach(facts)
+    record.remember(model, marks, doc.finish.contains("atlas"))
+
+    let pictures_at = std.perf.now_ns()
+    // 12. Draw the requested views and passes on one contact sheet.
+    let out = Fields.new()
+    library_versions(record.libraries,false,mut out)
+    if !record.shared.is_empty() { out.put("shared", record.shared) }
+    if !rep.logs.is_empty() { out.put("logs", rep.logs) }
+    if !painted.is_empty() { out.put("painted", describe_regions(painted)) }
+    if !narrowed.is_empty() {
+        out.put("narrowed", [narrowed[i].clone() for i in 0u64..std.num.min(narrowed.len(), 20u64)])
+    }
+    let previews: Vec<str> = []
+    let thumbs: Vec<str> = []
+    let shots = parse_preview_shots(model, args, ["hero", "front", "right", "top"])?
+    if !shots.is_empty() {
+        if !record.shared.is_empty() { notices.push(shared_notice(record.shared, false)) }
+        let sheet = draw_requested(mut ctx,id,model,quality,shots,style,check_report.findings,mut out)?
+        let (_, ppath, tjson) = keep_preview_picture(mut ctx, sheet, id)
+        previews.push(ppath)
+        thumbs.push(tjson)
+    }
+    if args.get_view("reference") is .Some(r) {
+        compare_reference(mut ctx,id,model,quality,r,style,false,mut out,mut previews,mut thumbs)?
+    }
+
+    // 13. Build changes diff against `before_record` (or first-build added list).
+    let changes_json = match before_record {
+        .Some(old) => {
+            if !only_parts.is_empty() {
+                // For `only` partial dry-run, never report omitted parts as removed!
+                let sub_old = old.clone()
+                sub_old.materials = record.materials.clone()
+                sub_old.clips = record.clips.clone()
+                sub_old.parts = [p.clone() for p in old.parts if only_parts.contains(p.name)]
+                compare_records(sub_old, record)
+            } else {
+                compare_records(old, record)
+            }
+        }
+        .None => {
+            let cf = Fields.new()
+            cf.put("added", [p.name.clone() for p in record.parts])
+            cf.put("removed", Vec.new<str>())
+            cf.raw("changed", "{}")
+            cf.put("unchanged", 0u64)
+            cf.text()
+        }
+    }
+
+    let cook_at = std.perf.now_ns()
+    // 14. Cook `VMD1` binary & save asset record + history + optional scene placement (when `full && !dry_run`).
+    out.put("id", id)
+    out.put("digest", record.digest)
+    out.put("size", record.size)
+    out.put("triangles", record.triangles)
+    out.put("partCount", record.parts.len())
+    out.raw("report", brief_report_json(check_report))
+    if texture_summary_json(model, doc, quality_name, quality.texture) is .Some(tex_json) {
+        out.raw("texture", tex_json)
+    }
+    out.raw("changes", changes_json)
+    if !shots.is_empty() { out.put("views", [s.label.clone() for s in shots]) }
+    out.put("previews", previews)
+    out.raw("thumbnails", "[${std.text.join(thumbs, ",")}]")
+
+    if !record.clips.is_empty() { out.put("clips", record.clips) }
+    if before_record is .None && !own_doc.params.is_empty() {
+        let pf = Fields.new()
+        for i in 0u64..own_doc.params.len() {
+            pf.raw(own_doc.params.keys_view()[i], std.json.encode(own_doc.params.values_view()[i].value))
+        }
+        out.raw("params", pf.text())
+    }
+    if !active_kept.is_empty() {
+        let rf = Fields.new()
+        for i in 0u64..active_kept.len() {
+            rf.put(active_kept.keys_view()[i], active_kept.values_view()[i].from())
+        }
+        out.raw("restored", rf.text())
+    }
+
+    let levels_ns = 0u64
+    let imported_at = std.perf.now_ns()
+    if full {
+        let cooked = cook_kernel_model(id,model,quality,.Some(doc.finish.clone()))?
+        levels_ns = cooked.levels_ns
+        imported_at = std.perf.now_ns()
+        for note in cooked.notices {notices.push(note.clone())}
+        let byte_len = cooked.bytes.len()
+        out.put("bytes", byte_len)
+        out.put("vmdDigest", cooked.digest)
+        out.put("levels", cooked.levels)
+
+        // Check whether model record & VMD1 bytes are unchanged (so `EngineService.save_edit` emits `unchanged: true`!).
+        let same_as_before = match before_loaded {
+            .Some(bl) => seed is .None && bl.record.digest == record.digest && bl.vmd_digest == cooked.digest
+                && (text_arg(args,"author") ?? bl.author.clone()) == bl.author
+                && (text_arg(args,"license") ?? bl.license.clone()) == bl.license
+                && bool_arg(args,"distribute",bl.distribute) == bl.distribute
+                && same_json(bl.record.kept, record.kept) && same_json(bl.record.images, record.images)
+                && bl.record.source == record.source && same_json(bl.record.params, record.params)
+                && bl.record.quality == record.quality && args.get_view("place") is .None
+            .None => false
+        }
+
+        let placed_json = "{}"
+        let prior=if before_loaded is .Some(asset) {place_child(place_child(asset.asset_json,"settings"),"modelerPlacement")} else {std.json.object().finish()}
+        let stamps=prior.encode()
+        if args.get_view("place") is .Some(pv) {
+            let placed=build_placement(mut ctx,id,model,record,fits_by_part.view_of(),pv,prior)?
+            if !dry_run {apply_placement_to_scene(mut ctx,placed)}
+            let pf=Fields.new()
+            pf.raw("bodies",placed.bodies_json);pf.put("joints",placed.joint_count)
+            if placed.script is .Some(script) {pf.put("script",script)}
+            if placed.drives is .Some(drives) {pf.raw("drives",drives)}
+            placed_json=pf.text()
+            stamps=placed.stamps.clone()
+            for n in placed.notices {notices.push(n.clone())}
+        }
+        if !dry_run {
+            if !same_as_before {
+                let vmd_digest = ctx.keep("model", move cooked.bytes)
+                // Persist history snapshot JSONs keyed by base revision + content digest.
+                let history = match before_loaded { .Some(bl) => bl.history.clone(), .None => Map.new<str, str>() }
+                let attached_files = Vec.new<str>()
+                if before_loaded is .Some(bl) {
+                    for f in bl.files { if !attached_files.contains(f) { attached_files.push(f.clone()) } }
+                    // Index prior revision under `ctx.revision` (which is the base revision being updated).
+                    let old_snap_str = std.json.encode(bl.record)
+                    let old_snap_b: [u8] = old_snap_str
+                    let old_v = Vec.with_capacity<u8>(old_snap_b.len())
+                    art.push_slice(mut old_v, old_snap_b)
+                    let old_dig = ctx.keep("json", move old_v)
+                    history.insert(ctx.revision.clone(), old_dig.clone())
+                    history.insert(bl.record.digest.clone(), old_dig.clone())
+                    let old_fn = "${old_dig}.json"
+                    if !attached_files.contains(old_fn) { attached_files.push(move old_fn) }
+                }
+                let cur_snap_str = std.json.encode(record)
+                let cur_snap_b: [u8] = cur_snap_str
+                let cur_v = Vec.with_capacity<u8>(cur_snap_b.len())
+                art.push_slice(mut cur_v, cur_snap_b)
+                let cur_dig = ctx.keep("json", move cur_v)
+                history.insert(record.digest.clone(), cur_dig.clone())
+                let cur_fn = "${cur_dig}.json"
+                if !attached_files.contains(cur_fn) { attached_files.push(move cur_fn) }
+                for image in move record.pictures() {
+                    let ifn = "${image}.png"
+                    if !attached_files.contains(ifn) { attached_files.push(move ifn) }
+                }
+
+                let raw_author = text_arg(args, "author") ?? (match before_loaded { .Some(bl) => bl.author.clone(), .None => ctx.actor.clone() })
+                let author = if raw_author.trim().is_empty() { "modeler" } else { raw_author }
+                let license = text_arg(args, "license") ?? (match before_loaded { .Some(bl) => bl.license.clone(), .None => "Original work made for this project" })
+                let distribute = match args.get_view("distribute") {
+                    .Some(.Bool { value }) => value
+                    _ => match before_loaded { .Some(bl) => bl.distribute, .None => true }
+                }
+
+                let settings_f = Fields.new()
+                settings_f.put(RECORD_FIELD, record)
+                if !record.shared.is_empty() { settings_f.raw("materials", bind_shared(record.shared)) }
+                settings_f.put("modelerHistory", history)
+                if stamps!="{}" {settings_f.raw("modelerPlacement",stamps)}
+                settings_f.put("files", attached_files)
+                let lvls_wrap = Fields.new()
+                lvls_wrap.put("rows", cooked.levels)
+                settings_f.raw("levels", lvls_wrap.text())
+
+                let asset_f = Fields.new()
+                asset_f.put("digest", vmd_digest)
+                asset_f.put("format", "model")
+                asset_f.put("source", "assets/data/${vmd_digest}.model")
+                asset_f.put("license", license)
+                asset_f.put("author", author)
+                asset_f.put("distribute", distribute)
+                asset_f.put("bytes", byte_len)
+                asset_f.raw("settings", settings_f.text())
+
+                ctx.write("assets/${id}.asset.json", asset_f.text())
+            }
+            ctx.lean = true
+
+        } else {
+            out.put("dryRun", true)
+        }
+        out.raw("placed", placed_json)
+    } else {
+        out.put("only", only_parts)
+        out.put("dryRun", true)
+        out.raw("placed", "{}")
+    }
+
+    if !notices.is_empty() { out.put("notices", notices) }
+    let timings = Fields.new()
+    let elapsed = imported_at-cook_at
+    timings.put("recipe", measured_ms(shapes_at-start_at))
+    timings.put("shapes", measured_ms(check_at-shapes_at))
+    timings.put("check", measured_ms(textures_at-check_at))
+    timings.put("textures", measured_ms(colliders_at-textures_at))
+    timings.put("colliders", measured_ms(pictures_at-colliders_at))
+    timings.put("pictures", measured_ms(cook_at-pictures_at))
+    timings.put("import", measured_ms(elapsed.saturating_sub(levels_ns)))
+    timings.put("levels", measured_ms(levels_ns))
+    timings.put("save", measured_ms(std.perf.now_ns()-imported_at))
+    timings.put("cook", measured_ms(elapsed))
+    timings.put("reused", "${eval_stats.reused} of ${eval_stats.nodes} shapes, $reused_fits of ${record.parts.len()} colliders")
+    out.raw("ms",timings.text())
+    out.text()
 }

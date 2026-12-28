@@ -56,6 +56,8 @@ pub fn GlossyPrograms.new(mut d: pe_gpu_abi.GpuDevice, kept: Kept) -> GlossyProg
 
 pub struct Glossy {
     size: [u32; 2]
+    images: [pe_gpu_abi.Image; 5]
+    views: [pe_gpu_abi.ImageView; 5]
     /// What hits are lit with, and the frame
     scene: pe_gpu_abi.BindGroup
     trace: pe_gpu_abi.BindGroup
@@ -68,12 +70,12 @@ pub struct Glossy {
 pub fn Glossy.new(mut k: Keeper, p: GlossyPrograms, width: u32, height: u32, of: GlossyInputs, scene: [pe_gpu_abi.BindGroupEntry]) -> Glossy fails { KeepError, pe_gpu_abi.AbiError } {
     let size = [std.num.max((width + 1u32) / 2u32, 1u32), std.num.max((height + 1u32) / 2u32, 1u32)]
     let half = pe_gpu_abi.ImageDesc { width: size[0u64], height: size[1u64], format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: gpu.TEX_SAMPLED | gpu.TEX_STORAGE }
-    let (_, hits) = k.seen(.Rest, "glossy hits", half, pe_gpu_abi.VIEW_2D)?
-    let (_, rays) = k.seen(.Rest, "glossy rays", half, pe_gpu_abi.VIEW_2D)?
-    let (_, shared) = k.seen(.Rest, "glossy shared hits", half, pe_gpu_abi.VIEW_2D)?
+    let (hits_img, hits) = k.seen(.Rest, "glossy hits", half, pe_gpu_abi.VIEW_2D)?
+    let (rays_img, rays) = k.seen(.Rest, "glossy rays", half, pe_gpu_abi.VIEW_2D)?
+    let (shared_img, shared) = k.seen(.Rest, "glossy shared hits", half, pe_gpu_abi.VIEW_2D)?
     // What this picture and the last one put on the surfaces
-    let (_, a) = k.seen(.Rest, "glossy reflections A", half, pe_gpu_abi.VIEW_2D)?
-    let (_, b) = k.seen(.Rest, "glossy reflections B", half, pe_gpu_abi.VIEW_2D)?
+    let (a_img, a) = k.seen(.Rest, "glossy reflections A", half, pe_gpu_abi.VIEW_2D)?
+    let (b_img, b) = k.seen(.Rest, "glossy reflections B", half, pe_gpu_abi.VIEW_2D)?
     let settled = [a, b]
     let (cs, rs) = (pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO)
     let turns = Vec.new<pe_gpu_abi.BindGroup>()
@@ -86,6 +88,8 @@ pub fn Glossy.new(mut k: Keeper, p: GlossyPrograms, width: u32, height: u32, of:
     }
     Glossy {
         size
+        images: [hits_img, rays_img, shared_img, a_img, b_img]
+        views: [hits, rays, shared, a, b]
         scene: k.dev.create_bind_group(p.trace.id, cs, 0u32, scene)?
         trace: k.dev.create_bind_group(p.trace.id, cs, 1u32, [
             view(0u32, of.depth), view(1u32, of.color), view(2u32, of.notes), view(3u32, hits), view(4u32, rays), view(7u32, of.separated),
@@ -99,10 +103,26 @@ pub fn Glossy.new(mut k: Keeper, p: GlossyPrograms, width: u32, height: u32, of:
     }
 }
 
+/// Releases all half-resolution glossy reflection targets, views, and bind groups.
+pub fn Glossy.leave(g: Glossy, mut k: Keeper) {
+    for i in 0u64..5u64 { k.release(.Rest, g.images[i]) }
+    k.let_go([
+        g.views[0u64].lease, g.views[1u64].lease, g.views[2u64].lease, g.views[3u64].lease, g.views[4u64].lease,
+        g.scene.lease, g.trace.lease, g.share[0u64].lease, g.share[1u64].lease,
+        g.settle[0u64].lease, g.settle[1u64].lease, g.settle[2u64].lease,
+        g.apply[0u64].lease, g.apply[1u64].lease, g.apply[2u64].lease,
+    ])
+}
+
 /// The same with other images in what the trace lights its hits with.
 pub fn Glossy.lit_by(g: Glossy, mut k: Keeper, p: GlossyPrograms, scene: [pe_gpu_abi.BindGroupEntry]) -> Glossy fails { pe_gpu_abi.AbiError } {
     k.let_go([g.scene.lease])
     Glossy { scene: k.dev.create_bind_group(p.trace.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, scene)?, ..g }
+}
+
+/// Total byte footprint of the 5 half-resolution RGBA16Float glossy reflection targets.
+pub fn Glossy.bytes(g: Glossy) -> u64 {
+    5u64 * g.size[0u64].to_u64() * g.size[1u64].to_u64() * 8u64
 }
 
 /// `turn` changes between 0 and 1 from picture to picture.

@@ -691,6 +691,10 @@ pub struct StreamStepDelta {
 pub struct StreamLive {
     pub origin: CellCoord
     pub cells: Vec<LevelResident>
+    pub layout: Vec<StreamMember> = []
+    pub stamped: bool = false
+    pub foci: Vec<CellAddress> = []
+    pub last: str = ""
     pub pending: Vec<LevelWaiting>
     pub released: Vec<LevelDeparture>
     pub parked: Vec<ParkedActor>
@@ -768,6 +772,36 @@ priv fn sort_residents(mut list: Vec<LevelResident>) {
     }
 }
 
+/// A world opens with its full initial window. The per-tick load limit
+/// applies only after the opening frame, independently of maxLive.
+fn StreamLive.open(project: Project, plan: LevelPlan, grid: CellGrid, origin: CellCoord) -> Result<StreamLive, str> {
+    let .Some(cfg) = grid.stream else { return .Err("streamed level plan missing stream config") }
+    let focus = if grid.focus is .Some(id) {
+        let .Some(i) = project.find_entity(id) else { return .Err("missing stream focus") }
+        project.scene.entities[i].transform.translation
+    } else {
+        for i in 0u64..project.scene.entities.len() {
+            let e = project.scene.entities[i]
+            if e.camera is .Some(_) { break e.transform.translation }
+        } else { [0.0f32, 0.0f32, 0.0f32] }
+    }
+    let f = CellAddress.new(origin, focus, grid.size)?
+    let live = StreamLive.new(origin)
+    live.cells.clear()
+    live.layout = project.stream_layout(plan, grid)?
+    live.stamped = plan.cells_json is .Some(text) && text.contains("stamps")
+    let _ = live.admit(grid, cfg, [f], 0u32, true)
+    .Ok(move live)
+}
+
+priv fn StreamLive.weight(live: StreamLive, cell: CellCoord) -> u64 {
+    let count = 0u64
+    for i in 0u64..live.layout.len() {
+        if live.layout[i].home is .Some(at) && at.cell == cell { count += 1u64 }
+    }
+    count
+}
+
 /// Advances the sliding focus window deterministically for `foci` at `tick`.
 /// Re-centers the floating frame origin when primary focus exceeds `recenter_cells`,
 /// returning the exact `@world_coord` shift vector (`std.WorldPos`) to rebase actors!
@@ -779,6 +813,16 @@ pub fn StreamLive.step_focus(
     foci: [CellAddress],
     tick: u32,
 ) -> StreamStepDelta {
+    live.admit(grid, cfg, foci, tick, false)
+}
+
+@deterministic
+priv fn StreamLive.admit(
+    mut live: StreamLive, grid: CellGrid, cfg: StreamConfig, foci: [CellAddress], tick: u32, opening: bool,
+) -> StreamStepDelta {
+    live.foci.clear()
+    for i in 0u64..foci.len() { live.foci.push(foci[i]) }
+    let previous_origin = live.origin
     let size = grid.size
     let load_r = cfg.load_radius(size)
     let rel_r = cfg.release_radius(size)
@@ -790,7 +834,7 @@ pub fn StreamLive.step_focus(
 
     // 1. Floating-origin recenter check on primary focus
     let shift_out: Option<std.WorldPos> = .None
-    if foci.len() > 0u64 {
+    if !opening && foci.len() > 0u64 {
         let primary_cell = foci[0u64].cell
         if cell_distance(primary_cell, live.origin) > cfg.recenter_cells() {
             let delta = stream_offset(primary_cell, live.origin, size)
@@ -817,7 +861,7 @@ pub fn StreamLive.step_focus(
                         let c = CellCoord { x: cx, y: cy, z: cz }
                         let d2 = stream_gap2(f, c, size)
                         if d2 <= max_r2 && grid.exists(c) {
-                            let off = stream_offset(c, live.origin, size)
+                            let off = stream_offset(c, previous_origin, size)
                             if std.f64.abs(off[0u64]) <= limit
                                 && std.f64.abs(off[1u64]) <= limit
                                 && std.f64.abs(off[2u64]) <= limit
@@ -859,7 +903,7 @@ pub fn StreamLive.step_focus(
             next_cells.push(r)
         } else {
             removed.push(r.cell)
-            live.released.push(LevelDeparture { cell: r.cell, tick: tick, reason: "released" })
+            live.released.push(LevelDeparture { cell: r.cell, tick: tick, reason: if keep { "maxLive" } else { "distance" } })
             if live.released.len() > STREAM_DEPARTURE_HISTORY {
                 // Drop oldest entry while keeping order
                 let trimmed = Vec.with_capacity<LevelDeparture>(STREAM_DEPARTURE_HISTORY)
@@ -878,6 +922,11 @@ pub fn StreamLive.step_focus(
     // 4. Admit newly qualified cells nearest-first up to `loads_per_tick` and `max_live`
     live.pending.clear()
     let added = Vec.new<CellCoord>()
+    let entities = 0u64
+    let check_entities = !opening && live.layout.len() > cfg.budget.max_entities.to_u64()
+    if check_entities {
+        for i in 0u64..next_cells.len() { entities += live.weight(next_cells[i].cell) }
+    }
     let admitted: u32 = 0u32
     for qi in 0u64..qualified.len() {
         let c = qualified[qi].cell
@@ -887,9 +936,17 @@ pub fn StreamLive.step_focus(
         if already { continue }
         if next_cells.len() >= cfg.budget.max_live.to_u64() {
             live.pending.push(LevelWaiting { cell: c, reason: "maxLive" })
-        } else if admitted >= cfg.budget.loads_per_tick {
+        } else if !opening && admitted >= cfg.budget.loads_per_tick {
             live.pending.push(LevelWaiting { cell: c, reason: "loadsPerTick" })
         } else {
+            if check_entities {
+                let weight = live.weight(c)
+                if entities + weight > cfg.budget.max_entities.to_u64() {
+                    live.pending.push(LevelWaiting { cell: c, reason: "maxEntities" })
+                    continue
+                }
+                entities += weight
+            }
             next_cells.push(LevelResident { cell: c, since: tick })
             added.push(c)
             admitted += 1u32
@@ -897,7 +954,7 @@ pub fn StreamLive.step_focus(
     }
 
     sort_residents(mut next_cells)
-    if added.len() > 0u64 || removed.len() > 0u64 || !(shift_out is .None) {
+    if !opening && (!added.is_empty() || !removed.is_empty() || shift_out is .Some(_)) {
         live.changes += 1u32
     }
     live.cells = move next_cells
@@ -1119,18 +1176,6 @@ pub fn WindowTilesConfig.default() -> WindowTilesConfig {
 
 @inline
 @deterministic
-priv fn tile_mix_u32(x0: u32) -> u32 {
-    let x = x0
-    x ^= x >> 16u32
-    x = std.u32.wrapping_mul(x, 0x7feb352du32)
-    x ^= x >> 15u32
-    x = std.u32.wrapping_mul(x, 0x846ca68bu32)
-    x ^= x >> 16u32
-    x
-}
-
-@inline
-@deterministic
 priv fn tile_rotl(v: u32, k: u32) -> u32 {
     (v << k) | (v >> (32u32 - k))
 }
@@ -1140,7 +1185,7 @@ priv fn tile_rotl(v: u32, k: u32) -> u32 {
 priv fn tile_key_i64(v: i64) -> u32 {
     let lo = (v & 0xffff_ffffi64).to_u32()
     let hi = ((v >> 32i64) & 0xffff_ffffi64).to_u32()
-    tile_mix_u32(lo) ^ tile_rotl(tile_mix_u32(hi), 13u32)
+    mix(lo) ^ tile_rotl(mix(hi), 13u32)
 }
 
 @inline
@@ -1170,32 +1215,56 @@ pub fn window_tile_noise(x: i64, z: i64, period: i64, seed: u32) -> f32 {
     let u = tx * tx * (3.0f32 - 2.0f32 * tx)
     let v = tz * tz * (3.0f32 - 2.0f32 * tz)
 
-    let r00 = (tile_mix_u32(tile_key_i64(ix) ^ tile_rotl(tile_key_i64(iz), 17u32) ^ seed) >> 8u32).to_f32() / 16_777_216.0f32
-    let r10 = (tile_mix_u32(tile_key_i64(ix + 1i64) ^ tile_rotl(tile_key_i64(iz), 17u32) ^ seed) >> 8u32).to_f32() / 16_777_216.0f32
-    let r01 = (tile_mix_u32(tile_key_i64(ix) ^ tile_rotl(tile_key_i64(iz + 1i64), 17u32) ^ seed) >> 8u32).to_f32() / 16_777_216.0f32
-    let r11 = (tile_mix_u32(tile_key_i64(ix + 1i64) ^ tile_rotl(tile_key_i64(iz + 1i64), 17u32) ^ seed) >> 8u32).to_f32() / 16_777_216.0f32
+    let r00 = (mix(tile_key_i64(ix) ^ tile_rotl(tile_key_i64(iz), 17u32) ^ seed) >> 8u32).to_f32() / 16_777_216.0f32
+    let r10 = (mix(tile_key_i64(ix + 1i64) ^ tile_rotl(tile_key_i64(iz), 17u32) ^ seed) >> 8u32).to_f32() / 16_777_216.0f32
+    let r01 = (mix(tile_key_i64(ix) ^ tile_rotl(tile_key_i64(iz + 1i64), 17u32) ^ seed) >> 8u32).to_f32() / 16_777_216.0f32
+    let r11 = (mix(tile_key_i64(ix + 1i64) ^ tile_rotl(tile_key_i64(iz + 1i64), 17u32) ^ seed) >> 8u32).to_f32() / 16_777_216.0f32
 
     let row0 = r00 * (1.0f32 - u) + r10 * u
     let row1 = r01 * (1.0f32 - u) + r11 * u
     row0 * (1.0f32 - v) + row1 * v
 }
 
-/// Evaluates continuous globally-addressed ground relief + ridges at integer lattice point `(gx, gz)`.
+/// Adds globally addressed relief & ridges and quantizes to signed centimetres (`tiles.rs::Tiles::finish`).
+@deterministic
+pub fn window_tile_finish(cfg: WindowTilesConfig, h0: f32, gx: i64, gz: i64) -> i16 {
+    let h = h0
+    if cfg.relief > 0.0f32 {
+        h += cfg.relief * (
+            window_tile_noise(gx, gz, 16i64, cfg.seed) * 1.35f32
+            + window_tile_noise(gx, gz, 8i64, cfg.seed ^ 771u32) * 0.50f32
+            + window_tile_noise(gx, gz, 4i64, cfg.seed ^ 23u32) * 0.15f32
+            - 1.0f32
+        )
+    }
+    if cfg.ridges > 0.0f32 {
+        let n = cfg.segments.to_i64()
+        h += cfg.ridges * (
+            window_tile_noise(gx, gz, 8i64 * n, cfg.seed ^ 0x51edu32) * 1.4f32
+            + window_tile_noise(gx, gz, 4i64 * n, cfg.seed ^ 0x2b7eu32) * 0.45f32
+            + window_tile_noise(gx, gz, 2i64 * n, cfg.seed ^ 0x0d3au32) * 0.15f32
+            - 1.0f32
+        )
+    }
+    std.f32.round(pe_math.f32_clamp(h, -327.67f32, 327.67f32) * 100.0f32).to_i16()
+}
+
+/// Exact diagonal triangle evaluation on a ground quad (`tiles.rs::triangle`).
+/// Opposite corners `(0,0)` and `(1,1)` form the diagonal, matching `Mesh.face(a-edge-2, a-1, a, a-edge-1)`.
+@deterministic
+@inline
+pub fn window_triangle(u: f32, v: f32, v00: f32, v10: f32, v01: f32, v11: f32) -> f32 {
+    if u >= v {
+        v00 * (1.0f32 - u) + v10 * (u - v) + v11 * v
+    } else {
+        v00 * (1.0f32 - v) + v01 * (v - u) + v11 * u
+    }
+}
+
+/// Terrain height in metres at an integer sample on an otherwise flat tile.
 @deterministic
 pub fn window_tile_height(cfg: WindowTilesConfig, gx: i64, gz: i64) -> f32 {
-    let seg: i64 = if cfg.segments == 0u32 { 32i64 } else { cfg.segments.to_i64() }
-    let h: f32 = 0.0f32
-    if cfg.relief != 0.0f32 {
-        let n1 = window_tile_noise(gx, gz, seg, cfg.seed)
-        let n2 = window_tile_noise(gx, gz, if seg / 2i64 > 1i64 { seg / 2i64 } else { 1i64 }, cfg.seed ^ 0x9e3779b9u32)
-        h += cfg.relief * ((n1 * 0.7f32 + n2 * 0.3f32) * 2.0f32 - 1.0f32)
-    }
-    if cfg.ridges != 0.0f32 {
-        let r = window_tile_noise(gx, gz, seg * 4i64, cfg.seed ^ 0x517cc1b7u32)
-        let ridge = 1.0f32 - std.f32.abs(r * 2.0f32 - 1.0f32)
-        h += cfg.ridges * (ridge * ridge)
-    }
-    h
+    window_tile_finish(cfg, 0.0f32, gx, gz).to_f32() * 0.01f32
 }
 
 // ---------------------------------------------------------------------------

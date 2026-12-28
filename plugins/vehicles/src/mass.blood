@@ -149,14 +149,13 @@ priv fn mass_aggregate(cfg: MassComponent, attached: [bool]) -> Option<(f32, [f3
 }
 
 @deterministic
-priv fn released_frame(
+priv fn released_frame_with(
     cfg: MassComponent,
     i: u64,
     parent: BodySnapshot,
     child: BodySnapshot,
-    physics: VehiclePhysicsWorld,
+    frame: MassFrameData,
 ) -> Option<f64> {
-    let .Some(frame) = physics.mass_frame(child.id) else { return .None }
     if !mass_same(pe_math.Vec3.from_array(frame.center_of_mass), pe_math.Vec3.zero())
         || !mass_close(frame.mass, cfg.solids[i][0u64])
     {
@@ -184,22 +183,20 @@ priv fn bool_vecs_eq(a: [bool], b: [bool]) -> bool {
     true
 }
 
-/// Reconcile the enabled part/wheel mask and prepared free bodies as one atomic
-/// transaction on `physics`. Returns the effective `MassFrameData` for this tick.
+/// Core composite-mass reconciliation independent of physics backend.
+/// Returns `(effective_frame, optional_mass_patch_to_apply_to_parent)`.
 @deterministic
-pub fn mass_prepare(
+pub fn mass_prepare_with(
     mut entry: VehicleEntry,
     mut body: BodySnapshot,
     tick: u32,
-    mut physics: VehiclePhysicsWorld,
-) -> MassFrameData fails { VehiclesError } {
-    let .Some(previous) = physics.mass_frame(body.id) else {
-        fail veh_err("vehicles.mass(40): missing mass frame on ${body.id}")
-    }
-    if entry.mass.is_none() { return previous }
+    previous: MassFrameData,
+    get_child: |str| -> Option<(BodySnapshot, MassFrameData)>,
+) -> (MassFrameData, Option<MassPropertiesPatch>) fails { VehiclesError } {
+    if entry.mass.is_none() { return (previous, .None) }
 
     let m_opt = std.mem.replace(mut entry.mass, Option<MassEntry>.None)
-    let .Some(mass_entry) = m_opt else { return previous }
+    let .Some(mass_entry) = m_opt else { return (previous, .None) }
     let count = mass_entry.config.count.to_u64()
     let wheel_offset = if mass_entry.config.wheel_slot_offset > 1u32 { mass_entry.config.wheel_slot_offset.to_u64() } else { 1u64 }
     let wheel_count = entry.vehicle.count.to_u64()
@@ -246,7 +243,7 @@ pub fn mass_prepare(
 
     if !first && bool_vecs_eq(old.view_of(), current_attached.view_of()) {
         entry.mass = .Some(move mass_entry)
-        return previous
+        return (previous, .None)
     }
 
     let axes = Axes.of(body.rotation)
@@ -277,7 +274,7 @@ pub fn mass_prepare(
 
         let is_attached = current_attached[i]
         if !first && old[i] == is_attached { continue }
-        let .Some(child) = physics.body_snapshot(child_id) else {
+        let .Some((child, child_frame)) = get_child(child_id) else {
             entry.mass = .Some(move mass_entry)
             fail veh_err("vehicles.mass(42): unknown release body ${child_id}")
         }
@@ -297,7 +294,7 @@ pub fn mass_prepare(
                 entry.mass = .Some(move mass_entry)
                 fail veh_err("vehicles.mass(44): release body ${child_id} pose or velocity handoff mismatch")
             }
-            let .Some(dj) = released_frame(mass_entry.config, i, body, child, physics) else {
+            let .Some(dj) = released_frame_with(mass_entry.config, i, body, child, child_frame) else {
                 entry.mass = .Some(move mass_entry)
                 fail veh_err("vehicles.mass(46): release body ${child_id} tensor mismatch")
             }
@@ -339,6 +336,7 @@ pub fn mass_prepare(
         || !tensor.matches(previous_tensor)
 
     let frame = previous
+    let out_patch = Option<MassPropertiesPatch>.None
     if update {
         let .Some((principal_diag, q)) = principal_axes(tensor.diag, tensor.off) else {
             entry.mass = .Some(move mass_entry)
@@ -370,18 +368,14 @@ pub fn mass_prepare(
             mass_entry.runtime.handoff_energy = norm_q([before.to_f32(), after.to_f32(), delta.to_f32(), limit.to_f32()])
             mass_entry.runtime.handoff_tick = tick
         }
-        let edit = MassPropertiesPatch {
+        out_patch = .Some(MassPropertiesPatch {
             mass: .Some(props.mass)
             inertia: .Some(props.inertia)
             inertia_orientation: .Some(props.inertia_orientation)
             center_of_mass: .Some(props.center_of_mass)
             auto_inertia: false
             keep: .Velocity
-        }
-        if (try physics.apply(body.id, BodyAction.MassProperties { patch: edit })) is .Err(e) {
-            entry.mass = .Some(move mass_entry)
-            fail e
-        }
+        })
         body.mass = props.mass
         body.axis_inertia = norm_v([tensor.diag[0u64].to_f32(), tensor.diag[1u64].to_f32(), tensor.diag[2u64].to_f32()])
         body.velocity = body.velocity.add(shift)
@@ -397,5 +391,31 @@ pub fn mass_prepare(
     mass_entry.runtime.current_principal = norm_v(frame.inertia)
     mass_entry.runtime.current_orientation = norm_q(frame.inertia_orientation)
     entry.mass = .Some(move mass_entry)
+    (frame, out_patch)
+}
+
+/// Reconcile the enabled part/wheel mask and prepared free bodies as one atomic
+/// transaction on `physics`. Returns the effective `MassFrameData` for this tick.
+@deterministic
+pub fn mass_prepare(
+    mut entry: VehicleEntry,
+    mut body: BodySnapshot,
+    tick: u32,
+    mut physics: VehiclePhysicsWorld,
+) -> MassFrameData fails { VehiclesError } {
+    let .Some(previous) = physics.mass_frame(body.id) else {
+        fail veh_err("vehicles.mass(40): missing mass frame on ${body.id}")
+    }
+    let (frame, patch_opt) = mass_prepare_with(
+        mut entry, mut body, tick, previous,
+        |cid: str| -> Option<(BodySnapshot, MassFrameData)> {
+            let .Some(ch) = physics.body_snapshot(cid) else { return .None }
+            let .Some(mf) = physics.mass_frame(cid) else { return .None }
+            .Some((ch, mf))
+        },
+    )?
+    if patch_opt is .Some(edit) {
+        physics.apply(body.id, BodyAction.MassProperties { patch: edit })?
+    }
     frame
 }

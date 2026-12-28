@@ -1,0 +1,1785 @@
+/// Model material texture cooking (`MAT1` base/detail tiers, `MVP1` virtual pages,
+/// 4-plane relief virtual pages, cutout alpha flags, emissive maps, pigment reduction),
+/// KHR + carried/settings shading overrides, and card-to-strand hair groom generation.
+///
+/// 1:1 pure-Blood port of `plugins/importers/src/model/{maps.rs, strands.rs}` and
+/// `crates/art/src/visual/groom.rs`. Zero capabilities (`caps: []`), zero `std.Unsafe`,
+/// zero FFI, Wasm32-clean.
+namespace pe_importers
+
+// ============================================================================
+// 1. Decoded RGBA8 Image & Fast Deterministic Resizing
+// ============================================================================
+
+pub struct DecodedModelImage {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+pub fn DecodedModelImage.clone_img(img: DecodedModelImage) -> DecodedModelImage {
+    let out = Vec.with_capacity<u8>(img.rgba.len())
+    push_bytes(mut out, img.rgba.view_of())
+    DecodedModelImage { width: img.width, height: img.height, rgba: move out }
+}
+
+priv fn mo_max_u32(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
+priv fn mo_min_u32(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+
+/// Decodes one `EmbeddedImage` (PNG via `art.png_decode_rgba`, JPEG via `art.jpeg_decode`,
+/// KTX2 via `decode_ktx2_rgba`, or already-decoded RGBA8 pixels).
+pub fn decode_embedded_image(img: EmbeddedImage) -> DecodedModelImage fails { ImportError } {
+    if !img.rgba_pixels.is_empty() && img.width > 0u32 && img.height > 0u32 {
+        let copy = Vec.with_capacity<u8>(img.rgba_pixels.len())
+        push_bytes(mut copy, img.rgba_pixels.view_of())
+        return DecodedModelImage { width: img.width, height: img.height, rgba: move copy }
+    }
+    let raw = img.encoded_bytes.view_of()
+    if raw.len() < 4u64 {
+        fail .InvalidData { reason: "embedded image '${img.name}' has no data" }
+    }
+    // PNG magic: 89 50 4E 47 0D 0A 1A 0A
+    if raw.len() >= 8u64 && raw[0u64] == 0x89u8 && raw[1u64] == 0x50u8 && raw[2u64] == 0x4Eu8 && raw[3u64] == 0x47u8 {
+        let dec = art.png_decode_rgba(raw) catch {
+            e => fail .InvalidData { reason: "PNG decode failed for '${img.name}': ${e}" }
+        }
+        return DecodedModelImage { width: dec.width, height: dec.height, rgba: move dec.rgba }
+    }
+    // JPEG magic: FF D8
+    if raw[0u64] == 0xFFu8 && raw[1u64] == 0xD8u8 {
+        let dec = art.jpeg_decode(raw, .Rgb, false) catch {
+            e => fail .InvalidData { reason: "JPEG decode failed for '${img.name}': ${e}" }
+        }
+        let px = dec.width.to_u64() * dec.height.to_u64()
+        let rgba = Vec.with_capacity<u8>(px * 4u64)
+        for i in 0u64..px {
+            let o = i * 3u64
+            rgba.push(dec.pixels[o])
+            rgba.push(dec.pixels[o + 1u64])
+            rgba.push(dec.pixels[o + 2u64])
+            rgba.push(255u8)
+        }
+        return DecodedModelImage { width: dec.width, height: dec.height, rgba: move rgba }
+    }
+    // KTX2 magic: AB 4B 54 58 20 32 30 BB 0D 0A 1A 0A
+    if raw.len() >= 12u64 && raw[0u64] == 0xABu8 && raw[1u64] == 0x4Bu8 && raw[2u64] == 0x54u8 && raw[3u64] == 0x58u8 {
+        let dec = decode_ktx2_rgba(raw, PureFallbackCodecSeam {})?
+        return DecodedModelImage { width: dec.width, height: dec.height, rgba: move dec.pixels }
+    }
+    fail .Unsupported { reason: "unsupported embedded image format for '${img.name}' (${img.mime})" }
+}
+
+/// Fast deterministic 2x box halving step for power-of-two downsampling.
+priv fn mo_halve_rgba(src: [u8], src_w: u32, src_h: u32) -> Vec<u8> {
+    let dw = (src_w / 2u32).to_u64()
+    let dh = (src_h / 2u32).to_u64()
+    let sw = src_w.to_u64()
+    let out = Vec.with_capacity<u8>(dw * dh * 4u64)
+    for y in 0u64..dh {
+        let y0 = y * 2u64 * sw
+        let y1 = y0 + sw
+        for x in 0u64..dw {
+            let x0 = x * 2u64
+            let a = (y0 + x0) * 4u64
+            let b = (y0 + x0 + 1u64) * 4u64
+            let c = (y1 + x0) * 4u64
+            let d = (y1 + x0 + 1u64) * 4u64
+            for ch in 0u64..4u64 {
+                let s = src[a + ch].to_u32() + src[b + ch].to_u32() + src[c + ch].to_u32() + src[d + ch].to_u32() + 2u32
+                out.push((s >> 2u32).to_u8())
+            }
+        }
+    }
+    out
+}
+
+/// Resizes an RGBA8 image to `dst_w x dst_h`: uses iterative 2x box halving while both
+/// dimensions are at least 2x the target and even, finishing with `art.vt_resize_rgba_triangle`.
+pub fn mo_resize_rgba(src: [u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    if src_w == dst_w && src_h == dst_h {
+        let copy = Vec.with_capacity<u8>(src.len())
+        push_bytes(mut copy, src)
+        return copy
+    }
+    if src_w >= dst_w * 2u32 && src_h >= dst_h * 2u32 && (src_w % 2u32) == 0u32 && (src_h % 2u32) == 0u32 {
+        let cur = mo_halve_rgba(src, src_w, src_h)
+        let cw = src_w / 2u32
+        let ch = src_h / 2u32
+        while cw >= dst_w * 2u32 && ch >= dst_h * 2u32 && (cw % 2u32) == 0u32 && (ch % 2u32) == 0u32 {
+            cur = mo_halve_rgba(cur.view_of(), cw, ch)
+            cw = cw / 2u32
+            ch = ch / 2u32
+        }
+        if cw == dst_w && ch == dst_h { return cur }
+        return art.vt_resize_rgba_triangle(cur.view_of(), cw, ch, dst_w, dst_h)
+    }
+    art.vt_resize_rgba_triangle(src, src_w, src_h, dst_w, dst_h)
+}
+
+/// Shrinks a decoded image to `edge x edge` if its widest side exceeds `edge`.
+priv fn mo_shrink_to_edge(img: DecodedModelImage, edge: u32) -> DecodedModelImage {
+    if mo_max_u32(img.width, img.height) <= edge {
+        return img.clone_img()
+    }
+    let resized = mo_resize_rgba(img.rgba.view_of(), img.width, img.height, edge, edge)
+    DecodedModelImage { width: edge, height: edge, rgba: move resized }
+}
+
+/// Per-import decoded image cache keyed by `image_index` so shared glTF images decode once.
+pub struct ModelImageCache {
+    decoded: Vec<Option<DecodedModelImage>>
+}
+
+pub fn ModelImageCache.new(count: u64) -> ModelImageCache {
+    let decoded = Vec.with_capacity<Option<DecodedModelImage>>(count)
+    for _ in 0u64..count { decoded.push(.None) }
+    ModelImageCache { decoded: move decoded }
+}
+
+pub fn ModelImageCache.get_or_decode(
+    mut cache: ModelImageCache,
+    images: [EmbeddedImage],
+    tex_opt: Option<TextureRef>,
+) -> Option<DecodedModelImage> fails { ImportError } {
+    let .Some(tref) = tex_opt else { return .None }
+    let idx = tref.image_index.to_u64()
+    if idx >= images.len() { return .None }
+    if idx < cache.decoded.len() {
+        if cache.decoded[idx] is .Some(existing) {
+            return .Some(existing.clone_img())
+        }
+    }
+    let dec = decode_embedded_image(images[idx])?
+    let out = dec.clone_img()
+    if idx < cache.decoded.len() {
+        cache.decoded[idx] = .Some(move dec)
+    }
+    .Some(move out)
+}
+
+// ============================================================================
+// 2. Material Settings Helpers & Shading / Groom Parsing
+// ============================================================================
+
+priv const RELIEF_DEFAULT_HEIGHT_MM: f32 = 10.0f32
+
+priv fn mo_mat_option(settings: std.json.Value, mat_name: str, key: str) -> Option<std.json.Value> {
+    if settings.get_view("materials") is .Some(ms) {
+        if ms.get_view(mat_name) is .Some(mv) {
+            if mv.get_view(key) is .Some(v) {
+                return .Some(v.to_owned())
+            }
+        }
+    }
+    if settings.get_view(key) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    .None
+}
+
+priv fn mo_has_explicit_mat_option(settings: std.json.Value, mat_name: str, key: str) -> bool {
+    if settings.get_view("materials") is .Some(ms) {
+        if ms.get_view(mat_name) is .Some(mv) {
+            if mv.get_view(key) is .Some(_) { return true }
+        }
+    }
+    false
+}
+
+priv fn mo_json_f64_opt(v: std.json.Value) -> Option<f64> {
+    if v.as_f64() is .Some(f) { return if std.f64.is_finite(f) { .Some(f) } else { .None } }
+    if v.as_i64() is .Some(i) { return .Some(i.to_f64()) }
+    if v.as_u64() is .Some(u) { return .Some(u.to_f64()) }
+    .None
+}
+
+priv fn mo_texture_edge(settings: std.json.Value, mat_name: str) -> u32 fails { ImportError } {
+    let raw_v = mo_mat_option(settings, mat_name, "textureEdge")
+    let edge: u32 = match raw_v {
+        .None => 512u32
+        .Some(v) => {
+            if v is .Null { 512u32 }
+            else {
+                let .Some(f) = mo_json_f64_opt(v) else {
+                    fail .ValidationFailed { reason: "textureEdge must be 512, 1024, 2048, 4096 or 8192" }
+                }
+                if f < 0.0 || std.f64.trunc(f) != f {
+                    fail .ValidationFailed { reason: "textureEdge must be 512, 1024, 2048, 4096 or 8192" }
+                }
+                f.to_u64().to_u32()
+            }
+        }
+    }
+    match art.vt_check_texture_edge(edge) {
+        .Ok(e) => e
+        .Err(err) => fail .ValidationFailed { reason: "${err}" }
+    }
+}
+
+priv fn mo_is_foliage_name(name: str) -> bool {
+    let b: [u8] = name
+    let n = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && !((b[i] >= 65u8 && b[i] <= 90u8) || (b[i] >= 97u8 && b[i] <= 122u8)) { i += 1u64 }
+        let start = i
+        while i < n && ((b[i] >= 65u8 && b[i] <= 90u8) || (b[i] >= 97u8 && b[i] <= 122u8)) { i += 1u64 }
+        if i > start {
+            let word = ascii_lower(name[start..i])
+            if word == "leaves" || word == "leaf" || word == "foliage" || word == "fronds" || word == "grass" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn mo_parse_shading_value(move val: std.json.Value) -> Option<world.Shading> fails { ImportError } {
+    if val is .Null { return .None }
+    let issues = Vec.new<world.Issue>()
+    let .Some(fields) = world.Fields.of(move val, "shading", mut issues) else {
+        fail .ValidationFailed { reason: "Expected a shading layer or null" }
+    }
+    let s = world.Shading.read(move fields, mut issues)
+    if !issues.is_empty() || !s.valid() {
+        let msg = if !issues.is_empty() { "${issues[0u64].path}: ${issues[0u64].message}" } else { "invalid shading parameters" }
+        fail .ValidationFailed { reason: "Expected valid shading layer: ${msg}" }
+    }
+    .Some(s)
+}
+
+/// Hair strand generation settings (`origin/main:plugins/importers/src/model/strands.rs::Setting`).
+@derive(Copy, Eq, Show)
+pub struct GroomSetting {
+    pub strands: u32
+    pub segments: u32
+    pub width: f32
+    pub cover: f32
+    pub widest: f32
+    pub sag: f32
+    pub depth: f32
+    pub taper: f32
+    pub clump: f32
+    pub spread: f32
+    pub pixels: f32
+    pub seed: u32
+}
+
+pub fn GroomSetting.default() -> GroomSetting {
+    GroomSetting {
+        strands: 0u32
+        segments: 6u32
+        width: 0.0001f32
+        cover: 3.5f32
+        widest: 0.0003f32
+        sag: 0.0015f32
+        depth: 0.0025f32
+        taper: 0.4f32
+        clump: 0.5f32
+        spread: -1.0f32
+        pixels: 280.0f32
+        seed: 1u32
+    }
+}
+
+pub fn GroomSetting.parse(val: std.json.Value) -> Option<GroomSetting> fails { ImportError } {
+    if val is .Null { return .None }
+    if val.as_bool() is .Some(b) {
+        return if b { .Some(GroomSetting.default()) } else { .None }
+    }
+    let .Object { keys, values } = val else {
+        fail .ValidationFailed { reason: "groom must be true, false or an object" }
+    }
+    let s = GroomSetting.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let .Some(num) = mo_json_f64_opt(values[i]) else {
+            fail .ValidationFailed { reason: "groom.${k} must be a finite number" }
+        }
+        if k == "strands" {
+            if num < 1.0 || num > art.GROOM_MAX_DENSITY_STRANDS.to_f64() {
+                fail .ValidationFailed { reason: "groom.strands out of range" }
+            }
+            s.strands = std.f64.round(num).to_u64().to_u32()
+        } else if k == "segments" {
+            if num < 1.0 || num > art.GROOM_MAX_STRAND_SEGMENTS.to_f64() {
+                fail .ValidationFailed { reason: "groom.segments out of range" }
+            }
+            s.segments = std.f64.round(num).to_u64().to_u32()
+        } else if k == "widthMm" {
+            if num < 0.01 || num > 5.0 { fail .ValidationFailed { reason: "groom.widthMm must be in 0.01..5" } }
+            s.width = (num * 0.001).to_f32()
+        } else if k == "cover" {
+            if num < 0.0 || num > 16.0 { fail .ValidationFailed { reason: "groom.cover must be in 0..16" } }
+            s.cover = num.to_f32()
+        } else if k == "widestMm" {
+            if num < 0.01 || num > 5.0 { fail .ValidationFailed { reason: "groom.widestMm must be in 0.01..5" } }
+            s.widest = (num * 0.001).to_f32()
+        } else if k == "sagMm" {
+            if num < 0.05 || num > 50.0 { fail .ValidationFailed { reason: "groom.sagMm must be in 0.05..50" } }
+            s.sag = (num * 0.001).to_f32()
+        } else if k == "depthMm" {
+            if num < 0.0 || num > 50.0 { fail .ValidationFailed { reason: "groom.depthMm must be in 0..50" } }
+            s.depth = (num * 0.001).to_f32()
+        } else if k == "taper" {
+            if num < 0.0 || num > 1.0 { fail .ValidationFailed { reason: "groom.taper must be in 0..1" } }
+            s.taper = num.to_f32()
+        } else if k == "clump" {
+            if num < 0.0 || num > 1.0 { fail .ValidationFailed { reason: "groom.clump must be in 0..1" } }
+            s.clump = num.to_f32()
+        } else if k == "spread" {
+            if num < 0.0 || num > 1.0 { fail .ValidationFailed { reason: "groom.spread must be in 0..1" } }
+            s.spread = num.to_f32()
+        } else if k == "pixels" {
+            if num < 1.0 || num > 8192.0 { fail .ValidationFailed { reason: "groom.pixels must be in 1..8192" } }
+            s.pixels = num.to_f32()
+        } else if k == "seed" {
+            if num < 0.0 || num > 4294967295.0 { fail .ValidationFailed { reason: "groom.seed out of range" } }
+            s.seed = std.f64.round(num).to_u64().to_u32()
+        } else {
+            fail .ValidationFailed { reason: "unknown groom setting ${k}" }
+        }
+    }
+    .Some(s)
+}
+
+// ============================================================================
+// 3. PBR, Relief & Emissive Plane Packing + MAT1 / MVP1 Encoding
+// ============================================================================
+
+/// Builds `(color_rgba, response_rgba)` planes at `n x n` matching
+/// `origin/main:crates/engine/src/surfaces.rs::Maps::planes` with `roughness=1.0, metallic=1.0`.
+priv fn mo_build_pbr_planes(
+    n: u32,
+    color_opt: Option<view DecodedModelImage>,
+    normal_opt: Option<view DecodedModelImage>,
+    orm_opt: Option<view DecodedModelImage>,
+    ao_opt: Option<view DecodedModelImage>,
+    has_alpha: bool,
+    flip_green: bool,
+    gain: f32,
+) -> (Vec<u8>, Vec<u8>) {
+    let px = n.to_u64() * n.to_u64()
+    let base_buf = match color_opt {
+        .Some(c) => mo_resize_rgba(c.rgba.view_of(), c.width, c.height, n, n)
+        .None => Vec.filled<u8>(px * 4u64, 255u8)
+    }
+    let norm_buf: Option<Vec<u8>> = match normal_opt {
+        .Some(nm) => .Some(mo_resize_rgba(nm.rgba.view_of(), nm.width, nm.height, n, n))
+        .None => .None
+    }
+    let orm_buf: Option<Vec<u8>> = match orm_opt {
+        .Some(om) => .Some(mo_resize_rgba(om.rgba.view_of(), om.width, om.height, n, n))
+        .None => .None
+    }
+    let ao_buf: Option<Vec<u8>> = match ao_opt {
+        .Some(am) => .Some(mo_resize_rgba(am.rgba.view_of(), am.width, am.height, n, n))
+        .None => .None
+    }
+    let col = Vec.with_capacity<u8>(px * 4u64)
+    let resp = Vec.with_capacity<u8>(px * 4u64)
+    for i in 0u64..px {
+        let o = i * 4u64
+        let occ: u8 = match ao_buf {
+            .Some(ab) => ab[o]
+            .None => 255u8
+        }
+        let rough: u8 = match orm_buf {
+            .Some(ob) => ob[o + 1u64]
+            .None => 255u8
+        }
+        let metal: u8 = match orm_buf {
+            .Some(ob) => ob[o + 2u64]
+            .None => 255u8
+        }
+        let nx: u8 = 128u8
+        let ny: u8 = 128u8
+        if norm_buf is .Some(nb) {
+            nx = nb[o]
+            ny = nb[o + 1u64]
+        }
+        let ny_out = if flip_green { 255u8 - ny } else { ny }
+        let shade = std.f32.sqrt(0.37f32 + 0.63f32 * (occ.to_f32() / 255.0f32)) * gain
+        let cr = pe_math.f32_clamp(std.f32.round(base_buf[o].to_f32() * shade), 0.0f32, 255.0f32).to_u8()
+        let cg = pe_math.f32_clamp(std.f32.round(base_buf[o + 1u64].to_f32() * shade), 0.0f32, 255.0f32).to_u8()
+        let cb = pe_math.f32_clamp(std.f32.round(base_buf[o + 2u64].to_f32() * shade), 0.0f32, 255.0f32).to_u8()
+        let ca: u8 = if has_alpha { base_buf[o + 3u64] } else { 255u8 }
+        col.push(cr); col.push(cg); col.push(cb); col.push(ca)
+        resp.push(nx); resp.push(ny_out); resp.push(rough); resp.push(metal)
+    }
+    (move col, move resp)
+}
+
+/// Builds relief `(color_rgba, response_rgba)` planes at `n x n` matching
+/// `origin/main:plugins/importers/src/model/maps.rs::Relief::planes` & `art.relief_texel`.
+priv fn mo_build_relief_planes(
+    n: u32,
+    ao_opt: Option<view DecodedModelImage>,
+    height_opt: Option<view DecodedModelImage>,
+    aniso_strength: f32,
+    aniso_rotation: f32,
+    aniso_tex_opt: Option<view DecodedModelImage>,
+) -> (Vec<u8>, Vec<u8>) {
+    let px = n.to_u64() * n.to_u64()
+    let ao_buf: Option<Vec<u8>> = match ao_opt {
+        .Some(am) => .Some(mo_resize_rgba(am.rgba.view_of(), am.width, am.height, n, n))
+        .None => .None
+    }
+    let h_buf: Option<Vec<u8>> = match height_opt {
+        .Some(hm) => .Some(mo_resize_rgba(hm.rgba.view_of(), hm.width, hm.height, n, n))
+        .None => .None
+    }
+    let an_buf: Option<Vec<u8>> = match aniso_tex_opt {
+        .Some(anm) => .Some(mo_resize_rgba(anm.rgba.view_of(), anm.width, anm.height, n, n))
+        .None => .None
+    }
+    let has_aniso = aniso_strength > 0.0f32 || an_buf is .Some(_)
+    let (sin_r, cos_r) = std.f32.sin_cos(aniso_rotation)
+    let col = Vec.with_capacity<u8>(px * 4u64)
+    let resp = Vec.with_capacity<u8>(px * 4u64)
+    for i in 0u64..px {
+        let o = i * 4u64
+        let occ: f32 = match ao_buf { .Some(ab) => ab[o].to_f32() / 255.0f32, .None => 1.0f32 }
+        let h: f32 = match h_buf { .Some(hb) => hb[o].to_f32() / 255.0f32, .None => 1.0f32 }
+        let along: [f32; 2] = [1.0f32, 0.0f32]
+        let strength: f32 = 0.0f32
+        if has_aniso {
+            let dx: f32 = 1.0f32
+            let dy: f32 = 0.0f32
+            let s: f32 = 1.0f32
+            if an_buf is .Some(anb) {
+                dx = anb[o].to_f32() / 127.5f32 - 1.0f32
+                dy = anb[o + 1u64].to_f32() / 127.5f32 - 1.0f32
+                s = anb[o + 2u64].to_f32() / 255.0f32
+            }
+            along = [dx * cos_r - dy * sin_r, dx * sin_r + dy * cos_r]
+            strength = aniso_strength * s
+        }
+        let (c4, r4) = art.relief_texel(occ, 0.0f32, h, along, strength)
+        col.push(c4[0u64]); col.push(c4[1u64]); col.push(c4[2u64]); col.push(c4[3u64])
+        resp.push(r4[0u64]); resp.push(r4[1u64]); resp.push(r4[2u64]); resp.push(r4[3u64])
+    }
+    (move col, move resp)
+}
+
+/// Encodes base `MAT1` `[64, 256, 512]` packets plus optional detail `MAT1` (`1024`/`2048`)
+/// or `MVP1` virtual pages (`1024`..`8192`), returning `(stream_bytes, virtual_edge, first_tile_rgba_64)`.
+priv fn mo_encode_pbr_stream(
+    color_opt: Option<view DecodedModelImage>,
+    normal_opt: Option<view DecodedModelImage>,
+    orm_opt: Option<view DecodedModelImage>,
+    ao_opt: Option<view DecodedModelImage>,
+    flags: u32,
+    cap: u32,
+    force_virtual: bool,
+    flip_green: bool,
+    gain: f32,
+) -> (Vec<u8>, Option<u32>, Vec<u8>) fails { ImportError } {
+    let has_alpha = (flags & art.MAT_FLAG_ALPHA) != 0u32
+    let src_max: u32 = 1u32
+    if color_opt is .Some(c) { src_max = mo_max_u32(src_max, mo_max_u32(c.width, c.height)) }
+    if normal_opt is .Some(nm) { src_max = mo_max_u32(src_max, mo_max_u32(nm.width, nm.height)) }
+    if orm_opt is .Some(om) { src_max = mo_max_u32(src_max, mo_max_u32(om.width, om.height)) }
+    if ao_opt is .Some(am) { src_max = mo_max_u32(src_max, mo_max_u32(am.width, am.height)) }
+
+    let out = Vec.new<u8>()
+    let base_64_rgba = Vec.new<u8>()
+
+    // 1. Base MAT1 pyramid [64, 256, 512] from 512x512 common base (matches `surfaces.rs::encode_levels`).
+    let (col_512, resp_512) = mo_build_pbr_planes(512u32, color_opt, normal_opt, orm_opt, ao_opt, has_alpha, flip_green, gain)
+    if has_alpha {
+        art.pad_tile(mut col_512.items.slice_mut(0u64, col_512.len()), mut resp_512.items.slice_mut(0u64, resp_512.len()), 512u64)
+        let mips = art.tile_build_levels(art.MaterialTile {
+            slot: 0u32, edge: 512u32, flags, color: move col_512, response: move resp_512
+        })
+        for ei in 0u64..3u64 {
+            let want = art.EDGES[ei]
+            for mi in 0u64..mips.len() {
+                if mips[mi].edge == want {
+                    if want == 64u32 { push_bytes(mut base_64_rgba, mips[mi].color.view_of()) }
+                    let pkt = art.encode_mat1_from_rgba(0u32, want, flags, mips[mi].color.view_of(), mips[mi].response.view_of()) catch {
+                        e => fail .InvalidData { reason: "MAT1 encode failed: ${e}" }
+                    }
+                    push_bytes(mut out, pkt.view_of())
+                    break
+                }
+            }
+        }
+    } else {
+        let col_256 = mo_resize_rgba(col_512.view_of(), 512u32, 512u32, 256u32, 256u32)
+        let resp_256 = mo_resize_rgba(resp_512.view_of(), 512u32, 512u32, 256u32, 256u32)
+        let col_64 = mo_resize_rgba(col_256.view_of(), 256u32, 256u32, 64u32, 64u32)
+        let resp_64 = mo_resize_rgba(resp_256.view_of(), 256u32, 256u32, 64u32, 64u32)
+        push_bytes(mut base_64_rgba, col_64.view_of())
+        let p64 = art.encode_mat1_from_rgba(0u32, 64u32, flags, col_64.view_of(), resp_64.view_of()) catch {
+            e => fail .InvalidData { reason: "MAT1 64 encode failed: ${e}" }
+        }
+        let p256 = art.encode_mat1_from_rgba(0u32, 256u32, flags, col_256.view_of(), resp_256.view_of()) catch {
+            e => fail .InvalidData { reason: "MAT1 256 encode failed: ${e}" }
+        }
+        let p512 = art.encode_mat1_from_rgba(0u32, 512u32, flags, col_512.view_of(), resp_512.view_of()) catch {
+            e => fail .InvalidData { reason: "MAT1 512 encode failed: ${e}" }
+        }
+        push_bytes(mut out, p64.view_of())
+        push_bytes(mut out, p256.view_of())
+        push_bytes(mut out, p512.view_of())
+    }
+
+    // 2. Finer tier: virtual MVP1 pages OR single detail MAT1 tile (1024/2048).
+    let limit = mo_min_u32(src_max, cap)
+    let v_edge_out: Option<u32> = .None
+    if cap > 512u32 {
+        if art.vt_route_edge(cap, limit, force_virtual, flags) is .Some(v_edge) {
+            let (col_v, resp_v) = mo_build_pbr_planes(v_edge, color_opt, normal_opt, orm_opt, ao_opt, has_alpha, flip_green, gain)
+            let vpages = art.vt_encode_virtual_pages(v_edge, flags, false, v_edge, v_edge, col_v.view_of(), resp_v.view_of()) catch {
+                e => fail .InvalidData { reason: "virtual pages encode failed: ${e}" }
+            }
+            push_bytes(mut out, vpages.view_of())
+            v_edge_out = .Some(v_edge)
+        } else if art.vt_detail_edge(cap, limit, force_virtual, flags) is .Some(d_edge) {
+            let (col_d, resp_d) = mo_build_pbr_planes(d_edge, color_opt, normal_opt, orm_opt, ao_opt, has_alpha, flip_green, gain)
+            if has_alpha {
+                art.pad_tile(mut col_d.items.slice_mut(0u64, col_d.len()), mut resp_d.items.slice_mut(0u64, resp_d.len()), d_edge.to_u64())
+            }
+            let pd = art.encode_mat1_from_rgba(0u32, d_edge, flags, col_d.view_of(), resp_d.view_of()) catch {
+                e => fail .InvalidData { reason: "MAT1 detail ${d_edge} encode failed: ${e}" }
+            }
+            push_bytes(mut out, pd.view_of())
+        }
+    }
+    (move out, v_edge_out, move base_64_rgba)
+}
+
+/// Encodes a relief map (`MAT1` `[64, 256, 512]` plus optional 4-plane `MVP1` virtual pages
+/// when its colour map streams virtually).
+priv fn mo_encode_relief_stream(
+    ao_opt: Option<view DecodedModelImage>,
+    height_opt: Option<view DecodedModelImage>,
+    aniso_strength: f32,
+    aniso_rotation: f32,
+    aniso_tex_opt: Option<view DecodedModelImage>,
+    colour_virtual_edge: Option<u32>,
+) -> Vec<u8> fails { ImportError } {
+    let out = Vec.new<u8>()
+    let flags = art.MAT_FLAG_MODEL
+    let (col_512, resp_512) = mo_build_relief_planes(512u32, ao_opt, height_opt, aniso_strength, aniso_rotation, aniso_tex_opt)
+    let col_256 = mo_resize_rgba(col_512.view_of(), 512u32, 512u32, 256u32, 256u32)
+    let resp_256 = mo_resize_rgba(resp_512.view_of(), 512u32, 512u32, 256u32, 256u32)
+    let col_64 = mo_resize_rgba(col_256.view_of(), 256u32, 256u32, 64u32, 64u32)
+    let resp_64 = mo_resize_rgba(resp_256.view_of(), 256u32, 256u32, 64u32, 64u32)
+    let p64 = art.encode_mat1_from_rgba(0u32, 64u32, flags, col_64.view_of(), resp_64.view_of()) catch {
+        e => fail .InvalidData { reason: "relief MAT1 64 encode failed: ${e}" }
+    }
+    let p256 = art.encode_mat1_from_rgba(0u32, 256u32, flags, col_256.view_of(), resp_256.view_of()) catch {
+        e => fail .InvalidData { reason: "relief MAT1 256 encode failed: ${e}" }
+    }
+    let p512 = art.encode_mat1_from_rgba(0u32, 512u32, flags, col_512.view_of(), resp_512.view_of()) catch {
+        e => fail .InvalidData { reason: "relief MAT1 512 encode failed: ${e}" }
+    }
+    push_bytes(mut out, p64.view_of())
+    push_bytes(mut out, p256.view_of())
+    push_bytes(mut out, p512.view_of())
+
+    if colour_virtual_edge is .Some(c_edge) {
+        let r_max: u32 = 0u32
+        if ao_opt is .Some(am) { r_max = mo_max_u32(r_max, mo_max_u32(am.width, am.height)) }
+        if height_opt is .Some(hm) { r_max = mo_max_u32(r_max, mo_max_u32(hm.width, hm.height)) }
+        if aniso_tex_opt is .Some(anm) { r_max = mo_max_u32(r_max, mo_max_u32(anm.width, anm.height)) }
+        let lim = mo_min_u32(r_max, c_edge)
+        let r_edge: Option<u32> = .None
+        let vi: u64 = 4u64
+        while vi > 0u64 {
+            vi -= 1u64
+            if art.VIRTUAL_EDGES[vi] <= lim { r_edge = .Some(art.VIRTUAL_EDGES[vi]); break }
+        }
+        if r_edge is .Some(re) {
+            let (col_r, resp_r) = mo_build_relief_planes(re, ao_opt, height_opt, aniso_strength, aniso_rotation, aniso_tex_opt)
+            let vpages = art.vt_encode_virtual_pages(re, flags, true, re, re, col_r.view_of(), resp_r.view_of()) catch {
+                e => fail .InvalidData { reason: "relief virtual pages encode failed: ${e}" }
+            }
+            push_bytes(mut out, vpages.view_of())
+        }
+    }
+    out
+}
+
+/// Content-deduplicated model map store (`maps: Vec<Vec<u8>>`).
+pub struct ModelMapPool {
+    pub maps: Vec<Vec<u8>>
+    by_digest: pe_codec.SortedMap<u32>
+}
+
+pub fn ModelMapPool.new() -> ModelMapPool {
+    ModelMapPool { maps: Vec.new<Vec<u8>>(), by_digest: pe_codec.SortedMap.new<u32>() }
+}
+
+pub fn ModelMapPool.insert(mut pool: ModelMapPool, move raw: Vec<u8>) -> u32 fails { ImportError } {
+    let dig = pe_codec.digest(raw.view_of())
+    if pool.by_digest.get_cloned(dig) is .Some(existing) {
+        return existing
+    }
+    if pool.maps.len() >= art.MAX_LAYERS {
+        fail .LimitExceeded { reason: "model exceeds maximum texture layer count (${art.MAX_LAYERS})" }
+    }
+    let idx = pool.maps.len().to_u32()
+    pool.maps.push(move raw)
+    let _ = pool.by_digest.insert(dig, idx)
+    idx
+}
+
+// ============================================================================
+// 4. Full Material Cooker (`PbrMaterial` + `settings` -> `art.Finish` + maps + groom)
+// ============================================================================
+
+pub struct CookedMaterialEntry {
+    pub finish: art.Finish
+    pub groom: Option<GroomSetting>
+    pub pigment: Option<GroomPigment>
+    pub relief_report: Option<(str, std.json.Value)>
+}
+
+pub fn cook_pbr_material(
+    pm: PbrMaterial,
+    images: [EmbeddedImage],
+    mut img_cache: ModelImageCache,
+    mut pool: ModelMapPool,
+    settings: std.json.Value,
+) -> CookedMaterialEntry fails { ImportError } {
+    let name = pm.name.clone()
+    let fin = art.Finish {}
+    fin.color = [
+        pe_math.f32_clamp(pm.base_color[0u64], 0.0f32, 1.0f32),
+        pe_math.f32_clamp(pm.base_color[1u64], 0.0f32, 1.0f32),
+        pe_math.f32_clamp(pm.base_color[2u64], 0.0f32, 1.0f32),
+        pe_math.f32_clamp(pm.base_color[3u64], 0.0f32, 1.0f32),
+    ]
+    // The texture average multiplies the base colour. A missing texture is white.
+    fin.average = [1.0f32; 3]
+    fin.roughness = pe_math.f32_clamp(pm.roughness, 0.0f32, 1.0f32)
+    fin.metallic = pe_math.f32_clamp(pm.metallic, 0.0f32, 1.0f32)
+    fin.glow = [
+        pe_math.f32_clamp(pm.emissive[0u64], 0.0f32, 4096.0f32),
+        pe_math.f32_clamp(pm.emissive[1u64], 0.0f32, 4096.0f32),
+        pe_math.f32_clamp(pm.emissive[2u64], 0.0f32, 4096.0f32),
+    ]
+    fin.blend = pm.alpha_mode == .Blend
+    fin.cutoff = if pm.alpha_mode == .Mask { pe_math.f32_clamp(pm.alpha_cutoff, 0.0f32, 1.0f32) } else { 0.0f32 }
+    fin.material_ref = match pm.material_ref { .Some(r) => .Some(r.clone()), .None => .None }
+
+    // 1. glTF KHR extensions -> `world.Shading` (`origin/main:gltf_scene.rs:270-314`).
+    let clamped_ior = pe_math.f32_clamp(pm.ior, 1.0f32, 2.5f32)
+    if pm.transmission > 0.0f32 {
+        fin.shading = .Some(world.Shading {
+            family: .Glass
+            weight: pe_math.f32_clamp(pm.transmission, 0.0f32, 1.0f32)
+            roughness: fin.roughness
+            ior: clamped_ior
+        })
+    } else if pm.clearcoat > 0.0f32 {
+        fin.shading = .Some(world.Shading {
+            family: .Clearcoat
+            weight: pe_math.f32_clamp(pm.clearcoat, 0.0f32, 1.0f32)
+            roughness: pe_math.f32_clamp(pm.clearcoat_roughness, 0.0f32, 1.0f32)
+            ior: clamped_ior
+        })
+    }
+
+    let opaque = pm.alpha_mode == .Opaque || (pm.alpha_mode == .Mask && fin.cutoff == 0.0f32)
+    if opaque { fin.color[3u64] = 1.0f32 }
+    let has_alpha = !opaque
+
+    // 2. Apply model-wide & per-material settings overrides (priority: settings.materials[name] > carried > settings).
+    if settings.get_view("roughness") is .Some(rv) {
+        if mo_json_f64_opt(rv.to_owned()) is .Some(rf) {
+            fin.roughness = pe_math.f32_clamp(rf.to_f32(), 0.0f32, 1.0f32)
+        }
+    }
+    if settings.get_view("metallic") is .Some(mv) {
+        if mo_json_f64_opt(mv.to_owned()) is .Some(mf) {
+            fin.metallic = pe_math.f32_clamp(mf.to_f32(), 0.0f32, 1.0f32)
+        }
+    }
+    if settings.get_view("emission") is .Some(ev) {
+        if mo_json_f64_opt(ev.to_owned()) is .Some(ef) {
+            let e = pe_math.f32_clamp(ef.to_f32(), 0.0f32, 4096.0f32)
+            fin.glow = [e, e, e]
+        }
+    }
+
+    // Shading override (explicit per-material > carried > model-wide)
+    let shading_val_opt: Option<std.json.Value> = if mo_has_explicit_mat_option(settings, name, "shading") {
+        mo_mat_option(settings, name, "shading")
+    } else if pm.carried_shading_json is .Some(cs) {
+        match try std.json.Value.parse(cs) { .Ok(v) => .Some(move v), .Err(_) => .None }
+    } else {
+        match settings.get_view("shading") { .Some(v) => .Some(v.to_owned()), .None => .None }
+    }
+    if shading_val_opt is .Some(sv) {
+        let has_explicit_rough = sv.get_view("roughness") is .Some(_)
+        fin.shading = mo_parse_shading_value(move sv)?
+        if fin.shading is .Some(sh) && sh.family == .Skin && sh.weight > 0.0f32 && has_explicit_rough {
+            fin.roughness = sh.roughness
+        }
+    }
+
+    // Groom setting (explicit per-material > carried > model-wide; only grows on Hair family)
+    let is_hair = match fin.shading { .Some(sh) => sh.family == .Hair, .None => false }
+    let explicit_groom = mo_has_explicit_mat_option(settings, name, "groom")
+    let groom_val_opt: Option<std.json.Value> = if explicit_groom {
+        mo_mat_option(settings, name, "groom")
+    } else if pm.carried_groom_json is .Some(cg) {
+        match try std.json.Value.parse(cg) { .Ok(v) => .Some(move v), .Err(_) => .None }
+    } else {
+        match settings.get_view("groom") { .Some(v) => .Some(v.to_owned()), .None => .None }
+    }
+    let groom_opt: Option<GroomSetting> = match groom_val_opt {
+        .Some(gv) => GroomSetting.parse(gv)?
+        .None => .None
+    }
+    if !is_hair && groom_opt is .Some(_) && (explicit_groom || pm.carried_groom_json is .Some(_)) {
+        fail .ValidationFailed { reason: "groom grows on a material of the hair family" }
+    }
+    if !is_hair { groom_opt = .None }
+
+    // Wetness, loadEarly, material ref, cutoff overrides
+    if mo_has_explicit_mat_option(settings, name, "wetness") {
+        if mo_mat_option(settings, name, "wetness") is .Some(wv) {
+            if wv is .Null { fin.wetness = 1.0f32 }
+            else if mo_json_f64_opt(wv) is .Some(wf) && wf >= 0.0 && wf <= 1.0 { fin.wetness = wf.to_f32() }
+            else { fail .ValidationFailed { reason: "wetness must be in 0..1 or null" } }
+        }
+    } else if pm.carried_wetness is .Some(cw) {
+        fin.wetness = pe_math.f32_clamp(cw, 0.0f32, 1.0f32)
+    } else if settings.get_view("wetness") is .Some(wv) {
+        if wv is .Null { fin.wetness = 1.0f32 }
+        else if mo_json_f64_opt(wv.to_owned()) is .Some(wf) && wf >= 0.0 && wf <= 1.0 { fin.wetness = wf.to_f32() }
+    }
+
+    if mo_has_explicit_mat_option(settings, name, "loadEarly") {
+        if mo_mat_option(settings, name, "loadEarly") is .Some(lv) {
+            let .Some(lb) = lv.as_bool() else { fail .ValidationFailed { reason: "loadEarly must be a boolean" } }
+            fin.load_early = lb
+        }
+    } else if pm.carried_load_early is .Some(cl) {
+        fin.load_early = cl
+    } else if settings.get_view("loadEarly") is .Some(lv) {
+        if lv.as_bool() is .Some(lb) { fin.load_early = lb }
+    }
+
+    if mo_mat_option(settings, name, "material") is .Some(mref_v) {
+        if mref_v is .Null { fin.material_ref = .None }
+        else if mref_v.as_str() is .Some(ms) { fin.material_ref = .Some(ms.clone()) }
+        else { fail .ValidationFailed { reason: "materials.${name}.material must be a string or null" } }
+    }
+
+    if mo_mat_option(settings, name, "cutoff") is .Some(cv) {
+        let .Some(cf) = mo_json_f64_opt(cv) else { fail .ValidationFailed { reason: "cutoff must be in 0..1" } }
+        if cf < 0.0 || cf > 1.0 { fail .ValidationFailed { reason: "cutoff must be in 0..1" } }
+        fin.cutoff = cf.to_f32()
+        has_alpha = cf > 0.0
+        fin.blend = false
+        if cf == 0.0 { fin.color[3u64] = 1.0f32 }
+    }
+    if has_alpha && !fin.blend && fin.cutoff == 0.0f32 {
+        fin.cutoff = 0.5f32
+    }
+
+    // 3. Relief configuration (`relief`, `heightMm`)
+    let living = match fin.shading {
+        .Some(sh) => sh.family == .Skin || sh.family == .Hair
+        .None => false
+    }
+    let want_relief = if mo_has_explicit_mat_option(settings, name, "relief") {
+        match mo_mat_option(settings, name, "relief") {
+            .Some(rv) => match rv.as_bool() { .Some(b) => b, .None => fail .ValidationFailed { reason: "relief must be a boolean" } }
+            .None => true
+        }
+    } else if pm.carried_relief is .Some(cr) {
+        cr
+    } else if settings.get_view("relief") is .Some(rv) {
+        match rv.as_bool() { .Some(b) => b, .None => fail .ValidationFailed { reason: "relief must be a boolean" } }
+    } else {
+        true
+    }
+
+    let max_mm = art.MAX_RELIEF_M.to_f64() * 1000.0
+    let height_mm: f32 = if mo_has_explicit_mat_option(settings, name, "heightMm") {
+        match mo_mat_option(settings, name, "heightMm") {
+            .Some(hv) => {
+                let .Some(hf) = mo_json_f64_opt(hv) else { fail .ValidationFailed { reason: "heightMm must be in 0..${max_mm}" } }
+                if hf < 0.0 || hf > max_mm { fail .ValidationFailed { reason: "heightMm must be in 0..${max_mm}" } }
+                hf.to_f32()
+            }
+            .None => RELIEF_DEFAULT_HEIGHT_MM
+        }
+    } else if pm.height_mm is .Some(ch) {
+        if ch < 0.0f32 || ch.to_f64() > max_mm { fail .ValidationFailed { reason: "heightMm must be in 0..${max_mm}" } }
+        ch
+    } else if settings.get_view("heightMm") is .Some(hv) {
+        let .Some(hf) = mo_json_f64_opt(hv.to_owned()) else { fail .ValidationFailed { reason: "heightMm must be in 0..${max_mm}" } }
+        if hf < 0.0 || hf > max_mm { fail .ValidationFailed { reason: "heightMm must be in 0..${max_mm}" } }
+        hf.to_f32()
+    } else {
+        RELIEF_DEFAULT_HEIGHT_MM
+    }
+
+    // 4. Texture edge / virtual / flipGreen / gain / foliage options
+    let cap = mo_texture_edge(settings, name)?
+    let force_virtual = match mo_mat_option(settings, name, "virtual") {
+        .Some(vv) => vv.as_bool() ?? false
+        .None => false
+    }
+    let flip_green = mo_json_bool(settings, "flipGreen", false)
+    let gain = pe_math.f32_clamp(mo_json_f32(settings, "gain", 1.0f32), 0.05f32, 4.0f32)
+    let foliage = match mo_mat_option(settings, name, "foliage") {
+        .Some(fv) => match fv.as_bool() { .Some(b) => b, .None => fail .ValidationFailed { reason: "foliage must be a boolean" } }
+        .None => has_alpha && mo_is_foliage_name(name)
+    }
+
+    // 5. Decode bound embedded images (cached per image index)
+    let color_img = img_cache.get_or_decode(images, pm.base_color_tex)?
+    let normal_img = img_cache.get_or_decode(images, pm.normal_tex)?
+    let orm_img = img_cache.get_or_decode(images, pm.metallic_roughness_tex)?
+    let ao_img = img_cache.get_or_decode(images, pm.occlusion_tex)?
+    let emissive_img = img_cache.get_or_decode(images, pm.emissive_tex)?
+    let height_img = img_cache.get_or_decode(images, pm.height_tex)?
+    let aniso_img = img_cache.get_or_decode(images, pm.anisotropy_tex)?
+
+    let has_aniso = pm.anisotropy_strength > 0.0f32 || aniso_img is .Some(_)
+    let mapped = color_img is .Some(_) || normal_img is .Some(_) || orm_img is .Some(_) || ao_img is .Some(_)
+    let use_relief = (mapped || height_img is .Some(_) || has_aniso)
+        && want_relief
+        && !living
+        && (ao_img is .Some(_) || height_img is .Some(_) || has_aniso)
+
+    // 6. Encode primary colour + response texture stream into `pool`
+    let colour_virtual_edge: Option<u32> = .None
+    let pigment_opt: Option<GroomPigment> = .None
+    let relief_report: Option<(str, std.json.Value)> = .None
+
+    if mapped || use_relief {
+        let flags = art.MAT_FLAG_MODEL
+        if has_alpha { flags = flags | art.MAT_FLAG_ALPHA }
+        if foliage { flags = flags | art.MAT_FLAG_LEAVES }
+        if has_alpha && !fin.blend && fin.cutoff > 0.0f32 {
+            flags = flags | art.mat_cutout_flags(fin.cutoff / pe_math.f32_max(fin.color[3u64], 1e-8f32))
+        }
+        // When `use_relief`, occlusion moves to the relief map instead of baking into colour.
+        let color_ao_v: Option<view DecodedModelImage> = if use_relief {
+            .None
+        } else {
+            match ao_img { .Some(a) => .Some(a), .None => .None }
+        }
+        let color_v: Option<view DecodedModelImage> = match color_img { .Some(c) => .Some(c), .None => .None }
+        let normal_v: Option<view DecodedModelImage> = match normal_img { .Some(nm) => .Some(nm), .None => .None }
+        let orm_v: Option<view DecodedModelImage> = match orm_img { .Some(om) => .Some(om), .None => .None }
+        let (raw_stream, v_edge, tile64) = mo_encode_pbr_stream(
+            color_v, normal_v, orm_v, color_ao_v, flags, cap, force_virtual, flip_green, gain,
+        )?
+        fin.average = art.mean_color_weighted(tile64.view_of(), true)
+        colour_virtual_edge = v_edge
+        if groom_opt is .Some(_) {
+            if color_img is .Some(ci) {
+                let sq = mo_shrink_to_edge(ci, 128u32)
+                let sq_w = mo_min_u32(sq.width, 128u32)
+                let sq_rgba = if sq.width == sq_w && sq.height == sq_w {
+                    move sq.rgba
+                } else {
+                    mo_resize_rgba(sq.rgba.view_of(), sq.width, sq.height, sq_w, sq_w)
+                }
+                pigment_opt = GroomPigment.reduce(sq_rgba.view_of(), sq_w, 128u32)
+            }
+        }
+        let layer_idx = pool.insert(move raw_stream)?
+        fin.texture = .Some(layer_idx)
+
+        // 7. Encode companion relief map (`MAT1` + optional 4-plane `MVP1` virtual pages)
+        if use_relief {
+            let r_ao_v: Option<view DecodedModelImage> = match ao_img { .Some(a) => .Some(a), .None => .None }
+            let r_h_v: Option<view DecodedModelImage> = match height_img { .Some(h) => .Some(h), .None => .None }
+            let r_an_v: Option<view DecodedModelImage> = match aniso_img { .Some(a) => .Some(a), .None => .None }
+            let relief_stream = mo_encode_relief_stream(
+                r_ao_v, r_h_v, pm.anisotropy_strength, pm.anisotropy_rotation, r_an_v, colour_virtual_edge,
+            )?
+            let r_idx = pool.insert(move relief_stream)?
+            fin.relief_map = .Some(r_idx)
+            let has_h = height_img is .Some(_) && height_mm > 0.0f32
+            fin.height = if has_h { height_mm * 0.001f32 } else { 0.0f32 }
+
+            let ro = std.json.object()
+            ro.push("occlusion", j_bool(ao_img is .Some(_)))
+            if has_h { ro.push("heightMm", mo_f32_json(height_mm)) } else { ro.push("heightMm", .Null) }
+            if has_aniso {
+                let ao_j = std.json.object()
+                ao_j.push("strength", mo_f32_json(pm.anisotropy_strength))
+                ao_j.push("rotation", mo_f32_json(pm.anisotropy_rotation))
+                ao_j.push("map", j_bool(aniso_img is .Some(_)))
+                ro.push("anisotropy", ao_j.finish())
+            } else {
+                ro.push("anisotropy", .Null)
+            }
+            relief_report = .Some((name.clone(), ro.finish()))
+        }
+    }
+
+    // 8. Encode emissive map (`origin/main:maps.rs:1013-1042`)
+    if emissive_img is .Some(em) {
+        fin.emissive_average = .Some(art.mean_color_weighted(em.rgba.view_of(), false))
+        let (em_cap, em_virt) = match colour_virtual_edge {
+            .Some(_) => (cap, true)
+            .None => (if cap > 2048u32 { 512u32 } else { cap }, false)
+        }
+        let em_v: Option<view DecodedModelImage> = .Some(em)
+        let none_v: Option<view DecodedModelImage> = .None
+        let (em_stream, _ev, _t64) = mo_encode_pbr_stream(
+            em_v, none_v, none_v, none_v, art.MAT_FLAG_MODEL, em_cap, em_virt, false, 1.0f32,
+        )?
+        let em_idx = pool.insert(move em_stream)?
+        fin.emissive_map = .Some(em_idx)
+    }
+
+    CookedMaterialEntry {
+        finish: move fin
+        groom: groom_opt
+        pigment: pigment_opt
+        relief_report
+    }
+}
+
+// ============================================================================
+// 5. Hair Groom Card-to-Strand Generator (`crates/art/src/visual/groom.rs` + `strands.rs`)
+// ============================================================================
+
+pub struct GroomPigment {
+    pub edge: u32
+    pub rgba: Vec<u8>
+}
+
+pub fn GroomPigment.reduce(rgba: [u8], edge: u32, to_in: u32) -> Option<GroomPigment> {
+    let e64 = edge.to_u64()
+    if edge == 0u32 || rgba.len() != e64 * e64 * 4u64 { return .None }
+    let to = mo_min_u32(mo_max_u32(to_in, 1u32), edge)
+    let t64 = to.to_u64()
+    let out = Vec.filled<u8>(t64 * t64 * 4u64, 0u8)
+    for y in 0u64..t64 {
+        let y0 = y * e64 / t64
+        let y1 = if (y + 1u64) * e64 / t64 > y0 + 1u64 { (y + 1u64) * e64 / t64 } else { y0 + 1u64 }
+        for x in 0u64..t64 {
+            let x0 = x * e64 / t64
+            let x1 = if (x + 1u64) * e64 / t64 > x0 + 1u64 { (x + 1u64) * e64 / t64 } else { x0 + 1u64 }
+            let sum: [f32; 3] = [0.0f32; 3]
+            let cover: f32 = 0.0f32
+            for j in y0..y1 {
+                for i in x0..x1 {
+                    let o = (j * e64 + i) * 4u64
+                    let a = rgba[o + 3u64].to_f32() / 255.0f32
+                    cover += a
+                    sum[0u64] += rgba[o].to_f32() * a
+                    sum[1u64] += rgba[o + 1u64].to_f32() * a
+                    sum[2u64] += rgba[o + 2u64].to_f32() * a
+                }
+            }
+            let cnt = ((x1 - x0) * (y1 - y0)).to_f32()
+            let dst = (y * t64 + x) * 4u64
+            for k in 0u64..3u64 {
+                out[dst + k] = if cover > 0.0f32 { pe_math.f32_clamp(std.f32.round(sum[k] / cover), 0.0f32, 255.0f32).to_u8() } else { 0u8 }
+            }
+            out[dst + 3u64] = pe_math.f32_clamp(std.f32.round(cover / cnt * 255.0f32), 0.0f32, 255.0f32).to_u8()
+        }
+    }
+    .Some(GroomPigment { edge: to, rgba: move out })
+}
+
+priv fn GroomPigment.sample(p: GroomPigment, uv: pe_math.Vec2) -> ([f32; 3], f32) {
+    let n = p.edge.to_f32()
+    let ni = p.edge.to_i64()
+    let n64 = p.edge.to_u64()
+    let px = (uv.x - std.f32.floor(uv.x)) * n - 0.5f32
+    let py = (uv.y - std.f32.floor(uv.y)) * n - 0.5f32
+    let bx = std.f32.floor(px)
+    let by = std.f32.floor(py)
+    let fx = px - bx
+    let fy = py - by
+    let bxi = bx.to_i64()
+    let byi = by.to_i64()
+    let colour: [f32; 3] = [0.0f32; 3]
+    let cover: f32 = 0.0f32
+    let taps: [(i64, i64, f32); 4] = [
+        (0i64, 0i64, (1.0f32 - fx) * (1.0f32 - fy)),
+        (1i64, 0i64, fx * (1.0f32 - fy)),
+        (0i64, 1i64, (1.0f32 - fx) * fy),
+        (1i64, 1i64, fx * fy),
+    ]
+    for ti in 0u64..4u64 {
+        let (dx, dy, w) = taps[ti]
+        let sx = (((bxi + dx) % ni) + ni) % ni
+        let sy = (((byi + dy) % ni) + ni) % ni
+        let o = (sy.to_u64() * n64 + sx.to_u64()) * 4u64
+        let a = (p.rgba[o + 3u64].to_f32() / 255.0f32) * w
+        cover += a
+        colour[0u64] += (p.rgba[o].to_f32() / 255.0f32) * a
+        colour[1u64] += (p.rgba[o + 1u64].to_f32() / 255.0f32) * a
+        colour[2u64] += (p.rgba[o + 2u64].to_f32() / 255.0f32) * a
+    }
+    if cover > 0.0f32 {
+        colour[0u64] = colour[0u64] / cover
+        colour[1u64] = colour[1u64] / cover
+        colour[2u64] = colour[2u64] / cover
+    }
+    (colour, cover)
+}
+
+@derive(Copy, Eq, Show)
+pub struct GroomAnchor {
+    pub corners: [u32; 3]
+    pub weights: [f32; 3]
+}
+
+pub struct GroomSummary {
+    pub strands: u64
+    pub cards: u64
+    pub bare: u64
+    pub vertices: u64
+    pub triangles: u64
+    pub length: f32
+    pub width: f32
+    pub pixels: f32
+}
+
+pub fn GroomSummary.zero() -> GroomSummary {
+    GroomSummary { strands: 0u64, cards: 0u64, bare: 0u64, vertices: 0u64, triangles: 0u64, length: 0.0f32, width: 0.0f32, pixels: 0.0f32 }
+}
+
+pub fn GroomSummary.add(mut s: GroomSummary, other: GroomSummary) {
+    s.strands += other.strands
+    s.cards += other.cards
+    s.bare += other.bare
+    s.vertices += other.vertices
+    s.triangles += other.triangles
+    s.length += other.length
+    if other.width > s.width { s.width = other.width }
+    if other.pixels > 0.0f32 {
+        if s.pixels == 0.0f32 || other.pixels < s.pixels { s.pixels = other.pixels }
+    }
+}
+
+pub fn GroomSummary.to_json(s: GroomSummary) -> std.json.Value {
+    let denom = if s.strands > 0u64 { s.strands.to_f64() } else { 1.0 }
+    let mean_len_mm = std.f64.round((s.length.to_f64() / denom) * 10000.0) / 10.0
+    let width_mm = std.f64.round(s.width.to_f64() * 1000000.0) / 1000.0
+    let o = std.json.object()
+    o.push("strands", j_u64(s.strands))
+    o.push("cards", j_u64(s.cards))
+    o.push("bare", j_u64(s.bare))
+    o.push("vertices", j_u64(s.vertices))
+    o.push("triangles", j_u64(s.triangles))
+    o.push("meanLengthMm", mo_f32_json(mean_len_mm.to_f32()))
+    o.push("widthMm", mo_f32_json(width_mm.to_f32()))
+    o.push("pixels", mo_f32_json(s.pixels))
+    o.finish()
+}
+
+pub struct GrownStrandsResult {
+    pub vertices: Vec<art.ModelVertex>
+    pub indices: Vec<u32>
+    pub anchors: Vec<GroomAnchor>
+    pub stub_vertex: art.ModelVertex
+    pub stub_anchor: GroomAnchor
+    pub material: art.Finish
+    pub summary: GroomSummary
+}
+
+priv fn groom_hash(x0: u32) -> u32 {
+    let x = x0 ^ (x0 >> 16u32)
+    x = x.wrapping_mul(0x7feb_352du32)
+    x = x ^ (x >> 15u32)
+    x = x.wrapping_mul(0x846c_a68bu32)
+    x ^ (x >> 16u32)
+}
+
+priv fn groom_chance(seed: u32, strand: u32, purpose: u32) -> f32 {
+    let h = groom_hash(groom_hash(seed ^ 0x9e37_79b9u32).wrapping_add(strand).wrapping_mul(747_796_405u32).wrapping_add(purpose))
+    (h >> 8u32).to_f32() / 16_777_216.0f32
+}
+
+priv fn groom_srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045f32 { c / 12.92f32 } else { std.f32.pow((c + 0.055f32) / 1.055f32, 2.4f32) }
+}
+
+priv struct GroomIsland {
+    triangles: Vec<[u32; 3]>
+    lo: pe_math.Vec2
+    hi: pe_math.Vec2
+    cells: u32
+    grid: Vec<Vec<u32>>
+}
+
+priv fn GroomIsland.cell(isl: GroomIsland, uv: pe_math.Vec2) -> (u32, u32) {
+    let sx = pe_math.f32_max(isl.hi.x - isl.lo.x, 1e-12f32)
+    let sy = pe_math.f32_max(isl.hi.y - isl.lo.y, 1e-12f32)
+    let px = std.f32.floor(((uv.x - isl.lo.x) / sx) * isl.cells.to_f32())
+    let py = std.f32.floor(((uv.y - isl.lo.y) / sy) * isl.cells.to_f32())
+    let cx = mo_min_u32(pe_math.f32_max(px, 0.0f32).to_u32(), isl.cells - 1u32)
+    let cy = mo_min_u32(pe_math.f32_max(py, 0.0f32).to_u32(), isl.cells - 1u32)
+    (cx, cy)
+}
+
+priv fn GroomIsland.new(move tris: Vec<[u32; 3]>, vertices: [art.ModelVertex]) -> GroomIsland {
+    let lo_x = std.f32.MAX; let lo_y = std.f32.MAX
+    let hi_x = -std.f32.MAX; let hi_y = -std.f32.MAX
+    for ti in 0u64..tris.len() {
+        let t = tris[ti]
+        for k in 0u64..3u64 {
+            let uv = vertices[t[k].to_u64()].uv
+            if uv[0u64] < lo_x { lo_x = uv[0u64] }
+            if uv[1u64] < lo_y { lo_y = uv[1u64] }
+            if uv[0u64] > hi_x { hi_x = uv[0u64] }
+            if uv[1u64] > hi_y { hi_y = uv[1u64] }
+        }
+    }
+    let lo = pe_math.Vec2.new(lo_x, lo_y)
+    let hi = pe_math.Vec2.new(hi_x, hi_y)
+    let cells = mo_min_u32(mo_max_u32(std.f32.ceil(std.f32.sqrt(tris.len().to_f32())).to_u32(), 1u32), 256u32)
+    let gcount = (cells * cells).to_u64()
+    let grid = Vec.with_capacity<Vec<u32>>(gcount)
+    for _ in 0u64..gcount { grid.push(Vec.new<u32>()) }
+    let isl = GroomIsland { triangles: move tris, lo, hi, cells, grid: move grid }
+    for k in 0u64..isl.triangles.len() {
+        let t = isl.triangles[k]
+        let ax = std.f32.MAX; let ay = std.f32.MAX
+        let bx = -std.f32.MAX; let by = -std.f32.MAX
+        for c in 0u64..3u64 {
+            let uv = vertices[t[c].to_u64()].uv
+            if uv[0u64] < ax { ax = uv[0u64] }; if uv[1u64] < ay { ay = uv[1u64] }
+            if uv[0u64] > bx { bx = uv[0u64] }; if uv[1u64] > by { by = uv[1u64] }
+        }
+        let (x0, y0) = isl.cell(pe_math.Vec2.new(ax, ay))
+        let (x1, y1) = isl.cell(pe_math.Vec2.new(bx, by))
+        let y = y0
+        while y <= y1 {
+            let x = x0
+            while x <= x1 {
+                isl.grid[(y * cells + x).to_u64()].push(k.to_u32())
+                x += 1u32
+            }
+            y += 1u32
+        }
+    }
+    isl
+}
+
+priv fn GroomIsland.locate(isl: GroomIsland, at: pe_math.Vec2, vertices: [art.ModelVertex]) -> Option<GroomAnchor> {
+    if at.x < isl.lo.x || at.y < isl.lo.y || at.x > isl.hi.x || at.y > isl.hi.y { return .None }
+    let (cx, cy) = isl.cell(at)
+    let bucket = isl.grid[(cy * isl.cells + cx).to_u64()]
+    for bi in 0u64..bucket.len() {
+        let corners = isl.triangles[bucket[bi].to_u64()]
+        let a = pe_math.Vec2.from_array(vertices[corners[0u64].to_u64()].uv)
+        let b = pe_math.Vec2.from_array(vertices[corners[1u64].to_u64()].uv)
+        let c = pe_math.Vec2.from_array(vertices[corners[2u64].to_u64()].uv)
+        let e1 = b.sub(a)
+        let e2 = c.sub(a)
+        let whole = e1.x * e2.y - e1.y * e2.x
+        if std.f32.abs(whole) < 1e-14f32 { continue }
+        let d = at.sub(a)
+        let wb = (d.x * e2.y - d.y * e2.x) / whole
+        let wc = (e1.x * d.y - e1.y * d.x) / whole
+        let wa = 1.0f32 - wb - wc
+        if wa >= -1e-4f32 && wb >= -1e-4f32 && wc >= -1e-4f32 {
+            return .Some(GroomAnchor { corners, weights: [wa, wb, wc] })
+        }
+    }
+    .None
+}
+
+priv fn groom_place(anchor: GroomAnchor, vertices: [art.ModelVertex]) -> (pe_math.Vec3, pe_math.Vec3) {
+    let p = pe_math.Vec3.zero()
+    let n = pe_math.Vec3.zero()
+    for k in 0u64..3u64 {
+        let v = vertices[anchor.corners[k].to_u64()]
+        let w = anchor.weights[k]
+        p = p.add(pe_math.Vec3.from_array(v.pos).scale(w))
+        n = n.add(pe_math.Vec3.new(v.normal[0u64].to_f32(), v.normal[1u64].to_f32(), v.normal[2u64].to_f32()).scale(w))
+    }
+    let nlen = n.length()
+    let nn = if nlen > 1e-6f32 { n.scale(1.0f32 / nlen) } else { pe_math.Vec3.unit_y() }
+    (p, nn)
+}
+
+priv fn groom_bind(anchor: GroomAnchor, vertices: [art.ModelVertex]) -> ([u16; 4], [u8; 4]) {
+    let sum_j = Vec.new<u16>()
+    let sum_w = Vec.new<f32>()
+    for ci in 0u64..3u64 {
+        let v = vertices[anchor.corners[ci].to_u64()]
+        let cw = pe_math.f32_max(anchor.weights[ci], 0.0f32)
+        for k in 0u64..4u64 {
+            let share = v.weights[k].to_f32() * cw
+            if share <= 0.0f32 { continue }
+            let found = false
+            for si in 0u64..sum_j.len() {
+                if sum_j[si] == v.joints[k] {
+                    sum_w[si] += share
+                    found = true
+                    break
+                }
+            }
+            if !found { sum_j.push(v.joints[k]); sum_w.push(share) }
+        }
+    }
+    // Sort descending by weight, ascending by joint index
+    for i in 1u64..sum_j.len() {
+        let j = i
+        while j > 0u64 {
+            let swap = sum_w[j] > sum_w[j - 1u64] || (sum_w[j] == sum_w[j - 1u64] && sum_j[j] < sum_j[j - 1u64])
+            if !swap { break }
+            let tj = sum_j[j]; sum_j[j] = sum_j[j - 1u64]; sum_j[j - 1u64] = tj
+            let tw = sum_w[j]; sum_w[j] = sum_w[j - 1u64]; sum_w[j - 1u64] = tw
+            j -= 1u64
+        }
+    }
+    let take = if sum_j.len() < 4u64 { sum_j.len() } else { 4u64 }
+    let total: f32 = 0.0f32
+    for i in 0u64..take { total += sum_w[i] }
+    if !(total > 0.0f32) {
+        let v0 = vertices[anchor.corners[0u64].to_u64()]
+        return (v0.joints, v0.weights)
+    }
+    let joints: [u16; 4] = [0u16; 4]
+    let weights: [u8; 4] = [0u8; 4]
+    let left: i32 = 255i32
+    for k in 0u64..take {
+        joints[k] = sum_j[k]
+        let w = std.f32.round((sum_w[k] / total) * 255.0f32).to_i32()
+        let cw = if w < left { if w > 0i32 { w } else { 0i32 } } else { left }
+        weights[k] = cw.to_u8()
+        left -= cw
+    }
+    weights[0u64] = (weights[0u64].to_i32() + left).to_u8()
+    (joints, weights)
+}
+
+priv fn groom_uf_root(mut parent: Vec<u32>, i0: u32) -> u32 {
+    let i = i0
+    while parent[i.to_u64()] != i {
+        let p = parent[i.to_u64()]
+        parent[i.to_u64()] = parent[p.to_u64()]
+        i = parent[i.to_u64()]
+    }
+    i
+}
+
+priv fn groom_extract_cards(vertices: [art.ModelVertex], indices: [u32]) -> (Vec<GroomIsland>, Vec<(f32, f32)>) {
+    let nv = vertices.len()
+    let parent = Vec.with_capacity<u32>(nv)
+    for i in 0u64..nv { parent.push(i.to_u32()) }
+    let tris = Vec.new<[u32; 3]>()
+    let nt = indices.len() / 3u64
+    for ti in 0u64..nt {
+        let a = indices[ti * 3u64]
+        let b = indices[ti * 3u64 + 1u64]
+        let c = indices[ti * 3u64 + 2u64]
+        if a.to_u64() < nv && b.to_u64() < nv && c.to_u64() < nv {
+            tris.push([a, b, c])
+            let ra = groom_uf_root(mut parent, a)
+            let rb = groom_uf_root(mut parent, b)
+            parent[rb.to_u64()] = ra
+            let rc = groom_uf_root(mut parent, c)
+            parent[rc.to_u64()] = ra
+        }
+    }
+    let root_to_group = pe_codec.SortedMap.new<u64>()
+    let groups = Vec.new<Vec<[u32; 3]>>()
+    for ti in 0u64..tris.len() {
+        let t = tris[ti]
+        let r = groom_uf_root(mut parent, t[0u64])
+        let rkey = "${r}"
+        match root_to_group.get_cloned(rkey) {
+            .Some(gi) => groups[gi].push(t)
+            .None => {
+                let gi = groups.len()
+                let g = Vec.new<[u32; 3]>()
+                g.push(t)
+                groups.push(move g)
+                let _ = root_to_group.insert(rkey, gi)
+            }
+        }
+    }
+    let islands = Vec.with_capacity<GroomIsland>(groups.len())
+    let widths = Vec.with_capacity<(f32, f32)>(groups.len())
+    for gi in 0u64..groups.len() {
+        let g = std.mem.replace(mut groups[gi], Vec.new<[u32; 3]>())
+        let isl = GroomIsland.new(move g, vertices)
+        let area: f32 = 0.0f32
+        for ti in 0u64..isl.triangles.len() {
+            let t = isl.triangles[ti]
+            let a = pe_math.Vec3.from_array(vertices[t[0u64].to_u64()].pos)
+            let b = pe_math.Vec3.from_array(vertices[t[1u64].to_u64()].pos)
+            let c = pe_math.Vec3.from_array(vertices[t[2u64].to_u64()].pos)
+            area += b.sub(a).cross(c.sub(a)).length() * 0.5f32
+        }
+        let span = isl.hi.sub(isl.lo)
+        let longest: f32 = 0.0f32
+        for line in 0u32..5u32 {
+            let u = isl.lo.x + span.x * (line.to_f32() + 0.5f32) / 5.0f32
+            let length: f32 = 0.0f32
+            let last: Option<pe_math.Vec3> = .None
+            for step in 0u32..17u32 {
+                let at = pe_math.Vec2.new(u, isl.lo.y + span.y * (step.to_f32() / 16.0f32))
+                let here: Option<pe_math.Vec3> = match isl.locate(at, vertices) {
+                    .Some(anc) => .Some(groom_place(anc, vertices).0)
+                    .None => .None
+                }
+                if last is .Some(la) && here is .Some(hb) {
+                    length += hb.sub(la).length()
+                }
+                last = here
+            }
+            if length > longest { longest = length }
+        }
+        if longest > 0.0f32 && std.f32.is_finite(area) {
+            widths.push((area / longest, longest))
+        } else {
+            widths.push((0.0f32, 0.0f32))
+        }
+        islands.push(move isl)
+    }
+    (move islands, move widths)
+}
+
+priv struct GroomLineSample {
+    pos: pe_math.Vec3
+    nrm: pe_math.Vec3
+    uv: pe_math.Vec2
+    anchor: GroomAnchor
+}
+
+priv fn groom_vec3_angle(a: pe_math.Vec3, b: pe_math.Vec3) -> f32 {
+    let denom = a.length() * b.length()
+    if denom <= 1e-12f32 { return 0.0f32 }
+    let d = pe_math.f32_clamp(a.dot(b) / denom, -1.0f32, 1.0f32)
+    std.f32.acos(d)
+}
+
+priv fn groom_sink_span(line: [GroomLineSample], a: u64, b: u64, sag: f32) -> f32 {
+    let p = line[a].pos
+    let q = line[b].pos
+    let under: f32 = 0.0f32
+    let j = a + 1u64
+    while j < b {
+        let straight = p.add(q.sub(p).scale((j - a).to_f32() / (b - a).to_f32()))
+        let d = line[j].pos.sub(straight).dot(line[j].nrm)
+        if d > under { under = d }
+        j += 1u64
+    }
+    let turn: f32 = 0.0f32
+    let k = a
+    while k < b {
+        let step = line[k + 1u64].pos.sub(line[k].pos)
+        let lean = line[k + 1u64].nrm.sub(line[k].nrm)
+        if lean.dot(step) > 0.0f32 {
+            let t = step.length() * groom_vec3_angle(line[k].nrm, line[k + 1u64].nrm) / 8.0f32
+            if t > turn { turn = t }
+        }
+        k += 1u64
+    }
+    pe_math.f32_min(under + turn, 3.0f32 * sag)
+}
+
+/// Grows hair strands on one card piece, matching `origin/main:crates/art/src/visual/groom.rs::grow`
+/// and `plugins/importers/src/model/strands.rs::grow`.
+pub fn mo_groom_grow_piece(
+    vertices: [art.ModelVertex],
+    indices: [u32],
+    card_material: art.Finish,
+    setting: GroomSetting,
+    unit_in: f32,
+    pigment: Option<view GroomPigment>,
+) -> Option<GrownStrandsResult> {
+    let unit = if std.f32.is_finite(unit_in) && unit_in > 0.0f32 { unit_in } else { 1.0f32 }
+    let segments = mo_min_u32(mo_max_u32(setting.segments, 1u32), art.GROOM_MAX_STRAND_SEGMENTS).to_u64()
+    let spec_width = setting.width / unit
+    let spec_widest = setting.widest / unit
+    let spec_sag = setting.sag / unit
+    let spec_depth = setting.depth / unit
+    let spec_density = 18000.0f32 * unit
+    let bare = pe_math.f32_max(0.25f32 * card_material.cutoff, 0.03f32)
+    if (setting.strands == 0u32 && !(std.f32.is_finite(spec_density) && spec_density > 0.0f32))
+        || !(std.f32.is_finite(spec_width) && spec_width > 0.0f32)
+        || vertices.is_empty()
+    {
+        return .None
+    }
+    let (islands, widths) = groom_extract_cards(vertices, indices)
+    let total: f32 = 0.0f32
+    for i in 0u64..widths.len() { total += widths[i].0 }
+    if !(std.f32.is_finite(total) && total > 0.0f32) { return .None }
+
+    let strands_u32: u32 = if setting.strands > 0u32 {
+        setting.strands
+    } else {
+        pe_math.f32_clamp(std.f32.round(total * spec_density), art.GROOM_MIN_DENSITY_STRANDS, art.GROOM_MAX_DENSITY_STRANDS.to_f32()).to_u32()
+    }
+    let run_sum: f32 = 0.0f32
+    for i in 0u64..widths.len() {
+        let (ac, lg) = widths[i]
+        let sp = if setting.spread < 0.0f32 { if ac > lg { 0.65f32 } else { 0.0f32 } } else { pe_math.f32_min(setting.spread, 1.0f32) }
+        run_sum += ac * (1.0f32 - 0.5f32 * sp)
+    }
+    let run = run_sum / total
+    let cover_w = pe_math.f32_min(pe_math.f32_max(setting.cover, 0.0f32) * total / (strands_u32.to_f32() * run), spec_widest)
+    let width = pe_math.f32_max(spec_width, cover_w)
+    let half = width * 0.5f32
+    let steps_per: u64 = 4u64
+    let fine = segments * steps_per
+
+    let out_verts = Vec.new<art.ModelVertex>()
+    let out_indices = Vec.new<u32>()
+    let out_anchors = Vec.new<GroomAnchor>()
+    let summary = GroomSummary.zero()
+    summary.width = width * unit
+    summary.pixels = setting.pixels
+
+    let owed: f32 = 0.5f32
+    let serial: u32 = 0u32
+    let tau = pe_math.PI_F32 * 2.0f32
+    let taper_clamped = pe_math.f32_clamp(setting.taper, 0.01f32, 1.0f32)
+    let clump = pe_math.f32_clamp(setting.clump, 0.0f32, 1.0f32)
+
+    for ii in 0u64..islands.len() {
+        let isl = islands[ii]
+        let (across, long) = widths[ii]
+        owed += strands_u32.to_f32() * across / total
+        let sp = if setting.spread < 0.0f32 { if across > long { 0.65f32 } else { 0.0f32 } } else { pe_math.f32_min(setting.spread, 1.0f32) }
+        let count = std.f32.floor(owed).to_u32()
+        owed -= count.to_f32()
+        if count == 0u32 { continue }
+        let span = isl.hi.sub(isl.lo)
+        let before = summary.strands
+        let locks_raw = pe_math.f32_max(std.f32.round(across / pe_math.f32_max(0.025f32 * long, 1e-12f32)), 1.0f32).to_u32()
+        let locks = mo_min_u32(locks_raw, count)
+        let spacing = span.x / count.to_f32()
+
+        for k in 0u32..count {
+            let id = serial
+            serial += 1u32
+            let home = isl.lo.x + (k.to_f32() + groom_chance(setting.seed, id, 0u32)) * spacing
+            let share = 1.0f32 - sp * (0.4f32 + 0.3f32 * groom_chance(setting.seed, id, 5u32))
+            let root = groom_chance(setting.seed, id, 6u32) * (1.0f32 - share)
+            let group = ((k.to_u64() * locks.to_u64()) / count.to_u64()).to_u32()
+            let lock_u = isl.lo.x + ((group.to_f32() + 0.5f32) / locks.to_f32()) * span.x
+            let phase = groom_chance(setting.seed, id.wrapping_sub(k).wrapping_mul(31u32).wrapping_add(group), 1u32)
+            let own = groom_chance(setting.seed, id, 7u32)
+            let swing = 0.03f32 * clump * long * share / pe_math.f32_max(across, 1e-12f32) * span.x
+
+            // Sample coverage along the strand
+            let cover_vals = Vec.with_capacity<Option<f32>>(fine + 1u64)
+            for j in 0u64..(fine + 1u64) {
+                let t = j.to_f32() / fine.to_f32()
+                let lean = clump * 0.8f32 * t * t
+                let sway = swing * t * (std.f32.sin(tau * (t * 1.3f32 + phase)) + 0.3f32 * std.f32.sin(tau * (t * 2.7f32 + own)))
+                let u = pe_math.f32_clamp(home + (lock_u - home) * lean + sway, isl.lo.x, isl.hi.x)
+                let v = isl.lo.y + span.y * (root + share * t)
+                let at = pe_math.Vec2.new(u, v)
+                if isl.locate(at, vertices) is .Some(_) {
+                    let c = match pigment {
+                        .Some(pig) => pig.sample(at).1
+                        .None => 1.0f32
+                    }
+                    cover_vals.push(.Some(c))
+                } else {
+                    cover_vals.push(.None)
+                }
+            }
+
+            // Longest painted stretch
+            let best_a: u64 = 0u64; let best_b: u64 = 0u64; let best_n: u64 = 0u64
+            let run_active = false
+            let run_a: u64 = 0u64; let run_b: u64 = 0u64; let run_n: u64 = 0u64
+            for j in 0u64..(fine + 2u64) {
+                let painted: Option<bool> = if j <= fine {
+                    match cover_vals[j] { .Some(cv) => .Some(cv >= bare), .None => .None }
+                } else { .None }
+                match painted {
+                    .Some(true) => {
+                        if run_active { run_b = j; run_n += 1u64 }
+                        else { run_active = true; run_a = j; run_b = j; run_n = 1u64 }
+                    }
+                    .Some(false) => {
+                        if run_active && (j - run_b) <= (fine / 4u64) {
+                            // bridge short gap
+                        } else if run_active {
+                            if run_n > best_n { best_a = run_a; best_b = run_b; best_n = run_n }
+                            run_active = false
+                        }
+                    }
+                    .None => {
+                        if run_active {
+                            if run_n > best_n { best_a = run_a; best_b = run_b; best_n = run_n }
+                            run_active = false
+                        }
+                    }
+                }
+            }
+            if best_b < best_a + 2u64 {
+                summary.bare += 1u64
+                continue
+            }
+            let c_sum: f32 = 0.0f32
+            for j in best_a..(best_b + 1u64) {
+                if cover_vals[j] is .Some(cv) { c_sum += cv }
+            }
+            let mean_c = c_sum / (best_b - best_a + 1u64).to_f32()
+            if groom_chance(setting.seed, id, 2u32) > pe_math.f32_clamp(mean_c / 0.3f32, 0.3f32, 1.0f32) {
+                summary.bare += 1u64
+                continue
+            }
+
+            let from_t = best_a.to_f32() / fine.to_f32()
+            let to_t = best_b.to_f32() / fine.to_f32()
+            let lift = width + pe_math.f32_max(spec_depth, 0.0f32) * groom_chance(setting.seed, id, 3u32)
+            let fluff = pe_math.f32_max(spec_depth, 0.0f32) * sp * (0.3f32 + 0.9f32 * groom_chance(setting.seed, id, 8u32))
+            let mark = (1u32 + (groom_hash(setting.seed ^ id.wrapping_mul(0x9e37_79b9u32)) % 255u32)).to_u8()
+            let shade = 1.0f32 + 0.18f32 * (groom_chance(setting.seed, id, 4u32) - 0.5f32)
+
+            let line = Vec.with_capacity<GroomLineSample>(fine + 1u64)
+            for j in 0u64..(fine + 1u64) {
+                let t = from_t + (to_t - from_t) * (j.to_f32() / fine.to_f32())
+                let lean = clump * 0.8f32 * t * t
+                let sway = swing * t * (std.f32.sin(tau * (t * 1.3f32 + phase)) + 0.3f32 * std.f32.sin(tau * (t * 2.7f32 + own)))
+                let u = pe_math.f32_clamp(home + (lock_u - home) * lean + sway, isl.lo.x, isl.hi.x)
+                let v = isl.lo.y + span.y * (root + share * t)
+                let at = pe_math.Vec2.new(u, v)
+                let .Some(anc) = isl.locate(at, vertices) else { break }
+                let (p0, n0) = groom_place(anc, vertices)
+                line.push(GroomLineSample { pos: p0.add(n0.scale(lift + fluff * t * t)), nrm: n0, uv: at, anchor: anc })
+            }
+            if line.len() < 2u64 {
+                summary.bare += 1u64
+                continue
+            }
+
+            // Adaptive subdivision on curved cards
+            let end_i = line.len() - 1u64
+            let keep = Vec.filled<bool>(line.len(), false)
+            let span_a = Vec.new<u64>()
+            let span_b = Vec.new<u64>()
+            let a_i: u64 = 0u64
+            while a_i < end_i {
+                keep[a_i] = true
+                let next_i = if a_i + steps_per < end_i { a_i + steps_per } else { end_i }
+                span_a.push(a_i); span_b.push(next_i)
+                a_i += steps_per
+            }
+            keep[end_i] = true
+            while !span_a.is_empty() {
+                let sa = span_a.pop() ?? 0u64
+                let sb = span_b.pop() ?? 0u64
+                let pa = line[sa].pos
+                let pb = line[sb].pos
+                let best_j: u64 = 0u64
+                let best_d: f32 = -1.0f32
+                let jj = sa + 1u64
+                while jj < sb {
+                    let straight = pa.add(pb.sub(pa).scale((jj - sa).to_f32() / (sb - sa).to_f32()))
+                    let d = line[jj].pos.sub(straight).dot(line[jj].nrm)
+                    if d > best_d { best_d = d; best_j = jj }
+                    jj += 1u64
+                }
+                if best_d > spec_sag && best_j > sa && best_j < sb {
+                    keep[best_j] = true
+                    span_a.push(sa); span_b.push(best_j)
+                    span_a.push(best_j); span_b.push(sb)
+                }
+            }
+            let kept = Vec.new<u64>()
+            for j in 0u64..(end_i + 1u64) { if keep[j] { kept.push(j) } }
+            let sinks = Vec.with_capacity<f32>(kept.len() - 1u64)
+            for ki in 0u64..(kept.len() - 1u64) {
+                sinks.push(groom_sink_span(line.view_of(), kept[ki], kept[ki + 1u64], spec_sag))
+            }
+            let pts_pos = Vec.with_capacity<pe_math.Vec3>(kept.len())
+            for ki in 0u64..kept.len() {
+                let idx_l = kept[ki]
+                let s_prev = if ki > 0u64 { sinks[ki - 1u64] } else { sinks[0u64] }
+                let s_next = if ki < sinks.len() { sinks[ki] } else { sinks[sinks.len() - 1u64] }
+                let rise = pe_math.f32_max(s_prev, s_next)
+                pts_pos.push(line[idx_l].pos.add(line[idx_l].nrm.scale(rise)))
+            }
+
+            let first_v = out_verts.len().to_u32()
+            let last_pt = kept.len() - 1u64
+            for j in 0u64..kept.len() {
+                let step_i = kept[j]
+                let p = pts_pos[j]
+                let prev_j = if j > 0u64 { j - 1u64 } else { 0u64 }
+                let next_j = if j < last_pt { j + 1u64 } else { last_pt }
+                let along_v = pts_pos[next_j].sub(pts_pos[prev_j])
+                if j > 0u64 { summary.length += p.sub(pts_pos[j - 1u64]).length() * unit }
+                let place_t = step_i.to_f32() / end_i.to_f32()
+                let x_t = pe_math.f32_clamp((place_t - (1.0f32 - taper_clamped)) / taper_clamped, 0.0f32, 1.0f32)
+                let narrow = 1.0f32 - 0.85f32 * x_t * x_t * (3.0f32 - 2.0f32 * x_t)
+
+                let sample = line[step_i]
+                let base_v = art.ModelVertex.new(p, sample.nrm, pe_math.Vec2.zero())
+                base_v.normal[3u64] = art.flow_encode(base_v.normal, along_v)
+                let stored_n = pe_math.Vec3.new(base_v.normal[0u64].to_f32(), base_v.normal[1u64].to_f32(), base_v.normal[2u64].to_f32())
+                let sn_len = stored_n.length()
+                let sn = if sn_len > 1e-6f32 { stored_n.scale(1.0f32 / sn_len) } else { pe_math.Vec3.unit_y() }
+                let flow_d = match art.flow_decode(base_v.normal) { .Some(fd) => fd, .None => along_v }
+                let side_raw = sn.cross(flow_d)
+                let slen = side_raw.length()
+                let side = if slen > 1e-6f32 { side_raw.scale(1.0f32 / slen) } else { pe_math.Vec3.unit_x() }
+                let (j4, w4) = groom_bind(sample.anchor, vertices)
+                base_v.joints = j4
+                base_v.weights = w4
+                let tint: [f32; 3] = match pigment {
+                    .Some(pig) => {
+                        let (rgb, _) = pig.sample(sample.uv)
+                        [groom_srgb_to_linear(rgb[0u64]), groom_srgb_to_linear(rgb[1u64]), groom_srgb_to_linear(rgb[2u64])]
+                    }
+                    .None => [1.0f32; 3]
+                }
+                for c in 0u64..3u64 {
+                    base_v.color[c] = pe_math.f32_clamp(std.f32.round(std.f32.sqrt(pe_math.f32_clamp(tint[c] * shade, 0.0f32, 1.0f32)) * 255.0f32), 0.0f32, 255.0f32).to_u8()
+                }
+                base_v.color[3u64] = mark
+
+                let signs: [f32; 2] = [-1.0f32, 1.0f32]
+                for si in 0u64..2u64 {
+                    let sgn = signs[si]
+                    let v = base_v
+                    let offset = sgn * half * narrow
+                    let pos_s = p.add(side.scale(offset))
+                    v.pos = [pos_s.x, pos_s.y, pos_s.z]
+                    v.uv = [offset, place_t]
+                    out_verts.push(v)
+                    out_anchors.push(sample.anchor)
+                }
+            }
+            for j in 0u64..last_pt {
+                let a = first_v + 2u32 * j.to_u32()
+                out_indices.push(a); out_indices.push(a + 2u32); out_indices.push(a + 1u32)
+                out_indices.push(a + 1u32); out_indices.push(a + 2u32); out_indices.push(a + 3u32)
+            }
+            summary.strands += 1u64
+        }
+        if summary.strands > before { summary.cards += 1u64 }
+    }
+
+    if summary.strands == 0u64 || out_verts.is_empty() || out_indices.is_empty() {
+        return .None
+    }
+    summary.vertices = out_verts.len()
+    summary.triangles = out_indices.len() / 3u64
+
+    // Strands carry colour directly in vertex colour & need no texture/cutout (`strands.rs:170-185`).
+    let mat = art.Finish {
+        color: [card_material.color[0u64], card_material.color[1u64], card_material.color[2u64], 1.0f32]
+        roughness: card_material.roughness
+        metallic: card_material.metallic
+        shading: card_material.shading
+        glow: card_material.glow
+        texture: .None
+        emissive_map: .None
+        relief_map: .None
+        height: 0.0f32
+        layer_map: .None
+        layer_edge: [0.0f32; 2]
+        stretched_map: .None
+        compressed_map: .None
+        emissive_average: .None
+        cutoff: 0.0f32
+        blend: false
+        repeat: card_material.repeat
+        average: card_material.average
+        wind: card_material.wind
+        wetness: card_material.wetness
+        load_early: card_material.load_early
+        material_ref: match card_material.material_ref { .Some(r) => .Some(r.clone()), .None => .None }
+        vertex_layers: card_material.vertex_layers
+    }
+
+    let stub_vertex = out_verts[0u64]
+    let stub_anchor = out_anchors[0u64]
+    .Some(GrownStrandsResult {
+        vertices: move out_verts
+        indices: move out_indices
+        anchors: move out_anchors
+        stub_vertex
+        stub_anchor
+        material: move mat
+        summary
+    })
+}
+
+// ============================================================================
+// 6. Model Report Detail & Virtual Texture Summary (`origin/main:maps.rs:154-184`)
+// ============================================================================
+
+/// Populates `textureDetail` and `virtualTexture` sections of a model import report
+/// from `mf.maps` (1:1 port of `origin/main:plugins/importers/src/model/maps.rs::report_detail`).
+pub fn mo_maps_detail_report(maps: [Vec<u8>]) -> (Option<std.json.Value>, Option<std.json.Value>) {
+    let detail_layers = Vec.new<std.json.Value>()
+    let tiled_layers = Vec.new<std.json.Value>()
+    let detail_gpu_bytes: u64 = 0u64
+
+    for idx in 0u64..maps.len() {
+        let raw = maps[idx].view_of()
+        let tiles = art.parse_material_stream(raw) catch { _ => continue }
+        if tiles.is_empty() { continue }
+        let flags0 = tiles[0u64].flags
+        let pages = art.stream_virtual_pages(raw) catch { _ => Vec.new<art.VirtualPage>() }
+        let v_edge = art.check_virtual_pages(pages.view_of(), flags0) catch { _ => .None }
+        if v_edge is .Some(ve) {
+            let encoded: u64 = 0u64
+            for pi in 0u64..pages.len() { encoded += pages[pi].packet_end - pages[pi].packet_start }
+            let dl = std.json.object()
+            dl.push("layer", j_u64(idx))
+            dl.push("edge", j_u64(ve.to_u64()))
+            dl.push("virtual", j_bool(true))
+            dl.push("bytes", j_u64(encoded))
+            dl.push("gpuBytes", j_u64(0u64))
+            dl.push("pages", j_u64(pages.len()))
+            dl.push("tiles", j_u64(art.vt_total_tiles(ve).to_u64()))
+            detail_layers.push(dl.finish())
+
+            let tl = std.json.object()
+            tl.push("layer", j_u64(idx))
+            tl.push("edge", j_u64(ve.to_u64()))
+            tl.push("pages", j_u64(pages.len()))
+            tl.push("bytes", j_u64(encoded))
+            tiled_layers.push(tl.finish())
+        }
+        let d_edge = art.check_detail_stack(tiles.view_of()) catch { _ => .None }
+        if d_edge is .Some(de) {
+            let last = tiles[tiles.len() - 1u64]
+            let storage = art.detail_paired_bytes(de)
+            let dl = std.json.object()
+            dl.push("layer", j_u64(idx))
+            dl.push("edge", j_u64(de.to_u64()))
+            dl.push("bytes", j_u64(last.packet_end - last.packet_start))
+            dl.push("gpuBytes", j_u64(storage))
+            detail_layers.push(dl.finish())
+            detail_gpu_bytes += storage
+        }
+    }
+
+    let detail_v: Option<std.json.Value> = if !detail_layers.is_empty() {
+        let o = std.json.object()
+        o.push("layers", j_list(move detail_layers))
+        o.push("gpuBytes", j_u64(detail_gpu_bytes))
+        .Some(o.finish())
+    } else {
+        .None
+    }
+    let virtual_v: Option<std.json.Value> = if !tiled_layers.is_empty() {
+        let o = std.json.object()
+        o.push("layers", j_list(move tiled_layers))
+        o.push("tile", j_u64(art.VT_TILE.to_u64()))
+        o.push("border", j_u64(art.VT_BORDER.to_u64()))
+        .Some(o.finish())
+    } else {
+        .None
+    }
+    (detail_v, virtual_v)
+}

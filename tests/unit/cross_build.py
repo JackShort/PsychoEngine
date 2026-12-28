@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import struct
+import subprocess
+import time
 import sys
 import tempfile
 import unittest
@@ -12,6 +14,7 @@ from unittest import mock
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import cross_build as cross
+import wasm_stage
 
 MAC_ARM, LINUX_X64, LINUX_ARM64, WIN, WASM = cross.TARGETS
 
@@ -308,6 +311,99 @@ def inspect_binary(name, path):
         sha256=cross.sha(path),
         **linkage,
     )
+
+
+
+@unittest.skipUnless(os.name == "posix", "the Wasm build runs from a POSIX shell")
+class WasmCheckout(unittest.TestCase):
+    """A shared compiler database uses the earliest checkout that still exists."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.source = self.base / "targets/player-web/src/lib.blood"
+        self.source.parent.mkdir(parents=True)
+        for name in ["pkg", "scripts", "web", *("packages/" + p for p in wasm_stage.PACKAGES),
+                     *("plugins/" + p for p in wasm_stage.PLUGINS)]:
+            (self.base / name).mkdir(parents=True)
+        for name in ["wasm_profile.py", "release_env.py"]:
+            (self.base / "scripts" / name).write_text("")
+        (self.base / "web/player.mjs").write_text("adapter")
+        self.compiler = self.base / "compiler.py"
+        self.compiler.write_text("""
+from pathlib import Path
+import sys, time
+
+db = Path(sys.argv[sys.argv.index("--db") + 1])
+out = Path(sys.argv[sys.argv.index("-o") + 1])
+record = db / "checkout"
+name = sys.argv[1]
+old = Path(record.read_text()) if record.exists() else None
+root = old if old and old.is_dir() else Path.cwd()
+record.write_text(str(root))
+(db / name).write_text(str(Path.cwd()))
+while name == "first" and not (db / "proceed").exists():
+    time.sleep(.01)
+out.write_bytes((root / "targets/player-web/src/lib.blood").read_bytes())
+""")
+
+    def launch(self, name):
+        self.source.write_text(name)
+        command = """
+from pathlib import Path
+import signal, sys
+import wasm_stage
+signal.signal(signal.SIGTERM, wasm_stage.interrupt)
+project = Path.cwd()
+with wasm_stage.build(project, project / "db", project / sys.argv[1], False,
+                      [sys.executable, str(project / "compiler.py"), sys.argv[1]]) as f:
+    assert f.read().decode() == sys.argv[1]
+"""
+        child = subprocess.Popen([sys.executable, "-B", "-c", command, name], cwd=self.base,
+                                 env={**os.environ, "PYTHONPATH": str(Path(wasm_stage.__file__).parent)})
+        self.addCleanup(self.stop, child)
+        return child
+
+    @staticmethod
+    def stop(child):
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=10)
+
+    def running_stage(self):
+        marker = self.base / "db/first"
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if marker.exists() and marker.stat().st_size:
+                return Path(marker.read_text())
+            time.sleep(.01)
+        self.fail("staged compiler did not start")
+
+    def test_parallel_builds_see_their_own_checkout(self):
+        first = self.launch("first")
+        stage = self.running_stage()
+        second = self.launch("second")
+        with self.assertRaises(subprocess.TimeoutExpired):
+            second.wait(timeout=.3)
+        self.assertFalse((self.base / "db/second").exists())
+        (self.base / "db/proceed").touch()
+        self.assertEqual(first.wait(timeout=15), 0)
+        self.assertEqual(second.wait(timeout=15), 0)
+        self.assertFalse(stage.exists())
+        self.assertEqual((self.base / "second/player_bg.wasm").read_text(), "second")
+
+    def test_cancelled_build_releases_checkout_and_preserves_player(self):
+        previous = self.base / "first/player_bg.wasm"
+        previous.parent.mkdir()
+        previous.write_text("previous")
+        first = self.launch("first")
+        stage = self.running_stage()
+        first.terminate()
+        self.assertNotEqual(first.wait(timeout=15), 0)
+        self.assertFalse(stage.exists())
+        self.assertEqual(previous.read_text(), "previous")
+        self.assertEqual(self.launch("second").wait(timeout=15), 0)
 
 
 if __name__ == "__main__":

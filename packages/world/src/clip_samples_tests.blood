@@ -1,0 +1,146 @@
+/// Parity tests for exact same-frame animation clip sample reuse
+/// (`crates/world/src/visual/evaluator/shared.rs`, ER-113 `8bf227edd`).
+namespace world
+
+priv fn unit_slide_rig() -> (Rig, RigTracks) {
+    let rig = Rig {
+        nodes: [RigNode { name: "root", parent: .None, rest: BoneTrs.identity(), matrix: .None }]
+        skins: []
+        clips: [RigClip {
+            name: "move"
+            length: 1.0f32
+            channels: [RigChannel {
+                node: 0u64
+                path: .Translation
+                curve: .Linear
+                first: 0u64
+                count: 2u64
+            }]
+        }]
+        packed: []
+        morphs: []
+    }
+    let tracks = RigTracks {
+        exact: [
+            RigKey { time: 0.0f32, value: [0.0f32, 0.0f32, 0.0f32, 0.0f32] },
+            RigKey { time: 1.0f32, value: [1.0f32, 0.0f32, 0.0f32, 0.0f32] },
+        ]
+        packed: []
+    }
+    (move rig, move tracks)
+}
+
+test "sampling preserves subframes and delegates independent writes" {
+    let (rig, tracks) = unit_slide_rig()
+    let pose = RigPose.none()
+    let budget = 3u64
+    let samples = ClipSamples.for_model(rig, 10u64, mut budget)
+    std.test.assert_eq("remaining budget", budget, 0u64)
+    std.test.assert_eq("limit", samples.limit, 3u64)
+
+    let clock = |seconds: f32| -> RigPlayback {
+        RigPlayback { clip: .Some(0u64), seconds, speed: 1.0f32, looping: true, animation: .None, model: pe_math.Mat4.identity() }
+    }
+    let rem_euclid_1 = |s: f32| -> f32 {
+        let r = s % 1.0f32
+        if r < 0.0f32 { r + 1.0f32 } else { r }
+    }
+
+    let (first, used0) = samples.sample(rig, tracks, clock(0.25f32), mut pose, false)
+    assert !used0 && first is .Some(_)
+    std.test.assert_eq("0.25 x", pose.nodes[0u64].w_axis.x, rem_euclid_1(0.25f32))
+
+    let r1 = samples.sample(rig, tracks, clock(1.25f32), mut pose, false)
+    std.test.assert_eq("1.25 reused", r1, (first, true))
+    std.test.assert_eq("1.25 x", pose.nodes[0u64].w_axis.x, 0.25f32)
+
+    let r2 = samples.sample(rig, tracks, clock(-0.75f32), mut pose, false)
+    std.test.assert_eq("-0.75 reused", r2, (first, true))
+    std.test.assert_eq("-0.75 x", pose.nodes[0u64].w_axis.x, 0.25f32)
+
+    let eps = std.f32.from_bits(0.25f32.to_bits() + 1u32)
+    let (k_eps, u_eps) = samples.sample(rig, tracks, clock(eps), mut pose, false)
+    assert !u_eps && k_eps != first && k_eps is .Some(_)
+
+    let (k_half, u_half) = samples.sample(rig, tracks, clock(0.5f32), mut pose, false)
+    assert !u_half && k_half is .Some(_)
+
+    // 4th distinct clock exceeds budget of 3 -> evaluated directly without caching.
+    let r_over = samples.sample(rig, tracks, clock(0.75f32), mut pose, false)
+    std.test.assert_eq("over limit", r_over, (.None, false))
+    std.test.assert_eq("0.75 x", pose.nodes[0u64].w_axis.x, 0.75f32)
+
+    // Animation with only rate/fade still shares the exact sample.
+    let tuning = Animation { rate: -1.0f32, fade: 0.2f32 }
+    let replay = RigPlayback { clip: .Some(0u64), seconds: 0.25f32, speed: 1.0f32, looping: true, animation: .Some(move tuning), model: pe_math.Mat4.identity() }
+    let (k_rep, u_rep) = samples.sample(rig, tracks, replay, mut pose, false)
+    assert u_rep && k_rep == first
+
+    // Active joint layer / override bypasses cache and does not pollute cached rows.
+    let (k_layer, u_layer) = samples.sample(rig, tracks, clock(0.25f32), mut pose, true)
+    assert k_layer is .None && !u_layer
+
+    // Reset clears compact keys; next sample evaluates fresh.
+    samples.reset()
+    assert samples.keys.is_empty()
+    let (k_after, u_after) = samples.sample(rig, tracks, clock(0.25f32), mut pose, false)
+    assert !u_after && k_after == first
+    std.test.assert_eq("after reset x", pose.nodes[0u64].w_axis.x, 0.25f32)
+}
+
+test "serial plan with copy_sample avoids duplicate pose rows and ClipTime is hashable" {
+    let (rig, tracks) = unit_slide_rig()
+    let budget = 8u64
+    let samples = ClipSamples.for_model(rig, 8u64, mut budget)
+    let pb = RigPlayback { clip: .Some(0u64), seconds: 0.4f32, speed: 1.0f32, looping: true, animation: .None, model: pe_math.Mat4.identity() }
+
+    // Plan two actors at the exact same clock without calling settle: rows stays empty!
+    let s0 = samples.plan(rig, pb, false)
+    let s1 = samples.plan(rig, pb, false)
+    assert samples.rows.is_empty()
+    let .Keep { key: k0, row: r0 } = s0 else { assert false; return }
+    let .Read { key: k1, row: r1 } = s1 else { assert false; return }
+    std.test.assert_eq("same key and row", (k0, r0), (k1, r1))
+
+    // ClipTime supports Hash (usable as std.Set / std.Map key).
+    let seen = std.Set.new<ClipTime>()
+    assert seen.insert(k0)
+    assert !seen.insert(k1)
+
+    // Serial owner copies directly via public RigPose.copy_sample without touching samples.rows.
+    let owner = RigPose.none()
+    owner.turn_to(rig, tracks, pb.clip, 0.4f32, pb.looping)
+    let follower = RigPose.none()
+    follower.copy_sample(owner)
+    assert samples.rows.is_empty()
+    std.test.assert_eq("copied node x", follower.nodes[0u64].w_axis.x, owner.nodes[0u64].w_axis.x)
+}
+
+test "clip sample_batch is bit-exact across 1T and 4T" {
+    let (rig, tracks) = unit_slide_rig()
+    let n = 24u64
+    let pbs = Vec.with_capacity<RigPlayback>(n)
+    let layers = Vec.with_capacity<bool>(n)
+    for i in 0u64..n {
+        let t = (i % 4u64).to_f32() * 0.25f32
+        pbs.push(RigPlayback { clip: .Some(0u64), seconds: t, speed: 1.0f32, looping: true, animation: .None, model: pe_math.Mat4.identity() })
+        layers.push(i % 7u64 == 0u64)
+    }
+    let eval_with = |threads: u64| -> Vec<(Option<ClipTime>, bool, f32)> {
+        std.sync.SimPool.with_threads<Vec<(Option<ClipTime>, bool, f32)>>(threads, || -> Vec<(Option<ClipTime>, bool, f32)> {
+            let b = 32u64
+            let tbl = ClipSamples.for_model(rig, n, mut b)
+            let poses = [RigPose.none() for _ in 0u64..n]
+            let res = tbl.sample_batch(rig, tracks, pbs.view_of(), layers.view_of(), mut poses.slice_mut(0u64, n))
+            let out = Vec.with_capacity<(Option<ClipTime>, bool, f32)>(n)
+            for i in 0u64..n { out.push((res[i].0, res[i].1, poses[i].nodes[0u64].w_axis.x)) }
+            out
+        })
+    }
+    let r1 = eval_with(1u64)
+    let r4 = eval_with(4u64)
+    std.test.assert_eq("batch len", r1.len(), r4.len())
+    for i in 0u64..n {
+        std.test.assert_eq("batch row ${i}", r1[i], r4[i])
+    }
+}

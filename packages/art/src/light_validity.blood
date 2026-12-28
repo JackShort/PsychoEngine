@@ -1,0 +1,198 @@
+/// The same scene fingerprint decides whether to reuse, export, or show a bake.
+namespace art
+
+@inline priv fn st_j_str(s: str) -> std.json.Value { .Str { value: s.clone() } }
+@inline priv fn st_j_f32(v: f32) -> std.json.Value { std.json.Value.from_f64(v.to_f64()) }
+@inline priv fn st_j_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for i in 0u64..items.len() { b.push(items[i].clone()) }
+    .List { items: move b }
+}
+@inline priv fn st_j_f32_arr3(a: [f32; 3]) -> std.json.Value {
+    let v = Vec.with_capacity<std.json.Value>(3u64)
+    v.push(st_j_f32(a[0u64])); v.push(st_j_f32(a[1u64])); v.push(st_j_f32(a[2u64]))
+    st_j_list(v)
+}
+
+
+priv fn canonical_short_digest(raw: str) -> str {
+    let canon = pe_codec.canonicalize_json(raw) catch { std.json.Bad { .. } => raw.clone() }
+    let full = pe_codec.digest_str(canon)
+    full[0u64..16u64].clone()
+}
+
+/// Computes the exact `around` digest map of every scene element that gives or blocks light
+/// (`crates/engine/src/baked_light.rs::around` 1:1).
+pub fn compute_around(
+    p: world.Project,
+    raw_game: std.json.Value,
+    raw_scene: std.json.Value,
+    material_texts: pe_codec.SortedMap<str>,
+    instance_texts: pe_codec.SortedMap<str>,
+    function_texts: pe_codec.SortedMap<str>,
+    asset_texts: pe_codec.SortedMap<str>,
+) -> pe_codec.SortedMap<str> {
+    let out = pe_codec.SortedMap.new<str>()
+    let moving = std.Set.new<str>()
+
+    // Index raw entity component JSON objects by entity id so unknown fields stay tracked too
+    let raw_ents = pe_codec.SortedMap.new<std.json.Value>()
+    if raw_scene.get_view("entities") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let item = items[i]
+            if item.get_view("id") is .Some(.Str { value }) {
+                let _ = raw_ents.insert(value.clone(), item.clone())
+            }
+        }
+    }
+
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        let moves = entity_moves(p, e)
+        if moves { let _ = moving.insert(e.id.clone()) }
+        let has_shape = !(e.visual is .None) || e.has_prop || e.has_decal || e.has_render_target || !e.plugin_data.is_empty()
+        if e.light is .None && (moves || !has_shape) { continue }
+        let at = world.entity_world_matrix(p, e).to_cols_array()
+        let o = std.json.object()
+        let arr = Vec.with_capacity<std.json.Value>(16u64)
+        for k in 0u64..16u64 { arr.push(st_j_f32(at[k])) }
+        o.push("at", st_j_list(arr))
+        if raw_ents.get_view(e.id) is .Some(re) {
+            if re.get_view("components") is .Some(comps) {
+                if !moves {
+                    for cname in ["Visual", "Prop", "Decal", "RenderTarget", "PluginData"] {
+                        if comps.get_view(cname) is .Some(cv) { o.push(cname, cv.to_owned()) }
+                    }
+                }
+                if comps.get_view("Light") is .Some(lv) { o.push("Light", lv.to_owned()) }
+            }
+        }
+        let _ = out.insert("entity ${e.id}", canonical_short_digest(o.finish().encode()))
+    }
+
+    // Reflection volumes: capture origins only (box extents bend the picture later)
+    if !p.game.environment.reflection_probes.is_empty() {
+        let caps = Vec.with_capacity<std.json.Value>(p.game.environment.reflection_probes.len())
+        for i in 0u64..p.game.environment.reflection_probes.len() {
+            caps.push(st_j_f32_arr3(p.game.environment.reflection_probes[i].origin().to_array()))
+        }
+        let _ = out.insert("reflection volumes", canonical_short_digest(st_j_list(caps).encode()))
+    }
+
+    // Environment minus presentation-only keys (`exposure`, `grade`, `reflectionProbes`, `wind`)
+    if raw_game.get_view("environment") is .Some(.Object { keys, values }) {
+        let eo = std.json.object()
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if k == "exposure" || k == "grade" || k == "reflectionProbes" || k == "wind" { continue }
+            eo.push(k.clone(), values[i].clone())
+        }
+        let _ = out.insert("environment", canonical_short_digest(eo.finish().encode()))
+    } else {
+        let _ = out.insert("environment", canonical_short_digest("{}"))
+    }
+
+    // Terrain
+    if raw_game.get_view("terrain") is .Some(tv) {
+        let _ = out.insert("terrain", canonical_short_digest(tv.encode()))
+    } else {
+        let _ = out.insert("terrain", canonical_short_digest("{}"))
+    }
+
+    // Geometry budgets
+    let gb = p.budgets().geometry
+    let _ = out.insert("geometry budgets", canonical_short_digest("{\"vertices\":${gb.vertices},\"indices\":${gb.indices}}"))
+
+    // Plugin configs
+    for i in 0u64..p.game.plugin_configs.len() {
+        if p.game.plugin_configs.key_at(i) is .Some(k) && p.game.plugin_configs.val_at_view(i) is .Some(v) {
+            let _ = out.insert("plugin ${k}", canonical_short_digest(v.to_owned()))
+        }
+    }
+
+    // Materials, instances, functions
+    for i in 0u64..material_texts.len() {
+        if material_texts.key_at(i) is .Some(k) && material_texts.val_at_view(i) is .Some(v) {
+            let _ = out.insert("material ${k}", canonical_short_digest(v.to_owned()))
+        }
+    }
+    for i in 0u64..instance_texts.len() {
+        if instance_texts.key_at(i) is .Some(k) && instance_texts.val_at_view(i) is .Some(v) {
+            let _ = out.insert("material ${k}", canonical_short_digest(v.to_owned()))
+        }
+    }
+    for i in 0u64..function_texts.len() {
+        if function_texts.key_at(i) is .Some(k) && function_texts.val_at_view(i) is .Some(v) {
+            let _ = out.insert("material function ${k}", canonical_short_digest(v.to_owned()))
+        }
+    }
+
+    // Assets used by non-moving entities (excluding light/wav/ttf/otf/glyphs/svg)
+    for i in 0u64..asset_texts.len() {
+        let .Some(ak) = asset_texts.key_at(i) else { continue }
+        let .Some(av_raw) = asset_texts.val_at_view(i) else { continue }
+        let av = std.json.Value.parse(av_raw) catch { std.json.Bad { .. } => continue }
+        let fmt = match av.get_view("format") { .Some(.Str { value }) => value.clone(), _ => "" }
+        if fmt == "light" || fmt == "wav" || fmt == "ttf" || fmt == "otf" || fmt == "glyphs" || fmt == "svg" {
+            continue
+        }
+        let dig = match av.get_view("digest") { .Some(.Str { value }) => value.clone(), _ => "" }
+        let set_s = match av.get_view("settings") { .Some(sv) => sv.encode(), .None => "{}" }
+        // Check if referenced by any non-moving entity or sky
+        let used_static = false
+        if p.game.environment.sky is .Some(sk) {
+            if sk.asset == .Some(ak.to_owned()) { used_static = true }
+        }
+        if !used_static {
+            let needle = "\"${ak}\""
+            for ei in 0u64..p.scene.entities.len() {
+                let e = p.scene.entities[ei]
+                if moving.contains(e.id) { continue }
+                if raw_ents.get_view(e.id) is .Some(re) {
+                    if re.encode().contains(needle) { used_static = true; break }
+                }
+            }
+        }
+        if used_static {
+            let _ = out.insert("asset ${ak}", canonical_short_digest("[\"${fmt}\",\"${dig}\",${set_s}]"))
+        }
+    }
+    out
+}
+
+/// Canonical 64-hex BLAKE3 fingerprint of an `around` map (`baked_light.rs::fingerprint` 1:1).
+pub fn fingerprint_around(around: pe_codec.SortedMap<str>) -> str {
+    let o = std.json.object()
+    for i in 0u64..around.len() {
+        if around.key_at(i) is .Some(k) && around.val_at_view(i) is .Some(v) {
+            o.push(k.to_owned(), st_j_str(v.to_owned()))
+        }
+    }
+    pe_codec.digest_str(o.finish().encode())
+}
+
+
+pub fn has_light_record(p: world.Project) -> bool {
+    for i in 0u64..p.assets.len() {
+        if p.assets.val_at_view(i) is .Some(a) && (a.format == "light" || a.format == "baked-light") { return true }
+    }
+    false
+}
+
+/// Omit out-of-scope and stale bakes before acquiring any of their blobs.
+/// Nothing is removed from the authored project, only the cook's local copy.
+pub fn select_baked_light(mut p: world.Project, level: Option<str>, fingerprint: str) {
+    let omit = Vec.new<str>()
+    for i in 0u64..p.assets.len() {
+        let .Some(a) = p.assets.val_at_view(i) else { continue }
+        if a.format != "light" && a.format != "baked-light" { continue }
+        let settings = parse_settings_json(a.settings)
+        let scope: Option<str> = match settings.get_view("level") {
+            .Some(.Str { value }) => .Some(value.clone())
+            _ => .None
+        }
+        let key = match settings.get_view("around") { .Some(.Str { value }) => value.clone(), _ => "" }
+        if scope != level || fingerprint.is_empty() || key != fingerprint { omit.push(p.assets.keys_view()[i].clone()) }
+    }
+    for id in omit { let _ = p.assets.remove(id) }
+}

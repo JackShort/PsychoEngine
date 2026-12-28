@@ -1,0 +1,26 @@
+namespace world
+
+priv fn declared_cloud_layer(env: str) -> Reading {
+    let texts = ProjectTexts.new("{\"schema\":1,\"id\":\"sky\",\"name\":\"Sky\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":600,\"rules\":\"game\",\"environment\":$env}")
+    let _ = texts.scenes.insert("main",r#"{"schema":1,"scene":"main","entities":[]}"#)
+    let _ = texts.scripts.insert("game","pub fn step(state: str, _input: str) -> Result<str,str> { .Ok(state) }")
+    read_project_playable(texts)
+}
+
+test "declarative cloud layer updates both weather and volumetric settings" {
+    let r = declared_cloud_layer(r#"{"clouds":{"coverage":0.68,"baseAltitude":1800,"thickness":3400,"planetRadius":250000,"seed":77,"shadows":{"reach":4000,"strength":0.85}},"atmosphere":{"snow":0.3}}"#)
+    assert r.issues.is_empty()
+    let e = r.project.game.environment
+    assert e.clouds == 0.68f32
+    let .Some(a) = e.atmosphere else { assert false;return }
+    assert a.snow == 0.3f32
+    let .Some(c) = a.clouds else { assert false;return }
+    assert c.base_altitude == 1800.0f32 && c.seed == 77u32 && c.shadows.reach == 4000.0f32
+    assert c.coverage == .Some(0.68f32) && c.planet_radius == .Some(250000.0f32)
+    let legacy = declared_cloud_layer(r#"{"clouds":{"cover":0.35,"altitude":1200}}"#)
+    assert legacy.issues.is_empty() && legacy.project.game.environment.clouds == 0.35f32
+    let both = declared_cloud_layer(r#"{"clouds":{"coverage":0.4},"atmosphere":{"clouds":{"coverage":0.6}}}"#)
+    assert both.issues.any({problem => problem.message.contains("not both")})
+    let bad = declared_cloud_layer(r#"{"clouds":{"coverage":2}}"#)
+    assert !bad.issues.is_empty()
+}

@@ -389,14 +389,27 @@ fn collide_depth_buffer(pos:vec3f,vel:vec3f,radius:f32,dt:f32)->BvhHit{
     return res;
 }
 
+// Simulation packs contiguous ranges in emitter order, including disabled sites.
+// The caller rejects dispatch padding, so the last start at or before gid owns it.
 fn find_emitter_for_primary(gid:u32)->u32{
-    let count=sim_params.offsets.y;
-    for(var i=0u;i<count;i=i+1u){
-        let first=sim_emitters[i].slot_info.x;
-        let cap=sim_emitters[i].slot_info.y;
-        if gid>=first&&gid<first+cap{return i;}
+    var low=0u;
+    var high=sim_params.offsets.y;
+    while high-low>1u{
+        let middle=(low+high)/2u;
+        if sim_emitters[middle].slot_info.x<=gid{low=middle;}else{high=middle;}
     }
-    return 0u;
+    return low;
+}
+
+// Births and the last step both leave the owner in state_meta.x, even for dead
+// slots. Check the current range before using the hint. Fresh or reset buffers
+// can start with every owner set to zero.
+fn primary_owner(pid:u32,hint:u32)->u32{
+    if hint<sim_params.offsets.y{
+        let slots=sim_emitters[hint].slot_info;
+        if pid>=slots.x&&pid-slots.x<slots.y{return hint;}
+    }
+    return find_emitter_for_primary(pid);
 }
 
 // Three draws of a particle that no other of its attributes uses.
@@ -407,6 +420,16 @@ fn sheet_sprite(s:Sheet,kind:u32,center:vec3f,radius:f32,color:vec4f,age:f32,lif
 }
 // Random size of a particle around one. `Birth::size` in emission.rs draws the same.
 fn size_draw(seed:u32,spread:f32)->f32{return 1.+spread*noise3_id(seed+9u).x;}
+// The cull at one radius keeps a passing billboard from covering the
+// entire view. Fade gas over two radii of travel. Colour sheets need
+// to cover one another at ordinary viewing distances, so their fade
+// ends one radius from the cutoff. Never change trail history here.
+fn near_fade(depth:f32,radius:f32,row:u32)->f32{
+    let edge=max(camera_near(),radius);
+    var width=2.*radius;
+    if row>0u&&!sheet_flag(sheets.at[row-1u],SHEET_GAS){width=radius;}
+    return smoothstep(edge,edge+max(width,.0001),depth);
+}
 fn sprite_visible(center:vec3f,radius:f32,aspect:f32,opacity:f32)->bool{
     let clip=f.clip*vec4f(center,1.);
     let margin=radius*max(1.,aspect)*2.*f.lens.x/max(f.screen.xy,vec2f(1.));
@@ -551,8 +574,8 @@ fn emit_particles(@builtin(workgroup_id) group_id:vec3u,@builtin(local_invocatio
         fade=sheet_fade(sheets.at[row-1u],relative);
         reach=sheets.at[row-1u].play.w;
     }
-    let opacity=tint_color.a*fade*sat(1.-src.response.z*f.weather.z);
     let clip=f.clip*vec4f(center,1.);
+    let opacity=tint_color.a*fade*sat(1.-src.response.z*f.weather.z)*near_fade(clip.w,radius,row);
     let margin=radius*reach*2.*f.lens.x/f.screen.xy;
     atomicAdd(&stats.evaluated,1u);
     var visible=clip.w>max(camera_near(),radius)&&clip.z>=0.&&clip.z<=clip.w&&
@@ -660,7 +683,8 @@ fn simulate_sub_particles(@builtin(global_invocation_id) gid:vec3u){
 fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     let pid=gid.x;
     if pid>=sim_params.counts.x{return;}
-    let em_idx=find_emitter_for_primary(pid);
+    var st=state_in[pid];
+    let em_idx=primary_owner(pid,st.state_meta.x);
     let em=sim_emitters[em_idx];
     let local_slot=pid-em.slot_info.x;
     let flags=em.ribbon_info.w;
@@ -677,7 +701,6 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     // The CPU schedules every birth and writes it into this step's input slot, already
     // turned and placed by the emitter's pose at that birth. A birth carries its own age, so
     // particles born between two presented frames stay evenly spaced along their path.
-    var st=state_in[pid];
     let just_spawned=(st.state_meta.z&PARTICLE_FLAG_BORN)!=0u;
     if (do_reset||(flags&SIM_FLAG_CLEAR)!=0u)&&!just_spawned{
         st=ParticleState(vec4f(em.origin_life.xyz,-1.),vec4f(0.,0.,0.,1.),vec4f(0.),vec4u(em_idx,0u,0u,local_slot),vec4f(0.));
@@ -833,6 +856,9 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     var fade=smoothstep(0.,.04,rel)*(1.-smoothstep(.66,1.,rel));
     if row>0u{fade=sheet_fade(sheets.at[row-1u],rel);}
     let shown=select(0.,1.,alive&&enabled);
+    if ribbon_segs==0u{
+        fade*=near_fade((f.clip*vec4f(pos,1.)).w,radius,row);
+    }
     let opacity=st.color_alpha.a*fade*sat(1.-em.accel_rain.w*f.weather.z)*shown;
     atomicAdd(&stats.evaluated,1u);
 

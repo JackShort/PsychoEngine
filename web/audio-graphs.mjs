@@ -62,7 +62,10 @@ async function bindFiles(bank,plan,build,config,samples,progress){
 
 async function synthesize(config,module,build,samples,budgets,progress){
   const player=await import('./player.js')
-  if(module)player.initSync({module})
+  if(module){
+    if(typeof player.default==='function')await player.default({module})
+    else player.initSync({module})
+  }
   if(!player.SoundBank)throw Error('This player build does not include the sound graph runtime')
   const text=JSON.stringify(config)
   const bank=new player.SoundBank(text)

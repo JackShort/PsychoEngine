@@ -52,6 +52,13 @@ EDGE = 4096
 TRAVEL = 60
 # The longest a running game may stand still while pipelines compile, in ms.
 PAUSE = 5000
+TICK_STEP = r"""@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    .Ok("{\"state\":{\"n\":${tick}}}")
+}
+"""
 
 
 def chunk(key, raw):
@@ -268,7 +275,7 @@ def author(c, out, edge=EDGE, name="project"):
     ops = [
         dict(op="terrain.configure", value=dict(form="flat", water="dry", turf="#465566")),
         dict(op="game.set", field="play", value=dict(state=dict(n=0))),
-        dict(op="script.set", id="game", source="function step(f){return {state:{n:f.tick}}} return {step}"),
+        dict(op="script.set", id="game", source=TICK_STEP),
         dict(op="component.set", entity="camera", component="Transform", value=dict(translation=[0, 2, 6])),
         dict(op="component.set", entity="camera", component="Camera", value=dict(target=[0, 2, 0], fov=50)),
         dict(op="create", id="walls", at=[0, 0, 0], components={"Visual": dict(kind="model", asset="walls")}),
@@ -303,7 +310,7 @@ def ground(c, out):
         dict(op="terrain.configure", value=dict(form="flat", water="dry", turf="#465566",
                                                 surfaces=dict(ground=dict(material="grid", meters=4)))),
         dict(op="game.set", field="play", value=dict(state=dict(n=0))),
-        dict(op="script.set", id="game", source="function step(f){return {state:{n:f.tick}}} return {step}"),
+        dict(op="script.set", id="game", source=TICK_STEP),
         dict(op="component.set", entity="camera", component="Transform", value=dict(translation=[0, 2, 6])),
         dict(op="component.set", entity="camera", component="Camera", value=dict(target=[0, 0, 0], fov=50)),
         dict(op="create", id="plate", at=[8, .02, 0],
@@ -325,11 +332,19 @@ def levels(c, out):
     imported = c("asset.import", base=opened["revision"], id="walls", path="assets/walls.glb",
                  author="Engine test", license="Original generated fixture", distribute=True, requestKey="import",
                  settings=dict(visual=True, textureEdge=EDGE))
-    step = """function step(f){
-      const result={state:{n:f.tick}}
-      if(!f.level.pending&&f.level.id==="hall"&&f.tick>=TRAVEL)result.level={to:"vault"}
-      return result
-    } return {step}""".replace("TRAVEL", str(TRAVEL))
+    step = r"""@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    let lvl = ci.field("level") catch { _ => std.json.Cursor.new("{}") }
+    let lid = lvl.str_or("id", "") catch { _ => "" }
+    let pend = std.text.from_utf8_lossy(lvl.field("pending").raw() catch { _ => "null" })
+    if (pend == "null" || pend == "false" || pend == "") && lid == "hall" && tick >= TRAVELu64 {
+        return .Ok("{\"state\":{\"n\":${tick}},\"level\":{\"to\":\"vault\"}}")
+    }
+    .Ok("{\"state\":{\"n\":${tick}}}")
+}
+""".replace("TRAVEL", str(TRAVEL))
     ops = [
         dict(op="terrain.configure", value=dict(form="flat", water="dry", turf="#465566")),
         dict(op="game.set", field="play", value=dict(state=dict(n=0))),
@@ -456,7 +471,7 @@ def swap_builds(c, out, kind):
     ops = [
         dict(op="terrain.configure", value=dict(form="flat", water="dry", turf="#465566")),
         dict(op="game.set", field="play", value=dict(state=dict(n=0))),
-        dict(op="script.set", id="game", source="function step(f){return {state:{n:f.tick}}} return {step}"),
+        dict(op="script.set", id="game", source=TICK_STEP),
         # A busy machine lowers the automatic resolution, where the 512 array
         # is enough and no tile is wanted.
         dict(op="ui.set", source=dict(version=1, css="", jsx="""

@@ -1,0 +1,76 @@
+/// A display camera includes color and aperture settings, but never enters
+/// the simulation, the input tape or the digest.
+namespace world
+
+@derive(Copy,Eq,Show)
+pub struct PresentationLens {
+    pub lens: Lens
+    pub grade: Option<Grade> = .None
+    pub optics: Option<CameraOptics> = .None
+}
+
+pub fn PresentationLens.read(text:str)->Result<PresentationLens,str> {
+    let (v, _) = Lens.read(text, .None, false, true)?
+    .Ok(v)
+}
+
+fn push_lens_grade(mut out:JsonBuf,g:Grade) {
+    out.push_raw("{\"curve\":")
+    out.push_str(match g.curve { .Film=>"film",.Neutral=>"neutral",.Linear=>"linear" })
+    out.push_raw(",\"stops\":"); out.push_f32(g.stops)
+    out.push_raw(",\"whiteBalance\":"); out.push_f32_3(g.white_balance)
+    out.push_raw(",\"contrast\":"); out.push_f32(g.contrast)
+    out.push_raw(",\"saturation\":"); out.push_f32(g.saturation)
+    out.push_raw(",\"lift\":"); out.push_f32_3(g.lift)
+    out.push_raw(",\"gain\":"); out.push_f32_3(g.gain)
+    out.push_raw(",\"gamma\":"); out.push_f32(g.gamma)
+    out.push_raw(",\"vignette\":"); out.push_f32(g.vignette)
+    out.push_raw(",\"bloom\":"); out.push_f32(g.bloom)
+    out.push_raw(",\"bloomThreshold\":"); out.push_f32(g.bloom_threshold)
+    out.push_raw(",\"sharpen\":"); out.push_f32(g.sharpen)
+    out.push_raw(",\"grain\":"); out.push_f32(g.grain)
+    if g.auto_exposure is .Some(e) {
+        out.push_raw(",\"autoExposure\":{\"key\":"); out.push_f32(e.key)
+        out.push_raw(",\"minExposure\":"); out.push_f32(e.min_exposure)
+        out.push_raw(",\"maxExposure\":"); out.push_f32(e.max_exposure)
+        out.push_raw(",\"speed\":"); out.push_f32(e.speed)
+        out.push_byte(125u8)
+    }
+    if g.motion_blur is .Some(m) {
+        out.push_raw(",\"motionBlur\":{\"shutterAngle\":"); out.push_f32(m.shutter_angle)
+        out.push_raw(",\"maxRadiusPx\":"); out.push_f32(m.max_radius_px)
+        out.push_byte(125u8)
+    }
+    out.push_byte(125u8)
+}
+
+fn push_lens_optics(mut out:JsonBuf,o:CameraOptics) {
+    out.push_raw("{\"focusMeters\":"); out.push_f32(o.focus_meters)
+    out.push_raw(",\"aperture\":"); out.push_f32(o.aperture)
+    out.push_raw(",\"sensorHeightMm\":"); out.push_f32(o.sensor_height_mm)
+    out.push_raw(",\"maxRadiusPx\":"); out.push_f32(o.max_radius_px)
+    out.push_raw(",\"blades\":"); out.push_u32(o.blades)
+    out.push_raw(",\"shutterAngle\":"); out.push_f32(o.shutter_angle)
+    out.push_byte(125u8)
+}
+
+pub fn PresentationLens.value(v:PresentationLens) -> std.json.Value {
+    let lens=JsonBuf.with_capacity(256u64)
+    push_lens_json(mut lens,v.lens)
+    let root=std.json.Value.parse(lens.into_str()) catch { _ => return .Null }
+    let out=std.json.object()
+    if root is .Object {keys,values} {
+        for i in 0u64..keys.len() { out.push(keys[i],values[i]) }
+    }
+    if v.grade is .Some(g) {
+        let grade=JsonBuf.with_capacity(256u64)
+        push_lens_grade(mut grade,g)
+        out.push("grade",std.json.Value.parse(grade.into_str()) catch { _ => return .Null })
+    }
+    if v.optics is .Some(o) {
+        let optics=JsonBuf.with_capacity(256u64)
+        push_lens_optics(mut optics,o)
+        out.push("optics",std.json.Value.parse(optics.into_str()) catch { _ => return .Null })
+    }
+    out.finish()
+}

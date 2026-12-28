@@ -1,0 +1,236 @@
+/// Unit tests for local split-screen views, multi-seat pad join/rejoin/reserved/changes,
+/// per-seat levels (`moveXP2`), per-seat haptics/rumble (`played`, `reached`, `invalid`),
+/// and cutscene view collapse (`tests/e2e/desktop_split.py` 1:1).
+namespace pe_player_desktop
+
+priv fn split_test_pad(index: u32, id: str, fire: f64, x: f64) -> world.Pad {
+    let buttons: [f64; 16] = [0.0; 16]
+    buttons[0u64] = fire
+    let axes: [f64; 4] = [x, 0.0, 0.0, 0.0]
+    world.Pad { index, name: id.clone(), buttons, axes }
+}
+
+test "split_screen: split_view_rects matches origin/main landscape, portrait, and grid splits" {
+    // 2 players on 960x540 landscape -> two equal side-by-side halves
+    let land = split_view_rects(2u64, [960u32, 540u32])
+    std.test.assert_eq("landscape count", land.len(), 2u64)
+    assert land[0u64][0u64] == 0u32 && land[0u64][1u64] == 0u32 && land[0u64][2u64] == 480u32 && land[0u64][3u64] == 540u32
+    assert land[1u64][0u64] == 480u32 && land[1u64][1u64] == 0u32 && land[1u64][2u64] == 480u32 && land[1u64][3u64] == 540u32
+
+    // 2 players on 540x960 portrait -> top & bottom halves
+    let port = split_view_rects(2u64, [540u32, 960u32])
+    std.test.assert_eq("portrait count", port.len(), 2u64)
+    assert port[0u64][0u64] == 0u32 && port[0u64][1u64] == 0u32 && port[0u64][2u64] == 540u32 && port[0u64][3u64] == 480u32
+    assert port[1u64][0u64] == 0u32 && port[1u64][1u64] == 480u32 && port[1u64][2u64] == 540u32 && port[1u64][3u64] == 480u32
+
+    // 4 players -> 2x2 grid
+    let quad = split_view_rects(4u64, [960u32, 540u32])
+    std.test.assert_eq("quad count", quad.len(), 4u64)
+    assert quad[3u64][0u64] == 480u32 && quad[3u64][1u64] == 270u32 && quad[3u64][2u64] == 480u32 && quad[3u64][3u64] == 270u32
+}
+
+test "split_screen: multi-seat pad join, P2 moveXP2 levels, per-seat haptics, unplug reserve, and rejoin" {
+    provide { pe.ffi.sdl3.Sdl3Raw } {
+        let plan_json = "{\"cursor\":\"visible\",\"move\":true,\"look\":false,\"players\":2,\"actions\":[{\"id\":\"fire\",\"label\":\"Thump\",\"key\":\"Space\",\"button\":0}]}"
+        let .Ok(plan) = world.ControlPlan.of_text(plan_json) else { assert false; return }
+        let devices = DeviceInput.new(move plan, true)
+        devices.set_scripted_rumble(1u32, true)
+
+        // Start: 2 seats configured, no pads connected
+        let p0 = devices.pads_inspect_value()
+        assert std.json.encode<std.json.Value>(p0).contains("\"seats\":2")
+
+        // 1. Plugging in neutral pad lists it with seat=null and change=["connect"]
+        let n1 = devices.take_pads([split_test_pad(1u32, "virtual B", 0.0, 0.0)], false)
+        assert !n1.lost
+        std.test.assert_eq("listed pad count", devices.pad_slots.len(), 1u64)
+        assert devices.pad_slots[0u64].seat is .None
+        std.test.assert_eq("listed change len", devices.pad_changes.len(), 1u64)
+        std.test.assert_eq("listed change 0", devices.pad_changes[0u64].kind, "connect")
+
+        // 2. First press after neutral joins seat 1 (`changes == ["connect", "join"]`) and does NOT fire input
+        let n2 = devices.take_pads([split_test_pad(1u32, "virtual B", 1.0, 0.0)], false)
+        assert !n2.lost
+        assert devices.pad_slots[0u64].seat == .Some(1u32)
+        std.test.assert_eq("joined change len", devices.pad_changes.len(), 2u64)
+        std.test.assert_eq("joined change 1", devices.pad_changes[1u64].kind, "join")
+        let join_offer = devices.offer(true, false, false)
+        assert !(join_offer.held.contains("fireP2")) && !(join_offer.held.contains("fire"))
+        devices.input.commit()
+
+        // 3. Neutral then stick x=1 -> levels has `moveXP2: 1` and NOT `moveX`
+        let _ = devices.take_pads([split_test_pad(1u32, "virtual B", 0.0, 0.0)], false)
+        let _ = devices.offer(true, false, false)
+        devices.input.commit()
+        let _ = devices.take_pads([split_test_pad(1u32, "virtual B", 0.0, 1.0)], false)
+        let stick_offer = devices.offer(true, false, false)
+        assert stick_offer.held.contains("moveXP2") && !stick_offer.held.contains("moveX")
+        let lvl_json = std.json.encode<std.json.Value>(devices.levels_inspect_value())
+        assert lvl_json.contains("\"moveXP2\":1") && !lvl_json.contains("\"moveX\"")
+        devices.input.commit()
+
+        // 4. Rumble seat 1 -> reached == 1, played == 1; then rumble seat 0 -> reached == 0, played == 1, invalid == 0
+        let r1 = devices.deliver_haptic_cue(40u32, .Some(1u32), 0.6, 0.3, 12u32, true)
+        std.test.assert_eq("seat 1 rumble reached", r1, 1u32)
+        std.test.assert_eq("seat 1 played", devices.pad_played, 1u32)
+        let h1_json = std.json.encode<std.json.Value>(devices.haptics_inspect_value())
+        assert h1_json.contains("\"seat\":1") && h1_json.contains("\"reached\":1")
+
+        let r0 = devices.deliver_haptic_cue(60u32, .Some(0u32), 0.6, 0.3, 12u32, true)
+        std.test.assert_eq("seat 0 rumble reached", r0, 0u32)
+        std.test.assert_eq("seat 0 played stays 1", devices.pad_played, 1u32)
+        std.test.assert_eq("seat 0 invalid stays 0", devices.haptics.invalid, 0u32)
+        let h0_json = std.json.encode<std.json.Value>(devices.haptics_inspect_value())
+        assert h0_json.contains("\"seat\":0") && h0_json.contains("\"reached\":0")
+
+        // 5. Unplug pauses (`lost == true`) and reserves `{"1": "virtual B"}`
+        let n_gone = devices.take_pads([], false)
+        assert n_gone.lost
+        std.test.assert_eq("gone pads empty", devices.pad_slots.len(), 0u64)
+        let gone_json = std.json.encode<std.json.Value>(devices.pads_inspect_value())
+        assert gone_json.contains("\"reserved\":{\"1\":\"virtual B\"}")
+
+        // 6. Replugging `"virtual B"` while paused resumes seat 1 without a button press (`changes[-1] == "rejoin"`)
+        let n_back = devices.take_pads([split_test_pad(1u32, "virtual B", 0.0, 0.0)], true)
+        assert !n_back.lost
+        std.test.assert_eq("back pad count", devices.pad_slots.len(), 1u64)
+        assert devices.pad_slots[0u64].seat == .Some(1u32)
+        std.test.assert_eq("back last change", devices.pad_changes[devices.pad_changes.len() - 1u64].kind, "rejoin")
+    }
+}
+
+priv fn split_fixture_script() -> str needs { std.sys.Fs } {
+    let p1 = std.sys.Fs.read_text("tests/fixtures/split.game.venom") catch { _ => "" }
+    if !p1.is_empty() { return p1 }
+    std.sys.Fs.read_text("../../tests/fixtures/split.game.venom") catch { _ => "" }
+}
+
+test "split_screen: PlaySession executes split.game.venom views, P2 thumps, per-seat rumble, and hud.play stats" {
+    provide { std.sys.SystemFs, std.sys.Threads.Live, std.sys.SystemStdio, pe.ffi.sdl3.Sdl3Raw } {
+        let script_src = split_fixture_script()
+        assert !script_src.is_empty()
+        let root = fresh_saves("split-e2e-proj")
+        let data = fresh_saves("split-e2e-data")
+        let _ = try std.sys.Fs.make_dir_all(root)
+        let world_json = "{\"game\":{\"schema\":1,\"id\":\"split\",\"name\":\"Split\",\"scene\":\"main\",\"rules\":\"game\",\"seed\":1,\"tickLimit\":600,\"environment\":{\"waterY\":-10.0},\"terrain\":{\"form\":\"void\",\"water\":\"dry\"},\"play\":{\"sdk\":{\"version\":1},\"physics\":{\"gravity\":[0,0,0]},\"controls\":{\"cursor\":\"visible\",\"move\":true,\"look\":false,\"players\":2,\"actions\":[{\"id\":\"fire\",\"label\":\"Thump\",\"key\":\"Space\",\"button\":0}]},\"state\":{\"thumps\":[0,0]},\"sequences\":{\"post\":{\"version\":1,\"fps\":[60,1],\"shots\":[{\"id\":\"post\",\"range\":[0,3600],\"tracks\":{\"eye\":[3,2,0],\"target\":[0,1,-4],\"fov\":40}}]}},\"ui\":{\"title\":\"Split\",\"start\":\"Begin\"}}},\"scene\":{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Camera\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,7.5,9],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Camera\":{\"target\":[0,0.5,0],\"fov\":48}}},{\"id\":\"one\",\"name\":\"One\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[-2,0.5,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Driver\":{}}},{\"id\":\"two\",\"name\":\"Two\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[2,0.5,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Driver\":{}}}]}}"
+        // Write `orders.venom` beside `world.json` (same layout as exported desktop `content/`!)
+        let _ = try std.sys.Fs.write("${root}/world.json", std.bytes.of_str(world_json))
+        let _ = try std.sys.Fs.write("${root}/orders.venom", std.bytes.of_str(script_src))
+
+        let read = world.read_world(world_json)
+        let devices = DeviceInput.new(controls_of(read.project), true)
+        devices.set_scripted_rumble(1u32, true)
+        let t0: u64 = 1_000_000_000u64
+        let session = PlaySession.open(root, read, data, "split-test", t0)
+        if !session.stops.is_empty() {
+            for si in 0u64..session.stops.len() {
+                std.sys.Stdio.eprintln("STOP: ${session.stops[si]}")
+            }
+        }
+        assert session.stops.is_empty()
+        assert session.has_started()
+        let spk = SoundOutput.open(.File, quiet_plan(), sound.SoundPrefs.new())
+        defer { SoundOutput.close(move spk) }
+        session.begin_sound(mut spk)
+
+        // Step 2 ticks -> script runs and emits 2 split views & thumps=[0,0]
+        let t = t0 + 34_000_000u64
+        let stepped = session.step_turn(34_000_000u64, mut devices, false, mut spk, t)
+        assert stepped >= 1u32 && session.fault.is_empty()
+        if session.run is .Some(r) {
+            std.test.assert_eq("active split views count", count_arcade_views(r.state.play), 2u64)
+            assert r.state.play.ui_json.contains("\"value\":0")
+        } else {
+            assert false
+        }
+
+        // Plug in pad neutral -> press to join seat 1 (must NOT fire thump!)
+        let _ = devices.take_pads([split_test_pad(1u32, "virtual B", 0.0, 0.0)], false)
+        let _ = devices.take_pads([split_test_pad(1u32, "virtual B", 1.0, 0.0)], false)
+        t += 34_000_000u64
+        let _ = session.step_turn(34_000_000u64, mut devices, false, mut spk, t)
+        assert devices.pad_slots[0u64].seat == .Some(1u32)
+        if session.run is .Some(r) {
+            assert r.state.play.ui_json.contains("\"label\":\"Two\",\"value\":0")
+        }
+
+        // Release pad, then press fire on seat 1 -> thumps == [0, 1], rumble hits seat 1 (`reached == 1, played == 1`)!
+        let _ = devices.take_pads([split_test_pad(1u32, "virtual B", 0.0, 0.0)], false)
+        t += 34_000_000u64
+        let _ = session.step_turn(34_000_000u64, mut devices, false, mut spk, t)
+        let _ = devices.take_pads([split_test_pad(1u32, "virtual B", 1.0, 0.0)], false)
+        t += 34_000_000u64
+        let _ = session.step_turn(34_000_000u64, mut devices, false, mut spk, t)
+        let _ = devices.take_pads([split_test_pad(1u32, "virtual B", 0.0, 0.0)], false)
+        t += 34_000_000u64
+        let _ = session.step_turn(34_000_000u64, mut devices, false, mut spk, t)
+        if session.run is .Some(r) {
+            assert r.state.play.ui_json.contains("\"label\":\"One\",\"value\":0")
+            assert r.state.play.ui_json.contains("\"label\":\"Two\",\"value\":1")
+        }
+        std.test.assert_eq("P2 rumble played", devices.pad_played, 1u32)
+        assert devices.haptics.last is .Some(hl1) && hl1.seat == .Some(1u32) && hl1.reached == 1u32
+
+        // Press Space on keyboard (seat 0) -> thumps == [1, 1], seat 0 rumble reached == 0, played stays 1, invalid == 0!
+        devices.input.key_down("Space", world.Modifiers.none())
+        t += 34_000_000u64
+        let _ = session.step_turn(34_000_000u64, mut devices, false, mut spk, t)
+        devices.input.key_up("Space")
+        t += 34_000_000u64
+        let _ = session.step_turn(34_000_000u64, mut devices, false, mut spk, t)
+        if session.run is .Some(r) {
+            assert r.state.play.ui_json.contains("\"label\":\"One\",\"value\":1")
+            assert r.state.play.ui_json.contains("\"label\":\"Two\",\"value\":1")
+        }
+        std.test.assert_eq("P1 rumble played stays 1", devices.pad_played, 1u32)
+        std.test.assert_eq("P1 rumble invalid stays 0", devices.haptics.invalid, 0u32)
+        assert devices.haptics.last is .Some(hl0) && hl0.seat == .Some(0u32) && hl0.reached == 0u32
+
+        // P2 fire #2 -> thumps == [1, 2], starts cutscene `post` -> views collapse to 0 (whole display)!
+        let _ = devices.take_pads([split_test_pad(1u32, "virtual B", 1.0, 0.0)], false)
+        t += 34_000_000u64
+        let _ = session.step_turn(34_000_000u64, mut devices, false, mut spk, t)
+        let _ = devices.take_pads([split_test_pad(1u32, "virtual B", 0.0, 0.0)], false)
+        t += 34_000_000u64
+        let _ = session.step_turn(34_000_000u64, mut devices, false, mut spk, t)
+        if session.run is .Some(r) {
+            assert r.state.play.runtime.sequences.is_active()
+            std.test.assert_eq("cutscene collapses split views", count_arcade_views(r.state.play), 0u64)
+        } else {
+            assert false
+        }
+
+        // P1 taps Space -> 1 of 2 want to skip, and `holdInput: true` keeps thumps[0] == 1!
+        devices.input.key_down("Space", world.Modifiers.none())
+        t += 34_000_000u64
+        let _ = session.step_turn(34_000_000u64, mut devices, false, mut spk, t)
+        devices.input.key_up("Space")
+        t += 34_000_000u64
+        let _ = session.step_turn(34_000_000u64, mut devices, false, mut spk, t)
+        if session.run is .Some(r) {
+            assert r.state.play.runtime.sequences.is_active()
+            assert r.state.play.ui_json.contains("\"message\":\"1 of 2 want to skip\"")
+            assert r.state.play.ui_json.contains("\"label\":\"One\",\"value\":1")
+            std.test.assert_eq("cutscene still collapses views while voting", count_arcade_views(r.state.play), 0u64)
+        } else {
+            assert false
+        }
+
+        // P2 presses fire -> 2 of 2 skips cutscene, clears message, keeps thumps == [1, 2], restores 2 split views!
+        let _ = devices.take_pads([split_test_pad(1u32, "virtual B", 1.0, 0.0)], false)
+        t += 34_000_000u64
+        let _ = session.step_turn(34_000_000u64, mut devices, false, mut spk, t)
+        let _ = devices.take_pads([split_test_pad(1u32, "virtual B", 0.0, 0.0)], false)
+        t += 34_000_000u64
+        let _ = session.step_turn(34_000_000u64, mut devices, false, mut spk, t)
+        if session.run is .Some(r) {
+            assert !r.state.play.runtime.sequences.is_active()
+            assert r.state.play.ui_json.contains("\"message\":\"\"")
+            assert r.state.play.ui_json.contains("\"label\":\"One\",\"value\":1")
+            assert r.state.play.ui_json.contains("\"label\":\"Two\",\"value\":2")
+            std.test.assert_eq("split views restored after skip", count_arcade_views(r.state.play), 2u64)
+        } else {
+            assert false
+        }
+    }
+}

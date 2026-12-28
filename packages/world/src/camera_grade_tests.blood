@@ -1,0 +1,21 @@
+namespace world
+
+test "scripted camera grades, lens apertures and optional settings round trip and blend" {
+    let .Ok(a) = Lens.from_json(r#"{"eye":[0,1,4],"target":[0,1,0],"fov":32,"grade":{"curve":"neutral","stops":0,"whiteBalance":[1,1,1],"autoExposure":{"speed":1}},"optics":{"focusMeters":4,"aperture":1.4,"blades":4}}"#) else { assert false; return }
+    let .Ok(b) = Lens.from_json(r#"{"eye":[0,1,4],"target":[0,1,0],"fov":32,"grade":{"curve":"neutral","stops":2,"whiteBalance":[1,0.5,0.25],"autoExposure":{"speed":3},"motionBlur":{"shutterAngle":90}},"optics":{"focusMeters":2,"aperture":2.8,"blades":6}}"#) else { assert false; return }
+    let tape = JsonBuf.with_capacity(512u64)
+    push_lens_json(mut tape, b)
+    assert Lens.from_json(tape.into_str()) == .Ok(b)
+    let halfway = b.interpolated(a, 0.5f32)
+    assert halfway.grade is .Some(g) && g.stops == 1.0f32 && g.white_balance == [1.0f32,0.75f32,0.625f32]
+    assert halfway.grade is .Some(g) && g.auto_exposure is .Some(e) && e.speed == 2.0f32
+    assert halfway.grade is .Some(g) && g.motion_blur is .Some(f) && f.shutter_angle == 90.0f32
+    assert halfway.optics is .Some(o) && o.focus_meters == 3.0f32 && o.blades == 6u32
+    let quarter = b.interpolated(a, 0.25f32)
+    assert quarter.grade is .Some(g) && g.motion_blur is .None
+    assert quarter.optics is .Some(o) && o.blades == 4u32
+    b.cut = true
+    assert b.interpolated(a, 0.25f32) == b
+    assert Lens.from_json(r#"{"eye":[0,1,4],"target":[0,1,0],"fov":32,"grade":{"stops":11}}"#) is .Err(_)
+    assert Lens.from_json(r#"{"eye":[0,1,4],"target":[0,1,0],"fov":32,"optics":{"blades":2}}"#) is .Err(_)
+}

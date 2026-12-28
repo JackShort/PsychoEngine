@@ -23,3 +23,65 @@ test "what a picture misses comes first, and what is only handy takes free room 
     let plain = PageWishes { scene: [8u32, 3u32, 3u32] }
     assert order.sort_out(mut plain, pool, demand, there).to_vec() == [8u32, 3u32, 3u32]
 }
+
+test "visible breakables stage in idle pool space without displacing each other" {
+    let sizes: Vec<[u32; 2]> = Vec.filled<[u32; 2]>(9u64, [100u32, 300u32])
+    let each = 100u64 * 32u64 + 300u64 * 4u64
+    let pool = PagePool.new(2u64 * each, 32u64, sizes)
+    let _ = pool.set_limit(.Some(3u64 * each))
+    for page in 1u32..10u32 { pool.tell_size(page, [100u32, 300u32]) }
+    let demand = PageDemand { seen: 100u64, needed: Vec.filled<u64>(10u64, 0u64) }
+    demand.needed[1u64] = 100u64
+    for page in [1u32, 2u32, 3u32] { assert pool.admit(page, 100u32, 300u32, 1u64, demand).is_some() }
+    let there = { page: u32 => page == 1u32 || page == 2u32 || page == 3u32 }
+    // Pool is full (no free room): page 1 is drawn, page 2 is already staged, page 3 is idle.
+    // Handy replacement 4 can reuse idle page 3, handy 5 cannot displace staged page 2,
+    // and speculative CUT_SPARE page 6 cannot evict anything.
+    let order = PageOrder.new()
+    let wishes = PageWishes { cuts: [(CUT_SPARE, 6u32)], handy: [2u32, 4u32, 5u32] }
+    assert order.sort_out(mut wishes, pool, demand, there).to_vec() == [4u32]
+}
+
+test "sparse requests follow the newest cut and live residency" {
+    let read = CutReading { missed: Vec.filled<u64>(8u64, 0u64) }
+    let draws_from = [false, true, false, true, false, true, true]
+    let offsets = [[0u32, 0u32]; 7]
+    let keys = [0u32, CUT_SPARE, 100u32, 0u32, 0u32, 124u32, 143u32, 200u32]
+    read.note_requests(keys, 7u64, 10u64)
+    read.frame = 10u64
+    // An older read can inform residency but cannot replace newer requests.
+    read.note_requests([0u32, 0u32, 0u32, 245u32, 0u32, 0u32, 0u32, 0u32], 7u64, 8u64)
+    assert read.missed[3u64] == 8u64
+    assert read.missed[7u64] == 10u64
+    let pending: Vec<(u32, u32)> = []
+    offsets[5u64][1u64] = 1u32
+    read.pending(draws_from, offsets, mut pending)
+    assert pending == [(CUT_SPARE, 1u32), (143u32, 6u32)]
+    offsets[5u64][1u64] = 0u32
+    pending.clear()
+    read.pending(draws_from, offsets, mut pending)
+    assert pending == [(CUT_SPARE, 1u32), (124u32, 5u32), (143u32, 6u32)]
+    read.note_requests([0u32; 8], 7u64, 11u64)
+    assert read.requests.is_empty()
+}
+
+test "duplicate geometry feedback and sparse page ids stay bounded" {
+    let pool = PagePool.new(1024u64 * 1024u64, 32u64, [])
+    let demand = PageDemand { seen: 10u64, needed: [] }
+    let order = PageOrder.new()
+    let cuts: Vec<(u32, u32)> = []
+    // Emit >96 duplicate dense requests plus huge untrusted sparse IDs.
+    for _ in 0u32..40u32 {
+        cuts.push((0x8000_0005u32, 3u32))
+        cuts.push((0x8000_0004u32, 7u32))
+        cuts.push((0x8000_0003u32, 12u32))
+    }
+    cuts.push((0x8000_0002u32, 1_000_000_000u32))
+    cuts.push((0x8000_0002u32, 1_000_000_000u32))
+    cuts.push((0x8000_0001u32, std.u32.MAX))
+    cuts.push((0x8000_0001u32, std.u32.MAX))
+    let wishes = PageWishes { cuts: move cuts, scene: [7u32, 1_000_000_000u32, 99u32] }
+    let out = order.sort_out(mut wishes, pool, demand, |id| id == 12u32).to_vec()
+    assert out == [3u32, 7u32, 1_000_000_000u32, std.u32.MAX, 99u32]
+    assert order.marks.len() <= 65536u64
+}

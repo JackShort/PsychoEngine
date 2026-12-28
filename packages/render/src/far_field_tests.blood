@@ -1,0 +1,291 @@
+/// Tests for `FarField` streamed ground/stand-ins/wants/SHA-256 verification and `ModelPages`
+/// loading of streamed-cell `Model.page` geometry pages.
+namespace pe_render
+
+test "far_field WGSL links cleanly with WGSL_FAR_BOUNCE and plugin frame" {
+    let dark = "fn far_lamps(p:vec3f,n:vec3f,gn:vec3f,eye:vec3f,diffuse:vec3f,f0:vec3f,a2:f32)->vec3f{return vec3f(0.);}"
+    let src = match (try linked_text(join_text([WGSL_FAR_FIELD, WGSL_FAR_BOUNCE, dark]), TextOptions { lighting: true })) {
+        .Ok(s) => move s
+        .Err(e) => { std.test.assert_eq("far_field shader link failed", "${e}", ""); return }
+    }
+    assert src.contains("@vertex fn terrain(")
+    assert src.contains("@vertex fn terrain_horizon(")
+    assert src.contains("@vertex fn proxy(")
+    assert src.contains("@vertex fn proxy_horizon(")
+    assert src.contains("@fragment fn shade(")
+    assert src.contains("fn far_around(")
+    assert src.contains("fn far_lamps(")
+}
+
+test "FarField wants, installs pages/packs with SHA-256 verification, and prepares ground + stand-ins" {
+    let grid = world.CellGrid.new(64u32)
+    assert grid.add_origin("start", world.CellCoord.zero()) is .Ok(_)
+    let cfg = world.StreamConfig.default()
+    cfg.extent = .Some(world.StreamExtent { min: world.CellCoord.new(0i32, 0i32, 0i32), max: world.CellCoord.new(3i32, 0i32, 3i32) })
+    cfg.far.cells = 8u32
+    cfg.far.standins = 128u32
+
+    let ff = FarField.new()
+    let live: [world.CellCoord; 1] = [world.CellCoord.zero()]
+    let w0_txt = ff.cell_wants_from(grid, cfg, world.CellCoord.zero(), live, [[0.0f32, 5.0f32, 0.0f32]])
+    let w0 = std.json.Value.parse(w0_txt) catch { _ => { assert false; return } }
+    assert match w0.get_view("mode") { .Some(v) => v.as_str() == .Some("inline"), .None => false }
+    assert w0_txt.contains("stream/pages/p0_0_0.json")
+    assert w0_txt.contains("stream/cells/c0_0_0.json")
+
+    // Build a valid catalogue page `p0_0_0` with side = 3 (9 samples) and 16 cells (each 2 proxies).
+    let pb = std.json.Writer.new()
+    pb.begin_object()
+    pb.key("page"); pb.begin_array(); pb.i64(0i64); pb.i64(0i64); pb.end_array()
+    pb.field_i64("y", 0i64)
+    pb.field_u64("size", 64u64)
+    pb.field_i64("segments", 4i64)
+    pb.field_i64("stride", 32i64)
+    pb.field_i64("side", 3i64)
+    pb.key("origin"); pb.begin_array(); pb.i64(0i64); pb.i64(0i64); pb.end_array()
+    pb.key("heights"); pb.begin_array(); for _ in 0u64..9u64 { pb.i64(0i64) }; pb.end_array()
+    pb.key("colors"); pb.begin_array(); for _ in 0u64..9u64 { pb.u64(0x5c7a3du64) }; pb.end_array()
+    pb.key("cells"); pb.begin_array()
+    for cz in 0i64..4i64 {
+        for cx in 0i64..4i64 {
+            pb.begin_object()
+            pb.key("cell"); pb.begin_array(); pb.i64(cx); pb.i64(0i64); pb.i64(cz); pb.end_array()
+            pb.key("proxies"); pb.begin_array()
+            for k in 0u64..2u64 {
+                pb.f64(0.0); pb.f64(k.to_f64() * 3.0); pb.f64(1.0); pb.f64(0.0)
+                pb.f64(0.6); pb.f64(0.6); pb.f64(0.6)
+                pb.f64(0.0); pb.f64(0.0); pb.f64(0.0); pb.f64(1.0)
+                pb.f64(10514492.0)
+            }
+            pb.end_array()
+            pb.end_object()
+        }
+    }
+    pb.end_array()
+    pb.end_object()
+    let page_json = pb.finish()
+    let page_raw: [u8] = page_json
+    let page_sha = pe_codec.sha256(page_raw)
+
+    // Build inline cell pack `c0_0_0` (segments = 2 -> 9 heights).
+    let pack_json = "{\"cell\":[0,0,0],\"name\":\"start\",\"size\":64,\"segments\":2,\"heights\":[0,0,0,0,0,0,0,0,0],\"proxies\":[0,2,0.5,-3,0.5,0.5,0.5,0,0,0,1,10514492],\"actors\":[\"\"],\"roots\":{},\"entities\":1,\"visuals\":[{\"entity\":\"well\",\"kind\":\"cylinder\",\"translation\":[6,0.5,-5],\"rotation\":[0,0,0,1],\"boundsHalf\":[1,0.5,1],\"color\":\"#7A7F88\",\"roughness\":0.7,\"metallic\":0.0,\"emission\":0.0,\"opacity\":1.0,\"staticPlacement\":true}]}"
+    let pack_raw: [u8] = pack_json
+    let pack_sha = pe_codec.sha256(pack_raw)
+
+    // Build page manifest binding SHA-256 digests.
+    let manifest_json = "{\"version\":1,\"mode\":\"inline\",\"page\":[0,0],\"y\":0,\"name\":\"p0_0_0\",\"pageFile\":{\"path\":\"stream/pages/p0_0_0.json\",\"bytes\":${page_raw.len()},\"sha256\":\"${page_sha}\"},\"cells\":{\"c0_0_0\":{\"cell\":[0,0,0],\"bytes\":${pack_raw.len()},\"sha256\":\"${pack_sha}\"}}}"
+
+    assert ff.install_data(manifest_json) is .Ok(_)
+    // Tampered page fails SHA-256 verification!
+    assert ff.install_data("${page_json} ") is .Err(_)
+    assert ff.install_data(page_json) is .Ok(_)
+    // Tampered cell pack fails SHA-256 verification!
+    assert ff.install_data("${pack_json} ") is .Err(_)
+    assert ff.install_data(pack_json) is .Ok(_)
+
+    assert ff.pages_loaded() == 1u64
+    assert ff.packs_loaded() == 1u64
+    assert ff.manifests_loaded() == 1u64
+
+    // Already-installed page & cell are no longer requested.
+    let w1_txt = ff.cell_wants_from(grid, cfg, world.CellCoord.zero(), live, [[0.0f32, 5.0f32, 0.0f32]])
+    assert !w1_txt.contains("stream/pages/p0_0_0.json")
+    assert !w1_txt.contains("stream/cells/c0_0_0.json")
+
+    // Prepare GPU buffers on a headless Keeper: ground mesh + 15*2=30 far stand-ins + 1 live visual!
+    let k = Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    let poses = world.Poses.new()
+    let prep_ok: Option<()> = try ff.prepare_cells(mut k, grid, cfg, world.CellCoord.zero(), live, pe_math.Vec3.new(0.0f32, 5.0f32, 0.0f32), poses, 1.0f32)
+    assert prep_ok is .Some(_)
+    assert ff.reach > 0.0f32
+    assert ff.counts[1u64] == 30u32
+    assert ff.counts[2u64] == 1u32
+    // Vegetation is part of the same GPU instance buffer as the 31
+    // authored and distant objects. Check both the split and the total.
+    let report = ff.cell_wants_from(grid, cfg, world.CellCoord.zero(), live, [[0.0f32, 5.0f32, 0.0f32]])
+    assert report.contains("\"vegetationInstances\":105,")
+    assert ff.counts[0u64] == 31u32 + 105u32
+    let .Some(prior) = ff.gpu else { assert false; return }
+    let uniform = prior.uniform.id
+    assert prior.terrain_ic > 0u32
+    let (pages, packs, manifests, bundles) = (ff.pages_loaded(), ff.packs_loaded(), ff.manifests_loaded(), ff.bundles.len())
+    assert pages > 0u64 && packs > 0u64
+    ff.signature = 73u64
+    ff.relocate()
+    assert ff.signature == 0u64
+    assert ff.pages_loaded() == pages && ff.packs_loaded() == packs && ff.manifests_loaded() == manifests && ff.bundles.len() == bundles
+    let stays = ff.cell_wants_from(grid, cfg, world.CellCoord.zero(), live, [[0.0f32, 5.0f32, 0.0f32]])
+    assert !stays.contains("stream/pages/p0_0_0.json") && !stays.contains("stream/cells/c0_0_0.json")
+    let relocated: Option<()> = try ff.prepare_cells(mut k, grid, cfg, world.CellCoord.zero(), live, pe_math.Vec3.new(0.0f32, 5.0f32, 0.0f32), poses, 1.0f32)
+    assert relocated is .Some(_) && ff.counts == [136u32, 30u32, 1u32]
+    ff.invalidate()
+    assert ff.counts == [0u32; 3]
+    assert ff.builtin_ranges == [(0u32, 0u32); 7]
+    let .Some(reset) = ff.gpu else { assert false; return }
+    assert reset.uniform.id == uniform && reset.terrain_ic == 0u32
+    assert ff.pages_loaded() == 0u64 && ff.packs_loaded() == 0u64 && ff.manifests_loaded() == 0u64
+    let again = ff.cell_wants_from(grid, cfg, world.CellCoord.zero(), live, [[0.0f32, 5.0f32, 0.0f32]])
+    assert again.contains("stream/pages/p0_0_0.json")
+    assert again.contains("stream/cells/c0_0_0.json")
+    // The replacement has an empty cell at the same coordinates. The
+    // previous digest, meshes and far objects must not survive the swap.
+    let empty = "{\"cell\":[0,0,0],\"name\":\"start\",\"size\":64,\"segments\":2,\"heights\":[0,0,0,0,0,0,0,0,0],\"proxies\":[],\"actors\":[],\"roots\":{},\"entities\":0,\"visuals\":[]}"
+    assert ff.install_data(empty) is .Ok(_)
+    let next: Option<()> = try ff.prepare_cells(mut k, grid, cfg, world.CellCoord.zero(), live, pe_math.Vec3.new(0.0f32, 5.0f32, 0.0f32), poses, 1.0f32)
+    assert next is .Some(_)
+    assert ff.counts[1u64] == 0u32 && ff.counts[2u64] == 0u32
+    assert report.contains("\"instances\":[136,30,1]")
+}
+
+test "higher eyes keep the ground page when the camera climbs beyond the top layer" {
+    let grid = world.CellGrid.new(32u32)
+    assert grid.add_origin("start", world.CellCoord.zero()) is .Ok(_)
+    let cfg = world.StreamConfig.default()
+    cfg.extent = .Some(world.StreamExtent {
+        min: world.CellCoord.new(-16i32, 0i32, -16i32), max: world.CellCoord.new(15i32, 0i32, 15i32)
+    })
+    cfg.far.cells = 8u32
+    let ff = FarField.new()
+    let wants = ff.cell_wants_from(grid, cfg, world.CellCoord.zero(), [], [[0.0f32, 26.0f32, 40.0f32]])
+    assert wants.contains("stream/pages/p0_0_0.json")
+    assert !wants.contains("stream/pages/p0_1_0.json")
+    assert wants.contains("stream/cells/c0_0_1.json")
+}
+
+test "clustered scenery fades through exactly two adjacent levels with no empty band" {
+    for step in 0u32..256u32 {
+        let distance = step.to_f32()
+        let (close, cluster, standin) = far_crossfade(distance, 32.0f32, 48.0f32, 64.0f32, 160.0f32, true)
+        assert close >= 0.0f32 && cluster >= 0.0f32 && standin >= 0.0f32
+        assert std.f32.abs(close + cluster + standin - 1.0f32) < 1e-6f32
+        assert close == 0.0f32 || standin == 0.0f32
+        if step <= 40u32 { assert close == 1.0f32 }
+        if step >= 64u32 && step <= 144u32 { assert cluster == 1.0f32 }
+        if step >= 168u32 { assert standin == 1.0f32 }
+        assert far_crossfade(distance, 32.0f32, 48.0f32, 64.0f32, 160.0f32, false) == (1.0f32, 0.0f32, 0.0f32)
+    }
+}
+
+test "ModelPages requests and installs a streamed-cell Model.page and clears demand" {
+    let shell = world.read_project_playable(world.ProjectTexts.new("{\"schema\":1,\"id\":\"stream\",\"scene\":\"start\"}")).project
+    let cam = world.Entity.new("camera", "Camera")
+    cam.camera = .Some(world.CameraSpec { target: [0.0f32, 1.0f32, 0.0f32], fov: 55.0f32, near_meters: .None, far_meters: .None })
+    let hero = world.Entity.new("hero", "Hero")
+    let hv = world.VisualSpec.default()
+    hv.kind = "capsule"; hv.size = [0.6f32, 1.8f32, 0.6f32]
+    hero.visual = .Some(move hv)
+    shell.scene.entities.push(move cam)
+    shell.scene.entities.push(move hero)
+    let terr = world.Terrain.default()
+    terr.form = .Void; terr.water = .Dry
+    shell.game.terrain = .Some(move terr)
+
+    let sph = world.VisualSpec.default()
+    sph.kind = "sphere"; sph.size = [1.5f32, 1.5f32, 1.5f32]; sph.segments = 64u32
+    let places = pe_codec.SortedMap.new<u32>()
+    let _ = places.insert(art.scene_mesh_key(sph), 25u32)
+    let looks = art.StreamCellLooks { visuals: [move sph], places: move places }
+    let cooked = match (try art.cook_scene_streamed(shell, pe_codec.SortedMap.new<Result<Vec<u8>, str>>(), move looks)) {
+        .Ok(c) => move c
+        .Err(e) => { std.test.assert_eq("cook failed", "${e}", ""); return }
+    }
+
+    let .Some(sc_bytes) = cooked.files.get_view("scenery.json") else { assert false; return }
+    let cat = match (try art.Catalogue.read(sc_bytes.view_of())) {
+        .Ok(c) => move c
+        .Err(e) => { std.test.assert_eq("cat read failed", "${e}", ""); return }
+    }
+    let .Some(fb) = cooked.files.get_view("scenery/foundation.mesh") else { assert false; return }
+    let base_geo = match (try art.Geometry.decode_for(cat.scene.pages[0u64], fb.view_of(), false)) {
+        .Ok(g) => move g
+        .Err(e) => { std.test.assert_eq("base decode failed", "${e}", ""); return }
+    }
+    let base_stream = move base_geo.visuals
+    base_stream.pack()
+
+    let paged_slot: u64 = 0u64
+    let paged_id: u32 = 0u32
+    for i in 0u64..cat.models.len() {
+        if cat.models[i].page is .Some(pg) { paged_slot = i; paged_id = pg }
+    }
+    assert paged_id == art.CLUSTER_FIRST_PAGE
+
+    let k = Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    let no_cuts: Option<Cuts> = .None
+    let pages_opt: Option<ModelPages> = try ModelPages.new(mut k, cat, base_stream, mut no_cuts, ModelPagesSetup {
+        native: false, budget: 64u64 << 20u64, vertices: 1000000u64, indices: 3000000u64, binding: 128u64 << 20u64
+    })
+    let .Some(pages) = move pages_opt else { assert false; return }
+
+    // Initially no live cell asked for page 32 yet.
+    let want: Vec<u32> = []
+    pages.wanted(.None, mut want)
+    assert want.is_empty()
+
+    // Live cell requests page 32 via `wants.want_now`.
+    pages.wants.want_now([paged_id])
+    pages.wanted(.None, mut want)
+    assert want == [paged_id]
+    assert !pages.has(paged_id)
+
+    // Decode `scenery/{digest32}.mesh` and install into `ModelPages`.
+    let .Some(pidx) = cat.scene.page_at(paged_id) else { assert false; return }
+    let pmeta = cat.scene.pages[pidx]
+    let .Some(pbytes) = cooked.files.get_view("scenery/${pmeta.name}.mesh") else { assert false; return }
+    let pcopy = Vec.with_capacity<u8>(pbytes.len())
+    pcopy.push_bytes(pbytes.view_of())
+    let wish = pages.wish(cat, .None, paged_id)
+    let body = match (try art.page_body(pmeta, move pcopy, wish)) {
+        .Ok(b) => move b
+        .Err(e) => { std.test.assert_eq("page_body failed", "${e}", ""); return }
+    }
+    pages.take(art.PageArrival { ticket: test_ticket(), page: paged_id, body: .Ok(move body) })
+    let installed_opt: Option<bool> = try pages.install_next(mut k, cat, mut no_cuts)
+    assert installed_opt == .Some(true)
+    assert pages.has(paged_id)
+    assert pages.wants.has(paged_id)
+    assert pages.first_word(paged_slot, .Own) is .Some(_)
+    assert pages.news.len() == 1u64 && pages.news[0u64].part == .Own
+    let model = cat.models[paged_slot]
+    let draw = DrawModel.of_model(model, [])
+    assert draw.base is .None
+    draw.installed_page(model, pages.news[0u64])
+    assert draw.base == pages.first_word(paged_slot, .Own)
+    draw.moved_page(.Own, .Some(123u32))
+    assert draw.base == .Some(123u32)
+    draw.moved_page(.Own, .None)
+    assert draw.base is .None
+
+    // Once resident, `wanted()` is empty -> browser fetches `scenery/{digest32}.mesh` exactly once!
+    pages.wanted(.None, mut want)
+    assert want.is_empty()
+}
+
+test "a streamed cell follows a child lamp's moving controller and keeps its authored light" {
+    let f = FarField.new()
+    let source = r##"{"cell":[0,0,0],"name":"start","size":64,"segments":2,"heights":[0,0,0,0,0,0,0,0,0],"lamps":[{"entity":"beam","root":"car","controller":"car","mount":{"translation":[1,0,0]},"translation":[3,1,0],"light":{"color":"#fff8cc","lumens":40000,"radius":12,"shadow":"map","spot":{"inner":35,"outer":55},"flicker":{"amount":0.1,"rate":4},"profile":{"asset":"lens","roll":40}}}]}"##
+    assert f.install_data(source) is .Ok(_)
+    let zero = world.CellCoord.zero()
+    assert f.home("car") == .Some(zero)
+    let .Some(content) = f.lamps(zero) else { assert false; return }
+    assert content.len() == 1u64 && !content[0u64].still
+    let lamp = content[0u64]
+    let encoded = world.JsonBuf.with_capacity(256u64)
+    encoded.push_placed_light(lamp.spec.light)
+    let .Ok(v) = (try std.json.Value.parse(encoded.into_str())) else { assert false; return }
+    let .Ok(again) = world.LightSpec.from_payload(v) else { assert false; return }
+    assert again.lumens == 40000.0f32 && again.shadow == .Some(.Map)
+    assert again.profile is .Some(profile) && profile.roll == 40.0f32 && profile.asset == "lens"
+    assert again.flicker is .Some(flicker) && flicker.rate == 4.0f32
+    let lights = SceneLamps.new([], ProfileSet.none(), true)
+    let stamp = LampMoment { tick: 200u32, alpha: 1.0f32, whole: true }
+    let live = world.StreamLive.new(zero)
+    let cfg = world.StreamConfig.default()
+    f.reach = 64.0f32
+    assert f.sync_lamps(mut lights, live, cfg, stamp)
+    let car = LampPose { translation: pe_math.vec3(6.0f32, 0.0f32, 0.0f32) }
+    lights.sample(stamp, [pe_math.Vec3.zero()], [.Some(car)])
+    assert lights.current.len() == 1u64
+    assert lights.current[0u64].pos_radius == [8.0f32, 1.0f32, 0.0f32, 12.0f32]
+    assert lights.current[0u64].color_watts[3u64] > 0.0f32
+}

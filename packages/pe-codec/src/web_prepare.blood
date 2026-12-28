@@ -1,0 +1,51 @@
+/// Scoped preparation is limited to independent CPU records. Native builds
+/// use the standard worker pool. The ordinary freestanding Wasm player runs
+/// the same ranges locally. The shared-memory player links these two leaves
+/// to the joining dispatcher in scripts/wasm_threads.ll.
+namespace pe_codec
+
+pub struct PreparePool {}
+
+@inline(never)
+priv fn pe_scoped_worker_count() -> u64 { 1u64 }
+
+@inline(never)
+priv fn pe_scoped_tick_count() -> u64 { 1u64 }
+
+@inline(never)
+priv fn pe_scoped_dispatch<T: std.Portable>(
+    mut items: [T], job: |u64, mut [T]| -> () from {}, first: u64, count: u64, width: u64
+) {
+    for index in first..count {
+        let lo = index * width
+        let len = std.num.min(items.len() - lo, width)
+        job(index, mut items[lo..lo + len])
+    }
+}
+
+@inline
+pub fn PreparePool.configured_threads() -> u64 {
+    if std.os.target() is .Wasm { pe_scoped_worker_count() }
+    else { std.sync.SimPool.configured_threads() }
+}
+
+/// Only the detached simulation owner can borrow idle render workers.
+@inline
+pub fn PreparePool.tick_workers() -> bool {
+    std.os.target() is .Wasm && pe_scoped_tick_count() > 1u64
+}
+
+/// Ranges never overlap and no worker retains the slice beyond this call.
+/// Nested preparation and small batches use the local path.
+pub fn PreparePool.par_chunks_mut<T: std.Portable>(
+    mut items: [T], chunk_len: u64, f: |u64, mut [T]| -> () from {}
+) {
+    let n = items.len()
+    if !(std.os.target() is .Wasm) || n <= chunk_len || pe_scoped_worker_count() <= 1u64 {
+        std.sync.SimPool.par_chunks_mut<T>(mut items, chunk_len, f)
+        return
+    }
+    assert chunk_len > 0u64
+    let count = 1u64 + (n - 1u64) / chunk_len
+    pe_scoped_dispatch<T>(mut items, f, 0u64, count, chunk_len)
+}

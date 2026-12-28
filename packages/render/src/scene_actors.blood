@@ -15,6 +15,8 @@ pub struct KnownMaterial {
     pub material: PieceMaterial
     /// The rows that the table of these programs has for it. Its own actors may have others.
     pub program: Option<ProgramRow> = .None
+    /// A lease may expire even when the packed row later has the same value.
+    lease: ProgramLease = ProgramLease {}
 }
 
 /// The materials of a project by their ids.
@@ -398,6 +400,7 @@ priv fn SceneCast.attach(mut c: SceneCast, v: world.VisualSpec, models: [ShownMo
         piece.shown = here.alpha > 0.0f32
         piece.casts = here.casts && (!here.held || here.held_shadow)
         piece.shadow_only = here.shadow_only
+        piece.gi = part.gi
         piece.decals = here.decals
         piece.sort_offset = here.sort_offset
         piece.held = here.held
@@ -415,4 +418,35 @@ pub fn SceneCast.repaint(mut c: SceneCast, actor: u64, models: [ShownModel], num
     let all: Vec<Vec<PiecePaint>> = []
     for k in 0u64..c.shown[actor].parts.len() { all.push(c.shown[actor].parts[k].painted(models[numbers[k].to_u64()], over, book, mut c.slabs)) }
     all
+}
+
+/// A cooked stream has already composed the authored transforms. Use the same
+/// model correction, material slots, overrides and piece paints as a scene.
+fn SceneCast.streamed(mut c: SceneCast, source: FarVisualRef, slot: u32, models: [ShownModel], book: MaterialBook, tag: u32, at: pe_math.Mat4) -> Result<SceneActor, str> {
+    let v = source.as_visual()
+    let moving = !source.static_placement
+    let actor = SceneActor { tag, parts: [], fallback: at, placed: moving }
+    let shown = ShownActor { id: source.entity.clone(), entity: tag, movable: moving, breaks: false, parts: [] }
+    c.attach(v, models, book, |_: world.VisualSpec| -> Option<u32> { .Some(slot) }, PartFrom {}, "Visual", mut actor, mut shown)?
+    .Ok(move actor)
+}
+
+fn FarVisualRef.as_visual(source: FarVisualRef) -> world.VisualSpec {
+    let v = world.VisualSpec.default()
+    v.kind = source.kind.clone()
+    v.asset = source.asset.clone()
+    v.material = source.material.clone()
+    v.materials = source.materials.clone_map()
+    v.size = pe_math.Vec3.from_array(source.bounds_half).scale(2.0f32).to_array()
+    v.color = source.color.clone()
+    v.opacity = source.opacity
+    v.roughness = source.roughness
+    v.metallic = source.metallic
+    v.emission = source.emission
+    v.casts_shadow = source.casts_shadow
+    v.shadow_only = source.shadow_only
+    v.receives_decals = source.decals
+    v.section_mask = source.section_mask
+    v.clip = source.clip.clone()
+    v
 }

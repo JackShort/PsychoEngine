@@ -52,7 +52,7 @@ test "scripts that use each other are no mistake, and one out of bounds is" {
 }
 
 test "with a compiler the scripts of a game are compiled together" {
-    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, ShaderCompiler.Unavailable, Errands.Folder(words()) } {
         ended_well(checks_of_scripts_together())
     }
 }
@@ -73,4 +73,79 @@ fn checks_of_scripts_together() -> Result<(), EngineFault> needs { Errands, std.
     assert finds(told, "error", "script_compile_error", "script/${p.game.rules}:5") && told.contains("unbound_name")
     assert !told.contains("script/units")
     end_service(mut svc, db)
+}
+
+test "mixed SDK project classifies entry, drivers and missing rules consistently" {
+    provide { std.sys.SystemFs } {
+        let p = Project.blank("mixed", "Mixed")
+        assert put_scripts(mut p, MAIN_SCRIPT, UNITS_SCRIPT) is .Ok(_)
+        let game = object_value(p.record("game.json") ?? "")
+        assert p.scripts_together(game)
+        assert project_uses_typed_pe_scripts(PlayedProject.of_playable(p).reading.project)
+        assert p.put_record("scripts/game.venom", .None) is .Ok(_)
+        assert p.scripts_together(game)
+        assert project_uses_typed_pe_scripts(PlayedProject.of_playable(p).reading.project)
+        let .Ok(missing) = p.scripts_to_compile(game) else { assert false; return }
+        let .Err(why) = pe_script.generate_game_glue_source(missing) else { assert false; return }
+        assert why.contains("missing script game")
+        assert p.put_record("scripts/game.venom", .Some(NEW_PROJECT_SCRIPT.clone())) is .Ok(_)
+        assert p.scripts_together(game)
+        assert project_uses_typed_pe_scripts(PlayedProject.of_playable(p).reading.project)
+        let standalone = "pub fn step(state: str, input: str) -> Result<str,str> { .Ok(state) }"
+        assert p.put_record("scripts/door.venom", .Some(standalone.clone())) is .Ok(_)
+        assert !p.scripts_together(game)
+        assert !project_uses_typed_pe_scripts(PlayedProject.of_playable(p).reading.project)
+    }
+}
+
+test "mixed SDK runs JSON rules, typed drivers and imported functions with one rollback boundary" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
+        let p = Project.blank("mixed", "Mixed")
+        let game = r#"@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    .Ok("{\"state\":{\"turn\":${tick}},\"actors\":{\"target\":{\"translation\":[${tick},0,0]}}}")
+}"#
+        let door = r#"@derive(std.Json)
+pub struct State { count: i64 = 1i64 }
+pub fn on_tick(mut me: pe.Own<State, pe.Plain>, mut f: pe.Frame) {
+    me.state.count = units.twice(me.state.count)
+    let x = f.pose("target").translation[0u64]
+    f.set_translation(f.me(), [x, me.state.count.to_f32(), 0.0f32])
+}"#
+        let scene = r#"{"schema":1,"scene":"main","entities":[
+            {"id":"camera","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[0,1,0],"fov":52}}},
+            {"id":"target","components":{"Transform":{"translation":[0,0,0]},"Driver":{}}},
+            {"id":"driven","components":{"Transform":{"translation":[0,0,0]},"Driver":{"bindings":{"link":{"module":"swing"}}}}}
+        ]}"#
+        assert put_scripts(mut p, game, UNITS_SCRIPT) is .Ok(_)
+        assert p.put_record("scripts/door.venom", .Some(door.clone())) is .Ok(_)
+        assert p.put_record("scenes/main.scene.json", .Some(scene.clone())) is .Ok(_)
+        let raw = object_value(p.record("game.json") ?? "")
+        let play = take_member(mut raw, "play") ?? empty_object()
+        let .Ok(schema) = parse_json_obj(r#"{"version":1,"behaviors":{"swing":{"script":"door","read":["Transform"],"write":["Transform"],"state":{"type":"object","properties":{"count":{"type":"integer","default":1}}}}}}"#) else { assert false; return }
+        set_member(mut play, "sdk", move schema)
+        set_member(mut raw, "play", move play)
+        assert p.put_record("game.json", .Some(std.json.encode<std.json.Value>(raw))) is .Ok(_)
+        let played = PlayedProject.of_playable(p)
+        let run = match start_compiled_game_run<world.NoPlugins>(played.reading.project, world.NoPlugins {}, .None, "/tmp/pe-engine-mixed-test-cache") {
+            .Ok(r) => move r
+            .Err(why) => { std.test.assert_eq("start mixed game: ${why}", "err", "ok"); return }
+        }
+        if run.step_n(3u32) is .Err(why) { std.test.assert_eq("step: ${why}", "err", "ok"); return }
+        let snap = run.save_snapshot()
+        let .Some(ai) = run.state.play.actor_index("driven") else { assert false; return }
+        let .Some(ti) = run.state.play.actor_index("target") else { assert false; return }
+        assert run.state.play.sdk.actors[ti].translation[0u64] == 3.0f32
+        assert run.state.play.sdk.actors[ai].translation[0u64] == 2.0f32
+        assert run.state.play.sdk.actors[ai].translation[1u64] == 8.0f32
+        assert run.module.run.state_of(0u32) is .Ok((state, _)) && state.contains("\"turn\":3")
+        assert run.step_n(3u32) is .Ok(6u32)
+        let digest = run.digest()
+        assert run.restore_snapshot(snap) is .Ok(_)
+        assert run.step_n(3u32) is .Ok(6u32)
+        assert run.digest() == digest
+        run.close_compiled()
+    }
 }

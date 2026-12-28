@@ -50,6 +50,8 @@ priv struct RunningJob {
     attempts: u32
     /// `JobQueue.now` when it was started.
     began: u64
+    /// `JobQueue.now` when its lease was last renewed.
+    last_heartbeat: u64
     limit_s: Option<u64>
     child: std.sys.IoChild
     lines: JobLines
@@ -106,6 +108,11 @@ pub fn JobRunner.look(mut r: JobRunner, mut q: JobQueue) -> Vec<JobDone> needs {
         let state = child_state(mut r.running[i], q)
         tell_progress(mut r.running[i], mut q)
         if state is .Works {
+            // Renew lease every 2 seconds while the worker process is alive (`origin/main` heartbeat).
+            if q.now >= r.running[i].last_heartbeat + 2u64 {
+                let _ = q.renew_lease(r.running[i].job_id)
+                r.running[i].last_heartbeat = q.now
+            }
             i += 1u64
             continue
         }
@@ -166,7 +173,7 @@ priv fn read_output(mut one: RunningJob, wait_ns: u64) {
 /// A process is over or has to be. Whatever it started itself goes with it.
 priv fn JobRunner.end_of(mut r: JobRunner, mut q: JobQueue, move one: RunningJob, state: ChildState, mut done: Vec<JobDone>)
 needs { std.sys.Process, std.sys.Fs } {
-    let RunningJob { job_id, attempts, began: _, limit_s: _, child, lines, log } = move one
+    let RunningJob { job_id, attempts, began: _, last_heartbeat: _, limit_s: _, child, lines, log } = move one
     child.abort()
     let end: JobEnd = match state {
         .Works | .Unwanted => {
@@ -205,7 +212,8 @@ needs { std.sys.Fs } {
             let _ = q.complete_job(job_id, result_json)
         }
         .Err(fault) => {
-            let _ = q.fail_job(job_id, fault, "Remove the reason, then start the job again")
+            let op = match q.jobs.get_view(job_id) { .Some(j) => j.operation.clone(), .None => "" }
+            let _ = q.fail_job(job_id, fault, job_default_recovery(op))
         }
     }
     r.drop_folder(job_id)
@@ -233,10 +241,14 @@ pub fn JobRunner.start(
     job_id: str,
     move start: Result<JobStart, EngineFault>,
 ) needs { std.sys.Process, std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    if q.reconcile_crashed_worker_log(r.root, job_id) is .Ok(true) {
+        if db is .Some(d) { let _ = d.save_jobs(mut q) }
+        return
+    }
     let .Ok(job) = q.begin_job(job_id) else { return }
     let what = match move start {
         .Ok(s) => move s
-        .Err(f) => { let _ = q.fail_job(job_id, f, "Remove the reason, then start the job again"); return }
+        .Err(f) => { let _ = q.fail_job(job_id, f, job_default_recovery(job.operation)); return }
     }
     if r.fresh_folder(job_id, what.input_json) is .Err(f) {
         r.give_up(mut q, job_id, f, "See whether the disk is full or something holds the folder open, then start the job again")
@@ -267,6 +279,7 @@ pub fn JobRunner.start(
         job_id: job_id.clone()
         attempts: job.attempts
         began: q.now
+        last_heartbeat: q.now
         limit_s: what.limit_s
         child: move child
         lines: JobLines.new()
@@ -284,7 +297,7 @@ priv fn JobRunner.give_up(mut r: JobRunner, mut q: JobQueue, job_id: str, fault:
 pub fn JobRunner.stop_all(move r: JobRunner, mut q: JobQueue) needs { std.sys.Process, std.sys.Fs } {
     let JobRunner { root, running, held: _ } = move r
     for one in move running {
-        let RunningJob { job_id, attempts: _, began: _, limit_s: _, child, lines: _, log: _ } = move one
+        let RunningJob { job_id, attempts: _, began: _, last_heartbeat: _, limit_s: _, child, lines: _, log: _ } = move one
         child.abort()
         let _ = q.requeue_job(job_id, false)
         // If something holds it open, the next start of the job empties it.

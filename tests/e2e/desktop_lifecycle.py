@@ -285,6 +285,37 @@ def recovered(game):
     return kept
 
 
+def generations(game):
+    """A torn local save falls back on relaunch. Its repair keeps the intact generation."""
+    game.run([*PLAY, platform("save"), {"wait": {"frames": 25}}, platform("save"),
+              {"wait": {"frames": 2}}, {"exit": True}])
+    head, = (game.data/"storage").glob("*.save-v1.*.head.local.json")
+    pointer = json.loads(head.read_bytes())
+    assert pointer["generation"] == 2, pointer
+    def generation(index):
+        return head.with_name(head.name.replace(".head.local.json", f".{index}.local.json"))
+    before, damaged = generation(1-pointer["index"]), generation(pointer["index"])
+    good = before.read_bytes()
+    earlier, latest = (json.loads(f.read_bytes())["tick"] for f in (before, damaged))
+    assert 0 < earlier < latest
+    damaged.write_bytes(damaged.read_bytes()[:24])
+    menu = [{"wait": {"node": "continue"}}, {"inspect": "menu.json"}]
+    work, _, _ = game.run([*menu, {"press": "continue"}, {"wait": {"phase": "playing"}, "within": 400},
+                           {"record": "continued.json"}, {"wait": {"frames": 6}}, platform("save"),
+                           {"wait": {"frames": 2}}, {"exit": True}], keep=True)
+    assert nodes(work/"menu.json")["continue"] == f"Continue at {earlier}"
+    continued = json.loads((work/"continued.json").read_bytes())["tick"]
+    assert earlier <= continued <= earlier+24, (earlier, continued)
+    assert before.read_bytes() == good
+    repaired = json.loads(damaged.read_bytes())
+    new_head = json.loads(head.read_bytes())
+    assert new_head["generation"] == 3 and new_head["index"] == pointer["index"]
+    assert repaired["tick"] >= continued and repaired["hash"] == new_head["hash"]
+    work, _, _ = game.run([*menu, {"exit": True}], keep=True)
+    assert nodes(work/"menu.json")["continue"] == f"Continue at {repaired['tick']}"
+    return dict(previous=earlier, damaged=latest, continued=continued, repaired=repaired["tick"])
+
+
 def second(game):
     """The game is started again while it runs."""
     with ThreadPoolExecutor() as pool:
@@ -385,7 +416,8 @@ if __name__ == "__main__":
         assert not proc.returncode, (proc.stdout, proc.stderr)
         game = Game(Path(json.loads(proc.stdout)["executable"]), p.temp)
         only = os.environ.get("LIFECYCLE_ONLY", "").split(",")
-        report = {check.__name__: check(game) for check in (closing, sleeping, unplugged, recovered, second, placed, read) if only == [""] or check.__name__ in only}
+        checks = (closing, sleeping, unplugged, recovered, generations, second, placed, read)
+        report = {check.__name__: check(game) for check in checks if only == [""] or check.__name__ in only}
     if "DESKTOP_PROOF" in os.environ:
         Path(os.environ["DESKTOP_PROOF"]).write_text(json.dumps(report, indent=2)+"\n", encoding="utf-8")
     print(json.dumps(report))

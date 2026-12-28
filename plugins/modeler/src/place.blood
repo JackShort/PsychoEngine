@@ -1,0 +1,707 @@
+/// Place each rigid group in world coordinates. The visual's offset moves
+/// the cooked submeshes to the joint origin. Physics owns constraints in
+/// game.play.physics.joints, separate from the two Body components.
+namespace pe_modeler
+
+pub struct PlaceResult {
+    pub ops:Vec<str>=[]
+    pub bodies_json:str="[]"
+    pub joints_json:str="[]"
+    pub joint_count:u64=0
+    pub notices:Vec<str>=[]
+    pub stamps:str="{}"
+    pub scene_path:str
+    pub scene:str=""
+    pub game:str=""
+    pub script:Option<str>=.None
+    pub drives:Option<str>=.None
+    pub files:Map<str,str>=Map.new<str,str>()
+    pub play:Option<str>=.None
+    pub configs:Option<str>=.None
+}
+
+priv fn place_fields(value:std.json.Value)->Fields {
+    let out=Fields.new()
+    if value is .Object {keys,values} {for i in 0..keys.len() {out.raw(keys[i],values[i].encode())}}
+    out
+}
+
+priv fn place_value(text:str)->std.json.Value fails {pe_plugin.PluginError} {
+    std.json.Value.parse(text) catch {_=>fail pe_plugin.refused("bad_scene","Invalid scene record.","{}")}
+}
+
+priv fn place_child(obj:std.json.Value,name:str)->std.json.Value {
+    if obj.get_view(name) is .Some(v) {v.to_owned()} else {std.json.object().finish()}
+}
+
+priv fn place_vec(obj:std.json.Value,key:str,default:DVec3)->DVec3 fails {pe_plugin.PluginError} {
+    let .Some(value)=obj.get_view(key) else {return default}
+    let xyz=std.json.decode<[f64;3]>(value.encode()) catch {_=>fail pe_plugin.refused("invalid_request","place.$key must be [x, y, z] in metres.","{}")}
+    DVec3.from_array(xyz)
+}
+
+priv fn place_quat(obj:std.json.Value)->kernel.Quat fails {pe_plugin.PluginError} {
+    let .Some(value)=obj.get_view("rotation") else {return kernel.Quat.IDENTITY}
+    let q=std.json.decode<[f64;4]>(value.encode()) catch {_=>fail pe_plugin.refused("bad_scene","Invalid scene rotation.","{}")}
+    kernel.Quat {x:q[0],y:q[1],z:q[2],w:q[3]}.normalize()
+}
+
+priv fn place_group(name:str)->u32 {
+    let hash=pe_codec.digest_bytes(std.json.encode(name))
+    std.num.max(1u32,(hash[0].to_u32()<<24u32)|(hash[1].to_u32()<<16u32)|(hash[2].to_u32()<<8u32)|hash[3].to_u32())
+}
+
+/// Section bits index cooked pieces, not source parts. One part can have
+/// several materials and each group may contain many parts.
+priv fn place_masks(model:kernel.Model,group:[u64],n:u64)->Vec<u32> fails {pe_plugin.PluginError} {
+    if n==1 {return [0xffffffffu32]}
+    let masks=Vec.filled<u32>(n,0)
+    let bit=0u32
+    for i in 0..model.parts.len() {
+        let p=model.parts[i]
+        let materials:Vec<u32>=[]
+        for owner in p.solid.owner {
+            let m=p.paint(owner.to_u64()) ?? 0xffffffffu32
+            if !materials.contains(m) {materials.push(m)}
+        }
+        for _ in materials {
+            if bit>=32 {fail pe_plugin.refused("too_many_pieces","A body can only pick from 32 pieces.","{\"fix\":\"Use fewer materials on moving parts, or fewer jointed parts.\"}")}
+            masks[group[i]]|=1u32<<bit
+            bit+=1
+        }
+    }
+    for i in 0..model.parts.len() {
+        if model.parts[i].reach is .Some(r) && r.run is .Some(run) {masks[group[i]]=masks[group[run.first]]}
+    }
+    move masks
+}
+
+priv fn place_figure(model:kernel.Model,world:[kernel.Affine])->Option<(pe_pcg.Shape,DVec3)> {
+    let .Some(s)=model.skeleton else {return .None}
+    let .Some(bounds)=model.bounds() else {return .None}
+    let size=bounds.size()
+    let root=for i in 0..s.bones.len() {if s.bones[i].parent is .None {break s.bones[i].head}} else {return .None}
+    let radius=|p:DVec3|->f64 {((p-root)*DVec3.new(1.0,0.0,1.0)).length()}
+    let trunk=[radius(b.head)<0.12*size.y && radius(b.tail)<0.12*size.y for b in s.bones]
+    let distances:Vec<f64>=[]
+    for i in 0..model.parts.len() {
+        let .Some(weights)=s.weights.get_view(i) else {continue}
+        let points=model.parts[i].solid.points
+        for k in 0..std.num.min(points.len(),weights.len()) {
+            let share=0.0f32
+            for (bone,value) in weights[k] {if bone.to_u64()<trunk.len() && trunk[bone.to_u64()] {share+=value}}
+            if share>0.5f32 {distances.push(radius(world[i].point(points[k])))}
+        }
+    }
+    distances.sort_by {a,b=>unwrap.f64_total_cmp(a,b)}
+    let span=if distances.is_empty() {kernel.min(size.x,size.z)*0.5} else {distances[distances.len()*9/10]}
+    let r=kernel.clamp(span,0.01,kernel.max(0.01,size.y*0.5))
+    .Some((pe_pcg.Shape.Capsule {radius:r.to_f32(),half_height:kernel.max(size.y*0.5-r,0.0).to_f32()},DVec3.new(root.x,bounds.center().y,root.z)))
+}
+
+priv fn place_hold(j:kernel.Joint,pivot:DVec3,load:[(f64,DVec3)])->Option<(str,f64)> {
+    for key in ["motorSpeed","maxTorque","maxForce","spring"] {if j.physics.contains(key) {return .None}}
+    let kilograms=0.0
+    let torque=0.0
+    let push=0.0
+    let height=0.0
+    for (mass,center) in load {
+        let r=center-pivot
+        let arm=r-j.axis*DVec3.dot(r,j.axis)
+        kilograms+=mass
+        torque+=mass*9.81*arm.length()
+        push+=DVec3.dot(DVec3.cross(r,DVec3.Y*(-9.81*mass)),j.axis)
+        height+=mass*arm.y
+    }
+    let stopped=|force:f64,close:f64|->bool {
+        if j.limits is .Some(l) {if force>0.0 {l[1]<close} else {l[0]> -close}} else {false}
+    }
+    if j.kind==.Slider {
+        let force= -kilograms*9.81*j.axis.y
+        if std.f64.abs(force)<0.02*kilograms*9.81 {return .Some(("maxForce",kilograms*9.81*0.3))}
+        if !stopped(force,0.001) {return .Some(("maxForce",std.f64.abs(force)*1.5))}
+    }
+    if j.kind==.Hinge {
+        torque*=std.f64.sqrt(kernel.max(0.0,1.0-j.axis.y*j.axis.y))
+        let moves=if std.f64.abs(push)>0.03*torque {!stopped(push,0.02)} else {height>0.0}
+        if torque>0.001 && moves {return .Some(("maxTorque",torque*1.5))}
+    }
+    if j.kind==.Screw {return .Some(("maxTorque",kernel.max(0.05,kilograms*9.81*0.03)))}
+    .None
+}
+
+priv fn place_joint(key:str,a:str,b:str,anchor:DVec3,kind:Fields)->str {
+    let out=Fields.new()
+    out.put("id",key);out.put("a",a);out.put("b",b)
+    out.put("anchorA",[0.0f64;3]);out.put("anchorB",tidy3(anchor))
+    out.raw("kind",kind.text())
+    out.text()
+}
+
+priv fn place_joint_kind(j:kernel.Joint,pivot:DVec3,load:[(f64,DVec3)],mut row:Fields)->Fields {
+    let kind=Fields.new()
+    let axis=tidy3(j.axis)
+    kind.put("axisB",axis)
+    if j.kind!=.Slider {kind.put("axisA",axis)}
+    kind.put("type",if j.kind==.Ball {"coneTwist"} else if j.kind==.Slider {"slider"} else {"hinge"})
+    if j.kind==.Ball {
+        let angle=if j.limits is .Some(l) {std.f64.abs(l[1])} else {kernel.PI}
+        kind.put("swing",kernel.clamp(angle,0.01,3.141592))
+    } else if j.kind==.Screw {
+        let l=j.limits ?? [-3.0,3.0]
+        kind.put("limits",[kernel.clamp(l[0],-3.0,3.0),kernel.clamp(l[1],-3.0,3.0)])
+    } else if j.kind!=.Spin && j.limits is .Some(l) {
+        kind.put("limits",[std.f64.trunc(l[0]*1.0e6)/1.0e6,std.f64.trunc(l[1]*1.0e6)/1.0e6])
+    }
+    if place_hold(j,pivot,load) is .Some((field,limit)) {
+        kind.put(field,tidy(limit))
+        let unit=if field=="maxForce" {"N"} else {"N m"}
+        row.put("holds","${tidy(limit)} $unit")
+    }
+    if j.follows is .Some(_) {
+        let effort=0.0
+        for (mass,center) in load {
+            let r=center-pivot
+            let arm=r-j.axis*DVec3.dot(r,j.axis)
+            effort+=mass*(if j.kind==.Slider {1.0} else {kernel.max(arm.length(),0.05)})
+        }
+        kind.put(if j.kind==.Slider {"maxForce"} else {"maxTorque"},tidy(effort*9.81*50.0))
+        if j.limits is .Some(l) && (j.kind==.Hinge || j.kind==.Slider) {
+            let span=l[1]-l[0]
+            let extra=span*0.02+0.002
+            if j.kind==.Hinge {extra=kernel.min(extra,kernel.max((kernel.TAU-0.001-span)*0.5,0.0))}
+            kind.put("limits",[tidy(l[0]-extra),tidy(l[1]+extra)])
+        }
+    }
+    for i in 0..j.physics.len() {kind.raw(j.physics.keys_view()[i],j.physics.values_view()[i].encode())}
+    move kind
+}
+
+
+/// Remember the fields generated by the recipe, so hand-edited friction,
+/// mass, lights or texture overrides survive subsequent builds.
+/// Physics is stored as f32. Round-tripping project.inspect widens each
+/// value into a JSON f64, so the spelling of an untouched anchor or limit
+/// can change. Compare in the same precision as the actual joint.
+priv fn place_joint_value(v:std.json.Value)->str {
+    if v is .Number {value} {
+        if (try std.num.parse_f64(value.text)) is .Ok(n) {return pe_codec.fmt_f32_shortest(n.to_f32())}
+    }
+    if v is .List {items} {
+        let text=[place_joint_value(items[i]) for i in 0..items.len()]
+        return "[${std.text.join(text,",")}]"
+    }
+    v.encode()
+}
+
+priv fn place_stamps(value:std.json.Value,physics:bool=false)->str {
+    let out=Fields.new()
+    if value is .Object {keys,values} {
+        for i in 0..keys.len() {
+            if keys[i]!="shape" && values[i] is .Object {..} {out.raw(keys[i],place_stamps(values[i],physics))}
+            else {out.put(keys[i],pe_codec.digest_str(if physics {place_joint_value(values[i])} else {values[i].encode()}))}
+        }
+    }
+    out.text()
+}
+
+priv fn place_merge(live:std.json.Value,old:std.json.Value,next:std.json.Value,physics:bool=false)->str {
+    let out=place_fields(next)
+    if live is .Object {keys,values} {
+        for i in 0..keys.len() {
+            let key=keys[i];let value=values[i]
+            if old.get_view(key) is .Some(prev) {
+                if prev is .Str {value:hash} && (pe_codec.digest_str(value.encode())==hash || (physics && pe_codec.digest_str(place_joint_value(value))==hash)) {continue}
+                if prev is .Object {..} && next.get_view(key) is .Some(n) && n is .Object {..} {
+                    out.raw(key,place_merge(value,prev,n,physics))
+                    continue
+                }
+            } else if next.get_view(key) is .Some(_) {continue}
+            out.raw(key,value.encode())
+        }
+    }
+    out.text()
+}
+
+priv struct StandProject {
+    id:str
+    label:str
+    old:std.json.Value
+    entries:Map<str,std.json.Value>
+    next:Map<str,str>
+    names:Vec<str>
+    requested:std.json.Value
+    stamps:Fields
+    bare:bool=true
+}
+
+priv fn placed_component(s:StandProject,key:str,component:str)->std.json.Value {
+    if s.entries.get_view(key) is .Some(old) {return place_child(place_child(old,"components"),component)}
+    std.json.object().finish()
+}
+
+priv fn StandProject.put(mut s:StandProject,key:str,wanted:Fields,mut ops:Vec<str>,parent:Option<str>=.None) fails {pe_plugin.PluginError} {
+    let prev=place_child(s.old,key)
+    let values=place_value(wanted.text())?
+    let stamp=place_stamps(values)
+    let row=Fields.new()
+    let components=Fields.new()
+    if s.entries.get_view(key) is .Some(existing) {
+        let prior=place_child(existing,"components")
+        let visual=place_child(prior,"Visual")
+        if text_arg(visual,"asset")!=.Some(s.id.clone()) && !(key.ends_with(".slide") && s.old.get_view(key) is .Some(_)) {
+            let detail=Fields.new()
+            detail.put("entity",key)
+            let i=1u64
+            while s.entries.contains("${s.label}_$i") {i+=1}
+            detail.put("free","${s.label}_$i")
+            fail pe_plugin.refused("name_taken","The scene has another `$key`, which does not show `${s.id}`. Placing would replace it.",detail.text())
+        }
+        row=place_fields(existing)
+        components=place_fields(prior)
+        if parent is .Some(up) {
+            row.put("parent",up)
+            if prior.get_view("Body") is .Some(_) {
+                let _=components.rows.remove("Body")
+                let op=Fields.new()
+                op.put("op","component.remove");op.put("entity",key);op.put("component","Body");ops.push(op.text())
+            }
+        } else if text_arg(existing,"parent")==.Some(s.label.clone()) && key!=s.label {
+            let _=row.rows.remove("parent")
+            if place_fields(place_child(prior,"Driver")).is_empty() {
+                let _=components.rows.remove("Driver")
+                let op=Fields.new()
+                op.put("op","component.remove");op.put("entity",key);op.put("component","Driver");ops.push(op.text())
+            }
+        }
+        if parent!=text_arg(existing,"parent") && (parent is .Some(_) || text_arg(existing,"parent")==.Some(s.label.clone())) {
+            let op=Fields.new()
+            op.put("op","reparent");op.put("entity",key);op.put("parent",parent);ops.push(op.text())
+        }
+        for (kind,text) in move wanted.rows.entries_cloned() {
+            let candidate=place_value(text)?
+            let now=place_child(prior,kind)
+            let updated=if kind=="Transform" {text.clone()} else {place_merge(now,place_child(prev,kind),candidate)}
+            if (kind=="Body" && s.requested.get_view("fixed") is .Some(_)) || (kind=="Visual" && s.requested.get_view("clip") is .Some(_)) {
+                let forced=place_fields(place_value(updated)?)
+                let name=if kind=="Body" {"kind"} else {"clip"}
+                if candidate.get_view(name) is .Some(v) {forced.raw(name,v.encode())} else {let _=forced.rows.remove(name)}
+                updated=forced.text()
+            }
+            components.raw(kind,updated)
+            let op=Fields.new()
+            op.put("op","component.set");op.put("entity",key);op.put("component",kind);op.raw("value",updated)
+            ops.push(op.text())
+        }
+    } else {
+        row.put("id",key);row.put("name",key);row.raw("tags","[]")
+        components=wanted.clone()
+        let op=Fields.new()
+        op.put("op","create");op.put("id",key);op.raw("components",components.text())
+        if parent is .Some(up) {row.put("parent",up);op.put("parent",up)}
+        ops.push(op.text())
+        s.names.push(key.clone())
+    }
+    s.stamps.raw(key,stamp)
+    row.raw("components",components.text())
+    s.next.insert(key.clone(),row.text())
+}
+
+priv fn place_camera(model:kernel.Model,name:str,at:DVec3,rotation:kernel.Quat)->str {
+    let .Some(bounds)=model.bounds() else {return ""}
+    let target=at+rotation.vec(bounds.center())
+    let (sa,ca)=pe_math.libm_sin_cos(kernel.radians(38.0))
+    let (se,ce)=pe_math.libm_sin_cos(kernel.radians(24.0))
+    let (s,_)=pe_math.libm_sin_cos(kernel.radians(20.0))
+    let away=kernel.max(0.1,1.05*bounds.size().length()*0.5/s)
+    let eye=target+rotation.vec(DVec3.new(sa*ce,se,-ca*ce))*away
+    let fields=Fields.new()
+    let ops:Vec<str>=[]
+    for key in ["translation","target","fov"] {
+        let op=Fields.new()
+        op.put("op","set");op.put("entity",name);op.put("field",key)
+        op.put("component",if key=="translation" {"Transform"} else {"Camera"})
+        if key=="fov" {op.put("value",40.0f64)} else {op.put("value",tidy3(if key=="target" {target} else {eye}))}
+        ops.push(op.text())
+    }
+    fields.raw("ops","[${std.text.join(ops,",")}]")
+    fields.text()
+}
+
+priv fn place_game(mut result:PlaceResult,game:std.json.Value,mut project:StandProject,model:kernel.Model,at:DVec3,rotation:kernel.Quat,joints:[str],stale:[str]) fails {pe_plugin.PluginError} {
+    let root=place_fields(game)
+    if result.configs is .Some(configs) {root.raw("pluginConfigs",configs)}
+    let play=if result.play is .Some(settings) {place_value(settings)?} else {place_child(game,"play")}
+    let physics=place_child(play,"physics")
+    let label=project.label
+    let merged:Vec<str>=[]
+    let mine=Map.new<str,std.json.Value>()
+    let names=Map.new<str,bool>()
+    for raw in joints {names.insert(text_arg(place_value(raw)?,"id") ?? "",true)}
+    let old_joints=place_child(project.old,"joints")
+    let changed=false
+    if physics.get_view("joints") is .Some(.List {items}) {
+        for i in 0..items.len() {
+            let current=items[i]
+            let key=text_arg(current,"id") ?? ""
+            let a=text_arg(current,"a") ?? ""
+            let b=text_arg(current,"b") ?? ""
+            if is_listed(stale,a) || is_listed(stale,b) {changed=true;continue}
+            if old_joints.get_view(key) is .Some(_) && a==key {mine.insert(key,current.clone());changed=true;continue}
+            if names.contains(key) {fail pe_plugin.refused("joint_name_taken","The scene has another joint `$key`, between $a and $b.","{}")}
+            merged.push(current.encode())
+        }
+    }
+    let wanted=Fields.new()
+    let actual:Vec<str>=[]
+    for raw in joints {
+        let value=place_value(raw)?
+        let key=text_arg(value,"id") ?? ""
+        wanted.raw(key,place_stamps(value,true))
+        if mine.get_view(key) is .Some(now) {
+            actual.push(place_merge(now,place_child(old_joints,key),value,true))
+        } else if old_joints.get_view(key) is .Some(_) && project.entries.contains(key) {
+            result.notices.push("The joint `$key` was taken out of the scene, so it stays out.")
+        } else {actual.push(raw.clone())}
+    }
+    project.stamps.raw("joints",wanted.text())
+    result.joint_count=actual.len()
+    result.joints_json="[${std.text.join(actual,",")}]"
+    for raw in actual {merged.push(raw.clone())}
+    if changed || !actual.is_empty() || result.play is .Some(_) {
+        let settings=place_fields(physics)
+        settings.raw("joints","[${std.text.join(merged,",")}]")
+        let next=place_fields(play);next.raw("physics",settings.text())
+        let op=Fields.new()
+        op.put("op","game.set");op.put("field","play");op.raw("value",next.text())
+        result.ops.push(op.text())
+        root.raw("play",next.text())
+    }
+    let environment=place_child(game,"environment")
+    let sky=place_child(environment,"sky")
+    let probes=environment.get_view("reflectionProbes") is .Some(.List {items}) && items.len()>0u64
+    if !project.entries.contains(label) && !probes && text_arg(sky,"asset") is .None
+        && model.materials.any({m=>kernel.preview.metallic(m)}) && model.bounds() is .Some(bounds) {
+        let rows="[${material_probe(label,bounds,at)}]"
+        let op=Fields.new()
+        op.put("op","game.set");op.put("field","environment.reflectionProbes");op.raw("value",rows)
+        if project.bare {
+            let set=place_fields(environment);set.raw("reflectionProbes",rows)
+            root.raw("environment",set.text())
+            result.ops.push(op.text())
+            result.notices.push("The scene had nothing for metal to reflect, so a reflection probe `$label` now surrounds the model.")
+        } else {result.notices.push("The scene has no reflection probe. To add one, send this to `scene.patch`: ${op.text()}")}
+    }
+    for key in project.names {
+        let camera=placed_component(project,key,"Camera")
+        if camera.get_view("fov") is .None {continue}
+        let pos=place_vec(placed_component(project,key,"Transform"),"translation",DVec3.ZERO)?
+        if pos==DVec3.new(0.0,8.0,16.0) && place_vec(camera,"target",DVec3.ZERO)?==DVec3.Y {
+            let patch=place_camera(model,key,at,rotation)
+            result.notices.push("The scene's camera still stands where a new project puts it. To see `$label`, send this to `scene.patch`: $patch")
+        }
+        break
+    }
+    if root.text()!=place_fields(game).text() {result.game=root.text()}
+}
+
+
+pub fn build_placement(
+    mut ctx:pe_plugin.AuthorCtx,id:str,model:kernel.Model,record:Record,fits:[Vec<FitRow>],
+    request:std.json.Value,previous:std.json.Value,
+)->PlaceResult fails {pe_plugin.PluginError} {
+    let .Object {keys,..}=request else {fail pe_plugin.refused("invalid_request","place must be an object.","{}")}
+    let allowed:[str;6]=["as","at","turn","fixed","drive","clip"]
+    for i in 0..keys.len() {if !is_listed(allowed,keys[i]) {fail explained(unknown("place_field",keys[i],allowed))}}
+    let name=text_arg(request,"as") ?? id.clone()
+    if !pe_plugin.valid_id(name) || (request.get_view("as") is .Some(_) && text_arg(request,"as") is .None) {
+        fail pe_plugin.refused("invalid_request","place.as must be a valid entity name.","{}")
+    }
+    let game=place_value(ctx.record("game.json")? ?? "{}")?
+    let scene_name=text_arg(game,"scene") ?? "main"
+    let path="scenes/${scene_name}.scene.json"
+    let scene=place_value(ctx.record(path)? ?? "{\"entities\":[]}")?
+    let result=PlaceResult {scene_path:path}
+    let prior=place_child(previous,name)
+    let project=StandProject {id:id.clone(),label:name.clone(),old:prior,entries:Map.new(),next:Map.new(),names:[],requested:request.clone(),stamps:Fields.new()}
+    if scene.get_view("entities") is .Some(.List {items}) {
+        for i in 0..items.len() {
+            let e=items[i]
+            let key=text_arg(e,"id") ?? ""
+            let components=place_child(e,"components")
+            if components.get_view("Camera") is .None {project.bare=false}
+            project.entries.insert(key.clone(),e.clone())
+            project.names.push(key)
+        }
+    }
+    let start=placed_component(project,name,"Transform")
+    let previous_visual=placed_component(project,name,"Visual")
+    let prior_body=placed_component(project,name,"Body")
+    let original=place_quat(start)?
+    let before=place_vec(start,"translation",DVec3.ZERO)?+original.vec(place_vec(previous_visual,"translation",DVec3.ZERO)?)
+    let at=place_vec(request,"at",before)?
+    let rotation=if request.get_view("turn") is .Some(turn) {
+        let .Some(angle)=turn.as_f64() else {fail pe_plugin.refused("invalid_request","place.turn must be degrees about the vertical axis.","{}")}
+        kernel.Quat.from_axis_angle(DVec3.Y,kernel.radians(angle))
+    } else {original}
+    if request.get_view("fixed") is .Some(f) && !(f is .Bool {..}) {fail pe_plugin.refused("invalid_request","place.fixed must be true or false.","{}")}
+    let driving=was_driving(project,name)
+    let drive=if request.get_view("drive") is .Some(v) {
+        match v {
+            .Bool {value}=>value
+            .Object {..}=>true
+            _=>fail pe_plugin.refused("invalid_request","place.drive must be true, false or settings.","{}")
+        }
+    } else {driving && !bool_arg(request,"fixed",false)}
+    let fixed=bool_arg(request,"fixed",!drive && (driving || text_arg(prior_body,"kind")!=.Some("dynamic")))
+    if drive && fixed {fail pe_plugin.refused("invalid_request","A model that drives cannot be fixed.","{}")}
+    let group=model.bodies()
+    let groups:Vec<Vec<u64>>=[]
+    let leads:Vec<u64>=[]
+    let base=group.len()
+    for i in 0..group.len() {
+        if group[i]==groups.len() {
+            leads.push(i)
+            groups.push([])
+            if base==group.len() && model.parts[i].joint is .None && model.parts[i].reach is .None {base=group[i]}
+        }
+        groups[group[i]].push(i)
+    }
+    let count=groups.len()
+    if count==0 {fail pe_plugin.refused("empty_model","The model has no parts.","{}")}
+    let masks=place_masks(model,group,count)?
+    let clip:Option<str>=.None
+    if request.get_view("clip") is .Some(value) && !(value is .Bool {..}) {
+        if count>1 {fail pe_plugin.refused("clip_needs_one_body","This model has joints that move its parts, so it cannot play a clip as well.","{}")}
+        let .Str {value:given}=value else {fail pe_plugin.refused("invalid_request","place.clip must be a clip name or false.","{}")}
+        let names=[c.name.clone() for c in model.clips]
+        if !names.contains(given) {fail explained(unknown("clip",given,names))}
+        clip=.Some(given.clone())
+    } else if bool_arg(request,"clip",true) && count==1 && !model.clips.is_empty() {
+        if request.get_view("clip") is .None && text_arg(previous_visual,"clip") is .Some(current)
+            && model.clips.any({c=>c.name==current}) {clip=.Some(current)}
+        else {clip=.Some(model.clips[0].name.clone())}
+    }
+    let world=model.rest()
+    let gear=running_gear(model,leads,group,base,world,drive)?
+    if drive && place_vec(start,"scale",DVec3.ONE)?!=DVec3.ONE {fail pe_plugin.refused("invalid_request","A model that drives needs its true size. Set the scale of `$name` to 1.","{}")}
+    let figure:Option<(pe_pcg.Shape,DVec3)>=if count==1 && request.get_view("fixed") is .None {place_figure(model,world)} else {.None}
+    let names:Vec<str>=[]
+    let origins:Vec<DVec3>=[]
+    let mass:Vec<f64>=[]
+    let centers:Vec<DVec3>=[]
+    for g in 0..count {
+        let lead=leads[g]
+        let key=if g==base || count==1 {name.clone()} else {"$name.${model.parts[lead].name}"}
+        names.push(move key)
+        let origin=if figure is .Some((_,center)) {center} else if g==base {DVec3.ZERO} else {world[lead].translation}
+        origins.push(origin)
+        mass.push(0.0);centers.push(DVec3.ZERO)
+    }
+    let carried:Vec<Vec<u64>>=[Vec.new<u64>() for _ in 0..count]
+    for i in 0..group.len() {
+        if model.parts[i].reach is .Some(r) && r.run is .Some(run) && run.piece>0 {continue}
+        let g=group[i]
+        for _ in 0..count {
+            if !reached_by(model,leads,g) {break}
+            let .Some(up)=model.parts[leads[g]].parent else {break}
+            g=group[up]
+        }
+        if gear.rides[g] {g=base}
+        let kg=kernel.kilograms(model,i)
+        carried[g].push(i)
+        mass[g]+=kg
+        centers[g]=centers[g]+(world[i].translation+kernel.centre_of_mass(model.parts[i].solid))*kg
+    }
+    for g in 0..count {
+        if gear.rides[g] || reached_by(model,leads,g) {centers[g]=origins[g];continue}
+        centers[g]=if mass[g]>0.0 {centers[g]/mass[g]} else {origins[g]}
+        mass[g]=kernel.clamp(mass[g],0.05,50000.0)
+    }
+    let collision_group=place_group(name)
+    let bodies:Vec<str>=[]
+    let joints:Vec<str>=[]
+    let screws:Vec<str>=[]
+    let first_screw=""
+    let order:Vec<u64>=[]
+    if drive {order.push(base)}
+    for g in 0..count {if !drive || g!=base {order.push(g)}}
+    for g in order {
+        let key=names[g]
+        let lead=leads[g]
+        let part=model.parts[lead]
+        let origin=origins[g]
+        if part.reach is .Some(reach) && part.parent is .Some(up) {
+            let near=group[up]
+            let shown=if reach.run is .Some(run) {world[run.first].translation} else {origin}
+            let transform=Fields.new()
+            transform.put("translation",tidy3(origin-origins[near]))
+            transform.put("rotation",[0.0f64,0.0,0.0,1.0]);transform.put("scale",[1.0f64;3])
+            let visual=Fields.new()
+            visual.put("asset",id);visual.put("kind","model")
+            visual.put("translation",tidy3(-shown));visual.put("sectionMask",masks[g])
+            let components=Fields.new()
+            components.raw("Transform",transform.text());components.raw("Visual",visual.text())
+            components.raw("Driver",placed_component(project,key,"Driver").encode())
+            project.put(key,components,mut result.ops,.Some(names[near].clone()))?
+            if reach.run is .Some(run) && run.piece>0 {continue}
+            let row=Fields.new()
+            row.put("id",key);row.put("kind","follows its two ends, moved by the script")
+            row.put("parts",[model.parts[i].name.clone() for i in groups[g]])
+            if reach.run is .Some(run) {row.put("pieces",run.count)}
+            bodies.push(row.text())
+            continue
+        }
+        if gear.rides[g] {
+            let transform=Fields.new()
+            transform.put("translation",tidy3(origin))
+            transform.put("rotation",[0.0f64,0.0,0.0,1.0]);transform.put("scale",[1.0f64;3])
+            let visual=Fields.new()
+            visual.put("asset",id);visual.put("kind","model")
+            visual.put("translation",tidy3(-origin));visual.put("sectionMask",masks[g])
+            let components=Fields.new()
+            components.raw("Transform",transform.text());components.raw("Visual",visual.text())
+            components.raw("Driver",placed_component(project,key,"Driver").encode())
+            project.put(key,components,mut result.ops,.Some(name.clone()))?
+            let row=Fields.new()
+            row.put("id",key);row.put("kind","child of the body, moved by the script")
+            row.put("parts",[model.parts[i].name.clone() for i in groups[g]])
+            if part.joint is .Some(_) {row.put("joint",joint_words(record.parts[lead]))}
+            bodies.push(row.text())
+            continue
+        }
+        let still=g==base && fixed && figure is .None
+        let kind=if figure is .Some(_) {"kinematic"} else if still {"static"} else {"dynamic"}
+        let shape=if figure is .Some((body,_)) {body.clone_shape()} else {body_geometry(model,groups[g].view_of(),fits,world,origin,still,mut result.notices)?}
+        let row=Fields.new()
+        row.put("id",key);row.put("kind",kind);row.put("shape",body_label(shape))
+        let parts=[model.parts[i].name.clone() for i in groups[g]]
+        row.put("parts",parts)
+        let transform=Fields.new()
+        transform.put("translation",tidy3(at+rotation.vec(origin)))
+        transform.put("rotation",tidy_quat(rotation))
+        transform.put("scale",[1.0f64;3])
+        let body=Fields.new()
+        body.put("kind",kind);body.raw("shape",shape.to_json().encode())
+        if count>1 {body.put("group",collision_group)}
+        if !still {
+            row.put("kilograms",kernel.round(mass[g]*100.0)/100.0)
+            row.put("weighs",kernel.told_weights(model,carried[g].view_of()))
+            if figure is .Some(_) {body.put("ccd",true)} else {
+                let threaded=part.joint is .Some(j) && j.kind==.Screw
+                body.put("mass",if threaded {tidy(mass[g]*0.8)} else {kernel.round(mass[g]*1000.0)/1000.0})
+                body.put("centerOfMass",tidy3(centers[g]-origin))
+                let damping:f64=match part.joint {
+                    .Some(j)=>match j.kind {.Ball|.Hinge=>1.0,.Spin|.Screw=>0.05,_=>0.0}
+                    .None=>0.0
+                }
+                body.put("angularDamping",damping)
+                if part.joint is .Some(j) && j.kind==.Slider {body.put("linearDamping",1.0f64)}
+            }
+        }
+        let visual=Fields.new()
+        visual.put("asset",id);visual.put("kind","model")
+        if origin!=DVec3.ZERO {visual.put("translation",tidy3(-origin))}
+        if count>1 {visual.put("sectionMask",masks[g])}
+        if clip is .Some(chosen) {
+            visual.put("clip",chosen);row.put("clip",chosen)
+            for c in model.clips {if c.name==chosen {visual.put("looping",c.looping)}}
+        }
+        if part.joint is .Some(j) {
+            let parent=if part.parent is .Some(p) {group[p]} else {base}
+            if parent<count && parent!=g {
+                let load:Vec<(f64,DVec3)>=[]
+                for other in 0..count {
+                    let current=other
+                    for _ in 0..count {
+                        if current==g {load.push((mass[other],centers[other]));break}
+                        let .Some(up)=model.parts[leads[current]].parent else {break}
+                        current=group[up]
+                    }
+                }
+                let limits=place_joint_kind(j,origin,load,mut row)
+                row.put("joint",joint_words(record.parts[lead]))
+                let anchor=origin-origins[parent]
+                if j.kind==.Screw {
+                    let slide="$key.slide"
+                    let intermediate=Fields.new()
+                    intermediate.raw("Transform",transform.text())
+                    let rider=Fields.new()
+                    rider.put("kind","dynamic");rider.put("mass",tidy(mass[g]*0.2))
+                    rider.put("group",collision_group)
+                    rider.raw("shape","{\"type\":\"sphere\",\"radius\":0.01}")
+                    intermediate.raw("Body",rider.text())
+                    project.put(slide,intermediate,mut result.ops)?
+                    joints.push(place_joint(key,key,slide,DVec3.ZERO,limits))
+                    let translation=Fields.new()
+                    translation.put("type","slider");translation.put("axisB",tidy3(j.axis))
+                    let held=0.0
+                    for (kg,_) in load {held+=kg}
+                    translation.put("maxForce",tidy(100.0*9.81*held+100.0))
+                    joints.push(place_joint(slide,slide,names[parent],anchor,translation))
+                    if screws.is_empty() {first_screw=key.clone()}
+                    let ends=j.limits ?? [-3.0,3.0]
+                    let lo=std.f64.trunc(ends[0]*1.0e6)/1.0e6
+                    let hi=std.f64.trunc(ends[1]*1.0e6)/1.0e6
+                    screws.push("Screw { id: ${std.json.encode(key)}, slide: ${std.json.encode(slide)}, climb: ${tidy(j.climb(1.0))}, limits: [$lo, $hi] }")
+                } else {joints.push(place_joint(key,key,names[parent],anchor,limits))}
+            } else {result.notices.push("`${part.name}` has a joint but nothing to hold it, so it is a free body. Give it a parent.")}
+        }
+        let components=Fields.new()
+        components.raw("Transform",transform.text())
+        components.raw("Body",body.text())
+        components.raw("Visual",visual.text())
+        project.put(key,components,mut result.ops)?
+        bodies.push(row.text())
+    }
+    if !screws.is_empty() {
+        let table=std.text.join(screws,",\n        ")
+        result.script=.Some(SCREW_SCRIPT.replace("// SCREW_TABLE",table).replace("ID_EXAMPLE",first_screw))
+        result.notices.push("Each screw has a hinge and an invisible carriage with a slider. Install `script` with script.set, or call its `turn_screws` from step, so `$first_screw` moves along as it turns.")
+    }
+    if drive {
+        let taken:Option<str>=.None
+        for key in project.names {
+            if key==name || !was_driving(project,key) {continue}
+            let other=place_child(place_child(car_binding(project,key),"params"),"tune")
+            if bool_arg(other,"player",true) {taken=.Some(key.clone());break}
+        }
+        let old_tune=place_child(place_child(car_binding(project,name),"params"),"tune")
+        let tune=drive_tune(request,old_tune,taken is .None)?
+        let car=car_settings(model,leads,gear,names,mass,centers,world,joints,f64_arg(tune,"bounce",1.6))?
+        drive_park(mut ctx,mut project,mut result,game,car,tune,taken)?
+    } else if driving {drive_leave(mut project,mut result)?}
+    let following=linkage_motion(model,group,names,joints,mut result.notices)?
+    place_mover(mut ctx,mut project,mut result,game,names,base,"linkage",LINKAGE_SCRIPT,LINKAGE_BEHAVIOR,following)?
+    let links=reach_motion(model,group,leads,names,origins,world,gear.rides,base)
+    place_mover(mut ctx,mut project,mut result,game,names,base,"reach",REACH_SCRIPT,REACH_BEHAVIOR,links)?
+    let stale:Vec<str>=[]
+    let entities:Vec<str>=[]
+    for key in project.names {
+        if project.next.get_view(key) is .Some(new) {entities.push(new.to_owned());continue}
+        let .Some(original)=project.entries.get_view(key) else {continue}
+        if (key==name || key.starts_with("$name.")) && (text_arg(placed_component(project,key,"Visual"),"asset")==.Some(id.clone()) || (key.ends_with(".slide") && project.old.get_view(key) is .Some(_))) {
+            let op=Fields.new()
+            op.put("op","remove");op.put("entity",key)
+            result.ops.push(op.text())
+            stale.push(key.clone())
+        } else {entities.push(original.encode())}
+    }
+    place_game(mut result,game,mut project,model,at,rotation,joints,stale)?
+    let stamps=place_fields(previous)
+    stamps.raw(name,project.stamps.text())
+    result.stamps=stamps.text()
+    let next=place_fields(scene)
+    next.put("scene",scene_name)
+    if scene.get_view("schema") is .None {next.put("schema",1u32)}
+    next.raw("entities","[${std.text.join(entities,",")}]")
+    result.scene=next.text()
+    result.bodies_json="[${std.text.join(bodies,",")}]"
+    move result
+}
+
+pub fn apply_placement_to_scene(mut ctx:pe_plugin.AuthorCtx,placed:PlaceResult) {
+    for i in 0..placed.files.len() {ctx.write(placed.files.keys_view()[i],placed.files.values_view()[i])}
+    ctx.write(placed.scene_path,placed.scene)
+    if !placed.game.is_empty() {ctx.write("game.json",placed.game)}
+}

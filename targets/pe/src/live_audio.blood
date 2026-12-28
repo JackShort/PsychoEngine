@@ -1,0 +1,200 @@
+/// A control attachment can temporarily change the monitored game mix. The
+/// payload is consumed inside the private host directory and never published.
+namespace pe
+
+priv fn live_hex(text: str) -> bool {
+    let bytes: [u8] = text
+    for i in 0u64..bytes.len() {
+        let ch = bytes[i]
+        if !((ch >= 48u8 && ch <= 57u8) || (ch >= 97u8 && ch <= 102u8)) { return false }
+    }
+    true
+}
+
+priv fn live_audio_dir(rec: LiveGameDiskRecord) -> Result<str,engine.EngineFault> {
+    let .Some((dir,base)) = engine.rsplit_once_byte(rec.socket,47u8) else {
+        return .Err(live_bad("invalid live socket path"))
+    }
+    if base != "game" || !dir.starts_with("/tmp/pe-live-") || dir.len() != 77u64 || !live_hex(dir[13u64..77u64]) {
+        return .Err(live_bad("invalid live socket path"))
+    }
+    .Ok(move dir)
+}
+
+priv fn live_pcm(rec: LiveGameDiskRecord,mut out: std.json.Value) -> Result<Vec<u8>,engine.EngineFault> needs { std.sys.Fs } {
+    if cli_remove_member(mut out,"pcmFile") is .Some(.Str { value: file }) {
+        if !file.starts_with("pcm_") || file.len() != 36u64 || !live_hex(file[4u64..36u64]) {
+            return .Err(live_bad("invalid PCM capture name"))
+        }
+        let .Some(.Str { value: sha }) = cli_remove_member(mut out,"pcmSha256") else { return .Err(live_bad("missing live PCM checksum")) }
+        let dir = live_audio_dir(rec)?
+        let raw = std.sys.Fs.read("${dir}/${file}") catch { _ => return .Err(live_bad("missing live PCM")) }
+        if pe_codec.sha256(raw.view_of()) != sha { return .Err(live_bad("live PCM checksum mismatch")) }
+        return .Ok(move raw)
+    }
+    // An editor already running at the time of the upgrade returns inline PCM.
+    let .Some(.Str {value: pcm}) = cli_remove_member(mut out,"pcm") else { return .Err(live_bad("missing live PCM")) }
+    let raw = pe_codec.base64_decode(pcm) catch { _ => return .Err(live_bad("invalid live PCM")) }
+    .Ok(move raw)
+}
+
+priv fn live_audio_request(
+    svc: engine.EngineService, rec: LiveGameDiskRecord, args: std.json.Value, mut q: std.json.Value,
+) -> Result<Option<(str,Vec<u8>)>,engine.EngineFault> needs { std.sys.Fs, std.sys.Random } {
+    let action = engine.j_req_str(args,"action")?
+    if action != "preview" && args.get_view("sampleBindings") is .Some(_) {
+        return .Err(live_bad("sampleBindings requires a graph preview"))
+    }
+    cli_set_member(mut q,"action",cli_text(action))
+    match action {
+        "preview" => {
+            let preview = "aud_${engine.short_digest(new_random_hex()?,32u64)}"
+            let (info,raw) = engine.live_audition_candidate(svc,live_build_root(svc),rec.revision,args,preview)?
+            cli_set_member(mut q,"candidate",move info)
+            let dir = live_audio_dir(rec)?
+            return .Ok(.Some(("${dir}/${preview}",move raw)))
+        }
+        "restore" => cli_set_member(mut q,"preview",cli_text(engine.check_id(engine.j_req_str(args,"preview")?)?))
+        "play" => {
+            let spec = args.clone()
+            if engine.j_opt_str(args,"cue") is .Some(cue) {
+                if args.get_view("events") is .Some(_) { return .Err(live_bad("choose cue or events")) }
+                let row = std.json.object()
+                row.push("cue",cli_text(cue))
+                let list = Vec.new<std.json.Value>()
+                list.push(row.finish())
+                cli_set_member(mut spec,"events",cli_list_value(move list))
+            }
+            let events = engine.live_audio_events(spec,engine.LIVE_AUDIO_FRAMES)?
+            if events is .List { items } && items.len() == 0u64 { return .Err(live_bad("choose cue or events")) }
+            cli_set_member(mut q,"events",move events)
+        }
+        _ => return .Err(live_bad("choose preview, play or restore"))
+    }
+    .Ok(.None)
+}
+
+priv fn live_audio_artifact(
+    mut svc: engine.EngineService, rec: LiveGameDiskRecord,
+    mime: str, data: [u8], metadata: std.json.Value,
+) -> Result<std.json.Value,engine.EngineFault> {
+    let desc = svc.retain_evidence(rec.revision,mime,data,live_encoded(metadata))?
+    engine.parse_json_obj(desc.to_json())
+}
+
+priv fn live_save_audio(
+    mut svc: engine.EngineService, home: str, rec: LiveGameDiskRecord, mut out: std.json.Value,
+) -> Result<(),engine.EngineFault> needs { std.sys.Fs, std.sys.Clock } {
+    let rate = engine.j_opt_u64(out,"sampleRate",0u64)?
+    let n = engine.j_opt_u64(out,"frames",0u64)?
+    if rate < 8000u64 || rate > 192000u64 { return .Err(live_bad("unsupported capture sample rate")) }
+    if n == 0u64 || n > engine.LIVE_AUDIO_FRAMES { return .Err(live_bad("missing or oversized PCM capture")) }
+    let raw = live_pcm(rec,mut out)?
+    if raw.len() != n*8u64 { return .Err(live_bad("incomplete live PCM")) }
+    if engine.live_sample_range(live_field(out,"range"))? != n { return .Err(live_bad("capture interval mismatch")) }
+    let mix = engine.measure_live_mix(home,raw.view_of(),rate.to_u32(),true)?
+    let metadata = std.json.object()
+    metadata.push("source",cli_text("live Web Audio game mix"))
+    metadata.push("instance",cli_text(rec.instance))
+    metadata.push("build",cli_text(rec.build))
+    metadata.push("revision",cli_text(rec.revision))
+    metadata.push("rate",std.json.Value.from_u64(rate))
+    metadata.push("frames",std.json.Value.from_u64(n))
+    metadata.push("channels",std.json.Value.from_u64(2u64))
+    metadata.push("layout",cli_text("stereo"))
+    for k in ["listener","buses","tap","range","requested","preview","stamps","scheduled","meters","droppedRanges"] {
+        metadata.push(k.clone(),live_field(out,k))
+    }
+    let audible = metadata.finish()
+    let native = audible.clone()
+    let digest = pe_codec.sha256(raw.view_of())
+    cli_set_member(mut native,"sha256",cli_text(digest))
+    cli_set_member(mut native,"encoding",cli_text("IEEE float32 little-endian interleaved"))
+    let floats = live_audio_artifact(mut svc,rec,"application/octet-stream",raw.view_of(),native)?
+    cli_set_member(mut audible,"encoding",cli_text("PCM"))
+    cli_set_member(mut audible,"bits",std.json.Value.from_u64(16u64))
+    cli_set_member(mut audible,"floatSha256",cli_text(digest))
+    cli_set_member(mut audible,"sha256",cli_text(pe_codec.sha256(mix.wave.view_of())))
+    let wav = live_audio_artifact(mut svc,rec,"audio/wav",mix.wave.view_of(),audible)?
+    let visual = std.json.object()
+    visual.push("source",cli_text("live waveform and spectrogram"))
+    visual.push("capture",live_field(floats,"id"))
+    visual.push("sha256",cli_text(pe_codec.sha256(mix.image.view_of())))
+    visual.push("axes",live_field(mix.report,"axes"))
+    let image = live_audio_artifact(mut svc,rec,"image/png",mix.image.view_of(),visual.finish())?
+    cli_set_member(mut out,"floatArtifact",move floats)
+    cli_set_member(mut out,"artifact",move wav)
+    cli_set_member(mut out,"visual",move image)
+    cli_set_member(mut out,"analysis",move mix.report)
+    .Ok(())
+}
+
+priv fn live_dispatch_audio(
+    pdir: str, mut svc: engine.EngineService, mut db: Option<engine.SqliteProjectStore>, home: str,
+    rec: LiveGameDiskRecord, link: LiveLinkDiskRecord, sub: str, args: std.json.Value,
+) -> Result<str,engine.EngineFault>
+needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, std.sys.Net, pe.ffi.sqlite.SqliteRaw } {
+    let name = "runtime.${sub}"
+    let listener = engine.j_opt_str(args,"listener") ?? "camera"
+    let command = std.json.object()
+    command.push("attachment",live_field(args,"attachment"))
+    command.push("listener",cli_text(listener))
+    let q = command.finish()
+    if sub == "audio" {
+        let seen = live_send_unlocked(pdir,mut svc,mut db,rec,sub,live_encoded(q),20000u64)?
+        return .Ok(live_encoded(seen))
+    }
+    let sess = svc.session_with(args,.Execute)?
+    let key = engine.extract_request_key(args)?
+    let hash = engine.request_hash(live_encoded(args))
+    if svc.store.check_receipt(svc.actor,name,key,hash)? is .Some(prev) { return .Ok(prev) }
+    if link.access != "control" || !rec.controls {
+        return .Err(engine.EngineFault.new("runtime_read_only","Live sound experiments require an opted-in host, execute and a control attachment"))
+    }
+    cli_set_member(mut q,"requestKey",cli_text(hash))
+    let payload: Option<(str,Vec<u8>)> = if sub == "audioCapture" {
+        engine.live_audio_capture_request(args,mut q)?
+        .None
+    } else { live_audio_request(svc,rec,args,mut q)? }
+    let serialized = live_encoded(q)
+    if serialized.len() > 4194304u64 { return .Err(live_bad("audio request over 4 MiB")) }
+    let path = if payload is .Some((file,raw)) {
+        std.sys.Fs.write(file,raw) catch { _ => return .Err(engine.EngineFault.new("io_error","cannot stage audition")) }
+        file.clone()
+    } else { "" }
+    defer { if !path.is_empty() { let _ = try std.sys.Fs.remove(path) } }
+    let detail = std.json.object()
+    detail.push("instance",cli_text(rec.instance))
+    detail.push("build",cli_text(rec.build))
+    detail.push("session",cli_text(sess.id))
+    detail.push("key",cli_text(key))
+    detail.push("revision",cli_text(rec.revision))
+    detail.push("command",q.clone())
+    let request = svc.store.emit_event("${name}.request",svc.actor,live_encoded(detail.finish()))
+    let timeout = if sub == "audioCapture" { 685000u64 } else { 20000u64 }
+    let reply = live_send_unlocked(pdir,mut svc,mut db,rec,sub,serialized,timeout)
+    let event = std.json.object()
+    event.push("request",std.json.Value.from_u64(request))
+    let out = match move reply {
+        .Err(e) => {
+            event.push("reason",cli_text(e.message))
+            let _ = svc.store.emit_event("${name}.failed",svc.actor,live_encoded(event.finish()))
+            return .Err(e)
+        }
+        .Ok(value) => move value
+    }
+    if sub == "audioCapture" && engine.j_opt_bool(out,"available",false) {
+        live_save_audio(mut svc,home,rec,mut out)?
+    }
+    event.push("instance",cli_text(rec.instance))
+    event.push("build",cli_text(rec.build))
+    event.push("revision",cli_text(rec.revision))
+    for k in ["attachment","action","listener","buses"] { event.push(k.clone(),live_field(q,k)) }
+    for k in ["available","restored","range","scheduled"] { event.push(k.clone(),live_field(out,k)) }
+    event.push("source",live_field(out,"preview"))
+    event.push("dropped",live_field(out,"droppedRanges"))
+    event.push("artifact",live_field(live_field(out,"artifact"),"id"))
+    let seq = svc.store.emit_event(name,svc.actor,live_encoded(event.finish()))
+    cli_set_member(mut out,"audit",std.json.Value.from_u64(seq))
+    live_save_result(mut svc,name,key,hash,move out)
+}

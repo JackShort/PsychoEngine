@@ -19,6 +19,7 @@ pub const GLOSSY_FROM: f32 = 0.08f32
 
 pub struct TracedScene {
     pub mesh: TraceMesh
+    maps: SurfaceAlbedoCache = SurfaceAlbedoCache.new()
     /// Rows on the card, and room for them
     pub rows: u64
     pub capacity: u64
@@ -117,9 +118,34 @@ pub fn TracedScene.over(scenery: art.Geometry, models: TraceLibrary, cooked: art
 /// all textures of the scene, before the rows go to the card.
 pub fn TracedScene.colour(mut t: TracedScene, textures: Textures) {
     if t.rows == 0u64 { return }
-    let maps = SurfaceAlbedoCache.new()
-    for i in 0u64..textures.all.len() { let _ = maps.ingest_prepared(textures.all[i].packet, .Some(textures.all[i].layer.slot)) }
-    let _ = t.mesh.apply_albedo_cache(maps)
+    for i in 0u64..textures.all.len() {
+        if !textures.all[i].pending { let _ = t.maps.ingest_prepared(textures.all[i].packet, .Some(textures.all[i].layer.slot)) }
+    }
+    let _ = t.mesh.apply_albedo_cache(t.maps)
+}
+
+/// Update only the models that use an arriving map. Each contiguous run
+/// goes to the acceleration buffer in one write, leaving the tree unchanged.
+pub fn Painter.ingest_material_albedo(mut p: Painter, mut k: Keeper, stream: [u8]) fails { pe_gpu_abi.AbiError } {
+    p.light.traced.ingest_material_albedo(mut k.dev, p.light.bounced.card.rows, stream)?
+}
+
+fn TracedScene.ingest_material_albedo(mut t: TracedScene, mut d: pe_gpu_abi.GpuDevice, rows: pe_gpu_abi.Buffer, stream: [u8]) fails { pe_gpu_abi.AbiError } {
+    if t.rows == 0u64 || stream.is_empty() { return }
+    let changed = t.maps.ingest_stream(stream)
+    if changed.is_empty() { return }
+    let shapes = t.mesh.apply_albedo_slots(t.maps, changed.view_of())
+    if shapes.is_empty() { return }
+    let base = t.mesh.tree_capacity.to_u64()
+    if base + t.mesh.model_rows.len() <= t.capacity {
+        for run in trace_runs(shapes.view_of()) {
+            let start = t.mesh.shapes[run[0u64].to_u64()].first.to_u64()
+            let end = t.mesh.shapes[run[1u64].to_u64() - 1u64].end.to_u64()
+            let bytes = std.pod.slice_to_bytes<art.RayRow>(t.mesh.model_rows.view_of()[(start - base)..(end - base)])
+            d.queue_write_buffer(rows, ((BOX_ROWS + start) * art.BOX_PROXY_BYTES).to_u32(), bytes)?
+        }
+    }
+    t.dirty = true
 }
 
 /// The rows for the card, which this gives away.

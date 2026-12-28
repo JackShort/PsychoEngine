@@ -1,0 +1,611 @@
+// Ported 1:1 from `origin/main:plugins/importers/src/model/gltf_expand_tests.rs`.
+//
+// Exercises REAL production-encoded Draco v2.2 bitstreams (speeds 0, 5, and 10:
+// Valence EdgeBreaker + MaxPredictionDegree + ConstrainedMultiParallelogram +
+// GeometricNormal + TexCoordsPortable, Standard EdgeBreaker + DFS + Parallelogram,
+// and Sequential connectivity + Difference/Wrap) AND REAL `meshoptimizer`-encoded
+// `EXT_meshopt_compression` streams (`ATTRIBUTES`, `TRIANGLES`, `INDICES`,
+// `OCTAHEDRAL` filter) + `KHR_mesh_quantization` through the pure-Venom glTF importer.
+namespace pe_importers
+
+priv fn ge_b64_decode(s: str) -> Vec<u8> fails { ImportError } {
+    pe_codec.base64_decode(s) catch {
+        _ => fail .InvalidData { reason: "invalid test base64" }
+    }
+}
+
+// ============================================================================
+// Production-encoded Draco v2.2 streams (from draco-core 2.7.1, 9x9 curved grid)
+// ============================================================================
+
+priv const DRACO_GRID_SPEED_0_B64: str = "RFJBQ08CAgEBAAAAUYABA4ABBwAk79PqU63qU9Wq6lNVrarqU1XVqqrqU1VVraqq6lNVVdWqqqoa/wER/wJaUP8CWlD/AlpQBP8AAQAAAAEAAAIAAAEACQMAAAIBAQkDAAEDAQMJAgACAgECAgQBAwEEAQEADwMVOBeVAfUDA8zMA8wKMIMwZ1bKhtHfov8/AEjM/D8A3gQA/g8AAAAyAwgAoDgAAABwEwAAAQBiAwAAAIBSAAAAAAAwFgAAAAAAAAAA+AYAAAAAAAAAAAAd/wL7QWKvDQ7LWOrTkcr6oUdlO0MAAAAAAAD/PwAAAAAAAAAAAAAAAAAAAAAAQA4GAwEACwOlDMUiRQphAhP1AxWB5UymDqAxqEOqErIkXhW1W7+AQoCJiEiVyMyIlIiUyMzMFEdCycyMlMjMzMw0/QMg+wNwPwAJh1EURVFMMcUUFPwDIPkDkIIA/wMAAP8BAAD/AihGCgUBAQEIgCDpGP///y/FAvUDA8z///8jzAP5AQsxATEBF8wxAQNkA8UCA2RkAzEB/zNkC2RkZBNkzMwHlQEDMQEHMQH/////////n5UBMQGVAQOVAWQ3lQEHZBNkZAcxAVNkH2T/////////////////////////////////////////////////////////////+8xS/pb2+RO7q83+MB6kxJenTqzFniw0xszASiZ0/8nMOshjjznkfBG4OzmyA0tbqaedk5EVumfhX/eMRJ+/c3upsMbjyzFLhxHdPkCGeOcV3N5vkk8AAAABAqBFAAAAAP8PAAAAAAAAAAAAAAAAgD8MBAEBAQX/AWk+NDTvZDQ7NP//s2QMcl/iEdO9neLn77+AJP8CgEJO/wLkRQP/ATMI4AOgO4EAAAAA/wAAAA=="
+
+priv const DRACO_GRID_SPEED_5_B64: str = "RFJBQ08CAgEBAAAAUYABA4ABBwAk79PqU63qU9Wq6lNVrarqU1XVqqrqU1VVraqq6lNVVdWqqqoa/wER/wJaUP8CWlD/AlpQBP8AAAAAAAEAAAIAAAEACQMAAAIBAQkDAAEDAQMJAgACAgECAgQBAwEBAQEADwOxJhf1A/kSA8zMA8wR6Rbdh/DkX38Rxbv5hbfVn4f/PwBIzPw/AN4EAP4PAAAAMgMAAGQOAKA4AAAAMgMAcBMAAADIHABAcQEAYgMAAADIDADATQCAUgAAAADIHABAcQEAYgMAMBYAAAAAkBkAgJsAAKUAAAAAoBQAANwEACBzAADFBQCIDQDAWACAbwAAAAAAAPgGAABjIQBAbAEAYgMAAAAA/z8AAAAAAAAAAAAAAAAAAAAAAEAOAAMBAQT6B8EkE/kBD5EDHzEBD8wblQETMQEHlQETlQF/ZP///////4dk/////////2eVAROVAQcxAQdkB5UBF2RkD8wfkQMPlQE5lYFUadQAxHnVKZFesx0mCvVzZ0A+EruhcN9uLNSRIRB7UFa0nQRe3AwJQ/SWbp1w39M6e16ICaKO/wMAAP8BAAAKAQEBAA0DSTdVBhvMzMwK9zDAjoyaad0fhf//////DwAAAiQAAIkIAABAgggAAAIAkACAAACACAAAAAD/DwAAAAAAAAAAAAAAAIA/DAEBAQEC/wFpPjQ072Q0OzT//7NkDHJf4hHTvZ3i5++/gAAAAAD/AAAA"
+
+priv const DRACO_GRID_SPEED_10_B64: str = "RFJBQ08CAgEAAACAAVEBAAEJAQoJAQIKAgsKAgMLAwwLAwQMBA0MBAUNBQ4NBQYOBg8OBgcPBxAPBwgQCBEQCQoSChMSCgsTCxQTCwwUDBUUDA0VDRYVDQ4WDhcWDg8XDxgXDxAYEBkYEBEZERoZEhMbExwbExQcFB0cFBUdFR4dFRYeFh8eFhcfFyAfFxggGCEgGBkhGSIhGRoiGiMiGxwkHCUkHB0lHSYlHR4mHicmHh8nHygnHyAoICkoICEpISopISIqIisqIiMrIywrJCUtJS4tJSYuJi8uJicvJzAvJygwKDEwKCkxKTIxKSoyKjMyKiszKzQzKyw0LDU0LS42Ljc2Li83Lzg3LzA4MDk4MDE5MTo5MTI6Mjs6MjM7Mzw7MzQ8ND08NDU9NT49Njc/N0A/NzhAOEFAODlBOUJBOTpCOkNCOjtDO0RDOzxEPEVEPD1FPUZFPT5GPkdGP0BIQElIQEFJQUpJQUJKQktKQkNLQ0xLQ0RMRE1MREVNRU5NRUZORk9ORkdPR1BPAQQACQMAAAEJAwABAwkCAAICAgQBAwIDAgEAAQEBAoEgvRMDHQL//ydhAv//p2EC//9PHQL/w2EC//9HYQL///8/YQL/l2EC/99hAq9hAv////////////////87HQL/////////////////////////////////////////810CA5UQYTJaNLSI9dEksiRc418P52vRRX/eBaTdMchaQV2hqdwQfTkPcVwFRym9EY37cxatddU7Phw6RSBog4j10SSyJFzjXw/na9FFf94FpN0xyFpBXaGp3BB9OQ9xXAVHKWxtUYAAAAAA/z8AAAADAQEC+gdBGSeRAzORAzORAweRA/8rKQP/////R2T//////////ykD/w+RAzeRAy+RAx+RAw+NA0EQppXTdYfGIucI8xHmYmMZ/Bac7VTzbMHXupUW2HCZf1vo/O06paezMwzW3/Usj5zMpJcB/OX8eFM//flX5kRxhP8DAAD/AQAAAAEBAQGBCNkcZCkD////////////////////52SRA8UC5RgmCIao2yuf6LwQXW1UR/E8adXh7zC2cm6/R3Juv0dybr9Hcm44DXcAAAAA/w8AAAABAQEBUTkuNJUB6/kBA9UNOzQxHElYD0ccUWIpHeHxiuCPcVM8izul1myzo2jqsnI6bR4nt36EyBDUYy5ZW1VZllgSmAAAAAD/AAAAAAAAAAAAAAAAAAAAAAAAQA4KAAAAAAAAAAAAAIA/DA=="
+
+// ============================================================================
+// Production-encoded meshoptimizer streams (from vendored meshoptimizer v0.22)
+// ============================================================================
+
+priv const QUAD_MOPT_POS_B64: str = "oAE/AAAALzAvAT8AAAAGBQYBDAAAAC8BDAAAAAYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+priv const QUAD_MOPT_NORM_OCT_B64: str = "oAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB/AA=="
+priv const QUAD_MOPT_UV_B64: str = "oAE/AAAABgUGAQwAAAAGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+priv const QUAD_MOPT_TRIS_B64: str = "4fAQAHaHVmd4qYZliWiYAWkAAA=="
+
+priv const PANEL_MOPT_POS_B64: str = "oAAAAT8AAAD///8BPwAAAH59fgAAAQwAAAD/AQwAAAB+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+priv const PANEL_MOPT_UV_B64: str = "oAAAAT8AAAD///8BPwAAAH59fgAAAQwAAAD/AQwAAAB9AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgD8="
+priv const PANEL_MOPT_COL_B64: str = "oAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAPgAAgD8AAIA/AACAPw=="
+priv const PANEL_MOPT_IDX_B64: str = "0QAEBAQAAAAA"
+priv const PANEL_MOPT_JNT_B64: str = "oAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAA=="
+priv const PANEL_MOPT_WGT_B64: str = "oAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAPwAAgD4AAAAAAAAAAA=="
+priv const PANEL_MOPT_BIND_B64: str = "oAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEwAAAA/wEwAAAAgQAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAAAAAACAPw=="
+priv const PANEL_MOPT_TIME_B64: str = "oAAAATAAAAD/ATAAAAB+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+priv const PANEL_MOPT_SAMP_B64: str = "oAAAAAAAAAEwAAAAfwEgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgD8AAAAA"
+
+priv fn ge_push_pad4(mut buf: Vec<u8>) -> u64 {
+    while (buf.len() & 3u64) != 0u64 { buf.push(0u8) }
+    buf.len()
+}
+
+priv fn ge_push_u16_le(mut buf: Vec<u8>, v: u16) {
+    buf.push((v & 0xFFu16).to_u8())
+    buf.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn ge_push_i16_le(mut buf: Vec<u8>, v: i16) {
+    ge_push_u16_le(mut buf, v.to_u16())
+}
+
+priv fn ge_push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xFFu32).to_u8())
+    buf.push(((v >> 8u32) & 0xFFu32).to_u8())
+    buf.push(((v >> 16u32) & 0xFFu32).to_u8())
+    buf.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn ge_push_f32_le(mut buf: Vec<u8>, v: f32) {
+    ge_push_u32_le(mut buf, v.to_bits())
+}
+
+priv fn ge_b64_encode(data: [u8]) -> str {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let ab: [u8] = alpha
+    let out = Vec.with_capacity<u8>(((data.len() + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i < data.len() {
+        let b0 = data[i].to_u32()
+        let b1 = if i + 1u64 < data.len() { data[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if i + 2u64 < data.len() { data[i + 2u64].to_u32() } else { 0u32 }
+        let v = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push(ab[((v >> 18u32) & 63u32).to_u64()])
+        out.push(ab[((v >> 12u32) & 63u32).to_u64()])
+        out.push(if i + 1u64 < data.len() { ab[((v >> 6u32) & 63u32).to_u64()] } else { 61u8 })
+        out.push(if i + 2u64 < data.len() { ab[(v & 63u32).to_u64()] } else { 61u8 })
+        i += 3u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn ge_err_msg(err: ImportError) -> str {
+    match err {
+        .InvalidFormat { reason } => "${reason}"
+        .InvalidData { reason } => "${reason}"
+        .Truncated { reason } => "${reason}"
+        .Unsupported { reason } => "${reason}"
+        .LimitExceeded { reason } => "${reason}"
+        .CodecUnavailable { codec } => "codec unavailable: ${codec}"
+        .ValidationFailed { reason } => "${reason}"
+        .FuelExhausted { .. } => "fuel exhausted"
+    }
+}
+
+priv fn ge_str_contains(hay: str, needle: str) -> bool {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    if nb.is_empty() { return true }
+    if nb.len() > hb.len() { return false }
+    for i in 0u64..(hb.len() - nb.len() + 1u64) {
+        let ok = true
+        for j in 0u64..nb.len() {
+            if hb[i + j] != nb[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+/// Builds the plain 9x9 curved grid GLB matching `origin/main:gltf_expand_tests.rs::plain_grid`.
+priv fn build_plain_grid_glb() -> Vec<u8> {
+    let side: u64 = 9u64
+    let bin = Vec.new<u8>()
+    // 0: POSITION (81 * 12 = 972 bytes)
+    let pos_off = ge_push_pad4(mut bin)
+    for y in 0u64..side {
+        for x in 0u64..side {
+            let u = x.to_f32() / (side - 1u64).to_f32()
+            let v = y.to_f32() / (side - 1u64).to_f32()
+            ge_push_f32_le(mut bin, u * 2.0f32)
+            ge_push_f32_le(mut bin, v)
+            ge_push_f32_le(mut bin, std.f32.sin(u * 3.0f32) * 0.2f32)
+        }
+    }
+    let pos_len = bin.len() - pos_off
+
+    // 1: NORMAL (81 * 12 = 972 bytes)
+    let nrm_off = ge_push_pad4(mut bin)
+    for y in 0u64..side {
+        for x in 0u64..side {
+            let u = x.to_f32() / (side - 1u64).to_f32()
+            let _ = y
+            let slope = std.f32.cos(u * 3.0f32) * 0.6f32
+            let nx = -slope * 0.5f32
+            let len = std.f32.sqrt(nx * nx + 1.0f32)
+            ge_push_f32_le(mut bin, nx / len)
+            ge_push_f32_le(mut bin, 0.0f32)
+            ge_push_f32_le(mut bin, 1.0f32 / len)
+        }
+    }
+    let nrm_len = bin.len() - nrm_off
+
+    // 2: TEXCOORD_0 (81 * 8 = 648 bytes)
+    let uv_off = ge_push_pad4(mut bin)
+    for y in 0u64..side {
+        for x in 0u64..side {
+            let u = x.to_f32() / (side - 1u64).to_f32()
+            let v = y.to_f32() / (side - 1u64).to_f32()
+            ge_push_f32_le(mut bin, u)
+            ge_push_f32_le(mut bin, 1.0f32 - v)
+        }
+    }
+    let uv_len = bin.len() - uv_off
+
+    // 3: COLOR_0 (81 * 4 = 324 bytes, u8 normalized)
+    let col_off = ge_push_pad4(mut bin)
+    for y in 0u64..side {
+        for x in 0u64..side {
+            let u = x.to_f32() / (side - 1u64).to_f32()
+            let v = y.to_f32() / (side - 1u64).to_f32()
+            bin.push((u * 255.0f32).to_u8())
+            bin.push((v * 255.0f32).to_u8())
+            bin.push(40u8)
+            bin.push(255u8)
+        }
+    }
+    let col_len = bin.len() - col_off
+
+    // 4: indices (64 * 6 = 384 u32s = 1536 bytes)
+    let idx_off = ge_push_pad4(mut bin)
+    for y in 0u64..(side - 1u64) {
+        for x in 0u64..(side - 1u64) {
+            let a = (y * side + x).to_u32()
+            let b = a + 1u32
+            let d = a + side.to_u32()
+            ge_push_u32_le(mut bin, a)
+            ge_push_u32_le(mut bin, b)
+            ge_push_u32_le(mut bin, d)
+            ge_push_u32_le(mut bin, b)
+            ge_push_u32_le(mut bin, d + 1u32)
+            ge_push_u32_le(mut bin, d)
+        }
+    }
+    let idx_len = bin.len() - idx_off
+
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0,\"name\":\"grid\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2,\"COLOR_0\":3},\"indices\":4}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":81,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[2,1,0.2]},{\"bufferView\":1,\"componentType\":5126,\"count\":81,\"type\":\"VEC3\"},{\"bufferView\":2,\"componentType\":5126,\"count\":81,\"type\":\"VEC2\"},{\"bufferView\":3,\"componentType\":5121,\"normalized\":true,\"count\":81,\"type\":\"VEC4\"},{\"bufferView\":4,\"componentType\":5125,\"count\":384,\"type\":\"SCALAR\"}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":${pos_off},\"byteLength\":${pos_len}},{\"buffer\":0,\"byteOffset\":${nrm_off},\"byteLength\":${nrm_len}},{\"buffer\":0,\"byteOffset\":${uv_off},\"byteLength\":${uv_len}},{\"buffer\":0,\"byteOffset\":${col_off},\"byteLength\":${col_len}},{\"buffer\":0,\"byteOffset\":${idx_off},\"byteLength\":${idx_len}}],\"buffers\":[{\"byteLength\":${bin.len()}}]}"
+    encode_glb_container(json, bin.view_of())
+}
+
+/// Builds a Draco-compressed GLB wrapping a real Draco v2.2 stream (accessors carry no bufferView).
+priv fn build_draco_grid_glb(stream: [u8]) -> Vec<u8> {
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"extensionsUsed\":[\"KHR_draco_mesh_compression\"],\"extensionsRequired\":[\"KHR_draco_mesh_compression\"],\"nodes\":[{\"mesh\":0,\"name\":\"grid\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2,\"COLOR_0\":3},\"indices\":4,\"mode\":4,\"extensions\":{\"KHR_draco_mesh_compression\":{\"bufferView\":0,\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2,\"COLOR_0\":3}}}}]}],\"accessors\":[{\"componentType\":5126,\"count\":81,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[2,1,0.2]},{\"componentType\":5126,\"count\":81,\"type\":\"VEC3\"},{\"componentType\":5126,\"count\":81,\"type\":\"VEC2\"},{\"componentType\":5121,\"normalized\":true,\"count\":81,\"type\":\"VEC4\"},{\"componentType\":5123,\"count\":384,\"type\":\"SCALAR\"}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":${stream.len()}}],\"buffers\":[{\"byteLength\":${stream.len()}}]}"
+    encode_glb_container(json, stream)
+}
+
+/// Builds `quantized_quad` from `origin/main:gltf_expand_tests.rs` using real meshopt streams.
+priv fn build_quantized_quad_doc_and_bin() -> (str, Vec<u8>) fails { ImportError } {
+    let s_pos = ge_b64_decode(QUAD_MOPT_POS_B64)?
+    let s_nrm = ge_b64_decode(QUAD_MOPT_NORM_OCT_B64)?
+    let s_uv = ge_b64_decode(QUAD_MOPT_UV_B64)?
+    let s_tri = ge_b64_decode(QUAD_MOPT_TRIS_B64)?
+    let bin = Vec.new<u8>()
+    let off0 = ge_push_pad4(mut bin); push_bytes(mut bin, s_pos.view_of()); let len0 = s_pos.len()
+    let off1 = ge_push_pad4(mut bin); push_bytes(mut bin, s_nrm.view_of()); let len1 = s_nrm.len()
+    let off2 = ge_push_pad4(mut bin); push_bytes(mut bin, s_uv.view_of()); let len2 = s_uv.len()
+    let off3 = ge_push_pad4(mut bin); push_bytes(mut bin, s_tri.view_of()); let len3 = s_tri.len()
+    let doc = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"extensionsUsed\":[\"KHR_mesh_quantization\",\"EXT_meshopt_compression\"],\"extensionsRequired\":[\"KHR_mesh_quantization\",\"EXT_meshopt_compression\"],\"nodes\":[{\"mesh\":0,\"name\":\"quad\",\"scale\":[0.002,0.002,0.002],\"translation\":[1,0,0]}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5123,\"count\":4,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1000,1000,0]},{\"bufferView\":1,\"componentType\":5120,\"normalized\":true,\"count\":4,\"type\":\"VEC3\"},{\"bufferView\":2,\"componentType\":5121,\"count\":4,\"type\":\"VEC2\"},{\"bufferView\":3,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}],\"bufferViews\":[{\"buffer\":1,\"byteOffset\":0,\"byteLength\":32,\"byteStride\":8,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteOffset\":${off0},\"byteLength\":${len0},\"byteStride\":8,\"count\":4,\"mode\":\"ATTRIBUTES\",\"filter\":\"NONE\"}}},{\"buffer\":1,\"byteOffset\":0,\"byteLength\":16,\"byteStride\":4,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteOffset\":${off1},\"byteLength\":${len1},\"byteStride\":4,\"count\":4,\"mode\":\"ATTRIBUTES\",\"filter\":\"OCTAHEDRAL\"}}},{\"buffer\":1,\"byteOffset\":0,\"byteLength\":16,\"byteStride\":4,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteOffset\":${off2},\"byteLength\":${len2},\"byteStride\":4,\"count\":4,\"mode\":\"ATTRIBUTES\",\"filter\":\"NONE\"}}},{\"buffer\":1,\"byteOffset\":0,\"byteLength\":12,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteOffset\":${off3},\"byteLength\":${len3},\"byteStride\":2,\"count\":6,\"mode\":\"TRIANGLES\",\"filter\":\"NONE\"}}}],\"buffers\":[{\"byteLength\":${bin.len()}},{\"byteLength\":32,\"extensions\":{\"EXT_meshopt_compression\":{\"fallback\":true}}}]}"
+    (doc, move bin)
+}
+
+/// Builds plain `animated_panel` (skinned, animated triangle strip) matching `origin/main:model/tests.rs`.
+priv fn build_plain_panel_doc_and_bin() -> (str, Vec<u8>) {
+    let bin = Vec.new<u8>()
+    // 0: pos (4x3 f32 = 48)
+    let o0 = ge_push_pad4(mut bin)
+    let ps: [[f32; 3]; 4] = [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32], [1.0f32, 1.0f32, 0.0f32]]
+    for i in 0u64..4u64 { for c in 0u64..3u64 { ge_push_f32_le(mut bin, ps[i][c]) } }
+    // 1: uv (4x2 f32 = 32)
+    let o1 = ge_push_pad4(mut bin)
+    let uvs: [[f32; 2]; 4] = [[0.0f32, 1.0f32], [1.0f32, 1.0f32], [0.0f32, 0.0f32], [1.0f32, 0.0f32]]
+    for i in 0u64..4u64 { for c in 0u64..2u64 { ge_push_f32_le(mut bin, uvs[i][c]) } }
+    // 2: color (4x4 f32 = 64)
+    let o2 = ge_push_pad4(mut bin)
+    for _i in 0u64..4u64 {
+        ge_push_f32_le(mut bin, 0.25f32); ge_push_f32_le(mut bin, 1.0f32); ge_push_f32_le(mut bin, 1.0f32); ge_push_f32_le(mut bin, 1.0f32)
+    }
+    // 3: indices (4 u16 = 8)
+    let o3 = ge_push_pad4(mut bin)
+    for i in 0u16..4u16 { ge_push_u16_le(mut bin, i) }
+    // 4: joints (4x4 u8 = 16)
+    let o4 = ge_push_pad4(mut bin)
+    for _i in 0u64..4u64 { bin.push(0u8); bin.push(1u8); bin.push(0u8); bin.push(0u8) }
+    // 5: weights (4x4 f32 = 64)
+    let o5 = ge_push_pad4(mut bin)
+    for _i in 0u64..4u64 {
+        ge_push_f32_le(mut bin, 0.75f32); ge_push_f32_le(mut bin, 0.25f32); ge_push_f32_le(mut bin, 0.0f32); ge_push_f32_le(mut bin, 0.0f32)
+    }
+    // 6: bind (2x16 f32 = 128)
+    let o6 = ge_push_pad4(mut bin)
+    let m0: [f32; 16] = [1.0f32,0.0f32,0.0f32,0.0f32, 0.0f32,1.0f32,0.0f32,0.0f32, 0.0f32,0.0f32,1.0f32,0.0f32, 0.0f32,0.0f32,0.0f32,1.0f32]
+    let m1: [f32; 16] = [1.0f32,0.0f32,0.0f32,0.0f32, 0.0f32,1.0f32,0.0f32,0.0f32, 0.0f32,0.0f32,1.0f32,0.0f32, 0.0f32,-1.0f32,0.0f32,1.0f32]
+    for k in 0u64..16u64 { ge_push_f32_le(mut bin, m0[k]) }
+    for k in 0u64..16u64 { ge_push_f32_le(mut bin, m1[k]) }
+    // 7: time (2 f32 = 8)
+    let o7 = ge_push_pad4(mut bin)
+    ge_push_f32_le(mut bin, 0.0f32); ge_push_f32_le(mut bin, 1.0f32)
+    // 8: samples (2x3 f32 = 24)
+    let o8 = ge_push_pad4(mut bin)
+    ge_push_f32_le(mut bin, 0.0f32); ge_push_f32_le(mut bin, 1.0f32); ge_push_f32_le(mut bin, 0.0f32)
+    ge_push_f32_le(mut bin, 0.0f32); ge_push_f32_le(mut bin, 3.0f32); ge_push_f32_le(mut bin, 0.0f32)
+
+    let doc = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0,1]}],\"nodes\":[{\"mesh\":0,\"name\":\"panel\",\"skin\":0},{\"name\":\"root\",\"children\":[2]},{\"name\":\"hatch\",\"translation\":[0,1,0]}],\"skins\":[{\"joints\":[1,2],\"inverseBindMatrices\":6}],\"animations\":[{\"name\":\"hover\",\"samplers\":[{\"input\":7,\"output\":8,\"interpolation\":\"LINEAR\"}],\"channels\":[{\"sampler\":0,\"target\":{\"node\":2,\"path\":\"translation\"}}]}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"TEXCOORD_0\":1,\"COLOR_0\":2,\"JOINTS_0\":4,\"WEIGHTS_0\":5},\"mode\":5,\"indices\":3}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]},{\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},{\"bufferView\":2,\"componentType\":5126,\"count\":4,\"type\":\"VEC4\"},{\"bufferView\":3,\"componentType\":5123,\"count\":4,\"type\":\"SCALAR\"},{\"bufferView\":4,\"componentType\":5121,\"count\":4,\"type\":\"VEC4\"},{\"bufferView\":5,\"componentType\":5126,\"count\":4,\"type\":\"VEC4\"},{\"bufferView\":6,\"componentType\":5126,\"count\":2,\"type\":\"MAT4\"},{\"bufferView\":7,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\",\"min\":[0],\"max\":[1]},{\"bufferView\":8,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":${o0},\"byteLength\":48},{\"buffer\":0,\"byteOffset\":${o1},\"byteLength\":32},{\"buffer\":0,\"byteOffset\":${o2},\"byteLength\":64},{\"buffer\":0,\"byteOffset\":${o3},\"byteLength\":8},{\"buffer\":0,\"byteOffset\":${o4},\"byteLength\":16},{\"buffer\":0,\"byteOffset\":${o5},\"byteLength\":64},{\"buffer\":0,\"byteOffset\":${o6},\"byteLength\":128},{\"buffer\":0,\"byteOffset\":${o7},\"byteLength\":8},{\"buffer\":0,\"byteOffset\":${o8},\"byteLength\":24}],\"buffers\":[{\"byteLength\":${bin.len()}}]}"
+    (doc, move bin)
+}
+
+/// Builds meshopt-compressed `animated_panel` (buffer 0 = compressed streams, buffer 1 = fallback).
+priv fn build_meshopt_panel_doc_and_bin(with_data_uri: bool) -> (str, Vec<u8>) fails { ImportError } {
+    let b0 = ge_b64_decode(PANEL_MOPT_POS_B64)?
+    let b1 = ge_b64_decode(PANEL_MOPT_UV_B64)?
+    let b2 = ge_b64_decode(PANEL_MOPT_COL_B64)?
+    let b3 = ge_b64_decode(PANEL_MOPT_IDX_B64)?
+    let b4 = ge_b64_decode(PANEL_MOPT_JNT_B64)?
+    let b5 = ge_b64_decode(PANEL_MOPT_WGT_B64)?
+    let b6 = ge_b64_decode(PANEL_MOPT_BIND_B64)?
+    let b7 = ge_b64_decode(PANEL_MOPT_TIME_B64)?
+    let b8 = ge_b64_decode(PANEL_MOPT_SAMP_B64)?
+    let bin = Vec.new<u8>()
+    let o0 = ge_push_pad4(mut bin); push_bytes(mut bin, b0.view_of()); let l0 = b0.len()
+    let o1 = ge_push_pad4(mut bin); push_bytes(mut bin, b1.view_of()); let l1 = b1.len()
+    let o2 = ge_push_pad4(mut bin); push_bytes(mut bin, b2.view_of()); let l2 = b2.len()
+    let o3 = ge_push_pad4(mut bin); push_bytes(mut bin, b3.view_of()); let l3 = b3.len()
+    let o4 = ge_push_pad4(mut bin); push_bytes(mut bin, b4.view_of()); let l4 = b4.len()
+    let o5 = ge_push_pad4(mut bin); push_bytes(mut bin, b5.view_of()); let l5 = b5.len()
+    let o6 = ge_push_pad4(mut bin); push_bytes(mut bin, b6.view_of()); let l6 = b6.len()
+    let o7 = ge_push_pad4(mut bin); push_bytes(mut bin, b7.view_of()); let l7 = b7.len()
+    let o8 = ge_push_pad4(mut bin); push_bytes(mut bin, b8.view_of()); let l8 = b8.len()
+
+    let buf0_json = if with_data_uri {
+        let uri = ge_b64_encode(bin.view_of())
+        "{\"byteLength\":${bin.len()},\"uri\":\"data:application/octet-stream;base64,${uri}\"}"
+    } else {
+        "{\"byteLength\":${bin.len()}}"
+    }
+    let doc = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0,1]}],\"extensionsUsed\":[\"EXT_meshopt_compression\"],\"extensionsRequired\":[\"EXT_meshopt_compression\"],\"nodes\":[{\"mesh\":0,\"name\":\"panel\",\"skin\":0},{\"name\":\"root\",\"children\":[2]},{\"name\":\"hatch\",\"translation\":[0,1,0]}],\"skins\":[{\"joints\":[1,2],\"inverseBindMatrices\":6}],\"animations\":[{\"name\":\"hover\",\"samplers\":[{\"input\":7,\"output\":8,\"interpolation\":\"LINEAR\"}],\"channels\":[{\"sampler\":0,\"target\":{\"node\":2,\"path\":\"translation\"}}]}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"TEXCOORD_0\":1,\"COLOR_0\":2,\"JOINTS_0\":4,\"WEIGHTS_0\":5},\"mode\":5,\"indices\":3}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]},{\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},{\"bufferView\":2,\"componentType\":5126,\"count\":4,\"type\":\"VEC4\"},{\"bufferView\":3,\"componentType\":5123,\"count\":4,\"type\":\"SCALAR\"},{\"bufferView\":4,\"componentType\":5121,\"count\":4,\"type\":\"VEC4\"},{\"bufferView\":5,\"componentType\":5126,\"count\":4,\"type\":\"VEC4\"},{\"bufferView\":6,\"componentType\":5126,\"count\":2,\"type\":\"MAT4\"},{\"bufferView\":7,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\",\"min\":[0],\"max\":[1]},{\"bufferView\":8,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"}],\"bufferViews\":[{\"buffer\":1,\"byteOffset\":0,\"byteLength\":48,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteOffset\":${o0},\"byteLength\":${l0},\"byteStride\":12,\"count\":4,\"mode\":\"ATTRIBUTES\"}}},{\"buffer\":1,\"byteOffset\":0,\"byteLength\":32,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteOffset\":${o1},\"byteLength\":${l1},\"byteStride\":8,\"count\":4,\"mode\":\"ATTRIBUTES\"}}},{\"buffer\":1,\"byteOffset\":0,\"byteLength\":64,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteOffset\":${o2},\"byteLength\":${l2},\"byteStride\":16,\"count\":4,\"mode\":\"ATTRIBUTES\"}}},{\"buffer\":1,\"byteOffset\":0,\"byteLength\":8,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteOffset\":${o3},\"byteLength\":${l3},\"byteStride\":2,\"count\":4,\"mode\":\"INDICES\"}}},{\"buffer\":1,\"byteOffset\":0,\"byteLength\":16,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteOffset\":${o4},\"byteLength\":${l4},\"byteStride\":4,\"count\":4,\"mode\":\"ATTRIBUTES\"}}},{\"buffer\":1,\"byteOffset\":0,\"byteLength\":64,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteOffset\":${o5},\"byteLength\":${l5},\"byteStride\":16,\"count\":4,\"mode\":\"ATTRIBUTES\"}}},{\"buffer\":1,\"byteOffset\":0,\"byteLength\":128,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteOffset\":${o6},\"byteLength\":${l6},\"byteStride\":64,\"count\":2,\"mode\":\"ATTRIBUTES\"}}},{\"buffer\":1,\"byteOffset\":0,\"byteLength\":8,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteOffset\":${o7},\"byteLength\":${l7},\"byteStride\":4,\"count\":2,\"mode\":\"ATTRIBUTES\"}}},{\"buffer\":1,\"byteOffset\":0,\"byteLength\":24,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteOffset\":${o8},\"byteLength\":${l8},\"byteStride\":12,\"count\":2,\"mode\":\"ATTRIBUTES\"}}}],\"buffers\":[${buf0_json},{\"byteLength\":392,\"extensions\":{\"EXT_meshopt_compression\":{\"fallback\":true}}}]}"
+    (doc, move bin)
+}
+
+// ============================================================================
+// 1. Draco: Both Connectivity Coders (Valence EdgeBreaker, Standard EdgeBreaker, Sequential)
+// ============================================================================
+
+test "draco_primitives_decode_through_both_connectivity_coders" {
+    let plain_glb = build_plain_grid_glb()
+    let plain = parse_gltf_scene("grid.glb", plain_glb.view_of(), .None, ImportLimits.default(), PureFallbackCodecSeam {})?
+    assert plain.meshes.len() == 1u64
+    let exp_m = plain.meshes[0u64]
+    assert exp_m.positions.len() == 81u64
+    assert exp_m.indices.len() == 384u64
+
+    let streams_b64: [str; 3] = [DRACO_GRID_SPEED_0_B64, DRACO_GRID_SPEED_5_B64, DRACO_GRID_SPEED_10_B64]
+    for si in 0u64..3u64 {
+        let stream = ge_b64_decode(streams_b64[si])?
+        let dglb = build_draco_grid_glb(stream.view_of())
+        let dec = parse_gltf_scene("grid.glb", dglb.view_of(), .None, ImportLimits.default(), PureFallbackCodecSeam {})?
+        assert dec.total_triangles() == plain.total_triangles()
+        let sx = dec.bounds_max[0u64] - dec.bounds_min[0u64]
+        let sy = dec.bounds_max[1u64] - dec.bounds_min[1u64]
+        let sz = dec.bounds_max[2u64] - dec.bounds_min[2u64]
+        assert approx_f32(sx, 2.0f32, 0.002f32)
+        assert approx_f32(sy, 1.0f32, 0.002f32)
+        assert approx_f32(sz, 0.2f32, 0.002f32)
+
+        let dm = dec.meshes[0u64]
+        assert dm.positions.len() == exp_m.positions.len()
+        assert dm.normals.len() == exp_m.normals.len()
+        assert dm.uv0.len() == exp_m.uv0.len()
+        assert dm.colors.len() == exp_m.colors.len()
+        assert dm.indices.len() == exp_m.indices.len()
+
+        // Draco reorders points: match every decoded vertex to its closest source vertex by position.
+        for vi in 0u64..dm.positions.len() {
+            let p = dm.positions[vi]
+            let best_i: u64 = 0u64
+            let best_d2: f32 = 1.0e30f32
+            for ei in 0u64..exp_m.positions.len() {
+                let ep = exp_m.positions[ei]
+                let dx = p[0u64] - ep[0u64]
+                let dy = p[1u64] - ep[1u64]
+                let dz = p[2u64] - ep[2u64]
+                let d2 = dx * dx + dy * dy + dz * dz
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    best_i = ei
+                }
+            }
+            assert std.f32.sqrt(best_d2) < 1.0e-3f32
+            let du = dm.uv0[vi][0u64] - exp_m.uv0[best_i][0u64]
+            let dv = dm.uv0[vi][1u64] - exp_m.uv0[best_i][1u64]
+            assert std.f32.sqrt(du * du + dv * dv) < 2.0e-3f32
+            for c in 0u64..3u64 {
+                let dn = std.f32.abs(dm.normals[vi][c] - exp_m.normals[best_i][c])
+                assert dn <= (2.5f32 / 127.0f32)
+            }
+            for c in 0u64..4u64 {
+                assert dm.colors[vi][c] == exp_m.colors[best_i][c]
+            }
+        }
+
+        // Every triangle still faces +Z on this height field.
+        let t: u64 = 0u64
+        while t + 2u64 < dm.indices.len() {
+            let pa = dm.positions[dm.indices[t].to_u64()]
+            let pb = dm.positions[dm.indices[t + 1u64].to_u64()]
+            let pc = dm.positions[dm.indices[t + 2u64].to_u64()]
+            let abx = pb[0u64] - pa[0u64]
+            let aby = pb[1u64] - pa[1u64]
+            let acx = pc[0u64] - pa[0u64]
+            let acy = pc[1u64] - pa[1u64]
+            let cross_z = abx * acy - aby * acx
+            assert cross_z > 0.0f32
+            t += 3u64
+        }
+    }
+}
+
+// ============================================================================
+// 2. EXT_meshopt_compression: GLB + data-URI glTF match plain document bit-for-bit
+// ============================================================================
+
+test "meshopt_views_decode_to_the_same_package_as_the_plain_document" {
+    let (plain_doc, plain_bin) = build_plain_panel_doc_and_bin()
+    let plain_glb = encode_glb_container(plain_doc, plain_bin.view_of())
+    let plain = parse_gltf_scene("panel.glb", plain_glb.view_of(), .None, ImportLimits.default(), PureFallbackCodecSeam {})?
+
+    // GLB with EXT_meshopt_compression
+    let (mopt_doc, mopt_bin) = build_meshopt_panel_doc_and_bin(false)?
+    let mopt_glb = encode_glb_container(mopt_doc, mopt_bin.view_of())
+    let comp = parse_gltf_scene("panel.glb", mopt_glb.view_of(), .None, ImportLimits.default(), PureFallbackCodecSeam {})?
+
+    // .gltf text with data-URI stream
+    let (uri_doc, _uri_bin) = build_meshopt_panel_doc_and_bin(true)?
+    let uri_bytes: [u8] = uri_doc
+    let ext = parse_gltf_scene("panel.gltf", uri_bytes, .None, ImportLimits.default(), PureFallbackCodecSeam {})?
+
+    let candidates: [ImportedScene; 2] = [comp, ext]
+    for ci in 0u64..2u64 {
+        let got = candidates[ci]
+        assert got.total_triangles() == plain.total_triangles()
+        assert got.meshes.len() == plain.meshes.len()
+        let gm = got.meshes[0u64]
+        let pm = plain.meshes[0u64]
+        assert gm.positions.len() == pm.positions.len()
+        assert gm.indices.len() == pm.indices.len()
+        for i in 0u64..pm.positions.len() {
+            for c in 0u64..3u64 { assert gm.positions[i][c] == pm.positions[i][c] }
+            for c in 0u64..2u64 { assert gm.uv0[i][c] == pm.uv0[i][c] }
+            for c in 0u64..4u64 { assert gm.colors[i][c] == pm.colors[i][c] }
+            for c in 0u64..4u64 { assert gm.joints[i][c] == pm.joints[i][c] }
+            for c in 0u64..4u64 { assert gm.weights[i][c] == pm.weights[i][c] }
+        }
+        for i in 0u64..pm.indices.len() { assert gm.indices[i] == pm.indices[i] }
+        assert got.skins.len() == plain.skins.len()
+        assert got.skins[0u64].inverse_bind_matrices.len() == plain.skins[0u64].inverse_bind_matrices.len()
+        for j in 0u64..plain.skins[0u64].inverse_bind_matrices.len() {
+            for k in 0u64..16u64 {
+                assert got.skins[0u64].inverse_bind_matrices[j][k] == plain.skins[0u64].inverse_bind_matrices[j][k]
+            }
+        }
+        assert got.animations.len() == plain.animations.len()
+        assert got.animations[0u64].channels.len() == plain.animations[0u64].channels.len()
+        assert got.animations[0u64].keys.len() == plain.animations[0u64].keys.len()
+        for k in 0u64..plain.animations[0u64].keys.len() {
+            assert got.animations[0u64].keys[k].time == plain.animations[0u64].keys[k].time
+            for c in 0u64..4u64 {
+                assert got.animations[0u64].keys[k].value[c] == plain.animations[0u64].keys[k].value[c]
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 3. Quantized attributes + OCTAHEDRAL filter + KHR_mesh_quantization
+// ============================================================================
+
+test "quantized_attributes_and_filters_become_float_geometry" {
+    let (qdoc, qbin) = build_quantized_quad_doc_and_bin()?
+    let qglb = encode_glb_container(qdoc, qbin.view_of())
+    let sc = parse_gltf_scene("quad.glb", qglb.view_of(), .None, ImportLimits.default(), PureFallbackCodecSeam {})?
+    assert sc.total_triangles() == 2u64
+    assert approx_f32(sc.bounds_min[0u64], 1.0f32, 1.0e-5f32)
+    assert approx_f32(sc.bounds_min[1u64], 0.0f32, 1.0e-5f32)
+    assert approx_f32(sc.bounds_min[2u64], 0.0f32, 1.0e-5f32)
+    assert approx_f32(sc.bounds_max[0u64], 3.0f32, 1.0e-5f32)
+    assert approx_f32(sc.bounds_max[1u64], 2.0f32, 1.0e-5f32)
+    assert approx_f32(sc.bounds_max[2u64], 0.0f32, 1.0e-5f32)
+
+    let m = sc.meshes[0u64]
+    assert m.positions.len() == 4u64
+    for i in 0u64..4u64 {
+        // OCTAHEDRAL filter decoded [0, 0, 1] normals
+        assert approx_f32(m.normals[i][0u64], 0.0f32, 1.0e-3f32)
+        assert approx_f32(m.normals[i][1u64], 0.0f32, 1.0e-3f32)
+        assert approx_f32(m.normals[i][2u64], 1.0f32, 1.0e-3f32)
+        // Non-normalized u8 UVs keep their integer values [0, 3]
+        let wx = m.positions[i][0u64] * 0.002f32 + 1.0f32
+        let wy = m.positions[i][1u64] * 0.002f32
+        assert approx_f32(m.uv0[i][0u64], (wx - 1.0f32) * 1.5f32, 1.0e-5f32)
+        assert approx_f32(m.uv0[i][1u64], wy * 1.5f32, 1.0e-5f32)
+    }
+
+    // Quantization alone (KHR_mesh_quantization without EXT_meshopt_compression): normalized i16
+    let bin2 = Vec.new<u8>()
+    let pts: [[i16; 4]; 3] = [[0i16, 0i16, 0i16, 0i16], [32767i16, 0i16, 0i16, 0i16], [0i16, -32767i16, 0i16, 0i16]]
+    for i in 0u64..3u64 { for c in 0u64..4u64 { ge_push_i16_le(mut bin2, pts[i][c]) } }
+    let doc2 = "{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"extensionsUsed\":[\"KHR_mesh_quantization\"],\"extensionsRequired\":[\"KHR_mesh_quantization\"],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5122,\"normalized\":true,\"count\":3,\"type\":\"VEC3\",\"min\":[0,-32767,0],\"max\":[32767,0,0]}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":24,\"byteStride\":8}],\"buffers\":[{\"byteLength\":24}]}"
+    let glb2 = encode_glb_container(doc2, bin2.view_of())
+    let sc2 = parse_gltf_scene("tri.glb", glb2.view_of(), .None, ImportLimits.default(), PureFallbackCodecSeam {})?
+    assert approx_f32(sc2.bounds_min[0u64], 0.0f32, 1.0e-5f32)
+    assert approx_f32(sc2.bounds_min[1u64], -1.0f32, 1.0e-5f32)
+    assert approx_f32(sc2.bounds_max[0u64], 1.0f32, 1.0e-5f32)
+    assert approx_f32(sc2.bounds_max[1u64], 0.0f32, 1.0e-5f32)
+}
+
+// ============================================================================
+// 4. Malformed compressed geometry rejection with actionable messages
+// ============================================================================
+
+priv fn ge_expect_err(doc: str, bin: [u8]) -> str {
+    let glb = encode_glb_container(doc, bin)
+    match (try parse_gltf_scene("bad.glb", glb.view_of(), .None, ImportLimits.default(), PureFallbackCodecSeam {})) {
+        .Ok(_) => ""
+        .Err(e) => ge_err_msg(e)
+    }
+}
+
+test "malformed_compressed_geometry_is_rejected_with_a_reason" {
+    let (_qdoc, qbin) = build_quantized_quad_doc_and_bin()?
+    let s_pos = ge_b64_decode(QUAD_MOPT_POS_B64)?
+    let len0 = s_pos.len()
+
+    // Bad meshopt mode
+    let d_mode = "{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5123,\"count\":4,\"type\":\"VEC3\"}],\"bufferViews\":[{\"buffer\":1,\"byteOffset\":0,\"byteLength\":32,\"byteStride\":8,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteOffset\":0,\"byteLength\":${len0},\"byteStride\":8,\"count\":4,\"mode\":\"POINTS\",\"filter\":\"NONE\"}}}],\"buffers\":[{\"byteLength\":${qbin.len()}},{\"byteLength\":32,\"extensions\":{\"EXT_meshopt_compression\":{\"fallback\":true}}}]}"
+    assert ge_str_contains(ge_expect_err(d_mode, qbin.view_of()), "unknown meshopt mode")
+
+    // Bad meshopt filter
+    let d_filt = "{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5123,\"count\":4,\"type\":\"VEC3\"}],\"bufferViews\":[{\"buffer\":1,\"byteOffset\":0,\"byteLength\":32,\"byteStride\":8,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteOffset\":0,\"byteLength\":${len0},\"byteStride\":8,\"count\":4,\"mode\":\"ATTRIBUTES\",\"filter\":\"WAVELET\"}}}],\"buffers\":[{\"byteLength\":${qbin.len()}},{\"byteLength\":32,\"extensions\":{\"EXT_meshopt_compression\":{\"fallback\":true}}}]}"
+    assert ge_str_contains(ge_expect_err(d_filt, qbin.view_of()), "unknown meshopt filter")
+
+    // Truncated meshopt byteLength (3)
+    let d_corrupt = "{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5123,\"count\":4,\"type\":\"VEC3\"}],\"bufferViews\":[{\"buffer\":1,\"byteOffset\":0,\"byteLength\":32,\"byteStride\":8,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteOffset\":0,\"byteLength\":3,\"byteStride\":8,\"count\":4,\"mode\":\"ATTRIBUTES\",\"filter\":\"NONE\"}}}],\"buffers\":[{\"byteLength\":${qbin.len()}},{\"byteLength\":32,\"extensions\":{\"EXT_meshopt_compression\":{\"fallback\":true}}}]}"
+    assert ge_str_contains(ge_expect_err(d_corrupt, qbin.view_of()), "corrupt meshopt")
+
+    // Overflowing meshopt byteLength (1 << 40)
+    let d_big = "{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5123,\"count\":4,\"type\":\"VEC3\"}],\"bufferViews\":[{\"buffer\":1,\"byteOffset\":0,\"byteLength\":32,\"byteStride\":8,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteOffset\":0,\"byteLength\":1099511627776,\"byteStride\":8,\"count\":4,\"mode\":\"ATTRIBUTES\",\"filter\":\"NONE\"}}}],\"buffers\":[{\"byteLength\":${qbin.len()}},{\"byteLength\":32,\"extensions\":{\"EXT_meshopt_compression\":{\"fallback\":true}}}]}"
+    assert ge_str_contains(ge_expect_err(d_big, qbin.view_of()), "invalid glTF buffer view")
+
+    // Meshopt extension pointing at fallback buffer
+    let d_fb = "{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5123,\"count\":4,\"type\":\"VEC3\"}],\"bufferViews\":[{\"buffer\":1,\"byteOffset\":0,\"byteLength\":32,\"byteStride\":8,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":1,\"byteOffset\":0,\"byteLength\":${len0},\"byteStride\":8,\"count\":4,\"mode\":\"ATTRIBUTES\",\"filter\":\"NONE\"}}}],\"buffers\":[{\"byteLength\":${qbin.len()}},{\"byteLength\":32,\"extensions\":{\"EXT_meshopt_compression\":{\"fallback\":true}}}]}"
+    assert ge_str_contains(ge_expect_err(d_fb, qbin.view_of()), "fallback buffer")
+
+    // BufferView byteLength disagrees with count * byteStride
+    let d_stride = "{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5123,\"count\":4,\"type\":\"VEC3\"}],\"bufferViews\":[{\"buffer\":1,\"byteOffset\":0,\"byteLength\":12,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteOffset\":0,\"byteLength\":${len0},\"byteStride\":3,\"count\":6,\"mode\":\"TRIANGLES\",\"filter\":\"NONE\"}}}],\"buffers\":[{\"byteLength\":${qbin.len()}},{\"byteLength\":32,\"extensions\":{\"EXT_meshopt_compression\":{\"fallback\":true}}}]}"
+    assert ge_str_contains(ge_expect_err(d_stride, qbin.view_of()), "disagree")
+
+    // Buffer without URI or fallback extension has no data
+    let d_nodata = "{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5123,\"count\":4,\"type\":\"VEC3\"}],\"bufferViews\":[{\"buffer\":1,\"byteOffset\":0,\"byteLength\":32,\"byteStride\":8,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteOffset\":0,\"byteLength\":${len0},\"byteStride\":8,\"count\":4,\"mode\":\"ATTRIBUTES\",\"filter\":\"NONE\"}}}],\"buffers\":[{\"byteLength\":${qbin.len()}},{\"byteLength\":32,\"extensions\":{}}]}"
+    assert ge_str_contains(ge_expect_err(d_nodata, qbin.view_of()), "no data")
+
+    // Sparse quantized accessor rejected
+    let d_sparse = "{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5123,\"count\":4,\"type\":\"VEC3\",\"sparse\":{\"count\":1,\"indices\":{\"bufferView\":0,\"componentType\":5123},\"values\":{\"bufferView\":0}}}],\"bufferViews\":[{\"buffer\":1,\"byteOffset\":0,\"byteLength\":32,\"byteStride\":8,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteOffset\":0,\"byteLength\":${len0},\"byteStride\":8,\"count\":4,\"mode\":\"ATTRIBUTES\",\"filter\":\"NONE\"}}}],\"buffers\":[{\"byteLength\":${qbin.len()}},{\"byteLength\":32,\"extensions\":{\"EXT_meshopt_compression\":{\"fallback\":true}}}]}"
+    assert ge_str_contains(ge_expect_err(d_sparse, qbin.view_of()), "sparse quantized")
+
+    // Accessor count exceeds bufferView range
+    let d_range = "{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5123,\"count\":400,\"type\":\"VEC3\"}],\"bufferViews\":[{\"buffer\":1,\"byteOffset\":0,\"byteLength\":32,\"byteStride\":8,\"extensions\":{\"EXT_meshopt_compression\":{\"buffer\":0,\"byteOffset\":0,\"byteLength\":${len0},\"byteStride\":8,\"count\":4,\"mode\":\"ATTRIBUTES\",\"filter\":\"NONE\"}}}],\"buffers\":[{\"byteLength\":${qbin.len()}},{\"byteLength\":32,\"extensions\":{\"EXT_meshopt_compression\":{\"fallback\":true}}}]}"
+    assert ge_str_contains(ge_expect_err(d_range, qbin.view_of()), "stride or range")
+
+    // Orphan view left pointing at fallback buffer without meshopt extension
+    let d_orphan = "{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5123,\"count\":4,\"type\":\"VEC3\"}],\"bufferViews\":[{\"buffer\":1,\"byteOffset\":0,\"byteLength\":32,\"byteStride\":8}],\"buffers\":[{\"byteLength\":${qbin.len()}},{\"byteLength\":32,\"extensions\":{\"EXT_meshopt_compression\":{\"fallback\":true}}}]}"
+    assert ge_str_contains(ge_expect_err(d_orphan, qbin.view_of()), "fallback buffer")
+
+    // Truncated GLB containers rejected cleanly
+    let whole = encode_glb_container(_qdoc, qbin.view_of())
+    let cuts: [u64; 5] = [5u64, 12u64, 19u64, 24u64, whole.len() - 3u64]
+    for ci in 0u64..5u64 {
+        assert (try parse_gltf_scene("cut.glb", whole.view_of()[0u64..cuts[ci]], .None, ImportLimits.default(), PureFallbackCodecSeam {})).is_err()
+    }
+}
+
+// ============================================================================
+// 5. Fuzzing damaged Draco & Meshopt binary chunks: zero panics
+// ============================================================================
+
+@overflow(wrap)
+priv fn ge_xorshift64(mut state: u64) -> u64 {
+    state ^= state << 13u64
+    state ^= state >> 7u64
+    state ^= state << 17u64
+    state
+}
+
+test "damaged_streams_return_errors_without_panicking" {
+    let s0 = ge_b64_decode(DRACO_GRID_SPEED_0_B64)?
+    let s10 = ge_b64_decode(DRACO_GRID_SPEED_10_B64)?
+    let (qdoc, qbin) = build_quantized_quad_doc_and_bin()?
+    let (mdoc, mbin) = build_meshopt_panel_doc_and_bin(false)?
+
+    let sources = Vec.new<Vec<u8>>()
+    sources.push(build_draco_grid_glb(s0.view_of()))
+    sources.push(build_draco_grid_glb(s10.view_of()))
+    sources.push(encode_glb_container(qdoc, qbin.view_of()))
+    sources.push(encode_glb_container(mdoc, mbin.view_of()))
+
+    let state: u64 = 0x9e3779b97f4a7c15u64
+    for si in 0u64..sources.len() {
+        let src = sources[si]
+        let jlen = read_u32_le(src.view_of(), 12u64)?.to_u64()
+        let start = 20u64 + jlen + 8u64
+        for _round in 0u64..150u64 {
+            let damaged = Vec.with_capacity<u8>(src.len())
+            push_bytes(mut damaged, src.view_of())
+            let nmut = 1u64 + (ge_xorshift64(mut state) % 6u64)
+            for _m in 0u64..nmut {
+                let at = start + (ge_xorshift64(mut state) % (damaged.len() - start))
+                let kind = ge_xorshift64(mut state) % 3u64
+                damaged[at] = if kind == 0u64 { 0u8 } else if kind == 1u64 { 255u8 } else { (ge_xorshift64(mut state) & 0xFFu64).to_u8() }
+            }
+            let _ = try parse_gltf_scene("fuzz.glb", damaged.view_of(), .None, ImportLimits.default(), PureFallbackCodecSeam {})
+        }
+    }
+}
+
+// ============================================================================
+// 6. Documents that validating glTF readers would panic on are rejected
+// ============================================================================
+
+test "documents_the_validating_reader_would_panic_on_are_rejected" {
+    let (_pdoc, pbin) = build_plain_panel_doc_and_bin()
+    let (_mdoc, mbin) = build_meshopt_panel_doc_and_bin(false)?
+    let bins: [Vec<u8>; 2] = [move pbin, move mbin]
+
+    for bi in 0u64..2u64 {
+        let bin = bins[bi].view_of()
+        // Missing accessors array entirely
+        let d1 = "{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"buffers\":[{\"byteLength\":${bin.len()}}]}"
+        let m1 = ge_expect_err(d1, bin)
+        assert ge_str_contains(m1, "names POSITION accessor 0, which is missing")
+
+        // Out-of-range POSITION accessor 99
+        let d2 = "{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":99}}]}],\"accessors\":[],\"buffers\":[{\"byteLength\":${bin.len()}}]}"
+        let m2 = ge_expect_err(d2, bin)
+        assert ge_str_contains(m2, "names POSITION accessor 99")
+
+        // Unknown animation target path "twist"
+        let d3 = "{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"name\":\"n0\"}],\"animations\":[{\"samplers\":[{\"input\":0,\"output\":0}],\"channels\":[{\"sampler\":0,\"target\":{\"node\":0,\"path\":\"twist\"}}]}],\"buffers\":[{\"byteLength\":${bin.len()}}]}"
+        let m3 = ge_expect_err(d3, bin)
+        assert ge_str_contains(m3, "targets the unknown path twist")
+
+        // Animation targeting missing node 40
+        let d4 = "{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"name\":\"n0\"}],\"animations\":[{\"samplers\":[{\"input\":0,\"output\":0}],\"channels\":[{\"sampler\":0,\"target\":{\"node\":40,\"path\":\"translation\"}}]}],\"buffers\":[{\"byteLength\":${bin.len()}}]}"
+        let m4 = ge_expect_err(d4, bin)
+        assert ge_str_contains(m4, "targets node 40, which is missing")
+    }
+}

@@ -313,10 +313,73 @@ pub fn SoundOutput.play(mut s: SoundOutput, cue: str) needs { pe.ffi.sdl3.Sdl3Ra
     s.send()
 }
 
+fn SoundOutput.menu_sound(mut s: SoundOutput, data: std.json.Value) needs { pe.ffi.sdl3.Sdl3Raw } {
+    if data.get_view("cue") is .Some(.Str { .. }) && sound.SoundAsk.read(data.encode()) is .Some(ask) {
+        s.look()
+        s.conductor.play_request(ask)
+        s.send()
+    }
+}
+
 pub fn SoundOutput.set_prefs(mut s: SoundOutput, prefs: sound.SoundPrefs) needs { pe.ffi.sdl3.Sdl3Raw } {
     s.look()
     s.conductor.set_prefs(prefs)
     s.send()
+}
+
+/// Sets the deterministic RNG seed for procedural audio graphs and randomized cues.
+pub fn SoundOutput.set_seed(mut s: SoundOutput, seed: u32) {
+    s.conductor.set_seed(seed)
+}
+
+/// Decodes and installs an audio recording (PCM16 WAV, Float32 WAV, or cooked IMA-ADPCM)
+/// into the live mixer, binds it for `sample`/`ir.file` graph nodes, and bakes ready graphs.
+pub fn SoundOutput.load_file(mut s: SoundOutput, name: str, bytes: [u8]) -> Result<sound.Recording, str> needs { pe.ffi.sdl3.Sdl3Raw } {
+    s.look()
+    let rec = s.conductor.load_file(name, bytes)?
+    s.send()
+    .Ok(rec)
+}
+
+/// Loads all recording files referenced by `plan.files` and `plan.sample_files` from `root`
+/// and `project.assets` into `s`. Returns one diagnostic line per asset that could not be loaded.
+pub fn SoundOutput.load_project_files(mut s: SoundOutput, root: str, project: world.Project) -> Vec<str> needs { std.sys.Fs, pe.ffi.sdl3.Sdl3Raw } {
+    let wanted = Vec.new<str>()
+    for i in 0u64..s.conductor.plan.files.len() {
+        let name = s.conductor.plan.files[i]
+        if !wanted.contains(name) { wanted.push(name.clone()) }
+    }
+    for i in 0u64..s.conductor.plan.sample_files.len() {
+        let name = s.conductor.plan.sample_files[i]
+        if !wanted.contains(name) { wanted.push(name.clone()) }
+    }
+    let issues = Vec.new<str>()
+    for i in 0u64..wanted.len() {
+        let name = wanted[i]
+        let loaded: Result<Vec<u8>, str> = match project.assets.get_view(name) {
+            .Some(asset) => asset_bytes(root, asset)
+            .None => read_audio_fallback(root, name)
+        }
+        match move loaded {
+            .Ok(bytes) => {
+                if s.load_file(name, bytes.view_of()) is .Err(why) {
+                    issues.push("audio/${name}: ${why}")
+                }
+            }
+            .Err(why) => issues.push("audio/${name}: ${why}")
+        }
+    }
+    issues
+}
+
+priv fn read_audio_fallback(root: str, name: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let candidates: [str; 3] = ["${root}/${name}", "${root}/assets/${name}", "${root}/assets/${name}.wav"]
+    for i in 0u64..3u64 {
+        if (try std.sys.Fs.read(candidates[i])) is .Ok(raw) {
+            return .Ok(move raw)
+        }
+    }
+    .Err("sound asset '${name}' was not found in project assets or folder")
 }
 
 /// The game rests, for example because nobody sees its window.
@@ -350,7 +413,7 @@ pub fn SoundOutput.resume(mut s: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
 pub fn SoundOutput.health(s: SoundOutput) -> SoundHealth needs { pe.ffi.sdl3.Sdl3Raw } {
     let gaps = if s.ring.stats() is .Some(st) { st.underruns } else { 0u64 }
     let longest = std.sync.Shared.with(s.dial, { d => d.longest.load(.Relaxed) })
-    let mixed = if !s.here.is_empty() { s.here[0u64].mixer.frame } else { std.sync.Shared.with(s.dial, { d => d.frame.load(.Acquire) }) }
+    let mixed = if !s.here.is_empty() { s.tape.samples.len() / 2u64 } else { std.sync.Shared.with(s.dial, { d => d.frame.load(.Acquire) }) }
     SoundHealth { gaps, ahead: if s.connected { ring_look(s.ring).ahead(s.rate) } else { 0u64 }, longest_ms: longest.to_f64() / 1000000.0f64, frame: mixed }
 }
 

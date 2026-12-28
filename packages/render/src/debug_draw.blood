@@ -1,12 +1,16 @@
 /// Immediate-mode presentation-only 3D debug draw primitives (lines, boxes, spheres,
 /// points, labels) locked byte-for-byte against `crates/render/src/shaders/debug_draw.wgsl`
-/// and `crates/render/src/debug_draw.rs` (`f51dca77f`).
+/// and `crates/render/src/debug_draw.rs` (`origin/main`).
 namespace pe_render
 
 pub const DEBUG_DEFAULT_CAPACITY: u64 = 16_384u64
 pub const DEBUG_MAX_MARKS: u64        = 2_097_152u64
 pub const DEBUG_MAX_LABEL: u64        = 512u64
 pub const DEBUG_SPHERE_SEGMENTS: u32  = 24u32
+
+pub const DEBUG_DEFAULT_COLOR: [f32; 4] = [1.0f32, 0.85f32, 0.2f32, 1.0f32]
+pub const DEBUG_ADVANCE_X: f32          = 6.0f32
+pub const DEBUG_ADVANCE_Y: f32          = 8.0f32
 
 pub const DEBUG_KIND_LINE: u32  = 0u32
 pub const DEBUG_KIND_POINT: u32 = 1u32
@@ -33,7 +37,28 @@ pub fn DebugSceneGpu.new(clip: pe_math.Mat4, width: u32, height: u32, srgb: f32)
     }
 }
 
+pub fn DebugSceneGpu.with_depth_offset(
+    clip: pe_math.Mat4,
+    width: u32,
+    height: u32,
+    depth_off_x: f32,
+    depth_off_y: f32,
+    srgb: f32,
+) -> DebugSceneGpu {
+    DebugSceneGpu {
+        clip: Mat4Gpu.from_mat4(clip)
+        viewport_depth_off: f32x4(width.to_f32(), height.to_f32(), depth_off_x, depth_off_y)
+        srgb_pad: f32x4(srgb, 0.0f32, 0.0f32, 0.0f32)
+    }
+}
+
 /// Exact 64-byte `std430` instanced debug primitive matching `debug_draw.wgsl::Mark`.
+///
+/// - Line: `a.xyz` and `b.xyz` are world ends, `a.w` the half width in pixels.
+/// - Point: `a.xyz` is the world centre, `a.w` the radius in pixels.
+/// - Glyph: `a.xyz` is the label's world anchor, `a.w` pixels per font cell,
+///   `b.xy` the glyph's offset from the anchor in cells, `data[1]` and
+///   `data[2]` the 35 glyph bits.
 @repr(C, nopad)
 @align(16)
 @pod
@@ -46,7 +71,159 @@ pub struct DebugMarkGpu {
     pub data: simd<u32, 4>
 }
 
-/// Immediate-mode 3D debug primitive accumulator (`debug_draw.rs::Built`).
+// ---------------------------------------------------------------------------
+// 5x7 Printable ASCII Bitmap Font (`origin/main:crates/render/src/debug_draw.rs`)
+// ---------------------------------------------------------------------------
+
+/// Printable ASCII (codepoints 32..127), 5 by 7, bit `row * 5 + column` lit, row 0 at top.
+/// Exact 1:1 table from `origin/main:crates/render/src/debug_draw.rs::FONT`.
+priv const DEBUG_FONT: [u64; 95] = [
+    0x000000000u64, //  32 space
+    0x100421084u64, //  33 !
+    0x00000294au64, //  34 "
+    0x295f57d4au64, //  35 #
+    0x11f4717c4u64, //  36 $
+    0x672222273u64, //  37 %
+    0x593511526u64, //  38 &
+    0x000001084u64, //  39 '
+    0x208210888u64, //  40 (
+    0x088842082u64, //  41 )
+    0x009575480u64, //  42 *
+    0x0084f9080u64, //  43 +
+    0x110c00000u64, //  44 ,
+    0x0000f8000u64, //  45 -
+    0x318000000u64, //  46 .
+    0x042222210u64, //  47 /
+    0x3a33ae62eu64, //  48 0
+    0x3884210c4u64, //  49 1
+    0x7c444422eu64, //  50 2
+    0x3a306422eu64, //  51 3
+    0x211f4a988u64, //  52 4
+    0x3a3083c3fu64, //  53 5
+    0x3a317844cu64, //  54 6
+    0x08422221fu64, //  55 7
+    0x3a317462eu64, //  56 8
+    0x1910f462eu64, //  57 9
+    0x018c03180u64, //  58 :
+    0x110c03180u64, //  59 ;
+    0x208208888u64, //  60 <
+    0x001f07c00u64, //  61 =
+    0x088882082u64, //  62 >
+    0x10044422eu64, //  63 ?
+    0x383daf62eu64, //  64 @
+    0x4631fc62eu64, //  65 A
+    0x3e317c62fu64, //  66 B
+    0x3a210862eu64, //  67 C
+    0x3e318c62fu64, //  68 D
+    0x7c217843fu64, //  69 E
+    0x04217843fu64, //  70 F
+    0x7a31e862eu64, //  71 G
+    0x4631fc631u64, //  72 H
+    0x38842108eu64, //  73 I
+    0x19284211cu64, //  74 J
+    0x452519531u64, //  75 K
+    0x7c2108421u64, //  76 L
+    0x4631ad771u64, //  77 M
+    0x4631cd671u64, //  78 N
+    0x3a318c62eu64, //  79 O
+    0x04217c62fu64, //  80 P
+    0x59358c62eu64, //  81 Q
+    0x45257c62fu64, //  82 R
+    0x3e107043eu64, //  83 S
+    0x10842109fu64, //  84 T
+    0x3a318c631u64, //  85 U
+    0x11518c631u64, //  86 V
+    0x4775ac631u64, //  87 W
+    0x462a22a31u64, //  88 X
+    0x108422a31u64, //  89 Y
+    0x7c222221fu64, //  90 Z
+    0x38421084eu64, //  91 [
+    0x420820821u64, //  92 backslash
+    0x39084210eu64, //  93 ]
+    0x000004544u64, //  94 ^
+    0x7c0000000u64, //  95 _
+    0x000002082u64, //  96 `
+    0x7a3e83800u64, //  97 a
+    0x3e318bc21u64, //  98 b
+    0x3a218b800u64, //  99 c
+    0x7a318fa10u64, // 100 d
+    0x383f8b800u64, // 101 e
+    0x084238a4cu64, // 102 f
+    0x3a1e8c7c0u64, // 103 g
+    0x46319b421u64, // 104 h
+    0x388421804u64, // 105 i
+    0x192843008u64, // 106 j
+    0x24a32a421u64, // 107 k
+    0x388421086u64, // 108 l
+    0x56b5aac00u64, // 109 m
+    0x46319b400u64, // 110 n
+    0x3a318b800u64, // 111 o
+    0x042f8c5e0u64, // 112 p
+    0x421e8c7c0u64, // 113 q
+    0x04219b400u64, // 114 r
+    0x3e0e0f800u64, // 115 s
+    0x324211c42u64, // 116 t
+    0x5b318c400u64, // 117 u
+    0x11518c400u64, // 118 v
+    0x2ab58c400u64, // 119 w
+    0x454454400u64, // 120 x
+    0x3a1e8c620u64, // 121 y
+    0x7c4447c00u64, // 122 z
+    0x208411088u64, // 123 {
+    0x108421084u64, // 124 |
+    0x088441082u64, // 125 }
+    0x0008a8800u64, // 126 ~
+]
+
+/// Bit `row * 5 + column` is lit, row 0 at the top. Codepoints outside printable
+/// ASCII (`32..127`) draw as `'?'`.
+pub fn debug_glyph(codepoint: u32) -> u64 {
+    let idx: u64 = if codepoint >= 32u32 && codepoint < 127u32 {
+        (codepoint - 32u32).to_u64()
+    } else {
+        (63u32 - 32u32).to_u64()
+    }
+    DEBUG_FONT[idx]
+}
+
+/// Decodes at most `max_chars` UTF-8 scalar codepoints from `text`.
+priv fn debug_utf8_codepoints(text: str, max_chars: u64) -> Vec<u32> {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let out = Vec.with_capacity<u32>(if n < max_chars { n } else { max_chars })
+    let i: u64 = 0u64
+    while i < n && out.len() < max_chars {
+        let b0 = bytes[i].to_u32()
+        if b0 < 0x80u32 {
+            out.push(b0)
+            i += 1u64
+        } else if (b0 & 0xe0u32) == 0xc0u32 && i + 1u64 < n {
+            let b1 = bytes[i + 1u64].to_u32()
+            out.push(((b0 & 0x1fu32) << 6u32) | (b1 & 0x3fu32))
+            i += 2u64
+        } else if (b0 & 0xf0u32) == 0xe0u32 && i + 2u64 < n {
+            let b1 = bytes[i + 1u64].to_u32()
+            let b2 = bytes[i + 2u64].to_u32()
+            out.push(((b0 & 0x0fu32) << 12u32) | ((b1 & 0x3fu32) << 6u32) | (b2 & 0x3fu32))
+            i += 3u64
+        } else if (b0 & 0xf8u32) == 0xf0u32 && i + 3u64 < n {
+            let b1 = bytes[i + 1u64].to_u32()
+            let b2 = bytes[i + 2u64].to_u32()
+            let b3 = bytes[i + 3u64].to_u32()
+            out.push(((b0 & 0x07u32) << 18u32) | ((b1 & 0x3fu32) << 12u32) | ((b2 & 0x3fu32) << 6u32) | (b3 & 0x3fu32))
+            i += 4u64
+        } else {
+            out.push(0xfffdu32)
+            i += 1u64
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Immediate-Mode 3D Debug Primitive Accumulator (`debug_draw.rs::Built`)
+// ---------------------------------------------------------------------------
+
 pub struct DebugDrawList {
     pub marks: Vec<DebugMarkGpu>
     pub accepted: [u32; 5] // lines, boxes, spheres, points, labels
@@ -70,6 +247,27 @@ pub fn DebugDrawList.clear(mut list: DebugDrawList) {
     list.skipped = 0u32
 }
 
+priv fn DebugDrawList.has_room(list: DebugDrawList, count: u64) -> bool {
+    if count > list.limit { return false }
+    list.marks.len() <= list.limit - count
+}
+
+priv fn DebugDrawList.push_stroke_flags(
+    mut list: DebugDrawList,
+    a: pe_math.Vec3,
+    b: pe_math.Vec3,
+    half_px: f32,
+    color: [f32; 4],
+    flags: u32,
+) {
+    list.marks.push(DebugMarkGpu {
+        a: f32x4(a.x, a.y, a.z, half_px)
+        b: f32x4(b.x, b.y, b.z, 0.0f32)
+        color: f32x4(color[0u64], color[1u64], color[2u64], color[3u64])
+        data: u32x4(flags, 0u32, 0u32, 0u32)
+    })
+}
+
 priv fn DebugDrawList.push_stroke(
     mut list: DebugDrawList,
     a: pe_math.Vec3,
@@ -79,12 +277,7 @@ priv fn DebugDrawList.push_stroke(
     xray: bool,
 ) {
     let flags = DEBUG_KIND_LINE | (if xray { DEBUG_FLAG_XRAY } else { 0u32 })
-    list.marks.push(DebugMarkGpu {
-        a: f32x4(a.x, a.y, a.z, half_px)
-        b: f32x4(b.x, b.y, b.z, 0.0f32)
-        color: f32x4(color.x, color.y, color.z, color.w)
-        data: u32x4(flags, 0u32, 0u32, 0u32)
-    })
+    list.push_stroke_flags(a, b, half_px, [color.x, color.y, color.z, color.w], flags)
 }
 
 pub fn DebugDrawList.add_line(
@@ -95,7 +288,7 @@ pub fn DebugDrawList.add_line(
     color: pe_math.Vec4,
     xray: bool,
 ) -> bool {
-    if list.marks.len() + 1u64 > list.limit { list.skipped += 1u32; return false }
+    if !list.has_room(1u64) { list.skipped += 1u32; return false }
     let half = pe_math.f32_clamp(width_px, 1.0f32, 8.0f32) * 0.5f32
     list.push_stroke(from, to, half, color, xray)
     list.accepted[0u64] += 1u32
@@ -111,20 +304,24 @@ pub fn DebugDrawList.add_box(
     color: pe_math.Vec4,
     xray: bool,
 ) -> bool {
-    if list.marks.len() + 12u64 > list.limit { list.skipped += 1u32; return false }
+    if !list.has_room(12u64) { list.skipped += 1u32; return false }
     let half = pe_math.f32_clamp(width_px, 1.0f32, 8.0f32) * 0.5f32
-    let sx: [f32; 8] = [-1.0f32, 1.0f32, 1.0f32, -1.0f32, -1.0f32, 1.0f32, 1.0f32, -1.0f32]
-    let sy: [f32; 8] = [-1.0f32, -1.0f32, -1.0f32, -1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32]
-    let sz: [f32; 8] = [-1.0f32, -1.0f32, 1.0f32, 1.0f32, -1.0f32, -1.0f32, 1.0f32, 1.0f32]
+    let flags = DEBUG_KIND_LINE | (if xray { DEBUG_FLAG_XRAY } else { 0u32 })
+    let col: [f32; 4] = [color.x, color.y, color.z, color.w]
     let c: [pe_math.Vec3; 8] = [pe_math.Vec3.zero(); 8]
     for i in 0u64..8u64 {
-        let local = pe_math.Vec3.new(half_extents.x * sx[i], half_extents.y * sy[i], half_extents.z * sz[i])
+        let sx = if ((i >> 0u64) & 1u64) == 1u64 { 1.0f32 } else { -1.0f32 }
+        let sy = if ((i >> 1u64) & 1u64) == 1u64 { 1.0f32 } else { -1.0f32 }
+        let sz = if ((i >> 2u64) & 1u64) == 1u64 { 1.0f32 } else { -1.0f32 }
+        let local = pe_math.Vec3.new(half_extents.x * sx, half_extents.y * sy, half_extents.z * sz)
         c[i] = center.add(rot.mul_vec3(local))
     }
-    let e0: [u64; 12] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 0u64, 1u64, 2u64, 3u64]
-    let e1: [u64; 12] = [1u64, 2u64, 3u64, 0u64, 5u64, 6u64, 7u64, 4u64, 4u64, 5u64, 6u64, 7u64]
-    for e in 0u64..12u64 {
-        list.push_stroke(c[e0[e]], c[e1[e]], half, color, xray)
+    for i in 0u64..8u64 {
+        for bit in 0u64..3u64 {
+            if ((i >> bit) & 1u64) == 0u64 {
+                list.push_stroke_flags(c[i], c[i | (1u64 << bit)], half, col, flags)
+            }
+        }
     }
     list.accepted[1u64] += 1u32
     true
@@ -139,30 +336,37 @@ pub fn DebugDrawList.add_sphere(
     xray: bool,
 ) -> bool {
     let needed = (DEBUG_SPHERE_SEGMENTS * 3u32).to_u64()
-    if list.marks.len() + needed > list.limit || radius <= 0.0f32 { list.skipped += 1u32; return false }
+    if !list.has_room(needed) || radius < 0.0f32 || radius > 1.0e6f32 || !std.f32.is_finite(radius) {
+        list.skipped += 1u32
+        return false
+    }
     let half = pe_math.f32_clamp(width_px, 1.0f32, 8.0f32) * 0.5f32
+    let flags = DEBUG_KIND_LINE | (if xray { DEBUG_FLAG_XRAY } else { 0u32 })
+    let col: [f32; 4] = [color.x, color.y, color.z, color.w]
     let step = pe_math.TAU_F32 / DEBUG_SPHERE_SEGMENTS.to_f32()
-    for i in 0u32..DEBUG_SPHERE_SEGMENTS {
-        let a0 = i.to_f32() * step
-        let a1 = (i + 1u32).to_f32() * step
-        let (s0, c0) = std.f32.sin_cos(a0)
-        let (s1, c1) = std.f32.sin_cos(a1)
-        // XY, XZ, YZ great circles
-        list.push_stroke(
-            center.add(pe_math.Vec3.new(c0 * radius, s0 * radius, 0.0f32)),
-            center.add(pe_math.Vec3.new(c1 * radius, s1 * radius, 0.0f32)),
-            half, color, xray,
-        )
-        list.push_stroke(
-            center.add(pe_math.Vec3.new(c0 * radius, 0.0f32, s0 * radius)),
-            center.add(pe_math.Vec3.new(c1 * radius, 0.0f32, s1 * radius)),
-            half, color, xray,
-        )
-        list.push_stroke(
-            center.add(pe_math.Vec3.new(0.0f32, c0 * radius, s0 * radius)),
-            center.add(pe_math.Vec3.new(0.0f32, c1 * radius, s1 * radius)),
-            half, color, xray,
-        )
+    // Three contiguous 24-segment closed rings: XY, XZ, YZ (matching `debug_draw.rs`).
+    for plane in 0u32..3u32 {
+        for k in 0u32..DEBUG_SPHERE_SEGMENTS {
+            let a0 = k.to_f32() * step
+            let a1 = (k + 1u32).to_f32() * step
+            let (s0, c0) = std.f32.sin_cos(a0)
+            let (s1, c1) = std.f32.sin_cos(a1)
+            let p0 = if plane == 0u32 {
+                center.add(pe_math.Vec3.new(c0 * radius, s0 * radius, 0.0f32))
+            } else if plane == 1u32 {
+                center.add(pe_math.Vec3.new(c0 * radius, 0.0f32, s0 * radius))
+            } else {
+                center.add(pe_math.Vec3.new(0.0f32, c0 * radius, s0 * radius))
+            }
+            let p1 = if plane == 0u32 {
+                center.add(pe_math.Vec3.new(c1 * radius, s1 * radius, 0.0f32))
+            } else if plane == 1u32 {
+                center.add(pe_math.Vec3.new(c1 * radius, 0.0f32, s1 * radius))
+            } else {
+                center.add(pe_math.Vec3.new(0.0f32, c1 * radius, s1 * radius))
+            }
+            list.push_stroke_flags(p0, p1, half, col, flags)
+        }
     }
     list.accepted[2u64] += 1u32
     true
@@ -175,10 +379,10 @@ pub fn DebugDrawList.add_point(
     color: pe_math.Vec4,
     xray: bool,
 ) -> bool {
-    if list.marks.len() + 1u64 > list.limit { list.skipped += 1u32; return false }
+    if !list.has_room(1u64) { list.skipped += 1u32; return false }
     let flags = DEBUG_KIND_POINT | (if xray { DEBUG_FLAG_XRAY } else { 0u32 })
     list.marks.push(DebugMarkGpu {
-        a: f32x4(pos.x, pos.y, pos.z, pe_math.f32_clamp(radius_px, 1.0f32, 32.0f32))
+        a: f32x4(pos.x, pos.y, pos.z, pe_math.f32_clamp(radius_px, 0.5f32, 32.0f32))
         b: f32x4_zero()
         color: f32x4(color.x, color.y, color.z, color.w)
         data: u32x4(flags, 0u32, 0u32, 0u32)
@@ -195,19 +399,20 @@ pub fn DebugDrawList.add_label(
     color: pe_math.Vec4,
     xray: bool,
 ) -> bool {
-    let bytes: [u8] = text
-    let n = if bytes.len() > DEBUG_MAX_LABEL { DEBUG_MAX_LABEL } else { bytes.len() }
-    if n == 0u64 || list.marks.len() + n > list.limit { list.skipped += 1u32; return false }
+    let cps = debug_utf8_codepoints(text, DEBUG_MAX_LABEL)
+    let n = cps.len()
+    if !list.has_room(n) { list.skipped += 1u32; return false }
     let flags = DEBUG_KIND_GLYPH | (if xray { DEBUG_FLAG_XRAY } else { 0u32 })
-    let px = pe_math.f32_clamp(cell_px, 1.0f32, 8.0f32)
+    let cell = std.f32.round(pe_math.f32_clamp(cell_px, 1.0f32, 6.0f32))
+    let left = -(n.to_f32()) * DEBUG_ADVANCE_X * 0.5f32
+    let top_off = -DEBUG_ADVANCE_Y - 1.0f32
     for i in 0u64..n {
-        let ch = bytes[i].to_u32()
-        // Deterministic 35-bit glyph placeholder mask keyed by ASCII codepoint
-        let lo = (ch * 0x0101_0101u32) & 0x7fff_ffffu32
-        let hi = (ch >> 4u32) & 0xfu32
+        let bits = debug_glyph(cps[i])
+        let lo = (bits & 0xffff_ffffu64).to_u32()
+        let hi = ((bits >> 32u64) & 0xffff_ffffu64).to_u32()
         list.marks.push(DebugMarkGpu {
-            a: f32x4(anchor.x, anchor.y, anchor.z, px)
-            b: f32x4(i.to_f32() * 6.0f32, 0.0f32, 0.0f32, 0.0f32)
+            a: f32x4(anchor.x, anchor.y, anchor.z, cell)
+            b: f32x4(left + i.to_f32() * DEBUG_ADVANCE_X, top_off, 0.0f32, 0.0f32)
             color: f32x4(color.x, color.y, color.z, color.w)
             data: u32x4(flags, lo, hi, 0u32)
         })
@@ -226,23 +431,443 @@ pub fn DebugDrawList.pack_bytes(list: DebugDrawList) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// Immediate-Mode Debug Draw Render Pipeline (`debug_draw.wgsl`)
+// Lenient JSON Builder (`origin/main:crates/render/src/debug_draw.rs::build`)
 // ---------------------------------------------------------------------------
 
-pub const DEBUG_DRAW_BODY_WGSL: str = "struct DebugScene { clip: mat4x4<f32>, vp_off: vec4<f32>, srgb_pad: vec4<f32> }\n@group(0) @binding(0) var<uniform> scene: DebugScene;\n@vertex fn debugVertex(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.5, 1.0); }\n@fragment fn debugFragment() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.85, 0.2, 1.0); }\n"
+priv fn dbg_number(v: std.json.Value) -> Option<f32> {
+    let .Some(f) = v.as_f64() else { return .None }
+    let n = f.to_f32()
+    if std.f32.is_finite(n) { .Some(n) } else { .None }
+}
+
+priv fn dbg_vec3(v: std.json.Value) -> Option<pe_math.Vec3> {
+    let .List { items } = v else { return .None }
+    if items.len() != 3u64 { return .None }
+    let .Some(x) = dbg_number(items[0u64]) else { return .None }
+    let .Some(y) = dbg_number(items[1u64]) else { return .None }
+    let .Some(z) = dbg_number(items[2u64]) else { return .None }
+    let mx = pe_math.f32_max(std.f32.abs(x), pe_math.f32_max(std.f32.abs(y), std.f32.abs(z)))
+    if mx <= 1.0e6f32 { .Some(pe_math.Vec3.new(x, y, z)) } else { .None }
+}
+
+priv fn dbg_hex_nibble(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i32() }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_i32() }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_i32() }
+    -1i32
+}
+
+/// `"#rrggbb"`, `"#rrggbbaa"`, `[r,g,b]` or `[r,g,b,a]` with channels in `0..1`.
+priv fn dbg_color_field(item: std.json.Value) -> Option<[f32; 4]> {
+    let .Some(v) = item.get_view("color") else { return .Some(DEBUG_DEFAULT_COLOR) }
+    if v.as_str() is .Some(text) {
+        let bytes: [u8] = text
+        if bytes.len() == 0u64 || bytes[0u64] != 35u8 { return .None }
+        let hex_len = bytes.len() - 1u64
+        if hex_len != 6u64 && hex_len != 8u64 { return .None }
+        let ch: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        let pairs = hex_len / 2u64
+        for p in 0u64..pairs {
+            let hi = dbg_hex_nibble(bytes[1u64 + p * 2u64])
+            let lo = dbg_hex_nibble(bytes[1u64 + p * 2u64 + 1u64])
+            if hi < 0i32 || lo < 0i32 { return .None }
+            ch[p] = (hi * 16i32 + lo).to_f32() / 255.0f32
+        }
+        return .Some(ch)
+    }
+    if v is .List { items } {
+        if items.len() != 3u64 && items.len() != 4u64 { return .None }
+        let out: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+        for i in 0u64..items.len() {
+            let .Some(c) = dbg_number(items[i]) else { return .None }
+            out[i] = pe_math.f32_clamp(c, 0.0f32, 1.0f32)
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn dbg_scalar(item: std.json.Value, key: str, default: f32, low: f32, high: f32) -> Option<f32> {
+    match item.get_view(key) {
+        .None => .Some(default)
+        .Some(v) => match dbg_number(v) {
+            .Some(n) => .Some(pe_math.f32_clamp(n, low, high))
+            .None => .None
+        }
+    }
+}
+
+priv fn dbg_flags(item: std.json.Value, kind: u32) -> Option<u32> {
+    match item.get_view("xray") {
+        .None => .Some(kind)
+        .Some(.Bool { value }) => .Some(kind | (if value { DEBUG_FLAG_XRAY } else { 0u32 }))
+        .Some(_) => .None
+    }
+}
+
+priv fn dbg_pop_to(mut list: DebugDrawList, target_len: u64) {
+    while list.marks.len() > target_len {
+        let _ = try list.marks.pop()
+    }
+}
+
+/// Grows GPU mark buffer capacity by doubling up to `max_cap` (`debug_draw.rs::grow_mark_capacity`).
+pub fn debug_grow_mark_capacity(current: u64, needed: u64, max_cap: u64) -> u64 {
+    if max_cap == 0u64 { return 0u64 }
+    let target = if needed < max_cap { needed } else { max_cap }
+    let floor_def = if DEBUG_DEFAULT_CAPACITY < max_cap { DEBUG_DEFAULT_CAPACITY } else { max_cap }
+    let cap = if current > floor_def { current } else { floor_def }
+    if cap < 1u64 { cap = 1u64 }
+    while cap < target && cap < max_cap {
+        let next = if cap > max_cap / 2u64 { max_cap } else { cap * 2u64 }
+        if next <= cap { break }
+        cap = next
+    }
+    if cap > max_cap { max_cap } else { cap }
+}
+
+/// Converts a step's `debug` JSON value to marks up to `DEBUG_MAX_MARKS`. Never fails.
+pub fn build_debug_draw(debug: std.json.Value) -> DebugDrawList {
+    build_debug_draw_with_limit(debug, DEBUG_MAX_MARKS)
+}
+
+/// Converts a raw JSON text payload into marks up to `DEBUG_MAX_MARKS`. Never fails.
+pub fn build_debug_draw_str(json_text: str) -> DebugDrawList {
+    let .Ok(v) = try std.json.Value.parse(json_text) else {
+        let out = DebugDrawList.new(DEBUG_MAX_MARKS)
+        out.skipped = 1u32
+        return out
+    }
+    build_debug_draw_with_limit(v, DEBUG_MAX_MARKS)
+}
+
+/// Converts a step's `debug` JSON value to marks up to `max_marks` (`debug_draw.rs::build_with_limit`).
+pub fn build_debug_draw_with_limit(debug: std.json.Value, max_marks: u64) -> DebugDrawList {
+    let out = DebugDrawList {
+        marks: Vec.with_capacity<DebugMarkGpu>(if max_marks < 256u64 { max_marks } else { 256u64 })
+        accepted: [0u32; 5]
+        skipped: 0u32
+        limit: max_marks
+    }
+    if !(debug is .Object { .. }) {
+        out.skipped = 1u32
+        return out
+    }
+
+    // 1. lines
+    if debug.get_view("lines") is .Some(val) {
+        if val is .List { items } {
+            for i in 0u64..items.len() {
+                let item = items[i]
+                let before = out.marks.len()
+                let ok = false
+                if item is .Object { .. } {
+                    if item.get_view("from") is .Some(vf) && item.get_view("to") is .Some(vt) {
+                        if dbg_vec3(vf) is .Some(from)
+                            && dbg_vec3(vt) is .Some(to)
+                            && dbg_scalar(item, "width", 1.5f32, 1.0f32, 8.0f32) is .Some(w)
+                            && dbg_color_field(item) is .Some(col)
+                            && dbg_flags(item, DEBUG_KIND_LINE) is .Some(fl)
+                            && out.has_room(1u64)
+                        {
+                            out.push_stroke_flags(from, to, w * 0.5f32, col, fl)
+                            ok = true
+                        }
+                    }
+                }
+                if ok {
+                    out.accepted[0u64] += 1u32
+                } else {
+                    dbg_pop_to(mut out, before)
+                    out.skipped += 1u32
+                }
+            }
+        } else {
+            out.skipped += 1u32
+        }
+    }
+
+    // 2. boxes
+    if debug.get_view("boxes") is .Some(val) {
+        if val is .List { items } {
+            for i in 0u64..items.len() {
+                let item = items[i]
+                let before = out.marks.len()
+                let ok = false
+                if item is .Object { .. } {
+                    if item.get_view("center") is .Some(vc) && item.get_view("size") is .Some(vs) {
+                        if dbg_vec3(vc) is .Some(center) && dbg_vec3(vs) is .Some(sz) {
+                            let half_size = sz.scale(0.5f32)
+                            if half_size.x >= 0.0f32 && half_size.y >= 0.0f32 && half_size.z >= 0.0f32 {
+                                let rot_opt: Option<pe_math.Quat> = match item.get_view("rotation") {
+                                    .None => .Some(pe_math.Quat.identity())
+                                    .Some(.List { items: qa }) => {
+                                        if qa.len() == 4u64 {
+                                            if dbg_number(qa[0u64]) is .Some(qx)
+                                                && dbg_number(qa[1u64]) is .Some(qy)
+                                                && dbg_number(qa[2u64]) is .Some(qz)
+                                                && dbg_number(qa[3u64]) is .Some(qw)
+                                            {
+                                                let q = pe_math.Quat.from_xyzw(qx, qy, qz, qw)
+                                                let lsq = qx * qx + qy * qy + qz * qz + qw * qw
+                                                if lsq >= 0.5f32 && lsq <= 2.0f32 {
+                                                    .Some(q.normalize())
+                                                } else {
+                                                    .None
+                                                }
+                                            } else {
+                                                .None
+                                            }
+                                        } else {
+                                            .None
+                                        }
+                                    }
+                                    .Some(_) => .None
+                                }
+                                if rot_opt is .Some(rot)
+                                    && dbg_scalar(item, "width", 1.5f32, 1.0f32, 8.0f32) is .Some(w)
+                                    && dbg_color_field(item) is .Some(col)
+                                    && dbg_flags(item, DEBUG_KIND_LINE) is .Some(fl)
+                                    && out.has_room(12u64)
+                                {
+                                    let half = w * 0.5f32
+                                    let c: [pe_math.Vec3; 8] = [pe_math.Vec3.zero(); 8]
+                                    for ci in 0u64..8u64 {
+                                        let sx = if ((ci >> 0u64) & 1u64) == 1u64 { 1.0f32 } else { -1.0f32 }
+                                        let sy = if ((ci >> 1u64) & 1u64) == 1u64 { 1.0f32 } else { -1.0f32 }
+                                        let szs = if ((ci >> 2u64) & 1u64) == 1u64 { 1.0f32 } else { -1.0f32 }
+                                        let local = pe_math.Vec3.new(half_size.x * sx, half_size.y * sy, half_size.z * szs)
+                                        c[ci] = center.add(rot.mul_vec3(local))
+                                    }
+                                    for ci in 0u64..8u64 {
+                                        for bit in 0u64..3u64 {
+                                            if ((ci >> bit) & 1u64) == 0u64 {
+                                                out.push_stroke_flags(c[ci], c[ci | (1u64 << bit)], half, col, fl)
+                                            }
+                                        }
+                                    }
+                                    ok = true
+                                }
+                            }
+                        }
+                    }
+                }
+                if ok {
+                    out.accepted[1u64] += 1u32
+                } else {
+                    dbg_pop_to(mut out, before)
+                    out.skipped += 1u32
+                }
+            }
+        } else {
+            out.skipped += 1u32
+        }
+    }
+
+    // 3. spheres
+    if debug.get_view("spheres") is .Some(val) {
+        if val is .List { items } {
+            let needed = (DEBUG_SPHERE_SEGMENTS * 3u32).to_u64()
+            let step = pe_math.TAU_F32 / DEBUG_SPHERE_SEGMENTS.to_f32()
+            for i in 0u64..items.len() {
+                let item = items[i]
+                let before = out.marks.len()
+                let ok = false
+                if item is .Object { .. } {
+                    if item.get_view("center") is .Some(vc) && item.get_view("radius") is .Some(vr) {
+                        if dbg_vec3(vc) is .Some(center)
+                            && dbg_number(vr) is .Some(radius)
+                            && radius >= 0.0f32 && radius <= 1.0e6f32
+                            && dbg_scalar(item, "width", 1.5f32, 1.0f32, 8.0f32) is .Some(w)
+                            && dbg_color_field(item) is .Some(col)
+                            && dbg_flags(item, DEBUG_KIND_LINE) is .Some(fl)
+                            && out.has_room(needed)
+                        {
+                            let half = w * 0.5f32
+                            for plane in 0u32..3u32 {
+                                for k in 0u32..DEBUG_SPHERE_SEGMENTS {
+                                    let a0 = k.to_f32() * step
+                                    let a1 = (k + 1u32).to_f32() * step
+                                    let (s0, c0) = std.f32.sin_cos(a0)
+                                    let (s1, c1) = std.f32.sin_cos(a1)
+                                    let p0 = if plane == 0u32 {
+                                        center.add(pe_math.Vec3.new(c0 * radius, s0 * radius, 0.0f32))
+                                    } else if plane == 1u32 {
+                                        center.add(pe_math.Vec3.new(c0 * radius, 0.0f32, s0 * radius))
+                                    } else {
+                                        center.add(pe_math.Vec3.new(0.0f32, c0 * radius, s0 * radius))
+                                    }
+                                    let p1 = if plane == 0u32 {
+                                        center.add(pe_math.Vec3.new(c1 * radius, s1 * radius, 0.0f32))
+                                    } else if plane == 1u32 {
+                                        center.add(pe_math.Vec3.new(c1 * radius, 0.0f32, s1 * radius))
+                                    } else {
+                                        center.add(pe_math.Vec3.new(0.0f32, c1 * radius, s1 * radius))
+                                    }
+                                    out.push_stroke_flags(p0, p1, half, col, fl)
+                                }
+                            }
+                            ok = true
+                        }
+                    }
+                }
+                if ok {
+                    out.accepted[2u64] += 1u32
+                } else {
+                    dbg_pop_to(mut out, before)
+                    out.skipped += 1u32
+                }
+            }
+        } else {
+            out.skipped += 1u32
+        }
+    }
+
+    // 4. points
+    if debug.get_view("points") is .Some(val) {
+        if val is .List { items } {
+            for i in 0u64..items.len() {
+                let item = items[i]
+                let before = out.marks.len()
+                let ok = false
+                if item is .Object { .. } {
+                    if item.get_view("at") is .Some(va) {
+                        if dbg_vec3(va) is .Some(at)
+                            && dbg_scalar(item, "size", 6.0f32, 1.0f32, 32.0f32) is .Some(sz)
+                            && dbg_color_field(item) is .Some(col)
+                            && dbg_flags(item, DEBUG_KIND_POINT) is .Some(fl)
+                            && out.has_room(1u64)
+                        {
+                            out.marks.push(DebugMarkGpu {
+                                a: f32x4(at.x, at.y, at.z, sz * 0.5f32)
+                                b: f32x4_zero()
+                                color: f32x4(col[0u64], col[1u64], col[2u64], col[3u64])
+                                data: u32x4(fl, 0u32, 0u32, 0u32)
+                            })
+                            ok = true
+                        }
+                    }
+                }
+                if ok {
+                    out.accepted[3u64] += 1u32
+                } else {
+                    dbg_pop_to(mut out, before)
+                    out.skipped += 1u32
+                }
+            }
+        } else {
+            out.skipped += 1u32
+        }
+    }
+
+    // 5. labels
+    if debug.get_view("labels") is .Some(val) {
+        if val is .List { items } {
+            let top_off = -DEBUG_ADVANCE_Y - 1.0f32
+            for i in 0u64..items.len() {
+                let item = items[i]
+                let before = out.marks.len()
+                let ok = false
+                if item is .Object { .. } {
+                    if item.get_view("at") is .Some(va) && item.get_view("text") is .Some(vt) {
+                        if dbg_vec3(va) is .Some(at) && vt.as_str() is .Some(txt) {
+                            let cps = debug_utf8_codepoints(txt, DEBUG_MAX_LABEL)
+                            let n = cps.len()
+                            if dbg_scalar(item, "size", 2.0f32, 1.0f32, 6.0f32) is .Some(sz)
+                                && dbg_color_field(item) is .Some(col)
+                                && dbg_flags(item, DEBUG_KIND_GLYPH) is .Some(fl)
+                                && out.has_room(n)
+                            {
+                                let cell = std.f32.round(sz)
+                                let left = -(n.to_f32()) * DEBUG_ADVANCE_X * 0.5f32
+                                for ci in 0u64..n {
+                                    let bits = debug_glyph(cps[ci])
+                                    let lo = (bits & 0xffff_ffffu64).to_u32()
+                                    let hi = ((bits >> 32u64) & 0xffff_ffffu64).to_u32()
+                                    out.marks.push(DebugMarkGpu {
+                                        a: f32x4(at.x, at.y, at.z, cell)
+                                        b: f32x4(left + ci.to_f32() * DEBUG_ADVANCE_X, top_off, 0.0f32, 0.0f32)
+                                        color: f32x4(col[0u64], col[1u64], col[2u64], col[3u64])
+                                        data: u32x4(fl, lo, hi, 0u32)
+                                    })
+                                }
+                                ok = true
+                            }
+                        }
+                    }
+                }
+                if ok {
+                    out.accepted[4u64] += 1u32
+                } else {
+                    dbg_pop_to(mut out, before)
+                    out.skipped += 1u32
+                }
+            }
+        } else {
+            out.skipped += 1u32
+        }
+    }
+
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Immediate-Mode Debug Draw Render Pipeline (`packages/render/shaders/debug_draw.wgsl`)
+// ---------------------------------------------------------------------------
+
+/// Real WGSL source for the debug draw pass (`packages/render/shaders/debug_draw.wgsl`,
+/// byte-for-byte synced with `origin/main:crates/render/src/shaders/debug_draw.wgsl`).
+pub const DEBUG_DRAW_BODY_WGSL: str = WGSL_DEBUG_DRAW
+
+priv const DEBUG_ALPHA_BLEND: pe_gpu_abi.Blend = pe_gpu_abi.Blend {
+    color: pe_gpu_abi.BlendPart {
+        src: pe_gpu_abi.FACTOR_SRC_ALPHA
+        dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA
+        op: pe_gpu_abi.BLEND_ADD
+    }
+    alpha: pe_gpu_abi.BlendPart {
+        src: pe_gpu_abi.FACTOR_ONE
+        dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA
+        op: pe_gpu_abi.BLEND_ADD
+    }
+}
 
 pub struct DebugDrawPipelines {
     pub scene_buf: pe_gpu_abi.Buffer
     pub marks_buf: pe_gpu_abi.Buffer
-    pub bgl: pe_gpu_abi.BindGroupLayout
-    pub pipe_layout: pe_gpu_abi.PipelineLayout
+    pub marks_capacity: u64
+    pub dummy_depth_img: pe_gpu_abi.Image
+    pub dummy_depth_view: pe_gpu_abi.ImageView
+    pub bound_depth_view_id: u32
+    pub format: u32
+    pub shader: pe_gpu_abi.ShaderModule
     pub bg: pe_gpu_abi.BindGroup
     pub pipe: pe_gpu_abi.RenderPipeline
 }
 
-pub fn DebugDrawPipelines.create(mut device: pe_gpu_abi.GpuDevice, max_marks: u32) -> DebugDrawPipelines fails { pe_gpu_abi.AbiError } {
-    let cap = if max_marks > 0u32 { max_marks } else { 1u32 }
-    let m_bytes = cap.to_u64() * 64u64
+priv fn make_debug_draw_bind_group(
+    mut device: pe_gpu_abi.GpuDevice,
+    pipe: pe_gpu_abi.RenderPipeline,
+    scene_buf: pe_gpu_abi.Buffer,
+    marks_buf: pe_gpu_abi.Buffer,
+    depth_view_id: u32,
+) -> pe_gpu_abi.BindGroup fails { pe_gpu_abi.AbiError } {
+    device.create_bind_group(pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
+        whole(0u32, scene_buf),
+        whole(1u32, marks_buf),
+        pe_gpu_abi.BindGroupEntry {
+            binding: 2u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: depth_view_id, offset: 0u32, size: 0u32
+        },
+    ])?
+}
+
+pub fn DebugDrawPipelines.create_for_format(
+    mut device: pe_gpu_abi.GpuDevice,
+    format: u32,
+    max_marks: u32,
+) -> DebugDrawPipelines fails { pe_gpu_abi.AbiError } {
+    let cap: u64 = if max_marks > 0u32 { max_marks.to_u64() } else { 1u64 }
+    let m_bytes = cap * 64u64
     let scene_buf = device.create_buffer("pe_debug_scene", gpu.BufferDesc {
         size: std.Pod.pod_size<DebugSceneGpu>()
         usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
@@ -250,34 +875,65 @@ pub fn DebugDrawPipelines.create(mut device: pe_gpu_abi.GpuDevice, max_marks: u3
     let marks_buf = device.create_buffer("pe_debug_marks", gpu.BufferDesc {
         size: m_bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
     })?
-    let bgl_entries: [pe_gpu_abi.BindGroupLayoutEntry; 2] = [
-        pe_gpu_abi.BindGroupLayoutEntry { binding: 0u32, visibility: pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT, kind: pe_gpu_abi.RES_BUFFER, aux: 0u32 },
-        pe_gpu_abi.BindGroupLayoutEntry { binding: 1u32, visibility: pe_gpu_abi.STAGE_VERTEX, kind: pe_gpu_abi.RES_BUFFER, aux: 1u32 },
-    ]
-    let bgl = device.create_bind_group_layout(bgl_entries)?
-    let bgls: [pe_gpu_abi.BindGroupLayout; 1] = [bgl]
-    let pipe_layout = device.create_pipeline_layout(bgls)?
-    let bg_entries: [pe_gpu_abi.BindGroupEntry; 2] = [
-        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: scene_buf.id, offset: 0u32, size: std.Pod.pod_size<DebugSceneGpu>().to_u32() },
-        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: marks_buf.id, offset: 0u32, size: m_bytes.to_u32() },
-    ]
-    let bg = device.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, bg_entries)?
-    let sm = device.create_shader_module("pe_debug_draw", DEBUG_DRAW_BODY_WGSL)?
-    let pipe = device.create_render_pipeline(
-        pipe_layout.id, sm, "debugVertex", "debugFragment",
-        gpu.RenderPipelineDesc {
-            color_format: .Bgra8Unorm
-            depth_format: .None
-            vertex_stride: 0u32
-            cull: .None
-            depth_write: false
-            depth_compare: .Always
-            alpha_blend: true
-            samples: 1u32
-        },
-        true,
-    )?
-    DebugDrawPipelines { scene_buf, marks_buf, bgl, pipe_layout, bg, pipe }
+    let dummy_depth_img = device.create_image("pe_debug_dummy_depth", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT
+        usage: gpu.TEX_SAMPLED | gpu.TEX_RENDER_ATTACHMENT
+    })?
+    let dummy_depth_view = device.create_image_view(dummy_depth_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    let sm = device.create_shader_module("pe_debug_draw", WGSL_DEBUG_DRAW)?
+    let pipe = device.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "pe_debug_draw"
+        vertex: sm
+        vertex_entry: "debugVertex"
+        fragment: .Some(sm)
+        fragment_entry: "debugFragment"
+        targets: [pe_gpu_abi.Target { format, blend: .Some(DEBUG_ALPHA_BLEND) }]
+    })?
+    let bg = make_debug_draw_bind_group(mut device, pipe, scene_buf, marks_buf, dummy_depth_view.id)?
+    DebugDrawPipelines {
+        scene_buf, marks_buf, marks_capacity: cap
+        dummy_depth_img, dummy_depth_view, bound_depth_view_id: dummy_depth_view.id
+        format, shader: sm, bg, pipe
+    }
+}
+
+pub fn DebugDrawPipelines.create(mut device: pe_gpu_abi.GpuDevice, max_marks: u32) -> DebugDrawPipelines fails { pe_gpu_abi.AbiError } {
+    DebugDrawPipelines.create_for_format(mut device, pe_gpu_abi.FMT_BGRA8UNORM, max_marks)?
+}
+
+/// Ensures `marks_buf` holds at least `needed` marks (growing by doubling up to `max_cap`).
+pub fn DebugDrawPipelines.ensure_capacity(
+    mut dp: DebugDrawPipelines,
+    mut device: pe_gpu_abi.GpuDevice,
+    needed: u64,
+    max_cap: u64,
+) fails { pe_gpu_abi.AbiError } {
+    if needed <= dp.marks_capacity { return }
+    let next_cap = debug_grow_mark_capacity(dp.marks_capacity, needed, max_cap)
+    if next_cap <= dp.marks_capacity { return }
+    let old_marks = dp.marks_buf
+    let old_bg = dp.bg
+    dp.marks_buf = device.create_buffer("pe_debug_marks", gpu.BufferDesc {
+        size: next_cap * 64u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    dp.marks_capacity = next_cap
+    dp.bg = make_debug_draw_bind_group(mut device, dp.pipe, dp.scene_buf, dp.marks_buf, dp.bound_depth_view_id)?
+    let _ = device.retire_resource(old_bg.lease)
+    let _ = device.retire_resource(old_marks.lease)
+}
+
+/// Rebinds `@binding(2) sceneDepth` when the scene depth view changes.
+pub fn DebugDrawPipelines.bind_depth(
+    mut dp: DebugDrawPipelines,
+    mut device: pe_gpu_abi.GpuDevice,
+    depth_view_id: u32,
+) fails { pe_gpu_abi.AbiError } {
+    let want = if depth_view_id != 0u32 { depth_view_id } else { dp.dummy_depth_view.id }
+    if want == dp.bound_depth_view_id { return }
+    let old_bg = dp.bg
+    dp.bound_depth_view_id = want
+    dp.bg = make_debug_draw_bind_group(mut device, dp.pipe, dp.scene_buf, dp.marks_buf, want)?
+    let _ = device.retire_resource(old_bg.lease)
 }
 
 pub fn encode_debug_draw(
@@ -303,4 +959,85 @@ pub fn encode_debug_draw(
     enc.set_viewport(0.0f32, 0.0f32, width.to_f32(), height.to_f32(), 0.0f32, 1.0f32)
     enc.draw(6u32, mark_count, 0u32, 0u32)
     enc.end_render_pass()
+}
+
+/// Uploads `scene` and `list.marks`, rebinds `depth_view_id`, and encodes the full
+/// `debug_draw.wgsl` overlay render pass (`origin/main:crates/render/src/debug_draw.rs::Pass::record`).
+pub fn encode_debug_draw_pass(
+    mut dp: DebugDrawPipelines,
+    mut device: pe_gpu_abi.GpuDevice,
+    mut enc: pe_gpu_abi.CommandEncoder,
+    list: DebugDrawList,
+    scene: DebugSceneGpu,
+    target_view_id: u32,
+    depth_view_id: u32,
+    width: u32,
+    height: u32,
+) -> u32 fails { pe_gpu_abi.AbiError } {
+    let n = list.marks.len()
+    if n == 0u64 { return 0u32 }
+    dp.ensure_capacity(mut device, n, DEBUG_MAX_MARKS)?
+    dp.bind_depth(mut device, depth_view_id)?
+    let draw_n = if n <= dp.marks_capacity { n } else { dp.marks_capacity }
+    let q = device.queue()
+    let s_bytes = std.pod.to_bytes<DebugSceneGpu>(scene)
+    q.write_buffer(mut device, dp.scene_buf, 0u32, s_bytes.view_of())?
+    let m_bytes = list.pack_bytes()
+    let byte_len = draw_n * 64u64
+    q.write_buffer(mut device, dp.marks_buf, 0u32, m_bytes.view_of()[0u64..byte_len])?
+    encode_debug_draw(dp, mut enc, draw_n.to_u32(), target_view_id, width, height)
+    draw_n.to_u32()
+}
+
+/// Renderer-owned debug draw pass state (`origin/main:crates/render/src/debug_draw.rs::Pass`).
+/// Disabled and empty by default; turning it off resets cached state.
+pub struct DebugDrawPass {
+    pub enabled: bool
+    pub gpu: Option<DebugDrawPipelines>
+    pub last_source_digest: str
+    pub count: u32
+    pub accepted: [u32; 5]
+    pub skipped: u32
+}
+
+pub fn DebugDrawPass.new() -> DebugDrawPass {
+    DebugDrawPass {
+        enabled: false
+        gpu: .None
+        last_source_digest: ""
+        count: 0u32
+        accepted: [0u32; 5]
+        skipped: 0u32
+    }
+}
+
+pub fn DebugDrawPass.set_enabled(mut pass: DebugDrawPass, on: bool) {
+    pass.enabled = on
+    if !on {
+        pass.gpu = .None
+        pass.last_source_digest = ""
+        pass.count = 0u32
+        pass.accepted = [0u32; 5]
+        pass.skipped = 0u32
+    }
+}
+
+pub fn DebugDrawPass.report_json(pass: DebugDrawPass) -> str {
+    let cap: u64 = match pass.gpu {
+        .Some(g) => g.marks_capacity
+        .None => DEBUG_DEFAULT_CAPACITY
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("enabled", pass.enabled)
+    w.field_u64("marks", pass.count.to_u64())
+    w.field_u64("capacity", cap)
+    w.field_u64("skipped", pass.skipped.to_u64())
+    w.field_u64("lines", pass.accepted[0u64].to_u64())
+    w.field_u64("boxes", pass.accepted[1u64].to_u64())
+    w.field_u64("spheres", pass.accepted[2u64].to_u64())
+    w.field_u64("points", pass.accepted[3u64].to_u64())
+    w.field_u64("labels", pass.accepted[4u64].to_u64())
+    w.end_object()
+    w.finish()
 }

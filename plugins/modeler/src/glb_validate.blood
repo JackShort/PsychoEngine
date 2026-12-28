@@ -1,0 +1,410 @@
+/// Bounds and type checks for the buffer views actually used by the exported
+/// mesh, rig and clips. Never follow an accessor until its complete span fits.
+namespace pe_modeler
+
+priv const GLB_NONE:u64=0xffff_ffff_ffff_ffffu64
+
+priv fn glb_issue(mut issues:Vec<GlbIssue>,code:str,at:str,message:str) {
+    if issues.len()<128 {issues.push(GlbIssue{severity:"error",code:code.clone(),at:at.clone(),message:message.clone()})}
+}
+
+priv fn glb_rows(value:std.json.Value,key:str)->Vec<std.json.Value> {
+    if value.get_view(key) is .Some(.List{items}) {return [items[i].clone() for i in 0..items.len()]}
+    []
+}
+priv fn glb_number(value:std.json.Value)->u64 {
+    if value is .Number{value:n} {
+        let number:Option<u64> = try std.num.parse_u64(n.text)
+        return number ?? GLB_NONE
+    }
+    GLB_NONE
+}
+
+@derive(Copy)
+priv struct GlbSpan {
+    shape:u64=0
+    component:u64=0
+    word:u64=0
+    stride:u64=0
+    count:u64=0
+    first:u64=0
+    target:u64=0
+    bounded:bool=false
+    normalized:bool=false
+    packed:bool=false
+}
+
+priv fn glb_value(span:GlbSpan,bin:[u8],index:u64,column:u64)->f64 {
+    let offset=span.first+index*span.stride+column*span.word
+    if span.component==5126 {return art.read_f32_le(bin,offset).to_f64()}
+    if span.component==5125 {return art.read_u32_le(bin,offset).to_f64()}
+    let v=if span.word==1 {bin[offset].to_i32()} else {bin[offset].to_i32()+256i32*bin[offset+1].to_i32()}
+    let limit=if span.word==1 {256i32} else {65536i32}
+    let signed=span.component==5120 || span.component==5122
+    if signed && v>=limit/2i32 {v-=limit}
+    if !span.normalized {return v.to_f64()}
+    kernel.max(-1.0,v.to_f64()/(if signed {limit/2i32-1i32} else {limit-1i32}).to_f64())
+}
+
+priv fn glb_span(mut issues:Vec<GlbIssue>,row:std.json.Value,views:Vec<std.json.Value>,bin:[u8],at:str)->GlbSpan {
+    let vi=u64_arg(row,"bufferView",GLB_NONE)
+    if vi>=views.len() {
+        glb_issue(mut issues,"UNRESOLVED_REFERENCE",at,"The accessor names no existing view.")
+        return GlbSpan{}
+    }
+    let view=views[vi]
+    let component=u64_arg(row,"componentType",0)
+    let word=match component {5120=>1u64,5121=>1u64,5122=>2u64,5123=>2u64,5125=>4u64,5126=>4u64,_=>0u64}
+    let shape=match text_arg(row,"type") ?? "" {
+        "SCALAR"=>1u64,"VEC2"=>2u64,"VEC3"=>3u64,"VEC4"=>4u64,"MAT2"=>4u64,"MAT3"=>9u64,"MAT4"=>16u64,_=>0u64
+    }
+    let count=u64_arg(row,"count",0)
+    if word==0 || shape==0 || count==0 {
+        glb_issue(mut issues,"VALUE_NOT_IN_LIST",at,"Unrecognised component type, shape or count.")
+        return GlbSpan{}
+    }
+    let base=u64_arg(view,"byteOffset",0)
+    let bytes=u64_arg(view,"byteLength",0)
+    let target=u64_arg(view,"target",0)
+    let stride=u64_arg(view,"byteStride",shape*word)
+    let offset=u64_arg(row,"byteOffset",0)
+    let packed=view.get_view("extensions") is .Some(ext) && ext.get_view("EXT_meshopt_compression") is .Some(_)
+    if bytes==0 || offset>bytes || shape*word>bytes-offset || stride<shape*word || stride>252 ||
+        count-1>(bytes-offset-shape*word)/stride || (!packed && (base>bin.len() || bytes>bin.len()-base)) {
+        glb_issue(mut issues,"ACCESSOR_TOO_LONG",at,"The accessor exceeds its view.")
+        return GlbSpan{}
+    }
+    if offset%word!=0 || base%word!=0 {glb_issue(mut issues,"ACCESSOR_OFFSET_ALIGNMENT",at,"Misaligned component.")}
+    if target==34962 && (stride%4!=0 || offset%4!=0) {glb_issue(mut issues,"MESH_PRIMITIVE_ACCESSOR_UNALIGNED",at,"Vertex attributes must be four-byte aligned.")}
+    let lo=glb_rows(row,"min")
+    let hi=glb_rows(row,"max")
+    let bounded=lo.len()==shape && hi.len()==shape
+    let span=GlbSpan{shape,component,word,stride,count,first:if packed {0u64} else {base+offset},target,bounded,normalized:bool_arg(row,"normalized",false),packed}
+    if !packed && (component==5126 || bounded) {
+        let low=[std.f64.INFINITY for _ in 0..shape]
+        let high=[-std.f64.INFINITY for _ in 0..shape]
+        for i in 0..count {
+            for k in 0..shape {
+                let x=glb_value(span,bin,i,k)
+                if !std.f64.is_finite(x) {
+                    glb_issue(mut issues,"ACCESSOR_INVALID_FLOAT",at,"Infinity or NaN in the binary stream.")
+                    return GlbSpan{}
+                }
+                low[k]=kernel.min(low[k],x)
+                high[k]=kernel.max(high[k],x)
+            }
+        }
+        if bounded && !span.normalized {
+            for k in 0..shape {
+                let a=lo[k].as_f64() ?? std.f64.INFINITY
+                let b=hi[k].as_f64() ?? -std.f64.INFINITY
+                if std.f64.abs(a-low[k])>kernel.max(1.0,std.f64.abs(low[k]))*1.0e-6 {
+                    glb_issue(mut issues,"ACCESSOR_MIN_MISMATCH",at,"The recorded minimum differs from the data.")
+                }
+                if std.f64.abs(b-high[k])>kernel.max(1.0,std.f64.abs(high[k]))*1.0e-6 {
+                    glb_issue(mut issues,"ACCESSOR_MAX_MISMATCH",at,"The recorded maximum differs from the data.")
+                }
+            }
+        }
+    }
+    span
+}
+
+priv fn glb_normalized(span:GlbSpan,bin:[u8],index:u64,n:u64)->bool {
+    let length=0.0
+    for k in 0..n {let x=glb_value(span,bin,index,k);length+=x*x}
+    std.f64.abs(length-1.0)<0.002
+}
+
+priv fn glb_primitive_check(mut issues:Vec<GlbIssue>,p:std.json.Value,spans:[GlbSpan],bin:[u8],materials:u64,at:str) {
+    let .Some(attributes)=p.get_view("attributes") else {glb_issue(mut issues,"MESH_PRIMITIVE_NO_POSITION",at,"No attributes.");return}
+    let position=u64_arg(attributes,"POSITION",GLB_NONE)
+    if position>=spans.len() {glb_issue(mut issues,"MESH_PRIMITIVE_NO_POSITION",at,"No valid position stream.");return}
+    let vertices=spans[position].count
+    if !spans[position].bounded {glb_issue(mut issues,"MESH_PRIMITIVE_POSITION_ACCESSOR_WITHOUT_BOUNDS",at,"Positions require min and max.")}
+    if attributes is .Object{keys,values} {
+        for i in 0..keys.len() {
+            let label=keys[i]
+            let index=glb_number(values[i])
+            if index>=spans.len() {glb_issue(mut issues,"UNRESOLVED_REFERENCE",at,"Unknown attribute $label.");continue}
+            let a=spans[index]
+            if a.target!=0 && a.target!=34962 {glb_issue(mut issues,"BUFFER_VIEW_TARGET_OVERRIDE",at,"Attribute view used for elements.")}
+            if a.count!=vertices {glb_issue(mut issues,"MESH_PRIMITIVE_UNEQUAL_ACCESSOR_COUNT",at,"Attribute sizes differ.")}
+            let ok=match label {
+                "POSITION"=>a.shape==3 && a.component==5126,
+                "NORMAL"=>a.shape==3 && (a.component==5126 || a.normalized),
+                "TANGENT"=>a.shape==4 && (a.component==5126 || a.normalized),
+                "JOINTS_0"=>a.shape==4 && (a.component==5121 || a.component==5123) && !a.normalized,
+                "WEIGHTS_0"=>a.shape==4 && (a.component==5126 || a.normalized),
+                "COLOR_0"=>(a.shape==3 || a.shape==4) && (a.component==5126 || a.normalized),
+                _=>if label.starts_with("TEXCOORD_") {a.shape==2} else {label.starts_with("_")}
+            }
+            if !ok {glb_issue(mut issues,"MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_INVALID_FORMAT",at,"Bad format for $label.");continue}
+            if a.packed || (label!="NORMAL" && label!="TANGENT") {continue}
+            for k in 0..a.count {
+                if !glb_normalized(a,bin,k,3) {glb_issue(mut issues,"ACCESSOR_VECTOR3_NON_UNIT",at,"Non-unit $label.");break}
+                if label=="TANGENT" && std.f64.abs(glb_value(a,bin,k,3))!=1.0 {
+                    glb_issue(mut issues,"ACCESSOR_INVALID_SIGN",at,"A tangent sign must be 1 or -1.");break
+                }
+            }
+        }
+    }
+    let joints=u64_arg(attributes,"JOINTS_0",GLB_NONE)
+    let weights=u64_arg(attributes,"WEIGHTS_0",GLB_NONE)
+    if (joints<spans.len())!=(weights<spans.len()) {
+        glb_issue(mut issues,"MESH_PRIMITIVE_JOINTS_WEIGHTS_MISMATCH",at,"A joint list and weights must occur together.")
+    } else if joints<spans.len() && weights<spans.len() {
+        let j=spans[joints]
+        let w=spans[weights]
+        if !j.packed && !w.packed && j.shape==4 && w.shape==4 {
+            for i in 0..std.num.min(j.count,w.count) {
+                let total=0.0
+                for k in 0..4 {
+                    let weight=glb_value(w,bin,i,k)
+                    total+=weight
+                    let joint=glb_value(j,bin,i,k)
+                    if weight==0.0 && joint!=0.0 {glb_issue(mut issues,"ACCESSOR_JOINTS_USED_ZERO_WEIGHT",at,"A zero-weight joint must be zero.")}
+                    if weight==0.0 {continue}
+                    for c in 0..k {
+                        if glb_value(w,bin,i,c)>0.0 && joint==glb_value(j,bin,i,c) {
+                            glb_issue(mut issues,"ACCESSOR_JOINTS_INDEX_DUPLICATE",at,"A vertex repeats a joint.")
+                        }
+                    }
+                }
+                if std.f64.abs(total-1.0)>0.001 {glb_issue(mut issues,"ACCESSOR_WEIGHTS_NON_NORMALIZED",at,"Weights must sum to 1.");break}
+            }
+        }
+    }
+    let indices=u64_arg(p,"indices",GLB_NONE)
+    if indices<spans.len() {
+        let a=spans[indices]
+        if a.shape!=1 || (a.component!=5121 && a.component!=5123 && a.component!=5125) || a.normalized {
+            glb_issue(mut issues,"MESH_PRIMITIVE_INDICES_ACCESSOR_INVALID_FORMAT",at,"Indices must be unsigned scalars.")
+        } else if !a.packed {
+            if a.count%3!=0 && u64_arg(p,"mode",4)==4 {glb_issue(mut issues,"MESH_PRIMITIVE_INCOMPATIBLE_MODE",at,"Expected whole triangles.")}
+            for k in 0..a.count {
+                let index=glb_value(a,bin,k,0).to_u64()
+                if index>=vertices {glb_issue(mut issues,"ACCESSOR_INDEX_OOB",at,"Index $index does not name a vertex.");break}
+            }
+        }
+    } else if p.get_view("indices") is .Some(_) {glb_issue(mut issues,"UNRESOLVED_REFERENCE",at,"Unknown index accessor.")}
+    if p.get_view("material") is .Some(_) && u64_arg(p,"material",GLB_NONE)>=materials {
+        glb_issue(mut issues,"UNRESOLVED_REFERENCE",at,"Unknown material.")
+    }
+}
+
+priv fn glb_nodes_check(mut issues:Vec<GlbIssue>,doc:std.json.Value,nodes:Vec<std.json.Value>,meshes:Vec<std.json.Value>,spans:[GlbSpan],bin:[u8]) {
+    let parents=[GLB_NONE for _ in nodes]
+    let skins=glb_rows(doc,"skins")
+    for i in 0..nodes.len() {
+        let at="/nodes/$i"
+        let n=nodes[i]
+        for child in glb_rows(n,"children") {
+            let j=glb_number(child)
+            if j>=nodes.len() {glb_issue(mut issues,"UNRESOLVED_REFERENCE",at,"Unknown child.");continue}
+            if parents[j]!=GLB_NONE {glb_issue(mut issues,"NODE_PARENT_OVERRIDE",at,"A child has two parents.")}
+            parents[j]=i
+        }
+        if n.get_view("rotation") is .Some(_) {
+            let q=glb_rows(n,"rotation")
+            let norm=0.0
+            for v in q {let t=v.as_f64() ?? 0.0;norm+=t*t}
+            if q.len()!=4 || std.f64.abs(norm-1.0)>0.002 {glb_issue(mut issues,"ROTATION_NON_UNIT",at,"Node rotation is not a unit quaternion.")}
+        }
+        let mesh=u64_arg(n,"mesh",GLB_NONE)
+        let skin=u64_arg(n,"skin",GLB_NONE)
+        if n.get_view("mesh") is .Some(_) && mesh>=meshes.len() {glb_issue(mut issues,"UNRESOLVED_REFERENCE",at,"Unknown mesh.")}
+        if n.get_view("skin") is .Some(_) && skin>=skins.len() {glb_issue(mut issues,"UNRESOLVED_REFERENCE",at,"Unknown skin.")}
+        if mesh>=meshes.len() {continue}
+        for primitive in glb_rows(meshes[mesh],"primitives") {
+            let .Some(attrs)=primitive.get_view("attributes") else {continue}
+            let index=u64_arg(attrs,"JOINTS_0",GLB_NONE)
+            if index<spans.len() && skin>=skins.len() {glb_issue(mut issues,"NODE_SKINNED_MESH_WITHOUT_SKIN",at,"Joint attributes require a skin.")}
+            if index>=spans.len() && skin<skins.len() {glb_issue(mut issues,"NODE_SKIN_WITH_NON_SKINNED_MESH",at,"Skin needs joint attributes.")}
+            if skin>=skins.len() || index>=spans.len() {continue}
+            let a=spans[index]
+            let count=glb_rows(skins[skin],"joints").len()
+            if !a.packed && a.shape==4 && (a.component==5121 || a.component==5123) {
+                let bad=for k in 0..a.count {
+                    let wrong=for c in 0..4 {if glb_value(a,bin,k,c)>=count.to_f64() {break true}} else {false}
+                    if wrong {break true}
+                } else {false}
+                if bad {glb_issue(mut issues,"ACCESSOR_JOINTS_INDEX_OOB",at,"Joint attribute is outside the skin.")}
+            }
+        }
+    }
+    for i in 0..nodes.len() {
+        let p=i
+        let steps=0u64
+        while p!=GLB_NONE && steps<=nodes.len() {p=parents[p];steps+=1}
+        if p!=GLB_NONE {glb_issue(mut issues,"NODE_LOOP","/nodes/$i","Loop in node hierarchy.");break}
+    }
+    for scene in glb_rows(doc,"scenes") {
+        for root in glb_rows(scene,"nodes") {
+            let i=glb_number(root)
+            if i>=nodes.len() {glb_issue(mut issues,"UNRESOLVED_REFERENCE","/scenes","Unknown scene root.")}
+            else if parents[i]!=GLB_NONE {glb_issue(mut issues,"SCENE_NON_ROOT_NODE","/scenes","Scene node already has a parent.")}
+        }
+    }
+    for i in 0..skins.len() {
+        let at="/skins/$i"
+        let joints=glb_rows(skins[i],"joints")
+        if joints.is_empty() {glb_issue(mut issues,"EMPTY_ENTITY",at,"A skin must have joints.")}
+        let common=GLB_NONE
+        let skeleton=u64_arg(skins[i],"skeleton",GLB_NONE)
+        for node in joints {
+            let j=glb_number(node)
+            if j>=nodes.len() {glb_issue(mut issues,"UNRESOLVED_REFERENCE",at,"Unknown joint.");continue}
+            let p=j
+            let ancestor=skeleton==GLB_NONE || p==skeleton
+            let steps=0u64
+            while parents[p]!=GLB_NONE && steps<nodes.len() {
+                p=parents[p]
+                ancestor=ancestor || p==skeleton
+                steps+=1
+            }
+            if !ancestor {glb_issue(mut issues,"SKIN_SKELETON_INVALID",at,"Skin root must contain each joint.")}
+            if common!=GLB_NONE && common!=p {glb_issue(mut issues,"SKIN_NO_COMMON_ROOT",at,"Skin joints have no common root.")}
+            common=p
+        }
+        if skins[i].get_view("inverseBindMatrices") is .None {continue}
+        let acc=u64_arg(skins[i],"inverseBindMatrices",GLB_NONE)
+        if acc>=spans.len() {glb_issue(mut issues,"UNRESOLVED_REFERENCE",at,"Unknown inverse bind accessor.");continue}
+        let span=spans[acc]
+        if span.shape!=16 || span.component!=5126 {glb_issue(mut issues,"SKIN_IBM_INVALID_FORMAT",at,"Expected float matrices.")}
+        if span.count<joints.len() {glb_issue(mut issues,"INVALID_IBM_ACCESSOR_COUNT",at,"Too few inverse binds.")}
+        if !span.packed && span.shape==16 {
+            for k in 0..span.count {
+                if glb_value(span,bin,k,3)!=0.0 || glb_value(span,bin,k,7)!=0.0 || glb_value(span,bin,k,11)!=0.0 || glb_value(span,bin,k,15)!=1.0 {
+                    glb_issue(mut issues,"ACCESSOR_INVALID_IBM",at,"Inverse bind matrix is not affine.");break
+                }
+            }
+        }
+    }
+}
+
+priv fn glb_clips_check(mut issues:Vec<GlbIssue>,doc:std.json.Value,nodes:Vec<std.json.Value>,spans:[GlbSpan],bin:[u8]) {
+    let clips=glb_rows(doc,"animations")
+    for i in 0..clips.len() {
+        let at="/animations/$i"
+        let channels=glb_rows(clips[i],"channels")
+        let samplers=glb_rows(clips[i],"samplers")
+        if channels.is_empty() || samplers.is_empty() {glb_issue(mut issues,"EMPTY_ENTITY",at,"Animation has no keys.")}
+        let seen=Vec.new<str>()
+        for channel in channels {
+            let si=u64_arg(channel,"sampler",GLB_NONE)
+            if si>=samplers.len() {glb_issue(mut issues,"UNRESOLVED_REFERENCE",at,"Unknown animation sampler.");continue}
+            let .Some(target)=channel.get_view("target") else {glb_issue(mut issues,"UNRESOLVED_REFERENCE",at,"Missing target.");continue}
+            let node=u64_arg(target,"node",GLB_NONE)
+            let path=text_arg(target,"path") ?? ""
+            if node>=nodes.len() {glb_issue(mut issues,"UNRESOLVED_REFERENCE",at,"Unknown target node.");continue}
+            let key="$node/$path"
+            if seen.contains(key) {glb_issue(mut issues,"ANIMATION_DUPLICATE_TARGETS",at,"Duplicate animation target.")}
+            seen.push(move key)
+            let input=u64_arg(samplers[si],"input",GLB_NONE)
+            let output=u64_arg(samplers[si],"output",GLB_NONE)
+            if input>=spans.len() || output>=spans.len() {glb_issue(mut issues,"UNRESOLVED_REFERENCE",at,"Unknown animation accessor.");continue}
+            let x=spans[input]
+            let y=spans[output]
+            if x.shape!=1 || x.component!=5126 {glb_issue(mut issues,"ANIMATION_SAMPLER_INPUT_ACCESSOR_INVALID_FORMAT",at,"Expected float times.");continue}
+            if !x.bounded {glb_issue(mut issues,"ANIMATION_SAMPLER_INPUT_ACCESSOR_WITHOUT_BOUNDS",at,"Animation inputs require bounds.")}
+            if !x.packed {
+                let last = -1.0f64
+                for k in 0..x.count {
+                    let t=glb_value(x,bin,k,0)
+                    if t<0.0 {glb_issue(mut issues,"ACCESSOR_ANIMATION_INPUT_NEGATIVE",at,"Negative key time.");break}
+                    if t<=last {glb_issue(mut issues,"ACCESSOR_ANIMATION_INPUT_NON_INCREASING",at,"Key times do not increase.");break}
+                    last=t
+                }
+            }
+            let width=match path {"translation"=>3u64,"scale"=>3u64,"rotation"=>4u64,"weights"=>1u64,_=>0u64}
+            if y.shape!=width || width==0 {glb_issue(mut issues,"ANIMATION_SAMPLER_OUTPUT_ACCESSOR_INVALID_FORMAT",at,"Bad key shape.");continue}
+            let stride=if text_arg(samplers[si],"interpolation")==.Some("CUBICSPLINE") {3u64} else {1u64}
+            if y.count!=x.count*stride && path!="weights" {glb_issue(mut issues,"ANIMATION_SAMPLER_OUTPUT_ACCESSOR_INVALID_COUNT",at,"Mismatched key counts.")}
+            if path=="rotation" && !y.packed {
+                for k in 0..y.count/stride {
+                    if !glb_normalized(y,bin,k*stride+stride/2,4) {
+                        glb_issue(mut issues,"ACCESSOR_ANIMATION_SAMPLER_OUTPUT_NON_NORMALIZED_QUATERNION",at,"Non-unit rotation key.");break
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn glb_document_check(mut issues:Vec<GlbIssue>,doc:std.json.Value,bin:[u8]) {
+    let views=glb_rows(doc,"bufferViews")
+    let buffers=glb_rows(doc,"buffers")
+    if buffers.is_empty() || u64_arg(buffers[0],"byteLength",GLB_NONE)>bin.len() {
+        glb_issue(mut issues,"BUFFER_BYTE_LENGTH_MISMATCH","/buffers","Missing or truncated buffer.");return
+    }
+    for i in 0..views.len() {
+        let view=views[i]
+        let index=u64_arg(view,"buffer",GLB_NONE)
+        if index>=buffers.len() {glb_issue(mut issues,"UNRESOLVED_REFERENCE","/bufferViews/$i","Unknown buffer.");continue}
+        let size=u64_arg(buffers[index],"byteLength",0)
+        let start=u64_arg(view,"byteOffset",0)
+        let length=u64_arg(view,"byteLength",0)
+        if start>size || length==0 || length>size-start {glb_issue(mut issues,"BUFFER_VIEW_TOO_LONG","/bufferViews/$i","View exceeds its buffer.")}
+        if view.get_view("extensions") is .Some(ext) && ext.get_view("EXT_meshopt_compression") is .Some(mc) {
+            let offset=u64_arg(mc,"byteOffset",0)
+            let bytes=u64_arg(mc,"byteLength",0)
+            let stride=u64_arg(mc,"byteStride",0)
+            let count=u64_arg(mc,"count",0)
+            if offset>bin.len() || bytes==0 || bytes>bin.len()-offset || stride==0 || stride>256 || count!=length/stride || length%stride!=0 {
+                glb_issue(mut issues,"BUFFER_VIEW_TOO_LONG","/bufferViews/$i","Invalid meshopt view.")
+            }
+        }
+    }
+    if !issues.is_empty() {return}
+    let spans=Vec.new<GlbSpan>()
+    for accessor in glb_rows(doc,"accessors") {
+        let at="/accessors/${spans.len()}"
+        spans.push(glb_span(mut issues,accessor,views,bin,at))
+    }
+    if !issues.is_empty() {return}
+    let materials=glb_rows(doc,"materials")
+    let meshes=glb_rows(doc,"meshes")
+    for i in 0..meshes.len() {
+        let prims=glb_rows(meshes[i],"primitives")
+        if prims.is_empty() {glb_issue(mut issues,"EMPTY_ENTITY","/meshes/$i","A mesh needs a primitive.")}
+        for p in prims {glb_primitive_check(mut issues,p,spans,bin,materials.len(),"/meshes/$i")}
+    }
+    let nodes=glb_rows(doc,"nodes")
+    glb_nodes_check(mut issues,doc,nodes,meshes,spans,bin)
+    glb_clips_check(mut issues,doc,nodes,spans,bin)
+    let images=glb_rows(doc,"images")
+    let textures=glb_rows(doc,"textures")
+    for texture in textures {
+        if u64_arg(texture,"source",GLB_NONE)>=images.len() {glb_issue(mut issues,"UNRESOLVED_REFERENCE","/textures","Unknown image.")}
+    }
+    for mat in materials {
+        for channel in ["normalTexture","occlusionTexture","emissiveTexture","baseColorTexture","metallicRoughnessTexture"] {
+            let entry=if channel=="baseColorTexture" || channel=="metallicRoughnessTexture" {
+                if mat.get_view("pbrMetallicRoughness") is .Some(pbr) {pbr.get_view(channel)} else {mat.get_view(channel)}
+            } else {mat.get_view(channel)}
+            if entry is .Some(tex) && u64_arg(tex,"index",GLB_NONE)>=textures.len() {
+                glb_issue(mut issues,"UNRESOLVED_REFERENCE","/materials","Unknown $channel.")
+            }
+        }
+    }
+    for image in images {
+        let vi=u64_arg(image,"bufferView",GLB_NONE)
+        if vi>=views.len() {glb_issue(mut issues,"UNRESOLVED_REFERENCE","/images","Unknown image view.");continue}
+        let view=views[vi]
+        if u64_arg(view,"buffer",0)!=0 {continue}
+        let off=u64_arg(view,"byteOffset",0)
+        let n=u64_arg(view,"byteLength",0)
+        let mime=text_arg(image,"mimeType") ?? ""
+        if mime=="image/png" {
+            if n<33 || art.read_u32_be(bin,off)!=0x89504e47u32 || art.read_u32_be(bin,off+4)!=0x0d0a1a0au32 ||
+               art.read_u32_be(bin,off+16)==0u32 || art.read_u32_be(bin,off+20)==0u32 || art.read_u32_be(bin,off+n-8)!=0x49454e44u32 {
+                glb_issue(mut issues,"IMAGE_DATA_INVALID","/images","Malformed PNG.")
+            }
+        } else if mime=="image/jpeg" {
+            if n<4 || bin[off]!=255u8 || bin[off+1]!=216u8 || bin[off+n-2]!=255u8 || bin[off+n-1]!=217u8 {
+                glb_issue(mut issues,"IMAGE_DATA_INVALID","/images","Malformed JPEG.")
+            }
+        } else {glb_issue(mut issues,"IMAGE_MIME_TYPE_INVALID","/images","Expected PNG or JPEG.")}
+    }
+}

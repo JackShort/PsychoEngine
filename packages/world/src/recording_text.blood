@@ -50,6 +50,12 @@ pub fn push_command(mut out: JsonBuf, c: Command) {
     out.push_raw("}")
 }
 
+pub fn RecordingEpoch.text(e: RecordingEpoch) -> str {
+    let out = JsonBuf.with_capacity(512u64)
+    push_epoch(mut out, e)
+    out.into_str()
+}
+
 priv fn push_epoch(mut out: JsonBuf, e: RecordingEpoch) {
     out.push_raw("{\"tick\":")
     out.push_u32(e.tick)
@@ -154,6 +160,36 @@ pub fn SavedRecording.played(r: SavedRecording, tick: u32) -> str {
         }
     }
     out.blake3_hex()
+}
+
+/// Whether two epochs are identical field-for-field.
+pub fn RecordingEpoch.equals(a: RecordingEpoch, b: RecordingEpoch) -> bool {
+    let jb_a = JsonBuf.with_capacity(256u64)
+    let jb_b = JsonBuf.with_capacity(256u64)
+    push_epoch(mut jb_a, a)
+    push_epoch(mut jb_b, b)
+    jb_a.into_str() == jb_b.into_str()
+}
+
+/// Whether two saved recordings have identical inputs (action, seat, tick, id, and raw JSON).
+pub fn SavedRecording.same_inputs(a: SavedRecording, b: SavedRecording) -> bool {
+    if a.inputs.len() != b.inputs.len() { return false }
+    for i in 0u64..a.inputs.len() {
+        let ca = a.inputs[i]
+        let cb = b.inputs[i]
+        if ca.action != cb.action || ca.seat != cb.seat || ca.tick != cb.tick || ca.id != cb.id {
+            return false
+        }
+        let ja = compact_json(ca.input_json) ?? ca.input_json.clone()
+        let jb = compact_json(cb.input_json) ?? cb.input_json.clone()
+        if ja != jb { return false }
+    }
+    true
+}
+
+/// Exact structural equality matching Rust `Recording`'s `PartialEq`.
+pub fn SavedRecording.equals(a: SavedRecording, b: SavedRecording) -> bool {
+    a.text() == b.text()
 }
 
 /// Joins parts of one run, up to the first that does not go on from the last. A journal keeps such
@@ -351,6 +387,10 @@ priv fn command_of(row: std.json.Cursor) -> Result<Command, str> fails { std.jso
         }
     }
     .Ok(move out)
+}
+
+pub fn read_recording_epochs(text: str) -> Result<Vec<RecordingEpoch>, str> {
+    epochs_of(std.json.Cursor.new(text)) catch { _ => return .Err("invalid recording epochs") }
 }
 
 priv fn epochs_of(value: std.json.Cursor) -> Result<Vec<RecordingEpoch>, str> fails { std.json.Bad } {

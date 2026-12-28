@@ -1,0 +1,269 @@
+/// Convex collision candidates for cut solids. A candidate is usable only
+/// when every face supports the other vertices at physics precision and the
+/// hull encloses the same volume as the members.
+namespace pe_destruction
+
+@derive(Copy)
+struct CookPoint2 {
+    i: u64
+    x: f64
+    y: f64
+}
+
+struct CookRim {
+    indices: Vec<u64>
+    normal: [f64; 3]
+}
+
+priv fn hull_side(a: CookPoint2, b: CookPoint2, c: CookPoint2) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+priv fn hull_before(a: CookPoint2, b: CookPoint2) -> bool {
+    if a.x != b.x { return a.x < b.x }
+    if std.f64.to_bits(a.x) != std.f64.to_bits(b.x) { return std.f64.to_bits(a.x) > std.f64.to_bits(b.x) }
+    if a.y != b.y { return a.y < b.y }
+    std.f64.to_bits(a.y) > std.f64.to_bits(b.y)
+}
+
+priv fn hull_chain(flat: [CookPoint2], reverse: bool, mut edge: Vec<CookPoint2>) {
+    let start = edge.len()
+    for index in 0u64..flat.len() {
+        let p = flat[if reverse { flat.len() - 1u64 - index } else { index }]
+        while edge.len() >= start + 2u64 {
+            if hull_side(edge[edge.len() - 2u64], edge[edge.len() - 1u64], p) > 0.0f64 { break }
+            let _ = try edge.pop()
+        }
+        edge.push(p)
+    }
+    let _ = try edge.pop()
+}
+
+priv fn hull_contour(points: [[f64; 3]], plane: SolidLimit, eps: f64) -> Vec<u64> fails { DestructionError } {
+    let (u, v) = solid_basis(plane.n)?
+    let flat = Vec.new<CookPoint2>()
+    for i in 0u64..points.len() {
+        if std.f64.abs(v64_dot(points[i], plane.n) - plane.b) > eps { continue }
+        let d = v64_sub(points[i], points[0u64])
+        let p = CookPoint2 { i, x: v64_dot(d,u), y: v64_dot(d,v) }
+        let j = flat.len()
+        flat.push(p)
+        while j > 0u64 && hull_before(p, flat[j - 1u64]) {
+            flat[j] = flat[j - 1u64]
+            j -= 1u64
+        }
+        flat[j] = p
+    }
+    if flat.len() < 3u64 { return Vec.new<u64>() }
+    let edge = Vec.with_capacity<CookPoint2>(flat.len() + 2u64)
+    hull_chain(flat.view_of(), false, mut edge)
+    hull_chain(flat.view_of(), true, mut edge)
+    // Recheck the endpoints where the two half chains meet. A tiny offset
+    // from a vertical edge may have placed a redundant vertex at either end.
+    while edge.len() >= 3u64 {
+        let n = edge.len()
+        let stale = n
+        for i in 0u64..n {
+            let a = edge[(i + n - 1u64) % n]
+            let c = edge[(i + 1u64) % n]
+            let dx = c.x - a.x
+            let dy = c.y - a.y
+            if hull_side(a, edge[i], c) <= eps * std.f64.sqrt(dx*dx + dy*dy) {
+                stale = i
+                break
+            }
+        }
+        if stale == n { break }
+        for j in (stale + 1u64)..n { edge[j - 1u64] = edge[j] }
+        let _ = try edge.pop()
+    }
+    let result = Vec.with_capacity<u64>(edge.len())
+    for p in edge { result.push(p.i) }
+    result
+}
+
+priv fn hull_local(points: [[f64; 3]], pivot: [f64; 3]) -> Vec<[f64; 3]> {
+    let local = Vec.with_capacity<[f64; 3]>(points.len())
+    for p in points {
+        let d = v64_sub(p, pivot)
+        local.push([d[0u64].to_f32().to_f64(), d[1u64].to_f32().to_f64(), d[2u64].to_f32().to_f64()])
+    }
+    local
+}
+
+/// Select the least non-planar supporting ear, breaking ties by larger
+/// area and then order. A fan can fold back at thin, rounded corners.
+priv fn hull_triangulate(rim: [u64], local: [[f64; 3]], n: [f64; 3], eps: f64) -> Vec<[u32; 3]> fails { DestructionError } {
+    if rim.len() > 256u64 { fail destr_err("Convex vertex budget exceeded") }
+    if rim.len() < 3u64 { fail destr_err("Unresolved supporting face") }
+    let left = Vec.with_capacity<u64>(rim.len())
+    for i in rim { left.push(i) }
+    let tris = Vec.with_capacity<[u32; 3]>(rim.len() - 2u64)
+    while left.len() > 3u64 {
+        let count = left.len()
+        let chosen = count
+        let best_gap = 1.0f64 / 0.0f64
+        let best_area = 0.0f64
+        for j in 0u64..count {
+            let a = local[left[(j + count - 1u64) % count]]
+            let b = local[left[j]]
+            let c = local[left[(j + 1u64) % count]]
+            let v = v64_cross(v64_sub(b,a), v64_sub(c,a))
+            if v64_dot(v,n) <= eps * eps { continue }
+            let area = v64_norm(v)
+            let gap = 0.0f64
+            for i in rim {
+                let dist = v64_dot(v, v64_sub(local[i],a))
+                if dist > gap { gap = dist }
+            }
+            gap = gap / area
+            if gap <= eps * 1.0e-6f64 { gap = 0.0f64 }
+            if gap < best_gap || (gap == best_gap && area > best_area) {
+                best_area = area
+                best_gap = gap
+                chosen = j
+            }
+        }
+        if chosen == count { fail destr_err("Face collapsed at physics precision") }
+        tris.push([left[(chosen + count - 1u64) % count].to_u32(), left[chosen].to_u32(), left[(chosen + 1u64) % count].to_u32()])
+        for j in (chosen + 1u64)..count { left[j - 1u64] = left[j] }
+        let _ = try left.pop()
+    }
+    tris.push([left[0u64].to_u32(), left[1u64].to_u32(), left[2u64].to_u32()])
+    tris
+}
+
+priv fn hull_verify(local: [[f64; 3]], triangles: [[u32; 3]], eps: f64, message: str) -> () fails { DestructionError } {
+    for tri in triangles {
+        let a = local[tri[0u64].to_u64()]
+        let b = local[tri[1u64].to_u64()]
+        let c = local[tri[2u64].to_u64()]
+        let n = v64_unit(v64_cross(v64_sub(b,a), v64_sub(c,a)))?
+        for p in local {
+            if v64_dot(n, v64_sub(p,a)) > eps * 2.0f64 { fail destr_err(message) }
+        }
+    }
+}
+
+fn CookHull.rebased_shape(h: CookHull, pivot: [f64; 3]) -> std.json.Value fails { DestructionError } {
+    if h.rings.is_empty() { return h.shape(pivot, COOK_UNIT) }
+    let local = hull_local(h.vertices.view_of(), pivot)
+    let triangles = Vec.with_capacity<[u32; 3]>(h.triangles.len())
+    for ring in h.rings {
+        let tris = hull_triangulate(ring.indices.view_of(), local.view_of(), ring.normal, h.eps)?
+        for tri in tris { triangles.push(tri) }
+    }
+    hull_verify(local.view_of(), triangles.view_of(), h.eps, "Part lost convexity in the owner's local frame")?
+    h.shape_with(pivot, COOK_UNIT, triangles.view_of())
+}
+
+
+/// Pack by rounded coordinates, in numerical order. The minimum of each
+/// coordinate is the origin, so every component of the grid key is unsigned.
+priv fn hull_points(raw: [[f64; 3]], lo: [f64; 3], eps: f64) -> Vec<[f64; 3]> {
+    let packed = pe_codec.SortedMap.new<[f64; 3]>()
+    for p in raw {
+        let d = v64_sub(p,lo)
+        let x = cook_hex(solid_grid(d[0u64] / eps).to_u32())
+        let y = cook_hex(solid_grid(d[1u64] / eps).to_u32())
+        let z = cook_hex(solid_grid(d[2u64] / eps).to_u32())
+        let key = "${x}${y}${z}"
+        if !packed.contains(key) { let _ = packed.insert(move key, p) }
+    }
+    let (_, verts) = packed.into_parts()
+    verts
+}
+
+fn cook_exact_hull(parts: [CookPart], mask: PartSet) -> CookHull fails { DestructionError } {
+    let members = mask.members()
+    if members.is_empty() { fail destr_err("Empty convex set") }
+    let raw = Vec.new<[f64; 3]>()
+    let mass = 0.0f64
+    let size = 0.0f64
+    let pivot = COOK_ZERO
+    for i in members {
+        let p = parts[i]
+        let .Some(solid) = p.solid else { fail destr_err("No solid") }
+        for v in solid.vertices { raw.push(v) }
+        mass += p.mass
+        size += solid.volume
+        pivot = v64_add(pivot, v64_scale(p.centre, p.mass))
+    }
+    pivot = v64_scale(pivot, 1.0f64 / mass)
+    let (lo, hi) = solid_bounds(raw.view_of())
+    let eps = v64_norm(v64_sub(hi,lo)) * 1.1920928955078125e-7f64
+    let vertices = hull_points(raw.view_of(), lo, eps)
+    let planes = Vec.new<SolidLimit>()
+    for i in members {
+        let .Some(solid) = parts[i].solid else { fail destr_err("No solid") }
+        for plane in solid.planes {
+            let keep = true
+            for prior in planes {
+                if v64_dot(plane.n, prior.n) > 1.0f64 - 1.0e-12f64 && std.f64.abs(plane.b - prior.b) < eps {
+                    keep = false
+                    break
+                }
+            }
+            if !keep { continue }
+            for p in vertices {
+                if v64_dot(plane.n, p) > plane.b + eps { keep = false; break }
+            }
+            if keep { planes.push(plane) }
+        }
+    }
+    if planes.len() < 4u64 { fail destr_err("Concave or thin assembly") }
+    if planes.len() > 508u64 { fail destr_err("More than 508 support faces") }
+    let local = hull_local(vertices.view_of(), pivot)
+    let points = Vec.new<[f64; 3]>()
+    let indices = Vec.with_capacity<u32>(vertices.len())
+    for _ in 0u64..vertices.len() { indices.push(0xffff_ffffu32) }
+    let triangles = Vec.new<[u32; 3]>()
+    let rings = Vec.with_capacity<CookRim>(planes.len())
+    let edges = std.Set.new<u64>()
+    let volume = 0.0f64
+    for plane in planes {
+        let rim = hull_contour(vertices.view_of(), plane, eps)?
+        let tris = hull_triangulate(rim.view_of(), local.view_of(), plane.n, eps)?
+        for triangle in tris {
+            let a = v64_sub(vertices[triangle[0u64].to_u64()], lo)
+            let b = v64_sub(vertices[triangle[1u64].to_u64()], lo)
+            let c = v64_sub(vertices[triangle[2u64].to_u64()], lo)
+            let av = v64_cross(v64_sub(b,a), v64_sub(c,a))
+            if v64_dot(av, plane.n) <= eps * eps { fail destr_err("Degenerate convex face") }
+            volume += v64_dot(a, v64_cross(b,c)) / 6.0f64
+            let tri = [0u32; 3]
+            for k in 0u64..3u64 {
+                let id = triangle[k].to_u64()
+                if indices[id] == 0xffff_ffffu32 {
+                    indices[id] = points.len().to_u32()
+                    points.push(vertices[id])
+                }
+                tri[k] = indices[id]
+            }
+            for k in 0u64..3u64 {
+                let edge = (tri[k].to_u64() << 32u64) | tri[(k + 1u64) % 3u64].to_u64()
+                if edges.contains(edge) { fail destr_err("Duplicate oriented edge in convex hull") }
+                let _ = edges.insert(edge)
+            }
+            triangles.push(tri)
+        }
+        let ring = Vec.with_capacity<u64>(rim.len())
+        for k in rim { ring.push(indices[k].to_u64()) }
+        rings.push(CookRim { indices: move ring, normal: plane.n })
+    }
+    if points.len() < 4u64 || points.len() > 256u64 { fail destr_err("Convex vertex budget exceeded") }
+    if points.len() + triangles.len() != edges.len() / 2u64 + 2u64 {
+        fail destr_err("Non-convex group has an open hull")
+    }
+    for tri in triangles {
+        for i in 0u64..3u64 {
+            let opposite = (tri[(i + 1u64) % 3u64].to_u64() << 32u64) | tri[i].to_u64()
+            if !edges.contains(opposite) { fail destr_err("Non-convex group has an open hull") }
+        }
+    }
+    let ratio = volume / size
+    if std.f64.abs(ratio - 1.0f64) >= 1.0e-6f64 { fail destr_err("A convex envelope would bridge an opening") }
+    let check = hull_local(points.view_of(), pivot)
+    hull_verify(check.view_of(), triangles.view_of(), eps, "Convex support lost in f32. Simplify near-coplanar edges")?
+    CookHull { vertices: move points, triangles: move triangles, rings: move rings, ratio, eps }
+}

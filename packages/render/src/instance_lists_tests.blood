@@ -736,12 +736,12 @@ priv fn list_sum(run: ListRun, frames: u32) -> u64 {
     all.sum
 }
 
-// The numbers come from the same scenes in the Rust version at 01d63e8e: the rows, the draws and their
-// order, the casters for lamps, those for the sun with hashes and counts, the counts and requests, what
-// each part remembers, and what the maps draw afterwards.
+// Scenes from Rust 01d63e8e. The WPO clock words moved after the draw range in da058a3b.
+// Regenerated the affected sums with uncached draws, independently of retained-row reuse.
+// This covers ordered rows, lamp and sun casters, page requests, part state and shadow draws.
 
 test "a scene under the sun with known lamps gives the lists of the Rust version" {
-    assert list_sum(ListRun { seed: 31u32, actors: 600u32, sun: true, keys: true, reach: true, held: false, origin: false, views: 1u64 }, 30u32) == 0x0421_ac7a_ddd9_5575u64
+    assert list_sum(ListRun { seed: 31u32, actors: 600u32, sun: true, keys: true, reach: true, held: false, origin: false, views: 1u64 }, 30u32) == 0xff00_6f78_6076_b5fdu64
 }
 
 test "a scene without a sun, with held things and a step of the origin gives the lists of the Rust version" {
@@ -749,11 +749,11 @@ test "a scene without a sun, with held things and a step of the origin gives the
 }
 
 test "two views under the sun give the lists of the Rust version" {
-    assert list_sum(ListRun { seed: 33u32, actors: 600u32, sun: true, keys: true, reach: false, held: false, origin: true, views: 2u64 }, 30u32) == 0x9c83_7c8e_b3e3_ddd0u64
+    assert list_sum(ListRun { seed: 33u32, actors: 600u32, sun: true, keys: true, reach: false, held: false, origin: true, views: 2u64 }, 30u32) == 0x2707_e4b0_7ff4_cce0u64
 }
 
 test "two views by lamplight with held things give the lists of the Rust version" {
-    assert list_sum(ListRun { seed: 34u32, actors: 400u32, sun: false, keys: true, reach: true, held: true, origin: false, views: 2u64 }, 30u32) == 0x38a7_10af_95a3_bb71u64
+    assert list_sum(ListRun { seed: 34u32, actors: 400u32, sun: false, keys: true, reach: true, held: true, origin: false, views: 2u64 }, 30u32) == 0x5b4e_a8ce_c1d4_337cu64
 }
 
 test "any number of threads gives the same lists" {
@@ -856,4 +856,840 @@ test "see-through surfaces change places only where they lie apart" {
     }
     // Whatever reaches the eye covers all of the picture.
     assert ball_cells(clip, pe_math.vec4(0.0f32, 60.0f32, 40.0f32, 1.0f32), [64u64, 36u64]) == BallCells { across: [0u64, 64u64], up: [0u64, 36u64] }
+}
+
+test "dormant actors keep their placement and wake on the first visible picture" {
+    let unit = PieceBounds { lo: pe_math.Vec3.splat(-0.5f32), hi: pe_math.Vec3.splat(0.5f32) }
+    let model = DrawModel.of([ModelPiece { first: 0u32, count: 3u32, rest: unit }])
+    let actor = SceneActor {
+        tag: 1u32
+        parts: [ActorPart.new(0u32, pe_math.Mat4.identity(), [PiecePaint {}])]
+        state: .Some(0u32)
+    }
+    let lists = InstanceLists.new([move model], [move actor])
+    let clip = list_lens(1.0f32).mul_mat4(pe_math.Mat4.look_at_rh(pe_math.vec3(0.0f32, 4.0f32, 7.0f32), pe_math.Vec3.zero(), pe_math.Vec3.unit_y()))
+    lists.frame.sight.look([ListView { eye: pe_math.vec3(0.0f32, 4.0f32, 7.0f32), clip, px: 500.0f32 }])
+    std.sync.SimPool.with_threads<()>(1u64, || {
+        for frame in 0u32..6u32 {
+            let visible = frame == 0u32 || frame == 4u32
+            let st = ActorState { visible, translation: pe_math.vec3(frame.to_f32(), 0.0f32, 0.0f32) }
+            lists.prepare([st], [])
+            assert lists.groups[0u64].actors[0u64].last_parent.w_axis.x == frame.to_f32()
+            assert lists.stats.hidden == (if visible { 0u32 } else { 1u32 })
+            assert lists.stats.visible == (if visible { 1u32 } else { 0u32 })
+        }
+    })
+}
+
+test "unchanged proxy runs span movers and end when the order changes" {
+    let make_box = |x: f32, tag: u32| art.BoxProxy.bounds(pe_math.vec3(x - 1.0f32, 0.0f32, -0.1f32), pe_math.vec3(x + 1.0f32, 1.0f32, 0.1f32), pe_math.Vec3.one(), tag, 0.0f32)
+    let plane_row = art.BoxProxy { min: [1.0f32, 0.0f32, 0.0f32, 1.0f32], max: [0.0f32, 1.0f32, 0.0f32, 0.5f32], albedo: [0.0f32, 0.0f32, 1.0f32, 0.1f32] }
+    let (fast, slow) = (LightBoxes.new(), LightBoxes.new())
+    let runs = BoxRuns.new()
+    for frame in 0u32..28u32 {
+        let limit: u64 = if frame >= 15u32 && frame < 22u32 { 3u64 } else { 99u64 }
+        let b_visible = frame < 7u32 || frame >= 12u32
+        let b_x = frame.to_f32() * 0.1f32
+        let d_stamp = if frame >= 4u32 { 401u64 } else { 400u64 }
+        let d_color = if frame >= 4u32 { pe_math.Vec3.splat(0.25f32) } else { pe_math.Vec3.one() }
+        // Fast path with BoxRuns
+        fast.begin()
+        runs.begin(limit)
+        let emit_static = |mut lb: LightBoxes, mut r: BoxRuns, stamp: u64, x: f32, tag: u32, with_plane: bool, color: pe_math.Vec3| {
+            if r.retains(stamp, [lb.boxes.len(), lb.planes.len()]) { return }
+            lb.flush_runs(mut r)
+            let start = [lb.boxes.len(), lb.planes.len()]
+            if with_plane { lb.planes.push(PlaneRow { index: lb.boxes.len(), row: plane_row }) }
+            let b0 = make_box(x, tag)
+            b0.albedo = [color.x, color.y, color.z, 1.0f32]
+            lb.boxes.push(b0)
+            if limit > 3u64 {
+                let b1 = make_box(x + 2.0f32, tag)
+                b1.albedo = [color.x, color.y, color.z, 1.0f32]
+                lb.boxes.push(b1)
+            }
+            r.put(stamp, start, [lb.boxes.len(), lb.planes.len()])
+        }
+        emit_static(mut fast, mut runs, 100u64, 0.0f32, 1u32, true, pe_math.Vec3.one())
+        fast.flush_runs(mut runs)
+        if b_visible {
+            fast.planes.push(PlaneRow { index: fast.boxes.len(), row: plane_row })
+            fast.boxes.push(make_box(b_x, 2u32))
+        }
+        emit_static(mut fast, mut runs, 300u64, 10.0f32, 3u32, true, pe_math.Vec3.one())
+        emit_static(mut fast, mut runs, d_stamp, 20.0f32, 4u32, false, d_color)
+        fast.flush_runs(mut runs)
+        runs.end()
+        fast.settle_runs(runs)
+        // Slow reference path without BoxRuns
+        slow.begin()
+        let emit_ref = |mut lb: LightBoxes, x: f32, tag: u32, with_plane: bool, color: pe_math.Vec3| {
+            if with_plane { lb.planes.push(PlaneRow { index: lb.boxes.len(), row: plane_row }) }
+            let b0 = make_box(x, tag)
+            b0.albedo = [color.x, color.y, color.z, 1.0f32]
+            lb.boxes.push(b0)
+            if limit > 3u64 {
+                let b1 = make_box(x + 2.0f32, tag)
+                b1.albedo = [color.x, color.y, color.z, 1.0f32]
+                lb.boxes.push(b1)
+            }
+        }
+        emit_ref(mut slow, 0.0f32, 1u32, true, pe_math.Vec3.one())
+        if b_visible {
+            slow.planes.push(PlaneRow { index: slow.boxes.len(), row: plane_row })
+            slow.boxes.push(make_box(b_x, 2u32))
+        }
+        emit_ref(mut slow, 10.0f32, 3u32, true, pe_math.Vec3.one())
+        emit_ref(mut slow, 20.0f32, 4u32, false, d_color)
+        slow.settle()
+        if frame == 5u32 { assert runs.retained() >= 2u64 }
+        assert fast.boxes.len() == slow.boxes.len() && fast.planes.len() == slow.planes.len()
+        for i in 0u64..fast.boxes.len() { assert art.same_row(fast.boxes[i], slow.boxes[i]) }
+        for i in 0u64..fast.planes.len() { assert fast.planes[i].index == slow.planes[i].index && art.same_row(fast.planes[i].row, slow.planes[i].row) }
+        assert fast.news == slow.news
+    }
+}
+
+test "fixed props follow visibility, lamps, detail, forget_model, origin shifts and match multi-thread" {
+    let unit = PieceBounds { lo: pe_math.Vec3.splat(-0.5f32), hi: pe_math.Vec3.splat(0.5f32) }
+    let make_lists = || -> InstanceLists {
+        let m0 = DrawModel {
+            pieces: [ModelPiece { first: 0u32, count: 3u32, rest: unit }]
+            glass: [], steps: [ModelStep { below: 65.0f32, ranges: [[3u32, 3u32]] }]
+            detail: .Some(ModelDetail { page: 32u32, threshold: 18.0f32, ranges: [[0u32, 3u32]] })
+            base: .Some(0u32), leaves: true
+        }
+        let m1 = DrawModel.of([ModelPiece { first: 0u32, count: 3u32, rest: unit }])
+        let glow_paint = PiecePaint { glow: pe_math.Vec3.splat(0.5f32) }
+        let actors: Vec<SceneActor> = [
+            SceneActor { tag: 1u32, parts: [ActorPart.new(0u32, pe_math.Mat4.identity(), [glow_paint])] },
+            SceneActor { tag: 2u32, parts: [ActorPart.new(1u32, pe_math.Mat4.identity(), [PiecePaint {}])], fallback: pe_math.Mat4.from_translation(pe_math.vec3(12.0f32, 0.0f32, 0.0f32)) },
+            SceneActor { tag: 3u32, parts: [ActorPart.new(1u32, pe_math.Mat4.identity(), [PiecePaint {}])], fallback: pe_math.Mat4.from_translation(pe_math.vec3(-55.0f32, 0.0f32, 0.0f32)) },
+            SceneActor { tag: 4u32, parts: [ActorPart { model: 1u32, local: pe_math.Mat4.identity(), paints: [PiecePaint {}], shadow_only: true }] },
+            SceneActor { tag: 5u32, parts: [ActorPart.new(1u32, pe_math.Mat4.identity(), [PiecePaint {}])], state: .Some(0u32) },
+            SceneActor { tag: 6u32, parts: [ActorPart.new(1u32, pe_math.Mat4.identity(), [PiecePaint {}]), ActorPart.new(0u32, pe_math.Mat4.identity(), [glow_paint])] },
+        ]
+        InstanceLists.new([move m0, move m1], move actors)
+    }
+    let (fast, slow) = (make_lists(), make_lists())
+    assert fast.models[0u64].roots.len() == 2u64 && fast.models[0u64].roots[0u64] == 0u64 && fast.models[0u64].roots[1u64] == 5u64
+    let eye_pos = pe_math.vec3(0.0f32, 2.0f32, 6.0f32)
+    let styles = Vec.filled<[u32; 6]>(1u64, [0u32; 6])
+    for frame in 0u32..24u32 {
+        let clip = pe_math.Mat4.from_scale(pe_math.Vec3.splat(0.05f32)).mul_mat4(pe_math.Mat4.from_translation(pe_math.vec3(frame.to_f32() * 3.0f32, 0.0f32, 0.0f32)))
+        let px = if frame == 8u32 { 5.0f32 } else if frame >= 12u32 && frame <= 14u32 { 40.0f32 } else { 700.0f32 }
+        let v1 = ListView { eye: eye_pos, clip, px, compact: frame >= 18u32 }
+        let v2 = ListView { eye: eye_pos, clip: pe_math.Mat4.identity(), px: 500.0f32, compact: frame >= 18u32 }
+        let state = ActorState { translation: pe_math.vec3(frame.to_f32(), 0.0f32, 0.0f32) }
+        let setup = |mut l: InstanceLists, selective: bool| {
+            if frame == 4u32 {
+                l.models[0u64].loaded = .Some(12u32)
+                if selective {
+                    l.forget_model(0u64)
+                    assert l.groups[0u64].actors[0u64].look is .None && l.groups[0u64].actors[5u64].look is .None
+                    assert !(l.groups[0u64].actors[1u64].look is .None)
+                } else {
+                    l.forget()
+                }
+            }
+            if frame == 10u32 { l.models[1u64].base = .Some(31u32) }
+            if frame == 16u32 { l.shift(pe_math.vec3(10.0f32, 0.0f32, 0.0f32)) }
+            if frame == 20u32 { l.forget() }
+            if frame >= 15u32 && frame < 18u32 { l.frame.sight.look([v1, v2]) } else { l.frame.sight.look([v1]) }
+            l.frame.keyed = frame % 3u32 == 0u32
+            l.frame.lamps_known = true
+            l.frame.lamps.clear()
+            l.frame.lamps.add(pe_math.Vec3.zero(), 8.0f32)
+            l.frame.lamps.sort()
+            let f0 = OrthoFrustum.from_clip(clip)
+            let f1 = OrthoFrustum.between(clip, 1u32)
+            l.frame.sun = if frame % 4u32 == 0u32 { .None } else { .Some([f0, f1, f1, f1, f1]) }
+            l.frame.picture = frame + 1u32
+            l.frame.reset = frame == 0u32
+        }
+        setup(mut fast, true)
+        setup(mut slow, false)
+        std.sync.SimPool.with_threads<()>(1u64, || { fast.prepare([state], []) })
+        std.sync.SimPool.with_threads<()>(2u64, || { slow.prepare([state], []) })
+        if frame == 3u32 { assert fast.fixed_hits == 4u64 }
+        if frame == 4u32 { assert fast.fixed_hits == 3u64 }
+        if frame == 16u32 { assert fast.fixed_hits == 0u64 }
+        let d_fast = fast.digest_seen(mut styles)
+        let d_slow = slow.digest_seen(mut styles)
+        for i in 0u64..6u64 { assert d_fast[i].sum == d_slow[i].sum }
+        assert fast.frame_totals() == slow.frame_totals()
+    }
+}
+
+test "billboard actor state orients toward camera in InstanceLists.prepare" {
+    let unit = PieceBounds { lo: pe_math.Vec3.splat(-0.5f32), hi: pe_math.Vec3.splat(0.5f32) }
+    let model = DrawModel.of([ModelPiece { first: 0u32, count: 3u32, rest: unit }])
+    let actor = SceneActor {
+        tag: 7u32
+        parts: [ActorPart.new(0u32, pe_math.Mat4.identity(), [PiecePaint { blend: true, opacity: 0.7f32 }])]
+        state: .Some(0u32)
+    }
+    let lists = InstanceLists.new([move model], [move actor])
+    let eye = pe_math.vec3(0.0f32, 32.0f32, 33.0f32)
+    let clip = pe_math.Mat4.perspective_infinite_reverse_rh(1.0f32, 1.5f32, 0.1f32)
+        .mul_mat4(pe_math.Mat4.look_at_rh(eye, pe_math.Vec3.zero(), pe_math.Vec3.unit_y()))
+    lists.frame.sight.look([ListView { eye, clip, px: 400.0f32 }])
+    let st = ActorState {
+        translation: pe_math.vec3(-8.0f32, 0.0f32, 3.0f32)
+        scale: pe_math.Vec3.splat(10.0f32)
+        billboard: .Some(world.Billboard { anchor: 0.2f32, clearance: 4.0f32, sort_center: 0.5f32, sort_clearance: .Some(0.0f32), roll: 0.0f32 })
+    }
+    lists.prepare([st], [])
+    assert lists.clear_ones.draws.len() == 1u64
+    let draw = lists.clear_ones.draws[0u64]
+    // Row 0..3 hold current matrix columns transposed: Z-axis column should align with camera eye direction.
+    let row = lists.instances[draw.from.to_u64()]
+    let z_axis = pe_math.vec3(row.current[0u64][2u64], row.current[1u64][2u64], row.current[2u64][2u64]).normalize()
+    assert z_axis.dot(eye.normalize()) > 0.9999f32
+}
+
+test "moving billboard cache matches full preparation across cuts, occlusion, glow and material changes" {
+    let make_lists = || -> InstanceLists {
+        let unit = PieceBounds { lo: pe_math.Vec3.splat(-0.5f32), hi: pe_math.Vec3.splat(0.5f32) }
+        let model = DrawModel.of([ModelPiece { first: 0u32, count: 3u32, rest: unit }])
+        let actor = SceneActor {
+            tag: 1u32, state: .Some(0u32)
+            parts: [ActorPart {
+                model: 0u32, local: pe_math.Mat4.identity(), casts: false
+                paints: [PiecePaint { blend: true, opacity: 0.7f32, glow: pe_math.Vec3.one() }]
+            }]
+        }
+        InstanceLists.new([move model], [move actor])
+    }
+    let (fast, audit) = (make_lists(), make_lists())
+    let styles = Vec.filled<[u32; 6]>(1u64, [0u32; 6])
+    for frame in 0u32..40u32 {
+        let eye = pe_math.vec3((frame % 9u32).to_f32() * 0.25f32, 0.5f32, 7.0f32)
+        let clip = pe_math.Mat4.perspective_infinite_reverse_rh(0.8f32, 1.5f32, 0.1f32)
+            .mul_mat4(pe_math.Mat4.look_at_rh(eye, pe_math.Vec3.zero(), pe_math.Vec3.unit_y()))
+        let x = if frame == 4u32 { -200.0f32 } else { frame.to_f32() * 0.02f32 }
+        let state = ActorState {
+            translation: pe_math.vec3(x, 0.0f32, 0.0f32)
+            sort_offset: frame.to_f32(), emission: if frame >= 12u32 { 1.6f32 } else { 1.0f32 }
+            visible: frame != 16u32, animated: frame == 19u32
+            billboard: .Some(world.Billboard { anchor: 0.2f32, clearance: 0.0f32, sort_center: 0.5f32, sort_clearance: .None, roll: 0.0f32 })
+        }
+        let setup = |mut l: InstanceLists| {
+            l.frame.sight.look([ListView { eye, clip, px: 500.0f32 }])
+            l.frame.picture = frame + 1u32
+            l.frame.reset = frame == 0u32 || frame == 3u32
+            if frame == 8u32 {
+                let _ = l.repaint(0u64, 0u64, [PiecePaint {
+                    blend: true, opacity: 0.35f32, glow: pe_math.Vec3.one(), params: 414u64
+                }])
+            }
+            if frame == 24u32 { l.models[0u64].base = .Some(64u32) }
+        }
+        setup(mut fast)
+        setup(mut audit)
+        audit.frame.audit = true
+        std.sync.SimPool.with_threads<()>(2u64, || { fast.prepare([state], []) })
+        std.sync.SimPool.with_threads<()>(1u64, || { audit.prepare([state], []) })
+        if frame == 2u32 || frame == 4u32 || frame == 31u32 { assert fast.groups[0u64].lists.moving_hits == 1u64 }
+        if frame == 8u32 || frame == 12u32 || frame == 19u32 || frame == 24u32 { assert fast.groups[0u64].lists.moving_hits == 0u64 }
+        let d_fast = fast.digest_seen(mut styles)
+        let d_audit = audit.digest_seen(mut styles)
+        for i in 0u64..6u64 { assert d_fast[i].sum == d_audit[i].sum }
+        assert fast.frame_totals() == audit.frame_totals()
+        assert fast.instances.len() == audit.instances.len()
+        for i in 0u64..fast.instances.len() {
+            assert fast.instances[i].previous == audit.instances[i].previous
+            assert fast.instances[i].response == audit.instances[i].response
+        }
+    }
+}
+
+test "compact detail changes requests without dropping the base mesh" {
+    let unit = PieceBounds { lo: pe_math.Vec3.splat(-0.5f32), hi: pe_math.Vec3.splat(0.5f32) }
+    let model = DrawModel {
+        pieces: [ModelPiece { first: 0u32, count: 3u32, rest: unit }]
+        glass: [], steps: []
+        detail: .Some(ModelDetail { page: 32u32, threshold: 100.0f32, ranges: [[0u32, 3u32]] })
+        base: .Some(0u32)
+    }
+    let actor = SceneActor { tag: 1u32, parts: [ActorPart.new(0u32, pe_math.Mat4.identity(), [PiecePaint {}])] }
+    let lists = InstanceLists.new([move model], [move actor])
+    let eye = pe_math.vec3(0.0f32, 0.0f32, 5.0f32)
+    let clip = pe_math.Mat4.perspective_infinite_reverse_rh(0.8f32, 1.5f32, 0.1f32)
+        .mul_mat4(pe_math.Mat4.look_at_rh(eye, pe_math.Vec3.zero(), pe_math.Vec3.unit_y()))
+    // Screen size ~200 px at distance 5 with px=500 -> above 100*1.23*0.65 (~80) and below 100*1.23*3*0.65 (~240).
+    let cases: [(bool, f32, bool); 4] = [
+        (true, 1.0f32, true),
+        (true, 3.0f32, false),
+        (false, 3.0f32, true),
+        (true, 1.0f32, true),
+    ]
+    std.sync.SimPool.with_threads<()>(1u64, || {
+        for (compact, bias, want_fine) in cases {
+            lists.set_model_bias(bias)
+            lists.frame.sight.look([ListView { eye, clip, px: 500.0f32, compact }])
+            lists.prepare([], [])
+            let has_32 = false
+            for p in lists.requests { if p == 32u32 { has_32 = true } }
+            assert has_32 == want_fine
+            assert lists.stats.opaque_triangles == 1u32
+        }
+    })
+    assert live_model_bias(false, true, true, 2.0f32) == 2.0f32
+    assert live_model_bias(false, true, true, 9.0f32) == 3.0f32
+    assert live_model_bias(true, true, true, 2.0f32) == 1.0f32
+    assert live_model_bias(false, true, false, 2.0f32) == 1.0f32
+    assert effective_split_limit(128u64, 1.0f32) == 128u64
+    assert effective_split_limit(128u64, 2.0f32) == 0u64
+}
+
+test "actor pose hints revalidate identity across stale slots and reorderings" {
+    let .Ok(arcade) = world.Arcade.from_project(world.Project.new(world.Game.default("t", "T"), world.SceneData.new("main"))) else { assert false; return }
+    let ids = ["a1", "a2", "a3", "a4"]
+    for i in 0u64..ids.len() {
+        let p = world.ActorPose.new(world.Presentation {
+            translation: [i.to_f32(), 0.0f32, (i + 1u64).to_f32()]
+            rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            scale: [1.0f32, 1.0f32, 1.0f32]
+        })
+        p.visible = i % 2u64 == 0u64
+        arcade.poses.set(ids[i].clone(), move p)
+    }
+    let shown = arcade.shown_table(1.0f32)
+    let hint = std.u64.MAX
+    // Replay stale indices, missing IDs, and repeated hits.
+    for id in ["a2", "a2", "a1", "a1", "missing", "a4", "a3", "a2"] {
+        let h_at = shown_hidden_at(mut shown, arcade, id, mut hint)
+        let h_ref = shown.hidden(arcade, id)
+        assert (h_at is .Some(_)) == (h_ref is .Some(_))
+        let g_at = shown_get_at(mut shown, arcade, id, mut hint)
+        let g_ref = shown.get(arcade, id)
+        assert (g_at is .Some(_)) == (g_ref is .Some(_))
+        if g_at is .Some(pa) {
+            if g_ref is .Some(pb) {
+                assert pa.at.translation == pb.at.translation && pa.visible == pb.visible
+            }
+        }
+    }
+    // Stale hint pointing at wrong actor revalidates and updates to the right slot.
+    let stale_hint = 0u64
+    assert shown_locate_at(shown, arcade, "a4", mut stale_hint) == .Some(3u64)
+    assert stale_hint == 3u64
+    // Hitting the same actor again uses the cached slot immediately.
+    assert shown_locate_at(shown, arcade, "a4", mut stale_hint) == .Some(3u64)
+    assert stale_hint == 3u64
+}
+
+test "retained draws refresh on detail changes and repaint at the same address" {
+    let unit = PieceBounds { lo: pe_math.Vec3.splat(-0.5f32), hi: pe_math.Vec3.splat(0.5f32) }
+    let make_lists = || -> InstanceLists {
+        let m0 = DrawModel {
+            pieces: [ModelPiece { first: 0u32, count: 3u32, rest: unit }]
+            glass: [], steps: []
+            detail: .Some(ModelDetail { page: 32u32, threshold: 100.0f32, ranges: [[0u32, 3u32]] })
+            base: .Some(0u32)
+        }
+        let actor = SceneActor { tag: 1u32, parts: [ActorPart.new(0u32, pe_math.Mat4.identity(), [PiecePaint {}])] }
+        InstanceLists.new([move m0], [move actor])
+    }
+    let (fast, audit) = (make_lists(), make_lists())
+    let eye = pe_math.vec3(0.0f32, 0.0f32, 5.0f32)
+    let clip = pe_math.Mat4.perspective_infinite_reverse_rh(0.8f32, 1.5f32, 0.1f32)
+        .mul_mat4(pe_math.Mat4.look_at_rh(eye, pe_math.Vec3.zero(), pe_math.Vec3.unit_y()))
+    let styles = Vec.filled<[u32; 6]>(1u64, [0u32; 6])
+    let before: Option<[f32; 4]> = .None
+    for frame in 0u32..72u32 {
+        let compact = (frame >= 16u32 && frame < 32u32) || frame >= 64u32
+        let v = ListView { eye, clip, px: 500.0f32, compact }
+        let page = if frame < 40u32 { 12u32 } else { 27u32 }
+        if frame == 48u32 {
+            before = .Some(fast.instances[0u64].tint)
+            let repainted = PiecePaint { color: pe_math.vec3(0.1f32, 0.5f32, 0.8f32) }
+            let _ = fast.repaint(0u64, 0u64, [repainted])
+            let _ = audit.repaint(0u64, 0u64, [repainted])
+        }
+        let f1 = OrthoFrustum.between(clip, 1u32)
+        let setup = |mut l: InstanceLists, selective: bool| {
+            l.set_model_bias(if frame < 64u32 { 3.0f32 } else { 1.0f32 })
+            l.models[0u64].loaded = .Some(page)
+            l.frame.sight.look([v])
+            l.frame.sun = .Some([f1, f1, f1, f1, f1])
+            l.frame.picture = frame + 1u32
+            l.frame.reset = frame == 0u32
+            if frame == 48u32 && selective {
+                l.forget_model(0u64)
+                assert l.groups[0u64].props.get(0u64) is .None
+            }
+        }
+        setup(mut fast, true)
+        setup(mut audit, false)
+        audit.frame.audit = true
+        std.sync.SimPool.with_threads<()>(1u64, || { fast.prepare([], []) })
+        std.sync.SimPool.with_threads<()>(2u64, || { audit.prepare([], []) })
+        let d_fast = fast.digest_seen(mut styles)
+        let d_audit = audit.digest_seen(mut styles)
+        for i in 0u64..6u64 { assert d_fast[i].sum == d_audit[i].sum }
+        let start = if frame >= 16u32 && frame < 32u32 { 0u32 } else { page }
+        assert fast.solid.draws[0u64].first == start
+        if before is .Some(tint) { assert fast.instances[0u64].tint != tint }
+        if frame == 15u32 || frame == 31u32 || frame == 63u32 {
+            let .Some(prop) = fast.groups[0u64].props.get(0u64) else { assert false; return }
+            assert prop.solid
+            assert prop.made.start == start
+            assert prop.made.row.tint == fast.instances[0u64].tint
+        }
+    }
+}
+
+test "retained rows skip controllers without changing invalidation indices" {
+    let unit = PieceBounds { lo: pe_math.Vec3.splat(-0.5f32), hi: pe_math.Vec3.splat(0.5f32) }
+    let m0 = DrawModel.of([ModelPiece { first: 0u32, count: 3u32, rest: unit }])
+    let m1 = DrawModel.of([ModelPiece { first: 0u32, count: 3u32, rest: unit }])
+    let m2 = DrawModel.of([ModelPiece { first: 0u32, count: 3u32, rest: unit }])
+    let actors: Vec<SceneActor> = [
+        SceneActor { tag: 1u32, parts: [ActorPart.new(0u32, pe_math.Mat4.identity(), [PiecePaint {}])], state: .Some(0u32) },
+        SceneActor { tag: 2u32, parts: [ActorPart.new(1u32, pe_math.Mat4.identity(), [PiecePaint {}])] },
+        SceneActor { tag: 3u32, parts: [ActorPart.new(0u32, pe_math.Mat4.identity(), [PiecePaint {}])], state: .Some(1u32) },
+        SceneActor { tag: 4u32, parts: [ActorPart.new(2u32, pe_math.Mat4.identity(), [PiecePaint {}])] },
+    ]
+    let lists = InstanceLists.new([move m0, move m1, move m2], move actors)
+    let eye = pe_math.vec3(0.0f32, 2.0f32, 6.0f32)
+    let clip = pe_math.Mat4.perspective_infinite_reverse_rh(0.8f32, 1.5f32, 0.1f32)
+        .mul_mat4(pe_math.Mat4.look_at_rh(eye, pe_math.Vec3.zero(), pe_math.Vec3.unit_y()))
+    lists.frame.sight.look([ListView { eye, clip, px: 500.0f32 }])
+    std.sync.SimPool.with_threads<()>(1u64, || {
+        for frame in 0u32..6u32 {
+            lists.frame.reset = frame == 0u32
+            lists.prepare([ActorState {}, ActorState {}], [])
+        }
+    })
+    assert lists.groups[0u64].props.rows.len() == 2u64
+    assert lists.groups[0u64].props.slot_of(0u64) is .None && lists.groups[0u64].props.slot_of(2u64) is .None
+    assert !(lists.groups[0u64].props.get(1u64) is .None) && !(lists.groups[0u64].props.get(3u64) is .None)
+    lists.forget_model(2u64)
+    assert !(lists.groups[0u64].props.get(1u64) is .None) && lists.groups[0u64].props.get(3u64) is .None
+    lists.forget_model(0u64)
+    assert !(lists.groups[0u64].props.get(1u64) is .None)
+    lists.forget()
+    assert lists.groups[0u64].props.rows.is_empty()
+}
+
+test "retained sections keep glow and alpha draws when cameras and shadows change" {
+    let unit = PieceBounds { lo: pe_math.Vec3.splat(-0.5f32), hi: pe_math.Vec3.splat(0.5f32) }
+    let layer_box = PieceBounds { lo: pe_math.vec3(-0.5f32, -0.5f32, 0.5f32), hi: pe_math.vec3(0.5f32, 0.5f32, 1.5f32) }
+    let make_lists = || -> InstanceLists {
+        let m0 = DrawModel.of([
+            ModelPiece { first: 0u32, count: 3u32, rest: unit },
+            ModelPiece { first: 3u32, count: 3u32, rest: layer_box },
+        ])
+        let p0 = PiecePaint { glow: pe_math.vec3(0.7f32, 0.7f32, 0.7f32) }
+        let p1 = PiecePaint { blend: true, opacity: 0.5f32 }
+        let actor = SceneActor { tag: 1u32, parts: [ActorPart.new(0u32, pe_math.Mat4.identity(), [p0, p1])] }
+        InstanceLists.new([move m0], [move actor])
+    }
+    let (fast, slow) = (make_lists(), make_lists())
+    let base_eye = pe_math.vec3(0.0f32, 0.0f32, 10.0f32)
+    let base_clip = pe_math.Mat4.perspective_infinite_reverse_rh(0.8f32, 1.5f32, 0.1f32)
+        .mul_mat4(pe_math.Mat4.look_at_rh(base_eye, pe_math.Vec3.zero(), pe_math.Vec3.unit_y()))
+    let styles = Vec.filled<[u32; 6]>(1u64, [0u32; 6])
+    std.sync.SimPool.with_threads<()>(1u64, || {
+        for frame in 0u32..36u32 {
+            let shift = if frame >= 12u32 && frame < 16u32 { -48.0f32 } else { 0.0f32 }
+            let clip = base_clip.mul_mat4(pe_math.Mat4.from_translation(pe_math.vec3(shift, 0.0f32, 0.0f32)))
+            let view = ListView { eye: pe_math.vec3(frame.to_f32() * 0.25f32, 0.0f32, 10.0f32), clip, px: 500.0f32 }
+            let f_sun = if frame >= 20u32 && frame < 23u32 {
+                OrthoFrustum.from_clip(clip)
+            } else {
+                OrthoFrustum.between(clip, 1u32)
+            }
+            let keyed = frame >= 9u32 && frame < 13u32
+            fast.frame.audit = false
+            fast.frame.sight.look([view])
+            fast.frame.sun = .Some([f_sun, f_sun, f_sun, f_sun, f_sun])
+            fast.frame.keyed = keyed
+            fast.frame.picture = frame + 1u32
+            fast.frame.reset = frame == 0u32 || frame == 28u32
+            if frame == 25u32 { fast.forget() }
+            fast.prepare([], [])
+
+            slow.frame.audit = true
+            slow.frame.sight.look([view])
+            slow.frame.sun = .Some([f_sun, f_sun, f_sun, f_sun, f_sun])
+            slow.frame.keyed = keyed
+            slow.frame.picture = frame + 1u32
+            slow.frame.reset = frame == 0u32 || frame == 28u32
+            if frame == 25u32 { slow.forget() }
+            slow.prepare([], [])
+            let df = fast.digest_seen(mut styles)
+            let ds = slow.digest_seen(mut styles)
+            for i in 0u64..6u64 { assert df[i].sum == ds[i].sum }
+            assert fast.stats == slow.stats
+            assert fast.clear_ones.pending.len() == slow.clear_ones.pending.len()
+        }
+    })
+}
+
+test "prop lists match with a moving actor before them" {
+    let unit = PieceBounds { lo: pe_math.Vec3.splat(-0.5f32), hi: pe_math.Vec3.splat(0.5f32) }
+    let make_lists = || -> InstanceLists {
+        let m0 = DrawModel {
+            pieces: [ModelPiece { first: 0u32, count: 3u32, rest: unit }]
+            glass: [], steps: []
+            detail: .Some(ModelDetail { page: 32u32, threshold: 100.0f32, ranges: [[0u32, 3u32]] })
+            base: .Some(0u32)
+        }
+        let paint = PiecePaint { glow: pe_math.vec3(0.1f32, 0.1f32, 0.1f32) }
+        let actors: Vec<SceneActor> = [
+            SceneActor { tag: 1u32, parts: [ActorPart.new(0u32, pe_math.Mat4.identity(), [paint])], state: .Some(0u32) }
+        ]
+        for i in 1u32..192u32 {
+            let tx = if i % 11u32 == 0u32 { 40.0f32 } else { (i % 8u32).to_f32() }
+            let place = pe_math.Mat4.from_translation(pe_math.vec3(tx, 0.0f32, 0.0f32))
+            actors.push(SceneActor { tag: i + 1u32, fallback: place, parts: [ActorPart.new(0u32, pe_math.Mat4.identity(), [paint])] })
+        }
+        InstanceLists.new([move m0], move actors)
+    }
+    let base_eye = pe_math.vec3(0.0f32, 0.0f32, 10.0f32)
+    let base_clip = pe_math.Mat4.perspective_infinite_reverse_rh(0.8f32, 1.5f32, 0.1f32)
+        .mul_mat4(pe_math.Mat4.look_at_rh(base_eye, pe_math.Vec3.zero(), pe_math.Vec3.unit_y()))
+    let styles = Vec.filled<[u32; 6]>(1u64, [0u32; 6])
+    for threads in [1u64, 2u64] {
+        let (fast, slow) = (make_lists(), make_lists())
+        std.sync.SimPool.with_threads<()>(threads, || {
+            for frame in 0u32..52u32 {
+                let x = if frame >= 32u32 && frame < 38u32 { (frame - 31u32).to_f32() * 7.0f32 } else { 0.0f32 }
+                let clip = base_clip.mul_mat4(pe_math.Mat4.from_translation(pe_math.vec3(-x + 0.01f32 * (frame % 3u32).to_f32(), 0.0f32, 0.0f32)))
+                let view = ListView { eye: pe_math.vec3(x, 0.0f32, 10.0f32), clip, px: 500.0f32, compact: frame >= 24u32 }
+                let f_sun = if frame == 20u32 { OrthoFrustum.from_clip(clip) } else { OrthoFrustum.between(clip, 1u32) }
+                let st = ActorState { known: true, visible: frame % 2u32 == 0u32 }
+                let bias = if frame >= 25u32 && frame < 29u32 { 3.0f32 } else { 1.0f32 }
+                let split_lim = if frame >= 25u32 && frame < 29u32 { 0u64 } else { 140u64 + (frame % 4u32).to_u64() }
+
+                fast.frame.audit = false
+                fast.frame.sight.look([view])
+                fast.frame.sun = .Some([f_sun, f_sun, f_sun, f_sun, f_sun])
+                fast.frame.keyed = frame == 21u32
+                fast.set_model_bias(bias)
+                fast.frame.split_limit = split_lim
+                if frame == 23u32 { fast.models[0u64].loaded = .Some(12u32) }
+                if frame == 30u32 { fast.models[0u64].loaded = .Some(18u32) }
+                if frame == 43u32 { fast.forget_model(0u64) }
+                if frame == 48u32 { fast.shift(pe_math.vec3(6.0f32, 0.0f32, 0.0f32)) }
+                fast.frame.picture = frame + 1u32
+                fast.frame.reset = frame == 0u32
+                fast.prepare([st], [])
+
+                slow.frame.audit = true
+                slow.frame.sight.look([view])
+                slow.frame.sun = .Some([f_sun, f_sun, f_sun, f_sun, f_sun])
+                slow.frame.keyed = frame == 21u32
+                slow.set_model_bias(bias)
+                slow.frame.split_limit = split_lim
+                if frame == 23u32 { slow.models[0u64].loaded = .Some(12u32) }
+                if frame == 30u32 { slow.models[0u64].loaded = .Some(18u32) }
+                if frame == 43u32 { slow.forget_model(0u64) }
+                if frame == 48u32 { slow.shift(pe_math.vec3(6.0f32, 0.0f32, 0.0f32)) }
+                slow.frame.picture = frame + 1u32
+                slow.frame.reset = frame == 0u32
+                slow.prepare([st], [])
+                let df = fast.digest_seen(mut styles)
+                let ds = slow.digest_seen(mut styles)
+                for i in 0u64..6u64 { assert df[i].sum == ds[i].sum }
+                assert fast.stats == slow.stats
+            }
+        })
+    }
+}
+
+test "direct skin submission has identical sections proxies and history" {
+    let make_lists = || -> InstanceLists {
+        let pieces: Vec<ModelPiece> = []
+        let paints: Vec<PiecePaint> = []
+        let xs: [f32; 4] = [0.0f32, 2.0f32, 6.0f32, 25.0f32]
+        for i in 0u64..4u64 {
+            let x = xs[i]
+            let box = PieceBounds { lo: pe_math.vec3(x - 1.0f32, -0.5f32, -0.5f32), hi: pe_math.vec3(x + 1.0f32, 1.5f32, 0.5f32) }
+            pieces.push(ModelPiece { first: (i * 9u64).to_u32(), count: 9u32, rest: box, posed: true, skinned: true })
+            paints.push(PiecePaint { color: pe_math.vec3(0.2f32 + 0.15f32 * i.to_f32(), 0.5f32, 0.7f32) })
+        }
+        let m0 = DrawModel { pieces: move pieces, glass: [], steps: [], rigged: true, base: .Some(0u32) }
+        let a0 = SceneActor { tag: 1u32, parts: [ActorPart.new(0u32, pe_math.Mat4.identity(), paints.clone())], state: .Some(0u32), posed: .Some(0u32) }
+        let a1 = SceneActor { tag: 2u32, parts: [ActorPart.new(0u32, pe_math.Mat4.identity(), move paints)], state: .Some(1u32), posed: .Some(4u32) }
+        InstanceLists.new([move m0], [move a0, move a1])
+    }
+    let eye = pe_math.vec3(0.0f32, 1.0f32, 12.0f32)
+    let clip = pe_math.Mat4.perspective_infinite_reverse_rh(0.8f32, 1.5f32, 0.1f32)
+        .mul_mat4(pe_math.Mat4.look_at_rh(eye, pe_math.Vec3.zero(), pe_math.Vec3.unit_y()))
+    let budgets: [u64; 6] = [0u64, 5u64, 40u64, 2u64, 0u64, 10u64]
+    let run = |audit: bool| -> Vec<(u64, u32)> {
+        let lists = make_lists()
+        let styles = Vec.filled<[u32; 6]>(1u64, [0u32; 6])
+        let out: Vec<(u64, u32)> = []
+        std.sync.SimPool.with_threads<()>(1u64, || {
+            for f in 0u32..6u32 {
+                let sec = f.to_f32() / 60.0f32
+                let view = ListView { eye, clip, px: 500.0f32, compact: f % 2u32 == 0u32 }
+                let s0 = ActorState {
+                    known: true, visible: true
+                    translation: pe_math.vec3(sec, 0.0f32, 0.0f32)
+                    sections: if f == 2u32 { 0b1011u32 } else { std.u32.MAX }
+                }
+                let s1 = ActorState {
+                    known: true, visible: f != 3u32
+                    translation: pe_math.vec3(1.0f32 + sec, 0.0f32, 0.0f32)
+                    sections: std.u32.MAX
+                }
+                let posed: Vec<PosedPiece> = []
+                for actor_idx in 0u32..2u32 {
+                    let tx = if actor_idx == 0u32 { sec } else { 1.0f32 + sec }
+                    let place = pe_math.Mat4.from_translation(pe_math.vec3(tx, 0.0f32, 0.0f32))
+                    for k in 0u64..4u64 {
+                        let x = [0.0f32, 2.0f32, 6.0f32, 25.0f32][k] + tx
+                        let b = PieceBounds { lo: pe_math.vec3(x - 1.0f32, -0.5f32, -0.5f32), hi: pe_math.vec3(x + 1.0f32, 1.5f32, 0.5f32) }
+                        posed.push(PosedPiece { place, bounds: b, joints: 1u32 + actor_idx * 4u32, pose: (f.to_u64() + 1u64) * 17u64 + k })
+                    }
+                }
+                lists.frame.audit = audit
+                lists.frame.split_limit = budgets[f.to_u64()]
+                lists.frame.sight.look([view])
+                lists.frame.keyed = true
+                lists.frame.picture = f + 1u32
+                lists.frame.reset = f == 0u32
+                lists.prepare([s0, s1], posed.view_of())
+                assert lists.stats.skinned > 0u32
+                let d = lists.digest_seen(mut styles)
+                let combined = d[0u64].sum ^ d[1u64].sum ^ d[2u64].sum ^ d[3u64].sum ^ d[4u64].sum ^ d[5u64].sum
+                out.push((combined, lists.stats.skinned))
+            }
+        })
+        out
+    }
+    assert run(false) == run(true)
+}
+
+test "distant_sun_keeps_camera_and_near_ranges_and_hashes_the_actual_mesh" {
+    let unit = PieceBounds { lo: pe_math.vec3(-1.0f32, -1.0f32, -1.0f32), hi: pe_math.vec3(1.0f32, 1.0f32, 1.0f32) }
+    let model = DrawModel {
+        pieces: [ModelPiece { first: 0u32, count: 3u32, rest: unit }]
+        glass: []
+        steps: [ModelStep { below: 65.0f32, ranges: [[12u32, 6u32]] }]
+        detail: .Some(ModelDetail { page: 32u32, threshold: 18.0f32, ranges: [[0u32, 12u32]] })
+        base: .Some(0u32)
+        loaded: .Some(30u32)
+    }
+    let actor = SceneActor { tag: 1u32, parts: [ActorPart.new(0u32, pe_math.Mat4.identity(), [PiecePaint {}])] }
+    let plan = InstanceLists.new([move model], [move actor])
+    let eye_pos = pe_math.vec3(0.0f32, 0.0f32, 10.0f32)
+    let eye_clip = pe_math.Mat4.perspective_infinite_reverse_rh(0.8f32, 1.5f32, 0.1f32)
+        .mul_mat4(pe_math.Mat4.look_at_rh(eye_pos, pe_math.Vec3.zero(), pe_math.Vec3.unit_y()))
+    let view = ListView { eye: eye_pos, clip: eye_clip, px: 500.0f32, compact: false }
+    let hashes: Vec<[u64; 5]> = []
+    let all_full: [CascadeAction; 5] = [.Full, .Full, .Full, .Full, .Full]
+    std.sync.SimPool.with_threads<()>(1u64, || {
+        for frame in 0u32..6u32 {
+            // One live coarse layer, one intermediate layer, the rest at camera detail.
+            let on = frame >= 1u32 && frame <= 4u32
+            if frame == 3u32 {
+                plan.models[0u64].loaded = .Some(60u32)
+            }
+            let layers = [OrthoFrustum.from_clip(eye_clip); 5]
+            if on {
+                layers[2u64].caster_texels_per_m = 10.0f32
+                layers[3u64].caster_texels_per_m = 1.0f32
+            }
+            plan.frame.sight.look([view])
+            plan.frame.sun = .Some(layers)
+            plan.frame.seconds = frame.to_f32() / 60.0f32
+            plan.frame.reset = frame == 0u32
+            plan.frame.picture = frame + 1u32
+            plan.prepare([], [])
+            plan.commit(all_full, [], [], [.None, .None])
+            assert plan.groups[0u64].actors[0u64].parts[0u64].high
+            let start = if frame >= 3u32 { 60u32 } else { 30u32 }
+            assert (plan.solid.draws[0u64].first, plan.solid.draws[0u64].count) == (start, 12u32)
+            for k in 0u64..SUN_CASCADES {
+                let draw = plan.sun_static[k].draws[0u64]
+                let want = if on && k == 2u64 {
+                    (start + 12u32, 6u32)
+                } else if on && k == 3u64 {
+                    (0u32, 3u32)
+                } else {
+                    (start, 12u32)
+                }
+                assert (draw.first, draw.count) == want
+            }
+            hashes.push(plan.sums.static_hashes)
+        }
+    })
+    assert hashes[0u64][0u64] == hashes[1u64][0u64]
+    assert hashes[0u64][2u64] != hashes[1u64][2u64]
+    assert hashes[0u64][3u64] != hashes[1u64][3u64]
+    assert hashes[1u64] == hashes[2u64]
+    assert hashes[2u64][2u64] != hashes[3u64][2u64]
+    assert hashes[2u64][3u64] == hashes[3u64][3u64]
+    assert hashes[3u64] == hashes[4u64]
+    assert hashes[4u64][3u64] != hashes[5u64][3u64]
+}
+
+test "sun_ranges_never_upgrade_the_camera_or_erase_a_piece" {
+    let unit = PieceBounds { lo: pe_math.vec3(-1.0f32, -1.0f32, -1.0f32), hi: pe_math.vec3(1.0f32, 1.0f32, 1.0f32) }
+    let model = DrawModel {
+        pieces: [ModelPiece { first: 0u32, count: 3u32, rest: unit }]
+        glass: []
+        steps: [ModelStep { below: 65.0f32, ranges: [[12u32, 6u32]] }]
+        detail: .Some(ModelDetail { page: 32u32, threshold: 18.0f32, ranges: [[0u32, 12u32]] })
+        base: .Some(17u32)
+        loaded: .Some(32u32)
+    }
+    assert sun_range(model, 0u64, 1u8, 90.0f32, .Some(17u32), .Some(32u32), 6u32) is .None
+    assert sun_range(model, 0u64, 1u8, 64.0f32, .Some(17u32), .Some(32u32), 6u32) is .None
+    assert sun_range(model, 0u64, 0u8, 64.0f32, .Some(17u32), .Some(32u32), 12u32) == .Some((44u32, 6u32, false))
+    assert sun_range(model, 0u64, 1u8, 10.0f32, .Some(17u32), .Some(32u32), 6u32) == .Some((17u32, 3u32, true))
+    assert sun_range(model, 0u64, 1u8, 10.0f32, .Some(17u32), .Some(32u32), 3u32) is .None
+    assert sun_range(model, 0u64, 0u8, std.f32.NAN, .Some(17u32), .Some(32u32), 12u32) is .None
+    model.pieces[0u64].count = 0u32
+    assert sun_range(model, 0u64, 0u8, 8.0f32, .Some(17u32), .Some(32u32), 12u32) is .None
+    model.steps[0u64].ranges[0u64][1u64] = 0u32
+    assert sun_range(model, 0u64, 0u8, 48.0f32, .Some(17u32), .Some(32u32), 12u32) is .None
+}
+
+fn InstanceLists.compare_skin_lists(mut l: InstanceLists, mut output: Vec<u64>, frame: u32, eye: pe_math.Vec3) {
+    let styles: Vec<[u32; 6]> = []
+    let rows = l.digest_seen(mut styles)
+    for d in rows { output.push(d.sum) }
+    output.push(l.digest_cast(frame, eye, true).sum)
+}
+
+test "ER-151 moving opaque and blended groups warm offscreen and reject late misses before writing" {
+    let make_lists = |pair: bool| -> InstanceLists {
+        let unit = PieceBounds { lo: pe_math.Vec3.splat(-0.5f32), hi: pe_math.Vec3.splat(0.5f32) }
+        let models: Vec<DrawModel> = [
+            DrawModel.of([ModelPiece { first: 0u32, count: 3u32, rest: unit }])
+            DrawModel.of([ModelPiece { first: 3u32, count: 3u32, rest: unit }])
+        ]
+        let actor = SceneActor {
+            tag: 1u32, state: .Some(0u32)
+            parts: [ActorPart {
+                model: 0u32, local: pe_math.Mat4.identity(), casts: false, gi: false, paints: [PiecePaint {}]
+            }]
+        }
+        if pair {
+            actor.parts.push(ActorPart {
+                model: 1u32, local: pe_math.Mat4.from_translation(pe_math.vec3(21.0f32, 0.0f32, 0.0f32))
+                casts: false, gi: false, paints: [PiecePaint { blend: true, glow: pe_math.Vec3.splat(0.25f32) }]
+            })
+        }
+        InstanceLists.new(move models, [move actor])
+    }
+    let eye = pe_math.vec3(0.0f32, 0.5f32, 7.0f32)
+    let clip = pe_math.Mat4.perspective_infinite_reverse_rh(0.8f32, 1.5f32, 0.1f32)
+        .mul_mat4(pe_math.Mat4.look_at_rh(eye, pe_math.Vec3.zero(), pe_math.Vec3.unit_y()))
+    let travel = [-51.0f32, -50.0f32, -19.0f32, -12.0f32, -0.01f32, 0.01f32, 1.2f32, 3.0f32]
+    for workers in [1u64, 3u64] {
+        for pair in [false, true] {
+            let (fast, audit) = (make_lists(pair), make_lists(pair))
+            let styles = Vec.filled<[u32; 6]>(1u64, [0u32; 6])
+            let last = if pair { 1u64 } else { 0u64 }
+            for frame in 0u32..40u32 {
+                let x = if pair { travel[frame.to_u64() % 8u64] } else if frame < 2u32 || (frame >= 4u32 && frame < 9u32) {
+                    90.0f32 + frame.to_f32()
+                } else { frame.to_f32() * 0.012f32 }
+                let state = ActorState {
+                    translation: pe_math.vec3(x, 0.0f32, 0.0f32), visible: frame != 9u32
+                    sort_offset: (frame % 3u32).to_f32(), sections: if frame == 17u32 { 0u32 } else { std.u32.MAX }
+                    opacity: if frame >= 22u32 { 0.8f32 } else { 1.0f32 }
+                }
+                let setup = |mut l: InstanceLists| {
+                    l.frame.sight.look([ListView { eye, clip, px: 500.0f32 }])
+                    l.frame.picture = frame + 1u32
+                    l.frame.reset = frame == 0u32 || frame == 20u32
+                    if frame == 28u32 { l.models[last].base = .Some(64u32) }
+                }
+                if frame == 13u32 { fast.groups[0u64].actors[0u64].parts[last].moving.clear() }
+                setup(mut fast)
+                setup(mut audit)
+                audit.frame.audit = true
+                std.sync.SimPool.with_threads<()>(workers, || { fast.prepare([state], []) })
+                std.sync.SimPool.with_threads<()>(workers, || { audit.prepare([state], []) })
+                if frame < 2u32 { assert fast.instances.is_empty() }
+                if frame == 1u32 || frame == 2u32 { assert fast.groups[0u64].lists.moving_hits == last + 1u64 }
+                if frame == 13u32 || frame == 17u32 || frame == 22u32 || frame == 28u32 {
+                    assert fast.groups[0u64].lists.moving_hits == 0u64
+                }
+                let prepared = fast.digest_seen(mut styles)
+                let reference = audit.digest_seen(mut styles)
+                for i in 0u64..6u64 { assert prepared[i].sum == reference[i].sum }
+                assert fast.frame_totals() == audit.frame_totals()
+                assert fast.instances.len() == audit.instances.len()
+                for i in 0u64..fast.instances.len() {
+                    assert fast.instances[i].current == audit.instances[i].current
+                    assert fast.instances[i].previous == audit.instances[i].previous
+                    assert fast.instances[i].response == audit.instances[i].response
+                    assert fast.instances[i].custom == audit.instances[i].custom
+                }
+            }
+        }
+    }
+}
+
+test "ER-152 rigid shadow-only cards follow the independent haze frustum while off camera" {
+    let keeper = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let table = GameMaterialTable.new(mut keeper, small_materials(), "", 1024u64 * 16u64)?
+    let .Some(entry) = table.place("dust") else { assert false; return }
+    let at = |_: str| -> u32 { 0u32 }
+    table.begin_frame(MaterialMoves {}, [], at)
+    let row = table.paint_row(entry, .None, at)
+    let make_lists = || -> InstanceLists {
+        let unit = PieceBounds { lo: pe_math.Vec3.splat(-0.5f32), hi: pe_math.Vec3.splat(0.5f32) }
+        let model = DrawModel.of([ModelPiece { first: 0u32, count: 3u32, rest: unit }])
+        let actor = SceneActor {
+            tag: 1u32, state: .Some(0u32)
+            parts: [ActorPart {
+                model: 0u32, local: pe_math.Mat4.identity(), casts: true, shadow_only: true, gi: false
+                paints: [PiecePaint { blend: true, custom: row.custom, params: row.params }]
+            }]
+        }
+        InstanceLists.new([move model], [move actor])
+    }
+    let eye = pe_math.vec3(0.0f32, 0.0f32, 7.0f32)
+    let clip = pe_math.Mat4.perspective_infinite_reverse_rh(0.8f32, 1.5f32, 0.1f32)
+        .mul_mat4(pe_math.Mat4.look_at_rh(eye, pe_math.Vec3.zero(), pe_math.Vec3.unit_y()))
+    let travel = [90.0f32, 92.0f32, 36.0f32, 38.0f32, 4.0f32, 2.0f32, 0.0f32, 1.0f32]
+    for workers in [1u64, 3u64] {
+        let (fast, audit) = (make_lists(), make_lists())
+        let styles = Vec.filled<[u32; 6]>(1u64, [0u32; 6])
+        for frame in 0u32..32u32 {
+            table.begin_frame(MaterialMoves {}, [], at)
+            assert table.paint_row(entry, .None, at) == row
+            let x = travel[frame.to_u64() % 8u64]
+            let state = ActorState { translation: pe_math.vec3(x, 0.0f32, 0.0f32), visible: frame != 11u32 }
+            let shift = if frame % 8u32 < 4u32 { -36.0f32 } else { 0.0f32 }
+            let map = OrthoFrustum.from_clip(clip.mul_mat4(pe_math.Mat4.from_translation(pe_math.vec3(shift, 0.0f32, 0.0f32))))
+            let soft = frame < 14u32 || frame >= 19u32
+            let setup = |mut l: InstanceLists| {
+                l.frame.sight.look([ListView { eye, clip, px: 500.0f32 }])
+                l.frame.picture = frame + 1u32
+                l.frame.reset = frame == 0u32 || frame == 10u32
+                l.frame.haze = if soft { .Some(map) } else { .None }
+                l.frame.sun = .Some([map; 5])
+            }
+            setup(mut fast)
+            setup(mut audit)
+            audit.frame.audit = true
+            std.sync.SimPool.with_threads<()>(workers, || { fast.prepare([state], []) })
+            std.sync.SimPool.with_threads<()>(workers, || { audit.prepare([state], []) })
+            let prepared = fast.digest_seen(mut styles)
+            let reference = audit.digest_seen(mut styles)
+            for i in 0u64..6u64 { assert prepared[i].sum == reference[i].sum }
+            assert fast.stats.haze == audit.stats.haze
+            assert fast.frame_totals() == audit.frame_totals()
+            if frame == 2u32 {
+                assert fast.stats.haze == 1u32
+                assert fast.groups[0u64].lists.moving_hits == 1u64
+                assert fast.groups[0u64].actors[0u64].parts[0u64].moving[0u64].made.haze
+                assert fast.solid.draws.is_empty() && fast.clear_ones.draws.is_empty()
+            }
+            if !soft { assert fast.groups[0u64].lists.moving_hits == 0u64 }
+        }
+    }
 }

@@ -1,0 +1,183 @@
+/// Input and normalization for point, rim and distance observations.
+namespace pe_modeler
+
+priv fn photo_pixel(v:std.json.Value,what:str)->DVec2 fails {pe_plugin.PluginError} {
+    let err=bad_photo("$what has no usable place in the picture.","Give [x, y] in pixels from the top left corner, such as [412, 96].")
+    let .Ok(pair)=try std.json.decode<[f64;2]>(v.encode()) else {fail err}
+    if !std.f64.is_finite(pair[0]) || !std.f64.is_finite(pair[1]) {fail err}
+    DVec2.new(pair[0],pair[1])
+}
+
+priv fn photo_place(v:std.json.Value,what:str,model:Option<kernel.Model>,mut next:u64)->PhotoPoint fails {pe_plugin.PluginError} {
+    let free=[0u64;3]
+    let base=DVec3.ZERO
+    if v is .Str {value} {
+        let .Some(m)=model else {fail bad_photo("$what is at `$value`, but no model was named.","Give `id` or write [x, y, z] in metres.")}
+        let (pos,_,_)=named_place(m,m.world(Map.new<str,f64>()),value,1.0)?
+        base=pos
+    } else {
+        let err=bad_photo("$what has no usable place on the model.","Give [x, y, z] in metres. A null coordinate can be found. With `id` you can name a socket, part or surface.")
+        let .List {items}=v else {fail err}
+        if items.len()!=3 {fail err}
+        let values=[0.0f64;3]
+        for k in 0..3u64 {
+            if items[k] is .Null {free[k]=next;next+=1}
+            else if items[k].as_f64() is .Some(x) && std.f64.abs(x)<1.0e6 {values[k]=x}
+            else {fail err}
+        }
+        base=photo_vec(values)
+    }
+    PhotoPoint {name:what.clone(),base,free,pixel:DVec2.ZERO}
+}
+
+priv fn photo_index(v:std.json.Value,places:[PhotoPoint],spots:u64)->u64 fails {pe_plugin.PluginError} {
+    let name=if v is .Str {value} {value.clone()} else {v.encode()}
+    for i in 0..spots {if places[i].name==name {return i}}
+    let i=std.num.parse_u64(name) catch {_=>0u64}
+    if i>0 && i<=spots {return i-1}
+    fail bad_photo("A length names the point $name, and there is none.","Use the `name` of a point, or its number in the list, from 1.")
+}
+
+priv fn PhotoTask.symmetric(p:PhotoTask)->bool {
+    if p.rims.is_empty() {return false}
+    let axis=p.rims[0].axis
+    let from=p.places[p.spots].base
+    for rim in p.rims {if rim.axis.cross(axis).length()>=1.0e-9 {return false}}
+    for a in p.places {
+        let free=DVec3.ZERO
+        for k in 0..3u64 {if a.free[k]!=0 {free=free+photo_axis(k)}}
+        let d=a.base-from*(DVec3.new(1.0,1.0,1.0)-free)
+        if free.cross(axis).length()>=1.0e-9 || (d-axis*d.dot(axis)).length()>=1.0e-9 {return false}
+    }
+    true
+}
+
+priv fn PhotoTask.prepare(mut p:PhotoTask) fails {pe_plugin.PluginError} {
+    let total=p.count-p.spots-p.lengths.len()
+    if total==0 {fail bad_photo("Nothing says what is where in the picture.","Give points spread in depth or points along a circular rim.")}
+    if total>200 {fail bad_photo("$total points in the picture. The limit is 200.","Ten good ones are enough.")}
+    let fixed=0u64
+    for i in 0..p.spots {if p.places[i].known() {fixed+=1}}
+    let measured= !p.lengths.is_empty() || fixed>=2
+    for r in p.rims {if r.slot==0 {measured=true}}
+    if !measured {fail bad_photo("Nothing says how large the thing is.","Give two points with all their coordinates, a circle with its radius, or a length.")}
+    if p.width>31 {fail explained(kernel.Fault.new("too_much_unknown","${p.width-7} numbers of the places are unknown. The limit is 24.").with_fix("Give more coordinates."))}
+    for i in 0..p.width {if i!=6 || p.fov is .None {p.open.push(i)}}
+    let symmetric=p.symmetric()
+    let want=p.open.len()-(if symmetric {1u64} else {0u64})
+    if p.count<want {
+        let more=(want-p.count+1)/2
+        let also=if p.fov is .None {", or give `fov`"} else {""}
+        fail explained(kernel.Fault.new("too_few_points","$want numbers are unknown, and what was given fixes ${p.count} at most. A point counts two, a point on a circle or a length one.").with_fix("Add $more more point(s)$also."))
+    }
+    let middle=[0.0f64;3]
+    let count=[0u64;3]
+    for a in p.places {
+        for k in 0..3u64 {if a.free[k]==0 {middle[k]+=photo_coord(a.base,k);count[k]+=1}}
+    }
+    for k in 0..3u64 {if count[k]!=0 {middle[k]/=count[k].to_f64()}}
+    for a in p.places {
+        let d=0.0
+        for k in 0..3u64 {if a.free[k]==0 {let x=photo_coord(a.base,k)-middle[k];d+=x*x}}
+        p.unit=kernel.max(p.unit,std.f64.sqrt(d))
+    }
+    for r in p.rims {p.unit=kernel.max(p.unit,r.radius)}
+    for l in p.lengths {p.unit=kernel.max(p.unit,l.metres)}
+    if !(p.unit>1.0e-9) {fail bad_photo("All the points are at the same place.","Give points that are far from each other.")}
+    p.middle=photo_vec(middle)
+    if symmetric {
+        let axis=p.rims[0].axis
+        let ahead=if std.f64.abs(axis.z)>0.9 {DVec3.Y} else {-DVec3.Z}
+        p.front=.Some((axis,axis.cross(ahead).normalize()))
+        p.middle=p.places[p.spots].base
+    }
+    for i in 0..p.places.len() {
+        let x=[0.0f64;3]
+        for k in 0..3u64 {
+            if p.places[i].free[k]==0 {x[k]=(photo_coord(p.places[i].base,k)-photo_coord(p.middle,k))/p.unit}
+        }
+        p.places[i].base=photo_vec(x)
+    }
+    for i in 0..p.rims.len() {p.rims[i].radius/=p.unit}
+}
+
+fn photo_problem(args:std.json.Value,size:DVec2,model:Option<kernel.Model>)->PhotoTask fails {pe_plugin.PluginError} {
+    if size.x<16.0 || size.y<16.0 {fail bad_photo("The picture's size is not usable.","`size: [1024, 768]`, width and height in pixels.")}
+    let p=PhotoTask {size,fov:.None,spots:0,places:[],rims:[],lengths:[],middle:DVec3.ZERO,unit:0.0,front:.None,width:7,open:[],count:0}
+    if args.get_view("fov") is .Some(v) {
+        if v.as_f64() is .Some(f) && f>=5.0 && f<=155.0 {p.fov=.Some(f)}
+        else {fail bad_photo("`fov` is degrees from the top of the picture to the bottom, 5 to 155.","Give `fov: 40`, or leave it out to have it found.")}
+    }
+    for key in ["points","circles","lengths"] {
+        if args.get_view(key) is .Some(v) && !(v is .List {..}) {fail bad_photo("$key must be a list.","Use a list of objects.")}
+    }
+    if args.get_view("points") is .Some(.List {items}) {
+        p.spots=items.len()
+        p.count=2*p.spots
+        for i in 0..items.len() {
+            let v=items[i]
+            photo_fields(v,"A point","field",["pixel","at","name"])?
+            let name=text_arg(v,"name") ?? (text_arg(v,"at") ?? "${i+1}")
+            let what="Point $name"
+            let .Some(at)=v.get_view("at") else {fail bad_photo("$what has no location.","Give `at` in metres.")}
+            let .Some(pixel)=v.get_view("pixel") else {fail bad_photo("$what has no pixel.","Give `pixel` as [x, y].")}
+            let a=photo_place(at,what,model,mut p.width)?
+            a.name=name
+            a.pixel=photo_pixel(pixel,what)?
+            p.places.push(move a)
+        }
+    }
+    if args.get_view("circles") is .Some(.List {items}) {
+        for i in 0..items.len() {
+            let v=items[i]
+            let what="Circle ${i+1}"
+            photo_fields(v,what,"field",["center","axis","radius","on"])?
+            let .Some(center)=v.get_view("center") else {fail bad_photo("$what has no center.","Give its [x, y, z] position.")}
+            let a=photo_place(center,what,model,mut p.width)?
+            let axis=match v.get_view("axis") {
+                .None|.Some(.Null)=>DVec3.Y
+                .Some(.Str {value})=>if value=="x" {DVec3.X} else if value=="y" {DVec3.Y} else if value=="z" {DVec3.Z} else {DVec3.ZERO}
+                .Some(x)=>triple(x) ?? DVec3.ZERO
+            }
+            if axis.length()<1.0e-9 {fail bad_photo("$what has no usable axis.","Give x, y, z or a direction such as [0, 1, 0.2].")}
+            axis=axis.normalize()
+            let u=axis.cross(if std.f64.abs(axis.y)>0.9 {DVec3.X} else {DVec3.Y}).normalize()
+            let radius=0.0
+            let slot=0u64
+            if v.get_view("radius") is .Some(r) && !(r is .Null) {
+                radius=r.as_f64() ?? 0.0
+                if !(radius>0.0 && std.f64.is_finite(radius)) {fail bad_photo("$what has no usable radius.","Give a positive radius in metres, or leave it out.")}
+            } else {slot=p.width;p.width+=1}
+            let .Some(.List {items:given})=v.get_view("on") else {fail bad_photo("$what has no points in the picture.","Give `on`, five or more [x, y] along the rim.")}
+            if given.len()==0 {fail bad_photo("$what has no points in the picture.","Give `on`, five or more [x, y] along the rim.")}
+            let on:Vec<DVec2>=[]
+            let lo=DVec2.new(kernel.INFINITY,kernel.INFINITY)
+            let hi= -lo
+            for j in 0..given.len() {
+                let q=photo_pixel(given[j],what)?
+                on.push(q);lo=kernel.min2(lo,q);hi=kernel.max2(hi,q)
+            }
+            a.pixel=(lo+hi)*0.5
+            p.count+=on.len()
+            p.places.push(move a)
+            p.rims.push(PhotoRim {axis,u,v:axis.cross(u),radius,slot,on:move on})
+        }
+    }
+    if args.get_view("lengths") is .Some(.List {items}) {
+        for i in 0..items.len() {
+            let v=items[i]
+            photo_fields(v,"A length","field",["between","length"])?
+            let err=bad_photo("A length needs two points and how many metres they are apart.","Give `between` as the names or numbers of those points, and `length` in metres.")
+            let .Some(.List {items:ends})=v.get_view("between") else {fail err}
+            if ends.len()!=2 {fail err}
+            let a=photo_index(ends[0],p.places,p.spots)?
+            let b=photo_index(ends[1],p.places,p.spots)?
+            let metres=f64_arg(v,"length",0.0)
+            if a==b || !(metres>0.0 && std.f64.is_finite(metres)) {fail err}
+            p.lengths.push(PhotoLength {a,b,metres})
+            p.count+=1
+        }
+    }
+    p.prepare()?
+    move p
+}

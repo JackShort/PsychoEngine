@@ -7,6 +7,15 @@ pub fn PhysicsConfig.from_json(move v: std.json.Value, path: str, mut issues: Ve
     let before = issues.len()
     let .Some(f) = Fields.of(move v, path, mut issues) else { return .None }
     let c = PhysicsConfig.default()
+    if f.maybe_text("plane") is .Some(pl) {
+        if pl == "xy" {
+            c.plane = .Some(.Xy)
+        } else if pl == "xz" {
+            c.plane = .Some(.Xz)
+        } else {
+            f.issue("plane", "needs \"xy\" or \"xz\"")
+        }
+    }
     c.gravity = f.triple("gravity", c.gravity)
     c.substeps = f.whole("substeps", c.substeps.to_i64(), 0i64, 255i64).to_u8()
     c.iterations = f.whole("iterations", c.iterations.to_i64(), 0i64, 255i64).to_u8()
@@ -19,7 +28,9 @@ pub fn PhysicsConfig.from_json(move v: std.json.Value, path: str, mut issues: Ve
     c.contact_speed = f.number("contactSpeed", c.contact_speed)
     c.speculative_distance = f.number("speculativeDistance", c.speculative_distance)
     for part in move f.objects("joints") { c.joints.push(read_joint(move part, mut f.found)) }
-    f.end(["plane", "ragdolls", "hitRegions"], mut issues)
+    for part in move f.objects("ragdolls") { c.ragdolls.push(read_ragdoll_link(move part, mut f.found)) }
+    for part in move f.objects("hitRegions") { c.hit_regions.push(read_hit_region_link(move part, mut f.found)) }
+    f.end([], mut issues)
     // What could not be read has no value to check
     if issues.len() > before { return .None }
 
@@ -28,6 +39,9 @@ pub fn PhysicsConfig.from_json(move v: std.json.Value, path: str, mut issues: Ve
     for i in 0u64..c.joints.len() {
         let at = "${path}.joints[${i}]"
         if c.joints[i].validate() is .Err(why) { issues.push(Issue { path: at.clone(), message: why }) }
+        if c.plane is .Some(pl) {
+            if pl.check_joint(c.joints[i]) is .Err(why) { issues.push(Issue { path: at.clone(), message: why }) }
+        }
         if c.joints[i].id is .Some(id) {
             if names.contains(id) {
                 issues.push(Issue { path: "${at}.id", message: "Duplicate joint id ${id}" })
@@ -36,10 +50,114 @@ pub fn PhysicsConfig.from_json(move v: std.json.Value, path: str, mut issues: Ve
             }
         }
     }
+    if c.ragdolls.len() > MAX_RAGDOLL_LINKS {
+        issues.push(Issue { path: "${path}.ragdolls", message: "At most ${MAX_RAGDOLL_LINKS} ragdolls" })
+    }
+    let rag_actors = pe_codec.SortedMap.new<bool>()
+    let rag_bodies = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..c.ragdolls.len() {
+        let at = "${path}.ragdolls[${i}]"
+        let link = c.ragdolls[i]
+        if link.validate() is .Err(why) {
+            issues.push(Issue { path: at.clone(), message: why })
+        } else {
+            let dup = rag_actors.contains(link.actor)
+            if !dup { let _ = rag_actors.insert(link.actor.clone(), true) }
+            for pi in 0u64..link.parts.len() {
+                if rag_bodies.contains(link.parts[pi].body) { dup = true }
+                else { let _ = rag_bodies.insert(link.parts[pi].body.clone(), true) }
+            }
+            if dup { issues.push(Issue { path: at.clone(), message: "ragdolls.${link.actor}: an actor or body is linked twice" }) }
+        }
+    }
+    if c.hit_regions.len() > MAX_HIT_REGION_LINKS {
+        issues.push(Issue { path: "${path}.hitRegions", message: "At most ${MAX_HIT_REGION_LINKS} hitRegions links" })
+    }
+    let hit_actors = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..c.hit_regions.len() {
+        let at = "${path}.hitRegions[${i}]"
+        let link = c.hit_regions[i]
+        if link.validate() is .Err(why) {
+            issues.push(Issue { path: at.clone(), message: why })
+        } else if hit_actors.contains(link.actor) {
+            issues.push(Issue { path: at.clone(), message: "hitRegions.${link.actor}: actor is linked twice" })
+        } else {
+            let _ = hit_actors.insert(link.actor.clone(), true)
+            if c.plane is .Some(pl) {
+                if link.validate_planar(pl) is .Err(why) { issues.push(Issue { path: at.clone(), message: why }) }
+            }
+        }
+    }
     if issues.len() > before { .None } else { .Some(move c) }
 }
 
-priv fn read_joint(move f: Fields, mut issues: Vec<Issue>) -> Joint {
+priv fn read_ragdoll_link(move f: Fields, mut issues: Vec<Issue>) -> RagdollLink {
+    f.needs(["actor", "parts"])
+    let actor = f.text("actor", "")
+    let parts = Vec.new<RagdollLinkPart>()
+    for part in move f.objects("parts") { parts.push(read_ragdoll_link_part(move part, mut f.found)) }
+    f.end([], mut issues)
+    RagdollLink { actor: move actor, parts: move parts }
+}
+
+priv fn read_ragdoll_link_part(move f: Fields, mut issues: Vec<Issue>) -> RagdollLinkPart {
+    f.needs(["body", "node", "translation", "rotation", "offset", "nodeRotation"])
+    let none3: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let body = f.text("body", "")
+    let node = f.text("node", "")
+    let translation = f.triple("translation", none3)
+    let rotation = f.quad("rotation", IDENTITY_QUAT)
+    let offset = f.triple("offset", none3)
+    let node_rotation = f.quad("nodeRotation", IDENTITY_QUAT)
+    let body_region: Option<Region> = match f.maybe_text("region") {
+        .Some(lbl) => match Region.from_label(lbl) {
+            .Some(r) => .Some(r)
+            .None => { f.issue("region", "unknown ragdoll region \"${lbl}\""); .None }
+        }
+        .None => .None
+    }
+    let parent = f.maybe_count("parent")
+    let joint = f.maybe_text("joint")
+    let inertia = f.maybe_number("inertia")
+    let rest_angle = f.maybe_number("restAngle")
+    let damping = f.maybe_number("damping")
+    f.end([], mut issues)
+    RagdollLinkPart {
+        body: move body, node: move node, translation, rotation, offset, node_rotation
+        body_region, parent, joint: move joint, inertia, rest_angle, damping
+    }
+}
+
+priv fn read_hit_region_link(move f: Fields, mut issues: Vec<Issue>) -> HitRegionLink {
+    f.needs(["actor", "regions"])
+    let actor = f.text("actor", "")
+    let layer = f.count("layer", 1u32)
+    let replace_body = f.flag("replaceBody", false)
+    let surface = f.maybe_text("surface")
+    let regions = Vec.new<HitRegion>()
+    for part in move f.objects("regions") { regions.push(read_hit_region(move part, mut f.found)) }
+    f.end([], mut issues)
+    HitRegionLink { actor: move actor, layer, replace_body, surface: move surface, regions: move regions }
+}
+
+priv fn read_hit_region(move f: Fields, mut issues: Vec<Issue>) -> HitRegion {
+    f.needs(["name", "bone", "shape"])
+    let name = f.text("name", "")
+    let bone = f.text("bone", "")
+    let shape: Shape = .Sphere { radius: 0.5f32 }
+    if f.take("shape") is .Some(s) {
+        if Shape.from_json(move s, "${f.path}.shape", mut f.found) is .Some(sh) { shape = move sh }
+    }
+    let offset = f.triple("offset", [0.0f32, 0.0f32, 0.0f32])
+    let rotation = f.quad("rotation", IDENTITY_QUAT)
+    let inherit_scale = f.flag("inheritScale", false)
+    let surface = f.maybe_text("surface")
+    let layer = f.maybe_count_u32("layer")
+    f.end([], mut issues)
+    HitRegion { name: move name, bone: move bone, shape: move shape, offset, rotation, inherit_scale, surface: move surface, layer }
+}
+
+fn read_joint(move f: Fields, mut issues: Vec<Issue>) -> Joint {
     f.needs(["a", "b"])
     let j = Joint.default(f.text("a", ""), f.text("b", ""))
     j.id = f.maybe_text("id")
@@ -56,7 +174,7 @@ priv fn read_joint(move f: Fields, mut issues: Vec<Issue>) -> Joint {
     j
 }
 
-priv fn read_joint_kind(move f: Fields, mut issues: Vec<Issue>) -> JointKind {
+fn read_joint_kind(move f: Fields, mut issues: Vec<Issue>) -> JointKind {
     let before = f.found.len()
     f.needs(["type"])
     let which = f.choice("type", ["ball", "distance", "rope", "hinge", "fixed", "slider", "coneTwist"], 0u64)
@@ -159,17 +277,21 @@ pub fn Body.from_json(move v: std.json.Value, path: str, mut issues: Vec<Issue>)
     b.can_sleep = f.flag("canSleep", b.can_sleep)
     b.buoyancy = f.number("buoyancy", b.buoyancy)
     b.surface = f.maybe_text("surface")
+    b.part_surfaces = read_maybe_texts(mut f, "partSurfaces")
+    b.surfaces = f.texts("surfaces")
+    b.triangle_surfaces = read_u16s(mut f, "triangleSurfaces")
     b.frame = f.maybe_text("frame")
-    b.triangle_sections = read_sections(mut f)
+    b.triangle_sections = read_u16s(mut f, "triangleSections")
     b.separate_sections = f.flag("separateSections", false)
-    f.end(["partSurfaces", "surfaces", "triangleSurfaces", "uvs"], mut issues)
+    b.uvs = f.pairs("uvs")
+    f.end([], mut issues)
     // What could not be read has no value to check
     if issues.len() > before { return .None }
     if b.check_around() is .Err(why) {
         issues.push(Issue { path: path.clone(), message: why })
         return .None
     }
-    if (b.shape is .Convex { .. }) || (b.shape is .Compound { .. }) || b.separate_sections {
+    if b.shape.is_solid() || b.separate_sections {
         if b.validate() is .Err(why) {
             issues.push(Issue { path: path.clone(), message: why })
             return .None
@@ -195,7 +317,6 @@ priv fn read_shape(move v: std.json.Value, path: str, mut issues: Vec<Issue>) ->
     let .Some(f) = Fields.of(move v, path, mut issues) else { return .None }
     f.needs(["type"])
     let which = f.choice("type", ["sphere", "box", "capsule", "mesh", "cylinder", "cone", "convex", "compound"], 0u64)
-    if which == 4u64 || which == 5u64 { f.issue("type", "this version cannot read it yet") }
     if f.found.len() > 0u64 {
         f.leave(mut issues)
         return .None
@@ -212,6 +333,24 @@ priv fn read_shape(move v: std.json.Value, path: str, mut issues: Vec<Issue>) ->
         3u64 => {
             f.needs(["vertices", "triangles"])
             .Mesh { vertices: f.triples("vertices"), triangles: read_triangles(mut f) }
+        }
+        4u64 => {
+            f.needs(["radius", "halfHeight"])
+            .Cylinder {
+                radius: f.number("radius", 0.0f32)
+                half_height: f.number("halfHeight", 0.0f32)
+                center: f.triple("center", [0.0f32, 0.0f32, 0.0f32])
+                axis: f.triple("axis", UPWARD_AXIS)
+            }
+        }
+        5u64 => {
+            f.needs(["radius", "halfHeight"])
+            .Cone {
+                radius: f.number("radius", 0.0f32)
+                half_height: f.number("halfHeight", 0.0f32)
+                center: f.triple("center", [0.0f32, 0.0f32, 0.0f32])
+                axis: f.triple("axis", UPWARD_AXIS)
+            }
         }
         6u64 => {
             f.needs(["vertices", "triangles"])
@@ -239,13 +378,30 @@ priv fn read_shape(move v: std.json.Value, path: str, mut issues: Vec<Issue>) ->
     if issues.len() > before { .None } else { .Some(move shape) }
 }
 
-/// The number of a section for each triangle. The first one that is wrong is the issue.
-priv fn read_sections(mut f: Fields) -> Vec<u16> {
-    let numbers = f.counts("triangleSections")
+/// A list of optional texts (`null` or string).
+priv fn read_maybe_texts(mut f: Fields, name: str) -> Vec<Option<str>> {
+    let items = f.list(name)
+    let out = Vec.with_capacity<Option<str>>(items.len())
+    for i in 0u64..items.len() {
+        match items[i] {
+            .Null => out.push(.None)
+            .Str { value } => out.push(.Some(value.clone()))
+            _ => {
+                f.issue("${name}[${i}]", "needs a text or null")
+                out.push(.None)
+            }
+        }
+    }
+    out
+}
+
+/// A list of 16-bit unsigned integers (`triangleSections` / `triangleSurfaces`).
+priv fn read_u16s(mut f: Fields, name: str) -> Vec<u16> {
+    let numbers = f.counts(name)
     let out = Vec.with_capacity<u16>(numbers.len())
     for i in 0u64..numbers.len() {
         if numbers[i] > 65535u64 {
-            f.issue("triangleSections[${i}]", "needs a whole number from 0 to 65535")
+            f.issue("${name}[${i}]", "needs a whole number from 0 to 65535")
             break
         }
         out.push(numbers[i].to_u16())
@@ -288,7 +444,6 @@ pub fn BodyAction.from_json(move v: std.json.Value, path: str, mut issues: Vec<I
         "wake", "enabled", "velocity", "angularVelocity", "impulse", "angularImpulse", "force", "torque", "rotation", "frame",
         "impulseAt", "forceAt", "teleport", "kinematicTarget", "collisionFilter", "moveAndSlide", "massProperties", "wheel",
     ], 0u64)
-    if which == 17u64 { f.issue("type", "this version cannot do wheels yet") }
     if f.found.len() > 0u64 {
         f.leave(mut issues)
         return .None
@@ -339,13 +494,29 @@ priv fn read_long_action(which: u64, move f: Fields, mut issues: Vec<Issue>) -> 
             layer: f.maybe_count_u32("layer"), mask: f.maybe_count_u32("mask"), group: f.maybe_count_u32("group")
         }
         15u64 => .MoveAndSlide { request: read_move(mut f) }
-        _ => .MassProperties { patch: read_mass(mut f) }
+        16u64 => .MassProperties { patch: read_mass(mut f) }
+        _ => .Wheel { wheel: read_wheel(mut f) }
     }
     f.end([], mut issues)
     action
 }
 
-priv fn read_move(mut f: Fields) -> CharacterMove {
+fn read_wheel(mut f: Fields) -> Wheel {
+    let w = Wheel.default()
+    w.mount = f.triple("mount", w.mount)
+    w.axis = f.triple("axis", w.axis)
+    w.forward = f.triple("forward", w.forward)
+    w.radius = f.number("radius", w.radius)
+    w.rest_length = f.number("restLength", w.rest_length)
+    w.stiffness = f.number("stiffness", w.stiffness)
+    w.damping = f.number("damping", w.damping)
+    w.friction = f.number("friction", w.friction)
+    w.drive = f.number("drive", w.drive)
+    w.brake = f.number("brake", w.brake)
+    w
+}
+
+fn read_move(mut f: Fields) -> CharacterMove {
     let m = CharacterMove.default()
     m.displacement = f.triple("displacement", m.displacement)
     m.step_height = f.number("stepHeight", m.step_height)
@@ -358,7 +529,7 @@ priv fn read_move(mut f: Fields) -> CharacterMove {
     m
 }
 
-priv fn read_mass(mut f: Fields) -> MassProperties {
+fn read_mass(mut f: Fields) -> MassProperties {
     let keeps: [MassKeep; 2] = [.Velocity, .Momentum]
     MassProperties {
         mass: f.maybe_number("mass")
@@ -417,7 +588,8 @@ priv fn read_filter(move f: Fields, mut issues: Vec<Issue>) -> QueryFilter {
     q.sensors = f.flag("sensors", q.sensors)
     q.terrain = f.flag("terrain", q.terrain)
     q.limit = f.whole("limit", 64i64, 0i64, 4294967295i64).to_u64()
-    if f.flag("hitRegions", false) { f.issue("hitRegions", "this version cannot read it yet") }
-    f.end(["subtick"], mut issues)
+    q.hit_regions = f.flag("hitRegions", false)
+    q.subtick = f.maybe_number("subtick")
+    f.end([], mut issues)
     q
 }

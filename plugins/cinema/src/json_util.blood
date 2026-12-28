@@ -509,3 +509,42 @@ pub fn jread_u32_vec(obj: std.json.Value, key: str, path: str) -> Option<Vec<u32
         _ => fail cin_err("${path}.${key}: expected array of u32 integers")
     }
 }
+
+pub fn jread_u64(obj: std.json.Value, key: str, default: u64, path: str) -> u64 fails { CinemaError } {
+    let .Some(v) = jget(obj, key) else { return default }
+    if v.as_u64() is .Some(u) { return u }
+    fail cin_err("${path}.${key}: expected u64 integer")
+}
+
+/// RFC 6901 JSON Pointer lookup (e.g. `"/reports/beauty/linear/peak"`).
+pub fn jpointer_get(root: std.json.Value, ptr: str) -> Option<std.json.Value> {
+    if ptr.is_empty() { return .Some(jclone(root)) }
+    if !ptr.starts_with("/") { return .None }
+    let cur = jclone(root)
+    let rest = ptr[1u64..ptr.len()].clone()
+    let parts = rest.split("/")
+    for i in 0u64..parts.len() {
+        let token = parts[i].replace("~1", "/").replace("~0", "~")
+        match cur {
+            .Object { .. } => {
+                let .Some(next) = jget(cur, token) else { return .None }
+                cur = move next
+            }
+            .List { items } => {
+                let parsed = std.json.Value.parse(token) catch { std.json.Bad { .. } => return .None }
+                let .Some(idx) = parsed.as_u64() else { return .None }
+                if idx >= items.len() { return .None }
+                cur = jclone(items[idx])
+            }
+            _ => return .None
+        }
+    }
+    .Some(move cur)
+}
+
+pub fn jstr_to_vec(s: str) -> Vec<u8> {
+    let bs: [u8] = s
+    let out = Vec.with_capacity<u8>(bs.len())
+    for i in 0u64..bs.len() { out.push(bs[i]) }
+    out
+}

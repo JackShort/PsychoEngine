@@ -2455,37 +2455,142 @@ pub impl pe_plugin.AuthorPlugin for ClothAuthorPlugin {
             cfg.validate() catch {
                 e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message }
             }
-            let serialized = jencode_canonical(cfg.to_json_norm0())
-            let _ = ctx.plugin_configs.insert(PLUGIN_ID.clone(), serialized.clone())
+            let level_opt: Option<str> = match jget(args, "level") { .Some(v) => j_as_str(v), .None => .None }
+            let cfg_val = cfg.to_json_norm0()
+            let serialized = jencode_canonical(jclone(cfg_val))
+            let game_rec = ctx.record("game.json")?
+            if game_rec is .Some(game_text) {
+                let game = std.json.Value.parse(game_text) catch {
+                    std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid game.json record" }
+                }
+                if level_opt is .Some(level_id) {
+                    let play_opt = jget(game, "play")
+                    let levels_opt: Option<std.json.Value> = match play_opt { .Some(p) => jget(p, "levels"), .None => .None }
+                    let scenes_opt: Option<std.json.Value> = match levels_opt { .Some(l) => jget(l, "scenes"), .None => .None }
+                    let .Some(scenes) = scenes_opt else {
+                        fail pe_plugin.PluginError.InvalidCommand { reason: "set level.configure first" }
+                    }
+                    if !jhas(scenes, level_id) {
+                        fail pe_plugin.PluginError.InvalidCommand { reason: "unknown level ${level_id}" }
+                    }
+                }
+                let pcfgs = match jget(game, "pluginConfigs") {
+                    .Some(pc) => if j_is_object(pc) { pc } else { jobj_empty() }
+                    .None => jobj_empty()
+                }
+                jset(mut pcfgs, PLUGIN_ID.clone(), jclone(cfg_val))
+                jset(mut game, "pluginConfigs", move pcfgs)
+                ctx.write("game.json", jencode_ordered(game))
+            }
+            let _ = ctx.plugin_configs.insert(PLUGIN_ID.clone(), serialized)
             let out = JObj.new()
             out.put("revision", jstr(ctx.revision))
+            out.put("level", match level_opt { .Some(l) => jstr(l), .None => jnull() })
             out.put("configured", jbool(true))
             out.put("panels", ju64(cfg.panels.len()))
             out.put("garments", ju64(cfg.garments.len()))
             out.put("colliders", ju64(cfg.colliders.len()))
-            out.put("config", cfg.to_json_norm0())
+            out.put("config", move cfg_val)
             return jencode_canonical(out.build())
         }
         if cmd == "cloth.clear" {
             ctx.require_grant(.Stage, cmd)?
-            let removed = ctx.plugin_configs.remove(PLUGIN_ID)
+            let level_opt: Option<str> = match jget(args, "level") { .Some(v) => j_as_str(v), .None => .None }
+            let game_rec = ctx.record("game.json")?
+            let cleared = false
+            if game_rec is .Some(game_text) {
+                let game = std.json.Value.parse(game_text) catch {
+                    std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid game.json record" }
+                }
+                if level_opt is .Some(level_id) {
+                    let play_opt = jget(game, "play")
+                    let levels_opt: Option<std.json.Value> = match play_opt { .Some(p) => jget(p, "levels"), .None => .None }
+                    let scenes_opt: Option<std.json.Value> = match levels_opt { .Some(l) => jget(l, "scenes"), .None => .None }
+                    let .Some(scenes) = scenes_opt else {
+                        fail pe_plugin.PluginError.InvalidCommand { reason: "set level.configure first" }
+                    }
+                    if !jhas(scenes, level_id) {
+                        fail pe_plugin.PluginError.InvalidCommand { reason: "unknown level ${level_id}" }
+                    }
+                }
+                let pcfgs = match jget(game, "pluginConfigs") {
+                    .Some(pc) => if j_is_object(pc) { pc } else { jobj_empty() }
+                    .None => jobj_empty()
+                }
+                if jhas(pcfgs, PLUGIN_ID) {
+                    jremove(mut pcfgs, PLUGIN_ID)
+                    jset(mut game, "pluginConfigs", move pcfgs)
+                    ctx.write("game.json", jencode_ordered(game))
+                    cleared = true
+                }
+                let _ = ctx.plugin_configs.remove(PLUGIN_ID)
+            } else {
+                cleared = ctx.plugin_configs.remove(PLUGIN_ID).is_some()
+            }
             let out = JObj.new()
             out.put("revision", jstr(ctx.revision))
-            out.put("cleared", jbool(removed.is_some()))
+            out.put("level", match level_opt { .Some(l) => jstr(l), .None => jnull() })
+            out.put("cleared", jbool(cleared))
             out.put("active", jbool(false))
             return jencode_canonical(out.build())
         }
         if cmd == "cloth.inspect" {
             ctx.require_grant(.Read, cmd)?
-            let cfg_opt = ctx.plugin_configs.get_cloned(PLUGIN_ID)
-            let configured = cfg_opt.is_some()
-            let cfg = match cfg_opt {
-                .Some(s) => {
-                    let v = std.json.Value.parse(s) catch { std.json.Bad { .. } => jobj_empty() }
-                    ClothConfig.from_json(v) catch { ClothError { .. } => ClothConfig.default() }
+            let level_opt: Option<str> = match jget(args, "level") { .Some(v) => j_as_str(v), .None => .None }
+            let game_rec = ctx.record("game.json")?
+            let configured = false
+            let cfg = ClothConfig.default()
+            let scene_name = "main"
+            let fabrics = 0u64
+            let surfaces = 0u64
+            let garments = 0u64
+            let wardrobes = 0u64
+            let reactions = 0u64
+            if game_rec is .Some(game_text) {
+                let game = std.json.Value.parse(game_text) catch {
+                    std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid game.json record" }
                 }
-                .None => ClothConfig.default()
+                if jget(game, "scene") is .Some(sc) {
+                    if j_as_str(sc) is .Some(sn) { scene_name = sn }
+                }
+                if level_opt is .Some(level_id) {
+                    let play_opt = jget(game, "play")
+                    let levels_opt: Option<std.json.Value> = match play_opt { .Some(p) => jget(p, "levels"), .None => .None }
+                    let scenes_opt: Option<std.json.Value> = match levels_opt { .Some(l) => jget(l, "scenes"), .None => .None }
+                    let .Some(scenes) = scenes_opt else {
+                        fail pe_plugin.PluginError.InvalidCommand { reason: "set level.configure first" }
+                    }
+                    let .Some(lvl_sc) = jget(scenes, level_id) else {
+                        fail pe_plugin.PluginError.InvalidCommand { reason: "unknown level ${level_id}" }
+                    }
+                    if j_as_str(lvl_sc) is .Some(sn) { scene_name = sn }
+                }
+                if jget(game, "pluginConfigs") is .Some(pcfgs) {
+                    if jget(pcfgs, PLUGIN_ID) is .Some(raw_cfg) {
+                        configured = true
+                        cfg = ClothConfig.from_json(raw_cfg) catch { ClothError { .. } => ClothConfig.default() }
+                    }
+                }
+                if ctx.record("scenes/${scene_name}.scene.json")? is .Some(scene_text) {
+                    let scene = std.json.Value.parse(scene_text) catch { std.json.Bad { .. } => jobj_empty() }
+                    if jget(scene, "entities") is .Some(.List { items }) {
+                        for i in 0u64..items.len() {
+                            let comps = jget(items[i], "components") ?? jobj_empty()
+                            let pd = jget(comps, "PluginData") ?? jobj_empty()
+                            if jhas(pd, COMP_FABRIC) { fabrics += 1u64 }
+                            if jhas(pd, COMP_SURFACE) { surfaces += 1u64 }
+                            if jhas(pd, COMP_GARMENT) { garments += 1u64 }
+                            if jhas(pd, COMP_WARDROBE) { wardrobes += 1u64 }
+                            if jhas(pd, COMP_REACTION_BODY) { reactions += 1u64 }
+                        }
+                    }
+                }
+            } else if ctx.plugin_configs.get_cloned(PLUGIN_ID) is .Some(s) {
+                configured = true
+                let v = std.json.Value.parse(s) catch { std.json.Bad { .. } => jobj_empty() }
+                cfg = ClothConfig.from_json(v) catch { ClothError { .. } => ClothConfig.default() }
             }
+            let active = configured || fabrics > 0u64 || surfaces > 0u64 || garments > 0u64 || wardrobes > 0u64
             let lim = JObj.new()
             lim.put("maxPanels", ju64(SAFE_MAX_COUNT))
             lim.put("maxSheets", ju64(SAFE_MAX_COUNT))
@@ -2495,11 +2600,18 @@ pub impl pe_plugin.AuthorPlugin for ClothAuthorPlugin {
             lim.put("defaultMaxSheets", ju64(DEFAULT_MAX_SHEETS))
             lim.put("defaultMaxGarments", ju64(DEFAULT_MAX_GARMENTS))
             lim.put("defaultWorkBudget", ju32(DEFAULT_WORK_BUDGET))
+            let ent_counts = JObj.new()
+            ent_counts.put("fabrics", ju64(fabrics))
+            ent_counts.put("surfaces", ju64(surfaces))
+            ent_counts.put("garments", ju64(garments))
+            ent_counts.put("wardrobes", ju64(wardrobes))
+            ent_counts.put("reactionBodies", ju64(reactions))
             let out = JObj.new()
             out.put("revision", jstr(ctx.revision))
             out.put("configured", jbool(configured))
-            out.put("active", jbool(configured))
+            out.put("active", jbool(active))
             out.put("config", cfg.to_json_norm0())
+            out.put("entities", ent_counts.build())
             out.put("limits", lim.build())
             return jencode_canonical(out.build())
         }

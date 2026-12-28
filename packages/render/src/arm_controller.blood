@@ -1,0 +1,323 @@
+/// The game describes the desired shot. This controller only changes the
+/// presentation, and always sweeps from that shot's pivot, never from history.
+namespace pe_render
+
+@derive(Copy)
+struct ArmRay {
+    eye: pe_math.Vec3
+    target: pe_math.Vec3
+    axis: pe_math.Vec3
+    length: f32
+    arm: world.LensArm
+    planes: [f32; 2]
+}
+
+fn ArmRay.of(lens: world.Lens, clip: Option<[f32; 2]>) -> Result<ArmRay, str> {
+    if !lens.is_valid() { return .Err("invalid camera lens") }
+    let .Some(arm) = lens.arm else { return .Err("missing camera.arm") }
+    let eye = pe_math.Vec3.from_array(lens.eye)
+    let target = pe_math.Vec3.from_array(lens.target)
+    let offset = eye.sub(target)
+    let length = offset.length()
+    .Ok(ArmRay {
+        eye, target, length, axis: offset.div(pe_math.Vec3.splat(length)), arm
+        planes: clip ?? [lens.near_meters ?? 0.07f32, lens.far_meters ?? 490.0f32]
+    })
+}
+
+pub struct ArmHit {
+    pub entity: str
+    pub source: str
+    pub distance: f32
+}
+
+fn ArmRay.physical(ray: ArmRay, physics: world.Physics, terrain: world.Terrain) -> Result<Option<ArmHit>, str> {
+    let filter = world.QueryFilter.default()
+    filter.limit = 1u64
+    filter.ignore = ray.arm.ignore()
+    let query = world.PhysicsQuery.Sweep {
+        shape: .Sphere { radius: ray.arm.radius }
+        translation: ray.target.to_array(), rotation: world.IDENTITY_QUAT
+        displacement: ray.eye.sub(ray.target).to_array(), filter: move filter
+    }
+    let hits = physics.query(terrain, query)?
+    if hits.is_empty() { return .Ok(.None) }
+    .Ok(.Some(ArmHit {
+        distance: hits[0u64].distance
+        source: if hits[0u64].id == world.GROUND_ID { "terrain" } else { "body" }
+        entity: hits[0u64].id.clone()
+    }))
+}
+
+@derive(Copy)
+pub struct ArmFrame {
+    pub count: u64
+    pub margin: f32
+    pub required: Option<f32> = .None
+    pub fit: bool = true
+    pub clipped: [bool; 8] = [false; 8]
+    pub violations: [bool; 8] = [false; 8]
+}
+
+fn ArmRay.frame(ray: ArmRay, lens: world.Lens, distance: f32, aspect: f32, residual: f32) -> (f32, ArmFrame) {
+    let arm = ray.arm
+    let out = ArmFrame { count: arm.count, margin: arm.margin }
+    if arm.count == 0u64 { return (lens.fov, out) }
+    let forward = ray.axis.neg()
+    let side = forward.cross(lens.upright()).normalize()
+    let vertical = side.cross(forward)
+    let c = std.f32.cos(lens.roll)
+    let s = std.f32.sin(lens.roll)
+    let x_axis = side.scale(c).add(vertical.scale(s))
+    let y_axis = side.scale(-s).add(vertical.scale(c))
+    let usable = 1.0 - 2.0 * arm.margin.to_f64()
+    let required = [0.0f32; 8]
+    let need = 0.0f32
+    let clipped = false
+    for i in 0u64..arm.count {
+        let p = arm.subjects[i]
+        let local = pe_math.Vec3.new(p[0u64], p[1u64], p[2u64]).sub(ray.target)
+        let depth = (distance - ray.axis.dot(local)).to_f64()
+        let radius = p[3u64].to_f64()
+        if depth - radius < ray.planes[0u64].to_f64() || depth + radius > ray.planes[1u64].to_f64() {
+            out.clipped[i] = true
+            clipped = true
+            continue
+        }
+        let h = arm_frustum_slope(x_axis.dot(local).to_f64(), depth, radius) / aspect.to_f64()
+        let v = arm_frustum_slope(y_axis.dot(local).to_f64(), depth, radius)
+        let angle = (2.0 * std.f64.atan(pe_math.f64_max(h, v) / usable) * (180.0 / pe_math.PI_F64)).to_f32()
+        required[i] = angle
+        need = pe_math.f32_max(need, angle)
+    }
+    if !clipped { out.required = .Some(need) }
+    let cap = pe_math.f32_max(lens.fov, arm.max_fov ?? lens.fov)
+    let fov = pe_math.f32_min(cap, pe_math.f32_max(need, lens.fov + residual))
+    for i in 0u64..arm.count {
+        if required[i] > fov + 0.0001f32 || out.clipped[i] {
+            out.violations[i] = true
+            out.fit = false
+        }
+    }
+    (fov, out)
+}
+
+@derive(Copy)
+struct ArmPrevious {
+    time: f64
+    length: f32
+    retracted: bool
+    widened: f32
+}
+
+pub struct ArmController {
+    previous: Option<ArmPrevious> = .None
+    predictor: ArmPredictor
+}
+
+pub fn ArmController.new() -> ArmController { ArmController { predictor: ArmPredictor.new() } }
+
+pub struct ArmResolution {
+    pub status: str
+    pub reset: bool
+    pub requested_length: f32
+    pub length: f32
+    pub minimum_limited: bool
+    pub hit: Option<ArmHit>
+    pub anticipation: Option<ArmPreview>
+    pub lens: world.Lens
+    pub framing: ArmFrame
+    pub geometry: Option<ArmCoverage>
+}
+
+priv fn release_arm(prior: Option<ArmPrevious>, limit: f32, unresolved: bool, decay: f32) -> f32 {
+    if prior is .Some(p) && p.retracted && p.length < limit && !unresolved {
+        let length = p.length + (limit - p.length) * (1.0f32 - decay)
+        if decay < 1.0f32 && limit - length < 0.0001f32 { return limit }
+        return length
+    }
+    limit
+}
+
+fn ArmController.resolve(
+    mut controller: ArmController, ray: ArmRay, lens: world.Lens, move hit: Option<ArmHit>,
+    seconds: f64, cut: bool, aspect: f32, move anticipation: Option<ArmPreview>, geometry: Option<ArmCoverage>,
+) -> ArmResolution {
+    let prior = controller.previous
+    if prior is .Some(p) {
+        let dt = seconds - p.time
+        if cut || dt < 0.0 || dt > 0.5 { prior = .None }
+    }
+    let decay = match prior {
+        .Some(p) => std.f64.pow(2.0, -(seconds - p.time) / ray.arm.return_half_life.to_f64()).to_f32()
+        .None => 0.0f32
+    }
+    let unresolved = false
+    let limit = ray.length
+    if hit is .Some(h) {
+        if h.distance <= 0.08f32 { unresolved = true }
+        else {
+            limit = pe_math.f32_min(ray.length, pe_math.f32_min(h.distance - 0.001f32,
+                pe_math.f32_max(h.distance - ray.arm.padding, ray.arm.minimum)))
+        }
+    }
+    let length = release_arm(prior, limit, unresolved, decay)
+    let preview: Option<ArmPreview> = .None
+    if move anticipation is .Some(plan) {
+        let hint = move plan
+        if hint.limit is .Some(early) && !unresolved && early < limit {
+            let candidate = release_arm(prior, early, false, decay)
+            let (_, frame) = ray.frame(lens, candidate, aspect, 0.0f32)
+            if frame.fit {
+                length = candidate
+                hint.applied = true
+            } else { hint.reason = "framing" }
+        }
+        preview = .Some(move hint)
+    }
+    let residual = match prior { .Some(p) => p.widened * decay, .None => 0.0f32 }
+    let (fov, framing) = ray.frame(lens, length, aspect, if residual < 0.001f32 { 0.0f32 } else { residual })
+    let resolved = lens
+    if length != ray.length { resolved.eye = ray.target.add(ray.axis.scale(length)).to_array() }
+    resolved.fov = fov
+    controller.previous = .Some(ArmPrevious { time: seconds, length, retracted: length < ray.length, widened: fov - lens.fov })
+    ArmResolution {
+        status: if unresolved { "blockedOrigin" } else if !framing.fit { "cropped" } else if length < ray.length { "retracted" } else { "clear" }
+        reset: prior is .None, requested_length: ray.length, length
+        minimum_limited: length < pe_math.f32_min(ray.arm.minimum, ray.length)
+        hit: move hit, anticipation: move preview, framing, lens: resolved, geometry
+    }
+}
+
+pub fn ArmController.solve(
+    mut controller: ArmController, physics: world.Physics, terrain: world.Terrain,
+    geometry: Option<view ArmIndex>, shift: [f32; 3], lens: world.Lens, clip: Option<[f32; 2]>,
+    seconds: f64, cut: bool, aspect: f32,
+) -> Result<ArmResolution, str> {
+    if !std.f64.is_finite(seconds) || !(aspect > 0.0f32) { return .Err("invalid camera arm time or aspect") }
+    let ray = ArmRay.of(lens, clip)?
+    let hit = ray.physical(physics, terrain)?
+    let coverage: Option<ArmCoverage> = .None
+    let displacement = pe_math.Vec3.from_array(shift)
+    if geometry is .Some(index) { coverage = .Some(index.trace(ray, displacement, mut hit, false)) }
+    let blocked = match coverage { .Some(c) => c.bounds_fallback, .None => true }
+    let anticipation = controller.predictor.preview(ray, seconds, cut, controller.previous, geometry, displacement, blocked)
+    .Ok(controller.resolve(ray, lens, move hit, seconds, cut, aspect, move anticipation, coverage))
+}
+
+priv fn push_arm_indices(mut out: world.JsonBuf, mask: [bool; 8]) {
+    out.push_byte(91u8)
+    let comma = false
+    for i in 0u64..8u64 {
+        if mask[i] {
+            if comma { out.push_byte(44u8) }
+            out.push_u64(i)
+            comma = true
+        }
+    }
+    out.push_byte(93u8)
+}
+
+pub fn ArmResolution.to_json(r: ArmResolution, geometry_error: str) -> str {
+    let b = world.JsonBuf.with_capacity(896u64)
+    b.push_byte(123u8)
+    r.write_fields(mut b, geometry_error)
+    b.push_byte(125u8)
+    b.into_str()
+}
+
+pub fn ArmResolution.write_fields(r: ArmResolution, mut b: world.JsonBuf, geometry_error: str) {
+    b.push_raw("\"status\":")
+    b.push_str(r.status)
+    b.push_raw(",\"reset\":")
+    b.push_bool(r.reset)
+    b.push_raw(",\"requestedLength\":")
+    b.push_f32(r.requested_length)
+    b.push_raw(",\"length\":")
+    b.push_f32(r.length)
+    b.push_raw(",\"minimumLimited\":")
+    b.push_bool(r.minimum_limited)
+    b.push_raw(",\"obstructed\":")
+    b.push_bool(r.hit is .Some(_))
+    b.push_raw(",\"hit\":")
+    if r.hit is .Some(h) {
+        b.push_raw("{\"entity\":")
+        b.push_str(h.entity)
+        b.push_raw(",\"source\":")
+        b.push_str(h.source)
+        b.push_raw(",\"distance\":")
+        b.push_f32(h.distance)
+        b.push_byte(125u8)
+    } else { b.push_raw("null") }
+    if r.anticipation is .Some(p) {
+        b.push_raw(",\"anticipation\":{\"reason\":")
+        b.push_str(p.reason)
+        b.push_raw(",\"limit\":")
+        if p.limit is .Some(n) { b.push_f32(n) } else { b.push_raw("null") }
+        b.push_raw(",\"applied\":")
+        b.push_bool(p.applied)
+        b.push_raw(",\"entity\":")
+        if p.entity is .Some(id) { b.push_str(id) } else { b.push_raw("null") }
+        b.push_raw(",\"sampled\":")
+        b.push_bool(p.sampled)
+        b.push_raw(",\"testedFaces\":")
+        b.push_u64(p.tested_faces)
+        b.push_byte(125u8)
+    }
+    b.push_raw(",\"resolved\":{\"eye\":")
+    b.push_f32_3(r.lens.eye)
+    b.push_raw(",\"target\":")
+    b.push_f32_3(r.lens.target)
+    b.push_raw(",\"roll\":")
+    b.push_f32(r.lens.roll)
+    b.push_raw(",\"focus\":")
+    b.push_f32(r.lens.focus)
+    b.push_raw(",\"fov\":")
+    b.push_f32(r.lens.fov)
+    if r.lens.up is .Some(axis) { b.push_raw(",\"up\":"); b.push_f32_3(axis) }
+    b.push_raw("},\"framing\":{\"subjects\":")
+    b.push_u64(r.framing.count)
+    b.push_raw(",\"margin\":")
+    b.push_f32(r.framing.margin)
+    b.push_raw(",\"requiredFov\":")
+    if r.framing.required is .Some(angle) { b.push_f32(angle) } else { b.push_raw("null") }
+    b.push_raw(",\"fit\":")
+    b.push_bool(r.framing.fit)
+    b.push_raw(",\"violations\":")
+    push_arm_indices(mut b, r.framing.violations)
+    b.push_raw(",\"clipped\":")
+    push_arm_indices(mut b, r.framing.clipped)
+    b.push_raw("},\"geometry\":")
+    if r.geometry is .Some(g) { g.write(mut b) } else { b.push_raw("null") }
+    if !geometry_error.is_empty() { b.push_raw(",\"geometryError\":"); b.push_str(geometry_error) }
+}
+
+/// Where a point in the opening frame now stands after origin rebasing.
+pub fn ArmController.frame_shift(a: world.Arcade) -> [f32; 3] {
+    if a.runtime.levels is .Some(levels) && levels.stream is .Some(_) {
+        let d = levels.frame_shift
+        return [-d[0u64].to_f32(), -d[1u64].to_f32(), -d[2u64].to_f32()]
+    }
+    [0.0f32; 3]
+}
+
+/// Transfer authored camera parameters together, so toggling a custom lens
+/// off also restores the default frustum and viewmodel on the next picture.
+pub fn Lens.apply_game(mut l: Lens, camera: world.Lens) {
+    l.eye = pe_math.Vec3.from_array(camera.eye)
+    l.target = pe_math.Vec3.from_array(camera.target)
+    l.probe_target = match camera.probe_target {
+        .Some(point) => .Some(pe_math.Vec3.from_array(point))
+        .None => .None
+    }
+    l.up = match camera.up { .Some(v) => .Some(pe_math.Vec3.from_array(v)), .None => .None }
+    l.fov = camera.fov
+    l.roll = camera.roll
+    l.focus = camera.focus
+    l.directed_clip = camera.near_meters is .Some(_) || camera.far_meters is .Some(_)
+    l.near = camera.near_meters ?? 0.07f32
+    l.far = camera.far_meters ?? 490.0f32
+    l.viewmodel_fov = camera.viewmodel_fov
+    l.viewmodel_near = camera.viewmodel_near_meters
+    l.viewmodel = camera.viewmodel
+}

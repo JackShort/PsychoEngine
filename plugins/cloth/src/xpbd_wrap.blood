@@ -1,0 +1,496 @@
+/// Phong-tessellated surface binding from fine display meshes onto coarse simulated cloth meshes.
+/// Exact 1:1 `@deterministic` port of `origin/main:plugins/cloth/src/xpbd/cloth_wrap.rs`,
+/// bit-for-bit aligned with `plugins/cloth/shaders/cloth_wrap.wgsl`.
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_cloth
+
+priv const WRAP_LAST_RING: i32 = 6i32
+
+/// Coarse cloth mesh at one moment, in world space (`cloth_wrap.rs::Pose`).
+pub struct WrapPose {
+    pub positions: Vec<pe_math.Vec3>
+    pub normals: Vec<pe_math.Vec3>
+}
+
+/// Fine-to-coarse cloth surface binding (`cloth_wrap.rs::Wrap`).
+pub struct ClothWrap {
+    pub triangles: Vec<[u32; 3]>
+    pub nodes: u64
+    /// 1.0 for a free node, 0.0 for a pinned node.
+    pub free: Vec<f32>
+    pub seats: Vec<ClothWrapSeat>
+}
+
+@deterministic
+priv fn wrap_node_normals(positions: [pe_math.Vec3], triangles: [[u32; 3]], whole: |u64| -> bool) -> Vec<pe_math.Vec3> {
+    let out = Vec.filled<pe_math.Vec3>(positions.len(), pe_math.Vec3.zero())
+    for ti in 0u64..triangles.len() {
+        if !whole(ti) { continue }
+        let t = triangles[ti]
+        let a = positions[t[0u64].to_u64()]
+        let b = positions[t[1u64].to_u64()]
+        let c = positions[t[2u64].to_u64()]
+        let n = b.sub(a).cross(c.sub(a))
+        out[t[0u64].to_u64()] = out[t[0u64].to_u64()].add(n)
+        out[t[1u64].to_u64()] = out[t[1u64].to_u64()].add(n)
+        out[t[2u64].to_u64()] = out[t[2u64].to_u64()].add(n)
+    }
+    for i in 0u64..out.len() { out[i] = out[i].normalize_or_zero() }
+    out
+}
+
+@deterministic @inline
+priv fn wrap_weights(foot: [f32; 2]) -> pe_math.Vec3 {
+    let w0 = pe_math.f32_max(1.0f32 - foot[0u64] - foot[1u64], 0.0f32)
+    let w1 = pe_math.f32_max(foot[0u64], 0.0f32)
+    let w2 = pe_math.f32_max(foot[1u64], 0.0f32)
+    let s = w0 + w1 + w2
+    if s > 1.0e-12f32 { pe_math.Vec3.new(w0 / s, w1 / s, w2 / s) } else { pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32) }
+}
+
+@deterministic @inline
+priv fn wrap_frame(corners: [pe_math.Vec3; 3], up: pe_math.Vec3) -> pe_math.Mat3 {
+    let edge = corners[1u64].sub(corners[0u64])
+    let along = edge.sub(up.scale(edge.dot(up))).normalize_or_zero()
+    pe_math.Mat3.from_cols(along, up.cross(along), up)
+}
+
+@deterministic @inline
+priv fn wrap_blend(cs: [pe_math.Vec3; 3], w: pe_math.Vec3) -> pe_math.Vec3 {
+    cs[0u64].scale(w.x).add(cs[1u64].scale(w.y)).add(cs[2u64].scale(w.z))
+}
+
+@deterministic @inline
+priv fn wrap_bulge(corners: [pe_math.Vec3; 3], normals: [pe_math.Vec3; 3], w: pe_math.Vec3) -> pe_math.Vec3 {
+    let p = wrap_blend(corners, w)
+    let b0 = normals[0u64].scale(corners[0u64].sub(p).dot(normals[0u64]))
+    let b1 = normals[1u64].scale(corners[1u64].sub(p).dot(normals[1u64]))
+    let b2 = normals[2u64].scale(corners[2u64].sub(p).dot(normals[2u64]))
+    wrap_blend([b0, b1, b2], w)
+}
+
+@deterministic
+priv fn wrap_flat(cs: [pe_math.Vec3; 3]) -> bool {
+    cs[1u64].sub(cs[0u64]).cross(cs[2u64].sub(cs[0u64])).length_squared() < 1.0e-20f32
+}
+
+@deterministic
+priv fn wrap_closest(p: pe_math.Vec3, cs: [pe_math.Vec3; 3]) -> ([f32; 2], f32) {
+    let a = cs[0u64]; let b = cs[1u64]; let c = cs[2u64]
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let n = ab.cross(ac)
+    let area = pe_math.f32_max(n.length_squared(), 1.0e-30f32)
+    let v = p.sub(a).cross(ac).dot(n) / area
+    let w = ab.cross(p.sub(a)).dot(n) / area
+    if v >= 0.0f32 && w >= 0.0f32 && v + w <= 1.0f32 {
+        let at = a.add(ab.scale(v)).add(ac.scale(w))
+        return ([v, w], vec_len(at.sub(p)))
+    }
+    let e0 = pe_math.f32_clamp(p.sub(a).dot(ab) / pe_math.f32_max(ab.length_squared(), 1.0e-20f32), 0.0f32, 1.0f32)
+    let e1 = pe_math.f32_clamp(p.sub(a).dot(ac) / pe_math.f32_max(ac.length_squared(), 1.0e-20f32), 0.0f32, 1.0f32)
+    let bc = c.sub(b)
+    let k = pe_math.f32_clamp(p.sub(b).dot(bc) / pe_math.f32_max(bc.length_squared(), 1.0e-20f32), 0.0f32, 1.0f32)
+    let cands: [[f32; 2]; 3] = [[e0, 0.0f32], [0.0f32, e1], [1.0f32 - k, k]]
+    let best_q = cands[0u64]
+    let best_d = vec_len(a.add(ab.scale(best_q[0u64])).add(ac.scale(best_q[1u64])).sub(p))
+    for i in 1u64..3u64 {
+        let q = cands[i]
+        let d = vec_len(a.add(ab.scale(q[0u64])).add(ac.scale(q[1u64])).sub(p))
+        if d < best_d { best_d = d; best_q = q }
+    }
+    (best_q, best_d)
+}
+
+priv struct WrapGrid {
+    pub cell: f32
+    pub starts: Vec<u32>
+    pub items: Vec<u32>
+    pub large: Vec<u32>
+}
+
+@deterministic
+priv fn WrapGrid.key(g: WrapGrid, p: pe_math.Vec3) -> [i32; 3] {
+    [
+        std.f32.floor(p.x / g.cell).to_i32(),
+        std.f32.floor(p.y / g.cell).to_i32(),
+        std.f32.floor(p.z / g.cell).to_i32(),
+    ]
+}
+
+@deterministic @overflow(wrap)
+priv fn WrapGrid.bucket(g: WrapGrid, key: [i32; 3]) -> u64 {
+    let h: u32 = 0u32
+    for i in 0u64..3u64 {
+        let m = (h ^ key[i].to_u32()) * 0x9e37_79b1u32
+        h = (m << 13u32) | (m >> 19u32)
+    }
+    h.to_u64() & (g.starts.len() - 2u64)
+}
+
+priv fn next_pow2_wrap(v: u64) -> u64 {
+    let p: u64 = 1u64
+    while p < v { p = p * 2u64 }
+    p
+}
+
+@deterministic
+priv fn WrapGrid.new(corners: [[pe_math.Vec3; 3]], cell: f32) -> WrapGrid {
+    let nb = next_pow2_wrap(if corners.is_empty() { 1u64 } else { corners.len() }) * 4u64
+    let g = WrapGrid {
+        cell
+        starts: Vec.filled<u32>(nb + 1u64, 0u32)
+        items: Vec.new<u32>()
+        large: Vec.new<u32>()
+    }
+    let pairs = Vec.new<(u64, u32)>()
+    for i in 0u64..corners.len() {
+        let t = corners[i]
+        let lo_v = pe_math.Vec3.new(
+            pe_math.f32_min(pe_math.f32_min(t[0u64].x, t[1u64].x), t[2u64].x),
+            pe_math.f32_min(pe_math.f32_min(t[0u64].y, t[1u64].y), t[2u64].y),
+            pe_math.f32_min(pe_math.f32_min(t[0u64].z, t[1u64].z), t[2u64].z),
+        )
+        let hi_v = pe_math.Vec3.new(
+            pe_math.f32_max(pe_math.f32_max(t[0u64].x, t[1u64].x), t[2u64].x),
+            pe_math.f32_max(pe_math.f32_max(t[0u64].y, t[1u64].y), t[2u64].y),
+            pe_math.f32_max(pe_math.f32_max(t[0u64].z, t[1u64].z), t[2u64].z),
+        )
+        let lo = g.key(lo_v)
+        let hi = g.key(hi_v)
+        let cx = (hi[0u64] - lo[0u64]).to_u64() + 1u64
+        let cy = (hi[1u64] - lo[1u64]).to_u64() + 1u64
+        let cz = (hi[2u64] - lo[2u64]).to_u64() + 1u64
+        if cx * cy * cz > 512u64 {
+            g.large.push(i.to_u32())
+            continue
+        }
+        let x = lo[0u64]
+        while x <= hi[0u64] {
+            let y = lo[1u64]
+            while y <= hi[1u64] {
+                let z = lo[2u64]
+                while z <= hi[2u64] {
+                    pairs.push((g.bucket([x, y, z]), i.to_u32()))
+                    z += 1i32
+                }
+                y += 1i32
+            }
+            x += 1i32
+        }
+    }
+    pairs.sort_by(|a: (u64, u32), b: (u64, u32)| -> Ordering {
+        if a.0 < b.0 { .Less }
+        else if a.0 > b.0 { .Greater }
+        else if a.1 < b.1 { .Less }
+        else if a.1 > b.1 { .Greater }
+        else { .Equal }
+    })
+    for i in 0u64..pairs.len() { g.starts[pairs[i].0 + 1u64] = g.starts[pairs[i].0 + 1u64] + 1u32 }
+    for i in 1u64..g.starts.len() { g.starts[i] = g.starts[i] + g.starts[i - 1u64] }
+    g.items = Vec.with_capacity<u32>(pairs.len())
+    for i in 0u64..pairs.len() { g.items.push(pairs[i].1) }
+    g
+}
+
+@deterministic
+priv fn WrapGrid.shell(g: WrapGrid, p: pe_math.Vec3, ring: i32, mut out: Vec<u32>) {
+    let at = g.key(p)
+    let x = -ring
+    while x <= ring {
+        let y = -ring
+        while y <= ring {
+            let face = std.i32.abs(x) == ring || std.i32.abs(y) == ring
+            let step = if face || ring == 0i32 { 1i32 } else { 2i32 * ring }
+            let z = -ring
+            while z <= ring {
+                let b = g.bucket([at[0u64] + x, at[1u64] + y, at[2u64] + z])
+                let s0 = g.starts[b].to_u64()
+                let s1 = g.starts[b + 1u64].to_u64()
+                for k in s0..s1 { out.push(g.items[k]) }
+                z += step
+            }
+            y += 1i32
+        }
+        x += 1i32
+    }
+}
+
+@deterministic
+priv fn WrapGrid.reach(g: WrapGrid, p: pe_math.Vec3, ring: i32) -> f32 {
+    let ix = p.x / g.cell - std.f32.floor(p.x / g.cell)
+    let iy = p.y / g.cell - std.f32.floor(p.y / g.cell)
+    let iz = p.z / g.cell - std.f32.floor(p.z / g.cell)
+    let mx = pe_math.f32_min(ix, 1.0f32 - ix)
+    let my = pe_math.f32_min(iy, 1.0f32 - iy)
+    let mz = pe_math.f32_min(iz, 1.0f32 - iz)
+    (pe_math.f32_min(pe_math.f32_min(mx, my), mz) + ring.to_f32()) * g.cell
+}
+
+priv struct WrapBinder {
+    pub triangles: Vec<[u32; 3]>
+    pub corners: Vec<[pe_math.Vec3; 3]>
+    pub normals: Vec<pe_math.Vec3>
+    pub grid: WrapGrid
+    pub seen: Vec<u32>
+    pub stamp: u32
+    pub found: Vec<u32>
+}
+
+@deterministic
+priv fn WrapBinder.new(rest: [pe_math.Vec3], move triangles: Vec<[u32; 3]>) -> Option<WrapBinder> {
+    let corners = Vec.with_capacity<[pe_math.Vec3; 3]>(triangles.len())
+    let edges_sum: f32 = 0.0f32
+    let any_nonflat = false
+    for i in 0u64..triangles.len() {
+        let t = triangles[i]
+        let a = rest[t[0u64].to_u64()]
+        let b = rest[t[1u64].to_u64()]
+        let c = rest[t[2u64].to_u64()]
+        let cs: [pe_math.Vec3; 3] = [a, b, c]
+        if !wrap_flat(cs) { any_nonflat = true }
+        edges_sum = edges_sum + vec_len(a.sub(b)) + vec_len(b.sub(c)) + vec_len(c.sub(a))
+        corners.push(cs)
+    }
+    let denom = if triangles.is_empty() { 1.0f32 } else { (3u64 * triangles.len()).to_f32() }
+    let edge = edges_sum / denom
+    if !std.f32.is_finite(edge) || edge <= 0.0f32 || !any_nonflat { return .None }
+    let grid = WrapGrid.new(corners.view_of(), edge)
+    let normals = wrap_node_normals(rest, triangles.view_of(), |_i: u64| -> bool { true })
+    let seen = Vec.filled<u32>(triangles.len(), 0u32)
+    .Some(WrapBinder {
+        triangles: move triangles
+        corners: move corners
+        normals: move normals
+        grid: move grid
+        seen: move seen
+        stamp: 0u32
+        found: Vec.new<u32>()
+    })
+}
+
+@deterministic
+priv fn WrapBinder.up(b: WrapBinder, tri: u32, foot: [f32; 2]) -> pe_math.Vec3 {
+    let t = b.triangles[tri.to_u64()]
+    let ns: [pe_math.Vec3; 3] = [b.normals[t[0u64].to_u64()], b.normals[t[1u64].to_u64()], b.normals[t[2u64].to_u64()]]
+    wrap_blend(ns, wrap_weights(foot)).normalize_or_zero()
+}
+
+@deterministic
+priv fn WrapBinder.choose(mut b: WrapBinder, p: pe_math.Vec3, facing: pe_math.Vec3) -> u32 {
+    b.stamp += 1u32
+    let best_d: f32 = 3.4028235e38f32
+    let best_i: u32 = CLOTH_WRAP_NONE
+    b.found.clear()
+    for li in 0u64..b.grid.large.len() { b.found.push(b.grid.large[li]) }
+    let ring: i32 = 0i32
+    while ring <= WRAP_LAST_RING {
+        b.grid.shell(p, ring, mut b.found)
+        if ring == WRAP_LAST_RING {
+            for ti in 0u64..b.triangles.len() { b.found.push(ti.to_u32()) }
+        }
+        for fi in 0u64..b.found.len() {
+            let idx = b.found[fi]
+            let iu = idx.to_u64()
+            if b.seen[iu] == b.stamp { continue }
+            b.seen[iu] = b.stamp
+            let cs = b.corners[iu]
+            if wrap_flat(cs) { continue }
+            let (foot, dist) = wrap_closest(p, cs)
+            if dist > best_d || (dist == best_d && idx >= best_i) { continue }
+            let away = b.up(idx, foot).dot(facing) < 0.0f32
+            let adj = dist + (if away { 2.0f32 * b.grid.cell } else { 0.0f32 })
+            if adj < best_d || (adj == best_d && idx < best_i) {
+                best_d = adj
+                best_i = idx
+            }
+        }
+        b.found.clear()
+        if b.grid.reach(p, ring) >= best_d { break }
+        ring += 1i32
+    }
+    best_i
+}
+
+@deterministic
+priv fn WrapBinder.seat(b: WrapBinder, tri: u32, p: pe_math.Vec3, normal: pe_math.Vec3) -> ClothWrapSeat {
+    let cs = b.corners[tri.to_u64()]
+    let (foot_f, _d) = wrap_closest(p, cs)
+    let foot: [u16; 2] = [cloth_wrap_pack_f16(foot_f[0u64]), cloth_wrap_pack_f16(foot_f[1u64])]
+    let uf: [f32; 2] = [cloth_wrap_unpack_f16(foot[0u64]), cloth_wrap_unpack_f16(foot[1u64])]
+    let up = b.up(tri, uf)
+    let back = wrap_frame(cs, up).transpose()
+    let lift = back.mul_vec3(p.sub(wrap_blend(cs, wrap_weights(uf))))
+    let n_loc = back.mul_vec3(normal)
+    ClothWrapSeat {
+        triangle: tri
+        foot
+        lift_normal: [
+            cloth_wrap_pack_f16(lift.x), cloth_wrap_pack_f16(lift.y), cloth_wrap_pack_f16(lift.z),
+            cloth_wrap_pack_f16(n_loc.x), cloth_wrap_pack_f16(n_loc.y), cloth_wrap_pack_f16(n_loc.z),
+        ]
+    }
+}
+
+/// Bind a fine display mesh onto a coarse simulated cloth mesh (`cloth_wrap.rs::Wrap::bind`).
+/// Vertices at the same quantized 0.1 mm position share one coarse triangle so UV/normal seams stay closed.
+@deterministic
+pub fn ClothWrap.bind(
+    rest: [pe_math.Vec3],
+    triangles: [[u32; 3]],
+    pinned: [bool],
+    fine_pos: [pe_math.Vec3],
+    fine_norm: [pe_math.Vec3],
+    used: [bool],
+) -> Option<ClothWrap> {
+    let turned = Vec.with_capacity<[u32; 3]>(triangles.len())
+    for ti in 0u64..triangles.len() {
+        let t = triangles[ti]
+        let l0 = vec_len(rest[t[0u64].to_u64()].sub(rest[t[1u64].to_u64()]))
+        let l1 = vec_len(rest[t[1u64].to_u64()].sub(rest[t[2u64].to_u64()]))
+        let l2 = vec_len(rest[t[2u64].to_u64()].sub(rest[t[0u64].to_u64()]))
+        let k: u64 = 0u64
+        if l1 > l0 && l1 >= l2 { k = 1u64 }
+        else if l2 > l0 && l2 > l1 { k = 2u64 }
+        turned.push([t[k], t[(k + 1u64) % 3u64], t[(k + 2u64) % 3u64]])
+    }
+    let .Some(binder) = WrapBinder.new(rest, move turned) else { return .None }
+    let free = Vec.with_capacity<f32>(rest.len())
+    for i in 0u64..rest.len() {
+        let is_pin = i < pinned.len() && pinned[i]
+        free.push(if is_pin { 0.0f32 } else { 1.0f32 })
+    }
+
+    let n_fine = fine_pos.len()
+    let at = pe_codec.SortedMap.new<u32>()
+    let places = Vec.with_capacity<u32>(n_fine)
+    let shared_face = Vec.new<pe_math.Vec3>()
+    let shared_tri = Vec.new<u32>()
+
+    for i in 0u64..n_fine {
+        if i >= used.len() || !used[i] {
+            places.push(CLOTH_WRAP_NONE)
+            continue
+        }
+        let p = fine_pos[i]
+        let n_raw = if i < fine_norm.len() { fine_norm[i] } else { pe_math.Vec3.unit_z() }
+        let nl = vec_len(n_raw)
+        let n = if nl > 1.0e-7f32 { n_raw.scale(1.0f32 / nl) } else { pe_math.Vec3.unit_z() }
+        let kx = std.f32.round(p.x * 1.0e4f32).to_i64()
+        let ky = std.f32.round(p.y * 1.0e4f32).to_i64()
+        let kz = std.f32.round(p.z * 1.0e4f32).to_i64()
+        let key = "${kx}:${ky}:${kz}"
+        let place = match at.get_cloned(key) {
+            .Some(pl) => pl
+            .None => {
+                let pl = shared_face.len().to_u32()
+                let _ = at.insert(move key, pl)
+                shared_face.push(pe_math.Vec3.zero())
+                shared_tri.push(CLOTH_WRAP_NONE)
+                pl
+            }
+        }
+        shared_face[place.to_u64()] = shared_face[place.to_u64()].add(n)
+        places.push(place)
+    }
+
+    let seats = Vec.with_capacity<ClothWrapSeat>(n_fine)
+    for i in 0u64..n_fine {
+        if i >= used.len() || !used[i] {
+            seats.push(ClothWrapSeat { triangle: CLOTH_WRAP_NONE, foot: [0u16; 2], lift_normal: [0u16; 6] })
+            continue
+        }
+        let p = fine_pos[i]
+        let n_raw = if i < fine_norm.len() { fine_norm[i] } else { pe_math.Vec3.unit_z() }
+        let nl = vec_len(n_raw)
+        let n = if nl > 1.0e-7f32 { n_raw.scale(1.0f32 / nl) } else { pe_math.Vec3.unit_z() }
+        let pl = places[i].to_u64()
+        if shared_tri[pl] == CLOTH_WRAP_NONE {
+            shared_tri[pl] = binder.choose(p, shared_face[pl])
+        }
+        seats.push(binder.seat(shared_tri[pl], p, n))
+    }
+
+    .Some(ClothWrap {
+        triangles: move binder.triangles
+        nodes: free.len()
+        free: move free
+        seats: move seats
+    })
+}
+
+pub fn ClothWrap.len(w: ClothWrap) -> u64 { w.seats.len() }
+
+@deterministic
+pub fn ClothWrap.pose(w: ClothWrap, move positions: Vec<pe_math.Vec3>, whole: |u64| -> bool) -> WrapPose {
+    let normals = wrap_node_normals(positions.view_of(), w.triangles.view_of(), whole)
+    WrapPose { positions: move positions, normals: move normals }
+}
+
+/// Evaluate deformed vertex offsets + normals identically to `cloth_wrap.wgsl::wrap_vertices`.
+@deterministic
+pub fn ClothWrap.apply(w: ClothWrap, now: WrapPose, rest: WrapPose, scale: f32, mut out: Vec<[f32; 4]>) {
+    out.clear()
+    let sgn = if scale < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let abs_s = std.f32.abs(scale)
+    let mirror = pe_math.Vec3.new(1.0f32, 1.0f32, sgn)
+    for si in 0u64..w.seats.len() {
+        let seat = w.seats[si]
+        if seat.triangle == CLOTH_WRAP_NONE {
+            out.push([0.0f32; 4])
+            out.push([0.0f32; 4])
+            continue
+        }
+        let t = w.triangles[seat.triangle.to_u64()]
+        let i0 = t[0u64].to_u64(); let i1 = t[1u64].to_u64(); let i2 = t[2u64].to_u64()
+        let wt = wrap_weights([cloth_wrap_unpack_f16(seat.foot[0u64]), cloth_wrap_unpack_f16(seat.foot[1u64])])
+        let lx = cloth_wrap_unpack_f16(seat.lift_normal[0u64])
+        let ly = cloth_wrap_unpack_f16(seat.lift_normal[1u64])
+        let lz = cloth_wrap_unpack_f16(seat.lift_normal[2u64])
+        let nx = cloth_wrap_unpack_f16(seat.lift_normal[3u64])
+        let ny = cloth_wrap_unpack_f16(seat.lift_normal[4u64])
+        let nz = cloth_wrap_unpack_f16(seat.lift_normal[5u64])
+        let loose = CLOTH_WRAP_ROUND * (w.free[i0] * wt.x + w.free[i1] * wt.y + w.free[i2] * wt.z)
+
+        let lift_v = pe_math.Vec3.new(lx * mirror.x * abs_s, ly * mirror.y * abs_s, lz * mirror.z * abs_s)
+
+        let c_now: [pe_math.Vec3; 3] = [now.positions[i0], now.positions[i1], now.positions[i2]]
+        let n_now: [pe_math.Vec3; 3] = [now.normals[i0], now.normals[i1], now.normals[i2]]
+        let f_now = wrap_frame(c_now, wrap_blend(n_now, wt).normalize_or_zero())
+        let lift_now = f_now.mul_vec3(lift_v).add(wrap_bulge(c_now, n_now, wt).scale(loose))
+
+        let c_rest: [pe_math.Vec3; 3] = [rest.positions[i0], rest.positions[i1], rest.positions[i2]]
+        let n_rest: [pe_math.Vec3; 3] = [rest.normals[i0], rest.normals[i1], rest.normals[i2]]
+        let f_rest = wrap_frame(c_rest, wrap_blend(n_rest, wt).normalize_or_zero())
+        let lift_rest = f_rest.mul_vec3(lift_v).add(wrap_bulge(c_rest, n_rest, wt).scale(loose))
+
+        let d0 = c_now[0u64].sub(c_rest[0u64])
+        let d1 = c_now[1u64].sub(c_rest[1u64])
+        let d2 = c_now[2u64].sub(c_rest[2u64])
+        let offset = wrap_blend([d0, d1, d2], wt).add(lift_now.sub(lift_rest))
+        let n_out = f_now.mul_vec3(pe_math.Vec3.new(nx * mirror.x, ny * mirror.y, nz * mirror.z)).normalize_or_zero()
+        let nw = if n_out.length_squared() == 0.0f32 { 0.0f32 } else { 1.0f32 }
+        out.push([offset.x, offset.y, offset.z, 1.0f32])
+        out.push([n_out.x, n_out.y, n_out.z, nw])
+    }
+}
+
+/// Model matrix uniform scale (negative when mirrored, matching `cloth_wrap.rs::scale`).
+@deterministic
+pub fn cloth_wrap_scale(m: pe_math.Mat4) -> f32 {
+    let d = mat4_det3(m)
+    let s = if d < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    s * cbrt_f32(std.f32.abs(d))
+}
+
+/// GPU topology buffer `[fans..., triangles...]` and first-triangle offset (`cloth_wrap.rs::topology`).
+pub fn ClothWrap.topology(w: ClothWrap) -> (Vec<u32>, u32) {
+    let out = cloth_wrap_fans(w.nodes, w.triangles.view_of())
+    let first = out.len().to_u32()
+    for ti in 0u64..w.triangles.len() {
+        out.push(w.triangles[ti][0u64])
+        out.push(w.triangles[ti][1u64])
+        out.push(w.triangles[ti][2u64])
+    }
+    (move out, first)
+}

@@ -1,0 +1,2384 @@
+/// Full 1:1 Desktop Export (`export.native`), Windows PE32+ `.rsrc` branding, macOS `.app` bundle
+/// (`Info.plist`, 10-member `icon.icns`, `codesign`), desktop player discovery + receipt verification,
+/// and deterministic `export.zip` archiving matching `origin/main:crates/engine/src/{desktop.rs,
+/// desktop/windows.rs, desktop/archive.rs, pack.rs::export_native}` and `tests/e2e/{desktop_player,windows_export}.py`.
+namespace engine
+
+pub const NATIVE_NOTICES_FILENAME: str = "NATIVE-THIRD-PARTY-NOTICES.txt"
+pub const NATIVE_ICON_PATH: str = "desktop/icon.png"
+pub const WINDOWS_SUBSYSTEM_GUI: u16 = 2u16
+
+/// Canonical Windows application manifest selecting the modern SegmentHeap (`crates/desktop/player.manifest`).
+pub const WINDOWS_PLAYER_MANIFEST_XML: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n  <application xmlns=\"urn:schemas-microsoft-com:asm.v3\">\n    <windowsSettings>\n      <heapType xmlns=\"http://schemas.microsoft.com/SMI/2020/WindowsSettings\">SegmentHeap</heapType>\n    </windowsSettings>\n  </application>\n</assembly>\n"
+
+priv const NOT_CLEARED_DXC_WARNING: str = "the copy of dxcompiler.dll in this export is not cleared for giving to others. Before you ship the game, take the file from a DXC release and review its terms. See docs/native-player.md"
+
+// ---------------------------------------------------------------------------
+// Release Metadata (`game.release`)
+// ---------------------------------------------------------------------------
+
+pub struct ReleaseDetails {
+    pub version: Option<str>
+    pub company: Option<str>
+    pub copyright: Option<str>
+    pub icon: Option<str>
+}
+
+pub fn ReleaseDetails.empty() -> ReleaseDetails {
+    ReleaseDetails { version: .None, company: .None, copyright: .None, icon: .None }
+}
+
+priv fn parse_u16_decimal(s: str) -> Option<u16> {
+    let b: [u8] = s
+    if b.is_empty() || b.len() > 5u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+    }
+    if acc > 65535u64 { return .None }
+    .Some(acc.to_u16())
+}
+
+/// Validates `game.release` fields (`version` is 1..=4 numbers 0..=65535 with optional `-label`,
+/// `company`, `copyright`, `icon`).
+pub fn parse_and_validate_release(v: Option<std.json.Value>) -> Result<ReleaseDetails, EngineFault> {
+    let .Some(rv) = v else { return .Ok(ReleaseDetails.empty()) }
+    if rv is .Null { return .Ok(ReleaseDetails.empty()) }
+    if !(rv is .Object { .. }) {
+        return .Err(EngineFault.new("validation_failed", "game.release: must be an object"))
+    }
+    let version = j_opt_str(rv, "version")
+    let company = j_opt_str(rv, "company")
+    let copyright = j_opt_str(rv, "copyright")
+    let icon = j_opt_str(rv, "icon")
+
+    if version is .Some(ver) {
+        let (nums_str, label_opt) = match split_once_byte(ver, 45u8) {
+            .Some((a, b)) => (a, Option.Some<str>(b))
+            .None => (ver.clone(), Option.None<str>)
+        }
+        let parts = nums_str.split(".")
+        if parts.is_empty() || parts.len() > 4u64 {
+            return .Err(EngineFault.new("validation_failed", "game.release: version is one to four numbers up to 65535 with dots between"))
+        }
+        for i in 0u64..parts.len() {
+            if parse_u16_decimal(parts[i]) is .None {
+                return .Err(EngineFault.new("validation_failed", "game.release: version is one to four numbers up to 65535 with dots between"))
+            }
+        }
+        if label_opt is .Some(lbl) {
+            let lb: [u8] = lbl
+            if lb.is_empty() || lb.len() > 64u64 {
+                return .Err(EngineFault.new("validation_failed", "game.release: version label is invalid"))
+            }
+            for i in 0u64..lb.len() {
+                let c = lb[i]
+                let ok = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 46u8 || c == 45u8
+                if !ok {
+                    return .Err(EngineFault.new("validation_failed", "game.release: version label contains unsupported character"))
+                }
+            }
+        }
+    }
+    .Ok(ReleaseDetails { version, company, copyright, icon })
+}
+
+// ---------------------------------------------------------------------------
+// Windows Path Safety (`desktop/windows.rs::check_names`)
+// ---------------------------------------------------------------------------
+
+priv fn is_windows_forbidden_char(c: u8) -> bool {
+    c < 32u8 || c == 60u8 || c == 62u8 || c == 58u8 || c == 34u8 || c == 124u8 || c == 63u8 || c == 42u8 || c == 92u8
+}
+
+/// Refuses relative paths that Windows would rename, merge, or reject (`desktop/windows.rs::check_names`).
+pub fn check_windows_export_names(names: [str]) -> Result<(), EngineFault> {
+    let seen = pe_codec.SortedMap.new<str>()
+    for i in 0u64..names.len() {
+        let name = names[i]
+        let parts = name.split("/")
+        for pi in 0u64..parts.len() {
+            let part = parts[pi]
+            if is_windows_reserved_name(part) {
+                return .Err(EngineFault.new("invalid_windows_name", "Windows cannot hold the game file '${name}': part of its path is a device name. Rename the asset or level it comes from"))
+            }
+            let pb: [u8] = part
+            if !pb.is_empty() && (pb[pb.len() - 1u64] == 46u8 || pb[pb.len() - 1u64] == 32u8) {
+                return .Err(EngineFault.new("invalid_windows_name", "Windows cannot hold the game file '${name}': part of its path ends in a dot or space. Rename the asset or level it comes from"))
+            }
+            for ci in 0u64..pb.len() {
+                if is_windows_forbidden_char(pb[ci]) {
+                    return .Err(EngineFault.new("invalid_windows_name", "Windows cannot hold the game file '${name}': its path has a character that is not allowed. Rename the asset or level it comes from"))
+                }
+            }
+        }
+        if name.len() > 180u64 {
+            return .Err(EngineFault.new("invalid_windows_name", "Windows cannot hold the game file '${name}': its path is longer than 180 characters. Rename the asset or level it comes from"))
+        }
+        let lower = ascii_lower(name)
+        if seen.get_view(lower) is .Some(other) {
+            return .Err(EngineFault.new("invalid_windows_name", "Windows does not tell the game files '${other.to_owned()}' and '${name}' apart. Rename one"))
+        }
+        let _ = seen.insert(lower, name.clone())
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Venom Icon Processing, Premultiplied Scaling, PNG, ICNS & Info.plist
+// ---------------------------------------------------------------------------
+
+priv fn clamp_u8_f32(v: f32) -> u8 {
+    let c = if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
+    let r = (c * 255.0f32 + 0.5f32).to_u32()
+    if r > 255u32 { 255u8 } else { r.to_u8() }
+}
+
+/// Resizes a square RGBA image to `dst_side x dst_side` using premultiplied-alpha area/bilinear
+/// filtering so transparent pixels never bleed dark fringes into visible edges (`pack.rs::scaled`).
+pub fn scale_rgba_premul(img: art.RgbaImage, dst_side: u32) -> art.RgbaImage {
+    let sw = img.width.to_u64()
+    let sh = img.height.to_u64()
+    let dw = dst_side.to_u64()
+    let dh = dst_side.to_u64()
+    if sw == dw && sh == dh {
+        let copy = Vec.with_capacity<u8>(img.rgba.len())
+        copy.push_bytes(img.rgba.view_of())
+        return art.RgbaImage { width: dst_side, height: dst_side, rgba: move copy }
+    }
+    let out = Vec.filled<u8>(dw * dh * 4u64, 0u8)
+    let sx_scale = sw.to_f32() / dw.to_f32()
+    let sy_scale = sh.to_f32() / dh.to_f32()
+    let box_down = sx_scale > 1.5f32 || sy_scale > 1.5f32
+
+    for y in 0u64..dh {
+        for x in 0u64..dw {
+            let pr: f32 = 0.0f32
+            let pg: f32 = 0.0f32
+            let pb: f32 = 0.0f32
+            let pa: f32 = 0.0f32
+            if box_down {
+                let x0 = (x.to_f32() * sx_scale).to_u64()
+                let y0 = (y.to_f32() * sy_scale).to_u64()
+                let x1 = ((x + 1u64).to_f32() * sx_scale).to_u64()
+                let y1 = ((y + 1u64).to_f32() * sy_scale).to_u64()
+                let rx1 = if x1 <= x0 { x0 + 1u64 } else if x1 > sw { sw } else { x1 }
+                let ry1 = if y1 <= y0 { y0 + 1u64 } else if y1 > sh { sh } else { y1 }
+                let count: f32 = 0.0f32
+                for sy in y0..ry1 {
+                    for sx in x0..rx1 {
+                        let off = (sy * sw + sx) * 4u64
+                        let a = img.rgba[off + 3u64].to_f32() / 255.0f32
+                        pr += (img.rgba[off].to_f32() / 255.0f32) * a
+                        pg += (img.rgba[off + 1u64].to_f32() / 255.0f32) * a
+                        pb += (img.rgba[off + 2u64].to_f32() / 255.0f32) * a
+                        pa += a
+                        count += 1.0f32
+                    }
+                }
+                if count > 0.0f32 {
+                    pr /= count; pg /= count; pb /= count; pa /= count
+                }
+            } else {
+                let fx = (x.to_f32() + 0.5f32) * sx_scale - 0.5f32
+                let fy = (y.to_f32() + 0.5f32) * sy_scale - 0.5f32
+                let cx = if fx < 0.0f32 { 0.0f32 } else if fx > (sw - 1u64).to_f32() { (sw - 1u64).to_f32() } else { fx }
+                let cy = if fy < 0.0f32 { 0.0f32 } else if fy > (sh - 1u64).to_f32() { (sh - 1u64).to_f32() } else { fy }
+                let x0 = cx.to_u64()
+                let y0 = cy.to_u64()
+                let x1 = if x0 + 1u64 < sw { x0 + 1u64 } else { x0 }
+                let y1 = if y0 + 1u64 < sh { y0 + 1u64 } else { y0 }
+                let tx = cx - x0.to_f32()
+                let ty = cy - y0.to_f32()
+                let ws: [f32; 4] = [
+                    (1.0f32 - tx) * (1.0f32 - ty),
+                    tx * (1.0f32 - ty),
+                    (1.0f32 - tx) * ty,
+                    tx * ty,
+                ]
+                let offs: [u64; 4] = [
+                    (y0 * sw + x0) * 4u64,
+                    (y0 * sw + x1) * 4u64,
+                    (y1 * sw + x0) * 4u64,
+                    (y1 * sw + x1) * 4u64,
+                ]
+                for k in 0u64..4u64 {
+                    let o = offs[k]
+                    let w = ws[k]
+                    let a = img.rgba[o + 3u64].to_f32() / 255.0f32
+                    pr += (img.rgba[o].to_f32() / 255.0f32) * a * w
+                    pg += (img.rgba[o + 1u64].to_f32() / 255.0f32) * a * w
+                    pb += (img.rgba[o + 2u64].to_f32() / 255.0f32) * a * w
+                    pa += a * w
+                }
+            }
+            let dst = (y * dw + x) * 4u64
+            if pa > 0.0001f32 {
+                out[dst] = clamp_u8_f32(pr / pa)
+                out[dst + 1u64] = clamp_u8_f32(pg / pa)
+                out[dst + 2u64] = clamp_u8_f32(pb / pa)
+                out[dst + 3u64] = clamp_u8_f32(pa)
+            }
+        }
+    }
+    art.RgbaImage { width: dst_side, height: dst_side, rgba: move out }
+}
+
+/// Decodes a PNG game icon, enforces `>= 16px` and non-empty alpha, centers non-square artwork on a
+/// transparent square, and scales down to `1024px` if larger (`pack.rs::icon_image`).
+pub fn decode_and_square_icon(png_bytes: [u8]) -> Result<art.RgbaImage, EngineFault> {
+    let decoded = art.png_decode_rgba(png_bytes) catch {
+        _ => return .Err(EngineFault.new("invalid_icon", "the icon must be a PNG"))
+    }
+    let min_side = if decoded.width < decoded.height { decoded.width } else { decoded.height }
+    if min_side < 16u32 {
+        return .Err(EngineFault.new("invalid_icon", "the icon must be at least 16 pixels on a side. It is ${decoded.width} by ${decoded.height}"))
+    }
+    let has_opaque = false
+    let n = decoded.rgba.len()
+    let i: u64 = 3u64
+    while i < n {
+        if decoded.rgba[i] > 0u8 { has_opaque = true; break }
+        i += 4u64
+    }
+    if !has_opaque {
+        return .Err(EngineFault.new("invalid_icon", "every pixel of the icon is transparent"))
+    }
+    let side = if decoded.width > decoded.height { decoded.width } else { decoded.height }
+    let s64 = side.to_u64()
+    let w64 = decoded.width.to_u64()
+    let h64 = decoded.height.to_u64()
+    let ox = (s64 - w64) / 2u64
+    let oy = (s64 - h64) / 2u64
+    let sq = Vec.filled<u8>(s64 * s64 * 4u64, 0u8)
+    for y in 0u64..h64 {
+        for x in 0u64..w64 {
+            let src_o = (y * w64 + x) * 4u64
+            let dst_o = ((y + oy) * s64 + (x + ox)) * 4u64
+            sq[dst_o] = decoded.rgba[src_o]
+            sq[dst_o + 1u64] = decoded.rgba[src_o + 1u64]
+            sq[dst_o + 2u64] = decoded.rgba[src_o + 2u64]
+            sq[dst_o + 3u64] = decoded.rgba[src_o + 3u64]
+        }
+    }
+    let squared = art.RgbaImage { width: side, height: side, rgba: move sq }
+    if side > 1024u32 {
+        return .Ok(scale_rgba_premul(squared, 1024u32))
+    }
+    .Ok(move squared)
+}
+
+/// Generates a clean 256x256 default PsychoEngine seal RGBA image when `assets/favicons/icon-512.png`
+/// is not available on disk.
+pub fn build_default_seal_icon() -> art.RgbaImage {
+    let side: u32 = 128u32
+    let s64 = side.to_u64()
+    let rgba = Vec.filled<u8>(s64 * s64 * 4u64, 0u8)
+    let cx = s64.to_f32() * 0.5f32
+    let cy = s64.to_f32() * 0.5f32
+    let r_out = s64.to_f32() * 0.42f32
+    let r_in = s64.to_f32() * 0.24f32
+    for y in 0u64..s64 {
+        for x in 0u64..s64 {
+            let dx = x.to_f32() + 0.5f32 - cx
+            let dy = y.to_f32() + 0.5f32 - cy
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            if d <= r_out {
+                let off = (y * s64 + x) * 4u64
+                if d <= r_in {
+                    rgba[off] = 240u8; rgba[off + 1u64] = 96u8; rgba[off + 2u64] = 48u8; rgba[off + 3u64] = 255u8
+                } else {
+                    rgba[off] = 24u8; rgba[off + 1u64] = 28u8; rgba[off + 2u64] = 40u8; rgba[off + 3u64] = 255u8
+                }
+            }
+        }
+    }
+    art.RgbaImage { width: side, height: side, rgba: move rgba }
+}
+
+/// Centers full-bleed square icon artwork onto Apple's 824/1024 safe grid (`pack.rs::apple_grid`).
+priv fn apple_grid_icon(img: art.RgbaImage) -> art.RgbaImage {
+    let side = img.width
+    let s64 = side.to_u64()
+    let band_f = side.to_f64() * 100.0f64 / 1024.0f64 * 0.8f64
+    let band = if band_f < 1.0f64 { 1u64 } else { band_f.to_u64() }
+    let has_margin = true
+    for y in 0u64..s64 {
+        for x in 0u64..s64 {
+            let inner = x >= band && x < s64 - band && y >= band && y < s64 - band
+            if !inner && img.rgba[(y * s64 + x) * 4u64 + 3u64] != 0u8 {
+                has_margin = false
+                break
+            }
+        }
+        if !has_margin { break }
+    }
+    if has_margin {
+        let c = Vec.with_capacity<u8>(img.rgba.len())
+        c.push_bytes(img.rgba.view_of())
+        return art.RgbaImage { width: side, height: side, rgba: move c }
+    }
+    let canvas_f = side.to_f64() * 1024.0f64 / 824.0f64 + 0.5f64
+    let canvas = canvas_f.to_u32()
+    let c64 = canvas.to_u64()
+    let ox = (c64 - s64) / 2u64
+    let oy = (c64 - s64) / 2u64
+    let out = Vec.filled<u8>(c64 * c64 * 4u64, 0u8)
+    for y in 0u64..s64 {
+        for x in 0u64..s64 {
+            let so = (y * s64 + x) * 4u64
+            let doff = ((y + oy) * c64 + (x + ox)) * 4u64
+            out[doff] = img.rgba[so]
+            out[doff + 1u64] = img.rgba[so + 1u64]
+            out[doff + 2u64] = img.rgba[so + 2u64]
+            out[doff + 3u64] = img.rgba[so + 3u64]
+        }
+    }
+    art.RgbaImage { width: canvas, height: canvas, rgba: move out }
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push((v & 0xffu32).to_u8())
+}
+
+/// Builds a 10-member macOS `.icns` icon family (`icp4`, `ic11`, `icp5`, `ic12`, `ic07`, `ic13`,
+/// `ic08`, `ic14`, `ic09`, `ic10`) matching `pack.rs::icns` & `desktop_player.py:168-174`.
+pub fn build_macos_icns(img: art.RgbaImage) -> Result<Vec<u8>, EngineFault> {
+    let gridded = apple_grid_icon(img)
+    let specs: [(str, u32); 10] = [
+        ("icp4", 16u32), ("ic11", 32u32), ("icp5", 32u32), ("ic12", 64u32),
+        ("ic07", 128u32), ("ic13", 256u32), ("ic08", 256u32), ("ic14", 512u32),
+        ("ic09", 512u32), ("ic10", 1024u32),
+    ]
+    let body = Vec.with_capacity<u8>(65536u64)
+    for i in 0u64..specs.len() {
+        let (tag, side) = specs[i]
+        let resized = scale_rgba_premul(gridded, side)
+        let png = art.png_encode_rgba(resized.rgba.view_of(), resized.width, resized.height) catch {
+            e => return .Err(EngineFault.new("encode_failed", "PNG encode for ${tag} failed: ${e}"))
+        }
+        let tb: [u8] = tag
+        body.push_bytes(tb)
+        push_u32_be(mut body, png.len().to_u32() + 8u32)
+        body.push_bytes(png.view_of())
+    }
+    let out = Vec.with_capacity<u8>(body.len() + 8u64)
+    let hdr: [u8] = "icns"
+    out.push_bytes(hdr)
+    push_u32_be(mut out, body.len().to_u32() + 8u32)
+    out.push_bytes(body.view_of())
+    .Ok(move out)
+}
+
+/// Builds a macOS `Contents/Info.plist` matching `pack.rs::plist` 1:1.
+pub fn build_macos_info_plist(
+    name: str,
+    id: str,
+    executable: str,
+    version: str,
+    copyright: Option<str>,
+) -> str {
+    let esc = |s: str| -> str {
+        s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+    }
+    let numeric = match split_once_byte(version, 45u8) { .Some((head, _)) => head, .None => version.clone() }
+    let valid_ver = !numeric.is_empty()
+    if valid_ver {
+        let parts = numeric.split(".")
+        for i in 0u64..parts.len() {
+            let pb: [u8] = parts[i]
+            if pb.is_empty() { valid_ver = false; break }
+            for j in 0u64..pb.len() {
+                if pb[j] < 48u8 || pb[j] > 57u8 { valid_ver = false; break }
+            }
+            if !valid_ver { break }
+        }
+    }
+    let clean_ver = if valid_ver { numeric } else { "1.0" }
+    let copy_xml = match copyright {
+        .Some(c) => "\n  <key>NSHumanReadableCopyright</key><string>${esc(c)}</string>"
+        .None => ""
+    }
+    let ename = esc(name)
+    let eexe = esc(executable)
+    let eid = esc(id)
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>CFBundleDevelopmentRegion</key><string>en</string>\n  <key>CFBundleDisplayName</key><string>${ename}</string>\n  <key>CFBundleExecutable</key><string>${eexe}</string>\n  <key>CFBundleIconFile</key><string>icon.icns</string>\n  <key>CFBundleIdentifier</key><string>games.psychoengine.${eid}</string>\n  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>\n  <key>CFBundleName</key><string>${ename}</string>\n  <key>CFBundlePackageType</key><string>APPL</string>\n  <key>CFBundleShortVersionString</key><string>${clean_ver}</string>\n  <key>CFBundleVersion</key><string>${clean_ver}</string>\n  <key>LSApplicationCategoryType</key><string>public.app-category.games</string>\n  <key>NSHighResolutionCapable</key><true/>${copy_xml}\n</dict>\n</plist>\n"
+}
+
+// ---------------------------------------------------------------------------
+// Full Pure-Venom Windows PE32+ `.rsrc` Resource Branding (`desktop/windows.rs`)
+// ---------------------------------------------------------------------------
+
+priv const PE_RT_ICON: u32 = 3u32
+priv const PE_RT_GROUP_ICON: u32 = 14u32
+priv const PE_RT_VERSION: u32 = 16u32
+priv const PE_RT_MANIFEST: u32 = 24u32
+priv const PE_LANG_ENGLISH: u32 = 0x0409u32
+priv const PE_DIR_RESOURCES: u64 = 2u64
+priv const PE_DIR_CERTIFICATES: u64 = 4u64
+
+priv fn pe_u16(b: [u8], at: u64) -> Option<u16> {
+    if at + 2u64 > b.len() { return .None }
+    .Some(b[at].to_u16() | (b[at + 1u64].to_u16() << 8u16))
+}
+
+priv fn pe_u32(b: [u8], at: u64) -> Option<u32> {
+    if at + 4u64 > b.len() { return .None }
+    .Some(
+        b[at].to_u32()
+            | (b[at + 1u64].to_u32() << 8u32)
+            | (b[at + 2u64].to_u32() << 16u32)
+            | (b[at + 3u64].to_u32() << 24u32),
+    )
+}
+
+priv fn pe_put_u16(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+priv fn pe_put_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn pe_set_u16(mut out: Vec<u8>, at: u64, v: u16) {
+    out[at] = (v & 0xffu16).to_u8()
+    out[at + 1u64] = ((v >> 8u16) & 0xffu16).to_u8()
+}
+
+priv fn pe_set_u32(mut out: Vec<u8>, at: u64, v: u32) {
+    out[at] = (v & 0xffu32).to_u8()
+    out[at + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    out[at + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    out[at + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn pe_pad(mut out: Vec<u8>, align: u64) {
+    if align == 0u64 { return }
+    let rem = out.len() % align
+    if rem != 0u64 {
+        let n = align - rem
+        for _ in 0u64..n { out.push(0u8) }
+    }
+}
+
+priv fn align_up_u32(val: u32, align: u32) -> u32 {
+    if align <= 1u32 { return val }
+    let rem = val % align
+    if rem == 0u32 { val } else { val + (align - rem) }
+}
+
+priv fn is_pow2_u32(v: u32) -> bool { v != 0u32 && (v & (v - 1u32)) == 0u32 }
+
+/// Reads the PE32+ subsystem word (`2 == WINDOWS_SUBSYSTEM_GUI`).
+pub fn pe_subsystem(program: [u8]) -> Option<u16> {
+    let pe = pe_u32(program, 60u64)?.to_u64()
+    pe_u16(program, pe + 24u64 + 68u64)
+}
+
+priv struct PeHeader {
+    optional: u64
+    table: u64
+    sections: u64
+    section_align: u32
+    file_align: u32
+}
+
+priv fn read_pe_header(data: [u8]) -> Result<PeHeader, EngineFault> {
+    let bad = || -> EngineFault { EngineFault.new("invalid_player", "the Windows player has a damaged header") }
+    if data.len() < 64u64 || data[0u64] != 77u8 || data[1u64] != 90u8 { return .Err(bad()) }
+    let .Some(pe32) = pe_u32(data, 60u64) else { return .Err(bad()) }
+    let pe = pe32.to_u64()
+    if pe + 24u64 > data.len() { return .Err(bad()) }
+    if data[pe] != 80u8 || data[pe + 1u64] != 69u8 || data[pe + 2u64] != 0u8 || data[pe + 3u64] != 0u8 {
+        return .Err(bad())
+    }
+    let optional = pe + 24u64
+    let .Some(opt_sz) = pe_u16(data, pe + 20u64) else { return .Err(bad()) }
+    let .Some(sections) = pe_u16(data, pe + 6u64) else { return .Err(bad()) }
+    let .Some(opt_magic) = pe_u16(data, optional) else { return .Err(bad()) }
+    let .Some(sec_align) = pe_u32(data, optional + 32u64) else { return .Err(bad()) }
+    let .Some(file_align) = pe_u32(data, optional + 36u64) else { return .Err(bad()) }
+    let .Some(dirs) = pe_u32(data, optional + 108u64) else { return .Err(bad()) }
+    let table = optional + opt_sz.to_u64()
+    if opt_magic != 0x020bu16 || dirs != 16u32 || sections == 0u16
+        || table + 40u64 * sections.to_u64() > data.len()
+        || !is_pow2_u32(sec_align) || !is_pow2_u32(file_align)
+    {
+        return .Err(bad())
+    }
+    .Ok(PeHeader {
+        optional
+        table
+        sections: sections.to_u64()
+        section_align: sec_align
+        file_align
+    })
+}
+
+priv fn pe_directory(hdr: PeHeader, data: [u8], index: u64) -> (u32, u32) {
+    let at = hdr.optional + 112u64 + 8u64 * index
+    (pe_u32(data, at) ?? 0u32, pe_u32(data, at + 4u64) ?? 0u32)
+}
+
+/// Returns whether a Windows PE32+ executable carries an Authenticode certificate table.
+pub fn pe_is_signed(program: [u8]) -> bool {
+    match read_pe_header(program) {
+        .Ok(h) => {
+            let (addr, sz) = pe_directory(h, program, PE_DIR_CERTIFICATES)
+            addr != 0u32 || sz != 0u32
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn pe_mapped_slice(hdr: PeHeader, data: [u8], rva: u32) -> Option<(u64, u64)> {
+    for i in 0u64..hdr.sections {
+        let at = hdr.table + 40u64 * i
+        let start = pe_u32(data, at + 12u64)?
+        let size = pe_u32(data, at + 16u64)?
+        let from = pe_u32(data, at + 20u64)?
+        if rva >= start && (rva - start) < size {
+            let off = from.to_u64() + (rva - start).to_u64()
+            let end = from.to_u64() + size.to_u64()
+            if end <= data.len() { return .Some((off, end)) }
+        }
+    }
+    .None
+}
+
+/// Resource ID: either a UTF-16 string name (sorts before numeric IDs) or a 32-bit integer ID.
+priv struct PeResId {
+    is_name: bool
+    name_u16: Vec<u16>
+    number: u32
+}
+
+priv fn PeResId.num(n: u32) -> PeResId {
+    PeResId { is_name: false, name_u16: Vec.new<u16>(), number: n }
+}
+
+priv fn PeResId.clone_id(id: PeResId) -> PeResId {
+    let v = Vec.with_capacity<u16>(id.name_u16.len())
+    for i in 0u64..id.name_u16.len() { v.push(id.name_u16[i]) }
+    PeResId { is_name: id.is_name, name_u16: move v, number: id.number }
+}
+
+priv fn pe_res_id_cmp(a: PeResId, b: PeResId) -> i32 {
+    if a.is_name && !b.is_name { return -1i32 }
+    if !a.is_name && b.is_name { return 1i32 }
+    if !a.is_name {
+        if a.number < b.number { return -1i32 }
+        if a.number > b.number { return 1i32 }
+        return 0i32
+    }
+    let n = if a.name_u16.len() < b.name_u16.len() { a.name_u16.len() } else { b.name_u16.len() }
+    for i in 0u64..n {
+        if a.name_u16[i] < b.name_u16[i] { return -1i32 }
+        if a.name_u16[i] > b.name_u16[i] { return 1i32 }
+    }
+    if a.name_u16.len() < b.name_u16.len() { -1i32 } else if a.name_u16.len() > b.name_u16.len() { 1i32 } else { 0i32 }
+}
+
+priv struct PeResLeaf {
+    kind: PeResId
+    name: PeResId
+    lang: u32
+    data: Vec<u8>
+}
+
+priv fn pe_leaf_cmp(a: PeResLeaf, b: PeResLeaf) -> i32 {
+    let c1 = pe_res_id_cmp(a.kind, b.kind)
+    if c1 != 0i32 { return c1 }
+    let c2 = pe_res_id_cmp(a.name, b.name)
+    if c2 != 0i32 { return c2 }
+    if a.lang < b.lang { -1i32 } else if a.lang > b.lang { 1i32 } else { 0i32 }
+}
+
+priv fn read_pe_dir_entries(base: [u8], at: u64) -> Option<Vec<(PeResId, u32)>> {
+    let n_named = pe_u16(base, at + 12u64)?.to_u64()
+    let n_id = pe_u16(base, at + 14u64)?.to_u64()
+    let count = n_named + n_id
+    let out = Vec.with_capacity<(PeResId, u32)>(count)
+    for i in 0u64..count {
+        let raw_id = pe_u32(base, at + 16u64 + 8u64 * i)?
+        let to = pe_u32(base, at + 20u64 + 8u64 * i)?
+        let id = if (raw_id >> 31u32) == 1u32 {
+            let from = (raw_id & 0x7fff_ffffu32).to_u64()
+            let len = pe_u16(base, from)?.to_u64()
+            let chars = Vec.with_capacity<u16>(len)
+            for k in 0u64..len { chars.push(pe_u16(base, from + 2u64 + 2u64 * k)?) }
+            PeResId { is_name: true, name_u16: move chars, number: 0u32 }
+        } else {
+            PeResId.num(raw_id)
+        }
+        out.push((move id, to))
+    }
+    .Some(move out)
+}
+
+priv fn read_existing_pe_resources(hdr: PeHeader, data: [u8]) -> Result<Vec<PeResLeaf>, EngineFault> {
+    let (addr, sz) = pe_directory(hdr, data, PE_DIR_RESOURCES)
+    if addr == 0u32 || sz == 0u32 { return .Ok(Vec.new<PeResLeaf>()) }
+    let bad = || -> EngineFault { EngineFault.new("invalid_player", "the Windows player's resources are damaged") }
+    let .Some((base_off, base_end)) = pe_mapped_slice(hdr, data, addr) else { return .Err(bad()) }
+    let base = data[base_off..base_end]
+    let .Some(kinds) = read_pe_dir_entries(base, 0u64) else { return .Err(bad()) }
+    let leaves = Vec.new<PeResLeaf>()
+    for ki in 0u64..kinds.len() {
+        let (kind_id, kind_to) = kinds[ki]
+        if (kind_to >> 31u32) != 1u32 { return .Err(bad()) }
+        let .Some(names) = read_pe_dir_entries(base, (kind_to & 0x7fff_ffffu32).to_u64()) else { return .Err(bad()) }
+        for ni in 0u64..names.len() {
+            let (name_id, name_to) = names[ni]
+            if (name_to >> 31u32) != 1u32 { return .Err(bad()) }
+            let .Some(langs) = read_pe_dir_entries(base, (name_to & 0x7fff_ffffu32).to_u64()) else { return .Err(bad()) }
+            for li in 0u64..langs.len() {
+                let (lang_id, leaf_to) = langs[li]
+                if lang_id.is_name { return .Err(bad()) }
+                let loff = leaf_to.to_u64()
+                let .Some(item_rva) = pe_u32(base, loff) else { return .Err(bad()) }
+                let .Some(item_sz) = pe_u32(base, loff + 4u64) else { return .Err(bad()) }
+                let .Some((ioff, iend)) = pe_mapped_slice(hdr, data, item_rva) else { return .Err(bad()) }
+                if ioff + item_sz.to_u64() > iend { return .Err(bad()) }
+                let copy = Vec.with_capacity<u8>(item_sz.to_u64())
+                copy.push_bytes(data[ioff..(ioff + item_sz.to_u64())])
+                leaves.push(PeResLeaf {
+                    kind: kind_id.clone_id()
+                    name: name_id.clone_id()
+                    lang: lang_id.number
+                    data: move copy
+                })
+            }
+        }
+    }
+    .Ok(move leaves)
+}
+
+/// Encodes a sorted list of PE resource leaves into a 3-level `.rsrc` section body relocated to `address`.
+priv fn encode_pe_rsrc_section(mut leaves: Vec<PeResLeaf>, address: u32) -> Vec<u8> {
+    // Insertion sort leaves by (kind, name, lang)
+    let n = leaves.len()
+    let si: u64 = 1u64
+    while si < n {
+        let sj = si
+        while sj > 0u64 && pe_leaf_cmp(leaves[sj - 1u64], leaves[sj]) > 0i32 {
+            leaves.swap(sj - 1u64, sj)
+            sj -= 1u64
+        }
+        si += 1u64
+    }
+
+    // Group leaves into (kind -> names -> langs) index ranges
+    let kind_starts = Vec.new<u64>()
+    let kind_ends = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < n {
+        let j = i + 1u64
+        while j < n && pe_res_id_cmp(leaves[i].kind, leaves[j].kind) == 0i32 { j += 1u64 }
+        kind_starts.push(i); kind_ends.push(j)
+        i = j
+    }
+
+    // For each kind, group into distinct names
+    let name_starts = Vec.new<u64>()
+    let name_ends = Vec.new<u64>()
+    let kind_name_counts = Vec.new<u64>()
+    for ki in 0u64..kind_starts.len() {
+        let ks = kind_starts[ki]
+        let ke = kind_ends[ki]
+        let nc: u64 = 0u64
+        let p = ks
+        while p < ke {
+            let q = p + 1u64
+            while q < ke && pe_res_id_cmp(leaves[p].name, leaves[q].name) == 0i32 { q += 1u64 }
+            name_starts.push(p); name_ends.push(q)
+            nc += 1u64
+            p = q
+        }
+        kind_name_counts.push(nc)
+    }
+
+    let row = |cnt: u64| -> u64 { 16u64 + 8u64 * cnt }
+    let second = row(kind_starts.len())
+    let third = second
+    for ki in 0u64..kind_name_counts.len() { third += row(kind_name_counts[ki]) }
+    let entries_off = third
+    for ni in 0u64..name_starts.len() { entries_off += row(name_ends[ni] - name_starts[ni]) }
+    let strings_off = entries_off + 16u64 * n
+
+    let text = Vec.new<u8>()
+    let out = Vec.with_capacity<u8>(strings_off + 256u64)
+
+    // Level 1 directory (types)
+    let named_kinds: u64 = 0u64
+    for ki in 0u64..kind_starts.len() { if leaves[kind_starts[ki]].kind.is_name { named_kinds += 1u64 } }
+    for _ in 0u64..12u64 { out.push(0u8) }
+    pe_put_u16(mut out, named_kinds.to_u16())
+    pe_put_u16(mut out, (kind_starts.len() - named_kinds).to_u16())
+    let cur_l2 = second
+    for ki in 0u64..kind_starts.len() {
+        let id = leaves[kind_starts[ki]].kind
+        let id_word: u32 = if id.is_name {
+            let at = strings_off + text.len()
+            pe_put_u16(mut text, id.name_u16.len().to_u16())
+            for ci in 0u64..id.name_u16.len() { pe_put_u16(mut text, id.name_u16[ci]) }
+            at.to_u32() | 0x8000_0000u32
+        } else {
+            id.number
+        }
+        pe_put_u32(mut out, id_word)
+        pe_put_u32(mut out, cur_l2.to_u32() | 0x8000_0000u32)
+        cur_l2 += row(kind_name_counts[ki])
+    }
+
+    // Level 2 directories (names per type)
+    let cur_l3 = third
+    let name_idx: u64 = 0u64
+    for ki in 0u64..kind_name_counts.len() {
+        let nc = kind_name_counts[ki]
+        let named_n: u64 = 0u64
+        for offset in 0u64..nc {
+            if leaves[name_starts[name_idx + offset]].name.is_name { named_n += 1u64 }
+        }
+        for _ in 0u64..12u64 { out.push(0u8) }
+        pe_put_u16(mut out, named_n.to_u16())
+        pe_put_u16(mut out, (nc - named_n).to_u16())
+        for offset in 0u64..nc {
+            let ni = name_idx + offset
+            let id = leaves[name_starts[ni]].name
+            let id_word: u32 = if id.is_name {
+                let at = strings_off + text.len()
+                pe_put_u16(mut text, id.name_u16.len().to_u16())
+                for ci in 0u64..id.name_u16.len() { pe_put_u16(mut text, id.name_u16[ci]) }
+                at.to_u32() | 0x8000_0000u32
+            } else {
+                id.number
+            }
+            pe_put_u32(mut out, id_word)
+            pe_put_u32(mut out, cur_l3.to_u32() | 0x8000_0000u32)
+            cur_l3 += row(name_ends[ni] - name_starts[ni])
+        }
+        name_idx += nc
+    }
+
+    // Level 3 directories (languages per name)
+    let cur_leaf = entries_off
+    for ni in 0u64..name_starts.len() {
+        let ls = name_starts[ni]
+        let le = name_ends[ni]
+        let lc = le - ls
+        for _ in 0u64..12u64 { out.push(0u8) }
+        pe_put_u16(mut out, 0u16)
+        pe_put_u16(mut out, lc.to_u16())
+        for li in ls..le {
+            pe_put_u32(mut out, leaves[li].lang)
+            pe_put_u32(mut out, cur_leaf.to_u32())
+            cur_leaf += 16u64
+        }
+    }
+
+    // Data entry descriptors
+    let data_off = ((strings_off + text.len() + 7u64) / 8u64) * 8u64
+    for li in 0u64..n {
+        let len = leaves[li].data.len()
+        pe_put_u32(mut out, address + data_off.to_u32())
+        pe_put_u32(mut out, len.to_u32())
+        pe_put_u32(mut out, 0u32)
+        pe_put_u32(mut out, 0u32)
+        data_off = ((data_off + len + 7u64) / 8u64) * 8u64
+    }
+
+    // UTF-16 string names then 8-byte-aligned leaf payloads
+    out.push_bytes(text.view_of())
+    for li in 0u64..n {
+        pe_pad(mut out, 8u64)
+        out.push_bytes(leaves[li].data.view_of())
+    }
+    out
+}
+
+/// Encodes a UTF-8 string into null-terminated UTF-16LE bytes (skipping NULs, full BMP + surrogate pairs).
+priv fn utf8_to_utf16le_nul(text: str) -> Vec<u8> {
+    let b: [u8] = text
+    let out = Vec.with_capacity<u8>(b.len() * 2u64 + 2u64)
+    let i: u64 = 0u64
+    let n = b.len()
+    while i < n {
+        let c0 = b[i]
+        let cp: u32 = 0u32
+        if c0 < 0x80u8 {
+            cp = c0.to_u32()
+            i += 1u64
+        } else if (c0 & 0xE0u8) == 0xC0u8 && i + 1u64 < n {
+            cp = ((c0 & 0x1Fu8).to_u32() << 6u32) | (b[i + 1u64] & 0x3Fu8).to_u32()
+            i += 2u64
+        } else if (c0 & 0xF0u8) == 0xE0u8 && i + 2u64 < n {
+            cp = ((c0 & 0x0Fu8).to_u32() << 12u32) | ((b[i + 1u64] & 0x3Fu8).to_u32() << 6u32) | (b[i + 2u64] & 0x3Fu8).to_u32()
+            i += 3u64
+        } else if (c0 & 0xF8u8) == 0xF0u8 && i + 3u64 < n {
+            cp = ((c0 & 0x07u8).to_u32() << 18u32) | ((b[i + 1u64] & 0x3Fu8).to_u32() << 12u32)
+                | ((b[i + 2u64] & 0x3Fu8).to_u32() << 6u32) | (b[i + 3u64] & 0x3Fu8).to_u32()
+            i += 4u64
+        } else {
+            cp = 0xFFFDu32
+            i += 1u64
+        }
+        if cp == 0u32 { continue }
+        if cp <= 0xFFFFu32 {
+            pe_put_u16(mut out, cp.to_u16())
+        } else {
+            let u = cp - 0x10000u32
+            pe_put_u16(mut out, (0xD800u32 + (u >> 10u32)).to_u16())
+            pe_put_u16(mut out, (0xDC00u32 + (u & 0x3FFu32)).to_u16())
+        }
+    }
+    pe_put_u16(mut out, 0u16)
+    out
+}
+
+priv fn pe_ver_block(key: str, value: [u8], is_text: bool, children: [Vec<u8>]) -> Vec<u8> {
+    let val_len: u16 = if is_text { (value.len() / 2u64).to_u16() } else { value.len().to_u16() }
+    let out = Vec.with_capacity<u8>(64u64)
+    pe_put_u16(mut out, 0u16)
+    pe_put_u16(mut out, val_len)
+    pe_put_u16(mut out, if is_text { 1u16 } else { 0u16 })
+    let wk = utf8_to_utf16le_nul(key)
+    out.push_bytes(wk.view_of())
+    pe_pad(mut out, 4u64)
+    out.push_bytes(value)
+    for i in 0u64..children.len() {
+        pe_pad(mut out, 4u64)
+        out.push_bytes(children[i].view_of())
+    }
+    pe_set_u16(mut out, 0u64, out.len().to_u16())
+    out
+}
+
+priv fn build_win_icon_bitmap(img: art.RgbaImage) -> Vec<u8> {
+    let w = img.width
+    let h = img.height
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let mask_stride = ((w64 + 31u64) / 32u64) * 4u64
+    let out = Vec.with_capacity<u8>(40u64 + w64 * h64 * 4u64 + mask_stride * h64)
+    pe_put_u32(mut out, 40u32)
+    pe_put_u32(mut out, w)
+    pe_put_u32(mut out, h * 2u32)
+    pe_put_u32(mut out, 1u32 | (32u32 << 16u32))
+    for _ in 0u64..6u64 { pe_put_u32(mut out, 0u32) }
+    // Bottom-up BGRA color rows
+    let ry = h64
+    while ry > 0u64 {
+        ry -= 1u64
+        for x in 0u64..w64 {
+            let off = (ry * w64 + x) * 4u64
+            out.push(img.rgba[off + 2u64])
+            out.push(img.rgba[off + 1u64])
+            out.push(img.rgba[off])
+            out.push(img.rgba[off + 3u64])
+        }
+    }
+    // Bottom-up 1bpp AND mask
+    let my = h64
+    while my > 0u64 {
+        my -= 1u64
+        let bits = Vec.filled<u8>(mask_stride, 0u8)
+        for x in 0u64..w64 {
+            if img.rgba[(my * w64 + x) * 4u64 + 3u64] < 128u8 {
+                let idx = x / 8u64
+                let shift = (7u64 - (x % 8u64)).to_u8()
+                bits[idx] = bits[idx] | (1u8 << shift)
+            }
+        }
+        out.push_bytes(bits.view_of())
+    }
+    out
+}
+
+priv fn build_win_icon_group(source: art.RgbaImage) -> Result<(Vec<u8>, Vec<Vec<u8>>), EngineFault> {
+    let sides: [u32; 9] = [16u32, 20u32, 24u32, 32u32, 40u32, 48u32, 64u32, 128u32, 256u32]
+    let group = Vec.with_capacity<u8>(6u64 + 14u64 * 9u64)
+    group.push(0u8); group.push(0u8); group.push(1u8); group.push(0u8); group.push(9u8); group.push(0u8)
+    let images = Vec.with_capacity<Vec<u8>>(9u64)
+    for i in 0u64..9u64 {
+        let side = sides[i]
+        let resized = scale_rgba_premul(source, side)
+        let data = if side == 256u32 {
+            art.png_encode_rgba(resized.rgba.view_of(), resized.width, resized.height) catch {
+                e => return .Err(EngineFault.new("encode_failed", "Windows 256px PNG icon encode failed: ${e}"))
+            }
+        } else {
+            build_win_icon_bitmap(resized)
+        }
+        let s_byte: u8 = if side == 256u32 { 0u8 } else { side.to_u8() }
+        group.push(s_byte); group.push(s_byte); group.push(0u8); group.push(0u8)
+        group.push(1u8); group.push(0u8); group.push(32u8); group.push(0u8)
+        pe_put_u32(mut group, data.len().to_u32())
+        pe_put_u16(mut group, (i + 1u64).to_u16())
+        images.push(move data)
+    }
+    .Ok((move group, move images))
+}
+
+pub struct WindowsBrand {
+    pub name: str
+    pub executable: str
+    pub version: str
+    pub company: Option<str>
+    pub copyright: Option<str>
+    pub icon: art.RgbaImage
+}
+
+priv fn build_win_version_info(brand: WindowsBrand) -> Vec<u8> {
+    let nums: [u16; 4] = [0u16, 0u16, 0u16, 0u16]
+    let num_head = match split_once_byte(brand.version, 45u8) { .Some((h, _)) => h, .None => brand.version.clone() }
+    let parts = num_head.split(".")
+    let idx: u64 = 0u64
+    for i in 0u64..parts.len() {
+        if idx >= 4u64 { break }
+        if parse_u16_decimal(parts[i]) is .Some(v) {
+            nums[idx] = v
+            idx += 1u64
+        } else {
+            break
+        }
+    }
+    let high = (nums[0u64].to_u32() << 16u32) | nums[1u64].to_u32()
+    let low = (nums[2u64].to_u32() << 16u32) | nums[3u64].to_u32()
+    let fixed = Vec.with_capacity<u8>(52u64)
+    let fvals: [u32; 13] = [
+        0xfeef_04bdu32, 0x0001_0000u32, high, low, high, low,
+        0x3fu32, 0u32, 0x0004_0004u32, 1u32, 0u32, 0u32, 0u32,
+    ]
+    for i in 0u64..13u64 { pe_put_u32(mut fixed, fvals[i]) }
+
+    let short_name = if brand.name.len() > 200u64 { brand.name[0u64..200u64].clone() } else { brand.name.clone() }
+    let empty_children: [Vec<u8>; 0] = []
+    let str_blocks = Vec.new<Vec<u8>>()
+    if brand.company is .Some(c) {
+        let w = utf8_to_utf16le_nul(c)
+        str_blocks.push(pe_ver_block("CompanyName", w.view_of(), true, empty_children))
+    }
+    let w_desc = utf8_to_utf16le_nul(short_name)
+    str_blocks.push(pe_ver_block("FileDescription", w_desc.view_of(), true, empty_children))
+    let w_fver = utf8_to_utf16le_nul(brand.version)
+    str_blocks.push(pe_ver_block("FileVersion", w_fver.view_of(), true, empty_children))
+    if brand.copyright is .Some(c) {
+        let w = utf8_to_utf16le_nul(c)
+        str_blocks.push(pe_ver_block("LegalCopyright", w.view_of(), true, empty_children))
+    }
+    let w_orig = utf8_to_utf16le_nul(brand.executable)
+    str_blocks.push(pe_ver_block("OriginalFilename", w_orig.view_of(), true, empty_children))
+    let w_prod = utf8_to_utf16le_nul(short_name)
+    str_blocks.push(pe_ver_block("ProductName", w_prod.view_of(), true, empty_children))
+    let w_pver = utf8_to_utf16le_nul(brand.version)
+    str_blocks.push(pe_ver_block("ProductVersion", w_pver.view_of(), true, empty_children))
+
+    let empty_val: [u8; 0] = []
+    let tbl = pe_ver_block("040904B0", empty_val, true, str_blocks.view_of())
+    let tbl_arr: [Vec<u8>; 1] = [move tbl]
+    let sfi = pe_ver_block("StringFileInfo", empty_val, true, tbl_arr)
+
+    let tr_val = Vec.with_capacity<u8>(4u64)
+    pe_put_u32(mut tr_val, 0x04b0_0409u32)
+    let tr = pe_ver_block("Translation", tr_val.view_of(), false, empty_children)
+    let tr_arr: [Vec<u8>; 1] = [move tr]
+    let vfi = pe_ver_block("VarFileInfo", empty_val, true, tr_arr)
+
+    let top_children: [Vec<u8>; 2] = [move sfi, move vfi]
+    pe_ver_block("VS_VERSION_INFO", fixed.view_of(), false, top_children)
+}
+
+/// Appends a branded PE32+ `.rsrc` section containing 9 `RT_ICON`s (16..256px, 256 as PNG),
+/// `RT_GROUP_ICON`, UTF-16LE `VS_VERSION_INFO`, and `SegmentHeap` `RT_MANIFEST`, renaming any
+/// pre-existing `.rsrc` to `.oldrsrc` without touching code or data (`desktop/windows.rs::branded` 1:1).
+pub fn brand_windows_pe(player: [u8], brand: WindowsBrand) -> Result<Vec<u8>, EngineFault> {
+    let hdr = read_pe_header(player)?
+    let (cert_addr, cert_sz) = pe_directory(hdr, player, PE_DIR_CERTIFICATES)
+    if cert_addr != 0u32 || cert_sz != 0u32 {
+        return .Err(EngineFault.new("invalid_player", "the Windows player is signed, and adding the game's icon would break the signature. Use an unsigned player and sign the exported program"))
+    }
+    let existing = read_existing_pe_resources(hdr, player)?
+    let leaves = Vec.new<PeResLeaf>()
+    let has_manifest = false
+    for i in 0u64..existing.len() {
+        let lf = existing[i]
+        if !lf.kind.is_name && (lf.kind.number == PE_RT_ICON || lf.kind.number == PE_RT_GROUP_ICON || lf.kind.number == PE_RT_VERSION) {
+            continue
+        }
+        if !lf.kind.is_name && lf.kind.number == PE_RT_MANIFEST { has_manifest = true }
+        let dcopy = Vec.with_capacity<u8>(lf.data.len())
+        dcopy.push_bytes(lf.data.view_of())
+        leaves.push(PeResLeaf {
+            kind: lf.kind.clone_id()
+            name: lf.name.clone_id()
+            lang: lf.lang
+            data: move dcopy
+        })
+    }
+
+    let (group, images) = build_win_icon_group(brand.icon)?
+    for i in 0u64..images.len() {
+        let dcopy = Vec.with_capacity<u8>(images[i].len())
+        dcopy.push_bytes(images[i].view_of())
+        leaves.push(PeResLeaf {
+            kind: PeResId.num(PE_RT_ICON)
+            name: PeResId.num((i + 1u64).to_u32())
+            lang: PE_LANG_ENGLISH
+            data: move dcopy
+        })
+    }
+    leaves.push(PeResLeaf {
+        kind: PeResId.num(PE_RT_GROUP_ICON)
+        name: PeResId.num(1u32)
+        lang: PE_LANG_ENGLISH
+        data: move group
+    })
+    leaves.push(PeResLeaf {
+        kind: PeResId.num(PE_RT_VERSION)
+        name: PeResId.num(1u32)
+        lang: PE_LANG_ENGLISH
+        data: build_win_version_info(brand)
+    })
+    if !has_manifest {
+        leaves.push(PeResLeaf {
+            kind: PeResId.num(PE_RT_MANIFEST)
+            name: PeResId.num(1u32)
+            lang: PE_LANG_ENGLISH
+            data: std.bytes.of_str(WINDOWS_PLAYER_MANIFEST_XML)
+        })
+    }
+
+    // Find end of virtual memory image and verify room for one more 40-byte section header
+    let row = hdr.table + 40u64 * hdr.sections
+    let .Some(soh) = pe_u32(player, hdr.optional + 60u64) else {
+        return .Err(EngineFault.new("invalid_player", "damaged Windows PE header"))
+    }
+    let first = soh.to_u64()
+    let end_va: u32 = 0u32
+    for i in 0u64..hdr.sections {
+        let at = hdr.table + 40u64 * i
+        let vsize = pe_u32(player, at + 8u64) ?? 0u32
+        let vaddr = pe_u32(player, at + 12u64) ?? 0u32
+        let rsize = pe_u32(player, at + 16u64) ?? 0u32
+        let rptr = pe_u32(player, at + 20u64) ?? 0u32
+        let span = if vsize == 0u32 { rsize } else { vsize }
+        let sec_end = vaddr + span
+        if sec_end > end_va { end_va = sec_end }
+        if rptr != 0u32 && rptr.to_u64() < first { first = rptr.to_u64() }
+    }
+    if row + 40u64 > first {
+        return .Err(EngineFault.new("invalid_player", "the Windows player's header has no room for a resource section"))
+    }
+    for j in 0u64..40u64 {
+        if player[row + j] != 0u8 {
+            return .Err(EngineFault.new("invalid_player", "the Windows player's header has no room for a resource section"))
+        }
+    }
+
+    let rsrc_va = align_up_u32(end_va, hdr.section_align)
+    let body = encode_pe_rsrc_section(mut leaves, rsrc_va)
+
+    let out = Vec.with_capacity<u8>(player.len() + body.len() + hdr.file_align.to_u64() * 2u64)
+    out.push_bytes(player)
+    pe_pad(mut out, hdr.file_align.to_u64())
+    let from = out.len().to_u32()
+    out.push_bytes(body.view_of())
+    pe_pad(mut out, hdr.file_align.to_u64())
+    let stored = out.len().to_u32() - from
+
+    // Rename any existing `.rsrc\0\0\0` section to `.oldrsrc`
+    for i in 0u64..hdr.sections {
+        let at = hdr.table + 40u64 * i
+        if out[at] == 46u8 && out[at + 1u64] == 114u8 && out[at + 2u64] == 115u8 && out[at + 3u64] == 114u8
+            && out[at + 4u64] == 99u8 && out[at + 5u64] == 0u8 && out[at + 6u64] == 0u8 && out[at + 7u64] == 0u8
+        {
+            let old_name: [u8] = ".oldrsrc"
+            for k in 0u64..8u64 { out[at + k] = old_name[k] }
+        }
+    }
+    let new_name: [u8] = ".rsrc"
+    for k in 0u64..5u64 { out[row + k] = new_name[k] }
+    pe_set_u32(mut out, row + 8u64, body.len().to_u32())
+    pe_set_u32(mut out, row + 12u64, rsrc_va)
+    pe_set_u32(mut out, row + 16u64, stored)
+    pe_set_u32(mut out, row + 20u64, from)
+    pe_set_u32(mut out, row + 36u64, 0x4000_0040u32) // IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ
+
+    let prev_init = pe_u32(player, hdr.optional + 8u64) ?? 0u32
+    pe_set_u32(mut out, hdr.optional + 8u64, prev_init + stored)
+    pe_set_u32(mut out, hdr.optional + 56u64, align_up_u32(rsrc_va + body.len().to_u32(), hdr.section_align))
+    pe_set_u32(mut out, hdr.optional + 64u64, 0u32) // CheckSum = 0
+    pe_set_u32(mut out, hdr.optional + 112u64 + 8u64 * PE_DIR_RESOURCES, rsrc_va)
+    pe_set_u32(mut out, hdr.optional + 116u64 + 8u64 * PE_DIR_RESOURCES, body.len().to_u32())
+    pe_set_u16(mut out, hdr.optional - 18u64, (hdr.sections + 1u64).to_u16())
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Verified Desktop Player Discovery & Receipt Verification (`desktop.rs::find_in`, `open`)
+// ---------------------------------------------------------------------------
+
+pub struct VerifiedDesktopPlayer {
+    pub target: DesktopTarget
+    pub bytes: Vec<u8>
+    pub notices: Vec<u8>
+    pub extras: Vec<(str, Vec<u8>)>
+    pub warnings: Vec<str>
+}
+
+priv fn may_distribute_shader_compiler(engine_home: str, sha256: str) -> bool needs { std.sys.Fs } {
+    let txt = std.sys.Fs.read_text("${engine_home}/licenses/shader-compiler.json") catch { _ => return false }
+    let Ok(v) = parse_json_obj(txt) else { return false }
+    if v.get_view("files") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if j_opt_str(items[i], "sha256") == .Some(sha256.clone()) && j_opt_bool(items[i], "distribute", false) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// A macOS game carries only the SDL and TLS libraries named in its
+/// verified player receipt. Neither project files nor a directory listing
+/// can add executable code to this set.
+priv fn desktop_dylib_name(name: str) -> bool {
+    let parts = name.split(".")
+    if parts.len() < 2u64 || parts[parts.len() - 1u64] != "dylib" { return false }
+    if parts[0u64] != "libSDL3" && parts[0u64] != "libssl" && parts[0u64] != "libcrypto" { return false }
+    for i in 1u64..(parts.len() - 1u64) {
+        let number: [u8] = parts[i]
+        if number.len() == 0u64 || number.len() > 8u64 { return false }
+        for digit in number { if digit < 48u8 || digit > 57u8 { return false } }
+    }
+    true
+}
+
+priv fn open_verified_player(
+    engine_home: str,
+    path: str,
+    move bytes: Vec<u8>,
+    target: DesktopTarget,
+) -> Result<VerifiedDesktopPlayer, EngineFault> needs { std.sys.Fs } {
+    match identify_binary(bytes.view_of()) {
+        .Some((found, false)) => {
+            if found != target {
+                return .Err(EngineFault.new("target_mismatch", "'${path}' is a ${found.label()} program, not ${target.label()}"))
+            }
+        }
+        _ => return .Err(EngineFault.new("invalid_player", "'${path}' is not a ${target.label()} program"))
+    }
+    let held = scan_authoring_markers(bytes.view_of())
+    if !held.is_clean() {
+        return .Err(EngineFault.new("authoring_leak", "'${path}' is an authoring player, which no game ships with"))
+    }
+
+    let folder = match rsplit_once_byte(path, 47u8) { .Some((dir, _)) => dir, .None => "." }
+    let receipt_path = "${folder}/psychoengine-player.json"
+    let receipt_txt = std.sys.Fs.read_text(receipt_path) catch {
+        _ => return .Err(EngineFault.new("invalid_player", "'${path}' has no build receipt, so its version is unknown"))
+    }
+    let receipt = match parse_json_obj(receipt_txt) {
+        .Ok(v) => move v
+        .Err(_) => return .Err(EngineFault.new("invalid_player", "'${path}' has a damaged build receipt"))
+    }
+    let schema = match receipt.get_view("schema") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    let r_target = j_opt_str(receipt, "target") ?? "unknown"
+    if schema != 1u64 || r_target != target.label() {
+        return .Err(EngineFault.new("invalid_player", "the receipt '${receipt_path}' is not for a ${target.label()} player"))
+    }
+    let r_ver = j_opt_str(receipt, "version") ?? "unknown"
+    if r_ver != ENGINE_VERSION {
+        return .Err(EngineFault.new("invalid_player", "'${path}' is from PsychoEngine ${r_ver}, and this is ${ENGINE_VERSION}"))
+    }
+    let r_sha = j_opt_str(receipt, "sha256") ?? ""
+    if r_sha != pe_codec.sha256(bytes.view_of()) {
+        return .Err(EngineFault.new("invalid_player", "'${path}' differs from its build receipt"))
+    }
+    let notices_path = "${folder}/${NATIVE_NOTICES_FILENAME}"
+    let notices = std.sys.Fs.read(notices_path) catch {
+        _ => return .Err(EngineFault.new("invalid_player", "missing ${NATIVE_NOTICES_FILENAME} beside '${path}'"))
+    }
+    let r_nsha = j_opt_str(receipt, "noticesSha256") ?? ""
+    if r_nsha != pe_codec.sha256(notices.view_of()) {
+        return .Err(EngineFault.new("invalid_player", "${NATIVE_NOTICES_FILENAME} beside '${path}' belongs to another build"))
+    }
+
+    let warnings = Vec.new<str>()
+    let extras = Vec.new<(str, Vec<u8>)>()
+    if target.os == .Macos && receipt.get_view("dylibs") is .Some(deps) {
+        let .Object { keys, values } = deps else {
+            return .Err(EngineFault.new("invalid_player", "invalid macOS runtime library list"))
+        }
+        if keys.len() > 3u64 { return .Err(EngineFault.new("invalid_player", "unexpected macOS runtime library count")) }
+        for i in 0u64..keys.len() {
+            let name = keys[i]
+            if !desktop_dylib_name(name) { return .Err(EngineFault.new("invalid_player", "unapproved macOS player library")) }
+            let dep = "${folder}/${name}"
+            let info = std.sys.Fs.lstat(dep) catch {
+                _ => return .Err(EngineFault.new("invalid_player", "missing macOS player library '${name}'"))
+            }
+            if !(info.kind is .File) || info.len == 0u64 || info.len > 64u64 * 1024u64 * 1024u64 {
+                return .Err(EngineFault.new("invalid_player", "invalid macOS player library '${name}'"))
+            }
+            let payload = std.sys.Fs.read(dep) catch {
+                _ => return .Err(EngineFault.new("invalid_player", "cannot read macOS player library '${name}'"))
+            }
+            if payload.len() != info.len || values[i].as_str() != .Some(pe_codec.sha256(payload.view_of())) {
+                return .Err(EngineFault.new("invalid_player", "'${name}' differs from the player build receipt"))
+            }
+            extras.push((name.clone(), move payload))
+        }
+    }
+    if target.os == .Windows {
+        if pe_subsystem(bytes.view_of()) != .Some(WINDOWS_SUBSYSTEM_GUI) {
+            return .Err(EngineFault.new("invalid_player", "'${path}' would open a console window beside the game"))
+        }
+        let dxc_names: [str; 2] = ["dxcompiler.dll", "dxil.dll"]
+        let has_dxc = false
+        let all_cleared = true
+        for i in 0u64..2u64 {
+            let dname = dxc_names[i]
+            let dpath = "${folder}/${dname}"
+            if (try std.sys.Fs.read(dpath)) is .Ok(ddata) {
+                match identify_binary(ddata.view_of()) {
+                    .Some((dt, true)) => {
+                        if dt != target {
+                            return .Err(EngineFault.new("invalid_player", "'${dpath}' is not a ${target.label()} library"))
+                        }
+                    }
+                    _ => return .Err(EngineFault.new("invalid_player", "'${dpath}' is not a ${target.label()} library"))
+                }
+                if dname == "dxcompiler.dll" { has_dxc = true }
+                if !may_distribute_shader_compiler(engine_home, pe_codec.sha256(ddata.view_of())) {
+                    all_cleared = false
+                }
+                extras.push((dname.clone(), move ddata))
+            }
+        }
+        if !has_dxc {
+            warnings.push("dxcompiler.dll is not beside the player, so a 3D game needs a Vulkan driver, which current NVIDIA, AMD and Intel drivers include. See Direct3D 12 in docs/native-player.md")
+        } else if !all_cleared {
+            warnings.push(NOT_CLEARED_DXC_WARNING.clone())
+        }
+    }
+
+    .Ok(VerifiedDesktopPlayer {
+        target
+        bytes: move bytes
+        notices: move notices
+        extras: move extras
+        warnings: move warnings
+    })
+}
+
+/// Discovers and verifies the shipping desktop player binary + receipt + notices (`desktop.rs::find_in`).
+pub fn find_verified_desktop_player(
+    engine_home: str,
+    wanted: Option<DesktopTarget>,
+    override_path: Option<str>,
+) -> Result<VerifiedDesktopPlayer, EngineFault> needs { std.sys.Env, std.sys.Fs } {
+    let named: Option<str> = match override_path {
+        .Some(p) => if !p.trim().is_empty() { .Some(p.clone()) } else { .None }
+        .None => match std.sys.Env.var("ENGINE_NATIVE_PLAYER") {
+            .Some(v) => if !v.trim().is_empty() { .Some(v) } else { .None }
+            .None => .None
+        }
+    }
+    let other_msg = ""
+    if named is .Some(npath) {
+        let raw = std.sys.Fs.read(npath) catch {
+            _ => return .Err(EngineFault.new("missing_player", "cannot read the player in ENGINE_NATIVE_PLAYER '${npath}'"))
+        }
+        let .Some((detected, _)) = identify_binary(raw.view_of()) else {
+            return .Err(EngineFault.new("invalid_player", "ENGINE_NATIVE_PLAYER is not a desktop program: '${npath}'"))
+        }
+        let matches_wanted = match wanted { .Some(w) => w == detected, .None => true }
+        if matches_wanted {
+            return open_verified_player(engine_home, npath, move raw, detected)
+        }
+        other_msg = " ENGINE_NATIVE_PLAYER is a ${detected.label()} program."
+    }
+    let target = match wanted { .Some(w) => w, .None => DesktopTarget.host() }
+    let folder = target.player_folder(engine_home)
+    let path = "${folder}/${target.player_filename()}"
+    let raw = std.sys.Fs.read(path) catch {
+        _ => return .Err(EngineFault.new("missing_player", "no ${target.label()} player at '${path}'.${other_msg}"))
+    }
+    open_verified_player(engine_home, path, move raw, target)
+}
+
+// ---------------------------------------------------------------------------
+// Full Desktop Export (`pack.rs::export_native` 1:1) & Desktop ZIP (`desktop/archive.rs` 1:1)
+// ---------------------------------------------------------------------------
+
+pub struct NativeExportOptions {
+    pub project_dir: str
+    pub output_dir: str
+    pub target: Option<DesktopTarget>
+    pub engine_home: Option<str>
+    pub player_override: Option<str>
+    pub icon_rel: Option<str>
+    pub app_bundle: bool
+    pub zip_output: Option<str>
+}
+
+pub fn NativeExportOptions.defaults(project_dir: str, output_dir: str) -> NativeExportOptions {
+    NativeExportOptions {
+        project_dir: project_dir.clone()
+        output_dir: output_dir.clone()
+        target: .None
+        engine_home: .None
+        player_override: .None
+        icon_rel: .None
+        app_bundle: false
+        zip_output: .None
+    }
+}
+
+pub struct NativeExportReport {
+    pub build_id: str
+    pub project_id: str
+    pub path: str
+    pub executable: str
+    pub app: Option<str>
+    pub target: str
+    pub manifest_sha256: str
+    pub player_sha256: str
+    pub game_library: Option<(str,str)> = .None
+    pub file_count: u64
+    pub icon: str
+    pub version: Option<str>
+    pub shader_compiler: pe_codec.SortedMap<str>
+    pub warnings: Vec<str>
+    pub zip_report_json: Option<str>
+}
+
+pub fn NativeExportReport.to_json(r: NativeExportReport) -> str {
+    let jb = JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"build\":"); jb.push_str(r.build_id)
+    jb.push_raw(",\"project\":"); jb.push_str(r.project_id)
+    jb.push_raw(",\"path\":"); jb.push_str(r.path)
+    jb.push_raw(",\"executable\":"); jb.push_str(r.executable)
+    jb.push_raw(",\"target\":"); jb.push_str(r.target)
+    jb.push_raw(",\"manifestSha256\":"); jb.push_str(r.manifest_sha256)
+    jb.push_raw(",\"playerSha256\":"); jb.push_str(r.player_sha256)
+    if r.game_library is .Some((file,digest)) {
+        jb.push_raw(",\"gameLibrary\":{\"file\":"); jb.push_str(file)
+        jb.push_raw(",\"sha256\":"); jb.push_str(digest); jb.push_byte(125u8)
+    }
+    jb.push_raw(",\"files\":"); jb.push_u64(r.file_count)
+    jb.push_raw(",\"icon\":"); jb.push_str(r.icon)
+    if r.version is .Some(v) {
+        jb.push_raw(",\"version\":"); jb.push_str(v)
+    }
+    if r.app is .Some(a) {
+        jb.push_raw(",\"app\":"); jb.push_str(a)
+    }
+    if r.shader_compiler.len() > 0u64 {
+        jb.push_raw(",\"shaderCompiler\":{")
+        for i in 0u64..r.shader_compiler.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            if r.shader_compiler.key_at(i) is .Some(k) && r.shader_compiler.val_at_view(i) is .Some(v) {
+                jb.push_str(k.to_owned()); jb.push_byte(58u8); jb.push_str(v.to_owned())
+            }
+        }
+        jb.push_byte(125u8)
+    }
+    if !r.warnings.is_empty() {
+        jb.push_raw(",\"warnings\":"); jb.push_str_list(r.warnings.view_of())
+    }
+    if r.zip_report_json is .Some(zr) {
+        jb.push_raw(",\"zip\":"); jb.push_raw(zr)
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn mark_unix_executable(path: str) needs { std.sys.Process } {
+    if std.os.target_os() == 2u8 { return }
+    let cmd = std.sys.command("/bin/chmod")
+    std.sys.arg(mut cmd, "+x")
+    std.sys.arg(mut cmd, path)
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
+priv fn seal_macos_app_bundle(app_path: str) -> Option<str> needs { std.sys.Process } {
+    if std.os.target_os() != 1u8 {
+        return .Some("the application bundle is not sealed. macOS can call a downloaded copy damaged until you sign it. Reason: only a Mac can do that")
+    }
+    let cmd = std.sys.command("/usr/bin/codesign")
+    std.sys.arg(mut cmd, "--force")
+    std.sys.arg(mut cmd, "--sign")
+    std.sys.arg(mut cmd, "-")
+    std.sys.arg(mut cmd, app_path)
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => {
+            if out.status is std.sys.Exit.Code { code: 0u8 } {
+                .None
+            } else {
+                .Some("the application bundle is not sealed. macOS can call a downloaded copy damaged until you sign it. Reason: ${out.stderr.trim()}")
+            }
+        }
+        .Err(_) => .Some("the application bundle is not sealed. macOS can call a downloaded copy damaged until you sign it. Reason: codesign unavailable")
+    }
+}
+
+priv fn load_default_seal_image(engine_home: str) -> art.RgbaImage needs { std.sys.Fs } {
+    if (try std.sys.Fs.read("${engine_home}/assets/favicons/icon-512.png")) is .Ok(raw) {
+        if decode_and_square_icon(raw.view_of()) is .Ok(img) {
+            return move img
+        }
+    }
+    build_default_seal_icon()
+}
+
+priv fn read_world_game_header(world_bytes: [u8]) -> Result<std.json.Value, EngineFault> {
+    let txt = std.text.from_utf8_lossy(world_bytes)
+    let wv = parse_json_obj(txt)?
+    // Support both played_json `{"files":{"game.json":"..."}}` and direct `{"game":{...}}`
+    if wv.get_view("game") is .Some(gv) {
+        if gv is .Object { .. } { return .Ok(gv.to_owned()) }
+    }
+    if wv.get_view("files") is .Some(fv) {
+        if j_opt_str(fv, "game.json") is .Some(gt) {
+            return parse_json_obj(gt)
+        }
+    }
+    .Ok(empty_object())
+}
+
+priv fn load_and_validate_native_icon(
+    project_dir: str,
+    icon_rel: Option<str>,
+    release: ReleaseDetails,
+) -> Result<Option<art.RgbaImage>, EngineFault> needs { std.sys.Fs } {
+    let icon_spec: Option<(str, str)> = match icon_rel {
+        .Some(p) => .Some((p.clone(), ""))
+        .None => match release.icon {
+            .Some(p) => .Some((p.clone(), " from game.release.icon"))
+            .None => .None
+        }
+    }
+    match icon_spec {
+        .Some((ipath, from_msg)) => {
+            let full_icon = resolve_project_path(project_dir, ipath)?
+            let raw_icon = std.sys.Fs.read(full_icon) catch {
+                _ => return .Err(EngineFault.new("invalid_icon", "cannot read the icon ${ipath}${from_msg}"))
+            }
+            let sq = match decode_and_square_icon(raw_icon.view_of()) {
+                .Ok(s) => move s
+                .Err(f) => return .Err(EngineFault.new("invalid_icon", "cannot use the icon ${ipath}${from_msg}: ${f.message}"))
+            }
+            .Ok(.Some(move sq))
+        }
+        .None => .Ok(.None)
+    }
+}
+
+priv fn export_native_from_web_dir_into(
+    web_dir: str,
+    write_dir: str,
+    report_dir: str,
+    project_dir: str,
+    engine_home: str,
+    player: VerifiedDesktopPlayer,
+    icon_rel: Option<str>,
+    app_bundle: bool,
+) -> Result<NativeExportReport, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
+    let top_bytes = std.sys.Fs.read("${web_dir}/manifest.json") catch {
+        _ => return .Err(EngineFault.new("io_error", "missing '${web_dir}/manifest.json'"))
+    }
+    let source_sha = pe_codec.sha256(top_bytes.view_of())
+    let top = parse_json_obj(std.text.from_utf8_lossy(top_bytes.view_of()))?
+    let build_id = j_req_str(top, "build")?
+    let app_dir = "app-${build_id}"
+    let sealed_txt = std.sys.Fs.read_text("${web_dir}/${app_dir}/manifest.json") catch {
+        _ => return .Err(EngineFault.new("io_error", "missing '${web_dir}/${app_dir}/manifest.json'"))
+    }
+    let sealed = parse_json_obj(sealed_txt)?
+    let sealed_files = match sealed.get_view("files") {
+        .Some(fv) => fv
+        .None => return .Err(EngineFault.new("invalid_manifest", "missing files in sealed manifest"))
+    }
+    if sealed_files.get_view("interface.pui") is .None {
+        return .Err(EngineFault.new("invalid_request", "a native export needs a game with an engine interface. The arcade page shell exists only in the browser"))
+    }
+    let project_id = check_id(j_req_str(sealed, "project")?)?
+    let target = player.target
+    if app_bundle && target.os != .Macos {
+        return .Err(EngineFault.new("invalid_request", "an application bundle is for macOS. Export ${target.label()} without app"))
+    }
+    if std.os.target_os() == 2u8 && target.os != .Windows {
+        return .Err(EngineFault.new("invalid_request", "a ${target.label()} export needs file permissions that Windows does not keep. Export it on macOS or Linux"))
+    }
+
+    let world_item: Option<std.json.Value> = match sealed_files.get_view("world.json") {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+    let world_bytes = read_logical_export_file("${web_dir}/${app_dir}", "world.json", world_item)?
+    let game_obj = read_world_game_header(world_bytes.view_of())?
+    let release_val: Option<std.json.Value> = match game_obj.get_view("release") {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+    let release = parse_and_validate_release(release_val)?
+
+    // Validate Windows filenames before creating destination directories
+    let native_names = Vec.new<str>()
+    match sealed_files {
+        .Object { keys, .. } => {
+            for i in 0u64..keys.len() {
+                if !is_browser_only_file(keys[i]) { native_names.push(keys[i].clone()) }
+            }
+        }
+        _ => return .Err(EngineFault.new("invalid_manifest", "missing files object"))
+    }
+    if target.os == .Windows {
+        check_windows_export_names(native_names.view_of())?
+    }
+
+    // Load & validate optional game icon (CLI/request icon overrides `game.release.icon`)
+    let game_icon = load_and_validate_native_icon(project_dir, icon_rel, release)?
+
+    let executable = target.executable_name(project_id)
+    let bundle_contents: Option<str> = if app_bundle { .Some("${write_dir}/${project_id}.app/Contents") } else { .None }
+    let (content_dir, programs_dir) = match bundle_contents {
+        .Some(bc) => ("${bc}/Resources/content", "${bc}/MacOS")
+        .None => ("${write_dir}/content", write_dir.clone())
+    }
+    std.sys.Fs.make_dir_all(programs_dir) catch {
+        _ => return .Err(EngineFault.new("io_error", "cannot create '${programs_dir}'"))
+    }
+    std.sys.Fs.make_dir_all(content_dir) catch {
+        _ => return .Err(EngineFault.new("io_error", "cannot create '${content_dir}'"))
+    }
+
+    // Copy & SHA-256 verify every non-browser game file into content/
+    let manifest_entries = pe_codec.SortedMap.new<str>()
+    let has_world = false
+    let has_orders = false
+
+    match sealed_files {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let name = keys[i]
+                if is_browser_only_file(name) { continue }
+                let item = values[i]
+                let is_only = match item.get_view("brotli") {
+                    .Some(bv) => bv.get_view("only") is .Some(ov) && ov.as_u64() == .Some(1u64)
+                    .None => false
+                }
+                let src_rel = if is_only { "${name}.br" } else { name.clone() }
+                let src_full = resolve_project_path("${web_dir}/${app_dir}", src_rel)?
+                let data = std.sys.Fs.read(src_full) catch {
+                    _ => return .Err(EngineFault.new("io_error", "missing sealed file '${src_rel}'"))
+                }
+                let expected_sha = if is_only {
+                    match item.get_view("brotli") {
+                        .Some(bv) => j_req_str(bv, "sha256")?
+                        .None => return .Err(EngineFault.new("invalid_manifest", "missing brotli sha256 for '${name}'"))
+                    }
+                } else {
+                    j_req_str(item, "sha256")?
+                }
+                if pe_codec.sha256(data.view_of()) != expected_sha {
+                    return .Err(EngineFault.new("verify_failed", "sealed '${name}' differs from the build"))
+                }
+                write_export_file_disk(content_dir, src_rel, data.view_of())?
+
+                let raw_sha = j_req_str(item, "sha256")?
+                let raw_bytes = j_opt_u64(item, "bytes", data.len())?
+                let mime = j_opt_str(item, "type") ?? mime_for_path(name)
+                let eb = JsonOut.with_capacity(192u64)
+                eb.push_raw("{\"path\":"); eb.push_str(name)
+                eb.push_raw(",\"sha256\":"); eb.push_str(raw_sha)
+                eb.push_raw(",\"bytes\":"); eb.push_u64(raw_bytes)
+                eb.push_raw(",\"type\":"); eb.push_str(mime)
+                if is_only {
+                    if item.get_view("brotli") is .Some(bv) {
+                        eb.push_raw(",\"brotli\":"); eb.push_raw(std.json.encode<std.json.Value>(bv))
+                    }
+                }
+                eb.push_byte(125u8)
+                let _ = manifest_entries.insert(name.clone(), eb.into_str())
+                if name == "world.json" { has_world = true }
+                if name == "orders.venom" || name == "orders.psbc" { has_orders = true }
+            }
+        }
+        _ => {}
+    }
+    if !has_world || !has_orders {
+        return .Err(EngineFault.new("invalid_manifest", "the build has no simulation (missing world.json or orders.venom)"))
+    }
+
+    let warnings = Vec.new<str>()
+    for i in 0u64..player.warnings.len() { warnings.push(player.warnings[i].clone()) }
+
+    let has_game_icon = false
+    if game_icon is .Some(gi) {
+        has_game_icon = true
+        if manifest_entries.contains(NATIVE_ICON_PATH) {
+            return .Err(EngineFault.new("invalid_request", "the build already has a file named ${NATIVE_ICON_PATH}"))
+        }
+        if gi.width < 256u32 {
+            warnings.push("the icon is ${gi.width} pixels wide, so it looks blurred where Windows and macOS show it large. Use a square of 1024 pixels")
+        }
+        let png = art.png_encode_rgba(gi.rgba.view_of(), gi.width, gi.height) catch {
+            e => return .Err(EngineFault.new("encode_failed", "failed to encode desktop icon PNG: ${e}"))
+        }
+        write_export_file_disk(content_dir, NATIVE_ICON_PATH, png.view_of())?
+        let eb = JsonOut.with_capacity(160u64)
+        eb.push_raw("{\"path\":"); eb.push_str(NATIVE_ICON_PATH)
+        eb.push_raw(",\"sha256\":"); eb.push_str(pe_codec.sha256(png.view_of()))
+        eb.push_raw(",\"bytes\":"); eb.push_u64(png.len())
+        eb.push_raw(",\"type\":\"image/png\"}")
+        let _ = manifest_entries.insert(NATIVE_ICON_PATH.clone(), eb.into_str())
+    }
+
+    // Build `content/manifest.json` (`kind: "local-native"`)
+    let nm = JsonOut.with_capacity(4096u64)
+    nm.push_raw("{\"kind\":\"local-native\",\"schema\":1,\"source\":")
+    nm.push_str(source_sha)
+    if has_game_icon {
+        nm.push_raw(",\"icon\":"); nm.push_str(NATIVE_ICON_PATH)
+    }
+    let copy_keys: [str; 10] = [
+        "build", "project", "version", "renderer", "presentation",
+        "entities", "gameplay", "scene", "target", "audioLimits",
+    ]
+    for ci in 0u64..copy_keys.len() {
+        let ck = copy_keys[ci]
+        if sealed.get_view(ck) is .Some(cv) {
+            if !(cv is .Null) {
+                nm.push_byte(44u8)
+                nm.push_str(ck)
+                nm.push_byte(58u8)
+                nm.push_raw(std.json.encode<std.json.Value>(cv))
+            }
+        }
+    }
+    nm.push_raw(",\"files\":{")
+    for i in 0u64..manifest_entries.len() {
+        if i > 0u64 { nm.push_byte(44u8) }
+        if manifest_entries.key_at(i) is .Some(mk) && manifest_entries.val_at_view(i) is .Some(mv) {
+            nm.push_str(mk.to_owned())
+            nm.push_byte(58u8)
+            nm.push_raw(mv.to_owned())
+        }
+    }
+    nm.push_raw("}}")
+    let native_manifest_bytes = std.bytes.of_str(nm.into_str())
+    let native_manifest_sha = pe_codec.sha256(native_manifest_bytes.view_of())
+    write_export_file_disk(content_dir, "manifest.json", native_manifest_bytes.view_of())?
+
+    // Brand Windows PE32+ executable or copy Mach-O / ELF directly
+    let game_name = match j_opt_str(game_obj, "name") {
+        .Some(n) => if !n.trim().is_empty() { n } else { project_id.clone() }
+        .None => project_id.clone()
+    }
+    let eff_version = match release.version {
+        .Some(v) => v.clone()
+        .None => j_opt_str(sealed, "version") ?? ENGINE_VERSION
+    }
+    let brand_icon = match game_icon {
+        .Some(gi) => move gi
+        .None => load_default_seal_image(engine_home)
+    }
+    let final_program = if target.os == .Windows {
+        let icon_copy_rgba = Vec.with_capacity<u8>(brand_icon.rgba.len())
+        icon_copy_rgba.push_bytes(brand_icon.rgba.view_of())
+        let b = WindowsBrand {
+            name: game_name.clone()
+            executable: executable.clone()
+            version: eff_version.clone()
+            company: release.company.clone()
+            copyright: release.copyright.clone()
+            icon: art.RgbaImage { width: brand_icon.width, height: brand_icon.height, rgba: move icon_copy_rgba }
+        }
+        brand_windows_pe(player.bytes.view_of(), b)?
+    } else {
+        let c = Vec.with_capacity<u8>(player.bytes.len())
+        c.push_bytes(player.bytes.view_of())
+        move c
+    }
+
+    // Bind the guest before sealing the final executable. Explicit build
+    // exports use this exact same path and the archived world, never HEAD.
+    let game_library = bind_exported_game(
+        mut final_program.view_of_mut(), target, programs_dir, world_bytes.view_of(),
+        sealed_files.get_view("scripts/game.wasm") is .Some(_),
+    )?
+    let exe_disk_path = "${programs_dir}/${executable}"
+    std.sys.Fs.write(exe_disk_path, final_program) catch {
+        _ => return .Err(EngineFault.new("io_error", "cannot write desktop executable '${exe_disk_path}'"))
+    }
+    mark_unix_executable(exe_disk_path)
+
+    let sc_map = pe_codec.SortedMap.new<str>()
+    for i in 0u64..player.extras.len() {
+        let (ename, edata) = player.extras[i]
+        let ebuf = Vec.with_capacity<u8>(edata.len())
+        ebuf.push_bytes(edata.view_of())
+        std.sys.Fs.write("${programs_dir}/${ename}", ebuf) catch {
+            _ => return .Err(EngineFault.new("io_error", "cannot write extra '${ename}'"))
+        }
+        let _ = sc_map.insert(ename.clone(), pe_codec.sha256(edata.view_of()))
+    }
+    let nbuf = Vec.with_capacity<u8>(player.notices.len())
+    nbuf.push_bytes(player.notices.view_of())
+    std.sys.Fs.write("${write_dir}/${NOTICES_FILENAME}", nbuf) catch {
+        _ => return .Err(EngineFault.new("io_error", "cannot write ${NOTICES_FILENAME}"))
+    }
+
+    let player_sha = pe_codec.sha256(final_program.view_of())
+    if game_library is .Some(_) && target.os == .Macos {
+        if seal_macos_app_bundle(exe_disk_path) is .Some(why) {
+            return .Err(EngineFault.new("verify_failed","Cannot sign the bound macOS program: ${why}"))
+        }
+        let signed = std.sys.Fs.read(exe_disk_path) catch {
+            _ => return .Err(EngineFault.new("io_error","Cannot read the signed native program"))
+        }
+        player_sha = pe_codec.sha256(signed.view_of())
+    }
+    let reported_exe = "${report_dir}/${executable}"
+    let reported_app: Option<str> = .None
+
+    if bundle_contents is .Some(bc) {
+        let icns_bytes = build_macos_icns(brand_icon)?
+        write_export_file_disk(bc, "Resources/icon.icns", icns_bytes.view_of())?
+        write_export_file_disk(bc, "Resources/${NOTICES_FILENAME}", player.notices.view_of())?
+        let plist_str = build_macos_info_plist(game_name, project_id, executable, eff_version, release.copyright)
+        write_export_file_disk(bc, "Info.plist", std.bytes.of_str(plist_str).view_of())?
+        let app_disk_path = "${write_dir}/${project_id}.app"
+        reported_app = .Some("${report_dir}/${project_id}.app")
+        reported_exe = "${report_dir}/${project_id}.app/Contents/MacOS/${executable}"
+        if seal_macos_app_bundle(app_disk_path) is .Some(w) { warnings.push(w) }
+        if (try std.sys.Fs.read(exe_disk_path)) is .Ok(sealed_exe) {
+            player_sha = pe_codec.sha256(sealed_exe.view_of())
+        }
+    }
+
+    if target.os == .Windows && reported_exe.len() >= 260u64 {
+        warnings.push("the path of the program has ${reported_exe.len()} characters, and Windows starts none from 260 on. Move the folder of the game before you start it")
+    }
+
+    .Ok(NativeExportReport {
+        build_id
+        project_id
+        path: report_dir.clone()
+        executable: reported_exe
+        app: move reported_app
+        target: target.label()
+        manifest_sha256: native_manifest_sha
+        player_sha256: player_sha
+        game_library
+        file_count: manifest_entries.len()
+        icon: if has_game_icon { "game" } else { "default" }
+        version: release.version
+        shader_compiler: move sc_map
+        warnings: move warnings
+        zip_report_json: .None
+    })
+}
+
+/// Copies a sealed web build's non-browser game files beside a verified desktop player and writes
+/// `content/manifest.json` (`kind: "local-native"`), `THIRD-PARTY-NOTICES.txt`, optional game icon,
+/// Windows PE32+ `.rsrc` branding, or macOS `<id>.app` bundle (`pack.rs::export_native` 1:1).
+pub fn export_native_from_web_dir(
+    web_dir: str,
+    dest_dir: str,
+    project_dir: str,
+    engine_home: str,
+    player: VerifiedDesktopPlayer,
+    icon_rel: Option<str>,
+    app_bundle: bool,
+) -> Result<NativeExportReport, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
+    export_native_from_web_dir_into(
+        web_dir,
+        dest_dir,
+        dest_dir,
+        project_dir,
+        engine_home,
+        player,
+        icon_rel,
+        app_bundle,
+    )
+}
+
+/// Stages a native export in a sibling temporary directory and commits it atomically to `dest_dir`,
+/// rejecting pre-existing destinations that hold different content (`jobs.rs::export_native` 1:1).
+priv fn export_native_from_web_dir_staged(
+    web_dir: str,
+    dest_dir: str,
+    project_dir: str,
+    engine_home: str,
+    player: VerifiedDesktopPlayer,
+    icon_rel: Option<str>,
+    app_bundle: bool,
+) -> Result<NativeExportReport, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
+    let clean_dest = dest_dir.clone()
+    while clean_dest.len() > 1u64 && clean_dest.ends_with("/") {
+        clean_dest = clean_dest[0u64..(clean_dest.len() - 1u64)].clone()
+    }
+    let parent = match rsplit_once_byte(clean_dest, 47u8) {
+        .Some((p, _)) => if p.is_empty() { "/" } else { p }
+        .None => "."
+    }
+    let temp_dir = stage_shipping_folder(parent,"native-stage")?
+    defer { let _ = try std.sys.Fs.remove_tree(temp_dir) }
+
+    let rep = export_native_from_web_dir_into(
+        web_dir,
+        temp_dir,
+        clean_dest,
+        project_dir,
+        engine_home,
+        player,
+        icon_rel,
+        app_bundle,
+    )?
+
+    let dest_exists = std.sys.Fs.exists(clean_dest) catch { _ => false }
+    if dest_exists {
+        let existing_manifest_path = match rep.app {
+            .Some(a) => "${a}/Contents/Resources/content/manifest.json"
+            .None => "${clean_dest}/content/manifest.json"
+        }
+        let existing_manifest_sha: Option<str> = match try std.sys.Fs.read(existing_manifest_path) {
+            .Ok(b) => .Some(pe_codec.sha256(b.view_of()))
+            .Err(_) => .None
+        }
+        let existing_exe_sha: Option<str> = match try std.sys.Fs.read(rep.executable) {
+            .Ok(b) => .Some(pe_codec.sha256(b.view_of()))
+            .Err(_) => .None
+        }
+        if rep.game_library is .Some((name,digest)) {
+            let dir = match rsplit_once_byte(rep.executable,47u8) { .Some((base,_)) => base, .None => "." }
+            let path = "${dir}/${name}"
+            let valid = false
+            if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind is std.sys.FileKind.File
+                && (try std.sys.Fs.read(path)) is .Ok(bytes) {
+                valid = pe_codec.sha256(bytes.view_of()) == digest
+            }
+            if !valid { return .Err(EngineFault.new("conflict","Existing native game library is missing or different")) }
+        }
+        if existing_manifest_sha != .Some(rep.manifest_sha256.clone())
+            || existing_exe_sha != .Some(rep.player_sha256.clone())
+        {
+            return .Err(EngineFault.new("conflict", "destination exists with different content. Choose an unused directory"))
+        }
+    } else {
+        std.sys.Fs.rename(temp_dir, clean_dest) catch {
+            _ => return .Err(EngineFault.new("io_error", "cannot move staged export to '${clean_dest}'"))
+        }
+    }
+    .Ok(move rep)
+}
+
+/// Full 1-shot Desktop Export (`export.native`): discovers and verifies the target shipping player
+/// (`macos-arm64`, `linux-x64`, `windows-x64`), cooks the real project (scenery, models, materials,
+/// skies, sounds, compiled `interface.pui`, pure-Venom scripts), exports native folder / `.app` /
+/// branded Windows PE32+, and optionally builds a deterministic `export_native_zip`.
+pub fn export_native_project(
+    p: Project,
+    opts: NativeExportOptions,
+    reader: Option<pe_plugin.ModelReader> = .None,
+) -> Result<NativeExportReport, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
+    // Validate game.release metadata & icon before cooking or touching output directories.
+    let game_v = value_or_empty(p.files, "game.json")
+    let rel_v: Option<std.json.Value> = match game_v.get_view("release") {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+    let pre_release = parse_and_validate_release(rel_v)?
+    let _ = load_and_validate_native_icon(opts.project_dir, opts.icon_rel, pre_release)?
+
+    let home = discover_engine_home(opts.engine_home)
+    let player = find_verified_desktop_player(home.clone(), opts.target, opts.player_override)?
+    if opts.app_bundle && player.target.os != .Macos {
+        return .Err(EngineFault.new("invalid_request", "an application bundle is for macOS. Export ${player.target.label()} without app"))
+    }
+
+    // Cook into an isolated sibling staging directory (`originals_only: true`, `include_frontend: false`)
+    let clean_out = opts.output_dir.clone()
+    while clean_out.len() > 1u64 && clean_out.ends_with("/") {
+        clean_out = clean_out[0u64..(clean_out.len() - 1u64)].clone()
+    }
+    let stage_parent = match rsplit_once_byte(clean_out, 47u8) {
+        .Some((sp, _)) => if sp.is_empty() { "/" } else { sp }
+        .None => "."
+    }
+    let stage_parent_dir = stage_shipping_folder(stage_parent,"web-stage")?
+    defer { let _ = try std.sys.Fs.remove_tree(stage_parent_dir) }
+    let stage_dir = "${stage_parent_dir}/build"
+
+    let web_opts = ExportOptions {
+        compressed_only: false
+        max_file_bytes: .None
+        originals_only: true
+        enable_brotli: false
+    }
+    let web_req = WebExportRequest {
+        project_dir: opts.project_dir.clone()
+        output_dir: stage_dir.clone()
+        engine_home: .Some(home.clone())
+        options: web_opts
+        previous_dir: .None
+        reuse_mode: .Isolated
+        debug_draw: false
+        zip_output: .None
+        include_frontend: false
+    }
+    let _ = export_web_project(p, web_req, reader)?
+
+    let report = export_native_from_web_dir_staged(
+        stage_dir,
+        clean_out,
+        opts.project_dir,
+        home,
+        player,
+        opts.icon_rel,
+        opts.app_bundle,
+    )?
+
+    if opts.zip_output is .Some(zpath) {
+        let zrep = export_native_zip(clean_out, .Some(zpath.clone()))?
+        report.zip_report_json = .Some(zrep.to_json())
+    }
+    .Ok(move report)
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Desktop Distribution ZIP (`desktop/archive.rs` 1:1)
+// ---------------------------------------------------------------------------
+
+priv fn is_os_litter_file(rel: str) -> bool {
+    let base = match rsplit_once_byte(rel, 47u8) { .Some((_, b)) => b, .None => rel.clone() }
+    base == ".DS_Store" || base == "Thumbs.db" || base == "desktop.ini" || base.starts_with("._")
+}
+
+pub struct NativeZipReport {
+    pub path: str
+    pub bytes: u64
+    pub sha256: str
+    pub files: u64
+    pub target: str
+    pub project: str
+    pub version: Option<str>
+    pub signed: Option<bool>
+    pub warnings: Vec<str>
+    pub skipped: Vec<str>
+}
+
+pub fn NativeZipReport.to_json(r: NativeZipReport) -> str {
+    let jb = JsonOut.with_capacity(384u64)
+    jb.push_raw("{\"path\":"); jb.push_str(r.path)
+    jb.push_raw(",\"bytes\":"); jb.push_u64(r.bytes)
+    jb.push_raw(",\"sha256\":"); jb.push_str(r.sha256)
+    jb.push_raw(",\"files\":"); jb.push_u64(r.files)
+    jb.push_raw(",\"target\":"); jb.push_str(r.target)
+    jb.push_raw(",\"project\":"); jb.push_str(r.project)
+    if r.version is .Some(v) {
+        jb.push_raw(",\"version\":"); jb.push_str(v)
+    }
+    if r.signed is .Some(s) {
+        jb.push_raw(",\"signed\":"); jb.push_bool(s)
+    }
+    if !r.warnings.is_empty() {
+        jb.push_raw(",\"warnings\":"); jb.push_str_list(r.warnings.view_of())
+    }
+    if !r.skipped.is_empty() {
+        jb.push_raw(",\"skipped\":"); jb.push_str_list(r.skipped.view_of())
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn walk_desktop_folder(root: str, prefix: str, mut out: pe_codec.SortedMap<Vec<u8>>) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    let dir = if prefix.is_empty() { root.clone() } else { "${root}/${prefix}" }
+    let entries = std.sys.Fs.list(dir) catch {
+        _ => return .Err(EngineFault.new("io_error", "cannot read '${dir}'"))
+    }
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let rel = if prefix.is_empty() { e.name.clone() } else { "${prefix}/${e.name}" }
+        if rel.contains("\\") {
+            return .Err(EngineFault.new("invalid_request", "a zip cannot hold '${rel}', whose name has a backslash"))
+        }
+        if e.kind is .Dir {
+            walk_desktop_folder(root, rel, mut out)?
+        } else if e.kind is .File {
+            let bytes = std.sys.Fs.read("${root}/${rel}") catch {
+                _ => return .Err(EngineFault.new("io_error", "cannot read '${rel}'"))
+            }
+            let _ = out.insert(rel, move bytes)
+        } else {
+            return .Err(EngineFault.new("invalid_request", "'${rel}' is a link. Put the file itself there"))
+        }
+    }
+    .Ok(())
+}
+
+/// Packs an exported desktop folder into a deterministic, verified distribution ZIP prefixed with
+/// `<id>/`, preserving `0o755` executable mode, stripping OS litter, verifying every content file
+/// against `content/manifest.json`, and reading back the finished ZIP (`desktop/archive.rs::write` 1:1).
+pub fn export_native_zip(
+    folder: str,
+    output_zip: Option<str>,
+) -> Result<NativeZipReport, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let abs_folder = std.sys.Fs.resolve(folder) catch {
+        _ => return .Err(EngineFault.new("io_error", "cannot find '${folder}'"))
+    }
+    let st = std.sys.Fs.stat(abs_folder) catch {
+        _ => return .Err(EngineFault.new("io_error", "cannot stat '${abs_folder}'"))
+    }
+    if !(st.kind is .Dir) {
+        return .Err(EngineFault.new("invalid_request", "'${abs_folder}' is not a folder"))
+    }
+
+    let raw_files = pe_codec.SortedMap.new<Vec<u8>>()
+    walk_desktop_folder(abs_folder, "", mut raw_files)?
+
+    let skipped = Vec.new<str>()
+    let found = pe_codec.SortedMap.new<Vec<u8>>()
+    for i in 0u64..raw_files.len() {
+        if raw_files.key_at(i) is .Some(k) && raw_files.val_at_view(i) is .Some(v) {
+            let name = k.to_owned()
+            if is_os_litter_file(name) {
+                skipped.push(name)
+            } else {
+                let copy = Vec.with_capacity<u8>(v.len())
+                copy.push_bytes(v.view_of())
+                let _ = found.insert(name, move copy)
+            }
+        }
+    }
+
+    // Locate `content/manifest.json` or `<id>.app/Contents/Resources/content/manifest.json`
+    let manifest_rel: Option<str> = .None
+    for i in 0u64..found.len() {
+        if found.key_at(i) is .Some(k) {
+            let name = k.to_owned()
+            if name == "content/manifest.json" {
+                manifest_rel = .Some(name)
+                break
+            }
+            if name.ends_with(".app/Contents/Resources/content/manifest.json") {
+                let head = name[0u64..(name.len() - ".app/Contents/Resources/content/manifest.json".len())].clone()
+                if !head.contains("/") {
+                    manifest_rel = .Some(name)
+                    break
+                }
+            }
+        }
+    }
+    let .Some(at) = manifest_rel else {
+        return .Err(EngineFault.new("invalid_request", "'${abs_folder}' holds no exported desktop game"))
+    }
+    let content_prefix = at[0u64..(at.len() - "manifest.json".len())].clone()
+    let .Some(mbytes) = found.get_view(at) else {
+        return .Err(EngineFault.new("invalid_manifest", "'${at}' is missing"))
+    }
+    let manifest = parse_json_obj(std.text.from_utf8_lossy(mbytes.view_of()))?
+    if j_opt_str(manifest, "kind") != .Some("local-native") {
+        return .Err(EngineFault.new("invalid_request", "'${abs_folder}' is not an exported desktop game"))
+    }
+    let id = check_id(j_req_str(manifest, "project")?)?
+
+    // Verify every file listed in `content/manifest.json` and forbid unmanifested files under `content/`
+    let listed = pe_codec.SortedMap.new<(u64, str)>()
+    match manifest.get_view("files") {
+        .Some(.Object { keys, values }) => {
+            for i in 0u64..keys.len() {
+                let fname = keys[i]
+                let item = values[i]
+                let is_only = match item.get_view("brotli") {
+                    .Some(bv) => bv.get_view("only") is .Some(ov) && ov.as_u64() == .Some(1u64)
+                    .None => false
+                }
+                let (full_rel, exp_bytes, exp_sha) = if is_only {
+                    let .Some(bv) = item.get_view("brotli") else {
+                        return .Err(EngineFault.new("invalid_manifest", "missing brotli info for '${fname}'"))
+                    }
+                    ("${content_prefix}${fname}.br", j_opt_u64(bv, "bytes", 0u64)?, j_req_str(bv, "sha256")?)
+                } else {
+                    ("${content_prefix}${fname}", j_opt_u64(item, "bytes", 0u64)?, j_req_str(item, "sha256")?)
+                }
+                let .Some(actual_data) = found.get_view(full_rel) else {
+                    return .Err(EngineFault.new("verify_failed", "'${full_rel}' is missing. Export the game again"))
+                }
+                if actual_data.len() != exp_bytes || pe_codec.sha256(actual_data.view_of()) != exp_sha {
+                    return .Err(EngineFault.new("verify_failed", "'${full_rel}' differs from the exported game. Export it again"))
+                }
+                let _ = listed.insert(full_rel, (exp_bytes, exp_sha))
+            }
+        }
+        _ => return .Err(EngineFault.new("invalid_manifest", "the game's manifest lists no files"))
+    }
+    for i in 0u64..found.len() {
+        if found.key_at(i) is .Some(k) {
+            let name = k.to_owned()
+            if name.starts_with(content_prefix) && name != at && !listed.contains(name) {
+                return .Err(EngineFault.new("verify_failed", "'${name}' is not part of the game. Move it out of the folder"))
+            }
+        }
+    }
+
+    // Locate and identify the executable
+    let win_exe = DesktopTarget { os: .Windows, arm64: false }.executable_name(id)
+    let mac_exe: Option<str> = if content_prefix.ends_with("Resources/content/") {
+        let base = content_prefix[0u64..(content_prefix.len() - "Resources/content/".len())].clone()
+        .Some("${base}MacOS/${id}")
+    } else {
+        .None
+    }
+    let prog_name: Option<str> = if found.contains(win_exe) {
+        .Some(win_exe)
+    } else if found.contains(id) {
+        .Some(id.clone())
+    } else if mac_exe is .Some(me) && found.contains(me) {
+        .Some(me)
+    } else {
+        .None
+    }
+    let .Some(program_rel) = prog_name else {
+        return .Err(EngineFault.new("verify_failed", "the program of ${id} is missing. Export the game again"))
+    }
+    let .Some(prog_bytes) = found.get_view(program_rel) else {
+        return .Err(EngineFault.new("verify_failed", "cannot read program '${program_rel}'"))
+    }
+    let .Some((target, is_lib)) = identify_binary(prog_bytes.view_of()) else {
+        return .Err(EngineFault.new("verify_failed", "'${program_rel}' is not a program"))
+    }
+    if is_lib {
+        return .Err(EngineFault.new("verify_failed", "'${program_rel}' is a library, not a program"))
+    }
+    verify_zipped_guest(target,program_rel,found)?
+    if target.os == .Windows {
+        let all_keys = found.keys_cloned()
+        check_windows_export_names(all_keys.view_of())?
+    }
+
+    // Parse release version from `content/world.json` if present
+    let release = match found.get_view("${content_prefix}world.json") {
+        .Some(wb) => {
+            let gobj = read_world_game_header(wb.view_of())?
+            let rel_v: Option<std.json.Value> = match gobj.get_view("release") {
+                .Some(v) => .Some(v.to_owned())
+                .None => .None
+            }
+            parse_and_validate_release(rel_v)?
+        }
+        .None => ReleaseDetails.empty()
+    }
+    let signed_opt: Option<bool> = if target.os == .Windows { .Some(pe_is_signed(prog_bytes.view_of())) } else { .None }
+
+    // Determine destination zip path
+    let dest_zip = match output_zip {
+        .Some(oz) => oz.clone()
+        .None => {
+            let .Some((parent, _)) = rsplit_once_byte(abs_folder, 47u8) else {
+                return .Err(EngineFault.new("invalid_request", "choose a folder below the root of the drive"))
+            }
+            let ver_part = match release.version { .Some(v) => "-${v}", .None => "" }
+            "${parent}/${id}${ver_part}-${target.label()}.zip"
+        }
+    }
+    if !ascii_lower(dest_zip).ends_with(".zip") {
+        return .Err(EngineFault.new("invalid_request", "'${dest_zip}' does not end in .zip"))
+    }
+    let dest_parent = match rsplit_once_byte(dest_zip, 47u8) { .Some((p, _)) => p, .None => "." }
+    std.sys.Fs.make_dir_all(dest_parent) catch {
+        _ => return .Err(EngineFault.new("io_error", "cannot create '${dest_parent}'"))
+    }
+    let resolved_parent = std.sys.Fs.resolve(dest_parent) catch { _ => dest_parent.clone() }
+    if resolved_parent == abs_folder || resolved_parent.starts_with("${abs_folder}/") {
+        return .Err(EngineFault.new("invalid_request", "the zip cannot lie in the folder that goes into it"))
+    }
+
+    // Build `<id>/<rel>` archive map + executable mode set
+    let zip_entries = pe_codec.SortedMap.new<Vec<u8>>()
+    let exec_paths = pe_codec.SortedMap.new<bool>()
+    let expected_shas = pe_codec.SortedMap.new<str>()
+    let warnings = Vec.new<str>()
+    let home = discover_engine_home(.None)
+
+    for i in 0u64..found.len() {
+        if found.key_at(i) is .Some(k) && found.val_at_view(i) is .Some(v) {
+            let rel = k.to_owned()
+            let zname = "${id}/${rel}"
+            let copy = Vec.with_capacity<u8>(v.len())
+            copy.push_bytes(v.view_of())
+            let sha = pe_codec.sha256(copy.view_of())
+            if rel == program_rel { let _ = exec_paths.insert(zname.clone(), true) }
+            let low = ascii_lower(rel)
+            if (low == "dxcompiler.dll" || low == "dxil.dll") && !may_distribute_shader_compiler(home, sha) {
+                if warnings.is_empty() { warnings.push(NOT_CLEARED_DXC_WARNING.clone()) }
+            }
+            let _ = expected_shas.insert(zname.clone(), sha)
+            let _ = zip_entries.insert(zname, move copy)
+        }
+    }
+
+    let zip_bytes = write_zip_archive_with_modes(zip_entries, exec_paths)
+
+    // Readback verify every name, Unix permission bit, and SHA-256 before writing!
+    let (readback_files, readback_modes) = read_zip_archive_with_modes(zip_bytes.view_of())?
+    if readback_files.len() != expected_shas.len() {
+        return .Err(EngineFault.new("corrupt_zip", "the new zip holds ${readback_files.len()} files instead of ${expected_shas.len()}"))
+    }
+    for i in 0u64..expected_shas.len() {
+        if expected_shas.key_at(i) is .Some(zk) && expected_shas.val_at_view(i) is .Some(zsha) {
+            let zname = zk.to_owned()
+            let .Some(rb) = readback_files.get_view(zname) else {
+                return .Err(EngineFault.new("corrupt_zip", "the new zip is missing '${zname}'"))
+            }
+            if pe_codec.sha256(rb.view_of()) != zsha.to_owned() {
+                return .Err(EngineFault.new("corrupt_zip", "'${zname}' has other bytes on readback"))
+            }
+            let mode = readback_modes.get_cloned(zname) ?? 0u32
+            let want_exec = exec_paths.contains(zname)
+            let is_exec = (mode & 0o111u32) == 0o111u32
+            if want_exec != is_exec {
+                return .Err(EngineFault.new("corrupt_zip", "'${zname}' has wrong Unix mode on readback"))
+            }
+        }
+    }
+
+    // Atomic stage + rename so an existing zip stays intact on error
+    let tmp_zip = "${dest_zip}.part"
+    std.sys.Fs.write(tmp_zip, zip_bytes) catch {
+        _ => return .Err(EngineFault.new("io_error", "cannot write '${tmp_zip}'"))
+    }
+    std.sys.Fs.rename(tmp_zip, dest_zip) catch {
+        _ => {
+            let _ = try std.sys.Fs.remove(tmp_zip)
+            return .Err(EngineFault.new("io_error", "cannot replace '${dest_zip}'"))
+        }
+    }
+
+    .Ok(NativeZipReport {
+        path: dest_zip
+        bytes: zip_bytes.len()
+        sha256: pe_codec.sha256(zip_bytes.view_of())
+        files: expected_shas.len()
+        target: target.label()
+        project: id
+        version: release.version
+        signed: signed_opt
+        warnings: move warnings
+        skipped: move skipped
+    })
+}
+
+/// Ready-to-wire `export.native` operation handler for `service.blood` and `targets/pe/src/cli.blood`.
+pub fn handle_export_native_op(
+    project_root: str,
+    p: Project,
+    args: std.json.Value,
+    reader: Option<pe_plugin.ModelReader> = .None,
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw } {
+    let rel_out = match j_opt_str(args, "path") {
+        .Some(s) => s
+        .None => match j_opt_str(args, "output") {
+            .Some(s) => s
+            .None => "dist/native"
+        }
+    }
+    let clean_out = sanitize_rel_path(rel_out)?
+    if !clean_out.starts_with("dist/") && clean_out != "dist" {
+        return .Err(EngineFault.new("invalid_request", "export.native output path '${clean_out}' must stay inside dist/"))
+    }
+    let target_opt: Option<DesktopTarget> = match j_opt_str(args, "target") {
+        .Some(t) => if t == "native" { .None } else { .Some(DesktopTarget.parse(t)?) }
+        .None => .None
+    }
+    let zip_out: Option<str> = match j_opt_str(args, "zip") {
+        .Some(z) => {
+            let cz = sanitize_rel_path(z)?
+            if !cz.starts_with("dist/") {
+                return .Err(EngineFault.new("invalid_request", "zip output path '${cz}' must stay inside dist/"))
+            }
+            .Some(resolve_project_path(project_root, cz)?)
+        }
+        .None => .None
+    }
+    let dest_dir = resolve_project_path(project_root, clean_out)?
+    let engine_home_opt = j_opt_str(args, "engineHome")
+    let player_override = j_opt_str(args, "playerBin")
+    let icon_rel = j_opt_str(args, "icon")
+    let app_bundle = j_opt_bool(args, "app", false)
+
+    if j_opt_str(args, "build") is .Some(build_id) && !build_id.is_empty() {
+        if !is_valid_build_id(build_id) {
+            return .Err(EngineFault.new("invalid_request", "invalid build id '${build_id}'"))
+        }
+        let web_dir = build_place(project_root, build_id)
+        let _ = verify_web_export_dir(web_dir, .None, true, .None)?
+        let home = discover_engine_home(engine_home_opt)
+        let player = find_verified_desktop_player(home.clone(), target_opt, player_override)?
+        if app_bundle && player.target.os != .Macos {
+            return .Err(EngineFault.new("invalid_request", "an application bundle is for macOS. Export ${player.target.label()} without app"))
+        }
+        let rep = export_native_from_web_dir_staged(
+            web_dir,
+            dest_dir,
+            project_root,
+            home,
+            player,
+            icon_rel,
+            app_bundle,
+        )?
+        if zip_out is .Some(zpath) {
+            let zrep = export_native_zip(dest_dir, .Some(zpath.clone()))?
+            rep.zip_report_json = .Some(zrep.to_json())
+        }
+        return .Ok(rep.to_json())
+    }
+
+    let opts = NativeExportOptions {
+        project_dir: project_root.clone()
+        output_dir: dest_dir
+        target: target_opt
+        engine_home: engine_home_opt
+        player_override
+        icon_rel
+        app_bundle
+        zip_output: move zip_out
+    }
+    let rep = export_native_project(p, opts, reader)?
+    .Ok(rep.to_json())
+}
+
+/// Ready-to-wire `export.zip` operation handler for `service.blood` and `targets/pe/src/cli.blood`.
+pub fn handle_export_zip_op(
+    project_root: str,
+    args: std.json.Value,
+) -> Result<str, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let rel_in = sanitize_rel_path(j_req_str(args, "path")?)?
+    let in_dir = resolve_project_path(project_root, rel_in)?
+    let out_opt: Option<str> = match j_opt_str(args, "output") {
+        .Some(o) => {
+            let co = sanitize_rel_path(o)?
+            if !co.starts_with("dist/") {
+                return .Err(EngineFault.new("invalid_request", "export.zip output '${co}' must stay inside dist/"))
+            }
+            .Some(resolve_project_path(project_root, co)?)
+        }
+        .None => .None
+    }
+    let rep = export_native_zip(in_dir, out_opt)?
+    .Ok(rep.to_json())
+}

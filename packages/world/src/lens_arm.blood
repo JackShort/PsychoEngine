@@ -1,0 +1,165 @@
+/// A lens is copied with the previous and current camera every tick. The ID
+/// and the subject list have fixed format limits, so store both inline.
+namespace world
+
+@derive(Copy, Eq, Show)
+pub struct LensArm {
+    pub radius: f32
+    pub padding: f32
+    pub minimum: f32
+    pub return_half_life: f32
+    pub look_ahead: Option<f32>
+    pub margin: f32
+    pub max_fov: Option<f32>
+    ignored: [u8; 96] = [0u8; 96]
+    ignored_bytes: u64 = 0u64
+    pub subjects: [[f32; 4]; 8] = [[0.0f32; 4]; 8]
+    pub count: u64 = 0u64
+}
+
+pub fn LensArm.ignore(a: LensArm) -> Option<str> {
+    if a.ignored_bytes == 0u64 { return .None }
+    .Some(std.text.from_utf8_lossy(a.ignored[0u64..a.ignored_bytes]))
+}
+
+fn read_lens_arm(move f: Fields, mut issues: Vec<Issue>) -> Result<LensArm, str> {
+    let a = CameraArm.default()
+    a.radius = f.number("radius", a.radius)
+    a.padding = f.number("padding", a.padding)
+    a.minimum = f.number("minimum", a.minimum)
+    a.return_half_life = f.number("returnHalfLife", a.return_half_life)
+    a.look_ahead = f.maybe_number("lookAhead")
+    a.margin = f.number("margin", a.margin)
+    a.max_fov = f.maybe_number("maxFov")
+    a.ignore = f.maybe_text("ignore")
+    a.subjects = f.quads("subjects")
+    f.end([], mut issues)
+    a.validate()?
+    let out = LensArm {
+        radius: a.radius, padding: a.padding, minimum: a.minimum
+        return_half_life: a.return_half_life, look_ahead: a.look_ahead
+        margin: a.margin, max_fov: a.max_fov, count: a.subjects.len()
+    }
+    if a.ignore is .Some(id) {
+        let bytes: [u8] = id
+        out.ignored_bytes = bytes.len()
+        for i in 0u64..bytes.len() { out.ignored[i] = bytes[i] }
+    }
+    for i in 0u64..a.subjects.len() { out.subjects[i] = a.subjects[i] }
+    .Ok(out)
+}
+
+fn LensArm.interpolated(a: LensArm, previous: LensArm, t: f32) -> LensArm {
+    if a.ignored != previous.ignored || a.count != previous.count { return a }
+    let out = a
+    for i in 0u64..out.count {
+        for j in 0u64..4u64 {
+            let old = previous.subjects[i][j]
+            out.subjects[i][j] = old + (a.subjects[i][j] - old) * t
+        }
+    }
+    out
+}
+
+fn Lens.shift_subjects(mut l: Lens, shift: [f32; 3]) {
+    if l.arm is .Some(a) {
+        let arm = a
+        for i in 0u64..arm.count {
+            for j in 0u64..3u64 { arm.subjects[i][j] -= shift[j] }
+        }
+        l.arm = .Some(arm)
+    }
+}
+
+fn LensArm.write(a: LensArm, mut jb: JsonBuf) {
+    jb.push_raw("{\"radius\":")
+    jb.push_f32(a.radius)
+    jb.push_raw(",\"padding\":")
+    jb.push_f32(a.padding)
+    jb.push_raw(",\"minimum\":")
+    jb.push_f32(a.minimum)
+    jb.push_raw(",\"returnHalfLife\":")
+    jb.push_f32(a.return_half_life)
+    if a.look_ahead is .Some(x) { jb.push_raw(",\"lookAhead\":"); jb.push_f32(x) }
+    jb.push_raw(",\"margin\":")
+    jb.push_f32(a.margin)
+    if a.max_fov is .Some(x) { jb.push_raw(",\"maxFov\":"); jb.push_f32(x) }
+    if a.ignore() is .Some(id) { jb.push_raw(",\"ignore\":"); jb.push_str(id) }
+    if a.count != 0u64 {
+        jb.push_raw(",\"subjects\":[")
+        for i in 0u64..a.count {
+            if i != 0u64 { jb.push_byte(44u8) }
+            jb.push_f32_4(a.subjects[i])
+        }
+        jb.push_byte(93u8)
+    }
+    jb.push_byte(125u8)
+}
+
+pub fn Lens.upright(l: Lens) -> pe_math.Vec3 {
+    let ahead = pe_math.Vec3.from_array(l.target).sub(pe_math.Vec3.from_array(l.eye)).normalize_or_zero()
+    if l.up is .Some(axis) {
+        let v = pe_math.Vec3.from_array(axis).normalize_or_zero()
+        if ahead.cross(v).length_squared() > 1e-8f32 { return v }
+    }
+    if std.f32.abs(ahead.y) > 0.99995f32 { pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32) } else { pe_math.Vec3.unit_y() }
+}
+
+priv fn camera_clip(a: Option<f32>, b: Option<f32>, d0: f32, d1: f32, t: f32) -> Option<f32> {
+    if a is .None && b is .None { return .None }
+    let x = a ?? d0
+    .Some(x + ((b ?? d1) - x) * t)
+}
+
+/// A cut, including a seek or a level change, switches directly to the new lens.
+pub fn Lens.interpolated(l: Lens, old: Lens, t: f32) -> Lens {
+    if l.cut || t >= 1.0f32 { return l }
+    let result = l
+    for i in 0u64..3u64 {
+        result.eye[i] = old.eye[i] + (l.eye[i] - old.eye[i]) * t
+        result.target[i] = old.target[i] + (l.target[i] - old.target[i]) * t
+    }
+    result.fov = old.fov + (l.fov - old.fov) * t
+    result.roll = old.roll + (l.roll - old.roll) * t
+    result.focus = old.focus + (l.focus - old.focus) * t
+    result.probe_target = l.probes_between(old, t)
+    if old.grade is .Some(before) && l.grade is .Some(now) { result.grade = .Some(before.blend(now, t)) }
+    if old.optics is .Some(before) && l.optics is .Some(now) { result.optics = .Some(before.blend(now, t)) }
+    if l.up is .Some(_) || old.up is .Some(_) {
+        let u = old.upright().lerp(l.upright(), t)
+        if u.length_squared() > 1e-4f32 { result.up = .Some(u.normalize().to_array()) }
+    }
+    result.near_meters = camera_clip(old.near_meters, l.near_meters, 0.07f32, 0.07f32, t)
+    result.far_meters = camera_clip(old.far_meters, l.far_meters, 490.0f32, 490.0f32, t)
+    result.viewmodel_fov = camera_clip(old.viewmodel_fov, l.viewmodel_fov,
+        pe_math.f32_clamp(old.fov, 10.0f32, 120.0f32), pe_math.f32_clamp(l.fov, 10.0f32, 120.0f32), t)
+    result.viewmodel_near_meters = camera_clip(old.viewmodel_near_meters, l.viewmodel_near_meters, 0.01f32, 0.01f32, t)
+    if l.arm is .Some(now) && old.arm is .Some(before) { result.arm = .Some(now.interpolated(before, t)) }
+    if result.is_valid() { result } else { l }
+}
+
+fn Lens.validate_extras(l: Lens) -> Result<(), str> {
+    if l.arm is .Some(a) {
+        if a.count > 8u64 || a.ignored_bytes > 96u64 { return .Err("invalid camera.arm") }
+        let distance = pe_math.Vec3.from_array(l.eye).sub(pe_math.Vec3.from_array(l.target)).length()
+        if distance > 10000.0f32 { return .Err("camera.arm requires an eye within 10000 m of its target") }
+    }
+    if l.up is .Some(axis) {
+        if !(std.f32.abs(axis[0]) <= 1000.0f32 && std.f32.abs(axis[1]) <= 1000.0f32 && std.f32.abs(axis[2]) <= 1000.0f32)
+            || pe_math.Vec3.from_array(axis).length_squared() < 1e-6f32 {
+            return .Err("camera.up needs a direction")
+        }
+    }
+    let n = l.near_meters ?? 0.07f32
+    let f = l.far_meters ?? 490.0f32
+    if !(n >= 0.01f32 && n <= 10000000.0f32 && f >= n * 1.0001f32 && f <= 10000000.0f32 && f <= n * 1000000000.0f32) {
+        return .Err("nearMeters and farMeters require 0.01 <= near < far <= 10000000, far >= near * 1.0001 and far / near <= 1000000000")
+    }
+    if l.viewmodel_fov is .Some(v) && !(v >= 10.0f32 && v <= 120.0f32) {
+        return .Err("viewmodelFov requires a finite field of view in 10–120 degrees")
+    }
+    if l.viewmodel_near_meters is .Some(v) && !(v >= 0.002f32 && v <= 1.0f32) {
+        return .Err("viewmodelNearMeters requires a finite distance in 0.002–1.0 metres")
+    }
+    .Ok(())
+}

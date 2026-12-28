@@ -1,0 +1,31 @@
+namespace world
+
+/// Diagnostics and gameplay query the same active navigation mesh without copying it.
+pub fn Run.walk_ground<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> view WalkGround { r.walk }
+
+/// Planar navigation uses authored Collider components in world space. A Body
+/// participates in 3D physics and does not by itself block the disc field.
+pub fn Project.planar_navigation(project: Project, t: Terrain) -> pe_walk.PlanarNav {
+    let solids = Vec.new<pe_walk.PlanarDisc>()
+    for e in project.scene.entities {
+        let .Some(raw) = e.plugin_data.get_view("world.Collider") else { continue }
+        let c = std.json.Value.parse(raw) catch { _ => continue }
+        if c.get_view("sensor") is .Some(v) && v.as_bool() == .Some(true) { continue }
+        let .Some(radius) = c.get_view("radius") else { continue }
+        let .Some(r) = radius.as_f64() else { continue }
+        let p = project.position(e)
+        if std.f32.abs(p[0u64]) > 110.0f32 || std.f32.abs(p[2u64]) > 110.0f32 { continue }
+        solids.push(pe_walk.PlanarDisc {
+            id: e.id.clone()
+            center: pe_walk.PlanarPos.metres(p[0u64], p[2u64])
+            radius: std.f32.round(r.to_f32() * 100.0f32).to_i32()
+        })
+    }
+    solids.sort_by({ a: pe_walk.PlanarDisc, b: pe_walk.PlanarDisc => a.id.cmp(b.id) })
+    let clearance: Option<pe_walk.PlanarClearance> = if t.form is .Void || t.form is .Valley || (t.is_flat_plane() && t.water is .Dry) {
+        .None
+    } else {
+        pe_walk.PlanarClearance.on_ground(t, project.game.environment.water_y, t.water is .Sea, t.max_grade)
+    }
+    pe_walk.PlanarNav { clearance: move clearance, solids: move solids }
+}

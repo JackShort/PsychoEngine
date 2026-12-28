@@ -1,0 +1,303 @@
+/// Compare visible detail and startup meshes with their authored source from
+/// four orthographic views. The same measurements drive explicit LOD advice.
+namespace pe_importers
+
+priv const MODEL_PROJECTION_EDGE: u64 = 96u64
+
+@derive(Copy)
+priv struct ModelProjection {
+    centre: pe_math.Vec3
+    x: pe_math.Vec3
+    y: pe_math.Vec3
+    z: pe_math.Vec3
+}
+
+priv fn ModelProjection.new(centre: pe_math.Vec3, radius: f32, axis: pe_math.Vec3) -> ModelProjection {
+    let z = axis.scale(1.0f32 / axis.length())
+    let x = rig_any_orthonormal(z)
+    let y = z.cross(x)
+    let scale = 46.5f32 / pe_math.f32_max(radius, 1.0e-6f32)
+    ModelProjection { centre, x: x.scale(scale), y: y.scale(scale), z }
+}
+
+priv fn ModelProjection.point(b: ModelProjection, v: pe_math.Vec3) -> pe_math.Vec3 {
+    let d = v.sub(b.centre)
+    pe_math.Vec3.new(b.x.dot(d) + 48.0f32, b.y.dot(d) + 48.0f32, b.z.dot(d))
+}
+
+@derive(Copy)
+priv struct ModelHit {
+    z: f32
+    color: pe_math.Vec3
+}
+
+priv struct ModelProjectionView {
+    basis: ModelProjection
+    pixels: Vec<ModelHit>
+}
+
+priv fn ModelProjectionView.new(basis: ModelProjection) -> ModelProjectionView {
+    let empty = ModelHit { z: std.f32.from_bits(0xff80_0000u32), color: pe_math.Vec3.zero() }
+    ModelProjectionView { basis, pixels: Vec.filled<ModelHit>(MODEL_PROJECTION_EDGE * MODEL_PROJECTION_EDGE, empty) }
+}
+
+fn measure_maps(mf: art.ModelFile) -> Vec<art.MaterialTile> fails { pe_plugin.PluginError } {
+    let maps = Vec.with_capacity<art.MaterialTile>(mf.maps.len())
+    for raw in mf.maps {
+        let spans = art.parse_material_stream(raw.view_of()) catch {
+            _ => fail pe_plugin.refused("invalid_data", "invalid model texture", "{}")
+        }
+        for span in spans {
+            if span.edge != 256u32 { continue }
+            let tile = art.decode_material_tile(raw.view_of(), span) catch {
+                _ => fail pe_plugin.refused("invalid_data", "invalid model texture level", "{}")
+            }
+            maps.push(move tile)
+            break
+        } else { fail pe_plugin.refused("invalid_data", "missing texture level", "{}") }
+    }
+    move maps
+}
+
+/// Bilinear repeat sampling at texel centres, rounded to the same UNORM8
+/// values as the cooked material atlas.
+priv fn measure_sample(
+    tiles: [art.MaterialTile], slot: Option<u32>, x: f32, y: f32,
+) -> [f32; 4] {
+    let .Some(index) = slot else { return [1.0f32; 4] }
+    let tile = tiles[index.to_u64()]
+    let side = tile.edge.to_u64()
+    let px = (x - std.f32.floor(x)) * side.to_f32() - 0.5f32
+    let py = (y - std.f32.floor(y)) * side.to_f32() - 0.5f32
+    let fx = px - std.f32.floor(px)
+    let fy = py - std.f32.floor(py)
+    let x0 = (std.f32.floor(px).to_i64() + side.to_i64()).to_u64() % side
+    let y0 = (std.f32.floor(py).to_i64() + side.to_i64()).to_u64() % side
+    let x1 = (x0 + 1u64) % side
+    let y1 = (y0 + 1u64) % side
+    let out = [0.0f32; 4]
+    for k in 0u64..4u64 {
+        let a = tile.color[(x0 + y0 * side) * 4u64 + k].to_f32()
+        let b = tile.color[(x1 + y0 * side) * 4u64 + k].to_f32()
+        let c = tile.color[(x0 + y1 * side) * 4u64 + k].to_f32()
+        let d = tile.color[(x1 + y1 * side) * 4u64 + k].to_f32()
+        let upper = a + (b - a) * fx
+        let lower = c + (d - c) * fx
+        let sample = (upper + (lower - upper) * fy) / 255.0f32
+        out[k] = std.f32.round(sample * 255.0f32) / 255.0f32
+    }
+    out
+}
+
+priv fn projected_limit(n: f32) -> u64 {
+    pe_math.f32_clamp(n, 0.0f32, 96.0f32).to_u64()
+}
+
+priv fn ModelProjectionView.triangle(
+    mut image: ModelProjectionView, points: [pe_math.Vec3; 3], corners: [art.ModelVertex; 3],
+    finish: art.Finish, maps: [art.MaterialTile],
+) {
+    let a = image.basis.point(points[0u64])
+    let b = image.basis.point(points[1u64])
+    let c = image.basis.point(points[2u64])
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let det = ab.x * ac.y - ab.y * ac.x
+    if std.f32.abs(det) < 1.0e-8f32 { return }
+    let lo = a.min(b).min(c)
+    let hi = a.max(b).max(c)
+    let min_x = projected_limit(std.f32.ceil(lo.x - 0.5f32))
+    let min_y = projected_limit(std.f32.ceil(lo.y - 0.5f32))
+    let max_x = projected_limit(std.f32.floor(hi.x + 0.5f32))
+    let max_y = projected_limit(std.f32.floor(hi.y + 0.5f32))
+    if min_x >= max_x || min_y >= max_y { return }
+    let uv = [[0.0f32; 2]; 3]
+    let colors = [[0.0f32; 3]; 3]
+    for i in 0u64..3u64 {
+        for k in 0u64..2u64 { uv[i][k] = corners[i].uv[k] * finish.repeat }
+        for k in 0u64..3u64 {
+            let channel = corners[i].color[k].to_f32() / 255.0f32
+            colors[i][k] = channel * channel
+        }
+    }
+    for iy in min_y..max_y {
+        let py = iy.to_f32() + 0.5f32 - a.y
+        for ix in min_x..max_x {
+            let px = ix.to_f32() + 0.5f32 - a.x
+            let u = (px * ac.y - py * ac.x) / det
+            let w = (ab.x * py - ab.y * px) / det
+            if u < -1.0e-5f32 || w < -1.0e-5f32 || u + w > 1.00001f32 { continue }
+            let z = a.z + ab.z * u + ac.z * w
+            let at = iy * MODEL_PROJECTION_EDGE + ix
+            if z <= image.pixels[at].z { continue }
+            let s = 1.0f32 - u - w
+            let tx = uv[0u64][0u64] * s + uv[1u64][0u64] * u + uv[2u64][0u64] * w
+            let ty = uv[0u64][1u64] * s + uv[1u64][1u64] * u + uv[2u64][1u64] * w
+            let texel = measure_sample(maps, finish.texture, tx, ty)
+            let tint = (corners[0u64].color[3u64].to_f32() * s + corners[1u64].color[3u64].to_f32() * u
+                + corners[2u64].color[3u64].to_f32() * w) / 255.0f32
+            let coverage = texel[3u64] * finish.color[3u64] * tint
+            if coverage < finish.cutoff || finish.blend && coverage < 0.05f32 { continue }
+            let rgb = [0.0f32; 3]
+            for k in 0u64..3u64 {
+                let vertex = colors[0u64][k] * s + colors[1u64][k] * u + colors[2u64][k] * w
+                rgb[k] = finish.color[k] * vertex * texel[k] * texel[k]
+            }
+            image.pixels[at] = ModelHit { z, color: pe_math.Vec3.from_array(rgb) }
+        }
+    }
+}
+
+fn measure_number(value: f64) -> std.json.Value {
+    if !std.f64.is_finite(value) { return .Null }
+    std.json.Value.parse(std.json.encode(value)) catch { _ => .Null }
+}
+
+priv struct ModelReference {
+    views: Vec<ModelProjectionView>
+    clip: Option<str>
+    seconds: f32
+}
+
+priv fn draw_measured(
+    mf: art.ModelFile, maps: [art.MaterialTile], fine: bool, pose: world.RigPose,
+    mut views: Vec<ModelProjectionView>,
+) {
+    let high = fine && mf.model.detail is .Some(_)
+    let stream = if high { mf.detail } else { mf.stream }
+    let basis = mo_correction(mf.model)
+    for i in 0u64..mf.model.pieces.len() {
+        let part = mf.model.pieces[i]
+        let (first, count) = mo_piece_range(mf.model, high, i)
+        for j in 0u64..(count / 3u64) {
+            let vertices = [art.ModelVertex.zeroed(); 3]
+            let p = [pe_math.Vec3.zero(); 3]
+            for k in 0u64..3u64 {
+                let id = stream.indices[first + j * 3u64 + k]
+                let v = stream.vertices[id.to_u64()]
+                let local = mo_piece_deformed(part, mf.model.rig, stream, high, id, pose).0
+                vertices[k] = v
+                p[k] = mo_model_point(basis, part, pose, v, local)
+            }
+            for k in 0u64..views.len() { views[k].triangle(p, vertices, part.material, maps) }
+        }
+    }
+}
+
+fn capture_measurement(
+    mf: art.ModelFile, maps: [art.MaterialTile], move clip: Option<str>, time: f32,
+) -> ModelReference fails { pe_plugin.PluginError } {
+    let sample = eval_model_pose(mf, clip, time, false, .None, "fine")?
+    let lo = pe_math.Vec3.from_array(sample.bounds_min)
+    let hi = pe_math.Vec3.from_array(sample.bounds_max)
+    if !lo.is_finite() || !hi.is_finite() { fail pe_plugin.refused("invalid_data", "invalid prepared model bounds", "{}") }
+    let centre = lo.add(hi).scale(0.5f32)
+    let radius = hi.sub(lo).length() * 0.5f32
+    let views = Vec.with_capacity<ModelProjectionView>(4u64)
+    for axis in [pe_math.Vec3.unit_x(), pe_math.Vec3.unit_y(), pe_math.Vec3.unit_z(),
+        pe_math.Vec3.new(-1.0f32, 0.7f32, -1.0f32)] {
+        views.push(ModelProjectionView.new(ModelProjection.new(centre, radius, axis)))
+    }
+    draw_measured(mf, maps, true, sample.pose, mut views)
+    ModelReference { views: move views, clip: move clip, seconds: time }
+}
+
+fn measure_unavailable(reason: str) -> std.json.Value {
+    let v = std.json.object()
+    v.push("available", j_bool(false))
+    v.push("reason", j_str(reason))
+    v.finish()
+}
+
+fn measure_against(
+    reference: ModelReference, mf: art.ModelFile, maps: [art.MaterialTile], fine: bool,
+) -> std.json.Value {
+    let clip: Option<u64> = if reference.clip is .Some(name) { mf.model.rig.clip(name) } else { .None }
+    if reference.clip is .Some(_) && clip is .None { return measure_unavailable("clip unavailable") }
+    let tracks = world.RigTracks { exact: mf.stream.keys.clone(), packed: mf.stream.packed.clone() }
+    let pose = mf.model.rig.pose(tracks, clip, reference.seconds, false)
+    let views = Vec.with_capacity<ModelProjectionView>(4u64)
+    for v in reference.views { views.push(ModelProjectionView.new(v.basis)) }
+    draw_measured(mf, maps, fine, pose, mut views)
+    let (covered, matched) = (0u64, 0u64)
+    let (squared, difference) = (0.0f64, 0.0f64)
+    for i in 0u64..views.len() {
+        let old = reference.views[i].pixels
+        let next = views[i].pixels
+        for j in 0u64..old.len() {
+            let a = old[j]
+            let b = next[j]
+            if std.f32.is_finite(a.z) || std.f32.is_finite(b.z) { covered += 1u64 }
+            if std.f32.is_finite(a.z) && std.f32.is_finite(b.z) {
+                matched += 1u64
+                let depth = (a.z - b.z).to_f64()
+                squared += depth * depth
+                let diff = a.color.sub(b.color).abs()
+                difference += (diff.x + diff.y + diff.z).to_f64() / 3.0f64
+            }
+        }
+    }
+    if covered == 0u64 { return measure_unavailable("no covered pixels in reference views") }
+    let v = std.json.object()
+    v.push("available", j_bool(true))
+    v.push("clip", if reference.clip is .Some(name) { j_str(name) } else { .Null })
+    v.push("seconds", measure_number(reference.seconds.to_f64()))
+    v.push("unionPixels", j_u64(covered))
+    v.push("matchedPixels", j_u64(matched))
+    v.push("silhouetteError", measure_number(1.0f64 - matched.to_f64() / covered.to_f64()))
+    v.push("materialContinuity", if matched > 0u64 {
+        measure_number(1.0f64 - difference / matched.to_f64())
+    } else { .Null })
+    v.push("depthRmsMetres", if matched > 0u64 {
+        measure_number(std.f64.sqrt(squared / matched.to_f64()))
+    } else { .Null })
+    v.finish()
+}
+
+struct ModelBaseline {
+    maps: Vec<art.MaterialTile>
+    rest: ModelReference
+    animation: Option<ModelReference>
+}
+
+fn model_baseline(mf: art.ModelFile) -> ModelBaseline fails { pe_plugin.PluginError } {
+    let maps = measure_maps(mf)?
+    let rest = capture_measurement(mf, maps.view_of(), .None, 0.0f32)?
+    let animation: Option<ModelReference> = .None
+    for clip in mf.model.rig.clips {
+        if clip.length > 0.0f32 {
+            animation = .Some(capture_measurement(mf, maps.view_of(), .Some(clip.name.clone()), clip.length * 0.5f32)?)
+            break
+        }
+    }
+    ModelBaseline { maps, rest, animation }
+}
+
+fn variant_metrics(
+    baseline: ModelBaseline, mf: art.ModelFile, fine: bool, rigid: bool,
+) -> std.json.Value {
+    let stream = if fine && mf.model.detail is .Some(_) { mf.detail } else { mf.stream }
+    let v = std.json.object()
+    v.push("vertices", j_u64(stream.vertices.len()))
+    v.push("triangles", j_u64(stream.indices.len() / 3u64))
+    v.push("streamBytes", j_u64(stream.byte_len()))
+    v.push("bind", measure_against(baseline.rest, mf, baseline.maps.view_of(), fine))
+    let deformed = if baseline.animation is .Some(pose) {
+        measure_against(pose, mf, baseline.maps.view_of(), fine)
+    } else {
+        measure_unavailable(if rigid { "rigid source" } else { "no nonzero-duration clip" })
+    }
+    v.push("deformation", deformed)
+    v.finish()
+}
+
+fn level_variants(move fine: std.json.Value, move coarse: std.json.Value) -> std.json.Value {
+    let v = std.json.object()
+    v.push("source", j_str("CPU orthographic projections"))
+    v.push("views", j_u64(4u64))
+    v.push("edge", j_u64(MODEL_PROJECTION_EDGE))
+    v.push("mapEdge", j_u64(256u64))
+    v.push("fine", fine)
+    v.push("coarse", coarse)
+    v.finish()
+}

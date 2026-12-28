@@ -1,0 +1,150 @@
+/// Read only the verified foundation. A Prop can be instanced in several
+/// places, and many visible Visual nodes can refer to the same catalogue slot.
+namespace pe_render
+
+priv fn arm_faces(
+    mut faces: Vec<[pe_math.Vec3; 3]>, indices: [u32], first: u32, count: u32,
+    vertices: u64, position: |u64| -> [f32; 3], matrix: pe_math.Mat4,
+) -> Result<(), str> {
+    if count % 3u32 != 0u32 { return .Err("invalid camera triangle range") }
+    let end = first.to_u64() + count.to_u64()
+    if end > std.u32.MAX.to_u64() { return .Err("camera index overflow") }
+    if end > indices.len() { return .Err("invalid camera index range") }
+    let i = first.to_u64()
+    while i < end {
+        let points = [pe_math.Vec3.zero(); 3]
+        for j in 0u64..3u64 {
+            let number = indices[i + j].to_u64()
+            if number >= vertices { return .Err("invalid camera vertex index") }
+            points[j] = matrix.transform_point3(pe_math.Vec3.from_array(position(number)))
+            if !points[j].is_finite() { return .Err("invalid camera vertex") }
+        }
+        faces.push(points)
+        i += 3u64
+    }
+    .Ok(())
+}
+
+priv fn arm_sensor(e: world.Entity) -> bool {
+    match e.body { .Some(body) => body.sensor, .None => false }
+}
+
+fn ArmIndex.add_prop(mut index: ArmIndex, project: world.Project, tag: u32, transform: pe_math.Mat4, mesh: u64) -> Result<(), str> {
+    if tag < 2000u32 || (tag - 2000u32).to_u64() >= project.scene.entities.len() { return .Err("unknown camera prop tag") }
+    let e: view world.Entity = project.scene.entities[(tag - 2000u32).to_u64()]
+    if !arm_sensor(e) && e.has_prop && !e.has_water { index.place(e.id, transform, mesh, "prop")? }
+    .Ok(())
+}
+
+struct ArmSlots {
+    cursor: u64 = 0u64
+    meshes: Vec<Option<u64>>
+}
+
+fn ArmIndex.visit(
+    mut index: ArmIndex, mut used: ArmSlots, slots: [u32], models: [art.Model], data: art.VisualStream,
+    id: str, v: world.VisualSpec, parent: pe_math.Mat4, visible: bool, driven: bool,
+) -> Result<(), str> {
+    let local = parent.mul_mat4(visual_local_matrix(v))
+    let seen = visible && v.visible && v.opacity > 0.0f32
+    if v.kind != "group" {
+        // Hidden and dynamic nodes consume slots in the same depth-first order.
+        if used.cursor >= slots.len() { return .Err("missing camera Visual slot") }
+        let slot = slots[used.cursor].to_u64()
+        used.cursor += 1u64
+        if slot >= models.len() { return .Err("unknown camera Visual slot") }
+        let model: view art.Model = models[slot]
+        let agrees = match v.asset { .Some(path) => path == model.source, .None => v.kind == model.source }
+        if !agrees { return .Err("camera Visual identity mismatch") }
+        if seen {
+            let dynamic = driven || v.clip is .Some(_)
+            for piece in model.pieces {
+                if piece.skin is .Some(_) || piece.morph is .Some(_) { dynamic = true; break }
+            }
+            if dynamic { index.skipped_dynamic += 1u64 }
+            else {
+                let mesh = match used.meshes[slot] {
+                    .Some(existing) => existing
+                    .None => {
+                        let rest = model.rig.at_rest()
+                        let faces = Vec.new<[pe_math.Vec3; 3]>()
+                        for piece in model.pieces {
+                            let matrix = pe_math.Mat4.identity()
+                            if piece.node is .Some(node) {
+                                if node >= rest.len() { return .Err("invalid camera rig node") }
+                                matrix = rest[node]
+                            }
+                            arm_faces(mut faces, data.indices, piece.first, piece.count,
+                                data.vertices.len(), |i: u64| data.vertices[i].pos, matrix)?
+                        }
+                        let stored = index.store(move faces)?
+                        used.meshes[slot] = .Some(stored)
+                        stored
+                    }
+                }
+                index.place(id, world.visual_placement_fit(local, v.size, model.correction), mesh, "visual")?
+            }
+        }
+    }
+    for child in v.parts { index.visit(mut used, slots, models, data, id, child, local, seen, driven)? }
+    .Ok(())
+}
+
+pub fn ArmIndex.build(
+    p: world.Project, prototypes: [art.Prototype], models: [art.Model], slots: [u32], data: art.Geometry,
+) -> Result<ArmIndex, str> {
+    ArmIndex.build_parts(p, prototypes, models, slots, data, data.visuals, data.clusters.len())
+}
+
+pub fn ArmIndex.build_parts(
+    p: world.Project, prototypes: [art.Prototype], models: [art.Model], slots: [u32], data: art.Geometry,
+    visuals: art.VisualStream, authored_clusters: u64,
+) -> Result<ArmIndex, str> {
+    let index = ArmIndex.empty()
+    if authored_clusters > data.clusters.len() { return .Err("invalid camera foundation range") }
+    for k in 0u64..authored_clusters {
+        let cluster = data.clusters[k]
+        let count = cluster.fallback_indices()
+        if count == 0u32 { continue }
+        let key = cluster.coarse[2u64]
+        // Some native packs include runtime ground, vegetation and river
+        // patches (1000..1004). Terrain is swept separately against physics.
+        if key >= 1000u32 && key <= 1004u32 && (cluster.fine[2u64] & art.SCENE_INSTANCE) == 0u32 { continue }
+        let group: Option<u64> = .None
+        if (cluster.fine[2u64] & art.SCENE_INSTANCE) != 0u32 {
+            for i in 0u64..prototypes.len() { if prototypes[i].id == key { group = .Some(i); break } }
+            let .Some(which) = group else { return .Err("missing camera prototype") }
+            let scatter = 0u64
+            for placement in prototypes[which].instances { if placement.tag < 2000u32 { scatter += 1u64 } }
+            index.skipped_scatter += scatter
+            if scatter == prototypes[which].instances.len() { continue }
+        }
+        let faces = Vec.with_capacity<[pe_math.Vec3; 3]>(count.to_u64() / 3u64)
+        arm_faces(mut faces, data.mesh.indices, cluster.coarse[0u64], count,
+            data.mesh.verts.len(), |i: u64| data.mesh.verts[i].pos, pe_math.Mat4.identity())?
+        let mesh = index.store(move faces)?
+        if group is .Some(which) {
+            for placement in prototypes[which].instances {
+                if placement.tag >= 2000u32 {
+                    index.add_prop(p, placement.tag, pe_math.Mat4.from_cols_array(placement.matrix), mesh)?
+                }
+            }
+        } else { index.add_prop(p, key, pe_math.Mat4.identity(), mesh)? }
+    }
+    let used = ArmSlots { meshes: Vec.filled<Option<u64>>(models.len(), .None) }
+    let up = Upward.of(p)
+    for i in 0u64..p.scene.entities.len() {
+        let e: view world.Entity = p.scene.entities[i]
+        let .Some(visual) = e.visual else { continue }
+        let root = up.anchor(p, i)?
+        let driven = false
+        if root.controller is .Some(controller) && p.game.play is .Some(_) {
+            let entity: view world.Entity = p.scene.entities[controller.to_u64()]
+            driven = entity.driver is .Some(_) || entity.body is .Some(_)
+        }
+        index.visit(mut used, slots, models, visuals, e.id, visual, root.fallback, !arm_sensor(e), driven)?
+    }
+    if used.cursor != slots.len() { return .Err("unused camera Visual slot") }
+    index.finish()
+    .Ok(move index)
+}

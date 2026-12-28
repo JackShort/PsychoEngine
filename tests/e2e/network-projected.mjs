@@ -3,7 +3,7 @@
 // datagram continuity, and networked 3D spatial audio wiring.
 //
 // Run:
-//   node tests/e2e/network-projected.mjs [projected] [multiroom] [migration] [spatial]
+//   node tests/e2e/network-projected.mjs [projected] [multiroom] [migration] [spatial] [gameplay] [seats]
 import assert from 'node:assert/strict'
 import {spawn, spawnSync} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
@@ -121,20 +121,16 @@ function startServer(args) {
 
 function projectedProjectOps() {
   const script = [
-    'return {step(f){',
-    '  const x = f.tick * 0.25;',
-    '  return {',
-    '    state: {tick: f.tick, publicScore: f.tick * 10, serverOnly: {secret: "top-secret-42"}},',
-    '    actors: {',
-    '      p0: {translation: [x, 0, 0]},',
-    '      p1: {translation: [1, 0, x]},',
-    '      turretBase: {translation: [x * 0.5, 0, -4]},',
-    '      turretBarrel: {translation: [0, 1, 0]},',
-    '      turretTip: {translation: [0, 0, -1]},',
-    '    },',
-    '    events: f.tick === 3 ? [{kind: "ping", detail: "tick3"}] : [],',
-    '  };',
-    '}}',
+    '@deterministic',
+    'pub fn step(_state: str, input: str) -> Result<str, str> {',
+    '    let ci = std.json.Cursor.new(input)',
+    '    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }',
+    '    let x = tick.to_f64() * 0.25f64',
+    '    let hx = x * 0.5f64',
+    '    let score = tick * 10u64',
+    '    let evs = if tick == 3u64 { "[{\\"kind\\":\\"ping\\",\\"detail\\":\\"tick3\\"}]" } else { "[]" }',
+    '    .Ok("{\\"state\\":{\\"tick\\":${tick},\\"publicScore\\":${score},\\"serverOnly\\":{\\"secret\\":\\"top-secret-42\\"}},\\"actors\\":{\\"p0\\":{\\"translation\\":[${x},0,0]},\\"p1\\":{\\"translation\\":[1,0,${x}]},\\"turretBase\\":{\\"translation\\":[${hx},0,-4]},\\"turretBarrel\\":{\\"translation\\":[0,1,0]},\\"turretTip\\":{\\"translation\\":[0,0,-1]}},\\"events\\":${evs}}")',
+    '}',
   ].join('\n')
   return [
     {op: 'game.set', field: 'name', value: 'Projected Test Arena'},
@@ -168,20 +164,20 @@ function projectedProjectOps() {
   ]
 }
 
-function createProjectedProject(label = 'proj') {
+function createProjectedProject(label = 'proj', ops = projectedProjectOps()) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `pe-proj-${label}-`))
   tempDirs.push(dir)
   const project = path.join(dir, 'game')
   cli('project.create', {path: project, template: 'blank', requestKey: `${key}/create-${label}`})
   const ctx = openSession(project, label)
-  const patched = ctx.write('scene.patch', {base: ctx.revision, ops: projectedProjectOps()})
+  const patched = ctx.write('scene.patch', {base: ctx.revision, ops})
   const job = ctx.write('build.create', {revision: patched.revision})
   const end = ctx.read('job.wait', {job: job.id, timeoutMs: 180000})
   assert.equal(end.state, 'succeeded', JSON.stringify(end.error))
   // Copy the clean project (with sealed build, before any network.open) for standby tests.
   const standbyProject = path.join(dir, 'standby-game')
   fs.cpSync(project, standbyProject, {recursive: true})
-  return {...ctx, build: end.build, dir, standbyProject}
+  return {...ctx, build: end.build, playRevision: patched.revision, dir, standbyProject}
 }
 
 // Import decodeBinaryDelta + WebSocketTransport + LobbyClient directly from web/network.mjs
@@ -532,6 +528,171 @@ async function testSpatialAudioWiring(ctx) {
   console.log('   OK: AudioWorklet module + Occlusion.measure -> mixer.events verified')
 }
 
+
+async function testGameplayAuthority(sdk) {
+  console.log('5) Compiled authoritative gameplay, two independent lockstep replicas and a persistent input tape...')
+  const ops = projectedProjectOps()
+  ops.find(x => x.field === 'play').value.state = {x: 0, z: 0}
+  ops.find(x => x.op === 'script.set').source = [
+    '@derive(std.Json)',
+    'pub struct State { pub x: f32 = 0.0f32, pub z: f32 = 0.0f32 }',
+    'pub fn step(mut s: State, mut f: pe.Frame) {',
+    '    s.x += f.input("moveX")',
+    '    s.z += f.input("moveY")',
+    '    f.set_translation("p0", [s.x, 0.0f32, s.z])',
+    '}',
+  ].join('\n')
+  ops.push({op: 'create', id: 'ball', at: [3, 4, 0], components: {
+    Driver: {visibility: 'all'},
+    Body: {kind: 'dynamic', shape: {type: 'sphere', radius: 0.45}},
+  }})
+  const ctx = createProjectedProject('gameplay', ops)
+  const opened = ctx.write('network.open', {
+    build: ctx.build, mode: 'lockstep', diagnostics: 'all', seed: 177,
+    seats: [{axes: ['moveX'], entities: ['p0']}, {axes: ['moveY'], entities: ['p1']}],
+  })
+  const {network, handshake} = opened
+  const put = (op, args, error) => ctx.write('network.' + op, {network, ...args}, error)
+  const get = (op, args) => ctx.read('network.' + op, {network, ...args})
+  const actor = id => get('actors', {entity: id}).rows.find(e => e.entity === id).translation
+  try {
+    put('join', {client: 'alice', seat: 0, handshake, interest: {ids: ['ball']}})
+    put('join', {client: 'bob', seat: 1, handshake})
+    put('input', {client: 'alice', tick: 1, input: {moveY: 1}}, /own/)
+    put('input', {client: 'bob', tick: 3, input: {moveY: -0.5}})
+    put('input', {client: 'alice', tick: 1, input: {moveX: 1}})
+    const first = put('advance', {ticks: 2, settle: true})
+    assert.equal(first.tick, 2)
+    assert.equal(first.converged, true)
+    assert.deepEqual(actor('p0'), [2, 0, 0])
+    put('input', {client: 'bob', tick: 10, input: {}})
+    put('input', {client: 'alice', tick: 7, input: {}})
+    assert.equal(put('advance', {ticks: 3}).tick, 5)
+    assert.deepEqual(actor('p0'), [5, 0, -1.5])
+    const done = put('advance', {ticks: 7, settle: true})
+    assert.equal(done.tick, 12)
+    assert.equal(done.converged, true)
+    assert.equal(done.simSteps.authority, 12)
+    assert.ok(done.simSteps.replicas >= 12 * 2 * 2)
+    assert.deepEqual(actor('p0'), [6, 0, -3.5])
+    const fallen = actor('ball')[1]
+    assert.ok(fallen > 3.7 && fallen < 3.9, 'gravity must move the ball during each real physics step')
+    const player = get('inspect', {client: 'alice', fields: ['/play/state/x', '/play/state/z', '/play/missing']})
+    assert.equal(player.view, 'confirmed')
+    assert.equal(player.world.tick, 12)
+    assert.deepEqual(player.world.play.state, {x: 6, z: -3.5})
+    assert.equal(player.world.play.bodies, 1)
+    assert.equal(player.fields['/play/state/x'].value, 6)
+    assert.equal(player.fields['/play/state/z'].value, -3.5)
+    assert.equal(player.fields['/play/missing'].status, 'missing')
+    const candidate = get('inspect', {client: 'bob', view: 'predicted'})
+    assert.equal(candidate.world.digest, player.world.digest)
+    const query = {type: 'ray', origin: [3, 6, 0], direction: [0, -1, 0], distance: 3}
+    const old = get('query', {tick: 2, query})
+    assert.equal(old.sampleTick, 2)
+    assert.equal(old.ageTicks, 10)
+    assert.equal(old.source, 'authoritative history')
+    assert.equal(old.hits[0].id, 'ball')
+    const current = get('query', {query})
+    assert.equal(current.sampleDigest, player.world.digest)
+    assert.ok(current.hits[0].distance > old.hits[0].distance + 0.15, 'sample the original body, not its current position')
+    assert.ok(Math.abs(current.hits[0].point[1] - (fallen + 0.45)) < 0.00001)
+    const poses = alpha => get('actors', {client: 'alice', view: 'replicated', alpha})
+    const see = poses(0)
+    assert.deepEqual(see.rows.map(r => r.entity).sort(), ['ball', 'p0'])
+    assert.equal(see.sampleTick, 12)
+    assert.ok(see.fromTick < see.sampleTick)
+    const prior = get('query', {tick: see.fromTick, query}).hits[0].point[1] - 0.45
+    const y = reply => reply.rows.find(r => r.entity === 'ball').translation[1]
+    assert.ok(Math.abs(y(see) - prior) < 0.00001)
+    assert.ok(Math.abs(y(poses(0.5)) - (prior + fallen) * 0.5) < 0.00001)
+    assert.ok(Math.abs(y(poses(1)) - fallen) < 0.00001)
+    const reject = (op, args, message) => cli('network.' + op, {session: ctx.session, network, ...args}, message)
+    reject('inspect', {client: 'nobody'}, /unknown client/)
+    reject('inspect', {fields: ['bad']}, /pointer/)
+    reject('actors', {client: 'alice', alpha: 2}, /alpha/)
+    reject('query', {tick: 13, query}, /lag/)
+    reject('recording', {client: 'bob', view: 'predicted'}, /speculation/)
+    const firstPage = get('actors', {limit: 1})
+    const nextPage = get('actors', {limit: 1, cursor: firstPage.cursor})
+    assert.equal(firstPage.rows.length, 1)
+    assert.notEqual(firstPage.rows[0].entity, nextPage.rows[0].entity)
+    assert.equal(get('recording', {client: 'alice'}).recording.digest, current.sampleDigest)
+    const {recording, recordingText} = get('recording', {lossless: true})
+    assert.deepEqual(recording, JSON.parse(recordingText))
+    assert.deepEqual(recording.inputs.map(c => [c.tick, c.input]), [
+      [1, {moveX: 1}], [3, {moveX: 1, moveY: -0.5}], [7, {moveY: -0.5}], [10, {}],
+    ])
+    const {run} = ctx.write('run.start', {revision: ctx.playRevision, seed: 177, seat: 0})
+    for (const command of recording.inputs) ctx.write('run.input', {run, expectedTick: 0, command})
+    ctx.write('run.step', {run, expectedTick: 0, ticks: 12})
+    const direct = ctx.read('run.recording', {run}).recording
+    assert.equal(recording.digest, direct.digest, 'pe.Frame/physics digest compared with a direct run')
+    assert.equal(recording.integrity, direct.integrity, 'the exact same replay tape is exported')
+    console.log('   OK: lockstep and direct gameplay digest', recording.digest, 'ball y', fallen)
+  } finally {
+    put('close', {})
+  }
+}
+
+async function testSeatAuthority() {
+  console.log('6) Compact seat ownership, edge detection and one-tick UI events...')
+  const ops = projectedProjectOps()
+  ops.find(x => x.field === 'play').value.state = {left: 0, right: 0, ui: 0, down: 0, up: 0}
+  ops.find(x => x.op === 'script.set').source = [
+    '@derive(std.Json)',
+    'pub struct State { pub left: f32 = 0.0f32, pub right: f32 = 0.0f32, pub ui: u32 = 0u32, pub down: u32 = 0u32, pub up: u32 = 0u32 }',
+    '@derive(std.Json)',
+    'pub struct Click { pub seat: u32, pub code: u32 }',
+    'pub fn step(mut s: State, mut f: pe.Frame) {',
+    '    s.left += f.input_of(0u32, "moveX")',
+    '    s.right += f.input_of(1u32, "moveX")',
+    '    if f.pressed_of(1u32, "moveX") { s.down += 1u32 }',
+    '    if f.released_of(1u32, "moveX") { s.up += 1u32 }',
+    '    let clicks = f.ui_events<Click>()',
+    '    for i in 0u64..clicks.len() { s.ui = s.ui * 100u32 + 10u32 * clicks[i].seat + clicks[i].code }',
+    '}',
+  ].join('\n')
+  const ctx = createProjectedProject('seats', ops)
+  const {network, handshake} = ctx.write('network.open', {
+    build: ctx.build, mode: 'lockstep', compactInputs: true, diagnostics: 'all', seed: 90,
+    seats: [{axes: ['moveX'], entities: ['p0'], ui: true}, {axes: ['moveX'], entities: ['p1'], ui: true}],
+  })
+  const put = (op, args, error) => ctx.write('network.' + op, {network, ...args}, error)
+  try {
+    for (const [seat, client] of ['left', 'right'].entries()) put('join', {client, seat, handshake})
+    const rejected = (args, reason) => put('input', {client: 'left', tick: 1, ...args}, reason)
+    rejected({input: {moveX: 2}}, /range/)
+    rejected({input: {moveX: 'x'}}, /number/)
+    rejected({input: {uiEvents: Array(33).fill({code: 2})}}, /budget/)
+    rejected({input: {uiEvents: [null]}}, /object/)
+    rejected({input: {}, sequence: 2}, /sequence/)
+    rejected({input: {}, command: {}}, /exactly one/)
+    rejected({command: {action: 'input', seat: 1, input: {}}}, /assigns seat/)
+    put('input', {client: 'right', tick: 1, sequence: 1, input: {moveX: 0.5, uiEvents: [{seat: 0, code: 2}]}})
+    put('input', {client: 'left', tick: 1, sequence: 1, command: {action: 'input', input: {moveX: -1, uiEvents: [{seat: 1, code: 7}]}}})
+    put('input', {client: 'right', tick: 3, sequence: 2, input: {}})
+    put('input', {client: 'left', tick: 5, sequence: 2, input: {}})
+    assert.equal(put('advance', {ticks: 2, settle: true}).converged, true)
+    assert.equal(put('advance', {ticks: 4, settle: true}).converged, true)
+    const report = ctx.read('network.inspect', {network})
+    assert.deepEqual(report.world.play.state, {left: -4, right: 1, ui: 712, down: 1, up: 1})
+    const {recording} = ctx.read('network.recording', {network})
+    assert.deepEqual(recording.inputs.map(c => c.input), [
+      {v: 2, seats: {0: {moveX: -1}, 1: {moveX: 0.5}}, uiEvents: [{seat: 0, code: 7}, {seat: 1, code: 2}]},
+      {v: 2, seats: {0: {moveX: -1}}},
+      {v: 2, seats: {}},
+    ])
+    const {run} = ctx.write('run.start', {revision: ctx.playRevision, seed: 90, seat: 0})
+    for (const command of recording.inputs) ctx.write('run.input', {run, expectedTick: 0, command})
+    ctx.write('run.step', {run, expectedTick: 0, ticks: 6})
+    assert.deepEqual(ctx.read('run.recording', {run}).recording, recording)
+    console.log('   OK: authoritative UI tags, compact controls and direct replay', recording.digest)
+  } finally {
+    put('close', {})
+  }
+}
+
 async function main() {
   const sdk = await loadNetworkModule()
   const ctx = createProjectedProject('main')
@@ -539,6 +700,8 @@ async function main() {
   if (wanted('multiroom')) await testMultiRoomPeHost(ctx, sdk)
   if (wanted('migration')) await testMigrationDatagramContinuity(ctx, sdk)
   if (wanted('spatial')) await testSpatialAudioWiring(ctx)
+  if (wanted('gameplay')) await testGameplayAuthority(sdk)
+  if (wanted('seats')) await testSeatAuthority()
   console.log('ALL PROJECTED NETWORK CHECKS PASSED')
 }
 

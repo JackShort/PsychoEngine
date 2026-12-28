@@ -1,0 +1,212 @@
+/// Each typed accessor has one tightly packed buffer view. Names tell the
+/// packer which errors are permissible and which quantities must stay exact.
+namespace pe_modeler
+
+priv struct GlbStream {
+    name:str
+    bytes:Vec<u8>
+    stride:u64
+    kind:u32
+    shape:str
+    target:u32
+    normalized:bool
+    bounds:bool
+    lower:bool
+}
+priv struct GlbImage {
+    name:str
+    size:[u64;2]
+    png:Vec<u8>
+}
+priv struct GlbArchive {
+    streams:Vec<GlbStream> = []
+    images:Vec<GlbImage> = []
+    textures:Vec<str> = []
+    materials:Vec<str> = []
+    meshes:Vec<str> = []
+    nodes:Vec<str> = []
+    roots:Vec<u64> = []
+    skins:Vec<str> = []
+    animations:Vec<str> = []
+    used:Vec<str> = []
+    smaller:Vec<str> = []
+    ranges:Vec<(u64,u64,u64,u64)> = []
+    extras:str = ""
+}
+
+priv struct GlbFile {
+    bytes:Vec<u8> = []
+    geometry:u64 = 0
+    animation:u64 = 0
+    levels:u64 = 0
+    textures:u64 = 0
+    moved:f32 = 0.0f32
+    needs:Vec<str> = []
+    sizes:Vec<u64> = []
+}
+
+priv fn glb_list(items:Vec<str>)->str { "[${std.text.join(items,",")}]" }
+
+priv fn glb_put(mut out:GlbArchive,name:str,move bytes:Vec<u8>,stride:u64,kind:u32,shape:str,
+                target:u32=34962u32,normalized:bool=false,bounds:bool=false,lower:bool=false)->u64 {
+    let index = out.streams.len()
+    out.streams.push(GlbStream {
+        name:name.clone(),bytes:move bytes,stride,kind,shape:shape.clone(),target,normalized,bounds,lower
+    })
+    index
+}
+
+priv fn glb_positions(mut f:Fields,src:[u8],stride:u64) {
+    let low = [std.f32.INFINITY for _ in 0..stride/4]
+    let high = [-std.f32.INFINITY for _ in 0..stride/4]
+    for i in 0..src.len()/4 {
+        let v = art.read_f32_le(src,i*4)
+        let c = i%(stride/4)
+        low[c] = pe_math.f32_min(low[c],v)
+        high[c] = pe_math.f32_max(high[c],v)
+    }
+    f.put("min",low)
+    f.put("max",high)
+}
+
+priv fn glb_filter(row:GlbStream,compress:bool)->GlbFilter {
+    if compress && row.kind==5126u32 {
+        if row.name=="POSITION" {
+            let span=0.0f32
+            for i in 0..row.bytes.len()/4 {span=pe_math.f32_max(span,std.f32.abs(art.read_f32_le(row.bytes,i*4)))}
+            return glb_exponents(row.bytes,row.stride,pe_math.f32_min(0.00005f32,span/16384.0f32))
+        }
+        if row.name=="TEXCOORD_0" {return glb_exponents(row.bytes,row.stride,1.0f32/65536.0f32)}
+        if row.name=="NORMAL" || row.name=="TANGENT" {return glb_directions(row.bytes,row.stride)}
+        if row.name=="translation" || row.name=="scale" {return glb_exponents(row.bytes,row.stride,0.00001f32)}
+    }
+    glb_plain(row.bytes,row.stride,row.kind)
+}
+
+priv fn glb_add(mut out:Vec<u8>,src:[u8]) {
+    art.push_slice(mut out,src)
+}
+
+priv fn glb_container(document:str,bin:[u8])->Vec<u8> {
+    let json_len = (document.len()+3)/4*4
+    let total = 28+json_len+bin.len()
+    let bytes = Vec.with_capacity<u8>(total)
+    art.push_u32_le(mut bytes,0x46546c67u32)
+    art.push_u32_le(mut bytes,2u32)
+    art.push_u32_le(mut bytes,total.to_u32())
+    art.push_u32_le(mut bytes,json_len.to_u32())
+    art.push_u32_le(mut bytes,0x4e4f534au32)
+    let json:[u8]=document
+    art.push_slice(mut bytes,json)
+    while bytes.len()<20+json_len {bytes.push(32u8)}
+    art.push_u32_le(mut bytes,bin.len().to_u32())
+    art.push_u32_le(mut bytes,0x004e4942u32)
+    glb_add(mut bytes,bin)
+    bytes
+}
+
+priv fn glb_finish(name:str,src:GlbArchive,compress:bool)->GlbFile {
+    let output = GlbFile{}
+    let doc = Fields.new()
+    doc.raw("asset", "{\"version\":\"2.0\",\"generator\":\"PsychoEngine modeler\"}")
+    doc.put("scene",0u64)
+    let scene = Fields.new()
+    scene.put("name",name)
+    scene.put("nodes",src.roots)
+    doc.raw("scenes","[${scene.text()}]")
+    doc.raw("nodes",glb_list(src.nodes))
+    doc.raw("meshes",glb_list(src.meshes))
+    if !src.materials.is_empty() {doc.raw("materials",glb_list(src.materials))}
+    if !src.skins.is_empty() {doc.raw("skins",glb_list(src.skins))}
+    if !src.animations.is_empty() {doc.raw("animations",glb_list(src.animations))}
+    if !src.extras.is_empty() {doc.raw("extras",src.extras)}
+    let bin=Vec.new<u8>()
+    let accessors=Vec.new<str>()
+    let views=Vec.new<str>()
+    let fallback=0u64
+    let quantized=false
+    for row in src.streams {
+        pad_bin_4(mut bin)
+        let count=row.bytes.len()/row.stride
+        let low=glb_filter(row,compress)
+        let index=row.target==34963u32
+        let packed=if !compress {Vec.new<u8>()} else if index {glb_encode_indices(low.bytes,low.stride)} else {glb_encode_vertices(low.bytes,low.stride)}
+        let decoded=if low.decoded.is_empty() {low.bytes.view_of()} else {low.decoded.view_of()}
+        let use_pack=!packed.is_empty() && packed.len()+170<decoded.len()
+        let length=if use_pack {packed.len()} else {decoded.len()}
+        output.sizes.push(length)
+        let span=Fields.new()
+        span.put("byteLength",decoded.len())
+        if row.target != 0u32 {span.put("target",row.target)}
+        if low.kind!=row.kind {span.put("byteStride",low.stride);quantized=true}
+        if use_pack {
+            span.put("buffer",1u64)
+            span.put("byteOffset",fallback)
+            fallback=(fallback+decoded.len()+3)/4*4
+            let how=Fields.new()
+            how.put("buffer",0u64)
+            how.put("byteOffset",bin.len())
+            how.put("byteLength",packed.len())
+            how.put("byteStride",low.stride)
+            how.put("count",count)
+            how.put("mode",if index {"INDICES"} else {"ATTRIBUTES"})
+            if low.filter!="NONE" {how.put("filter",low.filter)}
+            span.raw("extensions","{\"EXT_meshopt_compression\":${how.text()}}")
+            glb_add(mut bin,packed)
+        } else {
+            span.put("buffer",0u64)
+            span.put("byteOffset",bin.len())
+            glb_add(mut bin,decoded)
+        }
+        if row.name=="POSITION" {output.moved=pe_math.f32_max(output.moved,low.moved)}
+        let accessor=Fields.new()
+        accessor.put("bufferView",views.len())
+        accessor.put("componentType",low.kind)
+        accessor.put("count",count)
+        accessor.put("type",row.shape)
+        if row.normalized || low.kind!=row.kind {accessor.put("normalized",true)}
+        if row.bounds {glb_positions(mut accessor,decoded,low.stride)}
+        accessors.push(accessor.text())
+        views.push(span.text())
+        if row.target==0u32 {if row.name!="inverseBindMatrices" {output.animation+=length}}
+        else if row.lower {output.levels+=length}
+        else {output.geometry+=length}
+    }
+    let images=Vec.new<str>()
+    for image in src.images {
+        pad_bin_4(mut bin)
+        let ref=Fields.new()
+        ref.put("name",image.name)
+        ref.put("mimeType","image/png")
+        ref.put("bufferView",views.len())
+        images.push(ref.text())
+        let span=Fields.new()
+        span.put("buffer",0u64)
+        span.put("byteOffset",bin.len())
+        span.put("byteLength",image.png.len())
+        views.push(span.text())
+        output.textures+=image.png.len()
+        glb_add(mut bin,image.png)
+    }
+    if !images.is_empty() {
+        doc.raw("images",glb_list(images))
+        doc.raw("textures",glb_list(src.textures))
+    }
+    pad_bin_4(mut bin)
+    let buffers=Vec.new<str>()
+    buffers.push("{\"byteLength\":${bin.len()}}")
+    let used=src.used.clone()
+    if fallback>0 {
+        buffers.push("{\"byteLength\":$fallback,\"extensions\":{\"EXT_meshopt_compression\":{\"fallback\":true}}}")
+        output.needs.push("EXT_meshopt_compression")
+    }
+    if quantized {output.needs.push("KHR_mesh_quantization")}
+    for need in output.needs {if !used.contains(need) {used.push(need.clone())}}
+    if !used.is_empty() {doc.put("extensionsUsed",used)}
+    if !output.needs.is_empty() {doc.put("extensionsRequired",output.needs)}
+    doc.raw("accessors",glb_list(accessors))
+    doc.raw("bufferViews",glb_list(views))
+    doc.raw("buffers",glb_list(buffers))
+    output.bytes=glb_container(doc.text(),bin)
+    output
+}

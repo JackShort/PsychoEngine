@@ -1,0 +1,257 @@
+/// Multi-start camera search using damped least squares in logarithmic focal length.
+namespace pe_modeler
+
+/// Solve small N x N linear system `A x = b` via Gaussian elimination with partial pivoting.
+@deterministic
+fn photo_linear(n: u64, mut a: Vec<f64>, mut b: Vec<f64>) -> Option<Vec<f64>> {
+    for k in 0u64..n {
+        let piv = k
+        let best = std.f64.abs(a[k * n + k])
+        for i in (k + 1u64)..n {
+            let v = std.f64.abs(a[i * n + k])
+            if v >= best { best = v; piv = i }
+        }
+        if !(best > 1.0e-300) { return .None }
+        if piv != k {
+            for j in k..n {
+                let tmp = a[k * n + j]; a[k * n + j] = a[piv * n + j]; a[piv * n + j] = tmp
+            }
+            let tb = b[k]; b[k] = b[piv]; b[piv] = tb
+        }
+        let diag = a[k * n + k]
+        for i in (k + 1u64)..n {
+            let f = a[i * n + k] / diag
+            if f == 0.0 { continue }
+            for j in k..n { a[i * n + j] -= f * a[k * n + j] }
+            b[i] -= f * b[k]
+        }
+    }
+    let x = Vec.filled<f64>(n, 0.0)
+    for bi in 0u64..n {
+        let i = n - 1u64 - bi
+        let s = b[i]
+        for j in (i + 1u64)..n { s -= a[i * n + j] * x[j] }
+        x[i] = s / a[i * n + i]
+        if !std.f64.is_finite(x[i]) {return .None}
+    }
+    .Some(move x)
+}
+
+
+@derive(Copy)
+struct PhotoCandidate {
+    state: PhotoState
+    cost: f64
+}
+
+fn PhotoTask.normal(p:PhotoTask,rows:[PhotoRow])->(Vec<f64>,Vec<f64>) {
+    let n=p.open.len()
+    let a=Vec.filled<f64>(n*n,0.0)
+    let g=Vec.filled<f64>(n,0.0)
+    for row in rows {
+        for i in 0..n {
+            let slope=row.slope[p.open[i]]
+            g[i]+=slope*row.off
+            for j in i..n {a[i*n+j]+=slope*row.slope[p.open[j]]}
+        }
+    }
+    for i in 0..n {for j in 0..i {a[i*n+j]=a[j*n+i]}}
+    (move a,move g)
+}
+
+priv fn photo_cost(rows:[PhotoRow])->f64 {
+    let cost=0.0
+    for row in rows {cost+=row.off*row.off}
+    cost
+}
+
+priv fn photo_lens(fov:f64)->f64 {pe_math.libm_log(0.5/pe_math.libm_tan(kernel.radians(fov)*0.5))}
+
+priv fn photo_turn(v:DVec3,k:DVec3,sn:f64,cs:f64)->DVec3 {
+    v*cs+k.cross(v)*sn+k*(k.dot(v)*(1.0-cs))
+}
+
+priv fn PhotoTask.moved(p:PhotoTask,s:PhotoState,delta:[f64])->PhotoState {
+    let by=[0.0f64;31]
+    for i in 0..p.open.len() {by[p.open[i]]= -delta[i]}
+    let w=DVec3.new(by[0],by[1],by[2])
+    let angle=w.length()
+    let k=if angle<1.0e-15 {DVec3.ZERO} else {w/angle}
+    let (sn,cs)=pe_math.libm_sin_cos(angle)
+    let fore=photo_turn(s.fore,k,sn,cs).normalize()
+    let right=photo_turn(s.right,k,sn,cs)
+    right=(right-fore*right.dot(fore)).normalize()
+    let up=right.cross(fore)
+    let eye=photo_turn(s.eye,k,sn,cs)+right*by[3]+up*by[4]+fore*by[5]
+    let lens=kernel.clamp(s.lens+by[6],photo_lens(178.0),photo_lens(0.5))
+    let free=s.free
+    for k in 7..p.width {free[k]+=by[k]}
+    PhotoState {right,up,fore,eye,lens,free}
+}
+
+fn PhotoTask.down(p:PhotoTask,start:PhotoState,turns:u64,step:u64,omit:u64)->Option<PhotoCandidate> {
+    let s=start
+    let .Some(rows)=p.rows(s,step,omit) else {return .None}
+    let cost=photo_cost(rows)
+    let damp=1.0e-3
+    let n=p.open.len()
+    for _ in 0..turns {
+        let (a,g)=p.normal(rows)
+        let better=false
+        for _ in 0..8u64 {
+            let m=a.clone()
+            let b=g.clone()
+            for k in 0..n {m[k*n+k]+=damp*kernel.max(m[k*n+k],1.0e-9)}
+            if photo_linear(n,mut m,mut b) is .Some(by) {
+                let next=p.moved(s,by)
+                if p.rows(next,step,omit) is .Some(r) {
+                    let c=photo_cost(r)
+                    if c<cost {
+                        better=cost-c>cost*1.0e-12
+                        s=next; rows=move r; cost=c
+                        damp=kernel.max(damp*0.2,1.0e-12)
+                        break
+                    }
+                }
+            }
+            damp*=6.0
+        }
+        if !better {break}
+    }
+    if std.f64.is_finite(cost) {.Some(PhotoCandidate {state:s,cost})} else {.None}
+}
+
+/// Initial distance follows from the projected size. A point with only one
+/// unknown coordinate begins at the closest approach of its viewing ray.
+priv fn PhotoTask.start(p:PhotoTask,i:u64)->PhotoState {
+    let fov=if p.fov is .Some(f) {f} else if i<256 {18.0} else if i<512 {38.0} else {70.0}
+    let way=(i%256)/4
+    let y=1.0-(2*way+1).to_f64()/64.0
+    let back=DVec3.ZERO
+    if p.front is .Some((axis,side)) {
+        let (sn,cs)=pe_math.libm_sin_cos(-y*kernel.PI*0.5)
+        back=side.cross(axis).normalize()*cs+axis*sn
+    } else {
+        let (sn,cs)=pe_math.libm_sin_cos(way.to_f64()*2.399963229728653)
+        let radius=std.f64.sqrt(1.0-y*y)
+        back=DVec3.new(radius*cs,y,radius*sn)
+    }
+    let level=if std.f64.abs(back.y)>0.999 {DVec3.Z} else {DVec3.Y}
+    let side=level.cross(back).normalize()
+    let vertical=back.cross(side)
+    let right=if i%4==0 {side} else if i%4==1 {vertical} else if i%4==2 {-side} else {-vertical}
+    let up=back.cross(right)
+    let fore= -back
+    let s=PhotoState {right,up,fore,eye:DVec3.ZERO,lens:photo_lens(fov),free:[0.0;31]}
+    let (wide,broad)=(0.0f64,0.0f64)
+    let (m,q)=(DVec3.ZERO,DVec2.ZERO)
+    for a in p.places {m=m+a.base;q=q+a.pixel}
+    for rim in p.rims {
+        if rim.slot!=0 {s.free[rim.slot]=0.5}
+        let r=rim.now(s)
+        let lo=rim.on[0]
+        let hi=lo
+        for pt in rim.on {lo=kernel.min2(lo,pt); hi=kernel.max2(hi,pt)}
+        let delta=(hi-lo)*0.5
+        broad+=kernel.max(1.0,delta.dot(delta))
+        wide+=r*r
+    }
+    let n=p.places.len().to_f64()
+    m=m/n; q=q/n
+    let reach=0.0
+    for a in p.places {
+        let flat=DVec2.new((a.base-m).dot(right),(a.base-m).dot(up))
+        wide+=flat.dot(flat)
+        broad+=(a.pixel-q).dot(a.pixel-q)
+        reach=kernel.max(reach,(m-a.base).dot(fore))
+    }
+    let f=s.focal(p)
+    let far=kernel.clamp(f*std.f64.sqrt(wide/kernel.max(1.0e-9,broad)),reach+1.2,1.0e4)
+    let off=(q-p.size*0.5)*(far/f)
+    s.eye=m-fore*far-right*off.x+up*off.y
+    for j in 0..p.places.len() {
+        let a=p.places[j]
+        let count=0u64
+        let k=0u64
+        for d in 0..3u64 {if a.free[d]!=0 {count+=1;k=d}}
+        if count!=1 {continue}
+        let pixel=a.pixel
+        if j>=p.spots {
+            pixel=DVec2.ZERO
+            let on=p.rims[j-p.spots].on.view_of()
+            for pt in on {pixel=pixel+pt}
+            pixel=pixel/on.len().to_f64()
+        }
+        let d=(pixel-p.size*0.5)/f
+        let ray=(fore+right*d.x-up*d.y).normalize()
+        let e=photo_axis(k)
+        let w=a.now(s)-s.eye
+        let b=e.dot(ray)
+        let t=(b*w.dot(ray)-e.dot(w))/kernel.max(1.0-b*b,1.0e-3)
+        s.free[a.free[k]]=kernel.clamp(t,-20.0,20.0)
+    }
+    s
+}
+
+fn PhotoTask.camera(p:PhotoTask,s:PhotoState)->SolvedCamera {
+    let far=kernel.max((-s.eye).dot(s.fore),1.0e-3)
+    let eye=p.middle+s.eye*p.unit
+    let target=p.middle+(s.eye+s.fore*far)*p.unit
+    let fov_deg=2.0*kernel.degrees(pe_math.libm_atan(0.5/pe_math.libm_exp(s.lens)))
+    let fwd=kernel.normalize_or(target-eye,DVec3.Z)
+    let above=if std.f64.abs(fwd.y)>0.99995 {-DVec3.Z} else {DVec3.Y}
+    let side=fwd.cross(above).normalize()
+    let over=side.cross(fwd)
+    let roll_deg=kernel.degrees(pe_math.libm_atan2(-s.up.dot(side),s.up.dot(over)))
+    SolvedCamera {eye,target,fov_deg,roll_deg}
+}
+
+priv fn photo_same(a:PhotoState,b:PhotoState)->bool {
+    a.right.dot(b.right)>0.9995 && a.up.dot(b.up)>0.9995 && a.fore.dot(b.fore)>0.9995 &&
+        (a.eye-b.eye).length()<0.05*kernel.max(a.eye.length(),b.eye.length())
+}
+
+priv fn photo_order(results:[Option<PhotoCandidate>])->Vec<PhotoCandidate> {
+    let list:Vec<PhotoCandidate>=[]
+    for result in results {if result is .Some(x) {list.push(x)}}
+    list.sort_by(|a:PhotoCandidate,b:PhotoCandidate|->Ordering {
+        if a.cost<b.cost {.Less} else if a.cost>b.cost {.Greater} else {.Equal}
+    })
+    move list
+}
+
+fn PhotoTask.search(p:PhotoTask,pixel:f64)->Vec<PhotoCandidate> {
+    let step=1u64
+    for r in p.rims {step=std.num.max(step,(r.on.len()+11)/12)}
+    let n=if p.fov is .Some(_) {256u64} else {768u64}
+    let first=kernel.check.each(n,8,|i:u64|->Option<PhotoCandidate> {p.down(p.start(i),6,step,p.spots)})
+    let list=photo_order(first)
+    for pass in 0..2u64 {
+        let keep=if pass==0 {64u64} else {24u64}
+        let turns=if pass==0 {12u64} else {200u64}
+        let next=kernel.check.each(std.num.min(keep,list.len()),1,|i:u64|->Option<PhotoCandidate> {
+            p.down(list[i].state,turns,1,p.spots)
+        })
+        list=photo_order(next)
+    }
+    let chosen:Vec<PhotoCandidate>=[]
+    if list.is_empty() {return move chosen}
+    let threshold=list[0].cost*2.0+pixel*pixel*0.5*p.count.to_f64()
+    for c in list {
+        if c.cost>threshold {break}
+        let same=for old in chosen {if photo_same(old.state,c.state) {break true}} else {false}
+        if !same {chosen.push(c)}
+    }
+    for pass in 0..2u64 {
+        let keep:Vec<PhotoCandidate>=[]
+        for c in chosen {
+            let camera=p.camera(c.state)
+            let good=if pass==0 {std.f64.abs(camera.roll_deg)<90.0}
+                else if p.front is .Some((axis,side)) {(camera.eye-p.middle).dot(side.cross(axis))>=0.0}
+                else {true}
+            if good {keep.push(c)}
+        }
+        if !keep.is_empty() {chosen=move keep}
+    }
+    move chosen
+}

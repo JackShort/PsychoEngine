@@ -1,0 +1,196 @@
+/// Replay frame captures use the same settled, held simulation and camera as
+/// view.diagnose. Every public channel reuses that frame's retained evidence.
+namespace engine
+
+fn replay_frame_request(
+    args: std.json.Value, settings: RenderCaptureSettings, revision: str, request: str,
+) -> Result<std.json.Value, EngineFault> {
+    let req = empty_object()
+    if args is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let key = keys[i]
+            match key {
+                "session" | "build" | "backend" | "run" | "recording" | "tick" |
+                "profile" | "previewStops" => set_member(mut req, key, values[i].clone())
+                "camera" => {
+                    let field = if values[i] is .Str { .. } { "shot" } else { "camera" }
+                    set_member(mut req, field, values[i].clone())
+                }
+                "revision" | "requestKey" | "key" | "source" | "resolution" |
+                "width" | "height" | "pass" | "passes" | "warmup" => {}
+                "pathTrace" if values[i] is .Bool { value: false } || values[i] is .Null => {}
+                _ => return .Err(EngineFault.new("invalid_request", "${key} is not a replay capture option"))
+            }
+        }
+    }
+    set_member(mut req, "requestKey", text_value("capture/${request}"))
+    set_member(mut req, "revision", text_value(revision))
+    set_member(mut req, "width", std.json.Value.from_u64(settings.width.to_u64()))
+    set_member(mut req, "height", std.json.Value.from_u64(settings.height.to_u64()))
+    set_member(mut req, "warmup", std.json.Value.from_u64(settings.warmup.to_u64()))
+    let passes = Vec.with_capacity<std.json.Value>(settings.passes.len())
+    for key in settings.passes { passes.push(text_value(key)) }
+    set_member(mut req, "passes", list_value(move passes))
+    .Ok(move req)
+}
+
+priv fn frame_file(
+    svc: EngineService, id: str, name: str, preview: bool,
+) -> Result<std.json.Value, EngineFault> {
+    let .Some(desc) = svc.evidence.descriptors.get_view(id) else {
+        return .Err(EngineFault.new("corrupt_evidence", "missing frame artifact '${id}'"))
+    }
+    let meta = parse_json_obj(desc.metadata_json)?
+    let file = if preview {
+        "${name}.png"
+    } else {
+        let label = j_req_str(meta, "label")?
+        "${label}.bin"
+    }
+    let row = empty_object()
+    set_member(mut row, "file", text_value(file))
+    set_member(mut row, "id", text_value(id))
+    set_member(mut row, "digest", text_value(desc.digest))
+    set_member(mut row, "metadata", move meta)
+    .Ok(move row)
+}
+
+priv fn frame_preview_path(
+    svc: EngineService, dir: str, id: str, token: str,
+) -> Result<str, EngineFault> needs { std.sys.Fs } {
+    let .Some(desc) = svc.evidence.descriptors.get_view(id) else {
+        return .Err(EngineFault.new("corrupt_evidence", "missing preview '${id}'"))
+    }
+    let .Some(data) = svc.evidence.blobs.get_view(desc.digest) else {
+        return .Err(EngineFault.new("corrupt_evidence", "missing pixels for preview '${id}'"))
+    }
+    let dest = "${dir}/${id}.png"
+    let tmp = "${dest}.${token}.part"
+    if (try std.sys.Fs.write(tmp, data.clone())).is_err() || (try std.sys.Fs.rename(tmp, dest)).is_err() {
+        let _ = try std.sys.Fs.remove(tmp)
+        return .Err(EngineFault.new("io_error", "failed writing preview '${dest}'"))
+    }
+    .Ok(dest)
+}
+
+fn replay_frame_bundle(
+    mut svc: EngineService, req: std.json.Value, settings: RenderCaptureSettings, raw_report: str,
+) -> Result<str, EngineFault> needs { std.sys.Fs, std.sys.Process } {
+    let report = parse_json_obj(raw_report)?
+    let evidence = j_req_str(report, "evidence")?
+    if j_opt_str(report, "verdict") != .Some("pass") {
+        let why = j_opt_str(report, "reason") ?? j_opt_str(report, "error") ?? "diagnostic frame failed"
+        return .Err(EngineFault.new("preview_failed", "Capture failed: ${why} (evidence ${evidence})"))
+    }
+    let revision = j_req_str(report, "revision")?
+    let .Some(images) = report.get_view("captures") else {
+        return .Err(EngineFault.new("preview_failed", "missing diagnostic captures"))
+    }
+    let .Some(raw) = report.get_view("buffers") else {
+        return .Err(EngineFault.new("preview_failed", "missing diagnostic buffers"))
+    }
+    let .Some(context) = raw.get_view("context") else {
+        return .Err(EngineFault.new("preview_failed", "missing diagnostic context buffers"))
+    }
+    let beauty = j_req_str(images, "presented")?
+    let sight = j_req_str(context, "sight")?
+    let .Some(image) = svc.evidence.descriptors.get_view(beauty) else {
+        return .Err(EngineFault.new("corrupt_evidence", "missing presented image"))
+    }
+    let descriptor = parse_json_obj(image.to_json())?
+    let out = empty_object()
+    set_member(mut out, "source", text_value("replay"))
+    for key in ["build", "revision", "tick", "frameStamp", "camera", "depthRange", "evidence", "backend", "backendFallback", "runner", "warm", "loaded", "reloaded", "streamedCells", "notices"] {
+        if report.get_view(key) is .Some(value) { set_member(mut out, key, value.to_owned()) }
+    }
+    if req.get_view("previewStops") is .Some(stops) { set_member(mut out, "previewStops", stops.to_owned()) }
+    if report.get_view("frameStamp") is .Some(stamp) && stamp.get_view("digest") is .Some(digest) {
+        set_member(mut out, "digest", digest.to_owned())
+    }
+    let cap_id = svc.store.mint_token("cap")
+    let dir = match svc.folder {
+        .Some(folder) => "${folder.root}/.engine/previews"
+        .None => "/tmp/pe-preview-${std.sys.Process.pid()}-${cap_id}"
+    }
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() {
+        return .Err(EngineFault.new("io_error", "failed creating preview directory '${dir}'"))
+    }
+    let captures = empty_object()
+    let buffers = empty_object()
+    let paths = empty_object()
+    let files = empty_object()
+    let previews = Vec.new<std.json.Value>()
+    let names = pe_codec.SortedMap.new<str>()
+    for key in settings.passes { let _ = names.insert(public_pass_name(key), key.clone()) }
+    set_member(mut buffers, "sight", text_value(sight))
+    for i in 0u64..(names.len() + 1u64) {
+        let name = if i == 0u64 { "beauty" } else { names.keys_view()[i - 1u64].clone() }
+        let key = if i == 0u64 { "presented" } else { names.get_cloned(name) ?? name.clone() }
+        let image_id = if i == 0u64 { beauty.clone() } else { j_req_str(images, "context-${key}")? }
+        let path = frame_preview_path(svc, dir, image_id, cap_id)?
+        let row = empty_object()
+        set_member(mut captures, name, text_value(image_id))
+        set_member(mut row, "preview", frame_file(svc, image_id, name, true)?)
+        if i != 0u64 {
+            let buf = j_req_str(context, key)?
+            set_member(mut buffers, name, text_value(buf))
+            set_member(mut row, "buffers", frame_file(svc, buf, name, false)?)
+        }
+        set_member(mut paths, name, text_value(path))
+        previews.push(text_value(path))
+        set_member(mut files, name, move row)
+    }
+    let mask = empty_object()
+    set_member(mut mask, "buffers", frame_file(svc, sight, "sight", false)?)
+    set_member(mut files, "sight", move mask)
+    set_member(mut out, "captures", move captures)
+    set_member(mut out, "buffers", move buffers)
+    set_member(mut out, "image", move descriptor)
+    set_member(mut out, "thumbnails", list_value([text_value(beauty)]))
+    let bundle = out.clone()
+    set_member(mut bundle, "operation", text_value("render.capture.bundle"))
+    set_member(mut bundle, "files", move files)
+    let (doc, path) = write_manifest_bundle_to_disk(mut svc, revision, std.json.encode<std.json.Value>(bundle), dir)?
+    set_member(mut out, "id", text_value(cap_id))
+    set_member(mut out, "ok", std.json.Value.Bool { value: true })
+    set_member(mut out, "width", std.json.Value.from_u64(settings.width.to_u64()))
+    set_member(mut out, "height", std.json.Value.from_u64(settings.height.to_u64()))
+    set_member(mut out, "manifest", text_value(doc.id))
+    set_member(mut out, "manifestPath", text_value(path))
+    set_member(mut out, "paths", move paths)
+    set_member(mut out, "previews", list_value(move previews))
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+/// Roughness, metallic and occlusion share one material readback. UV checker
+/// shares the UV coordinates. Evidence retains each requested public view.
+fn diagnostic_backing_passes(keys: [str]) -> Vec<str> {
+    let planes = Vec.with_capacity<str>(keys.len())
+    for key in keys {
+        let plane = diag_buffer_of(key)
+        let duplicate = false
+        for item in planes {
+            if item == plane { duplicate = true; break }
+        }
+        if !duplicate { planes.push(move plane) }
+    }
+    move planes
+}
+
+test "diagnostic frame defaults and shared attachments follow the capture route" {
+    let .Ok(args) = parse_json_obj("{\"camera\":\"hero\",\"passes\":[\"roughness\",\"metallic\",\"uvChecker\",\"uv\",\"depth\",\"ids\"]}") else { assert false; return }
+    let .Ok(req) = RenderCaptureSettings.parse("render.capture", args, .None) else { assert false; return }
+    assert req.width == 960u32 && req.height == 540u32 && req.warmup == 8u32 && !req.jitter
+    let .Ok(call) = replay_frame_request(args, req, "revision-1", "proof") else { assert false; return }
+    assert j_opt_str(call, "shot") == .Some("hero") && call.get_view("camera") is .None
+    assert req.passes.len() == 6u64
+    let planes = diagnostic_backing_passes(req.passes.view_of())
+    assert planes.len() == 3u64 && planes[0u64] == "material" && planes[1u64] == "uv" && planes[2u64] == "sight"
+    for text in ["{\"passes\":[\"depth\"],\"warmup\":0}", "{\"passes\":[\"depth\"],\"jitter\":true}"] {
+        let .Ok(value) = parse_json_obj(text) else { assert false; return }
+        assert RenderCaptureSettings.parse("render.capture", value, .None) is .Err(_)
+    }
+    let .Ok(traced) = parse_json_obj("{\"pathTrace\":true,\"passes\":[\"depth\"]}") else { assert false; return }
+    let .Ok(trace) = RenderCaptureSettings.parse("render.capture", traced, .None) else { assert false; return }
+    assert trace.warmup == 16u32 && trace.jitter && trace.width == 1280u32
+}

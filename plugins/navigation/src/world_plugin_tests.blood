@@ -1,0 +1,458 @@
+/// End-to-end `world.WorldPlugin` (`pe_navigation.Sim`), `world.Run.start_with`, non-flat/brushed/water
+/// terrain baking, live `navigate`/`route`/`check`/`inspect` calls, `MeshKeeper` dynamic rebake,
+/// `save_snapshot`/`restore_snapshot`/`seek` determinism, and real `AuthorCtx` host-storage tests
+/// (ported from `origin/main:plugins/navigation/src/{sim.rs,author.rs}`).
+namespace pe_navigation
+
+// --- Single-plugin `world.PluginSet` for `pe_navigation.Sim`
+
+struct OneNav { nav: Option<SimState> }
+
+fn OneNav.new() -> OneNav { OneNav { nav: .None } }
+
+impl world.PluginServices for OneNav {
+    fn walkable(s: OneNav, point: pe_math.Vec3) -> Option<bool> {
+        match s.nav { .Some(st) => world.PluginServices.walkable(st, point), .None => .None }
+    }
+
+    fn floor(s: OneNav, from: pe_math.Vec3, to: pe_math.Vec3) -> Option<f32> {
+        match s.nav { .Some(st) => world.PluginServices.floor(st, from, to), .None => .None }
+    }
+
+    fn has_profile(s: OneNav, profile: str) -> bool {
+        match s.nav { .Some(st) => world.PluginServices.has_profile(st, profile), .None => false }
+    }
+}
+
+impl world.PluginSet for OneNav {
+    fn start(_like: OneNav, project: world.Project, seed: u32, terrain: world.Terrain) -> Result<OneNav, Vec<world.Issue>> {
+        let issues = Vec.new<world.Issue>()
+        let roll = world.PluginRoll.new()
+        roll.enter<SimState, OneNav, Sim<OneNav>>(Sim {}, project, mut issues)
+        let s = OneNav.new()
+        if !roll.order(project, mut issues).is_empty() {
+            s.nav = world.start_plugin<SimState, OneNav, Sim<OneNav>>(Sim {}, project, seed, terrain, mut issues)
+        }
+        if issues.is_empty() { .Ok(move s) } else { .Err(move issues) }
+    }
+
+    fn duplicate(s: OneNav) -> OneNav { OneNav { nav: s.nav.clone() } }
+
+    // The mesh keeper contains in-flight repair work, as in the stock sets.
+    fn copy_for_checkpoint(s: OneNav) -> OneNav { OneNav { nav: s.nav.clone() } }
+    fn copy_without_tables(s: OneNav) -> OneNav { OneNav { nav: world.state_without_tables(s.nav) } }
+
+    fn move_tables(mut s: OneNav, mut from: OneNav) { world.hand_tables(mut s.nav, mut from.nav) }
+
+    fn run(
+        mut s: OneNav, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<(), str> {
+        if std.mem.replace(mut s.nav, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<OneNav> = Sim {}
+            let done = world.run_plugin(plugin, mut own, phase, at, terrain, s, mut physics, mut poses)
+            s.nav = .Some(move own)
+            done?
+        }
+        .Ok(())
+    }
+
+    fn refresh(mut s: OneNav, terrain: world.Terrain, physics: world.Physics, poses: world.Poses) -> Result<(), str> {
+        if std.mem.replace(mut s.nav, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<OneNav> = Sim {}
+            let done = world.refresh_plugin(plugin, mut own, terrain, physics, poses)
+            s.nav = .Some(move own)
+            done?
+        }
+        .Ok(())
+    }
+
+    fn step_physics(_s: OneNav, mut physics: world.Physics, terrain: world.Terrain, water_y: f32, tick: u32) -> Result<(), str> {
+        physics.step_at(terrain, water_y, tick)
+    }
+
+    fn states(s: OneNav) -> pe_plugin.PluginStateStore {
+        let out = pe_plugin.PluginStateStore.new()
+        if s.nav is .Some(state) { out.put_state("navigation", state) }
+        out
+    }
+
+    fn query(
+        s: OneNav, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        physics: world.Physics, poses: world.Poses,
+    ) -> Result<str, str> {
+        let plugin: Sim<OneNav> = Sim {}
+        if id == "navigation" && s.nav is .Some(state) {
+            return world.ask_plugin(plugin, state, method, args_json, at, terrain, s, physics, poses)
+        }
+        .Err("inactive plugin ${id}")
+    }
+
+    fn query_rows(
+        _s: OneNav, id: str, _method: str, _args_json: str, _at: world.PluginTick, _terrain: world.Terrain,
+        _physics: world.Physics, _poses: world.Poses,
+    ) -> Result<world.PluginRows, str> { .Err("inactive plugin ${id}") }
+
+    fn command(
+        mut s: OneNav, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<str, str> {
+        if id == "navigation" {
+            if std.mem.replace(mut s.nav, Option<SimState>.None) is .Some(taken) {
+                let own = move taken
+                let plugin: Sim<OneNav> = Sim {}
+                let answer = world.tell_plugin(plugin, mut own, method, args_json, at, terrain, s, mut physics, mut poses)
+                s.nav = .Some(move own)
+                return answer
+            }
+        }
+        .Err("inactive plugin ${id}")
+    }
+}
+
+priv fn mk_world_project(game_json: str, scene_json: str) -> world.Project needs { std.test.Asserts } {
+    let texts = world.ProjectTexts.new(game_json)
+    let _ = texts.scenes.insert("main", scene_json.clone())
+    let _ = texts.scripts.insert("game", "")
+    let reading = world.read_project(texts)
+    std.test.assert_eq("project issues", reading.issues.len(), 0u64)
+    reading.project.clone_project()
+}
+
+priv fn nav_query(run: world.Run<world.StillModule, OneNav>, method: str, args: str) -> Result<str, str> {
+    let play = run.state.play
+    let at = world.PluginTick.at(run.state.tick, 7u32, play.water_y)
+    world.PluginSet.query(run.plugins, "navigation", method, args, at, play.terrain, play.physics, play.poses)
+}
+
+// ============================================================================
+// 1. Dormancy, Validation & Non-Flat / Brushed / Water Terrain Walkability
+// ============================================================================
+
+test "world plugin: dormancy, validation, baked wall, and hills/brush/sea terrain walkability" {
+    let plugin: Sim<OneNav> = Sim {}
+    let blank_g = r#"{"schema":1,"id":"blank","name":"Blank","scene":"main","seed":1,"tickLimit":600,"rules":"game","environment":{"waterY":-2},"terrain":{"form":"flat"},"play":{"state":{},"controls":{}}}"#
+    let cam_s = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"cam","components":{"Transform":{"translation":[0,4,8]},"Camera":{"target":[0,0,0],"fov":50}}}]}"#
+    let blank_p = mk_world_project(blank_g, cam_s)
+    assert !world.WorldPlugin.is_active(plugin, blank_p)
+
+    // play.navigation activates plugin even without pluginConfigs.navigation
+    let nav_g = r#"{"schema":1,"id":"nav","name":"Nav","scene":"main","seed":7,"tickLimit":600,"rules":"game","environment":{"waterY":-2},"terrain":{"form":"flat"},"play":{"state":{},"controls":{},"navigation":{"bounds":[-6,-6,6,6],"cell":0.5}}}"#
+    let wall_s = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"cam","components":{"Transform":{"translation":[0,4,8]},"Camera":{"target":[0,0,0],"fov":50}}},{"id":"wall","name":"wall","components":{"Transform":{"translation":[2,1,0]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.5,1.0,2.0]}}}}]}"#
+    let nav_p = mk_world_project(nav_g, wall_s)
+    assert world.WorldPlugin.is_active(plugin, nav_p)
+    assert world.WorldPlugin.validate_project(plugin, nav_p).is_empty()
+
+    // Explicit pluginConfigs.navigation = false keeps plugin dormant even if play.navigation is set
+    let off_p = nav_p.clone_project()
+    let _ = off_p.game.plugin_configs.insert("navigation", "false")
+    assert !world.WorldPlugin.is_active(plugin, off_p)
+
+    // Invalid pluginConfigs.navigation reported cleanly in validate_project
+    let bad_p = nav_p.clone_project()
+    let _ = bad_p.game.plugin_configs.insert("navigation", "{\"cell\":0.001}")
+    assert !world.WorldPlugin.validate_project(plugin, bad_p).is_empty()
+
+    // Run with baked wall in world.Run.start_with
+    let .Ok(run) = world.Run.start_with(nav_p, "", world.StillModule.new(), OneNav.new(), 7u32) else { assert false; return }
+    assert world.PluginServices.walkable(run.plugins, pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32)) == .Some(true)
+    assert world.PluginServices.walkable(run.plugins, pe_math.Vec3.new(2.0f32, 0.0f32, 0.0f32)) == .Some(false)
+    assert world.PluginServices.walkable(run.plugins, pe_math.Vec3.new(10.0f32, 0.0f32, 0.0f32)) == .Some(false)
+    assert world.PluginServices.walkable(run.plugins, pe_math.Vec3.new(0.0f32, 4.0f32, 0.0f32)) == .Some(false)
+    assert nav_query(run, "walkable", "{\"point\":[0,0,0]}") == .Ok("{\"walkable\":true}")
+    assert nav_query(run, "walkable", "{\"point\":[2,0,0]}") == .Ok("{\"walkable\":false}")
+
+    // Non-flat brushed hills + sea terrain (NO flat-ground-only limitation!)
+    let hills_g = r#"{"schema":1,"id":"hills","name":"Hills","scene":"main","seed":7,"tickLimit":600,"rules":"game","environment":{"waterY":0},"terrain":{"form":"hills","elevation":1.2,"relief":0.6,"wavelength":18,"water":"sea","wadeDepth":0.3,"brushes":[{"center":[0,0],"radius":4,"core":0.5,"add":0.5}]},"play":{"state":{},"controls":{},"navigation":{"bounds":[-6,-6,6,6],"cell":0.5}},"pluginConfigs":{"navigation":{}}}"#
+    let hills_p = mk_world_project(hills_g, cam_s)
+    let .Ok(hrun) = world.Run.start_with(hills_p, "", world.StillModule.new(), OneNav.new(), 7u32) else { assert false; return }
+    let h0 = hrun.state.play.terrain.height(0.0f32, 0.0f32)
+    assert h0 > 1.0f32
+    assert world.PluginServices.walkable(hrun.plugins, pe_math.Vec3.new(0.0f32, h0, 0.0f32)) == .Some(true)
+    assert world.PluginServices.walkable(hrun.plugins, pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32)) == .Some(false)
+}
+
+// ============================================================================
+// 2. Live Navigation Movement (`navigate` / `route` / `check`), Dynamic Blocker & Snapshot/Seek Determinism
+// ============================================================================
+
+test "world plugin: live navigate around pier, route/check invalidation, snapshot/restore/seek determinism" {
+    let g = r#"{"schema":1,"id":"pier","name":"Pier","scene":"main","seed":17,"tickLimit":600,"rules":"game","environment":{"waterY":-2},"terrain":{"form":"flat"},"play":{"state":{},"controls":{},"navigation":{"bounds":[-6,-4,6,4],"cell":0.5,"blockers":["crate"]}},"pluginConfigs":{"navigation":{}}}"#
+    let s = r#"{"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"cam","components":{"Transform":{"translation":[0,6,10]},"Camera":{"target":[0,0,0],"fov":50}}},
+        {"id":"walker","name":"walker","components":{"Transform":{"translation":[-4.25,0.9,0.25]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}}}},
+        {"id":"pier","name":"pier","components":{"Transform":{"translation":[0,1,0]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[1.0,1.0,1.0]}}}},
+        {"id":"crate","name":"crate","components":{"Transform":{"translation":[0,1,3.0]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"box","halfExtents":[0.5,1.0,0.7]}}}}
+    ]}"#
+    let proj = mk_world_project(g, s)
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), OneNav.new(), 17u32) else { assert false; return }
+
+    // 1. Live route query produces real ticket & path around pier
+    let .Ok(rt_json) = nav_query(run, "route", "{\"actor\":\"walker\",\"to\":[4.25,0,0.25],\"polygons\":true}") else { assert false; return }
+    assert rt_json.contains("\"reachable\":true") && rt_json.contains("\"status\":\"ready\"") && rt_json.contains("\"ticket\":{")
+    let rt_val = std.json.Value.parse(rt_json) catch { _ => { assert false; return } }
+    let .Some(tkt_val) = rt_val.get_view("ticket") else { assert false; return }
+    let check_args = "{\"ticket\":${std.json.Value.encode(tkt_val)}}"
+    let .Ok(chk_ok) = nav_query(run, "check", check_args) else { assert false; return }
+    assert chk_ok.contains("\"valid\":true") && chk_ok.contains("\"changed\":false")
+
+    // 2. Issue `navigation.navigate` command & drive walker across ticks
+    assert run.state.play.wish_plugin("world", "go", "navigation", "navigate", "{\"actor\":\"walker\",\"to\":[4.25,0,0.25],\"speed\":4.0,\"acceptance\":0.1}") is .Ok(_)
+    assert run.step() is .Ok(_)
+    assert run.state.play.plugin_answer("world", "go") == .Some("{\"accepted\":true,\"actor\":\"walker\"}")
+
+    // Step 30 ticks, take snapshot, step across SNAP_INTERVAL (120), restore snapshot and verify bit-exact replay + seek + fork!
+    assert run.step_n(30u32) is .Ok(_)
+    let snap31 = run.save_snapshot()
+    let dig31 = run.digest()
+    assert run.step_n(90u32) is .Ok(_)
+    let dig121 = run.digest()
+    let .Some(p121) = run.state.play.physics.pose("walker") else { assert false; return }
+    assert p121.translation[0u64] > -1.0f32 // walker made real progress around the pier!
+    assert run.step_n(30u32) is .Ok(_)
+    let dig151 = run.digest()
+
+    assert run.restore_snapshot(snap31) == .Ok(dig31.clone())
+    assert run.step_n(90u32) is .Ok(_)
+    std.test.assert_eq("bit-exact replay after restore", run.digest(), dig121)
+    assert run.step_n(30u32) is .Ok(_)
+    std.test.assert_eq("bit-exact replay to 151", run.digest(), dig151)
+    assert run.seek(121u32) == .Ok(dig121.clone())
+    assert run.step_n(30u32) is .Ok(_)
+    std.test.assert_eq("bit-exact replay after seek", run.digest(), dig151)
+    let .Ok(branch) = run.fork(121u32) else { assert false; return }
+    assert branch.step_n(30u32) is .Ok(_)
+    std.test.assert_eq("bit-exact replay after fork", branch.digest(), dig151)
+
+    // Continue until arrival
+    assert run.step_n(150u32) is .Ok(_)
+    let .Some(p_end) = run.state.play.physics.pose("walker") else { assert false; return }
+    assert std.f32.abs(p_end.translation[0u64] - 4.25f32) < 0.25f32
+    assert std.f32.abs(p_end.translation[2u64] - 0.25f32) < 0.25f32
+}
+
+// ============================================================================
+// 3. Real `AuthorCtx` Project Storage: All 8 Commands (Real `check`, Real `prove`, Real Tables!)
+// ============================================================================
+
+priv struct MockAuthorHost {
+    records: pe_codec.SortedMap<str>
+    revision: u64
+}
+
+priv fn MockAuthorHost.new(game_json: str, scene_json: str) -> MockAuthorHost {
+    let recs = pe_codec.SortedMap.new<str>()
+    let _ = recs.insert("game.json", game_json.clone())
+    let _ = recs.insert("scenes/main.scene.json", scene_json.clone())
+    MockAuthorHost { records: move recs, revision: 1u64 }
+}
+
+priv fn MockAuthorHost.call(mut h: MockAuthorHost, cmd: str, args: str) -> Result<str, pe_plugin.PluginError> {
+    let ap = NavigationAuthorPlugin {}
+    let cmds = pe_plugin.CommandRegistry.new()
+    if (try pe_plugin.AuthorPlugin.register_commands(ap, mut cmds)) is .Err(e) { return .Err(e) }
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r_${h.revision}")
+    for _ in 0u64..16u64 {
+        let r = try pe_plugin.dispatch_author_command(ap, cmds, mut ctx, cmd, args)
+        if r is .Err(.Waiting) {
+            let .Some(ask) = ctx.take_open() else {
+                return .Err(pe_plugin.PluginError.ValidationFailed { reason: "waiting without ask" })
+            }
+            let ans: pe_plugin.Answer = match ask {
+                .Record { path } => match h.records.get_cloned(path) {
+                    .Some(t) => .Text { text: move t }
+                    .None => .Nothing
+                }
+                _ => .Nothing
+            }
+            ctx.answer(move ask, move ans)
+            continue
+        }
+        if r is .Ok(_) && !ctx.changed.is_empty() {
+            for i in 0u64..ctx.changed.len() {
+                let ch = ctx.changed[i]
+                match ch.text {
+                    .Some(t) => { let _ = h.records.insert(ch.path.clone(), t.clone()) }
+                    .None => { let _ = h.records.remove(ch.path) }
+                }
+            }
+            h.revision += 1u64
+        }
+        return r
+    }
+    .Err(pe_plugin.PluginError.ValidationFailed { reason: "exceeded ask loop" })
+}
+
+test "author host: configure, inspect all 6 tables, route, real check invalidation, real prove & clear" {
+    let base_game = r#"{"schema":1,"id":"author_nav","name":"AuthorNav","scene":"main","seed":1,"tickLimit":600,"rules":"game","environment":{"waterY":-2},"terrain":{"form":"flat"},"play":{"state":{},"controls":{}}}"#
+    let scene_open = r#"{"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"cam","components":{"Transform":{"translation":[0,5,9]},"Camera":{"target":[0,0,0],"fov":50}}},
+        {"id":"walker","name":"walker","components":{"Transform":{"translation":[-4.25,0.9,0.25]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}}}},
+        {"id":"crate","name":"crate","components":{"Transform":{"translation":[0,1,3.0]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"box","halfExtents":[0.5,1.0,0.7]}}}}
+    ]}"#
+    let host = MockAuthorHost.new(base_game, scene_open)
+
+    // 1. Unconfigured inspect -> configured:false
+    let .Ok(u_ins) = host.call("navigation.inspect", "{}") else { assert false; return }
+    assert u_ins.contains("\"configured\":false")
+
+    // 2. Configure writes game.play.navigation into game.json
+    let .Ok(cfg_res) = host.call("navigation.configure", r#"{"value":{"bounds":[-6,-4,6,4],"cell":0.5}}"#) else { assert false; return }
+    assert cfg_res.contains("\"configured\":true")
+    let .Some(saved_game) = host.records.get_cloned("game.json") else { assert false; return }
+    assert saved_game.contains("\"navigation\":")
+
+    // 3. Inspect summary + source:true + all 6 tables (`polygons`, `cells`, `portals`, `blockers`, `traversals`, `regions`)
+    let .Ok(sum_ins) = host.call("navigation.inspect", "{\"source\":true}") else { assert false; return }
+    assert sum_ins.contains("\"configured\":true") && sum_ins.contains("\"polygons\":1") && sum_ins.contains("\"source\":{")
+    for tbl in ["polygons", "cells", "portals", "blockers", "traversals", "regions"] {
+        let .Ok(tr) = host.call("navigation.inspect", "{\"table\":\"${tbl}\",\"limit\":16}") else { assert false; return }
+        assert tr.contains("\"table\":\"${tbl}\"") && tr.contains("\"rows\":[")
+    }
+    // Wrong expectedRevision rejected
+    assert host.call("navigation.inspect", "{\"table\":\"polygons\",\"expectedRevision\":\"stale-rev\"}") is .Err(_)
+
+    // 4. Route from actor "walker" -> produces real ticket
+    let .Ok(rt_s) = host.call("navigation.route", "{\"actor\":\"walker\",\"to\":[4.25,0,0.25],\"polygons\":true}") else { assert false; return }
+    assert rt_s.contains("\"status\":\"ready\"") && rt_s.contains("\"reachable\":true")
+    let rt_v = std.json.Value.parse(rt_s) catch { _ => { assert false; return } }
+    let .Some(tkt_v) = rt_v.get_view("ticket") else { assert false; return }
+    let tkt_arg = "{\"ticket\":${std.json.Value.encode(tkt_v)}}"
+
+    // 5. Real `navigation.check` (NOT a fake stub!):
+    //    (a) unchanged scene -> valid:true, changed:false
+    let .Ok(chk1) = host.call("navigation.check", tkt_arg) else { assert false; return }
+    assert chk1.contains("\"valid\":true") && chk1.contains("\"changed\":false")
+
+    //    (b) crate moves into corridor at [0,1,0] -> valid:false, changed:true, cites "crate"!
+    let scene_blocked = scene_open.replace("[0,1,3.0]", "[0,1,0.0]")
+    let _ = host.records.insert("scenes/main.scene.json", scene_blocked)
+    let .Ok(chk2) = host.call("navigation.check", tkt_arg) else { assert false; return }
+    assert chk2.contains("\"valid\":false") && chk2.contains("\"changed\":true") && chk2.contains("\"body\":\"crate\"")
+
+    // Restore open scene
+    let _ = host.records.insert("scenes/main.scene.json", scene_open)
+
+    // 6. Real `navigation.prove` (NOT a fake stub!):
+    //    (a) open corridor -> controllerVerified:true, arrived:true, real trace!
+    let .Ok(pr_ok) = host.call("navigation.prove", "{\"actor\":\"walker\",\"goal\":{\"to\":[2.0,0,0.25],\"speed\":4.0,\"acceptance\":0.1},\"ticks\":240,\"stride\":20}") else { assert false; return }
+    assert pr_ok.contains("\"controllerVerified\":true") && pr_ok.contains("\"arrived\":true") && pr_ok.contains("\"trace\":[")
+
+    //    (b) closed door blocks lane -> controllerVerified:false, arrived:false!
+    let lane_scene = r#"{"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"cam","components":{"Transform":{"translation":[0,5,9]},"Camera":{"target":[0,0,0],"fov":50}}},
+        {"id":"walker","name":"walker","components":{"Transform":{"translation":[-4.25,0.9,0.25]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}}}},
+        {"id":"gate","name":"gate","components":{"Transform":{"translation":[0,1,0]},"Driver":{},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.1,1.0,1.0]}}}}
+    ]}"#
+    let _ = host.records.insert("scenes/main.scene.json", lane_scene)
+    let .Ok(_) = host.call("navigation.configure", r#"{"value":{"bounds":[-6,-1,6,1],"cell":0.5,"links":[{"id":"arch","kind":"door","from":[-0.75,0,0.25],"to":[0.75,0,0.25],"body":"gate","width":2.0,"bidirectional":false}]}}"#) else { assert false; return }
+    let .Ok(pr_shut) = host.call("navigation.prove", "{\"actor\":\"walker\",\"goal\":{\"to\":[4.25,0,0.25],\"speed\":3.0},\"ticks\":120}") else { assert false; return }
+    assert pr_shut.contains("\"controllerVerified\":false") && pr_shut.contains("\"arrived\":false")
+
+    //    (c) timed door opening at tick 31 -> controllerVerified:true, arrived:true!
+    let .Ok(pr_open) = host.call("navigation.prove", "{\"actor\":\"walker\",\"goal\":{\"to\":[4.25,0,0.25],\"speed\":3.0},\"ticks\":400,\"stride\":40,\"changes\":[{\"tick\":31,\"id\":\"gate\",\"action\":{\"enabled\":false}}]}") else { assert false; return }
+    assert pr_open.contains("\"controllerVerified\":true") && pr_open.contains("\"arrived\":true")
+
+    // 7. `navigation.query` dispatches routeCheck cleanly
+    let .Ok(q_res) = host.call("navigation.query", "{\"run\":\"r1\",\"query\":{\"type\":\"inspect\",\"table\":\"polygons\"}}") else { assert false; return }
+    assert q_res.contains("\"table\":\"polygons\"")
+
+    // 8. `navigation.path` avoids real static obstacle
+    let .Ok(pl_res) = host.call("navigation.path", "{\"from\":[-4,0],\"to\":[4,0],\"radius\":0.35}") else { assert false; return }
+    assert pl_res.contains("\"reachable\":true")
+
+    // 9. `navigation.clear` removes game.play.navigation from game.json
+    let .Ok(clr) = host.call("navigation.clear", "{}") else { assert false; return }
+    assert clr.contains("\"configured\":false")
+    let .Ok(post_clr) = host.call("navigation.inspect", "{}") else { assert false; return }
+    assert post_clr.contains("\"configured\":false")
+}
+
+test "navigation mesh repair epoch rewinds with the world, including the initial state" {
+    let game = r#"{"schema":1,"id":"mesh_rewind","name":"Mesh rewind","scene":"main","seed":1,"tickLimit":240,"rules":"game","terrain":{"form":"flat"},"environment":{"waterY":-2},"play":{"state":{},"controls":{},"navigation":{"bounds":[-4,-4,4,4],"cell":1}}}"#
+    let scene = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"cam","components":{"Transform":{"translation":[0,5,8]},"Camera":{"target":[0,0,0],"fov":55}}}]}"#
+    let .Ok(run) = world.Run.start_with(mk_world_project(game, scene), "", world.StillModule.new(), OneNav.new(), 1u32) else { assert false; return }
+    let .Some(initial) = run.plugins.nav else { assert false; return }
+    let .Some(mesh) = initial.keeper else { assert false; return }
+    let epoch = mesh.repair.epoch
+    assert run.step_n(2u32) is .Ok(_)
+    let snap = run.save_snapshot()
+    let .Some(nav) = run.plugins.nav.take() else { assert false; return }
+    let .Some(live) = nav.keeper.take() else { assert false; return }
+    live.repair.epoch = epoch + 2u32
+    nav.keeper = .Some(move live)
+    run.plugins.nav = .Some(move nav)
+    assert run.restore_snapshot(snap) is .Ok(_)
+    let .Some(back) = run.plugins.nav else { assert false; return }
+    let .Some(saved) = back.keeper else { assert false; return }
+    assert saved.repair.epoch == epoch
+    assert run.seek(0u32) is .Ok(_)
+    let .Some(start) = run.plugins.nav else { assert false; return }
+    let .Some(fresh) = start.keeper else { assert false; return }
+    assert fresh.repair.epoch == epoch
+}
+
+test "SDK route searches share the follower budget until the next tick" {
+    let game = r#"{"schema":1,"id":"pier","name":"Pier","scene":"main","seed":17,"tickLimit":600,"rules":"game","environment":{"waterY":-2},"terrain":{"form":"flat"},"play":{"state":{},"controls":{},"navigation":{"bounds":[-6,-4,6,4],"cell":0.5,"expansionsPerTick":2}}}"#
+    let scene = r#"{"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"cam","components":{"Transform":{"translation":[0,6,10]},"Camera":{"target":[0,0,0],"fov":50}}},
+        {"id":"pier","name":"pier","components":{"Transform":{"translation":[0,1,0]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[1.0,1.0,1.0]}}}}
+    ]}"#
+    let project = mk_world_project(game, scene)
+    let .Ok(run) = world.Run.start_with(project, "", world.StillModule.new(), OneNav.new(), 17u32) else { assert false; return }
+    let .Some(state) = run.plugins.nav.take() else { assert false; return }
+    let q = std.json.Value.parse(r#"{"type":"route","from":[-4.25,0,0.25],"to":[4.25,0,0.25]}"#) catch { _ => { assert false; return } }
+    let tick1 = world.PluginTick.at(1u32, 17u32, -2.0f32)
+    let tick2 = world.PluginTick.at(2u32, 17u32, -2.0f32)
+    let .Ok(first) = scene_route(mut state, "route", q, tick1, run.plugins, run.state.play) else { assert false; return }
+    assert first.contains("\"status\":\"budget\"") && first.contains("\"expansions\":2")
+    assert state.agents.spent == 2u64 && state.agents.queries == 1u64
+    let .Ok(second) = scene_route(mut state, "route", q, tick1, run.plugins, run.state.play) else { assert false; return }
+    assert second.contains("\"budget\":0") && second.contains("\"expansions\":0")
+    assert state.agents.spent == 2u64 && state.agents.queries == 2u64
+    let .Ok(third) = scene_route(mut state, "route", q, tick2, run.plugins, run.state.play) else { assert false; return }
+    assert third == first
+    assert state.agents.spent == 2u64 && state.agents.queries == 1u64
+}
+
+/// A flat pool bounded on both banks. The wave crest deliberately disagrees
+/// with its resting surface, the source used by pathfinding.
+priv struct TestBanks {}
+
+impl world.PluginServices for TestBanks {
+    fn has_water(_s: TestBanks) -> bool { true }
+    fn water(_s: TestBanks, _point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        let wave = pe_plugin.WaterSurfaceSample.default()
+        wave.height = 3.0f32
+        .Some(wave)
+    }
+    fn water_rest_height(_s: TestBanks, x: f32, _z: f32) -> Option<f32> {
+        if x > 1.0f32 && x < 3.0f32 { .Some(0.75f32) } else { .None }
+    }
+}
+
+test "navigation samples each resting water column independently of waves" {
+    let game = r#"{"schema":1,"id":"banks","name":"Banks","scene":"main","seed":17,"tickLimit":600,"rules":"game","environment":{"waterY":-2},"terrain":{"form":"flat"},"play":{"state":{},"controls":{},"navigation":{"bounds":[-6,-4,6,4],"cell":0.5}}}"#
+    let scene = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"cam","components":{"Transform":{"translation":[0,6,10]},"Camera":{"target":[0,0,0],"fov":50}}}]}"#
+    let project = mk_world_project(game, scene)
+    let .Ok(run) = world.Run.start_with(project, "", world.StillModule.new(), OneNav.new(), 17u32) else { assert false; return }
+    let .Some(state) = run.plugins.nav.take() else { assert false; return }
+    let p = run.state.play
+    let near = [-2.25f32, 0.0f32, 0.25f32]
+    let deep = [1.75f32, 0.0f32, 0.25f32]
+    let far = [4.25f32, 0.0f32, 0.25f32]
+    let walk = pe_walk.RouteRequest.from_point("walk", near, far)
+    let .Some(dry) = state.keeper else { assert false; return }
+    assert (try dry.mesh().route(p.terrain, p.physics, walk, 20000u64)) is .Ok(r) && r.reachable == .Some(true)
+    assert world.refresh_linked(Sim<TestBanks> {}, mut state, p.terrain, p.physics, p.poses, TestBanks {}) is .Ok(_)
+    let .Some(wet) = state.keeper else { assert false; return }
+    let .Ok(level) = world.WalkGround.of_level(project, p.terrain, p.water_y, p.physics, TestBanks {}) else { assert false; return }
+    let .Some(mesh) = level.mesh() else { assert false; return }
+    assert mesh.revision == wet.mesh().revision
+    assert (try mesh.snap("walk", near, 0.0f32)) is .Ok(.Some(_))
+    assert (try mesh.snap("walk", deep, 0.0f32)) is .Ok(.None)
+    assert (try mesh.snap("walk", far, 0.0f32)) is .Ok(.Some(_))
+    assert (try mesh.route(p.terrain, p.physics, walk, 20000u64)) is .Ok(r) && r.reachable == .Some(false)
+}

@@ -1,0 +1,340 @@
+/// A survey observes the committed picture without replaying a tick or
+/// changing its depth history. Only eight words per subject leave the GPU.
+namespace pe_render
+
+priv const SURVEY_INPUT: str = "survey requires 1 to 256 positive 24-bit tags and world positions after a draw"
+
+@derive(Copy)
+priv struct SubjectPoint {
+    tag: u32
+    world_point: pe_math.Vec3
+}
+
+priv fn survey_points(source: str) -> Result<Vec<SubjectPoint>, str> {
+    let .Ok(root) = try std.json.Value.parse(source) else { return .Err(SURVEY_INPUT) }
+    let .List { items } = root else { return .Err(SURVEY_INPUT) }
+    if items.len() == 0u64 || items.len() > 256u64 { return .Err(SURVEY_INPUT) }
+    let out: Vec<SubjectPoint> = []
+    for index in 0u64..items.len() {
+        let .List { items: pair } = items[index] else { return .Err(SURVEY_INPUT) }
+        if pair.len() != 2u64 { return .Err(SURVEY_INPUT) }
+        let .Some(tag) = pair[0u64].as_u64() else { return .Err(SURVEY_INPUT) }
+        if tag == 0u64 || tag > 0xff_ffffu64 { return .Err(SURVEY_INPUT) }
+        let .List { items: at } = pair[1u64] else { return .Err(SURVEY_INPUT) }
+        if at.len() != 3u64 { return .Err(SURVEY_INPUT) }
+        let point = [0.0f32; 3]
+        for i in 0u64..3u64 {
+            let .Some(v) = at[i].as_f64() else { return .Err(SURVEY_INPUT) }
+            point[i] = v.to_f32()
+            if !std.f32.is_finite(point[i]) { return .Err(SURVEY_INPUT) }
+        }
+        out.push(SubjectPoint { tag: tag.to_u32(), world_point: pe_math.Vec3.from_array(point) })
+    }
+    .Ok(move out)
+}
+
+@derive(Copy)
+priv struct SubjectProjection {
+    tag: u32
+    x: f32
+    y: f32
+    z: f32
+    distance: f32
+    on_screen: bool
+}
+
+priv fn SubjectProjection.make(subject: SubjectPoint, eye: pe_math.Vec3, clip: pe_math.Mat4, size: [u32; 2]) -> SubjectProjection {
+    let pos = clip.mul_vec4(subject.world_point.extend(1.0f32))
+    let denom = std.num.max(std.f32.abs(pos.w), 1.0e-7f32)
+    let x = (pos.x / denom * 0.5f32 + 0.5f32) * size[0u64].to_f32()
+    let y = (0.5f32 - pos.y / denom * 0.5f32) * size[1u64].to_f32()
+    let z = pos.z / denom
+    let on_screen = pos.w > 0.0f32 && z >= 0.0f32 && z <= 1.0f32 && x >= 0.0f32 && x < size[0u64].to_f32() && y >= 0.0f32 && y < size[1u64].to_f32()
+    SubjectProjection { tag: subject.tag, x, y, z, on_screen, distance: eye.distance(subject.world_point) }
+}
+
+priv fn SubjectProjection.request(row: SubjectProjection, mut out: Vec<u8>) {
+    push_word(mut out, row.tag)
+    push_word(mut out, if row.on_screen { row.x.to_u32() } else { 0xffff_ffffu32 })
+    push_word(mut out, if row.on_screen { row.y.to_u32() } else { 0xffff_ffffu32 })
+    push_word(mut out, 0u32)
+}
+
+priv fn SubjectProjection.write(row: SubjectProjection, mut w: std.json.Writer, size: [u32; 2], inv: pe_math.Mat4, eye: pe_math.Vec3, words: [u32; 8]) {
+    w.begin_object()
+    w.field_u64("tag", row.tag.to_u64())
+    if row.on_screen {
+        w.key("projected")
+        w.begin_array()
+        w.f64(row.x.to_f64())
+        w.f64(row.y.to_f64())
+        w.end_array()
+        w.field_f64("normalizedDepth", row.z.to_f64())
+    } else {
+        w.field_null("projected")
+        w.field_null("normalizedDepth")
+    }
+    if std.f32.is_finite(row.distance) { w.field_f64("distance", row.distance.to_f64()) } else { w.field_null("distance") }
+    w.field_u64("pixels", words[0u64].to_u64())
+    if words[0u64] == 0u32 {
+        w.field_null("bounds")
+    } else {
+        w.key("bounds")
+        w.begin_array()
+        w.u64((size[0u64] - words[1u64]).to_u64())
+        w.u64((size[1u64] - words[2u64]).to_u64())
+        w.u64(words[3u64].to_u64())
+        w.u64(words[4u64].to_u64())
+        w.end_array()
+    }
+    if row.on_screen && words[7u64] == 1u32 {
+        let z = std.f32.from_bits(words[6u64])
+        let x = (row.x.to_u32().to_f32() + 0.5f32) / size[0u64].to_f32() * 2.0f32 - 1.0f32
+        let y = (row.y.to_u32().to_f32() + 0.5f32) / size[1u64].to_f32() * 2.0f32 - 1.0f32
+        let pos = inv.mul_vec4(pe_math.Vec4.new(x, -y, z, 1.0f32))
+        w.field_u64("centerTag", words[5u64].to_u64())
+        // Scene depth is Reverse-Z. A clear pixel has no surface, and a
+        // nearer blocker has a larger depth than the projected subject.
+        if z > 0.0f32 && pos.w > 0.0f32 {
+            w.field_f64("surfaceMetres", pos.truncate().scale(1.0f32 / pos.w).distance(eye).to_f64())
+        } else { w.field_null("surfaceMetres") }
+        w.field_bool("obstructed", words[5u64] != 0u32 && words[5u64] != row.tag && z > row.z + 1.0e-6f32)
+    }
+    w.end_object()
+}
+
+priv struct SubjectRead {
+    ticket: u32
+    staging: pe_gpu_abi.Buffer
+    frame: u32
+    size: [u32; 2]
+    inv: pe_math.Mat4
+    eye: pe_math.Vec3
+    rows: Vec<SubjectProjection>
+}
+
+priv fn SubjectRead.answer(read: SubjectRead, bytes: [u8]) -> Result<str, str> {
+    if bytes.len() != read.rows.len() * 32u64 { return .Err("incomplete subject survey readback") }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("frame", read.frame.to_u64())
+    w.field_u64("width", read.size[0u64].to_u64())
+    w.field_u64("height", read.size[1u64].to_u64())
+    w.key("rows")
+    w.begin_array()
+    for j in 0u64..read.rows.len() {
+        let words = [0u32; 8]
+        for i in 0u64..8u64 {
+            let at = j * 32u64 + i * 4u64
+            words[i] = bytes[at].to_u32() | bytes[at + 1u64].to_u32() << 8u32
+                | bytes[at + 2u64].to_u32() << 16u32 | bytes[at + 3u64].to_u32() << 24u32
+        }
+        if words[1u64] > read.size[0u64] || words[2u64] > read.size[1u64] || words[3u64] > read.size[0u64] || words[4u64] > read.size[1u64] {
+            return .Err("invalid subject survey bounds")
+        }
+        read.rows[j].write(mut w, read.size, read.inv, read.eye, words)
+    }
+    w.end_array()
+    w.end_object()
+    .Ok(w.finish())
+}
+
+priv struct SubjectTargets {
+    size: [u32; 2]
+    formats: Vec<u32>
+    colors: Vec<pe_gpu_abi.PassColor>
+    ids: pe_gpu_abi.ImageView
+    depth: pe_gpu_abi.ImageView
+    count: pe_gpu_abi.ComputePipeline
+    resources: GpuDiagBatch
+}
+
+priv fn survey_target(mut k: Keeper, mut batch: GpuDiagBatch, format: u32, size: [u32; 2]) -> pe_gpu_abi.ImageView fails { KeepError, pe_gpu_abi.AbiError } {
+    let image = k.image(.Rest, "visibilitySurvey", pe_gpu_abi.ImageDesc {
+        width: size[0u64], height: size[1u64], format, usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
+    })?
+    batch.images.push(image)
+    let seen = k.dev.create_image_view(image, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    batch.leases.push(seen.lease)
+    seen
+}
+
+priv fn SubjectTargets.new(mut k: Keeper, size: [u32; 2], move formats: Vec<u32>) -> SubjectTargets fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    let batch = GpuDiagBatch { slots: [], images: [], buffers: [], leases: [] }
+    defer { batch.release(mut k) }
+    let ids = survey_target(mut k, mut batch, formats[0u64], size)?
+    let colors: Vec<pe_gpu_abi.PassColor> = [pe_gpu_abi.PassColor { view: ids.id }]
+    for i in 1u64..formats.len() {
+        let attachment = survey_target(mut k, mut batch, formats[i], size)?
+        colors.push(pe_gpu_abi.PassColor { view: attachment.id, store: pe_gpu_abi.STORE_DISCARD })
+    }
+    let depth = survey_target(mut k, mut batch, pe_gpu_abi.FMT_DEPTH32FLOAT, size)?
+    let code = k.dev.create_shader_module("subject coverage", linked_text(WGSL_SURVEY, TextOptions {})?)?
+    batch.leases.push(code.lease)
+    let count = k.dev.create_compute_pipeline(0u32, code, "count_pixels", false)?
+    batch.leases.push(count.lease)
+    let resources = std.mem.replace(mut batch, GpuDiagBatch { slots: [], images: [], buffers: [], leases: [] })
+    SubjectTargets { size, formats: move formats, colors: move colors, ids, depth, count, resources: move resources }
+}
+
+priv fn SubjectTargets.matches(t: SubjectTargets, size: [u32; 2], formats: [u32]) -> bool {
+    if t.size != size || t.formats.len() != formats.len() { return false }
+    for i in 0u64..formats.len() { if t.formats[i] != formats[i] { return false } }
+    true
+}
+
+pub struct SubjectSurvey {
+    targets: Option<SubjectTargets> = .None
+    pending: Vec<SubjectRead> = []
+    next: u32 = 0x5355_0000u32
+}
+
+/// Already-submitted staging buffers outlive this cache. Each map releases
+/// its own staging buffer so a later frame can finish in either order.
+pub fn SubjectSurvey.release(mut s: SubjectSurvey, mut k: Keeper) {
+    if std.mem.take(mut s.targets) is .Some(old) { old.resources.release(mut k) }
+}
+
+pub fn SubjectSurvey.bytes(s: SubjectSurvey) -> u64 {
+    let total = 0u64
+    if s.targets is .Some(own) {
+        for img in own.resources.images {
+            total += image_bytes(pe_gpu_abi.ImageDesc {
+                width: img.width, height: img.height, layers: img.layers, mips: img.mips, format: img.format, usage: 0u32
+            }) ?? 0u64
+        }
+    }
+    total
+}
+
+pub fn SubjectSurvey.complete(mut s: SubjectSurvey, mut k: Keeper, ticket: u32, bytes: [u8]) -> Result<str, str> {
+    for i in 0u64..s.pending.len() {
+        if s.pending[i].ticket != ticket { continue }
+        let last = s.pending.len() - 1u64
+        if last != i { s.pending.swap(i, last) }
+        let .Ok(request) = try s.pending.pop() else { break }
+        k.release_buffer(.Rest, request.staging)
+        if bytes.is_empty() { return .Ok("") }
+        return request.answer(bytes)
+    }
+    .Err("unknown or completed subject survey")
+}
+
+/// Reject malformed or premature requests before advancing the command
+/// stream, even if the scene is still waiting for its first visible draw.
+pub struct SurveyRequest {
+    rows: Vec<SubjectPoint>
+    frame: u32
+}
+
+pub fn SurveyRequest.for_frame(t: Painter, requested: str, frame: u32) -> Result<SurveyRequest, str> {
+    if frame == 0u32 || !t.journal.has(.Compose) { return .Err(SURVEY_INPUT) }
+    .Ok(SurveyRequest { rows: survey_points(requested)?, frame })
+}
+
+priv fn SubjectSurvey.next_ticket(mut s: SubjectSurvey) -> Result<u32, str> {
+    let start = s.next
+    loop {
+        let ticket = s.next
+        s.next = if ticket == 0x5355_ffffu32 { 0x5355_0000u32 } else { ticket + 1u32 }
+        let in_use = false
+        for read in s.pending {
+            if read.ticket == ticket { in_use = true; break }
+        }
+        if !in_use { return .Ok(ticket) }
+        if start == s.next { return .Err("subject survey queue is full") }
+    }
+}
+
+pub fn SubjectSurvey.begin(mut s: SubjectSurvey, mut t: Painter, mut k: Keeper, request: SurveyRequest) -> Result<u32, str> {
+    let id = s.next_ticket()?
+    let ticket = s.encode(mut t, mut k, request.rows.view_of(), request.frame, id) catch {
+        KeepError.Full { label, wanted, left } => return .Err("survey ${label} needs ${wanted} bytes of graphics memory (${left} left)")
+        KeepError.Format { label, format } => return .Err("survey ${label} has unknown format ${format}")
+        ShaderError.Mark { mark, found } => return .Err("survey shader mark ${mark} found ${found} times")
+        err => return .Err("subject survey GPU commands failed: ${err}")
+    }
+    .Ok(ticket)
+}
+
+priv fn SubjectSurvey.encode(mut s: SubjectSurvey, mut t: Painter, mut k: Keeper, subjects: [SubjectPoint], frame: u32, ticket: u32) -> u32 fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    let (painted, size, forward, inverse, _) = t.diag_frame_meta()
+    let clip = pe_math.Mat4.from_cols_array(forward)
+    let eye = t.last.row_at(OFF_FRAME_EYE).truncate()
+    let formats = t.signals.formats()
+    if s.targets is .Some(old) && !old.matches(size, formats.view_of()) { s.release(mut k) }
+    if s.targets is .None { s.targets = .Some(SubjectTargets.new(mut k, size, move formats)?) }
+    let .Some(targets) = s.targets else { return 0u32 }
+    let rows: Vec<SubjectProjection> = []
+    let requests: Vec<u8> = []
+    for subject in subjects {
+        let row = SubjectProjection.make(subject, eye, clip, size)
+        row.request(mut requests)
+        rows.push(row)
+    }
+    let len = subjects.len() * 32u64
+    let scratch = GpuDiagBatch { slots: [], images: [], buffers: [], leases: [] }
+    defer { scratch.release(mut k) }
+    let probes = k.filled(.Rest, "survey points", gpu.BUF_STORAGE, requests.view_of())?
+    scratch.buffers.push(probes)
+    let sums = k.buffer(.Rest, "survey stats", len, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    scratch.buffers.push(sums)
+    let bind = k.dev.create_bind_group(targets.count.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        view(1u32, targets.ids), view(2u32, targets.depth), whole(3u32, probes), whole(4u32, sums)
+    ])?
+    scratch.leases.push(bind.lease)
+    let staging = k.buffer(.Rest, "subject survey readback", len, gpu.BUF_MAP_READ)?
+    let keep = false
+    defer { if !keep { k.release_buffer(.Rest, staging) } }
+    let e = pe_gpu_abi.CommandEncoder.new()
+    t.draw_ids_into(mut k, mut e, "opaque and masked subject coverage", targets.colors.view_of(), targets.depth)?
+    run_over(mut e, "subject coverage reduction", targets.count, bind, (size[0u64] + 7u32) / 8u32, (size[1u64] + 7u32) / 8u32)
+    e.copy_buffer_to_buffer(sums, 0u32, staging, 0u32, len.to_u32())
+    e.request_readback(ticket, staging, 0u32, len.to_u32())
+    scratch.release(mut k)
+    let _ = k.submit(e)?
+    keep = true
+    s.pending.push(SubjectRead {
+        ticket, staging, size, inv: pe_math.Mat4.from_cols_array(inverse), eye, frame: std.num.max(frame, painted), rows: move rows
+    })
+    ticket
+}
+
+test "subject surveys validate tags and finite positions" {
+    for bad in ["[]", "[[0,[0,0,0]]]", "[[-1,[0,0,0]]]", "[[16777216,[0,0,0]]]", "[[1,[1,2]]]", "[[2,[0,0,1e100]]]"] {
+        assert survey_points(bad) is .Err(_)
+    }
+    let .Ok(good) = survey_points("[[16777215,[0,0,1]]]") else { assert false; return }
+    assert good.len() == 1u64 && good[0u64].tag == 0xffffffu32
+}
+
+test "subject survey projection and depth decode use the same issued camera" {
+    let eye = pe_math.Vec3.zero()
+    let clip = pe_math.Mat4.identity()
+    let size = [16u32, 8u32]
+    let center = SubjectProjection.make(SubjectPoint { tag: 77u32, world_point: pe_math.Vec3.new(0.0f32, 0.0f32, 0.8f32) }, eye, clip, size)
+    assert center.on_screen && center.x == 8.0f32 && center.y == 4.0f32
+    let wall = [4u32, 10u32, 5u32, 8u32, 5u32, 99u32, std.f32.to_bits(0.9f32), 1u32]
+    let w = std.json.Writer.new()
+    center.write(mut w, size, clip, eye, wall)
+    let line = w.finish()
+    assert line.contains("\"bounds\":[6,3,8,5]")
+    assert line.contains("\"obstructed\":true")
+    assert line.contains("\"centerTag\":99")
+    let farther = std.json.Writer.new()
+    wall[6u64] = std.f32.to_bits(0.25f32)
+    center.write(mut farther, size, clip, eye, wall)
+    assert farther.finish().contains("\"obstructed\":false")
+    let clear = std.json.Writer.new()
+    wall[5u64] = 0u32
+    wall[6u64] = 0u32
+    center.write(mut clear, size, clip, eye, wall)
+    assert clear.finish().contains("\"surfaceMetres\":null")
+    let outside = SubjectProjection.make(SubjectPoint { tag: 20u32, world_point: pe_math.Vec3.new(1.0f32, 0.0f32, 0.5f32) }, eye, clip, size)
+    assert !outside.on_screen
+    let v = std.json.Writer.new()
+    outside.write(mut v, size, clip, eye, [0u32; 8])
+    let invisible = v.finish()
+    assert invisible.contains("\"projected\":null") && invisible.contains("\"bounds\":null")
+    assert !invisible.contains("centerTag")
+}

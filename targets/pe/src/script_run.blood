@@ -1,7 +1,10 @@
-/// Live `pe run <script.venom>` execution driver built directly on `pe-script`
+/// Live `pe run <script.venom> [--project DIR]` execution driver built directly on `pe-script`
 /// (BLAKE3-cached `cdylib` compilation & `dlopen` hot-loading + `world.ScriptAbiTag` layout
-/// verification + Venom `--fuel` metering + atomic `ProjectStore.checkpoint()` rollback!).
+/// verification + Venom `--fuel` metering + atomic `ProjectStore.checkpoint()` rollback +
+/// real authoring `calls: [{op, args}]` & stepped continuation execution against `EngineService`!).
 namespace pe
+
+pub const MAX_AUTHORING_SCRIPT_STEPS: u64 = engine.MAX_AUTHOR_STEPS
 
 pub struct ScriptRunArgs {
     pub script_path: Option<str>
@@ -17,6 +20,10 @@ pub struct ScriptRunArgs {
     pub max_steps: u64
     pub heap_mib: u64
     pub verify_cache_hit: bool
+    pub project_dir: Option<str> = .None
+    pub session_id: Option<str> = .None
+    pub sync_workspace: bool = false
+    pub continue_on_error: bool = false
 }
 
 pub fn ScriptRunArgs.defaults() -> ScriptRunArgs needs { std.sys.Env } {
@@ -36,6 +43,10 @@ pub fn ScriptRunArgs.defaults() -> ScriptRunArgs needs { std.sys.Env } {
         max_steps: engine.INTERACTIVE_DEFAULT_STEPS
         heap_mib: engine.INTERACTIVE_DEFAULT_HEAP_MIB
         verify_cache_hit: false
+        project_dir: .None
+        session_id: .None
+        sync_workspace: false
+        continue_on_error: false
     }
 }
 
@@ -53,10 +64,20 @@ pub struct ScriptRunOutput {
     pub store_digest_before: str
     pub store_digest_after: str
     pub rolled_back: bool
+    pub project_dir: Option<str> = .None
+    pub session_id: Option<str> = .None
+    pub revision_before: Option<str> = .None
+    pub revision_after: Option<str> = .None
+    pub entities_after: Option<u64> = .None
+    pub steps_executed: u64 = 1u64
+    pub calls_executed: u64 = 0u64
+    pub calls_succeeded: u64 = 0u64
+    pub calls_failed: u64 = 0u64
+    pub call_results_json: Option<str> = .None
 }
 
 pub fn ScriptRunOutput.to_json(o: ScriptRunOutput) -> str {
-    let jb = engine.JsonOut.with_capacity(512u64)
+    let jb = engine.JsonOut.with_capacity(1024u64)
     jb.push_raw("{\"ok\":true,\"script\":")
     jb.push_str(o.script_label)
     jb.push_raw(",\"moduleId\":")
@@ -83,8 +104,57 @@ pub fn ScriptRunOutput.to_json(o: ScriptRunOutput) -> str {
     jb.push_str(o.store_digest_after)
     jb.push_raw(",\"rolledBack\":")
     jb.push_bool(o.rolled_back)
+    if o.project_dir is .Some(pd) {
+        jb.push_raw(",\"project\":")
+        jb.push_str(pd)
+    }
+    if o.session_id is .Some(sid) {
+        jb.push_raw(",\"session\":")
+        jb.push_str(sid)
+    }
+    if o.revision_before is .Some(rb) {
+        jb.push_raw(",\"revisionBefore\":")
+        jb.push_str(rb)
+    }
+    if o.revision_after is .Some(ra) {
+        jb.push_raw(",\"revisionAfter\":")
+        jb.push_str(ra)
+    }
+    if o.entities_after is .Some(ec) {
+        jb.push_raw(",\"entitiesAfter\":")
+        jb.push_u64(ec)
+    }
+    if o.calls_executed > 0u64 || o.call_results_json is .Some(_) {
+        jb.push_raw(",\"stepsExecuted\":")
+        jb.push_u64(o.steps_executed)
+        jb.push_raw(",\"callsExecuted\":")
+        jb.push_u64(o.calls_executed)
+        jb.push_raw(",\"callsSucceeded\":")
+        jb.push_u64(o.calls_succeeded)
+        jb.push_raw(",\"callsFailed\":")
+        jb.push_u64(o.calls_failed)
+        if o.call_results_json is .Some(cr) {
+            jb.push_raw(",\"callResults\":")
+            jb.push_raw(cr)
+        }
+    }
     jb.push_byte(125u8)
     jb.into_str()
+}
+
+priv fn load_script_source(args: ScriptRunArgs) -> Result<(str, str), engine.EngineFault> needs { std.sys.Fs } {
+    match args.eval_source {
+        .Some(src) => .Ok(("<eval>", src.clone()))
+        .None => match args.script_path {
+            .Some(p) => {
+                let txt = std.sys.Fs.read_text(p) catch {
+                    _ => return .Err(engine.EngineFault.new("io_error", "failed to read script '${p}'"))
+                }
+                .Ok((p.clone(), txt))
+            }
+            .None => .Err(engine.EngineFault.new("invalid_request", "usage: pe run <script.venom> [--project DIR] [--input JSON] [--state JSON]"))
+        }
+    }
 }
 
 /// Runs a pure-Venom `.venom` script through `pe-script` + `engine.VenomScriptHost`, enforcing
@@ -95,18 +165,7 @@ pub fn execute_venom_script_run(
     mut store: engine.ProjectStore,
 ) -> Result<ScriptRunOutput, engine.EngineFault>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.ScriptDlRaw } {
-    let (label, source) = match args.eval_source {
-        .Some(src) => ("<eval>", src.clone())
-        .None => match args.script_path {
-            .Some(p) => {
-                let txt = std.sys.Fs.read_text(p) catch {
-                    _ => return .Err(engine.EngineFault.new("io_error", "failed to read script '${p}'"))
-                }
-                (p.clone(), txt)
-            }
-            .None => return .Err(engine.EngineFault.new("invalid_request", "usage: pe run <script.venom> [--input JSON] [--state JSON]"))
-        }
-    }
+    let (label, source) = load_script_source(args)?
 
     let host = engine.VenomScriptHost {
         compiler_bin: args.compiler_bin.clone()
@@ -164,4 +223,617 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.ScriptDlRaw } {
         store_digest_after: digest_after
         rolled_back: false
     })
+}
+
+/// Builds a minimal runnable `world.Project` wrapper for a typed `pe.Frame` script when `--project` is omitted.
+priv fn typed_script_project_or_default(args: ScriptRunArgs, proj_opt: Option<world.Project>, source: str) -> world.Project {
+    let world_proj = match proj_opt {
+        .Some(p) => p.clone_project()
+        .None => {
+            let init_st = if args.initial_state.trim().is_empty() { "{}" } else { args.initial_state.trim() }
+            let game_json = "{\"schema\":1,\"id\":${std.json.encode(args.module_id)},\"name\":\"CLI Script\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{},\"terrain\":{\"form\":\"flat\"},\"play\":{\"state\":${init_st},\"sdk\":{\"version\":1}}}"
+            let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Camera\",\"components\":{\"Transform\":{\"translation\":[0,2,5]},\"Camera\":{\"target\":[0,0,0],\"fov\":50}}}]}"
+            let texts = world.ProjectTexts.new(game_json)
+            let _ = texts.scenes.insert("main", scene_json)
+            let _ = texts.scripts.insert("game", source.clone())
+            let world.Reading { project, .. } = world.read_project_playable(texts)
+            move project
+        }
+    }
+    if !world_proj.scripts.contains(world_proj.game.rules) {
+        let _ = world_proj.scripts.insert(world_proj.game.rules.clone(), source.clone())
+    }
+    world_proj
+}
+
+/// Compiles a typed `pe.Frame` `.venom` game script (native `GameLibrary` cdylib, BLAKE3-cached)
+/// through `engine.compile_project_game_library` without requiring `std.Unsafe` in `pe`.
+pub fn compile_typed_game_script(
+    args: ScriptRunArgs,
+    proj_opt: Option<world.Project>,
+) -> Result<pe_script.CompiledGame, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (_, source) = load_script_source(args)?
+    let world_proj = typed_script_project_or_default(args, proj_opt, source)
+    match engine.compile_project_game_library(world_proj, args.cache_dir) {
+        .Ok(b) => .Ok(move b)
+        .Err(why) => .Err(engine.EngineFault.new("script_compile_failed", why))
+    }
+}
+
+/// Executes any pre-loaded or built-in compiled `pe.Program` (`S: pe.Program + world.ProgramFork`)
+/// inside `world.Run<world.CompiledProgramModule<S>, world.NoPlugins>` for `ticks` 60 Hz ticks,
+/// returning structured `ScriptRunOutput` with before/after states, fuel steps, and deterministic digests.
+pub fn execute_compiled_program_run<S: pe.Program + world.ProgramFork>(
+    args: ScriptRunArgs,
+    proj_opt: Option<world.Project>,
+    source: str,
+    label: str,
+    artifact_path: str,
+    cache_key: str,
+    cache_hit: bool,
+    move program: S,
+    ticks: u32,
+) -> Result<ScriptRunOutput, engine.EngineFault> {
+    let world_proj = typed_script_project_or_default(args, proj_opt, source)
+    let run = match world.Run.start_compiled<S>(world_proj, source, move program, world_proj.game.seed) {
+        .Ok(r) => move r
+        .Err(why) => return .Err(engine.EngineFault.new("sim_error", why))
+    }
+    let digest_before = run.digest()
+    let state_before = run.module.snapshot_state_json()
+    let step_count = if ticks == 0u32 { 1u32 } else { ticks }
+    if !args.input_json.trim().is_empty() && args.input_json.trim() != "{}" {
+        let _ = run.input(world.Command.input("cli-in-1", 1u32, 0u8, args.input_json))
+    }
+    let total_steps: u64 = 0u64
+    let run_err: Option<str> = .None
+    for _ in 0u32..step_count {
+        if !(run.state.result is .None) { break }
+        if run.step_compiled() is .Err(why) {
+            run_err = .Some(move why)
+            break
+        }
+        total_steps += run.state.play.last_steps_used
+    }
+    let state_after = run.module.snapshot_state_json()
+    let digest_after = run.digest()
+    let executed = run.state.tick.to_u64()
+    run.close_compiled()
+    if run_err is .Some(why) {
+        return .Err(engine.EngineFault.new("sim_error", why))
+    }
+    .Ok(ScriptRunOutput {
+        script_label: label.clone()
+        module_id: args.module_id.clone()
+        cache_key: cache_key.clone()
+        cache_hit
+        second_run_cache_hit: .None
+        artifact_path: artifact_path.clone()
+        state_before
+        state_after
+        fuel_used: total_steps
+        generation: 1u32
+        store_digest_before: digest_before
+        store_digest_after: digest_after
+        rolled_back: false
+        steps_executed: executed
+    })
+}
+
+/// Compiles a typed `pe.Frame` `.venom` game script (either standalone or against `--project DIR`
+/// with all project scripts & `play.sdk` behaviors) via `pe_script.compile_game` and validates
+/// `ScriptPlan.from_project_full` + optional cache-hit verification (`caps: [.Env, .Fs, .Process]`,
+/// zero `std.Unsafe`). Use `execute_compiled_program_run` or `engine.start_compiled_game_run` in an
+/// `ffi`-enabled host to execute the loaded `GameLibrary` directly.
+pub fn execute_typed_game_script_run(
+    args: ScriptRunArgs,
+    proj_opt: Option<world.Project>,
+    _ticks: u32,
+) -> Result<ScriptRunOutput, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (label, source) = load_script_source(args)?
+    let world_proj = typed_script_project_or_default(args, proj_opt, source)
+    let _ = match world.ScriptPlan.from_project_full(world_proj) {
+        .Ok(pl) => move pl
+        .Err(why) => return .Err(engine.EngineFault.new("invalid_project", why))
+    }
+    let built = match engine.compile_project_game_library(world_proj, args.cache_dir) {
+        .Ok(b) => move b
+        .Err(why) => return .Err(engine.EngineFault.new("script_compile_failed", why))
+    }
+    let second_hit: Option<bool> = if args.verify_cache_hit {
+        match engine.compile_project_game_library(world_proj, args.cache_dir) {
+            .Ok(b2) => .Some(b2.cache_hit)
+            .Err(_) => .None
+        }
+    } else {
+        .None
+    }
+    .Ok(ScriptRunOutput {
+        script_label: label
+        module_id: args.module_id.clone()
+        cache_key: built.cache_key.clone()
+        cache_hit: built.cache_hit
+        second_run_cache_hit: second_hit
+        artifact_path: built.path
+        state_before: args.initial_state.clone()
+        state_after: args.initial_state.clone()
+        fuel_used: 0u64
+        generation: 1u32
+        store_digest_before: built.cache_key.clone()
+        store_digest_after: built.cache_key
+        rolled_back: false
+        steps_executed: 0u64
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Real Authoring Script Call Executor (`calls: [{op, args}]` + Continuations)
+// ---------------------------------------------------------------------------
+
+priv fn inject_revision_if_missing(input_json: str, head_rev: str) -> str {
+    let trimmed = input_json.trim()
+    if trimmed.is_empty() || trimmed == "{}" {
+        let jb = engine.JsonOut.with_capacity(head_rev.len() + 24u64)
+        jb.push_raw("{\"revision\":")
+        jb.push_str(head_rev)
+        jb.push_byte(125u8)
+        return jb.into_str()
+    }
+    let .Ok(parsed) = engine.parse_json_obj(trimmed) else { return input_json.clone() }
+    if parsed.get_view("revision") is .Some(_) || parsed.get_view("base") is .Some(_) {
+        return input_json.clone()
+    }
+    let ib: [u8] = trimmed
+    let inner = std.text.from_utf8_lossy(ib[1u64..(ib.len() - 1u64)]).trim()
+    let jb = engine.JsonOut.with_capacity(trimmed.len() + head_rev.len() + 32u64)
+    jb.push_raw("{\"revision\":")
+    jb.push_str(head_rev)
+    if !inner.is_empty() {
+        jb.push_byte(44u8)
+        jb.push_raw(inner)
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn build_continuation_input(
+    base_input_opt: Option<str>,
+    step_idx: u64,
+    head_rev: str,
+    step_results_json: str,
+) -> str {
+    let jb = engine.JsonOut.with_capacity(step_results_json.len() + 128u64)
+    jb.push_raw("{\"revision\":")
+    jb.push_str(head_rev)
+    jb.push_raw(",\"step\":")
+    jb.push_u64(step_idx)
+    jb.push_raw(",\"lastResults\":")
+    jb.push_raw(step_results_json)
+    if base_input_opt is .Some(extra) {
+        let et = extra.trim()
+        if et.starts_with("{") && et.ends_with("}") && et.len() > 2u64 {
+            let eb: [u8] = et
+            let inner = std.text.from_utf8_lossy(eb[1u64..(eb.len() - 1u64)]).trim()
+            if !inner.is_empty() {
+                jb.push_byte(44u8)
+                jb.push_raw(inner)
+            }
+        }
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn current_head_entity_count(svc: engine.EngineService, branch: str) -> u64 {
+    let head = match svc.store.branch_head(branch) { .Ok(r) => r, .Err(_) => return 0u64 }
+    match svc.store.read_revision(head) {
+        .Ok(proj) => proj.scene.entities.len()
+        .Err(_) => 0u64
+    }
+}
+
+/// Runs a pure-Venom authoring script (`pe run FILE.venom [--project DIR]`) against `EngineService`
+/// (with all selected compiled plugins & optional SQLite-persisted project directory).
+///
+/// When the script returns a JSON object containing `"calls": [{"op": ..., "args": ...}, ...]`,
+/// every call is executed in order against `svc` (both built-in engine commands and compiled
+/// plugin commands!), auto-opening/injecting a session, auto-rebasing revisions across mutating
+/// calls, supporting stepped continuations (`"continue": true` or `"nextInput": {...}`),
+/// rolling back atomically on failure unless `--continue-on-error` or `"optional": true`, and
+/// persisting to `.engine/history.sqlite` when `--project DIR` is supplied.
+pub fn execute_venom_authoring_run(
+    args: ScriptRunArgs,
+    mut svc: engine.EngineService,
+    bundle: StockPluginBundle,
+) -> Result<ScriptRunOutput, engine.EngineFault>
+needs {
+    AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process,
+    pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
+} {
+    execute_authoring_with(args, mut svc, bundle, |mut s: engine.EngineService, _home: str, op: str, payload: str| -> Result<str, engine.EngineFault> { s.run(op, payload) })
+}
+
+pub fn execute_authoring_with(
+    args: ScriptRunArgs,
+    mut svc: engine.EngineService,
+    bundle: StockPluginBundle,
+    run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
+) -> Result<ScriptRunOutput, engine.EngineFault>
+needs {
+    AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process,
+    pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
+} {
+    let pending = svc.defer_workspace
+    svc.defer_workspace = true
+    let outcome = execute_authoring_steps(args, mut svc, bundle, run_compiled_op)
+    svc.defer_workspace = pending
+    outcome
+}
+
+priv fn execute_authoring_steps(
+    args: ScriptRunArgs,
+    mut svc: engine.EngineService,
+    bundle: StockPluginBundle,
+    run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
+) -> Result<ScriptRunOutput, engine.EngineFault>
+needs {
+    AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process,
+    pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
+} {
+    let (label, source) = load_script_source(args)?
+
+    // Open target project SQLite database if --project DIR was given
+    let sqlite_db: Option<engine.SqliteProjectStore> = match args.project_dir {
+        .Some(pdir) => .Some(open_project_database(pdir, mut svc)?)
+        .None => .None
+    }
+
+    let host = engine.VenomScriptHost {
+        compiler_bin: args.compiler_bin.clone()
+        std_store: args.std_store.clone()
+        cache_dir: args.cache_dir.clone()
+        venom_version: pe_script.VENOM_TOOLCHAIN.clone()
+    }
+    let budget = engine.AuthorBudget {
+        background: false
+        max_steps: args.max_steps
+        max_heap_bytes: args.heap_mib * 1024u64 * 1024u64
+        timeout_ms: engine.INTERACTIVE_MAX_TIMEOUT_MS
+        max_calls: engine.MAX_HOST_CALLS_PER_SCRIPT
+    }
+
+    let digest_before = svc.store.state_digest()
+    let branch = match args.session_id {
+        .Some(sid) => match svc.store.get_session(svc.actor, sid) {
+            .Ok(s) => s.branch.clone()
+            .Err(f) => {
+                if sqlite_db is .Some(db) { close_project_database(db, mut svc) }
+                return .Err(f)
+            }
+        }
+        .None => "main"
+    }
+    let rev_before = match svc.store.branch_head(branch) { .Ok(r) => r, .Err(_) => "r_0" }
+    let saved_store = svc.store.clone_store()
+
+    let session_opt: Option<str> = match args.session_id {
+        .Some(sid) => if svc.store.sessions.contains(sid) { .Some(sid.clone()) } else { .None }
+        .None => .None
+    }
+
+    let cur_state = args.initial_state.clone()
+    let cur_input = inject_revision_if_missing(args.input_json, rev_before)
+
+    let first_cache_key = ""
+    let first_cache_hit = false
+    let first_artifact = ""
+    let total_fuel: u64 = 0u64
+    let last_generation: u32 = 0u32
+    let steps_executed: u64 = 0u64
+    let calls_executed: u64 = 0u64
+    let calls_succeeded: u64 = 0u64
+    let calls_failed: u64 = 0u64
+
+    let all_results = engine.JsonOut.with_capacity(512u64)
+    all_results.push_byte(91u8)
+    let first_result_item = true
+    let saw_calls_field = false
+
+    let initial = std.json.Value.parse(cur_input) catch { _ => std.json.Value.Null }
+    let last_run: Option<str> = .None
+    let identity = engine.JsonOut.with_capacity(source.len() + args.input_json.len() + 192u64)
+    identity.push_str_list([source.clone(), args.initial_state.clone(), args.input_json.clone(),
+        args.module_id.clone(), args.state_schema.clone(), rev_before.clone()])
+    let task_key = "file-${pe_codec.digest_str(identity.into_str())}"
+    let step: u64 = 0u64
+    while step < MAX_AUTHORING_SCRIPT_STEPS {
+        let rep = match host.execute_program(
+            args.module_id,
+            args.state_schema,
+            source,
+            cur_state,
+            cur_input,
+            budget,
+        ) {
+            .Ok(r) => move r
+            .Err(f) => {
+                svc.store = saved_store.clone_store()
+                if sqlite_db is .Some(db) { close_project_database(db, mut svc) }
+                return .Err(f)
+            }
+        }
+        if step == 0u64 {
+            first_cache_key = rep.cache_key.clone()
+            first_cache_hit = rep.cache_hit
+            first_artifact = rep.artifact_path.clone()
+        }
+        total_fuel += rep.fuel_used
+        if total_fuel > budget.max_steps {
+            svc.store = saved_store.clone_store()
+            if sqlite_db is .Some(db) { close_project_database(db, mut svc) }
+            return .Err(engine.EngineFault.new("fuel_exhausted", "script exceeded the cumulative step budget"))
+        }
+        last_generation = rep.generation
+        cur_state = rep.next_state.clone()
+        steps_executed += 1u64
+
+        // Parse script output to check for authoring `calls: [{op, args}]` and continuations
+        let .Ok(out_val) = engine.parse_json_obj(cur_state) else { break }
+        let has_calls = match out_val.get_view("calls") {
+            .Some(.List { items }) => items.len() > 0u64
+            _ => false
+        }
+        let wants_continue = match out_val.get_view("continue") {
+            .Some(.Bool { value }) => value
+            _ => false
+        }
+        let next_input_extra = engine.j_field_json(out_val, "nextInput")
+
+        if !has_calls && !wants_continue && (next_input_extra is .None) {
+            break
+        }
+
+        // Ensure an active session exists before dispatching any calls
+        let sid = match session_opt {
+            .Some(existing) => existing.clone()
+            .None => {
+                let open_res = svc.run(
+                    "session.open",
+                    "{\"branch\":\"main\",\"capabilities\":[\"read\",\"stage\",\"commit\",\"execute\",\"acquire\"]}",
+                )
+                let opened_json = match open_res {
+                    .Ok(j) => j
+                    .Err(f) => {
+                        svc.store = saved_store.clone_store()
+                        if sqlite_db is .Some(db) { close_project_database(db, mut svc) }
+                        return .Err(f)
+                    }
+                }
+                let opened_sid = match engine.parse_json_obj(opened_json) {
+                    .Ok(ov) => engine.j_opt_str(ov, "session") ?? ""
+                    .Err(_) => ""
+                }
+                if opened_sid.is_empty() {
+                    svc.store = saved_store.clone_store()
+                    if sqlite_db is .Some(db) { close_project_database(db, mut svc) }
+                    return .Err(engine.EngineFault.new("session_error", "failed to open authoring session for script run"))
+                }
+                session_opt = .Some(opened_sid.clone())
+                opened_sid
+            }
+        }
+
+        let step_results = engine.JsonOut.with_capacity(256u64)
+        step_results.push_byte(91u8)
+        let first_step_item = true
+        let step_start_rev = match svc.store.branch_head(branch) { .Ok(r) => r, .Err(_) => rev_before.clone() }
+
+        if out_val.get_view("calls") is .Some(.List { items }) {
+            saw_calls_field = true
+            let replies = Vec.new<std.json.Value>()
+            let previous = std.json.Value.Null
+            for ci in 0u64..items.len() {
+                if calls_executed >= budget.max_calls {
+                    svc.store = saved_store.clone_store()
+                    if sqlite_db is .Some(db) { close_project_database(db, mut svc) }
+                    return .Err(engine.EngineFault.new("budget_exceeded", "script exceeded max_calls budget (${budget.max_calls})"))
+                }
+                let call_item = items[ci]
+                let call_op = match engine.j_opt_str(call_item, "op") {
+                    .Some(o) => o
+                    .None => match engine.j_opt_str(call_item, "name") {
+                        .Some(o) => o
+                        .None => {
+                            svc.store = saved_store.clone_store()
+                            if sqlite_db is .Some(db) { close_project_database(db, mut svc) }
+                            return .Err(engine.EngineFault.new("invalid_script_call", "script call #${ci} is missing an 'op' string"))
+                        }
+                    }
+                }
+                let is_optional = match call_item.get_view("optional") {
+                    .Some(.Bool { value }) => value
+                    _ => false
+                }
+                let cur_head = match svc.store.branch_head(branch) { .Ok(r) => r, .Err(_) => step_start_rev.clone() }
+                let rebased: Option<str> = if step_start_rev == cur_head { .None } else { .Some(step_start_rev.clone()) }
+                let call_res: Result<str, engine.EngineFault> = match engine.prepare_script_command(svc, sid, call_item, call_op, initial, cur_head,
+                    cur_head, last_run, task_key, previous, replies, calls_executed, rebased) {
+                    .Ok(.Some(payload)) => author_host_call(mut svc, bundle, call_op, payload, run_compiled_op)
+                    .Ok(.None) => { replies.push(std.json.Value.Null); continue }
+                    .Err(f) => .Err(move f)
+                }
+                calls_executed += 1u64
+
+                match call_res {
+                    .Ok(res_json) => {
+                        calls_succeeded += 1u64
+                        previous = std.json.Value.parse(res_json) catch { _ => std.json.Value.Null }
+                        replies.push(previous.clone())
+                        if call_op == "run.start" || call_op == "run.fork" {
+                            last_run = engine.j_opt_str(previous, "run")
+                        }
+                        let entry_jb = engine.JsonOut.with_capacity(res_json.len() + 64u64)
+                        entry_jb.push_raw("{\"index\":")
+                        entry_jb.push_u64(calls_executed - 1u64)
+                        entry_jb.push_raw(",\"step\":")
+                        entry_jb.push_u64(step)
+                        entry_jb.push_raw(",\"op\":")
+                        entry_jb.push_str(call_op)
+                        entry_jb.push_raw(",\"ok\":true,\"result\":")
+                        entry_jb.push_raw(res_json)
+                        entry_jb.push_byte(125u8)
+                        let entry = entry_jb.into_str()
+                        if !first_result_item { all_results.push_byte(44u8) }
+                        first_result_item = false
+                        all_results.push_raw(entry)
+                        if !first_step_item { step_results.push_byte(44u8) }
+                        first_step_item = false
+                        step_results.push_raw(entry)
+                    }
+                    .Err(f) => {
+                        if !is_optional && !args.continue_on_error {
+                            svc.store = saved_store.clone_store()
+                            if sqlite_db is .Some(db) { close_project_database(db, mut svc) }
+                            return .Err(engine.EngineFault.with_detail(
+                                f.code,
+                                "script call #${ci} (${call_op}) failed: ${f.message}", f.detail_json,
+                            ))
+                        }
+                        calls_failed += 1u64
+                        replies.push(std.json.Value.Null)
+                        let err_env = f.to_envelope_json(call_op)
+                        let entry_jb = engine.JsonOut.with_capacity(err_env.len() + 64u64)
+                        entry_jb.push_raw("{\"index\":")
+                        entry_jb.push_u64(calls_executed - 1u64)
+                        entry_jb.push_raw(",\"step\":")
+                        entry_jb.push_u64(step)
+                        entry_jb.push_raw(",\"op\":")
+                        entry_jb.push_str(call_op)
+                        entry_jb.push_raw(",\"ok\":false,\"error\":")
+                        entry_jb.push_raw(err_env)
+                        entry_jb.push_byte(125u8)
+                        let entry = entry_jb.into_str()
+                        if !first_result_item { all_results.push_byte(44u8) }
+                        first_result_item = false
+                        all_results.push_raw(entry)
+                        if !first_step_item { step_results.push_byte(44u8) }
+                        first_step_item = false
+                        step_results.push_raw(entry)
+                    }
+                }
+            }
+        }
+        step_results.push_byte(93u8)
+
+        if !wants_continue && (next_input_extra is .None) {
+            break
+        }
+        let next_head = match svc.store.branch_head(branch) { .Ok(r) => r, .Err(_) => rev_before.clone() }
+        cur_input = build_continuation_input(next_input_extra, step + 1u64, next_head, step_results.into_str())
+        step += 1u64
+    }
+
+    if step >= MAX_AUTHORING_SCRIPT_STEPS {
+        svc.store = saved_store.clone_store()
+        if sqlite_db is .Some(db) { close_project_database(db, mut svc) }
+        return .Err(engine.EngineFault.new("invalid_budget", "script exceeded its continuation limit"))
+    }
+    let second_hit: Option<bool> = if args.verify_cache_hit {
+        let rep2 = match host.execute_program(
+            args.module_id,
+            args.state_schema,
+            source,
+            args.initial_state,
+            args.input_json,
+            budget,
+        ) {
+            .Ok(r) => move r
+            .Err(f) => {
+                svc.store = saved_store.clone_store()
+                if sqlite_db is .Some(db) { close_project_database(db, mut svc) }
+                return .Err(f)
+            }
+        }
+        .Some(rep2.cache_hit)
+    } else {
+        .None
+    }
+
+    // Optional workspace sync to disk
+    if args.sync_workspace && args.project_dir is .Some(_) && session_opt is .Some(sid) {
+        let _ = svc.run("workspace.sync", "{\"session\":${encode_str_json(sid)}}")
+    }
+
+    // Persist changes to SQLite WAL when --project DIR is used
+    let save_err = save_changes(sqlite_db, mut svc)
+    if sqlite_db is .Some(db) {
+        close_project_database(db, mut svc)
+    }
+    if save_err is .Some(f) {
+        return .Err(f)
+    }
+
+    all_results.push_byte(93u8)
+    let results_opt: Option<str> = if saw_calls_field { .Some(all_results.into_str()) } else { .None }
+    let rev_after = match svc.store.branch_head(branch) { .Ok(r) => r, .Err(_) => rev_before.clone() }
+    let digest_after = svc.store.state_digest()
+    let entities_after = current_head_entity_count(svc, branch)
+
+    .Ok(ScriptRunOutput {
+        script_label: label
+        module_id: args.module_id.clone()
+        cache_key: first_cache_key
+        cache_hit: first_cache_hit
+        second_run_cache_hit: second_hit
+        artifact_path: first_artifact
+        state_before: args.initial_state.clone()
+        state_after: cur_state
+        fuel_used: total_fuel
+        generation: last_generation
+        store_digest_before: digest_before
+        store_digest_after: digest_after
+        rolled_back: false
+        project_dir: match args.project_dir { .Some(p) => .Some(p.clone()), .None => .None }
+        session_id: session_opt
+        revision_before: .Some(rev_before)
+        revision_after: .Some(rev_after)
+        entities_after: .Some(entities_after)
+        steps_executed
+        calls_executed
+        calls_succeeded
+        calls_failed
+        call_results_json: results_opt
+    })
+}
+
+/// Project scripts and detached jobs have the same game, plugin, and capture hosts.
+fn author_host_call(
+    mut svc: engine.EngineService, bundle: StockPluginBundle, call_op: str, call_args_json: str,
+    run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
+) -> Result<str, engine.EngineFault>
+needs { AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if call_op == "render.capture" {
+        let home = resolve_home_dir()
+        engine.execute_render_capture(mut svc, home, call_args_json)
+    } else if call_op == "view.diagnose" {
+        let home = resolve_home_dir()
+        engine.execute_view_diagnose(mut svc, home, call_args_json)
+    } else if call_op == "render.sweep" {
+        let home = resolve_home_dir()
+        engine.execute_render_sweep(mut svc, home, call_args_json)
+    } else if call_op == "render.export" {
+        engine.execute_render_export(mut svc, call_args_json)
+    } else if call_op == "render.close" {
+        engine.execute_render_close(mut svc, call_args_json)
+    } else if call_op == "asset.import" {
+        import_model_asset_host(mut svc, call_args_json)
+    } else if engine.is_compiled_run_op(call_op) {
+        run_compiled_op(mut svc, resolve_home_dir(), call_op, call_args_json)
+    } else if svc.plugins.commands.contains(call_op) {
+        run_host_plugin(mut svc, bundle, resolve_home_dir(), call_op, call_args_json, run_compiled_op)
+    } else {
+        svc.run(call_op, call_args_json)
+    }
 }

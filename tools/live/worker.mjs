@@ -44,9 +44,8 @@ import * as observedPlayerTypes from './player.js'
     }
     return true
   }
-  globalThis.__interfaceSwap=base64=>{
+  globalThis.__interfaceSwap=bytes=>{
      if(!nativeUI())throw Error('This game has no portable interface')
-     const bytes=Uint8Array.from(atob(base64),c=>c.charCodeAt(0))
      const result=JSON.parse(renderer.interface_load(bytes))
      panel.previousPack=interfacePack
      interfacePack=bytes
@@ -184,20 +183,24 @@ import * as observedPlayerTypes from './player.js'
     }
     if(!list.length)return
     const started=observeCost(),frame=entry.frame
-    const query=r.survey(JSON.stringify(list.map(([k,p])=>[k,p])))
+    let query
+    try{query=r.survey(JSON.stringify(list.map(([k,p])=>[k,p])))}
+    catch(error){entry.surveyUnavailable=String(error);return}
     entry.surveyIssueMs=observeCost()-started
     inFlight++
-    query.then(value=>{
+    Promise.resolve(query).then(value=>{
       const s=JSON.parse(value)
+      if(!Array.isArray(s.rows)||s.rows.length!==list.length)throw Error('Incomplete subject coverage')
       const subjects={}
       for(let i=0;i<list.length;i++){
         const id=list[i][2],sample=s.rows[i]
+        if(sample?.tag!==list[i][0])throw Error('Subject coverage tag mismatch')
         const blocker=sample.centerTag
         sample.centerObject=blocker>=2000&&blocker<2000+entities.length?entities[blocker-2000].id:null
         subjects[id]=sample
       }
       completed.push({frame,gpuFrame:s.frame,width:s.width,height:s.height,subjects,completedMs:observeCost()-started})
-    },err=>completed.push({frame,unavailable:String(err)})).finally(()=>{inFlight--})
+    }).catch(err=>completed.push({frame,unavailable:String(err)})).finally(()=>{inFlight--})
   }
   function track(seconds){
     const axes=request?.input??{}
@@ -266,7 +269,8 @@ import * as observedPlayerTypes from './player.js'
       sun:report.sun,environment:{...source.game.environment,...ledger.play?.weather},indirect:report.lighting,
       source:"WebGPU light buffer at presentation time, before per-tile selection",
       pluginLights:report.pluginLights,
-      local:(report.localLights??[]).map(sample=>{
+      ...(Number.isInteger(report.localLights)?{localCount:report.localLights,unavailable:'No individual light records in this player'}:{}),
+      local:(Array.isArray(report.localLights)?report.localLights:[]).map(sample=>{
         const e=source.scene.entities.find(entity=>entity.id===sample.id)
         return {...(ledger.play?.poses?.[e?.id]?.light??e?.components.Light),...sample,parent:e?.parent,
           transform:ledger.play?.poses?.[sample.root]??e?.components.Transform}
@@ -496,7 +500,10 @@ render=async function(data){
       entry.frameStart=frameStart
       entry.gpuFrame=this.frame_number?.()
       if(detailed&&game.metric_samples){
-        const stats=JSON.parse(game.metric_samples())
+        // Older players return a bare marker array. Keep frame capture
+        // working and report the unavailable counters explicitly.
+        const packet=JSON.parse(game.metric_samples())
+        const stats=Array.isArray(packet)?{rows:packet,unavailable:'No metric counters in this player'}:packet
         const raw=game.tick_spans()
         const ticks=[]
         for(let i=0;i<raw.length;i+=8)ticks.push([raw[i],...raw.slice(i+1,i+8).map(t=>t+performance.timeOrigin)])

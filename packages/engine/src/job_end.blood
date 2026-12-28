@@ -179,3 +179,92 @@ priv fn is_job_log_name(name: str) -> bool {
     let bytes: [u8] = name
     is_forgotten_work_folder_name(std.text.from_utf8_lossy(bytes[0u64..bytes.len() - 4u64]))
 }
+
+/// Header written before each worker's stderr section in `.engine/work/<job>.log` (`origin/main:crates/engine/src/jobs.rs:423`).
+pub const WORKER_LOG_MARKER: str = "== worker "
+
+/// Maximum bytes of extracted panic/crash reason kept per worker section (`jobs.rs::crashes`).
+priv const CRASH_REASON_LIMIT: u64 = 600u64
+
+priv fn find_subslice(haystack: [u8], needle: [u8]) -> Option<u64> {
+    if needle.is_empty() { return .Some(0u64) }
+    if needle.len() > haystack.len() { return .None }
+    let last = haystack.len() - needle.len() + 1u64
+    for i in 0u64..last {
+        let matched = true
+        for j in 0u64..needle.len() {
+            if haystack[i + j] != needle[j] {
+                matched = false
+                break
+            }
+        }
+        if matched { return .Some(i) }
+    }
+    .None
+}
+
+priv fn earliest_crash_marker(part: str) -> Option<u64> {
+    let hb: [u8] = part
+    let marks: [str; 3] = ["panicked at", "has overflowed its stack", "memory allocation of"]
+    let best: Option<u64> = .None
+    for i in 0u64..3u64 {
+        let nb: [u8] = marks[i]
+        if find_subslice(hb, nb) is .Some(at) {
+            best = match best {
+                .Some(prev) => if at < prev { .Some(at) } else { .Some(prev) }
+                .None => .Some(at)
+            }
+        }
+    }
+    best
+}
+
+priv fn truncate_utf8_bytes(text: str, limit: u64) -> str {
+    let b: [u8] = text
+    if b.len() <= limit { return text.clone() }
+    let end = limit
+    while end > 0u64 && b[end] >= 128u8 && b[end] < 192u8 { end -= 1u64 }
+    std.text.from_utf8_lossy(b[0u64..end])
+}
+
+/// How often a worker of the job crashed, and what the last one said (`origin/main:crates/engine/src/jobs.rs::crashes`).
+/// A worker that was stopped from outside (e.g. machine reboot or SIGKILL) says nothing and is not counted.
+pub fn parse_worker_crash_log(text: str) -> (u64, Option<str>) {
+    let segments = text.split(WORKER_LOG_MARKER)
+    let count: u64 = 0u64
+    let last: Option<str> = .None
+    for si in 0u64..segments.len() {
+        let part = segments[si]
+        let .Some(at) = earliest_crash_marker(part) else { continue }
+        let pb: [u8] = part
+        let line_start: u64 = 0u64
+        let back = at
+        while back > 0u64 {
+            back -= 1u64
+            if pb[back] == 10u8 {
+                line_start = back + 1u64
+                break
+            }
+        }
+        let tail = std.text.from_utf8_lossy(pb[line_start..pb.len()])
+        let raw_lines = tail.split("\n")
+        let kept = std.bytes.Bytes.with_capacity(256u64)
+        let taken: u64 = 0u64
+        let emitted: u64 = 0u64
+        for li in 0u64..raw_lines.len() {
+            if taken >= 3u64 { break }
+            taken += 1u64
+            let trimmed = raw_lines[li].trim()
+            if trimmed.is_empty() || trimmed.starts_with("note:") || trimmed.starts_with("stack backtrace") {
+                continue
+            }
+            if emitted > 0u64 { kept.push_byte(32u8) }
+            kept.push_str(trimmed)
+            emitted += 1u64
+        }
+        let summary = truncate_utf8_bytes(kept.into_str_lossy(), CRASH_REASON_LIMIT)
+        count += 1u64
+        last = .Some(summary)
+    }
+    (count, move last)
+}

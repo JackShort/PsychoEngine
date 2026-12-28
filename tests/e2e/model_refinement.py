@@ -51,7 +51,7 @@ def check(client, base):
         reject(client, "models.refinement", reason, **request)
         assert client("session.attach")["revision"] == base
     doc = (root/"docs/clustered-geometry.md").read_text()
-    source = doc.split("### Change a prepared model", 1)[1].split("```js\n", 1)[1].split("```", 1)[0]
+    source = doc.split("### Change a prepared model", 1)[1].split("```venom\n", 1)[1].split("```", 1)[0]
     job = dict(source=source, input={"id": "crown"}, requestKey="change-policy")
     changed = client("script.run", **job)
     assert client("script.run", **job) == changed
@@ -63,7 +63,7 @@ def check(client, base):
     assert after["users"] == original["users"]
     noop = client("script.run", **dict(job, requestKey="same-policy"))["result"]
     assert not noop["details"]["changed"] and noop["revision"] == result["revision"]
-    program = (root/"docs/near-support.md").read_text().split("```js\n", 1)[1].split("```", 1)[0]
+    program = (root/"docs/near-support.md").read_text().split("```venom\n", 1)[1].split("```", 1)[0]
     near = client("script.run", source=program, input={"id": "crown"}, requestKey="near")["result"]
     assert near["details"]["configured"] == dict(expected, nearSupportKiB=20)
     assert near["details"]["previous"] == expected

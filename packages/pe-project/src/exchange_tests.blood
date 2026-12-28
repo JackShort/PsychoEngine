@@ -1,0 +1,26 @@
+namespace pe_project
+
+test "raw model cache verifies source, options, model bytes and interrupted publication" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("pe-exchange")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let settings = r#"{"pivot":"floor","fitWidth":1}"#
+        let more = r#"{"fitWidth":2,"pivot":"floor"}"#
+        let bytes: [u8] = "VMD1-verified-model-fixture"
+        let digest = pe_codec.digest("source")
+        assert cached_model(root, digest, "glb", settings) is .None
+        assert cache_model(root, digest, "glb", settings, bytes)
+        assert cached_model(root, digest, "glb", r#"{"fitWidth":1,"pivot":"floor"}"#) is .Some(hit)
+            && pe_codec.digest(hit.view_of()) == pe_codec.digest(bytes)
+        assert cached_model(root, digest, "glb", more) is .None
+        assert cached_model(root, digest, "gltf", settings) is .None
+        assert cached_model(root, pe_codec.digest("changed"), "glb", settings) is .None
+        let base = "${root}/.engine/models/${exchange_key(digest,"glb",settings)}"
+        std.sys.Fs.write("${base}.model", std.bytes.of_str("VMD1-unverified-model-fixture"))?
+        assert cached_model(root, digest, "glb", settings) is .None
+        assert cache_model(root, digest, "glb", settings, bytes)
+        std.sys.Fs.remove("${base}.pin")?
+        assert cached_model(root, digest, "glb", settings) is .None
+    }
+}

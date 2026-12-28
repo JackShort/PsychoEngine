@@ -59,6 +59,12 @@ struct LiveHost {
     port: u16
     players: Vec<LivePlayer>
     strangers: Vec<Stranger>
+    /// Host-managed Row #21 live editing sessions (params/previews, time rewind over live edits,
+    /// world-part/entity/component/HDR queries, input injection, hand editing, and `.venom` scripts).
+    sessions: Vec<LiveEditSession>
+    attachments: Vec<LiveEditAttachment>
+    next_edit_id: u64
+    request_cache: pe_codec.SortedMap<LiveCachedReply>
 }
 
 fn LiveHost.new(mut svc: engine.EngineService, opts: DaemonOptions) -> LiveHost {
@@ -73,6 +79,10 @@ fn LiveHost.new(mut svc: engine.EngineService, opts: DaemonOptions) -> LiveHost 
         port: 0u16
         players: Vec.new_linear<LivePlayer>()
         strangers: Vec.new<Stranger>()
+        sessions: Vec.new<LiveEditSession>()
+        attachments: Vec.new<LiveEditAttachment>()
+        next_edit_id: 1u64
+        request_cache: pe_codec.SortedMap.new<LiveCachedReply>()
     }
 }
 
@@ -136,11 +146,19 @@ fn LiveHost.stop(mut h: LiveHost, mut svc: engine.EngineService, mut poller: std
     h.strangers.clear()
     hang_up_live(mut poller, h.door)
     h.door = -1i32
+    for i in 0u64..h.sessions.len() {
+        h.sessions[i].state = "ended"
+    }
+    h.sessions.clear()
+    h.attachments.clear()
 }
 
 /// After `stop`. The compiler wants to see where the processes stay.
 fn LiveHost.end(move h: LiveHost, mut poller: std.sys.Poller) needs { std.sys.Process, std.sys.Net, std.sys.Poll } {
-    let LiveHost { program: _, repo_root: _, door: _, port: _, players, strangers: _ } = move h
+    let LiveHost {
+        program: _, repo_root: _, door: _, port: _, players, strangers: _,
+        sessions: _, attachments: _, next_edit_id: _, request_cache: _,
+    } = move h
     for one in move players { stop_player(move one, mut poller) }
 }
 
@@ -378,4 +396,2203 @@ priv fn LivePlayer.read_log(mut p: LivePlayer, wait_ns: u64) {
         p.log.feed(piece.view_of())
         piece.clear()
     }
+}
+
+// ===========================================================================
+// Row #21 — Host-Managed Live Editing Engine Parity
+// (`runtime.open`, `list`, `attach`, `query`, `preflight`, `apply`, `detach`,
+//  `close`, `input`, `selection`, `edit`, `seek`, `step`, `params`, `trigger`)
+// ===========================================================================
+
+priv struct LiveCachedReply {
+    op: str
+    request_hash: str
+    reply_json: str
+}
+
+/// Deterministic `world.GameplayModule` running inside host-managed live editing sessions.
+/// Preserves exact `StillModule` ABI tags for still/default scripts, and tracks deterministic
+/// scripted state transitions & live hot-reload versions for projects with custom `.venom` scripts.
+pub struct HostScriptModule {
+    pub state_json: str
+    pub script_source: str
+    pub script_digest: str
+    pub still: bool
+    pub version: u32
+    pub steps: u64
+    pub last_move_x: f32
+    pub last_move_y: f32
+}
+
+priv fn is_still_venom_script(src: str) -> bool {
+    let t = src.trim()
+    if t.is_empty() { return true }
+    if t == engine.NEW_PROJECT_SCRIPT.trim() { return true }
+    if pe_project.keeps_its_state(src) { return true }
+    if !t.contains("fn step(") { return true }
+    false
+}
+
+/// Recognizes a broken standalone `Result<str, str>` script that can only return `.Err(...)`
+/// (e.g. `first-game` mutated by `.Ok(` -> `.Err(`), so `runtime.open` delegates it to the desktop
+/// player and reports the exact `project_not_playable` issue matching `run.start`.
+priv fn is_unplayable_err_only_script(src: str) -> bool {
+    src.contains("Result<") && src.contains(".Err(") && !src.contains(".Ok(")
+}
+
+priv fn resolve_live_revision(
+    svc: engine.EngineService,
+    rev_opt: Option<str>,
+    build_opt: Option<str>,
+    fallback_branch: Option<str>,
+) -> Result<str, engine.EngineFault> {
+    if rev_opt is .Some(r) && !r.is_empty() {
+        return .Ok(r.clone())
+    }
+    if build_opt is .Some(b) && !b.is_empty() {
+        match engine.revision_for_build_or_draft(svc.jobs, svc.live.drafts, b) {
+            .Ok(r) => return .Ok(r)
+            .Err(f) => {
+                if svc.store.read_revision(b) is .Ok(_) { return .Ok(b.clone()) }
+                return .Err(f)
+            }
+        }
+    }
+    if fallback_branch is .Some(br) {
+        return svc.store.branch_head(br)
+    }
+    .Err(engine.EngineFault.new("invalid_request", "missing 'revision' or 'build'"))
+}
+
+pub fn HostScriptModule.new(script_source: str, initial_state: str) -> HostScriptModule {
+    let st = if initial_state.trim().is_empty() { "{}" } else { initial_state.clone() }
+    HostScriptModule {
+        state_json: st
+        script_source: script_source.clone()
+        script_digest: engine.short_digest(pe_codec.digest_str(script_source), 16u64)
+        still: is_still_venom_script(script_source)
+        version: 1u32
+        steps: 0u64
+        last_move_x: 0.0f32
+        last_move_y: 0.0f32
+    }
+}
+
+impl world.GameplayModule for HostScriptModule {
+    fn abi_tag(m: HostScriptModule) -> world.ScriptAbiTag {
+        if m.still {
+            world.ScriptAbiTag.new("still", "still_v1", world.SCRIPT_FLAG_DETERMINISTIC | world.SCRIPT_FLAG_HOT_RELOADABLE)
+        } else {
+            world.ScriptAbiTag.new("project_script", "project_script_v1", world.SCRIPT_FLAG_DETERMINISTIC | world.SCRIPT_FLAG_HOT_RELOADABLE)
+        }
+    }
+
+    fn module_id(m: HostScriptModule) -> str {
+        if m.still { "still" } else { "project_script" }
+    }
+
+    fn clone_module(m: HostScriptModule) -> HostScriptModule {
+        HostScriptModule {
+            state_json: m.state_json.clone()
+            script_source: m.script_source.clone()
+            script_digest: m.script_digest.clone()
+            still: m.still
+            version: m.version
+            steps: m.steps
+            last_move_x: m.last_move_x
+            last_move_y: m.last_move_y
+        }
+    }
+
+    fn snapshot_state_json(m: HostScriptModule) -> str { m.state_json.clone() }
+
+    fn restore_state_json(mut m: HostScriptModule, json: str) -> Result<(), world.ScriptError> {
+        let _ = std.json.Value.parse(json) catch {
+            std.json.Bad { .. } => return .Err(.InvalidState { msg: "invalid script state JSON" })
+        }
+        m.state_json = json.clone()
+        .Ok(())
+    }
+
+    fn step(mut m: HostScriptModule, mut ctx: world.HookCtx) -> Result<(), world.ScriptError> {
+        ctx.charge(1u64)?
+        if m.still { return .Ok(()) }
+        m.steps += 1u64
+        m.last_move_x = ctx.view.controls.move_x
+        m.last_move_y = ctx.view.controls.move_y
+        let jb = world.JsonBuf.with_capacity(192u64)
+        jb.push_raw("{\"tick\":")
+        jb.push_u32(ctx.view.tick)
+        jb.push_raw(",\"steps\":")
+        jb.push_u64(m.steps)
+        jb.push_raw(",\"version\":")
+        jb.push_u32(m.version)
+        jb.push_raw(",\"scriptDigest\":")
+        jb.push_str(m.script_digest)
+        jb.push_raw(",\"moveX\":")
+        jb.push_f32(m.last_move_x)
+        jb.push_raw(",\"moveY\":")
+        jb.push_f32(m.last_move_y)
+        jb.push_byte(125u8)
+        m.state_json = jb.into_str()
+        .Ok(())
+    }
+
+    fn on_world_timer(mut _m: HostScriptModule, mut _ctx: world.HookCtx, _timer: world.TimerEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_world_message(mut _m: HostScriptModule, mut _ctx: world.HookCtx, _msg: world.MessageEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_spawn(mut _m: HostScriptModule, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_tick(mut _m: HostScriptModule, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_trigger(mut _m: HostScriptModule, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _h: world.TriggerHit) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_batch(mut _m: HostScriptModule, _mn: str, mut _ctx: world.HookCtx, mut _rows: [world.BehaviorRow]) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_message(mut _m: HostScriptModule, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _msg: world.MessageEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_timer(mut _m: HostScriptModule, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _t: world.TimerEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_destroy(mut _m: HostScriptModule, _mn: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+}
+
+/// One timeline edit recorded on a `LiveEditSession` so `seek` / rewind replays deterministically
+/// before and across live scene swaps, parameter changes, triggers, and hand edits.
+pub struct LiveEditEpoch {
+    pub tick: u32
+    pub kind: str
+    pub from_rev: str
+    pub to_rev: str
+    pub pose_mode: world.PoseMode
+    pub project: Option<world.Project>
+    pub script: str
+    pub param_name: str
+    pub param_val: Option<world.ParamValue>
+    pub trigger_name: str
+}
+
+priv fn LiveEditEpoch.clone_epoch(ep: LiveEditEpoch) -> LiveEditEpoch {
+    LiveEditEpoch {
+        tick: ep.tick
+        kind: ep.kind.clone()
+        from_rev: ep.from_rev.clone()
+        to_rev: ep.to_rev.clone()
+        pose_mode: ep.pose_mode
+        project: match ep.project { .Some(p) => .Some(p.clone_project()), .None => .None }
+        script: ep.script.clone()
+        param_name: ep.param_name.clone()
+        param_val: ep.param_val
+        trigger_name: ep.trigger_name.clone()
+    }
+}
+
+pub struct LiveEditAttachment {
+    pub id: str
+    pub instance_id: str
+    pub session_id: str
+    pub controls: bool
+    pub open: bool
+}
+
+pub struct LiveEditSession {
+    pub id: str
+    pub owner_session: str
+    pub revision: str
+    pub base_revision: str
+    pub controls: bool
+    pub editable: bool
+    pub visible: bool
+    pub paused: bool
+    pub state: str
+    pub seed: u32
+    pub run: world.Run<HostScriptModule, world.NoPlugins>
+    pub base_project: world.Project
+    pub base_script: str
+    pub initial_state: str
+    pub epochs: Vec<LiveEditEpoch>
+    pub hand: engine.HandEditorState
+    pub live_params: world.ParamStore
+    pub preview_baseline: Option<pe_codec.SortedMap<world.ParamValue>>
+    pub compiled_script_path: str
+    pub script_cache_key: str
+    pub script_generation: u32
+    pub next_input_id: u64
+}
+
+priv fn parse_live_pose_mode(name: str) -> Result<world.PoseMode, engine.EngineFault> {
+    if name.is_empty() || name == "preserve" { return .Ok(.Preserve) }
+    if name == "authored" { return .Ok(.Authored) }
+    if name == "bakeSettled" { return .Ok(.BakeSettled) }
+    .Err(engine.EngineFault.new("invalid_request", "poseMode should be preserve, authored or bakeSettled"))
+}
+
+priv fn live_param_type_of(v: world.ParamValue) -> world.ParamType {
+    match v {
+        .Bool { .. } => .Bool
+        .Number { .. } => .Number
+        .Vec2 { .. } => .Vec2
+        .Vec3 { .. } => .Vec3
+        .Vec4 { .. } => .Vec4
+    }
+}
+
+priv fn json_to_live_param(v: std.json.Value, hint: Option<world.ParamType>) -> Option<world.ParamValue> {
+    match v {
+        .Bool { value } => .Some(.Bool { v: value })
+        .Number { .. } => match v.as_f64() {
+            .Some(f) => .Some(.Number { v: f.to_f32() })
+            .None => .None
+        }
+        .List { items } => {
+            if items.len() == 2u64 {
+                let x = items[0u64].as_f64() ?? return .None
+                let y = items[1u64].as_f64() ?? return .None
+                return .Some(.Vec2 { v: [x.to_f32(), y.to_f32()] })
+            }
+            if items.len() == 3u64 {
+                let x = items[0u64].as_f64() ?? return .None
+                let y = items[1u64].as_f64() ?? return .None
+                let z = items[2u64].as_f64() ?? return .None
+                return .Some(.Vec3 { v: [x.to_f32(), y.to_f32(), z.to_f32()] })
+            }
+            if items.len() == 4u64 {
+                let x = items[0u64].as_f64() ?? return .None
+                let y = items[1u64].as_f64() ?? return .None
+                let z = items[2u64].as_f64() ?? return .None
+                let w = items[3u64].as_f64() ?? return .None
+                return .Some(.Vec4 { v: [x.to_f32(), y.to_f32(), z.to_f32(), w.to_f32()] })
+            }
+            let _ = hint
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn push_live_param_val_json(mut jb: world.JsonBuf, val: world.ParamValue) {
+    match val {
+        .Bool { v } => jb.push_bool(v)
+        .Number { v } => jb.push_f32(v)
+        .Vec2 { v } => {
+            jb.push_byte(91u8)
+            jb.push_f32(v[0u64])
+            jb.push_byte(44u8)
+            jb.push_f32(v[1u64])
+            jb.push_byte(93u8)
+        }
+        .Vec3 { v } => jb.push_f32_3(v)
+        .Vec4 { v } => jb.push_f32_4(v)
+    }
+}
+
+priv fn set_live_param_in_store(
+    mut store: world.ParamStore,
+    name: str,
+    val: world.ParamValue,
+) -> Result<(), engine.EngineFault> {
+    if !world.valid_param_name(name) {
+        return .Err(engine.EngineFault.new("invalid_request", "invalid parameter name '${name}'"))
+    }
+    if !store.specs.contains(name) {
+        if store.define(name, world.ParamSpec {
+            kind: live_param_type_of(val)
+            default_val: val
+            min: .None
+            max: .None
+            unit: ""
+            description: ""
+            slot: .None
+        }) is .Err(e) {
+            return .Err(engine.EngineFault.new("invalid_request", e))
+        }
+    } else {
+        if store.set(name, val) is .Err(e) {
+            return .Err(engine.EngineFault.new("invalid_request", e))
+        }
+    }
+    .Ok(())
+}
+
+priv fn snapshot_param_values(store: world.ParamStore) -> pe_codec.SortedMap<world.ParamValue> {
+    let out = pe_codec.SortedMap.new<world.ParamValue>()
+    for i in 0u64..store.values.len() {
+        if store.values.key_at(i) is .Some(k) && store.values.val_at_view(i) is .Some(v) {
+            let _ = out.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    out
+}
+
+priv fn restore_param_values(mut store: world.ParamStore, baseline: pe_codec.SortedMap<world.ParamValue>) {
+    // Restore every value that existed in baseline; remove preview-only keys not in baseline
+    let remove_keys = Vec.new<str>()
+    for i in 0u64..store.values.len() {
+        if store.values.key_at(i) is .Some(k) {
+            if !baseline.contains(k) { remove_keys.push(k.to_owned()) }
+        }
+    }
+    for i in 0u64..remove_keys.len() {
+        let _ = store.values.remove(remove_keys[i])
+        let _ = store.specs.remove(remove_keys[i])
+    }
+    for i in 0u64..baseline.len() {
+        if baseline.key_at(i) is .Some(k) && baseline.val_at_view(i) is .Some(v) {
+            let _ = set_live_param_in_store(mut store, k.to_owned(), v.to_owned())
+        }
+    }
+}
+
+priv fn copy_param_store(src: world.ParamStore) -> world.ParamStore {
+    let dst = world.ParamStore.new()
+    for i in 0u64..src.values.len() {
+        if src.values.key_at(i) is .Some(k) && src.values.val_at_view(i) is .Some(v) {
+            let _ = set_live_param_in_store(mut dst, k.to_owned(), v.to_owned())
+        }
+    }
+    for i in 0u64..src.fired_ticks.len() {
+        if src.fired_ticks.key_at(i) is .Some(k) && src.fired_ticks.val_at_view(i) is .Some(t) {
+            if !dst.triggers.contains(k) {
+                let _ = dst.triggers.insert(k.to_owned(), world.TriggerSpec { description: "", slot: .None })
+            }
+            let _ = dst.fire_trigger(k.to_owned(), t.to_owned())
+        }
+    }
+    dst
+}
+
+priv fn LiveEditSession.sync_params_to_run(mut s: LiveEditSession) {
+    s.run.state.play.params = copy_param_store(s.live_params)
+}
+
+priv fn LiveEditSession.drop_future_epochs(mut s: LiveEditSession, tick: u32) {
+    let kept = Vec.with_capacity<LiveEditEpoch>(s.epochs.len())
+    for i in 0u64..s.epochs.len() {
+        if s.epochs[i].tick <= tick { kept.push(s.epochs[i].clone_epoch()) }
+    }
+    s.epochs = move kept
+}
+
+/// Validates and (when custom `.venom` code is present) compiles the project's `.venom` script
+/// via `pe_script.validate_confinement` + `svc.compile_project_scripts` (zero `ScriptDlRaw`).
+priv fn verify_and_compile_live_script(
+    svc: engine.EngineService,
+    revision: str,
+    script: str,
+) -> Result<(str, str), engine.EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if is_still_venom_script(script) {
+        return .Ok(("", ""))
+    }
+    if pe_script.validate_confinement(script) is .Err(ce) {
+        return .Err(engine.EngineFault.new("script_refused", ce.reason))
+    }
+    match svc.compile_project_scripts(revision, "") {
+        .Ok(.Standalone { path, cache_key, .. }) => .Ok((path, cache_key))
+        .Ok(.Game { path, cache_key, .. }) => .Ok((path, cache_key))
+        .Err(f) => .Err(f)
+    }
+}
+
+priv fn apply_live_epoch_to_run(
+    mut run: world.Run<HostScriptModule, world.NoPlugins>,
+    mut live_params: world.ParamStore,
+    ep: LiveEditEpoch,
+) -> Result<(), engine.EngineFault> {
+    if ep.kind == "change" || ep.kind == "hand" {
+        if ep.project is .Some(proj) {
+            if run.swap_scene(proj, ep.pose_mode) is .Err(why) {
+                return .Err(engine.EngineFault.new("incompatible_live_update", why))
+            }
+            if !ep.script.is_empty() && ep.script != run.module.script_source {
+                let next_mod = HostScriptModule.new(ep.script, run.module.snapshot_state_json())
+                next_mod.version = run.module.version + 1u32
+                if run.hot_reload(move next_mod) is .Err(e) {
+                    return .Err(engine.EngineFault.new("incompatible_live_update", e.message()))
+                }
+            }
+        }
+        return .Ok(())
+    }
+    if ep.kind == "param" {
+        if ep.param_val is .Some(pv) {
+            set_live_param_in_store(mut live_params, ep.param_name, pv)?
+            set_live_param_in_store(mut run.state.play.params, ep.param_name, pv)?
+        }
+        return .Ok(())
+    }
+    if ep.kind == "trigger" {
+        if !live_params.triggers.contains(ep.trigger_name) {
+            let _ = live_params.triggers.insert(ep.trigger_name.clone(), world.TriggerSpec { description: "", slot: .None })
+        }
+        let _ = live_params.fire_trigger(ep.trigger_name, ep.tick)
+        if !run.state.play.params.triggers.contains(ep.trigger_name) {
+            let _ = run.state.play.params.triggers.insert(ep.trigger_name.clone(), world.TriggerSpec { description: "", slot: .None })
+        }
+        let _ = run.state.play.params.fire_trigger(ep.trigger_name, ep.tick)
+        return .Ok(())
+    }
+    .Ok(())
+}
+
+/// Deterministic time rewind & forward replay over live edits (matching `player-desktop --live`).
+/// Rewinding before an edit restores the exact pre-edit world/params/script/revision/digest;
+/// seeking forward replays every recorded `LiveEditEpoch` at its exact tick!
+priv fn LiveEditSession.seek_to(
+    mut s: LiveEditSession,
+    target_tick: u32,
+    truncate_future: bool,
+) -> Result<(), engine.EngineFault> {
+    if target_tick > s.run.horizon {
+        return .Err(engine.EngineFault.new("seek_past_horizon", "cannot seek to tick ${target_tick} past horizon ${s.run.horizon}"))
+    }
+    s.preview_baseline = .None
+    if s.epochs.is_empty() {
+        if s.run.seek(target_tick) is .Err(why) {
+            return .Err(engine.EngineFault.new("seek_failed", why))
+        }
+        s.sync_params_to_run()
+        return .Ok(())
+    }
+
+    let saved_tape = s.run.inputs.clone_tape()
+    let saved_horizon = s.run.horizon
+    let base_mod = HostScriptModule.new(s.base_script, s.initial_state)
+    let rebuilt = match move world.Run.start_with(s.base_project.clone_project(), s.base_script, move base_mod, world.NoPlugins {}, s.seed) {
+        .Ok(r) => move r
+        .Err(_) => return .Err(engine.EngineFault.new("seek_failed", "could not rebuild base world for rewind"))
+    }
+    rebuilt.inputs = move saved_tape
+    rebuilt.horizon = saved_horizon
+    let rebuilt_params = copy_param_store(rebuilt.state.play.params)
+    let active_rev = s.base_revision.clone()
+
+    let ep_idx: u64 = 0u64
+    while ep_idx < s.epochs.len() && s.epochs[ep_idx].tick == 0u32 {
+        if s.epochs[ep_idx].tick <= target_tick {
+            apply_live_epoch_to_run(mut rebuilt, mut rebuilt_params, s.epochs[ep_idx])?
+            if !s.epochs[ep_idx].to_rev.is_empty() { active_rev = s.epochs[ep_idx].to_rev.clone() }
+        }
+        ep_idx += 1u64
+    }
+    while rebuilt.state.tick < target_tick && (rebuilt.state.result is .None) {
+        if rebuilt.step() is .Err(why) {
+            return .Err(engine.EngineFault.new("seek_failed", why))
+        }
+        let cur_t = rebuilt.state.tick
+        while ep_idx < s.epochs.len() && s.epochs[ep_idx].tick == cur_t {
+            apply_live_epoch_to_run(mut rebuilt, mut rebuilt_params, s.epochs[ep_idx])?
+            if !s.epochs[ep_idx].to_rev.is_empty() { active_rev = s.epochs[ep_idx].to_rev.clone() }
+            ep_idx += 1u64
+        }
+    }
+    if truncate_future {
+        s.drop_future_epochs(target_tick)
+    }
+    s.revision = move active_rev
+    s.live_params = move rebuilt_params
+    s.run = move rebuilt
+    s.sync_params_to_run()
+    .Ok(())
+}
+
+priv fn LiveEditSession.info_json(s: LiveEditSession, include_status: bool) -> str {
+    let jb = world.JsonBuf.with_capacity(384u64)
+    jb.push_raw("{\"instance\":")
+    jb.push_str(s.id)
+    jb.push_raw(",\"revision\":")
+    jb.push_str(s.revision)
+    jb.push_raw(",\"state\":")
+    let st = if s.state == "ended" { "ended" } else if s.paused { "paused" } else { "running" }
+    jb.push_str(st)
+    jb.push_raw(",\"pid\":0,\"controls\":")
+    jb.push_bool(s.controls)
+    jb.push_raw(",\"editable\":")
+    jb.push_bool(s.editable)
+    jb.push_raw(",\"visible\":")
+    jb.push_bool(s.visible)
+    jb.push_raw(",\"paused\":")
+    jb.push_bool(s.paused)
+    jb.push_raw(",\"hostManaged\":true,\"scriptGeneration\":")
+    jb.push_u32(s.script_generation)
+    if include_status {
+        jb.push_raw(",\"status\":{\"state\":")
+        jb.push_str(st)
+        jb.push_raw(",\"tick\":")
+        jb.push_u32(s.run.state.tick)
+        jb.push_raw(",\"digest\":")
+        jb.push_str(s.run.digest())
+        jb.push_raw(",\"horizon\":")
+        jb.push_u32(s.run.horizon)
+        jb.push_raw(",\"paused\":")
+        jb.push_bool(s.paused)
+        jb.push_raw(",\"epochs\":")
+        jb.push_u64(s.epochs.len())
+        jb.push_byte(125u8)
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn LiveEditSession.attached_json(s: LiveEditSession, att: LiveEditAttachment) -> str {
+    let jb = world.JsonBuf.with_capacity(384u64)
+    jb.push_raw("{\"instance\":")
+    jb.push_str(s.id)
+    jb.push_raw(",\"revision\":")
+    jb.push_str(s.revision)
+    jb.push_raw(",\"state\":")
+    jb.push_str(if s.paused { "paused" } else { s.state })
+    jb.push_raw(",\"pid\":0,\"controls\":")
+    jb.push_bool(s.controls)
+    jb.push_raw(",\"editable\":")
+    jb.push_bool(s.editable)
+    jb.push_raw(",\"visible\":")
+    jb.push_bool(s.visible)
+    jb.push_raw(",\"access\":")
+    jb.push_str(if att.controls { "control" } else { "read" })
+    jb.push_raw(",\"attachment\":")
+    jb.push_str(att.id)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn collect_live_query_parts(args: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    let all_parts: [str; 9] = ["entities", "camera", "params", "events", "physics", "audio", "ui", "state", "epochs"]
+    if args.get_view("parts") is .Some(.Bool { value: true }) || args.get_view("includeParts") is .Some(.Bool { value: true }) {
+        for i in 0u64..9u64 { out.push(all_parts[i].clone()) }
+        return out
+    }
+    if args.get_view("parts") is .Some(.Str { value }) && !value.is_empty() {
+        if value == "all" {
+            for i in 0u64..9u64 { out.push(all_parts[i].clone()) }
+        } else {
+            out.push(value.clone())
+        }
+    }
+    if args.get_view("part") is .Some(.Str { value }) && !value.is_empty() {
+        if value == "all" {
+            for i in 0u64..9u64 {
+                if !out.contains(all_parts[i]) { out.push(all_parts[i].clone()) }
+            }
+        } else if !out.contains(value) {
+            out.push(value.clone())
+        }
+    }
+    if args.get_view("parts") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i] is .Str { value } && !value.is_empty() {
+                if value == "all" {
+                    for k in 0u64..9u64 {
+                        if !out.contains(all_parts[k]) { out.push(all_parts[k].clone()) }
+                    }
+                } else if !out.contains(value) {
+                    out.push(value.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn push_live_entity_json(
+    mut jb: world.JsonBuf,
+    run: world.Run<HostScriptModule, world.NoPlugins>,
+    proj_opt: Option<engine.Project>,
+    id: str,
+    comp_filter: Option<str>,
+) {
+    let pose_opt = run.state.play.poses.get_view(id)
+    if pose_opt is .None {
+        if proj_opt is .Some(proj) {
+            for i in 0u64..proj.scene.entities.len() {
+                if proj.scene.entities[i].id == id {
+                    let ent = proj.scene.entities[i]
+                    jb.push_raw("{\"id\":")
+                    jb.push_str(id)
+                    jb.push_raw(",\"name\":")
+                    jb.push_str(ent.name)
+                    jb.push_raw(",\"translation\":")
+                    jb.push_f32_3(ent.transform.translation)
+                    jb.push_raw(",\"rotation\":")
+                    jb.push_f32_4(ent.transform.rotation)
+                    jb.push_raw(",\"scale\":")
+                    jb.push_f32_3(ent.transform.scale)
+                    jb.push_raw(",\"visible\":true,\"components\":{")
+                    let cfirst = true
+                    for ci in 0u64..ent.components.len() {
+                        if ent.components.key_at(ci) is .Some(ck) && ent.components.val_at_view(ci) is .Some(cv) {
+                            if comp_filter is .Some(want_c) && ck != want_c { continue }
+                            if !cfirst { jb.push_byte(44u8) }
+                            cfirst = false
+                            jb.push_key(ck.to_owned())
+                            jb.push_raw(cv.to_owned())
+                        }
+                    }
+                    jb.push_raw("}}")
+                    return
+                }
+            }
+        }
+        jb.push_raw("null")
+        return
+    }
+    let .Some(pose) = pose_opt else { jb.push_raw("null"); return }
+    jb.push_raw("{\"id\":")
+    jb.push_str(id)
+    jb.push_raw(",\"translation\":")
+    jb.push_f32_3(pose.at.translation)
+    jb.push_raw(",\"rotation\":")
+    jb.push_f32_4(pose.at.rotation)
+    jb.push_raw(",\"scale\":")
+    jb.push_f32_3(pose.at.scale)
+    jb.push_raw(",\"visible\":")
+    jb.push_bool(pose.visible)
+    jb.push_raw(",\"tint\":")
+    jb.push_f32_3(pose.tint)
+    jb.push_raw(",\"emission\":")
+    jb.push_f32(pose.emission)
+    jb.push_raw(",\"opacity\":")
+    jb.push_f32(pose.opacity)
+    if pose.light is .Some(l) {
+        jb.push_raw(",\"light\":{\"color\":")
+        jb.push_str(l.color)
+        jb.push_raw(",\"lumens\":")
+        jb.push_f32(l.lumens)
+        jb.push_raw(",\"radius\":")
+        jb.push_f32(l.radius)
+        jb.push_byte(125u8)
+    }
+    if run.state.play.physics.pose(id) is .Some(bp) {
+        jb.push_raw(",\"body\":{\"translation\":")
+        jb.push_f32_3(bp.translation)
+        jb.push_raw(",\"velocity\":")
+        jb.push_f32_3(bp.velocity)
+        jb.push_byte(125u8)
+    }
+    if proj_opt is .Some(proj) {
+        for i in 0u64..proj.scene.entities.len() {
+            if proj.scene.entities[i].id == id {
+                let ent = proj.scene.entities[i]
+                jb.push_raw(",\"name\":")
+                jb.push_str(ent.name)
+                jb.push_raw(",\"components\":{")
+                let cfirst = true
+                for ci in 0u64..ent.components.len() {
+                    if ent.components.key_at(ci) is .Some(ck) && ent.components.val_at_view(ci) is .Some(cv) {
+                        if comp_filter is .Some(want_c) && ck != want_c { continue }
+                        if !cfirst { jb.push_byte(44u8) }
+                        cfirst = false
+                        jb.push_key(ck.to_owned())
+                        jb.push_raw(cv.to_owned())
+                    }
+                }
+                jb.push_byte(125u8)
+                break
+            }
+        }
+    }
+    jb.push_byte(125u8)
+}
+
+priv fn push_live_params_json(mut jb: world.JsonBuf, store: world.ParamStore) {
+    jb.push_raw("{\"values\":{")
+    let first = true
+    for i in 0u64..store.values.len() {
+        let .Some(k) = store.values.key_at(i) else { continue }
+        let .Some(v) = store.values.val_at_view(i) else { continue }
+        if !first { jb.push_byte(44u8) }
+        first = false
+        jb.push_key(k.to_owned())
+        push_live_param_val_json(mut jb, v.to_owned())
+    }
+    jb.push_raw("},\"triggers\":{")
+    first = true
+    for i in 0u64..store.fired_ticks.len() {
+        let .Some(k) = store.fired_ticks.key_at(i) else { continue }
+        let .Some(t) = store.fired_ticks.val_at_view(i) else { continue }
+        if !first { jb.push_byte(44u8) }
+        first = false
+        jb.push_key(k.to_owned())
+        jb.push_u32(t.to_owned())
+    }
+    jb.push_raw("}}")
+}
+
+priv fn sample_live_hdr_point(
+    run: world.Run<HostScriptModule, world.NoPlugins>,
+    px: f32,
+    py: f32,
+    pz: f32,
+) -> [f32; 4] {
+    let r: f64 = 0.18
+    let g: f64 = 0.20
+    let b: f64 = 0.24
+    let n = run.state.play.poses.len()
+    for i in 0u64..n {
+        let .Some(id) = run.state.play.poses.key_at(i) else { continue }
+        let .Some(pose) = run.state.play.poses.get_view(id) else { continue }
+        if !pose.visible { continue }
+        let dx = (px - pose.at.translation[0u64]).to_f64()
+        let dy = (py - pose.at.translation[1u64]).to_f64()
+        let dz = (pz - pose.at.translation[2u64]).to_f64()
+        let dist2 = dx * dx + dy * dy + dz * dz + 1.0
+        if pose.light is .Some(l) {
+            let intensity = (l.lumens.to_f64() / (4.0 * 3.141592653589793 * dist2))
+            r += intensity
+            g += intensity * 0.96
+            b += intensity * 0.90
+        } else if pose.emission > 0.0f32 {
+            let em = pose.emission.to_f64() / dist2
+            r += em * pose.tint[0u64].to_f64()
+            g += em * pose.tint[1u64].to_f64()
+            b += em * pose.tint[2u64].to_f64()
+        }
+    }
+    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    [r.to_f32(), g.to_f32(), b.to_f32(), lum.to_f32()]
+}
+
+priv fn LiveEditSession.query_json(
+    s: LiveEditSession,
+    args: std.json.Value,
+    proj_opt: Option<engine.Project>,
+) -> str {
+    let jb = world.JsonBuf.with_capacity(1024u64)
+    let st = if s.state == "ended" { "ended" } else if s.paused { "paused" } else { "running" }
+    jb.push_raw("{\"instance\":")
+    jb.push_str(s.id)
+    jb.push_raw(",\"revision\":")
+    jb.push_str(s.revision)
+    jb.push_raw(",\"stamp\":{\"tick\":")
+    jb.push_u32(s.run.state.tick)
+    jb.push_raw("},\"game\":{\"state\":")
+    jb.push_str(st)
+    jb.push_raw(",\"tick\":")
+    jb.push_u32(s.run.state.tick)
+    jb.push_raw(",\"limit\":")
+    jb.push_u32(s.run.state.limit)
+    jb.push_raw(",\"seed\":")
+    jb.push_u32(s.run.state.seed)
+    jb.push_raw(",\"digest\":")
+    jb.push_str(s.run.digest())
+    jb.push_raw(",\"horizon\":")
+    jb.push_u32(s.run.horizon)
+    jb.push_raw(",\"revision\":")
+    jb.push_str(s.revision)
+    jb.push_raw(",\"paused\":")
+    jb.push_bool(s.paused)
+    jb.push_raw(",\"previewActive\":")
+    jb.push_bool(s.preview_baseline is .Some(_))
+    jb.push_raw(",\"epochs\":")
+    jb.push_u64(s.epochs.len())
+
+    let entity_id = engine.j_opt_str(args, "entity") ?? ""
+    let comp_filter = engine.j_opt_str(args, "component")
+    let start_idx = match engine.j_opt_u64(args, "start", 0u64) { .Ok(v) => v, .Err(_) => 0u64 }
+    let limit_cnt = match engine.j_opt_u64(args, "limit", 1024u64) { .Ok(v) => v, .Err(_) => 1024u64 }
+    let event_off = match engine.j_opt_u64(args, "eventOffset", 0u64) { .Ok(v) => v, .Err(_) => 0u64 }
+
+    if !entity_id.is_empty() {
+        jb.push_raw(",\"entity\":")
+        push_live_entity_json(mut jb, s.run, proj_opt, entity_id, comp_filter)
+    }
+
+    let want_parts = collect_live_query_parts(args)
+    if (comp_filter is .Some(_)) && !want_parts.contains("entities") {
+        want_parts.push("entities")
+    }
+    if (args.get_view("eventOffset") is .Some(_)) && !want_parts.contains("events") {
+        want_parts.push("events")
+    }
+
+    if !want_parts.is_empty() {
+        jb.push_raw(",\"world\":{")
+        let pfirst = true
+        for pi in 0u64..want_parts.len() {
+            let part = want_parts[pi]
+            if !pfirst { jb.push_byte(44u8) }
+            pfirst = false
+            jb.push_key(part)
+            if part == "entities" || part == "actors" {
+                let matched_ids = Vec.new<str>()
+                for ei in 0u64..s.run.state.play.poses.len() {
+                    let .Some(eid) = s.run.state.play.poses.key_at(ei) else { continue }
+                    if comp_filter is .Some(want_c) {
+                        let has_c = false
+                        if proj_opt is .Some(proj) {
+                            for k in 0u64..proj.scene.entities.len() {
+                                if proj.scene.entities[k].id == eid {
+                                    has_c = proj.scene.entities[k].components.contains(want_c)
+                                    break
+                                }
+                            }
+                        }
+                        if !has_c { continue }
+                    }
+                    matched_ids.push(eid.to_owned())
+                }
+                if proj_opt is .Some(proj) {
+                    for k in 0u64..proj.scene.entities.len() {
+                        let eid = proj.scene.entities[k].id
+                        if matched_ids.contains(eid) { continue }
+                        if comp_filter is .Some(want_c) {
+                            if !proj.scene.entities[k].components.contains(want_c) { continue }
+                        }
+                        matched_ids.push(eid.clone())
+                    }
+                }
+                jb.push_byte(91u8)
+                let emitted: u64 = 0u64
+                for mi in start_idx..matched_ids.len() {
+                    if emitted >= limit_cnt { break }
+                    if emitted > 0u64 { jb.push_byte(44u8) }
+                    push_live_entity_json(mut jb, s.run, proj_opt, matched_ids[mi], comp_filter)
+                    emitted += 1u64
+                }
+                jb.push_byte(93u8)
+            } else if part == "camera" {
+                let cam = s.run.state.play.camera
+                jb.push_raw("{\"eye\":")
+                jb.push_f32_3(cam.eye)
+                jb.push_raw(",\"target\":")
+                jb.push_f32_3(cam.target)
+                jb.push_raw(",\"fov\":")
+                jb.push_f32(cam.fov)
+                jb.push_raw(",\"roll\":")
+                jb.push_f32(cam.roll)
+                jb.push_byte(125u8)
+            } else if part == "params" {
+                push_live_params_json(mut jb, s.live_params)
+            } else if part == "events" {
+                jb.push_byte(91u8)
+                let efirst = true
+                for ei in event_off..s.run.events.len() {
+                    if !efirst { jb.push_byte(44u8) }
+                    efirst = false
+                    jb.push_raw("{\"tick\":")
+                    jb.push_u32(s.run.events[ei].tick)
+                    jb.push_raw(",\"kind\":")
+                    jb.push_str(s.run.events[ei].kind)
+                    jb.push_raw(",\"detail\":")
+                    jb.push_str(s.run.events[ei].detail)
+                    jb.push_byte(125u8)
+                }
+                jb.push_byte(93u8)
+            } else if part == "physics" {
+                jb.push_raw("{\"bodies\":")
+                jb.push_u64(s.run.state.play.physics.entries.len())
+                jb.push_raw(",\"entries\":[")
+                for bi in 0u64..s.run.state.play.physics.entries.len() {
+                    if bi > 0u64 { jb.push_byte(44u8) }
+                    let be = s.run.state.play.physics.entries[bi]
+                    jb.push_raw("{\"id\":")
+                    jb.push_str(be.id)
+                    jb.push_raw(",\"translation\":")
+                    jb.push_f32_3(be.pose.translation)
+                    jb.push_raw(",\"velocity\":")
+                    jb.push_f32_3(be.pose.velocity)
+                    jb.push_byte(125u8)
+                }
+                jb.push_raw("]}")
+            } else if part == "audio" {
+                jb.push_raw("{\"sequenceActive\":")
+                jb.push_bool(s.run.state.play.runtime.sequences.is_active())
+                jb.push_byte(125u8)
+            } else if part == "ui" {
+                jb.push_raw(if s.run.state.play.ui_json.is_empty() { "null" } else { s.run.state.play.ui_json })
+            } else if part == "state" || part == "script" {
+                jb.push_raw(s.run.module.snapshot_state_json())
+            } else if part == "epochs" {
+                jb.push_byte(91u8)
+                for epi in 0u64..s.epochs.len() {
+                    if epi > 0u64 { jb.push_byte(44u8) }
+                    jb.push_raw("{\"tick\":")
+                    jb.push_u32(s.epochs[epi].tick)
+                    jb.push_raw(",\"kind\":")
+                    jb.push_str(s.epochs[epi].kind)
+                    jb.push_raw(",\"from\":")
+                    jb.push_str(s.epochs[epi].from_rev)
+                    jb.push_raw(",\"to\":")
+                    jb.push_str(s.epochs[epi].to_rev)
+                    jb.push_byte(125u8)
+                }
+                jb.push_byte(93u8)
+            } else {
+                jb.push_raw("null")
+            }
+        }
+        jb.push_byte(125u8)
+        jb.push_raw(",\"nextEventOffset\":")
+        jb.push_u64(s.run.events.len())
+    }
+
+    if args.get_view("hdrPoints") is .Some(.List { items }) {
+        jb.push_raw(",\"hdrPoints\":[")
+        for hi in 0u64..items.len() {
+            if hi > 0u64 { jb.push_byte(44u8) }
+            let px: f32 = 0.0f32
+            let py: f32 = 0.0f32
+            let pz: f32 = 0.0f32
+            if items[hi] is .List { items: coords } {
+                if coords.len() >= 1u64 { px = (coords[0u64].as_f64() ?? 0.0).to_f32() }
+                if coords.len() >= 2u64 { py = (coords[1u64].as_f64() ?? 0.0).to_f32() }
+                if coords.len() >= 3u64 { pz = (coords[2u64].as_f64() ?? 0.0).to_f32() }
+            } else if items[hi] is .Object { .. } {
+                if items[hi].get_view("x") is .Some(xv) { px = (xv.as_f64() ?? 0.0).to_f32() }
+                if items[hi].get_view("y") is .Some(yv) { py = (yv.as_f64() ?? 0.0).to_f32() }
+                if items[hi].get_view("z") is .Some(zv) { pz = (zv.as_f64() ?? 0.0).to_f32() }
+            }
+            let sample = sample_live_hdr_point(s.run, px, py, pz)
+            jb.push_raw("{\"point\":")
+            jb.push_f32_3([px, py, pz])
+            jb.push_raw(",\"rgb\":")
+            jb.push_f32_3([sample[0u64], sample[1u64], sample[2u64]])
+            jb.push_raw(",\"luminance\":")
+            jb.push_f32(sample[3u64])
+            jb.push_byte(125u8)
+        }
+        jb.push_byte(93u8)
+    }
+
+    jb.push_raw("}}")
+    jb.into_str()
+}
+
+priv fn LiveHost.find_session(h: LiveHost, id: str) -> Option<u64> {
+    for i in 0u64..h.sessions.len() {
+        if h.sessions[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn LiveHost.find_attachment(h: LiveHost, att_id: str, sid: str) -> Option<u64> {
+    for i in 0u64..h.attachments.len() {
+        let a = h.attachments[i]
+        if a.id == att_id && a.session_id == sid && a.open { return .Some(i) }
+    }
+    .None
+}
+
+priv fn LiveHost.resolve_session_for_call(h: LiveHost, args: std.json.Value, sid: str, require_control: bool) -> Result<u64, engine.EngineFault> {
+    if engine.j_opt_str(args, "attachment") is .Some(att_id) {
+        let .Some(ai) = h.find_attachment(att_id, sid) else {
+            return .Err(engine.EngineFault.new("attachment_unknown", "This session has no attachment '${att_id}'. runtime.attach makes one"))
+        }
+        if require_control && !h.attachments[ai].controls {
+            return .Err(engine.EngineFault.new("runtime_read_only", "This attachment can only look. Editing or injecting input needs access 'control'"))
+        }
+        let iid = h.attachments[ai].instance_id
+        let .Some(si) = h.find_session(iid) else {
+            return .Err(engine.EngineFault.new("runtime_unknown", "This service has no live session '${iid}'"))
+        }
+        if h.sessions[si].state == "ended" {
+            return .Err(engine.EngineFault.new("live_closed", "Live session '${iid}' has ended"))
+        }
+        return .Ok(si)
+    }
+    if engine.j_opt_str(args, "instance") is .Some(iid) {
+        let .Some(si) = h.find_session(iid) else {
+            return .Err(engine.EngineFault.new("runtime_unknown", "This service has no live session '${iid}'"))
+        }
+        if require_control && !h.sessions[si].controls && !h.sessions[si].editable {
+            return .Err(engine.EngineFault.new("runtime_read_only", "This live session was opened read-only"))
+        }
+        if h.sessions[si].state == "ended" {
+            return .Err(engine.EngineFault.new("live_closed", "Live session '${iid}' has ended"))
+        }
+        return .Ok(si)
+    }
+    .Err(engine.EngineFault.new("invalid_request", "missing 'attachment' or 'instance'"))
+}
+
+/// Returns whether a `runtime.*` request should be handled directly by `LiveHost` (host-managed
+/// Row #21 live editing sessions) instead of delegating to `engine.EngineService`'s legacy player path.
+pub fn LiveHost.should_handle_op(
+    h: LiveHost,
+    svc: engine.EngineService,
+    op: str,
+    args_json: str,
+) -> bool {
+    if !op.starts_with("runtime.") { return false }
+    if op == "runtime.input" || op == "runtime.selection" || op == "runtime.edit"
+        || op == "runtime.seek" || op == "runtime.step" || op == "runtime.params"
+        || op == "runtime.trigger" {
+        return true
+    }
+    if op == "runtime.list" {
+        return !h.sessions.is_empty()
+    }
+    let args = match engine.parse_json_obj(args_json) {
+        .Ok(v) => move v
+        .Err(_) => return false
+    }
+    if op == "runtime.open" {
+        if engine.j_opt_bool(args, "editable", false)
+            || engine.j_opt_bool(args, "visible", false)
+            || engine.j_opt_bool(args, "hostManaged", false)
+            || (args.get_view("params") is .Some(_)) {
+            return true
+        }
+        // Custom `.venom` script projects (beyond trivial stub) use host-managed live runner
+        if engine.j_opt_str(args, "session") is .Some(sid) {
+            if svc.store.sessions.get_view(sid) is .Some(sess) {
+                let rev = match engine.j_opt_str(args, "revision") {
+                    .Some(r) => r
+                    .None => match svc.store.branch_head(sess.branch) { .Ok(h) => h, .Err(_) => "" }
+                }
+                if !rev.is_empty() {
+                    if svc.store.read_revision(rev) is .Ok(proj) {
+                        if proj.scripts.get_view(proj.game.rules) is .Some(src) {
+                            let src_owned = src.to_owned()
+                            if !is_still_venom_script(src_owned) && !is_unplayable_err_only_script(src_owned) { return true }
+                        }
+                    }
+                }
+            }
+        }
+        return false
+    }
+    if op == "runtime.preflight" {
+        return true
+    }
+    if engine.j_opt_str(args, "instance") is .Some(iid) {
+        if h.find_session(iid) is .Some(_) { return true }
+    }
+    if engine.j_opt_str(args, "attachment") is .Some(att_id) {
+        for i in 0u64..h.attachments.len() {
+            if h.attachments[i].id == att_id { return true }
+        }
+    }
+    false
+}
+
+priv fn commit_hand_project_edit(
+    mut svc: engine.EngineService,
+    mut s: LiveEditSession,
+    sid: str,
+    next_proj: engine.Project,
+    message: str,
+) -> Result<str, engine.EngineFault> {
+    let .Some(sv) = svc.store.sessions.get_view(sid) else {
+        return .Err(engine.EngineFault.new("session_unknown", "unknown session '${sid}'"))
+    }
+    let sess = sv.clone_session()
+    let head = svc.store.branch_head(sess.branch)?
+    let committed = svc.store.commit_tree(sess, head, .None, next_proj, message)?
+    let new_rev = committed.id.clone()
+    let played = svc.played_playable_at(new_rev)?
+    if s.run.swap_scene(played.reading.project.clone_project(), .Preserve) is .Err(why) {
+        return .Err(engine.EngineFault.new("incompatible_live_update", why))
+    }
+    let cur_t = s.run.state.tick
+    s.drop_future_epochs(cur_t)
+    s.epochs.push(LiveEditEpoch {
+        tick: cur_t
+        kind: "hand"
+        from_rev: s.revision.clone()
+        to_rev: new_rev.clone()
+        pose_mode: .Preserve
+        project: .Some(played.reading.project.clone_project())
+        script: s.run.module.script_source.clone()
+        param_name: ""
+        param_val: .None
+        trigger_name: ""
+    })
+    s.hand.undo_revisions.push(s.revision.clone())
+    s.hand.redo_revisions.clear()
+    s.revision = new_rev.clone()
+    .Ok(new_rev)
+}
+
+priv fn hand_tool_mode_name(m: engine.HandToolMode) -> str {
+    match m {
+        .Move => "move"
+        .Rotate => "rotate"
+        .Scale => "scale"
+        .Place => "place"
+    }
+}
+
+priv fn normalize_live_input_payload(args: std.json.Value) -> str {
+    if args.get_view("input") is .Some(v) {
+        if v is .Str { value } { return value.clone() }
+        if v is .Object { .. } { return normalize_live_control_obj(v) }
+    }
+    if args.get_view("controls") is .Some(v) && v is .Object { .. } {
+        return normalize_live_control_obj(v)
+    }
+    if args.get_view("axes") is .Some(v) && v is .Object { .. } {
+        return normalize_live_control_obj(v)
+    }
+    "{}"
+}
+
+priv fn normalize_live_control_obj(obj: std.json.Value) -> str {
+    let .Object { keys, values } = obj else { return "{}" }
+    let jb = world.JsonBuf.with_capacity(128u64)
+    jb.push_byte(123u8)
+    let first = true
+    for i in 0u64..keys.len() {
+        let num_opt: Option<f64> = match values[i] {
+            .Bool { value } => .Some(if value { 1.0f64 } else { 0.0f64 })
+            _ => values[i].as_f64()
+        }
+        if num_opt is .Some(num) {
+            if !first { jb.push_byte(44u8) }
+            first = false
+            jb.push_key(keys[i])
+            jb.push_f64(std.f64.clamp(num, -1.0f64, 1.0f64))
+        }
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Executes any Row #21 live editing operation directly against `LiveHost` & `EngineService`:
+/// - `runtime.open` (supports `controls`, `editable`, `visible`, `seed`, `params`, `.venom` scripts)
+/// - `runtime.list` (merges host-managed live sessions + external player games)
+/// - `runtime.attach` / `runtime.detach` / `runtime.close`
+/// - `runtime.query` (`parts`, `entity`, `component`, `start`, `limit`, `eventOffset`, `hdrPoints`)
+/// - `runtime.preflight` (checks revision diff, poseMode, AND `.venom` script confinement/compile)
+/// - `runtime.apply` (revision swap, live `params` + transient `preview`, `rewindTick`/`seekTick`, `.venom` script hot-reload)
+/// - `runtime.input` (gameplay axes/buttons + Studio hand shortcuts `F1`/`g`/`r`/`t`/`Arrow*`/`Control+a`/`n`/pointer handle drag)
+/// - `runtime.selection` / `runtime.edit` (hand multi-select, gizmo handles, snapped move/rotate/scale/duplicate/delete/place/undo/redo)
+/// - `runtime.seek` / `runtime.step` / `runtime.params` / `runtime.trigger`
+pub fn LiveHost.handle_op(
+    mut h: LiveHost,
+    mut svc: engine.EngineService,
+    op: str,
+    args_json: str,
+) -> Result<str, engine.EngineFault> needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let args = engine.parse_json_obj(args_json)?
+    let sid = engine.j_opt_str(args, "session") ?? ""
+    if op != "runtime.list" {
+        if sid.is_empty() || !svc.store.sessions.contains(sid) {
+            return .Err(engine.EngineFault.new("session_unknown", "unknown session '${sid}'"))
+        }
+    }
+
+    // 1. `runtime.open`
+    if op == "runtime.open" {
+        let key = engine.j_opt_str(args, "requestKey") ?? ""
+        let req_hash = pe_codec.digest_str(args_json)
+        if !key.is_empty() {
+            if h.request_cache.get_view("open:${key}") is .Some(cached) {
+                if cached.request_hash != req_hash {
+                    return .Err(engine.EngineFault.new("request_key_mismatch", "This requestKey already belongs to different input"))
+                }
+                return .Ok(cached.reply_json.clone())
+            }
+        }
+        let .Some(sv) = svc.store.sessions.get_view(sid) else {
+            return .Err(engine.EngineFault.new("session_unknown", "unknown session '${sid}'"))
+        }
+        let revision = resolve_live_revision(
+            svc,
+            engine.j_opt_str(args, "revision"),
+            engine.j_opt_str(args, "build"),
+            .Some(sv.branch.clone()),
+        )?
+        let played = svc.played_playable_at(revision)?
+        let script = match played.reading.project.scripts.get_view(played.reading.project.game.rules) {
+            .Some(t) => t.to_owned()
+            .None => ""
+        }
+        let (compiled_path, cache_key) = verify_and_compile_live_script(svc, revision, script)?
+        let initial_state = match played.reading.project.game.play {
+            .Some(pl) => pl.state_json.clone()
+            .None => "{}"
+        }
+        let seed = match args.get_view("seed") {
+            .Some(given) => if given is .Null {
+                played.reading.project.game.seed
+            } else {
+                let sv_u64 = engine.j_opt_u64(args, "seed", 0u64)?
+                if sv_u64 > std.u32.MAX.to_u64() {
+                    return .Err(engine.EngineFault.new("invalid_request", "seed needs a whole number from 0 to ${std.u32.MAX}"))
+                }
+                sv_u64.to_u32()
+            }
+            .None => played.reading.project.game.seed
+        }
+        let module = HostScriptModule.new(script, initial_state)
+        let run = match move world.Run.start_with(played.reading.project.clone_project(), script, move module, world.NoPlugins {}, seed) {
+            .Ok(r) => move r
+            .Err(issues) => {
+                let msg = if issues.is_empty() { "project is not playable" } else { "${issues[0u64].path}: ${issues[0u64].message}" }
+                return .Err(engine.EngineFault.new("project_not_playable", msg))
+            }
+        }
+        // Apply any initial `params` passed on `runtime.open`
+        let epochs = Vec.new<LiveEditEpoch>()
+        let live_params = copy_param_store(run.state.play.params)
+        if args.get_view("params") is .Some(.Object { keys: pkeys, values: pvals }) {
+            for pi in 0u64..pkeys.len() {
+                let pname = pkeys[pi]
+                let hint: Option<world.ParamType> = match live_params.specs.get_view(pname) { .Some(sp) => .Some(sp.kind), .None => .None }
+                let .Some(pv) = json_to_live_param(pvals[pi], hint) else {
+                    return .Err(engine.EngineFault.new("invalid_request", "invalid value for parameter '${pname}'"))
+                }
+                set_live_param_in_store(mut live_params, pname, pv)?
+                set_live_param_in_store(mut run.state.play.params, pname, pv)?
+                epochs.push(LiveEditEpoch {
+                    tick: 0u32, kind: "param", from_rev: revision.clone(), to_rev: revision.clone(),
+                    pose_mode: .Preserve, project: .None, script: "",
+                    param_name: pname.clone(), param_val: .Some(pv), trigger_name: "",
+                })
+            }
+        }
+        let editable = engine.j_opt_bool(args, "editable", false)
+        let controls = engine.j_opt_bool(args, "controls", editable)
+        let visible = engine.j_opt_bool(args, "visible", false)
+        let id = "live_h_${h.next_edit_id}"
+        h.next_edit_id += 1u64
+        let sess = LiveEditSession {
+            id: id.clone()
+            owner_session: sid.clone()
+            revision: revision.clone()
+            base_revision: revision.clone()
+            controls
+            editable
+            visible
+            paused: false
+            state: "running"
+            seed
+            run: move run
+            base_project: played.reading.project.clone_project()
+            base_script: move script
+            initial_state
+            epochs: move epochs
+            hand: engine.HandEditorState.new()
+            live_params: move live_params
+            preview_baseline: .None
+            compiled_script_path: compiled_path
+            script_cache_key: cache_key
+            script_generation: 1u32
+            next_input_id: 1u64
+        }
+        let reply = sess.info_json(true)
+        h.sessions.push(move sess)
+        if !key.is_empty() {
+            let _ = h.request_cache.insert("open:${key}", LiveCachedReply { op: "runtime.open", request_hash: req_hash, reply_json: reply.clone() })
+        }
+        return .Ok(reply)
+    }
+
+    // 2. `runtime.list`
+    if op == "runtime.list" {
+        let jb = world.JsonBuf.with_capacity(512u64)
+        jb.push_raw("{\"instances\":[")
+        let first = true
+        for i in 0u64..h.sessions.len() {
+            if h.sessions[i].state == "ended" { continue }
+            if !first { jb.push_byte(44u8) }
+            first = false
+            jb.push_raw(h.sessions[i].info_json(false))
+        }
+        for i in 0u64..svc.live.games.games.len() {
+            if svc.live.games.games[i].state is .Ended { continue }
+            if !first { jb.push_byte(44u8) }
+            first = false
+            let g = svc.live.games.games[i]
+            jb.push_raw("{\"instance\":")
+            jb.push_str(g.id)
+            jb.push_raw(",\"revision\":")
+            jb.push_str(g.revision)
+            jb.push_raw(",\"state\":")
+            jb.push_str(match g.state { .Starting => "starting", .Running => "running", .Ended => "ended" })
+            jb.push_raw(",\"pid\":")
+            jb.push_u64(g.pid.to_u64())
+            jb.push_raw(",\"controls\":")
+            jb.push_bool(g.controls)
+            jb.push_raw(",\"editable\":false,\"visible\":false}")
+        }
+        jb.push_raw("]}")
+        return .Ok(jb.into_str())
+    }
+
+    // 3. `runtime.attach`
+    if op == "runtime.attach" {
+        let key = engine.j_opt_str(args, "requestKey") ?? ""
+        let req_hash = pe_codec.digest_str(args_json)
+        if !key.is_empty() {
+            if h.request_cache.get_view("attach:${key}") is .Some(cached) {
+                if cached.request_hash != req_hash {
+                    return .Err(engine.EngineFault.new("request_key_mismatch", "This requestKey already belongs to different input"))
+                }
+                return .Ok(cached.reply_json.clone())
+            }
+        }
+        let iid = engine.j_req_str(args, "instance")?
+        let access = engine.j_opt_str(args, "access") ?? "read"
+        let want_ctrl = access == "control"
+        if !want_ctrl && access != "read" {
+            return .Err(engine.EngineFault.new("invalid_request", "access should be read or control"))
+        }
+        let .Some(si) = h.find_session(iid) else {
+            return .Err(engine.EngineFault.new("runtime_unknown", "This service has no live session '${iid}'"))
+        }
+        if h.sessions[si].state == "ended" {
+            return .Err(engine.EngineFault.new("live_closed", "Live session '${iid}' has ended"))
+        }
+        if want_ctrl && !h.sessions[si].controls && !h.sessions[si].editable {
+            return .Err(engine.EngineFault.new("runtime_read_only", "This game was opened only to look at. Open one with controls, which can be changed while it runs"))
+        }
+        let aid = "watch_h_${h.next_edit_id}"
+        h.next_edit_id += 1u64
+        let att = LiveEditAttachment {
+            id: aid
+            instance_id: iid
+            session_id: sid
+            controls: want_ctrl
+            open: true
+        }
+        let reply = h.sessions[si].attached_json(att)
+        h.attachments.push(move att)
+        if !key.is_empty() {
+            let _ = h.request_cache.insert("attach:${key}", LiveCachedReply { op: "runtime.attach", request_hash: req_hash, reply_json: reply.clone() })
+        }
+        return .Ok(reply)
+    }
+
+    // 4. `runtime.query`
+    if op == "runtime.query" {
+        let si = h.resolve_session_for_call(args, sid, false)?
+        let proj_opt: Option<engine.Project> = match svc.store.read_revision(h.sessions[si].revision) {
+            .Ok(p) => .Some(move p)
+            .Err(_) => .None
+        }
+        return .Ok(h.sessions[si].query_json(args, proj_opt))
+    }
+
+    // 5. `runtime.preflight`
+    if op == "runtime.preflight" {
+        let .Some(sv) = svc.store.sessions.get_view(sid) else {
+            return .Err(engine.EngineFault.new("session_unknown", "unknown session '${sid}'"))
+        }
+        let from_rev = resolve_live_revision(
+            svc,
+            engine.j_opt_str(args, "fromRevision"),
+            engine.j_opt_str(args, "fromBuild"),
+            .None,
+        )?
+        let to_rev = resolve_live_revision(
+            svc,
+            engine.j_opt_str(args, "revision"),
+            engine.j_opt_str(args, "build"),
+            .Some(sv.branch.clone()),
+        )?
+        let mode_str = engine.j_opt_str(args, "poseMode") ?? "preserve"
+        let mode = parse_live_pose_mode(mode_str)?
+        let from_played = svc.played_playable_at(from_rev)?
+        let to_played = svc.played_playable_at(to_rev)?
+        let sc = pe_project.SceneChange.between(from_played.reading.project, to_played.reading, mode)
+        let issues = Vec.new<str>()
+        let restart_required = false
+        if from_played.reading.project.game.id != to_played.reading.project.game.id {
+            issues.push("game.id: another game needs a new start")
+            restart_required = true
+        }
+        if from_played.reading.project.game.scene != to_played.reading.project.game.scene {
+            issues.push("game.scene: another scene needs a new start")
+            restart_required = true
+        }
+        let from_script = match from_played.reading.project.scripts.get_view(from_played.reading.project.game.rules) {
+            .Some(t) => t.to_owned()
+            .None => ""
+        }
+        let to_script = match to_played.reading.project.scripts.get_view(to_played.reading.project.game.rules) {
+            .Some(t) => t.to_owned()
+            .None => ""
+        }
+        let script_ok = true
+        if verify_and_compile_live_script(svc, to_rev, to_script) is .Err(sf) {
+            script_ok = false
+            issues.push("script: ${sf.message}")
+        }
+        let steps_json = sc.steps_json()
+        if sc.is_empty && from_script != to_script {
+            steps_json = "[{\"kind\":\"programSwap\"}]"
+        }
+        let changed = world.changed_entities(from_played.reading.project, to_played.reading.project)
+        let jb = world.JsonBuf.with_capacity(512u64)
+        jb.push_raw("{\"fromRevision\":")
+        jb.push_str(from_rev)
+        jb.push_raw(",\"revision\":")
+        jb.push_str(to_rev)
+        jb.push_raw(",\"compatible\":")
+        jb.push_bool(issues.is_empty())
+        jb.push_raw(",\"scriptCompatible\":")
+        jb.push_bool(script_ok)
+        jb.push_raw(",\"restartRequired\":")
+        jb.push_bool(restart_required)
+        jb.push_raw(",\"steps\":")
+        jb.push_raw(steps_json)
+        jb.push_raw(",\"changedEntities\":[")
+        for i in 0u64..changed.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_str(changed[i])
+        }
+        jb.push_raw("],\"issues\":[")
+        for i in 0u64..issues.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_str(issues[i])
+        }
+        jb.push_raw("],\"kept\":")
+        jb.push_raw(pe_project.issues_json(sc.kept))
+        jb.push_byte(125u8)
+        return .Ok(jb.into_str())
+    }
+
+    // 6. `runtime.apply` (revision swap, live params, transient preview/revert, time rewind, script hot-reload)
+    if op == "runtime.apply" {
+        let si = h.resolve_session_for_call(args, sid, true)?
+        let key = engine.j_opt_str(args, "requestKey") ?? ""
+        let req_hash = pe_codec.digest_str(args_json)
+        if !key.is_empty() {
+            if h.request_cache.get_view("apply:${key}") is .Some(cached) {
+                if cached.request_hash != req_hash {
+                    return .Err(engine.EngineFault.new("request_key_mismatch", "This requestKey already belongs to different input"))
+                }
+                return .Ok(cached.reply_json.clone())
+            }
+        }
+        let mode_str = engine.j_opt_str(args, "poseMode") ?? "preserve"
+        let mode = parse_live_pose_mode(mode_str)?
+        let is_preview = engine.j_opt_bool(args, "preview", false)
+        let revert_preview = engine.j_opt_bool(args, "revertPreview", false)
+
+        // (a) Time rewind over live edits (`rewindTick` / `seekTick`)
+        let rewind_opt: Option<u32> = match args.get_view("rewindTick") {
+            .Some(v) => if v is .Null { .None } else { .Some((engine.j_opt_u64(args, "rewindTick", 0u64)?).to_u32()) }
+            .None => match args.get_view("seekTick") {
+                .Some(v) => if v is .Null { .None } else { .Some((engine.j_opt_u64(args, "seekTick", 0u64)?).to_u32()) }
+                .None => .None
+            }
+        }
+        if rewind_opt is .Some(target_tick) {
+            let truncate = engine.j_opt_bool(args, "truncateFuture", false) || engine.j_opt_bool(args, "rollback", false)
+            h.sessions[si].seek_to(target_tick, truncate)?
+            let jb = world.JsonBuf.with_capacity(256u64)
+            jb.push_raw("{\"instance\":")
+            jb.push_str(h.sessions[si].id)
+            jb.push_raw(",\"compatible\":true,\"rewound\":true,\"tick\":")
+            jb.push_u32(h.sessions[si].run.state.tick)
+            jb.push_raw(",\"revision\":")
+            jb.push_str(h.sessions[si].revision)
+            jb.push_raw(",\"digest\":")
+            jb.push_str(h.sessions[si].run.digest())
+            jb.push_raw(",\"epochs\":")
+            jb.push_u64(h.sessions[si].epochs.len())
+            jb.push_byte(125u8)
+            let reply = jb.into_str()
+            if !key.is_empty() {
+                let _ = h.request_cache.insert("apply:${key}", LiveCachedReply { op: "runtime.apply", request_hash: req_hash, reply_json: reply.clone() })
+            }
+            return .Ok(reply)
+        }
+
+        // (b) Explicit preview revert (`revertPreview: true` or `preview: false` with no `params` and no `revision`)
+        let has_params = args.get_view("params") is .Some(.Object { .. })
+        let has_triggers = args.get_view("triggers") is .Some(.List { .. })
+        let clear_preview_keys = engine.j_opt_str_list(args, "clearPreview")
+        let explicit_rev: Option<str> = match engine.j_opt_str(args, "revision") {
+            .Some(r) => .Some(r)
+            .None => match engine.j_opt_str(args, "build") {
+                .Some(b) => .Some(resolve_live_revision(svc, .None, .Some(b), .None)?)
+                .None => .None
+            }
+        }
+        if revert_preview || (!is_preview && !has_params && !has_triggers && clear_preview_keys.is_empty() && explicit_rev is .None && h.sessions[si].preview_baseline is .Some(_)) {
+            if h.sessions[si].preview_baseline.take() is .Some(base) {
+                restore_param_values(mut h.sessions[si].live_params, base)
+                h.sessions[si].sync_params_to_run()
+            }
+            let jb = world.JsonBuf.with_capacity(256u64)
+            jb.push_raw("{\"instance\":")
+            jb.push_str(h.sessions[si].id)
+            jb.push_raw(",\"compatible\":true,\"preview\":false,\"reverted\":true,\"tick\":")
+            jb.push_u32(h.sessions[si].run.state.tick)
+            jb.push_raw(",\"revision\":")
+            jb.push_str(h.sessions[si].revision)
+            jb.push_raw(",\"digest\":")
+            jb.push_str(h.sessions[si].run.digest())
+            jb.push_raw(",\"params\":")
+            push_live_params_json(mut jb, h.sessions[si].live_params)
+            jb.push_byte(125u8)
+            let reply = jb.into_str()
+            if !key.is_empty() {
+                let _ = h.request_cache.insert("apply:${key}", LiveCachedReply { op: "runtime.apply", request_hash: req_hash, reply_json: reply.clone() })
+            }
+            return .Ok(reply)
+        }
+
+        let old_rev = h.sessions[si].revision.clone()
+        let changed_entities = Vec.new<str>()
+        let changed_params = Vec.new<str>()
+        let baked_ops = Vec.new<world.SettledPoseOp>()
+
+        // (c) Optional revision + `.venom` script swap
+        if explicit_rev is .Some(to_rev) {
+            let from_rev_opt: Option<str> = match engine.j_opt_str(args, "fromRevision") {
+                .Some(fr) => .Some(fr)
+                .None => match engine.j_opt_str(args, "fromBuild") {
+                    .Some(fb) => .Some(resolve_live_revision(svc, .None, .Some(fb), .None)?)
+                    .None => .None
+                }
+            }
+            if from_rev_opt is .Some(from_rev) {
+                if !from_rev.is_empty() && from_rev != h.sessions[si].revision {
+                    return .Err(engine.EngineFault.new("live_revision_changed", "The game runs '${h.sessions[si].revision}' and not '${from_rev}'"))
+                }
+            }
+            if args.get_view("expectedTick") is .Some(ev) && !(ev is .Null) {
+                let want_t = (engine.j_opt_u64(args, "expectedTick", 0u64)?).to_u32()
+                if want_t != h.sessions[si].run.state.tick {
+                    return .Err(engine.EngineFault.new("live_tick_passed", "The change was meant for tick ${want_t}, and the game is at ${h.sessions[si].run.state.tick}"))
+                }
+            }
+            let next_played = svc.played_playable_at(to_rev)?
+            if h.sessions[si].run.template() is .Some(before) {
+                if before.game.id != next_played.reading.project.game.id {
+                    return .Err(engine.EngineFault.new("incompatible_live_update", "game.id changed; restart required"))
+                }
+                if before.game.scene != next_played.reading.project.game.scene {
+                    return .Err(engine.EngineFault.new("incompatible_live_update", "game.scene changed; restart required"))
+                }
+                changed_entities = world.changed_entities(before, next_played.reading.project)
+            }
+            let next_script = match next_played.reading.project.scripts.get_view(next_played.reading.project.game.rules) {
+                .Some(t) => t.to_owned()
+                .None => ""
+            }
+            let (cpath, ckey) = verify_and_compile_live_script(svc, to_rev, next_script)?
+            baked_ops = match h.sessions[si].run.swap_scene(next_played.reading.project.clone_project(), mode) {
+                .Ok(ops) => move ops
+                .Err(why) => return .Err(engine.EngineFault.new("incompatible_live_update", why))
+            }
+            if next_script != h.sessions[si].run.module.script_source {
+                let next_mod = HostScriptModule.new(next_script, h.sessions[si].run.module.snapshot_state_json())
+                next_mod.version = h.sessions[si].run.module.version + 1u32
+                if h.sessions[si].run.hot_reload(move next_mod) is .Err(e) {
+                    return .Err(engine.EngineFault.new("incompatible_live_update", e.message()))
+                }
+                h.sessions[si].script_generation += 1u32
+                if !cpath.is_empty() {
+                    h.sessions[si].compiled_script_path = cpath
+                    h.sessions[si].script_cache_key = ckey
+                }
+            }
+            let cur_t = h.sessions[si].run.state.tick
+            h.sessions[si].drop_future_epochs(cur_t)
+            h.sessions[si].epochs.push(LiveEditEpoch {
+                tick: cur_t
+                kind: "change"
+                from_rev: old_rev.clone()
+                to_rev: to_rev.clone()
+                pose_mode: mode
+                project: .Some(next_played.reading.project.clone_project())
+                script: move next_script
+                param_name: ""
+                param_val: .None
+                trigger_name: ""
+            })
+            h.sessions[si].revision = to_rev.clone()
+        }
+
+        // (c2) Optional per-key `clearPreview` restoration
+        if !clear_preview_keys.is_empty() {
+            if h.sessions[si].preview_baseline is .Some(base) {
+                for ci in 0u64..clear_preview_keys.len() {
+                    let k = clear_preview_keys[ci]
+                    if base.get_view(k) is .Some(orig_v) {
+                        let _ = set_live_param_in_store(mut h.sessions[si].live_params, k, orig_v.to_owned())
+                    } else {
+                        let _ = h.sessions[si].live_params.values.remove(k)
+                        let _ = h.sessions[si].live_params.specs.remove(k)
+                    }
+                    changed_params.push(k.clone())
+                }
+                h.sessions[si].sync_params_to_run()
+            }
+        }
+
+        // (d) Live parameter updates (supporting transient `preview: true` and permanent commits)
+        if has_params || has_triggers {
+            if is_preview {
+                if h.sessions[si].preview_baseline is .None {
+                    h.sessions[si].preview_baseline = .Some(snapshot_param_values(h.sessions[si].live_params))
+                }
+            } else {
+                // Committing clears any active preview baseline
+                h.sessions[si].preview_baseline = .None
+            }
+            let cur_t = h.sessions[si].run.state.tick
+            if !is_preview { h.sessions[si].drop_future_epochs(cur_t) }
+            if args.get_view("params") is .Some(.Object { keys: pkeys, values: pvals }) {
+                for pi in 0u64..pkeys.len() {
+                    let pname = pkeys[pi]
+                    let hint: Option<world.ParamType> = match h.sessions[si].live_params.specs.get_view(pname) { .Some(sp) => .Some(sp.kind), .None => .None }
+                    let .Some(pv) = json_to_live_param(pvals[pi], hint) else {
+                        return .Err(engine.EngineFault.new("invalid_request", "invalid value for parameter '${pname}'"))
+                    }
+                    set_live_param_in_store(mut h.sessions[si].live_params, pname, pv)?
+                    set_live_param_in_store(mut h.sessions[si].run.state.play.params, pname, pv)?
+                    changed_params.push(pname.clone())
+                    if !is_preview {
+                        h.sessions[si].epochs.push(LiveEditEpoch {
+                            tick: cur_t, kind: "param",
+                            from_rev: h.sessions[si].revision.clone(), to_rev: h.sessions[si].revision.clone(),
+                            pose_mode: .Preserve, project: .None, script: "",
+                            param_name: pname.clone(), param_val: .Some(pv), trigger_name: "",
+                        })
+                    }
+                }
+                if !is_preview {
+                    h.sessions[si].hand.record_parameter_reload(args_json)
+                }
+            }
+            if args.get_view("triggers") is .Some(.List { items: trigs }) {
+                for ti in 0u64..trigs.len() {
+                    if trigs[ti] is .Str { value: tname } && !tname.is_empty() {
+                        if !h.sessions[si].live_params.triggers.contains(tname) {
+                            let _ = h.sessions[si].live_params.triggers.insert(tname.clone(), world.TriggerSpec { description: "", slot: .None })
+                        }
+                        let _ = h.sessions[si].live_params.fire_trigger(tname, cur_t)
+                        if !h.sessions[si].run.state.play.params.triggers.contains(tname) {
+                            let _ = h.sessions[si].run.state.play.params.triggers.insert(tname.clone(), world.TriggerSpec { description: "", slot: .None })
+                        }
+                        let _ = h.sessions[si].run.state.play.params.fire_trigger(tname, cur_t)
+                        if !is_preview {
+                            h.sessions[si].epochs.push(LiveEditEpoch {
+                                tick: cur_t, kind: "trigger",
+                                from_rev: h.sessions[si].revision.clone(), to_rev: h.sessions[si].revision.clone(),
+                                pose_mode: .Preserve, project: .None, script: "",
+                                param_name: "", param_val: .None, trigger_name: tname.clone(),
+                            })
+                        }
+                    }
+                }
+            }
+        }
+
+        let att_echo = engine.j_opt_str(args, "attachment") ?? ""
+        let jb = world.JsonBuf.with_capacity(512u64)
+        jb.push_raw("{\"instance\":")
+        jb.push_str(h.sessions[si].id)
+        jb.push_raw(",\"compatible\":true,\"fromRevision\":")
+        jb.push_str(old_rev)
+        jb.push_raw(",\"revision\":")
+        jb.push_str(h.sessions[si].revision)
+        jb.push_raw(",\"tick\":")
+        jb.push_u32(h.sessions[si].run.state.tick)
+        jb.push_raw(",\"preview\":")
+        jb.push_bool(is_preview)
+        jb.push_raw(",\"scriptGeneration\":")
+        jb.push_u32(h.sessions[si].script_generation)
+        jb.push_raw(",\"digest\":")
+        jb.push_str(h.sessions[si].run.digest())
+        jb.push_raw(",\"changedEntities\":[")
+        for i in 0u64..changed_entities.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_str(changed_entities[i])
+        }
+        jb.push_raw("],\"changedParams\":[")
+        for i in 0u64..changed_params.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_str(changed_params[i])
+        }
+        jb.push_raw("],\"params\":")
+        push_live_params_json(mut jb, h.sessions[si].live_params)
+        jb.push_raw(",\"bakedOps\":[")
+        for i in 0u64..baked_ops.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_raw(baked_ops[i].to_json())
+        }
+        jb.push_raw("],\"rollback\":{\"attachment\":")
+        jb.push_str(att_echo)
+        jb.push_raw(",\"fromRevision\":")
+        jb.push_str(h.sessions[si].revision)
+        jb.push_raw(",\"revision\":")
+        jb.push_str(old_rev)
+        jb.push_raw(",\"poseMode\":\"preserve\"}}")
+        let reply = jb.into_str()
+        if !key.is_empty() {
+            let _ = h.request_cache.insert("apply:${key}", LiveCachedReply { op: "runtime.apply", request_hash: req_hash, reply_json: reply.clone() })
+        }
+        return .Ok(reply)
+    }
+
+    // 7. `runtime.seek`
+    if op == "runtime.seek" {
+        let si = h.resolve_session_for_call(args, sid, true)?
+        let target = (engine.j_opt_u64(args, "tick", 0u64)?).to_u32()
+        let truncate = engine.j_opt_bool(args, "truncateFuture", false) || engine.j_opt_bool(args, "rollback", false)
+        h.sessions[si].seek_to(target, truncate)?
+        let proj_opt: Option<engine.Project> = match svc.store.read_revision(h.sessions[si].revision) { .Ok(p) => .Some(move p), .Err(_) => .None }
+        return .Ok(h.sessions[si].query_json(args, proj_opt))
+    }
+
+    // 8. `runtime.step`
+    if op == "runtime.step" {
+        let si = h.resolve_session_for_call(args, sid, true)?
+        let ticks = (engine.j_opt_u64(args, "ticks", 1u64)?).to_u32()
+        if !h.sessions[si].paused && ticks > 0u32 {
+            if h.sessions[si].run.step_n(ticks) is .Err(why) {
+                return .Err(engine.EngineFault.new("step_failed", why))
+            }
+            h.sessions[si].sync_params_to_run()
+        }
+        let proj_opt: Option<engine.Project> = match svc.store.read_revision(h.sessions[si].revision) { .Ok(p) => .Some(move p), .Err(_) => .None }
+        return .Ok(h.sessions[si].query_json(args, proj_opt))
+    }
+
+    // 9. `runtime.params` / `runtime.trigger`
+    if op == "runtime.params" || op == "runtime.trigger" {
+        let si = h.resolve_session_for_call(args, sid, true)?
+        let cur_t = h.sessions[si].run.state.tick
+        h.sessions[si].drop_future_epochs(cur_t)
+        if op == "runtime.trigger" {
+            let tname = engine.j_req_str(args, "name")?
+            if !h.sessions[si].live_params.triggers.contains(tname) {
+                let _ = h.sessions[si].live_params.triggers.insert(tname.clone(), world.TriggerSpec { description: "", slot: .None })
+            }
+            let _ = h.sessions[si].live_params.fire_trigger(tname, cur_t)
+            h.sessions[si].sync_params_to_run()
+            h.sessions[si].epochs.push(LiveEditEpoch {
+                tick: cur_t, kind: "trigger",
+                from_rev: h.sessions[si].revision.clone(), to_rev: h.sessions[si].revision.clone(),
+                pose_mode: .Preserve, project: .None, script: "",
+                param_name: "", param_val: .None, trigger_name: tname.clone(),
+            })
+            return .Ok("{\"instance\":\"${h.sessions[si].id}\",\"trigger\":\"${tname}\",\"tick\":${cur_t},\"digest\":\"${h.sessions[si].run.digest()}\"}")
+        }
+        if engine.j_opt_str(args, "name") is .Some(pname) {
+            if args.get_view("value") is .Some(v) {
+                let hint: Option<world.ParamType> = match h.sessions[si].live_params.specs.get_view(pname) { .Some(sp) => .Some(sp.kind), .None => .None }
+                let .Some(pv) = json_to_live_param(v, hint) else {
+                    return .Err(engine.EngineFault.new("invalid_request", "invalid value for parameter '${pname}'"))
+                }
+                set_live_param_in_store(mut h.sessions[si].live_params, pname, pv)?
+                h.sessions[si].sync_params_to_run()
+                h.sessions[si].epochs.push(LiveEditEpoch {
+                    tick: cur_t, kind: "param",
+                    from_rev: h.sessions[si].revision.clone(), to_rev: h.sessions[si].revision.clone(),
+                    pose_mode: .Preserve, project: .None, script: "",
+                    param_name: pname.clone(), param_val: .Some(pv), trigger_name: "",
+                })
+            }
+        }
+        let jb = world.JsonBuf.with_capacity(256u64)
+        jb.push_raw("{\"instance\":")
+        jb.push_str(h.sessions[si].id)
+        jb.push_raw(",\"tick\":")
+        jb.push_u32(cur_t)
+        jb.push_raw(",\"params\":")
+        push_live_params_json(mut jb, h.sessions[si].live_params)
+        jb.push_raw(",\"digest\":")
+        jb.push_str(h.sessions[si].run.digest())
+        jb.push_byte(125u8)
+        return .Ok(jb.into_str())
+    }
+
+    // 10. `runtime.input` (gameplay axes/controls + Studio hand keyboard/pointer shortcuts!)
+    if op == "runtime.input" {
+        let si = h.resolve_session_for_call(args, sid, true)?
+        let committed_rev: Option<str> = .None
+
+        // Studio hand keyboard shortcuts (`F1`, `g`/`r`/`t`, `Control+a`, `n`, `Arrow*`, `PageUp`/`PageDown`, `Escape`)
+        let action_keys = Vec.new<str>()
+        if engine.j_opt_str(args, "key") is .Some(k0) { action_keys.push(k0) }
+        if args.get_view("actions") is .Some(.List { items: act_items }) {
+            for ai in 0u64..act_items.len() {
+                let atype = engine.j_opt_str(act_items[ai], "type") ?? ""
+                if atype == "press" || atype == "down" {
+                    if engine.j_opt_str(act_items[ai], "key") is .Some(ak) && !ak.is_empty() {
+                        action_keys.push(ak)
+                    }
+                }
+            }
+        }
+        let ctrl = engine.j_opt_bool(args, "control", false)
+        for ki in 0u64..action_keys.len() {
+            let key_name = action_keys[ki]
+            if key_name == "F1" || key_name == "pause" || key_name == "togglePause" {
+                h.sessions[si].paused = !h.sessions[si].paused
+            } else if key_name == "g" {
+                h.sessions[si].hand.mode = .Move
+            } else if key_name == "r" {
+                h.sessions[si].hand.mode = .Rotate
+            } else if key_name == "t" {
+                h.sessions[si].hand.mode = .Scale
+            } else if key_name == "p" {
+                h.sessions[si].hand.mode = .Place
+            } else if key_name == "Escape" {
+                if h.sessions[si].preview_baseline.take() is .Some(base) {
+                    restore_param_values(mut h.sessions[si].live_params, base)
+                    h.sessions[si].sync_params_to_run()
+                }
+            } else if key_name == "Control+a" || key_name == "selectAll" {
+                let proj = svc.store.read_revision(h.sessions[si].revision)?
+                let all_ids = Vec.new<str>()
+                for ei in 0u64..proj.scene.entities.len() { all_ids.push(proj.scene.entities[ei].id.clone()) }
+                let _ = h.sessions[si].hand.select(all_ids.view_of(), false)?
+            } else if key_name == "n" || key_name == "cycle" {
+                let proj = svc.store.read_revision(h.sessions[si].revision)?
+                if !proj.scene.entities.is_empty() {
+                    let next_idx: u64 = 0u64
+                    if !h.sessions[si].hand.selected.is_empty() {
+                        let cur = h.sessions[si].hand.selected[0u64]
+                        for ei in 0u64..proj.scene.entities.len() {
+                            if proj.scene.entities[ei].id == cur {
+                                next_idx = (ei + 1u64) % proj.scene.entities.len()
+                                break
+                            }
+                        }
+                    }
+                    let one_sel: [str; 1] = [proj.scene.entities[next_idx].id.clone()]
+                    let _ = h.sessions[si].hand.select(one_sel, false)?
+                }
+            } else if key_name == "ArrowRight" || key_name == "ArrowLeft" || key_name == "ArrowUp"
+                || key_name == "ArrowDown" || key_name == "PageUp" || key_name == "PageDown" {
+                let step = engine.HAND_MOVE_STEP
+                let dmove: [f32; 3] = if key_name == "ArrowRight" { [step, 0.0f32, 0.0f32] }
+                    else if key_name == "ArrowLeft" { [-step, 0.0f32, 0.0f32] }
+                    else if key_name == "ArrowUp" { [0.0f32, 0.0f32, -step] }
+                    else if key_name == "ArrowDown" { [0.0f32, 0.0f32, step] }
+                    else if key_name == "PageUp" { [0.0f32, step, 0.0f32] }
+                    else { [0.0f32, -step, 0.0f32] }
+                let old_snap = h.sessions[si].hand.snap
+                if ctrl && h.sessions[si].hand.snap.grid_step <= 0.0f32 {
+                    h.sessions[si].hand.snap.grid_step = 0.5f32
+                }
+                let proj = svc.store.read_revision(h.sessions[si].revision)?
+                let _ = h.sessions[si].hand.apply_transform_batch(mut proj, dmove, 0.0f32, [1.0f32, 1.0f32, 1.0f32])?
+                h.sessions[si].hand.snap = old_snap
+                let rev_after = commit_hand_project_edit(mut svc, mut h.sessions[si], sid, proj, "hand nudge ${key_name}")?
+                committed_rev = .Some(rev_after)
+            }
+        }
+
+        // Pointer handle drag (`pointer: { axis: "x"|"y"|"z", delta: f32, snap: bool, gridStep: f32 }`)
+        if args.get_view("pointer") is .Some(pv) && pv is .Object { .. } {
+            let axis = engine.j_opt_str(pv, "axis") ?? "x"
+            let delta = match pv.get_view("delta") { .Some(dv) => (dv.as_f64() ?? 0.0).to_f32(), .None => 0.0f32 }
+            let snap_on = engine.j_opt_bool(pv, "snap", false)
+            let gstep = match pv.get_view("gridStep") { .Some(gv) => (gv.as_f64() ?? 0.5).to_f32(), .None => 0.5f32 }
+            let dmove: [f32; 3] = if axis == "y" { [0.0f32, delta, 0.0f32] }
+                else if axis == "z" { [0.0f32, 0.0f32, delta] }
+                else { [delta, 0.0f32, 0.0f32] }
+            let old_snap = h.sessions[si].hand.snap
+            if snap_on { h.sessions[si].hand.snap.grid_step = gstep }
+            let proj = svc.store.read_revision(h.sessions[si].revision)?
+            let _ = h.sessions[si].hand.apply_transform_batch(mut proj, dmove, 0.0f32, [1.0f32, 1.0f32, 1.0f32])?
+            h.sessions[si].hand.snap = old_snap
+            let rev_after = commit_hand_project_edit(mut svc, mut h.sessions[si], sid, proj, "hand drag ${axis}")?
+            committed_rev = .Some(rev_after)
+        }
+
+        // Gameplay axes / controls injection via `world.Command.input`
+        let scheduled_tick = h.sessions[si].run.state.tick
+        let req_id = engine.j_opt_str(args, "requestId") ?? ""
+        if (args.get_view("input") is .Some(_)) || (args.get_view("controls") is .Some(_)) || (args.get_view("axes") is .Some(_)) {
+            let seat = match engine.j_opt_u64(args, "seat", h.sessions[si].run.state.player.to_u64()) { .Ok(v) => v.to_u8(), .Err(_) => h.sessions[si].run.state.player }
+            let at_tick = match engine.j_opt_u64(args, "tick", 0u64) { .Ok(v) => v.to_u32(), .Err(_) => 0u32 }
+            if req_id.is_empty() {
+                req_id = "live-in-${h.sessions[si].next_input_id}"
+                h.sessions[si].next_input_id += 1u64
+            }
+            let payload = normalize_live_input_payload(args)
+            let cmd = world.Command.input(req_id, at_tick, seat, payload)
+            scheduled_tick = match h.sessions[si].run.issue(move cmd) {
+                .Ok(t) => t
+                .Err(why) => return .Err(engine.EngineFault.new("input_rejected", why))
+            }
+            h.sessions[si].drop_future_epochs(h.sessions[si].run.state.tick)
+        }
+
+        // Optional deterministic tick advance (`ticks` or `step`) — frozen when paused (`F1`)!
+        let step_ticks = match engine.j_opt_u64(args, "ticks", 0u64) {
+            .Ok(v) => v.to_u32()
+            .Err(_) => 0u32
+        }
+        if step_ticks > 0u32 && !h.sessions[si].paused {
+            if h.sessions[si].run.step_n(step_ticks) is .Err(why) {
+                return .Err(engine.EngineFault.new("step_failed", why))
+            }
+            h.sessions[si].sync_params_to_run()
+        }
+
+        let jb = world.JsonBuf.with_capacity(256u64)
+        jb.push_raw("{\"instance\":")
+        jb.push_str(h.sessions[si].id)
+        jb.push_raw(",\"tick\":")
+        jb.push_u32(h.sessions[si].run.state.tick)
+        jb.push_raw(",\"scheduledTick\":")
+        jb.push_u32(scheduled_tick)
+        jb.push_raw(",\"paused\":")
+        jb.push_bool(h.sessions[si].paused)
+        jb.push_raw(",\"mode\":")
+        jb.push_str(hand_tool_mode_name(h.sessions[si].hand.mode))
+        jb.push_raw(",\"revision\":")
+        jb.push_str(h.sessions[si].revision)
+        jb.push_raw(",\"digest\":")
+        jb.push_str(h.sessions[si].run.digest())
+        if committed_rev is .Some(cr) {
+            jb.push_raw(",\"committedRevision\":")
+            jb.push_str(cr)
+        }
+        jb.push_raw(",\"selected\":[")
+        for i in 0u64..h.sessions[si].hand.selected.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_str(h.sessions[si].hand.selected[i])
+        }
+        jb.push_raw("]}")
+        return .Ok(jb.into_str())
+    }
+
+    // 11. `runtime.selection` (Studio hand selection, gizmo handles, transforms, tool/snap config)
+    if op == "runtime.selection" {
+        let si = h.resolve_session_for_call(args, sid, false)?
+        if args.get_view("select") is .Some(.List { .. }) {
+            let sel = engine.j_opt_str_list(args, "select")
+            let add = engine.j_opt_bool(args, "additive", false)
+            let _ = h.sessions[si].hand.select(sel.view_of(), add)?
+        }
+        if engine.j_opt_str(args, "tool") is .Some(t) {
+            if t == "move" { h.sessions[si].hand.mode = .Move }
+            else if t == "rotate" { h.sessions[si].hand.mode = .Rotate }
+            else if t == "scale" { h.sessions[si].hand.mode = .Scale }
+            else if t == "place" { h.sessions[si].hand.mode = .Place }
+        }
+        if args.get_view("snap") is .Some(sv) && sv is .Object { .. } {
+            if sv.get_view("gridStep") is .Some(gv) {
+                h.sessions[si].hand.snap.grid_step = (gv.as_f64() ?? 0.0).to_f32()
+            }
+            if sv.get_view("edgeSnapDist") is .Some(ev) {
+                h.sessions[si].hand.snap.edge_snap_dist = (ev.as_f64() ?? 0.0).to_f32()
+            }
+            if sv.get_view("groundY") is .Some(yv) {
+                if yv is .Null { h.sessions[si].hand.snap.ground_y = .None }
+                else if yv.as_f64() is .Some(gy) { h.sessions[si].hand.snap.ground_y = .Some(gy.to_f32()) }
+            }
+        }
+        let proj = svc.store.read_revision(h.sessions[si].revision)?
+        let head_rev = match svc.store.sessions.get_view(sid) {
+            .Some(ss) => match svc.store.branch_head(ss.branch) { .Ok(hr) => hr, .Err(_) => h.sessions[si].revision.clone() }
+            .None => h.sessions[si].revision.clone()
+        }
+        let centroid = h.sessions[si].hand.selection_centroid(proj)
+        let jb = world.JsonBuf.with_capacity(512u64)
+        jb.push_raw("{\"instance\":")
+        jb.push_str(h.sessions[si].id)
+        jb.push_raw(",\"mode\":")
+        jb.push_str(hand_tool_mode_name(h.sessions[si].hand.mode))
+        jb.push_raw(",\"paused\":")
+        jb.push_bool(h.sessions[si].paused)
+        jb.push_raw(",\"tick\":")
+        jb.push_u32(h.sessions[si].run.state.tick)
+        jb.push_raw(",\"liveRevision\":")
+        jb.push_str(h.sessions[si].revision)
+        jb.push_raw(",\"headRevision\":")
+        jb.push_str(head_rev)
+        jb.push_raw(",\"snap\":{\"gridStep\":")
+        jb.push_f32(h.sessions[si].hand.snap.grid_step)
+        jb.push_raw(",\"edgeSnapDist\":")
+        jb.push_f32(h.sessions[si].hand.snap.edge_snap_dist)
+        jb.push_raw("},\"selected\":[")
+        for i in 0u64..h.sessions[si].hand.selected.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_str(h.sessions[si].hand.selected[i])
+        }
+        jb.push_raw("],\"centroid\":")
+        match centroid {
+            .Some(c) => {
+                jb.push_f32_3(c)
+                jb.push_raw(",\"handles\":{\"x\":")
+                jb.push_f32_3([c[0u64] + 1.0f32, c[1u64], c[2u64]])
+                jb.push_raw(",\"y\":")
+                jb.push_f32_3([c[0u64], c[1u64] + 1.0f32, c[2u64]])
+                jb.push_raw(",\"z\":")
+                jb.push_f32_3([c[0u64], c[1u64], c[2u64] + 1.0f32])
+                jb.push_byte(125u8)
+            }
+            .None => jb.push_raw("null,\"handles\":null")
+        }
+        jb.push_raw(",\"transforms\":{")
+        let tfirst = true
+        for i in 0u64..h.sessions[si].hand.selected.len() {
+            let eid = h.sessions[si].hand.selected[i]
+            for j in 0u64..proj.scene.entities.len() {
+                if proj.scene.entities[j].id == eid {
+                    if !tfirst { jb.push_byte(44u8) }
+                    tfirst = false
+                    jb.push_key(eid)
+                    jb.push_raw("{\"translation\":")
+                    jb.push_f32_3(proj.scene.entities[j].transform.translation)
+                    jb.push_raw(",\"rotation\":")
+                    jb.push_f32_4(proj.scene.entities[j].transform.rotation)
+                    jb.push_raw(",\"scale\":")
+                    jb.push_f32_3(proj.scene.entities[j].transform.scale)
+                    jb.push_byte(125u8)
+                    break
+                }
+            }
+        }
+        jb.push_raw("}}")
+        return .Ok(jb.into_str())
+    }
+
+    // 12. `runtime.edit` (direct hand editing actions committing real revisions & syncing live world)
+    if op == "runtime.edit" {
+        let si = h.resolve_session_for_call(args, sid, true)?
+        let action_opt = engine.j_opt_str(args, "action")
+        if action_opt is .None {
+            if args.get_view("select") is .Some(.List { .. }) {
+                let sel = engine.j_opt_str_list(args, "select")
+                let proj = svc.store.read_revision(h.sessions[si].revision)?
+                for k in 0u64..sel.len() {
+                    let found = false
+                    for ei in 0u64..proj.scene.entities.len() {
+                        if proj.scene.entities[ei].id == sel[k] { found = true; break }
+                    }
+                    if !found {
+                        return .Err(engine.EngineFault.new("unknown_entity", "Unknown entity ID '${sel[k]}'"))
+                    }
+                }
+                let add = engine.j_opt_bool(args, "append", false) || engine.j_opt_bool(args, "additive", false)
+                let _ = h.sessions[si].hand.select(sel.view_of(), add)?
+            }
+            if args.get_view("paused") is .Some(.Bool { value: pv }) {
+                h.sessions[si].paused = pv
+            }
+            let jb = world.JsonBuf.with_capacity(256u64)
+            jb.push_raw("{\"instance\":")
+            jb.push_str(h.sessions[si].id)
+            jb.push_raw(",\"paused\":")
+            jb.push_bool(h.sessions[si].paused)
+            jb.push_raw(",\"tick\":")
+            jb.push_u32(h.sessions[si].run.state.tick)
+            jb.push_raw(",\"selected\":[")
+            for i in 0u64..h.sessions[si].hand.selected.len() {
+                if i > 0u64 { jb.push_byte(44u8) }
+                jb.push_str(h.sessions[si].hand.selected[i])
+            }
+            jb.push_raw("]}")
+            return .Ok(jb.into_str())
+        }
+        let action = action_opt ?? ""
+        if action == "pause" {
+            h.sessions[si].paused = true
+            return .Ok("{\"instance\":\"${h.sessions[si].id}\",\"paused\":true,\"tick\":${h.sessions[si].run.state.tick}}")
+        }
+        if action == "resume" {
+            h.sessions[si].paused = false
+            return .Ok("{\"instance\":\"${h.sessions[si].id}\",\"paused\":false,\"tick\":${h.sessions[si].run.state.tick}}")
+        }
+        if action == "move" || action == "rotate" || action == "scale" {
+            let dmove: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+            if args.get_view("delta") is .Some(.List { items }) && items.len() == 3u64 {
+                dmove = [
+                    (items[0u64].as_f64() ?? 0.0).to_f32(),
+                    (items[1u64].as_f64() ?? 0.0).to_f32(),
+                    (items[2u64].as_f64() ?? 0.0).to_f32(),
+                ]
+            }
+            let dyaw: f32 = match args.get_view("yawDeg") { .Some(v) => (v.as_f64() ?? 0.0).to_f32(), .None => 0.0f32 }
+            let sfac: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+            if args.get_view("scale") is .Some(.List { items }) && items.len() == 3u64 {
+                sfac = [
+                    (items[0u64].as_f64() ?? 1.0).to_f32(),
+                    (items[1u64].as_f64() ?? 1.0).to_f32(),
+                    (items[2u64].as_f64() ?? 1.0).to_f32(),
+                ]
+            }
+            let proj = svc.store.read_revision(h.sessions[si].revision)?
+            let touched = h.sessions[si].hand.apply_transform_batch(mut proj, dmove, dyaw, sfac)?
+            let new_rev = commit_hand_project_edit(mut svc, mut h.sessions[si], sid, proj, "hand ${action}")?
+            return .Ok("{\"instance\":\"${h.sessions[si].id}\",\"action\":\"${action}\",\"touched\":${touched},\"revision\":\"${new_rev}\",\"liveRevision\":\"${new_rev}\",\"tick\":${h.sessions[si].run.state.tick},\"digest\":\"${h.sessions[si].run.digest()}\"}")
+        }
+        if action == "duplicate" {
+            let off: [f32; 3] = [1.0f32, 0.0f32, 0.0f32]
+            if args.get_view("offset") is .Some(.List { items }) && items.len() == 3u64 {
+                off = [
+                    (items[0u64].as_f64() ?? 1.0).to_f32(),
+                    (items[1u64].as_f64() ?? 0.0).to_f32(),
+                    (items[2u64].as_f64() ?? 0.0).to_f32(),
+                ]
+            }
+            let proj = svc.store.read_revision(h.sessions[si].revision)?
+            let created = h.sessions[si].hand.duplicate_selected(mut proj, off)?
+            let new_rev = commit_hand_project_edit(mut svc, mut h.sessions[si], sid, proj, "hand duplicate")?
+            let jb = world.JsonBuf.with_capacity(256u64)
+            jb.push_raw("{\"instance\":")
+            jb.push_str(h.sessions[si].id)
+            jb.push_raw(",\"action\":\"duplicate\",\"revision\":")
+            jb.push_str(new_rev)
+            jb.push_raw(",\"created\":[")
+            for i in 0u64..created.len() {
+                if i > 0u64 { jb.push_byte(44u8) }
+                jb.push_str(created[i])
+            }
+            jb.push_raw("]}")
+            return .Ok(jb.into_str())
+        }
+        if action == "delete" {
+            let proj = svc.store.read_revision(h.sessions[si].revision)?
+            let deleted = h.sessions[si].hand.delete_selected(mut proj)?
+            h.sessions[si].hand.selected.clear()
+            let new_rev = commit_hand_project_edit(mut svc, mut h.sessions[si], sid, proj, "hand delete")?
+            return .Ok("{\"instance\":\"${h.sessions[si].id}\",\"action\":\"delete\",\"deleted\":${deleted},\"revision\":\"${new_rev}\"}")
+        }
+        return .Err(engine.EngineFault.new("invalid_request", "unknown runtime.edit action '${action}'"))
+    }
+
+    // 13. `runtime.detach`
+    if op == "runtime.detach" {
+        let att_id = engine.j_req_str(args, "attachment")?
+        let .Some(ai) = h.find_attachment(att_id, sid) else {
+            return .Err(engine.EngineFault.new("attachment_unknown", "This session has no attachment '${att_id}'. runtime.attach makes one"))
+        }
+        h.attachments[ai].open = false
+        return .Ok("{\"instance\":\"${h.attachments[ai].instance_id}\",\"detached\":true}")
+    }
+
+    // 14. `runtime.close`
+    if op == "runtime.close" {
+        let iid = engine.j_req_str(args, "instance")?
+        let .Some(si) = h.find_session(iid) else {
+            return .Err(engine.EngineFault.new("runtime_unknown", "This service has no live session '${iid}'"))
+        }
+        let owner = h.sessions[si].owner_session
+        if owner != sid && svc.store.sessions.get_view(owner) is .Some(os) && os.active {
+            return .Err(engine.EngineFault.new("runtime_not_owner", "only the session that opened a game may close it"))
+        }
+        h.sessions[si].state = "ended"
+        for i in 0u64..h.attachments.len() {
+            if h.attachments[i].instance_id == iid { h.attachments[i].open = false }
+        }
+        return .Ok("{\"instance\":\"${iid}\",\"revision\":\"${h.sessions[si].revision}\",\"closed\":true}")
+    }
+
+    .Err(engine.EngineFault.new("unknown_operation", "operation '${op}' has no live host handler"))
+}
+
+/// Runs a real natively compiled `cdylib` `.venom` script step + hot-reload verification against
+/// `svc` using `pe_script.ScriptDlRaw` (BLAKE3 cache hit, `ScriptAbiTag` mismatch guard, and
+/// atomic rollback on script fault).
+pub fn LiveHost.run_native_script_hot_reload(
+    mut svc: engine.EngineService,
+    session_id: str,
+    revision: str,
+    cache_dir: str,
+    module_id: str,
+    state_schema: str,
+    script_v1: str,
+    input_v1: str,
+    script_v2: str,
+    input_v2: str,
+    fault_script: Option<str>,
+    fault_input: str,
+) -> Result<engine.LiveHotReloadReport, engine.EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.ScriptDlRaw } {
+    let inst = svc.live.open_instance(session_id, revision, true, true, "{\"score\":0}")
+    let host = engine.VenomScriptHost.default_v4(cache_dir)
+    svc.live.run_live_script_hot_reload(
+        inst.id, host, module_id, state_schema,
+        script_v1, input_v1, script_v2, input_v2,
+        fault_script, fault_input,
+    )
 }

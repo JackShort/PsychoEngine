@@ -396,6 +396,107 @@ pub fn DofLens.describe(l: DofLens) -> std.json.Value {
     o.build()
 }
 
+priv struct DofSpan {
+    has: bool
+    lo: f64
+    hi: f64
+    used: u64
+}
+
+priv fn DofSpan.new() -> DofSpan { DofSpan { has: false, lo: 0.0, hi: 0.0, used: 0u64 } }
+
+priv fn DofSpan.add(mut sp: DofSpan, z: [f64; 2]) {
+    if sp.has {
+        sp.lo = pe_math.f64_min(sp.lo, z[0u64])
+        sp.hi = pe_math.f64_max(sp.hi, z[1u64])
+    } else {
+        sp.has = true
+        sp.lo = z[0u64]
+        sp.hi = z[1u64]
+    }
+    sp.used += 1u64
+}
+
+priv fn DofSpan.suggest(sp: DofSpan, lens: DofLens, total: u64) -> std.json.Value {
+    let o = JObj.new()
+    o.put("included", ju64(sp.used))
+    o.put("excluded", ju64(if total >= sp.used { total - sp.used } else { 0u64 }))
+    o.put("suggestion", if sp.has { lens.fit([sp.lo, sp.hi]).to_json(true) } else { jnull() })
+    o.build()
+}
+
+/// Full geometric depth-of-field inspection over a view's tracked subjects
+/// (exact port of `plugins/cinema/src/depth_of_field.rs::inspect`).
+pub fn dof_inspect(c: CameraSample, limit: f64, mut subjects: Vec<std.json.Value>) -> std.json.Value {
+    let lens = DofLens.new(c.focal, c.aperture, c.focus, c.fov, c.height, c.planes, limit)
+    let view = lens.describe()
+    jset(mut view, "pupilDiameterMm", jf64(c.focal / c.aperture))
+    let anchors = DofSpan.new()
+    let bounds = DofSpan.new()
+    let total = subjects.len()
+    for i in 0u64..total {
+        let sub = jclone(subjects[i])
+        let depth_opt: Option<f64> = match jget(sub, "depthMeters") {
+            .Some(v) => v.as_f64()
+            .None => .None
+        }
+        let .Some(z) = depth_opt else {
+            jset(mut sub, "depthOfField", jnull())
+            subjects[i] = move sub
+            continue
+        }
+        let row = match lens.visible([z, z]) {
+            .Some(vis) => {
+                anchors.add(vis)
+                lens.at(vis).to_json(false)
+            }
+            .None => {
+                let ro = JObj.new()
+                ro.put("diameterPx", jnull())
+                ro.put("withinLimit", jnull())
+                ro.put("reason", jstr(if z < lens.clip[0u64] { "beforeNear" } else { "beyondFar" }))
+                ro.build()
+            }
+        }
+        let b_val = jnull()
+        if jget(sub, "depthRangeMeters") is .Some(.List { items }) {
+            if items.len() == 2u64 {
+                if items[0u64].as_f64() is .Some(a) && items[1u64].as_f64() is .Some(b) {
+                    if lens.visible([a, b]) is .Some(iv) {
+                        bounds.add(iv)
+                        b_val = lens.at(iv).to_json(false)
+                    }
+                }
+            }
+        }
+        jset(mut row, "bounds", move b_val)
+        jset(mut sub, "depthOfField", move row)
+        subjects[i] = move sub
+    }
+    jset(mut view, "anchors", anchors.suggest(lens, total))
+    jset(mut view, "bounds", bounds.suggest(lens, total))
+    view
+}
+
+/// Exact port of `plugins/cinema/src/depth_of_field.rs::sampling`.
+pub fn dof_sampling(limit_px: f64, temporal: u32, spatial: u32, path_trace_samples: Option<u32>, integrated: bool) -> std.json.Value {
+    let count: u32 = if integrated {
+        match path_trace_samples {
+            .Some(pts) => if pts > temporal { pts } else { temporal }
+            .None => temporal * spatial
+        }
+    } else {
+        1u32
+    }
+    let mode = if count > 1u32 { "integrated" } else if integrated { "singlePinhole" } else { "geometryReference" }
+    let o = JObj.new()
+    o.put("limitPx", jf64(limit_px))
+    o.put("samplesPerView", ju32(count))
+    o.put("pupilSampled", jbool(count > 1u32))
+    o.put("mode", jstr(mode))
+    o.build()
+}
+
 // ============================================================================
 // Halton Radical Inverse & Sampling Seeds (`sampling.rs` & `clock.rs::radical`)
 // ============================================================================

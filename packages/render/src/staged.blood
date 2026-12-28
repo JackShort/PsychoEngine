@@ -23,6 +23,9 @@ pub struct Staged {
 
 /// The looks of a project while they become models: every shape once, whoever has it.
 priv struct Casting {
+    seconds: f32 = 0.0f32
+    state: ActorState = ActorState {}
+    actor: Option<world.ActorPose> = .None
     models: Models
     eye: pe_math.Vec3
     sight: Sight
@@ -43,15 +46,23 @@ priv struct Heir {
     bounces: bool
 }
 
+/// A game, shot or preview view is independent of the authored hierarchy.
+/// Its position never moves a camera's children, and it cannot acquire a body.
+@derive(Copy)
+pub struct OpeningCamera {
+    pub lens: world.Lens
+    pub optics: Option<world.CameraOptics> = .None
+}
+
 /// Where a project is seen from at its start, and what its weather and its camera make of the light.
 pub struct OpeningView {
     pub lens: Lens
     pub now: Conditions
-    /// Whether an entity has a camera
+    /// Whether a view was provided or found in the scene
     pub seen: bool
 }
 
-pub fn OpeningView.of(p: world.Project, width: u32, height: u32) -> OpeningView {
+pub fn OpeningView.of(p: world.Project, width: u32, height: u32, selected: Option<OpeningCamera> = .None) -> OpeningView {
     let t = p.game.terrain_or_default()
     let env = p.game.environment
     let w = env.weather()
@@ -73,6 +84,14 @@ pub fn OpeningView.of(p: world.Project, width: u32, height: u32) -> OpeningView 
             break
         }
     }
+    if selected is .Some(view) {
+        let game = view.lens
+        if game.near_meters is .None { game.near_meters = .Some(lens.near) }
+        if game.far_meters is .None { game.far_meters = .Some(lens.far) }
+        lens.apply_game(game)
+        if view.optics is .Some(own) { optics = .Some(own) }
+        seen = true
+    }
     let graded = !(chosen is .None)
     let grade = chosen ?? world.Grade.default()
     let sharpness = pe_math.Vec4.zero()
@@ -91,17 +110,25 @@ pub fn OpeningView.of(p: world.Project, width: u32, height: u32) -> OpeningView 
 }
 
 /// `library` holds the models from files and the materials.
-pub fn Staged.of(p: world.Project, library: Library, width: u32, height: u32) -> Staged {
+pub fn Staged.of(p: world.Project, library: Library, width: u32, height: u32, supplied: bool = false, selected: Option<OpeningCamera> = .None, compact: bool = false, materials: Option<world.MaterialLibrary> = .None,
+    sample: Option<view world.Arcade> = .None, alpha: f32 = 1.0f32, seconds: f32 = 0.0f32,
+) -> Staged {
     let t = p.game.terrain_or_default()
     let env = p.game.environment
-    let OpeningView { lens, now, seen } = OpeningView.of(p, width, height)
+    let OpeningView { lens, now, seen } = OpeningView.of(p, width, height, selected)
     let lamps = Vec.new<Lamp>()
     // How fine a model is depends on where it is seen from.
     let c = Casting {
-        models: Models.none(), eye: lens.eye, sight: lens.sight(), known: pe_codec.SortedMap.new<u32>(), book: material_book(p, library), slabs: SlabRows.new()
-        issues: undrawn_places(t, env)
+        models: Models.none(), eye: lens.eye, sight: lens.sight(), known: pe_codec.SortedMap.new<u32>(), book: material_book(p, library, materials), slabs: SlabRows.new()
+        seconds, issues: undrawn_places(t, env)
     }
-    let tiles: Option<GroundTiles> = match t.surfaces { .Some(s) => .Some(c.book.ground_tiles(library.materials, s)), .None => .None }
+    let tiles: Option<GroundTiles> = match t.surfaces {
+        .Some(s) => .Some(match materials {
+            .Some(book) => c.book.ground_tiles(book, s)
+            .None => c.book.ground_tiles(library.materials, s)
+        })
+        .None => .None
+    }
     if t.surfaces is .Some(s) && c.book.material(s.ground.material) is .Some(k) {
         if k.material.programmable { c.lacks("game.terrain.surfaces.ground.material", "the program of this material is not drawn yet") }
     }
@@ -111,16 +138,32 @@ pub fn Staged.of(p: world.Project, library: Library, width: u32, height: u32) ->
             let shadow: world.LightShadowMode = match light.shadow { .Some(s) => s, .None => .Proxy }
             lamps.push(Lamp { id: e.id.clone(), light: art.RadianceLight.of_light(light, world.entity_world_matrix(p, e)), shadow })
         }
-        if e.visual is .Some(v) && v.visible {
-            let whole = Heir { place: world.entity_world_matrix(p, e), opacity: 1.0f32, casts: true, decals: true, bounces: true }
+        if e.visual is .Some(v) {
+            c.actor = match sample { .Some(a) => a.root_presentation(e.id, alpha), .None => .None }
+            c.state = ActorState {}
+            let parent = world.entity_world_matrix(p, e)
+            if c.actor is .Some(shot) {
+                c.state = ActorState.from_pose(shot)
+                if !c.state.visible || c.state.opacity <= 0.0f32 { continue }
+                parent = pe_math.Mat4.from_scale_rotation_translation(c.state.scale, c.state.rotation.normalize(), c.state.translation)
+            } else if !v.visible { continue }
+            let whole = Heir { place: parent, opacity: 1.0f32, casts: true, decals: true, bounces: true }
             c.part(p, library, v, whole, FIRST_TAG + i.to_u32(), "entities.${e.id}.Visual")
         }
     }
     if !seen { c.lacks("entities", "none has a Camera, so the picture is taken from beside the origin") }
     let Casting { models, issues, .. } = move c
+    let scenery = if supplied { art.Geometry.new() } else {
+        let prototypes = Vec.new<art.Prototype>()
+        let patch = art.scene_cell_patch(p)
+        let river = patch is .None && t.form != .Void && t.water == .River
+        let land = art.landscape_valley_or_cells(p, compact, mut prototypes, patch)
+        if river { land.add(art.landscape_river_ribbon(env.water_y, 0x2a6a82u32, 48u32, 8u32), 1004u32, 0u32, art.SCENE_FIXED, 0u32) }
+        move land
+    }
     Staged {
         lens, now
-        scenery: art.landscape_ground(t, env.water_y, false)
+        scenery: move scenery
         terrain: move t
         models: move models
         lamps: move lamps
@@ -139,17 +182,12 @@ fn Casting.lacks_once(mut c: Casting, path: str, message: str) {
     c.lacks(path, message)
 }
 
-/// What ground and weather ask for beyond a dry ground on a clear day, which nothing draws yet.
+/// The finite terrain path includes mountains, rocks, ground cover and the
+/// river ribbon. Open sea requires a water renderer.
 pub fn undrawn_places(t: world.Terrain, env: world.Environment) -> Vec<world.Issue> {
     let yet = "is not drawn yet"
     let out: Vec<world.Issue> = []
-    if t.water != .Dry { out.push(world.Issue { path: "game.terrain.water", message: yet.clone() }) }
-    if t.form == .Valley { out.push(world.Issue { path: "game.terrain", message: "the mountains and rocks of the valley are not drawn yet" }) }
-    let (path, grows) = match t.surfaces {
-        .Some(s) => ("game.terrain.surfaces.cover", !s.cover.is_empty())
-        .None => ("game.environment.vegetation", true)
-    }
-    if env.vegetation > 0.0f32 && grows && t.form != .Void { out.push(world.Issue { path: path.clone(), message: yet.clone() }) }
+    if t.water == .Sea { out.push(world.Issue { path: "game.terrain.water", message: yet.clone() }) }
     if env.rain > 0.0f32 { out.push(world.Issue { path: "game.environment.rain", message: yet.clone() }) }
     out
 }
@@ -243,12 +281,15 @@ priv fn Casting.dress(mut c: Casting, v: world.VisualSpec, at: Heir, own: art.Fi
     let surface: Option<SurfaceLook> = match v.material { .Some(id) => c.book.surface(id), .None => .None }
     let ask = PaintAsk { part: PartFinish.of(v, at.opacity, surface, .None), slots: slots.to_vec(), material }
     let (paint, gives) = paint_piece(ask, own, own, c.book.tables, mut c.slabs)
-    let color = paint.tinted(pe_math.Vec3.one())
+    let color = paint.tinted(c.state.tint)
+    let wear = paint.worn(c.state.wear)
     let look = Look {
-        color, opacity: paint.fades(1.0f32), glow: paint.shines(color, ActorState {})
-        roughness: pe_math.f32_clamp(paint.roughness, 0.0f32, 1.0f32), metallic: pe_math.f32_clamp(paint.metallic, 0.0f32, 1.0f32), wetness: paint.wetness
+        color, opacity: paint.fades(c.state.opacity), glow: paint.shines(color, c.state)
+        roughness: pe_math.f32_clamp(wear.roughness ?? paint.roughness, 0.0f32, 1.0f32)
+        metallic: pe_math.f32_clamp(wear.metallic ?? paint.metallic, 0.0f32, 1.0f32)
+        wetness: wear.wetness ?? paint.wetness
         shading: paint.bits, slab: if paint.slab == 0u32 { .None } else { .Some(c.slabs.rows[(paint.slab >> 8u32).to_u64()]) }
-        program: SurfaceProgram.all()[paint.program.to_u64()], texture: paint.texture ?? NO_TEXTURE, mean: paint.mean, glow_map: paint.glow_map, glow_mean: gives.glow_mean
+        program: SurfaceProgram.all()[paint.program.to_u64()], texture: paint.texture ?? NO_TEXTURE, mean: paint.mean, proxy_albedo: gives.proxy_albedo, glow_map: paint.glow_map, glow_mean: gives.glow_mean
         repeat: paint.repeat, cutoff: paint.cutoff, holes: paint.cutoff != 0.0f32, decals: at.decals, blend: paint.blend
         transmission: paint.transmission, weight: paint.weight, lobe: paint.lobe, glass: (own.shading ?? world.Shading {}).transmission() > 0.0f32
     }
@@ -256,7 +297,7 @@ priv fn Casting.dress(mut c: Casting, v: world.VisualSpec, at: Heir, own: art.Fi
 }
 
 /// The surfaces and materials that looks can name.
-priv fn material_book(p: world.Project, library: Library) -> MaterialBook {
+priv fn material_book(p: world.Project, library: Library, materials: Option<world.MaterialLibrary>) -> MaterialBook {
     let b = MaterialBook.of([])
     for i in 0u64..p.assets.len() {
         let .Some(a) = p.assets.val_at_view(i) else { continue }
@@ -264,7 +305,9 @@ priv fn material_book(p: world.Project, library: Library) -> MaterialBook {
         let mean: Option<[f32; 3]> = match library.means.get_cloned("${s.slot}") { .Some(m) => .Some(m.to_array()), .None => .None }
         b.know_surface(p.assets.keys_view()[i], SurfaceLook.of(s.slot, s.flags, mean))
     }
-    b.know_all(library.materials)
+    // The asset's materialRef, slot overrides, instances and terrain must
+    // all resolve against the same library as its shader and raster passes.
+    if materials is .Some(book) { b.know_all(book) } else { b.know_all(library.materials) }
     for i in 0u64..library.models.len() {
         let .Some(m) = library.models.val_at_view(i) else { continue }
         for piece in m.file.model.pieces { b.tables.take_finish(piece.finish(.Base), m.slots.view_of()) }
@@ -279,21 +322,29 @@ fn Casting.model(mut c: Casting, m: LibraryModel, v: world.VisualSpec, at: Heir,
     if model.correction is .Some(upright) { place = place.mul_mat4(upright) }
     let clip: Option<u64> = match v.clip { .Some(name) => model.rig.clip(name), .None => .None }
     if clip is .None && v.clip is .Some(name) { c.lacks("${path}.clip", "its model has no clip '${name}'") }
-    let pose = model.rig.pose(m.tracks, clip, 0.0f32, v.looping)
-    for i in 0u64..pose.weights.len() {
-        let moved = false
-        for j in 0u64..pose.weights[i].len() { if pose.weights[i][j] != 0.0f32 { moved = true } }
-        if moved { c.lacks("${path}.asset", "blend shapes are not drawn yet"); break }
+    let seconds = c.seconds
+    let looping = v.looping
+    if c.actor is .Some(actor) {
+        seconds = actor.seconds
+        if actor.clip is .Some(name) {
+            if model.rig.clip(name) is .Some(selected) { clip = .Some(selected) }
+        } else if v.asset is .Some(_) && path.ends_with(".Visual") { clip = .None }
+        if actor.animation is .Some(control) && control.locomotion is .Some(gait) { looping = gait.looping }
+    }
+    let pose = model.rig.pose(m.tracks, clip, seconds * v.speed, looping)
+    if c.actor is .Some(actor) && (!(actor.animation is .None) || !(actor.staged is .None)) {
+        let _ = pose.controlled(model.rig, m.tracks, actor, place, v.speed, looping)
     }
     let extent = m.extent(place, pose)
     let wide = extent.pixels(c.eye, c.sight)
     let level = if c.sight.sees(extent, 0.05f32) { model.level(wide, false, .Base) } else { art.Level.Base }
-    let mesh = c.mesh_of(m, v.asset ?? "", level)
+    let mesh = c.posed_mesh(m, v.asset ?? "", level, pose)
     let pieces = c.pieces_of(m, v.asset ?? "")
     let (joints, skinned) = (c.models.joints.len(), false)
     let strands = false
     for i in 0u64..model.pieces.len() {
         let piece = model.pieces[i]
+        if i < 32u64 && (c.state.sections & (1u32 << i.to_u32())) == 0u32 { continue }
         if piece.tress is .Some(t) { if t == .Strands { strands = strands || wide >= model.strand_pixels; continue } }
         let worn = c.dress(v, at, piece.finish(level), m.slots.view_of(), i, piece.material_name, piece.material.material_ref, path)
         if worn.unseen { continue }
@@ -324,6 +375,54 @@ fn Casting.pieces_of(mut c: Casting, m: LibraryModel, name: str) -> u32 {
     n
 }
 
+/// Keep untouched instances on the shared mesh. A changing expression or
+/// morph track needs its own model-space vertices before the skin is applied.
+/// Sparse shape blocks use exactly the same packed displacements as raster.
+priv fn Casting.posed_mesh(mut c: Casting, m: LibraryModel, name: str, level: art.Level, pose: world.RigPose) -> u32 {
+    let changed = false
+    for row in pose.weights {
+        for w in row { if w != 0.0f32 { changed = true; break } }
+        if changed { break }
+    }
+    if !changed { return c.mesh_of(m, name, level) }
+    let stream = if level != .Base { m.file.detail } else { m.file.stream }
+    let model = m.file.model
+    let mesh = art.PrimitiveMesh { source: name.clone(), vertices: stream.vertices.clone(), indices: stream.indices.clone() }
+    for piece in model.pieces {
+        let .Some(node) = piece.node else { continue }
+        if level == .Base {
+            if piece.morph is .Some(span) { cast_morph(mut mesh, node, span, stream, model.rig, pose) }
+        } else if piece.detail_morph is .Some(span) { cast_morph(mut mesh, node, span, stream, model.rig, pose) }
+    }
+    let index = c.models.meshes.len().to_u32()
+    c.models.meshes.push(move mesh)
+    index
+}
+
+priv fn cast_morph(mut mesh: art.PrimitiveMesh, node: u64, span: art.MorphSpan, stream: art.VisualStream,
+                   rig: world.Rig, pose: world.RigPose) {
+    for i in 0u64..rig.morphs.len() {
+        if rig.morphs[i].node != node || i >= pose.weights.len() { continue }
+        let weights: [f32] = pose.weights[i]
+        for offset in 0u32..span.vertices {
+            let vertex = span.vertex + offset
+            if vertex.to_u64() >= mesh.vertices.len() { break }
+            let original = stream.vertices[vertex.to_u64()]
+            let position = pe_math.Vec3.from_array(original.pos)
+            let normal = pe_math.vec3(original.normal[0].to_f32(), original.normal[1].to_f32(), original.normal[2].to_f32()).scale(1.0f32 / 127.0f32)
+            for t in 0u64..std.num.min(weights.len(), span.scales.len()) {
+                if weights[t] == 0.0f32 { continue }
+                let delta = span.delta_at(stream, t, vertex)
+                position = position.add(delta.displacement(span.scales[t]).scale(weights[t]))
+                normal = normal.add(delta.direction().scale(weights[t]))
+            }
+            mesh.vertices[vertex.to_u64()].pos = position.to_array()
+            mesh.vertices[vertex.to_u64()].normal = art.ModelVertex.new(position, normal, pe_math.Vec2.zero()).normal
+        }
+        break
+    }
+}
+
 /// The number of the mesh with a level of a model, which is there once for all that show it.
 fn Casting.mesh_of(mut c: Casting, m: LibraryModel, name: str, level: art.Level) -> u32 {
     let fine = level != .Base
@@ -337,4 +436,93 @@ fn Casting.mesh_of(mut c: Casting, m: LibraryModel, name: str, level: art.Level)
     let n = (c.models.meshes.len() - 1u64).to_u32()
     let _ = c.known.insert(key, n)
     n
+}
+
+priv fn remember_cell_mesh(mut by_mesh: pe_codec.SortedMap<world.VisualSpec>, v: world.VisualSpec) {
+    if v.kind != "group" {
+        let key = art.scene_mesh_key(v)
+        if !by_mesh.contains(key) { let _ = by_mesh.insert(key.clone(), v.clone_visual()) }
+    }
+    for part in v.parts { remember_cell_mesh(mut by_mesh, part) }
+}
+
+/// Append to the same models that the path tracer captures for the opening
+/// scene, sharing primitives across repeated cell instances. Only suppress a
+/// coarse draw after all the pieces that replace it have been accepted.
+pub fn append_traced_cells(mut picture: Picture, p: world.Project, library: Library, move cells: Vec<TraceCell>, materials: Option<world.MaterialLibrary> = .None) -> TraceCellMask {
+    let by_mesh = pe_codec.SortedMap.new<world.VisualSpec>()
+    for e in p.scene.entities { if e.visual is .Some(v) { remember_cell_mesh(mut by_mesh, v) } }
+    let prefabs = p.scene.prefabs.keys_cloned()
+    for i in 0u64..prefabs.len() {
+        let id = prefabs[i].clone()
+        let .Ok(parts) = p.scene.expand_prefab(id) else { continue }
+        let issues = Vec.new<world.Issue>()
+        for part in parts {
+            let e = part.entity(id, "stamp.${id}", mut issues)
+            if e.visual is .Some(v) { remember_cell_mesh(mut by_mesh, v) }
+        }
+    }
+    let c = Casting {
+        models: std.mem.replace(mut picture.models, Models.none())
+        seconds: picture.lens.seconds
+        eye: picture.lens.eye
+        sight: picture.lens.sight()
+        known: pe_codec.SortedMap.new<u32>()
+        book: material_book(p, library, materials)
+        slabs: SlabRows.new()
+        issues: []
+    }
+    let mask = TraceCellMask {}
+    let left = 6000000u64
+    let tag = FIRST_TAG + p.scene.entities.len().to_u32()
+    for cell in move cells {
+        if cell.distant && left == 0u64 { continue }
+        let base = c.models.placed.len()
+        let joints = c.models.joints.len()
+        let ready = true
+        let models = 0u64
+        let count = cell.parts.len().to_u32()
+        for part in move cell.parts {
+            let at = Heir { place: part.at, opacity: 1.0f32, casts: true, decals: true, bounces: true }
+            let v = move part.visual
+            if by_mesh.get_view(part.mesh) is .Some(template) {
+                v.segments = template.segments
+                v.tube = template.tube
+                v.bevel = template.bevel
+                v.uv_meters = template.uv_meters
+                if v.kind == "mesh" { v.mesh = template.clone_visual().mesh }
+            }
+            if v.asset is .Some(id) {
+                if !library.models.contains(id) { ready = false; break }
+                models += 1u64
+            }
+            let first = c.models.placed.len()
+            c.part(p, library, v, at, tag, "stream.${cell.key}")
+            if c.models.placed.len() == first && v.opacity > 0.0f32 { ready = false; break }
+            tag += 1u32
+        }
+        let triangles = 0u64
+        for i in base..c.models.placed.len() {
+            let piece = c.models.placed[i]
+            triangles += match piece.part {
+                .Some(range) => range[1u64].to_u64() / 3u64
+                .None => c.models.meshes[piece.mesh.to_u64()].indices.len() / 3u64
+            }
+        }
+        if !ready || (cell.distant && triangles > left) {
+            c.models.placed.truncate(base)
+            c.models.joints.truncate(joints)
+            continue
+        }
+        if cell.distant {
+            left -= triangles
+            let _ = mask.distant.insert(cell.key.clone(), true)
+        } else {
+            let _ = mask.live.insert(cell.key.clone(), true)
+            mask.count += count
+            mask.models += models
+        }
+    }
+    picture.models = move c.models
+    mask
 }

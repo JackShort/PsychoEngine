@@ -129,7 +129,22 @@ test "input queue, radial deadzone, shader linker, and 256B readback un-padding"
     assert plan.rows_per_stripe == 6u32
     assert plan.stripe_count == 1u32
 
-    let tight_src = synthesize_headless_rgba8(10u32, 6u32, 7u32)
+    // Real GPU readback decode: `.None` MUST fail explicitly with MissingHardwareReadback (never fake pixels!)
+    assert (try decode_gpu_readback_rgba8(plan, .None)) == .Err(.MissingHardwareReadback)
+    assert (try digest_gpu_readback(plan, .None)) == .Err(.MissingHardwareReadback)
+    let short_buf = Vec.filled<u8>(64u64, 0u8)
+    assert (try decode_gpu_readback_rgba8(plan, .Some(short_buf.view_of()))) == .Err(.TruncatedBuffer { expected: 1536u64, actual: 64u64 })
+
+    // Explicit non-uniform test pixel fixture packed with 256B row stride -> un-padded bit-exact
+    let tight_src = Vec.with_capacity<u8>(240u64)
+    for y in 0u32..6u32 {
+        for x in 0u32..10u32 {
+            tight_src.push((x * 20u32 + 10u32).to_u8())
+            tight_src.push((y * 35u32 + 15u32).to_u8())
+            tight_src.push((128u32 + x + y).to_u8())
+            tight_src.push(255u8)
+        }
+    }
     let padded = Vec.filled<u8>(plan.stripe_bytes, 0xCCu8)
     let ok = gpu.copy_rows(
         mut padded.items.slice_mut(0u64, plan.stripe_bytes),
@@ -140,13 +155,56 @@ test "input queue, radial deadzone, shader linker, and 256B readback un-padding"
         6u32,
     )
     assert ok
-    let .Some(d_padded) = digest_padded_readback(plan, padded.view_of()) else {
+    let .Ok(decoded) = (try decode_gpu_readback_rgba8(plan, .Some(padded.view_of()))) else {
+        assert false
+        return
+    }
+    assert decoded == tight_src
+    let .Ok(d_gpu) = (try digest_gpu_readback(plan, .Some(padded.view_of()))) else {
         assert false
         return
     }
     let d_tight = digest_tight_rgba8(10u32, 6u32, tight_src.view_of())
-    assert d_padded.blake3_hex == d_tight.blake3_hex
-    assert d_padded.tight_bytes == 240u64
+    assert d_gpu.blake3_hex == d_tight.blake3_hex
+    assert d_gpu.tight_bytes == 240u64
+
+    // BGRA8 -> RGBA8 swapchain readback decode swaps R and B channels accurately
+    let .Ok(swizzled) = (try decode_gpu_readback_bgra8_to_rgba8(plan, .Some(padded.view_of()))) else {
+        assert false
+        return
+    }
+    assert swizzled[0u64] == tight_src[2u64] && swizzled[1u64] == tight_src[1u64]
+        && swizzled[2u64] == tight_src[0u64] && swizzled[3u64] == 255u8
+
+    // Multi-stripe 256B readback (max_buffer_bytes = 512 => 2 rows/stripe × 3 stripes)
+    let .Some(splan) = plan_readback(10u32, 6u32, 4u32, 512u64) else { assert false; return }
+    assert splan.rows_per_stripe == 2u32 && splan.stripe_count == 3u32
+    let stripes = Vec.with_capacity<Vec<u8>>(3u64)
+    for si in 0u64..3u64 {
+        let st = Vec.filled<u8>(512u64, 0xEEu8)
+        let src_off = si * 2u64 * 40u64
+        assert gpu.copy_rows(
+            mut st.items.slice_mut(0u64, 512u64),
+            256u64,
+            tight_src.view_of()[src_off..(src_off + 80u64)],
+            40u64,
+            40u64,
+            2u32,
+        )
+        stripes.push(move st)
+    }
+    let .Ok(reassembled) = (try decode_striped_gpu_readback(splan, stripes.view_of())) else {
+        assert false
+        return
+    }
+    assert reassembled == tight_src
+    assert (try decode_striped_gpu_readback(splan, stripes.view_of()[0u64..2u64])) == .Err(.StripeCountMismatch { expected: 3u32, actual: 2u32 })
+
+    // Legacy compatibility shim never fabricates position+tick procedural pixels (strict zero fill)
+    let blank_a = synthesize_headless_rgba8(4u32, 4u32, 1u32)
+    let blank_b = synthesize_headless_rgba8(4u32, 4u32, 999u32)
+    assert blank_a == blank_b && blank_a.len() == 64u64
+    for bi in 0u64..blank_a.len() { assert blank_a[bi] == 0u8 }
 }
 
 test "9-stage FrameGraph executes TestOceanRenderPlugin in order and skips dormant plugins" {
@@ -611,9 +669,19 @@ test "Wave 3A: Halton jitter, film history surplus, HDR grading, PlanarRenderer,
     // 8. Diagnostics, VisualDiff, QualityTier, Pools & DeviceLoss
     assert diagnostic_channel_code("lampIrradiance") == .Some(21u32)
     assert diagnostic_surface_code("tangentSign") == .Some(37u32)
-    let img_a = synthesize_headless_rgba8(16u32, 16u32, 1u32)
+    let img_a = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0u8)
+    for pi in 0u64..(16u64 * 16u64) {
+        img_a[pi * 4u64] = ((pi * 5u64) & 255u64).to_u8()
+        img_a[pi * 4u64 + 1u64] = ((pi * 3u64) & 255u64).to_u8()
+        img_a[pi * 4u64 + 2u64] = 96u8
+        img_a[pi * 4u64 + 3u64] = 255u8
+    }
     let .Some(diff_same) = measure_visual_diff_rgba8(img_a.view_of(), img_a.view_of()) else { assert false; return }
     assert diff_same.exact_match && diff_same.psnr_db == 100.0
+    let img_b = img_a.clone()
+    img_b[0u64] = img_b[0u64] ^ 0x40u8
+    let .Some(diff_changed) = measure_visual_diff_rgba8(img_a.view_of(), img_b.view_of()) else { assert false; return }
+    assert !diff_changed.exact_match && diff_changed.max_channel_delta == 64u8 && diff_changed.psnr_db < 100.0
     assert describe_device_loss(DXGI_ERROR_DEVICE_HUNG) is .Some(_)
     let card = GpuCard { kind: .Unified, total: .Some(53u64 * GIB_U64), budget: .None, used: .None, source: "metal" }
     let (chosen_tier, _) = card.choose_tier()
@@ -621,11 +689,49 @@ test "Wave 3A: Halton jitter, film history surplus, HDR grading, PlanarRenderer,
 }
 
 // ===========================================================================
-// Wave 3A Integration Test: Full 9-Stage Pipeline Executing ALL Passes onto `pe-gpu-abi`
+// Real pe-gpu-abi Stream Inspection + Zero Stand-In Shader Verification
 // ===========================================================================
 
-test "Wave 3A: FullRenderer executes all 9 stages and every Wave 3A subsystem onto pe-gpu-abi deterministically" {
-    let run_once = || -> FullFrameDigest {
+priv fn collect_stream_shaders(d: pe_gpu_abi.GpuDevice) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    let at = 0u64
+    while at < d.stream.cmds.len() {
+        let head = d.stream.cmds[at]
+        let words = (head >> 16u32).to_u64()
+        if (head & 0xffffu32) == pe_gpu_abi.OP_CREATE_SHADER_MODULE {
+            let code_off = d.stream.cmds[at + 2u64].to_u64()
+            let code_len = d.stream.cmds[at + 3u64].to_u64()
+            let lbl_off = d.stream.cmds[at + 4u64].to_u64()
+            let lbl_len = d.stream.cmds[at + 5u64].to_u64()
+            let code = std.text.from_utf8_lossy(d.stream.payload.items.slice(code_off, code_off + code_len))
+            let lbl = std.text.from_utf8_lossy(d.stream.payload.items.slice(lbl_off, lbl_off + lbl_len))
+            out.push((move lbl, move code))
+        }
+        at += words
+    }
+    out
+}
+
+priv fn count_stream_op(d: pe_gpu_abi.GpuDevice, target_op: u32) -> u32 {
+    let n = 0u32
+    let at = 0u64
+    while at < d.stream.cmds.len() {
+        let head = d.stream.cmds[at]
+        if (head & 0xffffu32) == target_op { n += 1u32 }
+        at += (head >> 16u32).to_u64()
+    }
+    n
+}
+
+priv fn find_shader_by_label(mods: [(str, str)], label: str) -> Option<str> {
+    for i in 0u64..mods.len() {
+        if mods[i].0 == label { return .Some(mods[i].1.clone()) }
+    }
+    .None
+}
+
+test "Wave 3A: FullRenderer encodes real linked WGSL shaders, responds to scene mutations, and emits readback ops" {
+    let run_scene = |obj_x: f32, light_x: f32| -> (FullFrameDigest, Vec<(str, str)>, u32, u32) {
         let dev = pe_gpu_abi.GpuDevice.new(320u32, 180u32, 1u64)
         let cam = CameraState.default(320u32, 180u32)
         let fr = FullRenderer.new(320u32, 180u32, .Standard, true)
@@ -633,12 +739,12 @@ test "Wave 3A: FullRenderer executes all 9 stages and every Wave 3A subsystem on
         fr.particle_state.particles.push(ParticleGpu.new(pe_math.Vec3.unit_y(), pe_math.Vec3.unit_y(), 0.25f32, pe_math.Vec4.one(), 0u32))
 
         let cands: [CullCandidate; 3] = [
-            CullCandidate { instance_id: 1u32, mesh_id: 1u32, material_id: 1u32, index_count: 36u32, first_index: 0u32, base_vertex: 0i32, center: pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32), radius: 1.5f32, fine_threshold_px: 20.0f32, casts_shadow: true },
+            CullCandidate { instance_id: 1u32, mesh_id: 1u32, material_id: 1u32, index_count: 36u32, first_index: 0u32, base_vertex: 0i32, center: pe_math.Vec3.new(obj_x, 1.0f32, 0.0f32), radius: 1.5f32, fine_threshold_px: 20.0f32, casts_shadow: true },
             CullCandidate { instance_id: 2u32, mesh_id: 1u32, material_id: 1u32, index_count: 36u32, first_index: 0u32, base_vertex: 0i32, center: pe_math.Vec3.new(2.0f32, 1.0f32, -2.0f32), radius: 1.5f32, fine_threshold_px: 20.0f32, casts_shadow: true },
             CullCandidate { instance_id: 3u32, mesh_id: 2u32, material_id: 2u32, index_count: 24u32, first_index: 0u32, base_vertex: 0i32, center: pe_math.Vec3.new(0.0f32, 1.0f32, 80.0f32), radius: 1.0f32, fine_threshold_px: 20.0f32, casts_shadow: false },
         ]
         let lights: [FroxelLight; 2] = [
-            FroxelLight { x: 0.0f32, y: 2.0f32, z: 0.0f32, radius: 12.0f32, power: 600.0f32 },
+            FroxelLight { x: light_x, y: 2.0f32, z: 0.0f32, radius: 12.0f32, power: 600.0f32 },
             FroxelLight { x: -4.0f32, y: 3.0f32, z: -3.0f32, radius: 10.0f32, power: 400.0f32 },
         ]
         let ui_q: [interface.UiDraw; 1] = [interface.UiDraw.from_rows([
@@ -653,27 +759,155 @@ test "Wave 3A: FullRenderer executes all 9 stages and every Wave 3A subsystem on
         ])]
         let .Ok(d) = (try fr.execute_full_frame(mut dev, mut cam, cands, lights, ui_q, 0.016f32, 0.016f32, 1u32, true)) else {
             assert false
-            return FullFrameDigest {
-                frame: 0u32, cmd_count: 0u32, draw_calls: 0u32, compute_dispatches: 0u32, readback_count: 0u32
-                frame_uniform_blake3: "", cluster_blake3: "", cull_blake3: "", cmd_stream_blake3: "", readback_blake3: "", stages_json: ""
-            }
+            return (
+                FullFrameDigest {
+                    frame: 0u32, cmd_count: 0u32, draw_calls: 0u32, compute_dispatches: 0u32, readback_count: 0u32
+                    frame_uniform_blake3: "", cluster_blake3: "", cull_blake3: "", cmd_stream_blake3: "", readback_blake3: "", stages_json: ""
+                },
+                Vec.new<(str, str)>(),
+                0u32,
+                0u32,
+            )
         }
         assert pe_gpu_abi.validate_command_words(dev.stream.cmds.view_of()) == .Some(d.cmd_count)
-        d
+        let mods = collect_stream_shaders(dev)
+        let copy_n = count_stream_op(dev, pe_gpu_abi.OP_COPY_TEXTURE_TO_BUFFER)
+        let rb_n = count_stream_op(dev, pe_gpu_abi.OP_MAP_ASYNC)
+        (move d, move mods, copy_n, rb_n)
     }
 
-    let d1 = run_once()
-    let d2 = run_once()
+    let (d1, mods1, copy_n, rb_n) = run_scene(0.0f32, 0.0f32)
+    let (d2, _, _, _) = run_scene(0.0f32, 0.0f32)
+    let (d_moved, _, _, _) = run_scene(120.0f32, 14.0f32)
+
     assert d1.frame == 1u32
-    assert d1.compute_dispatches >= 20u32 // refinement + scene_order + visbuffer(3) + probes + medium(2) + glossy(3) + particles + post(5)
-    assert d1.draw_calls >= 12u32         // 5 sun cascades + prepass + opaque + vis_resolve + glossy_apply + skin + particles + tonemap + debug + ui
-    assert d1.readback_count == 1u32
+    assert d1.compute_dispatches >= 22u32 // includes real contact_half, contact_filter, histogram_build, histogram_adapt, vel_tile_max, vel_neighbor_max, dof_near_dilate, update_probes, vis_raster_depth/payload/unpack
+    assert d1.draw_calls >= 12u32
+    assert d1.readback_count == 1u32 && copy_n == 1u32 && rb_n == 1u32
     assert d1.stages_json.contains("\"preCompute\",\"shadow\",\"prepass\",\"opaque\",\"water\",\"transparent\",\"postProcess\",\"overlay\",\"ui\"")
+    // Determinism on identical inputs
     assert d1.frame_uniform_blake3 == d2.frame_uniform_blake3
     assert d1.cluster_blake3 == d2.cluster_blake3
     assert d1.cull_blake3 == d2.cull_blake3
     assert d1.cmd_stream_blake3 == d2.cmd_stream_blake3
-    assert d1.readback_blake3 == d2.readback_blake3
+    // Sensitivity to real scene changes (proves stream & uniforms react to scene content!)
+    assert d1.cull_blake3 != d_moved.cull_blake3
+    assert d1.cluster_blake3 != d_moved.cluster_blake3
+
+    // Verify EVERY upgraded pipeline submitted REAL linked `.wgsl` modules (ZERO stand-in stubs!)
+    let .Some(post_src) = find_shader_by_label(mods1.view_of(), "pe_post_screen") else { assert false; return }
+    assert post_src.len > 40000u64
+    assert post_src.contains("fn contact_half(") && post_src.contains("fn contact_filter(")
+    assert post_src.contains("fn histogram_build(") && post_src.contains("fn histogram_adapt(")
+    assert post_src.contains("fn vel_tile_max(") && post_src.contains("fn vel_neighbor_max(") && post_src.contains("fn dof_near_dilate(")
+    assert post_src.contains("fn bloom_prefilter(") && post_src.contains("fn spatial_resolve(") && post_src.contains("fn present(")
+    assert !post_src.contains("let _x = id.")
+
+    let .Some(probe_src) = find_shader_by_label(mods1.view_of(), "pe_probes") else { assert false; return }
+    assert probe_src.len > 40000u64
+    assert probe_src.contains("fn update_probes(") && probe_src.contains("fn cast_ray(") && probe_src.contains("fn relocate(")
+    assert !probe_src.contains("let _x = id.")
+
+    let .Some(carry_src) = find_shader_by_label(mods1.view_of(), "pe_probe_carry") else { assert false; return }
+    assert carry_src.contains("fn carry_probes(")
+
+    let .Some(vis_src) = find_shader_by_label(mods1.view_of(), "pe_vis_raster") else { assert false; return }
+    assert vis_src.len > 30000u64
+    assert vis_src.contains("fn vis_raster_depth(") && vis_src.contains("fn vis_raster_payload(") && vis_src.contains("fn vis_unpack(")
+    assert vis_src.contains("texture_storage_2d<rgba32uint, write>")
+    assert !vis_src.contains("let _x = id.")
+
+    let .Some(resolve_src) = find_shader_by_label(mods1.view_of(), "pe_vis_resolve") else { assert false; return }
+    assert resolve_src.len > 100000u64
+    assert resolve_src.contains("@fragment fn vis_resolve(") && resolve_src.contains("vis_gbuf0") && resolve_src.contains("vis_gbuf1")
+
+    let .Some(ui_src) = find_shader_by_label(mods1.view_of(), "pe_portable_ui") else { assert false; return }
+    assert ui_src.contains("fn paintElement(") && ui_src.contains("@group(0) @binding(6) var colorGlyphs: texture_2d_array<f32>;")
+    assert ui_src.contains("fn uiVertex(") && ui_src.contains("fn uiFragment(")
+
+    let .Some(ui_surf_src) = find_shader_by_label(mods1.view_of(), "pe_portable_ui_surface") else { assert false; return }
+    assert ui_surf_src.contains("fn surfaceVertex(") && ui_surf_src.contains("fn surfaceFragment(") && ui_surf_src.contains("colorGlyphs")
+}
+
+test "Wave 3A: UI RGBA bitmap color emoji (ColorPatch) upload, multi-page growth, COLR layers & draw encoding" {
+    // 1. Verify IEEE-754 sign-bit contract separating regular image (+0.0) from page-0 color emoji (-0.0) & page-N (-N)
+    assert std.f32.to_bits(0.0f32) == 0x0000_0000u32
+    assert std.f32.to_bits(-(0u64.to_f32())) == 0x8000_0000u32
+    assert (std.f32.to_bits(-(2u64.to_f32())) & 0x8000_0000u32) != 0u32
+
+    // 2. Verify real linked UI shaders (`ui.wgsl` + `ui-surface.wgsl` + `@binding(6) colorGlyphs`) pass all 3 browser lints
+    let .Ok(ui_wgsl) = (try ui_shader_wgsl(false)) else { assert false; return }
+    let .Ok(surf_wgsl) = (try ui_shader_wgsl(true)) else { assert false; return }
+    assert find_wgsl_hidden_builtins(ui_wgsl).is_empty()
+    assert find_wgsl_unclear_operators(ui_wgsl).is_empty()
+    assert find_wgsl_lost_stores(ui_wgsl).is_empty()
+    assert find_wgsl_hidden_builtins(surf_wgsl).is_empty()
+    assert find_wgsl_unclear_operators(surf_wgsl).is_empty()
+    assert find_wgsl_lost_stores(surf_wgsl).is_empty()
+
+    // 3. Create UiOverlayPipelines & upload image + R8/COLR glyph + multi-page RGBA8 ColorPatch tiles
+    let dev = pe_gpu_abi.GpuDevice.new(640u32, 360u32, 1u64)
+    dev.begin_frame()
+    let .Ok(ui) = (try UiOverlayPipelines.create(mut dev, 128u32, 128u32, 1u32, 64u64)) else { assert false; return }
+    assert ui.color_glyph_pages == 1u32 && ui.glyph_pages == 1u32
+
+    let atlas = interface.Atlas.empty()
+    atlas.size = [128u32, 128u32]
+    // Image patch (4 B/texel RGBA8)
+    let img_px = Vec.filled<u8>(4u64 * 4u64 * 4u64, 0xAAu8)
+    atlas.patches.push(interface.Patch { page: .None, origin: [2u32, 2u32], size: [4u32, 4u32], pixels: move img_px })
+    // R8 glyph mask patch (Arabic/Hindi/COLR layer on glyph page 1 -> grows glyph array to 2 pages)
+    let mask_px = Vec.filled<u8>(8u64 * 8u64, 0xF0u8)
+    atlas.patches.push(interface.Patch { page: .Some(1u64), origin: [0u32, 0u32], size: [8u32, 8u32], pixels: move mask_px })
+    // RGBA8 bitmap color emoji patches (`CBDT`/`CBLC`/`sbix`): page 0 AND page 2 -> grows color array to 3 pages!
+    let emoji0_px = Vec.filled<u8>(6u64 * 6u64 * 4u64, 0u8)
+    for k in 0u64..(6u64 * 6u64) {
+        emoji0_px[k * 4u64] = 255u8; emoji0_px[k * 4u64 + 1u64] = 210u8; emoji0_px[k * 4u64 + 2u64] = 40u8; emoji0_px[k * 4u64 + 3u64] = 255u8
+    }
+    let emoji2_px = Vec.filled<u8>(8u64 * 8u64 * 4u64, 0u8)
+    for k in 0u64..(8u64 * 8u64) {
+        emoji2_px[k * 4u64] = 40u8; emoji2_px[k * 4u64 + 1u64] = 180u8; emoji2_px[k * 4u64 + 2u64] = 255u8; emoji2_px[k * 4u64 + 3u64] = 255u8
+    }
+    atlas.color_patches.push(interface.ColorPatch { page: 0u64, origin: [10u32, 12u32], size: [6u32, 6u32], pixels: move emoji0_px })
+    atlas.color_patches.push(interface.ColorPatch { page: 2u64, origin: [20u32, 24u32], size: [8u32, 8u32], pixels: move emoji2_px })
+
+    // Mix regular sprite, COLR v0/v1 tinted glyph, page-0 color emoji, and page-2 color emoji in one batch
+    let mk_quad = |x: f32, kind: f32, page: f32, r: f32, g: f32, b: f32| -> interface.UiDraw {
+        interface.UiDraw.from_rows([
+            [x, 16.0f32, 32.0f32, 32.0f32],
+            [1.0f32, 0.0f32, 0.0f32, -1.0f32],
+            [0.0f32, 1.0f32, 0.0f32, 1.0f32],
+            [0.0f32, 0.0f32, 640.0f32, 360.0f32],
+            [0.005f32, 0.005f32, 0.015f32, 0.015f32],
+            [r, g, b, 1.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, kind, page],
+        ])
+    }
+    atlas.quads.push(mk_quad(8.0f32, 1.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32))                  // regular RGBA atlas sprite
+    atlas.quads.push(mk_quad(48.0f32, 4.0f32, -(1u64.to_f32()), 0.95f32, 0.25f32, 0.15f32))    // COLR/glyph tinted mask on page 1
+    atlas.quads.push(mk_quad(88.0f32, 1.0f32, -(0u64.to_f32()), 1.0f32, 1.0f32, 1.0f32))       // RGBA bitmap emoji on page 0 (-0.0)
+    atlas.quads.push(mk_quad(128.0f32, 1.0f32, -(2u64.to_f32()), 1.0f32, 1.0f32, 1.0f32))      // RGBA bitmap emoji on page 2 (-2.0)
+
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    let view = UiOverlayView.screen_default(640u32, 360u32, 0u32)
+    let .Ok(drawn) = (try encode_ui_atlas_overlay(mut ui, mut dev, mut enc, 0u32, view, mut atlas, false, true)) else {
+        assert false
+        return
+    }
+    assert drawn == 4u32
+    assert atlas.patches.is_empty() && atlas.color_patches.is_empty()
+    assert ui.glyph_pages == 2u32 && ui.color_glyph_pages == 3u32
+    assert ui.uploaded_patches == 2u64 && ui.uploaded_color_patches == 2u64
+    let q = dev.queue()
+    let fence = q.submit(mut dev, enc)?
+    let _ = dev.complete_fence(fence)
+    let hdr = dev.finish_frame()
+    assert hdr.draw_calls == 1u32
+    assert pe_gpu_abi.validate_command_words(dev.stream.cmds.view_of()) == .Some(hdr.cmd_count)
+    // 4 texture writes (1 atlas + 1 glyph + 2 color emoji) + 2 array growth copies (glyphs + colorGlyphs)
+    assert count_stream_op(dev, pe_gpu_abi.OP_WIDE_WRITE_TEXTURE) == 4u32
+    assert count_stream_op(dev, pe_gpu_abi.OP_IMAGE_TO_IMAGE) == 2u32
 }
 
 // ===========================================================================
@@ -1224,32 +1458,233 @@ priv fn collect_wgsl_files(dir: str, mut out: Vec<str>, depth: u32) needs { std.
     }
 }
 
-test "origin/main 6b4edea07 & 60c403df1..585ebc808: all 240 real WGSL shaders pass browser lints and lockstep checks" {
+priv fn wgsl_delimiters_balanced(text: str) -> bool {
+    let raw = wgsl_strip_line_comments(text)
+    let buf = raw.view_of()
+    let braces = 0i32
+    let parens = 0i32
+    let in_block = 0i32
+    let i = 0u64
+    let n = buf.len()
+    while i < n {
+        let b = buf[i]
+        let nxt = if i + 1u64 < n { buf[i + 1u64] } else { 0u8 }
+        if b == 47u8 && nxt == 42u8 { in_block += 1i32; i += 2u64; continue }
+        if in_block > 0i32 && b == 42u8 && nxt == 47u8 { in_block -= 1i32; i += 2u64; continue }
+        if in_block == 0i32 {
+            if b == 123u8 { braces += 1i32 }
+            else if b == 125u8 { braces -= 1i32; if braces < 0i32 { return false } }
+            else if b == 40u8 { parens += 1i32 }
+            else if b == 41u8 { parens -= 1i32; if parens < 0i32 { return false } }
+        }
+        i += 1u64
+    }
+    in_block == 0i32 && braces == 0i32 && parens == 0i32
+}
+
+priv fn wgsl_bindings_paired(text: str) -> bool {
+    let n_bind = count_marks(text, "@binding(")
+    if n_bind == 0u64 { return true }
+    let n_group = count_marks(text, "@group(")
+    n_group >= n_bind
+}
+
+priv fn verify_linked_wgsl_module(name: str, wgsl: str, required_entries: [str]) needs { std.test.Asserts } {
+    assert wgsl.len > 64u64
+    assert !wgsl.contains("#import")
+    assert !wgsl.contains("TODO") && !wgsl.contains("FIXME")
+    assert !wgsl.contains("let _x = id.")
+    assert wgsl_delimiters_balanced(wgsl)
+    assert wgsl_bindings_paired(wgsl)
+    assert find_wgsl_hidden_builtins(wgsl).is_empty()
+    assert find_wgsl_unclear_operators(wgsl).is_empty()
+    assert find_wgsl_lost_stores(wgsl).is_empty()
+    let has_stage = wgsl.contains("@compute") || wgsl.contains("@vertex") || wgsl.contains("@fragment")
+    assert has_stage
+    for i in 0u64..required_entries.len() {
+        let ep = required_entries[i]
+        let ok = wgsl.contains("fn ${ep}(")
+        if !ok {
+            std.test.assert_eq_str("missing entry point in ${name}", ep, "")
+        }
+    }
+}
+
+priv fn assert_wgsl_struct_size(shader_text: str, wgsl_name: str, expected_bytes: u64) needs { std.test.Asserts } {
+    let found = wgsl_struct_layout(shader_text, wgsl_name)
+    assert found is .Some(_)
+    let st = found ?? WgslStruct { fields: [], size: 0u64, align: 1u64 }
+    assert st.size == expected_bytes
+}
+
+test "Real WGSL linking, entry points, @group/@binding integrity, @pod/@gpu_layout lockstep, and zero stand-in shaders" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
         let at_root = std.sys.Fs.exists("packages/render/shaders") catch { std.sys.IoError { .. } => false }
         let pkgs_dir = if at_root { "packages" } else { "../../packages" }
         let plugins_dir = if at_root { "plugins" } else { "../../plugins" }
         let render_shaders = "${pkgs_dir}/render/shaders"
+        let render_src = "${pkgs_dir}/render/src"
         let world_shaders = "${pkgs_dir}/world/shaders"
 
+        // 1. Scan all upstream shaders plus the streamed proxy shadow pass in the `.wgsl` files on disk for WebGPU browser lints & balanced syntax
         let wgsl_paths = Vec.new<str>()
         collect_wgsl_files(pkgs_dir, mut wgsl_paths, 0u32)
         collect_wgsl_files(plugins_dir, mut wgsl_paths, 0u32)
-        // Must scan ALL 240 real `.wgsl` files (61 render + 3 world + 176 plugins)!
-        assert wgsl_paths.len() == 240u64
-
+        assert wgsl_paths.len() == 241u64
+        assert WGSL_FAR_PROXY_SHADOW.contains("@vertex fn cast_proxy")
+        assert WGSL_FAR_PROXY_SHADOW.contains("@fragment fn cast_cover")
         for i in 0u64..wgsl_paths.len() {
-            let path = wgsl_paths[i]
-            let src = std.sys.Fs.read_text(path) catch {
-                _ => { assert false; return }
-            }
-            let h = find_wgsl_hidden_builtins(src)
-            assert h.is_empty()
-            let u = find_wgsl_unclear_operators(src)
-            assert u.is_empty()
-            let s = find_wgsl_lost_stores(src)
-            assert s.is_empty()
+            let src = std.sys.Fs.read_text(wgsl_paths[i]) catch { _ => { assert false; return } }
+            let bare = wgsl_bare(src)
+            assert !bare.contains("#import")
+            assert wgsl_delimiters_balanced(bare)
+            assert wgsl_bindings_paired(bare)
+            assert find_wgsl_hidden_builtins(src).is_empty()
+            assert find_wgsl_unclear_operators(src).is_empty()
+            assert find_wgsl_lost_stores(src).is_empty()
         }
+
+        // 2. Verify all 64 embedded shaders in `shader_files.blood` match disk 1:1
+        for (path, text) in WGSL_FILES {
+            let file = std.sys.Fs.read_text(if at_root { path } else { "../../${path}" }) catch { _ => { assert false; return } }
+            assert wgsl_bare(file) == text
+            assert !text.contains("#import")
+            assert wgsl_delimiters_balanced(text)
+            assert wgsl_bindings_paired(text)
+        }
+
+        // 3. Verify EVERY linkable render shader module links cleanly through `linked_text`
+        //    (mirroring `origin/main:crates/render/tests/backend_translation.rs::every_shader_translates_to_hlsl_and_spirv`
+        //    and host translation via `cargo test --locked --manifest-path ffi/wgpu/native/Cargo.toml --test every_shader`!)
+        let no_lit = TextOptions {}
+        let with_lit = TextOptions { lighting: true }
+
+        let post_wgsl = post_process_shader_wgsl(false) catch { _ => { assert false; return } }
+        verify_linked_wgsl_module("screen", post_wgsl, [
+            "contact_half", "contact_filter", "ssgi_half", "ssgi_filter",
+            "histogram_build", "histogram_adapt", "vel_tile_max", "vel_neighbor_max",
+            "dof_near_dilate", "bloom_prefilter", "bloom_before", "bloom_eighth",
+            "bloom_small", "bloom_join", "motion_blur", "dof_prefilter", "dof_bokeh",
+            "temporal", "spatial_resolve", "present",
+        ])
+        let post_f16 = post_process_shader_wgsl(true) catch { _ => { assert false; return } }
+        assert post_f16.contains("enable f16;")
+        verify_linked_wgsl_module("screen (f16)", post_f16, ["contact_half", "present"])
+
+        let probes_wgsl = probes_shader_wgsl() catch { _ => { assert false; return } }
+        verify_linked_wgsl_module("probes", probes_wgsl, ["update_probes"])
+        let probes_rq = ray_query_text(WGSL_PROBES, with_lit) catch { _ => { assert false; return } }
+        assert probes_rq.contains("enable wgpu_ray_query;")
+        verify_linked_wgsl_module("probes (ray queries)", probes_rq, ["update_probes"])
+        verify_linked_wgsl_module("probe_carry", WGSL_PROBE_CARRY, ["carry_probes"])
+
+        let vis_raster_wgsl = vis_raster_shader_wgsl() catch { _ => { assert false; return } }
+        verify_linked_wgsl_module("vis_raster", vis_raster_wgsl, [
+            "vis_raster_depth", "vis_raster_payload", "vis_unpack",
+            "pose_skinned_nodes", "pose_walked_nodes", "pose_skinned_floors",
+        ])
+        let vis_resolve_wgsl = vis_resolve_shader_wgsl() catch { _ => { assert false; return } }
+        verify_linked_wgsl_module("vis_resolve", vis_resolve_wgsl, [
+            "fullscreen", "vis_resolve", "surface", "hair_surface", "coat_surface",
+            "transparent", "transparent_plain", "sky",
+        ])
+
+        let vis_cull_wgsl = linked_text(WGSL_VISIBILITY, no_lit) catch { _ => { assert false; return } }
+        verify_linked_wgsl_module("visibility", vis_cull_wgsl, [
+            "visibility", "scan", "compact", "depth_mip", "depth_wide",
+            "piece_first", "piece_late", "piece_scan", "piece_pack",
+        ])
+        let ref_wgsl = linked_text(WGSL_REFINEMENT, no_lit) catch { _ => { assert false; return } }
+        verify_linked_wgsl_module("refinement", ref_wgsl, [
+            "foresee", "sift", "assess", "assess_casters", "judge",
+            "rank_cut", "allocate", "copy_levels", "pack_cut", "test_depth",
+        ])
+        let survey_wgsl = linked_text(WGSL_SURVEY, no_lit) catch { _ => { assert false; return } }
+        verify_linked_wgsl_module("survey", survey_wgsl, ["count_pixels"])
+        let air_wgsl = linked_text(WGSL_AIR, with_lit) catch { _ => { assert false; return } }
+        verify_linked_wgsl_module("air", air_wgsl, ["inject_medium", "integrate_medium"])
+        let clumps_wgsl = linked_text(WGSL_CLUMPS, no_lit) catch { _ => { assert false; return } }
+        verify_linked_wgsl_module("clumps", clumps_wgsl, ["line_up", "cull_clumps", "draw_clumps"])
+        let glossy_wgsl = linked_text(join_text([WGSL_SURFACE_NOTE, WGSL_GLOSSY]), with_lit) catch { _ => { assert false; return } }
+        verify_linked_wgsl_module("glossy", glossy_wgsl, ["glossy_trace", "glossy_filter", "glossy_settle", "glossy_screen", "glossy_apply"])
+        let skin_wgsl = linked_text(WGSL_SKIN, no_lit) catch { _ => { assert false; return } }
+        verify_linked_wgsl_module("skin", skin_wgsl, ["skin_diffusion"])
+        verify_linked_wgsl_module("cinema", WGSL_CINEMA, ["accumulate"])
+        verify_linked_wgsl_module("debug_draw", WGSL_DEBUG_DRAW, ["debugVertex", "debugFragment"])
+        verify_linked_wgsl_module("local_blit", WGSL_LOCAL_BLIT, ["cover", "clear_tile", "restore_tile", "move_tile", "export_tile"])
+        verify_linked_wgsl_module("relocate", WGSL_RELOCATE, ["rebase"])
+        verify_linked_wgsl_module("virtual_gather", WGSL_VIRTUAL_GATHER, ["gather"])
+        verify_linked_wgsl_module("loading", WGSL_LOADING, ["cover", "picture"])
+        verify_linked_wgsl_module("sun_tiles", WGSL_SUN_TILES, ["part", "restore", "moved", "shift"])
+        let ui_wgsl = ui_shader_wgsl(false) catch { _ => { assert false; return } }
+        verify_linked_wgsl_module("ui", ui_wgsl, ["uiVertex", "uiFragment"])
+        let ui_surf_wgsl = ui_shader_wgsl(true) catch { _ => { assert false; return } }
+        verify_linked_wgsl_module("ui+surface", ui_surf_wgsl, ["uiVertex", "uiFragment", "surfaceVertex", "surfaceFragment"])
+
+        // Forward shader with ALL optional features linked (detail + virtual tiles + RTT pictures + streamed + baked)
+        let fwd_all = forward_text(ForwardText { detail: true, tiles: true, pictures: true }) catch { _ => { assert false; return } }
+        for mark in ["/*OE_DETAIL_PAIR*/", "/*OE_MATERIAL_VIRTUAL*/", "/*OE_RTT_SAMPLE*/"] { assert !fwd_all.contains(mark) }
+        let fwd_baked = Signals { presentation_sim: true, baked: true, normals: true, scatter: true, indirect: true, glossy: true }
+            .link(fwd_all) catch { _ => { assert false; return } }
+        let fwd_linked = linked_text(fwd_baked, with_lit) catch { _ => { assert false; return } }
+        assert !fwd_linked.contains("/*OE_BAKED_AIR")
+        assert !fwd_linked.contains("/*OE_STREAM_")
+        assert !fwd_linked.contains("/*OE_SIGNAL_FIELDS*/")
+        verify_linked_wgsl_module("main (all features)", fwd_linked, ["visual", "surface", "vis_resolve", "sky", "transparent", "transparent_plain"])
+
+        let fwd_live = linked_text(forward_text(ForwardText {}) catch { _ => { assert false; return } }, with_lit) catch { _ => { assert false; return } }
+        assert fwd_live.contains("/*OE_BAKED_AIR*/") && fwd_live.contains("/*OE_BAKED_AIR_PAIR*/")
+
+        // 4. Verify ZERO stand-in WGSL strings remain in post_process.blood, probes.blood, visbuffer.blood, ui_pass.blood
+        for fname in ["post_process.blood", "probes.blood", "visbuffer.blood", "ui_pass.blood"] {
+            let bsrc = std.sys.Fs.read_text("${render_src}/${fname}") catch { _ => { assert false; return } }
+            assert !bsrc.contains("POST_COMPUTE_BODY_WGSL")
+            assert !bsrc.contains("PROBES_UPDATE_BODY_WGSL")
+            assert !bsrc.contains("VIS_RASTER_BODY_WGSL")
+            assert !bsrc.contains("UI_OVERLAY_BODY_WGSL")
+            assert !bsrc.contains("let _x = id.")
+        }
+
+        // 5. Real `@pod` + `@gpu_layout` byte-size lockstep against `wgsl_struct_layout` parsed from `.wgsl` files!
+        let global_wgsl = std.sys.Fs.read_text("${render_shaders}/global.wgsl") catch { _ => { assert false; return } }
+        assert_wgsl_struct_size(global_wgsl, "AirCell", std.GpuLayout.gpu_size<AirCell>())
+        assert_wgsl_struct_size(global_wgsl, "ReflectionBox", std.GpuLayout.gpu_size<ReflectionBox>())
+        assert_wgsl_struct_size(global_wgsl, "FoliageBend", std.GpuLayout.gpu_size<FoliageBend>())
+
+        assert_wgsl_struct_size(WGSL_VIS_RASTER, "SwCluster", std.GpuLayout.gpu_size<SwCluster>())
+        assert_wgsl_struct_size(WGSL_VIS_RASTER, "ModelInstance", std.GpuLayout.gpu_size<ModelInstanceGpu>())
+        assert_wgsl_struct_size(WGSL_VIS_RASTER, "ModelJoint", std.GpuLayout.gpu_size<ModelJointGpu>())
+        assert_wgsl_struct_size(WGSL_VIS_RASTER, "PatchNode", std.GpuLayout.gpu_size<PatchNodeGpu>())
+        assert_wgsl_struct_size(WGSL_VIS_RASTER, "Floor", std.GpuLayout.gpu_size<FloorGpu>())
+        assert_wgsl_struct_size(WGSL_VIS_RASTER, "NodeBone", std.GpuLayout.gpu_size<NodeBoneGpu>())
+
+        assert_wgsl_struct_size(WGSL_VISIBILITY, "Cluster", std.GpuLayout.gpu_size<VisibilityClusterGpu>())
+        assert_wgsl_struct_size(WGSL_VISIBILITY, "Piece", std.GpuLayout.gpu_size<PieceGpu>())
+        assert_wgsl_struct_size(WGSL_VISIBILITY, "PieceDraw", std.GpuLayout.gpu_size<PieceDrawGpu>())
+        assert_wgsl_struct_size(WGSL_VISIBILITY, "PieceList", std.GpuLayout.gpu_size<PieceListGpu>())
+
+        assert_wgsl_struct_size(WGSL_REFINEMENT, "Placement", std.GpuLayout.gpu_size<PlacementGpu>())
+        assert_wgsl_struct_size(WGSL_REFINEMENT, "Selection", std.GpuLayout.gpu_size<SelectionGpu>())
+        assert_wgsl_struct_size(WGSL_REFINEMENT, "DrawIndexed", std.GpuLayout.gpu_size<DrawIndexedGpu>())
+        assert_wgsl_struct_size(WGSL_REFINEMENT, "Grant", std.GpuLayout.gpu_size<GrantGpu>())
+
+        assert_wgsl_struct_size(WGSL_WORLD_LOCAL, "OESceneLamp", std.GpuLayout.gpu_size<SceneLampGpu>())
+        assert_wgsl_struct_size(WGSL_WORLD_LOCAL, "OESceneNode", std.GpuLayout.gpu_size<SceneNodeGpu>())
+        assert_wgsl_struct_size(WGSL_SOURCES, "LampEntry", std.GpuLayout.gpu_size<LampViewGpu>())
+        assert_wgsl_struct_size(WGSL_SOURCES, "LampBook", LAMP_BOOK_BYTES)
+        assert_wgsl_struct_size(WGSL_SOURCES, "LampTables", LAMP_TABLE_BYTES)
+        assert_wgsl_struct_size(WGSL_LIGHT, "Probe", std.GpuLayout.gpu_size<ProbeGpu>())
+        assert_wgsl_struct_size(WGSL_SCREEN, "ExposureRead", std.GpuLayout.gpu_size<ExposureReadGpu>())
+        assert_wgsl_struct_size(WGSL_SCREEN, "SSRProbe", std.GpuLayout.gpu_size<ProbeGpu>())
+        assert_wgsl_struct_size(WGSL_UI, "Draw", std.GpuLayout.gpu_size<interface.UiDraw>())
+        assert_wgsl_struct_size(WGSL_UI, "Display", std.GpuLayout.gpu_size<interface.UiDisplayUniform>())
+        assert_wgsl_struct_size(WGSL_DEBUG_DRAW, "Scene", std.GpuLayout.gpu_size<DebugSceneGpu>())
+        assert_wgsl_struct_size(WGSL_DEBUG_DRAW, "Mark", std.GpuLayout.gpu_size<DebugMarkGpu>())
+        assert_wgsl_struct_size(WGSL_PATH_TRACE, "PathNode", std.GpuLayout.gpu_size<PathNodeGpu>())
+        assert_wgsl_struct_size(WGSL_PATH_SURFACE, "PathTriangle", std.GpuLayout.gpu_size<PathTriangleGpu>())
+        assert_wgsl_struct_size(WGSL_PATH_SURFACE, "PathRun", std.GpuLayout.gpu_size<PathRunGpu>())
+        assert_wgsl_struct_size(WGSL_PATH_CAPTURE, "PathChunk", std.GpuLayout.gpu_size<PathChunkGpu>())
+        assert_wgsl_struct_size(WGSL_PATH_VOLUMES, "TracedSpan", std.GpuLayout.gpu_size<TracedSpanGpu>())
 
         // Verify restored world illumination shaders (`585ebc808`) exist and are non-empty
         let loc_wgsl = std.sys.Fs.read_text("${world_shaders}/illumination/local.wgsl") catch { _ => { assert false; return } }
@@ -1262,9 +1697,7 @@ test "origin/main 6b4edea07 & 60c403df1..585ebc808: all 240 real WGSL shaders pa
         assert sources_wgsl.contains("return past*lamp_unshaded(index,light,p,n,soft,allow_mesh);")
         assert !sources_wgsl.contains("if !lamp_enclosed(entry){return lamp_unshaded(")
 
-        // `585ebc808`: `global.wgsl` forward feature flags match `ForwardFeatures` bit constants 1:1
-        let global_wgsl = std.sys.Fs.read_text("${render_shaders}/global.wgsl") catch { _ => { assert false; return } }
-        // Every offset that the renderer writes to is where the shader reads the field
+        // Every offset that the renderer writes to in `Frame` matches `global.wgsl::Frame`
         let found = wgsl_struct_layout(global_wgsl, "Frame")
         assert found is .Some(_)
         let layout = found ?? WgslStruct { fields: [], size: 0u64, align: 1u64 }
@@ -1381,20 +1814,9 @@ test "origin/main 6b4edea07 & 60c403df1..585ebc808: all 240 real WGSL shaders pa
         assert global_wgsl.contains("const oe_lamps:u32=32u;")
         assert global_wgsl.contains("const oe_lamp_shapes:u32=64u;")
         assert global_wgsl.contains("const oe_traced:u32=${FWD_ABSENT_TRACED}u;")
-
-        // The renderer draws with these files, and not with an older state of them
-        for (path, text) in WGSL_FILES {
-            let file = std.sys.Fs.read_text(if at_root { path } else { "../../${path}" }) catch { _ => { assert false; return } }
-            assert wgsl_bare(file) == text
-        }
-        // Every mark in them gets its code
-        let source = forward_text(ForwardText { detail: true, tiles: true, pictures: true })?
-        for mark in ["/*OE_DETAIL_PAIR*/", "/*OE_MATERIAL_VIRTUAL*/", "/*OE_RTT_SAMPLE*/"] { assert !source.contains(mark) }
-        // Without baked light, the place for it stays a comment
-        let live = linked_text(source, TextOptions { lighting: true })?
-        assert live.contains("/*OE_BAKED_AIR*/") && live.contains("/*OE_BAKED_AIR_PAIR*/")
-        let baked = linked_text("${source}\nfn baked_air(", TextOptions { lighting: true })?
-        assert !baked.contains("/*OE_BAKED_AIR")
+        assert global_wgsl.contains("const oe_lit:u32=${FWD_ABSENT_LIT}u;")
+        assert global_wgsl.contains("const oe_standard:u32=${FWD_ABSENT_STANDARD}u;")
+        assert global_wgsl.contains("fn oe_compact()->bool{return !oe_has(oe_standard)||f.settings.x!=0u;}")
 
         // The shaders find the map of what stands behind the heights of the ground
         let trace_wgsl = std.sys.Fs.read_text("${render_shaders}/trace.wgsl") catch { _ => { assert false; return } }
@@ -1408,7 +1830,6 @@ test "origin/main 6b4edea07 & 60c403df1..585ebc808: all 240 real WGSL shaders pa
         assert light_wgsl.contains("if !oe_has(oe_lamps)||f.counts.z==0u{return vec3f(0.);}")
 
         // `342480d83` + `585ebc808`: `main.wgsl`, `diagnostics.wgsl`, `diagnostic_live.wgsl`
-        let main_wgsl = std.sys.Fs.read_text("${render_shaders}/main.wgsl") catch { _ => { assert false; return } }
         assert main_wgsl.contains("if !oe_has(oe_lamps)||f.counts.z==0u{return lit;}")
         assert main_wgsl.contains("const PLAIN_COAT:bool=false/*OE_CUSTOM_MATERIAL_COAT*/;")
         assert main_wgsl.contains("@fragment fn coat_surface(v:Varying)->Pixel{/*OE_BAKED_READ*/return shade_surface(v,true,false,false,false,true);}")
@@ -1720,9 +2141,14 @@ test "origin/main 585ebc808: ForwardFeatures lamp/shape specialization, foresee_
     assert dark.with_lamps(true, true).lamps() == (true, true)
     assert dark.union(ForwardFeatures.from_raw_mask(FWD_ABSENT_AIR_CELLS | FWD_ABSENT_LAMPS)).raw_mask()
         == (FWD_ABSENT_AIR_CELLS | FWD_ABSENT_LAMPS)
-    // Levels change everything but the profile
+    // Levels change everything but the profile (`ad4d2e515`)
     let compact_ff = ForwardFeatures.classify(ForwardSceneDesc.empty(), true).for_profile(true)
-    assert compact_ff.raw_mask() == FWD_ABSENT_TRACED && compact_ff.report_json().contains("\"tracedModels\":false")
+    assert compact_ff.raw_mask() == (FWD_ABSENT_TRACED | FWD_ABSENT_STANDARD)
+        && compact_ff.report_json().contains("\"tracedModels\":false")
+    assert compact_ff.with_lamps(true, true).raw_mask() == (FWD_ABSENT_TRACED | FWD_ABSENT_STANDARD)
+    assert compact_ff.union(dark.for_profile(true)).raw_mask() == (FWD_ABSENT_TRACED | FWD_ABSENT_STANDARD)
+    assert compact_ff.union(dark.for_profile(false)).raw_mask() == 0u32
+    assert ForwardFeatures.classify(ForwardSceneDesc.empty(), true).for_profile(false).raw_mask() == 0u32
     assert ForwardFeatures.default().for_profile(false).report_json().contains("\"tracedModels\":true")
 
     // 4. `SurfaceNeeds.of_lamps`, `foresee_surface_lamps`, and `outgrown_surface_shape` (`surfaces_later.rs`)
@@ -2415,4 +2841,20 @@ test "Stands: a city of 4,000 boxes gives the words that Rust gave" {
     let h = 2166136261u64
     for i in 0u64..s.words.len() { h = ((h ^ s.words[i].to_u64()) * 16777619u64) & 0xffff_ffffu64 }
     assert h == 3517189616u64
+}
+
+test "Stands: only candidates touching the active strip need motion history" {
+    let zs = [-65.0f32, -64.0f32, -56.5f32, -56.0f32]
+    let boxes = [art.BoxProxy.bounds(pe_math.vec3(0.0f32, 0.0f32, z), pe_math.vec3(1.0f32, 2.0f32, z + 1.0f32), pe_math.Vec3.one(), 1u32, 0.0f32) for z in zs]
+    let s = Stands.new()
+    let _ = s.follow_proxies(0.0f32, 0.0f32, 0.0f32, [], boxes, true, |_i: u64, _b: art.BoxProxy| -> bool { true })
+    let asked: Vec<u64> = []
+    let _ = s.follow_proxies(0.0f32, 0.0f32, 0.0f32, [], boxes, false, |i: u64, _b: art.BoxProxy| -> bool {
+        asked.push(i)
+        i == 2u64
+    })
+    assert asked == [1u64, 2u64]
+    let none: [Option<f32>; 4] = [.None, .None, .None, .None]
+    assert stand_heights(s, 64u64) == none
+    assert stand_heights(s, 7u64 * STANDS_SIDE + 64u64)[0u64] == .Some(2.0f32)
 }

@@ -1,0 +1,174 @@
+/// UV strain, seam-aware drift, rest pivots, and the share of skin weight
+/// that changed joints at corresponding places.
+namespace pe_modeler
+
+priv fn compare_short(x:f64)->f64 {
+    if !std.f64.is_finite(x) || std.f64.abs(x)<1.0e-9 {return 0.0}
+    let scale=pe_math.libm_pow(10.0,5.0-std.f64.floor(std.f64.log10(std.f64.abs(x))))
+    kernel.round(x*scale)/scale
+}
+priv fn compare_vec(p:DVec3)->[f64;3] {
+    let place=|x:f64|->f64 {kernel.round(x*1.0e4)/1.0e4+0.0}
+    [place(p.x),place(p.y),place(p.z)]
+}
+priv fn compare_sort(mut data:Vec<f64>) {
+    data.sort_by(|a:f64,b:f64|->Ordering {if a<b {.Less} else if a>b {.Greater} else {.Equal}})
+}
+priv fn compare_quantile(sorted:[f64],at:f64)->f64 {
+    if sorted.len()==0 {0.0} else {sorted[std.num.min((sorted.len().to_f64()*at).to_u64(),sorted.len()-1)]}
+}
+
+priv fn compare_drift(high:MeshSet,low:MeshSet,a:kernel.Bounds,b:kernel.Bounds)->str {
+    let pivot=0.0
+    let part=""
+    let gone=Vec.new<str>()
+    let named=false
+    for p in high.pieces {
+        let found=false
+        for q in low.pieces {
+            if p.name!=q.name {continue}
+            let d=(p.pivot-q.pivot).length()
+            if d>pivot+1.0e-9 {pivot=d;part=p.name.clone()}
+            named=true
+            found=true
+            break
+        }
+        if !found && !gone.contains(p.name) {gone.push(p.name.clone())}
+    }
+    let row=Fields.new()
+    row.put("min",compare_vec(b.min-a.min))
+    row.put("max",compare_vec(b.max-a.max))
+    row.put("pivot",compare_short(pivot))
+    if !part.is_empty() {row.put("part",part)}
+    if named && !gone.is_empty() {row.put("gone",gone)}
+    row.text()
+}
+
+priv fn compare_skinned(set:MeshSet)->bool {
+    for p in set.pieces {if p.skin is .Some(_) && !p.weights.is_empty() {return true}}
+    false
+}
+
+priv fn compare_weights(high:MeshSet,a:CompareGround,low:MeshSet,b:CompareGround,pairs:[ComparePair])->Option<f64> {
+    if !compare_skinned(high) || !compare_skinned(low) {return .None}
+    let changed=0.0
+    for p in pairs {
+        let bone=[0u16;24]
+        let delta=[0.0f64;24]
+        let used=0u64
+        let add=|set:MeshSet,g:CompareGround,s:CompareSpot,sign:f64| {
+            let face=g.faces[s.face]
+            let piece=set.pieces[face.piece]
+            if piece.skin is .None || piece.weights.is_empty() || piece.joints.is_empty() {return}
+            for i in 0..3 {
+                let j=face.tri[i].to_u64()
+                for k in 0..4 {
+                    let w=piece.weights[j][k]
+                    if w==0 {continue}
+                    let key=piece.joints[j][k]
+                    let index=for n in 0..used {if bone[n]==key {break n}} else {used}
+                    if index==used {bone[index]=key;used+=1}
+                    delta[index]+=sign*s.w[i]*w.to_f64()/255.0
+                }
+            }
+        }
+        add(high,a,p.from,1.0)
+        add(low,b,p.to,-1.0)
+        for k in 0..used {changed+=std.f64.abs(delta[k])}
+    }
+    .Some(compare_short(changed*0.5/std.num.max(1u64,pairs.len()).to_f64()))
+}
+
+priv fn compare_has_uv(set:MeshSet)->bool {
+    for p in set.pieces {for uv in p.uvs {if uv[0]!=0.0f32 || uv[1]!=0.0f32 {return true}}}
+    false
+}
+
+priv fn compare_uv(p:MeshPiece,i:u32)->DVec2 {
+    if i.to_u64()>=p.uvs.len() {return DVec2.ZERO}
+    let v=p.uvs[i.to_u64()]
+    DVec2.new(v[0].to_f64(),v[1].to_f64())
+}
+
+priv fn compare_layout(set:MeshSet,g:CompareGround)->(str,f64) {
+    let area=0.0
+    let flat=0.0
+    let pull=0.0
+    let collapsed=0.0
+    let mirrored=0.0
+    let sorted=Vec.new<(f64,f64)>()
+    for i in 0..g.faces.len() {
+        let face=g.faces[i]
+        let p=set.pieces[face.piece]
+        let c=g.body.corners(i.to_u32())
+        let x=c[1]-c[0]
+        let y=c[2]-c[0]
+        let size=DVec3.cross(x,y).length()*0.5
+        if size<1.0e-14 {continue}
+        area+=size
+        let uv=compare_uv(p,face.tri[0])
+        let s=compare_uv(p,face.tri[1])-uv
+        let t=compare_uv(p,face.tri[2])-uv
+        let det=s.x*t.y-s.y*t.x
+        if std.f64.abs(det)<1.0e-14 {collapsed+=size;continue}
+        let u=(x*t.y-y*s.y)/det
+        let v=(y*s.x-x*t.x)/det
+        pull+=(u.length_squared()+v.length_squared())*0.5*size
+        flat+=std.f64.abs(det)*0.5
+        if det>0.0 {mirrored+=size}
+        sorted.push((std.f64.sqrt(std.f64.abs(det)*0.5/size),size))
+    }
+    sorted.sort_by(|a:(f64,f64),b:(f64,f64)|->Ordering {if a.0<b.0 {.Less} else if a.0>b.0 {.Greater} else {.Equal}})
+    let used=area-collapsed
+    let at=|share:f64|->f64 {
+        let total=0.0
+        for row in sorted {total+=row.1;if total>=used*share {return row.0}}
+        0.0
+    }
+    let density=if used>0.0 {std.f64.sqrt(flat/used)} else {0.0}
+    let out=Fields.new()
+    out.put("stretch",if used>0.0 {compare_short(std.f64.sqrt(pull/used)*density)} else {0.0})
+    out.put("density",compare_short(density))
+    out.put("spread",compare_short(at(0.9)/kernel.max(at(0.1),1.0e-12)))
+    out.put("mirrored",compare_short(mirrored/kernel.max(area,1.0e-14)))
+    out.put("collapsed",compare_short(collapsed/kernel.max(area,1.0e-14)))
+    (out.text(),density)
+}
+
+priv fn compare_at_uv(set:MeshSet,g:CompareGround,s:CompareSpot)->Vec2 {
+    let face=g.faces[s.face]
+    let piece=set.pieces[face.piece]
+    let coord=Vec2.ZERO
+    if !piece.uvs.is_empty() {
+        for k in 0..3 {
+            let v=piece.uvs[face.tri[k].to_u64()]
+            coord=coord+Vec2.new(v[0],v[1])*s.w[k].to_f32()
+        }
+    }
+    coord
+}
+
+priv fn compare_textures(high:MeshSet,a:CompareGround,low:MeshSet,b:CompareGround,pairs:[ComparePair])->(str,f64) {
+    if !compare_has_uv(high) {return ("",0.0)}
+    let (layout,density)=compare_layout(high,a)
+    let row=Fields.new()
+    row.put("set","uv")
+    row.raw("high",layout)
+    let slide=0.0
+    if compare_has_uv(low) {
+        let (other,_)=compare_layout(low,b)
+        row.raw("low",other)
+        let distance=[(compare_at_uv(high,a,p.from)-compare_at_uv(low,b,p.to)).length().to_f64() for p in pairs]
+        compare_sort(mut distance)
+        let median=compare_quantile(distance,0.5)
+        if median<0.03 {
+            let shift=Fields.new()
+            slide=median/kernel.max(density,1.0e-9)
+            shift.put("median",compare_short(median))
+            shift.put("p75",compare_short(compare_quantile(distance,0.75)))
+            shift.put("metres",compare_short(slide))
+            row.raw("shift",shift.text())
+        }
+    }
+    ("[${row.text()}]",slide)
+}

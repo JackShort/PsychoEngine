@@ -1,0 +1,117 @@
+/// Borders of a Voronoi cell. Clip in double precision, then recover
+/// every shared corner from its sorted four site ids in the same order.
+namespace pe_destruction
+
+struct WFace {
+    beside: Vec<u32>
+    places: Vec<pe_math.Vec3>
+    corners: Vec<pe_math.Vec3>
+}
+
+fn WFace.normal(f: WFace) -> pe_math.Vec3 {
+    let o = f.corners[0]
+    let v = pe_math.Vec3.zero()
+    for k in 1u64..f.corners.len() {
+        v = v.add(f.corners[k-1u64].sub(o).cross(f.corners[k].sub(o)))
+    }
+    v.normalize_or_zero()
+}
+
+fn WCells.along(c: WCells, face: WFace, side: u64, p: pe_math.Vec3) -> f32 {
+    let a = face.places[(side + face.places.len()-1u64)%face.places.len()]
+    c.bend(p).sub(a).dot(face.places[side].sub(a).normalize_or_zero())
+}
+
+fn WCells.corner(f: WCells, ids: [u32; 4]) -> Option<pe_math.Vec3> {
+    let sites = ids
+    for i in 1u64..4u64 {
+        let j = i
+        let x = sites[i]
+        while j > 0u64 && sites[j-1u64] > x {
+            sites[j] = sites[j-1u64]
+            j -= 1u64
+        }
+        sites[j] = x
+    }
+    let o = f.sites[sites[0].to_u64()].as_dvec3()
+    let a = f.sites[sites[1].to_u64()].as_dvec3().sub(o)
+    let b = f.sites[sites[2].to_u64()].as_dvec3().sub(o)
+    let c = f.sites[sites[3].to_u64()].as_dvec3().sub(o)
+    let m = pe_math.DMat3.from_cols(a,b,c).transpose()
+    if std.f64.abs(m.determinant()) <= 1.0e-9f64 { return .None }
+    let half = pe_math.DVec3.new(a.length_squared(),b.length_squared(),c.length_squared()).scale(0.5f64)
+    .Some(o.add(world.dmat3_inverse(m).mul_vec3(half)).as_vec3())
+}
+
+@derive(Copy)
+struct WPlace { p: pe_math.DVec3, beyond: u32 }
+
+fn wr_clip_bisector(c: WCells, mut ring: Vec<WPlace>, mut scratch: Vec<WPlace>, a: u32, b: u32, id: u32) {
+    if id == a || id == b || ring.len() < 3u64 { return }
+    let sa = c.sites[a.to_u64()].as_dvec3()
+    let sc = c.sites[id.to_u64()].as_dvec3()
+    scratch.clear()
+    let outside = false
+    for k in 0u64..ring.len() {
+        let left = ring[k]
+        let right = ring[(k+1u64)%ring.len()]
+        let p = left.p
+        let q = right.p
+        let f = p.sub(sa).length_squared() - p.sub(sc).length_squared()
+        let g = q.sub(sa).length_squared() - q.sub(sc).length_squared()
+        if f <= 0.0f64 { scratch.push(left) } else { outside = true }
+        if (f <= 0.0f64) != (g <= 0.0f64) {
+            let at = p.add(q.sub(p).scale(f / (f-g)))
+            scratch.push(WPlace { p: at, beyond: if f <= 0.0f64 { id } else { left.beyond } })
+        }
+    }
+    if outside { std.mem.swap(mut ring,mut scratch) }
+}
+
+fn WCells.face(c: WCells, a: u32, b: u32) -> Option<WFace> {
+    let sa = c.sites[a.to_u64()].as_dvec3()
+    let sb = c.sites[b.to_u64()].as_dvec3()
+    let n = sb.sub(sa).normalize_or_zero()
+    if n == pe_math.DVec3.zero() { return .None }
+    let middle = sa.add(sb).scale(0.5f64)
+    let sign = if std.f64.to_bits(n.z) >> 63u64 == 1u64 { -1.0f64 } else { 1.0f64 }
+    let factor = -1.0f64 / (sign+n.z)
+    let u = pe_math.DVec3.new(n.x*n.y*factor,sign+n.y*n.y*factor,-n.y)
+    let v = n.cross(u)
+    let far = 2.0f64 * std.f64.max(c.count.x.to_f64(),std.f64.max(c.count.y.to_f64(),c.count.z.to_f64())) + 8.0f64
+    let ring = Vec.with_capacity<WPlace>(16u64)
+    let scratch = Vec.with_capacity<WPlace>(16u64)
+    for xy in [[-1.0f64,-1.0f64],[1.0f64,-1.0f64],[1.0f64,1.0f64],[-1.0f64,1.0f64]] {
+        let p = middle.add(u.scale(xy[0]).add(v.scale(xy[1])).scale(far))
+        ring.push(WPlace { p, beyond: WR_NONE })
+    }
+    if c.buckets.len() != 0u64 {
+        for i in 0u64..c.sites.len() {
+            wr_clip_bisector(c,mut ring,mut scratch,a,b,i.to_u32())
+            if ring.len() < 3u64 { return .None }
+        }
+    } else {
+        let h = WGridKey { x: std.f64.floor(middle.x).to_i32(), y: std.f64.floor(middle.y).to_i32(), z: std.f64.floor(middle.z).to_i32() }
+        for z in wr_low(h.z,3i32)..wr_high(h.z,3i32,c.count.z) {
+            for y in wr_low(h.y,3i32)..wr_high(h.y,3i32,c.count.y) {
+                for x in wr_low(h.x,3i32)..wr_high(h.x,3i32,c.count.x) {
+                    let id = c.count.offset(WGridKey { x,y,z }).to_u32()
+                    wr_clip_bisector(c,mut ring,mut scratch,a,b,id)
+                    if ring.len() < 3u64 { return .None }
+                }
+            }
+        }
+    }
+    let face = WFace { beside: [], places: [], corners: [] }
+    for k in 0u64..ring.len() {
+        let i = (k+1u64)%ring.len()
+        let x = ring[k].beyond
+        let y = ring[i].beyond
+        let q = ring[i].p.as_vec3()
+        if x != WR_NONE && y != WR_NONE && x != y { q = c.corner([a,b,x,y]) ?? q }
+        face.beside.push(x)
+        face.places.push(q)
+        face.corners.push(c.unbend(q))
+    }
+    .Some(move face)
+}

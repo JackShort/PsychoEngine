@@ -1,8 +1,181 @@
 /// `asset.import`: a file beneath `assets/` becomes an asset of the project. The project keeps its bytes
 /// under their digest, so the file itself may change or go away afterwards.
+///
+/// Zero-plugin-dep model cooking seam (`AssetCooker` service & closure callback):
+/// `packages/engine` NEVER depends on `plugins/*`. The host binary (`targets/pe`) binds
+/// `pe_importers.import_model_asset` into `AssetCooker`, while pre-cooked `VMD1` `.model` files
+/// pass directly through `art.ModelFile.read` with zero plugin dependency.
 namespace engine
 
+// ---------------------------------------------------------------------------
+// Zero-Plugin-Dep Model Cook Seam (`AssetCooker`)
+// ---------------------------------------------------------------------------
+
+/// Result of cooking a raw 3D model source (`glb`/`gltf`/`fbx`/`obj`/`usd`/`usda`/`usdc`/`usdz`/`zip`)
+/// into PsychoEngine's canonical `VMD1` binary bundle (`art.ModelFile`).
+pub struct CookedModelAsset {
+    pub vmd1_bytes: Vec<u8>
+    pub digest: str
+    pub report_json: str
+}
+
+/// Service seam for cooking raw 3D model files without adding any `plugins/*` dependency to `packages/engine`.
+/// Host binaries (`targets/pe`) provide a layer delegating `cook_model` to `pe_importers.import_model_asset`.
+pub service AssetCooker {
+    fn cook_model(file: str, raw: [u8], settings_json: str) -> Result<CookedModelAsset, EngineFault>
+}
+
+/// Default no-plugin layer: refuses raw 3D model sources while pre-cooked `VMD1` `.model` files still import.
+pub layer AssetCooker.None: AssetCooker {
+    fn cook_model(file: str, _raw: [u8], _settings_json: str) -> Result<CookedModelAsset, EngineFault> {
+        .Err(EngineFault.new(
+            "not_ported",
+            "model importer not bound for '${file}'; bind AssetCooker (e.g. pe_importers.import_model_asset) or import a pre-cooked VMD1 .model file",
+        ))
+    }
+}
+
+/// Only derived clip timing is retained in the runtime asset record. Source
+/// settings, filesystem locations and provenance stay in the authoring project
+/// (`origin/main:plugins/importers/src/model/timing.rs::separate_motion`).
+priv fn separate_motion(mut settings: std.json.Value, mut report: std.json.Value) {
+    if settings.is_object() {
+        let _ = drop_member(mut settings, "motion")
+        if take_member(mut report, "motion") is .Some(timing) {
+            let _ = drop_member(mut report, "motion")
+            if !(timing is .Null) {
+                set_member(mut settings, "motion", move timing)
+            }
+        }
+    }
+}
+
+/// Validates and packages a `CookedModelAsset` returned by `AssetCooker` into an `AssetFile`.
+pub fn package_cooked_model(
+    raw_digest: str,
+    move settings: std.json.Value,
+    move cooked: CookedModelAsset,
+) -> Result<AssetFile, EngineFault> {
+    let mf = art.ModelFile.read(cooked.vmd1_bytes.view_of()) catch { e => return .Err(art_fault(e)) }
+    let actual_digest = pe_codec.digest(cooked.vmd1_bytes.view_of())
+    if !cooked.digest.is_empty() && cooked.digest != actual_digest {
+        return .Err(EngineFault.new("digest_mismatch", "cooked VMD1 digest mismatch"))
+    }
+    let report = if cooked.report_json.trim().is_empty() {
+        build_vmd1_report(mf, actual_digest)
+    } else {
+        match parse_json_obj(cooked.report_json) {
+            .Ok(v) => move v
+            .Err(_) => build_vmd1_report(mf, actual_digest)
+        }
+    }
+    separate_motion(mut settings, mut report)
+    set_member(mut settings, "sourceDigest", text_value(raw_digest))
+    set_member(mut settings, "report", report.clone())
+    set_member(mut settings, "importer", std.json.Value.from_u64(2u64))
+    .Ok(AssetFile {
+        format: "model"
+        settings: move settings
+        report: move report
+        cooked: .Some(move cooked.vmd1_bytes)
+        importer: 2u64
+    })
+}
+
+// ---------------------------------------------------------------------------
+// `asset.import` Entry Points
+// ---------------------------------------------------------------------------
+
+/// Standard `asset.import` entrypoint called by `EngineService.run` (`needs { Errands }` only).
+/// Supports PNG, SVG, PBR surfaces (`kind: "surface"`), streamed WAV (`stream: true`), fonts
+/// (`ttf`/`otf`/`glyphs`), light profiles (`ies`/`png`/`jpg`), and pre-cooked `VMD1` `.model` files.
 fn EngineService.import_asset(mut svc: EngineService, args_json: str) -> Result<str, EngineFault> needs { Errands } {
+    provide { AssetCooker.None } {
+        svc.import_asset_with_cooker(args_json)
+    }
+}
+
+/// Host `asset.import` entrypoint with `AssetCooker` bound (e.g. `pe_importers.import_model_asset`).
+pub fn EngineService.import_asset_with_cooker(
+    mut svc: EngineService,
+    args_json: str,
+) -> Result<str, EngineFault> needs { Errands, AssetCooker } {
+    svc.import_asset_impl(args_json, false, |file: str, raw: [u8], settings_json: str| -> Result<CookedModelAsset, EngineFault> {
+        AssetCooker.cook_model(file, raw, settings_json)
+    })
+}
+
+/// Host `asset.import` entrypoint with an explicit callback closure (`ModelCookFn`) instead of a service layer.
+pub fn EngineService.import_asset_with(
+    mut svc: EngineService,
+    args_json: str,
+    cook_model: |str, [u8], str| -> Result<CookedModelAsset, EngineFault>,
+) -> Result<str, EngineFault> needs { Errands } {
+    svc.import_asset_impl(args_json, false, cook_model)
+}
+
+/// Full native host `asset.import` entrypoint with BOTH `pe.ffi.codecs.CodecsRaw` (FLAC/MP3/WAV streaming)
+/// AND `AssetCooker` (3D model cooking via `pe_importers.import_model_asset`).
+pub fn EngineService.import_asset_with_host(
+    mut svc: EngineService,
+    args_json: str,
+) -> Result<str, EngineFault> needs { Errands, pe.ffi.codecs.CodecsRaw, AssetCooker } {
+    let args = parse_json_obj(args_json)?
+    let sess = svc.session_with(args, .Stage)?
+    if svc.answered_before("asset.import", args, args_json)? is .Some(prev) { return .Ok(prev) }
+    let id = check_id(j_req_str(args, "id")?)?
+    let license = j_req_str(args, "license")?
+    let author = j_req_str(args, "author")?
+    let settings = match args.get_view("settings") {
+        .Some(v) => v.to_owned()
+        .None => empty_object()
+    }
+    if !(settings is .Object { .. }) { return .Err(EngineFault.new("invalid_request", "settings must be an object")) }
+
+    let path = resolve_source_in_project(svc.store.root_label, j_req_str(args, "path")?)?
+    let name = match rsplit_once_byte(path, 47u8) { .Some((_, last)) => last, .None => path.clone() }
+    let .Some((_, ending_raw)) = rsplit_once_byte(name, 46u8) else { return .Err(EngineFault.new("invalid_request", "missing file extension")) }
+    let ending = std.text.ascii_lower_str(ending_raw)
+    let raw = Errands.bring(svc.store.root_label, path, MAX_ASSET_FILE_BYTES)?
+    let raw_digest = pe_codec.digest(raw.view_of())
+    if j_opt_str(args, "digest") is .Some(pin) && pin != raw_digest {
+        return .Err(EngineFault.with_detail("digest_mismatch", "source digest mismatch", "{\"digest\":\"${raw_digest}\"}"))
+    }
+    let predecoded: Option<DecodedAudio> = if settings.get_view("stream") is .Some(sv) && !(sv is .Null)
+        && (ending == "flac" || ending == "mp3" || ending == "ogg" || ending == "wav")
+    {
+        if ending == "wav" {
+            match decode_wav_to_f32(raw.view_of()) {
+                .Ok(d) => .Some(move d)
+                .Err(e) => {
+                    if e.message.contains("ADPCM WAV") { return .Err(e) }
+                    .Some(decode_audio_with_codecs(raw.view_of(), ending)?)
+                }
+            }
+        } else {
+            .Some(decode_audio_with_codecs(raw.view_of(), ending)?)
+        }
+    } else {
+        .None
+    }
+    let base = j_req_str(args, "base")?
+    let old = svc.store.read_revision(base)?
+    let kind = j_opt_str(settings, "kind") ?? ""
+    let file = if kind != "surface" && kind != "profile" && !(settings.get_view("stream") is .Some(sv2) && !(sv2 is .Null)) && is_model_source_ending(ending) {
+        let cooked = AssetCooker.cook_model(name, raw.view_of(), std.json.encode<std.json.Value>(settings))?
+        package_imported_model(old, ending, raw.view_of(), raw_digest, move settings, move cooked)?
+    } else {
+        read_asset_file_core(.Some(old.clone_project()), id, name, ending, raw.view_of(), move settings, move predecoded)?
+    }
+    svc.finish_import_asset(sess, args, args_json, base, old, id, author, license, move raw, move file)
+}
+
+priv fn EngineService.import_asset_impl(
+    mut svc: EngineService,
+    args_json: str,
+    _unused: bool,
+    cook_model: |str, [u8], str| -> Result<CookedModelAsset, EngineFault>,
+) -> Result<str, EngineFault> needs { Errands } {
     let op = "asset.import"
     let args = parse_json_obj(args_json)?
     let sess = svc.session_with(args, .Stage)?
@@ -16,31 +189,72 @@ fn EngineService.import_asset(mut svc: EngineService, args_json: str) -> Result<
     }
     if !(settings is .Object { .. }) { return .Err(EngineFault.new("invalid_request", "settings must be an object")) }
 
-    let path = source_in_project(svc.store.root_label, j_req_str(args, "path")?)?
+    let path = resolve_source_in_project(svc.store.root_label, j_req_str(args, "path")?)?
     let name = match rsplit_once_byte(path, 47u8) { .Some((_, last)) => last, .None => path.clone() }
-    let .Some((_, ending)) = rsplit_once_byte(name, 46u8) else { return .Err(EngineFault.new("invalid_request", "missing file extension")) }
+    let .Some((_, ending_raw)) = rsplit_once_byte(name, 46u8) else { return .Err(EngineFault.new("invalid_request", "missing file extension")) }
+    let ending = std.text.ascii_lower_str(ending_raw)
     let raw = Errands.bring(svc.store.root_label, path, MAX_ASSET_FILE_BYTES)?
-    let digest = pe_codec.digest(raw.view_of())
-    if j_opt_str(args, "digest") is .Some(pin) && pin != digest {
-        return .Err(EngineFault.with_detail("digest_mismatch", "source digest mismatch", "{\"digest\":\"${digest}\"}"))
+    let raw_digest = pe_codec.digest(raw.view_of())
+    if j_opt_str(args, "digest") is .Some(pin) && pin != raw_digest {
+        return .Err(EngineFault.with_detail("digest_mismatch", "source digest mismatch", "{\"digest\":\"${raw_digest}\"}"))
     }
-    let file = read_asset_file(name, std.text.ascii_lower_str(ending), raw.view_of(), move settings)?
 
     let base = j_req_str(args, "base")?
     let old = svc.store.read_revision(base)?
+    let kind = j_opt_str(settings, "kind") ?? ""
+    let has_stream = settings.get_view("stream") is .Some(sv) && !(sv is .Null)
+    let file = if kind != "surface" && kind != "profile" && !has_stream && is_model_source_ending(ending) {
+        let cooked = cook_model(name, raw.view_of(), std.json.encode<std.json.Value>(settings))?
+        package_imported_model(old, ending, raw.view_of(), raw_digest, move settings, move cooked)?
+    } else {
+        read_asset_file_core(.Some(old.clone_project()), id, name, ending, raw.view_of(), move settings, .None)?
+    }
+    svc.finish_import_asset(sess, args, args_json, base, old, id, author, license, move raw, move file)
+}
+
+priv fn EngineService.finish_import_asset(
+    mut svc: EngineService,
+    sess: Session,
+    args: std.json.Value,
+    args_json: str,
+    base: str,
+    old: Project,
+    id: str,
+    author: str,
+    license: str,
+    move raw: Vec<u8>,
+    move file: AssetFile,
+) -> Result<str, EngineFault> needs { Errands } {
+    let payload = match move file.cooked {
+        .Some(bytes) => move bytes
+        .None => move raw
+    }
+    if payload.len() > MAX_ASSET_FILE_BYTES {
+        return .Err(EngineFault.new("file_too_large", "cooked asset exceeds ${MAX_ASSET_FILE_BYTES / 1048576u64} MiB asset limit"))
+    }
+    let stored_digest = pe_codec.digest(payload.view_of())
     let next = old.clone_project()
     let settings_text = std.json.encode<std.json.Value>(file.settings)
-    let asset = import_asset_bytes(mut next, id, file.format, raw.view_of(), author, license, j_opt_bool(args, "distribute", false), settings_text)?
+    let asset = import_asset_bytes(mut next, id, file.format, payload.view_of(), author, license, j_opt_bool(args, "distribute", false), settings_text)?
+    let binding_row = match file.exchange {
+        .Some(model) => settle_binding(old, mut next, id, asset, model.view_of(), j_opt_bool(args, "rebind", false))?
+        .None => settle_binding(old, mut next, id, asset, payload.view_of(), j_opt_bool(args, "rebind", false))?
+    }
+    let final_asset = match next.assets.get_view(id) { .Some(a) => a.clone_asset(), .None => move asset }
+
     let details = empty_object()
     set_member(mut details, "id", text_value(id))
-    set_member(mut details, "asset", object_value(asset.to_json()))
-    set_member(mut details, "sha256", text_value(pe_codec.sha256(raw.view_of())))
+    set_member(mut details, "asset", object_value(final_asset.to_json()))
+    set_member(mut details, "sha256", text_value(pe_codec.sha256(payload.view_of())))
     set_member(mut details, "report", file.report.clone())
-    set_member(mut details, "importer", std.json.Value.from_u64(1u64))
-    if lost_binding(old, id, asset, j_opt_bool(args, "rebind", false))? is .Some(row) { set_member(mut details, "binding", move row) }
+    set_member(mut details, "importer", std.json.Value.from_u64(file.importer))
+    if binding_row is .Some(row) { set_member(mut details, "binding", move row) }
+    if file.exchange is .Some(model) && !j_opt_bool(args, "dryRun", false) {
+        Errands.cache_exchange(svc.store.root_label, final_asset, model.view_of())
+    }
     let kept = Vec.new<pe_plugin.KeptFile>()
-    kept.push(pe_plugin.KeptFile { digest, format: asset.format.clone(), bytes: move raw })
-    svc.save_with_files(sess, op, args, args_json, base, old, next, kept, details)
+    kept.push(pe_plugin.KeptFile { digest: stored_digest, format: final_asset.format.clone(), bytes: move payload })
+    svc.save_with_files(sess, "asset.import", args, args_json, base, old, next, kept, details)
 }
 
 /// The answer to a request that has been answered already.
@@ -72,11 +286,91 @@ fn EngineService.save_with_files(
     svc.save_edit(sess, op, args, args_json, base, old, next, std.json.encode<std.json.Value>(details), false)
 }
 
+priv fn is_ascii_alpha_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_abs_source_path(p: str) -> bool {
+    let b: [u8] = p
+    if b.len() == 0u64 { return false }
+    if b[0u64] == 47u8 || b[0u64] == 92u8 { return true }
+    b.len() >= 3u64 && is_ascii_alpha_byte(b[0u64]) && b[1u64] == 58u8 && (b[2u64] == 47u8 || b[2u64] == 92u8)
+}
+
+priv fn strip_win_verbatim_prefix(p: str) -> str {
+    let b: [u8] = p
+    if p.starts_with("\\\\?\\UNC\\") { return "\\\\${std.text.from_utf8_lossy(b[8u64..b.len()])}" }
+    if p.starts_with("\\\\?\\") && b.len() >= 7u64 && b[5u64] == 58u8 {
+        return std.text.from_utf8_lossy(b[4u64..b.len()])
+    }
+    p.clone()
+}
+
+priv fn has_parent_segment(norm_path: str) -> bool {
+    let b: [u8] = norm_path
+    let n = b.len()
+    let start: u64 = 0u64
+    for i in 0u64..(n + 1u64) {
+        if i == n || b[i] == 47u8 {
+            if i - start == 2u64 && b[start] == 46u8 && b[start + 1u64] == 46u8 {
+                return true
+            }
+            start = i + 1u64
+        }
+    }
+    false
+}
+
+/// Only resolve the parent of the assets directory. Resolving further could
+/// hide a symlink within the project from the component checks at read time.
+priv fn relative_asset_alias(canonical_root: str, path: str) -> Result<str, EngineFault> needs { Errands } {
+    let cur = path.clone()
+    while rsplit_once_byte(cur, 47u8) is .Some((parent, name)) {
+        if name == "assets" {
+            let pb: [u8] = parent
+            let prefix = if parent.is_empty() {
+                "/"
+            } else if pb.len() == 2u64 && is_ascii_alpha_byte(pb[0u64]) && pb[1u64] == 58u8 {
+                "${parent}/"
+            } else { parent.clone() }
+            if Errands.whole_path(prefix) is .Ok(found) && found == canonical_root {
+                return source_in_project(prefix, path)
+            }
+        }
+        cur = parent
+    }
+    .Err(EngineFault.new("invalid_request", "source must be in this project's assets/ folder"))
+}
+
+/// Resolves a relative `assets/...` path or an absolute path inside the project root (canonicalizing
+/// symlinked ancestor directories such as macOS `/var` -> `/private/var` via `Errands.whole_path`).
+fn resolve_source_in_project(root_label: str, raw_path: str) -> Result<str, EngineFault> needs { Errands } {
+    if !is_abs_source_path(raw_path) {
+        return source_in_project(root_label, raw_path)
+    }
+    let norm_raw = strip_win_verbatim_prefix(raw_path).replace("\\", "/")
+    if has_parent_segment(norm_raw) {
+        return .Err(EngineFault.new("invalid_request", "unsafe path segment in '${raw_path}'"))
+    }
+    if source_in_project(root_label, raw_path) is .Ok(clean) {
+        return .Ok(clean)
+    }
+    let canonical_root = match Errands.whole_path(root_label) {
+        .Ok(full) => full
+        .Err(_) => root_label.clone()
+    }
+    relative_asset_alias(canonical_root, norm_raw)
+}
+
 /// The path of a file beneath `assets/`, which may be given with the project's folder before it.
 fn source_in_project(root: str, told: str) -> Result<str, EngineFault> {
-    let path = told.replace("\\", "/")
-    let home = root.replace("\\", "/")
-    let from = if !lies_within(path, home) { 0u64 } else if home.ends_with("/") { home.len() } else { home.len() + 1u64 }
+    let path = strip_win_verbatim_prefix(told).replace("\\", "/")
+    let home = strip_win_verbatim_prefix(root).replace("\\", "/")
+    let within = lies_within(path, home)
+    if !within && is_abs_source_path(path) {
+        return .Err(EngineFault.new("invalid_request", "source must be in this project's assets/ folder"))
+    }
+    let from = if !within { 0u64 } else if home.ends_with("/") { home.len() } else { home.len() + 1u64 }
     let clean = sanitize_rel_path(path[from..path.len()].clone())?
     if !clean.starts_with("assets/") || clean.starts_with("assets/data/") {
         return .Err(EngineFault.new("invalid_request", "place local sources beneath assets/ outside the immutable data folder"))
@@ -84,16 +378,268 @@ fn source_in_project(root: str, told: str) -> Result<str, EngineFault> {
     .Ok(clean)
 }
 
-/// What becomes of the bones and clips that the asset before was pinned to. Nothing that this version can
-/// import has any, so there is only the loss to tell.
-priv fn lost_binding(old: Project, id: str, now: AssetRecord, rebind: bool) -> Result<Option<std.json.Value>, EngineFault> {
-    if rebind { return .Err(EngineFault.new("invalid_request", "rebind pins the rig of a model. Leave it out for a ${now.format} asset")) }
-    let .Some(before) = old.assets.get_view(id) else { return .Ok(.None) }
-    if object_value(before.settings_json).get_view("poseBinding") is .None { return .Ok(.None) }
+/// Summarizes a model asset's `poseBinding` matching `origin/main:crates/engine/src/pose_binding.rs::summarize`.
+priv fn summarize_pose_binding_record(name: str, model: AssetRecord) -> Result<std.json.Value, EngineFault> {
     let row = empty_object()
-    set_member(mut row, "asset", text_value(id))
-    set_member(mut row, "bound", std.json.Value.Bool { value: false })
-    set_member(mut row, "dropped", std.json.Value.Bool { value: true })
-    set_member(mut row, "message", text_value("The previous asset was pinned by plugin.animation.bind and this one is not"))
-    .Ok(.Some(move row))
+    set_member(mut row, "asset", text_value(name))
+    set_member(mut row, "assetKey", std.json.Value.from_u64(pe_plugin.entity_key(name).to_u64()))
+    set_member(mut row, "sourceDigest", text_value(model.digest))
+    let settings = object_value(model.settings_json)
+    let .Some(pin) = settings.get_view(world.POSE_BINDING_FIELD) else {
+        set_member(mut row, "bound", std.json.Value.Bool { value: false })
+        return .Ok(move row)
+    }
+    let mesh = j_req_str(pin, "meshId")?
+    let words = match world.pose_binding_mesh_words(mesh) {
+        .Ok(w) => w
+        .Err(why) => return .Err(EngineFault.new("invalid_request", why))
+    }
+    let words_list = Vec.with_capacity<std.json.Value>(8u64)
+    for i in 0u64..8u64 { words_list.push(std.json.Value.from_u64(words[i].to_u64())) }
+    let size = 0u64
+    for part in ["rig", "keys", "packed"] { size += (j_opt_str(pin, part) ?? "").len() }
+    set_member(mut row, "bound", std.json.Value.Bool { value: true })
+    set_member(mut row, "meshId", text_value(mesh))
+    set_member(mut row, "meshWords", list_value(move words_list))
+    set_member(mut row, "rigId", match pin.get_view("rigId") { .Some(id) => id.to_owned(), .None => std.json.Value.Null })
+    set_member(mut row, "encodedBytes", std.json.Value.from_u64(size))
+    set_member(mut row, "packed", std.json.Value.Bool { value: !(j_opt_str(pin, "packed") ?? "").is_empty() })
+    set_member(mut row, "stale", std.json.Value.Bool { value: (j_opt_str(pin, "sourceDigest") ?? "") != model.digest })
+    .Ok(move row)
+}
+
+/// Computes rig nodes that `old_pin` had and `new_pin` no longer has (`pose_binding.rs::lost_nodes`).
+priv fn pose_binding_lost_nodes(old_pin: std.json.Value, new_pin: std.json.Value) -> Result<Vec<std.json.Value>, EngineFault> {
+    let kept_list = match world.pose_binding_node_names(new_pin) {
+        .Ok(ns) => move ns
+        .Err(why) => return .Err(EngineFault.new("invalid_request", why))
+    }
+    let kept = std.Set.new<str>()
+    for i in 0u64..kept_list.len() { let _ = kept.insert(kept_list[i].clone()) }
+    // An old pin that no longer decodes must not block its replacement.
+    let old_list = match world.pose_binding_node_names(old_pin) {
+        .Ok(ns) => move ns
+        .Err(_) => Vec.new<str>()
+    }
+    let out = Vec.new<std.json.Value>()
+    for i in 0u64..old_list.len() {
+        if !kept.contains(old_list[i]) {
+            out.push(text_value(old_list[i]))
+        }
+    }
+    .Ok(move out)
+}
+
+/// Pins a decoded `art.ModelFile` onto `assets/<id>.asset.json`'s `settings.poseBinding`
+/// using the exact canonical base64 `rig` + `keys` + `packed` + `correction` format.
+priv fn pin_model_file_binding(
+    mut next: Project,
+    id: str,
+    now: AssetRecord,
+    mf: art.ModelFile,
+) -> Result<std.json.Value, EngineFault> {
+    let rec_val = object_value(now.to_json())
+    let sv = object_value(now.settings_json)
+    let (mesh_id, rig_id) = art.model_mesh_ids(mf)
+    let corr: Option<[f32; 16]> = match mf.model.correction {
+        .Some(m) => .Some(m.to_cols_array())
+        .None => .None
+    }
+    let pin_json = match world.encode_pose_binding_json(
+        now.digest,
+        mesh_id,
+        .Some(rig_id),
+        mf.model.rig,
+        mf.stream.keys.view_of(),
+        mf.stream.packed.view_of(),
+        corr,
+    ) {
+        .Ok(j) => move j
+        .Err(why) => return .Err(EngineFault.new("invalid_request", why))
+    }
+    let pin_val = parse_json_obj(pin_json)?
+    set_member(mut sv, world.POSE_BINDING_FIELD, move pin_val)
+    set_member(mut rec_val, "settings", move sv)
+    next.put_record("assets/${id}.asset.json", .Some(std.json.encode<std.json.Value>(rec_val)))?
+    let updated = match next.assets.get_view(id) {
+        .Some(a) => a.clone_asset()
+        .None => now.clone_asset()
+    }
+    let row = summarize_pose_binding_record(id, updated)?
+    set_member(mut row, "nodes", std.json.Value.from_u64(mf.model.rig.nodes.len()))
+    set_member(mut row, "clips", std.json.Value.from_u64(mf.model.rig.clips.len()))
+    set_member(mut row, "keys", std.json.Value.from_u64(mf.stream.keys.len()))
+    .Ok(move row)
+}
+
+/// Validates that any `game.play.physics.hitRegions` in `next` still resolve their bones on bound rigs.
+priv fn check_project_hit_regions(next: Project) -> Result<(), EngineFault> {
+    let reading = pe_project.game_project(next.files)
+    if world.check_hit_regions(reading.project) is .Err(why) {
+        return .Err(EngineFault.new("validation_failed", why))
+    }
+    .Ok(())
+}
+
+/// `plugin.animation.bind` with `Errands` access so it reads real stored `VMD1` `.model` bytes
+/// and encodes the full simulation `poseBinding` (`rig`, `keys`, `packed`, `correction`, `meshId`, `rigId`).
+pub fn EngineService.bind_pose_with_errands(
+    mut svc: EngineService,
+    args_json: str,
+) -> Result<str, EngineFault> needs { Errands } {
+    let op = "plugin.animation.bind"
+    let args = parse_json_obj(args_json)?
+    let sess = svc.session_with(args, .Stage)?
+    if !j_opt_bool(args, "dryRun", false) {
+        if svc.store.check_receipt(svc.actor, op, extract_request_key(args)?, request_hash(args_json))? is .Some(prev) {
+            return .Ok(prev)
+        }
+    }
+    let base = j_req_str(args, "base")?
+    let asset_id = check_id(j_req_str(args, "asset")?)?
+    let old = svc.store.read_revision(base)?
+    let .Some(asset_v) = old.assets.get_view(asset_id) else {
+        return .Err(EngineFault.new("not_found", "unknown model asset '${asset_id}'"))
+    }
+    let asset = asset_v.clone_asset()
+    let next = old.clone_project()
+    let clearing = j_opt_bool(args, "clear", false)
+    let details = if clearing {
+        let rec_val = object_value(asset.to_json())
+        let settings = take_object(mut rec_val, "settings") ?? empty_object()
+        if j_opt_str(args, "meshId") is .Some(asked) {
+            let cur_mid = match settings.get_view(world.POSE_BINDING_FIELD) {
+                .Some(pb) => j_opt_str(pb, "meshId") ?? ""
+                .None => ""
+            }
+            if cur_mid != asked {
+                return .Err(EngineFault.new("mesh_changed", "binding meshId changed"))
+            }
+        }
+        let _ = drop_member(mut settings, world.POSE_BINDING_FIELD)
+        set_member(mut rec_val, "settings", move settings)
+        next.put_record("assets/${asset_id}.asset.json", .Some(std.json.encode<std.json.Value>(rec_val)))?
+        check_project_hit_regions(next)?
+        let updated = match next.assets.get_view(asset_id) {
+            .Some(a) => a.clone_asset()
+            .None => asset.clone_asset()
+        }
+        summarize_pose_binding_record(asset_id, updated)?
+    } else {
+        if asset.format != "model" && asset.format != "glb" && asset.format != "gltf" {
+            return .Err(EngineFault.new("invalid_request", "plugin.animation.bind requires a model asset, not '${asset.format}'"))
+        }
+        let root = match svc.folder {
+            .Some(folder) => folder.root.clone()
+            .None => svc.store.root_label.clone()
+        }
+        let bytes_opt: Option<Vec<u8>> = if !root.is_empty() {
+            match Errands.run(root, pe_plugin.Ask.Stored { digest: asset.digest.clone(), format: asset.format.clone() }) {
+                .Bytes { bytes } => .Some(bytes.clone())
+                _ => if !asset.source.is_empty() {
+                    match Errands.bring(root, asset.source, MAX_ASSET_FILE_BYTES) {
+                        .Ok(raw) => .Some(move raw)
+                        .Err(_) => .None
+                    }
+                } else {
+                    .None
+                }
+            }
+        } else {
+            .None
+        }
+        let .Some(raw_bytes) = move bytes_opt else {
+            return .Err(EngineFault.new("missing_file", "model asset '${asset_id}' payload '${asset.digest}' is unavailable"))
+        }
+        let model_bytes = model_source_bytes(svc.plugins.model_reader, asset, move raw_bytes)?
+        let mf = art.ModelFile.read(model_bytes.view_of()) catch { e => return .Err(art_fault(e)) }
+        if j_opt_str(args, "meshId") is .Some(asked) {
+            let (actual_mesh_id, _) = art.model_mesh_ids(mf)
+            if !is_hex_64(asked) {
+                return .Err(EngineFault.new("invalid_request", "meshId must be a 64-hex BLAKE3 digest"))
+            }
+            if asked != actual_mesh_id {
+                return .Err(EngineFault.with_detail(
+                    "mesh_changed",
+                    "meshId changed for '${asset_id}': expected '${actual_mesh_id}', got '${asked}'",
+                    "{\"asset\":\"${asset_id}\",\"expected\":\"${actual_mesh_id}\",\"got\":\"${asked}\"}",
+                ))
+            }
+        }
+        let row = pin_model_file_binding(mut next, asset_id, asset, mf)?
+        check_project_hit_regions(next)?
+        move row
+    }
+    svc.save_edit(sess, op, args, args_json, base, old, next, std.json.encode<std.json.Value>(details), false)
+}
+
+/// Settles pose binding when replacing an asset (`rebind: true` pins a model's rig; otherwise reports dropped pins).
+priv fn settle_binding(
+    old: Project,
+    mut next: Project,
+    id: str,
+    now: AssetRecord,
+    payload: [u8],
+    rebind: bool,
+) -> Result<Option<std.json.Value>, EngineFault> {
+    let rigged = now.format == "model" || now.format == "glb" || now.format == "gltf"
+    let old_pin: Option<std.json.Value> = match old.assets.get_view(id) {
+        .Some(before) => match object_value(before.settings_json).get_view(world.POSE_BINDING_FIELD) {
+            .Some(pb) => .Some(pb.to_owned())
+            .None => .None
+        }
+        .None => .None
+    }
+    let row_opt: Option<std.json.Value> = if rebind {
+        if !rigged {
+            return .Err(EngineFault.new("invalid_request", "rebind pins the rig of a model. Leave it out for a ${now.format} asset"))
+        }
+        let mf = art.ModelFile.read(payload) catch { e => return .Err(art_fault(e)) }
+        let row = pin_model_file_binding(mut next, id, now, mf)?
+        if old_pin is .Some(opb) {
+            let new_pin = match next.assets.get_view(id) {
+                .Some(na) => match object_value(na.settings_json).get_view(world.POSE_BINDING_FIELD) {
+                    .Some(npb) => npb.to_owned()
+                    .None => empty_object()
+                }
+                .None => empty_object()
+            }
+            let lost = pose_binding_lost_nodes(opb, new_pin)?
+            set_member(mut row, "lostNodes", list_value(move lost))
+        }
+        .Some(move row)
+    } else if object_value(now.settings_json).get_view(world.POSE_BINDING_FIELD) is .Some(npb) {
+        let row = summarize_pose_binding_record(id, now)?
+        if old_pin is .Some(opb) {
+            let lost = pose_binding_lost_nodes(opb, npb.to_owned())?
+            set_member(mut row, "lostNodes", list_value(move lost))
+        }
+        .Some(move row)
+    } else if old_pin is .Some(_) {
+        let advice = if rigged { ". Repeat the command with rebind:true to keep hit regions, ragdolls and bone queries on the rig" } else { "" }
+        let row = empty_object()
+        set_member(mut row, "asset", text_value(id))
+        set_member(mut row, "bound", std.json.Value.Bool { value: false })
+        set_member(mut row, "dropped", std.json.Value.Bool { value: true })
+        set_member(mut row, "message", text_value("The previous asset was pinned by plugin.animation.bind and this one is not${advice}"))
+        .Some(move row)
+    } else {
+        .None
+    }
+    check_project_hit_regions(next)?
+    .Ok(move row_opt)
+}
+
+test "separate_motion moves report.motion to settings.motion and strips stale settings.motion" {
+    let settings = object_value(r##"{"locomotion":{"clips":{}},"motion":{"stale":{"seconds":9.0}}}"##)
+    let report = object_value(r##"{"vertices":12,"motion":{"idle":{"seconds":1.0}}}"##)
+    separate_motion(mut settings, mut report)
+    assert report.get_view("motion") is .None
+    assert settings.get_view("motion") is .Some(mv) && mv.get_view("idle") is .Some(_)
+    assert settings.get_view("motion") is .Some(mv2) && mv2.get_view("stale") is .None
+
+    let settings2 = object_value(r##"{"motion":{"stale":{"seconds":9.0}}}"##)
+    let report2 = object_value(r##"{"vertices":12}"##)
+    separate_motion(mut settings2, mut report2)
+    assert settings2.get_view("motion") is .None
 }

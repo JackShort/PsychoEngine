@@ -1,0 +1,43 @@
+/// Bytes that track the internal scene scale. Display history, UI,
+/// reconstruction and the retained world stay at their original sizes.
+namespace pe_render
+
+priv fn scalable_image(img: pe_gpu_abi.Image) -> u64 {
+    image_bytes(pe_gpu_abi.ImageDesc {
+        width: img.width
+        height: img.height
+        layers: img.layers
+        mips: img.mips
+        format: img.format
+        usage: 0u32
+    }) ?? 0u64
+}
+
+pub fn Painter.scalable_target_bytes(t: Painter) -> u64 {
+    let total = scalable_image(t.canvas.painted)
+    if !t.visibility.is_empty() {
+        let v: view ModelVisibility = t.visibility[0u64]
+        total += v.depth.size + v.payload.size + scalable_image(v.gbuf0.0) + scalable_image(v.gbuf1.0)
+    }
+    // Canvas.new keeps display history in slots three and four.
+    for i in 0u64..t.canvas.images.len() {
+        if i != 3u64 && i != 4u64 { total += scalable_image(t.canvas.images[i]) }
+    }
+    total += scalable_image(t.air.pyramid.fine_image) + scalable_image(t.air.pyramid.coarse_image)
+    total += scalable_image(t.contact.first) + scalable_image(t.contact.last)
+    if t.near is .Some(lit) {
+        for image in lit.images { total += scalable_image(image) }
+    }
+    if t.glossy is .Some((_, glossy)) {
+        for image in glossy.images { total += scalable_image(image) }
+    }
+    if t.glass.copy is .Some(copy) { total += scalable_image(copy.image) }
+    if t.glass.veil is .Some((image, _)) { total += scalable_image(image) }
+    for i in 0u64..t.particles.len() {
+        let layers = t.particles[i].layer
+        for j in 0u64..layers.len() {
+            for image in layers[j].images { total += scalable_image(image) }
+        }
+    }
+    total
+}

@@ -1,0 +1,614 @@
+/// Atmosphere as a live plugin of a game's world (`packages/world/src/plugin_contract.blood`,
+/// 1:1 with `impl SimPlugin for AtmospherePlugin` in `origin/main:plugins/atmosphere/src/sim.rs`).
+///
+/// Exposes the required `pe_atmosphere.SimState` (`PluginState` + `PluginServices` providing
+/// live `AtmosphereField` via `air` and dynamic lightning `LightFeed` via `collect_lights`)
+/// and `pe_atmosphere.Sim<O>` (`WorldPlugin<SimState, O>`) so `world.Run.start_with` drives
+/// local weather regions, gusts/swirl flow, precipitation, volumetric cloud banks, surface
+/// coatings/shelter, dynamic lightning lights, live actor attachments, floating-origin
+/// `shift_frame`, `snapshot`/`restore` + `refresh`, and all 27 script commands & queries.
+namespace pe_atmosphere
+
+pub struct SimState {
+    pub atmosphere: AtmosphereState
+}
+
+@derive(Copy)
+pub struct Sim<O> {}
+
+// ============================================================================
+// Reading `world.Project`, `world.Physics`, and `world.Poses`
+// ============================================================================
+
+/// Read raw JSON text for `PluginData["atmosphere.<kind>"]`, falling back to legacy
+/// `Extensions.atmosphere.<kind>` in `custom_json` when present (matches `read_entity_component_raw`).
+priv fn read_world_entity_component_raw(e: world.Entity, kind: str) -> Option<str> {
+    let key = "atmosphere.${kind}"
+    if e.plugin_data.get_cloned(key) is .Some(text) {
+        return .Some(text)
+    }
+    if e.custom_json.get_view("Extensions") is .Some(ext_raw) {
+        let parsed = std.json.Value.parse(ext_raw) catch { _ => return .None }
+        if jget(parsed, "atmosphere") is .Some(aobj) {
+            if jget(aobj, kind) is .Some(val) {
+                return .Some(jencode_canonical(val))
+            }
+        }
+    }
+    .None
+}
+
+priv fn world_atmosphere_config_wanted(project: world.Project) -> bool {
+    let .Some(raw) = project.game.plugin_configs.get_view(PLUGIN_ID) else { return false }
+    let parsed = std.json.Value.parse(raw) catch { _ => return true }
+    match parsed {
+        .Bool { value } => value
+        .Object { .. } => !(parsed.get_view("enabled") is .Some(.Bool { value: false }))
+        _ => true
+    }
+}
+
+/// Whether `project` activates `pe-atmosphere` via `game.pluginConfigs.atmosphere` or any
+/// `atmosphere.*` entity component (`origin/main:schema.rs::AtmosphereConfig::is_project_active`).
+pub fn world_project_uses_atmosphere(project: world.Project) -> bool {
+    if world_atmosphere_config_wanted(project) { return true }
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        if read_world_entity_component_raw(e, "WeatherRegion") is .Some(_)
+            || read_world_entity_component_raw(e, "CloudVolume") is .Some(_)
+            || read_world_entity_component_raw(e, "SurfaceReceiver") is .Some(_)
+            || read_world_entity_component_raw(e, "LightningAnchor") is .Some(_)
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Extract a live `PoseTable` from `world.Physics` and `world.Poses` covering all attached
+/// targets plus an optional extra target (for incoming `attach` commands).
+/// Matches `origin/main:attach.rs::resolve_entity_pose`: physics pose first, then actor pose.
+pub fn build_pose_table(
+    state: AtmosphereState,
+    physics: world.Physics,
+    poses: world.Poses,
+    extra_target: Option<str>,
+) -> PoseTable {
+    let tbl = PoseTable.new()
+    if extra_target is .Some(tid) {
+        take_world_pose(mut tbl, tid, physics, poses)
+    }
+    for g in 0u64..3u64 {
+        let links = state.links_for_view(g)
+        for i in 0u64..links.len() {
+            if links[i].id != 0u32 {
+                if links[i].target is .Some(tid) {
+                    take_world_pose(mut tbl, tid, physics, poses)
+                }
+            }
+        }
+    }
+    tbl
+}
+
+priv fn take_world_pose(
+    mut tbl: PoseTable,
+    id: str,
+    physics: world.Physics,
+    poses: world.Poses,
+) {
+    if tbl.poses.contains(id) { return }
+    if physics.pose(id) is .Some(p) {
+        tbl.set(id, ActorPose { translation: p.translation, rotation: p.rotation, enabled: p.enabled })
+        return
+    }
+    if poses.get_view(id) is .Some(ap) {
+        tbl.set(id, ActorPose { translation: ap.at.translation, rotation: ap.at.rotation, enabled: true })
+    }
+}
+
+/// Validates a live `world.Project` for `pe-atmosphere` (`WorldPlugin.validate_project`).
+pub fn atmosphere_world_issues(project: world.Project) -> Vec<world.Issue> {
+    let out = Vec.new<world.Issue>()
+    let region_count: u64 = 0u64
+    let cloud_count: u64 = 0u64
+    let surface_count: u64 = 0u64
+    let strike_count: u64 = 0u64
+
+    if project.game.plugin_configs.get_cloned(PLUGIN_ID) is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed != "false" {
+            match try AtmosphereConfig.from_json_str(raw) {
+                .Ok(cfg) => {
+                    if (try cfg.validate()) is .Err(e) {
+                        out.push(world.Issue { path: "game.pluginConfigs.atmosphere", message: e.message.clone() })
+                    }
+                    region_count += cfg.regions.len()
+                    cloud_count += cfg.clouds.len()
+                    surface_count += cfg.surfaces.len()
+                    strike_count += cfg.strikes.len()
+                    for i in 0u64..cfg.regions.len() {
+                        if cfg.regions[i].attach is .Some(target) && (project.find_entity(target) is .None) {
+                            out.push(world.Issue {
+                                path: "game.pluginConfigs.atmosphere.regions[${i}].attach"
+                                message: "attached entity ${target} not found in scene"
+                            })
+                        }
+                    }
+                    for i in 0u64..cfg.clouds.len() {
+                        if cfg.clouds[i].attach is .Some(target) && (project.find_entity(target) is .None) {
+                            out.push(world.Issue {
+                                path: "game.pluginConfigs.atmosphere.clouds[${i}].attach"
+                                message: "attached entity ${target} not found in scene"
+                            })
+                        }
+                    }
+                    for i in 0u64..cfg.surfaces.len() {
+                        if cfg.surfaces[i].attach is .Some(target) && (project.find_entity(target) is .None) {
+                            out.push(world.Issue {
+                                path: "game.pluginConfigs.atmosphere.surfaces[${i}].attach"
+                                message: "attached entity ${target} not found in scene"
+                            })
+                        }
+                    }
+                }
+                .Err(e) => out.push(world.Issue { path: "game.pluginConfigs.atmosphere", message: e.message.clone() })
+            }
+        }
+    }
+
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        let eid = e.id
+        if read_world_entity_component_raw(e, "WeatherRegion") is .Some(txt) {
+            region_count += 1u64
+            match try WeatherRegionComponent.from_json_str(txt) {
+                .Ok(c) => if (try c.validate()) is .Err(err) {
+                    out.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.atmosphere.WeatherRegion", message: err.message.clone() })
+                }
+                .Err(err) => out.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.atmosphere.WeatherRegion", message: "invalid atmosphere.WeatherRegion: ${err.message}" })
+            }
+        }
+        if read_world_entity_component_raw(e, "CloudVolume") is .Some(txt) {
+            cloud_count += 1u64
+            match try CloudVolumeComponent.from_json_str(txt) {
+                .Ok(c) => if (try c.validate()) is .Err(err) {
+                    out.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.atmosphere.CloudVolume", message: err.message.clone() })
+                }
+                .Err(err) => out.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.atmosphere.CloudVolume", message: "invalid atmosphere.CloudVolume: ${err.message}" })
+            }
+        }
+        if read_world_entity_component_raw(e, "SurfaceReceiver") is .Some(txt) {
+            surface_count += 1u64
+            match try SurfaceReceiverComponent.from_json_str(txt) {
+                .Ok(c) => if (try c.validate()) is .Err(err) {
+                    out.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.atmosphere.SurfaceReceiver", message: err.message.clone() })
+                }
+                .Err(err) => out.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.atmosphere.SurfaceReceiver", message: "invalid atmosphere.SurfaceReceiver: ${err.message}" })
+            }
+        }
+        if read_world_entity_component_raw(e, "LightningAnchor") is .Some(txt) {
+            strike_count += 1u64
+            match try LightningAnchorComponent.from_json_str(txt) {
+                .Ok(c) => if (try c.validate()) is .Err(err) {
+                    out.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.atmosphere.LightningAnchor", message: err.message.clone() })
+                }
+                .Err(err) => out.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.atmosphere.LightningAnchor", message: "invalid atmosphere.LightningAnchor: ${err.message}" })
+            }
+        }
+    }
+
+    if region_count > CAP { out.push(world.Issue { path: "scene.entities", message: "atmosphere region count exceeds capacity" }) }
+    if cloud_count > CAP { out.push(world.Issue { path: "scene.entities", message: "atmosphere cloud count exceeds capacity" }) }
+    if surface_count > CAP { out.push(world.Issue { path: "scene.entities", message: "atmosphere surface count exceeds capacity" }) }
+    if strike_count > CAP { out.push(world.Issue { path: "scene.entities", message: "atmosphere strike count exceeds capacity" }) }
+    out
+}
+
+/// Converts a live `world.Project` into an initialized `AtmosphereState` (1:1 with `origin/main:sim.rs::init`).
+pub fn atmosphere_from_world_project(
+    project: world.Project,
+    config_json: str,
+) -> AtmosphereState fails { AtmosphereError } {
+    let trimmed = config_json.trim()
+    if trimmed == "false" {
+        let dormant = AtmosphereState.default()
+        dormant.baseline_weather = project.game.environment.weather()
+        dormant.p[4u64] = dormant.weather_row()
+        return dormant
+    }
+    let cfg = if trimmed.is_empty() || trimmed == "null" || trimmed == "true" {
+        AtmosphereConfig.default()
+    } else {
+        AtmosphereConfig.from_json_str(trimmed)?
+    }
+    // Inherit project environment optics/clouds if not overridden in pluginConfig
+    if cfg.optics is .None || cfg.sky_clouds is .None {
+        if project.game.environment.atmosphere is .Some(env_atmo) {
+            if cfg.optics is .None { cfg.optics = env_atmo.optics }
+            if cfg.sky_clouds is .None { cfg.sky_clouds = env_atmo.clouds }
+        }
+    }
+
+    let view = AtmosphereProjectView.default()
+    view.baseline_weather = project.game.environment.weather()
+    view.sky_env = SkyEnvironment.of(project.game.environment)
+    if project.game.plugin_configs.get_cloned(PLUGIN_ID) is .Some(raw) {
+        view.plugin_config_raw = .Some(raw)
+    }
+
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        let wr_raw = read_world_entity_component_raw(e, "WeatherRegion")
+        let cv_raw = read_world_entity_component_raw(e, "CloudVolume")
+        let sr_raw = read_world_entity_component_raw(e, "SurfaceReceiver")
+        let la_raw = read_world_entity_component_raw(e, "LightningAnchor")
+        if (wr_raw is .None) && (cv_raw is .None) && (sr_raw is .None) && (la_raw is .None) {
+            continue
+        }
+        let ev = AtmosphereEntityView.new(e.id, e.transform.translation, e.transform.rotation)
+        if wr_raw is .Some(txt) { ev.weather_region = .Some(WeatherRegionComponent.from_json_str(txt)?) }
+        if cv_raw is .Some(txt) { ev.cloud_volume = .Some(CloudVolumeComponent.from_json_str(txt)?) }
+        if sr_raw is .Some(txt) { ev.surface_receiver = .Some(SurfaceReceiverComponent.from_json_str(txt)?) }
+        if la_raw is .Some(txt) { ev.lightning_anchor = .Some(LightningAnchorComponent.from_json_str(txt)?) }
+        view.entities.push(move ev)
+    }
+
+    AtmosphereState.from_project(view, cfg)?
+}
+
+// ============================================================================
+// All 27 Script Method Descriptors (14 commands + 13 queries, 1:1 with `sim.rs`)
+// ============================================================================
+
+
+priv fn is_atmosphere_command(method: str) -> bool {
+    method == "configure" || method == "attach" || method == "enabled" || method == "effects"
+        || method == "setRegion" || method == "removeRegion" || method == "setFlow" || method == "setPrecip"
+        || method == "setCloud" || method == "removeCloud" || method == "setSurface" || method == "removeSurface"
+        || method == "transition" || method == "strike"
+}
+
+priv fn is_atmosphere_query(method: str) -> bool {
+    method == "attachment" || method == "branch" || method == "budget" || method == "cloud"
+        || method == "contribution" || method == "events" || method == "field" || method == "inspect"
+        || method == "profile" || method == "sample" || method == "sampleBatch" || method == "status"
+        || method == "surface"
+}
+
+/// Complete catalog of all 27 script methods (14 commands + 13 queries, 1:1 with `sim.rs::build_script_schema`).
+pub fn atmosphere_methods() -> Vec<world.PluginMethod> {
+    [
+        world.PluginMethod {
+            name: "configure", command: true
+            about: r##"Initialize or reset the atmosphere domain, projected climate grid, effects, and seed."##
+            args_json: r##"{"type":"object","properties":{"seed":{"type":"number"},"center":{"type":"vec3"},"span":{"type":"vec3"},"resolution":{"type":"vec3"},"fade":{"type":"number"},"lanes":{"type":"number"},"windAxis":{"type":"vec3"},"effects":{"type":"number"},"flashGain":{"type":"number"},"layers":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"u32"},"field":{"type":"u32"},"limit":{"type":"u32"}},"required":["accepted","code","field","limit"]}"##
+        },
+        world.PluginMethod {
+            name: "attach", command: true
+            about: r##"Attach or detach a region (kind=1), cloud (kind=2), or surface (kind=3) to a live actor."##
+            args_json: r##"{"type":"object","properties":{"id":{"type":"number"},"kind":{"type":"number"},"target":{"type":"entity"},"offset":{"type":"vec3"},"orient":{"type":"boolean"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"u32"},"field":{"type":"u32"},"limit":{"type":"u32"}},"required":["accepted","code","field","limit"]}"##
+        },
+        world.PluginMethod {
+            name: "enabled", command: true
+            about: r##"Enable or pause atmosphere evaluation and GPU presentation."##
+            args_json: r##"{"type":"object","properties":{"active":{"type":"boolean"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"u32"},"field":{"type":"u32"},"limit":{"type":"u32"}},"required":["accepted","code","field","limit"]}"##
+        },
+        world.PluginMethod {
+            name: "effects", command: true
+            about: r##"Update presentation effect bitmask (0..63), flashGain (0..1), and active cloud layers (1..2)."##
+            args_json: r##"{"type":"object","properties":{"effects":{"type":"number"},"flashGain":{"type":"number"},"layers":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"u32"},"field":{"type":"u32"},"limit":{"type":"u32"}},"required":["accepted","code","field","limit"]}"##
+        },
+        world.PluginMethod {
+            name: "setRegion", command: true
+            about: r##"Create or patch the global region (id=0) or a local weather region (id>=1) using a field bitmask."##
+            args_json: r##"{"type":"object","properties":{"id":{"type":"number"},"mask":{"type":"number"},"clear":{"type":"number"},"center":{"type":"vec3"},"radii":{"type":"vec3"},"rotation":{"type":"quat"},"shape":{"type":"number"},"priority":{"type":"number"},"fade":{"type":"number"},"density":{"type":"number"},"extinction":{"type":"number"},"wind":{"type":"vec3"},"coverage":{"type":"number"},"rain":{"type":"number"},"snow":{"type":"number"},"direct":{"type":"number"},"ambient":{"type":"number"},"hail":{"type":"number"},"gust":{"type":"vec3"},"turbulence":{"type":"number"},"scale":{"type":"number"},"period":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"u32"},"field":{"type":"u32"},"limit":{"type":"u32"}},"required":["accepted","code","field","limit"]}"##
+        },
+        world.PluginMethod {
+            name: "removeRegion", command: true
+            about: r##"Remove a local weather region by ID and cancel its transitions and attachment."##
+            args_json: r##"{"type":"object","properties":{"id":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"u32"},"field":{"type":"u32"},"limit":{"type":"u32"}},"required":["accepted","code","field","limit"]}"##
+        },
+        world.PluginMethod {
+            name: "setFlow", command: true
+            about: r##"Configure finite-core radial and swirl flow on an existing local weather region."##
+            args_json: r##"{"type":"object","properties":{"id":{"type":"number"},"axis":{"type":"vec3"},"radius":{"type":"number"},"radial":{"type":"number"},"swirl":{"type":"number"},"falloff":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"u32"},"field":{"type":"u32"},"limit":{"type":"u32"}},"required":["accepted","code","field","limit"]}"##
+        },
+        world.PluginMethod {
+            name: "setPrecip", command: true
+            about: r##"Configure rain/snow/hail droplet size, fall speed, wind response, impact, and splash on a region."##
+            args_json: r##"{"type":"object","properties":{"id":{"type":"number"},"size":{"type":"vec3"},"speed":{"type":"vec3"},"response":{"type":"vec3"},"impact":{"type":"number"},"splash":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"u32"},"field":{"type":"u32"},"limit":{"type":"u32"}},"required":["accepted","code","field","limit"]}"##
+        },
+        world.PluginMethod {
+            name: "setCloud", command: true
+            about: r##"Create or patch a seeded volumetric storm cloud bank."##
+            args_json: r##"{"type":"object","properties":{"id":{"type":"number"},"mask":{"type":"number"},"center":{"type":"vec3"},"extent":{"type":"vec3"},"shape":{"type":"number"},"seed":{"type":"number"},"coverage":{"type":"number"},"density":{"type":"number"},"anvil":{"type":"number"},"erosion":{"type":"number"},"softness":{"type":"number"},"deformation":{"type":"number"},"drift":{"type":"vec3"},"shadow":{"type":"number"},"procedural":{"type":"boolean"},"layer":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"u32"},"field":{"type":"u32"},"limit":{"type":"u32"}},"required":["accepted","code","field","limit"]}"##
+        },
+        world.PluginMethod {
+            name: "removeCloud", command: true
+            about: r##"Remove a cloud volume by ID and cancel its transitions and attachment."##
+            args_json: r##"{"type":"object","properties":{"id":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"u32"},"field":{"type":"u32"},"limit":{"type":"u32"}},"required":["accepted","code","field","limit"]}"##
+        },
+        world.PluginMethod {
+            name: "setSurface", command: true
+            about: r##"Create or patch a surface wetness, puddle, snow-cover, or shelter volume."##
+            args_json: r##"{"type":"object","properties":{"id":{"type":"number"},"mask":{"type":"number"},"center":{"type":"vec3"},"radii":{"type":"vec3"},"rotation":{"type":"quat"},"wetness":{"type":"number"},"standing":{"type":"number"},"snowCover":{"type":"number"},"shelter":{"type":"boolean"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"u32"},"field":{"type":"u32"},"limit":{"type":"u32"}},"required":["accepted","code","field","limit"]}"##
+        },
+        world.PluginMethod {
+            name: "removeSurface", command: true
+            about: r##"Remove a surface receiver by ID and cancel its attachment."##
+            args_json: r##"{"type":"object","properties":{"id":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"u32"},"field":{"type":"u32"},"limit":{"type":"u32"}},"required":["accepted","code","field","limit"]}"##
+        },
+        world.PluginMethod {
+            name: "transition", command: true
+            about: r##"Schedule a deterministic linear/smoothstep ramp or discrete switch on a region or cloud field."##
+            args_json: r##"{"type":"object","properties":{"id":{"type":"number"},"cloud":{"type":"boolean"},"field":{"type":"number"},"value":{"type":"vec3"},"duration":{"type":"number"},"easing":{"type":"number"},"switchTick":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"u32"},"field":{"type":"u32"},"limit":{"type":"u32"}},"required":["accepted","code","field","limit"]}"##
+        },
+        world.PluginMethod {
+            name: "strike", command: true
+            about: r##"Schedule a lightning strike with branched bolt geometry, thunder delay, and optional dynamic point light."##
+            args_json: r##"{"type":"object","properties":{"id":{"type":"number"},"startTick":{"type":"number"},"point":{"type":"vec3"},"height":{"type":"number"},"intensity":{"type":"number"},"attack":{"type":"number"},"decay":{"type":"number"},"seed":{"type":"number"},"listener":{"type":"vec3"},"speed":{"type":"number"},"cue":{"type":"number"},"lightLumens":{"type":"number"},"lightRadius":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"u32"},"field":{"type":"u32"},"limit":{"type":"u32"}},"required":["accepted","code","field","limit"]}"##
+        },
+        world.PluginMethod {
+            name: "attachment", command: false
+            about: r##"Inspect actor attachment state for a region, cloud, or surface."##
+            args_json: r##"{"type":"object","properties":{"id":{"type":"number"},"kind":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"attached":{"type":"boolean"},"available":{"type":"boolean"},"found":{"type":"boolean"},"id":{"type":"number"},"kind":{"type":"number"},"offset":{"type":"vec3"},"orient":{"type":"boolean"},"target":{"type":"entity"},"tick":{"type":"number"}},"required":["attached","available","found","id","kind","offset","orient","target","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "branch", command: false
+            about: r##"Query the deterministic branch ID for a lightning strike and branch index."##
+            args_json: r##"{"type":"object","properties":{"id":{"type":"number"},"index":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"branchId":{"type":"number"},"found":{"type":"boolean"},"id":{"type":"number"},"seed":{"type":"number"},"tick":{"type":"number"}},"required":["branchId","found","id","seed","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "budget", command: false
+            about: r##"Query simulation work, published buffer sizes, rebuild counts, and active transition counts."##
+            args_json: r##"{"type":"object","properties":{}}"##
+            result_json: r##"{"type":"object","properties":{"activeTransitions":{"type":"number"},"cells":{"type":"number"},"climateBytes":{"type":"number"},"hostCalls":{"type":"number"},"lightBytes":{"type":"number"},"limited":{"type":"boolean"},"rebuilds":{"type":"number"},"rendererCostAvailable":{"type":"boolean"},"steps":{"type":"number"},"stormBytes":{"type":"number"},"tick":{"type":"number"},"travelBytes":{"type":"number"},"updates":{"type":"number"},"work":{"type":"number"}},"required":["activeTransitions","cells","climateBytes","hostCalls","lightBytes","limited","rebuilds","rendererCostAvailable","steps","stormBytes","tick","travelBytes","updates","work"]}"##
+        },
+        world.PluginMethod {
+            name: "cloud", command: false
+            about: r##"Inspect a cloud bank by ID or paginate with cursor."##
+            args_json: r##"{"type":"object","properties":{"id":{"type":"number"},"cursor":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"anvil":{"type":"number"},"center":{"type":"vec3"},"coverage":{"type":"number"},"deformation":{"type":"number"},"density":{"type":"number"},"drift":{"type":"vec3"},"erosion":{"type":"number"},"extent":{"type":"vec3"},"featureSeed":{"type":"number"},"found":{"type":"boolean"},"id":{"type":"number"},"layer":{"type":"number"},"more":{"type":"boolean"},"next":{"type":"number"},"procedural":{"type":"boolean"},"rebuilds":{"type":"number"},"seed":{"type":"number"},"shadow":{"type":"number"},"shape":{"type":"number"},"softness":{"type":"number"},"tick":{"type":"number"}},"required":["found","id","more","next","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "contribution", command: false
+            about: r##"Paginate contributing regions, clouds, or surfaces at a world XYZ point."##
+            args_json: r##"{"type":"object","properties":{"point":{"type":"vec3"},"kind":{"type":"number"},"cursor":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"cloud":{"type":"number"},"flow":{"type":"vec3"},"found":{"type":"boolean"},"hail":{"type":"number"},"id":{"type":"number"},"kind":{"type":"number"},"mask":{"type":"number"},"mean":{"type":"vec3"},"more":{"type":"boolean"},"next":{"type":"number"},"priority":{"type":"number"},"rain":{"type":"number"},"seed":{"type":"number"},"shadow":{"type":"number"},"sheltered":{"type":"boolean"},"snow":{"type":"number"},"snowCover":{"type":"number"},"standing":{"type":"number"},"tick":{"type":"number"},"weight":{"type":"number"},"wetness":{"type":"number"}},"required":["found","id","kind","more","next","tick","weight"]}"##
+        },
+        world.PluginMethod {
+            name: "events", command: false
+            about: r##"Paginate scheduled lightning strike events within tick range [from, to]."##
+            args_json: r##"{"type":"object","properties":{"from":{"type":"number"},"to":{"type":"number"},"cursor":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"attack":{"type":"number"},"branchId":{"type":"number"},"cue":{"type":"number"},"decay":{"type":"number"},"emittedLumens":{"type":"number"},"flash":{"type":"number"},"flashId":{"type":"number"},"found":{"type":"boolean"},"height":{"type":"number"},"id":{"type":"number"},"intensity":{"type":"number"},"lightLumens":{"type":"number"},"lightRadius":{"type":"number"},"more":{"type":"boolean"},"next":{"type":"number"},"point":{"type":"vec3"},"seed":{"type":"number"},"soundId":{"type":"number"},"thunderTick":{"type":"number"},"tick":{"type":"number"}},"required":["found","id","more","next","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "field", command: false
+            about: r##"Sample the projected climate field v1 grid at a world XYZ point."##
+            args_json: r##"{"type":"object","properties":{"point":{"type":"vec3"}}}"##
+            result_json: r##"{"type":"object","properties":{"ambient":{"type":"number"},"clipped":{"type":"number"},"clouds":{"type":"number"},"density":{"type":"number"},"direct":{"type":"number"},"extinction":{"type":"number"},"inside":{"type":"boolean"},"mask":{"type":"number"},"rain":{"type":"number"},"snow":{"type":"number"},"tick":{"type":"number"},"weight":{"type":"number"},"wind":{"type":"number"}},"required":["ambient","clipped","clouds","density","direct","extinction","inside","mask","rain","snow","tick","weight","wind"]}"##
+        },
+        world.PluginMethod {
+            name: "inspect", command: false
+            about: r##"Inspect a weather region by ID or paginate with cursor."##
+            args_json: r##"{"type":"object","properties":{"id":{"type":"number"},"cursor":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"ambient":{"type":"number"},"axis":{"type":"vec3"},"center":{"type":"vec3"},"coverage":{"type":"number"},"density":{"type":"number"},"direct":{"type":"number"},"extinction":{"type":"number"},"fade":{"type":"number"},"falloff":{"type":"number"},"found":{"type":"boolean"},"gust":{"type":"vec3"},"hail":{"type":"number"},"id":{"type":"number"},"mask":{"type":"number"},"more":{"type":"boolean"},"next":{"type":"number"},"period":{"type":"number"},"priority":{"type":"number"},"radial":{"type":"number"},"radii":{"type":"vec3"},"radius":{"type":"number"},"rain":{"type":"number"},"rotation":{"type":"quat"},"scale":{"type":"number"},"seed":{"type":"number"},"shape":{"type":"number"},"snow":{"type":"number"},"swirl":{"type":"number"},"tick":{"type":"number"},"turbulence":{"type":"number"},"wind":{"type":"vec3"}},"required":["found","id","more","next","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "profile", command: false
+            about: r##"Inspect a region's precipitation profile by ID or paginate with cursor."##
+            args_json: r##"{"type":"object","properties":{"id":{"type":"number"},"cursor":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"authored":{"type":"boolean"},"found":{"type":"boolean"},"id":{"type":"number"},"impact":{"type":"number"},"more":{"type":"boolean"},"next":{"type":"number"},"response":{"type":"vec3"},"size":{"type":"vec3"},"speed":{"type":"vec3"},"splash":{"type":"number"},"tick":{"type":"number"}},"required":["authored","found","id","more","next","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "sample", command: false
+            about: r##"Evaluate exact continuous world-space atmosphere weather, wind, clouds, and surface masks."##
+            args_json: r##"{"type":"object","properties":{"point":{"type":"vec3"}}}"##
+            result_json: r##"{"type":"object","properties":{"active":{"type":"boolean"},"ambient":{"type":"number"},"clipped":{"type":"number"},"cloud":{"type":"number"},"coverage":{"type":"number"},"density":{"type":"number"},"direct":{"type":"number"},"extinction":{"type":"number"},"flow":{"type":"vec3"},"gust":{"type":"vec3"},"hail":{"type":"number"},"mean":{"type":"vec3"},"rain":{"type":"number"},"scriptWind":{"type":"number"},"seed":{"type":"number"},"shadow":{"type":"number"},"sheltered":{"type":"boolean"},"snow":{"type":"number"},"snowCover":{"type":"number"},"standing":{"type":"number"},"surfaceAvailable":{"type":"boolean"},"tick":{"type":"number"},"unsupported":{"type":"number"},"version":{"type":"number"},"wetness":{"type":"number"},"wind":{"type":"vec3"},"windAvailable":{"type":"boolean"}},"required":["active","rain","snow","wind","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "sampleBatch", command: false
+            about: r##"Evaluate up to 4 world-space XYZ points in a single batch call."##
+            args_json: r##"{"type":"object","properties":{"points":{"type":"array","items":{"type":"vec3"},"minItems":4,"maxItems":4},"size":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"active":{"type":"boolean"},"ambient":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"clipped":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"cloud":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"coverage":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"density":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"direct":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"extinction":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"flow":{"type":"array","items":{"type":"vec3"},"minItems":4,"maxItems":4},"gust":{"type":"array","items":{"type":"vec3"},"minItems":4,"maxItems":4},"hail":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"mean":{"type":"array","items":{"type":"vec3"},"minItems":4,"maxItems":4},"rain":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"shadow":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"sheltered":{"type":"array","items":{"type":"boolean"},"minItems":4,"maxItems":4},"size":{"type":"number"},"snow":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"snowCover":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"standing":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"surfaceAvailable":{"type":"array","items":{"type":"boolean"},"minItems":4,"maxItems":4},"tick":{"type":"number"},"wetness":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"wind":{"type":"array","items":{"type":"vec3"},"minItems":4,"maxItems":4},"windAvailable":{"type":"array","items":{"type":"boolean"},"minItems":4,"maxItems":4}},"required":["active","size","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "status", command: false
+            about: r##"Query overall atmosphere domain status, active counts, grid resolution, and script baseline."##
+            args_json: r##"{"type":"object","properties":{}}"##
+            result_json: r##"{"type":"object","properties":{"active":{"type":"boolean"},"cells":{"type":"number"},"center":{"type":"vec3"},"clipped":{"type":"number"},"clouds":{"type":"number"},"effects":{"type":"number"},"events":{"type":"number"},"fade":{"type":"number"},"flashGain":{"type":"number"},"layers":{"type":"number"},"mask":{"type":"number"},"owner":{"type":"number"},"published":{"type":"number"},"rebuilds":{"type":"number"},"regions":{"type":"number"},"requested":{"type":"vec3"},"resolution":{"type":"vec3"},"script":{"type":"quat"},"seed":{"type":"number"},"spacing":{"type":"vec3"},"span":{"type":"vec3"},"surfaces":{"type":"number"},"tick":{"type":"number"},"unsupported":{"type":"number"},"version":{"type":"number"},"windAxis":{"type":"vec3"}},"required":["active","cells","clouds","events","regions","surfaces","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "surface", command: false
+            about: r##"Inspect a surface receiver by ID or paginate with cursor."##
+            args_json: r##"{"type":"object","properties":{"id":{"type":"number"},"cursor":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"center":{"type":"vec3"},"found":{"type":"boolean"},"id":{"type":"number"},"more":{"type":"boolean"},"next":{"type":"number"},"radii":{"type":"vec3"},"rotation":{"type":"quat"},"shelter":{"type":"boolean"},"snowCover":{"type":"number"},"standing":{"type":"number"},"tick":{"type":"number"},"wetness":{"type":"number"}},"required":["found","id","more","next","tick"]}"##
+        },
+    ]
+}
+
+// ============================================================================
+// Trait Implementations (`PluginState`, `PluginServices`, `WorldPlugin`)
+// ============================================================================
+
+impl pe_plugin.PluginState for SimState {
+    fn snapshot(s: SimState) -> Vec<u8> {
+        pe_plugin.PluginState.snapshot(s.atmosphere)
+    }
+
+    fn restore(mut s: SimState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        pe_plugin.PluginState.restore(mut s.atmosphere, bytes)?
+    }
+}
+
+impl world.PluginServices for SimState {
+    fn air(s: SimState, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.AtmosphereSample> {
+        .Some(pe_plugin.AtmosphereField.sample(s.atmosphere, point, seconds))
+    }
+
+    fn collect_lights(s: SimState, mut out: Vec<pe_plugin.PluginLight>) {
+        pe_plugin.LightFeed.collect_lights(s.atmosphere, mut out)
+    }
+}
+
+priv fn atmo_refused(e: AtmosphereError) -> pe_plugin.PluginError {
+    .ValidationFailed { reason: e.message.clone() }
+}
+
+priv fn parse_atmo_world_args(args_json: str) -> std.json.Value fails { pe_plugin.PluginError } {
+    let trimmed = args_json.trim()
+    if trimmed.is_empty() { return jobj_empty() }
+    parse_json_str(trimmed) catch {
+        AtmosphereError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message }
+    }
+}
+
+impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
+    fn id(_p: Sim<O>) -> str { PLUGIN_ID.clone() }
+
+    fn dependencies(_p: Sim<O>) -> Vec<str> { Vec.new<str>() }
+
+    fn optional_dependencies(_p: Sim<O>) -> Vec<str> { Vec.new<str>() }
+
+    fn is_active(_p: Sim<O>, project: world.Project) -> bool {
+        world_project_uses_atmosphere(project)
+    }
+
+    fn validate_project(_p: Sim<O>, project: world.Project) -> Vec<world.Issue> {
+        atmosphere_world_issues(project)
+    }
+
+    fn components(_p: Sim<O>) -> Vec<world.PluginComponent> { script_components() }
+
+    fn methods(_p: Sim<O>) -> Vec<world.PluginMethod> {
+        atmosphere_methods()
+    }
+
+    fn start(
+        _p: Sim<O>,
+        project: world.Project,
+        config_json: str,
+        _seed: u32,
+        _terrain: world.Terrain,
+    ) -> SimState fails { pe_plugin.PluginError } {
+        let atmosphere = atmosphere_from_world_project(project, config_json) catch {
+            e => fail atmo_refused(e)
+        }
+        SimState { atmosphere: move atmosphere }
+    }
+
+    fn pre_physics(
+        _p: Sim<O>,
+        mut state: SimState,
+        at: world.PluginTick,
+        _terrain: world.Terrain,
+        _others: O,
+        mut physics: world.Physics,
+        mut poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        // Refresh baseline weather from the world tick before sibling plugins (ocean, fluids,
+        // vegetation, cloth, vfx) sample `PluginServices.air`.
+        state.atmosphere.baseline_weather = at.weather.current()
+        state.atmosphere.p[4u64] = state.atmosphere.weather_row()
+        if state.atmosphere.initialized {
+            let ptbl = build_pose_table(state.atmosphere, physics, poses, .None)
+            state.atmosphere.update_anchors(ptbl)
+        }
+    }
+
+    fn post_physics(
+        _p: Sim<O>,
+        mut state: SimState,
+        at: world.PluginTick,
+        _terrain: world.Terrain,
+        _others: O,
+        mut physics: world.Physics,
+        mut poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        let w = at.weather.current()
+        let ptbl = build_pose_table(state.atmosphere, physics, poses, .None)
+        state.atmosphere.step_tick(at.tick, w, ptbl)
+    }
+
+    fn shift_frame(_p: Sim<O>, mut state: SimState, delta: [f32; 3]) fails { pe_plugin.PluginError } {
+        state.atmosphere.shift(delta)
+    }
+
+    fn refresh(
+        _p: Sim<O>,
+        mut state: SimState,
+        _terrain: world.Terrain,
+        physics: world.Physics,
+        poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        if state.atmosphere.initialized {
+            let ptbl = build_pose_table(state.atmosphere, physics, poses, .None)
+            state.atmosphere.update_anchors(ptbl)
+            state.atmosphere.rebuild_grid()
+            state.atmosphere.rebuild_lights_readonly()
+            state.atmosphere.sync_world_anchor()
+        }
+    }
+
+    fn query(
+        _p: Sim<O>,
+        state: SimState,
+        method: str,
+        args_json: str,
+        _at: world.PluginTick,
+        _terrain: world.Terrain,
+        _others: O,
+        _physics: world.Physics,
+        _poses: world.Poses,
+    ) -> str fails { pe_plugin.PluginError } {
+        if !is_atmosphere_query(method) {
+            fail pe_plugin.PluginError.UnknownMethod { plugin: PLUGIN_ID.clone(), method: method.clone() }
+        }
+        let args = parse_atmo_world_args(args_json)?
+        let out = state.atmosphere.query_json(method, args) catch {
+            AtmosphereError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message }
+        }
+        jencode_canonical(out)
+    }
+
+    fn command(
+        _p: Sim<O>,
+        mut state: SimState,
+        method: str,
+        args_json: str,
+        at: world.PluginTick,
+        _terrain: world.Terrain,
+        _others: O,
+        mut physics: world.Physics,
+        mut poses: world.Poses,
+    ) -> str fails { pe_plugin.PluginError } {
+        if !is_atmosphere_command(method) {
+            fail pe_plugin.PluginError.UnknownMethod { plugin: PLUGIN_ID.clone(), method: method.clone() }
+        }
+        let args = parse_atmo_world_args(args_json)?
+        let extra_target: Option<str> = match jget(args, "target") {
+            .Some(tv) => match tv.as_str() { .Some(s) => .Some(s.clone()), .None => .None }
+            .None => .None
+        }
+        let ptbl = build_pose_table(state.atmosphere, physics, poses, extra_target)
+        let out = state.atmosphere.execute_command(method, args, at.tick, ptbl)
+        jencode_canonical(out)
+    }
+}

@@ -1,0 +1,114 @@
+/// A shipped native game binds the exact module and ABI cache key to its
+/// executable. Editable projects cannot choose a path or a digest for it.
+namespace pe_script
+
+priv const GAME_STAMP_TAG: str = "PE_NATIVE_GAME_STAMP_01|"
+priv const GAME_STAMP_BYTES: u64 = 192u64
+
+pub struct NativeGameStamp {
+    pub source: str
+    pub cache_key: str
+    pub sha256: str
+}
+
+/// The ordered compiler inputs are identical after decoding a sealed game.
+/// Use their source text, never the machine-local cache or installation.
+pub fn GameScripts.ship_identity(s: GameScripts, project: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("pe.Frame/1\n${std.json.encode(project)}\n${std.json.encode(s.main)}\n")
+    for f in s.files {
+        bytes.push_str("file ${std.json.encode(f.name)} ${pe_codec.digest_str(f.text)}\n")
+    }
+    for pair in s.behaviors {
+        bytes.push_str("behavior ${std.json.encode(pair.0)} ${std.json.encode(pair.1)}\n")
+    }
+    pe_codec.digest(bytes.view_of())
+}
+
+priv fn game_stamp_decode(bytes: [u8]) -> Result<Option<NativeGameStamp>,str> {
+    if bytes.len()!=GAME_STAMP_BYTES { return .Err("Incomplete native game binding") }
+    let blank = true
+    let valid = true
+    for c in bytes {
+        if c!=45u8 { blank = false }
+        if !(c>=48u8 && c<=57u8) && !(c>=97u8 && c<=102u8) { valid = false }
+    }
+    if blank { return .Ok(.None) }
+    if !valid { return .Err("Invalid native game binding") }
+    .Ok(.Some(NativeGameStamp {
+        source: std.text.from_utf8_lossy(bytes[0u64..64u64])
+        cache_key: std.text.from_utf8_lossy(bytes[64u64..128u64])
+        sha256: std.text.from_utf8_lossy(bytes[128u64..192u64])
+    }))
+}
+
+/// Read the constant from the loaded image rather than a manifest or argv.
+pub fn linked_native_game() -> Result<Option<NativeGameStamp>,str> needs { GameDlRaw } {
+    let bytes = [0u8;192]
+    if GameDlRaw.game_stamp(mut bytes)!=0i32 { return .Err("Cannot read native game binding") }
+    game_stamp_decode(bytes)
+}
+
+priv fn native_game_offset(image: [u8]) -> Result<Option<u64>,str> {
+    let tag: [u8] = GAME_STAMP_TAG
+    if image.len() < tag.len()+GAME_STAMP_BYTES { return .Ok(.None) }
+    let found: Option<u64> = .None
+    for start in 0u64..(image.len()-tag.len()-GAME_STAMP_BYTES+1u64) {
+        if image[start]!=tag[0u64] { continue }
+        let offset = start+tag.len()
+        let matches = true
+        for k in 1u64..tag.len() {
+            if image[start+k]!=tag[k] { matches = false; break }
+        }
+        if !matches { continue }
+        if found is .Some(_) { return .Err("Ambiguous native game binding in player") }
+        found = .Some(offset)
+    }
+    .Ok(found)
+}
+
+pub fn native_game_in_image(image: [u8]) -> Result<Option<NativeGameStamp>,str> {
+    let .Some(offset) = native_game_offset(image)? else { return .Ok(.None) }
+    game_stamp_decode(image[offset..(offset+GAME_STAMP_BYTES)])
+}
+
+pub fn NativeGameStamp.bind(g: NativeGameStamp, mut image: [u8]) -> Result<(),str> {
+    let .Some(offset) = native_game_offset(image)? else {
+        return .Err("This player predates standalone native game support. Rebuild the desktop player")
+    }
+    if game_stamp_decode(image[offset..(offset+GAME_STAMP_BYTES)])? is .Some(_) {
+        return .Err("This player is already bound to a game")
+    }
+    let payload: [u8] = "${g.source}${g.cache_key}${g.sha256}"
+    if g.source.len()!=64u64 || g.cache_key.len()!=64u64 || g.sha256.len()!=64u64 || game_stamp_decode(payload)? is .None {
+        return .Err("Invalid native game binding")
+    }
+    for i in 0u64..GAME_STAMP_BYTES { image[offset+i] = payload[i] }
+    .Ok(())
+}
+
+test "native game binding is unique and committed in the executable" {
+    provide { GameDlRaw } {
+        let .Ok(.None) = linked_native_game() else { assert false; return }
+    }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("prefix")
+    bytes.push_str(GAME_STAMP_TAG)
+    for _ in 0u64..GAME_STAMP_BYTES { bytes.push_byte(45u8) }
+    bytes.push_str("end")
+    let marker = std.bytes.of_str(bytes.into_str_lossy())
+    let stamp = NativeGameStamp {
+        source: pe_codec.digest_str("example source")
+        cache_key: pe_codec.digest_str("compiler")
+        sha256: pe_codec.sha256_str("native game")
+    }
+    assert native_game_in_image(marker.view_of()) is .Ok(.None)
+    assert stamp.bind(mut marker.view_of_mut()).is_ok()
+    assert stamp.bind(mut marker.view_of_mut()).is_err()
+    let .Ok(.Some(second)) = native_game_in_image(marker.view_of()) else { assert false; return }
+    assert second.source==stamp.source && second.cache_key==stamp.cache_key && second.sha256==stamp.sha256
+    marker[6u64+GAME_STAMP_TAG.len()] = 47u8
+    assert native_game_in_image(marker.view_of()).is_err()
+    marker[6u64] = 32u8
+    assert stamp.bind(mut marker.view_of_mut()).is_err()
+}

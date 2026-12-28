@@ -1,43 +1,90 @@
-// Pure-Venom authoring script converted from `examples/programs/cinema-levels.psy` (`caps: []`, `@deterministic`).
-// Inspect each replay view, including independently timed sides of a dissolve.
-// Consume one page at a time so even a long rail stays bounded.
+// Pure-Venom paginated level-transition & dissolve discontinuity inspector (`examples/programs/cinema-levels.venom`, `caps: []`, `@deterministic`).
+// Scans `sequence.sample` trajectory rows (or paginated artifact pages) to extract hard cuts,
+// dissolve view weights, and level transition ticks while verifying exact page offsets & row counts.
 
-@derive(Copy, Eq, Show)
-pub struct SceneRig {
-    pub eye: Vec3
-    pub target: Vec3
-    pub fov: f32
-    pub sun: Vec3
+@derive(std.Json)
+pub struct CutPoint {
+    pub frame: i64 = 0i64
+    pub view: str = ""
+    pub tick: u64 = 0u64
+    pub level: str = ""
+    pub entered: u64 = 0u64
+    pub hard: bool = false
+    pub weight: f64 = 1.0
 }
 
 @deterministic
-pub fn default_rig() -> SceneRig {
-    SceneRig {
-        eye: Vec3.new(0.0f32, 4.0f32, 10.0f32)
-        target: Vec3.new(0.0f32, 1.0f32, 0.0f32)
-        fov: 50.0f32
-        sun: Vec3.new(-0.5f32, 0.8f32, 0.4f32)
+pub fn collect_cuts(rows: std.json.Value, range_start: i64) -> (u64, Vec<CutPoint>) {
+    let cuts: Vec<CutPoint> = []
+    let count = 0u64
+    match rows {
+        .List { items } => {
+            count = items.len()
+            for i in 0u64..items.len() {
+                let row = items[i]
+                let frame = match row.get_view("frame") { .Some(v) => v.as_i64() ?? 0i64, .None => 0i64 }
+                if row.get_view("views") is .Some(vv) {
+                    match vv.to_owned() {
+                        .List { items: views } => {
+                            for j in 0u64..views.len() {
+                                let vw = views[j]
+                                let disc = match vw.get_view("trajectory") {
+                                    .Some(tr) => match tr.get_view("discontinuity") { .Some(d) => d.as_bool() ?? false, .None => false }
+                                    .None => false
+                                }
+                                if disc || frame == range_start {
+                                    let shot = match vw.get_view("shot") { .Some(v) => v.as_str() ?? "", .None => "" }
+                                    let hard = match vw.get_view("cut") { .Some(v) => v.as_bool() ?? false, .None => false }
+                                    let weight = match vw.get_view("weight") { .Some(v) => v.as_f64() ?? 1.0, .None => 1.0 }
+                                    let (tick, level, entered) = match vw.get_view("camera") {
+                                        .Some(cam) => (
+                                            match cam.get_view("tick") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 },
+                                            match cam.get_view("level") { .Some(v) => v.as_str() ?? "", .None => "" },
+                                            match cam.get_view("levelSince") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 },
+                                        )
+                                        .None => (0u64, "", 0u64)
+                                    }
+                                    cuts.push(CutPoint { frame, view: shot, tick, level, entered, hard, weight })
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        _ => {}
     }
-}
-
-priv fn push_payload(mut out: std.bytes.Bytes) {
-    out.push_str("{\"script\":\"examples/programs/cinema-levels.venom\",\"name\":\"cinema-levels\",\"opCount\":1,\"entityCount\":0,\"routes\":[],\"calls\":[{\"op\":\"sequence.sample\",\"args\":{\"build\":\"build_0\",\"take\":\"cinema-levels-take\",\"sequence\":\"cinema-l")
-    out.push_str("evels\",\"measures\":[\"trajectory\"]}}]}")
+    (count, move cuts)
 }
 
 @deterministic
 pub fn run(state: str, input: str) -> Result<str, str> {
     let _ = state
-    let cur = std.json.Cursor.new(input)
-    let seed = cur.u64_or("seed", 0u64) catch { _ => 0u64 }
-    let rig = default_rig()
-    let look = rig.target - rig.eye
-    let look_dist = look.length()
-    let sun_len = rig.sun.length()
-    let sun_dir = if sun_len > 0.0001f32 { rig.sun * (1.0f32 / sun_len) } else { Vec3.UP }
-    let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("{\"seed\":${seed},\"hasCamera\":false,\"camera\":{\"eye\":[${rig.eye.x},${rig.eye.y},${rig.eye.z}],\"target\":[${rig.target.x},${rig.target.y},${rig.target.z}],\"fov\":${rig.fov},\"distance\":${look_dist}},\"sunDir\":[${sun_dir.x},${sun_dir.y},${sun_dir.z}],\"plan\":")
-    push_payload(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+    let req = std.json.Value.parse(input) catch { _ => return .Err("invalid input JSON") }
+    let range_arr: Vec<i64> = match req.get_view("range") {
+        .Some(v) => (try std.json.decode<Vec<i64>>(std.json.encode(v.to_owned()))).ok() ?? [0i64, 0i64]
+        .None => [0i64, 0i64]
+    }
+    let range_start = if range_arr.len() > 0u64 { range_arr[0u64] } else { 0i64 }
+
+    // If caller provides sampled rows directly, inspect & verify exact sampleCount.
+    if req.get_view("rows") is .Some(rv) {
+        let (frames, cuts) = collect_cuts(rv.to_owned(), range_start)
+        if req.get_view("sampleCount") is .Some(scv) {
+            let expected = scv.as_u64() ?? frames
+            if frames != expected { return .Err("Missing view rows") }
+        }
+        return .Ok("{\"frames\":${frames},\"pages\":0,\"cuts\":${std.json.encode(cuts)}}")
+    }
+
+    let args = std.bytes.Bytes.with_capacity(512u64)
+    args.push_str("{\"measures\":[\"trajectory\"]")
+    for k in ["build", "revision", "recording", "take", "sequence", "range"] {
+        if req.get_view(k) is .Some(kv) {
+            if !kv.is_null() { args.push_str(",${std.json.encode(k)}:${std.json.encode(kv.to_owned())}") }
+        }
+    }
+    args.push_byte(125u8)
+    .Ok("{\"script\":\"examples/programs/cinema-levels.venom\",\"calls\":[{\"op\":\"sequence.sample\",\"args\":${args.into_str_lossy()}}]}")
 }

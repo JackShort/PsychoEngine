@@ -1,0 +1,998 @@
+/// Non-mutating sequence & shot inspection (`plugins/cinema/src/inspection.rs`).
+/// Computes trajectory kinematics, subject projection, safe margins, clearance,
+/// sight-lines, depth-of-field, and contiguous violation/occluder interval summaries.
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_cinema
+
+pub struct ReviewConfig {
+    pub subjects: Vec<str>
+    pub measures: Vec<str>
+    pub safe: Option<[f64; 4]>
+    pub radius: f64
+    pub focus_tolerance_px: Option<f64>
+}
+
+pub fn ReviewConfig.default() -> ReviewConfig {
+    let ms = Vec.with_capacity<str>(3u64)
+    ms.push("trajectory")
+    ms.push("screenBounds")
+    ms.push("composition")
+    ReviewConfig {
+        subjects: Vec.new<str>()
+        measures: move ms
+        safe: .None
+        radius: 0.15
+        focus_tolerance_px: .None
+    }
+}
+
+pub fn ReviewConfig.clone_cfg(r: ReviewConfig) -> ReviewConfig {
+    let subs = Vec.with_capacity<str>(r.subjects.len())
+    for i in 0u64..r.subjects.len() { subs.push(r.subjects[i].clone()) }
+    let ms = Vec.with_capacity<str>(r.measures.len())
+    for i in 0u64..r.measures.len() { ms.push(r.measures[i].clone()) }
+    ReviewConfig {
+        subjects: move subs
+        measures: move ms
+        safe: r.safe
+        radius: r.radius
+        focus_tolerance_px: r.focus_tolerance_px
+    }
+}
+
+pub fn ReviewConfig.from_args(a: std.json.Value) -> ReviewConfig fails { CinemaError } {
+    let r = ReviewConfig.default()
+    if jget(a, "subjects") is .Some(sv) {
+        if !sv.is_null() {
+            let subs = match jread_str_vec(a, "subjects", "review")? {
+                .Some(v) => move v
+                .None => Vec.new<str>()
+            }
+            let seen = pe_codec.SortedMap.new<u8>()
+            for i in 0u64..subs.len() {
+                if !pe_plugin.valid_id(subs[i]) || seen.contains(subs[i]) {
+                    fail cin_err("choose distinct valid subject IDs or bindings")
+                }
+                let _ = seen.insert(subs[i].clone(), 1u8)
+            }
+            r.subjects = move subs
+        }
+    }
+    if jget(a, "measures") is .Some(mv) {
+        if !mv.is_null() {
+            let ms = match jread_str_vec(a, "measures", "review")? {
+                .Some(v) => move v
+                .None => Vec.new<str>()
+            }
+            for i in 0u64..ms.len() {
+                let m = ms[i]
+                if m != "trajectory" && m != "screenBounds" && m != "composition"
+                    && m != "clearance" && m != "meshClearance" && m != "visibility"
+                    && m != "obstruction" && m != "focus" && m != "depthOfField" {
+                    fail cin_err("unknown measure ${m}")
+                }
+            }
+            r.measures = move ms
+        }
+    }
+    if jget(a, "safe") is .Some(sf) {
+        if !sf.is_null() {
+            let rect = jread_vec4_f64(a, "safe", default_safe(), "review")?
+            if !valid_rect(rect) {
+                fail cin_err("expected normalized safe rectangle [left,top,right,bottom]")
+            }
+            r.safe = .Some(rect)
+        }
+    }
+    if jhas(a, "radius") {
+        r.radius = jread_f64(a, "radius", 0.15, "review")?
+    }
+    if !std.f64.is_finite(r.radius) || r.radius < 0.0 || r.radius > 10.0 {
+        fail cin_err("camera radius must be 0–10 metres")
+    }
+    if jget(a, "focusTolerancePx") is .Some(ft) {
+        if !ft.is_null() {
+            let tol = jread_f64(a, "focusTolerancePx", 1.0, "review")?
+            r.focus_tolerance_px = .Some(tol)
+        }
+    }
+    let lim = r.focus_limit()
+    if !std.f64.is_finite(lim) || lim < 0.01 || lim > 4096.0 {
+        fail cin_err("focusTolerancePx must be between 0.01 and 4096 output pixels")
+    }
+    r
+}
+
+pub fn ReviewConfig.focus_limit(r: ReviewConfig) -> f64 {
+    match r.focus_tolerance_px { .Some(v) => v, .None => 1.0 }
+}
+
+pub fn ReviewConfig.has(r: ReviewConfig, k: str) -> bool {
+    if k == "depthOfField" && (r.focus_tolerance_px is .Some(_)) { return true }
+    for i in 0u64..r.measures.len() {
+        let m = r.measures[i]
+        if m == k { return true }
+        if k == "clearance" && (m == "obstruction" || m == "meshClearance") { return true }
+    }
+    false
+}
+
+pub fn ReviewConfig.ids(r: ReviewConfig, s: Shot) -> Vec<str> {
+    let ids = Vec.with_capacity<str>(r.subjects.len() + 2u64)
+    for i in 0u64..r.subjects.len() { ids.push(r.subjects[i].clone()) }
+    if s.framing is .Some(fit) {
+        for fi in 0u64..2u64 {
+            let fid = fit.subjects[fi]
+            let found = for j in 0u64..ids.len() { if ids[j] == fid { break true } } else { false }
+            if !found { ids.push(fid.clone()) }
+        }
+    }
+    if ids.is_empty() {
+        let bs = s.binds()
+        for bi in 0u64..bs.len() {
+            let bid = bs[bi]
+            let found = for j in 0u64..ids.len() { if ids[j] == bid { break true } } else { false }
+            if !found { ids.push(bid.clone()) }
+        }
+    }
+    ids
+}
+
+pub fn mask_path_for(frame: u32, view_idx: u64, sub_idx: u64) -> str {
+    let f6 = pad_u32(frame, 6u64)
+    let v2 = pad_u32(view_idx.to_u32(), 2u64)
+    let s2 = pad_u32(sub_idx.to_u32(), 2u64)
+    "masks/${f6}-${v2}-${s2}.png"
+}
+
+pub fn ReviewConfig.masks(r: ReviewConfig, seq: Sequence, frame: u32) -> Vec<str> {
+    let out = Vec.new<str>()
+    if !r.has("visibility") { return out }
+    let vs = seq.views(frame)
+    for i in 0u64..vs.len() {
+        let s = seq.shots[vs[i].shot_index]
+        let ids = r.ids(s)
+        for j in 0u64..ids.len() {
+            out.push(mask_path_for(frame, i, j))
+        }
+    }
+    out
+}
+
+pub fn ReviewConfig.to_json(r: ReviewConfig) -> std.json.Value {
+    let o = JObj.new()
+    o.put("subjects", jstr_list(r.subjects.view_of()))
+    o.put("measures", jstr_list(r.measures.view_of()))
+    o.put("safe", match r.safe { .Some(v) => jvec4_f64(v), .None => jnull() })
+    o.put("radius", jf64(r.radius))
+    if r.focus_tolerance_px is .Some(ft) {
+        o.put("focusTolerancePx", jf64(ft))
+    }
+    o.build()
+}
+
+pub fn viewport_json(seq: Sequence, width: u32, height: u32) -> std.json.Value fails { CinemaError } {
+    if seq.aspect is .Some(asp) {
+        if width.to_u64() * asp[1u64].to_u64() != height.to_u64() * asp[0u64].to_u64() {
+            fail cin_err("viewport must preserve authored aspect ${asp[0u64]}:${asp[1u64]}")
+        }
+    }
+    let sh = seq.sensor_mm * (seq.crop[2u64] - seq.crop[0u64]) * height.to_f64() / width.to_f64() / (seq.crop[3u64] - seq.crop[1u64])
+    let o = JObj.new()
+    o.put("width", ju32(width))
+    o.put("height", ju32(height))
+    o.put("crop", jvec4_f64(seq.crop))
+    o.put("origin", jstr("top-left"))
+    o.put("bounds", jstr("left, top, right, bottom"))
+    o.put("sensorMm", jvec2_f64([seq.sensor_mm, sh]))
+    o.build()
+}
+
+pub struct Inspector {
+    pub review: ReviewConfig
+    pub clearance: ClearanceScene
+    pub distance: pe_codec.SortedMap<Vec<f64>>
+    pub viewport: std.json.Value
+}
+
+pub fn Inspector.new(d: Director, review: ReviewConfig) -> Inspector fails { CinemaError } {
+    let distance = pe_codec.SortedMap.new<Vec<f64>>()
+    for si in 0u64..d.seq.shots.len() {
+        let s = d.seq.shots[si]
+        let count = (s.range[1u64] - s.range[0u64]).to_u64()
+        let path = Vec.with_capacity<f64>(count)
+        let has_prev = false
+        let prev_tick: u32 = 0u32
+        let prev_eye = pe_math.DVec3.zero()
+        let length: f64 = 0.0
+        for f in s.range[0u64]..s.range[1u64] {
+            let c = d.camera(s, f.to_f64())?
+            if has_prev && d.take.continuous(prev_tick, c.tick) {
+                length = length + dvec3_distance(prev_eye, c.eye)
+            }
+            path.push(length)
+            has_prev = true
+            prev_tick = c.tick
+            prev_eye = c.eye
+        }
+        let _ = distance.insert(s.id.clone(), move path)
+    }
+    let vp = viewport_json(d.seq, d.width, d.height)?
+    let cs = ClearanceScene.from_scene(d.scene, review.has("clearance"))
+    Inspector {
+        review: review.clone_cfg()
+        clearance: move cs
+        distance: move distance
+        viewport: move vp
+    }
+}
+
+priv fn Inspector.trajectory(
+    ins: Inspector,
+    d: Director,
+    s: Shot,
+    frame: u32,
+    c: CameraSample,
+    prev: Option<CameraSample>,
+) -> std.json.Value fails { CinemaError } {
+    let hz = d.seq.fps[0u64].to_f64() / d.seq.fps[1u64].to_f64()
+    let q = c.to_view().rotation()
+    let has_prev = prev is .Some(_)
+    let speed_opt: Option<pe_math.DVec3> = match prev {
+        .Some(v) => {
+            let p_eye = v.eye.add(d.take.moved(v.tick, c.tick))
+            .Some(c.eye.sub(p_eye).scale(hz))
+        }
+        .None => .None
+    }
+    let accel_opt: Option<pe_math.DVec3> = .None
+    if frame >= s.range[0u64] + 2u32 && prev is .Some(last) && d.same_level(s, c.tick, frame.to_f64() - 2.0) {
+        let prior = d.camera(s, (frame - 2u32).to_f64())?
+        let last_eye = last.eye.add(d.take.moved(last.tick, c.tick))
+        let prior_eye = prior.eye.add(d.take.moved(prior.tick, c.tick))
+        accel_opt = .Some(c.eye.sub(last_eye.scale(2.0)).add(prior_eye).scale(hz * hz))
+    }
+    let ang_opt: Option<pe_math.DVec3> = match prev {
+        .Some(p) => {
+            let delta = q.mul_quat(p.to_view().rotation().conjugate())
+            if delta.w < 0.0 {
+                delta = pe_math.DQuat { x: -delta.x, y: -delta.y, z: -delta.z, w: -delta.w }
+            }
+            .Some(dquat_to_scaled_axis(delta).scale(hz))
+        }
+        .None => .None
+    }
+    let dist: f64 = match ins.distance.get_view(s.id) {
+        .Some(ds) => {
+            let idx = (frame - s.range[0u64]).to_u64()
+            if idx < ds.len() { ds[idx] } else { 0.0 }
+        }
+        .None => 0.0
+    }
+    let o = JObj.new()
+    o.put("rotation", jvec4_f64(q.to_array()))
+    o.put("distanceMeters", jf64(dist))
+    o.put("discontinuity", jbool(!has_prev))
+    o.put("velocityMetersPerSecond", match speed_opt { .Some(v) => jvec3_f64(v.to_array()), .None => jnull() })
+    o.put("speedMetersPerSecond", match speed_opt { .Some(v) => jf64(v.length()), .None => jnull() })
+    o.put("accelerationMetersPerSecondSquared", match accel_opt { .Some(v) => jvec3_f64(v.to_array()), .None => jnull() })
+    o.put("angularVelocityRadiansPerSecond", match ang_opt { .Some(v) => jvec3_f64(v.to_array()), .None => jnull() })
+    o.put("angularSpeedRadiansPerSecond", match ang_opt { .Some(v) => jf64(v.length()), .None => jnull() })
+    o.build()
+}
+
+priv fn subject_fallback(seq: Sequence, id: str, state: str, reason: str) -> std.json.Value {
+    let ent_name: str = match seq.bindings.get_view(id) {
+        .Some(b) => b.entity.clone()
+        .None => id.clone()
+    }
+    let vis = JObj.new()
+    vis.put("status", jstr(state))
+    vis.put("visibleFraction", jnull())
+    let o = JObj.new()
+    o.put("id", jstr(id))
+    o.put("entity", jstr(ent_name))
+    o.put("status", jstr(state))
+    o.put("reason", jstr(reason))
+    o.put("anchor", jnull())
+    o.put("anchorPx", jnull())
+    o.put("bounds", jnull())
+    o.put("boundsPx", jnull())
+    o.put("motionPxPerSecond", jnull())
+    o.put("visibleBounds", jnull())
+    o.put("visibleBoundsPx", jnull())
+    o.put("composition", jnull())
+    o.put("visibility", vis.build())
+    o.build()
+}
+
+priv fn Inspector.subject(
+    ins: Inspector,
+    d: Director,
+    s: Shot,
+    frame: u32,
+    id: str,
+    c: CameraSample,
+    prev: Option<CameraSample>,
+    safe: [f64; 4],
+) -> std.json.Value {
+    let sub_res = try d.take.subject(id, c.raw, s, frame.to_f64())
+    let .Ok((shape, pose)) = move sub_res else {
+        return subject_fallback(d.seq, id, "missing", "unresolved, retired or hidden binding")
+    }
+    let view = c.to_view()
+    let anc_res = try d.take.anchor(id, c.raw, s, frame.to_f64())
+    let .Ok(target) = move anc_res else {
+        return subject_fallback(d.seq, id, "missing", "rig target unavailable at exposure")
+    }
+    let at = target.at
+    let center = view.local(at)
+    let anchor: Option<pe_math.DVec2> = if center.z > 1e-9 { .Some(view.project(center)) } else { .None }
+    let motion: Option<[f64; 2]> = .None
+    if prev is .Some(before) && anchor is .Some(xy) {
+        let last = before.to_view()
+        let prev_anc = try d.take.anchor(id, before.raw, s, (frame - 1u32).to_f64())
+        if prev_anc is .Ok(p) {
+            let pt = last.local(p.at)
+            if pt.z > 1e-9 {
+                let hz = d.seq.fps[0u64].to_f64() / d.seq.fps[1u64].to_f64()
+                let mv = xy.sub(last.project(pt)).mul(view.size).scale(hz)
+                motion = .Some([mv.x, mv.y])
+            }
+        }
+    }
+    let item = subject_fallback(d.seq, id, "unavailable", "binding has no geometric bounds")
+    jset(mut item, "boundsSource", jstr(shape.source))
+    jset(mut item, "socket", if shape.socket.is_empty() { jnull() } else { jstr(shape.socket) })
+    if d.take.rig_targets.get_view(id) is .Some(rt) {
+        let ro = JObj.new()
+        ro.put("asset", jstr(rt.asset_id))
+        ro.put("part", jstr(rt.part))
+        ro.put("node", jstr(rt.node_name))
+        ro.put("socket", match rt.socket_name { .Some(sn) => jstr(sn.clone()), .None => jnull() })
+        jset(mut item, "rig", ro.build())
+        jset(mut item, "socket", match rt.socket_name { .Some(sn) => jstr(sn.clone()), .None => jnull() })
+        jset(mut item, "anchorRotation", jvec4_f64(target.q.to_array()))
+    }
+    jset(mut item, "tags", ju32_list(shape.tags.view_of()))
+    jset(mut item, "position", jvec3_f64(pose.at.to_array()))
+    jset(mut item, "rotation", jvec4_f64(pose.q.to_array()))
+    jset(mut item, "worldAnchor", jvec3_f64(at.to_array()))
+    jset(mut item, "anchor", match anchor { .Some(v) => jvec2_f64([v.x, v.y]), .None => jnull() })
+    jset(mut item, "anchorPx", match anchor { .Some(v) => jvec2_f64([v.x * view.size.x, v.y * view.size.y]), .None => jnull() })
+    jset(mut item, "motionPxPerSecond", match motion { .Some(m) => jvec2_f64(m), .None => jnull() })
+    jset(mut item, "depthMeters", jf64(center.z))
+    jset(mut item, "focusErrorMeters", jf64(center.z - c.focus))
+    if ins.review.has("clearance") {
+        let (line, physical) = ins.clearance.sight(d, c, at, shape.entity)
+        jset(mut item, "sightLine", move line)
+        if physical is .Some(ph) {
+            jset(mut item, "physicalSightLine", move ph)
+        }
+    }
+    if dvec3_min_element(shape.half) <= 0.0 {
+        return item
+    }
+    let wp = shape.points(pose)
+    let vertices: [pe_math.DVec3; 8] = [
+        view.local(wp[0u64]), view.local(wp[1u64]), view.local(wp[2u64]), view.local(wp[3u64]),
+        view.local(wp[4u64]), view.local(wp[5u64]), view.local(wp[6u64]), view.local(wp[7u64]),
+    ]
+    let min_depth = f64_inf()
+    let max_depth = f64_neg_inf()
+    let lo = pe_math.DVec2.splat(f64_inf())
+    let hi = pe_math.DVec2.splat(f64_neg_inf())
+    for i in 0u64..8u64 {
+        let cv = vertices[i]
+        min_depth = pe_math.f64_min(min_depth, cv.z)
+        max_depth = pe_math.f64_max(max_depth, cv.z)
+        if cv.z > 0.0 {
+            let t = view.project(cv)
+            lo = dvec2_min(lo, t)
+            hi = dvec2_max(hi, t)
+        }
+    }
+    let outside = hi.x <= 0.0 || hi.y <= 0.0 || lo.x >= 1.0 || lo.y >= 1.0
+        || min_depth > c.planes.far || max_depth < c.planes.near
+    let crosses = min_depth <= 1e-9 && max_depth > 0.0
+    let clipped_out = false
+    if c.planes.enabled {
+        let extent = clip_depth_bounds(view, vertices)
+        match extent {
+            .Some((a, b)) => {
+                jset(mut item, "depthBounds", jvec4_f64([a.x, a.y, b.x, b.y]))
+                jset(mut item, "depthBoundsPx", jvec4_f64([a.x * view.size.x, a.y * view.size.y, b.x * view.size.x, b.y * view.size.y]))
+                clipped_out = b.x <= 0.0 || b.y <= 0.0 || a.x >= 1.0 || a.y >= 1.0
+            }
+            .None => {
+                jset(mut item, "depthBounds", jnull())
+                jset(mut item, "depthBoundsPx", jnull())
+                clipped_out = true
+            }
+        }
+    }
+    let status: str = if clipped_out { "offscreen" }
+        else if crosses { "crossesCamera" }
+        else if !c.planes.enabled && outside { "offscreen" }
+        else { "projected" }
+    jset(mut item, "status", jstr(status))
+    jset(mut item, "reason", jnull())
+    jset(mut item, "depthRangeMeters", jvec2_f64([min_depth, max_depth]))
+    if c.planes.enabled {
+        let clip_lbl: str = if max_depth < c.planes.near { "beforeNear" }
+            else if min_depth > c.planes.far { "beyondFar" }
+            else if min_depth < c.planes.near && max_depth > c.planes.far { "both" }
+            else if min_depth < c.planes.near { "near" }
+            else if max_depth > c.planes.far { "far" }
+            else { "inside" }
+        jset(mut item, "depthClip", jstr(clip_lbl))
+    }
+    let vis = JObj.new()
+    vis.put("status", jstr(if status == "offscreen" { "offscreen" } else { "unavailable" }))
+    vis.put("visibleFraction", jnull())
+    vis.put("reason", jstr("use film.preview with visibility for depth-tested coverage"))
+    jset(mut item, "visibility", vis.build())
+    if crosses || !lo.is_finite() {
+        return item
+    }
+    let l = lo.x
+    let t = lo.y
+    let r = hi.x
+    let b = hi.y
+    let w = view.size.x
+    let h = view.size.y
+    let unit = dvec2_max(dvec2_min(hi, pe_math.DVec2 { x: 1.0, y: 1.0 }).sub(dvec2_max(lo, pe_math.DVec2.zero())), pe_math.DVec2.zero())
+    let margins: [f64; 4] = [l - safe[0u64], t - safe[1u64], safe[2u64] - r, safe[3u64] - b]
+    let mnames: [str; 4] = ["left", "top", "right", "bottom"]
+    let violations = Vec.new<str>()
+    let min_safe: f64 = 1.0
+    for mi in 0u64..4u64 {
+        min_safe = pe_math.f64_min(min_safe, margins[mi])
+        if margins[mi] < -1e-8 { violations.push(mnames[mi].clone()) }
+    }
+    if min_depth < c.planes.near - 1e-8 { violations.push("near") }
+    if max_depth > c.planes.far + 1e-8 { violations.push("far") }
+    let desired = pe_math.DVec2 { x: shape.desired[0u64], y: shape.desired[1u64] }
+    let err_opt: Option<pe_math.DVec2> = match anchor { .Some(v) => .Some(v.sub(desired)), .None => .None }
+    jset(mut item, "bounds", jvec4_f64([l, t, r, b]))
+    jset(mut item, "boundsPx", jvec4_f64([l * w, t * h, r * w, b * h]))
+    let comp = JObj.new()
+    comp.put("headroom", jf64(t))
+    comp.put("headroomPx", jf64(t * h))
+    comp.put("margins", jvec4_f64([l, t, 1.0 - r, 1.0 - b]))
+    comp.put("marginsPx", jvec4_f64([l * w, t * h, (1.0 - r) * w, (1.0 - b) * h]))
+    comp.put("safeMargins", jvec4_f64(margins))
+    comp.put("minimumSafeMargin", jf64(min_safe))
+    comp.put("insideSafe", jbool(violations.is_empty()))
+    comp.put("violations", jstr_list(violations.view_of()))
+    comp.put("occupiedFraction", jf64(unit.x * unit.y))
+    comp.put("desiredAnchor", jvec2_f64(shape.desired))
+    comp.put("anchorDistance", match err_opt { .Some(v) => jf64(v.length()), .None => jnull() })
+    comp.put("anchorDistancePx", match err_opt { .Some(v) => jf64(v.mul(view.size).length()), .None => jnull() })
+    jset(mut item, "composition", comp.build())
+    item
+}
+
+pub fn Inspector.sample(ins: Inspector, d: Director, frame: u32) -> std.json.Value fails { CinemaError } {
+    let result = d.describe(frame)?
+    let p = d.seq.fps[0u64]
+    let q = d.seq.fps[1u64]
+    let time_o = JObj.new()
+    time_o.put("index", ju32(frame))
+    time_o.put("timescale", ju32(p))
+    time_o.put("start", ju64(frame.to_u64() * q.to_u64()))
+    time_o.put("end", ju64((frame + 1u32).to_u64() * q.to_u64()))
+    time_o.put("seconds", jf64(frame.to_f64() * q.to_f64() / p.to_f64()))
+    time_o.put("centerSeconds", jf64((frame.to_f64() + 0.5) * q.to_f64() / p.to_f64()))
+    time_o.put("timecode", jstr(timecode(frame, d.seq.fps)))
+    jset(mut result, "time", time_o.build())
+    jset(mut result, "viewport", jclone(ins.viewport))
+
+    let old_views = match jget(result, "views") {
+        .Some(.List { items }) => move items
+        _ => Vec.new<std.json.Value>().items
+    }
+    let vs = d.seq.views(frame)
+    let new_views = Vec.with_capacity<std.json.Value>(vs.len())
+    for i in 0u64..vs.len() {
+        let shot = d.seq.shots[vs[i].shot_index]
+        let view = if i < old_views.len() { jclone(old_views[i]) } else { jobj_empty() }
+        let camera = d.camera(shot, frame.to_f64())?
+        let last: Option<CameraSample> = if frame > shot.range[0u64] && d.same_level(shot, camera.tick, frame.to_f64() - 1.0) {
+            .Some(d.camera(shot, (frame - 1u32).to_f64())?)
+        } else {
+            .None
+        }
+        jset(mut view, "trajectory", ins.trajectory(d, shot, frame, camera, last)?)
+        let safe: [f64; 4] = match shot.framing {
+            .Some(f) => f.safe
+            .None => match ins.review.safe { .Some(rs) => rs, .None => default_safe() }
+        }
+        jset(mut view, "safe", jvec4_f64(safe))
+        if ins.review.has("clearance") {
+            jset(mut view, "clearance", ins.clearance.measure(d, frame, last, camera, ins.review.radius))
+        }
+        let ids = ins.review.ids(shot)
+        let subjects = Vec.with_capacity<std.json.Value>(ids.len())
+        for ji in 0u64..ids.len() {
+            let sid = ids[ji]
+            let item = ins.subject(d, shot, frame, sid, camera, last, safe)
+            let in_framing = match shot.framing {
+                .Some(fit) => fit.subjects[0u64] == sid || fit.subjects[1u64] == sid
+                .None => false
+            }
+            let in_rev_subs = for ri in 0u64..ins.review.subjects.len() {
+                if ins.review.subjects[ri] == sid { break true }
+            } else { false }
+            let req = in_framing || (ins.review.has("composition") && in_rev_subs)
+            jset(mut item, "required", jbool(req))
+            subjects.push(move item)
+        }
+        let pairs = Vec.new<std.json.Value>()
+        for a_idx in 0u64..subjects.len() {
+            for b_idx in (a_idx + 1u64)..subjects.len() {
+                let sa = subjects[a_idx]
+                let sb = subjects[b_idx]
+                let va = jread_opt_vec2_f64(sa, "anchor")
+                let vb = jread_opt_vec2_f64(sb, "anchor")
+                let po = JObj.new()
+                po.put("a", match jget(sa, "id") { .Some(v) => move v, .None => jstr("") })
+                po.put("b", match jget(sb, "id") { .Some(v) => move v, .None => jstr("") })
+                match (va, vb) {
+                    (.Some(xa), .Some(xb)) => {
+                        let dx = xa[0u64] - xb[0u64]
+                        let dy = xa[1u64] - xb[1u64]
+                        po.put("distance", jf64(f64_hypot(dx, dy)))
+                        po.put("distancePx", jf64(f64_hypot(dx * d.width.to_f64(), dy * d.height.to_f64())))
+                    }
+                    _ => {
+                        po.put("distance", jnull())
+                        po.put("distancePx", jnull())
+                    }
+                }
+                pairs.push(po.build())
+            }
+        }
+        jset(mut view, "separation", jlist(move pairs))
+        if ins.review.has("depthOfField") {
+            let dof_val = dof_inspect(camera, ins.review.focus_limit(), mut subjects)
+            jset(mut view, "depthOfField", move dof_val)
+        }
+        jset(mut view, "subjects", jlist(move subjects))
+        new_views.push(move view)
+    }
+    jset(mut result, "views", jlist(move new_views))
+    result
+}
+
+priv fn jread_opt_vec2_f64(obj: std.json.Value, key: str) -> Option<[f64; 2]> {
+    let .Some(v) = jget(obj, key) else { return .None }
+    match v {
+        .List { items } => {
+            if items.len() != 2u64 { return .None }
+            match (items[0u64].as_f64(), items[1u64].as_f64()) {
+                (.Some(x), .Some(y)) => .Some([x, y])
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv struct InspectStat {
+    worst_val: f64
+    worst_frame: u32
+    has_worst: bool
+    measured: Vec<u32>
+    failed: Vec<u32>
+    unavailable: Vec<u32>
+}
+
+priv fn InspectStat.new() -> InspectStat {
+    InspectStat {
+        worst_val: 0.0, worst_frame: 0u32, has_worst: false,
+        measured: Vec.new<u32>(), failed: Vec.new<u32>(), unavailable: Vec.new<u32>()
+    }
+}
+
+priv fn push_unique_u32(mut xs: Vec<u32>, v: u32) {
+    for i in 0u64..xs.len() {
+        if xs[i] == v { return }
+    }
+    xs.push(v)
+}
+
+priv fn InspectStat.record(mut st: InspectStat, frame: u32, val: Option<f64>, maximize: bool, failed: bool) {
+    if val is .Some(x) {
+        push_unique_u32(mut st.measured, frame)
+        let better = if !st.has_worst {
+            true
+        } else if x == st.worst_frame.to_f64() && false {
+            false
+        } else if x == st.worst_val {
+            frame < st.worst_frame
+        } else {
+            (x > st.worst_val) == maximize
+        }
+        if better {
+            st.has_worst = true
+            st.worst_val = x
+            st.worst_frame = frame
+        }
+    } else {
+        push_unique_u32(mut st.unavailable, frame)
+    }
+    if failed {
+        push_unique_u32(mut st.failed, frame)
+    }
+}
+
+priv fn InspectStat.info(mut st: InspectStat, hz: f64, unit: str) -> std.json.Value {
+    sort_and_dedup_u32(mut st.failed)
+    let o = JObj.new()
+    o.put("measuredFrames", ju64(st.measured.len()))
+    o.put("unavailableFrames", ju64(st.unavailable.len()))
+    o.put("units", jstr(unit))
+    o.put("worstFrame", if st.has_worst { ju32(st.worst_frame) } else { jnull() })
+    o.put("worst", if st.has_worst { jf64(st.worst_val) } else { jnull() })
+    o.put("firstViolation", if !st.failed.is_empty() { ju32(st.failed[0u64]) } else { jnull() })
+    o.put("violationFrames", ju64(st.failed.len()))
+    o.put("violationSeconds", jf64(st.failed.len().to_f64() / hz))
+    o.build()
+}
+
+priv struct ViolationEntry {
+    shot: str
+    subject: str
+    constraint: str
+    detail: str
+    frames: Vec<u32>
+}
+
+priv struct OccluderEntry {
+    shot: str
+    subject: str
+    tag: u32
+    occluder: str
+    frames: Vec<u32>
+}
+
+priv fn contiguous_intervals(mut frames: Vec<u32>) -> Vec<[u32; 2]> {
+    sort_and_dedup_u32(mut frames)
+    let out = Vec.new<[u32; 2]>()
+    for i in 0u64..frames.len() {
+        let f = frames[i]
+        if !out.is_empty() && out[out.len() - 1u64][1u64] == f {
+            out[out.len() - 1u64][1u64] = f + 1u32
+        } else {
+            out.push([f, f + 1u32])
+        }
+    }
+    out
+}
+
+pub struct InspectionSummary {
+    speed: InspectStat
+    clearance: InspectStat
+    composition: InspectStat
+    visibility: InspectStat
+    screen: InspectStat
+    sight: InspectStat
+    focus: InspectStat
+    defocus: InspectStat
+    violations: Vec<ViolationEntry>
+    occluders: Vec<OccluderEntry>
+    unique: Vec<u32>
+}
+
+pub fn InspectionSummary.new() -> InspectionSummary {
+    InspectionSummary {
+        speed: InspectStat.new()
+        clearance: InspectStat.new()
+        composition: InspectStat.new()
+        visibility: InspectStat.new()
+        screen: InspectStat.new()
+        sight: InspectStat.new()
+        focus: InspectStat.new()
+        defocus: InspectStat.new()
+        violations: Vec.new<ViolationEntry>()
+        occluders: Vec.new<OccluderEntry>()
+        unique: Vec.new<u32>()
+    }
+}
+
+priv fn InspectionSummary.add_violation(mut sm: InspectionSummary, shot: str, subject: str, key: str, detail: str, frame: u32) {
+    for i in 0u64..sm.violations.len() {
+        if sm.violations[i].shot == shot && sm.violations[i].subject == subject
+            && sm.violations[i].constraint == key && sm.violations[i].detail == detail {
+            sm.violations[i].frames.push(frame)
+            return
+        }
+    }
+    let fs = Vec.with_capacity<u32>(4u64)
+    fs.push(frame)
+    sm.violations.push(ViolationEntry {
+        shot: shot.clone(), subject: subject.clone(), constraint: key.clone(), detail: detail.clone(), frames: move fs
+    })
+}
+
+priv fn InspectionSummary.add_occluder(mut sm: InspectionSummary, shot: str, subject: str, tag: u32, occ: str, frame: u32) {
+    for i in 0u64..sm.occluders.len() {
+        if sm.occluders[i].shot == shot && sm.occluders[i].subject == subject
+            && sm.occluders[i].tag == tag && sm.occluders[i].occluder == occ {
+            sm.occluders[i].frames.push(frame)
+            return
+        }
+    }
+    let fs = Vec.with_capacity<u32>(4u64)
+    fs.push(frame)
+    sm.occluders.push(OccluderEntry {
+        shot: shot.clone(), subject: subject.clone(), tag, occluder: occ.clone(), frames: move fs
+    })
+}
+
+priv fn jstr_or_empty(v: Option<std.json.Value>) -> str {
+    match v {
+        .Some(.Str { value }) => value.clone()
+        _ => ""
+    }
+}
+
+priv fn jbool_eq(v: Option<std.json.Value>, target: bool) -> bool {
+    match v {
+        .Some(.Bool { value }) => value == target
+        _ => false
+    }
+}
+
+priv fn jf64_opt(v: Option<std.json.Value>) -> Option<f64> {
+    match v {
+        .Some(x) => x.as_f64()
+        .None => .None
+    }
+}
+
+pub fn InspectionSummary.accept(mut sm: InspectionSummary, frame: u32, row: std.json.Value, r: ReviewConfig) {
+    for i in 0u64..sm.unique.len() {
+        if sm.unique[i] == frame { return }
+    }
+    sm.unique.push(frame)
+    let views = match jget(row, "views") {
+        .Some(.List { items }) => move items
+        _ => return
+    }
+    for vi in 0u64..views.len() {
+        let view = views[vi]
+        let shot = jstr_or_empty(jget(view, "shot"))
+        let spd: Option<f64> = match jget(view, "trajectory") {
+            .Some(tr) => jf64_opt(jget(tr, "speedMetersPerSecond"))
+            .None => .None
+        }
+        sm.speed.record(frame, spd, true, false)
+        if jget(view, "clearance") is .Some(clear) {
+            if !clear.is_null() {
+                let collision = jbool_eq(jget(clear, "collision"), true)
+                let near_pen = match jget(clear, "nearPlane") {
+                    .Some(np) => jbool_eq(jget(np, "penetrating"), true)
+                    .None => false
+                }
+                sm.clearance.record(frame, jf64_opt(jget(clear, "minimumMeters")), false, collision || near_pen)
+                if collision {
+                    sm.add_violation(shot, "camera", "collision", jstr_or_empty(jget(clear, "blocker")), frame)
+                }
+                if near_pen {
+                    if jget(clear, "nearPlane") is .Some(np) {
+                        if jget(np, "blockers") is .Some(.List { items: bs }) {
+                            for bi in 0u64..bs.len() {
+                                sm.add_violation(shot, "camera", "nearPlane", jstr_or_empty(.Some(jclone(bs[bi]))), frame)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let framing_obj: Option<std.json.Value> = match jget(view, "camera") {
+            .Some(cam) => jget(cam, "framing")
+            .None => .None
+        }
+        let subs = match jget(view, "subjects") {
+            .Some(.List { items }) => move items
+            _ => continue
+        }
+        for si in 0u64..subs.len() {
+            let s = subs[si]
+            let id = jstr_or_empty(jget(s, "id"))
+            let comp = match jget(s, "composition") { .Some(c) => move c, .None => jnull() }
+            let required = jbool_eq(jget(s, "required"), true)
+            let st_s = jstr_or_empty(jget(s, "status"))
+            let offscreen = st_s == "offscreen" || st_s == "crossesCamera" || st_s == "missing" || st_s == "unavailable"
+            let inside_safe = jbool_eq(jget(comp, "insideSafe"), true)
+            let failed = required && (offscreen || !inside_safe)
+            sm.composition.record(frame, jf64_opt(jget(comp, "minimumSafeMargin")), false, failed)
+            let mot_opt: Option<f64> = match jread_opt_vec2_f64(s, "motionPxPerSecond") {
+                .Some(mv) => .Some(f64_hypot(mv[0u64], mv[1u64]))
+                .None => .None
+            }
+            sm.screen.record(frame, mot_opt, true, offscreen)
+            let foc_err: Option<f64> = match jf64_opt(jget(s, "focusErrorMeters")) {
+                .Some(fe) => .Some(std.f64.abs(fe))
+                .None => .None
+            }
+            sm.focus.record(frame, foc_err, true, false)
+            if r.has("depthOfField") {
+                let field = match jget(s, "depthOfField") { .Some(df) => move df, .None => jnull() }
+                let outside = jbool_eq(jget(field, "withinLimit"), false)
+                sm.defocus.record(frame, jf64_opt(jget(field, "diameterPx")), true, outside)
+                if outside {
+                    sm.add_violation(shot, id, "depthOfField", "anchor exceeds focusTolerancePx", frame)
+                }
+            }
+            if failed {
+                let has_vlist = false
+                if jget(comp, "violations") is .Some(.List { items: vl }) {
+                    if vl.len() > 0u64 {
+                        has_vlist = true
+                        for ki in 0u64..vl.len() {
+                            sm.add_violation(shot, id, "safe", jstr_or_empty(.Some(jclone(vl[ki]))), frame)
+                        }
+                    }
+                }
+                if !has_vlist {
+                    sm.add_violation(shot, id, "bounds", st_s, frame)
+                }
+            }
+            if framing_obj is .Some(fr) {
+                if jbool_eq(jget(fr, "lensAllowed"), false) {
+                    if jget(fr, "subjects") is .Some(.List { items: fs }) {
+                        for fi in 0u64..fs.len() {
+                            if jstr_or_empty(.Some(jclone(fs[fi]))) == id {
+                                sm.add_violation(shot, id, "focalMm", "locked outside lens range", frame)
+                            }
+                        }
+                    }
+                }
+            }
+            if jget(s, "sightLine") is .Some(sl) {
+                let sl_st = jstr_or_empty(jget(sl, "status"))
+                if !sl_st.is_empty() && sl_st != "beforeNear" && sl_st != "beyondFar" {
+                    let blocked = sl_st == "blocked"
+                    let dist_val: Option<f64> = match jf64_opt(jget(sl, "firstHitMeters")) {
+                        .Some(v) => .Some(v)
+                        .None => jf64_opt(jget(sl, "distanceMeters"))
+                    }
+                    sm.sight.record(frame, dist_val, false, blocked)
+                    if blocked && r.has("obstruction") {
+                        sm.add_violation(shot, id, "obstruction", jstr_or_empty(jget(sl, "blocker")), frame)
+                    }
+                }
+            }
+            if r.has("visibility") {
+                if jget(s, "visibility") is .Some(mask) {
+                    let frac = jf64_opt(jget(mask, "visibleFraction"))
+                    let vis_fail = match frac { .Some(x) => x < 1.0, .None => false }
+                    sm.visibility.record(frame, frac, false, vis_fail)
+                    if jget(mask, "occluders") is .Some(.List { items: ocs }) {
+                        for oi in 0u64..ocs.len() {
+                            if jget(ocs[oi], "tag") is .Some(tv) {
+                                if tv.as_u64() is .Some(tag) {
+                                    sm.add_occluder(shot, id, tag.to_u32(), jstr_or_empty(jget(ocs[oi], "id")), frame)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn InspectionSummary.finish(
+    mut sm: InspectionSummary,
+    seq: Sequence,
+    review: ReviewConfig,
+    range: [u32; 2],
+    count: u64,
+) -> std.json.Value {
+    let hz = seq.fps[0u64].to_f64() / seq.fps[1u64].to_f64()
+    let measures = JObj.new()
+    if review.has("trajectory") { measures.put("trajectory", sm.speed.info(hz, "m/s")) }
+    if review.has("screenBounds") { measures.put("screenBounds", sm.screen.info(hz, "px/s")) }
+    if review.has("composition") { measures.put("composition", sm.composition.info(hz, "normalized margin")) }
+    if review.has("visibility") { measures.put("visibility", sm.visibility.info(hz, "visible fraction")) }
+    if review.has("clearance") { measures.put("clearance", sm.clearance.info(hz, "m")) }
+    if review.has("obstruction") || review.has("clearance") { measures.put("obstruction", sm.sight.info(hz, "m")) }
+    if review.has("focus") { measures.put("focus", sm.focus.info(hz, "m")) }
+    if review.has("depthOfField") { measures.put("depthOfField", sm.defocus.info(hz, "px")) }
+
+    let viols = Vec.new<std.json.Value>()
+    let viol_frames = Vec.new<u32>()
+    for i in 0u64..sm.violations.len() {
+        let ve = sm.violations[i]
+        let fcopy = Vec.with_capacity<u32>(ve.frames.len())
+        for k in 0u64..ve.frames.len() { fcopy.push(ve.frames[k]) }
+        let ivs = contiguous_intervals(mut fcopy)
+        for ii in 0u64..ivs.len() {
+            let a = ivs[ii][0u64]
+            let b = ivs[ii][1u64]
+            let vo = JObj.new()
+            vo.put("shot", jstr(ve.shot))
+            vo.put("subject", jstr(ve.subject))
+            vo.put("constraint", jstr(ve.constraint))
+            vo.put("detail", jstr(ve.detail))
+            vo.put("frame", ju32(a))
+            vo.put("range", ju32_pair(a, b))
+            vo.put("seconds", jf64((b - a).to_f64() / hz))
+            viols.push(vo.build())
+            viol_frames.push(a)
+        }
+    }
+    // Insertion sort violations by frame
+    let vn = viols.len()
+    let vi: u64 = 1u64
+    while vi < vn {
+        let j = vi
+        while j > 0u64 && viol_frames[j - 1u64] > viol_frames[j] {
+            viols.swap(j - 1u64, j)
+            viol_frames.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        vi += 1u64
+    }
+
+    let obsts = Vec.new<std.json.Value>()
+    let obst_frames = Vec.new<u32>()
+    for i in 0u64..sm.occluders.len() {
+        let oe = sm.occluders[i]
+        let fcopy = Vec.with_capacity<u32>(oe.frames.len())
+        for k in 0u64..oe.frames.len() { fcopy.push(oe.frames[k]) }
+        let ivs = contiguous_intervals(mut fcopy)
+        for ii in 0u64..ivs.len() {
+            let a = ivs[ii][0u64]
+            let b = ivs[ii][1u64]
+            let oo = JObj.new()
+            oo.put("shot", jstr(oe.shot))
+            oo.put("subject", jstr(oe.subject))
+            oo.put("tag", ju32(oe.tag))
+            oo.put("occluder", jstr(oe.occluder))
+            oo.put("range", ju32_pair(a, b))
+            oo.put("seconds", jf64((b - a).to_f64() / hz))
+            obsts.push(oo.build())
+            obst_frames.push(a)
+        }
+    }
+    let on = obsts.len()
+    let oi: u64 = 1u64
+    while oi < on {
+        let j = oi
+        while j > 0u64 && obst_frames[j - 1u64] > obst_frames[j] {
+            obsts.swap(j - 1u64, j)
+            obst_frames.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        oi += 1u64
+    }
+
+    let total = viols.len()
+    let intervals_cnt = obsts.len()
+    let v_capped = Vec.with_capacity<std.json.Value>(if total > 128u64 { 128u64 } else { total })
+    for k in 0u64..(if total > 128u64 { 128u64 } else { total }) { v_capped.push(jclone(viols[k])) }
+    let o_capped = Vec.with_capacity<std.json.Value>(if intervals_cnt > 128u64 { 128u64 } else { intervals_cnt })
+    for k in 0u64..(if intervals_cnt > 128u64 { 128u64 } else { intervals_cnt }) { o_capped.push(jclone(obsts[k])) }
+
+    let exhaustive = sm.unique.len() == (range[1u64] - range[0u64]).to_u64()
+    let out = JObj.new()
+    out.put("takeFps", ju32(CINEMA_HZ))
+    out.put("fps", ju32_pair(seq.fps[0u64], seq.fps[1u64]))
+    out.put("sampleCount", ju64(count))
+    out.put("uniqueFrames", ju64(sm.unique.len()))
+    out.put("range", ju32_pair(range[0u64], range[1u64]))
+    out.put("coverage", jstr(if exhaustive { "exhaustive" } else { "sampled" }))
+    out.put("exhaustive", jbool(exhaustive))
+    out.put("measures", measures.build())
+    out.put("violations", jlist(move v_capped))
+    out.put("violationCount", ju64(total))
+    out.put("obstructed", jlist(move o_capped))
+    out.put("obstructedCount", ju64(intervals_cnt))
+    out.put("truncated", jbool(total > 128u64 || intervals_cnt > 128u64))
+    out.build()
+}

@@ -1,0 +1,97 @@
+/// Read standalone Visual geometry through the same field, bounds and
+/// recursive validation used when opening an authored scene.
+namespace world
+
+pub fn read_inline_visual(move value: std.json.Value) -> Result<VisualSpec, str> {
+    let issues = Vec.new<Issue>()
+    let .Some(fields) = Fields.of(move value, "geometry", mut issues) else {
+        return .Err("geometry must be an object")
+    }
+    let count = 0u64
+    let result = read_visual(move fields, 0u64, false, mut count, mut issues)
+    if !issues.is_empty() {
+        let issue = issues[0u64]
+        return .Err("${issue.path} ${issue.message}")
+    }
+    .Ok(move result)
+}
+
+/// A Visual's serialized field order and default omissions are part of
+/// the fingerprint of inline geometry retained in derived asset credits.
+pub fn VisualSpec.inline_json(v: VisualSpec) -> str {
+    let o = Written.new()
+    o.text("kind", v.kind)
+    if v.size != [1.0f32; 3] { o.numbers("size", v.size) }
+    if v.translation != [0.0f32; 3] { o.numbers("translation", v.translation) }
+    if v.rotation != [0.0f32, 0.0f32, 0.0f32, 1.0f32] { o.numbers("rotation", v.rotation) }
+    if v.scale != [1.0f32; 3] { o.numbers("scale", v.scale) }
+    if v.color != "#ffffff" { o.text("color", v.color) }
+    if v.roughness != 0.55f32 { o.number("roughness", v.roughness) }
+    if v.metallic != 0.0f32 { o.number("metallic", v.metallic) }
+    if v.wetness is .Some(x) { o.number("wetness", x) }
+    if v.shading is .Some(s) { o.raw("shading", s.to_json()) }
+    if v.emission != 0.0f32 { o.number("emission", v.emission) }
+    if v.opacity != 1.0f32 { o.number("opacity", v.opacity) }
+    if !v.casts_shadow { o.raw("castsShadow", "false") }
+    if v.shadow_only { o.raw("shadowOnly", "true") }
+    if !v.receives_decals { o.raw("receivesDecals", "false") }
+    if v.sort_offset != 0.0f32 { o.number("sortOffset", v.sort_offset) }
+    if !v.gi { o.raw("gi", "false") }
+    if !v.visible { o.raw("visible", "false") }
+    if v.viewmodel { o.raw("viewmodel", "true") }
+    if v.viewmodel_shadow { o.raw("viewmodelShadow", "true") }
+    if v.section_mask != std.u32.MAX { o.count("sectionMask", v.section_mask.to_u64()) }
+    if v.form is .Some(form) { o.text("form", if form == .Whole { "whole" } else { "broken" }) }
+    if v.segments != 24u32 { o.count("segments", v.segments.to_u64()) }
+    if v.tube != 0.12f32 { o.number("tube", v.tube) }
+    if v.bevel != 0.0f32 { o.number("bevel", v.bevel) }
+    if v.material is .Some(name) { o.text("material", name) }
+    if !v.materials.is_empty() {
+        let table = std.json.object()
+        let keys = v.materials.keys_view()
+        for i in 0u64..keys.len() { table.push(keys[i], .Str { value: v.materials.val(i).to_owned() }) }
+        o.raw("materials", std.json.encode<std.json.Value>(table.finish()))
+    }
+    if v.render_target is .Some(name) { o.text("renderTarget", name) }
+    if v.repeat != 1.0f32 { o.number("repeat", v.repeat) }
+    if v.uv_meters is .Some(m) { o.numbers("uvMeters", m) }
+    if v.asset is .Some(name) { o.text("asset", name) }
+    if v.clip is .Some(name) { o.text("clip", name) }
+    if v.speed != 1.0f32 { o.number("speed", v.speed) }
+    if !v.looping { o.raw("looping", "false") }
+    if !v.mesh.positions.is_empty() {
+        let rows = Vec.with_capacity<str>(v.mesh.positions.len())
+        for p in v.mesh.positions { rows.push(numbers_text(p)) }
+        o.list("positions", rows.view_of())
+    }
+    if !v.mesh.indices.is_empty() {
+        let rows = Vec.with_capacity<str>(v.mesh.indices.len())
+        for n in v.mesh.indices { rows.push("${n}") }
+        o.list("indices", rows.view_of())
+    }
+    if !v.mesh.normals.is_empty() {
+        let rows = Vec.with_capacity<str>(v.mesh.normals.len())
+        for n in v.mesh.normals { rows.push(numbers_text(n)) }
+        o.list("normals", rows.view_of())
+    }
+    if !v.mesh.uv.is_empty() {
+        let rows = Vec.with_capacity<str>(v.mesh.uv.len())
+        for p in v.mesh.uv { rows.push(numbers_text(p)) }
+        o.list("uv", rows.view_of())
+    }
+    if !v.parts.is_empty() {
+        let rows = Vec.with_capacity<str>(v.parts.len())
+        for child in v.parts { rows.push(child.inline_json()) }
+        o.list("parts", rows.view_of())
+    }
+    o.done()
+}
+
+test "inline visual validates and fingerprints authored typed geometry" {
+    let value = std.json.Value.parse(r#"{"kind":"box","translation":[0,-0.145,0],"bevel":0.02,"size":[0.17,0.29,0.21],"visible":true}"#)?
+    let .Ok(v) = read_inline_visual(move value) else { assert false; return }
+    assert v.inline_json() == r#"{"kind":"box","size":[0.17,0.29,0.21],"translation":[0.0,-0.145,0.0],"bevel":0.02}"#
+    assert pe_codec.digest_str(v.inline_json()) == "b789bbe82ea8db0d641f069e75ad65f08dd0bf2771967a6e171a4f3970d70c21"
+    let bad = std.json.Value.parse(r#"{"parts":[{"kind":"plane","unknown":1}]}"#)?
+    assert read_inline_visual(move bad).is_err()
+}

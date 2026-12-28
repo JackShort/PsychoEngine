@@ -94,13 +94,10 @@ pub fn Physics.insert_pieces(mut w: Physics, pieces: [Piece]) -> Result<(), str>
     let old = w.entries.len()
     let limit = w.max_bodies()
     let ccd = false
-    let felt = false
     for i in 0u64..pieces.len() {
         check_owner(pieces[i].owner, pieces[i].id)?
         w.check_new(pieces[i].id, pieces[i].body, pieces[i].translation, pieces[i].rotation, i, NO_PLACE)?
         if pieces[i].body.ccd { ccd = true }
-        if pieces[i].body.feels_contacts() { felt = true }
-        if ccd && felt { return .Err("Body ${pieces[i].id}: ${CCD_LATER}") }
     }
     // In the order of the names, as the bodies stand
     let order = Vec.with_capacity<u64>(pieces.len())
@@ -170,12 +167,38 @@ pub fn Physics.remove_pieces(mut w: Physics, ids: [str]) -> Result<(), str> {
     .Ok(())
 }
 
+/// Removes one unjointed body (`crates/world/src/physics/stream.rs::Physics::remove`).
+fn Physics.remove(mut w: Physics, id: str) -> Result<(), str> {
+    w.remove_many([id.clone()])
+}
+
+/// Validate every name before dropping any body. As in the streamed Rust
+/// solver, reject joint endpoints before reporting missing bodies.
+pub fn Physics.remove_many(mut w: Physics, ids: [str]) -> Result<(), str> {
+    if ids.is_empty() { return .Ok(()) }
+    let gone = w.no_marks()
+    let missing: Option<str> = .None
+    for i in 0u64..ids.len() {
+        let (known, at) = w.find_body(ids[i])
+        if known { gone[at] = true }
+        else if missing is .None { missing = .Some(ids[i].clone()) }
+    }
+    for i in 0u64..w.config.joints.len() {
+        let j = w.config.joints[i]
+        if w.is_marked(gone.view_of(), j.a) { return .Err("${j.a}: a jointed body cannot leave a streamed region") }
+        if w.is_marked(gone.view_of(), j.b) { return .Err("${j.b}: a jointed body cannot leave a streamed region") }
+    }
+    if missing is .Some(id) { return .Err("unknown streamed body ${id}") }
+    w.leave(gone.view_of())
+    .Ok(())
+}
+
 /// Another body in the place of the entity's own one, or none, until `return_own`. False if a joint
 /// holds the entity: then nothing changes. The new body has the number (`BodyRef`) of the old one.
 pub fn Physics.replace_own(
     mut w: Physics, entity: str, body: Option<Body>, translation: [f32; 3], rotation: [f32; 4],
 ) -> Result<bool, str> {
-    if w.is_jointed(entity) { return .Ok(false) }
+    if w.is_jointed(entity) || w.cell_owner(entity) is .Some(_) { return .Ok(false) }
     let next: Option<Body> = match body { .Some(b) => .Some(b.clone_body()), .None => .None }
     let all = Vec.with_capacity<Remains>(1u64)
     all.push(Remains { entity: entity.clone(), body: move next, translation: translation, rotation: rotation })
@@ -187,7 +210,7 @@ pub fn Physics.replace_own(
 /// holds keeps its body. A solid (`Body.add_solid`) that the entity had before costs next to nothing.
 pub fn Physics.replace_own_solids(mut w: Physics, move all: Vec<Remains>) -> Result<(), str> {
     let free = Vec.with_capacity<bool>(all.len())
-    for i in 0u64..all.len() { free.push(!w.is_jointed(all[i].entity)) }
+    for i in 0u64..all.len() { free.push(!w.is_jointed(all[i].entity) && w.cell_owner(all[i].entity) is .None) }
     keep_marked(mut all, free.view_of())
     w.replace_all(move all)
 }
@@ -219,29 +242,14 @@ priv fn Physics.check_remains(w: Physics, all: [Remains]) -> Result<Vec<bool>, s
             count -= 1u64
         }
         if all[i].body is .Some(b) {
-            check_transform(all[i].translation, all[i].rotation)?
+            w.check_place(b, all[i].translation, all[i].rotation)?
             count += 1u64
             if b.ccd { ccd = true }
         }
     }
     let limit = w.max_bodies()
     if count > limit { return .Err("Expected at most ${limit} bodies, not ${count}") }
-    if !ccd && !w.holds_ccd { return .Ok(move gone) }
-
-    ccd = false
-    let felt = false
-    for i in 0u64..w.entries.len() {
-        if gone[i] { continue }
-        if w.entries[i].body.ccd { ccd = true }
-        if w.entries[i].body.feels_contacts() { felt = true }
-    }
-    for i in 0u64..all.len() {
-        if all[i].body is .Some(b) {
-            if b.ccd { ccd = true }
-            if b.feels_contacts() { felt = true }
-            if ccd && felt { return .Err("Body ${all[i].entity}: ${CCD_LATER}") }
-        }
-    }
+    let _ = ccd
     .Ok(move gone)
 }
 
@@ -282,6 +290,9 @@ priv fn Physics.replace_all(mut w: Physics, move all: Vec<Remains>) -> Result<()
         }
         w.remember_change(entity, move change)
     }
+    // Removing and reinserting the fractured bodies invalidated the lookup hints.
+    // The rest of the tick still has to visit the actors (`physics/pieces.rs`, `4afe466c7`).
+    w.prepare_reads()
     .Ok(())
 }
 
@@ -341,15 +352,43 @@ priv fn Physics.leave(mut w: Physics, gone: [bool]) {
 }
 
 /// Drops every contact and every result of the last tick that names a marked body.
+/// Leaves `events` and `contact_impulses` untouched without allocation when no entry references a gone body
+/// (`crates/world/src/physics/rest.rs::retain`).
 priv fn Physics.let_go(mut w: Physics, gone: [bool]) {
-    let stay = Vec.with_capacity<bool>(w.events.len())
-    for i in 0u64..w.events.len() { stay.push(!w.is_marked(gone, w.events[i].a) && !w.is_marked(gone, w.events[i].b)) }
-    keep_marked(mut w.events, stay.view_of())
-    stay.clear()
-    for i in 0u64..w.contact_impulses.len() {
-        stay.push(!w.is_marked(gone, w.contact_impulses[i].a) && !w.is_marked(gone, w.contact_impulses[i].b))
+    let drop_ev = false
+    for i in 0u64..w.events.len() {
+        if w.is_marked(gone, w.events[i].a) || w.is_marked(gone, w.events[i].b) {
+            drop_ev = true
+            break
+        }
     }
-    keep_marked(mut w.contact_impulses, stay.view_of())
+    if drop_ev {
+        let kept = 0u64
+        for i in 0u64..w.events.len() {
+            if !w.is_marked(gone, w.events[i].a) && !w.is_marked(gone, w.events[i].b) {
+                if kept != i { w.events.swap(kept, i) }
+                kept += 1u64
+            }
+        }
+        w.events.truncate(kept)
+    }
+    let drop_imp = false
+    for i in 0u64..w.contact_impulses.len() {
+        if w.is_marked(gone, w.contact_impulses[i].a) || w.is_marked(gone, w.contact_impulses[i].b) {
+            drop_imp = true
+            break
+        }
+    }
+    if drop_imp {
+        let kept = 0u64
+        for i in 0u64..w.contact_impulses.len() {
+            if !w.is_marked(gone, w.contact_impulses[i].a) && !w.is_marked(gone, w.contact_impulses[i].b) {
+                if kept != i { w.contact_impulses.swap(kept, i) }
+                kept += 1u64
+            }
+        }
+        w.contact_impulses.truncate(kept)
+    }
 
     for i in 0u64..gone.len() {
         if gone[i] { continue }
@@ -365,6 +404,11 @@ priv fn Physics.let_go(mut w: Physics, gone: [bool]) {
         let next: Option<Movement> = .None
         if w.entries[i].pose.movement is .Some(m) { next = w.movement_without(gone, m) }
         if next is .Some(_) { w.entries[i].pose.movement = move next }
+        for wi in 0u64..w.entries[i].pose.wheels.len() {
+            let clear_w = false
+            if w.entries[i].pose.wheels[wi].hit is .Some(h) { clear_w = w.is_marked(gone, h.id) }
+            if clear_w { w.entries[i].pose.wheels[wi].hit = .None }
+        }
     }
 }
 

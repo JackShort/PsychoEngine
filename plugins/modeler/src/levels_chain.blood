@@ -1,0 +1,70 @@
+/// Keep the queue and each surviving wedge's original vertex between
+/// successive cuts. Map boundaries are discarded only for the materials
+/// that will receive new charts, so they form a separate chain.
+namespace pe_modeler
+
+priv struct LevelCut {
+    set:MeshSet
+    row:LodRow
+}
+
+priv fn level_measure(high:MeshSet,low:MeshSet,number:u64,baked:bool,shell:bool)->LodRow {
+    let target=mesh_rest(low)
+    if shell {for i in 0..target.pieces.len() {target.pieces[i].material_name=""}}
+    let report=measure_mesh_comparison(high,target,10000,0.0,0x5eedu64,baked)
+    let off=if shell {report.visible_max} else {report.max_err}
+    LodRow{level:number,triangles:low.triangle_count(),vertices:low.vertex_count(),bytes:mesh_bytes(low),
+           error:kernel.round(off*100000.0)/100000.0,good_to:report.good_to,
+           lost:if shell && report.outline_lost>0.0 {.Some(bake_metres(report.outline_lost))} else {.None},
+           verdict:report.verdict.clone(),way:if shell {"shell"} else {"reduced"}}
+}
+
+priv fn level_shape_kind(want:LevelWant,middle:bool,morphs:bool)->u64 {
+    if !level_baked(want) {0} else if middle && morphs {2} else {1}
+}
+
+priv fn level_plain(set:MeshSet,high:MeshSet,wants:[LevelWant])->Vec<Option<LevelCut>> {
+    let made=[Option<LevelCut>.None for _ in 0..wants.len()]
+    let morphs=for p in set.pieces {if !p.morphs.is_empty() && level_open(p,false) {break true}} else {false}
+    for kind in 0..3 {
+        let mine=Vec.new<u64>()
+        for i in 0..wants.len() {
+            if level_shape_kind(wants[i],i+1<wants.len(),morphs)==kind {mine.push(i)}
+        }
+        if mine.is_empty() {continue}
+        let source=set.clone()
+        if kind>0 {
+            for k in 0..source.pieces.len() {
+                if !level_open(source.pieces[k],kind==2) {continue}
+                source.pieces[k].uvs=[]
+                source.pieces[k].tangents=[]
+                source.pieces[k].colors=[]
+            }
+        }
+        let (whole,piece,kinds,original)=level_whole(source)
+        let extent=if whole.bounds() is .Some(b) {b.size().length()} else {1.0}
+        let web=LevelsWeb.new(move whole,kinds,piece,levels_costs(kernel.max(extent,1.0e-8)))
+        let queue=level_pending(web)
+        for i in mine {
+            let w=wants[i]
+            let limit=w.error ?? std.f64.INFINITY
+            for turn in 0..6 {
+                let trial=web.clone()
+                let pending=queue.clone()
+                let spent=level_continue(mut trial,mut pending,w.triangles ?? 0u64,limit)
+                let (mesh,nearest,_)=trial.to_mesh()
+                let cut=level_cut(source,mesh,nearest,original)
+                let row=level_measure(high,cut,i+1,level_baked(w),false)
+                if w.error is .Some(tolerance) && row.error>tolerance && turn<5 {
+                    limit=if turn==4 {0.0} else {kernel.min(limit,spent)*kernel.clamp(tolerance/row.error,0.3,0.9)}
+                    continue
+                }
+                made[i]=.Some(LevelCut{set:move cut,row:move row})
+                web=move trial
+                queue=move pending
+                break
+            }
+        }
+    }
+    made
+}

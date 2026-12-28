@@ -1,0 +1,285 @@
+/// Regions of a solid in a single cell are indivisible. Join touching
+/// regions of the same material, then attach the smallest fragments.
+namespace pe_destruction
+
+@derive(Copy)
+struct WPart {
+    lo: pe_math.Vec3
+    hi: pe_math.Vec3
+    volume: f32
+    foot: bool
+    lies: bool
+}
+
+@derive(Copy)
+struct WJoin { a: u32, b: u32, area: f32 }
+
+struct WParts {
+    owners: Vec<u32>
+    parts: Vec<WPart>
+    joins: Vec<WJoin>
+}
+
+@derive(Copy)
+struct WAtom {
+    solid: u32
+    cell: u32
+    material: u32
+    area: f32
+    volume: f32
+    lo: pe_math.Vec3
+    hi: pe_math.Vec3
+}
+
+fn wr_atoms(triangles: [WTriangle], solids: [WSolid], materials: [u32]) -> (Vec<WAtom>,Vec<u32>) {
+    let numbers = Map.new<u64,u32>()
+    let atoms = Vec.new<WAtom>()
+    let ids = Vec.with_capacity<u32>(triangles.len())
+    for t in triangles {
+        let k = wr_group(t.solid,t.cell)
+        let i = numbers.get_cloned(k) ?? atoms.len().to_u32()
+        let p = t.corners[0].p
+        let q = t.corners[1].p
+        let r = t.corners[2].p
+        if i.to_u64() == atoms.len() {
+            let material = if t.piece.to_u64() < materials.len() { materials[t.piece.to_u64()] } else { 0u32 }
+            numbers.insert(k,i)
+            atoms.push(WAtom { solid: t.solid,cell: t.cell,material,area: 0.0f32,volume: 0.0f32,lo: p,hi: p })
+        }
+        let index = i.to_u64()
+        let a = atoms[index]
+        a.area += q.sub(p).cross(r.sub(p)).length() * 0.5f32
+        a.lo = a.lo.min(p.min(q).min(r))
+        a.hi = a.hi.max(p.max(q).max(r))
+        atoms[index] = a
+        ids.push(i)
+    }
+    let signed = Vec.filled<f64>(atoms.len(),0.0f64)
+    for j in 0u64..triangles.len() {
+        let i = ids[j].to_u64()
+        let o = atoms[i].lo
+        let t = triangles[j].corners
+        let p = t[0].p.sub(o).as_dvec3()
+        let q = t[1].p.sub(o).as_dvec3()
+        let r = t[2].p.sub(o).as_dvec3()
+        signed[i] += p.dot(q.cross(r))/6.0f64
+    }
+    for i in 0u64..atoms.len() {
+        let a = atoms[i]
+        let span = a.hi.sub(a.lo).max(pe_math.Vec3.splat(0.02f32))
+        let v = if solids[a.solid.to_u64()].closed { std.f64.abs(signed[i]).to_f32() } else { a.area*0.06f32 }
+        atoms[i].volume = std.f32.min(v,span.x*span.y*span.z)
+    }
+    (move atoms,move ids)
+}
+
+struct WContacts {
+    keys: Vec<u64>
+    values: Map<u64,f32>
+}
+
+fn WContacts.new() -> WContacts { WContacts { keys: [], values: Map.new<u64,f32>() } }
+
+fn WContacts.add(mut c: WContacts, x: u32, y: u32, area: f32) {
+    if x == y { return }
+    let key = if x < y { wr_group(x,y) } else { wr_group(y,x) }
+    if c.values.get_cloned(key) is .Some(v) { c.values.insert(key,v+area) }
+    else { c.keys.push(key); c.values.insert(key,area) }
+}
+
+fn WContacts.sorted(move c: WContacts) -> Vec<WJoin> {
+    c.keys.sort()
+    let joins = Vec.with_capacity<WJoin>(c.keys.len())
+    for key in c.keys {
+        joins.push(WJoin { a: (key>>32u64).to_u32(), b: (key & 4294967295u64).to_u32(), area: c.values.get_cloned(key) ?? 0.0f32 })
+    }
+    joins
+}
+
+/// Sample two interleaved voxel grids. Each atom contributes at most
+/// once per cube, including along the diagonal of a triangulated quad.
+fn wr_touch(triangles: [WTriangle], atoms: [u32], size: f32) -> Vec<WJoin> {
+    let touch = WContacts.new()
+    let width = pe_math.Vec3.splat(size)
+    let area = size*size*0.5f32
+    for shift in [0.0f32,0.5f32] {
+        let cubes = Map.new<WGridKey,u64>()
+        let rows = Vec.new<Vec<u32>>()
+        for k in 0u64..triangles.len() {
+            let atom = atoms[k]
+            let t = triangles[k].corners
+            let p = t[0].p
+            let u = t[1].p.sub(p)
+            let v = t[2].p.sub(p)
+            let length = std.f32.max(std.f32.max(u.length(),v.length()),v.sub(u).length())
+            let n = std.f32.clamp(std.f32.ceil(length/(size*0.6f32)),1.0f32,64.0f32).to_u32()
+            for i in 0u32..(n+1u32) {
+                let a = p.add(u.scale(i.to_f32()/n.to_f32()))
+                for j in 0u32..(n+1u32-i) {
+                    let at = a.add(v.scale(j.to_f32()/n.to_f32())).div(width)
+                    let key = WGridKey {
+                        x: std.f32.floor(at.x+shift).to_i32(), y: std.f32.floor(at.y+shift).to_i32(),
+                        z: std.f32.floor(at.z+shift).to_i32()
+                    }
+                    if cubes.get_cloned(key) is .Some(slot) {
+                        let found = false
+                        for id in rows[slot] { if id == atom { found = true; break } }
+                        if found { continue }
+                        for id in rows[slot] { touch.add(id,atom,area) }
+                        rows[slot].push(atom)
+                    } else {
+                        cubes.insert(key,rows.len())
+                        let row = Vec.new<u32>()
+                        row.push(atom)
+                        rows.push(move row)
+                    }
+                }
+            }
+        }
+    }
+    touch.sorted()
+}
+
+@derive(Copy)
+struct WAdjacent { id: u32, area: f32 }
+
+fn wr_beside(atoms: [WAtom], group: [u32], touch: [WJoin], ground: u32) -> Vec<Vec<WAdjacent>> {
+    let edges = WContacts.new()
+    for link in touch {
+        let a = group[link.a.to_u64()]
+        let b = group[link.b.to_u64()]
+        let x = atoms[a.to_u64()]
+        let y = atoms[b.to_u64()]
+        if a != b && (x.cell >= ground) == (y.cell >= ground) && x.material == y.material {
+            edges.add(a,b,link.area)
+        }
+    }
+    let sorted = edges.sorted()
+    let out = Vec.with_capacity<Vec<WAdjacent>>(atoms.len())
+    for _ in atoms { out.push([]) }
+    for edge in sorted {
+        out[edge.a.to_u64()].push(WAdjacent { id: edge.b, area: edge.area })
+        out[edge.b.to_u64()].push(WAdjacent { id: edge.a, area: edge.area })
+    }
+    out
+}
+
+fn wr_share(atoms: [WAtom], group: [u32], touch: [WJoin], ground: u32) -> (Vec<u32>,u64) {
+    let n = atoms.len()
+    let weights = Vec.filled<f32>(n,0.0f32)
+    let main = Map.new<u64,f32>()
+    let max_corner = pe_math.Vec3.splat(3.4028234663852886e38f32)
+    let lo = Vec.filled<pe_math.Vec3>(n,max_corner)
+    let hi = Vec.filled<pe_math.Vec3>(n,max_corner.neg())
+    let materials = 0u64
+    for i in 0u64..n {
+        let a = atoms[i]
+        let g = group[i].to_u64()
+        weights[g] += a.volume + a.area * 0.01f32
+        lo[g] = lo[g].min(a.lo)
+        hi[g] = hi[g].max(a.hi)
+        if a.material.to_u64() >= materials { materials = a.material.to_u64()+1u64 }
+    }
+    let total = 0.0f32
+    let sums = Vec.filled<f32>(materials,0.0f32)
+    let counts = Vec.filled<u64>(materials,0u64)
+    for i in 0u64..n {
+        let a = atoms[i]
+        let key = wr_group(a.cell,a.material)
+        let w = weights[group[i].to_u64()]
+        main.insert(key,std.f32.max(w,main.get_cloned(key) ?? 0.0f32))
+        sums[a.material.to_u64()] += w
+        counts[a.material.to_u64()] += 1u64
+        if group[i].to_u64() == i { total += w }
+    }
+    let average = total/std.f32.max(main.len().to_f32(),1.0f32)
+    let roots = Vec.new<u64>()
+    let own = Vec.new<u32>()
+    let best = 0u64
+    for i in 0u64..n {
+        if group[i].to_u64() != i { continue }
+        roots.push(i)
+        if weights[i] >= weights[best] { best = i }
+        let a = atoms[i]
+        let m = a.material.to_u64()
+        let local = std.f32.min(sums[m]/counts[m].to_f32(),average)
+        let maximum = main.get_cloned(wr_group(a.cell,a.material)) ?? 0.0f32
+        if weights[i] >= 0.3f32*maximum && weights[i] >= 0.12f32*local { own.push(i.to_u32()) }
+    }
+    if own.len() == 0u64 && n > 0u64 { own.push(best.to_u32()) }
+    let beside = wr_beside(atoms,group,touch,ground)
+    let home = Vec.filled<u32>(n,WR_NONE)
+    for i in 0u64..own.len() { home[own[i].to_u64()] = i.to_u32() }
+    // All changes within a round take effect together. For tied areas
+    // use the last (highest numbered) neighbour in the ordered map.
+    let updates = Vec.new<(u64,u32)>()
+    while true {
+        updates.clear()
+        for g in roots {
+            if home[g] != WR_NONE { continue }
+            let chosen = WR_NONE
+            let area = -1.0f32
+            for link in beside[g] {
+                let id = home[link.id.to_u64()]
+                if id != WR_NONE && link.area >= area { area = link.area; chosen = id }
+            }
+            if chosen != WR_NONE { updates.push((g,chosen)) }
+        }
+        if updates.len() == 0u64 { break }
+        for item in updates { home[item.0] = item.1 }
+    }
+    for g in roots {
+        if home[g] != WR_NONE { continue }
+        let center = lo[g].add(hi[g]).scale(0.5f32)
+        let different = true
+        let nearest = 3.4028234663852886e38f32
+        for i in 0u64..own.len() {
+            let k = own[i].to_u64()
+            let other = (atoms[k].cell >= ground) != (atoms[g].cell >= ground)
+            let gap = center.distance_squared(center.max(lo[k]).min(hi[k]))
+            if home[g] == WR_NONE || (!other && different) || (other == different && gap < nearest) {
+                home[g] = i.to_u32()
+                nearest = gap
+                different = other
+            }
+        }
+    }
+    let out = Vec.with_capacity<u32>(n)
+    for g in group { out.push(home[g.to_u64()]) }
+    (move out,own.len())
+}
+
+fn wr_gather(cut: WCut, piece_mat: [u32]) -> WParts {
+    let cube = std.f32.clamp(cut.pitch*0.09f32,0.02f32,0.5f32)
+    let base = cut.lo.y + std.f32.min(cut.hi.y-cut.lo.y,0.6f32)
+    let (atoms,owners) = wr_atoms(cut.triangles.view_of(),cut.solids.view_of(),piece_mat)
+    let touch = wr_touch(cut.triangles.view_of(),owners.view_of(),cube)
+    let parent = Vec.with_capacity<u32>(atoms.len())
+    for i in 0u64..atoms.len() { parent.push(i.to_u32()) }
+    for link in touch {
+        let a = atoms[link.a.to_u64()]
+        let b = atoms[link.b.to_u64()]
+        if a.cell == b.cell && a.material == b.material { wr_join(mut parent,link.a,link.b) }
+    }
+    let group = Vec.with_capacity<u32>(atoms.len())
+    for i in 0u64..atoms.len() { group.push(wr_root(mut parent,i.to_u32())) }
+    let (ids,count) = wr_share(atoms.view_of(),group.view_of(),touch.view_of(),cut.above)
+    let lo = pe_math.Vec3.splat(3.4028234663852886e38f32)
+    let parts = Vec.filled<WPart>(count,WPart { lo, hi: lo.neg(), volume: 0.0f32, foot: false, lies: false })
+    for i in 0u64..atoms.len() {
+        let a = atoms[i]
+        let j = ids[i].to_u64()
+        parts[j].lo = parts[j].lo.min(a.lo)
+        parts[j].hi = parts[j].hi.max(a.hi)
+        parts[j].volume += a.volume
+        if a.cell >= cut.above { parts[j].lies = true }
+    }
+    for j in 0u64..parts.len() {
+        parts[j].volume = std.f32.max(parts[j].volume,0.001f32)
+        parts[j].foot = parts[j].lies || parts[j].lo.y <= base
+    }
+    let joins = WContacts.new()
+    for link in touch { joins.add(ids[link.a.to_u64()],ids[link.b.to_u64()],link.area) }
+    for j in 0u64..owners.len() { owners[j] = ids[owners[j].to_u64()] }
+    WParts { owners: move owners, parts: move parts, joins: joins.sorted() }
+}

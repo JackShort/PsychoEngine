@@ -1,0 +1,180 @@
+/// A parts library is ordinary, sandboxed recipe code. Machine-readable
+/// comments describe the public methods and delimit the units a model keeps.
+/// The concrete receiver is constructed by use("library@major").
+namespace pe_modeler
+
+pub struct PartLibrary {
+    pub id: str = ""
+    pub version: str = ""
+    pub receiver: str = ""
+    pub author: str = ""
+    pub license: str = ""
+    pub about: str = ""
+    pub digest: str = ""
+    pub source: str = ""
+    pub shared: str = ""
+    pub entries: Map<str,LibraryEntry> = Map.new<str,LibraryEntry>()
+    partial: bool = false
+    newer: str = ""
+}
+
+pub struct LibraryEntry {
+    pub name: str
+    pub about: str
+    pub tags: Vec<str>
+    pub params: Map<str,std.json.Value>
+    pub source: str
+}
+
+fn library_names(book:PartLibrary) -> Vec<str> {
+    let names=[k.clone() for k in book.entries.keys_view()]
+    names.sort()
+    names
+}
+
+fn library_ids(books:Map<str,PartLibrary>) -> Vec<str> {
+    let ids=[k.clone() for k in books.keys_view()]
+    ids.sort()
+    ids
+}
+
+fn library_texts(obj:std.json.Value,key:str) -> Vec<str> {
+    let list=Vec.new<str>()
+    if obj.get_view(key) is .Some(.List {items}) {
+        for i in 0..items.len() {if items[i] is .Str {value} {list.push(value.clone())}}
+    }
+    list
+}
+
+fn library_values(obj:std.json.Value,key:str) -> Map<str,std.json.Value> {
+    let result=Map.new<str,std.json.Value>()
+    if obj.get_view(key) is .Some(.Object {keys,values}) {
+        for i in 0..keys.len() {let _=result.insert(keys[i].clone(),values[i].clone())}
+    }
+    result
+}
+
+fn library_version(version:str) -> bool {
+    let parts=version.split(".")
+    if parts.len()!=3 {return false}
+    for word in parts {if (try std.num.parse_u64(word)).ok() is .None {return false}}
+    true
+}
+
+fn library_identifier(name:str) -> bool {
+    let data:[u8]=name
+    if data.is_empty() || data.len()>128 {return false}
+    for i in 0..data.len() {
+        let b=data[i]
+        if b=='_' || (b>='a' && b<='z') || (b>='A' && b<='Z') || (i>0 && b>='0' && b<='9') {continue}
+        return false
+    }
+    true
+}
+
+fn library_problem(code:str,why:str,fix:str) -> pe_plugin.PluginError {
+    let details=Fields.new()
+    if !fix.is_empty() {details.put("fix",fix)}
+    pe_plugin.refused(code,why,details.text())
+}
+
+priv fn library_metadata(text:str) -> std.json.Value fails {pe_plugin.PluginError} {
+    let .Ok(value)=try std.json.Value.parse(text) else {
+        fail library_problem("bad_library","The library metadata is not JSON.","Use a // library or // entry comment with a JSON object.")
+    }
+    if !value.is_object() {fail library_problem("bad_library","Library metadata needs an object.","")}
+    value
+}
+
+priv fn library_required(obj:std.json.Value,key:str) -> str fails {pe_plugin.PluginError} {
+    let value=text_arg(obj,key) ?? ""
+    if value.trim().is_empty() {fail library_problem("missing_argument","The library needs $key.","Add \"$key\" to the library metadata.")}
+    value
+}
+
+priv fn library_header(mut book:PartLibrary,meta:std.json.Value) fails {pe_plugin.PluginError} {
+    if !book.id.is_empty() {fail library_problem("bad_library","A file describes one library.","Keep only one // library header.")}
+    book.id=library_required(meta,"id")?
+    book.receiver=library_required(meta,"type")?
+    book.version=library_required(meta,"version")?
+    book.license=library_required(meta,"license")?
+    book.author=text_arg(meta,"author") ?? ""
+    book.about=text_arg(meta,"about") ?? ""
+    if !library_identifier(book.id) || !library_identifier(book.receiver) {
+        fail library_problem("bad_name","The library id and type must be valid Venom identifiers.","")
+    }
+    if !library_version(book.version) {
+        fail library_problem("library_version","A library version has three numbers.","Use a version such as 1.0.0.")
+    }
+}
+
+priv fn library_entry(meta:std.json.Value,source:str) -> LibraryEntry fails {pe_plugin.PluginError} {
+    let name=library_required(meta,"name")?
+    if !library_identifier(name) {fail library_problem("bad_name","The entry name `$name` is not a valid Venom identifier.","")}
+    let params=library_values(meta,"params")
+    for i in 0..params.len() {
+        let key=params.keys_view()[i]
+        let definition=params.values_view()[i]
+        if !library_identifier(key) || definition.get_view("value") is .None {
+            fail library_problem("bad_parameter","The entry `$name` should declare a default value for `$key`.","")
+        }
+    }
+    LibraryEntry {name,about:text_arg(meta,"about") ?? "",tags:library_texts(meta,"tags"),params,source:source.clone()}
+}
+
+pub fn read_part_library(source:str) -> PartLibrary fails {pe_plugin.PluginError} {
+    if source.len()>MAX_SOURCE {fail library_problem("library_too_large","A parts library may use at most 128 KiB.","")}
+    let book=PartLibrary {source:source.clone(),digest:pe_codec.digest_str(source)}
+    let common=Vec.new<str>()
+    let block=Vec.new<str>()
+    let header=""
+    for row in source.split("\n") {
+        let line=row.trim()
+        if line.starts_with("// library ") {
+            library_header(mut book,library_metadata(line[11u64..line.len()])?)?
+        }
+        if line.starts_with("// entry ") {
+            if !header.is_empty() {fail library_problem("bad_library","Close each entry before starting another.","End each method with a // end line.")}
+            header=line[9u64..line.len()].clone()
+        }
+        if header.is_empty() {
+            if line=="// end" {fail library_problem("bad_library","Unexpected // end outside an entry.","")}
+            if line.starts_with("namespace ") {fail library_problem("bad_library","A library shares the recipe namespace.","Remove the namespace declaration.")}
+            common.push(row.clone())
+        } else {
+            block.push(row.clone())
+            if line=="// end" {
+                let entry=library_entry(library_metadata(header)?,std.text.join(block,"\n"))?
+                if book.entries.contains(entry.name) {fail library_problem("duplicate_name","There are two entries named `${entry.name}`.","")}
+                let key=entry.name.clone()
+                let _=book.entries.insert(move key,move entry)
+                block=Vec.new<str>()
+                header=""
+            }
+        }
+    }
+    if !header.is_empty() {fail library_problem("bad_library","An entry is missing its // end line.","")}
+    if book.id.is_empty() {
+        fail library_problem("missing_argument","A parts library needs a header.",r#"// library {"id":"shop","type":"Shop","version":"1.0.0","license":"MIT"}"#)
+    }
+    book.shared=std.text.join(common,"\n").trim().clone()
+    book
+}
+
+fn library_selection(book:PartLibrary,entries:[str]) -> str {
+    let blocks:Vec<str>=[book.shared.clone()]
+    for key in entries {
+        if book.entries.get_view(key) is .Some(entry) {blocks.push(entry.source.clone())}
+    }
+    "${std.text.join(blocks,"\n\n")}\n"
+}
+
+fn library_union(first:str,second:str) -> str fails {pe_plugin.PluginError} {
+    let book=read_part_library(first)?
+    let other=read_part_library(second)?
+    for i in 0..other.entries.len() {
+        let key=other.entries.keys_view()[i]
+        if !book.entries.contains(key) {let _=book.entries.insert(key.clone(),other.entries.values_view()[i].clone())}
+    }
+    library_selection(book,library_names(book))
+}

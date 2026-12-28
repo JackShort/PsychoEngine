@@ -1,5 +1,35 @@
 // Diagnostic-only entry points use the player vertex stages, maps and opacity
 // tests. All targets, uniforms and counters are private to this observation.
+// One instance per cluster from the actual software queue. Like
+// vis_raster.wgsl::corners, the first word points either at a foundation
+// index or at a packed triangle on a page with a preceding vertex table.
+@group(0) @binding(27) var<storage,read> diagnostic_indices:array<u32>;
+fn diagnostic_cluster_vertex(cluster:vec4u,corner:u32)->Varying{
+    let tri=corner/3u;
+    if tri>=(cluster.y&1023u){
+        var empty:Varying;
+        empty.pos=vec4f(-2.,0.,0.,1.);
+        return empty;
+    }
+    var index=0u;
+    if (cluster.w&(1u<<25u))!=0u {
+        index=diagnostic_indices[cluster.x+corner];
+    } else {
+        let before=cluster.y>>10u;
+        let block=diagnostic_indices[cluster.x-before-1u-((before+tri)>>8u)]<<10u;
+        let word=diagnostic_indices[cluster.x+tri];
+        index=block|((word>>((corner%3u)*10u))&1023u);
+    }
+    return model_varying(cluster.z,index);
+}
+@vertex fn diagnostic_cluster(@location(6) cluster:vec4u,@builtin(vertex_index) corner:u32)->Varying{
+    return diagnostic_cluster_vertex(cluster,corner);
+}
+@vertex fn diagnostic_cluster_line(@location(6) cluster:vec4u,@builtin(vertex_index) corner:u32)->Varying{
+    let ends=array<u32,6>(0u,1u,1u,2u,2u,0u);
+    return diagnostic_cluster_vertex(cluster,(corner/6u)*3u+ends[corner%6u]);
+}
+
 fn diagnostic_selected(v:Varying)->bool{
     let tag=u32(v.data.x);
     return f.mask.x==0u || (tag>=f.mask.x&&tag<=f.mask.y

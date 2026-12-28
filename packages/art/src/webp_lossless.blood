@@ -1,0 +1,335 @@
+/// VP8L for still frames and compressed alpha planes. Reference implementation
+/// and distance table from image-webp 0.2.5, see ../LICENSE-image-webp.
+namespace art
+
+@derive(Copy)
+priv struct WebBits {
+    pos:u64 = 0
+    bits:u64 = 0
+    count:u64 = 0
+}
+
+@inline
+priv fn WebBits.get(mut r:WebBits,src:[u8],width:u64)->u64 fails {ArtError} {
+    while r.count<width {
+        if r.pos>=src.len() {fail .Truncated("short VP8L bit stream")}
+        r.bits|=src[r.pos].to_u64()<<r.count
+        r.count+=8
+        r.pos+=1
+    }
+    let value=r.bits&((1u64<<width)-1)
+    r.bits>>=width
+    r.count-=width
+    value
+}
+
+/// Canonical codes with at most 15 bits. A one-symbol tree consumes no bits.
+priv struct WebCode {
+    first:[u64;16]=[0;16]
+    count:[u64;16]=[0;16]
+    symbols:Vec<u16>=[]
+}
+
+priv fn web_code(lengths:[u64])->WebCode fails {ArtError} {
+    let table=WebCode {}
+    for n in lengths { if n!=0 {table.count[n]+=1} }
+    let code=0u64
+    for i in 1..16u64 {
+        table.first[i]=code
+        if table.count[i]!=0 {
+            for k in 0..lengths.len() {if lengths[k]==i {table.symbols.push(k.to_u16())}}
+        }
+        code=(code+table.count[i])*2
+    }
+    if table.symbols.len()==0 || (table.symbols.len()>1 && code!=65536) {fail .InvalidData("malformed VP8L Huffman tree")}
+    move table
+}
+
+priv fn WebBits.symbol(mut r:WebBits,src:[u8],table:WebCode)->u64 fails {ArtError} {
+    if table.symbols.len()==1 {return table.symbols[0].to_u64()}
+    let code=0u64
+    let skip=0u64
+    for i in 1..16u64 {
+        code=(code<<1u64)|r.get(src,1)?
+        if code<table.first[i]+table.count[i] {return table.symbols[skip+code-table.first[i]].to_u64()}
+        skip+=table.count[i]
+    }
+    fail .InvalidData("invalid VP8L Huffman code")
+}
+
+priv fn WebBits.tree(mut r:WebBits,src:[u8],size:u64)->WebCode fails {ArtError} {
+    if r.get(src,1)?!=0 {
+        let pair=r.get(src,1)?!=0
+        let bits=1u64+7*r.get(src,1)?
+        let a=r.get(src,bits)?
+        if a>=size {fail .InvalidData("VP8L symbol out of range")}
+        if !pair {return WebCode {symbols:[a.to_u16()]}}
+        let b=r.get(src,8)?
+        if b>=size {fail .InvalidData("VP8L symbol out of range")}
+        let table=WebCode {symbols:[a.to_u16(),b.to_u16()]}
+        table.count[1]=2
+        return move table
+    }
+    let order:[u64;19]=[17,18,0,1,2,3,4,5,16,6,7,8,9,10,11,12,13,14,15]
+    let ln=[0u64;19]
+    let n=4u64+r.get(src,4)?
+    for i in 0..n {ln[order[i]]=r.get(src,3)?}
+    let table=web_code(ln)?
+    let limit=size
+    if r.get(src,1)?!=0 {
+        let width=2u64+2*r.get(src,3)?
+        limit=2+r.get(src,width)?
+        if limit>size {fail .InvalidData("VP8L alphabet out of range")}
+    }
+    let lengths=Vec.filled<u64>(size,0)
+    let next=0u64
+    let previous=8u64
+    for _ in 0..limit {
+        if next==size {break}
+        let symbol=r.symbol(src,table)?
+        if symbol<16 {
+            lengths[next]=symbol
+            if symbol!=0 {previous=symbol}
+            next+=1
+        } else {
+            let bits=if symbol==16 {2u64} else if symbol==17 {3u64} else {7u64}
+            let run=if symbol==18 {11u64} else {3u64}
+            let end=next+run+r.get(src,bits)?
+            if end>size {fail .InvalidData("invalid VP8L code repeat")}
+            if symbol==16 {for i in next..end {lengths[i]=previous}}
+            next=end
+        }
+    }
+    web_code(lengths.view_of())?
+}
+
+priv fn WebBits.prefix(mut r:WebBits,src:[u8],code:u64)->u64 fails {ArtError} {
+    if code<4 {return code+1}
+    let n=(code-2)>>1u64
+    ((2u64+(code&1u64))<<n)+r.get(src,n)?+1
+}
+
+priv const WEB_DISTANCE:[[i32;2];120]=[
+    [0,1],[1,0],[1,1],[-1,1],[0,2],[2,0],[1,2],[-1,2],
+    [2,1],[-2,1],[2,2],[-2,2],[0,3],[3,0],[1,3],[-1,3],
+    [3,1],[-3,1],[2,3],[-2,3],[3,2],[-3,2],[0,4],[4,0],
+    [1,4],[-1,4],[4,1],[-4,1],[3,3],[-3,3],[2,4],[-2,4],
+    [4,2],[-4,2],[0,5],[3,4],[-3,4],[4,3],[-4,3],[5,0],
+    [1,5],[-1,5],[5,1],[-5,1],[2,5],[-2,5],[5,2],[-5,2],
+    [4,4],[-4,4],[3,5],[-3,5],[5,3],[-5,3],[0,6],[6,0],
+    [1,6],[-1,6],[6,1],[-6,1],[2,6],[-2,6],[6,2],[-6,2],
+    [4,5],[-4,5],[5,4],[-5,4],[3,6],[-3,6],[6,3],[-6,3],
+    [0,7],[7,0],[1,7],[-1,7],[5,5],[-5,5],[7,1],[-7,1],
+    [4,6],[-4,6],[6,4],[-6,4],[2,7],[-2,7],[7,2],[-7,2],
+    [3,7],[-3,7],[7,3],[-7,3],[5,6],[-5,6],[6,5],[-6,5],
+    [8,0],[4,7],[-4,7],[7,4],[-7,4],[8,1],[8,2],[6,6],
+    [-6,6],[8,3],[5,7],[-5,7],[7,5],[-7,5],[8,4],[6,7],
+    [-6,7],[7,6],[-7,6],[8,5],[7,7],[-7,7],[8,6],[8,7],
+]
+
+@inline
+priv fn web_sub(size:u64,bits:u64)->u64 {(size+(1u64<<bits)-1)>>bits}
+
+@inline
+priv fn web_cache_slot(p:[u8;4],bits:u64)->u64 {
+    let argb=(p[3].to_u32()<<24u32)|(p[0].to_u32()<<16u32)|(p[1].to_u32()<<8u32)|p[2].to_u32()
+    (0x1e35a7bdu32.wrapping_mul(argb)>>(32u32-bits.to_u32())).to_u64()
+}
+
+/// All transform images use the same entropy decoder, without meta groups.
+priv fn WebBits.image(mut r:WebBits,src:[u8],w:u64,h:u64,primary:bool)->Vec<[u8;4]> fails {ArtError} {
+    let cache_bits=0u64
+    let slots=0u64
+    if r.get(src,1)?!=0 {
+        cache_bits=r.get(src,4)?
+        if cache_bits==0 || cache_bits>11 {fail .InvalidData("invalid VP8L color cache")}
+        slots=1u64<<cache_bits
+    }
+    let cache=Vec.filled<[u8;4]>(slots,[0;4])
+    let groups=1u64
+    let indices:Vec<u64>=[]
+    let meta=0u64
+    let across=0u64
+    if primary && r.get(src,1)?!=0 {
+        meta=r.get(src,3)?+2
+        across=web_sub(w,meta)
+        let codes=r.image(src,across,web_sub(h,meta),false)?
+        for p in codes {
+            let index=(p[0].to_u64()<<8u64)|p[1].to_u64()
+            groups=std.num.max(groups,index+1)
+            indices.push(index)
+        }
+    }
+    let trees:Vec<WebCode>=[]
+    let entries=0u64
+    for _ in 0..groups {
+        for size in [280u64+slots,256,256,256,40] {
+            let tree=r.tree(src,size)?
+            entries+=tree.symbols.len()
+            if entries>32*1024*1024 {fail .LimitExceeded("VP8L entropy tables too large")}
+            trees.push(move tree)
+        }
+    }
+    let count=w*h
+    let out=Vec.with_capacity<[u8;4]>(count)
+    while out.len()<count {
+        let pos=out.len()
+        let at=if meta==0 {0u64} else {5*indices[((pos/w)>>meta)*across+((pos%w)>>meta)]}
+        let green=r.symbol(src,trees[at])?
+        if green<256 {
+            let red=r.symbol(src,trees[at+1])?
+            let blue=r.symbol(src,trees[at+2])?
+            let alpha=r.symbol(src,trees[at+3])?
+            out.push([red.to_u8(),green.to_u8(),blue.to_u8(),alpha.to_u8()])
+        } else if green<280 {
+            let n=r.prefix(src,green-256)?
+            let dc=r.symbol(src,trees[at+4])?
+            let code=r.prefix(src,dc)?
+            let dist=if code>120 {code-120} else {
+                let offset=WEB_DISTANCE[code-1]
+                std.num.max(1i32,offset[0]+offset[1]*w.to_i32()).to_u64()
+            }
+            if dist>pos || pos+n>count {fail .InvalidData("VP8L copy outside image")}
+            for i in 0..n {
+                let pixel=out[pos-dist+i]
+                out.push(pixel)
+            }
+        } else {
+            if green-280>=slots {fail .InvalidData("VP8L color index outside cache")}
+            out.push(cache[green-280])
+        }
+        if slots!=0 {
+            for i in pos..out.len() {
+                let p=out[i]
+                cache[web_cache_slot(p,cache_bits)]=p
+            }
+        }
+    }
+    move out
+}
+
+priv struct WebTransform {
+    kind:u64
+    bits:u64=0
+    data:Vec<[u8;4]>=[]
+}
+
+@inline
+priv fn web_signed(x:u8)->i32 {if x<128 {x.to_i32()} else {x.to_i32()-256}}
+
+priv fn web_predict(mode:u8,left:[u8;4],top:[u8;4],tl:[u8;4],tr:[u8;4])->[u8;4] {
+    if mode==0 {return [0,0,0,255]}
+    if mode==1 {return left}
+    if mode==2 {return top}
+    if mode==3 {return tr}
+    if mode==4 {return tl}
+    if mode==11 {
+        let balance=0i32
+        for i in 0..4u64 {
+            let s=tl[i].to_i32()
+            balance+=abs_i32(top[i].to_i32()-s)-abs_i32(left[i].to_i32()-s)
+        }
+        return if balance<0 {left} else {top}
+    }
+    let pixel=[0u8;4]
+    for i in 0..4u64 {
+        let a=left[i].to_i32()
+        let b=top[i].to_i32()
+        let c=tl[i].to_i32()
+        let d=tr[i].to_i32()
+        let v=match mode {
+            5u8=>((a+d)/2+b)/2
+            6u8=>(a+c)/2
+            7u8=>(a+b)/2
+            8u8=>(c+b)/2
+            9u8=>(b+d)/2
+            10u8=>((a+c)/2+(b+d)/2)/2
+            12u8=>std.num.clamp(a+b-c,0i32,255i32)
+            _=>{
+                let avg=(a+b)/2
+                std.num.clamp(avg+(avg-c)/2,0i32,255i32)
+            }
+        }
+        pixel[i]=v.to_u8()
+    }
+    pixel
+}
+
+priv fn web_reverse(mut out:Vec<[u8;4]>,w:u64,h:u64,transform:WebTransform) fails {ArtError} {
+    let bits=transform.bits
+    let across=web_sub(w,bits)
+    for y in 0..h {
+        for x in 0..w {
+            let at=y*w+x
+            let p=out[at]
+            if transform.kind==2 {
+                p[0]=p[0].wrapping_add(p[1])
+                p[2]=p[2].wrapping_add(p[1])
+            } else {
+                let map=transform.data[(y>>bits)*across+(x>>bits)]
+                if transform.kind==1 {
+                    let green=web_signed(p[1])
+                    let red=p[0].to_i32()+((web_signed(map[2])*green)>>5i32)
+                    p[0]=(red&255i32).to_u8()
+                    let blue=p[2].to_i32()+((web_signed(map[1])*green)>>5i32)+((web_signed(map[0])*web_signed(p[0]))>>5i32)
+                    p[2]=(blue&255i32).to_u8()
+                } else {
+                    let pred:[u8;4]=if at==0 {[0,0,0,255]} else if y==0 {out[at-1]} else if x==0 {out[at-w]} else {
+                        if map[1]>13 {fail .InvalidData("VP8L predictor mode out of range")}
+                        web_predict(map[1],out[at-1],out[at-w],out[at-w-1],out[at-w+1])
+                    }
+                    for k in 0..4u64 {p[k]=p[k].wrapping_add(pred[k])}
+                }
+            }
+            out[at]=p
+        }
+    }
+}
+
+/// VP8L entropy stream after its five-byte image header. Alpha uses this
+/// stream directly with dimensions inherited from the color frame.
+priv fn web_lossless(src:[u8],width:u64,height:u64)->Vec<[u8;4]> fails {ArtError} {
+    let r=WebBits {}
+    let transforms:Vec<WebTransform>=[]
+    let seen=[false;4]
+    let w=width
+    while r.get(src,1)?!=0 {
+        let kind=r.get(src,2)?
+        if seen[kind] {fail .InvalidData("duplicate VP8L transform")}
+        seen[kind]=true
+        let tf=WebTransform {kind}
+        if kind<=1 {
+            tf.bits=r.get(src,3)?+2
+            tf.data=r.image(src,web_sub(w,tf.bits),web_sub(height,tf.bits),false)?
+        } else if kind==3 {
+            let n=r.get(src,8)?+1
+            tf.data=r.image(src,n,1,false)?
+            for i in 1..n {
+                for k in 0..4u64 {tf.data[i][k]=tf.data[i][k].wrapping_add(tf.data[i-1][k])}
+            }
+            tf.bits=if n<=2 {3u64} else if n<=4 {2u64} else if n<=16 {1u64} else {0u64}
+            w=web_sub(w,tf.bits)
+        }
+        transforms.push(move tf)
+    }
+    let pixels=r.image(src,w,height,true)?
+    for j in 0..transforms.len() {
+        let tf=transforms[transforms.len()-1-j]
+        if tf.kind==3 {
+            let packed=1u64<<tf.bits
+            let stride=8u64>>tf.bits
+            let mask=(1u64<<stride)-1
+            let expanded=Vec.with_capacity<[u8;4]>(width*height)
+            for y in 0..height {
+                for x in 0..width {
+                    let bits=pixels[y*w+(x>>tf.bits)][1].to_u64()
+                    let i=(bits>>((x%packed)*stride))&mask
+                    expanded.push(if i<tf.data.len() {tf.data[i]} else {[0u8;4]})
+                }
+            }
+            w=width
+            pixels=move expanded
+        } else {web_reverse(mut pixels,w,height,tf)?}
+    }
+    move pixels
+}

@@ -1,0 +1,83 @@
+/// Identity of the source-local deformation domain. Decoded stream bytes,
+/// bind transforms and the ranges into each LOD belong to this identity.
+/// Material replacements and moving geometry into catalog pages do not.
+namespace art
+
+priv fn identity_stream(mut out: world.JsonBuf, stream: VisualStream) {
+    out.push_byte(91u8)
+    out.push_str(pe_codec.digest(std.pod.vec_as_bytes(stream.vertices)))
+    out.push_byte(44u8)
+    let indices = Vec.with_capacity<u8>(4u64 * stream.indices.len())
+    for i in 0u64..stream.indices.len() { push_u32_le(mut indices, stream.indices[i]) }
+    out.push_str(pe_codec.digest(indices.view_of()))
+    out.push_byte(44u8)
+    out.push_str(pe_codec.digest(std.pod.vec_as_bytes(stream.deltas)))
+    out.push_byte(93u8)
+}
+
+priv fn identity_ranges(mut out: world.JsonBuf, ranges: [[u32; 2]]) {
+    out.push_byte(91u8)
+    for i in 0u64..ranges.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_byte(91u8)
+        out.push_u32(ranges[i][0])
+        out.push_byte(44u8)
+        out.push_u32(ranges[i][1])
+        out.push_byte(93u8)
+    }
+    out.push_byte(93u8)
+}
+
+priv fn identity_index(mut out: world.JsonBuf, index: Option<u64>) {
+    if index is .Some(n) { out.push_u64(n) } else { out.push_raw("null") }
+}
+
+priv fn identity_span(mut out: world.JsonBuf, span: Option<MorphSpan>) {
+    if span is .Some(s) { out.push_raw(s.to_json()) } else { out.push_raw("null") }
+}
+
+/// Same tuple as `Imported::mesh_ids`. Use before concatenating any streams.
+/// A header's mesh_id may be empty for old assets or refer to a pre-cook mesh.
+pub fn model_mesh_ids(file: ModelFile) -> (str, str) {
+    let m = file.model
+    let correction: Option<[f32; 16]> = if m.correction is .Some(c) { .Some(c.to_cols_array()) } else { .None }
+    let rig = world.rig_identity(m.rig, file.stream.keys, file.stream.packed, correction)
+    let out = world.JsonBuf.with_capacity(640u64 + 48u64 * m.pieces.len())
+    out.push_raw("[\"mesh-v1\",")
+    out.push_str(rig)
+    out.push_raw(",[")
+    for i in 0u64..m.pieces.len() {
+        let piece = m.pieces[i]
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_byte(91u8)
+        out.push_u32(piece.first)
+        out.push_byte(44u8)
+        out.push_u32(piece.count)
+        out.push_byte(44u8)
+        identity_index(mut out, piece.node)
+        out.push_byte(44u8)
+        identity_index(mut out, piece.skin)
+        out.push_byte(44u8)
+        identity_span(mut out, piece.morph)
+        out.push_byte(44u8)
+        identity_span(mut out, piece.detail_morph)
+        out.push_byte(93u8)
+    }
+    out.push_raw("],")
+    if m.detail is .Some(detail) { identity_ranges(mut out, detail.ranges) } else { out.push_raw("null") }
+    out.push_raw(",[")
+    identity_stream(mut out, file.stream)
+    out.push_byte(44u8)
+    identity_stream(mut out, file.detail)
+    out.push_byte(93u8)
+    if !m.steps.is_empty() {
+        out.push_raw(",[")
+        for i in 0u64..m.steps.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            identity_ranges(mut out, m.steps[i].ranges)
+        }
+        out.push_byte(93u8)
+    }
+    out.push_byte(93u8)
+    (pe_codec.digest(out.into_str()), move rig)
+}

@@ -1,0 +1,35 @@
+/// Preview, export and build requests may arrive through different adapters
+/// in one process. Keep the bounded session cache in their common host.
+namespace pe
+
+pub service AuthorCache {
+    fn visit(f: (mut pe_modeler.RecentModels) -> Result<str, pe_plugin.PluginError>) -> Result<str, pe_plugin.PluginError>
+}
+
+priv fn new_model_pool() -> std.sync.Shared<std.sync.Mutex<pe_modeler.RecentModels>> {
+    std.sync.Shared.new(std.sync.Mutex.new(pe_modeler.RecentModels.new()))
+}
+
+pub layer AuthorCache.Live(): AuthorCache {
+    let pool: std.sync.Shared<std.sync.Mutex<pe_modeler.RecentModels>> = new_model_pool()
+    fn visit(f: (mut pe_modeler.RecentModels) -> Result<str, pe_plugin.PluginError>) -> Result<str, pe_plugin.PluginError> {
+        pool.with_mutex { (mut recent: pe_modeler.RecentModels) -> Result<str, pe_plugin.PluginError> => f(mut recent) }
+    }
+}
+
+fn dispatch_in_workspace(
+    bundle: StockPluginBundle, reg: pe_plugin.CommandRegistry, root: str, session: Option<engine.Session>,
+    mut ctx: pe_plugin.AuthorCtx, cmd: str, args: str,
+) -> str needs { AuthorCache } fails { pe_plugin.PluginError } {
+    if session is .Some(s) && bundle.filter.has(IDX_MODELER) &&
+        (cmd == "model.build" || cmd == "model.inspect" || cmd == "model.export" || cmd == "model.camera") {
+        reg.authorize(ctx, cmd)?
+        let scope = pe_codec.digest(std.json.encode([root.clone(), s.id.clone(), s.actor.clone()]))
+        let clean = strip_session_envelope(args)
+        let answer = AuthorCache.visit { (mut recent: pe_modeler.RecentModels) -> Result<str, pe_plugin.PluginError> =>
+            try recent.command(scope, mut ctx, cmd, clean)
+        }
+        return answer?
+    }
+    pe_plugin.dispatch_author_command<StockPluginBundle>(bundle, reg, mut ctx, cmd, args)?
+}

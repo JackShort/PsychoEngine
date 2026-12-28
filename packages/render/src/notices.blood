@@ -1,0 +1,377 @@
+/// What the picture has less of than the project asked for, in plain words.
+/// Each notice says what is lost, why, and what an author can change. They
+/// come from the numbers that the rest of the report already holds, so a
+/// limit that shows up there cannot stay silent.
+///
+/// Port of `crates/render/src/notices.rs` (including ER-128).
+namespace pe_render
+
+/// Models named in one notice.
+priv const NOTICES_NAMED: u64 = 4u64
+
+@derive(Eq, Show)
+pub struct QualityNotice {
+    pub kind: str
+    pub message: str
+    pub hint: str
+}
+
+priv fn notice_get(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(child) => child.to_owned()
+        .None => std.json.Value.Null
+    }
+}
+
+priv fn notice_count(v: std.json.Value) -> u64 {
+    if v.as_u64() is .Some(n) { return n }
+    if v is .List { items } { return items.len() }
+    0u64
+}
+
+priv fn notice_mib(v: std.json.Value) -> u64 {
+    let bytes = notice_count(v)
+    let unit = 1u64 << 20u64
+    if bytes == 0u64 { 0u64 } else { (bytes - 1u64) / unit + 1u64 }
+}
+
+priv fn format_one_decimal(v: f64) -> str {
+    let tenths = std.f64.round(v * 10.0).to_u64()
+    "${tenths / 10u64}.${tenths % 10u64}"
+}
+
+/// A number as one says it.
+pub fn notice_amount(n: u64) -> str {
+    if n < 10_000u64 {
+        return "${n}"
+    }
+    if n < 1_000_000u64 {
+        return "${(n + 500u64) / 1000u64} thousand"
+    }
+    "${format_one_decimal(n.to_f64() / 1_000_000.0)} million"
+}
+
+priv fn notice_some(n: u64, one: str) -> str {
+    let suffix = if n == 1u64 { "" } else { "s" }
+    "${notice_amount(n)} ${one}${suffix}"
+}
+
+/// The first few names, and how many more there are.
+pub fn notice_names(raw: [str]) -> str {
+    let deduped: Vec<str> = []
+    for i in 0u64..raw.len() {
+        let name = if raw[i].is_empty() { "a built-in shape" } else { raw[i].clone() }
+        let n = deduped.len()
+        if n == 0u64 || deduped[n - 1u64] != name {
+            deduped.push(move name)
+        }
+    }
+    let more = std.u64.saturating_sub(deduped.len(), NOTICES_NAMED)
+    let take = std.num.min(deduped.len(), NOTICES_NAMED)
+    let out = ""
+    for i in 0u64..take {
+        if i > 0u64 { out = "${out}, ${deduped[i]}" } else { out = deduped[i].clone() }
+    }
+    if more > 0u64 { "${out} and ${more} more" } else { out }
+}
+
+priv fn sort_and_dedup_strs(mut items: Vec<str>) -> Vec<str> {
+    items.sort_by({ a: str, b: str => a.cmp(b) })
+    let out: Vec<str> = []
+    for i in 0u64..items.len() {
+        let n = out.len()
+        if n == 0u64 || out[n - 1u64] != items[i] {
+            out.push(items[i].clone())
+        }
+    }
+    out
+}
+
+priv fn join_strs(items: [str], sep: str) -> str {
+    let out = ""
+    for i in 0u64..items.len() {
+        if i > 0u64 { out = "${out}${sep}${items[i]}" } else { out = items[i].clone() }
+    }
+    out
+}
+
+/// Why cloth or hair stays still, and what its author can do.
+pub fn notice_stiffness(what: str, why: str, room: u64) -> (str, str) {
+    let hair = what.ends_with("hair")
+    match why {
+        "memory" => (
+            "it does not fit in the ${room} MiB of graphics memory that all live cloth and hair share",
+            match what {
+                "cloth" => "Prepare the model with a lower coarseTriangles, or place fewer of it."
+                "fine cloth" => "Prepare the model with fewer triangles, or with threshold:8192 to keep the moving coarse mesh in view."
+                _ => "Give the hair fewer strands, or place fewer of it."
+            },
+        )
+        "too many vertices" => (
+            "one of its pieces has more than a million vertices",
+            if hair { "Give the hair fewer strands." } else { "Prepare the model with a lower coarseTriangles." },
+        )
+        "too few triangles" => ("its pieces have fewer than 8 triangles", "Prepare the model with a higher coarseTriangles.")
+        "clusters" => ("the pieces of a clustered model stay stiff", "Leave clustered out of the model's settings.")
+        "blend shapes" => ("pieces with blend shapes stay stiff", "Give the cloth a piece without blend shapes.")
+        "first-person view" => ("models in a first-person view stay stiff", "Move it with an animation clip there.")
+        _ => ("the mesh has no surface that can bend", "Look at the mesh with models.inspect.")
+    }
+}
+
+/// Everything that a renderer's report shows to be below what was asked.
+pub fn quality_notices(report: std.json.Value) -> Vec<QualityNotice> {
+    let out: Vec<QualityNotice> = []
+    let say = |kind: str, message: str, hint: str| {
+        out.push(QualityNotice { kind: kind.clone(), message: message.clone(), hint: hint.clone() })
+    }
+    let pools = notice_get(report, "memoryPools")
+    let visuals = notice_get(notice_get(report, "geometry"), "visuals")
+    let cut = notice_get(visuals, "refinement")
+    let pool = notice_get(pools, "geometry")
+    let latest = notice_get(cut, "latest")
+
+    // How much memory this card gives to models and maps.
+    let mem_specs: [(str, str, str); 3] = [
+        ("geometry", "detail of models", "geometryPoolMiB"),
+        ("textures", "maps of materials", "texturePoolMiB"),
+        ("shadows", "shadow maps", "shadowPoolMiB"),
+    ]
+    let asked_pools = notice_get(pools, "asked")
+    for idx in 0u64..3u64 {
+        let (name, what, field) = mem_specs[idx]
+        let asked = notice_mib(notice_get(asked_pools, name))
+        let limit = notice_mib(notice_get(notice_get(pools, name), "limit"))
+        if limit < asked {
+            say(
+                "memory_cut",
+                "The ${what} may take ${limit} of the ${asked} MiB that they were meant to have, because other programs use the graphics card's memory.",
+                "Close other programs that use the graphics card. A game.budgets.rendering.${field} of ${limit} shows what players with such a card see.",
+            )
+        }
+    }
+
+    // Clusters.
+    let scale = notice_get(pool, "errorScale").as_f64() ?? 1.0
+    if scale > 1.01 {
+        let times = "Clustered models draw ${format_one_decimal(scale)} times coarser than asked"
+        if notice_get(cut, "errorScaleCause").as_str() == .Some("output") {
+            say(
+                "detail_cut",
+                "${times}, to stay within the ${notice_amount(notice_count(notice_get(cut, "outputLimit")) / 3u64)} triangles that a frame may draw.",
+                "Raise game.budgets.rendering.cutIndices, or the clustered.pixelError of the densest models.",
+            )
+        } else {
+            say(
+                "detail_cut",
+                "${times}: the detail in view does not fit in the ${notice_mib(notice_get(pool, "limit"))} MiB of graphics memory kept for it.",
+                "Raise game.budgets.rendering.geometryPoolMiB, or the clustered.pixelError of the densest models.",
+            )
+        }
+    }
+    let waiting_val = notice_get(cut, "waiting")
+    if waiting_val is .List { items: waiting } {
+        if waiting.len() > 0u64 {
+            let pages = 0u64
+            let sources: Vec<str> = []
+            for i in 0u64..waiting.len() {
+                pages += notice_count(notice_get(waiting[i], "pages"))
+                sources.push(notice_get(waiting[i], "source").as_str() ?? "")
+            }
+            let who = notice_names(sources.view_of())
+            let verb = if pages == 1u64 { "page is" } else { "pages are" }
+            say(
+                "detail_waiting",
+                "${who} show a coarser shape while ${pages} of their detail ${verb} not loaded yet.",
+                "This passes once the pages arrive. If it stays, look for failed page requests, or see whether detail_cut appears too.",
+            )
+        }
+    }
+    let shed = notice_count(notice_get(latest, "shedDraws"))
+    if shed > 0u64 {
+        let verb = if shed == 1u64 { " draws" } else { " draw" }
+        say(
+            "placements_cut",
+            "${notice_some(shed, "placement")}${verb} their coarsest shape: the frame's triangles ran out before their turn.",
+            "Raise game.budgets.rendering.cutIndices.",
+        )
+    }
+    let advice_models = notice_get(notice_get(visuals, "clusterAdvice"), "models")
+    if advice_models is .List { items: models } {
+        let ref_sources: Vec<str> = []
+        let ref_reasons: Vec<str> = []
+        for i in 0u64..models.len() {
+            let m = models[i]
+            let asked = notice_get(m, "asked").as_bool() == .Some(true)
+            let clustered = notice_get(m, "clustered").as_bool() == .Some(false)
+            if asked && clustered {
+                let why = notice_get(m, "reason").as_str() ?? ""
+                if why != "unplaced" && why != "below cluster threshold" {
+                    ref_sources.push(notice_get(m, "source").as_str() ?? "")
+                    ref_reasons.push(why.clone())
+                }
+            }
+        }
+        if !ref_sources.is_empty() {
+            let why_unique = sort_and_dedup_strs(mut ref_reasons)
+            say(
+                "models_not_clustered",
+                "${notice_names(ref_sources.view_of())} asked for clusters and kept whole levels (${join_strs(why_unique.view_of(), ", ")}).",
+                "The warnings of build.create say what each of them needs.",
+            )
+        }
+    }
+
+    // Live cloth and hair.
+    let sims = notice_get(visuals, "presentationSim")
+    let sims_stiff = notice_get(sims, "stiff")
+    let sim_room = notice_mib(notice_get(sims, "limit"))
+    let sim_specs: [(str, str, str); 4] = [
+        ("cloth", "cloth_stiff", "The cloth"),
+        ("hair", "hair_stiff", "The hair"),
+        ("fine cloth", "cloth_detail_stiff", "Near the camera the cloth"),
+        ("fine hair", "hair_detail_stiff", "Near the camera the hair"),
+    ]
+    if sims_stiff is .List { items: all_stiff } {
+        for si in 0u64..4u64 {
+            let (what, kind, whose) = sim_specs[si]
+            let matched_models: Vec<str> = []
+            let matched_reasons: Vec<str> = []
+            let raw_reasons: Vec<str> = []
+            for j in 0u64..all_stiff.len() {
+                if (notice_get(all_stiff[j], "what").as_str() ?? "") == what {
+                    let model_name = notice_get(all_stiff[j], "model").as_str() ?? ""
+                    if notice_get(all_stiff[j], "why").as_str() is .Some(why_s) {
+                        matched_models.push(model_name.clone())
+                        matched_reasons.push(why_s.clone())
+                        raw_reasons.push(why_s.clone())
+                    }
+                }
+            }
+            let unique_reasons = sort_and_dedup_strs(mut raw_reasons)
+            let messages: Vec<str> = []
+            let hints: Vec<str> = []
+            for ri in 0u64..unique_reasons.len() {
+                let why = unique_reasons[ri]
+                let who_list: Vec<str> = []
+                for j in 0u64..matched_reasons.len() {
+                    if matched_reasons[j] == why { who_list.push(matched_models[j].clone()) }
+                }
+                let who = notice_names(who_list.view_of())
+                let (cause, remedy) = notice_stiffness(what, why, sim_room)
+                messages.push("${whose} of ${who} does not move: ${cause}.")
+                let hlen = hints.len()
+                if hlen == 0u64 || hints[hlen - 1u64] != remedy {
+                    hints.push(move remedy)
+                }
+            }
+            if !messages.is_empty() {
+                say(kind, join_strs(messages.view_of(), " "), join_strs(hints.view_of(), " "))
+            }
+        }
+    }
+
+    // Materials.
+    let tex_pool = notice_get(pools, "textures")
+    let below = notice_count(notice_get(tex_pool, "belowWanted"))
+    if below > 0u64 {
+        let verb = if below == 1u64 { "draws" } else { "draw" }
+        let pron = if below == 1u64 { "it asks for" } else { "they ask for" }
+        say(
+            "maps_cut",
+            "${notice_some(below, "material")} on screen ${verb} from smaller maps than ${pron}: ${notice_mib(notice_get(tex_pool, "used"))} of ${notice_mib(notice_get(tex_pool, "limit"))} MiB are in use.",
+            "Raise game.budgets.rendering.texturePoolMiB, or use smaller maps. While a level loads this passes by itself.",
+        )
+    }
+    if notice_get(notice_get(report, "virtualTexture"), "reason").as_str() is .Some(why) {
+        say(
+            "tiles_off",
+            "Large maps draw at 512 texels. ${why}",
+            "If it stays, use fewer extra outputs in the forward pass.",
+        )
+    }
+
+    // Lights and shadows.
+    let shading = notice_get(report, "shading")
+    let clusters = notice_get(shading, "lightClusters")
+    let omitted = notice_count(notice_get(clusters, "omittedLightSlots"))
+    let overflow_flag = if notice_count(notice_get(clusters, "overflow")) > 0u64 { 1u64 } else { 0u64 }
+    let missing = std.num.max(omitted, overflow_flag)
+    if missing > 0u64 {
+        say(
+            "lamps_cut",
+            "${notice_some(missing, "lamp")} may not light every place they reach: more than ${notice_count(notice_get(clusters, "cellLimit"))} meet in one spot.",
+            "Give lamps a smaller radius, or spread them out.",
+        )
+    }
+    let local = notice_get(report, "localShadows")
+    let total = notice_count(notice_get(local, "fallback"))
+    let waiting = std.num.min(notice_count(notice_get(local, "waitingForDepth")), total)
+    let fallback = total - waiting
+    if fallback > 0u64 {
+        let has_verb = if fallback == 1u64 { "has" } else { "have" }
+        let cast_verb = if fallback == 1u64 { "casts a" } else { "cast a" }
+        say(
+            "lamp_shadows_cut",
+            "${fallback} of ${notice_some(notice_count(notice_get(local, "requests")), "shadow view")} of lamps ${has_verb} no room in the ${notice_count(notice_get(local, "atlas"))} texel atlas, and ${cast_verb} simpler shadow.",
+            "Raise game.budgets.rendering.localShadowAtlas, or let fewer lamps cast shadows.",
+        )
+    }
+    if waiting > 0u64 {
+        let use_verb = if waiting == 1u64 { "uses" } else { "each use" }
+        say(
+            "lamp_shadows_waiting",
+            "${notice_some(waiting, "lamp view")} ${use_verb} a simpler shadow while waiting for map depth.",
+            "Allow time for the maps to update. If this persists, reduce the number of moving shadow lights.",
+        )
+    }
+    let decals = notice_get(shading, "decals")
+    if notice_count(notice_get(decals, "overflow")) > 0u64 {
+        say(
+            "decals_cut",
+            "Some decals are missing where more than ${notice_count(notice_get(decals, "cellLimit"))} overlap.",
+            "Spread them out or use fewer, larger ones.",
+        )
+    }
+    // The compact profile traces boxes by design and has no rows.
+    let traced = notice_get(notice_get(shading, "meshTracing"), "scene")
+    let row_budget = notice_count(notice_get(traced, "rowBudget"))
+    let unavail: Option<str> = if row_budget > 0u64 {
+        match notice_get(traced, "unavailable").as_str() {
+            .Some(s) => .Some(s.clone())
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let refused = notice_count(notice_get(traced, "refusedTriangles"))
+    if !(unavail is .None) || refused > 0u64 {
+        let who = if !(unavail is .None) { "the models" } else { "some models" }
+        let why = match unavail {
+            .Some(s) => s
+            .None => "${notice_amount(refused)} of their triangles have no room"
+        }
+        say(
+            "rays_simplified",
+            "Reflections and indirect light see boxes in place of ${who}: ${why}.",
+            "Set traced to false on models that need not show in reflections.",
+        )
+    }
+    out
+}
+
+/// Serializes `quality_notices(report)` as a JSON array of `{kind, message, hint}` objects.
+pub fn quality_notices_json(report: std.json.Value) -> str {
+    let items = quality_notices(report)
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for i in 0u64..items.len() {
+        w.begin_object()
+        w.field_str("kind", items[i].kind)
+        w.field_str("message", items[i].message)
+        w.field_str("hint", items[i].hint)
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}

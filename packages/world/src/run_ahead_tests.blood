@@ -1,0 +1,285 @@
+/// Parity tests for speculative lookahead (`crates/world/src/run/ahead.rs`, ER-113 `937884a19`).
+namespace world
+
+priv const AHEAD_FAILS_AT: u32 = 12u32
+
+priv const AHEAD_GAME: str = r#"{"schema":1,"id":"ahead_parity","name":"Ahead Parity","scene":"main","seed":9,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat"},"play":{"state":{"x":0,"steps":0},"controls":{"right":false}}}"#
+
+priv const AHEAD_SCENE: str = r#"{"schema":1,"scene":"main","entities":[
+{"id":"camera","name":"camera","components":{"Camera":{"target":[0,1,0],"fov":50},"Transform":{"translation":[0,4,8]}}},
+{"id":"mover","name":"mover","components":{"Transform":{"translation":[0,1,0]},"Body":{"kind":"kinematic","shape":{"type":"box","halfExtents":[0.5,0.5,0.5]}}}}
+]}"#
+
+priv struct AheadTestModule {
+    fails: bool
+    x: f64
+    steps: u32
+}
+
+priv fn AheadTestModule.new(fails: bool) -> AheadTestModule {
+    AheadTestModule { fails, x: 0.0, steps: 0u32 }
+}
+
+impl GameplayModule for AheadTestModule {
+    fn abi_tag(_m: AheadTestModule) -> ScriptAbiTag {
+        ScriptAbiTag.new("ahead_test", "ahead_test_v1", SCRIPT_FLAG_DETERMINISTIC | SCRIPT_FLAG_HOT_RELOADABLE)
+    }
+    fn module_id(_m: AheadTestModule) -> str { "ahead_test" }
+    fn clone_module(m: AheadTestModule) -> AheadTestModule {
+        AheadTestModule { fails: m.fails, x: m.x, steps: m.steps }
+    }
+    fn snapshot_state_json(m: AheadTestModule) -> str {
+        let jb = JsonBuf.with_capacity(64u64)
+        jb.push_raw("{\"steps\":")
+        jb.push_u32(m.steps)
+        jb.push_raw(",\"x\":")
+        jb.push_f64(m.x)
+        jb.push_raw("}")
+        jb.into_str()
+    }
+    fn restore_state_json(mut m: AheadTestModule, json: str) -> Result<(), ScriptError> {
+        let v = std.json.Value.parse(json) catch {
+            std.json.Bad { .. } => return .Err(.InvalidState { msg: "invalid state JSON" })
+        }
+        m.x = match v.get_view("x") { .Some(n) => n.as_f64() ?? 0.0, .None => 0.0 }
+        m.steps = match v.get_view("steps") { .Some(n) => (n.as_i64() ?? 0i64).to_u32(), .None => 0u32 }
+        .Ok(())
+    }
+    fn step(mut m: AheadTestModule, mut ctx: HookCtx) -> Result<(), ScriptError> {
+        ctx.charge(1u64)?
+        if m.fails && ctx.view.tick == AHEAD_FAILS_AT {
+            return .Err(.Runtime { msg: "ahead boom at tick 12" })
+        }
+        let right = ctx.view.controls.axis("right").to_f64()
+        m.x = m.x + 0.1 + right * 0.5
+        m.steps += 1u32
+        let ch = ActorChange.none()
+        ch.translation = .Some([m.x.to_f32(), 1.0f32, 0.0f32])
+        ctx.intents.push(.WishActor { owner: "world", actor_id: "mover", change: move ch })
+        if m.steps % 5u32 == 0u32 {
+            ctx.intents.push(.GameEvent { owner: "world", kind: "ahead.step", detail_json: "${m.steps}" })
+        }
+        .Ok(())
+    }
+    fn on_world_timer(mut _m: AheadTestModule, mut _ctx: HookCtx, _timer: TimerEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_world_message(mut _m: AheadTestModule, mut _ctx: HookCtx, _msg: MessageEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_spawn(mut _m: AheadTestModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_tick(mut _m: AheadTestModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_trigger(mut _m: AheadTestModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _h: TriggerHit) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_batch(mut _m: AheadTestModule, _mn: str, mut _ctx: HookCtx, mut _rows: [BehaviorRow]) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_message(mut _m: AheadTestModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _msg: MessageEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_timer(mut _m: AheadTestModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _t: TimerEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_destroy(mut _m: AheadTestModule, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+}
+
+priv fn ahead_run(fails: bool) -> Result<Run<AheadTestModule, NoPlugins>, str> {
+    let texts = ProjectTexts.new(AHEAD_GAME)
+    let _ = texts.scenes.insert("main", AHEAD_SCENE.clone())
+    let r = read_project(texts)
+    Run.start(r.project, "", AheadTestModule.new(fails), 9u32)
+}
+
+priv fn push_right(mut run: Run<AheadTestModule, NoPlugins>, value: u32) {
+    let v = value % 2u32
+    let t = run.state.tick + 1u32
+    let n = run.inputs.count_at_tick(t)
+    assert run.issue(Command.input("push-${t}-${n}", t, 0u8, "{\"right\":${v}}")) is .Ok(_)
+}
+
+test "ticks beside the caller are the ticks in order" {
+    let .Ok(serial) = ahead_run(false) else { assert false; return }
+    let .Ok(run) = ahead_run(false) else { assert false; return }
+    for round in 0u32..90u32 {
+        push_right(mut serial, round)
+        push_right(mut run, round)
+        let at = run.state.tick
+        let before = run.snapshot_json()
+        let want = 1u32 + round % 5u32
+        let .Some(ahead) = run.begin_ahead(want) else { assert false; return }
+        std.test.assert_eq("ahead until", ahead.until, at + want)
+        // Nobody sees them until they are taken. Some are given up.
+        std.test.assert_eq("unchanged before take", run.snapshot_json(), before)
+        let keep = if round % 7u32 == 3u32 { round % 3u32 } else { 9u32 }
+        for _ in 0u32..keep {
+            let .Ok(took) = run.take_ahead(mut ahead) else { assert false; return }
+            if !took { break }
+        }
+        run.end_ahead(move ahead)
+        if keep == 9u32 { std.test.assert_eq("all taken", run.state.tick, at + want) }
+        assert serial.step_n(run.state.tick - at) is .Ok(_)
+        std.test.assert_eq("round ${round}", run.snapshot_json(), serial.snapshot_json())
+    }
+    assert run.state.tick > 2u32 * SNAP_INTERVAL
+    std.test.assert_eq("recording text", run.recording_text(), serial.recording_text())
+    std.test.assert_eq("event count", run.events.len(), serial.events.len())
+    for tick in [130u32, 7u32, run.horizon] {
+        assert run.seek(tick) is .Ok(_)
+        assert serial.seek(tick) is .Ok(_)
+        std.test.assert_eq("seek to ${tick}", run.snapshot_json(), serial.snapshot_json())
+    }
+}
+
+test "further ticks follow while the first ones are on their way" {
+    let .Ok(serial) = ahead_run(false) else { assert false; return }
+    let .Ok(run) = ahead_run(false) else { assert false; return }
+    let .Some(ahead) = run.begin_ahead(1u32) else { assert false; return }
+    assert serial.step() is .Ok(_)
+    for round in 0u32..200u32 {
+        // Each gets its own input, however many of them nobody has taken yet.
+        let begun = ahead.until
+        assert run.may_extend(ahead)
+        if round % 3u32 == 0u32 {
+            let v = (round / 3u32 + 1u32) % 2u32
+            let payload = "{\"right\":${v}}"
+            assert run.control_after(begun, payload.clone()) is .Ok(_)
+            let st = serial.state.tick + 1u32
+            let sn = serial.inputs.count_at_tick(st)
+            assert serial.issue(Command.input("ctrl-${st}-${sn}", st, 0u8, payload)) is .Ok(_)
+        }
+        assert run.extend_ahead(mut ahead, 1u32)
+        assert serial.step() is .Ok(_)
+        std.test.assert_eq("extended until", ahead.until, serial.state.tick)
+        if round % 4u32 == 3u32 {
+            let max_left = round % 5u32
+            let left = max_left + 1u32
+            while left > 0u32 {
+                left -= 1u32
+                while ahead.until - run.state.tick > left {
+                    assert ahead.ready()
+                    assert run.can_take_ahead(ahead)
+                    assert run.take_ahead(mut ahead) == .Ok(true)
+                }
+            }
+            std.test.assert_eq("round ${round}", run.snapshot_json(), serial.snapshot_json())
+        }
+    }
+    assert !run.can_take_ahead(ahead)
+    assert run.take_ahead(mut ahead) == .Ok(false)
+    assert !ahead.ready()
+    run.end_ahead(move ahead)
+    std.test.assert_eq("events len", run.events.len(), serial.events.len())
+    assert run.step() is .Ok(_)
+    assert serial.step() is .Ok(_)
+    for tick in [77u32, run.horizon] {
+        assert run.seek(tick) is .Ok(_)
+        assert serial.seek(tick) is .Ok(_)
+        std.test.assert_eq("seek to ${tick}", run.snapshot_json(), serial.snapshot_json())
+    }
+}
+
+test "a tick that fails stops the run before it" {
+    let .Ok(serial) = ahead_run(true) else { assert false; return }
+    assert serial.step_n(AHEAD_FAILS_AT - 1u32) is .Ok(_)
+    let .Ok(run) = ahead_run(true) else { assert false; return }
+    assert run.step_n(AHEAD_FAILS_AT - 3u32) is .Ok(_)
+    let .Some(ahead) = run.begin_ahead(8u32) else { assert false; return }
+    assert run.take_ahead(mut ahead) == .Ok(true)
+    assert run.take_ahead(mut ahead) == .Ok(true)
+    let .Err(a_err) = run.take_ahead(mut ahead) else { assert false; return }
+    let .Err(s_err) = serial.step() else { assert false; return }
+    std.test.assert_eq("error parity", a_err, s_err)
+    std.test.assert_eq("state parity after fail", run.snapshot_json(), serial.snapshot_json())
+    assert !run.can_take_ahead(ahead)
+    assert run.take_ahead(mut ahead) == .Ok(false)
+    assert run.begin_ahead(1u32) is .None
+    // Another run is not harmed.
+    let .Ok(clean) = ahead_run(false) else { assert false; return }
+    let .Some(ahead2) = clean.begin_ahead(3u32) else { assert false; return }
+    while clean.take_ahead(mut ahead2) == .Ok(true) {}
+    std.test.assert_eq("clean run tick", clean.state.tick, 3u32)
+}
+
+test "a change in between gives them up" {
+    let .Ok(run) = ahead_run(false) else { assert false; return }
+    assert run.step_n(5u32) is .Ok(_)
+    let .Some(ahead) = run.begin_ahead(3u32) else { assert false; return }
+    assert run.can_take_ahead(ahead)
+    // Calling can_take_ahead is non-consuming.
+    assert run.can_take_ahead(ahead)
+    push_right(mut run, 1u32)
+    assert !run.can_take_ahead(ahead)
+    assert run.take_ahead(mut ahead) == .Ok(false)
+    let .Some(ahead2) = run.begin_ahead(3u32) else { assert false; return }
+    assert run.can_take_ahead(ahead2)
+    assert run.step() is .Ok(_)
+    assert !run.can_take_ahead(ahead2)
+    assert run.take_ahead(mut ahead2) == .Ok(false)
+    let .Ok(serial) = ahead_run(false) else { assert false; return }
+    assert serial.step_n(5u32) is .Ok(_)
+    push_right(mut serial, 1u32)
+    assert serial.step() is .Ok(_)
+    std.test.assert_eq("post stale parity", run.snapshot_json(), serial.snapshot_json())
+}
+
+test "a busy or absent worker releases the value on the caller" {
+    // 1:1 port of `crates/world/src/parallel.rs::retire::a_busy_or_absent_worker_releases_the_value_on_the_caller` (`b1a54a25b`).
+    let bin = RetireBin.closed<Vec<u32>>()
+    assert !bin.submit([1u32, 2u32])
+    std.test.assert_eq("closed bin holds none", bin.len(), 0u64)
+
+    let active = RetireBin.open_with<Vec<u32>>(1u64)
+    assert active.submit([10u32])
+    // Full bin drops the second value immediately on the caller.
+    assert !active.submit([20u32])
+    std.test.assert_eq("bounded to 1", active.len(), 1u64)
+    assert active.release_one()
+    std.test.assert_eq("drained to 0", active.len(), 0u64)
+    active.close()
+    assert !active.submit([30u32])
+    std.test.assert_eq("closed again", active.len(), 0u64)
+}
+
+test "replay cache thins in place and retires evicted snapshots through bounded bin" {
+    // Verifies tick 3000 (snapshot 25) thinning (`b0b49aa2a`, `b1a54a25b`) keeps exact seek parity
+    // while routing evicted snapshots to `RetireBin` for off-frame release.
+    let texts = ProjectTexts.new(AHEAD_GAME)
+    let _ = texts.scenes.insert("main", AHEAD_SCENE.clone())
+    let r = read_project(texts)
+    let p = r.project
+    p.game.tick_limit = 3600u32
+    let .Ok(run) = Run.start(p, "", StillModule.new(), 9u32) else { assert false; return }
+    run.set_defer_evictions(true)
+    // Snapshot 24 = tick 2880 (no thinning yet); snapshot 25 = tick 3000 triggers first thinning!
+    assert run.step_n(2880u32) is .Ok(2880u32)
+    std.test.assert_eq("cache before thinning", run.cache.len(), 24u64)
+    std.test.assert_eq("no evictions before tick 3000", run.pending_evictions(), 0u64)
+    assert run.step_n(120u32) is .Ok(3000u32)
+    // At tick 3000, `snap_interval(3000) == 240`, `near = 2520`; evicted snapshots queued off-frame!
+    assert run.pending_evictions() == 1u64
+    assert run.cache.len() < 25u64
+    assert run.cache[0u64].state.tick == 120u32
+    assert run.cache[run.cache.len() - 1u64].state.tick == 3000u32
+    // Off-frame release drains the batch cleanly without affecting seek parity.
+    assert run.release_evicted_batch()
+    std.test.assert_eq("evictions released", run.pending_evictions(), 0u64)
+    let d3000 = run.digest()
+    assert run.seek(240u32) is .Ok(_)
+    assert run.seek(3000u32) is .Ok(d_back) && d_back == d3000
+}
+
+test "taking_background_ticks_respects_the_live_seek_policy" {
+    let texts = ProjectTexts.new(AHEAD_GAME)
+    let _ = texts.scenes.insert("main", AHEAD_SCENE.clone())
+    let r = read_project(texts)
+    let p = r.project
+    let .Ok(serial) = Run.start(p.clone_project(), "", AheadTestModule.new(false), 9u32) else { assert false; return }
+    p.game.cache_seeks = .Some(false)
+    let .Ok(live) = Run.start(p, "", AheadTestModule.new(false), 9u32) else { assert false; return }
+    for _ in 0u32..10u32 {
+        let .Some(ahead) = live.begin_ahead(25u32) else { assert false; return }
+        for _ in 0u32..25u32 {
+            assert live.take_ahead(mut ahead) == .Ok(true)
+        }
+        live.end_ahead(move ahead)
+        assert serial.step_n(25u32) is .Ok(_)
+    }
+    std.test.assert_eq("serial nearest 249", serial.nearest(249u32), 240u32)
+    std.test.assert_eq("live nearest 249", live.nearest(249u32), 0u32)
+    for tick in [250u32, 121u32, 0u32, 250u32] {
+        assert live.seek(tick) is .Ok(_)
+        assert serial.seek(tick) is .Ok(_)
+        std.test.assert_eq("recording at ${tick}", live.recording_text(), serial.recording_text())
+        std.test.assert_eq("saved at ${tick}", live.snapshot_json(), serial.snapshot_json())
+    }
+    assert live.cache.is_empty()
+}

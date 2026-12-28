@@ -1,5 +1,5 @@
 /// Deterministic destruction cache recording, zero-physics forward/backward playback,
-/// v1/v2 JSON state serialization (`Wrecks.save`/`Wrecks.load`), and all 19 breakable
+/// v1/v2 JSON state serialization (`Wrecks.save`/`Wrecks.load`), and all breakable
 /// script methods (`condition`, `breaks`, `strike`, `collapse`, `repair`, `applyField`,
 /// `cancelField`, `union`, `unweld`, `fields`, `unions`, `inspectBreakable`, `cache*`).
 ///
@@ -472,7 +472,7 @@ priv fn around_track(x: f32, span: f32) -> f32 {
 
 pub fn Wrecks.tick_caches<P: WreckStands, G: WreckLand>(mut w: Wrecks, models: WreckModels, stands: P, land: G, tick: u32) {
     // 1. Sample active recorders
-    if w.recorders.len() > 0u64 {
+    if !w.clock.paused() && w.recorders.len() > 0u64 {
         let rkeys = w.recorders.keys_cloned()
         for i in 0u64..rkeys.len() {
             let target = rkeys[i].clone()
@@ -566,6 +566,13 @@ pub fn Wrecks.tick_caches<P: WreckStands, G: WreckLand>(mut w: Wrecks, models: W
             }
             if pb.emit_events && !pb.paused && pb.rate > 0.0f32 {
                 let cur_tick = std.f32.floor(pb.tick_f).to_u32()
+                // A wrap or seek while inspecting must not accumulate old
+                // cache events for a burst on the first resumed tick.
+                if w.clock.paused() {
+                    pb.last_emitted = .Some(cur_tick)
+                    let _ = w.playbacks.insert(target, move pb)
+                    continue
+                }
                 let base = WreckStands.stand(stands, target) ?? Motion.still()
                 let table_floor = match models.defs.get_view(target) { .Some(d) => d.table.floor, .None => 0.0f32 }
                 let from_tick = match pb.last_emitted { .Some(t) => t.saturating_add(1u32), .None => 0u32 }
@@ -601,6 +608,7 @@ pub fn Wrecks.tick_caches<P: WreckStands, G: WreckLand>(mut w: Wrecks, models: W
         }
         for i in 0u64..replay.len() {
             w.log.add(replay[i].duplicate())
+            if w.clock.used() { w.log.playback.push((w.log.sequence, tick.saturating_add(w.clock.skipped))) }
         }
     }
 }
@@ -645,9 +653,36 @@ priv fn motion_to_json(m: Motion) -> std.json.Value {
     o.build()
 }
 
+/// A save is a typed record. Older layouts may omit fields with a declared
+/// default, but a value of the wrong type cannot silently reset live physics.
+priv fn saved_fields(v: std.json.Value, fields: [(str, str)], optional: bool) fails { DestructionError } {
+    if !v.is_object() { fail destr_err("breakable models: expected a record") }
+    for i in 0u64..fields.len() {
+        let (key, kind) = fields[i]
+        let .Some(value) = v.get_view(key) else {
+            if optional { continue }
+            fail destr_err("breakable models: missing field $key")
+        }
+        let valid = match kind {
+            "object" => value.is_object()
+            "list" => value is .List { .. }
+            "text" => value is .Str { .. }
+            "bool" => value.as_bool() is .Some(_)
+            "u32" => j_as_u32_exact(value) is .Some(_)
+            "u16" => j_as_u32_exact(value) is .Some(n) && n <= 65535u32
+            "f32" => j_as_f32_finite(value) is .Some(_)
+            "vec3" => j_as_vec3_f32(value) is .Some(_)
+            "optionText" => value is .Null | .Str { .. }
+            "optionU32" => value is .Null || j_as_u32_exact(value) is .Some(_)
+            _ => false
+        }
+        if !valid { fail destr_err("breakable models: bad $key") }
+    }
+}
+
 priv fn motion_from_json(v: std.json.Value) -> Motion fails { DestructionError } {
-    let t = jget_vec3(v, "t") ?? [0.0f32, 0.0f32, 0.0f32]
-    let q = jget_vec4(v, "q") ?? [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let .Some(t) = jget_vec3(v, "t") else { fail destr_err("bad motion translation") }
+    let .Some(q) = jget_vec4(v, "q") else { fail destr_err("bad motion rotation") }
     Motion { t, q }
 }
 
@@ -673,11 +708,16 @@ priv fn place_from_json(v: std.json.Value) -> Place fails { DestructionError } {
 }
 
 priv fn group_from_json(v: std.json.Value) -> LumpGroup fails { DestructionError } {
+    saved_fields(v, [("id","u32"), ("parts","list"), ("pivot","vec3"), ("at","object"), ("was","object"),
+        ("mark","object"), ("speed","vec3"), ("spin","vec3"), ("solid","bool"), ("free","bool"),
+        ("age","u32"), ("quiet","u32")], false)?
+    saved_fields(v, [("thrown","bool"), ("submerged","bool")], true)?
     let parts = Vec.new<u32>()
     if jget(v, "parts") is .Some(pv) {
         if pv is .List { items } {
             for i in 0u64..items.len() {
-                if j_as_u32_exact(items[i]) is .Some(u) { parts.push(u) }
+                let .Some(u) = j_as_u32_exact(items[i]) else { fail destr_err("bad group part") }
+                parts.push(u)
             }
         }
     }
@@ -703,7 +743,7 @@ priv fn group_from_json(v: std.json.Value) -> LumpGroup fails { DestructionError
 }
 
 priv fn parse_u32_decimal(s: str) -> Option<u32> {
-    if s.len() == 0u64 || s.len() > 10u64 { return .None }
+    if s.len() == 0u64 || s.len() > 10u64 || (s.len() > 1u64 && s.byte(0u64) == 48u8) { return .None }
     let n = s.len()
     let acc: u64 = 0u64
     for i in 0u64..n {
@@ -716,10 +756,17 @@ priv fn parse_u32_decimal(s: str) -> Option<u32> {
 }
 
 priv fn wreck_from_json(v: std.json.Value) -> Wreck fails { DestructionError } {
+    saved_fields(v, [("worn","list"), ("place","list"), ("cut","list"), ("lies","object"), ("groups","list"),
+        ("heaps","list"), ("next","u32"), ("version","u32"), ("broken","bool"), ("falling","bool"),
+        ("unsure","bool"), ("reshape","bool"), ("cause","u32")], false)?
+    saved_fields(v, [("holes","list"), ("anchors","object"), ("rest_age","object")], true)?
     let worn = Vec.new<f32>()
     if jget(v, "worn") is .Some(wv) {
         if wv is .List { items } {
-            for i in 0u64..items.len() { worn.push(j_as_f32_finite(items[i]) ?? 0.0f32) }
+            for i in 0u64..items.len() {
+                let .Some(x) = j_as_f32_finite(items[i]) else { fail destr_err("bad wear") }
+                worn.push(x)
+            }
         }
     }
     let place = Vec.new<Place>()
@@ -728,11 +775,12 @@ priv fn wreck_from_json(v: std.json.Value) -> Wreck fails { DestructionError } {
             for i in 0u64..items.len() { place.push(place_from_json(items[i])?) }
         }
     }
-    let cut = Vec.new<u32>()
+    let cut = WreckCuts.new()
     if jget(v, "cut") is .Some(cv) {
         if cv is .List { items } {
             for i in 0u64..items.len() {
-                if j_as_u32_exact(items[i]) is .Some(u) { let _ = u32_set_insert(mut cut, u) }
+                let .Some(u) = j_as_u32_exact(items[i]) else { fail destr_err("bad join") }
+                cut.insert(u)
             }
         }
     }
@@ -756,10 +804,12 @@ priv fn wreck_from_json(v: std.json.Value) -> Wreck fails { DestructionError } {
     if jget(v, "heaps") is .Some(hv) {
         if hv is .List { items } {
             for i in 0u64..items.len() {
+                saved_fields(items[i], [("shows","f32"), ("showed","f32"), ("holds","f32")], false)?
                 heaps.push(Heap {
                     shows: jget_f32(items[i], "shows") ?? 0.0f32
                     showed: jget_f32(items[i], "showed") ?? 0.0f32
                     holds: jget_f32(items[i], "holds") ?? 0.0f32
+                    solid: .None
                 })
             }
         }
@@ -768,11 +818,11 @@ priv fn wreck_from_json(v: std.json.Value) -> Wreck fails { DestructionError } {
     if jget(v, "holes") is .Some(hlv) {
         if hlv is .List { items } {
             for i in 0u64..items.len() {
-                if items[i] is .List { items: pair } && pair.len() >= 2u64 {
-                    let c = j_as_vec3_f32(pair[0u64]) ?? [0.0f32, 0.0f32, 0.0f32]
-                    let r = j_as_f32_finite(pair[1u64]) ?? 0.0f32
-                    holes.push(HoleEntry { center: c, reach: r })
-                }
+                let .List { items: pair } = items[i] else { fail destr_err("bad hole") }
+                if pair.len() != 2u64 { fail destr_err("bad hole") }
+                let .Some(c) = j_as_vec3_f32(pair[0u64]) else { fail destr_err("bad hole center") }
+                let .Some(r) = j_as_f32_finite(pair[1u64]) else { fail destr_err("bad hole reach") }
+                holes.push(HoleEntry { center: c, reach: r })
             }
         }
     }
@@ -782,7 +832,8 @@ priv fn wreck_from_json(v: std.json.Value) -> Wreck fails { DestructionError } {
             let n = if keys.len() < values.len() { keys.len() } else { values.len() }
             for i in 0u64..n {
                 let .Some(p) = parse_u32_decimal(keys[i]) else { fail destr_err("bad anchors key") }
-                if values[i].as_bool() is .Some(b) { bool_map_set(mut anchors, p, b) }
+                let .Some(b) = values[i].as_bool() else { fail destr_err("bad anchor state") }
+                bool_map_set(mut anchors, p, b)
             }
         }
     }
@@ -792,11 +843,12 @@ priv fn wreck_from_json(v: std.json.Value) -> Wreck fails { DestructionError } {
             let n = if keys.len() < values.len() { keys.len() } else { values.len() }
             for i in 0u64..n {
                 let .Some(p) = parse_u32_decimal(keys[i]) else { fail destr_err("bad rest_age key") }
-                if j_as_u32_exact(values[i]) is .Some(u) { u32_map_set(mut rest_age, p, u) }
+                let .Some(u) = j_as_u32_exact(values[i]) else { fail destr_err("bad rest age") }
+                u32_map_set(mut rest_age, p, u)
             }
         }
     }
-    Wreck {
+    let out = Wreck {
         worn: move worn
         place: move place
         cut: move cut
@@ -814,10 +866,18 @@ priv fn wreck_from_json(v: std.json.Value) -> Wreck fails { DestructionError } {
         anchors: move anchors
         rest_age: move rest_age
         cause: jget_u32(v, "cause") ?? 0u32
+        changing: false
+        edit_epoch: 0u64
+        solid_gen: 0u64
     }
+    out.refresh_changing()
+    out
 }
 
 priv fn break_event_from_json(v: std.json.Value) -> BreakEvent fails { DestructionError } {
+    saved_fields(v, [("sequence","u32"), ("tick","u32"), ("target","text"), ("kind","text"), ("point","vec3"),
+        ("size","f32"), ("volume","f32"), ("speed","f32"), ("cause","u32")], false)?
+    saved_fields(v, [("material","u16"), ("floor","f32"), ("color","vec3"), ("dir","vec3"), ("water","bool")], true)?
     let ks = jget_str(v, "kind") ?? "hit"
     let .Some(kind) = BreakKind.from_str(ks) else { fail destr_err("bad break kind $ks") }
     BreakEvent {
@@ -839,13 +899,30 @@ priv fn break_event_from_json(v: std.json.Value) -> BreakEvent fails { Destructi
 }
 
 priv fn log_from_json(v: std.json.Value) -> BreakLog fails { DestructionError } {
+    saved_fields(v, [("sequence","u32"), ("rows","list")], false)?
     let rows = Vec.new<BreakEvent>()
     if jget(v, "rows") is .Some(rv) {
         if rv is .List { items } {
             for i in 0u64..items.len() { rows.push(break_event_from_json(items[i])?) }
         }
     }
-    BreakLog { rows: move rows, sequence: jget_u32(v, "sequence") ?? 0u32 }
+    let playback = Vec.new<(u32, u32)>()
+    if v.get_view("playback") is .Some(list) {
+        let .List { items } = list else { fail destr_err("breakable models: invalid playback notices") }
+        if items.len() > WRECK_LOG_CAP { fail destr_err("breakable models: too many playback notices") }
+        let next = 0u64
+        for i in 0u64..items.len() {
+            let .List { items: pair } = items[i] else { fail destr_err("breakable models: invalid playback notice") }
+            if pair.len() != 2u64 { fail destr_err("breakable models: invalid playback notice") }
+            let .Some(seq) = j_as_u32_exact(pair[0u64]) else { fail destr_err("breakable models: invalid playback sequence") }
+            let .Some(tick) = j_as_u32_exact(pair[1u64]) else { fail destr_err("breakable models: invalid playback tick") }
+            while next < rows.len() && rows[next].sequence != seq { next += 1u64 }
+            if next >= rows.len() { fail destr_err("breakable models: invalid playback sequence") }
+            next += 1u64
+            playback.push((seq, tick))
+        }
+    }
+    BreakLog { rows: move rows, sequence: jget_u32(v, "sequence") ?? 0u32, playback: move playback }
 }
 
 priv fn field_from_json(v: std.json.Value) -> WreckField fails { DestructionError } {
@@ -1057,6 +1134,7 @@ pub fn Wrecks.load_bytes(mut w: Wrecks, models: WreckModels, bytes: [u8]) fails 
     let log = BreakLog.default()
     let fields = Vec.new<ScheduledWreckField>()
     let next_field: u32 = 0u32
+    let clock = WreckClock {}
     let saved_unions: Option<pe_codec.SortedMap<Vec<str>>> = .None
     let caches = pe_codec.SortedMap.new<CacheTrack>()
     let recorders = pe_codec.SortedMap.new<CacheRecorder>()
@@ -1064,7 +1142,7 @@ pub fn Wrecks.load_bytes(mut w: Wrecks, models: WreckModels, bytes: [u8]) fails 
 
     match doc {
         .List { items } => {
-            if items.len() < 2u64 { fail destr_err("breakable models: short v1 snapshot") }
+            if items.len() != 2u64 || !items[0u64].is_object() { fail destr_err("breakable models: bad v1 snapshot") }
             if items[0u64] is .Object { keys, values } {
                 let n = if keys.len() < values.len() { keys.len() } else { values.len() }
                 for i in 0u64..n {
@@ -1074,6 +1152,16 @@ pub fn Wrecks.load_bytes(mut w: Wrecks, models: WreckModels, bytes: [u8]) fails 
             log = log_from_json(items[1u64])?
         }
         .Object { .. } => {
+            saved_fields(doc, [("live","object"), ("log","object")], false)?
+            saved_fields(doc, [("fields","list"), ("caches","object"), ("recorders","object"),
+                ("playbacks","object"), ("nextField","u32")], true)?
+            if doc.get_view("clock") is .Some(saved) {
+                saved_fields(saved, [("skipped","u32")], false)?
+                saved_fields(saved, [("pausedAt","optionU32")], true)?
+                clock.skipped = jget_u32(saved, "skipped") ?? 0u32
+                clock.paused_at = jget_u32(saved, "pausedAt")
+                if clock.paused_at is .Some(n) && n < clock.skipped { fail destr_err("breakable models: invalid paused clock") }
+            }
             if jget(doc, "live") is .Some(lv) {
                 if lv is .Object { keys, values } {
                     let n = if keys.len() < values.len() { keys.len() } else { values.len() }
@@ -1085,6 +1173,8 @@ pub fn Wrecks.load_bytes(mut w: Wrecks, models: WreckModels, bytes: [u8]) fails 
                 if fv is .List { items } {
                     for i in 0u64..items.len() {
                         let it = items[i]
+                        saved_fields(it, [("id","u32"), ("start","u32"), ("end","u32"), ("field","object")], false)?
+                        saved_fields(it, [("target","optionText")], true)?
                         let tgt: Option<str> = match jget_str(it, "target") { .Some(s) => .Some(s), .None => .None }
                         let fld = match jget(it, "field") { .Some(ff) => field_from_json(ff)?, .None => WreckField.default() }
                         fields.push(ScheduledWreckField {
@@ -1099,15 +1189,16 @@ pub fn Wrecks.load_bytes(mut w: Wrecks, models: WreckModels, bytes: [u8]) fails 
             }
             next_field = jget_u32(doc, "nextField") ?? 0u32
             if jget(doc, "unions") is .Some(uv) && !(uv is .Null) {
+                if !uv.is_object() { fail destr_err("bad saved unions") }
                 if uv is .Object { keys, values } {
                     let umap = pe_codec.SortedMap.new<Vec<str>>()
                     let n = if keys.len() < values.len() { keys.len() } else { values.len() }
                     for i in 0u64..n {
                         let ms = Vec.new<str>()
-                        if values[i] is .List { items } {
-                            for j in 0u64..items.len() {
-                                if items[j].as_str() is .Some(s) { str_set_insert(mut ms, s.clone()) }
-                            }
+                        let .List { items } = values[i] else { fail destr_err("bad saved union") }
+                        for j in 0u64..items.len() {
+                            let .Some(s) = items[j].as_str() else { fail destr_err("bad saved member") }
+                            str_set_insert(mut ms, s.clone())
                         }
                         let _ = umap.insert(keys[i].clone(), move ms)
                     }
@@ -1129,6 +1220,8 @@ pub fn Wrecks.load_bytes(mut w: Wrecks, models: WreckModels, bytes: [u8]) fails 
                     let n = if keys.len() < values.len() { keys.len() } else { values.len() }
                     for i in 0u64..n {
                         let it = values[i]
+                        saved_fields(it, [("name","text"), ("startTick","u32"), ("lastLogSeq","u32"), ("wasMoving","bool")], false)?
+                        saved_fields(it, [("lastVersion","optionU32")], true)?
                         let tr = match jget(it, "track") {
                             .Some(tv) => CacheTrack.from_json(tv)?
                             .None => fail destr_err("breakable models: recorder missing track")
@@ -1150,6 +1243,9 @@ pub fn Wrecks.load_bytes(mut w: Wrecks, models: WreckModels, bytes: [u8]) fails 
                     let n = if keys.len() < values.len() { keys.len() } else { values.len() }
                     for i in 0u64..n {
                         let it = values[i]
+                        saved_fields(it, [("name","text"), ("prevTickF","f32"), ("tickF","f32"), ("rate","f32"),
+                            ("looping","bool"), ("paused","bool"), ("emitEvents","bool"), ("version","u32")], false)?
+                        saved_fields(it, [("lastEmitted","optionU32")], true)?
                         let _ = playbacks.insert(keys[i].clone(), CachePlayback {
                             name: jget_str(it, "name") ?? ""
                             prev_tick_f: jget_f32(it, "prevTickF") ?? 0.0f32
@@ -1179,9 +1275,7 @@ pub fn Wrecks.load_bytes(mut w: Wrecks, models: WreckModels, bytes: [u8]) fails 
         if wk.worn.len() != np || wk.place.len() != np || wk.heaps.len() != nm {
             fail destr_err("$id was saved with other pieces")
         }
-        for ci in 0u64..wk.cut.len() {
-            if wk.cut[ci].to_u64() >= nj { fail destr_err("$id was saved with other pieces") }
-        }
+        if !wk.cut.within(nj) { fail destr_err("$id was saved with other pieces") }
         for li in 0u64..wk.lies.len() {
             if wk.lies[li].part.to_u64() >= np { fail destr_err("$id was saved with other pieces") }
         }
@@ -1206,7 +1300,9 @@ pub fn Wrecks.load_bytes(mut w: Wrecks, models: WreckModels, bytes: [u8]) fails 
         .Some(u) => { w.unions = move u; w.unions_dirty = true }
         .None => { w.unions = models.authored_unions(); w.unions_dirty = false }
     }
-    w.live = move live
+    w.removes_sleepers = models.removes_sleepers
+    w.clock = clock
+    w.live = WreckLive.from_sorted_map(move live)
     w.log = move log
     w.fields = move fields
     w.next_field = next_field
@@ -1216,7 +1312,7 @@ pub fn Wrecks.load_bytes(mut w: Wrecks, models: WreckModels, bytes: [u8]) fails 
 }
 
 // ============================================================================
-// Breakable Script Queries & Commands (`wreck::script`, 19 methods)
+// Breakable Script Queries & Commands (`wreck::script`)
 // ============================================================================
 
 priv fn parse_field_args(args: std.json.Value) -> Result<WreckField, u32> {
@@ -1292,6 +1388,13 @@ priv fn parse_field_args(args: std.json.Value) -> Result<WreckField, u32> {
     let duration = if dur0 == 0u32 { 1u32 } else { dur0 }
     if delay > 36000u32 || duration > 36000u32 { return .Err(RANGE) }
     .Ok(WreckField { shape, mode, falloff, point, to, extent, amount, impulse, direction, cause, delay, duration })
+}
+
+fn WreckClock.report(c: WreckClock, now: u32) -> std.json.Value {
+    let o = JObj.new()
+    o.put("paused", jbool(c.paused()))
+    o.put("tick", ju32(c.effective(now)))
+    o.build()
 }
 
 pub fn wreck_query<P: WreckStands>(
@@ -1486,7 +1589,7 @@ pub fn wreck_command<B: WreckBodies, P: WreckStands, G: WreckLand>(
     mut bodies: B,
     stands: P,
     land: G,
-    tick: u32,
+    now: u32,
 ) -> Result<Option<std.json.Value>, str> {
     let target: Option<str> = match jget_str(args, "target") {
         .Some(s) => if s.len() > 0u64 { .Some(s) } else { .None }
@@ -1496,6 +1599,22 @@ pub fn wreck_command<B: WreckBodies, P: WreckStands, G: WreckLand>(
         .Some(t) => models.defs.contains(t)
         .None => false
     }
+    if method == "pauseWrecks" {
+        let .Some(paused) = jget_bool(args, "paused") else { return .Ok(.Some(Reply.fail(MALFORMED).to_json())) }
+        if paused && !w.clock.used() && !w.playbacks.is_empty() {
+            w.log.playback.clear()
+            for row in w.log.rows {
+                if w.playbacks.contains(row.target) { w.log.playback.push((row.sequence, row.tick)) }
+            }
+        }
+        let changed = w.clock.set(now, paused)
+        return .Ok(.Some(Reply.ok(if changed { 1u32 } else { 0u32 }, w.clock.effective(now)).to_json()))
+    }
+    let live_edit = method == "strike" || method == "collapse" || method == "repair" ||
+        method == "applyField" || method == "cancelField" || method == "union" || method == "unweld" ||
+        (method == "cachePlay" && (match target { .Some(id) => w.live.contains(id), .None => false }))
+    if w.clock.paused() && live_edit { return .Ok(.Some(Reply.fail(BUSY).to_json())) }
+    let tick = w.clock.effective(now)
     let reply = if method == "strike" {
         let damage = arg_f32(args, "damage")
         let radius = arg_f32(args, "radius")
@@ -1581,12 +1700,12 @@ pub fn wreck_command<B: WreckBodies, P: WreckStands, G: WreckLand>(
         match target {
             .Some(t) => if known {
                 if jget_bool(args, "stop") ?? false {
-                    if w.cache_record_stop(t) is .Some(_) { Reply.ok(1u32, tick) } else { Reply.fail(NO_MATCH) }
+                    if w.cache_record_stop(t) is .Some(_) { Reply.ok(1u32, now) } else { Reply.fail(NO_MATCH) }
                 } else {
                     let .Some(name) = jget_str(args, "name") else { return .Ok(.Some(Reply.fail(MALFORMED).to_json())) }
                     if !pe_plugin.valid_id(name) { return .Ok(.Some(Reply.fail(MALFORMED).to_json())) }
                     match w.cache_record_start(models, tick, t, name) {
-                        .Ok(true) => Reply.ok(1u32, tick)
+                        .Ok(true) => Reply.ok(1u32, now)
                         .Ok(false) => Reply.fail(ABSENT)
                         .Err(_) => Reply.fail(BUSY)
                     }
@@ -1608,7 +1727,7 @@ pub fn wreck_command<B: WreckBodies, P: WreckStands, G: WreckLand>(
                     Reply.fail(MALFORMED)
                 } else {
                     match w.cache_play(models, mut bodies, t, name, tk, rate, looping, paused, emit_events) {
-                        .Ok(true) => Reply.ok(1u32, tick)
+                        .Ok(true) => Reply.ok(1u32, now)
                         .Ok(false) => Reply.fail(NO_MATCH)
                         .Err(_) => Reply.fail(MALFORMED)
                     }
@@ -1622,14 +1741,14 @@ pub fn wreck_command<B: WreckBodies, P: WreckStands, G: WreckLand>(
                 let .Some(tk) = jget_f32(args, "tick") else { return .Ok(.Some(Reply.fail(MALFORMED).to_json())) }
                 if !std.f32.is_finite(tk) { return .Ok(.Some(Reply.fail(MALFORMED).to_json())) }
                 let paused = jget_bool(args, "paused")
-                if w.cache_seek(t, tk, paused) { Reply.ok(1u32, tick) } else { Reply.fail(NO_MATCH) }
+                if w.cache_seek(t, tk, paused) { Reply.ok(1u32, now) } else { Reply.fail(NO_MATCH) }
             } else { Reply.fail(ABSENT) }
             .None => Reply.fail(ABSENT)
         }
     } else if method == "cacheStop" {
         match target {
             .Some(t) => if known {
-                if w.cache_stop(models, mut bodies, stands, t)? { Reply.ok(1u32, tick) } else { Reply.fail(NO_MATCH) }
+                if w.cache_stop(models, mut bodies, stands, t)? { Reply.ok(1u32, now) } else { Reply.fail(NO_MATCH) }
             } else { Reply.fail(ABSENT) }
             .None => Reply.fail(ABSENT)
         }
@@ -1638,7 +1757,7 @@ pub fn wreck_command<B: WreckBodies, P: WreckStands, G: WreckLand>(
         if !pe_plugin.valid_id(name) { return .Ok(.Some(Reply.fail(MALFORMED).to_json())) }
         let .Some(raw) = jget(args, "track") else { return .Ok(.Some(Reply.fail(MALFORMED).to_json())) }
         let ok = try_cache_load_json(mut w, name, raw)
-        if ok { Reply.ok(1u32, tick) } else { Reply.fail(MALFORMED) }
+        if ok { Reply.ok(1u32, now) } else { Reply.fail(MALFORMED) }
     } else {
         return .Ok(.None)
     }

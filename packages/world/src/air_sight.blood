@@ -1,0 +1,119 @@
+/// Deterministic CPU counterpart of air.wgsl. Sight is measured at the fixed
+/// tick and includes every authored volume, even when only a subset is drawn.
+namespace world
+
+@deterministic
+@inline
+priv fn air_lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+@deterministic
+@inline
+priv fn air_cell(k: u32) -> f32 {
+    (mix(k) & 0x00ffffffu32).to_f32() / 16777216.0f32
+}
+
+@deterministic
+@inline
+priv fn air_slice(m: u32, t: pe_math.Vec3) -> f32 {
+    air_lerp(
+        air_lerp(air_cell(m), air_cell(m.wrapping_add(1u32)), t.x),
+        air_lerp(air_cell(m.wrapping_add(199u32)), air_cell(m.wrapping_add(200u32)), t.x),
+        t.y,
+    )
+}
+
+@deterministic
+@inline
+priv fn air_index(n: f32) -> u32 {
+    // Signed floor coordinates enter the lattice hash modulo 2^32.
+    if n <= -2147483648.0f32 { return 0x80000000u32 }
+    if n >= 2147483648.0f32 { return 0x7fffffffu32 }
+    (n.to_i64() & 4294967295i64).to_u32()
+}
+
+@deterministic
+priv fn air_noise(p: pe_math.Vec3, seed: u32) -> f32 {
+    let i = pe_math.Vec3.new(std.f32.floor(p.x), std.f32.floor(p.y), std.f32.floor(p.z))
+    let f = p.sub(i)
+    let t = f.mul(f).mul(pe_math.Vec3.splat(3.0f32).sub(f.scale(2.0f32)))
+    let m = air_index(i.x).wrapping_add(air_index(i.y).wrapping_mul(199u32))
+        .wrapping_add(air_index(i.z).wrapping_mul(39119u32)).wrapping_add(seed)
+    air_lerp(air_slice(m, t), air_slice(m.wrapping_add(39119u32), t), t.z)
+}
+
+@deterministic
+pub fn AirVolume.origin(v: AirVolume, seconds: f32) -> pe_math.Vec3 {
+    pe_math.Vec3.from_array(v.center).add(pe_math.Vec3.from_array(v.velocity).scale(seconds))
+}
+
+@deterministic
+priv fn AirVolume.interval(v: AirVolume, p: pe_math.Vec3, dir: pe_math.Vec3, t: f32, d: f32) -> Option<(f32, f32)> {
+    let radii = pe_math.Vec3.from_array(v.radii)
+    let o = p.sub(v.origin(t)).div(radii)
+    let u = dir.div(radii)
+    let a = u.length_squared()
+    let b = o.dot(u)
+    let c = o.length_squared() - 1.0f32
+    let q = b * b - a * c
+    if q <= 0.0f32 { return .None }
+    let front = pe_math.f32_max((-b - std.f32.sqrt(q)) / a, 0.0f32)
+    let back = pe_math.f32_min((-b + std.f32.sqrt(q)) / a, d)
+    if front < back { .Some((front, back)) } else { .None }
+}
+
+@deterministic
+pub fn AirVolume.sample(v: AirVolume, p: pe_math.Vec3, seconds: f32, wind: f32) -> f32 {
+    let delta = p.sub(v.origin(seconds))
+    let r = delta.div(pe_math.Vec3.from_array(v.radii))
+    let rr = r.length_squared()
+    if rr >= 1.0f32 { return 0.0f32 }
+    let advect = pe_math.Vec3.new(wind * 0.23f32, 0.02f32, wind * 0.054f32).scale(seconds)
+    let u = delta.sub(advect).div(pe_math.Vec3.splat(v.scale))
+    let n = 0.74f32 * air_noise(u, v.seed) + 0.26f32 * air_noise(u.scale(2.37f32).add(pe_math.Vec3.splat(7.13f32)), v.seed)
+    let envelope = 1.0f32 - sky_smooth(0.12f32, 1.0f32, rr)
+    let coverage = if v.mist {
+        air_lerp(1.0f32, 0.24f32 + 0.76f32 * n, v.erosion)
+    } else {
+        sky_smooth(v.erosion - 0.14f32, v.erosion + 0.18f32, n + 0.22f32 * (envelope - 0.5f32))
+    }
+    envelope * coverage * v.density
+}
+
+@deterministic
+pub fn Atmosphere.visibility(air: Atmosphere, start: [f32; 3], end: [f32; 3], tick: u32, weather: Weather) -> f32 {
+    let a = pe_math.Vec3.from_array(start)
+    let b = pe_math.Vec3.from_array(end)
+    let delta = b.sub(a)
+    let d = delta.length()
+    if d < 0.00001f32 { return 1.0f32 }
+    let dir = delta.div(pe_math.Vec3.splat(d))
+    let seconds = tick.to_f32() / 60.0f32
+    let coefficients = sky_aerial(air.optics ?? AtmosphereOptics {}, weather)
+    let extinction = sky_optical_depth(a, b, coefficients)
+    for volume in air.volumes {
+        if volume.interval(a, dir, seconds, d) is .Some((first, last)) {
+            let width = (last - first) / 12.0f32
+            for i in 0u32..12u32 {
+                let p = a.add(dir.scale(first + (i.to_f32() + 0.5f32) * width))
+                extinction += volume.sample(p, seconds, weather.wind) * width
+            }
+        }
+    }
+    std.f32.round(air_attenuation(extinction) * 65535.0f32) / 65535.0f32
+}
+
+fn AirVolume.append_json(v: AirVolume, mut jb: JsonBuf) {
+    jb.push_raw("{\"id\":"); jb.push_str(v.id)
+    jb.push_raw(",\"kind\":"); jb.push_str(if v.mist { "mist" } else { "cloud" })
+    jb.push_raw(",\"center\":"); jb.push_f32_3(v.center)
+    jb.push_raw(",\"radii\":"); jb.push_f32_3(v.radii)
+    jb.push_raw(",\"density\":"); jb.push_f32(v.density)
+    jb.push_raw(",\"scale\":"); jb.push_f32(v.scale)
+    jb.push_raw(",\"erosion\":"); jb.push_f32(v.erosion)
+    jb.push_raw(",\"seed\":"); jb.push_u32(v.seed)
+    jb.push_raw(",\"velocity\":"); jb.push_f32_3(v.velocity)
+    jb.push_raw(",\"albedo\":"); jb.push_f32_3(v.albedo)
+    jb.push_byte(125u8)
+}

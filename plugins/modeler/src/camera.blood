@@ -1,0 +1,177 @@
+/// `model.camera`: PnP camera pose solver from 2D-3D pixel correspondences + nonlinear
+/// Gauss-Newton / Levenberg-Marquardt refinement + optional annotated PNG overlay.
+namespace pe_modeler
+
+/// Camera pose parameterized by `eye`, `target`, vertical `fov_deg`, and `roll_deg`.
+pub struct SolvedCamera {
+    pub eye: DVec3
+    pub target: DVec3
+    pub fov_deg: f64
+    pub roll_deg: f64
+}
+
+/// Project 3D world point `p` through `cam` onto image `(w, h)`.
+@deterministic
+fn cam_project(cam: SolvedCamera, p: DVec3, w: f64, h: f64) -> (f64, f64, f64) {
+    let fwd = kernel.normalize_or(cam.target - cam.eye, DVec3.new(0.0, 0.0, 1.0))
+    let up_hint = if std.f64.abs(fwd.y) > 0.99995 { -DVec3.Z } else { DVec3.Y }
+    let right0 = kernel.normalize_or(DVec3.cross(fwd, up_hint), DVec3.X)
+    let up0 = DVec3.cross(right0, fwd)
+    let rrad = kernel.radians(cam.roll_deg)
+    let (sr, cr) = (kernel.sin(rrad), kernel.cos(rrad))
+    let right = right0 * cr + up0 * sr
+    let up = up0 * cr - right0 * sr
+
+    let rel = p - cam.eye
+    let z = DVec3.dot(rel, fwd)
+    if z <= 1.0e-9 { return (w * 0.5, h * 0.5, -1.0) }
+    let half_tan = kernel.sin(kernel.radians(cam.fov_deg * 0.5)) / kernel.max(kernel.cos(kernel.radians(cam.fov_deg * 0.5)), 1.0e-4)
+    let f = (0.5 * h) / kernel.max(half_tan, 1.0e-4)
+    let u = w * 0.5 + (DVec3.dot(rel, right) / z) * f
+    let v = h * 0.5 - (DVec3.dot(rel, up) / z) * f
+    (u, v, z)
+}
+
+priv fn photo_round(x:f64,k:f64)->f64 {let y=kernel.round(x*k)/k; if y==0.0 {0.0} else {y}}
+priv fn photo_position(v:DVec3)->[f64;3] {[photo_round(v.x,1.0e6),photo_round(v.y,1.0e6),photo_round(v.z,1.0e6)]}
+priv fn photo_camera(cam:SolvedCamera,size:DVec2)->str {
+    let out=Fields.new()
+    out.put("eye",photo_position(cam.eye)); out.put("target",photo_position(cam.target))
+    out.put("fov",photo_round(cam.fov_deg,1.0e4)); out.put("roll",photo_round(cam.roll_deg,1.0e4))
+    out.put("aspect",photo_round(size.x/size.y,1.0e5))
+    out.text()
+}
+
+priv fn photo_answer(mut ctx:pe_plugin.AuthorCtx,p:PhotoTask,photo:Option<Picture>)->str fails {pe_plugin.PluginError} {
+    let pixel=kernel.max(p.size.x,p.size.y)/1024.0
+    let candidates=p.search(pixel)
+    if candidates.is_empty() {
+        fail explained(kernel.Fault.new("no_camera","No camera sees all the points in front of it.").with_fix("Check that pixels count from the top left corner, x first, and that places are in metres with Y up and the front at -Z."))
+    }
+    let best=candidates[0]
+    let s=best.state
+    let cam=p.camera(s)
+    let play=p.uncertainty(best,pixel)
+    let out=Fields.new()
+    out.raw("camera",photo_camera(cam,p.size))
+    let slack=Fields.new()
+    slack.put("eye",photo_round(kernel.min(play[0],1.0e3)*(cam.eye-cam.target).length(),1.0e4))
+    slack.put("fov",photo_round(kernel.min(play[1],150.0),100.0))
+    out.raw("mayBeOff",slack.text())
+    if candidates.len()>1 {out.raw("rival",photo_camera(p.camera(candidates[1].state),p.size))}
+    let all:Vec<DVec3>=[]
+    let spots:Vec<str>=[]
+    let seen:Vec<DVec2>=[]
+    let sum=0.0
+    let count=p.spots
+    for i in 0..p.spots {
+        let a=p.places[i]
+        let point=p.middle+a.now(s)*p.unit
+        let (x,y,_)=cam_project(cam,point,p.size.x,p.size.y)
+        let at=DVec2.new(x,y)
+        let off=(at-a.pixel).length()
+        sum+=off
+        let row=Fields.new()
+        row.put("name",a.name); row.put("off",photo_round(off,100.0))
+        if !a.known() {row.put("at",photo_position(point))}
+        spots.push(row.text());all.push(point);seen.push(at)
+    }
+    out.raw("points","[${std.text.join(spots,",")}]")
+    let circles:Vec<str>=[]
+    let curves:Vec<Vec<DVec2>>=[]
+    for i in 0..p.rims.len() {
+        let rim=p.rims[i]
+        let a=p.places[p.spots+i]
+        let c=a.now(s)
+        let center=p.middle+c*p.unit
+        let radius=rim.now(s)*p.unit
+        let curve=PhotoCurve.new(p,s,c,rim)
+        let seeds=curve.seeds(s)
+        let ring_sum=0.0
+        let worst=0.0
+        for q in rim.on {
+            let .Some(sample)=curve.nearest(s,seeds,q) else {fail bad_photo("The camera cannot see a circular rim.","Check the rim's position.")}
+            let d=(sample.at-q).length()
+            worst=kernel.max(worst,d)
+            ring_sum+=d
+        }
+        all.push(center);all.push(center+rim.u*radius);all.push(center+rim.v*radius)
+        sum+=ring_sum;count+=rim.on.len()
+        let row=Fields.new()
+        row.put("off",photo_round(ring_sum/rim.on.len().to_f64(),100.0))
+        row.put("worst",photo_round(worst,100.0))
+        if !a.known() {row.put("center",photo_position(center))}
+        if rim.slot!=0 {row.put("radius",photo_round(radius,1.0e6))}
+        circles.push(row.text())
+        let ellipse:Vec<DVec2>=[]
+        for k in 0..97u64 {
+            let sample=curve.sample(s,k.to_f64()/96.0*kernel.TAU)
+            if sample.valid {ellipse.push(sample.at)}
+        }
+        curves.push(move ellipse)
+    }
+    if !circles.is_empty() {out.raw("circles","[${std.text.join(circles,",")}]")}
+    let lengths:Vec<str>=[]
+    for l in p.lengths {
+        let off=std.f64.abs((all[l.a]-all[l.b]).length()-l.metres)
+        lengths.push("{\"off\":${photo_round(off,1.0e5)}}")
+    }
+    if !lengths.is_empty() {out.raw("lengths","[${std.text.join(lengths,",")}]")}
+    let mean=sum/count.to_f64()
+    let why=photo_why(cam,all,play,candidates.len()>1,mean,pixel)
+    out.put("off",photo_round(mean,100.0))
+    out.put("settled",why is .None)
+    if why is .Some(message) {out.put("why",message)}
+    let hints:Vec<str>=[]
+    if p.odd(s,mean,pixel) is .Some((i,rest)) {
+        hints.push("Point ${p.places[i].name} does not go with the others. Without it they are ${kernel.fixed(rest,1)} pixels off. Check its pixel and its place.")
+    }
+    if p.front is .Some(_) {
+        hints.push("Circles on one axis look the same from all around, so the camera was put in front of them. Add one point beside the axis if the thing has a side.")
+    }
+    if !hints.is_empty() {out.put("hints",hints)}
+    if photo is .Some(image) {
+        let marked=p.marked(image,seen,curves)
+        let (_,path,thumb)=keep_preview_picture(mut ctx,marked,"camera")
+        let paths:Vec<str>=[path]
+        out.put("previews",paths)
+        out.raw("thumbnails","[$thumb]")
+        out.put("picture","Orange crosses mark the given positions. Blue rings and curves show where the camera sees them.")
+    }
+    out.text()
+}
+
+pub fn solve_camera_cmd(mut ctx: pe_plugin.AuthorCtx, args_json: str) -> str fails { pe_plugin.PluginError } {
+    let cache = kernel.eval.Cache.new()
+    cached_solve_camera_cmd(mut cache, mut ctx, args_json)?
+}
+
+fn cached_solve_camera_cmd(
+    mut cache: kernel.eval.Cache, mut ctx: pe_plugin.AuthorCtx, args_json: str,
+) -> str fails { pe_plugin.PluginError } {
+    let args=std.json.Value.parse(args_json) catch {_=>fail pe_plugin.refused("invalid_request","Arguments are not valid JSON.","{}")}
+    let photo:Option<Picture> = if args.get_view("path") is .Some(_) || args.get_view("artifact") is .Some(_) {
+        .Some(read_photo(mut ctx,args)?)
+    } else {.None}
+    let size=DVec2.ZERO
+    if args.get_view("size") is .Some(given) {
+        let .Ok(wh)=try std.json.decode<[u32;2]>(given.encode()) else {
+            fail bad_photo("`size` is not usable.","Give [width, height] of the picture in which the pixels were counted, such as [1024, 768].")
+        }
+        size=DVec2.new(wh[0].to_f64(),wh[1].to_f64())
+        if photo is .Some(pic) && !(std.f64.abs(size.x/size.y/(pic.width.to_f64()/pic.height.to_f64())-1.0)<=0.01) {
+            fail bad_photo("`size` has other proportions than the photograph, which is ${pic.width} by ${pic.height} pixels.","Give the size at which the pixels were counted, or leave `size` out for the original.")
+        }
+    } else if photo is .Some(pic) {size=DVec2.new(pic.width.to_f64(),pic.height.to_f64())}
+    else {fail bad_photo("There is no photograph.","Give `path`, a picture inside the project, or `size`, its width and height in pixels.")}
+    let model:Option<kernel.Model> = .None
+    if text_arg(args,"id") is .Some(id) {
+        let loaded=load_modeler_asset(mut ctx,id)?
+        let rev=text_arg(args,"revision") ?? ctx.revision.clone()
+        let rec=load_history_record(mut ctx,id,loaded,rev)?
+        let rebuilt=cached_rebuild(mut cache, mut ctx,rec,.None)?
+        model=.Some(move rebuilt.model)
+    }
+    let p=photo_problem(args,size,model)?
+    photo_answer(mut ctx,p,photo)?
+}

@@ -1,0 +1,100 @@
+/// Reading a photograph, sizing it and annotating the original pixels.
+namespace pe_modeler
+
+fn bad_photo(message:str,fix:str)->pe_plugin.PluginError {explained(kernel.Fault.new("bad_photo",message).with_fix(fix))}
+
+fn photo_fields(value:std.json.Value,what:str,kind:str,known:[str]) fails {pe_plugin.PluginError} {
+    let .Object {keys,..}=value else {fail bad_photo("$what must be an object.","Give ${std.text.join([name.clone() for name in known],", ")}.")}
+    for i in 0..keys.len() {if !is_listed(known,keys[i]) {fail explained(unknown(kind,keys[i],known))}}
+}
+
+priv fn photo_size(w:u32,h:u32) fails {pe_plugin.PluginError} {
+    if w==0 || h==0 || w>8192 || h>8192 {fail bad_photo("The photograph is $w by $h pixels.","Give a picture at most 8192 pixels on a side.")}
+}
+
+fn read_photo(mut ctx:pe_plugin.AuthorCtx,args:std.json.Value)->Picture fails {pe_plugin.PluginError} {
+    let (kind,name)=match (text_arg(args,"path"),text_arg(args,"artifact")) {
+        (.Some(path),.None)=>("path",path)
+        (.None,.Some(id))=>("artifact",id)
+        _=>fail bad_photo("A photograph needs a project path or an evidence ID.","Give `path` or `artifact`.")
+    }
+    let digest=ctx.script("model.image",kind,name)?
+    let .Some(bytes)=ctx.stored(digest,"image")? else {
+        fail bad_photo("The photograph could not be read.","Give a PNG, JPEG or WebP inside the project.")
+    }
+    if bytes.len()>32u64*1024*1024 {fail bad_photo("A reference picture may be at most 32 MiB.","Give a smaller picture.")}
+    let raw=bytes.view_of()
+    let unreadable=bad_photo("The reference is not a readable PNG, JPEG or WebP.","Give a photograph up to 8192 pixels on a side.")
+    if raw.len()>=24 && raw[0]==137u8 && raw[1]==80u8 {
+        photo_size(art.read_u32_be(raw,16),art.read_u32_be(raw,20))?
+        let image=art.png_decode_rgba(raw) catch {_=>fail unreadable}
+        return Picture {width:image.width,height:image.height,rgba:move image.rgba}
+    }
+    if raw.len()>=3 && raw[0]==255u8 && raw[1]==216u8 {
+        let info=art.jpeg_probe(raw) catch {_=>fail unreadable}
+        photo_size(info.width,info.height)?
+        let image=art.jpeg_decode(raw,.Rgba,false) catch {_=>fail unreadable}
+        return Picture {width:image.width,height:image.height,rgba:move image.pixels}
+    }
+    if art.webp_signature(raw) {
+        let dims=art.webp_probe(raw) catch {_=>fail unreadable}
+        photo_size(dims[0],dims[1])?
+        let image=art.webp_decode_rgba(raw) catch {_=>fail unreadable}
+        return Picture {width:image.width,height:image.height,rgba:move image.rgba}
+    }
+    fail unreadable
+}
+
+fn Picture.resized(p:Picture,width:u32,height:u32)->Picture {
+    if p.width==width && p.height==height {return p.clone()}
+    Picture {width,height,rgba:art.vt_resize_rgba_triangle(p.rgba,p.width,p.height,width,height)}
+}
+
+fn Picture.shrunk(p:Picture,most:u32)->Picture {
+    let scale=kernel.min(1.0,most.to_f64()/std.num.max(p.width,p.height).to_f64())
+    p.resized(std.num.max(1u32,kernel.round(p.width.to_f64()*scale).to_u32()),std.num.max(1u32,kernel.round(p.height.to_f64()*scale).to_u32()))
+}
+
+priv fn photo_visible(q:DVec2)->bool {std.f64.abs(q.x)<1.0e5 && std.f64.abs(q.y)<1.0e5}
+
+priv fn photo_dot(mut pic:Picture,q:DVec2,seen:Option<DVec2>,label:str) {
+    if !photo_visible(q) {return}
+    let s=label_scale(pic.width,pic.height)
+    let unit=s.to_f64()
+    let blue:[u8;3]=[30,100,235]
+    let orange:[u8;3]=[240,110,10]
+    if seen is .Some(at) && photo_visible(at) {
+        pic.stroke(q,at,0.4*unit,blue,0.9)
+        let last=at+DVec2.new(5.0*unit,0.0)
+        for i in 1..33u64 {
+            let (sn,cs)=pe_math.libm_sin_cos(kernel.TAU*i.to_f64()/32.0)
+            let next=at+DVec2.new(cs,sn)*(5.0*unit)
+            pic.stroke(last,next,0.6*unit,blue,1.0)
+            last=next
+        }
+    }
+    let dx=DVec2.new(4.0*unit,0.0)
+    let dy=DVec2.new(0.0,4.0*unit)
+    pic.stroke(q-dx,q+dx,0.5*unit,orange,1.0)
+    pic.stroke(q-dy,q+dy,0.5*unit,orange,1.0)
+    if !label.is_empty() {
+        let wide=label_width(label,s)+6*s
+        let left=std.num.max(0i64,std.num.min(q.x.to_i64()+7*s,pic.width.to_i64()-wide))
+        pic.plate(left,std.num.max(0i64,q.y.to_i64()-14*s),s,label)
+    }
+}
+
+fn PhotoTask.marked(p:PhotoTask,photo:Picture,seen:[DVec2],curves:[Vec<DVec2>])->Picture {
+    let pic=photo.shrunk(1024)
+    let k=DVec2.new(pic.width.to_f64()/p.size.x,pic.height.to_f64()/p.size.y)
+    for curve in curves {
+        for j in 1..curve.len() {
+            let a=curve[j-1]*k
+            let b=curve[j]*k
+            if photo_visible(a) && photo_visible(b) {pic.stroke(a,b,0.6*label_scale(pic.width,pic.height).to_f64(),[30,100,235],0.85)}
+        }
+    }
+    for i in 0..p.spots {photo_dot(mut pic,p.places[i].pixel*k,.Some(seen[i]*k),p.places[i].name)}
+    for rim in p.rims {for q in rim.on {photo_dot(mut pic,q*k,.None,"")}}
+    move pic
+}

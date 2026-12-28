@@ -1,0 +1,325 @@
+/// Repair and remesh each material section in isolation. Vertices that
+/// share a position but not a UV, joint, colour or morph remain separate.
+namespace pe_importers
+
+struct TopologyOptions {
+    mode: str = "repair"
+    weld: f32 = 0.0f32
+    passes: u64 = 1u64
+    max_edge: f32 = 0.0f32
+    relax: f32 = 0.0f32
+    flips: bool = true
+    normals: bool = false
+}
+
+struct TopologyCounts {
+    welded: u64 = 0u64
+    degenerate: u64 = 0u64
+    duplicates: u64 = 0u64
+    splits: u64 = 0u64
+    flips: u64 = 0u64
+    relaxed: u64 = 0u64
+}
+
+fn prepare_fields(value: std.json.Value, names: [str], label: str) fails { pe_plugin.PluginError } {
+    let .Object { keys, .. } = value else {
+        fail pe_plugin.refused("invalid_request", "${label} expects an object", "{}")
+    }
+    for i in 0u64..keys.len() {
+        for key in names { if key == keys[i] { break } } else {
+            let name = keys[i]
+            fail pe_plugin.refused("invalid_request", "unknown field ${label}.${name}", "{}")
+        }
+    }
+}
+
+fn prepare_scalar(value: std.json.Value, key: str, fallback: f32) -> f32 fails { pe_plugin.PluginError } {
+    let .Some(raw) = value.get_view(key) else { return fallback }
+    if raw.as_f64() is .Some(n) && n.to_f32().is_finite() { return n.to_f32() }
+    fail pe_plugin.refused("invalid_request", "${key} expects a number", "{}")
+}
+
+fn prepare_flag(value: std.json.Value, key: str, fallback: bool) -> bool fails { pe_plugin.PluginError } {
+    let .Some(raw) = value.get_view(key) else { return fallback }
+    if raw.as_bool() is .Some(b) { return b }
+    fail pe_plugin.refused("invalid_request", "${key} expects a boolean", "{}")
+}
+
+fn prepare_count(value: std.json.Value, key: str, fallback: u64) -> u64 fails { pe_plugin.PluginError } {
+    let .Some(raw) = value.get_view(key) else { return fallback }
+    if raw.as_u64() is .Some(n) { return n }
+    fail pe_plugin.refused("invalid_request", "${key} expects a whole number", "{}")
+}
+
+fn TopologyOptions.read(value: std.json.Value) -> TopologyOptions fails { pe_plugin.PluginError } {
+    let opts = TopologyOptions {}
+    if value.as_str() is .Some(name) {
+        opts.mode = name.clone()
+    } else {
+        prepare_fields(value, ["mode", "weld", "passes", "maxEdge", "relax", "flips", "normals"], "topology")?
+        opts.mode = mo_json_opt_str(value, "mode")? ?? "repair"
+        opts.weld = prepare_scalar(value, "weld", 0.0f32)?
+        opts.passes = prepare_count(value, "passes", 1u64)?
+        if !input_field(value, "maxEdge").is_null() {
+            opts.max_edge = prepare_scalar(value, "maxEdge", 0.0f32)?
+            if opts.max_edge < 1.0e-6f32 || opts.max_edge > 10000.0f32 { opts.max_edge = -1.0f32 }
+        }
+        opts.relax = prepare_scalar(value, "relax", 0.0f32)?
+        opts.flips = prepare_flag(value, "flips", true)?
+        opts.normals = prepare_flag(value, "normals", false)?
+    }
+    if (opts.mode != "repair" && opts.mode != "rebuild") || opts.weld < 0.0f32 || opts.weld > 0.25f32 ||
+        opts.passes < 1u64 || opts.passes > 3u64 || opts.relax < 0.0f32 || opts.relax > 0.45f32 || opts.max_edge < 0.0f32 {
+        fail pe_plugin.refused("invalid_request", "topology expects repair or rebuild, weld 0..0.25 m, 1..3 passes, relax 0..0.45 and positive maxEdge in metres", "{}")
+    }
+    move opts
+}
+
+@inline
+fn topo_edge(a: u32, b: u32) -> u64 {
+    if a < b { (a.to_u64() << 32u64) | b.to_u64() } else { (b.to_u64() << 32u64) | a.to_u64() }
+}
+
+@inline
+fn topo_pos(vertices: [art.ModelVertex], i: u32) -> pe_math.Vec3 {
+    pe_math.Vec3.from_array(vertices[i.to_u64()].pos)
+}
+
+fn topo_normal(v: art.ModelVertex) -> pe_math.Vec3 {
+    art.vec3_normalize_or(pe_math.Vec3.new(v.normal[0u64].to_f32(), v.normal[1u64].to_f32(), v.normal[2u64].to_f32()), pe_math.Vec3.unit_y())
+}
+
+@inline
+fn topo_face(indices: [u32], i: u64, k: u64) -> [u32; 3] {
+    let offset = i * 3u64
+    [indices[offset + k], indices[offset + (k + 1u64) % 3u64], indices[offset + (k + 2u64) % 3u64]]
+}
+
+fn topo_geometric(vertices: [art.ModelVertex], tri: [u32; 3]) -> pe_math.Vec3 {
+    let a = topo_pos(vertices, tri[0u64])
+    topo_pos(vertices, tri[1u64]).sub(a).cross(topo_pos(vertices, tri[2u64]).sub(a))
+}
+
+fn source_pose(mf: art.ModelFile) -> world.RigPose {
+    let tracks = world.RigTracks { exact: mf.stream.keys.clone(), packed: mf.stream.packed.clone() }
+    mf.model.rig.pose(tracks, .None, 0.0f32, false)
+}
+
+fn topo_metric(
+    p: RawPrimitive, mf: art.ModelFile, part: art.Piece, pose: world.RigPose,
+) -> Vec<pe_math.Vec3> {
+    let points = Vec.with_capacity<pe_math.Vec3>(p.vertices.len())
+    let xf = mo_correction(mf.model)
+    let row: Option<u64> = if part.node is .Some(n) { mo_find_morph_row(mf.model.rig, n) } else { .None }
+    for i in 0u64..p.vertices.len() {
+        let v = p.vertices[i]
+        let at = pe_math.Vec3.from_array(v.pos)
+        if row is .Some(r) && r < pose.weights.len() {
+            for t in 0u64..lod_cap(p.targets.len(), pose.weights[r].len()) {
+                at = at.add(pe_math.Vec3.from_array(p.targets[t].deltas[i].position).scale(pose.weights[r][t]))
+            }
+        }
+        points.push(mo_model_point(xf, part, pose, v, at))
+    }
+    move points
+}
+
+priv fn topo_position_key(v: art.ModelVertex, metric: pe_math.Vec3, tolerance: f32) -> [i64; 3] {
+    let result = [0i64; 3]
+    let point = metric.to_array()
+    for i in 0u64..3u64 {
+        result[i] = if tolerance == 0.0f32 {
+            std.f32.to_bits(canonical_f32_zero(v.pos[i])).to_i64()
+        } else {
+            std.f64.round(point[i].to_f64() / tolerance.to_f64()).to_i64()
+        }
+    }
+    result
+}
+
+priv fn topo_equal(p: RawPrimitive, i: u64, j: u64) -> bool {
+    let a = p.vertices[i]
+    let b = p.vertices[j]
+    if a.normal != b.normal || a.color != b.color || a.uv != b.uv || a.joints != b.joints || a.weights != b.weights { return false }
+    for shape in p.targets {
+        let x = shape.deltas[i]
+        let y = shape.deltas[j]
+        for k in 0u64..3u64 {
+            if std.f32.to_bits(x.position[k]) != std.f32.to_bits(y.position[k]) ||
+                std.f32.to_bits(x.normal[k]) != std.f32.to_bits(y.normal[k]) { return false }
+        }
+    }
+    true
+}
+
+priv fn topo_hash(p: RawPrimitive, i: u64, key: [i64; 3]) -> u64 {
+    let v = p.vertices[i]
+    v.pos = [0.0f32; 3]
+    v.uv = [canonical_f32_zero(v.uv[0u64]), canonical_f32_zero(v.uv[1u64])]
+    v.tangent = [0i8; 4]
+    let h = model_vertex_hash(v)
+    for n in key { h = (h ^ n.to_u64()).wrapping_mul(1099511628211u64) }
+    for k in 0u64..4u64 {
+        h = (h ^ v.joints[k].to_u64()).wrapping_mul(1099511628211u64)
+        h = (h ^ v.weights[k].to_u64()).wrapping_mul(1099511628211u64)
+    }
+    for shape in p.targets {
+        let delta = shape.deltas[i]
+        for k in 0u64..3u64 {
+            h = (h ^ std.f32.to_bits(delta.position[k]).to_u64()).wrapping_mul(1099511628211u64)
+            h = (h ^ std.f32.to_bits(delta.normal[k]).to_u64()).wrapping_mul(1099511628211u64)
+        }
+    }
+    h ^ (h >> 32u64)
+}
+
+fn topo_repair(mut p: RawPrimitive, points: [pe_math.Vec3], tolerance: f32, mut counts: TopologyCounts) {
+    let capacity = 16u64
+    while capacity < p.vertices.len() * 2u64 { capacity *= 2u64 }
+    let slots = Vec.filled<u32>(capacity, 0xffff_ffffu32)
+    let remap = Vec.with_capacity<u32>(p.vertices.len())
+    let compact = Vec.with_capacity<art.ModelVertex>(p.vertices.len())
+    let origins = Vec.new<u64>()
+    for i in 0u64..p.vertices.len() {
+        let key = topo_position_key(p.vertices[i], points[i], tolerance)
+        let slot = topo_hash(p, i, key) & (capacity - 1u64)
+        while true {
+            if slots[slot] == 0xffff_ffffu32 {
+                slots[slot] = i.to_u32()
+                remap.push(compact.len().to_u32())
+                compact.push(p.vertices[i])
+                if !p.targets.is_empty() { origins.push(i) }
+                break
+            }
+            let j = slots[slot].to_u64()
+            if key == topo_position_key(p.vertices[j], points[j], tolerance) && topo_equal(p, i, j) {
+                remap.push(remap[j])
+                break
+            }
+            slot = (slot + 1u64) & (capacity - 1u64)
+        }
+    }
+    counts.welded += p.vertices.len() - compact.len()
+    let clean = Vec.with_capacity<u32>(p.indices.len())
+    let unique = std.Map.new<str, bool>()
+    for i in 0u64..(p.indices.len() / 3u64) {
+        let ids = topo_face(p.indices.view_of(), i, 0u64)
+        let a = remap[ids[0u64].to_u64()]
+        let b = remap[ids[1u64].to_u64()]
+        let c = remap[ids[2u64].to_u64()]
+        if a == b || a == c || b == c || topo_geometric(compact.view_of(), [a, b, c]).length_squared() <= 1.0e-30f32 {
+            counts.degenerate += 1u64
+            continue
+        }
+        let key = if b < a && b < c { "${b}:${c}:${a}" }
+            else if c < a && c < b { "${c}:${a}:${b}" } else { "${a}:${b}:${c}" }
+        if unique.lookup(key) is .Some(_) { counts.duplicates += 1u64; continue }
+        unique.insert(move key, true)
+        clean.push(a); clean.push(b); clean.push(c)
+    }
+    p.vertices = move compact
+    for t in 0u64..p.targets.len() {
+        let deltas = Vec.with_capacity<MorphDeltaRaw>(origins.len())
+        for i in origins { deltas.push(p.targets[t].deltas[i]) }
+        p.targets[t].deltas = move deltas
+    }
+    p.indices = move clean
+}
+
+struct SourceGeometry {
+    rows: Vec<RawPrimitive>
+    grown: Vec<Option<GrownStrandsResult>> = []
+    original_triangles: u64 = 0u64
+    original_vertices: u64 = 0u64
+    triangles: u64 = 0u64
+    vertices: u64 = 0u64
+    pieces: u64 = 0u64
+}
+
+fn SourceGeometry.capture(mf: art.ModelFile) -> SourceGeometry fails { pe_plugin.PluginError } {
+    let count = if mf.model.detail is .Some(_) { mf.detail.vertices.len() } else { mf.stream.vertices.len() }
+    let lookup = Vec.filled<u32>(count, 0xffff_ffffu32)
+    let source = SourceGeometry { rows: [] }
+    for i in 0u64..mf.model.pieces.len() {
+        source.rows.push(raw_primitive(mf, i, mut lookup))
+    }
+    source.recount()?
+    source.original_triangles = source.triangles
+    source.original_vertices = source.vertices
+    move source
+}
+
+fn SourceGeometry.recount(mut source: SourceGeometry) fails { pe_plugin.PluginError } {
+    source.triangles = 0u64
+    source.vertices = 0u64
+    source.pieces = 0u64
+    let deltas = 0u64
+    for row in source.rows {
+        if row.indices.is_empty() { continue }
+        source.triangles += row.indices.len() / 3u64
+        source.vertices += row.vertices.len()
+        source.pieces += 1u64
+        deltas += row.vertices.len() * row.targets.len()
+        for target in row.targets {
+            if target.deltas.len() != row.vertices.len() {
+                fail pe_plugin.refused("invalid_request", "invalid blend shape vertex count or displacement", "{}")
+            }
+        }
+    }
+    if source.vertices > 200_000_000u64 || source.triangles > 100_000_000u64 || source.triangles == 0u64 {
+        fail pe_plugin.refused("invalid_request", "derived geometry exceeds model capacity or has no triangles", "{}")
+    }
+    if deltas > 134_217_728u64 {
+        fail pe_plugin.refused("invalid_request", "source blend shapes exceed 134217728 vertex deltas. Select fewer nodes or disable morphs", "{}")
+    }
+}
+
+fn topology_rebuild(
+    mut source: SourceGeometry, mf: art.ModelFile, settings: std.json.Value,
+) -> std.json.Value fails { pe_plugin.PluginError } {
+    let opts = TopologyOptions.read(settings)?
+    let pose = source_pose(mf)
+    let counts = TopologyCounts {}
+    for i in 0u64..source.rows.len() {
+        let points = topo_metric(source.rows[i], mf, mf.model.pieces[i], pose)
+        topo_repair(mut source.rows[i], points.view_of(), opts.weld, mut counts)
+    }
+    source.recount()?
+    let repaired = source.triangles
+    if opts.mode == "rebuild" {
+        for _pass in 0u64..opts.passes {
+            if source.triangles > 750_000u64 && opts.max_edge == 0.0f32 {
+                fail pe_plugin.refused("invalid_request", "lower the source triangle count or use maxEdge", "{}")
+            }
+            let total = 0u64
+            for i in 0u64..source.rows.len() {
+                if source.rows[i].indices.is_empty() { continue }
+                let points = topo_metric(source.rows[i], mf, mf.model.pieces[i], pose)
+                topo_refine(mut source.rows[i], points.view_of(), opts.max_edge, mut counts)?
+                total += source.rows[i].indices.len() / 3u64
+                if total > 100_000_000u64 { fail pe_plugin.refused("invalid_request", "rebuild exceeds triangle budget", "{}") }
+                if opts.flips || opts.relax > 0.0f32 { topo_improve(mut source.rows[i], opts, mut counts) }
+            }
+            source.recount()?
+        }
+    }
+    if opts.mode == "rebuild" || opts.normals {
+        for i in 0u64..source.rows.len() {
+            if source.rows[i].indices.is_empty() { continue }
+            for j in 0u64..source.rows[i].vertices.len() { source.rows[i].vertices[j].tangent = [0i8; 4] }
+            if opts.normals { topo_recalculate(mut source.rows[i]) }
+        }
+    }
+    let result = std.json.object()
+    result.push("mode", j_str(opts.mode))
+    result.push("repairedTriangles", j_u64(repaired))
+    result.push("rebuiltTriangles", j_u64(source.triangles))
+    result.push("weldedVertices", j_u64(counts.welded))
+    result.push("removedDegenerate", j_u64(counts.degenerate))
+    result.push("removedDuplicate", j_u64(counts.duplicates))
+    result.push("splitEdges", j_u64(counts.splits))
+    result.push("flippedEdges", j_u64(counts.flips))
+    result.push("relaxedVertices", j_u64(counts.relaxed))
+    result.push("recalculatedNormals", j_bool(opts.normals))
+    result.finish()
+}

@@ -162,6 +162,14 @@ pub fn select_surface_hit_indices(column: [TerrainSurfaceSample], mode: SurfaceM
 }
 
 @deterministic
+pub fn select_surface_hits(column: [TerrainSurfaceSample], mode: SurfaceMode) -> Vec<TerrainSurfaceSample> {
+    let idxs = select_surface_hit_indices(column, mode)
+    let out = Vec.with_capacity<TerrainSurfaceSample>(idxs.len())
+    for i in 0u64..idxs.len() { out.push(column[idxs[i]].clone_sample()) }
+    out
+}
+
+@deterministic
 pub fn clearance_sphere_center(translation: [f32; 3], normal: pe_math.DVec3, radius: f32) -> [f32; 3] {
     if normal.y < -0.25 {
         [
@@ -339,12 +347,42 @@ priv fn ordered_f32_pair(r: [f32; 2], lo: f32, hi: f32) -> bool {
 
 @deterministic
 pub fn Scatter.build(s: Scatter, t: Terrain, water_y: f32, physics: Option<PhysicsWorld>) -> ScatterResult fails { PcgError } {
-    s.build_inner(t, water_y, physics, .None)?
+    s.build_inner(t, water_y, physics, OceanWaterField.empty(water_y), .None)?
+}
+
+@deterministic
+pub fn Scatter.build_with_water(
+    s: Scatter,
+    t: Terrain,
+    water_y: f32,
+    physics: Option<PhysicsWorld>,
+    water_field: OceanWaterField,
+) -> ScatterResult fails { PcgError } {
+    s.build_inner(t, water_y, physics, water_field, .None)?
 }
 
 @deterministic
 pub fn Scatter.build_for_project(s: Scatter, p: PcgProject, physics: Option<PhysicsWorld>) -> ScatterResult fails { PcgError } {
-    s.build_inner(p.terrain, p.water_y, physics, p.mesh_terrain)?
+    let wf = if p.ocean_water.configured || p.ocean_water.disabled {
+        p.ocean_water.clone_field()
+    } else {
+        match p.plugin_configs.get_view("ocean") {
+            .Some(v) => OceanWaterField.from_plugin_config(.Some(jclone(v)), p.water_y)
+            .None => OceanWaterField.empty(p.water_y)
+        }
+    }
+    s.build_inner(p.terrain, p.water_y, physics, wf, p.mesh_terrain)?
+}
+
+@deterministic
+pub fn Scatter.build_with_project(
+    s: Scatter,
+    p: PcgProject,
+    water_y: f32,
+    physics: Option<PhysicsWorld>,
+    water_field: OceanWaterField,
+) -> ScatterResult fails { PcgError } {
+    s.build_inner(p.terrain, water_y, physics, water_field, p.mesh_terrain)?
 }
 
 @deterministic
@@ -353,6 +391,7 @@ priv fn Scatter.build_inner(
     t: Terrain,
     water_y: f32,
     physics: Option<PhysicsWorld>,
+    water_field: OceanWaterField,
     mesh_mode: MeshTerrainMode,
 ) -> ScatterResult fails { PcgError } {
     t.validate()?
@@ -454,7 +493,7 @@ priv fn Scatter.build_inner(
                         continue
                     }
                     if s.max_water_depth is .Some(lim) {
-                        if t.rest_water_height(water_y, x, z) is .Some(wh) && (wh - height > lim) {
+                        if water_field.rest_height(t, water_y, x, z) is .Some(wh) && (wh - height > lim) {
                             if first_rej == 0u8 { first_rej = 7u8 }
                             continue
                         }
@@ -598,7 +637,7 @@ priv fn Scatter.build_inner(
                 result.rejected.path += 1u32; continue
             }
             if s.max_water_depth is .Some(lim) {
-                if t.rest_water_height(water_y, x, z) is .Some(wh) && (wh - height > lim) {
+                if water_field.rest_height(t, water_y, x, z) is .Some(wh) && (wh - height > lim) {
                     result.rejected.water += 1u32; continue
                 }
             }

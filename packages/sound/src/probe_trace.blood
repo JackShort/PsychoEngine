@@ -1,0 +1,111 @@
+/// Cast geometry in the level's current frame. Voices and listeners keep the coordinates
+/// they had when the level opened. Sharing one spatial index lets a tick probe many voices.
+namespace sound
+
+struct ProbeTrace {
+    shift: Bv3
+    rays: u32 = 0u32
+}
+
+struct ProbeRay {
+    seen: Vec<str> = []
+    result: ProbeMaterial = ProbeMaterial {}
+}
+
+priv fn probe_endpoint(w: world.Physics, t: world.Terrain, pt: Bv3) -> pe_math.DVec3 {
+    let point = pe_math.Vec3.from_array(pt.to_arr()).as_dvec3()
+    if w.config.plane is .Some(plane) { return plane.project(point) }
+    if !(t.form is .Void) && t.ground(pt.x, pt.z) is .Some(y) {
+        let dy = point.y - y.to_f64()
+        if dy < 0.05 && dy > -0.5 { point.y = y.to_f64() + 0.05 }
+    }
+    point
+}
+
+fn ProbeTrace.cast(mut x: ProbeTrace, q: world.QueryIndex, w: world.Physics, t: world.Terrain,
+    cfg: ProbeSettings, a: Bv3, b: Bv3, near: f32, far: f32, mut out: ProbeRay) -> Result<(), str> {
+    let origin = probe_endpoint(w, t, a.add(x.shift))
+    let delta = probe_endpoint(w, t, b.add(x.shift)).sub(origin)
+    let distance = delta.length()
+    x.rays += 1u32
+    if distance < 0.002 { return .Ok(()) }
+    let filter = world.QueryFilter {
+        layer: cfg.layer, mask: cfg.mask, ignore: .None
+        sensors: false, terrain: true, limit: 8u64
+    }
+    let hits = q.query(w, t, .Ray {
+        origin: origin.as_vec3().to_array()
+        direction: delta.scale(1.0 / distance).as_vec3().to_array()
+        distance: (distance - 0.001).to_f32(), filter: move filter
+    })?
+    for i in 0u64..hits.len() {
+        let hit = hits[i]
+        if hit.distance < near || hit.distance > distance.to_f32() - far
+            || cfg.ignore.contains(hit.id) || out.seen.contains(hit.id) { continue }
+        let m = cfg.material(w, hit.id)
+        out.result.pass *= m.pass
+        out.result.hz = std.f32.min(out.result.hz, m.hz)
+        out.seen.push(hit.id.clone())
+    }
+    .Ok(())
+}
+
+priv fn disc_offset(j: u32, extra: u32) -> [f32; 2] {
+    let d = 0.70710677f32
+    if j < 8u32 {
+        let ring = [[1.0f32,0.0f32],[-1.0f32,0.0f32],[0.0f32,1.0f32],[0.0f32,-1.0f32],
+            [d,d],[-d,-d],[d,-d],[-d,d]]
+        return ring[j.to_u64()]
+    }
+    let idx = (j - 8u32).to_f32() + 0.5f32
+    let r = std.f32.min(std.f32.sqrt(idx / (extra - 8u32).to_f32()), 1.0f32)
+    let dir = bank_from_angle(idx * 2.3999632f32)
+    [dir[0u64] * r, dir[1u64] * r]
+}
+
+fn ProbeTrace.direct(mut x: ProbeTrace, q: world.QueryIndex, w: world.Physics, t: world.Terrain,
+    cfg: ProbeSettings, ear: Bv3, source: Bv3) -> Result<(ProbeMaterial, Option<str>), str> {
+    let line = source.sub(ear)
+    let .Some(dir) = line.try_norm() else { return .Ok((ProbeMaterial {}, .None)) }
+    let pole = if std.f32.abs(dir.y) > 0.9f32 { bv3(1.0f32,0.0f32,0.0f32) } else { bv3(0.0f32,1.0f32,0.0f32) }
+    let u = dir.cross(pole).try_norm() ?? bv3_zero()
+    let v = dir.cross(u)
+    let near = std.f32.min(cfg.clearance, 0.5f32 * line.length())
+    let pass = 0.0f32
+    let hz = 0.0f32
+    let blocker: Option<str> = .None
+    let ray = ProbeRay {}
+    for i in 0u32..cfg.rays {
+        let to = source
+        if i > 0u32 {
+            let uv = disc_offset(i - 1u32, cfg.rays - 1u32)
+            to = source.add(u.mul(uv[0u64]).add(v.mul(uv[1u64])).mul(cfg.radius))
+        }
+        ray.result = ProbeMaterial {}
+        ray.seen.clear()
+        x.cast(q, w, t, cfg, ear, to, near, cfg.clearance, mut ray)?
+        if i == 0u32 {
+            for j in 0u64..ray.seen.len() {
+                if ray.seen[j] != world.GROUND_ID { blocker = .Some(ray.seen[j].clone()); break }
+            }
+        }
+        pass += ray.result.pass
+        hz += ray.result.hz
+    }
+    .Ok((ProbeMaterial { pass: pass / cfg.rays.to_f32(), hz: hz / cfg.rays.to_f32() }, move blocker))
+}
+
+fn ProbeTrace.bent(mut x: ProbeTrace, q: world.QueryIndex, w: world.Physics, t: world.Terrain,
+    cfg: ProbeSettings, ear: Bv3, source: Bv3, route: BankRoute) -> Result<ProbeMaterial, str> {
+    let ray = ProbeRay {}
+    let first = route.first
+    let last = route.point
+    let line = first.sub(source)
+    let through = (line.try_norm() ?? bv3_zero()).mul(0.25f32)
+    x.cast(q, w, t, cfg, source, first.add(through), std.f32.min(cfg.clearance, 0.5f32 * line.length()), 0.0f32, mut ray)?
+    for i in 1u64..route.hops {
+        x.cast(q, w, t, cfg, route.legs[i - 1u64], route.legs[i], 0.0f32, 0.0f32, mut ray)?
+    }
+    x.cast(q, w, t, cfg, last, ear, 0.0f32, std.f32.min(cfg.clearance, 0.5f32 * ear.sub(last).length()), mut ray)?
+    .Ok(ray.result)
+}

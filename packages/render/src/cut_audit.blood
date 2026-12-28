@@ -1,0 +1,733 @@
+/// Read-only GPU snapshot audit and per-node summary of the last submitted clustered draw.
+///
+/// Exact 1:1 port of `origin/main:crates/render/src/cluster_audit.rs` (pure Venom, `caps: []`,
+/// zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_render
+
+/// Readback request ID for synchronous on-demand cluster audit snapshots.
+pub const CUT_AUDIT_READBACK: u32 = 28u32
+
+/// Human-readable classification names indexed by `reason` (`0..=8`), matching `cluster_audit.rs::REASON`.
+pub const CUT_REASON_NAMES: [str; 9] = [
+    "invalid", "parent", "fallback", "leaf", "refined", "frustum", "occluded", "descendant", "inactive",
+]
+
+/// Pending GPU copy batch for reading back `[feedback, commands, status, grants]` of one `Cuts`.
+pub struct CutSnapshotBatch {
+    pub readback_id: u32
+    pub byte_len: u64
+    pub feedback_bytes: u64
+    pub commands_bytes: u64
+    pub status_bytes: u64
+    pub grants_bytes: u64
+    staging: pe_gpu_abi.Buffer
+}
+
+/// Releases the temporary readback staging buffer back to `Keeper`.
+pub fn CutSnapshotBatch.release(b: CutSnapshotBatch, mut k: Keeper) {
+    k.release_buffer(.Geometry, b.staging)
+}
+
+/// Encodes copies of `[feedback, latest().1, status, grants]` into one `BUF_MAP_READ` buffer and
+/// submits via `Keeper` so the host can execute the stream and hand the bytes to `CutSnapshot.decode`.
+pub fn Cuts.encode_snapshot(c: Cuts, mut k: Keeper) -> Result<CutSnapshotBatch, str> {
+    if c.frame == 0u64 { return .Err("draw a frame before reading cluster decisions") }
+    let (_, draws) = c.latest()
+    let fb_sz = c.feedback.size
+    let cmd_sz = draws.size
+    let st_sz = c.status.size
+    let gr_sz = c.grants.size
+    let total = fb_sz + cmd_sz + st_sz + gr_sz
+    let staging = k.buffer(.Geometry, "cluster snapshot readback", total, gpu.BUF_MAP_READ) catch {
+        KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes (${left} left)")
+        KeepError.Format { label, format } => return .Err("${label} has unsupported format ${format}")
+        _ => return .Err("cluster snapshot staging allocation failed")
+    }
+    let e = pe_gpu_abi.CommandEncoder.new()
+    let off = 0u64
+    e.copy_buffer_to_buffer(c.feedback, 0u32, staging, off.to_u32(), fb_sz.to_u32())
+    off += fb_sz
+    e.copy_buffer_to_buffer(draws, 0u32, staging, off.to_u32(), cmd_sz.to_u32())
+    off += cmd_sz
+    e.copy_buffer_to_buffer(c.status, 0u32, staging, off.to_u32(), st_sz.to_u32())
+    off += st_sz
+    e.copy_buffer_to_buffer(c.grants, 0u32, staging, off.to_u32(), gr_sz.to_u32())
+    e.request_readback(CUT_AUDIT_READBACK, staging, 0u32, total.to_u32())
+    let _ = k.submit(e) catch {
+        err => {
+            k.release_buffer(.Geometry, staging)
+            return .Err("cluster snapshot submit failed: ${err}")
+        }
+    }
+    .Ok(CutSnapshotBatch {
+        readback_id: CUT_AUDIT_READBACK
+        byte_len: total
+        feedback_bytes: fb_sz
+        commands_bytes: cmd_sz
+        status_bytes: st_sz
+        grants_bytes: gr_sz
+        staging
+    })
+}
+
+/// Decoded GPU cut buffers from the last submitted indirect draw.
+pub struct CutSnapshot {
+    pub feedback: Vec<u32>
+    pub commands: Vec<u32>
+    pub decisions: Vec<u32>
+    pub grants: Vec<u32>
+}
+
+priv fn decode_u32_words(bytes: [u8], start: u64, len: u64) -> Vec<u32> {
+    let n = len / 4u64
+    let out = Vec.with_capacity<u32>(n)
+    for i in 0u64..n { out.push(std.bytes.load_u32_le(bytes, start + i * 4u64)) }
+    out
+}
+
+/// Decodes raw readback bytes matching `batch` into a `CutSnapshot`.
+pub fn CutSnapshot.decode(batch: CutSnapshotBatch, bytes: [u8]) -> Result<CutSnapshot, str> {
+    if bytes.len() < batch.byte_len {
+        return .Err("cluster snapshot readback truncated: got ${bytes.len()} bytes, expected ${batch.byte_len}")
+    }
+    let o0 = 0u64
+    let o1 = o0 + batch.feedback_bytes
+    let o2 = o1 + batch.commands_bytes
+    let o3 = o2 + batch.status_bytes
+    .Ok(CutSnapshot {
+        feedback: decode_u32_words(bytes, o0, batch.feedback_bytes)
+        commands: decode_u32_words(bytes, o1, batch.commands_bytes)
+        decisions: decode_u32_words(bytes, o2, batch.status_bytes)
+        grants: decode_u32_words(bytes, o3, batch.grants_bytes)
+    })
+}
+
+/// CPU-side description of one submitted cut for `CutSnapshot.check`.
+pub struct CutAuditPlan {
+    pub records: Vec<CutRecord>
+    pub elements: Vec<CutElement>
+    pub committed: Vec<[u32; 2]>
+    pub committed_extent: Vec<u32>
+    pub output: u64
+    pub places: u64
+    pub front: u32
+}
+
+/// Effective classification reason for a node (`0..=8`), accounting for inactive placements and
+/// unvisited descendants (`cluster_audit.rs::reason`).
+@inline
+pub fn cut_audit_reason(flags: u32, raw_reason: u32, active_placement: bool) -> u32 {
+    if (flags & CUT_ACTIVE) == 0u32 {
+        if active_placement { 7u32 } else { 8u32 }
+    } else {
+        raw_reason
+    }
+}
+
+/// Destination offset of a node's compacted indices within its placement (`cluster_audit.rs::destination`).
+@inline
+pub fn cut_audit_destination(decisions: [u32], places: u64, node: u64) -> u32 {
+    let blk_at = cut_state_row(places, node) * 4u64 + 3u64
+    let nd_at = node * 4u64 + 3u64
+    let blk = if blk_at < decisions.len() { decisions[blk_at] } else { 0u32 }
+    let own = if nd_at < decisions.len() { decisions[nd_at] } else { 0u32 }
+    blk + own
+}
+
+/// Per-page aggregate statistics from a real GPU cut snapshot.
+@derive(Copy, Eq, Show)
+pub struct CutAuditPageStats {
+    pub page: u32
+    pub nodes: u32
+    pub selected: u32
+    pub substitutions: u32
+    pub key: u32
+    pub resident: bool
+}
+
+/// Per-node diagnostic record matching `origin/main:crates/render/src/cluster_audit.rs::cluster_summary`.
+pub struct CutAuditRow {
+    pub node: u64
+    pub parent: Option<u32>
+    pub level: u32
+    pub command: u32
+    pub tag: u32
+    pub slot: u32
+    pub piece: u32
+    pub instance: Option<u32>
+    pub page: u32
+    pub first_index: u32
+    pub indices: u32
+    pub support_first: Option<u32>
+    pub support_indices: u32
+    pub drawn_indices: u32
+    pub floor: Option<str>
+    pub software: bool
+    pub foliage_dense: bool
+    pub detail: Option<u32>
+    pub resident: bool
+    pub selected: bool
+    pub destination: Option<u32>
+    pub projected_error: f32
+    pub error: f32
+    pub bounds_min: [f32; 3]
+    pub bounds_max: [f32; 3]
+    pub reason: str
+}
+
+/// Full audited summary for one clustered domain (`models` / `visual`).
+pub struct CutAuditSummary {
+    pub valid: bool
+    pub error: Option<str>
+    pub selected: u64
+    pub support_indices: u32
+    pub counts: Option<CutCounts>
+    pub total_nodes: u64
+    pub rows: Vec<CutAuditRow>
+    pub pages: Vec<CutAuditPageStats>
+}
+
+@derive(Copy, Eq, Show)
+priv struct AuditSpan {
+    offset: u32
+    element: u64
+    count: u32
+}
+
+/// Validates GPU cut decisions, indirect commands, grants, page addresses, and feedback counters
+/// (`origin/main:crates/render/src/cluster_audit.rs::Snapshot::check`).
+pub fn CutSnapshot.check_parts(
+    s: CutSnapshot,
+    records: [CutRecord],
+    elements: [CutElement],
+    committed: [[u32; 2]],
+    committed_extent: [u32],
+    output: u64,
+    places: u64,
+    front: u32,
+) -> Result<u64, str> {
+    if s.feedback.len() < CUT_FIELDS { return .Err("Missing cluster feedback header") }
+    let grant_words = CUT_GRANT / 4u64
+    let n_elem = elements.len()
+    if s.grants.len() < n_elem * grant_words { return .Err("Missing output grants") }
+    if s.commands.len() < n_elem * 5u64 { return .Err("Missing indirect commands") }
+
+    // 1. Live pages must never share index storage.
+    let live: Vec<(u32, u32, u64)> = []
+    for p in 1u64..committed.len() {
+        if committed[p][1u64] != 0u32 {
+            let ext = if p < committed_extent.len() { committed_extent[p] } else { 0u32 }
+            live.push((committed[p][0u64], ext, p))
+        }
+    }
+    live.sort_by(|a: (u32, u32, u64), b: (u32, u32, u64)| {
+        if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) }
+    })
+    for i in 1u64..live.len() {
+        let prev = live[i - 1u64]
+        let cur = live[i]
+        if prev.0.to_u64() + prev.1.to_u64() > cur.0.to_u64() {
+            return .Err("Pages ${prev.2} and ${cur.2} share index storage")
+        }
+    }
+
+    let spans = Vec.filled<u32>(n_elem, 0u32)
+    let sw_spans = Vec.filled<u32>(n_elem, 0u32)
+    let result: Vec<AuditSpan> = []
+    let (sw_clusters, sw_indices, hw_clusters) = (0u32, 0u32, 0u32)
+    let counts: [u32; 8] = [0u32; 8]
+
+    let whole = |j: u64| -> bool {
+        (s.grants[j * grant_words + 3u64] & (CUT_APEX | CUT_SHED)) == 0u32
+    }
+
+    // 2. Validate every node decision against records, page residency, and grants.
+    let n_nodes = std.num.min(records.len(), s.decisions.len() / 4u64)
+    for i in 0u64..n_nodes {
+        let node = records[i]
+        if node.mesh[2u64] == 0u32 { continue }
+        let parent = node.tree[0u64]
+        let index = node.tree[1u64].to_u64()
+        let packed = node.tree[3u64]
+        if index >= n_elem { return .Err("Cluster at row ${i} names invalid placement ${index}") }
+        let draw: view CutElement = elements[index]
+        let c0 = s.decisions[i * 4u64]
+        let c2 = s.decisions[i * 4u64 + 2u64]
+        let why = cut_audit_reason(c0, c2, draw.instance.is_some())
+        if (why == 8u32) != draw.instance.is_none() {
+            return .Err("Cluster at row ${i} does not follow its placement")
+        }
+        if why == 8u32 { continue }
+        if why == 0u32 || why > 8u32 {
+            return .Err("Invalid cluster reason ${why} at row ${i}")
+        }
+        if (c0 & CUT_ACTIVE) != 0u32 { counts[why.to_u64()] += 1u32 }
+
+        let reachable = parent == CUT_NOTHING || (parent.to_u64() * 4u64 + 2u64 < s.decisions.len() && s.decisions[parent.to_u64() * 4u64 + 2u64] == 4u32)
+        if reachable == (why == 7u32) {
+            return .Err("Uncovered or duplicate branch at row ${i}")
+        }
+        let page = node.mesh[0u64].to_u64()
+        let first_in = node.mesh[1u64]
+        let n = node.mesh[2u64]
+        let detail = node.mesh[3u64].to_u64()
+        let resolved = detail != 0u64 && detail < committed.len() && committed[detail][1u64] != 0u32
+        let invalid_state = (why == 4u32 && !resolved)
+            || (why == 2u32 && (detail == 0u64 || resolved))
+            || (why >= 1u32 && why <= 3u32 && ((why == 3u32) != (detail == 0u64)))
+        if invalid_state {
+            return .Err("Invalid refinement state at row ${i}")
+        }
+        if why > 3u32 { continue }
+        let address = if page < committed.len() { committed[page] } else { [0u32, 0u32] }
+        let absent = address[1u64] == 0u32
+        if absent && (parent != CUT_NOTHING || whole(index)) {
+            return .Err("Selected missing page ${page}")
+        }
+        let ext = if page < committed_extent.len() { committed_extent[page] } else { 0u32 }
+        if !absent && first_in.to_u64() + n.to_u64() > ext.to_u64() {
+            return .Err("Span at row ${i} leaves page ${page}'s allocation")
+        }
+        let base = s.grants[index * grant_words + 2u64]
+        let sw = (c0 & CUT_SW_RASTER) != 0u32 && (why == 1u32 || why == 3u32)
+        if sw {
+            sw_spans[index] += n
+            if whole(index) {
+                sw_clusters += 1u32
+                sw_indices += n
+            }
+        } else {
+            spans[index] += n
+            let dest = base + cut_audit_destination(s.decisions.view_of(), places, i)
+            if whole(index) {
+                hw_clusters += 1u32
+                result.push(AuditSpan { offset: dest, element: index, count: n })
+            }
+            let sup = packed >> 8u32
+            if why == 2u32 && sup != 0u32 {
+                spans[index] += sup
+                if whole(index) {
+                    result.push(AuditSpan { offset: dest + n, element: index, count: sup })
+                }
+            }
+        }
+    }
+
+    // 3. Validate per-element grants and indirect draw arguments.
+    let edge = s.feedback[19u64]
+    let (next, drawn, apexes, shed, kept_indices) = (0u32, 0u32, 0u32, 0u32, 0u32)
+    let demand = 0u32
+    for j in 0u64..n_elem {
+        let draw: view CutElement = elements[j]
+        let gb = j * grant_words
+        let wanted = s.grants[gb]
+        let least = s.grants[gb + 1u64]
+        let first = s.grants[gb + 2u64]
+        let mode = s.grants[gb + 3u64]
+        let sw_grant = s.grants[gb + 7u64]
+        demand += wanted
+        let cb = j * 5u64
+        let args = [s.commands[cb], s.commands[cb + 1u64], s.commands[cb + 2u64], s.commands[cb + 3u64], s.commands[cb + 4u64]]
+        let total_span = spans[j] + sw_spans[j]
+        let is_apex = (mode & CUT_APEX) != 0u32 && total_span > 0u32
+        let lvl_idx = ((mode >> 13u32) & 7u32).to_u64()
+        let has_level = (mode & CUT_APEX) != 0u32 && lvl_idx < draw.apex.len()
+        let shedding = (mode & CUT_SHED) != 0u32
+        let full_count = draw.floor[1u64]
+        if has_level {
+            let ap = draw.apex[lvl_idx]
+            let ap_page = ap[0u64].to_u64()
+            let ap_addr = if ap_page < committed.len() { committed[ap_page] } else { [0u32, 0u32] }
+            let ap_ext = if ap_page < committed_extent.len() { committed_extent[ap_page] } else { 0u32 }
+            if ap_addr[1u64] == 0u32 || (ap_page != 0u64 && ap[2u64] > ap_ext) {
+                return .Err("Level of command ${j} drawn without its page ${ap_page}")
+            }
+            full_count = ap[2u64]
+        }
+        let floor_n = draw.floor[1u64]
+        let (exp_w, exp_l, exp_sw) = if is_apex {
+            (full_count, std.num.min(full_count, floor_n), 0u32)
+        } else if total_span == 0u32 {
+            (0u32, 0u32, 0u32)
+        } else {
+            (total_span, std.num.min(total_span, floor_n), sw_spans[j])
+        }
+        let bucket = (mode >> 8u32) & 31u32
+        let count = if shedding { least } else { std.u32.saturating_sub(wanted, sw_grant) }
+        let stands = (mode & CUT_KEPT) != 0u32
+        let start = if stands { args[2u64] } else { front + first }
+        let honest = if shedding && !is_apex {
+            total_span > 0u32 && least == floor_n && wanted >= total_span && wanted <= draw.capacity
+        } else {
+            wanted == exp_w && least == exp_l && sw_grant == exp_sw
+        }
+        let bad_args = total_span > draw.capacity
+            || !honest
+            || ((mode & CUT_APEX) != 0u32 && (!has_level || total_span == 0u32))
+            || (shedding && (least >= wanted || bucket < edge))
+            || (edge < 32u32 && bucket > edge && least < wanted && !shedding)
+            || first != next
+            || args != [count, 1u32, start, 0u32, 0u32]
+            || (stands && (shedding || (mode & CUT_APEX) == 0u32 || start + count > front))
+        if bad_args {
+            return .Err("Invalid indirect arguments at command ${j}")
+        }
+        if !whole(j) && count > 0u32 {
+            if draw.instance.is_none() { return .Err("Floor drawn for an inactive cluster") }
+            if stands { kept_indices += count } else { result.push(AuditSpan { offset: first, element: j, count }) }
+            if is_apex && !shedding { apexes += 1u32 }
+            if shedding { shed += 1u32 }
+            hw_clusters += 1u32
+        }
+        if !stands { next += count }
+        if count > 0u32 { drawn += 1u32 }
+    }
+
+    // 4. Verify compacted spans pack contiguously without gaps or overlaps.
+    result.sort_by(|a: AuditSpan, b: AuditSpan| a.offset.cmp(b.offset))
+    let ends = [s.grants[j * grant_words + 2u64] for j in 0u64..n_elem]
+    for i in 0u64..result.len() {
+        let sp = result[i]
+        if ends[sp.element] != sp.offset {
+            return .Err("Gap or overlap in indirect draw ${sp.element}")
+        }
+        ends[sp.element] += sp.count
+    }
+
+    // 5. Verify shared output capacity and feedback counters agree.
+    if (next + sw_indices).to_u64() > output || (shed > 0u32 && s.feedback[18u64].to_u64() <= output) || s.feedback[18u64] < demand {
+        return .Err("Cluster output grants exceed or misuse the shared output")
+    }
+    let mismatch = s.feedback[7u64] != 0u32
+        || s.feedback[10u64] != next + kept_indices
+        || s.feedback[0u64] != counts[1u64] + counts[2u64] + counts[3u64]
+        || s.feedback[13u64] != drawn
+        || s.feedback[16u64] != apexes
+        || s.feedback[17u64] != shed
+        || s.feedback[2u64] != counts[2u64]
+        || s.feedback[12u64] != counts[3u64]
+        || s.feedback[1u64] != counts[4u64]
+        || s.feedback[3u64] != counts[5u64]
+        || s.feedback[4u64] != counts[6u64]
+        || s.feedback[5u64] != counts[7u64]
+        || s.feedback[20u64] != sw_clusters
+        || s.feedback[21u64] != sw_indices
+        || s.feedback[22u64] != hw_clusters
+    if mismatch {
+        return .Err("Indirect command counts disagree with cluster decisions")
+    }
+    .Ok(s.feedback[0u64].to_u64())
+}
+
+pub fn CutSnapshot.check_plan(s: CutSnapshot, plan: CutAuditPlan) -> Result<u64, str> {
+    s.check_parts(
+        plan.records.view_of(), plan.elements.view_of(), plan.committed.view_of(),
+        plan.committed_extent.view_of(), plan.output, plan.places, plan.front,
+    )
+}
+
+/// Validates a live GPU `CutSnapshot` against `c` and its `records`.
+pub fn CutSnapshot.validate(s: CutSnapshot, c: Cuts, records: [CutRecord]) -> Result<u64, str> {
+    s.check_parts(
+        records, c.elements.view_of(), c.committed.view_of(), c.committed_extent.view_of(),
+        c.cap, c.places(), c.front().to_u32(),
+    )
+}
+
+/// Builds a 1:1 `origin/main` `cluster_summary` from a real GPU `CutSnapshot` for `c`.
+pub fn CutSnapshot.summarize(s: CutSnapshot, c: Cuts, records: [CutRecord], start: u64, limit: u64) -> CutAuditSummary {
+    let check_res = s.validate(c, records)
+    let (valid, error, selected): (bool, Option<str>, u64) = match check_res {
+        .Ok(sel) => (true, .None, sel)
+        .Err(msg) => (false, .Some(msg), if s.feedback.len() > 0u64 { s.feedback[0u64].to_u64() } else { 0u64 })
+    }
+    let grant_words = CUT_GRANT / 4u64
+    let places = c.places()
+    let n_nodes = std.num.min(records.len(), s.decisions.len() / 4u64)
+    let support_total = 0u32
+    let total_nodes = 0u64
+    let rows = Vec.new<CutAuditRow>()
+    // Per-page [nodes, selected, substitutions] indexed by page id.
+    let n_pages = c.committed.len()
+    let p_nodes = Vec.filled<u32>(n_pages, 0u32)
+    let p_sel = Vec.filled<u32>(n_pages, 0u32)
+    let p_subs = Vec.filled<u32>(n_pages, 0u32)
+    let p_seen = Vec.filled<bool>(n_pages, false)
+
+    for i in 0u64..n_nodes {
+        let node = records[i]
+        if node.mesh[2u64] == 0u32 { continue }
+        let page = node.mesh[0u64]
+        let first_idx = node.mesh[1u64]
+        let indices = node.mesh[2u64]
+        let detail = node.mesh[3u64]
+        let parent = node.tree[0u64]
+        let command = node.tree[1u64]
+        let extra = node.tree[2u64]
+        let packed = node.tree[3u64]
+        let level = packed & 255u32
+        let support = packed >> 8u32
+        if command.to_u64() >= c.elements.len() { continue }
+        let item: view CutElement = c.elements[command.to_u64()]
+        let c0 = s.decisions[i * 4u64]
+        let c1 = s.decisions[i * 4u64 + 1u64]
+        let c2 = s.decisions[i * 4u64 + 2u64]
+        let why = cut_audit_reason(c0, c2, item.instance.is_some())
+        let active = why >= 1u32 && why <= 3u32
+        if why == 2u32 { support_total += support }
+
+        let gb = command.to_u64() * grant_words
+        let mode = if gb + 3u64 < s.grants.len() { s.grants[gb + 3u64] } else { 0u32 }
+        let floor_kind: Option<str> = if (mode & (CUT_APEX | CUT_SHED)) != 0u32 {
+            .Some(if (mode & CUT_SHED) == 0u32 { "apex" } else { "roots" })
+        } else {
+            .None
+        }
+        let drawn = match floor_kind {
+            .Some(_) => if i.to_u32() == item.nodes[0u64] {
+                let gidx = gb + (if (mode & CUT_SHED) != 0u32 { 1u64 } else { 0u64 })
+                if gidx < s.grants.len() { s.grants[gidx] } else { 0u32 }
+            } else { 0u32 }
+            .None => if active { indices + (if why == 2u32 { support } else { 0u32 }) } else { 0u32 }
+        }
+
+        if page.to_u64() < n_pages {
+            p_seen[page.to_u64()] = true
+            p_nodes[page.to_u64()] += 1u32
+            if active { p_sel[page.to_u64()] += 1u32 }
+        }
+        if why == 2u32 && detail.to_u64() < n_pages {
+            p_seen[detail.to_u64()] = true
+            p_subs[detail.to_u64()] += 1u32
+        }
+
+        let id = total_nodes
+        total_nodes += 1u64
+        if id < start || rows.len() >= limit { continue }
+        let reason_str = if why.to_u64() < 9u64 { CUT_REASON_NAMES[why.to_u64()] } else { "invalid" }
+        let is_res = page.to_u64() < n_pages && c.committed[page.to_u64()][1u64] != 0u32
+        let sw = floor_kind.is_none() && (c0 & CUT_SW_RASTER) != 0u32 && (why == 1u32 || why == 3u32)
+        rows.push(CutAuditRow {
+            node: i
+            parent: if parent != CUT_NOTHING { .Some(parent) } else { .None }
+            level
+            command
+            tag: item.tag
+            slot: item.slot
+            piece: item.piece
+            instance: item.instance
+            page
+            first_index: first_idx
+            indices
+            support_first: if support > 0u32 { .Some(extra) } else { .None }
+            support_indices: support
+            drawn_indices: drawn
+            floor: floor_kind
+            software: sw
+            foliage_dense: (c0 & CUT_FOLIAGE_DENSE) != 0u32
+            detail: if detail != 0u32 { .Some(detail) } else { .None }
+            resident: is_res
+            selected: active
+            destination: if active { .Some(cut_audit_destination(s.decisions.view_of(), places, i)) } else { .None }
+            projected_error: std.f32.from_bits(c1)
+            error: node.lower[3u64]
+            bounds_min: [node.lower[0u64], node.lower[1u64], node.lower[2u64]]
+            bounds_max: [node.upper[0u64], node.upper[1u64], node.upper[2u64]]
+            reason: reason_str
+        })
+    }
+
+    let pages = Vec.new<CutAuditPageStats>()
+    for pid in 0u64..n_pages {
+        if !p_seen[pid] { continue }
+        let key = if CUT_FIELDS + pid < s.feedback.len() { s.feedback[CUT_FIELDS + pid] } else { 0u32 }
+        pages.push(CutAuditPageStats {
+            page: pid.to_u32()
+            nodes: p_nodes[pid]
+            selected: p_sel[pid]
+            substitutions: p_subs[pid]
+            key
+            resident: c.committed[pid][1u64] != 0u32
+        })
+    }
+
+    CutAuditSummary {
+        valid
+        error
+        selected
+        support_indices: support_total
+        counts: cut_counts(s.feedback.view_of())
+        total_nodes
+        rows: move rows
+        pages: move pages
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests (1:1 parity with `origin/main:crates/render/src/cluster_audit.rs::tests`)
+// ---------------------------------------------------------------------------
+
+priv fn audit_test_plan() -> (CutAuditPlan, CutSnapshot) {
+    let mk = |mesh: [u32; 4], tree: [u32; 4]| CutRecord {
+        lower: [-1.0f32, -1.0f32, -1.0f32, 0.0f32]
+        upper: [1.0f32, 1.0f32, 1.0f32, 1.25f32]
+        mesh, tree
+    }
+    let records: Vec<CutRecord> = [
+        mk([0u32, 0u32, 3u32, 32u32], [CUT_NOTHING, 0u32, 0u32, 0u32])
+        mk([32u32, 0u32, 6u32, 0u32], [0u32, 0u32, 0u32, 1u32])
+        mk([32u32, 6u32, 6u32, 0u32], [0u32, 0u32, 0u32, 1u32])
+    ]
+    let elements: Vec<CutElement> = [CutElement {
+        tag: 2000u32, slot: 0u32, piece: 0u32, capacity: 12u32, floor: [0u32, 3u32]
+        apex: [], nodes: [0u32, 3u32], instance: .Some(0u32), style: CutStyle {}, skinned: false, roots: 1u32
+    }]
+    let committed = Vec.filled<[u32; 2]>(34u64, [0u32, 0u32])
+    committed[0u64] = [0u32, 1u32]
+    committed[32u64] = [100u32, 1u32]
+    let extent = Vec.filled<u32>(34u64, 0u32)
+    extent[0u64] = CUT_NOTHING
+    extent[32u64] = 12u32
+    let feedback = Vec.filled<u32>(CUT_FIELDS + 2u64 * 34u64, 0u32)
+    feedback[0u64] = 2u32
+    feedback[1u64] = 1u32
+    feedback[10u64] = 12u32
+    feedback[12u64] = 2u32
+    feedback[13u64] = 1u32
+    feedback[18u64] = 12u32
+    feedback[19u64] = 32u32
+    feedback[22u64] = 2u32
+    let snap = CutSnapshot {
+        feedback: move feedback
+        commands: [12u32, 1u32, 0u32, 0u32, 0u32]
+        decisions: [
+            CUT_ACTIVE, 0u32, 4u32, 0u32
+            CUT_ACTIVE, 0u32, 3u32, 0u32
+            CUT_ACTIVE, 0u32, 3u32, 6u32
+            1u32, 12u32, 0u32, 0u32
+        ]
+        grants: [12u32, 3u32, 0u32, 5u32 << 8u32, 0u32, 0u32, 0u32, 0u32]
+    }
+    let plan = CutAuditPlan {
+        records: move records, elements: move elements, committed: move committed, committed_extent: move extent
+        output: 12u64, places: 3u64, front: 0u32
+    }
+    (move plan, move snap)
+}
+
+test "cut_audit: rejects evicted, aliased, or shrunken pages" {
+    let (plan, snap) = audit_test_plan()
+    assert snap.check_plan(plan) == .Ok(2u64)
+
+    let (p2, s2) = audit_test_plan()
+    p2.committed[32u64] = [0u32, 0u32]
+    assert match s2.check_plan(p2) { .Err(e) => std.text.contains(e, "refinement state"), .Ok(_) => false }
+
+    let (p3, s3) = audit_test_plan()
+    p3.committed[33u64] = [104u32, 1u32]
+    p3.committed_extent[33u64] = 9u32
+    assert match s3.check_plan(p3) { .Err(e) => std.text.contains(e, "share index storage"), .Ok(_) => false }
+
+    let (p4, s4) = audit_test_plan()
+    p4.committed[33u64] = [112u32, 1u32]
+    p4.committed_extent[33u64] = 9u32
+    assert s4.check_plan(p4) == .Ok(2u64)
+
+    let (p5, s5) = audit_test_plan()
+    p5.committed_extent[32u64] = 6u32
+    assert match s5.check_plan(p5) { .Err(e) => std.text.contains(e, "allocation"), .Ok(_) => false }
+}
+
+test "cut_audit: accepts shed floor and counts fallback support indices" {
+    let (plan, snap) = audit_test_plan()
+    plan.output = 8u64
+    snap.grants = [12u32, 3u32, 0u32, (5u32 << 8u32) | CUT_SHED, 0u32, 0u32, 0u32, 0u32]
+    snap.commands = [3u32, 1u32, 0u32, 0u32, 0u32]
+    snap.feedback[10u64] = 3u32
+    snap.feedback[17u64] = 1u32
+    snap.feedback[19u64] = 0u32
+    snap.feedback[22u64] = 1u32
+    assert snap.check_plan(plan) == .Ok(2u64)
+
+    // Fallback root (reason == 2) with 6 support indices on missing detail page 32.
+    let (p_sub, s_sub) = audit_test_plan()
+    p_sub.records[0u64].tree[2u64] = 50u32
+    p_sub.records[0u64].tree[3u64] = 0u32 | (6u32 << 8u32)
+    p_sub.committed[32u64] = [0u32, 0u32]
+    p_sub.committed_extent[32u64] = 0u32
+    s_sub.decisions = [
+        CUT_ACTIVE, 0u32, 2u32, 0u32
+        0u32, 0u32, 7u32, 0u32
+        0u32, 0u32, 7u32, 0u32
+        1u32, 9u32, 0u32, 0u32
+    ]
+    s_sub.grants = [9u32, 3u32, 0u32, 5u32 << 8u32, 0u32, 0u32, 0u32, 0u32]
+    s_sub.commands = [9u32, 1u32, 0u32, 0u32, 0u32]
+    s_sub.feedback[0u64] = 1u32
+    s_sub.feedback[1u64] = 0u32
+    s_sub.feedback[2u64] = 1u32
+    s_sub.feedback[10u64] = 9u32
+    s_sub.feedback[12u64] = 0u32
+    s_sub.feedback[18u64] = 9u32
+    s_sub.feedback[22u64] = 1u32
+    assert s_sub.check_plan(p_sub) == .Ok(1u64)
+}
+
+test "cut_audit: mixed-cut snapshot validates level 0 fallback alongside level 1 leaves" {
+    // Two roots: root 0 refines into two level-1 leaves on resident page 32;
+    // root 1 falls back at level 0 because its child page 33 is missing.
+    let mk = |mesh: [u32; 4], tree: [u32; 4]| CutRecord {
+        lower: [-1.0f32, -1.0f32, -1.0f32, 0.0f32]
+        upper: [1.0f32, 1.0f32, 1.0f32, 1.25f32]
+        mesh, tree
+    }
+    let records: Vec<CutRecord> = [
+        mk([0u32, 0u32, 3u32, 32u32], [CUT_NOTHING, 0u32, 0u32, 0u32])
+        mk([0u32, 3u32, 3u32, 33u32], [CUT_NOTHING, 0u32, 0u32, 0u32])
+        mk([32u32, 0u32, 6u32, 0u32], [0u32, 0u32, 0u32, 1u32])
+        mk([32u32, 6u32, 6u32, 0u32], [0u32, 0u32, 0u32, 1u32])
+        mk([33u32, 0u32, 6u32, 0u32], [1u32, 0u32, 0u32, 1u32])
+    ]
+    let elements: Vec<CutElement> = [CutElement {
+        tag: 2000u32, slot: 0u32, piece: 0u32, capacity: 18u32, floor: [0u32, 6u32]
+        apex: [], nodes: [0u32, 5u32], instance: .Some(0u32), style: CutStyle {}, skinned: false, roots: 2u32
+    }]
+    let committed = Vec.filled<[u32; 2]>(35u64, [0u32, 0u32])
+    committed[0u64] = [0u32, 1u32]
+    committed[32u64] = [100u32, 1u32]
+    let extent = Vec.filled<u32>(35u64, 0u32)
+    extent[0u64] = CUT_NOTHING
+    extent[32u64] = 12u32
+    let feedback = Vec.filled<u32>(CUT_FIELDS + 2u64 * 35u64, 0u32)
+    feedback[0u64] = 3u32
+    feedback[1u64] = 1u32
+    feedback[2u64] = 1u32
+    feedback[10u64] = 15u32
+    feedback[12u64] = 2u32
+    feedback[13u64] = 1u32
+    feedback[14u64] = 1u32
+    feedback[15u64] = (1u32 << 0u32) | (1u32 << 1u32)
+    feedback[18u64] = 15u32
+    feedback[19u64] = 32u32
+    feedback[22u64] = 3u32
+    let snap = CutSnapshot {
+        feedback: move feedback
+        commands: [15u32, 1u32, 0u32, 0u32, 0u32]
+        decisions: [
+            CUT_ACTIVE, 0u32, 4u32, 0u32
+            CUT_ACTIVE, 0u32, 2u32, 0u32
+            CUT_ACTIVE, 0u32, 3u32, 3u32
+            CUT_ACTIVE, 0u32, 3u32, 9u32
+            0u32, 0u32, 7u32, 0u32
+            1u32, 15u32, 0u32, 0u32
+        ]
+        grants: [15u32, 6u32, 0u32, 5u32 << 8u32, 0u32, 0u32, 0u32, 0u32]
+    }
+    let plan = CutAuditPlan {
+        records: move records, elements: move elements, committed: move committed, committed_extent: move extent
+        output: 18u64, places: 5u64, front: 0u32
+    }
+    assert snap.check_plan(plan) == .Ok(3u64)
+    let .Some(counts) = cut_counts(snap.feedback.view_of()) else { assert false; return }
+    assert counts.refined == 1u32 && counts.substitutions == 1u32 && counts.levels == 3u32
+}

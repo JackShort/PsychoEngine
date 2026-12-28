@@ -1,0 +1,331 @@
+/// A replay's planar clearance and 3D profile queries share the world's own
+/// geometry. The strokes and the tables describe exactly the same samples.
+namespace pe_render
+
+priv const GRID_LIMITS: str = "navigation needs XZ centre, 2–100 samples per axis, size 0.1–120 m, radius 0–5 m and path endpoints within ±52 m"
+
+priv fn nav_pair(v: std.json.Value, lo: f32, hi: f32) -> Result<[f32; 2], str> {
+    let .List { items } = v else { return .Err(GRID_LIMITS) }
+    if items.len() != 2u64 { return .Err(GRID_LIMITS) }
+    let pair = [0.0f32, 0.0f32]
+    for i in 0u64..2u64 {
+        let .Some(n) = items[i].as_f64() else { return .Err(GRID_LIMITS) }
+        let f = n.to_f32()
+        if !std.f32.is_finite(f) || f < lo || f > hi { return .Err(GRID_LIMITS) }
+        pair[i] = f
+    }
+    .Ok(pair)
+}
+
+priv fn nav_point(t: world.Terrain, p: pe_walk.PlanarPos) -> pe_math.Vec3 {
+    let xy = p.xy()
+    let a = t.position(xy[0u64], xy[1u64])
+    pe_math.Vec3.new(a.x, a.y + 0.04f32, a.z)
+}
+
+priv fn nav_write_pair(mut w: std.json.Writer, key: str, v: [f32; 2]) {
+    w.key(key)
+    w.begin_array()
+    w.f64(v[0u64].to_f64())
+    w.f64(v[1u64].to_f64())
+    w.end_array()
+}
+
+priv fn nav_write_point(mut w: std.json.Writer, p: pe_math.Vec3) {
+    w.begin_array()
+    w.f64(p.x.to_f64())
+    w.f64(p.y.to_f64())
+    w.f64(p.z.to_f64())
+    w.end_array()
+}
+
+priv fn nav_rows(mut w: std.json.Writer, rows: [str]) {
+    w.key("walkableRows")
+    w.begin_array()
+    for row in rows { w.str(row) }
+    w.end_array()
+}
+
+pub fn DiagnosticSketch.add_navigation(
+    mut sketch: DiagnosticSketch, project: world.Project, physics: world.Physics,
+    walk: world.WalkGround, t: world.Terrain, eye: pe_math.Vec3, q: std.json.Value
+) -> Result<str, str> {
+    if !sketch.needs("navigation") { return .Ok("null") }
+    if !(q is .Null) && !q.is_object() { return .Err("navigation must be an object") }
+    if q.get_view("profile") is .Some(profile) {
+        let .Some(name) = profile.as_str() else { return .Err("navigation profile must be a name") }
+        return sketch.add_profile_navigation(walk, physics, t, q, name)
+    }
+    if q is .Object { keys, .. } {
+        for key_index in 0u64..keys.len() {
+            let field = keys[key_index]
+            if field != "center" && field != "size" && field != "samples" && field != "radius" && field != "path" {
+                return .Err("unknown navigation field ${field}")
+            }
+        }
+    }
+    let center = [eye.x, eye.z]
+    let size = [12.0f32, 12.0f32]
+    let samples = [25.0f32, 25.0f32]
+    let radius = 0.35f32
+    let path: Option<[[f32; 2]; 2]> = .None
+    if q.get_view("center") is .Some(v) && !(v is .Null) { center = nav_pair(v, -4096.0f32, 4096.0f32)? }
+    if q.get_view("size") is .Some(v) { size = nav_pair(v, 0.1f32, 120.0f32)? }
+    if q.get_view("samples") is .Some(v) { samples = nav_pair(v, 2.0f32, 100.0f32)? }
+    if q.get_view("radius") is .Some(v) {
+        let .Some(n) = v.as_f64() else { return .Err(GRID_LIMITS) }
+        radius = n.to_f32()
+    }
+    if q.get_view("path") is .Some(v) && !(v is .Null) {
+        let .List { items } = v else { return .Err(GRID_LIMITS) }
+        if items.len() != 2u64 { return .Err(GRID_LIMITS) }
+        let a = nav_pair(items[0u64], -52.0f32, 52.0f32)?
+        let b = nav_pair(items[1u64], -52.0f32, 52.0f32)?
+        path = .Some([a, b])
+    }
+    let w = samples[0u64].to_u64()
+    let h = samples[1u64].to_u64()
+    if w.to_f32() != samples[0u64] || h.to_f32() != samples[1u64] || !std.f32.is_finite(radius)
+        || radius < 0.0f32 || radius > 5.0f32 || std.f32.abs(center[0u64]) > 4096.0f32 || std.f32.abs(center[1u64]) > 4096.0f32 {
+        return .Err(GRID_LIMITS)
+    }
+    if t.form is .Void { return .Ok("{\"available\":false,\"reason\":\"This scene has no terrain navigation surface\"}") }
+    let nav = project.planar_navigation(t)
+    let clearance = std.f32.round(radius * 100.0f32).to_i32()
+    let cells = Vec.with_capacity<(pe_math.Vec3, pe_walk.PlanarPos, bool)>(w * h)
+    let rows = Vec.with_capacity<str>(h)
+    let walkable = 0u64
+    let blocked = 0u64
+    let outside = 0u64
+    let links = 0u64
+    for j in 0u64..h {
+        let row = std.bytes.Bytes.with_capacity(w)
+        for i in 0u64..w {
+            let p = pe_walk.PlanarPos.metres(
+                center[0u64] + (i.to_f32() / (w - 1u64).to_f32() - 0.5f32) * size[0u64],
+                center[1u64] + (j.to_f32() / (h - 1u64).to_f32() - 0.5f32) * size[1u64],
+            )
+            let v = nav_point(t, p)
+            let allowed = p.inside() && nav.valid(p, clearance)
+            if !p.inside() {
+                outside += 1u64
+                row.push_byte(45u8)
+            } else if allowed {
+                walkable += 1u64
+                row.push_byte(49u8)
+                for skip in [if i > 0u64 { 1u64 } else { 0u64 }, if j > 0u64 { w } else { 0u64 }] {
+                    if skip == 0u64 { continue }
+                    let (other, b, ok) = cells[cells.len() - skip]
+                    if ok && nav.clear(p, b, clearance) {
+                        links += 1u64
+                        sketch.line("navigation", v, other, 0x29c995u32, 0.73f32)
+                    }
+                }
+            } else {
+                blocked += 1u64
+                row.push_byte(48u8)
+            }
+            let rgb = if !p.inside() { 0x919cafu32 } else if allowed { 0x5de9a4u32 } else { 0xff5635u32 }
+            sketch.line("navigation", v, v, rgb, if allowed { 1.4f32 } else { 2.3f32 })
+            cells.push((v, p, allowed))
+        }
+        rows.push(std.text.from_utf8_lossy(row.view_of()))
+    }
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_bool("available", true)
+    out.field_str("source", "Navigation.valid and Navigation.clear")
+    out.field_f64("radius", (clearance.to_f32() * 0.01f32).to_f64())
+    nav_write_pair(mut out, "samples", samples)
+    nav_write_pair(mut out, "center", center)
+    nav_write_pair(mut out, "size", size)
+    out.field_u64("walkable", walkable)
+    out.field_u64("blocked", blocked)
+    out.field_u64("outside", outside)
+    out.field_u64("links", links)
+    nav_rows(mut out, rows.view_of())
+    out.key("path")
+    if path is .Some(ab) {
+        let a = ab[0u64]
+        let b = ab[1u64]
+        let from_p = pe_walk.PlanarPos.metres(a[0u64], a[1u64])
+        let to_p = pe_walk.PlanarPos.metres(b[0u64], b[1u64])
+        let points = nav.path(from_p, to_p, clearance)
+        out.begin_object()
+        nav_write_pair(mut out, "from", a)
+        nav_write_pair(mut out, "to", b)
+        out.field_bool("reachable", points is .Some(_))
+        out.key("points")
+        out.begin_array()
+        let prev = nav_point(t, from_p)
+        nav_write_point(mut out, prev)
+        if points is .Some(route) {
+            for p in route {
+                let next = nav_point(t, p)
+                nav_write_point(mut out, next)
+                sketch.line("navigation", prev, next, 0xffd45du32, 2.4f32)
+                prev = next
+            }
+        }
+        out.end_array()
+        out.end_object()
+    } else { out.null() }
+    out.end_object()
+    .Ok(out.finish())
+}
+
+
+priv fn nav_profile_point(q: std.json.Value, key: str) -> Result<Option<[f32; 3]>, str> {
+    let .Some(v) = q.get_view(key) else { return .Ok(.None) }
+    if v is .Null { return .Ok(.None) }
+    let .List { items } = v else { return .Err("navigation ${key} must be [x,y,z]") }
+    if items.len() != 3u64 { return .Err("navigation ${key} must be [x,y,z]") }
+    let p = [0.0f32, 0.0f32, 0.0f32]
+    for i in 0u64..3u64 {
+        let .Some(n) = items[i].as_f64() else { return .Err("navigation ${key} must be [x,y,z]") }
+        p[i] = n.to_f32()
+        if !std.f32.is_finite(p[i]) { return .Err("navigation ${key} needs finite coordinates") }
+    }
+    .Ok(.Some(p))
+}
+
+priv fn nav_mark(mut sketch: DiagnosticSketch, mark: pe_walk.OverlayMark, a: [f32; 3], b: [f32; 3]) {
+    let (color, width, lift) = match mark {
+        .Clear => (0x5de9a4u32, 1.1f32, 0.04f32)
+        .Blocked => (0xff5635u32, 2.8f32, 0.06f32)
+        .Edge => (0x29c995u32, 0.91f32, 0.04f32)
+        .Portal => (0x62dcffu32, 1.25f32, 0.05f32)
+        .Link => (0xd79cffu32, 1.95f32, 0.07f32)
+        .Closed => (0xff5635u32, 2.2f32, 0.07f32)
+        .Path => (0xffd45du32, 2.65f32, 0.09f32)
+    }
+    let u = pe_math.Vec3.new(a[0u64], a[1u64] + lift, a[2u64])
+    let v = pe_math.Vec3.new(b[0u64], b[1u64] + lift, b[2u64])
+    sketch.line("navigation", u, v, color, width)
+}
+
+priv fn DiagnosticSketch.add_profile_navigation(
+    mut sketch: DiagnosticSketch, walk: world.WalkGround, physics: world.Physics,
+    terrain: world.Terrain, q: std.json.Value, name: str
+) -> Result<str, str> {
+    let .Some(mesh) = walk.mesh() else {
+        return .Ok("{\"available\":false,\"reason\":\"No navigation surfaces on the active level\"}")
+    }
+    let actor: Option<str> = .None
+    let budget: Option<u64> = .None
+    let ceiling: Option<f32> = .None
+    if q is .Object { keys, .. } {
+        for key_index in 0u64..keys.len() {
+            let field = keys[key_index]
+            if field != "profile" && field != "actor" && field != "budget" && field != "to" && field != "from" && field != "ceiling" {
+                return .Err("unknown navigation field ${field}")
+            }
+        }
+    }
+    if q.get_view("actor") is .Some(v) && !(v is .Null) {
+        let .Some(s) = v.as_str() else { return .Err("expected an actor name") }
+        actor = .Some(s.clone())
+    }
+    if q.get_view("budget") is .Some(v) && !(v is .Null) {
+        let .Some(n) = v.as_u64() else { return .Err("expected a navigation budget") }
+        budget = .Some(n)
+    }
+    if q.get_view("ceiling") is .Some(v) && !(v is .Null) {
+        let .Some(n) = v.as_f64() else { return .Err("expected a navigation ceiling") }
+        ceiling = .Some(n.to_f32())
+    }
+    let opts = pe_walk.Preview {
+        profile: name.clone()
+        actor: move actor
+        from: nav_profile_point(q, "from")?
+        to: nav_profile_point(q, "to")?
+        budget
+        ceiling
+        every_point: false
+        max_lines: 524_288u64
+    }
+    let report = mesh.overlay(terrain, physics, opts) catch { e => return .Err(e.message) }
+    let layer = mesh.layer_view(name) catch { e => return .Err(e.message) }
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_bool("available", true)
+    out.field_str("source", "play.navigation")
+    out.field_str("profile", name)
+    if opts.actor is .Some(id) { out.field_str("actor", id) } else { out.field_null("actor") }
+    out.field_str("navigationRevision", report.navigation_revision)
+    out.field_str("meshRevision", report.mesh_revision)
+    if ceiling is .Some(cy) { out.field_f64("ceiling", cy.to_f64()) } else { out.field_null("ceiling") }
+    out.field_f64("radius", layer.profile.radius.to_f64())
+    nav_write_pair(mut out, "samples", [report.width.to_f32(), report.height.to_f32()])
+    nav_write_pair(mut out, "spacing", report.spacing)
+    let box = report.bounds
+    nav_write_pair(mut out, "center", [(box[0u64] + box[2u64]) * 0.5f32, (box[1u64] + box[3u64]) * 0.5f32])
+    nav_write_pair(mut out, "size", [box[2u64] - box[0u64], box[3u64] - box[1u64]])
+    out.key("bounds")
+    out.begin_array()
+    for value in box { out.f64(value.to_f64()) }
+    out.end_array()
+    out.field_u64("walkable", report.walkable)
+    out.field_u64("blocked", report.blocked)
+    out.field_u64("outside", report.outside)
+    out.field_u64("hidden", report.hidden)
+    out.field_u64("polygons", report.polygons)
+    out.field_u64("portals", report.portals)
+    out.field_u64("links", report.links)
+    out.field_u64("closed", report.closed)
+    nav_rows(mut out, report.walkable_rows.view_of())
+    // Route marks precede secondary geometry, even when the stroke budget fills.
+    out.key("path")
+    if opts.to is .Some(goal) {
+        let request = pe_walk.RouteRequest {
+            profile: name.clone()
+            from: opts.from
+            actor: opts.actor.clone()
+            to: goal
+            budget
+            to_level: .None
+            exit: .None
+            polygons: false
+        }
+        let r = mesh.route(terrain, physics, request, pe_walk.MAX_EXPANSIONS) catch { e => return .Err(e.message) }
+        out.begin_object()
+        out.key("from")
+        nav_write_point(mut out, pe_math.Vec3.from_array(r.from))
+        out.key("to")
+        nav_write_point(mut out, pe_math.Vec3.from_array(goal))
+        out.field_str("status", r.status)
+        if r.reachable is .Some(ok) { out.field_bool("reachable", ok) } else { out.field_null("reachable") }
+        out.field_u64("expansions", r.expansions)
+        out.field_u64("budget", r.budget)
+        if r.reason is .Some(reason) { out.field_str("reason", reason) } else { out.field_null("reason") }
+        out.field_bool("controllerVerified", false)
+        out.key("points")
+        out.begin_array()
+        if r.reachable == .Some(true) {
+            let start = pe_walk.route_request_start(request, layer.profile, physics) catch { e => return .Err(e.message) }
+            let include_start = r.path.is_empty() || pe_walk.mm_dist(start, r.path[0u64]) > 2u32
+            let first = if include_start { start } else { r.path[0u64] }
+            let prev = first
+            nav_write_point(mut out, pe_math.Vec3.from_array(first))
+            let begin = if include_start { 0u64 } else { 1u64 }
+            for i in begin..r.path.len() {
+                let p = r.path[i]
+                nav_write_point(mut out, pe_math.Vec3.from_array(p))
+                if ceiling is .Some(cy) {
+                    if prev[1u64] <= cy && p[1u64] <= cy { nav_mark(mut sketch, .Path, prev, p) }
+                } else { nav_mark(mut sketch, .Path, prev, p) }
+                prev = p
+            }
+            nav_mark(mut sketch, .Path, first, first)
+            nav_mark(mut sketch, .Path, goal, goal)
+        }
+        out.end_array()
+        out.end_object()
+    } else { out.null() }
+    out.end_object()
+    for segment in report.lines.segments {
+        nav_mark(mut sketch, segment.0, segment.1, segment.2)
+    }
+    sketch.note_omissions("navigation", report.lines.omitted)
+    .Ok(out.finish())
+}

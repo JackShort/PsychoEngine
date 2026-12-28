@@ -1,0 +1,91 @@
+/// One offline observation of a film, in pixel units before projection.
+/// The pair flag preserves camera motion across explicit predecessor draws,
+/// even when the game clock ran backwards between the two instants.
+namespace pe_render
+
+@derive(Copy, Eq, Show)
+pub struct FilmCamera {
+    pub shift: [f32; 2] = [0.0f32; 2]
+    pub previous: bool = false
+    pub seconds: Option<f32> = .None
+    pub up: Option<pe_math.Vec3> = .None
+    pub clip: Option<[f32; 2]> = .None
+}
+
+pub fn FilmCamera.offset(f: FilmCamera, size: [u32; 2]) -> pe_math.Vec2 {
+    pe_math.Vec2.new(f.shift[0u64] * (2.0f32 / size[0u64].to_f32()), f.shift[1u64] * (2.0f32 / size[1u64].to_f32()))
+}
+
+/// Read clip bounds at authored precision before reducing the GPU values.
+pub fn FilmCamera.read(data: std.json.Value, offline: bool) -> Result<Option<FilmCamera>, str> {
+    let shot = FilmCamera {}
+    if data.get_view("filmClip") is .Some(v) && !v.is_null() {
+        let error = "invalid offline filmClip planes"
+        if !offline { return .Err(error) }
+        shot.clip = .Some(FilmCamera.read_planes(v.to_owned(), move error)?)
+    }
+    if data.get_view("filmUp") is .Some(v) && !v.is_null() {
+        let error = "filmUp requires a resolved offline horizon"
+        if !offline { return .Err(error) }
+        let .List { items } = v else { return .Err(error) }
+        if items.len() != 3u64 { return .Err(error) }
+        let .Some(x) = items[0u64].as_f64() else { return .Err(error) }
+        let .Some(y) = items[1u64].as_f64() else { return .Err(error) }
+        let .Some(z) = items[2u64].as_f64() else { return .Err(error) }
+        shot.up = .Some(pe_math.vec3(x.to_f32(), y.to_f32(), z.to_f32()))
+    }
+    if !offline { return .Ok(.None) }
+    if data.get_view("seconds") is .Some(v) {
+        let .Some(n) = v.as_f64() else { return .Err("seconds requires a number") }
+        shot.seconds = .Some(n.to_f32())
+    }
+    if data.get_view("clip") is .Some(v) && !v.is_null() { return .Err("clip requires a single live view") }
+    if data.get_view("scale") is .Some(v) && v.as_f64() != .Some(1.0) { return .Err("offline rendering requires scale=1") }
+    if data.get_view("filmShift") is .Some(v) {
+        let error = "filmShift must be a finite pair of pixel offsets"
+        let .List { items } = v else { return .Err(error) }
+        if items.len() != 2u64 { return .Err(error) }
+        let .Some(x) = items[0u64].as_f64() else { return .Err(error) }
+        let .Some(y) = items[1u64].as_f64() else { return .Err(error) }
+        if !std.f32.is_finite(x.to_f32()) || !std.f32.is_finite(y.to_f32()) { return .Err(error) }
+        shot.shift = [x.to_f32(), y.to_f32()]
+    }
+    if data.get_view("filmPrevious") is .Some(v) {
+        let .Some(previous) = v.as_bool() else { return .Err("filmPrevious must be a boolean") }
+        shot.previous = previous
+    }
+    .Ok(.Some(shot))
+}
+
+/// The film axis has its own roll. Project it onto the resolved sight line
+/// at GPU precision so a pole cannot choose a different axis on either host.
+pub fn FilmCamera.apply(f: FilmCamera, mut lens: Lens) -> Result<(), str> {
+    if f.up is .Some(up) {
+        let dir = lens.target.sub(lens.eye).normalize_or_zero()
+        if dir == pe_math.vec3(0.0f32, 0.0f32, 0.0f32) { dir = pe_math.vec3(0.0f32, 0.0f32, -1.0f32) }
+        let side = dir.cross(up)
+        if !side.is_finite() || side.length_squared() < 0.9f32 || side.length_squared() > 1.1f32 {
+            return .Err("filmUp requires a resolved offline horizon")
+        }
+        lens.up = .Some(side.normalize().cross(dir))
+        lens.roll = 0.0f32
+    }
+    if f.clip is .Some(pair) {
+        lens.directed_clip = true
+        lens.near = pair[0u64]
+        lens.far = pair[1u64]
+    }
+    if f.seconds is .Some(now) { lens.seconds = now }
+    lens.film = .Some(f)
+    lens.look_preview = .None
+    .Ok(())
+}
+
+pub fn FilmCamera.read_planes(v: std.json.Value, move error: str) -> Result<[f32; 2], str> {
+    let .List { items } = v else { return .Err(error) }
+    if items.len() != 2u64 { return .Err(error) }
+    let .Some(near) = items[0u64].as_f64() else { return .Err(error) }
+    let .Some(far) = items[1u64].as_f64() else { return .Err(error) }
+    if !std.f64.is_finite(near) || !std.f64.is_finite(far) || near < 0.001 || far > 1e7 || far < near * 1.0001 { return .Err(error) }
+     .Ok([near.to_f32(), far.to_f32()])
+}

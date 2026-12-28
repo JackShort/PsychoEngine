@@ -32,6 +32,8 @@ priv struct LitPieces {
 }
 
 pub struct SceneModels {
+    software: bool = false
+    software_excluded: Vec<u32> = []
     pub lists: InstanceLists
     /// What moves the actors of a scene that runs. At most one, and `Painter.live` takes it.
     pub living: Vec<LivingModels>
@@ -55,6 +57,7 @@ pub struct SceneModels {
     /// What leaves out whole pieces that stand behind others
     behind: Behind
     /// The materials that the game writes itself. At most one, and `Painter.take_materials` makes it.
+    pub books: Vec<MaterialBook> = []
     pub wear: Vec<SceneMaterials>
 }
 
@@ -63,7 +66,8 @@ pub struct SceneModels {
 pub fn Painter.follow_models(mut t: Painter, mut k: Keeper, move lists: InstanceLists, geometry: ModelGeometry, rows: u64) fails { ShaderError, KeepError, pe_gpu_abi.AbiError } {
     t.crowd.draws.clear()
     t.crowd.casts.clear()
-    let pierced = forward_pipeline(mut k.dev, t.signals, t.module, t.signals.lit_vertex(), "coverage", .Depth, 0u32, crowd_layout())?
+    let pierced = forward_pipeline(mut k.dev, t.signals, t.module, "visual", "coverage", .Depth, 0u32, crowd_layout())?
+    t.release_visibility(mut k)
     for i in 0u64..t.scene.len() { t.scene[i].give_back(mut k) }
     t.scene.clear()
     t.scene.push(SceneModels { lists, living: [], states: [], posed: [], geometry, rows: PieceBuffers.new(mut k, rows)?, pierced, groups: [], lit: [], cuts: [], pages: [], behind: Behind.new(mut k)?, wear: [] })
@@ -79,6 +83,7 @@ pub fn Painter.live(mut t: Painter, move l: LivingModels) {
 /// in the lists. Says whether any piece has one. Pages are then loaded with `scene[0].cuts[0].cut`.
 pub fn Painter.cut_models(mut t: Painter, mut k: Keeper, move groups: Vec<art.ClusterGroup>, setup: CutSetup) -> bool fails { CutRefused, ShaderError, KeepError, pe_gpu_abi.AbiError } {
     if t.scene.is_empty() { return false }
+    t.release_visibility(mut k)
     for i in 0u64..t.scene[0u64].cuts.len() { t.scene[0u64].cuts[i].give_back(mut k) }
     t.scene[0u64].cuts.clear()
     let .Some(made) = SceneCuts.new(mut k, mut t.scene[0u64].lists, move groups, setup)? else { return false }
@@ -89,6 +94,18 @@ pub fn Painter.cut_models(mut t: Painter, mut k: Keeper, move groups: Vec<art.Cl
 /// What the card still has to answer, each with its number and how many bytes that has.
 pub fn Painter.awaits(t: Painter) -> Vec<(u32, u64)> {
     let out: Vec<(u32, u64)> = []
+    t.wear.tiles.awaits(mut out)
+    if !t.scenery.order.is_empty() {
+        for i in 0u32..3u32 {
+            if t.scenery.order[0u64].busy[i.to_u64()] { out.push((STATIC_FEEDBACK + i, STATIC_COUNTER_BYTES.to_u64())) }
+        }
+    }
+    if !t.scenery.props.is_empty() && t.scenery.props[0u64].cuts is .Some(c) {
+        for i in 0u32..3u32 {
+            if c.reading.busy[i.to_u64()] { out.push((PROP_FEEDBACK + i, c.answer_bytes())) }
+        }
+    }
+    if !t.particles.is_empty() { t.particles[0u64].readings.awaits(mut out) }
     if t.scene.is_empty() { return out }
     let m: view SceneModels = t.scene[0u64]
     for i in 0u32..3u32 {
@@ -100,6 +117,26 @@ pub fn Painter.awaits(t: Painter) -> Vec<(u32, u64)> {
 
 /// Takes one of those answers, or nothing where the card failed to give it.
 pub fn Painter.hear(mut t: Painter, request: u32, answer: [u8]) {
+    if request >= STATIC_FEEDBACK && request < STATIC_FEEDBACK + 3u32 {
+        if !t.scenery.order.is_empty() { t.scenery.order[0u64].answer((request - STATIC_FEEDBACK).to_u64(), answer) }
+        return
+    }
+    if request >= PROP_FEEDBACK && request < PROP_FEEDBACK + 3u32 {
+        if !t.scenery.props.is_empty() && std.mem.take(mut t.scenery.props[0u64].cuts) is .Some(c) {
+            let cut = move c
+            cut.hear((request - PROP_FEEDBACK).to_u64(), answer)
+            t.scenery.props[0u64].cuts = .Some(move cut)
+        }
+        return
+    }
+    if request >= PARTICLE_READBACK && request < PARTICLE_READBACK + 3u32 {
+        if !t.particles.is_empty() { t.particles[0u64].readings.hear((request - PARTICLE_READBACK).to_u64(), answer) }
+        return
+    }
+    if request >= VT_FEEDBACK_READBACK && request < VT_FEEDBACK_READBACK + 3u32 {
+        t.wear.tiles.hear((request - VT_FEEDBACK_READBACK).to_u64(), answer)
+        return
+    }
     if t.scene.is_empty() { return }
     if request >= BEHIND_READBACK && request < BEHIND_READBACK + 3u32 {
         t.scene[0u64].behind.hear((request - BEHIND_READBACK).to_u64(), answer)
@@ -212,9 +249,8 @@ fn SceneModels.turn(mut m: SceneModels, mut k: Keeper, p: Picture, look: pe_math
 }
 
 /// Finds what the picture shows of the models and what may throw a shadow into it.
-fn SceneModels.look(mut m: SceneModels, mut k: Keeper, p: Picture, sight: Sight, maps: [OrthoFrustum; 5], lamps: LampPlan, count: u32, fresh: bool) fails { KeepError, pe_gpu_abi.AbiError } {
+fn SceneModels.look(mut m: SceneModels, mut k: Keeper, p: Picture, sight: Sight, maps: [OrthoFrustum; 5], plan: CascadePlan, lamps: LampPlan, count: u32, fresh: bool) fails { KeepError, pe_gpu_abi.AbiError } {
     let compact = p.tier.is_compact()
-    let plan = CascadePlan.new(compact, false, true, true)
     m.lists.frame.sight.look([ListView { eye: p.lens.eye, clip: sight.clip, px: sight.pixels, compact }])
     m.lists.frame.sun = .Some(maps)
     m.lists.frame.picture = std.num.max(count, 1u32)
@@ -236,12 +272,17 @@ fn SceneModels.look(mut m: SceneModels, mut k: Keeper, p: Picture, sight: Sight,
             m.unbind(mut k)
         }
     }
-    if !m.cuts.is_empty() { m.cuts[0u64].take(mut k, m.lists.placed, p.lens.width.to_f32() * p.lens.height.to_f32())? }
+    if !m.cuts.is_empty() {
+        let err = p.cluster_error ?? -1.0f32
+        let scale = pe_math.f32_clamp(p.cluster_error_scale, 1.0f32, 16.0f32)
+        m.cuts[0u64].take(mut k, m.lists.placed, p.lens.width.to_f32() * p.lens.height.to_f32(), err, scale,
+            m.software, m.lists.instances, m.software_excluded)?
+    }
 }
 
 /// `look_around` for actors that live.
-fn SceneModels.look_around(mut m: SceneModels, mut k: Keeper, mut light: Light, mut f: FrameBlock, p: Picture, fresh: bool) fails { pe_gpu_abi.AbiError } {
-    m.living[0u64].look_around(m.lists, mut k, mut light, mut f, p, fresh)?
+fn SceneModels.look_around(mut m: SceneModels, mut k: Keeper, mut light: Light, mut f: FrameBlock, p: Picture, fresh: bool, traces: bool) fails { pe_gpu_abi.AbiError } {
+    m.living[0u64].look_around(m.lists, mut k, mut light, mut f, p, fresh, traces)?
 }
 
 /// Adds the casters that the maps draw, and brings the rows of all pieces to the card. Only pictures that
@@ -268,24 +309,30 @@ priv fn SceneModels.sources(m: SceneModels, frame: pe_gpu_abi.Buffer) -> CutSour
 
 /// Finds what the picture draws of the models: at first what the depth of the last one lets through, in `z`,
 /// and what shadows show of them. `again` is for once `z` holds the depth of that.
-fn SceneModels.cull(mut m: SceneModels, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, frame: pe_gpu_abi.Buffer, z: CutDepth, again: bool) fails { KeepError, pe_gpu_abi.AbiError } {
-    if again && !m.looks_again() { return }
+/// When `cluster_depth` is false, clustered geometry skips the second-pass current-depth occlusion rejection
+/// (`test_depth`) and schedules its feedback readback immediately after the first pass (1:1 with `origin/main`).
+fn SceneModels.cull(mut m: SceneModels, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, frame: pe_gpu_abi.Buffer, z: CutDepth, again: bool, cluster_depth: bool) fails { KeepError, pe_gpu_abi.AbiError } {
+    let depth_cut = cluster_depth && !m.cuts.is_empty()
+    if again && !depth_cut && !m.behind.culls() { return }
     if m.cuts.is_empty() && !m.behind.looks() { return }
     let from = m.sources(frame)
-    if !m.cuts.is_empty() {
+    if !m.cuts.is_empty() && (!again || depth_cut) {
         if !again { m.cuts[0u64].cut.unpack(mut k, mut e, from.indices)? }
         m.cuts[0u64].cut.clear(mut e, again)
     }
     if !again { m.behind.clear(mut e) }
     e.begin_wide_compute(if again { "current conservative depth" } else { "cull and refine" }, .None)
-    if !m.cuts.is_empty() { m.cuts[0u64].cut.encode(mut k, mut e, from, z, again, 0u64)? }
+    if !m.cuts.is_empty() && (!again || depth_cut) { m.cuts[0u64].cut.encode(mut k, mut e, from, z, again, 0u64)? }
     if !again || m.behind.culls() { m.behind.encode(mut k, mut e, frame, z, again)? }
     e.end_compute_pass()
     if !again {
-        if !m.cuts.is_empty() { m.cuts[0u64].cut.encode_casters(mut k, mut e, from, .None)? }
+        if !m.cuts.is_empty() {
+            m.cuts[0u64].cut.encode_casters(mut k, mut e, from, .None)?
+            if !depth_cut { let _ = m.cuts[0u64].cut.schedule(mut e, CUT_READBACK) }
+        }
         return
     }
-    if !m.cuts.is_empty() { let _ = m.cuts[0u64].cut.schedule(mut e, CUT_READBACK) }
+    if depth_cut { let _ = m.cuts[0u64].cut.schedule(mut e, CUT_READBACK) }
 }
 
 /// Asks what this picture has hidden, after the last run of `cull`.
@@ -304,7 +351,15 @@ fn SceneModels.bind(mut m: SceneModels, mut k: Keeper, signals: Signals, module:
     if m.groups.is_empty() {
         let bare: Vec<pe_gpu_abi.BindGroupEntry> = [whole(0u32, frame)]
         m.entries(mut bare)
-        let made = ModelGroups { solid: drawing(mut k.dev, solid, 0u32, bare.view_of())?, pierced: drawing(mut k.dev, m.pierced, 0u32, m.covered(frame, surface).view_of())?, sun: [], lamps: [] }
+        if signals.feedback {
+            bare.push(whole(29u32, light.lamps.cells))
+            for ri in 0u64..reads.len() {
+                if reads[ri].binding == 42u32 { bare.push(reads[ri]); break }
+            }
+        }
+        let pierced_entries = m.covered(frame, surface)
+        if signals.feedback { pierced_entries.push(whole(29u32, light.lamps.cells)) }
+        let made = ModelGroups { solid: drawing(mut k.dev, solid, 0u32, bare.view_of())?, pierced: drawing(mut k.dev, m.pierced, 0u32, pierced_entries.view_of())?, sun: [], lamps: [] }
         for c in 0u64..SUN_CASCADES {
             let seen = if c < 2u64 { frame } else { light.sun.uniforms[c - 2u64] }
             made.sun.push(drawing(mut k.dev, casters.models[if c == 1u64 { 1u64 } else { 0u64 }], 0u32, m.covered(seen, surface).view_of())?)
@@ -333,6 +388,7 @@ fn SceneModels.bind(mut m: SceneModels, mut k: Keeper, signals: Signals, module:
         if m.lit[known].group is .None {
             let all = [reads[i] for i in 0u64..reads.len()]
             m.entries(mut all)
+            m.light_entries(mut all)
             m.lit[known].group = .Some(drawing(mut k.dev, m.lit[known].pipeline, 0u32, all.view_of())?)
         }
     }
@@ -350,6 +406,7 @@ priv fn SceneModels.covered(m: SceneModels, frame: pe_gpu_abi.Buffer, surface: [
 fn SceneModels.dress(mut m: SceneModels, mut k: Keeper, light: Light, move s: MaterialSurroundings) fails { MaterialGroupError, ShaderError, KeepError, pe_gpu_abi.AbiError } {
     if m.wear.is_empty() { return }
     m.entries(mut s.reads)
+    m.light_entries(mut s.reads)
     m.wear[0u64].prepare(mut k, m.lists, mut m.cuts, m.geometry, m.rows.numbers.size / 4u64, light, s)?
 }
 

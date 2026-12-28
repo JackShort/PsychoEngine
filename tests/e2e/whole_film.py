@@ -26,13 +26,23 @@ from author import Client, await_build, root, workplace
 FPS, SIZE, SECONDS, TICK = 24, (640, 360), 12, 72
 FFMPEG, FFPROBE = os.environ.get("ENGINE_FFMPEG", "ffmpeg"), os.environ.get("ENGINE_FFPROBE", "ffprobe")
 # A flash lasts five ticks, so two pictures of 24 a second.
-SCRIPT = """
-function step(f){
-  const on=f.tick>=60&&f.tick%60<5
-  return {state:{n:f.tick},actors:{flash:{translation:[0,on?2.2:-40,-3]},turn:{rotation:[0,Math.sin(f.tick/60),0,Math.cos(f.tick/60)]}},
-    sounds:f.tick>=60&&f.tick%60===0?[{cue:"click"}]:[]}
+SCRIPT = r"""@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0i64) catch { _ => 0i64 }
+    let rem = tick % 60i64
+    let flash_y = -40.0f64
+    if tick >= 60i64 && rem < 5i64 {
+        flash_y = 2.2f64
+    }
+    let ang = tick.to_f64() / 60.0f64
+    let ry = std.f64.sin(ang)
+    let rw = std.f64.cos(ang)
+    if tick >= 60i64 && rem == 0i64 {
+        return .Ok("{\"state\":{\"n\":${tick}},\"actors\":{\"flash\":{\"translation\":[0,${flash_y},-3]},\"turn\":{\"rotation\":[0,${ry},0,${rw}]}},\"sounds\":[{\"cue\":\"click\"}]}")
+    }
+    .Ok("{\"state\":{\"n\":${tick}},\"actors\":{\"flash\":{\"translation\":[0,${flash_y},-3]},\"turn\":{\"rotation\":[0,${ry},0,${rw}]}},\"sounds\":[]}")
 }
-return {step}
 """
 INTERFACE = dict(
     jsx="""function handle(){}
@@ -146,7 +156,8 @@ def spot(picture, size, x, y, reach=3):
 
 def apart(a, b):
     """How far two pictures are apart: the mean and the largest step, and the share of values more than 8 apart."""
-    gaps = [abs(x - y) for x, y in zip(a, b, strict=True)]
+    assert len(a) == len(b), (len(a), len(b))
+    gaps = [abs(x - y) for x, y in zip(a, b)]
     return dict(mean=round(sum(gaps) / len(gaps), 3), most=max(gaps), far=round(sum(g > 8 for g in gaps) / len(gaps), 5))
 
 

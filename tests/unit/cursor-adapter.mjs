@@ -71,3 +71,46 @@ assert.equal(released,4)
 assert.equal(lost,1)
 assert.equal(surface.style.cursor,'')
 console.log('Pointer policy, activation, ownership, loss, denial and cancellation passed')
+
+// A deferred UI response to a quick tap must not grab an idle cursor.
+const d=new PlayCursor(surface,{lost(){d.release()}})
+const down={...event,pointerId:7,button:2,clientX:11,clientY:21}
+d.sync(true)
+d.press(down);d.arm(down)
+d.press({...down,type:'pointerup'});d.drag(2)
+assert.equal(d.read().mode,'visible')
+assert.equal(d.pending,null)
+// Without transient activation the cursor policy must remain unchanged.
+d.release();d.sync(true);d.press(down);d.drag(2)
+assert.equal(d.read().actual,'visible')
+d.endDrag(2)
+// Motion that arrived before capture establishes the virtual origin.
+d.press(down);d.arm(down)
+d.press({...down,type:'pointermove',clientX:12})
+d.drag(1)
+assert.equal(d.read().mode,'visible')
+d.drag(2);acquire()
+assert(d.locked)
+assert.deepEqual(d.dragBy(-800,19),{id:7,button:2,x:-788,y:40})
+assert.equal(d.endDrag(1),undefined)
+assert(d.locked)
+assert.deepEqual(d.endDrag(2),{id:7,button:2,x:-788,y:40})
+assert.equal(d.read().actual,'visible')
+assert.equal(d.read().mode,'visible')
+assert.equal(d.dragBy(10,10),undefined)
+// Pending lock, loss, denial and pause all restore the prior policy.
+for(const reason of ['cancel','denied','lost','paused']){
+  d.set('hidden')
+  d.press(down);d.arm(down);d.drag(2)
+  if(reason==='cancel'){d.press({...down,type:'pointercancel'});acquire()}
+  if(reason==='denied')doc.dispatchEvent(new Event('pointerlockerror'))
+  if(reason==='lost'){acquire();doc.exitPointerLock()}
+  if(reason==='paused'){acquire();d.sync(false)}
+  assert.equal(d.read().mode,'hidden',reason)
+  assert.equal(d.read().pending,false)
+  assert(!d.locked)
+  d.sync(true)
+  assert(!d.locked)
+}
+d.release()
+console.log('Held viewport drag, unbounded motion and restoration passed')

@@ -1,0 +1,307 @@
+/// Window placement & mode persistence across restarts.
+/// Exact port of `origin/main:crates/desktop/src/placement.rs` and `display.rs`.
+namespace pe_player_desktop
+
+pub const WINDOW_PLACE_KEY: str = "game.renderer.window"
+pub const WINDOW_MODE_KEY: str = "game.renderer.windowMode"
+/// Debounce interval before recording a dragged/resized window (500 ms).
+pub const PLACEMENT_REST_NS: u64 = 500_000_000u64
+/// A title bar in logical pixels. The size of a window is counted without it.
+pub const PLACEMENT_TITLE_PX: f64 = 32.0f64
+
+pub struct MonitorSpec {
+    pub name: str
+    /// On macOS: logical points; on Windows/Linux: physical pixels.
+    pub corner: [i32; 2]
+    /// `[left, top, width, height]` usable area from monitor corner in logical pixels.
+    pub free: [f64; 4]
+    /// `1.0` on macOS (corner is logical), display scale elsewhere.
+    pub scale: f64
+}
+
+pub fn query_monitors() -> Vec<MonitorSpec> needs { pe.ffi.sdl3.Sdl3Raw } {
+    let out = Vec.new<MonitorSpec>()
+    let count = pe.ffi.sdl3.Sdl3Raw.monitor_count()
+    for i in 0u32..count {
+        let info = pe.ffi.sdl3.PeSdlMonitorInfo {
+            free_x: 0.0, free_y: 0.0, free_w: 0.0, free_h: 0.0,
+            corner_x: 0i32, corner_y: 0i32, scale: 1.0f32, backing_scale: 1.0f32,
+            is_primary: 0u32, name_len: 0u32, name: [0u8; 128],
+        }
+        if pe.ffi.sdl3.Sdl3Raw.monitor_info(i, mut info) == 0i32 {
+            let nlen = std.num.min<u64>(info.name_len.to_u64(), 128u64)
+            let name = std.text.from_utf8_lossy(info.name[0u64..nlen])
+            out.push(MonitorSpec {
+                name
+                corner: [info.corner_x, info.corner_y]
+                free: [info.free_x, info.free_y, info.free_w, info.free_h]
+                scale: if info.scale >= 0.25f32 { info.scale.to_f64() } else { 1.0f64 }
+            })
+        }
+    }
+    out
+}
+
+/// Lengths are in logical pixels, so a monitor may change its scale.
+@derive(Eq, Show)
+pub struct WindowPlace {
+    pub monitor: str
+    pub at: Option<[f64; 2]>
+    pub size: Option<[f64; 2]>
+    pub maximized: bool
+}
+
+pub fn WindowPlace.empty() -> WindowPlace {
+    WindowPlace { monitor: "", at: .None, size: .None, maximized: false }
+}
+
+pub fn WindowPlace.clone_place(p: WindowPlace) -> WindowPlace {
+    WindowPlace { monitor: p.monitor.clone(), at: p.at, size: p.size, maximized: p.maximized }
+}
+
+priv fn parse_pair_f64(v: std.json.Value) -> Option<[f64; 2]> {
+    let .List { items } = v else { return .None }
+    if items.len() != 2u64 { return .None }
+    let .Some(a) = items[0u64].as_f64() else { return .None }
+    let .Some(b) = items[1u64].as_f64() else { return .None }
+    if !std.f64.is_finite(a) || !std.f64.is_finite(b) { return .None }
+    .Some([a, b])
+}
+
+pub fn WindowPlace.read(text: str) -> Option<WindowPlace> {
+    let v = std.json.Value.parse(text) catch { _ => return .None }
+    let .Some(.Str { value: monitor }) = v.get_view("monitor") else { return .None }
+    let at: Option<[f64; 2]> = match v.get_view("at") { .Some(av) => parse_pair_f64(av.to_owned()), .None => Option<[f64; 2]>.None }
+    let size: Option<[f64; 2]> = match v.get_view("size") { .Some(sv) => parse_pair_f64(sv.to_owned()), .None => Option<[f64; 2]>.None }
+    let maximized = match v.get_view("maximized") { .Some(.Bool { value }) => value, _ => false }
+    .Some(WindowPlace { monitor: monitor.clone(), at, size, maximized })
+}
+
+pub fn WindowPlace.write(p: WindowPlace) -> str {
+    let jb = world.JsonBuf.with_capacity(160u64)
+    jb.push_raw("{\"monitor\":")
+    jb.push_str(p.monitor)
+    jb.push_raw(",\"at\":")
+    match p.at {
+        .Some(a) => {
+            jb.push_byte(91u8)
+            jb.push_f64(a[0u64])
+            jb.push_byte(44u8)
+            jb.push_f64(a[1u64])
+            jb.push_byte(93u8)
+        }
+        .None => jb.push_raw("null")
+    }
+    jb.push_raw(",\"size\":")
+    match p.size {
+        .Some(s) => {
+            jb.push_byte(91u8)
+            jb.push_f64(s[0u64])
+            jb.push_byte(44u8)
+            jb.push_f64(s[1u64])
+            jb.push_byte(93u8)
+        }
+        .None => jb.push_raw("null")
+    }
+    jb.push_raw(",\"maximized\":")
+    jb.push_bool(p.maximized)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Computes `(logical_size, optional_outer_corner)` for opening a window, clamping to monitor
+/// usable area and recentering when the saved monitor was unplugged or the title bar would be unreachable.
+pub fn WindowPlace.open(p: WindowPlace, monitors: [MonitorSpec], usual: [f64; 2]) -> ([f64; 2], Option<[i32; 2]>) {
+    let wanted = p.size ?? usual
+    if monitors.is_empty() { return (wanted, .None) }
+    let same_idx: Option<u64> = .None
+    for i in 0u64..monitors.len() {
+        if monitors[i].name == p.monitor {
+            same_idx = .Some(i)
+            break
+        }
+    }
+    let idx = same_idx ?? 0u64
+    let m = monitors[idx]
+    let left = m.free[0u64]
+    let top = m.free[1u64]
+    let width = m.free[2u64]
+    let height = m.free[3u64]
+    let sw = std.f64.max(std.f64.min(wanted[0u64], width), 64.0f64)
+    let sh = std.f64.max(std.f64.min(wanted[1u64], height - PLACEMENT_TITLE_PX), 48.0f64)
+    let size: [f64; 2] = [sw, sh]
+    let same_size = size[0u64] == wanted[0u64] && size[1u64] == wanted[1u64]
+    let mid_y_off = std.f64.max((height - PLACEMENT_TITLE_PX - sh) / 2.0f64, 0.0f64)
+    let middle: [f64; 2] = [left + (width - sw) / 2.0f64, top + mid_y_off]
+    let chosen: [f64; 2] = match p.at {
+        .Some(pos) => {
+            let x = pos[0u64]
+            let y = pos[1u64]
+            let reachable = x > left + 100.0f64 - sw
+                && x < left + width - 100.0f64
+                && y > top - 20.0f64
+                && y < top + height - 60.0f64
+            if (same_idx is .Some(_)) && same_size && reachable { pos } else { middle }
+        }
+        .None => middle
+    }
+    let cx = m.corner[0u64] + std.f64.round(chosen[0u64] * m.scale).to_i32()
+    let cy = m.corner[1u64] + std.f64.round(chosen[1u64] * m.scale).to_i32()
+    (size, .Some([cx, cy]))
+}
+
+pub struct WindowPlacement {
+    pub folder: Option<SaveFolder>
+    pub place: WindowPlace
+    pub kept: Option<WindowPlace>
+    pub moved_ns: Option<u64>
+}
+
+pub fn WindowPlacement.new(folder: Option<SaveFolder>) -> WindowPlacement needs { std.sys.Fs } {
+    let owned_folder: Option<SaveFolder> = match folder {
+        .Some(f) => .Some(SaveFolder { dir: f.dir.clone() })
+        .None => .None
+    }
+    let kept: Option<WindowPlace> = match owned_folder {
+        .Some(f) => match f.get(WINDOW_PLACE_KEY) {
+            .Some(text) => WindowPlace.read(text)
+            .None => .None
+        }
+        .None => .None
+    }
+    let place = match kept {
+        .Some(k) => k.clone_place()
+        .None => WindowPlace.empty()
+    }
+    WindowPlacement { folder: move owned_folder, place, kept, moved_ns: .None }
+}
+
+pub fn WindowPlacement.moved(mut wp: WindowPlacement, now_ns: u64) {
+    wp.moved_ns = .Some(now_ns)
+}
+
+pub fn WindowPlacement.update(mut wp: WindowPlacement, win_id: u64, settled_windowed: bool, pending: bool, minimized: bool, now_ns: u64) needs { pe.ffi.sdl3.Sdl3Raw } {
+    if wp.moved_ns is .Some(at) && now_ns >= at + PLACEMENT_REST_NS {
+        wp.look(win_id, settled_windowed, pending, minimized)
+    }
+}
+
+pub fn WindowPlacement.look(mut wp: WindowPlacement, win_id: u64, settled_windowed: bool, pending: bool, minimized: bool) needs { pe.ffi.sdl3.Sdl3Raw } {
+    if (wp.folder is .None) || pending || minimized { return }
+    wp.moved_ns = .None
+    let frame = pe.ffi.sdl3.PeSdlOuterFrame {
+        x: 0i32, y: 0i32, content_w: 0u32, content_h: 0u32,
+        monitor_x: 0i32, monitor_y: 0i32, scale: 1.0f32, maximized: 0u32,
+        monitor_len: 0u32, reserved: 0u32, monitor: [0u8; 128],
+    }
+    if pe.ffi.sdl3.Sdl3Raw.window_outer_frame(win_id, mut frame) != 0i32 { return }
+    let mlen = std.num.min<u64>(frame.monitor_len.to_u64(), 128u64)
+    if mlen > 0u64 {
+        wp.place.monitor = std.text.from_utf8_lossy(frame.monitor[0u64..mlen])
+    }
+    if !settled_windowed { return }
+    wp.place.maximized = frame.maximized != 0u32
+    if wp.place.maximized { return }
+    let scale = if frame.scale >= 0.25f32 { frame.scale.to_f64() } else { 1.0f64 }
+    if frame.content_w > 0u32 && frame.content_h > 0u32 {
+        wp.place.size = .Some([frame.content_w.to_f64() / scale, frame.content_h.to_f64() / scale])
+    }
+    wp.place.at = .Some([
+        (frame.x - frame.monitor_x).to_f64() / scale,
+        (frame.y - frame.monitor_y).to_f64() / scale,
+    ])
+}
+
+pub fn WindowPlacement.keep(mut wp: WindowPlacement, win_id: u64, settled_windowed: bool, pending: bool, minimized: bool) needs { std.sys.Fs, pe.ffi.sdl3.Sdl3Raw } {
+    if wp.moved_ns is .Some(_) {
+        wp.look(win_id, settled_windowed, pending, minimized)
+    }
+    let .Some(f) = wp.folder else { return }
+    let empty = WindowPlace.empty()
+    if wp.place == empty { return }
+    if wp.kept == .Some(wp.place.clone_place()) { return }
+    if f.set(WINDOW_PLACE_KEY, wp.place.write()) {
+        wp.kept = .Some(wp.place.clone_place())
+    }
+}
+
+/// Chooses the initial window mode: CLI flag first, then saved player choice, then authored preference.
+/// Matches `origin/main:crates/desktop/src/display.rs::initial`.
+pub fn initial_window_mode(
+    flag: Option<WindowMode>,
+    saved: Option<WindowMode>,
+    authored: Option<WindowMode>,
+    has_fullscreen: bool,
+) -> WindowMode {
+    let can = |m: WindowMode| -> bool { m != .Fullscreen || has_fullscreen }
+    if flag is .Some(m) { return m }
+    if saved is .Some(m) && can(m) { return m }
+    if authored is .Some(m) {
+        return if can(m) { m } else { .Borderless }
+    }
+    .Windowed
+}
+
+/// Tracks settled vs authored window mode and persists player-chosen changes to `game.renderer.windowMode`.
+pub struct WindowModeKeeper {
+    pub folder: Option<SaveFolder>
+    pub settled: WindowMode
+    /// The mode the project asked for, until reached; never saved as player choice.
+    pub authored: Option<WindowMode>
+    pub error: str
+}
+
+pub fn WindowModeKeeper.new(
+    folder: Option<SaveFolder>,
+    flag: Option<WindowMode>,
+    authored: Option<WindowMode>,
+    remember: bool,
+    has_fullscreen: bool,
+) -> (WindowModeKeeper, WindowMode) needs { std.sys.Fs } {
+    let saved: Option<WindowMode> = if remember {
+        match folder {
+            .Some(f) => match f.get(WINDOW_MODE_KEY) {
+                .Some(t) => WindowMode.parse(t)
+                .None => .None
+            }
+            .None => .None
+        }
+    } else { .None }
+    let eff_authored: Option<WindowMode> = if remember { authored } else { Option<WindowMode>.None }
+    let wanted = initial_window_mode(flag, saved, eff_authored, has_fullscreen)
+    let keep_authored: Option<WindowMode> = if (flag is .None) && (saved is .None) { .Some(wanted) } else { .None }
+    let owned_folder: Option<SaveFolder> = if remember {
+        match folder {
+            .Some(f) => .Some(SaveFolder { dir: f.dir.clone() })
+            .None => .None
+        }
+    } else { .None }
+    let keeper = WindowModeKeeper {
+        folder: move owned_folder
+        settled: .Windowed
+        authored: keep_authored
+        error: ""
+    }
+    (move keeper, wanted)
+}
+
+/// Call after `window.look(now)` each frame. Returns `true` when settled mode changed.
+pub fn WindowModeKeeper.sync(mut k: WindowModeKeeper, modes: ModeSwitch) -> bool needs { std.sys.Fs } {
+    if (modes.pending() is .None) && modes.mode != k.settled {
+        k.settled = modes.mode
+        let authored = k.authored.take()
+        let chosen = match authored {
+            .Some(am) => am != k.settled
+            .None => true
+        }
+        if chosen && modes.error.is_empty() && k.error.is_empty() {
+            if k.folder is .Some(f) {
+                if !f.set(WINDOW_MODE_KEY, k.settled.name()) {
+                    k.error = "Could not save window mode"
+                }
+            }
+        }
+        return true
+    }
+    false
+}

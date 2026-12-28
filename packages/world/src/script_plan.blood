@@ -120,6 +120,8 @@ pub struct PlannedBinding {
 
 pub struct ScriptPlan {
     pub world: str
+    /// Source of standalone JSON rules when typed behaviors share their tick.
+    pub json_rules: str = ""
     pub config: ScriptConfig
     pub limits: ResolvedSimulationBudgets
     pub actors: Vec<ScriptActor>
@@ -127,6 +129,8 @@ pub struct ScriptPlan {
     pub names: pe_codec.SortedMap<u32>
     /// The numbers of the actors in the order of their names.
     pub order: Vec<u32>
+    /// Actor indices whose driver does not explicitly silence reception (`receive != false`).
+    pub recipients: Vec<u32>
     pub bindings: Vec<PlannedBinding>
     /// The bindings of every actor.
     pub own: Vec<pe.Span>
@@ -150,7 +154,7 @@ pub struct ScriptPlan {
 /// A script that asks for one of these is told so. It would otherwise wait for an effect that never comes.
 pub fn ScriptPlan.lacks(mut p: ScriptPlan, names: [str]) {
     for n in names {
-        for f in 0u32..pe.FIELD_COUNT { if pe.field_name(f) == n { p.lacking_fields |= 1u64 << f } }
+        for f in 0u32..WORLD_FIELD_COUNT { if world_field_name(f) == n { p.lacking_fields |= 1u64 << f } }
         p.lacking.push(n.clone())
     }
 }
@@ -357,7 +361,7 @@ priv fn has_text(list: [str], t: str) -> bool { for x in list { if x == t { brea
 /// A plan without actors and scripts.
 pub fn ScriptPlan.none() -> ScriptPlan {
     ScriptPlan {
-        world: "", config: ScriptConfig.empty(), limits: ResolvedSimulationBudgets { sdk_slots: 0u64, receiving_actors: 0u64, actor_changes: 0u64 }, actors: [], names: pe_codec.SortedMap.new<u32>(), order: [], bindings: [], own: []
+        world: "", config: ScriptConfig.empty(), limits: ResolvedSimulationBudgets { sdk_slots: 0u64, receiving_actors: 0u64, actor_changes: 0u64 }, actors: [], names: pe_codec.SortedMap.new<u32>(), order: [], recipients: [], bindings: [], own: []
         parents: [], children: [], pools: pe_codec.SortedMap.new<Vec<u32>>(), root_of: [], keys: pe_codec.SortedMap.new<pe_codec.SortedMap<u32>>()
         lacking_fields: 0u64, lacking: []
         subscribers: pe_codec.SortedMap.new<Vec<u32>>()
@@ -368,7 +372,7 @@ pub fn ScriptPlan.none() -> ScriptPlan {
 pub fn ScriptPlan.new(world: str, move config: ScriptConfig, actors: Vec<ScriptActor>, limits: ResolvedSimulationBudgets) -> Result<ScriptPlan, str> {
     if config.wrong() is .Some(e) { return .Err(e) }
     let p = ScriptPlan {
-        world: world.clone(), config, limits, actors: Vec.with_capacity(actors.len()), names: pe_codec.SortedMap.new<u32>(), order: [], bindings: [], own: []
+        world: world.clone(), config, limits, actors: Vec.with_capacity(actors.len()), names: pe_codec.SortedMap.new<u32>(), order: [], recipients: [], bindings: [], own: []
         parents: [], children: [], pools: pe_codec.SortedMap.new<Vec<u32>>(), root_of: [], keys: pe_codec.SortedMap.new<pe_codec.SortedMap<u32>>()
         lacking_fields: 0u64, lacking: []
         subscribers: pe_codec.SortedMap.new<Vec<u32>>()
@@ -387,6 +391,7 @@ pub fn ScriptPlan.new(world: str, move config: ScriptConfig, actors: Vec<ScriptA
     // All names first, since a binding may name an actor after its own.
     for i in order { p.actors.push(actors[i.to_u64()].clone()) }
     p.order = [i.to_u32() for i in 0u64..actors.len()]
+    p.recipients = [i.to_u32() for i in 0u64..p.actors.len() if p.actors[i].receive]
     // How many instances every behavior has.
     let counts = Vec.filled<u32>(p.config.modules.len(), 0u32)
     for i in 0u64..p.actors.len() { if p.plan_actor(i.to_u32(), mut counts) is .Some(e) { return .Err(e) } }

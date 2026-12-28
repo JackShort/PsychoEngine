@@ -1,0 +1,92 @@
+namespace kernel.lint
+
+/// Instances index a shared shape table. Only the small rigid transforms are
+/// copied while stepping through a recorded run or filtering shadow casters.
+@derive(Copy)
+pub struct Placed {
+    pub index: u64
+    pub shape: u64
+    pub bounds: kernel.Bounds
+    pub place: kernel.Affine
+    pub back: kernel.Affine
+}
+
+pub fn Placed.new(index: u64, shape: u64, shapes: [Shape], place: kernel.Affine) -> Placed {
+    let bounds = shapes[shape].placed(place) ?? kernel.Bounds { min: place.translation, max: place.translation }
+    Placed { index, shape, bounds, place, back: place.inverse() }
+}
+
+priv fn meets(b: kernel.Bounds, from: DVec3, way: DVec3, most: f64) -> bool {
+    let (p, q) = (b.min - from, b.max - from)
+    let (lo_x,hi_x) = kernel.check.ray_slab(p.x,q.x,1.0/way.x)
+    let (lo_y,hi_y) = kernel.check.ray_slab(p.y,q.y,1.0/way.y)
+    let (lo_z,hi_z) = kernel.check.ray_slab(p.z,q.z,1.0/way.z)
+    let enter = kernel.max(kernel.max(lo_x,lo_y),lo_z)
+    let leave = kernel.min(kernel.min(hi_x,hi_y),hi_z)
+    enter <= leave + 1.0e-9 && leave >= -1.0e-9 && enter <= most + 1.0e-9
+}
+
+pub fn first(shapes: [Shape], things: [Placed], from: DVec3, way: DVec3, reach: f64) -> Option<(f64, u64)> {
+    let best: Option<(f64, u64)> = .None
+    let most = reach
+    for t in things {
+        if !meets(t.bounds, from, way, most) { continue }
+        let (origin, direction) = (t.back.point(from), t.back.vector(way))
+        for body in shapes[t.shape].bodies {
+            if body.bounds() is .Some(b) && !meets(b, origin, direction, most) { continue }
+            if body.ray(origin, direction, 0.0, most) is .Some(hit) {
+                most = hit.distance
+                best = .Some((most, t.index))
+            }
+        }
+    }
+    best
+}
+
+priv const HOUSING: f64 = 0.05
+priv const RAYS: u64 = 200
+
+@derive(Copy)
+pub enum Lamp {
+    Inside(u64, f64)
+    Blocked(u64, f64)
+    Idle
+}
+
+priv fn spread(k: u64, beam: Option<(DVec3, f64)>) -> DVec3 {
+    let (axis, half) = beam ?? (DVec3.Y, kernel.PI)
+    let (u, v) = kernel.any_orthonormal_pair(axis)
+    let height = 1.0 - (1.0 - kernel.cos(half)) * (k.to_f64() + 0.5) / RAYS.to_f64()
+    let turn = k.to_f64() * kernel.PI * (3.0 - std.f64.sqrt(5.0))
+    axis * height + (u * kernel.cos(turn) + v * kernel.sin(turn)) * std.f64.sqrt(kernel.max(0.0, 1.0 - height * height))
+}
+
+pub fn lamp(shapes: [Shape], dark: [Placed], count: u64, at: DVec3, beam: Option<(DVec3, f64)>, radius: f64,
+            ground: |f64, f64| -> Option<f64>) -> Option<Lamp> {
+    let (deep, block) = (0.0f64, 0u64)
+    for t in dark {
+        if kernel.min_element(at - t.bounds.min) < 0.0 || kernel.max_element(at - t.bounds.max) > 0.0 { continue }
+        if shapes[t.shape].inside(t.back.point(at)) is .Some(d) && d >= deep { deep = d; block = t.index }
+    }
+    if deep > 0.0 { return .Some(.Inside(block, deep)) }
+    let close = Vec.filled<u64>(count, 0)
+    let lit = false
+    let sum = 0u64
+    for k in 0..RAYS {
+        let way = spread(k, beam)
+        if first(shapes, dark, at, way, radius) is .Some(hit) {
+            if hit.0 < HOUSING { close[hit.1] += 1; sum += 1 }
+            else { lit = true }
+        } else {
+            let end = at + way * radius
+            if ground(end.x, end.z) is .Some(h) && end.y < h { lit = true }
+        }
+    }
+    if count == 0 { return .None }
+    let share = sum.to_f64() / RAYS.to_f64()
+    if share > 0.9 {
+        for i in 0..count { if close[i] >= close[block] { block = i } }
+        return .Some(.Blocked(block, share))
+    }
+    if !lit && sum == 0 { .Some(.Idle) } else { .None }
+}

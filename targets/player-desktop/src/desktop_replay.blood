@@ -1,0 +1,410 @@
+/// Desktop save openings are independently validated runs. A cancelled or
+/// rejected recording never changes the playing world, interface or guest.
+/// A recording contains stamps only. Every guest used here was previously
+/// admitted by the window, including editions retained for a live rewind.
+namespace pe_player_desktop
+
+struct DesktopOpening {
+    asked: str
+    slot: str
+    playback: bool
+    external: bool
+    item: SavedGame
+    ticks: u32
+    verifier: world.Replay<world.VenomScriptModule,pe_stock.DesktopPluginSet>
+    candidate: world.Run<world.VenomScriptModule,pe_stock.DesktopPluginSet>
+    bridge: Vec<DesktopCompiledBridge>
+}
+
+fn desktop_guest_save(play: world.Arcade) -> str {
+    for answer in play.plugin_answers {
+        if answer.owner==DESKTOP_COMPILED_OWNER && answer.key==DESKTOP_COMPILED_KEY {
+            if (try std.json.Value.parse(answer.value_json)) is .Ok(.Str { value }) { return value }
+        }
+    }
+    ""
+}
+
+fn close_desktop_guests(mut guests: Vec<DesktopCompiledBridge>) {
+    for i in 0u64..guests.len() { guests[i].close() }
+    guests.clear()
+}
+
+fn PlaySession.archive_guest(mut s: PlaySession) {
+    if (try s.compiled.pop()) is .Ok(bridge) {
+        for i in 0u64..s.old_guests.len() {
+            if s.old_guests[i].simulation==bridge.simulation { bridge.close(); return }
+        }
+        s.old_guests.push(move bridge)
+    }
+}
+
+priv fn DesktopCompiledBridge.reopen(
+    b: DesktopCompiledBridge, candidate: world.Run<world.VenomScriptModule,pe_stock.DesktopPluginSet>,
+) -> Result<DesktopCompiledBridge,str> {
+    let .Some(project) = candidate.template() else { return .Err("No project for the guest recording") }
+    let methods = world.plugin_script_methods<pe_stock.DesktopPluginSet>(candidate.plugins)
+    let module = b.module.restarted(project,candidate.state.seed,move methods)?
+    let initial = module.saved_state()
+    let saved = desktop_guest_save(candidate.state.play)
+    if !saved.is_empty() {
+        if module.restore_state_json(saved) is .Err(err) { module.close(); return .Err(err.message()) }
+    }
+    let current = module.saved_state()
+    .Ok(DesktopCompiledBridge {
+        module: move module, initial_save: move initial, last_save: move current,
+        simulation: candidate.simulation.clone()
+    })
+}
+
+priv fn replay_guest(
+    active: [DesktopCompiledBridge],
+    history: [DesktopCompiledBridge],
+    candidate: world.Run<world.VenomScriptModule,pe_stock.DesktopPluginSet>,
+) -> Result<DesktopCompiledBridge,str> {
+    for b in active { if b.simulation==candidate.simulation { return b.reopen(candidate) } }
+    for b in history { if b.simulation==candidate.simulation { return b.reopen(candidate) } }
+    .Err("The program edition required by this recording is no longer available")
+}
+
+priv fn PlaySession.replay_code(
+    s: PlaySession, candidate: world.Run<world.VenomScriptModule,pe_stock.DesktopPluginSet>,
+) -> Result<Vec<DesktopCompiledBridge>,str> {
+    let out = Vec.new<DesktopCompiledBridge>()
+    if !s.compiled.is_empty() {
+        let bridge = replay_guest(s.compiled.view_of(),s.old_guests.view_of(),candidate)?
+        out.push(move bridge)
+    }
+    .Ok(move out)
+}
+
+fn PlaySession.opening_value(s: PlaySession) -> std.json.Value {
+    if s.opening.is_empty() { return .Null }
+    let pending=s.opening[0u64]
+    let out=std.json.object()
+    out.push("kind",interface.j_str(if pending.playback { "replay" } else { "load" }))
+    out.push("slot",interface.j_str(pending.slot))
+    out.push("tick",interface.j_u64(pending.candidate.state.tick.to_u64()))
+    out.push("ticks",interface.j_u64(pending.ticks.to_u64()))
+    out.finish()
+}
+
+fn PlaySession.leave_opening(mut s: PlaySession) {
+    for i in 0u64..s.opening.len() { close_desktop_guests(mut s.opening[i].bridge) }
+    s.opening.clear()
+    s.waiting.clear()
+}
+
+fn PlaySession.cancel_opening(mut s: PlaySession) {
+    // A save or seek requested after a load belongs to that candidate. Do
+    // not redirect it onto the previous world when the load is cancelled.
+    let pending = !s.opening.is_empty()
+    s.leave_opening()
+    let kept=Vec.new<PlatformOp>()
+    for op in s.ops {
+        match op {
+            .Load { .. } => pending=true
+            .Drop { .. } => pending=true
+            .Save { slot } => { if !pending { kept.push(.Save { slot:slot.clone() }) } }
+            .Seek { tick } => { if !pending { kept.push(.Seek { tick }) } }
+            .Reset { seed,seat,menu } => { kept.push(.Reset { seed,seat,menu }); pending=false }
+            .Export { slot } => kept.push(.Export { slot:slot.clone() })
+        }
+    }
+    s.ops=move kept
+    s.carry=0u64
+}
+
+fn PlaySession.queue_open(mut s: PlaySession,slot:str,playback:bool) {
+    for i in 0u64..s.ops.len() {
+        let j=s.ops.len()-i-1u64
+        if s.ops[j] is .Load { slot:old,replay } {
+            if old==slot && replay==playback { return }
+            s.ops.push(.Load { slot:slot.clone(),replay:playback })
+            return
+        }
+    }
+    if !s.opening.is_empty() {
+        let o=s.opening[0u64]
+        if !o.external && (o.slot==slot || o.asked==slot) && o.playback==playback { return }
+    }
+    s.ops.push(.Load { slot:slot.clone(),replay:playback })
+}
+
+fn PlaySession.persist_field(mut s:PlaySession,key:str,value:std.json.Value) {
+    s.persistence=interface.j_set(s.persistence,key,value)
+}
+
+fn PlaySession.persistence_error(mut s:PlaySession,why:str) {
+    s.ui.notice=why.clone()
+    s.persist_field("error",interface.j_str(why))
+}
+
+/// A failed disk read, UI restore or script trap need not make a save
+/// incompatible. Only a replay that proved the editions differ excludes it.
+priv fn PlaySession.restore_failure(
+    mut s:PlaySession,slot:str,item:SavedGame,external:bool,why:str,
+)->str needs { std.sys.Fs } {
+    if !why.contains(world.OTHER_VERSION) { return why.clone() }
+    if external { return "This recording is from another version of the game and does not fit this one." }
+    s.saves.refuse(slot,item)
+    s.other_saves=s.saves.others()
+    if slot=="local" { s.slot_available=false }
+    why.clone()
+}
+
+fn PlaySession.begin_opening(
+    mut s:PlaySession, asked:str, slot:str, playback:bool, move external:Option<SavedGame>,
+) -> Result<(),str> needs { std.sys.Fs } {
+    s.leave_opening()
+    s.persist_field("error",.Null)
+    let imported = external is .Some(_)
+    let item = match move external {
+        .Some(data) => move data
+        .None => match s.saves.openable(slot) {
+            .Some(found) => move found
+            .None => return .Err("No save in slot '${slot}'")
+        }
+    }
+    let .Some(current)=s.run else { return .Err("No active game to load into") }
+    let verify = match current.replay_text(item.played.record) {
+        .Ok(probe) => move probe
+        .Err(why) => {
+            return .Err(s.restore_failure(slot,item,imported,why))
+        }
+    }
+    let ticks=verify.progress()[1]
+    let candidate=current.fork_empty()?
+    verify.swap_execution(mut candidate)
+    let bridge=s.replay_code(candidate)?
+    s.opening.push(DesktopOpening {
+        asked:asked.clone(),slot:slot.clone(),playback,external:imported,item:move item,ticks,
+        verifier:move verify,candidate:move candidate,bridge:move bridge
+    })
+    .Ok(())
+}
+
+priv fn PlaySession.advance_copy(
+    s:PlaySession,
+    mut target:world.Run<world.VenomScriptModule,pe_stock.DesktopPluginSet>,
+    mut bridge:Vec<DesktopCompiledBridge>,
+    ticks:u32, budget_ns:u64,
+) -> Result<bool,str> {
+    let start=std.perf.now_ns()
+    while target.state.tick<ticks && (target.state.result is .None) {
+        if bridge.is_empty() { target.step()? }
+        else {
+            step_desktop_compiled_tick(mut target,mut bridge[0u64])?
+            if bridge[0u64].simulation!=target.simulation {
+                let next=replay_guest(s.compiled.view_of(),s.old_guests.view_of(),target)?
+                bridge[0u64].close()
+                bridge[0u64]=move next
+            }
+        }
+        if target.state.tick<ticks && std.perf.now_ns()-start>=budget_ns { return .Ok(false) }
+    }
+    .Ok(true)
+}
+
+fn PlaySession.finish_opening(
+    mut s: PlaySession, mut speaker: SoundOutput, now_ns:u64, budget_ns:u64,
+) -> Result<Option<LoadedSlot>,str> needs { std.sys.Fs,pe.ffi.sdl3.Sdl3Raw } {
+    let o = s.opening.pop() catch { _ => return .Ok(.None) }
+    match s.advance_copy(mut o.candidate,mut o.bridge,o.ticks,budget_ns) {
+        .Ok(false) => { s.opening.push(move o); return .Ok(.None) }
+        .Err(why) => {
+            close_desktop_guests(mut o.bridge)
+            s.waiting.clear()
+            return .Err(s.restore_failure(o.slot,o.item,o.external,why))
+        }
+        .Ok(true) => {}
+    }
+    o.verifier.swap_execution(mut o.candidate)
+    let run = match o.verifier.finish() {
+        .Ok(loaded) => move loaded
+        .Err(why) => {
+            close_desktop_guests(mut o.bridge)
+            s.waiting.clear()
+            return .Err(s.restore_failure(o.slot,o.item,o.external,why))
+        }
+    }
+    let verified = false
+    if !o.external {
+        let bytes=s.saves.state(o.slot,o.item)
+        if unpack_sidecar_state(bytes.view_of(),s.saves.build,s.saves.simulation) is .Some(check) {
+            verified=check.tick==run.state.tick && check.digest==run.digest()
+        }
+    }
+    if o.playback {
+        close_desktop_guests(mut o.bridge)
+        let _=run.seek(0u32)?
+        o.bridge=s.replay_code(run)?
+    } else if !o.external && o.item.build==s.build && o.item.played.interface is .Some(ui) {
+        if s.ui.restore_checked(ui) is .Err(why) {
+            close_desktop_guests(mut o.bridge)
+            s.waiting.clear()
+            return .Err(why.clone())
+        }
+    }
+    if !s.compiled.is_empty() {
+        if !o.bridge.is_empty() && o.bridge[0u64].simulation!=s.compiled[0u64].simulation { s.archive_guest() }
+        else { s.close_compiled_bridge() }
+    }
+    s.compiled=move o.bridge
+    s.replay_until=if o.playback { o.ticks } else { 0u32 }
+    s.mode=if o.playback { "replay" } else { "playing" }
+    s.played_any = s.played_any || !o.playback
+    s.paused=false
+    s.fault=""
+    s.speed=1.0f64
+    s.carry=0u64
+    s.told=""
+    s.log.told=run.events.len()
+    s.next_input_id = o.item.played.next_id ?? next_desktop_id(run.inputs)
+    s.reset_view(.None,true)
+    if !o.playback && !o.external {
+        if (try std.json.Value.parse(o.item.played.camera)) is .Ok(camera) && camera.is_object() {
+            let entry=interface.j_set(interface.j_empty_obj(),"lens",camera)
+            let _=s.set_view(interface.j_set(entry,"cut",interface.j_bool(true)))
+        }
+    }
+    s.resumed_from=.None
+    if o.slot=="recovery" {
+        s.resumed_from=.Some(o.item.played.tick)
+        let _=s.saves.recovery_taken()
+        s.pending_recovery=.None
+        s.recovered_from_journal=true
+    }
+    let _=s.progress.attach_run(mut run,true,o.external,now_ns/1_000_000u64)
+    s.journal.restart(now_ns)
+    speaker.set_named(named_sounds(run.state.play.named_sounds))
+    speaker.set_seed(run.state.seed)
+    speaker.tick(run.state.tick,heard_from_arcade(run.state.play),[],true)
+    s.run=.Some(move run)
+    s.ui.notice="Loaded '${o.slot}' at tick ${o.item.played.tick}"
+    let other = o.item.from is .Some(_)
+    .Ok(.Some(LoadedSlot {item:move o.item,sidecar_verified:verified,from_other_version:other}))
+}
+
+fn PlaySession.seek_to(
+    mut s: PlaySession, tick:u32, mut speaker:SoundOutput, now_ns:u64,
+) -> Result<(),str> needs { pe.ffi.sdl3.Sdl3Raw } {
+    let .Some(current)=s.run else { return .Err("No active game to seek") }
+    if tick>current.horizon { return .Err("seek_past_horizon") }
+    let next=current.fork_empty()?
+    next.inputs=current.inputs.clone_tape()
+    next.horizon=current.horizon
+    for snapshot in current.cache {
+        if snapshot.state.tick<=tick { next.cache.push(snapshot.clone_snap()) }
+    }
+    if next.cache.is_empty() { next.cross_program()? }
+    else {
+        let latest=next.cache[next.cache.len()-1u64].clone_snap()
+        next.rewind_program(.Some(latest.state.tick))
+        let _=next.restore_snapshot(latest)?
+    }
+    let bridge=s.replay_code(next)?
+    if s.advance_copy(mut next,mut bridge,tick,18_446_744_073_709_551_615u64) is .Err(why) {
+        close_desktop_guests(mut bridge)
+        return .Err(why.clone())
+    }
+    next.state.play.poses.jumped()
+    s.camera_cut=true
+    if !s.compiled.is_empty() {
+        if next.simulation!=s.compiled[0u64].simulation { s.archive_guest() }
+        else { s.close_compiled_bridge() }
+    }
+    s.compiled=move bridge
+    s.carry=0u64
+    s.told=""
+    s.log.told=next.events.len()
+    s.journal.restart(now_ns)
+    speaker.set_named(named_sounds(next.state.play.named_sounds))
+    speaker.tick(next.state.tick,heard_from_arcade(next.state.play),[],true)
+    s.run=.Some(move next)
+    .Ok(())
+}
+
+
+priv fn next_desktop_id(tape:world.Tape) -> u64 {
+    let next = 1u64
+    for command in tape.commands {
+        let id=command.id
+        if id.starts_with("axes-") || id.starts_with("action-") {
+            let start=if id.starts_with("axes-") {5u64} else {7u64}
+            let bytes:[u8]=id
+            let n=std.num.parse_u64(std.text.from_utf8_lossy(bytes[start..bytes.len()])) catch { _ => 0u64 }
+            if n>=next && n<18_446_744_073_709_551_615u64 { next=n+1u64 }
+        }
+    }
+    next
+}
+
+fn PlaySession.export_recording(mut s:PlaySession,slot:str) -> Result<(),str> needs { std.sys.Fs } {
+    let record=s.saves.recording(slot)?
+    let .Some(row)=RecordOutline.read(record) else { return .Err("Invalid recording") }
+    let folder="${s.data_dir}/recordings"
+    let game=s.game_id
+    if game.is_empty() || game.contains("/") || game.contains("\\") { return .Err("Invalid game id") }
+    let path="${folder}/${game}-${row.ticks}.recording.json"
+    std.sys.Fs.make_dir_all(folder) catch { _ => return .Err("Cannot create recording folder") }
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) && !(st.kind is std.sys.FileKind.File) {
+        return .Err("Invalid recording destination")
+    }
+    std.sys.Fs.write(path,std.bytes.of_str(record)) catch { _ => return .Err("Cannot export recording") }
+    s.persist_field("exported",interface.j_str(path))
+    s.persist_field("error",.Null)
+    .Ok(())
+}
+
+fn PlaySession.open_drop(mut s:PlaySession,path:str,playback:bool) -> Result<(),str> needs { std.sys.Fs } {
+    let st=std.sys.Fs.lstat(path) catch { _ => return .Err("Cannot read recording") }
+    if !(st.kind is std.sys.FileKind.File) { return .Err("Choose a recording file") }
+    if st.len>=536870912u64 { return .Err("Recording must be under 512 MiB.") }
+    let record=std.sys.Fs.read_text(path) catch { _ => return .Err("Cannot read recording") }
+    let item=s.saves.import_recording(record)?
+    s.begin_opening("","",playback,.Some(move item))
+}
+
+/// A dropped path can span multiple UTF-8 event fragments, even across
+/// frames. Accept paths from SDL only, never from an untrusted menu command.
+fn PlaySession.drop_event(mut s:PlaySession,ev:pe.ffi.sdl3.PeSdlEvent) {
+    for i in 0u64..std.num.min<u64>(ev.text_len.to_u64(),64u64) { s.drop_parts.push(ev.text[i]) }
+    if ev.id_b!=0i64 { return }
+    let path=std.text.from_utf8_lossy(s.drop_parts.view_of())
+    s.drop_parts.clear()
+    if s.mode=="loading" || path.is_empty() { return }
+    s.ops.push(.Drop { path, replay:s.import_replay })
+    s.import_replay=false
+}
+
+fn PlaySession.update_opening(
+    mut s:PlaySession,mut devices:DeviceInput,mut speaker:SoundOutput,now_ns:u64,budget_ns:u64,
+) needs { std.sys.Fs,pe.ffi.sdl3.Sdl3Raw } {
+    if s.opening.is_empty() { return }
+    match s.finish_opening(mut speaker,now_ns,budget_ns) {
+        .Ok(.Some(_)) => {
+            devices.menu.clear()
+            devices.let_go()
+            devices.stop_rumble()
+            let deferred=std.mem.replace(mut s.waiting,Vec.new<PlatformOp>())
+            for op in deferred {
+                match op {
+                    .Seek { tick } => {
+                        if s.seek_to(tick,mut speaker,now_ns) is .Err(why) { s.ui.notice=why }
+                    }
+                    .Save { slot } => {
+                        if s.save_slot(slot,now_ns) is .Ok(kept) && slot=="local" {
+                            s.slot_available=true
+                            s.last_saved_tick=.Some(kept.tick)
+                            s.pending_recovery=s.saves.recovery()
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .Ok(.None) => {}
+        .Err(why) => { s.waiting.clear();s.persistence_error(why) }
+    }
+}

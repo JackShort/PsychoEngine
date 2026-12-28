@@ -1,0 +1,781 @@
+/// Portable UI as a live plugin of a game's world (`packages/world/src/plugin_contract.blood`,
+/// 1:1 with `impl SimPlugin for UiPlugin` in `origin/main:plugins/ui/src/sim.rs`).
+///
+/// Exposes `pe_ui.SimState` (`PluginState` with byte-exact `PEUI` v1 snapshots + `PluginServices`)
+/// and `pe_ui.Sim<O>` (`WorldPlugin<SimState, O>`) so `world.Run` binds `packages/interface`
+/// screen & diegetic 3D world-space UI trees, deterministic input event routing, controls/bindings
+/// queries, floating-origin `shift_frame`, `snapshot`/`restore` + `refresh`, and zero-cost dormancy.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_ui
+
+// ============================================================================
+// Diegetic World-Space UI Panels & `@world_coord` Floating-Origin Anchor
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct WorldPanelState {
+    pub id: str
+    pub entity: Option<str>
+    pub position: [f32; 3]
+    pub rotation: [f32; 4]
+    pub size: [f32; 2]
+    pub visible: bool
+}
+
+pub fn WorldPanelState.clone_panel(p: WorldPanelState) -> WorldPanelState {
+    WorldPanelState {
+        id: p.id.clone()
+        entity: match p.entity { .Some(e) => .Some(e.clone()), .None => .None }
+        position: p.position
+        rotation: p.rotation
+        size: p.size
+        visible: p.visible
+    }
+}
+
+pub fn WorldPanelState.to_json(p: WorldPanelState) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", interface.j_str(p.id))
+    o.push("entity", match p.entity { .Some(e) => interface.j_str(e), .None => .Null })
+    let pos = Vec.with_capacity<std.json.Value>(3u64)
+    pos.push(interface.j_f32(p.position[0u64]))
+    pos.push(interface.j_f32(p.position[1u64]))
+    pos.push(interface.j_f32(p.position[2u64]))
+    o.push("position", interface.j_list(pos))
+    let rot = Vec.with_capacity<std.json.Value>(4u64)
+    for i in 0u64..4u64 { rot.push(interface.j_f32(p.rotation[i])) }
+    o.push("rotation", interface.j_list(rot))
+    let sz = Vec.with_capacity<std.json.Value>(2u64)
+    sz.push(interface.j_f32(p.size[0u64]))
+    sz.push(interface.j_f32(p.size[1u64]))
+    o.push("size", interface.j_list(sz))
+    o.push("visible", interface.j_bool(p.visible))
+    o.finish()
+}
+
+/// Compiler-checked `@world_coord` floating-origin anchor for diegetic world-space UI panels.
+@derive(Eq, Show, std.State, std.WorldCoord)
+pub struct UiWorldAnchor {
+    pub frame: std.WorldPos
+    pub panel_positions: Vec<std.WorldPos>
+}
+
+pub fn UiWorldAnchor.zero() -> UiWorldAnchor {
+    UiWorldAnchor {
+        frame: std.WorldPos.zero()
+        panel_positions: Vec.new<std.WorldPos>()
+    }
+}
+
+pub fn UiWorldAnchor.clone_anchor(a: UiWorldAnchor) -> UiWorldAnchor {
+    let ps = Vec.with_capacity<std.WorldPos>(a.panel_positions.len())
+    for i in 0u64..a.panel_positions.len() { ps.push(a.panel_positions[i]) }
+    UiWorldAnchor { frame: a.frame, panel_positions: move ps }
+}
+
+// ============================================================================
+// `pe_ui.SimState` & `pe_ui.Sim<O>`
+// ============================================================================
+
+pub struct SimState {
+    pub ui: UiPluginState
+    pub source_json: str
+    pub controls_json: str
+    pub viewport_size: [f32; 2]
+    pub session: Option<UiReplaySession>
+    pub world_panels: pe_codec.SortedMap<WorldPanelState>
+    pub anchor: UiWorldAnchor
+}
+
+@derive(Copy)
+pub struct Sim<O> {}
+
+priv fn clone_world_panels(m: pe_codec.SortedMap<WorldPanelState>) -> pe_codec.SortedMap<WorldPanelState> {
+    let out = pe_codec.SortedMap.with_capacity<WorldPanelState>(m.len())
+    for i in 0u64..m.len() {
+        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(v) {
+            let _ = out.insert(k.to_owned(), v.clone_panel())
+        }
+    }
+    out
+}
+
+priv fn rebuild_session_for(
+    ui: UiPluginState,
+    source_json: str,
+    viewport_size: [f32; 2],
+) -> Option<UiReplaySession> {
+    if !ui.has_ui || interface.str_trim(source_json).len() == 0u64 {
+        return .None
+    }
+    let parsed = std.json.Value.parse(source_json) catch { std.json.Bad { .. } => return .None }
+    match try build_session_from_source(parsed, viewport_size[0u64], viewport_size[1u64], ui.seed, ui.active_screen) {
+        .Ok(sess) => {
+            sess.sim = ui.clone_state()
+            .Some(move sess)
+        }
+        .Err(_) => .None
+    }
+}
+
+pub fn SimState.sync_anchor(mut s: SimState) {
+    s.anchor.panel_positions.clear()
+    for i in 0u64..s.world_panels.len() {
+        if s.world_panels.val_at_view(i) is .Some(p) {
+            s.anchor.panel_positions.push(std.WorldPos.new(
+                p.position[0u64].to_f64(),
+                p.position[1u64].to_f64(),
+                p.position[2u64].to_f64(),
+            ))
+        }
+    }
+}
+
+pub fn SimState.duplicate(s: SimState) -> SimState {
+    let ui_copy = s.ui.clone_state()
+    let sess = rebuild_session_for(ui_copy.clone_state(), s.source_json, s.viewport_size)
+    if std.mem.replace(mut sess, Option<UiReplaySession>.None) is .Some(taken) {
+        let live = move taken
+        if s.session is .Some(orig) {
+            live.router = orig.router.clone_r()
+            live.time_ms = orig.time_ms
+            live.projection = orig.projection
+            for i in 0u64..orig.commands.len() {
+                live.commands.push(orig.commands[i].clone_cmd())
+            }
+            let _ = try live.update(live.time_ms)
+        }
+        sess = .Some(move live)
+    }
+    SimState {
+        ui: move ui_copy
+        source_json: s.source_json.clone()
+        controls_json: s.controls_json.clone()
+        viewport_size: s.viewport_size
+        session: move sess
+        world_panels: clone_world_panels(s.world_panels)
+        anchor: s.anchor.clone_anchor()
+    }
+}
+
+// ============================================================================
+// Reading `world.Project` / `world.Physics` / `world.Poses`
+// ============================================================================
+
+priv fn world_project_ui_view(project: world.Project) -> UiProjectView {
+    let ui_src: Option<str> = if interface.str_trim(project.ui).len() > 0u64 {
+        .Some(project.ui.clone())
+    } else {
+        .None
+    }
+    let cfg_src: Option<str> = match project.game.plugin_configs.get_view(UI_PLUGIN_ID) {
+        .Some(t) => .Some(t.to_owned())
+        .None => .None
+    }
+    UiProjectView {
+        game_name: project.game.name.clone()
+        game_description: project.game.description.clone()
+        ui_source_json: move ui_src
+        ui_plugin_config_json: move cfg_src
+    }
+}
+
+priv fn parse_vec3_opt(v: std.json.Value, fallback: [f32; 3]) -> [f32; 3] {
+    if v is .List { items } && items.len() >= 3u64 {
+        return [
+            (items.get(0u64).as_f64() ?? fallback[0u64].to_f64()).to_f32(),
+            (items.get(1u64).as_f64() ?? fallback[1u64].to_f64()).to_f32(),
+            (items.get(2u64).as_f64() ?? fallback[2u64].to_f64()).to_f32(),
+        ]
+    }
+    fallback
+}
+
+priv fn parse_vec2_opt(v: std.json.Value, fallback: [f32; 2]) -> [f32; 2] {
+    if v is .List { items } && items.len() >= 2u64 {
+        return [
+            (items.get(0u64).as_f64() ?? fallback[0u64].to_f64()).to_f32(),
+            (items.get(1u64).as_f64() ?? fallback[1u64].to_f64()).to_f32(),
+        ]
+    }
+    fallback
+}
+
+priv fn ui_world_issues(project: world.Project) -> Vec<world.Issue> {
+    let out = Vec.new<world.Issue>()
+    if project.game.plugin_configs.get_view(UI_PLUGIN_ID) is .Some(raw) {
+        let trimmed = interface.str_trim(raw.to_owned())
+        if trimmed.len() > 0u64 {
+            match try std.json.Value.parse(trimmed) {
+                .Err(_) => out.push(world.Issue { path: "game.pluginConfigs.ui", message: "invalid JSON in ui plugin config" })
+                .Ok(val) => {
+                    if val.get_view("initialScreen") is .Some(.Str { value }) {
+                        if value.len() > MAX_SCREEN_LEN {
+                            out.push(world.Issue { path: "game.pluginConfigs.ui.initialScreen", message: "ui.initialScreen exceeds 2048 bytes" })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if interface.str_trim(project.ui).len() > 0u64 && interface.str_trim(project.ui) != "null" {
+        match try std.json.Value.parse(project.ui) {
+            .Err(_) => out.push(world.Issue { path: "ui", message: "invalid JSON in project.ui" })
+            .Ok(uval) => {
+                if uval.get_view("css") is .Some(.Str { value }) && value.trim().len() > 0u64 {
+                    if (try interface.Sheet.parse(value)) is .Err(e) {
+                        out.push(world.Issue { path: "ui.css", message: e.message() })
+                    }
+                }
+                if uval.get_view("jsx") is .Some(.Str { value }) && value.trim().len() > 0u64 {
+                    let jsx_owned: str = value.clone()
+                    if (try interface.jsx_transform(jsx_owned)) is .Err(e) {
+                        out.push(world.Issue { path: "ui.jsx", message: e.message() })
+                    }
+                }
+                if uval.get_view("presentation") is .Some(pv) {
+                    if pv.get_view("controls") is .Some(cv) {
+                        if (try validate_controls(cv.to_owned())) is .Err(e) {
+                            out.push(world.Issue { path: "ui.presentation.controls", message: "${e}" })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn sync_world_panels_from_scene(
+    mut panels: pe_codec.SortedMap<WorldPanelState>,
+    physics: world.Physics,
+    poses: world.Poses,
+) {
+    let keys = panels.keys_cloned()
+    for i in 0u64..keys.len() {
+        let id = keys[i]
+        let .Some(panel) = panels.remove(id) else { continue }
+        if panel.entity is .Some(eid) {
+            if physics.pose(eid) is .Some(bp) {
+                panel.position = bp.translation
+                panel.rotation = bp.rotation
+            } else if poses.get_view(eid) is .Some(ap) {
+                panel.position = ap.at.translation
+                panel.rotation = ap.at.rotation
+                panel.visible = ap.visible
+            }
+        }
+        let _ = panels.insert(id.clone(), move panel)
+    }
+}
+
+// ============================================================================
+// Script Method Catalog (`WorldPlugin.methods`)
+// ============================================================================
+
+pub fn ui_world_methods() -> Vec<world.PluginMethod> {
+    let obj = "{\"type\":\"object\"}"
+    [
+        // Queries
+        world.PluginMethod {
+            name: "status", command: false
+            about: "Read current UI state, tick, revision, activeScreen, focus, and draw counts."
+            args_json: obj.clone(), result_json: obj.clone()
+        },
+        world.PluginMethod {
+            name: "inspect", command: false
+            about: "Inspect measured boxes, focus, and semantics of the live interface tree."
+            args_json: "{\"type\":\"object\",\"properties\":{\"start\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"hidden\":{\"type\":\"boolean\"}}}"
+            result_json: obj.clone()
+        },
+        world.PluginMethod {
+            name: "element", command: false
+            about: "Inspect a single live UI node by ID."
+            args_json: "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"}}}"
+            result_json: obj.clone()
+        },
+        world.PluginMethod {
+            name: "bindings", command: false
+            about: "Resolve active control bindings with an optional remap."
+            args_json: "{\"type\":\"object\",\"properties\":{\"remap\":{\"type\":\"object\"}}}"
+            result_json: obj.clone()
+        },
+        world.PluginMethod {
+            name: "commands", command: false
+            about: "List deterministic UI commands emitted by user input handlers."
+            args_json: obj.clone(), result_json: obj.clone()
+        },
+        world.PluginMethod {
+            name: "drawReport", command: false
+            about: "Inspect live GPU draw quad count, world panels, and canonical draw digest."
+            args_json: obj.clone(), result_json: obj.clone()
+        },
+        world.PluginMethod {
+            name: "worldPanels", command: false
+            about: "Inspect world-space diegetic 3D UI panels and their world coordinates."
+            args_json: obj.clone(), result_json: obj.clone()
+        },
+        world.PluginMethod {
+            name: "schema", command: false
+            about: "Return the portable UI CSS, JSX, helper, and input schema contract."
+            args_json: obj.clone(), result_json: obj.clone()
+        },
+        // Commands
+        world.PluginMethod {
+            name: "setScreen", command: true
+            about: "Switch the active screen identifier and increment the UI revision."
+            args_json: "{\"type\":\"object\",\"required\":[\"screen\"],\"properties\":{\"screen\":{\"type\":\"string\"}}}"
+            result_json: obj.clone()
+        },
+        world.PluginMethod {
+            name: "event", command: true
+            about: "Route a deterministic UI input event through the live interface tree and router."
+            args_json: "{\"type\":\"object\",\"required\":[\"type\"],\"properties\":{\"type\":{\"type\":\"string\"},\"node\":{\"type\":\"string\"},\"atMs\":{\"type\":\"number\"}}}"
+            result_json: obj.clone()
+        },
+        world.PluginMethod {
+            name: "viewport", command: true
+            about: "Resize the logical UI viewport and re-resolve layout."
+            args_json: "{\"type\":\"object\",\"required\":[\"width\",\"height\"],\"properties\":{\"width\":{\"type\":\"number\"},\"height\":{\"type\":\"number\"}}}"
+            result_json: obj.clone()
+        },
+        world.PluginMethod {
+            name: "clearCommands", command: true
+            about: "Drain queued UI commands after gameplay scripts process them."
+            args_json: obj.clone(), result_json: obj.clone()
+        },
+        world.PluginMethod {
+            name: "setWorldPanel", command: true
+            about: "Create or update a diegetic 3D world-space UI panel."
+            args_json: "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"},\"entity\":{\"type\":[\"string\",\"null\"]},\"position\":{\"type\":\"array\"},\"size\":{\"type\":\"array\"},\"visible\":{\"type\":\"boolean\"}}}"
+            result_json: obj.clone()
+        },
+        world.PluginMethod {
+            name: "reset", command: true
+            about: "Reset router focus, timeline, and emitted UI commands."
+            args_json: obj.clone(), result_json: obj.clone()
+        },
+    ]
+}
+
+// ============================================================================
+// Trait Implementations (`PluginState`, `PluginServices`, `WorldPlugin`)
+// ============================================================================
+
+impl pe_plugin.PluginState for SimState {
+    fn snapshot(s: SimState) -> Vec<u8> {
+        pe_plugin.PluginState.snapshot(s.ui)
+    }
+
+    fn restore(mut s: SimState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        pe_plugin.PluginState.restore(mut s.ui, bytes)?
+        if std.mem.replace(mut s.session, Option<UiReplaySession>.None) is .Some(taken) {
+            let live = move taken
+            live.sim = s.ui.clone_state()
+            s.session = .Some(move live)
+        }
+    }
+}
+
+impl world.PluginServices for SimState {}
+
+impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
+    fn id(_p: Sim<O>) -> str { UI_PLUGIN_ID.clone() }
+
+    fn dependencies(_p: Sim<O>) -> Vec<str> { Vec.new<str>() }
+
+    fn optional_dependencies(_p: Sim<O>) -> Vec<str> { Vec.new<str>() }
+
+    /// Exact zero-cost dormancy matching `origin/main:plugins/ui/src/sim.rs::is_project_active`.
+    fn is_active(_p: Sim<O>, project: world.Project) -> bool {
+        is_project_active(world_project_ui_view(project))
+    }
+
+    fn validate_project(_p: Sim<O>, project: world.Project) -> Vec<world.Issue> {
+        ui_world_issues(project)
+    }
+
+    fn methods(_p: Sim<O>) -> Vec<world.PluginMethod> {
+        ui_world_methods()
+    }
+
+    fn start(
+        _p: Sim<O>,
+        project: world.Project,
+        config_json: str,
+        seed: u32,
+        terrain: world.Terrain,
+    ) -> SimState fails { pe_plugin.PluginError } {
+        let view = world_project_ui_view(project)
+        let ui = UiPluginState.from_init(view, config_json, seed)?
+
+        let vp_size: [f32; 2] = [1280.0f32, 720.0f32]
+        let cfg_val = std.json.Value.parse(config_json) catch { std.json.Bad { .. } => std.json.Value.Null }
+        if cfg_val.get_view("viewport") is .Some(vpv) {
+            if vpv.get_view("width") is .Some(wv) { if wv.as_f64() is .Some(w) { vp_size[0u64] = w.to_f32() } }
+            if vpv.get_view("height") is .Some(hv) { if hv.as_f64() is .Some(h) { vp_size[1u64] = h.to_f32() } }
+        }
+
+        let source_json = project.ui.clone()
+        let controls_json = "null"
+        if interface.str_trim(source_json).len() > 0u64 {
+            if (try std.json.Value.parse(source_json)) is .Ok(uval) {
+                if uval.get_view("presentation") is .Some(pv) {
+                    if pv.get_view("controls") is .Some(cv) {
+                        controls_json = cv.encode()
+                    }
+                }
+            }
+        }
+
+        let world_panels = pe_codec.SortedMap.new<WorldPanelState>()
+        for i in 0u64..project.scene.entities.len() {
+            let e = project.scene.entities[i]
+            if e.plugin_data.get_view("ui.Panel") is .Some(raw) {
+                let pv = std.json.Value.parse(raw.to_owned()) catch {
+                    std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid ui.Panel on ${e.id}" }
+                }
+                let pos = project.position_on_ground(e, terrain)
+                let size = match pv.get_view("size") {
+                    .Some(sv) => parse_vec2_opt(sv.to_owned(), [2.0f32, 1.0f32])
+                    .None => [2.0f32, 1.0f32]
+                }
+                let vis = match pv.get_view("visible") { .Some(v) => v.as_bool() ?? true, .None => true }
+                let _ = world_panels.insert(e.id.clone(), WorldPanelState {
+                    id: e.id.clone()
+                    entity: .Some(e.id.clone())
+                    position: pos
+                    rotation: e.transform.rotation
+                    size
+                    visible: vis
+                })
+            }
+        }
+        if cfg_val.get_view("worldPanels") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                let it = items.get(i)
+                let pid = match it.get_view("id") { .Some(.Str { value }) => value.clone(), _ => "panel_${i}" }
+                let ent: Option<str> = match it.get_view("entity") { .Some(.Str { value }) => .Some(value.clone()), _ => .None }
+                let pos = match it.get_view("position") { .Some(v) => parse_vec3_opt(v.to_owned(), [0.0f32, 1.5f32, 0.0f32]), .None => [0.0f32, 1.5f32, 0.0f32] }
+                let size = match it.get_view("size") { .Some(v) => parse_vec2_opt(v.to_owned(), [2.0f32, 1.0f32]), .None => [2.0f32, 1.0f32] }
+                let vis = match it.get_view("visible") { .Some(v) => v.as_bool() ?? true, .None => true }
+                let _ = world_panels.insert(pid.clone(), WorldPanelState {
+                    id: pid, entity: move ent, position: pos, rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], size, visible: vis,
+                })
+            }
+        }
+
+        let session = rebuild_session_for(ui.clone_state(), source_json, vp_size)
+        let st = SimState {
+            ui: move ui
+            source_json: move source_json
+            controls_json: move controls_json
+            viewport_size: vp_size
+            session: move session
+            world_panels: move world_panels
+            anchor: UiWorldAnchor.zero()
+        }
+        st.sync_anchor()
+        st
+    }
+
+    fn post_physics(
+        _p: Sim<O>,
+        mut state: SimState,
+        at: world.PluginTick,
+        _terrain: world.Terrain,
+        _others: O,
+        mut physics: world.Physics,
+        mut poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        state.ui.tick = at.tick
+        if state.ui.update_count < std.u64.MAX {
+            state.ui.update_count += 1u64
+        }
+        if !state.world_panels.is_empty() {
+            sync_world_panels_from_scene(mut state.world_panels, physics, poses)
+            state.sync_anchor()
+        }
+        if std.mem.replace(mut state.session, Option<UiReplaySession>.None) is .Some(taken) {
+            let live = move taken
+            live.sim = state.ui.clone_state()
+            let t_ms = at.tick.to_f32() * (1000.0f32 / 60.0f32)
+            let _ = live.update(t_ms)?
+            state.session = .Some(move live)
+        }
+    }
+
+    fn shift_frame(_p: Sim<O>, mut state: SimState, delta: [f32; 3]) fails { pe_plugin.PluginError } {
+        state.sync_anchor()
+        let neg = std.WorldPos.new(-delta[0u64].to_f64(), -delta[1u64].to_f64(), -delta[2u64].to_f64())
+        std.WorldCoord.shift_frame(mut state.anchor, neg)
+        let keys = state.world_panels.keys_cloned()
+        for i in 0u64..keys.len() {
+            if state.world_panels.remove(keys[i]) is .Some(panel) {
+                if i < state.anchor.panel_positions.len() {
+                    let wp = state.anchor.panel_positions[i]
+                    panel.position = [wp.x.to_f32(), wp.y.to_f32(), wp.z.to_f32()]
+                } else {
+                    panel.position = [
+                        panel.position[0u64] + delta[0u64],
+                        panel.position[1u64] + delta[1u64],
+                        panel.position[2u64] + delta[2u64],
+                    ]
+                }
+                let _ = state.world_panels.insert(keys[i].clone(), move panel)
+            }
+        }
+    }
+
+    fn refresh(
+        _p: Sim<O>,
+        mut state: SimState,
+        _terrain: world.Terrain,
+        physics: world.Physics,
+        poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        if !state.world_panels.is_empty() {
+            sync_world_panels_from_scene(mut state.world_panels, physics, poses)
+            state.sync_anchor()
+        }
+        if state.ui.has_ui && (state.session is .None) {
+            state.session = rebuild_session_for(state.ui.clone_state(), state.source_json, state.viewport_size)
+        } else if std.mem.replace(mut state.session, Option<UiReplaySession>.None) is .Some(taken) {
+            let live = move taken
+            live.sim = state.ui.clone_state()
+            let _ = live.update(live.time_ms)?
+            state.session = .Some(move live)
+        }
+    }
+
+    fn query(
+        _p: Sim<O>,
+        state: SimState,
+        method: str,
+        args_json: str,
+        _at: world.PluginTick,
+        _terrain: world.Terrain,
+        _others: O,
+        _physics: world.Physics,
+        _poses: world.Poses,
+    ) -> str fails { pe_plugin.PluginError } {
+        let args = if interface.str_trim(args_json).len() == 0u64 {
+            interface.j_empty_obj()
+        } else {
+            std.json.Value.parse(args_json) catch {
+                std.json.Bad { .. } => fail pe_plugin.PluginError.InvalidCommand { reason: "invalid JSON args" }
+            }
+        }
+        if method == "status" {
+            let o = std.json.object()
+            o.push("tick", interface.j_u64(state.ui.tick.to_u64()))
+            o.push("seed", interface.j_u64(state.ui.seed.to_u64()))
+            o.push("revision", interface.j_u64(state.ui.revision))
+            o.push("hasUi", interface.j_bool(state.ui.has_ui))
+            o.push("activeScreen", interface.j_str(state.ui.active_screen))
+            o.push("sourceDigest", interface.j_str(state.ui.source_digest))
+            o.push("updateCount", interface.j_u64(state.ui.update_count))
+            o.push("worldPanels", interface.j_u64(state.world_panels.len()))
+            match state.session {
+                .Some(sess) => {
+                    o.push("focus", if sess.router.input.focus.len() == 0u64 { .Null } else { interface.j_str(sess.router.input.focus) })
+                    o.push("quads", interface.j_u64(sess.atlas.quads.len()))
+                    o.push("commands", interface.j_u64(sess.commands.len()))
+                    o.push("drawDigest", interface.j_str(sess.draw_digest()))
+                }
+                .None => {
+                    o.push("focus", .Null)
+                    o.push("quads", interface.j_u64(0u64))
+                    o.push("commands", interface.j_u64(0u64))
+                    o.push("drawDigest", interface.j_str(""))
+                }
+            }
+            return o.finish().encode()
+        }
+        if method == "inspect" {
+            let start = match args.get_view("start") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+            let limit = match args.get_view("limit") { .Some(v) => v.as_u64() ?? 64u64, .None => 64u64 }
+            let hidden = match args.get_view("hidden") { .Some(v) => v.as_bool() ?? false, .None => false }
+            match state.session {
+                .Some(sess) => return sess.tree.inspect(sess.router.input, start, limit, hidden).encode()
+                .None => return "{\"nodes\":[],\"total\":0}"
+            }
+        }
+        if method == "element" {
+            let id = match args.get_view("id") { .Some(.Str { value }) => value.clone(), _ => fail pe_plugin.PluginError.InvalidCommand { reason: "ui.element requires id" } }
+            match state.session {
+                .Some(sess) => {
+                    let elems = sess.tree.elements()
+                    for i in 0u64..elems.len() {
+                        if elems[i].about.id == id { return elems[i].to_json().encode() }
+                    }
+                    return "null"
+                }
+                .None => return "null"
+            }
+        }
+        if method == "bindings" {
+            let controls = std.json.Value.parse(state.controls_json) catch { std.json.Bad { .. } => std.json.Value.Null }
+            let remap = match args.get_view("remap") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+            return resolve_bindings(controls, remap)?.encode()
+        }
+        if method == "commands" {
+            let cs = Vec.new<std.json.Value>()
+            if state.session is .Some(sess) {
+                for i in 0u64..sess.commands.len() { cs.push(sess.commands[i].to_json()) }
+            }
+            let o = std.json.object()
+            o.push("commands", interface.j_list(cs))
+            return o.finish().encode()
+        }
+        if method == "drawReport" {
+            match state.session {
+                .Some(sess) => {
+                    let o = std.json.object()
+                    o.push("drawDigest", interface.j_str(sess.draw_digest()))
+                    o.push("report", sess.atlas.report())
+                    return o.finish().encode()
+                }
+                .None => return "{\"drawDigest\":\"\",\"report\":{\"quads\":0,\"panels\":0}}"
+            }
+        }
+        if method == "worldPanels" {
+            let list = Vec.with_capacity<std.json.Value>(state.world_panels.len())
+            for i in 0u64..state.world_panels.len() {
+                if state.world_panels.val_at_view(i) is .Some(p) { list.push(p.to_json()) }
+            }
+            let o = std.json.object()
+            o.push("panels", interface.j_list(list))
+            return o.finish().encode()
+        }
+        if method == "schema" {
+            return ui_schema_value().encode()
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: UI_PLUGIN_ID.clone(), method: method.clone() }
+    }
+
+    fn command(
+        _p: Sim<O>,
+        mut state: SimState,
+        method: str,
+        args_json: str,
+        at: world.PluginTick,
+        _terrain: world.Terrain,
+        _others: O,
+        mut _physics: world.Physics,
+        mut _poses: world.Poses,
+    ) -> str fails { pe_plugin.PluginError } {
+        let args = if interface.str_trim(args_json).len() == 0u64 {
+            interface.j_empty_obj()
+        } else {
+            std.json.Value.parse(args_json) catch {
+                std.json.Bad { .. } => fail pe_plugin.PluginError.InvalidCommand { reason: "invalid JSON args" }
+            }
+        }
+        if method == "setScreen" {
+            let screen = match args.get_view("screen") {
+                .Some(.Str { value }) => value.clone()
+                _ => fail pe_plugin.PluginError.InvalidCommand { reason: "ui.setScreen requires string screen" }
+            }
+            state.ui.set_active_screen(screen)?
+            if std.mem.replace(mut state.session, Option<UiReplaySession>.None) is .Some(taken) {
+                let live = move taken
+                live.sim = state.ui.clone_state()
+                state.session = .Some(move live)
+            }
+            let o = std.json.object()
+            o.push("accepted", interface.j_bool(true))
+            o.push("activeScreen", interface.j_str(state.ui.active_screen))
+            o.push("revision", interface.j_u64(state.ui.revision))
+            return o.finish().encode()
+        }
+        if method == "event" {
+            let .Some(live) = std.mem.replace(mut state.session, Option<UiReplaySession>.None) else {
+                fail pe_plugin.PluginError.InvalidCommand { reason: "ui.event requires an authored interface" }
+            }
+            let idx = live.timeline.len()
+            let consumed = live.dispatch_event(args, idx) catch {
+                e => {
+                    state.session = .Some(move live)
+                    fail e
+                }
+            }
+            state.ui = live.sim.clone_state()
+            state.ui.tick = at.tick
+            let focus = live.router.input.focus.clone()
+            let cmd_cnt = live.commands.len()
+            let screen = state.ui.active_screen.clone()
+            state.session = .Some(move live)
+            let o = std.json.object()
+            o.push("accepted", interface.j_bool(true))
+            o.push("consumed", interface.j_bool(consumed))
+            o.push("focus", if focus.len() == 0u64 { .Null } else { interface.j_str(focus) })
+            o.push("activeScreen", interface.j_str(screen))
+            o.push("commands", interface.j_u64(cmd_cnt))
+            return o.finish().encode()
+        }
+        if method == "viewport" {
+            let w = match args.get_view("width") { .Some(v) => (v.as_f64() ?? 0.0).to_f32(), .None => 0.0f32 }
+            let h = match args.get_view("height") { .Some(v) => (v.as_f64() ?? 0.0).to_f32(), .None => 0.0f32 }
+            if !std.f32.is_finite(w) || !std.f32.is_finite(h) || w <= 0.0f32 || h <= 0.0f32 {
+                fail pe_plugin.PluginError.InvalidCommand { reason: "ui.viewport requires positive width and height" }
+            }
+            state.viewport_size = [w, h]
+            if std.mem.replace(mut state.session, Option<UiReplaySession>.None) is .Some(taken) {
+                let live = move taken
+                live.viewport.size = [w, h]
+                let _ = live.update(live.time_ms)?
+                state.session = .Some(move live)
+            }
+            state.ui.bump_revision()
+            return "{\"accepted\":true,\"revision\":${state.ui.revision}}"
+        }
+        if method == "clearCommands" {
+            let cleared: u64 = 0u64
+            if std.mem.replace(mut state.session, Option<UiReplaySession>.None) is .Some(taken) {
+                let live = move taken
+                cleared = live.commands.len()
+                live.commands.clear()
+                state.session = .Some(move live)
+            }
+            return "{\"accepted\":true,\"cleared\":${cleared}}"
+        }
+        if method == "setWorldPanel" {
+            let id = match args.get_view("id") {
+                .Some(.Str { value }) => value.clone()
+                _ => fail pe_plugin.PluginError.InvalidCommand { reason: "ui.setWorldPanel requires id" }
+            }
+            let cur = match state.world_panels.remove(id) {
+                .Some(p) => move p
+                .None => WorldPanelState {
+                    id: id.clone(), entity: .None,
+                    position: [0.0f32, 1.5f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+                    size: [2.0f32, 1.0f32], visible: true,
+                }
+            }
+            if args.get_view("entity") is .Some(ev) {
+                cur.entity = match ev { .Str { value } => .Some(value.clone()), _ => .None }
+            }
+            if args.get_view("position") is .Some(pv) { cur.position = parse_vec3_opt(pv.to_owned(), cur.position) }
+            if args.get_view("size") is .Some(sv) { cur.size = parse_vec2_opt(sv.to_owned(), cur.size) }
+            if args.get_view("visible") is .Some(vv) { if vv.as_bool() is .Some(b) { cur.visible = b } }
+            let _ = state.world_panels.insert(id.clone(), move cur)
+            state.sync_anchor()
+            state.ui.bump_revision()
+            return "{\"accepted\":true,\"id\":\"${id}\",\"revision\":${state.ui.revision}}"
+        }
+        if method == "reset" {
+            if std.mem.replace(mut state.session, Option<UiReplaySession>.None) is .Some(taken) {
+                let live = move taken
+                live.router = interface.Router.default()
+                live.commands.clear()
+                live.timeline.clear()
+                let _ = live.update(0.0f32)?
+                state.session = .Some(move live)
+            }
+            state.ui.bump_revision()
+            return "{\"accepted\":true,\"revision\":${state.ui.revision}}"
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: UI_PLUGIN_ID.clone(), method: method.clone() }
+    }
+}

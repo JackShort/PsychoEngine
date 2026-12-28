@@ -1,0 +1,234 @@
+namespace pe_destruction
+
+fn wr_test_block(mut stream: art.VisualStream, lo: pe_math.Vec3, hi: pe_math.Vec3) {
+    let p = [pe_math.Vec3.zero();8]
+    for i in 0u64..8u64 {
+        p[i] = pe_math.Vec3.new(
+            if (i & 1u64) == 0u64 { lo.x } else { hi.x },
+            if (i & 2u64) == 0u64 { lo.y } else { hi.y },
+            if (i & 4u64) == 0u64 { lo.z } else { hi.z })
+    }
+    let faces: [[u64; 4]; 6] = [[0,4,6,2],[1,3,7,5],[0,1,5,4],[2,6,7,3],[0,2,3,1],[4,5,7,6]]
+    for f in faces {
+        let first = stream.vertices.len().to_u32()
+        let n = p[f[1]].sub(p[f[0]]).cross(p[f[2]].sub(p[f[0]])).normalize()
+        for j in f {
+            let v = art.ModelVertex.new(p[j],n,pe_math.Vec2.new(0.3f32,5.0f32))
+            v.color = [200u8,180u8,150u8,255u8]
+            stream.vertices.push(v)
+        }
+        for k in [0u32,1u32,2u32,0u32,2u32,3u32] { stream.indices.push(first+k) }
+    }
+}
+
+fn wr_test_model(blocks: [[pe_math.Vec3; 2]]) -> art.ModelFile {
+    let model = art.Model.none()
+    let stream = art.VisualStream.new()
+    model.source = "test"
+    let lo = blocks[0][0]
+    let hi = blocks[0][1]
+    for bounds in blocks {
+        wr_test_block(mut stream,bounds[0],bounds[1])
+        lo = lo.min(bounds[0])
+        hi = hi.max(bounds[1])
+    }
+    model.pieces.push(art.Piece { first: 0u32, count: stream.indices.len().to_u32(), min: lo.to_array(), max: hi.to_array() })
+    art.ModelFile { model: move model, stream: move stream, detail: art.VisualStream.new(), maps: [] }
+}
+
+test "breakable recipe keeps exact defaults, typed modifiers and regions" {
+    let recipe = WRecipe.read(parse_json_str(r#"{"pattern":{"type":"radial"},"ops":[{"op":"anchor","region":{"shape":"box","center":[0,2,0],"half_extents":[1,1,2]}},{"op":"material","material":"wood","region":{"shape":"sphere","center":[1,0,0],"radius":1}},{"op":"weakPlane","point":[0,1,2],"normal":[1,0,0],"multiplier":2},{"op":"joinStrength","multiplier":0.25},{"op":"unbreakable"},{"op":"cluster","level":3,"id":12}]}"#)?)?
+    assert recipe.ops.len() == 6u64 && recipe.ops[0].anchored
+    assert recipe.pattern.spokes == 8u32 && recipe.pattern.rings == 4u32
+    let .Some(boxed) = recipe.ops[0].area else { assert false; return }
+    assert boxed.contains(pe_math.Vec3.new(1.0f32,1.0f32,2.0f32))
+    assert !boxed.contains(pe_math.Vec3.zero())
+    let json = recipe.json()
+    assert jencode_canonical(json).contains("0.30000001192092896")
+    let again = WRecipe.read(json)?
+    assert jencode_canonical(again.json()) == jencode_canonical(json)
+    for bad in [
+        r#"{"size":[2,-1,3]}"#, r#"{"paint":[1,0,2,1]}"#, r#"{"extra":1}"#,
+        r#"{"ops":[{"op":"weakPlane","point":[1,1,1],"normal":[0,0,0],"multiplier":2}]}"#,
+        r#"{"pattern":{"type":"planar","planes":[]}}"#, r#"{"pattern":{"type":"masonry","stagger":0.8}}"#,
+        r#"{"ops":[{"op":"cluster","level":4,"id":2}]}"#, r#"{"pattern":{"type":"directional","grain":[0,0,0]}}"#
+    ] {
+        let invalid = parse_json_str(bad)?
+        let _ = WRecipe.read(invalid) catch { DestructionError { .. } => continue }
+        assert false
+    }
+}
+
+test "breakable weld follows a shared edge around each separate contact" {
+    let zero = pe_math.Vec3.zero()
+    let one = pe_math.Vec3.one()
+    let file = wr_test_model([[zero,one],[pe_math.Vec3.new(1.0f32,1.0f32,0.0f32),pe_math.Vec3.new(2.0f32,2.0f32,1.0f32)]])
+    let triangles = wr_source(file)?
+    let bodies = wr_solids(mut triangles)
+    assert bodies.len() == 2u64 && bodies[0].closed && bodies[1].closed
+    assert bodies[0].hi == one && bodies[1].lo.y == 1.0f32
+    let w = WWeld.new()
+    assert w.add(pe_math.Vec3.new(0.0019f32,0.0f32,0.0f32)) == 0u32
+    assert w.add(pe_math.Vec3.new(0.0021f32,0.0f32,0.0f32)) == 0u32
+    assert w.add(pe_math.Vec3.new(0.0025f32,0.0f32,0.0f32)) == 1u32
+}
+
+test "breakable three plane cut gives eight closed pieces preserving volume, vertex colours and joints" {
+    let file = wr_test_model([[pe_math.Vec3.zero(),pe_math.Vec3.new(10.0f32,6.0f32,8.0f32)]])
+    let triangles = wr_source(file)?
+    let solids = wr_solids(mut triangles)
+    assert solids.len() == 1u64 && solids[0].closed
+    let center = pe_math.Vec3.new(5.0f32,3.0f32,4.0f32)
+    let planes = [
+        WCutPlane { point: center, normal: pe_math.Vec3.unit_x() },
+        WCutPlane { point: center, normal: pe_math.Vec3.unit_y() },
+        WCutPlane { point: center, normal: pe_math.Vec3.unit_z() }
+    ]
+    let (cut,faces) = wr_slice_planar(triangles.view_of(),solids.view_of(),[.None],planes,WInside { paint: .None, uv: .None, flat: false })
+    std.test.assert_eq("triangle count",140u64,cut.len())
+    std.test.assert_eq("break faces",66u64,faces)
+    let cells = Map.new<u64,bool>()
+    let volume = [0.0f64;8]
+    let owners = Vec.new<u32>()
+    for t in cut {
+        cells.insert(wr_group(t.solid,t.cell),true)
+        let p = t.corners[0].p.as_dvec3()
+        let q = t.corners[1].p.as_dvec3()
+        let r = t.corners[2].p.as_dvec3()
+        volume[t.cell.to_u64()] += p.dot(q.cross(r)) / 6.0f64
+        owners.push(t.cell)
+    }
+    for v in volume { assert std.f64.abs(v-60.0f64) < 0.0001f64 }
+    let zero = WCutPlane { point: pe_math.Vec3.zero(), normal: pe_math.Vec3.zero() }
+    let open_edges = wr_plane_edges(cut.view_of(),solids.view_of(),cells,zero)
+    assert open_edges.len() == 0u64
+    let model = wr_assemble(move file,cut.view_of(),owners.view_of(),8u64)?
+    assert model.model.rig.nodes.len() == 8u64 && model.model.rig.skins.len() == 1u64
+    assert model.stream.indices.len() == 420u64
+    for v in model.stream.vertices {
+        assert v.color == [200u8,180u8,150u8,255u8]
+        assert v.joints[0] < 8u16
+    }
+}
+
+test "breakable grid refuses oversized requests before reserving storage" {
+    let size = pe_math.Vec3.splat(4096.0f32)
+    let file = wr_test_model([[pe_math.Vec3.zero(),size]])
+    for kind in ["voronoi","masonry","directional","clustered","planar"] {
+        let pattern = if kind == "planar" { r#"{"type":"planar","planes":[{"point":[1,1,1],"normal":[1,0,0]}]}"# }
+            else if kind == "clustered" { r#"{"type":"clustered","centers":[[1,1,1]]}"# }
+            else { "{\"type\":\"$kind\"}" }
+        let recipe = WRecipe.read(parse_json_str("{\"size\":[1,1,1],\"pattern\":$pattern}")?)?
+        let _ = wr_cut_mesh(file,recipe) catch {
+            DestructionError { message } => { assert message.contains("over the limit of 65536"); continue }
+        }
+        assert false
+    }
+}
+
+test "breakable sparse buckets keep the nearest two sites distinct" {
+    for x in [3.5f32,8.5f32] {
+        let first = pe_math.Vec3.splat(0.5f32)
+        let cells = wr_grid(pe_math.Vec3.zero(),pe_math.Vec3.new(32.0f32,1.0f32,1.0f32),pe_math.Vec3.one(),true,0.0f32,1u32)?
+        cells.place(first)
+        cells.place(pe_math.Vec3.new(x,0.5f32,0.5f32))
+        for i in 0u64..255u64 { cells.place(pe_math.Vec3.new(20.0f32+i.to_f32()*0.03f32,0.5f32,0.5f32)) }
+        let pair = cells.nearest(first)
+        assert pair.first == 0u32 && pair.second == 1u32
+        assert pair.far == (x-0.5f32)*(x-0.5f32)
+    }
+}
+
+test "breakable voronoi fits the Rust block cut and closes the interior" {
+    let file = wr_test_model([[pe_math.Vec3.zero(),pe_math.Vec3.new(10.0f32,6.0f32,8.0f32)]])
+    let recipe = WRecipe.read(parse_json_str(r#"{"size":[2.5,2.5,2.5],"rubble":0}"#)?)?
+    let cut = wr_cut_mesh(file,recipe)?
+    std.test.assert_eq("surface triangles",9253u64,cut.cut_triangles-cut.break_faces)
+    std.test.assert_eq("interior triangles ${cut.break_faces}, patches ${cut.patches}, after simplification ${cut.triangles.len()}",37869u64,cut.break_faces)
+    std.test.assert_eq("patched triangles",3u64,cut.patches)
+    let cells = Map.new<u64,bool>()
+    for t in cut.triangles { cells.insert(wr_group(t.solid,t.cell),true) }
+    let zero = WCutPlane { point: pe_math.Vec3.zero(), normal: pe_math.Vec3.zero() }
+    let open_edges = wr_plane_edges(cut.triangles.view_of(),cut.solids.view_of(),cells,zero)
+    std.test.assert_eq("open edges",0u64,open_edges.len())
+}
+
+test "breakable radial spokes split an eight centimetre prop without an open seam" {
+    let file = wr_test_model([[pe_math.Vec3.zero(),pe_math.Vec3.new(0.08f32,0.06f32,0.08f32)]])
+    let recipe = WRecipe.read(parse_json_str(r#"{"pattern":{"type":"radial","rings":2,"spokes":4},"rubble":0,"grain":0}"#)?)?
+    let cut = wr_cut_mesh(file,recipe)?
+    let parts = wr_gather(cut,[0u32])
+    assert parts.parts.len() > 1u64
+    let volume = 0.0f64
+    let cells = Map.new<u64,bool>()
+    for t in cut.triangles {
+        cells.insert(wr_group(t.solid,t.cell),true)
+        let a = t.corners[0].p.as_dvec3()
+        let b = t.corners[1].p.as_dvec3()
+        let c = t.corners[2].p.as_dvec3()
+        volume += a.dot(b.cross(c))/6.0f64
+    }
+    let zero = WCutPlane { point: pe_math.Vec3.zero(), normal: pe_math.Vec3.zero() }
+    let open_edges = wr_plane_edges(cut.triangles.view_of(),cut.solids.view_of(),cells,zero)
+    assert open_edges.len() == 0u64
+    assert std.f64.abs(volume-0.000384f64) < 1.0e-6f64
+}
+
+test "breakable rubble uses the original paint and one joint for each heap" {
+    let file = wr_test_model([[pe_math.Vec3.zero(),pe_math.Vec3.new(10.0f32,6.0f32,8.0f32)]])
+    let r = WRecipe.read(parse_json_str(r#"{"size":[2.5,2.5,2.5],"rubble":0.5,"pattern":{"type":"planar","planes":[{"point":[5,3,4],"normal":[1,0,0]}]}}"#)?)?
+    let product = wr_product(move file,r)?
+    let table = WreckTable.read(product.table,pe_math.Mat4.identity())?
+    assert table.parts.len() == 2u64 && table.mounds.len() == 9u64
+    assert product.model.model.rig.nodes.len() == 11u64
+    let counts = [0u64;11]
+    for id in product.model.stream.indices {
+        let v = product.model.stream.vertices[id.to_u64()]
+        let own = v.joints[0].to_u64()
+        counts[own] += 1u64
+        if own >= 2u64 { assert v.color[0] > v.color[1] && v.color[1] > v.color[2] }
+    }
+    for i in 2u64..11u64 { assert counts[i] == (18u64*11u64+84u64*12u64)*3u64 }
+}
+
+test "breakable modifiers control material, seams, anchors and cluster membership in the final table" {
+    let file = wr_test_model([[pe_math.Vec3.zero(),pe_math.Vec3.new(12.0f32,8.0f32,8.0f32)]])
+    let r = WRecipe.read(parse_json_str(r#"{"size":[3,3,3],"rubble":0,"levels":1,"ops":[
+        {"op":"material","region":{"shape":"box","center":[6,7,4],"half_extents":[7,2,5]},"material":"metal"},
+        {"op":"weakPlane","point":[6,4,4],"normal":[0,1,0],"thickness":0.6,"multiplier":0.2},
+        {"op":"unbreakable","region":{"shape":"sphere","center":[2,1,4],"radius":2.5}},
+        {"op":"cluster","region":{"shape":"box","center":[6,7,4],"half_extents":[7,2,5]},"level":0,"id":99}
+    ]}"#)?)?
+    let product = wr_product(move file,r)?
+    let table = WreckTable.read(product.table,pe_math.Mat4.identity())?
+    let metal = false
+    let low = false
+    let cluster = false
+    let seam = false
+    for p in table.parts {
+        if table.materials[p.material.to_u64()].name == "metal" { metal = true }
+        if p.low { low = true }
+        if p.cluster[0] == 99u32 { cluster = true }
+    }
+    for link in table.joins { if std.f32.abs(link.strength-0.2f32) < 0.01f32 { seam = true } }
+    assert metal && low && cluster && seam
+}
+
+test "breakable cluster levels nest and preserve connected parents" {
+    let file = wr_test_model([[pe_math.Vec3.zero(),pe_math.Vec3.new(16.0f32,12.0f32,16.0f32)]])
+    let r = WRecipe.read(parse_json_str(r#"{"size":[2.5,2.5,2.5],"rubble":0,"levels":2,"clusterScale":2}"#)?)?
+    let product = wr_product(move file,r)?
+    let table = WreckTable.read(product.table,pe_math.Mat4.identity())?
+    assert table.levels == 2u8
+    let parent = Map.new<u32,u32>()
+    let top = Map.new<u32,bool>()
+    for p in table.parts {
+        if parent.get_cloned(p.cluster[0]) is .Some(id) { assert id == p.cluster[1] }
+        parent.insert(p.cluster[0],p.cluster[1])
+        top.insert(p.cluster[1],true)
+    }
+    assert parent.len() < table.parts.len() && top.len() < parent.len() && top.len() >= 1u64
+    let levels = [false;3]
+    for link in table.joins { levels[link.level.to_u64()] = true }
+    assert levels[0] && levels[1] && levels[2]
+}

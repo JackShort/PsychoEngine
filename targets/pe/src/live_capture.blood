@@ -1,0 +1,208 @@
+/// Evidence belongs to the launched revision. The stamp records the exact
+/// presented input, which may come from a later Studio update.
+namespace pe
+
+priv fn live_preview_file(
+    mut svc: engine.EngineService, rev: str, mime: str, bytes: Vec<u8>, meta: std.json.Value,
+) -> Result<(std.json.Value, str), engine.EngineFault> needs { std.sys.Fs } {
+    let desc = svc.retain_evidence(rev, mime, bytes.view_of(), live_encoded(meta))?
+    let ext = match mime {
+        "image/png" => "png"
+        "video/webm" => "webm"
+        "video/mp4" => "mp4"
+        "audio/wav" => "wav"
+        _ => "bin"
+    }
+    let path = "${live_build_root(svc)}/.engine/previews/${desc.id}.${ext}"
+    write_file_atomic(path, bytes)?
+    .Ok((engine.parse_json_obj(desc.to_json())?, path))
+}
+
+priv fn live_thumbnail(
+    mut svc: engine.EngineService, rev: str, bytes: [u8], preview: str,
+) -> Result<str, engine.EngineFault> {
+    let img = art.png_decode_rgba(bytes) catch { _ => return .Err(live_bad("invalid PNG capture")) }
+    let w = img.width
+    let h = img.height
+    if w == 0u32 || h == 0u32 { return .Err(live_bad("invalid PNG dimensions")) }
+    for max_width in [768u32, 512u32, 320u32] {
+        let factor = std.f64.min(1.0, std.f64.min(max_width.to_f64()/w.to_f64(), 512.0/h.to_f64()))
+        let width = std.num.max(1u32, (w.to_f64() * factor + 0.5).to_u32())
+        let height = std.num.max(1u32, (h.to_f64() * factor + 0.5).to_u32())
+        let small = art.vt_resize_rgba_triangle(img.rgba.view_of(), w, h, width, height)
+        let pixels = width.to_u64() * height.to_u64()
+        let rgb = Vec.with_capacity<u8>(pixels * 3u64)
+        for i in 0u64..pixels {
+            let j = i * 4u64
+            rgb.push(small[j])
+            rgb.push(small[j + 1u64])
+            rgb.push(small[j + 2u64])
+        }
+        let jpg = art.jpeg_encode_baseline(rgb.view_of(), width, height, 3u8, 81u32) catch {
+            _ => return .Err(live_bad("could not encode preview thumbnail"))
+        }
+        if jpg.len() <= 262144u64 || max_width == 320u32 {
+            let meta = "{\"previewOf\":${encode_str_json(preview)}}"
+            let thumb = svc.retain_evidence(rev, "image/jpeg", jpg.view_of(), meta)?
+            return .Ok(thumb.id)
+        }
+    }
+    .Err(live_bad("could not encode preview thumbnail"))
+}
+
+priv fn live_attach_frame(
+    mut svc: engine.EngineService, rec: LiveGameDiskRecord, bytes: Vec<u8>,
+    meta: std.json.Value, mut out: std.json.Value,
+) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    if !engine.is_valid_png_bytes(bytes.view_of()) { return .Err(live_bad("host returned an invalid capture")) }
+    let (image, path) = live_preview_file(mut svc, rec.revision, "image/png", bytes, meta)?
+    let thumb = live_thumbnail(mut svc, rec.revision, bytes.view_of(), engine.j_req_str(image, "id")?)?
+    cli_set_member(mut out, "previews", live_strings([path]))
+    cli_set_member(mut out, "thumbnails", live_strings([thumb]))
+    cli_set_member(mut out, "artifact", image.clone())
+    cli_set_member(mut out, "image", move image)
+    .Ok(())
+}
+
+priv fn live_stamp_meta(rec: LiveGameDiskRecord, stamp: std.json.Value, source: str) -> Result<std.json.Value, engine.EngineFault> {
+    let build = engine.j_opt_str(stamp, "inputBuild") ?? rec.build.clone()
+    let revision = match engine.j_opt_str(stamp, "inputRevision") {
+        .Some(r) => r
+        .None if build == rec.build => rec.revision.clone()
+        .None => return .Err(live_bad("capture from changed input lacks a revision"))
+    }
+    let meta = std.json.object()
+    meta.push("source", cli_text(source))
+    meta.push("instance", cli_text(rec.instance))
+    meta.push("build", cli_text(rec.build))
+    meta.push("inputBuild", cli_text(build))
+    meta.push("inputRevision", cli_text(revision))
+    meta.push("tick", live_field(stamp, "tick"))
+    meta.push("frame", live_field(stamp, "frame"))
+    .Ok(meta.finish())
+}
+
+priv fn live_retain_frame(
+    mut svc: engine.EngineService, rec: LiveGameDiskRecord, head: Option<str>, mut out: std.json.Value,
+) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    let .Some(.Str { value }) = cli_remove_member(mut out, "png") else {
+        if head is .Some(_) { return .Ok(()) }
+        return .Err(live_bad("missing live PNG"))
+    }
+    let bytes = pe_codec.base64_decode(value) catch { _ => return .Err(live_bad("host returned invalid base64 PNG")) }
+    let meta = if head is .Some(rev) {
+        let info = std.json.object()
+        info.push("source", cli_text("WebGPU live selection"))
+        info.push("instance", cli_text(rec.instance))
+        info.push("build", cli_text(rec.build))
+        info.push("revision", cli_text(rev))
+        for k in ["tick", "frame", "viewMode", "overlays", "annotated", "width", "height"] {
+            info.push(k.clone(), live_field(out, k))
+        }
+        info.finish()
+    } else {
+        let stamp = live_field(out, "stamp")
+        let info = live_stamp_meta(rec, stamp, "WebGPU output")?
+        for k in ["width", "height"] { cli_set_member(mut info, k.clone(), live_field(out, k)) }
+        for k in ["alpha", "gpuFrame"] { cli_set_member(mut info, k.clone(), live_field(stamp, k)) }
+        move info
+    }
+    live_attach_frame(mut svc, rec, bytes, meta, mut out)
+}
+
+priv fn live_still_size(stamp: std.json.Value) -> std.json.Value {
+    let w = engine.j_opt_f64(stamp, "width", 0.0)
+    let h = engine.j_opt_f64(stamp, "height", 0.0)
+    if !(w >= 1.0 && h >= 1.0) { w = 1280.0; h = 720.0 }
+    let scale = std.f64.min(1.0, std.f64.min(3840.0 / w, 2160.0 / h))
+    let dims = Vec.new<std.json.Value>()
+    for n in [w, h] {
+        let whole = std.num.max(64u64, (n * scale + 0.5).to_u64())
+        dims.push(std.json.Value.from_u64(whole - whole % 2u64))
+    }
+    cli_list_value(move dims)
+}
+
+priv fn live_path_requested(args: std.json.Value) -> Result<bool, engine.EngineFault> {
+    let enabled = match args.get_view("pathTrace") {
+        .None | .Some(.Null) => false
+        .Some(.Bool { value }) => value
+        .Some(.Object { .. }) => true
+        _ => return .Err(live_bad("pathTrace must be a boolean or object"))
+    }
+    if enabled && args is .Object { keys, .. } {
+        for i in 0u64..keys.len() {
+            let key = keys[i]
+            if key != "session" && key != "requestKey" && key != "attachment" && key != "pathTrace" {
+                return .Err(live_bad("${key} does not combine with pathTrace"))
+            }
+        }
+    }
+    .Ok(enabled)
+}
+
+priv fn live_path_render_request(
+    rec: LiveGameDiskRecord, args: std.json.Value, seen: std.json.Value,
+) -> Result<std.json.Value, engine.EngineFault> {
+    let camera = live_field(seen, "camera")
+    let stamp = live_field(seen, "stamp")
+    if !(camera.get_view("eye") is .Some(.List { .. })) || !(live_field(camera, "projection") is .Null) {
+        return .Err(live_bad("pathTrace needs a scene with a perspective camera"))
+    }
+    let .Some(raw) = engine.j_opt_str(seen, "recording") else {
+        return .Err(live_bad("this development host is older than pathTrace. Open the game again"))
+    }
+    let lens = std.json.object()
+    for k in ["eye", "target"] {
+        if camera.get_view(k) is .Some(.List { items }) {
+            let xyz = Vec.new<std.json.Value>()
+            for i in 0u64..std.num.min(3u64, items.len()) { xyz.push(items[i].clone()) }
+            lens.push(k.clone(), cli_list_value(move xyz))
+        }
+    }
+    for k in ["fov", "roll"] {
+        if camera.get_view(k) is .Some(v) && v.as_f64() is .Some(_) { lens.push(k.clone(), v.to_owned()) }
+    }
+    let req = std.json.object()
+    req.push("session", live_field(args, "session"))
+    req.push("build", cli_text(engine.j_opt_str(stamp, "inputBuild") ?? rec.build.clone()))
+    req.push("revision", cli_text(engine.j_opt_str(stamp, "inputRevision") ?? rec.revision.clone()))
+    req.push("recording", engine.parse_json_obj(raw)?)
+    req.push("tick", live_field(stamp, "tick"))
+    req.push("camera", lens.finish())
+    req.push("resolution", live_still_size(stamp))
+    req.push("pathTrace", live_field(args, "pathTrace"))
+    req.push("backend", cli_text("native"))
+    .Ok(req.finish())
+}
+
+priv fn live_path_capture(
+    pdir: str, mut svc: engine.EngineService, mut db: Option<engine.SqliteProjectStore>, home: str,
+    rec: LiveGameDiskRecord, args: std.json.Value,
+) -> Result<std.json.Value, engine.EngineFault>
+needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, pe.ffi.sqlite.SqliteRaw } {
+    let held = db is .Some(_)
+    live_unlock(mut db, mut svc)?
+    let seen = live_request(rec, "query", "{\"parts\":[\"camera\"],\"recording\":true}", 20000u64)?
+    let req = live_path_render_request(rec, args, seen)?
+    // Tracing an immutable replay must leave both the browser and authoring
+    // project available. Publish only evidence made by this request.
+    let start = svc.evidence.order.len()
+    let rendered = engine.execute_render_capture(mut svc, home, live_encoded(req))
+    let end = svc.evidence.order.len()
+    if held { reacquire_direct_db(pdir, mut db, mut svc)? }
+    let result = engine.parse_json_obj(rendered?)?
+    if held {
+        for i in start..end {
+            if svc.evidence.descriptors.get_view(svc.evidence.order[i]) is .Some(desc)
+                && svc.evidence.blobs.get_view(desc.digest) is .Some(bytes) {
+                svc.store.save_evidence(desc.clone_desc(), .Some(bytes.view_of()))
+            }
+        }
+    }
+    let image = live_field(result, "image")
+    cli_set_member(mut result, "artifact", move image)
+    cli_set_member(mut result, "instance", cli_text(rec.instance))
+    cli_set_member(mut result, "stamp", live_field(seen, "stamp"))
+    .Ok(move result)
+}

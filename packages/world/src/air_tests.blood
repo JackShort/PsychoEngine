@@ -1,0 +1,71 @@
+namespace world
+
+priv fn climate_test_game() -> Arcade {
+    let a = Arcade.bare(Physics.default(), Terrain.default(), -10.0f32, SdkStore.new("air"))
+    a.day_cycle = 3.0f32
+    a.weather = TickWeather {
+        fog: 1.8f32, wind: -1.25f32, rain: 0.25f32, snow: 0.6f32, clouds: 0.75f32,
+        sun: [-0.4f32, 0.8f32, 0.3f32], sun_strength: 4.0f32, exposure: 2.0f32,
+        snow_cover: .Some(0.4f32), cloud_density: .Some(2.25f32), cloud_type: .Some(0.3f32)
+    }
+    a.atmosphere.sight = true
+    a.atmosphere.optics = .Some(AtmosphereOptics { orbit_period_s: 80.0f32 })
+    a.atmosphere.volumes.push(AirVolume {
+        id: "bank", mist: true, center: [0.0f32, 1.0f32, 0.0f32], radii: [7.0f32, 4.0f32, 5.0f32],
+        density: 0.15f32, velocity: [0.25f32, -0.05f32, 0.0f32], seed: 203u32
+    })
+    a.atmosphere.volumes.push(AirVolume {
+        id: "cumulus", center: [2.0f32, 2.0f32, 1.0f32], radii: [5.0f32, 2.0f32, 7.0f32],
+        density: 0.25f32, velocity: [0.0f32, 0.13f32, -0.21f32], seed: 910u32
+    })
+    move a
+}
+
+priv fn climate_parse(raw: str) -> std.json.Value {
+    std.json.Value.parse(raw) catch { _ => std.json.Value.Null }
+}
+
+test "air sight matches the world reference through moving mist, clouds, clear sky and moonlight" {
+    let a = climate_test_game()
+    let weather = a.weather.current()
+    let eye = [-10.0f32, 1.0f32, 0.0f32]
+    let target = [10.0f32, 1.0f32, 0.0f32]
+    // Sampled with the same volumes against Stage::sample_atmosphere.
+    assert a.atmosphere.visibility(eye, target, 0u32, weather) == 0.07348745316267014f32
+    assert a.atmosphere.visibility(eye, target, 85u32, weather) == 0.0947585254907608f32
+    assert a.atmosphere.visibility([0.0f32, 1.0f32, 0.0f32], target, 300u32, weather) == 0.3516899347305298f32
+    assert a.atmosphere.visibility([-100.0f32, 96.0f32, 0.0f32], [100.0f32, 100.0f32, 0.0f32], 4201u32, weather) == 0.24142824113368988f32
+    assert a.atmosphere.visibility(eye, eye, 2u32, weather) == 1.0f32
+    assert a.atmosphere.visibility(eye, target, 1201u32, weather) == 0.2715648114681244f32
+    let source = Ephemeris.evaluate(a.atmosphere.optics ?? AtmosphereOptics {}, weather, 1.0f32, 1201.0f32 / 60.0f32, 3.0f32)
+    assert source.is_moon && source.solar_visibility == 0.0f32
+    let direct = sky_direct(source.direct, weather)
+    assert direct.distance(pe_math.Vec3.new(0.074781716f32, 0.07439556f32, 0.06849784f32)) < 0.000001f32
+}
+
+test "air sight in play.inspect and frame.scene tracks opening coordinates after a rebase" {
+    let a = climate_test_game()
+    a.runtime.levels = .Some(LevelRuntime {
+        active_level: "air", entered_tick: 0u32, loader: LevelLoaderMachine.new("air")
+        pending_carry: Vec.new<str>(), grid: .None, stream: .None
+        frame_shift: [64.0, -16.0, 32.0], transitions: 0u32
+    })
+    a.camera.eye = [-74.0f32, 17.0f32, -32.0f32]
+    a.camera.target = [-54.0f32, 17.0f32, -32.0f32]
+    let lines = climate_parse(r#"{"sightLines":[{"from":[-74,17,-32],"to":[-54,17,-32]},{"from":[0,1,0],"to":[0,1,0]}]}"#)
+    let .Ok(report) = a.inspect_air(lines, 85u32) else { assert false; return }
+    let .Ok(sample) = a.scene_air(climate_parse(r#"{"point":[-74,17,-32],"to":[-54,17,-32]}"#), 85u32) else { assert false; return }
+    assert report.contains("\"optics\":${sample}")
+    assert report.contains("\"index\":1") && report.contains("\"affectsSight\":true")
+    let decoded = climate_parse(sample)
+    assert decoded.get_view("transmittance") is .Some(q) && q.as_f64() is .Some(v) && v.to_f32() == 0.0947585254907608f32
+    assert decoded.get_view("altitudeM") is .Some(h) && h.as_f64() == .Some(1.0)
+    assert a.scene_air(climate_parse(r#"{"point":[100001,0,0]}"#), 0u32) is .Err(_)
+    assert a.scene_air(climate_parse(r#"{"point":[0,0]}"#), 0u32) is .Err(_)
+    assert a.inspect_air(climate_parse(r#"{"sightLines":"bad"}"#), 0u32) is .Err(_)
+    let oversized = JsonBuf.with_capacity(4200u64)
+    oversized.push_raw("{\"sightLines\":[{}")
+    for _ in 0u64..1024u64 { oversized.push_raw(",{}") }
+    oversized.push_raw("]}")
+    assert a.inspect_air(climate_parse(oversized.into_str()), 1u32) is .Err(why) && why.contains("1024")
+}

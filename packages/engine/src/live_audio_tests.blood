@@ -1,0 +1,53 @@
+/// The calibration signal and tolerances match the Rust live mixer tests.
+namespace engine
+
+test "live_audio_antiphase_sine_preserves_spectrum_loudness_and_clock" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let raw = Vec.with_capacity<u8>(384000u64)
+        for i in 0u64..48000u64 {
+            let tone = (0.5 * std.f64.sin(6.283185307179586*1000.0*i.to_f64()/48000.0)).to_f32()
+            clip_push_u32_le(mut raw,std.f32.to_bits(tone))
+            clip_push_u32_le(mut raw,std.f32.to_bits(-tone))
+        }
+        let .Ok(mix) = measure_live_mix(".",raw.view_of(),48000u32,true) else { assert false; return }
+        let levels = value_below(mix.report,["levels"])
+        let spectrum = value_below(mix.report,["spectrum"])
+        assert std.f64.abs(j_opt_f64(levels,"rmsDbfs",0.0)+9.03) < 0.01
+        assert std.f64.abs(j_opt_f64(levels,"loudnessLkfs",0.0)+6.02) < 0.15
+        assert std.f64.abs(j_opt_f64(spectrum,"dominantBinHz",0.0)-1000.0) < 24.0
+        assert mix.wave.len() == 192044u64
+        assert validate_wav_48k_stereo(mix.wave.view_of(),48000u64).is_ok()
+        let .Some((width,height)) = read_png_dimensions(mix.image.view_of()) else { assert false; return }
+        let .List { items: size } = value_below(mix.report,["axes","size"]) else { assert false; return }
+        assert size[0u64].as_u64() == .Some(width.to_u64()) && size[1u64].as_u64() == .Some(height.to_u64())
+        let .List { items: interval } = value_below(mix.report,["axes","xSeconds"]) else { assert false; return }
+        assert interval[0u64].as_f64() == .Some(0.0) && interval[1u64].as_f64() == .Some(1.0)
+        assert measure_live_mix(".",[0u8,0u8,0u8,0u8,0u8,0u8,192u8,127u8],44100u32,true).is_err()
+    }
+}
+
+test "live_audio_sample_range_buses_and_scheduled_event_boundaries" {
+    let .Ok(request) = parse_json_obj("{\"range\":[100,300],\"buses\":[\"effects\",\"music\"],\"events\":[{\"cue\":\"shot\",\"gain\":1,\"repeat\":8},{\"parameter\":\"volume\",\"value\":0.5,\"offset\":199}]}") else { assert false; return }
+    let command = empty_object()
+    assert live_audio_capture_request(request,mut command).is_ok()
+    assert j_opt_u64(command,"frames",0u64) is .Ok(200u64)
+    assert command.get_view("leadSamples") is .None
+    for raw in [
+        "{\"buses\":[\"music\",\"music\"]}",
+        "{\"buses\":[\"master\",\"ui\"]}",
+        "{\"range\":[0,2],\"frames\":2}",
+        "{\"range\":[5,5]}",
+        "{\"range\":[9007199254740991,9007199254740992]}",
+        "{\"frames\":28800001}",
+        "{\"events\":[{\"stop\":\"x\",\"cue\":\"x\"}]}",
+        "{\"events\":[{\"parameter\":\"x\"}]}",
+        "{\"events\":[{\"cue\":\"x\",\"at\":[0,2]}]}",
+        "{\"events\":[{\"cue\":\"x\",\"pitch\":0.21}]}",
+        "{\"events\":[{\"cue\":\"x\",\"offset\":3},{\"stop\":\"x\",\"offset\":2}]}",
+        "{\"frames\":10,\"events\":[{\"cue\":\"x\",\"offset\":10}]}",
+    ] {
+        let .Ok(args) = parse_json_obj(raw) else { assert false; return }
+        let q = empty_object()
+        assert live_audio_capture_request(args,mut q).is_err()
+    }
+}

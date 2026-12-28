@@ -1,0 +1,181 @@
+/// Three-way line and word diff/merge (1:1 port of `origin/main:plugins/modeler/src/diff.rs`).
+namespace pe_modeler
+
+@derive(Eq, Show)
+pub enum DiffHunk {
+    Same(str)
+    Clash { base: str, ours: str, theirs: str }
+}
+
+/// Longest common subsequence index match from `a` into `b`.
+priv fn lcs_matches(a: [str], b: [str]) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = [Option<u64>.None for _ in 0u64..a.len()]
+    let head = 0u64
+    while head < a.len() && head < b.len() && a[head] == b[head] { head += 1u64 }
+    let tail = 0u64
+    while tail < a.len() - head && tail < b.len() - head && a[a.len() - 1u64 - tail] == b[b.len() - 1u64 - tail] {
+        tail += 1u64
+    }
+    for i in 0u64..head { out[i] = .Some(i) }
+    for i in 0u64..tail { out[a.len() - 1u64 - i] = .Some(b.len() - 1u64 - i) }
+    let xn = a.len() - head - tail
+    let yn = b.len() - head - tail
+    if xn == 0u64 || yn == 0u64 || xn * yn > 4_000_000u64 { return out }
+
+    let wide = yn + 1u64
+    let best = Vec.filled<u16>((xn + 1u64) * wide, 0u16)
+    for bi in 0u64..xn {
+        let i = xn - 1u64 - bi
+        for bj in 0u64..yn {
+            let j = yn - 1u64 - bj
+            best[i * wide + j] = if a[head + i] == b[head + j] {
+                best[(i + 1u64) * wide + j + 1u64].saturating_add(1u16)
+            } else {
+                std.num.max(best[(i + 1u64) * wide + j], best[i * wide + j + 1u64])
+            }
+        }
+    }
+    let (i, j) = (0u64, 0u64)
+    while i < xn && j < yn {
+        if a[head + i] == b[head + j] {
+            out[head + i] = .Some(head + j)
+            i += 1u64; j += 1u64
+        } else if best[(i + 1u64) * wide + j] >= best[i * wide + j + 1u64] {
+            i += 1u64
+        } else {
+            j += 1u64
+        }
+    }
+    out
+}
+
+priv fn join_slice(parts: [str], from: u64, to: u64) -> str {
+    let s = ""
+    for i in from..to { s.push(parts[i]) }
+    s
+}
+
+priv fn eq_slice(a: [str], a0: u64, a1: u64, b: [str], b0: u64, b1: u64) -> bool {
+    if a1 - a0 != b1 - b0 { return false }
+    for k in 0u64..(a1 - a0) {
+        if a[a0 + k] != b[b0 + k] { return false }
+    }
+    true
+}
+
+priv fn push_same(mut out: Vec<DiffHunk>, text: str) {
+    if text.is_empty() { return }
+    if !out.is_empty() {
+        let last_idx = out.len() - 1u64
+        if out[last_idx] is .Same(prev) {
+            let merged = prev.clone()
+            merged.push(text)
+            out[last_idx] = .Same(move merged)
+            return
+        }
+    }
+    out.push(.Same(text.clone()))
+}
+
+priv fn three_way(base: [str], ours: [str], theirs: [str]) -> Vec<DiffHunk> {
+    let left = lcs_matches(base, ours)
+    let right = lcs_matches(base, theirs)
+    let out = Vec.new<DiffHunk>()
+    let (b, o, t) = (0u64, 0u64, 0u64)
+    while true {
+        if b < base.len() && left[b] == .Some(o) && right[b] == .Some(t) {
+            push_same(mut out, base[b])
+            b += 1u64; o += 1u64; t += 1u64
+            continue
+        }
+        let (eb, eo, et) = (base.len(), ours.len(), theirs.len())
+        for k in b..base.len() {
+            if left[k] is .Some(lo) {
+                if right[k] is .Some(rt) {
+                    eb = k; eo = lo; et = rt
+                    break
+                }
+            }
+        }
+        if eq_slice(base, b, eb, ours, o, eo) {
+            push_same(mut out, join_slice(theirs, t, et))
+        } else if eq_slice(base, b, eb, theirs, t, et) || eq_slice(ours, o, eo, theirs, t, et) {
+            push_same(mut out, join_slice(ours, o, eo))
+        } else {
+            out.push(.Clash {
+                base: join_slice(base, b, eb)
+                ours: join_slice(ours, o, eo)
+                theirs: join_slice(theirs, t, et)
+            })
+        }
+        b = eb; o = eo; t = et
+        if b == base.len() && o == ours.len() && t == theirs.len() { break }
+    }
+    out
+}
+
+priv fn split_lines_inclusive(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let bytes: [u8] = s
+    let start = 0u64
+    for i in 0u64..bytes.len() {
+        if bytes[i] == 10u8 {
+            out.push(s[start..(i + 1u64)].clone())
+            start = i + 1u64
+        }
+    }
+    if start < bytes.len() { out.push(s[start..bytes.len()].clone()) }
+    out
+}
+
+priv fn split_words_tokens(s: str) -> Vec<str> {
+    let is_word = |b: u8| -> bool {
+        (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            || b == 95u8 || b == 36u8 || b == 46u8
+    }
+    let out = Vec.new<str>()
+    let bytes: [u8] = s
+    if bytes.is_empty() { return out }
+    let start = 0u64
+    let prev_w = is_word(bytes[0u64])
+    for i in 1u64..bytes.len() {
+        let cur_w = is_word(bytes[i])
+        if !(prev_w && cur_w) {
+            out.push(s[start..i].clone())
+            start = i
+        }
+        prev_w = cur_w
+    }
+    if start < bytes.len() { out.push(s[start..bytes.len()].clone()) }
+    out
+}
+
+/// Three-way line-level merge returning hunks.
+pub fn diff_lines(base: str, ours: str, theirs: str) -> Vec<DiffHunk> {
+    let b = split_lines_inclusive(base)
+    let o = split_lines_inclusive(ours)
+    let t = split_lines_inclusive(theirs)
+    three_way(b.view_of(), o.view_of(), t.view_of())
+}
+
+/// Three-way word-level merge for a conflicting hunk. Returns `.None` when both sides edited the same words.
+pub fn diff_words(base: str, ours: str, theirs: str) -> Option<str> {
+    let b = split_words_tokens(base)
+    let o = split_words_tokens(ours)
+    let t = split_words_tokens(theirs)
+    let hunks = three_way(b.view_of(), o.view_of(), t.view_of())
+    let out = ""
+    for h in hunks {
+        match h {
+            .Same(text) => out.push(text)
+            .Clash { base: cb, ours: co, theirs: ct } => {
+                if cb.is_empty() && co.ends_with("\n") && ct.ends_with("\n") {
+                    out.push(co); out.push(ct)
+                } else {
+                    return .None
+                }
+            }
+        }
+    }
+    .Some(move out)
+}

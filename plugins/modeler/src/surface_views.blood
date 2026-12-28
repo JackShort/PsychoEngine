@@ -1,0 +1,135 @@
+/// Display transforms for unlit model diagnostics shared by CPU and GPU preview.
+namespace pe_modeler
+
+pub fn encoded(rgb: Vec3) -> [u8;3] {
+    [kernel.single.byte(kernel.preview.encode(rgb.x)),kernel.single.byte(kernel.preview.encode(rgb.y)),kernel.single.byte(kernel.preview.encode(rgb.z))]
+}
+
+priv const DIGITS: [[u8;5];8]=[
+    [7,5,5,5,7],[2,6,2,2,7],[7,1,7,4,7],[7,1,3,1,7],
+    [5,5,7,1,1],[7,4,7,1,7],[7,4,7,5,7],[7,1,2,2,2]
+]
+priv fn checker_square(u:f64,v:f64)->Vec3 {
+    let x=(u-std.f64.floor(u))*8.0
+    let y=(v-std.f64.floor(v))*8.0
+    let col=std.num.min(x.to_u64(),7u64); let row=std.num.min(y.to_u64(),7u64)
+    let light=(col+row)%2==0
+    let warm=col.to_f32()/7.0f32; let cool=row.to_f32()/7.0f32
+    let a=((x-std.f64.floor(x))*12.0).to_i64()
+    let b=((y-std.f64.floor(y))*12.0).to_i64()
+    let arrow=if b>=1 && b<=3 { std.i64.abs(2*a-11)<=2*b-1 } else { b==4 && (a==5 || a==6) }
+    let digit=|n:u64,left:i64|->bool {
+        b>=6 && b<11 && a>=left && a<left+3 && (DIGITS[n][(b-6).to_u64()].to_u32()>>(2-a+left).to_u32())&1u32==1u32
+    }
+    if arrow || digit(col,2) || digit(row,7) { return Vec3.ONE*(if light {0.02f32} else {0.85f32}) }
+    Vec3.new(0.62f32+0.38f32*warm,0.86f32-0.14f32*warm,0.62f32+0.38f32*cool)*(if light {0.62f32} else {0.16f32})
+}
+
+priv fn uv_step(values:[[f32;4]], i:u64, delta:u64, forward:bool, backward:bool)->DVec2 {
+    let v=values[i]
+    let best=DVec2.ZERO
+    let least=1.0e30
+    for sign in [1.0f64,-1.0] {
+        if (sign>0.0 && !forward) || (sign<0.0 && !backward) { continue }
+        let j=if sign>0.0 {i+delta} else {i-delta}
+        let other=values[j]
+        if other[3]<=0.0f32 {continue}
+        let d=DVec2.new((other[0]-v[0]).to_f64(),(other[1]-v[1]).to_f64())*sign
+        let len=DVec2.length(d)
+        if len<least && len<=v[2].to_f64()*1.5+1.0e-6 {best=d; least=len}
+    }
+    best
+}
+
+priv fn checked_uv(values:[[f32;4]],i:u64,width:u64)->[u8;3] {
+    let here=values[i]
+    if here[2]<1.0e-8f32 {return encoded(Vec3.ONE*0.16f32)}
+    let x=i%width
+    let dx=uv_step(values,i,1,x+1<width,x>0)
+    let dy=uv_step(values,i,width,i+width<values.len(),i>=width)
+    let sum=Vec3.ZERO
+    for k in 0u64..16 {
+        let da=((k%4).to_f64()+0.5)*0.25-0.5
+        let db=((k/4).to_f64()+0.5)*0.25-0.5
+        let d=dx*da+dy*db
+        sum=sum+checker_square(here[0].to_f64()+d.x,here[1].to_f64()+d.y)
+    }
+    encoded(sum*0.0625f32)
+}
+
+pub fn diagnostic_clay(n:DVec3)->Vec3 {
+    let key=kernel.unit_or_zero(DVec3.new(-0.45,0.65,0.6))
+    let fill=kernel.unit_or_zero(DVec3.new(0.75,-0.3,0.45))
+    let lit=|d:DVec3|->f64 {kernel.clamp(DVec3.dot(n,d),0.0,1.0)}
+    let c=Vec3.new(0.034f32,0.031f32,0.03f32)+Vec3.new(0.46f32,0.41f32,0.37f32)*pe_math.libm_pow(kernel.clamp(DVec3.dot(n,key)*0.85+0.15,0.0,1.0),1.6).to_f32()
+    c=c+Vec3.new(0.05f32,0.06f32,0.078f32)*lit(fill).to_f32()
+    c=c+Vec3.ONE*(0.42*pe_math.libm_pow(lit(kernel.unit_or_zero(key+DVec3.Z)),48.0)).to_f32()
+    let edge=kernel.clamp(n.z/0.45,0.0,1.0)
+    c*(0.45+0.55*edge*edge*(3.0-2.0*edge)).to_f32()
+}
+
+pub fn model_palette(tag:u32)->[u8;3] {
+    let phase=kernel.TAU*((tag.to_u64()*0x9e3779b9u64)&0xffff_ffffu64).to_f64()/4294967295.0
+    let out:[u8;3]=[0;3]
+    for k in 0u64..3 {out[k]=kernel.round(140.0+106.0*kernel.cos(phase-kernel.TAU*k.to_f64()/3.0)).to_u8()}
+    out
+}
+
+pub fn filmic(v:f32)->f32 {
+    let x=kernel.single.max(0.0f32,v)
+    x*(2.51f32*x+0.03f32)/(x*(2.43f32*x+0.59f32)+0.14f32)
+}
+
+priv fn display_value(pass:str,v:[f32;4],lo:[f32;3],hi:[f32;3],exposure:f32)->[u8;3] {
+    let x=v[0]; let y=v[1]; let z=v[2]
+    let byte=|u:f32|->u8 { kernel.single.byte(u) }
+    match pass {
+        "normals" | "geomNormals" | "tangents" | "bitangents" => [byte(x*0.5f32+0.5f32),byte(y*0.5f32+0.5f32),byte(z*0.5f32+0.5f32)]
+        "roughness" => [byte(x);3]
+        "metallic" => [byte(y);3]
+        "ao" => [byte(z);3]
+        "tangentSign" => if y==0.0f32 {[110,110,110]} else if z>0.5f32 && x*y<0.0f32 {[232,32,168]} else if x<0.0f32 {[240,150,48]} else {[70,128,214]}
+        "backfaces" => if x>0.5f32 {[74,122,190]} else {[222,58,44]}
+        "uv" => {
+            let wrap=|a:f32|->f32 {if a>=0.0f32 && a<=1.0f32 {a} else {a-std.f32.floor(a)}}
+            let outside=x < -1.0e-4f32 || x>1.0001f32 || y < -1.0e-4f32 || y>1.0001f32
+            [byte(wrap(x)),byte(wrap(y)),if outside {140u8} else {0u8}]
+        }
+        "albedo" | "matcap" => encoded(Vec3.new(x,y,z))
+        "position" => {
+            let out:[u8;3]=[0;3]
+            for k in 0u64..3 { if hi[k]>lo[k] {out[k]=byte((v[k]-lo[k])/(hi[k]-lo[k]))} }
+            out
+        }
+        "material" | "shadow" | "airVisibility" | "skin" | "depth" | "deviceDepth" | "ids" | "materialIds" | "wireframe" | "cost" => [byte(x),byte(y),byte(z)]
+        _ => {
+            let a=exposure*0.87f32
+            encoded(Vec3.new(filmic(x*a),filmic(y*a),filmic(z*a)))
+        }
+    }
+}
+
+pub fn display_pass(pass:str,size:[u32;2],values:[[f32;4]],exposure:f32,empty:[u8;3])->Picture {
+    let pic=Picture.blank(size[0],size[1],[empty[0],empty[1],empty[2],255])
+    let lo:[f32;3]=[1.0e30f32;3]
+    let hi:[f32;3]=[-1.0e30f32;3]
+    if pass=="position" {
+        for v in values {
+            if v[3]<=0.0f32 {continue}
+            for k in 0u64..3 {lo[k]=kernel.single.min(lo[k],v[k]); hi[k]=kernel.single.max(hi[k],v[k])}
+        }
+    }
+    for i in 0..values.len() {
+        if values[i][3]<=0.0f32 {continue}
+        let color=if pass=="uvChecker" {checked_uv(values,i,size[0].to_u64())} else {display_value(pass,values[i],lo,hi,exposure)}
+        for k in 0u64..3 {pic.rgba[i*4+k]=color[k]}
+    }
+    pic
+}
+
+test "the UV diagnostic counts from the top left and shows a direction" {
+    let ink=|u:f64,v:f64|->bool {let c=checker_square(u/96.0,v/96.0); c.x==c.y && c.y==c.z}
+    assert ink(5.5,1.5) && !ink(3.5,1.5) && ink(3.5,3.5) && ink(5.5,4.5) && !ink(3.5,4.5)
+    assert ink(14.5,10.5) && ink(16.5,10.5) && !ink(20.5,8.5)
+    assert checker_square(0.002,0.002).x>0.3f32 && checker_square(0.127,0.002).x<0.3f32
+}

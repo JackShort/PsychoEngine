@@ -13,8 +13,10 @@
 
 #include "pe_crash.h"
 
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <execinfo.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
@@ -26,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
 #include <time.h>
@@ -45,7 +48,8 @@
 #endif
 
 #define PE_ALTSTACK_SIZE  65536
-#define PE_MAX_FRAMES     48
+#define PE_MAX_FRAMES     100
+#define PE_REPORTS_KEPT   5
 #define PE_REPORT_CAP     65536
 #define PE_WATCHER_WAIT_MS 5000
 
@@ -59,7 +63,12 @@ typedef struct PeFaultSnapshot {
     int       si_code;
     uintptr_t si_addr;
     uintptr_t pc;
+    uintptr_t sp;
     uintptr_t fp;
+    uintptr_t lr;
+    uint32_t  how;
+    uint32_t  is_overflow;
+    uint32_t  is_main_thread;
     uintptr_t frames[PE_MAX_FRAMES];
     uint32_t  frame_count;
 } PeFaultSnapshot;
@@ -71,6 +80,7 @@ static struct {
     _Atomic uint32_t closing;
     _Atomic uint32_t handling_fault;
     _Atomic uint32_t data_lock;
+    _Atomic uint32_t desktop_mode;
 
     int       wake_pipe[2];
     int       done_pipe[2];
@@ -82,19 +92,27 @@ static struct {
     struct sigaction prev_actions[PE_FATAL_SIG_COUNT];
     bool             prev_actions_valid[PE_FATAL_SIG_COUNT];
 
-    char report_dir[512];
+    uint64_t start_ns;
+    char report_dir[1024];
     char name[128];
     char engine[128];
-    char game[128];
+    char game[256];
     char version[128];
     char card[256];
     char os_ver[160];
+    char os_short[96];
+    char arch_name[32];
+    char prog_name[128];
     char symbol_id[96];
-    char home_dir[256];
+    char home_dir[512];
     char user_name[128];
+    char data_dir[512];
+    char content_dir[512];
+    char exe_dir[512];
 
     char     log_lines[PE_CRASH_LOG_CAP][PE_CRASH_LOG_LINE_MAX];
     uint32_t log_lens[PE_CRASH_LOG_CAP];
+    double   log_times_s[PE_CRASH_LOG_CAP];
     uint32_t log_head;
     uint32_t log_count;
     uint32_t log_total;
@@ -179,22 +197,74 @@ static void bw_put_hex(BufWriter *w, uint64_t v, size_t min_digits) {
     while (n > 0) bw_put_char(w, tmp[--n]);
 }
 
+static uint64_t monotonic_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    }
+    return 0;
+}
+
+static void bw_put_u64_pad(BufWriter *w, uint64_t v, size_t width, char pad) {
+    char tmp[24];
+    size_t n = 0;
+    if (v == 0) {
+        tmp[n++] = '0';
+    } else {
+        while (v > 0 && n < sizeof(tmp)) {
+            tmp[n++] = (char)('0' + (v % 10));
+            v /= 10;
+        }
+    }
+    while (n < width) bw_put_char(w, pad), width--;
+    while (n > 0) bw_put_char(w, tmp[--n]);
+}
+
+static void bw_put_fixed(BufWriter *w, double v, uint32_t decimals) {
+    if (v < 0.0) {
+        bw_put_char(w, '-');
+        v = -v;
+    }
+    uint64_t scale = 1;
+    for (uint32_t i = 0; i < decimals; i++) scale *= 10;
+    uint64_t scaled = (uint64_t)(v * (double)scale + 0.5);
+    bw_put_u64(w, scaled / scale);
+    bw_put_char(w, '.');
+    bw_put_u64_pad(w, scaled % scale, decimals, '0');
+}
+
 static void bw_put_redacted(BufWriter *w, const char *s, size_t n) {
     if (!s || n == 0) return;
-    size_t home_len = strlen(g_crash.home_dir);
-    size_t user_len = strlen(g_crash.user_name);
+    const char *pats[5] = {
+        g_crash.data_dir,
+        g_crash.content_dir,
+        g_crash.exe_dir,
+        g_crash.home_dir,
+        g_crash.user_name,
+    };
+    const char *reps[5] = {
+        "<game data>",
+        "<game content>",
+        "<game folder>",
+        "<home>",
+        "<user>",
+    };
+    size_t lens[5];
+    for (int k = 0; k < 5; k++) lens[k] = strlen(pats[k]);
     size_t i = 0;
     while (i < n && w->len < w->cap) {
-        if (home_len >= 3 && i + home_len <= n &&
-            memcmp(s + i, g_crash.home_dir, home_len) == 0) {
-            bw_put_cstr(w, "<home>");
-            i += home_len;
-            continue;
+        int best = -1;
+        size_t best_len = 0;
+        for (int k = 0; k < 5; k++) {
+            if (lens[k] >= 3 && lens[k] > best_len && i + lens[k] <= n &&
+                memcmp(s + i, pats[k], lens[k]) == 0) {
+                best = k;
+                best_len = lens[k];
+            }
         }
-        if (user_len >= 3 && i + user_len <= n &&
-            memcmp(s + i, g_crash.user_name, user_len) == 0) {
-            bw_put_cstr(w, "<user>");
-            i += user_len;
+        if (best >= 0) {
+            bw_put_cstr(w, reps[best]);
+            i += best_len;
             continue;
         }
         bw_put_char(w, s[i++]);
@@ -350,7 +420,75 @@ static void detect_symbol_id(char *dst, size_t cap) {
 #endif
 }
 
+static void detect_os_and_prog(void) {
+    detect_os_version(g_crash.os_ver, sizeof(g_crash.os_ver));
+    BufWriter sw = { .buf = g_crash.os_short, .cap = sizeof(g_crash.os_short) - 1, .len = 0 };
+#if defined(__APPLE__)
+    char prod[64] = {0};
+    size_t sz = sizeof(prod) - 1;
+    (void)sysctlbyname("kern.osproductversion", prod, &sz, NULL, 0);
+    bw_put_cstr(&sw, "macOS ");
+    bw_put_cstr(&sw, prod[0] ? prod : "unknown");
+#else
+    struct utsname u;
+    if (uname(&u) == 0) {
+        bw_put_cstr(&sw, u.sysname);
+        bw_put_char(&sw, ' ');
+        bw_put_cstr(&sw, u.release);
+    } else {
+        bw_put_cstr(&sw, "Linux");
+    }
+#endif
+    g_crash.os_short[sw.len] = '\0';
+
+#if defined(__aarch64__)
+    copy_slice_to_cstr(g_crash.arch_name, sizeof(g_crash.arch_name), (const uint8_t *)"aarch64", 7);
+#elif defined(__x86_64__)
+    copy_slice_to_cstr(g_crash.arch_name, sizeof(g_crash.arch_name), (const uint8_t *)"x86_64", 6);
+#else
+    copy_slice_to_cstr(g_crash.arch_name, sizeof(g_crash.arch_name), (const uint8_t *)"unknown", 7);
+#endif
+
+    g_crash.prog_name[0] = '\0';
+#if defined(__APPLE__)
+    const char *img0 = _dyld_get_image_name(0);
+    if (img0 && img0[0]) {
+        const char *base = strrchr(img0, '/');
+        base = base ? base + 1 : img0;
+        copy_slice_to_cstr(g_crash.prog_name, sizeof(g_crash.prog_name), (const uint8_t *)base, (uint64_t)strlen(base));
+    }
+#endif
+    if (!g_crash.prog_name[0]) {
+        const char *nm = g_crash.name[0] ? g_crash.name : "psychoengine-player";
+        copy_slice_to_cstr(g_crash.prog_name, sizeof(g_crash.prog_name), (const uint8_t *)nm, (uint64_t)strlen(nm));
+    }
+}
+
 /* --- Signal name & code helpers --- */
+
+static const char *signal_short_name(int sig) {
+    switch (sig) {
+        case SIGSEGV: return "SIGSEGV";
+        case SIGBUS:  return "SIGBUS";
+        case SIGILL:  return "SIGILL";
+        case SIGFPE:  return "SIGFPE";
+        case SIGTRAP: return "SIGTRAP";
+        case SIGABRT: return "SIGABRT";
+        default:      return "UNKNOWN";
+    }
+}
+
+static const char *signal_human_desc(int sig) {
+    switch (sig) {
+        case SIGSEGV:
+        case SIGBUS:  return "access violation";
+        case SIGILL:  return "illegal instruction";
+        case SIGFPE:  return "arithmetic error";
+        case SIGTRAP: return "a check in the program or a library failed";
+        case SIGABRT: return "the program or a library gave up";
+        default:      return "signal";
+    }
+}
 
 static const char *signal_name(int sig) {
     switch (sig) {
@@ -465,6 +603,399 @@ static size_t format_report_into(
     return w.len;
 }
 
+/* --- Desktop crash report formatter & file manager (`origin/main:crates/desktop/src/crash.rs`) --- */
+
+static const char *k_saved_notice = "A report was saved on this computer. It has not been sent to anyone.";
+
+typedef struct UtcTime {
+    uint64_t year, month, day, hour, minute, second, millis;
+} UtcTime;
+
+static UtcTime utc_time_now(void) {
+    struct timeval tv;
+    if (gettimeofday(&tv, NULL) != 0) {
+        tv.tv_sec = (time_t)time(NULL);
+        tv.tv_usec = 0;
+    }
+    uint64_t secs = tv.tv_sec > 0 ? (uint64_t)tv.tv_sec : 0;
+    uint64_t ms = tv.tv_usec >= 0 ? (uint64_t)(tv.tv_usec / 1000) : 0;
+    uint64_t days = secs / 86400ULL + 719468ULL;
+    uint64_t era = days / 146097ULL;
+    uint64_t day = days % 146097ULL;
+    uint64_t year = (day - day / 1460ULL + day / 36524ULL - day / 146096ULL) / 365ULL;
+    day = day - (365ULL * year + year / 4ULL - year / 100ULL);
+    uint64_t mp = (5ULL * day + 2ULL) / 153ULL;
+    UtcTime t;
+    t.year   = era * 400ULL + year + (mp >= 10ULL ? 1ULL : 0ULL);
+    t.month  = mp < 10ULL ? mp + 3ULL : mp - 9ULL;
+    t.day    = day - (153ULL * mp + 2ULL) / 5ULL + 1ULL;
+    t.hour   = (secs / 3600ULL) % 24ULL;
+    t.minute = (secs / 60ULL) % 60ULL;
+    t.second = secs % 60ULL;
+    t.millis = ms;
+    return t;
+}
+
+static void bw_put_place_plain(BufWriter *w, uintptr_t addr) {
+    Dl_info dli;
+    if (addr != 0 && dladdr((const void *)addr, &dli) != 0 && dli.dli_fname && dli.dli_fbase) {
+        const char *base = strrchr(dli.dli_fname, '/');
+        base = base ? base + 1 : dli.dli_fname;
+        bw_put_cstr(w, base);
+        bw_put_char(w, '+');
+        uint64_t off = addr >= (uintptr_t)dli.dli_fbase ? (uint64_t)(addr - (uintptr_t)dli.dli_fbase) : 0;
+        bw_put_hex(w, off, 1);
+    } else {
+        bw_put_cstr(w, "no module, ");
+        bw_put_hex(w, (uint64_t)addr, 1);
+    }
+}
+
+static void bw_put_place_full(BufWriter *w, uintptr_t addr) {
+    bw_put_place_plain(w, addr);
+    Dl_info dli;
+    if (addr != 0 && dladdr((const void *)addr, &dli) != 0 && dli.dli_fname && dli.dli_fbase && dli.dli_sname) {
+        const char *base = strrchr(dli.dli_fname, '/');
+        base = base ? base + 1 : dli.dli_fname;
+        /* Program symbols are resolved offline by scripts/crash_symbols.py (matches origin/main). */
+        if (strcmp(base, g_crash.prog_name) != 0 && (uintptr_t)dli.dli_saddr > (uintptr_t)dli.dli_fbase) {
+            bw_put_cstr(w, "  ");
+            bw_put_cstr(w, dli.dli_sname);
+        }
+    }
+}
+
+static void bw_put_fault_what(BufWriter *w, const PeFaultSnapshot *f) {
+    if (f->is_overflow) {
+        bw_put_cstr(w, "stack overflow");
+    } else {
+        bw_put_cstr(w, signal_human_desc(f->sig));
+        if (f->sig == SIGSEGV || f->sig == SIGBUS) {
+            const char *how_str = NULL;
+            if (f->how == 1) how_str = "reading";
+            else if (f->how == 2) how_str = "writing";
+            else if (f->how == 3) how_str = "running code at";
+            if (how_str) {
+                bw_put_char(w, ' ');
+                bw_put_cstr(w, how_str);
+                bw_put_cstr(w, " address ");
+                bw_put_hex(w, (uint64_t)f->si_addr, 1);
+            }
+        }
+    }
+    bw_put_cstr(w, " (signal ");
+    bw_put_u64(w, (uint64_t)(f->sig > 0 ? f->sig : 0));
+    bw_put_cstr(w, ", ");
+    bw_put_cstr(w, signal_short_name(f->sig));
+    bw_put_cstr(w, ") in ");
+    bw_put_place_plain(w, f->frame_count > 0 ? f->frames[0] : f->pc);
+}
+
+static size_t format_desktop_report_into(
+    char *dst,
+    size_t dst_cap,
+    const char *cause,
+    size_t cause_len,
+    const PeFaultSnapshot *fault,
+    const uintptr_t *panic_frames,
+    uint32_t panic_frame_count
+) {
+    if (!dst || dst_cap == 0) return 0;
+    BufWriter w = { .buf = dst, .cap = dst_cap, .len = 0 };
+    UtcTime t = utc_time_now();
+    uint64_t now_ns = monotonic_ns();
+    double after_s = (now_ns > g_crash.start_ns) ? (double)(now_ns - g_crash.start_ns) / 1e9 : 0.0;
+
+    bw_put_cstr(&w, g_crash.name[0] ? g_crash.name : "PsychoEngine");
+    bw_put_cstr(&w, " stopped because of an error.\n");
+    bw_put_cstr(&w, "This file was written on this computer and has not been sent to anyone.\n\n");
+
+    bw_put_cstr(&w, "What happened: ");
+    if (fault) {
+        bw_put_fault_what(&w, fault);
+    } else if (cause && cause_len > 0) {
+        bw_put_redacted(&w, cause, cause_len);
+    } else {
+        bw_put_cstr(&w, "unknown error");
+    }
+    bw_put_char(&w, '\n');
+
+    bw_put_cstr(&w, "Time:          ");
+    bw_put_u64_pad(&w, t.year, 4, '0'); bw_put_char(&w, '-');
+    bw_put_u64_pad(&w, t.month, 2, '0'); bw_put_char(&w, '-');
+    bw_put_u64_pad(&w, t.day, 2, '0'); bw_put_char(&w, ' ');
+    bw_put_u64_pad(&w, t.hour, 2, '0'); bw_put_char(&w, ':');
+    bw_put_u64_pad(&w, t.minute, 2, '0'); bw_put_char(&w, ':');
+    bw_put_u64_pad(&w, t.second, 2, '0');
+    bw_put_cstr(&w, " UTC, ");
+    bw_put_fixed(&w, after_s, 1);
+    bw_put_cstr(&w, " s after the start\n");
+
+    bw_put_cstr(&w, "Game:          ");
+    bw_put_cstr(&w, g_crash.game[0] ? g_crash.game : "unknown");
+    bw_put_char(&w, '\n');
+
+    if (g_crash.version[0]) {
+        bw_put_cstr(&w, "Version:       ");
+        bw_put_cstr(&w, g_crash.version);
+        bw_put_char(&w, '\n');
+    }
+
+    bw_put_cstr(&w, "Engine:        ");
+    bw_put_cstr(&w, g_crash.engine[0] ? g_crash.engine : "PsychoEngine 0.2.0");
+    bw_put_char(&w, '\n');
+
+    bw_put_cstr(&w, "System:        ");
+    bw_put_cstr(&w, g_crash.os_short[0] ? g_crash.os_short : "unknown");
+    bw_put_cstr(&w, ", ");
+    bw_put_cstr(&w, g_crash.arch_name[0] ? g_crash.arch_name : "unknown");
+    bw_put_char(&w, '\n');
+
+    bw_put_cstr(&w, "Symbols:       ");
+    bw_put_cstr(&w, g_crash.symbol_id[0] ? g_crash.symbol_id : "none");
+    if (g_crash.prog_name[0]) {
+        bw_put_cstr(&w, " (");
+        bw_put_cstr(&w, g_crash.prog_name);
+        bw_put_char(&w, ')');
+    }
+    bw_put_char(&w, '\n');
+
+    bw_put_cstr(&w, "Graphics card: ");
+    bw_put_cstr(&w, g_crash.card[0] ? g_crash.card : "none opened");
+    bw_put_char(&w, '\n');
+
+    bw_put_cstr(&w, "\nLast messages, in seconds after the start\n");
+    bool locked = spin_trylock(&g_crash.data_lock);
+    if (!locked) {
+        bw_put_cstr(&w, "  lost, the crash came while one was written\n");
+    } else if (g_crash.log_count == 0) {
+        bw_put_cstr(&w, "  none\n");
+    } else {
+        uint32_t count = g_crash.log_count;
+        if (count > PE_CRASH_LOG_CAP) count = PE_CRASH_LOG_CAP;
+        uint32_t start = (g_crash.log_head + PE_CRASH_LOG_CAP - count) % PE_CRASH_LOG_CAP;
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t idx = (start + i) % PE_CRASH_LOG_CAP;
+            uint32_t llen = g_crash.log_lens[idx];
+            if (llen > PE_CRASH_LOG_LINE_MAX) llen = PE_CRASH_LOG_LINE_MAX;
+            bw_put_cstr(&w, "  ");
+            bw_put_fixed(&w, g_crash.log_times_s[idx], 3);
+            bw_put_cstr(&w, "  ");
+            bw_put_redacted(&w, g_crash.log_lines[idx], llen);
+            bw_put_char(&w, '\n');
+        }
+        spin_unlock(&g_crash.data_lock);
+    }
+
+    if (fault) {
+        bw_put_cstr(&w, "\nStack of the ");
+        bw_put_cstr(&w, fault->is_main_thread ? "main" : "failed");
+        bw_put_cstr(&w, " thread, innermost call first\n");
+        uint32_t out_idx = 0;
+        if (fault->frame_count > 0) {
+            bw_put_cstr(&w, "  ");
+            bw_put_u64_pad(&w, out_idx++, 3, ' ');
+            bw_put_cstr(&w, "  ");
+            bw_put_place_full(&w, fault->frames[0]);
+            bw_put_char(&w, '\n');
+        }
+        if (fault->lr != 0 && (fault->frame_count < 2 || fault->lr != fault->frames[1])) {
+            Dl_info dli_lr;
+            if (dladdr((const void *)fault->lr, &dli_lr) != 0 && dli_lr.dli_fbase) {
+                bw_put_cstr(&w, "  ");
+                bw_put_u64_pad(&w, out_idx++, 3, ' ');
+                bw_put_cstr(&w, "  ");
+                bw_put_place_full(&w, fault->lr);
+                bw_put_char(&w, '\n');
+            }
+        }
+        for (uint32_t i = 1; i < fault->frame_count && out_idx < PE_MAX_FRAMES; i++) {
+            bw_put_cstr(&w, "  ");
+            bw_put_u64_pad(&w, out_idx++, 3, ' ');
+            bw_put_cstr(&w, "  ");
+            bw_put_place_full(&w, fault->frames[i]);
+            bw_put_char(&w, '\n');
+        }
+#if defined(__APPLE__)
+        bw_put_cstr(&w, "\nmacOS keeps a crash log of all threads too. The Console app lists it under Crash Reports.\n");
+#endif
+    } else if (panic_frames && panic_frame_count > 0) {
+        bw_put_cstr(&w, "\nStack, innermost call first\n");
+        for (uint32_t i = 0; i < panic_frame_count && i < PE_MAX_FRAMES; i++) {
+            bw_put_cstr(&w, "  ");
+            bw_put_u64_pad(&w, i, 3, ' ');
+            bw_put_cstr(&w, "  ");
+            bw_put_place_full(&w, panic_frames[i]);
+            bw_put_char(&w, '\n');
+        }
+    }
+
+    return w.len;
+}
+
+static void mkdirs_for_path(char *path, size_t len) {
+    for (size_t i = 1; i < len; i++) {
+        if (path[i] == '/') {
+            path[i] = '\0';
+            (void)mkdir(path, 0755);
+            path[i] = '/';
+        }
+    }
+}
+
+static bool is_desktop_report_name(const char *name) {
+    size_t len = strlen(name);
+    if (len < 24) return false;
+    const char *ext = name + len - 4;
+    if (strcmp(ext, ".txt") != 0 && strcmp(ext, ".dmp") != 0) return false;
+    /* YYYY-MM-DD-HHMMSSmmm-<pid>.txt -> 5 dash-separated digit parts, lengths 4,2,2,9,1+ */
+    const size_t want[4] = {4, 2, 2, 9};
+    size_t pos = 0;
+    for (int part = 0; part < 4; part++) {
+        for (size_t k = 0; k < want[part]; k++) {
+            if (pos >= len - 4 || name[pos] < '0' || name[pos] > '9') return false;
+            pos++;
+        }
+        if (pos >= len - 4 || name[pos] != '-') return false;
+        pos++;
+    }
+    if (pos >= len - 4) return false;
+    while (pos < len - 4) {
+        if (name[pos] < '0' || name[pos] > '9') return false;
+        pos++;
+    }
+    return true;
+}
+
+static void tidy_desktop_reports(const char *folder) {
+    DIR *d = opendir(folder);
+    if (!d) return;
+    char names[64][96];
+    size_t n = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL && n < 64) {
+        if (is_desktop_report_name(ent->d_name) && strlen(ent->d_name) < sizeof(names[0])) {
+            strcpy(names[n++], ent->d_name);
+        }
+    }
+    closedir(d);
+    /* Insertion sort ascending */
+    for (size_t i = 1; i < n; i++) {
+        char cur[96];
+        strcpy(cur, names[i]);
+        size_t j = i;
+        while (j > 0 && strcmp(names[j - 1], cur) > 0) {
+            strcpy(names[j], names[j - 1]);
+            j--;
+        }
+        strcpy(names[j], cur);
+    }
+    /* Deduplicate stems */
+    char stems[64][96];
+    size_t ns = 0;
+    for (size_t i = 0; i < n; i++) {
+        size_t slen = strlen(names[i]) - 4;
+        if (ns == 0 || strlen(stems[ns - 1]) != slen || memcmp(stems[ns - 1], names[i], slen) != 0) {
+            memcpy(stems[ns], names[i], slen);
+            stems[ns][slen] = '\0';
+            ns++;
+        }
+    }
+    if (ns <= PE_REPORTS_KEPT) return;
+    size_t drop = ns - PE_REPORTS_KEPT;
+    char full[1280];
+    for (size_t i = 0; i < n; i++) {
+        size_t slen = strlen(names[i]) - 4;
+        for (size_t k = 0; k < drop; k++) {
+            if (strlen(stems[k]) == slen && memcmp(stems[k], names[i], slen) == 0) {
+                BufWriter fw = { .buf = full, .cap = sizeof(full) - 1, .len = 0 };
+                bw_put_cstr(&fw, folder);
+                if (fw.len > 0 && full[fw.len - 1] != '/') bw_put_char(&fw, '/');
+                bw_put_cstr(&fw, names[i]);
+                full[fw.len] = '\0';
+                (void)unlink(full);
+                break;
+            }
+        }
+    }
+}
+
+static int32_t write_desktop_report_file(
+    const char *buf,
+    size_t len,
+    char *out_path,
+    size_t out_path_cap,
+    uint64_t *out_path_written
+) {
+    if (out_path_written) *out_path_written = 0;
+    if (!g_crash.report_dir[0]) return -1;
+
+    UtcTime t = utc_time_now();
+    uint64_t pid = (uint64_t)getpid();
+    char path[1280];
+    int fd = -1;
+    size_t path_len = 0;
+    for (uint32_t attempt = 0; attempt < 64; attempt++) {
+        uint64_t ms = (t.millis + attempt) % 1000ULL;
+        uint64_t sec = t.second + (t.millis + attempt) / 1000ULL;
+        BufWriter pw = { .buf = path, .cap = sizeof(path) - 1, .len = 0 };
+        bw_put_cstr(&pw, g_crash.report_dir);
+        if (pw.len > 0 && path[pw.len - 1] != '/') bw_put_char(&pw, '/');
+        bw_put_u64_pad(&pw, t.year, 4, '0'); bw_put_char(&pw, '-');
+        bw_put_u64_pad(&pw, t.month, 2, '0'); bw_put_char(&pw, '-');
+        bw_put_u64_pad(&pw, t.day, 2, '0'); bw_put_char(&pw, '-');
+        bw_put_u64_pad(&pw, t.hour, 2, '0');
+        bw_put_u64_pad(&pw, t.minute, 2, '0');
+        bw_put_u64_pad(&pw, sec % 60ULL, 2, '0');
+        bw_put_u64_pad(&pw, ms, 3, '0');
+        bw_put_char(&pw, '-');
+        bw_put_u64(&pw, pid);
+        bw_put_cstr(&pw, ".txt");
+        path[pw.len] = '\0';
+        path_len = pw.len;
+
+        mkdirs_for_path(path, path_len);
+        fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        if (fd >= 0) break;
+        if (errno != EEXIST) return -2;
+    }
+    if (fd < 0) return -3;
+
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            (void)unlink(path);
+            return -4;
+        }
+        off += (size_t)n;
+    }
+    close(fd);
+
+    tidy_desktop_reports(g_crash.report_dir);
+
+    if (out_path && out_path_cap > 0) {
+        size_t copy = path_len < out_path_cap ? path_len : out_path_cap;
+        memcpy(out_path, path, copy);
+        if (out_path_written) *out_path_written = (uint64_t)copy;
+    }
+    return 0;
+}
+
+static void write_stderr_raw(const char *s, size_t n) {
+    size_t off = 0;
+    while (off < n) {
+        ssize_t r = write(2, s + off, n - off);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        off += (size_t)r;
+    }
+}
+
 static int32_t write_report_file(
     const char *buf,
     size_t len,
@@ -481,7 +1012,7 @@ static int32_t write_report_file(
     uint64_t pid = (uint64_t)getpid();
     const char *nm = g_crash.name[0] ? g_crash.name : "psychoengine";
 
-    char path[768];
+    char path[1280];
     int fd = -1;
     size_t path_len = 0;
     for (uint32_t attempt = 0; attempt < 32; attempt++) {
@@ -541,9 +1072,31 @@ static void *pe_watcher_main(void *arg) {
         }
         if (r == 0 || cmd == 'Q') break;
         if (cmd == 'F') {
-            size_t len = format_report_into(
-                g_report_buf, sizeof(g_report_buf), NULL, 0, &g_crash.fault);
-            (void)write_report_file(g_report_buf, len, NULL, 0, NULL);
+            if (atomic_load_explicit(&g_crash.desktop_mode, memory_order_acquire) != 0) {
+                char saved_path[1280];
+                uint64_t saved_len = 0;
+                size_t len = format_desktop_report_into(
+                    g_report_buf, sizeof(g_report_buf), NULL, 0, &g_crash.fault, NULL, 0);
+                int32_t wr = write_desktop_report_file(
+                    g_report_buf, len, saved_path, sizeof(saved_path) - 1, &saved_len);
+                char msg[2048];
+                BufWriter mw = { .buf = msg, .cap = sizeof(msg), .len = 0 };
+                bw_put_cstr(&mw, "The game stopped because of an error: ");
+                bw_put_fault_what(&mw, &g_crash.fault);
+                bw_put_cstr(&mw, ".\n");
+                if (wr == 0 && saved_len > 0) {
+                    bw_put_char(&mw, '\n');
+                    bw_put_cstr(&mw, k_saved_notice);
+                    bw_put_char(&mw, '\n');
+                    bw_put_bytes(&mw, saved_path, (size_t)saved_len);
+                    bw_put_char(&mw, '\n');
+                }
+                write_stderr_raw(msg, mw.len);
+            } else {
+                size_t len = format_report_into(
+                    g_report_buf, sizeof(g_report_buf), NULL, 0, &g_crash.fault);
+                (void)write_report_file(g_report_buf, len, NULL, 0, NULL);
+            }
             uint8_t ack = 'D';
             (void)write(g_crash.done_pipe[1], &ack, 1);
         }
@@ -554,22 +1107,36 @@ static void *pe_watcher_main(void *arg) {
 
 /* --- Async-signal-safe fatal signal handler --- */
 
-static void extract_pc_fp(void *uctx, uintptr_t *out_pc, uintptr_t *out_fp) {
-    *out_pc = 0;
-    *out_fp = 0;
+static void extract_regs(void *uctx, uintptr_t *out_pc, uintptr_t *out_sp, uintptr_t *out_fp, uintptr_t *out_lr, uint32_t *out_how) {
+    *out_pc = 0; *out_sp = 0; *out_fp = 0; *out_lr = 0; *out_how = 0;
     if (!uctx) return;
     ucontext_t *uc = (ucontext_t *)uctx;
 #if defined(__APPLE__) && defined(__aarch64__)
     *out_pc = (uintptr_t)uc->uc_mcontext->__ss.__pc;
+    *out_sp = (uintptr_t)uc->uc_mcontext->__ss.__sp;
     *out_fp = (uintptr_t)uc->uc_mcontext->__ss.__fp;
+    *out_lr = (uintptr_t)uc->uc_mcontext->__ss.__lr;
+    uint32_t esr = uc->uc_mcontext->__es.__esr;
+    uint32_t ec = esr >> 26;
+    if (ec == 0x20 || ec == 0x21) *out_how = 3;
+    else if (ec == 0x24 || ec == 0x25) *out_how = 1u + ((esr >> 6) & 1u);
 #elif defined(__APPLE__) && defined(__x86_64__)
     *out_pc = (uintptr_t)uc->uc_mcontext->__ss.__rip;
+    *out_sp = (uintptr_t)uc->uc_mcontext->__ss.__rsp;
     *out_fp = (uintptr_t)uc->uc_mcontext->__ss.__rbp;
+    if (uc->uc_mcontext->__es.__trapno == 14) {
+        uint32_t err = uc->uc_mcontext->__es.__err;
+        if (err & 16u) *out_how = 3;
+        else *out_how = 1u + ((err >> 1) & 1u);
+    }
 #elif defined(__linux__) && defined(__aarch64__)
     *out_pc = (uintptr_t)uc->uc_mcontext.pc;
+    *out_sp = (uintptr_t)uc->uc_mcontext.sp;
     *out_fp = (uintptr_t)uc->uc_mcontext.regs[29];
+    *out_lr = (uintptr_t)uc->uc_mcontext.regs[30];
 #elif defined(__linux__) && defined(__x86_64__)
     *out_pc = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+    *out_sp = (uintptr_t)uc->uc_mcontext.gregs[REG_RSP];
     *out_fp = (uintptr_t)uc->uc_mcontext.gregs[REG_RBP];
 #else
     (void)uc;
@@ -586,32 +1153,57 @@ static void pe_signal_handler(int sig, siginfo_t *info, void *uctx) {
         return;
     }
 
-    uintptr_t pc = 0, fp = 0;
-    extract_pc_fp(uctx, &pc, &fp);
+    uintptr_t pc = 0, sp = 0, fp = 0, lr = 0;
+    uint32_t how = 0;
+    extract_regs(uctx, &pc, &sp, &fp, &lr, &how);
 
-    g_crash.fault.sig = sig;
-    g_crash.fault.si_code = info ? info->si_code : 0;
-    g_crash.fault.si_addr = info ? (uintptr_t)info->si_addr : 0;
-    g_crash.fault.pc = pc;
-    g_crash.fault.fp = fp;
-
-    uint32_t n = 0;
 #if defined(__aarch64__)
     const uintptr_t k_pac_mask = ((uintptr_t)1 << 47) - 1;
 #else
     const uintptr_t k_pac_mask = ~(uintptr_t)0;
 #endif
+
+    g_crash.fault.sig = sig;
+    g_crash.fault.si_code = info ? info->si_code : 0;
+    g_crash.fault.si_addr = info ? (uintptr_t)info->si_addr : 0;
+    g_crash.fault.pc = pc & k_pac_mask;
+    g_crash.fault.sp = sp;
+    g_crash.fault.fp = fp;
+    g_crash.fault.lr = lr & k_pac_mask;
+    g_crash.fault.how = how;
+    g_crash.fault.is_overflow = 0;
+    g_crash.fault.is_main_thread = 1;
+
+    uintptr_t low = 0, high = ~(uintptr_t)0;
+#if defined(__APPLE__)
+    pthread_t me = pthread_self();
+    g_crash.fault.is_main_thread = pthread_main_np() != 0 ? 1u : 0u;
+    high = (uintptr_t)pthread_get_stackaddr_np(me);
+    size_t st_sz = pthread_get_stacksize_np(me);
+    low = high > st_sz ? (high - st_sz) : 0;
+    if (sig == SIGSEGV || sig == SIGBUS) {
+        uintptr_t at = g_crash.fault.si_addr;
+        uintptr_t diff = at >= sp ? (at - sp) : (sp - at);
+        size_t page = (size_t)getpagesize();
+        if (at < low + page && diff < ((uintptr_t)1 << 20)) {
+            g_crash.fault.is_overflow = 1u;
+        }
+    }
+#endif
+
+    uint32_t n = 0;
     if (pc != 0) g_crash.fault.frames[n++] = pc & k_pac_mask;
-    /* Bounded monotonic frame-pointer walk (never reads below previous FP) */
+    /* Bounded monotonic frame-pointer walk inside thread stack bounds */
     uintptr_t cur_fp = fp;
     for (uint32_t step = 0; step < PE_MAX_FRAMES && n < PE_MAX_FRAMES; step++) {
         if (cur_fp == 0 || (cur_fp & (sizeof(uintptr_t) - 1)) != 0) break;
+        if (cur_fp < low || cur_fp + 2 * sizeof(uintptr_t) > high) break;
         const uintptr_t *pair = (const uintptr_t *)cur_fp;
         uintptr_t next_fp = pair[0];
         uintptr_t ret_pc = pair[1] & k_pac_mask;
         if (ret_pc == 0) break;
         g_crash.fault.frames[n++] = ret_pc;
-        if (next_fp <= cur_fp || (next_fp - cur_fp) > (1u << 22)) break;
+        if (next_fp <= cur_fp || (next_fp - cur_fp) > ((uintptr_t)1 << 22)) break;
         cur_fp = next_fp;
     }
     g_crash.fault.frame_count = n;
@@ -620,11 +1212,14 @@ static void pe_signal_handler(int sig, siginfo_t *info, void *uctx) {
         uint8_t cmd = 'F';
         (void)write(g_crash.wake_pipe[1], &cmd, 1);
         struct pollfd pfd = { .fd = g_crash.done_pipe[0], .events = POLLIN, .revents = 0 };
-        (void)poll(&pfd, 1, PE_WATCHER_WAIT_MS);
+        while (poll(&pfd, 1, PE_WATCHER_WAIT_MS) < 0 && errno == EINTR) {}
     }
 
     signal(sig, SIG_DFL);
-    raise(sig);
+    int code = info ? info->si_code : 0;
+    if (sig == SIGABRT || code == 0 || code == 0x10001) {
+        raise(sig);
+    }
 }
 
 static void set_cloexec(int fd) {
@@ -643,18 +1238,18 @@ void pe_crash_layout_report(PeCrashLayoutReport *out) {
     out->report_align = (uint32_t)_Alignof(PeCrashLayoutReport);
 }
 
-int32_t pe_crash_install(
+static int32_t install_common(
     const uint8_t *dir_ptr,     uint64_t dir_len,
     const uint8_t *name_ptr,    uint64_t name_len,
     const uint8_t *engine_ptr,  uint64_t engine_len,
     const uint8_t *game_ptr,    uint64_t game_len,
     const uint8_t *version_ptr, uint64_t version_len,
-    const uint8_t *card_ptr,    uint64_t card_len
+    const uint8_t *card_ptr,    uint64_t card_len,
+    const uint8_t *data_ptr,    uint64_t data_len,
+    const uint8_t *content_ptr, uint64_t content_len,
+    const uint8_t *exe_ptr,     uint64_t exe_len,
+    bool desktop_mode
 ) {
-    if (atomic_load_explicit(&g_crash.installed, memory_order_acquire) != 0) {
-        return 0;
-    }
-
     spin_lock(&g_crash.data_lock);
     copy_slice_to_cstr(g_crash.report_dir, sizeof(g_crash.report_dir), dir_ptr, dir_len);
     copy_slice_to_cstr(g_crash.name, sizeof(g_crash.name), name_ptr, name_len);
@@ -662,6 +1257,9 @@ int32_t pe_crash_install(
     copy_slice_to_cstr(g_crash.game, sizeof(g_crash.game), game_ptr, game_len);
     copy_slice_to_cstr(g_crash.version, sizeof(g_crash.version), version_ptr, version_len);
     copy_slice_to_cstr(g_crash.card, sizeof(g_crash.card), card_ptr, card_len);
+    copy_slice_to_cstr(g_crash.data_dir, sizeof(g_crash.data_dir), data_ptr, data_len);
+    copy_slice_to_cstr(g_crash.content_dir, sizeof(g_crash.content_dir), content_ptr, content_len);
+    copy_slice_to_cstr(g_crash.exe_dir, sizeof(g_crash.exe_dir), exe_ptr, exe_len);
 
     const char *home = getenv("HOME");
     copy_slice_to_cstr(g_crash.home_dir, sizeof(g_crash.home_dir),
@@ -670,12 +1268,21 @@ int32_t pe_crash_install(
     copy_slice_to_cstr(g_crash.user_name, sizeof(g_crash.user_name),
                        (const uint8_t *)user, user ? (uint64_t)strlen(user) : 0);
 
-    detect_os_version(g_crash.os_ver, sizeof(g_crash.os_ver));
+    detect_os_and_prog();
     detect_symbol_id(g_crash.symbol_id, sizeof(g_crash.symbol_id));
-    g_crash.log_head = 0;
-    g_crash.log_count = 0;
-    g_crash.log_total = 0;
+    if (g_crash.start_ns == 0) g_crash.start_ns = monotonic_ns();
+    if (atomic_load_explicit(&g_crash.installed, memory_order_acquire) == 0) {
+        g_crash.log_head = 0;
+        g_crash.log_count = 0;
+        g_crash.log_total = 0;
+    }
     spin_unlock(&g_crash.data_lock);
+
+    atomic_store_explicit(&g_crash.desktop_mode, desktop_mode ? 1u : 0u, memory_order_release);
+
+    if (atomic_load_explicit(&g_crash.installed, memory_order_acquire) != 0) {
+        return 0;
+    }
 
     atomic_store_explicit(&g_crash.closing, 0, memory_order_relaxed);
     atomic_store_explicit(&g_crash.handling_fault, 0, memory_order_relaxed);
@@ -731,6 +1338,42 @@ int32_t pe_crash_install(
     return 0;
 }
 
+int32_t pe_crash_install(
+    const uint8_t *dir_ptr,     uint64_t dir_len,
+    const uint8_t *name_ptr,    uint64_t name_len,
+    const uint8_t *engine_ptr,  uint64_t engine_len,
+    const uint8_t *game_ptr,    uint64_t game_len,
+    const uint8_t *version_ptr, uint64_t version_len,
+    const uint8_t *card_ptr,    uint64_t card_len
+) {
+    if (atomic_load_explicit(&g_crash.installed, memory_order_acquire) != 0) {
+        return 0;
+    }
+    return install_common(
+        dir_ptr, dir_len, name_ptr, name_len, engine_ptr, engine_len,
+        game_ptr, game_len, version_ptr, version_len, card_ptr, card_len,
+        NULL, 0, NULL, 0, NULL, 0, false
+    );
+}
+
+int32_t pe_crash_install_desktop(
+    const uint8_t *dir_ptr,     uint64_t dir_len,
+    const uint8_t *name_ptr,    uint64_t name_len,
+    const uint8_t *engine_ptr,  uint64_t engine_len,
+    const uint8_t *game_ptr,    uint64_t game_len,
+    const uint8_t *version_ptr, uint64_t version_len,
+    const uint8_t *card_ptr,    uint64_t card_len,
+    const uint8_t *data_ptr,    uint64_t data_len,
+    const uint8_t *content_ptr, uint64_t content_len,
+    const uint8_t *exe_ptr,     uint64_t exe_len
+) {
+    return install_common(
+        dir_ptr, dir_len, name_ptr, name_len, engine_ptr, engine_len,
+        game_ptr, game_len, version_ptr, version_len, card_ptr, card_len,
+        data_ptr, data_len, content_ptr, content_len, exe_ptr, exe_len, true
+    );
+}
+
 int32_t pe_crash_uninstall(void) {
     for (int i = 0; i < PE_FATAL_SIG_COUNT; i++) {
         if (g_crash.prev_actions_valid[i]) {
@@ -765,6 +1408,7 @@ int32_t pe_crash_uninstall(void) {
 
     atomic_store_explicit(&g_crash.altstack_active, 0, memory_order_release);
     atomic_store_explicit(&g_crash.watcher_alive, 0, memory_order_release);
+    atomic_store_explicit(&g_crash.desktop_mode, 0, memory_order_release);
     atomic_store_explicit(&g_crash.installed, 0, memory_order_release);
     return 0;
 }
@@ -788,14 +1432,36 @@ int32_t pe_crash_set_facts(
     return 0;
 }
 
+int32_t pe_crash_set_desktop_facts(
+    const uint8_t *name_ptr,    uint64_t name_len,
+    const uint8_t *game_ptr,    uint64_t game_len,
+    const uint8_t *version_ptr, uint64_t version_len,
+    const uint8_t *card_ptr,    uint64_t card_len
+) {
+    spin_lock(&g_crash.data_lock);
+    if (name_ptr && name_len > 0) {
+        copy_slice_to_cstr(g_crash.name, sizeof(g_crash.name), name_ptr, name_len);
+    }
+    if (game_ptr && game_len > 0) {
+        copy_slice_to_cstr(g_crash.game, sizeof(g_crash.game), game_ptr, game_len);
+    }
+    copy_slice_to_cstr(g_crash.version, sizeof(g_crash.version), version_ptr, version_len);
+    copy_slice_to_cstr(g_crash.card, sizeof(g_crash.card), card_ptr, card_len);
+    spin_unlock(&g_crash.data_lock);
+    return 0;
+}
+
 void pe_crash_push_log(const uint8_t *line_ptr, uint64_t line_len) {
     if (!line_ptr || line_len == 0) return;
     size_t n = (size_t)line_len;
     if (n > PE_CRASH_LOG_LINE_MAX) n = PE_CRASH_LOG_LINE_MAX;
+    uint64_t now_ns = monotonic_ns();
     spin_lock(&g_crash.data_lock);
     uint32_t idx = g_crash.log_head;
     memcpy(g_crash.log_lines[idx], line_ptr, n);
     g_crash.log_lens[idx] = (uint32_t)n;
+    g_crash.log_times_s[idx] = (now_ns > g_crash.start_ns && g_crash.start_ns > 0)
+        ? (double)(now_ns - g_crash.start_ns) / 1e9 : 0.0;
     g_crash.log_head = (idx + 1u) % PE_CRASH_LOG_CAP;
     if (g_crash.log_count < PE_CRASH_LOG_CAP) g_crash.log_count++;
     g_crash.log_total++;
@@ -891,6 +1557,31 @@ uint64_t pe_crash_format_report_preview(
     return (uint64_t)written;
 }
 
+uint64_t pe_crash_desktop_preview(
+    const uint8_t *cause_ptr, uint64_t cause_len,
+    uint8_t *out_ptr,         uint64_t out_len
+) {
+    if (!out_ptr || out_len == 0) return 0;
+    void *raw_bt[PE_MAX_FRAMES];
+    int bt_n = backtrace(raw_bt, PE_MAX_FRAMES);
+    uintptr_t frames[PE_MAX_FRAMES];
+    uint32_t n = 0;
+#if defined(__aarch64__)
+    const uintptr_t k_pac_mask = ((uintptr_t)1 << 47) - 1;
+#else
+    const uintptr_t k_pac_mask = ~(uintptr_t)0;
+#endif
+    for (int i = 0; i < bt_n && n < PE_MAX_FRAMES; i++) {
+        frames[n++] = ((uintptr_t)raw_bt[i]) & k_pac_mask;
+    }
+    size_t written = format_desktop_report_into(
+        (char *)out_ptr, (size_t)out_len,
+        (const char *)cause_ptr, (size_t)cause_len,
+        NULL, frames, n
+    );
+    return (uint64_t)written;
+}
+
 int32_t pe_crash_write_report_now(
     const uint8_t *cause_ptr,    uint64_t cause_len,
     uint8_t *out_path_ptr,       uint64_t out_path_len,
@@ -910,22 +1601,87 @@ int32_t pe_crash_write_report_now(
 
 static volatile uint64_t g_stack_sink = 0;
 
-static void trigger_stack_overflow(uint64_t depth) {
-    volatile uint8_t pad[1024];
-    pad[0] = (uint8_t)depth;
-    g_stack_sink += pad[0];
-    trigger_stack_overflow(depth + 1);
+__attribute__((noinline))
+uint64_t deeper(uint64_t n) {
+    volatile uint64_t here[64];
+    for (int i = 0; i < 64; i++) here[i] = n;
+    if (n == UINT64_MAX) return 0;
+    uint64_t res = deeper(n + 1) + here[7];
+    g_stack_sink = res;
+    return res;
 }
 
-void pe_crash_trigger_trial(uint32_t kind) {
+__attribute__((noinline))
+static void desktop_panic_now(const char *msg) {
+    void *raw_bt[PE_MAX_FRAMES];
+    int bt_n = backtrace(raw_bt, PE_MAX_FRAMES);
+    uintptr_t frames[PE_MAX_FRAMES];
+    uint32_t n = 0;
+#if defined(__aarch64__)
+    const uintptr_t k_pac_mask = ((uintptr_t)1 << 47) - 1;
+#else
+    const uintptr_t k_pac_mask = ~(uintptr_t)0;
+#endif
+    for (int i = 0; i < bt_n && n < PE_MAX_FRAMES; i++) {
+        frames[n++] = ((uintptr_t)raw_bt[i]) & k_pac_mask;
+    }
+    char saved_path[1280];
+    uint64_t saved_len = 0;
+    size_t len = format_desktop_report_into(
+        g_report_buf, sizeof(g_report_buf),
+        msg, strlen(msg), NULL, frames, n
+    );
+    int32_t wr = write_desktop_report_file(
+        g_report_buf, len, saved_path, sizeof(saved_path) - 1, &saved_len
+    );
+    char notice[2048];
+    BufWriter nw = { .buf = notice, .cap = sizeof(notice), .len = 0 };
+    bw_put_cstr(&nw, msg);
+    bw_put_char(&nw, '\n');
+    if (wr == 0 && saved_len > 0) {
+        bw_put_cstr(&nw, k_saved_notice);
+        bw_put_char(&nw, '\n');
+        bw_put_bytes(&nw, saved_path, (size_t)saved_len);
+        bw_put_char(&nw, '\n');
+    }
+    write_stderr_raw(notice, nw.len);
+    signal(SIGABRT, SIG_DFL);
+    abort();
+}
+
+/* Symbol name decodes via `scripts/crash_symbols.py::plain` to `crash::Trial::run`. */
+#if defined(__APPLE__)
+__attribute__((noinline))
+void pe_crash_trial_run_impl(uint32_t kind) __asm__("_RNvNtCs1_5crash5Trial3run");
+#else
+__attribute__((noinline))
+void pe_crash_trial_run_impl(uint32_t kind) __asm__("RNvNtCs1_5crash5Trial3run");
+#endif
+
+__attribute__((noinline))
+void pe_crash_trial_run_impl(uint32_t kind) {
+    const char *label = "--crash-test: Unknown";
+    if (kind == PE_CRASH_TRIAL_PANIC) label = "--crash-test: Panic";
+    else if (kind == PE_CRASH_TRIAL_FAULT) label = "--crash-test: Fault";
+    else if (kind == PE_CRASH_TRIAL_STACK) label = "--crash-test: Overflow";
+    else if (kind == PE_CRASH_TRIAL_ABORT) label = "--crash-test: Abort";
+    else if (kind == PE_CRASH_TRIAL_ILLEGAL) label = "--crash-test: Illegal";
+    pe_crash_push_log((const uint8_t *)label, (uint64_t)strlen(label));
+
     switch (kind) {
+        case PE_CRASH_TRIAL_PANIC:
+            desktop_panic_now("--crash-test asked for this panic");
+            break;
         case PE_CRASH_TRIAL_FAULT: {
-            volatile int *p = NULL;
-            g_stack_sink = (uint64_t)(*p);
+            volatile uintptr_t addr = 8;
+            volatile uint64_t *p = (volatile uint64_t *)addr;
+            *p = 1;
+            __asm__ volatile("" ::: "memory");
             break;
         }
         case PE_CRASH_TRIAL_STACK:
-            trigger_stack_overflow(1);
+            g_stack_sink = deeper(0);
+            __asm__ volatile("" ::: "memory");
             break;
         case PE_CRASH_TRIAL_ABORT:
             abort();
@@ -936,4 +1692,17 @@ void pe_crash_trigger_trial(uint32_t kind) {
         default:
             break;
     }
+}
+
+void pe_crash_run_trial(uint32_t kind) {
+    pe_crash_trial_run_impl(kind);
+    __asm__ volatile("" ::: "memory");
+}
+
+void pe_crash_trigger_trial(uint32_t kind) {
+    pe_crash_run_trial(kind);
+}
+
+void pe_crash_exit_now(int32_t code) {
+    _exit(code);
 }

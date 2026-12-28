@@ -1,0 +1,122 @@
+/// Choose the cells from the occupied part of the bounds. Keep small
+/// solids intact and set aside slabs or shallow heaps on the ground.
+namespace pe_destruction
+
+struct WCut {
+    solids: Vec<WSolid>
+    triangles: Vec<WTriangle>
+    lo: pe_math.Vec3
+    hi: pe_math.Vec3
+    size: pe_math.Vec3
+    pitch: f32
+    above: u32
+    source_triangles: u64
+    cut_triangles: u64
+    break_faces: u64
+    patches: u64
+}
+
+fn wr_choose_field(lo: pe_math.Vec3, hi: pe_math.Vec3, solids: [WSolid], r: WRecipe) -> WCells fails { DestructionError } {
+    let cells = r.pieces.to_f32()
+    for attempt in 0u64..4u64 {
+        let piece = r.piece(hi.sub(lo),cells)
+        let rough = std.f32.min(r.rough,piece.min_element()*0.18f32)
+        let kind = r.pattern.kind
+        let field = if kind == "clustered" { wr_clustered(lo,hi,piece,rough,r)? }
+            else if kind == "radial" { wr_radial(lo,hi,r)? }
+            else { wr_regular(lo,hi,piece,rough,r)? }
+        let filled = field.filled(solids)
+        if filled > MAX_PARTS {
+            let x = pe_codec.fmt_f32_shortest(field.size.x)
+            let y = pe_codec.fmt_f32_shortest(field.size.y)
+            let z = pe_codec.fmt_f32_shortest(field.size.z)
+            fail destr_err("$filled pieces of [$x, $y, $z] m are over the limit of $MAX_PARTS")
+        }
+        let fixed = kind == "clustered" || kind == "radial" || kind == "planar"
+        let off = r.pieces.to_f32() / std.f32.max(filled.to_f32(),1.0f32)
+        if fixed || (r.size is .Some(_)) || (off >= 0.92f32 && off < 1.09f32) || attempt == 3u64 { return field }
+        cells = std.f32.min(cells*off,r.pieces.to_f32()*8.0f32)
+    }
+    fail destr_err("no cells")
+}
+
+fn wr_lies(s: WSolid, base: f32, y: f32) -> bool {
+    let span = s.hi.sub(s.lo)
+    let flat = span.y <= y*0.6f32 && std.f32.max(span.x,span.z) >= span.y*1.2f32
+    let skirt = !s.closed && span.y <= y*1.3f32 && std.f32.min(span.x,span.z) >= span.y*1.2f32
+    s.lo.y <= base+0.35f32 && (flat || skirt)
+}
+
+fn wr_column(f: WCells, lo: pe_math.Vec3, p: pe_math.Vec3, above: u32) -> u32 {
+    let at = f.count.home(p.sub(lo).div(f.size))
+    above + at.x.to_u32() + f.count.x.to_u32()*at.z.to_u32()
+}
+
+fn wr_whole(f: WCells, lo: pe_math.Vec3, solids: [WSolid], grain: f32, above: u32, planar: bool) -> Vec<Option<u32>> {
+    let heaps = Vec.new<[pe_math.Vec3;2]>()
+    for s in solids {
+        if !s.closed && wr_lies(s,lo.y,f.size.y) {
+            heaps.push([s.lo.sub(pe_math.Vec3.new(1.5f32,0.5f32,1.5f32)),s.hi.add(pe_math.Vec3.new(1.5f32,1.0f32,1.5f32))])
+        }
+    }
+    let whole = Vec.with_capacity<Option<u32>>(solids.len())
+    for s in solids {
+        let middle = s.lo.add(s.hi).scale(0.5f32)
+        if wr_lies(s,lo.y,f.size.y) {
+            whole.push(.Some(wr_column(f,lo,middle,above)))
+        } else if planar || s.hi.sub(s.lo).max_element() > grain {
+            whole.push(.None)
+        } else {
+            let owned: Option<u32> = .None
+            for h in heaps {
+                if middle.sub(h[0]).min_element() >= 0.0f32 && middle.sub(h[1]).max_element() <= 0.0f32 {
+                    owned = .Some(wr_column(f,lo,h[0].add(h[1]).scale(0.5f32),above))
+                    break
+                }
+            }
+            whole.push(.Some(owned ?? f.at(middle)))
+        }
+    }
+    whole
+}
+
+fn wr_cut_mesh(data: art.ModelFile, r: WRecipe) -> WCut fails { DestructionError } {
+    let source = wr_source(data)?
+    let solids = wr_solids(mut source)
+    let lo = solids[0].lo
+    let hi = solids[0].hi
+    for s in solids { lo = lo.min(s.lo); hi = hi.max(s.hi) }
+    let f = wr_choose_field(lo,hi,solids.view_of(),r)?
+    let pitch = f.pitch()
+    let grain = std.f32.min(r.grain,pitch*0.6f32)
+    let rough = std.f32.min(r.rough,f.size.min_element()*0.18f32)
+    let step = std.f32.clamp(rough*1.1f32,pitch*0.06f32,pitch*0.3f32)
+    let planar = r.pattern.kind == "planar"
+    let above = if planar { 1u32 << r.pattern.planes.len().to_u32() }
+        else if f.sites.len() > f.count.total() { f.sites.len().to_u32() } else { f.count.total().to_u32() }
+    let whole = wr_whole(f,lo,solids.view_of(),grain,above,planar)
+    let flat = false
+    for piece in data.model.pieces { if piece.material.texture is .Some(_) { flat = true; break } }
+    let inside = WInside { paint: r.paint, uv: r.uv, flat }
+    let cut_triangles = 0u64
+    let break_faces = 0u64
+    let patches = 0u64
+    let triangles = if planar {
+        let (tris,faces) = wr_slice_planar(source.view_of(),solids.view_of(),whole.view_of(),r.pattern.planes.view_of(),inside)
+        cut_triangles = tris.len()
+        break_faces = faces
+        tris
+    } else {
+        let (tris,cuts) = wr_divide(f,source.view_of(),whole.view_of(),step)
+        let sides = tris.len()
+        patches = wr_close(f,move cuts,solids.view_of(),inside,step,mut tris)
+        cut_triangles = tris.len()
+        break_faces = cut_triangles-sides
+        wr_thin(mut tris,whole.view_of(),step*0.035f32)?
+        tris
+    }
+    WCut {
+        solids: move solids, triangles: move triangles, lo,hi,size: f.size,pitch,above,
+        source_triangles: source.len(), cut_triangles,break_faces,patches
+    }
+}

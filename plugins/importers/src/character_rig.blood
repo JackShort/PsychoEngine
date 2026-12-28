@@ -1,0 +1,241 @@
+/// Anatomical roles, socket transforms and action aliases. The original
+/// node indices stay stable when the character gains mount points.
+namespace pe_importers
+
+struct ChMount {
+    node: u64
+    parent: u64
+    accepts: Vec<str>
+}
+
+struct ChSkeleton {
+    reference: str
+    nodes: u64
+    roles: pe_codec.SortedMap<u64>
+    ambiguous: Vec<str>
+    sockets: pe_codec.SortedMap<ChMount>
+    expressions: pe_codec.SortedMap<str>
+    inactive: pe_codec.SortedMap<str>
+    actions: pe_codec.SortedMap<str>
+}
+
+fn ChSkeleton.json(s: ChSkeleton) -> std.json.Value {
+    let o = std.json.object()
+    let roles = std.json.object()
+    let sockets = std.json.object()
+    for i in 0u64..s.roles.len() { roles.push(s.roles.keys_view()[i].clone(),j_u64(s.roles.val(i))) }
+    for i in 0u64..s.sockets.len() {
+        let m = s.sockets.val(i)
+        let row = std.json.object()
+        row.push("node",j_u64(m.node))
+        row.push("parent",j_u64(m.parent))
+        row.push("accepts",ch_strings(m.accepts.view_of()))
+        sockets.push(s.sockets.keys_view()[i].clone(),row.finish())
+    }
+    o.push("reference",j_str(s.reference))
+    o.push("nodes",j_u64(s.nodes))
+    o.push("roles",roles.finish())
+    o.push("ambiguous",ch_strings(s.ambiguous.view_of()))
+    o.push("sockets",sockets.finish())
+    o.push("expressions",ch_text_map(s.expressions))
+    if !s.inactive.is_empty() { o.push("inactiveExpressions",ch_text_map(s.inactive)) }
+    o.push("actions",ch_text_map(s.actions))
+    o.finish()
+}
+
+fn ChSkeleton.read(v: std.json.Value) -> ChSkeleton fails { pe_plugin.PluginError } {
+    let role_map = ch_map(v,"roles")?
+    let mounts = ch_map(v,"sockets")?
+    let roles = pe_codec.SortedMap.new<u64>()
+    let sockets = pe_codec.SortedMap.new<ChMount>()
+    for i in 0u64..role_map.len() {
+        let .Some(n) = role_map.val(i).as_u64() else { fail ch_error("invalid character role") }
+        let _ = roles.insert(role_map.keys_view()[i].clone(),n)
+    }
+    for i in 0u64..mounts.len() {
+        let row = mounts.val(i)
+        let .Some(node) = ch_get(row,"node").as_u64() else { fail ch_error("missing socket node") }
+        let .Some(parent) = ch_get(row,"parent").as_u64() else { fail ch_error("invalid socket parent") }
+        let _ = sockets.insert(mounts.keys_view()[i].clone(),ChMount { node,parent,accepts: ch_texts(row,"accepts")? })
+    }
+    ChSkeleton {
+        reference: ch_text(ch_get(v,"reference"),"reference")?
+        nodes: mo_json_u64(v,"nodes",65537u64)
+        roles: move roles, ambiguous: ch_texts(v,"ambiguous")?, sockets: move sockets
+        expressions: ch_read_map(v,"expressions")?, inactive: ch_read_map(v,"inactiveExpressions")?
+        actions: ch_read_map(v,"actions")?
+    }
+}
+
+fn ch_anatomical(name: str) -> Option<str> {
+    let n = canonical_bone_name(name)
+    if ch_contains(["pelvis","spine","chest","neck","head","jaw","tail"],n) { return .Some(move n) }
+    if n == "neck1" { return .Some("neck") }
+    let side = if n.ends_with("l") { "L" } else if n.ends_with("r") { "R" } else { return .None }
+    let prefix = n[0u64..n.len()-1u64]
+    let stem = if prefix == "upperarm" { "upperArm" }
+        else if prefix == "lowerarm" { "lowerArm" }
+        else if prefix == "knee" { "calf" }
+        else if prefix == "ball" { "toe" }
+        else if ch_contains(["clavicle","hand","thigh","calf","foot","toe","eye"],prefix) { prefix.clone() }
+        else { return .None }
+    .Some("${stem}.${side}")
+}
+
+fn ch_discover(rig: world.Rig) -> (pe_codec.SortedMap<u64>,pe_codec.SortedMap<bool>) {
+    let roles = pe_codec.SortedMap.new<u64>()
+    let ambiguous = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..rig.nodes.len() {
+        let .Some(key) = ch_anatomical(rig.nodes[i].name) else { continue }
+        if ambiguous.contains(key) { continue }
+        if roles.remove(key) is .Some(_) {
+            let _ = ambiguous.insert(move key,true)
+        } else {
+            let _ = roles.insert(move key,i)
+        }
+    }
+    (move roles,move ambiguous)
+}
+
+fn ch_axis(v: pe_math.Vec3) -> pe_math.Vec3 fails { pe_plugin.PluginError } {
+    let len = v.length()
+    if !(len>0.0f32) || !std.f32.is_finite(len) { fail ch_error("singular socket frame") }
+    v.scale(1.0f32/len)
+}
+
+fn ch_mount(
+    mut rig: world.Rig, bind: pe_math.Mat4, name: str, parent: u64, spec: std.json.Value,
+) -> ChMount fails { pe_plugin.PluginError } {
+    let label = "socket.${name}"
+    for n in rig.nodes {
+        if n.name == label { fail ch_error("reserved socket node ${label} already exists") }
+    }
+    let offset = pe_math.Vec3.from_array(ch_vector(spec,"offset",[0.0f32;3])?)
+    if offset.abs().max_element()>1000.0f32 { fail ch_error("invalid socket offset") }
+    let rotation = ch_rotation(ch_quaternion(spec)?)?
+    let accepts = ch_texts(spec,"accepts")?
+    if accepts.len()>256u64 { fail ch_error("at most 256 item types per socket") }
+    for id in accepts { ch_id(id)? }
+
+    // Remove the exporter scale only in the bind pose. Keep the reflected
+    // basis and follow later animation scale channels on the parent.
+    let a = bind.x_axis.truncate()
+    let b = bind.y_axis.truncate()
+    let c = bind.z_axis.truncate()
+    let det = a.dot(b.cross(c))
+    if !(std.f32.abs(det)>1.0e-25f32) { fail ch_error("non-invertible socket frame") }
+    let x = ch_axis(a)?
+    let z = ch_axis(x.cross(b))?
+    let y = z.cross(x)
+    if det < 0.0f32 { z = z.neg() }
+    let frame = pe_math.Mat4.from_cols(x.extend(0.0f32),y.extend(0.0f32),z.extend(0.0f32),bind.w_axis)
+    let shift = pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.one(),rotation,offset)
+    let local = loco_mat4_inverse(bind).mul_mat4(frame).mul_mat4(shift)
+    for n in local.to_cols_array() { if !std.f32.is_finite(n) { fail ch_error("invalid local socket frame") } }
+    let node = rig.nodes.len()
+    rig.nodes.push(world.RigNode { name: move label, parent: .Some(parent), rest: world.BoneTrs.identity(), matrix: .Some(local) })
+    ChMount { node,parent,accepts: move accepts }
+}
+
+/// The Rust fingerprint serializes the typed nodes, skins and correction
+/// matrix in declaration order, with single precision and signed zeros.
+fn ch_ref_array(mut text: MoJson, row: [f32]) {
+    text.byte(91u8)
+    for i in 0u64..row.len() {
+        if i>0u64 { text.byte(44u8) }
+        let x = row[i]
+        if std.f32.to_bits(x)==0x80000000u32 { text.raw("-0.0") }
+        else { text.raw(pe_codec.fmt_f32_shortest(x)) }
+    }
+    text.byte(93u8)
+}
+
+fn ch_reference(rig: world.Rig, xf: pe_math.Mat4) -> str {
+    let j = MoJson.with_capacity(rig.nodes.len()*192u64+256u64)
+    j.raw("[[")
+    for i in 0u64..rig.nodes.len() {
+        let n = rig.nodes[i]
+        if i>0u64 { j.byte(44u8) }
+        j.raw("{\"name\":"); j.str_val(n.name)
+        j.raw(",\"parent\":"); j.opt_u64_val(n.parent)
+        j.raw(",\"rest\":{\"translation\":"); ch_ref_array(mut j,n.rest.translation)
+        j.raw(",\"rotation\":"); ch_ref_array(mut j,n.rest.rotation)
+        j.raw(",\"scale\":"); ch_ref_array(mut j,n.rest.scale)
+        j.byte(125u8)
+        if n.matrix is .Some(m) { j.raw(",\"matrix\":"); ch_ref_array(mut j,m.to_cols_array()) }
+        j.byte(125u8)
+    }
+    j.raw("],[")
+    for i in 0u64..rig.skins.len() {
+        let skin = rig.skins[i]
+        if i>0u64 { j.byte(44u8) }
+        j.raw("{\"joints\":"); j.raw(ch_uints(skin.joints.view_of()).encode())
+        j.raw(",\"inverse\":[")
+        for k in 0u64..skin.inverse.len() {
+            if k>0u64 { j.byte(44u8) }
+            ch_ref_array(mut j,skin.inverse[k].to_cols_array())
+        }
+        j.raw("]}")
+    }
+    j.raw("],")
+    ch_ref_array(mut j,xf.to_cols_array())
+    j.byte(93u8)
+    pe_codec.digest_str(j.into_str())
+}
+
+fn ch_append_rig(mut m: art.ModelFile, profile: std.json.Value, rest: world.RigPose) -> ChSkeleton fails { pe_plugin.PluginError } {
+    let xf = mo_correction(m.model)
+    let nodes = m.model.rig.nodes.len()
+    if nodes==0u64 { fail ch_error("character needs an articulated reference skeleton. Use models.prepare with settings.rig first") }
+    let reference = ch_reference(m.model.rig,xf)
+    let (roles,ambiguous) = ch_discover(m.model.rig)
+    let overrides = ch_read_map(profile,"roles")?
+    for i in 0u64..overrides.len() {
+        let role = overrides.keys_view()[i]
+        let key = overrides.val(i)
+        let .Some(node) = m.model.rig.node(key) else { fail ch_error("unknown or ambiguous role node ${key}") }
+        let _ = roles.insert(role.clone(),node)
+        let _ = ambiguous.remove(role)
+    }
+    let bindings = roles.clone()
+    let specs = ch_map(profile,"sockets")?
+    for i in 0u64..specs.len() {
+        let name = specs.keys_view()[i]
+        let spec = specs.val(i)
+        ch_fields(spec,["node","role","offset","rotation","accepts"],"socket ${name}")?
+        let key = ch_get(spec,"node")
+        let role = ch_get(spec,"role")
+        let index = if !(key is .Null) && role is .Null {
+            let label = ch_text(key,"node")?
+            let .Some(j) = m.model.rig.node(label) else { fail ch_error("unknown or ambiguous socket node ${label}") }
+            j
+        } else if key is .Null && !(role is .Null) {
+            let label = ch_text(role,"role")?
+            let .Some(j) = roles.get_cloned(label) else { fail ch_error("unresolved socket role ${label}") }
+            j
+        } else { fail ch_error("socket ${name} needs exactly one of node or role") }
+        let _ = bindings.insert(name.clone(),index)
+    }
+    if bindings.len()>512u64 || bindings.len()+nodes>65536u64 { fail ch_error("socket count exceeds character node budget") }
+    let sockets = pe_codec.SortedMap.new<ChMount>()
+    for i in 0u64..bindings.len() {
+        let name = bindings.keys_view()[i]
+        let parent = bindings.val(i)
+        let spec = specs.get_cloned(name) ?? std.json.object().finish()
+        let mount = ch_mount(mut m.model.rig,xf.mul_mat4(rest.nodes[parent]),name,parent,spec)?
+        let _ = sockets.insert(name.clone(),move mount)
+    }
+    let actions = pe_codec.SortedMap.new<str>()
+    for c in m.model.rig.clips { let _ = actions.insert(c.name.clone(),c.name.clone()) }
+    let updates = ch_read_map(profile,"actions")?
+    for i in 0u64..updates.len() {
+        let action = updates.keys_view()[i]
+        let clip = updates.val(i)
+        if m.model.rig.clip(clip) is .None { fail ch_error("action ${action} requires unknown clip ${clip}") }
+        let _ = actions.insert(action.clone(),clip.to_owned())
+    }
+    ChSkeleton {
+        reference: move reference, nodes, roles: move roles, ambiguous: ambiguous.keys_cloned(), sockets: move sockets
+        expressions: pe_codec.SortedMap.new<str>(), inactive: pe_codec.SortedMap.new<str>(), actions: move actions
+    }
+}

@@ -204,3 +204,64 @@ test('development parameter previews are dropped, restored and undone',async()=>
     [{speed:4},undefined,undefined,'unknown missing']
   ])
 })
+
+test('coverage errors preserve the observed frame and a later readback still identifies its blocker',async()=>{
+  const bindings=url(`
+    export class Game {
+      value=0
+      advance_profiled(n){this.value+=n}
+      ended(){return false}
+      tick(){return this.value}
+      events(){return '[]'}
+      motion_sample(){return JSON.stringify({tick:this.value,actors:{meter:{translation:[0,1,0]}}})}
+    }
+    export class Renderer {
+      count=0
+      draw(){this.count++;return true}
+      frame_number(){return this.count}
+      survey(text){
+        const [[tag,point]]=JSON.parse(text)
+        if(tag!==2000||point[1]!==1)throw Error('unexpected request')
+        if(this.count===1)throw Error('no current picture')
+        if(this.count===2)return Promise.reject(Error('device unavailable'))
+        if(this.count===3)return Promise.resolve('{"rows":[]}')
+        if(this.count===4)return Promise.resolve('{"rows":[{"tag":1999}]}')
+        return Promise.resolve(JSON.stringify({frame:this.count,width:320,height:180,
+          rows:[{tag,centerTag:2001,pixels:14,obstructed:true}]}))
+      }
+    }
+  `)
+  const script=[
+    `import {parentPort} from 'node:worker_threads'
+     import {Game,Renderer} from './player.js'
+     const source={scene:{entities:[{id:'meter'},{id:'wall'}]}}
+     const g=new Game(),renderer=new Renderer(),width=320,height=180,scale=1
+     const packets=[]
+     globalThis.postMessage=packet=>packets.push(packet)
+     async function render(){
+       g.advance_profiled(1)
+       renderer.draw(g,'{"alpha":1,"seconds":0.1}')
+       postMessage({type:'frame',tick:g.tick()})
+     }`,
+    observer,
+    `globalThis.__watchEntities({ids:['meter'],motion:['meter'],coverage:['meter'],profile:false})
+     for(let i=1;i<=6;i++){
+       await render({sequence:i})
+       await new Promise(resolve=>setImmediate(resolve))
+     }
+     parentPort.postMessage(packets)`
+  ].join('\n').replaceAll("'./player.js'",JSON.stringify(bindings))
+  const worker=new Worker(new URL(url(script)))
+  const [[packets],[code]]=await Promise.all([once(worker,'message'),once(worker,'exit')])
+  assert.equal(code,0)
+  assert.deepEqual(packets.map(p=>p.observed?.tick),[1,2,3,4,5,6])
+  assert.match(packets[0].observed.surveyUnavailable,/no current picture/)
+  const results=packets.flatMap(p=>p.surveys||[])
+  assert.deepEqual(results.map(r=>r.frame),[2,3,4,5])
+  assert.match(results[0].unavailable,/device unavailable/)
+  assert.match(results[1].unavailable,/incomplete subject coverage/i)
+  assert.match(results[2].unavailable,/tag mismatch/)
+  assert.equal(results[3].gpuFrame,5)
+  assert.equal(results[3].subjects.meter.pixels,14)
+  assert.equal(results[3].subjects.meter.centerObject,'wall')
+})

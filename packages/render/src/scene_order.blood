@@ -3,8 +3,6 @@
 /// matching `crates/render/src/scene_order.rs` and `shaders/visibility.wgsl` (`f51dca77f`).
 namespace pe_render
 
-pub const SCENE_ORDER_BODY_WGSL: str = "@compute @workgroup_size(64) fn visibility(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id.x; }\n@compute @workgroup_size(64) fn scan(@builtin(local_invocation_index) lane: u32) { let _x = lane; }\n@compute @workgroup_size(64) fn compact(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lane: u32) { let _x = wg.x + lane; }\n"
-
 /// One span written by `visibility` and prefix-summed by `scan` matching `visibility.wgsl::args.spans`.
 @derive(Copy, Eq, Show)
 pub struct CompactionSpan {
@@ -43,63 +41,170 @@ pub fn stable_compact_indices(spans: [CompactionSpan], source_indices: [u32]) ->
     (move out, total)
 }
 
+/// The same three compute pipelines are used for device self-tests and
+/// the real scene. Only the visibility pass needs the previous depth view.
+const STATIC_FEEDBACK: u32 = 40u32
+const STATIC_COUNTER_BYTES: u32 = 48u32
+
+@derive(Copy)
 pub struct SceneOrderStages {
-    pub bgl: pe_gpu_abi.BindGroupLayout
-    pub pipe_layout: pe_gpu_abi.PipelineLayout
-    pub bg: pe_gpu_abi.BindGroup
-    pub test_pipe: pe_gpu_abi.ComputePipeline
-    pub scan_pipe: pe_gpu_abi.ComputePipeline
-    pub pack_pipe: pe_gpu_abi.ComputePipeline
+    test_pipe: pe_gpu_abi.ComputePipeline
+    scan_pipe: pe_gpu_abi.ComputePipeline
+    pack_pipe: pe_gpu_abi.ComputePipeline
+    visibility_group: pe_gpu_abi.BindGroup
+    scan: pe_gpu_abi.BindGroup
+    pack: pe_gpu_abi.BindGroup
+    depth: pe_gpu_abi.ImageView
+    ranges: pe_gpu_abi.Buffer
+    sorted: pe_gpu_abi.Buffer
+    args: pe_gpu_abi.Buffer
 }
 
-pub fn SceneOrderStages.create(
-    mut device: pe_gpu_abi.GpuDevice,
-    frame_buf: pe_gpu_abi.Buffer,
+struct SceneryOrder {
+    stages: SceneOrderStages
+    clusters: u32
+    ring: [pe_gpu_abi.Buffer; 3]
+    busy: [bool; 3] = [false; 3]
+    latest: [u32; 12] = [0u32; 12]
+    feedback: bool = false
+    hidden_tags: bool = false
+}
+
+fn order_visibility_group(
+    mut d: pe_gpu_abi.GpuDevice, program: pe_gpu_abi.ComputePipeline, uniform: pe_gpu_abi.Buffer, ranges: pe_gpu_abi.Buffer,
+    args: pe_gpu_abi.Buffer, depth: pe_gpu_abi.ImageView,
+) -> pe_gpu_abi.BindGroup fails { pe_gpu_abi.AbiError } {
+    d.create_bind_group(program.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(0u32, uniform), whole(1u32, ranges), whole(4u32, args), view(5u32, depth),
+    ])?
+}
+
+fn SceneOrderStages.bound(
+    mut d: pe_gpu_abi.GpuDevice, module: pe_gpu_abi.ShaderModule, frame: pe_gpu_abi.Buffer, depth: pe_gpu_abi.ImageView,
+    ranges: pe_gpu_abi.Buffer, source: pe_gpu_abi.Buffer, sorted: pe_gpu_abi.Buffer, args: pe_gpu_abi.Buffer,
 ) -> SceneOrderStages fails { pe_gpu_abi.AbiError } {
-    let bgl_entries: [pe_gpu_abi.BindGroupLayoutEntry; 1] = [
-        pe_gpu_abi.BindGroupLayoutEntry {
-            binding: 0u32, visibility: pe_gpu_abi.STAGE_COMPUTE, kind: pe_gpu_abi.RES_BUFFER, aux: 0u32
-        },
-    ]
-    let bgl = device.create_bind_group_layout(bgl_entries)?
-    let bgls: [pe_gpu_abi.BindGroupLayout; 1] = [bgl]
-    let pipe_layout = device.create_pipeline_layout(bgls)?
-    let bg_entries: [pe_gpu_abi.BindGroupEntry; 1] = [
-        pe_gpu_abi.BindGroupEntry {
-            binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: frame_buf.id
-            offset: 0u32, size: std.Pod.pod_size<FrameUniforms>().to_u32()
-        },
-    ]
-    let bg = device.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, bg_entries)?
-    let wgsl = link_shader(SCENE_ORDER_BODY_WGSL, ShaderLinkOpts {
-        lighting: false, enable_f16: false, disable_derivative_uniformity: false, ray_query: false,
-    })
-    let sm = device.create_shader_module("pe_scene_order", wgsl)?
-    let test_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "visibility", true)?
-    let scan_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "scan", true)?
-    let pack_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "compact", true)?
-    SceneOrderStages { bgl, pipe_layout, bg, test_pipe, scan_pipe, pack_pipe }
+    let test_pipe = d.create_compute_pipeline(0u32, module, "visibility", false)?
+    let scan_pipe = d.create_compute_pipeline(0u32, module, "scan", false)?
+    let pack_pipe = d.create_compute_pipeline(0u32, module, "compact", false)?
+    let visibility_group = order_visibility_group(mut d, test_pipe, frame, ranges, args, depth)?
+    let scan = d.create_bind_group(scan_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [whole(4u32, args)])?
+    let pack = d.create_bind_group(pack_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        whole(2u32, source), whole(3u32, sorted), whole(4u32, args),
+    ])?
+    // The draw contains one identity instance. The scan replaces only its index count.
+    d.queue_write_buffer(args, 4u32, [1u8, 0u8, 0u8, 0u8])?
+    SceneOrderStages { test_pipe, scan_pipe, pack_pipe, visibility_group, scan, pack, depth, ranges, sorted, args }
 }
 
-/// Encodes `visibility` (ceil(count/64)) -> `scan` (1) -> `compact` (count) onto `pe-gpu-abi`.
+/// Exercise a 32-cluster scene in the stock ABI probe without any world files.
+pub fn SceneOrderStages.create(mut device: pe_gpu_abi.GpuDevice, frame_buf: pe_gpu_abi.Buffer) -> SceneOrderStages fails { pe_gpu_abi.AbiError } {
+    let ranges = device.create_buffer("order probe ranges", gpu.BufferDesc {
+        size: 32u64 * 48u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let source = device.create_buffer("order probe indices", gpu.BufferDesc {
+        size: 32u64 * 12u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let sorted = device.create_buffer("order probe compacted", gpu.BufferDesc {
+        size: 32u64 * 12u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_INDEX)
+    })?
+    let args = device.create_buffer("order probe arguments", gpu.BufferDesc {
+        size: 48u64 + 32u64 * 16u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_INDIRECT | gpu.BUF_COPY_DST)
+    })?
+    let source_rows = Vec.new<u8>()
+    let clusters = Vec.new<art.Cluster>()
+    for i in 0u32..32u32 {
+        clusters.push(art.Cluster { sphere: [0.0f32, 0.0f32, 0.0f32, 1.0f32], coarse: [3u32 * i, 3u32, i, 0u32], fine: [0u32; 4] })
+        for j in 0u32..3u32 { push_word(mut source_rows, 3u32 * i + j) }
+    }
+    device.queue_write_buffer(source, 0u32, source_rows.view_of())?
+    device.queue_write_buffer(ranges, 0u32, std.pod.vec_as_bytes<art.Cluster>(clusters))?
+    let image = device.create_image("order probe depth", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_R32FLOAT, usage: gpu.TEX_SAMPLED
+    })?
+    let depth = device.create_image_view(image, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    let text = visibility_text() catch { _ => fail pe_gpu_abi.AbiError.InvalidLayout }
+    let module = device.create_shader_module("pe_scene_order", text)?
+    SceneOrderStages.bound(mut device, module, frame_buf, depth, ranges, source, sorted, args)?
+}
+
+fn Scenery.order_scene(
+    mut s: Scenery, mut k: Keeper, g: art.Geometry, module: pe_gpu_abi.ShaderModule, frame: pe_gpu_abi.Buffer, depth: pe_gpu_abi.ImageView,
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    if s.runs.is_empty() { return }
+    let count = g.clusters.len()
+    let maximum = 0u64
+    for c in g.clusters {
+        if c.fine[2u64] & art.SCENE_INSTANCE == 0u32 {
+            maximum += std.num.max(c.fallback_indices(), c.fine[1u64]).to_u64()
+        }
+    }
+    if maximum == 0u64 { return }
+    let ranges = k.filled(.Geometry, "scenery clusters", gpu.BUF_STORAGE, std.pod.vec_as_bytes<art.Cluster>(g.clusters))?
+    let sorted = k.buffer(.Geometry, "visible scenery", maximum * 4u64, gpu.BUF_INDEX | gpu.BUF_STORAGE)?
+    let args = k.buffer(.Geometry, "scenery draw spans", 48u64 + count * 16u64, gpu.BUF_INDIRECT | gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let stages = SceneOrderStages.bound(mut k.dev, module, frame, depth, ranges, s.indices, sorted, args)?
+    s.order.push(SceneryOrder {
+        stages, clusters: count.to_u32(), ring: [
+            k.buffer(.Geometry, "scenery feedback", 48u64, gpu.BUF_MAP_READ)?,
+            k.buffer(.Geometry, "scenery feedback", 48u64, gpu.BUF_MAP_READ)?,
+            k.buffer(.Geometry, "scenery feedback", 48u64, gpu.BUF_MAP_READ)?,
+        ]
+    })
+}
+
+/// Iterate the source ranges in stable order, independently of workgroup
+/// completion. The depth and colour passes both consume this exact index list.
 pub fn encode_scene_order_compaction(
-    stages: SceneOrderStages,
-    mut enc: pe_gpu_abi.CommandEncoder,
-    cluster_count: u32,
+    stages: SceneOrderStages, mut enc: pe_gpu_abi.CommandEncoder, cluster_count: u32,
 ) {
     if cluster_count == 0u32 { return }
-    let no_dyn: [u32; 0] = []
-    enc.begin_compute_pass("scene_order_compact")
-    enc.set_compute_pipeline(stages.test_pipe)
-    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, stages.bg, no_dyn)
+    enc.clear_buffer(stages.args, 20u32, STATIC_COUNTER_BYTES - 20u32)
+    enc.begin_wide_compute("scene_order_compact", .None)
+    run_program(mut enc, stages.test_pipe, stages.visibility_group)
     enc.dispatch_workgroups((cluster_count + 63u32) / 64u32, 1u32, 1u32)
-
-    enc.set_compute_pipeline(stages.scan_pipe)
-    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, stages.bg, no_dyn)
+    run_program(mut enc, stages.scan_pipe, stages.scan)
     enc.dispatch_workgroups(1u32, 1u32, 1u32)
-
-    enc.set_compute_pipeline(stages.pack_pipe)
-    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, stages.bg, no_dyn)
+    run_program(mut enc, stages.pack_pipe, stages.pack)
     enc.dispatch_workgroups(cluster_count, 1u32, 1u32)
     enc.end_compute_pass()
+}
+
+fn SceneryOrder.encode(mut o: SceneryOrder, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, frame: pe_gpu_abi.Buffer, depth: pe_gpu_abi.ImageView) fails { pe_gpu_abi.AbiError } {
+    if o.hidden_tags { return }
+    if o.stages.depth.lease != depth.lease {
+        let next = order_visibility_group(mut k.dev, o.stages.test_pipe, frame, o.stages.ranges, o.stages.args, depth)?
+        k.let_go([o.stages.visibility_group.lease])
+        o.stages.depth = depth
+        o.stages.visibility_group = next
+    }
+    encode_scene_order_compaction(o.stages, mut e, o.clusters)
+    for i in 0u64..3u64 {
+        if o.busy[i] { continue }
+        o.busy[i] = true
+        e.copy_buffer_to_buffer(o.stages.args, 0u32, o.ring[i], 0u32, STATIC_COUNTER_BYTES)
+        e.read_later(STATIC_FEEDBACK + i.to_u32(), o.ring[i], 0u32, STATIC_COUNTER_BYTES)
+        break
+    }
+}
+
+fn SceneryOrder.answer(mut o: SceneryOrder, i: u64, bytes: [u8]) {
+    o.busy[i] = false
+    if bytes.len() < STATIC_COUNTER_BYTES.to_u64() { return }
+    for j in 0u64..12u64 { o.latest[j] = word_of(bytes, j) }
+    o.feedback = true
+}
+
+/// Draw regular scenery while the painter has the scenery pipeline bound.
+fn Scenery.draw_ranges(s: Scenery, mut e: pe_gpu_abi.CommandEncoder, source: pe_gpu_abi.Buffer, runs: [[u32; 2]], shadow: bool, factor: u32) {
+    let compact = !shadow && factor == 1u32 && !s.order.is_empty() && !s.order[0u64].hidden_tags
+    if compact {
+        let stages = s.order[0u64].stages
+        e.set_index_buffer(stages.sorted, .U32, 0u32, 0u32)
+        e.draw_indexed_indirect(stages.args, 0u32)
+    }
+    if compact && s.props.is_empty() { return }
+    e.set_index_buffer(source, .U32, 0u32, 0u32)
+    if !compact {
+        for r in runs { e.draw_indexed(r[1u64] * factor, 1u32, r[0u64] * factor, 0i32, 0u32) }
+    }
 }

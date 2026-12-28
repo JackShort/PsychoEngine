@@ -463,6 +463,13 @@ export class CellFeed {
     this.index=index
     this.mode=index?.stream?.manifest?.mode||null
     this.bundleCacheLimit=Math.max(1,bundleCacheLimit)
+    this.generation=undefined
+    this.invalidate()
+  }
+  // A replacement can reuse a cell coordinate and the file name behind it.
+  // Pending reads use the old flight set and cannot publish to its successor.
+  invalidate(){
+    this.stats=null
     this.frame=0
     this.flight=new Set()
     this.unpacking=new Set()
@@ -499,9 +506,17 @@ export class CellFeed {
     }
     this.bundles.set(pageName,entry)
   }
+  readAsset(key,accept){
+    const flight=this.flight
+    const current=()=>flight===this.flight
+    flight.add(key)
+    this.asset(key,false).then(bytes=>{
+      if(current())return accept(bytes,current)
+    }).catch(()=>{if(current())this.recordFailure(key)})
+      .finally(()=>flight.delete(key))
+  }
   fetchManifest(pageName,mKey,bKey){
-    this.flight.add(mKey)
-    this.asset(mKey,false).then(bytes=>{
+    this.readAsset(mKey,bytes=>{
       this.bytes+=bytes.byteLength
       const raw=text(bytes)
       const parsed=JSON.parse(raw)
@@ -517,19 +532,18 @@ export class CellFeed {
       this.manifests.set(pageName,parsed)
       this.manifestsLoaded++
       this.enqueue(mKey,raw,false)
-    }).catch(()=>this.recordFailure(mKey))
-      .finally(()=>this.flight.delete(mKey))
+    })
   }
   fetchBundle(pageName,bKey){
     const manifest=this.manifests.get(pageName)
     if(!manifest?.bundle)return
-    this.flight.add(bKey)
-    this.asset(bKey,false).then(async bytes=>{
+    this.readAsset(bKey,async(bytes,current)=>{
       this.bytes+=bytes.byteLength
       if(bytes.byteLength!==manifest.bundle.bytes){
         throw Error('Bundle size mismatch '+bKey)
       }
       const digest=await sha256Hex(bytes)
+      if(!current())return
       if(digest!==manifest.bundle.sha256){
         throw Error('Bundle digest mismatch '+bKey)
       }
@@ -543,8 +557,7 @@ export class CellFeed {
       }
       this.cacheBundle(pageName,{page:parsed.page,y:parsed.y??0,name:pageName,slices})
       this.bundlesLoaded++
-    }).catch(()=>this.recordFailure(bKey))
-      .finally(()=>this.flight.delete(bKey))
+    })
   }
   unpackCellFromBundle(key,info){
     const {cellId,pageName}=info
@@ -560,18 +573,22 @@ export class CellFeed {
       this.recordFailure(key)
       return
     }
-    this.unpacking.add(key)
+    const pending=this.unpacking
+    pending.add(key)
     sha256Hex(slice).then(digest=>{
+      if(pending!==this.unpacking)return
       if(digest!==meta.sha256){
         this.recordFailure(key)
         return
       }
       const envelope=`{"version":1,"partial":true,"page":${JSON.stringify(bundle.page)},"y":${bundle.y},"name":${JSON.stringify(pageName)},"cells":{${JSON.stringify(cellId)}:${text(slice)}}}`
       this.enqueue(key,envelope,true)
-    }).catch(()=>this.recordFailure(key))
-      .finally(()=>this.unpacking.delete(key))
+    }).catch(()=>{if(pending===this.unpacking)this.recordFailure(key)})
+      .finally(()=>pending.delete(key))
   }
   tick(renderer,game){
+    if(this.generation!==undefined&&this.generation!==renderer.cellGeneration)this.invalidate()
+    this.generation=renderer.cellGeneration
     while(this.ready.length){
       const item=this.ready.shift()
       this.queued.delete(item.key)
@@ -610,26 +627,21 @@ export class CellFeed {
       }else{
         if(this.flight.size>=this.limit)break
         if(this.flight.has(key)||!this.files[key])continue
-        this.flight.add(key)
-        this.asset(key,false).then(bytes=>{this.bytes+=bytes.byteLength;this.enqueue(key,bytes,true)})
-          .catch(()=>this.recordFailure(key))
-          .finally(()=>this.flight.delete(key))
+        this.readAsset(key,bytes=>{this.bytes+=bytes.byteLength;this.enqueue(key,bytes,true)})
       }
     }
     for(const key of want.pages||[]){
       if(this.flight.size>=this.limit)break
       if(this.flight.has(key)||this.queued.has(key)||!this.files[key]||(this.failed.get(key)||0)>=3)continue
-      this.flight.add(key)
-      this.asset(key,false).then(async bytes=>{
+      this.readAsset(key,async(bytes,current)=>{
         this.bytes+=bytes.byteLength
         const pName=pageKeyToName(key)
         const pf=pName?this.manifests.get(pName)?.pageFile:null
         if(pf&&(bytes.byteLength!==pf.bytes||(await sha256Hex(bytes))!==pf.sha256)){
           throw Error('Page digest mismatch '+key)
         }
-        this.enqueue(key,bytes,true)
-      }).catch(()=>this.recordFailure(key))
-        .finally(()=>this.flight.delete(key))
+        if(current())this.enqueue(key,bytes,true)
+      })
     }
   }
   report(){

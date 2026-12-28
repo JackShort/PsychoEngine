@@ -1,0 +1,124 @@
+/// Break surfaces can contain several islands and holes, each in a
+/// different plane. Preserve their boundaries while triangulating them.
+namespace pe_destruction
+
+@derive(Copy)
+struct WDot { p: pe_math.Vec3, ring: u32, line: u32 }
+
+struct WSheet {
+    outline: Vec<WDot>
+    plane: Vec<pe_math.Vec2>
+    u: pe_math.Vec3
+    v: pe_math.Vec3
+    normal: pe_math.Vec3
+    size: f32
+    holes: Vec<Vec<WDot>>
+}
+
+fn wr_facing(ring: [WDot]) -> pe_math.Vec3 {
+    let o = ring[0].p
+    let n = pe_math.Vec3.zero()
+    for i in 1u64..ring.len() {
+        n = n.add(ring[i-1u64].p.sub(o).cross(ring[i].p.sub(o)))
+    }
+    n
+}
+
+fn wr_holds(ring: [pe_math.Vec2], p: pe_math.Vec2) -> bool {
+    let inside = false
+    for i in 0u64..ring.len() {
+        let a = ring[i]
+        let b = ring[(i+1u64)%ring.len()]
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x-a.x)*(p.y-a.y)/(b.y-a.y)+a.x { inside = !inside }
+    }
+    inside
+}
+
+fn WSheet.flat(s: WSheet, d: WDot) -> pe_math.Vec2 { pe_math.Vec2.new(d.p.dot(s.u),d.p.dot(s.v)) }
+
+fn WSheet.new(move ring: Vec<WDot>, normal: pe_math.Vec3) -> WSheet {
+    let n = wr_normalize(normal,pe_math.Vec3.unit_y())
+    let u = wr_ortho(n)
+    let s = WSheet { outline: move ring, plane: [], u, v: n.cross(u), normal: n, size: normal.length(), holes: [] }
+    for i in 0u64..s.outline.len() {
+        let p = s.flat(s.outline[i])
+        s.plane.push(p)
+    }
+    s
+}
+
+fn wr_sheet_fan(mut out: Vec<[WDot;3]>, ring: [WDot]) {
+    for k in 2u64..ring.len() { out.push([ring[0],ring[k-1u64],ring[k]]) }
+}
+
+fn WSheet.fill(s: WSheet) -> Vec<[WDot;3]> {
+    let dots = Vec.with_capacity<WDot>(s.outline.len())
+    let starts = Vec.new<u64>()
+    for d in s.outline { dots.push(d) }
+    for hole in s.holes {
+        starts.push(dots.len())
+        for d in hole { dots.push(d) }
+    }
+    let out = Vec.new<[WDot;3]>()
+    if s.size > 1.0e-7f32 {
+        let xy = Vec.with_capacity<f32>(dots.len()*2u64)
+        for d in dots {
+            let p = s.flat(d)
+            xy.push(p.x)
+            xy.push(p.y)
+        }
+        let ids = pe_math.triangulate_2d_f32(xy.view_of(),starts.view_of()) catch { pe_math.TriangulationError { .. } => Vec.new<u64>() }
+        if ids.len()/3u64+2u64 == dots.len()+2u64*s.holes.len() {
+            for i in 0u64..(ids.len()/3u64) {
+                out.push([dots[ids[i*3u64]],dots[ids[i*3u64+1u64]],dots[ids[i*3u64+2u64]]])
+            }
+            return out
+        }
+    }
+    // Thin or folded rings still have to consume every side.
+    wr_sheet_fan(mut out,s.outline.view_of())
+    for hole in s.holes { wr_sheet_fan(mut out,hole.view_of()) }
+    out
+}
+
+@derive(Copy)
+struct WRingOrder { n: pe_math.Vec3, i: u64 }
+
+fn wr_descending_area(a: WRingOrder, b: WRingOrder) -> Ordering {
+    let x = a.n.length_squared()
+    let y = b.n.length_squared()
+    if x > y { return .Less }
+    if x < y { return .Greater }
+    a.i.cmp(b.i)
+}
+
+fn wr_sheets(move rings: Vec<Vec<WDot>>) -> Vec<WSheet> {
+    let out = Vec.new<WSheet>()
+    if rings.len() == 0u64 { return out }
+    let order = Vec.with_capacity<WRingOrder>(rings.len())
+    for i in 0u64..rings.len() {
+        order.push(WRingOrder { n: wr_facing(rings[i].view_of()), i })
+    }
+    order.sort_by(wr_descending_area)
+    let main = order[0].n
+    for item in order {
+        let ring = std.mem.replace(mut rings[item.i],Vec.new<WDot>())
+        let n = item.n
+        let best: Option<u64> = .None
+        let size = 3.4028234663852886e38f32
+        if n.dot(main) < 0.0f32 {
+            for j in 0u64..out.len() {
+                let sheet = out[j]
+                let near = ring[0].p.sub(sheet.outline[0].p).dot(sheet.normal)
+                if n.dot(sheet.normal) < 0.0f32 && near*near < sheet.size && sheet.size < size
+                    && wr_holds(sheet.plane.view_of(),sheet.flat(ring[0])) {
+                    best = .Some(j)
+                    size = sheet.size
+                }
+            }
+        }
+        if best is .Some(j) { out[j].holes.push(move ring) }
+        else { out.push(WSheet.new(move ring,n)) }
+    }
+    out
+}

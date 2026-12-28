@@ -1,0 +1,296 @@
+/// Triangle coverage shared between the studio and its unlit diagnostics.
+/// Perspective uses reciprocal depth, and clips at the camera plane before
+/// projection. Cuts use the winding of the discarded faces at each sample.
+namespace pe_modeler
+
+const NO_FACE:u32=0xffff_ffff
+const CUT_FACE:u32=0xffff_fffe
+
+@derive(Copy)
+struct StudioFace {
+    p:[DVec3;3]
+    n:[DVec3;3]
+    uv:[[f32;2];3]
+    tint:[Vec3;3]
+    part:u32
+    surface:u32
+    material:Option<u32>
+    look:kernel.preview.Look
+    tile:u32
+    ghost:bool
+    tuft:bool
+    picture:u32
+    wire:[u8;3]=[0;3]
+    eye:Option<kernel.eye.Paint>=.None
+    eye_uv:[[f32;2];3]=[[0.0f32;2];3]
+}
+
+struct StudioScene {
+    camera:PreviewCamera
+    faces:Vec<StudioFace>
+    fur:Vec<kernel.coat.Picture>
+    swatches:Vec<art.MaterialTile> = []
+    section:Option<(DVec3,DVec3)>
+    size:[u32;2]
+}
+
+priv fn wire_edges(s:kernel.Solid,shade:kernel.shade.Shaded)->Vec<[u8;3]> {
+    let edges=Map.new<u64,(u64,u64,u32,u32)>()
+    let out=Vec.filled<[u8;3]>(s.triangles.len(),[0;3])
+    for i in 0..s.triangles.len() {
+        for k in 0u64..3 {
+            let j=(k+1)%3
+            let a=s.triangles[i][k];let b=s.triangles[i][j]
+            let (left,right)=if a<b {(k,j)} else {(j,k)}
+            let key=std.num.min(a,b).to_u64()*4294967296+std.num.max(a,b).to_u64()
+            let l=shade.triangles[i][left];let r=shade.triangles[i][right]
+            if edges.get_cloned(key) is .Some((other,side,ol,orr)) {
+                let kind=if l==ol && r==orr {2u8}
+                    else if DVec3.dot(shade.normals[l.to_u64()],shade.normals[ol.to_u64()])>0.999 && DVec3.dot(shade.normals[r.to_u64()],shade.normals[orr.to_u64()])>0.999 {1u8}
+                    else {0u8}
+                out[i][k]=kind;out[other][side]=kind
+            } else {edges.insert(key,(i,k,l,r))}
+        }
+    }
+    out
+}
+
+fn studio_scene(model:kernel.Model,shot:PreviewShot,size:[u32;2])->StudioScene {
+    let camera=frame_shot(model,shot,size,false)
+    let faces:Vec<StudioFace>=[]
+    let fur:Vec<kernel.coat.Picture>=[]
+    let eyes=kernel.eye.places(model)
+    for i in 0..model.parts.len() {
+        let part=model.parts[i]
+        let xf=camera.world[i]
+        let s=part.solid
+        if s.triangles.is_empty() {continue}
+        let shades=kernel.shade.shade(s)
+        let normals=[kernel.unit_or_zero(xf.vector(n)) for n in shades.normals]
+        let points=[xf.point(p) for p in s.points]
+        let edges=if shot.wireframe {wire_edges(s,shades)} else {Vec.new<[u8;3]>()}
+        let paints=part.paints()
+        let looks=[model.look(m) for m in paints]
+        for t in 0..s.triangles.len() {
+            let ids=s.triangles[t]; let corners=shades.triangles[t]
+            let surface=s.owner[t]
+            let mat=paints[surface.to_u64()]
+            let uv:[[f32;2];3]=[[0.0f32;2];3]
+            let tint=[Vec3.ONE;3]
+            let tile=0u32
+            if model.finish is .Some(f) {
+                if i<f.uvs.len() && t<f.uvs[i].len() {uv=f.uvs[i][t]}
+                if i<f.coats.len() && t<f.coats[i].of.len() {
+                    tile=f.coats[i].of[t].to_u32()
+                    if tile>0 && t<f.coats[i].tint.len() {
+                        for k in 0u64..3 {
+                            let c=f.coats[i].tint[t][k]
+                            tint[k]=Vec3.new(c[0].to_f32(),c[1].to_f32(),c[2].to_f32())*(1.0f32/255.0f32)
+                        }
+                    }
+                }
+            }
+            let eye:Option<kernel.eye.Paint>=.None
+            let eye_uv:[[f32;2];3]=[[0.0f32;2];3]
+            if mat is .Some(m) && kernel.eye.is_eye(model.materials[m.to_u64()]) {
+                for known in eyes.parts {
+                    if known.part==i && known.of(ids) is .Some(at) {eye=.Some(kernel.eye.Paint.of(model.materials[m.to_u64()]));eye_uv=at}
+                }
+            }
+            faces.push(StudioFace {
+                p:[points[ids[0].to_u64()],points[ids[1].to_u64()],points[ids[2].to_u64()]]
+                n:[normals[corners[0].to_u64()],normals[corners[1].to_u64()],normals[corners[2].to_u64()]]
+                uv,tint,part:i.to_u32(),surface,material:mat,look:looks[surface.to_u64()],tile
+                ghost:!camera.visible[i],tuft:false,picture:0,eye,eye_uv,wire:if shot.wireframe {edges[t]} else {[0;3]}
+            })
+        }
+        for pelt in part.pelts {
+            let colors=kernel.coat.tints(model,i,pelt,.Squares)
+            let picture=if pelt.blade.picture is .Some(kind) { fur.push(kernel.coat.Picture.of(kind));fur.len().to_u32() } else {0u32}
+            let look=kernel.preview.Look.clay()
+            look.roughness=colors.roughness; look.metal=colors.metal
+            for piece in 0..pelt.pieces() {
+                for tri in pelt.blade.triangles {
+                    let f=StudioFace {
+                        p:[DVec3.ZERO;3],n:[DVec3.ZERO;3],uv:[[0.0f32;2];3],tint:[Vec3.ONE;3]
+                        part:i.to_u32(),surface:0,material:.None,look,tile:0,ghost:!camera.visible[i],tuft:true,picture
+                    }
+                    for k in 0u64..3 {
+                        let j=piece*pelt.blade.points.len()+tri[k].to_u64()
+                        f.p[k]=xf.point(pelt.points[j])
+                        f.n[k]=kernel.unit_or_zero(xf.vector(pelt.normals[j]))
+                        f.uv[k]=pelt.uv(piece,tri[k].to_u64())
+                        f.tint[k]=colors.colors[j]
+                    }
+                    faces.push(f)
+                }
+            }
+        }
+    }
+    StudioScene {camera:move camera,faces:move faces,fur:move fur,section:shot.section,size}
+}
+
+fn PreviewCamera.ray(c:PreviewCamera,x:f64,y:f64)->(DVec3,DVec3) {
+    let at=c.right*((x-c.middle.x)/c.scale)-c.up*((y-c.middle.y)/c.scale)
+    if c.perspective {(c.eye,at-c.back)} else {(c.eye+at,-c.back)}
+}
+
+@derive(Copy)
+struct RasterHit {
+    id:u32
+    depth:f32
+}
+
+@derive(Copy)
+struct ClearHit {
+    hit:RasterHit
+    next:u32
+}
+
+struct Visibility {
+    samples:u64
+    hits:Vec<RasterHit>
+    heads:Vec<u32>
+    glass:Vec<ClearHit>
+    winding:Vec<i32>
+    cut_part:Vec<u32>
+    plane:Vec<f32>
+}
+
+const EMPTY_HIT:RasterHit=RasterHit {id:NO_FACE,depth:1.0e30f32}
+
+fn offset(k:u64,many:u64)->DVec2 {
+    if many==1 {return DVec2.new(0.5,0.5)}
+    match k {
+        0=>DVec2.new(0.375,0.125)
+        1=>DVec2.new(0.875,0.375)
+        2=>DVec2.new(0.125,0.625)
+        _=>DVec2.new(0.625,0.875)
+    }
+}
+
+priv fn projected(c:PreviewCamera,p:DVec3)->DVec3 {
+    let q=c.project(p)
+    if c.perspective {q.z= -1.0/q.z}
+    q
+}
+
+priv fn top_left(a:DVec3,b:DVec3)->bool {
+    b.y<a.y || (b.y==a.y && b.x>a.x)
+}
+
+priv fn put_hit(mut v:Visibility,i:u64,hit:RasterHit,clear:bool) {
+    if hit.depth>=v.hits[i].depth {return}
+    if !clear {v.hits[i]=hit;return}
+    let next=v.heads[i]
+    let prev=NO_FACE
+    // Only fragments in front of the nearest solid can contribute. Keep
+    // glass in compositing order, from the far side toward the eye.
+    while next!=NO_FACE && v.glass[next.to_u64()].hit.depth>hit.depth {
+        prev=next; next=v.glass[next.to_u64()].next
+    }
+    let id=v.glass.len().to_u32()
+    v.glass.push(ClearHit {hit,next})
+    if prev==NO_FACE {v.heads[i]=id} else {v.glass[prev.to_u64()].next=id}
+}
+
+priv fn raster_triangle(
+    mut v:Visibility,size:[u32;2],perspective:bool,plane_sign:i32,
+    a:DVec3,b_in:DVec3,c_in:DVec3,id:u32,part:u32,clear:bool,
+) {
+    let signed=(b_in.x-a.x)*(c_in.y-a.y)-(b_in.y-a.y)*(c_in.x-a.x)
+    if std.f64.abs(signed)<1.0e-14 {return}
+    let (b,c)=if signed<0.0 {(c_in,b_in)} else {(b_in,c_in)}
+    let left=kernel.min3(a,kernel.min3(b,c)); let right=kernel.max3(a,kernel.max3(b,c))
+    let xl=kernel.clamp(std.f64.floor(left.x),0.0,size[0].to_f64()).to_u64()
+    let yl=kernel.clamp(std.f64.floor(left.y),0.0,size[1].to_f64()).to_u64()
+    let xh=kernel.clamp(std.f64.ceil(right.x),0.0,size[0].to_f64()).to_u64()
+    let yh=kernel.clamp(std.f64.ceil(right.y),0.0,size[1].to_f64()).to_u64()
+    if xl>=xh || yl>=yh {return}
+    let inv=1.0/std.f64.abs(signed)
+    let (ea,eb,ec)=(top_left(b,c),top_left(c,a),top_left(a,b))
+    let samples=v.samples
+    for y in yl..yh {
+        for x in xl..xh {
+            for k in 0..samples {
+                let d=offset(k,samples)
+                let (px,py)=(x.to_f64()+d.x,y.to_f64()+d.y)
+                let wa=(b.x-px)*(c.y-py)-(b.y-py)*(c.x-px)
+                if wa<0.0 || (wa==0.0 && !ea) {continue}
+                let wb=(c.x-px)*(a.y-py)-(c.y-py)*(a.x-px)
+                if wb<0.0 || (wb==0.0 && !eb) {continue}
+                let wc=(a.x-px)*(b.y-py)-(a.y-py)*(b.x-px)
+                if wc<0.0 || (wc==0.0 && !ec) {continue}
+                let z=(wa*a.z+wb*b.z+wc*c.z)*inv
+                let depth=if perspective {(-1.0/z).to_f32()} else {z.to_f32()}
+                let i=(y*size[0].to_u64()+x)*samples+k
+                if plane_sign!=0 {
+                    let plane=v.plane[i]
+                    if (plane_sign>0 && depth<plane) || (plane_sign<0 && depth>plane) {
+                        if plane_sign>0 && !clear {
+                            v.winding[i]+=if signed<0.0 {1i32} else {-1i32}
+                            v.cut_part[i]=part
+                        }
+                        continue
+                    }
+                }
+                put_hit(mut v,i,RasterHit {id,depth},clear)
+            }
+        }
+    }
+}
+
+fn studio_visibility(scene:StudioScene,beauty:bool)->Visibility {
+    let samples=if beauty {4u64} else {1u64}
+    let count=scene.size[0].to_u64()*scene.size[1].to_u64()*samples
+    let cam=scene.camera
+    let section=scene.section is .Some(_)
+    let v=Visibility {
+        samples,hits:Vec.filled<RasterHit>(count,EMPTY_HIT)
+        heads:Vec.filled<u32>(if beauty {count} else {0u64},NO_FACE),glass:[]
+        winding:Vec.filled<i32>(if section {count} else {0u64},0)
+        cut_part:Vec.filled<u32>(if section {count} else {0u64},0)
+        plane:Vec.filled<f32>(if section {count} else {0u64},0.0f32)
+    }
+    let sign=0i32
+    if scene.section is .Some((at,n)) {
+        sign=if DVec3.dot(cam.back,n)>=0.0 {1i32} else {-1i32}
+        for i in 0..count {
+            let px=i/samples
+            let o=offset(i%samples,samples)
+            let w=scene.size[0].to_u64()
+            let (origin,ray)=cam.ray((px%w).to_f64()+o.x,(px/w).to_f64()+o.y)
+            let cos=DVec3.dot(ray,n)
+            let from=DVec3.dot(at-origin,n)
+            v.plane[i]=if std.f64.abs(cos)>1.0e-10 {(from/cos).to_f32()}
+                else if from>=0.0 {-1.0e30f32} else {1.0e30f32}
+        }
+    }
+    for i in 0..scene.faces.len() {
+        let f=scene.faces[i]
+        if f.ghost && !beauty {continue}
+        let clear=beauty && (f.ghost || f.look.opacity<1.0f32)
+        let tri=f.p
+        if !cam.perspective || (cam.at(tri[0])>=cam.near && cam.at(tri[1])>=cam.near && cam.at(tri[2])>=cam.near) {
+            raster_triangle(mut v,scene.size,cam.perspective,sign,projected(cam,tri[0]),projected(cam,tri[1]),projected(cam,tri[2]),i.to_u32(),f.part,clear)
+        } else {
+            let clipped=[DVec3.ZERO;4]
+            let kept=0u64
+            for k in 0u64..3 {
+                let a=tri[k]; let b=tri[(k+1)%3]
+                let da=cam.at(a)-cam.near; let db=cam.at(b)-cam.near
+                if da>=0.0 {clipped[kept]=projected(cam,a);kept+=1}
+                if (da>=0.0)!=(db>=0.0) {clipped[kept]=projected(cam,a+(b-a)*(da/(da-db)));kept+=1}
+            }
+            for k in 2u64..kept {
+                raster_triangle(mut v,scene.size,true,sign,clipped[0],clipped[k-1],clipped[k],i.to_u32(),f.part,clear)
+            }
+        }
+    }
+    if sign>0 {
+        for i in 0..count {
+            if v.winding[i]!=0 && v.plane[i]<v.hits[i].depth {v.hits[i]=RasterHit {id:CUT_FACE,depth:v.plane[i]}}
+        }
+    }
+    v
+}

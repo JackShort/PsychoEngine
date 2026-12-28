@@ -1,0 +1,51 @@
+/// Place each local-space primitive in the common frame used for measuring,
+/// UV density and projection. Keep the local mesh for writing animation.
+namespace pe_modeler
+
+priv fn mesh_rest_matrix(p:MeshPiece,rig:world.Rig,rest:[pe_math.Mat4],correction:Option<pe_math.Mat4>)->pe_math.Mat4 {
+    let m=pe_math.Mat4.identity()
+    if p.skin is .Some(index) && index<rig.skins.len() && !p.joints.is_empty() {
+        let skin=rig.skins[index]
+        let j=p.joints[0][0].to_u64()
+        if j<skin.joints.len() && j<skin.inverse.len() && skin.joints[j]<rest.len() {
+            m=rest[skin.joints[j]].mul_mat4(skin.inverse[j])
+        }
+    } else if p.node is .Some(id) && id<rest.len() {m=rest[id]}
+    if correction is .Some(turn) {m=turn.mul_mat4(m)}
+    m
+}
+
+priv fn mesh_rest(set:MeshSet)->MeshSet {
+    let rest=set.rig.at_rest()
+    let result=MeshSet{materials_at:set.materials_at.clone(),baked:set.baked,pieces:set.pieces.clone(),rig:world.Rig.none(),keys:[],maps:[]}
+    for i in 0..set.pieces.len() {
+        let piece=set.pieces[i]
+        let transform=mesh_rest_matrix(piece,set.rig,rest,set.correction)
+        result.pieces[i].pivot=body_vec(transform.transform_point3(pe_math.Vec3.zero()).to_array())
+        let matrix=art.mat3_from_mat4(transform)
+        let reverse=matrix.determinant()<0.0f32
+        let normal=if std.f32.abs(matrix.determinant())>1.0e-12f32 {matrix.inverse().transpose()} else {matrix}
+        for j in 0..piece.positions.len() {
+            let pt=pe_math.Vec3.from_array(body_row(piece.positions[j]))
+            result.pieces[i].positions[j]=body_vec(transform.transform_point3(pt).to_array())
+            if j<piece.normals.len() {
+                let v=pe_math.Vec3.from_array(body_row(piece.normals[j]))
+                result.pieces[i].normals[j]=kernel.normalize_or(body_vec(normal.mul_vec3(v).to_array()),DVec3.Y)
+            }
+            if j<piece.tangents.len() {
+                let tangent=piece.tangents[j]
+                let v=pe_math.Vec3.new(tangent[0].to_f32(),tangent[1].to_f32(),tangent[2].to_f32())
+                let packed=pack_normal_i8(body_vec(matrix.mul_vec3(v).to_array()))
+                packed[3]=if reverse {-tangent[3]} else {tangent[3]}
+                result.pieces[i].tangents[j]=packed
+            }
+        }
+        if reverse {
+            for k in 0..piece.triangles.len() {
+                let t=piece.triangles[k]
+                result.pieces[i].triangles[k]=[t[0],t[2],t[1]]
+            }
+        }
+    }
+    result
+}

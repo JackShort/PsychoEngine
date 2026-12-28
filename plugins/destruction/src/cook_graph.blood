@@ -1,0 +1,331 @@
+/// Connected subsets are discovered breadth first. Their stable numerical
+/// order determines both the owner pool and the order of the published slots.
+namespace pe_destruction
+
+fn cook_hex(value: u32) -> str {
+    pe_codec.hex_encode([(value >> 24u32).to_u8(), ((value >> 16u32) & 255u32).to_u8(), ((value >> 8u32) & 255u32).to_u8(), (value & 255u32).to_u8()])
+}
+
+priv fn cook_mask_key(m: PartSet) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = m.words.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_str(cook_hex(m.words[i]))
+    }
+    out.into_str_lossy()
+}
+
+fn cook_slots(a: CookAssembly, adj: [Vec<(u64, u32)>], loose: [PartSet]) -> (Vec<PartSet>, bool) {
+    let n = a.parts.len()
+    let selected = pe_codec.SortedMap.new<PartSet>()
+    for m in loose { let _ = selected.insert(cook_mask_key(m), m.duplicate()) }
+    for m in a.clusters { let _ = selected.insert(cook_mask_key(m), m.duplicate()) }
+    let complete = a.search
+    if a.search {
+        let pending = Vec.with_capacity<PartSet>(n)
+        let known = pe_codec.SortedMap.new<bool>()
+        for i in 0u64..n {
+            let m = PartSet.one(n, i)
+            let _ = known.insert(cook_mask_key(m), true)
+            pending.push(move m)
+        }
+        let head = 0u64
+        while head < pending.len() {
+            let m = pending[head].duplicate()
+            head += 1u64
+            let key = cook_mask_key(m)
+            if selected.len() >= a.limit && !selected.contains(key) {
+                complete = false
+                break
+            }
+            let peers = PartSet.sized(n)
+            for i in m.members() {
+                for edge in adj[i] {
+                    if !m.has(edge.0) { peers.mark(edge.0, true) }
+                }
+            }
+            for i in peers.members() {
+                let next = m.duplicate()
+                next.mark(i, true)
+                let k = cook_mask_key(next)
+                if !known.contains(k) {
+                    let _ = known.insert(move k, true)
+                    pending.push(move next)
+                }
+            }
+            let _ = selected.insert(move key, move m)
+        }
+    } else {
+        for i in 0u64..n {
+            let one = PartSet.one(n, i)
+            let _ = selected.insert(cook_mask_key(one), move one)
+        }
+    }
+    let slots = Vec.with_capacity<PartSet>(selected.len())
+    for i in 0u64..selected.len() {
+        if selected.val_at_view(i) is .Some(m) { slots.push(m.duplicate()) }
+    }
+    (move slots, complete)
+}
+
+fn cook_names(parts: [CookPart], mask: PartSet) -> std.json.Value {
+    let out = Vec.new<std.json.Value>()
+    for i in mask.members() { out.push(jstr(parts[i].name)) }
+    jlist(move out)
+}
+
+fn cook_profile(item: std.json.Value, fallback: str) -> str fails { DestructionError } {
+    if item.get_view("material") is .None { return fallback.clone() }
+    let .Some(name) = jget_str(item, "material") else { fail destr_err("Expected a named material") }
+    name
+}
+
+fn cook_layered(kind: str, doc: std.json.Value, row: std.json.Value, scope: str, inherit: bool) -> (std.json.Value, std.json.Value) fails { DestructionError } {
+    let base: Option<std.json.Value> = if inherit { jget(doc, "properties") } else { .None }
+    let effective = material_resolve(kind, base)?
+    let local = jget(row, "properties")
+    let selected = material_resolve(kind, local)?
+    let owner = jget_str(doc, "id") ?? ""
+    let name = jget_str(row, "id") ?? ""
+    let origin = JObj.new()
+    if selected is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let key = keys[i]
+            if local is .Some(v) && v.get_view(key) is .Some(_) {
+                effective = jwith(move effective, key, jclone(values[i]))
+                origin.put(key, jstr("${scope}/${name}"))
+            } else if base is .Some(v) && v.get_view(key) is .Some(_) {
+                origin.put(key, jstr("collection/${owner}"))
+            } else {
+                origin.put(key, jstr("preset/${kind}"))
+            }
+        }
+    }
+    (move effective, origin.build())
+}
+
+fn cook_tint(kind: str, piece: std.json.Value) -> str fails { DestructionError } {
+    if piece.get_view("color") is .Some(_) {
+        let tint = jget_str(piece, "color") ?? ""
+        if tint.len() != 7u64 || !tint.starts_with("#") { fail destr_err("Expected #rrggbb") }
+        let _ = pe_codec.hex_decode(tint[1u64..7u64]) catch { _ => fail destr_err("Expected #rrggbb") }
+        return tint
+    }
+    match kind {
+        "wood" => "#925832"
+        "brick" => "#b05438"
+        "metal" => "#6b848c"
+        "ice" => "#8bcfdd"
+        "crystal" => "#526ad4"
+        "glass" => "#8abbd1"
+        "ceramic" => "#e4b887"
+        "concrete" => "#a7a598"
+        _ => "#887d6f"
+    }
+}
+
+fn cook_optional_vec(doc: std.json.Value, key: str, bound: f64) -> [f64; 3] fails { DestructionError } {
+    match jget(doc, key) {
+        .Some(v) => cook_vec3(v, key, -bound, bound)?
+        .None => [0.0f64, 0.0f64, 0.0f64]
+    }
+}
+
+fn cook_array(doc: std.json.Value, key: str, max_count: u64) -> std.json.Value fails { DestructionError } {
+    let v = jget(doc, key) ?? jlist(Vec.new<std.json.Value>())
+    if v is .List { items } && items.len() <= max_count { return move v }
+    fail destr_err("${key} expects at most ${max_count} items")
+}
+
+fn cook_assembly_fields(doc: std.json.Value, name: str, move parts: Vec<CookPart>, move joins: Vec<CookBond>) -> CookAssembly fails { DestructionError } {
+    let n = parts.len()
+    let groups = pe_codec.SortedMap.new<PartSet>()
+    let keys_seen = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..n {
+        let key = cook_hex(parts[i].key)
+        if keys_seen.contains(key) { fail destr_err("Part names or numeric keys collide") }
+        let _ = keys_seen.insert(move key, true)
+        let _ = groups.insert(parts[i].name.clone(), PartSet.one(n, i))
+    }
+    if jget(doc, "groups") is .Some(raw) {
+        let .Object { keys, values } = raw else { fail destr_err("groups expects a mapping") }
+        let most = if n > 96u64 { n } else { 96u64 }
+        if keys.len() > most { fail destr_err("Limit named groups to ${most}") }
+        for gi in 0u64..keys.len() {
+            let group = cook_id(jstr(keys[gi]), "group")?
+            if groups.contains(group) { fail destr_err("Group name duplicates a part") }
+            let .List { items } = values[gi] else { fail destr_err("Expected group members") }
+            if items.len() == 0u64 || items.len() > n { fail destr_err("A group needs between 1 and ${n} parts") }
+            let mask = PartSet.sized(n)
+            for mi in 0u64..items.len() {
+                let .Some(member) = items[mi].as_str() else { fail destr_err("Unknown group member") }
+                let .Some(set) = groups.get_view(member) else { fail destr_err("Unknown group member") }
+                let .Some(i) = set.first() else { fail destr_err("Unknown group member") }
+                if parts[i].name != member { fail destr_err("Unknown group member") }
+                if mask.has(i) { fail destr_err("Group contains duplicate members") }
+                mask.mark(i, true)
+            }
+            let _ = groups.insert(move group, move mask)
+        }
+    }
+    for bond in joins {
+        let key = cook_hex(bond.key)
+        if keys_seen.contains(key) { fail destr_err("A part and a connection share a numeric key") }
+        let _ = keys_seen.insert(move key, true)
+    }
+    let cap = if n > N { n } else { N }
+    let free = cook_flag(doc, "free", false)?
+    let target = match jget(doc, "support") {
+        .Some(raw) => cook_id(raw, "support")?
+        .None => "world"
+    }
+    let anchors = Vec.new<std.json.Value>()
+    let pins = PartSet.sized(n)
+    if cook_array(doc, "anchors", cap)? is .List { items } {
+        for idx in 0u64..items.len() {
+            let k = cook_id(items[idx], "anchor")?
+            let .Some(m) = groups.get_view(k) else { fail destr_err("Unknown anchor ${k}") }
+            if pins.overlaps(m) { fail destr_err("Duplicate anchor on a member") }
+            pins.add(m)
+            let row = JObj.new()
+            row.put("group", jstr(k))
+            row.put("target", jstr(target))
+            anchors.push(row.build())
+        }
+    }
+    if free && !pins.is_empty() { fail destr_err("Free assemblies cannot have anchors") }
+    let support: Option<str> = if target == "world" { .None } else { .Some(target.clone()) }
+    if support is .Some(_) {
+        if pins.is_empty() { fail destr_err("An explicit support needs an anchor") }
+        if target == name || target.starts_with("${name}.") { fail destr_err("Use a separate external support ID") }
+    }
+    let clusters = Vec.new<PartSet>()
+    if cook_array(doc, "clusters", MAX_POOL)? is .List { items } {
+        for idx in 0u64..items.len() {
+            let k = cook_id(items[idx], "cluster")?
+            let .Some(mask) = groups.get_view(k) else { fail destr_err("Unknown cluster ${k}") }
+            let seen = PartSet.one(n, mask.first() ?? 0u64)
+            let changed = true
+            while changed {
+                changed = false
+                for b in joins {
+                    if mask.has(b.a) && mask.has(b.b) && seen.has(b.a) != seen.has(b.b) {
+                        seen.mark(b.a, true)
+                        seen.mark(b.b, true)
+                        changed = true
+                    }
+                }
+            }
+            if !seen.eq_set(mask) { fail destr_err("The parts of cluster ${k} do not hang together") }
+            clusters.push(mask.duplicate())
+        }
+    }
+    let sets = if n >= 14u64 { MAX_POOL } else if n <= 6u64 { P } else { (1u64 << n) - 1u64 }
+    let limit = cook_uint(doc, "poolLimit", 1u32, sets.to_u32(), if n > N { sets.to_u32() } else { P.to_u32() })?.to_u64()
+    let releases = div_ceil_u64(joins.len(), B / 8u64)
+    let rate = cook_uint(doc, "rate", 1u32, MAX_BONDS.to_u32(), if n > N && releases > 8u64 { releases.to_u32() } else { 8u32 })?
+    let body = jget(doc, "body") ?? jobj_empty()
+    cook_check_keys(body, ["terrain","canSleep","ccd","lockRotation","gravityScale","linearDamping","angularDamping","buoyancy"], "body")?
+    for key in ["terrain","canSleep","ccd","lockRotation"] { let _ = cook_flag(body, key, false)? }
+    let _ = cook_field(body, "gravityScale", -100.0, 100.0, 1.0)?
+    let _ = cook_field(body, "linearDamping", 0.0, 1000.0, 0.0)?
+    let _ = cook_field(body, "angularDamping", 0.0, 1000.0, 0.0)?
+    let _ = cook_field(body, "buoyancy", 0.0, 100.0, 0.0)?
+    CookAssembly {
+        name: name.clone(), parts: move parts, joins: move joins, pins: move pins,
+        groups: move groups, clusters: move clusters, search: n <= N || doc.get_view("poolLimit") is .Some(_),
+        anchors: jlist(move anchors), support: move support, free,
+        rest: cook_optional_vec(doc, "rest", 10000.0)?, velocity: cook_optional_vec(doc, "velocity", 1000.0)?,
+        spin: cook_optional_vec(doc, "spin", 100.0)?, query_motion: jget_str(doc, "motion") == .Some("query"),
+        limit, split: cook_flag(doc, "split", false)?, active: cook_uint(doc, "active", 1u32, cap.to_u32(), cap.to_u32())?,
+        rate, collision: jget_str(doc, "collision") ?? "bounds", body: move body, effects: jget(doc, "effects") ?? jobj_empty(),
+        impulse: cook_field(doc, "impulseScale", 0.0, 1.0e4, 0.0)?,
+        radius: cook_field(doc, "impactRadius", 0.0, 1.0e4, 0.0)?,
+        floor: cook_field(doc, "impactFloor", 0.0, 1.0e7, 0.0)?,
+        capacity: cook_uint(doc, "cosmeticPieces", 0u32, 65536u32, 800u32)?
+    }
+}
+
+priv fn join_interval(p: CookPart, k: u64) -> [f64; 2] {
+    [p.centre[k] - p.size[k] * 0.5f64, p.centre[k] + p.size[k] * 0.5f64]
+}
+
+priv fn join_overlap(x: [f64; 2], y: [f64; 2]) -> [f64; 2] {
+    [if x[0u64] > y[0u64] { x[0u64] } else { y[0u64] },
+     if x[1u64] < y[1u64] { x[1u64] } else { y[1u64] }]
+}
+
+/// Subtract material already bridging the gap. Integrate exposed strips to
+/// get both the seam area and its actual centroid, including partial occlusion.
+fn cook_join_patch(parts: [CookPart], a: CookPart, b: CookPart, k: u64, at: [f64; 3], original: f64) -> Option<([f64; 3], f64)> {
+    let gap = join_overlap(join_interval(a, k), join_interval(b, k))
+    let lo = gap[1u64]
+    let hi = gap[0u64]
+    if hi <= lo + 1.0e-8f64 { return .Some((at, original)) }
+    let u = (k + 1u64) % 3u64
+    let v = (k + 2u64) % 3u64
+    let x = join_overlap(join_interval(a, u), join_interval(b, u))
+    let y = join_overlap(join_interval(a, v), join_interval(b, v))
+    let edges = Vec.new<f64>()
+    edges.push(x[0u64])
+    edges.push(x[1u64])
+    let covers = Vec.new<([f64; 2], [f64; 2])>()
+    for p in parts {
+        if p.key == a.key || p.key == b.key { continue }
+        let d = join_overlap(join_interval(p, k), [lo, hi])
+        if d[1u64] - d[0u64] <= 1.0e-8f64 { continue }
+        let px = join_overlap(join_interval(p, u), x)
+        let py = join_overlap(join_interval(p, v), y)
+        if px[1u64] - px[0u64] <= 1.0e-8f64 || py[1u64] - py[0u64] <= 1.0e-8f64 { continue }
+        if px == x && py == y { return .None }
+        for edge in px {
+            let i = edges.len()
+            edges.push(edge)
+            while i > 0u64 && edges[i - 1u64] > edge {
+                edges[i] = edges[i - 1u64]
+                i -= 1u64
+            }
+            edges[i] = edge
+        }
+        let i = covers.len()
+        covers.push((px, py))
+        while i > 0u64 && covers[i - 1u64].1[0u64] > py[0u64] {
+            covers[i] = covers[i - 1u64]
+            i -= 1u64
+        }
+        covers[i] = (px, py)
+    }
+    if covers.len() == 0u64 { return .Some((at, original)) }
+    let area = 0.0f64
+    let mx = 0.0f64
+    let my = 0.0f64
+    for i in 1u64..edges.len() {
+        let width = edges[i] - edges[i - 1u64]
+        if width == 0.0f64 { continue }
+        let mid = 0.5f64 * (edges[i] + edges[i - 1u64])
+        let bottom = y[0u64]
+        for j in 0u64..(covers.len() + 1u64) {
+            let top = y[1u64]
+            let end = top
+            if j < covers.len() {
+                let (px, py) = covers[j]
+                if mid < px[0u64] || mid > px[1u64] { continue }
+                top = py[0u64]
+                end = py[1u64]
+            }
+            if bottom < top {
+                let delta = (top - bottom) * width
+                area += delta
+                mx += delta * mid
+                my += delta * 0.5f64 * (top + bottom)
+            }
+            if end > bottom { bottom = end }
+        }
+    }
+    if area < 1.0e-9f64 { return .None }
+    let centre = at
+    centre[u] = mx / area
+    centre[v] = my / area
+    .Some((centre, area))
+}

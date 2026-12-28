@@ -1,0 +1,132 @@
+/// A producer-owned run connects to the simulation worker through four
+/// single-owner, shared handles. Only the detached snapshot crosses threads.
+/// The renderer retains the game, input tape, GPU objects and guest bindings.
+namespace pe_player_web
+
+priv struct WebTickState {
+    pending: world.Ahead<WebGameplayModule, WebPluginSet>
+}
+
+priv struct WebTickRecord {
+    row: world.AheadRow<WebGameplayModule, WebPluginSet>
+}
+
+priv fn WebGameSession.can_predict(g: WebGameSession) -> bool {
+    // Authored guests require callbacks on their owning instance. Active
+    // level changes, timeline edits and profiled ticks also run on the owner.
+    !g.run.module.typed && g.project.game.play is .Some(_) &&
+        g.run.state.play.runtime.levels is .None && g.run.interventions.is_empty() &&
+        g.run.applied_programs == g.run.program_epochs.len() && !g.run.profile.enabled
+}
+
+@export("pe_tick_begin")
+pub fn pe_tick_begin(handle: u64) -> u64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    if !gl[0u64].can_predict() { return 0u64 }
+    let .Some(pending) = gl[0u64].run.detached_ahead() else { return 0u64 }
+    let job = std.Box.new(WebTickState { pending: move pending })
+    match std.hot.try_box_new_shared<std.Box<WebTickState>>(move job) {
+        .Ok(key) => key
+        .Err(_) => 0u64
+    }
+}
+
+@export("pe_tick_record")
+pub fn pe_tick_record(handle: u64, tick: u32) -> u64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of()
+    if !gl[0u64].can_predict() { return 0u64 }
+    let .Some(row) = gl[0u64].run.ahead_row(tick) else { return 0u64 }
+    let packet = std.Box.new(WebTickRecord { row: move row })
+    match std.hot.try_box_new_shared<std.Box<WebTickRecord>>(move packet) {
+        .Ok(key) => key
+        .Err(_) => 0u64
+    }
+}
+
+@export("pe_tick_commands")
+pub fn pe_tick_commands(handle: u64, tick: u32) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of()
+    if !gl[0u64].can_predict() { return -1i64 }
+    let epoch = gl[0u64].scene_epoch.to_u64() << 32u64
+    (epoch | gl[0u64].run.inputs.count_at_tick(tick)).to_i64()
+}
+
+@export("pe_tick_calculate")
+pub fn pe_tick_calculate(job: u64, packet: u64) -> bool {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebTickState>>(job) else { return false }
+    defer { std.hot.box_put<std.Box<WebTickState>>(job, move sb) }
+    let .Some(rb) = std.hot.try_box_take<std.Box<WebTickRecord>>(packet) else { return false }
+    defer { std.hot.box_put<std.Box<WebTickRecord>>(packet, move rb) }
+    let sl = sb.view_of_mut()
+    let rl = rb.view_of_mut()
+    sl[0u64].pending.calculate(mut rl[0u64].row)
+    true
+}
+
+@export("pe_tick_publish")
+pub fn pe_tick_publish(handle: u64, packet: u64) -> i32 {
+    let .Some(rb) = std.hot.try_box_into_inner<std.Box<WebTickRecord>>(packet) else { return 0i32 }
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0i32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    if !gl[0u64].can_predict() { return 0i32 }
+    let record = rb.take()
+    match gl[0u64].run.publish_row(move record.row) {
+        .Ok(published) => {
+            if !published { return 0i32 }
+            gl[0u64].sync_program()
+            gl[0u64].sync_sound_after_step(false)
+            1i32
+        }
+        .Err(why) => { gl[0u64].last_err = move why; -1i32 }
+    }
+}
+
+@export("pe_tick_queue")
+pub fn pe_tick_queue(handle: u64, after_tick: u32, text: [u8]) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    if after_tick >= gl[0u64].run.state.limit { return 0i64 }
+    match gl[0u64].run.control_after(after_tick, std.text.from_utf8_lossy(text)) {
+        .Ok(_) => (after_tick + 1u32).to_i64()
+        .Err(why) => { gl[0u64].last_err = move why; -1i64 }
+    }
+}
+
+@export("pe_tick_drop")
+pub fn pe_tick_drop(packet: u64) { let _ = std.hot.try_box_drop<std.Box<WebTickRecord>>(packet) }
+
+@export("pe_tick_close")
+pub fn pe_tick_close(job: u64) { let _ = std.hot.try_box_drop<std.Box<WebTickState>>(job) }
+
+
+/// On a full or unavailable snapshot queue, free the batch immediately.
+/// Otherwise pass a single owned handle to the dedicated cleanup thread.
+@export("pe_discard_take")
+pub fn pe_discard_take(handle: u64, enabled: bool, capacity: bool) -> u64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    gl[0u64].run.set_defer_evictions(enabled)
+    if !enabled || !capacity {
+        let _ = gl[0u64].run.release_all_evictions()
+        return 0u64
+    }
+    let .Some(batch) = gl[0u64].run.take_evictions() else { return 0u64 }
+    match std.hot.try_box_new_shared<std.Box<Vec<world.SimState>>>(std.Box.new(move batch)) {
+        .Ok(key) => key
+        .Err(_) => 0u64
+    }
+}
+
+@export("pe_discard_release")
+pub fn pe_discard_release(batch: u64) -> bool {
+    std.hot.try_box_drop<std.Box<Vec<world.SimState>>>(batch)
+}

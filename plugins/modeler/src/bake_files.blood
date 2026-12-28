@@ -1,0 +1,92 @@
+/// Fill chart margins from a hierarchy of averages over covered texels.
+/// This prevents a downsampled texture from bleeding black at chart edges.
+namespace pe_modeler
+
+priv struct BakeMip {
+    edge:u64
+    data:Vec<f32>
+    full:Vec<bool>
+}
+
+priv fn bake_shrink(edge:u64,channels:u64,data:[f32],full:[bool])->BakeMip {
+    let n=edge/2
+    let result=BakeMip{edge:n,data:Vec.filled<f32>(n*n*channels,0.0f32),full:Vec.filled<bool>(n*n,false)}
+    for i in 0..n*n {
+        let j=(i/n*edge+i%n)*2
+        let count=0.0f32
+        for k in [j,j+1,j+edge,j+edge+1] {
+            if !full[k] {continue}
+            count+=1.0f32
+            for c in 0..channels {result.data[i*channels+c]+=data[k*channels+c]}
+        }
+        if count>0.0f32 {
+            result.full[i]=true
+            for c in 0..channels {result.data[i*channels+c]/=count}
+        }
+    }
+    result
+}
+
+priv fn bake_expand(mut data:Vec<f32>,full:[bool],channels:u64,mip:BakeMip) {
+    let n=mip.edge*2
+    for i in 0..n*n {
+        if full[i] {continue}
+        let from=(i/n/2*mip.edge+i%n/2)*channels
+        for c in 0..channels {data[i*channels+c]=mip.data[from+c]}
+    }
+}
+
+priv fn bake_pyramid(mut data:Vec<f32>,full:[bool],channels:u64,edge:u64) {
+    if edge<=1 {return}
+    let next=bake_shrink(edge,channels,data,full)
+    if next.edge>1 {bake_pyramid(mut next.data,next.full,channels,next.edge)}
+    bake_expand(mut data,full,channels,next)
+}
+
+priv fn bake_limits(name:str,channels:u64,data:[f32],full:[bool])->(f32,f32) {
+    let lo=std.f32.INFINITY
+    let hi= -std.f32.INFINITY
+    let bends=Vec.new<f32>()
+    let curvature=name=="curvature"
+    for j in 0..full.len() {
+        if !full[j] {continue}
+        for c in 0..channels {
+            let value=data[j*channels+c]
+            lo=kernel.single.min(lo,value)
+            hi=kernel.single.max(hi,value)
+            if curvature {bends.push(std.f32.abs(value))}
+        }
+    }
+    if curvature && !bends.is_empty() {
+        bends.sort_by(|a:f32,b:f32|->Ordering {if a<b {.Less} else if a>b {.Greater} else {.Equal}})
+        let cap=kernel.single.max(1.0e-3f32,bends[(bends.len()-1)*98/100])
+        return (-cap,cap)
+    }
+    if name=="thickness" {lo=0.0f32}
+    if !std.f32.is_finite(lo) {return (0.0f32,1.0f32)}
+    if hi-lo<=1.0e-9f32 {hi=lo+1.0e-6f32}
+    (lo,hi)
+}
+
+priv fn bake_file_png(mut pixels:Vec<f32>,present:[bool],name:str,edge:u64,mut row:Fields)->Vec<u8> {
+    let channels=bake_channels(name)
+    let ranged=name=="height" || name=="curvature" || name=="position" || name=="thickness"
+    let bits=if ranged {16u64} else {8u64}
+    let bytes=Vec.with_capacity<u8>(pixels.len()*(bits/8))
+    if ranged {
+        let (lo,hi)=bake_limits(name,channels,pixels,present)
+        row.put("range",[lo,hi])
+        bake_pyramid(mut pixels,present,channels,edge)
+        let width=kernel.single.max(hi-lo,1.0e-14f32)
+        for value in pixels {
+            let code=std.f32.round(kernel.single.share((value-lo)/width)*65535.0f32).to_u32()
+            bytes.push((code>>8).to_u8())
+            bytes.push((code&255).to_u8())
+        }
+    } else {
+        for k in 0..pixels.len() {pixels[k]=kernel.single.byte(pixels[k]).to_f32()}
+        bake_pyramid(mut pixels,present,channels,edge)
+        for value in pixels {bytes.push(std.f32.round(value).to_u8())}
+    }
+    kernel.png.write(edge,edge,channels,bits,bytes)
+}

@@ -1,0 +1,56 @@
+/// Aggregate by low triangle, so a large region spanning many tiles is not
+/// hidden by a small patch within a single tile.
+namespace pe_modeler
+
+@derive(Copy)
+priv struct BakeTrouble {
+    point:DVec3
+    normal:DVec3
+    share:f64
+}
+
+priv fn bake_trouble(tally:BakeTally,surface:BakeSurface)->Vec<BakeTrouble> {
+    let issues=Vec.new<BakeTrouble>()
+    if tally.worst==0 {return issues}
+    let counts=Vec.filled<[u64;2]>(surface.faces.len(),[0u64;2])
+    for row in tally.by_face {
+        counts[row[0]][0]+=row[1]
+        counts[row[0]][1]+=row[2]
+    }
+    let order=[i for i in 0..counts.len() if counts[i][0]>0]
+    order.sort_by(|a:u64,b:u64|->Ordering {
+        if counts[a][0]==counts[b][0] {Ord.cmp(a,b)} else {Ord.cmp(counts[b][0],counts[a][0])}
+    })
+    for t in order {
+        let q=surface.corners[t]
+        let p=kernel.single.wide(kernel.single.over(q[0]+q[1]+q[2],3.0f32))
+        if for other in issues {if (p-other.point).length()<=surface.size.to_f64()*0.1 {break true}} else {false} {continue}
+        issues.push(BakeTrouble{point:p,normal:kernel.single.wide(surface.faces[t].normal),share:bake_ratio(counts[t][0],counts[t][1])})
+        if issues.len()==3 {break}
+    }
+    issues
+}
+
+priv fn bake_views(args:std.json.Value,tally:BakeTally,trouble:[BakeTrouble],size:f64)->std.json.Value {
+    if args.get_view("views") is .Some(_) {return args.clone()}
+    let shots:Vec<str>=["\"hero\"","\"front\""]
+    if tally.worst*100>tally.rays {
+        for i in 0..std.num.min(2u64,trouble.len()) {
+            let p=trouble[i]
+            let way=kernel.normalize_or(p.normal+DVec3.Y*0.3,-DVec3.Z)
+            let row=Fields.new()
+            row.put("azimuth",kernel.degrees(pe_math.libm_atan2(way.x,-way.z)))
+            row.put("elevation",90.0-kernel.degrees(pe_math.libm_acos(kernel.clamp(way.y,-1.0,1.0))))
+            row.put("label","${kernel.fixed(p.share*100.0,0)}% of rays lost")
+            let focus=Fields.new()
+            focus.put("at",p.point.to_array())
+            focus.put("size",size*0.2)
+            row.raw("focus",focus.text())
+            shots.push(row.text())
+        }
+    }
+    let result=Fields.new()
+    if args is .Object{keys,values} {for i in 0..keys.len() {result.put(keys[i],values[i])}}
+    result.raw("views",glb_list(shots))
+    std.json.Value.parse(result.text()) catch {_=>args.clone()}
+}

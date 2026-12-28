@@ -134,6 +134,32 @@ pub struct EmitterTrail {
     pub held: bool = false
 }
 
+/// Reuse the destination when a picture starts following its own copy of
+/// the trail. Preserve three samples for the next tick's compression tests.
+/// A discontinuity needs the ordinary record path, including its reset.
+pub fn EmitterTrail.refill_for_record(mut dst: EmitterTrail, src: EmitterTrail, tick: u32, config: EmitterConfig) {
+    let first = 0u64
+    let n = src.samples.len()
+    if n > 3u64 && tick > 0u32 && src.last_tick == tick - 1u32 {
+        let life = std.f64.ceil(config.lifetime.to_f64() * TICKS).to_u32()
+        let keep = plus(life, 2u32)
+        if tick >= keep {
+            while n - first > 3u64 && src.samples[first + 1u64].tick <= tick - keep {
+                first += 1u64
+            }
+        }
+    }
+    let samples = std.mem.replace(mut dst.samples, Vec.new<TrailSample>())
+    samples.clear()
+    samples.reserve(n - first)
+    for at in first..n { samples.push(src.samples[at]) }
+    dst = EmitterTrail {
+        samples: move samples, total_births: src.total_births, carry: src.carry, last_tick: src.last_tick
+        last_rate: src.last_rate, last_visible: src.last_visible, last_scale: src.last_scale
+        admit_period: src.admit_period, peak_tick: src.peak_tick, held: src.held
+    }
+}
+
 pub fn EmitterTrail.clone_trail(t: EmitterTrail) -> EmitterTrail {
     let samples = Vec.with_capacity<TrailSample>(t.samples.len())
     samples.append_copy(t.samples)
@@ -172,7 +198,9 @@ pub struct BirthSample {
 
 priv fn level(r: [f32; 4]) -> [f32; 4] {
     let q = pe_math.Quat.from_xyzw(r[0u64], r[1u64], r[2u64], r[3u64])
-    if !q.is_finite() || !(q.length_squared() > 0.00000001f32) { return [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+    let squared = q.length_squared()
+    if squared == 1.0f32 { return r }
+    if !q.is_finite() || !(squared > 0.00000001f32) { return [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
     let n = q.normalize()
     [n.x, n.y, n.z, n.w]
 }
@@ -202,7 +230,23 @@ pub fn EmitterTrail.record(mut t: EmitterTrail, tick: u32, now: EmitterTick, con
     let rate = if now.visible && std.f32.is_finite(now.rate) { std.num.clamp(now.rate, 0.0f32, EMITTER_MAX_RATE) } else { 0.0f32 }
     let opacity = if std.f32.is_finite(now.opacity) { std.num.clamp(now.opacity, 0.0f32, 1.0f32) } else { 0.0f32 }
     let here = TrailSample { tick, position: now.position, rotation: level(now.rotation), births: 0u32, color: now.color, opacity, scale: now.scale }
-    let before = TrailSample { position: now.before, rotation: level(now.before_rotation), ..here }
+
+    // With no live births the anchor and the latest sample are the entire
+    // history. A restart still needs the latest tint, orientation and scale.
+    if rate == 0.0f32 && tick > t.last_tick && tick - t.last_tick == 1u32
+        && t.samples.len() == 2u64 && t.samples[0u64].births == t.total_births
+        && t.samples[1u64].births == t.total_births && t.samples[1u64].position == now.before {
+        t.samples[1u64] = TrailSample { births: t.total_births, ..here }
+        t.last_tick = tick
+        t.last_rate = rate
+        t.last_visible = now.visible
+        t.last_scale = now.scale
+        t.held = config.burst > 0u32 && !now.visible && now.rate > 0.0f32
+        t.carry = 0.0f32
+        t.admit_period = 0u32
+        t.peak_tick = 0u32
+        return
+    }
 
     // A new trail starts at tick 0, and wherever the ticks do not follow each other.
     if t.samples.is_empty() || tick <= t.last_tick || tick > plus(t.last_tick, 1u32) {
@@ -223,27 +267,32 @@ pub fn EmitterTrail.record(mut t: EmitterTrail, tick: u32, now: EmitterTick, con
         t.last_rate = if config.burst > 0u32 { 0.0f32 } else { rate }
         t.held = false
         t.last_visible = now.visible
-        t.samples.push(TrailSample { tick: tick - 1u32, births: t.total_births, ..before })
+        t.samples.push(TrailSample { tick: tick - 1u32, position: now.before, rotation: level(now.before_rotation), births: t.total_births, ..here })
     }
 
-    let t_prev = t.last_tick.to_f64() / TICKS
-    let t_cur = tick.to_f64() / TICKS
     let prev_births = t.total_births
 
     // A jump breaks the trail, so that no birth lies between its two ends.
     let last = t.samples[t.samples.len() - 1u64]
     let jump = pe_math.Vec3.from_array(now.before).sub(pe_math.Vec3.from_array(last.position))
-    if jump.length_squared() > 0.000001f32 { t.samples.push(TrailSample { tick: t.last_tick, births: prev_births, ..before }) }
-
-    let start = config.start.to_f64()
-    let pulse = config.burst > 0u32 && rate > 0.0f32 && t_cur > start && !((t.last_rate > 0.0f32 || t.held) && t_prev > start)
-    if pulse {
-        // Two samples at one moment, so the whole burst is born then and there.
-        t.samples.push(TrailSample { tick: t.last_tick, births: prev_births, ..before })
-        t.total_births = plus(prev_births, config.burst)
-        t.samples.push(TrailSample { tick: t.last_tick, births: t.total_births, ..before })
+    if jump.length_squared() > 0.000001f32 {
+        t.samples.push(TrailSample { tick: t.last_tick, position: now.before, rotation: level(now.before_rotation), births: prev_births, ..here })
     }
+
+    // Idle emitters need their latest pose, but no birth times or pulse checks.
+    let pulse = false
     if rate > 0.0f32 {
+        let t_prev = t.last_tick.to_f64() / TICKS
+        let t_cur = tick.to_f64() / TICKS
+        let start = config.start.to_f64()
+        pulse = config.burst > 0u32 && t_cur > start && !((t.last_rate > 0.0f32 || t.held) && t_prev > start)
+        if pulse {
+            // Two samples at one moment, so the whole burst is born then and there.
+            let prev_rot = level(now.before_rotation)
+            t.samples.push(TrailSample { tick: t.last_tick, position: now.before, rotation: prev_rot, births: prev_births, ..here })
+            t.total_births = plus(prev_births, config.burst)
+            t.samples.push(TrailSample { tick: t.last_tick, position: now.before, rotation: prev_rot, births: t.total_births, ..here })
+        }
         let added = if t_prev >= start { rate.to_f64() * less(tick, t.last_tick).to_f64() / TICKS }
             else if t_cur > start { rate.to_f64() * (t_cur - start) }
             else { 0.0 }
@@ -263,13 +312,29 @@ pub fn EmitterTrail.record(mut t: EmitterTrail, tick: u32, now: EmitterTick, con
     }
 
     let sample = TrailSample { births: t.total_births, ..here }
+    let (last_rate, last_visible, last_scale) = (t.last_rate, t.last_visible, t.last_scale)
+    t.last_tick = tick
+    t.last_rate = rate
+    t.last_visible = now.visible
+    t.last_scale = now.scale
+    t.held = config.burst > 0u32 && !now.visible && now.rate > 0.0f32
+
+    let n = t.samples.len()
+    let still = n >= 2u64 && t.samples[n - 2u64].births == t.total_births && t.samples[n - 1u64].births == t.total_births
+    if still && n == 2u64 {
+        // Only the anchor and the latest pose remain. The latter is where
+        // interpolation must start if the next tick turns the emitter on.
+        t.samples[1u64] = sample
+        t.admit_period = 0u32
+        t.peak_tick = 0u32
+        return
+    }
     let life = std.f64.ceil(config.lifetime.to_f64() * TICKS).to_u32()
     let most = (MAX_TRAIL_SAMPLES - 4u64).to_u32()
     let stride = std.num.max((life + 4u32 + most - 1u32) / most, 1u32)
-    let changed = pulse || std.f32.abs(rate - t.last_rate) > 0.001f32 || now.visible != t.last_visible || now.scale != t.last_scale
-    let n = t.samples.len()
-    let still = n >= 2u64 && t.samples[n - 2u64].births == t.total_births && t.samples[n - 1u64].births == t.total_births
-    let joins = !still && stride > 1u32 && !changed && n >= 2u64
+    let joins = !still && stride > 1u32
+        && !(pulse || std.f32.abs(rate - last_rate) > 0.001f32 || now.visible != last_visible || now.scale != last_scale)
+        && n >= 2u64
         && t.samples[n - 1u64].births > t.samples[n - 2u64].births
         && t.total_births > t.samples[n - 1u64].births
         && less(tick, t.samples[n - 2u64].tick) <= stride
@@ -287,8 +352,17 @@ pub fn EmitterTrail.record(mut t: EmitterTrail, tick: u32, now: EmitterTick, con
     while t.samples.len() > MAX_TRAIL_SAMPLES { t.thin(config.burst > 0u32) }
 
     // The same births stay while an emitter that was over its capacity fades out.
-    let (first, end) = t.live_birth_range(t_cur, config)
-    let requested = less(end, first)
+    // The retained samples include every live birth, plus a few ticks of history.
+    // If even that upper bound fits, there is no thinning to start or retire.
+    if t.admit_period == 0u32 && t.peak_tick == 0u32
+        && less(t.total_births, t.samples[0u64].births) <= config.capacity
+    {
+        return
+    }
+    // At the sample just appended the end of the live range is already known.
+    let t_cur = tick.to_f64() / TICKS
+    let expired = t.births_at_or_before(t_cur - config.lifetime.to_f64())
+    let requested = less(t.total_births, std.num.max(expired, t.samples[0u64].births))
     if requested == 0u32 {
         t.admit_period = 0u32
         t.peak_tick = 0u32
@@ -308,12 +382,6 @@ pub fn EmitterTrail.record(mut t: EmitterTrail, tick: u32, now: EmitterTick, con
         t.admit_period = 0u32
         t.peak_tick = 0u32
     }
-
-    t.last_tick = tick
-    t.last_rate = rate
-    t.last_visible = now.visible
-    t.last_scale = now.scale
-    t.held = config.burst > 0u32 && !now.visible && now.rate > 0.0f32
 }
 
 /// Takes out the sample whose neighbours lie closest in time. Losing either end of a burst would
@@ -342,6 +410,10 @@ pub fn EmitterTrail.births_at_or_before(t: EmitterTrail, at: f64) -> u32 {
     if at < when(t.samples[0u64]) { return t.samples[0u64].births }
     if at >= when(t.samples[n - 1u64]) { return t.samples[n - 1u64].births }
     let (lo, hi) = (0u64, n - 1u64)
+    // Ordinary display and expiration query opposite ends of the live trail.
+    // Equal ticks stay on the lower side of this upper-bound search.
+    if hi > 1u64 && when(t.samples[hi - 1u64]) <= at { lo = hi - 1u64 }
+    else if hi > 3u64 && when(t.samples[3u64]) > at { hi = 3u64 }
     while lo + 1u64 < hi {
         let mid = (lo + hi) >> 1u64
         if when(t.samples[mid]) <= at { lo = mid } else { hi = mid }
@@ -373,6 +445,7 @@ pub fn EmitterTrail.window(t: EmitterTrail, now: f64, config: EmitterConfig) -> 
 pub fn EmitterTrail.evaluate_birth(t: EmitterTrail, birth: u32, now: f64, config: EmitterConfig) -> Option<BirthSample> {
     if t.samples.len() < 2u64 { return .None }
     let (lo, hi) = (0u64, t.samples.len() - 1u64)
+    if t.samples[hi - 1u64].births <= birth { lo = hi - 1u64 }
     while lo + 1u64 < hi {
         let mid = (lo + hi) >> 1u64
         if t.samples[mid].births <= birth { lo = mid } else { hi = mid }
@@ -383,13 +456,22 @@ pub fn EmitterTrail.evaluate_birth(t: EmitterTrail, birth: u32, now: f64, config
     let born = when(a) + (when(b) - when(a)) * part.to_f64()
     let age = (now - born).to_f32()
     if age < 0.0f32 || age >= config.lifetime { return .None }
-    let r = pe_math.Quat.from_xyzw(a.rotation[0u64], a.rotation[1u64], a.rotation[2u64], a.rotation[3u64])
-    let s = pe_math.Quat.from_xyzw(b.rotation[0u64], b.rotation[1u64], b.rotation[2u64], b.rotation[3u64])
-    let q = turn_between(r, if r.dot(s) < 0.0f32 { turned_over(s) } else { s }, part)
+    let rotation = if canonical_identity(a.rotation) && canonical_identity(b.rotation) { a.rotation } else {
+        let r = pe_math.Quat.from_xyzw(a.rotation[0u64], a.rotation[1u64], a.rotation[2u64], a.rotation[3u64])
+        let s = pe_math.Quat.from_xyzw(b.rotation[0u64], b.rotation[1u64], b.rotation[2u64], b.rotation[3u64])
+        let q = turn_between(r, if r.dot(s) < 0.0f32 { turned_over(s) } else { s }, part)
+        level([q.x, q.y, q.z, q.w])
+    }
     .Some(BirthSample {
-        age, position: blend3(a.position, b.position, part), rotation: level([q.x, q.y, q.z, q.w])
+        age, position: blend3(a.position, b.position, part), rotation
         color: blend3(a.color, b.color, part), opacity: a.opacity + (b.opacity - a.opacity) * part, scale: b.scale
     })
+}
+
+/// Signed zero is intentionally left to the ordinary rotation path.
+@inline
+priv fn canonical_identity(q: [f32; 4]) -> bool {
+    (q[0u64].to_bits() | q[1u64].to_bits() | q[2u64].to_bits()) == 0u32 && q[3u64].to_bits() == 0x3f800000u32
 }
 
 @inline

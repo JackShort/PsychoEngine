@@ -1,0 +1,188 @@
+/// A section loses support. Estimate the load about its last bearing,
+/// release one or two connected bodies, then let ordinary physics take over.
+namespace pe_destruction
+
+priv fn release_center(t: WreckTable, parts: [u32]) -> pe_math.Vec3 {
+    let sum = pe_math.DVec3.zero()
+    let mass = 0.0f64
+    for id in parts {
+        let i = id.to_u64()
+        let m = t.mass[i].to_f64()
+        sum = sum.add(pe_math.Vec3.from_array(t.parts[i].center).as_dvec3().scale(m))
+        mass += m
+    }
+    sum.div(pe_math.DVec3.splat(mass)).as_vec3()
+}
+
+/// Use each box's inertia about the bearing, including the parallel-axis term.
+priv fn release_spin(t: WreckTable, parts: [u32], foot: pe_math.Vec3, gravity: pe_math.Vec3) -> pe_math.Vec3 {
+    let torque = release_center(t, parts).sub(foot).cross(gravity)
+    let axis = torque.normalize_or_zero()
+    if axis.length_squared() == 0.0f32 { return pe_math.Vec3.zero() }
+    let inertia = 0.0f32
+    let mass = 0.0f32
+    for id in parts {
+        let i = id.to_u64()
+        let p = t.parts[i]
+        let half = pe_math.Vec3.from_array(p.half)
+        let offset = pe_math.Vec3.from_array(p.center).sub(foot).cross(axis).length_squared()
+        let own = half.mul(half).dot(pe_math.Vec3.one().sub(axis.mul(axis))) / 3.0f32
+        inertia += t.mass[i] * (offset + own)
+        mass += t.mass[i]
+    }
+    let dt = std.f32.sqrt(2.0f32 * t.pitch / gravity.length())
+    axis.scale(pe_math.f32_min(torque.length() * mass * dt / pe_math.f32_max(inertia, 1.0e-6f32), 0.4f32))
+}
+
+struct ReleaseGroup {
+    parts: Vec<u32>
+    spin: pe_math.Vec3
+}
+
+/// The loose pieces include every group losing support in the same pass.
+/// None can serve as the footing of a group detached earlier in that pass.
+fn wreck_fracture(mut w: Wreck, def: WreckDef, loose: [u32], parts: [u32], gravity: pe_math.Vec3) -> Vec<ReleaseGroup> {
+    let t = def.table
+    let groups = Vec.with_capacity<ReleaseGroup>(2u64)
+    let down = gravity.normalize_or_zero()
+    if down.length_squared() == 0.0f32 { return groups }
+    let member = Vec.filled<bool>(t.parts.len(), false)
+    let bearing = Vec.filled<bool>(t.parts.len(), false)
+    let foot = pe_math.Vec3.zero()
+    let area = 0.0f32
+    for id in parts {
+        let i = id.to_u64()
+        member[i] = true
+        let here = pe_math.Vec3.from_array(t.parts[i].center)
+        for k in t.touch[i] {
+            let join = t.joins[k.to_u64()]
+            let j = join.other(i)
+            if !w.stands(j) || u32_set_has(loose, j.to_u32()) { continue }
+            let below = pe_math.Vec3.from_array(t.parts[j].center)
+            if below.sub(here).dot(down) > 0.0f32 {
+                foot = foot.add(here.add(below).scale(0.5f32 * join.area))
+                area += join.area
+                bearing[i] = true
+            }
+        }
+    }
+    if area <= 0.0f32 { return groups }
+    foot = foot.div(pe_math.Vec3.splat(area))
+    let axis = release_center(t, parts).sub(foot).cross(down).normalize_or_zero()
+    if axis.length_squared() == 0.0f32 { return groups }
+
+    // Calculate the load paths immediately before the footing failed.
+    let joined = Vec.filled<bool>(t.joins.len(), true)
+    w.cut.mark_broken(mut joined)
+    let load = carry_anchored_masks(t, member.view_of(), joined.view_of(), bearing.view_of())
+    let normal = down.cross(axis).sub(down)
+    let order = Vec.with_capacity<u64>(parts.len())
+    let cost = Vec.filled<f32>(t.parts.len(), 0.0f32)
+    let total = 0.0f64
+    for id in parts {
+        let i = id.to_u64()
+        order.push(i)
+        cost[i] = -pe_math.Vec3.from_array(t.parts[i].center).dot(normal)
+        total += t.mass[i].to_f64()
+    }
+    sort_order_desc(mut order, cost.view_of())
+    let last = 0u64
+    for at in 0u64..order.len() { if bearing[order[at]] { last = at } }
+
+    // Sweep the shear plane. Each join enters and leaves the sum once.
+    let near = Vec.filled<bool>(t.parts.len(), false)
+    let force = 0.0f64
+    let strength = 0.0f64
+    let mass = 0.0f64
+    let weak = 0i32
+    let best = 1.0f64
+    let split = 0u64
+    let minimum = if parts.len() / 6u64 > 8u64 { parts.len() / 6u64 } else { 8u64 }
+
+    for at in 0u64..order.len() {
+        let i = order[at]
+        mass += t.mass[i].to_f64()
+        near[i] = true
+        for key in t.touch[i] {
+            let k = key.to_u64()
+            let other = t.joins[k].other(i)
+            if !member[other] { continue }
+            let sign = if near[other] { -1i32 } else { 1i32 }
+            let firm = w.firm(t, k)
+            if !joined[k] || firm < 0.95f32 || t.joins[k].strength < 1.0f32 { weak += sign }
+            if joined[k] {
+                force += sign.to_f64() * load.force[k].to_f64()
+                strength += sign.to_f64() * join_strength(t, k, def.traits.reserve, firm, def.traits.cluster_strength).to_f64()
+            }
+        }
+        let n = at + 1u64
+        if at < last || n < minimum || parts.len() - n < minimum { continue }
+        if mass < 0.2f64 * total || total - mass < 0.2f64 * total || weak == 0i32 || cost[i] == cost[order[n]] { continue }
+        let ratio = force / (if strength > 1.0e-6f64 { strength } else { 1.0e-6f64 })
+        if ratio > best { best = ratio; split = n }
+    }
+    if split != 0u64 {
+        let front = Vec.with_capacity<u32>(split)
+        let far = Vec.with_capacity<u32>(parts.len() - split)
+        for i in 0u64..split { front.push(order[i].to_u32()) }
+        for i in split..order.len() { far.push(order[i].to_u32()) }
+        u32_set_sort_dedup(mut front)
+        u32_set_sort_dedup(mut far)
+        if wreck_lumps(w, t, front.view_of()).len() == 1u64 && wreck_lumps(w, t, far.view_of()).len() == 1u64 {
+            for id in front {
+                let i = id.to_u64()
+                for k in t.touch[i] {
+                    let other = t.joins[k.to_u64()].other(i)
+                    if u32_set_has(far.view_of(), other.to_u32()) { w.cut.insert(k) }
+                }
+            }
+            let first = release_spin(t, front.view_of(), foot, gravity)
+            let second = release_spin(t, far.view_of(), foot, gravity)
+            groups.push(ReleaseGroup { parts: move front, spin: first })
+            groups.push(ReleaseGroup { parts: move far, spin: second })
+            return groups
+        }
+    }
+    let all = Vec.with_capacity<u32>(parts.len())
+    for id in parts { all.push(id) }
+    groups.push(ReleaseGroup { parts: move all, spin: release_spin(t, parts, foot, gravity) })
+    groups
+}
+
+/// Only the largest eligible section can split. Other groups keep their
+/// usual seeded rotation. Gravity enters and angular velocity exits in world space.
+fn wreck_detach<G: WreckLand>(
+    mut w: Wreck, id: str, def: WreckDef, base: Motion, land: G, tick: u32, mut log: BreakLog,
+    loose: [u32], gravity: [f32; 3],
+) {
+    let lumps = wreck_lumps(w, def.table, loose)
+    let candidate = lumps.len()
+    if def.traits.fracture_on_release {
+        let largest = 24u64
+        for i in 0u64..lumps.len() {
+            if lumps[i].len() >= largest { candidate = i; largest = lumps[i].len() }
+        }
+    }
+    let zero = [0.0f32, 0.0f32, 0.0f32]
+    for i in 0u64..lumps.len() {
+        let lump = lumps[i].clone()
+        let spin = zero
+        if i == candidate {
+            let turn = base.turn()
+            let pull = turn.conjugate().mul_vec3(pe_math.Vec3.from_array(gravity).as_dvec3()).as_vec3()
+            let groups = wreck_fracture(mut w, def, loose, lump.view_of(), pull)
+            if !groups.is_empty() {
+                for group in groups {
+                    let at = turn.mul_vec3(group.spin.as_dvec3()).as_vec3().to_array()
+                    wreck_release(mut w, id, def, base, land, tick, mut log, group.parts.clone(), Motion.still(), zero, at, false)
+                }
+                continue
+            }
+        } else {
+            let k = lump[0u64].to_u64()
+            spin = [(scene_roll(def.seed, k, tick, 10u32) - 0.5f32) * 0.12f32, 0.0f32,
+                    (scene_roll(def.seed, k, tick, 11u32) - 0.5f32) * 0.12f32]
+        }
+        wreck_release(mut w, id, def, base, land, tick, mut log, move lump, Motion.still(), zero, spin, false)
+    }
+}

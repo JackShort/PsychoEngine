@@ -282,6 +282,10 @@ pub fn Node.has_action_prop(props: std.json.Value) -> bool {
         || j_has(props, "optionOf") || j_has(props, "listOf")
 }
 
+pub fn Node.label(n: Node) -> str {
+    node_a11y_name(n)
+}
+
 pub fn Node.action(n: Node) -> bool {
     n.focusable || n.flag("draggable") || n.flag("dropTarget") || Node.has_action_prop(n.props)
 }
@@ -519,9 +523,9 @@ priv fn is_focusable_role(role: str) -> bool {
 
 priv fn derive_tab_props(tree: Tree, tag: str, props: std.json.Value, mut tablists: Vec<[u64; 2]>) -> std.json.Value {
     if tag != "tab" && tag != "tabpanel" { return props.clone() }
-    let out = if props.is_object() { props.clone() } else { j_empty_obj() }
     if tag == "tab" {
-        if tablists.len() == 0u64 { return out }
+        if tablists.len() == 0u64 { return props.clone() }
+        let out = if props.is_object() { props.clone() } else { j_empty_obj() }
         let top_i = tablists.len() - 1u64
         let owner_idx = tablists[top_i][0u64]
         let idx = tablists[top_i][1u64]
@@ -529,7 +533,7 @@ priv fn derive_tab_props(tree: Tree, tag: str, props: std.json.Value, mut tablis
         let owner_id = tree.nodes[owner_idx].id
         match tree.nodes[owner_idx].tabs {
             .Some(list) => {
-                if idx >= list.entries.len() { return out }
+                if idx >= list.entries.len() { return props.clone() }
                 let entry = list.entries[idx]
                 let selected = match list.selected { .Some(si) => si == idx, .None => false }
                 let is_first_default = (list.selected is .None) && idx == 0u64
@@ -543,11 +547,12 @@ priv fn derive_tab_props(tree: Tree, tag: str, props: std.json.Value, mut tablis
                 }
                 out
             }
-            .None => out
+            .None => props.clone()
         }
     } else {
-        let tabs_id = match j_get_str(props, "tabs") { .Some(s) => s, .None => return out }
-        let owner_idx = match tree.find_index(tabs_id) { .Some(i) => i, .None => return out }
+        let tabs_id = match j_get_str(props, "tabs") { .Some(s) => s, .None => return props.clone() }
+        let owner_idx = match tree.find_index(tabs_id) { .Some(i) => i, .None => return props.clone() }
+        let out = if props.is_object() { props.clone() } else { j_empty_obj() }
         let owner_id = tree.nodes[owner_idx].id
         match tree.nodes[owner_idx].tabs {
             .Some(list) => {
@@ -565,10 +570,10 @@ priv fn derive_tab_props(tree: Tree, tag: str, props: std.json.Value, mut tablis
                         out = j_set(out, "panelHidden", j_bool(!is_sel))
                         out
                     }
-                    .None => out
+                    .None => props.clone()
                 }
             }
-            .None => out
+            .None => props.clone()
         }
     }
 }
@@ -712,8 +717,8 @@ priv fn mount_piece_rec(
         edit_value = .Some(val)
         field = .Some(move editor)
     } else if transform is .Some(tf) {
-        if tf == "uppercase" { text = std.text.upper(text) }
-        else if tf == "lowercase" { text = std.text.lower(text) }
+        if tf == "uppercase" { text = unicode_to_upper(text) }
+        else if tf == "lowercase" { text = unicode_to_lower(text) }
     }
 
     let cascade_entry = CascadeEntry.from_style(target, style)
@@ -768,7 +773,7 @@ priv fn mount_piece_rec(
         match parent { .Some(pi) => tree.nodes[pi].scope, .None => ix }
     }
     let parent_layer = match parent { .Some(pi) => tree.nodes[pi].layer, .None => 0i32 }
-    let layer = paint.layer + parent_layer
+    let layer = i32_saturating_add(paint.layer, parent_layer)
 
     let select_opt: Option<Select> = .None
     let replaced_kids: Option<Vec<Piece>> = .None
@@ -933,6 +938,16 @@ pub fn Tree.resolve(
         screen_handles.push(sh)
     }
     layout.set_children(root_handle, move screen_handles)
+
+    // Prune stale motion trackers for unmounted node IDs (fixes remount animation & memory leak!)
+    let live_motions = pe_codec.SortedMap.with_capacity<Motion>(tree.nodes.len())
+    for i in 0u64..tree.nodes.len() {
+        let nid = tree.nodes[i].id.clone()
+        if tree.motions.remove(nid) is .Some(m) {
+            let _ = live_motions.insert(move nid, move m)
+        }
+    }
+    tree.motions = move live_motions
 
     // Move `pkg.fonts` temporarily into `TreeMeasurer` to execute layout with zero font copies
     let moved_fonts = Fonts.empty()
@@ -1762,4 +1777,164 @@ pub fn Tree.node_contrast_ratio(t: Tree, node_idx: u64) -> Option<f32> {
         }
         .None => .None
     }
+}
+
+/// Returns JSON-serialized semantics array matching `crates/interface/src/tree.rs::Tree::semantics`.
+pub fn Tree.semantics(t: Tree) -> Vec<std.json.Value> {
+    let els = t.elements()
+    let out = Vec.with_capacity<std.json.Value>(els.len())
+    for i in 0u64..els.len() { out.push(els[i].to_json()) }
+    out
+}
+
+/// Incremental accessibility snapshot diffing against `last`, returning `(elements, reused_count)`.
+pub fn Tree.elements_diff(t: Tree, last: [Element]) -> (Vec<Element>, u64) {
+    let cur = t.elements()
+    let reused: u64 = 0u64
+    let n = cur.len()
+    for i in 0u64..n {
+        if i < last.len() && cur[i].eq_el(last[i]) {
+            reused += 1u64
+        } else {
+            for j in 0u64..last.len() {
+                if last[j].about.id == cur[i].about.id {
+                    if cur[i].eq_el(last[j]) { reused += 1u64 }
+                    break
+                }
+            }
+        }
+    }
+    (move cur, reused)
+}
+
+/// 9-point occlusion probe matching `crates/interface/src/tree.rs::Tree::hit_point`.
+pub fn Tree.hit_point(t: Tree, node_idx: u64) -> Option<[f32; 2]> {
+    let n = t.nodes[node_idx]
+    if !n.visible || !n.action() || !t.in_scope(node_idx) { return .None }
+    let vis = n.bounds.intersect(n.clip)
+    if vis.area() <= 0.0f32 { return .None }
+    let fx: [f32; 9] = [0.5f32, 0.2f32, 0.8f32, 0.2f32, 0.8f32, 0.5f32, 0.5f32, 0.2f32, 0.8f32]
+    let fy: [f32; 9] = [0.5f32, 0.2f32, 0.2f32, 0.8f32, 0.8f32, 0.2f32, 0.8f32, 0.5f32, 0.5f32]
+    for k in 0u64..9u64 {
+        let p = pe_math.Vec2.new(vis.x + vis.width * fx[k], vis.y + vis.height * fy[k])
+        if t.target_index(p) is .Some(hit_i) {
+            if hit_i == node_idx {
+                let s = t.viewport.scale
+                return .Some([p.x * s, p.y * s])
+            }
+        }
+    }
+    .None
+}
+
+/// Detailed paginated inspection tree matching `crates/interface/src/tree.rs::Tree::inspect`.
+pub fn Tree.inspect(t: Tree, input: Interaction, start: u64, limit: u64, hidden: bool) -> std.json.Value {
+    let scale = t.viewport.scale
+    let rows = Vec.new<std.json.Value>()
+    let total: u64 = 0u64
+    let clipped: u64 = 0u64
+    let missing_glyphs: u64 = 0u64
+
+    for i in 0u64..t.nodes.len() {
+        let n = t.nodes[i]
+        if n.paragraph is .Some(pr) {
+            missing_glyphs += pr.missing.len()
+        }
+        if !n.visible && !hidden { continue }
+        let vis = n.bounds.intersect(n.clip)
+        if n.visible && n.bounds.area() > 0.0f32 && vis.area() < n.bounds.area() * 0.99f32 {
+            clipped += 1u64
+        }
+        let idx = total
+        total += 1u64
+        if idx < start || rows.len() >= limit { continue }
+
+        let row = std.json.object()
+        row.push("id", j_str(n.id))
+        row.push("tag", j_str(n.tag))
+        row.push("role", j_str(n.role))
+        row.push("visible", j_bool(n.visible))
+        row.push("disabled", j_bool(n.disabled))
+        row.push("focusable", j_bool(n.focusable))
+        row.push("focused", j_bool(input.focus == n.id))
+        row.push("hovered", j_bool(input.hover == n.id))
+        row.push("text", j_str(n.text))
+        row.push("accessibleName", j_str(n.label()))
+        if n.edit_value is .Some(ev) { row.push("value", j_str(ev)) }
+        row.push("bounds", j_box2(n.bounds.scale(scale)))
+        row.push("visibleBounds", j_box2(vis.scale(scale)))
+        if t.hit_point(i) is .Some(hp) { row.push("hitPoint", j_f32_arr2(hp)) }
+        if t.node_contrast_ratio(i) is .Some(cr) { row.push("contrast", j_f32(cr)) }
+        if n.paint.scrollable {
+            let sc = std.json.object()
+            sc.push("offset", j_f32(n.scroll * scale))
+            sc.push("limit", j_f32(n.scroll_limit * scale))
+            row.push("scroll", sc.finish())
+        }
+        if n.field is .Some(f) {
+            let p_opt: Option<Panel> = match n.panel_idx {
+                .Some(pi) => if pi < t.panels.len() { .Some(t.panels[pi].clone_panel()) } else { .None }
+                .None => .None
+            }
+            let p_opt2: Option<Panel> = match n.panel_idx {
+                .Some(pi) => if pi < t.panels.len() { .Some(t.panels[pi].clone_panel()) } else { .None }
+                .None => .None
+            }
+            row.push("selection", f.inspect(n.matrix, p_opt))
+            let lns = f.lines_for(n.content, n.matrix, p_opt2, scale)
+            let l_arr = Vec.with_capacity<std.json.Value>(lns.len())
+            for li in 0u64..lns.len() {
+                let ln = lns[li]
+                let lo = std.json.object()
+                lo.push("from", j_u64(ln.from))
+                lo.push("to", j_u64(ln.to))
+                lo.push("bounds", j_box2(Box2 { x: ln.bounds[0u64], y: ln.bounds[1u64], width: ln.bounds[2u64], height: ln.bounds[3u64] }))
+                let st_arr = Vec.with_capacity<std.json.Value>(ln.stops.len())
+                for si in 0u64..ln.stops.len() { st_arr.push(j_f64(ln.stops[si])) }
+                lo.push("stops", j_list(st_arr))
+                l_arr.push(lo.finish())
+            }
+            row.push("lines", j_list(l_arr))
+        }
+        if n.panel_idx is .Some(pi) {
+            if pi < t.panels.len() {
+                row.push("surface", t.panels[pi].inspect(n.local, n.matrix))
+            }
+        }
+        if n.rich.len() > 0u64 {
+            let r_arr = Vec.with_capacity<std.json.Value>(n.rich.len())
+            for ri in 0u64..n.rich.len() {
+                let rn = n.rich[ri]
+                let ro = std.json.object()
+                ro.push("id", j_str(rn.id))
+                ro.push("text", j_str(if rn.style.icon is .Some(_) { "" } else { rn.text }))
+                ro.push("weight", j_u64(rn.style.text.weight.to_u64()))
+                ro.push("size", j_f32(rn.style.text.size))
+                ro.push("color", j_f32_arr4(rn.style.color))
+                if rn.style.icon is .Some(ic) { ro.push("icon", j_str(ic)) }
+                r_arr.push(ro.finish())
+            }
+            row.push("runs", j_list(r_arr))
+        }
+        if n.paragraph is .Some(pr) {
+            let mf = Vec.with_capacity<std.json.Value>(pr.missing.len())
+            for mi in 0u64..pr.missing.len() { mf.push(j_u64(pr.missing[mi].to_u64())) }
+            row.push("fontMissing", j_list(mf))
+        }
+        rows.push(row.finish())
+    }
+
+    let tabs = t.tabs_indices()
+    let tab_arr = Vec.with_capacity<std.json.Value>(tabs.len())
+    for ti in 0u64..tabs.len() { tab_arr.push(j_str(t.nodes[tabs[ti]].id)) }
+
+    let out = std.json.object()
+    out.push("total", j_u64(total))
+    out.push("start", j_u64(start))
+    out.push("limit", j_u64(limit))
+    out.push("clipped", j_u64(clipped))
+    out.push("missingGlyphs", j_u64(missing_glyphs))
+    out.push("tabOrder", j_list(tab_arr))
+    out.push("rows", j_list(rows))
+    out.finish()
 }

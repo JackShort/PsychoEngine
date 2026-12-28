@@ -498,6 +498,7 @@ pub fn CompiledSpot.resolve(
     moved: [f32; 3],
     scene: NpcScene,
     holders: [Claim],
+    walk: Option<view pe_walk.NavMesh> = .None,
 ) -> ResolvedSpot {
     let active = sp.enabled
     let world_pos = pe_math.DVec3.zero()
@@ -553,7 +554,15 @@ pub fn CompiledSpot.resolve(
     let snapped = false
     let nav_valid = true
     if sp.snap_to_nav {
-        if scene.walk_mesh is .Some(mesh) {
+        if walk is .Some(current) {
+            let snap_res = try current.snap(sp.nav_profile, position_f3(world_pos), sp.snap_radius)
+            if snap_res is .Ok(.Some(at)) {
+                world_pos = vector_d3(at)
+                snapped = true
+            } else {
+                nav_valid = false
+            }
+        } else if scene.walk_mesh is .Some(mesh) {
             let snap_res = try mesh.snap(sp.nav_profile, position_f3(world_pos), sp.snap_radius)
             match snap_res {
                 .Ok(.Some(at)) => {
@@ -595,7 +604,9 @@ pub fn CompiledSpot.resolve(
 // ============================================================================
 
 @deterministic
-pub fn NpcStorage.resolve_spots(st: NpcStorage, plan: NpcPlan, scene: NpcScene) -> pe_codec.SortedMap<ResolvedSpot> {
+pub fn NpcStorage.resolve_spots(
+    st: NpcStorage, plan: NpcPlan, scene: NpcScene, walk: Option<view pe_walk.NavMesh> = .None,
+) -> pe_codec.SortedMap<ResolvedSpot> {
     let out = pe_codec.SortedMap.with_capacity<ResolvedSpot>(plan.spots.len())
     let empty_claims = Vec.new<Claim>()
     for i in 0u64..plan.spots.len() {
@@ -603,8 +614,8 @@ pub fn NpcStorage.resolve_spots(st: NpcStorage, plan: NpcPlan, scene: NpcScene) 
         let .Some(spot) = plan.spots.val_at_view(i) else { continue }
         let id = id_v.to_owned()
         let res = match st.claims.get_view(id) {
-            .Some(hs) => spot.resolve(st.moved, scene, hs.view_of())
-            .None => spot.resolve(st.moved, scene, empty_claims.view_of())
+            .Some(hs) => spot.resolve(st.moved, scene, hs.view_of(), walk)
+            .None => spot.resolve(st.moved, scene, empty_claims.view_of(), walk)
         }
         let _ = out.insert(id, move res)
     }

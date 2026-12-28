@@ -1,0 +1,331 @@
+/// Presentation diagnostics for the same submitted roots, evaluated poses,
+/// draw batches and material demand that produced the current picture.
+namespace pe_render
+
+priv fn visual_values(mut w: std.json.Writer, key: str, values: [f32]) {
+    w.key(key)
+    w.begin_array()
+    for v in values { w.f64(v.to_f64()) }
+    w.end_array()
+}
+
+priv fn write_footprint(mut w: std.json.Writer, foot: world.RigFootprint) {
+    w.begin_object()
+    w.field_str("node", foot.node)
+    w.field_str("support", foot.support)
+    w.field_u64("since", foot.since.to_u64())
+    w.field_bool("contact", foot.contact)
+    w.field_f64("weight", foot.weight.to_f64())
+    w.field_bool("solved", foot.solved)
+    visual_values(mut w, "normal", foot.normal)
+    visual_values(mut w, "anchor", foot.anchor)
+    visual_values(mut w, "rawSole", foot.raw_sole)
+    visual_values(mut w, "rawLocal", foot.raw_local)
+    visual_values(mut w, "worldSole", foot.world_sole)
+    visual_values(mut w, "local", foot.local)
+    w.field_f64("error", foot.error.to_f64())
+    w.field_f64("angle", foot.angle.to_f64())
+    if foot.toe is .Some(toe) {
+        w.key("toe")
+        w.begin_object()
+        w.field_u64("node", toe.node)
+        w.field_f64("weight", toe.weight.to_f64())
+        w.field_f64("rawAngle", toe.raw_angle.to_f64())
+        w.field_f64("angle", toe.angle.to_f64())
+        w.end_object()
+    }
+    w.end_object()
+}
+
+priv fn write_gait(mut w: std.json.Writer, p: PiecePoses, first: u64, end: u64, gait: world.Locomotion) {
+    w.key("locomotion")
+    w.begin_object()
+    if gait.decision is .Some(choice) {
+        let jb = world.JsonBuf.with_capacity(512u64)
+        world.push_selection_json(mut jb, choice)
+        w.field_raw("decision", jb.into_str()) catch { _ => w.field_null("decision") }
+    } else { w.field_null("decision") }
+    w.field_u64("tick", gait.tick.to_u64())
+    visual_values(mut w, "velocity", gait.velocity)
+    w.field_bool("jumped", gait.jumped)
+    let drop = 0.0f32
+    w.key("contacts")
+    w.begin_array()
+    for i in first..end {
+        let .Some(at) = p.parts[i].sample else { continue }
+        for sample in p.samples[at.to_u64()].controls {
+            drop = pe_math.f32_max(drop, sample.stats.pelvis_drop)
+            for foot in sample.stats.footprints { write_footprint(mut w, foot) }
+        }
+    }
+    w.end_array()
+    w.field_f64("pelvisDrop", drop.to_f64())
+    w.end_object()
+}
+
+fn write_actor_mark(mut w: std.json.Writer, living: LivingModels, a: SceneActor, index: u64, first: u64, end: u64) {
+    let p: view PiecePoses = living.posed
+    w.begin_object()
+    w.field_str("id", living.shown[index].id)
+    w.field_u64("tag", a.tag.to_u64())
+    if a.hidden {
+        w.field_str("status", "hidden")
+        w.end_object()
+        return
+    }
+    let driven = false
+    if a.state is .Some(row) {
+        driven = living.states.rows[row.to_u64()].known
+        w.field_str("controller", living.states.ids[row.to_u64()])
+    } else { w.field_null("controller") }
+    w.field_bool("driven", driven)
+    visual_values(mut w, "world", a.last_parent.to_cols_array())
+    w.field_u64("parts", a.parts.len())
+    w.field_u64("drawn", a.audit_drawn.to_u64())
+    w.field_str("status", if a.audit_drawn > 0u32 { "submitted" } else { "culled" })
+    w.key("clips")
+    w.begin_array()
+    let locomotion: Option<u64> = .None
+    let count = 0u64
+    for i in first..end {
+        let .Some(at) = p.parts[i].sample else { continue }
+        let sample: view PoseSample = p.samples[at.to_u64()]
+        let looping = p.parts[i].looping
+        for control in sample.controls {
+            if p.controller(control).animation is .Some(anim) && anim.locomotion is .Some(gait) {
+                looping = gait.looping
+                locomotion = .Some(at.to_u64())
+            }
+        }
+        for row in sample.pose.weights { count += row.len() }
+        if sample.clip is .Some(clip) {
+            w.begin_object()
+            w.field_str("name", living.models[sample.model.to_u64()].model.rig.clips[clip].name)
+            w.field_f64("time", sample.time.to_f64())
+            w.field_bool("looping", looping)
+            w.end_object()
+        }
+    }
+    w.end_array()
+    w.key("targets")
+    w.begin_array()
+    for i in first..end {
+        let .Some(at) = p.parts[i].sample else { continue }
+        let sample: view PoseSample = p.samples[at.to_u64()]
+        let model: view art.Model = living.models[sample.model.to_u64()].model
+        for control in sample.controls {
+            let .Some(anim) = p.controller(control).animation else { continue }
+            for j in 0u64..(anim.look.len() + anim.ik.len()) {
+                let name = if j < anim.look.len() { anim.look[j].node.clone() } else { anim.ik[j - anim.look.len()].end.clone() }
+                let .Some(id) = model.rig.node(name) else { continue }
+                w.begin_object()
+                w.field_str("node", name)
+                w.field_str("asset", model.source)
+                visual_values(mut w, "world", control.model.mul_mat4(sample.pose.nodes[id]).to_cols_array())
+                w.end_object()
+            }
+        }
+    }
+    w.end_array()
+    if count > 0u64 {
+        w.field_u64("morphCount", count)
+        w.key("morphs")
+        w.begin_array()
+        let emitted = 0u64
+        for i in first..end {
+            let .Some(at) = p.parts[i].sample else { continue }
+            let sample: view PoseSample = p.samples[at.to_u64()]
+            let model: view art.Model = living.models[sample.model.to_u64()].model
+            for j in 0u64..sample.pose.weights.len() {
+                let node = model.rig.morphs[j].node
+                for k in 0u64..sample.pose.weights[j].len() {
+                    if emitted >= 64u64 { break }
+                    w.begin_object()
+                    w.field_str("asset", model.source)
+                    w.field_u64("node", node)
+                    w.field_str("name", model.rig.nodes[node].name)
+                    w.field_str("target", model.rig.morphs[j].targets[k].name)
+                    w.field_u64("index", k)
+                    w.field_f64("weight", sample.pose.weights[j][k].to_f64())
+                    w.end_object()
+                    emitted += 1u64
+                }
+            }
+        }
+        w.end_array()
+    }
+    if a.direct && locomotion is .Some(at) && p.controller(p.samples[at].controls[0u64]).animation is .Some(anim) && anim.locomotion is .Some(gait) {
+        write_gait(mut w, p, first, end, gait)
+    }
+    w.end_object()
+}
+
+priv fn write_visual_motion(mut w: std.json.Writer, p: PiecePoses) {
+    let totals = world.RigMotion {}
+    let plant_error = 0.0f32
+    let joints = 0u64
+    let morph_parts = 0u64
+    for part in p.parts {
+        let .Some(at) = part.sample else { continue }
+        if part.missing_clip { totals.missing_clips += 1u64 }
+        let sample: view PoseSample = p.samples[at.to_u64()]
+        joints += sample.pose.joints.len()
+        for row in sample.pose.weights { if !row.is_empty() { morph_parts += 1u64 } }
+        for control in sample.controls {
+            let s: view world.RigMotion = control.stats
+            totals.missing_clips += s.missing_clips
+            totals.fades += s.fades
+            totals.inertialized += s.inertialized
+            totals.expressions += s.expressions
+            totals.fbik += s.fbik
+            totals.constraints += s.constraints
+            totals.layers += s.layers
+            totals.look += s.look
+            totals.ik += s.ik
+            totals.unresolved += s.unresolved
+            totals.plants += s.plants
+            totals.morphs += s.morphs
+            for foot in s.footprints {
+                if foot.contact && foot.weight >= 0.999f32 { plant_error = pe_math.f32_max(plant_error, foot.error) }
+            }
+        }
+    }
+    w.field_u64("joints", joints)
+    w.field_u64("missingClips", totals.missing_clips)
+    w.field_u64("fades", totals.fades)
+    w.field_u64("inertialized", totals.inertialized)
+    w.field_u64("expressions", totals.expressions)
+    w.field_u64("fbik", totals.fbik)
+    w.field_u64("constraints", totals.constraints)
+    w.field_u64("layers", totals.layers)
+    w.field_u64("lookTargets", totals.look)
+    w.field_u64("ikChains", totals.ik)
+    w.field_u64("unresolvedTargets", totals.unresolved)
+    w.field_u64("footPlants", totals.plants)
+    w.field_f64("maxPlantError", plant_error.to_f64())
+    w.field_u64("morphControls", totals.morphs)
+    w.field_u64("morphParts", morph_parts)
+    w.field_u64("morphUpload", p.shapes.len() * 16u64)
+    w.field_u64("poseSamples", p.made.to_u64())
+    w.field_u64("sharedPoses", p.reused.to_u64())
+    w.field_u64("heldPoses", p.kept.to_u64())
+    w.field_u64("sharedPalettes", p.shared_palettes.to_u64())
+    w.field_u64("paletteJoints", p.palette_joints())
+    w.field_u64("paletteUpload", p.palette_joints() * JOINT_BYTES)
+}
+
+priv fn write_material_demand(mut w: std.json.Writer, demand: TextureDemand) {
+    let slots = Vec.new<u64>()
+    for i in 0u64..demand.pieces.len() { if demand.pieces[i] != 0u32 { slots.push(i) } }
+    slots.sort_by({ a: u64, b: u64 =>
+        if demand.scores[a] > demand.scores[b] { .Less } else if demand.scores[b] > demand.scores[a] { .Greater } else { a.cmp(b) }
+    })
+    w.key("materialDemand")
+    w.begin_array()
+    for slot in slots {
+        w.begin_object()
+        w.field_u64("slot", slot)
+        w.field_f64("boundsCoverage", demand.scores[slot].to_f64())
+        w.field_u64("pieces", demand.pieces[slot].to_u64())
+        w.end_object()
+    }
+    w.end_array()
+}
+
+pub fn Painter.write_visual_report(t: Painter, mut w: std.json.Writer) {
+    if t.scene.is_empty() { return }
+    let scene: view SceneModels = t.scene[0u64]
+    let lists: view InstanceLists = scene.lists
+    let s = lists.stats
+    let count = 0u64
+    let held = false
+    for group in lists.groups {
+        count += group.actors.len()
+        if !held { for a in group.actors { if a.parts.find_index(|part| part.held) is .Some(_) { held = true; break } } }
+    }
+    w.field_u64("entities", count)
+    w.field_u64("models", lists.models.len())
+    w.field_u64("visible", s.visible.to_u64())
+    w.field_u64("hidden", s.hidden.to_u64())
+    write_material_demand(mut w, lists.demand)
+    w.key("surfaceFamilies")
+    w.begin_object()
+    let families = ["standard", "clearcoat", "glass", "skin", "hair", "fabric", "foliage", "eye"]
+    for i in 0u64..8u64 { w.field_u64(families[i], s.families[i].to_u64()) }
+    w.end_object()
+    w.field_f64("skinReachPx", s.flesh.to_f64())
+    w.key("hairStrands")
+    w.begin_object()
+    w.field_bool("allowed", lists.frame.strands)
+    w.field_f64("widestPx", s.strand_px.to_f64())
+    w.field_u64("parts", s.strand_parts.to_u64())
+    w.field_u64("triangles", s.strand_triangles.to_u64())
+    w.end_object()
+    w.field_u64("partsSubmitted", s.submitted.to_u64())
+    w.field_u64("partsCulled", s.culled.to_u64())
+    w.field_u64("partsFine", s.high.to_u64())
+    w.field_u64("partsShadow", s.shadow.to_u64())
+    w.field_u64("partsTransparent", s.transparent.to_u64())
+    w.field_u64("partsOnSurfaces", s.surface_layers.to_u64())
+    w.field_u64("partsSoftShadow", s.haze.to_u64())
+    w.field_u64("skinnedParts", s.skinned.to_u64())
+    let refined = if scene.cuts.is_empty() { 0u64 } else { scene.cuts[0u64].cut.triangles() }
+    w.field_u64("triangles", s.triangles.to_u64() + refined)
+    w.field_u64("directTriangles", s.triangles.to_u64())
+    w.field_u64("opaqueTriangles", s.opaque_triangles.to_u64())
+    w.field_u64("transparentTriangles", s.transparent_triangles.to_u64())
+    w.field_u64("shadowTriangles", s.shadow_triangles.to_u64())
+    let opaque = lists.solid.draws.len() + lists.hand_solid.draws.len() + lists.placed.len()
+    let transparent = lists.clear_ones.draws.len() + lists.hand_clear.draws.len() + lists.surface_layers.draws.len()
+    let shadow = 0u64
+    if lists.frame.sun is .None { shadow = lists.shadow.draws.len() } else { for n in lists.sun_draws { shadow += n.to_u64() } }
+    w.field_u64("draws", opaque + transparent)
+    w.field_u64("opaqueDraws", opaque)
+    w.field_u64("transparentDraws", transparent)
+    w.field_u64("shadowDraws", shadow)
+    w.key("viewmodel")
+    w.begin_object()
+    w.field_bool("present", held)
+    w.field_u64("opaqueParts", s.hand_opaque.to_u64())
+    w.field_u64("transparentParts", s.hand_clear.to_u64())
+    w.field_u64("opaqueDraws", lists.hand_solid.draws.len())
+    w.field_u64("transparentDraws", lists.hand_clear.draws.len())
+    w.field_u64("triangles", s.hand_triangles.to_u64())
+    w.end_object()
+    w.key("forwardPrograms")
+    w.begin_object()
+    let names = ["plain", "deep", "living", "hair", "coat"]
+    for i in 0u64..5u64 { w.field_u64(names[i], s.programs[i].to_u64()) }
+    w.field_u64("customClusters", s.custom_cuts.to_u64())
+    w.key("clusters")
+    w.begin_array()
+    for i in 0u64..4u64 { if s.cut_programs[i] > 0u32 { w.str(names[i]) } }
+    w.end_array()
+    w.end_object()
+    let behind = scene.hides()
+    w.key("behind")
+    w.begin_object()
+    w.field_bool("active", behind.active)
+    w.field_u64("pieces", behind.pieces.to_u64())
+    w.field_u64("triangles", behind.triangles.to_u64())
+    w.field_u64("late", behind.late.to_u64())
+    w.field_u64("lastDepth", behind.last_depth.to_u64())
+    w.end_object()
+    if !scene.living.is_empty() { write_visual_motion(mut w, scene.living[0u64].posed) }
+    w.key("audit")
+    w.begin_array()
+    if lists.frame.audit && !scene.living.is_empty() {
+        let living: view LivingModels = scene.living[0u64]
+        let first = 0u64
+        let index = 0u64
+        for group in lists.groups {
+            for a in group.actors {
+                let end = if a.posed is .None { first } else { first + a.parts.len() }
+                if index < living.shown.len() && end <= living.posed.parts.len() { write_actor_mark(mut w, living, a, index, first, end) }
+                first = end
+                index += 1u64
+            }
+        }
+    }
+    w.end_array()
+}

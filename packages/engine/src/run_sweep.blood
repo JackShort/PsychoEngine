@@ -1,0 +1,1552 @@
+/// Counterfactual parameter/input sweep (`run.sweep`) and deterministic run observation,
+/// causal diagnostics, route playback, and experimental intervention commands ported from
+/// `crates/engine/src/runner/{sweep.rs, observe.rs, profile.rs}` and `audit.rs`.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// JSON Pointer & Probe Evaluation (`runner/observe.rs`)
+// ---------------------------------------------------------------------------
+
+priv struct SwProbe {
+    name: str
+    entity: Option<str>
+    field: str
+    reduce: Option<str>
+    probe_test: Option<str>
+    value: std.json.Value
+}
+
+priv fn sw_pointer_get(root: std.json.Value, ptr: str) -> Option<std.json.Value> {
+    if ptr.is_empty() { return .Some(root.clone()) }
+    if !ptr.starts_with("/") { return .None }
+    let trimmed = ptr[1u64..ptr.len()].clone()
+    let parts = trimmed.split("/")
+    let cur = root.clone()
+    for i in 0u64..parts.len() {
+        let seg = parts[i].replace("~1", "/").replace("~0", "~")
+        match cur {
+            .Object { .. } => {
+                let .Some(next) = cur.get_view(seg) else { return .None }
+                cur = next.to_owned()
+            }
+            .List { items } => {
+                if seg.starts_with("+") || (seg.len() > 1u64 && seg.starts_with("0")) { return .None }
+                let parsed_idx: Option<u64> = try std.num.parse_u64(seg)
+                let .Some(idx) = parsed_idx else { return .None }
+                if idx >= items.len() { return .None }
+                cur = items[idx].clone()
+            }
+            _ => return .None
+        }
+    }
+    .Some(move cur)
+}
+
+priv fn sw_parse_probe(v: std.json.Value) -> Result<SwProbe, EngineFault> {
+    sw_fields(v, ["name", "entity", "field", "reduce", "test", "value"])?
+    for k in ["name", "entity", "test", "reduce"] {
+        if v.get_view(k) is .Some(x) && !(x is .Str { .. }) && (!x.is_null() || k == "name") {
+            return .Err(EngineFault.new("invalid_request", "invalid probe ${k}"))
+        }
+    }
+    let field = j_req_str(v, "field")?
+    if !field.starts_with("/") {
+        return .Err(EngineFault.new("invalid_request", "field must be a JSON pointer, e.g. /translation/0 or /state/score"))
+    }
+    let entity = j_opt_str(v, "entity")
+    if entity is .Some(eid) && !world.valid_id(eid) {
+        return .Err(EngineFault.new("invalid_request", "invalid entity '${eid}'"))
+    }
+    let probe_test = j_opt_str(v, "test")
+    let val = match v.get_view("value") { .Some(x) => x.to_owned(), .None => std.json.Value.Null }
+    if probe_test is .Some(t) {
+        if t == "gt" || t == "ge" || t == "lt" || t == "le" {
+            if val.as_f64() is .None { return .Err(EngineFault.new("invalid_request", "order tests require numeric value")) }
+        } else if t != "eq" && t != "ne" && t != "present" && t != "missing" && t != "absent" {
+            return .Err(EngineFault.new("invalid_request", "test uses eq, ne, present, missing, absent, gt, ge, lt or le"))
+        }
+    }
+    let reduce = j_opt_str(v, "reduce")
+    if reduce is .Some(r) && r != "length" && r != "magnitude" && r != "sum" {
+        return .Err(EngineFault.new("invalid_request", "unknown reduction '${r}'"))
+    }
+    let name = j_opt_str(v, "name") ?? ""
+    .Ok(SwProbe { name, entity, field, reduce, probe_test, value: move val })
+}
+
+priv fn sw_probes(args: std.json.Value) -> Result<Vec<SwProbe>, EngineFault> {
+    let .Some(.List { items }) = args.get_view("probes") else { return .Err(EngineFault.new("invalid_request", "measure at least 1 probe per replay")) }
+    if items.len() == 0u64 { return .Err(EngineFault.new("invalid_request", "measure at least 1 probe per replay")) }
+    let seen = std.Set.new<str>()
+    let probes = Vec.with_capacity<SwProbe>(items.len())
+    for i in 0u64..items.len() {
+        let p = sw_parse_probe(items[i])?
+        if p.name.is_empty() { p.name = "p${i}" }
+        if !seen.insert(p.name.clone()) { return .Err(EngineFault.new("invalid_request", "duplicate probe name")) }
+        probes.push(move p)
+    }
+    .Ok(move probes)
+}
+
+priv fn sw_apply_reduction(move v: std.json.Value, reduce: Option<str>) -> Result<std.json.Value, EngineFault> {
+    let .Some(r) = reduce else { return .Ok(move v) }
+    if r == "length" {
+        let length = match v {
+            .List { items } => items.len()
+            .Object { keys, .. } => keys.len()
+            .Str { value } => {
+                let count = 0u64
+                for i in 0u64..value.len() { if (value.byte(i) & 192u8) != 128u8 { count += 1u64 } }
+                count
+            }
+            _ => return .Err(EngineFault.new("invalid_request", "length requires a collection"))
+        }
+        return .Ok(std.json.Value.from_u64(length))
+    }
+    let .List { items } = v else { return .Err(EngineFault.new("invalid_request", "magnitude and sum require numeric arrays")) }
+    let sum = 0.0
+    for i in 0u64..items.len() {
+        let .Some(x) = items[i].as_f64() else { return .Err(EngineFault.new("invalid_request", "expected numeric array")) }
+        sum += if r == "sum" { x } else { x * x }
+    }
+    if !std.f64.is_finite(sum) { return .Err(EngineFault.new("invalid_request", "nonfinite reduction")) }
+    .Ok(std.json.Value.from_f64(if r == "sum" { sum } else { std.f64.sqrt(sum) }))
+}
+
+priv fn sw_read_probe<M: world.GameplayModule>(probe: SwProbe, run: world.Run<M, world.NoPlugins>) -> Result<std.json.Value, EngineFault> {
+    let play = run.state.play
+    let raw: Option<std.json.Value> = if probe.entity is .Some(eid) {
+        let members = members_of(play)
+        let member: Option<u64> = match members { .Some(m) => m.get_cloned(eid), .None => .None }
+        if !play.poses.contains(eid) || (play.sdk_on && member is .None) {
+            return .Ok(object_value("{\"status\":\"absent_entity\"}"))
+        }
+        let .Some(data) = actor_value(play, eid, member) else { return .Err(EngineFault.new("sim_error", "actor is missing")) }
+        if probe.field == "/data" || probe.field.starts_with("/data/") {
+            if run.template is .Some(p) {
+                for actor in p.scene.entities {
+                    if actor.id != eid { continue }
+                    let raw_data = match actor.driver { .Some(driver) => driver.data.clone(), .None => "" }
+                    let v = std.json.Value.parse(raw_data) catch { _ => std.json.Value.Null }
+                    set_member(mut data, "data", move v)
+                    break
+                }
+            }
+        }
+        sw_pointer_get(data, probe.field)
+    } else {
+        let key = probe.field[1u64..probe.field.len()].clone()
+        let (prefix, rest) = match split_once_byte(key, 47u8) {
+            .Some((p, r)) => (p, "/${r}")
+            .None => (key, "")
+        }
+        let source: str = match prefix {
+            "state" => run.module.snapshot_state_json()
+            "ui" => play.ui_json.clone()
+            "hits" => play.hits_json.clone()
+            "camera" => play.camera_json()
+            "weather" => play.weather.value_json()
+            "contacts" => play.contacts_json()
+            "gravity" => {
+                let jb = JsonOut.with_capacity(40u64)
+                jb.push_f32_3(play.physics.config.gravity)
+                jb.into_str()
+            }
+            "outcome" => run.state.outcome_json()
+            "input" => play.controls_json()
+            "controls" => play.controls_json()
+            "tick" => std.json.encode(run.state.tick)
+            "digest" => std.json.encode(run.digest())
+            "events" => std.json.encode(run.events.len())
+            _ => {
+                rest = probe.field.clone()
+                run.snapshot_json()
+            }
+        }
+        let v = std.json.Value.parse(source) catch { _ => std.json.Value.Null }
+        sw_pointer_get(v, rest)
+    }
+    let .Some(v) = move raw else { return .Ok(object_value("{\"status\":\"missing_field\"}")) }
+    let reduced = sw_apply_reduction(move v, probe.reduce)?
+    let out = object_value("{\"status\":\"measured\"}")
+    set_member(mut out, "value", move reduced)
+    .Ok(move out)
+}
+
+priv fn sw_probe_matches(probe: SwProbe, sample: std.json.Value) -> bool {
+    let .Some(t) = probe.probe_test else { return false }
+    let status = j_opt_str(sample, "status") ?? ""
+    if t == "present" { return status == "measured" }
+    if t == "missing" { return status == "missing_field" }
+    if t == "absent" { return status == "absent_entity" }
+    if status != "measured" { return false }
+    let .Some(actual) = sample.get_view("value") else { return false }
+    if t == "eq" || t == "ne" {
+        let equal = same_json(actual, probe.value) || (actual.as_f64() is .Some(a) && probe.value.as_f64() is .Some(b) && a == b)
+        return if t == "eq" { equal } else { !equal }
+    }
+    let .Some(a) = actual.as_f64() else { return false }
+    let .Some(b) = probe.value.as_f64() else { return false }
+    if t == "gt" { return a > b }
+    if t == "ge" { return a >= b }
+    if t == "lt" { return a < b }
+    if t == "le" { return a <= b }
+    false
+}
+
+/// The same fixed-tick accumulator drives single-run measurements and sweep
+/// reports. Pagination affects the retained rows, never the statistics.
+priv struct SwStats {
+    samples: u64 = 0u64
+    measured: u64 = 0u64
+    numeric: u64 = 0u64
+    absent: u64 = 0u64
+    missing: u64 = 0u64
+    mean: f64 = 0.0
+    first: std.json.Value = .Null
+    last: std.json.Value = .Null
+    minimum: Option<(f64, u32)> = .None
+    maximum: Option<(f64, u32)> = .None
+    first_match: Option<u32> = .None
+}
+
+priv fn SwStats.add(mut s: SwStats, sample: std.json.Value, probe: SwProbe, tick: u32) {
+    if s.samples == 0u64 { s.first = sample.clone() }
+    s.last = sample.clone()
+    s.samples += 1u64
+    if s.first_match is .None && sw_probe_matches(probe, sample) { s.first_match = .Some(tick) }
+    let status = j_opt_str(sample, "status") ?? ""
+    if status == "absent_entity" { s.absent += 1u64 }
+    else if status == "missing_field" { s.missing += 1u64 }
+    else { s.measured += 1u64 }
+    if sample.get_view("value") is .Some(v) && v.as_f64() is .Some(x) {
+        s.numeric += 1u64
+        s.mean += (x - s.mean) / s.numeric.to_f64()
+        if s.minimum is .None || (s.minimum is .Some((k, _)) && x < k) { s.minimum = .Some((x, tick)) }
+        if s.maximum is .None || (s.maximum is .Some((k, _)) && x > k) { s.maximum = .Some((x, tick)) }
+    }
+}
+
+priv fn sw_extreme(extreme: Option<(f64, u32)>) -> std.json.Value {
+    let .Some((value, tick)) = extreme else { return .Null }
+    let row = empty_object()
+    set_member(mut row, "tick", std.json.Value.from_u64(tick.to_u64()))
+    set_member(mut row, "value", std.json.Value.from_f64(value))
+    move row
+}
+
+priv fn sw_optional_tick(v: Option<u32>) -> std.json.Value {
+    match v { .Some(tick) => std.json.Value.from_u64(tick.to_u64()), .None => .Null }
+}
+
+priv fn SwStats.report(s: SwStats) -> std.json.Value {
+    let row = empty_object()
+    set_member(mut row, "samples", std.json.Value.from_u64(s.samples))
+    set_member(mut row, "measured", std.json.Value.from_u64(s.measured))
+    set_member(mut row, "absentEntity", std.json.Value.from_u64(s.absent))
+    set_member(mut row, "missingField", std.json.Value.from_u64(s.missing))
+    set_member(mut row, "first", s.first.clone())
+    set_member(mut row, "last", s.last.clone())
+    set_member(mut row, "firstMatchTick", sw_optional_tick(s.first_match))
+    set_member(mut row, "numeric", std.json.Value.from_u64(s.numeric))
+    set_member(mut row, "min", sw_extreme(s.minimum))
+    set_member(mut row, "max", sw_extreme(s.maximum))
+    set_member(mut row, "mean", if s.numeric > 0u64 { std.json.Value.from_f64(s.mean) } else { std.json.Value.Null })
+    move row
+}
+
+priv struct SwSampler {
+    stats: Vec<SwStats>
+    rows: Vec<std.json.Value>
+    from_tick: u32
+    every: u32
+    start: u64
+    limit: u64
+    count: u64 = 0u64
+    last: Option<u32> = .None
+    matched: bool = false
+}
+
+priv fn SwSampler.open(n: u64, from_tick: u32, every: u32, start: u64, limit: u64) -> SwSampler {
+    let stats = Vec.with_capacity<SwStats>(n)
+    for _ in 0u64..n { stats.push(SwStats {}) }
+    SwSampler { stats: move stats, rows: Vec.new<std.json.Value>(), from_tick, every, start, limit }
+}
+
+priv fn SwSampler.see<M: world.GameplayModule>(mut s: SwSampler, probes: [SwProbe], r: world.Run<M, world.NoPlugins>) -> Result<(), EngineFault> {
+    let t = r.state.tick
+    if t < s.from_tick || (t - s.from_tick) % s.every != 0u32 { return .Ok(()) }
+    if (t - s.from_tick).to_u64() != s.count * s.every.to_u64() { return .Err(EngineFault.new("sim_error", "run stopped before measurement finished")) }
+    let include = s.count >= s.start && s.count - s.start < s.limit
+    let samples = empty_object()
+    for i in 0u64..probes.len() {
+        let value = sw_read_probe(probes[i], r)?
+        s.stats[i].add(value, probes[i], t)
+        if s.stats[i].first_match is .Some(_) { s.matched = true }
+        if include { set_member(mut samples, probes[i].name, move value) }
+    }
+    if include {
+        let row = empty_object()
+        set_member(mut row, "tick", std.json.Value.from_u64(t.to_u64()))
+        set_member(mut row, "samples", move samples)
+        s.rows.push(move row)
+    }
+    s.last = .Some(t)
+    s.count += 1u64
+    .Ok(())
+}
+
+priv fn SwSampler.summary(s: SwSampler, probes: [SwProbe]) -> std.json.Value {
+    let out = empty_object()
+    for i in 0u64..probes.len() { set_member(mut out, probes[i].name, s.stats[i].report()) }
+    move out
+}
+
+/// Validate a proposed guest checkpoint against its own script declarations
+/// before making the journal entry visible on the original run.
+priv fn sw_apply_intervention(
+    mut run: world.Run<world.StillModule, world.NoPlugins>, changes: std.json.Value,
+    mut guests: Vec<EngineCompiledSession>,
+) -> Result<std.json.Value, EngineFault> {
+    if !guests.is_empty() && (changes.get_view("state") is .Some(_) || changes.get_view("components") is .Some(_)) {
+        let candidate = match run.twin() {
+            .Ok(r) => move r
+            .Err(why) => return .Err(EngineFault.new("invalid_request", why))
+        }
+        if candidate.intervene(changes) is .Err(why) { return .Err(EngineFault.new("invalid_request", why)) }
+        if guests[0u64].check_intervention(candidate) is .Err(why) { return .Err(EngineFault.new("invalid_request", why)) }
+    }
+    match run.intervene(changes) {
+        .Ok(row) => parse_json_obj(row.text())
+        .Err(why) => .Err(EngineFault.new("invalid_request", why))
+    }
+}
+
+/// Validate the complete plan before borrowing any guest or publishing runs.
+priv fn sw_fields(v: std.json.Value, allowed: [str]) -> Result<(), EngineFault> {
+    let .Object { keys, .. } = v else { return .Err(EngineFault.new("invalid_request", "expected an object")) }
+    for i in 0u64..keys.len() {
+        let valid = false
+        for k in allowed { if k == keys[i] { valid = true; break } }
+        if !valid { return .Err(EngineFault.new("invalid_request", "unknown field '${keys[i]}'")) }
+    }
+    .Ok(())
+}
+
+priv fn sw_command(v: std.json.Value) -> Result<world.Command, EngineFault> {
+    sw_fields(v, ["id", "tick", "seat", "input", "action"])?
+    if v.get_view("action") is .Some(a) && !(a is .Str { value } && value == "input") {
+        return .Err(EngineFault.new("invalid_request", "expected input action"))
+    }
+    let id = j_opt_str(v, "id") ?? ""
+    let tick = tick_of(v, "tick", 0u32)?
+    let seat = tick_of(v, "seat", 0u32)?
+    if seat > 255u32 { return .Err(EngineFault.new("invalid_request", "invalid seat")) }
+    let input = j_field_json(v, "input") ?? "null"
+    .Ok(world.Command.input(id, tick, seat.to_u8(), input))
+}
+
+priv struct SwVariant {
+    index: u64
+    name: str
+    seed: Option<u32>
+    tick: u32
+    end_tick: u32
+    from_tick: u32
+    keep: bool
+    inputs: Vec<world.Command>
+    edits: Vec<(u32, std.json.Value)>
+}
+
+priv struct SwPlan {
+    probes: Vec<SwProbe>
+    every: u32
+    variants: Vec<SwVariant>
+    persist: bool
+    work: u64
+    workers: u64
+    worker_bytes: u64
+}
+
+priv fn sw_optional_tick_arg(row: std.json.Value, key: str, fallback: u32) -> Result<u32, EngineFault> {
+    if row.get_view(key) is .Some(v) && !v.is_null() { return tick_of(row, key, fallback) }
+    .Ok(fallback)
+}
+
+priv fn SwPlan.parse(args: std.json.Value, base: ManagedRun<world.StillModule>) -> Result<SwPlan, EngineFault> {
+    let probes = sw_probes(args)?
+    let every = tick_of(args, "every", 1u32)?
+    if every == 0u32 { return .Err(EngineFault.new("invalid_request", "expected a positive cadence")) }
+    let .Some(.List { items }) = args.get_view("variants") else { return .Err(EngineFault.new("invalid_request", "sweep at least 1 variant per request")) }
+    if items.len() == 0u64 { return .Err(EngineFault.new("invalid_request", "sweep at least 1 variant per request")) }
+    let persist = j_opt_bool(args, "persist", false)
+    let default_tick = tick_of(args, "tick", base.run.state.tick)?
+    let default_span = tick_of(args, "ticks", 0u32)?
+    let default_keep = j_opt_bool(args, "keepInputs", false)
+    let names = std.Set.new<str>()
+    let variants = Vec.with_capacity<SwVariant>(items.len())
+    let work = 0u64
+    for i in 0u64..items.len() {
+        let spec = items[i]
+        sw_fields(spec, ["name", "seed", "tick", "ticks", "keepInputs", "inputs", "interventions"])?
+        if spec.get_view("name") is .Some(v) && !(v is .Str { .. }) { return .Err(EngineFault.new("invalid_request", "variant ${i}: invalid name")) }
+        let name = j_opt_str(spec, "name") ?? ""
+        if name.is_empty() { name = "v${i}" }
+        let invalid = name.len() > 96u64
+        for j in 0u64..name.len() {
+            if name.byte(j) < 32u8 || name.byte(j) == 127u8 || (name.byte(j) == 194u8 && j + 1u64 < name.len() && name.byte(j + 1u64) <= 159u8) { invalid = true }
+        }
+        if invalid { return .Err(EngineFault.new("invalid_request", "variant ${i}: invalid name")) }
+        if !names.insert(name.clone()) { return .Err(EngineFault.new("invalid_request", "duplicate variant name ${name}")) }
+        let tick = sw_optional_tick_arg(spec, "tick", default_tick)?
+        if tick > base.run.horizon { return .Err(EngineFault.new("invalid_request", "variant ${name}: fork tick ${tick} is past the recorded tick ${base.run.horizon}")) }
+        let ticks = sw_optional_tick_arg(spec, "ticks", default_span)?
+        if ticks > MAX_PLAY_TICKS { return .Err(EngineFault.new("invalid_request", "variant ${name}: ticks outside 0..${MAX_PLAY_TICKS}")) }
+        let end_tick = std.num.min(tick.to_u64() + ticks.to_u64(), base.run.state.limit.to_u64()).to_u32()
+        let from_tick = tick_of(args, "from", tick)?
+        if from_tick > end_tick { return .Err(EngineFault.new("invalid_request", "variant ${name}: measure from a tick up to its last tick ${end_tick}")) }
+        let seed: Option<u32> = .None
+        if spec.get_view("seed") is .Some(v) && !v.is_null() {
+            seed = .Some(tick_of(spec, "seed", 0u32)?)
+            if !base.run.program_epochs.is_empty() { return .Err(EngineFault.new("invalid_request", "variant ${name}: a seed variant needs a base run without module changes")) }
+            for e in base.run.interventions {
+                if e.tick <= tick { return .Err(EngineFault.new("invalid_request", "variant ${name}: interventions in the base run are bound to its seed. Fork before them or use tick 0")) }
+            }
+        }
+        let keep = default_keep
+        if spec.get_view("keepInputs") is .Some(v) && !v.is_null() {
+            let .Bool { value } = v else { return .Err(EngineFault.new("invalid_request", "keepInputs must be a boolean")) }
+            keep = value
+        }
+        let inputs = Vec.new<world.Command>()
+        if spec.get_view("inputs") is .Some(raw) {
+            let .List { items: commands } = raw else { return .Err(EngineFault.new("invalid_request", "expected inputs array")) }
+            for ci in 0u64..commands.len() { inputs.push(sw_command(commands[ci])?) }
+        }
+        let edits = Vec.new<(u32, std.json.Value)>()
+        if spec.get_view("interventions") is .Some(raw) {
+            let .List { items: changes } = raw else { return .Err(EngineFault.new("invalid_request", "expected interventions array")) }
+            let previous = tick
+            for ei in 0u64..changes.len() {
+                let row = changes[ei]
+                sw_fields(row, ["tick", "changes"])?
+                let at = sw_optional_tick_arg(row, "tick", tick)?
+                if at < previous || at > end_tick { return .Err(EngineFault.new("invalid_request", "variant ${name}: order interventions by tick within ${tick}..${end_tick}")) }
+                previous = at
+                let change = match row.get_view("changes") { .Some(ch) => ch.to_owned(), .None => std.json.Value.Null }
+                edits.push((at, move change))
+            }
+        }
+        work += end_tick.to_u64()
+        variants.push(SwVariant { index: i, name: move name, seed, tick, end_tick, from_tick, keep, inputs: move inputs, edits: move edits })
+    }
+    let worker_bytes = base.run.snapshot_json().len() * 52u64 + run_record_json(base).len()
+    let cores = std.sync.SimPool.configured_threads()
+    let fit = 1610612736u64 / std.num.max(1u64, worker_bytes)
+    let workers = std.num.max(1u64, std.num.min(cores, fit))
+    if args.get_view("workers") is .Some(_) {
+        workers = j_opt_u64(args, "workers", 1u64)?
+        if workers == 0u64 || workers > 1024u64 { return .Err(EngineFault.new("invalid_request", "workers must be 1–1024")) }
+    }
+    workers = std.num.min(16u64, std.num.min(workers, variants.len()))
+    .Ok(SwPlan { probes: move probes, every, variants: move variants, persist, work, workers, worker_bytes })
+}
+
+/// A slot crosses threads with plain data only. Every runtime, plugin and
+/// mutable script cell is opened and closed on the worker that steps it.
+priv struct SwOutcome {
+    report: std.json.Value = .Null
+    revision: str = ""
+    ledger: str = ""
+    failed: bool = false
+}
+
+priv fn sw_enqueue(mut run: world.Run<world.StillModule, world.NoPlugins>, cmd: world.Command) -> Result<(), EngineFault> {
+    if run.enqueue(cmd.clone_cmd()) is .Err(why) { return .Err(EngineFault.new("invalid_request", why)) }
+    .Ok(())
+}
+
+priv fn sw_failure(v: SwVariant, why: str) -> SwOutcome {
+    let row = empty_object()
+    set_member(mut row, "index", std.json.Value.from_u64(v.index))
+    set_member(mut row, "name", text_value(v.name))
+    set_member(mut row, "status", text_value("failed"))
+    set_member(mut row, "forkTick", std.json.Value.from_u64(v.tick.to_u64()))
+    set_member(mut row, "error", text_value(why))
+    SwOutcome { report: move row, failed: true }
+}
+
+priv fn sw_play(
+    base: ManagedRun<world.StillModule>, plan: SwPlan, v: SwVariant, hooks: Option<WorldPluginHooks>,
+    worker: Option<SweepWorker>, progress: SweepProgress, notify: |str, u64, u64| -> bool,
+    mut run: world.Run<world.StillModule, world.NoPlugins>, mut handle: u64, mut guests: Vec<EngineCompiledSession>,
+) -> Result<std.json.Value, EngineFault> {
+    let sampler = SwSampler.open(plan.probes.len(), v.from_tick, plan.every, 0u64, 0u64)
+    let first = run.interventions.len()
+    let next = 0u64
+    let status = "completed"
+    for cmd in base.run.inputs.commands {
+        if cmd.tick <= v.tick { sw_enqueue(mut run, cmd)? }
+    }
+    loop {
+        let t = run.state.tick
+        if worker is .Some(job) && !progress.check(job, false, notify) { return .Err(EngineFault.new("cancelled", "job cancelled")) }
+        if t == v.tick {
+            // The edit order below is part of the recorded run.
+            if v.keep {
+                for cmd in base.run.inputs.commands {
+                    if cmd.tick > v.tick { sw_enqueue(mut run, cmd)? }
+                }
+            }
+            for cmd in v.inputs { sw_enqueue(mut run, cmd)? }
+        }
+        while next < v.edits.len() && v.edits[next].0 == t {
+            let _ = sw_apply_intervention(mut run, v.edits[next].1, mut guests)?
+            next += 1u64
+        }
+        sampler.see(plan.probes.view_of(), run)?
+        if t >= v.end_tick { break }
+        if run.state.result is .Some(_) { status = "ended"; break }
+        if step_project_run_one_impl(mut run, hooks, mut handle, mut guests) is .Err(why) {
+            if run.paused_error is .None { return .Err(EngineFault.new("sim_error", why)) }
+            status = "paused"
+            break
+        }
+    }
+    let tick = run.state.tick
+    let applied = Vec.new<std.json.Value>()
+    for i in first..run.interventions.len() {
+        let e = run.interventions[i]
+        let edit = empty_object()
+        set_member(mut edit, "tick", std.json.Value.from_u64(e.tick.to_u64()))
+        set_member(mut edit, "before", text_value(e.before))
+        set_member(mut edit, "after", text_value(e.after))
+        applied.push(move edit)
+    }
+    let row = empty_object()
+    set_member(mut row, "index", std.json.Value.from_u64(v.index))
+    set_member(mut row, "name", text_value(v.name))
+    set_member(mut row, "status", text_value(status))
+    set_member(mut row, "seed", std.json.Value.from_u64(run.initial.seed.to_u64()))
+    set_member(mut row, "forkTick", std.json.Value.from_u64(v.tick.to_u64()))
+    set_member(mut row, "tick", std.json.Value.from_u64(tick.to_u64()))
+    set_member(mut row, "digest", text_value(run.digest()))
+    set_member(mut row, "outcome", std.json.Value.parse(run.state.outcome_json()) catch { _ => std.json.Value.Null })
+    set_member(mut row, "from", std.json.Value.from_u64(v.from_tick.to_u64()))
+    set_member(mut row, "to", std.json.Value.from_u64(tick.to_u64()))
+    set_member(mut row, "every", std.json.Value.from_u64(plan.every.to_u64()))
+    set_member(mut row, "samples", std.json.Value.from_u64(sampler.count))
+    set_member(mut row, "lastSample", sw_optional_tick(sampler.last))
+    set_member(mut row, "summary", sampler.summary(plan.probes.view_of()))
+    set_member(mut row, "interventions", list_value(move applied))
+    set_member(mut row, "skipped", std.json.Value.from_u64(v.edits.len() - next))
+    set_member(mut row, "events", std.json.Value.from_u64(run.events.len()))
+    if run.paused_error is .Some(why) {
+        let error = empty_object()
+        set_member(mut error, "message", text_value(why))
+        set_member(mut error, "lastValidTick", std.json.Value.from_u64(tick.to_u64()))
+        set_member(mut row, "failure", move error)
+    }
+    .Ok(move row)
+}
+
+priv fn sw_variant(
+    base: ManagedRun<world.StillModule>, plan: SwPlan, v: SwVariant, hooks: Option<WorldPluginHooks>,
+    worker: Option<SweepWorker>, progress: SweepProgress, notify: |str, u64, u64| -> bool,
+    source: [EngineCompiledSession],
+) -> Result<SwOutcome, EngineFault> {
+    let run = match base.run.fork_empty() {
+        .Ok(r) => move r
+        .Err(why) => return .Err(EngineFault.new("sim_error", why))
+    }
+    let seed = v.seed ?? base.run.initial.seed
+    let revision = base.run.revision_at(v.tick, base.revision)
+    let epochs = 0u64
+    while epochs < run.program_epochs.len() && run.program_epochs[epochs].stamp.tick <= v.tick { epochs += 1u64 }
+    run.program_epochs.truncate(epochs)
+    let edits = 0u64
+    while edits < run.interventions.len() && run.interventions[edits].tick <= v.tick { edits += 1u64 }
+    run.interventions.truncate(edits)
+    if v.seed is .Some(_) {
+        if run.reset(seed, base.run.initial.player) is .Err(why) { return .Err(EngineFault.new("sim_error", why)) }
+    }
+    let guests = worker_programs(source, run, seed)?
+    if !guests.is_empty() { svc_sync_compiled_initial_state(mut run, mut guests[0u64]) }
+    if run.cross_program() is .Err(why) {
+        if !guests.is_empty() { guests[0u64].close() }
+        return .Err(EngineFault.new("sim_error", why))
+    }
+    let handle = 0u64
+    if hooks is .Some(h) && run.template is .Some(project) && h.has_active(project) {
+        match h.call_open_session(project, seed, run.state.play) {
+            .Ok((opened, states)) => {
+                handle = opened
+                if v.seed is .Some(_) {
+                    run.initial.play.external_native_states_json = states.clone()
+                    run.state.play.external_native_states_json = move states
+                }
+            }
+            .Err(why) => {
+                if !guests.is_empty() { guests[0u64].close() }
+                return .Err(EngineFault.new("sim_error", why))
+            }
+        }
+    }
+    let answer = sw_play(base, plan, v, hooks, worker, progress, notify, mut run, mut handle, mut guests)
+    if handle != 0u64 && hooks is .Some(h) { h.call_close_session(handle) }
+    if !guests.is_empty() { guests[0u64].close() }
+    let report = answer?
+    if !plan.persist { return .Ok(SwOutcome { report: move report }) }
+    let mr = ManagedRun {
+        id: "", session_id: base.session_id.clone(), revision: revision.clone(), origin: .Some(base.id.clone()),
+        experiment: true, run: move run, version: 0u32, stream: 0u32
+    }
+    .Ok(SwOutcome { report: move report, revision: move revision, ledger: run_record_json(mr) })
+}
+
+priv fn sw_execute(
+    base: ManagedRun<world.StillModule>, plan: SwPlan, hooks: Option<WorldPluginHooks>,
+    source: [EngineCompiledSession], worker: Option<SweepWorker>, notify: |str, u64, u64| -> bool,
+) -> Result<Vec<SwOutcome>, EngineFault> {
+    let progress = SweepProgress.start(plan.variants.len())
+    let slots = Vec.with_capacity<SwOutcome>(plan.variants.len())
+    for _ in 0u64..plan.variants.len() { slots.push(SwOutcome {}) }
+    std.sync.SimPool.with_threads<()>(plan.workers, || {
+        std.sync.SimPool.par_chunks_mut(mut slots.view_of_mut(), 1u64, |i, mut one| {
+            if worker is .Some(job) && !progress.check(job, false, notify) { return }
+            let variant = plan.variants[i]
+            one[0u64] = match sw_variant(base, plan, variant, hooks, worker, progress, notify, source) {
+                .Ok(out) => move out
+                .Err(f) => sw_failure(variant, f.message)
+            }
+            if worker is .Some(job) {
+                let _ = progress.completed.fetch_add(1u64, .AcqRel)
+                let _ = progress.check(job, true, notify)
+            }
+        })
+    })
+    if worker is .Some(job) && !progress.check(job, true, notify) { return .Err(EngineFault.new("cancelled", "job cancelled")) }
+    .Ok(move slots)
+}
+
+fn EngineService.dispatch_run_sweep(
+    mut svc: EngineService, sid: str, args: std.json.Value, args_json: str,
+) -> Result<str, EngineFault> {
+    svc.execute_sweep(sid, args, args_json, .None, |_folder, _done, _count| { true })
+}
+
+/// After run.inspect restores the pinned parent, replay the same plan as the
+/// foreground path. Only the worker supplies a progress and cancellation sink.
+pub fn EngineService.worker_sweep(
+    mut svc: EngineService, sid: str, args: std.json.Value, move worker: SweepWorker, notify: |str, u64, u64| -> bool,
+) -> Result<str, EngineFault> {
+    svc.store.get_session(svc.actor, sid)?.require_grant(.Execute)?
+    svc.sync_world_hooks()
+    svc.execute_sweep(sid, args, args.encode(), .Some(move worker), notify)
+}
+
+priv fn EngineService.execute_sweep(
+    mut svc: EngineService, sid: str, args: std.json.Value, args_json: str, worker: Option<SweepWorker>,
+    notify: |str, u64, u64| -> bool,
+) -> Result<str, EngineFault> {
+    let op = "run.sweep"
+    let key = extract_request_key(args)?
+    let rhash = request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+    let run_id = j_req_str(args, "run")?
+    let .Some(mr) = svc.runner.runs.get_view(run_id) else { return .Err(no_such_run(run_id)) }
+    if mr.session_id != sid { return .Err(no_such_run(run_id)) }
+    let plan = SwPlan.parse(args, mr)?
+    let digest = mr.run.digest()
+    let pin = sweep_pin(run_id, mr.run.state.tick, mr.version, digest)
+    if worker is .Some(binding) {
+        if binding.pin != pin { return .Err(missing_sweep_base()) }
+    } else if j_opt_bool(args, "background", false) || plan.work > 144000u64 {
+        let out = svc.jobs.queue_sweep(svc.actor, sid, mr.revision, args_json, pin, run_id, plan.variants.len(), plan.work)?
+        return svc.store.commit_receipt(svc.actor, op, key, rhash, out)
+    }
+    let base = empty_object()
+    set_member(mut base, "run", text_value(run_id))
+    set_member(mut base, "tick", std.json.Value.from_u64(mr.run.state.tick.to_u64()))
+    set_member(mut base, "digest", text_value(digest))
+    set_member(mut base, "version", std.json.Value.from_u64(mr.version.to_u64()))
+    set_member(mut base, "revision", text_value(mr.revision))
+    set_member(mut base, "build", std.json.Value.Null)
+    set_member(mut base, "simulation", text_value(mr.run.simulation))
+    set_member(mut base, "experiment", std.json.Value.Bool { value: mr.experiment })
+    let source = Vec.new<EngineCompiledSession>()
+    if svc.runner.compiled.remove(run_id) is .Some(s) { source.push(move s) }
+    let began = std.perf.now_ns()
+    let simulation = sw_execute(mr, plan, svc.runner.world_hooks, source.view_of(), worker, notify)
+    let elapsed = std.perf.now_ns() - began
+    if (try source.pop()) is .Ok(s) { let _ = svc.runner.compiled.insert(run_id.clone(), move s) }
+    let answers = simulation?
+    let variants = Vec.with_capacity<std.json.Value>(answers.len())
+    let ids = Vec.new<str>()
+    let failed = 0u64
+    for i in 0u64..answers.len() {
+        if answers[i].failed { failed += 1u64 }
+        let row = std.mem.replace(mut answers[i].report, std.json.Value.Null)
+        if !answers[i].ledger.is_empty() {
+            let id = svc.runner.mint("run")
+            svc.store.save_run_record(id, sid, answers[i].revision, answers[i].ledger, false)
+            set_member(mut row, "run", text_value(id))
+            ids.push(move id)
+        }
+        variants.push(move row)
+    }
+    let execution = empty_object()
+    set_member(mut execution, "workers", std.json.Value.from_u64(plan.workers))
+    set_member(mut execution, "wallMs", std.json.Value.from_f64(elapsed.to_f64() / 1000000.0))
+    set_member(mut execution, "workerBytes", std.json.Value.from_u64(plan.worker_bytes))
+    let out = empty_object()
+    set_member(mut out, "mode", text_value(if worker is .Some(_) { "job" } else { "inline" }))
+    set_member(mut out, "run", text_value(run_id))
+    set_member(mut out, "base", move base)
+    set_member(mut out, "probes", std.json.Value.from_u64(plan.probes.len()))
+    set_member(mut out, "every", std.json.Value.from_u64(plan.every.to_u64()))
+    set_member(mut out, "count", std.json.Value.from_u64(variants.len()))
+    set_member(mut out, "failed", std.json.Value.from_u64(failed))
+    set_member(mut out, "work", std.json.Value.from_u64(plan.work))
+    set_member(mut out, "variants", list_value(move variants))
+    if plan.persist {
+        set_member(mut out, "persisted", texts_value(ids.view_of()))
+        if worker is .None { svc.store.sweep_event(svc.actor, run_id, ids.view_of()) }
+    }
+    set_member(mut out, "execution", move execution)
+    let encoded = std.json.encode<std.json.Value>(out)
+    encoded = svc.store.commit_receipt(svc.actor, op, key, rhash, encoded)?
+    .Ok(move encoded)
+}
+
+/// One forward reconstruction reads every sampled tick, including those
+/// beyond a rewound cursor. The parent and its live plugin handle stay put.
+priv fn sw_measure(
+    mr: ManagedRun<world.StillModule>, hooks: Option<WorldPluginHooks>,
+    mut guests: Vec<EngineCompiledSession>, args: std.json.Value,
+) -> Result<str, EngineFault> {
+    let probes = sw_probes(args)?
+    let from_tick = tick_of(args, "from", 0u32)?
+    let to_tick = tick_of(args, "to", mr.run.state.tick)?
+    let every = tick_of(args, "every", 1u32)?
+    if from_tick > to_tick || to_tick > mr.run.horizon || every == 0u32 {
+        return .Err(EngineFault.new("invalid_request", "expected a recorded interval and a positive cadence"))
+    }
+    let count = (to_tick - from_tick).to_u64() / every.to_u64() + 1u64
+    let raw = j_opt_bool(args, "raw", false)
+    let offset = j_opt_u64(args, "start", 0u64)?
+    let limit = j_opt_u64(args, "limit", 120u64)?
+    if limit == 0u64 || offset > count {
+        return .Err(EngineFault.new("invalid_request", "limit must be >= 1, start must fit in the sampled window"))
+    }
+    let sampler = SwSampler.open(probes.len(), from_tick, every, offset, if raw { limit } else { 0u64 })
+    let run = match mr.run.fork_empty() {
+        .Ok(r) => move r
+        .Err(why) => return .Err(EngineFault.new("sim_error", why))
+    }
+    run.inputs = mr.run.inputs.clone_tape()
+    if run.cross_program() is .Err(why) { return .Err(EngineFault.new("sim_error", why)) }
+    let handle = 0u64
+    defer { if handle != 0u64 && hooks is .Some(h) { h.call_close_session(handle) } }
+    loop {
+        sampler.see(probes.view_of(), run)?
+        if sampler.count == count { break }
+        if run.state.result is .Some(_) { return .Err(EngineFault.new("sim_error", "run stopped before measurement finished")) }
+        if step_project_run_one_impl(mut run, hooks, mut handle, mut guests) is .Err(why) {
+            return .Err(EngineFault.new("sim_error", why))
+        }
+    }
+    let out = empty_object()
+    set_member(mut out, "run", text_value(mr.id))
+    set_member(mut out, "build", std.json.Value.Null)
+    set_member(mut out, "revision", text_value(mr.revision))
+    set_member(mut out, "simulation", text_value(run.simulation))
+    set_member(mut out, "tick", std.json.Value.from_u64(mr.run.state.tick.to_u64()))
+    set_member(mut out, "digest", text_value(mr.run.digest()))
+    set_member(mut out, "source", text_value("fixed-step reconstruction"))
+    set_member(mut out, "from", std.json.Value.from_u64(from_tick.to_u64()))
+    set_member(mut out, "to", std.json.Value.from_u64(to_tick.to_u64()))
+    set_member(mut out, "every", std.json.Value.from_u64(every.to_u64()))
+    set_member(mut out, "lastSample", sw_optional_tick(sampler.last))
+    set_member(mut out, "experiment", std.json.Value.Bool { value: mr.experiment })
+    set_member(mut out, "summary", sampler.summary(probes.view_of()))
+    set_member(mut out, "total", std.json.Value.from_u64(sampler.count))
+    set_member(mut out, "matched", std.json.Value.Bool { value: sampler.matched })
+    let next = offset + sampler.rows.len()
+    set_member(mut out, "next", if raw && next < count { std.json.Value.from_u64(next) } else { std.json.Value.Null })
+    set_member(mut out, "rows", list_value(move sampler.rows))
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+fn EngineService.dispatch_run_measure(mut svc: EngineService, sid: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let run_id = j_req_str(args, "run")?
+    let .Some(mr) = svc.runner.runs.get_view(run_id) else { return .Err(no_such_run(run_id)) }
+    if mr.session_id != sid { return .Err(no_such_run(run_id)) }
+    let guests = Vec.new<EngineCompiledSession>()
+    if svc.runner.compiled.remove(run_id) is .Some(s) { guests.push(move s) }
+    let out = sw_measure(mr, svc.runner.world_hooks, mut guests, args)
+    if (try guests.pop()) is .Ok(s) { let _ = svc.runner.compiled.insert(run_id.clone(), move s) }
+    move out
+}
+
+priv fn sw_validate_filter(filter: std.json.Value) -> Result<(), EngineFault> {
+    let .Object { keys, .. } = filter else { return .Err(EngineFault.new("invalid_request", "filter must be a JSON object")) }
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if k != "condition" && k != "fields" && k != "kind" && k != "entity" { return .Err(EngineFault.new("invalid_request", "unknown filter field ${k}")) }
+    }
+    for k in ["kind", "entity"] {
+        if filter.get_view(k) is .Some(v) && !v.is_null() && !(v is .Str { .. }) { return .Err(EngineFault.new("invalid_request", "expected a string in ${k}")) }
+    }
+    let has_fields = false
+    if filter.get_view("fields") is .Some(f) {
+        let .Object { keys: fields, .. } = f else { return .Err(EngineFault.new("invalid_request", "filter fields require a map")) }
+        has_fields = fields.len() > 0u64
+        for i in 0u64..fields.len() {
+            if !fields[i].starts_with("/") { return .Err(EngineFault.new("invalid_request", "filter fields use JSON pointers")) }
+        }
+    }
+    if filter.get_view("condition") is .Some(c) && !c.is_null() {
+        if has_fields || j_opt_str(filter, "kind") is .Some(_) || j_opt_str(filter, "entity") is .Some(_) {
+            return .Err(EngineFault.new("invalid_request", "a condition selects committed state separately from events"))
+        }
+        let p = sw_parse_probe(c)?
+        if p.probe_test is .None { return .Err(EngineFault.new("invalid_request", "a condition needs a test")) }
+    }
+    .Ok(())
+}
+
+priv fn sw_event_entity(data: std.json.Value, id: str) -> bool {
+    if data is .List { items } {
+        for i in 0u64..items.len() { if items[i] is .Str { value } && value == id { return true } }
+    }
+    let prefix = "${id}/"
+    for key in ["entity", "id", "actor", "source", "target", "handle", "owner"] {
+        let .Some(v) = data.get_view(key) else { continue }
+        if v is .Str { value } && (value == id || value.starts_with(prefix)) { return true }
+        if v.get_view("id") is .Some(.Str { value }) && value == id { return true }
+    }
+    false
+}
+
+priv fn sw_check_filter<M: world.GameplayModule>(filter: std.json.Value, run: world.Run<M, world.NoPlugins>, after: u64) -> Result<Option<std.json.Value>, EngineFault> {
+    sw_validate_filter(filter)?
+    if filter.get_view("condition") is .Some(cond) && cond.is_object() {
+        let probe = sw_parse_probe(cond)?
+        let sample = sw_read_probe(probe, run)?
+        if sw_probe_matches(probe, sample) {
+            let hit = empty_object()
+            set_member(mut hit, "tick", std.json.Value.from_u64(run.state.tick.to_u64()))
+            set_member(mut hit, "sample", move sample)
+            set_member(mut hit, "source", text_value("committed state"))
+            return .Ok(.Some(move hit))
+        }
+        return .Ok(.None)
+    }
+    let kind_opt = j_opt_str(filter, "kind")
+    let ent_opt = j_opt_str(filter, "entity")
+    for i in after..std.num.max(after, run.events.len()) {
+        let ev = run.events[i]
+        if kind_opt is .Some(k) && k != ev.kind { continue }
+        let data = std.json.Value.parse(ev.detail) catch { _ => text_value(ev.detail) }
+        if ent_opt is .Some(eid) && !sw_event_entity(data, eid) { continue }
+        let row = object_value(event_json(ev, i + 1u64))
+        set_member(mut row, "data", move data)
+        let matches = true
+        if filter.get_view("fields") is .Some(.Object { keys, values }) {
+            for fi in 0u64..keys.len() {
+                let .Some(got) = sw_pointer_get(row, keys[fi]) else { matches = false; break }
+                if !same_json(got, values[fi]) { matches = false; break }
+            }
+        }
+        if matches { return .Ok(.Some(move row)) }
+    }
+    .Ok(.None)
+}
+
+priv fn sw_until(
+    mut mr: ManagedRun<world.StillModule>, hooks: Option<WorldPluginHooks>,
+    mut guests: Vec<EngineCompiledSession>, args: std.json.Value,
+) -> Result<str, EngineFault> {
+    let max_ticks = tick_of(args, "maxTicks", 600u32)?
+    if max_ticks == 0u32 || max_ticks > MAX_PLAY_TICKS {
+        return .Err(EngineFault.new("invalid_request", "maxTicks must be in 1..${MAX_PLAY_TICKS}"))
+    }
+    let expected = tick_of(args, "expectedTick", mr.run.state.tick)?
+    let first = mr.run.state.tick
+    if first != expected {
+        return .Err(EngineFault.with_detail("tick_conflict", "Read the current run tick before advancing", "{\"tick\":${first},\"digest\":\"${mr.run.digest()}\"}"))
+    }
+    let .Some(filter) = args.get_view("filter") else { return .Err(EngineFault.new("invalid_request", "filter must be a JSON object")) }
+    let after = mr.run.events.len()
+    let matched: Option<std.json.Value> = .None
+    let reason = "matched"
+    loop {
+        matched = sw_check_filter(filter, mr.run, after)?
+        if matched is .Some(_) { break }
+        if mr.run.state.result is .Some(_) { reason = "run_ended"; break }
+        if mr.run.paused_error is .Some(_) { reason = "paused_error"; break }
+        if mr.run.state.tick - first >= max_ticks { reason = "tick_limit"; break }
+        after = mr.run.events.len()
+        if step_project_run_one_impl(mut mr.run, hooks, mut mr.plugin_handle, mut guests) is .Err(why) && mr.run.paused_error is .None {
+            return .Err(EngineFault.new("sim_error", why))
+        }
+    }
+    mr.version += 1u32
+    mr.revision = mr.run.program_revision(mr.revision)
+    let out = parse_json_obj(mr.info())?
+    set_member(mut out, "matched", std.json.Value.Bool { value: matched is .Some(_) })
+    set_member(mut out, "status", text_value(reason))
+    set_member(mut out, "advanced", std.json.Value.from_u64((mr.run.state.tick - first).to_u64()))
+    set_member(mut out, "sequence", std.json.Value.from_u64(mr.run.events.len()))
+    set_member(mut out, "match", match move matched { .Some(m) => move m, .None => std.json.Value.Null })
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+/// Advance with the same live plugin and compiled guest as an ordinary step.
+fn EngineService.dispatch_run_until(
+    mut svc: EngineService, sid: str, args: std.json.Value, args_json: str,
+) -> Result<str, EngineFault> {
+    let op = "run.until"
+    let key = extract_request_key(args)?
+    let rhash = request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+    let run_id = j_req_str(args, "run")?
+    let .Some(mr) = svc.runner.runs.remove(run_id) else { return .Err(no_such_run(run_id)) }
+    if mr.session_id != sid {
+        let _ = svc.runner.runs.insert(run_id.clone(), move mr)
+        return .Err(no_such_run(run_id))
+    }
+    let guests = Vec.new<EngineCompiledSession>()
+    if svc.runner.compiled.remove(run_id) is .Some(s) { guests.push(move s) }
+    let result = sw_until(mut mr, svc.runner.world_hooks, mut guests, args)
+    if (try guests.pop()) is .Ok(s) { let _ = svc.runner.compiled.insert(run_id.clone(), move s) }
+    let _ = svc.runner.runs.insert(run_id.clone(), move mr)
+    let encoded = result?
+    encoded = svc.store.commit_receipt(svc.actor, op, key, rhash, encoded)?
+    .Ok(move encoded)
+}
+
+/// `run.intervene` & `run.interventions`
+fn EngineService.dispatch_run_intervene(
+    mut svc: EngineService,
+    sid: str,
+    args: std.json.Value,
+    args_json: str,
+) -> Result<str, EngineFault> {
+    let op = "run.intervene"
+    let key = extract_request_key(args)?
+    let rhash = request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+
+    let run_id = j_req_str(args, "run")?
+    let changes = match args.get_view("changes") {
+        .Some(c) if c.is_object() => c.to_owned()
+        _ => return .Err(EngineFault.new("invalid_request", "changes must be a JSON object"))
+    }
+    let .Some(mr) = svc.runner.runs.remove(run_id) else { return .Err(no_such_run(run_id)) }
+    if mr.session_id != sid {
+        let _ = svc.runner.runs.insert(run_id.clone(), move mr)
+        return .Err(no_such_run(run_id))
+    }
+    if !mr.experiment {
+        let t = mr.run.state.tick
+        let _ = svc.runner.runs.insert(run_id.clone(), move mr)
+        return .Err(EngineFault.with_detail("fork_required", "Use run.fork with experiment true. This run is unchanged", "{\"tick\":${t}}"))
+    }
+    let expected = match tick_of(args, "expectedTick", mr.run.state.tick) {
+        .Ok(n) => n
+        .Err(f) => { let _ = svc.runner.runs.insert(run_id.clone(), move mr); return .Err(move f) }
+    }
+    if expected != mr.run.state.tick {
+        let now = mr.run.state.tick
+        let dig = mr.run.digest()
+        let _ = svc.runner.runs.insert(run_id.clone(), move mr)
+        return .Err(EngineFault.with_detail("tick_conflict", "Read the current run tick before intervening", "{\"tick\":${now},\"digest\":\"${dig}\"}"))
+    }
+    let guests = Vec.new<EngineCompiledSession>()
+    if svc.runner.compiled.remove(run_id) is .Some(s) { guests.push(move s) }
+    let outcome = sw_apply_intervention(mut mr.run, changes, mut guests)
+    if (try guests.pop()) is .Ok(s) { let _ = svc.runner.compiled.insert(run_id.clone(), move s) }
+    let applied = match move outcome {
+        .Ok(v) => move v
+        .Err(f) => { let _ = svc.runner.runs.insert(run_id.clone(), move mr); return .Err(f) }
+    }
+    mr.version += 1u32
+    let info = mr.info()
+    let _ = svc.runner.runs.insert(run_id.clone(), move mr)
+
+    let out = parse_json_obj(info)?
+    set_member(mut out, "intervention", move applied)
+    let encoded = std.json.encode<std.json.Value>(out)
+    encoded = svc.store.commit_receipt(svc.actor, op, key, rhash, encoded)?
+    .Ok(encoded)
+}
+
+fn EngineService.dispatch_run_interventions(svc: EngineService, sid: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let run_id = j_req_str(args, "run")?
+    let .Some(mr) = svc.runner.run_of(sid, run_id) else { return .Err(no_such_run(run_id)) }
+    let rows = Vec.new<str>()
+    for edit in mr.run.interventions { rows.push(edit.text()) }
+    let page = paginate_rows(rows.view_of(), "${run_id}:${mr.version}", j_opt_str(args, "cursor"), j_opt_u64(args, "limit", 25u64)?)?
+    .Ok(with_members(page.to_json(), ",\"tick\":${mr.run.state.tick},\"experiment\":${mr.experiment}"))
+}
+
+/// A candidate owns detached gameplay state. Neither a failed migration nor a
+/// stale expectedTick may modify the active run or any of its compiled owners.
+struct ProgramReplacement {
+    from: str
+    to: str
+    before: str
+    target: str
+    previous: world.Project
+    project: world.Project
+    code: Vec<u8>
+    play: world.Arcade
+    state: str
+}
+
+fn EngineService.program_replacement(
+    svc: EngineService, run: world.Run<world.StillModule, world.NoPlugins>, from: str, to: str,
+) -> Result<ProgramReplacement, EngineFault> {
+    if run.program_epochs.len() >= 4096u64 { return .Err(EngineFault.new("migration_rejected", "at most 4096 live epochs per run")) }
+    let next = svc.start_project(to, .Some(run.state.seed))?
+    let .Some(previous) = run.template() else { return .Err(EngineFault.new("restart_required", "missing current project")) }
+    let .Some(project) = next.template() else { return .Err(EngineFault.new("restart_required", "missing replacement project")) }
+    if previous.check_program_topology(project) is .Err(why) { return .Err(EngineFault.new("restart_required", why)) }
+    if project_uses_compiled_pe_frame(previous) != project_uses_compiled_pe_frame(project) {
+        return .Err(EngineFault.new("restart_required", "incompatible script runtimes"))
+    }
+    .Ok(ProgramReplacement {
+        from: from.clone(), to: to.clone(), before: run.digest(), target: next.simulation.clone()
+        previous: move previous, project: move project, code: move next.script_code,
+        play: run.state.play.clone_arcade(), state: run.module.snapshot_state_json()
+    })
+}
+
+fn ProgramReplacement.rejected(p: ProgramReplacement, source: str, why: str) -> EngineFault {
+    EngineFault.with_detail("migration_rejected", "migration_rejected: ${why}",
+        "{\"before\":\"${source}\",\"after\":\"${p.target}\",\"preserved\":\"${p.before}\"}")
+}
+
+fn ProgramReplacement.source_change(mut p: ProgramReplacement, source: str) -> Result<(), EngineFault> {
+    if project_uses_compiled_pe_frame(p.project) {
+        return .Err(EngineFault.new("script_runtime_required", "reload of a typed game requires a compiled script host"))
+    }
+    let old_text = p.previous.scripts.get_cloned(p.previous.game.rules) ?? ""
+    let next_text = p.project.scripts.get_cloned(p.project.game.rules) ?? ""
+    let old = world.VenomScriptModule.for_script(old_text, p.previous.game.rules)
+    old.load_behaviors(p.previous, old_text)
+    old.state_json = p.state.clone()
+    let next = world.VenomScriptModule.for_script(next_text, p.project.game.rules)
+    next.load_behaviors(p.project, next_text)
+    if next.migrate_from(old, mut p.play.sdk) is .Err(why) { return .Err(p.rejected(source, why)) }
+    if world.check_state_for_budgets("state", next.state_json, 64u64, p.project.budgets()) is .Err(why) {
+        return .Err(p.rejected(source, why))
+    }
+    p.state = move next.state_json
+    .Ok(())
+}
+
+fn ProgramReplacement.compiled_change(
+    mut p: ProgramReplacement, run: world.Run<world.StillModule, world.NoPlugins>,
+    hooks: Option<WorldPluginHooks>, handle: u64,
+) -> Result<EngineCompiledSession, EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let provider = hooks ?? WorldPluginHooks.noop()
+    let copy = if handle != 0u64 { provider.call_clone_session(handle) } else { 0u64 }
+    defer { if copy != 0u64 { provider.call_close_session(copy) } }
+    let result = migrate_compiled_program(
+        p.previous, p.project, mut p.play, hooks, copy, run.state.tick, run.state.player, run.state.seed,
+    )
+    match move result {
+        .Err(why) => .Err(p.rejected(run.simulation, why))
+        .Ok((session, state)) => {
+            p.state = move state
+            .Ok(move session)
+        }
+    }
+}
+
+fn apply_program_replacement(
+    mut run: world.Run<world.StillModule, world.NoPlugins>, move edit: ProgramReplacement,
+) -> world.RecordingEpoch {
+    let source = run.simulation.clone()
+    let code = std.mem.replace(mut run.script_code, move edit.code)
+    run.simulation = move edit.target
+    run.module.state_json = move edit.state
+    run.template = .Some(move edit.project)
+    run.state.play = move edit.play
+    let stamp = world.RecordingEpoch {
+        tick: run.state.tick, from: move edit.from, to: move edit.to,
+        source: move source, target: run.simulation.clone(), before: move edit.before, after: run.digest(),
+        kind: .Some("program"), pose_mode: .None
+    }
+    run.remember_program(move edit.previous, move code, stamp.clone())
+    move stamp
+}
+
+fn EngineService.requested_replacement(
+    svc: EngineService, sid: str, args: std.json.Value, id: str,
+) -> Result<ProgramReplacement, EngineFault> {
+    let target = j_req_str(args, "revision")?
+    let .Some(mr) = svc.runner.run_of(sid, id) else { return .Err(no_such_run(id)) }
+    let now = mr.run.state.tick
+    let expected = tick_of(args, "expectedTick", now)?
+    if expected != now {
+        return .Err(EngineFault.with_detail("tick_conflict", "Read the current run tick before reloading",
+            "{\"tick\":${now},\"digest\":\"${mr.run.digest()}\"}"))
+    }
+    let prior = mr.run.program_revision(mr.revision)
+    svc.program_replacement(mr.run, prior, target)
+}
+
+fn EngineService.publish_replacement(
+    mut svc: EngineService, id: str, key: str, rhash: str, move edit: ProgramReplacement,
+) -> Result<str, EngineFault> {
+    let .Some(mr) = svc.runner.runs.remove(id) else { return .Err(no_such_run(id)) }
+    let stamp = apply_program_replacement(mut mr.run, move edit)
+    mr.revision = stamp.to.clone()
+    mr.version += 1u32
+    let info = mr.info()
+    let _ = svc.runner.runs.insert(id.clone(), move mr)
+    let out = parse_json_obj(info)?
+    let patch = parse_json_obj(stamp.text())?
+    set_member(mut out, "patches", list_value([move patch]))
+    set_member(mut out, "reloadedFrom", text_value(stamp.from))
+    set_member(mut out, "reloadedTo", text_value(stamp.to))
+    let encoded = std.json.encode<std.json.Value>(out)
+    encoded = svc.store.commit_receipt(svc.actor, "run.reload", key, rhash, encoded)?
+    .Ok(encoded)
+}
+
+fn EngineService.dispatch_run_reload(
+    mut svc: EngineService, sid: str, args: std.json.Value, args_json: str,
+) -> Result<str, EngineFault> {
+    let key = extract_request_key(args)?
+    let rhash = request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, "run.reload", key, rhash)? is .Some(prev) { return .Ok(prev) }
+    let id = j_req_str(args, "run")?
+    let edit = svc.requested_replacement(sid, args, id)?
+    let .Some(mr) = svc.runner.run_of(sid, id) else { return .Err(no_such_run(id)) }
+    edit.source_change(mr.run.simulation)?
+    svc.publish_replacement(id, key, rhash, move edit)
+}
+
+fn EngineService.dispatch_compiled_reload(
+    mut svc: EngineService, sid: str, args: std.json.Value, args_json: str,
+) -> Result<str, EngineFault>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let key = extract_request_key(args)?
+    let rhash = request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, "run.reload", key, rhash)? is .Some(prev) { return .Ok(prev) }
+    let id = j_req_str(args, "run")?
+    let edit = svc.requested_replacement(sid, args, id)?
+    let .Some(mr) = svc.runner.run_of(sid, id) else { return .Err(no_such_run(id)) }
+    let index = mr.run.applied_programs
+    let next = edit.compiled_change(mr.run, svc.runner.world_hooks, mr.plugin_handle)?
+    let .Some(current) = svc.runner.compiled.remove(id) else {
+        next.close()
+        return .Err(EngineFault.new("sim_error", "compiled guest is not open"))
+    }
+    if current.select_program(index) is .Err(why) {
+        next.close()
+        let _ = svc.runner.compiled.insert(id.clone(), move current)
+        return .Err(EngineFault.new("sim_error", why))
+    }
+    current.replace_program(move next)
+    let _ = svc.runner.compiled.insert(id.clone(), move current)
+    svc.publish_replacement(id, key, rhash, move edit)
+}
+
+
+/// `play.bindings`: inspect active actor SDK bindings in a run.
+fn EngineService.dispatch_play_bindings(svc: EngineService, sid: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let run_id = j_req_str(args, "run")?
+    let .Some(mr) = svc.runner.run_of(sid, run_id) else { return .Err(no_such_run(run_id)) }
+    let only_id = j_opt_str(args, "id")
+    let only_binding = j_opt_str(args, "binding")
+    let rows = Vec.new<str>()
+    let sdk = mr.run.state.play.sdk
+    for i in 0u64..sdk.actors.len() {
+        let a = sdk.actors[i]
+        if !a.active { continue }
+        if only_id is .Some(want) && want != a.id { continue }
+        for bi in 0u64..a.bindings.len() {
+            let b = a.bindings[bi]
+            if only_binding is .Some(wb) && wb != b.name { continue }
+            let row = empty_object()
+            set_member(mut row, "entity", text_value(a.id))
+            set_member(mut row, "binding", text_value(b.name))
+            set_member(mut row, "module", text_value(b.module))
+            set_member(mut row, "state", std.json.Value.parse(b.state_json) catch { _ => std.json.Value.Null })
+            rows.push(std.json.encode<std.json.Value>(row))
+        }
+    }
+    let page = paginate_rows(rows.view_of(), "${run_id}:bindings:${mr.version}", j_opt_str(args, "cursor"), j_opt_u64(args, "limit", 25u64)?)?
+    .Ok(with_members(page.to_json(), ",\"tick\":${mr.run.state.tick}"))
+}
+
+/// `play.why`: causal actor diagnostic with real physics line-of-sight probes (`audit.rs::play_why`).
+fn EngineService.dispatch_play_why(svc: EngineService, sid: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let run_id = j_req_str(args, "run")?
+    let actor_id = j_req_str(args, "id")?
+    let .Some(mr) = svc.runner.run_of(sid, run_id) else { return .Err(no_such_run(run_id)) }
+    let play = mr.run.state.play
+    let .Some(pose) = play.poses.get_view(actor_id) else {
+        return .Err(EngineFault.new("not_found", "unknown actor '${actor_id}' in run '${run_id}'"))
+    }
+    let at = pose.at.translation
+    let out = empty_object()
+    set_member(mut out, "run", text_value(run_id))
+    set_member(mut out, "tick", std.json.Value.from_u64(mr.run.state.tick.to_u64()))
+    set_member(mut out, "id", text_value(actor_id))
+    set_member(mut out, "translation", numbers_value([at[0u64], at[1u64], at[2u64]]))
+
+    if play.physics.pose(actor_id) is .Some(bp) {
+        set_member(mut out, "velocity", numbers_value([bp.velocity[0u64], bp.velocity[1u64], bp.velocity[2u64]]))
+        set_member(mut out, "grounded", std.json.Value.Bool { value: bp.grounded })
+        set_member(mut out, "enabled", std.json.Value.Bool { value: bp.enabled })
+    }
+
+    // Probe line-of-sight against optional `target` or `targets` using real world.Physics.query
+    let targets = Vec.new<std.json.Value>()
+    if args.get_view("target") is .Some(tv) && !tv.is_null() { targets.push(tv.to_owned()) }
+    if args.get_view("targets") is .Some(.List { items }) {
+        for i in 0u64..std.num.min(items.len(), 256u64) { targets.push(items[i].clone()) }
+    }
+    if !targets.is_empty() {
+        let los_rows = Vec.new<std.json.Value>()
+        for ti in 0u64..targets.len() {
+            let tval = targets[ti]
+            let (tpos, tlabel) = if tval is .Str { value: tid } {
+                let .Some(tp) = play.poses.get_view(tid) else {
+                    return .Err(EngineFault.new("not_found", "unknown target entity '${tid}'"))
+                }
+                (tp.at.translation, tid.clone())
+            } else if wr_vec3(tval) is .Some(pt) {
+                (pt, "point")
+            } else {
+                return .Err(EngineFault.new("invalid_request", "target must be an entity ID or [x, y, z]"))
+            }
+            let origin: [f32; 3] = [at[0u64], at[1u64] + 1.4f32, at[2u64]]
+            let dest: [f32; 3] = [tpos[0u64], tpos[1u64] + 1.0f32, tpos[2u64]]
+            let dx = dest[0u64] - origin[0u64]
+            let dy = dest[1u64] - origin[1u64]
+            let dz = dest[2u64] - origin[2u64]
+            let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+            let clear = true
+            let blocker = ""
+            if dist > 1.0e-4f32 {
+                let dir: [f32; 3] = [dx / dist, dy / dist, dz / dist]
+                let q_json = "{\"type\":\"ray\",\"origin\":[${pe_codec.fmt_f32_shortest(origin[0u64])},${pe_codec.fmt_f32_shortest(origin[1u64])},${pe_codec.fmt_f32_shortest(origin[2u64])}],\"direction\":[${pe_codec.fmt_f32_shortest(dir[0u64])},${pe_codec.fmt_f32_shortest(dir[1u64])},${pe_codec.fmt_f32_shortest(dir[2u64])}],\"distance\":${pe_codec.fmt_f32_shortest(dist)}}"
+                let issues = Vec.new<world.Issue>()
+                if parse_json_obj(q_json) is .Ok(qv) {
+                    if world.PhysicsQuery.from_json(qv, "query", mut issues) is .Some(pq) {
+                        if play.physics.query(play.terrain, pq) is .Ok(hits) {
+                            for hi in 0u64..hits.len() {
+                                let hid = hits[hi].id.clone()
+                                if hid != actor_id && hid != tlabel {
+                                    clear = false
+                                    blocker = hid
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let lrow = empty_object()
+            set_member(mut lrow, "target", text_value(tlabel))
+            set_member(mut lrow, "distance", metres(dist))
+            set_member(mut lrow, "clear", std.json.Value.Bool { value: clear })
+            set_member(mut lrow, "occludedBy", if blocker.is_empty() { std.json.Value.Null } else { text_value(blocker) })
+            los_rows.push(move lrow)
+        }
+        set_member(mut out, "sightlines", list_value(move los_rows))
+    }
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+/// `route.play`: replays a named or inline QA route on a fresh headless run.
+fn EngineService.dispatch_route_play(
+    mut svc: EngineService,
+    revision: str,
+    args: std.json.Value,
+    args_json: str,
+) -> Result<str, EngineFault> {
+    let op = "route.play"
+    let key = extract_request_key(args)?
+    let rhash = request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+
+    let p = svc.store.read_revision(revision)?
+    let .Some(route_arg) = args.get_view("route") else {
+        return .Err(EngineFault.new("invalid_request", "route must be a route ID or route object"))
+    }
+    let route_obj = if route_arg is .Str { value: rid } {
+        let .Some(raw) = p.routes.get_view(rid) else {
+            return .Err(EngineFault.new("not_found", "unknown route '${rid}'"))
+        }
+        parse_json_obj(raw.to_owned())?
+    } else if route_arg.is_object() {
+        route_arg.to_owned()
+    } else {
+        return .Err(EngineFault.new("invalid_request", "route must be a route ID or route object"))
+    }
+    let encoded = svc.play_route_revision(revision, route_obj, args)?
+    encoded = svc.store.commit_receipt(svc.actor, op, key, rhash, encoded)?
+    .Ok(encoded)
+}
+
+/// `run.subscribe`, `run.wait`, `run.cancel` (stored in `svc.evidence` metadata store for zero extra fields on `EngineService`).
+fn EngineService.dispatch_run_subscription(
+    mut svc: EngineService,
+    sid: str,
+    op: str,
+    args: std.json.Value,
+    args_json: str,
+) -> Result<str, EngineFault> {
+    if op == "run.subscribe" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let run_id = j_req_str(args, "run")?
+        let .Some(mr) = svc.runner.run_of(sid, run_id) else { return .Err(no_such_run(run_id)) }
+        let filter = match args.get_view("filter") {
+            .Some(f) if f.is_object() => f.to_owned()
+            _ => return .Err(EngineFault.new("invalid_request", "filter must be a JSON object"))
+        }
+        let after = j_opt_u64(args, "after", mr.run.events.len())?
+        let from_tick = tick_of(args, "fromTick", mr.run.state.tick)?
+        let sub_id = svc.store.mint_token("sub")
+        let rec = empty_object()
+        set_member(mut rec, "subscription", text_value(sub_id))
+        set_member(mut rec, "session", text_value(sid))
+        set_member(mut rec, "run", text_value(run_id))
+        set_member(mut rec, "filter", move filter)
+        set_member(mut rec, "after", std.json.Value.from_u64(after))
+        set_member(mut rec, "fromTick", std.json.Value.from_u64(from_tick.to_u64()))
+        set_member(mut rec, "active", std.json.Value.Bool { value: true })
+        let _ = svc.evidence.retain(mr.revision, "application/x-pe-subscription", std.bytes.of_str(std.json.encode<std.json.Value>(rec)), "{\"subscription\":\"${sub_id}\"}")
+        let out = "{\"subscription\":\"${sub_id}\",\"run\":\"${run_id}\",\"after\":${after},\"fromTick\":${from_tick},\"active\":true}"
+        out = svc.store.commit_receipt(svc.actor, op, key, rhash, out)?
+        return .Ok(out)
+    }
+    let sub_id = j_req_str(args, "subscription")?
+    // Locate subscription record in svc.evidence
+    let found_json = ""
+    for i in 0u64..svc.evidence.descriptors.len() {
+        if svc.evidence.descriptors.val_at_view(i) is .Some(desc) {
+            if desc.kind == "application/x-pe-subscription" && desc.metadata_json.contains("\"${sub_id}\"") {
+                if svc.evidence.blobs.get_view(desc.digest) is .Some(bytes) {
+                    found_json = std.text.from_utf8_lossy(bytes.view_of())
+                }
+            }
+        }
+    }
+    if found_json.is_empty() {
+        return .Err(EngineFault.new("not_found", "unknown subscription '${sub_id}'"))
+    }
+    let sub = parse_json_obj(found_json)?
+    if j_opt_str(sub, "session") != .Some(sid.clone()) {
+        return .Err(EngineFault.new("not_found", "unknown subscription '${sub_id}'"))
+    }
+    if op == "run.cancel" {
+        let key = extract_request_key(args)?
+        let rhash = request_hash(args_json)
+        if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
+        let out = "{\"subscription\":\"${sub_id}\",\"cancelled\":true}"
+        out = svc.store.commit_receipt(svc.actor, op, key, rhash, out)?
+        return .Ok(out)
+    }
+    // `run.wait`
+    let run_id = j_req_str(sub, "run")?
+    let .Some(mr) = svc.runner.run_of(sid, run_id) else { return .Err(no_such_run(run_id)) }
+    let after = j_opt_u64(args, "after", j_opt_u64(sub, "after", 0u64)?)?
+    let filter = match sub.get_view("filter") { .Some(f) => f.to_owned(), .None => empty_object() }
+    let hit = sw_check_filter(filter, mr.run, after)?
+    let out = empty_object()
+    set_member(mut out, "subscription", text_value(sub_id))
+    set_member(mut out, "run", text_value(run_id))
+    set_member(mut out, "tick", std.json.Value.from_u64(mr.run.state.tick.to_u64()))
+    set_member(mut out, "matched", std.json.Value.Bool { value: hit is .Some(_) })
+    set_member(mut out, "match", match move hit { .Some(m) => move m, .None => std.json.Value.Null })
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+test "sdk.py lifecycle: echo run.profile rows, run.reload preserve + migration_rejected, and rewind budget rollback" {
+    let echo_game_json = r##"{
+        "schema":1,"id":"echo-sdk","name":"Echo","scene":"main","seed":1,"tickLimit":3600,"rules":"game",
+        "terrain":{"form":"void","water":"dry"},"environment":{"waterY":-10},
+        "play":{
+            "physics":{"gravity":[0,0,0]},
+            "state":{"left":{},"right":{}},
+            "sdk":{
+                "version":1,
+                "components":{"Plate":{"type":"object","properties":{"player":{"type":"boolean","default":false},"copy":{"type":"boolean","default":false}}},"Memory":{"type":"object","properties":{"path":{"type":"array","maxItems":120,"items":{"type":"vec3"},"default":[]}}}},
+                "events":{"weight":{"type":"object","properties":{"player":{"type":"boolean","default":false},"copy":{"type":"boolean","default":false}}},"retrace":{"type":"array","maxItems":120,"items":{"type":"vec3"},"default":[]},"expired":{"type":"null"}},
+                "stateSchema":{"type":"object","properties":{"path":{"type":"array","maxItems":120,"items":{"type":"vec3"},"default":[]},"recording":{"type":"boolean","default":false},"previous":{"type":"ref","nullable":true},"stale":{"type":"boolean","default":false},"links":{"type":"integer","minimum":0,"default":0},"releases":{"type":"integer","minimum":0,"default":0},"x":{"type":"number","minimum":-5,"maximum":5,"default":-3},"left":{"type":"object","properties":{"player":{"type":"boolean","default":false},"copy":{"type":"boolean","default":false}}},"right":{"type":"object","properties":{"player":{"type":"boolean","default":false},"copy":{"type":"boolean","default":false}}},"open":{"type":"boolean","default":false},"ranOut":{"type":"boolean","default":false}}},
+                "behaviors":{
+                    "pads":{"script":"plate","batch":true,"read":["Plate"],"write":["Plate","Visual"],"publish":["weight"],"hooks":["onTrigger","onBatch"],"state":{"type":"object","properties":{"player":{"type":"boolean","default":false},"copy":{"type":"boolean","default":false},"dirty":{"type":"boolean","default":false}}}},
+                    "rewind":{"script":"rewind","read":["Memory"],"write":["Transform","Animation","Visual"],"subscribe":["retrace"],"publish":["expired"],"hooks":["onSpawn","onMessage","onTimer","onTick","onDestroy"],"params":{"type":"object","properties":{"hold":{"type":"integer","minimum":16,"maximum":90,"default":48}}},"state":{"type":"object","properties":{"positions":{"type":"array","maxItems":120,"items":{"type":"vec3"},"default":[]},"started":{"type":"boolean","default":false},"done":{"type":"boolean","default":false}}}}
+                }
+            }
+        }
+    }"##
+    let echo_scene_json = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,8.4,8.7]},"Camera":{"target":[0,0,-0.8],"fov":41}}},
+            {"id":"gate","name":"Gate","components":{"Transform":{"translation":[0,1.1,-2.41]},"Driver":{}}},
+            {"id":"player","name":"Player","components":{"Transform":{"translation":[-3,0.39,0]},"Driver":{},"Body":{"kind":"kinematic","terrain":false,"shape":{"type":"sphere","radius":0.27},"layer":2,"mask":4}}},
+            {"id":"left","name":"Left","components":{"Transform":{"translation":[-3,0.06,0]},"Driver":{"components":{"Plate":{}},"bindings":{"switch":{"module":"pads"}}},"Body":{"kind":"static","sensor":true,"layer":4,"mask":2,"terrain":false,"shape":{"type":"box","halfExtents":[0.41,0.52,0.47]}}}},
+            {"id":"right","name":"Right","components":{"Transform":{"translation":[3,0.06,0]},"Driver":{"components":{"Plate":{}},"bindings":{"switch":{"module":"pads"}}},"Body":{"kind":"static","sensor":true,"layer":4,"mask":2,"terrain":false,"shape":{"type":"box","halfExtents":[0.41,0.52,0.47]}}}},
+            {"id":"afterimage_0","name":"Afterimage","components":{"Transform":{"translation":[-3,0.39,0]},"Driver":{"pool":"afterimage","components":{"Memory":{}},"bindings":{"walk":{"module":"rewind","params":{"hold":48}}}},"Body":{"kind":"kinematic","terrain":false,"shape":{"type":"sphere","radius":0.27},"layer":2,"mask":4}}}
+        ]
+    }"##
+    let (echo_v1, plate, rewind_ok) = provide { std.sys.SystemFs } {
+        let main = std.sys.Fs.read_text("tests/fixtures/echo.game.venom") catch { _ => "" }
+        let pads = std.sys.Fs.read_text("tests/fixtures/echo.modules/plate.venom") catch { _ => "" }
+        let rewind = std.sys.Fs.read_text("tests/fixtures/echo.modules/rewind.venom") catch { _ => "" }
+        (move main, move pads, move rewind)
+    }
+    assert !echo_v1.is_empty() && !plate.is_empty() && !rewind_ok.is_empty()
+    let proj = Project.blank("echo-sdk", "Echo")
+    assert proj.put_record("game.json", .Some(echo_game_json.clone())) is .Ok(_)
+    assert proj.put_record("scenes/main.scene.json", .Some(echo_scene_json.clone())) is .Ok(_)
+    assert proj.put_record("scripts/game.venom", .Some(echo_v1.clone())) is .Ok(_)
+    assert proj.put_record("scripts/plate.venom", .Some(plate.clone())) is .Ok(_)
+    assert proj.put_record("scripts/rewind.venom", .Some(rewind_ok.clone())) is .Ok(_)
+
+    let svc = EngineService.local("echo-sdk", proj)
+    let .Ok(open_j) = svc.call("session.open", "{\"requestKey\":\"open\"}") else { assert false; return }
+    let .Ok(open_v) = parse_json_obj(open_j) else { assert false; return }
+    let sid = j_opt_str(open_v, "session") ?? ""
+    let base_rev = j_opt_str(open_v, "revision") ?? ""
+
+    // 1. Start run -> send sdk.py nested command inputs -> step 88 ticks
+    let .Ok(st_j) = svc.call("run.start", "{\"session\":\"${sid}\",\"revision\":\"${base_rev}\",\"seat\":0,\"requestKey\":\"rs\"}") else { assert false; return }
+    let .Ok(st_v) = parse_json_obj(st_j) else { assert false; return }
+    let rid = j_opt_str(st_v, "run") ?? ""
+    assert svc.call("run.input", "{\"session\":\"${sid}\",\"run\":\"${rid}\",\"expectedTick\":0,\"command\":{\"id\":\"move1\",\"tick\":1,\"action\":\"input\",\"input\":{\"record\":1,\"moveX\":1}},\"requestKey\":\"i1\"}") is .Ok(_)
+    assert svc.call("run.input", "{\"session\":\"${sid}\",\"run\":\"${rid}\",\"expectedTick\":0,\"command\":{\"id\":\"move61\",\"tick\":61,\"action\":\"input\",\"input\":{}},\"requestKey\":\"i2\"}") is .Ok(_)
+    let .Ok(s88_j) = svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${rid}\",\"expectedTick\":0,\"ticks\":88,\"requestKey\":\"s88\"}") else { assert false; return }
+    assert s88_j.contains("\"tick\":88,") && s88_j.contains("\"error\":null")
+    let .Ok(s88_v) = parse_json_obj(s88_j) else { assert false; return }
+    let mid_digest = j_opt_str(s88_v, "digest") ?? ""
+
+    // 2. play.bindings lists active rewind & run.profile emits `rows` with rewind invocations > 0 and matching digest
+    let .Ok(bind_j) = svc.call("play.bindings", "{\"session\":\"${sid}\",\"run\":\"${rid}\"}") else { assert false; return }
+    assert bind_j.contains("\"rewind\"")
+    let .Ok(prof_j) = svc.call("run.profile", "{\"session\":\"${sid}\",\"run\":\"${rid}\"}") else { assert false; return }
+    let .Ok(prof_v) = parse_json_obj(prof_j) else { assert false; return }
+    std.test.assert_eq("profile digest == mid", j_opt_str(prof_v, "digest") ?? "", mid_digest)
+    let saw_rewind_row = false
+    if prof_v.get_view("rows") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if j_opt_str(items[i], "module") == .Some("rewind") {
+                if items[i].get_view("invocations") is .Some(iv) && (iv.as_u64() ?? 0u64) > 0u64 {
+                    saw_rewind_row = true
+                }
+            }
+        }
+    }
+    assert saw_rewind_row
+
+    // 3. Snapshot at 88, finish v1 (`links >= 7`), verify events (`message.sent` retrace, `timer.cancelled`, `audio`, `entity.spawn`), restore to 88
+    let .Ok(sn_j) = svc.call("run.snapshot", "{\"session\":\"${sid}\",\"run\":\"${rid}\",\"name\":\"moving\",\"expectedTick\":88,\"requestKey\":\"sn\"}") else { assert false; return }
+    let .Ok(sn_v) = parse_json_obj(sn_j) else { assert false; return }
+    let snap_id = j_opt_str(sn_v, "snapshot") ?? ""
+    let .Ok(fin_j) = svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${rid}\",\"expectedTick\":88,\"ticks\":72,\"requestKey\":\"fin\"}") else { assert false; return }
+    let .Ok(fin_v) = parse_json_obj(fin_j) else { assert false; return }
+    let v1_end = match fin_v.get_view("tick") { .Some(tv) => tv.as_u64() ?? 0u64, .None => 0u64 }
+    assert v1_end > 88u64 && v1_end < 160u64
+    let .Ok(ev_j) = svc.call("run.events", "{\"session\":\"${sid}\",\"run\":\"${rid}\",\"limit\":256}") else { assert false; return }
+    assert ev_j.contains("\"message.sent\"") && ev_j.contains("retrace") && ev_j.contains("/walk")
+    assert ev_j.contains("\"timer.cancelled\"") && ev_j.contains("\"audio\"") && ev_j.contains("\"entity.spawn\"")
+    let .Ok(rest_j) = svc.call("run.restore", "{\"session\":\"${sid}\",\"run\":\"${rid}\",\"expectedTick\":${v1_end},\"snapshot\":\"${snap_id}\",\"requestKey\":\"rest\"}") else { assert false; return }
+    assert rest_j.contains(mid_digest)
+
+    // 4. Compatible reload (`s.links >= 16u64`) preserves digest, emits `patches`, and finishes at v1_end + 9!
+    let echo_v2 = echo_v1.replace("s.links >= 7u64", "s.links >= 16u64")
+    let .Ok(p2_j) = svc.call("scene.patch", "{\"session\":\"${sid}\",\"base\":\"${base_rev}\",\"ops\":[{\"op\":\"script.set\",\"id\":\"game\",\"source\":${std.json.Value.encode(text_value(echo_v2))}}],\"requestKey\":\"p2\"}") else { assert false; return }
+    let .Ok(p2_v) = parse_json_obj(p2_j) else { assert false; return }
+    let rev2 = j_opt_str(p2_v, "revision") ?? ""
+    let .Ok(up_j) = svc.call("run.reload", "{\"session\":\"${sid}\",\"run\":\"${rid}\",\"revision\":\"${rev2}\",\"expectedTick\":88,\"requestKey\":\"up2\"}") else { assert false; return }
+    let .Ok(up_v) = parse_json_obj(up_j) else { assert false; return }
+    std.test.assert_eq("reload digest preserved", j_opt_str(up_v, "digest") ?? "", mid_digest)
+    assert up_j.contains("\"patches\":[{")
+
+    // 5. Invalid migration (`{"path":17}`) rejected with `migration_rejected` mentioning `path`, recording unchanged!
+    let bad_mig = r##"@deterministic
+pub fn migrate(_state: str, _from: u32) -> Result<str, str> {
+    .Ok("{\"path\":17}")
+}
+"##
+    let bad_src = "${bad_mig}${echo_v2}"
+    let .Ok(p3_j) = svc.call("scene.patch", "{\"session\":\"${sid}\",\"base\":\"${rev2}\",\"ops\":[{\"op\":\"script.set\",\"id\":\"game\",\"source\":${std.json.Value.encode(text_value(bad_src))}}],\"requestKey\":\"p3\"}") else { assert false; return }
+    let .Ok(p3_v) = parse_json_obj(p3_j) else { assert false; return }
+    let rev_bad = j_opt_str(p3_v, "revision") ?? ""
+    let .Ok(rec_before) = svc.call("run.recording", "{\"session\":\"${sid}\",\"run\":\"${rid}\"}") else { assert false; return }
+    match svc.call("run.reload", "{\"session\":\"${sid}\",\"run\":\"${rid}\",\"revision\":\"${rev_bad}\",\"expectedTick\":88,\"requestKey\":\"upbad\"}") {
+        .Err(f) => {
+            assert f.code == "migration_rejected" && f.message.contains("path")
+        }
+        .Ok(_) => { assert false; return }
+    }
+    let .Ok(rec_after) = svc.call("run.recording", "{\"session\":\"${sid}\",\"run\":\"${rid}\"}") else { assert false; return }
+    std.test.assert_eq("recording unchanged after rejected migration", rec_after, rec_before)
+
+    // Stepping after compatible reload finishes at v1_end + 9!
+    let .Ok(late_j) = svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${rid}\",\"expectedTick\":88,\"ticks\":100,\"requestKey\":\"late\"}") else { assert false; return }
+    let .Ok(late_v) = parse_json_obj(late_j) else { assert false; return }
+    let v2_end = match late_v.get_view("tick") { .Some(tv) => tv.as_u64() ?? 0u64, .None => 0u64 }
+    std.test.assert_eq("v2 finishes +9 ticks later", v2_end, v1_end + 9u64)
+
+    // 6. Behavior budget fault (`budget: 3000`, 50,000-iter loop at tick 85) rolls back cleanly to tick 84!
+    let fault_rewind = rewind_ok.replace("    let schedule_dissolve = false", r##"    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    if tick == 85u64 {
+        let total = 0u64
+        for i in 0u64..50000u64 {
+            total += i
+        }
+        let _ = total
+    }
+    let schedule_dissolve = false"##)
+    assert fault_rewind != rewind_ok
+    let game_budget = echo_game_json.replace("\"script\":\"rewind\",", "\"script\":\"rewind\",\"budget\":3000,")
+    let proj_b = Project.blank("echo-budget", "EchoBudget")
+    assert proj_b.put_record("game.json", .Some(game_budget)) is .Ok(_)
+    assert proj_b.put_record("scenes/main.scene.json", .Some(echo_scene_json)) is .Ok(_)
+    assert proj_b.put_record("scripts/game.venom", .Some(echo_v2)) is .Ok(_)
+    assert proj_b.put_record("scripts/plate.venom", .Some(plate.clone())) is .Ok(_)
+    assert proj_b.put_record("scripts/rewind.venom", .Some(fault_rewind)) is .Ok(_)
+    let svcb = EngineService.local("echo-budget", proj_b)
+    let .Ok(ob_j) = svcb.call("session.open", "{\"requestKey\":\"ob\"}") else { assert false; return }
+    let .Ok(ob_v) = parse_json_obj(ob_j) else { assert false; return }
+    let sidb = j_opt_str(ob_v, "session") ?? ""
+    let revb = j_opt_str(ob_v, "revision") ?? ""
+    let .Ok(sb_j) = svcb.call("run.start", "{\"session\":\"${sidb}\",\"revision\":\"${revb}\",\"seat\":0,\"requestKey\":\"sb\"}") else { assert false; return }
+    let .Ok(sb_v) = parse_json_obj(sb_j) else { assert false; return }
+    let lab = j_opt_str(sb_v, "run") ?? ""
+    assert svcb.call("run.input", "{\"session\":\"${sidb}\",\"run\":\"${lab}\",\"expectedTick\":0,\"command\":{\"id\":\"m1\",\"tick\":1,\"action\":\"input\",\"input\":{\"record\":1,\"moveX\":1}},\"requestKey\":\"bi1\"}") is .Ok(_)
+    assert svcb.call("run.input", "{\"session\":\"${sidb}\",\"run\":\"${lab}\",\"expectedTick\":0,\"command\":{\"id\":\"m61\",\"tick\":61,\"action\":\"input\",\"input\":{}},\"requestKey\":\"bi2\"}") is .Ok(_)
+    let .Ok(ok84_j) = svcb.call("run.step", "{\"session\":\"${sidb}\",\"run\":\"${lab}\",\"expectedTick\":0,\"ticks\":84,\"requestKey\":\"b84\"}") else { assert false; return }
+    let .Ok(ok84_v) = parse_json_obj(ok84_j) else { assert false; return }
+    assert ok84_j.contains("\"tick\":84,") && ok84_j.contains("\"error\":null")
+    let dig84 = j_opt_str(ok84_v, "digest") ?? ""
+    let .Ok(ev84) = svcb.call("run.events", "{\"session\":\"${sidb}\",\"run\":\"${lab}\",\"limit\":256}") else { assert false; return }
+    let .Ok(ev84_v) = parse_json_obj(ev84) else { assert false; return }
+    let .Ok(rec84) = svcb.call("run.recording", "{\"session\":\"${sidb}\",\"run\":\"${lab}\"}") else { assert false; return }
+
+    let .Ok(fail85_j) = svcb.call("run.step", "{\"session\":\"${sidb}\",\"run\":\"${lab}\",\"expectedTick\":84,\"ticks\":2,\"requestKey\":\"b85\"}") else { assert false; return }
+    let .Ok(fail85_v) = parse_json_obj(fail85_j) else { assert false; return }
+    assert fail85_j.contains("\"tick\":84,")
+    assert !(j_opt_str(fail85_v, "error") is .None)
+    std.test.assert_eq("rolled back digest == tick 84", j_opt_str(fail85_v, "digest") ?? "", dig84)
+    let .Ok(ev85) = svcb.call("run.events", "{\"session\":\"${sidb}\",\"run\":\"${lab}\",\"limit\":256}") else { assert false; return }
+    let .Ok(ev85_v) = parse_json_obj(ev85) else { assert false; return }
+    let .Ok(rec85) = svcb.call("run.recording", "{\"session\":\"${sidb}\",\"run\":\"${lab}\"}") else { assert false; return }
+    std.test.assert_eq("event rows unchanged after tick 85 fault", j_field_json(ev85_v, "rows") ?? "", j_field_json(ev84_v, "rows") ?? "")
+    std.test.assert_eq("recording unchanged after tick 85 fault", rec85, rec84)
+}

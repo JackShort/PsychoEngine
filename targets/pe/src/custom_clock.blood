@@ -1,0 +1,174 @@
+/// Link the optional monotonic profile clock into a custom player without
+/// depending on Python or adding imports to freestanding Wasm. Keep the same
+/// ABI and leaf recognition as scripts/wasm_profile.py for the stock player.
+/// No guest code is processed here.
+namespace pe
+
+priv const CLOCK_EXPORT: str = "pe_profile_clock"
+priv const CLOCK_TAG: u64 = 0x50455f434c4f434bu64
+
+priv fn wasm_leb(mut dst: Vec<u8>, value: u64, signed: bool) {
+    let rest = value
+    let limit = if signed { 64u64 } else { 128u64 }
+    while rest >= limit {
+        dst.push((128u64 | (rest & 127u64)).to_u8())
+        rest = rest >> 7u64
+    }
+    dst.push(rest.to_u8())
+}
+
+priv fn wasm_block(mut dst: Vec<u8>, data: [u8]) {
+    wasm_leb(mut dst,data.len(),false)
+    dst.push_bytes(data)
+}
+
+priv struct WasmClockLocation {
+    index: u64
+    target: u64
+    first: u64
+    last: u64
+}
+
+/// Release builds fold the freestanding zero clock. Unoptimized builds
+/// retain a direct call followed by the tag XOR. The caller that unmasks
+/// the marker must not itself be rewritten.
+priv fn find_clock_location(code: [u8]) -> Result<WasmClockLocation,str> {
+    let (count,at) = read_uleb128(code,0u64)?
+    let exact = Vec.new<WasmClockLocation>()
+    let direct = Vec.new<WasmClockLocation>()
+    for i in 0u64..count {
+        let (len,begin) = read_uleb128(code,at)?
+        if len>code.len()-begin { return .Err("truncated Wasm function") }
+        let last = begin+len
+        let first = at
+        at = last
+        if len<4u64 || len>32u64 || code[begin]!=0u8 || code[last-1u64]!=11u8 { continue }
+        let literal = code[begin+1u64]==0x42u8
+        if !literal && code[begin+1u64]!=0x10u8 { continue }
+        let target = 0u64
+        let pos = begin+1u64
+        if !literal {
+            let (dest,end) = read_uleb128(code,pos+1u64)?
+            target = dest
+            pos = end
+            if pos>=last || code[pos]!=0x42u8 { continue }
+        }
+        let (tag,end) = read_uleb128(code,pos+1u64)?
+        if tag!=CLOCK_TAG { continue }
+        if literal && end+1u64==last {
+            exact.push(WasmClockLocation { index:i,target,first,last })
+        } else if !literal && end+2u64==last && code[end]==0x85u8 {
+            direct.push(WasmClockLocation { index:i,target,first,last })
+        }
+    }
+    if at!=code.len() { return .Err("unexpected trailing code in player") }
+    if exact.is_empty() {
+        for i in 0u64..direct.len() {
+            let caller = false
+            for j in 0u64..direct.len() {
+                if direct[i].target==direct[j].index { caller=true; break }
+            }
+            if !caller {
+                exact.push(WasmClockLocation {
+                    index:direct[i].index, target:direct[i].target, first:direct[i].first,last:direct[i].last
+                })
+            }
+        }
+    }
+    if exact.len()!=1u64 { return .Err("expected one player profiling clock, found ${exact.len()}") }
+    match try exact.pop() { .Ok(loc) => .Ok(move loc), .Err(_) => .Err("missing clock leaf") }
+}
+
+priv fn clock_code(type_id: u64, table: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(40u64)
+    // No locals. Slot 0 defaults to null, so no bound clock yields zero.
+    out.push_bytes([0u8,0x41u8,0u8,0x25u8])
+    wasm_leb(mut out,table,false)
+    out.push_bytes([0xd1u8,0x04u8,0x7eu8,0x42u8,0u8,0x05u8,0x41u8,0u8,0x11u8])
+    wasm_leb(mut out,type_id,false)
+    wasm_leb(mut out,table,false)
+    out.push_bytes([0x0bu8,0x42u8])
+    wasm_leb(mut out,CLOCK_TAG,true)
+    out.push_bytes([0x85u8,0x0bu8])
+    out
+}
+
+priv fn link_player_clock(wasm: [u8]) -> Result<Vec<u8>,str> {
+    if inspect_wasm_imports(wasm)? != 0u64 && engine.threaded_player_pages(wasm) is .None {
+        return .Err("profiling requires no host imports except an optional shared memory")
+    }
+    if inspect_wasm_exports(wasm)?.contains(CLOCK_EXPORT) { return .Err("duplicate profile clock") }
+    let at = 8u64
+    let table = 0u64
+    let has_table = false
+    let types_start = 0u64
+    let types_end = 0u64
+    let saw_code = false
+    let saw_exports = false
+    while at<wasm.len() {
+        let kind = wasm[at]
+        let (len,begin) = read_uleb128(wasm,at+1u64)?
+        if len>wasm.len()-begin { return .Err("truncated player section") }
+        at = begin+len
+        if kind==3u8 { types_start=begin; types_end=at }
+        if kind==4u8 {
+            let (n,_) = read_uleb128(wasm[begin..at],0u64)?
+            if n>=4294967295u64 { return .Err("too many tables in player") }
+            table = n
+            has_table = true
+        }
+        if kind==7u8 { saw_exports=true }
+        if kind==10u8 { saw_code=true }
+    }
+    if types_end==0u64 || !saw_exports || !saw_code { return .Err("incomplete player module") }
+    let out = Vec.with_capacity<u8>(wasm.len()+96u64)
+    out.push_bytes(wasm[0u64..8u64])
+    at = 8u64
+    while at<wasm.len() {
+        let kind = wasm[at]
+        let (len,begin) = read_uleb128(wasm,at+1u64)?
+        at = begin+len
+        let body = wasm[begin..at]
+        out.push(kind)
+        if kind==4u8 || kind==7u8 {
+            let (n,tail) = read_uleb128(body,0u64)?
+            if n>=4294967295u64 { return .Err("too many player declarations") }
+            let list = Vec.with_capacity<u8>(len+32u64)
+            wasm_leb(mut list,n+1u64,false)
+            list.push_bytes(body[tail..body.len()])
+            if kind==4u8 {
+                list.push_bytes([0x70u8,1u8,1u8,1u8])
+            } else {
+                let name: [u8] = CLOCK_EXPORT
+                wasm_block(mut list,name)
+                list.push(1u8)
+                wasm_leb(mut list,table,false)
+            }
+            wasm_block(mut out,list.view_of())
+        } else if kind==10u8 {
+            let leaf = find_clock_location(body)?
+            let types = wasm[types_start..types_end]
+            let (count,pos) = read_uleb128(types,0u64)?
+            if leaf.index>=count { return .Err("missing type for profiling clock") }
+            let type_id = 0u64
+            for _ in 0u64..(leaf.index+1u64) {
+                let (id,next) = read_uleb128(types,pos)?
+                pos=next
+                type_id=id
+            }
+            let code = clock_code(type_id,table)
+            let replacement = Vec.with_capacity<u8>(code.len()+8u64)
+            wasm_block(mut replacement,code.view_of())
+            wasm_leb(mut out,body.len()-(leaf.last-leaf.first)+replacement.len(),false)
+            out.push_bytes(body[0u64..leaf.first])
+            out.push_bytes(replacement.view_of())
+            out.push_bytes(body[leaf.last..body.len()])
+        } else {
+            wasm_block(mut out,body)
+            if kind==3u8 && !has_table {
+                out.push_bytes([4u8,5u8,1u8,0x70u8,1u8,1u8,1u8])
+            }
+        }
+    }
+    .Ok(move out)
+}

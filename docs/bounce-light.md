@@ -1,10 +1,10 @@
 # Bounce light
 
-Light that has bounced at least once comes from a field of probes around the camera's focus. Each probe keeps the light arriving from every direction as first-order harmonics with one more number for light from the horizon, and the mean distance to what surrounds it along six directions. A compute pass traces rays from the probes against the [scene's boxes and meshes](mesh-tracing.md#indirect-light). Surfaces, glossy reflections and air read the field.
+Light that has bounced at least once comes from a field of probes centered on a point in the scene. Each probe keeps the light arriving from every direction as first-order harmonics with one more number for light from the horizon, and the mean distance to what surrounds it along six directions. A compute pass traces rays from the probes against the [scene's boxes and meshes](mesh-tracing.md#indirect-light). Surfaces, glossy reflections and air read the field.
 
 ## The grids
 
-Three grids share one buffer. All of them follow the focus, the point the camera looks at, on all three axes.
+Three grids share one buffer. By default all three follow the point the camera looks at on all three axes. Set the camera's optional `probeTarget` to a world position `[x, y, z]` to center the bounce grids independently. For example, an aerial camera can keep its aim high while following a street where the light lands. Keep this point moving smoothly so grid cells can reuse their history. Direct lighting, reflection capture priority and camera aim still follow the original view. Omit `probeTarget` to restore the default.
 
 | | Fine | Coarse | Wide |
 | --- | --- | --- | --- |
@@ -84,6 +84,8 @@ Boxes that a page passes to `draw` count like any other box. They used to restar
 Large objects wake a wide area. When more than eight such areas come up in one grid and frame, one region around them all wakes instead, so that a crowd of cars costs the processor little. With 100 cars moving within 15 metres the update of the light takes about 0.3 ms.
 
 ### The most rays in a frame
+
+A sudden bright flash or cutoff moves the closest probes up the queue for six updates. This covers the eight corners of the cell containing the light and the four probes immediately beneath it in each of the two local grids. The priority fades with each update so the field follows the light back down. Small changes in brightness or position still wake nearby probes. They receive normal priority. Newly visible cells retain their head start and waiting probes continue to gain priority.
 
 A frame traces at most 27,492 rays on Standard and 5,958 on Compact, whatever changes. That is what the earlier grids traced in every frame. When more probes are due, they queue. Those that have just entered a grid go first, since they hold no light at all. Then the nearest go first, counted in cells of their own grid, and every frame of waiting moves a probe one cell ahead. So a change arrives a few frames later in place of a longer frame, and no probe waits for ever. Rays beyond the usual number, for new probes and those near lamps, come out of what is left.
 

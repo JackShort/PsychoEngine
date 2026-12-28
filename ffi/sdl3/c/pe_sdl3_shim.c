@@ -30,6 +30,16 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__APPLE__)
+#include <dlfcn.h>
+#include <unistd.h>
+#endif
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <errno.h>
+#include <poll.h>
+#endif
 
 #define PE_SDL_MAX_WINDOWS 8u
 #define PE_SDL_MAX_PADS    16u
@@ -117,6 +127,24 @@ static PeWinSlot *win_slot(uint64_t win_id) {
     return s->in_use && s->win ? s : NULL;
 }
 
+SDL_Window *pe_sdl_raw_window(uint64_t win_id) {
+    PeWinSlot *s = win_slot(win_id);
+    return s ? s->win : NULL;
+}
+
+uint32_t pe_sdl_raw_window_mode(uint64_t win_id) {
+    PeWinSlot *s = win_slot(win_id);
+    return s ? s->mode : PE_SDL_MODE_WINDOWED;
+}
+
+#if defined(__APPLE__)
+int32_t pe_sdl_mac_outer_frame(uint64_t win_id, PeSdlOuterFrame *out);
+int32_t pe_sdl_mac_set_outer_placement(
+    uint64_t win_id, uint32_t has_pos, int32_t corner_x, int32_t corner_y,
+    uint32_t logical_w, uint32_t logical_h, uint32_t maximized
+);
+#endif
+
 static PeAudioSlot *audio_slot(uint64_t handle) {
     if (handle == 0u || handle > PE_SDL_MAX_AUDIO) return NULL;
     PeAudioSlot *s = &g_audio[handle - 1u];
@@ -125,6 +153,58 @@ static PeAudioSlot *audio_slot(uint64_t handle) {
 
 int32_t pe_sdl_version(void) {
     return (int32_t)SDL_GetVersion();
+}
+
+/* A blocked read on a development pipe cannot be joined at shutdown.
+ * Check for input in bounded intervals. The game still owns all reads,
+ * buffering and JSON decoding. A regular file may be read through EOF. */
+int32_t pe_sdl_editor_wait_stdin(void) {
+#if defined(_WIN32)
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    if (!in || in == INVALID_HANDLE_VALUE) return -1;
+    const DWORD kind = GetFileType(in);
+    if (kind == FILE_TYPE_PIPE) {
+        DWORD bytes = 0;
+        if (!PeekNamedPipe(in, NULL, 0, NULL, &bytes, NULL)) return -1;
+        if (bytes != 0) return 1;
+        Sleep(10);
+        return 0;
+    }
+    if (kind == FILE_TYPE_CHAR) {
+        DWORD mode = 0;
+        if (!GetConsoleMode(in, &mode)) return -1;
+        DWORD available = 0;
+        if (!GetNumberOfConsoleInputEvents(in, &available)) return -1;
+        if (!available) { Sleep(10); return 0; }
+        /* A pasted request can put Enter well beyond the first 256 events.
+         * Peek the entire queue without consuming events owned by ReadFile. */
+        INPUT_RECORD local[256];
+        if (available > SIZE_MAX / sizeof(INPUT_RECORD)) return -1;
+        INPUT_RECORD *records = available <= 256 ? local : malloc((size_t)available * sizeof(*records));
+        if (!records) return -1;
+        DWORD n = 0;
+        int ready = PeekConsoleInputW(in, records, available, &n) ? 0 : -1;
+        for (DWORD i = 0; i < n; ++i) {
+            if (records[i].EventType != KEY_EVENT) continue;
+            const KEY_EVENT_RECORD key = records[i].Event.KeyEvent;
+            if (key.bKeyDown && (!(mode & ENABLE_LINE_INPUT) || key.wVirtualKeyCode == VK_RETURN)) {
+                ready = 1;
+                break;
+            }
+        }
+        if (records != local) free(records);
+        if (ready != 0) return ready;
+        Sleep(10);
+        return 0;
+    }
+    return kind == FILE_TYPE_DISK ? 1 : -1;
+#else
+    struct pollfd in = { .fd = 0, .events = POLLIN };
+    const int ready = poll(&in, 1, 25);
+    if (ready < 0) return errno == EINTR ? 0 : -1;
+    if (ready == 0) return 0;
+    return (in.revents & (POLLIN | POLLHUP)) ? 1 : -1;
+#endif
 }
 
 uint32_t pe_sdl_was_initialized(void) {
@@ -192,6 +272,12 @@ void pe_sdl_layout_report(PeSdlLayoutReport *out) {
     out->rumble_align    = (uint32_t)_Alignof(PeSdlRumbleCap);
     out->audio_size      = (uint32_t)sizeof(PeSdlAudioStats);
     out->audio_align     = (uint32_t)_Alignof(PeSdlAudioStats);
+    out->monitor_size    = (uint32_t)sizeof(PeSdlMonitorInfo);
+    out->monitor_align   = (uint32_t)_Alignof(PeSdlMonitorInfo);
+    out->outer_size      = (uint32_t)sizeof(PeSdlOuterFrame);
+    out->outer_align     = (uint32_t)_Alignof(PeSdlOuterFrame);
+    out->a11y_size       = (uint32_t)sizeof(PeSdlA11yNode);
+    out->a11y_align      = (uint32_t)_Alignof(PeSdlA11yNode);
 }
 
 /* A size in the pixels of a page becomes one in the coordinates of windows, which are real pixels on
@@ -519,6 +605,179 @@ void pe_sdl_window_minimize(uint64_t win_id) {
     PeWinSlot *s = win_slot(win_id);
     if (s) SDL_MinimizeWindow(s->win);
 }
+
+void pe_sdl_window_focus(uint64_t win_id) {
+    PeWinSlot *s = win_slot(win_id);
+    if (!s) return;
+    SDL_RestoreWindow(s->win);
+    SDL_RaiseWindow(s->win);
+}
+
+static SDL_DisplayID monitor_id_at(uint32_t index, uint32_t *out_count) {
+    int n = 0;
+    SDL_DisplayID *ids = SDL_GetDisplays(&n);
+    if (!ids || n <= 0) {
+        if (ids) SDL_free(ids);
+        if (out_count) *out_count = 0u;
+        return 0u;
+    }
+    SDL_DisplayID primary = SDL_GetPrimaryDisplay();
+    SDL_DisplayID ordered[32];
+    uint32_t count = 0u;
+    if (primary != 0u) {
+        for (int i = 0; i < n && count < 32u; i++) {
+            if (ids[i] == primary) { ordered[count++] = ids[i]; break; }
+        }
+    }
+    for (int i = 0; i < n && count < 32u; i++) {
+        if (ids[i] != primary) ordered[count++] = ids[i];
+    }
+    SDL_free(ids);
+    if (out_count) *out_count = count;
+    return index < count ? ordered[index] : 0u;
+}
+
+uint32_t pe_sdl_monitor_count(void) {
+    if (pe_sdl_was_initialized() == 0u) return 0u;
+    uint32_t count = 0u;
+    (void)monitor_id_at(0u, &count);
+    return count;
+}
+
+int32_t pe_sdl_monitor_info(uint32_t index, PeSdlMonitorInfo *out) {
+    if (!out || pe_sdl_was_initialized() == 0u) return -1;
+    memset(out, 0, sizeof(*out));
+    uint32_t count = 0u;
+    SDL_DisplayID id = monitor_id_at(index, &count);
+    if (id == 0u) return -1;
+    SDL_Rect bounds = { 0, 0, 0, 0 };
+    SDL_Rect usable = { 0, 0, 0, 0 };
+    if (!SDL_GetDisplayBounds(id, &bounds)) return -2;
+    if (!SDL_GetDisplayUsableBounds(id, &usable)) usable = bounds;
+
+    float content_scale = SDL_GetDisplayContentScale(id);
+    if (content_scale < 0.25f) content_scale = 1.0f;
+    const SDL_DisplayMode *dm = SDL_GetDesktopDisplayMode(id);
+    float backing = (dm && dm->pixel_density >= 0.25f) ? dm->pixel_density : content_scale;
+
+#if defined(__APPLE__)
+    /* On macOS SDL display bounds & usable bounds are in logical points, corner is logical points. */
+    out->corner_x      = bounds.x;
+    out->corner_y      = bounds.y;
+    out->free_x        = (double)(usable.x - bounds.x);
+    out->free_y        = (double)(usable.y - bounds.y);
+    out->free_w        = (double)usable.w;
+    out->free_h        = (double)usable.h;
+    out->scale         = 1.0f;
+    out->backing_scale = backing;
+#else
+    double sc = (double)content_scale;
+    out->corner_x      = bounds.x;
+    out->corner_y      = bounds.y;
+    out->free_x        = (double)(usable.x - bounds.x) / sc;
+    out->free_y        = (double)(usable.y - bounds.y) / sc;
+    out->free_w        = (double)usable.w / sc;
+    out->free_h        = (double)usable.h / sc;
+    out->scale         = content_scale;
+    out->backing_scale = backing;
+#endif
+    out->is_primary = (id == SDL_GetPrimaryDisplay()) ? 1u : 0u;
+    const char *name = SDL_GetDisplayName(id);
+    if (name) {
+        size_t nlen = strlen(name);
+        if (nlen > sizeof(out->name)) nlen = sizeof(out->name);
+        memcpy(out->name, name, nlen);
+        out->name_len = (uint32_t)nlen;
+    }
+    return 0;
+}
+
+int32_t pe_sdl_window_outer_frame(uint64_t win_id, PeSdlOuterFrame *out) {
+#if defined(__APPLE__)
+    return pe_sdl_mac_outer_frame(win_id, out);
+#else
+    PeWinSlot *s = win_slot(win_id);
+    if (!s || !out) return -1;
+    memset(out, 0, sizeof(*out));
+    int px = 0, py = 0, pw = 0, ph = 0, b_top = 0, b_left = 0, b_bot = 0, b_right = 0;
+    SDL_GetWindowPosition(s->win, &px, &py);
+    SDL_GetWindowSizeInPixels(s->win, &pw, &ph);
+    SDL_GetWindowBordersSize(s->win, &b_top, &b_left, &b_bot, &b_right);
+    float scale = SDL_GetWindowDisplayScale(s->win);
+    if (scale < 0.25f) scale = 1.0f;
+    out->x         = px - b_left;
+    out->y         = py - b_top;
+    out->content_w = pw > 0 ? (uint32_t)pw : 0u;
+    out->content_h = ph > 0 ? (uint32_t)ph : 0u;
+    out->scale     = scale;
+    SDL_WindowFlags wf = SDL_GetWindowFlags(s->win);
+    out->maximized = (s->mode == PE_SDL_MODE_WINDOWED && (wf & SDL_WINDOW_MAXIMIZED) != 0u) ? 1u : 0u;
+    SDL_DisplayID disp = SDL_GetDisplayForWindow(s->win);
+    if (disp != 0u) {
+        SDL_Rect bounds;
+        if (SDL_GetDisplayBounds(disp, &bounds)) {
+            out->monitor_x = bounds.x;
+            out->monitor_y = bounds.y;
+        }
+        const char *name = SDL_GetDisplayName(disp);
+        if (name) {
+            size_t nlen = strlen(name);
+            if (nlen > sizeof(out->monitor)) nlen = sizeof(out->monitor);
+            memcpy(out->monitor, name, nlen);
+            out->monitor_len = (uint32_t)nlen;
+        }
+    }
+    return 0;
+#endif
+}
+
+int32_t pe_sdl_window_set_outer_placement(
+    uint64_t win_id,
+    uint32_t has_pos,
+    int32_t corner_x,
+    int32_t corner_y,
+    uint32_t logical_w,
+    uint32_t logical_h,
+    uint32_t maximized
+) {
+#if defined(__APPLE__)
+    return pe_sdl_mac_set_outer_placement(win_id, has_pos, corner_x, corner_y, logical_w, logical_h, maximized);
+#else
+    PeWinSlot *s = win_slot(win_id);
+    if (!s) return -1;
+    float scale = SDL_GetWindowDisplayScale(s->win);
+    if (scale < 0.25f) scale = 1.0f;
+    int w = (int)((float)logical_w * scale + 0.5f);
+    int h = (int)((float)logical_h * scale + 0.5f);
+    if (w < 64) w = 64;
+    if (h < 48) h = 48;
+    SDL_SetWindowSize(s->win, w, h);
+    if (has_pos != 0u) {
+        int b_top = 0, b_left = 0, b_bot = 0, b_right = 0;
+        SDL_GetWindowBordersSize(s->win, &b_top, &b_left, &b_bot, &b_right);
+        SDL_SetWindowPosition(s->win, corner_x + b_left, corner_y + b_top);
+    }
+    if (maximized != 0u) SDL_MaximizeWindow(s->win);
+    SDL_SyncWindow(s->win);
+    return 0;
+#endif
+}
+
+#if !defined(__APPLE__)
+void pe_sdl_mac_listen(uint64_t win_id) { (void)win_id; }
+uint32_t pe_sdl_poll_mac_quit(void) { return 0u; }
+uint32_t pe_sdl_poll_sleep(void) { return 0u; }
+int32_t pe_sdl_awake_touch(void) {
+#if defined(_WIN32)
+    return 0;
+#else
+    return -1;
+#endif
+}
+void pe_sdl_a11y_attach(uint64_t win_id) { (void)win_id; }
+void pe_sdl_a11y_set_nodes(const PeSdlA11yNode *nodes, size_t count) { (void)nodes; (void)count; }
+uint64_t pe_sdl_a11y_take_press(uint8_t *out, size_t out_cap) { (void)out; (void)out_cap; return 0u; }
+#endif
 
 static uint32_t pack_mods(SDL_Keymod m) {
     uint32_t out = 0u;
@@ -877,12 +1136,27 @@ int32_t pe_sdl_rumble_gamepad(uint32_t instance_id, uint16_t low_freq, uint16_t 
     return -1;
 }
 
+#if defined(__APPLE__)
+/* Newer Apple releases can expose classes solely through the shared cache.
+ * Observe loaded classes without forcing either framework into the process. */
+static uint32_t pe_framework_available(const char *framework, const char *class_name) {
+    if (access(framework, F_OK) == 0) return 1u;
+    typedef void *(*PeLookupClass)(const char *);
+    PeLookupClass lookup = (PeLookupClass)dlsym(RTLD_DEFAULT, "objc_lookUpClass");
+    return lookup && lookup(class_name) != NULL;
+}
+#endif
+
 void pe_sdl_rumble_capability(PeSdlRumbleCap *out) {
     if (!out) return;
 #if defined(__APPLE__)
-    out->driver_supported        = 1u; /* SDL3 uses Apple GameController + CoreHaptics */
-    out->game_controller_present = 1u;
-    out->core_haptics_present    = 1u;
+    /* SDL3 can drive supported HID devices directly. Test each connected
+     * controller separately via SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN. */
+    out->driver_supported        = 1u;
+    out->game_controller_present = pe_framework_available(
+        "/System/Library/Frameworks/GameController.framework", "GCController");
+    out->core_haptics_present    = pe_framework_available(
+        "/System/Library/Frameworks/CoreHaptics.framework", "CHHapticEngine");
     out->platform_id             = 1u;
 #elif defined(__linux__)
     out->driver_supported        = 1u;

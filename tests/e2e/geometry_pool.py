@@ -75,7 +75,7 @@ def author(engine, out, density):
         dict(op="game.set", field="play", value=dict(state=dict(n=0))),
         dict(op="game.set", field="budgets", value=dict(rendering=dict(
             tier="high", texturePoolMiB=TEXTURES, geometryPoolMiB=GEOMETRY, shadowPoolMiB=SHADOWS))),
-        dict(op="script.set", id="game", source="function step(f){return {state:{n:f.tick}}} return {step}"),
+        dict(op="script.set", id="game", source='@deterministic\npub fn step(_state: str, input: str) -> Result<str, str> {\n    let ci = std.json.Cursor.new(input)\n    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }\n    .Ok("{\\"state\\":{\\"n\\":${tick}}}")\n}\n'),
         dict(op="ui.set", source=dict(version=1, css="", jsx="""
 function view(u){return u.game.phase==="playing"?<screen/>:<screen><button id="begin" autofocus onPress="begin">Start</button></screen>}
 function handle(e){if(e.action==="begin")command("start")}""")),

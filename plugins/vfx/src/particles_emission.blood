@@ -1,0 +1,1284 @@
+/// Ordered particle emitter joins, sparse pose/body/trail lookups, binary-search
+/// packed stateful slot ownership, primary-owner hint fast path, gather-before-sort
+/// live sheet compaction, pre-configured `SimEmitterGpu` reuse, and bounded frame
+/// telemetry (`report_limited` / `frame_report`).
+///
+/// 1:1 Pure-Venom port of `plugins/vfx/src/particles/{emission,effects,gather,mod}.rs`
+/// commits `da1f51ffa`, `99eed3c92`, `79f255ab2`, `d86a73143`, `f776bf8f4`,
+/// `22491afbd`, and `d92fbb4fe`.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_vfx
+
+pub const EMISSION_PAUSE_SLIP: f64 = 0.05
+pub const FRAME_REPORT_SOURCE_LIMIT: u64 = 32u64
+
+pub const SIM_FLAG_ENABLED: u32 = 1u32
+pub const SIM_FLAG_COLLIDE_SCENE: u32 = 2u32
+pub const SIM_FLAG_COLLIDE_DEPTH: u32 = 4u32
+pub const SIM_FLAG_EXTINGUISH_WATER: u32 = 8u32
+pub const SIM_FLAG_ATTR_LOCAL: u32 = 16u32
+pub const SIM_FLAG_SUB_COLLISION: u32 = 32u32
+pub const SIM_FLAG_SUB_WATER: u32 = 64u32
+pub const SIM_FLAG_FLOOR: u32 = 128u32
+pub const SIM_FLAG_CLEAR: u32 = 256u32
+
+pub const PARTICLE_FLAG_BORN: u32 = 2u32
+pub const SCENE_LIT: u32 = 8u32
+pub const SHEET_SHIFT: u32 = 4u32
+pub const PARTICLE_GATHER_STRETCH: u32 = 1024u32
+
+/// Shared indexed quad corners (`plugins/vfx/src/particles/gather.rs`, `22491afbd`).
+/// Shares corners 2/3 and 1/4 of `billboard()` while preserving both triangle
+/// winding and each triangle's provoking corner (ribbons light both ends separately).
+pub const PARTICLE_QUAD_INDICES: [u16; 6] = [0u16, 1u16, 2u16, 2u16, 1u16, 5u16]
+
+/// Sprite kind bits matching `plugins/vfx/src/particles/emission.rs::sprite_kind`.
+@deterministic
+pub fn emitter_sprite_kind(source: world.Emitter, c: world.EmitterConfig) -> u32 {
+    let kind: u32 = if source.kind == "motes" {
+        2u32
+    } else if source.kind == "embers" {
+        3u32
+    } else {
+        0u32
+    }
+    if c.scene_light { kind | SCENE_LIT } else { kind }
+}
+
+/// Zeroed `BirthWindow` matching Rust `world::particles::Window::default()`.
+@deterministic
+pub fn birth_window_default() -> world.BirthWindow {
+    world.BirthWindow {
+        period: 0u32, slots: 0u32, first: 0u32, active: 0u32
+        requested: 0u32, births: 0u32, admitted: 0u32, dropped: 0u32, phase: 0.0f32
+    }
+}
+
+// ============================================================================
+// Binary Search Over Contiguous Stateful Primary Slots (`99eed3c92`)
+// ============================================================================
+
+/// CPU mirror of `plugins/vfx/shaders/emission.wgsl::find_emitter_for_primary(gid)`.
+/// Returns `(owner, probes)` where `starts` holds contiguous `slot_info.x` starts
+/// in `stateful_sites` order (including disabled sites).
+@deterministic
+pub fn find_emitter_for_primary_in_starts(starts: [u32], gid: u32) -> (u32, u32) {
+    let low: u64 = 0u64
+    let high: u64 = starts.len()
+    let probes: u32 = 0u32
+    if high == 0u64 { return (0u32, 0u32) }
+    while high - low > 1u64 {
+        let middle = (low + high) / 2u64
+        if starts[middle] <= gid {
+            low = middle
+        } else {
+            high = middle
+        }
+        probes += 1u32
+    }
+    (low.to_u32(), probes)
+}
+
+/// Searches packed `SimEmitterGpu` descriptors by `slot_info.x`, mirroring
+/// `plugins/vfx/shaders/emission.wgsl::find_emitter_for_primary(gid)` 1:1.
+@deterministic
+pub fn find_emitter_for_primary_gpu(emitters: [SimEmitterGpu], gid: u32) -> u32 {
+    let low: u64 = 0u64
+    let high: u64 = emitters.len()
+    if high == 0u64 { return 0u32 }
+    while high - low > 1u64 {
+        let middle = (low + high) / 2u64
+        let si = std.simd.u32x4.to_array(emitters[middle].slot_info)
+        if si[0u64] <= gid {
+            low = middle
+        } else {
+            high = middle
+        }
+    }
+    low.to_u32()
+}
+
+/// CPU mirror of `plugins/vfx/shaders/emission.wgsl::primary_owner(pid, hint)` (`22491afbd`).
+/// Validates `hint` against `sim_emitters[hint].slot_info` before falling back to binary search.
+@deterministic
+pub fn primary_owner_gpu(emitters: [SimEmitterGpu], pid: u32, hint: u32) -> u32 {
+    let hi = hint.to_u64()
+    if hi < emitters.len() {
+        let slots = std.simd.u32x4.to_array(emitters[hi].slot_info)
+        if pid >= slots[0u64] && (pid - slots[0u64]) < slots[1u64] {
+            return hint
+        }
+    }
+    find_emitter_for_primary_gpu(emitters, pid)
+}
+
+/// Evaluates primary slot ownership (`meta[0] = owner`, `meta[3] = local`) across
+/// all packed `SimEmitterGpu` ranges, mirroring `emission.wgsl` across workgroup boundaries.
+@deterministic
+pub fn pack_stateful_slot_ownership(emitters: [SimEmitterGpu]) -> Vec<ParticleStateGpu> {
+    let total: u32 = 0u32
+    for i in 0u64..emitters.len() {
+        let si = std.simd.u32x4.to_array(emitters[i].slot_info)
+        let end = si[0u64].saturating_add(si[1u64])
+        if end > total { total = end }
+    }
+    let out = Vec.with_capacity<ParticleStateGpu>(total.to_u64())
+    for gid in 0u32..total {
+        let owner = find_emitter_for_primary_gpu(emitters, gid)
+        let first = std.simd.u32x4.to_array(emitters[owner.to_u64()].slot_info)[0u64]
+        let local = gid - first
+        out.push(ParticleStateGpu {
+            pos_age: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+            vel_life: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+            color_alpha: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+            state_meta: std.simd.u32x4.from_array([owner, 0u32, 0u32, local])
+            prev_pos_size: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        })
+    }
+    out
+}
+
+// ============================================================================
+// Emitter Mount, Sites & Stateful Birth Tracking (`da1f51ffa`, `79f255ab2`)
+// ============================================================================
+
+/// Attachment of an emitter to its root actor in the scene graph
+/// (`crates/render/src/lamps.rs::Mount`).
+@derive(Eq, Show)
+pub struct EmissionMount {
+    pub root: str
+    pub direct: bool
+    pub local: pe_math.Mat4
+}
+
+pub fn EmissionMount.new(project: world.Project, entity: world.Entity) -> EmissionMount {
+    let cur = entity.clone()
+    let guard = project.scene.entities.len()
+    let steps: u64 = 0u64
+    while steps < guard {
+        let .Some(pid) = cur.parent else { break }
+        let .Some(pi) = project.find_entity(pid) else { break }
+        cur = project.scene.entities[pi].clone()
+        steps += 1u64
+    }
+    let direct = cur.id == entity.id
+    let local = if direct {
+        pe_math.Mat4.identity()
+    } else {
+        world.mat4_undone(world.entity_world_matrix(project, cur))
+            .mul_mat4(world.entity_world_matrix(project, entity))
+    }
+    EmissionMount { root: cur.id.clone(), direct, local }
+}
+
+pub fn EmissionMount.model(m: EmissionMount, pose: world.ActorPose) -> pe_math.Mat4 {
+    let r = pose.at.rotation
+    let root_m = pe_math.Mat4.from_scale_rotation_translation(
+        pe_math.Vec3.from_array(pose.at.scale),
+        pe_math.Quat.from_xyzw(r[0u64], r[1u64], r[2u64], r[3u64]),
+        pe_math.Vec3.from_array(pose.at.translation),
+    )
+    root_m.mul_mat4(m.local)
+}
+
+/// Where an emitter's births are counted (`plugins/vfx/src/particles/emission.rs::Source`).
+@derive(Copy, Eq, Show)
+pub enum BirthSource {
+    None
+    Trail
+    Log
+    Steady { rate: f32 }
+}
+
+/// Birth-time attributes before per-ordinal random spread (`plugins/vfx/src/particles/emission.rs::Birth`).
+@derive(Copy, Eq, Show)
+pub struct EmissionBirth {
+    pub ordinal: u32
+    pub seconds: f64
+    pub position: pe_math.Vec3
+    pub rotation: pe_math.Quat
+    pub color: pe_math.Vec4
+    pub scale: world.BirthScale
+}
+
+/// Stateful emitter birth bookkeeping (`plugins/vfx/src/particles/emission.rs::Births`).
+@derive(Copy, Eq, Show)
+pub struct SiteBirths {
+    pub taken: Option<u32>
+    pub source: BirthSource
+    pub clear: bool
+    pub life: u32
+    pub admitted: u32
+    pub dropped: u32
+}
+
+pub fn SiteBirths.default() -> SiteBirths {
+    SiteBirths {
+        taken: .None
+        source: .None
+        clear: false
+        life: 0u32
+        admitted: 0u32
+        dropped: 0u32
+    }
+}
+
+pub fn SiteBirths.consumed(mut b: SiteBirths, reset: bool) {
+    if reset { b.clear = false }
+}
+
+pub fn SiteBirths.end(mut b: SiteBirths, life: u32) {
+    b.life = life
+    b.clear = true
+}
+
+/// 1:1 port of `plugins/vfx/src/particles/emission.rs::Births::from_trail` (`d92fbb4fe`).
+/// Short-circuits immediately when `taken == Some(trail.total_births)` so a caught-up
+/// trail skips binary searches and birth evaluation while still observing any future pulse.
+pub fn SiteBirths.from_trail(
+    mut b: SiteBirths,
+    trail: world.EmitterTrail,
+    c: world.EmitterConfig,
+    now: f64,
+    seconds: f64,
+    mut out: Vec<EmissionBirth>,
+) {
+    // A trail with no outstanding birth cannot extend this range,
+    // even if the display clock advances within the same tick.
+    if b.taken == .Some(trail.total_births) {
+        b.source = .Trail
+        return
+    }
+    let end = trail.births_at_or_before(now)
+    let first: u32 = match b.taken {
+        .Some(last) => if last <= trail.total_births { last } else { end }
+        .None => trail.births_at_or_before(now - c.lifetime.to_f64())
+    }
+    let ordinal = first
+    while ordinal < end {
+        if trail.evaluate_birth(ordinal, now + 0.000001, c) is .Some(sample) {
+            let r = sample.rotation
+            out.push(EmissionBirth {
+                ordinal
+                seconds: seconds - sample.age.to_f64()
+                position: pe_math.Vec3.from_array(sample.position)
+                rotation: pe_math.Quat.from_xyzw(r[0u64], r[1u64], r[2u64], r[3u64])
+                color: pe_math.vec4(sample.color[0u64], sample.color[1u64], sample.color[2u64], sample.opacity)
+                scale: sample.scale
+            })
+        }
+        ordinal += 1u32
+    }
+    b.taken = .Some(if first > end { first } else { end })
+    b.source = .Trail
+}
+
+pub struct EmissionSite {
+    pub id: str
+    pub source: world.Emitter
+    pub mount: EmissionMount
+    pub position: pe_math.Vec3
+    pub seed: u32
+    pub sheet: u32
+    pub window: world.BirthWindow
+    pub enabled: bool
+    pub trail_samples: u64
+}
+
+pub fn EmissionSite.new(
+    id: str,
+    move source: world.Emitter,
+    move mount: EmissionMount,
+    position: pe_math.Vec3,
+    seed: u32,
+) -> EmissionSite {
+    EmissionSite {
+        id: id.clone()
+        source: move source
+        mount: move mount
+        position
+        seed
+        sheet: 0u32
+        window: birth_window_default()
+        enabled: false
+        trail_samples: 0u64
+    }
+}
+
+pub struct StatefulEmissionSite {
+    pub site: EmissionSite
+    pub first_primary: u32
+    pub ribbon_segments: u32
+    pub first_trail_slot: u32
+    pub sprite_slots: u32
+    pub births: SiteBirths
+    pub at: pe_math.Vec3
+    pub left: Option<pe_math.Vec3>
+}
+
+pub fn StatefulEmissionSite.new(move site: EmissionSite) -> StatefulEmissionSite {
+    let ribbon_segments: u32 = match site.source.simulation {
+        .Some(c) => match c.ribbon {
+            .Some(r) if r.enabled => r.segments
+            _ => 0u32
+        }
+        .None => 0u32
+    }
+    let cap: u32 = match site.source.simulation { .Some(c) => c.capacity, .None => 0u32 }
+    let mult: u32 = if ribbon_segments > 0u32 { ribbon_segments } else { 1u32 }
+    StatefulEmissionSite {
+        site: move site
+        first_primary: 0u32
+        ribbon_segments
+        first_trail_slot: 0u32
+        sprite_slots: cap.saturating_mul(mult)
+        births: SiteBirths.default()
+        at: pe_math.Vec3.zero()
+        left: .None
+    }
+}
+
+/// Packs all immutable per-emitter simulation fields once after primary/trail offsets
+/// are final (`plugins/vfx/src/particles/emission.rs::SimEmitterGpu::configured`, `d92fbb4fe`).
+pub fn sim_emitter_configured(s: StatefulEmissionSite) -> SimEmitterGpu {
+    let c = match s.site.source.simulation {
+        .Some(cfg) => cfg.clone()
+        .None => world.EmitterConfig {}
+    }
+    let kind = emitter_sprite_kind(s.site.source, c) | s.site.sheet
+    let flags: u32 = 0u32
+    if c.collide_scene is .Some(sc) && sc.enabled {
+        flags = flags | SIM_FLAG_COLLIDE_SCENE
+        if sc.depth_buffer { flags = flags | SIM_FLAG_COLLIDE_DEPTH }
+    }
+    if c.collision is .Some(col) {
+        if col.extinguish_in_water { flags = flags | SIM_FLAG_EXTINGUISH_WATER }
+        if col.floor is .Some(_) { flags = flags | SIM_FLAG_FLOOR }
+    }
+    if c.attractor is .Some(a) && a.local {
+        flags = flags | SIM_FLAG_ATTR_LOCAL
+    }
+    if c.sub_emitter is .Some(sub) {
+        if sub.on_collision { flags = flags | SIM_FLAG_SUB_COLLISION }
+        if sub.on_water { flags = flags | SIM_FLAG_SUB_WATER }
+    }
+    let (turb_s, turb_f, turb_v) = match c.turbulence {
+        .Some(t) => (t.strength, t.frequency, t.scroll_speed)
+        .None => (0.0f32, 1.0f32, 0.0f32)
+    }
+    let (sc_fric, sc_rest, sc_rscale) = match c.collide_scene {
+        .Some(sc) => (sc.friction, sc.restitution, sc.radius_scale)
+        .None => (0.25f32, 0.45f32, 1.0f32)
+    }
+    let floor_rest = match c.collision { .Some(v) => v.restitution, .None => 0.0f32 }
+    let attr_axis = match c.attractor {
+        .Some(a) => {
+            let av = pe_math.Vec3.from_array(a.axis)
+            let l2 = av.length_squared()
+            if l2 > 0.0f32 && std.f32.is_finite(l2) { av.scale(1.0f32 / std.f32.sqrt(l2)) } else { pe_math.Vec3.unit_y() }
+        }
+        .None => pe_math.Vec3.unit_y()
+    }
+    let (attr_str, attr_rad, attr_radial, attr_swirl) = match c.attractor {
+        .Some(a) => (a.strength, a.radius, a.radial, a.swirl)
+        .None => (0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    }
+    let (rib_w, rib_st) = match c.ribbon {
+        .Some(r) if r.enabled => (r.width, r.stretch)
+        _ => (0.0f32, 1.0f32)
+    }
+    let (sub_rgb, sub_life, sub_burst, sub_spread, sub_speed, sub_radius) = match c.sub_emitter {
+        .Some(se) => (world.emitter_color(se.color), se.lifetime, se.burst_count.to_f32(), se.spread, se.speed, se.radius)
+        .None => ([1.0f32, 1.0f32, 1.0f32], 0.5f32, 0.0f32, 1.0f32, 2.0f32, 0.03f32)
+    }
+
+    SimEmitterGpu {
+        slot_info: std.simd.u32x4.from_array([s.first_primary, c.capacity, s.site.seed, kind])
+        ribbon_info: std.simd.u32x4.from_array([s.ribbon_segments, 0u32, s.first_trail_slot, flags])
+        origin_life: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, c.lifetime])
+        air: std.simd.f32x4.from_array([c.drag, c.wind, 0.0f32, 0.0f32])
+        accel_rain: std.simd.f32x4.from_array([c.acceleration[0u64], c.acceleration[1u64], c.acceleration[2u64], c.rain])
+        size_spin: std.simd.f32x4.from_array([c.radius[0u64], c.radius[1u64], c.aspect, c.spin])
+        turb_floor: std.simd.f32x4.from_array([turb_s, turb_f, turb_v, 0.0f32])
+        collide_cfg: std.simd.f32x4.from_array([sc_fric, sc_rest, sc_rscale, floor_rest])
+        attr_pos: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, attr_str])
+        attr_axis: std.simd.f32x4.from_array([attr_axis.x, attr_axis.y, attr_axis.z, attr_rad])
+        attr_weights: std.simd.f32x4.from_array([attr_radial, attr_swirl, rib_w, rib_st])
+        sub_color: std.simd.f32x4.from_array([sub_rgb[0u64], sub_rgb[1u64], sub_rgb[2u64], sub_life])
+        sub_cfg: std.simd.f32x4.from_array([sub_burst, sub_spread, sub_speed, sub_radius])
+        carry: std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    }
+}
+
+/// Updates only the per-frame dynamic fields of a pre-configured `SimEmitterGpu`
+/// (`plugins/vfx/src/particles/emission.rs::SimEmitterGpu::update`, `d92fbb4fe`).
+pub fn sim_emitter_update(
+    mut row: SimEmitterGpu,
+    s: StatefulEmissionSite,
+    first: u32,
+    origin: pe_math.Vec3,
+    carry: pe_math.Vec3,
+    origin_changed: bool = true,
+) {
+    let .Some(c) = s.site.source.simulation else { return }
+    let ri = std.simd.u32x4.to_array(row.ribbon_info)
+    ri[1u64] = first
+    let clear_mask = 0xffff_ffffu32 ^ (SIM_FLAG_ENABLED | SIM_FLAG_CLEAR)
+    let flags = ri[3u64] & clear_mask
+    if s.site.enabled { flags = flags | SIM_FLAG_ENABLED }
+    if s.births.clear { flags = flags | SIM_FLAG_CLEAR }
+    ri[3u64] = flags
+    row.ribbon_info = std.simd.u32x4.from_array(ri)
+
+    let ol = std.simd.f32x4.to_array(row.origin_life)
+    row.origin_life = std.simd.f32x4.from_array([s.at.x, s.at.y, s.at.z, ol[3u64]])
+
+    if origin_changed {
+        let tf = std.simd.f32x4.to_array(row.turb_floor)
+        let floor_base = match c.collision {
+            .Some(v) => match v.floor { .Some(y) => y, .None => 0.0f32 }
+            .None => 0.0f32
+        }
+        row.turb_floor = std.simd.f32x4.from_array([tf[0u64], tf[1u64], tf[2u64], floor_base + origin.y])
+
+        if c.attractor is .Some(a) {
+            let ap = std.simd.f32x4.to_array(row.attr_pos)
+            let center = if a.local {
+                pe_math.Vec3.from_array(a.center)
+            } else {
+                pe_math.Vec3.from_array(a.center).add(origin)
+            }
+            row.attr_pos = std.simd.f32x4.from_array([center.x, center.y, center.z, ap[3u64]])
+        }
+    }
+    row.carry = std.simd.f32x4.from_array([carry.x, carry.y, carry.z, 0.0f32])
+}
+
+// ============================================================================
+// Ordered Emitter Joins & Sparse Lookups (`da1f51ffa`, `79f255ab2`)
+// ============================================================================
+
+/// Actor and trail reads follow the maps' byte-sorted key order. Drawing, slot
+/// assignment and reports still follow the two site lists in scene order.
+pub fn read_order(sites: [EmissionSite], stateful: [StatefulEmissionSite]) -> Vec<u64> {
+    let total = sites.len() + stateful.len()
+    let order = Vec.with_capacity<u64>(total)
+    for i in 0u64..total { order.push(i) }
+    let s_len = sites.len()
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        let ka = if a < s_len { sites[a].id } else { stateful[a - s_len].site.id }
+        let kb = if b < s_len { sites[b].id } else { stateful[b - s_len].site.id }
+        let ord = pe_codec.cmp_str_bytes(ka, kb)
+        if !(ord is .Equal) { ord } else { a.cmp(b) }
+    })
+    order
+}
+
+/// Which world-space trail store supplied the emitter's trail (`79f255ab2`):
+/// prefers `EmitterBook` (live world trails) and falls back to `emitter_trails` map.
+@derive(Copy, Eq, Show)
+pub enum TrailSource {
+    None
+    Book { index: u64 }
+    Map { index: u64 }
+}
+
+/// Per-site inputs gathered in a single ordered join or sparse lookup pass
+/// (`plugins/vfx/src/particles/emission.rs::Inputs`).
+@derive(Copy, Eq, Show)
+pub struct EmissionInputRow {
+    pub current_place: Option<u64>
+    pub previous_place: Option<u64>
+    pub disabled: bool
+    pub trail: TrailSource
+    pub life: u32
+}
+
+pub fn EmissionInputRow.default() -> EmissionInputRow {
+    EmissionInputRow {
+        current_place: .None
+        previous_place: .None
+        disabled: false
+        trail: .None
+        life: 0u32
+    }
+}
+
+/// Monotonic cursor over `world.Poses` sorted keys (`world::shared::Along`).
+priv fn seek_pose_cursor(poses: world.Poses, mut pos: u64, key: str) -> Option<u64> {
+    let n = poses.len()
+    let steps: u64 = 0u64
+    while steps < 12u64 && pos < n {
+        let .Some(k) = poses.key_at(pos) else { return .None }
+        let ord = pe_codec.cmp_str_bytes(k, key)
+        if ord is .Equal {
+            let found = pos
+            pos += 1u64
+            return .Some(found)
+        }
+        if ord is .Greater { return .None }
+        pos += 1u64
+        steps += 1u64
+    }
+    if pos >= n { return .None }
+    let lo = pos
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let .Some(mk) = poses.key_at(mid) else { return .None }
+        if pe_codec.cmp_str_bytes(mk, key) is .Less { lo = mid + 1u64 } else { hi = mid }
+    }
+    pos = lo
+    if lo < n {
+        if poses.key_at(lo) is .Some(lk) && lk == key {
+            pos = lo + 1u64
+            return .Some(lo)
+        }
+    }
+    .None
+}
+
+/// Monotonic cursor over `pe_codec.SortedMap<world.EmitterTrail>` sorted keys (`world::shared::Along`).
+priv fn seek_trail_cursor(trails: pe_codec.SortedMap<world.EmitterTrail>, mut pos: u64, key: str) -> Option<u64> {
+    let n = trails.len()
+    let steps: u64 = 0u64
+    while steps < 12u64 && pos < n {
+        let .Some(k) = trails.key_at(pos) else { return .None }
+        let ord = pe_codec.cmp_str_bytes(k, key)
+        if ord is .Equal {
+            let found = pos
+            pos += 1u64
+            return .Some(found)
+        }
+        if ord is .Greater { return .None }
+        pos += 1u64
+        steps += 1u64
+    }
+    if pos >= n { return .None }
+    let lo = pos
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let .Some(mk) = trails.key_at(mid) else { return .None }
+        if pe_codec.cmp_str_bytes(mk, key) is .Less { lo = mid + 1u64 } else { hi = mid }
+    }
+    pos = lo
+    if lo < n {
+        if trails.key_at(lo) is .Some(lk) && lk == key {
+            pos = lo + 1u64
+            return .Some(lo)
+        }
+    }
+    .None
+}
+
+/// 1:1 port of `plugins/vfx/src/particles/emission.rs::inputs` (`da1f51ffa` + `79f255ab2`).
+///
+/// Chooses a monotonic sorted walk when `order.len() * 8 >= map.len()` and sparse lookups
+/// otherwise, reuses `book.trail(...)` before falling back to `emitter_trails`, and skips
+/// reading previous poses for world-space trailed emitters unless the kernel reads the
+/// emitter origin (reset, clear, life change, or local attractor).
+pub fn collect_emitter_inputs(
+    state: world.SimState,
+    book: world.EmitterBook,
+    emitter_trails: pe_codec.SortedMap<world.EmitterTrail>,
+    alpha: f32,
+    sites: [EmissionSite],
+    stateful: [StatefulEmissionSite],
+    order: [u64],
+    reset: bool,
+    previous_shares_poses: bool,
+    step_recorded: bool = false,
+) -> Vec<EmissionInputRow> {
+    if order.is_empty() { return Vec.new<EmissionInputRow>() }
+    let rows = Vec.with_capacity<EmissionInputRow>(order.len())
+    for _ in 0u64..order.len() { rows.push(EmissionInputRow.default()) }
+    let poses = state.play.poses
+    let physics = state.play.physics
+    let pose_cursor: u64 = 0u64
+    let trail_cursor: u64 = 0u64
+    let body_cursor: u64 = 0u64
+    let phys_len = physics.entries.len()
+    // Avoid walking the whole scene for a handful of emitters.
+    let order_x8 = if order.len() > std.u64.MAX / 8u64 { std.u64.MAX } else { order.len() * 8u64 }
+    let walk_poses = order_x8 >= poses.len()
+    let walk_bodies = order_x8 >= phys_len
+    let current_only = alpha >= 1.0f32 || previous_shares_poses
+    let book_cursor = 0u64
+
+    for oi in 0u64..order.len() {
+        let i = order[oi]
+        let is_stateful = i >= sites.len()
+        let id = if is_stateful { stateful[i - sites.len()].site.id } else { sites[i].id }
+        let book_idx = book.find_next(id, mut book_cursor)
+        if is_stateful {
+            rows[i].life = match book_idx { .Some(bi) => book.life(bi), .None => 0u32 }
+        }
+        let sim_opt: Option<view world.EmitterConfig> = if is_stateful {
+            match stateful[i - sites.len()].site.source.simulation { .Some(c) => .Some(c), .None => .None }
+        } else {
+            match sites[i].source.simulation { .Some(c) => .Some(c), .None => .None }
+        }
+        let .Some(c) = sim_opt else { continue }
+        if c.space == .World {
+            let found_book = false
+            if book_idx is .Some(bi) {
+                if book.trail(bi) is .Some(_) {
+                    rows[i].trail = .Book { index: bi }
+                    found_book = true
+                }
+            }
+            if !found_book {
+                if seek_trail_cursor(emitter_trails, mut trail_cursor, id) is .Some(ti) {
+                    rows[i].trail = .Map { index: ti }
+                }
+            }
+        }
+        rows[i].current_place = if walk_poses {
+            seek_pose_cursor(poses, mut pose_cursor, id)
+        } else {
+            match poses.ref_of(id) {
+                .Some(who) => poses.place_of(who)
+                .None => .None
+            }
+        }
+        let .Some(cur_place) = rows[i].current_place else { continue }
+        // World trails supply each birth's position, colour and scale. Still read
+        // the actor's visibility and settings every frame. The stateful kernel
+        // reads the interpolated origin only to clear slots or move a local attractor.
+        let on_trail = !(rows[i].trail is .None) && !reset
+        let needs_origin = if is_stateful {
+            let s = stateful[i - sites.len()]
+            let local_attr = match c.attractor { .Some(a) => a.local, .None => false }
+            (!step_recorded && s.births.clear) || s.births.life != rows[i].life || local_attr
+        } else {
+            false
+        }
+        if !current_only && (!on_trail || needs_origin) {
+            rows[i].previous_place = .Some(cur_place)
+        }
+        rows[i].disabled = if walk_bodies {
+            while body_cursor < phys_len && pe_codec.cmp_str_bytes(physics.entries[body_cursor].id, id) is .Less {
+                body_cursor += 1u64
+            }
+            body_cursor < phys_len && physics.entries[body_cursor].id == id && !physics.entries[body_cursor].pose.enabled
+        } else {
+            match physics.pose(id) {
+                .Some(p) => !p.enabled
+                .None => false
+            }
+        }
+    }
+    rows
+}
+
+/// Resolves the `EmitterTrail` pointed to by `row.trail`.
+pub fn resolve_input_trail(
+    row: EmissionInputRow,
+    book: world.EmitterBook,
+    emitter_trails: pe_codec.SortedMap<world.EmitterTrail>,
+) -> Option<world.EmitterTrail> {
+    match row.trail {
+        .None => .None
+        .Book { index } => match book.trail(index) { .Some(t) => .Some(t.clone_trail()), .None => .None }
+        .Map { index } => match emitter_trails.val_at_view(index) { .Some(t) => .Some(t.clone_trail()), .None => .None }
+    }
+}
+
+/// `a * (1 - t) + b * t`, matching `world::lens::resting3` / `Presentation::sample`.
+@inline
+priv fn emission_blend3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    if a == b { return b }
+    let s = 1.0f32 - t
+    [a[0u64] * s + b[0u64] * t, a[1u64] * s + b[1u64] * t, a[2u64] * s + b[2u64] * t]
+}
+
+/// Samples the animated appearance fields of `p` from `old` at `t` in `[0, 1]`,
+/// matching `world::Presentation::sample` bit-for-bit.
+priv fn sample_emission_pose(p: world.ActorPose, old: world.ActorPose, t: f32) -> world.ActorPose {
+    if t >= 1.0f32 || p.visible != old.visible { return p.clone_pose() }
+    let out = p.clone_pose()
+    out.at.translation = emission_blend3(old.at.translation, p.at.translation, t)
+    out.at.scale = emission_blend3(old.at.scale, p.at.scale, t)
+    if old.at.rotation != p.at.rotation {
+        let a = old.at.rotation
+        let b = p.at.rotation
+        let q = pe_math.Quat.from_xyzw(a[0u64], a[1u64], a[2u64], a[3u64])
+            .toward(pe_math.Quat.from_xyzw(b[0u64], b[1u64], b[2u64], b[3u64]), t)
+        out.at.rotation = [q.x, q.y, q.z, q.w]
+    }
+    out.tint = emission_blend3(old.tint, p.tint, t)
+    out.emission = old.emission + (p.emission - old.emission) * t
+    out.opacity = old.opacity + (p.opacity - old.opacity) * t
+    out
+}
+
+/// Applies actor emitter overrides (`rate`, `color`, `scale`) from the current tick pose
+/// (`plugins/vfx/src/particles/emission.rs::Site::settings`, `d92fbb4fe`).
+pub fn EmissionSite.settings(mut site: EmissionSite, pose: Option<world.ActorPose>) -> world.BirthScale {
+    let scale = world.BirthScale {}
+    if pose is .Some(p) {
+        if p.emitter is .Some(e) {
+            site.source.rate = e.rate
+            site.source.color = e.color.clone()
+            scale = world.BirthScale { size: e.size, speed: e.speed }
+        }
+    }
+    scale
+}
+
+/// 1:1 port of `plugins/vfx/src/particles/emission.rs::Site::appearance` (`da1f51ffa`, `d92fbb4fe`).
+/// Computes `(position, linear_color, opacity, birth_scale)` and updates `site.enabled`
+/// plus any direct actor emitter override (`rate`, `color`).
+pub fn EmissionSite.appearance(
+    mut site: EmissionSite,
+    state: world.SimState,
+    alpha: f32,
+    enabled: bool,
+    row: EmissionInputRow,
+) -> (pe_math.Vec3, pe_math.Vec3, f32, world.BirthScale) {
+    let pose: Option<world.ActorPose> = match row.current_place {
+        .Some(cp) => match state.play.poses.val_at_view(cp) {
+            .Some(p) => {
+                let prev_view: view world.ActorPose = match row.previous_place {
+                    .Some(pp) => match state.play.poses.before_at(pp) {
+                        .Some(prev) => prev
+                        .None => p
+                    }
+                    .None => p
+                }
+                // Direct emitters only read these animated fields. The emitter settings
+                // themselves always come from the current tick, even when hidden.
+                // Let sample handle zero scalars too, to preserve the sign of zero.
+                let resting = prev_view.at.translation == p.at.translation
+                    && prev_view.tint == p.tint
+                    && prev_view.emission == p.emission
+                    && prev_view.opacity == p.opacity
+                    && p.emission > 0.0f32
+                    && p.opacity > 0.0f32
+                    && std.f32.is_finite(alpha)
+                if alpha >= 1.0f32 || prev_view.visible != p.visible || resting {
+                    .Some(p.clone_pose())
+                } else {
+                    .Some(sample_emission_pose(p, prev_view, pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)))
+                }
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+    let parent: Option<world.ActorPose> = if pose is .None && !site.mount.direct {
+        state.presentation(site.mount.root, alpha)
+    } else {
+        .None
+    }
+    let scale = site.settings(match pose { .Some(p) => .Some(p.clone_pose()), .None => .None })
+    let color = pe_math.Vec3.from_array(world.emitter_color(site.source.color))
+    let opacity = match site.source.simulation { .Some(c) => c.opacity, .None => 1.0f32 }
+    let pos = site.position
+    site.enabled = enabled && !row.disabled
+    let is_direct_pose = pose is .Some(_)
+    let effective: Option<world.ActorPose> = if pose is .Some(p) { .Some(move p) } else { move parent }
+    if effective is .Some(ep) {
+        // Hiding stops the drawing only. The emitter carries on out of sight.
+        site.enabled = site.enabled && ep.visible
+        pos = if is_direct_pose {
+            pe_math.Vec3.from_array(ep.at.translation)
+        } else {
+            site.mount.model(ep).w_axis.truncate()
+        }
+        let tint_em = pe_math.Vec3.from_array(ep.tint).scale(ep.emission)
+        color = pe_math.vec3(color.x * tint_em.x, color.y * tint_em.y, color.z * tint_em.z)
+        opacity = opacity * ep.opacity
+    }
+    (pos, color, opacity, scale)
+}
+
+/// 1:1 port of `plugins/vfx/src/particles/emission.rs::StatefulSite::appearance` (`d92fbb4fe`).
+/// A world trail supplies its own colours, opacity and scale. When it needs no interpolation
+/// and has no staged pose, read only visibility, origin and settings (still keeping settings
+/// current while hidden, in case the trail ends).
+pub fn StatefulEmissionSite.appearance(
+    mut s: StatefulEmissionSite,
+    state: world.SimState,
+    alpha: f32,
+    enabled: bool,
+    row: EmissionInputRow,
+) -> (pe_math.Vec3, pe_math.Vec3, f32, world.BirthScale) {
+    if !(row.trail is .None) && (row.previous_place is .None) {
+        if row.current_place is .Some(cp) {
+            if state.play.poses.val_at_view(cp) is .Some(p) && (p.staged is .None) {
+                let scale = s.site.settings(.Some(p.clone_pose()))
+                s.site.enabled = enabled && !row.disabled && p.visible
+                return (pe_math.Vec3.from_array(p.at.translation), pe_math.Vec3.zero(), 0.0f32, scale)
+            }
+        }
+    }
+    s.site.appearance(state, alpha, enabled, row)
+}
+
+/// 1:1 port of `plugins/vfx/src/particles/emission.rs::StatefulSite::reported_window` (`d92fbb4fe`).
+/// Stateful particles have their own actual birth counters; only diagnostics need the
+/// hypothetical steady-rate admission schedule `period`.
+pub fn StatefulEmissionSite.reported_window(s: StatefulEmissionSite, at: Option<f32>) -> world.BirthWindow {
+    let .Some(now) = at else { return s.site.window }
+    let .Some(c) = s.site.source.simulation else { return s.site.window }
+    let counts = s.site.window
+    let period = c.window(s.site.source.rate, now.to_f64()).period
+    world.BirthWindow { period, ..counts }
+}
+
+// ============================================================================
+// Emission Simulation & Effects Telemetry (`report_limited`, `frame_report`)
+// ============================================================================
+
+/// Formats a single emitter's `BirthWindow` telemetry object, matching
+/// `crates/world/src/particles.rs::Window::report` 1:1.
+pub fn birth_window_report_json(
+    w: world.BirthWindow,
+    id: str,
+    source: world.Emitter,
+    c: world.EmitterConfig,
+) -> std.json.Value {
+    let peak: u32 = match c.space {
+        .Local => {
+            if source.rate == 0.0f32 {
+                0u32
+            } else if c.burst > 0u32 {
+                c.burst + std.f32.ceil(source.rate * c.lifetime).to_u32()
+            } else {
+                w.period
+            }
+        }
+        .World => {
+            let p = if w.period > 1u32 { w.period } else { 0u32 }
+            if w.requested > p { w.requested } else { p }
+        }
+    }
+    let coll_json = match c.collision {
+        .None => jnull()
+        .Some(hit) => {
+            let co = JObj.new()
+            co.put("floor", match hit.floor { .Some(y) => jf32(y), .None => jnull() })
+            co.put("restitution", jf32(hit.restitution))
+            co.put("extinguishInWater", jbool(hit.extinguish_in_water))
+            co.build()
+        }
+    }
+    let o = JObj.new()
+    o.put("id", jstr(id))
+    o.put("kind", jstr(source.kind))
+    o.put("space", jstr(if c.space == .Local { "local" } else { "world" }))
+    o.put("rate", jf32(source.rate))
+    o.put("capacity", ju32(c.capacity))
+    o.put("lifetime", jf32(c.lifetime))
+    o.put("originHalfExtents", jvec3(c.volume))
+    o.put("velocitySpread", jvec3(c.spread))
+    o.put("peakDemand", ju32(peak))
+    o.put("active", ju32(w.active))
+    o.put("liveDemand", ju32(w.requested))
+    o.put("liveDeficit", ju32(if w.requested >= w.active { w.requested - w.active } else { 0u32 }))
+    o.put("births", ju32(w.births))
+    o.put("admitted", ju32(w.admitted))
+    o.put("drops", ju32(w.dropped))
+    o.put("firstOrdinal", ju32(w.first))
+    o.put("collision", move coll_json)
+    o.put("wind", jf32(c.wind))
+    o.put("rain", jf32(c.rain))
+    o.put("seed", ju32(c.seed))
+    if c.burst > 0u32 { o.put("burst", ju32(c.burst)) }
+    if c.uses_gpu_sim() { o.put("gpuSim", jbool(true)) }
+    o.build()
+}
+
+pub struct EmissionSimulation {
+    pub sites: Vec<EmissionSite>
+    pub stateful_sites: Vec<StatefulEmissionSite>
+    pub read_order: Vec<u64>
+    pub packed_stateful: Vec<SimEmitterGpu>
+    pub primary_slots: u32
+    pub total_trail_history: u32
+    pub capacity: u32
+    pub sub_capacity: u32
+    pub count: u32
+    pub seconds: f32
+    pub step: f32
+    pub clock: f64
+    pub stepped_seconds: f64
+    pub last_seconds: Option<f64>
+    /// Time of the stateful counters. Entering or resuming may reset `last_seconds` (`d92fbb4fe`).
+    pub reported_at: Option<f32>
+    pub tick: u32
+    pub origin: pe_math.Vec3
+    pub origins: [pe_math.Vec3; 2]
+    pub recorded: Option<bool>
+    pub reset_pending: bool
+    pub sheet_count: u64
+    pub adapter_clamped: bool
+    pub descriptor_bytes: u64
+}
+
+pub fn EmissionSimulation.from_sites(
+    move sites: Vec<EmissionSite>,
+    move stateful_sites: Vec<StatefulEmissionSite>,
+    sub_capacity: u32,
+) -> EmissionSimulation {
+    let analytic_cap: u32 = 0u32
+    for i in 0u64..sites.len() {
+        if sites[i].source.simulation is .Some(c) {
+            analytic_cap = analytic_cap.saturating_add(c.capacity)
+        }
+    }
+    let primary_slots: u32 = 0u32
+    let total_trail_history: u32 = 0u32
+    let stateful_sprites: u32 = 0u32
+    let packed_stateful = Vec.with_capacity<SimEmitterGpu>(stateful_sites.len())
+    for i in 0u64..stateful_sites.len() {
+        let cap: u32 = match stateful_sites[i].site.source.simulation { .Some(c) => c.capacity, .None => 0u32 }
+        let segs = stateful_sites[i].ribbon_segments
+        // find_emitter_for_primary searches these starts in stateful_sites order.
+        let first_primary = primary_slots
+        primary_slots = primary_slots.saturating_add(cap)
+        let first_trail_slot = total_trail_history
+        let trail_len = if segs > 1u32 { cap.saturating_mul(segs) } else { 0u32 }
+        total_trail_history = total_trail_history.saturating_add(trail_len)
+        let sprite_slots = cap.saturating_mul(if segs > 0u32 { segs } else { 1u32 })
+        stateful_sprites = stateful_sprites.saturating_add(sprite_slots)
+        stateful_sites[i].first_primary = first_primary
+        stateful_sites[i].first_trail_slot = first_trail_slot
+        stateful_sites[i].sprite_slots = sprite_slots
+        packed_stateful.push(sim_emitter_configured(stateful_sites[i]))
+    }
+    let order = read_order(sites.view_of(), stateful_sites.view_of())
+    let capacity = analytic_cap.saturating_add(stateful_sprites).saturating_add(sub_capacity)
+    EmissionSimulation {
+        sites: move sites
+        stateful_sites: move stateful_sites
+        read_order: move order
+        packed_stateful: move packed_stateful
+        primary_slots
+        total_trail_history
+        capacity
+        sub_capacity
+        count: 0u32
+        seconds: 0.0f32
+        step: 1.0f32 / HZ
+        clock: 0.0
+        stepped_seconds: 0.0
+        last_seconds: .None
+        reported_at: .None
+        tick: 0u32
+        origin: pe_math.Vec3.zero()
+        origins: [pe_math.Vec3.zero(), pe_math.Vec3.zero()]
+        recorded: .None
+        reset_pending: false
+        sheet_count: 0u64
+        adapter_clamped: false
+        descriptor_bytes: 0u64
+    }
+}
+
+/// Settles the preceding stateful step before deciding which emitters need an
+/// interpolated origin (`da1f51ffa`). Returns `do_reset` for `collect_emitter_inputs`.
+pub fn EmissionSimulation.settle_step(mut sim: EmissionSimulation, tick: u32, clamped_seconds: f64) -> bool {
+    if !sim.stateful_sites.is_empty() {
+        if sim.recorded is .Some(reset) {
+            sim.recorded = .None
+            sim.clock += sim.step.to_f64()
+            sim.stepped_seconds = sim.last_seconds ?? clamped_seconds
+            for i in 0u64..sim.stateful_sites.len() {
+                sim.stateful_sites[i].births.consumed(reset)
+                sim.stateful_sites[i].left = .Some(sim.stateful_sites[i].at)
+            }
+            sim.origins[1u64] = sim.origins[0u64]
+        }
+        let time_reset = match sim.last_seconds {
+            .None => true
+            .Some(last) => {
+                let d = clamped_seconds - last
+                d < -EMISSION_PAUSE_SLIP || d > 1.0 || clamped_seconds - sim.stepped_seconds > 1.0 || tick < sim.tick
+            }
+        }
+        sim.tick = tick
+        if time_reset {
+            sim.reset_pending = true
+            sim.clock = 0.0
+            sim.stepped_seconds = clamped_seconds
+            for i in 0u64..sim.stateful_sites.len() {
+                sim.stateful_sites[i].births = SiteBirths.default()
+                sim.stateful_sites[i].left = .None
+            }
+            sim.origins = [sim.origin, sim.origin]
+        }
+    }
+    !sim.stateful_sites.is_empty() && sim.reset_pending
+}
+
+pub fn EmissionSimulation.drops(sim: EmissionSimulation) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..sim.sites.len() { total += sim.sites[i].window.dropped.to_u64() }
+    for i in 0u64..sim.stateful_sites.len() { total += sim.stateful_sites[i].site.window.dropped.to_u64() }
+    total
+}
+
+/// Full telemetry report without source cap (`plugins/vfx/src/particles/emission.rs::Simulation::report`).
+pub fn EmissionSimulation.report(sim: EmissionSimulation) -> std.json.Value {
+    sim.report_limited(std.u64.MAX)
+}
+
+/// Bounded telemetry report (`plugins/vfx/src/particles/emission.rs::Simulation::report_limited`, `79f255ab2`).
+/// Includes `"omittedSources"` inside `"modeled"` if and only if `omitted != 0`.
+pub fn EmissionSimulation.report_limited(sim: EmissionSimulation, limit: u64) -> std.json.Value {
+    if sim.capacity == 0u32 {
+        let off = JObj.new()
+        off.put("enabled", jbool(false))
+        return off.build()
+    }
+    let sources = Vec.new<std.json.Value>()
+    for i in 0u64..sim.sites.len() {
+        if sources.len() >= limit { break }
+        let site = sim.sites[i]
+        let .Some(c) = site.source.simulation else { continue }
+        let v = birth_window_report_json(site.window, site.id, site.source, c)
+        jset(mut v, "enabled", jbool(site.enabled))
+        if site.trail_samples > 0u64 { jset(mut v, "trailSamples", ju64(site.trail_samples)) }
+        sources.push(move v)
+    }
+    for i in 0u64..sim.stateful_sites.len() {
+        if sources.len() >= limit { break }
+        let s = sim.stateful_sites[i]
+        let .Some(c) = s.site.source.simulation else { continue }
+        let v = birth_window_report_json(s.reported_window(sim.reported_at), s.site.id, s.site.source, c)
+        jset(mut v, "enabled", jbool(s.site.enabled))
+        jset(mut v, "stateful", jbool(true))
+        jset(mut v, "ribbonSegments", ju32(s.ribbon_segments))
+        sources.push(move v)
+    }
+    let total_emitters = sim.sites.len() + sim.stateful_sites.len()
+    let omitted = if total_emitters >= sources.len() { total_emitters - sources.len() } else { 0u64 }
+
+    let modeled = JObj.new()
+    modeled.put("submitted", ju32(sim.count))
+    modeled.put("drops", ju64(sim.drops()))
+    modeled.put("sources", jlist(move sources))
+    if omitted != 0u64 { modeled.put("omittedSources", ju64(omitted)) }
+
+    let obs = JObj.new()
+    obs.put("reason", jstr("Awaiting a completed real-time readback"))
+
+    let timing = JObj.new()
+    timing.put("gpuMs", jnull())
+    timing.put("reason", jstr("No current dispatch, below resolution or no completed timestamp query"))
+
+    let out = JObj.new()
+    out.put("enabled", jbool(true))
+    out.put("seconds", jf32(sim.seconds))
+    out.put("capacity", ju32(sim.capacity))
+    out.put("emitters", ju64(total_emitters))
+    out.put("statefulEmitters", ju64(sim.stateful_sites.len()))
+    out.put("subPoolCapacity", ju32(sim.sub_capacity))
+    out.put("sheets", ju64(sim.sheet_count))
+    out.put("adapterClamped", jbool(sim.adapter_clamped))
+    out.put("descriptorBytes", ju64(sim.descriptor_bytes))
+    out.put("modeled", modeled.build())
+    out.put("observation", obs.build())
+    out.put("timing", timing.build())
+    out.build()
+}
+
+/// Combined ambient + simulated GPU particle effects container
+/// (`plugins/vfx/src/particles/effects.rs::Effects` & `mod.rs::VfxParticleSystem`).
+pub struct ParticleEffects {
+    pub simulation: EmissionSimulation
+    pub count: u32
+    pub capacity: u64
+    pub emitted: u64
+    pub data_len: u64
+    pub dropped: u64
+    pub sources_count: u64
+    pub buffer_bytes: u64
+}
+
+pub fn ParticleEffects.new(move simulation: EmissionSimulation, capacity: u64) -> ParticleEffects {
+    ParticleEffects {
+        simulation: move simulation
+        count: 0u32
+        capacity
+        emitted: 0u64
+        data_len: 0u64
+        dropped: 0u64
+        sources_count: 0u64
+        buffer_bytes: 0u64
+    }
+}
+
+pub fn ParticleEffects.bytes(e: ParticleEffects) -> u64 {
+    e.buffer_bytes + e.simulation.descriptor_bytes
+}
+
+pub fn ParticleEffects.report(e: ParticleEffects) -> std.json.Value {
+    e.report_limited(std.u64.MAX)
+}
+
+pub fn ParticleEffects.report_limited(e: ParticleEffects, limit: u64) -> std.json.Value {
+    let culled = if e.emitted >= e.data_len + e.dropped { e.emitted - e.data_len - e.dropped } else { 0u64 }
+    let o = JObj.new()
+    o.put("active", ju32(e.count))
+    o.put("budget", ju64(e.capacity))
+    o.put("culled", ju64(culled))
+    o.put("drops", ju64(e.dropped))
+    o.put("sources", ju64(e.sources_count))
+    o.put("bytes", ju64(e.bytes()))
+    o.put("simulation", e.simulation.report_limited(limit))
+    o.build()
+}
+
+/// Bounded per-frame telemetry report (`plugins/vfx/src/particles/mod.rs::VfxParticleSystem::frame_report`, `79f255ab2`).
+pub fn ParticleEffects.frame_report(e: ParticleEffects) -> std.json.Value {
+    e.report_limited(FRAME_REPORT_SOURCE_LIMIT)
+}
+
+// ============================================================================
+// Camera Exclusion Radius Near-Plane Billboard Fade (`d86a73143` ER-116, `f776bf8f4` ER-118)
+// ============================================================================
+
+/// CPU mirror of `plugins/vfx/shaders/emission.wgsl::near_fade(depth, radius, row)` (`f776bf8f4`).
+/// Fades gas/smoke and un-sheeted sprites over two radii of travel; restores full opacity
+/// over one radius for solid (non-gas) sprite sheets so overlapping cards stay opaque at
+/// normal viewing distances. Never mutates simulation or trail history.
+@deterministic
+pub fn billboard_near_fade_sheet(depth: f32, radius: f32, camera_near: f32, solid_sheet: bool) -> f32 {
+    let edge = pe_math.f32_max(camera_near, radius)
+    let width = if solid_sheet { radius } else { 2.0f32 * radius }
+    let span = pe_math.f32_max(width, 0.0001f32)
+    let t = pe_math.f32_clamp((depth - edge) / span, 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+/// CPU mirror of `plugins/vfx/shaders/emission.wgsl::near_fade` for gas/smoke/un-sheeted sprites.
+@deterministic
+pub fn billboard_near_fade(depth: f32, radius: f32, camera_near: f32) -> f32 {
+    billboard_near_fade_sheet(depth, radius, camera_near, false)
+}
+
+/// Evaluates shaded particle opacity at `clip * vec4(center, 1.0)`, applying
+/// `billboard_near_fade` for analytic billboards (`ribbon_segs == 0`) and leaving
+/// multi-segment/stretched ribbons (`ribbon_segs > 0`) untouched (`d86a73143`).
+@deterministic
+pub fn billboard_shaded_opacity(
+    clip: pe_math.Mat4,
+    center: pe_math.Vec3,
+    radius: f32,
+    camera_near: f32,
+    base_opacity: f32,
+    ribbon_segs: u32,
+) -> f32 {
+    if ribbon_segs != 0u32 { return base_opacity }
+    let w = clip.mul_vec4(pe_math.vec4(center.x, center.y, center.z, 1.0f32)).w
+    base_opacity * billboard_near_fade(w, radius, camera_near)
+}
+
+// ============================================================================
+// Gather-Before-Sort Live Sheet Compaction & Indexed Quad Draw (`22491afbd`)
+// ============================================================================
+
+/// Upper-bound sheet dispatch tracking (`plugins/vfx/src/particles/emission.rs::Sheets`, `22491afbd`).
+/// Replaces per-emitter `runs` ranges: `particle_gather.wgsl` compacts live sheet slots
+/// directly into `ranks` before `particle_order.wgsl` sorts only the visible count.
+@derive(Copy, Eq, Show)
+pub struct SheetOrderState {
+    pub count: u32
+    pub places: u32
+    pub capacity: u32
+}
+
+pub fn SheetOrderState.new(capacity: u32) -> SheetOrderState {
+    SheetOrderState { count: 0u32, places: 0u32, capacity }
+}
+
+pub fn SheetOrderState.begin(mut s: SheetOrderState) {
+    s.count = 0u32
+}
+
+pub fn SheetOrderState.include(mut s: SheetOrderState, sheet: u32, count: u32) {
+    if sheet != 0u32 {
+        let room = if s.capacity >= s.count { s.capacity - s.count } else { 0u32 }
+        s.count += if count < room { count } else { room }
+    }
+}
+
+/// Header words `[0, count, 0, places]` written to `SheetTable.head` (`22491afbd`).
+@deterministic
+pub fn SheetOrderState.table_head(s: SheetOrderState) -> [u32; 4] {
+    [0u32, s.count, 0u32, s.places]
+}
+
+/// Output of the gather-then-sort pipeline (`particle_gather.wgsl` -> `particle_order.wgsl`).
+pub struct DrawnCompactResult {
+    /// Indirect indexed draw arguments `[indexCount=6, instanceCount, firstIndex=0, baseVertex=0, firstInstance=0]`.
+    pub arguments: [u32; 5]
+    /// Number of visible sheet sprites sorted into `drawn[0..sheet_count]`.
+    pub sheet_count: u32
+    /// Number of visible ordinary sprites compacted into `drawn[sheet_count..sheet_count+ordinary_count]`.
+    pub ordinary_count: u32
+    /// Compacted draw buffer: farthest-to-nearest live sheets followed by ordinary sprites in slot order.
+    pub drawn: Vec<VfxParticleSpriteGpu>
+}
+
+/// Exact CPU mirror of `particle_gather.wgsl` followed by `particle_order.wgsl` (`22491afbd`):
+/// 1. `tally` / `place` / `gather`: counts visible ordinary sprites (`shape.x < (1 << SHEET_SHIFT)`)
+///    and visible sheet sprites (`shape.x >= (1 << SHEET_SHIFT)`), caps sheets at `sheet_room`,
+///    writes `[6, ordinary + sheet_count, 0, 0, 0]` to `arguments`, copies ordinary sprites to
+///    `drawn[sheet_count..]`, and writes live sheet slots `(0, slot)` into `ranks[0..sheet_count]`.
+/// 2. `rank` / `merge_far` / `merge_near` / `write_order`: ranks each live sheet slot by
+///    `0x7f800000 - min(bitcast<u32>(distance(pos, eye)), 0x7f800000)` with ascending `slot`
+///    tie-breaker, sorts farthest-to-nearest, and writes `drawn[0..sheet_count]`.
+@deterministic
+pub fn gather_and_sort_particles(
+    sprites: [VfxParticleSpriteGpu],
+    sheet_room: u32,
+    eye: pe_math.Vec3,
+) -> DrawnCompactResult {
+    let sheet_bit: u32 = 1u32 << SHEET_SHIFT
+    let ordinary_slots = Vec.new<u32>()
+    let sheet_slots = Vec.new<u32>()
+    for i in 0u64..sprites.len() {
+        let p = std.simd.f32x4.to_array(sprites[i].pos)
+        let c = std.simd.f32x4.to_array(sprites[i].color)
+        if p[3u64] > 0.0f32 && c[3u64] > 0.0f32 {
+            let s = std.simd.f32x4.to_array(sprites[i].shape)
+            let code = s[0u64].to_u32()
+            if code < sheet_bit {
+                ordinary_slots.push(i.to_u32())
+            } else if sheet_slots.len().to_u32() < sheet_room {
+                sheet_slots.push(i.to_u32())
+            }
+        }
+    }
+    let sheet_count = sheet_slots.len().to_u32()
+    let ordinary_count = ordinary_slots.len().to_u32()
+    let total = sheet_count + ordinary_count
+    let arguments: [u32; 5] = [6u32, total, 0u32, 0u32, 0u32]
+
+    let ranks = Vec.with_capacity<(u32, u32)>(sheet_slots.len())
+    for i in 0u64..sheet_slots.len() {
+        let slot = sheet_slots[i]
+        let p = std.simd.f32x4.to_array(sprites[slot.to_u64()].pos)
+        let dist = pe_math.vec3(p[0u64], p[1u64], p[2u64]).sub(eye).length()
+        let dist_bits = std.f32.to_bits(dist)
+        let clamped = if dist_bits < 0x7f80_0000u32 { dist_bits } else { 0x7f80_0000u32 }
+        ranks.push((0x7f80_0000u32 - clamped, slot))
+    }
+    ranks.sort_by(|a: (u32, u32), b: (u32, u32)| -> Ordering {
+        if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
+    })
+
+    let drawn = Vec.with_capacity<VfxParticleSpriteGpu>(total.to_u64())
+    for i in 0u64..ranks.len() {
+        drawn.push(sprites[ranks[i].1.to_u64()])
+    }
+    for i in 0u64..ordinary_slots.len() {
+        drawn.push(sprites[ordinary_slots[i].to_u64()])
+    }
+    DrawnCompactResult { arguments, sheet_count, ordinary_count, drawn: move drawn }
+}

@@ -1,0 +1,87 @@
+/// Tick publication and birth history use the actual browser session and
+/// handle ABI even in the native regression.
+namespace pe_player_web
+
+priv const WORKER_WORLD: str = """
+{
+  "game":{"schema":1,"id":"workers","name":"Worker ticks","scene":"main","seed":4,
+    "rules":"game","terrain":{"form":"flat","water":"dry"},"environment":{},
+    "play":{"state":{},"controls":{"move":false,"actions":[]}}},
+  "scene":{"schema":1,"scene":"main","entities":[
+    {"id":"eye","name":"Eye","components":{"Transform":{"translation":[0,3,8]},"Camera":{"target":[0,1,0],"fov":50}}},
+    {"id":"tail","name":"Tail","components":{"Transform":{"translation":[1,2,3]},"Driver":{},
+      "Emitter":{"kind":"smoke","color":"#ffaa33","rate":120,"simulation":{"space":"world","capacity":30,"lifetime":1}}}},
+    {"id":"local","name":"Local","components":{"Transform":{"translation":[2,1,2]},"Driver":{},
+      "Emitter":{"kind":"smoke","color":"#0088ee","rate":10,"simulation":{"space":"local","capacity":9,"lifetime":1}}}}
+  ]},"scripts":{},"assets":{}
+}
+"""
+
+test "A detached tick publishes only once and a late command invalidates the result" {
+    let text: [u8] = WORKER_WORLD
+    let gh = pe_game_open(text, [])
+    assert gh != 0u64
+    let job = pe_tick_begin(gh)
+    assert job != 0u64
+    let first = pe_tick_record(gh, 1u32)
+    let second = pe_tick_record(gh, 2u32)
+    assert first != 0u64 && second != 0u64
+    assert pe_tick_calculate(job, first)
+    assert pe_tick_calculate(job, second)
+    assert pe_game_tick(gh) == 0u32
+    assert pe_tick_publish(gh, first) == 1i32
+    assert pe_tick_publish(gh, first) == 0i32
+    assert pe_game_tick(gh) == 1u32
+    let input: [u8] = "{\"moveX\":1}"
+    assert pe_game_controls(gh, input) >= 0i64
+    assert pe_tick_publish(gh, second) == 0i32
+    assert pe_game_tick(gh) == 1u32
+    pe_tick_close(job)
+    assert pe_game_advance(gh, 1u32) == 2i64
+    assert pe_game_close(gh)
+}
+
+test "World trails follow every successful tick, snapshot independently, and replay identically" {
+    let .Ok(session) = WebGameSession.open(WORKER_WORLD, []) else { assert false; return }
+    assert session.started_as_game
+    let before = session.run.state.play.clone_arcade()
+    assert session.advance(8u32) == .Ok(8u32)
+    let .Some(history) = session.run.state.play.history else { assert false; return }
+    let .Some(tail) = history.book.find("tail") else { assert false; return }
+    assert history.book.game_trail(tail).last_tick == 8u32
+    assert history.book.game_trail(tail).total_births >= 14u32
+    let .Some(old) = before.history else { assert false; return }
+    assert old.book.game_trail(tail).last_tick == 0u32
+    let digest = session.digest()
+    let save = session.save_json()
+    assert session.seek(0u32) == .Ok(0u32)
+    assert session.restore_json(save) is .Ok(_)
+    assert session.digest() == digest
+}
+
+
+test "Worker snapshots have one owner and a bounded fallback" {
+    let text: [u8] = WORKER_WORLD
+    let gh = pe_game_open(text, [])
+    assert gh != 0u64
+    assert pe_discard_take(gh, true, true) == 0u64
+    let job = pe_tick_begin(gh)
+    assert job != 0u64
+    for tick in 1u32..8u32 {
+        let row = pe_tick_record(gh, tick)
+        assert row != 0u64 && pe_tick_calculate(job, row)
+        assert pe_tick_publish(gh, row) == 1i32
+    }
+    for _ in 0u64..world.RETIRE_BIN_LIMIT {
+        let batch = pe_discard_take(gh, true, true)
+        assert batch != 0u64 && pe_discard_release(batch)
+        assert !pe_discard_release(batch)
+    }
+    assert pe_discard_take(gh, true, true) == 0u64
+    let row = pe_tick_record(gh, 8u32)
+    assert pe_tick_calculate(job, row) && pe_tick_publish(gh, row) == 1i32
+    assert pe_discard_take(gh, true, false) == 0u64
+    assert pe_discard_take(gh, true, true) == 0u64
+    pe_tick_close(job)
+    assert pe_game_close(gh)
+}

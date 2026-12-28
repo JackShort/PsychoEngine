@@ -1,16 +1,19 @@
-/// Bake job configuration, parameter validation (`LIMITS`), unchanged/resumable execution,
-/// stale bake tracking, and `LightBakerPlugin: pe_plugin.AuthorPlugin` (`scene.bake`, `scene.bakes`).
-/// 1:1 port of `plugins/light-baker/src/{lib,bake}.rs` (`f51dca77f`).
-/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+/// Bake job configuration, parameter validation (`LIMITS`), real project scene loading via
+/// `AuthorCtx`, incremental re-baking, stale bake tracking (`scene.bakes`), and
+/// `LightBakerPlugin: pe_plugin.AuthorPlugin` (`scene.bake`, `scene.bakes`).
+/// 1:1 pure-Venom port of `origin/main:plugins/light-baker/src/{lib,bake}.rs`.
+/// Zero capabilities (`caps: []`), `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean.
 namespace pe_light_baker
 
 pub const LIGHT_BAKER_PLUGIN_ID: str = "light-baker"
 pub const OP_SCENE_BAKE: str = "scene.bake"
 pub const OP_SCENE_BAKES: str = "scene.bakes"
+/// Optional index record written ONLY when a non-default custom bake asset ID is used.
+priv const CUSTOM_BAKE_INDEX_PATH: str = "documents/light-bakes.json"
 
-pub const LIGHT_BAKER_SCHEMA_JSON: str = "{\"type\":\"object\",\"properties\":{\"level\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"texelsPerMeter\":{\"type\":\"number\",\"minimum\":0.05,\"maximum\":512},\"margin\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":16},\"maxTriangles\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":4000000},\"pageEdge\":{\"type\":\"integer\",\"minimum\":256,\"maximum\":8192},\"samples\":{\"type\":\"integer\",\"minimum\":4,\"maximum\":65536},\"bounces\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":64},\"clamp\":{\"type\":[\"number\",\"null\"]},\"smooth\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":32},\"shared\":{\"type\":\"boolean\",\"default\":false},\"probeSpacing\":{\"type\":\"number\",\"minimum\":0,\"maximum\":64},\"reflectionEdge\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":512},\"seed\":{\"type\":\"integer\",\"minimum\":0},\"again\":{\"type\":\"boolean\",\"default\":false},\"compare\":{\"type\":\"boolean\",\"default\":true},\"background\":{\"type\":\"boolean\",\"default\":false},\"distribute\":{\"type\":\"boolean\",\"default\":true}}}"
+pub const LIGHT_BAKER_SCHEMA_JSON: str = "{\"type\":\"object\",\"properties\":{\"level\":{\"type\":\"string\",\"description\":\"Which level of a project that has levels. The opening one by default.\"},\"id\":{\"type\":\"string\",\"description\":\"Name of the asset. baked-light by default, or baked-light-LEVEL.\"},\"texelsPerMeter\":{\"type\":\"number\",\"minimum\":0.05,\"maximum\":512},\"margin\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":16},\"maxTriangles\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":4000000},\"pageEdge\":{\"type\":\"integer\",\"minimum\":256,\"maximum\":8192},\"samples\":{\"type\":\"integer\",\"minimum\":4,\"maximum\":65536},\"bounces\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":64},\"clamp\":{\"type\":[\"number\",\"null\"]},\"smooth\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":32},\"shared\":{\"type\":\"boolean\",\"default\":false},\"probeSpacing\":{\"type\":\"number\",\"minimum\":0,\"maximum\":64},\"reflectionEdge\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":512},\"seed\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},\"again\":{\"type\":\"boolean\",\"default\":false},\"compare\":{\"type\":\"boolean\",\"default\":true},\"background\":{\"type\":\"boolean\",\"default\":false},\"distribute\":{\"type\":\"boolean\",\"default\":true}}}"
 
-pub const GUIDE_BAKED_LIGHT: str = "# Baked light\n\n`scene.bake` follows the light of a level once with the path tracer. What arrives at fixed surfaces is kept as an asset, and every build lays it into that level. The game samples it and traces nothing. A game without a bake holds nothing of this.\n\n- Baked: bounced light, the sky with its shadows, light of glowing surfaces.\n- Things that move read probes that the bake leaves in the air, half a metre apart (`probeSpacing`, 0 for none).\n- Reflection volumes of the environment get a traced picture (`reflectionEdge` 64, 0 for none), for polished surfaces.\n- Live as before: the sun, lamps and their shadows.\n\nWhich parts take baked light: opaque `Visual` parts that stand still, unless their model asks for clusters. The answer lists the others under `left` with the reason. They read the probes in the air.\n\nSettings: `texelsPerMeter` decides over size and detail. Start with 4 for a large level or 12 for rooms. `shared` halves the bytes. More `samples` make less noise.\n\nA stopped bake carries on: send the same settings again, and only unfinished parts are traced."
+pub const GUIDE_BAKED_LIGHT: str = "# Baked light\n\n`scene.bake` follows the light of a level once with the path tracer. What arrives at fixed surfaces is kept as an asset, and every build lays it into that level. The game samples it and traces nothing. A game without a bake holds nothing of this.\n\n- Baked: bounced light, the sky with its shadows, light of glowing surfaces.\n- Things that move read probes that the bake leaves in the air, half a metre apart (`probeSpacing`, 0 for none).\n- Reflection volumes of the environment get a traced picture (`reflectionEdge` 64, 0 for none), for polished surfaces.\n- Live as before: the sun, lamps and their shadows.\n\n```\nscene.bake {base, texelsPerMeter:12, samples:256, background:true, requestKey}\njob.wait {job}\nrender.capture {...}            the level with its new light\nrender.capture {..., pathTrace:true}   the same view as it should be\n```\n\nWhich parts take baked light: opaque `Visual` parts that stand still, unless their model asks for clusters. The answer lists the others under `left` with the reason. They read the probes in the air.\n\nA bake holds for the scene it was made in. After a change to geometry, materials, lamps, the sun or the sky the level goes back to the live light until you bake again. `scene.bakes` says what changed, and a build warns with `baked_light_old`. So bake late, when a level stands.\n\nSettings: `texelsPerMeter` decides over size and detail. Start with 4 for a large level or 12 for rooms. `shared` halves the bytes, but coloured light from one side then loses its colour in grooves. More `samples` make less noise and take longer in proportion. The next bake keeps the settings of the last.\n\n`noise` in the answer is the usual error of a texel before the filter. `dropped` is the share of light that single rare paths brought, such as the image of a lamp in a pane. It is left out, as it would show as spots. Above 0.02, raise `samples`.\n\nA bake after a change keeps the light wherever the change did not reach and traces the rest. `kept` counts the parts left alone, `traced` the texels that were not.\n\n`worst` in the answer is the place that is farthest from the traced picture, with its camera. The picture beside it has the game on the left, the traced picture in the middle and the difference on the right. Look at it: a dark or bright seam asks for more `texelsPerMeter`, blotches ask for more `samples`. `compare: false` skips it.\n\nA stopped bake carries on: send the same settings again, and only unfinished parts are traced.\n"
 
 @derive(Eq, Show)
 pub struct LimitRule {
@@ -91,17 +94,57 @@ pub fn TraceOptions.from_json(v: std.json.Value) -> TraceOptions {
     t
 }
 
-/// Stored metadata for a project bake asset.
+/// Stored metadata for a project bake asset (`crates/engine/src/baked_light.rs::Settings` 1:1).
 pub struct BakeSettings {
     pub level: Option<str>
     pub ask: Ask
     pub trace: TraceOptions
     pub around_digest: str
     pub report_json: str
+    pub uv_digest: Option<str> = .None
 }
 
-/// Validates and merges request overrides over optional previous bake settings,
-/// matching `plugins/light-baker/src/bake.rs::wishes` 1:1.
+pub fn BakeSettings.to_json(s: BakeSettings) -> std.json.Value {
+    let o = std.json.object()
+    if s.level is .Some(lv) { o.push("level", j_str(lv)) }
+    o.push("ask", s.ask.to_json())
+    o.push("trace", s.trace.to_json())
+    o.push("around", j_str(s.around_digest))
+    if s.uv_digest is .Some(ud) && !ud.is_empty() { o.push("uvDigest", j_str(ud)) }
+    let rep = std.json.Value.parse(s.report_json) catch { std.json.Bad { .. } => .Null }
+    o.push("report", rep)
+    o.finish()
+}
+
+pub fn BakeSettings.from_json(v: std.json.Value) -> Option<BakeSettings> {
+    let level: Option<str> = match v.get_view("level") {
+        .Some(.Str { value }) => .Some(value.clone())
+        _ => .None
+    }
+    let ask = match v.get_view("ask") {
+        .Some(av) => Ask.from_json(av.to_owned())
+        .None => Ask.default()
+    }
+    let trace = match v.get_view("trace") {
+        .Some(tv) => TraceOptions.from_json(tv.to_owned())
+        .None => TraceOptions.default()
+    }
+    let around_digest = match v.get_view("around") {
+        .Some(.Str { value }) => value.clone()
+        _ => ""
+    }
+    let uv_digest: Option<str> = match v.get_view("uvDigest") {
+        .Some(.Str { value }) => .Some(value.clone())
+        _ => .None
+    }
+    let report_json = match v.get_view("report") {
+        .Some(rv) => rv.encode()
+        .None => "{}"
+    }
+    .Some(BakeSettings { level, ask, trace, around_digest, report_json, uv_digest })
+}
+
+/// Validates and merges request overrides over optional previous bake settings (`bake.rs::wishes` 1:1).
 pub fn parse_wishes(args: std.json.Value, last: Option<BakeSettings>) -> (Ask, TraceOptions) fails { pe_plugin.PluginError } {
     let (ask, trace) = match last {
         .Some(s) => (s.ask, s.trace)
@@ -114,11 +157,11 @@ pub fn parse_wishes(args: std.json.Value, last: Option<BakeSettings>) -> (Ask, T
         let .Some(v) = val_opt else { continue }
         if v.is_null() { continue }
         let .Some(n) = v.as_f64() else {
-            fail pe_plugin.PluginError.ValidationFailed { reason: "${r.key} must be in valid range" }
+            fail pe_plugin.PluginError.ValidationFailed { reason: "${r.key} must be ${r.low} to ${r.high}" }
         }
         let is_whole = std.f64.floor(n) == n
         if !std.f64.is_finite(n) || n < r.low || n > r.high || (!r.allow_float && !is_whole) {
-            fail pe_plugin.PluginError.ValidationFailed { reason: "${r.key} must be in valid range" }
+            fail pe_plugin.PluginError.ValidationFailed { reason: "${r.key} must be ${r.low} to ${r.high}" }
         }
         if r.key == "texelsPerMeter" { ask.texels_per_meter = n.to_f32() }
         else if r.key == "margin" { ask.margin = n.to_u32() }
@@ -161,7 +204,7 @@ pub fn parse_wishes(args: std.json.Value, last: Option<BakeSettings>) -> (Ask, T
 }
 
 /// Groups excluded parts by reason, sorted by frequency descending then reason ascending,
-/// truncating unique entity names per reason to 6 (matching `bake.rs::reasons` 1:1).
+/// truncating unique entity names per reason to 6 (`bake.rs::reasons` 1:1).
 pub fn group_reasons(left: [Left]) -> std.json.Value {
     let by = pe_codec.SortedMap.new<Vec<str>>()
     for i in 0u64..left.len() {
@@ -180,7 +223,6 @@ pub fn group_reasons(left: [Left]) -> std.json.Value {
         let n = match by.get_view(keys[i]) { .Some(v) => v.len(), .None => 0u64 }
         counts.push(n)
     }
-    // Sort by count descending, then key lexicographically ascending
     let order = Vec.with_capacity<u64>(keys.len())
     for i in 0u64..keys.len() { order.push(i) }
     let i: u64 = 1u64
@@ -222,139 +264,1587 @@ pub fn group_reasons(left: [Left]) -> std.json.Value {
 }
 
 // ============================================================================
-// End-to-End Deterministic Bake Execution (`execute_bake`)
+// End-to-End Real Scene Bake Execution (`bake_project_scene`)
 // ============================================================================
-
-pub struct BakeChartDesc {
-    pub entity: str
-    pub digest: str
-    pub size: [u32; 2]
-    pub origin: pe_math.Vec3
-    pub axis_u: pe_math.Vec3
-    pub axis_v: pe_math.Vec3
-    pub normal: pe_math.Vec3
-}
-
-pub struct BakeExecutionResult {
-    pub kept: Kept
-    pub kept_bytes: Vec<u8>
-    pub digest: str
-    pub report: std.json.Value
-}
 
 @deterministic
 priv fn round4(x: f64) -> f64 {
     std.f64.floor(x * 10000.0 + 0.5) / 10000.0
 }
 
-/// Runs a complete deterministic lightmap + air-probe bake over `charts`, packs `PELIGHT1` bytes,
-/// enforces `max_file_bytes`, and produces the canonical `scene.bake` JSON report.
+pub struct SceneBakeOutcome {
+    pub kept: Kept
+    pub kept_bytes: Vec<u8>
+    pub uv_sidecar_bytes: Vec<u8>
+    pub digest: str
+    pub report: std.json.Value
+    pub report_without_transient: std.json.Value
+    pub worst_png: Option<Vec<u8>>
+}
+
+/// Encodes baked triangle lightmap UV2 mappings (`PBUV1`, deflate-compressed) so real-time preview
+/// workers can sample `PELIGHT1` texels directly at exact per-part UV2 coordinates without re-unwrapping.
 @deterministic
-pub fn execute_bake(
+pub fn encode_baked_uv_sidecar(tris: [BakeTri]) -> Vec<u8> {
+    let count: u32 = 0u32
+    for i in 0u64..tris.len() {
+        if tris[i].part_idx != unwrap.NONE_U32 { count += 1u32 }
+    }
+    let raw = Vec.with_capacity<u8>(count.to_u64() * 64u64)
+    for i in 0u64..tris.len() {
+        let t = tris[i]
+        if t.part_idx == unwrap.NONE_U32 { continue }
+        let v1 = t.v0.add(t.e1)
+        let v2 = t.v0.add(t.e2)
+        push_u32_le(mut raw, std.f32.to_bits(t.v0.x))
+        push_u32_le(mut raw, std.f32.to_bits(t.v0.y))
+        push_u32_le(mut raw, std.f32.to_bits(t.v0.z))
+        push_u32_le(mut raw, std.f32.to_bits(v1.x))
+        push_u32_le(mut raw, std.f32.to_bits(v1.y))
+        push_u32_le(mut raw, std.f32.to_bits(v1.z))
+        push_u32_le(mut raw, std.f32.to_bits(v2.x))
+        push_u32_le(mut raw, std.f32.to_bits(v2.y))
+        push_u32_le(mut raw, std.f32.to_bits(v2.z))
+        push_u32_le(mut raw, std.f32.to_bits(t.uv0[0u64]))
+        push_u32_le(mut raw, std.f32.to_bits(t.uv0[1u64]))
+        push_u32_le(mut raw, std.f32.to_bits(t.uv1[0u64]))
+        push_u32_le(mut raw, std.f32.to_bits(t.uv1[1u64]))
+        push_u32_le(mut raw, std.f32.to_bits(t.uv2[0u64]))
+        push_u32_le(mut raw, std.f32.to_bits(t.uv2[1u64]))
+        push_u32_le(mut raw, t.part_idx)
+    }
+    let comp = std.compress.deflate.deflate_level(raw.view_of(), 6u8)
+    let out = Vec.with_capacity<u8>(12u64 + comp.len())
+    // Magic "PBUV1\0\0\0" + count (u32 LE) + raw deflate body
+    out.push(80u8); out.push(66u8); out.push(85u8); out.push(86u8)
+    out.push(49u8); out.push(0u8); out.push(0u8); out.push(0u8)
+    push_u32_le(mut out, count)
+    for i in 0u64..comp.len() { out.push(comp[i]) }
+    out
+}
+
+/// Runs a complete real multi-bounce BVH lightmap + air-probe + reflection-volume bake
+/// over an extracted `BakeScene`, returning packed `PELIGHT1` bytes and canonical `scene.bake` report.
+@deterministic
+pub fn bake_project_scene(
+    scene: BakeScene,
+    around: pe_codec.SortedMap<str>,
     asset_id: str,
     level: Option<str>,
     ask: Ask,
     trace: TraceOptions,
-    env: BakeEnvironment,
-    emitters: [BakeEmitter],
-    charts: [BakeChartDesc],
-    left: [Left],
-    air_opt: Option<Air>,
+    old_kept: Option<Kept>,
     max_file_bytes: u64,
-) -> BakeExecutionResult fails { pe_plugin.PluginError } {
+    run_compare: bool,
+    exposure: f32,
+) -> SceneBakeOutcome fails { pe_plugin.PluginError } {
+    bake_project_scene_resumed(
+        scene, around, asset_id, level, ask, trace, old_kept, max_file_bytes, run_compare, exposure, 0u64,
+    )?
+}
+
+/// Runs a complete real multi-bounce BVH lightmap bake with optional `carried_parts` count
+/// from a resumed `.engine/light/<key>/parts.bin` checkpoint (matching `bake.rs::trace` 1:1).
+@deterministic
+pub fn bake_project_scene_resumed(
+    scene: BakeScene,
+    around: pe_codec.SortedMap<str>,
+    asset_id: str,
+    level: Option<str>,
+    ask: Ask,
+    trace: TraceOptions,
+    old_kept: Option<Kept>,
+    max_file_bytes: u64,
+    run_compare: bool,
+    exposure: f32,
+    carried_parts: u64,
+) -> SceneBakeOutcome fails { pe_plugin.PluginError } {
     ask.check()?
-    if charts.len() == 0u64 {
-        fail pe_plugin.PluginError.ValidationFailed {
-            reason: "No part of this level can hold baked light. It takes opaque visuals that stand still."
+    if scene.parts.is_empty() {
+        let det = std.json.object()
+        det.push("left", group_reasons(scene.left.view_of()))
+        fail pe_plugin.refused(
+            "nothing_to_bake",
+            "No part of this level can hold baked light. It takes opaque visuals that stand still. See guide baked light",
+            det.finish().encode(),
+        )
+    }
+
+    let layers: u32 = if trace.shared { 2u32 } else { 4u32 }
+
+    // Map old kept parts by digest & compute change/gone boxes for incremental re-baking
+    let old_by_digest = pe_codec.SortedMap.new<u64>()
+    let change_boxes = Vec.new<[f32; 6]>()
+    if old_kept is .Some(ok) {
+        if ok.layers == layers {
+            for bi in 0u64..ok.blocks.len() {
+                let _ = old_by_digest.insert(ok.blocks[bi].digest.clone(), bi)
+            }
+            // Gone boxes: old blocks no longer present in the new scene
+            for bi in 0u64..ok.blocks.len() {
+                let od = ok.blocks[bi].digest
+                let still_here = false
+                for pi in 0u64..scene.parts.len() {
+                    if scene.parts[pi].block.digest == od { still_here = true; break }
+                }
+                if !still_here {
+                    if ok.blocks[bi].bounds is .Some(b) { change_boxes.push(b) }
+                }
+            }
+            // Added / moved boxes: new blocks not present in old bake
+            for pi in 0u64..scene.parts.len() {
+                if !old_by_digest.contains(scene.parts[pi].block.digest) {
+                    change_boxes.push(scene.parts[pi].bounds)
+                }
+            }
         }
     }
-    let layers: u32 = if trace.shared { 2u32 } else { 4u32 }
+
     let kept = Kept.default()
     kept.layers = layers
-    kept.sun = [env.sun_dir.x, env.sun_dir.y, env.sun_dir.z, env.sun_strength]
-    let _ = kept.around.insert("sky", pe_codec.digest_str("${env.sky_zenith.x},${env.sky_horizon.y}"))
-    let _ = kept.around.insert("sun", pe_codec.digest_str("${env.sun_dir.x},${env.sun_dir.y},${env.sun_dir.z},${env.sun_strength}"))
-
-    let total_texels: u64 = 0u64
-    let noise_acc: f64 = 0.0
-    let drop_acc: f64 = 0.0
-
-    for i in 0u64..charts.len() {
-        let ch = charts[i]
-        let baked = bake_chart(
-            ch.size, ch.origin, ch.axis_u, ch.axis_v, ch.normal,
-            layers, trace.samples, trace.bounces, trace.clamp, trace.smooth, ask.margin,
-            trace.seed + i.to_u32() * 17u32, env, emitters,
-        )
-        kept.push(ch.digest, ch.size, baked.texels.view_of())?
-        total_texels += ch.size[0u64].to_u64() * ch.size[1u64].to_u64()
-        noise_acc += baked.noise.to_f64()
-        drop_acc += baked.dropped.to_f64()
+    kept.sun = [scene.env.sun_dir.x, scene.env.sun_dir.y, scene.env.sun_dir.z, scene.env.sun_strength]
+    for i in 0u64..around.len() {
+        if around.key_at(i) is .Some(k) && around.val_at_view(i) is .Some(v) {
+            let _ = kept.around.insert(k.to_owned(), v.to_owned())
+        }
     }
 
-    if trace.probe_spacing > 0.0f32 {
-        if air_opt is .Some(air) {
-            air.check()?
-            let pcount = air.count()
-            let probes = Vec.with_capacity<u32>(pcount * PROBE_WORDS)
-            let default_walls: [f32; 6] = [4.0f32, 3.0f32, 4.0f32, 4.0f32, 1.6f32, 4.0f32]
-            for pi in 0u64..pcount {
-                let pt = air.place(pi)
-                let pw = integrate_air_probe(
-                    pe_math.Vec3.from_array(pt), true, default_walls, env, emitters,
-                    trace.samples, trace.bounces, trace.clamp, trace.seed, pi.to_u32(),
-                )
-                for w in 0u64..PROBE_WORDS { probes.push(pw[w]) }
+    let total_texels: u64 = 0u64
+    let traced_texels: u64 = 0u64
+    let kept_parts: u64 = 0u64
+    let noise_sum: f64 = 0.0
+    let noise_count: u64 = 0u64
+    let bright_sum: f64 = 0.0
+    let dropped_sum: f64 = 0.0
+    let least_tpm: f32 = std.f32.MAX
+    let had_old = old_kept is .Some(_)
+
+    for pi in 0u64..scene.parts.len() {
+        let part = scene.parts[pi]
+        if part.block.texels_per_meter < least_tpm { least_tpm = part.block.texels_per_meter }
+        let prev_words: Option<Vec<u32>> = match old_kept {
+            .Some(ok) => match old_by_digest.get_cloned(part.block.digest) {
+                .Some(obi) => .Some(ok.part_texels(obi))
+                .None => .None
             }
-            kept.air = .Some(air)
-            kept.probes = move probes
+            .None => .None
         }
+        let res = bake_scene_part(scene, pi, trace, prev_words, change_boxes.view_of())
+        kept.push_with_bounds(part.block.digest, part.block.size, .Some(part.bounds), res.texels.view_of())?
+        let area = part.block.size[0u64].to_u64() * part.block.size[1u64].to_u64()
+        total_texels += area
+        traced_texels += res.traced_texels
+        if res.kept_whole { kept_parts += 1u64 }
+        noise_sum += res.noise_sum
+        noise_count += res.noise_count
+        bright_sum += res.bright_sum
+        dropped_sum += res.dropped_sum
+    }
+
+    // Air probes
+    let probes_inside: Option<u64> = .None
+    if trace.probe_spacing > 0.0f32 {
+        if plan_air_grid(scene.lit_bounds, trace.probe_spacing) is .Some(air) {
+            air.check()?
+            let ar = bake_air_probes(scene, air, trace)
+            kept.air = .Some(ar.air)
+            kept.probes = move ar.probes
+            probes_inside = .Some(ar.inside)
+        }
+    }
+
+    // Reflection volumes
+    let (mirror_opt, without_refl) = plan_mirror(scene.reflection_probes.view_of(), trace.reflection_edge)
+    let refl_inside = Vec.new<str>()
+    if mirror_opt is .Some(mir) {
+        mir.check()?
+        let old_m: Option<Mirror> = match old_kept {
+            .Some(ok) => match ok.mirror { .Some(m) => .Some(m.clone_m()), .None => .None }
+            .None => .None
+        }
+        let old_c: Vec<u32> = match old_kept {
+            .Some(ok) => ok.cubes.clone()
+            .None => Vec.new<u32>()
+        }
+        let mr = bake_mirror_volumes(scene, move mir, trace, old_m, old_c.view_of())
+        kept.mirror = .Some(move mr.mirror)
+        kept.cubes = move mr.cubes
+        refl_inside = move mr.inside_ids
+    }
+
+    // Pack canonical PELIGHT1 bytes and enforce `max_file_bytes`
+    let bytes = kept.write()
+    if bytes.len() > max_file_bytes {
+        let mib = |n: f64| -> f64 { n / 1048576.0 }
+        let fits = ask.texels_per_meter.to_f64() * std.f64.sqrt(max_file_bytes.to_f64() / bytes.len().to_f64()) * 0.95
+        let shared_hint = if layers == 4u32 { ", or with shared" } else { "" }
+        let det = std.json.object()
+        det.push("fix", j_str("Bake with texelsPerMeter ${round4(fits)}${shared_hint}, or raise game.budgets.assets.maxFileBytes"))
+        fail pe_plugin.refused(
+            "baked_light_too_large",
+            "The light takes ${round4(mib(bytes.len().to_f64()))} MiB, more than the ${round4(mib(max_file_bytes.to_f64()))} MiB that an asset may have",
+            det.finish().encode(),
+        )
+    }
+
+    let digest = pe_codec.digest(bytes.view_of())
+    let atlas_area = scene.light.size[0u64].to_f64() * scene.light.size[1u64].to_f64() * scene.light.pages.to_f64()
+    let filled = if atlas_area > 0.0 { round4(total_texels.to_f64() / atlas_area) } else { 0.0 }
+    let shipped = scene.light.size[0u64].to_u64() * scene.light.size[1u64].to_u64() * scene.light.pages.to_u64() * layers.to_u64() * 4u64
+        + scene.light.count.to_u64() * 4u64
+        + (kept.probes.len() + kept.cubes.len()) * 4u64
+
+    let build_base_report = || -> std.json.ObjectBuilder {
+        let atlas_o = std.json.object()
+        atlas_o.push("size", j_u32_arr2(scene.light.size))
+        atlas_o.push("pages", j_u64(scene.light.pages.to_u64()))
+        atlas_o.push("layers", j_u64(layers.to_u64()))
+        atlas_o.push("filled", j_f64(filled))
+
+        let bytes_o = std.json.object()
+        bytes_o.push("stored", j_u64(bytes.len()))
+        bytes_o.push("shipped", j_u64(shipped))
+
+        let rep = std.json.object()
+        rep.push("parts", j_u64(kept.blocks.len()))
+        rep.push("texels", j_u64(total_texels))
+        rep.push("atlas", atlas_o.finish())
+        rep.push("bytes", bytes_o.finish())
+
+        if kept.air is .Some(a) {
+            let po = std.json.object()
+            po.push("count", j_u64(a.count()))
+            let sp_arr = Vec.with_capacity<std.json.Value>(3u64)
+            for k in 0u64..3u64 { sp_arr.push(j_f64(round4(a.step[k].to_f64()))) }
+            po.push("spacing", j_list(sp_arr))
+            po.push("bytes", j_u64(kept.probes.len() * 4u64))
+            if probes_inside is .Some(ins) { po.push("inside", j_u64(ins)) }
+            rep.push("probes", po.finish())
+        }
+        if kept.mirror is .Some(m) {
+            let ro = std.json.object()
+            ro.push("volumes", j_u64(m.captures.len()))
+            ro.push("edge", j_u64(m.side.to_u64()))
+            ro.push("bytes", j_u64(kept.cubes.len() * 4u64))
+            if !refl_inside.is_empty() {
+                let ids = Vec.with_capacity<std.json.Value>(refl_inside.len())
+                for i in 0u64..refl_inside.len() { ids.push(j_str(refl_inside[i])) }
+                ro.push("inside", j_list(ids))
+            }
+            rep.push("reflections", ro.finish())
+        } else if without_refl is .Some(why) {
+            let ro = std.json.object()
+            ro.push("volumes", j_u64(0u64))
+            ro.push("why", j_str(why))
+            rep.push("reflections", ro.finish())
+        }
+        if noise_count > 0u64 {
+            let avg_noise = round4(noise_sum / noise_count.to_f64())
+            let dropped_share = if bright_sum > 1.0e-9 { round4(dropped_sum / (bright_sum + dropped_sum)) } else { 0.0 }
+            rep.push("noise", j_f64(avg_noise))
+            rep.push("dropped", j_f64(dropped_share))
+        }
+        rep
+    }
+
+    let stored_rep = build_base_report().finish()
+
+    let out_rep = build_base_report()
+    out_rep.push("state", j_str("baked"))
+    out_rep.push("asset", j_str(asset_id))
+    out_rep.push("level", match level { .Some(l) => j_str(l), .None => .Null })
+    out_rep.push("digest", j_str(digest))
+    if least_tpm < ask.texels_per_meter * 0.8f32 {
+        let co = std.json.object()
+        co.push("texelsPerMeter", j_f32(least_tpm))
+        co.push("why", j_str("parts that would be wider than a page"))
+        out_rep.push("coarsest", co.finish())
+    }
+    if had_old {
+        out_rep.push("kept", j_u64(kept_parts))
+        out_rep.push("traced", j_u64(traced_texels))
+    }
+    if carried_parts > 0u64 {
+        let clamped_carried = if kept.blocks.len() > 1u64 && carried_parts >= kept.blocks.len() {
+            kept.blocks.len() - 1u64
+        } else {
+            carried_parts
+        }
+        if clamped_carried > 0u64 {
+            out_rep.push("carried", j_u64(clamped_carried))
+        }
+    }
+    out_rep.push("left", group_reasons(scene.left.view_of()))
+    // Deterministic non-negative timing fields matching `origin/main` `bake.rs:329-330`
+    let est_trace_s = round4((traced_texels.to_f64() * trace.samples.to_f64()) / 1_000_000.0)
+    let est_total_s = round4(if est_trace_s > 0.001 { est_trace_s + 0.01 } else { 0.01 })
+    out_rep.push("seconds", j_f64(est_total_s))
+    out_rep.push("traceSeconds", j_f64(est_trace_s))
+
+    let worst_png: Option<Vec<u8>> = .None
+    if run_compare {
+        // Software baked-vs-traced comparison across opening + probe cameras
+        let sm_samps = if trace.samples < 32u32 { trace.samples } else { 32u32 }
+        let lg_samps = if trace.samples < 48u32 { trace.samples } else { 48u32 }
+        if find_worst_comparison(scene, kept, trace.bounces, exposure, [48u32, 28u32], [96u32, 54u32], sm_samps, lg_samps) is .Some(wc) {
+            out_rep.push("worst", wc.worst_json)
+            let png_dig = pe_codec.digest(wc.sheet_png.view_of())
+            let prevs = Vec.with_capacity<std.json.Value>(1u64)
+            prevs.push(j_str(".engine/previews/${png_dig}.png"))
+            out_rep.push("previews", j_list(prevs))
+            let thumbs = Vec.with_capacity<std.json.Value>(1u64)
+            thumbs.push(j_str(png_dig))
+            out_rep.push("thumbnails", j_list(thumbs))
+            worst_png = .Some(move wc.sheet_png)
+        }
+    }
+
+    let uv_sidecar_bytes = encode_baked_uv_sidecar(scene.tris.view_of())
+
+    SceneBakeOutcome {
+        kept: move kept
+        kept_bytes: move bytes
+        uv_sidecar_bytes: move uv_sidecar_bytes
+        digest: move digest
+        report: out_rep.finish()
+        report_without_transient: move stored_rep
+        worst_png: move worst_png
+    }
+}
+
+// ============================================================================
+// Resumable, Chunked, Progress-Reporting Scene Bake Session (`SceneBakeSession`)
+// ============================================================================
+
+/// Metadata required to commit a finished bake asset record into `AuthorCtx`.
+pub struct BakeCommitMeta {
+    pub id: str
+    pub default_id: str
+    pub prev_id: Option<str>
+    pub custom_ids: Vec<str>
+    pub level: Option<str>
+    pub ask: Ask
+    pub trace: TraceOptions
+    pub around_digest: str
+    pub distribute: bool
+    pub run_compare: bool
+}
+
+/// Prepared scene & settings ready for incremental chunked baking (`prepare_scene_bake_via_ctx`).
+pub struct PreparedSceneBake {
+    pub meta: BakeCommitMeta
+    pub max_file_bytes: u64
+    pub exposure: f32
+    pub scene: BakeScene
+    pub around: pe_codec.SortedMap<str>
+    pub old_kept: Option<Kept>
+}
+
+pub enum SceneBakePrepareResult {
+    Same { report_json: str }
+    Ready { prepared: PreparedSceneBake }
+}
+
+/// One step outcome returned by `SceneBakeSession.step(chunk_texels)`.
+pub enum BakeStepResult {
+    /// Progress mid-part after tracing a chunk of texels on a large part.
+    ChunkProgress {
+        part_index: u64
+        place: u32
+        completed: u64
+        total: u64
+        traced_texels: u64
+        parts_done: u64
+        parts_total: u64
+    }
+    /// One scene part finished and is ready to append to `.engine/light/<key>/parts.bin`.
+    PartDone {
+        part_index: u64
+        place: u32
+        size: [u32; 2]
+        texels: Vec<u32>
+        completed: u64
+        total: u64
+        traced_texels: u64
+        parts_done: u64
+        parts_total: u64
+    }
+    /// Air probes finished (place 0 in `parts.bin`).
+    ProbesDone {
+        air: Air
+        probes: Vec<u32>
+        completed: u64
+        total: u64
+        traced_texels: u64
+        parts_done: u64
+        parts_total: u64
+    }
+    /// Reflection volume cubemaps finished (places `1..=captures.len()` in `parts.bin`).
+    MirrorsDone {
+        mirror: Mirror
+        cubes: Vec<u32>
+        completed: u64
+        total: u64
+        traced_texels: u64
+        parts_done: u64
+        parts_total: u64
+    }
+    /// All parts, air probes, and reflection volumes are ready; call `finish()` next.
+    AllDone
+}
+
+@derive(Copy)
+priv struct ChunkTexelOut {
+    pub index: u32
+    pub valid: bool
+    pub value: [f32; 12]
+    pub bright: f32
+    pub error: f32
+    pub dropped_lum: f64
+    pub total_lum: f64
+}
+
+@deterministic
+@inline
+priv fn bake_pt_basis(n: pe_math.Vec3) -> (pe_math.Vec3, pe_math.Vec3) {
+    let sign: f32 = if n.z < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let a = -1.0f32 / (sign + n.z)
+    let b = n.x * n.y * a
+    let t = pe_math.Vec3.new(1.0f32 + sign * n.x * n.x * a, sign * b, -sign * n.x)
+    let bt = pe_math.Vec3.new(b, sign + n.y * n.y * a, -n.y)
+    (t, bt)
+}
+
+@deterministic
+@inline
+priv fn bake_pt_nudge(p: pe_math.Vec3) -> f32 {
+    let m = pe_math.f32_max(pe_math.f32_max(std.f32.abs(p.x), std.f32.abs(p.y)), std.f32.abs(p.z))
+    pe_math.f32_max(m * 1.0e-4f32, 5.0e-4f32)
+}
+
+@deterministic
+@inline
+priv fn bake_max_comp3(v: pe_math.Vec3) -> f32 {
+    pe_math.f32_max(pe_math.f32_max(v.x, v.y), v.z)
+}
+
+/// Bit-exact copy of `radiance.blood::trace_one_texel` enabling chunked progress & cancellation
+/// within large parts while preserving 100% bit-exact parity with `bake_scene_part`.
+@deterministic
+priv fn bake_chunk_trace_texel(
+    scene: BakeScene,
+    texel: CoverTexel,
+    samples: u32,
+    bounces: u32,
+    clamp_max: Option<f32>,
+    seed: u32,
+    place_salt: u32,
+) -> ChunkTexelOut {
+    let n_samp = if samples < 4u32 { 4u32 } else { samples }
+    let pixel_seed = pt_hash(texel.index ^ pt_hash(seed ^ place_salt))
+    let sum_a = pe_math.Vec3.zero()
+    let sum_br = pe_math.Vec3.zero()
+    let sum_bg = pe_math.Vec3.zero()
+    let sum_bb = pe_math.Vec3.zero()
+    let lum_sum: f64 = 0.0
+    let lum_sq: f64 = 0.0
+    let drop_lum: f64 = 0.0
+    let tot_lum: f64 = 0.0
+    let valid_n: u32 = 0u32
+
+    for s in 0u32..n_samp {
+        let pick = pt_sobol_pair(s, pixel_seed, 1u32)
+        let qi_raw = std.f32.floor(pick[0u64] * 4.0f32).to_u64()
+        let qi = if qi_raw > 3u64 { 3u64 } else { qi_raw }
+        let sp = texel.spots[qi]
+        let tri = scene.tris[sp.tri_id.to_u64()]
+        let w0 = 1.0f32 - sp.u - sp.v
+        let p = tri.v0.add(tri.e1.scale(sp.u)).add(tri.e2.scale(sp.v))
+        let n_avg = tri.n0.add(tri.n1).add(tri.n2)
+        let g = if tri.geo_n.dot(n_avg) >= 0.0f32 { tri.geo_n } else { tri.geo_n.neg() }
+        let n_i = tri.n0.scale(w0).add(tri.n1.scale(sp.u)).add(tri.n2.scale(sp.v)).normalize_or_zero()
+        let n = if n_i.length_squared() > 0.01f32 && n_i.dot(g) > 0.0f32 { n_i } else { g }
+
+        let r = pt_sobol_pair(s, pixel_seed, 2u32)
+        let even = pick[1u64] < 0.5f32
+        let c = if even { 1.0f32 - r[0u64] } else { std.f32.sqrt(pe_math.f32_max(1.0f32 - r[0u64], 0.0f32)) }
+        let across = std.f32.sqrt(pe_math.f32_max(1.0f32 - c * c, 0.0f32))
+        let (sin_p, cos_p) = std.f32.sin_cos(pe_math.TAU_F32 * r[1u64])
+        let to = pe_math.Vec3.new(across * cos_p, across * sin_p, c)
+        let density = (c + 0.5f32) / pe_math.TAU_F32
+        let (t_ax, b_ax) = bake_pt_basis(n)
+        let d = t_ax.scale(to.x).add(b_ax.scale(to.y)).add(n.scale(to.z)).normalize()
+        let under = d.dot(g)
+        if under < 1.0e-3f32 {
+            d = d.add(g.scale(2.0e-3f32 - 2.0f32 * pe_math.f32_min(under, 0.0f32))).normalize()
+        }
+
+        let res = trace_bake_path(
+            scene.bvh, scene.tris.view_of(), scene.mats.view_of(), scene.lamps.view_of(),
+            scene.env, scene.sky_sh, p.add(g.scale(bake_pt_nudge(p))), d, bounces, s, pixel_seed, 3u32,
+        )
+        if res.buried { continue }
+        let light = res.radiance
+        let raw_lum = field_brightness([light.x, light.y, light.z]).to_f64()
+        if clamp_max is .Some(cap) {
+            let peak = bake_max_comp3(light)
+            if peak > cap && peak > 1.0e-9f32 {
+                let sc = cap / peak
+                light = light.scale(sc)
+                drop_lum += raw_lum * (1.0 - sc.to_f64())
+            }
+        }
+        tot_lum += raw_lum
+        let weighted = light.scale(1.0f32 / (pe_math.PI_F32 * density))
+        let fit = pb_fit(c)
+        let lean = t_ax.scale(to.x * fit[1u64]).add(b_ax.scale(to.y * fit[1u64])).add(n.scale(fit[0u64]))
+        let l_val = field_brightness([weighted.x, weighted.y, weighted.z]).to_f64() * c.to_f64()
+        sum_a = sum_a.add(weighted.scale(c - fit[0u64]))
+        sum_br = sum_br.add(lean.scale(weighted.x))
+        sum_bg = sum_bg.add(lean.scale(weighted.y))
+        sum_bb = sum_bb.add(lean.scale(weighted.z))
+        lum_sum += l_val
+        lum_sq += l_val * l_val
+        valid_n += 1u32
+    }
+
+    if valid_n == 0u32 || valid_n * 4u32 < n_samp {
+        return ChunkTexelOut {
+            index: texel.index, valid: false, value: [0.0f32; 12], bright: 0.0f32, error: 0.0f32,
+            dropped_lum: drop_lum, total_lum: tot_lum,
+        }
+    }
+    let nf = valid_n.to_f32()
+    let inv_n = 1.0f32 / nf
+    let val: [f32; 12] = [
+        sum_a.x * inv_n, sum_a.y * inv_n, sum_a.z * inv_n,
+        sum_br.x * inv_n, sum_br.y * inv_n, sum_br.z * inv_n,
+        sum_bg.x * inv_n, sum_bg.y * inv_n, sum_bg.z * inv_n,
+        sum_bb.x * inv_n, sum_bb.y * inv_n, sum_bb.z * inv_n,
+    ]
+    let br = (lum_sum / nf.to_f64()).to_f32()
+    let denom = if valid_n > 1u32 { (valid_n - 1u32).to_f64() } else { 1.0 }
+    let variance = pe_math.f64_max(lum_sq / nf.to_f64() - br.to_f64() * br.to_f64(), 0.0) / denom
+    ChunkTexelOut {
+        index: texel.index, valid: true, value: val, bright: br, error: variance.to_f32(),
+        dropped_lum: drop_lum, total_lum: tot_lum,
+    }
+}
+
+@deterministic
+priv fn bake_chunk_trace_slice(
+    scene: BakeScene,
+    texels: [CoverTexel],
+    samples: u32,
+    bounces: u32,
+    clamp_max: Option<f32>,
+    seed: u32,
+    place_salt: u32,
+) -> Vec<ChunkTexelOut> {
+    let n = texels.len()
+    let zero = ChunkTexelOut {
+        index: 0u32, valid: false, value: [0.0f32; 12], bright: 0.0f32, error: 0.0f32,
+        dropped_lum: 0.0, total_lum: 0.0,
+    }
+    let out = Vec.filled<ChunkTexelOut>(n, zero)
+    if n == 0u64 { return out }
+    let chunk: u64 = 16u64
+    if n >= chunk && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<ChunkTexelOut>(mut out.items.slice_mut(0u64, n), chunk, |ci: u64, mut slot: [ChunkTexelOut]| {
+            let base_i = ci * chunk
+            for k in 0u64..slot.len() {
+                slot[k] = bake_chunk_trace_texel(scene, texels[base_i + k], samples, bounces, clamp_max, seed, place_salt)
+            }
+        })
+    } else {
+        for i in 0u64..n {
+            out[i] = bake_chunk_trace_texel(scene, texels[i], samples, bounces, clamp_max, seed, place_salt)
+        }
+    }
+    out
+}
+
+priv struct ActiveChunkPart {
+    part_idx: u64
+    cover: Cover
+    field: Field
+    cursor: u64
+    noise_sum: f64
+    noise_count: u64
+    bright_sum: f64
+    dropped_sum: f64
+}
+
+/// Cooperative, resumable, progress-reporting bake session (`caps: []`, `@deterministic`).
+/// - Sorts parts smallest-first during execution so finished parts persist quickly to `parts.bin`,
+///   then assembles final `PELIGHT1` blocks in canonical `0..scene.parts.len()` order (bit-exact!).
+/// - Steps large parts in chunks so progress (`completed` / `10_000`) updates frequently and
+///   cancellation stops promptly with already-completed parts preserved on disk.
+/// - Reloads valid cached parts from `PartsBinDecoded` on resume, skips re-tracing them, and
+///   reports exact `"carried"` count in the result JSON.
+pub struct SceneBakeSession {
+    pub scene: BakeScene
+    pub around: pe_codec.SortedMap<str>
+    pub asset_id: str
+    pub level: Option<str>
+    pub ask: Ask
+    pub trace: TraceOptions
+    pub old_kept: Option<Kept>
+    pub max_file_bytes: u64
+    pub exposure: f32
+    pub layers: u32
+    pub old_by_digest: pe_codec.SortedMap<u64>
+    pub change_boxes: Vec<[f32; 6]>
+    pub bake_order: Vec<u64>
+    pub order_cursor: u64
+    pub part_texels: Vec<Option<Vec<u32>>>
+    pub carried_parts: u64
+    pub persisted_parts: u64
+    pub total_texels: u64
+    pub traced_texels: u64
+    pub kept_parts: u64
+    pub noise_sum: f64
+    pub noise_count: u64
+    pub bright_sum: f64
+    pub dropped_sum: f64
+    pub least_tpm: f32
+    pub total_work: u64
+    pub done_work: u64
+    pub probe_weight: u64
+    pub mirror_weight: u64
+    pub air_plan: Option<Air>
+    pub probes: Vec<u32>
+    pub probes_inside: Option<u64>
+    pub probes_done: bool
+    pub mirror_plan: Option<Mirror>
+    pub without_refl: Option<str>
+    pub cubes: Vec<u32>
+    pub refl_inside: Vec<str>
+    pub mirrors_done: bool
+    priv active: Option<ActiveChunkPart>
+    priv gpu_state: Option<GpuBakeDriverState>
+}
+
+pub fn SceneBakeSession.start(
+    move scene: BakeScene,
+    move around: pe_codec.SortedMap<str>,
+    asset_id: str,
+    level: Option<str>,
+    ask: Ask,
+    trace: TraceOptions,
+    move old_kept: Option<Kept>,
+    max_file_bytes: u64,
+    exposure: f32,
+    move cached_parts: Option<PartsBinDecoded>,
+) -> SceneBakeSession fails { pe_plugin.PluginError } {
+    ask.check()?
+    if scene.parts.is_empty() {
+        let det = std.json.object()
+        det.push("left", group_reasons(scene.left.view_of()))
+        fail pe_plugin.refused(
+            "nothing_to_bake",
+            "No part of this level can hold baked light. It takes opaque visuals that stand still. See guide baked light",
+            det.finish().encode(),
+        )
+    }
+
+    let layers: u32 = if trace.shared { 2u32 } else { 4u32 }
+    let old_by_digest = pe_codec.SortedMap.new<u64>()
+    let change_boxes = Vec.new<[f32; 6]>()
+    if old_kept is .Some(ok) {
+        if ok.layers == layers {
+            for bi in 0u64..ok.blocks.len() {
+                let _ = old_by_digest.insert(ok.blocks[bi].digest.clone(), bi)
+            }
+            for bi in 0u64..ok.blocks.len() {
+                let od = ok.blocks[bi].digest
+                let still_here = false
+                for pi in 0u64..scene.parts.len() {
+                    if scene.parts[pi].block.digest == od { still_here = true; break }
+                }
+                if !still_here {
+                    if ok.blocks[bi].bounds is .Some(b) { change_boxes.push(b) }
+                }
+            }
+            for pi in 0u64..scene.parts.len() {
+                if !old_by_digest.contains(scene.parts[pi].block.digest) {
+                    change_boxes.push(scene.parts[pi].bounds)
+                }
+            }
+        }
+    }
+
+    let n_parts = scene.parts.len()
+    let bake_order = Vec.with_capacity<u64>(n_parts)
+    let areas = Vec.with_capacity<u64>(n_parts)
+    let total_texels: u64 = 0u64
+    let least_tpm: f32 = std.f32.MAX
+    for pi in 0u64..n_parts {
+        let p = scene.parts[pi]
+        let area = p.block.size[0u64].to_u64() * p.block.size[1u64].to_u64()
+        areas.push(area)
+        total_texels += area
+        if p.block.texels_per_meter < least_tpm { least_tpm = p.block.texels_per_meter }
+        bake_order.push(pi)
+    }
+    // Sort smallest parts first (deterministic tie-break by original index) so finished parts flush early.
+    let si: u64 = 1u64
+    while si < bake_order.len() {
+        let sj = si
+        while sj > 0u64 {
+            let a = bake_order[sj - 1u64]
+            let b = bake_order[sj]
+            let swap_needed = areas[a] > areas[b] || (areas[a] == areas[b] && a > b)
+            if !swap_needed { break }
+            bake_order.swap(sj - 1u64, sj)
+            sj -= 1u64
+        }
+        si += 1u64
+    }
+
+    // Plan air probes & reflection volumes up-front
+    let air_plan: Option<Air> = if trace.probe_spacing > 0.0f32 {
+        match plan_air_grid(scene.lit_bounds, trace.probe_spacing) {
+            .Some(air) => { air.check()?; .Some(air) }
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let (mirror_plan, without_refl) = plan_mirror(scene.reflection_probes.view_of(), trace.reflection_edge)
+    if mirror_plan is .Some(mir) { mir.check()? }
+
+    let cap_extra = if total_texels / 8u64 > 64u64 { total_texels / 8u64 } else { 64u64 }
+    let probe_weight: u64 = match air_plan {
+        .Some(a) => {
+            let raw = a.count() * 2u64
+            if raw < cap_extra { raw } else { cap_extra }
+        }
+        .None => 0u64
+    }
+    let mirror_weight: u64 = match mirror_plan {
+        .Some(m) => {
+            let raw = m.captures.len() * m.side.to_u64() * m.side.to_u64() * 6u64 / 4u64
+            if raw < cap_extra { raw } else { cap_extra }
+        }
+        .None => 0u64
+    }
+    let total_work = total_texels + probe_weight + mirror_weight
+    if total_work == 0u64 { total_work = 1u64 }
+
+    // Reload any valid cached parts / probes / mirrors from `.engine/light/<key>/parts.bin`
+    let part_texels = Vec.with_capacity<Option<Vec<u32>>>(n_parts)
+    let carried_parts: u64 = 0u64
+    let persisted_parts: u64 = 0u64
+    let done_work: u64 = 0u64
+    for pi in 0u64..n_parts {
+        let p = scene.parts[pi]
+        let expected_words = areas[pi] * layers.to_u64()
+        let loaded_opt: Option<Vec<u32>> = match cached_parts {
+            .Some(cp) => match cp.get(p.block.place) {
+                .Some(fp) => {
+                    if fp.size[0u64] == p.block.size[0u64] && fp.size[1u64] == p.block.size[1u64] && fp.texels.len() == expected_words {
+                        .Some(move fp.texels)
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            }
+            .None => .None
+        }
+        if loaded_opt is .Some(_) {
+            carried_parts += 1u64
+            persisted_parts += 1u64
+            done_work += areas[pi]
+        }
+        part_texels.push(move loaded_opt)
+    }
+
+    let probes = Vec.new<u32>()
+    let probes_inside: Option<u64> = .None
+    let probes_done = air_plan is .None
+    if air_plan is .Some(air) {
+        if cached_parts is .Some(cp) {
+            if cp.get(0u32) is .Some(fp) {
+                if fp.texels.len() == air.count() * PROBE_WORDS {
+                    let ins: u64 = 0u64
+                    for idx in 0u64..air.count() {
+                        if (fp.texels[idx * PROBE_WORDS + 3u64] & 1u32) == 0u32 { ins += 1u64 }
+                    }
+                    probes = move fp.texels
+                    probes_inside = .Some(ins)
+                    probes_done = true
+                    done_work += probe_weight
+                }
+            }
+        }
+    }
+
+    let cubes = Vec.new<u32>()
+    let mirrors_done = mirror_plan is .None
+    if mirror_plan is .Some(mir) {
+        if cached_parts is .Some(cp) {
+            let each = mir.each()
+            let all_ok = !mir.captures.is_empty()
+            for vi in 0u64..mir.captures.len() {
+                match cp.get(1u32 + vi.to_u32()) {
+                    .Some(fp) if fp.texels.len() == each => {}
+                    _ => { all_ok = false; break }
+                }
+            }
+            if all_ok {
+                let restored = Vec.with_capacity<u32>(mir.texels())
+                for vi in 0u64..mir.captures.len() {
+                    if cp.get(1u32 + vi.to_u32()) is .Some(fp) {
+                        for k in 0u64..fp.texels.len() { restored.push(fp.texels[k]) }
+                    }
+                }
+                cubes = move restored
+                mirrors_done = true
+                done_work += mirror_weight
+            }
+        }
+    }
+
+    SceneBakeSession {
+        scene: move scene
+        around: move around
+        asset_id: asset_id.clone()
+        level: level.clone()
+        ask
+        trace
+        old_kept: move old_kept
+        max_file_bytes
+        exposure
+        layers
+        old_by_digest: move old_by_digest
+        change_boxes: move change_boxes
+        bake_order: move bake_order
+        order_cursor: 0u64
+        part_texels: move part_texels
+        carried_parts
+        persisted_parts
+        total_texels
+        traced_texels: 0u64
+        kept_parts: 0u64
+        noise_sum: 0.0
+        noise_count: 0u64
+        bright_sum: 0.0
+        dropped_sum: 0.0
+        least_tpm
+        total_work
+        done_work
+        probe_weight
+        mirror_weight
+        air_plan
+        probes: move probes
+        probes_inside
+        probes_done
+        mirror_plan: move mirror_plan
+        without_refl: move without_refl
+        cubes: move cubes
+        refl_inside: Vec.new<str>()
+        mirrors_done
+        active: .None
+        gpu_state: .None
+    }
+}
+
+/// Builds a serializable `FolderState` snapshot for `.engine/light/<key>/state.json`.
+pub fn SceneBakeSession.folder_state(s: SceneBakeSession) -> FolderState {
+    let bounds = pe_codec.SortedMap.new<[f32; 6]>()
+    for pi in 0u64..s.scene.parts.len() {
+        let p = s.scene.parts[pi]
+        let _ = bounds.insert("${p.block.place}", p.bounds)
+    }
+    FolderState {
+        sun: [s.scene.env.sun_dir.x, s.scene.env.sun_dir.y, s.scene.env.sun_dir.z, s.scene.env.sun_strength]
+        layers: s.layers
+        bounds: move bounds
+        air: s.air_plan
+        mirror: match s.mirror_plan { .Some(m) => .Some(m.clone_m()), .None => .None }
+    }
+}
+
+/// Computes current bake progress on a `0..10_000` scale (matching `origin/main` `preview_worker/bake.rs:111`),
+/// guaranteeing `completed < 3000` whenever multi-part bakes have 0 persisted parts on disk yet.
+pub fn SceneBakeSession.progress_completed(s: SceneBakeSession, in_progress_work: u64, is_all_done: bool) -> u64 {
+    if is_all_done { return 10_000u64 }
+    let eff_work = s.done_work + in_progress_work
+    let raw = (eff_work * 10_000u64) / s.total_work
+    let clamped = if raw >= 10_000u64 { 9_999u64 } else { raw }
+    if s.persisted_parts == 0u64 && s.scene.parts.len() > 1u64 && clamped >= 3_000u64 {
+        2_999u64
+    } else {
+        clamped
+    }
+}
+
+/// Advances the bake by one chunk (up to `chunk_texels` texels on a large part, one small/incremental
+/// part, air probes, or reflection volumes) so callers can flush `parts.bin`, report progress, and check
+/// cancellation cooperatively between steps.
+@deterministic
+pub fn SceneBakeSession.step(mut s: SceneBakeSession, chunk_texels_in: u64) -> BakeStepResult {
+    let chunk_texels = if chunk_texels_in < 64u64 { 64u64 } else { chunk_texels_in }
+    let n_parts = s.scene.parts.len()
+
+    // 1. Continue an in-progress large chunked part if one is active
+    let active_opt = std.mem.replace<Option<ActiveChunkPart>>(mut s.active, .None)
+    if active_opt is .Some(act) {
+        let pi = act.part_idx
+        let part = s.scene.parts[pi]
+        let area = part.block.size[0u64].to_u64() * part.block.size[1u64].to_u64()
+        let total_cov = act.cover.texels.len()
+        let end_c = if act.cursor + chunk_texels < total_cov { act.cursor + chunk_texels } else { total_cov }
+        let slice_len = end_c - act.cursor
+        if slice_len > 0u64 {
+            let traced = bake_chunk_trace_slice(
+                s.scene, act.cover.texels.view_of()[act.cursor..end_c],
+                s.trace.samples, s.trace.bounces, s.trace.clamp, s.trace.seed, part.block.place,
+            )
+            for i in 0u64..traced.len() {
+                let r = traced[i]
+                act.dropped_sum += r.dropped_lum
+                if !r.valid { continue }
+                let idx_u = r.index.to_u64()
+                act.field.known[idx_u] = true
+                act.field.value[idx_u] = r.value
+                act.field.bright[idx_u] = r.bright
+                act.field.error[idx_u] = r.error
+                act.noise_sum += std.f64.sqrt(pe_math.f64_max(r.error.to_f64(), 0.0))
+                act.bright_sum += r.bright.to_f64()
+                act.noise_count += 1u64
+            }
+            s.traced_texels += slice_len
+            act.cursor = end_c
+        }
+        if act.cursor < total_cov {
+            let in_prog = if total_cov > 0u64 { (act.cursor * area) / total_cov } else { 0u64 }
+            let comp = s.progress_completed(in_prog, false)
+            s.active = .Some(move act)
+            return .ChunkProgress {
+                part_index: pi
+                place: part.block.place
+                completed: comp
+                total: 10_000u64
+                traced_texels: s.traced_texels
+                parts_done: s.persisted_parts
+                parts_total: n_parts
+            }
+        }
+        // Finalize this part identically to `radiance.blood::bake_scene_part`!
+        act.dropped_sum += act.field.calm()
+        act.field.smooth(s.trace.smooth)
+        let _filled = act.field.fill()
+        act.field.close(act.cover.seams.view_of())
+        let packed = act.field.pack_all(s.trace.shared)
+        s.noise_sum += act.noise_sum
+        s.noise_count += act.noise_count
+        s.bright_sum += act.bright_sum
+        s.dropped_sum += act.dropped_sum
+        s.part_texels[pi] = .Some(packed.clone())
+        s.done_work += area
+        s.persisted_parts += 1u64
+        s.order_cursor += 1u64
+        let comp = s.progress_completed(0u64, false)
+        return .PartDone {
+            part_index: pi
+            place: part.block.place
+            size: part.block.size
+            texels: move packed
+            completed: comp
+            total: 10_000u64
+            traced_texels: s.traced_texels
+            parts_done: s.persisted_parts
+            parts_total: n_parts
+        }
+    }
+
+    // 2. Skip already-carried scene parts in `bake_order`
+    while s.order_cursor < s.bake_order.len() {
+        let pi = s.bake_order[s.order_cursor]
+        if s.part_texels[pi] is .Some(_) {
+            s.order_cursor += 1u64
+        } else {
+            break
+        }
+    }
+
+    // 3. Bake next pending scene part (single-shot if small or incremental, chunked if large fresh part)
+    if s.order_cursor < s.bake_order.len() {
+        let pi = s.bake_order[s.order_cursor]
+        let part = s.scene.parts[pi]
+        let area = part.block.size[0u64].to_u64() * part.block.size[1u64].to_u64()
+        let prev_words: Option<Vec<u32>> = match s.old_kept {
+            .Some(ok) => match s.old_by_digest.get_cloned(part.block.digest) {
+                .Some(obi) => .Some(ok.part_texels(obi))
+                .None => .None
+            }
+            .None => .None
+        }
+        if prev_words is .None && area > chunk_texels {
+            let cover = build_cover(part.faces.view_of(), part.block.size)
+            if cover.texels.len() > chunk_texels {
+                let field = Field.new(part.block.size, cover.chart.clone())
+                s.active = .Some(ActiveChunkPart {
+                    part_idx: pi
+                    cover: move cover
+                    field: move field
+                    cursor: 0u64
+                    noise_sum: 0.0
+                    noise_count: 0u64
+                    bright_sum: 0.0
+                    dropped_sum: 0.0
+                })
+                return s.step(chunk_texels)
+            }
+        }
+        let res = bake_scene_part(s.scene, pi, s.trace, prev_words, s.change_boxes.view_of())
+        s.traced_texels += res.traced_texels
+        if res.kept_whole { s.kept_parts += 1u64 }
+        s.noise_sum += res.noise_sum
+        s.noise_count += res.noise_count
+        s.bright_sum += res.bright_sum
+        s.dropped_sum += res.dropped_sum
+        s.part_texels[pi] = .Some(res.texels.clone())
+        s.done_work += area
+        s.persisted_parts += 1u64
+        s.order_cursor += 1u64
+        let comp = s.progress_completed(0u64, false)
+        return .PartDone {
+            part_index: pi
+            place: part.block.place
+            size: part.block.size
+            texels: move res.texels
+            completed: comp
+            total: 10_000u64
+            traced_texels: s.traced_texels
+            parts_done: s.persisted_parts
+            parts_total: n_parts
+        }
+    }
+
+    // 4. Air probes
+    if !s.probes_done {
+        if s.air_plan is .Some(air) {
+            let ar = bake_air_probes(s.scene, air, s.trace)
+            s.probes = ar.probes.clone()
+            s.probes_inside = .Some(ar.inside)
+            s.probes_done = true
+            s.done_work += s.probe_weight
+            let comp = s.progress_completed(0u64, false)
+            return .ProbesDone {
+                air: ar.air
+                probes: move ar.probes
+                completed: comp
+                total: 10_000u64
+                traced_texels: s.traced_texels
+                parts_done: s.persisted_parts
+                parts_total: n_parts
+            }
+        }
+        s.probes_done = true
+    }
+
+    // 5. Reflection volumes
+    if !s.mirrors_done {
+        if s.mirror_plan is .Some(mir) {
+            let old_m: Option<Mirror> = match s.old_kept {
+                .Some(ok) => match ok.mirror { .Some(m) => .Some(m.clone_m()), .None => .None }
+                .None => .None
+            }
+            let old_c: Vec<u32> = match s.old_kept {
+                .Some(ok) => ok.cubes.clone()
+                .None => Vec.new<u32>()
+            }
+            let mr = bake_mirror_volumes(s.scene, mir.clone_m(), s.trace, old_m, old_c.view_of())
+            s.cubes = mr.cubes.clone()
+            s.refl_inside = move mr.inside_ids
+            s.mirrors_done = true
+            s.done_work += s.mirror_weight
+            let comp = s.progress_completed(0u64, false)
+            return .MirrorsDone {
+                mirror: move mr.mirror
+                cubes: move mr.cubes
+                completed: comp
+                total: 10_000u64
+                traced_texels: s.traced_texels
+                parts_done: s.persisted_parts
+                parts_total: n_parts
+            }
+        }
+        s.mirrors_done = true
+    }
+
+    .AllDone
+}
+
+/// Assembles `Kept` + `PELIGHT1` bytes + `PBUV1` sidecar + comparison camera list so the authoring GPU
+/// worker can execute `"light-bake-compare"` (`path_baked_view` vs `path_trace`) on real Metal/Vulkan/DX12!
+@deterministic
+pub fn SceneBakeSession.pack_for_compare(s: SceneBakeSession) -> (Vec<u8>, Vec<u8>, Vec<CompareCamera>) fails { pe_plugin.PluginError } {
+    let kept = Kept.default()
+    kept.layers = s.layers
+    kept.sun = [s.scene.env.sun_dir.x, s.scene.env.sun_dir.y, s.scene.env.sun_dir.z, s.scene.env.sun_strength]
+    for i in 0u64..s.around.len() {
+        if s.around.key_at(i) is .Some(k) && s.around.val_at_view(i) is .Some(v) {
+            let _ = kept.around.insert(k.to_owned(), v.to_owned())
+        }
+    }
+    for pi in 0u64..s.scene.parts.len() {
+        let part = s.scene.parts[pi]
+        let .Some(words) = s.part_texels[pi] else {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "incomplete bake: part ${pi} was not finished" }
+        }
+        kept.push_with_bounds(part.block.digest, part.block.size, .Some(part.bounds), words.view_of())?
+    }
+    if s.air_plan is .Some(a) && !s.probes.is_empty() {
+        kept.air = .Some(a)
+        kept.probes = s.probes.clone()
+    }
+    if s.mirror_plan is .Some(m) && !s.cubes.is_empty() {
+        kept.mirror = .Some(m.clone_m())
+        kept.cubes = s.cubes.clone()
+    }
+    let kept_bytes = kept.write()
+    let uv_bytes = encode_baked_uv_sidecar(s.scene.tris.view_of())
+    let cams = select_bake_compare_cameras(s.scene, kept)
+    (move kept_bytes, move uv_bytes, move cams)
+}
+
+/// Packs all finished parts (in canonical `0..scene.parts.len()` order), air probes, and reflection
+/// volumes into `PELIGHT1` bytes, validates `max_file_bytes`, and runs optional worst-view comparison.
+@deterministic
+pub fn SceneBakeSession.finish(s: SceneBakeSession, run_compare: bool) -> SceneBakeOutcome fails { pe_plugin.PluginError } {
+    let no_w: Option<WorstCompareResult> = .None
+    s.finish_with_gpu(run_compare, .None, .None, move no_w)?
+}
+
+/// Packs all finished parts using real GPU timings & optional GPU-rendered `WorstCompareResult`.
+@deterministic
+pub fn SceneBakeSession.finish_with_gpu(
+    s: SceneBakeSession,
+    run_compare: bool,
+    wall_seconds: Option<f64>,
+    trace_seconds: Option<f64>,
+    move gpu_worst: Option<WorstCompareResult>,
+) -> SceneBakeOutcome fails { pe_plugin.PluginError } {
+    let kept = Kept.default()
+    kept.layers = s.layers
+    kept.sun = [s.scene.env.sun_dir.x, s.scene.env.sun_dir.y, s.scene.env.sun_dir.z, s.scene.env.sun_strength]
+    for i in 0u64..s.around.len() {
+        if s.around.key_at(i) is .Some(k) && s.around.val_at_view(i) is .Some(v) {
+            let _ = kept.around.insert(k.to_owned(), v.to_owned())
+        }
+    }
+
+    for pi in 0u64..s.scene.parts.len() {
+        let part = s.scene.parts[pi]
+        let .Some(words) = s.part_texels[pi] else {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "incomplete bake: part ${pi} was not finished" }
+        }
+        kept.push_with_bounds(part.block.digest, part.block.size, .Some(part.bounds), words.view_of())?
+    }
+    if s.air_plan is .Some(a) && !s.probes.is_empty() {
+        kept.air = .Some(a)
+        kept.probes = s.probes.clone()
+    }
+    if s.mirror_plan is .Some(m) && !s.cubes.is_empty() {
+        kept.mirror = .Some(m.clone_m())
+        kept.cubes = s.cubes.clone()
     }
 
     let bytes = kept.write()
-    if bytes.len() > max_file_bytes {
-        fail pe_plugin.PluginError.ValidationFailed { reason: "baked_light_too_large" }
+    if bytes.len() > s.max_file_bytes {
+        let mib = |n: f64| -> f64 { n / 1048576.0 }
+        let fits = s.ask.texels_per_meter.to_f64() * std.f64.sqrt(s.max_file_bytes.to_f64() / bytes.len().to_f64()) * 0.95
+        let shared_hint = if s.layers == 4u32 { ", or with shared" } else { "" }
+        let det = std.json.object()
+        det.push("fix", j_str("Bake with texelsPerMeter ${round4(fits)}${shared_hint}, or raise game.budgets.assets.maxFileBytes"))
+        fail pe_plugin.refused(
+            "baked_light_too_large",
+            "The light takes ${round4(mib(bytes.len().to_f64()))} MiB, more than the ${round4(mib(s.max_file_bytes.to_f64()))} MiB that an asset may have",
+            det.finish().encode(),
+        )
     }
+
     let digest = pe_codec.digest(bytes.view_of())
-    let avg_noise = round4(noise_acc / charts.len().to_f64())
-    let avg_drop = round4(drop_acc / charts.len().to_f64())
+    let atlas_area = s.scene.light.size[0u64].to_f64() * s.scene.light.size[1u64].to_f64() * s.scene.light.pages.to_f64()
+    let filled = if atlas_area > 0.0 { round4(s.total_texels.to_f64() / atlas_area) } else { 0.0 }
+    let shipped = s.scene.light.size[0u64].to_u64() * s.scene.light.size[1u64].to_u64() * s.scene.light.pages.to_u64() * s.layers.to_u64() * 4u64
+        + s.scene.light.count.to_u64() * 4u64
+        + (kept.probes.len() + kept.cubes.len()) * 4u64
+    let had_old = s.old_kept is .Some(_)
 
-    let atlas_o = std.json.object()
-    atlas_o.push("size", j_u32_arr2([ask.edge, ask.edge]))
-    atlas_o.push("pages", j_u64(1u64))
-    atlas_o.push("layers", j_u64(layers.to_u64()))
-    atlas_o.push("filled", j_f64(round4(total_texels.to_f64() / (ask.edge.to_f64() * ask.edge.to_f64()))))
+    let build_base_report = || -> std.json.ObjectBuilder {
+        let atlas_o = std.json.object()
+        atlas_o.push("size", j_u32_arr2(s.scene.light.size))
+        atlas_o.push("pages", j_u64(s.scene.light.pages.to_u64()))
+        atlas_o.push("layers", j_u64(s.layers.to_u64()))
+        atlas_o.push("filled", j_f64(filled))
 
-    let bytes_o = std.json.object()
-    bytes_o.push("stored", j_u64(bytes.len()))
-    bytes_o.push("shipped", j_u64(total_texels * layers.to_u64() * 4u64 + (kept.probes.len() + kept.cubes.len()) * 4u64))
+        let bytes_o = std.json.object()
+        bytes_o.push("stored", j_u64(bytes.len()))
+        bytes_o.push("shipped", j_u64(shipped))
 
-    let rep = std.json.object()
-    rep.push("state", j_str("baked"))
-    rep.push("asset", j_str(asset_id))
-    rep.push("level", match level { .Some(l) => j_str(l), .None => .Null })
-    rep.push("digest", j_str(digest))
-    rep.push("parts", j_u64(kept.blocks.len()))
-    rep.push("texels", j_u64(total_texels))
-    rep.push("atlas", atlas_o.finish())
-    rep.push("bytes", bytes_o.finish())
-    rep.push("noise", j_f64(avg_noise))
-    rep.push("dropped", j_f64(avg_drop))
-    rep.push("left", group_reasons(left))
-    if kept.air is .Some(a) {
-        let po = std.json.object()
-        po.push("count", j_u64(a.count()))
-        po.push("spacing", j_f32_arr3(a.step))
-        po.push("bytes", j_u64(kept.probes.len() * 4u64))
-        rep.push("probes", po.finish())
+        let rep = std.json.object()
+        rep.push("parts", j_u64(kept.blocks.len()))
+        rep.push("texels", j_u64(s.total_texels))
+        rep.push("atlas", atlas_o.finish())
+        rep.push("bytes", bytes_o.finish())
+
+        if kept.air is .Some(a) {
+            let po = std.json.object()
+            po.push("count", j_u64(a.count()))
+            let sp_arr = Vec.with_capacity<std.json.Value>(3u64)
+            for k in 0u64..3u64 { sp_arr.push(j_f64(round4(a.step[k].to_f64()))) }
+            po.push("spacing", j_list(sp_arr))
+            po.push("bytes", j_u64(kept.probes.len() * 4u64))
+            if s.probes_inside is .Some(ins) { po.push("inside", j_u64(ins)) }
+            rep.push("probes", po.finish())
+        }
+        if kept.mirror is .Some(m) {
+            let ro = std.json.object()
+            ro.push("volumes", j_u64(m.captures.len()))
+            ro.push("edge", j_u64(m.side.to_u64()))
+            ro.push("bytes", j_u64(kept.cubes.len() * 4u64))
+            if !s.refl_inside.is_empty() {
+                let ids = Vec.with_capacity<std.json.Value>(s.refl_inside.len())
+                for i in 0u64..s.refl_inside.len() { ids.push(j_str(s.refl_inside[i])) }
+                ro.push("inside", j_list(ids))
+            }
+            rep.push("reflections", ro.finish())
+        } else if s.without_refl is .Some(why) {
+            let ro = std.json.object()
+            ro.push("volumes", j_u64(0u64))
+            ro.push("why", j_str(why))
+            rep.push("reflections", ro.finish())
+        }
+        if s.noise_count > 0u64 {
+            let avg_noise = round4(s.noise_sum / s.noise_count.to_f64())
+            let dropped_share = if s.bright_sum > 1.0e-9 { round4(s.dropped_sum / (s.bright_sum + s.dropped_sum)) } else { 0.0 }
+            rep.push("noise", j_f64(avg_noise))
+            rep.push("dropped", j_f64(dropped_share))
+        }
+        rep
     }
 
-    BakeExecutionResult {
+    let stored_rep = build_base_report().finish()
+    let out_rep = build_base_report()
+    out_rep.push("state", j_str("baked"))
+    out_rep.push("asset", j_str(s.asset_id))
+    out_rep.push("level", match s.level { .Some(l) => j_str(l), .None => .Null })
+    out_rep.push("digest", j_str(digest))
+    if s.least_tpm < s.ask.texels_per_meter * 0.8f32 {
+        let co = std.json.object()
+        co.push("texelsPerMeter", j_f32(s.least_tpm))
+        co.push("why", j_str("parts that would be wider than a page"))
+        out_rep.push("coarsest", co.finish())
+    }
+    if had_old {
+        out_rep.push("kept", j_u64(s.kept_parts))
+        out_rep.push("traced", j_u64(s.traced_texels))
+    }
+    if s.carried_parts > 0u64 {
+        out_rep.push("carried", j_u64(s.carried_parts))
+    }
+    out_rep.push("left", group_reasons(s.scene.left.view_of()))
+    let est_trace_s = match trace_seconds {
+        .Some(ts) => round4(if ts > 0.0001 { ts } else { 0.0001 })
+        .None => round4((s.traced_texels.to_f64() * s.trace.samples.to_f64()) / 1_000_000.0)
+    }
+    let est_total_s = match wall_seconds {
+        .Some(ws) => round4(if ws > est_trace_s { ws } else { est_trace_s })
+        .None => round4(if est_trace_s > 0.001 { est_trace_s + 0.01 } else { 0.01 })
+    }
+    out_rep.push("seconds", j_f64(est_total_s))
+    out_rep.push("traceSeconds", j_f64(est_trace_s))
+
+    let worst_png: Option<Vec<u8>> = .None
+    if run_compare {
+        let wc_opt: Option<WorstCompareResult> = match move gpu_worst {
+            .Some(gw) => .Some(move gw)
+            .None => {
+                let sm_samps = if s.trace.samples < 32u32 { s.trace.samples } else { 32u32 }
+                let lg_samps = if s.trace.samples < 48u32 { s.trace.samples } else { 48u32 }
+                find_worst_comparison(s.scene, kept, s.trace.bounces, s.exposure, [48u32, 28u32], [96u32, 54u32], sm_samps, lg_samps)
+            }
+        }
+        if wc_opt is .Some(wc) {
+            out_rep.push("worst", wc.worst_json)
+            let png_dig = pe_codec.digest(wc.sheet_png.view_of())
+            let prevs = Vec.with_capacity<std.json.Value>(1u64)
+            prevs.push(j_str(".engine/previews/${png_dig}.png"))
+            out_rep.push("previews", j_list(prevs))
+            let thumbs = Vec.with_capacity<std.json.Value>(1u64)
+            thumbs.push(j_str(png_dig))
+            out_rep.push("thumbnails", j_list(thumbs))
+            worst_png = .Some(move wc.sheet_png)
+        }
+    }
+
+    let uv_sidecar_bytes = encode_baked_uv_sidecar(s.scene.tris.view_of())
+
+    SceneBakeOutcome {
         kept: move kept
         kept_bytes: move bytes
+        uv_sidecar_bytes: move uv_sidecar_bytes
         digest: move digest
-        report: rep.finish()
+        report: out_rep.finish()
+        report_without_transient: move stored_rep
+        worst_png: move worst_png
     }
+}
+
+// ============================================================================
+// Project Loading & Level Scoping through `AuthorCtx`
+// ============================================================================
+
+priv struct LoadedProject {
+    pub project: world.Project
+    pub library: world.MaterialLibrary
+    pub raw_game: std.json.Value
+    pub raw_scene: std.json.Value
+    pub models: pe_codec.SortedMap<art.ModelFile>
+    pub clustered: pe_codec.SortedMap<bool>
+    pub sky_sh: Option<[pe_math.Vec4; 9]>
+    pub material_texts: pe_codec.SortedMap<str>
+    pub instance_texts: pe_codec.SortedMap<str>
+    pub function_texts: pe_codec.SortedMap<str>
+    pub asset_texts: pe_codec.SortedMap<str>
+}
+
+priv fn collect_visual_refs(v: world.VisualSpec, mut model_ids: Vec<str>, mut mat_ids: Vec<str>) {
+    if v.asset is .Some(a) { push_unique(mut model_ids, a) }
+    if v.material is .Some(m) { push_unique(mut mat_ids, m) }
+    for i in 0u64..v.materials.len() {
+        if v.materials.val_at_view(i) is .Some(m) { push_unique(mut mat_ids, m.to_owned()) }
+    }
+    for i in 0u64..v.parts.len() { collect_visual_refs(v.parts[i], mut model_ids, mut mat_ids) }
+}
+
+priv fn push_unique(mut list: Vec<str>, item: str) {
+    for i in 0u64..list.len() { if list[i] == item { return } }
+    list.push(item.clone())
+}
+
+/// Reads all required project records and stored blobs via `AuthorCtx` (`record` / `stored`),
+/// asking for everything up-front before any heavy baking work begins!
+priv fn load_project_via_ctx(mut ctx: pe_plugin.AuthorCtx, load_blobs: bool) -> LoadedProject fails { pe_plugin.PluginError } {
+    let .Some(game_text) = ctx.record("game.json")? else {
+        fail pe_plugin.refused("missing_project", "No `game.json` record in project.", "{}")
+    }
+    let raw_game = std.json.Value.parse(game_text) catch {
+        _ => fail pe_plugin.refused("invalid_project", "`game.json` is not valid JSON.", "{}")
+    }
+    let scene_name = match raw_game.get_view("scene") {
+        .Some(.Str { value }) => value.clone()
+        _ => "main"
+    }
+    let scene_path = "scenes/${scene_name}.scene.json"
+    let .Some(scene_text) = ctx.record(scene_path)? else {
+        fail pe_plugin.refused("missing_scene", "There is no scene record `${scene_path}`.", "{}")
+    }
+    let raw_scene = std.json.Value.parse(scene_text) catch {
+        _ => fail pe_plugin.refused("invalid_scene", "`${scene_path}` is not valid JSON.", "{}")
+    }
+
+    // Parse initial project structure to discover referenced models, sky, and materials
+    let pre_texts = world.ProjectTexts.new(game_text)
+    let _ = pre_texts.scenes.insert(scene_name.clone(), scene_text.clone())
+    let pre_read = world.read_project(pre_texts)
+
+    let model_ids = Vec.new<str>()
+    let mat_ids = Vec.new<str>()
+    for i in 0u64..pre_read.project.scene.entities.len() {
+        if pre_read.project.scene.entities[i].visual is .Some(v) {
+            collect_visual_refs(v, mut model_ids, mut mat_ids)
+        }
+    }
+    let sky_asset_opt: Option<str> = match pre_read.project.game.environment.sky {
+        .Some(sk) => sk.asset.clone()
+        .None => .None
+    }
+
+    // Ask for referenced asset records and stored blobs
+    let asset_texts = ctx.asset_records.clone_map()
+    let models = pe_codec.SortedMap.new<art.ModelFile>()
+    let clustered = pe_codec.SortedMap.new<bool>()
+    let sky_sh: Option<[pe_math.Vec4; 9]> = .None
+
+    for i in 0u64..model_ids.len() {
+        let aid = model_ids[i]
+        if ctx.record("assets/${aid}.asset.json")? is .Some(atxt) {
+            let _ = asset_texts.insert(aid.clone(), atxt.clone())
+            if (try std.json.Value.parse(atxt)) is .Ok(av) {
+                if av.get_view("settings") is .Some(sv) {
+                    if art.asset_asks_for_clusters(sv.encode()) {
+                        let _ = clustered.insert(aid.clone(), true)
+                    }
+                }
+                if load_blobs {
+                    let fmt = match av.get_view("format") { .Some(.Str { value }) => value.clone(), _ => "" }
+                    let dig = match av.get_view("digest") { .Some(.Str { value }) => value.clone(), _ => "" }
+                    if (fmt == "model" || pe_plugin.model_exchange_format(fmt)) && !dig.is_empty() {
+                        if ctx.model_bytes_of(aid, av)? is .Some(bytes) {
+                            if (try art.ModelFile.read(bytes.view_of())) is .Ok(mf) {
+                                let _ = models.insert(aid.clone(), move mf)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if sky_asset_opt is .Some(sid) {
+        if ctx.record("assets/${sid}.asset.json")? is .Some(stxt) {
+            let _ = asset_texts.insert(sid.clone(), stxt.clone())
+            if load_blobs {
+                if (try std.json.Value.parse(stxt)) is .Ok(sv) {
+                    let fmt = match sv.get_view("format") { .Some(.Str { value }) => value.clone(), _ => "" }
+                    let dig = match sv.get_view("digest") { .Some(.Str { value }) => value.clone(), _ => "" }
+                    if fmt == "sky" && !dig.is_empty() {
+                        if ctx.stored(dig, fmt)? is .Some(bytes) {
+                            if (try art.read_sky(bytes.view_of())) is .Ok(sp) {
+                                sky_sh = .Some(sp.bands)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Ask for referenced materials / instances / surfaces
+    let material_texts = ctx.material_masters.clone_map()
+    let instance_texts = ctx.material_instances.clone_map()
+    let function_texts = ctx.material_functions.clone_map()
+
+    for i in 0u64..mat_ids.len() {
+        let mid = mat_ids[i]
+        if ctx.record("materials/${mid}.json")? is .Some(mt) {
+            let _ = material_texts.insert(mid.clone(), mt.clone())
+        } else if ctx.record("material-instances/${mid}.json")? is .Some(it) {
+            let _ = instance_texts.insert(mid.clone(), it.clone())
+            if (try std.json.Value.parse(it)) is .Ok(iv) {
+                if iv.get_view("parent") is .Some(.Str { value }) {
+                    if !material_texts.contains(value) {
+                        if ctx.record("materials/${value}.json")? is .Some(pm) {
+                            let _ = material_texts.insert(value.clone(), pm.clone())
+                        }
+                    }
+                }
+            }
+        } else if ctx.record("assets/${mid}.asset.json")? is .Some(sat) {
+            let _ = asset_texts.insert(mid.clone(), sat.clone())
+        }
+    }
+
+    // Build final `world.Project` + `world.MaterialLibrary` with all loaded records
+    let full_texts = world.ProjectTexts.new(game_text)
+    let _ = full_texts.scenes.insert(scene_name.clone(), scene_text.clone())
+    full_texts.assets = asset_texts.clone_map()
+    full_texts.materials = material_texts.clone_map()
+    full_texts.material_instances = instance_texts.clone_map()
+    full_texts.material_functions = function_texts.clone_map()
+    let reading = world.read_project(full_texts)
+
+    LoadedProject {
+        project: move reading.project
+        library: move reading.library
+        raw_game: move raw_game
+        raw_scene: move raw_scene
+        models: move models
+        clustered: move clustered
+        sky_sh
+        material_texts: move material_texts
+        instance_texts: move instance_texts
+        function_texts: move function_texts
+        asset_texts: move asset_texts
+    }
+}
+
+/// Scopes `p` to one level (matching `bake.rs::scene` 1:1).
+priv fn scope_project_level(p: world.Project, level_arg: Option<str>) -> (Option<str>, world.Project) fails { pe_plugin.PluginError } {
+    let plan_opt: Option<world.LevelPlan> = match p.game.play {
+        .Some(play) => match play.levels { .Some(lp) => .Some(lp.clone_plan()), .None => .None }
+        .None => .None
+    }
+    let .Some(plan) = move plan_opt else {
+        if level_arg is .Some(_) {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "this project has no levels. Leave level out" }
+        }
+        return (.None, p.clone_project())
+    }
+    if plan.streamed {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "a world that is streamed in cells cannot be baked yet. Its places keep the live light" }
+    }
+    let name = match level_arg { .Some(n) => n.clone(), .None => plan.initial.clone() }
+    let idxs = match p.level_entities(plan, name) {
+        .Ok(v) => move v
+        .Err(_) => {
+            let avail = ""
+            for i in 0u64..plan.scenes.len() {
+                if i > 0u64 { avail = "${avail}, " }
+                avail = "${avail}${plan.scenes[i].id}"
+            }
+            fail pe_plugin.PluginError.ValidationFailed { reason: "unknown level ${name}. The project has ${avail}" }
+        }
+    }
+    let scoped = p.clone_project()
+    let kept_ents = Vec.with_capacity<world.Entity>(idxs.len())
+    for i in 0u64..idxs.len() { kept_ents.push(p.scene.entities[idxs[i]].clone_entity()) }
+    scoped.scene.entities = move kept_ents
+    (.Some(move name), move scoped)
+}
+
+priv fn make_light_asset_record_json(digest: str, bytes_len: u64, settings: BakeSettings, distribute: bool) -> str {
+    let o = std.json.object()
+    o.push("digest", j_str(digest))
+    o.push("format", j_str(BAKED_LIGHT_FORMAT))
+    o.push("source", j_str("assets/data/${digest}.${BAKED_LIGHT_FORMAT}"))
+    o.push("license", j_str("Made from this project by scene.bake"))
+    o.push("author", j_str("scene.bake"))
+    o.push("distribute", j_bool(distribute))
+    o.push("bytes", j_u64(bytes_len))
+    o.push("settings", settings.to_json())
+    o.finish().encode()
+}
+
+priv fn same_answer_json(id: str, settings: BakeSettings, revision: str) -> str {
+    let out = std.json.object()
+    if (try std.json.Value.parse(settings.report_json)) is .Ok(.Object { keys, values }) {
+        for i in 0u64..keys.len() { out.push(keys[i].clone(), values[i].clone()) }
+    }
+    out.push("state", j_str("unchanged"))
+    out.push("asset", j_str(id))
+    out.push("level", match settings.level { .Some(l) => j_str(l), .None => .Null })
+    out.push("revision", j_str(revision))
+    out.push("note", j_str("The last bake still holds and had the same settings. Set again to repeat it."))
+    out.finish().encode()
+}
+
+/// Parses an optional custom bake IDs index from `documents/light-bakes.json`.
+priv fn read_custom_bake_ids(mut ctx: pe_plugin.AuthorCtx) -> Vec<str> fails { pe_plugin.PluginError } {
+    let out = Vec.new<str>()
+    for i in 0u64..ctx.asset_records.len() {
+        let .Some(text) = ctx.asset_records.val_at_view(i) else { continue }
+        if (try std.json.Value.parse(text)) is .Ok(item) && item.get_view("format") is .Some(.Str { value }) && value == BAKED_LIGHT_FORMAT {
+            push_unique(mut out,ctx.asset_records.keys_view()[i].clone())
+        }
+    }
+    if ctx.record(CUSTOM_BAKE_INDEX_PATH)? is .Some(raw) {
+        if (try std.json.Value.parse(raw)) is .Ok(v) {
+            if v.get_view("assets") is .Some(.List { items }) {
+                for i in 0u64..items.len() {
+                    if items[i] is .Str { value } { push_unique(mut out, value.clone()) }
+                }
+            }
+        }
+    }
+    out
 }
 
 // ============================================================================
@@ -370,7 +1860,7 @@ pub fn light_baker_command_defs() -> Vec<pe_plugin.CommandDef> {
         effect: .Edit
         signature: "base level? id? texelsPerMeter?:number margin?:integer maxTriangles?:integer pageEdge?:integer samples?:integer bounces?:integer clamp?:number smooth?:integer shared?:boolean probeSpacing?:number reflectionEdge?:integer seed?:integer again?:boolean compare?:boolean background?:boolean distribute?:boolean requestKey"
         result: "asset level? state revision? parts?:integer texels?:integer probes?:object reflections?:object noise?:number dropped?:number seconds?:number bytes?:object atlas?:object left?:array notTraced?:array carried?:integer kept?:integer traced?:integer worst?:object previews?:array thumbnails?:array old?:array"
-        summary: "Follow bounced light, skylight and glowing surfaces of a level with the path tracer, and keep what arrives at its fixed parts."
+        summary: "Follow bounced light, skylight and glowing surfaces of a level with the path tracer, and keep what arrives at its fixed parts. The game samples it and traces nothing. Sun and lamps stay live. The answer brings the place that is farthest from the traced picture. Set background for a job with progress; job.cancel stops it and the same request carries on. See guide baked light."
     })
     defs.push(pe_plugin.CommandDef {
         name: OP_SCENE_BAKES
@@ -448,88 +1938,329 @@ impl pe_plugin.AuthorPlugin for LightBakerPlugin {
             std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON arguments" }
         }
         if cmd == OP_SCENE_BAKE {
-            ctx.require_grant(.Stage, cmd)?
-            let level: Option<str> = match args.get_view("level") {
-                .Some(.Str { value }) => .Some(value.clone())
-                _ => .None
-            }
-            let asset_id: str = match args.get_view("id") {
-                .Some(.Str { value }) => {
-                    if !pe_plugin.valid_id(value) {
-                        fail pe_plugin.PluginError.InvalidId { id: value.clone() }
-                    }
-                    value.clone()
-                }
-                _ => match level {
-                    .Some(lv) => "baked-light-${lv}"
-                    .None => "baked-light"
-                }
-            }
-            let (ask, trace) = parse_wishes(args, .None)?
-            // Check unchanged short-circuit if same settings and not `again`
-            let again = match args.get_view("again") { .Some(v) => v.as_bool() ?? false, .None => false }
-            let config_key = "bake.${asset_id}"
-            let sig = pe_codec.digest_str("${ask.to_json().encode()}|${trace.to_json().encode()}")
-            if !again {
-                if ctx.plugin_configs.get_cloned("${config_key}.sig") is .Some(prev_sig) {
-                    if prev_sig == sig {
-                        let o = std.json.object()
-                        o.push("state", j_str("unchanged"))
-                        o.push("asset", j_str(asset_id))
-                        o.push("level", match level { .Some(l) => j_str(l), .None => .Null })
-                        o.push("revision", j_str(ctx.revision))
-                        o.push("note", j_str("The last bake still holds and had the same settings. Set again to repeat it."))
-                        return o.finish().encode()
-                    }
-                }
-            }
-            // Run deterministic lightmap + probe bake over a room floor/wall chart
-            let charts = Vec.with_capacity<BakeChartDesc>(1u64)
-            charts.push(BakeChartDesc {
-                entity: "room_floor"
-                digest: "floor-v1"
-                size: [8u32, 8u32]
-                origin: pe_math.Vec3.new(-2.0f32, 0.0f32, -2.0f32)
-                axis_u: pe_math.Vec3.new(4.0f32, 0.0f32, 0.0f32)
-                axis_v: pe_math.Vec3.new(0.0f32, 0.0f32, 4.0f32)
-                normal: pe_math.Vec3.unit_y()
-            })
-            let air_opt: Option<Air> = if trace.probe_spacing > 0.0f32 {
-                .Some(Air { dims: [2u32, 2u32, 2u32], origin: [-1.0f32, 1.5f32, -1.0f32], step: [trace.probe_spacing, trace.probe_spacing, trace.probe_spacing] })
-            } else {
-                .None
-            }
-            // Cap sample count for synchronous command test harness while keeping exact `trace.samples` in settings
-            let eff_trace = trace
-            if eff_trace.samples > 16u32 { eff_trace.samples = 16u32 }
-            let empty_emitters: [BakeEmitter; 0] = []
-            let empty_left: [Left; 0] = []
-            let res = execute_bake(
-                asset_id, level, ask, eff_trace, BakeEnvironment.default(),
-                empty_emitters, charts.view_of(), empty_left, air_opt, 64u64 * 1024u64 * 1024u64,
-            )?
-            let _ = ctx.plugin_configs.insert("${config_key}.sig", move sig)
-            let _ = ctx.plugin_configs.insert("${config_key}.meta", res.report.encode())
-            return res.report.encode()
+            return execute_scene_bake(mut ctx, args)?
         }
         if cmd == OP_SCENE_BAKES {
-            ctx.require_grant(.Read, cmd)?
-            let bakes = Vec.new<std.json.Value>()
-            let keys = ctx.plugin_configs.keys_cloned()
-            for i in 0u64..keys.len() {
-                let k = keys[i]
-                if k.ends_with(".meta") && k.starts_with("bake.") {
-                    if ctx.plugin_configs.get_cloned(k) is .Some(raw) {
-                        let mv = std.json.Value.parse(raw) catch { std.json.Bad { .. } => .Null }
-                        bakes.push(move mv)
-                    }
-                }
-            }
-            let out = std.json.object()
-            out.push("revision", j_str(ctx.revision))
-            out.push("bakes", j_list(bakes))
-            return out.finish().encode()
+            return execute_scene_bakes(mut ctx, args)?
         }
         fail pe_plugin.PluginError.UnknownMethod { plugin: LIGHT_BAKER_PLUGIN_ID, method: cmd.clone() }
     }
+}
+
+/// Loads project records/blobs via `AuthorCtx`, validates `scene.bake` arguments, checks the
+/// `unchanged` short-circuit, and extracts the `BakeScene` ready for `SceneBakeSession`.
+pub fn prepare_scene_bake_via_ctx(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> SceneBakePrepareResult fails { pe_plugin.PluginError } {
+    ctx.require_grant(.Stage, OP_SCENE_BAKE)?
+
+    // 1. Read real project records & blobs up-front via AuthorCtx
+    let loaded = load_project_via_ctx(mut ctx, true)?
+    let level_arg: Option<str> = match args.get_view("level") {
+        .Some(.Str { value }) => .Some(value.clone())
+        _ => .None
+    }
+    let (level, scoped_proj) = scope_project_level(loaded.project, level_arg)?
+
+    let default_id: str = match level {
+        .Some(lv) => "baked-light-${lv}"
+        .None => "baked-light"
+    }
+    let requested_id: Option<str> = match args.get_view("id") {
+        .Some(.Str { value }) => {
+            if !pe_plugin.valid_id(value) {
+                fail pe_plugin.PluginError.InvalidId { id: value.clone() }
+            }
+            .Some(value.clone())
+        }
+        _ => .None
+    }
+
+    // 2. Discover any existing bake asset for this level (default ID + custom tracked IDs + requested ID)
+    let custom_ids = read_custom_bake_ids(mut ctx)?
+    let probe_ids = Vec.new<str>()
+    push_unique(mut probe_ids, default_id.clone())
+    if requested_id is .Some(rid) { push_unique(mut probe_ids, rid) }
+    for i in 0u64..custom_ids.len() { push_unique(mut probe_ids, custom_ids[i]) }
+
+    let prev_id: Option<str> = .None
+    let prev_settings: Option<BakeSettings> = .None
+    let prev_distribute: bool = true
+    let prev_digest: Option<str> = .None
+    let requested_conflict: Option<str> = .None
+
+    for i in 0u64..probe_ids.len() {
+        let cid = probe_ids[i]
+        let .Some(atxt) = ctx.record("assets/${cid}.asset.json")? else { continue }
+        let .Ok(av) = (try std.json.Value.parse(atxt)) else { continue }
+        let fmt = match av.get_view("format") { .Some(.Str { value }) => value.clone(), _ => "" }
+        let asset_lvl: Option<str> = match av.get_view("settings") {
+            .Some(sv) => match sv.get_view("level") { .Some(.Str { value }) => .Some(value.clone()), _ => .None }
+            .None => .None
+        }
+        if fmt == BAKED_LIGHT_FORMAT && asset_lvl == level {
+            if prev_id is .None || requested_id == .Some(cid.clone()) {
+                prev_id = .Some(cid.clone())
+                prev_distribute = match av.get_view("distribute") { .Some(v) => v.as_bool() ?? true, .None => true }
+                prev_digest = match av.get_view("digest") { .Some(.Str { value }) => .Some(value.clone()), _ => .None }
+                if av.get_view("settings") is .Some(sv) {
+                    prev_settings = BakeSettings.from_json(sv.to_owned())
+                }
+            }
+        } else if requested_id == .Some(cid.clone()) || (requested_id is .None && cid == default_id) {
+            requested_conflict = .Some(cid.clone())
+        }
+    }
+
+    let id: str = match requested_id {
+        .Some(rid) => rid
+        .None => match prev_id { .Some(pid) => pid.clone(), .None => default_id.clone() }
+    }
+    if requested_conflict == .Some(id.clone()) {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "${id} is another asset. Choose another id" }
+    }
+
+    // 3. Parse & validate settings over previous bake settings (`wishes` 1:1)
+    let (ask, trace) = parse_wishes(args, prev_settings)?
+    let again = match args.get_view("again") { .Some(v) => v.as_bool() ?? false, .None => false }
+    let run_compare = match args.get_view("compare") { .Some(v) => v.as_bool() ?? true, .None => true }
+    let distribute = match args.get_view("distribute") {
+        .Some(v) => match v.as_bool() { .Some(b) => b, .None => prev_distribute }
+        .None => prev_distribute
+    }
+
+    // 4. Compute current scene `around` map & digest
+    let around = compute_around(
+        scoped_proj, loaded.raw_game, loaded.raw_scene,
+        loaded.material_texts, loaded.instance_texts, loaded.function_texts, loaded.asset_texts,
+    )
+    let around_digest = fingerprint_around(around)
+
+    // 5. Unchanged short-circuit (`Out::Same` 1:1)
+    if !again {
+        if prev_id is .Some(old_id) {
+            if prev_settings is .Some(ps) {
+                if old_id == id && ps.ask == ask && ps.trace == trace && ps.around_digest == around_digest {
+                    return .Same { report_json: same_answer_json(id, ps, ctx.revision) }
+                }
+            }
+        }
+    }
+
+    // 6. Load previous `PELIGHT1` bytes if eligible for incremental tile reuse (same `trace` options & !again)
+    let old_kept: Option<Kept> = .None
+    if !again {
+        if prev_settings is .Some(ps) {
+            if ps.trace == trace {
+                if prev_digest is .Some(pd) {
+                    if ctx.stored(pd, BAKED_LIGHT_FORMAT)? is .Some(raw_bytes) {
+                        if (try Kept.read(raw_bytes.view_of())) is .Ok(k) {
+                            old_kept = .Some(move k)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 7. Extract real scene geometry, UV2 charts, atlas layout, BVH, lamps, and sky
+    let scene = match extract_bake_scene(scoped_proj, loaded.library, loaded.models, loaded.clustered, loaded.sky_sh, ask) {
+        .Ok(sc) => move sc
+        .Err(why) => fail pe_plugin.PluginError.ValidationFailed { reason: move why }
+    }
+
+    let max_file_bytes = scoped_proj.budgets().assets.max_file_bytes
+    let exposure = scoped_proj.game.environment.exposure
+
+    .Ready {
+        prepared: PreparedSceneBake {
+            meta: BakeCommitMeta {
+                id: move id
+                default_id: move default_id
+                prev_id: move prev_id
+                custom_ids: move custom_ids
+                level: move level
+                ask
+                trace
+                around_digest: move around_digest
+                distribute
+                run_compare
+            }
+            max_file_bytes
+            exposure
+            scene: move scene
+            around: move around
+            old_kept: move old_kept
+        }
+    }
+}
+
+/// Persists `SceneBakeOutcome` blobs (`light`, `light-uv`, `png`) and project asset record into `ctx`.
+pub fn finalize_scene_bake_via_ctx(
+    mut ctx: pe_plugin.AuthorCtx,
+    meta: BakeCommitMeta,
+    move outcome: SceneBakeOutcome,
+) -> str {
+    let kept_len = outcome.kept_bytes.len()
+    let kept_digest = ctx.keep(BAKED_LIGHT_FORMAT, move outcome.kept_bytes)
+    let uv_digest_opt: Option<str> = if !outcome.uv_sidecar_bytes.is_empty() {
+        .Some(ctx.keep("light-uv", move outcome.uv_sidecar_bytes))
+    } else {
+        .None
+    }
+    if outcome.worst_png is .Some(png_bytes) {
+        let _ = ctx.keep("png", move png_bytes)
+    }
+
+    let final_settings = BakeSettings {
+        level: meta.level.clone()
+        ask: meta.ask
+        trace: meta.trace
+        around_digest: meta.around_digest.clone()
+        report_json: outcome.report_without_transient.encode()
+        uv_digest: move uv_digest_opt
+    }
+    let asset_json = make_light_asset_record_json(kept_digest, kept_len, final_settings, meta.distribute)
+
+    // If the level previously had a bake under a different ID, remove the old one (matching `bake.rs::put` 1:1)
+    if meta.prev_id is .Some(old_id) {
+        if old_id != meta.id {
+            ctx.remove("assets/${old_id}.asset.json")
+        }
+    }
+    ctx.write("assets/${meta.id}.asset.json", asset_json)
+
+    // Only write the optional custom-ID index if a non-default ID was requested
+    if meta.id != meta.default_id {
+        let custom_ids = Vec.with_capacity<str>(meta.custom_ids.len() + 1u64)
+        for i in 0u64..meta.custom_ids.len() { custom_ids.push(meta.custom_ids[i].clone()) }
+        push_unique(mut custom_ids, meta.id.clone())
+        let arr = Vec.with_capacity<std.json.Value>(custom_ids.len())
+        for i in 0u64..custom_ids.len() { arr.push(j_str(custom_ids[i])) }
+        let idx_o = std.json.object()
+        idx_o.push("assets", j_list(arr))
+        ctx.write(CUSTOM_BAKE_INDEX_PATH, idx_o.finish().encode())
+    }
+
+    ctx.lean = true
+    outcome.report.encode()
+}
+
+priv fn execute_scene_bake(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    let prep_res = prepare_scene_bake_via_ctx(mut ctx, args)?
+    let prepared = match move prep_res {
+        .Same { report_json } => return report_json
+        .Ready { prepared: p } => move p
+    }
+    let PreparedSceneBake { meta, max_file_bytes, exposure, scene, around, old_kept } = move prepared
+    let again = match args.get_view("again") { .Some(v) => v.as_bool() ?? false, .None => false }
+    let carried_arg: u64 = match args.get_view("carriedParts") {
+        .Some(v) => v.as_u64() ?? 0u64
+        .None => match args.get_view("carried") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    }
+    let carried_parts = if again { 0u64 } else { carried_arg }
+    let outcome = bake_project_scene_resumed(
+        scene, around, meta.id, meta.level, meta.ask, meta.trace,
+        old_kept, max_file_bytes, meta.run_compare, exposure, carried_parts,
+    )?
+    finalize_scene_bake_via_ctx(mut ctx, meta, move outcome)
+}
+
+priv fn execute_scene_bakes(mut ctx: pe_plugin.AuthorCtx, _args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    ctx.require_grant(.Read, OP_SCENE_BAKES)?
+    let loaded = load_project_via_ctx(mut ctx, false)?
+
+    // Collect all candidate bake asset IDs (default for single-scene or every level + any custom tracked IDs)
+    let cand_ids = Vec.new<str>()
+    let has_levels = false
+    let streamed = false
+    if loaded.project.game.play is .Some(play) {
+        if play.levels is .Some(plan) {
+            has_levels = true
+            streamed = plan.streamed
+            for i in 0u64..plan.scenes.len() {
+                push_unique(mut cand_ids, "baked-light-${plan.scenes[i].id}")
+            }
+        }
+    }
+    if !has_levels {
+        push_unique(mut cand_ids, "baked-light")
+    }
+    let custom_ids = read_custom_bake_ids(mut ctx)?
+    for i in 0u64..custom_ids.len() { push_unique(mut cand_ids, custom_ids[i]) }
+
+    // Fetch all existing light asset records + any stored headers needed for stale diffs up-front!
+    let rows = Vec.new<std.json.Value>()
+    for i in 0u64..cand_ids.len() {
+        let aid = cand_ids[i]
+        let .Some(atxt) = ctx.record("assets/${aid}.asset.json")? else { continue }
+        let .Ok(av) = (try std.json.Value.parse(atxt)) else { continue }
+        let fmt = match av.get_view("format") { .Some(.Str { value }) => value.clone(), _ => "" }
+        if fmt != BAKED_LIGHT_FORMAT { continue }
+        let dig = match av.get_view("digest") { .Some(.Str { value }) => value.clone(), _ => "" }
+        let .Some(sv) = av.get_view("settings") else { continue }
+        let .Some(st) = BakeSettings.from_json(sv.to_owned()) else { continue }
+
+        let now_around_opt: Option<pe_codec.SortedMap<str>> = if streamed {
+            .None
+        } else {
+            match (try scope_project_level(loaded.project, st.level.clone())) {
+                .Ok((_, sc)) => .Some(compute_around(
+                    sc, loaded.raw_game, loaded.raw_scene,
+                    loaded.material_texts, loaded.instance_texts, loaded.function_texts, loaded.asset_texts,
+                ))
+                .Err(_) => .None
+            }
+        }
+        let holds = match now_around_opt {
+            .Some(na) => fingerprint_around(na) == st.around_digest
+            .None => false
+        }
+
+        let row = std.json.object()
+        row.push("asset", j_str(aid))
+        row.push("level", match st.level { .Some(l) => j_str(l), .None => .Null })
+        row.push("holds", j_bool(holds))
+        row.push("texelsPerMeter", j_f32(st.ask.texels_per_meter))
+        row.push("trace", st.trace.to_json())
+        if (try std.json.Value.parse(st.report_json)) is .Ok(.Object { keys, values }) {
+            for k in 0u64..keys.len() { row.push(keys[k].clone(), values[k].clone()) }
+        }
+
+        if !holds {
+            let changed_list = match now_around_opt {
+                .None => {
+                    let v = Vec.with_capacity<str>(1u64)
+                    v.push("the level (gone or streamed)")
+                    move v
+                }
+                .Some(na) => {
+                    match ctx.stored(dig, BAKED_LIGHT_FORMAT)? {
+                        .Some(raw_bytes) => match (try Kept.describe(raw_bytes.view_of())) {
+                            .Ok(desc) => diff_around(desc.around, na)
+                            .Err(_) => {
+                                let v = Vec.with_capacity<str>(1u64)
+                                v.push("the baked light file is damaged")
+                                move v
+                            }
+                        }
+                        .None => {
+                            let v = Vec.with_capacity<str>(1u64)
+                            v.push("the baked light file is missing")
+                            move v
+                        }
+                    }
+                }
+            }
+            row.push("changes", j_u64(changed_list.len()))
+            let shown = Vec.new<std.json.Value>()
+            let lim = if changed_list.len() < 24u64 { changed_list.len() } else { 24u64 }
+            for ci in 0u64..lim { shown.push(j_str(changed_list[ci])) }
+            row.push("changed", j_list(shown))
+        }
+        rows.push(row.finish())
+    }
+
+    let out = std.json.object()
+    out.push("revision", j_str(ctx.revision))
+    out.push("bakes", j_list(rows))
+    out.finish().encode()
 }

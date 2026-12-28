@@ -1,20 +1,549 @@
-// Pure-Venom module converted from `examples/programs/lib/characters.psy` (`caps: []`, `@deterministic`).
-// Venom authoring helpers. All geometry, bone and fit data comes
-// from public model operations at the requested revision.
+// Socket calibration, per-pose outfit fitting and contact seating.
+// Each pass requests real measurements from models.character at one revision.
+@derive(std.Json)
+pub struct CalibrateSocketResult {
+    pub offset: [f64; 3] = [0.0, 0.0, 0.0]
+    pub rotation: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+    pub anchor: [f64; 3] = [0.0, 0.0, 0.0]
+    pub landmarkDistance: f64 = 0.0
+    pub accepts: Vec<str> = []
+}
 
-priv fn push_module_manifest(mut out: std.bytes.Bytes) {
-    out.push_str("{\"module\":\"examples/programs/lib/characters.venom\",\"kind\":\"authoring-library\",\"exports\":[\"calibrateSocket\",\"sampleOutfit\",\"seatAttachment\",\"add\",\"dot\",\"cross\",\"length\",\"unit\",\"local\",\"at\"],\"functions\":[\"calibrateSocket\",")
-    out.push_str("\"sampleOutfit\",\"seatAttachment\",\"add\",\"dot\",\"cross\",\"length\",\"unit\",\"local\",\"at\"],\"constants\":{},\"sourceLines\":128}")
+@derive(std.Json)
+pub struct FitSample {
+    pub slot: str = ""
+    pub lod: str = "fine"
+    pub clip: Option<str> = .None
+    pub seconds: f64 = 0.0
+    pub complete: bool = true
+    pub testedPartTriangles: u64 = 0u64
+    pub crossingPartTriangles: u64 = 0u64
+    pub example: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct FitRow {
+    pub slot: str = ""
+    pub lod: str = "fine"
+    pub clip: Option<str> = .None
+    pub seconds: f64 = 0.0
+    pub complete: bool = true
+    pub tested: u64 = 0u64
+    pub crossings: u64 = 0u64
+    pub threshold: u64 = 0u64
+    pub pass: bool = true
+    pub sample: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+pub struct SampleOutfitResult {
+    pub complete: bool = true
+    pub pass: bool = true
+    pub maxima: std.Map<str, u64> = std.Map.new<str, u64>()
+    pub rows: Vec<FitRow> = []
 }
 
 @deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let op = cur.str_or("op", "describe") catch { _ => "describe" }
-    let out = std.bytes.Bytes.with_capacity(1024u64)
-    out.push_str("{\"op\":\"${op}\",\"module\":")
-    push_module_manifest(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+pub fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64]
+}
+
+@deterministic
+pub fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1u64] * b[2u64] - a[2u64] * b[1u64],
+        a[2u64] * b[0u64] - a[0u64] * b[2u64],
+        a[0u64] * b[1u64] - a[1u64] * b[0u64],
+    ]
+}
+
+@deterministic
+pub fn len3(a: [f64; 3]) -> f64 {
+    std.f64.sqrt(dot3(a, a))
+}
+
+@deterministic
+pub fn unit3(a: [f64; 3]) -> Result<[f64; 3], str> {
+    let n = len3(a)
+    if !(n > 1.0e-7) { return .Err("Degenerate socket axis") }
+    .Ok([a[0u64] / n, a[1u64] / n, a[2u64] / n])
+}
+
+/// Calibrates a socket's local offset and orientation from a parent 4x4 column-major transform matrix
+/// and 1..=8 world-space landmark positions using Cramer's rule and shortest-arc quaternion alignment.
+@deterministic
+pub fn calibrate_socket(
+    parent_matrix: Vec<f64>,
+    parent_origin: [f64; 3],
+    anchor_positions: Vec<[f64; 3]>,
+    axis_in: [f64; 3],
+    direction_override: Option<[f64; 3]>,
+    shift: [f64; 3],
+    fraction: f64,
+    accepts: Vec<str>,
+) -> Result<CalibrateSocketResult, str> {
+    if parent_matrix.len() < 11u64 { return .Err("Expected 4x4 column-major parent frame matrix") }
+    if anchor_positions.len() < 1u64 || anchor_positions.len() > 8u64 { return .Err("Choose 1 to 8 anchor nodes") }
+    if !(fraction >= 0.0 && fraction <= 4.0) { return .Err("Invalid fitted shift or fraction") }
+    let x: [f64; 3] = [parent_matrix[0u64], parent_matrix[1u64], parent_matrix[2u64]]
+    let y: [f64; 3] = [parent_matrix[4u64], parent_matrix[5u64], parent_matrix[6u64]]
+    let z: [f64; 3] = [parent_matrix[8u64], parent_matrix[9u64], parent_matrix[10u64]]
+    let yz = cross3(y, z)
+    let zx = cross3(z, x)
+    let xy = cross3(x, y)
+    let det = dot3(x, yz)
+    if std.f64.abs(det) < 1.0e-8 { return .Err("Singular parent frame") }
+
+    let ray: [f64; 3] = [0.0, 0.0, 0.0]
+    let count = anchor_positions.len().to_f64()
+    for ap in anchor_positions {
+        ray[0u64] += (ap[0u64] - parent_origin[0u64]) / count
+        ray[1u64] += (ap[1u64] - parent_origin[1u64]) / count
+        ray[2u64] += (ap[2u64] - parent_origin[2u64]) / count
+    }
+    let delta: [f64; 3] = [
+        ray[0u64] * fraction + shift[0u64],
+        ray[1u64] * fraction + shift[1u64],
+        ray[2u64] * fraction + shift[2u64],
+    ]
+    let local_delta: [f64; 3] = [dot3(delta, yz) / det, dot3(delta, zx) / det, dot3(delta, xy) / det]
+    let dir_world = direction_override ?? ray
+    let local_dir: [f64; 3] = [dot3(dir_world, yz) / det, dot3(dir_world, zx) / det, dot3(dir_world, xy) / det]
+
+    let a = unit3(axis_in)?
+    let b = unit3(local_dir)?
+    let vec = cross3(a, b)
+    let scalar = 1.0 + dot3(a, b)
+    if scalar < 1.0e-7 {
+        let perp: [f64; 3] = if std.f64.abs(a[0u64]) < 0.75 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] }
+        vec = unit3(cross3(a, perp))?
+        scalar = 0.0
+    }
+    let qn = std.f64.sqrt(dot3(vec, vec) + scalar * scalar)
+    let rotation: [f64; 4] = [vec[0u64] / qn, vec[1u64] / qn, vec[2u64] / qn, scalar / qn]
+    let anchor: [f64; 3] = [
+        parent_origin[0u64] + delta[0u64],
+        parent_origin[1u64] + delta[1u64],
+        parent_origin[2u64] + delta[2u64],
+    ]
+    .Ok(CalibrateSocketResult {
+        offset: local_delta
+        rotation
+        anchor
+        landmarkDistance: len3(ray)
+        accepts: accepts.clone()
+    })
+}
+
+/// Evaluates measured outfit triangle crossings against per-slot thresholds across poses and LODs.
+@deterministic
+pub fn sample_outfit(samples: Vec<FitSample>, limits: std.Map<str, u64>) -> SampleOutfitResult {
+    let rows: Vec<FitRow> = []
+    let maxima = std.Map.new<str, u64>()
+    let complete = true
+    let pass = true
+    for item in samples {
+        let threshold = (try limits.get(item.slot)).ok() ?? 0u64
+        let ok = item.complete && item.crossingPartTriangles <= threshold
+        let prev = (try maxima.get(item.slot)).ok() ?? 0u64
+        if item.crossingPartTriangles > prev {
+            let _ = maxima.insert(item.slot.clone(), item.crossingPartTriangles)
+        } else if !maxima.contains(item.slot) {
+            let _ = maxima.insert(item.slot.clone(), 0u64)
+        }
+        if !item.complete { complete = false }
+        if !ok { pass = false }
+        rows.push(FitRow {
+            slot: item.slot.clone()
+            lod: item.lod.clone()
+            clip: item.clip.clone()
+            seconds: item.seconds
+            complete: item.complete
+            tested: item.testedPartTriangles
+            crossings: item.crossingPartTriangles
+            threshold
+            pass: ok
+            sample: item.example.clone()
+        })
+    }
+    SampleOutfitResult { complete, pass, maxima: move maxima, rows: move rows }
+}
+
+@deterministic
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { return x.to_owned() }
+    .Null
+}
+
+@deterministic
+priv fn text(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+@deterministic
+priv fn json<T: std.Json>(v: T) -> std.json.Value {
+    std.json.Value.parse(std.json.encode<T>(v)) catch { _ => .Null }
+}
+
+@deterministic
+priv fn array(move entries: Vec<std.json.Value>) -> std.json.Value {
+    let items=std.buf.new<std.json.Value>()
+    for x in move entries { items.push(move x) }
+    .List { items: move items }
+}
+
+@deterministic
+priv fn overlay(base: std.json.Value,patch: std.json.Value) -> std.json.Value {
+    let o=std.json.object()
+    if base is .Object { keys,values } {
+        for i in 0u64..keys.len() {
+            if patch.get_view(keys[i]) is .None { o.push(keys[i].clone(),values[i]) }
+        }
+    }
+    if patch is .Object { keys,values } {
+        for i in 0u64..keys.len() { o.push(keys[i].clone(),values[i]) }
+    }
+    o.finish()
+}
+
+@deterministic
+priv fn put(base: std.json.Value,key: str,value: std.json.Value) -> std.json.Value {
+    let patch=std.json.object()
+    patch.push(key.clone(),value)
+    overlay(base,patch.finish())
+}
+
+@deterministic
+priv fn vector(v: std.json.Value,key: str,fallback: [f64;3]) -> Result<[f64;3],str> {
+    let .Some(row)=v.get_view(key) else { return .Ok(fallback) }
+    let .List { items }=row else { return .Err("Expected a vector in ${key}") }
+    if items.len()!=3u64 { return .Err("Expected three components in ${key}") }
+    let out=fallback
+    for i in 0u64..3u64 {
+        let .Some(n)=items[i].as_f64() else { return .Err("Expected numbers in ${key}") }
+        out[i]=n
+    }
+    .Ok(out)
+}
+
+@deterministic
+priv fn words(req: std.json.Value,key: str) -> Result<Vec<str>,str> {
+    let .Some(a)=req.get_view(key) else { return .Ok([]) }
+    let raw=std.json.encode(a.to_owned())
+    let names=std.json.decode<Vec<str>>(raw) catch { _ => return .Err("Expected a list of names in ${key}") }
+    .Ok(move names)
+}
+
+@deterministic
+priv fn command(args: std.json.Value) -> std.json.Value {
+    let c=std.json.object()
+    c.push("op",text("models.character"))
+    c.push("args",args)
+    c.finish()
+}
+
+@deterministic
+priv fn advance(req: std.json.Value,move calls: Vec<std.json.Value>,progress: std.json.Value) -> Result<str,str> {
+    let out=std.json.object()
+    out.push("continue",.Bool { value: true })
+    out.push("request",req)
+    out.push("progress",progress)
+    out.push("calls",array(move calls))
+    .Ok(std.json.encode(out.finish()))
+}
+
+@deterministic
+priv fn parent(req: std.json.Value) -> Result<std.json.Value,str> {
+    let role=field(req,"role").as_str() ?? ""
+    let node=field(req,"node").as_str() ?? ""
+    if role.is_empty()==node.is_empty() || (field(req,"id").as_str() ?? "").is_empty() {
+        return .Err("Choose a body and one parent node or role")
+    }
+    let spec=std.json.object()
+    if !role.is_empty() { spec.push("role",text(role)) } else { spec.push("node",text(node)) }
+    .Ok(spec.finish())
+}
+
+@deterministic
+priv fn calibrate_request(req: std.json.Value) -> Result<str,str> {
+    let socket=parent(req)?
+    let anchors=words(req,"anchors")?
+    if anchors.len()<1u64 || anchors.len()>8u64 { return .Err("Choose 1 to 8 anchor nodes") }
+    let profile=field(req,"profile")
+    let mounts=field(profile,"sockets")
+    for i in 0u64..(anchors.len()+1u64) {
+        let name="socketProbe${i}"
+        if mounts.get_view(name) is .Some(_) { return .Err("Reserved probe name ${name}") }
+        let spec=if i==0u64 { socket.clone() } else { put(.Null,"node",text(anchors[i-1u64])) }
+        mounts=put(mounts,name,spec)
+    }
+    let common=std.json.object()
+    common.push("id",field(req,"id"))
+    common.push("profile",put(profile,"sockets",mounts))
+    common.push("revision",if req.get_view("revision") is .Some(v) { v.to_owned() } else { text(r#"$revision"#) })
+    common.push("table",text("sockets"))
+    common.push("limit",json(250u64))
+    let args=overlay(field(req,"pose"),common.finish())
+    advance(req,[command(args)],.Null)
+}
+
+@deterministic
+priv fn calibration(req: std.json.Value,matrix: Vec<f64>,origin: [f64;3],points: Vec<[f64;3]>) -> Result<CalibrateSocketResult,str> {
+    let direction: Option<[f64;3]> = if req.get_view("direction") is .Some(_) {
+        .Some(vector(req,"direction",[0.0;3])?)
+    } else { .None }
+    calibrate_socket(matrix,origin,points,vector(req,"axis",[0.0,-1.0,0.0])?,direction,
+        vector(req,"shift",[0.0;3])?,field(req,"fraction").as_f64() ?? 1.0,words(req,"accepts")?)
+}
+
+@deterministic
+priv fn calibration_reply(req: std.json.Value,input: std.json.Value) -> Result<str,str> {
+    let .Some(.List { items })=input.get_view("lastResults") else { return .Err("Missing socket measurements") }
+    if items.len()!=1u64 { return .Err("Expected one socket report") }
+    let trial=field(items[0],"result")
+    if !(field(trial,"compatible").as_bool() ?? false) || (field(trial,"truncated").as_bool() ?? false) {
+        return .Err("Cannot sample all landmarks")
+    }
+    let .Some(.List { items: rows })=trial.get_view("rows") else { return .Err("Missing landmark rows") }
+    let count=words(req,"anchors")?.len()
+    let origin=[0.0f64;3]
+    let points=Vec.new<[f64;3]>()
+    let matrix=Vec.new<f64>()
+    for i in 0u64..(count+1u64) {
+        let name="socketProbe${i}"
+        let found=false
+        for k in 0u64..rows.len() {
+            if (field(rows[k],"id").as_str() ?? "")!=name { continue }
+            let pos=vector(rows[k],"position",[0.0;3])?
+            if i==0u64 {
+                origin=pos
+                matrix=std.json.decode<Vec<f64>>(std.json.encode(field(rows[k],"matrix"))) catch {
+                    _ => return .Err("Invalid parent matrix")
+                }
+            } else { points.push(pos) }
+            found=true
+            break
+        }
+        if !found { return .Err("Missing landmark ${name}") }
+    }
+    let fit=calibration(req,matrix,origin,points)?
+    let socket=parent(req)?
+    socket=put(socket,"offset",json(fit.offset))
+    socket=put(socket,"rotation",json(fit.rotation))
+    socket=put(socket,"accepts",json(fit.accepts))
+    let pose=field(trial,"pose")
+    let fitted=std.json.object()
+    fitted.push("clip",field(pose,"clip"))
+    fitted.push("seconds",field(pose,"seconds"))
+    let o=std.json.object()
+    o.push("socket",socket)
+    o.push("anchor",json(fit.anchor))
+    o.push("landmarkDistance",json(fit.landmarkDistance))
+    o.push("fittedPose",fitted.finish())
+    o.push("reference",field(field(field(trial,"summary"),"skeleton"),"reference"))
+    .Ok(std.json.encode(o.finish()))
+}
+
+@deterministic
+priv fn sample_requests(req: std.json.Value,base: std.json.Value,seating: bool) -> Result<Vec<std.json.Value>,str> {
+    let poses=field(req,"poses")
+    if poses is .Null && seating { poses=array([std.json.object().finish()]) }
+    let .List { items }=poses else { return .Err("Choose 1 to 16 sample poses") }
+    if items.len()==0u64 || items.len()>16u64 { return .Err("Choose 1 to 16 sample poses") }
+    let levels=words(req,"levels")?
+    if req.get_view("levels") is .None {
+        if !seating { levels.push("coarse") }
+        levels.push("fine")
+    }
+    if levels.len()==0u64 || levels.len()>2u64 { return .Err("Choose one or both geometry levels") }
+    if seating && items.len()*levels.len()>4u64 { return .Err("Choose 1 to 10 steps and at most four pose and LOD combinations") }
+    let calls=Vec.new<std.json.Value>()
+    let common=put(.Null,"revision",text(r#"$revision"#))
+    if req.get_view("revision") is .Some(v) { common=put(common,"revision",v.to_owned()) }
+    let request=overlay(common,base)
+    for i in 0u64..items.len() {
+        for level in levels {
+            let args=overlay(request,items[i])
+            args=put(args,"lod",text(level))
+            args=put(args,"table",text("fit"))
+            args=put(args,"limit",json(250u64))
+            calls.push(command(args))
+        }
+    }
+    .Ok(move calls)
+}
+
+@deterministic
+priv fn samples(input: std.json.Value) -> Result<Vec<FitSample>,str> {
+    let .Some(.List { items })=input.get_view("lastResults") else { return .Err("Missing fit results") }
+    let output=Vec.new<FitSample>()
+    for i in 0u64..items.len() {
+        let result=field(items[i],"result")
+        if !(field(result,"compatible").as_bool() ?? false) || (field(result,"truncated").as_bool() ?? false) {
+            return .Err("Cannot evaluate all outfit parts")
+        }
+        let pose=field(result,"pose")
+        let clip=field(pose,"clip").as_str()
+        let .Some(.List { items: rows })=result.get_view("rows") else { return .Err("Missing fit rows") }
+        for j in 0u64..rows.len() {
+            let row=rows[j]
+            let first: Option<std.json.Value> = if row.get_view("examples") is .Some(.List { items: found }) && found.len()>0u64 {
+                .Some(found[0].clone())
+            } else { .None }
+            output.push(FitSample {
+                slot: field(row,"slot").as_str() ?? ""
+                lod: field(pose,"lod").as_str() ?? "fine"
+                clip: clip.clone()
+                seconds: field(pose,"seconds").as_f64() ?? 0.0
+                complete: field(row,"complete").as_bool() ?? false
+                testedPartTriangles: field(row,"testedPartTriangles").as_u64() ?? 0u64
+                crossingPartTriangles: field(row,"crossingPartTriangles").as_u64() ?? 0u64
+                example: move first
+            })
+        }
+    }
+    .Ok(move output)
+}
+
+@deterministic
+priv fn report(req: std.json.Value,measured: Vec<FitSample>) -> Result<str,str> {
+    let limits=std.Map.new<str,u64>()
+    if req.get_view("limits") is .Some(v) {
+        limits=std.json.decode<std.Map<str,u64>>(std.json.encode(v.to_owned())) catch {
+            _ => return .Err("Expected unsigned crossing limits by slot")
+        }
+    }
+    .Ok(std.json.encode(sample_outfit(measured,limits)))
+}
+
+@derive(std.Json)
+priv struct Sweep {
+    low: f64 = 0.0
+    high: f64
+    trial: f64 = 0.0
+    reserve: f64
+    remaining: u64
+    initial: u64 = 0u64
+    stage: str = "start"
+}
+
+@deterministic
+priv fn shifted(req: std.json.Value,distance: f64) -> Result<std.json.Value,str> {
+    let socket=field(req,"socket")
+    let axis=vector(req,"axis",[0.0;3])?
+    if !(len3(axis)>1.0e-7) { return .Err("Degenerate outward axis") }
+    let offset=vector(socket,"offset",[0.0;3])?
+    let norm=len3(axis)
+    for k in 0u64..3u64 { offset[k]+=distance*axis[k]/norm }
+    .Ok(put(socket,"offset",json(offset)))
+}
+
+@deterministic
+priv fn scan(req: std.json.Value,sweep: Sweep) -> Result<str,str> {
+    let profile=field(req,"profile")
+    let mounts=put(field(profile,"sockets"),"mount",shifted(req,sweep.trial)?)
+    let part=put(field(req,"item"),"socket",text("mount"))
+    let args=std.json.object()
+    args.push("id",field(req,"id"))
+    args.push("profile",put(profile,"sockets",mounts))
+    args.push("parts",put(.Null,"trial",part))
+    advance(req,sample_requests(req,args.finish(),true)?,json(sweep))
+}
+
+@deterministic
+priv fn seat_attachment(req: std.json.Value) -> Result<str,str> {
+    let reach=field(req,"reach").as_f64() ?? 0.0
+    let reserve=field(req,"reserve").as_f64() ?? 0.0
+    if !(field(req,"socket") is .Object { .. }) || !(field(req,"item") is .Object { .. }) ||
+        req.get_view("axis") is .None || !(reach>0.0 && reach<=1.0 && reserve>=0.0 && reserve<reach) {
+        return .Err("Supply a socket, item, outward axis and 0–1 m reach")
+    }
+    let steps=if req.get_view("steps") is .Some(x) { x.as_u64() ?? 0u64 } else { 7u64 }
+    if steps<1u64 || steps>10u64 { return .Err("Choose 1 to 10 steps and at most four pose and LOD combinations") }
+    scan(req,Sweep { high: reach,reserve,remaining: steps })
+}
+
+/// Every midpoint is measured on every requested pose. The positive
+/// endpoint is the closest tested clear socket, plus an optional reserve.
+@deterministic
+priv fn scan_reply(req: std.json.Value,progress: std.json.Value,input: std.json.Value) -> Result<str,str> {
+    let sweep=std.json.decode<Sweep>(std.json.encode(progress)) catch { _ => return .Err("Missing contact bracket") }
+    let fits=samples(input)?
+    let crossings=0u64
+    if fits.is_empty() { return .Err("Incomplete contact scan") }
+    for row in fits {
+        if !row.complete || row.slot!="trial" { return .Err("Incomplete contact scan") }
+        crossings=std.num.max(crossings,row.crossingPartTriangles)
+    }
+    let wrong="Start inside the contact patch and end clear of it"
+    let no_room="No clear room for the requested contact reserve"
+    if sweep.stage=="start" {
+        if crossings==0u64 { return .Err(wrong) }
+        sweep.initial=crossings
+        sweep.stage="end"
+        sweep.trial=sweep.high
+        return scan(req,sweep)
+    }
+    if sweep.stage=="end" {
+        if crossings!=0u64 { return .Err(wrong) }
+    } else if sweep.stage=="midpoint" {
+        if crossings==0u64 { sweep.high=sweep.trial } else { sweep.low=sweep.trial }
+        sweep.remaining-=1u64
+    } else if sweep.stage=="reserve" {
+        if crossings!=0u64 { return .Err(no_room) }
+    } else { return .Err("Invalid contact scan stage") }
+    if sweep.remaining>0u64 {
+        sweep.trial=(sweep.low+sweep.high)*0.5
+        sweep.stage="midpoint"
+        return scan(req,sweep)
+    }
+    let outward=sweep.high+sweep.reserve
+    if outward>(field(req,"reach").as_f64() ?? 0.0) { return .Err(no_room) }
+    if sweep.reserve>0.0 && sweep.stage!="reserve" {
+        sweep.stage="reserve"
+        sweep.trial=outward
+        return scan(req,sweep)
+    }
+    let result=std.json.object()
+    result.push("socket",shifted(req,outward)?)
+    result.push("outward",json(outward))
+    result.push("interval",json([sweep.low,sweep.high]))
+    result.push("reserve",json(sweep.reserve))
+    result.push("precision",json(sweep.high-sweep.low))
+    result.push("initialCrossings",json(sweep.initial))
+    .Ok(std.json.encode(result.finish()))
+}
+
+@deterministic
+pub fn run(state: str,input: str) -> Result<str,str> {
+    let prior=std.json.Value.parse(state) catch { _ => return .Err("Invalid state") }
+    let reply=std.json.Value.parse(input) catch { _ => return .Err("Invalid input") }
+    let more=prior.get_view("request") is .Some(_) && reply.get_view("lastResults") is .Some(_)
+    let req=if more { field(prior,"request") } else { reply.clone() }
+    let op=field(req,"op").as_str() ?? "calibrateSocket"
+    if op=="calibrateSocket" {
+        if more { return calibration_reply(req,reply) }
+        if req.get_view("parentMatrix") is .Some(v) {
+            let _=parent(req)?
+            let matrix=std.json.decode<Vec<f64>>(std.json.encode(v.to_owned())) catch { _ => return .Err("Expected a matrix") }
+            let points=std.json.decode<Vec<[f64;3]>>(std.json.encode(field(req,"anchorPositions"))) catch {
+                _ => return .Err("Invalid anchor positions")
+            }
+            let result=calibration(req,matrix,vector(req,"parentOrigin",[0.0;3])?,points)?
+            return .Ok(std.json.encode(result))
+        }
+        return calibrate_request(req)
+    }
+    if op=="sampleOutfit" {
+        if more { return report(req,samples(reply)?) }
+        if req.get_view("samples") is .Some(v) {
+            let rows=std.json.decode<Vec<FitSample>>(std.json.encode(v.to_owned())) catch { _ => return .Err("Invalid samples") }
+            return report(req,rows)
+        }
+        let .Some(base)=req.get_view("request") else { return .Err("Supply a models.character request") }
+        return advance(req,sample_requests(req,base,false)?,.Null)
+    }
+    if op=="seatAttachment" {
+        if more { return scan_reply(req,field(prior,"progress"),reply) }
+        return seat_attachment(req)
+    }
+    .Err("Unknown characters op ${op}")
 }

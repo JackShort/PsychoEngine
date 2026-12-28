@@ -1,0 +1,274 @@
+/// Gameplay-accessible animated hit regions attached to skeletal rig bones (or actor roots).
+/// Exact 1:1 port of `crates/world/src/physics/hit_region.rs`.
+namespace world
+
+pub const MAX_HIT_REGION_LINKS: u64 = 4096u64
+pub const MAX_REGIONS_PER_LINK: u64 = 1024u64
+pub const MAX_BONE_LEN: u64 = 512u64
+priv const MAX_HIT_REGION_OFFSET: f32 = 1000.0f32
+
+/// Validates a non-empty rig node/bone name (up to 512 bytes, not whitespace-only).
+pub fn valid_bone_name(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() < 1u64 || b.len() > MAX_BONE_LEN { return false }
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 { return true }
+    }
+    false
+}
+
+/// One primitive hit volume mounted in a bone's local frame.
+@derive(Eq, Show)
+pub struct HitRegion {
+    pub name: str
+    pub bone: str
+    pub shape: Shape
+    pub offset: [f32; 3]
+    pub rotation: [f32; 4]
+    pub inherit_scale: bool
+    pub surface: Option<str>
+    pub layer: Option<u32>
+}
+
+pub fn HitRegion.clone_region(r: HitRegion) -> HitRegion {
+    HitRegion {
+        name: r.name.clone()
+        bone: r.bone.clone()
+        shape: r.shape.clone_shape()
+        offset: r.offset
+        rotation: r.rotation
+        inherit_scale: r.inherit_scale
+        surface: match r.surface { .Some(s) => .Some(s.clone()), .None => .None }
+        layer: r.layer
+    }
+}
+
+pub fn HitRegion.validate(r: HitRegion) -> Result<(), str> {
+    if !valid_surface(r.name) {
+        return .Err("invalid hit region name \"${r.name}\" (expected 1–64 ASCII alphanumeric, '-', '_' or '.' characters starting with alphanumeric)")
+    }
+    if !valid_bone_name(r.bone) {
+        return .Err("region \"${r.name}\": bone name must be non-empty and at most ${MAX_BONE_LEN} bytes")
+    }
+    let shape_ok = match r.shape {
+        .Sphere { .. } | .Capsule { .. } | .Box { .. } | .Cylinder { .. } => true
+        _ => false
+    }
+    if !shape_ok {
+        return .Err("region \"${r.name}\": hit region shape must be sphere, capsule, box or cylinder")
+    }
+    if r.shape.validate() is .Err(e) {
+        return .Err("region \"${r.name}\": ${e}")
+    }
+    if !bounded3(r.offset, MAX_HIT_REGION_OFFSET) {
+        return .Err("region \"${r.name}\": offset must be finite and within ±${MAX_HIT_REGION_OFFSET} m")
+    }
+    if !valid_rotation(r.rotation) {
+        return .Err("region \"${r.name}\": rotation must be a unit XYZW quaternion")
+    }
+    if r.surface is .Some(s) {
+        if !valid_surface(s) {
+            return .Err("region \"${r.name}\": invalid surface identifier \"${s}\"")
+        }
+    }
+    if r.layer is .Some(l) {
+        if l == 0u32 { return .Err("region \"${r.name}\": layer override must be nonzero") }
+    }
+    .Ok(())
+}
+
+/// Maps one actor's animated bones (or root) to gameplay hit volumes.
+@derive(Eq, Show)
+pub struct HitRegionLink {
+    pub actor: str
+    pub layer: u32
+    pub replace_body: bool
+    pub surface: Option<str>
+    pub regions: Vec<HitRegion>
+}
+
+pub fn HitRegionLink.clone_link(l: HitRegionLink) -> HitRegionLink {
+    let rs = Vec.with_capacity<HitRegion>(l.regions.len())
+    for i in 0u64..l.regions.len() { rs.push(l.regions[i].clone_region()) }
+    HitRegionLink {
+        actor: l.actor.clone()
+        layer: l.layer
+        replace_body: l.replace_body
+        surface: match l.surface { .Some(s) => .Some(s.clone()), .None => .None }
+        regions: move rs
+    }
+}
+
+pub fn HitRegionLink.validate(l: HitRegionLink) -> Result<(), str> {
+    if !valid_id(l.actor) {
+        return .Err("hitRegions: invalid actor identifier \"${l.actor}\"")
+    }
+    if l.layer == 0u32 {
+        return .Err("hitRegions.${l.actor}: layer must be nonzero")
+    }
+    if l.surface is .Some(s) {
+        if !valid_surface(s) {
+            return .Err("hitRegions.${l.actor}: invalid surface identifier \"${s}\"")
+        }
+    }
+    if l.regions.len() < 1u64 || l.regions.len() > MAX_REGIONS_PER_LINK {
+        return .Err("hitRegions.${l.actor}: expected 1–${MAX_REGIONS_PER_LINK} hit regions, got ${l.regions.len()}")
+    }
+    let names = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..l.regions.len() {
+        if l.regions[i].validate() is .Err(e) {
+            return .Err("hitRegions.${l.actor}: ${e}")
+        }
+        if names.contains(l.regions[i].name) {
+            return .Err("hitRegions.${l.actor}: duplicate hit region name \"${l.regions[i].name}\"")
+        }
+        let _ = names.insert(l.regions[i].name.clone(), true)
+    }
+    .Ok(())
+}
+
+pub fn HitRegionLink.validate_planar(l: HitRegionLink, plane: Plane) -> Result<(), str> {
+    let label = match plane { .Xy => "Xy", .Xz => "Xz" }
+    for i in 0u64..l.regions.len() {
+        if l.regions[i].shape.is_solid() {
+            return .Err("hitRegions.${l.actor}.${l.regions[i].name}: planar ${label} physics supports sphere, box and capsule hit regions")
+        }
+    }
+    .Ok(())
+}
+
+pub fn HitRegionLink.canonicalize(mut l: HitRegionLink) {
+    for i in 0u64..l.regions.len() {
+        l.regions[i].offset = zero3(l.regions[i].offset)
+        l.regions[i].rotation = zero4(l.regions[i].rotation)
+        let s = l.regions[i].shape.canonical()
+        l.regions[i].shape = move s
+    }
+}
+
+/// World-space transform of a single evaluated rig bone or socket.
+@derive(Copy, Eq, Show)
+pub struct BoneTransform {
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub matrix: [f32; 16]
+    pub visible: bool
+    pub socket: bool
+}
+
+/// One hit region evaluated in current world space at a specific tick.
+@derive(Eq, Show)
+pub struct PosedHitRegion {
+    pub name: str
+    pub bone: str
+    pub surface: Option<str>
+    pub layer: u32
+    pub translation: [f32; 3]
+    pub rotation: [f32; 4]
+    pub shape: Shape
+}
+
+pub fn PosedHitRegion.clone_posed(p: PosedHitRegion) -> PosedHitRegion {
+    PosedHitRegion {
+        name: p.name.clone()
+        bone: p.bone.clone()
+        surface: match p.surface { .Some(s) => .Some(s.clone()), .None => .None }
+        layer: p.layer
+        translation: p.translation
+        rotation: p.rotation
+        shape: p.shape.clone_shape()
+    }
+}
+
+/// Evaluated world-space hit regions for one active actor at a single tick.
+pub struct ActorRegions {
+    pub actor: str
+    pub replace_body: bool
+    pub regions: Vec<PosedHitRegion>
+}
+
+pub fn ActorRegions.clone_actor_regions(a: ActorRegions) -> ActorRegions {
+    let rs = Vec.with_capacity<PosedHitRegion>(a.regions.len())
+    for i in 0u64..a.regions.len() { rs.push(a.regions[i].clone_posed()) }
+    ActorRegions { actor: a.actor.clone(), replace_body: a.replace_body, regions: move rs }
+}
+
+/// Pose an actor's hit regions from world-space bone transforms (or actor root transform if bone not found).
+pub fn HitRegionLink.pose_regions(
+    link: HitRegionLink,
+    root_translation: [f32; 3],
+    root_rotation: [f32; 4],
+    bones: pe_codec.SortedMap<BoneTransform>,
+) -> ActorRegions {
+    let out = Vec.with_capacity<PosedHitRegion>(link.regions.len())
+    for i in 0u64..link.regions.len() {
+        let r = link.regions[i]
+        let (bt, br) = match bones.get_view(r.bone) {
+            .Some(b) => {
+                if !b.visible { continue }
+                (b.translation, b.rotation)
+            }
+            .None => (root_translation, root_rotation)
+        }
+        let q = quat_d(br)
+        let pos = arr_f32(vec3_d(bt).add(q.mul_vec3(vec3_d(r.offset))))
+        let rot = rotation_snap(q.mul_quat(quat_d(r.rotation)).normalize())
+        let surf: Option<str> = match r.surface {
+            .Some(s) => .Some(s.clone())
+            .None => match link.surface { .Some(ls) => .Some(ls.clone()), .None => .None }
+        }
+        out.push(PosedHitRegion {
+            name: r.name.clone()
+            bone: r.bone.clone()
+            surface: move surf
+            layer: r.layer ?? link.layer
+            translation: pos
+            rotation: rot
+            shape: r.shape.clone_shape()
+        })
+    }
+    ActorRegions { actor: link.actor.clone(), replace_body: link.replace_body, regions: move out }
+}
+
+priv fn push_hit_region_json(mut jb: JsonBuf, r: HitRegion) {
+    jb.push_raw("{\"name\":")
+    jb.push_str(r.name)
+    jb.push_raw(",\"bone\":")
+    jb.push_str(r.bone)
+    jb.push_raw(",\"shape\":")
+    push_shape_json(mut jb, r.shape)
+    jb.push_raw(",\"offset\":")
+    jb.push_f32_3(r.offset)
+    jb.push_raw(",\"rotation\":")
+    jb.push_f32_4(r.rotation)
+    if r.inherit_scale { jb.push_raw(",\"inheritScale\":true") }
+    if r.surface is .Some(s) {
+        jb.push_raw(",\"surface\":")
+        jb.push_str(s)
+    }
+    if r.layer is .Some(l) {
+        jb.push_raw(",\"layer\":")
+        jb.push_u32(l)
+    }
+    jb.push_byte(125u8)
+}
+
+fn push_hit_region_link_json(mut jb: JsonBuf, l: HitRegionLink) {
+    jb.push_raw("{\"actor\":")
+    jb.push_str(l.actor)
+    jb.push_raw(",\"layer\":")
+    jb.push_u32(l.layer)
+    jb.push_raw(",\"replaceBody\":")
+    jb.push_bool(l.replace_body)
+    if l.surface is .Some(s) {
+        jb.push_raw(",\"surface\":")
+        jb.push_str(s)
+    }
+    jb.push_raw(",\"regions\":[")
+    for i in 0u64..l.regions.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        push_hit_region_json(mut jb, l.regions[i])
+    }
+    jb.push_raw("]}")
+}

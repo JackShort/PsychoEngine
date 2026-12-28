@@ -64,7 +64,8 @@ def archive(home,out):
                 z.writestr(info,p.read_bytes())
     else:
         with dest.open("xb") as f,gzip.GzipFile(filename="",fileobj=f,mode="wb",mtime=0,compresslevel=6) as gz:
-            with tarfile.open(fileobj=gz,mode="w|",format=tarfile.USTAR_FORMAT) as archive:
+            # K2 uses content-addressed paths longer than the USTAR prefix field.
+            with tarfile.open(fileobj=gz,mode="w|",format=tarfile.PAX_FORMAT) as archive:
                 for key,p in entries(home):
                     info=tarfile.TarInfo("psychoengine/"+key)
                     info.mode=0o755 if p.stat().st_mode&0o111 else 0o644

@@ -1,7 +1,4 @@
-/// Controllers and the seats that share a screen (`crates/render/src/input/pads.rs`). Rumble and the
-/// names on the buttons are not here yet.
-///
-/// Not compiled yet.
+/// Controllers, button labels, rumble and local seats shared by browser and native players.
 namespace world
 
 /// So many can share a screen, the one with the keyboard among them
@@ -29,11 +26,17 @@ pub struct Pad {
     pub name: str
     /// How far each is pressed, from 0 to 1
     pub buttons: [f64; 16]
+    pub extra_buttons: Vec<f64> = []
+    pub rumble: bool = false
     /// The left stick, then the right one
     pub axes: [f64; 4]
 }
 
-fn Pad.is_down(p: Pad, button: u64, trigger: f64) -> bool { p.buttons[button] > 0.0 && p.buttons[button] >= trigger }
+fn Pad.is_down(p: Pad, button: u64, trigger: f64) -> bool {
+    let value = if button < PAD_BUTTONS { p.buttons[button] }
+        else if button - PAD_BUTTONS < p.extra_buttons.len() { p.extra_buttons[button - PAD_BUTTONS] } else { 0.0 }
+    value > 0.0 && value >= trigger
+}
 
 /// What a button is for the interface of a game
 priv fn pad_menu_key(button: u64, menu: bool) -> str {
@@ -62,24 +65,36 @@ priv struct PadSlot {
     armed: bool
     awake: bool
     menu: bool
-    pressed: [bool; 16]
-    blocked: [bool; 16]
+    pressed: Vec<bool> = []
+    blocked: Vec<bool> = []
+    mapped: Vec<u64> = []
+    used: bool = false
+    rumble: bool = false
+    family: PadFamily = .Other
+    arrival: bool = false
     /// Whether each stick has rested since
     rested: [bool; 2]
 }
 
-priv fn PadSlot.source(s: PadSlot, button: u64) -> str { "pad${s.index}.${button}" }
+priv fn PadSlot.source(s: PadSlot, button: u64) -> str {
+    if s.index == 0u32 { "pad${button}" } else { "pad${s.index}.${button}" }
+}
 
 priv fn PadSlot.sleep(mut s: PadSlot) {
     s.awake = false
-    s.pressed = [false; 16]
-    s.blocked = [false; 16]
+    s.pressed.clear()
+    s.blocked.clear()
+    s.mapped.clear()
     s.rested = [false; 2]
 }
 
 /// Lets go of everything it holds.
 priv fn PadSlot.detach(mut s: PadSlot, mut queue: ActionQueue) {
-    for i in 0u64..PAD_BUTTONS { if s.pressed[i] { queue.release(s.source(i)) } }
+    if s.arrival {
+        for i in 0u64..s.mapped.len() { queue.release(s.source(s.mapped[i])) }
+    } else {
+        for i in 0u64..s.pressed.len() { if s.pressed[i] { queue.release(s.source(i)) } }
+    }
     s.sleep()
 }
 
@@ -89,16 +104,22 @@ priv fn PadSlot.read(mut s: PadSlot, pad: Pad, plan: ControlPlan, menu: bool, se
         s.detach(mut queue)
         s.awake = true
         s.menu = menu
-        for i in 0u64..PAD_BUTTONS { s.blocked[i] = pad.is_down(i, plan.trigger) }
+        for i in 0u64..(PAD_BUTTONS + pad.extra_buttons.len()) {
+            s.blocked.push(pad.is_down(i, plan.trigger))
+            s.pressed.push(false)
+        }
     }
     let used = false
-    for i in 0u64..PAD_BUTTONS {
+    while s.pressed.len() < PAD_BUTTONS + pad.extra_buttons.len() { s.pressed.push(false); s.blocked.push(false) }
+    let suffix = if seat.to_u64() < plan.suffixes.len() { plan.suffixes[seat.to_u64()].clone() } else { seat_suffix(seat) }
+    for i in 0u64..s.pressed.len() {
         let down = pad.is_down(i, plan.trigger)
         if !down { s.blocked[i] = false }
         if s.blocked[i] || down == s.pressed[i] { continue }
         s.pressed[i] = down
         if !down {
             queue.release(s.source(i))
+            if s.arrival { s.mapped.retain(|n: u64| -> bool { n != i }) }
             continue
         }
         used = true
@@ -107,13 +128,14 @@ priv fn PadSlot.read(mut s: PadSlot, pad: Pad, plan: ControlPlan, menu: bool, se
             if bound is .None && plan.bindings[b].button == .Some(i.to_u32()) { bound = .Some(b) }
         }
         if !menu && bound is .Some(b) {
-            queue.hold(s.source(i), plan.bindings[b].press(seat), Modifiers.none())
+            queue.hold(s.source(i), plan.bindings[b].with_suffix(suffix), Modifiers.none())
+            if s.arrival { s.mapped.push(i) }
         } else if menu || i == PAD_START {
             let key = pad_menu_key(i, menu)
             if !key.is_empty() { keys.push(move key) }
         }
     }
-    if menu { return used }
+    if menu { s.used = s.used || used; return used }
     for stick in 0u64..2u64 {
         let walks = stick == 0u64
         if !(if walks { plan.walks } else { plan.looks }) { continue }
@@ -123,10 +145,10 @@ priv fn PadSlot.read(mut s: PadSlot, pad: Pad, plan: ControlPlan, menu: bool, se
         if rests || !s.rested[stick] { continue }
         used = true
         let name = if walks { "move" } else { "look" }
-        let of_seat = seat_suffix(seat)
-        raise_level(mut levels, "${name}X${of_seat}", x)
-        raise_level(mut levels, "${name}Y${of_seat}", if !walks && plan.invert_y { y } else { -y })
+        raise_level(mut levels, "${name}X${suffix}", x)
+        raise_level(mut levels, "${name}Y${suffix}", if !walks && plan.invert_y { y } else { -y })
     }
+    s.used = s.used || used
     used
 }
 
@@ -141,6 +163,14 @@ priv struct KeptSeat {
 /// only another one that presses while no seat is free takes it. Two with the same name are not told
 /// apart, and the first to return gets the seat that was left first.
 pub struct PadHub {
+    /// Browser devices keep arrival order. Desktop devices remain ordered by index.
+    pub arrival: bool = false
+    notices: Vec<str> = []
+    shown: PadDisplay = PadDisplay {}
+    played: u32 = 0u32
+    unsupported: u32 = 0u32
+    stop_motors: bool = false
+    suffixes: Vec<str> = []
     seats: u32
     /// By their index
     slots: Vec<PadSlot>
@@ -156,10 +186,15 @@ pub fn PadHub.new() -> PadHub {
 }
 
 /// Another game, or another number of players.
-fn PadHub.set_seats(mut h: PadHub, players: u32, mut queue: ActionQueue) {
-    let seats = std.num.clamp(players, 1u32, LOCAL_SEATS)
-    if seats == h.seats { return }
+fn PadHub.set_seats(mut h: PadHub, plan: ControlPlan, mut queue: ActionQueue) {
+    let seats = std.num.clamp(plan.players, 1u32, LOCAL_SEATS)
+    let same = seats == h.seats && (plan.suffixes == h.suffixes || (seats == 1u32 && h.suffixes.is_empty()
+        && plan.suffixes.len() == 1u64 && plan.suffixes[0u64].is_empty()))
+    if same { return }
+    h.suffixes = [name.clone() for name in plan.suffixes]
     h.seats = seats
+    h.shown.seats = [Option<(u32, PadFamily)>.None; 4]
+    h.stop_motors = true
     h.in_use.clear()
     h.kept.clear()
     for i in 0u64..h.slots.len() {
@@ -181,7 +216,7 @@ pub fn PadHub.seat_of(h: PadHub, index: u32) -> Option<u32> {
 }
 
 /// Forgets what is held. Who sits where outlives a pause.
-fn PadHub.rest(mut h: PadHub) { for i in 0u64..h.slots.len() { h.slots[i].sleep() } }
+pub fn PadHub.rest(mut h: PadHub) { for i in 0u64..h.slots.len() { h.slots[i].sleep() } }
 
 priv fn PadHub.is_taken(h: PadHub, seat: u32) -> bool {
     for i in 0u64..h.slots.len() { if h.slots[i].seat == .Some(seat) { return true } }
@@ -198,8 +233,11 @@ fn PadHub.set_aside(mut h: PadHub) { if h.seats == 1u32 { h.in_use.clear() } }
 
 priv fn PadHub.uses(mut h: PadHub, index: u32) {
     h.set_aside()
-    for i in 0u64..h.in_use.len() { if h.in_use[i] == index { return } }
-    h.in_use.push(index)
+    if !h.in_use.contains(index) { h.in_use.push(index) }
+    if h.slot_of(index) is .Some(at) {
+        h.shown.last = .Some((index, h.slots[at].family))
+        if h.slots[at].seat is .Some(seat) { h.shown.seats[seat.to_u64()] = h.shown.last }
+    }
 }
 
 priv fn PadHub.take_seat(mut h: PadHub, at: u64, seat: u32) {
@@ -213,16 +251,21 @@ priv fn PadHub.take_seat(mut h: PadHub, at: u64, seat: u32) {
 priv fn PadHub.connect(mut h: PadHub, pad: Pad) {
     let at = h.slots.len()
     h.slots.push(PadSlot {
-        index: pad.index, name: pad.name.clone(), seat: if h.seats == 1u32 { .Some(0u32) } else { .None }, armed: false,
-        awake: false, menu: false, pressed: [false; 16], blocked: [false; 16], rested: [false; 2],
+        index: pad.index, name: pad.name.clone(), seat: .None, armed: false,
+        rumble: pad.rumble, family: PadFamily.of(pad.name), arrival: h.arrival
+        awake: false, menu: false, rested: [false; 2],
     })
+    if h.shown.last is .None { h.shown.last = .Some((pad.index, h.slots[at].family)) }
+    h.note("connect", at)
+    if h.seats == 1u32 { h.slots[at].seat = .Some(0u32) }
     for i in 0u64..h.kept.len() {
         if h.kept[i].name != pad.name || h.is_taken(h.kept[i].seat) { continue }
         let mine = h.kept.remove(i) catch { _ => return }
         h.take_seat(at, mine.seat)
+        h.note("rejoin", at)
         break
     }
-    while at > 0u64 && h.slots[at - 1u64].index > pad.index {
+    while !h.arrival && at > 0u64 && h.slots[at - 1u64].index > pad.index {
         h.slots.swap(at - 1u64, at)
         at -= 1u64
     }
@@ -252,6 +295,7 @@ priv fn PadHub.claim(mut h: PadHub, at: u64) {
         let .Some(seat) = found[kind] else { continue }
         h.kept.retain(|k: KeptSeat| -> bool { k.seat != seat })
         h.take_seat(at, seat)
+        h.note("join", at)
         return
     }
 }
@@ -262,7 +306,17 @@ pub fn PadHub.drop_pad(mut h: PadHub, index: u32, mut queue: ActionQueue) -> boo
     let used = false
     for i in 0u64..h.in_use.len() { if h.in_use[i] == index { used = true } }
     h.in_use.retain(|i: u32| -> bool { i != index })
+    if h.shown.last is .Some((id, _)) && id == index {
+        h.shown.last = .None
+        for i in 0u64..h.slots.len() {
+            if h.slots[i].index != index { h.shown.last = .Some((h.slots[i].index, h.slots[i].family)); break }
+        }
+    }
+    for i in 0u64..4u64 {
+        if h.shown.seats[i] is .Some((id, _)) && id == index { h.shown.seats[i] = .None }
+    }
     let .Some(at) = h.slot_of(index) else { return used }
+    h.note("disconnect", at)
     h.slots[at].detach(mut queue)
     let gone = h.slots.remove(at) catch { _ => return used }
     let .Some(seat) = gone.seat else { return used }
@@ -282,15 +336,19 @@ pub fn PadHub.drop_pad(mut h: PadHub, index: u32, mut queue: ActionQueue) -> boo
 fn PadHub.read(mut h: PadHub, pads: [Pad], plan: ControlPlan, menu: bool, mut queue: ActionQueue, mut levels: pe_codec.SortedMap<f64>, mut keys: Vec<str>) {
     for p in 0u64..pads.len() {
         let pad: view Pad = pads[p]
+        let duplicate = false
+        for prev in 0u64..p { if pads[prev].index == pad.index { duplicate = true; break } }
+        if duplicate { continue }
         if h.slot_of(pad.index) is .Some(at) {
             if h.slots[at].name != pad.name { let _ = h.drop_pad(pad.index, mut queue) }
         }
         if h.slot_of(pad.index) is .None { h.connect(pad) }
         let .Some(at) = h.slot_of(pad.index) else { continue }
+        h.slots[at].rumble = pad.rumble
         if h.slots[at].seat is .None {
             // A button that is held while it is plugged in must not join.
             let any = false
-            for i in 0u64..PAD_BUTTONS { if pad.is_down(i, plan.trigger) { any = true } }
+            for i in 0u64..(PAD_BUTTONS + pad.extra_buttons.len()) { if pad.is_down(i, plan.trigger) { any = true } }
             if !any {
                 h.slots[at].armed = true
             } else if h.slots[at].armed {
@@ -302,6 +360,7 @@ fn PadHub.read(mut h: PadHub, pads: [Pad], plan: ControlPlan, menu: bool, mut qu
         if h.slots[at].read(pad, plan, menu, seat, mut queue, mut levels, mut keys) { h.uses(pad.index) }
     }
     let in_use = h.in_use.clone()
+    let shown = h.shown
     let i = 0u64
     while i < h.slots.len() {
         let index = h.slots[i].index
@@ -310,4 +369,112 @@ fn PadHub.read(mut h: PadHub, pads: [Pad], plan: ControlPlan, menu: bool, mut qu
         if there { i += 1u64 } else { let _ = h.drop_pad(index, mut queue) }
     }
     h.in_use = move in_use
+    h.shown = shown
+}
+
+@derive(Copy)
+priv struct PadDisplay {
+    last: Option<(u32, PadFamily)> = .None
+    seats: [Option<(u32, PadFamily)>; 4] = [Option<(u32, PadFamily)>.None; 4]
+}
+
+priv fn write_pad_seat(mut j: JsonBuf, seat: Option<u32>) {
+    if seat is .Some(k) { j.push_u32(k) } else { j.push_raw("null") }
+}
+
+priv fn PadHub.note(mut h: PadHub, kind: str, at: u64) {
+    if !h.arrival { return }
+    if h.notices.len() >= 32u64 { let _ = h.notices.remove(0u64) catch { _ => return } }
+    let j = JsonBuf.with_capacity(96u64)
+    j.push_raw("{\"kind\":"); j.push_str(kind)
+    j.push_raw(",\"index\":"); j.push_u32(h.slots[at].index)
+    j.push_raw(",\"id\":"); j.push_str(h.slots[at].name)
+    j.push_raw(",\"seat\":"); write_pad_seat(mut j, h.slots[at].seat)
+    j.push_byte(125u8)
+    h.notices.push(j.into_str())
+}
+
+pub fn PadHub.connected(h: PadHub) -> bool { !h.slots.is_empty() }
+pub fn PadHub.seat_count(h: PadHub) -> u32 { h.seats }
+
+pub fn PadHub.controller_json(h: PadHub) -> str {
+    let .Some((id, family)) = h.shown.last else { return "null" }
+    let j = JsonBuf.with_capacity(320u64)
+    let text = family.describe_json()
+    let info: [u8] = text
+    j.bytes.push_bytes(info[0u64..(info.len() - 1u64)])
+    j.push_raw(",\"inUse\":"); j.push_bool(h.in_use.contains(id))
+    if h.seats > 1u32 {
+        j.push_raw(",\"seats\":[")
+        for i in 0u64..h.seats.to_u64() {
+            if i != 0u64 { j.push_byte(44u8) }
+            if h.shown.seats[i] is .Some((_, f)) { j.push_raw(f.describe_json()) } else { j.push_raw("null") }
+        }
+        j.push_byte(93u8)
+    }
+    j.push_byte(125u8)
+    j.into_str()
+}
+
+pub fn PadHub.inspect_json(h: PadHub) -> str {
+    let j = JsonBuf.with_capacity(512u64)
+    j.push_raw("{\"seats\":"); j.push_u32(h.seats)
+    j.push_raw(",\"played\":"); j.push_u32(h.played)
+    j.push_raw(",\"unsupported\":"); j.push_u32(h.unsupported)
+    j.push_raw(",\"changes\":[")
+    for i in 0u64..h.notices.len() {
+        if i != 0u64 { j.push_byte(44u8) }
+        j.push_raw(h.notices[i])
+    }
+    j.push_raw("],\"reserved\":{")
+    for i in 0u64..h.kept.len() {
+        if i != 0u64 { j.push_byte(44u8) }
+        j.push_key("${h.kept[i].seat}")
+        j.push_str(h.kept[i].name)
+    }
+    j.push_raw("},\"pads\":[")
+    for i in 0u64..h.slots.len() {
+        let s = h.slots[i]
+        if i != 0u64 { j.push_byte(44u8) }
+        j.push_raw("{\"index\":"); j.push_u32(s.index)
+        j.push_raw(",\"id\":"); j.push_str(s.name)
+        j.push_raw(",\"seat\":"); write_pad_seat(mut j, s.seat)
+        j.push_raw(",\"used\":"); j.push_bool(s.used)
+        j.push_raw(",\"rumble\":"); j.push_bool(s.rumble)
+        j.push_raw(",\"family\":"); j.push_str(s.family.name())
+        j.push_byte(125u8)
+    }
+    j.push_raw("]}")
+    j.into_str()
+}
+
+pub fn PadHub.rumble(mut h: PadHub, seat: Option<u32>, strong: f64, weak: f64, ticks: f64) -> Vec<f64> {
+    let a = if std.f64.is_finite(strong) { std.num.clamp(strong, 0.0, 1.0) } else { 0.0 }
+    let b = if std.f64.is_finite(weak) { std.num.clamp(weak, 0.0, 1.0) } else { 0.0 }
+    let n = if std.f64.is_nan(ticks) { 1.0 } else { std.num.clamp(ticks, 1.0, 300.0) }
+    let ms = std.f64.floor(n * 1000.0 / 60.0 + 0.5)
+    let pulses = Vec.new<f64>()
+    for i in 0u64..h.slots.len() {
+        let s = h.slots[i]
+        if s.seat is .None || (seat is .Some(_) && seat != s.seat) || (h.seats == 1u32 && !s.used) { continue }
+        if !s.rumble { h.unsupported += 1u32; continue }
+        if a == 0.0 && b == 0.0 { continue }
+        h.played += 1u32
+        pulses.push(s.index.to_f64())
+        pulses.push(a)
+        pulses.push(b)
+        pulses.push(ms)
+    }
+    move pulses
+}
+
+pub fn PadHub.rumble_refused(mut h: PadHub) {
+    if h.played != 0u32 { h.played -= 1u32 }
+    h.unsupported += 1u32
+}
+
+pub fn PadHub.take_stop(mut h: PadHub) -> bool {
+    let stop = h.stop_motors
+    h.stop_motors = false
+    stop
 }

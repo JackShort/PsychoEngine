@@ -190,13 +190,69 @@ typedef struct PeSdlLayoutReport {
     uint32_t rumble_align;
     uint32_t audio_size;
     uint32_t audio_align;
+    uint32_t monitor_size;
+    uint32_t monitor_align;
+    uint32_t outer_size;
+    uint32_t outer_align;
+    uint32_t a11y_size;
+    uint32_t a11y_align;
 } PeSdlLayoutReport;
-_Static_assert(sizeof(PeSdlLayoutReport) == 56, "PeSdlLayoutReport size");
+_Static_assert(sizeof(PeSdlLayoutReport) == 80, "PeSdlLayoutReport size");
 _Static_assert(_Alignof(PeSdlLayoutReport) == 4, "PeSdlLayoutReport align");
+
+typedef struct PeSdlMonitorInfo {
+    double   free_x;        /* logical left offset from monitor corner */
+    double   free_y;        /* logical top offset from monitor corner */
+    double   free_w;        /* logical usable width */
+    double   free_h;        /* logical usable height */
+    int32_t  corner_x;      /* macOS: logical pts; other: physical px */
+    int32_t  corner_y;
+    float    scale;         /* macOS: 1.0; other: display scale */
+    float    backing_scale; /* real backing scale factor (e.g. 2.0 on Retina) */
+    uint32_t is_primary;
+    uint32_t name_len;
+    uint8_t  name[128];
+} PeSdlMonitorInfo;
+_Static_assert(sizeof(PeSdlMonitorInfo) == 184, "PeSdlMonitorInfo size");
+_Static_assert(_Alignof(PeSdlMonitorInfo) == 8, "PeSdlMonitorInfo align");
+
+typedef struct PeSdlOuterFrame {
+    int32_t  x;             /* outer frame left in physical px */
+    int32_t  y;             /* outer frame top in physical px */
+    uint32_t content_w;     /* inner content width in physical px */
+    uint32_t content_h;     /* inner content height in physical px */
+    int32_t  monitor_x;     /* current monitor corner left in physical px */
+    int32_t  monitor_y;     /* current monitor corner top in physical px */
+    float    scale;         /* window backing scale factor */
+    uint32_t maximized;     /* 1 if maximized (always 0 when borderless/fullscreen) */
+    uint32_t monitor_len;
+    uint32_t reserved;
+    uint8_t  monitor[128];
+} PeSdlOuterFrame;
+_Static_assert(sizeof(PeSdlOuterFrame) == 168, "PeSdlOuterFrame size");
+_Static_assert(_Alignof(PeSdlOuterFrame) == 4, "PeSdlOuterFrame align");
+
+typedef struct PeSdlA11yNode {
+    double   x;
+    double   y;
+    double   w;
+    double   h;
+    uint32_t id_len;
+    uint32_t role_len;
+    uint32_t name_len;
+    uint32_t flags;         /* bit0=disabled, bit1=focused, bit2=interactive, bit3=says_text */
+    uint8_t  id[64];
+    uint8_t  role[32];
+    uint8_t  name[192];
+} PeSdlA11yNode;
+_Static_assert(sizeof(PeSdlA11yNode) == 336, "PeSdlA11yNode size");
+_Static_assert(_Alignof(PeSdlA11yNode) == 8, "PeSdlA11yNode align");
 
 /* Lifecycle & Headless Guard */
 int32_t  pe_sdl_version(void);
 uint32_t pe_sdl_was_initialized(void);
+/* Ready, idle, or disconnected (1/0/-1). Also works before opening a window. */
+int32_t  pe_sdl_editor_wait_stdin(void);
 int32_t  pe_sdl_init(uint32_t flags);
 void     pe_sdl_quit(void);
 /* Why the last call failed, in the words of SDL. Answers the whole length, whatever fits. */
@@ -220,6 +276,30 @@ int32_t  pe_sdl_window_set_title(uint64_t win_id, const uint8_t *title, size_t t
 int32_t  pe_sdl_window_set_visible(uint64_t win_id, uint32_t visible);
 int32_t  pe_sdl_window_set_icon_rgba(uint64_t win_id, const uint8_t *rgba, size_t rgba_len, uint32_t w, uint32_t h);
 void     pe_sdl_window_minimize(uint64_t win_id);
+void     pe_sdl_window_focus(uint64_t win_id);
+
+/* Monitors & Window Placement */
+uint32_t pe_sdl_monitor_count(void);
+int32_t  pe_sdl_monitor_info(uint32_t index, PeSdlMonitorInfo *out);
+int32_t  pe_sdl_window_outer_frame(uint64_t win_id, PeSdlOuterFrame *out);
+int32_t  pe_sdl_window_set_outer_placement(
+    uint64_t win_id,
+    uint32_t has_pos,
+    int32_t corner_x,
+    int32_t corner_y,
+    uint32_t logical_w,
+    uint32_t logical_h,
+    uint32_t maximized
+);
+
+/* macOS / OS Host Lifecycle & NSAccessibility */
+void     pe_sdl_mac_listen(uint64_t win_id);
+uint32_t pe_sdl_poll_mac_quit(void);
+uint32_t pe_sdl_poll_sleep(void);
+int32_t  pe_sdl_awake_touch(void);
+void     pe_sdl_a11y_attach(uint64_t win_id);
+void     pe_sdl_a11y_set_nodes(const PeSdlA11yNode *nodes, size_t count);
+uint64_t pe_sdl_a11y_take_press(uint8_t *out, size_t out_cap);
 
 /* Event Pump & System Termination */
 /* A text of more than 64 bytes comes in several events of its kind. All but the last have id_b 1.

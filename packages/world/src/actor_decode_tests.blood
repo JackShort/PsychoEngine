@@ -1,0 +1,71 @@
+namespace world
+
+@derive(std.Json)
+struct ActorConflict { visible: bool }
+@derive(std.Json)
+struct ActorCallState { reads: i64 = 0i64, actors: str = "state, not a change" }
+struct ActorCalls {}
+impl ToyScripts<ActorCallState, Motion> for ActorCalls {
+    fn root(_k: ActorCalls) -> pe.WorldHooks<ActorCallState> {
+        pe.WorldHooks.of<ActorCallState>({ => ActorCallState {} }, { mut s: ActorCallState, mut f: pe.Frame =>
+            s.reads += 1i64
+            let t = f.tick.to_f32()
+            f.set_translation("a", [9.0f32, 9.0f32, 9.0f32])
+            f.set_visible("a", true)
+            f.set_translation("a", [t * 0.012345679f32, 1.0f32, 2.0f32])
+            f.set_tint("a", [0.2f32 * 0.2f32, 0.8f32 * 0.8f32, 1.0f32])
+            f.set_clip("a", "step\"left")
+            f.set_frame("a", .Some("b"))
+            f.set_section_mask("a", 4294967295u32)
+            if f.tick == 5u32 { f.change("a", ActorConflict { visible: false }) }
+        })
+    }
+    fn motion(_k: ActorCalls) -> pe.Hooks<Motion, Choice> { pe.Hooks.none<Motion, Choice>() }
+}
+
+test "actor fields in typed rows and JSON agree after repeated writes and preserve state" {
+    let s = stage_of(toy_plan(0i64)?, toy<ActorCalls, ActorCallState, Motion>(ActorCalls {}))?
+    for tick in 1u32..5u32 {
+        fine(s.step())
+        let actual = ActorChange.none()
+        let translations = 0u32
+        for row in s.last.rows {
+            if row.op != pe.OP_SET { continue }
+            if row.field == pe.FIELD_TRANSLATION { translations += 1u32 }
+            assert apply_set_row_into_change(row, s.last, mut actual) is .Ok(_)
+        }
+        assert translations == 1u32
+        let x = tick.to_f32() * 0.012345679f32
+        let text = "{\"translation\":[${x},1,2],\"visible\":true,\"tint\":\"#33ccff\",\"sectionMask\":4294967295,\"clip\":\"step\\\"left\",\"frame\":\"b\"}"
+        let .Ok(json) = json_parse(text) else { assert false; return }
+        let .Ok(.Some(expected)) = vm_actor_change(json) else { assert false; return }
+        assert actual.translation == expected.translation && expected.translation == .Some([x, 1.0f32, 2.0f32])
+        assert actual.tint == expected.tint && expected.tint is .Some(_)
+        assert actual.visible == expected.visible && expected.visible == .Some(true)
+        assert actual.section_mask == expected.section_mask && expected.section_mask == .Some(4294967295u32)
+        assert actual.clip == expected.clip && expected.clip == .Some("step\"left")
+        assert actual.frame == expected.frame && expected.frame == .Some(.Some("b"))
+        let .Ok(root) = json_parse(state(mut s, "world")?) else { assert false; return }
+        assert root.get_view("reads") is .Some(r) && r.as_u64() == .Some(tick.to_u64())
+        assert root.get_view("actors") is .Some(v) && v.as_str_view() is .Some(a) && a == "state, not a change"
+    }
+    let before = s.digest()
+    let why = wrong(s.step(), "conflicting_write a.visible")
+    assert s.digest() == before && s.step() == .Some(why)
+}
+
+test "actor fields reject malformed rows in source order and accept explicit clears" {
+    for text in [r#"{"translation":[1,null,3]}"#, r#"{"clip":false}"#, r#"{"visible":1}"#, r#"{"snap":null}"#, r#"{"actions":{}}"#, r#"{"bad":[]}"#, r#"{"sectionMask":-1}"#, r#"{"sectionMask":4294967296}"#, r#"{"rotation":[1,0,0]}"#, r#"{"body":{"scale":[0,0,0]}}"#, "null", "0"] {
+        let .Ok(v) = json_parse(text) else { assert false; return }
+        assert vm_actor_change(v) is .Err(_)
+    }
+    let .Ok(bad) = json_parse(r#"{"translation":[1,2],"visible":1}"#) else { assert false; return }
+    assert vm_actor_change(bad) is .Err(e) && e.message().contains("translation")
+    let .Ok(v) = json_parse(r#"{"frame":null,"roughness":null,"pose":{"translation":[1,2,3]},"translation":[7,8,9]}"#) else { assert false; return }
+    let .Ok(.Some(c)) = vm_actor_change(v) else { assert false; return }
+    assert c.frame == .Some(.None) && c.roughness == .Some(.None)
+    assert c.translation == .Some([7.0f32, 8.0f32, 9.0f32])
+    for field in 0u32..pe.FIELD_COUNT {
+        assert pe.field_of(pe.field_name(field)) == .Some(field)
+    }
+}

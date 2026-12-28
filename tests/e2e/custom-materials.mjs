@@ -106,7 +106,26 @@ const out={}
 for(const compact of [false,true]){
   const profile=compact?'compact':'standard'
   await fixture(async page=>{
-    await page.evaluate(()=>g.advance(10))
+    // Tick 1 overrides named and per-actor uniforms. The empty tick 2 response
+    // retains both edits. Tick 3 clears them with null, restoring authored values.
+    for(let tick=0;tick<=3;tick++){
+      if(tick) await page.evaluate(()=>g.advance(1))
+      const shot=await capture(page,{seconds:0.5})
+      const named=sampleRegion(shot,regions.unlitCyan)
+      const actor=sampleRegion(shot,regions.unlitBlack)
+      const displaced=sampleRegion(shot,regions.wpoUpper)
+      const label=`${profile} tick ${tick}`
+      if(tick===1||tick===2){
+        check(named.r>0.8&&named.g<0.15&&named.b<0.15,`${label}: named tint must be red`)
+        check(actor.g>0.8&&actor.r<0.15&&actor.b<0.15,`${label}: wildcard actor tint must be green`)
+        check(displaced.g<0.2,`${label}: zero WPO amplitude must restore the dark backdrop`)
+      }else{
+        check(named.r<0.2&&named.g>0.8&&named.b>0.8,`${label}: authored tint must be cyan`)
+        check(Math.max(actor.r,actor.g,actor.b)<0.15,`${label}: authored actor tint must be black`)
+        check(displaced.g>0.35,`${label}: authored WPO must reach the upper band`)
+      }
+    }
+    await page.evaluate(()=>g.advance(7))
     const t0=await capture(page,{seconds:0.0})
     const t5=await capture(page,{seconds:0.5})
     const normals=await capture(page,{seconds:0.0,debug:5})

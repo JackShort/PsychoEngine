@@ -1,5 +1,5 @@
-/// Which web requests `refuse_web_request` lets through. Each request is written as it arrives, so
-/// the reading of its headers is checked too.
+/// Which web requests `refuse_web_request` and `resolve_web_static_file` let through. Each request
+/// is written as it arrives, so the reading of its headers and path decoding are checked too.
 namespace engine
 
 priv const WEB_PORT: u16 = 4178u16
@@ -134,4 +134,159 @@ test "a page gets the token behind its doctype and is otherwise the same" {
     assert with_token("<html></html>") == "${meta}<html></html>"
     assert with_token("<!doctype") == "${meta}<!doctype"
     assert with_token("") == meta
+}
+
+test "web_guard blocks .engine, .git, hidden dotfiles, percent-encoded escapes, and traversal" {
+    let host = "Host: 127.0.0.1:4178\r\n"
+    let authed = "${host}Authorization: Bearer ${WEB_TOKEN}\r\n"
+
+    let blocked: [str; 26] = [
+        "GET /.engine/venom.sqlite",
+        "GET /.engine/journal.sqlite",
+        "GET /.engine/builds/b1/manifest.json",
+        "GET /.engine/",
+        "GET /.git/config",
+        "GET /.git/HEAD",
+        "GET /.git/",
+        "GET /.env",
+        "GET /.DS_Store",
+        "GET /.agents/skills/psychoengine/SKILL.md",
+        "GET /assets/.git/config",
+        "GET /sub/.engine/blobs/abc",
+        "GET /%2eengine/venom.sqlite",
+        "GET /%2Eengine/journal.sqlite",
+        "GET /%2egit/HEAD",
+        "GET /%2e%2e/etc/passwd",
+        "GET /%2e%2e%2f.git/config",
+        "GET /assets/%2e%2e/.engine/venom.sqlite",
+        "GET /assets/..%2f.git/HEAD",
+        "GET /assets\\..\\secret.txt",
+        "GET /assets/%5c..%5c.git/config",
+        "GET /%00index.html",
+        "GET /index.html%00.png",
+        "GET /%ZZbad",
+        "GET //etc/passwd",
+        "GET /assets/file.",
+    ]
+    for i in 0u64..26u64 {
+        assert answer_to(blocked[i], host, "", WEB_PORT, WEB_TOKEN) == 403u32
+    }
+
+    // Even with a valid Bearer token, traversal smuggled under /api/ is strictly rejected!
+    assert answer_to("GET /api/../.engine/venom.sqlite", authed, "", WEB_PORT, WEB_TOKEN) == 403u32
+    assert answer_to("GET /api/%2e%2e/.git/config", authed, "", WEB_PORT, WEB_TOKEN) == 403u32
+
+    // Windows drive letters / ADS colons and trailing spaces are refused
+    assert refuse_web_static_path("/C:/Windows/win.ini") is .Some(_)
+    assert refuse_web_static_path("/index.html::$$DATA") is .Some(_)
+    assert refuse_web_static_path("/assets/file ") is .Some(_)
+    assert refuse_web_static_path("/a//b.js") is .Some(_)
+    assert refuse_web_static_path("/%2") is .Some(_)
+
+    // Valid game and preview assets pass cleanly
+    let allowed: [str; 8] = [
+        "GET /",
+        "GET /index.html",
+        "GET /player.js?v=42",
+        "GET /player_bg.wasm?v=42#top",
+        "GET /app-0123456789abcdef/world.json",
+        "GET /assets/textures/hero.png",
+        "GET /sub/",
+        "HEAD /manifest.json",
+    ]
+    for i in 0u64..8u64 {
+        assert answer_to(allowed[i], host, "", WEB_PORT, WEB_TOKEN) == 0u32
+    }
+    assert sanitize_web_static_rel_path("/") is .Ok("index.html")
+    assert sanitize_web_static_rel_path("/sub/") is .Ok("sub/index.html")
+    assert sanitize_web_static_rel_path("/app-abc/world.json?v=1") is .Ok("app-abc/world.json")
+}
+
+test "web_guard confines static resolution on disk and rejects symlinks escaping or targeting hidden files" {
+    provide { std.sys.SystemFs } {
+        let base = "/tmp/pe-web-guard-fs-test"
+        let root = "${base}/public"
+        let outside = "${base}/outside"
+        let _ = try std.sys.Fs.remove_tree(base)
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+
+        assert (try std.sys.Fs.make_dir_all("${root}/.engine")).is_ok()
+        assert (try std.sys.Fs.make_dir_all("${root}/.git")).is_ok()
+        assert (try std.sys.Fs.make_dir_all("${root}/app-abc")).is_ok()
+        assert (try std.sys.Fs.make_dir_all(outside)).is_ok()
+
+        assert (try std.sys.Fs.write("${root}/index.html", std.bytes.of_str("<!doctype html><html></html>"))).is_ok()
+        assert (try std.sys.Fs.write("${root}/app-abc/world.json", std.bytes.of_str("{\"ok\":true}"))).is_ok()
+        assert (try std.sys.Fs.write("${root}/.engine/venom.sqlite", std.bytes.of_str("SECRET-DB"))).is_ok()
+        assert (try std.sys.Fs.write("${root}/.git/config", std.bytes.of_str("SECRET-GIT"))).is_ok()
+        assert (try std.sys.Fs.write("${outside}/secret.txt", std.bytes.of_str("OUTSIDE-SECRET"))).is_ok()
+
+        // Valid assets resolve cleanly inside root
+        assert resolve_web_static_file(root, "/") is .Ok(_)
+        assert resolve_web_static_file(root, "/index.html") is .Ok(_)
+        assert resolve_web_static_file(root, "/app-abc/world.json?v=1") is .Ok(_)
+
+        // Missing normal file returns 404 (not 403)
+        match resolve_web_static_file(root, "/missing.wasm") {
+            .Err(r) => assert r.status == 404u32
+            .Ok(_) => assert false
+        }
+
+        // Hidden internal project files return 403 even when they exist on disk!
+        match resolve_web_static_file(root, "/.engine/venom.sqlite") {
+            .Err(r) => assert r.status == 403u32
+            .Ok(_) => assert false
+        }
+        match resolve_web_static_file(root, "/.git/config") {
+            .Err(r) => assert r.status == 403u32
+            .Ok(_) => assert false
+        }
+        match resolve_web_static_file(root, "/%2eengine/venom.sqlite") {
+            .Err(r) => assert r.status == 403u32
+            .Ok(_) => assert false
+        }
+        match resolve_web_static_file(root, "/app-abc/%2e%2e/.git/config") {
+            .Err(r) => assert r.status == 403u32
+            .Ok(_) => assert false
+        }
+
+        // Symlinks escaping root AND intra-root symlinks targeting .engine are strictly rejected with 403!
+        if (try std.sys.Fs.symlink("${outside}/secret.txt", "${root}/escape.txt")).is_ok() {
+            match resolve_web_static_file(root, "/escape.txt") {
+                .Err(r) => assert r.status == 403u32 && r.fault.code == "symlink_forbidden"
+                .Ok(_) => assert false
+            }
+        }
+        if (try std.sys.Fs.symlink("${root}/.engine/venom.sqlite", "${root}/sneaky.db")).is_ok() {
+            match resolve_web_static_file(root, "/sneaky.db") {
+                .Err(r) => assert r.status == 403u32 && r.fault.code == "symlink_forbidden"
+                .Ok(_) => assert false
+            }
+        }
+        if (try std.sys.Fs.symlink(outside, "${root}/dirlink")).is_ok() {
+            match resolve_web_static_file(root, "/dirlink/secret.txt") {
+                .Err(r) => assert r.status == 403u32 && r.fault.code == "symlink_forbidden"
+                .Ok(_) => assert false
+            }
+        }
+
+        // Sibling root prefix boundary check
+        assert !is_path_within_root("/tmp/public2/index.html", "/tmp/public")
+        assert is_path_within_root("/tmp/public/index.html", "/tmp/public")
+        assert is_path_within_root("/tmp/public/a/b.wasm", "/tmp/public/")
+
+        // Manifest allowlist serving (`pack::serve` 1:1)
+        let manifest_paths: [str; 2] = ["index.html", "app-abc/world.json"]
+        assert resolve_web_static_file_allowlisted(root, "/", manifest_paths) is .Ok(_)
+        assert resolve_web_static_file_allowlisted(root, "/app-abc/world.json", manifest_paths) is .Ok(_)
+        match resolve_web_static_file_allowlisted(root, "/.git/config", manifest_paths) {
+            .Err(r) => assert r.status == 403u32
+            .Ok(_) => assert false
+        }
+        assert (try std.sys.Fs.write("${root}/unlisted.txt", std.bytes.of_str("nope"))).is_ok()
+        match resolve_web_static_file_allowlisted(root, "/unlisted.txt", manifest_paths) {
+            .Err(r) => assert r.status == 404u32
+            .Ok(_) => assert false
+        }
+    }
 }

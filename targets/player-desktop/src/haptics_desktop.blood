@@ -1,0 +1,179 @@
+/// A replay can rebuild the whole event log. Remember only a bounded
+/// window of identities so replay, seek and duplicate batches never reach
+/// the motor driver twice. The timer below runs on display time.
+namespace pe_player_desktop
+
+fn HapticTracker.remember(mut h:HapticTracker,move id:str)->bool {
+    for seen in h.seen { if seen==id {return false} }
+    if h.seen.len()<256u64 { h.seen.push(move id) }
+    else {
+        h.seen[h.oldest]=move id
+        h.oldest=(h.oldest+1u64)%256u64
+    }
+    true
+}
+
+fn DeviceInput.accept_haptics(
+    mut d:DeviceInput,events:[world.SimEvent],tick:u32,live:bool,all:bool,
+) needs { pe.ffi.sdl3.Sdl3Raw } {
+    for i in 0u64..events.len() {
+        let event=events[i]
+        if event.kind!="haptic" {continue}
+        if !d.haptics.remember("${event.tick}/${i}/${event.detail}") {continue}
+        if all || !live || !d.haptics.enabled || !d.rumble_enabled || d.rumble_scale<=0.0f32 {
+            d.haptics.muted+=1u32
+            continue
+        }
+        if event.tick.saturating_add(12u32)<tick {
+            d.haptics.late+=1u32
+            continue
+        }
+        let detail=std.json.Value.parse(event.detail) catch { _=>.Null }
+        let .Some(length)=interface.j_get_f64(detail,"ticks") else {d.haptics.invalid+=1u32;continue}
+        if !std.f64.is_finite(length) {d.haptics.invalid+=1u32;continue}
+        let seat:Option<u32> = .None
+        if detail.get_view("seat") is .Some(v) {
+            let .Some(n)=v.as_f64() else {d.haptics.invalid+=1u32;continue}
+            if !(n>=0.0f64 && n<world.LOCAL_SEATS.to_f64() && n==std.f64.floor(n)) {
+                d.haptics.invalid+=1u32
+                continue
+            }
+            seat=.Some(n.to_u32())
+        }
+        let hand=interface.j_get_str(detail,"hand") ?? ""
+        if detail.get_view("hand") is .Some(_) && hand!="left" && hand!="right" && hand!="both" {
+            d.haptics.invalid+=1u32
+            continue
+        }
+        let strong=interface.j_get_f64(detail,"strong") ?? 0.0f64
+        let weak=interface.j_get_f64(detail,"weak") ?? 0.0f64
+        let duration=std.f64.clamp(length,1.0f64,3600.0f64).to_u32()
+        let _=d.deliver_haptic_cue(event.tick,seat,strong,weak,duration,true,hand)
+    }
+}
+
+fn rumble_time(ticks:u32)->u32 {
+    (std.num.clamp(ticks,1u32,300u32)*1000u32+30u32)/60u32
+}
+
+fn DeviceInput.cancel_active(mut d:DeviceInput,index:u32) {
+    for i in 0u64..d.active_rumble.len() {
+        if d.active_rumble[i].instance_id==index {
+            let _=try d.active_rumble.remove(i)
+            d.rumble_cancelled+=1u32
+            return
+        }
+    }
+}
+
+fn DeviceInput.keep_pulse(mut d:DeviceInput,pulse:RumblePulse) {
+    if pulse.low==0.0f32 && pulse.high==0.0f32 {
+        d.cancel_active(pulse.instance_id)
+        return
+    }
+    for i in 0u64..d.active_rumble.len() {
+        if d.active_rumble[i].instance_id==pulse.instance_id { d.active_rumble[i]=pulse;return }
+    }
+    d.active_rumble.push(pulse)
+    let i=d.active_rumble.len()-1u64
+    while i>0u64 && d.active_rumble[i-1u64].instance_id>pulse.instance_id {
+        d.active_rumble.swap(i-1u64,i)
+        i-=1u64
+    }
+}
+
+fn DeviceInput.advance_rumble(mut d:DeviceInput,ms:f64) {
+    if !std.f64.is_finite(ms) || ms<=0.0f64 {return}
+    let kept=0u64
+    for i in 0u64..d.active_rumble.len() {
+        let pulse=d.active_rumble[i]
+        pulse.elapsed_ms+=ms
+        if pulse.elapsed_ms>=pulse.duration_ms.to_f64() {continue}
+        d.active_rumble[kept]=pulse
+        kept+=1u64
+    }
+    d.active_rumble.truncate(kept)
+}
+
+priv fn rumble_rounded(n:f64)->std.json.Value {
+    interface.j_f64(std.f64.round(n*1000.0f64)/1000.0f64)
+}
+
+fn DeviceInput.rumble_snapshot(d:DeviceInput,cap:RumbleCapInfo)->std.json.Value {
+    let out=std.json.object()
+    let platform=match cap.platform_id {1u32=>"macos",2u32=>"linux",3u32=>"windows",_=>"other"}
+    let info=std.json.object()
+    info.push("platform",interface.j_str(platform))
+    info.push("backend",interface.j_str("sdl3"))
+    info.push("driverSupported",interface.j_bool(cap.driver_supported))
+    info.push("gameControllerPresent",interface.j_bool(cap.game_controller_present))
+    info.push("coreHapticsPresent",interface.j_bool(cap.core_haptics_present))
+    info.push("reason",if cap.driver_supported {std.json.Value.Null} else {interface.j_str("force feedback is unavailable on this platform")})
+    out.push("capability",info.finish())
+    let active=Vec.new<std.json.Value>()
+    for pulse in d.active_rumble {
+        let remaining=pulse.duration_ms.to_f64()-pulse.elapsed_ms
+        let decay=if pulse.duration_ms>=80u32 {std.num.min(60u32,pulse.duration_ms/4u32)} else {0u32}
+        let fade=if remaining<decay.to_f64() {remaining/decay.to_f64()} else {1.0f64}
+        let item=std.json.object()
+        item.push("index",interface.j_u64(pulse.instance_id.to_u64()))
+        item.push("strong",rumble_rounded(pulse.low.to_f64()*fade))
+        item.push("weak",rumble_rounded(pulse.high.to_f64()*fade))
+        item.push("durationMs",interface.j_u64(pulse.duration_ms.to_u64()))
+        item.push("remainingMs",rumble_rounded(remaining))
+        active.push(item.finish())
+    }
+    out.push("active",interface.j_list(active))
+    out.push("cancelled",interface.j_u64(d.rumble_cancelled.to_u64()))
+    out.push("stops",interface.j_u64(d.rumble_stops.to_u64()))
+    out.finish()
+}
+
+test "haptics route once to assigned controllers and silence stale or rebuilt events" {
+    provide { pe.ffi.sdl3.Sdl3Raw } {
+        let .Ok(plan) = world.ControlPlan.of_text(r#"{"players":2,"move":true,"look":false,"cursor":"visible","actions":[]}"#) else { assert false;return }
+        let d = DeviceInput.new(move plan, true)
+        for index in [4u32,2u32,9u32] {
+            d.set_scripted_rumble(index, index != 9u32)
+            d.connected.push(index)
+            d.pad_slots.push(PadSlotMeta { index, id:"virtual ${index}", seat:.Some(if index==4u32 {0u32} else {1u32}),
+                used:true, rumble:index!=9u32, family:world.PadFamily.of("virtual") })
+        }
+        let batch = [world.SimEvent.new(40u32,"haptic",r#"{"hand":"both","strong":0.8,"weak":0.5,"ticks":12}"#)]
+        d.accept_haptics(batch, 52u32, true, false)
+        d.accept_haptics(batch, 52u32, true, false)
+        assert d.haptics.delivered == 1u32 && d.pad_played == 2u32 && d.pad_unsupported == 1u32
+        assert d.haptics.last is .Some(last) && last.reached == 2u32 && last.hand == "both" && last.seat is .None
+        assert d.active_rumble.len() == 2u64 && d.active_rumble[0u64].instance_id == 2u32
+        assert rumble_time(2u32) == 33u32 && rumble_time(3600u32) == 5000u32
+        assert d.active_rumble[0u64].duration_ms == 200u32
+        d.advance_rumble(175.0f64)
+        let cap = RumbleCapInfo {driver_supported:true,game_controller_present:false,core_haptics_present:false,platform_id:2u32}
+        let snapshot = std.json.encode<std.json.Value>(d.rumble_snapshot(cap))
+        assert snapshot.contains("\"remainingMs\":25") && snapshot.contains("\"strong\":0.4") && snapshot.contains("\"weak\":0.25")
+        d.accept_haptics([world.SimEvent.new(39u32,"haptic",r#"{"ticks":2}"#)], 52u32, true, false)
+        d.accept_haptics([world.SimEvent.new(41u32,"haptic",r#"{"ticks":2}"#)], 52u32, false, false)
+        d.accept_haptics([world.SimEvent.new(42u32,"haptic",r#"{"ticks":2}"#)], 52u32, true, true)
+        d.accept_haptics([world.SimEvent.new(43u32,"haptic",r#"{"seat":4,"ticks":2}"#),
+            world.SimEvent.new(43u32,"haptic",r#"{"hand":"invalid","ticks":2}"#)], 52u32, true, false)
+        assert d.haptics.late == 1u32 && d.haptics.muted == 2u32 && d.haptics.invalid == 2u32
+        assert d.haptics.delivered == 1u32 && d.pad_played == 2u32
+        d.advance_rumble(25.0f64)
+        assert d.active_rumble.is_empty()
+        let _ = d.deliver_haptic_cue(60u32,.Some(0u32),0.5,0.5,6u32,true)
+        assert d.active_rumble.len() == 1u64
+        d.stop_rumble()
+        assert d.active_rumble.is_empty() && d.rumble_stops == 1u32
+        let _ = d.deliver_haptic_cue(61u32,.Some(1u32),0.5,0.5,6u32,true)
+        let _ = d.take_pads([],false)
+        assert d.active_rumble.is_empty() && d.rumble_cancelled == 1u32
+    }
+}
+
+test "haptics deduplicate 256 event identities without resizing the history" {
+    let h = HapticTracker {}
+    for n in 0u32..256u32 { assert h.remember("event ${n}") }
+    assert !h.remember("event 0") && !h.remember("event 255")
+    assert h.remember("event 256") && h.remember("event 0")
+    assert h.seen.len() == 256u64 && !h.remember("event 255")
+}

@@ -77,17 +77,36 @@ def relief(path):
                      + blob + struct.pack("<I4s", len(data), b"BIN\0") + data)
 
 
-MOVER = """const CROWD=%s
-function step(f){
-  const a=f.tick*.05
-  const actors={mover:{translation:[-1+Math.sin(f.tick*.07),4.35,.5],rotation:[0,Math.sin(a/2),0,Math.cos(a/2)]}}
-  for(const [id,x,z] of CROWD){
-    const b=a+x*.3
-    actors[id]={translation:[x+.4*Math.sin(f.tick*.04+z),.25,z],rotation:[0,Math.sin(b/2),0,Math.cos(b/2)]}
-  }
-  return {actors,state:{n:f.tick}}
+def mover_script(crowd_rows):
+    crowd_json = json.dumps(crowd_rows, separators=(",", ":")).replace("\\", "\\\\").replace('"', '\\"')
+    return r"""@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    let tf = tick.to_f64()
+    let a = tf * 0.05f64
+    let mx = -1.0f64 + std.f64.sin(tf * 0.07f64)
+    let ha = a * 0.5f64
+    let mry = std.f64.sin(ha)
+    let mrw = std.f64.cos(ha)
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"state\":{\"n\":${tick}},\"actors\":{\"mover\":{\"translation\":[${mx},4.35,0.5],\"rotation\":[0,${mry},0,${mrw}]}")
+    let it = std.json.Cursor.new("CROWD_JSON")
+    while (it.next_elem() catch { _ => .None }) is .Some(row) {
+        let id = row.index(0).as_str() catch { _ => "" }
+        let x = row.index(1).as_f64() catch { _ => 0.0f64 }
+        let z = row.index(2).as_f64() catch { _ => 0.0f64 }
+        let b = a + x * 0.3f64
+        let hb = b * 0.5f64
+        let cx = x + 0.4f64 * std.f64.sin(tf * 0.04f64 + z)
+        let cry = std.f64.sin(hb)
+        let crw = std.f64.cos(hb)
+        out.push_str(",\"${id}\":{\"translation\":[${cx},0.25,${z}],\"rotation\":[0,${cry},0,${crw}]}")
+    }
+    out.push_str("}}")
+    .Ok(out.into_str_lossy())
 }
-return {step}"""
+""".replace("CROWD_JSON", crowd_json)
 
 
 def crowd(count):
@@ -142,7 +161,7 @@ def author(c, out, count=0):
         dict(op="game.set", field="play", value=dict(state=dict(n=0), sdk={"version":1})),
         # The mover is a simulation-driven copy of the relief above the ridge.
         # It slides and turns every tick and keeps the shared hierarchy.
-        dict(op="script.set", id="game", source=MOVER % json.dumps(crowd(count))),
+        dict(op="script.set", id="game", source=mover_script(crowd(count))),
         dict(op="component.set", entity="camera", component="Transform", value=dict(translation=[0,2.25,7.5])),
         dict(op="component.set", entity="camera", component="Camera", value=dict(target=[0,2.25,0], fov=45)),
         dict(op="create", id="ridge", at=[0,.25,0], components={"Visual":visual}),

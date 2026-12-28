@@ -1,0 +1,122 @@
+/// Cast queries read revision-local character records without opening
+/// any geometry files. Preserve the caller's requirement order in reasons.
+namespace pe_importers
+
+struct ChNeeds {
+    names: Vec<(str,str)>
+    fits: Vec<(str,f32,f32)>
+    distribute: Option<bool>
+}
+
+fn ChNeeds.read(v: std.json.Value) -> ChNeeds fails { pe_plugin.PluginError } {
+    ch_fields(v,["roles","sockets","expressions","actions","accepts","parts","fit","distribute"],"requires")?
+    let names=Vec.new<(str,str)>()
+    for entry in [("roles","role"),("sockets","socket"),("expressions","expression"),("actions","action"),("accepts","accepts"),("parts","part")] {
+        let values=ch_texts(v,entry.0)?
+        for value in move values { names.push((entry.1.clone(),move value)) }
+    }
+    let fit=ch_map(v,"fit")?
+    if names.len()+fit.len()>1024u64 { fail ch_error("use at most 1024 character requirements") }
+    let fits=Vec.new<(str,f32,f32)>()
+    for i in 0u64..fit.len() {
+        let .List { items }=fit.val(i) else { fail ch_error("invalid measurement interval") }
+        if items.len()!=2u64 { fail ch_error("invalid measurement interval") }
+        let lo=ch_f32(items[0],"lower bound")?
+        let hi=ch_f32(items[1],"upper bound")?
+        if lo>hi { fail ch_error("invalid measurement interval") }
+        fits.push((fit.keys_view()[i].clone(),lo,hi))
+    }
+    let distribute: Option<bool> = if ch_get(v,"distribute") is .Null { .None } else { .Some(ch_bool(v,"distribute",false)?) }
+    ChNeeds { names: move names, fits: move fits, distribute }
+}
+
+fn ChNeeds.inspect(
+    req: ChNeeds,id: str,asset: std.json.Value,c: std.json.Value,
+) -> (bool,std.json.Value) fails { pe_plugin.PluginError } {
+    let kit=ChSkeleton.read(ch_get(c,"skeleton"))?
+    let parts=ch_map(c,"parts")?
+    let values=ch_get(ch_get(c,"measurements"),"values")
+    let missing=Vec.new<std.json.Value>()
+    let sockets=pe_codec.SortedMap.new<bool>()
+    for entry in req.names {
+        let label=entry.0
+        let name=entry.1
+        let ok=if label=="role" { kit.roles.contains(name) }
+            else if label=="socket" { kit.sockets.contains(name) }
+            else if label=="expression" { kit.expressions.contains(name) }
+            else if label=="action" { kit.actions.contains(name) }
+            else if label=="part" { parts.contains(name) }
+            else {
+                let found=false
+                for i in 0u64..kit.sockets.len() {
+                    if ch_contains(kit.sockets.val(i).accepts.view_of(),name) {
+                        let _=sockets.insert(kit.sockets.keys_view()[i].clone(),true)
+                        found=true
+                    }
+                }
+                found
+            }
+        if !ok {
+            let why=std.json.object()
+            why.push("type",j_str(label))
+            why.push("name",j_str(name))
+            missing.push(why.finish())
+        }
+    }
+    for range in req.fits {
+        let x=ch_get(values,range.0)
+        if x.as_f64() is .Some(n) && n.to_f32()>=range.1 && n.to_f32()<=range.2 { continue }
+        let why=std.json.object()
+        why.push("type",j_str("fit"))
+        why.push("name",j_str(range.0))
+        why.push("value",x)
+        missing.push(why.finish())
+    }
+    let distribute=mo_json_bool(asset,"distribute",false)
+    if req.distribute is .Some(required) && required!=distribute {
+        let why=std.json.object()
+        why.push("type",j_str("distribute"))
+        missing.push(why.finish())
+    }
+    let ok=missing.is_empty()
+    let row=std.json.object()
+    row.push("id",j_str(id))
+    row.push("digest",ch_get(asset,"digest"))
+    row.push("reference",j_str(kit.reference))
+    row.push("compatible",j_bool(ok))
+    row.push("missing",j_list(move missing))
+    row.push("height",ch_get(values,"height"))
+    row.push("matchingSockets",ch_strings(sockets.keys_view()))
+    row.push("parts",ch_strings(parts.keys_view()))
+    row.push("distribute",j_bool(distribute))
+    (ok,row.finish())
+}
+
+fn ch_cast(mut ctx: pe_plugin.AuthorCtx,args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    ctx.require_grant(.Read,"models.cast")?
+    let filter=ch_get(args,"requires")
+    let req=if args.get_view("requires") is .None { ChNeeds.read(std.json.object().finish())? } else { ChNeeds.read(filter)? }
+    let rejected=mo_json_bool(args,"includeRejected",false)
+    let registered=0u64
+    let available=0u64
+    let rows=Vec.new<std.json.Value>()
+    for i in 0u64..ctx.asset_records.len() {
+        let id=ctx.asset_records.keys_view()[i]
+        let asset=std.json.Value.parse(ctx.asset_records.val(i)) catch { _ => fail ch_error("corrupt asset record ${id}") }
+        let .Some(c)=ch_record(asset)? else { continue }
+        registered+=1u64
+        let (matched,row)=req.inspect(id,asset,c)?
+        if matched { available+=1u64 } else if !rejected { continue }
+        rows.push(move row)
+    }
+    let key=Vec.new<std.json.Value>()
+    key.push(j_str("models.cast"))
+    key.push(j_str(ctx.revision))
+    key.push(move filter)
+    key.push(j_bool(rejected))
+    let bind=pe_codec.digest_str(encode_json_val(j_list(move key)))
+    let page=ch_page(move rows,bind,args)?
+    page=imp_json_obj_set(page,"revision",j_str(ctx.revision))
+    page=imp_json_obj_set(page,"registered",j_u64(registered))
+    encode_json_val(imp_json_obj_set(page,"matching",j_u64(available)))
+}

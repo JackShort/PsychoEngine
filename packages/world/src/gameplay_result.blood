@@ -1,0 +1,97 @@
+/// A guest has already serialized its return value. Check a borrowed tree, so
+/// arrays of state never need to be copied between two host representations.
+/// Build paths only on failure. A charge that does not fit leaves room intact.
+namespace world
+
+priv fn charge_result(mut room: u64, amount: u64) -> Result<(), (str, str)> {
+    if room < amount { return .Err(("gameplay result overflow", "")) }
+    room -= amount
+    .Ok(())
+}
+
+priv fn result_field(key: str) -> str {
+    let bytes: [u8] = key
+    if !key.is_empty() {
+        let simple = true
+        for c in bytes {
+            if !(c >= 65u8 && c <= 90u8 || c >= 97u8 && c <= 122u8 || c >= 48u8 && c <= 57u8 || c == 95u8 || c == 45u8) {
+                simple = false
+                break
+            }
+        }
+        if simple { return ".${key}" }
+    }
+    "[${std.json.encode(key)}]"
+}
+
+priv fn result_fields(value: std.json.Value, mut room: u64, depth: u32) -> Result<(), (str, str)> {
+    charge_result(mut room, 8u64)?
+    if depth > 100u32 { return .Err(("gameplay result is cyclic or nested deeper than 100 levels", "")) }
+    match value {
+        .Null => {}
+        .Bool { .. } => {}
+        .Number { .. } => {
+            let .Some(n) = value.as_f64() else { return .Err(("invalid gameplay number", "")) }
+            if !std.f64.is_finite(n) || std.f64.abs(n) > 9007199254740991.0 {
+                return .Err(("invalid gameplay number", ""))
+            }
+        }
+        .Str { value: text } => { charge_result(mut room, text.len())? }
+        .List { items } => {
+            if items.len() > 65536u64 { return .Err(("oversized gameplay list", "")) }
+            for i in 0u64..items.len() {
+                if result_fields(items[i], mut room, depth + 1u32) is .Err((msg, path)) {
+                    return .Err((move msg, "[${i}]${path}"))
+                }
+            }
+        }
+        .Object { keys, values } => {
+            if keys.len() > 65536u64 { return .Err(("oversized gameplay record", "")) }
+            for i in 0u64..keys.len() {
+                if keys[i] == "__proto__" || keys[i].len() > 128u64 { return .Err(("invalid result field name", "")) }
+                charge_result(mut room, keys[i].len())?
+                if result_fields(values[i], mut room, depth + 1u32) is .Err((msg, path)) {
+                    return .Err((move msg, "${result_field(keys[i])}${path}"))
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+fn check_gameplay_result(value: std.json.Value, mut room: u64) -> Result<(), str> {
+    match result_fields(value, mut room, 0u32) {
+        .Ok(_) => .Ok(())
+        .Err((message, path)) => {
+            if path.is_empty() { return .Err(move message) }
+            let at = if path.starts_with(".") { path[1u64..path.len()].clone() } else { path.clone() }
+            .Err("${message} at ${at}")
+        }
+    }
+}
+
+test "state_size replacing lists keeps the exact result budget and failure path" {
+    for n in [16u64, 15u64, 17u64, 99u64, 0u64, 16u64] {
+        let text = std.bytes.Bytes.new()
+        text.push_str("{\"items\":[")
+        for i in 0u64..n {
+            if i > 0u64 { text.push_str(",") }
+            text.push_str("{\"i\":${i},\"text\":\"θ 🌐\",\"values\":[null,true,-2,0.25]}")
+        }
+        text.push_str("],\"tail\":[\"ä\"]}")
+        let .Ok(value) = json_parse(text.into_str_lossy()) else { assert false; return }
+        let generous = 1000000u64
+        assert check_gameplay_result(value, mut generous) == .Ok(())
+        let precise = 1000000u64 - generous
+        let short = precise - 1u64
+        assert check_gameplay_result(value, mut precise) == .Ok(())
+        assert precise == 0u64
+        assert check_gameplay_result(value, mut short) == .Err("gameplay result overflow at tail[0]")
+        assert short == 1u64
+    }
+    let .Ok(invalid) = json_parse("[2,9007199254740992]") else { assert false; return }
+    let room = 10000u64
+    assert check_gameplay_result(invalid, mut room) == .Err("invalid gameplay number at [1]")
+    let .Ok(protected) = json_parse("{\"a.b\":[{\"__proto__\":null}]}") else { assert false; return }
+    assert check_gameplay_result(protected, mut room) == .Err("invalid result field name at [\"a.b\"][0]")
+}

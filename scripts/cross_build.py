@@ -8,7 +8,7 @@ Locked shipping platform matrix (macOS Intel x86_64 and Linux musl retired):
   - windows-x64  -> x86_64-pc-windows-gnu
   - wasm32       -> wasm32-unknown-unknown
 
-Zero Cargo, rustc, or rustup dependencies. Stdout is one JSON record; progress goes to stderr.
+Native builds use the wgpu graphics and shader compiler library. Only the plan is written to stdout.
 """
 import argparse
 from contextlib import contextmanager
@@ -258,6 +258,10 @@ def build(args):
         artifact = Path(p["artifact"])
         if p["target"] != "wasm32":
             artifact.parent.mkdir(parents=True, exist_ok=True)
+        if p["package"] in ("engine", "desktop") and not args.check and p.get("target") == p.get("host"):
+            wgpu_script = ROOT / "scripts/wgpu.sh"
+            if wgpu_script.is_file():
+                subprocess.run(["sh", str(wgpu_script)], cwd=ROOT, env=env, stdout=sys.stderr, check=True)
         subprocess.run(p["command"], cwd=ROOT, env=env, stdout=sys.stderr, check=True)
         if args.check:
             return p

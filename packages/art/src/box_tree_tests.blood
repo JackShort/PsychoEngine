@@ -529,3 +529,178 @@ test "a crowd keeps its trees" {
     }
     for own in tree.models { assert own.loose == (own.key == 99u32) }
 }
+
+priv fn remove_at_box(mut v: Vec<BoxProxy>, at: u64) {
+    for i in at..(v.len() - 1u64) { v[i] = v[i + 1u64] }
+    v.truncate(v.len() - 1u64)
+}
+
+priv fn remove_at_model(mut v: Vec<BoxModel>, at: u64) {
+    for i in at..(v.len() - 1u64) { v[i] = v[i + 1u64] }
+    v.truncate(v.len() - 1u64)
+}
+
+priv fn drain_boxes(mut v: Vec<BoxProxy>, from: u64, to: u64) {
+    let shift = to - from
+    for i in from..(v.len() - shift) { v[i] = v[i + shift] }
+    v.truncate(v.len() - shift)
+}
+
+priv fn drain_models(mut v: Vec<BoxModel>, from: u64, to: u64) {
+    let shift = to - from
+    for i in from..(v.len() - shift) { v[i] = v[i + shift] }
+    v.truncate(v.len() - shift)
+}
+
+priv fn insert_box(mut v: Vec<BoxProxy>, at: u64, item: BoxProxy) {
+    v.push(item)
+    let i = v.len() - 1u64
+    while i > at {
+        v[i] = v[i - 1u64]
+        i -= 1u64
+    }
+    v[at] = item
+}
+
+priv fn insert_model(mut v: Vec<BoxModel>, at: u64, item: BoxModel) {
+    v.push(item)
+    let i = v.len() - 1u64
+    while i > at {
+        v[i] = v[i - 1u64]
+        i -= 1u64
+    }
+    v[at] = item
+}
+
+test "copied leaves assign equal marks in input order without moving known rows" {
+    let xs = [4.0f32, 2.0f32, 4.0f32, 4.0f32, 2.0f32, 4.0f32, 9.0f32]
+    let boxes: Vec<BoxProxy> = [BoxProxy.bounds(pe_math.Vec3.splat(x), pe_math.Vec3.splat(x + 1.0f32), pe_math.Vec3.one(), 1u32, 0.0f32) for x in xs]
+    let tree = BoxTree.new()
+    let rows: Vec<BoxProxy> = []
+    let _ = tree.follow(mut rows, [], false, boxes, 0u64, [])
+    let expected = [v for v in tree.rows]
+    let groups: Vec<Vec<u64>> = [[0u64, 3u64, 5u64], [1u64, 4u64], [6u64]]
+    for group in groups {
+        let leaves = [tree.rows[i] for i in group]
+        leaves.sort_unstable()
+        for k in 0u64..group.len() {
+            let i = group[k]
+            tree.rows[i] = NO_BOX
+            expected[i] = leaves[k]
+        }
+    }
+    tree.seat(rows)
+    assert tree.rows == expected
+}
+
+test "a coverage change during sparse removal recuts the root" {
+    let rng = pe_math.Dice.new(49u32)
+    let boxes = random_boxes(mut rng, 4120u64)
+    let models = [BoxModel { key: k.to_u32(), boxes: 1u32 } for k in 0u64..boxes.len()]
+    let tree = BoxTree.new()
+    let nodes: Vec<BoxProxy> = []
+    let _ = tree.follow(mut nodes, [], false, boxes, 0u64, models)
+    remove_at_box(mut boxes, 1u64)
+    remove_at_model(mut models, 1u64)
+    boxes[4].max[3] = -1.0f32
+    let _ = tree.follow(mut nodes, [], false, boxes, 0u64, models)
+    assert !tree.seated
+    let covered = nodes[1].min[3].to_u64()
+    assert nodes[covered].albedo[3] == -1.0f32
+    assert covered + 1u64 == nodes.len()
+    check_rows(nodes, 0u64, boxes)
+}
+
+test "dense motion refits fixed and changing counts then accepts sparse edits" {
+    for prefix in [0u64, 5u64] {
+        let rng = pe_math.Dice.new(35u32)
+        let boxes = random_boxes(mut rng, 6000u64)
+        let head = blank_rows(prefix)
+        let models = [BoxModel { key: k.to_u32(), boxes: 1u32 } for k in 0u64..boxes.len()]
+        let tree = BoxTree.new()
+        let nodes: Vec<BoxProxy> = []
+        let _ = tree.follow(mut nodes, head, false, boxes, 0u64, models)
+        let card = nodes.clone()
+        for frame in 0u64..7u64 {
+            if prefix == 0u64 && frame == 1u64 {
+                remove_at_box(mut boxes, 41u64)
+                remove_at_model(mut models, 41u64)
+            } else if prefix == 0u64 && frame == 3u64 {
+                models.push(BoxModel { key: 6000u32, boxes: 1u32 })
+                boxes.append_copy(random_boxes(mut rng, 1u64))
+            }
+            let step = if frame == 6u64 { 200u64 } else { 3u64 }
+            let i = 0u64
+            while i < boxes.len() {
+                boxes[i].min[0] += 0.015f32
+                boxes[i].max[0] += 0.015f32
+                i += step
+            }
+            let writes = tree.follow(mut nodes, head, false, boxes, 0u64, models)
+            assert tree.seated
+            check_rows(nodes, prefix, boxes)
+            for w in writes { assert w.from >= prefix }
+            send_rows(mut card, nodes, writes)
+            assert same_rows(card, nodes)
+        }
+        let i = 0u64
+        while i < boxes.len() {
+            boxes[i].min[0] -= 0.015f32
+            boxes[i].max[0] -= 0.015f32
+            i += 3u64
+        }
+        boxes[0].max[3] = -1.0f32 - boxes[0].max[3]
+        let _ = tree.follow(mut nodes, head, false, boxes, 0u64, models)
+        assert !tree.seated
+        check_rows(nodes, prefix, boxes)
+    }
+}
+
+test "a sparse edit keeps the tree dense and ready for the next refit" {
+    let rng = pe_math.Dice.new(61u32)
+    let boxes = random_boxes(mut rng, 4200u64)
+    let models = [BoxModel { key: (2u64 * k).to_u32(), boxes: 1u32 } for k in 0u64..boxes.len()]
+    for i in 0u64..boxes.len() {
+        if i % 5u64 == 0u64 { boxes[i].max[3] = -1.0f32 - boxes[i].max[3] }
+        if i % 7u64 == 0u64 { boxes[i] = boxes[i].ground() }
+    }
+    let tree = BoxTree.new()
+    let nodes: Vec<BoxProxy> = []
+    let _ = tree.follow(mut nodes, [], false, boxes, 0u64, models)
+    for step in 0u64..16u64 {
+        let first = 8u64 + 17u64 * step
+        let removed = if step % 2u64 == 0u64 { 4u64 } else { 1u64 }
+        drain_boxes(mut boxes, first, first + removed)
+        drain_models(mut models, first, first + removed)
+        for i in 0u64..2u64 {
+            let k = 900u64 + 37u64 * step + i * 9u64
+            let b_copy = boxes[k]
+            let m_new = BoxModel { key: models[k].key - 1u32, boxes: 1u32 }
+            insert_box(mut boxes, k, b_copy)
+            insert_model(mut models, k, m_new)
+        }
+        let writes = tree.follow(mut nodes, [], false, boxes, 0u64, models)
+        assert writes == [RowRange { from: 0u64, to: nodes.len() }]
+        assert tree.seated
+        assert nodes.len() == 2u64 * boxes.len() - 1u64
+        check_rows(nodes, 0u64, boxes)
+        for at in 0u64..nodes.len() {
+            let v = nodes[at]
+            if v.max[3] == 0.0f32 {
+                assert tree.above[at + 1u64] == at.to_u32()
+                assert tree.above[nodes[at + 1u64].min[3].to_u64()] == at.to_u32()
+                assert v.min[3].to_u64() > at + 2u64
+            }
+        }
+        for i in 0u64..tree.rows.len() {
+            assert tree.sums[tree.rows[i].to_u64()] == row_mark(box_leaf(boxes[i], 0u64))
+        }
+        let idx = step
+        while idx < boxes.len() {
+            boxes[idx].min[0] -= 0.01f32
+            idx += 79u64
+        }
+        let _ = tree.follow(mut nodes, [], false, boxes, 0u64, models)
+        check_rows(nodes, 0u64, boxes)
+    }
+}

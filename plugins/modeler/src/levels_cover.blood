@@ -1,0 +1,107 @@
+/// A shell may only combine surfaces that remain together. A rigid part on
+/// a skinned joint can join that skin, carrying all its weight on that joint.
+namespace pe_modeler
+
+priv struct LevelCover {
+    body:Vec<u64>
+    homes:Vec<u64>
+    fill:Vec<bool>
+    glass:Vec<bool>
+    hangs:Vec<Option<u16>>
+}
+
+priv fn level_face(p:MeshPiece,t:[u32;3])->[DVec3;3] {
+    [p.positions[t[0].to_u64()],p.positions[t[1].to_u64()],p.positions[t[2].to_u64()]]
+}
+
+priv fn level_area(p:MeshPiece)->f64 {
+    let size=0.0
+    for tri in p.triangles {size+=tri_cross(level_face(p,tri)).length()*0.5}
+    size
+}
+
+priv fn level_skin(rig:world.Rig,index:u64)->u64 {
+    for i in 0..index {
+        if rig.skins[i].joints==rig.skins[index].joints {return i}
+    }
+    index
+}
+
+priv fn level_shading(p:MeshPiece)->str {
+    if p.finish is .Some(f) && f.shading is .Some(s) {s.to_json()} else {"null"}
+}
+
+priv fn level_cover(set:MeshSet,high:MeshSet,middle:bool,moves:Vec<str>)->LevelCover {
+    let rig=set.rig
+    let n=set.pieces.len()
+    let driven=[moves.contains(node.name) for node in rig.nodes]
+    for clip in rig.clips {for c in clip.channels {if c.node<driven.len() {driven[c.node]=true}}}
+    for skin in rig.skins {for j in skin.joints {if j<driven.len() {driven[j]=true}}}
+    let glass=level_panes(high,middle)
+    let cover=LevelCover{
+        body:Vec.filled<u64>(n,n),homes:[],fill:Vec.filled<bool>(n,false),glass:move glass,
+        hangs:Vec.filled<Option<u16>>(n,.None)
+    }
+    let skins=Vec.new<u64>()
+    let areas=[level_area(p) for p in high.pieces]
+    let shade=[level_shading(p) for p in set.pieces]
+    for p in set.pieces {
+        if p.skin is .Some(s) && s<rig.skins.len() && level_open(p,middle) {
+            let own=level_skin(rig,s)
+            if !skins.contains(own) {skins.push(own)}
+        }
+    }
+    skins.sort()
+    let groups=[Vec.new<u64>() for _ in 0..(1+rig.nodes.len()+rig.skins.len())]
+    for i in 0..n {
+        let p=set.pieces[i]
+        if !(areas[i]>0.0) || !(level_open(p,middle) || cover.glass[i]) {continue}
+        let (_,coat)=compare_name(p.material_name)
+        cover.fill[i]=coat
+        let body=0u64
+        if p.skin is .Some(s) && s<rig.skins.len() {
+            body=1+rig.nodes.len()+level_skin(rig,s)
+        } else {
+            let at=p.node
+            for _ in 0..rig.nodes.len() {
+                let .Some(node)=at else {break}
+                if node>=driven.len() || driven[node] {break}
+                at=rig.nodes[node].parent
+            }
+            if at is .Some(node) && node<rig.nodes.len() {
+                body=1+node
+                for skin in skins {
+                    let joints=rig.skins[skin].joints
+                    let j=for k in 0..joints.len() {if joints[k]==node {break k}} else {joints.len()}
+                    if j==joints.len() {continue}
+                    cover.hangs[i]=.Some(j.to_u16())
+                    body=1+rig.nodes.len()+skin
+                    break
+                }
+            }
+        }
+        groups[body].push(i)
+    }
+    for list in groups {
+        let home=n
+        let kin=0.0
+        let best=0.0
+        let shape=true
+        for k in list {
+            if cover.fill[k] || cover.glass[k] || cover.hangs[k] is .Some(_) {continue}
+            let morph=!set.pieces[k].morphs.is_empty()
+            let area=0.0
+            for j in list {if shade[j]==shade[k] {area+=areas[j]}}
+            if home==n || (!morph && shape) || (morph==shape && (area>kin || area==kin && areas[k]>best)) {
+                home=k
+                shape=morph
+                kin=area
+                best=areas[k]
+            }
+        }
+        if home==n {continue}
+        cover.homes.push(home)
+        for k in list {cover.body[k]=home}
+    }
+    cover
+}

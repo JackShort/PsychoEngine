@@ -104,7 +104,7 @@ fn Ruin.tell(mut r: Ruin, tick: u32, method: str, args: str) -> str fails { pe_p
 
 fn Ruin.ask(r: Ruin, method: str, args: str) -> str fails { pe_plugin.PluginError } {
     let plugin: Sim<Flood> = Sim {}
-    let at = world.PluginTick.at(r.state.tick, 7u32, 0.0f32)
+    let at = world.PluginTick.at(r.state.game.tick, 7u32, 0.0f32)
     world.WorldPlugin.query(plugin, r.state, method, args, at, r.ground, r.others, r.physics, r.poses)?
 }
 
@@ -118,7 +118,7 @@ fn Ruin.pass(mut r: Ruin, tick: u32) fails { pe_plugin.PluginError } {
 /// the last one
 fn Ruin.begin(mut r: Ruin, tick: u32) fails { pe_plugin.PluginError } {
     let .Some(next) = world.PluginServices.without_tables(r.state) else { fail stopped("no copy") }
-    if !next.models.defs.is_empty() { fail stopped("the tables were copied") }
+    if !next.game.models.defs.is_empty() { fail stopped("the tables were copied") }
     world.PluginServices.take_tables(mut next, mut r.state)
     r.state = move next
     let plugin: Sim<Flood> = Sim {}
@@ -221,16 +221,18 @@ test "a script strikes a building, asks and reads what broke" {
     assert r.ask("breaks", "{\"after\":$through}")?.contains("\"count\":0")
     assert r.tell(4u32, "collapse", r#"{"target":"house0"}"#)?.contains("\"affected\":1")
 
-    // What the plugin does not know it says by name. Those of the assemblies are not here yet.
+    // An unknown method is separate from a known method with no matching collection.
     assert (try r.ask("sing", "{}")) == .Err(pe_plugin.PluginError.UnknownMethod { plugin: "destruction", method: "sing" })
-    assert (try r.tell(5u32, "detach", "{}")) == .Err(pe_plugin.PluginError.UnknownMethod { plugin: "destruction", method: "detach" })
+    assert (try r.tell(5u32, "sing", "{}")) == .Err(pe_plugin.PluginError.UnknownMethod { plugin: "destruction", method: "sing" })
+    let absent = parse_json_str(r.tell(5u32, "detach", "{}")?)?
+    assert jget_u32(absent, "code") == .Some(ABSENT)
     assert (try r.tell(5u32, "strike", "{")) is .Err(_)
 }
 
 test "every method that a script finds is there, and as what it says" {
     let plugin: Sim<Flood> = Sim {}
     let known = world.WorldPlugin.methods(plugin)
-    assert known.len() == 19u64
+    assert known.len() == 46u64
     let r = Ruin.of(one_ruin(), DRY)?
     for i in 0u64..known.len() {
         let _ = parse_json_str(known[i].args_json)?
@@ -264,7 +266,7 @@ test "the water of another plugin splashes, unless the settings say no" {
     }
     let splashes = |s: SimState| -> u64 {
         let n = 0u64
-        for i in 0u64..s.wrecks.log.rows.len() { if s.wrecks.log.rows[i].water { n += 1u64 } }
+        for i in 0u64..s.game.wrecks.log.rows.len() { if s.game.wrecks.log.rows[i].water { n += 1u64 } }
         n
     }
     assert splashes(wet.state) > 0u64 && splashes(dry.state) == 0u64
@@ -281,13 +283,13 @@ test "a fall that was saved goes on, and its bytes hold no tables" {
     let again = Ruin.of(one_ruin(), DRY)?
     pe_plugin.PluginState.restore(mut again.state, kept.view_of())?
     assert pe_plugin.PluginState.snapshot(again.state) == kept
-    assert again.state.tick == 45u32 && again.state.models.defs.len() == 1u64
+    assert again.state.game.tick == 45u32 && again.state.game.models.defs.len() == 1u64
     for tick in 46u32..=60u32 { again.pass(tick)? }
     assert ruin_mark(again.state) == "71b21003a4f4ac81" && ruin_mark(r.state) == "71b21003a4f4ac81"
 
     // What is no state changes nothing.
     assert (try pe_plugin.PluginState.restore(mut again.state, kept.view_of()[0u64..40u64])) is .Err(_)
-    assert ruin_mark(again.state) == "71b21003a4f4ac81" && again.state.models.defs.len() == 1u64
+    assert ruin_mark(again.state) == "71b21003a4f4ac81" && again.state.game.models.defs.len() == 1u64
 }
 
 // --- What is read from the project
@@ -347,18 +349,22 @@ test "what is wrong with a breakable entity is said in the words of main" {
     assert why == pe_plugin.PluginError.ValidationFailed { reason: "entity house0 destruction.Breakable: unknown asset house.broken" }
 }
 
-test "what this version cannot play yet is an issue with its place" {
+test "declared collections validate both settings and scene component paths" {
     let with_settings = |settings: str| -> str { ruin_issues(ruin_project(settings, [ruin_entity("h", RUIN_PLACE, RUIN_PART)])) }
     assert with_settings("{}") == "" && with_settings("null") == ""
     assert with_settings(r#"{"looseBodies":0,"assemblies":[{"id":"gate"}]}"#)
-        == "game.pluginConfigs.destruction.assemblies: this version cannot play assemblies yet\n"
+        == ""
+    assert with_settings(r#"{"assemblies":[{"id":"gate","collection":{"count":0}}]}"#).contains("destruction.Collection.count")
     assert with_settings(r#"{"looseBodies":0,"defaultWind":9}"#) == "game.pluginConfigs.destruction: destruction.defaultWind must be within [0, 4]\n"
     assert with_settings(r#"{"looseBodies":0,"wind":1}"#).starts_with("game.pluginConfigs.destruction: invalid destruction plugin config: unknown field `wind`")
 
     let gate = world.Entity.new("gate", "gate")
     let _ = gate.plugin_data.insert(COMP_COLLECTION.clone(), "{}")
-    assert ruin_issues(ruin_project("{}", [move gate]))
-        == "scene.entities.gate.components.PluginData.destruction.Collection: this version cannot play assemblies yet\n"
+    assert ruin_issues(ruin_project("{}", [move gate])) == ""
+    let invalid = world.Entity.new("bad", "bad")
+    let _ = invalid.plugin_data.insert(COMP_COLLECTION.clone(), r#"{"count":0}"#)
+    assert ruin_issues(ruin_project("{}", [move invalid]))
+        == "scene.entities.bad.components.PluginData.destruction.Collection: destruction.Collection.count must be within [1, 4096]\n"
 }
 
 test "the plugin runs if the settings or an entity ask for it" {
@@ -496,15 +502,44 @@ priv fn written_game(game: str) -> world.Project needs { std.test.Asserts } {
     reading.project.clone_project()
 }
 
-priv fn mark_of_run(run: world.Run<world.StillModule, OneRuin>) -> str {
+/// Queue the strikes in the game itself so replay executes exactly the same
+/// script even when every checkpoint after the seek has been discarded.
+priv struct TowerGame {}
+
+impl world.GameplayModule for TowerGame {
+    fn abi_tag(_m: TowerGame) -> world.ScriptAbiTag {
+        world.ScriptAbiTag.new("tower", "1", world.SCRIPT_FLAG_DETERMINISTIC)
+    }
+    fn module_id(_m: TowerGame) -> str { "tower" }
+    fn clone_module(_m: TowerGame) -> TowerGame { TowerGame {} }
+    fn snapshot_state_json(_m: TowerGame) -> str { "{}" }
+    fn restore_state_json(mut _m: TowerGame, json: str) -> Result<(), world.ScriptError> {
+        if json != "{}" { return .Err(.InvalidState { msg: "unexpected tower script state" }) }
+        .Ok(())
+    }
+    fn step(mut _m: TowerGame, mut ctx: world.HookCtx) -> Result<(), world.ScriptError> {
+        if tower_blow(ctx.view.tick) is .Some(args) { ctx.plugin_call("world", "blow", "destruction", "strike", args) }
+        ctx.charge(1u64)
+    }
+    fn on_world_timer(mut _m: TowerGame, mut _ctx: world.HookCtx, _timer: world.TimerEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_world_message(mut _m: TowerGame, mut _ctx: world.HookCtx, _msg: world.MessageEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_spawn(mut _m: TowerGame, _n: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_tick(mut _m: TowerGame, _n: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_trigger(mut _m: TowerGame, _n: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _h: world.TriggerHit) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_batch(mut _m: TowerGame, _n: str, mut _ctx: world.HookCtx, mut _rows: [world.BehaviorRow]) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_message(mut _m: TowerGame, _n: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _msg: world.MessageEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_timer(mut _m: TowerGame, _n: str, mut _ctx: world.HookCtx, mut _s: str, _p: str, _t: world.TimerEvent) -> Result<(), world.ScriptError> { .Ok(()) }
+    fn on_behavior_destroy(mut _m: TowerGame, _n: str, mut _ctx: world.HookCtx, mut _s: str, _p: str) -> Result<(), world.ScriptError> { .Ok(()) }
+}
+
+priv fn mark_of_run(run: world.Run<TowerGame, OneRuin>) -> str {
     match run.plugins.ruin { .Some(state) => ruin_mark(state), .None => "no plugin" }
 }
 
 test "a game breaks a tower by a script, and going back mends it" {
-    let .Ok(run) = world.Run.start_with(written_ruin(), "", world.StillModule.new(), OneRuin.new(), 7u32) else { assert false; return }
+    let .Ok(run) = world.Run.start_with(written_ruin(), "", TowerGame {}, OneRuin.new(), 7u32) else { assert false; return }
     assert !run.is_broken("house0")
     for tick in 1u32..=150u32 {
-        if tower_blow(tick) is .Some(args) { assert run.state.play.wish_plugin("world", "blow", "destruction", "strike", args) is .Ok(_) }
         assert run.step() is .Ok(_)
         if tower_blow(tick) is .Some(_) {
             assert run.state.play.plugin_answer("world", "blow") == .Some("{\"accepted\":true,\"code\":0,\"affected\":1,\"effective\":$tick}")
@@ -520,15 +555,22 @@ test "a game breaks a tower by a script, and going back mends it" {
     assert run.pieces_into("house0", 1.0f32, mut shown)
     assert run.is_broken("house0") && shown.joints.len() == 114u64
 
+    // First replay from the checkpoint at tick 120.
+    let digest = run.digest()
+    assert run.seek(120u32) is .Ok(_)
+    assert mark_of_run(run) == "074c180dd70ee12b"
+    assert run.seek(150u32) == .Ok(digest.clone())
     // Before the first blow it is whole.
     assert run.seek(5u32) is .Ok(_)
     assert mark_of_run(run) == "44ff62db2c0179dd" && !run.is_broken("house0")
     assert !run.pieces_into("house0", 1.0f32, mut shown) && shown.joints.is_empty()
     let .Some(state) = run.plugins.ruin else { assert false; return }
-    assert state.models.defs.len() == 1u64
-    // The way back goes on from the state that was kept at tick 120, and falls as it did.
+    assert state.game.models.defs.len() == 1u64
+    // Now replay every strike without a checkpoint from the earlier fall.
+    assert run.cache.is_empty()
     assert run.seek(150u32) is .Ok(_)
     assert mark_of_run(run) == "839977a30920140e" && run.is_broken("house0")
+    assert run.digest() == digest
 }
 
 test "between two ticks a lump turns the shorter way, and one that rests does not stir" {

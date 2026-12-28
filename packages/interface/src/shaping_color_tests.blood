@@ -1,0 +1,1395 @@
+/// Complex OpenType shaping, Color Emoji (`COLR` v0/v1 + `CPAL`, `CBDT`/`CBLC`, `sbix`),
+/// OpenType `CFF ` cubic outlines, `TTC` multi-face collections, `cmap` fmt 14 UVS,
+/// pure-Venom PNG (RGBA/RGB/Indexed/Filters/Adam7) & SVG project image decoders, and
+/// `PUI0001` full-config & `PlaneConfig` verification tests.
+namespace interface
+
+// ---------------------------------------------------------------------------
+// Low-level Binary Writers for Spec-Compliant OpenType & PNG Fixtures
+// ---------------------------------------------------------------------------
+
+priv fn ot_u16(mut b: Vec<u8>, v: u16) {
+    b.push(((v >> 8u16) & 0xffu16).to_u8())
+    b.push((v & 0xffu16).to_u8())
+}
+
+priv fn ot_i16(mut b: Vec<u8>, v: i16) { ot_u16(mut b, v.to_u16()) }
+
+priv fn ot_u24(mut b: Vec<u8>, v: u32) {
+    b.push(((v >> 16u32) & 0xffu32).to_u8())
+    b.push(((v >> 8u32) & 0xffu32).to_u8())
+    b.push((v & 0xffu32).to_u8())
+}
+
+priv fn ot_u32(mut b: Vec<u8>, v: u32) {
+    b.push(((v >> 24u32) & 0xffu32).to_u8())
+    b.push(((v >> 16u32) & 0xffu32).to_u8())
+    b.push(((v >> 8u32) & 0xffu32).to_u8())
+    b.push((v & 0xffu32).to_u8())
+}
+
+priv fn tsh_put_tag(mut b: Vec<u8>, s: str) {
+    for i in 0u64..4u64 { b.push(s.byte(i)) }
+}
+
+priv fn ot_rect_glyph(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<u8> {
+    let g = Vec.new<u8>()
+    ot_i16(mut g, 1i16)
+    ot_i16(mut g, x0); ot_i16(mut g, y0); ot_i16(mut g, x1); ot_i16(mut g, y1)
+    ot_u16(mut g, 3u16) // endPtsOfContours[0] = 3
+    ot_u16(mut g, 0u16) // instructionLength
+    // 4 on-curve flags
+    for _ in 0u64..4u64 { g.push(1u8) }
+    // dx: x0, x1-x0, 0, x0-x1
+    ot_i16(mut g, x0)
+    ot_i16(mut g, x1 - x0)
+    ot_i16(mut g, 0i16)
+    ot_i16(mut g, x0 - x1)
+    // dy: y0, 0, y1-y0, y0-y1
+    ot_i16(mut g, y0)
+    ot_i16(mut g, 0i16)
+    ot_i16(mut g, y1 - y0)
+    ot_i16(mut g, y0 - y1)
+    while (g.len() % 4u64) != 0u64 { g.push(0u8) }
+    g
+}
+
+priv fn ot_make_head(upem: u16, loca_long: bool) -> Vec<u8> {
+    let h = Vec.with_capacity<u8>(54u64)
+    for _ in 0u64..54u64 { h.push(0u8) }
+    h[1u64] = 1u8 // version 1.0
+    h[12u64] = 0x5fu8; h[13u64] = 0x0fu8; h[14u64] = 0x3cu8; h[15u64] = 0xf5u8
+    h[18u64] = ((upem >> 8u16) & 0xffu16).to_u8()
+    h[19u64] = (upem & 0xffu16).to_u8()
+    h[40u64] = 0x03u8; h[41u64] = 0xe8u8 // xMax = 1000
+    h[42u64] = 0x03u8; h[43u64] = 0x20u8 // yMax = 800
+    h[51u64] = if loca_long { 1u8 } else { 0u8 }
+    h
+}
+
+priv fn ot_make_hhea(asc: i16, desc: i16, gap: i16, n_hmtx: u16) -> Vec<u8> {
+    let h = Vec.new<u8>()
+    ot_u32(mut h, 0x00010000u32)
+    ot_i16(mut h, asc); ot_i16(mut h, desc); ot_i16(mut h, gap)
+    ot_u16(mut h, 1000u16)
+    for _ in 0u64..11u64 { ot_u16(mut h, 0u16) }
+    ot_u16(mut h, n_hmtx)
+    h
+}
+
+priv fn ot_make_maxp(num_glyphs: u16, cff: bool) -> Vec<u8> {
+    let m = Vec.new<u8>()
+    if cff {
+        ot_u32(mut m, 0x00005000u32)
+        ot_u16(mut m, num_glyphs)
+    } else {
+        ot_u32(mut m, 0x00010000u32)
+        ot_u16(mut m, num_glyphs)
+        for _ in 0u64..13u64 { ot_u16(mut m, 0u16) }
+    }
+    m
+}
+
+priv fn ot_make_hmtx(advances: [u16]) -> Vec<u8> {
+    let h = Vec.new<u8>()
+    for i in 0u64..advances.len() {
+        ot_u16(mut h, advances[i])
+        ot_i16(mut h, 50i16)
+    }
+    h
+}
+
+priv fn ot_make_os2(weight: u16, asc: i16, desc: i16, gap: i16) -> Vec<u8> {
+    let t = Vec.with_capacity<u8>(78u64)
+    for _ in 0u64..78u64 { t.push(0u8) }
+    // version = 4
+    t[1u64] = 4u8
+    // usWeightClass at offset 4
+    t[4u64] = ((weight >> 8u16) & 0xffu16).to_u8()
+    t[5u64] = (weight & 0xffu16).to_u8()
+    // sTypoAscender (68), sTypoDescender (70), sTypoLineGap (72)
+    let au = asc.to_u16(); let du = desc.to_u16(); let gu = gap.to_u16()
+    t[68u64] = ((au >> 8u16) & 0xffu16).to_u8(); t[69u64] = (au & 0xffu16).to_u8()
+    t[70u64] = ((du >> 8u16) & 0xffu16).to_u8(); t[71u64] = (du & 0xffu16).to_u8()
+    t[72u64] = ((gu >> 8u16) & 0xffu16).to_u8(); t[73u64] = (gu & 0xffu16).to_u8()
+    t
+}
+
+priv fn ot_make_name(family: str) -> Vec<u8> {
+    let utf16 = Vec.new<u8>()
+    for i in 0u64..family.len() {
+        utf16.push(0u8)
+        utf16.push(family.byte(i))
+    }
+    let t = Vec.new<u8>()
+    ot_u16(mut t, 0u16) // format 0
+    ot_u16(mut t, 1u16) // count 1
+    ot_u16(mut t, 18u16) // stringOffset = 6 + 12
+    // NameRecord: platformID=3 (Windows), encodingID=1 (Unicode BMP), lang=0x0409, nameID=1 (Family)
+    ot_u16(mut t, 3u16); ot_u16(mut t, 1u16); ot_u16(mut t, 0x0409u16); ot_u16(mut t, 1u16)
+    ot_u16(mut t, utf16.len().to_u16()); ot_u16(mut t, 0u16)
+    push_slice_u8(mut t, utf16.view_of())
+    t
+}
+
+/// Builds a `cmap` table containing a Format 12 subtable (32-bit, supports BMP + SMP)
+/// and an optional Format 14 Unicode Variation Sequences subtable `(selector, base_cp, gid)`.
+priv fn ot_make_cmap(pairs: [(u32, u16)], uvs: [(u32, u32, u16)]) -> Vec<u8> {
+    // Format 12 subtable: one group per (cp, gid) pair (sorted ascending by cp)
+    let f12 = Vec.new<u8>()
+    ot_u16(mut f12, 12u16); ot_u16(mut f12, 0u16)
+    ot_u32(mut f12, (16u64 + pairs.len() * 12u64).to_u32())
+    ot_u32(mut f12, 0u32) // language
+    ot_u32(mut f12, pairs.len().to_u32())
+    for i in 0u64..pairs.len() {
+        let (cp, gid) = pairs[i]
+        ot_u32(mut f12, cp); ot_u32(mut f12, cp); ot_u32(mut f12, gid.to_u32())
+    }
+
+    let has_uvs = uvs.len() > 0u64
+    let n_tables: u16 = if has_uvs { 2u16 } else { 1u16 }
+    let hdr_len: u32 = 4u32 + 8u32 * n_tables.to_u32()
+    let f14_off: u32 = hdr_len + f12.len().to_u32()
+
+    let out = Vec.new<u8>()
+    ot_u16(mut out, 0u16); ot_u16(mut out, n_tables)
+    // EncodingRecord 0: platform 3, encoding 10 -> Format 12
+    ot_u16(mut out, 3u16); ot_u16(mut out, 10u16); ot_u32(mut out, hdr_len)
+    if has_uvs {
+        // EncodingRecord 1: platform 0, encoding 5 -> Format 14
+        ot_u16(mut out, 0u16); ot_u16(mut out, 5u16); ot_u32(mut out, f14_off)
+    }
+    push_slice_u8(mut out, f12.view_of())
+
+    if has_uvs {
+        // Build Format 14: one VarSelectorRecord per entry (sorted by selector)
+        let f14 = Vec.new<u8>()
+        ot_u16(mut f14, 14u16)
+        // placeholder length
+        let len_pos = f14.len()
+        ot_u32(mut f14, 0u32)
+        ot_u32(mut f14, uvs.len().to_u32())
+        let non_def_start = 10u32 + uvs.len().to_u32() * 11u32
+        for i in 0u64..uvs.len() {
+            ot_u24(mut f14, uvs[i].0)
+            ot_u32(mut f14, 0u32) // defaultUVSOffset = 0
+            ot_u32(mut f14, non_def_start + i.to_u32() * 9u32)
+        }
+        for i in 0u64..uvs.len() {
+            ot_u32(mut f14, 1u32) // numUVSMappings = 1
+            ot_u24(mut f14, uvs[i].1)
+            ot_u16(mut f14, uvs[i].2)
+        }
+        let total = f14.len().to_u32()
+        f14[len_pos] = ((total >> 24u32) & 0xffu32).to_u8()
+        f14[len_pos + 1u64] = ((total >> 16u32) & 0xffu32).to_u8()
+        f14[len_pos + 2u64] = ((total >> 8u32) & 0xffu32).to_u8()
+        f14[len_pos + 3u64] = (total & 0xffu32).to_u8()
+        push_slice_u8(mut out, f14.view_of())
+    }
+    out
+}
+
+priv fn ot_make_glyf_loca(glyphs: [Vec<u8>]) -> (Vec<u8>, Vec<u8>) {
+    let glyf = Vec.new<u8>()
+    let loca = Vec.new<u8>()
+    for i in 0u64..glyphs.len() {
+        ot_u32(mut loca, glyf.len().to_u32())
+        push_slice_u8(mut glyf, glyphs[i].view_of())
+        while (glyf.len() % 4u64) != 0u64 { glyf.push(0u8) }
+    }
+    ot_u32(mut loca, glyf.len().to_u32())
+    (glyf, loca)
+}
+
+priv fn tsh_str_lt(a: str, b: str) -> bool {
+    let n = u64_min(a.len(), b.len())
+    for i in 0u64..n {
+        if a.byte(i) != b.byte(i) { return a.byte(i) < b.byte(i) }
+    }
+    a.len() < b.len()
+}
+
+/// Assembles a valid SFNT font binary from `(tag, bytes)` pairs (sorted by tag).
+priv fn ot_assemble_sfnt(sfnt_ver: u32, move raw_tables: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    // Insertion sort by tag
+    let n = raw_tables.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && tsh_str_lt(raw_tables[j].0, raw_tables[j - 1u64].0) {
+            raw_tables.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    let out = Vec.new<u8>()
+    ot_u32(mut out, sfnt_ver)
+    ot_u16(mut out, n.to_u16())
+    ot_u16(mut out, 16u16); ot_u16(mut out, 0u16); ot_u16(mut out, 0u16)
+    let off: u32 = 12u32 + 16u32 * n.to_u32()
+    for k in 0u64..n {
+        tsh_put_tag(mut out, raw_tables[k].0)
+        ot_u32(mut out, 0u32)
+        ot_u32(mut out, off)
+        let dlen = raw_tables[k].1.len().to_u32()
+        ot_u32(mut out, dlen)
+        off += (dlen + 3u32) & 0xffff_fffcu32
+    }
+    for k in 0u64..n {
+        push_slice_u8(mut out, raw_tables[k].1.view_of())
+        while (out.len() % 4u64) != 0u64 { out.push(0u8) }
+    }
+    out
+}
+
+/// Builds a `GDEF` v1.0 table with a Format 1 `GlyphClassDef` starting at `start_gid`.
+priv fn ot_make_gdef(start_gid: u16, classes: [u16]) -> Vec<u8> {
+    let g = Vec.new<u8>()
+    ot_u16(mut g, 1u16); ot_u16(mut g, 0u16) // version 1.0
+    ot_u16(mut g, 12u16) // glyphClassDefOffset
+    ot_u16(mut g, 0u16); ot_u16(mut g, 0u16); ot_u16(mut g, 0u16)
+    // ClassDef Format 1
+    ot_u16(mut g, 1u16)
+    ot_u16(mut g, start_gid)
+    ot_u16(mut g, classes.len().to_u16())
+    for i in 0u64..classes.len() { ot_u16(mut g, classes[i]) }
+    g
+}
+
+priv fn ot_coverage_fmt1(gids: [u16]) -> Vec<u8> {
+    let c = Vec.new<u8>()
+    ot_u16(mut c, 1u16)
+    ot_u16(mut c, gids.len().to_u16())
+    for i in 0u64..gids.len() { ot_u16(mut c, gids[i]) }
+    c
+}
+
+/// Builds a GSUB LookupType 1 Format 2 SingleSubst subtable (`from[i] -> to[i]`, sorted by `from`).
+priv fn ot_gsub_single2(from: [u16], to: [u16]) -> Vec<u8> {
+    let cov = ot_coverage_fmt1(from)
+    let cov_off = (6u64 + to.len() * 2u64).to_u16()
+    let s = Vec.new<u8>()
+    ot_u16(mut s, 2u16)
+    ot_u16(mut s, cov_off)
+    ot_u16(mut s, to.len().to_u16())
+    for i in 0u64..to.len() { ot_u16(mut s, to[i]) }
+    push_slice_u8(mut s, cov.view_of())
+    s
+}
+
+/// Builds a GSUB LookupType 4 Format 1 LigatureSubst subtable for a single first glyph
+/// `(first_gid, [(comp_gids, lig_gid)])`.
+priv fn ot_gsub_lig1(first_gid: u16, ligs: [(Vec<u16>, u16)]) -> Vec<u8> {
+    // Subtable header: format=1 (2), covOff (2), ligSetCount=1 (2), ligSetOff[0] (2) -> 8 bytes
+    let cov = ot_coverage_fmt1([first_gid])
+    let cov_off: u16 = 8u16
+    let lig_set_off: u16 = cov_off + cov.len().to_u16()
+
+    // Build LigatureSet
+    let lig_set = Vec.new<u8>()
+    ot_u16(mut lig_set, ligs.len().to_u16())
+    let lig_off: u16 = (2u64 + ligs.len() * 2u64).to_u16()
+    for i in 0u64..ligs.len() {
+        ot_u16(mut lig_set, lig_off)
+        lig_off += (4u64 + ligs[i].0.len() * 2u64).to_u16()
+    }
+    for i in 0u64..ligs.len() {
+        ot_u16(mut lig_set, ligs[i].1) // ligatureGlyph
+        ot_u16(mut lig_set, (ligs[i].0.len() + 1u64).to_u16()) // componentCount
+        for j in 0u64..ligs[i].0.len() { ot_u16(mut lig_set, ligs[i].0[j]) }
+    }
+
+    let s = Vec.new<u8>()
+    ot_u16(mut s, 1u16)
+    ot_u16(mut s, cov_off)
+    ot_u16(mut s, 1u16)
+    ot_u16(mut s, lig_set_off)
+    push_slice_u8(mut s, cov.view_of())
+    push_slice_u8(mut s, lig_set.view_of())
+    s
+}
+
+/// Builds a GPOS LookupType 2 Format 1 PairPos subtable for pairs `(first_gid, second_gid, x_advance)`.
+/// Expects a single `first_gid` with 1+ `second_gid`s.
+priv fn ot_gpos_pair1(first_gid: u16, seconds: [(u16, i16)]) -> Vec<u8> {
+    let cov = ot_coverage_fmt1([first_gid])
+    // Header: fmt=1 (2), covOff (2), valFmt1=0x0004 XAdvance (2), valFmt2=0 (2), pairSetCount=1 (2), pairSetOff[0] (2) -> 12
+    let cov_off: u16 = 12u16
+    let ps_off: u16 = cov_off + cov.len().to_u16()
+    let s = Vec.new<u8>()
+    ot_u16(mut s, 1u16)
+    ot_u16(mut s, cov_off)
+    ot_u16(mut s, 0x0004u16) // X_ADVANCE on ValueRecord1
+    ot_u16(mut s, 0u16)
+    ot_u16(mut s, 1u16)
+    ot_u16(mut s, ps_off)
+    push_slice_u8(mut s, cov.view_of())
+    // PairSet
+    ot_u16(mut s, seconds.len().to_u16())
+    for i in 0u64..seconds.len() {
+        ot_u16(mut s, seconds[i].0)
+        ot_i16(mut s, seconds[i].1)
+    }
+    s
+}
+
+/// Builds a GPOS LookupType 4 Format 1 MarkBasePos subtable: 1 mark class (class 0).
+/// `marks = [(gid, ax, ay)]`, `bases = [(gid, ax, ay)]` (both sorted by gid).
+priv fn ot_gpos_mark_base(marks: [(u16, i16, i16)], bases: [(u16, i16, i16)]) -> Vec<u8> {
+    let mgids = Vec.new<u16>()
+    for i in 0u64..marks.len() { mgids.push(marks[i].0) }
+    let bgids = Vec.new<u16>()
+    for i in 0u64..bases.len() { bgids.push(bases[i].0) }
+    let mcov = ot_coverage_fmt1(mgids.view_of())
+    let bcov = ot_coverage_fmt1(bgids.view_of())
+
+    // Build MarkArray: count (2), [class(2), anchorOff(2)] * N, Anchors (6 bytes each: fmt=1, x, y)
+    let m_arr = Vec.new<u8>()
+    ot_u16(mut m_arr, marks.len().to_u16())
+    let a_off = (2u64 + marks.len() * 4u64).to_u16()
+    for i in 0u64..marks.len() {
+        ot_u16(mut m_arr, 0u16)
+        ot_u16(mut m_arr, a_off + (i * 6u64).to_u16())
+    }
+    for i in 0u64..marks.len() {
+        ot_u16(mut m_arr, 1u16); ot_i16(mut m_arr, marks[i].1); ot_i16(mut m_arr, marks[i].2)
+    }
+
+    // Build BaseArray: count (2), [anchorOff(2)] * M, Anchors (6 bytes each)
+    let b_arr = Vec.new<u8>()
+    ot_u16(mut b_arr, bases.len().to_u16())
+    let ba_off = (2u64 + bases.len() * 2u64).to_u16()
+    for i in 0u64..bases.len() {
+        ot_u16(mut b_arr, ba_off + (i * 6u64).to_u16())
+    }
+    for i in 0u64..bases.len() {
+        ot_u16(mut b_arr, 1u16); ot_i16(mut b_arr, bases[i].1); ot_i16(mut b_arr, bases[i].2)
+    }
+
+    // Header: fmt=1 (2), markCovOff (2), baseCovOff (2), markClassCount=1 (2), markArrayOff (2), baseArrayOff (2) = 12
+    let o_mcov: u16 = 12u16
+    let o_bcov: u16 = o_mcov + mcov.len().to_u16()
+    let o_marr: u16 = o_bcov + bcov.len().to_u16()
+    let o_barr: u16 = o_marr + m_arr.len().to_u16()
+
+    let s = Vec.new<u8>()
+    ot_u16(mut s, 1u16)
+    ot_u16(mut s, o_mcov); ot_u16(mut s, o_bcov)
+    ot_u16(mut s, 1u16)
+    ot_u16(mut s, o_marr); ot_u16(mut s, o_barr)
+    push_slice_u8(mut s, mcov.view_of())
+    push_slice_u8(mut s, bcov.view_of())
+    push_slice_u8(mut s, m_arr.view_of())
+    push_slice_u8(mut s, b_arr.view_of())
+    s
+}
+
+/// Builds a complete GSUB or GPOS v1.0 table with 1 script, N features (each pointing to 1 lookup index),
+/// and M lookups `(lookup_type, lookup_flag, subtable_bytes)`.
+priv fn ot_make_layout_table(
+    script_tag: str,
+    features: [(str, u16)],
+    lookups: [(u16, u16, Vec<u8>)],
+) -> Vec<u8> {
+    // ScriptList: 1 script -> DefaultLangSys referencing all features 0..features.len()
+    let sl = Vec.new<u8>()
+    ot_u16(mut sl, 1u16) // scriptCount
+    tsh_put_tag(mut sl, script_tag)
+    ot_u16(mut sl, 8u16) // scriptOffset
+    // Script table at offset 8: defaultLangSysOffset=4, langSysCount=0
+    ot_u16(mut sl, 4u16); ot_u16(mut sl, 0u16)
+    // LangSys at offset 12: lookupOrder=0, reqFeature=0xFFFF, featureIndexCount, indices...
+    ot_u16(mut sl, 0u16); ot_u16(mut sl, 0xffffu16)
+    ot_u16(mut sl, features.len().to_u16())
+    for i in 0u64..features.len() { ot_u16(mut sl, i.to_u16()) }
+
+    // FeatureList
+    let fl = Vec.new<u8>()
+    ot_u16(mut fl, features.len().to_u16())
+    let f_base = (2u64 + features.len() * 6u64).to_u16()
+    for i in 0u64..features.len() {
+        tsh_put_tag(mut fl, features[i].0)
+        ot_u16(mut fl, f_base + (i * 6u64).to_u16())
+    }
+    for i in 0u64..features.len() {
+        ot_u16(mut fl, 0u16) // featureParamsOffset
+        ot_u16(mut fl, 1u16) // lookupIndexCount
+        ot_u16(mut fl, features[i].1)
+    }
+
+    // LookupList
+    let ll = Vec.new<u8>()
+    ot_u16(mut ll, lookups.len().to_u16())
+    let lk_blobs = Vec.new<Vec<u8>>()
+    for i in 0u64..lookups.len() {
+        let lk = Vec.new<u8>()
+        ot_u16(mut lk, lookups[i].0) // lookupType
+        ot_u16(mut lk, lookups[i].1) // lookupFlag
+        ot_u16(mut lk, 1u16)         // subTableCount
+        ot_u16(mut lk, 8u16)         // subtableOffset[0]
+        push_slice_u8(mut lk, lookups[i].2.view_of())
+        lk_blobs.push(move lk)
+    }
+    let lk_off = (2u64 + lookups.len() * 2u64).to_u16()
+    for i in 0u64..lk_blobs.len() {
+        ot_u16(mut ll, lk_off)
+        lk_off += lk_blobs[i].len().to_u16()
+    }
+    for i in 0u64..lk_blobs.len() { push_slice_u8(mut ll, lk_blobs[i].view_of()) }
+
+    // Header (10 bytes): major=1, minor=0, scriptListOff, featureListOff, lookupListOff
+    let o_sl: u16 = 10u16
+    let o_fl: u16 = o_sl + sl.len().to_u16()
+    let o_ll: u16 = o_fl + fl.len().to_u16()
+    let out = Vec.new<u8>()
+    ot_u16(mut out, 1u16); ot_u16(mut out, 0u16)
+    ot_u16(mut out, o_sl); ot_u16(mut out, o_fl); ot_u16(mut out, o_ll)
+    push_slice_u8(mut out, sl.view_of())
+    push_slice_u8(mut out, fl.view_of())
+    push_slice_u8(mut out, ll.view_of())
+    out
+}
+
+/// Encodes an integer as a CFF DICT / Type 2 5-byte (or 3-byte) integer operand.
+priv fn cff_dict_int(mut b: Vec<u8>, v: i32) {
+    if v >= -107i32 && v <= 107i32 {
+        b.push((v + 139i32).to_u8())
+    } else if v >= -32768i32 && v <= 32767i32 {
+        b.push(28u8)
+        b.push(((v >> 8i32) & 0xffi32).to_u8())
+        b.push((v & 0xffi32).to_u8())
+    } else {
+        b.push(29u8)
+        ot_u32(mut b, v.to_u32())
+    }
+}
+
+priv fn cff_index(items: [Vec<u8>]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    ot_u16(mut out, items.len().to_u16())
+    if items.len() == 0u64 { return out }
+    out.push(2u8) // offSize = 2
+    let off: u16 = 1u16
+    ot_u16(mut out, off)
+    for i in 0u64..items.len() {
+        off += items[i].len().to_u16()
+        ot_u16(mut out, off)
+    }
+    for i in 0u64..items.len() { push_slice_u8(mut out, items[i].view_of()) }
+    out
+}
+
+/// Builds a valid OpenType `CFF ` v1 table containing Type 2 CharStrings (including cubic curves!).
+priv fn ot_make_cff_v1(move charstrings: Vec<Vec<u8>>) -> Vec<u8> {
+    let name_bytes = std.bytes.of_str("TestCFF")
+    let names = Vec.new<Vec<u8>>()
+    names.push(move name_bytes)
+    let name_idx = cff_index(names.view_of())
+    let empty_idx = cff_index(Vec.new<Vec<u8>>().view_of())
+    let cs_idx = cff_index(charstrings.view_of())
+
+    // Compute exact offset of CharStrings INDEX after Header(4) + NameINDEX + TopDICTINDEX + StringINDEX(2) + GlobalSubrINDEX(2)
+    // Use fixed 5-byte int (29 + u32) for CharStrings offset so TopDICT length is constant!
+    let top_dict_len: u64 = 6u64 // 29 + 4 bytes + op 17 (CharStrings)
+    let top_idx_len: u64 = 2u64 + 1u64 + 4u64 + top_dict_len // count(2)+offSize(1)+2*u16(4)+data
+    let cs_offset: i32 = (4u64 + name_idx.len() + top_idx_len + empty_idx.len() + empty_idx.len()).to_i32()
+
+    let top_dict = Vec.new<u8>()
+    top_dict.push(29u8)
+    ot_u32(mut top_dict, cs_offset.to_u32())
+    top_dict.push(17u8) // op 17 = CharStrings
+    let top_list = Vec.new<Vec<u8>>()
+    top_list.push(move top_dict)
+    let top_idx = cff_index(top_list.view_of())
+
+    let out = Vec.new<u8>()
+    out.push(1u8); out.push(0u8); out.push(4u8); out.push(2u8) // CFF v1.0 header
+    push_slice_u8(mut out, name_idx.view_of())
+    push_slice_u8(mut out, top_idx.view_of())
+    push_slice_u8(mut out, empty_idx.view_of()) // String INDEX
+    push_slice_u8(mut out, empty_idx.view_of()) // Global Subr INDEX
+    push_slice_u8(mut out, cs_idx.view_of())
+    out
+}
+
+/// Builds a real Type 2 CharString with cubic Bézier curves (`rmoveto`, `rrcurveto`, `rlineto`, `endchar`).
+priv fn cff_cubic_shape_cs() -> Vec<u8> {
+    let cs = Vec.new<u8>()
+    // Start at (100, 100): 100 100 rmoveto (21)
+    cff_dict_int(mut cs, 100i32); cff_dict_int(mut cs, 100i32); cs.push(21u8)
+    // Right edge line to (600, 100): 500 0 rlineto (5)
+    cff_dict_int(mut cs, 500i32); cff_dict_int(mut cs, 0i32); cs.push(5u8)
+    // Cubic Bézier curve up to (600, 650): dxa=80 dya=180 dxb=0 dyb=190 dxc=-80 dyc=180 rrcurveto (8)
+    cff_dict_int(mut cs, 80i32); cff_dict_int(mut cs, 180i32)
+    cff_dict_int(mut cs, 0i32); cff_dict_int(mut cs, 190i32)
+    cff_dict_int(mut cs, -80i32); cff_dict_int(mut cs, 180i32)
+    cs.push(8u8)
+    // Top edge to (100, 650): -500 0 rlineto (5)
+    cff_dict_int(mut cs, -500i32); cff_dict_int(mut cs, 0i32); cs.push(5u8)
+    // endchar (14) closes contour automatically
+    cs.push(14u8)
+    cs
+}
+
+// ---------------------------------------------------------------------------
+// PNG & Zlib/CRC32 Helpers for Real Image & Bitmap Emoji Tests
+// ---------------------------------------------------------------------------
+
+priv fn test_crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0xffff_ffffu32
+    for i in 0u64..data.len() {
+        crc = crc ^ data[i].to_u32()
+        for _ in 0u64..8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xedb8_8320u32
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    crc ^ 0xffff_ffffu32
+}
+
+priv fn test_adler32(data: [u8]) -> u32 {
+    let s1: u32 = 1u32
+    let s2: u32 = 0u32
+    for i in 0u64..data.len() {
+        s1 = (s1 + data[i].to_u32()) % 65521u32
+        s2 = (s2 + s1) % 65521u32
+    }
+    (s2 << 16u32) | s1
+}
+
+priv fn test_zlib_store(raw: [u8]) -> Vec<u8> {
+    let z = Vec.new<u8>()
+    z.push(0x78u8); z.push(0x01u8) // CMF/FLG (deflate, 32K window)
+    let pos: u64 = 0u64
+    let first = true
+    while pos < raw.len() || first {
+        first = false
+        let take = u64_min(raw.len() - pos, 65535u64)
+        let is_last = pos + take >= raw.len()
+        z.push(if is_last { 1u8 } else { 0u8 })
+        let l16 = take.to_u16()
+        let nl16 = l16 ^ 0xffffu16
+        z.push((l16 & 0xffu16).to_u8()); z.push(((l16 >> 8u16) & 0xffu16).to_u8())
+        z.push((nl16 & 0xffu16).to_u8()); z.push(((nl16 >> 8u16) & 0xffu16).to_u8())
+        for i in 0u64..take { z.push(raw[pos + i]) }
+        pos += take
+    }
+    ot_u32(mut z, test_adler32(raw))
+    z
+}
+
+priv fn test_png_chunk(mut out: Vec<u8>, tag: str, data: [u8]) {
+    ot_u32(mut out, data.len().to_u32())
+    let body = Vec.with_capacity<u8>(4u64 + data.len())
+    tsh_put_tag(mut body, tag)
+    push_slice_u8(mut body, data)
+    push_slice_u8(mut out, body.view_of())
+    ot_u32(mut out, test_crc32(body.view_of()))
+}
+
+priv fn test_paeth(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i32(); let bi = b.to_i32(); let ci = c.to_i32()
+    let p = ai + bi - ci
+    let pa = if p >= ai { p - ai } else { ai - p }
+    let pb = if p >= bi { p - bi } else { bi - p }
+    let pc = if p >= ci { p - ci } else { ci - p }
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+/// Encodes a valid PNG file supporting color types 2 (RGB), 3 (Indexed), 6 (RGBA),
+/// scanline filters 0..4 (0=None, 1=Sub, 2=Up, 3=Avg, 4=Paeth), and optional Adam7 interlace.
+priv fn make_test_png(
+    w: u32,
+    h: u32,
+    color_type: u8,
+    filter_mode: u8,
+    interlace: u8,
+    raw_rows: [u8],
+    bpp: u64,
+    plte: [u8],
+    trns: [u8],
+) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    for i in 0u64..8u64 { out.push(sig[i]) }
+
+    let ihdr = Vec.new<u8>()
+    ot_u32(mut ihdr, w); ot_u32(mut ihdr, h)
+    ihdr.push(8u8) // bit depth 8
+    ihdr.push(color_type)
+    ihdr.push(0u8); ihdr.push(0u8); ihdr.push(interlace)
+    test_png_chunk(mut out, "IHDR", ihdr.view_of())
+
+    if plte.len() > 0u64 { test_png_chunk(mut out, "PLTE", plte) }
+    if trns.len() > 0u64 { test_png_chunk(mut out, "tRNS", trns) }
+
+    let scan = Vec.new<u8>()
+    if interlace == 0u8 {
+        let stride = w.to_u64() * bpp
+        for y in 0u64..h.to_u64() {
+            let f = if filter_mode == 255u8 { (y % 5u64).to_u8() } else { filter_mode }
+            scan.push(f)
+            let row_off = y * stride
+            for x in 0u64..stride {
+                let cur = raw_rows[row_off + x]
+                let a = if x >= bpp { raw_rows[row_off + x - bpp] } else { 0u8 }
+                let b = if y > 0u64 { raw_rows[(y - 1u64) * stride + x] } else { 0u8 }
+                let c = if x >= bpp && y > 0u64 { raw_rows[(y - 1u64) * stride + x - bpp] } else { 0u8 }
+                let enc: u8 = if f == 0u8 { cur }
+                    else if f == 1u8 { ((cur.to_i32() - a.to_i32()) & 0xffi32).to_u8() }
+                    else if f == 2u8 { ((cur.to_i32() - b.to_i32()) & 0xffi32).to_u8() }
+                    else if f == 3u8 { ((cur.to_i32() - ((a.to_i32() + b.to_i32()) / 2i32)) & 0xffi32).to_u8() }
+                    else { ((cur.to_i32() - test_paeth(a, b, c).to_i32()) & 0xffi32).to_u8() }
+                scan.push(enc)
+            }
+        }
+    } else {
+        // Adam7 interlace (7 passes)
+        let x0s: [u64; 7] = [0u64, 4u64, 0u64, 2u64, 0u64, 1u64, 0u64]
+        let y0s: [u64; 7] = [0u64, 0u64, 4u64, 0u64, 2u64, 0u64, 1u64]
+        let dxs: [u64; 7] = [8u64, 8u64, 4u64, 4u64, 2u64, 2u64, 1u64]
+        let dys: [u64; 7] = [8u64, 8u64, 8u64, 4u64, 4u64, 2u64, 2u64]
+        let stride = w.to_u64() * bpp
+        for p in 0u64..7u64 {
+            let y = y0s[p]
+            while y < h.to_u64() {
+                if x0s[p] < w.to_u64() {
+                    scan.push(0u8)
+                    let x = x0s[p]
+                    while x < w.to_u64() {
+                        for k in 0u64..bpp { scan.push(raw_rows[y * stride + x * bpp + k]) }
+                        x += dxs[p]
+                    }
+                }
+                y += dys[p]
+            }
+        }
+    }
+
+    let z = test_zlib_store(scan.view_of())
+    test_png_chunk(mut out, "IDAT", z.view_of())
+    test_png_chunk(mut out, "IEND", Vec.new<u8>().view_of())
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 1. Real OpenType Arabic Complex Shaping (Contextual Joining, Lam-Alef, Marks, BiDi)
+// ---------------------------------------------------------------------------
+
+test "shaping_arabic_joining_lam_alef_marks_and_bidi" {
+    // Glyph table:
+    //  0: .notdef
+    //  1: space
+    //  2: Beh isol (U+0628)    3: Beh init    4: Beh medi    5: Beh fina
+    //  6: Lam isol (U+0644)    7: Lam init    8: Lam medi    9: Lam fina
+    // 10: Alef isol (U+0627)  11: Alef fina
+    // 12: Lam-Alef isol lig   13: Lam-Alef fina lig
+    // 14: Fatha mark (U+064E)
+    // 15: 'H'  16: 'i'  17: '('  18: ')'  19: '1'  20: '2'
+    let n_glyphs: u16 = 21u16
+    let glyphs = Vec.new<Vec<u8>>()
+    let advs = Vec.new<u16>()
+    for g in 0u16..n_glyphs {
+        if g == 1u16 {
+            glyphs.push(Vec.new<u8>()); advs.push(280u16)
+        } else if g == 14u16 {
+            glyphs.push(ot_rect_glyph(20i16, 620i16, 140i16, 680i16)); advs.push(0u16)
+        } else {
+            glyphs.push(ot_rect_glyph(60i16, 0i16, 540i16, 600i16)); advs.push(600u16)
+        }
+    }
+    let (glyf, loca) = ot_make_glyf_loca(glyphs.view_of())
+    let cmap = ot_make_cmap([
+        (0x0020u32, 1u16), (0x0028u32, 17u16), (0x0029u32, 18u16),
+        (0x0031u32, 19u16), (0x0032u32, 20u16),
+        (0x0048u32, 15u16), (0x0069u32, 16u16),
+        (0x0627u32, 10u16), (0x0628u32, 2u16), (0x0644u32, 6u16), (0x064eu32, 14u16),
+    ], [])
+
+    // GDEF: mark class 3 on gid 14 (Fatha), base class 1 on others, ligature class 2 on 12..13
+    let gdef = ot_make_gdef(2u16, [
+        1u16, 1u16, 1u16, 1u16, // 2..5 Beh
+        1u16, 1u16, 1u16, 1u16, // 6..9 Lam
+        1u16, 1u16,             // 10..11 Alef
+        2u16, 2u16,             // 12..13 Lam-Alef ligatures
+        3u16,                   // 14 Fatha mark
+    ])
+
+    // GSUB lookups for Arabic:
+    //  0: init -> Beh(2->3), Lam(6->7)
+    //  1: medi -> Beh(2->4), Lam(6->8)
+    //  2: fina -> Beh(2->5), Lam(6->9), Alef(10->11)
+    //  3: rlig (IGNORE_MARKS=0x0008): Lam_init(7)+Alef_fina(11) -> 12 (Lam-Alef isol)
+    //  4: rlig (IGNORE_MARKS=0x0008): Lam_medi(8)+Alef_fina(11) -> 13 (Lam-Alef fina)
+    let lk_init = ot_gsub_single2([2u16, 6u16], [3u16, 7u16])
+    let lk_medi = ot_gsub_single2([2u16, 6u16], [4u16, 8u16])
+    let lk_fina = ot_gsub_single2([2u16, 6u16, 10u16], [5u16, 9u16, 11u16])
+    let c11 = Vec.new<u16>(); c11.push(11u16)
+    let lig_a = Vec.new<(Vec<u16>, u16)>(); lig_a.push((move c11, 12u16))
+    let lk_la_isol = ot_gsub_lig1(7u16, lig_a.view_of())
+    let c11b = Vec.new<u16>(); c11b.push(11u16)
+    let lig_b = Vec.new<(Vec<u16>, u16)>(); lig_b.push((move c11b, 13u16))
+    let lk_la_fina = ot_gsub_lig1(8u16, lig_b.view_of())
+
+    let gsub_lookups = Vec.new<(u16, u16, Vec<u8>)>()
+    gsub_lookups.push((1u16, 0u16, move lk_init))
+    gsub_lookups.push((1u16, 0u16, move lk_medi))
+    gsub_lookups.push((1u16, 0u16, move lk_fina))
+    gsub_lookups.push((4u16, 0x0008u16, move lk_la_isol))
+    gsub_lookups.push((4u16, 0x0008u16, move lk_la_fina))
+    let gsub = ot_make_layout_table("arab", [
+        ("fina", 2u16), ("init", 0u16), ("medi", 1u16), ("rlig", 3u16), ("rlig", 4u16),
+    ], gsub_lookups.view_of())
+
+    // GPOS: mark attachment placing Fatha(14, anchor 80,620) onto Beh_init(3, anchor 300,720)
+    let lk_mark = ot_gpos_mark_base([(14u16, 80i16, 620i16)], [(3u16, 300i16, 720i16)])
+    let gpos_lookups = Vec.new<(u16, u16, Vec<u8>)>()
+    gpos_lookups.push((4u16, 0u16, move lk_mark))
+    let gpos = ot_make_layout_table("arab", [("mark", 0u16)], gpos_lookups.view_of())
+
+    let tbls = Vec.new<(str, Vec<u8>)>()
+    tbls.push(("GDEF", move gdef))
+    tbls.push(("GPOS", move gpos))
+    tbls.push(("GSUB", move gsub))
+    tbls.push(("OS/2", ot_make_os2(400u16, 800i16, -200i16, 0i16)))
+    tbls.push(("cmap", move cmap))
+    tbls.push(("glyf", move glyf))
+    tbls.push(("head", ot_make_head(1000u16, true)))
+    tbls.push(("hhea", ot_make_hhea(800i16, -200i16, 0i16, n_glyphs)))
+    tbls.push(("hmtx", ot_make_hmtx(advs.view_of())))
+    tbls.push(("loca", move loca))
+    tbls.push(("maxp", ot_make_maxp(n_glyphs, false)))
+    tbls.push(("name", ot_make_name("SynthArabic")))
+    let font_bytes = ot_assemble_sfnt(0x00010000u32, move tbls)
+
+    let fonts = Fonts.empty()
+    fonts.add("arab", move font_bytes)?
+    let st = TextStyle.default()
+    st.family = "arab"
+    st.size = 20.0f32
+    st.line = 26.0f32
+    st.rtl = true
+    st.wrap = false
+
+    // A) Mandatory Lam-Alef ("لا" = U+0644 U+0627): collapses 2 chars into 1 ligature gid 12!
+    let p_la = fonts.paragraph("لا", st, 400.0f32)
+    assert p_la.lines.len() == 1u64
+    assert p_la.lines[0u64].glyphs.len() == 1u64
+    assert p_la.lines[0u64].glyphs[0u64].index == 12u16
+
+    // B) Contextual joining across transparent harakat mark + final Lam-Alef:
+    // "بَلا" = Beh(U+0628) + Fatha(U+064E) + Lam(U+0644) + Alef(U+0627)
+    // Logical: Beh_init(3) + Fatha(14) + Lam_medi(8)+Alef_fina(11) -> lig 13!
+    // Visual RTL order (left-to-right on screen): [LamAlef_fina(13), Fatha(14), Beh_init(3)]
+    let p_bala = fonts.paragraph("بَلا", st, 400.0f32)
+    let gs = p_bala.lines[0u64].glyphs
+    assert gs.len() == 3u64
+    assert gs[0u64].index == 13u16
+    assert gs[1u64].index == 14u16
+    assert gs[2u64].index == 3u16
+    // Verify GPOS mark anchor applied to Fatha (y offset moved up by (720-620)/1000 * 20 = +2.0px, so pos[1] = baseline - 2.0)
+    assert gs[1u64].pos[1u64] < gs[2u64].pos[1u64] - 1.5f32
+
+    // C) Contextual Beh+Beh+Beh ("ببب") -> visual RTL [Beh_fina(5), Beh_medi(4), Beh_init(3)]
+    let p_bbb = fonts.paragraph("ببب", st, 400.0f32)
+    assert p_bbb.lines[0u64].glyphs.len() == 3u64
+    assert p_bbb.lines[0u64].glyphs[0u64].index == 5u16
+    assert p_bbb.lines[0u64].glyphs[1u64].index == 4u16
+    assert p_bbb.lines[0u64].glyphs[2u64].index == 3u16
+
+    // D) BiDi mixed LTR/RTL + digits + bracket mirroring: "(بب) Hi 12"
+    let p_bidi = fonts.paragraph("(بب) Hi 12", st, 400.0f32)
+    assert p_bidi.lines.len() == 1u64
+    let bg = p_bidi.lines[0u64].glyphs
+    // In RTL base direction, numbers "12" stay LTR ("1" left of "2") and "(" mirrors to ")"!
+    let x_1 = -1.0f32
+    let x_2 = -1.0f32
+    let has_mirrored_close = false
+    for i in 0u64..bg.len() {
+        if bg[i].index == 19u16 { x_1 = bg[i].pos[0u64] }
+        if bg[i].index == 20u16 { x_2 = bg[i].pos[0u64] }
+        if bg[i].index == 18u16 { has_mirrored_close = true }
+    }
+    assert x_1 >= 0.0f32 && x_2 > x_1
+    assert has_mirrored_close
+}
+
+// ---------------------------------------------------------------------------
+// 2. Real OpenType Devanagari/Hindi (`dev2`) Shaping + OpenType `CFF ` Outlines
+// ---------------------------------------------------------------------------
+
+test "shaping_devanagari_reph_half_conjunct_matra_and_cff_outlines" {
+    // Glyph table (OpenType CFF v1 outlines!):
+    //  0: .notdef
+    //  1: ध Dha (U+0927)   2: र Ra (U+0930)     3: ् Virama (U+094D)  4: म Ma (U+092E)
+    //  5: ह Ha (U+0939)    6: ि MatraI (U+093F) 7: न Na (U+0928)      8: द Da (U+0926)
+    //  9: ी MatraII (U+0940)
+    // 10: Reph glyph (rphf: Ra+Virama -> 10)
+    // 11: Na_half (half: Na+Virama -> 11)
+    // 12: Nda conjunct (cjct: Na_half+Da -> 12)
+    // 13: ं Anusvara mark (U+0902)
+    let n_glyphs: u16 = 14u16
+    let charstrings = Vec.new<Vec<u8>>()
+    let advs = Vec.new<u16>()
+    for g in 0u16..n_glyphs {
+        charstrings.push(cff_cubic_shape_cs())
+        if g == 10u16 || g == 13u16 { advs.push(0u16) } else { advs.push(620u16) }
+    }
+    let cff_tbl = ot_make_cff_v1(move charstrings)
+    let cmap = ot_make_cmap([
+        (0x0902u32, 13u16), (0x0926u32, 8u16), (0x0927u32, 1u16),
+        (0x0928u32, 7u16), (0x092eu32, 4u16), (0x0930u32, 2u16),
+        (0x0939u32, 5u16), (0x093fu32, 6u16), (0x0940u32, 9u16), (0x094du32, 3u16),
+    ], [])
+    let gdef = ot_make_gdef(1u16, [
+        1u16, 1u16, 3u16, 1u16, 1u16, 3u16, 1u16, 1u16, 3u16, 3u16, 1u16, 2u16, 3u16,
+    ])
+
+    // GSUB lookups for `dev2`:
+    // 0: rphf: Ra(2)+Virama(3) -> Reph(10)
+    // 1: half: Na(7)+Virama(3) -> Na_half(11)
+    // 2: cjct: Na_half(11)+Da(8) -> Nda(12)
+    let c3 = Vec.new<u16>(); c3.push(3u16)
+    let l_rphf = Vec.new<(Vec<u16>, u16)>(); l_rphf.push((move c3, 10u16))
+    let lk_rphf = ot_gsub_lig1(2u16, l_rphf.view_of())
+
+    let c3b = Vec.new<u16>(); c3b.push(3u16)
+    let l_half = Vec.new<(Vec<u16>, u16)>(); l_half.push((move c3b, 11u16))
+    let lk_half = ot_gsub_lig1(7u16, l_half.view_of())
+
+    let c8 = Vec.new<u16>(); c8.push(8u16)
+    let l_cjct = Vec.new<(Vec<u16>, u16)>(); l_cjct.push((move c8, 12u16))
+    let lk_cjct = ot_gsub_lig1(11u16, l_cjct.view_of())
+
+    let gsub_lks = Vec.new<(u16, u16, Vec<u8>)>()
+    gsub_lks.push((4u16, 0u16, move lk_rphf))
+    gsub_lks.push((4u16, 0u16, move lk_half))
+    gsub_lks.push((4u16, 0u16, move lk_cjct))
+    let gsub = ot_make_layout_table("dev2", [
+        ("cjct", 2u16), ("half", 1u16), ("rphf", 0u16),
+    ], gsub_lks.view_of())
+
+    // GPOS: `abvm` places Anusvara(13) above Ha(5)
+    let lk_abvm = ot_gpos_mark_base([(13u16, 100i16, 650i16)], [(5u16, 350i16, 750i16)])
+    let gpos_lks = Vec.new<(u16, u16, Vec<u8>)>()
+    gpos_lks.push((4u16, 0u16, move lk_abvm))
+    let gpos = ot_make_layout_table("dev2", [("abvm", 0u16)], gpos_lks.view_of())
+
+    let tbls = Vec.new<(str, Vec<u8>)>()
+    tbls.push(("CFF ", move cff_tbl))
+    tbls.push(("GDEF", move gdef))
+    tbls.push(("GPOS", move gpos))
+    tbls.push(("GSUB", move gsub))
+    tbls.push(("OS/2", ot_make_os2(500u16, 800i16, -200i16, 0i16)))
+    tbls.push(("cmap", move cmap))
+    tbls.push(("head", ot_make_head(1000u16, true)))
+    tbls.push(("hhea", ot_make_hhea(800i16, -200i16, 0i16, n_glyphs)))
+    tbls.push(("hmtx", ot_make_hmtx(advs.view_of())))
+    tbls.push(("maxp", ot_make_maxp(n_glyphs, true)))
+    tbls.push(("name", ot_make_name("SynthDevaCFF")))
+    // SFNT version 'OTTO' (0x4F54544F) for OpenType CFF
+    let otf_bytes = ot_assemble_sfnt(0x4f54544fu32, move tbls)
+
+    // Verify OpenType CFF cubic outline rasterization directly!
+    let outlines = Outlines.new(otf_bytes.view_of().to_vec(), "deva")?
+    assert outlines.info.family_name(otf_bytes.view_of()) == .Some("SynthDevaCFF")
+    assert outlines.info.weight_class == 500u16
+    let (cm, cbmp) = outlines.mask(5u16, 24.0f32)
+    assert cm.width >= 10u64 && cm.height >= 10u64
+    let nonzero: u64 = 0u64
+    for i in 0u64..cbmp.len() { if cbmp[i] > 0u8 { nonzero += 1u64 } }
+    assert nonzero > 50u64
+
+    let fonts = Fonts.empty()
+    fonts.add("deva", move otf_bytes)?
+    let st = TextStyle.default()
+    st.family = "deva"
+    st.size = 20.0f32
+    st.line = 26.0f32
+    st.wrap = false
+
+    // A) "धर्म" (Dha + Ra + Virama + Ma): Ra+Virama -> Reph(10) AND reordered AFTER Ma(4)!
+    let p_dharma = fonts.paragraph("धर्म", st, 400.0f32)
+    let dg = p_dharma.lines[0u64].glyphs
+    assert dg.len() == 3u64
+    assert dg[0u64].index == 1u16  // ध
+    assert dg[1u64].index == 4u16  // म
+    assert dg[2u64].index == 10u16 // Reph reordered after base Ma!
+
+    // B) "हिन्दी" (Ha + MatraI + Na + Virama + Da + MatraII):
+    // MatraI(6) reordered BEFORE Ha(5), Na+Virama -> Na_half(11), Na_half+Da -> Nda(12), then MatraII(9)!
+    let p_hindi = fonts.paragraph("हिन्दी", st, 400.0f32)
+    let hg = p_hindi.lines[0u64].glyphs
+    assert hg.len() == 4u64
+    assert hg[0u64].index == 6u16  // ि reordered BEFORE ह!
+    assert hg[1u64].index == 5u16  // ह
+    assert hg[2u64].index == 12u16 // न्द conjunct!
+    assert hg[3u64].index == 9u16  // ी
+
+    // C) "हं" (Ha + Anusvara): GPOS `abvm` raises mark above baseline!
+    let p_mark = fonts.paragraph("हं", st, 400.0f32)
+    let mg = p_mark.lines[0u64].glyphs
+    assert mg.len() == 2u64
+    assert mg[0u64].index == 5u16
+    assert mg[1u64].index == 13u16
+    assert mg[1u64].pos[1u64] < mg[0u64].pos[1u64] - 1.5f32
+}
+
+// ---------------------------------------------------------------------------
+// 3. Latin OpenType (`liga`, GPOS `PairPos` kerning, `MarkBase`, `cmap` UVS, `TTC`)
+// ---------------------------------------------------------------------------
+
+test "shaping_latin_ligatures_gpos_kerning_uvs_and_ttc_collection" {
+    // Glyphs: 0=.notdef, 1='A', 2='V', 3='f', 4='i', 5='l', 6=fi_lig, 7=ffi_lig,
+    //         8='e', 9=combining_acute(U+0301), 10=star_text(U+2605), 11=star_emoji(U+2605+FE0F)
+    let n_glyphs: u16 = 12u16
+    let glyphs = Vec.new<Vec<u8>>()
+    let advs = Vec.new<u16>()
+    for g in 0u16..n_glyphs {
+        glyphs.push(ot_rect_glyph(50i16, 0i16, 550i16, 700i16))
+        advs.push(if g == 9u16 { 0u16 } else { 600u16 })
+    }
+    let (glyf, loca) = ot_make_glyf_loca(glyphs.view_of())
+    let cmap = ot_make_cmap(
+        [(65u32, 1u16), (86u32, 2u16), (101u32, 8u16), (102u32, 3u16), (105u32, 4u16), (108u32, 5u16), (0x0301u32, 9u16), (0x2605u32, 10u16)],
+        [(0xfe0fu32, 0x2605u32, 11u16)],
+    )
+    let gdef = ot_make_gdef(1u16, [1u16, 1u16, 1u16, 1u16, 1u16, 2u16, 2u16, 1u16, 3u16, 1u16, 1u16])
+
+    // GSUB `liga`: f+f+i -> 7 (listed before f+i -> 6 so longest match wins!)
+    let c_fi = Vec.new<u16>(); c_fi.push(3u16); c_fi.push(4u16)
+    let c_i = Vec.new<u16>(); c_i.push(4u16)
+    let ligs = Vec.new<(Vec<u16>, u16)>()
+    ligs.push((move c_fi, 7u16))
+    ligs.push((move c_i, 6u16))
+    let lk_liga = ot_gsub_lig1(3u16, ligs.view_of())
+    let gsub_lks = Vec.new<(u16, u16, Vec<u8>)>()
+    gsub_lks.push((4u16, 0u16, move lk_liga))
+    let gsub = ot_make_layout_table("latn", [("liga", 0u16)], gsub_lks.view_of())
+
+    // GPOS: `kern` PairPos(A+V -> -150) + `mark` MarkBase(acute on 'e')
+    let lk_kern = ot_gpos_pair1(1u16, [(2u16, -150i16)])
+    let lk_mark = ot_gpos_mark_base([(9u16, 100i16, 500i16)], [(8u16, 300i16, 650i16)])
+    let gpos_lks = Vec.new<(u16, u16, Vec<u8>)>()
+    gpos_lks.push((2u16, 0u16, move lk_kern))
+    gpos_lks.push((4u16, 0u16, move lk_mark))
+    let gpos = ot_make_layout_table("latn", [("kern", 0u16), ("mark", 1u16)], gpos_lks.view_of())
+
+    let make_face = |family: str, weight: u16| -> Vec<u8> {
+        let tbls = Vec.new<(str, Vec<u8>)>()
+        tbls.push(("GDEF", gdef.view_of().to_vec()))
+        tbls.push(("GPOS", gpos.view_of().to_vec()))
+        tbls.push(("GSUB", gsub.view_of().to_vec()))
+        tbls.push(("OS/2", ot_make_os2(weight, 800i16, -200i16, 0i16)))
+        tbls.push(("cmap", cmap.view_of().to_vec()))
+        tbls.push(("glyf", glyf.view_of().to_vec()))
+        tbls.push(("head", ot_make_head(1000u16, true)))
+        tbls.push(("hhea", ot_make_hhea(800i16, -200i16, 0i16, n_glyphs)))
+        tbls.push(("hmtx", ot_make_hmtx(advs.view_of())))
+        tbls.push(("loca", loca.view_of().to_vec()))
+        tbls.push(("maxp", ot_make_maxp(n_glyphs, false)))
+        tbls.push(("name", ot_make_name(family)))
+        ot_assemble_sfnt(0x00010000u32, move tbls)
+    }
+
+    let face0 = make_face("SynthRegular", 400u16)
+    let face1 = make_face("SynthBold", 700u16)
+
+    // Assemble a real TrueType Collection ('ttcf') containing both faces (adjusting absolute table offsets!)
+    let ttc = Vec.new<u8>()
+    tsh_put_tag(mut ttc, "ttcf")
+    ot_u32(mut ttc, 0x00010000u32) // v1.0
+    ot_u32(mut ttc, 2u32)          // numFonts = 2
+    let f0_off: u32 = 20u32
+    let f1_off: u32 = f0_off + ((face0.len().to_u32() + 3u32) & 0xffff_fffcu32)
+    ot_u32(mut ttc, f0_off)
+    ot_u32(mut ttc, f1_off)
+    // Patch SFNT table offsets inside face0 and face1 to be file-relative inside the TTC
+    let patch_offsets = |mut f: Vec<u8>, delta: u32| {
+        let nt = read_u16_be(f.view_of(), 4u64).to_u64()
+        for k in 0u64..nt {
+            let p = 12u64 + k * 16u64 + 8u64
+            let orig = read_u32_be(f.view_of(), p) + delta
+            f[p] = ((orig >> 24u32) & 0xffu32).to_u8()
+            f[p + 1u64] = ((orig >> 16u32) & 0xffu32).to_u8()
+            f[p + 2u64] = ((orig >> 8u32) & 0xffu32).to_u8()
+            f[p + 3u64] = (orig & 0xffu32).to_u8()
+        }
+    }
+    patch_offsets(mut face0, f0_off)
+    patch_offsets(mut face1, f1_off)
+    push_slice_u8(mut ttc, face0.view_of())
+    while (ttc.len() % 4u64) != 0u64 { ttc.push(0u8) }
+    push_slice_u8(mut ttc, face1.view_of())
+
+    // Verify TTC collection parsing & both faces
+    assert SfntInfo.collection_count(ttc.view_of()) == 2u32
+    let o0 = Outlines.new_face(ttc.view_of().to_vec(), "ttc0", 0u32)?
+    let o1 = Outlines.new_face(ttc.view_of().to_vec(), "ttc1", 1u32)?
+    assert o0.info.family_name(ttc.view_of()) == .Some("SynthRegular") && o0.info.weight_class == 400u16
+    assert o1.info.family_name(ttc.view_of()) == .Some("SynthBold") && o1.info.weight_class == 700u16
+    // Verify cmap Format 14 UVS lookup
+    assert o0.info.glyph_index_variation(ttc.view_of(), 0x2605u32, 0xfe0fu32) == .Some(11u16)
+    assert o0.info.glyph_index_variation(ttc.view_of(), 0x2605u32, 0xfe00u32) == .None
+
+    let fonts = Fonts.empty()
+    fonts.add_face("reg", ttc.view_of().to_vec(), 0u32)?
+    fonts.add_face("bold", move ttc, 1u32)?
+    let st = TextStyle.default()
+    st.family = "reg"
+    st.size = 20.0f32
+    st.line = 26.0f32
+    st.wrap = false
+
+    // Ligatures: "ffi" -> 1 glyph (7), "fi" -> 1 glyph (6)
+    let p_ffi = fonts.paragraph("ffi", st, 400.0f32)
+    assert p_ffi.lines[0u64].glyphs.len() == 1u64 && p_ffi.lines[0u64].glyphs[0u64].index == 7u16
+    let p_fi = fonts.paragraph("fi", st, 400.0f32)
+    assert p_fi.lines[0u64].glyphs.len() == 1u64 && p_fi.lines[0u64].glyphs[0u64].index == 6u16
+
+    // GPOS PairPos kerning: "AV" has -150 units (-3.0px at 20px) vs "VA" unkerned
+    let p_av = fonts.paragraph("AV", st, 400.0f32)
+    let p_va = fonts.paragraph("VA", st, 400.0f32)
+    assert approx(p_va.size[0u64] - p_av.size[0u64], 3.0f32, 0.05f32)
+
+    // GPOS MarkBase: "e\u{0301}" shifts combining acute vertically above 'e'
+    let p_e = fonts.paragraph("e\u{0301}", st, 400.0f32)
+    assert p_e.lines[0u64].glyphs.len() == 2u64
+    assert p_e.lines[0u64].glyphs[1u64].pos[1u64] < p_e.lines[0u64].glyphs[0u64].pos[1u64] - 2.0f32
+}
+
+// ---------------------------------------------------------------------------
+// 4. Color Emoji: `COLR` v0 & v1 + `CPAL` + `CBDT`/`CBLC` + `sbix` + `Atlas`
+// ---------------------------------------------------------------------------
+
+test "color_emoji_colr_v0_v1_cpal_cbdt_sbix_and_atlas_draws" {
+    // --- Part A: COLR v0 + COLR v1 + CPAL vector color emoji ---
+    // Glyphs: 0=.notdef, 1=emoji_v0(U+1F600), 2=emoji_v1(U+1F601), 3=face_bg, 4=eyes
+    let n_glyphs: u16 = 5u16
+    let glyphs = Vec.new<Vec<u8>>()
+    let advs = Vec.new<u16>()
+    glyphs.push(ot_rect_glyph(0i16, 0i16, 500i16, 500i16)); advs.push(1000u16)
+    glyphs.push(ot_rect_glyph(100i16, 100i16, 900i16, 900i16)); advs.push(1000u16)
+    glyphs.push(ot_rect_glyph(100i16, 100i16, 900i16, 900i16)); advs.push(1000u16)
+    glyphs.push(ot_rect_glyph(100i16, 100i16, 900i16, 900i16)); advs.push(1000u16) // yellow face
+    glyphs.push(ot_rect_glyph(300i16, 500i16, 700i16, 700i16)); advs.push(1000u16) // red/dark eyes
+    let (glyf, loca) = ot_make_glyf_loca(glyphs.view_of())
+    let cmap = ot_make_cmap([(0x1f600u32, 1u16), (0x1f601u32, 2u16)], [])
+
+    // CPAL v0: 1 palette, 2 entries: [0]=Yellow(BGRA: 0,255,255,255), [1]=Blue(BGRA: 255,0,0,255)
+    let cpal = Vec.new<u8>()
+    ot_u16(mut cpal, 0u16); ot_u16(mut cpal, 2u16); ot_u16(mut cpal, 1u16); ot_u16(mut cpal, 2u16)
+    ot_u32(mut cpal, 14u32) // colorRecordsArrayOffset = 12 + 2
+    ot_u16(mut cpal, 0u16)  // colorRecordIndices[0] = 0
+    // Entry 0: BGRA = (0, 255, 255, 255) -> RGBA = (1, 1, 0, 1) Yellow
+    cpal.push(0u8); cpal.push(255u8); cpal.push(255u8); cpal.push(255u8)
+    // Entry 1: BGRA = (255, 0, 0, 255) -> RGBA = (0, 0, 1, 1) Blue
+    cpal.push(255u8); cpal.push(0u8); cpal.push(0u8); cpal.push(255u8)
+
+    // COLR v1 table containing BOTH v0 (for gid 1) and v1 PaintColrLayers (for gid 2)!
+    // Header (34 bytes for v1):
+    //   0: version=1 (2), 2: numBaseGlyphRecords=1 (2), 4: baseGlyphRecordsOff=34 (4),
+    //   8: layerRecordsOff=40 (4), 12: numLayerRecords=2 (2),
+    //  14: baseGlyphListOff=48 (4), 18: layerListOff=68 (4), 22: clipListOff=0 (4),
+    //  26: varIdxMapOff=0 (4), 30: itemVarStoreOff=0 (4)
+    let colr = Vec.new<u8>()
+    ot_u16(mut colr, 1u16)
+    ot_u16(mut colr, 1u16)
+    ot_u32(mut colr, 34u32)
+    ot_u32(mut colr, 40u32)
+    ot_u16(mut colr, 2u16)
+    ot_u32(mut colr, 48u32) // baseGlyphListOff
+    ot_u32(mut colr, 68u32) // layerListOff
+    ot_u32(mut colr, 0u32); ot_u32(mut colr, 0u32); ot_u32(mut colr, 0u32)
+    // v0 BaseGlyphRecord at 34 (6 bytes): gid=1, firstLayer=0, numLayers=2
+    ot_u16(mut colr, 1u16); ot_u16(mut colr, 0u16); ot_u16(mut colr, 2u16)
+    // v0 LayerRecords at 40 (8 bytes): (gid=3, pal=0), (gid=4, pal=1)
+    ot_u16(mut colr, 3u16); ot_u16(mut colr, 0u16)
+    ot_u16(mut colr, 4u16); ot_u16(mut colr, 1u16)
+    // v1 BaseGlyphList at 48 (20 bytes):
+    //   numBaseGlyphPaintRecords=1 (4), record: gid=2 (2), paintOff=10 (4) -> PaintColrLayers at 58:
+    //   fmt=1 (1), numLayers=2 (1), firstLayerIndex=0 (4) + 4 pad bytes -> reaches 68
+    ot_u32(mut colr, 1u32)
+    ot_u16(mut colr, 2u16); ot_u32(mut colr, 10u32)
+    colr.push(1u8); colr.push(2u8); ot_u32(mut colr, 0u32)
+    ot_u32(mut colr, 0u32) // pad to offset 68
+    // v1 LayerList at 68:
+    //   layerCount=2 (4), paintOff[0]=12 (4) -> at 80, paintOff[1]=23 (4) -> at 91
+    ot_u32(mut colr, 2u32); ot_u32(mut colr, 12u32); ot_u32(mut colr, 23u32)
+    // Layer 0 at 80 (11 bytes): PaintGlyph(fmt=10, paintOff=6, gid=3) + PaintSolid(fmt=2, pal=0, alpha=0x4000)
+    colr.push(10u8); ot_u24(mut colr, 6u32); ot_u16(mut colr, 3u16)
+    colr.push(2u8); ot_u16(mut colr, 0u16); ot_i16(mut colr, 0x4000i16)
+    // Layer 1 at 91 (11 bytes): PaintGlyph(fmt=10, paintOff=6, gid=4) + PaintSolid(fmt=2, pal=1, alpha=0x4000)
+    colr.push(10u8); ot_u24(mut colr, 6u32); ot_u16(mut colr, 4u16)
+    colr.push(2u8); ot_u16(mut colr, 1u16); ot_i16(mut colr, 0x4000i16)
+
+    let tbls = Vec.new<(str, Vec<u8>)>()
+    tbls.push(("COLR", move colr))
+    tbls.push(("CPAL", move cpal))
+    tbls.push(("cmap", move cmap))
+    tbls.push(("glyf", move glyf))
+    tbls.push(("head", ot_make_head(1000u16, true)))
+    tbls.push(("hhea", ot_make_hhea(800i16, -200i16, 0i16, n_glyphs)))
+    tbls.push(("hmtx", ot_make_hmtx(advs.view_of())))
+    tbls.push(("loca", move loca))
+    tbls.push(("maxp", ot_make_maxp(n_glyphs, false)))
+    let colr_font = ot_assemble_sfnt(0x00010000u32, move tbls)
+
+    let o_colr = Outlines.new(colr_font.view_of().to_vec(), "emoji")?
+    let l0 = o_colr.colr_layers(1u16)
+    let l1 = o_colr.colr_layers(2u16)
+    assert l0.len() == 2u64 && l1.len() == 2u64
+    assert l0[0u64].glyph_id == 3u16 && approx(l0[0u64].color[0u64], 1.0f32, 0.01f32) && approx(l0[0u64].color[2u64], 0.0f32, 0.01f32)
+    assert l1[1u64].glyph_id == 4u16 && approx(l1[1u64].color[2u64], 1.0f32, 0.01f32)
+
+    // Verify composited RGBA rasterization of COLR emoji produces both yellow & blue pixels!
+    let cbm = o_colr.rasterize_color(2u16, 24.0f32, [1.0f32; 4])
+    assert cbm is .Some(_)
+    let has_yellow = false
+    let has_blue = false
+    if cbm is .Some(bm) {
+        let p: u64 = 0u64
+        while p + 4u64 <= bm.rgba.len() {
+            if bm.rgba[p] > 200u8 && bm.rgba[p + 1u64] > 200u8 && bm.rgba[p + 2u64] < 40u8 && bm.rgba[p + 3u64] > 200u8 { has_yellow = true }
+            if bm.rgba[p] < 40u8 && bm.rgba[p + 1u64] < 40u8 && bm.rgba[p + 2u64] > 200u8 && bm.rgba[p + 3u64] > 200u8 { has_blue = true }
+            p += 4u64
+        }
+    }
+    assert has_yellow && has_blue
+
+    // Verify Atlas emits distinct CPAL-colored UiDraw glyph quads for COLR emoji on ui.wgsl!
+    let pkg = Package.empty()
+    pkg.sheet = Sheet.parse("#e{font-size:24px;color:#ffffff}")?
+    pkg.add_font("system", move colr_font)?
+    let surf = Surface.new(move pkg)
+    let roots = Vec.new<Piece>()
+    roots.push(Piece.element("text", j_obj_kv([("id", j_str("e"))]), "😀😁", Vec.new<Piece>()))
+    surf.update_pieces(move roots, Viewport.default(), 0.0f32, .None)?
+    let atlas = Atlas.from_package(surf.package)?
+    atlas.prepare(surf)?
+    // 2 emoji * 2 COLR layers each = 4 colored glyph quads!
+    let yellow_quads: u64 = 0u64
+    let blue_quads: u64 = 0u64
+    for qi in 0u64..atlas.quads.len() {
+        let f = std.simd.f32x4.to_array(atlas.quads[qi].fill)
+        if f[0u64] > 0.9f32 && f[1u64] > 0.9f32 && f[2u64] < 0.1f32 { yellow_quads += 1u64 }
+        if f[0u64] < 0.1f32 && f[1u64] < 0.1f32 && f[2u64] > 0.9f32 { blue_quads += 1u64 }
+    }
+    assert yellow_quads == 2u64 && blue_quads == 2u64
+
+    // --- Part B: Apple `sbix` PNG bitmap color emoji + `CBDT`/`CBLC` fmt 17 PNG ---
+    let raw_green = Vec.with_capacity<u8>(16u64 * 16u64 * 4u64)
+    for _ in 0u64..(16u64 * 16u64) {
+        raw_green.push(32u8); raw_green.push(240u8); raw_green.push(64u8); raw_green.push(255u8)
+    }
+    let green_png = make_test_png(16u32, 16u32, 6u8, 0u8, 0u8, raw_green.view_of(), 4u64, [], [])
+
+    // Build Apple `sbix` table for 2 glyphs (gid 0 empty, gid 1 = green_png)
+    let sbix = Vec.new<u8>()
+    ot_u16(mut sbix, 1u16); ot_u16(mut sbix, 1u16) // version 1, flags 1
+    ot_u32(mut sbix, 1u32) // numStrikes = 1
+    ot_u32(mut sbix, 12u32) // strikeOffset[0] = 12
+    // Strike at 12: ppem=32 (2), ppi=72 (2), glyphDataOffsets[3] (12 bytes): [16, 16, 16+8+png.len]
+    ot_u16(mut sbix, 32u16); ot_u16(mut sbix, 72u16)
+    let g1_off: u32 = 16u32
+    let g2_off: u32 = 16u32 + 8u32 + green_png.len().to_u32()
+    ot_u32(mut sbix, g1_off); ot_u32(mut sbix, g1_off); ot_u32(mut sbix, g2_off)
+    // Glyph 1 header: originOffsetX=0, originOffsetY=0, graphicType="png "
+    ot_i16(mut sbix, 0i16); ot_i16(mut sbix, 0i16); tsh_put_tag(mut sbix, "png ")
+    push_slice_u8(mut sbix, green_png.view_of())
+
+    let sbix_glyphs = Vec.new<Vec<u8>>()
+    sbix_glyphs.push(Vec.new<u8>()); sbix_glyphs.push(Vec.new<u8>())
+    let (sg, sl) = ot_make_glyf_loca(sbix_glyphs.view_of())
+    let stbls = Vec.new<(str, Vec<u8>)>()
+    stbls.push(("cmap", ot_make_cmap([(0x1f680u32, 1u16)], [])))
+    stbls.push(("glyf", move sg))
+    stbls.push(("head", ot_make_head(1000u16, true)))
+    stbls.push(("hhea", ot_make_hhea(800i16, -200i16, 0i16, 2u16)))
+    stbls.push(("hmtx", ot_make_hmtx([1000u16, 1000u16])))
+    stbls.push(("loca", move sl))
+    stbls.push(("maxp", ot_make_maxp(2u16, false)))
+    stbls.push(("sbix", move sbix))
+    let sbix_font = ot_assemble_sfnt(0x00010000u32, move stbls)
+
+    // Verify sbix bitmap decoding & Atlas RGBA color_patches caching!
+    let o_sbix = Outlines.new(sbix_font.view_of().to_vec(), "sbix")?
+    assert o_sbix.is_color_glyph(1u16)
+    let sbm = o_sbix.rasterize_bitmap_color(1u16, 24.0f32)
+    assert sbm is .Some(_)
+    if sbm is .Some(bm) {
+        assert bm.metrics.width > 0u64 && bm.metrics.height > 0u64
+        assert bm.rgba[1u64] > 200u8 && bm.rgba[3u64] == 255u8
+    }
+    let spkg = Package.empty()
+    spkg.sheet = Sheet.parse("#r{font-size:24px}")?
+    spkg.add_font("system", move sbix_font)?
+    let ssurf = Surface.new(move spkg)
+    let sroots = Vec.new<Piece>()
+    sroots.push(Piece.element("text", j_obj_kv([("id", j_str("r"))]), "🚀", Vec.new<Piece>()))
+    ssurf.update_pieces(move sroots, Viewport.default(), 0.0f32, .None)?
+    let satlas = Atlas.from_package(ssurf.package)?
+    satlas.prepare(ssurf)?
+    assert satlas.color_glyph_count() == 1u64
+    assert satlas.color_page_count() == 1u64
+    assert satlas.color_patches.len() == 1u64
+
+    // Build Google `CBLC` + `CBDT` format 17 PNG bitmap strike for gid 1
+    let cbdt = Vec.new<u8>()
+    ot_u32(mut cbdt, 0x00030000u32) // version 3.0
+    // Glyph 1 format 17 at offset 4: SmallGlyphMetrics (5 bytes: h=16, w=16, bx=0, by=14, adv=16) + dataLen(4) + png
+    cbdt.push(16u8); cbdt.push(16u8); cbdt.push(0u8); cbdt.push(14u8); cbdt.push(16u8)
+    ot_u32(mut cbdt, green_png.len().to_u32())
+    push_slice_u8(mut cbdt, green_png.view_of())
+
+    let cblc = Vec.new<u8>()
+    ot_u32(mut cblc, 0x00030000u32) // version 3.0
+    ot_u32(mut cblc, 1u32)          // numSizes = 1
+    // BitmapSizeTable (48 bytes at offset 8):
+    //   0: indexSubTableArrayOffset = 56 (4)
+    //   4: indexTablesSize = 24 (4)
+    //   8: numberOfIndexSubTables = 1 (4)
+    //  12: colorRef = 0 (4)
+    //  16..39: hori + vert SbitLineMetrics (24 bytes)
+    //  40: startGlyphIndex=1 (2), 42: endGlyphIndex=1 (2), 44: ppemX=16 (1), 45: ppemY=16 (1), 46: bitDepth=32 (1), 47: flags=1 (1)
+    ot_u32(mut cblc, 56u32); ot_u32(mut cblc, 24u32); ot_u32(mut cblc, 1u32); ot_u32(mut cblc, 0u32)
+    for _ in 0u64..24u64 { cblc.push(0u8) }
+    ot_u16(mut cblc, 1u16); ot_u16(mut cblc, 1u16)
+    cblc.push(16u8); cblc.push(16u8); cblc.push(32u8); cblc.push(1u8)
+    // IndexSubTableArray at 56 (8 bytes): first=1, last=1, additionalOffset=8
+    ot_u16(mut cblc, 1u16); ot_u16(mut cblc, 1u16); ot_u32(mut cblc, 8u32)
+    // IndexSubTable format 1 at 64: indexFormat=1, imageFormat=17, imageDataOffset=4, sbitOffsets=[0, 9+png.len]
+    ot_u16(mut cblc, 1u16); ot_u16(mut cblc, 17u16); ot_u32(mut cblc, 4u32)
+    ot_u32(mut cblc, 0u32); ot_u32(mut cblc, 9u32 + green_png.len().to_u32())
+
+    let cg_list = Vec.new<Vec<u8>>()
+    cg_list.push(Vec.new<u8>()); cg_list.push(Vec.new<u8>())
+    let (cbg, cbl) = ot_make_glyf_loca(cg_list.view_of())
+    let ctbls = Vec.new<(str, Vec<u8>)>()
+    ctbls.push(("CBDT", move cbdt))
+    ctbls.push(("CBLC", move cblc))
+    ctbls.push(("cmap", ot_make_cmap([(0x1f30du32, 1u16)], [])))
+    ctbls.push(("glyf", move cbg))
+    ctbls.push(("head", ot_make_head(1000u16, true)))
+    ctbls.push(("hhea", ot_make_hhea(800i16, -200i16, 0i16, 2u16)))
+    ctbls.push(("hmtx", ot_make_hmtx([1000u16, 1000u16])))
+    ctbls.push(("loca", move cbl))
+    ctbls.push(("maxp", ot_make_maxp(2u16, false)))
+    let cbdt_font = ot_assemble_sfnt(0x00010000u32, move ctbls)
+    let o_cbdt = Outlines.new(move cbdt_font, "cbdt")?
+    assert o_cbdt.is_color_glyph(1u16)
+    let cbm2 = o_cbdt.rasterize_bitmap_color(1u16, 16.0f32)
+    assert cbm2 is .Some(_)
+    if cbm2 is .Some(bm) {
+        assert bm.metrics.width == 16u64 && bm.metrics.height == 16u64
+        assert bm.rgba[0u64] == 32u8 && bm.rgba[1u64] == 240u8 && bm.rgba[2u64] == 64u8 && bm.rgba[3u64] == 255u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Real Project PNG / SVG Image Decoders + `Package.from_project_assets` + `PUI0001`
+// ---------------------------------------------------------------------------
+
+test "project_images_png_svg_decoders_and_pui_full_roundtrip" {
+    // 1) RGBA8 PNG with all 5 scanline filters rotating per row (None, Sub, Up, Avg, Paeth)
+    let w: u32 = 10u32
+    let h: u32 = 10u32
+    let rgba = Vec.with_capacity<u8>(400u64)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            rgba.push(((x * 23u32 + y * 7u32) & 0xffu32).to_u8())
+            rgba.push(((y * 25u32) & 0xffu32).to_u8())
+            rgba.push(((x * 19u32) & 0xffu32).to_u8())
+            rgba.push(220u8)
+        }
+    }
+    let png_all_filters = make_test_png(w, h, 6u8, 255u8, 0u8, rgba.view_of(), 4u64, [], [])
+    let img_f = ImageAsset.from_png("filtered", png_all_filters.view_of())?
+    assert img_f.size[0u64] == w && img_f.size[1u64] == h
+    assert img_f.pixels.len() == 400u64
+    for i in 0u64..400u64 { assert img_f.pixels[i] == rgba[i] }
+
+    // 2) Adam7 interlaced RGB8 PNG
+    let rgb = Vec.with_capacity<u8>(300u64)
+    for i in 0u64..100u64 {
+        rgb.push(rgba[i * 4u64]); rgb.push(rgba[i * 4u64 + 1u64]); rgb.push(rgba[i * 4u64 + 2u64])
+    }
+    let png_adam7 = make_test_png(w, h, 2u8, 0u8, 1u8, rgb.view_of(), 3u64, [], [])
+    let img_a7 = ImageAsset.from_png("adam7", png_adam7.view_of())?
+    assert img_a7.size[0u64] == w && img_a7.size[1u64] == h
+    for i in 0u64..100u64 {
+        assert img_a7.pixels[i * 4u64] == rgb[i * 3u64]
+        assert img_a7.pixels[i * 4u64 + 1u64] == rgb[i * 3u64 + 1u64]
+        assert img_a7.pixels[i * 4u64 + 2u64] == rgb[i * 3u64 + 2u64]
+        assert img_a7.pixels[i * 4u64 + 3u64] == 255u8
+    }
+
+    // 3) Indexed Palette (PLTE + tRNS) PNG
+    let idx_px: [u8; 4] = [0u8, 1u8, 1u8, 0u8]
+    let plte: [u8; 6] = [255u8, 0u8, 0u8, 0u8, 0u8, 255u8]
+    let trns: [u8; 2] = [128u8, 255u8]
+    let png_plte = make_test_png(2u32, 2u32, 3u8, 0u8, 0u8, idx_px, 1u64, plte, trns)
+    let img_idx = ImageAsset.from_png("idx", png_plte.view_of())?
+    assert img_idx.pixels[0u64] == 255u8 && img_idx.pixels[3u64] == 128u8
+    assert img_idx.pixels[6u64] == 255u8 && img_idx.pixels[7u64] == 255u8
+
+    // 4) Pure-Venom SVG Vector Decoder (<svg>, <rect>, <circle>, <path>) — 2x supersampled like Rust `package.rs::svg`!
+    let svg_src = "<svg width=\"32\" height=\"32\" viewBox=\"0 0 32 32\"><rect x=\"2\" y=\"2\" width=\"28\" height=\"28\" fill=\"#204080\"/><circle cx=\"16\" cy=\"16\" r=\"8\" fill=\"#ffcc00\"/></svg>"
+    let svg_bytes = std.bytes.of_str(svg_src)
+    let img_svg = ImageAsset.from_svg("badge", svg_bytes.view_of())?
+    assert img_svg.size[0u64] == 64u32 && img_svg.size[1u64] == 64u32
+    // Center pixel (32, 32) must be gold (#ffcc00), corner pixel (8, 8) navy (#204080)
+    let center_p = (32u64 * 64u64 + 32u64) * 4u64
+    let corner_p = (8u64 * 64u64 + 8u64) * 4u64
+    assert img_svg.pixels[center_p] > 240u8 && img_svg.pixels[center_p + 1u64] > 190u8 && img_svg.pixels[center_p + 2u64] < 20u8
+    assert img_svg.pixels[corner_p] < 45u8 && img_svg.pixels[corner_p + 2u64] > 110u8
+
+    // 5) Full Package.from_project_assets + PUI0001 roundtrip preserving fonts, images, strings, themes, plane
+    let raw_cfg = j_obj_kv([
+        ("entry", j_str("hud.jsx")),
+        ("strings", j_obj_kv([("es", j_obj_kv([("start", j_str("Comenzar"))]))])),
+        ("themes", j_obj_kv([("noon", j_obj_kv([("--ink", j_str("#111111"))]))])),
+        ("plane", j_obj_kv([
+            ("width", j_f64(640.0f64)), ("height", j_f64(360.0f64)),
+            ("sprites", j_obj_kv([
+                ("hero", j_obj_kv([
+                    ("image", j_str("badge")),
+                    ("size", j_arr([j_f64(16.0f64), j_f64(16.0f64)])),
+                    ("region", j_arr([j_u64(0u64), j_u64(0u64), j_u64(16u64), j_u64(16u64)])),
+                    ("frames", j_u64(4u64)),
+                    ("fps", j_f64(8.0f64)),
+                ])),
+            ])),
+        ])),
+    ])
+    let img_inputs = Vec.new<(str, str, Vec<u8>)>()
+    img_inputs.push(("badge", "badge.svg", move svg_bytes))
+    img_inputs.push(("sprite", "sprite.png", move png_all_filters))
+    let font_inputs = Vec.new<(str, Vec<u8>)>()
+    font_inputs.push(("system", make_test_ttf()))
+    let pkg = Package.from_project_assets(raw_cfg, "#hud{color:var(--ink)}", Vec.new<u8>(), move font_inputs, img_inputs.view_of(), false)?
+    assert pkg.images.len() == 2u64
+    assert pkg.config.plane is .Some(_)
+
+    let pui = pkg.encode_pui("#hud{color:var(--ink)}")?
+    let reopened = Package.open_pui(pui.view_of())?
+    assert reopened.config.entry == "hud.jsx"
+    assert reopened.images.len() == 2u64
+    assert reopened.images[0u64].name == "badge"
+    assert reopened.images[1u64].name == "sprite"
+    let es_found = match reopened.config.strings.get_view("es") {
+        .Some(f) => f.get_cloned("start") == .Some("Comenzar")
+        .None => false
+    }
+    assert es_found
+    let noon_found = match reopened.config.themes.get_view("noon") {
+        .Some(f) => f.get_cloned("--ink") == .Some("#111111")
+        .None => false
+    }
+    assert noon_found
+    assert reopened.config.plane is .Some(_)
+}

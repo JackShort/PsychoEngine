@@ -82,3 +82,35 @@ test "the levels of a streamed world are refused" {
     let p = levelled("{\"version\":1,\"initial\":\"yard\",\"scenes\":{\"yard\":{}},\"cells\":{\"size\":64,\"stream\":{\"assign\":true}}}")
     assert listed(p, p.opening_entities()) == "ERR this version cannot tell yet which entities a level of a streamed world has"
 }
+
+test "streamed ground carries the same triangles beyond a patch and across a rebase" {
+    let p = levelled(r#"{"version":1,"initial":"a","shared":["hero"],"scenes":{"a":{}},"cells":{"size":32,"origins":{"a":[0,0,0]},"terrain":{"segments":16,"seed":9,"relief":5,"ridges":4},"focus":"hero","stream":{"extent":{"min":[-32,0,-32],"max":[31,0,31]}}}}"#)
+    let .Some(play) = p.game.play else { assert false; return }
+    let .Some(plan) = play.levels else { assert false; return }
+    let .Ok(.Some(g)) = plan.build_cell_grid() else { assert false; return }
+    let .Ok(a) = p.window_ground(plan, g, CellCoord.zero(), 1u32, "a") else { assert false; return }
+    let .Ok(b) = p.window_ground(plan, g, CellCoord.new(1i32, 0i32, 0i32), 1u32, "b") else { assert false; return }
+    assert a.height(0.0f32, 0.0f32) == -122.0f32 * 0.01f32
+    assert 0.9f32 + a.height(0.0f32, 0.0f32) == -0.320000052f32
+    assert a.clone_terrain().same(a)
+    for x in [15.0f32, 16.0f32, 17.0f32, 29.75f32, -11.25f32] {
+        for z in [-17.5f32, -1.5f32, 0.5f32, 15.0f32] {
+            assert a.height(x, z) == b.height(x - 32.0f32, z)
+        }
+    }
+    assert window_triangle(0.75f32, 0.25f32, 0.0f32, 4.0f32, 32.0f32, 12.0f32) == 5.0f32
+    assert window_triangle(0.25f32, 0.75f32, 0.0f32, 4.0f32, 32.0f32, 12.0f32) == 19.0f32
+}
+
+test "terrain windows enforce maxSeam and average permitted authored differences" {
+    let p = levelled(r#"{"version":1,"initial":"a","scenes":{"a":{"terrain":{"form":"flat","elevation":1}},"b":{"terrain":{"form":"flat","elevation":1.02}}},"cells":{"size":32,"origins":{"a":[0,0,0],"b":[1,0,0]},"terrain":{"segments":16,"maxSeam":0.02}}}"#)
+    let .Some(play) = p.game.play else { assert false; return }
+    let .Some(plan) = play.levels else { assert false; return }
+    let .Ok(.Some(g)) = plan.build_cell_grid() else { assert false; return }
+    let .Ok(a) = p.window_ground(plan, g, CellCoord.zero(), 3u32, "a") else { assert false; return }
+    assert a.height(16.0f32, 0.0f32) == 101.0f32 * 0.01f32
+    assert a.height(32.0f32, 0.0f32) == 102.0f32 * 0.01f32
+    let disagree = plan.clone_plan()
+    disagree.scenes[1u64].terrain_json = .Some(r#"{"form":"flat","elevation":1.03}"#)
+    assert p.window_ground(disagree, g, CellCoord.zero(), 3u32, "a") is .Err(_)
+}

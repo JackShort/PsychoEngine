@@ -183,27 +183,37 @@ test "AuthorPlugin registers all 8 commands, 3 @component schemas and enforces G
     let read_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "r_0")
     assert (try pe_plugin.dispatch_author_command(ap, cmds, mut read_ctx, "navigation.configure", navigation_example_json("navigation.configure"))).is_err()
 
+    // Helper: run AuthorPlugin command answering missing records with `Answer.Nothing`
+    let run_author = |mut c: pe_plugin.AuthorCtx, op: str, args: str| -> Result<str, pe_plugin.PluginError> {
+        for _ in 0u64..8u64 {
+            let r = try pe_plugin.dispatch_author_command(ap, cmds, mut c, op, args)
+            if r is .Err(.Waiting) {
+                let .Some(ask) = c.take_open() else { return .Err(pe_plugin.PluginError.Waiting) }
+                c.answer(move ask, pe_plugin.Answer.Nothing)
+                continue
+            }
+            return r
+        }
+        .Err(pe_plugin.PluginError.Waiting)
+    }
+
     // Unconfigured inspect returns configured:false
-    let r_un = pe_plugin.dispatch_author_command(ap, cmds, mut read_ctx, "navigation.inspect", "{}") catch { _ => { assert false; return } }
+    let .Ok(r_un) = run_author(mut read_ctx, "navigation.inspect", "{}") else { assert false; return }
     assert r_un.contains("\"configured\":false")
 
-    // Stage + Read + Execute workflow: configure -> inspect -> route -> path -> clear
+    // Stage + Read + Execute workflow: configure -> inspect -> route -> check -> path -> clear
     let full_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r_1")
-    let r_cfg = pe_plugin.dispatch_author_command(ap, cmds, mut full_ctx, "navigation.configure", "{\"value\":{\"bounds\":[-6,-6,6,6],\"cell\":0.5}}") catch {
-        _ => { assert false; return }
+    let .Ok(r_cfg) = run_author(mut full_ctx, "navigation.configure", "{\"value\":{\"bounds\":[-6,-6,6,6],\"cell\":0.5}}") else {
+        assert false; return
     }
     assert r_cfg.contains("\"configured\":true")
-    let r_ins = pe_plugin.dispatch_author_command(ap, cmds, mut full_ctx, "navigation.inspect", "{}") catch { _ => { assert false; return } }
+    let .Ok(r_ins) = run_author(mut full_ctx, "navigation.inspect", "{}") else { assert false; return }
     assert r_ins.contains("\"polygons\":1")
-    let r_rt = pe_plugin.dispatch_author_command(ap, cmds, mut full_ctx, "navigation.route", "{\"from\":[0,0,0],\"to\":[3,0,1]}") catch {
-        _ => { assert false; return }
-    }
-    assert r_rt.contains("\"reachable\":true") && r_rt.contains("\"status\":\"ready\"")
-    let r_pl = pe_plugin.dispatch_author_command(ap, cmds, mut full_ctx, "navigation.path", "{\"from\":[0,0],\"to\":[3,1],\"radius\":0.35}") catch {
-        _ => { assert false; return }
-    }
+    let .Ok(r_rt) = run_author(mut full_ctx, "navigation.route", "{\"from\":[0,0,0],\"to\":[3,0,1]}") else { assert false; return }
+    assert r_rt.contains("\"reachable\":true") && r_rt.contains("\"status\":\"ready\"") && r_rt.contains("\"ticket\":{")
+    let .Ok(r_pl) = run_author(mut full_ctx, "navigation.path", "{\"from\":[0,0],\"to\":[3,1],\"radius\":0.35}") else { assert false; return }
     assert r_pl.contains("\"reachable\":true")
-    let r_clr = pe_plugin.dispatch_author_command(ap, cmds, mut full_ctx, "navigation.clear", "{}") catch { _ => { assert false; return } }
+    let .Ok(r_clr) = run_author(mut full_ctx, "navigation.clear", "{}") else { assert false; return }
     assert r_clr.contains("\"configured\":false")
 }
 

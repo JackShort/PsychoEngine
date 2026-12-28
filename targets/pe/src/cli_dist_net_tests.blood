@@ -1,0 +1,844 @@
+/// End-to-end integration tests for:
+/// 1. Distribution, installer, bootstrap dispatcher, activation lock, browser cache & `pe doctor`
+/// 2. Live loopback `pe host` (multi-room + WS room isolation + real SIGTERM drain),
+///    `pe relay`, `pe mesh <coordinator|shard|proxy>`, `pe proxy`, and OpenSSL TLS/mTLS
+/// 3. Live `pe run FILE.venom --project DIR` authoring call & continuation executor + rollback
+/// 4. CLI flags/positionals (`parse_cli`/`parse_cli_io`), `--session` before `--socket`,
+///    and HTTP `.engine`/`.git`/dotfile/traversal/symlink blocking!
+namespace pe
+
+// ---------------------------------------------------------------------------
+// Test Helpers: Non-Blocking Loopback HTTP & WebSocket Client Drivers
+// ---------------------------------------------------------------------------
+
+priv fn test_net_connect_nb(port: u16) -> std.os.Fd needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+    let fd = std.sys.Net.connect(addr, .None) catch { _ => std.os.from_raw(-1i32) }
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    fd
+}
+
+priv fn test_write_all_stepped(
+    fd: std.os.Fd,
+    data: [u8],
+    step_srv: || -> bool,
+) -> bool needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(data.len())
+    buf.push_bytes(data)
+    let off: u64 = 0u64
+    let spins: u64 = 0u64
+    while off < buf.len() && spins < 200u64 {
+        let _ = step_srv()
+        match try std.sys.Net.send_from(fd, buf, off) {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                off += n
+            }
+            .Err(_) => {}
+        }
+        spins += 1u64
+    }
+    off >= buf.len()
+}
+
+priv fn test_http_get_stepped(
+    port: u16,
+    path: str,
+    step_srv: || -> bool,
+) -> str needs { std.sys.Net } {
+    let fd = test_net_connect_nb(port)
+    let req = "GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n"
+    let rb: [u8] = req
+    let _ = test_write_all_stepped(fd, rb, step_srv)
+    let resp = std.bytes.Bytes.with_capacity(2048u64)
+    let chunk = std.bytes.Bytes.with_capacity(2048u64)
+    let spins: u64 = 0u64
+    while spins < 200u64 {
+        let _ = step_srv()
+        chunk.clear()
+        match try std.sys.Net.recv_upto(fd, mut chunk, 2048u64) {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                resp.push_bytes(chunk.view_of())
+            }
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => {}
+            .Err(_) => break
+        }
+        spins += 1u64
+    }
+    std.sys.Net.close_quiet(move fd)
+    resp.into_str_lossy()
+}
+
+priv fn test_ws_upgrade_stepped(
+    port: u16,
+    path: str,
+    step_srv: || -> bool,
+) -> (std.os.Fd, pe_network.WsFrameParser, bool) needs { std.sys.Net } {
+    let fd = test_net_connect_nb(port)
+    let key = "dGhlIHNhbXBsZSBub25jZQ=="
+    let req = "GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    let rb: [u8] = req
+    let _ = test_write_all_stepped(fd, rb, step_srv)
+    let buf = std.bytes.Bytes.with_capacity(512u64)
+    let chunk = std.bytes.Bytes.with_capacity(512u64)
+    let hend_opt: Option<u64> = .None
+    let spins: u64 = 0u64
+    while spins < 200u64 {
+        let _ = step_srv()
+        if pe_network.find_crlf_crlf(buf.view_of()) is .Some(pos) {
+            hend_opt = .Some(pos)
+            break
+        }
+        chunk.clear()
+        match try std.sys.Net.recv_upto(fd, mut chunk, 512u64) {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                buf.push_bytes(chunk.view_of())
+            }
+            .Err(_) => {}
+        }
+        spins += 1u64
+    }
+    let parser = pe_network.WsFrameParser.new(1024u64 * 1024u64, false)
+    let ok = match hend_opt {
+        .Some(pos) => {
+            let head = std.text.from_utf8_lossy(buf.view_of()[0u64..pos])
+            let body_start = pos + 4u64
+            if buf.len() > body_start {
+                parser.push(buf.view_of()[body_start..buf.len()])
+            }
+            head.contains("101 Switching Protocols") && head.contains(pe_network.ws_accept_key(key))
+        }
+        .None => false
+    }
+    (move fd, move parser, ok)
+}
+
+priv fn test_ws_send_text_stepped(
+    fd: std.os.Fd,
+    text: str,
+    step_srv: || -> bool,
+) -> bool needs { std.sys.Net } {
+    let tb: [u8] = text
+    let frame = pe_network.ws_write_frame(.Text, tb, true, [0x12u8, 0x34u8, 0x56u8, 0x78u8])
+    test_write_all_stepped(fd, frame.view_of(), step_srv)
+}
+
+priv fn test_ws_recv_text_stepped(
+    fd: std.os.Fd,
+    mut parser: pe_network.WsFrameParser,
+    step_srv: || -> bool,
+) -> Option<str> needs { std.sys.Net } {
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    let spins: u64 = 0u64
+    while spins < 200u64 {
+        if (try parser.next_frame()) is .Ok(.Some(fr)) {
+            if fr.opcode == .Text {
+                return .Some(std.text.from_utf8_lossy(fr.payload.view_of()))
+            }
+            if fr.opcode == .Close { return .None }
+        }
+        let _ = step_srv()
+        chunk.clear()
+        match try std.sys.Net.recv_upto(fd, mut chunk, 4096u64) {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                parser.push(chunk.view_of())
+            }
+            .Err(_) => {}
+        }
+        spins += 1u64
+    }
+    .None
+}
+
+priv fn test_pm_roundtrip_stepped(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    msg_json: str,
+    step_srv: || -> bool,
+) -> Option<str> needs { std.sys.Net } {
+    let wire = match try pe_network.encode_mesh_frame(msg_json) { .Ok(w) => move w, .Err(_) => return .None }
+    let _ = test_write_all_stepped(fd, wire.view_of(), step_srv)
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    let spins: u64 = 0u64
+    while spins < 200u64 {
+        if (try pe_network.decode_mesh_frame(rx.view_of())) is .Ok(.Some((reply, consumed))) {
+            net_bytes_consume_prefix(mut rx, consumed)
+            return .Some(reply)
+        }
+        let _ = step_srv()
+        chunk.clear()
+        match try std.sys.Net.recv_upto(fd, mut chunk, 4096u64) {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                rx.push_bytes(chunk.view_of())
+            }
+            .Err(_) => {}
+        }
+        spins += 1u64
+    }
+    .None
+}
+
+priv fn make_signed_dist_version(prefix: str, ver: str, with_installer: bool) -> str needs { std.sys.Fs } {
+    let vdir = "${prefix}/versions/${ver}"
+    let _ = try std.sys.Fs.make_dir_all("${vdir}/bin")
+    let _ = try std.sys.Fs.make_dir_all("${vdir}/docs")
+    let _ = try std.sys.Fs.make_dir_all("${vdir}/skills/psychoengine")
+    let _ = try std.sys.Fs.make_dir_all("${vdir}/scripts")
+
+    let bin_rel = "bin/${pe_exe_name()}"
+    let bin_bytes = std.bytes.of_str("#!/bin/sh\necho '{\"version\":\"${ver}\"}'\n")
+    let _ = try std.sys.Fs.write("${vdir}/${bin_rel}", bin_bytes)
+    let bin_sha = pe_codec.sha256(bin_bytes.view_of())
+
+    let sdk_bytes = std.bytes.of_str("# PsychoEngine SDK ${ver}\n")
+    let _ = try std.sys.Fs.write("${vdir}/docs/sdk.md", sdk_bytes)
+    let sdk_sha = pe_codec.sha256(sdk_bytes.view_of())
+
+    let skill_bytes = std.bytes.of_str("# PsychoEngine Skill\n")
+    let _ = try std.sys.Fs.write("${vdir}/skills/psychoengine/SKILL.md", skill_bytes)
+    let skill_sha = pe_codec.sha256(skill_bytes.view_of())
+
+    let disp_bytes = std.bytes.of_str("${DISPATCHER_PROTOCOL_LINE}\n${ver}\n${bin_sha}\n")
+    let _ = try std.sys.Fs.write("${vdir}/${DISPATCHER_FILE}", disp_bytes)
+    let disp_sha = pe_codec.sha256(disp_bytes.view_of())
+
+    if with_installer {
+        let inst_sh = "#!/bin/sh\nset -e\nTARGET=\"$${1:-0.3.0}\"\nTARGET=\"$${TARGET#v}\"\nmkdir -p \"$$PSYCHOENGINE_HOME/versions/$$TARGET/bin\"\nPREV=\"$$(sed -n '1p' \"$$PSYCHOENGINE_HOME/active\" 2>/dev/null || true)\"\nprintf '%s\\n%s\\n' \"$$TARGET\" \"$$PREV\" > \"$$PSYCHOENGINE_HOME/active\"\n"
+        let _ = try std.sys.Fs.write("${vdir}/scripts/install.sh", std.bytes.of_str(inst_sh))
+    }
+
+    let manifest = "{\"schema\":\"psychoengine.distribution.v1\",\"version\":\"${ver}\",\"files\":{\"${bin_rel}\":{\"bytes\":${bin_bytes.len()},\"sha256\":\"${bin_sha}\"},\"docs/sdk.md\":{\"bytes\":${sdk_bytes.len()},\"sha256\":\"${sdk_sha}\"},\"skills/psychoengine/SKILL.md\":{\"bytes\":${skill_bytes.len()},\"sha256\":\"${skill_sha}\"},\"DISPATCHER\":{\"bytes\":${disp_bytes.len()},\"sha256\":\"${disp_sha}\"}}}"
+    let _ = try std.sys.Fs.write("${vdir}/${DISTRIBUTION_MANIFEST}", std.bytes.of_str(manifest))
+    vdir
+}
+
+// ---------------------------------------------------------------------------
+// 1. Distribution, Doctor, Rollback, Activation Lock, Installer & Browser
+// ---------------------------------------------------------------------------
+
+test "cli_dist_net_distribution_doctor_rollback_dispatcher_and_lock" {
+    provide {
+        std.sys.Env.Snapshot,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+    } {
+        let prefix = "/tmp/pe-test-cli-dist-net-1"
+        let _ = try std.sys.Fs.remove_tree(prefix)
+        defer { let _ = try std.sys.Fs.remove_tree(prefix) }
+        assert (try std.sys.Fs.make_dir_all("${prefix}/bin")).is_ok()
+
+        let cur_ver = engine.ENGINE_VERSION
+        let prev_ver = "0.1.0"
+        let v_prev = make_signed_dist_version(prefix, prev_ver, false)
+        let v_cur = make_signed_dist_version(prefix, cur_ver, true)
+        assert (try std.sys.Fs.write("${prefix}/active", std.bytes.of_str("${cur_ver}\n${prev_ver}\n"))).is_ok()
+
+        // 1a. verify_dispatcher succeeds on valid DISPATCHER and fails on damaged DISPATCHER
+        match verify_dispatcher(prefix, cur_ver) {
+            .Ok(.Some((home_out, dig))) => {
+                assert home_out == v_cur
+                assert dig.len() == 64u64
+            }
+            _ => assert false
+        }
+
+        // 1b. pe doctor in distribution mode: ready == true, ok_exit == true (even without Venom toolchain!)
+        let doc_svc = engine.EngineService.with_actor_and_grants("local", pe_plugin.GrantSet.all(), prefix, engine.Project.blank("doc", "Doc"))
+        let reg = match register_stock_plugins(mut doc_svc.plugins, PluginFilter.all_compiled()) {
+            .Ok(s) => move s
+            .Err(_) => { assert false; return }
+        }
+        let (doc_ok, exit_ok) = run_doctor_with_status(v_cur, "${v_cur}/bin/${pe_exe_name()}", reg)
+        assert exit_ok
+        assert doc_ok.contains("\"mode\":\"distribution\"")
+        assert doc_ok.contains("\"verified\":true")
+        assert doc_ok.contains("\"ready\":true")
+
+        // Mutating docs/sdk.md causes "incorrect size" AND non-zero doctor exit!
+        let orig_cur_sdk = std.sys.Fs.read_text("${v_cur}/docs/sdk.md") catch { _ => "" }
+        assert (try std.sys.Fs.write("${v_cur}/docs/sdk.md", std.bytes.of_str("# mutated with extra bytes!\n"))).is_ok()
+        match verify_distribution_dir(v_cur, cur_ver) {
+            .Ok(_) => assert false
+            .Err(f) => assert f.message.contains("incorrect size")
+        }
+        let (doc_bad, exit_bad) = run_doctor_with_status(v_cur, "${v_cur}/bin/${pe_exe_name()}", reg)
+        assert !exit_bad
+        assert doc_bad.contains("\"verified\":false")
+        assert doc_bad.contains("incorrect size")
+        assert doc_bad.contains("\"ready\":false")
+        assert (try std.sys.Fs.write("${v_cur}/docs/sdk.md", std.bytes.of_str(orig_cur_sdk))).is_ok()
+
+        // 1c. Rollback refuses tampered target ("incorrect size") and succeeds with recovered.version once intact!
+        let orig_prev_sdk = std.sys.Fs.read_text("${v_prev}/docs/sdk.md") catch { _ => "" }
+        assert (try std.sys.Fs.write("${v_prev}/docs/sdk.md", std.bytes.of_str("tampered-size-mismatch!!"))).is_ok()
+        match rollback_installation_json(prefix, cur_ver, .None) {
+            .Ok(_) => assert false
+            .Err(f) => assert f.message.contains("incorrect size")
+        }
+        assert (try std.sys.Fs.write("${v_prev}/docs/sdk.md", std.bytes.of_str(orig_prev_sdk))).is_ok()
+        let rb_json = match rollback_installation_json(prefix, cur_ver, .Some("damaged DISPATCHER")) {
+            .Ok(j) => j
+            .Err(_) => { assert false; return }
+        }
+        assert rb_json.contains("\"active\":\"${prev_ver}\"")
+        assert rb_json.contains("\"previous\":\"${cur_ver}\"")
+        assert rb_json.contains("\"recovered\":{\"version\":\"${cur_ver}\"")
+        assert rb_json.contains("damaged DISPATCHER")
+
+        // Restore active back to cur_ver for installer test
+        assert (try std.sys.Fs.write("${prefix}/active", std.bytes.of_str("${cur_ver}\n${prev_ver}\n"))).is_ok()
+
+        // 1d. Advisory activation lock contention & release
+        let lock1 = match acquire_activation_lock(prefix) {
+            .Ok(fd) => move fd
+            .Err(_) => { assert false; return }
+        }
+        match acquire_activation_lock(prefix) {
+            .Ok(fd2) => { std.sys.Fs.close_quiet(move fd2); assert false }
+            .Err(f) => assert f.code == "activation_busy"
+        }
+        std.sys.Fs.close_quiet(move lock1)
+        let lock3 = match acquire_activation_lock(prefix) {
+            .Ok(fd) => move fd
+            .Err(_) => { assert false; return }
+        }
+        std.sys.Fs.close_quiet(move lock3)
+
+        // 1e. pe install <ver> / update invoking active scripts/install.sh + invalid version refusal
+        match install_release_version(v_cur, prefix, "../evil") {
+            .Ok(_) => assert false
+            .Err(f) => assert f.code == "invalid_version"
+        }
+        let inst_json = match install_release_version(v_cur, prefix, "0.3.0") {
+            .Ok(j) => j
+            .Err(_) => { assert false; return }
+        }
+        assert inst_json.contains("\"active\":\"0.3.0\"")
+        assert inst_json.contains("\"previous\":\"${cur_ver}\"")
+
+        // 1f. pe browser status & verify against isolated cache dir
+        let bcache = "${prefix}/browser-cache"
+        let bstat = match browser_manage("status", .Some(bcache.clone()), .Some("${prefix}/no-such-chromium")) {
+            .Ok(j) => j
+            .Err(_) => { assert false; return }
+        }
+        assert bstat.contains("\"ready\":false") && bstat.contains("\"cache\":")
+        match browser_manage("verify", .Some(bcache.clone()), .Some("${prefix}/no-such-chromium")) {
+            .Ok(_) => assert false
+            .Err(f) => assert f.code == "browser_missing" || f.code == "browser_unavailable"
+        }
+        let fake_browser = "${prefix}/fake-chromium"
+        assert (try std.sys.Fs.write(fake_browser, std.bytes.of_str("#!/bin/sh\nexit 0\n"))).is_ok()
+        let chmod_cmd = std.sys.command("/bin/chmod")
+        std.sys.arg(mut chmod_cmd, "+x")
+        std.sys.arg(mut chmod_cmd, fake_browser)
+        let _ = try std.sys.Process.run_status(chmod_cmd)
+        let bstat2 = match browser_manage("status", .Some(bcache.clone()), .Some(fake_browser.clone())) {
+            .Ok(j) => j
+            .Err(_) => { assert false; return }
+        }
+        assert bstat2.contains("\"source\":\"explicit\"") && bstat2.contains("\"ready\":true")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Live Multi-Room `pe host`, WS Room Isolation & Real OS SIGTERM Drain
+// ---------------------------------------------------------------------------
+
+test "cli_dist_net_multiroom_host_ws_isolation_and_sigterm_drain" {
+    provide {
+        std.sys.Env.Snapshot,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.Signals.Live,
+    } {
+        let sig_watch = match (try std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])) {
+            .Ok(w) => move w
+            .Err(_) => { assert false; return }
+        }
+        let sig_fd = std.sys.Signals.poll_fd(sig_watch)
+
+        let srv = match HostServer.start([
+            "host", "--rooms", "2", "--mode", "projected", "--bind", "127.0.0.1:0", "--no-page",
+        ], sig_fd) {
+            .Ok(s) => move s
+            .Err(_) => { let _ = try std.sys.Signals.close(move sig_watch); assert false; return }
+        }
+        assert srv.multi_room
+        assert srv.rooms.len() == 2u64
+        assert srv.rooms[0u64].slug == "room-1"
+        assert srv.rooms[1u64].slug == "room-2"
+        assert srv.rooms[0u64].join_code != srv.rooms[1u64].join_code
+
+        let ready = srv.ready_summary_json()
+        assert ready.contains("\"ready\":true")
+        assert ready.contains("\"multiRoom\":true")
+        assert ready.contains("\"roomsUrl\":")
+        assert ready.contains("\"healthzUrl\":")
+        assert ready.contains("\"wsUrl\":")
+
+        let port = srv.port
+        let c1 = srv.rooms[0u64].join_code.clone()
+        let c2 = srv.rooms[1u64].join_code.clone()
+
+        // GET /rooms.json -> 200 with 2 active rooms
+        let rooms_http = test_http_get_stepped(port, "/rooms.json", || -> bool { srv.step(2u64) })
+        assert rooms_http.contains("HTTP/1.1 200 OK")
+        assert rooms_http.contains("\"active\":2")
+        assert rooms_http.contains("\"room-1\"") && rooms_http.contains("\"room-2\"")
+
+        // GET /healthz -> 200 OK before drain
+        let hz_before = test_http_get_stepped(port, "/healthz", || -> bool { srv.step(2u64) })
+        assert hz_before.contains("HTTP/1.1 200 OK")
+        assert hz_before.contains("\"draining\":false")
+
+        // Real RFC 6455 WS room isolation: /room-1/ws accepts c1 and rejects c2!
+        let (ws1, p1, upg1) = test_ws_upgrade_stepped(port, "/room-1/ws", || -> bool { srv.step(2u64) })
+        assert upg1
+        assert test_ws_send_text_stepped(
+            ws1,
+            "{\"type\":\"req\",\"id\":1,\"invitation\":null,\"message\":{\"op\":\"lobby_info\",\"code\":\"${c1}\"}}",
+            || -> bool { srv.step(2u64) },
+        )
+        let r1_ok = test_ws_recv_text_stepped(ws1, mut p1, || -> bool { srv.step(2u64) }) ?? ""
+        assert r1_ok.contains("\"status\":200") && r1_ok.contains("\"net_room-1\"")
+
+        assert test_ws_send_text_stepped(
+            ws1,
+            "{\"type\":\"req\",\"id\":2,\"invitation\":null,\"message\":{\"op\":\"lobby_info\",\"code\":\"${c2}\"}}",
+            || -> bool { srv.step(2u64) },
+        )
+        let r1_bad = test_ws_recv_text_stepped(ws1, mut p1, || -> bool { srv.step(2u64) }) ?? ""
+        assert r1_bad.contains("\"status\":403") && r1_bad.contains("join code")
+        std.sys.Net.close_quiet(move ws1)
+
+        // Deliver REAL OS SIGTERM to self (caught by Signals.open) -> drains cleanly!
+        let pid = std.sys.Process.pid()
+        let kill_cmd = std.sys.command("/bin/kill")
+        std.sys.arg(mut kill_cmd, "-TERM")
+        std.sys.arg(mut kill_cmd, "${pid}")
+        let _ = try std.sys.Process.run_status(kill_cmd)
+        let keep = srv.step(50u64)
+        let _ = keep
+        assert srv.draining
+        assert srv.drain_reason == "drained"
+
+        // GET /healthz returns 503 Service Unavailable while draining!
+        let hz_drain = test_http_get_stepped(port, "/healthz", || -> bool { srv.step(2u64) })
+        assert hz_drain.contains("HTTP/1.1 503 Service Unavailable")
+        assert hz_drain.contains("\"draining\":true")
+
+        let ended = srv.finish()
+        assert ended.contains("\"ended\":true")
+        assert ended.contains("\"multiRoom\":true")
+        assert ended.contains("\"reason\":\"drained\"")
+
+        // Consume pending signal & close watcher cleanly
+        let _ = try std.sys.Signals.try_recv(sig_watch)
+        let _ = try std.sys.Signals.close(move sig_watch)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Live `pe relay`, `pe mesh <coordinator|shard|proxy>`, `pe proxy` & mTLS
+// ---------------------------------------------------------------------------
+
+test "cli_dist_net_relay_mesh_proxy_and_openssl_tls" {
+    provide {
+        std.sys.Env.Snapshot,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        pe.ffi.net_tls.NetTlsRaw,
+    } {
+        // 3a. Live zero-trust `pe relay` with token enforcement & host <-> peer forwarding
+        let relay = match RelayServerCli.start([
+            "relay", "--bind", "127.0.0.1:0", "--token", "sec-relay-42",
+        ], .None) {
+            .Ok(s) => move s
+            .Err(_) => { assert false; return }
+        }
+        let r_ready = relay.ready_json()
+        assert r_ready.contains("\"ready\":true") && r_ready.contains("\"tokenRequired\":true")
+        assert r_ready.contains("\"wsUrl\":") && r_ready.contains("/host") && r_ready.contains("\"healthzUrl\":")
+
+        let r_hz = test_http_get_stepped(relay.port, "/healthz", || -> bool { relay.step(2u64) })
+        assert r_hz.contains("HTTP/1.1 200 OK")
+
+        // Bad token rejected
+        let (bad_h, bad_hp, upg_bad) = test_ws_upgrade_stepped(relay.port, "/host", || -> bool { relay.step(2u64) })
+        assert upg_bad
+        assert test_ws_send_text_stepped(bad_h, "{\"type\":\"host_open\",\"token\":\"wrong\"}", || -> bool { relay.step(2u64) })
+        let bad_res = test_ws_recv_text_stepped(bad_h, mut bad_hp, || -> bool { relay.step(2u64) }) ?? ""
+        assert bad_res.contains("invalid relay token")
+        std.sys.Net.close_quiet(move bad_h)
+
+        // Valid host_open -> host_ready -> peer_join -> bidirectional cid-tagged forwarding!
+        let (host_fd, host_p, upg_h) = test_ws_upgrade_stepped(relay.port, "/host", || -> bool { relay.step(2u64) })
+        assert upg_h
+        assert test_ws_send_text_stepped(host_fd, "{\"type\":\"host_open\",\"token\":\"sec-relay-42\",\"ttlSeconds\":60}", || -> bool { relay.step(2u64) })
+        let hready = test_ws_recv_text_stepped(host_fd, mut host_p, || -> bool { relay.step(2u64) }) ?? ""
+        assert hready.contains("\"type\":\"host_ready\"") && hready.contains("\"roomId\":\"r1\"")
+
+        let (peer_fd, peer_p, upg_p) = test_ws_upgrade_stepped(relay.port, "/r/r1/ws", || -> bool { relay.step(2u64) })
+        assert upg_p
+        let pjoin = test_ws_recv_text_stepped(host_fd, mut host_p, || -> bool { relay.step(2u64) }) ?? ""
+        assert pjoin.contains("\"type\":\"peer_join\"") && pjoin.contains("\"cid\":1")
+
+        assert test_ws_send_text_stepped(peer_fd, "{\"hello\":\"peer1\"}", || -> bool { relay.step(2u64) })
+        let fwd_to_host = test_ws_recv_text_stepped(host_fd, mut host_p, || -> bool { relay.step(2u64) }) ?? ""
+        assert fwd_to_host.contains("\"cid\":1") && fwd_to_host.contains("\"hello\":\"peer1\"")
+
+        assert test_ws_send_text_stepped(host_fd, "{\"cid\":1,\"reply\":\"ok\"}", || -> bool { relay.step(2u64) })
+        let fwd_to_peer = test_ws_recv_text_stepped(peer_fd, mut peer_p, || -> bool { relay.step(2u64) }) ?? ""
+        assert fwd_to_peer.contains("\"reply\":\"ok\"") && !fwd_to_peer.contains("\"cid\"")
+
+        std.sys.Net.close_quiet(move peer_fd)
+        std.sys.Net.close_quiet(move host_fd)
+        relay.trigger_drain("drained")
+        let r_end = relay.finish()
+        assert r_end.contains("\"ended\":true") && r_end.contains("\"forwardedFrames\":2")
+
+        // 3b. Live `pe mesh coordinator` + `pe mesh shard` + `pe mesh proxy`
+        let coord = match MeshCoordServerCli.start([
+            "coordinator", "--bind", "127.0.0.1:0", "--token", "mesh-secret-1",
+        ], .None) {
+            .Ok(s) => move s
+            .Err(_) => { assert false; return }
+        }
+        assert coord.ready_json().contains("\"role\":\"coordinator\"")
+        let cfd = test_net_connect_nb(coord.port)
+        let crx = std.bytes.Bytes.with_capacity(1024u64)
+        let welc = test_pm_roundtrip_stepped(
+            cfd, mut crx, pe_network.mesh_hello_json("shard-1", .Some(1u16), "mesh-secret-1"),
+            || -> bool { coord.step(2u64) },
+        ) ?? ""
+        assert welc.contains("\"type\":\"welcome\"")
+        let reg_r = test_pm_roundtrip_stepped(
+            cfd, mut crx, "{\"type\":\"registerShard\",\"shard\":1,\"bounds\":\"0,0,0:3,0,3\",\"address\":\"127.0.0.1:9001\"}",
+            || -> bool { coord.step(2u64) },
+        ) ?? ""
+        assert reg_r.contains("\"type\":\"registered\"") && reg_r.contains("\"shardCount\":1")
+        std.sys.Net.close_quiet(move cfd)
+        let c_end = coord.finish()
+        assert c_end.contains("\"ended\":true") && c_end.contains("\"shards\":1")
+
+        let shard = match MeshShardServerCli.start([
+            "shard", "--shard", "2", "--bounds", "4,0,0:7,0,3", "--bind", "127.0.0.1:0", "--token", "mesh-secret-1",
+        ], .None) {
+            .Ok(s) => move s
+            .Err(_) => { assert false; return }
+        }
+        assert shard.ready_json().contains("\"role\":\"shard\"") && shard.ready_json().contains("\"shard\":2")
+        let sfd = test_net_connect_nb(shard.port)
+        let srx = std.bytes.Bytes.with_capacity(1024u64)
+        let swelc = test_pm_roundtrip_stepped(
+            sfd, mut srx, pe_network.mesh_hello_json("proxy-1", .None, "mesh-secret-1"),
+            || -> bool { shard.step(2u64) },
+        ) ?? ""
+        assert swelc.contains("\"type\":\"welcome\"")
+        let spwn = test_pm_roundtrip_stepped(
+            sfd, mut srx, "{\"type\":\"spawn\",\"id\":\"hero\"}",
+            || -> bool { shard.step(2u64) },
+        ) ?? ""
+        assert spwn.contains("\"type\":\"spawned\"")
+        let slab_json = test_pm_roundtrip_stepped(
+            sfd, mut srx, "{\"type\":\"slabRequest\"}",
+            || -> bool { shard.step(2u64) },
+        ) ?? ""
+        assert slab_json.contains("\"type\":\"slabFrame\"") && slab_json.contains("\"hero\"")
+        std.sys.Net.close_quiet(move sfd)
+        let s_end = shard.finish()
+        assert s_end.contains("\"ended\":true") && s_end.contains("\"entities\":1")
+
+        // Proxy ingests the exact SlabFrame emitted by the live Shard!
+        let proxy = match MeshProxyServerCli.start([
+            "proxy", "--bind", "127.0.0.1:0", "--proxy-id", "edge-1",
+        ], .None) {
+            .Ok(s) => move s
+            .Err(_) => { assert false; return }
+        }
+        let p_ready = proxy.ready_json()
+        assert p_ready.contains("\"role\":\"proxy\"") && p_ready.contains("\"wsUrl\":") && p_ready.contains("\"healthzUrl\":")
+        let (px_fd, px_p, px_upg) = test_ws_upgrade_stepped(proxy.port, "/ws", || -> bool { proxy.step(2u64) })
+        assert px_upg
+        assert test_ws_send_text_stepped(px_fd, slab_json, || -> bool { proxy.step(2u64) })
+        let pack = test_ws_recv_text_stepped(px_fd, mut px_p, || -> bool { proxy.step(2u64) }) ?? ""
+        assert pack.contains("\"type\":\"slabAck\"") && pack.contains("\"mergedEntities\":1")
+        std.sys.Net.close_quiet(move px_fd)
+        let px_end = proxy.finish()
+        assert px_end.contains("\"ended\":true") && px_end.contains("\"mergedEntities\":1")
+
+        // 3c. Audited OpenSSL TLS & mTLS PEM verification via pe.ffi.net_tls
+        let tls_dir = "/tmp/pe-test-cli-dist-net-tls"
+        let _ = try std.sys.Fs.remove_tree(tls_dir)
+        defer { let _ = try std.sys.Fs.remove_tree(tls_dir) }
+        assert (try std.sys.Fs.make_dir_all(tls_dir)).is_ok()
+        let ident = match pe.ffi.net_tls.TlsIdentity.generate_self_signed("mesh-test.local", 1u32) {
+            .Ok(id) => move id
+            .Err(_) => { assert false; return }
+        }
+        let cert_p = "${tls_dir}/cert.pem"
+        let key_p = "${tls_dir}/key.pem"
+        assert (try std.sys.Fs.write(cert_p, ident.cert_pem)).is_ok()
+        assert (try std.sys.Fs.write(key_p, ident.key_pem)).is_ok()
+        assert verify_net_tls_pem_files(cert_p, key_p, .None, false).is_ok()
+        assert verify_net_tls_pem_files(cert_p, key_p, .Some(cert_p.clone()), true).is_ok()
+        assert validate_cli_net_tls_flags(["mesh", "coordinator", "--s2s-tls-cert", cert_p.clone(), "--s2s-tls-key", key_p.clone(), "--s2s-tls-ca", cert_p.clone()]).is_ok()
+        assert validate_cli_net_tls_flags(["host", "--tls-cert", cert_p.clone()]).is_err()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Live `pe run FILE.venom --project DIR` Authoring Call & Continuation Executor
+// ---------------------------------------------------------------------------
+
+test "cli_dist_net_authoring_script_run_calls_and_continuations" {
+    provide {
+        std.sys.Env.Snapshot,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Unix.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.Clock.Live,
+        pe.ffi.codecs.CodecsRaw,
+        pe.ffi.sqlite.SqliteRaw,
+        pe.ffi.pipe.PipeRaw,
+        pe_script.ScriptDlRaw,
+        AuthorCache.Live, engine.Errands.Folderless,
+    } {
+        let tmp = "/tmp/pe-test-cli-author-run"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        let proj = "${tmp}/game"
+        let cache = "${tmp}/cache"
+        assert (try std.sys.Fs.make_dir_all(proj)).is_ok()
+        assert (try std.sys.Fs.make_dir_all(cache)).is_ok()
+
+        // 2-step pure-Venom authoring script returning `calls: [{op, args}]` + continuation!
+        let script_file = "${tmp}/build_scene.venom"
+        let src = "pub fn run(_state: str, input: str) -> Result<str, str> {\n    if input.contains(\"\\\"phase\\\":\\\"two\\\"\") {\n        return .Ok(\"{\\\"calls\\\":[{\\\"op\\\":\\\"scene.patch\\\",\\\"args\\\":{\\\"base\\\":\\\"rev_0\\\",\\\"ops\\\":[{\\\"op\\\":\\\"create\\\",\\\"id\\\":\\\"lantern\\\",\\\"tags\\\":[\\\"staged\\\"],\\\"at\\\":[2,1,4],\\\"components\\\":{\\\"Light\\\":{\\\"color\\\":\\\"#ffd493\\\",\\\"lumens\\\":180,\\\"radius\\\":4}}}],\\\"requestKey\\\":\\\"step-2\\\"}}]}\")\n    }\n    .Ok(\"{\\\"calls\\\":[{\\\"op\\\":\\\"scene.query\\\",\\\"args\\\":{\\\"limit\\\":16}},{\\\"op\\\":\\\"scene.patch\\\",\\\"args\\\":{\\\"base\\\":\\\"rev_0\\\",\\\"ops\\\":[{\\\"op\\\":\\\"create\\\",\\\"id\\\":\\\"shrine\\\",\\\"tags\\\":[\\\"staged\\\"],\\\"at\\\":[1,0,3],\\\"components\\\":{\\\"Light\\\":{\\\"color\\\":\\\"#89efff\\\",\\\"lumens\\\":300,\\\"radius\\\":5}}}],\\\"requestKey\\\":\\\"step-1\\\"}}],\\\"continue\\\":true,\\\"nextInput\\\":{\\\"phase\\\":\\\"two\\\"}}\")\n}\n"
+        assert (try std.sys.Fs.write(script_file, std.bytes.of_str(src))).is_ok()
+
+        let svc1 = engine.EngineService.with_actor_and_grants(
+            "local", pe_plugin.GrantSet.all(), proj, engine.Project.blank("author", "Author"),
+        )
+        let _ = match register_stock_plugins(mut svc1.plugins, PluginFilter.all_compiled()) {
+            .Ok(s) => move s
+            .Err(_) => { assert false; return }
+        }
+        let bundle = StockPluginBundle.new(PluginFilter.all_compiled())
+        let sargs = ScriptRunArgs.defaults()
+        sargs.script_path = .Some(script_file)
+        sargs.project_dir = .Some(proj.clone())
+        sargs.cache_dir = cache.clone()
+
+        let out = match execute_venom_authoring_run(sargs, mut svc1, bundle) {
+            .Ok(o) => move o
+            .Err(_) => { assert false; return }
+        }
+        let j = out.to_json()
+        assert j.contains("\"ok\":true")
+        assert j.contains("\"stepsExecuted\":2")
+        assert j.contains("\"callsExecuted\":3")
+        assert j.contains("\"callsSucceeded\":3")
+        assert j.contains("\"callsFailed\":0")
+
+        // Reopen persisted SQLite WAL from disk and verify BOTH entities were committed!
+        let verify_svc = engine.EngineService.with_actor_and_grants(
+            "local", pe_plugin.GrantSet.all(), proj, engine.Project.blank("check", "Check"),
+        )
+        let db = match open_project_database(proj, mut verify_svc) {
+            .Ok(d) => move d
+            .Err(_) => { assert false; return }
+        }
+        let head = match verify_svc.store.branch_head("main") { .Ok(r) => r, .Err(_) => "" }
+        let has_shrine = false
+        let has_lantern = false
+        if verify_svc.store.read_revision(head) is .Ok(proj_loaded) {
+            for i in 0u64..proj_loaded.scene.entities.len() {
+                if proj_loaded.scene.entities[i].id == "shrine" { has_shrine = true }
+                if proj_loaded.scene.entities[i].id == "lantern" { has_lantern = true }
+            }
+        }
+        close_project_database(db, mut verify_svc)
+        assert has_shrine && has_lantern
+
+        // Failing call rolls back atomically without persisting partial writes!
+        let bad_script = "${tmp}/fail_rollback.venom"
+        let bad_src = "pub fn run(_s: str, _i: str) -> Result<str, str> {\n    .Ok(\"{\\\"calls\\\":[{\\\"op\\\":\\\"scene.patch\\\",\\\"args\\\":{\\\"base\\\":\\\"rev_0\\\",\\\"ops\\\":[{\\\"op\\\":\\\"create\\\",\\\"id\\\":\\\"ghost\\\",\\\"at\\\":[0,0,0],\\\"components\\\":{}}],\\\"requestKey\\\":\\\"rb-1\\\"}},{\\\"op\\\":\\\"nonexistent.op\\\",\\\"args\\\":{}}]}\")\n}\n"
+        assert (try std.sys.Fs.write(bad_script, std.bytes.of_str(bad_src))).is_ok()
+        let svc_bad = engine.EngineService.with_actor_and_grants(
+            "local", pe_plugin.GrantSet.all(), proj, engine.Project.blank("author-bad", "Author Bad"),
+        )
+        let bad_args = ScriptRunArgs.defaults()
+        bad_args.script_path = .Some(bad_script)
+        bad_args.project_dir = .Some(proj.clone())
+        bad_args.cache_dir = cache.clone()
+        assert execute_venom_authoring_run(bad_args, mut svc_bad, bundle).is_err()
+        let verify2 = engine.EngineService.with_actor_and_grants(
+            "local", pe_plugin.GrantSet.all(), proj, engine.Project.blank("check2", "Check2"),
+        )
+        let db2 = match open_project_database(proj, mut verify2) {
+            .Ok(d) => move d
+            .Err(_) => { assert false; return }
+        }
+        let head2 = match verify2.store.branch_head("main") { .Ok(r) => r, .Err(_) => "" }
+        let has_ghost = false
+        if verify2.store.read_revision(head2) is .Ok(proj_loaded2) {
+            for i in 0u64..proj_loaded2.scene.entities.len() {
+                if proj_loaded2.scene.entities[i].id == "ghost" { has_ghost = true }
+            }
+        }
+        close_project_database(db2, mut verify2)
+        assert !has_ghost
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. CLI Flags/Positionals, `--session` Before `--socket` & HTTP Security
+// ---------------------------------------------------------------------------
+
+test "cli_dist_net_flags_session_before_socket_and_http_security" {
+    provide {
+        std.sys.Env.Snapshot,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        pe.ffi.sqlite.SqliteRaw,
+        pe.ffi.codecs.CodecsRaw, pe_script.ScriptDlRaw,
+        AuthorCache.Live, engine.Errands.Folderless,
+    } {
+        // 5a. build_direct_args_json delegates to engine.parse_cli (flags + bare positionals + typed arrays/ints!)
+        let open_args = build_direct_args_json("session.open", ["session.open", "/tmp/mygame", "--branch", "main", "--capabilities", "read,stage"])
+        assert open_args.contains("\"project\":\"/tmp/mygame\"") && open_args.contains("\"branch\":\"main\"") && open_args.contains("\"capabilities\":[\"read\",\"stage\"]")
+
+        let query_args = build_direct_args_json("scene.query", ["scene.query", "--session", "s_42", "--tag", "staged", "--limit", "32"])
+        assert query_args.contains("\"session\":\"s_42\"")
+        assert query_args.contains("\"tag\":\"staged\"")
+        assert query_args.contains("\"limit\":32")
+
+        let create_args = build_direct_args_json("project.create", ["project.create", "/tmp/newgame", "--template", "blank"])
+        assert create_args.contains("\"path\":\"/tmp/newgame\"") && create_args.contains("\"template\":\"blank\"")
+
+        // 5b. `--session` before `--socket` is preserved across daemon CLI forwarding!
+        let lead = strip_leading_cli_flags(["--session", "s_lead_99", "--socket", "/tmp/d.sock", "project.inspect"])
+        assert lead.session == .Some("s_lead_99")
+        assert lead.socket == .Some("/tmp/d.sock")
+        let fwd = preserve_leading_session_in_argv(lead.rest.view_of(), lead.session)
+        assert fwd.len() == 3u64 && fwd[0u64] == "project.inspect" && fwd[1u64] == "--session" && fwd[2u64] == "s_lead_99"
+        let parsed_fwd = build_direct_args_json(fwd[0u64], fwd.view_of())
+        assert parsed_fwd.contains("\"session\":\"s_lead_99\"")
+
+        // Verify daemon routing `wanted_by` recognizes the forwarded `--session`!
+        let cli_env = "{\"api\":1,\"id\":1,\"op\":\"daemon.cli\",\"args\":{\"argv\":[\"project.inspect\",\"--session\",\"s_lead_99\"]}}"
+        match wanted_by(cli_env, .None) {
+            .Ok(.Session { id }) => assert id == "s_lead_99"
+            _ => assert false
+        }
+
+        // Duplicate --session is NOT added if already present after op
+        let fwd_dup = preserve_leading_session_in_argv(["project.inspect", "--session", "s_inner"], .Some("s_outer"))
+        assert fwd_dup.len() == 3u64 && fwd_dup[2u64] == "s_inner"
+
+        // 5c. HTTP static file security blocks .engine, .git, dotfiles, traversal & symlinks!
+        let tmp = "/tmp/pe-test-cli-http-sec"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        let serve_dir = "${tmp}/site"
+        assert (try std.sys.Fs.make_dir_all("${serve_dir}/.engine")).is_ok()
+        assert (try std.sys.Fs.make_dir_all("${serve_dir}/.git")).is_ok()
+        assert (try std.sys.Fs.write("${serve_dir}/player_bg.wasm", [0u8, 97u8, 115u8, 109u8])).is_ok()
+        assert (try std.sys.Fs.write("${serve_dir}/.engine/history.sqlite", std.bytes.of_str("SECRET_DB"))).is_ok()
+        assert (try std.sys.Fs.write("${serve_dir}/.git/config", std.bytes.of_str("SECRET_GIT"))).is_ok()
+        assert (try std.sys.Fs.write("${serve_dir}/.env", std.bytes.of_str("API_KEY=123"))).is_ok()
+        assert (try std.sys.Fs.write("${tmp}/outside.txt", std.bytes.of_str("OUTSIDE_SECRET"))).is_ok()
+        let ln_cmd = std.sys.command("/bin/ln")
+        std.sys.arg(mut ln_cmd, "-s")
+        std.sys.arg(mut ln_cmd, "${tmp}/outside.txt")
+        std.sys.arg(mut ln_cmd, "${serve_dir}/escape.txt")
+        let _ = try std.sys.Process.run_status(ln_cmd)
+
+        // Allowed regular file returns 200 OK
+        let ok_w = serve_one_http_request(serve_dir, "GET /player_bg.wasm?v=1 HTTP/1.1\r\nHost: 127.0.0.1:4178\r\n\r\n")
+        assert std.text.from_utf8_lossy(ok_w.view_of()).starts_with("HTTP/1.1 200 OK")
+
+        // Every forbidden static path MUST return 403 and NEVER leak contents!
+        let forbidden_paths: [str; 8] = [
+            "/.engine/history.sqlite",
+            "/.git/config",
+            "/.env",
+            "/%2eengine/history.sqlite",
+            "/%2egit/config",
+            "/../outside.txt",
+            "/sub/%2e%2e/%2e%2e/outside.txt",
+            "/escape.txt",
+        ]
+        for i in 0u64..8u64 {
+            let fp = forbidden_paths[i]
+            let wire1 = serve_one_http_request(serve_dir, "GET ${fp} HTTP/1.1\r\nHost: 127.0.0.1:4178\r\n\r\n")
+            let txt1 = std.text.from_utf8_lossy(wire1.view_of())
+            assert txt1.starts_with("HTTP/1.1 403 Forbidden")
+            assert !txt1.contains("SECRET") && !txt1.contains("API_KEY")
+        }
+
+        // Also test daemon.blood's `dispatch_http_request` directly!
+        let svc = engine.EngineService.with_actor_and_grants("local", pe_plugin.GrantSet.all(), serve_dir, engine.Project.blank("sec", "Sec"))
+        let reg = match register_stock_plugins(mut svc.plugins, PluginFilter.all_compiled()) {
+            .Ok(s) => move s
+            .Err(_) => { assert false; return }
+        }
+        let mcp = engine.McpServer.new([], .None)
+        let bundle = StockPluginBundle.new(PluginFilter.all_compiled())
+        let dopts = DaemonOptions {
+            socket_path: .None
+            http_port: .Some(4178u16)
+            serve_dir: serve_dir.clone()
+            repo_root: serve_dir.clone()
+            project_dir: .None
+            once: false
+            self_test: false
+            quiet: true
+        }
+        for i in 0u64..8u64 {
+            let fp = forbidden_paths[i]
+            let req = match engine.parse_http_request("GET ${fp} HTTP/1.1\r\nHost: 127.0.0.1:4178\r\n\r\n") {
+                .Ok(r) => move r
+                .Err(_) => { assert false; return }
+            }
+            let (wire2, _) = dispatch_http_request(
+                |mut s: engine.EngineService, op: str, payload: str| -> Result<str, engine.EngineFault> { s.run(op, payload) },
+                req, dopts, .Some(4178u16), "tok123", mut svc, mut mcp, bundle, reg, .None, 0u64, 1u64,
+            )
+            let txt2 = std.text.from_utf8_lossy(wire2.view_of())
+            assert txt2.starts_with("HTTP/1.1 403 Forbidden")
+            assert !txt2.contains("SECRET") && !txt2.contains("API_KEY")
+        }
+        // Regular file through dispatch_http_request succeeds 200 OK!
+        let ok_req = match engine.parse_http_request("GET /player_bg.wasm HTTP/1.1\r\nHost: 127.0.0.1:4178\r\n\r\n") {
+            .Ok(r) => move r
+            .Err(_) => { assert false; return }
+        }
+        let (ok_wire2, _) = dispatch_http_request(
+            |mut s: engine.EngineService, op: str, payload: str| -> Result<str, engine.EngineFault> { s.run(op, payload) },
+            ok_req, dopts, .Some(4178u16), "tok123", mut svc, mut mcp, bundle, reg, .None, 0u64, 1u64,
+        )
+        assert std.text.from_utf8_lossy(ok_wire2.view_of()).starts_with("HTTP/1.1 200 OK")
+    }
+}

@@ -257,6 +257,13 @@ pub fn SeatProjectionState.reset(mut s: SeatProjectionState) {
     s.last_tick = 0u32
 }
 
+/// Clears name table & entity baselines after an initial JSON `sync` with `binaryDelta: true`
+/// so the first subsequent `0xB1` binary push introduces all names & baselines (`host.rs:546-551`).
+pub fn SeatProjectionState.clear_binary_baseline(mut s: SeatProjectionState) {
+    s.known_names.clear()
+    s.baselines.clear()
+}
+
 pub fn SeatProjectionState.baseline_count(s: SeatProjectionState) -> u64 { s.baselines.len() }
 
 priv fn SeatProjectionState.find_baseline(s: SeatProjectionState, net_id: u32) -> Option<u64> {
@@ -378,6 +385,7 @@ pub struct ProjectedPacket {
     pub binary: BinaryDeltaFrame
     pub wire_bytes: Vec<u8>
     pub projected_digest: str
+    pub json_body: str
     pub selected_ids: Vec<str>
     pub deferred_ids: Vec<str>
     pub removed_ids: Vec<str>
@@ -429,6 +437,38 @@ priv struct ProjCandidate {
     pub quantized_score: u64
 }
 
+priv fn push_f32_3_json(mut out: Vec<u8>, v: [f32; 3]) {
+    let s = "[${pe_codec.fmt_f32_shortest(v[0u64])},${pe_codec.fmt_f32_shortest(v[1u64])},${pe_codec.fmt_f32_shortest(v[2u64])}]"
+    let b: [u8] = s; push_bytes(mut out, b)
+}
+
+priv fn push_f32_4_json(mut out: Vec<u8>, v: [f32; 4]) {
+    let s = "[${pe_codec.fmt_f32_shortest(v[0u64])},${pe_codec.fmt_f32_shortest(v[1u64])},${pe_codec.fmt_f32_shortest(v[2u64])},${pe_codec.fmt_f32_shortest(v[3u64])}]"
+    let b: [u8] = s; push_bytes(mut out, b)
+}
+
+priv fn seat_slot_json(cfg: RoomConfig, seat_opt: Option<u64>) -> str {
+    let out = Vec.new<u8>()
+    match seat_opt {
+        .Some(si) => {
+            if si < cfg.seats.len() {
+                let s = cfg.seats[si]
+                push_bytes(mut out, b"{\"axes\":[")
+                for i in 0u64..s.axes.len() { if i > 0u64 { out.push(44u8) }; append_json_escaped_str(mut out, s.axes[i]) }
+                push_bytes(mut out, b"],\"entities\":[")
+                for i in 0u64..s.entities.len() { if i > 0u64 { out.push(44u8) }; append_json_escaped_str(mut out, s.entities[i]) }
+                push_bytes(mut out, b"],\"ui\":")
+                if s.ui { push_bytes(mut out, b"true") } else { push_bytes(mut out, b"false") }
+                if s.team is .Some(t) { push_bytes(mut out, b",\"team\":"); append_json_escaped_str(mut out, t) }
+                out.push(125u8)
+                return std.text.from_utf8_lossy(out.view_of())
+            }
+        }
+        .None => {}
+    }
+    "{\"axes\":[],\"entities\":[],\"ui\":false}"
+}
+
 /// Projects one tick from shared `TickSlab` + `SpatialGrid` for one viewer, updating
 /// `seat_state` under `cfg.relevancy.byte_budget` with parent-before-child integrity.
 pub fn project_for_seat(
@@ -443,11 +483,50 @@ pub fn project_for_seat(
     rewound: bool,
     move visible_events: Vec<BinaryEvent>,
 ) -> ProjectedPacket {
+    project_for_seat_with_state(
+        cfg, rules, slab, grid, viewer, mut seat_state,
+        from_tick, is_baseline, rewound, move visible_events, "{}", .None,
+    )
+}
+
+/// Full server-projected replication packet builder including filtered `play.state`
+/// redaction, Rust-parity JSON body (`relevancy.rs:766-918`), and `0xB1` binary delta frame.
+pub fn project_for_seat_with_state(
+    cfg: RoomConfig,
+    rules: NetworkRules,
+    slab: TickSlab,
+    grid: SpatialGrid,
+    viewer: ViewerContext,
+    mut seat_state: SeatProjectionState,
+    from_tick: u32,
+    is_baseline: bool,
+    rewound: bool,
+    move visible_events: Vec<BinaryEvent>,
+    play_state_json: str,
+    clock_json: Option<str>,
+) -> ProjectedPacket {
     if is_baseline {
         seat_state.reset()
     }
     let rel = cfg.relevancy
     let radius = viewer.radius_override.unwrap_or(rel.radius)
+
+    // 0. Filter play.state per viewer visibility rules (`stateVisibility`, `stateOwners`, `stateTeams`).
+    let raw_st = play_state_json.trim()
+    let has_play_state = !raw_st.is_empty() && raw_st != "{}" && raw_st != "null"
+    let filtered_state_str: str = if has_play_state {
+        rules.filter_play_state(raw_st, viewer.seat, viewer.team)
+    } else {
+        ""
+    }
+    let state_hash: Option<u64> = if has_play_state {
+        let sb: [u8] = filtered_state_str
+        let dig = pe_codec.digest_bytes(sb)
+        .Some(u64_from_le_bytes_at(dig, 0u64))
+    } else {
+        .None
+    }
+    let include_state = has_play_state && (is_baseline || seat_state.last_state_hash != state_hash)
 
     // 1. Visibility-authorized entities.
     let allowed_ids = Vec.new<u32>()
@@ -654,7 +733,8 @@ pub fn project_for_seat(
     for i in 0u64..visible_events.len() {
         ev_bytes += 8u64 + visible_events[i].id.len() + visible_events[i].kind.len() + visible_events[i].detail.len()
     }
-    let used_bytes: u64 = 56u64 + ack_overhead + removed_net_ids.len() * 2u64 + ev_bytes
+    let state_overhead: u64 = if include_state { filtered_state_str.len() + 4u64 } else { 0u64 }
+    let used_bytes: u64 = 56u64 + ack_overhead + removed_net_ids.len() * 2u64 + ev_bytes + state_overhead
     let budget: u64 = if is_baseline { 100_000_000u64 } else { rel.byte_budget }
 
     let selected_set = Vec.new<u32>()
@@ -703,7 +783,7 @@ pub fn project_for_seat(
         }
     }
 
-    // 8. Topological parent-before-child ordering of selected updates (depth ASC, rank ASC, net_id ASC).
+    // 8. Topological parent-before-child ordering of selected updates (depth ASC, net_id ASC).
     let selected_ordered = Vec.with_capacity<u32>(selected_set.len())
     for i in 0u64..selected_set.len() { selected_ordered.push(selected_set[i]) }
     let si: u64 = 1u64
@@ -724,10 +804,14 @@ pub fn project_for_seat(
         si += 1u64
     }
 
-    // 9. Commit selected entities into seat baseline, introduce new names, encode 0xB1 frame.
+    // 9. Commit selected entities into seat baseline, introduce new names, build JSON + binary entities.
     let names = Vec.new<WireNameBinding>()
     let bin_entities = Vec.with_capacity<BinaryEntityDelta>(selected_ordered.len())
     let selected_ids = Vec.with_capacity<str>(selected_ordered.len())
+    let json_ents = Vec.with_capacity<u8>(64u64 + selected_ordered.len() * 96u64)
+    let json_changed = Vec.with_capacity<u8>(32u64 + selected_ordered.len() * 64u64)
+    json_ents.push(91u8)
+    json_changed.push(123u8)
 
     for i in 0u64..selected_ordered.len() {
         let nid = selected_ordered[i]
@@ -744,8 +828,61 @@ pub fn project_for_seat(
         }
         for ci2 in 0u64..candidates.len() {
             if candidates[ci2].net_id == nid {
-                bin_entities.push(candidates[ci2].delta.duplicate())
-                seat_state.upsert_baseline(nid, ent.duplicate(), candidates[ci2].components.duplicate())
+                let d = candidates[ci2].delta
+                let fc = candidates[ci2].components
+                if !selected_ids.is_empty() {
+                    json_ents.push(44u8)
+                    json_changed.push(44u8)
+                }
+                let ehead = "{\"id\":${json_str_lit(ent.id)},\"netId\":${nid}"
+                let ehb: [u8] = ehead; push_bytes(mut json_ents, ehb)
+                if ent.parent_id is .Some(pid) {
+                    push_bytes(mut json_ents, b",\"parent\":")
+                    append_json_escaped_str(mut json_ents, pid)
+                }
+                if (d.field_mask & BIT_POS) != 0u16 {
+                    push_bytes(mut json_ents, b",\"at\":")
+                    push_f32_3_json(mut json_ents, dequantize_pos(ent.pos))
+                }
+                if (d.field_mask & BIT_ROT) != 0u16 {
+                    push_bytes(mut json_ents, b",\"rotation\":")
+                    push_f32_4_json(mut json_ents, unpack_quat_smallest_three(ent.rot))
+                }
+                if (d.field_mask & BIT_SCALE) != 0u16 {
+                    push_bytes(mut json_ents, b",\"scale\":")
+                    push_f32_3_json(mut json_ents, dequantize_scale(ent.scale))
+                }
+                if (d.field_mask & BIT_VIS) != 0u16 {
+                    if ent.visible { push_bytes(mut json_ents, b",\"visible\":true") }
+                    else { push_bytes(mut json_ents, b",\"visible\":false") }
+                }
+                if (d.field_mask & BIT_ANIM) != 0u16 {
+                    let secs = ent.seconds_ms.to_f32() / 1000.0f32
+                    let anim_s = ",\"clip\":${json_str_lit(ent.clip)},\"seconds\":${pe_codec.fmt_f32_shortest(secs)}"
+                    let ab: [u8] = anim_s; push_bytes(mut json_ents, ab)
+                }
+                if (d.field_mask & BIT_STYLE) != 0u16 {
+                    push_bytes(mut json_ents, b",\"tint\":")
+                    push_f32_3_json(mut json_ents, dequantize_tint(ent.tint))
+                    let st_s = ",\"emission\":${pe_codec.fmt_f32_shortest(dequantize_emission(ent.emission))},\"opacity\":${pe_codec.fmt_f32_shortest(dequantize_opacity(ent.opacity))}"
+                    let sb: [u8] = st_s; push_bytes(mut json_ents, sb)
+                }
+                if (d.field_mask & BIT_COMPONENTS) != 0u16 {
+                    push_bytes(mut json_ents, b",\"components\":")
+                    let cj = fc.to_json_str()
+                    let cjb: [u8] = cj; push_bytes(mut json_ents, cjb)
+                }
+                json_ents.push(125u8)
+
+                append_json_escaped_str(mut json_changed, ent.id)
+                push_bytes(mut json_changed, b":{\"at\":")
+                push_f32_3_json(mut json_changed, dequantize_pos(ent.pos))
+                push_bytes(mut json_changed, b",\"rotation\":")
+                push_f32_4_json(mut json_changed, unpack_quat_smallest_three(ent.rot))
+                json_changed.push(125u8)
+
+                bin_entities.push(d.duplicate())
+                seat_state.upsert_baseline(nid, ent.duplicate(), fc.duplicate())
                 seat_state.remove_starvation(nid)
                 seat_state.total_delivered += 1u64
                 selected_ids.push(ent.id.clone())
@@ -753,11 +890,67 @@ pub fn project_for_seat(
             }
         }
     }
+    json_ents.push(93u8)
+    json_changed.push(125u8)
 
     seat_state.last_tick = slab.tick
+    if include_state {
+        seat_state.last_state_hash = state_hash
+    }
+
+    // 10. Compute projected view digest BEFORE encoding 0xB1 wire frame
+    //     (covers ONLY this viewer's visible baselines, filtered components & filtered state!).
+    let ph = pe_codec.Blake3Hasher.new()
+    ph.update_u32_le(slab.tick)
+    for bi in 0u64..seat_state.baselines.len() {
+        let bl = seat_state.baselines[bi]
+        ph.update_u32_le(bl.net_id)
+        let sh = bl.entity.state_hash
+        ph.update_u32_le((sh & 0xFFFF_FFFFu64).to_u32())
+        ph.update_u32_le((sh >> 32u64).to_u32())
+        let cbytes = bl.components.to_json_bytes()
+        ph.update(cbytes.view_of())
+    }
+    if has_play_state {
+        let fsb: [u8] = filtered_state_str
+        ph.update(fsb)
+    }
+    let projected_digest = ph.finish_hex()
+
+    let state_payload: Option<Vec<u8>> = if include_state {
+        let fsb: [u8] = filtered_state_str
+        let sv = Vec.with_capacity<u8>(fsb.len())
+        push_bytes(mut sv, fsb)
+        .Some(move sv)
+    } else {
+        .None
+    }
+    let clock_payload: Option<Vec<u8>> = match clock_json {
+        .Some(cs) => {
+            let cb: [u8] = cs
+            let cv = Vec.with_capacity<u8>(cb.len())
+            push_bytes(mut cv, cb)
+            .Some(move cv)
+        }
+        .None => .None
+    }
+
     let flags: u8 = FLAG_PROJECTED
         | (if is_baseline { FLAG_BASELINE } else { 0u8 })
         | (if rewound { FLAG_REWOUND } else { 0u8 })
+        | (if viewer.ack_seq is .Some(_) { FLAG_ACK_SEQ } else { 0u8 })
+
+    let json_evs = Vec.new<u8>()
+    if !visible_events.is_empty() {
+        push_bytes(mut json_evs, b",\"events\":[")
+        for ei in 0u64..visible_events.len() {
+            if ei > 0u64 { json_evs.push(44u8) }
+            let ev = visible_events[ei]
+            let row = "{\"tick\":${ev.tick},\"id\":${json_str_lit(ev.id)},\"kind\":${json_str_lit(ev.kind)},\"detail\":${json_str_lit(ev.detail)}}"
+            let rb: [u8] = row; push_bytes(mut json_evs, rb)
+        }
+        json_evs.push(93u8)
+    }
 
     let frame = BinaryDeltaFrame {
         flags
@@ -768,25 +961,49 @@ pub fn project_for_seat(
         next_seq: viewer.next_seq
         seat: match viewer.seat { .Some(s) => s.to_u8(), .None => PLAYER_NONE }
         generation: viewer.generation
-        digest: ""
+        digest: projected_digest.clone()
         names: move names
         entities: move bin_entities
         removed: move removed_net_ids
-        state_json: .None
+        state_json: move state_payload
         events: move visible_events
-        clock_json: .None
+        clock_json: move clock_payload
         commits: Vec.new<WireCommit>()
         ack_seq: viewer.ack_seq
         ack_tick: viewer.ack_tick
     }
     let wire_bytes = encode_delta(frame)
-    let projected_digest = pe_codec.digest(wire_bytes.view_of())
-    frame.digest = projected_digest.clone()
+
+    let rem_j = Vec.new<u8>()
+    rem_j.push(91u8)
+    for ri2 in 0u64..removed_ids.len() {
+        if ri2 > 0u64 { rem_j.push(44u8) }
+        append_json_escaped_str(mut rem_j, removed_ids[ri2])
+    }
+    rem_j.push(93u8)
+
+    let role_s = if viewer.seat is .Some(_) { "player" } else { "spectator" }
+    let is_spec = viewer.seat is .None
+    let seat_j = match viewer.seat { .Some(s) => "${s}", .None => "null" }
+    let max_pred = if viewer.seat is .Some(_) { cfg.max_prediction } else { 0u32 }
+    let budget_j = if is_baseline { "null" } else { "${rel.byte_budget}" }
+    let rew_f = if rewound { ",\"rewound\":true" } else { "" }
+    let ack_f = match viewer.ack_seq {
+        .Some(aseq) => ",\"ackSeq\":${aseq},\"lastAckSeq\":${aseq},\"ackTick\":${viewer.ack_tick.unwrap_or(slab.tick)}"
+        .None => ""
+    }
+    let st_f = if include_state { ",\"state\":${filtered_state_str}" } else { "" }
+    let clk_f = match clock_json {
+        .Some(cs) => ",\"clock\":${cs}"
+        .None => ""
+    }
+    let json_body = "{\"protocol\":${json_str_lit(PROTOCOL)},\"mode\":\"projected\",\"baseline\":${is_baseline},\"role\":${json_str_lit(role_s)},\"spectator\":${is_spec},\"client\":${json_str_lit(viewer.client_id)},\"generation\":${viewer.generation},\"seat\":${seat_j},\"handshake\":${cfg.handshake_json()},\"slot\":${seat_slot_json(cfg, viewer.seat)},\"serverTick\":${slab.tick},\"status\":null,\"from\":${from_tick},\"to\":${slab.tick},\"ack\":${viewer.ack},\"next\":${viewer.next_seq},\"maxPrediction\":${max_pred},\"lastRequested\":0,\"digest\":${json_str_lit(projected_digest)},\"entities\":${std.text.from_utf8_lossy(json_ents.view_of())},\"changed\":${std.text.from_utf8_lossy(json_changed.view_of())},\"removed\":${std.text.from_utf8_lossy(rem_j.view_of())},\"deferred\":${deferred_ids.len()},\"budgetBytes\":${budget_j}${rew_f}${ack_f}${st_f}${std.text.from_utf8_lossy(json_evs.view_of())}${clk_f}}"
 
     ProjectedPacket {
         binary: move frame
         wire_bytes: move wire_bytes
         projected_digest: move projected_digest
+        json_body: move json_body
         selected_ids: move selected_ids
         deferred_ids: move deferred_ids
         removed_ids: move removed_ids

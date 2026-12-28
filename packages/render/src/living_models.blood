@@ -16,6 +16,8 @@ const JOINT_BYTES: u64 = 128u64
 priv struct TableRow { words: [u32; 4] }
 
 pub struct LivingModels {
+    materials_moving: bool = false
+    material_overlays: Vec<MaterialDress> = []
     pub shown: Vec<ShownActor>
     /// One of each of these for each model of the lists
     pub models: Vec<ShownModel>
@@ -30,6 +32,8 @@ pub struct LivingModels {
     pub light: ActorLight
     /// Those whose models can break, sorted
     breaks: Vec<str>
+    piece_rows: Vec<u64>
+    pieces: Vec<world.ShownPieces>
     joints: SentRows
     table: SentRows
     rows: Vec<TableRow>
@@ -56,12 +60,15 @@ pub fn LivingModels.of(
     let posed = PiecePoses.new(cast, models, poses)
     let light = ActorLight.new(cast, models)
     let breaks = breakable_ones(cast)
+    let piece_rows = [states.row_of(id) ?? states.rows.len() for id in breaks]
+    let pieces = [world.ShownPieces.new() for _ in breaks]
     let front = posed.room * TABLE_ROW
     let table = k.buffer(.Geometry, "shapes and layered shading", std.num.max(front + std.num.max(most, deltas.len()) * STEP_BYTES, TABLE_ROW), gpu.BUF_STORAGE)?
     if !deltas.is_empty() { k.dev.queue_write_buffer(table, front.to_u32(), std.pod.slice_to_bytes<art.MorphDelta>(deltas))? }
     let SceneCast { actors, shown, slabs, .. } = move cast
     let l = LivingModels {
         shown: move shown, models: move models, poses: move poses, shapes: move shapes, tracks: move tracks, states: move states, posed: move posed, slabs: move slabs, light: move light, breaks: move breaks
+        piece_rows: move piece_rows, pieces: move pieces
         joints: SentRows.new(mut k, .Geometry, "model joints", gpu.BUF_STORAGE, 64u64 * JOINT_BYTES)?, table: SentRows.over(table, front, .Geometry, gpu.BUF_STORAGE), rows: []
     }
     (move l, move actors)
@@ -78,23 +85,91 @@ pub fn LivingModels.geometry(l: LivingModels, vertices: pe_gpu_abi.Buffer, indic
 }
 
 /// The world has taken a step. Call this after each, also if no picture lies between two of them.
-pub fn LivingModels.tick(mut l: LivingModels, now: world.Poses) { l.states.tick(now) }
+pub fn LivingModels.tick(mut l: LivingModels, now: world.Poses, projected: bool = false) { l.states.tick(now, projected) }
 
 /// The next picture is the part `t` of the way from one tick to the next. `cut` is for a jump, after which
 /// nothing is kept.
 pub fn LivingModels.step(mut l: LivingModels, now: world.Poses, t: f32, seconds: f32, cut: bool) {
+    l.step_resident(now, t, seconds, cut, [])
+}
+
+priv fn LivingModels.step_resident(mut l: LivingModels, now: world.Poses, t: f32, seconds: f32, cut: bool, draw: [DrawModel], pivot: Option<pe_math.Mat4> = .None, hands: XrOverrides = XrOverrides {}) {
     let _ = l.states.blend(t)
-    l.posed.make(l.models, l.poses, l.tracks, l.states, now, seconds, cut)
+    l.states.track(hands)
+    l.posed.make_resident(l.models, l.poses, l.tracks, l.states, now, seconds, cut, draw, pivot)
 }
 
 /// Whose model has another one for its pieces. Before each `step` the world is asked about these, see
 /// `set_pieces`.
+/// Keep the actor and page snapshots together throughout pose preparation. A withdrawn
+/// rig skips its work without delaying any other model in the roster.
+pub fn SceneModels.step_living(mut scene: SceneModels, now: world.Poses, t: f32, seconds: f32, cut: bool, pivot: Option<pe_math.Mat4> = .None, hands: XrOverrides = XrOverrides {}) {
+    scene.lists.frame.preview_changed = scene.lists.frame.viewmodel_preview != pivot
+    scene.lists.frame.viewmodel_preview = pivot
+    if scene.living.is_empty() { return }
+    scene.living[0u64].step_resident(now, t, seconds, cut, scene.lists.models, pivot, hands)
+}
+
 pub fn LivingModels.breakables(l: LivingModels) -> [str] from { l } { l.breaks }
 
 /// Where the pieces of an entity's model are, or that it is whole. Call this each time after `Run.pieces_into` has
 /// filled the list, for only what that has changed is taken over. One that is `still` can be left out.
 pub fn LivingModels.set_pieces(mut l: LivingModels, entity: str, pieces: world.ShownPieces) {
     if l.states.row_of(entity) is .Some(row) { l.states.scatter(row, pieces) }
+}
+
+/// Carry the plugin's model-space joint samples into the same actor rows used
+/// for skinning, visibility, shadow casters and ray objects. Sample once per
+/// picture, including sub-tick animation when no new game tick has run.
+pub fn Painter.sample_pieces<P: world.PluginServices>(mut p: Painter, plugins: P, alpha: f32, jump: bool) {
+    if p.scene.is_empty() || p.scene[0u64].living.is_empty() { return }
+    p.scene[0u64].living[0u64].sample_pieces(plugins, alpha, jump)
+}
+
+priv fn LivingModels.sample_pieces<P: world.PluginServices>(mut l: LivingModels, plugins: P, alpha: f32, jump: bool) {
+    if l.breaks.is_empty() { return }
+    let t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+    for i in 0u64..l.breaks.len() {
+        let row = l.piece_rows[i]
+        if row >= l.states.rows.len() { continue }
+        let version = world.PluginServices.pieces_version(plugins, l.breaks[i], t) ?? 0u64
+        if !jump && version == l.pieces[i].version { continue }
+        if jump { l.pieces[i].forget() }
+        if version == 0u64 || !world.PluginServices.pieces_into(plugins, l.breaks[i], t, mut l.pieces[i]) {
+            l.pieces[i].clear()
+        }
+        l.states.scatter(row, l.pieces[i])
+    }
+}
+
+/// Offscreen workers may retain only the sampled poses after the plugin
+/// state has gone away. Such a sample represents a complete picture.
+pub fn Painter.replace_pieces(mut p: Painter, samples: [world.ShownPieces], names: [str]) {
+    if p.scene.is_empty() || p.scene[0u64].living.is_empty() { return }
+    p.scene[0u64].living[0u64].replace_pieces(samples, names)
+}
+
+priv fn LivingModels.replace_pieces(mut l: LivingModels, samples: [world.ShownPieces], names: [str]) {
+    for i in 0u64..l.breaks.len() {
+        let row = l.piece_rows[i]
+        if row >= l.states.rows.len() { continue }
+        let found = false
+        for j in 0u64..std.num.min(samples.len(), names.len()) {
+            if names[j] != l.breaks[i] { continue }
+            if samples[j].version != 0u64 {
+                // Mark all joints dirty, even when two saves have the same version.
+                l.states.rows[row].pieces = .None
+                l.states.scatter(row, samples[j])
+                found = true
+            }
+            break
+        }
+        if !found && l.states.rows[row].pieces is .Some(_) {
+            l.pieces[i].clear()
+            l.states.scatter(row, l.pieces[i])
+        }
+        l.pieces[i].forget()
+    }
 }
 
 /// The finer mesh of a model has come in, for all but the lists. `first` is its first displacement.
@@ -110,7 +185,9 @@ pub fn LivingModels.refine(mut l: LivingModels, mut k: Keeper, n: ModelNews) fai
 }
 
 /// Finds what a picture shows of the actors.
-fn LivingModels.prepare(mut l: LivingModels, mut lists: InstanceLists) { lists.prepare_posed(l.states.rows, l.poses, mut l.posed) }
+fn LivingModels.prepare(mut l: LivingModels, mut lists: InstanceLists) {
+    lists.prepare_posed(l.states.rows, l.poses, mut l.posed, l.shapes, l.light.limit == 0u64, std.num.max(l.light.limit, l.light.compact_room))
+}
 
 /// Sends the joints and shapes that `prepare` found. Returns whether the joints have another buffer now.
 fn LivingModels.send(mut l: LivingModels, mut k: Keeper) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
@@ -138,12 +215,12 @@ priv fn LivingModels.put_rubble(mut l: LivingModels, mut k: Keeper, i: u64, rows
 }
 
 /// `look_around` for these actors. Everyone has then heard who has moved.
-fn LivingModels.look_around(mut l: LivingModels, lists: InstanceLists, mut k: Keeper, mut light: Light, mut f: FrameBlock, p: Picture, fresh: bool) fails { pe_gpu_abi.AbiError } {
+fn LivingModels.look_around(mut l: LivingModels, lists: InstanceLists, mut k: Keeper, mut light: Light, mut f: FrameBlock, p: Picture, fresh: bool, traces: bool) fails { pe_gpu_abi.AbiError } {
     l.light.follow(lists, l.shown, l.shapes, l.poses, l.states, l.posed)
     l.states.heard()
     light.traced.refit(mut k.dev, light.bounced.card.rows, l.light.updates)?
     l.light.updates.clear()
-    let others = light.traced.enter(mut f, p.traces && !p.tier.is_compact())
+    let others = light.traced.enter(mut f, traces)
     let rows = [p.lamps[i].light for i in 0u64..p.lamps.len()]
-    light.bounced.follow(mut k, mut f, light.lamps.cells, BounceAsk { focus: p.lens.target, fresh, others }, p.terrain, p.ground(), l.light.boxes, [], rows.view_of())?
+    light.bounced.follow(mut k, mut f, light.lamps.cells, BounceAsk { focus: p.lens.light_focus(), receiver: p.lens.probe_target, fresh, others, film: p.lens.rays }, p.terrain, p.ground(), l.light.boxes, p.extra_boxes.view_of(), rows.view_of())?
 }

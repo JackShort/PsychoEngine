@@ -1,0 +1,2732 @@
+/// End-to-end Pure-Venom (`caps: []`) tests for `targets/player-web`:
+/// - Real `tests/fixtures/first-game` playback matching all 5 Rust `origin/main` BLAKE3 digests
+///   (`ticks 0, 1, 2, 60, 300`), `seek`, `save`/`restore`, `settled_pose_ops`, terrain grid, and
+///   live `pe-gpu-abi` project rendering!
+/// - Real `tests/fixtures/bell-yard` playback with controls (`throw`), non-zero 48 kHz stereo PCM
+///   via `packages/sound` & graph cues (`throw`/`bounce`/`bell`), physics-backed `WebSoundProbe`
+///   wall occlusion, and `WebCameraArm` obstruction pull-in!
+/// - Active `pe-ocean` plugin execution inside `WebPluginSet` + live ocean GPU render pass!
+/// - Portable UI (`WebUiSession` + `interface` + `pe_render.encode_ui_overlay`)!
+namespace pe_player_web
+
+priv const FIRST_GAME_WORLD_JSON: str = """
+{
+  "game": {
+    "schema": 1,
+    "id": "first-game",
+    "name": "First Game",
+    "scene": "main",
+    "seed": 1,
+    "tickLimit": 600,
+    "rules": "game",
+    "environment": { "waterY": -10.0 },
+    "play": {
+      "state": { "n": 0 },
+      "controls": { "move": false, "actions": [] },
+      "physics": { "gravity": [0, -9.81, 0] }
+    },
+    "terrain": {
+      "form": "flat",
+      "water": "dry",
+      "seed": 83,
+      "elevation": 0.0,
+      "relief": 1.65,
+      "wavelength": 19.0,
+      "center": [0.0, 0.0],
+      "radius": [32.0, 32.0],
+      "shore": 8.0,
+      "maxGrade": 0.73,
+      "wadeDepth": 0.12,
+      "turf": "#54603c",
+      "beach": "#d8be81",
+      "trail": "#b68d5c",
+      "waterColor": "#197084",
+      "paths": [],
+      "brushes": [],
+      "field": null
+    }
+  },
+  "scene": {
+    "schema": 1,
+    "scene": "main",
+    "entities": [
+      {
+        "id": "camera",
+        "name": "Camera",
+        "tags": [],
+        "components": {
+          "Transform": { "translation": [0, 3, 9], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+          "Camera": { "target": [0, 1, 0], "fov": 50 }
+        }
+      },
+      {
+        "id": "crate",
+        "name": "Crate",
+        "tags": [],
+        "components": {
+          "Transform": { "translation": [0, 4, 0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+          "Body": {
+            "kind": "dynamic",
+            "shape": { "type": "box", "halfExtents": [0.5, 0.5, 0.5] },
+            "mass": 1,
+            "buoyancy": 1.5
+          }
+        }
+      },
+      {
+        "id": "floor",
+        "name": "Floor",
+        "tags": [],
+        "components": {
+          "Transform": { "translation": [0, 0.5, 0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+          "Body": {
+            "kind": "static",
+            "shape": { "type": "box", "halfExtents": [5, 0.5, 5] }
+          }
+        }
+      }
+    ]
+  },
+  "scripts": {
+    "game": "pub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state) }"
+  }
+}
+"""
+
+priv const BELL_YARD_BUNDLE_JSON: str = """
+{
+  "game": {
+    "schema": 1,
+    "id": "bell-yard",
+    "name": "Bell Yard",
+    "scene": "main",
+    "seed": 1,
+    "tickLimit": 36000,
+    "rules": "game",
+    "environment": { "waterY": -0.6 },
+    "play": {
+      "state": { "attempts": 0, "rung": 0, "air": 0, "charge": 0, "hit": false },
+      "controls": {
+        "move": false,
+        "actions": [{ "id": "throw", "label": "Throw", "key": "Space", "mouse": 0 }]
+      },
+      "audio": {
+        "cues": {
+          "chime": { "bus": "effects", "preset": "bell", "gain": 0.5 }
+        },
+        "events": {
+          "bell.ring": { "cue": "chime" }
+        },
+        "graphs": {
+          "throw": { "duration": 0.18, "gain": 0.12, "nodes": [{ "id": "air", "type": "noise", "seed": 5 }] },
+          "bounce": { "duration": 0.12, "gain": 0.2, "nodes": [{ "id": "thud", "type": "oscillator", "hz": 110 }] },
+          "bell": { "duration": 1.2, "gain": 0.2, "nodes": [{ "id": "tone", "type": "oscillator", "hz": 660 }] }
+        }
+      },
+      "physics": { "gravity": [0.0, -9.81, 0.0], "substeps": 2, "iterations": 8 }
+    },
+    "terrain": { "form": "flat", "water": "dry", "elevation": 0.0 }
+  },
+  "scenes": {
+    "main": {
+      "schema": 1,
+      "scene": "main",
+      "entities": [
+        {
+          "id": "camera",
+          "name": "Opening",
+          "tags": [],
+          "components": {
+            "Transform": { "translation": [3.4, 2.3, 8.2], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+            "Camera": { "target": [-0.3, 1.7, -1.0], "fov": 52.0 }
+          }
+        },
+        {
+          "id": "floor",
+          "name": "floor",
+          "tags": [],
+          "components": {
+            "Transform": { "translation": [0.0, 0.1, 0.0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+            "Body": { "kind": "static", "shape": { "type": "box", "halfExtents": [4.5, 0.1, 8.0] } }
+          }
+        },
+        {
+          "id": "wall",
+          "name": "wall",
+          "tags": [],
+          "components": {
+            "Transform": { "translation": [0.0, 1.6, -6.0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+            "Body": { "kind": "static", "shape": { "type": "box", "halfExtents": [4.5, 1.6, 0.15] } }
+          }
+        },
+        {
+          "id": "bell",
+          "name": "bell",
+          "tags": [],
+          "components": {
+            "Transform": { "translation": [0.0, 2.35, -3.0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+            "Body": { "kind": "static", "shape": { "type": "box", "halfExtents": [0.55, 0.6, 0.55] } }
+          }
+        },
+        {
+          "id": "ball",
+          "name": "ball",
+          "tags": [],
+          "components": {
+            "Transform": { "translation": [0.0, 0.38, 5.0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+            "Body": { "kind": "dynamic", "shape": { "type": "sphere", "radius": 0.18 }, "mass": 0.6, "restitution": 0.6 }
+          }
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "game": "pub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state) }"
+  }
+}
+"""
+
+priv fn pcm_has_signal(samples: [f32]) -> bool {
+    let peak: f32 = 0.0f32
+    for i in 0u64..samples.len() {
+        let a = std.f32.abs(samples[i])
+        if a > peak { peak = a }
+    }
+    peak > 1.0e-4f32
+}
+
+test "first-game matches exact Rust BLAKE3 digests across ticks 0, 1, 2, 60, 300 plus seek, save/restore, and live GPU frame" {
+    let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
+    assert g.started_as_game
+    assert g.read_issues.is_empty()
+
+    // Exact Rust origin/main BLAKE3 digests (from packages/engine/src/first_game_tests.blood)
+    assert g.digest() == "c5e8b5ca97feb4d10b3848f776385ac229f7cb700c0549b51f96d4a77c97291b"
+
+    assert g.advance(1u32) == .Ok(1u32)
+    assert g.digest() == "773e6611b965fde25931bfe54cbc9bc254fb421c51ff4d5fcddb9641e5f1046c"
+
+    assert g.advance(1u32) == .Ok(2u32)
+    assert g.digest() == "6d392e392afcc6c023ab65b9d32982c1c0dec8c8eaa77354b67452bee951f3fb"
+
+    assert g.advance(58u32) == .Ok(60u32)
+    assert g.digest() == "c13e0c57a195eb3c6eebf197ae64bb1aba085b2132fffba1981ae6b403da2e73"
+
+    assert g.advance(240u32) == .Ok(300u32)
+    assert g.digest() == "01330770dcb7b912a2d7ded5667620129fe178220ed1b18e7607a4cb0b26ae47"
+
+    // Crate fell from y=4.0 onto floor top (y=1.0) -> center near y=1.5
+    let .Some(crate_pose) = g.run.state.play.physics.pose("crate") else { assert false; return }
+    assert crate_pose.translation[1u64] < 1.6f32 && crate_pose.translation[1u64] > 1.3f32
+
+    // Settled pose ops records the crate's new resting Transform
+    let ops = g.settled_pose_ops_json()
+    assert ops.contains("\"entity\":\"crate\"")
+
+    // Terrain 257x257 height grid
+    assert g.build_terrain_grid() == 66049u64
+
+    // Save -> Restore roundtrip on a fresh session (must include `seen` and match `full_recording` 1:1!)
+    let saved = g.save_json()
+    assert saved.contains("\"seen\":\"")
+    assert saved == g.run.full_recording().text()
+    let .Ok(other) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
+    assert other.restore_json(saved) is .Ok(())
+    assert other.run.state.tick == 300u32
+    assert other.digest() == "01330770dcb7b912a2d7ded5667620129fe178220ed1b18e7607a4cb0b26ae47"
+
+    // Seek backward to tick 60 matches exact tick-60 digest
+    assert g.seek(60u32) == .Ok(60u32)
+    assert g.digest() == "c13e0c57a195eb3c6eebf197ae64bb1aba085b2132fffba1981ae6b403da2e73"
+
+    // Live WebGPU frame driven by first-game via Wasm export handles
+    let gh = hot_box_game_session(move g)
+    let gpu_h = pe_gpu_open_for_game(320u32, 180u32, gh)
+    assert gpu_h != 0u64
+    let hdr: [u32; 12] = [0u32; 12]
+    assert pe_gpu_frame_game(gpu_h, gh, 1.0f32, 1.0f32 / 60.0f32, mut hdr) == 1u32
+    // Header word 1 = cmd_words, word 4 = frame_num, word 5 = draw_calls
+    assert hdr[1u64] > 0u32
+    assert hdr[4u64] == 1u32
+    assert hdr[5u64] >= 2u32
+    assert pe_gpu_close(gpu_h)
+    assert pe_game_close(gh)
+}
+
+test "bell-yard bundle runs with controls, non-zero 48 kHz audio PCM, acoustic probe, and camera arm collision" {
+    let .Ok(g) = WebGameSession.open(BELL_YARD_BUNDLE_JSON, []) else { assert false; return }
+    assert g.started_as_game
+    // Like Game.bindings, resolve exactly the supplied layout. The caller
+    // reads controls from the game bundle before requesting its bindings.
+    let .Ok(empty) = g.bindings_json("{}", "{}") else { assert false; return }
+    assert !empty.contains("\"id\":\"throw\"")
+    let .Ok(bundle) = try std.json.Value.parse(BELL_YARD_BUNDLE_JSON) else { assert false; return }
+    let .Some(game) = bundle.get_view("game") else { assert false; return }
+    let .Some(play) = game.get_view("play") else { assert false; return }
+    let .Some(controls) = play.get_view("controls") else { assert false; return }
+    let .Ok(bj) = g.bindings_json(controls.encode(), "{}") else { assert false; return }
+    assert bj.contains("\"id\":\"throw\"")
+
+    // Enqueue real player input and step 10 ticks
+    assert g.controls("{\"throw\":1}") == .Ok(1u32)
+    assert g.advance(10u32) == .Ok(10u32)
+    assert g.run.state.orders == 1u32
+
+    // Trigger bell.ring event + verify packages/sound mixer produces real non-zero 48 kHz stereo PCM
+    // (1600 frames = 33.3 ms covers `packages/sound` SOON+GUESS scheduling latency = 15 ms!)
+    // Trigger bell.ring event at tick 10 + verify packages/sound mixer produces real non-zero 48 kHz
+    // stereo PCM at exact sample-accurate tick time (tick 10 is 9/60s + 15ms = 0.165s = frame 7920).
+    let _ = g.trigger("bell.ring", "{}")
+    assert g.sound_bank.conductor.counts.events > 0u64
+    assert g.sound_bank.conductor.counts.scheduled > 0u64
+    assert g.sound_bank.mixer.voice_count() > 0u64
+    assert g.render_audio(8800u64) == 17600u64
+    assert g.sound_bank.mixer.loudest > 0.01f32
+    assert pcm_has_signal(g.last_pcm.view_of())
+
+    // Verify bell-yard procedural audio graphs (`throw`, `bounce`, `bell`) synthesize non-zero stereo PCM
+    let .Ok(bell_pcm) = g.sound_bank.clip_pcm("bell") else { assert false; return }
+    assert bell_pcm.len() == 57600u64 * 2u64
+    assert pcm_has_signal(bell_pcm.view_of())
+    let .Ok(throw_pcm) = g.sound_bank.clip_pcm("throw") else { assert false; return }
+    assert pcm_has_signal(throw_pcm.view_of())
+
+    // Verify SoundBank offline mixdown + report JSON produce non-zero PCM for bell-yard finite cue `bounce`
+    let .Ok(bounce_mix) = g.sound_bank.mix("{\"samples\":256,\"events\":[{\"sample\":0,\"cue\":\"bounce\",\"gain\":0.8}]}") else { assert false; return }
+    assert bounce_mix.pcm.len() == 256u64 * 2u64
+    assert pcm_has_signal(bounce_mix.pcm.view_of())
+    let .Ok(bounce_rep) = g.sound_bank.report_json() else { assert false; return }
+    assert bounce_rep.contains("\"voices\":[") && bounce_rep.contains("\"cue\":\"bounce\"")
+    // And an idle stream_buses step returns finite silence on all 5 stereo buses
+    let .Ok(bus_pcm) = g.sound_bank.stream_buses("[]", 256u64) else { assert false; return }
+    assert bus_pcm.len() == 256u64 * 5u64 * 2u64
+
+    // Verify physics-backed acoustic occlusion across bell-yard's wall at z=-6.0
+    assert WebSoundProbe.open("{}") is .Ok(.None)
+    let config = "{\"graphs\":{\"tick\":{\"duration\":0.1,\"nodes\":[{\"id\":\"n\",\"type\":\"oscillator\",\"hz\":330}]}},\"graphMix\":{\"spatial\":{\"occlusion\":{\"rays\":1,\"ignore\":[\"bell\",\"ball\"],\"default\":{\"transmission\":0.25,\"lowpass\":750}}}}}"
+    let events = "[{\"voice\":\"behind\",\"packet\":{\"cue\":\"tick\",\"at\":[0,1.5,-8]}},{\"voice\":\"before\",\"packet\":{\"cue\":\"tick\",\"at\":[0,1.5,-2]}}]"
+    let .Ok(.Some(probe)) = WebSoundProbe.open(config) else { assert false; return }
+    let slots = probe.view_of_mut()
+    let .Ok(measured) = slots[0u64].measure(g.run.state.play, g.run.state.tick, [0.0f32, 1.5f32, 2.0f32], events) else { assert false; return }
+    let .Ok(.List { items: sound_rows }) = (try std.json.Value.parse(measured)) else { assert false; return }
+    assert sound_rows.len() == 2u64
+    let .Some(.List { items: muffled }) = sound_rows[0u64].get_view("obstruction") else { assert false; return }
+    let .Some(.List { items: clear }) = sound_rows[1u64].get_view("obstruction") else { assert false; return }
+    assert muffled[0u64].as_f64() == .Some(0.25f64) && muffled[1u64].as_f64() == .Some(750.0f64)
+    assert clear[0u64].as_f64() == .Some(1.0f64) && clear[1u64].as_f64() == .Some(20000.0f64)
+
+    // Verify CameraArm collision hits bell first, then with ignore:"bell" pulls eye in front of wall!
+    let arm = WebCameraArm.new()
+    let .Ok(arm_bell) = arm.solve(
+        .Some(g.run.state.play.physics),
+        "{\"eye\":[0,2.0,-10],\"target\":[0,2.0,0],\"fov\":60,\"arm\":{\"radius\":0.25,\"padding\":0.12,\"minimum\":0.5}}",
+        0.0,
+        true,
+    ) else { assert false; return }
+    assert arm_bell.contains("\"obstructed\":true")
+    assert arm_bell.contains("\"entity\":\"bell\"")
+
+    let .Ok(arm_wall) = arm.solve(
+        .Some(g.run.state.play.physics),
+        "{\"eye\":[0,1.5,-10],\"target\":[0,1.5,0],\"fov\":60,\"arm\":{\"radius\":0.25,\"padding\":0.12,\"minimum\":0.5,\"ignore\":\"bell\"}}",
+        0.05,
+        true,
+    ) else { assert false; return }
+    assert arm_wall.contains("\"obstructed\":true")
+    assert arm_wall.contains("\"entity\":\"wall\"")
+}
+
+test "active pe-ocean plugin runs inside WebPluginSet and encodes live Water pass" {
+    let ocean_world = """
+    {
+      "game": {
+        "schema": 1,
+        "id": "sea-test",
+        "name": "Sea Test",
+        "scene": "main",
+        "seed": 7,
+        "tickLimit": 300,
+        "rules": "game",
+        "environment": { "waterY": 0.0 },
+        "pluginConfigs": { "ocean": {} },
+        "play": {
+          "state": {},
+          "controls": { "move": false, "actions": [] },
+          "physics": { "gravity": [0, -9.81, 0] }
+        },
+        "terrain": { "form": "flat", "water": "sea", "elevation": -5.0 }
+      },
+      "scene": {
+        "schema": 1,
+        "scene": "main",
+        "entities": [
+          {
+            "id": "camera",
+            "name": "Camera",
+            "tags": [],
+            "components": {
+              "Transform": { "translation": [0, 4, 10], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+              "Camera": { "target": [0, 0, 0], "fov": 55 }
+            }
+          },
+          {
+            "id": "buoy",
+            "name": "Buoy",
+            "tags": [],
+            "components": {
+              "Transform": { "translation": [0, -0.5, 0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+              "Body": { "kind": "dynamic", "shape": { "type": "sphere", "radius": 0.5 }, "mass": 1.0, "buoyancy": 2.5 }
+            }
+          }
+        ]
+      },
+      "scripts": { "game": "" }
+    }
+    """
+    let .Ok(g) = WebGameSession.open(ocean_world, []) else { assert false; return }
+    assert g.started_as_game
+    assert g.status_json().contains("\"ocean\"")
+    assert g.advance(15u32) == .Ok(15u32)
+
+    let gh = hot_box_game_session(move g)
+    let gpu_h = pe_gpu_open_for_game(320u32, 180u32, gh)
+    let hdr: [u32; 12] = [0u32; 12]
+    assert pe_gpu_frame_game(gpu_h, gh, 1.0f32, 1.0f32 / 60.0f32, mut hdr) == 1u32
+    let empty = Vec.new<u8>()
+    let needed = pe_gpu_read_graph_json(gpu_h, mut empty.items.slice_mut(0u64, 0u64))
+    let graph_buf = Vec.filled<u8>(needed.to_u64(), 0u8)
+    let n = pe_gpu_read_graph_json(gpu_h, mut graph_buf.items.slice_mut(0u64, needed.to_u64()))
+    assert n == needed
+    assert n > 0u32
+    let graph_txt = std.text.from_utf8_lossy(graph_buf.view_of()[0u64..n.to_u64()])
+    assert graph_txt.contains("plugin.ocean.water")
+    assert pe_gpu_close(gpu_h)
+    assert pe_game_close(gh)
+}
+
+test "portable UI session parses CSS/pieces, produces quads + inspect tree + snapshot/restore, and encodes UI GPU pass" {
+    let ui = WebUiSession.new(640u32, 360u32)
+    let frame_req = """
+    {
+      "css": "screen { width: 100%; height: 100%; padding: 12px; } button.play { width: 160px; height: 48px; background: #2266aa; }",
+      "viewport": { "width": 640, "height": 360, "scale": 1 },
+      "pieces": [
+        {
+          "tag": "screen",
+          "props": { "id": "root" },
+          "children": [
+            { "tag": "button", "props": { "id": "start-btn", "class": "play", "onPress": "start" }, "text": "AW" }
+          ]
+        }
+      ],
+      "time": 16
+    }
+    """
+    let .Ok(fb) = ui.frame(frame_req) else { assert false; return }
+    assert fb.contains("\"quadCount\":")
+    assert !fb.contains("\"quadCount\":0")
+    let tree = ui.inspect_tree_json(0u64, 32u64, false)
+    assert tree.contains("start-btn")
+    let snap = ui.snapshot_json()
+    assert ui.restore_json(snap) is .Ok(())
+}
+
+priv fn list_precedes(xs: [str], before: str, after: str) -> bool {
+    let bi: Option<u64> = .None
+    let ai: Option<u64> = .None
+    for i in 0u64..xs.len() {
+        if xs[i] == before { bi = .Some(i) }
+        if xs[i] == after { ai = .Some(i) }
+    }
+    match (bi, ai) {
+        (.Some(b), .Some(a)) => b < a
+        _ => false
+    }
+}
+
+priv fn make_test_wav_16(rate: u32, channels: u64, frames: u64, hz: f64) -> Vec<u8> {
+    let data_bytes = (frames * channels * 2u64).to_u32()
+    let out = Vec.with_capacity<u8>(44u64 + data_bytes.to_u64())
+    let push16 = |mut v: Vec<u8>, n: u16| {
+        v.push((n & 0xffu16).to_u8())
+        v.push(((n >> 8u16) & 0xffu16).to_u8())
+    }
+    let push32 = |mut v: Vec<u8>, n: u32| {
+        v.push((n & 0xffu32).to_u8())
+        v.push(((n >> 8u32) & 0xffu32).to_u8())
+        v.push(((n >> 16u32) & 0xffu32).to_u8())
+        v.push(((n >> 24u32) & 0xffu32).to_u8())
+    }
+    out.push_bytes(b"RIFF")
+    push32(mut out, 36u32 + data_bytes)
+    out.push_bytes(b"WAVEfmt ")
+    push32(mut out, 16u32)
+    push16(mut out, 1u16)
+    push16(mut out, channels.to_u16())
+    push32(mut out, rate)
+    push32(mut out, rate * (channels * 2u64).to_u32())
+    push16(mut out, (channels * 2u64).to_u16())
+    push16(mut out, 16u16)
+    out.push_bytes(b"data")
+    push32(mut out, data_bytes)
+    for f in 0u64..frames {
+        let t = f.to_f64() / rate.to_f64()
+        let s = (16000.0f64 * std.f64.sin(t * hz * 6.283185307179586f64)).to_i32()
+        let u = if s < 0i32 { (65536i32 + s).to_u16() } else { s.to_u16() }
+        for _ in 0u64..channels { push16(mut out, u) }
+    }
+    out
+}
+
+test "all 14 pure-runtime WorldPlugins co-execute in WebPluginSet with topological order, PluginServices, seek, replay, and shift" {
+    let full_world = """
+    {
+      "game": {
+        "schema": 1,
+        "id": "web-all-14-plugins",
+        "name": "Web All 14 Runtime Plugins",
+        "scene": "main",
+        "seed": 19,
+        "tickLimit": 300,
+        "rules": "game",
+        "environment": { "waterY": 0.0, "wind": 4.0, "rain": 0.2 },
+        "pluginConfigs": {
+          "ocean": { "spectral": { "level": 0, "wind": [6, 2], "fetch": 20000, "seed": 7 } },
+          "destruction": {},
+          "atmosphere": {},
+          "vegetation": {},
+          "fluids": {},
+          "vfx": {},
+          "vehicles": {},
+          "cloth": {},
+          "navigation": {},
+          "npc": {
+            "probeEvery": 1,
+            "ai": {
+              "profiles": { "guard": { "range": 12 } },
+              "agents": { "sentry": { "profile": "guard", "policy": "patrol" } },
+              "policies": { "patrol": { "entry": "idle", "modes": { "idle": {} } } }
+            }
+          },
+          "crowds": {},
+          "character-animation": {},
+          "audio": {},
+          "ui": { "enabled": true }
+        },
+        "play": {
+          "state": { "score": 0 },
+          "controls": { "move": false, "actions": [] },
+          "physics": { "gravity": [0, -9.81, 0] },
+          "sdk": { "items": {} },
+          "npc": { "profiles": { "guard": { "range": 12 } }, "agents": { "sentry": { "profile": "guard" } } }
+        },
+        "terrain": { "form": "flat", "water": "sea", "elevation": -4.0 }
+      },
+      "scenes": {
+        "main": {
+          "schema": 1,
+          "scene": "main",
+          "entities": [
+            {
+              "id": "camera",
+              "name": "Camera",
+              "tags": [],
+              "components": {
+                "Transform": { "translation": [0, 5, 12], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+                "Camera": { "target": [0, 0, 0], "fov": 55 }
+              }
+            },
+            {
+              "id": "sentry",
+              "name": "Sentry",
+              "tags": [],
+              "components": {
+                "Transform": { "translation": [2, 1, 0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+                "Body": { "kind": "dynamic", "shape": { "type": "cylinder", "radius": 0.4, "halfHeight": 0.8 }, "mass": 1.0, "buoyancy": 2.0 },
+                "Policy": { "policy": "patrol" }
+              }
+            },
+            {
+              "id": "post",
+              "name": "Post",
+              "tags": [],
+              "components": {
+                "Transform": { "translation": [4, 0, -2], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+                "Spot": { "tags": ["patrol"], "capacity": 1 }
+              }
+            }
+          ]
+        }
+      },
+      "scripts": { "game": "" },
+      "ui": {
+        "jsx": "function view(u){return <screen id='hud'><text id='t'>ok</text></screen>}",
+        "css": "screen{width:400px;height:200px}"
+      }
+    }
+    """
+
+    let .Ok(g) = WebGameSession.open(full_world, []) else { assert false; return }
+    assert g.started_as_game
+    assert g.read_issues.is_empty()
+
+    let active = g.run.plugins.active_names()
+    assert active.len() == 14u64
+
+    // Verify cross-plugin topological edges inside WebPluginSet
+    assert list_precedes(active.view_of(), "atmosphere", "ocean")
+    assert list_precedes(active.view_of(), "ocean", "destruction")
+    assert list_precedes(active.view_of(), "atmosphere", "destruction")
+    assert list_precedes(active.view_of(), "ocean", "fluids")
+    assert list_precedes(active.view_of(), "atmosphere", "fluids")
+    assert list_precedes(active.view_of(), "ocean", "vfx")
+    assert list_precedes(active.view_of(), "atmosphere", "vfx")
+    assert list_precedes(active.view_of(), "ocean", "vegetation")
+    assert list_precedes(active.view_of(), "atmosphere", "vegetation")
+    assert list_precedes(active.view_of(), "ocean", "navigation")
+    assert list_precedes(active.view_of(), "navigation", "npc")
+    assert list_precedes(active.view_of(), "atmosphere", "npc")
+    assert list_precedes(active.view_of(), "ocean", "crowds")
+    assert list_precedes(active.view_of(), "navigation", "crowds")
+    assert list_precedes(active.view_of(), "character-animation", "crowds")
+    assert list_precedes(active.view_of(), "character-animation", "cloth")
+
+    // Verify PluginServices forwarding across domains
+    assert world.PluginServices.has_water(g.run.plugins)
+    assert world.PluginServices.water(g.run.plugins, pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32), 0.25f32) is .Some(_)
+    assert world.PluginServices.air(g.run.plugins, pe_math.Vec3.new(0.0f32, 2.0f32, 0.0f32), 0.25f32) is .Some(_)
+    assert world.PluginServices.walkable(g.run.plugins, pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32)) is .Some(_)
+    let lights = Vec.new<pe_plugin.PluginLight>()
+    world.PluginServices.collect_lights(g.run.plugins, mut lights)
+
+    let d0 = g.digest()
+    assert g.advance(10u32) == .Ok(10u32)
+    let d10 = g.digest()
+    assert g.advance(10u32) == .Ok(20u32)
+    let d20 = g.digest()
+
+    // Seek backward & forward matches bit-exact digests with table preservation!
+    assert g.seek(10u32) == .Ok(10u32)
+    assert g.digest() == d10
+    assert g.seek(0u32) == .Ok(0u32)
+    assert g.digest() == d0
+    assert g.seek(20u32) == .Ok(20u32)
+    assert g.digest() == d20
+
+    // Save + chunked replay_text restore into fresh session matches tick-20 digest bit-for-bit!
+    let saved = g.save_json()
+    let .Ok(fresh) = WebGameSession.open(full_world, []) else { assert false; return }
+    let .Ok(rp) = fresh.replay_text(saved) else { assert false; return }
+    assert rp.advance_n(7u32) == .Ok(false)
+    assert rp.advance_n(7u32) == .Ok(false)
+    assert rp.advance_n(10u32) == .Ok(true)
+    let .Ok(restored_run) = rp.finish() else { assert false; return }
+    fresh.install_replayed_run(move restored_run)
+    assert fresh.run.state.tick == 20u32
+    assert fresh.digest() == d20
+
+    // Floating-origin shift_all: zero-delta is exact no-op, and identical non-zero shift
+    // round-trips remain 100% deterministic across independent 14-plugin sessions
+    let pre_store = world.PluginSet.states(g.run.plugins).digest()
+    assert g.run.plugins.shift_all([0.0f32, 0.0f32, 0.0f32]) is .Ok(())
+    assert world.PluginSet.states(g.run.plugins).digest() == pre_store
+    assert g.run.plugins.shift_all([32.0f32, 0.0f32, -16.0f32]) is .Ok(())
+    assert g.run.plugins.shift_all([-32.0f32, 0.0f32, 16.0f32]) is .Ok(())
+    assert fresh.run.plugins.shift_all([32.0f32, 0.0f32, -16.0f32]) is .Ok(())
+    assert fresh.run.plugins.shift_all([-32.0f32, 0.0f32, 16.0f32]) is .Ok(())
+    assert world.PluginSet.states(g.run.plugins).digest() == world.PluginSet.states(fresh.run.plugins).digest()
+    assert g.advance(5u32) == .Ok(25u32)
+    assert fresh.advance(5u32) == .Ok(25u32)
+    assert g.digest() == fresh.digest()
+}
+
+test "WebPluginSet dry-land game.play.navigation + npc + vehicles + cloth + atmosphere + vegetation" {
+    let land_world = """
+    {
+      "game": {
+        "schema": 1,
+        "id": "web-dry-land-plugins",
+        "name": "Web Dry Land Plugins",
+        "scene": "main",
+        "seed": 11,
+        "tickLimit": 300,
+        "rules": "game",
+        "environment": { "waterY": -10.0, "wind": 3.0 },
+        "pluginConfigs": {
+          "atmosphere": {},
+          "vegetation": {},
+          "vehicles": {},
+          "cloth": {},
+          "navigation": {},
+          "npc": {
+            "probeEvery": 1,
+            "ai": {
+              "profiles": { "runner": { "range": 10 } },
+              "agents": { "scout": { "profile": "runner", "policy": "roam" } },
+              "policies": { "roam": { "entry": "idle", "modes": { "idle": {} } } }
+            }
+          }
+        },
+        "play": {
+          "state": {},
+          "controls": { "move": false, "actions": [] },
+          "physics": { "gravity": [0, -9.81, 0] },
+          "navigation": { "bounds": [-8, -8, 8, 8], "cell": 0.5 },
+          "npc": {
+            "profiles": { "runner": { "range": 10 } },
+            "agents": { "scout": { "profile": "runner" } }
+          }
+        },
+        "terrain": { "form": "flat", "water": "dry", "elevation": 0.0 }
+      },
+      "scenes": {
+        "main": {
+          "schema": 1,
+          "scene": "main",
+          "entities": [
+            {
+              "id": "camera",
+              "name": "Camera",
+              "tags": [],
+              "components": {
+                "Transform": { "translation": [0, 5, 10], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+                "Camera": { "target": [0, 0, 0], "fov": 50 }
+              }
+            },
+            {
+              "id": "scout",
+              "name": "Scout",
+              "tags": [],
+              "components": {
+                "Transform": { "translation": [0, 1, 0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+                "Body": { "kind": "dynamic", "shape": { "type": "cone", "radius": 0.4, "halfHeight": 0.7 }, "mass": 1.0 },
+                "Policy": { "policy": "roam" }
+              }
+            },
+            {
+              "id": "beacon",
+              "name": "Beacon",
+              "tags": [],
+              "components": {
+                "Transform": { "translation": [3, 0, -2], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+                "Spot": { "tags": ["roam"], "capacity": 1 }
+              }
+            }
+          ]
+        }
+      },
+      "scripts": { "game": "" }
+    }
+    """
+
+    let .Ok(g) = WebGameSession.open(land_world, []) else { assert false; return }
+    assert g.started_as_game
+    assert g.read_issues.is_empty()
+    let active = g.run.plugins.active_names()
+    assert active.len() == 6u64
+    assert list_precedes(active.view_of(), "navigation", "npc")
+    assert list_precedes(active.view_of(), "atmosphere", "vegetation")
+    assert !world.PluginServices.has_water(g.run.plugins)
+    assert world.PluginServices.walkable(g.run.plugins, pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32)) is .Some(_)
+    assert g.advance(15u32) == .Ok(15u32)
+    let d15 = g.digest()
+    assert g.seek(0u32) == .Ok(0u32)
+    assert g.seek(15u32) == .Ok(15u32)
+    assert g.digest() == d15
+}
+
+test "WebSoundBank delegates 1:1 to packages/sound with all 11 DSP ops, endless graphs, parameters, IMA-ADPCM, mix, and soundEvents" {
+    let cfg = """
+    {
+      "parameters": {
+        "throttle": { "default": 0.2, "min": 0.0, "max": 1.0, "smoothMs": 10 }
+      },
+      "graphs": {
+        "rich": {
+          "duration": 0.25,
+          "gain": 0.7,
+          "seed": 42,
+          "nodes": [
+            { "id": "lfo", "type": "oscillator", "wave": "sine", "hz": 18 },
+            { "id": "carrier", "type": "oscillator", "wave": "sawtooth", "hz": { "keys": [[0, 220], [0.25, 440]] }, "modulator": "lfo", "depth": 90 },
+            { "id": "sub", "type": "oscillator", "wave": "square", "hz": 110 },
+            { "id": "am", "type": "multiply", "a": "carrier", "b": "sub" },
+            { "id": "air", "type": "noise", "color": "pink", "seed": 7 },
+            { "id": "filt", "type": "filter", "mode": "bandpass", "input": "air", "hz": { "keys": [[0, 2400], [0.25, 600]] }, "q": 2.5 },
+            { "id": "sum", "type": "mix", "inputs": ["am", "filt"] },
+            { "id": "drv", "type": "drive", "input": "sum", "amount": 4.0, "mix": 0.7 },
+            { "id": "env", "type": "envelope", "input": "drv", "attack": 0.01, "decay": 0.06, "sustain": 0.6, "release": 0.05 },
+            { "id": "pan", "type": "gain", "input": "env", "gain": 0.8, "pan": -0.5 },
+            { "id": "dly", "type": "delay", "input": "pan", "seconds": 0.03, "feedback": 0.4, "mix": 0.4, "pingPong": true },
+            { "id": "rev", "type": "reverb", "input": "dly", "room": 0.65, "damping": 0.35, "mix": 0.3 }
+          ],
+          "output": "rev"
+        },
+        "sampled": {
+          "duration": 0.15,
+          "gain": 0.8,
+          "nodes": [
+            { "id": "s", "type": "sample", "file": "tone", "loop": true, "rate": 1.25 },
+            { "id": "lp", "type": "filter", "mode": "lowpass", "input": "s", "hz": 3200 }
+          ],
+          "output": "lp"
+        },
+        "motor": {
+          "continuous": true,
+          "gain": 0.6,
+          "fade": 0.005,
+          "nodes": [
+            { "id": "osc", "type": "oscillator", "wave": "sawtooth", "hz": { "parameter": "throttle", "scale": 400, "bias": 150 } },
+            { "id": "flt", "type": "filter", "mode": "lowpass", "input": "osc", "hz": 1800 }
+          ],
+          "output": "flt"
+        }
+      },
+      "graphMix": {
+        "spatial": { "panning": "pan" },
+        "zones": [
+          { "id": "hall", "center": [0, 1, 0], "halfExtents": [4, 2, 4], "send": 0.8, "fade": 2.0, "room": 0.75 }
+        ]
+      }
+    }
+    """
+
+    let .Ok(b1) = WebSoundBank.open(cfg) else { assert false; return }
+    let .Ok(b2) = WebSoundBank.open(cfg) else { assert false; return }
+
+    // Bind WAV sample + verify IMA-ADPCM decoding through sound.encode_adpcm_stream -> bind_sample
+    let wav = make_test_wav_16(24000u32, 1u64, 4800u64, 300.0f64)
+    assert b1.bind_sample("tone", wav.view_of()) is .Ok(_)
+    assert b2.bind_sample("tone", wav.view_of()) is .Ok(_)
+    assert b1.inspect_json().contains("\"ready\":true")
+
+    // 1. All 11 DSP ops bake deterministically with identical PCM & clip_info JSON
+    let .Ok(c1) = b1.clip_pcm("rich") else { assert false; return }
+    let .Ok(c2) = b2.clip_pcm("rich") else { assert false; return }
+    assert c1.len() == 12000u64 * 2u64
+    assert c1.len() == c2.len()
+    for i in 0u64..c1.len() { assert c1[i].to_bits() == c2[i].to_bits() }
+    assert pcm_has_signal(c1.view_of())
+
+    let .Ok(info) = b1.clip_info_json("rich") else { assert false; return }
+    assert info.contains("\"frames\":12000")
+    assert info.contains("\"digest\":\"")
+
+    // 2. Sample node plays decoded WAV cleanly
+    let .Ok(sc) = b1.clip_pcm("sampled") else { assert false; return }
+    assert sc.len() == 7200u64 * 2u64 && pcm_has_signal(sc.view_of())
+
+    // 3. Endless continuous graph streams live across 10 spatial stereo buses + merged stereo
+    let .Ok(stream1) = b1.stream_buses("[{\"sample\":0,\"listener\":{\"eye\":[0,0,0],\"target\":[0,0,-1]}},{\"sample\":0,\"cue\":\"motor\",\"instance\":\"m\",\"at\":[-4,0,-2]},{\"sample\":128,\"parameter\":\"throttle\",\"value\":0.9}]", 512u64) else { assert false; return }
+    assert stream1.len() == 512u64 * 20u64
+    assert pcm_has_signal(stream1.view_of())
+    let si = b1.stream_inspect_json()
+    assert si.contains("\"active\":[") && si.contains("\"instance\":\"m\"")
+
+    let .Ok(st2) = b1.stream_stereo("[]", 128u64) else { assert false; return }
+    assert st2.len() == 128u64 * 2u64 && pcm_has_signal(st2.view_of())
+
+    // 4. Offline mixdown, report_json(), & 96,000-frame acoustic zone impulse response
+    assert b1.report_json() is .Err(_)
+    let .Ok(mres) = b1.mix("{\"samples\":4800,\"events\":[{\"tick\":0,\"cue\":\"rich\"}]}") else { assert false; return }
+    assert mres.pcm.len() == 4800u64 * 2u64 && mres.digest.len() == 64u64
+    assert pcm_has_signal(mres.pcm.view_of())
+    let .Ok(mrep) = b1.report_json() else { assert false; return }
+    assert mrep.contains("\"voices\":[") && mrep.contains(mres.digest)
+    let imp = b1.impulse_pcm()
+    assert imp.len() == sound.BANK_ZONE_IMPULSE_FRAMES * 4u64
+    assert pcm_has_signal(imp.view_of())
+
+    // 5. Cooked IMA-ADPCM decoding through WebSoundBank.bind_sample -> sample node
+    let adpcm_in = Vec.with_capacity<i16>(4082u64)
+    for i in 0u64..4082u64 {
+        let t = i.to_f64() / 48000.0f64
+        adpcm_in.push((18000.0f64 * std.f64.sin(t * 440.0f64 * 6.283185307179586f64)).to_i32().to_i16())
+    }
+    let (adpcm_bytes, _) = sound.encode_adpcm_stream(48000u32, 1u64, adpcm_in.view_of())
+    let .Ok(b_adpcm) = WebSoundBank.open("{\"graphs\":{\"adpcm\":{\"duration\":0.08,\"gain\":0.9,\"nodes\":[{\"id\":\"s\",\"type\":\"sample\",\"file\":\"cooked\",\"loop\":true}]}}}") else { assert false; return }
+    assert b_adpcm.bind_sample("cooked", adpcm_bytes.view_of()) is .Ok(_)
+    let .Ok(adpcm_clip) = b_adpcm.clip_pcm("adpcm") else { assert false; return }
+    assert adpcm_clip.len() == 3840u64 * 2u64 && pcm_has_signal(adpcm_clip.view_of())
+
+    // 5b. Audio sample budget enforcement (`limit_samples` + `inspect_json` `samples.ready`)
+    let .Ok(b_lim) = WebSoundBank.open("{\"graphs\":{\"s\":{\"duration\":0.05,\"nodes\":[{\"id\":\"a\",\"type\":\"sample\",\"file\":\"tone\"}]}}}") else { assert false; return }
+    assert b_lim.inspect_json().contains("\"ready\":false")
+    assert b_lim.limit_samples("{\"assets\":{\"maxAudioDecodedBytes\":100}}") is .Ok(_)
+    assert b_lim.bind_sample("tone", wav.view_of()) is .Err(_)
+    assert b_lim.inspect_json().contains("\"ready\":false")
+
+    // 6. Live `soundEvents` + `parameters` inside a `WebGameSession` loaded via `read_project_playable`
+    let se_world = """
+    {
+      "game": {
+        "schema": 1,
+        "id": "sound-events-web",
+        "name": "Sound Events Web",
+        "scene": "main",
+        "seed": 3,
+        "tickLimit": 300,
+        "rules": "game",
+        "environment": { "waterY": -10.0 },
+        "play": {
+          "state": {},
+          "controls": { "move": false, "actions": [] },
+          "audio": {
+            "parameters": { "speed": { "default": 0, "min": 0, "max": 1, "smoothMs": 10 } },
+            "cues": { "heel": { "preset": "click", "bus": "effects" } },
+            "graphs": {
+              "step_l": { "duration": 0.12, "nodes": [{ "id": "tone", "type": "oscillator", "hz": 320 }] },
+              "step_r": { "duration": 0.12, "nodes": [{ "id": "tone", "type": "oscillator", "hz": 470 }] }
+            },
+            "soundEvents": {
+              "walk": {
+                "layers": [
+                  { "noRepeat": true, "variants": [{ "cue": "step_l", "weight": 3 }, { "cue": "step_r" }] },
+                  { "when": { "parameter": "speed", "min": 0.5 }, "variants": [{ "cue": "heel" }] }
+                ]
+              }
+            }
+          }
+        },
+        "terrain": { "form": "flat", "water": "dry", "elevation": 0.0 }
+      },
+      "scene": {
+        "schema": 1,
+        "scene": "main",
+        "entities": [
+          {
+            "id": "camera",
+            "name": "Camera",
+            "tags": [],
+            "components": {
+              "Transform": { "translation": [0, 3, 8], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+              "Camera": { "target": [0, 1, 0], "fov": 50 }
+            }
+          }
+        ]
+      },
+      "scripts": { "game": "" }
+    }
+    """
+    let .Ok(se_sess) = WebGameSession.open(se_world, []) else { assert false; return }
+    assert se_sess.started_as_game
+    assert se_sess.read_issues.is_empty()
+    assert se_sess.advance(1u32) == .Ok(1u32)
+    let _ = se_sess.trigger("audio", "{\"parameter\":\"speed\",\"value\":1}")
+    let _ = se_sess.trigger("audio", "{\"event\":\"walk\",\"id\":\"w1\"}")
+    assert se_sess.render_audio(4800u64) == 9600u64
+    assert pcm_has_signal(se_sess.last_pcm.view_of())
+}
+
+test "chunked Wasm replay handle & multi-part replay_parts reproduce first-game tick-60 digest" {
+    let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
+    assert g.advance(30u32) == .Ok(30u32)
+    let part1 = g.save_json()
+    assert g.advance(30u32) == .Ok(60u32)
+    let part2 = g.save_json()
+    let expected = "c13e0c57a195eb3c6eebf197ae64bb1aba085b2132fffba1981ae6b403da2e73"
+    assert g.digest() == expected
+
+    // Chunked Wasm handle replay_text (`pe_game_replay_*`)
+    let .Ok(other) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
+    let gh = hot_box_game_session(move other)
+    let p2_bytes: [u8] = part2
+    let rh = pe_game_replay_open(gh, p2_bytes)
+    assert rh != 0u64
+    assert pe_game_replay_advance(rh, 20u32) == 0i64
+    let prog: [u32; 2] = [0u32; 2]
+    assert pe_game_replay_progress(rh, mut prog) == 2u32
+    assert prog[0u64] == 20u32 && prog[1u64] == 60u32
+    assert pe_game_replay_advance(rh, 40u32) == 1i64
+    assert pe_game_replay_finish(gh, rh) == 1i64
+    let dbuf = Vec.filled<u8>(128u64, 0u8)
+    let dlen = pe_game_digest(gh, mut dbuf.items.slice_mut(0u64, 128u64))
+    assert std.text.from_utf8_lossy(dbuf.view_of()[0u64..dlen.to_u64()]) == expected
+    assert pe_game_close(gh)
+
+    // Multi-part `replay_parts` / `restore_parts_json`
+    let .Ok(p_sess) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
+    let parts_json = "[${part1},${part2}]"
+    assert p_sess.restore_parts_json(parts_json) is .Ok(())
+    assert p_sess.run.state.tick == 60u32
+    assert p_sess.digest() == expected
+}
+
+test "exported files-format world.json with play.sdk and orders.venom executes bell-yard miss and ring routes with seek and restore" {
+    let script_src = r##"// Pure-Venom gameplay script for Bell Yard
+@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+
+    let air = cs.u64_or("air", 0u64) catch { _ => 0u64 }
+    let charge = cs.u64_or("charge", 0u64) catch { _ => 0u64 }
+    let attempts = cs.u64_or("attempts", 0u64) catch { _ => 0u64 }
+    let rung = cs.u64_or("rung", 0u64) catch { _ => 0u64 }
+    let hit = cs.bool_or("hit", false) catch { _ => false }
+
+    let throw_btn = ci.bool_or("throw", false) catch { _ => false }
+    let bell_hit = ci.bool_or("bellContact", false) catch { _ => false }
+    let bounce_hit = ci.bool_or("bounceContact", false) catch { _ => false }
+
+    let has_ball = false
+    let ball_pos = Vec3.new(0.0f32, 0.38f32, 5.0f32)
+    let ball_vel = Vec3.ZERO
+    let ball_ang = Vec3.ZERO
+    let sound = ""
+    let rung_now = false
+
+    if air == 0u64 {
+        if throw_btn && charge < 60u64 {
+            charge += 1u64
+        } else if charge > 0u64 {
+            let power = 4.0f32 + charge.to_f32() * 0.12f32
+            has_ball = true
+            ball_pos = Vec3.new(0.0f32, 1.4f32, 5.0f32)
+            ball_vel = Vec3.new(0.0f32, power * 0.62f32, -power)
+            ball_ang = Vec3.new(-6.0f32, 0.0f32, 1.5f32)
+            attempts += 1u64
+            air = 1u64
+            charge = 0u64
+            hit = false
+            sound = "throw"
+        }
+    } else {
+        air += 1u64
+        if bell_hit && !hit {
+            hit = true
+            rung += 1u64
+            sound = "bell"
+            rung_now = true
+        } else if bounce_hit {
+            sound = "bounce"
+        }
+        if air > 90u64 {
+            air = 0u64
+            has_ball = true
+            ball_pos = Vec3.new(0.0f32, 0.38f32, 5.0f32)
+            ball_vel = Vec3.ZERO
+            ball_ang = Vec3.ZERO
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"state\":{\"air\":${air},\"charge\":${charge},\"attempts\":${attempts},\"rung\":${rung},\"hit\":${hit}},\"actors\":{")
+    if has_ball {
+        out.push_str("\"ball\":{\"translation\":[${ball_pos.x},${ball_pos.y},${ball_pos.z}],\"velocity\":[${ball_vel.x},${ball_vel.y},${ball_vel.z}],\"angularVelocity\":[${ball_ang.x},${ball_ang.y},${ball_ang.z}]}")
+    }
+    out.push_str("},\"events\":[")
+    if rung_now { out.push_str("{\"kind\":\"rung\",\"detail\":{\"after\":${air}}}") }
+    out.push_str("],\"sounds\":[")
+    if !sound.is_empty() { out.push_str("\"${sound}\"") }
+    out.push_str("],\"ui\":{\"rung\":${rung},\"attempts\":${attempts}}}")
+    .Ok(out.into_str_lossy())
+}
+"##
+    let game_json = """
+{
+  "schema": 1,
+  "id": "bell-yard",
+  "name": "Bell Yard",
+  "scene": "main",
+  "seed": 1,
+  "tickLimit": 36000,
+  "rules": "game",
+  "environment": { "waterY": -0.6 },
+  "play": {
+    "sdk": { "version": 1, "stateSchema": null, "components": {}, "events": {}, "behaviors": {}, "queries": {} },
+    "state": { "attempts": 0, "rung": 0, "air": 0, "charge": 0, "hit": false },
+    "controls": { "move": false, "actions": [{ "id": "throw", "label": "Throw", "key": "Space", "mouse": 0 }] },
+    "physics": { "gravity": [0.0, -9.81, 0.0], "substeps": 2, "iterations": 8 }
+  },
+  "terrain": { "form": "flat", "water": "dry", "elevation": 0.0 }
+}
+"""
+    let scene_json = """
+{
+  "schema": 1,
+  "scene": "main",
+  "entities": [
+    { "id": "camera", "name": "Opening", "tags": [], "components": { "Transform": { "translation": [3.4, 2.3, 8.2], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] }, "Camera": { "target": [-0.3, 1.7, -1.0], "fov": 52.0 } } },
+    { "id": "floor", "name": "floor", "tags": [], "components": { "Transform": { "translation": [0.0, 0.1, 0.0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] }, "Body": { "kind": "static", "shape": { "type": "box", "halfExtents": [4.5, 0.1, 8.0] }, "friction": 0.6, "restitution": 0.3 } } },
+    { "id": "wall", "name": "wall", "tags": [], "components": { "Transform": { "translation": [0.0, 1.6, -6.0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] }, "Body": { "kind": "static", "shape": { "type": "box", "halfExtents": [4.5, 1.6, 0.15] }, "friction": 0.6, "restitution": 0.3 } } },
+    { "id": "bell", "name": "bell", "tags": [], "components": { "Transform": { "translation": [0.0, 2.35, -3.0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] }, "Body": { "kind": "static", "shape": { "type": "box", "halfExtents": [0.55, 0.6, 0.55] }, "friction": 0.6, "restitution": 0.4 } } },
+    { "id": "ball", "name": "ball", "tags": [], "components": { "Transform": { "translation": [0.0, 0.38, 5.0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] }, "Body": { "kind": "dynamic", "shape": { "type": "sphere", "radius": 0.18 }, "mass": 0.6, "friction": 0.5, "restitution": 0.6 } } }
+  ]
+}
+"""
+    let files_obj = std.json.object()
+    files_obj.push("game.json", std.json.Value.Str { value: game_json })
+    files_obj.push("scenes/main.scene.json", std.json.Value.Str { value: scene_json })
+    files_obj.push("scripts/game.venom", std.json.Value.Str { value: script_src.clone() })
+    let root_obj = std.json.object()
+    root_obj.push("files", files_obj.finish())
+    let world_files_json = std.json.encode<std.json.Value>(root_obj.finish())
+
+    let orders_text = "// PsychoEngine Pure-Venom Orders Bundle (schema 1)\n// rules: game\n\n// --- module: game (abc123) ---\n${script_src}\n"
+    let orders_bytes: [u8] = orders_text
+    let raw_bytes: [u8] = script_src
+
+    // Ring route via exported `{"files": ...}` + `orders.venom`
+    let .Ok(g) = WebGameSession.open(world_files_json, orders_bytes) else { assert false; return }
+    assert g.started_as_game && g.read_issues.is_empty()
+    assert g.reset(.Some(1u32), .Some(0u8)) is .Ok(())
+    assert g.command("{\"action\":\"input\",\"seat\":0,\"id\":\"press-0\",\"tick\":1,\"input\":{\"throw\":1}}") is .Ok(_)
+    assert g.command("{\"action\":\"input\",\"seat\":0,\"id\":\"press-1\",\"tick\":41,\"input\":{}}") is .Ok(_)
+    assert g.advance(130u32) == .Ok(130u32)
+    let ring_digest = g.digest()
+    let ring_sim = g.run.simulation.clone()
+    let ring_state = g.run.module.snapshot_state_json()
+    assert ring_state.contains("\"attempts\":1") && ring_state.contains("\"rung\":1")
+    assert g.events_json(0u64).contains("\"kind\":\"game.rung\",\"detail\":\"{\\\"after\\\":51}\"")
+
+    // Raw script (without orders header) produces IDENTICAL simulation hash & digest!
+    let .Ok(g_raw) = WebGameSession.open(world_files_json, raw_bytes) else { assert false; return }
+    assert g_raw.reset(.Some(1u32), .Some(0u8)) is .Ok(())
+    assert g_raw.command("{\"action\":\"input\",\"seat\":0,\"id\":\"press-0\",\"tick\":1,\"input\":{\"throw\":1}}") is .Ok(_)
+    assert g_raw.command("{\"action\":\"input\",\"seat\":0,\"id\":\"press-1\",\"tick\":41,\"input\":{}}") is .Ok(_)
+    assert g_raw.advance(130u32) == .Ok(130u32)
+    assert g_raw.run.simulation == ring_sim
+    assert g_raw.digest() == ring_digest
+
+    // Seek rewind + forward and save/restore roundtrip
+    assert g.seek(65u32) == .Ok(65u32)
+    assert g.seek(130u32) == .Ok(130u32)
+    assert g.digest() == ring_digest
+    let saved = g.save_json()
+    assert saved.contains("\"integrity\":\"") && saved.contains("\"digest\":\"")
+    let .Ok(other) = WebGameSession.open(world_files_json, orders_bytes) else { assert false; return }
+    assert other.restore_json(saved) is .Ok(())
+    assert other.digest() == ring_digest
+    assert other.save_json() == saved
+
+    // Miss route (release at tick 9 -> attempts=1, rung=0)
+    let .Ok(gm) = WebGameSession.open(world_files_json, orders_bytes) else { assert false; return }
+    assert gm.reset(.Some(1u32), .Some(0u8)) is .Ok(())
+    assert gm.command("{\"action\":\"input\",\"seat\":0,\"id\":\"press-0\",\"tick\":1,\"input\":{\"throw\":1}}") is .Ok(_)
+    assert gm.command("{\"action\":\"input\",\"seat\":0,\"id\":\"press-1\",\"tick\":9,\"input\":{}}") is .Ok(_)
+    assert gm.advance(130u32) == .Ok(130u32)
+    let miss_state = gm.run.module.snapshot_state_json()
+    assert miss_state.contains("\"attempts\":1") && miss_state.contains("\"rung\":0")
+    assert !gm.events_json(0u64).contains("game.rung")
+}
+
+test "WebUiSession viewport.size, semantics, Enter routing, and one-shot command feedback" {
+    let ui = WebUiSession.new(640u32, 400u32)
+    assert ui.load_css("screen{padding:16px;gap:12px}button{width:170px;height:46px;background:#283644;color:#ffffff}") is .Ok(())
+    let mount_json = """
+    {
+      "viewport": { "size": [640, 400], "pixelRatio": 1, "scale": 1, "locale": "en" },
+      "timeMs": 16,
+      "pieces": [
+        {
+          "tag": "screen",
+          "props": { "id": "menu" },
+          "children": [
+            { "tag": "button", "props": { "id": "start", "onPress": "start", "autofocus": true }, "text": "Start", "children": [] }
+          ],
+          "text": ""
+        }
+      ]
+    }
+    """
+    let .Ok(fb1) = ui.frame(mount_json) else { assert false; return }
+    assert fb1.contains("\"focus\":\"start\"")
+    assert fb1.contains("\"semantics\":[")
+    assert fb1.contains("\"id\":\"start\"")
+    assert fb1.contains("\"interactive\":true")
+
+    // Route Enter key through Wasm Surface -> emits semantic press event for action "start"
+    let .Ok(routed) = ui.route_events("{\"viewport\":{\"size\":[640,400]},\"timeMs\":32,\"events\":[{\"type\":\"key\",\"key\":\"Enter\"}]}") else { assert false; return }
+    assert routed.contains("\"action\":\"start\"")
+    assert routed.contains("\"results\":[true]")
+
+    // Commit commands produced by handle(e, s) and confirm take_feedback drains commands once
+    let .Ok(fb2) = ui.frame("{\"viewport\":{\"size\":[640,400]},\"timeMs\":32,\"commands\":[{\"kind\":\"platform\",\"name\":\"start\",\"data\":{}}],\"inputResults\":[true]}") else { assert false; return }
+    assert fb2.contains("\"name\":\"start\"")
+    let first_take = ui.take_feedback()
+    assert first_take.contains("\"name\":\"start\"")
+    let second_take = ui.take_feedback()
+    assert second_take.contains("\"commands\":[]")
+}
+
+test "WebGameSession hud.play merge, live params/preview, reload_program, and swap_scene epoch/rearranged" {
+    let script_v1 = r##"
+@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let _ = state
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    let seed = ci.u64_or("seed", 0u64) catch { _ => 0u64 }
+    .Ok("{\"state\":{\"version\":1,\"ticksSeen\":${tick}},\"ui\":{\"seen\":[[\"start\",${tick}]],\"seed\":${seed}}}")
+}
+"##
+    let script_v2 = r##"
+@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let _ = state
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    let params = ci.field("params") catch { _ => std.json.Cursor.new("{}") }
+    let glow_c = params.field("glow") catch { _ => std.json.Cursor.new("null") }
+    let glow = std.text.from_utf8_lossy(glow_c.raw() catch { _ => "null" })
+    .Ok("{\"state\":{\"version\":2,\"glow\":${glow},\"ticksSeen\":${tick}},\"ui\":{\"glow\":${glow}}}")
+}
+"##
+    let world_no_param = """
+    {
+      "game": {
+        "schema": 1, "id": "live-test", "name": "Live Test", "scene": "main",
+        "seed": 7, "tickLimit": 600, "rules": "game",
+        "environment": { "waterY": -10.0 },
+        "play": { "state": {}, "controls": { "move": false, "actions": [] } },
+        "terrain": { "form": "flat", "water": "dry", "elevation": 0.0 }
+      },
+      "scene": {
+        "schema": 1, "scene": "main",
+        "entities": [
+          { "id": "camera", "name": "Cam", "tags": [], "components": { "Transform": { "translation": [0, 3, 8], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] }, "Camera": { "target": [0, 1, 0], "fov": 48 } } }
+        ]
+      },
+      "scripts": { "game": "" }
+    }
+    """
+    let world_with_param = """
+    {
+      "game": {
+        "schema": 1, "id": "live-test", "name": "Live Test", "scene": "main",
+        "seed": 7, "tickLimit": 600, "rules": "game",
+        "environment": { "waterY": -10.0 },
+        "play": {
+          "state": {},
+          "controls": { "move": false, "actions": [] },
+          "params": { "glow": { "type": "number", "default": 1.0, "min": 0.0, "max": 10.0 } }
+        },
+        "terrain": { "form": "flat", "water": "dry", "elevation": 0.0 }
+      },
+      "scene": {
+        "schema": 1, "scene": "main",
+        "entities": [
+          { "id": "camera", "name": "Cam", "tags": [], "components": { "Transform": { "translation": [0, 3, 8], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] }, "Camera": { "target": [0, 1, 0], "fov": 48 } } }
+        ]
+      },
+      "scripts": { "game": "" }
+    }
+    """
+    let v1_bytes: [u8] = script_v1
+    let v2_bytes: [u8] = script_v2
+    let .Ok(g) = WebGameSession.open(world_no_param, v1_bytes) else { assert false; return }
+    assert g.advance(1u32) == .Ok(1u32)
+    let hud1 = g.hud_json()
+    assert hud1.contains("\"seed\":7")
+    assert hud1.contains("\"seat\":0")
+    assert hud1.contains("\"seen\":[[\"start\",1]]")
+
+    // Live reload_program to script_v2 without restarting!
+    let .Ok(rel) = g.reload_program_json(world_no_param, v2_bytes, "rev2") else { assert false; return }
+    assert rel.contains("\"epoch\":")
+    assert g.advance(1u32) == .Ok(2u32)
+    assert g.run.module.snapshot_state_json().contains("\"version\":2")
+    assert g.run.module.snapshot_state_json().contains("\"glow\":null")
+
+    // Live swap_scene introducing `glow` param -> set_param(2.5) -> script sees 2.5
+    let .Ok(sw1) = g.swap_scene_json(world_with_param, "rev3", "preserve") else { assert false; return }
+    assert sw1.contains("\"poseMode\":\"preserve\"") && sw1.contains("\"epoch\":")
+    assert g.describe_params_json().contains("\"source\":\"default\"")
+    assert g.set_param("glow", "2.5") is .Ok(_)
+    assert g.advance(1u32) == .Ok(3u32)
+    assert g.run.module.snapshot_state_json().contains("\"glow\":2.5")
+
+    // Remove param (b4 -> b3) -> script sees null; restore param (b3 -> b4) -> host value 2.5 returns!
+    assert g.swap_scene_json(world_no_param, "rev4", "preserve") is .Ok(_)
+    assert g.advance(1u32) == .Ok(4u32)
+    assert g.run.module.snapshot_state_json().contains("\"glow\":null")
+    assert g.swap_scene_json(world_with_param, "rev5", "preserve") is .Ok(_)
+    assert g.advance(1u32) == .Ok(5u32)
+    assert g.run.module.snapshot_state_json().contains("\"glow\":2.5")
+}
+
+test "web_ui_layer_apart_and_readback" {
+    let .Ok(g) = WebGameSession.open("{}", []) else {
+        assert false
+        return
+    }
+    let .Ok((sp, _setup_hdr)) = WebScenePainter.open(
+        g, "", [], [], [], 160u32, 90u32, 160u32, 90u32, true, 0u32, 134_217_728u64, false, "{}",
+    ) else {
+        assert false
+        return
+    }
+    let ui = WebUiSession.new(160u32, 90u32)
+    assert ui.load_css("screen{padding:4px}box{width:80px;height:30px;background:#223344}") is .Ok(())
+    let ui_mount = """
+    {
+      "viewport": { "size": [160, 90], "pixelRatio": 1, "scale": 1, "locale": "en" },
+      "timeMs": 16,
+      "pieces": [
+        { "tag": "screen", "props": { "id": "hud" }, "children": [ { "tag": "box", "props": { "id": "panel" }, "children": [], "text": "" } ], "text": "" }
+      ]
+    }
+    """
+    assert ui.frame(ui_mount) is .Ok(_)
+
+    // Default `ui_apart` is false; toggling true skips inline UI overlay in scene render
+    assert !sp.ui_apart
+    sp.ui_apart = true
+
+    // `show=false` succeeds without drawing or queuing readback
+    assert sp.execute_ui_layer(mut ui, false, true) is .Ok(_)
+    assert !sp.ui_layer_drawn
+
+    // `show=true, readback=true` allocates transparent BGRA8 layer texture + readback buffer and records draw
+    let .Ok(hdr) = sp.execute_ui_layer(mut ui, true, true) else {
+        assert false
+        return
+    }
+    assert sp.ui_layer_drawn
+    assert sp.ui_layer_w == 160u32 && sp.ui_layer_h == 90u32
+    assert !(sp.ui_layer_tex is .None)
+    assert !(sp.ui_layer_plan is .None)
+    assert hdr.cmd_words > 0u32
+}
+
+test "web_scene_painter_real_pipeline_report_and_resize" {
+    let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
+    let .Ok((sp, setup_hdr)) = WebScenePainter.open(
+        g, "", [], [], [], 320u32, 180u32, 320u32, 180u32, false, 0u32, 134_217_728u64, true, "{}",
+    ) else { assert false; return }
+    assert setup_hdr.abi_version == pe_gpu_abi.ABI_VERSION
+    assert setup_hdr.cmd_words > 0u32
+
+    let ui = WebUiSession.new(320u32, 180u32)
+    let .Ok(f1) = sp.draw_frame(g, mut ui, 1.0f32, "{}") else { assert false; return }
+    assert f1.cmd_words > 0u32 && f1.draw_calls > 0u32
+    assert sp.frames_drawn == 1u32
+    {
+        let rs = sp.running.view_of()
+        let graph = rs[0u64].painter.frame_graph_json(rs[0u64].picture, sp.frames_drawn, sp.last_tick_seen, sp.ocean_active, false)
+        assert graph.contains("\"frame\":1,\"tick\":0,")
+        for expected in ["clusterDepth", "forward", "contactTrace", "contactFilter", "atmosphere", "temporal", "transfer"] {
+            assert graph.contains("\"name\":\"${expected}\"")
+        }
+        assert graph.contains("\"id\":\"opaque\",\"physical\":\"texture/")
+        assert graph.contains("\"extent\":[320,180],\"samples\":1")
+        assert graph.contains("\"logicalBytes\":")
+        assert graph.contains("\"savedBytes\":")
+        assert !graph.contains("plugin.ocean.water")
+    }
+    let rep = sp.report_json(ui, false)
+    assert rep.contains("\"pipeline\":\"pe_render.Painter\"")
+    assert rep.contains("\"ambientOcclusion\":{\"enabled\":true")
+    assert rep.contains("\"depthTaps\":24")
+    assert rep.contains("\"upscaling\":{\"mode\":\"tsr\"")
+    assert rep.contains("\"bloom\":true")
+    assert rep.contains("\"clusterErrorScale\":1")
+
+    // Live shading overrides & FXAA reflected immediately without reconnect
+    sp.set_anti_aliasing(.Fxaa)
+    let .Ok(_) = sp.draw_frame(
+        g, mut ui, 1.0f32,
+        "{\"clusterErrorScale\":3,\"shading\":{\"ambientOcclusion\":false,\"sunDetail\":false,\"localSoftShadows\":false,\"localShadowMaps\":false,\"meshTracing\":false,\"refraction\":false,\"parallax\":false,\"bloom\":true,\"motionBlur\":false,\"depthOfField\":false}}",
+    ) else { assert false; return }
+    let tuned = sp.report_json(ui, true)
+    assert tuned.contains("\"ambientOcclusion\":{\"enabled\":false")
+    assert tuned.contains("\"sunDetail\":{\"enabled\":false")
+    assert tuned.contains("\"localSoftShadows\":{\"enabled\":false")
+    assert tuned.contains("\"localShadowMaps\":{\"enabled\":false")
+    assert tuned.contains("\"meshTracing\":{\"requested\":false")
+    assert tuned.contains("\"refraction\":{\"enabled\":false")
+    assert tuned.contains("\"parallax\":{\"enabled\":false")
+    assert tuned.contains("\"upscaling\":{\"mode\":\"fxaa\"")
+    assert tuned.contains("\"geometry\":{\"clusterErrorScale\":3")
+
+    // Low AO reduces depth taps from 24 -> 12
+    let .Ok(_) = sp.draw_frame(
+        g, mut ui, 1.0f32,
+        "{\"shading\":{\"ambientOcclusion\":true,\"ambientOcclusionQuality\":\"low\"}}",
+    ) else { assert false; return }
+    let low_ao = sp.report_json(ui, false)
+    assert low_ao.contains("\"quality\":\"low\"")
+    assert low_ao.contains("\"depthTaps\":12")
+
+    // Resize updates dimensions in place while preserving DDGI/traced lighting and avoiding GPU memory bloat
+    let bytes_before_resize = sp.keeper.total()
+    let .Ok(rh) = sp.resize(480u32, 270u32, 480u32, 270u32, 0.75f32) else { assert false; return }
+    assert rh.cmd_words > 0u32
+    assert sp.shown[0u64] == 480u32 && sp.shown[1u64] == 270u32
+    assert sp.drawn[0u64] == 360u32 && sp.drawn[1u64] == 203u32
+    {
+        let rs = sp.running.view_of()
+        assert rs[0u64].painter.frame_graph_json(rs[0u64].picture, sp.frames_drawn, sp.last_tick_seen, false, false) == pe_render.no_frame_report()
+    }
+    let .Ok(f_after) = sp.draw_frame(g, mut ui, 1.0f32, "{}") else { assert false; return }
+    assert f_after.cmd_words > 0u32 && f_after.draw_calls > 0u32
+    {
+        let rs = sp.running.view_of()
+        let resized = rs[0u64].painter.frame_graph_json(rs[0u64].picture, sp.frames_drawn, sp.last_tick_seen, false, false)
+        assert resized.contains("\"extent\":[360,203]")
+        assert resized.contains("\"extent\":[480,270]")
+        assert !resized.contains("\"extent\":[320,180]")
+    }
+    // Returning to the original resolution releases the larger targets cleanly (zero leak)
+    let .Ok(_) = sp.resize(320u32, 180u32, 320u32, 180u32, 1.0f32) else { assert false; return }
+    let .Ok(_) = sp.draw_frame(g, mut ui, 1.0f32, "{}") else { assert false; return }
+    assert sp.keeper.total() == bytes_before_resize
+}
+
+test "web_scene_painter_live_swaps_and_tick_guard" {
+    let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
+    assert g.advance(2u32) == .Ok(2u32)
+    let .Ok((sp, _)) = WebScenePainter.open(
+        g, "", [], [], [], 160u32, 90u32, 160u32, 90u32, true, 0u32, 134_217_728u64, false, "{}",
+    ) else { assert false; return }
+
+    let cell = "{\"cell\":[0,0,0],\"name\":\"start\",\"size\":64,\"segments\":1,\"heights\":[1,2,3,4]}"
+    assert sp.cell_data(cell) is .Ok(_)
+    assert sp.running.view_of()[0u64].painter.extras.far_field.packs_loaded() == 1u64
+    // Wrong expected tick is rejected cleanly across all swap methods
+    assert sp.rearrange_scene(g, 99i64) is .Err(_)
+    assert sp.replace_scene(g, 99i64, "", [], [], []) is .Err(_)
+    assert sp.replace_models(g, 99i64, "", [], []) is .Err(_)
+    assert sp.replace_materials(g, 99i64, "", []) is .Err(_)
+    assert sp.replace_plugin_input(g, 99i64, "{}") is .Err(_)
+    assert sp.running.view_of()[0u64].painter.extras.far_field.packs_loaded() == 1u64
+
+    // Matching tick succeeds and bumps modelGeneration monotonically
+    let .Ok(r1) = sp.rearrange_scene(g, 2i64) else { assert false; return }
+    assert r1.contains("\"modelGeneration\":2")
+    let .Ok((r2, h2)) = sp.replace_scene(g, 2i64, "", [], [], []) else { assert false; return }
+    assert r2.contains("\"modelGeneration\":3") && h2.cmd_words > 0u32
+    assert sp.running.view_of()[0u64].painter.extras.far_field.packs_loaded() == 0u64
+    assert sp.cell_data(cell) is .Ok(_)
+    assert sp.running.view_of()[0u64].painter.extras.far_field.packs_loaded() == 1u64
+    let .Ok((r3, h3)) = sp.replace_models(g, 2i64, "", [], []) else { assert false; return }
+    assert sp.running.view_of()[0u64].painter.extras.far_field.packs_loaded() == 0u64
+    assert r3.contains("\"modelGeneration\":4") && h3.cmd_words > 0u32
+    let .Ok((r4, _)) = sp.replace_materials(g, 2i64, "", []) else { assert false; return }
+    assert r4.contains("\"modelGeneration\":5")
+    let .Ok(r5) = sp.replace_plugin_input(g, 2i64, "{\"wind\":1.5}") else { assert false; return }
+    assert r5.contains("\"receipt\":6")
+    assert sp.last_plugin_payload == "{\"wind\":1.5}"
+}
+
+test "web_live_view_all_20_modes_gpu_present_and_live_pick" {
+    // Verify every single F1 liveView mode code resolves cleanly (21 names = presented + 20 diagnostic modes)
+    let modes: [str; 21] = [
+        "presented", "color", "albedo", "normals", "material",
+        "direct", "indirect", "bounce", "specular", "shadow",
+        "fog", "emission", "localRadiance", "airVisibility", "depth",
+        "velocity", "ids", "materialIds", "wireframe", "cost", "cloud",
+    ]
+    for i in 0u64..21u64 {
+        let .Ok((code, _pass_name, _wire, _cost)) = live_mode_spec(modes[i]) else { assert false; return }
+        assert code == i.to_u32()
+    }
+    assert live_mode_spec("nonexistent_mode") is .Err(_)
+
+    // Verify GPU execution across representative shader paths (shaded, wireframe, cost, ids, presented+outline)
+    let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
+    let .Ok((sp, _)) = WebScenePainter.open(
+        g, "", [], [], [], 160u32, 90u32, 160u32, 90u32, true, 0u32, 134_217_728u64, true, "{}",
+    ) else { assert false; return }
+    let ui = WebUiSession.new(160u32, 90u32)
+
+    let live_opts: [str; 6] = [
+        "{\"liveView\":{\"active\":true,\"mode\":\"albedo\"}}",
+        "{\"liveView\":{\"active\":true,\"mode\":\"normals\",\"overlays\":[\"bounds\",\"colliders\"]}}",
+        "{\"liveView\":{\"active\":true,\"mode\":\"wireframe\"}}",
+        "{\"liveView\":{\"active\":true,\"mode\":\"cost\"}}",
+        "{\"liveView\":{\"active\":true,\"mode\":\"ids\",\"selectedTags\":[1],\"highlightSelected\":true}}",
+        "{\"liveView\":{\"active\":true,\"mode\":\"presented\",\"selectedTags\":[1],\"highlightSelected\":true}}",
+    ]
+    for i in 0u64..6u64 {
+        let .Ok(fh) = sp.draw_frame(g, mut ui, 1.0f32, live_opts[i]) else { assert false; return }
+        assert fh.cmd_words > 0u32 && fh.draw_calls > 0u32
+    }
+
+    // Real 1x1 pixel GPU livePick encode + decode (both background and hit paths + IEEE-754 f16 decode)
+    sp.begin_stream()
+    let rsv_pick = sp.running.view_of()
+    assert encode_web_live_pick(
+        mut sp.live, mut sp.keeper, rsv_pick[0u64].painter,
+        rsv_pick[0u64].picture.scenery.mesh.indices.view_of(), 0.5f32, 0.5f32,
+    ) is .Ok(_)
+    let pick_hdr = sp.keeper.dev.finish_frame()
+    assert pick_hdr.readback_count >= 1u32
+
+    let miss_json = decode_web_live_pick(
+        sp.live, rsv_pick[0u64].painter, sp.labels.view_of(), sp.material_layers.view_of(),
+        0.5f32, 0.5f32, [0u8; 16], [],
+    )
+    assert miss_json.contains("\"hit\":false")
+
+    // Synthesize a 16-byte RGBA32UINT sight pixel (tag=1, mat+1=1 -> slot 0, axial=2.0f32, depth=0.5f32)
+    // and 8-byte RGBA16FLOAT value pixel (1.0 = 0x3c00, 0.5 = 0x3800, 0.25 = 0x3400, 1.0 = 0x3c00)
+    let hit_sight: [u8; 16] = [
+        1u8, 0u8, 0u8, 0u8,
+        1u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0x40u8,
+        0u8, 0u8, 0u8, 0x3fu8,
+    ]
+    let hit_val: [u8; 8] = [0x00u8, 0x3cu8, 0x00u8, 0x38u8, 0x00u8, 0x34u8, 0x00u8, 0x3cu8]
+    let hit_json = decode_web_live_pick(
+        sp.live, rsv_pick[0u64].painter, sp.labels.view_of(), sp.material_layers.view_of(),
+        0.5f32, 0.5f32, hit_sight, hit_val,
+    )
+    assert hit_json.contains("\"hit\":true")
+    assert hit_json.contains("\"tag\":1")
+    assert hit_json.contains("\"worldPos\":[")
+    assert std.f32.abs(f16_bits_to_f32(0x3c00u16) - 1.0f32) < 1.0e-5f32
+    assert std.f32.abs(f16_bits_to_f32(0x3800u16) - 0.5f32) < 1.0e-5f32
+}
+
+test "web_gpu_diagnostic_frame_and_cluster_residency" {
+    let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
+    let .Ok((sp, _)) = WebScenePainter.open(
+        g, "", [], [], [], 160u32, 90u32, 160u32, 90u32, true, 0u32, 134_217_728u64, false, "{}",
+    ) else { assert false; return }
+    let ui = WebUiSession.new(160u32, 90u32)
+    assert sp.draw_frame(g, mut ui, 1.0f32, "{}") is .Ok(_)
+
+    // Real GPU diagnosticFrame (`sight` + `color` + `velocity` readback slots)
+    sp.begin_stream()
+    let rsv_diag = sp.running.view_of()
+    let .Ok(meta) = encode_web_diagnostic_frame(
+        mut sp.live, mut sp.keeper, rsv_diag[0u64].painter,
+        rsv_diag[0u64].picture.scenery.mesh.indices.view_of(),
+        g.run.state.play.physics,
+        sp.labels.view_of(),
+        sp.material_layers.view_of(),
+        "{\"passes\":[\"ids\",\"color\",\"velocity\"]}",
+    ) else { assert false; return }
+    let diag_hdr = sp.keeper.dev.finish_frame()
+    assert diag_hdr.readback_count >= 3u32
+    assert meta.contains("\"key\":\"sight\"")
+    assert meta.contains("\"key\":\"color\"")
+    assert meta.contains("\"key\":\"velocity\"")
+    assert meta.contains("\"matrix\":[") && meta.contains("\"inverse\":[")
+    release_web_diagnostic_frame(mut sp.live, mut sp.keeper)
+    assert sp.live.active_diag_batch is .None
+
+    // Cluster snapshot + budget/page validation
+    let snap = sp.cluster_snapshot_json(0u64, 64u64)
+    assert snap.contains("\"valid\":true")
+    assert snap.contains("\"domains\":[")
+    assert snap.contains("\"pages\":[")
+    assert sp.install_page(9999u32, [1u8, 2u8, 3u8]) is .Err(_)
+}
+
+test "web_compiled_game_wasm_bridge_shape_step_and_clone" {
+    let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
+    assert g.status_json().contains("\"scriptRuntime\":\"venom-script\"")
+
+    // Shape mismatch is strictly rejected
+    let bad_shape = pe.shape() ^ 1u64
+    assert g.attach_game_wasm(bad_shape, 1u32, 2u32, "{}", "{}") is .Err(_)
+    assert !g.wasm_bridge.attached
+
+    // Exact `pe.shape()` attaches cleanly and switches runtime contract to `game.wasm`
+    let .Ok(attached_info) = g.attach_game_wasm(
+        pe.shape(), 1u32, 2u32,
+        "{\"behaviors\":[\"player\",\"door\"]}",
+        "{\"score\":10}",
+    ) else { assert false; return }
+    assert attached_info.contains("\"attached\":true")
+    assert attached_info.contains("\"behaviorCount\":2")
+    assert g.status_json().contains("\"scriptRuntime\":\"game.wasm\"")
+    assert g.wasm_info_json().contains("\"score\":10")
+
+    // Prepare -> commit step roundtrip through the 0-import Wasm bridge
+    let .Ok(req) = g.wasm_prepare_step_json(3u32) else { assert false; return }
+    assert req.contains("\"ticks\":3") && req.contains("\"state\":{\"score\":10}")
+    let .Ok(new_tick) = g.wasm_commit_step_json("{\"state\":{\"score\":25},\"ticks\":3}") else { assert false; return }
+    assert new_tick == 3u32
+    assert g.wasm_bridge.calls == 1u64
+    assert g.wasm_info_json().contains("\"score\":25")
+
+    // Sync + clone preserves bridge metadata across `navigationCopy()`
+    assert g.wasm_sync_state("{\"score\":40}") is .Ok(())
+    let .Ok(cloned) = g.clone_copy() else { assert false; return }
+    assert cloned.wasm_bridge.attached
+    assert cloned.wasm_bridge.shape == pe.shape()
+    assert cloned.wasm_info_json().contains("\"score\":40")
+}
+
+priv fn srgb_byte_from_linear(v: f32) -> u8 {
+    let x = pe_math.f32_clamp(v, 0.0f32, 1.0f32)
+    let s = if x <= 0.0031308f32 { x * 12.92f32 } else { 1.055f32 * std.f32.pow(x, 1.0f32 / 2.4f32) - 0.055f32 }
+    pe_math.f32_clamp(s * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).to_u8()
+}
+
+/// Generate a valid 64px packet to exercise the first real upload.
+priv fn build_placeholder_material_packet(layer: art.MaterialLayer, format: art.BlockFormat) -> Vec<u8> {
+    let edge: u32 = 64u32
+    let texels: u64 = edge.to_u64() * edge.to_u64()
+    let avg = layer.average ?? [0.55f32, 0.58f32, 0.62f32]
+    let r = srgb_byte_from_linear(avg[0u64])
+    let g = srgb_byte_from_linear(avg[1u64])
+    let b = srgb_byte_from_linear(avg[2u64])
+    let color = Vec.with_capacity<u8>(texels * 4u64)
+    let response = Vec.with_capacity<u8>(texels * 4u64)
+    for _ in 0u64..texels {
+        color.push(r); color.push(g); color.push(b); color.push(255u8)
+        response.push(128u8); response.push(128u8); response.push(180u8); response.push(0u8)
+    }
+    let tile = art.MaterialTile {
+        slot: layer.slot, edge, flags: layer.flags, color: move color, response: move response
+    }
+    art.prepare_material_from_tile(tile, format, edge)
+}
+
+test "web_scene_painter_placeholder_materials_rgba8_and_bc7" {
+    // Regression test for Item 1: `build_placeholder_material_packet` must produce a valid base edge (64x64)
+    // accepted by `art.prepared_material_header` and `pe_render.TextureStore.install` for both RGBA8 & BC7!
+    let layer = art.MaterialLayer.default_slot(0u32, "relief/0", art.MAT_FLAG_MODEL)
+    let rgba_pkt = build_placeholder_material_packet(layer, .Rgba8)
+    assert (try art.prepared_material_header(rgba_pkt.view_of(), rgba_pkt.len())) is .Ok(_)
+    let bc7_pkt = build_placeholder_material_packet(layer, .Bc7)
+    assert (try art.prepared_material_header(bc7_pkt.view_of(), bc7_pkt.len())) is .Ok(_)
+
+    // Install directly into a real `TextureStore` via `WebScenePainter.open` using a scene whose catalogue has materials
+    let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
+    let empty_sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let .Ok(cooked) = try art.cook_scene(g.project, empty_sources) else { assert false; return }
+    let .Some(sc_raw) = cooked.files.get_view("scenery.json") else { assert false; return }
+    let .Some(f_raw) = cooked.files.get_view("scenery/foundation.mesh") else { assert false; return }
+    // Inject a material entry into scenery.json with empty coarse_bytes (exact browser `Renderer.connect` path!)
+    let sc_text = std.text.from_utf8_lossy(sc_raw.view_of())
+    let with_mat = sc_text.replace(
+        "\"materials\":[]",
+        "\"materials\":[{\"slot\":0,\"id\":\"relief/0\",\"flags\":32,\"loadEarly\":false}]",
+    )
+    assert with_mat.contains("\"relief/0\"")
+
+    let .Ok((sp_rgba, h_rgba)) = WebScenePainter.open(
+        g, with_mat, f_raw.view_of(), [], [], 160u32, 90u32, 160u32, 90u32, false, 0u32, 134_217_728u64, true, "{}",
+    ) else { assert false; return }
+    assert h_rgba.cmd_words > 0u32
+    assert sp_rgba.material_layers.len() == 1u64
+    assert sp_rgba.running.view_of()[0u64].painter.wear.held(0u32) == 0u32
+    assert sp_rgba.install_materials(rgba_pkt.view_of()) is .Ok(_)
+    assert sp_rgba.running.view_of()[0u64].painter.wear.held(0u32) == 64u32
+
+    let .Ok((sp_bc7, h_bc7)) = WebScenePainter.open(
+        g, with_mat, f_raw.view_of(), [], [], 160u32, 90u32, 160u32, 90u32, false, 1u32, 134_217_728u64, true, "{}",
+    ) else { assert false; return }
+    assert h_bc7.cmd_words > 0u32
+    assert sp_bc7.material_layers.len() == 1u64
+    assert sp_bc7.running.view_of()[0u64].painter.wear.held(0u32) == 0u32
+    assert sp_bc7.install_materials(bc7_pkt.view_of()) is .Ok(_)
+    assert sp_bc7.running.view_of()[0u64].painter.wear.held(0u32) == 64u32
+}
+
+test "web_input_rules_menu_events_survive_reset_and_modifier_chords_work" {
+    // Regression tests for Item 2 (`modifier-input.mjs`) and Item 3 (`ui-start-event.mjs`):
+    let mod_world = """
+    {
+      "game": {
+        "schema": 1, "id": "mod-test", "name": "Mod Test", "scene": "main", "seed": 1, "tickLimit": 300,
+        "environment": { "waterY": -10.0 },
+        "terrain": { "form": "flat", "water": "dry", "elevation": 0.0 },
+        "play": {
+          "state": {},
+          "controls": {
+            "move": false,
+            "actions": [
+              { "id": "click", "key": null, "mouse": 0 },
+              { "id": "altClick", "key": "Option+Mouse0" },
+              { "id": "combo", "key": "Alt+Shift+Mouse0" },
+              { "id": "alt", "key": ["AltLeft", "AltRight"] },
+              { "id": "chord", "key": "Control+Shift+KeyJ" },
+              { "id": "plain", "key": "KeyQ" },
+              { "id": "bind", "key": "KeyR" }
+            ]
+          }
+        }
+      },
+      "scene": {
+        "schema": 1, "scene": "main",
+        "entities": [{ "id": "camera", "name": "Camera", "tags": [], "components": {
+          "Transform": { "translation": [0, 3, 8], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+          "Camera": { "target": [0, 1, 0], "fov": 50 }
+        }}]
+      },
+      "scripts": {}
+    }
+    """
+    let .Ok(g) = WebGameSession.open(mod_world, []) else { assert false; return }
+    let .Ok(layout) = try std.json.Value.parse(mod_world) else { assert false; return }
+    let .Some(game) = layout.get_view("game") else { assert false; return }
+    let .Some(play) = game.get_view("play") else { assert false; return }
+    let .Some(controls) = play.get_view("controls") else { assert false; return }
+    let source = controls.encode()
+    let .Ok(blank) = g.bindings_json("null", "{}") else { assert false; return }
+    assert blank.contains("\"bindings\":[]")
+    assert g.bindings_json("null", "{\"bind+\":\"AltRight\"}") is .Err(_)
+    let .Ok(resolved) = g.bindings_json(source, "{}") else { assert false; return }
+    assert resolved.contains("\"Alt+Mouse0\"")
+    assert resolved.contains("\"mouse\":0")
+
+    // Conflict detection: binding `bind+` to `AltRight` collides with `alt` -> error contains "both"
+    let conflict = g.bindings_json(source, "{\"bind+\":\"AltRight\"}")
+    assert conflict is .Err(_)
+    if conflict is .Err(msg) { assert msg.contains("both") }
+
+    // Valid remaps succeed (`MetaRight`, `Control+KeyM`, `Alt+Mouse2`)
+    assert g.bindings_json(source, "{\"bind+\":\"MetaRight\"}") is .Ok(_)
+    assert g.bindings_json(source, "{\"bind+\":\"Control+KeyM\"}") is .Ok(_)
+    assert g.bindings_json(source, "{\"bind+\":\"Alt+Mouse2\"}") is .Ok(_)
+
+    // InputRules: bind resolved JSON, verify `menuEvent` survives `reset()` while `menuInput` does not!
+    let r = WebInputRules.new()
+    assert r.bind_json(resolved)
+    assert r.sample_json(true, false, true, false, false).is_empty()
+
+    assert r.menu_input("fire", "1")
+    assert r.menu_event("{\"kind\":\"start\"}")
+    r.reset()
+    let s1 = r.sample_json(true, false, true, false, false)
+    assert s1.contains("\"values\":{}")
+    assert s1.contains("\"pulse\":{\"uiEvents\":[{\"kind\":\"start\"}]}")
+    assert !s1.contains("\"fire\"")
+    // Repeats until committed, then clears to empty string!
+    assert r.sample_json(true, false, true, false, false) == s1
+    r.commit()
+    assert r.sample_json(true, false, true, false, false).is_empty()
+
+    // `capture_key`: standalone modifier emits physical side on keyup; chord emits family+key on keydown
+    assert r.capture_key("MetaRight", true, 8u32) is .None
+    assert r.capture_key("MetaRight", false, 0u32) == .Some("MetaRight")
+    assert r.capture_key("ControlLeft", true, 1u32) is .None
+    assert r.capture_key("KeyM", true, 1u32) == .Some("Control+KeyM")
+    assert r.capture_key("AltLeft", true, 4u32) is .None
+    assert r.capture_key("Mouse2", true, 4u32) == .Some("Alt+Mouse2")
+
+    // System shortcut `Meta+KeyQ` must NOT be reported as bound when `KeyQ` is plain
+    assert r.is_bound("KeyQ", 0u32)
+    assert !r.is_bound("KeyQ", 8u32)
+
+    // Modifier chord hold + release when modifier comes up (`AltRight` + `ShiftLeft` + `Mouse0` -> `combo`)
+    let _ = r.key("AltRight", true, r.modifiers_bits(false, false, true, false))
+    let _ = r.key("ShiftLeft", true, r.modifiers_bits(true, false, true, false))
+    r.button(0u32, true, r.modifiers_bits(true, false, true, false))
+    assert r.sample_json(true, false, true, false, false).contains("\"combo\":1")
+    r.commit()
+    let _ = r.key("AltRight", false, r.modifiers_bits(true, false, false, false))
+    assert !r.sample_json(true, false, true, false, false).contains("\"combo\"")
+    r.commit()
+}
+
+test "web_game_session_recording_replay_integrity_bit_exact" {
+    // Regression test for Item 4 (`whole_film.py:172` — `Recording mismatch: integrity at window.replayTo`)
+    let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
+    assert g.advance(12u32) == .Ok(12u32)
+    let saved_native = g.run.saved_recording().text()
+    let saved_web = g.save_json()
+    assert saved_web == saved_native
+
+    // Replay with commands (`reset` -> `command` -> `advance` -> `save_json`) reproduces bit-exact integrity!
+    let .Ok(g2) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
+    assert g2.command("{\"id\":\"k1\",\"seat\":0,\"tick\":2,\"input\":{\"moveX\":0.5}}") == .Ok(2u32)
+    assert g2.advance(10u32) == .Ok(10u32)
+    let orig = g2.save_json()
+    let .Ok(v_orig) = try std.json.Value.parse(orig) else { assert false; return }
+    let orig_integrity = match v_orig.get_view("integrity") { .Some(.Str { value }) => value.clone(), _ => "" }
+    assert orig_integrity.len() == 64u64
+
+    assert g2.reset(.Some(1u32), .Some(0u8)) is .Ok(())
+    assert g2.command("{\"action\":\"input\",\"seat\":0,\"input\":{\"moveX\":0.5},\"id\":\"k1\",\"tick\":2}") == .Ok(2u32)
+    assert g2.advance(10u32) == .Ok(10u32)
+    let replayed = g2.save_json()
+    assert replayed == orig
+}
+
+test "web_game_session_multi_level_status_header_flags_and_transition" {
+    // Regression test for Item 6 (`first_use.py` — `Level index mismatch`):
+    // Single-level project returns `"null"` for `level_status_json()`
+    let .Ok(single) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
+    assert single.level_status_json() == "null"
+    assert single.level_flags() == 0u32
+
+    // Two-level project (`hall` -> `vault`) transitions cleanly at tick 4
+    let lvl_script = """
+    @deterministic
+    pub fn step(_state: str, input: str) -> Result<str, str> {
+        let ci = std.json.Cursor.new(input)
+        let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+        if tick == 1u64 {
+            return .Ok("{\"state\":{\"t\":1},\"level\":{\"level\":\"vault\",\"at\":5,\"carry\":[\"camera\"]}}")
+        }
+        .Ok("{\"state\":{\"t\":$${tick}}}")
+    }
+    """
+    let lvl_world = """
+    {
+      "game": {
+        "schema": 1, "id": "two-levels", "name": "Two Levels", "scene": "main", "seed": 1, "tickLimit": 300,
+        "rules": "game",
+        "environment": { "waterY": -10.0 },
+        "terrain": { "form": "flat", "water": "dry", "elevation": 0.0 },
+        "play": {
+          "state": {},
+          "controls": { "move": false, "actions": [] },
+          "levels": {
+            "version": 1,
+            "initial": "hall",
+            "shared": ["camera"],
+            "scenes": {
+              "hall": {},
+              "vault": { "tags": ["vault"] }
+            }
+          }
+        }
+      },
+      "scene": {
+        "schema": 1, "scene": "main",
+        "entities": [
+          { "id": "camera", "name": "Camera", "tags": [], "components": {
+            "Transform": { "translation": [0, 3, 8], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+            "Camera": { "target": [0, 1, 0], "fov": 50 }
+          }},
+          { "id": "hall_prop", "name": "Hall Prop", "tags": [], "components": {
+            "Transform": { "translation": [0, 0.5, 0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+            "Visual": { "kind": "box", "size": [1, 1, 1], "color": "#aaaaaa" }
+          }},
+          { "id": "vault_prop", "name": "Vault Prop", "tags": ["vault"], "components": {
+            "Transform": { "translation": [2, 0.5, 0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+            "Visual": { "kind": "box", "size": [1, 1, 1], "color": "#4466cc" }
+          }}
+        ]
+      },
+      "scripts": { "game": "" }
+    }
+    """
+    let sb: [u8] = lvl_script
+    let .Ok(lg) = WebGameSession.open(lvl_world, sb) else { assert false; return }
+    let s0 = lg.level_status_json()
+    assert s0.contains("\"id\":\"hall\"")
+    assert s0.contains("\"serial\":0")
+    assert s0.contains("\"pending\":null")
+    assert lg.level_flags() == 0u32
+    let h0 = lg.level_header_json()
+    assert h0.contains("\"scene\":\"hall\"")
+    assert h0.contains("\"hall_prop\"")
+    assert !h0.contains("\"vault_prop\"")
+    assert h0.contains("\"standins\":[]")
+
+    // Tick 1 queues transition to `vault` at tick 5 -> `advance_levels_profiled` stops on change & before activation
+    assert lg.advance_levels_profiled(10u32) == .Ok(1u32)
+    let s1 = lg.level_status_json()
+    assert s1.contains("\"id\":\"hall\"")
+    assert s1.contains("\"pending\":{\"to\":\"vault\",\"at\":5}")
+    assert lg.level_flags() == 1u32
+
+    // Advance up to tick 4 (stops right before due tick 5!)
+    let .Ok(stepped) = lg.advance_levels_profiled(10u32) else { assert false; return }
+    assert stepped == 3u32 && lg.run.state.tick == 4u32
+    assert lg.advance_levels_profiled(10u32) == .Ok(0u32)
+
+    // Step across activation tick 5 -> active level switches to `vault`, serial increments!
+    assert lg.advance(1u32) == .Ok(5u32)
+    let s5 = lg.level_status_json()
+    assert s5.contains("\"id\":\"vault\"")
+    assert s5.contains("\"serial\":1")
+    assert s5.contains("\"pending\":null")
+    assert lg.level_flags() == 0u32
+    let h5 = lg.level_header_json()
+    assert h5.contains("\"scene\":\"vault\"")
+    assert h5.contains("\"vault_prop\"")
+    assert !h5.contains("\"hall_prop\"")
+}
+
+test "web_scene_painter_multi_level_scoped_open_virtual_texture_and_budget_safety" {
+    // Regression test for Bug 1 (`geometry_budget` GPU stream leak), Bug 2 (`virtualTexture` report +
+    // pool budgets), Bug 3 (`first_use.py` multi-level `missing visual slot`), Bug 4 (`OP_MAP_ASYNC`
+    // diagnostic source extraction for `wireframe` vs `ids` & `livePick`), and Bug 5 (`uiEvents` in `controls`).
+
+    // 1. Bug 3: Multi-level project (`hall` + `vault`) with a distinct Visual shape in `vault` (`sphere`)
+    //    cooked strictly for `hall` -> `WebScenePainter.open` must scope entities to `hall` cleanly!
+    let ml_world = """
+    {
+      "game": {
+        "schema": 1, "id": "ml-open", "name": "ML Open", "scene": "main", "seed": 1, "tickLimit": 300,
+        "environment": { "waterY": -10.0 },
+        "terrain": { "form": "flat", "water": "dry", "elevation": 0.0 },
+        "play": {
+          "state": {},
+          "controls": { "move": false, "actions": [] },
+          "levels": {
+            "version": 1,
+            "initial": "hall",
+            "shared": ["camera"],
+            "scenes": {
+              "hall": {},
+              "vault": { "tags": ["vault"] }
+            }
+          }
+        }
+      },
+      "scene": {
+        "schema": 1, "scene": "main",
+        "entities": [
+          { "id": "camera", "name": "Camera", "tags": [], "components": {
+            "Transform": { "translation": [0, 3, 8], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+            "Camera": { "target": [0, 1, 0], "fov": 50 }
+          }},
+          { "id": "hall_box", "name": "Hall Box", "tags": [], "components": {
+            "Transform": { "translation": [0, 0.5, 0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+            "Visual": { "kind": "box", "size": [1, 1, 1], "color": "#aaaaaa" }
+          }},
+          { "id": "vault_sphere", "name": "Vault Sphere", "tags": ["vault"], "components": {
+            "Transform": { "translation": [2, 0.5, 0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+            "Visual": { "kind": "sphere", "size": [1, 1, 1], "color": "#4466cc" }
+          }}
+        ]
+      },
+      "scripts": {}
+    }
+    """
+    let .Ok(mlg) = WebGameSession.open(ml_world, []) else { assert false; return }
+    let hall_proj = scoped_project_for_active_level(mlg)
+    assert hall_proj.scene.scene == "hall"
+    assert hall_proj.scene.entities.len() == 2u64
+    let empty_sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let .Ok(cooked) = try art.cook_scene(hall_proj, empty_sources) else { assert false; return }
+    let .Some(sc_raw) = cooked.files.get_view("scenery.json") else { assert false; return }
+    let .Some(f_raw) = cooked.files.get_view("scenery/foundation.mesh") else { assert false; return }
+    let sc_text = std.text.from_utf8_lossy(sc_raw.view_of())
+
+    // Opening with `hall`-only scenery.json MUST succeed without "missing visual slot"!
+    let .Ok((sp, setup_hdr)) = WebScenePainter.open(
+        mlg, sc_text, f_raw.view_of(), [], [], 160u32, 90u32, 160u32, 90u32, false, 0u32, 134_217_728u64, true,
+        "{\"tier\":\"standard\"}",
+    ) else { assert false; return }
+    assert setup_hdr.cmd_words > 0u32
+
+    // 2. Bug 1: `geometry_budget` must NOT emit un-replayed GPU commands onto `keeper.dev.stream`
+    let before_cmds = sp.keeper.dev.stream.cmds.len()
+    let _ = sp.geometry_budget(true, 65536u64)
+    assert sp.keeper.dev.stream.cmds.len() == before_cmds
+
+    // 3. Bug 2: `report_json` exposes full `virtualTexture`, `memoryPools.textures`, `tier.virtualCacheBytes`, `matrix`, `eye`, `target`
+    let ui = WebUiSession.new(160u32, 90u32)
+    let rep = sp.report_json(ui, false)
+    assert rep.contains("\"virtualTexture\":{\"enabled\":false,\"feedback\":false")
+    assert rep.contains("\"budgetBytes\":0")
+    assert rep.contains("\"virtualCacheBytes\":67108864")
+    assert rep.contains("\"layers\":[]")
+    assert rep.contains("\"matrix\":[")
+    assert rep.contains("\"eye\":[")
+    assert rep.contains("\"target\":[")
+    assert sp.virtual_format() == 0u32
+    assert sp.virtual_requests().is_empty()
+    assert sp.tiles_found()
+
+    // Inject a 4096 virtual material layer -> `virtualTexture.enabled == true`, lazy cache (`cacheBytes == 0`, `allocated == false`), `slots == 441` (RGBA8 64 MiB)!
+    let vt_sc = sc_text.replace(
+        "\"materials\":[]",
+        "\"materials\":[{\"slot\":0,\"id\":\"wall/0\",\"flags\":32,\"loadEarly\":false,\"virtualEdge\":4096}]",
+    )
+    let .Ok((sp_vt, _)) = WebScenePainter.open(
+        mlg, vt_sc, f_raw.view_of(), [], [], 160u32, 90u32, 160u32, 90u32, false, 0u32, 134_217_728u64, true,
+        "{\"tier\":\"standard\"}",
+    ) else { assert false; return }
+    let rep_vt = sp_vt.report_json(ui, false)
+    assert rep_vt.contains("\"virtualTexture\":{\"enabled\":true,\"feedback\":true")
+    assert rep_vt.contains("\"format\":\"rgba8-unorm\"")
+    assert rep_vt.contains("\"budgetBytes\":67108864")
+    assert rep_vt.contains("\"cacheBytes\":0")
+    assert rep_vt.contains("\"allocated\":false")
+    assert rep_vt.contains("\"slots\":441")
+    assert rep_vt.contains("\"edge\":4096")
+    assert sp_vt.virtual_room()
+
+    // 4. Bug 4: `extract_diag_source_ids` matches `OP_MAP_ASYNC` (`e.request_readback`) as well as `OP_READ_LATER`!
+    let mock_cmds: Vec<u32> = [
+        // OP_IMAGE_TO_BUFFER (14 words): [hdr, img_id=77, mip=0, ox=0,oy=0,oz=0, sx=16,sy=16,sz=1, aspect=0, dst_buf=99, off=0, bpr=256, rows=16]
+        pe_gpu_abi.OP_IMAGE_TO_BUFFER | (14u32 << 16u32), 77u32, 0u32, 0u32, 0u32, 0u32, 16u32, 16u32, 1u32, 0u32, 99u32, 0u32, 256u32, 16u32,
+        // OP_MAP_ASYNC (5 words): [hdr, req_id=4096, buf_id=99, off=0, size=4096]
+        pe_gpu_abi.OP_MAP_ASYNC | (5u32 << 16u32), 4096u32, 99u32, 0u32, 4096u32,
+    ]
+    let srcs = extract_diag_source_ids(mock_cmds.view_of(), 0u64)
+    assert srcs.len() == 1u64
+    assert srcs[0u64].0 == 4096u32 && srcs[0u64].1 && srcs[0u64].2 == 77u32
+
+    // 5. Bug 4b: `held` pose override in `draw_frame` updates static actor fallback and restores when cleared
+    assert sp.draw_frame(mlg, mut ui, 1.0f32, "{\"held\":[{\"id\":\"hall_box\",\"translation\":[5,1,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]}]}") is .Ok(_)
+    assert sp.held_active
+    assert sp.draw_frame(mlg, mut ui, 1.0f32, "{}") is .Ok(_)
+    assert !sp.held_active
+}
+
+test "web_game_session_accepts_ui_events_and_delivers_start_to_script" {
+    // Regression test for Bug 5 (`ui-start-event.mjs:144` — `controls` rejecting `uiEvents`!)
+    let ui_script = """
+    @deterministic
+    pub fn step(state: str, input: str) -> Result<str, str> {
+        let cs = std.json.Cursor.new(state)
+        let ci = std.json.Cursor.new(input)
+        let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+        let seen_buf = std.bytes.Bytes.with_capacity(128u64)
+        seen_buf.push_str("[")
+        let first_s = true
+        let prev_it = cs.field("seen") catch { _ => std.json.Cursor.new("[]") }
+        while (prev_it.next_elem() catch { _ => .None }) is .Some(item) {
+            if !first_s { seen_buf.push_str(",") }
+            let raw_item = std.text.from_utf8_lossy(item.raw() catch { _ => "[]" })
+            seen_buf.push_str(raw_item)
+            first_s = false
+        }
+        let ev_it = ci.field("uiEvents") catch { _ => std.json.Cursor.new("[]") }
+        while (ev_it.next_elem() catch { _ => .None }) is .Some(ev) {
+            let kind = ev.str_or("kind", "") catch { _ => "" }
+            if !first_s { seen_buf.push_str(",") }
+            seen_buf.push_str("[\\"$${kind}\\",$${tick}]")
+            first_s = false
+        }
+        seen_buf.push_str("]")
+        let seen_json = seen_buf.into_str_lossy()
+        .Ok("{\\"state\\":{\\"seen\\":$${seen_json}},\\"ui\\":{\\"seen\\":$${seen_json}}}")
+    }
+    """
+    let ui_world = """
+    {
+      "game": {
+        "schema": 1, "id": "ui-start-test", "name": "UI Start", "scene": "main", "seed": 1, "tickLimit": 300,
+        "rules": "game",
+        "environment": { "waterY": -10.0 },
+        "terrain": { "form": "flat", "water": "dry", "elevation": 0.0 },
+        "play": {
+          "sdk": { "version": 1 },
+          "state": { "seen": [] },
+          "controls": { "move": true, "actions": [{ "id": "fire", "label": "Fire", "key": "Space" }] }
+        }
+      },
+      "scene": {
+        "schema": 1, "scene": "main",
+        "entities": [{ "id": "camera", "name": "Camera", "tags": [], "components": {
+          "Transform": { "translation": [0, 3, 8], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+          "Camera": { "target": [0, 1, 0], "fov": 50 }
+        }}]
+      },
+      "scripts": { "game": "" }
+    }
+    """
+    let sb: [u8] = ui_script
+    let .Ok(g) = WebGameSession.open(ui_world, sb) else { assert false; return }
+    assert g.controls("{\"uiEvents\":[{\"kind\":\"start\"}]}") is .Ok(_)
+    assert g.advance(5u32) == .Ok(5u32)
+    let hud = g.hud_json()
+    assert hud.contains("[[\"start\",1]]")
+}
+
+test "web_r3_hud_level_play_state_motion_interp_ui_clear_advice_and_cluster_knobs" {
+    // 1. Multi-level `hud_json` carries `play.level.id`, `play_state_json` exposes live script state,
+    //    and `motion_sample_json` interpolates `previous -> poses` at alpha 0.0 vs 1.0!
+    let mover_script = r##"
+@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let _ = input
+    let cs = std.json.Cursor.new(state)
+    let n = cs.u64_or("n", 0u64) catch { _ => 0u64 }
+    let next_n = n + 1u64
+    let x = next_n.to_f32() * 0.5f32
+    .Ok("{\"state\":{\"n\":${next_n}},\"actors\":{\"mover\":{\"translation\":[${x},1.0,0.0]}},\"ui\":{\"n\":${next_n}}}")
+}
+"##
+    let r3_world = """
+    {
+      "game": {
+        "schema": 1, "id": "r3-reg", "name": "R3 Reg", "scene": "main", "seed": 1, "tickLimit": 300,
+        "rules": "game",
+        "environment": { "waterY": -10.0 },
+        "terrain": { "form": "flat", "water": "dry", "elevation": 0.0 },
+        "play": {
+          "sdk": { "version": 1 },
+          "state": { "n": 0 },
+          "controls": { "move": false, "actions": [] },
+          "levels": {
+            "version": 1,
+            "initial": "hall",
+            "shared": ["camera", "mover"],
+            "scenes": {
+              "hall": {},
+              "vault": { "tags": ["vault"] }
+            }
+          }
+        }
+      },
+      "scene": {
+        "schema": 1, "scene": "main",
+        "entities": [
+          { "id": "camera", "name": "Camera", "tags": [], "components": {
+            "Transform": { "translation": [0, 3, 8], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+            "Camera": { "target": [0, 1, 0], "fov": 50 }
+          }},
+          { "id": "mover", "name": "Mover", "tags": [], "components": {
+            "Transform": { "translation": [0, 1, 0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+            "Body": { "kind": "kinematic", "shape": { "type": "box", "halfExtents": [0.5, 0.5, 0.5] } },
+            "Visual": { "kind": "box", "size": [1, 1, 1], "color": "#cc6622" }
+          }}
+        ]
+      },
+      "scripts": { "game": "" }
+    }
+    """
+    let sb: [u8] = mover_script
+    let .Ok(g) = WebGameSession.open(r3_world, sb) else { assert false; return }
+    assert g.hud_json().contains("\"level\":{\"id\":\"hall\"")
+    assert g.play_state_json().contains("\"n\":0")
+
+    assert g.advance(2u32) == .Ok(2u32)
+    assert g.play_state_json().contains("\"n\":2")
+    let .Ok(m0) = g.motion_sample_json("[\"mover\"]", 0.0f32) else { assert false; return }
+    let .Ok(m1) = g.motion_sample_json("[\"mover\"]", 1.0f32) else { assert false; return }
+    let .Ok(v0) = try std.json.Value.parse(m0) else { assert false; return }
+    let .Ok(v1) = try std.json.Value.parse(m1) else { assert false; return }
+    let .Some(a0) = v0.get_view("actors") else { assert false; return }
+    let .Some(a1) = v1.get_view("actors") else { assert false; return }
+    let .Some(mv0) = a0.get_view("mover") else { assert false; return }
+    let .Some(mv1) = a1.get_view("mover") else { assert false; return }
+    let .Some(.List { items: t0 }) = mv0.get_view("translation") else { assert false; return }
+    let .Some(.List { items: t1 }) = mv1.get_view("translation") else { assert false; return }
+    let x0 = t0[0u64].as_f64() ?? -99.0
+    let x1 = t1[0u64].as_f64() ?? -99.0
+    assert std.f64.abs(x0 - 0.5) < 0.01 && std.f64.abs(x1 - 1.0) < 0.01
+    assert m0 != m1
+
+    // 2. `WebScenePainter`: `jitter: false`, `clusterError`, `clusterDepth`, `presentationSim`,
+    //    `clusterAdvice`, transparent UI composite clear, and `prepare/decode/release_cluster_snapshot`
+    let scoped = scoped_project_for_active_level(g)
+    let empty_sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let .Ok(cooked) = try art.cook_scene(scoped, empty_sources) else { assert false; return }
+    let .Some(sc_raw) = cooked.files.get_view("scenery.json") else { assert false; return }
+    let .Some(f_raw) = cooked.files.get_view("scenery/foundation.mesh") else { assert false; return }
+    let sc_text = std.text.from_utf8_lossy(sc_raw.view_of())
+
+    let .Ok((sp, _)) = WebScenePainter.open(
+        g, sc_text, f_raw.view_of(), [], [], 160u32, 90u32, 160u32, 90u32, false, 0u32, 134_217_728u64, true,
+        "{\"tier\":\"standard\"}",
+    ) else { assert false; return }
+
+    let ui = WebUiSession.new(160u32, 90u32)
+    assert ui.load_css("screen{background:#040808}") is .Ok(())
+    assert ui.frame("{\"viewport\":{\"size\":[160,90]},\"timeMs\":16,\"pieces\":[{\"tag\":\"screen\",\"props\":{\"id\":\"m\"},\"children\":[],\"text\":\"\"}]}") is .Ok(_)
+
+    // Draw with explicit jitter=false, clusterError=0, clusterDepth=false
+    assert sp.draw_frame(g, mut ui, 1.0f32, "{\"jitter\":false,\"clusterError\":0,\"clusterDepth\":false}") is .Ok(_)
+    assert !sp.running.view_of()[0u64].options.jitter
+    assert sp.running.view_of()[0u64].picture.cluster_error == .Some(0.0f32)
+    assert !sp.running.view_of()[0u64].picture.cluster_depth
+
+    // Draw with jitter=true (default), clusterError=1000000, clusterDepth=true (default)
+    assert sp.draw_frame(g, mut ui, 1.0f32, "{\"clusterError\":1000000}") is .Ok(_)
+    assert sp.running.view_of()[0u64].picture.cluster_error == .Some(1_000_000.0f32)
+    assert sp.running.view_of()[0u64].picture.cluster_depth
+
+    // Report includes `presentationSim` and `clusterAdvice` (`guidance` + `models`)
+    let rep = sp.report_json(ui, false)
+    assert rep.contains("\"presentationSim\":{\"activeCloth\":0,\"activeGrooms\":0")
+    assert rep.contains("\"clusterAdvice\":{\"guidance\":{\"modelTriangles\":65536,\"sceneTriangles\":262144")
+
+    // Cluster snapshot prepare / decode / release lifecycle is clean even when scene has no clustered models
+    let .Ok((snap_bytes, _)) = sp.prepare_cluster_snapshot() else { assert false; return }
+    assert snap_bytes == 0u64
+    let snap_json = sp.cluster_snapshot_decode_json(0u64, 64u64, [])
+    assert snap_json.contains("\"valid\":true")
+    assert snap_json.contains("\"advice\":{\"guidance\":{\"modelTriangles\":65536")
+    let _ = sp.release_cluster_snapshot()
+
+    // Direct `write_cluster_advice_json` contract check matching `clustered-geometry.mjs:44-46`
+    let advice_models: Vec<WebModelAdviceMeta> = [
+        WebModelAdviceMeta { slot: 0u32, source: "ridge.glb", placements: 1u64, source_triangles: 80_000u64, clustered: true, conventional_reason: "" },
+        WebModelAdviceMeta { slot: 1u32, source: "prop.glb", placements: 2u64, source_triangles: 1000u64, clustered: false, conventional_reason: "disabled" },
+    ]
+    let jw = std.json.Writer.new()
+    write_cluster_advice_json(mut jw, advice_models.view_of())
+    let adv_json = jw.finish()
+    assert adv_json.contains("\"clustered\":true,\"asked\":true,\"reason\":\"asked for\"")
+    assert !adv_json.contains("\"reason\":\"asked for\",\"likelyPays\"")
+    assert adv_json.contains("\"clustered\":false,\"asked\":false,\"reason\":\"disabled\",\"likelyPays\":false,\"advice\":")
+}
+
+test "web_scoped_level_overrides_terrain_environment_and_header" {
+    // Regression test for `film_audio.py::trip` Fix 1: `scoped_project_for_active_level`
+    // and `level_header_json` must apply `levels.scenes[active].{terrain, environment}` overrides!
+    let trip_script = """
+    @deterministic
+    pub fn step(_state: str, input: str) -> Result<str, str> {
+        let ci = std.json.Cursor.new(input)
+        let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+        if tick == 4u64 {
+            return .Ok("{\"camera\":{\"eye\":[9,5,14],\"target\":[0,2,0],\"fov\":50},\"level\":{\"to\":\"vault\"}}")
+        }
+        .Ok("{\"camera\":{\"eye\":[9,5,14],\"target\":[0,2,0],\"fov\":50}}")
+    }
+    """
+    let trip_world = """
+    {
+      "game": {
+        "schema": 1, "id": "trip-test", "name": "Trip", "scene": "main", "seed": 1, "tickLimit": 300,
+        "rules": "game",
+        "environment": { "waterY": -10.0, "fog": 0.0 },
+        "terrain": { "form": "flat", "water": "dry", "turf": "#557744" },
+        "play": {
+          "state": {},
+          "controls": { "move": false, "look": false },
+          "levels": {
+            "version": 1,
+            "initial": "shore",
+            "shared": ["camera"],
+            "leadTicks": 2,
+            "references": [],
+            "scenes": {
+              "shore": {},
+              "vault": {
+                "tags": ["vault"],
+                "terrain": { "form": "flat", "water": "dry", "turf": "#315B6D" },
+                "environment": { "vegetation": 0, "fog": 0.12, "sun": [0.3, 0.8, -0.5] }
+              }
+            }
+          }
+        }
+      },
+      "scene": {
+        "schema": 1, "scene": "main",
+        "entities": [
+          { "id": "camera", "name": "Camera", "tags": [], "components": {
+            "Transform": { "translation": [9, 5, 14], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+            "Camera": { "target": [0, 2, 0], "fov": 50 }
+          }},
+          { "id": "key", "name": "Key", "tags": [], "components": {
+            "Transform": { "translation": [0, 2.5, -1], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+            "Visual": { "kind": "box", "size": [6, 5, 2], "color": "#E55525" }
+          }},
+          { "id": "gate", "name": "Gate", "tags": ["vault"], "components": {
+            "Transform": { "translation": [0, 3, -1], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+            "Visual": { "kind": "sphere", "size": [6, 5, 2], "color": "#138AD0" }
+          }}
+        ]
+      },
+      "scripts": { "game": "" }
+    }
+    """
+    let sb: [u8] = trip_script
+    let .Ok(g) = WebGameSession.open(trip_world, sb) else { assert false; return }
+
+    // Initial level `shore` keeps base terrain/environment
+    let p_shore = scoped_project_for_active_level(g)
+    assert p_shore.scene.scene == "shore"
+    assert p_shore.game.terrain_or_default().turf == 0x557744u32
+    assert p_shore.game.environment.fog < 0.01f32
+
+    // Advance across tick 6 transition into `vault`
+    assert g.advance(8u32) == .Ok(8u32)
+    assert g.level_status_json().contains("\"id\":\"vault\"")
+    let hdr_vault = g.level_header_json()
+    assert hdr_vault.contains("\"scene\":\"vault\"")
+    assert hdr_vault.contains("\"fog\":0.12")
+
+    // Scoped project for `vault` applies `vault`'s terrain (`#315B6D`) and environment (`fog: 0.12`, `sun`)!
+    let p_vault = scoped_project_for_active_level(g)
+    assert p_vault.scene.scene == "vault"
+    assert p_vault.game.terrain_or_default().turf == 0x315B6Du32
+    assert std.f32.abs(p_vault.game.environment.fog - 0.12f32) < 1.0e-4f32
+    assert p_vault.game.environment.vegetation == 0.0f32
+
+    // Opening `WebScenePainter` on `vault` propagates overridden terrain & air/sky into `RunningScene`
+    let empty_sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let .Ok(cooked) = try art.cook_scene(p_vault, empty_sources) else { assert false; return }
+    let .Some(sc_raw) = cooked.files.get_view("scenery.json") else { assert false; return }
+    let .Some(f_raw) = cooked.files.get_view("scenery/foundation.mesh") else { assert false; return }
+    let sc_text = std.text.from_utf8_lossy(sc_raw.view_of())
+    let .Ok((sp, _)) = WebScenePainter.open(
+        g, sc_text, f_raw.view_of(), [], [], 160u32, 90u32, 160u32, 90u32, true, 0u32, 134_217_728u64, true,
+        "{\"tier\":\"compact\"}",
+    ) else { assert false; return }
+    assert sp.running.view_of()[0u64].picture.terrain.turf == 0x315B6Du32
+    assert sp.running.view_of()[0u64].ticks == 8u32
+}
+
+test "web_scene_painter_settle_and_clear_gi_warmup" {
+    // Regression test for `film_audio.py::trip` Fix 2: `draw_frame` honors `"settle": true`
+    // (unseen hurried GI warmup without presenting) and `"clearGi"` (relight reset vs preservation).
+    let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
+    assert g.advance(4u32) == .Ok(4u32)
+    let scoped = scoped_project_for_active_level(g)
+    let empty_sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let .Ok(cooked) = try art.cook_scene(scoped, empty_sources) else { assert false; return }
+    let .Some(sc_raw) = cooked.files.get_view("scenery.json") else { assert false; return }
+    let .Some(f_raw) = cooked.files.get_view("scenery/foundation.mesh") else { assert false; return }
+    let sc_text = std.text.from_utf8_lossy(sc_raw.view_of())
+
+    let .Ok((sp, _)) = WebScenePainter.open(
+        g, sc_text, f_raw.view_of(), [], [], 160u32, 90u32, 160u32, 90u32, false, 0u32, 134_217_728u64, true,
+        "{\"tier\":\"standard\"}",
+    ) else { assert false; return }
+    let ui = WebUiSession.new(160u32, 90u32)
+
+    // Unseen settle pass (`settle: true, cut: true, clearGi: true`): runs GI warmup, does NOT present or bump `frames_drawn`
+    let cam_lens = g.run.state.play.camera
+    let cam_sec = g.run.state.tick.to_f32() / 60.0f32
+    let settle0 = "{\"eye\":[${cam_lens.eye[0u64]},${cam_lens.eye[1u64]},${cam_lens.eye[2u64]}],\"target\":[${cam_lens.target[0u64]},${cam_lens.target[1u64]},${cam_lens.target[2u64]}],\"fov\":${cam_lens.fov},\"roll\":${cam_lens.roll},\"seconds\":${cam_sec},\"jitter\":true,\"cut\":true,\"clearGi\":true,\"settle\":true}"
+    let settle1 = "{\"eye\":[${cam_lens.eye[0u64]},${cam_lens.eye[1u64]},${cam_lens.eye[2u64]}],\"target\":[${cam_lens.target[0u64]},${cam_lens.target[1u64]},${cam_lens.target[2u64]}],\"fov\":${cam_lens.fov},\"roll\":${cam_lens.roll},\"seconds\":${cam_sec},\"jitter\":true,\"cut\":false,\"clearGi\":false,\"settle\":true}"
+    assert sp.draw_frame(g, mut ui, 1.0f32, settle0) is .Ok(_)
+    assert sp.frames_drawn == 0u32
+    assert sp.settled_any
+    assert sp.draw_frame(g, mut ui, 1.0f32, settle1) is .Ok(_)
+    assert sp.frames_drawn == 0u32
+    assert sp.settled_any
+
+    // Visible draw after settle (`cut: true, clearGi: false`): presents cleanly and bumps `frames_drawn`
+    let draw0 = "{\"eye\":[${cam_lens.eye[0u64]},${cam_lens.eye[1u64]},${cam_lens.eye[2u64]}],\"target\":[${cam_lens.target[0u64]},${cam_lens.target[1u64]},${cam_lens.target[2u64]}],\"fov\":${cam_lens.fov},\"roll\":${cam_lens.roll},\"seconds\":${cam_sec},\"jitter\":true,\"cut\":true,\"clearGi\":false}"
+    assert sp.draw_frame(g, mut ui, 1.0f32, draw0) is .Ok(_)
+    assert sp.frames_drawn == 1u32
+    assert sp.scene_frames == 1u32
+    assert !sp.settled_any
+
+    // Warm painter custom-cam relight (`clearGi: true, settle: true`) resets cleanly without error
+    let relight_custom = "{\"eye\":[5,4,9],\"target\":[0,1,0],\"fov\":52,\"cut\":true,\"clearGi\":true,\"settle\":true}"
+    assert sp.draw_frame(g, mut ui, 1.0f32, relight_custom) is .Ok(_)
+    assert sp.frames_drawn == 1u32
+    assert sp.settled_any
+}
+
+test "web_streamed_cell_crossing_matches_native_run_digest_and_recording" {
+    // Regression test for `film_audio.py::crossing()` Fix 3: streamed cell transition
+    // (`{"level":{"to":"c4_0_0","carry":{"entities":["hero"]}}}`) matches native `world.Run` 1:1!
+    let crossing_script = """
+    @deterministic
+    pub fn step(_state: str, input: str) -> Result<str, str> {
+        let ci = std.json.Cursor.new(input)
+        let tick = ci.i64_or("tick", 0i64) catch { _ => 0i64 }
+        if tick == 20i64 {
+            return .Ok("{\"camera\":{\"eye\":[0,2,6],\"target\":[0,1,0],\"fov\":50},\"level\":{\"to\":\"c4_0_0\",\"carry\":{\"entities\":[\"hero\"]}}}")
+        }
+        .Ok("{\"camera\":{\"eye\":[0,2,6],\"target\":[0,1,0],\"fov\":50}}")
+    }
+    """
+    let crossing_world = """
+    {
+      "game": {
+        "schema": 1, "id": "crossing-test", "name": "Crossing", "scene": "main", "seed": 1, "tickLimit": 300,
+        "rules": "game",
+        "environment": { "waterY": -10.0 },
+        "terrain": { "form": "flat", "water": "dry" },
+        "play": {
+          "state": {},
+          "controls": { "move": false, "look": false },
+          "physics": { "gravity": [0, 0, 0] },
+          "levels": {
+            "version": 1,
+            "initial": "start",
+            "shared": ["camera", "hero"],
+            "leadTicks": 2,
+            "references": ["hero"],
+            "scenes": { "start": {} },
+            "cells": {
+              "size": 32,
+              "origins": { "start": [0, 0, 0] },
+              "focus": "hero",
+              "terrain": { "segments": 16, "seed": 9, "relief": 0.2, "ridges": 2 },
+              "stream": {
+                "extent": { "min": [-2, 0, -2], "max": [6, 0, 2] },
+                "assign": true,
+                "budget": { "maxLive": 25, "loadsPerTick": 4, "maxEntities": 4096, "maxParked": 32 }
+              }
+            }
+          }
+        }
+      },
+      "scene": {
+        "schema": 1, "scene": "main",
+        "entities": [
+          { "id": "camera", "name": "Camera", "tags": [], "components": {
+            "Transform": { "translation": [0, 2, 6], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+            "Camera": { "target": [0, 1, 0], "fov": 50 }
+          }},
+          { "id": "hero", "name": "Hero", "tags": [], "components": {
+            "Transform": { "translation": [0, 2, 0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+            "Driver": {}
+          }}
+        ]
+      },
+      "scripts": { "game": "" }
+    }
+    """
+    let sb: [u8] = crossing_script
+    let .Ok(wg) = WebGameSession.open(crossing_world, sb) else { assert false; return }
+    assert wg.advance(48u32) == .Ok(48u32)
+
+    let st = wg.level_status_json()
+    assert st.contains("\"id\":\"c4_0_0\"")
+    assert st.contains("\"serial\":1")
+    assert st.contains("\"pending\":null")
+    assert wg.run.state.play.poses.contains("hero")
+
+    // Must match native `world.Run.start_with` + 48x `Run.step()` bit-exact on digest AND recording!
+    let reading = read_web_project(crossing_world)
+    let native_mod = WebGameplayModule.for_script(crossing_script, reading.project.game.rules)
+    let .Ok(nrun) = world.Run.start_with(reading.project, crossing_script, move native_mod, WebPluginSet.new(), 1u32) else {
+        assert false; return
+    }
+    for _ in 0u32..48u32 {
+        assert nrun.step() is .Ok(())
+    }
+    assert wg.digest() == nrun.digest()
+    assert wg.save_json() == nrun.full_recording().text()
+}
+
+test "web_scene_painter_clustered_set_limit_released_requests_and_mixed_levels" {
+    let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
+    let scoped = scoped_project_for_active_level(g)
+    let empty_sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let .Ok(cooked) = try art.cook_scene(scoped, empty_sources) else { assert false; return }
+    let .Some(sc_raw) = cooked.files.get_view("scenery.json") else { assert false; return }
+    let .Some(f_raw) = cooked.files.get_view("scenery/foundation.mesh") else { assert false; return }
+    let sc_text = std.text.from_utf8_lossy(sc_raw.view_of())
+
+    let .Ok((sp, _)) = WebScenePainter.open(
+        g, sc_text, f_raw.view_of(), [], [], 160u32, 90u32, 160u32, 90u32, false, 0u32, 134_217_728u64, true,
+        "{\"tier\":\"standard\"}",
+    ) else { assert false; return }
+
+    // Attach a real clustered `SceneCuts` + `ScenePages` (page 32 = apex SPARE, pages 33/34 = level-1 children)
+    // onto `sp.running`'s painter so every browser residency & snapshot path executes unconditionally.
+    let lo = [-1.0f32; 3]
+    let hi = [1.0f32; 3]
+    let mk_v = |x: f32, y: f32| art.ModelVertex {
+        pos: [x, y, 0.0f32], normal: [0i8, 0i8, 127i8, 0i8], color: [255u8; 4]
+        joints: [0u16; 4], uv: [0.0f32, 0.0f32], weights: [0u8; 4], tangent: [127i8, 0i8, 0i8, 127i8]
+    }
+    let base = art.VisualStream.new()
+    base.vertices = [mk_v(0.0f32, 0.0f32), mk_v(1.0f32, 0.0f32), mk_v(0.0f32, 1.0f32)]
+    base.indices = [0u32, 1u32, 2u32]
+    let sample_card = art.CardPage.of(base.clone(), true)
+    let sample_sz = sample_card.size()
+    base.pack()
+
+    let group = art.ClusterGroup {
+        slot: 0u32, piece: 0u32, materials: [], roots: 2u32, pixels: 1.25f32
+        nodes: [
+            art.ClusterNode { min: lo, max: hi, error: 0.2f32, geometry: [0u32, 0u32, 3u32], children: [2u32, 1u32] }
+            art.ClusterNode { min: lo, max: hi, error: 0.5f32, geometry: [0u32, 0u32, 3u32], children: [3u32, 1u32] }
+            art.ClusterNode { min: lo, max: hi, error: 0.0f32, geometry: [33u32, 0u32, 3u32], children: [0u32, 0u32] }
+            art.ClusterNode { min: lo, max: hi, error: 0.0f32, geometry: [34u32, 0u32, 3u32], children: [0u32, 0u32] }
+        ]
+        apex: [
+            art.ClusterApex { page: 32u32, first: 0u32, count: 3u32, error: 0.1f32, closed: 0u32 }
+            art.ClusterApex { page: 0u32, first: 0u32, count: 3u32, error: 1.0f32, closed: 0u32 }
+        ]
+    }
+    let mk_pg = |id: u32| art.ScenePage {
+        id, name: "p${id}", digest: "", vertex_count: 0u32, index_count: 0u32
+        visual_vertices: 3u32, visual_indices: 3u32, visual_blocks: sample_sz[0u64].to_u32(), cluster_count: 1u32
+        bytes: 64u64, sphere: [0.0f32, 0.0f32, 0.0f32, 1.0f32], priority: 0u32, parts: []
+    }
+    let cat = art.Catalogue.new()
+    cat.groups.push(group.copied())
+    for pid in [0u32, 32u32, 33u32, 34u32] { cat.scene.pages.push(mk_pg(pid)) }
+
+    let attached = false
+    {
+        let rsl = sp.running.view_of_mut()
+        let lists = pe_render.InstanceLists.new(
+            [pe_render.DrawModel.of([pe_render.ModelPiece { first: 0u32, count: 3u32, rest: pe_render.PieceBounds {} }])],
+            [pe_render.SceneActor.new(2000u32, [pe_render.ActorPart.new(0u32, pe_math.Mat4.identity(), [pe_render.PiecePaint {}])])],
+        )
+        let dummy_v = sp.keeper.buffer(.Geometry, "t_v", 64u64, gpu.BUF_STORAGE) catch { _ => return }
+        let dummy_i = sp.keeper.buffer(.Geometry, "t_i", 64u64, gpu.BUF_STORAGE | gpu.BUF_INDEX) catch { _ => return }
+        let dummy_j = sp.keeper.buffer(.Geometry, "t_j", 64u64, gpu.BUF_STORAGE) catch { _ => return }
+        let dummy_d = sp.keeper.buffer(.Geometry, "t_d", 64u64, gpu.BUF_STORAGE) catch { _ => return }
+        let geom = pe_render.ModelGeometry { vertices: dummy_v, indices: dummy_i, joints: dummy_j, deltas: dummy_d }
+        let follow_ok: Option<()> = try rsl[0u64].painter.follow_models(mut sp.keeper, move lists, geom, 4u64)
+        let cut_res: Option<bool> = if follow_ok is .Some(()) {
+            try rsl[0u64].painter.cut_models(mut sp.keeper, [move group], pe_render.CutSetup {
+                prototype: false, budget: 4096u64, native: false, binding: 1u64 << 24u64
+            })
+        } else {
+            .None
+        }
+        if cut_res == .Some(true) {
+            let cuts_vec = std.mem.take(mut rsl[0u64].painter.scene[0u64].cuts)
+            let spg_opt: Option<pe_render.ScenePages> = try pe_render.ScenePages.new(mut sp.keeper, move cat, "", base, mut cuts_vec, pe_render.ModelPagesSetup {
+                native: false, budget: 1u64 << 20u64, vertices: 1u64 << 20u64, indices: 1u64 << 20u64, binding: 1u64 << 24u64
+            })
+            if spg_opt is .Some(spg) {
+                rsl[0u64].painter.scene[0u64].cuts = move cuts_vec
+                rsl[0u64].painter.load_models(move spg)
+                attached = true
+            }
+        }
+    }
+    assert attached
+
+    // 1. `geometry_budget` uses `PagePool.set_limit` (leaves `pool.budget` intact, emits 0 GPU cmds).
+    let orig_budget = sp.running.view_of()[0u64].painter.scene[0u64].pages[0u64].pages.pool.budget
+    let before_cmds = sp.keeper.dev.stream.cmds.len()
+    assert sp.geometry_budget(true, 4096u64) == 4096u64
+    assert sp.keeper.dev.stream.cmds.len() == before_cmds
+    assert sp.pages_budget_opt is .None
+    assert sp.running.view_of()[0u64].painter.scene[0u64].pages[0u64].pages.pool.budget == orig_budget
+    assert sp.running.view_of()[0u64].painter.scene[0u64].pages[0u64].pages.pool.limit == 4096u64
+    assert sp.geometry_budget(false, 0u64) == orig_budget
+    assert sp.running.view_of()[0u64].painter.scene[0u64].pages[0u64].pages.pool.limit == orig_budget
+
+    // 2. `take_released` drains `ModelPages.released` exact-once.
+    assert sp.take_released().is_empty()
+    {
+        let rsl = sp.running.view_of_mut()
+        rsl[0u64].painter.scene[0u64].pages[0u64].pages.released.push(33u32)
+        rsl[0u64].painter.scene[0u64].pages[0u64].pages.released.push(34u32)
+    }
+    assert sp.take_released() == [33u32, 34u32]
+    assert sp.take_released().is_empty()
+
+    // 3. `requests()` prioritizes missing level-1 child pages (`>= 0x80000000`) ahead of lower-ID
+    //    `CUT_SPARE` apex page 32, and `cluster_snapshot_json` emits `"levels":[0,1]` for mixed cuts.
+    {
+        let rsl = sp.running.view_of_mut()
+        let words = rsl[0u64].painter.scene[0u64].cuts[0u64].cut.answer_bytes() / 8u64
+        let raw = Vec.filled<u8>(rsl[0u64].painter.scene[0u64].cuts[0u64].cut.answer_bytes(), 0u8)
+        let put_u32 = |mut b: Vec<u8>, idx: u64, val: u32| {
+            let off = idx * 4u64
+            b[off] = (val & 0xffu32).to_u8()
+            b[off + 1u64] = ((val >> 8u32) & 0xffu32).to_u8()
+            b[off + 2u64] = ((val >> 16u32) & 0xffu32).to_u8()
+            b[off + 3u64] = ((val >> 24u32) & 0xffu32).to_u8()
+        }
+        // Mixed-cut counters: selected=3, refined=1, substitutions=1, levels mask = bit 0 | bit 1 (3u32).
+        put_u32(mut raw, 0u64, 3u32)
+        put_u32(mut raw, 1u64, 1u32)
+        put_u32(mut raw, 2u64, 1u32)
+        put_u32(mut raw, 15u64, 3u32)
+        // Request keys: page 32 = SPARE (1), page 33 = missing (err=2.0), page 34 = missing (err=8.0).
+        put_u32(mut raw, pe_render.CUT_FIELDS + 32u64, pe_render.CUT_SPARE)
+        put_u32(mut raw, pe_render.CUT_FIELDS + 33u64, 0x8000_0000u32 | std.f32.to_bits(2.0f32))
+        put_u32(mut raw, pe_render.CUT_FIELDS + 34u64, 0x8000_0000u32 | std.f32.to_bits(8.0f32))
+        let _ = words
+        rsl[0u64].painter.scene[0u64].cuts[0u64].cut.frame = 3u64
+        let enc = pe_gpu_abi.CommandEncoder.new()
+        let _ = rsl[0u64].painter.scene[0u64].cuts[0u64].cut.schedule(mut enc, pe_render.CUT_READBACK)
+        rsl[0u64].painter.scene[0u64].cuts[0u64].cut.hear(0u64, raw.view_of())
+    }
+    assert sp.requests() == [34u32, 33u32, 32u32]
+    let snap_json = sp.cluster_snapshot_json(0u64, 64u64)
+    assert snap_json.contains("\"levels\":[0,1]")
+    assert snap_json.contains("\"refined\":1")
+    assert snap_json.contains("\"substitutions\":1")
+}
+
+test "web_scene_painter_debug_linear_readback_full_shading_reset_and_weather_overrides" {
+    let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
+    let .Ok((sp, _)) = WebScenePainter.open(
+        g, "", [], [], [], 160u32, 90u32, 160u32, 90u32, false, 0u32, 134_217_728u64, true, "{}",
+    ) else { assert false; return }
+    let ui = WebUiSession.new(160u32, 90u32)
+
+    // 1. Debug mode 5 (normals) forwards `Picture.debug = 5` and allows linear HDR `Canvas.color` readback.
+    let .Ok(_) = sp.draw_frame(g, mut ui, 1.0f32, "{\"debug\":5,\"jitter\":false,\"effects\":false}") else { assert false; return }
+    let rep_dbg = sp.report_json(ui, false)
+    assert rep_dbg.contains("\"debug\":5")
+    assert sp.running.view_of()[0u64].picture.debug == 5u32
+    assert sp.prepare_hdr_region_readback(false, 0u32, 0u32, 32u32, 16u32) is .Ok(_)
+    let _ = sp.release_hdr_region_readback()
+
+    // 2. Full `shading` overrides forward every feature toggle and update `Picture.traces` + reports.
+    assert sp.draw_frame(g, mut ui, 1.0f32, "{\"shading\":{\"rcas\":false}}") is .Err(_)
+    let all_off = "{\"shading\":{\"meshTracing\":false,\"glossyPass\":false,\"ambientOcclusion\":false,\"shadowCascades\":false,\"softShadows\":false,\"sunDetail\":false,\"localSoftShadows\":false,\"localShadowMaps\":false,\"areaLights\":false,\"lightProfiles\":false,\"refraction\":false,\"decals\":false,\"decalMaps\":false,\"subsurface\":false,\"strands\":false,\"occlusionMaps\":false,\"parallax\":false,\"anisotropy\":false,\"eyes\":false,\"layerBlend\":false,\"skinMaps\":false,\"vertexTangents\":false,\"wrinkles\":false,\"tsrSharpening\":false}}"
+    let .Ok(_) = sp.draw_frame(g, mut ui, 1.0f32, all_off) else { assert false; return }
+    assert !sp.running.view_of()[0u64].picture.traces
+    let rep_off = sp.report_json(ui, false)
+    assert rep_off.contains("\"debug\":0")
+    assert rep_off.contains("\"localShadows\":{")
+    assert rep_off.contains("\"meshTracing\":{\"requested\":false,\"enabled\":false")
+    assert rep_off.contains("\"glossyPass\":{\"enabled\":false")
+    assert rep_off.contains("\"sunShadows\":{\"enabled\":true,\"cascades\":2")
+    assert rep_off.contains("\"detail\":{\"enabled\":false}")
+    assert rep_off.contains("\"softShadows\":false")
+    assert rep_off.contains("\"areaLights\":{\"enabled\":false}")
+    assert rep_off.contains("\"lightProfiles\":{\"enabled\":false")
+    assert rep_off.contains("\"decals\":{\"enabled\":false")
+    assert rep_off.contains("\"decalMaps\":{\"enabled\":false}")
+    assert rep_off.contains("\"occlusionMaps\":{\"enabled\":false}")
+    assert rep_off.contains("\"anisotropy\":{\"enabled\":false}")
+    assert rep_off.contains("\"eyes\":{\"enabled\":false}")
+    assert rep_off.contains("\"layerBlend\":{\"enabled\":false}")
+    assert rep_off.contains("\"skinMaps\":{\"enabled\":false}")
+    assert rep_off.contains("\"vertexTangents\":{\"enabled\":false}")
+    assert rep_off.contains("\"wrinkles\":{\"enabled\":false}")
+    assert rep_off.contains("\"rcasEnabled\":false")
+
+    // 3. Subsequent draw omitting `shading` resets overrides, `picture.traces`, and `last_shading_json`.
+    let .Ok(_) = sp.draw_frame(g, mut ui, 1.0f32, "{}") else { assert false; return }
+    assert sp.running.view_of()[0u64].picture.traces
+    assert sp.last_shading_json == "{}"
+    let rep_def = sp.report_json(ui, false)
+    assert rep_def.contains("\"meshTracing\":{\"requested\":true")
+    assert rep_def.contains("\"representation\":\"two-level triangle hierarchy with dynamic TLAS refit\"")
+    assert rep_def.contains("\"sunDetail\":{\"enabled\":true,\"widthM\":8")
+    assert rep_def.contains("\"sunShadows\":{\"enabled\":true,\"cascades\":4")
+    assert rep_def.contains("\"rcasEnabled\":true")
+
+    // 4. Per-draw `sun` & `strength` overrides update `picture.sky` and revert cleanly when omitted.
+    let base_sun_w = sp.running.view_of()[0u64].picture.sky.sun.w
+    let .Ok(_) = sp.draw_frame(g, mut ui, 1.0f32, "{\"sun\":[-0.4,0.8,0.3],\"strength\":4}") else { assert false; return }
+    assert sp.custom_weather_active
+    assert std.f32.abs(sp.running.view_of()[0u64].picture.sky.sun.w - 4.0f32) < 0.05f32
+    let .Ok(_) = sp.draw_frame(g, mut ui, 1.0f32, "") else { assert false; return }
+    assert !sp.custom_weather_active
+    assert sp.last_shading_json == "{}"
+    assert std.f32.abs(sp.running.view_of()[0u64].picture.sky.sun.w - base_sun_w) < 0.05f32
+
+    // 5. Compact profile reports `meshTracing.enabled = false`, `scene.available = false`, and `unavailable` reason.
+    let .Ok((spc, _)) = WebScenePainter.open(
+        g, "", [], [], [], 160u32, 90u32, 160u32, 90u32, true, 0u32, 134_217_728u64, true, "{}",
+    ) else { assert false; return }
+    let .Ok(_) = spc.draw_frame(g, mut ui, 1.0f32, "{}") else { assert false; return }
+    let rep_compact = spc.report_json(ui, false)
+    assert rep_compact.contains("\"meshTracing\":{\"requested\":false,\"enabled\":false")
+    assert rep_compact.contains("\"available\":false")
+    assert rep_compact.contains("\"unavailable\":\"The compact profile traces box proxies.\"")
+    assert rep_compact.contains("\"sunShadows\":{\"enabled\":true,\"cascades\":3")
+}
+
+test "web live weather updates sky, surface and view overrides without mutating the game" {
+    let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
+    let .Ok((sp, _)) = WebScenePainter.open(
+        g, "", [], [], [], 160u32, 90u32, 160u32, 90u32, false, 0u32, 134_217_728u64, true, "{}",
+    ) else { assert false; return }
+    let ui = WebUiSession.new(160u32, 90u32)
+    let edit = "{\"wind\":-1.25,\"rain\":0.8,\"snow\":0.6,\"clouds\":0.75,\"fog\":1.8,\"cloudType\":0.3,\"cloudDensity\":2.25,\"snowCover\":0.4,\"exposure\":0.6,\"sunStrength\":3.1}"
+    assert g.run.state.play.runtime.apply_weather_json(mut g.run.state.play.weather, edit) is .Ok(_)
+    let digest = g.run.digest()
+    assert sp.draw_frame(g, mut ui, 1.0f32, "{}") is .Ok(_)
+    {
+        let pic = sp.running.view_of()[0u64].picture
+        assert pic.now.weather.x == -1.25f32
+        assert pic.now.weather.y == 0.75f32
+        assert pic.now.weather.z == 0.8f32
+        assert pic.now.fog == 1.8f32
+        assert pic.now.exposure == 0.6f32
+        assert pic.air.weather.snow == 0.6f32
+        assert pic.air.weather.snow_cover == .Some(0.4f32)
+        assert pic.air.clouds is .Some(cloud) && cloud.coverage == 0.75f32
+    }
+    assert sp.draw_frame(g, mut ui, 1.0f32, "{\"sun\":[-0.4,0.8,0.3],\"strength\":4,\"rain\":0.25,\"exposure\":2.0}") is .Ok(_)
+    assert sp.custom_weather_active
+    assert sp.running.view_of()[0u64].picture.now.weather.z == 0.25f32
+    assert sp.running.view_of()[0u64].picture.now.exposure == 2.0f32
+    // climate::light::direct at y=3 and t=0. Both rain and snow attenuate the beam.
+    assert sp.running.view_of()[0u64].picture.sky.sun.w == 3.4439104f32
+    assert sp.running.view_of()[0u64].picture.air.ambient_gain == 0.889f32
+    assert sp.draw_frame(g, mut ui, 1.0f32, "{}") is .Ok(_)
+    assert !sp.custom_weather_active
+    assert sp.running.view_of()[0u64].picture.now.weather.z == 0.8f32
+    assert sp.running.view_of()[0u64].picture.now.exposure == 0.6f32
+    assert g.run.digest() == digest
+}
+
+test "web_scene_painter_reports_authored_and_runtime_decal_mounts_across_views" {
+    let text = FIRST_GAME_WORLD_JSON.replace(
+        "\"Camera\": {",
+        "\"Decal\":{\"size\":[2,1,2],\"color\":\"#ff0000\",\"shape\":\"disc\"},\"Camera\": {"
+    )
+    let .Ok(g) = WebGameSession.open(text, []) else { assert false; return }
+    let .Ok((sp, _)) = WebScenePainter.open(
+        g, "", [], [], [], 160u32, 90u32, 160u32, 90u32, false, 0u32, 134_217_728u64, true, "{}",
+    ) else { assert false; return }
+    let ui = WebUiSession.new(160u32, 90u32)
+    let spawn = "{\"spawn\":[{\"id\":\"a\",\"size\":[1,1,1],\"attach\":\"crate\",\"targetOnly\":true,\"texture\":\"missing\"},{\"id\":\"b\",\"size\":[1,1,1],\"attach\":\"crate\",\"localSpace\":true},{\"id\":\"c\",\"size\":[1,1,1],\"attach\":\"crate\",\"bone\":\"Missing\"},{\"id\":\"d\",\"size\":[1,1,1],\"translation\":[1,2,3]}]}"
+    assert g.run.state.play.runtime.apply_decal_json(spawn, 0u32, g.run.state.play.poses) is .Ok(_)
+    assert sp.draw_frame(g, mut ui, 1.0f32, "{\"jitter\":false,\"shading\":{\"decals\":true,\"decalMaps\":true}}") is .Ok(_)
+    let report = sp.running.view_of()[0u64].painter.decals_report_json()
+    assert report.contains("\"staticDecals\":1") && report.contains("\"runtimeDecals\":4") && report.contains("\"active\":4")
+    assert report.contains("\"missingSurfaces\":[\"missing\"]")
+    {
+        let air = sp.running.view_of()[0u64].picture.air
+        assert air.decals.len() == 1u64 && air.decals[0u64].paint.disc
+        assert air.decals[0u64].paint.color.x == 1.0f32 && air.decals[0u64].paint.color.y == 0.0f32
+        assert air.bearers.len() == 2u64 && air.marks[0u64].bearer == air.marks[1u64].bearer
+        assert air.marks[2u64].bearer != air.marks[1u64].bearer && air.bearers[0u64].tag == 2001u32
+    }
+    assert g.run.state.play.runtime.apply_decal_json("{\"clear\":true}", 1u32, g.run.state.play.poses) is .Ok(_)
+    assert sp.draw_frame(g, mut ui, 1.0f32, "{\"eye\":[3,3,8],\"target\":[0,0,0],\"shading\":{\"decals\":true}}") is .Ok(_)
+    let after = sp.running.view_of()[0u64].painter.decals_report_json()
+    assert after.contains("\"runtimeDecals\":0") && after.contains("\"active\":1")
+    assert sp.running.view_of()[0u64].picture.air.bearers.is_empty()
+}
+
+test "web live shadow budgets control the caches and report actual lens and depth allocations" {
+    let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
+    let .Ok((sp, _)) = WebScenePainter.open(
+        g, "", [], [], [], 160u32, 90u32, 160u32, 90u32, false, 0u32, 134_217_728u64, true, "{}",
+    ) else { assert false; return }
+    let ui = WebUiSession.new(160u32, 90u32)
+    assert sp.draw_frame(g, mut ui, 1.0f32, "{\"shadowCacheMiB\":-1}") is .Err(_)
+    assert sp.draw_frame(g, mut ui, 1.0f32, "{\"gpuBudgetMiB\":4294967296}") is .Err(_)
+    assert sp.draw_frame(g, mut ui, 1.0f32, "{\"shadowCacheMiB\":16,\"debug\":1}") is .Ok(_)
+    let first = sp.report_json(ui, false)
+    assert first.contains("\"sunCascadeRefresh\":{\"frames\":1")
+    assert first.contains("\"mode\":\"fixed\",\"requestedMiB\":16")
+    assert first.contains("\"budgetBytes\":16777216")
+    assert first.contains("\"id\":\"distantSun\",\"bytes\":50448192")
+    assert first.contains("\"id\":\"near sun\",\"bytes\":16777216")
+    assert first.contains("\"id\":\"motion blur hdr\",\"bytes\":8}")
+    assert first.contains("\"id\":\"refraction scene\",\"bytes\":8}")
+    assert sp.draw_frame(g, mut ui, 1.0f32, "{\"shadowCacheMiB\":0}") is .Ok(_)
+    let disabled = sp.report_json(ui, true)
+    assert disabled.contains("\"mode\":\"off\",\"requestedMiB\":0")
+    assert disabled.contains("\"id\":\"sunStaticCache\",\"bytes\":0")
+    assert sp.draw_frame(g, mut ui, 1.0f32, "{\"gpuBudgetMiB\":1}") is .Ok(_)
+    let tight = sp.report_json(ui, false)
+    assert tight.contains("\"memoryBudgetBytes\":1048576")
+    assert tight.contains("\"headroomBytes\":0,\"budgetBytes\":0")
+    assert sp.draw_frame(g, mut ui, 1.0f32, "{\"grade\":{\"motionBlur\":{}}}") is .Ok(_)
+    let warmed = sp.report_json(ui, false)
+    assert warmed.contains("\"id\":\"motion blur hdr\",\"bytes\":115200}")
+    assert warmed.contains("\"id\":\"dof near bokeh\",\"bytes\":28800}")
+    assert sp.resize(128u32, 72u32, 128u32, 72u32, 1.0f32) is .Ok(_)
+    assert sp.draw_frame(g, mut ui, 1.0f32, "{}") is .Ok(_)
+    let resized = sp.report_json(ui, false)
+    assert resized.contains("\"id\":\"motion blur hdr\",\"bytes\":8}")
+}
+
+test "web_scene_survey_keeps_pending_readbacks_separate_across_release_and_resize" {
+    let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
+    let .Ok((sp, _)) = WebScenePainter.open(
+        g, "", [], [], [], 320u32, 180u32, 320u32, 180u32, false, 0u32, 134_217_728u64, true, "{}",
+    ) else { assert false; return }
+    let query = "[[2000,[0,0,0]]]"
+    let waiting = sp.pending_setup
+    let seq = sp.submit_seq
+    assert sp.begin_survey(query) is .Err(_)
+    assert sp.pending_setup == waiting && sp.submit_seq == seq
+    let ui = WebUiSession.new(320u32, 180u32)
+    assert sp.draw_frame(g, mut ui, 1.0f32, "{}") is .Ok(_)
+    let sent = sp.submit_seq
+    assert sp.begin_survey("[[0,[0,0,0]]]") is .Err(_)
+    assert sp.submit_seq == sent && sp.survey.bytes() == 0u64
+    let .Ok((first, initial)) = sp.begin_survey(query) else { assert false; return }
+    assert initial.readback_count == 1u32 && initial.compute_dispatches > 0u32
+    let allocated = sp.survey.bytes()
+    assert allocated >= 320u64 * 180u64 * 20u64
+    let .Ok((second, _)) = sp.begin_survey(query) else { assert false; return }
+    assert first != second && sp.survey.bytes() == allocated
+    assert sp.frames_drawn == 1u32 && g.run.state.tick == 0u32
+    assert sp.end_survey(0u32, []) is .Ok(_)
+    assert sp.survey.bytes() == 0u64
+    assert sp.resize(480u32, 270u32, 480u32, 270u32, 1.0f32) is .Ok(_)
+    assert sp.draw_frame(g, mut ui, 1.0f32, "{}") is .Ok(_)
+    let .Ok((third, _)) = sp.begin_survey(query) else { assert false; return }
+    assert sp.survey.bytes() > allocated
+    let .Ok((earlier, _)) = sp.end_survey(second, [0u8; 32]) else { assert false; return }
+    assert earlier.contains("\"frame\":1,\"width\":320,\"height\":180")
+    let .Ok((latest, _)) = sp.end_survey(third, [0u8; 32]) else { assert false; return }
+    assert latest.contains("\"frame\":2,\"width\":480,\"height\":270")
+    let .Ok((original, _)) = sp.end_survey(first, [0u8; 32]) else { assert false; return }
+    assert earlier == original
+    assert sp.end_survey(first, []) is .Err(_)
+    assert sp.end_survey(0u32, []) is .Ok(_)
+    assert sp.survey.bytes() == 0u64
+}

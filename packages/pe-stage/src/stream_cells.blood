@@ -1,0 +1,208 @@
+/// The files, geometry pages, terrain and stand-ins that a view of a streamed world needs.
+/// Both players use the same simulation state and camera to select them.
+namespace pe_stage
+
+@overflow(wrap)
+priv fn stage_stream_mix_u32(v0: u32) -> u32 {
+    let v = v0 ^ (v0 >> 16u32)
+    v = v.wrapping_mul(0x7feb352du32)
+    v ^= v >> 15u32
+    v = v.wrapping_mul(0x846ca68bu32)
+    v ^ (v >> 16u32)
+}
+
+@overflow(wrap)
+priv fn stage_stream_rotl_u32(v: u32, r: u32) -> u32 {
+    (v << r) | (v >> (32u32 - r))
+}
+
+@overflow(wrap)
+priv fn stage_stream_cell_key(c: world.CellCoord) -> u32 {
+    let z = stage_stream_rotl_u32(stage_stream_mix_u32(c.z.to_u32()), 11u32)
+    let y = stage_stream_rotl_u32(stage_stream_mix_u32(c.y.to_u32() ^ z), 7u32)
+    stage_stream_mix_u32(c.x.to_u32() ^ y)
+}
+
+@overflow(wrap)
+priv fn stage_stream_stamp_salt(id: str) -> u32 {
+    let b: [u8] = id
+    let a: u32 = 0x811c9dc5u32
+    for i in 0u64..b.len() {
+        a = (a ^ b[i].to_u32()).wrapping_mul(0x01000193u32)
+    }
+    a
+}
+
+priv fn collect_cell_visual_pages(
+    v: world.VisualSpec,
+    root: bool,
+    key_to_page: pe_codec.SortedMap<u32>,
+    mut out: Vec<u32>,
+) {
+    if !root && !v.visible { return }
+    if v.kind != "group" {
+        let key = art.scene_mesh_key(v)
+        if key_to_page.get_cloned(key) is .Some(pg) {
+            let dup = for i in 0u64..out.len() { if out[i] == pg { break true } } else { false }
+            if !dup { out.push(pg) }
+        }
+    }
+    for i in 0u64..v.parts.len() {
+        collect_cell_visual_pages(v.parts[i], false, key_to_page, mut out)
+    }
+}
+
+/// Computes sorted, deduplicated model page IDs (`Model.page`) referenced by the currently live
+/// cells of a streamed world (`origin/main:crates/render/src/visual_cells.rs::needs`).
+pub fn live_cell_model_pages(project: world.Project, a: world.Arcade, catalogue: art.Catalogue) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    if catalogue.cells.is_empty() { return out }
+    let key_to_page = pe_codec.SortedMap.new<u32>()
+    for i in 0u64..catalogue.cells.len() {
+        let slot = catalogue.cells[i].1.slot.to_u64()
+        if slot < catalogue.models.len() {
+            if catalogue.models[slot].page is .Some(pg) {
+                let _ = key_to_page.insert(catalogue.cells[i].0.clone(), pg)
+            }
+        }
+    }
+    if key_to_page.is_empty() { return out }
+    let .Some(play) = project.game.play else { return out }
+    let .Some(plan) = play.levels else { return out }
+    if !plan.streamed { return out }
+    let .Some(lv) = a.runtime.levels else { return out }
+    let .Some(grid) = lv.grid else { return out }
+    let .Some(st) = lv.stream else { return out }
+    if st.cells.is_empty() { return out }
+
+    let live_coords = Vec.with_capacity<world.CellCoord>(st.cells.len())
+    for i in 0u64..st.cells.len() { live_coords.push(st.cells[i].cell) }
+
+    // 1. Authored entities in live cells.
+    if project.stream_cell_entities(plan, grid, live_coords.view_of()) is .Ok(idxs) {
+        for i in 0u64..idxs.len() {
+            let e = project.scene.entities[idxs[i]]
+            let shared = for si in 0u64..plan.shared.len() { if plan.shared[si] == e.id { break true } } else { false }
+            if shared { continue }
+            if e.visual is .Some(v) { collect_cell_visual_pages(v, true, key_to_page, mut out) }
+        }
+    }
+
+    // 2. Stamped prefabs in live cells (`cells.stream.stamps`).
+    if plan.cells_json is .Some(raw_cells) {
+        if (try std.json.Value.parse(raw_cells)) is .Ok(cv) {
+            if cv.get_view("stream") is .Some(sv) {
+                if sv.get_view("stamps") is .Some(.List { items }) {
+                    let initial_cell = grid.find_origin(plan.initial) ?? world.CellCoord.zero()
+                    for si in 0u64..items.len() {
+                        let st_v = items[si]
+                        let sid = match st_v.get_view("id") { .Some(x) => x.as_str() ?? "", .None => "" }
+                        let prefab = match st_v.get_view("prefab") { .Some(x) => x.as_str() ?? "", .None => "" }
+                        let count = match st_v.get_view("count") { .Some(x) => (x.as_f64() ?? 0.0).to_u32(), .None => 0u32 }
+                        if sid.is_empty() || prefab.is_empty() || count == 0u32 { continue }
+                        let stamp_pages = Vec.new<u32>()
+                        if project.scene.expand_prefab(prefab) is .Ok(parts) {
+                            let issues = Vec.new<world.Issue>()
+                            for pi in 0u64..parts.len() {
+                                let ent = parts[pi].entity(prefab, "stamp.${sid}", mut issues)
+                                if ent.visual is .Some(v) {
+                                    collect_cell_visual_pages(v, true, key_to_page, mut stamp_pages)
+                                }
+                            }
+                        }
+                        if stamp_pages.is_empty() { continue }
+                        let skip_initial = match st_v.get_view("skipInitial") { .Some(x) => x.as_bool() ?? false, .None => false }
+                        let chance = match st_v.get_view("chance") { .Some(x) => (x.as_f64() ?? 1.0).to_f32(), .None => 1.0f32 }
+                        let seed = match st_v.get_view("seed") { .Some(x) => (x.as_f64() ?? 0.0).to_u32(), .None => 0u32 }
+                        let has_cells = false
+                        let cmin = world.CellCoord.zero()
+                        let cmax = world.CellCoord.zero()
+                        if st_v.get_view("cells") is .Some(cv2) && cv2.is_object() {
+                            if cv2.get_view("min") is .Some(.List { items: lo }) && cv2.get_view("max") is .Some(.List { items: hi }) {
+                                if lo.len() == 3u64 && hi.len() == 3u64 {
+                                    has_cells = true
+                                    cmin = world.CellCoord.new((lo[0u64].as_f64() ?? 0.0).to_i32(), (lo[1u64].as_f64() ?? 0.0).to_i32(), (lo[2u64].as_f64() ?? 0.0).to_i32())
+                                    cmax = world.CellCoord.new((hi[0u64].as_f64() ?? 0.0).to_i32(), (hi[1u64].as_f64() ?? 0.0).to_i32(), (hi[2u64].as_f64() ?? 0.0).to_i32())
+                                }
+                            }
+                        }
+                        let salt = stage_stream_stamp_salt(sid)
+                        let hit = false
+                        for ci in 0u64..live_coords.len() {
+                            let c = live_coords[ci]
+                            if skip_initial && c == initial_cell { continue }
+                            if has_cells && (c.x < cmin.x || c.x > cmax.x || c.y < cmin.y || c.y > cmax.y || c.z < cmin.z || c.z > cmax.z) {
+                                continue
+                            }
+                            let h = stage_stream_mix_u32(stage_stream_cell_key(c) ^ stage_stream_mix_u32(seed) ^ salt)
+                            if chance < 1.0f32 {
+                                h = stage_stream_mix_u32(h.wrapping_add(0x9e3779b9u32))
+                                let u = (h >> 8u32).to_f32() / 16777216.0f32
+                                if u >= chance { continue }
+                            }
+                            hit = true
+                            break
+                        }
+                        if hit {
+                            for pi in 0u64..stamp_pages.len() {
+                                let pg = stamp_pages[pi]
+                                let dup = for oi in 0u64..out.len() { if out[oi] == pg { break true } } else { false }
+                                if !dup { out.push(pg) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out.sort_unstable_by(|a: u32, b: u32| a.cmp(b))
+    out.dedup()
+    out
+}
+
+/// Returns the names still missing and the counters for the last prepared view.
+pub fn RunningScene.cell_wants(mut scene: RunningScene, a: world.Arcade, eyes: [[f32; 3]]) -> str {
+    painter_cell_wants(mut scene.painter, a, eyes)
+}
+
+pub fn painter_cell_wants(mut painter: pe_render.Painter, a: world.Arcade, eyes: [[f32; 3]]) -> str {
+    field_cell_wants(mut painter.extras.far_field, a, eyes)
+}
+
+pub fn field_cell_wants(mut field: pe_render.FarField, a: world.Arcade, eyes: [[f32; 3]]) -> str {
+    let .Some(lv) = a.runtime.levels else { return "null" }
+    let .Some(grid) = lv.grid else { return "null" }
+    let .Some(cfg) = grid.stream else { return "null" }
+    let .Some(st) = lv.stream else { return "null" }
+    let live = [c.cell for c in st.cells]
+    let layers = Vec.with_capacity<i32>(eyes.len())
+    if a.terrain.field is .Some(field) && field.window is .Some(w) && w.streamed {
+        for eye in eyes { layers.push(w.layer_under(eye)) }
+    }
+    field.cell_wants_from(grid, cfg, st.origin, live.view_of(), eyes, layers.view_of())
+}
+
+/// Adds the models of the current live set to the ordinary page requests, returning the
+/// page IDs so callers can measure residency before displaying a settled still.
+pub fn RunningScene.want_cell_models(mut scene: RunningScene, project: world.Project, a: world.Arcade) -> Vec<u32> {
+    if scene.painter.scene.is_empty() || scene.painter.scene[0u64].pages.is_empty() { return [] }
+    let needed = live_cell_model_pages(project, a, scene.painter.scene[0u64].pages[0u64].catalogue)
+    scene.painter.scene[0u64].pages[0u64].pages.wants.want_now(needed.view_of())
+    needed
+}
+
+/// Interpolate the same poses and origin as the close-up models.
+pub fn RunningScene.prepare_cells(mut scene: RunningScene, mut k: pe_render.Keeper, a: world.Arcade, eye: pe_math.Vec3, alpha: f32) fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    prepare_painter_cells(mut scene.painter, mut k, a, eye, alpha)?
+}
+
+pub fn prepare_painter_cells(mut painter: pe_render.Painter, mut k: pe_render.Keeper, a: world.Arcade, eye: pe_math.Vec3, alpha: f32) fails { pe_render.KeepError, pe_gpu_abi.AbiError } {
+    let .Some(lv) = a.runtime.levels else { return }
+    let .Some(grid) = lv.grid else { return }
+    let .Some(cfg) = grid.stream else { return }
+    let .Some(st) = lv.stream else { return }
+    let live = [c.cell for c in st.cells]
+    let layer: Option<i32> = match pe_render.streamed_ground(a.terrain, eye) { .Some(at) => .Some(at.layer), .None => .None }
+    painter.far_field_prepare(mut k, grid, cfg, st.origin, live.view_of(), eye, a.poses, alpha, layer)?
+}

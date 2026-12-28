@@ -472,6 +472,9 @@ pub struct CameraSpec {
     pub fov: f32
     pub near_meters: Option<f32>
     pub far_meters: Option<f32>
+    pub viewmodel_fov: Option<f32> = .None
+    pub viewmodel_near_meters: Option<f32> = .None
+    pub viewmodel: Option<bool> = .None
     /// Goes before the grade of the environment
     pub grade: Option<Grade> = .None
     /// Without one everything is sharp
@@ -581,6 +584,7 @@ pub struct Entity {
     pub has_prop: bool
     /// Whether that is a torch, which a light can drive
     pub has_torch: bool = false
+    pub has_water: bool = false
     pub has_clearing: bool
     pub has_render_target: bool
     pub has_emitter: bool
@@ -630,6 +634,7 @@ pub fn Entity.clone_entity(e: Entity) -> Entity {
         camera: e.camera
         has_prop: e.has_prop
         has_torch: e.has_torch
+        has_water: e.has_water
         has_clearing: e.has_clearing
         has_render_target: e.has_render_target
         has_emitter: e.has_emitter
@@ -692,6 +697,8 @@ pub struct Game {
     pub seed: u32
     pub tick_limit: u32
     pub rules: str
+    /// Keep periodic in-memory checkpoints for backwards seeks. No effect on recording or simulation identity.
+    pub cache_seeks: Option<bool> = .None
     pub environment: Environment
     pub budgets: Option<Budgets>
     pub terrain: Option<Terrain>
@@ -701,6 +708,8 @@ pub struct Game {
     pub description: str
     /// Without it nothing runs, and the project is a scene to look at.
     pub play: Option<Play>
+    /// Optional custom WGSL material & post-processing graph (`game.gpu`).
+    pub gpu: Option<ScreenGraph> = .None
 }
 
 pub fn Game.default(id: str, name: str) -> Game {
@@ -712,6 +721,7 @@ pub fn Game.default(id: str, name: str) -> Game {
         seed: 1u32
         tick_limit: 3600u32
         rules: ""
+        cache_seeks: .None
         environment: Environment.default()
         budgets: .None
         terrain: .None
@@ -719,6 +729,7 @@ pub fn Game.default(id: str, name: str) -> Game {
         requirements: Vec.new<str>()
         description: ""
         play: .None
+        gpu: .None
     }
 }
 
@@ -731,6 +742,7 @@ pub fn Game.clone_game(g: Game) -> Game {
         seed: g.seed
         tick_limit: g.tick_limit
         rules: g.rules.clone()
+        cache_seeks: g.cache_seeks
         environment: g.environment.clone_env()
         budgets: match g.budgets { .Some(b) => .Some(b.clone_budgets()), .None => .None }
         terrain: match g.terrain { .Some(t) => .Some(t.clone_terrain()), .None => .None }
@@ -738,6 +750,7 @@ pub fn Game.clone_game(g: Game) -> Game {
         requirements: g.requirements.clone()
         description: g.description.clone()
         play: match g.play { .Some(p) => .Some(p.clone_play()), .None => .None }
+        gpu: match g.gpu { .Some(sg) => .Some(sg.clone_graph()), .None => .None }
     }
 }
 
@@ -782,6 +795,7 @@ pub fn Asset.clone_asset(a: Asset) -> Asset {
 }
 
 pub struct Project {
+    pub material_schema: MaterialSchema = MaterialSchema {}
     pub game: Game
     pub scene: SceneData
     pub scripts: pe_codec.SortedMap<str>
@@ -815,6 +829,7 @@ pub fn Project.clone_project(p: Project) -> Project {
         if p.assets.val_at_view(i) is .Some(a) { let _ = assets.insert(p.assets.keys_view()[i].clone(), a.clone_asset()) }
     }
     Project {
+        material_schema: p.material_schema.copied()
         game: p.game.clone_game()
         scene: p.scene.clone_scene()
         scripts: clone_str_map(p.scripts)

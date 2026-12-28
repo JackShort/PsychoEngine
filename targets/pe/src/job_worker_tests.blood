@@ -1,23 +1,55 @@
-/// The process that works on a job, called as a service calls it.
+/// The process that works on a job (`pe __job`), tested across `build.create` (with real
+/// incremental reuse from prior `.engine/builds/`), `export.web`, `scene.bake` (with `.engine/light/<key>`
+/// checkpoint resume & partial-part truncation), `fluid.build`, `fluid.inspect`, `film.direct`,
+/// `qa.playtest`, `run.sweep`, `script.submit`, and `render.capture`.
 namespace pe
 
 const JOB_WORKER_DIR: str = "/tmp/pe-test-job-worker"
 
-/// The folder of a job for `project`, with the input that `start_of_job` writes.
-priv fn folder_of_a_job(folder: str, operation: str, project: engine.Project) needs { std.sys.Fs } {
+/// Writes `input.json` for a job in `folder`.
+priv fn write_job_input(
+    folder: str,
+    operation: str,
+    project: engine.Project,
+    project_root: str,
+    request_json: str,
+    previous_build: Option<str>,
+    engine_home: Option<str>,
+) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.remove_tree(folder)
     let _ = try std.sys.Fs.make_dir_all(folder)
-    let input = engine.JsonOut.with_capacity(256u64)
+    let input = engine.JsonOut.with_capacity(512u64)
     input.push_raw("{\"job\":\"job_a\",\"operation\":")
     input.push_str(operation)
-    input.push_raw(",\"revision\":\"r_7\",\"request\":{},\"project\":")
+    input.push_raw(",\"revision\":\"r_7\",\"session\":\"s_1\",\"actor\":\"local\",\"projectRoot\":")
+    input.push_str(project_root)
+    if previous_build is .Some(prev) {
+        input.push_raw(",\"previousBuild\":")
+        input.push_str(prev)
+    }
+    if engine_home is .Some(home) {
+        input.push_raw(",\"engineHome\":")
+        input.push_str(home)
+    }
+    input.push_raw(",\"request\":")
+    input.push_raw(request_json)
+    input.push_raw(",\"project\":")
     input.push_str(project.to_json())
     input.push_byte(125u8)
     let _ = try std.sys.Fs.write("${folder}/input.json", std.bytes.of_str(input.into_str()))
 }
 
-/// Runs it, and returns its exit code and what the service gets to know.
-priv fn worked_on(folder: str) -> (u8, engine.JobLines) needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
+priv fn folder_of_a_job(folder: str, operation: str, project: engine.Project) needs { std.sys.Fs } {
+    write_job_input(folder, operation, project, folder, "{}", .None, .None)
+}
+
+/// Runs `run_job_worker` capturing stdout into `engine.JobLines`.
+priv fn worked_on(folder: str) -> (u8, engine.JobLines)
+needs {
+    AuthorCache, engine.Errands,
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+    pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
+} {
     let lines = engine.JobLines.new()
     let code: u8 = 0u8
     provide { std.sys.Stdio.Capture } {
@@ -29,40 +61,119 @@ priv fn worked_on(folder: str) -> (u8, engine.JobLines) needs { std.sys.Fs, pe.f
     (code, move lines)
 }
 
-test "the process of a job builds what pe pack builds" {
-    provide { std.sys.SystemFs, pe.ffi.codecs.CodecsRaw } {
-        let root = "${JOB_WORKER_DIR}/same"
-        let _ = try std.sys.Fs.remove_tree(root)
-        assert (try std.sys.Fs.make_dir_all("${root}/project")).is_ok()
-        assert engine.write_project_dir("${root}/project", engine.Project.blank("same", "Same")) is .Ok(_)
-        let .Ok(project) = engine.read_project_dir("${root}/project") else { assert false; return }
-        let .Ok(packed) = run_pack_command(.Some("${root}/project"), "${root}/packed", "portable", false, .None) else { assert false; return }
+priv fn make_test_wav_pcm(frames: u64) -> Vec<u8> {
+    let data_bytes = (frames * 2u64).to_u32()
+    let out = Vec.with_capacity<u8>(44u64 + data_bytes.to_u64())
+    let push16 = |mut b: Vec<u8>, v: u16| {
+        b.push((v & 0xffu16).to_u8())
+        b.push(((v >> 8u16) & 0xffu16).to_u8())
+    }
+    let push32 = |mut b: Vec<u8>, v: u32| {
+        b.push((v & 0xffu32).to_u8())
+        b.push(((v >> 8u32) & 0xffu32).to_u8())
+        b.push(((v >> 16u32) & 0xffu32).to_u8())
+        b.push(((v >> 24u32) & 0xffu32).to_u8())
+    }
+    let riff: [u8] = "RIFF"
+    let wave: [u8] = "WAVE"
+    let fmt: [u8] = "fmt "
+    let data: [u8] = "data"
+    out.push_bytes(riff); push32(mut out, 36u32 + data_bytes); out.push_bytes(wave)
+    out.push_bytes(fmt); push32(mut out, 16u32); push16(mut out, 1u16); push16(mut out, 1u16)
+    push32(mut out, 48000u32); push32(mut out, 96000u32); push16(mut out, 2u16); push16(mut out, 16u16)
+    out.push_bytes(data); push32(mut out, data_bytes)
+    for i in 0u64..frames {
+        let s = (((i % 64u64).to_i64() - 32i64) * 200i64).to_i16()
+        push16(mut out, s.to_u16())
+    }
+    out
+}
 
-        folder_of_a_job("${root}/job", "build.create", project)
-        let (code, lines) = worked_on("${root}/job")
-        assert code == 0u8 && lines.broken is .None
-        assert lines.progress_json is .Some("{\"phase\":\"write\"}")
-        let .Some(.Result { json }) = lines.last else { assert false; return }
-        assert text_of_answer(json, "build").len() == 20u64 && text_of_answer(json, "revision") == "r_7"
-        assert text_of_answer(json, "build") == text_of_answer(packed, "build")
-        assert text_of_answer(json, "manifestSha256") == text_of_answer(packed, "manifestSha256")
-        let theirs = std.sys.Fs.read_text("${root}/packed/manifest.json") catch { _ => "" }
-        let ours = std.sys.Fs.read_text("${root}/job/out/manifest.json") catch { _ => "" }
-        assert ours.len() > 0u64 && ours == theirs
-        assert verify_bundle_dir_on_disk("${root}/job/out", false, "portable", .None) is .Ok(_)
-        assert engine.BuildParts.read_dir("${root}/job/out") is .Ok(.Some(_))
+test "the process of a job builds what export_web_project builds and reuses unchanged assets incrementally" {
+    provide {
+        AuthorCache.Live, engine.Errands.Folderless,
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
+    } {
+        let root = "${JOB_WORKER_DIR}/incremental"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let proj_dir = "${root}/project"
+        assert (try std.sys.Fs.make_dir_all("${proj_dir}/assets/data")).is_ok()
+
+        // Create a project with a real >4 KiB WAV asset so incremental reuse (`DevImmutable >= 4096 B`) triggers!
+        let wav = make_test_wav_pcm(4096u64) // 8236 bytes > 4096 B threshold
+        let wav_dig = pe_codec.digest(wav.view_of())
+        let wav_rel = "assets/data/${wav_dig}.wav"
+        assert (try std.sys.Fs.write("${proj_dir}/${wav_rel}", wav)).is_ok()
+
+        let proj = engine.Project.blank("same", "Same")
+        let game_txt = "{\"schema\":1,\"id\":\"same\",\"name\":\"Same\",\"version\":\"0.1.0\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"play\":{\"audio\":{\"cues\":{\"hit\":{\"asset\":\"boom\"}}}}}"
+        assert proj.put_record("game.json", .Some(game_txt)) is .Ok(_)
+        let asset_rec = "{\"digest\":\"${wav_dig}\",\"format\":\"wav\",\"source\":\"${wav_rel}\",\"license\":\"CC0\",\"author\":\"Test\",\"distribute\":true,\"bytes\":${wav.len()},\"settings\":{\"cue\":\"hit\"}}"
+        assert proj.put_record("assets/boom.asset.json", .Some(asset_rec)) is .Ok(_)
+        assert engine.write_project_dir(proj_dir, proj) is .Ok(_)
+        let .Ok(loaded1) = engine.read_project_dir(proj_dir) else { assert false; return }
+
+        // Compare build.create directly against `engine.export_web_project`
+        let expected_req = engine.WebExportRequest.defaults(proj_dir, "${root}/packed")
+        expected_req.include_frontend = false
+        let .Ok(expected) = engine.export_web_project(loaded1.clone_project(), expected_req) else { assert false; return }
+
+        write_job_input("${root}/job1", "build.create", loaded1, proj_dir, "{\"includeFrontend\":false}", .None, .None)
+        let (code1, lines1) = worked_on("${root}/job1")
+        assert code1 == 0u8 && lines1.broken is .None
+        let .Some(.Result { json: res1 }) = lines1.last else { assert false; return }
+        let b1 = text_of_answer(res1, "build")
+        assert b1 == expected.build_id && text_of_answer(res1, "revision") == "r_7"
+        assert text_of_answer(res1, "manifestSha256") == expected.manifest_sha256
+        assert res1.contains("\"audio\":1")
+        let m_expected = std.sys.Fs.read_text("${root}/packed/manifest.json") catch { _ => "" }
+        let m_job1 = std.sys.Fs.read_text("${root}/job1/out/manifest.json") catch { _ => "" }
+        assert m_job1.len() > 0u64 && m_job1 == m_expected
+        assert engine.verify_web_export_dir("${root}/job1/out", .None, true, .None) is .Ok(_)
+        assert engine.BuildParts.read_dir("${root}/job1/out") is .Ok(.Some(_))
+
+        // Move build 1 into `.engine/builds/<b1>`, edit the scene, and run build 2 incrementally!
+        let b1_place = "${proj_dir}/.engine/builds/${b1}"
+        assert (try std.sys.Fs.make_dir_all("${proj_dir}/.engine/builds")).is_ok()
+        assert (try std.sys.Fs.rename("${root}/job1/out", b1_place)).is_ok()
+
+        let proj2 = loaded1.clone_project()
+        let scene2 = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"crate\",\"name\":\"Crate\",\"components\":{\"Transform\":{\"translation\":[1,2,3]}}}]}"
+        assert proj2.put_record("scenes/main.scene.json", .Some(scene2)) is .Ok(_)
+
+        write_job_input("${root}/job2", "build.create", proj2, proj_dir, "{\"includeFrontend\":false}", .Some(b1_place), .None)
+        let (code2, lines2) = worked_on("${root}/job2")
+        assert code2 == 0u8 && lines2.broken is .None
+        let .Some(.Result { json: res2 }) = lines2.last else { assert false; return }
+        let b2 = text_of_answer(res2, "build")
+        assert b2.len() == 20u64 && b2 != b1
+        assert engine.verify_web_export_dir("${root}/job2/out", .None, true, .None) is .Ok(_)
+        // Verify real incremental reuse from build 1 (`reuse.source == b1`, `reuse.files >= 1`)!
+        let .Ok(res2_v) = engine.parse_json_obj(res2) else { assert false; return }
+        let .Some(reuse_v) = res2_v.get_view("reuse") else { assert false; return }
+        assert engine.j_opt_str(reuse_v, "source") == .Some(b1)
+        let reused_files = match engine.j_opt_u64(reuse_v, "files", 0u64) { .Ok(n) => n, .Err(_) => 0u64 }
+        let linked_bytes = match engine.j_opt_u64(reuse_v, "linkedBytes", 0u64) { .Ok(n) => n, .Err(_) => 0u64 }
+        assert reused_files >= 1u64
+        assert linked_bytes > 0u64
+
         let _ = try std.sys.Fs.remove_tree(root)
     }
 }
 
 test "a job that cannot be done says why, and leaves no build" {
-    provide { std.sys.SystemFs, pe.ffi.codecs.CodecsRaw } {
+    provide {
+        AuthorCache.Live, engine.Errands.Folderless,
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
+    } {
         let folder = "${JOB_WORKER_DIR}/wrong"
         let project = engine.Project.blank("wrong", "Wrong")
         let digest = pe_codec.digest_str("a song")
         let song = "{\"digest\":\"${digest}\",\"format\":\"wav\",\"source\":\"assets/data/${digest}.wav\",\"license\":\"All rights reserved\",\"author\":\"Somebody\",\"distribute\":false,\"bytes\":6,\"settings\":{\"cue\":\"start\"}}"
         assert project.put_record("assets/song.asset.json", .Some(song)) is .Ok(_)
-        folder_of_a_job(folder, "build.create", project)
+        write_job_input(folder, "build.create", project, folder, "{\"includeFrontend\":false}", .None, .None)
         let (code, lines) = worked_on(folder)
         assert code == 1u8
         assert lines.last is .Some(.Error { fault: engine.EngineFault { code: "rights_denied", .. }, .. })
@@ -75,5 +186,262 @@ test "a job that cannot be done says why, and leaves no build" {
         let _ = try std.sys.Fs.remove_tree(folder)
         let (_, missing) = worked_on(folder)
         assert missing.last is .Some(.Error { fault: engine.EngineFault { code: "job_input", .. }, .. })
+    }
+}
+
+test "scene.bake job worker resumes .engine/light checkpoint, bakes real lightmap and stages revision" {
+    provide {
+        pe_script.LibraryScripts.Live,
+        pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, AuthorCache.Live, engine.Errands.Folder(script_libraries()),
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
+    } {
+        let root = "${JOB_WORKER_DIR}/scene-bake"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let proj_dir = "${root}/project"
+        assert (try std.sys.Fs.make_dir_all(proj_dir)).is_ok()
+
+        let proj = engine.Project.blank("lit", "Lit Room")
+        let scene_txt = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"floor\",\"name\":\"Floor\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[2,0.2,2],\"color\":\"#cccccc\",\"roughness\":0.95}}}]}"
+        assert proj.put_record("scenes/main.scene.json", .Some(scene_txt)) is .Ok(_)
+        assert engine.write_project_dir(proj_dir, proj) is .Ok(_)
+
+        let req_str = "{\"samples\":4,\"texelsPerMeter\":2,\"probeSpacing\":0,\"reflectionEdge\":0,\"compare\":false,\"background\":true}"
+        let .Ok(req_v) = engine.parse_json_obj(req_str) else { assert false; return }
+        let key = light_bake_resume_key(proj, req_v)
+        let ckpt_dir = "${proj_dir}/.engine/light/${key}"
+        assert (try std.sys.Fs.make_dir_all(ckpt_dir)).is_ok()
+
+        // Seed 1 valid part + 1 truncated trailing record in parts.bin to verify partial-part truncation & resume!
+        let part_texels: Vec<u32> = [10u32, 11u32, 12u32, 13u32]
+        let valid_bin = pe_light_baker.write_parts_bin([7u32], [pe_light_baker.FolderPart { size: [1u32, 2u32], texels: move part_texels }])
+        valid_bin.push(9u8); valid_bin.push(0u8); valid_bin.push(0u8); valid_bin.push(0u8) // truncated header
+        assert (try std.sys.Fs.write("${ckpt_dir}/parts.bin", valid_bin)).is_ok()
+
+        write_job_input("${root}/job", "scene.bake", proj, proj_dir, req_str, .None, .None)
+        let (code, lines) = worked_on("${root}/job")
+        assert code == 0u8 && lines.broken is .None
+        assert lines.progress_json is .Some(p) && p.contains("\"resumedParts\":1")
+        let .Some(.Result { json: res }) = lines.last else { assert false; return }
+        assert res.contains("\"parts\":1") && res.contains("\"asset\":\"baked-light\"")
+        // Staged next project has `assets/baked-light.asset.json` and completed `.engine/light/<key>` was cleaned up!
+        assert (std.sys.Fs.exists("${root}/job/project_next.json") catch { _ => false })
+        assert !(std.sys.Fs.exists(ckpt_dir) catch { _ => true })
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+priv fn worker_game_fixture(proj_dir: str) -> engine.Project needs { std.test.Asserts, std.sys.Fs } {
+    let proj = engine.Project.blank("kinds", "Kinds")
+    let game_txt = "{\"schema\":1,\"id\":\"kinds\",\"name\":\"Kinds\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{\"waterY\":-10.0},\"play\":{\"state\":{\"n\":0},\"controls\":{\"move\":false,\"actions\":[]},\"physics\":{\"gravity\":[0,-9.81,0]}},\"terrain\":{\"form\":\"flat\",\"water\":\"dry\",\"seed\":83,\"elevation\":0.0,\"relief\":1.65,\"wavelength\":19.0,\"center\":[0.0,0.0],\"radius\":[32.0,32.0],\"shore\":8.0,\"maxGrade\":0.73,\"wadeDepth\":0.12,\"turf\":\"#54603c\",\"beach\":\"#d8be81\",\"trail\":\"#b68d5c\",\"waterColor\":\"#197084\",\"paths\":[],\"brushes\":[],\"field\":null}}"
+    assert proj.put_record("game.json", .Some(game_txt)) is .Ok(_)
+    let scene_txt = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Camera\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,2,6],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Camera\":{\"target\":[0,1,0],\"fov\":60}}},{\"id\":\"crate\",\"name\":\"Crate\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,1,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Visual\":{\"kind\":\"box\",\"size\":[1,1,1]}}}]}"
+    assert proj.put_record("scenes/main.scene.json", .Some(scene_txt)) is .Ok(_)
+    let d = "$"
+    let step_src = "@deterministic\npub fn step(state: str, _input: str) -> Result<str, str> {\n    .Ok(\"{\\\"state\\\":${d}{state}}\")\n}\n"
+    assert proj.put_record("scripts/game.venom", .Some(step_src)) is .Ok(_)
+    assert engine.write_project_dir(proj_dir, proj) is .Ok(_)
+    move proj
+}
+
+priv fn check_worker_sweep(proj_dir: str, proj: engine.Project)
+needs {
+    std.test.Asserts, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+    pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
+} {
+    let sweep = engine.EngineService.local(proj_dir, proj.clone_project())
+    assert sweep.store.bind_script_worker("prepare", "r_7", "main", "s_1", "local", pe_plugin.GrantSet.all()) is .Ok(_)
+    let .Ok(base) = sweep.call("run.start", "{\"session\":\"s_1\",\"revision\":\"r_7\",\"requestKey\":\"base\"}") else { assert false; return }
+    let parent = text_of_answer(base, "run")
+    let sweep_req = "{\"run\":\"${parent}\",\"session\":\"s_1\",\"requestKey\":\"variants\",\"background\":true,\"persist\":true,\"probes\":[{\"field\":\"/tick\"}],\"variants\":[{\"name\":\"a\",\"ticks\":5},{\"name\":\"b\",\"seed\":2,\"ticks\":5}]}"
+    let .Ok(reply) = sweep.call("run.sweep", sweep_req) else { assert false; return }
+    let job_id = text_of_answer(reply, "id")
+    let .Some(job) = sweep.jobs.jobs.get_view(job_id) else { assert false; return }
+    assert stage_checked_sweep(proj_dir, sweep, "", job) is .Ok(_)
+    let folder = "${proj_dir}/.engine/work/${job_id}"
+    // The standalone CLI writes the final result to disk. Use the resident
+    // protocol here so the existing capture asserts the actual result line.
+    assert (try std.sys.Fs.remove("${folder}/detached")).is_ok()
+    let (c_sw, l_sw) = worked_on(folder)
+    assert c_sw == 0u8 && l_sw.last is .Some(.Result { json: r_sw }) && r_sw.contains("\"count\":2")
+    let .Some(.Result { json: answer }) = l_sw.last else { assert false; return }
+    assert text_of_answer(answer, "mode") == "job" && answer.contains("\"persisted\":[")
+    // The worker may finish after the session lost some or all grants.
+    // Reject both without publishing either of the two staged records.
+    let .Ok(original) = sweep.store.get_session("local", "s_1") else { assert false; return }
+    let events = sweep.store.events.len()
+    for grants in [pe_plugin.GrantSet.empty(), pe_plugin.GrantSet.empty().with(.Execute)] {
+        let restricted = original.clone_session()
+        restricted.grants = grants
+        let _ = sweep.store.sessions.insert("s_1", move restricted)
+        let .Err(denied) = publish_sweep_job(mut sweep, folder, job_id, "local", "s_1", "r_7", answer) else { assert false; return }
+        assert denied.code == "capability_denied"
+        assert sweep.store.runs.len() == 1u64 && sweep.store.events.len() == events
+    }
+    let _ = sweep.store.sessions.insert("s_1", move original)
+    let .Err(wrong_pin) = publish_sweep_job(mut sweep, folder, job_id, "local", "s_1", "r_other", answer) else { assert false; return }
+    assert wrong_pin.code == "invalid_job_result"
+    assert sweep.store.runs.len() == 1u64 && sweep.store.events.len() == events
+    assert publish_sweep_job(mut sweep, folder, job_id, "local", "s_1", "r_7", answer) is .Ok(_)
+    assert sweep.store.runs.len() == 3u64
+    let .Err(repeated) = publish_sweep_job(mut sweep, folder, job_id, "local", "s_1", "r_7", answer) else { assert false; return }
+    assert repeated.code == "invalid_job_result"
+    assert sweep.store.runs.len() == 3u64 && sweep.store.events.len() == events + 1u64
+}
+
+test "queued sweep grants, revision pin and exactly-once publication" {
+    provide {
+        pe_script.LibraryScripts.Live,
+        pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, AuthorCache.Live, engine.Errands.Folder(script_libraries()),
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
+    } {
+        let root = "${JOB_WORKER_DIR}/sweep-rights"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let proj_dir = "${root}/project"
+        assert (try std.sys.Fs.make_dir_all(proj_dir)).is_ok()
+        check_worker_sweep(proj_dir, worker_game_fixture(proj_dir))
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "non-build job kinds execute in job_worker: fluid.build, film.direct, qa.playtest, run.sweep, script.submit, export.web" {
+    provide {
+        pe_script.LibraryScripts.Live,
+        pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, AuthorCache.Live, engine.Errands.Folder(script_libraries()),
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
+    } {
+        let root = "${JOB_WORKER_DIR}/multi-kinds"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let proj_dir = "${root}/project"
+        assert (try std.sys.Fs.make_dir_all(proj_dir)).is_ok()
+        let proj = worker_game_fixture(proj_dir)
+
+        // 1. fluid.build (background: true must be stripped so real simulation runs!)
+        let fluid_req = "{\"id\":\"plume\",\"source\":\"source(\\\"smoke\\\", sphere(0.1).at(0, 0.1, 0), { smoke: 1, heat: 200 })\",\"quality\":\"draft\",\"background\":true}"
+        write_job_input("${root}/j_fluid", "fluid.build", proj, proj_dir, fluid_req, .None, .None)
+        let (c_fl, l_fl) = worked_on("${root}/j_fluid")
+        assert c_fl == 0u8 && l_fl.last is .Some(.Result { json: r_fl }) && r_fl.contains("\"id\":\"plume\"")
+        assert (std.sys.Fs.exists("${root}/j_fluid/project_next.json") catch { _ => false })
+
+        // 2. film.direct (still capture estimate)
+        let film_req = "{\"action\":\"estimate\",\"camera\":\"camera\",\"duration\":0.25,\"resolution\":[64,64]}"
+        write_job_input("${root}/j_film", "film.direct", proj, proj_dir, film_req, .None, .None)
+        let (c_fi, l_fi) = worked_on("${root}/j_film")
+        assert c_fi == 0u8 && l_fi.last is .Some(.Result { json: r_fi }) && r_fi.contains("\"estimate\"")
+
+        // 3. qa.playtest
+        let qa_req = "{\"seeds\":[1,2],\"ticks\":10,\"stagnationWindow\":0,\"background\":true}"
+        write_job_input("${root}/j_qa", "qa.playtest", proj, proj_dir, qa_req, .None, .None)
+        let (c_qa, l_qa) = worked_on("${root}/j_qa")
+        assert c_qa == 0u8 && l_qa.last is .Some(.Result { json: r_qa }) && r_qa.contains("\"verdict\"")
+
+        // 4. run.sweep
+        check_worker_sweep(proj_dir, proj)
+
+        // 5. script.submit
+        // A dead .Ok literal must not bypass execution. The answer depends on
+        // job input and the host must run the function even on a cache hit.
+        let compute = r##"pub fn run(_state: str, input: str) -> Result<str, str> {
+    if input == "{}" { return .Ok("{\"fallback\":true}") }
+    let c = std.json.Cursor.new(input)
+    let n = c.u64_or("count", 0u64) catch { _ => return .Err("bad count") }
+    .Ok("{\"hello\":${n + 1u64}}")
+}"##
+        let script_req = "{\"source\":${std.json.encode<str>(compute)},\"input\":{\"count\":41},\"requestKey\":\"sc1\"}"
+        write_job_input("${root}/j_script", "script.submit", proj, proj_dir, script_req, .None, .None)
+        let (c_sc, l_sc) = worked_on("${root}/j_script")
+        assert c_sc == 0u8 && l_sc.last is .Some(.Result { json: r_sc }) && r_sc.contains("\"hello\":42") && !r_sc.contains("fallback")
+
+        // 6. export.web
+        let exp_req = "{\"path\":\"dist/web-job\",\"includeFrontend\":false}"
+        write_job_input("${root}/j_exp", "export.web", proj, proj_dir, exp_req, .None, .None)
+        let (c_ex, l_ex) = worked_on("${root}/j_exp")
+        assert c_ex == 0u8 && l_ex.last is .Some(.Result { json: r_ex }) && text_of_answer(r_ex, "build").len() == 20u64
+        assert engine.verify_web_export_dir("${proj_dir}/dist/web-job", .None, true, .None) is .Ok(_)
+
+        // 7. render.capture with invalid resolution fails cleanly with structured error & preview recovery
+        write_job_input("${root}/j_cap", "render.capture", proj, proj_dir, "{\"resolution\":[0,0]}", .None, .None)
+        let (c_cap, l_cap) = worked_on("${root}/j_cap")
+        assert c_cap == 1u8
+        assert l_cap.last is .Some(.Error { fault: engine.EngineFault { code: "invalid_request", .. }, recovery })
+            && recovery.contains("capture")
+
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "full-player web build job cooks real player_bg.wasm, reuses it incrementally and supports post-restart runtime.draft" {
+    provide {
+        AuthorCache.Live, engine.Errands.Folderless,
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        pe.ffi.codecs.CodecsRaw, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw,
+    } {
+        let home = engine.discover_engine_home(.None)
+        if !worker_has_web_frontend(home) { return }
+        let root = "${JOB_WORKER_DIR}/full-player-incremental"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let proj_dir = "${root}/project"
+        assert (try std.sys.Fs.make_dir_all(proj_dir)).is_ok()
+        let p1 = engine.Project.blank("fullweb", "Full Web Game")
+        let g1 = "{\"schema\":1,\"id\":\"fullweb\",\"name\":\"Full Web Game\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":3600,\"rules\":\"game\",\"budgets\":{\"target\":\"web\"},\"environment\":{\"sunStrength\":3.6,\"fog\":0.7,\"exposure\":1.05},\"play\":{\"state\":{},\"controls\":{\"move\":false}},\"terrain\":{}}"
+        assert p1.put_record("game.json", .Some(g1)) is .Ok(_)
+        assert engine.write_project_dir(proj_dir, p1) is .Ok(_)
+
+        // 1. Build #1 with full real web frontend (`player_bg.wasm` + `player.js` + `web/*.mjs` + `arcade.html`)
+        write_job_input("${root}/job1", "build.create", p1, proj_dir, "{}", .None, .Some(home.clone()))
+        let (c1, l1) = worked_on("${root}/job1")
+        assert c1 == 0u8 && l1.broken is .None
+        let .Some(.Result { json: r1 }) = l1.last else { assert false; return }
+        let b1 = text_of_answer(r1, "build")
+        let sha1 = text_of_answer(r1, "manifestSha256")
+        assert b1.len() == 20u64 && r1.contains("\"playerWasm\":true")
+        assert engine.verify_web_export_dir("${root}/job1/out", .None, true, .None) is .Ok(_)
+
+        // Publish build #1 into `.engine/builds/<b1>`
+        let b1_dir = "${proj_dir}/.engine/builds/${b1}"
+        assert (try std.sys.Fs.make_dir_all("${proj_dir}/.engine/builds")).is_ok()
+        assert (try std.sys.Fs.rename("${root}/job1/out", b1_dir)).is_ok()
+
+        // 2. Patch scene and run Build #2 with `previousBuild` -> must reuse real `player_bg.wasm` (>5 MiB)!
+        let p2 = p1.clone_project()
+        assert p2.put_record("scenes/main.scene.json", .Some("{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"crate\",\"name\":\"Crate\",\"components\":{\"Transform\":{\"translation\":[0,5,0]}}}]}") ) is .Ok(_)
+        write_job_input("${root}/job2", "build.create", p2, proj_dir, "{}", .Some(b1_dir.clone()), .Some(home))
+        let (c2, l2) = worked_on("${root}/job2")
+        assert c2 == 0u8 && l2.broken is .None
+        let .Some(.Result { json: r2 }) = l2.last else { assert false; return }
+        let b2 = text_of_answer(r2, "build")
+        assert b2.len() == 20u64 && b2 != b1 && r2.contains("\"playerWasm\":true")
+        let .Ok(r2_v) = engine.parse_json_obj(r2) else { assert false; return }
+        let .Some(reuse_v) = r2_v.get_view("reuse") else { assert false; return }
+        assert engine.j_opt_str(reuse_v, "source") == .Some(b1.clone())
+        let reused_files = match engine.j_opt_u64(reuse_v, "files", 0u64) { .Ok(n) => n, .Err(_) => 0u64 }
+        let linked_bytes = match engine.j_opt_u64(reuse_v, "linkedBytes", 0u64) { .Ok(n) => n, .Err(_) => 0u64 }
+        assert reused_files >= 1u64
+        assert linked_bytes > 1_000_000u64
+
+        // 3. Simulate restart (empty sealed_builds, only pin in seals) + `read_named_builds` + `runtime.draft`!
+        let svc = engine.EngineService.local(proj_dir, p1)
+        svc.folder = .Some(engine.ProjectFolder {
+            root: proj_dir.clone()
+            handle: 0u64
+            notices: Vec.new<engine.StoreNotice>()
+            unfinished: .None
+        })
+        let sid = match svc.call("session.open", "{\"branch\":\"main\"}") { .Ok(t) => text_of_answer(t, "session"), .Err(_) => "" }
+        let rev1 = match svc.store.branch_head("main") { .Ok(r) => r, .Err(_) => "" }
+        assert svc.jobs.pin_build_seal(b1, rev1, sha1, r1) is .Ok(_)
+        let patched = match svc.call("scene.patch", "{\"session\":\"${sid}\",\"base\":\"${rev1}\",\"requestKey\":\"mv1\",\"ops\":[{\"op\":\"set\",\"entity\":\"camera\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[1,8,16]}]}") {
+            .Ok(t) => text_of_answer(t, "revision")
+            .Err(_) => ""
+        }
+        assert patched.len() > 0u64
+        let draft_req = "{\"session\":\"${sid}\",\"fromBuild\":\"${b1}\",\"revision\":\"${patched}\"}"
+        read_named_builds("runtime.draft ${draft_req}", mut svc)
+        let draft_res = match svc.call("runtime.draft", draft_req) { .Ok(t) => t, .Err(f) => f.message.clone() }
+        assert draft_res.contains("\"draft\":true") && draft_res.contains("\"base\":\"${b1}\"")
+
+        let _ = try std.sys.Fs.remove_tree(root)
     }
 }

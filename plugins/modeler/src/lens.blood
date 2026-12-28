@@ -1,0 +1,197 @@
+/// Shared framing for the studio renderer and the player's perspective camera.
+namespace pe_modeler
+
+pub struct PreviewCamera {
+    pub right: DVec3
+    pub up: DVec3
+    pub back: DVec3
+    pub eye: DVec3
+    pub middle: DVec2
+    pub perspective: bool
+    pub near: f64
+    pub scale: f64
+    pub depth: f64
+    pub extent: DVec3
+    pub bounds: kernel.Bounds
+    pub label: str
+    pub visible: Vec<bool>
+    pub world: Vec<kernel.Affine>
+}
+
+pub fn PreviewCamera.at(c: PreviewCamera, p: DVec3) -> f64 {
+    DVec3.dot(c.eye-p,c.back)
+}
+
+pub fn PreviewCamera.scale_at(c: PreviewCamera, depth: f64) -> f64 {
+    if c.perspective { c.scale/kernel.max(1.0e-12,depth) } else { c.scale }
+}
+
+pub fn PreviewCamera.project(c: PreviewCamera, p: DVec3) -> DVec3 {
+    let v = p-c.eye
+    let d = -DVec3.dot(v,c.back)
+    let scale = c.scale_at(d)
+    DVec3.new(c.middle.x+DVec3.dot(v,c.right)*scale,c.middle.y-DVec3.dot(v,c.up)*scale,d)
+}
+
+pub fn PreviewCamera.player(c: PreviewCamera, h: u32, shift: DVec3) -> str {
+    let dir = -c.back
+    let upright = if std.f64.abs(dir.y) > 0.99995 { -DVec3.Z } else { DVec3.Y }
+    let side = kernel.unit_or_zero(DVec3.cross(dir,upright))
+    let roll = -pe_math.libm_atan2(DVec3.dot(c.up,side),DVec3.dot(c.up,DVec3.cross(side,dir)))
+    let fov = 2.0*kernel.degrees(pe_math.libm_atan2(h.to_f64()*0.5,c.scale))
+    let cam = Fields.new()
+    cam.put("eye",(c.eye+shift).to_array())
+    cam.put("target",(c.eye+shift+dir*c.depth).to_array())
+    cam.put("fov",fov)
+    cam.put("roll",roll)
+    cam.put("nearMeters",kernel.clamp(c.depth*0.05,0.01,1.0))
+    cam.put("farMeters",kernel.clamp(c.depth*40.0,490.0,9000.0))
+    cam.text()
+}
+
+priv fn back_and_up(az: f64, el: f64) -> (DVec3,DVec3) {
+    let a = kernel.radians(az)
+    let e = kernel.radians(kernel.clamp(el,-90.0,90.0))
+    let sa = kernel.sin(a); let ca = kernel.cos(a)
+    let se = kernel.sin(e); let ce = kernel.cos(e)
+    (DVec3.new(sa*ce,se,-ca*ce),DVec3.new(-sa*se,ce,ca*se))
+}
+
+pub fn preview_axes(eye: DVec3, target: DVec3, roll_deg: f64) -> (DVec3,DVec3,DVec3) {
+    let dir = kernel.normalize_or(target-eye,DVec3.Z)
+    let upright = if std.f64.abs(dir.y) > 0.99995 { -DVec3.Z } else { DVec3.Y }
+    let side = kernel.unit_or_zero(DVec3.cross(dir,upright))
+    let over = DVec3.cross(side,dir)
+    let sn = kernel.sin(kernel.radians(roll_deg)); let cs = kernel.cos(kernel.radians(roll_deg))
+    (side*cs+over*sn,over*cs-side*sn,-dir)
+}
+
+priv fn shot_axes(shot: PreviewShot) -> (DVec3,DVec3,DVec3) {
+    if shot.custom_eye is .Some(eye) && shot.custom_target is .Some(target) {
+        return preview_axes(eye,target,shot.roll_deg)
+    }
+    let (back,up) = back_and_up(shot.azimuth_deg,shot.elevation_deg)
+    let face: Option<DVec3> = if shot.section is .Some((_,n)) { .Some(n) } else { shot.focus_normal }
+    if shot.view == "hero" && face is .Some(n) {
+        for a in [38.0f64,-38.0,142.0,218.0] {
+            for e in [24.0f64,-24.0] {
+                let (b,u) = back_and_up(a,e)
+                if DVec3.dot(b,n) > DVec3.dot(back,n)+0.05 { back=b; up=u }
+            }
+        }
+    }
+    (DVec3.cross(up,back),up,back)
+}
+
+priv fn frame_points(model: kernel.Model, shot: PreviewShot, world: [kernel.Affine], shown: [bool]) -> (Vec<DVec3>,kernel.Bounds) {
+    let points: Vec<DVec3> = []
+    for i in 0..model.parts.len() {
+        if !shown[i] { continue }
+        let s = model.parts[i].solid
+        let xf = world[i]
+        for p in s.points {
+            let q = xf.point(p)
+            if shot.section is .Some((at,n)) && DVec3.dot(q-at,n) > 0.0 { continue }
+            points.push(q)
+        }
+        if shot.section is .Some((at,n)) {
+            // Clipping introduces new extrema on the edges of triangles.
+            for t in 0..s.triangles.len() {
+                let tri = s.corners(t)
+                for k in 0u64..3 {
+                    let a = xf.point(tri[k]); let b = xf.point(tri[(k+1)%3])
+                    let da = DVec3.dot(a-at,n); let db = DVec3.dot(b-at,n)
+                    if da*db < 0.0 { points.push(a+(b-a)*(da/(da-db))) }
+                }
+            }
+        }
+    }
+    let bounds = kernel.Bounds.of(points) ?? kernel.Bounds { min:DVec3.ZERO,max:DVec3.ZERO }
+    if shot.focus_point is .Some(at) && shot.focus_size is .Some(wide) {
+        points.clear()
+        for i in 0u64..27 {
+            if i == 13 { continue }
+            let d = DVec3.new((i%3).to_f64()-1.0,((i/3)%3).to_f64()-1.0,(i/9).to_f64()-1.0)
+            points.push(at+kernel.unit_or_zero(d)*(wide*0.5))
+        }
+    } else if model.skeleton is .Some(sk) && !shot.focus_named.is_empty() {
+        let whole = true
+        for on in shown { if !on { whole=false } }
+        if whole {
+            let ends: Vec<DVec3> = []
+            for b in sk.bones {
+                if !shot.focus_named.contains(b.name) { continue }
+                let r = kernel.distance(b.head,b.tail)*0.5
+                for pt in [b.head,b.tail] {
+                    for d in [DVec3.X,DVec3.Y,DVec3.Z] {
+                        for k in [r,-r] { ends.push(kernel.max3(bounds.min,kernel.min3(bounds.max,pt+d*k))) }
+                    }
+                }
+            }
+            if !ends.is_empty() { points=move ends }
+        }
+    }
+    (move points,bounds)
+}
+
+pub fn frame_shot(model: kernel.Model, s: PreviewShot, size: [u32;2], player: bool) -> PreviewCamera {
+    let w = size[0].to_f64(); let h = size[1].to_f64()
+    let world = model.world(s.pose)
+    let whole = true
+    for n in s.focus_named { if model.find(n) is .Some(_) { whole=false; break } }
+    let visible = [whole || s.focus_named.contains(p.name) for p in model.parts]
+    if !whole {
+        for i in 0..model.parts.len() {
+            if model.parts[i].parent is .Some(parent) && visible[parent] && model.parts[parent].solid.triangles.is_empty() { visible[i]=true }
+        }
+    }
+    let (points,bounds) = frame_points(model,s,world,visible)
+    let (right,up,back) = shot_axes(s)
+    let letters = label_scale(size[0],size[1]).to_f64()
+    let top = (if player { 18.0 } else { 14.0 })*letters+h*0.02
+    let bottom = h-18.0*letters-h*0.02
+    let parallel = !is_listed(["camera","hero","stand","orbit"],s.view)
+    let perspective = player || !parallel
+    let scale = h*(if parallel { 9.5 } else { 2.35 })
+    let half_x = w*0.45/scale
+    let half_y = (bottom-top)*0.5/scale
+    let middle = DVec2.new(w*0.5,(top+bottom)*0.5)
+    let lo = DVec3.ONE*1.0e30
+    let hi = -lo
+    let side: [f64;4] = [-1.0e30;4]
+    if points.is_empty() { points.push(DVec3.ONE*(-0.5)); points.push(DVec3.ONE*0.5) }
+    for p in points {
+        let q = DVec3.new(DVec3.dot(p,right),DVec3.dot(p,up),DVec3.dot(p,back))
+        lo=kernel.min3(lo,q); hi=kernel.max3(hi,q)
+        let edges = [q.x+half_x*q.z,-q.x+half_x*q.z,q.y+half_y*q.z,-q.y+half_y*q.z]
+        for k in 0u64..4 { side[k]=kernel.max(side[k],edges[k]) }
+    }
+    let extent = kernel.max(kernel.max_element(hi-lo),1.0e-6)
+    let eye = DVec3.ZERO
+    let near = 0.0
+    if s.custom_eye is .Some(own) && s.custom_target is .Some(target) {
+        eye=own
+        let a = kernel.radians(s.fov_deg*0.5)
+        scale=h*0.5*kernel.cos(a)/kernel.sin(a)
+        near=kernel.min(0.02,kernel.distance(own,target)*0.01)
+        middle=DVec2.new(w*0.5,h*0.5)
+    } else if !perspective {
+        scale=kernel.min(0.9*w/kernel.max(hi.x-lo.x,extent*1.0e-5),(bottom-top)/kernel.max(hi.y-lo.y,extent*1.0e-5))
+        let center = (lo+hi)*0.5
+        eye=right*center.x+up*center.y+back*hi.z
+    } else {
+        let z = kernel.max(kernel.max((side[0]+side[1])/(2.0*half_x),(side[2]+side[3])/(2.0*half_y)),hi.z+extent*0.05)
+        eye=right*((side[0]-side[1])*0.5)+up*((side[2]-side[3])*0.5)+back*z
+        near=(z-hi.z)*0.2
+    }
+    if s.exact_width && s.focus_point is .Some(at) && s.focus_size is .Some(wide) {
+        if perspective { let far=scale*wide/w; eye=at+back*far; near=far*0.1 }
+        else { scale=w/wide; eye=at+back*DVec3.dot(eye-at,back) }
+    }
+    let centre = if kernel.Bounds.of(points) is .Some(b) { b.center() } else { bounds.center() }
+    let depth = if s.custom_target is .Some(t) { kernel.distance(eye,t) } else { kernel.max(0.001,DVec3.dot(eye-centre,back)) }
+    let most = std.num.max(8u64,(w*0.75/(letters*6.0)).to_u64())
+    let label = if label_width(s.label,1) > most.to_i64()*6 { "${clipped_label(s.label,most-2)}.." } else { s.label.clone() }
+    if parallel { label.push("  ${scale_label(hi.x-lo.x)} x ${scale_label(hi.y-lo.y)}") }
+    PreviewCamera { right,up,back,eye,middle,perspective,near,scale,depth,extent:hi-lo,bounds,label:move label,visible:move visible,world:move world }
+}

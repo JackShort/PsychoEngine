@@ -1,0 +1,386 @@
+/// Each surface gets an independently installable mesh. Geometry and
+/// appearance are included in the asset key along with source provenance.
+namespace pe_destruction
+
+priv struct SurfaceStream {
+    slot: str
+    inside: bool
+    corners: std.Map<str,u64>
+    positions: Vec<std.json.Value>
+    normals: Vec<std.json.Value>
+    uv: Vec<std.json.Value>
+    indices: Vec<std.json.Value>
+    tangents: Vec<std.json.Value>
+    faces: Vec<std.json.Value>
+}
+
+priv fn SurfaceStream.new(slot: str, inside: bool) -> SurfaceStream {
+    SurfaceStream {
+        slot: slot.clone(), inside, corners: std.Map.new<str,u64>(),
+        positions: Vec.new<std.json.Value>(), normals: Vec.new<std.json.Value>(),
+        uv: Vec.new<std.json.Value>(), indices: Vec.new<std.json.Value>(),
+        tangents: Vec.new<std.json.Value>(), faces: Vec.new<std.json.Value>()
+    }
+}
+
+priv fn SurfaceStream.triangle(mut s: SurfaceStream, tri: [SolidCorner; 3], origin: [f64; 3], face: SolidFace) -> () fails { DestructionError } {
+    let d = v64_sub(tri[1u64].p,tri[0u64].p)
+    let e = v64_sub(tri[2u64].p,tri[0u64].p)
+    let geom = v64_unit(v64_cross(d,e))?
+    if v64_dot(geom,solid_area(face.ring.view_of())) <= 0.0f64 {
+        fail destr_err("A surface triangle reversed during clipping")
+    }
+    let du1 = tri[1u64].uv[0u64] - tri[0u64].uv[0u64]
+    let dv1 = tri[1u64].uv[1u64] - tri[0u64].uv[1u64]
+    let du2 = tri[2u64].uv[0u64] - tri[0u64].uv[0u64]
+    let dv2 = tri[2u64].uv[1u64] - tri[0u64].uv[1u64]
+    let det = du1 * dv2 - dv1 * du2
+    let t = if std.f64.abs(det) > 1.0e-12f64 {
+        v64_scale(v64_sub(v64_scale(d,dv2), v64_scale(e,dv1)), 1.0f64 / det)
+    } else { solid_basis(geom)?.0 }
+    for v in tri {
+        let ortho = v64_sub(t, v64_scale(v.normal, v64_dot(t,v.normal)))
+        let tangent = if v64_norm(ortho) > 1.0e-12f64 { v64_unit(ortho)? } else { solid_basis(v.normal)?.0 }
+        // A position is shared only if shading and UVs are continuous.
+        let p = v64_sub(v.p,origin)
+        let key = ""
+        for x in [p[0u64],p[1u64],p[2u64],v.normal[0u64],v.normal[1u64],v.normal[2u64],v.uv[0u64],v.uv[1u64]] {
+            key.push("${std.f64.to_bits(x)}/")
+        }
+        for x in tangent { key.push("${solid_grid(x * 1.0e12f64)}/") }
+        if s.corners.lookup(key) is .Some(idx) {
+            s.indices.push(ju64(idx))
+            continue
+        }
+        let idx = s.positions.len()
+        let _ = s.corners.insert(move key, idx)
+        s.indices.push(ju64(idx))
+        s.positions.push(jvec3_f64(p))
+        s.normals.push(jvec3_f64(v.normal))
+        s.tangents.push(jvec3_f64(tangent))
+        let coords = Vec.with_capacity<std.json.Value>(2u64)
+        coords.push(jf64(v.uv[0u64]))
+        coords.push(jf64(v.uv[1u64]))
+        s.uv.push(jlist(move coords))
+    }
+    let row = Vec.with_capacity<std.json.Value>(2u64)
+    row.push(if face.source is .Some(src) { ju64(src) } else { jnull() })
+    row.push(ji32(face.section))
+    s.faces.push(jlist(move row))
+}
+
+priv fn SurfaceStream.insert(mut s: SurfaceStream, face: SolidFace, origin: [f64; 3]) -> () fails { DestructionError } {
+    let r = face.ring
+    if r.len() == 3u64 {
+        s.triangle([r[0u64],r[1u64],r[2u64]], origin, face)?
+        return
+    }
+    // A fan about the mean corner retains even collinear edge splits.
+    let avg = SolidCorner { p: COOK_ZERO, normal: COOK_ZERO, uv: [0.0f64; 2] }
+    for v in r {
+        avg.p = v64_add(avg.p,v.p)
+        avg.normal = v64_add(avg.normal,v.normal)
+        for i in 0u64..2u64 { avg.uv[i] += v.uv[i] }
+    }
+    let factor = 1.0f64 / r.len().to_f64()
+    avg.p = v64_scale(avg.p,factor)
+    avg.normal = v64_unit(avg.normal)?
+    for j in 0u64..2u64 { avg.uv[j] = avg.uv[j] * factor }
+    for j in 0u64..r.len() {
+        s.triangle([avg,r[j],r[(j + 1u64) % r.len()]],origin,face)?
+    }
+}
+
+priv fn solid_hex(s: str, uppercase: bool) -> bool {
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8) { continue }
+        if !uppercase || c < 65u8 || c > 70u8 { return false }
+    }
+    true
+}
+
+priv fn SurfaceStream.model(move s: SurfaceStream, slots: std.json.Value, rights: std.json.Value) -> (str, std.json.Value) fails { DestructionError } {
+    let style = jget(slots,s.slot) ?? jobj_empty()
+    cook_check_keys(style, ["color","metallic","roughness","surface"], "surface")?
+    let color = if jhas(style,"color") { jget_str(style,"color") ?? "" } else if s.inside { "#625041" } else { "#bdb093" }
+    if color.len() != 7u64 || !color.starts_with("#") || !solid_hex(color[1u64..7u64], true) {
+        fail destr_err("Set a #rrggbb color")
+    }
+    let rough = cook_field(style,"roughness",0.0f64,1.0f64,if s.inside { 0.9f64 } else { 0.58f64 })?
+    let metal = cook_field(style,"metallic",0.0f64,1.0f64,0.0f64)?
+    let num = s.indices.len() / 3u64
+    let settings = JObj.new()
+    settings.put("triangles",ju64(num))
+    settings.put("coarseTriangles",ju64(num))
+    settings.put("mergeStatic",jbool(false))
+    settings.put("clustered",jbool(false))
+    if style.get_view("surface") is .Some(asset) { settings.put("surface",jstr(cook_id(asset,"surface")?)) }
+    let geometry = JObj.new()
+    geometry.put("kind",jstr("mesh"))
+    geometry.put("positions",jlist(move s.positions))
+    geometry.put("normals",jlist(move s.normals))
+    geometry.put("indices",jlist(move s.indices))
+    geometry.put("uv",jlist(move s.uv))
+    geometry.put("metallic",jf64(metal))
+    geometry.put("roughness",jf64(rough))
+    geometry.put("color",jstr(color))
+    let item = JObj.new()
+    item.put("geometry",geometry.build())
+    item.put("settings",settings.build())
+    let req = item.build()
+    let faces = jlist(move s.faces)
+    let key = Vec.with_capacity<std.json.Value>(5u64)
+    key.push(jclone(req))
+    key.push(jclone(rights))
+    key.push(jstr(s.slot))
+    key.push(jbool(s.inside))
+    key.push(jclone(faces))
+    let hash = cook_digest(jlist(move key))
+    let model = JObj.new()
+    model.put("request",move req)
+    model.put("triangles",ju64(num))
+    model.put("slot",jstr(s.slot))
+    model.put("inside",jbool(s.inside))
+    model.put("hash",jstr(hash))
+    model.put("tangents",jlist(move s.tangents))
+    model.put("faces",move faces)
+    ("cut-${hash[0u64..26u64]}", model.build())
+}
+
+
+priv fn solid_rights(doc: std.json.Value) -> std.json.Value fails { DestructionError } {
+    let .Some(asset) = jget(doc,"sourceAsset") else {
+        if jhas(doc,"mesh") {
+            return parse_json_str(r#"{"kind":"unverified","author":"Project source","license":"Permission not provided","distribute":false}"#)?
+        }
+        return parse_json_str(r#"{"kind":"generated","author":"Project author","license":"Original project geometry","distribute":true}"#)?
+    }
+    cook_check_keys(asset, ["id","digest","pin","meshId","pieces","lod","author","license","distribute"], "sourceAsset")?
+    if !jhas(doc,"mesh") { fail destr_err("A referenced source requires its fitted mesh") }
+    for key in ["id","author","license"] {
+        let value = jget_str(asset,key) ?? ""
+        if value.trim().is_empty() || value.len() > 512u64 { fail destr_err("Expected the original source ID, author and licence") }
+    }
+    for key in ["digest","meshId","pin"] {
+        let value = jget_str(asset,key) ?? ""
+        if value.len() != 64u64 || !solid_hex(value,false) {
+            fail destr_err("Expected the lowercase source $key from models.mesh")
+        }
+    }
+    let lod = jget_str(asset,"lod") ?? ""
+    if lod != "fine" && lod != "coarse" { fail destr_err("Select fine or coarse") }
+    let .List { items } = cook_array(asset, "pieces", 256u64)? else { fail destr_err("Invalid source piece") }
+    if items.len() == 0u64 { fail destr_err("sourceAsset.pieces expects 1 to 256 items") }
+    let prior = 0u64
+    for i in 0u64..items.len() {
+        let .Some(v) = items[i].as_u64() else { fail destr_err("Invalid source piece") }
+        if v >= MAX_PARTS { fail destr_err("Invalid source piece") }
+        if i > 0u64 && v <= prior { fail destr_err("List unique source pieces in ascending order") }
+        prior = v
+    }
+    if jget_bool(asset,"distribute") is .None { fail destr_err("Set distribute for the derived model") }
+    let out = JObj.new()
+    out.put("kind",jstr("model"))
+    out.put("asset",move asset)
+    out.build()
+}
+
+priv struct SurfaceModels {
+    data: std.json.Value
+    count: u64
+    triangles: u64
+}
+
+priv fn solid_streams(doc: std.json.Value, cells: [SolidCell], source: str, rights: std.json.Value) -> SurfaceModels fails { DestructionError } {
+    let models = JObj.new()
+    let parts = pe_codec.SortedMap.new<std.json.Value>()
+    let materials = std.Set.new<str>()
+    let triangles = 0u64
+    let slots = jget(doc,"surfaces") ?? jobj_empty()
+    for cell in cells {
+        let batches = pe_codec.SortedMap.new<SurfaceStream>()
+        for face in cell.faces {
+            let inside = face.section != 0i32
+            let key = if inside { "1${face.material}" } else { "0${face.material}" }
+            let _ = materials.insert(face.material.clone())
+            let batch = match batches.remove(key) {
+                .Some(s) => move s
+                .None => SurfaceStream.new(face.material,inside)
+            }
+            batch.insert(face,cell.shape.centre)?
+            let _ = batches.insert(move key,move batch)
+        }
+        let refs = Vec.new<std.json.Value>()
+        let (_, streams) = batches.into_parts()
+        for stream in move streams {
+            triangles += stream.indices.len() / 3u64
+            let (name, payload) = stream.model(slots, rights)?
+            if !models.keys.contains(name) { models.put(name,move payload) }
+            refs.push(jstr(name))
+        }
+        let _ = parts.insert(cell.name.clone(), jlist(move refs))
+    }
+    let most = if cells.len() > 32u64 { cells.len() * 3u64 } else { 96u64 }
+    let count = models.keys.len()
+    if count > most { fail destr_err("Use at most $most distinct piece surfaces") }
+    let tri_limit = if cells.len() > 32u64 { cells.len() * 2048u64 } else { 65536u64 }
+    if triangles > tri_limit { fail destr_err("Generated mesh exceeds $tri_limit triangles. Reduce cuts or simplify the input") }
+    let .Object { keys, .. } = slots else { fail destr_err("Expected a map of surfaces") }
+    for i in 0u64..keys.len() {
+        if !materials.contains(keys[i]) { fail destr_err("Unused material slot ${keys[i]}") }
+    }
+    let (pkeys, refs) = parts.into_parts()
+    let data = JObj.new()
+    data.put("version",ju32(1u32))
+    data.put("source",jstr(source))
+    data.put("models",models.build())
+    data.put("rights",jclone(rights))
+    data.put("pieces",std.json.Value.Object { keys: move pkeys.items, values: move refs.items })
+    let payload = data.build()
+    let byte_limit = if cells.len() > 512u64 { cells.len() * 131072u64 } else { COOK_MAX_SOURCE }
+    if payload.encode().len() > byte_limit { fail destr_err("Split the solid into smaller source regions") }
+    SurfaceModels { data: move payload, count, triangles }
+}
+
+
+priv fn solid_recipe(doc: std.json.Value, cells: [SolidCell], joins: std.json.Value) -> CookAssembly fails { DestructionError } {
+    let draft = JObj.new()
+    draft.put("version",ju32(1u32))
+    draft.put("id",jget(doc,"id") ?? jnull())
+    draft.put("automatic",jbool(false))
+    draft.put("joins",jclone(joins))
+    for key in ["anchors","properties","groups","material","free","support","poolLimit","clusters","split","active",
+        "rate","rest","velocity","spin","motion","body","impulseScale","impactRadius","impactFloor","cosmeticPieces","effects"] {
+        if jget(doc,key) is .Some(v) { draft.put(key,move v) }
+    }
+    let labels = Vec.with_capacity<std.json.Value>(cells.len())
+    for cell in cells {
+        let spec = JObj.new()
+        spec.put("id",jstr(cell.name))
+        spec.put("centre",jvec3_f64(cell.shape.centre))
+        spec.put("size",jvec3_f64(cell.shape.size))
+        labels.push(spec.build())
+    }
+    draft.put("pieces",jlist(move labels))
+    let model = cook_recipe_with_solids(draft.build(),cells)?
+    let mode = if jhas(doc,"collision") {
+        let .Some(value) = jget_str(doc,"collision") else { fail destr_err("Expected a collision policy") }
+        value
+    } else { "auto" }
+    if mode != "auto" && mode != "innerBox" && mode != "convex" && mode != "compound" { fail destr_err("Unknown collision policy") }
+    model.collision = move mode
+    model
+}
+
+priv fn solid_tensor(shape: SolidProperties) -> std.json.Value {
+    let rows = Vec.with_capacity<std.json.Value>(3u64)
+    for row in shape.inertia { rows.push(jvec3_f64(row)) }
+    jlist(move rows)
+}
+
+priv fn solid_fragments(cells: [SolidCell]) -> std.json.Value {
+    let result = Vec.with_capacity<std.json.Value>(cells.len())
+    for cell in cells {
+        let piece = JObj.new()
+        piece.put("id",jstr(cell.name))
+        piece.put("vertices",ju64(cell.shape.vertices.len()))
+        piece.put("volume",jf64(cell.shape.volume))
+        piece.put("centre",jvec3_f64(cell.shape.centre))
+        piece.put("inertiaPerKg",solid_tensor(cell.shape))
+        let inner = Vec.new<std.json.Value>()
+        for face in cell.faces {
+            if face.section == 0i32 { continue }
+            let cap = JObj.new()
+            cap.put("section",ji32(face.section))
+            cap.put("area",jf64(v64_norm(solid_area(face.ring.view_of()))))
+            cap.put("centre",jvec3_f64(solid_centroid(face.ring.view_of())))
+            inner.push(cap.build())
+        }
+        piece.put("inside",jlist(move inner))
+        result.push(piece.build())
+    }
+    jlist(move result)
+}
+
+pub fn cook_surface_solid(method: str, args: std.json.Value) -> std.json.Value fails { DestructionError } {
+    cook_check_keys(args, ["source","expected","ops"], "args")?
+    let query = jclone(args)
+    if !jhas(query,"source") { jset(mut query,"source",cook_solid_example()?) }
+    let source = resolve_cook_source(if jhas(query,"ops") { "edit" } else { "create" },query)?
+    cook_check_keys(source, ["version","id","material","properties","mesh","sourceAsset","anchors","groups","pattern",
+        "rest","velocity","spin","motion","body","free","support","poolLimit","clusters","split","active","rate",
+        "impulseScale","impactRadius","impactFloor","cosmeticPieces","effects","interior","surfaces","textureSize",
+        "texelsPerMetre","minVolume","collision"], "solid")?
+    if jget_u32(source,"version") != .Some(1u32) { fail destr_err("Expected solid version 1") }
+    let rights = solid_rights(source)?
+    let digest = cook_digest(source)
+    let mesh = jget(source,"mesh") ?? solid_stone_json()
+    let density = cook_field(source,"texelsPerMetre",0.01f64,16384.0f64,512.0f64)?
+    let texels = cook_uint(source,"textureSize",1u32,16384u32,1024u32)?
+    let repeat = density / texels.to_f64()
+    let (faces, eps) = solid_read(mesh,repeat)?
+    let props = solid_inspect(faces.view_of(),eps,true)?
+    let min_volume = cook_field(source,"minVolume",0.0f64,1.0e6f64,1.0e-9f64)?
+    let attributes = jget(source,"properties") ?? jobj_empty()
+    let (inside,origin) = if source.get_view("interior") is .Some(v) {
+        (cook_id(v,"interior")?, "interior")
+    } else if attributes.get_view("interior") is .Some(v) {
+        (cook_id(v,"interior")?, "properties.interior")
+    } else { ("inside","inside") }
+    for face in faces {
+        if face.material == inside { fail destr_err("Assign a distinct interior slot") }
+    }
+    let pattern = jget(source,"pattern") ?? jnull()
+    let op = SolidPartition { eps, repeat, inside: inside.clone(), min_volume }
+    let cells = op.fracture(faces.view_of(),props,pattern)?
+    let joins = jlist(fracture_interfaces(cells.view_of(),eps)?)
+    let assembly = solid_recipe(source,cells.view_of(),joins)?
+    let layout = cook_graph_layout(assembly, [])?
+    let surfaces = solid_streams(source,cells.view_of(),digest,rights)?
+    assembly.surface_refs = jget(surfaces.data,"pieces") ?? jobj_empty()
+    let cooked = cook_compile_package(assembly,layout,source)?
+    let out = move cooked.report
+    let model_hash = cook_digest(surfaces.data)
+    jset(mut cooked.binding,"modelHash",jstr(model_hash))
+    jset(mut out,"modelHash",jstr(model_hash))
+    jset(mut out,"surfaceAssets",ju64(surfaces.count))
+    jset(mut out,"visiblePlacements",ju64(cooked.visible_placements))
+    jset(mut out,"estimatedTriangles",ju64(surfaces.triangles))
+    let material = assembly.parts[0u64]
+    let response = JObj.new()
+    response.put("material",jstr(material.profile))
+    response.put("values",jclone(material.physics))
+    response.put("origin",jclone(material.origin))
+    response.put("interior",jstr(inside))
+    response.put("interiorOrigin",jstr(origin))
+    jset(mut out,"response",response.build())
+    let volume = (jget(out,"volumeM3") ?? jnull()).as_f64() ?? 0.0f64
+    let shape = JObj.new()
+    shape.put("vertices",ju64(props.vertices.len()))
+    shape.put("sourceFaces",ju64(faces.len()))
+    shape.put("sourceVolumeM3",jf64(props.volume))
+    shape.put("relativeError",jf64(std.f64.abs(volume - props.volume) / props.volume))
+    shape.put("centre",jvec3_f64(props.centre))
+    shape.put("inertiaPerKg",solid_tensor(props))
+    shape.put("textureRepeatPerMetre",jf64(repeat))
+    shape.put("provenance",move rights)
+    shape.put("pattern",jget(pattern,"type") ?? jnull())
+    jset(mut out,"shape",shape.build())
+    let geometry = JObj.new()
+    geometry.put("source",jstr(digest))
+    geometry.put("pieces",solid_fragments(cells.view_of()))
+    geometry.put("interfaces",move joins)
+    geometry.put("hulls",move cooked.hulls)
+    geometry.put("bodies",jget(cooked.binding,"publication") ?? jobj_empty())
+    let products = JObj.new()
+    products.put("source", move source)
+    products.put("geometry",geometry.build())
+    if method == "compileSolid" {
+        products.put("surfaces",move surfaces.data)
+        products.put("binding",move cooked.binding)
+        products.put("probe",move cooked.probe)
+    }
+    cook_products(mut out,products.build())
+    out
+}

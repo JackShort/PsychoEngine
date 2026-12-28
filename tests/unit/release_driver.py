@@ -307,7 +307,7 @@ class UnifiedReleaseAndVersioningTests(unittest.TestCase):
             self.assertTrue(info["needsBump"])
             self.assertEqual(info["latestTag"], "v0.2.2")
 
-        # Falls back to Cargo.toml when no vX.Y.Z tag exists yet.
+        # Falls back to packages/engine/src/lib.blood when no vX.Y.Z tag exists yet.
         args = d.options(["engine", "--bump", "patch", "--dry-run"])
         info = d.resolve_engine_version(
             args,
@@ -316,7 +316,7 @@ class UnifiedReleaseAndVersioningTests(unittest.TestCase):
         )
         self.assertEqual(info["version"], "0.1.1")
         self.assertIsNone(info["latestTag"])
-        self.assertIn("Cargo.toml", info["source"])
+        self.assertIn("packages/engine/src/lib.blood", info["source"])
 
         # Omitted version requires TTY or errors cleanly.
         no_ver = d.options(["engine", "--dry-run"])
@@ -345,23 +345,22 @@ class UnifiedReleaseAndVersioningTests(unittest.TestCase):
             )
             self.assertEqual((info["version"], info["needsBump"]), (expected, bump_needed))
 
-        # Downgrade below Cargo.toml is refused on real release, allowed on --dry-run.
+        # Downgrade below packages/engine/src/lib.blood is refused on real release, allowed on --dry-run.
         real_old = d.options(["engine", "0.1.0"])
-        with self.assertRaisesRegex(ValueError, "older than Cargo.toml"):
+        with self.assertRaisesRegex(ValueError, "older than packages/engine/src/lib.blood"):
             d.resolve_engine_version(real_old, current_workspace="0.2.2")
         dry_old = d.options(["engine", "0.1.0", "--dry-run"])
         self.assertEqual(d.resolve_engine_version(dry_old, current_workspace="0.2.2")["version"], "0.1.0")
 
     def test_workspace_version_updater(self):
-        sample_toml = (
-            '[workspace]\nmembers = ["crates/engine"]\n\n'
-            '[workspace.package]\nversion = "0.2.2"\nedition = "2024"\n\n'
-            '[workspace.dependencies]\nserde = { version = "1", features = ["derive"] }\n'
+        sample_blood = (
+            'namespace engine\n\n'
+            'pub const ENGINE_VERSION: str = "0.2.0-venom"\n'
+            'pub const ENGINE_API: u32 = 1u32\n'
         )
-        bumped = d.update_workspace_version_text(sample_toml, "0.3.0")
-        self.assertIn('version = "0.3.0"', bumped)
-        # Other dependency versions must stay untouched.
-        self.assertIn('serde = { version = "1"', bumped)
+        bumped = d.update_workspace_version_text(sample_blood, "0.3.0")
+        self.assertIn('pub const ENGINE_VERSION: str = "0.3.0"', bumped)
+        self.assertIn('pub const ENGINE_API: u32 = 1u32', bumped)
 
     def test_venom_workspace_and_release_correlator_module(self):
         ws = (ROOT / "workspace.blood").read_text(encoding="utf-8")
@@ -444,7 +443,7 @@ class UnifiedReleaseAndVersioningTests(unittest.TestCase):
         self.assertEqual(result["version"], "0.3.0")
         self.assertEqual(order[0][0], "tests")
         self.assertEqual(order[1], ("compile", "0.3.0"))
-        # Both tests and compile received PSYCHOENGINE_BUILD_VERSION=0.3.0 without touching Cargo.toml.
+        # Both tests and compile received PSYCHOENGINE_BUILD_VERSION=0.3.0 without touching lib.blood.
         for label, env in captured_envs:
             self.assertEqual(env.get("PSYCHOENGINE_BUILD_VERSION"), "0.3.0", label)
         mock_bump.assert_not_called()
@@ -452,9 +451,9 @@ class UnifiedReleaseAndVersioningTests(unittest.TestCase):
         self.assertTrue((out_dir / "result.json").is_file())
 
     def test_default_target_dir_guard_accepts_checkout_target(self):
-        with patch.dict(d.os.environ, {"CARGO_TARGET_DIR": str(d.ROOT / "target")}):
+        with patch.dict(d.os.environ, {"PE_TARGET_DIR": str(d.ROOT / "target")}):
             d.require_default_target_dir()
-        with patch.dict(d.os.environ, {"CARGO_TARGET_DIR": str(self.home / "other-target")}):
+        with patch.dict(d.os.environ, {"PE_TARGET_DIR": str(self.home / "other-target")}):
             with self.assertRaises(ValueError):
                 d.require_default_target_dir()
 

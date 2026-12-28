@@ -1,0 +1,162 @@
+/// A shutter can replace one presentation without editing the game it was
+/// sampled from. Validate all layers before recording rows in either pose table.
+namespace world
+
+priv fn film_label(mut f: Fields, name: str) -> str {
+    let label = f.text(name, "")
+    if label.is_empty() || label.len() > 256u64 { f.issue(name, "needs a name of 1 to 256 bytes") }
+    label
+}
+
+priv fn film_point(mut f: Fields, name: str) -> Option<[f32; 3]> {
+    let v = f.maybe_triple(name)
+    if v is .Some(p) {
+        for coordinate in p {
+            if !(std.f32.abs(coordinate) <= 100000.0f32) {
+                f.issue(name, "invalid world position")
+                break
+            }
+        }
+    }
+    v
+}
+
+priv fn film_weight(mut f: Fields, name: str) -> f32 {
+    f.within(name, 1.0f32, 0.0f32, 1.0f32)
+}
+
+priv fn read_film_pose(move f: Fields, mut issues: Vec<Issue>) -> StagedPose {
+    f.needs(["part", "asset", "inherit"])
+    let pose = StagedPose { part: film_label(mut f, "part"), asset: f.text("asset", ""), inherit: f.flag("inherit", false) }
+    if !valid_id(pose.asset) { f.issue("asset", "invalid animation asset") }
+    let layers = f.objects("layers")
+    if layers.len() > 64u64 { f.issue("layers", "invalid or oversized actor pose") }
+    for row in move layers {
+        let layer = ClipLayer {
+            clip: film_label(mut row, "clip")
+            seconds: row.within("seconds", 0.0f32, -1e6f32, 1e6f32)
+            speed: row.within("speed", 1.0f32, -32.0f32, 32.0f32)
+            looping: row.flag("looping", true)
+            weight: film_weight(mut row, "weight")
+            additive: row.flag("additive", false)
+            mask: row.maybe_text("mask")
+        }
+        if layer.mask is .Some(m) && (m.is_empty() || m.len() > 256u64) { row.issue("mask", "invalid clip mask") }
+        pose.layers.push(move layer)
+        row.end([], mut issues)
+    }
+    let looks = f.objects("look")
+    if looks.len() > 64u64 { f.issue("look", "invalid or oversized actor pose") }
+    for row in move looks {
+        let axis = row.triple("axis", [0.0f32, 0.0f32, 1.0f32])
+        let n = pe_math.Vec3.from_array(axis).length_squared()
+        if !(n >= 0.99f32 && n <= 1.01f32) { row.issue("axis", "expected a unit vector") }
+        pose.look.push(LookTarget {
+            node: film_label(mut row, "node")
+            axis
+            target: film_point(mut row, "target") ?? [0.0f32; 3]
+            weight: film_weight(mut row, "weight")
+            limit: row.within("limit", pe_math.PI_F32, 0.0f32, pe_math.PI_F32)
+        })
+        row.end([], mut issues)
+    }
+    let limbs = f.objects("ik")
+    if limbs.len() > 64u64 { f.issue("ik", "invalid or oversized actor pose") }
+    for row in move limbs {
+        pose.ik.push(LimbTarget {
+            root: film_label(mut row, "root")
+            joint: film_label(mut row, "joint")
+            end: film_label(mut row, "end")
+            target: film_point(mut row, "target") ?? [0.0f32; 3]
+            pole: film_point(mut row, "pole")
+            weight: film_weight(mut row, "weight")
+        })
+        row.end([], mut issues)
+    }
+    let morphs = f.objects("morphs")
+    if morphs.len() > 2048u64 { f.issue("morphs", "invalid or oversized actor pose") }
+    for row in move morphs {
+        row.needs(["weight"])
+        pose.morphs.push(MorphControl {
+            node: film_label(mut row, "node")
+            target: film_label(mut row, "target")
+            weight: row.within("weight", 0.0f32, -32.0f32, 32.0f32)
+            mix: film_weight(mut row, "mix")
+        })
+        row.end([], mut issues)
+    }
+    let joints = f.objects("joints")
+    if joints.len() > 1024u64 { f.issue("joints", "invalid or oversized actor pose") }
+    for row in move joints {
+        row.needs(["node", "weight", "afterIk", "additive"])
+        let joint = StagedJoint {
+            node: row.whole("node", 0i64, 0i64, 65535i64).to_u32()
+            weight: film_weight(mut row, "weight")
+            after_ik: row.flag("afterIk", false)
+            additive: row.flag("additive", false)
+            translation: film_point(mut row, "translation")
+            scale: row.maybe_triple("scale")
+        }
+        if row.has("rotation") {
+            let q = row.quad("rotation", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+            let n = pe_math.Quat.from_array(q).length_squared()
+            if !(n >= 0.999f32 && n <= 1.001f32) { row.issue("rotation", "expected a unit quaternion") }
+            joint.rotation = .Some(q)
+        }
+        if joint.scale is .Some(s) {
+            for n in s { if !(n >= 0.0001f32 && n <= 1000.0f32) { row.issue("scale", "invalid joint scale"); break } }
+        }
+        pose.joints.push(move joint)
+        row.end([], mut issues)
+    }
+    f.end([], mut issues)
+    pose
+}
+
+pub fn StagedPose.film_json(pose: StagedPose) -> str {
+    let out = JsonBuf.with_capacity(512u64)
+    push_staged_json(mut out, pose)
+    out.into_str()
+}
+
+pub fn ActorPose.film_layer(move pose: ActorPose, layer: std.json.Value) -> Result<ActorPose, str> {
+    let issues = Vec.new<Issue>()
+    let .Some(fields) = Fields.of(layer.clone(), "filmActors", mut issues) else {
+        return .Err("invalid presentation layer")
+    }
+    let f = move fields
+    pose.at.translation = f.triple("translation", pose.at.translation)
+    pose.at.rotation = f.quad("rotation", pose.at.rotation)
+    pose.at.scale = f.triple("scale", pose.at.scale)
+    pose.tint = f.triple("tint", pose.tint)
+    pose.emission = f.number("emission", pose.emission)
+    pose.opacity = f.number("opacity", pose.opacity)
+    if f.has("clip") || f.has("seconds") { pose.animation = .None }
+    if f.has("clip") { pose.clip = f.maybe_text("clip") }
+    pose.seconds = f.number("seconds", pose.seconds)
+    if f.object("pose") is .Some(track) {
+        let shot = read_film_pose(move track, mut issues)
+        pose.staged = .Some(move shot)
+        pose.stage(.None, 1.0f32)
+    }
+    f.end([], mut issues)
+    if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+    .Ok(move pose)
+}
+
+pub fn Arcade.direct_film(mut a: Arcade, layers: std.json.Value, alpha: f32, advancing: bool = false) -> Result<(), str> {
+    let .Object { keys, values } = layers else { return .Err("invalid filmActors") }
+    let projected = Vec.new<(str, ActorPose)>()
+    for i in 0u64..keys.len() {
+        let .Some(pose) = a.presentation(keys[i], alpha) else {
+            if advancing { continue }
+            return .Err("missing actor ${keys[i]}")
+        }
+        projected.push((keys[i].clone(), pose.film_layer(values[i])?))
+    }
+    for (id, pose) in move projected {
+        a.poses.set(id, move pose)
+        a.poses.jump(id)
+    }
+    .Ok(())
+}

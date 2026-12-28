@@ -123,7 +123,7 @@ needs {
         }
         let _rep = backend.render_surface_frame(eye, water_h + 0.35f32, atmo_s.sun_strength + 1.15f32, t_sec)?
         clock.mark(CPU_PRESENT, std.perf.now_ns())
-        ft.record_measured(frame, frame_target_ms(window.seen.refresh_hz), clock)
+        ft.record_measured_tick(.Some(frame), frame, frame_target_ms(window.seen.refresh_hz), clock)
         clock = FrameClock.start(std.perf.now_ns())
 
         if cli.max_frames > 0u32 && frame >= cli.max_frames {
@@ -135,79 +135,8 @@ needs {
     .Ok(frame)
 }
 
-pub fn main() -> u8 fails { std.sys.IoError } {
-    provide {
-        std.sys.Env.Snapshot,
-        std.sys.SystemFs,
-        std.sys.SystemStdio,
-        std.sys.Net.Live,
-        std.sys.Poll.Live,
-        // For the mixer of the sound. Only `main` and tests can provide it.
-        std.sys.Threads.Live,
-        pe.ffi.sdl3.Sdl3Raw,
-        pe.ffi.wgpu.WgpuRaw,
-        pe.ffi.wgpu.MetalVramObjc,
-        objc.Runtime,
-        objc.TryRuntime,
-        objc.ArcRuntime,
-        objc.DarwinArc,
-        pe.ffi.crash.CrashRaw,
-        pe.ffi.codecs.CodecsRaw,
-        pe.ffi.net_tls.NetTlsRaw,
-    } {
-        let raw_args = collect_cli_args()
-        let cli = parse_cli(raw_args.view_of())
-        if cli.mistake is .Some(why) {
-            std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
-            return 1u8
-        }
-
-        if cli.live {
-            if run_live() is .Err(why) {
-                std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
-                return 1u8
-            }
-            return 0u8
-        }
-
-        if cli.project is .Some(root) {
-            let to = match cli.screenshot_path { .Some(path) => path.clone(), .None => "project.png" }
-            match draw_project(root, to, cli) {
-                .Ok(lacks) => {
-                    for i in 0u64..lacks.len() { std.sys.Stdio.eprintln(lacks[i]) }
-                    std.sys.Stdio.write_out("project_png=${to}\n")?
-                    return 0u8
-                }
-                .Err(why) => {
-                    std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
-                    return 1u8
-                }
-            }
-        }
-
-        if cli.play is .Some(root) {
-            match play_project(root, cli) {
-                .Ok(_) => return 0u8
-                .Err(why) => {
-                    std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
-                    return 1u8
-                }
-            }
-        }
-
-        // Strictly bypass SDL_Init before touching video when --preview-worker, --headless, or --self-test is set
-        let run_headless = cli.headless || cli.self_test || pe.ffi.sdl3.should_bypass_sdl(raw_args.view_of())
-        if !run_headless {
-            match run_interactive_windowed_player(cli) {
-                .Ok(_) => return 0u8
-                .Err(err) => {
-                    std.sys.Stdio.eprintln("FAIL: player-desktop windowed: ${err}")
-                    return 1u8
-                }
-            }
-        }
-
-        match run_headless_vertical_slice(cli) {
+priv fn finish_headless_summary(cli: DesktopCli, res: Result<DesktopRunSummary, str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    match res {
             .Ok(summary) => {
                 let png_written: Option<str> = .None
                 if summary.metal_report.width > 0u32 && !summary.metal_report.rgba_pixels.is_empty() {
@@ -270,6 +199,207 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 std.sys.Stdio.eprintln("FAIL: player-desktop: ${err}")
                 1u8
             }
+    }
+}
+
+/// Authoring player runner (invoked from `pe_player_authoring.main`).
+/// Includes the full GPU Path Tracer, Light Baker, diagnostics, and `--preview-worker` session.
+/// Never linked into shipping `pe_player_desktop.main` (`target/native/psychoengine-player`).
+pub fn run_authoring_entry() -> u8
+needs {
+    std.sys.Env,
+    std.sys.Random,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Threads,
+    pe.ffi.sdl3.Sdl3Raw,
+    pe.ffi.wgpu.WgpuRaw,
+    pe.ffi.wgpu.MetalVramObjc,
+    objc.ObjcArc,
+    pe.ffi.crash.CrashRaw,
+    pe.ffi.codecs.CodecsRaw,
+    pe.ffi.net_tls.NetTlsRaw,
+    pe_script.GameDlRaw,
+    std.Unsafe,
+}
+fails { std.sys.IoError } {
+    let raw_args = collect_cli_args()
+    let cli = parse_cli(raw_args.view_of())
+    if cli.mistake is .Some(why) {
+        std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
+        return 1u8
+    }
+    if cli.live {
+        if run_live() is .Err(why) {
+            std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
+            return 1u8
         }
+        return 0u8
+    }
+    if cli.route is .Some(_) {
+        if run_route_compiled(cli) is .Err(why) {
+            std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
+            return 1u8
+        }
+        return 0u8
+    }
+    if cli.project is .Some(root) {
+        let to = match cli.screenshot_path { .Some(path) => path.clone(), .None => "project.png" }
+        match draw_project(root, to, cli) {
+            .Ok(lacks) => {
+                for i in 0u64..lacks.len() { std.sys.Stdio.eprintln(lacks[i]) }
+                std.sys.Stdio.write_out("project_png=${to}\n")?
+                return 0u8
+            }
+            .Err(why) => {
+                std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
+                return 1u8
+            }
+        }
+    }
+    if cli.play is .Some(root) {
+        let resolved = match locate_content(.Some(root.clone())) {
+            .Ok(found) => found
+            .Err(why) => {
+                std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
+                return 1u8
+            }
+        }
+        match play_project(resolved, cli) {
+            .Ok(code) => return code
+            .Err(why) => {
+                std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
+                return 1u8
+            }
+        }
+    }
+    let run_headless = cli.headless || cli.self_test || pe.ffi.sdl3.should_bypass_sdl(raw_args.view_of())
+    if !run_headless {
+        if locate_content(.None) is .Ok(content_dir) {
+            match play_project(content_dir, cli) {
+                .Ok(code) => return code
+                .Err(why) => {
+                    std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
+                    return 1u8
+                }
+            }
+        }
+        match run_interactive_windowed_player(cli) {
+            .Ok(_) => return 0u8
+            .Err(err) => {
+                std.sys.Stdio.eprintln("FAIL: player-desktop windowed: ${err}")
+                return 1u8
+            }
+        }
+    }
+    finish_headless_summary(cli, run_authoring_vertical_slice(cli))?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide {
+        std.sys.Env.Snapshot,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.Random.Live,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        // For the mixer of the sound. Only `main` and tests can provide it.
+        std.sys.Threads.Live,
+        pe.ffi.sdl3.Sdl3Raw,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+        pe.ffi.crash.CrashRaw,
+        pe.ffi.codecs.CodecsRaw,
+        pe.ffi.net_tls.NetTlsRaw,
+        pe_script.GameDlRaw,
+        std.Unsafe,
+    } {
+        let raw_args = collect_cli_args()
+        let cli = parse_cli(raw_args.view_of())
+        if cli.mistake is .Some(why) {
+            std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
+            return 1u8
+        }
+
+        if cli.live {
+            if run_live() is .Err(why) {
+                std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
+                return 1u8
+            }
+            return 0u8
+        }
+
+        if cli.route is .Some(_) {
+            if run_route_compiled(cli) is .Err(why) {
+                std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
+                return 1u8
+            }
+            return 0u8
+        }
+
+        if cli.project is .Some(root) {
+            let to = match cli.screenshot_path { .Some(path) => path.clone(), .None => "project.png" }
+            match draw_project(root, to, cli) {
+                .Ok(lacks) => {
+                    for i in 0u64..lacks.len() { std.sys.Stdio.eprintln(lacks[i]) }
+                    std.sys.Stdio.write_out("project_png=${to}\n")?
+                    return 0u8
+                }
+                .Err(why) => {
+                    std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
+                    return 1u8
+                }
+            }
+        }
+
+        if cli.play is .Some(root) {
+            let resolved = match locate_content(.Some(root.clone())) {
+                .Ok(found) => found
+                .Err(why) => {
+                    std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
+                    return 1u8
+                }
+            }
+            match play_project(resolved, cli) {
+                .Ok(code) => return code
+                .Err(why) => {
+                    std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
+                    return 1u8
+                }
+            }
+        }
+
+        // Strictly bypass SDL_Init before touching video when --preview-worker, --headless, or --self-test is set
+        let run_headless = cli.headless || cli.self_test || pe.ffi.sdl3.should_bypass_sdl(raw_args.view_of())
+        if !run_headless {
+            if locate_content(.None) is .Ok(content_dir) {
+                match play_project(content_dir, cli) {
+                    .Ok(code) => return code
+                    .Err(why) => {
+                        std.sys.Stdio.eprintln("FAIL: player-desktop: ${why}")
+                        return 1u8
+                    }
+                }
+            }
+            match run_interactive_windowed_player(cli) {
+                .Ok(_) => return 0u8
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("FAIL: player-desktop windowed: ${err}")
+                    return 1u8
+                }
+            }
+        }
+
+        finish_headless_summary(cli, run_headless_vertical_slice(cli))?
     }
 }

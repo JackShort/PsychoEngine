@@ -1,0 +1,126 @@
+/// Weights on a new shell come from its closest detailed triangle. Before
+/// moving back to the home node, keep the four greatest contributions.
+namespace pe_modeler
+
+priv struct LevelHeap {
+    home:u64
+    points:Vec<[DVec3;3]>
+    sheet:Vec<bool>
+    source:Vec<(u64,u64)>
+    scene:kernel.finish.Scene
+}
+
+priv fn level_weights(set:MeshSet,cover:LevelCover,heap:LevelHeap,pt:DVec3)->([u16;4],[u8;4]) {
+    let nearest=heap.scene.closest(kernel.single.of(pt),std.f32.INFINITY)
+    let .Some(hit)=nearest else {return ([0u16;4],[255u8,0u8,0u8,0u8])}
+    let face=hit.triangle.to_u64()
+    let (i,t)=heap.source[face]
+    if cover.hangs[i] is .Some(j) {return ([j,0u16,0u16,0u16],[255u8,0u8,0u8,0u8])}
+    let p=set.pieces[i]
+    let tri=p.triangles[t]
+    let points=heap.points[face]
+    let a=points[0]
+    let b=points[1]
+    let c=points[2]
+    let q=kernel.single.wide(hit.point)
+    let n=DVec3.cross(b-a,c-a)
+    let d=kernel.max(n.length_squared(),1.0e-300)
+    let v=DVec3.dot(DVec3.cross(q-a,c-a),n)/d
+    let w=DVec3.dot(DVec3.cross(b-a,q-a),n)/d
+    let parts=[kernel.clamp(1.0-v-w,0.0,1.0),kernel.clamp(v,0.0,1.0),kernel.clamp(w,0.0,1.0)]
+    let sum=Map.new<u16,f32>()
+    for k in 0..3 {
+        let i=tri[k].to_u64()
+        if i>=p.joints.len() || i>=p.weights.len() {continue}
+        for j in 0..4 {
+            let name=p.joints[i][j]
+            let old=sum.get_cloned(name) ?? 0.0f32
+            sum.insert(name,old+p.weights[i][j].to_f32()*(parts[k].to_f32()/255.0f32))
+        }
+    }
+    let list=Vec.new<(u16,f32)>()
+    for i in 0..sum.len() {
+        let x=sum.values_view()[i]
+        if x>1.0e-3f32 {list.push((sum.keys_view()[i],x))}
+    }
+    list.sort_by(|a:(u16,f32),b:(u16,f32)|->Ordering{
+        if a.1>b.1 || a.1==b.1 && a.0<b.0 {.Less} else if a==b {.Equal} else {.Greater}
+    })
+    let src=[(0u16,0.0f32);4]
+    for i in 0..std.num.min(list.len(),4u64) {src[i]=list[i]}
+    pack_weights_u8(src)
+}
+
+priv fn level_hang(high:MeshSet,cover:LevelCover,heap:LevelHeap,positions:[DVec3],triangles:[[u32;3]],turn:f64)->MeshPiece {
+    let p=high.pieces[heap.home]
+    let piece=level_blank(p)
+    piece.morphs=[]
+    let ids=mesh_point_ids(positions)
+    let indices=Vec.with_capacity<u32>(triangles.len()*3)
+    for t in triangles {for k in 0..3 {indices.push(t[k])}}
+    let (roots,normals)=mesh_frame(ids,positions,indices,[i for i in 0..triangles.len()],turn,[])
+    let known=Map.new<u64,u32>()
+    for i in 0..triangles.len() {
+        let tri=[0u32;3]
+        for k in 0..3 {
+            let face=i*3+k
+            let root=roots[face]
+            if known.get_cloned(root) is .Some(idx) {tri[k]=idx;continue}
+            let idx=piece.positions.len().to_u32()
+            tri[k]=idx
+            known.insert(root,idx)
+            let pos=positions[indices[face].to_u64()]
+            piece.positions.push(pos)
+            piece.normals.push(normals[face])
+            if p.skin is .Some(_) {
+                let (joints,weights)=level_weights(high,cover,heap,pos)
+                piece.joints.push(joints)
+                piece.weights.push(weights)
+            }
+        }
+        piece.triangles.push(tri)
+    }
+    piece
+}
+
+priv fn level_to_home(mut piece:MeshPiece,set:MeshSet,home:u64) {
+    let p=set.pieces[home]
+    let rest=set.rig.at_rest()
+    let place=mesh_rest_matrix(p,set.rig,rest,set.correction)
+    let mat=art.mat3_from_mat4(place)
+    let off=place.transform_point3(pe_math.Vec3.zero())
+    let local=mat.inverse()
+    for i in 0..piece.positions.len() {
+        piece.positions[i]=body_vec(local.mul_vec3(pe_math.Vec3.from_array(body_row(piece.positions[i])).sub(off)).to_array())
+        let n=mat.transpose().mul_vec3(pe_math.Vec3.from_array(body_row(piece.normals[i])))
+        piece.normals[i]=kernel.normalize_or(body_vec(n.to_array()),DVec3.Y)
+    }
+    if mat.determinant()<0.0f32 {
+        for i in 0..piece.triangles.len() {
+            let t=piece.triangles[i]
+            piece.triangles[i]=[t[0],t[2],t[1]]
+        }
+    }
+    if p.morphs.is_empty() {return}
+    piece.morphs=[MeshBlend{positions:[],normals:[]} for _ in p.morphs]
+    let faces=Vec.new<[Vec3;3]>()
+    for t in p.triangles {
+        let c=level_face(p,t)
+        faces.push([kernel.single.of(c[0]),kernel.single.of(c[1]),kernel.single.of(c[2])])
+    }
+    let tree=kernel.finish.Scene.new(faces)
+    for pos in piece.positions {
+        let nearest=0u64
+        let far=std.f64.INFINITY
+        if tree.closest(kernel.single.of(pos),std.f32.INFINITY) is .Some(hit) {
+            for v in p.triangles[hit.triangle.to_u64()] {
+                let dist=kernel.distance_squared(pos,p.positions[v.to_u64()])
+                if dist<far {far=dist;nearest=v.to_u64()}
+            }
+        }
+        for i in 0..piece.morphs.len() {
+            piece.morphs[i].positions.push(p.morphs[i].positions[nearest])
+            piece.morphs[i].normals.push(p.morphs[i].normals[nearest])
+        }
+    }
+}

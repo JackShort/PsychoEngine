@@ -1,0 +1,116 @@
+/// Validate model.bake options before cooking or retaining any output.
+namespace pe_modeler
+
+priv fn bake_names(args:std.json.Value,key:str,known:[str],fallback:Vec<str>)->Vec<str> fails {pe_plugin.PluginError} {
+    let .Some(asked)=args.get_view(key) else {return fallback.clone()}
+    let .List{items}=asked else {fail pe_plugin.refused("unknown_map","$key must be a list of map names.","{}")}
+    let names=Vec.new<str>()
+    for i in 0..items.len() {
+        let value=if items[i] is .Str{value:v} {v.clone()} else {""}
+        let recognized=for s in known {if s==value {break true}} else {false}
+        if !recognized {
+            fail pe_plugin.refused("unknown_map","$key does not include $value.","{\"known\":${std.json.encode([s.clone() for s in known])}}")
+        }
+        if !names.contains(value) {names.push(move value)}
+    }
+    names
+}
+
+priv fn bake_distance(args:std.json.Value,key:str)->Option<f32> fails {pe_plugin.PluginError} {
+    if args.get_view(key) is .None {return .None}
+    let x=f64_arg(args,key,-1.0)
+    if !(x>=0.0 && x<1.0e4) {fail pe_plugin.refused("bake_distance","$key must be a nonnegative distance in metres.","{}")}
+    .Some(x.to_f32())
+}
+
+priv fn bake_options(args:std.json.Value,source:BakeSurface,apart:bool,vertices:bool,bare:bool)->BakeAsk fails {pe_plugin.PluginError} {
+    let edge=u64_arg(args,"size",1024u64)
+    if edge<64 || edge>4096 || edge&(edge-1)!=0 {
+        fail pe_plugin.refused("bake_size","A sheet of $edge texels along a side cannot be made.","{\"known\":[64,128,256,512,1024,2048,4096]}")
+    }
+    let standard:Vec<str> = if vertices {
+        [if bare {"ao"} else {"albedo"}]
+    } else if bare {["normal"]} else {["normal","albedo","roughness","metallic","emission","occlusion"]}
+    let maps=bake_names(args,"maps",["normal","albedo","roughness","metallic","emission","occlusion","ao"],standard)?
+    let files=bake_names(args,"files",["normal","objectNormal","ao","bentNormal","curvature","cavity","thickness","height","position",
+                                     "albedo","roughness","metallic","emission","occlusion"],[])?
+    let all=maps.clone()
+    for f in files {all.push(f.clone())}
+    if vertices {
+        for m in all {
+            if m!="albedo" && m!="ao" {fail pe_plugin.refused("bake_target","Vertices hold colours only. $m needs a texture.","{}")}
+        }
+    }
+    let far=bake_distance(args,"far")? ?? (source.size*0.2f32)
+    let near=bake_distance(args,"near")? ?? (source.size*0.01f32)
+    BakeAsk{
+        edge,fine:if edge<=512 {4} else {2},rays:std.num.clamp(u64_arg(args,"rays",64),8u64,1024u64),
+        far:kernel.single.max(1.0e-6f32,far),near:kernel.single.max(1.0e-6f32,near),
+        maps:move maps,files:move files,apart,sky:all.contains("ao") || all.contains("bentNormal") || all.contains("cavity"),
+        curvature:all.contains("curvature"),thickness:all.contains("thickness")
+    }
+}
+
+priv fn bake_bound(piece:MeshPiece)->Option<str> {
+    let f=piece_finish(piece,false)
+    if f.blend || f.cutoff>0.0f32 || (f.shading is .Some(s) && s.transmission()>0.0f32) {return .Some("light passes through it")}
+    if f.material_ref is .Some(_) {return .Some("it wears a material of the project")}
+    if f.wind is .Some(_) {return .Some("wind moves it")}
+    if piece.tress is .Some(_) {return .Some("it is hair")}
+    if f.shading is .Some(s) && s.family==.Eye {return .Some("it is an eye")}
+    if f.layer_map is .Some(_) {return .Some("it has a second layer")}
+    if f.stretched_map is .Some(_) || f.compressed_map is .Some(_) {return .Some("it has wrinkles")}
+    .None
+}
+
+priv fn bake_selected(set:MeshSet,args:std.json.Value,mut notices:Vec<str>)->Vec<u64> fails {pe_plugin.PluginError} {
+    let asked=args.get_view("slots") is .Some(_)
+    let known=Vec.new<str>()
+    for p in set.pieces {if !known.contains(p.material_name) {known.push(p.material_name.clone())}}
+    let names=Vec.new<str>()
+    if args.get_view("slots") is .Some(v) {
+        let .List{items}=v else {fail pe_plugin.refused("unknown_material","slots is a list of material names.","{}")}
+        for k in 0..items.len() {
+            let name=if items[k] is .Str{value} {value.clone()} else {""}
+            if !known.contains(name) {fail pe_plugin.refused("unknown_material","The cheap model has no material `$name`.","{\"known\":${std.json.encode(known)}}")}
+            names.push(move name)
+        }
+    }
+    let selected=Vec.new<u64>()
+    for i in 0..set.pieces.len() {
+        let name=set.pieces[i].material_name
+        if asked && !names.contains(name) {continue}
+        if bake_bound(set.pieces[i]) is .Some(why) {
+            let message="`$name` cannot have baked maps because $why."
+            if asked {fail pe_plugin.refused("cannot_bake",message,"{}")}
+            if !notices.contains(message) {notices.push(move message)}
+        } else {selected.push(i)}
+    }
+    if selected.is_empty() {fail pe_plugin.refused("cannot_bake","No selected materials can take a bake.","{}")}
+    selected
+}
+
+priv fn bake_groups(set:MeshSet,chosen:Vec<u64>,uv:Option<str>)->(bool,Vec<Vec<u64>>) fails {pe_plugin.PluginError} {
+    if uv==.Some("new") {return (true,[chosen.clone()])}
+    if uv is .Some(s) && s!="keep" {fail pe_plugin.refused("bake_uvs","uv accepts keep or new.","{}")}
+    if bake_room(set,chosen) {return (false,[chosen.clone()])}
+    let names=Vec.new<str>()
+    for i in chosen {
+        let name=set.pieces[i].material_name
+        if !names.contains(name) {names.push(name.clone())}
+    }
+    names.sort()
+    let groups=Vec.new<Vec<u64>>()
+    let good=names.len()<=4
+    for name in names {
+        let group=[i for i in chosen if set.pieces[i].material_name==name]
+        if !bake_room(set,group) {good=false}
+        groups.push(move group)
+    }
+    if uv==.Some("keep") {
+        let present=for i in chosen {if !set.pieces[i].uvs.is_empty() {break true}} else {false}
+        if !present {fail pe_plugin.refused("bake_uvs","The cheap model has no texture coordinates to keep.","{}")}
+    }
+    if good || uv==.Some("keep") {return (false,move groups)}
+    (true,[chosen.clone()])
+}

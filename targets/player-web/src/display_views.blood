@@ -1,0 +1,101 @@
+/// Decode explicit display cameras independently of the simulation camera.
+/// Tracking poses remain in reference space until the current game camera
+/// has been interpolated for this display.
+namespace pe_player_web
+
+struct DisplayViews {
+    cameras: Vec<pe_render.SeatLens> = []
+    eyes: Vec<pe_render.StereoEye> = []
+}
+
+priv fn check_view_frustum(f: [f32; 4]) -> Result<(), str> {
+    if !(f[1u64] - f[0u64] >= 0.02f32 && f[3u64] - f[2u64] >= 0.02f32
+        && f[0u64] > -12.0f32 && f[1u64] < 12.0f32 && f[2u64] > -12.0f32 && f[3u64] < 12.0f32) {
+        return .Err("view tangents are left, right, bottom, top with left<right and bottom<top")
+    }
+    .Ok(())
+}
+
+priv fn web_eye(row: std.json.Value, i: u64) -> Result<pe_render.StereoEye, str> {
+    let issues = Vec.new<world.Issue>()
+    let .Some(f) = world.Fields.of(row.clone(), "stereo[${i}]", mut issues) else { return .Err("an eye needs an object") }
+    f.needs(["position", "orientation", "tangents", "rect"])
+    let position = f.triple("position", [0.0f32; 3])
+    let q = pe_math.Quat.from_array(f.quad("orientation", [0.0f32; 4]))
+    let tangents = f.quad("tangents", [0.0f32; 4])
+    let rect = f.quad("rect", [0.0f32; 4])
+    let floor_offset = f.number("floorOffset", 0.0f32)
+    f.end([], mut issues)
+    if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+    if !(std.f32.abs(floor_offset) <= 10.0f32) { return .Err("an eye floorOffset must be finite within ±10 m") }
+    if !(std.f32.abs(q.length_squared() - 1.0f32) < 0.001f32) { return .Err("an eye needs a unit orientation") }
+    for value in position {
+        if !(std.f32.abs(value) < 1000.0f32) { return .Err("an eye needs a finite position within 1 km") }
+    }
+    check_view_frustum(tangents)?
+    .Ok(pe_render.StereoEye { position: pe_math.Vec3.from_array(position), orientation: q, tangents, rect, floor_offset })
+}
+
+priv fn web_view(row: std.json.Value, i: u64, base: pe_render.Lens) -> Result<pe_render.SeatLens, str> {
+    let issues = Vec.new<world.Issue>()
+    let .Some(f) = world.Fields.of(row.clone(), "views[${i}]", mut issues) else { return .Err("a view needs an object") }
+    let l = base
+    l.orientation = .None
+    l.up = .None
+    l.look_preview = .None
+    l.eye = pe_math.Vec3.from_array(f.triple("eye", [0.0f32, 52.0f32, 59.0f32]))
+    l.target = pe_math.Vec3.from_array(f.triple("target", [0.0f32; 3]))
+    l.fov = f.number("fov", 49.0f32)
+    l.roll = f.number("roll", 0.0f32)
+    let rect = f.quad("rect", [0.0f32, 0.0f32, 1.0f32, 1.0f32])
+    let cut = f.flag("cut", false)
+    l.near = f.maybe_number("nearMeters") ?? base.near
+    l.far = f.maybe_number("farMeters") ?? base.far
+    l.viewmodel_fov = f.maybe_number("viewmodelFov")
+    l.viewmodel_near = f.maybe_number("viewmodelNearMeters")
+    l.viewmodel = f.maybe_flag("viewmodel")
+    l.tangents = f.maybe_quad("tangents")
+    let orientation = f.maybe_quad("orientation")
+    f.end([], mut issues)
+    if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+    let settings = world.SeatView {
+        lens: world.Lens.default(), near: .Some(l.near), far: .Some(l.far)
+        viewmodel_fov: l.viewmodel_fov, viewmodel_near: l.viewmodel_near
+    }
+    settings.validate()?
+    if orientation is .Some(raw) {
+        let q = pe_math.Quat.from_array(raw)
+        if !(std.f32.abs(q.length_squared() - 1.0f32) < 0.001f32) { return .Err("a view orientation is a unit quaternion") }
+        l.orientation = .Some(q)
+    }
+    if l.tangents is .Some(sides) {
+        check_view_frustum(sides)?
+        l.fov = (std.f32.atan(sides[3u64]) - std.f32.atan(sides[2u64])) * (180.0f32 / std.f32.PI)
+    }
+    .Ok(pe_render.SeatLens { lens: l, rect, cut })
+}
+
+fn DisplayViews.parse(root: std.json.Value, base: pe_render.Lens) -> Result<DisplayViews, str> {
+    let result = DisplayViews {}
+    if root.get_view("views") is .Some(v) && !(v is .Null) {
+        let .List { items } = v else { return .Err("views requires a list") }
+        if items.len() > pe_render.MAX_VIEWS { return .Err("at most 16 views") }
+        for i in 0u64..items.len() { result.cameras.push(web_view(items[i], i, base)?) }
+    }
+    if root.get_view("stereo") is .Some(v) && !(v is .Null) {
+        let .List { items } = v else { return .Err("stereo requires a list") }
+        if items.len() > 0u64 && !result.cameras.is_empty() { return .Err("stereo replaces views and needs a live presentation") }
+        if items.len() > pe_render.MAX_VIEWS { return .Err("at most 16 eyes") }
+        for i in 0u64..items.len() { result.eyes.push(web_eye(items[i], i)?) }
+    }
+    .Ok(move result)
+}
+
+fn DisplayViews.place(mut v: DisplayViews, base: pe_render.Lens, eye: pe_math.Vec3, target: pe_math.Vec3) -> Result<(), str> {
+    if v.eyes.is_empty() { return .Ok(()) }
+    let .Some(placed) = pe_render.place_stereo_eyes(v.eyes.view_of(), eye, target, base.near, base.far) else {
+        return .Err("invalid stereo tracking pose")
+    }
+    for lens in placed { v.cameras.push(pe_render.SeatLens.tracked(base, lens)) }
+    .Ok(())
+}

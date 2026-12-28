@@ -1,0 +1,60 @@
+/// Native fixture from pe_navigation::walk::Agents::travel and
+/// world::Physics::apply(MoveAndSlide), step at 60 Hz. Hash one line of
+/// serde_json::to_string(agents) per tick including the final newline.
+/// Covers the exact ORCA steering, controller, A* frontier and retry state.
+namespace world
+
+priv fn compare_walk_trace(ways: str, budget: Option<u64>, expected: str) needs { std.test.Asserts } {
+    let ready = read_walks(r#"{"form":"flat"}"#, ways)
+    assert ready.issues.is_empty()
+    let .Ok(run) = Run.start(ready.project, "", StillModule.new(), 1u32) else { assert false; return }
+    let .Some(mesh) = run.walk.mesh() else { assert false; return }
+    let goals = pe_codec.SortedMap.new<pe_walk.Goal>()
+    for w in walks_goals() {
+        let g = pe_walk.Goal.to_point(w.to)
+        g.speed = w.speed
+        g.priority = w.priority
+        g.budget = budget
+        let _ = goals.insert(w.actor.clone(), move g)
+    }
+    let agents = pe_walk.NavAgents.new()
+    let ground = run.state.play.terrain.clone_terrain()
+    let field = pe_walk.NavWaterSource.from_terrain(ground, -2.0f32)
+    let stream = pe_codec.Blake3Hasher.new()
+    for t in 1u32..301u32 {
+        let .Ok(moves) = try agents.travel(mesh, ground, run.state.play.physics, t, goals, pe_walk.LevelFrame.empty(), field) else {
+            assert false
+            return
+        }
+        assert moves.len() == goals.len()
+        for i in 0u64..moves.len() {
+            if moves.key_at(i) is .Some(k) && moves.val_at_view(i) is .Some(m) {
+                let req = CharacterMove.default()
+                req.displacement = m.displacement
+                req.step_height = m.step_height
+                req.snap_distance = m.snap_distance
+                req.max_slope_degrees = m.max_slope_degrees
+                req.carry = m.carry
+                assert run.state.play.physics.apply(k, .MoveAndSlide { request: req }) is .Ok(_)
+            }
+        }
+        assert run.state.play.physics.step_at(ground, -2.0f32, t) is .Ok(_)
+        let b = JsonBuf.with_capacity(2048u64)
+        append_walk_state(mut b, agents)
+        b.push_byte(10u8)
+        stream.update_str(b.into_str())
+    }
+    std.test.assert_eq("300 full agent snapshots", stream.finish_hex(), expected)
+}
+
+test "navigation follows two capsules around a pier for 300 ticks" {
+    compare_walk_trace(r#"{"bounds":[-6,-4,6,4],"cell":0.5}"#, .None, "1e52288ae43afc71643b2829efb0bf74c3f7a89b756faba13c4ebf3cd8e6960e")
+}
+
+test "navigation advance shares seven expansions between both walkers" {
+    compare_walk_trace(r#"{"bounds":[-6,-4,6,4],"cell":0.5,"expansionsPerTick":7}"#, .None, "d84ab3caca7683b0b8af06af9fe5ddb1e07b7022c79e5ed6e4f6d9caabf0f9e8")
+}
+
+test "navigation exhausted two-expansion personal allowances retry exactly" {
+    compare_walk_trace(r#"{"bounds":[-6,-4,6,4],"cell":0.5}"#, .Some(2u64), "181d54b103d6e65f71e34a92ca97866bf47c6d2273ec0b5086591bcf0e7e3657")
+}

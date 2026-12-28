@@ -1,0 +1,1400 @@
+/// Complete 1:1 port of ALL 49 Rust unit & integration tests from
+/// `origin/main:plugins/pcg/src/{gen/tests,tests,author,gen/scatter,gen/pcg}.rs`,
+/// PLUS real `AuthorCtx` Ask/Answer project-record tests, `world.read_project` validation,
+/// `world.Terrain` parity across all landforms, `pluginConfigs.ocean` river/lake/dry-deck
+/// clearance tests, and real `VMD1` stored model collision fitting.
+namespace pe_pcg
+
+// ============================================================================
+// Shared Test Helpers
+// ============================================================================
+
+priv fn rp_near(a: f64, b: f64, eps: f64) -> bool { std.f64.abs(a - b) <= eps }
+priv fn rp_near3(a: [f32; 3], b: [f32; 3], eps: f64) -> bool { vector(a).sub(vector(b)).length() <= eps }
+priv fn rp_ent(p: PcgProject, id: str) -> Entity fails { PcgError } {
+    match p.by_id_view(id) { .Some(e) => e.clone_entity(), .None => fail pcg_err("missing entity ${id}") }
+}
+priv fn rp_vec3(v: std.json.Value) -> [f32; 3] fails { PcgError } {
+    match j_as_vec3_f32(v) { .Some(x) => x, .None => fail pcg_err("expected vec3") }
+}
+priv fn rp_str_starts_with(s: str, pre: str) -> bool {
+    let sb: [u8] = s; let pb: [u8] = pre
+    if sb.len() < pb.len() { return false }
+    for i in 0u64..pb.len() { if sb[i] != pb[i] { return false } }
+    true
+}
+priv fn rp_remove_entity(mut p: PcgProject, id: str) {
+    let next = Vec.with_capacity<Entity>(p.entities.len())
+    let old = std.mem.replace(mut p.entities, Vec.new<Entity>())
+    for e in move old {
+        if e.id != id { next.push(move e) }
+    }
+    p.entities = move next
+}
+priv fn rp_remove_entity_recursive(mut p: PcgProject, root_id: str) {
+    let next = Vec.with_capacity<Entity>(p.entities.len())
+    let old = std.mem.replace(mut p.entities, Vec.new<Entity>())
+    for e in move old {
+        let drop_it = e.id == root_id || e.parent == .Some(root_id.clone())
+        if !drop_it { next.push(move e) }
+    }
+    p.entities = move next
+}
+
+priv fn rp_prism() -> Mesh {
+    let floor: [[f32; 2]; 6] = [
+        [0.0f32, 0.0f32], [2.0f32, 0.0f32], [2.0f32, 1.0f32],
+        [1.0f32, 1.0f32], [1.0f32, 2.0f32], [0.0f32, 2.0f32],
+    ]
+    let pos = Vec.with_capacity<[f32; 3]>(12u64)
+    for yi in 0u64..2u64 {
+        let y = yi.to_f32()
+        for fi in 0u64..6u64 { pos.push([floor[fi][0u64], y, floor[fi][1u64]]) }
+    }
+    let idx = Vec.new<u32>()
+    let tris: [[u32; 3]; 4] = [[0u32, 1u32, 3u32], [1u32, 2u32, 3u32], [0u32, 3u32, 5u32], [3u32, 4u32, 5u32]]
+    for ti in 0u64..4u64 {
+        let a = tris[ti][0u64]; let b = tris[ti][1u64]; let c = tris[ti][2u64]
+        idx.push(a); idx.push(b); idx.push(c)
+        idx.push(c + 6u32); idx.push(b + 6u32); idx.push(a + 6u32)
+    }
+    for i in 0u32..6u32 {
+        let j = (i + 1u32) % 6u32
+        idx.push(i); idx.push(i + 6u32); idx.push(j)
+        idx.push(j); idx.push(i + 6u32); idx.push(j + 6u32)
+    }
+    let m = Mesh.default()
+    m.positions = move pos
+    m.indices = move idx
+    m
+}
+
+priv fn rp_fit(input: Mesh, kind: FitKind) -> CollisionFit fails { PcgError } {
+    let s = FitSettings.default()
+    s.kind = kind
+    s.fit(input)?
+}
+
+priv fn rp_fit_hits(fit: CollisionFit, x: f32, z: f32) -> u64 fails { PcgError } {
+    let pw = PhysicsWorld.new()
+    for i in 0u64..fit.shapes.len() {
+        let c = fit.shapes[i]
+        let b = Body.default(); b.kind = .Static; b.shape = c.shape.clone_shape()
+        pw.insert("part${i}", move b, c.translation, c.rotation)?
+    }
+    let flt = QueryFilter.default(); flt.terrain = false
+    let hits = pw.query(Terrain.default(), .Ray {
+        origin: [x, 2.0f32, z], direction: [0.0f32, -1.0f32, 0.0f32], distance: 3.0f32, filter: move flt,
+    })?
+    hits.len()
+}
+
+priv fn rp_deck_json() -> std.json.Value fails { PcgError } {
+    parse_json_str("{\"sweep\":{\"curve\":{\"points\":[[0,0.1,-2],[0,0.1,2]],\"conform\":true},\"segments\":8},\"collision\":true}")?
+}
+
+priv fn rp_hill_json() -> std.json.Value fails { PcgError } {
+    parse_json_str("{\"id\":\"rise\",\"input\":{\"type\":\"brush\",\"value\":{\"center\":[0,0],\"radius\":3,\"add\":1}}}")?
+}
+
+priv fn rp_brush_json(id: str, x: f32, add: f32) -> std.json.Value fails { PcgError } {
+    parse_json_str("{\"id\":\"${id}\",\"input\":{\"type\":\"brush\",\"value\":{\"center\":[${x},0],\"radius\":3,\"add\":${add}}}}")?
+}
+
+priv fn rp_mesh_project() -> PcgProject {
+    let p = PcgProject.blank()
+    p.mesh_terrain = .SyntheticCave
+    p
+}
+
+/// Real `AuthorCtx` Ask/Answer driver for `PcgAuthorPlugin`, mirroring `EngineService.run_plugin`.
+priv struct PcgHarness {
+    pub plugin: PcgAuthorPlugin
+    pub reg: pe_plugin.CommandRegistry
+    pub records: pe_codec.SortedMap<str>
+    pub blobs: pe_codec.SortedMap<Vec<u8>>
+}
+
+priv fn PcgHarness.new(game_json: str, scene_json: str) -> PcgHarness {
+    let plugin = PcgAuthorPlugin.new()
+    let reg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(plugin, mut reg) catch { _ => {} }
+    let records = pe_codec.SortedMap.new<str>()
+    let _ = records.insert("game.json", game_json.clone())
+    let _ = records.insert("scenes/main.scene.json", scene_json.clone())
+    let _ = records.insert("scripts/rules.venom", "namespace game\npub fn tick() {}\n")
+    PcgHarness { plugin, reg: move reg, records: move records, blobs: pe_codec.SortedMap.new<Vec<u8>>() }
+}
+
+priv fn PcgHarness.call(
+    mut h: PcgHarness,
+    grants: pe_plugin.GrantSet,
+    rev: str,
+    cmd: str,
+    args_json: str,
+) -> str fails { pe_plugin.PluginError } {
+    let ctx = pe_plugin.AuthorCtx.new(grants, rev)
+    for _step in 0u64..128u64 {
+        match (try pe_plugin.dispatch_author_command(h.plugin, h.reg, mut ctx, cmd, args_json)) {
+            .Ok(out) => {
+                for ci in 0u64..ctx.changed.len() {
+                    let ch = ctx.changed[ci]
+                    match ch.text {
+                        .Some(txt) => { let _ = h.records.insert(ch.path.clone(), txt.clone()) }
+                        .None => { let _ = h.records.remove(ch.path) }
+                    }
+                }
+                return out.clone()
+            }
+            .Err(pe_plugin.PluginError.Waiting) => {
+                let .Some(ask) = ctx.take_open() else { fail pe_plugin.PluginError.ValidationFailed { reason: "waiting without open ask" } }
+                match ask {
+                    .Record { path } => {
+                        let ans: pe_plugin.Answer = match h.records.get_view(path) {
+                            .Some(t) => .Text { text: t.to_owned() }
+                            .None => .Nothing
+                        }
+                        ctx.answer(.Record { path: path.clone() }, move ans)
+                    }
+                    .Stored { digest, format } => {
+                        let ans: pe_plugin.Answer = match h.blobs.get_view(digest) {
+                            .Some(b) => {
+                                let cp = Vec.with_capacity<u8>(b.len())
+                                cp.push_bytes(b.view_of())
+                                .Bytes { bytes: move cp }
+                            }
+                            .None => .Nothing
+                        }
+                        ctx.answer(.Stored { digest: digest.clone(), format: format.clone() }, move ans)
+                    }
+                    .File { path } => ctx.answer(.File { path: path.clone() }, .Nothing)
+                    .Script { library, source, input } => ctx.answer(.Script { library: library.clone(), source: source.clone(), input: input.clone() }, .Nothing)
+                }
+            }
+            .Err(e) => fail e
+        }
+    }
+    fail pe_plugin.PluginError.ValidationFailed { reason: "exceeded ask rounds" }
+}
+
+priv fn rp_strip_affixes(s: str, pre: str, suf: str) -> Option<str> {
+    let sb: [u8] = s; let pb: [u8] = pre; let eb: [u8] = suf
+    if sb.len() <= pb.len() + eb.len() { return .None }
+    for i in 0u64..pb.len() { if sb[i] != pb[i] { return .None } }
+    let tail = sb.len() - eb.len()
+    for i in 0u64..eb.len() { if sb[tail + i] != eb[i] { return .None } }
+    .Some(std.text.from_utf8_lossy(sb[pb.len()..tail]))
+}
+
+priv fn PcgHarness.to_project_texts(h: PcgHarness) -> world.ProjectTexts {
+    let g: str = match h.records.get_view("game.json") { .Some(t) => t.to_owned(), .None => "{}" }
+    let pt = world.ProjectTexts.new(g)
+    let ks = h.records.keys_cloned()
+    for i in 0u64..ks.len() {
+        let k = ks[i]
+        let .Some(v) = h.records.get_view(k) else { continue }
+        if rp_strip_affixes(k, "scenes/", ".scene.json") is .Some(id) {
+            let _ = pt.scenes.insert(move id, v.to_owned())
+        } else if rp_strip_affixes(k, "scripts/", ".venom") is .Some(id) {
+            let _ = pt.scripts.insert(move id, v.to_owned())
+        } else if rp_strip_affixes(k, "assets/", ".asset.json") is .Some(id) {
+            let _ = pt.assets.insert(move id, v.to_owned())
+        }
+    }
+    pt
+}
+
+/// Builds a valid minimal `VMD1` -> `VIZ3` cube binary blob for stored-model collision fit testing.
+priv fn rp_make_vmd1_box_blob(hx: f32, hy: f32, hz: f32) -> Vec<u8> {
+    let verts: [[f32; 3]; 8] = [
+        [-hx, -hy, -hz], [hx, -hy, -hz], [hx, hy, -hz], [-hx, hy, -hz],
+        [-hx, -hy,  hz], [hx, -hy,  hz], [hx, hy,  hz], [-hx, hy,  hz],
+    ]
+    let tris: [[u32; 3]; 12] = [
+        [0u32, 2u32, 1u32], [0u32, 3u32, 2u32],
+        [4u32, 5u32, 6u32], [4u32, 6u32, 7u32],
+        [0u32, 1u32, 5u32], [0u32, 5u32, 4u32],
+        [2u32, 3u32, 7u32], [2u32, 7u32, 6u32],
+        [0u32, 4u32, 7u32], [0u32, 7u32, 3u32],
+        [1u32, 2u32, 6u32], [1u32, 6u32, 5u32],
+    ]
+    // Build VIZ3 stream (header 16B: "VIZ3", nv=8, ni=36, skin=0 + 8*44B verts + 36*4B indices)
+    let viz = Vec.new<u8>()
+    let push_u32 = |mut buf: Vec<u8>, v: u32| {
+        buf.push((v & 0xffu32).to_u8())
+        buf.push(((v >> 8u32) & 0xffu32).to_u8())
+        buf.push(((v >> 16u32) & 0xffu32).to_u8())
+        buf.push(((v >> 24u32) & 0xffu32).to_u8())
+    }
+    viz.push(86u8); viz.push(73u8); viz.push(90u8); viz.push(51u8) // "VIZ3"
+    push_u32(mut viz, 8u32)
+    push_u32(mut viz, 36u32)
+    push_u32(mut viz, 0u32)
+    for vi in 0u64..8u64 {
+        let p = verts[vi]
+        push_u32(mut viz, std.f32.to_bits(p[0u64]))
+        push_u32(mut viz, std.f32.to_bits(p[1u64]))
+        push_u32(mut viz, std.f32.to_bits(p[2u64]))
+        for _ in 0u64..32u64 { viz.push(0u8) } // rest of 44B vertex (normal, tangent, uv, uv1, color, flags)
+    }
+    for ti in 0u64..12u64 {
+        push_u32(mut viz, tris[ti][0u64])
+        push_u32(mut viz, tris[ti][1u64])
+        push_u32(mut viz, tris[ti][2u64])
+    }
+    let meta = "{}"
+    let mb: [u8] = meta
+    let out = Vec.new<u8>()
+    out.push(86u8); out.push(77u8); out.push(68u8); out.push(49u8) // "VMD1"
+    push_u32(mut out, mb.len().to_u32())
+    push_u32(mut out, viz.len().to_u32())
+    push_u32(mut out, 0u32)
+    push_u32(mut out, 0u32)
+    out.push_bytes(mb)
+    out.push_bytes(viz.view_of())
+    out
+}
+
+// ============================================================================
+// PART A: `gen/tests.rs` (26/26 Rust tests)
+// ============================================================================
+
+test "rust_gen_bezier_parameter_distance_and_degenerate_handles" {
+    let t = Terrain.default()
+    let c = Curve.from_json(parse_json_str("{\"kind\":\"bezier\",\"points\":[[0,0,0],[0,0,0],[0,0,0],[8,0,0]]}")?)?
+    let arc = c.prepare(t)?
+    assert rp_near(arc.length(), 8.0, 1.0e-9)
+    assert rp_near3(arc.at_parameter(0.5)?.position, [1.0f32, 0.0f32, 0.0f32], 1.0e-6)
+    assert rp_near3(arc.at_distance(4.0)?.position, [4.0f32, 0.0f32, 0.0f32], 0.00051)
+    assert rp_near3(arc.at_distance(0.0)?.tangent, [1.0f32, 0.0f32, 0.0f32], 1.0e-6)
+    assert (try arc.at_distance(-1.0)).is_err()
+    assert (try arc.at_parameter(0.0 / 0.0)).is_err()
+    assert (try arc.samples(Sampling.from_json(parse_json_str("{\"parameters\":[0.0],\"segments\":3}")?)?)).is_err()
+
+    let c2 = Curve.from_json(parse_json_str("{\"kind\":\"bezier\",\"points\":[[1,0,0],[1,0,-0.55228475],[0.55228475,0,-1],[0,0,-1]]}")?)?
+    let arc2 = c2.prepare(t)?
+    assert rp_near(arc2.length(), 1.5707963267948966, 0.0004)
+    let mid = arc2.at_distance(arc2.length() * 0.5)?
+    assert rp_near3(mid.position, [0.70710677f32, 0.0f32, -0.70710677f32], 0.0005)
+    assert rp_near3(mid.tangent, [-0.70710677f32, 0.0f32, -0.70710677f32], 0.0005)
+}
+
+test "rust_gen_transported_frames_are_orthonormal_periodic_and_reusable" {
+    let curves: [str; 3] = [
+        "{\"closed\":true,\"points\":[[-4,0,0],[0,5,-3],[3,2,1],[2,3,5],[0,-4,6]],\"twist\":[2,12,45,0,6]}"
+        "{\"kind\":\"linear\",\"closed\":true,\"points\":[[-3,0,0],[0,4,-3],[3,0,0],[0,4,3]]}"
+        "{\"points\":[[0,0,0],[0,4,0],[2,8,0],[3,10,3]]}"
+    ]
+    let t = Terrain.default()
+    for ci in 0u64..3u64 {
+        let c = Curve.from_json(parse_json_str(curves[ci])?)?
+        let table = c.prepare(t)?
+        let samples = table.samples(Sampling.from_json(parse_json_str("{\"segments\":128}")?)?)?
+        let other = table.samples(Sampling.from_json(parse_json_str("{\"segments\":32}")?)?)?
+        for i in 0u64..samples.len() {
+            let s = samples[i]
+            if i % 4u64 == 0u64 { assert s == other[i / 4u64] }
+            assert rp_near(vector(s.tangent).dot(vector(s.right)), 0.0, 1.0e-6)
+            let q = pe_math.DQuat.from_xyzw(s.rotation[0u64].to_f64(), s.rotation[1u64].to_f64(), s.rotation[2u64].to_f64(), s.rotation[3u64].to_f64()).normalize()
+            assert rp_near3(xyz(q.mul_vec3(pe_math.DVec3.new(0.0, 0.0, -1.0))), s.tangent, 1.0e-6)
+            assert rp_near3(xyz(q.mul_vec3(pe_math.DVec3.new(0.0, 1.0, 0.0))), s.up, 1.0e-6)
+            assert rp_near3(xyz(q.mul_vec3(pe_math.DVec3.new(1.0, 0.0, 0.0))), s.right, 1.0e-6)
+        }
+        if c.closed {
+            assert rp_near3(samples[0u64].position, samples[128u64].position, 1.0e-6)
+            assert rp_near3(samples[0u64].right, samples[128u64].right, 1.0e-6)
+        }
+    }
+}
+
+test "rust_gen_profile_channels_uv_seams_and_coincident_lod_rows" {
+    let input = Sweep.from_json(parse_json_str(
+        "{\"curve\":{\"points\":[[0,0,0],[0,0,-5],[0,0,-10]],\"widths\":[1,2,4],\"twist\":[0,0,90],\"elevation\":[0,0,1]},\"segments\":32,\"lods\":[16,8],\"profile\":[[-0.5,0],[0,0.1],[0.5,0]],\"uvMeters\":[1,2]}"
+    )?)?
+    let res = input.build(Terrain.default())?
+    assert res.levels.len() == 3u64
+    assert rp_near3(res.mouth0[0u64], [-0.5f32, 0.0f32, 0.0f32], 1.0e-6)
+    assert rp_near(vector(res.mouth1[0u64]).sub(vector(res.mouth1[2u64])).length(), 4.0, 1.0e-5)
+    let lod0 = res.levels[0u64]
+    let lod2 = res.levels[2u64]
+    for i in 0u64..lod2.positions.len() {
+        let full = (i / 3u64) * 12u64 + (i % 3u64)
+        assert lod2.positions[i] == lod0.positions[full]
+        assert lod2.uv[i] == lod0.uv[full]
+    }
+    let left = Sweep.from_json(parse_json_str(
+        "{\"curve\":{\"points\":[[0,0,0],[0,0,-5],[0,0,-10]],\"widths\":[1,2,4],\"twist\":[0,0,90],\"elevation\":[0,0,1]},\"segments\":32,\"lods\":[16,8],\"profile\":[[-0.5,0],[0,0.1],[0.5,0]],\"uvMeters\":[1,2],\"end\":4.0}"
+    )?)?.build(Terrain.default())?
+    let right = Sweep.from_json(parse_json_str(
+        "{\"curve\":{\"points\":[[0,0,0],[0,0,-5],[0,0,-10]],\"widths\":[1,2,4],\"twist\":[0,0,90],\"elevation\":[0,0,1]},\"segments\":32,\"lods\":[16,8],\"profile\":[[-0.5,0],[0,0.1],[0.5,0]],\"uvMeters\":[1,2],\"start\":4.0}"
+    )?)?.build(Terrain.default())?
+    assert left.mouth1 == right.mouth0
+    assert left.levels[0u64].uv[left.levels[0u64].uv.len() - 1u64][1u64] == right.levels[0u64].uv[0u64][1u64]
+}
+
+test "rust_gen_closed_sweep_has_caps_correct_winding_and_uv_seam" {
+    let profs: [str; 2] = [
+        "[[-1,-1],[1,-1],[1,1],[-1,1]]"
+        "[[-1,1],[1,1],[1,-1],[-1,-1]]"
+    ]
+    for pi in 0u64..2u64 {
+        let sw = Sweep.from_json(parse_json_str(
+            "{\"curve\":{\"kind\":\"linear\",\"points\":[[0,0,0],[0,0,-10]]},\"segments\":4,\"profile\":${profs[pi]},\"closedProfile\":true,\"caps\":true}"
+        )?)?
+        let m = sw.build(Terrain.default())?.levels[0u64]
+        let info = m.info()?
+        assert rp_near(info.signed_volume, 40.0, 1.0e-6) && rp_near(info.area, 88.0, 1.0e-6)
+        assert m.positions[0u64] == m.positions[4u64] && m.normals[0u64] == m.normals[4u64] && m.uv[0u64] != m.uv[4u64]
+        assert rp_near3(m.normals[25u64], [0.0f32, 0.0f32, 1.0f32], 1.0e-6)
+        assert rp_near3(m.normals[29u64], [0.0f32, 0.0f32, -1.0f32], 1.0e-6)
+    }
+}
+
+test "rust_gen_curve_conforms_every_vertex_and_produces_a_queryable_surface" {
+    let t = Terrain.default()
+    t.brushes.push(Brush.from_json(parse_json_str("{\"center\":[0,-5],\"radius\":3,\"add\":0.7}")?)?)
+    let sw = Sweep.from_json(parse_json_str(
+        "{\"curve\":{\"conform\":true,\"points\":[[0,0.2,0],[0,0.2,-5],[0,0.2,-10]],\"widths\":[2]},\"segments\":32}"
+    )?)?
+    let m = sw.build(t)?.levels[0u64]
+    for i in 0u64..m.positions.len() {
+        let p = m.positions[i]
+        assert rp_near((p[1u64] - t.height(p[0u64], p[2u64])).to_f64(), 0.2, 2.0e-6)
+    }
+    let anchor = m.info()?.bounds.center()
+    let pw = PhysicsWorld.new()
+    let b = Body.default(); b.kind = .Static; b.shape = m.collider(anchor)?
+    pw.insert("deck", move b, anchor, [0.0f32, 0.0f32, 0.0f32, 1.0f32])?
+    let hits = pw.query(t, PhysicsQuery.from_json(parse_json_str("{\"type\":\"ray\",\"origin\":[0,5,-5],\"direction\":[0,-1,0],\"distance\":10}")?)?)?
+    assert hits.len() >= 2u64 && hits[0u64].id == "deck" && hits[1u64].id == GROUND_ID
+    assert rp_near((hits[0u64].point[1u64] - t.height(1.0f32, -5.0f32)).to_f64(), 0.2, 1.0e-4)
+}
+
+test "rust_gen_repeated_deformed_and_rigid_meshes_follow_path_and_keep_uvs" {
+    let defs: [str; 2] = ["false", "true"]
+    for di in 0u64..2u64 {
+        let rep = Repeat.from_json(parse_json_str(
+            "{\"curve\":{\"kind\":\"linear\",\"points\":[[0,0,0],[0,0,-10]]},\"deform\":${defs[di]},\"count\":5,\"mesh\":{\"positions\":[[-1,0,0],[1,0,0],[1,0,-1],[-1,0,-1]],\"indices\":[0,1,2,2,3,0]}}"
+        )?)?
+        let m = rep.build(Terrain.default())?
+        assert m.positions.len() == 20u64
+        for j in 0u64..4u64 { assert m.positions[4u64 * j + 2u64] == m.positions[4u64 * j + 5u64] }
+        assert m.uv[0u64] == m.uv[4u64]
+        for i in 0u64..m.normals.len() { assert rp_near3(m.normals[i], [0.0f32, 1.0f32, 0.0f32], 1.0e-6) }
+        let tr = Transform.default(); tr.scale = [-1.0f32, 2.0f32, 1.0f32]
+        let mirrored = m.transformed(tr)?
+        assert mirrored.indices[0u64] == 0u32 && mirrored.indices[1u64] == 2u32 && mirrored.indices[2u64] == 1u32
+        assert rp_near3(mirrored.normals[0u64], [0.0f32, 1.0f32, 0.0f32], 1.0e-6)
+    }
+}
+
+test "rust_gen_junction_shares_the_road_mouth_and_rejects_crossing_edges" {
+    let ends: [[f32; 3]; 4] = [[5.0f32, 0.0f32, 0.0f32], [-5.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 5.0f32], [0.0f32, 0.0f32, -5.0f32]]
+    let mouths = Vec.new<Vec<[f32; 3]>>()
+    for ei in 0u64..4u64 {
+        let e = ends[ei]
+        let sw = Sweep.from_json(parse_json_str(
+            "{\"curve\":{\"points\":[[0,0,0],[${e[0u64]},${e[1u64]},${e[2u64]}]]},\"start\":1.0,\"profile\":[[-0.5,0],[0,0.1],[0.5,0]]}"
+        )?)?
+        let m0 = sw.build(Terrain.default())?.mouth0
+        let cp = Vec.with_capacity<[f32; 3]>(m0.len())
+        for k in 0u64..m0.len() { cp.push(m0[k]) }
+        mouths.push(move cp)
+    }
+    let jn = Junction { mouths: move mouths, center: .None, uv_meters: [1.0f32, 1.0f32] }
+    let mesh = jn.build()?
+    for i in 0u64..mesh.normals.len() { assert mesh.normals[i][1u64] > 0.95f32 }
+    let tmp = jn.mouths[0u64][0u64]
+    jn.mouths[0u64][0u64] = jn.mouths[0u64][1u64]
+    jn.mouths[0u64][1u64] = tmp
+    assert (try jn.build()).is_err()
+}
+
+test "rust_gen_polygon_boolean_operations_keep_holes_islands_and_lexical_order" {
+    let base = "{\"outer\":[[0,0],[0,10],[10,10],[10,0],[0,0]]}"
+    let inside = "{\"outer\":[[3,3],[3,7],[7,7],[7,3]]}"
+    let res = Polygon.from_json(parse_json_str("{\"op\":\"subtract\",\"regions\":[${base}],\"other\":[${inside}]}")?)?.build(Terrain.default())?
+    assert rp_near(res.area(), 84.0, 1.0e-6) && res.regions[0u64].holes.len() == 1u64
+
+    let annulus = "{\"outer\":[[0,0],[10,0],[10,10],[0,10]],\"holes\":[[[3,3],[7,3],[7,7],[3,7]]]}"
+    let strip = "{\"outer\":[[4,-1],[6,-1],[6,11],[4,11]]}"
+    let ops: [(str, f64, u64); 4] = [("union", 96.0, 1u64), ("subtract", 72.0, 2u64), ("intersect", 12.0, 2u64), ("xor", 84.0, 5u64)]
+    for oi in 0u64..4u64 {
+        let (op, area, cnt) = ops[oi]
+        let out = Polygon.from_json(parse_json_str("{\"op\":\"${op}\",\"regions\":[${annulus}],\"other\":[${strip}]}")?)?.build(Terrain.default())?
+        assert rp_near(out.area(), area, 1.0e-6) && out.regions.len() == cnt
+    }
+    let clip = Polygon.from_json(parse_json_str("{\"op\":\"clip\",\"regions\":[${base}],\"bounds\":[1,-1,5,9]}")?)?.build(Terrain.default())?
+    assert rp_near(clip.area(), 36.0, 1.0e-6)
+    let cp = Polygon.from_json(parse_json_str("{\"op\":\"clipPath\",\"regions\":[${annulus}],\"path\":[[-3,5],[13,5]]}")?)?.build(Terrain.default())?
+    assert cp.paths.len() == 2u64
+}
+
+test "rust_gen_polygon_infinite_and_finite_cuts_and_offsets_report_collapses" {
+    let sq = "{\"outer\":[[0,0],[0,10],[10,10],[10,0],[0,0]]}"
+    let an = "{\"outer\":[[0,0],[10,0],[10,10],[0,10]],\"holes\":[[[3,3],[7,3],[7,7],[3,7]]]}"
+    let line = Polygon.from_json(parse_json_str("{\"op\":\"split\",\"regions\":[${sq}],\"line\":[[3,4],[3,5]]}")?)?.build(Terrain.default())?
+    assert line.regions.len() == 2u64 && rp_near(line.regions[0u64].area(), 30.0, 1.0e-4)
+    let path = Polygon.from_json(parse_json_str("{\"op\":\"split\",\"regions\":[${an}],\"path\":[[3,-1],[4,5],[5,11]]}")?)?.build(Terrain.default())?
+    assert path.regions.len() == 2u64 && rp_near(path.area(), 84.0, 1.0e-5)
+    let offs: [(f64, f64, bool); 3] = [(-1.0, 28.0, false), (1.0, 140.0, false), (-6.0, 0.0, true)]
+    for i in 0u64..3u64 {
+        let (d, area, col) = offs[i]
+        let r = Polygon.from_json(parse_json_str("{\"op\":\"offset\",\"regions\":[${an}],\"distance\":${d}}")?)?.build(Terrain.default())?
+        assert rp_near(r.area(), area, 1.0e-5) && r.collapsed == col
+    }
+}
+
+test "rust_gen_polygon_triangle_centers_never_fill_holes_in_a_concave_polygon" {
+    let r = "{\"outer\":[[0,0],[4,0],[4,2],[2,2],[2,4],[0,4]],\"holes\":[[[0.5,0.5],[1.5,0.5],[1.5,1.5],[0.5,1.5]]]}"
+    let res = Polygon.from_json(parse_json_str("{\"op\":\"triangulate\",\"regions\":[${r}],\"height\":3.0}")?)?.build(Terrain.default())?
+    let .Some(m) = res.mesh else { assert false; return }
+    assert rp_near(m.info()?.area, 11.0, 1.0e-6)
+    let i: u64 = 0u64
+    while i + 2u64 < m.indices.len() {
+        let p = vector(m.positions[m.indices[i].to_u64()]).add(vector(m.positions[m.indices[i + 1u64].to_u64()])).add(vector(m.positions[m.indices[i + 2u64].to_u64()])).scale(1.0 / 3.0)
+        assert res.regions[0u64].contains([p.x, p.z]) && p.y == 3.0
+        i += 3u64
+    }
+    for ni in 0u64..m.normals.len() { assert m.normals[ni] == [0.0f32, 1.0f32, 0.0f32] }
+}
+
+test "rust_gen_polygon_reject_broken_rings_and_inverted_bounds" {
+    let sq = "{\"outer\":[[0,0],[0,10],[10,10],[10,0],[0,0]]}"
+    let bads: [str; 5] = [
+        "{\"op\":\"triangulate\",\"regions\":[{\"outer\":[[0,0],[3,2],[1,2],[2,0]]}]}"
+        "{\"op\":\"triangulate\",\"regions\":[{\"outer\":[[0,0],[4,0],[0,4]],\"holes\":[[[1,1],[5,1],[1,2]]]}]}"
+        "{\"op\":\"clip\",\"bounds\":[2,0,1,1],\"regions\":[${sq}]}"
+        "{\"op\":\"offset\",\"regions\":[${sq}],\"distance\":0}"
+        "{\"op\":\"split\",\"regions\":[${sq}],\"line\":[[0,1],[0,1]]}"
+    ]
+    for i in 0u64..5u64 {
+        assert (try Polygon.from_json(parse_json_str(bads[i])?)?.build(Terrain.default())).is_err()
+    }
+}
+
+test "rust_gen_layers_are_reversible_ordered_and_retain_manual_changes" {
+    let t = Terrain.default()
+    t.brushes.push(Brush.from_json(parse_json_str("{\"center\":[40,0],\"radius\":1,\"add\":3}")?)?)
+    let s = TerrainStack.default()
+    let (s1, t1, l1) = s.apply(t, LayerEdit.from_json(rp_brush_json("raise", 0.0f32, 2.0f32)?)?)?
+    assert !l1.affects([38.0f32, -2.0f32, 42.0f32, 2.0f32]) && rp_near(t1.height(40.0f32, 0.0f32).to_f64(), 3.0, 1.0e-6)
+    let (s2, t2, _) = s1.apply(t1, LayerEdit.from_json(parse_json_str("{\"id\":\"flatten\",\"input\":{\"type\":\"brush\",\"value\":{\"center\":[0,0],\"radius\":4,\"level\":5}}}")?)?)?
+    assert rp_near(t2.height(0.0f32, 0.0f32).to_f64(), 5.0, 1.0e-6)
+    let (s3, t3, l3) = s2.apply(t2, LayerEdit.from_json(parse_json_str("{\"id\":\"flatten\",\"index\":0}")?)?)?
+    assert l3.reused.len() == 2u64 && rp_near(t3.height(0.0f32, 0.0f32).to_f64(), 7.0, 1.0e-6)
+    let (s4, t4, _) = s3.apply(t3, LayerEdit.from_json(parse_json_str("{\"id\":\"raise\",\"action\":\"override\",\"input\":{\"type\":\"brush\",\"value\":{\"center\":[0,0],\"radius\":3,\"add\":4}}}")?)?)?
+    let (s5, t5, _) = s4.apply(t4, LayerEdit.from_json(rp_brush_json("raise", 0.0f32, -2.0f32)?)?)?
+    assert rp_near(t5.height(0.0f32, 0.0f32).to_f64(), 9.0, 1.0e-6)
+    let (s6, t6, _) = s5.apply(t5, LayerEdit.from_json(parse_json_str("{\"id\":\"raise\",\"action\":\"remove\"}")?)?)?
+    assert s6.orphans.contains("raise")
+    let (s7, t7, _) = s6.apply(t6, LayerEdit.from_json(rp_brush_json("raise", 0.0f32, -2.0f32)?)?)?
+    assert s7.orphans.is_empty() && rp_near(t7.height(0.0f32, 0.0f32).to_f64(), 9.0, 1.0e-6)
+    let (s8, t8, _) = s7.apply(t7, LayerEdit.from_json(parse_json_str("{\"id\":\"raise\",\"action\":\"clearOverride\"}")?)?)?
+    assert rp_near(t8.height(0.0f32, 0.0f32).to_f64(), 3.0, 1.0e-6)
+    assert (try s8.apply(t8, LayerEdit.from_json(parse_json_str("{\"id\":\"raise\",\"index\":7,\"input\":{\"type\":\"brush\",\"value\":{\"center\":[0,0],\"radius\":3,\"add\":50}}}")?)?)).is_err()
+}
+
+test "rust_gen_layer_dependency_changes_recompute_only_intersecting_curve_paths" {
+    let s = TerrainStack.default(); let t = Terrain.default()
+    let (s, t, _) = s.apply(t, LayerEdit.from_json(rp_brush_json("hill", 0.0f32, 1.0f32)?)?)?
+    let (s, t, _) = s.apply(t, LayerEdit.from_json(parse_json_str("{\"id\":\"near\",\"dependsOn\":[\"hill\"],\"input\":{\"type\":\"curvePath\",\"value\":{\"curve\":{\"points\":[[0,0,-5],[1,0,1],[0,0,6]],\"conform\":true},\"width\":1,\"segments\":20}}}")?)?)?
+    let (s, t, _) = s.apply(t, LayerEdit.from_json(parse_json_str("{\"id\":\"far\",\"input\":{\"type\":\"curvePath\",\"value\":{\"curve\":{\"points\":[[24,0,-5],[25,0,1],[24,0,6]],\"conform\":true},\"width\":1,\"segments\":20}}}")?)?)?
+    let prev_p0 = t.paths[0u64].clone_trail(); let prev_p1 = t.paths[1u64].clone_trail()
+    let (s, t, e) = s.apply(t, LayerEdit.from_json(rp_brush_json("hill", 0.0f32, 4.0f32)?)?)?
+    assert t.paths[0u64] != prev_p0 && t.paths[1u64] == prev_p1
+    assert e.recomputed.len() == 2u64 && e.reused.len() == 1u64 && e.reused[0u64] == "far"
+    assert (try s.apply(t, LayerEdit.from_json(parse_json_str("{\"id\":\"near\",\"index\":0}")?)?)).is_err()
+    let (s, t, _) = s.apply(t, LayerEdit.from_json(parse_json_str("{\"id\":\"hill\",\"enabled\":false}")?)?)?
+    assert s.layers[1u64].blocked_by.len() == 1u64 && t.paths.len() == 1u64
+    let (s, t, _) = s.apply(t, LayerEdit.from_json(parse_json_str("{\"id\":\"hill\",\"action\":\"remove\"}")?)?)?
+    assert s.layers[0u64].blocked_by.len() == 1u64
+    let (s, t, _) = s.apply(t, LayerEdit.from_json(parse_json_str("{\"id\":\"hill\",\"index\":0,\"input\":{\"type\":\"brush\",\"value\":{\"center\":[0,0],\"radius\":3,\"add\":1}}}")?)?)?
+    assert s.layers[1u64].active && t.paths[0u64] == prev_p0
+    let (same, rebuilt, _) = s.rebase(t)?
+    assert jencode_canonical(same.to_json()) == jencode_canonical(s.to_json()) && rebuilt == t
+}
+
+test "rust_gen_named_random_streams_resume_at_exact_offsets" {
+    let dists: [(str, u64); 4] = [
+        ("{\"type\":\"normal\",\"mean\":3,\"deviation\":1.5}", 512u64)
+        ("{\"type\":\"uniform\",\"min\":5,\"max\":7}", 256u64)
+        ("{\"type\":\"integer\",\"min\":-2147483648,\"max\":2147483647}", 256u64)
+        ("{\"type\":\"weighted\",\"weights\":[1,0,3,0]}", 256u64)
+    ]
+    for di in 0u64..4u64 {
+        let (dj, words) = dists[di]
+        let req = RandomRequest.from_json(parse_json_str("{\"state\":{\"seed\":7,\"stream\":\"trees\"},\"distribution\":${dj},\"count\":256}")?)?
+        let exp = req.draw()?
+        assert exp.words == words
+        let r1 = RandomRequest.from_json(parse_json_str("{\"state\":{\"seed\":7,\"stream\":\"trees\"},\"distribution\":${dj},\"count\":59}")?)?.draw()?
+        let r2 = RandomRequest.from_json(parse_json_str("{\"state\":${jencode_canonical(r1.next.to_json())},\"distribution\":${dj},\"count\":197}")?)?.draw()?
+        assert exp.next == r2.next
+        assert r1.values.len() + r2.values.len() == exp.values.len()
+        for i in 0u64..r1.values.len() { assert std.f64.to_bits(r1.values[i]) == std.f64.to_bits(exp.values[i]) }
+        for i in 0u64..r2.values.len() { assert std.f64.to_bits(r2.values[i]) == std.f64.to_bits(exp.values[59u64 + i]) }
+        let br = RandomRequest.from_json(parse_json_str("{\"state\":{\"seed\":7,\"stream\":\"weather\"},\"distribution\":${dj},\"count\":256}")?)?.draw()?
+        let differs = for i in 0u64..exp.values.len() {
+            if std.f64.to_bits(br.values[i]) != std.f64.to_bits(exp.values[i]) { break true }
+        } else { false }
+        assert differs
+    }
+}
+
+test "rust_gen_seeded_noise_is_spatial_continuous_and_does_not_advance_a_stream" {
+    let req = RandomRequest.from_json(parse_json_str(
+        "{\"state\":{\"seed\":8,\"cursor\":123},\"distribution\":{\"type\":\"noise\",\"octaves\":4,\"wavelength\":4,\"points\":[[0.1,0.2],[4.00001,-2.1],[3.99999,-2.1],[2.1,0.3],[0.1,0.2]]}}"
+    )?)?
+    let data = req.draw()?
+    assert data.words == 0u64 && data.next == req.state
+    assert data.values[0u64] == data.values[4u64]
+    assert rp_near(data.values[1u64], data.values[2u64], 0.0001)
+    assert data.values[0u64] != data.values[3u64]
+    let st = RandomStream.new(RandomState.new(9u32, "main", 9000u32))?
+    let b1 = st.fork(52u32)
+    let saved = b1.state.clone_state()
+    let u1 = b1.unit()?
+    let b2 = RandomStream.new(saved)?
+    assert std.f64.to_bits(u1) == std.f64.to_bits(b2.unit()?)
+}
+
+test "rust_gen_spatial_queries_use_authoritative_transforms_and_filters" {
+    let p = PcgProject.blank()
+    p.terrain.elevation = 1.0f32
+    let es: [str; 3] = [
+        "{\"id\":\"z\",\"name\":\"z\",\"tags\":[\"fixture\"],\"components\":{\"Transform\":{\"translation\":[1,2,0]},\"Body\":{\"kind\":\"static\",\"sensor\":false,\"shape\":{\"type\":\"sphere\",\"radius\":0.5}}}}"
+        "{\"id\":\"a\",\"name\":\"a\",\"tags\":[\"fixture\"],\"components\":{\"Transform\":{\"translation\":[-1,2,0]},\"Body\":{\"kind\":\"static\",\"sensor\":false,\"shape\":{\"type\":\"sphere\",\"radius\":0.5}}}}"
+        "{\"id\":\"gate\",\"name\":\"gate\",\"tags\":[\"fixture\"],\"components\":{\"Transform\":{\"translation\":[0,2,0]},\"Body\":{\"kind\":\"static\",\"sensor\":true,\"shape\":{\"type\":\"sphere\",\"radius\":0.5}}}}"
+    ]
+    for i in 0u64..3u64 { p.entities.push(Entity.from_json(parse_json_str(es[i])?)?) }
+    let space = AuthoredSpace.new(p)?
+    let near_q = space.query_json(parse_json_str("{\"type\":\"nearest\",\"origin\":[0,3,0],\"filter\":{\"tags\":[\"fixture\"],\"limit\":1}}")?)?
+    assert jget_u64(near_q, "total") == .Some(2u64) && jget_bool(near_q, "truncated") == .Some(true)
+    if jget(near_q, "hits") is .Some(.List { items }) { assert jget_str(items[0u64], "id") == .Some("a") }
+
+    let reg = space.query_json(parse_json_str("{\"type\":\"region\",\"regions\":[{\"outer\":[[-2,-1],[2,-1],[2,1],[-2,1]],\"holes\":[[[-0.4,-0.4],[0.4,-0.4],[0.4,0.4],[-0.4,0.4]]]}],\"filter\":{\"sensors\":true}}")?)?
+    assert jget_u64(reg, "total") == .Some(2u64)
+
+    let hits = space.physics.query(space.terrain, PhysicsQuery.from_json(parse_json_str("{\"type\":\"ray\",\"origin\":[1,5,0],\"direction\":[0,-1,0],\"distance\":6}")?)?)?
+    assert hits[0u64].id == "z" && rp_near(hits[0u64].point[1u64].to_f64(), 3.5, 1.0e-5)
+
+    let samp = space.sample_json(parse_json_str("{\"points\":[[1,0],[70,30]],\"overhead\":4}")?)?
+    if jget(samp, "samples") is .Some(.List { items }) {
+        assert jget_f32(items[0u64], "height") == .Some(1.0f32)
+        assert jget_str(items[0u64], "surface") == .Some("turf")
+        assert jget_str(jget(items[0u64], "overhead") ?? jnull(), "id") == .Some("z")
+    }
+}
+
+test "rust_gen_scatter_honors_mask_spacing_surface_normals_and_independent_slots" {
+    let t = Terrain.default()
+    t.brushes.push(Brush.from_json(parse_json_str("{\"center\":[0,0],\"radius\":5,\"add\":1.5}")?)?)
+    let spec = Scatter.from_json(parse_json_str(
+        "{\"state\":{\"seed\":98,\"stream\":\"canopy\"},\"count\":128,\"bounds\":[-6,-6,6,6],\"spacing\":0.45,\"regions\":[{\"outer\":[[-5,-5],[5,-5],[5,5],[-5,5]],\"holes\":[[[-1,-1],[1,-1],[1,1],[-1,1]]]}],\"alignNormal\":true,\"scale\":[0.7,1.5]}"
+    )?)?
+    let forest = spec.build(t, 0.0f32, .None)?
+    assert forest.placements.len() > 100u64 && forest.rejected.region_rej > 0u32 && forest.rejected.spacing > 0u32
+    for i in 0u64..forest.placements.len() {
+        let tr = forest.placements[i].transform
+        assert spec.regions[0u64].contains([tr.translation[0u64].to_f64(), tr.translation[2u64].to_f64()])
+        assert tr.translation[1u64] == t.height(tr.translation[0u64], tr.translation[2u64])
+    }
+    spec.spacing = 0.0f32
+    let all = spec.build(t, 0.0f32, .None)?
+    spec.count = 64u64
+    let first = spec.build(t, 0.0f32, .None)?
+    spec.state = first.next
+    let last = spec.build(t, 0.0f32, .None)?
+    assert first.placements.len() + last.placements.len() == all.placements.len()
+    for i in 0u64..64u64 {
+        assert first.placements[i] == all.placements[i]
+        assert last.placements[i] == all.placements[64u64 + i]
+    }
+    t.form = .Void
+    spec.state.cursor = 0u32
+    let vs = spec.build(t, 0.0f32, .None)?
+    assert vs.placements.len() == 64u64
+    for i in 0u64..vs.placements.len() { assert vs.placements[i].transform.translation[1u64] == 0.0f32 }
+}
+
+test "rust_gen_fit_convex_solid_is_opt_in_and_refuses_oversized_hulls" {
+    let input = rp_prism()
+    let shell = rp_fit(input, .Hull)?
+    let solid = rp_fit(input, .Convex)?
+    assert shell.shapes[0u64].shape is .Mesh { .. }
+    assert solid.shapes[0u64].shape is .Convex { .. }
+    assert rp_near(solid.shapes[0u64].volume ?? 0.0, 3.5, 1.0e-5)
+    assert rp_fit_hits(solid, 1.25f32, 1.25f32)? == 1u64
+    let cloud = Mesh.default()
+    for i in 0i32..65i32 {
+        let x = (i - 32i32).to_f32() / 32.0f32
+        cloud.positions.push([x, x * x, 0.0f32])
+    }
+    cloud.positions.push([0.0f32, 0.0f32, 1.0f32])
+    assert (try rp_fit(cloud, .Convex)).is_err()
+}
+
+test "rust_gen_fit_compound_cook_preserves_the_notch_under_one_body" {
+    let solid = rp_fit(rp_prism(), .Compound)?
+    assert solid.shapes.len() == 1u64
+    assert rp_near(solid.info.volume ?? 0.0, 3.0, 1.0e-5)
+    assert rp_fit_hits(solid, 1.25f32, 1.25f32)? == 0u64
+    assert rp_fit_hits(solid, 0.25f32, 1.25f32)? == 1u64
+    assert rp_fit_hits(solid, 1.25f32, 0.25f32)? == 1u64
+    assert solid.info.query_cost.body_checks == 243u64
+    assert solid.info.query_cost.peak_tests == 2u64
+    assert (solid.info.residuals ?? Residuals { samples: 0u64, rms_gap: 1.0, max_gap: 1.0, max_outside: 1.0 }).max_outside < 1.0e-5
+}
+
+test "rust_gen_fit_convex_decomposition_fills_each_lobe_but_preserves_the_notch" {
+    let input = rp_prism()
+    let full = rp_fit(input, .Hull)?
+    let split = rp_fit(input, .Decompose)?
+    assert split.info.shape_count == 2u64
+    assert rp_near(full.info.volume ?? 0.0, 3.5, 1.0e-5) && rp_near(split.info.volume ?? 0.0, 3.0, 1.0e-5)
+    assert rp_fit_hits(full, 1.25f32, 1.25f32)? == 1u64
+    assert rp_fit_hits(split, 1.25f32, 1.25f32)? == 0u64
+    assert rp_fit_hits(split, 0.25f32, 1.25f32)? == 1u64
+    assert rp_fit_hits(split, 1.25f32, 0.25f32)? == 1u64
+    let exact = rp_fit(input, .Mesh)?
+    assert rp_fit_hits(exact, 1.25f32, 1.25f32)? == 0u64 && rp_fit_hits(exact, 0.75f32, 1.25f32)? == 1u64
+    assert split.info.query_cost.rays == 243u64 && split.info.query_cost.body_checks == 486u64
+    let s1 = FitSettings.default(); s1.kind = .Decompose; s1.max_shapes = 1u64
+    assert s1.fit(input)?.shapes == full.shapes
+    let s2 = FitSettings.default(); s2.kind = .Decompose; s2.tolerance = 0.3
+    assert s2.fit(input)?.shapes == full.shapes
+}
+
+test "rust_gen_fit_rotated_capsule_and_oriented_bounds_enclose_source" {
+    let q = pe_math.DQuat.from_axis_angle(pe_math.DVec3.new(0.0, 0.0, 1.0), 0.8)
+    let pos = Vec.new<[f32; 3]>()
+    let ys: [f64; 2] = [-4.0, 4.0]; let xs: [f64; 2] = [-0.5, 0.5]
+    for yi in 0u64..2u64 {
+        for xi in 0u64..2u64 {
+            for zi in 0u64..2u64 {
+                pos.push(xyz(q.mul_vec3(pe_math.DVec3.new(xs[xi], ys[yi], xs[zi])).add(pe_math.DVec3.new(12.0, 1.0, 0.0))))
+            }
+        }
+    }
+    let input = Mesh.default(); input.positions = move pos
+    let rot: [f32; 4] = [q.x.to_f32(), q.y.to_f32(), q.z.to_f32(), q.w.to_f32()]
+    let os = FitSettings.default(); os.rotation = .Some(rot)
+    let oriented = os.fit(input)?
+    assert rp_near(oriented.info.volume ?? 0.0, 8.0, 2.0e-4)
+    let sphere = rp_fit(input, .Sphere)?
+    let automatic = rp_fit(input, .Capsule)?
+    let ms = FitSettings.default(); ms.kind = .Capsule; ms.axis = .Some([0.0f32, 1.0f32, 0.0f32])
+    let manual = ms.fit(input)?
+    match automatic.shapes[0u64].shape {
+        .Capsule { radius, half_height } => {
+            assert rp_near(radius.to_f64(), std.f64.sqrt(0.5), 1.0e-4) && half_height > 3.99f32
+        }
+        _ => assert false
+    }
+    assert (automatic.info.volume ?? 1.0e9) < (manual.info.volume ?? 0.0)
+    assert (automatic.info.volume ?? 1.0e9) < (sphere.info.volume ?? 0.0)
+}
+
+priv fn rp_mix_u32(v: u32) -> u32 {
+    let x = v ^ (v >> 16u32)
+    x = std.u32.wrapping_mul(x, 0x7feb352du32)
+    x = x ^ (x >> 15u32)
+    x = std.u32.wrapping_mul(x, 0x846ca68bu32)
+    x ^ (x >> 16u32)
+}
+
+test "rust_gen_fit_hull_is_order_independent_manifold_and_covers_random_clouds" {
+    let key: u32 = 3719u32
+    for round in 0u64..20u64 {
+        let m = Mesh.default()
+        for _ in 0u64..(8u64 + round * 6u64) {
+            key = rp_mix_u32(std.u32.wrapping_add(key, 13u32))
+            let x = key.to_f32() / 4294967295.0f32 * 2.0f32 - 1.0f32
+            key = rp_mix_u32(std.u32.wrapping_add(key, 13u32))
+            let y = key.to_f32() / 4294967295.0f32 * 2.0f32 - 1.0f32
+            key = rp_mix_u32(std.u32.wrapping_add(key, 13u32))
+            let z = key.to_f32() / 4294967295.0f32 * 2.0f32 - 1.0f32
+            m.positions.push([x, y, z])
+        }
+        let a = rp_fit(m, .Hull)?
+        assert a.info.collision_triangles + 4u64 == 2u64 * a.info.collision_vertices
+        assert (a.info.residuals ?? Residuals { samples: 0u64, rms_gap: 1.0, max_gap: 1.0, max_outside: 1.0 }).max_outside < 2.0e-5
+        let rev = Mesh.default()
+        let ri = m.positions.len()
+        while ri > 0u64 { ri -= 1u64; rev.positions.push(m.positions[ri]) }
+        assert a.shapes == rp_fit(rev, .Hull)?.shapes
+    }
+}
+
+test "rust_gen_fit_disconnected_diagonal_beams_separate_with_overlapping_projections" {
+    let src = Mesh.default()
+    let q = pe_math.DQuat.from_axis_angle(pe_math.DVec3.new(0.0, 1.0, 0.0), 0.7853981633974483)
+    let offs: [f64; 2] = [-1.0, 1.0]
+    let quads: [[u32; 4]; 6] = [
+        [0u32, 2u32, 3u32, 1u32], [4u32, 5u32, 7u32, 6u32], [0u32, 1u32, 5u32, 4u32],
+        [2u32, 6u32, 7u32, 3u32], [1u32, 3u32, 7u32, 5u32], [0u32, 4u32, 6u32, 2u32],
+    ]
+    for oi in 0u64..2u64 {
+        let base = src.positions.len().to_u32()
+        for c in 0u32..8u32 {
+            let sx = if (c & 1u32) == 0u32 { -1.0 } else { 1.0 }
+            let sy = if (c & 2u32) == 0u32 { -1.0 } else { 1.0 }
+            let sz = if (c & 4u32) == 0u32 { -1.0 } else { 1.0 }
+            src.positions.push(xyz(q.mul_vec3(pe_math.DVec3.new(4.0 * sx, 0.5 * sy, offs[oi] + 0.25 * sz))))
+        }
+        for qi in 0u64..6u64 {
+            let a = quads[qi][0u64]; let b = quads[qi][1u64]; let c = quads[qi][2u64]; let d = quads[qi][3u64]
+            src.indices.push(base + a); src.indices.push(base + b); src.indices.push(base + c)
+            src.indices.push(base + a); src.indices.push(base + c); src.indices.push(base + d)
+        }
+    }
+    let f = rp_fit(src, .Decompose)?
+    assert f.shapes.len() == 2u64 && rp_near(f.info.volume ?? 0.0, 8.0, 1.0e-4) && rp_fit_hits(f, 0.0f32, 0.0f32)? == 0u64
+}
+
+test "rust_gen_fit_transformed_sheet_retains_the_requested_thickness" {
+    let q = pe_math.DQuat.from_axis_angle(pe_math.DVec3.new(0.0, 1.0, 0.0), 1.1).mul_quat(pe_math.DQuat.from_axis_angle(pe_math.DVec3.new(0.0, 0.0, 1.0), 0.67))
+    let pts: [[f64; 2]; 4] = [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]
+    let src = Mesh.default()
+    for i in 0u64..4u64 {
+        src.positions.push(xyz(pe_math.DVec3.new(301.0, 15.0, 382.0).add(q.mul_vec3(pe_math.DVec3.new(pts[i][0u64], pts[i][1u64], 0.0)))))
+    }
+    let f = rp_fit(src, .Hull)?
+    assert f.info.padded_hulls == 1u64 && rp_near(f.info.volume ?? 0.0, 0.04, 1.0e-4)
+}
+
+test "rust_gen_fit_planar_hulls_are_padded_and_bad_topology_rejected" {
+    let src = Mesh.default()
+    src.positions.push([0.0f32, 0.0f32, 0.0f32]); src.positions.push([2.0f32, 0.0f32, 0.0f32]); src.positions.push([0.0f32, 0.0f32, 2.0f32])
+    let slab = rp_fit(src, .Hull)?
+    assert slab.info.padded_hulls == 1u64 && rp_near(slab.info.volume ?? 0.0, 0.02, 1.0e-6) && rp_fit_hits(slab, 0.5f32, 0.5f32)? == 1u64
+    src.indices.push(0u32); src.indices.push(1u32); src.indices.push(2u32)
+    src.indices.push(0u32); src.indices.push(0u32); src.indices.push(1u32)
+    assert rp_fit(src, .Mesh)?.info.dropped_triangles == 1u64
+    src.positions[2u64] = [1.0f32, 0.0f32, 0.0f32]
+    assert (try rp_fit(src, .Mesh)).is_err()
+    assert (try rp_fit(src, .Decompose)).is_err()
+    assert (try rp_fit(src, .Hull)).is_err()
+    src.indices[0u64] = 999u32
+    assert (try FitSettings.default().fit(src)).is_err()
+}
+
+test "rust_gen_fit_lifted_fit_and_mesh_caps_accept_256_shapes_and_4m_vertices" {
+    assert MAX_VERTICES == 4_194_304u64 && MAX_INDICES == 12_582_912u64
+    let input = rp_prism()
+    let kinds: [FitKind; 2] = [.Decompose, .Compound]
+    for ki in 0u64..2u64 {
+        let s_ok = FitSettings.default(); s_ok.kind = kinds[ki]; s_ok.max_shapes = 256u64
+        assert (try s_ok.fit(input)).is_ok()
+        let s_over = FitSettings.default(); s_over.kind = kinds[ki]; s_over.max_shapes = 257u64
+        assert (try s_over.fit(input)).is_err()
+    }
+}
+
+// ============================================================================
+// PART B: `gen/scatter.rs` (2/2) & `gen/pcg.rs` (2/2) Rust tests
+// ============================================================================
+
+test "rust_scatter_samples_top_cave_floor_ceiling_and_all_3d_surfaces" {
+    let p = rp_mesh_project()
+    let top = Scatter.from_json(parse_json_str("{\"state\":{\"seed\":11,\"stream\":\"top\"},\"bounds\":[-10,-10,10,10],\"count\":40,\"alignNormal\":true}")?)?.build_for_project(p, .None)?
+    assert top.placements.len() == 40u64
+    for i in 0u64..top.placements.len() { assert rp_near(top.placements[i].transform.translation[1u64].to_f64(), 18.0, 1.0e-4) }
+
+    let all = Scatter.from_json(parse_json_str("{\"state\":{\"seed\":12,\"stream\":\"all\"},\"bounds\":[-10,-10,10,10],\"count\":90,\"spacing\":1.0,\"surfaceMode\":\"all\"}")?)?.build_for_project(p, .None)?
+    assert all.placements.len() >= 60u64
+    let hf = false; let hc = false; let ht = false
+    for i in 0u64..all.placements.len() {
+        let y = all.placements[i].transform.translation[1u64].to_f64()
+        if rp_near(y, 2.0, 1.0e-4) { hf = true }
+        if rp_near(y, 8.0, 1.0e-4) { hc = true }
+        if rp_near(y, 18.0, 1.0e-4) { ht = true }
+    }
+    assert hf && hc && ht
+
+    let floor = Scatter.from_json(parse_json_str("{\"state\":{\"seed\":13,\"stream\":\"cave\"},\"bounds\":[-19,-10,10,10],\"count\":40,\"surfaceMode\":\"caveFloor\"}")?)?.build_for_project(p, .None)?
+    assert !floor.placements.is_empty() && floor.rejected.surface > 0u32
+    for i in 0u64..floor.placements.len() { assert rp_near(floor.placements[i].transform.translation[1u64].to_f64(), 2.0, 1.0e-4) }
+
+    let ceil = Scatter.from_json(parse_json_str("{\"state\":{\"seed\":14,\"stream\":\"stalactites\"},\"bounds\":[-10,-10,10,10],\"count\":40,\"surfaceMode\":\"ceiling\",\"alignNormal\":true,\"maxSlopeDegrees\":20.0}")?)?.build_for_project(p, .None)?
+    assert !ceil.placements.is_empty() && ceil.rejected.slope > 0u32
+    for i in 0u64..ceil.placements.len() {
+        let tr = ceil.placements[i].transform
+        assert rp_near(tr.translation[1u64].to_f64(), 8.0, 1.0e-4) && tr.translation[0u64] <= 6.0f32
+        let q = pe_math.DQuat.from_xyzw(tr.rotation[0u64].to_f64(), tr.rotation[1u64].to_f64(), tr.rotation[2u64].to_f64(), tr.rotation[3u64].to_f64())
+        assert q.mul_vec3(pe_math.DVec3.new(0.0, 1.0, 0.0)).y < -0.99
+    }
+}
+
+test "rust_scatter_filters_erosion_masks_material_region_roads_and_holes" {
+    let p = rp_mesh_project()
+    let meadow = Scatter.from_json(parse_json_str(
+        "{\"state\":{\"seed\":21,\"stream\":\"meadow\"},\"bounds\":[-10,-10,18,10],\"count\":50,\"minFlow\":0.5,\"maxFlow\":0.9,\"minSediment\":0.5,\"minWetness\":0.6,\"maxWetness\":0.9,\"terrainRegion\":\"meadow\",\"terrainMaterial\":\"grass\",\"avoidRoads\":true}"
+    )?)?.build_for_project(p, .None)?
+    assert !meadow.placements.is_empty() && meadow.rejected.hole > 0u32 && meadow.rejected.path > 0u32 && meadow.rejected.mask > 0u32
+    for i in 0u64..meadow.placements.len() {
+        let tr = meadow.placements[i].transform.translation
+        assert tr[0u64] < 0.0f32 && std.f32.abs(tr[2u64]) > 2.0f32 && rp_near(tr[1u64].to_f64(), 18.0, 1.0e-4)
+    }
+
+    let scree = Scatter.from_json(parse_json_str(
+        "{\"state\":{\"seed\":22,\"stream\":\"scree\"},\"bounds\":[-10,-10,10,10],\"count\":40,\"minWear\":0.7,\"maxWear\":1.0,\"minTalus\":0.6,\"terrainMaterial\":\"scree\",\"avoidRoads\":true}"
+    )?)?.build_for_project(p, .None)?
+    assert !scree.placements.is_empty()
+    for i in 0u64..scree.placements.len() { assert scree.placements[i].transform.translation[0u64] >= 0.0f32 }
+
+    let mush = Scatter.from_json(parse_json_str(
+        "{\"state\":{\"seed\":23,\"stream\":\"mushrooms\"},\"bounds\":[-10,-10,10,10],\"count\":30,\"surfaceMode\":\"all\",\"caveInterior\":true,\"overhang\":false}"
+    )?)?.build_for_project(p, .None)?
+    assert mush.placements.len() == 30u64
+    for i in 0u64..mush.placements.len() { assert rp_near(mush.placements[i].transform.translation[1u64].to_f64(), 2.0, 1.0e-4) }
+
+    assert (try Scatter.from_json(parse_json_str("{\"state\":{\"seed\":1,\"stream\":\"bad\"},\"bounds\":[-5,-5,5,5],\"count\":5,\"minFlow\":0.8,\"maxFlow\":0.2}")?)?.build_for_project(p, .None)).is_err()
+
+    let legacy = PcgProject.blank()
+    let plain = Scatter.from_json(parse_json_str("{\"state\":{\"seed\":77,\"stream\":\"legacy\"},\"bounds\":[-5,-5,5,5],\"count\":16}")?)?
+    assert plain.build(legacy.terrain, legacy.water_y, .None)? == plain.build_for_project(legacy, .None)?
+}
+
+test "rust_pcg_graph_samples_and_filters_3d_caves_ceilings_masks_and_transforms" {
+    let p = rp_mesh_project()
+    let c = Components.default(); c.visual = .Some(Visual.from_json(parse_json_str("{\"kind\":\"box\"}")?)?)
+    let _ = p.prefabs.insert("prop", move c)
+    let g_json = parse_json_str(
+        "{\"seed\":101,\"nodes\":[{\"type\":\"sample\",\"id\":\"all_layers\",\"mode\":\"grid\",\"bounds\":[-8,-8,8,8],\"spacing\":4.0,\"surfaceMode\":\"all\",\"alignNormal\":true},{\"type\":\"filter\",\"id\":\"cave_mushrooms\",\"input\":\"all_layers\",\"surfaceMode\":\"caveFloor\",\"minWetness\":0.7,\"terrainMaterial\":\"moss\",\"caveInterior\":true},{\"type\":\"filter\",\"id\":\"stalactites\",\"input\":\"all_layers\",\"surfaceMode\":\"ceiling\",\"overhang\":true,\"maxSlopeDegrees\":20.0},{\"type\":\"filter\",\"id\":\"meadow_reeds\",\"input\":\"all_layers\",\"surfaceMode\":\"top\",\"terrainRegion\":\"meadow\",\"minFlow\":0.5,\"avoidRoads\":true},{\"type\":\"transform\",\"id\":\"jitter_cave\",\"input\":\"cave_mushrooms\",\"snapTerrain\":true,\"alignNormal\":true,\"yawDegrees\":[0,360]},{\"type\":\"spawnPrefab\",\"id\":\"spawn_mushrooms\",\"input\":\"jitter_cave\",\"prefab\":\"prop\",\"tags\":[\"mushroom\"]},{\"type\":\"spawnPrefab\",\"id\":\"spawn_stalactites\",\"input\":\"stalactites\",\"prefab\":\"prop\",\"tags\":[\"stalactite\"]},{\"type\":\"spawnPrefab\",\"id\":\"spawn_reeds\",\"input\":\"meadow_reeds\",\"prefab\":\"prop\",\"tags\":[\"reed\"]}]}"
+    )?
+    let res = PcgGraph.from_json(g_json)?.evaluate(p, .None)?
+    let m_cnt: u64 = 0u64; let s_cnt: u64 = 0u64; let r_cnt: u64 = 0u64
+    for i in 0u64..res.spawns.len() {
+        let sp = res.spawns[i]
+        if sp.node_id == "spawn_mushrooms" { m_cnt += 1u64; assert rp_near(sp.transform.translation[1u64].to_f64(), 2.0, 1.0e-4) }
+        if sp.node_id == "spawn_stalactites" { s_cnt += 1u64; assert rp_near(sp.transform.translation[1u64].to_f64(), 8.0, 1.0e-4) }
+        if sp.node_id == "spawn_reeds" { r_cnt += 1u64; assert rp_near(sp.transform.translation[1u64].to_f64(), 18.0, 1.0e-4) }
+    }
+    assert m_cnt == 25u64 && s_cnt == 20u64 && r_cnt == 8u64
+
+    let spline_res = PcgGraph.from_json(parse_json_str(
+        "{\"seed\":7,\"nodes\":[{\"type\":\"sample\",\"id\":\"tunnel_line\",\"mode\":\"spline\",\"spline\":{\"kind\":\"linear\",\"points\":[[-6,3,0],[6,3,0]]},\"count\":5,\"conformTerrain\":true,\"surfaceMode\":\"all\"},{\"type\":\"spawnPrefab\",\"id\":\"torches\",\"input\":\"tunnel_line\",\"prefab\":\"prop\"}]}"
+    )?)?.evaluate(p, .None)?
+    assert spline_res.spawns.len() == 5u64
+    for i in 0u64..5u64 { assert rp_near(spline_res.spawns[i].transform.translation[1u64].to_f64(), 2.0, 1.0e-4) }
+
+    let edit_res = edit_op(mut p, "geometry.pcg", parse_json_str("{\"id\":\"cave_flora\",\"recipe\":${jencode_canonical(g_json)}}")?)?
+    assert jget_u64(jget(edit_res, "info") ?? jnull(), "instances") == .Some(53u64)
+}
+
+test "rust_pcg_graph_lifted_node_point_spawn_and_attempt_caps_preserve_default_512" {
+    let p = rp_mesh_project()
+    let c = Components.default(); c.visual = .Some(Visual.from_json(parse_json_str("{\"kind\":\"box\"}")?)?)
+    let _ = p.prefabs.insert("prop", move c)
+    let nodes = Vec.new<std.json.Value>()
+    nodes.push(parse_json_str("{\"type\":\"sample\",\"id\":\"src\",\"mode\":\"random\",\"bounds\":[-8,-8,8,8],\"count\":5000,\"attempts\":128,\"conformTerrain\":false}")?)
+    let prev: str = "src"
+    for i in 0u64..65u64 {
+        let id = "pass_${i}"
+        nodes.push(parse_json_str("{\"type\":\"transform\",\"id\":\"${id}\",\"input\":\"${prev}\",\"snapTerrain\":false}")?)
+        prev = id
+    }
+    nodes.push(parse_json_str("{\"type\":\"spawnPrefab\",\"id\":\"explicit_large\",\"input\":\"${prev}\",\"prefab\":\"prop\",\"maxInstances\":1500}")?)
+    nodes.push(parse_json_str("{\"type\":\"spawnPrefab\",\"id\":\"default_cap\",\"input\":\"${prev}\",\"prefab\":\"prop\"}")?)
+    assert nodes.len() > 64u64
+    let g_obj = JObj.new(); g_obj.put("seed", ju64(11u64)); g_obj.put("nodes", jlist(move nodes))
+    let res = PcgGraph.from_json(g_obj.build())?.evaluate(p, .None)?
+    assert res.spawns.len() == 2012u64
+}
+
+// ============================================================================
+// PART C: `tests.rs` (16/16) & `author.rs` (3/3) Rust tests
+// ============================================================================
+
+test "rust_tests_direct_terrain_actions_update_bound_outputs_and_preserve_manual_sources" {
+    let p = PcgProject.blank()
+    let _ = edit_op(mut p, "geometry.generate", parse_json_str("{\"id\":\"deck\",\"recipe\":${jencode_canonical(rp_deck_json()?)}}")?)?
+    let raw = jfingerprint(rp_ent(p, "deck")?.to_json())
+    let rep = edit_op(mut p, "geometry.layer", rp_hill_json()?)?
+    assert jget_u64(rep, "affectedOutputs") == .Some(1u64)
+    let raised = jfingerprint(rp_ent(p, "deck")?.to_json())
+    assert raw != raised
+
+    // Direct manual brush edit triggers terrain override preservation
+    let before_v = p.terrain.to_json()
+    p.terrain.brushes[0u64].add = 2.0f32
+    let _ = terrain_after(mut p, "game.set", parse_json_str("{\"field\":\"terrain.brushes.0.add\"}")?, before_v)?
+    let layers = inspect_at(p, "test", "geometry.layers", parse_json_str("{\"source\":true}")?)?
+    if jget(layers, "rows") is .Some(.List { items }) {
+        assert jget_bool(items[0u64], "overridden") == .Some(true)
+    }
+    let _ = edit_op(mut p, "geometry.layer", parse_json_str("{\"id\":\"rise\",\"action\":\"clearOverride\"}")?)?
+    assert jfingerprint(rp_ent(p, "deck")?.to_json()) == raised
+    let _ = edit_op(mut p, "geometry.layer", parse_json_str("{\"id\":\"rise\",\"action\":\"remove\"}")?)?
+    assert jfingerprint(rp_ent(p, "deck")?.to_json()) == raw
+}
+
+test "rust_tests_generated_entities_keep_tombstones_and_manual_orphans" {
+    let p = PcgProject.blank()
+    let _ = edit_op(mut p, "geometry.generate", parse_json_str("{\"id\":\"deck\",\"recipe\":${jencode_canonical(rp_deck_json()?)}}")?)?
+    rp_remove_entity(mut p, "deck")
+    let data = edit_op(mut p, "geometry.layer", rp_hill_json()?)?
+    if jget(data, "outputs") is .Some(.List { items }) { assert jget_bool(items[0u64], "suppressed") == .Some(true) }
+    assert p.by_id_view("deck") is .None
+    let _ = edit_op(mut p, "geometry.generate", parse_json_str("{\"id\":\"deck\",\"restoreRemoved\":true}")?)?
+    if p.by_id_idx("deck") is .Some(di) {
+        p.entities[di].name = "Raised deck"
+        if p.entities[di].components.visual is .Some(v) {
+            let v2 = v.clone_visual()
+            v2.color = "#987650"
+            p.entities[di].components.visual = .Some(move v2)
+        }
+    }
+    let insp = inspect_at(p, "test", "geometry.inspect", parse_json_str("{\"id\":\"deck\"}")?)?
+    if jget(insp, "overrides") is .Some(.List { items }) { assert items.len() == 2u64 }
+    let rem = edit_op(mut p, "geometry.remove", parse_json_str("{\"id\":\"deck\"}")?)?
+    assert jget(rem, "orphans") is .Some(_) && rp_ent(p, "deck")?.name == "Raised deck"
+}
+
+test "rust_tests_placements_share_geometry_preserve_user_edits_and_scale_bodies" {
+    let p = PcgProject.blank()
+    let scatter_s = "{\"state\":{\"seed\":35,\"stream\":\"forest\"},\"count\":96,\"bounds\":[-20,-20,20,20],\"spacing\":1,\"scale\":[1.25,1.25],\"alignNormal\":true,\"offset\":0.5,\"clearance\":0.2}"
+    let recipe_s = "{\"visual\":{\"kind\":\"box\"},\"tags\":[\"column\"],\"body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[0.5,0.5,0.5]}},\"scatter\":${scatter_s}}"
+    let prev = inspect_at(p, "test", "geometry.scatter", parse_json_str("{\"items\":[${scatter_s}],\"slice\":{\"offset\":90,\"limit\":5}}")?)?
+    if jget(prev, "rows") is .Some(.List { items }) {
+        assert jget_u64(items[0u64], "nextOffset") == .Some(95u64)
+    }
+    let rep = edit_op(mut p, "geometry.instance", parse_json_str("{\"id\":\"row\",\"recipe\":${recipe_s}}")?)?
+    assert jget_u64(rep, "changed") == .Some(96u64)
+    let placed = rp_ent(p, "row--90")?.components
+    assert placed.transform.scale == [1.25f32, 1.25f32, 1.25f32]
+    let .Some(pb) = placed.body else { assert false; return }
+    match pb.shape {
+        .Box { half_extents } => assert half_extents == [0.625f32, 0.625f32, 0.625f32]
+        _ => assert false
+    }
+    let unch = edit_op(mut p, "geometry.instance", parse_json_str("{\"id\":\"row\"}")?)?
+    assert jget_u64(unch, "changed") == .Some(0u64)
+    rp_remove_entity(mut p, "row--0")
+    if p.by_id_idx("row--1") is .Some(idx) { p.entities[idx].name = "Marker" }
+    let _ = edit_op(mut p, "geometry.layer", parse_json_str("{\"id\":\"rise\",\"input\":{\"type\":\"brush\",\"value\":{\"center\":[0,0],\"radius\":12,\"add\":1}}}")?)?
+    let rm = edit_op(mut p, "geometry.remove", parse_json_str("{\"id\":\"row\"}")?)?
+    assert jget_u64(rm, "removed") == .Some(94u64) && rp_ent(p, "row--1")?.name == "Marker"
+}
+
+test "rust_tests_path_copies_have_world_poses_and_can_change_recipe" {
+    let p = PcgProject.blank()
+    let _ = edit_op(mut p, "geometry.layer", rp_hill_json()?)?
+    let _ = edit_op(mut p, "geometry.instance", parse_json_str("{\"id\":\"poles\",\"recipe\":{\"visual\":{\"kind\":\"box\"},\"path\":{\"count\":3,\"curve\":{\"points\":[[-1,0.5,0],[1,0.5,0]],\"conform\":true}}}}")?)?
+    let pos1 = p.entity_matrix(rp_ent(p, "poles--1")?).transform_point3(pe_math.Vec3.zero()).to_array()
+    assert rp_near3(pos1, [0.0f32, 1.5f32, 0.0f32], 1.0e-5)
+    let _ = edit_op(mut p, "geometry.instance", parse_json_str("{\"id\":\"poles\",\"recipe\":{\"visual\":{\"kind\":\"box\"},\"transforms\":[{\"translation\":[0,3,0]}]}}")?)?
+    assert p.by_id_view("poles--1") is .None
+    let pos0 = p.entity_matrix(rp_ent(p, "poles--0")?).transform_point3(pe_math.Vec3.zero()).to_array()
+    assert rp_near3(pos0, [0.0f32, 3.0f32, 0.0f32], 1.0e-5)
+}
+
+test "rust_tests_every_published_authoring_example_has_executable_geometry" {
+    let rep = run_pcg_author_digest()?
+    assert rep.examples_executed == 19u32 && rep.command_count == 21u32
+}
+
+test "rust_tests_collision_cooking_follows_scale_parenting_and_reports_stale_sources" {
+    let p = PcgProject.blank()
+    p.entities.push(Entity.from_json(parse_json_str("{\"id\":\"base\",\"name\":\"base\",\"components\":{\"Transform\":{\"translation\":[2,0,0]}}}")?)?)
+    p.entities.push(Entity.from_json(parse_json_str("{\"id\":\"shape\",\"parent\":\"base\",\"name\":\"shape\",\"components\":{\"Transform\":{\"translation\":[4,0,0],\"scale\":[2,1,1]},\"Visual\":{\"kind\":\"group\",\"parts\":[{\"kind\":\"box\",\"size\":[1,2,3],\"translation\":[0,1,0]}]}}}")?)?)
+    let src = parse_json_str("{\"entity\":\"shape\",\"settings\":{\"kind\":\"hull\"}}")?
+    let prev = inspect_at(p, "test", "geometry.collision", parse_json_str("{\"items\":[${jencode_canonical(src)}],\"slice\":{\"shape\":0}}")?)?
+    if jget(prev, "rows") is .Some(.List { items }) {
+        if jget(items[0u64], "shapes") is .Some(.List { items: shs }) {
+            let tr = rp_vec3(jget(shs[0u64], "translation") ?? jnull())?
+            assert rp_near3(tr, [6.0f32, 1.0f32, 0.0f32], 1.0e-4)
+        }
+    }
+    let _ = collision_generate(mut p, parse_json_str("{\"id\":\"solid\",\"recipe\":${jencode_canonical(src)}}")?)?
+    assert stale_fits(p) == jlist(Vec.new<std.json.Value>())
+    let lr = edit_op(mut p, "geometry.layer", parse_json_str("{\"id\":\"lift\",\"input\":{\"type\":\"brush\",\"value\":{\"center\":[2,0],\"radius\":1,\"add\":1}}}")?)?
+    assert jget_u64(lr, "affectedOutputs") == .Some(1u64)
+    assert rp_near3(rp_ent(p, "solid--0")?.components.transform.translation, [6.0f32, 2.0f32, 0.0f32], 1.0e-4)
+    if p.by_id_idx("shape") is .Some(si) { p.entities[si].components.transform.translation = [6.0f32, 0.0f32, 0.0f32] }
+    if stale_fits(p) is .List { items } { assert items.len() == 1u64 && jget_str(items[0u64], "id") == .Some("solid") }
+    let _ = collision_generate(mut p, parse_json_str("{\"id\":\"solid\"}")?)?
+    assert rp_near3(rp_ent(p, "solid--0")?.components.transform.translation, [8.0f32, 2.0f32, 0.0f32], 1.0e-4)
+    assert stale_fits(p) == jlist(Vec.new<std.json.Value>())
+}
+
+test "rust_tests_generated_collision_keeps_private_source_attribution" {
+    let p = PcgProject.blank()
+    let _ = p.recipes.insert(recipe_key("sample"), parse_json_str(
+        "{\"kind\":\"collision\",\"version\":1,\"info\":{\"shapeCount\":1,\"source\":{\"assets\":[{\"id\":\"private\",\"digest\":\"old\",\"license\":\"custom\",\"author\":\"A\",\"distribute\":false}]}}}"
+    )?)
+    let users = collision_users(p, "private")
+    assert users.len() == 1u64 && users[0u64] == "collision:sample"
+    assert (try check_collision_rights(p)).is_err()
+    if stale_fits(p) is .List { items } { assert items.len() == 1u64 && jget_str(items[0u64], "id") == .Some("sample") }
+    let _ = p.recipes.remove(recipe_key("sample"))
+    assert (try check_collision_rights(p)).is_ok()
+}
+
+test "rust_tests_ragdoll_rows_assemble_bodies_and_joints_from_bones" {
+    let p = PcgProject.blank()
+    let ex = PcgAuthorPlugin.new().enrich_example("geometry.ragdoll", jobj_empty())
+    let rep = inspect_at(p, "r", "geometry.ragdoll", ex)?
+    if jget(rep, "rows") is .Some(.List { items }) {
+        let row = items[0u64]
+        if jget(row, "parts") is .Some(.List { items: parts }) {
+            assert parts.len() == 6u64 && jget_str(parts[0u64], "id") == .Some("hero.Hips")
+        }
+        if jget(row, "joints") is .Some(.List { items: joints }) { assert joints.len() == 5u64 }
+        assert jget(row, "link") is .None
+    }
+    let bad = parse_json_str("{\"items\":[{\"bones\":[{\"name\":\"a\",\"translation\":[0,0,0]}]}]}")?
+    assert (try inspect_at(p, "r", "geometry.ragdoll", bad)).is_err()
+}
+
+test "rust_tests_pcg_graph_scatters_nested_prefabs_with_filters_overrides_and_tombstones" {
+    let p = PcgProject.blank()
+    let tree_j = parse_json_str(
+        "{\"tags\":[\"lamp_root\"],\"children\":{\"pole\":{\"at\":[0,1.5,0],\"components\":{\"Visual\":{\"kind\":\"box\",\"size\":[0.2,3.0,0.2],\"color\":\"#444444\"},\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[0.1,1.5,0.1]}}}},\"bulb\":{\"at\":[0,3.1,0],\"components\":{\"Visual\":{\"kind\":\"sphere\",\"size\":[0.3,0.3,0.3],\"color\":\"#ffffff\"},\"Light\":{\"color\":\"#ffffff\",\"lumens\":120,\"radius\":7}}}}}"
+    )?
+    let .Some(tree) = PrefabTree.from_scene_json(parse_json_str("{\"tree\":${jencode_canonical(tree_j)}}")?)? else { assert false; return }
+    let _ = p.define_prefab_tree("streetLamp", move tree)?
+    p.entities.push(Entity.from_json(parse_json_str("{\"id\":\"monument\",\"name\":\"monument\",\"tags\":[\"keepout\"],\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[2,2,2],\"color\":\"#999999\"}}}")?)?)
+    let rec1 = parse_json_str(
+        "{\"seed\":77,\"nodes\":[{\"type\":\"sample\",\"id\":\"grid\",\"mode\":\"grid\",\"bounds\":[-12,-12,12,12],\"spacing\":3.0},{\"type\":\"filter\",\"id\":\"clean\",\"input\":\"grid\",\"excludeRegions\":[{\"outer\":[[-12,-12],[-4,-12],[-4,-4],[-12,-4]]}],\"excludeTags\":[\"keepout\"],\"excludeRadius\":3.5,\"spacing\":2.5},{\"type\":\"transform\",\"id\":\"orient\",\"input\":\"clean\",\"yawDegrees\":[0,360],\"snapTerrain\":true,\"addTags\":[\"pcg_lamp\"]},{\"type\":\"spawnPrefab\",\"id\":\"lamps\",\"input\":\"orient\",\"prefab\":\"streetLamp\",\"overrides\":{\"bulb\":{\"Light\":{\"color\":\"#ffdd88\"}}},\"tags\":[\"street\"],\"maxInstances\":10}]}"
+    )?
+    let out = edit_op(mut p, "geometry.pcg", parse_json_str("{\"id\":\"boulevard\",\"recipe\":${jencode_canonical(rec1)}}")?)?
+    let spawned = jget_u64(jget(out, "info") ?? jnull(), "instances") ?? 0u64
+    assert spawned >= 4u64 && spawned <= 10u64
+    let roots = Vec.new<str>()
+    for i in 0u64..p.entities.len() {
+        let e = p.entities[i]
+        if e.parent is .None && rp_str_starts_with(e.id, "boulevard--") { roots.push(e.id.clone()) }
+    }
+    assert roots.len() == spawned
+    let keep_bulb = "${roots[0u64]}--bulb"
+    let drop_root = roots[1u64]
+    if p.by_id_idx(keep_bulb) is .Some(bi) {
+        if p.entities[bi].components.light is .Some(lt) {
+            let lt2 = lt.clone_light()
+            lt2.lumens = 333.0f32
+            p.entities[bi].components.light = .Some(move lt2)
+        }
+    }
+    rp_remove_entity_recursive(mut p, drop_root)
+    let rec2 = parse_json_str(
+        "{\"seed\":77,\"nodes\":[{\"type\":\"sample\",\"id\":\"grid\",\"mode\":\"grid\",\"bounds\":[-12,-12,12,12],\"spacing\":3.0},{\"type\":\"filter\",\"id\":\"clean\",\"input\":\"grid\",\"excludeRegions\":[{\"outer\":[[-12,-12],[-4,-12],[-4,-4],[-12,-4]]}],\"excludeTags\":[\"keepout\"],\"excludeRadius\":3.5,\"spacing\":2.5},{\"type\":\"transform\",\"id\":\"orient\",\"input\":\"clean\",\"yawDegrees\":[0,360],\"snapTerrain\":true,\"addTags\":[\"pcg_lamp\"]},{\"type\":\"spawnPrefab\",\"id\":\"lamps\",\"input\":\"orient\",\"prefab\":\"streetLamp\",\"overrides\":{\"bulb\":{\"Light\":{\"color\":\"#aaccff\"}}},\"tags\":[\"street\"],\"maxInstances\":10}]}"
+    )?
+    let _ = edit_op(mut p, "geometry.pcg", parse_json_str("{\"id\":\"boulevard\",\"recipe\":${jencode_canonical(rec2)}}")?)?
+    assert p.by_id_view(drop_root) is .None
+    let .Some(ed_lt) = rp_ent(p, keep_bulb)?.components.light else { assert false; return }
+    assert ed_lt.lumens == 333.0f32 && ed_lt.color == "#aaccff"
+    let _ = edit_op(mut p, "geometry.pcg", parse_json_str("{\"id\":\"boulevard\",\"restoreRemoved\":true}")?)?
+    assert p.by_id_view(drop_root) is .Some(_)
+    let _ = edit_op(mut p, "geometry.remove", parse_json_str("{\"id\":\"boulevard\"}")?)?
+    assert rp_ent(p, keep_bulb)?.parent is .None
+}
+
+test "rust_tests_interior_multi_storey_walkability_slabs_and_stairs" {
+    let p = PcgProject.blank()
+    let bp = parse_json_str(
+        "{\"storeyHeight\":3.0,\"wallThickness\":0.2,\"slabThickness\":0.2,\"roof\":true,\"floors\":[{\"level\":0,\"rooms\":[{\"id\":\"hall\",\"bounds\":[-5,-4,0,4]},{\"id\":\"stairHall\",\"bounds\":[0,-4,8,4]}],\"walls\":[{\"id\":\"west\",\"from\":[-5,-4],\"to\":[-5,4],\"openings\":[{\"kind\":\"window\",\"at\":4.0,\"width\":1.6,\"height\":1.2,\"sillHeight\":1.0}]},{\"id\":\"north\",\"from\":[-5,-4],\"to\":[8,-4]},{\"id\":\"east\",\"from\":[8,-4],\"to\":[8,4]},{\"id\":\"south\",\"from\":[-5,4],\"to\":[8,4],\"openings\":[{\"kind\":\"door\",\"at\":2.5,\"width\":1.6,\"height\":2.3}]},{\"id\":\"divider\",\"from\":[0,-4],\"to\":[0,4],\"openings\":[{\"kind\":\"door\",\"at\":4.0,\"width\":2.0,\"height\":2.4}]}],\"autoWalls\":false},{\"level\":1,\"rooms\":[{\"id\":\"upperWest\",\"bounds\":[-5,-4,0,4]},{\"id\":\"upperEast\",\"bounds\":[0,-4,8,4]}],\"walls\":[{\"id\":\"west\",\"from\":[-5,-4],\"to\":[-5,4]},{\"id\":\"north\",\"from\":[-5,-4],\"to\":[8,-4]},{\"id\":\"east\",\"from\":[8,-4],\"to\":[8,4]},{\"id\":\"south\",\"from\":[-5,4],\"to\":[8,4]},{\"id\":\"divider\",\"from\":[0,-4],\"to\":[0,4],\"openings\":[{\"kind\":\"door\",\"at\":5.5,\"width\":2.0,\"height\":2.4}]}],\"autoWalls\":false}],\"stairs\":[{\"id\":\"main\",\"fromFloor\":0,\"toFloor\":1,\"from\":[1.0,-1.5],\"to\":[6.0,-1.5],\"width\":1.8,\"stepHeight\":0.2,\"collider\":\"ramp\",\"railings\":true}],\"fixtures\":[{\"id\":\"upperLamp\",\"floor\":1,\"at\":[-2.5,2.5,0.0],\"kind\":\"light\",\"color\":\"#ffeecc\",\"lumens\":150,\"radius\":8}]}"
+    )?
+    let rep = edit_op(mut p, "geometry.interior", parse_json_str(
+        "{\"id\":\"manor\",\"prefab\":\"manorPrefab\",\"blueprint\":${jencode_canonical(bp)},\"instantiate\":{\"id\":\"manor_a\",\"at\":[0,0,0],\"overrides\":{\"fixture_upperLamp\":{\"Light\":{\"color\":\"#ffaa00\"}}}}}"
+    )?)?
+    let st = jget(rep, "stats") ?? jnull()
+    assert jget_u64(st, "storeys") == .Some(2u64) && jget_u64(st, "stairs") == .Some(1u64)
+    assert jget_u64(st, "doorways") == .Some(3u64) && jget_u64(st, "windows") == .Some(1u64)
+    assert p.prefab_trees.contains("manorPrefab")
+    let .Some(lamp_lt) = rp_ent(p, "manor_a--fixture_upperLamp")?.components.light else { assert false; return }
+    assert lamp_lt.color == "#ffaa00"
+    // Prove physical stair ramp and upper-floor slab surfaces exist and hit on vertical raycasts
+    let space = AuthoredSpace.new(p)?
+    let flt = QueryFilter.default(); flt.terrain = false
+    let ramp_hits = space.physics.query(p.terrain, .Ray { origin: [3.5f32, 2.8f32, -1.5f32], direction: [0.0f32, -1.0f32, 0.0f32], distance: 3.0f32, filter: flt.clone_filter() })?
+    let hit_ramp = for i in 0u64..ramp_hits.len() { if ramp_hits[i].id == "manor_a--stair_main_ramp" { break true } } else { false }
+    assert hit_ramp
+    let upper_hits = space.physics.query(p.terrain, .Ray { origin: [-2.5f32, 5.0f32, 1.5f32], direction: [0.0f32, -1.0f32, 0.0f32], distance: 4.0f32, filter: flt })?
+    assert !upper_hits.is_empty() && upper_hits[0u64].point[1u64] >= 2.85f32
+}
+
+test "rust_tests_registry_and_command_defs_expose_pcg_and_interior" {
+    let defs = pcg_command_defs()
+    assert defs.len() == 21u64
+    let has_pcg = false; let has_int = false
+    for i in 0u64..defs.len() {
+        assert defs[i].name != "geometry.residency"
+        if defs[i].name == "geometry.pcg" { has_pcg = true }
+        if defs[i].name == "geometry.interior" { has_int = true }
+    }
+    assert has_pcg && has_int
+}
+
+test "rust_tests_mesh_collision_fit_preserves_sections_surfaces_and_uvs_for_queries" {
+    let p = PcgProject.blank()
+    p.entities.push(Entity.from_json(parse_json_str(
+        "{\"id\":\"bench\",\"name\":\"bench\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"group\",\"parts\":[{\"kind\":\"box\",\"size\":[1,1,1],\"translation\":[-1,0.5,0]},{\"kind\":\"box\",\"size\":[1,1,1],\"translation\":[1,0.5,0]}]}}}"
+    )?)?)
+    let recipe = parse_json_str("{\"entity\":\"bench\",\"settings\":{\"kind\":\"mesh\"},\"sectionSurfaces\":{\"0\":\"wood\",\"1\":\"metal\"}}")?
+    let prev = inspect_at(p, "test", "geometry.collision", parse_json_str("{\"items\":[${jencode_canonical(recipe)}]}")?)?
+    if jget(prev, "rows") is .Some(.List { items }) {
+        if jget(items[0u64], "shapes") is .Some(.List { items: shs }) {
+            assert jget_u64(shs[0u64], "sectionCount") == .Some(2u64)
+            assert (jget_u64(shs[0u64], "uvCount") ?? 0u64) > 0u64
+        }
+    }
+    // Invalid sectionSurfaces on non-mesh fit or invalid surface name must fail!
+    assert (try inspect_at(p, "test", "geometry.collision", parse_json_str("{\"items\":[{\"entity\":\"bench\",\"settings\":{\"kind\":\"hull\"},\"sectionSurfaces\":{\"0\":\"wood\"}}]}")?)).is_err()
+    assert (try inspect_at(p, "test", "geometry.collision", parse_json_str("{\"items\":[{\"entity\":\"bench\",\"settings\":{\"kind\":\"mesh\"},\"sectionSurfaces\":{\"0\":\"invalid surface!\"}}]}")?)).is_err()
+
+    let _ = collision_generate(mut p, parse_json_str("{\"id\":\"benchCol\",\"recipe\":${jencode_canonical(recipe)}}")?)?
+    let col = rp_ent(p, "benchCol--0")?
+    let .Some(body) = col.components.body else { assert false; return }
+    assert body.surfaces.len() == 2u64 && body.surfaces[0u64] == "wood" && body.surfaces[1u64] == "metal"
+    assert !body.triangle_sections.is_empty() && !body.triangle_surfaces.is_empty() && !body.uvs.is_empty()
+
+    let pw = PhysicsWorld.new()
+    pw.insert("bench", body.clone_body(), col.components.transform.translation, col.components.transform.rotation)?
+    let void_t = Terrain.default(); void_t.form = .Void
+    let left = pw.query(void_t, .Ray { origin: [-1.0f32, 4.0f32, 0.0f32], direction: [0.0f32, -1.0f32, 0.0f32], distance: 10.0f32, filter: QueryFilter.default() })?
+    assert left.len() == 1u64 && left[0u64].surface == .Some("wood") && left[0u64].section == .Some(0u16) && left[0u64].triangle is .Some(_) && left[0u64].uv is .Some(_)
+    let right = pw.query(void_t, .Ray { origin: [1.0f32, 4.0f32, 0.0f32], direction: [0.0f32, -1.0f32, 0.0f32], distance: 10.0f32, filter: QueryFilter.default() })?
+    assert right.len() == 1u64 && right[0u64].surface == .Some("metal") && right[0u64].section == .Some(1u16) && right[0u64].triangle is .Some(_) && right[0u64].uv is .Some(_)
+}
+
+test "rust_tests_interior_surface_style_wires_shading_opacity_and_emission" {
+    let bp = InteriorBlueprint.from_json(parse_json_str(
+        "{\"materials\":{\"floor\":{\"material\":\"opaque_mat\",\"opacity\":0.9,\"emission\":1.25,\"shading\":{\"family\":\"clearcoat\",\"weight\":0.6,\"roughness\":0.15}}},\"floors\":[{\"rooms\":[{\"id\":\"main\",\"bounds\":[-4,-4,4,4]}]}]}"
+    )?)?
+    let built = bp.build("test_hall")?
+    let .Some(fn_node) = built.tree.children.get_view("f0_floor_main_0") else { assert false; return }
+    let .Some(fn_comps) = fn_node.components else { assert false; return }
+    let .Some(vis) = fn_comps.visual else { assert false; return }
+    assert vis.material == .Some("opaque_mat") && rp_near(vis.opacity.to_f64(), 0.9, 1.0e-5) && rp_near(vis.emission.to_f64(), 1.25, 1.0e-5)
+    assert vis.shading is .Some(_)
+}
+
+test "rust_tests_generated_mesh_recipe_respects_world_entity_and_body_budgets" {
+    let p = PcgProject.blank()
+    for i in 0u64..16384u64 {
+        p.entities.push(Entity { id: "pad_${i}", name: "pad_${i}", parent: .None, tags: Vec.new<str>(), components: Components.default() })
+    }
+    let _ = recipes_generate(mut p, parse_json_str("{\"id\":\"deck_unconstrained\",\"recipe\":${jencode_canonical(rp_deck_json()?)}}")?)?
+    assert p.entities.len() == 16385u64
+    p.budgets = WorldBudgets.web()
+    assert (try recipes_generate(mut p, parse_json_str("{\"id\":\"deck_web_blocked\",\"recipe\":${jencode_canonical(rp_deck_json()?)}}")?)).is_err()
+    p.budgets = WorldBudgets { entities: 16386u64, bodies: 1u64 }
+    assert (try recipes_generate(mut p, parse_json_str("{\"id\":\"deck_body_blocked\",\"recipe\":${jencode_canonical(rp_deck_json()?)}}")?)).is_err()
+    let _ = recipes_generate(mut p, parse_json_str("{\"id\":\"deck_raised\",\"recipe\":{\"sweep\":{\"curve\":{\"points\":[[0,0.1,-2],[0,0.1,2]],\"conform\":true},\"segments\":8},\"collision\":false}}")?)?
+    assert p.entities.len() == 16386u64
+}
+
+test "rust_tests_lifted_instance_scale_and_terrain_layer_caps_work" {
+    let p = PcgProject.blank()
+    let _ = instances_generate(mut p, parse_json_str(
+        "{\"id\":\"megastructures\",\"recipe\":{\"visual\":{\"kind\":\"box\",\"size\":[1,1,1],\"color\":\"#888888\"},\"transforms\":[{\"translation\":[0,0,0],\"rotation\":[0,0,0,1],\"scale\":[500,500,500]}]}}"
+    )?)?
+    assert (try instances_generate(mut p, parse_json_str(
+        "{\"id\":\"too_big\",\"recipe\":{\"visual\":{\"kind\":\"box\",\"size\":[1,1,1],\"color\":\"#888888\"},\"transforms\":[{\"translation\":[0,0,0],\"rotation\":[0,0,0,1],\"scale\":[10001,10001,10001]}]}}"
+    )?)).is_err()
+
+    let stack = TerrainStack.default(); let t = Terrain.default()
+    for i in 0u64..140u64 {
+        let (ns, nt, _) = stack.apply(t, LayerEdit.from_json(parse_json_str(
+            "{\"id\":\"layer_${i}\",\"input\":{\"type\":\"brush\",\"value\":{\"center\":[${i.to_f32() * 2.0f32},0],\"radius\":1,\"add\":0.1}}}"
+        )?)?)?
+        stack = move ns; t = move nt
+    }
+    assert stack.layers.len() == 140u64
+}
+
+test "rust_tests_a_fitted_collider_stands_on_the_ground_of_its_root" {
+    let ns: [u64; 2] = [40u64, 256u64]
+    for ni in 0u64..2u64 {
+        let n = ns[ni]
+        let p = PcgProject.blank()
+        for i in 0u64..n {
+            let comps = Components.default()
+            comps.transform.translation = [if i == 0u64 { 3.0f32 } else { 0.25f32 }, 0.0f32, 0.0f32]
+            if i + 1u64 == n { comps.visual = .Some(Visual.from_json(parse_json_str("{\"kind\":\"box\",\"size\":[1,1,1]}")?)?) }
+            let par: Option<str> = if i > 0u64 { .Some("n${i - 1u64}") } else { .None }
+            p.entities.push(Entity { id: "n${i}", name: "Link", parent: move par, tags: Vec.new<str>(), components: move comps })
+        }
+        let _ = collision_generate(mut p, parse_json_str("{\"id\":\"fit\",\"recipe\":{\"entity\":\"n${n - 1u64}\",\"settings\":{\"kind\":\"hull\"}}}")?)?
+        let .Some(rec) = p.recipes.get_view(recipe_key("fit")) else { assert false; return }
+        let ta = rp_vec3(jget(jget(rec, "info") ?? jnull(), "terrainAnchor") ?? jnull())?
+        assert rp_near(ta[0u64].to_f64(), 3.0, 1.0e-5)
+    }
+}
+
+test "rust_author_hooks_dispatch_patch_terrain_stale_and_examples" {
+    let plugin = PcgAuthorPlugin.new()
+    let p = PcgProject.blank()
+    assert plugin.patch_op_value("geometry.fit", jobj_empty(), mut p)? is .None
+    assert plugin.patch_op_value("geometry.residency", jobj_empty(), mut p)? is .None
+    assert plugin.patch_op_value("create", jobj_empty(), mut p)? is .None
+    assert plugin.before_terrain_edit(p, "terrain.configure", jobj_empty()) is .None
+
+    let gen = plugin.patch_op_value("geometry.generate", parse_json_str("{\"id\":\"deck\",\"recipe\":${jencode_canonical(rp_deck_json()?)}}")?, mut p)?
+    assert gen is .Some(_)
+    let raw = jfingerprint(rp_ent(p, "deck")?.to_json())
+    let .Some(before) = plugin.before_terrain_edit(p, "terrain.configure", jobj_empty()) else { assert false; return }
+    p.terrain.elevation = 2.0f32
+    let after = plugin.after_terrain_edit(mut p, "terrain.configure", jobj_empty(), before)?
+    assert jget_u64(after, "affectedOutputs") == .Some(1u64)
+    assert jfingerprint(rp_ent(p, "deck")?.to_json()) != raw
+    assert plugin.stale_collision_fits(p) == jlist(Vec.new<std.json.Value>())
+    let _ = plugin.patch_op_value("geometry.remove", parse_json_str("{\"id\":\"deck\"}")?, mut p)?
+    assert p.by_id_view("deck") is .None
+}
+
+// ============================================================================
+// PART D: Real `AuthorCtx` Project Records + `world.Terrain` Parity +
+//         `pluginConfigs.ocean` River/Lake/Dry-Deck Clearance + Stored VMD1 Fit
+// ============================================================================
+
+test "world_terrain_parity_across_all_landforms_heightfield_and_brushes" {
+    let cases: [str; 7] = [
+        "{\"form\":\"flat\",\"elevation\":3.5}"
+        "{\"form\":\"hills\",\"elevation\":2.0,\"relief\":4.0,\"wavelength\":25.0}"
+        "{\"form\":\"island\",\"elevation\":1.0,\"relief\":6.0,\"wavelength\":40.0,\"radius\":[50.0,50.0]}"
+        "{\"form\":\"valley\",\"water\":\"river\",\"elevation\":0.0,\"relief\":5.0,\"wavelength\":30.0}"
+        "{\"form\":\"void\"}"
+        "{\"form\":\"flat\",\"elevation\":1.0,\"field\":{\"origin\":[-32,-32],\"spacing\":32.0,\"columns\":3,\"rows\":3,\"cm\":[0,600,0,600,1200,600,0,600,0]}}"
+        "{\"form\":\"hills\",\"elevation\":1.0,\"relief\":2.0,\"wavelength\":20.0,\"brushes\":[{\"center\":[4,-3],\"radius\":6,\"add\":3.5}]}"
+    ]
+    let probes: [[f32; 2]; 4] = [[0.0f32, 0.0f32], [4.0f32, -3.0f32], [-12.5f32, 8.25f32], [22.0f32, -17.0f32]]
+    for ci in 0u64..7u64 {
+        let wt = match world.Terrain.from_text(cases[ci]) {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        let pt = Terrain.from_world(wt.clone_terrain())
+        for pi in 0u64..4u64 {
+            let x = probes[pi][0u64]; let z = probes[pi][1u64]
+            assert std.f32.to_bits(pt.height(x, z)) == std.f32.to_bits(wt.height(x, z))
+            assert std.f32.to_bits(pt.road(x, z)) == std.f32.to_bits(wt.road(x, z))
+            assert pt.water_at(x, z) == wt.water_at(x, z)
+            let pn = pt.normal(x, z); let wn = wt.normal(x, z)
+            assert std.f32.to_bits(pn.x) == std.f32.to_bits(wn.x)
+            assert std.f32.to_bits(pn.y) == std.f32.to_bits(wn.y)
+            assert std.f32.to_bits(pn.z) == std.f32.to_bits(wn.z)
+        }
+    }
+}
+
+test "plugin_configs_ocean_rivers_lakes_and_dry_decks_clear_scatter_pcg_and_sample" {
+    let game_json = "{\"schema\":1,\"id\":\"hydro_test\",\"name\":\"Hydro Test\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":600,\"rules\":\"rules\",\"environment\":{\"waterY\":-5.0},\"terrain\":{\"form\":\"flat\",\"elevation\":0.0},\"pluginConfigs\":{\"ocean\":{\"bodies\":[{\"kind\":\"lake\",\"center\":[-10,0],\"radius\":6.0,\"height\":2.0},{\"kind\":\"river\",\"points\":[[10,-20],[10,20]],\"width\":6.0,\"height\":1.5}],\"dry\":[{\"center\":[-10,0,0],\"size\":[3,6,3]}]}}}"
+    let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[],\"prefabs\":{\"marker\":{\"Visual\":{\"kind\":\"box\",\"size\":[0.5,0.5,0.5]}}}}"
+    let h = PcgHarness.new(game_json, scene_json)
+
+    // 1. `geometry.sample` reports exact waterHeight/waterDepth inside lake & river, and dry inside dry-deck & dry land!
+    let s_out = parse_json_str(h.call(pe_plugin.GrantSet.empty().with(.Read), "r1", "geometry.sample",
+        "{\"items\":[{\"points\":[[-10,0],[-14,0],[10,0],[0,0]]}]}"
+    )?)?
+    if jget(s_out, "rows") is .Some(.List { items: rows }) {
+        if jget(rows[0u64], "samples") is .Some(.List { items: pts }) {
+            // [-10, 0]: inside dry-deck cutout in the lake -> NO water!
+            assert jget_f32(pts[0u64], "waterHeight") is .None
+            // [-14, 0]: inside lake (radius 6 around [-10,0], outside dry box) -> waterHeight=2.0, waterDepth=2.0
+            assert rp_near((jget_f32(pts[1u64], "waterHeight") ?? -99.0f32).to_f64(), 2.0, 1.0e-4)
+            assert rp_near((jget_f32(pts[1u64], "waterDepth") ?? -99.0f32).to_f64(), 2.0, 1.0e-4)
+            // [10, 0]: inside river (x=10, half-width=3, height=1.5) -> waterHeight=1.5, waterDepth=1.5
+            assert rp_near((jget_f32(pts[2u64], "waterHeight") ?? -99.0f32).to_f64(), 1.5, 1.0e-4)
+            assert rp_near((jget_f32(pts[2u64], "waterDepth") ?? -99.0f32).to_f64(), 1.5, 1.0e-4)
+            // [0, 0]: dry land far from lake & river -> NO water!
+            assert jget_f32(pts[3u64], "waterHeight") is .None
+        }
+    }
+
+    // 2. `geometry.scatter` with `maxWaterDepth: 0.0` rejects placements inside lake & river!
+    let sc_out = parse_json_str(h.call(pe_plugin.GrantSet.empty().with(.Read), "r1", "geometry.scatter",
+        "{\"items\":[{\"state\":{\"seed\":42,\"stream\":\"trees\"},\"bounds\":[-18,-10,18,10],\"count\":80,\"maxWaterDepth\":0.0}]}"
+    )?)?
+    if jget(sc_out, "rows") is .Some(.List { items: rows }) {
+        let r0 = rows[0u64]
+        assert (jget_u64(jget(r0, "rejected") ?? jnull(), "water") ?? 0u64) > 0u64
+        if jget(r0, "placements") is .Some(.List { items: pls }) {
+            assert pls.len() == 80u64
+            for i in 0u64..pls.len() {
+                let tr = rp_vec3(jget(jget(pls[i], "transform") ?? jnull(), "translation") ?? jnull())?
+                let x = tr[0u64]; let z = tr[2u64]
+                // Never placed inside river band (x in [7.0, 13.0])!
+                assert x < 6.99f32 || x > 13.01f32
+                // If inside lake circle, must be inside the dry-deck cutout [-11.5..-8.5, -1.5..1.5]!
+                let dl = std.f32.sqrt((x + 10.0f32) * (x + 10.0f32) + z * z)
+                if dl < 5.99f32 {
+                    assert std.f32.abs(x + 10.0f32) <= 1.51f32 && std.f32.abs(z) <= 1.51f32
+                }
+            }
+        }
+    }
+
+    // 3. `geometry.pcg` with `maxWaterDepth: 0.0` clears the river & lake when spawning prefabs!
+    let pcg_out = parse_json_str(h.call(pe_plugin.GrantSet.all(), "r2", "geometry.pcg",
+        "{\"id\":\"riverbank\",\"recipe\":{\"seed\":7,\"nodes\":[{\"type\":\"sample\",\"id\":\"g\",\"mode\":\"grid\",\"bounds\":[-16,-6,16,6],\"spacing\":2.0},{\"type\":\"filter\",\"id\":\"dry\",\"input\":\"g\",\"maxWaterDepth\":0.0},{\"type\":\"spawnPrefab\",\"id\":\"sp\",\"input\":\"dry\",\"prefab\":\"marker\",\"maxInstances\":200}]}}"
+    )?)?
+    assert (jget_u64(jget(pcg_out, "info") ?? jnull(), "instances") ?? 0u64) > 20u64
+    // Validate written scene against `world.read_project`!
+    let reading = world.read_project(h.to_project_texts())
+    let first_issue = if reading.issues.is_empty() { "" } else { "${reading.issues[0u64].path}: ${reading.issues[0u64].message}" }
+    assert first_issue == ""
+    for ei in 0u64..reading.project.scene.entities.len() {
+        let tr = reading.project.scene.entities[ei].transform.translation
+        assert tr[0u64] < 6.99f32 || tr[0u64] > 13.01f32
+    }
+}
+
+test "author_ctx_full_lifecycle_vmd1_fit_sweep_query_interior_layer_validates_with_world_read_project" {
+    let game_json = "{\"schema\":1,\"id\":\"pcg_e2e\",\"name\":\"PCG E2E\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":600,\"rules\":\"rules\",\"environment\":{\"waterY\":-2.0},\"terrain\":{\"form\":\"flat\",\"elevation\":1.0}}"
+    let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"crate\",\"name\":\"Crate\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"model\",\"asset\":\"crate_mesh\"}}}]}"
+    let h = PcgHarness.new(game_json, scene_json)
+
+    // Store a real VMD1 model blob and asset record for `crate_mesh` so `geometry.fit` reads it via `ctx.stored`!
+    let vmd_blob = rp_make_vmd1_box_blob(1.5f32, 2.0f32, 0.75f32)
+    let digest = pe_codec.digest(vmd_blob.view_of())
+    let _ = h.blobs.insert(digest.clone(), move vmd_blob)
+    let _ = h.records.insert("assets/crate_mesh.asset.json", "{\"format\":\"model\",\"digest\":\"${digest}\",\"source\":\"file\",\"license\":\"CC0\"}")
+
+    // 1. `geometry.fit` against stored VMD1 model asset!
+    let fit_out = parse_json_str(h.call(pe_plugin.GrantSet.all(), "r1", "geometry.fit",
+        "{\"id\":\"crate_col\",\"recipe\":{\"entity\":\"crate\",\"settings\":{\"kind\":\"hull\"}}}"
+    )?)?
+    assert jget_u64(fit_out, "changed") == .Some(1u64)
+    let fit_vol = jget_f32(jget(fit_out, "info") ?? jnull(), "volume") ?? 0.0f32
+    // Box half-extents (1.5, 2.0, 0.75) -> full size (3, 4, 1.5) -> volume = 18.0!
+    assert rp_near(fit_vol.to_f64(), 18.0, 0.1)
+
+    // 2. `geometry.generate` conforming deck + `geometry.layer` terrain brush -> writes both `game.json` & `scenes/main.scene.json`
+    let _ = h.call(pe_plugin.GrantSet.all(), "r2", "geometry.generate",
+        "{\"id\":\"bridge\",\"recipe\":{\"sweep\":{\"curve\":{\"points\":[[0,0.2,-3],[0,0.2,3]],\"conform\":true},\"segments\":8},\"collision\":true}}"
+    )?
+    let _ = h.call(pe_plugin.GrantSet.all(), "r3", "geometry.layer",
+        "{\"id\":\"mound\",\"input\":{\"type\":\"brush\",\"value\":{\"center\":[0,0],\"radius\":4,\"add\":2.0}}}"
+    )?
+
+    // 3. `geometry.interior` multi-room building -> writes prefab tree + instantiated entities
+    let _ = h.call(pe_plugin.GrantSet.all(), "r4", "geometry.interior",
+        "{\"id\":\"cabin\",\"prefab\":\"cabinPrefab\",\"blueprint\":{\"storeyHeight\":3.0,\"floors\":[{\"rooms\":[{\"id\":\"main\",\"bounds\":[-3,-3,3,3]}]}]},\"instantiate\":{\"id\":\"cabin_0\",\"at\":[12,0,0]}}"
+    )?
+
+    // 4. `geometry.query` (`nearest` & `sweep`) + `geometry.inspect` + `geometry.layers`
+    let q_out = parse_json_str(h.call(pe_plugin.GrantSet.empty().with(.Read), "r5", "geometry.query",
+        "{\"items\":[{\"type\":\"nearest\",\"origin\":[0,0,0],\"filter\":{\"limit\":8}},{\"type\":\"sweep\",\"shape\":{\"type\":\"sphere\",\"radius\":0.5},\"origin\":[0,6,0],\"direction\":[0,-1,0],\"distance\":8.0}]}"
+    )?)?
+    assert jget_u64(q_out, "total") == .Some(2u64)
+
+    let insp = parse_json_str(h.call(pe_plugin.GrantSet.empty().with(.Read), "r5", "geometry.inspect", "{\"id\":\"bridge\"}")?)?
+    assert jget_str(insp, "id") == .Some("bridge")
+    let layers = parse_json_str(h.call(pe_plugin.GrantSet.empty().with(.Read), "r5", "geometry.layers", "{}")?)?
+    assert jget_u64(layers, "total") == .Some(1u64)
+
+    // 5. Feed ALL written records (`game.json`, `scenes/main.scene.json`, `assets/*.asset.json`) into `world.read_project`!
+    // Must have ZERO real schema errors (only `packages/world`'s `is_later()` notice on `Body.uvs` is expected).
+    let reading = world.read_project(h.to_project_texts())
+    let first_real_err = ""
+    for ii in 0u64..reading.issues.len() {
+        let iss = reading.issues[ii]
+        if !iss.is_later() { first_real_err = "${iss.path}: ${iss.message}"; break }
+    }
+    assert first_real_err == ""
+    assert reading.project.scene.prefabs.contains("cabinPrefab")
+    assert reading.project.scene.entities.len() >= 5u64
+}

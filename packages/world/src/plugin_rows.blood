@@ -23,3 +23,30 @@ pub fn PluginRows.of<T: std.Pod + std.Copy>(rows: [T]) -> PluginRows {
 
 /// What the script gets
 pub fn PluginRows.bytes_view(r: PluginRows) -> [u8] { r.bytes.view_of() }
+
+/// Reassemble a plugin answer that crossed a host boundary as a stride and a separate payload.
+pub fn PluginRows.from_payload(stride: u32, payload: [u8]) -> Result<PluginRows, str> {
+    if stride == 0u32 || payload.len() % stride.to_u64() != 0u64 {
+        return .Err("plugin_rows: malformed row buffer")
+    }
+    let bytes = Vec.with_capacity<u8>(4u64 + payload.len())
+    for shift in [0u64, 8u64, 16u64, 24u64] { bytes.push(((stride.to_u64() >> shift) & 255u64).to_u8()) }
+    bytes.push_bytes(payload)
+    .Ok(PluginRows { bytes: move bytes })
+}
+
+test "typed plugin row payloads preserve stride and complete rows" {
+    let payload: [u8; 4] = [17u8, 19u8, 23u8, 29u8]
+    let .Ok(answer) = PluginRows.from_payload(2u32, payload) else { assert false; return }
+    let bytes = answer.bytes_view()
+    assert bytes.len() == 8u64 && bytes[0u64] == 2u8 && bytes[3u64] == 0u8 && bytes[7u64] == 29u8
+    assert PluginRows.from_payload(3u32, payload) is .Err(_)
+    assert PluginRows.from_payload(0u32, payload) is .Err(_)
+}
+
+/// Take an independent copy when a host query lends rows held by a plugin.
+pub fn PluginRows.owned_rows(rows: PluginRows) -> PluginRows {
+    let bytes = Vec.with_capacity<u8>(rows.bytes.len())
+    bytes.push_bytes(rows.bytes.view_of())
+    PluginRows { bytes: move bytes }
+}

@@ -173,12 +173,12 @@ def author(client, out):
     assert not older["compatible"] and any("morph" in issue["message"] for issue in older["issues"])
     donor = client("models.compatibility", id="crown", replacement="crown-variant", mode="mesh")
     assert donor["compatible"] and donor["models"][0]["morphTargets"] == 5, donor
-    script = """
-function step(f) {
-  const control = {node:"crown",target:"drift",weight:-.25,mix:.5}
-  return {actors:{flower:{clip:"bloom",animation:{morphs:[control]}}},state:{n:f.tick}}
+    script = r"""@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0i64) catch { _ => 0i64 }
+    .Ok("{\"actors\":{\"flower\":{\"clip\":\"bloom\",\"animation\":{\"morphs\":[{\"node\":\"crown\",\"target\":\"drift\",\"weight\":-0.25,\"mix\":0.5}]}}},\"state\":{\"n\":${tick}}}")
 }
-return {step}
 """
     ops = [
         dict(op="terrain.configure", value=dict(form="flat", water="dry", turf="#373f44")),

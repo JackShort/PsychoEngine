@@ -1,21 +1,90 @@
-// Pure-Venom module converted from `plugins/modeler/src/screw.psy` (`caps: []`, `@deterministic`).
-// Links the screw joints of a model that model.build placed. It is yours to change.
-// Physics has no screw, so each is two joints: a hinge that turns the part and a
-// slider under it, on a small body that nobody sees. This moves the slider as far
-// as the hinge has turned, up to one tick late.
-
-priv fn push_module_manifest(mut out: std.bytes.Bytes) {
-    out.push_str("{\"module\":\"plugins/modeler/src/screw.venom\",\"kind\":\"authoring-library\",\"exports\":[\"turnScrews\",\"wrap\",\"read\"],\"functions\":[\"turnScrews\",\"wrap\",\"read\"],\"constants\":{},\"sourceLines\":39}")
+// Each screw sits on a small moving carriage. Count hinge rotations
+// across the -pi/pi boundary, then drive its slider to match the pitch.
+@derive(std.Json)
+pub struct Turning {
+    pub id: str
+    pub turned: f64 = 0.0
+    pub middle: f64 = 0.0
+    pub rate: f64 = 0.0
+    pub slide: f64 = 0.0
 }
 
-@deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let op = cur.str_or("op", "describe") catch { _ => "describe" }
-    let out = std.bytes.Bytes.with_capacity(1024u64)
-    out.push_str("{\"op\":\"${op}\",\"module\":")
-    push_module_manifest(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+@derive(std.Json)
+pub struct State {
+    pub screws: Vec<Turning> = []
+}
+
+priv struct Screw {
+    id: str
+    slide: str
+    climb: f64
+    limits: [f64; 2]
+}
+
+priv fn table() -> Vec<Screw> {
+    [
+        // SCREW_TABLE
+    ]
+}
+
+@derive(std.Json)
+priv struct Reading {
+    angle: Option<f64> = .None
+    travel: Option<f64> = .None
+}
+
+@derive(std.Json)
+priv struct Motor { motorSpeed: f64 }
+
+@derive(std.Json)
+priv struct Stops { limits: [f64; 2] }
+
+@derive(std.Json)
+priv struct MotorAndStops { motorSpeed: f64, limits: [f64; 2] }
+
+priv fn wrapped(a: f64) -> f64 {
+    let tau = 6.283185307179586
+    a - tau * std.f64.floor(a / tau + 0.5)
+}
+
+// Supply target angular speeds in radians per second. The hinge also
+// responds to torques, with the slider following one tick behind.
+pub fn turn_screws(mut f: pe.Frame, mut kept: Vec<Turning>, speeds: Map<str, f64>) {
+    for screw in table() {
+        let .Some(hinge) = f.joint<Reading>(screw.id) else { continue }
+        let .Some(slider) = f.joint<Reading>(screw.slide) else { continue }
+        let .Some(angle) = hinge.angle else { continue }
+        let .Some(travel) = slider.travel else { continue }
+        let i = 0u64
+        while i < kept.len() && kept[i].id != screw.id { i += 1 }
+        if i == kept.len() { kept.push(Turning { id: screw.id.clone() }) }
+        let delta = wrapped(angle - kept[i].turned)
+        let turned = kept[i].turned + delta
+        kept[i].turned = turned
+        let rate = speeds.get_cloned(screw.id) ?? 0.0
+        let changed = kept[i].rate != rate
+        if std.f64.abs(turned - kept[i].middle) > 1.0 {
+            kept[i].middle = turned
+            let near = wrapped(turned) - turned
+            let lo = if turned - 3.0 > screw.limits[0] { turned - 3.0 } else { screw.limits[0] }
+            let hi = if turned + 3.0 < screw.limits[1] { turned + 3.0 } else { screw.limits[1] }
+            let limits = [lo + near, hi + near]
+            if changed { f.tune_joint(screw.id, MotorAndStops { motorSpeed: rate, limits }) }
+            else { f.tune_joint(screw.id, Stops { limits }) }
+        } else if changed { f.tune_joint(screw.id, Motor { motorSpeed: rate }) }
+        kept[i].rate = rate
+        let short = turned * screw.climb - travel
+        let slide = if std.f64.abs(short) < 1.0e-5 && std.f64.abs(delta) < 1.0e-4 { 0.0 }
+            else { (short + delta * screw.climb) / f.dt.to_f64() }
+        if kept[i].slide != slide {
+            f.tune_joint(screw.slide, Motor { motorSpeed: slide })
+            kept[i].slide = slide
+        }
+    }
+}
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let speeds = Map.new<str, f64>()
+    // speeds.insert("ID_EXAMPLE", 3.0)
+    turn_screws(mut f, mut s.screws, speeds)
 }

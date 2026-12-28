@@ -1,0 +1,790 @@
+/// Real Portable UI session (`WebUiSession`) backed by `packages/interface` (`Surface`, `Atlas`,
+/// `Package`, `Sheet`, `Piece`, `Viewport`, `Opening`, `Diegetic`) for `targets/player-web`.
+///
+/// Supports loading `.pui` bundles (`Surface.load` / hot `Surface.replace`) AND raw CSS + Piece JSON trees,
+/// two-stage interactive event routing (`route_events` -> JS `ui.psy` `handle`/`view` -> `frame`),
+/// live `semantics` emission, accessibility trees (`inspect`), snapshots/restores, and real
+/// `interface.UiDraw` quads/panels for `pe_render.encode_ui_overlay`.
+///
+/// 100% Pure Venom (`caps: []`, zero FFI, zero host imports, Wasm32-clean).
+namespace pe_player_web
+
+pub struct WebUiSession {
+    pub surface: Option<interface.Surface>
+    pub atlas: Option<interface.Atlas>
+    pub rollback_events: Vec<std.json.Value>
+    pub viewport: interface.Viewport
+    pub time_ms: f32
+    pub loaded: bool
+    pub last_info: str
+    pub last_route: str
+    pub last_feedback: str
+    pub last_quiet_feedback: str
+    pub last_out: str
+    pub last_err: str
+}
+
+pub fn WebUiSession.new(width: u32, height: u32) -> WebUiSession {
+    let vp = interface.Viewport.default()
+    vp.size = [
+        if width > 0u32 { width.to_f32() } else { 1280.0f32 },
+        if height > 0u32 { height.to_f32() } else { 720.0f32 },
+    ]
+    let quiet = "{\"backend\":\"wgpu\",\"focus\":\"\",\"locale\":\"en\",\"autofocusPending\":false,\"input\":[],\"errors\":[],\"modal\":false,\"stack\":[],\"editing\":false,\"digest\":\"\",\"quadCount\":0,\"panelCount\":0,\"commands\":[],\"semantics\":[]}"
+    WebUiSession {
+        surface: .None
+        atlas: .None
+        rollback_events: Vec.new<std.json.Value>()
+        viewport: move vp
+        time_ms: 0.0f32
+        loaded: false
+        last_info: "{}"
+        last_route: "{\"events\":[],\"results\":[],\"errors\":[],\"scroll\":{},\"locale\":\"en\",\"theme\":\"\",\"strings\":{},\"focus\":\"\"}"
+        last_feedback: quiet.clone()
+        last_quiet_feedback: quiet
+        last_out: ""
+        last_err: ""
+    }
+}
+
+@inline(never)
+pub fn WebUiSession.new_boxed(width: u32, height: u32) -> std.Box<WebUiSession> {
+    std.Box.new(WebUiSession.new(width, height))
+}
+
+priv fn push_fields_json(mut jb: world.JsonBuf, f: interface.Fields) {
+    jb.push_byte(123u8)
+    for i in 0u64..f.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if f.key_at(i) is .Some(k) && f.val_at_view(i) is .Some(v) {
+            jb.push_key(k)
+            jb.push_str(v)
+        }
+    }
+    jb.push_byte(125u8)
+}
+
+priv fn build_ui_info_json(surf: interface.Surface, replaced: bool) -> (str, str) {
+    let code_str = std.text.from_utf8_lossy(surf.package.code.view_of())
+    let load_jb = world.JsonBuf.with_capacity(256u64)
+    load_jb.push_raw("{\"pass\":\"interface\",\"package\":")
+    load_jb.push_str(surf.package.digest)
+    load_jb.push_raw(",\"digest\":")
+    load_jb.push_str(surf.package.digest)
+    load_jb.push_raw(",\"revision\":")
+    load_jb.push_u32(surf.revision)
+    load_jb.push_raw(",\"nodes\":")
+    load_jb.push_u64(surf.tree.nodes.len())
+    load_jb.push_raw(",\"replaced\":")
+    load_jb.push_bool(replaced)
+    load_jb.push_byte(125u8)
+    let load_report = load_jb.into_str()
+
+    let info_jb = world.JsonBuf.with_capacity(512u64 + code_str.len())
+    info_jb.push_raw("{\"pass\":\"interface\",\"package\":")
+    info_jb.push_str(surf.package.digest)
+    info_jb.push_raw(",\"digest\":")
+    info_jb.push_str(surf.package.digest)
+    info_jb.push_raw(",\"revision\":")
+    info_jb.push_u32(surf.revision)
+    info_jb.push_raw(",\"nodes\":")
+    info_jb.push_u64(surf.tree.nodes.len())
+    info_jb.push_raw(",\"replaced\":")
+    info_jb.push_bool(replaced)
+    info_jb.push_raw(",\"focus\":")
+    info_jb.push_str(surf.router.input.focus)
+    info_jb.push_raw(",\"code\":")
+    info_jb.push_str(code_str)
+    info_jb.push_raw(",\"initial\":")
+    info_jb.push_raw(std.json.Value.encode(surf.package.config.initial))
+    info_jb.push_raw(",\"locale\":")
+    info_jb.push_str(surf.package.config.locale)
+    info_jb.push_raw(",\"theme\":")
+    info_jb.push_str(surf.package.config.theme)
+    info_jb.push_raw(",\"hotKeys\":")
+    push_fields_json(mut info_jb, surf.package.config.hot_keys)
+    info_jb.push_raw(",\"strings\":{")
+    for i in 0u64..surf.package.config.strings.len() {
+        if i > 0u64 { info_jb.push_byte(44u8) }
+        if surf.package.config.strings.key_at(i) is .Some(loc) && surf.package.config.strings.val_at_view(i) is .Some(tbl) {
+            info_jb.push_key(loc)
+            push_fields_json(mut info_jb, tbl.clone_map())
+        }
+    }
+    info_jb.push_raw("},\"planar\":")
+    info_jb.push_bool(!(surf.package.config.plane is .None))
+    info_jb.push_byte(125u8)
+    (load_report, info_jb.into_str())
+}
+
+pub fn WebUiSession.ensure_default_surface(mut u: WebUiSession) {
+    if u.surface is .Some(_) { return }
+    let pkg = interface.Package.empty()
+    let _ = try pkg.fonts.add("system", build_synthetic_ttf())
+    pkg.refresh_digest()
+    let surf = interface.Surface.new(move pkg)
+    let (rep, info) = build_ui_info_json(surf, false)
+    let atlas: Option<interface.Atlas> = match try interface.Atlas.from_package(surf.package) {
+        .Ok(a) => Option<interface.Atlas>.Some(move a)
+        .Err(_) => Option<interface.Atlas>.None
+    }
+    u.surface = .Some(move surf)
+    u.atlas = move atlas
+    u.last_info = move info
+    u.last_out = move rep
+}
+
+/// Loads (or hot-replaces) a compiled `.pui` (`PUI0001`) portable UI bundle into `interface.Surface`.
+pub fn WebUiSession.load_pui(mut u: WebUiSession, bytes: [u8]) -> Result<(), str> {
+    if bytes.is_empty() {
+        u.ensure_default_surface()
+        u.loaded = true
+        return .Ok(())
+    }
+    let is_pui = bytes.len() >= 8u64 && bytes[0u64] == 80u8 && bytes[1u64] == 85u8 && bytes[2u64] == 73u8
+    if is_pui && u.surface is .Some(_) {
+        let taken = std.mem.replace(mut u.surface, Option<interface.Surface>.None)
+        if taken is .Some(existing) {
+            let pkg = interface.Package.open_pui(bytes) catch { e => {
+                u.surface = .Some(move existing)
+                u.last_err = e.message()
+                return .Err(e.message())
+            } }
+            let mounting: Option<Vec<interface.Piece>> = if pkg.code.is_empty() { .None }
+                else { .Some(Vec.new<interface.Piece>()) }
+            let atlas = existing.stage_replacement(move pkg,move mounting) catch { e => {
+                u.surface = .Some(move existing)
+                u.last_err = e.message()
+                return .Err(e.message())
+            } }
+            let (rep, info) = build_ui_info_json(existing,true)
+            u.surface = .Some(move existing)
+            u.rollback_events.clear()
+            u.atlas = .Some(move atlas)
+            u.loaded = true
+            u.last_err = ""
+            u.last_info = move info
+            u.last_out = move rep
+            return .Ok(())
+        }
+    }
+    let surf = interface.Surface.load(bytes) catch { e => {
+        // Fallback: if UTF-8 CSS text was passed instead of binary PUI0001, parse as stylesheet!
+        let maybe_css = std.text.from_utf8_lossy(bytes)
+        if !maybe_css.trim().is_empty() && bytes[0u64] != 80u8 {
+            return u.load_css(maybe_css)
+        }
+        u.last_err = e.message()
+        return .Err(e.message())
+    } }
+    let atlas = interface.Atlas.from_package(surf.package) catch { e => {
+        u.last_err = e.message()
+        return .Err(e.message())
+    } }
+    let (rep, info) = build_ui_info_json(surf, false)
+    u.surface = .Some(move surf)
+    u.atlas = .Some(move atlas)
+    u.rollback_events.clear()
+    u.loaded = true
+    u.last_info = move info
+    u.last_out = move rep
+    .Ok(())
+}
+
+/// Loads raw CSS into an `interface.Surface` (with built-in synthetic system font so text always shapes).
+pub fn WebUiSession.load_css(mut u: WebUiSession, css: str) -> Result<(), str> {
+    let pkg = interface.Package.empty()
+    pkg.sheet = interface.Sheet.parse(css) catch { e => {
+        u.last_err = e.message()
+        return .Err(e.message())
+    } }
+    let _ = try pkg.fonts.add("system", build_synthetic_ttf())
+    pkg.refresh_digest()
+    let surf = interface.Surface.new(move pkg)
+    let atlas = interface.Atlas.from_package(surf.package) catch { e => {
+        u.last_err = e.message()
+        return .Err(e.message())
+    } }
+    let (rep, info) = build_ui_info_json(surf, false)
+    u.surface = .Some(move surf)
+    u.atlas = .Some(move atlas)
+    u.rollback_events.clear()
+    u.loaded = true
+    u.last_info = move info
+    u.last_out = move rep
+    .Ok(())
+}
+
+priv fn parse_viewport_from_json(vp: std.json.Value, mut out: interface.Viewport) {
+    if vp.get_view("size") is .Some(.List { items }) && items.len() >= 2u64 {
+        if items[0u64].as_f64() is .Some(wf) && wf > 0.0 { out.size[0u64] = wf.to_f32() }
+        if items[1u64].as_f64() is .Some(hf) && hf > 0.0 { out.size[1u64] = hf.to_f32() }
+    }
+    if vp.get_view("width") is .Some(w) { if w.as_f64() is .Some(wf) && wf > 0.0 { out.size[0u64] = wf.to_f32() } }
+    if vp.get_view("height") is .Some(h) { if h.as_f64() is .Some(hf) && hf > 0.0 { out.size[1u64] = hf.to_f32() } }
+    if vp.get_view("safeArea") is .Some(.List { items }) && items.len() >= 4u64 {
+        for i in 0u64..4u64 {
+            if items[i].as_f64() is .Some(v) && v >= 0.0 { out.safe_area[i] = v.to_f32() }
+        }
+    }
+    if vp.get_view("scale") is .Some(sc) { if sc.as_f64() is .Some(sf) && sf > 0.0 { out.scale = sf.to_f32() } }
+    if vp.get_view("textScale") is .Some(ts) { if ts.as_f64() is .Some(tf) && tf > 0.0 { out.text_scale = tf.to_f32() } }
+    if vp.get_view("pixelRatio") is .Some(pr) { if pr.as_f64() is .Some(pf) && pf > 0.0 { out.pixel_ratio = pf.to_f32() } }
+    if vp.get_view("locale") is .Some(.Str { value: loc }) { out.locale = loc.clone() }
+    if vp.get_view("theme") is .Some(.Str { value: th }) { out.theme = th.clone() }
+    if vp.get_view("reducedMotion") is .Some(.Bool { value: rm }) { out.reduced_motion = rm }
+    if vp.get_view("contrast") is .Some(.Bool { value: ct }) { out.contrast = ct }
+    if vp.get_view("screenReader") is .Some(.Bool { value: sr }) { out.screen_reader = sr }
+    if vp.get_view("variables") is .Some(.Object { keys, values }) {
+        let vars = interface.Fields.new()
+        let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+        for i in 0u64..n {
+            if values[i].as_str() is .Some(vs) {
+                let _ = vars.insert(keys[i].clone(), move vs)
+            }
+        }
+        out.variables = move vars
+    }
+}
+
+priv fn parse_pieces_from_json(v: std.json.Value) -> Vec<interface.Piece> {
+    let out = Vec.new<interface.Piece>()
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                out.push(interface.Piece.from_json(items[i]))
+            }
+        }
+        .Object { .. } => {
+            out.push(interface.Piece.from_json(v))
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn WebUiSession.prepare_atlas(mut u: WebUiSession) -> Result<(),str> {
+    let .Some(surf) = u.surface else { return .Ok(()) }
+    let atlas = match move u.atlas.take() {
+        .Some(a) => move a
+        .None => interface.Atlas.from_package(surf.package) catch { e => return .Err(e.message()) }
+    }
+    let result = try atlas.prepare(surf)
+    let dropped = atlas.dropped
+    u.atlas = .Some(move atlas)
+    if result is .Err(e) { return .Err(e.message()) }
+    if surf.can_rollback() && dropped>0u64 { return .Err("replacement exceeds the UI atlas or draw budget") }
+    .Ok(())
+}
+
+/// A failed synchronous mount never became visible. Keep the active
+/// program's fallback and pointer ownership intact when discarding it.
+pub fn WebUiSession.finish_ui_mount(mut u: WebUiSession, accept: bool) -> Result<(),str> {
+    if !accept {
+        let _ = u.rollback_ui("",true)?
+        return .Ok(())
+    }
+    if u.surface.take() is .Some(surf) {
+        surf.accept_replacement()
+        u.surface = .Some(move surf)
+    }
+    .Ok(())
+}
+
+/// Undo a replacement whose first frame or late event failed. For a
+/// rejected event, discard its commands and transient pointer grabs.
+pub fn WebUiSession.rollback_ui(mut u: WebUiSession, reason: str, mounting: bool) -> Result<str,str> {
+    let .Some(surf) = u.surface.take() else { return .Err("no UI loaded") }
+    if !surf.can_rollback() {
+        u.surface = .Some(move surf)
+        return .Err("no UI replacement to roll back")
+    }
+    let report = "{}"
+    if mounting {
+        u.rollback_events.clear()
+        let _ = surf.cancel_replacement()
+    } else {
+        surf.router.events = std.mem.replace(mut u.rollback_events,Vec.new<std.json.Value>())
+        let _ = surf.rollback(reason)
+        if surf.rejection is .Some(rejection) { report = rejection.encode() }
+    }
+    let (_,info) = build_ui_info_json(surf,false)
+    // The previous atlas has already handed its dirty patches to the GPU.
+    // Recreate them, even when both packages use the same texture dimensions.
+    let atlas = interface.Atlas.from_package(surf.package) catch { e => {
+        u.surface = .Some(move surf)
+        u.last_err = e.message()
+        return .Err(e.message())
+    } }
+    if (try atlas.prepare(surf)) is .Err(e) {
+        u.surface = .Some(move surf)
+        u.last_err = e.message()
+        return .Err(e.message())
+    }
+    u.atlas = .Some(move atlas)
+    u.viewport = surf.requested_view.clone_vp()
+    u.time_ms = surf.last_ms
+    u.last_info = move info
+    let q = match u.atlas { .Some(a) => a.quads.len(), .None => 0u64 }
+    let panels = match u.atlas { .Some(a) => a.panels.len(), .None => 0u64 }
+    let quiet = build_feedback_json(surf,q,panels,[],[],[])
+    u.surface = .Some(move surf)
+    u.last_feedback = quiet.clone()
+    u.last_quiet_feedback = move quiet
+    u.last_out = report.clone()
+    .Ok(move report)
+}
+
+priv fn build_feedback_json(
+    surf: interface.Surface,
+    q_count: u64,
+    p_count: u64,
+    cmds: [std.json.Value],
+    input_results: [bool],
+    errors: [str],
+) -> str {
+    let focus = surf.router.input.focus
+    let locale = if surf.tree.viewport.locale.is_empty() { "en" } else { surf.tree.viewport.locale }
+    let digest = surf.digest()
+
+    let autofocus_pending = false
+    if focus.is_empty() {
+        for i in 0u64..surf.tree.nodes.len() {
+            let n = surf.tree.nodes[i]
+            if n.flag("autofocus") && n.focusable && !n.disabled && surf.tree.in_scope(i)
+                && n.paint.visible && n.alpha <= 0.001f32 && n.bounds.intersect(n.clip).area() > 0.0f32
+            {
+                autofocus_pending = true
+                break
+            }
+        }
+    }
+
+    let editing = false
+    if !focus.is_empty() {
+        if surf.tree.lookup.get_view(focus) is .Some(idx_v) {
+            let idx = idx_v.to_owned()
+            if idx < surf.tree.nodes.len() {
+                editing = !(surf.tree.nodes[idx].edit_value is .None)
+            }
+        }
+    }
+
+    let sem = surf.tree.semantics()
+
+    let jb = world.JsonBuf.with_capacity(512u64 + cmds.len() * 64u64 + sem.len() * 160u64)
+    jb.push_raw("{\"backend\":\"wgpu\",\"focus\":")
+    jb.push_str(focus)
+    jb.push_raw(",\"locale\":")
+    jb.push_str(locale)
+    jb.push_raw(",\"autofocusPending\":")
+    jb.push_bool(autofocus_pending)
+    jb.push_raw(",\"input\":[")
+    for i in 0u64..input_results.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_bool(input_results[i])
+    }
+    jb.push_raw("],\"errors\":[")
+    for i in 0u64..errors.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_str(errors[i])
+    }
+    jb.push_raw("],\"modal\":")
+    jb.push_bool(!(surf.tree.modal is .None))
+    jb.push_raw(",\"stack\":[")
+    let first_stack = true
+    for i in 0u64..surf.tree.stack.len() {
+        let si = surf.tree.stack[i]
+        if si < surf.tree.nodes.len() && surf.tree.nodes[si].visible {
+            if !first_stack { jb.push_byte(44u8) }
+            first_stack = false
+            jb.push_str(surf.tree.nodes[si].id)
+        }
+    }
+    jb.push_raw("],\"editing\":")
+    jb.push_bool(editing)
+    jb.push_raw(",\"digest\":")
+    jb.push_str(digest)
+    jb.push_raw(",\"quadCount\":")
+    jb.push_u64(q_count)
+    jb.push_raw(",\"panelCount\":")
+    jb.push_u64(p_count)
+    jb.push_raw(",\"commands\":[")
+    for i in 0u64..cmds.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw(std.json.Value.encode(cmds[i]))
+    }
+    jb.push_raw("],\"semantics\":[")
+    for i in 0u64..sem.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw(std.json.Value.encode(sem[i]))
+    }
+    jb.push_raw("]}")
+    jb.into_str()
+}
+
+/// Stage 1 of two-stage portable UI frame execution:
+/// Routes raw device events (pointer/key/activate/focus/etc.) against the currently laid-out
+/// `interface.Surface`, drains semantic router events (`surf.router.events`), and returns
+/// `{ events, results, errors, scroll, locale, theme, strings, focus, state, local }` so the
+/// JS `ui.psy` runner can invoke `handle(e, s, u)` and `view(u)`.
+pub fn WebUiSession.route_events(mut u: WebUiSession, data_json: str) -> Result<str, str> {
+    let parsed = std.json.Value.parse(data_json) catch { _ => {
+        u.last_err = "invalid interface route JSON"
+        return .Err("invalid interface route JSON")
+    } }
+    u.ensure_default_surface()
+
+    if parsed.get_view("viewport") is .Some(vp) {
+        parse_viewport_from_json(vp, mut u.viewport)
+    }
+    if parsed.get_view("time") is .Some(t) {
+        if t.as_f64() is .Some(tf) && tf >= 0.0 { u.time_ms = tf.to_f32() }
+    } else if parsed.get_view("timeMs") is .Some(t) {
+        if t.as_f64() is .Some(tf) && tf >= 0.0 { u.time_ms = tf.to_f32() }
+    }
+
+    let taken = std.mem.replace(mut u.surface, Option<interface.Surface>.None)
+    let .Some(surf) = move taken else { return .Err("interface surface unavailable") }
+
+    let results = Vec.new<bool>()
+    let errors = Vec.new<str>()
+    if parsed.get_view("events") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            match try surf.event(items[i]) {
+                .Ok(consumed) => results.push(consumed)
+                .Err(e) => {
+                    results.push(false)
+                    errors.push(e.message())
+                }
+            }
+        }
+    }
+    if parsed.get_view("event") is .Some(ev) && !(ev is .Null) {
+        match try surf.event(ev) {
+            .Ok(consumed) => results.push(consumed)
+            .Err(e) => {
+                results.push(false)
+                errors.push(e.message())
+            }
+        }
+    }
+
+    let semantic_events = Vec.with_capacity<std.json.Value>(surf.router.events.len())
+    for i in 0u64..surf.router.events.len() {
+        semantic_events.push(surf.router.events[i].clone())
+    }
+    if surf.can_rollback() {
+        u.rollback_events.clear()
+        for ev in semantic_events { u.rollback_events.push(ev.clone()) }
+    }
+    surf.router.events.clear()
+
+    let resolved_vp = match try surf.resolve_viewport(u.viewport.clone_vp()) {
+        .Ok(v) => move v
+        .Err(_) => u.viewport.clone_vp()
+    }
+    let locale = if resolved_vp.locale.is_empty() { "en" } else { resolved_vp.locale }
+
+    let jb = world.JsonBuf.with_capacity(512u64 + semantic_events.len() * 96u64)
+    jb.push_raw("{\"events\":[")
+    for i in 0u64..semantic_events.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw(std.json.Value.encode(semantic_events[i]))
+    }
+    jb.push_raw("],\"results\":[")
+    for i in 0u64..results.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_bool(results[i])
+    }
+    jb.push_raw("],\"errors\":[")
+    for i in 0u64..errors.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_str(errors[i])
+    }
+    jb.push_raw("],\"scroll\":{")
+    for i in 0u64..surf.router.input.scroll.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        if surf.router.input.scroll.key_at(i) is .Some(sk) && surf.router.input.scroll.val_at_view(i) is .Some(sv) {
+            jb.push_key(sk)
+            jb.push_f32(sv.to_owned())
+        }
+    }
+    jb.push_raw("},\"locale\":")
+    jb.push_str(locale)
+    jb.push_raw(",\"theme\":")
+    jb.push_str(resolved_vp.theme)
+    jb.push_raw(",\"focus\":")
+    jb.push_str(surf.router.input.focus)
+    jb.push_raw(",\"hover\":")
+    jb.push_str(surf.router.input.hover)
+    jb.push_raw(",\"drag\":")
+    jb.push_str(surf.router.input.drag)
+    jb.push_raw(",\"over\":")
+    jb.push_str(surf.router.input.over)
+    jb.push_raw(",\"pointer\":")
+    jb.push_raw(interface.j_f32_arr2(surf.router.input.pointer).encode())
+    jb.push_raw(",\"rtl\":")
+    jb.push_raw(if resolved_vp.rtl() { "true" } else { "false" })
+    jb.push_raw(",\"reducedMotion\":")
+    jb.push_raw(if resolved_vp.reduced_motion { "true" } else { "false" })
+    jb.push_raw(",\"state\":")
+    jb.push_raw(std.json.Value.encode(surf.state))
+    jb.push_raw(",\"local\":")
+    jb.push_raw(std.json.Value.encode(surf.local))
+    jb.push_byte(125u8)
+
+    u.surface = .Some(move surf)
+    let out = jb.into_str()
+    u.last_route = out.clone()
+    u.last_out = out.clone()
+    .Ok(move out)
+}
+
+/// Processes a frame update (`pieces` / `roots`, `viewport`, `events`, `commands`, `windows`,
+/// `state`, `local`, `inputResults`, `errors`, `time`, `opening`, `css`) and updates
+/// `last_feedback` with real semantics, commands, focus, digest, and quad count.
+pub fn WebUiSession.frame(mut u: WebUiSession, data_json: str) -> Result<str, str> {
+    let parsed = std.json.Value.parse(data_json) catch { _ => {
+        u.last_err = "invalid interface frame JSON"
+        return .Err("invalid interface frame JSON")
+    } }
+
+    if parsed.get_view("css") is .Some(.Str { value: css_text }) {
+        u.load_css(css_text)?
+    } else {
+        u.ensure_default_surface()
+    }
+
+    if parsed.get_view("viewport") is .Some(vp) {
+        parse_viewport_from_json(vp, mut u.viewport)
+    }
+    if parsed.get_view("time") is .Some(t) {
+        if t.as_f64() is .Some(tf) && tf >= 0.0 { u.time_ms = tf.to_f32() }
+    } else if parsed.get_view("timeMs") is .Some(t) {
+        if t.as_f64() is .Some(tf) && tf >= 0.0 { u.time_ms = tf.to_f32() }
+    }
+
+    let taken = std.mem.replace(mut u.surface, Option<interface.Surface>.None)
+    let .Some(surf) = move taken else { return .Err("interface surface unavailable") }
+
+    if parsed.get_view("state") is .Some(st) {
+        surf.state = st.to_owned()
+    }
+    if parsed.get_view("local") is .Some(loc) {
+        surf.local = loc.to_owned()
+    }
+    if parsed.get_view("model") is .Some(model) { surf.model = model.to_owned() }
+    if parsed.get_view("windows") is .Some(wv) && wv.is_object() {
+        let _ = try surf.set_windows(wv.to_owned())
+    }
+
+    // Opening overlay (save/replay progress sheet)
+    if parsed.get_view("opening") is .Some(op) {
+        if op is .Null {
+            surf.opens(.None, u.time_ms)
+        } else if op is .Object { .. } {
+            let replay = j_bool_or(op, "replay", false)
+            let pct = j_f64_or(op, "percent", 0.0).to_u64()
+            surf.opens(.Some(interface.Opening { replay, percent: pct }), u.time_ms)
+        }
+    }
+
+    // Update roots / pieces if supplied
+    let has_pieces = false
+    let roots = Vec.new<interface.Piece>()
+    if parsed.get_view("pieces") is .Some(pv) {
+        roots = parse_pieces_from_json(pv)
+        has_pieces = true
+    } else if parsed.get_view("roots") is .Some(rv) {
+        roots = parse_pieces_from_json(rv)
+        has_pieces = true
+    } else if parsed.get_view("piece") is .Some(sv) {
+        roots = parse_pieces_from_json(sv)
+        has_pieces = true
+    }
+
+    if has_pieces {
+        let up_res = try surf.update_pieces(move roots, u.viewport.clone_vp(), u.time_ms, .None)
+        if up_res is .Err(e) {
+            u.surface = .Some(move surf)
+            u.last_err = e.message()
+            return .Err(e.message())
+        }
+    }
+
+    let input_results = Vec.new<bool>()
+    let errors = Vec.new<str>()
+    if parsed.get_view("inputResults") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i] is .Bool { value } { input_results.push(value) }
+            else { input_results.push(false) }
+        }
+    }
+    if parsed.get_view("errors") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i].as_str() is .Some(es) { errors.push(move es) }
+        }
+    }
+
+    // Route any direct incoming UI events (for single-stage callers / unit tests)
+    let source_events = Vec.new<std.json.Value>()
+    if parsed.get_view("sourceEvents") is .Some(.List { items }) {
+        for i in 0u64..items.len() { source_events.push(items[i].clone()) }
+    }
+    if parsed.get_view("events") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            source_events.push(items[i].clone())
+            match try surf.event(items[i]) {
+                .Ok(consumed) => input_results.push(consumed)
+                .Err(e) => {
+                    input_results.push(false)
+                    errors.push(e.message())
+                }
+            }
+        }
+    }
+    if parsed.get_view("event") is .Some(ev) && !(ev is .Null) {
+        let ev_owned = ev.to_owned()
+        source_events.push(ev_owned.clone())
+        match try surf.event(ev_owned) {
+            .Ok(consumed) => input_results.push(consumed)
+            .Err(e) => {
+                input_results.push(false)
+                errors.push(e.message())
+            }
+        }
+    }
+
+    // Enqueue commands produced by JS `handle(e, s, u)` (`command`, `emit`, `send`)
+    if parsed.get_view("commands") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if (try surf.push_command(items[i], source_events.view_of())) is .Err(e) {
+                errors.push(e.message())
+            }
+        }
+    }
+
+    let cmds = surf.take_commands()
+    u.surface = .Some(move surf)
+    if u.prepare_atlas() is .Err(why) {
+        u.last_err = why.clone()
+        return .Err(why)
+    }
+    u.rollback_events.clear()
+
+    let q_count: u64 = match u.atlas { .Some(a) => a.quads.len(), .None => 0u64 }
+    let p_count: u64 = match u.atlas { .Some(a) => a.panels.len(), .None => 0u64 }
+    let fb = match u.surface {
+        .Some(s) => build_feedback_json(s, q_count, p_count, cmds.view_of(), input_results.view_of(), errors.view_of())
+        .None => u.last_quiet_feedback.clone()
+    }
+    let quiet = match u.surface {
+        .Some(s) => build_feedback_json(s, q_count, p_count, [], [], [])
+        .None => u.last_quiet_feedback.clone()
+    }
+    u.last_feedback = fb.clone()
+    u.last_quiet_feedback = move quiet
+    u.last_out = fb.clone()
+    .Ok(move fb)
+}
+
+pub fn WebUiSession.take_feedback(mut u: WebUiSession) -> str {
+    let out = u.last_feedback.clone()
+    u.last_out = out.clone()
+    u.last_feedback = u.last_quiet_feedback.clone()
+    out
+}
+
+pub fn WebUiSession.tick(mut u: WebUiSession, time_ms: f32) {
+    if std.f32.is_finite(time_ms) && time_ms >= 0.0f32 {
+        u.time_ms = time_ms
+    }
+    if u.surface is .Some(_) {
+        let taken = std.mem.replace(mut u.surface, Option<interface.Surface>.None)
+        if taken is .Some(s) {
+            let roots = Vec.with_capacity<interface.Piece>(s.roots.len())
+            for i in 0u64..s.roots.len() { roots.push(s.roots[i].clone_piece()) }
+            if !roots.is_empty() {
+                let _ = try s.update_pieces(move roots, u.viewport.clone_vp(), u.time_ms, .None)
+            }
+            u.surface = .Some(move s)
+            let _ = u.prepare_atlas()
+            let q_count: u64 = match u.atlas { .Some(a) => a.quads.len(), .None => 0u64 }
+            let p_count: u64 = match u.atlas { .Some(a) => a.panels.len(), .None => 0u64 }
+            if u.surface is .Some(s2) {
+                let quiet = build_feedback_json(s2, q_count, p_count, [], [], [])
+                u.last_feedback = quiet.clone()
+                u.last_quiet_feedback = move quiet
+            }
+        }
+    }
+}
+
+pub fn WebUiSession.snapshot_json(mut u: WebUiSession) -> str {
+    u.ensure_default_surface()
+    let out = match u.surface {
+        .Some(surf) => std.json.Value.encode(surf.snapshot())
+        .None => "{}"
+    }
+    u.last_out = out.clone()
+    out
+}
+
+pub fn WebUiSession.restore_json(mut u: WebUiSession, snap_json: str) -> Result<(), str> {
+    u.ensure_default_surface()
+    let parsed = std.json.Value.parse(snap_json) catch { _ => {
+        u.last_err = "Invalid interface snapshot"
+        return .Err("Invalid interface snapshot")
+    } }
+    let taken = std.mem.replace(mut u.surface, Option<interface.Surface>.None)
+    let .Some(surf) = move taken else { return .Err("interface surface unavailable") }
+    if (try surf.restore(parsed)) is .Err(e) {
+        u.surface = .Some(move surf)
+        u.last_err = e.message()
+        return .Err(e.message())
+    }
+    u.viewport = surf.requested_view.clone_vp()
+    u.time_ms = surf.last_ms
+    u.rollback_events.clear()
+    u.surface = .Some(move surf)
+    u.prepare_atlas()
+}
+
+pub fn WebUiSession.inspect_tree_json(mut u: WebUiSession, start: u64, limit: u64, hidden: bool) -> str {
+    u.ensure_default_surface()
+    let out = match u.surface {
+        .Some(surf) => std.json.Value.encode(surf.inspect(start, limit, hidden))
+        .None => "{\"nodes\":[]}"
+    }
+    u.last_out = out.clone()
+    out
+}
+
+pub fn WebUiSession.item_json(mut u: WebUiSession, query_json: str) -> Result<str, str> {
+    u.ensure_default_surface()
+    let parsed = std.json.Value.parse(query_json) catch { _ => {
+        u.last_err = "invalid interface item query"
+        return .Err("invalid interface item query")
+    } }
+    let out = match u.surface {
+        .Some(surf) => match try surf.item(parsed) {
+            .Ok(v) => std.json.Value.encode(v)
+            .Err(e) => { u.last_err = e.message(); return .Err(e.message()) }
+        }
+        .None => "null"
+    }
+    u.last_out = out.clone()
+    .Ok(move out)
+}
+
+pub fn WebUiSession.close(mut u: WebUiSession) {
+    u.surface = .None
+    u.atlas = .None
+    u.rollback_events.clear()
+    u.loaded = false
+    u.last_info = "{}"
+    let quiet = "{\"backend\":\"wgpu\",\"focus\":\"\",\"locale\":\"en\",\"autofocusPending\":false,\"input\":[],\"errors\":[],\"modal\":false,\"stack\":[],\"editing\":false,\"digest\":\"\",\"quadCount\":0,\"panelCount\":0,\"commands\":[],\"semantics\":[]}"
+    u.last_feedback = quiet.clone()
+    u.last_quiet_feedback = quiet
+}

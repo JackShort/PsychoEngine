@@ -1,0 +1,534 @@
+/// Real `art.ModelFile` (`VMD1`) cooking, LOD decimation, and `VMD1` readback / `MeshSet` extraction.
+///
+/// Turns a `kernel.Model` (with shaded normals, procedural UVs, coat cards, skeleton, clips, and
+/// `MAT1` textures) into a bit-valid `VMD1` binary verified by `art.ModelFile.read`, complete with
+/// coarse base stream, fine detail stream, intermediate LOD steps, and bounce-light proxy boxes.
+namespace pe_modeler
+
+/// In-memory triangle mesh representation used across `model.levels`, `model.compare`,
+/// `model.bake`, `model.export`, `model.mesh`, and `scene.lint`.
+pub struct MeshBlend {
+    pub positions:Vec<[f32;3]>
+    pub normals:Vec<[f32;3]>
+}
+pub struct MeshPiece {
+    pub pivot:DVec3 = DVec3.ZERO
+    pub tress:Option<art.Tress> = .None
+    pub coat:Option<recipe.CoatKind> = .None
+    pub tint16:Vec<[u16;4]> = []
+    pub morphs:Vec<MeshBlend> = []
+    pub tangents:Vec<[i8;4]> = []
+    pub name: str
+    pub node: Option<u64>
+    pub skin: Option<u64> = .None
+    pub finish: Option<art.Finish> = .None
+    pub material_index: u32
+    pub material_name: str
+    pub color: [f32; 4]
+    pub roughness: f32
+    pub metallic: f32
+    pub positions: Vec<DVec3>
+    pub normals: Vec<DVec3>
+    pub uvs: Vec<[f32; 2]>
+    pub colors: Vec<[u8; 4]>
+    pub joints: Vec<[u16; 4]>
+    pub weights: Vec<[u8; 4]>
+    pub triangles: Vec<[u32; 3]>
+}
+
+pub struct MeshSet {
+    pub materials_at:Option<str> = .None
+    pub baked:bool = false
+    pub correction:Option<pe_math.Mat4> = .None
+    pub strand_pixels:f32 = 0.0f32
+    pub pieces: Vec<MeshPiece>
+    pub rig: world.Rig
+    pub keys: Vec<world.RigKey>
+    pub maps: Vec<Vec<u8>>
+}
+
+pub fn MeshSet.triangle_count(s: MeshSet) -> u64 {
+    let n = 0u64
+    for p in s.pieces { n += p.triangles.len() }
+    n
+}
+
+pub fn MeshSet.vertex_count(s: MeshSet) -> u64 {
+    let n = 0u64
+    for p in s.pieces { n += p.positions.len() }
+    n
+}
+
+pub fn MeshSet.bounds(s: MeshSet) -> Option<kernel.Bounds> {
+    let pts: Vec<DVec3> = []
+    for p in s.pieces { for x in p.positions { pts.push(x) } }
+    kernel.Bounds.of(pts)
+}
+
+/// Convert a `MeshSet` into a single manifold `kernel.Solid` by welding coincident positions
+/// (so BVH, signed distance, penetration depth, and convex hull queries see closed shells).
+pub fn MeshSet.as_solid(s: MeshSet) -> kernel.Solid {
+    let out = kernel.Solid.empty()
+    let weld = Map.new<str, u32>()
+    for p in s.pieces {
+        let surf = out.surface(kernel.Surface.new(p.name, unwrap.SurfaceKind.Free))
+        let remap = Vec.with_capacity<u32>(p.positions.len())
+        for pt in p.positions {
+            let kx = kernel.round(pt.x * 100000.0).to_i64()
+            let ky = kernel.round(pt.y * 100000.0).to_i64()
+            let kz = kernel.round(pt.z * 100000.0).to_i64()
+            let key = "$kx,$ky,$kz"
+            let idx = match weld.get_cloned(key) {
+                .Some(existing) => existing
+                .None => {
+                    let ni = out.point(pt)
+                    weld.insert(move key, ni)
+                    ni
+                }
+            }
+            remap.push(idx)
+        }
+        for tri in p.triangles {
+            let a = remap[tri[0u64].to_u64()]
+            let b = remap[tri[1u64].to_u64()]
+            let c = remap[tri[2u64].to_u64()]
+            if a != b && b != c && c != a {
+                out.triangle([a, b, c], surf)
+            }
+        }
+    }
+    out
+}
+
+/// Pack a unit 3D normal into snorm8 `[nx, ny, nz, 0]`.
+@deterministic
+priv fn pack_normal_i8(n: DVec3) -> [i8; 4] {
+    let u = kernel.normalize_or(n, DVec3.Y)
+    let q = |x: f64| -> i8 { kernel.clamp(kernel.round(x * 127.0), -127.0, 127.0).to_i8() }
+    [q(u.x), q(u.y), q(u.z), 0i8]
+}
+
+/// Pack 4 bone weights into `[u8; 4]` summing to exactly 255.
+@deterministic
+priv fn pack_weights_u8(w: [(u16, f32); 4]) -> ([u16; 4], [u8; 4]) {
+    let j: [u16; 4] = [w[0u64].0, w[1u64].0, w[2u64].0, w[3u64].0]
+    let sum = w[0u64].1 + w[1u64].1 + w[2u64].1 + w[3u64].1
+    if !(sum > 1.0e-6f32) {
+        return (j, [255u8, 0u8, 0u8, 0u8])
+    }
+    let out: [u8; 4] = [0u8; 4]
+    let total = 0u32
+    let best_i = 0u64
+    let best_v = -1.0f32
+    for k in 0u64..4u64 {
+        let f = pe_math.f32_clamp(w[k].1 / sum, 0.0f32, 1.0f32)
+        if f > best_v { best_v = f; best_i = k }
+        let b = std.f32.round(f * 255.0f32).to_u32()
+        out[k] = std.num.min(b, 255u32).to_u8()
+        total += out[k].to_u32()
+    }
+    if total < 255u32 {
+        out[best_i] = (out[best_i].to_u32() + (255u32 - total)).to_u8()
+    } else if total > 255u32 {
+        let diff = total - 255u32
+        let cur = out[best_i].to_u32()
+        out[best_i] = (if cur > diff { cur - diff } else { 0u32 }).to_u8()
+    }
+    (j, out)
+}
+
+/// Convert a `kernel.Solid` part into `art.ModelVertex` + `indices` grouped by material index.
+/// Equality is tested before normal packing. Adjacent smooth corners share one
+/// index, while UV cuts, hard normals and changes of skin remain distinct.
+@derive(Copy, Eq, Hash)
+priv struct MeshCorner {
+    p: [u32; 3]
+    n: [u32; 3]
+    uv: [u32; 2]
+    joints: [u16; 4]
+    weights: [u8; 4]
+}
+
+priv struct BuiltSubPiece {
+    exact: Vec<DVec3>
+    mat_idx: Option<u32>
+    node: u64
+    skin: Option<u64>
+    verts: Vec<art.ModelVertex>
+    inds: Vec<u32>
+    min: [f32; 3]
+    max: [f32; 3]
+}
+
+priv fn build_part_subpieces(
+    model: kernel.Model,
+    part_idx: u64,
+    node_idx: u64,
+    skin_opt: Option<u64>,
+    exact_normals: bool = false,
+) -> Vec<BuiltSubPiece> {
+    let p = model.parts[part_idx]
+    let solid = p.solid
+    if solid.triangles.is_empty() { return [] }
+    let shaded = kernel.shade.shade(solid)
+    let shift = if skin_opt is .Some(_) { model.rest()[part_idx].translation } else { DVec3.ZERO }
+    let has_uv = match model.finish {
+        .Some(f) => part_idx < f.uvs.len() && f.uvs[part_idx].len() == solid.triangles.len()
+        .None => false
+    }
+    let skin_weights: Option<Vec<[(u16, f32); 4]>> = match model.skeleton {
+        .Some(sk) => sk.weights.get_cloned(part_idx)
+        .None => .None
+    }
+
+    // Group triangles by material key (u32::MAX means bare/clay).
+    let mat_keys: Vec<u32> = []
+    let tri_mat: Vec<u32> = Vec.with_capacity<u32>(solid.triangles.len())
+    for t in 0u64..solid.triangles.len() {
+        let m = p.paint(solid.owner[t].to_u64()) ?? 0xffff_ffffu32
+        tri_mat.push(m)
+        if !mat_keys.contains(m) { mat_keys.push(m) }
+    }
+
+    let out: Vec<BuiltSubPiece> = []
+    for mk in mat_keys {
+        let seen = Map.new<MeshCorner,u32>()
+        let exact = Vec.new<DVec3>()
+        let verts = Vec.new<art.ModelVertex>()
+        let inds = Vec.new<u32>()
+        let lo = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+        let hi = [-std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY]
+        for t in 0u64..solid.triangles.len() {
+            if tri_mat[t] != mk { continue }
+            let stri = shaded.triangles[t]
+            let tri_uv: [[f32; 2]; 3] = if has_uv {
+                match model.finish { .Some(f) => f.uvs[part_idx][t], .None => [[0.0f32; 2]; 3] }
+            } else {
+                let c = solid.corners(t)
+                let proj = box_project_tri(c, solid.normal(t))
+                [[proj[0u64].x.to_f32(), proj[0u64].y.to_f32()], [proj[1u64].x.to_f32(), proj[1u64].y.to_f32()], [proj[2u64].x.to_f32(), proj[2u64].y.to_f32()]]
+            }
+            for k in 0u64..3u64 {
+                let sv = stri[k].to_u64()
+                let pos_d = shaded.positions[sv] + shift
+                let pos: [f32; 3] = [pos_d.x.to_f32(), pos_d.y.to_f32(), pos_d.z.to_f32()]
+                for ax in 0u64..3u64 {
+                    lo[ax] = pe_math.f32_min(lo[ax], pos[ax])
+                    hi[ax] = pe_math.f32_max(hi[ax], pos[ax])
+                }
+                let (j_arr, w_arr) = match skin_weights {
+                    .Some(sw) => {
+                        let pid = shaded.point[sv].to_u64()
+                        if pid < sw.len() { pack_weights_u8(sw[pid]) } else { ([0u16; 4], [255u8, 0u8, 0u8, 0u8]) }
+                    }
+                    .None => ([0u16; 4], [255u8, 0u8, 0u8, 0u8])
+                }
+                let n = kernel.normalize_or(shaded.normals[sv], DVec3.Y)
+                let bits = |x:f32| -> u32 { if x == 0.0f32 {0u32} else {x.to_bits()} }
+                let key = MeshCorner {
+                    p: [bits(pos[0]), bits(pos[1]), bits(pos[2])]
+                    n: [bits(n.x.to_f32()), bits(n.y.to_f32()), bits(n.z.to_f32())]
+                    uv: [bits(tri_uv[k][0]), bits(tri_uv[k][1])]
+                    joints: j_arr
+                    weights: w_arr
+                }
+                if seen.get_cloned(key) is .Some(index) {
+                    inds.push(index)
+                    continue
+                }
+                seen.insert(key, verts.len().to_u32())
+                if exact_normals { exact.push(n) }
+                let mv = art.ModelVertex {
+                    pos
+                    normal: pack_normal_i8(shaded.normals[sv])
+                    color: [255u8, 255u8, 255u8, 255u8]
+                    joints: j_arr
+                    uv: tri_uv[k]
+                    weights: w_arr
+                    tangent: [127i8, 0i8, 0i8, 127i8]
+                }
+                let vi = verts.len().to_u32()
+                verts.push(mv)
+                inds.push(vi)
+            }
+            // A very small edge may disappear on conversion to float.
+            let after = inds.len()
+            let a = verts[inds[after - 3].to_u64()].pos
+            let b = verts[inds[after - 2].to_u64()].pos
+            let c = verts[inds[after - 1].to_u64()].pos
+            if a == b || b == c || c == a { inds.truncate(after - 3) }
+        }
+        if inds.is_empty() { continue }
+        let _ = art.tangent_generate(mut verts, inds.view_of())
+        let mat_opt: Option<u32> = if mk == 0xffff_ffffu32 { .None } else { .Some(mk) }
+        out.push(BuiltSubPiece { exact: move exact, mat_idx: mat_opt, node: node_idx, skin: skin_opt, verts: move verts, inds: move inds, min: lo, max: hi })
+    }
+    out
+}
+
+/// Build `art.Finish` for a `recipe.DocMaterial` (or clay when bare), referencing texture slot 0 if textured.
+priv fn build_art_finish(model: kernel.Model, mat_idx: Option<u32>, has_atlas: bool, portable: bool = false) -> (art.Finish, Option<str>) {
+    let look = model.look(mat_idx)
+    if !portable && mat_idx is .Some(slot) && slot.to_u64() < model.materials.len() &&
+        model.materials[slot.to_u64()].shared is .Some(_) {
+        look = shared_open()
+    }
+    let clamp01 = |x: f32| -> f32 { pe_math.f32_clamp(x, 0.0f32, 1.0f32) }
+    let color: [f32; 4] = [clamp01(look.color.x), clamp01(look.color.y), clamp01(look.color.z), clamp01(look.opacity)]
+    let avg: [f32; 3] = [color[0u64], color[1u64], color[2u64]]
+    let glow: [f32; 3] = [
+        pe_math.f32_clamp(look.glow.x, 0.0f32, 4096.0f32),
+        pe_math.f32_clamp(look.glow.y, 0.0f32, 4096.0f32),
+        pe_math.f32_clamp(look.glow.z, 0.0f32, 4096.0f32),
+    ]
+    let mname: Option<str> = match mat_idx {
+        .Some(k) => if k.to_u64() < model.materials.len() { .Some(model.materials[k.to_u64()].name.clone()) } else { .None }
+        .None => .None
+    }
+    let mat_ref: Option<str> = match mat_idx {
+        .Some(k) => if k.to_u64() < model.materials.len() { model.materials[k.to_u64()].shared.clone() } else { .None }
+        .None => .None
+    }
+    let rough=clamp01(look.roughness)
+    let metallic=clamp01(look.metal)
+    let shading:Option<world.Shading> = .None
+    if mat_idx is .Some(k) && k.to_u64()<model.materials.len() {
+        let spec=model.materials[k.to_u64()]
+        if spec.family()==.Eye && !spec.settings.contains("roughness") {rough=kernel.eye.ROUGHNESS.to_f32()}
+        if mat_ref is .None {
+            color[3]=clamp01(mat_num(spec,"opacity",if spec.preset==.Some("glass") {0.1f32} else {1.0f32}))
+        }
+        shading=coat_shading(spec,has_atlas || metallic>0.0f32,rough,color[3])
+        if spec.family()==.Glass {color[3]=1.0f32}
+    }
+    let f = art.Finish {
+        shading:move shading
+        color: if has_atlas { [1.0f32, 1.0f32, 1.0f32, color[3u64]] } else { color }
+        roughness: if has_atlas {1.0f32} else {rough}
+        metallic: if has_atlas {1.0f32} else {metallic}
+        glow
+        texture: if has_atlas { .Some(0u32) } else { .None }
+        blend: color[3] < 1.0f32
+        average: avg
+        material_ref: mat_ref
+    }
+    (move f, move mname)
+}
+
+/// Summary row for a generated LOD level.
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct LodRow {
+    pub level: u64
+    pub triangles: u64
+    pub vertices: u64
+    pub bytes: u64
+    pub verdict: str
+    pub way: str
+    pub error: f64
+    pub good_to: u64
+    @std.Json(omit_empty) pub other_good_to:Option<u64> = .None
+    @std.Json(omit_empty) pub maps:Option<LevelMaps> = .None
+    @std.Json(omit_empty) pub keeps:Vec<str> = []
+    @std.Json(omit_empty) pub lost:Option<f64> = .None
+}
+
+pub struct CookedModel {
+    pub file: art.ModelFile
+    pub bytes: Vec<u8>
+    pub digest: str
+    pub levels: Vec<LodRow>
+    pub levels_ns: u64 = 0u64
+    pub notices: Vec<str>
+}
+
+/// Compile an authored model to native streams. Temporary previews only need a
+/// single complete mesh. Persisted builds supply the recipe's finish settings.
+pub fn cook_kernel_model(
+    id:str,model:kernel.Model,quality:Quality,finish:Option<Map<str,std.json.Value>> = .None,
+) -> CookedModel fails {pe_plugin.PluginError} {
+    let set=portable_recipe_mesh(model,.Squares,false)
+    let wants=Vec.new<LevelWant>()
+    if finish is .Some(request) {
+        let total=set.triangle_count()
+        wants=recipe_levels(request,total)?
+        if wants.is_empty() {
+            let firm=0u64
+            let pelts=false
+            for p in model.parts {firm+=p.solid.triangles.len();pelts=pelts || !p.pelts.is_empty()}
+            if total>firm+500 {
+                wants.push(LevelWant{triangles:.Some(total*2/5)})
+                wants.push(LevelWant{triangles:.Some(std.num.clamp(total/40,200u64,2000u64))})
+            } else if quality.texture==512 && total>30000 && !pelts {
+                wants.push(LevelWant{triangles:.Some(std.num.clamp(total/quality.coarse,64u64,24000u64))})
+            } else {wants=ordinary_levels(set)}
+        }
+    }
+    if model.finish is .Some(f) {
+        let atlas=encode_finish_mat1(f.image,0u32)?
+        if !atlas.is_empty() {set.maps.push(move atlas)}
+    }
+    let moves=Vec.new<str>()
+    for part in model.parts {
+        if part.joint is .Some(_) || part.reach is .Some(_) {moves.push(part.name.clone())}
+    }
+    coat_pages(mut set)?
+    cook_layers("modeler:${id}",set,wants,moves)?
+}
+
+/// Extract a `MeshSet` from a decoded `art.ModelFile` at LOD `level` (0 = finest available, 1+ = steps / base).
+pub fn mesh_set_from_model_file(mf: art.ModelFile, level: u64, local: bool = false) -> MeshSet {
+    let use_fine = mf.model.detail is .Some(_) && level <= mf.model.steps.len()
+    let stream = if use_fine { mf.detail } else { mf.stream }
+    let lvl: art.Level = if use_fine { art.Level.Fine { step: level } } else { art.Level.Base }
+    let rest_mats = mf.model.rig.at_rest()
+    let baked=false
+    let pieces = Vec.with_capacity<MeshPiece>(mf.model.pieces.len())
+    for pi in 0u64..mf.model.pieces.len() {
+        let p = mf.model.pieces[pi]
+        let rng = mf.model.range(lvl, pi)
+        if level>0 && level<=p.level_materials.len() && p.level_materials[level-1] is .Some(_) {baked=true}
+        let first = rng[0u64].to_u64()
+        let count = rng[1u64].to_u64()
+        let node_mat = if local || p.skin is .Some(_) { pe_math.Mat4.identity() } else { match p.node {
+            .Some(ni) => if ni < rest_mats.len() { rest_mats[ni] } else { pe_math.Mat4.identity() }
+            .None => pe_math.Mat4.identity()
+        } }
+        let name = match p.node {
+            .Some(ni) => if ni < mf.model.rig.nodes.len() { mf.model.rig.nodes[ni].name.clone() } else { "piece_${pi}" }
+            .None => "piece_${pi}"
+        }
+        let positions = Vec.new<DVec3>()
+        let normals = Vec.new<DVec3>()
+        let uvs = Vec.new<[f32; 2]>()
+        let colors = Vec.new<[u8; 4]>()
+        let joints = Vec.new<[u16; 4]>()
+        let weights = Vec.new<[u8; 4]>()
+        let triangles = Vec.with_capacity< [u32; 3] >(count / 3u64)
+        let vmap = Map.new<u32, u32>()
+        let original=Vec.new<u32>()
+        let tangents=Vec.new<[i8;4]>()
+        let tris = count / 3u64
+        for t in 0u64..tris {
+            let tri: [u32; 3] = [0u32; 3]
+            for k in 0u64..3u64 {
+                let old_i = stream.indices[first + t * 3u64 + k]
+                let mapped = match vmap.get_cloned(old_i) {
+                    .Some(m) => m
+                    .None => {
+                        let v = stream.vertices[old_i.to_u64()]
+                        let wp = node_mat.transform_point3(pe_math.Vec3.from_array(v.pos))
+                        let n0 = pe_math.Vec3.new(v.normal[0u64].to_f32() / 127.0f32, v.normal[1u64].to_f32() / 127.0f32, v.normal[2u64].to_f32() / 127.0f32)
+                        let wn = art.vec3_normalize_or(art.mat3_from_mat4(node_mat).mul_vec3(n0), pe_math.Vec3.unit_y())
+                        let nid = positions.len().to_u32()
+                        positions.push(DVec3.new(wp.x.to_f64(), wp.y.to_f64(), wp.z.to_f64()))
+                        normals.push(DVec3.new(wn.x.to_f64(), wn.y.to_f64(), wn.z.to_f64()))
+                        uvs.push(v.uv)
+                        colors.push(v.color)
+                        joints.push(v.joints)
+                        weights.push(v.weights)
+                        if local {original.push(old_i);tangents.push(v.tangent)}
+                        vmap.insert(old_i, nid)
+                        nid
+                    }
+                }
+                tri[k] = mapped
+            }
+            triangles.push(tri)
+        }
+        let morphs=Vec.new<MeshBlend>()
+        if local {
+            let span=if use_fine {p.detail_morph.clone()} else {p.morph.clone()}
+            if span is .Some(s) {
+                for k in 0..s.scales.len() {
+                    let blend=MeshBlend{positions:[],normals:[]}
+                    for v in original {
+                        let d=s.delta_at(stream,k,v)
+                        blend.positions.push(d.displacement(s.scales[k]).to_array())
+                        blend.normals.push(d.direction().to_array())
+                    }
+                    morphs.push(move blend)
+                }
+            }
+        }
+        pieces.push(MeshPiece {
+            name
+            tress:p.tress
+            morphs:move morphs
+            tangents:move tangents
+            node: p.node
+            skin: p.skin
+            finish: .Some(p.finish(lvl).to_owned())
+            material_index: pi.to_u32()
+            material_name: p.material_name.clone() ?? "material_${pi}"
+            color: p.finish(lvl).color
+            roughness: p.finish(lvl).roughness
+            metallic: p.finish(lvl).metallic
+            positions: move positions
+            normals: move normals
+            uvs: move uvs
+            colors: move colors
+            joints: move joints
+            weights: move weights
+            triangles: move triangles
+        })
+    }
+    let rig=mf.model.rig.clone()
+    let tracks=world.RigTracks{exact:mf.stream.keys.clone(),packed:mf.stream.packed.clone()}
+    if local {rig.expand_tracks(mut tracks)}
+    MeshSet {
+        pieces: move pieces
+        baked
+        rig: move rig
+        keys: move tracks.exact
+        correction:mf.model.correction
+        strand_pixels:mf.model.strand_pixels
+        maps: mf.maps.clone()
+    }
+}
+
+/// Cook an explicit succession of triangle budgets, from fine to coarse.
+pub fn cook_mesh_set(source_label:str,set:MeshSet,lod_targets:[u64])->CookedModel fails {pe_plugin.PluginError} {
+    let total=set.triangle_count()
+    let wants=[LevelWant{triangles:.Some(t)} for t in lod_targets if t<total]
+    cook_layers(source_label,set,wants)?
+}
+
+/// Portable export keeps unit normals at their original precision and all
+/// texture seams. It never reconstructs the finest mesh from packed snorm8.
+priv fn portable_recipe_mesh(model:kernel.Model,reader:kernel.coat.Reader = .Squares,portable:bool=true) -> MeshSet {
+    let used=Vec.new<CoatDress>()
+    let motion = recipe_motion(model)
+    let pieces = Vec.new<MeshPiece>()
+    for i in 0..model.parts.len() {
+        for sub in move build_part_subpieces(model,i,i,motion.skins[i],true) {
+            let (finish,name) = build_art_finish(model,sub.mat_idx,model.finish is .Some(f) && f.wears(sub.mat_idx),portable)
+            let tris = Vec.with_capacity<[u32;3]>(sub.inds.len()/3)
+            for t in 0..sub.inds.len()/3 { tris.push([sub.inds[t*3],sub.inds[t*3+1],sub.inds[t*3+2]]) }
+            let positions = Vec.with_capacity<DVec3>(sub.verts.len())
+            for v in sub.verts {
+                positions.push(DVec3.new(v.pos[0].to_f64(),v.pos[1].to_f64(),v.pos[2].to_f64()))
+            }
+            pieces.push(MeshPiece {
+                name:model.parts[i].name.clone()
+                node:.Some(i)
+                skin:sub.skin
+                material_index:sub.mat_idx ?? 0xffff_ffffu32
+                material_name:name ?? "clay"
+                color:finish.color
+                roughness:finish.roughness
+                metallic:finish.metallic
+                finish:.Some(move finish)
+                positions:move positions
+                tangents:[v.tangent for v in sub.verts]
+                normals:move sub.exact
+                uvs:if model.finish is .Some(_) {[v.uv for v in sub.verts]} else {[]}
+                colors:[]
+                joints:if sub.skin is .Some(_) {[v.joints for v in sub.verts]} else {[]}
+                weights:if sub.skin is .Some(_) {[v.weights for v in sub.verts]} else {[]}
+                triangles:move tris
+            })
+        }
+        coat_mesh(model,i,motion.skins[i],reader,mut used,mut pieces)
+    }
+    MeshSet{pieces:move pieces,rig:move motion.rig,keys:move motion.keys,maps:[]}
+}

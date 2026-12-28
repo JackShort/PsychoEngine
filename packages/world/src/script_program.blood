@@ -1,0 +1,1298 @@
+/// Full compiled typed `pe.Frame` scripting integration (`docs/scripts-in-the-world.md` Sections 1–6)
+/// wired directly into `world.Arcade` and `world.Run` via `CompiledProgramModule<S: pe.Program + std.Storable>`.
+///
+/// Strictly pure Venom (`caps: []`, zero `allow_ffi`, zero `std.Unsafe`, 0-import Wasm32 clean).
+/// Supports:
+/// - Full `ScriptPlan.from_project_full` (bodies, velocities, lights, emitters, prefab child nodes, schemas)
+/// - Complete `ScriptSeen` population (poses, bodies, looks with `run.term(clip)`, parts, stirs,
+///   contacts with `other_a/b` & `surface_a/b` terms, multi-seat controls, all 16 `VALUE_*` areas,
+///   markers, people, deciding)
+/// - Full `ScriptWorld` bridge (`component`, `scene`, `cast`, `plugin_query`, `plugin_rows`,
+///   `plugin_command`, `request`, `sequence_fault`) over `Arcade` + `Physics` + `ScriptPluginBridge`
+/// - Atomic `ScriptChanges` application (`log` before `OP_EVENT`, `OP_SPAWN` with `poses.begin_life`,
+///   coalesced per-actor `OP_SET` -> single `wish_actor`, `OP_DESTROY`, all 19 `OP_PUT` areas with
+///   `Lens.from_json` and scaled UI cap, `OP_JOINT` via `Physics.apply_joint_edit`, `OP_EVENT`,
+///   `OP_SOUND`, `OP_NPC` via `plan.owner_actor`, `OP_SEQUENCE`, `OP_FINISH`)
+/// - Bit-exact `save_snapshot`/`restore_snapshot`, `seek`, `fork`, `reset`, `reload`, and `digest()`
+///   combining `ScriptRun.keep()`/`back()` fast checkpoints with canonical `ScriptRun.save()`/`restore()`.
+namespace world
+
+// ---------------------------------------------------------------------------
+// Section 1: Full `Project` -> `ScriptPlan` Builder
+// ---------------------------------------------------------------------------
+
+/// Builds a complete `ScriptPlan` from an authored `Project` (including body velocities,
+/// prefab relative child `nodes`, active level entities, lights, emitters, drivers, and schemas).
+pub fn ScriptPlan.from_project_full(project: Project) -> Result<ScriptPlan, str> {
+    let config = match project.game.play {
+        .Some(play) => match play.sdk_json {
+            .Some(sdk_text) => ScriptConfig.parse(sdk_text)?
+            .None => ScriptConfig.empty()
+        }
+        .None => ScriptConfig.empty()
+    }
+    if !project.game.rules.is_empty() {
+        config.main = project.game.rules.clone()
+    }
+    let indices: Vec<u64> = if project.game.play is .Some(play) && play.levels is .Some(plan) {
+        if plan.streamed {
+            match plan.build_cell_grid()? {
+                .Some(grid) => {
+                    let origin = grid.find_origin(plan.initial) ?? CellCoord.zero()
+                    let cells: [CellCoord; 1] = [origin]
+                    project.stream_cell_entities(plan, grid, cells)?
+                }
+                .None => {
+                    let all = Vec.with_capacity<u64>(project.scene.entities.len())
+                    for i in 0u64..project.scene.entities.len() { all.push(i) }
+                    move all
+                }
+            }
+        } else {
+            project.opening_entities()?
+        }
+    } else {
+        let all = Vec.with_capacity<u64>(project.scene.entities.len())
+        for i in 0u64..project.scene.entities.len() { all.push(i) }
+        move all
+    }
+
+    let terrain = project.game.terrain_or_default()
+    let actors = Vec.with_capacity<ScriptActor>(indices.len())
+    for k in 0u64..indices.len() {
+        let idx = indices[k]
+        let e = project.scene.entities[idx]
+        let wp = authored_world_pose(project, terrain, idx)
+        let sa = ScriptActor.of(e.id)
+        sa.name = e.name.clone()
+        sa.parent = match e.parent { .Some(p) => p.clone(), .None => "" }
+        sa.tags = e.tags.clone()
+        sa.pose = pe.Pose { translation: wp.translation, rotation: wp.rotation, scale: wp.scale }
+        sa.light = !(e.light is .None)
+        sa.emitter = !(e.emitter is .None) || e.has_emitter
+        sa.visible = match e.visual { .Some(v) => v.visible, .None => true }
+        if e.body is .Some(b) {
+            sa.body = true
+            sa.dynamic = b.kind is .Dynamic
+            sa.layer = b.layer
+            sa.velocity = b.velocity
+            sa.angular_velocity = b.angular_velocity
+        }
+        sa.driven = !(e.driver is .None)
+        if e.driver is .Some(dr) {
+            if dr.hidden && !e.plugin_data.contains("driver.pool") { sa.visible = false }
+            if dr.receive is .Some(rv) { sa.receive = rv }
+            let djb = JsonBuf.with_capacity(256u64)
+            djb.push_raw("{")
+            let first = true
+            if dr.receive is .Some(rv) {
+                djb.push_raw("\"receive\":")
+                djb.push_bool(rv)
+                first = false
+            }
+            for field in ["pool", "components", "bindings"] {
+                if e.plugin_data.get_view("driver.${field}") is .Some(raw) {
+                    if !first { djb.push_byte(44u8) }
+                    djb.push_key(field)
+                    djb.push_raw(raw)
+                    first = false
+                }
+            }
+            djb.push_raw("}")
+            sa.drive(djb.into_str())?
+            if e.plugin_data.get_view("driver.nodes") is .Some(nraw) {
+                if json_parse(nraw.to_owned()) is .Ok(.Object { keys: nk, values: nv }) {
+                    for ni in 0u64..nk.len() {
+                        if nv[ni].as_str() is .Some(target_id) {
+                            sa.nodes.push((nk[ni].clone(), move target_id))
+                        }
+                    }
+                }
+            }
+        }
+        for ci in 0u64..e.custom_json.len() {
+            if e.custom_json.key_at(ci) is .Some(ck) && e.custom_json.val_at_view(ci) is .Some(cv) {
+                if !sa.components.contains(ck) {
+                    if json_parse(cv) is .Ok(jv) {
+                        let _ = sa.components.insert(ck.to_owned(), move jv)
+                    }
+                }
+            }
+        }
+        actors.push(move sa)
+    }
+    let plan = ScriptPlan.new(project.scene.scene, move config, actors, project.budgets().simulation)?
+    if project.scripts.get_view(project.game.rules) is .Some(raw) {
+        let src = extract_rules_script(raw.to_owned(), project.game.rules)
+        if has_json_entry(src) { plan.json_rules = src.clone() }
+    }
+    .Ok(move plan)
+}
+
+/// Pre-registers lasting world terms (ground, clips, surfaces) on `run` so `cast` ray hits and
+/// `looks`/`contacts` always resolve their lasting word IDs cleanly.
+priv fn register_initial_terms<S>(project: Project, mut run: ScriptRun<S>) {
+    let _ = run.term(GROUND_ID)
+    let _ = run.term("ground")
+    if project.game.play is .Some(play) {
+        if play.physics.terrain_surface is .Some(ts) {
+            let _ = run.term(ts)
+        }
+    }
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        if e.visual is .Some(v) {
+            if v.clip is .Some(c) && !c.is_empty() { let _ = run.term(c) }
+        }
+        if e.body is .Some(b) {
+            if b.surface is .Some(s) && !s.is_empty() { let _ = run.term(s) }
+            for si in 0u64..b.surfaces.len() {
+                if !b.surfaces[si].is_empty() { let _ = run.term(b.surfaces[si]) }
+            }
+            for pi in 0u64..b.part_surfaces.len() {
+                if b.part_surfaces[pi] is .Some(ps) && !ps.is_empty() { let _ = run.term(ps) }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Section 2: Complete `ScriptSeen` Population (All 16 `VALUE_*` Areas + Terms)
+// ---------------------------------------------------------------------------
+
+priv fn joint_reading_json(r: JointReading) -> str {
+    let jb = JsonBuf.with_capacity(96u64)
+    jb.push_raw("{\"separation\":")
+    jb.push_f32(r.separation)
+    jb.push_raw(",\"enabled\":")
+    jb.push_bool(r.enabled)
+    if r.angle is .Some(v) { jb.push_raw(",\"angle\":"); jb.push_f32(v) }
+    if r.travel is .Some(v) { jb.push_raw(",\"travel\":"); jb.push_f32(v) }
+    if r.swing is .Some(v) { jb.push_raw(",\"swing\":"); jb.push_f32(v) }
+    if r.twist is .Some(v) { jb.push_raw(",\"twist\":"); jb.push_f32(v) }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn joint_breaks_json(breaks: [JointBreakEvent]) -> str {
+    let jb = JsonBuf.with_capacity(64u64 + breaks.len() * 96u64)
+    jb.push_byte(91u8)
+    for i in 0u64..breaks.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let b = breaks[i]
+        jb.push_raw("{\"index\":")
+        jb.push_u64(b.index)
+        if b.id is .Some(jid) { jb.push_raw(",\"id\":"); jb.push_str(jid) }
+        jb.push_raw(",\"a\":"); jb.push_str(b.a)
+        jb.push_raw(",\"b\":"); jb.push_str(b.b)
+        jb.push_raw(",\"force\":"); jb.push_f32(b.force)
+        jb.push_raw(",\"torque\":"); jb.push_f32(b.torque)
+        jb.push_byte(125u8)
+    }
+    jb.push_byte(93u8)
+    jb.into_str()
+}
+
+priv fn triggers_json_for_tick(a: Arcade, tick: u32) -> str {
+    let names = Vec.new<str>()
+    for i in 0u64..a.controls.input_triggers.len() {
+        names.push(a.controls.input_triggers[i].clone())
+    }
+    for i in 0u64..a.params.fired_ticks.len() {
+        if a.params.fired_ticks.key_at(i) is .Some(k) && a.params.fired_ticks.val_at_view(i) is .Some(ft) {
+            if ft == tick {
+                let name = k.to_owned()
+                if !names.contains(name) { names.push(move name) }
+            }
+        }
+    }
+    if names.is_empty() { return "" }
+    pe_codec.sort_strings(mut names)
+    let jb = JsonBuf.with_capacity(64u64)
+    jb.push_byte(91u8)
+    for i in 0u64..names.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_str(names[i])
+    }
+    jb.push_byte(93u8)
+    jb.into_str()
+}
+
+priv fn normalize_hits_array_json(hits_json: str) -> str {
+    let trimmed = hits_json.trim()
+    if trimmed.is_empty() || trimmed == "{}" || trimmed == "[]" { return "" }
+    if trimmed.starts_with("[") { return trimmed.clone() }
+    let .Ok(.Object { keys, values }) = json_parse(trimmed) else { return "" }
+    let jb = JsonBuf.with_capacity(trimmed.len() + 64u64)
+    jb.push_byte(91u8)
+    let first = true
+    for i in 0u64..keys.len() {
+        let qname = keys[i]
+        match values[i] {
+            .List { items } => {
+                for hi in 0u64..items.len() {
+                    if !first { jb.push_byte(44u8) }
+                    first = false
+                    match items[hi] {
+                        .Object { keys: hk, values: hv } => {
+                            jb.push_raw("{\"id\":")
+                            jb.push_str(qname)
+                            for fi in 0u64..hk.len() {
+                                if hk[fi] == "id" { continue }
+                                jb.push_byte(44u8)
+                                jb.push_key(hk[fi])
+                                jb.push_raw(std.json.encode<std.json.Value>(hv[fi]))
+                            }
+                            jb.push_byte(125u8)
+                        }
+                        _ => jb.push_raw(std.json.encode<std.json.Value>(items[hi]))
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    jb.push_byte(93u8)
+    if first { "" } else { jb.into_str() }
+}
+
+/// Populates every field of `ScriptSeen` per `docs/scripts-in-the-world.md` Section 2 before
+/// `ScriptRun.step`: poses, bodies, looks (with interned clip terms), parts, stirs, contacts
+/// (with `other_a/b`, `part_a/b`, and `surface_a/b` terms), single- and multi-seat controls,
+/// all 16 `VALUE_*` areas, markers, people, and deciding actors.
+pub fn Arcade.fill_script_seen_full<S>(a: Arcade, mut run: ScriptRun<S>, tick: u32, seat: u8, mut seen: ScriptSeen) {
+    seen.tick = tick
+    seen.seat = seat.to_u32()
+    let n = run.plan.actors.len()
+    if seen.poses.len() != n {
+        seen = ScriptSeen.of(run.plan)
+        seen.tick = tick
+        seen.seat = seat.to_u32()
+    }
+    let pose_at = 0u64
+    let pose_n = a.poses.len()
+    let body_at = 0u64
+    let body_n = a.physics.entries.len()
+    for i in 0u64..n {
+        let id = run.plan.actors[i].id.clone()
+        let stirred = false
+        let parts: u32 = 0u32
+        while pose_at < pose_n {
+            let .Some(pk) = a.poses.key_at(pose_at) else { break }
+            if pe_codec.cmp_str_bytes(pk, id) is .Less { pose_at += 1u64 } else { break }
+        }
+        let pose_match: Option<u64> = if pose_at < pose_n && a.poses.key_at(pose_at) is .Some(pk) && pk == id {
+            let found = pose_at
+            pose_at += 1u64
+            .Some(found)
+        } else {
+            .None
+        }
+        if pose_match is .Some(pi) && a.poses.val_at_view(pi) is .Some(p) {
+            let next_pose = pe.Pose { translation: p.at.translation, rotation: p.at.rotation, scale: p.at.scale }
+            if seen.poses[i] != next_pose { stirred = true }
+            seen.poses[i] = next_pose
+            let clip_word: u32 = match p.clip {
+                .Some(cname) if !cname.is_empty() => run.term(cname)
+                _ => pe.NONE
+            }
+            seen.looks[i] = pe.Look {
+                tint: p.tint, emission: p.emission, opacity: p.opacity, sort_offset: p.sort_offset
+                seconds: p.seconds, section_mask: p.section_mask, clip: clip_word, visible: p.visible
+            }
+            if !(p.light is .None) { parts |= pe.ACTOR_LIGHT }
+            if !(p.emitter is .None) { parts |= pe.ACTOR_EMITTER }
+        }
+        while body_at < body_n && pe_codec.cmp_str_bytes(a.physics.entries[body_at].id, id) is .Less {
+            body_at += 1u64
+        }
+        if body_at < body_n && a.physics.entries[body_at].id == id {
+            let bplace = body_at
+            body_at += 1u64
+            parts |= pe.ACTOR_BODY
+            let be = a.physics.entries[bplace]
+            let bp = be.pose
+            let sup = match bp.support { .Some(sid) => run.plan.names.get_cloned(sid) ?? pe.NONE, .None => pe.NONE }
+            seen.bodies[i] = pe.Body {
+                velocity: bp.velocity, angular_velocity: bp.angular_velocity
+                mass: be.body.mass, enabled: bp.enabled, sleeping: bp.sleeping, grounded: bp.grounded, support: sup
+            }
+            if bp.enabled && !bp.sleeping {
+                if bp.velocity != [0.0f32, 0.0f32, 0.0f32] || bp.angular_velocity != [0.0f32, 0.0f32, 0.0f32] {
+                    stirred = true
+                }
+            }
+        }
+        seen.parts[i] = parts
+        seen.stirs[i] = stirred
+    }
+
+    // Contacts (with interned `other_a/b` for non-actor bodies like `@terrain` and `surface_a/b` terms)
+    seen.contacts.clear()
+    for ci in 0u64..a.physics.callback_count() {
+        let ce = a.physics.events[ci]
+        let phase = match ce.phase { .Begin => pe.PHASE_BEGIN, .Stay => pe.PHASE_STAY, .End => pe.PHASE_END }
+        let idx_a = run.plan.names.get_cloned(ce.a) ?? pe.NONE
+        let idx_b = run.plan.names.get_cloned(ce.b) ?? pe.NONE
+        let other_a = if idx_a == pe.NONE && !ce.a.is_empty() { run.term(ce.a) } else { pe.NONE }
+        let other_b = if idx_b == pe.NONE && !ce.b.is_empty() { run.term(ce.b) } else { pe.NONE }
+        let surf_a = match ce.surface_a { .Some(s) if !s.is_empty() => run.term(s), _ => pe.NONE }
+        let surf_b = match ce.surface_b { .Some(s) if !s.is_empty() => run.term(s), _ => pe.NONE }
+        let la = if idx_a != pe.NONE { run.plan.actors[idx_a.to_u64()].layer } else { a.physics.config.terrain_layer }
+        let lb = if idx_b != pe.NONE { run.plan.actors[idx_b.to_u64()].layer } else { a.physics.config.terrain_layer }
+        seen.contacts.push(SeenContact {
+            a: idx_a, b: idx_b, other_a, other_b
+            phase, sensor: ce.sensor, point: ce.point, normal: ce.normal
+            penetration: ce.penetration, impulse: ce.impulse, tangent_impulse: ce.tangent_impulse
+            closing_speed: ce.closing_speed, tangent_speed: ce.tangent_speed
+            layer_a: la, layer_b: lb
+            part_a: match ce.part_a { .Some(p) => p.to_u32(), .None => pe.NONE }
+            part_b: match ce.part_b { .Some(p) => p.to_u32(), .None => pe.NONE }
+            surface_a: surf_a, surface_b: surf_b
+        })
+    }
+
+    // Controls: primary seat (with cutscene skip isolation) + additional multi-seat rows
+    seen.controls.clear()
+    let raw_ctrl = a.controls.script_rows(seat.to_u32())
+    for i in 0u64..raw_ctrl.len() {
+        if a.runtime.sequences.skip_isolation.consume_for_script(raw_ctrl[i].name) {
+            let rc = raw_ctrl[i]
+            seen.controls.push(SeenControl { name: rc.name.clone(), seat: rc.seat, value: rc.value, subtick: rc.subtick, flags: rc.flags })
+        }
+    }
+    // All 16 `VALUE_*` areas per `docs/scripts-in-the-world.md` Section 2
+    seen.values.clear()
+    // 1. VALUE_WEATHER
+    let wjb = JsonBuf.with_capacity(256u64)
+    a.weather.append_json(mut wjb)
+    seen.values.push(SeenValue { area: pe.VALUE_WEATHER, key: "", data: wjb.into_str() })
+    // 2. VALUE_LEVEL
+    if a.runtime.levels is .Some(lv) {
+        seen.values.push(SeenValue { area: pe.VALUE_LEVEL, key: "", data: lv.state_json() })
+    }
+    // 3. VALUE_NPC (world script view)
+    let npc_txt = arcade_npc_view_json(a)
+    if !npc_txt.is_empty() {
+        seen.values.push(SeenValue { area: pe.VALUE_NPC, key: "", data: move npc_txt })
+    }
+    // 4. VALUE_PROGRESS
+    if a.progress.handed is .Some(pr) {
+        seen.values.push(SeenValue { area: pe.VALUE_PROGRESS, key: "", data: pr.clone() })
+    }
+    // 5. VALUE_PARAMS
+    let params_txt = arcade_params_view_json(a.params)
+    if !params_txt.is_empty() {
+        seen.values.push(SeenValue { area: pe.VALUE_PARAMS, key: "", data: move params_txt })
+    }
+    // 6. VALUE_TRIGGERS
+    let trig_txt = triggers_json_for_tick(a, tick)
+    if !trig_txt.is_empty() {
+        seen.values.push(SeenValue { area: pe.VALUE_TRIGGERS, key: "", data: move trig_txt })
+    }
+    // 7. VALUE_UI_EVENTS
+    if !a.controls.ui_events.is_empty() {
+        let ujb = JsonBuf.with_capacity(128u64)
+        ujb.push_byte(91u8)
+        for ui in 0u64..a.controls.ui_events.len() {
+            if ui > 0u64 { ujb.push_byte(44u8) }
+            ujb.push_raw(a.controls.ui_events[ui])
+        }
+        ujb.push_byte(93u8)
+        seen.values.push(SeenValue { area: pe.VALUE_UI_EVENTS, key: "", data: ujb.into_str() })
+    }
+    // 8. VALUE_XR
+    if a.runtime.xr_json is .Some(xr) {
+        seen.values.push(SeenValue { area: pe.VALUE_XR, key: "", data: xr.clone() })
+    }
+    // 9. VALUE_CAMERA
+    seen.values.push(SeenValue { area: pe.VALUE_CAMERA, key: "", data: a.camera_json() })
+    // 10. VALUE_JOINTS (one row per named joint, key = joint id)
+    let named_j = a.physics.named_joints()
+    for ji in 0u64..named_j.len() {
+        if named_j.key_at(ji) is .Some(jid) && named_j.val_at_view(ji) is .Some(jr) {
+            seen.values.push(SeenValue { area: pe.VALUE_JOINTS, key: jid.to_owned(), data: joint_reading_json(jr) })
+        }
+    }
+    // 11. VALUE_JOINT_BREAKS
+    if !a.physics.broken_joints.is_empty() {
+        seen.values.push(SeenValue { area: pe.VALUE_JOINT_BREAKS, key: "", data: joint_breaks_json(a.physics.broken_joints.view_of()) })
+    }
+    // 12. VALUE_SOUND_CURSORS (one row per named cursor, key = instance name)
+    let cursors = a.named_sounds.cursors()
+    for sci in 0u64..cursors.len() {
+        let c = cursors[sci]
+        seen.values.push(SeenValue { area: pe.VALUE_SOUND_CURSORS, key: c.instance.clone(), data: c.seen_text() })
+    }
+    // 13. VALUE_SOUND_PARAMETERS (one row per sound parameter, key = parameter name)
+    for spi in 0u64..a.runtime.sound_rt.parameters.len() {
+        if a.runtime.sound_rt.parameters.key_at(spi) is .Some(pk) && a.runtime.sound_rt.parameters.val_at_view(spi) is .Some(pv) {
+            let pjb = JsonBuf.with_capacity(24u64)
+            pjb.push_f64(pv.to_f64())
+            seen.values.push(SeenValue { area: pe.VALUE_SOUND_PARAMETERS, key: pk.to_owned(), data: pjb.into_str() })
+        }
+    }
+    // 14. VALUE_SEQUENCE
+    if a.runtime.sequences.is_active() {
+        seen.values.push(SeenValue { area: pe.VALUE_SEQUENCE, key: "", data: a.runtime.sequences.state_json() })
+    }
+    // 15. VALUE_SEQUENCE_EVENTS (one row per event entry!)
+    for sei in 0u64..a.runtime.sequences.tick_events.len() {
+        let ev_name = a.runtime.sequences.tick_events[sei]
+        let ev_json = if ev_name.starts_with("{") { ev_name.clone() } else { "{\"name\":${std.json.encode(ev_name)}}" }
+        seen.values.push(SeenValue { area: pe.VALUE_SEQUENCE_EVENTS, key: "", data: move ev_json })
+    }
+    // 16. VALUE_HITS
+    let norm_hits = normalize_hits_array_json(a.hits_json)
+    if !norm_hits.is_empty() {
+        seen.values.push(SeenValue { area: pe.VALUE_HITS, key: "", data: move norm_hits })
+    }
+
+    // Markers, people (`agents[id]`), and deciding actors
+    seen.markers.clear()
+    seen.people.clear()
+    seen.deciding.clear()
+    let observation = if !a.runtime.npc_frame_json.is_empty() { a.runtime.npc_frame_json.clone() } else { a.runtime.npc_world_json.clone() }
+    if !observation.is_empty() {
+        if json_parse(observation) is .Ok(nv) {
+            if nv.get_view("agents") is .Some(.Object { keys: ak, values: av }) {
+                for ai in 0u64..ak.len() {
+                    if run.plan.names.get_cloned(ak[ai]) is .Some(actor_idx) {
+                        seen.people.push(SeenRow { actor: actor_idx, data: std.json.encode<std.json.Value>(av[ai]) })
+                        if av[ai].get_view("deciding") is .Some(.Bool { value: true }) || av[ai].get_view("decide") is .Some(.Bool { value: true }) {
+                            seen.deciding.push(actor_idx)
+                        }
+                    }
+                }
+            }
+            let key = if nv.get_view("decide") is .Some(_) { "decide" } else { "deciding" }
+            if nv.get_view(key) is .Some(.List { items }) {
+                for di in 0u64..items.len() {
+                    if items[di].as_str() is .Some(aid) {
+                        if run.plan.names.get_cloned(aid) is .Some(actor_idx) {
+                            if !seen.deciding.contains(actor_idx) { seen.deciding.push(actor_idx) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Section 3: Concrete `ScriptWorld` Adapter (`ArcadeScriptWorld<P>`, `std.Storable`)
+// ---------------------------------------------------------------------------
+
+/// Concrete `std.Storable` `ScriptWorld` implementation backed by `Arcade` + `P: PluginSet`,
+/// usable directly inside `ScriptRun.step` with zero function-pointer boxing and zero `std.Unsafe`.
+pub struct CompiledArcadeWorld<P> {
+    pub arcade: Arcade
+    pub plugins: P
+    pub tick: u32
+    pub seed: u32
+}
+
+priv fn CompiledArcadeWorld.plugin_tick<P>(w: CompiledArcadeWorld<P>) -> PluginTick {
+    let at = PluginTick.at(w.tick, w.seed, w.arcade.water_y)
+    at.weather = w.arcade.weather
+    at
+}
+
+impl<P: PluginSet> ScriptWorld for CompiledArcadeWorld<P> {
+    fn component(mut w: CompiledArcadeWorld<P>, plan: ScriptPlan, actor: u32, name: str) -> str {
+        let idx = actor.to_u64()
+        if idx >= plan.actors.len() { return "" }
+        let id = plan.actors[idx].id
+        if name == "Transform" {
+            if w.arcade.poses.get_view(id) is .Some(p) {
+                let jb = JsonBuf.with_capacity(128u64)
+                jb.push_raw("{\"translation\":")
+                jb.push_f32_3(p.at.translation)
+                jb.push_raw(",\"rotation\":")
+                jb.push_f32_4(p.at.rotation)
+                jb.push_raw(",\"scale\":")
+                jb.push_f32_3(p.at.scale)
+                jb.push_byte(125u8)
+                return jb.into_str()
+            }
+            return ""
+        }
+        if name == "Body" { return w.arcade.body_json(id) ?? "" }
+        if name == "Visual" { return w.arcade.shown_json(id) ?? "" }
+        if name == "Light" {
+            if w.arcade.poses.get_view(id) is .Some(p) {
+                if p.light is .Some(l) {
+                    let jb = JsonBuf.with_capacity(128u64)
+                    push_light_json(mut jb, l)
+                    return jb.into_str()
+                }
+            }
+            return ""
+        }
+        if name == "Emitter" {
+            if w.arcade.poses.get_view(id) is .Some(p) {
+                if p.emitter is .Some(em) {
+                    let jb = JsonBuf.with_capacity(96u64)
+                    push_emission_json(mut jb, em)
+                    return jb.into_str()
+                }
+            }
+            return ""
+        }
+        if name == "Animation" {
+            if w.arcade.poses.get_view(id) is .Some(p) {
+                if p.animation is .Some(a) {
+                    let jb = JsonBuf.with_capacity(192u64)
+                    push_animation_json(mut jb, a)
+                    return jb.into_str()
+                }
+            }
+            return ""
+        }
+        if name == "Driver" { return "{\"pool\":${std.json.encode(plan.actors[idx].pool)}}" }
+        if name == "Npc" { return w.arcade.runtime.policies.get_cloned(id) ?? "" }
+        if name == "Level" {
+            return match w.arcade.runtime.levels { .Some(lv) => lv.state_json(), .None => "null" }
+        }
+        if w.arcade.actor_index(id) is .Some(ai) {
+            return w.arcade.sdk.actors[ai].components.get_cloned(name) ?? ""
+        }
+        ""
+    }
+
+    fn scene(mut w: CompiledArcadeWorld<P>, plan: ScriptPlan, query: std.json.Value) -> Result<str, str> {
+        let at = w.plugin_tick()
+        w.arcade.script_scene(mut w.plugins, at, query, plan.actors.view_of())
+    }
+
+    fn cast(mut w: CompiledArcadeWorld<P>, plan: ScriptPlan, row: pe.CastRow, mut names: Vec<str>) -> Result<Vec<pe.RayHit>, str> {
+        w.arcade.script_ray(plan, row, mut names)
+    }
+
+    fn plugin_query(mut w: CompiledArcadeWorld<P>, plugin: str, method: str, args: str) -> Result<str, str> {
+        PluginSet.query(w.plugins, plugin, method, args, w.plugin_tick(), w.arcade.terrain, w.arcade.physics, w.arcade.poses)
+    }
+
+    fn plugin_rows(mut w: CompiledArcadeWorld<P>, plugin: str, method: str, args: str) -> Result<(u32, Vec<u8>), str> {
+        let rows = PluginSet.query_rows(w.plugins, plugin, method, args, w.plugin_tick(), w.arcade.terrain, w.arcade.physics, w.arcade.poses)?
+        let raw = rows.bytes_view()
+        if raw.len() < 4u64 { return .Err("plugin_rows: malformed row buffer") }
+        let stride: u32 = raw[0u64].to_u32()
+            | (raw[1u64].to_u32() << 8u32)
+            | (raw[2u64].to_u32() << 16u32)
+            | (raw[3u64].to_u32() << 24u32)
+        let payload = Vec.with_capacity<u8>(raw.len() - 4u64)
+        for i in 4u64..raw.len() { payload.push(raw[i]) }
+        .Ok((stride, move payload))
+    }
+
+    fn plugin_command(mut w: CompiledArcadeWorld<P>, plugin: str, method: str, args: str) -> Result<str, str> {
+        PluginSet.command(mut w.plugins, plugin, method, args, w.plugin_tick(), w.arcade.terrain, mut w.arcade.physics, mut w.arcade.poses)
+    }
+
+    fn request(mut w: CompiledArcadeWorld<P>, plan: ScriptPlan, query: std.json.Value) -> Result<str, str> {
+        w.scene(plan, query)
+    }
+
+    fn sequence_fault(w: CompiledArcadeWorld<P>, order: std.json.Value) -> str {
+        w.arcade.runtime.sequences.validate_order(order)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Section 4: Full `ScriptChanges` Application + Coalesced `OP_SET` + Queries
+// ---------------------------------------------------------------------------
+
+priv fn json_f32_4_full(v: std.json.Value, key: str, def: [f32; 4]) -> [f32; 4] {
+    if v.get_view(key) is .Some(.List { items }) && items.len() == 4u64 {
+        return [
+            (items[0u64].as_f64() ?? def[0u64].to_f64()).to_f32(),
+            (items[1u64].as_f64() ?? def[1u64].to_f64()).to_f32(),
+            (items[2u64].as_f64() ?? def[2u64].to_f64()).to_f32(),
+            (items[3u64].as_f64() ?? def[3u64].to_f64()).to_f32(),
+        ]
+    }
+    def
+}
+
+priv fn parse_mass_props_full(text: str) -> Result<MassProperties, str> {
+    let .Ok(v) = json_parse(text) else { return .Err("massProperties: invalid JSON") }
+    let issues = Vec.new<Issue>()
+    let .Some(fields) = Fields.of(move v, "massProperties", mut issues) else { return .Err("massProperties: must be an object") }
+    let patch = read_mass(mut fields)
+    fields.end([], mut issues)
+    if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+    .Ok(patch)
+}
+
+/// Early Venom games wrote vector actions using the field names on BodyAction.
+/// Normalize that spelling before the same checked decoder reads both forms.
+priv fn body_action_payload(move item: std.json.Value) -> std.json.Value {
+    if item.get_view("value") is .Some(_) { return move item }
+    let .Some(.Str { value: kind }) = item.get_view("type") else { return move item }
+    let alias = match kind {
+        "velocity" | "impulse" | "force" => "v"
+        "angularVelocity" | "angularImpulse" | "torque" => "w"
+        _ => return move item
+    }
+    match move item {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() { if keys[i] == alias { keys[i] = "value"; break } }
+            .Object { keys: move keys, values: move values }
+        }
+        other => move other
+    }
+}
+
+priv fn parse_actions_full(text: str) -> Result<Vec<BodyAction>, str> {
+    let .Ok(.List { items }) = json_parse(text) else { return .Err("actions: must be a JSON array") }
+    let out = Vec.with_capacity<BodyAction>(items.len())
+    let issues = Vec.new<Issue>()
+    for i in 0u64..items.len() {
+        let item = body_action_payload(std.mem.replace(mut items[i], std.json.Value.Null))
+        let .Some(action) = BodyAction.from_json(move item, "actions[${i}]", mut issues) else {
+            if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+            return .Err("actions[${i}]: invalid action")
+        }
+        out.push(move action)
+    }
+    .Ok(move out)
+}
+
+
+priv fn apply_set_row_into_change(r: pe.CommandRow, changes: ScriptChanges, mut ch: ActorChange) -> Result<(), str> {
+    let is_null = (r.flags & pe.ROW_NULL) != 0u32
+    let v3: [f32; 3] = [r.at[0u64], r.at[1u64], r.at[2u64]]
+    let f = r.field
+    if f == pe.FIELD_TRANSLATION { ch.translation = .Some(v3) }
+    else if f == pe.FIELD_ROTATION { ch.rotation = .Some(r.at) }
+    else if f == pe.FIELD_SCALE { ch.scale = .Some(v3) }
+    else if f == pe.FIELD_SNAP { ch.snap = r.at[0u64] != 0.0f32 }
+    else if f == pe.FIELD_FLIGHT { ch.flight_json = .Some(if is_null { "null" } else { changes.text(r.data) }) }
+    else if f == pe.FIELD_CLIP { ch.clip = .Some(if is_null { "" } else { changes.text(r.data) }) }
+    else if f == pe.FIELD_SECONDS { ch.seconds = .Some(r.at[0u64]) }
+    else if f == pe.FIELD_ANIMATION { ch.animation_json = .Some(if is_null { "null" } else { changes.text(r.data) }) }
+    else if f == pe.FIELD_VISIBLE { ch.visible = .Some(r.at[0u64] != 0.0f32) }
+    else if f == pe.FIELD_OPACITY { ch.opacity = .Some(r.at[0u64]) }
+    else if f == pe.FIELD_SORT_OFFSET { ch.sort_offset = .Some(r.at[0u64]) }
+    else if f == FIELD_BILLBOARD {
+        if is_null { ch.billboard = .Some(.None) } else { ch.billboard = .Some(.Some(Billboard.from_json(changes.text(r.data))?)) }
+    }
+    else if f == pe.FIELD_TINT { ch.tint = .Some(v3) }
+    else if f == pe.FIELD_EMISSION { ch.emission = .Some(r.at[0u64]) }
+    else if f == pe.FIELD_ROUGHNESS { ch.roughness = .Some(if is_null { .None } else { .Some(r.at[0u64]) }) }
+    else if f == pe.FIELD_METALLIC { ch.metallic = .Some(if is_null { .None } else { .Some(r.at[0u64]) }) }
+    else if f == pe.FIELD_WETNESS { ch.wetness = .Some(if is_null { .None } else { .Some(r.at[0u64]) }) }
+    else if f == pe.FIELD_WETNESS_DIRECT { ch.wetness_direct = .Some(if is_null { .None } else { .Some(r.at[0u64] != 0.0f32) }) }
+    else if f == pe.FIELD_LAYER_BLEND { ch.layer_blend = .Some(if is_null { .None } else { .Some(r.at[0u64]) }) }
+    else if f == pe.FIELD_LAYER_BLEND_OFFSET { ch.layer_blend_offset = .Some(if is_null { .None } else { .Some(r.at[0u64]) }) }
+    else if f == pe.FIELD_MATERIALS { ch.materials_json = .Some(changes.text(r.data)) }
+    else if f == pe.FIELD_LIGHT { ch.light_json = .Some(changes.text(r.data)) }
+    else if f == pe.FIELD_EMITTER { ch.emitter_json = .Some(changes.text(r.data)) }
+    else if f == pe.FIELD_ENABLED { ch.enabled = .Some(r.at[0u64] != 0.0f32) }
+    else if f == pe.FIELD_VELOCITY { ch.velocity = .Some(v3) }
+    else if f == pe.FIELD_ANGULAR_VELOCITY { ch.angular_velocity = .Some(v3) }
+    else if f == pe.FIELD_IMPULSE { ch.impulse = .Some(v3) }
+    else if f == pe.FIELD_FORCE { ch.force = .Some(v3) }
+    else if f == pe.FIELD_TORQUE { ch.torque = .Some(v3) }
+    else if f == pe.FIELD_ACTIONS {
+        let acts = parse_actions_full(changes.text(r.data))?
+        for ai in 0u64..acts.len() { ch.actions.push(acts[ai].clone()) }
+    }
+    else if f == pe.FIELD_NAVIGATE { ch.navigate_json = .Some(changes.text(r.data)) }
+    else if f == pe.FIELD_MASS { ch.mass = .Some(r.at[0u64]) }
+    else if f == pe.FIELD_INERTIA { ch.inertia = .Some(v3) }
+    else if f == pe.FIELD_INERTIA_ORIENTATION { ch.inertia_orientation = .Some(r.at) }
+    else if f == pe.FIELD_CENTER_OF_MASS { ch.center_of_mass = .Some(v3) }
+    else if f == pe.FIELD_MASS_PROPERTIES { ch.mass_properties = .Some(parse_mass_props_full(changes.text(r.data))?) }
+    else if f == pe.FIELD_SECTION_MASK { ch.section_mask = .Some(r.number) }
+    else if f == pe.FIELD_FRAME { ch.frame = .Some(if is_null { .None } else { .Some(changes.text(r.data)) }) }
+    .Ok(())
+}
+
+/// Applies ALL validated `ScriptChanges` rows onto `Arcade` following `docs/scripts-in-the-world.md` Section 4:
+/// - `changes.log` (`entity.spawn`, `entity.destroy`, `message.sent`, `timer.cancelled`) emitted before `OP_EVENT`
+/// - `OP_SPAWN` resets actor pose/life (`poses.begin_life`) & body/visual state
+/// - Consecutive `OP_SET` rows for the same actor are coalesced into a single `ActorChange` + one `wish_actor` call
+/// - `OP_DESTROY` hides & disables actor
+/// - All 19 `OP_PUT` areas (`PUT_CAMERA` via `Lens.from_json`, `PUT_UI` with scaled 32 KiB limit, etc.)
+/// - `OP_JOINT` via `Physics.apply_joint_edit` (create, tune, break limits, or `null` removal)
+/// - `OP_EVENT`, `OP_SOUND` (via `arcade_enqueue_sound_order`), `OP_NPC` (via `plan.owner_actor`), `OP_SEQUENCE`, `OP_FINISH`.
+pub fn Arcade.apply_script_changes_full(
+    mut a: Arcade,
+    plan: ScriptPlan,
+    changes: ScriptChanges,
+    tick: u32,
+    mut events: Vec<SimEvent>,
+    mut finish_out: Option<MatchEnd>,
+) -> Result<(), str> {
+    // 1. Emit script log entries (`entity.spawn`, `entity.destroy`, `message.sent`, `timer.cancelled`) first.
+    for li in 0u64..changes.log.len() {
+        let ev = changes.log[li]
+        events.push(SimEvent.new(ev.tick, ev.kind, ev.detail))
+    }
+
+    // 2. Carry out committed rows in exact order, coalescing adjacent `OP_SET` rows per actor.
+    let people = Vec.new<(str, str)>()
+    let nrows = changes.rows.len()
+    let ri: u64 = 0u64
+    while ri < nrows {
+        let r = changes.rows[ri]
+        if r.op == pe.OP_SPAWN {
+            let idx = r.target.index.to_u64()
+            if idx < plan.actors.len() {
+                let sa = plan.actors[idx]
+                if a.actor_index(sa.id) is .Some(ai) {
+                    a.sdk.actors[ai].active = true
+                    a.sdk.actors[ai].visible = sa.visible
+                    a.sdk.actors[ai].generation = r.target.generation
+                    a.poses.begin_life(ai, r.target.generation)
+                    let ch = ActorChange.none()
+                    ch.translation = .Some(sa.pose.translation)
+                    ch.rotation = .Some(sa.pose.rotation)
+                    ch.scale = .Some(sa.pose.scale)
+                    ch.visible = .Some(sa.visible)
+                    ch.snap = true
+                    if sa.body {
+                        ch.enabled = .Some(true)
+                        ch.velocity = .Some(sa.velocity)
+                        ch.angular_velocity = .Some(sa.angular_velocity)
+                    }
+                    a.wish_actor(ai, move ch)?
+                }
+            }
+            ri += 1u64
+            continue
+        }
+        if r.op == pe.OP_DESTROY {
+            let idx = r.target.index.to_u64()
+            if idx < plan.actors.len() {
+                let sa = plan.actors[idx]
+                if a.actor_index(sa.id) is .Some(ai) {
+                    a.sdk.actors[ai].active = false
+                    a.sdk.actors[ai].visible = false
+                    let ch = ActorChange.none()
+                    ch.visible = .Some(false)
+                    ch.snap = true
+                    if sa.body { ch.enabled = .Some(false) }
+                    a.wish_actor(ai, move ch)?
+                }
+            }
+            ri += 1u64
+            continue
+        }
+        if r.op == pe.OP_SET {
+            let target_idx = r.target.index
+            let idx = target_idx.to_u64()
+            if idx >= plan.actors.len() {
+                ri += 1u64
+                continue
+            }
+            let id = plan.actors[idx].id
+            let .Some(ai) = a.actor_index(id) else { return .Err("unknown actor ${id}") }
+            let ch = ActorChange.none()
+            while ri < nrows && changes.rows[ri].op == pe.OP_SET && changes.rows[ri].target.index == target_idx {
+                apply_set_row_into_change(changes.rows[ri], changes, mut ch)?
+                ri += 1u64
+            }
+            a.wish_actor(ai, move ch)?
+            continue
+        }
+        if r.op == pe.OP_PUT {
+            let text = changes.text(r.data)
+            let area = r.field
+            if area == pe.PUT_CAMERA {
+                let lens = Lens.from_json(text)?
+                a.wish_camera(lens)?
+            } else if area == pe.PUT_UI {
+                let ui_cap = plan.cap(32768u64)
+                if text.len() > ui_cap { return .Err("ui must be an object up to ${ui_cap} bytes") }
+                let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .Err("ui must be a JSON object") }
+                if !v.is_object() { return .Err("ui must be an object") }
+                a.ui_json = move text
+            } else if area == pe.PUT_PROGRESS {
+                a.wish_progress(text)?
+            } else if area == pe.PUT_WEATHER {
+                a.runtime.script_weather(mut a.weather, text)?
+            } else if area == pe.PUT_LEVEL {
+                arcade_apply_level_json(mut a, text, tick)?
+            } else if area == pe.PUT_PARAMS {
+                if json_parse(text) is .Ok(.Object { keys, values }) {
+                    for pi in 0u64..keys.len() {
+                        if json_to_param_value(values[pi].clone()) is .Some(pv) {
+                            a.params.set(keys[pi], pv)?
+                        }
+                    }
+                }
+            } else if area == pe.PUT_TRIGGERS {
+                if json_parse(text) is .Ok(.List { items }) {
+                    for ti in 0u64..items.len() {
+                        if items[ti].as_str() is .Some(tn) { a.params.fire_trigger(tn, tick)? }
+                    }
+                }
+            } else if area == pe.PUT_RUMBLE {
+                a.runtime.queue_rumble(text)?
+            } else if area == pe.PUT_DECALS {
+                a.runtime.apply_decal_json(text, tick, a.poses)?
+            } else if area == pe.PUT_BENDS {
+                if json_parse(text) is .Ok(.List { items }) {
+                    a.runtime.bends.clear()
+                    for bi in 0u64..items.len() {
+                        let bv = items[bi]
+                        let bid = if bv.get_view("id") is .Some(x) { x.as_str() ?? "bend_${bi}" } else { "bend_${bi}" }
+                        let rad = if bv.get_view("radius") is .Some(x) { (x.as_f64() ?? 2.0).to_f32() } else { 2.0f32 }
+                        let strg = if bv.get_view("strength") is .Some(x) { (x.as_f64() ?? 1.0).to_f32() } else { 1.0f32 }
+                        a.runtime.bends.push(RuntimeBend {
+                            id: move bid
+                            center: seq_json_f32_3(bv, "center", [0.0f32, 0.0f32, 0.0f32])
+                            radius: rad
+                            direction: seq_json_f32_3(bv, "direction", [1.0f32, 0.0f32, 0.0f32])
+                            strength: strg
+                        })
+                    }
+                }
+            } else if area == pe.PUT_MATERIAL_PARAMS { a.runtime.edit_named_materials(text)? }
+            else if area == pe.PUT_MATERIALS { a.runtime.edit_graph(true, text)? }
+            else if area == pe.PUT_PASSES { a.runtime.edit_graph(false, text)? }
+            else if area == pe.PUT_VIEWS { a.runtime.edit_views(text)? }
+            else if area == pe.PUT_RENDER_TARGETS { a.runtime.edit_targets(text)? }
+            else if area == pe.PUT_QUERIES { a.runtime.queries_json = move text }
+            else if area == pe.PUT_DISTANT { a.runtime.distant_json = move text }
+            else if area == pe.PUT_NPC { a.runtime.npc_world_json = move text }
+            else if area == pe.PUT_DEBUG { arcade_apply_debug_draw_json(mut a.runtime.debug_draw, text) }
+            ri += 1u64
+            continue
+        }
+        if r.op == pe.OP_EVENT {
+            a.effects.signals.push(ScriptSignal { kind: changes.text(r.key), detail_json: changes.text(r.data) })
+            ri += 1u64
+            continue
+        }
+        if r.op == pe.OP_SOUND {
+            arcade_enqueue_sound_order(mut a, changes.text(r.data))
+            ri += 1u64
+            continue
+        }
+        if r.op == pe.OP_SEQUENCE {
+            a.runtime.sequences.command(arcade_normalize_sequence_json(changes.text(r.data)), tick)?
+            ri += 1u64
+            continue
+        }
+        if r.op == pe.OP_NPC {
+            people.push((changes.text(r.key), changes.text(r.data)))
+            ri += 1u64
+            continue
+        }
+        if r.op == pe.OP_JOINT {
+            let jid = changes.text(r.key)
+            let jt = changes.text(r.data)
+            let jv = std.json.Value.parse(jt) catch { std.json.Bad { .. } => return .Err("joint ${jid}: invalid JSON") }
+            if !a.runtime.frozen("physics") { a.physics.apply_joint_edit(jid, jv)? }
+            ri += 1u64
+            continue
+        }
+        if r.op == pe.OP_FINISH {
+            let ft = changes.text(r.data)
+            let winner: Option<u8> = .None
+            let reason = "finished"
+            if json_parse(ft) is .Ok(fv) {
+                if fv.get_view("win") is .Some(.Bool { value: true }) { winner = .Some(0u8) }
+                if fv.get_view("winner") is .Some(wv) { if wv.as_f64() is .Some(n) { winner = .Some(n.to_u8()) } }
+                if fv.get_view("reason") is .Some(rv) { if rv.as_str() is .Some(s) { reason = move s } }
+            }
+            finish_out = .Some(MatchEnd { winner, reason: move reason, tick, active: [1u64] })
+            ri += 1u64
+            continue
+        }
+        ri += 1u64
+    }
+    a.runtime.append_npc_effects(people.view_of())
+}
+
+/// Evaluates named physics, bone, and hitRegions queries submitted via `PUT_QUERIES` (`f.queries(...)`
+/// or standalone `.venom` `requests`) against the post-physics `Physics` + `AnimatedCatalog` world
+/// and stores canonical results in `a.hits_json` for next tick's `VALUE_HITS` / `input.results`.
+pub fn Arcade.evaluate_pending_queries(mut a: Arcade) -> Result<(), str> {
+    let raw = std.mem.replace(mut a.runtime.queries_json, "")
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "{}" || trimmed == "null" {
+        a.hits_json = "{}"
+        return .Ok(())
+    }
+    let .Ok(.Object { keys, values }) = json_parse(trimmed) else {
+        a.hits_json = "{}"
+        return .Ok(())
+    }
+    let casts = SceneCasts {}
+    let deferred = std.json.object()
+    let has_deferred = false
+    let jb = JsonBuf.with_capacity(256u64)
+    jb.push_byte(123u8)
+    let first = true
+    for i in 0u64..keys.len() {
+        let qname = keys[i]
+        let qv = values[i]
+        let kind = if qv.get_view("type") is .Some(t) { t.as_str() ?? "" } else { "" }
+        if kind == "bone" || kind == "hitRegions" {
+            if !first { jb.push_byte(44u8) }
+            first = false
+            jb.push_key(qname)
+            jb.push_raw(a.scene_rig(kind, qv)?)
+            continue
+        }
+        if kind == "spots" {
+            // Only the NPC plugin can answer these after physics. Keep the requests
+            // available to it even when this batch also submitted physics queries.
+            deferred.push(qname, qv.clone())
+            has_deferred = true
+            continue
+        }
+        let hits = casts.ask(a, scene_physics_question(qv)?)?
+        if !first { jb.push_byte(44u8) }
+        first = false
+        jb.push_key(qname)
+        jb.push_raw(hits_json(hits.view_of()))
+    }
+    jb.push_byte(125u8)
+    if has_deferred { a.runtime.queries_json = std.json.encode<std.json.Value>(deferred.finish()) }
+    a.hits_json = jb.into_str()
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Section 5: `ProgramFork` & Direct-Value `CompiledProgramModule<S>` Adapter
+// ---------------------------------------------------------------------------
+
+/// Clones a statically built-in `pe.Game` into an owned independent copy (`from {}`).
+pub trait GameFork {
+    fn fork_game(g: Self) -> Self from {};
+}
+
+/// Splits or releases an independent live execution handle of a compiled `pe.Program`
+/// (e.g. `pe_script.GameLibrary` copies/drops its live state handle without `dlclose`,
+/// while `pe.BuiltIn<G>` clones `G`). Enables `CompiledProgramModule<S>` to hold `ScriptRun<S>`
+/// directly by value with ZERO `std.hot` boxing and ZERO `std.Storable` requirement on `S`.
+pub trait ProgramFork {
+    fn fork_program(p: Self) -> Self from {};
+    fn drop_fork(mut p: Self);
+}
+
+impl<G: pe.Game + GameFork + std.Clone + std.Storable> ProgramFork for pe.BuiltIn<G> {
+    fn fork_program(p: pe.BuiltIn<G>) -> pe.BuiltIn<G> {
+        pe.BuiltIn.new<G>(p.game.fork_game())
+    }
+    fn drop_fork(mut p: pe.BuiltIn<G>) {
+        p.close()
+    }
+}
+
+/// Pure-Venom `GameplayModule` adapter running a compiled `pe.Program` (`pe_script.GameLibrary` or
+/// `pe.BuiltIn<G>`) directly by value inside `world.Run<CompiledProgramModule<S>, P>` and `world.Arcade`.
+///
+/// Uses `ScriptRun.keep()`/`back()` for atomic rollback within a tick, `ProgramFork` for zero-leak
+/// staging & `Run.fork` isolation, and canonical `ScriptRun.save()`/`restore()` JSON so
+/// `save_snapshot`/`restore_snapshot`, `seek`, `fork`, `reset`, `reload`, and `digest()` are 100%
+/// deterministic and bit-exact.
+pub struct CompiledProgramModule<S> {
+    pub run: ScriptRun<S>
+    pub seen: ScriptSeen
+    id: str
+    abi: ScriptAbiTag
+    saved_json: str
+    /// Zero only for externally supplied envelopes with arbitrary key order.
+    saved_root_len: u64 = 0u64
+    pre_tick: Option<ScriptKept>
+}
+
+/// Starts a compiled typed `pe.Frame` `GameplayModule` for `project`, `program`, and plugin `methods`.
+pub fn CompiledProgramModule.start<S: pe.Program>(
+    project: Project,
+    move program: S,
+    move methods: Vec<ScriptMethod>,
+    seed: u32,
+) -> Result<CompiledProgramModule<S>, str> {
+    let plan = match ScriptPlan.from_project_full(project) {
+        .Ok(v) => move v
+        .Err(e) => { program.close(); return .Err(e) }
+    }
+    let seen = ScriptSeen.of(plan)
+    let initial_state = match project.initial_state_json() {
+        .Ok(v) => move v
+        .Err(e) => { program.close(); return .Err(e) }
+    }
+    let run = ScriptRun.start<S>(move plan, move program, seed, move methods)?
+    register_initial_terms(project, mut run)
+    if project.game.play is .Some(_) {
+        if run.apply_initial_world_state(initial_state) is .Some(e) {
+            run.close()
+            return .Err(e)
+        }
+    }
+    let (saved_json, saved_root_len) = match run.checkpoint() {
+        .Ok(t) => move t
+        .Err(e) => { run.close(); return .Err(e) }
+    }
+    let mod_id = "pe.compiled.${project.game.id}"
+    let abi = ScriptAbiTag.new(mod_id, "pe.frame.v1:${project.game.rules}", SCRIPT_FLAG_DETERMINISTIC | SCRIPT_FLAG_HOT_RELOADABLE)
+    .Ok(CompiledProgramModule {
+        run: move run
+        seen: move seen
+        id: move mod_id
+        abi
+        saved_json: move saved_json
+        saved_root_len
+        pre_tick: .None
+    })
+}
+
+/// Start the accepted code with fresh world and binding states. This keeps
+/// resets independent of a writable compiler cache or source tree edits.
+pub fn CompiledProgramModule.restarted<S: pe.Program + ProgramWorker>(
+    m: CompiledProgramModule<S>, project: Project, seed: u32, move methods: Vec<ScriptMethod>,
+) -> Result<CompiledProgramModule<S>,str> {
+    let program = m.run.program.worker_program()?
+    CompiledProgramModule.start<S>(project,move program,move methods,seed)
+}
+
+/// Executes one compiled `pe.Frame` script tick with live `PluginSet` query/rows/command bridging
+/// directly through `ArcadeScriptWorld<P>` (zero function-pointer indirection, full rollback via
+/// `ScriptRun.keep()`/`back()`).
+pub fn CompiledProgramModule.step_with_plugins<S: pe.Program, P: PluginSet + std.Storable>(
+    mut m: CompiledProgramModule<S>,
+    mut a: Arcade,
+    mut plugins: P,
+    tick: u32,
+    seat: u8,
+    seed: u32,
+    mut events: Vec<SimEvent>,
+    mut finish_out: Option<MatchEnd>,
+) -> Result<(), str> {
+    let old_pre = std.mem.replace(mut m.pre_tick, .None)
+    if move old_pre is .Some(pk) { m.run.forget(pk) }
+    let pre_kept = m.run.keep()?
+    let intents = match m.run.json_world_turn(mut a, tick, seat, seed) {
+        .Ok(pending) => move pending
+        .Err(why) => {
+            let _ = m.run.back(pre_kept)
+            m.run.forget(pre_kept)
+            return .Err(why)
+        }
+    }
+
+    m.run.measure_calls = a.metrics.enabled
+    a.fill_script_seen_full(mut m.run, tick, seat, mut m.seen)
+    let arc_in = std.mem.replace(mut a, Arcade.bare(Physics.default(), Terrain.default(), -1000.0f32, SdkStore.new("")))
+    let dummy_plugins = PluginSet.copy_without_tables(plugins)
+    let plug_in = std.mem.replace(mut plugins, move dummy_plugins)
+    let world_in = CompiledArcadeWorld { arcade: move arc_in, plugins: move plug_in, tick, seed }
+    let (back, step_res) = m.run.step<S, CompiledArcadeWorld<P>>(move world_in, mut m.seen)
+    a = move back.arcade
+    plugins = move back.plugins
+
+    let changes = match move step_res {
+        .Ok(ch) => move ch
+        .Err(e) => {
+            let _ = m.run.back(pre_kept)
+            m.run.forget(pre_kept)
+            return .Err(e)
+        }
+    }
+    m.run.record_calls(mut a, tick)
+    if a.apply_intents(intents.view_of(), tick, mut finish_out) is .Err(e) {
+        let _ = m.run.back(pre_kept)
+        m.run.forget(pre_kept)
+        return .Err(e)
+    }
+    if a.apply_script_changes_full(m.run.plan, changes, tick, mut events, mut finish_out) is .Err(e) {
+        let _ = m.run.back(pre_kept)
+        m.run.forget(pre_kept)
+        return .Err(e)
+    }
+    let (root, next_saved) = match m.run.state_and_save_for_play(mut a) {
+        .Ok(t) => move t
+        .Err(e) => {
+            let _ = m.run.back(pre_kept)
+            m.run.forget(pre_kept)
+            return .Err(e)
+        }
+    }
+    m.pre_tick = .Some(move pre_kept)
+    m.saved_root_len = root.len()
+    m.saved_json = move next_saved
+    a.last_steps_used = m.run.last_steps_used()
+    .Ok(())
+}
+
+/// Live hot-reload of compiled scripts inside a running `CompiledProgramModule<S>`, keeping
+/// compatible states or migrating them via `migrate(old, from)`.
+pub fn CompiledProgramModule.reload<S: pe.Program, P: PluginSet + std.Storable>(
+    mut m: CompiledProgramModule<S>,
+    project: Project,
+    move program: S,
+    mut a: Arcade,
+    mut plugins: P,
+    tick: u32,
+    seat: u8,
+    seed: u32,
+) -> Result<(), str> {
+    let plan = ScriptPlan.from_project_full(project)?
+    let old_pre = std.mem.replace(mut m.pre_tick, .None)
+    if move old_pre is .Some(pk) { m.run.forget(pk) }
+
+    a.fill_script_seen_full(mut m.run, tick, seat, mut m.seen)
+    let arc_in = std.mem.replace(mut a, Arcade.bare(Physics.default(), Terrain.default(), -1000.0f32, SdkStore.new("")))
+    let dummy_plugins = PluginSet.copy_without_tables(plugins)
+    let plug_in = std.mem.replace(mut plugins, move dummy_plugins)
+    let world_in = CompiledArcadeWorld { arcade: move arc_in, plugins: move plug_in, tick, seed }
+    let (back, why) = m.run.reload<S, CompiledArcadeWorld<P>>(move plan, move program, move world_in, mut m.seen)
+    a = move back.arcade
+    plugins = move back.plugins
+    if why is .Some(err) { return .Err(err) }
+    let (root, saved) = m.run.state_and_save_for_play(mut a)?
+    m.saved_root_len = root.len()
+    m.saved_json = move saved
+    .Ok(())
+}
+
+/// The full committed state including owner streams, timers, pending messages and bindings.
+pub fn CompiledProgramModule.saved_state<S>(m: CompiledProgramModule<S>) -> str { m.saved_json.clone() }
+
+/// Reuse the committed world bytes for the host, browser and desktop. An
+/// externally supplied envelope may put "state" anywhere in its object.
+pub fn CompiledProgramModule.saved_world_state<S>(m: CompiledProgramModule<S>) -> Result<str, str> {
+    if m.saved_root_len != 0u64 {
+        let start = world_state_prefix().len()
+        return .Ok(m.saved_json[start..start + m.saved_root_len].clone())
+    }
+    let .Ok(envelope) = try std.json.Value.parse(m.saved_json) else { return .Err("invalid script checkpoint") }
+    let .Some(root) = envelope.get_view("state") else { return .Err("no world state in checkpoint") }
+    .Ok(root.encode())
+}
+
+/// Returns the profiling cost rows recorded during the last compiled script tick.
+pub fn CompiledProgramModule.costs<S>(m: CompiledProgramModule<S>) -> Vec<ScriptCost> {
+    m.run.costs.clone()
+}
+
+/// Returns the tool telemetry spans/counters/gauges emitted during the last compiled script tick.
+pub fn CompiledProgramModule.told<S>(m: CompiledProgramModule<S>) -> Vec<ScriptTold> {
+    m.run.told.clone()
+}
+
+/// Forgets any rolling pre-tick checkpoint and closes the underlying `pe.Program` (unloading any
+/// loaded `GameLibrary` dylib).
+pub fn CompiledProgramModule.close<S: pe.Program>(mut m: CompiledProgramModule<S>) {
+    let pre = std.mem.replace(mut m.pre_tick, .None)
+    if move pre is .Some(pk) { m.run.forget(pk) }
+    m.run.close()
+}
+
+/// Releases only this forked module's live state handle (without unloading shared dylib code).
+pub fn CompiledProgramModule.drop_fork<S: pe.Program + ProgramFork>(mut m: CompiledProgramModule<S>) {
+    let pre = std.mem.replace(mut m.pre_tick, .None)
+    if move pre is .Some(pk) { m.run.forget(pk) }
+    m.run.drop_fork()
+}
+
+fn json_has_sdk_envelope(text: str) -> bool {
+    match json_parse(text) {
+        .Ok(v) => v.is_object() && v.get_view("state") is .Some(_) && v.get_view("sdk") is .Some(_)
+        .Err(_) => false
+    }
+}
+
+impl<S: pe.Program + ProgramFork> GameplayModule for CompiledProgramModule<S> {
+    fn abi_tag(m: CompiledProgramModule<S>) -> ScriptAbiTag { m.abi }
+    fn module_id(m: CompiledProgramModule<S>) -> str { m.id.clone() }
+
+    fn clone_module(m: CompiledProgramModule<S>) -> CompiledProgramModule<S> {
+        CompiledProgramModule {
+            run: m.run.fork_run()
+            seen: m.seen.clone()
+            id: m.id.clone()
+            abi: m.abi
+            saved_json: m.saved_json.clone()
+            saved_root_len: m.saved_root_len
+            pre_tick: .None
+        }
+    }
+
+    fn snapshot_state_json(m: CompiledProgramModule<S>) -> str {
+        m.saved_json.clone()
+    }
+
+    fn restore_state_json(mut m: CompiledProgramModule<S>, json: str) -> Result<(), ScriptError> {
+        let trimmed = json.trim()
+        if trimmed.is_empty() || trimmed == "{}" { return .Ok(()) }
+        let old_pre = std.mem.replace(mut m.pre_tick, .None)
+        if move old_pre is .Some(pk) { m.run.forget(pk) }
+        if json_has_sdk_envelope(trimmed) {
+            if m.run.restore(trimmed) is .Some(why) {
+                return .Err(.InvalidState { msg: why })
+            }
+            m.saved_root_len = 0u64
+            m.saved_json = trimmed.clone()
+            .Ok(())
+        } else {
+            if m.run.apply_initial_world_state(trimmed) is .Some(why) {
+                return .Err(.InvalidState { msg: why })
+            }
+            match m.run.checkpoint() {
+                .Ok((t, len)) => { m.saved_json = move t; m.saved_root_len = len; .Ok(()) }
+                .Err(why) => .Err(.InvalidState { msg: why })
+            }
+        }
+    }
+
+    fn snapshot_is_compiled(_m: CompiledProgramModule<S>) -> bool { true }
+
+    fn is_compiled_program(_m: CompiledProgramModule<S>) -> bool { true }
+
+    fn step_compiled_program(
+        mut m: CompiledProgramModule<S>,
+        mut a: Arcade,
+        tick: u32,
+        seat: u8,
+        seed: u32,
+        mut events: Vec<SimEvent>,
+        mut finish_out: Option<MatchEnd>,
+    ) -> Result<bool, str> {
+        let no_plugins = NoPlugins {}
+        m.step_with_plugins<S, NoPlugins>(mut a, mut no_plugins, tick, seat, seed, mut events, mut finish_out)?
+        .Ok(true)
+    }
+
+    fn commit_compiled_program(mut m: CompiledProgramModule<S>) {
+        let old_pre = std.mem.replace(mut m.pre_tick, .None)
+        if move old_pre is .Some(pk) { m.run.forget(pk) }
+    }
+
+    fn rollback_compiled_program(mut m: CompiledProgramModule<S>) {
+        let roll = std.mem.replace(mut m.pre_tick, .None)
+        if move roll is .Some(pk) {
+            let _ = m.run.back(pk)
+            m.run.forget(pk)
+            if m.run.checkpoint() is .Ok((t, len)) { m.saved_json = move t; m.saved_root_len = len }
+        }
+    }
+
+    fn drop_compiled_fork(mut m: CompiledProgramModule<S>) {
+        m.drop_fork()
+    }
+
+    fn on_reset_seed(mut m: CompiledProgramModule<S>, seed: u32) {
+        m.run.set_seed(seed)
+    }
+
+    // Legacy `HookCtx` hooks are unused when `is_compiled_program() == true`.
+    fn step(mut _m: CompiledProgramModule<S>, mut _ctx: HookCtx) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_world_timer(mut _m: CompiledProgramModule<S>, mut _ctx: HookCtx, _timer: TimerEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_world_message(mut _m: CompiledProgramModule<S>, mut _ctx: HookCtx, _msg: MessageEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_spawn(mut _m: CompiledProgramModule<S>, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_tick(mut _m: CompiledProgramModule<S>, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_trigger(mut _m: CompiledProgramModule<S>, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _h: TriggerHit) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_batch(mut _m: CompiledProgramModule<S>, _mn: str, mut _ctx: HookCtx, mut _rows: [BehaviorRow]) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_message(mut _m: CompiledProgramModule<S>, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _msg: MessageEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_timer(mut _m: CompiledProgramModule<S>, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str, _t: TimerEvent) -> Result<(), ScriptError> { .Ok(()) }
+    fn on_behavior_destroy(mut _m: CompiledProgramModule<S>, _mn: str, mut _ctx: HookCtx, mut _s: str, _p: str) -> Result<(), ScriptError> { .Ok(()) }
+}

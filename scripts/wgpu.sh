@@ -4,6 +4,21 @@
 set -eu
 cd "$(dirname "$0")/.."
 root=$(pwd)
+# GUI applications may run without the user's shell startup files. Prefer
+# their existing PATH, then rustup's proxy and explicitly selected toolchain.
+if ! command -v cargo >/dev/null 2>&1; then
+  cargo_home=${CARGO_HOME:-${HOME:-}/.cargo}
+  rustup_home=${RUSTUP_HOME:-${HOME:-}/.rustup}
+  if [ -x "$cargo_home/bin/cargo" ]; then
+    PATH="$cargo_home/bin:$PATH"
+  elif [ -r "$rustup_home/settings.toml" ]; then
+    name=$(sed -n 's/^default_toolchain = "\([a-zA-Z0-9_.-]*\)"$/\1/p' "$rustup_home/settings.toml")
+    if [ -n "$name" ] && [ -x "$rustup_home/toolchains/$name/bin/cargo" ]; then
+      PATH="$rustup_home/toolchains/$name/bin:$PATH"
+    fi
+  fi
+  export PATH
+fi
 if ! command -v cargo >/dev/null 2>&1; then
   echo "error: ffi/wgpu/native needs Rust 1.88 or newer (https://rustup.rs)" >&2
   exit 1
@@ -57,6 +72,8 @@ for made in libpe_wgpu.a pe_wgpu.lib; do
   fi
   # A new file with old contents would link every player again.
   if ! cmp -s "$from" "ffi/wgpu/lib/$made"; then
-    cp "$from" "ffi/wgpu/lib/$made"
+    tmp="ffi/wgpu/lib/$made.new.$$"
+    cp "$from" "$tmp"
+    mv -f "$tmp" "ffi/wgpu/lib/$made"
   fi
 done

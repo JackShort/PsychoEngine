@@ -170,10 +170,12 @@ pub struct PoolLimits {
     pub sum: u64
     /// What the card can hold
     pub card: u64
+    /// Explicit virtual tile cache cap when set by `PoolLimits.of` (otherwise falls back to tier default)
+    pub tiles: Option<u64> = .None
 }
 
 /// One limit that any of the pools may use up
-pub fn PoolLimits.shared(bytes: u64) -> PoolLimits { PoolLimits { own: [bytes; 4], sum: bytes, card: bytes } }
+pub fn PoolLimits.shared(bytes: u64) -> PoolLimits { PoolLimits { own: [bytes; 4], sum: bytes, card: bytes, tiles: .None } }
 
 /// The room of each pool for a level on a card.
 pub fn PoolLimits.of(asked: RenderBudgets, card: Option<GpuCard>) -> PoolLimits {
@@ -183,7 +185,45 @@ pub fn PoolLimits.of(asked: RenderBudgets, card: Option<GpuCard>) -> PoolLimits 
         own: [fitted.texture_pool, fitted.geometry_budget, fitted.shadow_pool, rest_budget_bytes(fitted, card, 0u64)]
         sum: if fitted.tier.is_compact() || fitted.total_set { fitted.gpu_budget_mib.to_u64() * MIB_U64 } else { std.u64.MAX }
         card: match known { .Some(b) => (b.to_f64() * CARD_SHARE).to_u64(), .None => std.u64.MAX }
+        tiles: .Some(fitted.virtual_cache_bytes)
     }
+}
+
+/// Follows the operating system's graphics memory budget (`crates/render/src/pools.rs::Watch`).
+/// Limits fall immediately when budget drops >3% (`cuts += 1`), and rise again only after
+/// `POOL_CALM_POLLS` consecutive calm polls (`raises += 1`).
+@derive(Copy, Eq, Show)
+pub struct PoolWatch {
+    pub calm: u32 = 0u32
+    pub cuts: u64 = 0u64
+    pub raises: u64 = 0u64
+}
+
+pub fn PoolWatch.new() -> PoolWatch { PoolWatch {} }
+
+/// Returns new fitted budgets when the pools should change, else `.None`.
+pub fn PoolWatch.poll(mut w: PoolWatch, asked: RenderBudgets, live: RenderBudgets, card: GpuCard) -> Option<RenderBudgets> {
+    let c = GpuCard { kind: card.kind, total: card.total, budget: card.budget, used: card.used, source: card.source.clone() }
+    let next = fit_pool_budgets(asked, .Some(move c))
+    let sum_of = |b: RenderBudgets| -> u64 { b.texture_pool + b.geometry_budget + b.shadow_pool }
+    let now = sum_of(next).to_f64()
+    let then = sum_of(live).to_f64()
+    if now < then * 0.97f64 {
+        w.calm = 0u32
+        w.cuts += 1u64
+        return .Some(next)
+    }
+    if next != live && (now > then * 1.1f64 || (now > then && sum_of(next) == sum_of(asked))) {
+        w.calm += 1u32
+        if w.calm >= POOL_CALM_POLLS {
+            w.calm = 0u32
+            w.raises += 1u64
+            return .Some(next)
+        }
+    } else {
+        w.calm = 0u32
+    }
+    .None
 }
 
 /// Live VRAM accounting across all isolated renderer pools + frame attachments.

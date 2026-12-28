@@ -28,12 +28,12 @@ fn EngineService.toolset_command(mut svc: EngineService, op: str, sess: Session,
     set_member(mut out, "removed", texts_value(missing_from(before, after).view_of()))
     let answer = std.json.encode<std.json.Value>(out)
     let _ = svc.store.emit_event("toolset.changed", svc.actor, answer)
-    svc.store.save_receipt(svc.actor, op, key, rhash, answer)
+    answer = svc.store.commit_receipt(svc.actor, op, key, rhash, answer)?
     .Ok(answer)
 }
 
-/// What each open session had chosen when the service before ended. Every change of it is an event in
-/// the history.
+/// What each open session had chosen when the service before ended. Replays `toolset.changed`
+/// events first, then overlays authoritative persisted rows from the SQLite `toolsets` table.
 pub fn ToolsetState.of_history(st: ProjectStore) -> ToolsetState {
     let out = ToolsetState.new()
     for i in 0u64..st.events.len() {
@@ -41,7 +41,23 @@ pub fn ToolsetState.of_history(st: ProjectStore) -> ToolsetState {
         let told = match parse_json_obj(st.events[i].data_json) { .Ok(v) => move v, .Err(_) => continue }
         let sid = j_opt_str(told, "session") ?? ""
         let is_open = match st.sessions.get_view(sid) { .Some(s) => s.active, .None => false }
-        if is_open { let _ = out.loaded_by_session.insert(sid, j_opt_str_list(told, "loaded")) }
+        if is_open {
+            let _ = out.loaded_by_session.insert(sid.clone(), j_opt_str_list(told, "loaded"))
+            if j_opt_str(told, "schema") is .Some(sc) {
+                let _ = out.schema_by_session.insert(sid, sc)
+            }
+        }
+    }
+    for i in 0u64..st.toolsets.len() {
+        if st.toolsets.key_at(i) is .Some(sid) && st.toolsets.val_at_view(i) is .Some(rec) {
+            let is_open = match st.sessions.get_view(sid) { .Some(s) => s.active, .None => false }
+            if is_open {
+                let doms = Vec.with_capacity<str>(rec.domains.len())
+                for j in 0u64..rec.domains.len() { doms.push(rec.domains[j].clone()) }
+                let _ = out.loaded_by_session.insert(sid.to_owned(), move doms)
+                let _ = out.schema_by_session.insert(sid.to_owned(), rec.schema.clone())
+            }
+        }
     }
     out
 }
@@ -58,7 +74,7 @@ priv fn may_use(sess: Session, c: CommandSpec) -> bool {
 }
 
 priv fn toolset_catalog(sess: Session, loaded: Vec<str>) -> std.json.Value {
-    let cmds = builtin_commands()
+    let cmds = all_core_commands()
     let names = all_known_domains()
     let rows = Vec.new<std.json.Value>()
     for i in 0u64..names.len() {
@@ -94,7 +110,7 @@ priv fn toolset_catalog(sess: Session, loaded: Vec<str>) -> std.json.Value {
 
 /// The commands that the session has as tools, each as `describe` tells it.
 priv fn toolset_schemas(sess: Session, loaded: Vec<str>, args: std.json.Value) -> Result<str, EngineFault> {
-    let cmds = builtin_commands()
+    let cmds = all_core_commands()
     let rows = Vec.new<str>()
     for i in 0u64..cmds.len() {
         let c = cmds[i]

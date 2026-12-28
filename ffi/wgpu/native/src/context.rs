@@ -90,6 +90,47 @@ impl Errors {
     }
 }
 
+pub struct RayProbeHook {
+    pub tlas_id: u32,
+    pub rows_id: u32,
+    pub hw_wgsl: String,
+    pub probe_module_id: Option<u32>,
+    pub probe_pipe_id: Option<u32>,
+}
+
+/// The command stream reuses small request numbers for each painter.
+/// An old buffer can finish mapping after a scene has been replaced.
+/// Publish only the answer for the most recent registration of a number.
+#[derive(Default)]
+pub struct Readbacks {
+    pub ready: HashMap<u32, Result<Vec<u8>, ()>>,
+    pending: HashMap<u32, u64>,
+    next: u64,
+}
+
+impl Readbacks {
+    fn begin(&mut self, request: u32) -> u64 {
+        self.next = self.next.wrapping_add(1);
+        self.ready.remove(&request);
+        self.pending.insert(request, self.next);
+        self.next
+    }
+
+    fn finish(&mut self, request: u32, ticket: u64, result: Result<Vec<u8>, ()>) {
+        if self.pending.get(&request) == Some(&ticket) {
+            self.pending.remove(&request);
+            self.ready.insert(request, result);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.pending.clear();
+        self.ready.clear();
+        // Keep the sequence across scene changes. Old callbacks still own
+        // the buffers they must unmap and can arrive in any order.
+    }
+}
+
 pub struct Context {
     pub info: w::AdapterInfo,
     pub features: u32,
@@ -100,7 +141,12 @@ pub struct Context {
     pub errors: Arc<Mutex<Errors>>,
     pub lost: Arc<AtomicBool>,
     pub broken_off: Arc<AtomicU32>,
-    pub readbacks: Arc<Mutex<HashMap<u32, Result<Vec<u8>, ()>>>>,
+    pub readbacks: Arc<Mutex<Readbacks>>,
+    pub timing: Option<crate::timing::GpuTiming>,
+    pub ray_device_error: Mutex<Option<String>>,
+    pub ray_probes: Mutex<Option<RayProbeHook>>,
+    pub present_deferred: AtomicBool,
+    pub capture_armed: AtomicBool,
     pub lists: Mutex<HashMap<u64, w::CommandBuffer>>,
     pub next: AtomicU64,
     pub submissions: Mutex<HashMap<u64, w::SubmissionIndex>>,
@@ -218,35 +264,66 @@ impl Context {
         .map_err(|e| e.to_string())?;
         let mut required_features = w::Features::empty();
         let mut granted = 0;
+        let adapter_features = adapter.features();
         for (bit, feature) in features().into_iter().enumerate() {
-            if wanted.features >> bit & 1 != 0 && adapter.features().contains(feature) {
+            if bit == 5 {
+                continue;
+            }
+            if wanted.features >> bit & 1 != 0 && adapter_features.contains(feature) {
                 required_features |= feature;
                 granted |= 1 << bit;
             }
         }
-        let rays = required_features.contains(w::Features::EXPERIMENTAL_RAY_QUERY);
+        let ray_offered = adapter_features.contains(w::Features::EXPERIMENTAL_RAY_QUERY);
+        if ray_offered {
+            granted |= 1 << 16;
+        }
+        // High flags bits 8..10 encode optional RaySwitch policy:
+        // 0 = legacy caller (honor wanted.features bit 5), 1 = Auto, 2 = On, 3 = Off,
+        // 4 = Forward, 5 = FailDevice, 6 = FailPipeline, 7 = FailBuild.
+        let ray_mode = (wanted.flags >> 8) & 7;
+        let want_rays = match ray_mode {
+            0 => wanted.features & (1 << 5) != 0,
+            1 => adapter.get_info().backend != w::Backend::Metal,
+            2 | 4 | 5 | 6 | 7 => true,
+            _ => false,
+        };
+        let rays = ray_offered && want_rays;
+        if rays {
+            required_features |= w::Features::EXPERIMENTAL_RAY_QUERY;
+            granted |= 1 << 5;
+        }
         let descriptor = |rays: bool| {
             let limits = adapter.limits();
+            let mut required_limits = if rays { limits.clone().using_acceleration_structure_values(limits) } else { limits };
+            if rays && ray_mode == 5 {
+                // Match origin/main:crates/render/src/ray_query.rs forced device-creation failure.
+                required_limits.max_texture_dimension_2d = u32::MAX;
+            }
             w::DeviceDescriptor {
                 label: Some("Game renderer"),
                 required_features: if rays { required_features } else { required_features - w::Features::EXPERIMENTAL_RAY_QUERY },
-                required_limits: if rays { limits.clone().using_acceleration_structure_values(limits) } else { limits },
+                required_limits,
                 // SAFETY: ray queries are the only experiment, and the engine's own shaders alone use them.
                 experimental_features: if rays { unsafe { w::ExperimentalFeatures::enabled() } } else { w::ExperimentalFeatures::disabled() },
                 memory_hints: if wanted.little_memory { w::MemoryHints::MemoryUsage } else { w::MemoryHints::Performance },
                 ..Default::default()
             }
         };
+        let mut ray_device_error: Option<String> = None;
         let (opened, used) = match wait(adapter.request_device(&descriptor(rays))) {
             Ok(opened) => (opened, descriptor(rays)),
-            Err(_) if rays => {
+            Err(err) if rays => {
                 granted &= !(1 << 5);
+                granted |= 1 << 17;
+                ray_device_error = Some(err.to_string());
                 (wait(adapter.request_device(&descriptor(false))).map_err(|e| e.to_string())?, descriptor(false))
             }
             Err(e) => return Err(e.to_string()),
         };
         let broken = Arc::new(AtomicU32::new(0));
         let (device, queue) = broken_off::with_listener(&adapter, &used, opened, &broken);
+        let timing = crate::timing::GpuTiming::new(&device, &queue);
         let errors = Arc::new(Mutex::new(Errors::default()));
         let lost = Arc::new(AtomicBool::new(false));
         let kept = errors.clone();
@@ -270,6 +347,11 @@ impl Context {
             lost,
             broken_off: broken,
             readbacks: Arc::default(),
+            timing,
+            ray_device_error: Mutex::new(ray_device_error),
+            ray_probes: Mutex::new(None),
+            present_deferred: AtomicBool::new(false),
+            capture_armed: AtomicBool::new(false),
             lists: Mutex::default(),
             next: AtomicU64::new(1),
             submissions: Mutex::default(),
@@ -324,6 +406,35 @@ impl Context {
         slots[at] = slot;
     }
 
+    /// Return only values the platform reports. Display and presentation
+    /// choices, including all fallbacks, belong to the caller.
+    pub fn surface_info(&self, hdr: bool) -> Option<crate::SurfaceInfo> {
+        let window = self.window.lock().unwrap();
+        let surface = window.surface.as_ref()?;
+        let caps = surface.get_capabilities(&self.adapter);
+        let modes = [w::PresentMode::Fifo, w::PresentMode::Immediate, w::PresentMode::Mailbox, w::PresentMode::FifoRelaxed];
+        let mut present = 0;
+        for (i, mode) in modes.iter().enumerate() {
+            if caps.present_modes.contains(mode) {
+                present |= 1 << i;
+            }
+        }
+        let spaces = caps.color_spaces(w::TextureFormat::Rgba16Float);
+        let extended = u32::from(spaces.contains(w::SurfaceColorSpaces::EXTENDED_SRGB))
+            | (u32::from(spaces.contains(w::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR)) << 1);
+        let info = if hdr && extended != 0 { surface.display_hdr_info(&self.adapter) } else { w::DisplayHdrInfo::default() };
+        Some(crate::SurfaceInfo {
+            present,
+            extended,
+            coarse: match info.coarse.and_then(|c| c.high_dynamic_range) { Some(true) => 2, Some(false) => 1, None => 0 },
+            potential: info.headroom.and_then(|h| h.potential).unwrap_or_default(),
+            current: info.headroom.and_then(|h| h.current).unwrap_or_default(),
+            peak: info.luminance.and_then(|l| l.max_nits).unwrap_or_default(),
+            white: info.luminance.and_then(|l| l.sdr_white_nits).unwrap_or_default(),
+            headroom: info.tone_map_headroom().unwrap_or_default(),
+        })
+    }
+
     pub fn configure(&self, size: (u32, u32), format: u32, usage: u32, present: u32, alpha: u32, space: u32, latency: u32) -> bool {
         let mut window = self.window.lock().unwrap();
         let Some(format) = codes::format(format, window.format) else { return false };
@@ -349,12 +460,18 @@ impl Context {
             window.image = made;
             return window.image.is_some();
         };
+        let caps = surface.get_capabilities(&self.adapter);
+        let surface_usage = if caps.usages.contains(w::TextureUsages::COPY_SRC) {
+            usage | w::TextureUsages::COPY_SRC
+        } else {
+            usage
+        };
         let config = w::SurfaceConfiguration {
-            usage,
+            usage: surface_usage,
             format,
             width: size.0,
             height: size.1,
-            present_mode: [w::PresentMode::Fifo, w::PresentMode::Immediate, w::PresentMode::Mailbox].get(present as usize).copied().unwrap_or_default(),
+            present_mode: [w::PresentMode::Fifo, w::PresentMode::Immediate, w::PresentMode::Mailbox, w::PresentMode::FifoRelaxed].get(present as usize).copied().unwrap_or_default(),
             desired_maximum_frame_latency: latency.max(1),
             alpha_mode: [w::CompositeAlphaMode::Auto, w::CompositeAlphaMode::Opaque, w::CompositeAlphaMode::PreMultiplied].get(alpha as usize).copied().unwrap_or_default(),
             view_formats: vec![],
@@ -406,11 +523,81 @@ impl Context {
     }
 
     pub fn present(&self) -> bool {
-        let taken = self.window.lock().unwrap().current.take();
+        if self.present_deferred.swap(false, Relaxed) {
+            return false;
+        }
+        let capture = self.capture_armed.swap(false, Relaxed);
+        let (taken, fmt) = {
+            let mut w = self.window.lock().unwrap();
+            (w.current.take(), w.format)
+        };
         taken.is_some_and(|(image, _)| {
+            if capture {
+                let res = self.capture_texture_rgba8(&image.texture, fmt);
+                self.readbacks.lock().unwrap().ready.insert(crate::timing::REQ_WINDOW_CAPTURE, res);
+            }
             self.queue.present(image);
             true
         })
+    }
+
+    fn capture_texture_rgba8(&self, texture: &w::Texture, format: w::TextureFormat) -> Result<Vec<u8>, ()> {
+        let size = texture.size();
+        let (w, h) = (size.width, size.height);
+        if w == 0 || h == 0 || !texture.usage().contains(w::TextureUsages::COPY_SRC) {
+            return Err(());
+        }
+        let unpadded = w * 4;
+        let padded = unpadded.next_multiple_of(256);
+        let total_bytes = u64::from(padded) * u64::from(h);
+        let staging = self.device.create_buffer(&w::BufferDescriptor {
+            label: Some("pe_wgpu_window_capture"),
+            size: total_bytes,
+            usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = self.device.create_command_encoder(&w::CommandEncoderDescriptor { label: Some("window capture") });
+        enc.copy_texture_to_buffer(
+            w::TexelCopyTextureInfo { texture, mip_level: 0, origin: w::Origin3d::ZERO, aspect: w::TextureAspect::All },
+            w::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(h) },
+            },
+            w::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        let idx = self.queue.submit(Some(enc.finish()));
+        let mapped = Arc::new(Mutex::new(None::<Result<(), ()>>));
+        let slot = mapped.clone();
+        staging.map_async(w::MapMode::Read, .., move |r| {
+            *slot.lock().unwrap() = Some(r.map_err(|_| ()));
+        });
+        let _ = self.device.poll(w::PollType::Wait { submission_index: idx, timeout: Some(Duration::from_secs(10)) });
+        if !matches!(*mapped.lock().unwrap(), Some(Ok(()))) {
+            return Err(());
+        }
+        let view = staging.get_mapped_range(..).map_err(|_| ())?;
+        let bgra = matches!(format, w::TextureFormat::Bgra8Unorm | w::TextureFormat::Bgra8UnormSrgb);
+        let mut out = vec![0u8; (unpadded as usize) * (h as usize)];
+        for y in 0..h as usize {
+            let src = &view[y * padded as usize..y * padded as usize + unpadded as usize];
+            let dst = &mut out[y * unpadded as usize..(y + 1) * unpadded as usize];
+            if bgra {
+                for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = 255;
+                }
+            } else {
+                dst.copy_from_slice(src);
+                for d in dst.chunks_exact_mut(4) {
+                    d[3] = 255;
+                }
+            }
+        }
+        drop(view);
+        staging.unmap();
+        Ok(out)
     }
 
     pub fn submit(&self, lists: Vec<w::CommandBuffer>) -> u64 {
@@ -466,17 +653,58 @@ impl Context {
     /// Fetch part of a buffer into `readbacks`. Its answer comes with a later `poll`.
     pub fn fetch(&self, request: u32, buffer: &w::Buffer, from: u64, size: u64) {
         let (kept, answers) = (buffer.clone(), self.readbacks.clone());
+        let ticket = answers.lock().unwrap().begin(request);
         buffer.map_async(w::MapMode::Read, from..from + size, move |result| {
             let bytes = result.map_err(|_| ()).and_then(|_| {
                 let bytes = kept.get_mapped_range(from..from + size).map(|v| v.to_vec()).map_err(|_| ());
                 kept.unmap();
                 bytes
             });
-            answers.lock().unwrap().insert(request, bytes);
+            answers.lock().unwrap().finish(request, ticket, bytes);
         });
     }
 }
 
 pub fn note(errors: &Mutex<Errors>, e: &w::Error) {
     errors.lock().unwrap().add(e.to_string());
+}
+
+
+#[cfg(test)]
+mod readback_tests {
+    use super::Readbacks;
+
+    #[test]
+    fn late_previous_scene_cannot_release_a_mapped_ring_slot() {
+        let mut answers = Readbacks::default();
+        let old = answers.begin(40);
+        let other = answers.begin(41);
+        answers.clear();
+        let new = answers.begin(40);
+
+        answers.finish(40, old, Ok(vec![1]));
+        answers.finish(41, other, Err(()));
+        assert!(answers.ready.is_empty());
+        answers.finish(40, new, Ok(vec![2]));
+        assert_eq!(answers.ready.remove(&40), Some(Ok(vec![2])));
+        assert!(answers.pending.is_empty());
+    }
+
+    #[test]
+    fn latest_read_supersedes_uncollected_and_out_of_order_answers() {
+        let mut answers = Readbacks::default();
+        let first = answers.begin(40);
+        answers.finish(40, first, Ok(vec![1]));
+        let second = answers.begin(40);
+        assert!(!answers.ready.contains_key(&40));
+        let independent = answers.begin(41);
+        let third = answers.begin(40);
+
+        answers.finish(40, third, Ok(vec![3]));
+        answers.finish(40, second, Err(()));
+        answers.finish(41, independent, Err(()));
+        assert_eq!(answers.ready.remove(&40), Some(Ok(vec![3])));
+        assert_eq!(answers.ready.remove(&41), Some(Err(())));
+        assert!(answers.pending.is_empty());
+    }
 }

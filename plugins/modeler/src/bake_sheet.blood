@@ -1,0 +1,205 @@
+/// Bin UV triangles into independent tiles and project a fixed sub-pixel
+/// pattern. A band is reduced before allocating the next, keeping high
+/// resolution bakes from holding a full image of ray records in memory.
+namespace pe_modeler
+
+priv const BAKE_SIDE:u64=16u64
+
+@derive(Copy)
+priv struct BakeTileFace {
+    triangle:u64
+    draw:BakeTri
+}
+priv struct BakeTile {
+    projected:Vec<BakeReading> = []
+    samples:Vec<BakeReading>
+    coverage:Vec<u64>
+    tally:BakeTally
+}
+
+priv struct BakeSheet {
+    image:kernel.finish.Image
+    files:Vec<Vec<f32>>
+    present:Vec<bool>
+    tally:BakeTally
+    texel:f64
+    bright:f32
+}
+
+priv fn bake_tile(ask:BakeAsk,high:MeshSet,source:BakeSurface,tiles:[art.MaterialTile],low:MeshSet,surface:BakeSurface,cage:BakeCage,
+                  own:MeshSet,old:[art.MaterialTile],faces:[BakeTileFace],left:u64,top:u64)->BakeTile {
+    let samples=Vec.filled<BakeReading>(BAKE_SIDE*BAKE_SIDE,BakeReading{})
+    let total=ask.fine*ask.fine
+    let hits=bake_tile_coverage(faces,left,top,ask.fine)
+    let coverage=Vec.filled<u64>(BAKE_SIDE*BAKE_SIDE,0)
+    let tally=BakeTally{shared:hits.shared}
+    let rim=BakeTally{}
+    let counts=Vec.filled<[u64;2]>(faces.len(),[0u64;2])
+    let albedo=ask.maps.contains("albedo")
+    let relief=ask.maps.contains("normal")
+    let metal=ask.maps.contains("metallic")
+    let rough=ask.maps.contains("roughness")
+    let shadow=ask.maps.contains("occlusion")
+    let light=ask.maps.contains("emission")
+    let inherit=!(albedo && relief && metal && rough && shadow && light)
+    let projected=if inherit && !ask.files.is_empty() {Vec.filled<BakeReading>(samples.len(),BakeReading{})} else {[]}
+    for at in 0..samples.len() {
+        let on=hits.counts[at]>0
+        if !on && hits.points[at*total].local==faces.len() {continue}
+        if on {tally.filled+=1}
+        let count=std.num.max(1u64,hits.counts[at])
+        let rays=(ask.rays+count-1)/count
+        let seed=(top+at/BAKE_SIDE)*ask.edge+left+at%BAKE_SIDE
+        for sub in 0..total {
+            let point=hits.points[at*total+sub]
+            if point.local==faces.len() {continue}
+            let t=faces[point.local].triangle
+            let face=surface.faces[t]
+            let coord=point.weights
+            let bad=tally.worst
+            let data=if on {
+                bake_project(ask,high,source,tiles,low,surface,cage,t,coord,seed,rays,mut tally,coverage[at],count)
+            } else {
+                bake_project(ask,high,source,tiles,low,surface,cage,t,coord,seed,rays,mut rim,0,1)
+            }
+            if on {
+                counts[point.local][1]+=1
+                counts[point.local][0]+=tally.worst-bad
+            }
+            if !projected.is_empty() {bake_mix(mut projected[at],data)}
+            if inherit {
+                let part=own.pieces[face.piece]
+                let before=bake_paint(part,part.triangles[face.local],coord,old)
+                if !albedo {data.color=before.color;data.alpha=before.alpha}
+                if !rough {data.rough=before.rough}
+                if !metal {data.metal=before.metal}
+                if !shadow {data.sky=before.sky}
+                if !light {data.glow=before.glow}
+                if !relief {
+                    let a=before.tilt[0]
+                    let b=before.tilt[1]
+                    data.normal=Vec3.new(a,b,std.f32.sqrt(kernel.single.share(1.0f32-a*a-b*b)))
+                }
+            }
+            coverage[at]+=1
+            bake_mix(mut samples[at],data)
+            if coverage[at]>=count {break}
+        }
+    }
+    for k in 0..counts.len() {
+        if counts[k][1]>0 {tally.by_face.push([faces[k].triangle,counts[k][0],counts[k][1]])}
+    }
+    for i in 0..samples.len() {if coverage[i]>0 {samples[i]=bake_mean(samples[i],coverage[i])}}
+    for i in 0..projected.len() {if coverage[i]>0 {projected[i]=bake_mean(projected[i],coverage[i])}}
+    BakeTile{samples:move samples,projected:move projected,coverage:move coverage,tally}
+}
+
+priv fn bake_channels(name:str)->u64 {
+    if name=="albedo" {4} else if name=="normal" || name=="objectNormal" || name=="bentNormal" || name=="position" || name=="emission" {3} else {1}
+}
+
+priv fn bake_held(v:Vec3)->Vec3 {
+    if v.z>0.0f32 && v.z*v.z>=0.035f32 {return v}
+    let flat=kernel.single.normalize_or(Vec3.new(v.x,v.y,0.0f32),Vec3.X)*std.f32.sqrt(0.965f32)
+    Vec3.new(flat.x,flat.y,std.f32.sqrt(0.035f32))
+}
+
+priv fn bake_file_pixel(name:str,value:BakeReading)->Vec3 {
+    let axis=|v:Vec3|->Vec3 {(v*127.0f32+Vec3.splat(128.0f32))*(1.0f32/255.0f32)}
+    if name=="albedo" || name=="emission" {
+        let x=if name=="albedo" {value.color} else {value.glow}
+        return Vec3.new(std.f32.sqrt(kernel.single.max(x.x,0.0f32)),std.f32.sqrt(kernel.single.max(x.y,0.0f32)),std.f32.sqrt(kernel.single.max(x.z,0.0f32)))
+    }
+    if name=="normal" {return axis(bake_held(value.normal))}
+    if name=="objectNormal" {return axis(value.object)}
+    if name=="position" {return value.position}
+    if name=="bentNormal" {return axis(bake_held(value.bent))}
+    if name=="occlusion" {return Vec3.splat(value.sky)}
+    if name=="ao" {return Vec3.splat(value.ao)}
+    if name=="roughness" {return Vec3.splat(value.rough)}
+    if name=="metallic" {return Vec3.splat(value.metal)}
+    if name=="height" {return Vec3.splat(value.height)}
+    if name=="thickness" {return Vec3.splat(value.thickness)}
+    if name=="curvature" {return Vec3.splat(value.curvature)}
+    Vec3.splat(value.cavity)
+}
+
+priv fn bake_sheet(ask:BakeAsk,high:MeshSet,source:BakeSurface,tiles:[art.MaterialTile],low:MeshSet,surface:BakeSurface,cage:BakeCage,
+                   original:MeshSet,old:[art.MaterialTile],worn:[u64])->BakeSheet fails {pe_plugin.PluginError} {
+    let edge=ask.edge
+    let side=(edge+BAKE_SIDE-1)/BAKE_SIDE
+    let bins=[Vec.new<BakeTileFace>() for _ in 0..side*side]
+    let area=0.0
+    let texels=0.0
+    let outside=0u64
+    let triangles=0u64
+    let selected=Vec.filled<bool>(low.pieces.len(),false)
+    for i in worn {selected[i]=true}
+    for t in 0..surface.faces.len() {
+        let f=surface.faces[t]
+        if !selected[f.piece] {continue}
+        triangles+=1
+        let .Some(draw)=bake_uv_triangle(low.pieces[f.piece],f.tri,edge) else {continue}
+        for uv in draw.points {
+            if uv.x< -0.01 || uv.y< -0.01 || uv.x>edge.to_f64()+0.01 || uv.y>edge.to_f64()+0.01 {outside+=1;break}
+        }
+        let q=surface.corners[t]
+        area+=Vec3.cross(q[1]-q[0],q[2]-q[0]).length().to_f64()
+        texels+=std.f64.abs(draw.area)
+        let start_x=if draw.first[0]>0 {(draw.first[0]-1)/BAKE_SIDE} else {0u64}
+        let start_y=if draw.first[1]>0 {(draw.first[1]-1)/BAKE_SIDE} else {0u64}
+        for y in start_y..std.num.min(side,draw.end[1]/BAKE_SIDE+1) {
+            for x in start_x..std.num.min(side,draw.end[0]/BAKE_SIDE+1) {
+                bins[y*side+x].push(BakeTileFace{triangle:t,draw})
+            }
+        }
+    }
+    if texels<=0.0 {fail pe_plugin.refused("bake_uvs","No selected triangles have room in the texture.","{\"fix\":\"Use uv: new.\"}")}
+    let raw=Vec.filled<kernel.finish.Raw>(edge*edge,kernel.finish.Raw.NONE)
+    let normals=Vec.filled<Vec3>(edge*edge,Vec3.Z)
+    let covered=Vec.filled<bool>(edge*edge,false)
+    let files=[Vec.filled<f32>(edge*edge*bake_channels(name),0.0f32) for name in ask.files]
+    let tally=BakeTally{outside,triangles}
+    let bright=0.0f32
+    let ao=ask.maps.contains("ao")
+    let first=0u64
+    while first<bins.len() {
+        let batch=std.num.min(512u64,bins.len()-first)
+        let band=kernel.check.each(batch,1,|j:u64|->BakeTile {
+            let index=first+j
+            if bins[index].is_empty() {return BakeTile{samples:[],coverage:[],tally:BakeTally{}}}
+            bake_tile(ask,high,source,tiles,low,surface,cage,original,old,bins[index],(index%side)*BAKE_SIDE,(index/side)*BAKE_SIDE)
+        })
+        for j in 0..band.len() {
+            let index=first+j
+            let tile=band[j]
+            bake_add_tally(mut tally,tile.tally)
+            let ox=(index%side)*BAKE_SIDE
+            let oy=(index/side)*BAKE_SIDE
+            for k in 0..tile.samples.len() {
+                if tile.coverage[k]==0 {continue}
+                let dest=(oy+k/BAKE_SIDE)*edge+ox+k%BAKE_SIDE
+                let value=tile.samples[k]
+                covered[dest]=true
+                normals[dest]=bake_held(value.normal)
+                let sky=value.sky*(if ao {value.ao} else {1.0f32})
+                raw[dest]=kernel.finish.Raw{color:value.color,rough:value.rough,metal:value.metal,sky,height:value.height,glow:value.glow}
+                let sample=if tile.projected.is_empty() {value} else {tile.projected[k]}
+                for i in 0..ask.files.len() {
+                    let name=ask.files[i]
+                    let channels=bake_channels(name)
+                    let pixel=bake_file_pixel(name,sample).to_array()
+                    for c in 0..channels {files[i][dest*channels+c]=if c==3 {sample.alpha} else {pixel[c]}}
+                }
+                bright=kernel.single.max(bright,kernel.single.max_element(value.glow))
+            }
+        }
+        first+=batch
+    }
+    if tally.filled==0 {fail pe_plugin.refused("bake_uvs","No covered texels could be found.","{\"fix\":\"Use a larger size or a new layout.\"}")}
+    if bright>0.0f32 {
+        for k in 0..raw.len() {raw[k].glow=kernel.single.over(raw[k].glow,bright)}
+    }
+    let image=kernel.finish.Image.new(edge,raw,normals,|i:u64|->bool {covered[i]})
+    BakeSheet{image:move image,files:move files,present:move covered,tally,texel:std.f64.sqrt(area/texels),bright}
+}

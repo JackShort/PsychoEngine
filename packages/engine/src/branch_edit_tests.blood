@@ -1,0 +1,55 @@
+namespace engine
+
+priv fn branch_edit_trial() -> Result<(),EngineFault> {
+    let grants = pe_plugin.GrantSet.all()
+    let svc = EngineService.with_actor_and_grants("maker",grants,"/projects/join",Project.blank("join","Join"))
+    let (main,_) = svc.store.open_session("maker",.Some("main"),"main",grants,grants)?
+    let first = svc.store.branch_head("main")?
+    let _ = svc.store.fork_branch(main,"other",.None,false)?
+    let (peer,_) = svc.store.open_session("maker",.Some("other"),"main",grants,grants)?
+    let ours = svc.store.read_revision(first)?
+    let theirs = svc.store.read_revision(first)?
+    let _ = apply_patch_batch(mut ours,parse_json_obj(r#"{"ops":[{"op":"create","id":"one","at":[1,2,3]}]}"#)?)?
+    let _ = apply_patch_batch(mut theirs,parse_json_obj(r#"{"ops":[{"op":"create","id":"two","at":[4,5,6]}]}"#)?)?
+    let a = svc.store.commit_tree(main,first,.None,ours,"first change")?
+    let b = svc.store.commit_tree(peer,first,.None,theirs,"second change")?
+    let wrong = "{\"session\":\"${main.id}\",\"base\":\"$first\",\"from\":\"other\",\"dryRun\":true}"
+    if svc.call("branch.merge",wrong) is .Err(e) { assert e.code == "revision_conflict" } else { assert false }
+    let dry = "{\"session\":\"${main.id}\",\"base\":\"${a.id}\",\"from\":\"other\",\"dryRun\":true}"
+    let report = parse_json_obj(svc.call("branch.merge",dry)?)?
+    assert j_opt_bool(report,"dryRun",false)
+    assert svc.store.branch_head("main")? == a.id
+    let stage = "{\"session\":\"${main.id}\",\"base\":\"${a.id}\",\"revision\":\"${b.id}\",\"stage\":true,\"requestKey\":\"both\"}"
+    let receipt = svc.call("branch.merge",stage)?
+    let again = svc.call("branch.merge",stage)?
+    assert again == receipt
+    let ack = parse_json_obj(receipt)?
+    assert j_req_str(ack,"tree")? == j_req_str(report,"tree")?
+    assert svc.store.branch_head("main")? == a.id
+    let stage_id = j_req_str(ack,"stageId")?
+    let try_it = "{\"session\":\"${main.id}\",\"base\":\"${a.id}\",\"stageId\":\"$stage_id\",\"dryRun\":true}"
+    let preview = parse_json_obj(svc.call("tx.commit",try_it)?)?
+    assert j_req_str(preview,"tree")? == j_req_str(report,"tree")?
+    assert svc.store.branch_head("main")? == a.id
+    if svc.call("tx.commit",try_it.replace(a.id,first)) is .Err(e) { assert e.code == "revision_conflict" } else { assert false }
+    if svc.call("tx.commit",try_it.replace("\"dryRun\":true","\"stage\":true,\"dryRun\":true")) is .Err(e) {
+        assert e.code == "invalid_request"
+    } else { assert false }
+    let commit = try_it.replace("\"dryRun\":true","\"requestKey\":\"publish\"")
+    let answer = svc.call("tx.commit",commit)?
+    assert svc.call("tx.commit",commit)? == answer
+    let result = parse_json_obj(answer)?
+    assert j_req_str(result,"merged")? == b.id
+    assert j_req_str(result,"stageId")? == stage_id
+    assert !svc.store.stages.contains(stage_id)
+    let revision = j_req_str(result,"revision")?
+    let undo = "{\"session\":\"${main.id}\",\"base\":\"$revision\",\"revision\":\"${b.id}\",\"requestKey\":\"undo\"}"
+    let reverted = parse_json_obj(svc.call("revision.revert",undo)?)?
+    assert j_req_str(reverted,"reverted")? == b.id
+    assert svc.store.read_revision(j_req_str(reverted,"revision")?)?.fingerprint() == ours.fingerprint()
+    .Ok(())
+}
+
+test "branch edit validates base, preserves staged parent and reverses one side" {
+    if branch_edit_trial() is .Err(why) { std.test.assert_eq("branch merge",why.message,"") }
+}

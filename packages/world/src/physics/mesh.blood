@@ -402,6 +402,47 @@ pub fn MeshTree.bounds(t: MeshTree) -> Bounds {
     }
 }
 
+/// Each leaf's local bounds and triangle index slice, in the same order as a single cast.
+/// A mesh assembled from `separate_sections` solids already stores its flattened global triangle
+/// indices in `t.order` (`crates/world/src/physics/mesh_tree.rs::MeshTree::walk_leaves`, ER-113 `99e355b26`).
+@deterministic
+pub fn MeshTree.walk_leaves(
+    t: MeshTree,
+    enter: |Bounds| -> bool,
+    visit: |Bounds, [u32]| -> (),
+) {
+    if t.nodes.is_empty() { return }
+    let stack: [u32; 64] = [0u32; 64]
+    let top: u64 = 1u64
+    stack[0u64] = 0u32
+    while top > 0u64 {
+        top -= 1u64
+        let idx = stack[top].to_u64()
+        let node = t.nodes[idx]
+        if !enter(node.bounds) { continue }
+        if node.count > 0u32 {
+            let f = node.first.to_u64()
+            let c = node.count.to_u64()
+            visit(node.bounds, t.order.view_of()[f..(f + c)])
+        } else {
+            // Push second child first so first child pops first (matches leaf order!).
+            stack[top] = node.first
+            top += 1u64
+            stack[top] = (idx + 1u64).to_u32()
+            top += 1u64
+        }
+    }
+}
+
+/// Depth-first, first child first, entering only nodes that pass
+/// (`crates/world/src/physics/mesh_tree.rs::MeshTree::walk`).
+@deterministic
+pub fn MeshTree.walk(t: MeshTree, enter: |Bounds| -> bool, visit: |u64| -> ()) {
+    t.walk_leaves(enter, |_bounds: Bounds, run: [u32]| {
+        for i in 0u64..run.len() { visit(run[i].to_u64()) }
+    })
+}
+
 @deterministic
 pub fn MeshTree.collect_overlapping(t: MeshTree, filter: Bounds, mut out: Vec<u64>) {
     if t.nodes.is_empty() { return }

@@ -1,6 +1,7 @@
 /// Deterministic wire encodings (`WIRE_FORMAT`), MIME table, pure-Venom RFC 1952 Gzip
-/// (`std.compress.gzip`), and isolated native Brotli compression/decompression via
-/// `pe.ffi.codecs.CodecsRaw` matching `crates/engine/src/pack_wire.rs`.
+/// (`std.compress.gzip`), isolated native Brotli compression/decompression via
+/// `pe.ffi.codecs.CodecsRaw`, HTTP Accept-Encoding negotiation, and generic web player
+/// transfer caching matching `crates/engine/src/pack_wire.rs`.
 namespace engine
 
 pub const WIRE_FORMAT: str = "static-v7-gzip-sha-br11-module-environment2"
@@ -9,6 +10,7 @@ pub const WIRE_V5: str = "static-v5-gzip-sha-br10-player-geometry-ui-environment
 pub const WIRE_V4: str = "static-v4-gzip-sha-br8-environment2"
 pub const MAX_DIRECT_BROTLI: u64 = 512u64 * 1024u64 * 1024u64
 pub const NOTICES_FILENAME: str = "THIRD-PARTY-NOTICES.txt"
+pub const PLAYER_TRANSFER_SEED: str = "target/client/player.transfer"
 
 pub fn needs_gzip_digest(wire_version: str) -> bool {
     wire_version == WIRE_FORMAT || wire_version == WIRE_V6 || wire_version == WIRE_V5 || wire_version == WIRE_V4
@@ -37,7 +39,7 @@ pub fn mime_for_path(name: str) -> str {
 pub fn is_standalone_brotli(name: str, bytes: u64) -> bool {
     if bytes < 32768u64 || bytes > MAX_DIRECT_BROTLI { return false }
     let ext = match rsplit_once_byte(name, 46u8) { .Some((_, e)) => e, .None => "" }
-    if ext == "wasm" || ext == "act" || ext == "mesh" || ext == "pui" || ext == "sky" || ext == "mat" || ext == "venom" {
+    if ext == "wasm" || ext == "act" || ext == "mesh" || ext == "pui" || ext == "sky" || ext == "mat" || ext == "venom" || ext == "psbc" {
         return true
     }
     let leaf = match rsplit_once_byte(name, 47u8) { .Some((_, l)) => l, .None => name.clone() }
@@ -53,12 +55,68 @@ pub fn is_direct_brotli(name: str, bytes: u64, gzip_bytes: u64, br_bytes: u64) -
     is_standalone_brotli(name, bytes) && gzip_bytes >= br_bytes && (gzip_bytes - br_bytes) >= margin
 }
 
+/// Whether `wire_version` enables direct standalone `.br` transfer for `name` (`pack_wire.rs::direct_for`).
+pub fn is_direct_brotli_for(wire_version: str, name: str, bytes: u64, gzip_bytes: u64, br_bytes: u64) -> bool {
+    (wire_version == WIRE_FORMAT || wire_version == WIRE_V6) && is_direct_brotli(name, bytes, gzip_bytes, br_bytes)
+}
+
+/// Selects deterministic Brotli encoder quality per resource class matching `pack_wire.rs::stream`:
+/// - `player_bg.wasm` >= 1 MiB -> quality 11
+/// - medium geometry/UI (`act`, `mesh`, `pui` in 128 KiB..=2 MiB) -> quality 10
+/// - all other assets -> quality 8
+pub fn wire_brotli_quality(name: str, bytes: u64) -> u32 {
+    if (name == "player_bg.wasm" || name.ends_with("/player_bg.wasm")) && bytes >= 1_048_576u64 {
+        return 11u32
+    }
+    let ext = match rsplit_once_byte(name, 46u8) { .Some((_, e)) => e, .None => "" }
+    let is_geom = ext == "act" || ext == "mesh" || ext == "pui"
+    if is_geom && bytes >= 131_072u64 && bytes <= 2_097_152u64 {
+        return 10u32
+    }
+    8u32
+}
+
+/// Negotiates `br`, `gzip`, or `""` from an HTTP `Accept-Encoding` header (`pack.rs::encoding`).
+pub fn negotiate_http_encoding(accept_encoding: str, has_br: bool) -> str {
+    let br_q = accept_quality(accept_encoding, "br")
+    let gz_q = accept_quality(accept_encoding, "gzip")
+    if has_br && br_q > 0.0f32 && br_q >= gz_q {
+        "br"
+    } else if gz_q > 0.0f32 {
+        "gzip"
+    } else {
+        ""
+    }
+}
+
+priv fn accept_quality(header: str, key: str) -> f32 {
+    let parts = header.split(",")
+    for i in 0u64..parts.len() {
+        let entry = parts[i].trim()
+        if entry.is_empty() { continue }
+        let subs = entry.split(";")
+        let token = ascii_lower(subs[0u64].trim())
+        if token != key { continue }
+        let q: f32 = 1.0f32
+        for j in 1u64..subs.len() {
+            let p = subs[j].trim()
+            if p.starts_with("q=") || p.starts_with("Q=") {
+                let pb: [u8] = p
+                let num = std.text.from_utf8_lossy(pb[2u64..pb.len()])
+                q = (std.num.parse_f64(num) catch { _ => 0.0 }).to_f32()
+            }
+        }
+        return q
+    }
+    0.0f32
+}
+
 /// Pure-Venom RFC 1952 Gzip compression at level 6 (`pack.rs::gz`).
 pub fn gzip_compress_bytes(src: [u8]) -> Vec<u8> {
     std.compress.gzip.compress_level(src, 6u8)
 }
 
-/// Pure-Venom RFC 1952 Gzip decompression with strict 64 MiB output cap.
+/// Pure-Venom RFC 1952 Gzip decompression with strict `max_out` cap.
 pub fn gzip_decompress_bytes(src: [u8], max_out: u64) -> Result<Vec<u8>, EngineFault> {
     let dec = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out })
     let out = Vec.new<u8>()
@@ -74,6 +132,22 @@ pub fn gzip_decompress_bytes(src: [u8], max_out: u64) -> Result<Vec<u8>, EngineF
 /// Compresses `src` using native Brotli via `pe.ffi.codecs.CodecsRaw` (`libbrotli` or macOS
 /// Apple `<compression.h>` `COMPRESSION_BROTLI`).
 pub fn brotli_compress_bytes(src: [u8], quality: u32) -> Result<Vec<u8>, EngineFault> needs { pe.ffi.codecs.CodecsRaw } {
+    let caps = pe.ffi.codecs.PeCodecCaps {
+        brotli_backend: 0u32
+        has_meshopt: 0u32
+        has_ufbx: 0u32
+        has_miniaudio: 0u32
+        brotli_max_quality: 11u32
+        meshopt_abi_version: 0u32
+        ufbx_abi_version: 0u32
+        miniaudio_abi_version: 0u32
+    }
+    pe.ffi.codecs.CodecsRaw.caps(mut caps)
+    let eff_q = if caps.brotli_max_quality > 0u32 && quality > caps.brotli_max_quality {
+        caps.brotli_max_quality
+    } else {
+        quality
+    }
     let cap = src.len() + (src.len() >> 2u64) + 1024u64
     let dst = Vec.filled<u8>(cap, 0u8)
     let res = pe.ffi.codecs.PeBrotliResult {
@@ -83,13 +157,18 @@ pub fn brotli_compress_bytes(src: [u8], quality: u32) -> Result<Vec<u8>, EngineF
         quality_used: 0u32
         _pad: 0u32
     }
-    pe.ffi.codecs.CodecsRaw.brotli_compress(src, mut dst.items.slice_mut(0u64, cap), quality, mut res)
+    pe.ffi.codecs.CodecsRaw.brotli_compress(src, mut dst.items.slice_mut(0u64, cap), eff_q, mut res)
     if res.status != pe.ffi.codecs.CODEC_OK {
         return .Err(EngineFault.new("brotli_error", "Brotli compression failed (status ${res.status})"))
     }
     let out = Vec.with_capacity<u8>(res.written_bytes)
     out.push_bytes(dst.items.slice(0u64, res.written_bytes))
     .Ok(move out)
+}
+
+/// Compresses `src` using the deterministic `pack_wire.rs::stream` quality policy for `name`.
+pub fn wire_brotli_stream(name: str, src: [u8]) -> Result<Vec<u8>, EngineFault> needs { pe.ffi.codecs.CodecsRaw } {
+    brotli_compress_bytes(src, wire_brotli_quality(name, src.len()))
 }
 
 /// Decompresses a Brotli stream into an exact expected byte length via `pe.ffi.codecs.CodecsRaw`.
@@ -113,4 +192,130 @@ pub fn brotli_decompress_bytes(src: [u8], expected_len: u64) -> Result<Vec<u8>, 
     let out = Vec.with_capacity<u8>(res.written_bytes)
     out.push_bytes(dst.items.slice(0u64, res.written_bytes))
     .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Generic Web Player Transfer Cache (`pack_wire.rs::cached`, `prepared`, `warm_player`)
+// ---------------------------------------------------------------------------
+
+/// Reads and verifies a cached pre-compressed Brotli record (`<prefix><64-hex stream sha256><brotli>`),
+/// rejecting symlinks, header mismatches, digest tampering, and decoded byte mismatches.
+pub fn read_cached_brotli_record(path: str, source: [u8], prefix: str) -> Option<Vec<u8>>
+needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+    if !(st.kind is std.sys.FileKind.File) { return .None }
+    let pfx: [u8] = prefix
+    let header = pfx.len() + 64u64
+    let limit = source.len() + header
+    if st.len <= header || st.len > limit { return .None }
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    if data.len() != st.len { return .None }
+    for i in 0u64..pfx.len() {
+        if data[i] != pfx[i] { return .None }
+    }
+    let expected_sha = std.text.from_utf8_lossy(data.view_of()[pfx.len()..header])
+    let encoded = data.view_of()[header..data.len()]
+    if pe_codec.sha256(encoded) != expected_sha { return .None }
+    let decoded = match brotli_decompress_bytes(encoded, source.len()) {
+        .Ok(v) => move v
+        .Err(_) => return .None
+    }
+    if decoded.len() != source.len() { return .None }
+    if pe_codec.sha256(decoded.view_of()) != pe_codec.sha256(source) { return .None }
+    let out = Vec.with_capacity<u8>(encoded.len())
+    out.push_bytes(encoded)
+    .Some(move out)
+}
+
+/// Writes a verified Brotli transfer cache record atomically (`<prefix><sha256><stream>`).
+pub fn write_cached_brotli_record(path: str, prefix: str, stream: [u8]) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    if rsplit_once_byte(path, 47u8) is .Some((par, _)) {
+        std.sys.Fs.make_dir_all(par) catch {
+            std.sys.IoError { .. } => return .Err(EngineFault.new("io_error", "failed creating cache dir '${par}'"))
+        }
+    }
+    let pfx: [u8] = prefix
+    let sha_s = pe_codec.sha256(stream)
+    let sha_b: [u8] = sha_s
+    let rec = Vec.with_capacity<u8>(pfx.len() + sha_b.len() + stream.len())
+    rec.push_bytes(pfx)
+    rec.push_bytes(sha_b)
+    rec.push_bytes(stream)
+    std.sys.Fs.write_atomic(path, rec.view_of()) catch {
+        std.sys.IoError { .. } => return .Err(EngineFault.new("io_error", "failed writing transfer cache '${path}'"))
+    }
+    .Ok(())
+}
+
+/// Precomputes or loads the cached Brotli transfer stream for `target/client/player_bg.wasm`
+/// matching `pack_wire.rs::warm_player`.
+pub fn warm_web_player_transfer(engine_home: str, state_dir: str) -> Result<str, EngineFault>
+needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
+    let player_path = "${engine_home}/target/client/player_bg.wasm"
+    let st = std.sys.Fs.lstat(player_path) catch {
+        std.sys.IoError { .. } => return .Err(EngineFault.new("missing_player", "missing WebAssembly player at '${player_path}'"))
+    }
+    if !(st.kind is std.sys.FileKind.File) || st.len < 8u64 || st.len > MAX_DIRECT_BROTLI {
+        return .Err(EngineFault.new("invalid_player", "invalid WebAssembly player size (${st.len} bytes)"))
+    }
+    let source = std.sys.Fs.read(player_path) catch {
+        std.sys.IoError { .. } => return .Err(EngineFault.new("io_error", "cannot read '${player_path}'"))
+    }
+    if source.len() < 8u64
+        || source[0u64] != 0u8 || source[1u64] != 97u8 || source[2u64] != 115u8 || source[3u64] != 109u8
+        || source[4u64] != 1u8 || source[5u64] != 0u8 || source[6u64] != 0u8 || source[7u64] != 0u8
+    {
+        return .Err(EngineFault.new("invalid_player", "invalid WebAssembly player magic"))
+    }
+    let digest = pe_codec.sha256(source.view_of())
+    let prefix = "${WIRE_FORMAT}\n${digest}\n"
+    let seed_path = "${engine_home}/${PLAYER_TRANSFER_SEED}"
+    let cache_path = "${state_dir}/transfer-cache/player.bin"
+
+    let origin = "encoder"
+    let stream = Vec.new<u8>()
+    if read_cached_brotli_record(seed_path, source.view_of(), prefix) is .Some(s) {
+        origin = "installation"
+        stream = move s
+    } else {
+        if state_dir.is_empty() { return .Err(EngineFault.new("io_error", "no controller state directory")) }
+        for dir in [state_dir.clone(), "${state_dir}/transfer-cache"] {
+            std.sys.Fs.make_dir_all(dir) catch {
+                _ => return .Err(EngineFault.new("io_error", "cannot create player cache directory '${dir}'"))
+            }
+            let st = std.sys.Fs.lstat(dir) catch {
+                _ => return .Err(EngineFault.new("io_error", "cannot inspect player cache directory '${dir}'"))
+            }
+            if !(st.kind is .Dir) { return .Err(EngineFault.new("io_error", "unsafe player cache directory '${dir}'")) }
+        }
+        if read_cached_brotli_record(cache_path, source.view_of(), prefix) is .Some(s) {
+            origin = "controller"
+            stream = move s
+        } else {
+            let encoded = wire_brotli_stream("player_bg.wasm", source.view_of())?
+            write_cached_brotli_record(cache_path, prefix, encoded.view_of())?
+            let .Some(checked) = read_cached_brotli_record(cache_path, source.view_of(), prefix)
+                else { return .Err(EngineFault.new("io_error", "could not verify the prepared player")) }
+            if pe_codec.sha256(checked.view_of()) != pe_codec.sha256(encoded.view_of()) {
+                return .Err(EngineFault.new("io_error", "the player cache changed during preparation"))
+            }
+            stream = move checked
+        }
+    }
+    let stream_sha = pe_codec.sha256(stream.view_of())
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"wire\":")
+    jb.push_str(WIRE_FORMAT)
+    jb.push_raw(",\"origin\":")
+    jb.push_str(origin)
+    jb.push_raw(",\"playerSha256\":")
+    jb.push_str(digest)
+    jb.push_raw(",\"playerBytes\":")
+    jb.push_u64(source.len())
+    jb.push_raw(",\"streamSha256\":")
+    jb.push_str(stream_sha)
+    jb.push_raw(",\"streamBytes\":")
+    jb.push_u64(stream.len())
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
 }

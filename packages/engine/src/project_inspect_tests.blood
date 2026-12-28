@@ -1,0 +1,80 @@
+namespace engine
+
+test "project.inspect resolves game defaults and named project resources without editing the source" {
+    let p = Project.starting("inspect","Example")
+    let before = p.fingerprint()
+    let summary = object_value(p.inspection_json("r_first"))
+    assert j_req_str(summary,"tree") == .Ok(before.clone())
+    assert j_req_str(summary,"revision") == .Ok("r_first")
+    assert j_opt_str_list(summary,"scripts") == ["game"]
+    for k in ["routes","recipes","assets","materials","materialInstances","materialFunctions","kits","prefabs"] {
+        assert j_field_json(summary,k) == .Some("[]")
+    }
+    let game=object_value(j_field_json(summary,"game") ?? "{}")
+    let env=object_value(j_field_json(game,"environment") ?? "{}")
+    let terrain=object_value(j_field_json(game,"terrain") ?? "{}")
+    let play=object_value(j_field_json(game,"play") ?? "{}")
+    let physics=object_value(j_field_json(play,"physics") ?? "{}")
+    assert j_opt_f64(env,"fog",-1.0) == 0.7f32.to_f64()
+    assert j_opt_f64(env,"vegetation",-1.0) == 0.0
+    assert j_req_str(terrain,"waterColor") == .Ok("#197084")
+    assert j_field_json(terrain,"field") == .Some("null")
+    assert j_field_json(play,"ui") == .Some("null")
+    assert j_field_json(play,"sdk") is .Some(_)
+    assert j_opt_f32_3(physics,"gravity",[0.0f32;3]) == [0.0f32,-9.81f32,0.0f32]
+    assert j_field_json(physics,"joints") == .Some("[]")
+    assert p.fingerprint() == before
+}
+
+test "project.inspect preserves custom controls, state, grades, probes and joint options" {
+    let p = Project.starting("check","Check")
+    let raw=object_value(p.record("game.json") ?? "{}")
+    set_member(mut raw,"play",object_value(r#"{"controls":{"move":true},"state":{"rate":0.700000000123},"physics":{"joints":[{"id":"rope","a":"crate","b":"hook","kind":{"type":"distance","distance":2.0}}]}}"#))
+    set_member(mut raw,"environment",object_value(r#"{"grade":{"stops":-0.3,"autoExposure":{}},"sky":{"brightness":1.5},"reflectionProbes":[{"id":"probe","center":[1,1,1],"halfExtents":[1,1,1]}]}"#))
+    assert p.put_record("game.json",.Some(raw.encode())) is .Ok(_)
+    let summary=object_value(p.inspection_json("r_other"))
+    let game=object_value(j_field_json(summary,"game") ?? "{}")
+    let env=object_value(j_field_json(game,"environment") ?? "{}")
+    let play=object_value(j_field_json(game,"play") ?? "{}")
+    assert play.encode().contains("\"rate\":0.700000000123")
+    assert play.encode().contains("\"contacts\":false")
+    assert play.encode().contains("\"anchorB\":[")
+    assert !play.encode().contains("\"sdk\":")
+    assert env.encode().contains("\"strength\":1")
+    assert env.encode().contains("\"maxExposure\":4")
+    assert env.encode().contains("\"tint\":\"#FFFFFF\"")
+}
+
+test "project.inspect expands volumetric weather and behavior defaults" {
+    let p=Project.starting("optics","Optics")
+    let raw=object_value(p.record("game.json") ?? "{}")
+    set_member(mut raw,"environment",object_value(r#"{"clouds":{"coverage":0.68,"baseAltitude":1800,"shadows":{"strength":0.85}},"atmosphere":{"optics":{"ozone":0.8},"volumes":[{"id":"bank"}]}}"#))
+    set_member(mut raw,"play",object_value(r#"{"sdk":{"behaviors":{"lamp":{"script":"light"}}}}"#))
+    assert p.put_record("game.json",.Some(raw.encode())) is .Ok(_)
+    let summary=p.inspection_json("r_cloud")
+    assert summary.contains("\"clouds\":0.68")
+    assert summary.contains("\"shadows\":{\"strength\":0.85")
+    assert summary.contains("\"reach\":2400")
+    assert summary.contains("\"volumes\":[{\"id\":\"bank\",\"kind\":\"cloud\"")
+    assert summary.contains("\"moonDirection\":null")
+    assert summary.contains("\"budget\":50000")
+    assert summary.contains("\"script\":\"light\"")
+}
+
+test "game.set fills valid joint defaults while preserving graph data and validation errors" {
+    let p = Project.starting("defaults","Authoring defaults")
+    let game = object_value(p.record("game.json") ?? "{}")
+    let graph = r#"{"version":1,"passes":[{"id":"sky","exposure":1.000000012345}]}"#
+    set_member(mut game, "gpu", object_value(graph))
+    let play = object_value(r#"{"controls":{"gain":0.700000000123},"physics":{"joints":[{"id":"rope","a":"lamp","b":"nail","kind":{"type":"distance","distance":2.0}}]}}"#)
+    set_member(mut game, "play", move play)
+    authored_physics_defaults(mut game)
+    assert j_field_json(game,"gpu") == .Some(graph.clone())
+    let value = j_field_json(game,"play") ?? ""
+    assert value.contains("0.700000000123") && value.contains("\"anchorA\"") && value.contains("\"contacts\":false")
+    let invalid = object_value(r#"{"physics":{"substeps":0,"future":true}}"#)
+    set_member(mut game, "play", move invalid)
+    let before = game.encode()
+    authored_physics_defaults(mut game)
+    assert before == game.encode()
+}

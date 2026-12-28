@@ -124,6 +124,7 @@ pub struct HeightField {
     pub spacing: f32
     pub origin: [f32; 2]
     pub cm: Vec<i16>
+    pub window: Option<GroundWindow> = .None
 }
 
 /// A path across the ground, `width` metres wide.
@@ -149,6 +150,8 @@ pub struct Terrain {
     pub beach: u32
     pub trail: u32
     pub water_color: u32
+    /// Retain author spelling for the walk revision alongside packed RGB.
+    pub written_colors: Option<[str; 4]> = .None
     pub paths: Vec<Trail>
     pub brushes: Vec<Brush>
     pub field: Option<HeightField>
@@ -206,7 +209,8 @@ pub fn Terrain.clone_terrain(t: Terrain) -> Terrain {
         .Some(f) => {
             let cm = Vec.with_capacity<i16>(f.cm.len())
             cm.append_copy(f.cm)
-            .Some(HeightField { columns: f.columns, rows: f.rows, spacing: f.spacing, origin: f.origin, cm: move cm })
+            .Some(HeightField { columns: f.columns, rows: f.rows, spacing: f.spacing, origin: f.origin, cm: move cm,
+                window: match f.window { .Some(w) => .Some(w.duplicate()), .None => .None } })
         }
         .None => .None
     }
@@ -226,6 +230,7 @@ pub fn Terrain.clone_terrain(t: Terrain) -> Terrain {
         beach: t.beach
         trail: t.trail
         water_color: t.water_color
+        written_colors: t.written_colors.clone()
         paths: move paths
         brushes: move brushes
         field: move field
@@ -261,6 +266,11 @@ pub fn Terrain.same(a: Terrain, b: Terrain) -> bool {
                 || f.cm.len() != g.cm.len()
             {
                 return false
+            }
+            match (f.window, g.window) {
+                (.Some(w), .Some(v)) => { if !w.same(v) { return false } }
+                (.None, .None) => {}
+                _ => return false
             }
             for i in 0u64..f.cm.len() { if f.cm[i] != g.cm[i] { return false } }
             true
@@ -325,6 +335,7 @@ pub fn Terrain.max_height_bound(t: Terrain) -> f64 {
 
 @deterministic
 pub fn Terrain.height(t: Terrain, x: f32, z: f32) -> f32 {
+    if t.field is .Some(f) && f.window is .Some(w) { return w.height(f, x, z) }
     if t.is_flat_plane() { return t.elevation }
     if t.form is .Valley { return terrain_height(x, z) }
     let y = t.elevation
@@ -397,6 +408,7 @@ pub fn Terrain.normal(t: Terrain, x: f32, z: f32) -> pe_math.Vec3 {
 /// How far a place is from the middle of the nearest path, in half widths of that path.
 @deterministic
 pub fn Terrain.road(t: Terrain, x: f32, z: f32) -> f32 {
+    if t.field is .Some(f) && f.window is .Some(w) { return w.road(f, x, z) }
     if t.form is .Valley { return terrain_road(x, z) }
     let nearest = 1000000.0f32
     for i in 0u64..t.paths.len() {

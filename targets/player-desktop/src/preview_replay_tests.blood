@@ -1,0 +1,97 @@
+namespace pe_player_desktop
+
+priv fn tape_start(project: world.Project) -> Result<world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>, str> {
+    let rules = project.scripts.get_cloned(project.game.rules) ?? ""
+    let module = world.VenomScriptModule.for_project(project)
+    world.Run.preview_with(project, rules, move module, pe_stock.DesktopPluginSet.new(), project.game.seed)
+}
+
+test "preview tape validates the whole recording then restores the exact earlier frame" {
+    provide { std.sys.SystemFs } {
+        let fixture = "tests/fixtures/bell-yard"
+        let source = read_folder(fixture)
+        let route = std.sys.Fs.read_text("${fixture}/routes/miss.json")?
+        let req = std.json.Value.parse(route)?
+        let .Ok(live) = tape_start(source.project) else { assert false; return }
+        assert pwe_load_recording_and_commands(mut live, req, .None, 0u32) is .Ok(_)
+        assert live.step_n(12u32) is .Ok(_)
+        let early = live.digest()
+        assert live.step_n(18u32) is .Ok(_)
+        let tape = live.recording_text()
+        let recorded = std.json.Value.parse("{\"recording\":${tape}}")?
+        let .Ok(replayed) = tape_start(source.project) else { assert false; return }
+        assert pwe_load_recording_and_commands(mut replayed, recorded, .None, 12u32) is .Ok(_)
+        assert replayed.state.tick == 12u32
+        assert replayed.digest() == early
+        assert replayed.step_n(18u32) is .Ok(_)
+        assert replayed.digest() == live.digest()
+        assert pwe_load_recording_and_commands(mut replayed, recorded, .None, 31u32) is .Err(_)
+        let bad_text = tape.replace("press-0", "altered")
+        assert bad_text != tape
+        let bad = std.json.Value.parse("{\"recording\":${bad_text}}")?
+        assert pwe_load_recording_and_commands(mut replayed, bad, .None, 12u32) is .Err(_)
+        let invalid = std.json.Value.parse("{\"commands\":[{\"seat\":256}]}")?
+        assert pwe_load_recording_and_commands(mut replayed, invalid, .None, 0u32) is .Err(_)
+    }
+}
+
+test "preview tape supports a static asset scene without a playable hero" {
+    let project = world.Project.new(world.Game.default("still", "Still"), world.SceneData.new("main"))
+    let .Ok(run) = tape_start(project) else { assert false; return }
+    assert run.state.tick == 0u32
+    assert run.step_n(2u32) is .Ok(_)
+    assert run.state.tick == 2u32
+}
+
+test "preview tape uses the typed guest through seeks and closes every fork" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
+        let root = "/tmp/pe-test-typed-preview-tape"
+        let _ = try std.sys.Fs.remove_tree(root)
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        assert typed_live_fixture(root, "7i64")
+        let project = read_folder(root).project
+        let request = std.json.Value.parse("{}")?
+        let .Ok(live) = PweRun.open(project, 1u32, request, .None, 0u32) else { assert false; return }
+        defer { live.close() }
+        assert live.linked.len() == 1u64
+        assert live.step_n(3u32) is .Ok(_)
+        assert live.state().tick == 3u32
+        let first = live.digest()
+        assert live.events().len() >= 3u64
+        assert live.step_n(2u32) is .Ok(_)
+        let tape = live.linked[0u64].recording_text()
+        let recorded = std.json.Value.parse("{\"recording\":${tape}}")?
+        let .Ok(replayed) = PweRun.open(project, 1u32, recorded, .None, 3u32) else { assert false; return }
+        defer { replayed.close() }
+        assert replayed.state().tick == 3u32 && replayed.digest() == first
+        assert replayed.step_n(2u32) is .Ok(_)
+        assert replayed.state().tick == 5u32 && replayed.digest() == live.digest()
+        assert PweRun.open(project, 1u32, recorded, .None, 6u32) is .Err(_)
+    }
+}
+
+test "preview tape overlay follows roll, custom up, asymmetry and both clip planes" {
+    let lens = pe_render.Lens {
+        eye: pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+        target: pe_math.Vec3.new(0.0f32, 1.0f32, -1.0f32)
+        up: .Some(pe_math.Vec3.unit_y())
+        roll: 0.5f32 * std.f32.PI
+        near: 0.004f32
+        far: 3.0f32
+        width: 320u32
+        height: 240u32
+    }
+    let zero = pe_math.Vec3.zero()
+    let c = PwCamera.from_lens(lens, zero, 1.0f32, 1.0f32, 0.0f32)
+    assert c.right.y > 0.999f32 && c.up.x < -0.999f32
+    assert c.project(lens.eye.add(c.fwd.scale(0.005f32))) is .Some(_)
+    assert c.project(lens.eye.add(c.fwd.scale(3.5f32))) is .None
+    lens.up = .Some(pe_math.Vec3.unit_x())
+    lens.roll = 0.0f32
+    lens.tangents = .Some([-0.5f32, 0.7f32, -0.6f32, 0.8f32])
+    let oblique = PwCamera.from_lens(lens, zero, 1.0f32, 1.0f32, 0.0f32)
+    assert oblique.up.x > 0.999f32 && oblique.right.y < -0.999f32
+    let ray = oblique.ray_dir(42u32, 33u32, 0.5f32, 0.5f32)
+    let .Some((x, y, _)) = oblique.project(lens.eye.add(ray.scale(2.0f32))) else { assert false; return }
+    assert std.f32.abs(x - 42.5f32) < 1.0e-4f32 && std.f32.abs(y - 33.5f32) < 1.0e-4f32
+}

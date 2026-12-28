@@ -41,6 +41,9 @@ pub struct Hull {
     volume: Volume
     /// The parts of the same body that it touches
     touching: Vec<TouchingPart>
+    /// Exact cylinder or cone in local space. When present, `corners.points` and `triangles` hold
+    /// an equal-volume dodecagonal proxy for buoyancy integrals, never contacts.
+    curve: Option<Frustum>
 }
 
 /// Where a solid has its corners, and the normal of each face.
@@ -126,6 +129,14 @@ fn Shape.build(s: Shape) -> Result<Built, str> {
             hulls.push(move hull)
             .Ok(.Hulls { set: HullSet.new(move hulls, false, volume) })
         }
+        .Cylinder { .. } | .Cone { .. } => {
+            let f = check_frustum(s)?
+            let hull = Hull.revolved(f)
+            let volume = hull.volume
+            let hulls = Vec.with_capacity<Hull>(1u64)
+            hulls.push(move hull)
+            .Ok(.Hulls { set: HullSet.new(move hulls, false, volume) })
+        }
         .Compound { parts } => {
             let set = HullSet.of_parts(parts.view_of())?
             .Ok(.Hulls { set: move set })
@@ -149,17 +160,37 @@ fn Built.of(s: Shape) -> Built {
 }
 
 priv fn HullSet.new(move hulls: Vec<Hull>, parts: bool, whole: Volume) -> HullSet {
-    let far = 0.0
+    let rad = 0.0
     for i in 0u64..hulls.len() {
-        for k in 0u64..hulls[i].corners.points.len() { far = pe_math.f64_max(far, hulls[i].corners.points[k].length_squared()) }
+        if hulls[i].curve is .Some(f) {
+            rad = pe_math.f64_max(rad, f.radius())
+        } else {
+            let far = 0.0
+            for k in 0u64..hulls[i].corners.points.len() {
+                far = pe_math.f64_max(far, hulls[i].corners.points[k].length_squared())
+            }
+            rad = pe_math.f64_max(rad, std.f64.sqrt(far))
+        }
     }
     HullSet {
         hulls: move hulls
         parts: parts
         whole: whole
-        radius: std.f64.sqrt(far)
+        radius: rad
         box_facets: Facets.of_box()
         triangle_facets: Facets.of_triangle()
+    }
+}
+
+fn Hull.revolved(f: Frustum) -> Hull {
+    let (pts, tris) = f.proxy()
+    Hull {
+        corners: Corners { points: move pts, normals: Vec.new<pe_math.DVec3>() }
+        facets: Facets { faces: Vec.new<HullFace>(), ring: Vec.new<u32>(), edges: Vec.new<HullEdge>() }
+        triangles: move tris
+        volume: Volume.revolved(f)
+        touching: Vec.new<TouchingPart>()
+        curve: .Some(f)
     }
 }
 
@@ -327,6 +358,7 @@ fn Hull.new(vertices: [[f32; 3]], indices: [[u16; 3]]) -> Result<Hull, str> {
         triangles: move triangles
         volume: volume
         touching: Vec.new<TouchingPart>()
+        curve: .None
     })
 }
 
@@ -361,6 +393,16 @@ priv struct PartScale {
 
 @deterministic
 priv fn PartScale.of(h: Hull) -> PartScale {
+    if h.curve is .Some(f) {
+        let around = f.bounds()
+        let far = dvec3_max_elem(around.min.abs().max(around.max.abs()))
+        let span = dvec3_max_elem(around.max.sub(around.min))
+        return PartScale {
+            around: around
+            resolution: pe_math.f64_max(F32_STEP * pe_math.f64_max(2.0 * far, 4.0 * span), 1.0e-10)
+            depth: f.depth()
+        }
+    }
     let around = h.around()
     let far = dvec3_max_elem(around.min.abs().max(around.max.abs()))
     let span = dvec3_max_elem(around.max.sub(around.min))
@@ -398,6 +440,12 @@ priv fn HullSet.of_parts(parts: [Shape]) -> Result<HullSet, str> {
                     return .Err("Compound requires at most ${MAX_PART_CORNERS} vertices and ${MAX_PART_TRIANGLES} triangles in total")
                 }
                 Hull.new(vertices.view_of(), faces.view_of())
+            }
+            .Cylinder { .. } | .Cone { .. } => {
+                match check_frustum(parts[i]) {
+                    .Ok(f) => .Ok(Hull.revolved(f))
+                    .Err(why) => .Err(why)
+                }
             }
             _ => return .Err("Compound parts[${i}] must be a convex solid, cylinder or cone. Nesting is unsupported")
         }
@@ -451,7 +499,7 @@ priv fn HullSet.duplicate(s: HullSet) -> HullSet {
     }
 }
 
-priv fn Hull.duplicate(h: Hull) -> Hull {
+fn Hull.duplicate(h: Hull) -> Hull {
     let points = Vec.with_capacity<pe_math.DVec3>(h.corners.points.len())
     for i in 0u64..h.corners.points.len() { points.push(h.corners.points[i]) }
     let normals = Vec.with_capacity<pe_math.DVec3>(h.corners.normals.len())
@@ -466,6 +514,7 @@ priv fn Hull.duplicate(h: Hull) -> Hull {
         triangles: move triangles
         volume: h.volume
         touching: move touching
+        curve: h.curve
     }
 }
 
@@ -576,6 +625,7 @@ priv fn Hull.around(h: Hull) -> Bounds {
 
 @deterministic
 fn Hull.bounds(h: Hull, p: pe_math.DVec3, q: pe_math.DQuat) -> Bounds {
+    if h.curve is .Some(f) { return f.placed(q, p).bounds() }
     let out = Bounds.point(p.add(q.mul_vec3(h.corners.points[0u64])))
     for i in 1u64..h.corners.points.len() { out = out.with_pt(p.add(q.mul_vec3(h.corners.points[i]))) }
     out
@@ -594,11 +644,17 @@ fn HullSet.turning(s: HullSet, q: pe_math.DQuat, w: pe_math.DVec3) -> f64 {
     let axis = q.conjugate().mul_vec3(w)
     let most = 0.0
     for i in 0u64..s.hulls.len() {
-        for k in 0u64..s.hulls[i].corners.points.len() {
-            most = pe_math.f64_max(most, axis.cross(s.hulls[i].corners.points[k]).length_squared())
+        if s.hulls[i].curve is .Some(f) {
+            most = pe_math.f64_max(most, f.turning(axis))
+        } else {
+            let best_sq = 0.0
+            for k in 0u64..s.hulls[i].corners.points.len() {
+                best_sq = pe_math.f64_max(best_sq, axis.cross(s.hulls[i].corners.points[k]).length_squared())
+            }
+            most = pe_math.f64_max(most, std.f64.sqrt(best_sq))
         }
     }
-    std.f64.sqrt(most)
+    most
 }
 
 /// Whether what touches a part at `point` can leave towards `out`, or whether another part is there.
@@ -616,6 +672,10 @@ fn HullSet.is_outside(s: HullSet, part: u64, point: pe_math.DVec3, out: pe_math.
 /// Whether a point lies in a solid and `out` leads further through it.
 @deterministic
 priv fn Hull.blocks(h: Hull, point: pe_math.DVec3, out: pe_math.DVec3, slack: f64) -> bool {
+    if h.curve is .Some(f) {
+        if f.outside(point).0 > slack { return false }
+        return f.extent(out) - out.dot(point) > 2.0 * slack
+    }
     for f in 0u64..h.facets.faces.len() {
         if h.corners.normals[f].dot(point.sub(h.on_face(f))) > slack { return false }
     }

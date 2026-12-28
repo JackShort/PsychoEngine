@@ -8,40 +8,99 @@ fn NearbyDice.next(mut d: NearbyDice, span: f32) -> f32 {
     (d.seed >> 8u32).to_f32() / 16777216.0f32 * span
 }
 
+priv fn exhaustive_nearby(lamps: [(pe_math.Vec3, f32)], center: pe_math.Vec3, half: pe_math.Vec3) -> bool {
+    for (c, r) in lamps {
+        if box_apart(c.sub(center), half) <= r * r { return true }
+    }
+    false
+}
+
+test "unbounded coordinates still land in the end squares" {
+    for low in [-1_000_000i32, -1i32, 0i32, 999_745i32] {
+        let grid = Spheres.new()
+        grid.low = [low; 2]
+        grid.size = [NEARBY_SIDE; 2]
+        let values: [f32; 9] = [std.f32.MIN, -32.0e6f32, -32.0f32, -0.1f32, 0.0f32, 32.0f32, 32.0e6f32, std.f32.MAX, std.f32.NAN]
+        for v in values {
+            let old = if !(v == v) { 0i32 } else { pe_math.f32_clamp(std.f32.floor(v / NEARBY_CELL), -1.0e6f32, 1.0e6f32).to_i32() }
+            assert grid.along(0u64, v) == std.num.clamp(old - low, 0i32, NEARBY_SIDE.to_i32() - 1i32).to_u64()
+        }
+    }
+}
+
+test "small boxes at cell edges follow moving and removed lamps" {
+    let n = Nearby.new()
+    assert !n.reaches(pe_math.Vec3.zero(), pe_math.Vec3.one())
+    let half = pe_math.vec3(NEARBY_SMALL, 2.0f32, 0.0f32)
+    for x in [-32_000_000.0f32, -NEARBY_CELL, 0.0f32, NEARBY_CELL, 32_000_000.0f32] {
+        let center = pe_math.vec3(x, 0.0f32, NEARBY_CELL)
+        let lamp = center.sub(pe_math.Vec3.unit_x().scale(NEARBY_CELL + NEARBY_SMALL))
+        let others: [(pe_math.Vec3, f32); 2] = [
+            (center.add(pe_math.Vec3.unit_z().scale(NEARBY_SIDE.to_f32() * NEARBY_CELL)), 2.0f32),
+            (center.sub(pe_math.Vec3.unit_z().scale(NEARBY_SIDE.to_f32() * NEARBY_CELL)), 2.0f32),
+        ]
+        let cases: [(pe_math.Vec3, f32); 5] = [
+            (lamp, NEARBY_CELL),
+            (lamp, NEARBY_CELL),
+            (lamp, NEARBY_CELL - 0.125f32),
+            (lamp, NEARBY_CELL + 1.0f32),
+            (lamp.add(pe_math.Vec3.unit_y().scale(50.0f32)), NEARBY_CELL),
+        ]
+        for (p, r) in cases {
+            let lamps: [(pe_math.Vec3, f32); 3] = [others[0u64], (p, r), others[1u64]]
+            n.clear()
+            for l in lamps { n.add(l.0, l.1) }
+            n.sort()
+            for offset in [-0.125f32, 0.0f32, 0.125f32] {
+                let at = center.add(pe_math.Vec3.unit_x().scale(offset))
+                assert n.reaches(at, half) == exhaustive_nearby(lamps, at, half)
+            }
+        }
+        n.clear()
+        n.add(center, 2.0f32 * NEARBY_CELL)
+        n.sort()
+        assert n.reaches(center, half)
+        n.clear()
+        n.sort()
+        assert !n.reaches(center, half)
+    }
+}
+
 test "finds the spheres that asking every one would" {
     let d = NearbyDice { seed: 7u32 }
     let n = Nearby.new()
     let found: Vec<u32> = []
     n.clear()
     n.sort()
-    n.touching(pe_math.Vec3.zero(), 1.0e4f32, mut found)
+    n.grid.touching(pe_math.Vec3.zero(), 1.0e4f32, mut found)
     assert found.is_empty()
     let rounds: [(u32, f32); 5] = [(1u32, 10.0f32), (400u32, 900.0f32), (400u32, 90000.0f32), (0u32, 1.0f32), (30u32, 40.0f32)]
     for (count, span) in rounds {
-        let spheres: Vec<NearbySphere> = []
+        let spheres: Vec<(pe_math.Vec3, f32)> = []
         n.clear()
         for i in 0u32..count {
             let center = pe_math.vec3(d.next(span) - span / 2.0f32, d.next(30.0f32), d.next(span) - span / 3.0f32)
             let radius = if i % 40u32 == 7u32 { 200.0f32 } else { d.next(32.0f32) }
-            spheres.push(NearbySphere { center, radius, index: i })
+            spheres.push((center, radius))
             n.add(center, radius)
         }
         n.sort()
         for _ in 0..200 {
             let center = pe_math.vec3(d.next(span * 1.4f32) - span * 0.7f32, d.next(30.0f32), d.next(span * 1.4f32) - span * 0.7f32)
             let radius = d.next(80.0f32)
-            n.touching(center, radius, mut found)
+            n.grid.touching(center, radius, mut found)
             found.sort()
             let all: Vec<u32> = []
-            let half = pe_math.vec3(radius, 1.0f32, radius * 0.3f32)
-            let reached = false
-            for s in spheres {
-                let most = s.radius + radius
-                if s.center.distance_squared(center) <= most * most { all.push(s.index) }
-                if box_apart(s.center.sub(center), half) <= s.radius * s.radius { reached = true }
+            for i in 0u64..spheres.len() {
+                let s = spheres[i]
+                let most = s.1 + radius
+                if s.0.distance_squared(center) <= most * most { all.push(i.to_u32()) }
             }
             assert found == all
-            assert n.reaches(center, half) == reached
+            let half = pe_math.vec3(d.next(60.0f32), d.next(9.0f32), d.next(60.0f32))
+            assert n.reaches(center, half) == exhaustive_nearby(spheres, center, half)
+            let small_half = half.scale(0.125f32)
+            assert n.reaches(center, small_half) == exhaustive_nearby(spheres, center, small_half)
         }
     }
 }

@@ -1353,6 +1353,9 @@ fn metal_and_glow(y:f32)->u32{
 fn visual_alike(o:ptr<function,Varying>,inst:u32){
     let instance=model_instances[inst];
     (*o).slab=slab_for(instance.refs.w);
+    model_fields(o,instance);
+}
+fn model_fields(o:ptr<function,Varying>,instance:ModelInstance){
     (*o).custom_mat=instance.custom_mat;
     (*o).dye=instance.glow;
     let rough_u8=u32(round((1.-sat(instance.response.x))*255.));
@@ -1363,6 +1366,9 @@ fn visual_alike(o:ptr<function,Varying>,inst:u32){
     (*o).data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,0.);
 }
 @vertex fn visual(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->Varying{
+    return visual_point(inst,corner);
+}
+fn visual_point(inst:u32,corner:u32)->Varying{
     let v=model_vertex(corner);
     let index=model_vertex_number(corner);
     let instance=model_instances[inst];
@@ -1448,6 +1454,11 @@ fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
 
 
     let tint_alpha=instance.tint.a*select(1.,-1.,coating(instance.refs.z).family==2u);
+
+
+
+    let solid=tint_alpha>=.9999&&instance.response.w<.5&&instance.glow.w==0.;
+    let separate=mask||solid;
     let slab=slab_for(instance.refs.w);
     let disp_n=transform_normal(m,v.norm.xyz);
     let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
@@ -1456,7 +1467,7 @@ fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
     var projected=light*vec4f(swayed,1.);
     /*OE_STREAM_CASTER*/
     return ModelShadow(projected,v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw,64u+instance_primary_slot(instance),
-        vec4f(tint_alpha*select(v.color.a,1.,mask),instance.glow.w,instance.response.w,select(1.,v.color.a,mask)),
+        vec4f(tint_alpha*select(v.color.a,1.,separate),instance.glow.w,instance.response.w,select(1.,v.color.a,separate)),
         instance.custom_mat,swayed);
 }
 @vertex fn visual_near(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelShadow{return model_shadow(corner,model_instances[inst],f.sun_near);}
@@ -1507,7 +1518,7 @@ fn even_dots(at:vec2f)->f32{
 }
 @fragment fn visual_cutout(v:ModelShadow){
     let coverage=model_alpha(v.kind,v.uv,dpdx(v.uv),dpdy(v.uv))*v.opacity.w;
-    if coverage<v.opacity.y{discard;}
+    if coverage<v.opacity.y||(v.opacity.y==0.&&v.opacity.w<.005){discard;}
     let opacity=abs(v.opacity.x)*select(1.,coverage,v.opacity.z>.5);
     if opacity<1.&&opacity<select(hash2(floor(v.pos.xy)),even_dots(v.pos.xy),v.opacity.x<0.){discard;}
     /*OE_CUSTOM_SHADOW_MASK*/
@@ -1772,7 +1783,37 @@ fn told_surface(v:Varying,by:Slopes)->Told{
 
 
 
+
+
+
+struct SurfacePoint{
+    @invariant @builtin(position) pos:vec4f,
+    @location(0) p:vec3f,
+    @location(1) n:vec3f,
+    @location(2) albedo:vec4f,
+    @location(3) uv:vec2f,
+    @location(4) @interpolate(flat) model:vec3u,
+    @location(5) old:vec4f,
+    @location(6) tangent:vec4f,
+    @location(7) local_p:vec3f,
+    @location(8) local_n:vec3f,
+}
+@vertex fn visual_surface(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->SurfacePoint{
+    let v=visual_point(inst,corner);
+    return SurfacePoint(v.pos,v.p,v.n,v.albedo,v.uv,vec3u(inst,v.slab.xy),v.old,v.tangent,v.local_p,v.local_n);
+}
+@fragment fn custom_gbuf_surface(at:SurfacePoint)->CustomGbufOut{
+    var v:Varying;
+    model_fields(&v,model_instances[at.model.x]);
+    v.slab=vec4u(at.model.yz,0u,0u);
+    v.pos=at.pos;v.p=at.p;v.n=at.n;v.albedo=at.albedo;v.uv=at.uv;
+    v.old=at.old;v.tangent=at.tangent;v.local_p=at.local_p;v.local_n=at.local_n;
+    return material_words(v);
+}
 @fragment fn custom_gbuf_model(v:Varying)->CustomGbufOut{
+    return material_words(v);
+}
+fn material_words(v:Varying)->CustomGbufOut{
     let t=told_surface(v,slopes(v));
     return gbuf_words(v,t,dpdx(t.n),dpdy(t.n));
 }
@@ -2057,6 +2098,19 @@ fn expand(@builtin(global_invocation_id) gid:vec3u){
     edges[j]=a;edges[j+1u]=b;
     edges[j+2u]=b;edges[j+3u]=c;
     edges[j+4u]=c;edges[j+5u]=a;
+}
+
+
+
+@compute @workgroup_size(64)
+fn line_commands(@builtin(global_invocation_id) gid:vec3u) {
+    let i = 5u*gid.x;
+    if i+4u>=arrayLength(&edges) || i+4u>=arrayLength(&triangles) { return; }
+    edges[i] = triangles[i]*2u;
+    edges[i+1u] = triangles[i+1u];
+    edges[i+2u] = triangles[i+2u]*2u;
+    edges[i+3u] = triangles[i+3u];
+    edges[i+4u] = triangles[i+4u];
 }
 "#
 
@@ -2444,6 +2498,36 @@ struct Seen{
 "#
 
 pub const WGSL_DIAGNOSTICS: str = r#"
+
+
+
+
+@group(0) @binding(27) var<storage,read> diagnostic_indices:array<u32>;
+fn diagnostic_cluster_vertex(cluster:vec4u,corner:u32)->Varying{
+    let tri=corner/3u;
+    if tri>=(cluster.y&1023u){
+        var empty:Varying;
+        empty.pos=vec4f(-2.,0.,0.,1.);
+        return empty;
+    }
+    var index=0u;
+    if (cluster.w&(1u<<25u))!=0u {
+        index=diagnostic_indices[cluster.x+corner];
+    } else {
+        let before=cluster.y>>10u;
+        let block=diagnostic_indices[cluster.x-before-1u-((before+tri)>>8u)]<<10u;
+        let word=diagnostic_indices[cluster.x+tri];
+        index=block|((word>>((corner%3u)*10u))&1023u);
+    }
+    return model_varying(cluster.z,index);
+}
+@vertex fn diagnostic_cluster(@location(6) cluster:vec4u,@builtin(vertex_index) corner:u32)->Varying{
+    return diagnostic_cluster_vertex(cluster,corner);
+}
+@vertex fn diagnostic_cluster_line(@location(6) cluster:vec4u,@builtin(vertex_index) corner:u32)->Varying{
+    let ends=array<u32,6>(0u,1u,1u,2u,2u,0u);
+    return diagnostic_cluster_vertex(cluster,(corner/6u)*3u+ends[corner%6u]);
+}
 
 fn diagnostic_selected(v:Varying)->bool{
     let tag=u32(v.data.x);
@@ -3492,6 +3576,36 @@ fn far_lamps(p:vec3f,n:vec3f,gn:vec3f,eye:vec3f,diffuse:vec3f,f0:vec3f,a2:f32)->
 }
 "#
 
+pub const WGSL_FAR_PROXY_SHADOW: str = r#"
+
+@group(0) @binding(0) var<uniform> sun_clip: mat4x4f;
+struct Cast {
+    @builtin(position) position: vec4f,
+    @location(0) @interpolate(flat) fade: f32,
+}
+@vertex fn cast_proxy(
+    @location(0) position: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) centre: vec4f,
+    @location(3) q: vec4f,
+    @location(4) half: vec4f,
+    @location(5) mat: vec4f,
+) -> Cast {
+    let local = position * half.xyz;
+    let t = 2. * cross(q.xyz, local);
+    let world = centre.xyz + local + q.w * t + cross(q.xyz, t);
+    return Cast(sun_clip * vec4f(world, 1.), mat.w);
+}
+@fragment fn cast_cover(v: Cast) {
+    if abs(v.fade) < .999 {
+        let order = array<f32, 16>(0.,8.,2.,10.,12.,4.,14.,6.,3.,11.,1.,9.,15.,7.,13.,5.);
+        let cell = vec2u(v.position.xy) & vec2u(3u);
+        let threshold = (order[cell.y * 4u + cell.x] + .5) / 16.;
+        if select(threshold >= v.fade, threshold < 1. + v.fade, v.fade < 0.) { discard; }
+    }
+}
+"#
+
 pub const WGSL_FAR_STANDS: str = r#"
 
 
@@ -3874,6 +3988,7 @@ const oe_lamp_shapes:u32=64u;
 const oe_traced:u32=128u;
 
 const oe_lit:u32=256u;
+const oe_standard:u32=512u;
 fn oe_has(flag:u32)->bool{return (oe_forward_absent&flag)==0u;}
 
 struct AirCell {
@@ -3989,6 +4104,10 @@ struct Frame {
     air_reach:vec4f,
 }
 @group(0) @binding(0) var<uniform> f: Frame;
+
+
+
+fn oe_compact()->bool{return !oe_has(oe_standard)||f.settings.x!=0u;}
 @group(0) @binding(22) var sky_image:texture_2d<f32>;
 @group(0) @binding(23) var sky_sampler:sampler;
 @group(0) @binding(47) var cloud_shadow_map:texture_2d<f32>;
@@ -5136,7 +5255,7 @@ fn sun_pair_sample(i:u32,p:vec3f,n:vec3f,sun:vec3f,wide:bool,clip:mat4x4f,spacin
 }
 
 fn sun_cascade(i:u32,p:vec3f,n:vec3f,plane:vec3f,wide:bool,px:vec2f)->f32{
-   let filtered=wide&&f.settings.x==0u;
+   let filtered=wide&&!oe_compact();
    let soft=filtered&&f.cascade.z>0u;
    if i<2u&&!soft{
       return sun_pair_sample(i,p,n,f.sun.xyz,filtered,sun_clip(i),f.cascade_pitch[i]);
@@ -6160,6 +6279,11 @@ fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
 
 
     let tint_alpha=instance.tint.a*select(1.,-1.,coating(instance.refs.z).family==2u);
+
+
+
+    let solid=tint_alpha>=.9999&&instance.response.w<.5&&instance.glow.w==0.;
+    let separate=mask||solid;
     let slab=slab_for(instance.refs.w);
     let disp_n=transform_normal(m,v.norm.xyz);
     let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
@@ -6168,7 +6292,7 @@ fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
     var projected=light*vec4f(swayed,1.);
     /*OE_STREAM_CASTER*/
     return ModelShadow(projected,v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw,64u+instance_primary_slot(instance),
-        vec4f(tint_alpha*select(v.color.a,1.,mask),instance.glow.w,instance.response.w,select(1.,v.color.a,mask)),
+        vec4f(tint_alpha*select(v.color.a,1.,separate),instance.glow.w,instance.response.w,select(1.,v.color.a,separate)),
         instance.custom_mat,swayed);
 }
 @vertex fn visual_near(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelShadow{return model_shadow(corner,model_instances[inst],f.sun_near);}
@@ -6205,7 +6329,7 @@ fn even_dots(at:vec2f)->f32{
 }
 @fragment fn visual_cutout(v:ModelShadow){
     let coverage=model_alpha(v.kind,v.uv,dpdx(v.uv),dpdy(v.uv))*v.opacity.w;
-    if coverage<v.opacity.y{discard;}
+    if coverage<v.opacity.y||(v.opacity.y==0.&&v.opacity.w<.005){discard;}
     let opacity=abs(v.opacity.x)*select(1.,coverage,v.opacity.z>.5);
     if opacity<1.&&opacity<select(hash2(floor(v.pos.xy)),even_dots(v.pos.xy),v.opacity.x<0.){discard;}
     /*OE_CUSTOM_SHADOW_MASK*/
@@ -6370,7 +6494,7 @@ fn hair_sun(p:vec3f,n:vec3f,plane:vec3f,dye:vec3f,px:vec2f)->vec4f{
     let span=sun_span(i);
 
 
-    let count=select(4u,8u,f.settings.x==0u);
+    let count=select(4u,8u,!oe_compact());
     let reach=max(HAIR_SPREAD,1.5*pitch)/(pitch*sun_side(i));
 
     let ax=vec3f(clip[0].x,clip[1].x,clip[2].x);
@@ -6511,13 +6635,13 @@ fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:F
    let flesh=family==3u;
    let hair=family==4u;
 
-   if hair&&f.settings.x==0u{hair_stop=hair_takes(pigment);}
+   if hair&&!oe_compact(){hair_stop=hair_takes(pigment);}
    let mode=select(select(0u,1u,hair),2u,flesh);
 
 
 
 
-   let ris_eligible=f.settings.z==0u&&f.settings.x==0u&&f.aux.x>=0.&&!flesh&&!hair&&list.count>2u;
+   let ris_eligible=f.settings.z==0u&&!oe_compact()&&f.aux.x>=0.&&!flesh&&!hair&&list.count>2u;
    var proxy_count=0u;
    var first0=0u;var first1=0u;
    var res0=0u;var w0=0.;
@@ -6993,7 +7117,7 @@ fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:
         if reach>=PARALLAX_PIXELS&&eff_height>0.{
             let reach_fade=smoothstep(PARALLAX_PIXELS,PARALLAX_PIXELS*2.5,reach);
             let shift=-vec2f(dot(gu,V),dot(gv,V))*(eff_height*reach_fade)/tilt;
-            if f.settings.x==1u{
+            if !oe_has(oe_standard)||f.settings.x==1u{
 
                 out.uv=uv0+shift*tilt*(1.-surface_color(relief,uv0,lod).a);
             }else{
@@ -7006,7 +7130,7 @@ fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:
 
 
 
-        if f.settings.x!=1u&&eff_height>0.{
+        if oe_has(oe_standard)&&f.settings.x!=1u&&eff_height>0.{
             let toward=dot(f.sun.xyz,gn);
             if toward>0.{
                 let sun_tilt=max(toward,.16);
@@ -8536,7 +8660,7 @@ fn refraction(v:Varying,layer:Coating,extent:f32,curved:f32,tint:vec3f)->Through
 
 fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f,scale:f32)->vec4f{
     let film=f.aux.x<0.;
-    let steps=select(select(24,12,f.settings.x!=0u),40,film);
+    let steps=select(select(24,12,oe_compact()),40,film);
 
 
     let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
@@ -10635,6 +10759,30 @@ fn pt_box(lo:vec3f,hi:vec3f,o:vec3f,inv:vec3f,far:f32)->f32{
     return select(PT_FAR*4.,near,near<=exit*1.0000004);
 }
 
+
+
+
+fn pt_edge(a:vec2f,b:vec2f)->f32{
+    let xy=a.x*b.y;let yx=a.y*b.x;
+    let v=xy-yx;
+    return select(v,0.,abs(v)<=1.192093e-7*(abs(xy)+abs(yx)));
+}
+fn pt_triangle_boundary(tri:PathTriangle,o:vec3f,d:vec3f)->vec3f{
+    let w=abs(d);
+    let k=select(select(0u,1u,w.y>w.x),2u,w.z>max(w.x,w.y));
+    let x=(k+1u)%3u;let y=(x+1u)%3u;
+    let shear=vec2f(d[x],d[y])/d[k];
+    let a=tri.a.xyz-o;let b=(tri.a.xyz+tri.b.xyz)-o;let c=(tri.a.xyz+tri.c.xyz)-o;
+    let pa=vec2f(a[x],a[y])-shear*a[k];
+    let pb=vec2f(b[x],b[y])-shear*b[k];
+    let pc=vec2f(c[x],c[y])-shear*c[k];
+    let edge=vec3f(pt_edge(pb,pc),pt_edge(pc,pa),pt_edge(pa,pb));
+    let det=edge.x+edge.y+edge.z;
+    if det==0.||(any(edge<vec3f(0.))&&any(edge>vec3f(0.))){return vec3f(-1.);}
+    let bary=edge/det;
+    return vec3f(dot(bary,vec3f(a[k],b[k],c[k]))/d[k],bary.yz);
+}
+
 fn pt_cross(tri:PathTriangle,o:vec3f,d:vec3f)->vec3f{
     let e1=tri.b.xyz;let e2=tri.c.xyz;
     let q=cross(d,e2);
@@ -10643,10 +10791,11 @@ fn pt_cross(tri:PathTriangle,o:vec3f,d:vec3f)->vec3f{
     let inv=1./det;
     let s=o-tri.a.xyz;
     let u=dot(s,q)*inv;
-    if u<0.||u>1.{return vec3f(-1.);}
+    if u < -.0001||u>1.0001{return vec3f(-1.);}
     let r=cross(s,e1);
     let v=dot(d,r)*inv;
-    if v<0.||u+v>1.{return vec3f(-1.);}
+    if v < -.0001||u+v>1.0001{return vec3f(-1.);}
+    if u<0.||v<0.||u+v>1.{return pt_triangle_boundary(tri,o,d);}
     return vec3f(dot(e2,r)*inv,u,v);
 }
 
@@ -15914,7 +16063,7 @@ fn oe_lamp_clip(i:u32)->mat4x4f{return f.shadow_clip[i];}
 fn oe_lamp_pitch()->vec4f{return f.shadow_pitch;}
 fn oe_tile_origin()->vec2f{return f.domain.xy;}
 fn oe_sample_lamp(uv:vec2f,layer:i32,z:f32)->f32{
-    if f.settings.x!=0u{return textureSampleCompareLevel(local_depth,local_filter,uv,layer,z);}
+    if oe_compact(){return textureSampleCompareLevel(local_depth,local_filter,uv,layer,z);}
 
     let p=f.shadow_pitch.x;
     let r=1.1*p;
@@ -16088,7 +16237,7 @@ fn lamp_clip_depth(view:LampView,d:f32)->f32{
 fn lamp_pcf(view:LampView,at:vec2f,z:f32)->f32{
     let texel=view.rect.z/view.lens.x;
     let lo=view.rect.xy+.5*texel;let hi=view.rect.xy+view.rect.zw-.5*texel;
-    if f.settings.x!=0u{return textureSampleCompareLevel(local_depth,local_filter,clamp(at,lo,hi),0,z);}
+    if oe_compact(){return textureSampleCompareLevel(local_depth,local_filter,clamp(at,lo,hi),0,z);}
     let r=1.1*texel;
     let d0=vec2f(.3827,-.9239)*r;
     let d1=vec2f(.9239,.3827)*r;
@@ -16373,7 +16522,7 @@ fn lamp_unshaded(index:u32,light:OESceneLamp,p:vec3f,n:vec3f,soft:bool,allow_mes
 
             if pos.w>0.&&pos.z>=0.&&pos.z<=pos.w&&all(abs(ndc)<=vec2f(select(1.1,1.,spot))){
                 let radius=lamp_source_radius(light);
-                if known>0.||(soft&&radius>0.&&(f.shading.x&LOCAL_SOFT_BIT)!=0u&&f.settings.x==0u&&dot(n,n)>.5){
+                if known>0.||(soft&&radius>0.&&(f.shading.x&LOCAL_SOFT_BIT)!=0u&&!oe_compact()&&dot(n,n)>.5){
                     return lamp_soft(index,view,q,n,origin,ndc,pos.w,radius,spot,known);
                 }
                 return lamp_pcf(view,view.rect.xy+(ndc*vec2f(.5,-.5)+.5)*view.rect.zw,pos.z/pos.w);
@@ -17433,6 +17582,9 @@ fn vis_raster_payload(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocatio
 
 @compute @workgroup_size(8, 8)
 fn vis_unpack(@builtin(global_invocation_id) id: vec3u) {
+
+
+    if sw_queue.count == 0u { return; }
     let dim_u = textureDimensions(vis_gbuf0);
     if id.x >= dim_u.x || id.y >= dim_u.y { return; }
     let pixel = vec2i(id.xy);
@@ -18084,7 +18236,7 @@ fn oe_cascade_visibility(p:vec3f,n:vec3f,sun:vec3f,wide:bool,
 "#
 
 /// Every shader above with its file.
-pub const WGSL_FILES: [(str, str); 63] = [
+pub const WGSL_FILES: [(str, str); 64] = [
     ("packages/render/shaders/air.wgsl", WGSL_AIR),
     ("packages/render/shaders/area.wgsl", WGSL_AREA),
     ("packages/render/shaders/baked.wgsl", WGSL_BAKED),
@@ -18105,6 +18257,7 @@ pub const WGSL_FILES: [(str, str); 63] = [
     ("packages/render/shaders/far_casts.wgsl", WGSL_FAR_CASTS),
     ("packages/render/shaders/far_field.wgsl", WGSL_FAR_FIELD),
     ("packages/render/shaders/far_lamps.wgsl", WGSL_FAR_LAMPS),
+    ("packages/render/shaders/far_proxy_shadow.wgsl", WGSL_FAR_PROXY_SHADOW),
     ("packages/render/shaders/far_stands.wgsl", WGSL_FAR_STANDS),
     ("packages/render/shaders/far_views.wgsl", WGSL_FAR_VIEWS),
     ("packages/render/shaders/global.wgsl", WGSL_GLOBAL),

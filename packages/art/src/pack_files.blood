@@ -17,6 +17,8 @@ pub enum PackLane {
     Maps
     /// Parts of large maps: `materials/0-v1-2-3.mat`
     Tiles
+    /// Streamed world catalogue pages, manifests, bundles and cell packages
+    Cells
 }
 
 /// What a reader does with a file before it hands it over.
@@ -53,6 +55,7 @@ pub struct PackThreads {
     pub tiles: u32
     /// For pages of geometry
     pub pages: u32 = 4u32
+    pub cells: u32 = 2u32
 }
 
 /// For a machine with so many cores.
@@ -96,6 +99,7 @@ pub linear struct PackFiles {
     manifest: PackManifest
     maps: Lane<PackJob, PackArrival>
     tiles: Lane<PackJob, PackArrival>
+    cells: Lane<PackJob, PackArrival>
     pages: Lane<PageJob, PageArrival>
     next: u64
 }
@@ -202,10 +206,11 @@ pub fn with_pack_files<R>(move manifest: PackManifest, threads: PackThreads, bod
     let readers = std.sync.Channel.new<PackReader>(0u64)
     pack_seats(files, .Maps, threads.maps, readers)
     pack_seats(files, .Tiles, threads.tiles, readers)
+    pack_seats(files, .Cells, threads.cells, readers)
     let page_readers = std.sync.Channel.new<PageReader>(0u64)
     page_seats(files, threads.pages, page_readers)
     let out = scope {
-        let crew = fork { pack_crew(readers, threads.maps + threads.tiles) }
+        let crew = fork { pack_crew(readers, threads.maps + threads.tiles + threads.cells) }
         let pages = fork { page_crew(page_readers, threads.pages) }
         let out = body(mut files)
         files.finish()
@@ -261,12 +266,12 @@ priv fn Lane.close<J, A>(move lane: Lane<J, A>) {
 
 /// Nothing is read before a reader runs.
 pub fn PackFiles.new(move manifest: PackManifest) -> PackFiles {
-    PackFiles { manifest, maps: Lane.new<PackJob, PackArrival>(), tiles: Lane.new<PackJob, PackArrival>(), pages: Lane.new<PageJob, PageArrival>(), next: 0u64 }
+    PackFiles { manifest, maps: Lane.new<PackJob, PackArrival>(), tiles: Lane.new<PackJob, PackArrival>(), cells: Lane.new<PackJob, PackArrival>(), pages: Lane.new<PageJob, PageArrival>(), next: 0u64 }
 }
 
 /// Another reader for a kind of file.
 pub fn PackFiles.reader(p: PackFiles, lane: PackLane) -> PackReader {
-    match lane { .Maps => pack_reader(p.maps), .Tiles => pack_reader(p.tiles) }
+    match lane { .Maps => pack_reader(p.maps), .Tiles => pack_reader(p.tiles), .Cells => pack_reader(p.cells) }
 }
 
 priv fn pack_reader(l: Lane<PackJob, PackArrival>) -> PackReader {
@@ -278,17 +283,20 @@ priv fn pack_reader(l: Lane<PackJob, PackArrival>) -> PackReader {
 priv fn PackFiles.finish(mut p: PackFiles) {
     p.maps.withdraw_all()
     p.tiles.withdraw_all()
+    p.cells.withdraw_all()
     p.pages.withdraw_all()
     std.sync.Channel.close(p.maps.jobs)
     std.sync.Channel.close(p.tiles.jobs)
+    std.sync.Channel.close(p.cells.jobs)
     std.sync.Channel.close(p.pages.jobs)
 }
 
 /// What readers are left find nothing more to do.
 pub fn PackFiles.close(move p: PackFiles) {
-    let PackFiles { manifest: _, maps, tiles, pages, next: _ } = move p
+    let PackFiles { manifest: _, maps, tiles, cells, pages, next: _ } = move p
     Lane.close(move maps)
     Lane.close(move tiles)
+    Lane.close(move cells)
     Lane.close(move pages)
 }
 
@@ -306,10 +314,10 @@ pub fn PackFiles.ask(mut p: PackFiles, lane: PackLane, name: str, work: PackWork
         .None => .None
     }
     match move job {
-        .Some(j) => match lane { .Maps => p.maps.put(id, move j), .Tiles => p.tiles.put(id, move j) }
+        .Some(j) => match lane { .Maps => p.maps.put(id, move j), .Tiles => p.tiles.put(id, move j), .Cells => p.cells.put(id, move j) }
         .None => {
             let answer = PackArrival { ticket: PackTicket { id }, name: name.clone(), bytes: .Err("Missing file in this build • ${name}"), file: [] }
-            match lane { .Maps => p.maps.refuse(id, move answer), .Tiles => p.tiles.refuse(id, move answer) }
+            match lane { .Maps => p.maps.refuse(id, move answer), .Tiles => p.tiles.refuse(id, move answer), .Cells => p.cells.refuse(id, move answer) }
         }
     }
     PackTicket { id }
@@ -322,35 +330,35 @@ pub fn PackFiles.ask_held(mut p: PackFiles, lane: PackLane, name: str, move file
     p.next += 1u64
     let pin = PackPin { bytes: file.len(), sha256: [0u8; 32], sound: false, shared: false, only_packed: false }
     let job = PackJob { id, name: name.clone(), source: PackSource { path: "", held: .None }, pin, work, held: .Some(file) }
-    match lane { .Maps => p.maps.put(id, move job), .Tiles => p.tiles.put(id, move job) }
+    match lane { .Maps => p.maps.put(id, move job), .Tiles => p.tiles.put(id, move job), .Cells => p.cells.put(id, move job) }
     PackTicket { id }
 }
 
 /// Takes at most `most` answers to `out`, in the order in which they were ready, and says how many.
 /// Never waits. A withdrawn wish has no answer.
 pub fn PackFiles.take(mut p: PackFiles, lane: PackLane, most: u64, mut out: Vec<PackArrival>) -> u64 {
-    match lane { .Maps => p.maps.take(most, mut out), .Tiles => p.tiles.take(most, mut out) }
+    match lane { .Maps => p.maps.take(most, mut out), .Tiles => p.tiles.take(most, mut out), .Cells => p.cells.take(most, mut out) }
 }
 
 /// Waits until there is an answer or the time is over, then takes like `take`. For a loading screen.
 pub fn PackFiles.wait(mut p: PackFiles, lane: PackLane, most: u64, nanoseconds: u64, mut out: Vec<PackArrival>) -> u64 {
-    match lane { .Maps => p.maps.wait(most, nanoseconds, mut out), .Tiles => p.tiles.wait(most, nanoseconds, mut out) }
+    match lane { .Maps => p.maps.wait(most, nanoseconds, mut out), .Tiles => p.tiles.wait(most, nanoseconds, mut out), .Cells => p.cells.wait(most, nanoseconds, mut out) }
 }
 
 /// Drops a wish. What was not begun is never read, and what was begun is thrown away when it is
 /// done. False if its answer was taken before, or it was withdrawn before.
 pub fn PackFiles.withdraw(mut p: PackFiles, ticket: PackTicket) -> bool {
-    p.maps.withdraw(ticket.id) || p.tiles.withdraw(ticket.id)
+    p.maps.withdraw(ticket.id) || p.tiles.withdraw(ticket.id) || p.cells.withdraw(ticket.id)
 }
 
 /// Drops all wishes of a kind, as for another level.
 pub fn PackFiles.withdraw_all(mut p: PackFiles, lane: PackLane) {
-    match lane { .Maps => p.maps.withdraw_all(), .Tiles => p.tiles.withdraw_all() }
+    match lane { .Maps => p.maps.withdraw_all(), .Tiles => p.tiles.withdraw_all(), .Cells => p.cells.withdraw_all() }
 }
 
 /// Wishes whose answers were not taken yet.
 pub fn PackFiles.waiting(p: PackFiles, lane: PackLane) -> u64 {
-    match lane { .Maps => p.maps.open.len(), .Tiles => p.tiles.open.len() }
+    match lane { .Maps => p.maps.open.len(), .Tiles => p.tiles.open.len(), .Cells => p.cells.open.len() }
 }
 
 fn Lane.put<J, A>(mut l: Lane<J, A>, id: u64, move job: J) {

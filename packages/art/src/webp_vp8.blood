@@ -1,0 +1,298 @@
+/// Intra-only VP8. Control bits and residual partitions are separate boolean
+/// streams. Predictions use the previous unfiltered macroblocks, so filtering
+/// takes place after reconstruction. Based on image-webp 0.2.5, MIT.
+namespace art
+
+@derive(Copy)
+priv struct VpReader {
+    bit:u64=0
+    end:u64=0
+    span:u32=255
+    value:u32=0
+    short:bool=false
+}
+
+priv fn VpReader.new(src:[u8],start:u64,end:u64)->VpReader {
+    VpReader {bit:(start+1)*8,end:end*8,value:if start<end {src[start].to_u32()} else {0u32}}
+}
+
+@inline
+priv fn VpReader.read(mut r:VpReader,src:[u8],prob:u8)->bool {
+    let split=1u32+(((r.span-1)*prob.to_u32())>>8u32)
+    let b=r.value>=split
+    if b {r.span-=split; r.value-=split} else {r.span=split}
+    while r.span<128 {
+        r.span*=2
+        r.value*=2
+        if r.bit<r.end {
+            let x=src[r.bit>>3u64]
+            r.value|=((x>>(7u8-(r.bit&7).to_u8()))&1u8).to_u32()
+        } else if r.bit>=r.end+8 {r.short=true}
+        r.bit+=1
+    }
+    b
+}
+
+priv fn VpReader.number(mut r:VpReader,src:[u8],bits:u64)->i32 {
+    let value=0i32
+    for _ in 0..bits {value=value*2+(if r.read(src,128) {1i32} else {0i32})}
+    value
+}
+
+priv fn VpReader.delta(mut r:VpReader,src:[u8],bits:u64)->i32 {
+    if !r.read(src,128) {return 0}
+    let value=r.number(src,bits)
+    if r.read(src,128) {-value} else {value}
+}
+
+priv fn VpReader.branch(mut r:VpReader,src:[u8],tree:[i32],prob:[u8],at:u64,start:u64)->u64 {
+    let i=start
+    loop {
+        let half=if r.read(src,prob[at+i]) {1u64} else {0u64}
+        let entry=tree[i*2+half]
+        if entry<=0 {return (-entry).to_u64()}
+        i=entry.to_u64()/2
+    }
+}
+
+@derive(Copy)
+priv struct VpSegment {
+    quant:i32=0
+    level:i32=0
+    y:[i32;2]=[0,0]
+    y2:[i32;2]=[0,0]
+    uv:[i32;2]=[0,0]
+}
+
+priv struct VpHeader {
+    control:VpReader
+    residual:Vec<VpReader>=[]
+    segment:[VpSegment;4]=[VpSegment {};4]
+    choose:[u8;3]=[255;3]
+    map:bool=false
+    simple:bool=false
+    filter:bool=false
+    sharp:i32=0
+    reference:i32=0
+    mode:i32=0
+    probs:Vec<u8>=[]
+    skip:Option<u8>=.None
+}
+
+@inline
+priv fn vp_dc(i:i32)->i32 {VP8_DC_QUANT[std.num.clamp(i,0i32,127i32).to_u64()]}
+
+@inline
+priv fn vp_ac(i:i32)->i32 {VP8_AC_QUANT[std.num.clamp(i,0i32,127i32).to_u64()]}
+
+priv fn vp_header(src:[u8])->VpHeader fails {ArtError} {
+    let end=10u64+((read_u32_le(src,0)&0xffffffu32)>>5u32).to_u64()
+    if end>src.len() || end==10 {fail .Truncated("short VP8 control partition")}
+    let r=VpReader.new(src,10,end)
+    let head=VpHeader {control:r}
+    if r.read(src,128) {fail .InvalidData("VP8 color space reserved")}
+    let _=r.read(src,128)
+    let delta=true
+    if r.read(src,128) {
+        head.map=r.read(src,128)
+        if r.read(src,128) {
+            delta= !r.read(src,128)
+            for i in 0..4u64 {head.segment[i].quant=r.delta(src,7)}
+            for i in 0..4u64 {head.segment[i].level=r.delta(src,6)}
+        }
+        if head.map {
+            for i in 0..3u64 {if r.read(src,128) {head.choose[i]=r.number(src,8).to_u8()}}
+        }
+    }
+    head.simple=r.read(src,128)
+    let level=r.number(src,6)
+    head.filter=level>0
+    head.sharp=r.number(src,3)
+    if r.read(src,128) && r.read(src,128) {
+        for i in 0..4u64 {
+            let offset=r.delta(src,6)
+            if i==0 {head.reference=offset}
+        }
+        for i in 0..4u64 {
+            let offset=r.delta(src,6)
+            if i==0 {head.mode=offset}
+        }
+    }
+    let partitions=1u64<<r.number(src,2).to_u64()
+    let at=end+(partitions-1)*3
+    if at>src.len() {fail .Truncated("short VP8 partition table")}
+    for i in 0..partitions {
+        let next=if i+1==partitions {src.len()} else {at+web_u24(src,end+i*3)}
+        if next>src.len() {fail .Truncated("short VP8 coefficient partition")}
+        head.residual.push(VpReader.new(src,at,next))
+        at=next
+    }
+    let q=r.number(src,7)
+    let ydc=r.delta(src,4)
+    let y2dc=r.delta(src,4)
+    let y2ac=r.delta(src,4)
+    let uvdc=r.delta(src,4)
+    let uvac=r.delta(src,4)
+    for i in 0..4u64 {
+        let s=head.segment[i]
+        if delta {s.quant+=q;s.level+=level}
+        s.level=std.num.clamp(s.level,0i32,63i32)
+        s.y=[vp_dc(s.quant+ydc),vp_ac(s.quant)]
+        s.y2=[2*vp_dc(s.quant+y2dc),std.num.max(8i32,vp_ac(s.quant+y2ac)*155/100)]
+        s.uv=[std.num.min(132i32,vp_dc(s.quant+uvdc)),vp_ac(s.quant+uvac)]
+        head.segment[i]=s
+    }
+    let _=r.read(src,128)
+    head.probs=Vec.with_capacity<u8>(1056)
+    for i in 0..1056u64 {
+        let p=if r.read(src,VP8_COEFF_UPDATE_PROBS[i]) {r.number(src,8).to_u8()} else {VP8_COEFF_PROBS[i]}
+        head.probs.push(p)
+    }
+    if r.read(src,128) {head.skip=.Some(r.number(src,8).to_u8())}
+    if r.short {fail .Truncated("short VP8 frame header")}
+    head.control=r
+    move head
+}
+
+@derive(Copy)
+priv struct VpContext {
+    mode:[u64;4]=[0;4]
+    coeff:[u64;9]=[0;9]
+}
+
+@derive(Copy)
+priv struct VpBlock {
+    segment:u64=0
+    luma:u64=0
+    chroma:u64=0
+    intra:[u64;16]=[0;16]
+    skip:bool=false
+    nonzero:bool=false
+}
+
+priv fn vp_modes(mut head:VpHeader,src:[u8],mut top:VpContext,mut left:VpContext)->VpBlock {
+    let r=head.control
+    let mb=VpBlock {}
+    if head.map {mb.segment=r.branch(src,[2,4,0,-1,-2,-3],head.choose,0,0)}
+    if head.skip is .Some(prob) {mb.skip=r.read(src,prob)}
+    mb.luma=r.branch(src,[-4,2,4,6,0,-1,-2,-3],[145,156,163,128],0,0)
+    if mb.luma==4 {
+        for y in 0..4u64 {
+            for x in 0..4u64 {
+                let index=(top.mode[x]*10+left.mode[y])*9
+                let mode=r.branch(src,[0,2,-1,4,-2,6,8,12,-3,10,-5,-6,-4,14,-7,16,-8,-9],VP8_KEYFRAME_BPRED_MODE_PROBS,index,0)
+                mb.intra[y*4+x]=mode
+                top.mode[x]=mode
+                left.mode[y]=mode
+            }
+        }
+    } else {
+        let modes:[u64;4]=[0,2,3,1]
+        top.mode=[modes[mb.luma];4]
+        left.mode=top.mode
+    }
+    mb.chroma=r.branch(src,[0,2,-1,4,-2,-3],[142,114,183],0,0)
+    head.control=r
+    mb
+}
+
+priv fn vp_coefficients(
+    mut r:VpReader,src:[u8],probs:[u8],plane:u64,context:u64,
+    quant:[i32;2],mut block:[i32;16],
+)->u64 {
+    let start=if plane==0 {1u64} else {0u64}
+    let complexity=context
+    let skip=0u64
+    let nonzero=0u64
+    for i in start..16u64 {
+        let at=((plane*8+VP8_COEFF_BANDS[i])*3+complexity)*11
+        let token=r.branch(src,[-11,2,0,4,-1,6,8,12,-2,10,-3,-4,14,16,-5,-6,18,20,-7,-8,-9,-10],probs,at,skip)
+        if token==11 {break}
+        nonzero=1
+        if token==0 {skip=1;complexity=0;continue}
+        let value=token.to_i32()
+        if token>4 {
+            let cat=token-5
+            let extra=0i32
+            for j in 0..12u64 {
+                let p=VP8_PROB_DCT_CAT[cat*12+j]
+                if p==0 {break}
+                extra=extra*2+(if r.read(src,p) {1i32} else {0i32})
+            }
+            value=VP8_DCT_CAT_BASE[cat]+extra
+        }
+        complexity=if value==1 {1u64} else {2u64}
+        skip=0
+        if r.read(src,128) {value= -value}
+        let k=VP8_ZIGZAG[i]
+        block[k]=value*quant[if k==0 {0u64} else {1u64}]
+    }
+    nonzero
+}
+
+/// Separable inverse Walsh-Hadamard for the 16 luma DC values and inverse
+/// 4x4 DCT for each luma/chroma block. Intermediates must be wider than i32.
+priv fn vp_inverse(mut block:[i32;16],walsh:bool) {
+    for pass in 0..2u64 {
+        let step=if pass==0 {4u64} else {1u64}
+        for i in 0..4u64 {
+            let offset=if pass==0 {i} else {i*4}
+            let p=block[offset].to_i64()
+            let q=block[offset+step].to_i64()
+            let r=block[offset+step*2].to_i64()
+            let s=block[offset+step*3].to_i64()
+            let values=if walsh {
+                [p+s+q+r,q-r+p-s,p+s-q-r,p-s-q+r]
+            } else {
+                let a=p+r;let b=p-r
+                let c=((q*35468)>>16i64)-s-((s*20091)>>16i64)
+                let d=q+((q*20091)>>16i64)+((s*35468)>>16i64)
+                [a+d,b+c,b-c,a-d]
+            }
+            let bias=if walsh {3i64} else {4i64}
+            for k in 0..4u64 {
+                let v=if pass==0 {values[k]} else {(values[k]+bias)>>3i64}
+                block[offset+k*step]=v.to_i32()
+            }
+        }
+    }
+}
+
+priv fn vp_residue(
+    mut r:VpReader,src:[u8],probs:[u8],s:VpSegment,mut top:VpContext,mut left:VpContext,mut mb:VpBlock,
+)->[[i32;16];24] {
+    let blocks=[[0i32;16];24]
+    if mb.skip {
+        let first=if mb.luma==4 {1u64} else {0u64}
+        for i in first..9u64 {top.coeff[i]=0;left.coeff[i]=0}
+        return blocks
+    }
+    if mb.luma!=4 {
+        let dc=[0i32;16]
+        let n=vp_coefficients(mut r,src,probs,1,top.coeff[0]+left.coeff[0],s.y2,mut dc)
+        top.coeff[0]=n;left.coeff[0]=n
+        vp_inverse(mut dc,true)
+        for i in 0..16u64 {blocks[i][0]=dc[i]}
+    }
+    for i in 0..24u64 {
+        let plane=if i>=16 {2u64} else if mb.luma==4 {3u64} else {0u64}
+        let q=if i>=16 {s.uv} else {s.y}
+        let base=if i<16 {1u64} else if i<20 {5u64} else {7u64}
+        let x=base+(if i<16 {i%4} else {i%2})
+        let y=base+(if i<16 {i/4} else {(i%4)/2})
+        let block=blocks[i]
+        let n=vp_coefficients(mut r,src,probs,plane,top.coeff[x]+left.coeff[y],q,mut block)
+        if n>0 || block[0]!=0 {
+            mb.nonzero=true
+            vp_inverse(mut block,false)
+            blocks[i]=block
+        }
+        top.coeff[x]=n;left.coeff[y]=n
+    }
+    blocks
+}
+
+@inline
+priv fn web_u24(src:[u8],pos:u64)->u64 {
+    src[pos].to_u64()|(src[pos+1].to_u64()<<8u64)|(src[pos+2].to_u64()<<16u64)
+}

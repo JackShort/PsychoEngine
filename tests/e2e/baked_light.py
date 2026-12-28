@@ -80,7 +80,18 @@ class Room:
         c("asset.import", id="ribs", path=str(folder / "assets/ribs.glb"), base=c("session.attach")["revision"], settings=dict(visual=True),
           license="Original engine test data", author="Engine fixtures", distribute=True, requestKey="ribs")
         source = with_libraries(FIXTURE)
-        given = dict(gameplay="return {start(){return {}},step(f){return {state:{ticks:f.tick}}}}", modules={}, data={})
+        given = dict(
+            gameplay=(
+                "@deterministic\n"
+                "pub fn step(_state: str, input: str) -> Result<str, str> {\n"
+                "    let ci = std.json.Cursor.new(input)\n"
+                '    let ticks = ci.u64_or("tick", 0u64) catch { _ => 0u64 }\n'
+                '    .Ok("{\\"state\\":{\\"ticks\\":${ticks}}}")\n'
+                "}\n"
+            ),
+            modules={},
+            data={},
+        )
         self.revision = c("script.run", source=source, input=given, requestKey="assemble")["result"]["revision"]
         self.count = 0
 

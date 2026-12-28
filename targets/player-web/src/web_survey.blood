@@ -1,0 +1,59 @@
+/// Survey submissions use their own staging buffers and never block ordinary
+/// draws. Prepare and complete are separate so WebGPU can map in between.
+namespace pe_player_web
+
+@export("pe_gpu_survey_begin")
+pub fn pe_gpu_survey_begin(handle: u64, points: [u8], mut header: [u32]) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    let .Some(spb) = std.mem.take(mut sl[0u64].scene_painter) else { return 0u32 }
+    defer { sl[0u64].scene_painter = .Some(move spb) }
+    let sp = spb.view_of_mut()
+    let result = sp[0u64].begin_survey(std.text.from_utf8_lossy(points))
+    match result {
+        .Err(why) => { sl[0u64].last_scene_err = why; 0u32 }
+        .Ok((ticket, frame)) => if frame.write_words(mut header) { ticket } else { 0u32 }
+    }
+}
+
+fn WebScenePainter.begin_survey(mut sp: WebScenePainter, points: str) -> Result<(u32, pe_gpu_abi.FrameHeader), str> {
+    let request = pe_render.SurveyRequest.for_frame(sp.running.view_of()[0u64].painter, points, sp.frames_drawn)?
+    sp.begin_stream()
+    let ticket = {
+        let rs = sp.running.view_of_mut()
+        sp.survey.begin(mut rs[0u64].painter, mut sp.keeper, request)?
+    }
+    .Ok((ticket, sp.keeper.dev.finish_frame()))
+}
+
+@export("pe_gpu_survey_complete")
+pub fn pe_gpu_survey_complete(handle: u64, ticket: u32, bytes: [u8], mut header: [u32]) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    let .Some(spb) = std.mem.take(mut sl[0u64].scene_painter) else { return 0u32 }
+    defer { sl[0u64].scene_painter = .Some(move spb) }
+    let sp = spb.view_of_mut()
+    match sp[0u64].end_survey(ticket, bytes) {
+        .Err(why) => { sl[0u64].last_scene_err = why; 0u32 }
+        .Ok((out, frame)) => {
+            sl[0u64].last_scene_out = move out
+            if frame.write_words(mut header) { 1u32 } else { 0u32 }
+        }
+    }
+}
+
+fn WebScenePainter.end_survey(mut sp: WebScenePainter, ticket: u32, bytes: [u8]) -> Result<(str, pe_gpu_abi.FrameHeader), str> {
+    sp.begin_stream()
+    let result = if ticket == 0u32 {
+        sp.survey.release(mut sp.keeper)
+        ""
+    } else { sp.survey.complete(mut sp.keeper, ticket, bytes)? }
+    // The release submission lets the driver retire the consumed readback
+    // even if the game paused before another visible frame.
+    let _ = sp.keeper.submit(pe_gpu_abi.CommandEncoder.new()) catch { err => return .Err("release survey: ${err}") }
+    .Ok((move result, sp.keeper.dev.finish_frame()))
+}

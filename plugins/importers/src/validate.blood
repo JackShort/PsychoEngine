@@ -373,6 +373,38 @@ pub fn check_gltf_doc_value(doc: std.json.Value) fails { ImportError } {
             }
         }
     }
+    let node_count: u64 = match doc.get_view("nodes") {
+        .Some(v) => match v { .List { items } => items.len(), _ => 0u64 }
+        .None => 0u64
+    }
+    if doc.get_view("animations") is .Some(ans) {
+        if ans is .List { items: aitems } {
+            for ai in 0u64..aitems.len() {
+                if aitems[ai].get_view("channels") is .Some(chs) {
+                    if chs is .List { items: citems } {
+                        for ci in 0u64..citems.len() {
+                            if citems[ci].get_view("target") is .Some(tgt) {
+                                if tgt.get_view("node") is .Some(nv) {
+                                    if nv.as_u64() is .Some(nidx) {
+                                        if nidx >= node_count {
+                                            fail .ValidationFailed { reason: "animation ${ai} channel ${ci} targets node ${nidx}, which is missing" }
+                                        }
+                                    }
+                                }
+                                if tgt.get_view("path") is .Some(pv) {
+                                    if pv.as_str() is .Some(pstr) {
+                                        if pstr != "translation" && pstr != "rotation" && pstr != "scale" && pstr != "weights" {
+                                            fail .ValidationFailed { reason: "animation ${ai} channel ${ci} targets the unknown path ${pstr}" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Validates GLB header/chunk structure and glTF JSON accessor/view references before
@@ -526,12 +558,16 @@ pub struct Ktx2Header {
     pub flip: bool
 }
 
+priv fn ktx2_in_bounds(total: u64, off: u64, len: u64) -> bool {
+    off <= total && len <= total - off
+}
+
 /// Validates a KTX2 header, level index, DFD, and `KTXorientation` metadata (1:1 with `ktx.rs::header`).
 pub fn validate_ktx2_header(bytes: [u8]) -> Ktx2Header fails { ImportError } {
     if bytes.len() >= 7u64 && bytes[0u64] == 0xabu8 && bytes[1u64] == 0x4bu8 && bytes[2u64] == 0x54u8
         && bytes[3u64] == 0x58u8 && bytes[4u64] == 0x20u8 && bytes[5u64] == 0x31u8 && bytes[6u64] == 0x31u8
     {
-        fail .Unsupported { reason: "KTX version 1 textures are not supported; convert to KTX2" }
+        fail .Unsupported { reason: "KTX version 1 textures are not supported. Convert the texture to KTX2" }
     }
     if !bytes_starts_with(bytes, KTX2_MAGIC) {
         fail .InvalidFormat { reason: "not a KTX2 file" }
@@ -549,10 +585,10 @@ pub fn validate_ktx2_header(bytes: [u8]) -> Ktx2Header fails { ImportError } {
     let scheme = read_u32_le(bytes, 44u64)?
 
     if width == 0u32 || width > KTX2_MAX_EDGE || height > KTX2_MAX_EDGE {
-        fail .ValidationFailed { reason: "KTX2 texture size ${width}x${height} out of range" }
+        fail .ValidationFailed { reason: "KTX2 texture size ${width}x${height} is outside 1 to ${KTX2_MAX_EDGE} per edge" }
     }
     if height == 0u32 || depth != 0u32 {
-        fail .Unsupported { reason: "only 2D KTX2 textures are supported" }
+        fail .Unsupported { reason: "only two-dimensional KTX2 textures are supported" }
     }
     if layers > 1u32 { fail .Unsupported { reason: "KTX2 array textures are not supported" } }
     if faces != 1u32 { fail .Unsupported { reason: "KTX2 cube maps are not supported" } }
@@ -561,7 +597,7 @@ pub fn validate_ktx2_header(bytes: [u8]) -> Ktx2Header fails { ImportError } {
     let max_dim = if width > height { width } else { height }
     let max_mips = 32u32 - std.u32.leading_zeros(max_dim)
     if levels.to_u64() > KTX2_MAX_LEVELS || levels > max_mips {
-        fail .ValidationFailed { reason: "invalid KTX2 level count ${levels}" }
+        fail .ValidationFailed { reason: "invalid KTX2 level count" }
     }
     let index_end = KTX2_HEADER_BYTES + levels.to_u64() * KTX2_LEVEL_BYTES
     if bytes.len() < index_end { fail .Truncated { reason: "truncated KTX2 level index" } }
@@ -572,8 +608,14 @@ pub fn validate_ktx2_header(bytes: [u8]) -> Ktx2Header fails { ImportError } {
     let kvd_len = read_u32_le(bytes, 60u64)?.to_u64()
     let sgd_off = read_u64_le(bytes, 64u64)?
     let sgd_len = read_u64_le(bytes, 72u64)?
-    if dfd_off + dfd_len > bytes.len() || kvd_off + kvd_len > bytes.len() || sgd_off + sgd_len > bytes.len() {
-        fail .Truncated { reason: "KTX2 descriptor/metadata/global section outside file" }
+    if !ktx2_in_bounds(bytes.len(), dfd_off, dfd_len) {
+        fail .Truncated { reason: "KTX2 data format descriptor lies outside the file" }
+    }
+    if !ktx2_in_bounds(bytes.len(), kvd_off, kvd_len) {
+        fail .Truncated { reason: "KTX2 metadata lies outside the file" }
+    }
+    if !ktx2_in_bounds(bytes.len(), sgd_off, sgd_len) {
+        fail .Truncated { reason: "KTX2 global data lies outside the file" }
     }
 
     let base_off: u64 = 0u64
@@ -584,8 +626,11 @@ pub fn validate_ktx2_header(bytes: [u8]) -> Ktx2Header fails { ImportError } {
         let loff = read_u64_le(bytes, at)?
         let llen = read_u64_le(bytes, at + 8u64)?
         let luncomp = read_u64_le(bytes, at + 16u64)?
-        if loff < index_end || loff + llen > bytes.len() {
-            fail .ValidationFailed { reason: "KTX2 level ${lvl} overlaps header or exceeds file" }
+        if loff < index_end {
+            fail .ValidationFailed { reason: "KTX2 level ${lvl} overlaps the header" }
+        }
+        if !ktx2_in_bounds(bytes.len(), loff, llen) {
+            fail .Truncated { reason: "KTX2 level lies outside the file" }
         }
         if lvl == 0u64 {
             base_off = loff
@@ -604,7 +649,7 @@ pub fn validate_ktx2_header(bytes: [u8]) -> Ktx2Header fails { ImportError } {
         }
         let dsize = read_u16_le(dfd, 10u64)?.to_u64()
         if dsize < 24u64 || (dsize - 24u64) % 16u64 != 0u64 || 4u64 + dsize > dfd.len() {
-            fail .InvalidFormat { reason: "invalid KTX2 DFD block size" }
+            fail .InvalidFormat { reason: "invalid KTX2 data format descriptor" }
         }
         color_model = dfd[12u64]
         premultiplied = (dfd[15u64] & 1u8) != 0u8
@@ -623,7 +668,9 @@ pub fn validate_ktx2_header(bytes: [u8]) -> Ktx2Header fails { ImportError } {
         while pos + 4u64 <= kvd.len() && count < 4096u64 {
             count += 1u64
             let elen = read_u32_le(kvd, pos)?.to_u64()
-            if pos + 4u64 + elen > kvd.len() { fail .Truncated { reason: "truncated KTX2 metadata entry" } }
+            if !ktx2_in_bounds(kvd.len(), pos + 4u64, elen) {
+                fail .Truncated { reason: "KTX2 metadata entry lies outside the file" }
+            }
             let entry = kvd[pos + 4u64..pos + 4u64 + elen]
             let key_prefix = "KTXorientation\0"
             if bytes_starts_with_str(entry, key_prefix) && entry.len() >= 16u64 {
@@ -631,6 +678,7 @@ pub fn validate_ktx2_header(bytes: [u8]) -> Ktx2Header fails { ImportError } {
                 if entry.len() >= 17u64 { flip = entry[16u64] == 117u8 } // 'u'
             }
             let padded = (elen + 3u64) & (std.u64.MAX - 3u64)
+            if padded > kvd.len() - (pos + 4u64) { break }
             pos += 4u64 + padded
         }
     }
@@ -667,8 +715,8 @@ priv fn ktx2_rebuild_normal_z(mut pixels: Vec<u8>, second_ch: u64) {
 }
 
 /// Decodes a KTX2 2D texture to straight-alpha top-down RGBA8 (matching `ktx.rs::rgba`).
-/// Supports all uncompressed 8/16-bit formats (with None or Zlib supercompression) in pure Blood,
-/// and delegates Basis Universal ETC1S/UASTC payloads cleanly through `ImporterCodecSeam`.
+/// Supports all uncompressed 8/16-bit formats (with None, Zstandard, or Zlib supercompression)
+/// AND Basis Universal ETC1S (BasisLZ) + UASTC 4x4 LDR (None or Zstandard) in pure Blood.
 pub fn decode_ktx2_rgba<C: ImporterCodecSeam>(bytes: [u8], seam: C) -> DecodedRgba fails { ImportError } {
     let h = validate_ktx2_header(bytes)?
     let texels = h.width.to_u64() * h.height.to_u64()
@@ -692,29 +740,47 @@ pub fn decode_ktx2_rgba<C: ImporterCodecSeam>(bytes: [u8], seam: C) -> DecodedRg
 
     let pixels = if is_plain {
         let want = texels * bpc * nch
-        if want > 256u64 * 1024u64 * 1024u64 {
-            fail .LimitExceeded { reason: "KTX2 decoded texture exceeds budget" }
+        if want > 1024u64 * 1024u64 * 1024u64 {
+            fail .LimitExceeded { reason: "KTX2 texture exceeds the 1024 MiB decode budget" }
         }
         let base_slice = bytes[h.base_offset..h.base_offset + h.base_length]
         let inflated = if h.supercompression == KTX2_SCHEME_NONE {
+            if base_slice.len() != want {
+                fail .InvalidData { reason: "KTX2 level size does not match the texture" }
+            }
             let copy = Vec.with_capacity<u8>(base_slice.len())
             push_bytes(mut copy, base_slice)
             move copy
+        } else if h.supercompression == KTX2_SCHEME_ZSTD {
+            if h.base_uncompressed != want {
+                fail .InvalidData { reason: "KTX2 level size does not match the texture" }
+            }
+            let dec = zstd_decompress(base_slice, want) catch {
+                e => fail .InvalidData { reason: "invalid Zstandard data in KTX2 level (${e}): does not inflate to the size of the texture" }
+            }
+            if dec.len() != want {
+                fail .InvalidData { reason: "KTX2 level does not inflate to the size of the texture" }
+            }
+            move dec
         } else if h.supercompression == KTX2_SCHEME_ZLIB {
             if h.base_uncompressed != want {
-                fail .InvalidData { reason: "KTX2 level size disagrees with dimensions" }
+                fail .InvalidData { reason: "KTX2 level size does not match the texture" }
             }
-            std.compress.deflate.inflate_zlib(
+            let dec = std.compress.deflate.inflate_zlib(
                 base_slice,
                 std.compress.deflate.Options { max_out: want, max_blocks: std.u64.MAX, size_hint: want },
             ) catch {
-                _ => fail .InvalidData { reason: "invalid zlib stream in KTX2 level" }
+                _ => fail .InvalidData { reason: "invalid zlib data in KTX2 level: does not inflate to the size of the texture" }
             }
+            if dec.len() != want {
+                fail .InvalidData { reason: "KTX2 level does not inflate to the size of the texture" }
+            }
+            move dec
         } else {
-            fail .Unsupported { reason: "KTX2 supercompression scheme ${h.supercompression} unsupported for plain format" }
+            fail .Unsupported { reason: "KTX2 supercompression scheme ${h.supercompression} is not supported for this format" }
         }
         if inflated.len() != want {
-            fail .InvalidData { reason: "KTX2 inflated length mismatch" }
+            fail .InvalidData { reason: "KTX2 level size does not match the texture" }
         }
         let out = Vec.filled<u8>(texels * 4u64, 255u8)
         let stride = bpc * nch
@@ -734,16 +800,31 @@ pub fn decode_ktx2_rgba<C: ImporterCodecSeam>(bytes: [u8], seam: C) -> DecodedRg
         }
         move out
     } else if h.vk_format == 0u32 {
+        let blocks = ((h.width.to_u64() + 3u64) / 4u64) * ((h.height.to_u64() + 3u64) / 4u64)
         let is_uastc = if h.color_model == KTX2_MODEL_UASTC {
+            if h.supercompression == KTX2_SCHEME_NONE {
+                if h.base_length != blocks * 16u64 {
+                    fail .InvalidData { reason: "KTX2 level size does not match the texture" }
+                }
+            } else if h.supercompression == KTX2_SCHEME_ZSTD {
+                if h.base_uncompressed != blocks * 16u64 {
+                    fail .InvalidData { reason: "KTX2 level size does not match the texture" }
+                }
+            } else {
+                fail .Unsupported { reason: "KTX2 supercompression scheme ${h.supercompression} is not valid for Basis Universal data" }
+            }
             true
         } else if h.color_model == KTX2_MODEL_ETC1S {
+            if h.supercompression != KTX2_SCHEME_BASIS_LZ {
+                fail .Unsupported { reason: "KTX2 supercompression scheme ${h.supercompression} is not valid for Basis Universal data" }
+            }
             false
         } else {
-            fail .Unsupported { reason: "unsupported KTX2 color model ${h.color_model}" }
+            fail .Unsupported { reason: "unsupported KTX2 texture: only 8-bit and 16-bit unsigned RGBA formats and Basis Universal ETC1S or UASTC are read (colour model ${h.color_model})" }
         }
         let dec = ImporterCodecSeam.transcode_basisu(seam, bytes, h.width, h.height, is_uastc)?
         if dec.pixels.len() != texels * 4u64 {
-            fail .InvalidData { reason: "BasisU transcoder returned inconsistent size" }
+            fail .InvalidData { reason: "inconsistent Basis Universal texture" }
         }
         let out = move dec.pixels
         if (!is_uastc && h.channels.len() == 2u64 && h.channels[0u64] == 3u8 && h.channels[1u64] == 4u8)
@@ -755,7 +836,7 @@ pub fn decode_ktx2_rgba<C: ImporterCodecSeam>(bytes: [u8], seam: C) -> DecodedRg
         }
         move out
     } else {
-        fail .Unsupported { reason: "unsupported KTX2 vkFormat ${h.vk_format}" }
+        fail .Unsupported { reason: "unsupported KTX2 texture: only 8-bit and 16-bit unsigned RGBA formats and Basis Universal ETC1S or UASTC are read (vkFormat ${h.vk_format})" }
     }
 
     // Unpremultiply alpha if flagged

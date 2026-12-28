@@ -32,6 +32,7 @@ NAME = "psychoengine-player"
 RECEIPT = NAME + ".json"
 NOTICES = "NATIVE-THIRD-PARTY-NOTICES.txt"
 ENTRY = "pe_player_desktop.main"
+AUTHORING_ENTRY = "pe_player_authoring.main"
 
 # Locked shipping platform matrix (Intel Mac & Linux musl dropped).
 TARGETS = {
@@ -54,6 +55,9 @@ SOURCES = (
     "packages/pe-play",
     "packages/pe-plugin",
     "packages/pe-project",
+    "packages/pe-script",
+    "packages/pe-stage",
+    "packages/pe-stock",
     "packages/pe-walk",
     "packages/render",
     "packages/sound",
@@ -173,7 +177,7 @@ def write_notices(triple, out_path):
     out_path.write_text("\n".join(parts) + "\n", encoding="utf-8")
 
 
-def native(binary, jobs=None):
+def native(binary, jobs=None, entry=ENTRY):
     env = release_env.tool_environment(os.environ)
     venom = env["VENOM_BIN"]
     require(Path(venom).is_file(), f"Venom compiler not found at VENOM_BIN={venom}")
@@ -189,7 +193,7 @@ def native(binary, jobs=None):
     cmd = [
         venom,
         "build",
-        ENTRY,
+        entry,
         "--release",
         "--fp-strict",
         "--db",
@@ -197,7 +201,7 @@ def native(binary, jobs=None):
         "-o",
         str(built),
     ]
-    print(f"==> [native] Building Venom player-desktop ({ENTRY} --release --fp-strict)...", file=sys.stderr)
+    print(f"==> [native] Building Venom player-desktop ({entry} --release --fp-strict)...", file=sys.stderr)
     subprocess.run(cmd, cwd=ROOT, check=True, stdout=sys.stderr, env=env)
     require(built.is_file(), f"Venom build did not produce {built}")
 
@@ -208,17 +212,16 @@ def native(binary, jobs=None):
 
     fresh = binary.with_name(binary.name + ".new")
     shutil.copy2(built, fresh)
+    libraries = {}
     if mac:
+        import macos_runtime
         subprocess.run(["strip", "-S", "-x", str(fresh)], check=True, stdout=sys.stderr)
-        subprocess.run(
-            ["codesign", "--force", "--sign", "-", "--identifier", binary.name, str(fresh)],
-            check=True,
-            stdout=sys.stderr,
-        )
+        libraries = macos_runtime.relocate(fresh)
         shutil.copy2(built, binary.with_name(binary.name + ".symbols"))
     built.unlink(missing_ok=True)
     os.chmod(fresh, 0o755)
     os.replace(fresh, binary)
+    return libraries
 
 
 def cross(target, binary, jobs):
@@ -263,7 +266,7 @@ def build_wasm():
     }
 
 
-def build(target, jobs=None, self_test=False):
+def build(target, jobs=None, self_test=False, game_only=False):
     require(
         target in TARGETS,
         f"Unsupported target '{target}'. Locked platform matrix: {', '.join(TARGETS)}",
@@ -279,8 +282,9 @@ def build(target, jobs=None, self_test=False):
     (out / RECEIPT).unlink(missing_ok=True)
 
     source = source_digest()
+    libraries = {}
     if target == here:
-        native(binary, jobs)
+        libraries = native(binary, jobs, entry=ENTRY)
     else:
         cross(target, binary, jobs)
 
@@ -306,11 +310,23 @@ def build(target, jobs=None, self_test=False):
             stdout=sys.stderr,
         )
 
+    authoring_binary = None
+    if target == here and not game_only:
+        authoring_dir = out / "authoring"
+        authoring_dir.mkdir(parents=True, exist_ok=True)
+        authoring_binary = authoring_dir / (NAME + (".exe" if target.startswith("windows-") else ""))
+        native(authoring_binary, jobs, entry=AUTHORING_ENTRY)
+        release_env.verify(authoring_binary)
+
     require(source_digest() == source, "The player's source changed during the build. Run it again")
     record = receipt(target, triple, binary.read_bytes(), (out / NOTICES).read_bytes(), source)
+    if libraries:
+        record["dylibs"] = libraries
     (out / RECEIPT).write_bytes((json.dumps(record, indent=2) + "\n").encode())
 
     result = dict(record, player=str(binary))
+    if authoring_binary is not None:
+        result["authoringPlayer"] = str(authoring_binary)
     if self_test and target == here:
         print("==> [native] Running --headless --self-test...", file=sys.stderr)
         subprocess.run([str(binary), "--headless", "--self-test"], cwd=ROOT, check=True, stdout=sys.stderr)
@@ -339,7 +355,7 @@ def main():
     )
     args = parser.parse_args()
     target = host() if args.target == "native" else args.target
-    print(json.dumps(build(target, args.jobs, self_test=args.self_test)))
+    print(json.dumps(build(target, args.jobs, self_test=args.self_test, game_only=args.game_only)))
 
 
 if __name__ == "__main__":

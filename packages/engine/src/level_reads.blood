@@ -130,12 +130,873 @@ fn level_issues(p: Project) -> Vec<str> {
     out
 }
 
-/// A world that comes cell by cell around the player is divided by where things stand.
-priv fn refuse_streams(map: LevelMap) -> Result<(), EngineFault> {
-    if map.config.get_view("cells") is .Some(cells) && cells.get_view("stream") is .Some(stream) && !stream.is_null() {
-        return .Err(EngineFault.new("not_ported", "this version cannot look into a world of streamed cells yet"))
+/// Whether `levels` configures a streamed cell world (`cells.stream`).
+fn is_streamed_levels(config: std.json.Value) -> bool {
+    if config.get_view("cells") is .Some(cells) {
+        if cells.get_view("stream") is .Some(stream) && !stream.is_null() { return true }
     }
-    .Ok(())
+    false
+}
+
+priv const STREAM_PAGE_EDGE: i32 = 16i32
+priv const STREAM_PAGED_THRESHOLD: u64 = 4096u64
+
+priv struct StreamedCellWorld {
+    size: u32
+    origins: pe_codec.SortedMap<world.CellCoord>
+    has_extent: bool
+    ext_min: world.CellCoord
+    ext_max: world.CellCoord
+    initial_cell: world.CellCoord
+    focus: Option<str>
+    load_radius: f64
+    release_radius: f64
+    recenter: u32
+    assign: bool
+    max_live: u32
+    loads_per_tick: u32
+    max_entities: u32
+    max_parked: u32
+    far_cells: u32
+    far_standins: u32
+    stamps: Vec<std.json.Value>
+}
+
+priv fn lv_parse_i32_3(v: std.json.Value) -> Option<world.CellCoord> {
+    let .List { items } = v else { return .None }
+    if items.len() != 3u64 { return .None }
+    let x = items[0u64].as_i64()?
+    let y = items[1u64].as_i64()?
+    let z = items[2u64].as_i64()?
+    .Some(world.CellCoord.new(x.to_i32(), y.to_i32(), z.to_i32()))
+}
+
+priv fn lv_parse_f32_3(v: std.json.Value) -> Option<[f32; 3]> {
+    let .List { items } = v else { return .None }
+    if items.len() != 3u64 { return .None }
+    let x = items[0u64].as_f64()?
+    let y = items[1u64].as_f64()?
+    let z = items[2u64].as_f64()?
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) { return .None }
+    .Some([x.to_f32(), y.to_f32(), z.to_f32()])
+}
+
+priv fn lv_floor_div_i32(a: i32, b: i32) -> i32 {
+    let q = a / b
+    let r = a % b
+    if r != 0i32 && ((r < 0i32) != (b < 0i32)) { q - 1i32 } else { q }
+}
+
+priv fn lv_cell_key(c: world.CellCoord) -> str { "c${c.x}_${c.y}_${c.z}" }
+
+priv fn lv_page_coords(c: world.CellCoord) -> (i32, i32, i32) {
+    (lv_floor_div_i32(c.x, STREAM_PAGE_EDGE), c.y, lv_floor_div_i32(c.z, STREAM_PAGE_EDGE))
+}
+
+priv fn lv_page_name(px: i32, py: i32, pz: i32) -> str { "p${px}_${py}_${pz}" }
+
+priv fn lv_parse_cell_key(name: str) -> Option<world.CellCoord> {
+    if !name.starts_with("c") { return .None }
+    let rest = name[1u64..name.len()].clone()
+    let parts = rest.split("_")
+    if parts.len() != 3u64 { return .None }
+    let x = (try std.num.parse_i64(parts[0u64])).ok()?
+    let y = (try std.num.parse_i64(parts[1u64])).ok()?
+    let z = (try std.num.parse_i64(parts[2u64])).ok()?
+    .Some(world.CellCoord.new(x.to_i32(), y.to_i32(), z.to_i32()))
+}
+
+priv fn parse_streamed_world(map: LevelMap) -> Result<StreamedCellWorld, EngineFault> {
+    let .Some(cells) = map.config.get_view("cells") else {
+        return .Err(level_fault("streamed world requires cells configuration"))
+    }
+    let size = j_opt_u64(cells, "size", 64u64)?.to_u32()
+    if world.valid_cell_size(size) is .Err(why) { return .Err(level_fault(why)) }
+
+    let origins = pe_codec.SortedMap.new<world.CellCoord>()
+    if cells.get_view("origins") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let .Some(coord) = lv_parse_i32_3(values[i]) else {
+                return .Err(level_fault("cells.origins.${keys[i]} needs [x, y, z] integer cell coordinates"))
+            }
+            let _ = origins.insert(keys[i].clone(), coord)
+        }
+    }
+    if !origins.contains(map.initial) {
+        let _ = origins.insert(map.initial.clone(), world.CellCoord.zero())
+    }
+    let initial_cell = origins.get_cloned(map.initial) ?? world.CellCoord.zero()
+
+    let stream = match cells.get_view("stream") {
+        .Some(sv) if sv.is_object() => sv.to_owned()
+        _ => empty_object()
+    }
+    let has_extent = false
+    let ext_min = world.CellCoord.zero()
+    let ext_max = world.CellCoord.zero()
+    if stream.get_view("extent") is .Some(ev) && ev.is_object() {
+        let .Some(lo_v) = ev.get_view("min") else { return .Err(level_fault("cells.stream.extent needs min and max")) }
+        let .Some(hi_v) = ev.get_view("max") else { return .Err(level_fault("cells.stream.extent needs min and max")) }
+        let .Some(lo) = lv_parse_i32_3(lo_v) else { return .Err(level_fault("cells.stream.extent.min needs [x, y, z]")) }
+        let .Some(hi) = lv_parse_i32_3(hi_v) else { return .Err(level_fault("cells.stream.extent.max needs [x, y, z]")) }
+        if lo.x > hi.x || lo.y > hi.y || lo.z > hi.z {
+            return .Err(level_fault("cells.stream.extent.min must not exceed max"))
+        }
+        has_extent = true
+        ext_min = lo
+        ext_max = hi
+    }
+
+    let cfg = world.StreamConfig.default()
+    if stream.get_view("load") is .Some(v) && !v.is_null() { cfg.load = .Some(j_opt_f64(stream, "load", size.to_f64()).to_f32()) }
+    if stream.get_view("release") is .Some(v) && !v.is_null() { cfg.release = .Some(j_opt_f64(stream, "release", size.to_f64() * 1.25).to_f32()) }
+    if stream.get_view("recenter") is .Some(v) && !v.is_null() { cfg.recenter = .Some(j_opt_u64(stream, "recenter", 1u64)?.to_u32()) }
+    cfg.assign = j_opt_bool(stream, "assign", false)
+    if stream.get_view("budget") is .Some(bv) && bv.is_object() {
+        cfg.budget.max_live = j_opt_u64(bv, "maxLive", 25u64)?.to_u32()
+        cfg.budget.loads_per_tick = j_opt_u64(bv, "loadsPerTick", 3u64)?.to_u32()
+        cfg.budget.max_entities = j_opt_u64(bv, "maxEntities", 8192u64)?.to_u32()
+        cfg.budget.max_parked = j_opt_u64(bv, "maxParked", 256u64)?.to_u32()
+    }
+    if stream.get_view("far") is .Some(fv) && fv.is_object() {
+        cfg.far.cells = j_opt_u64(fv, "cells", 24u64)?.to_u32()
+        cfg.far.standins = j_opt_u64(fv, "standins", 2048u64)?.to_u32()
+    }
+    if has_extent {
+        cfg.extent = .Some(world.StreamExtent { min: ext_min, max: ext_max })
+    }
+    if cfg.validate(size) is .Err(why) { return .Err(level_fault(why)) }
+
+    let stamps = Vec.new<std.json.Value>()
+    if stream.get_view("stamps") is .Some(.List { items }) {
+        for i in 0u64..items.len() { stamps.push(items[i].clone()) }
+    }
+
+    .Ok(StreamedCellWorld {
+        size
+        origins: move origins
+        has_extent
+        ext_min
+        ext_max
+        initial_cell
+        focus: j_opt_str(cells, "focus")
+        load_radius: cfg.load_radius(size)
+        release_radius: cfg.release_radius(size)
+        recenter: cfg.recenter_cells()
+        assign: cfg.assign
+        max_live: cfg.budget.max_live
+        loads_per_tick: cfg.budget.loads_per_tick
+        max_entities: cfg.budget.max_entities
+        max_parked: cfg.budget.max_parked
+        far_cells: cfg.far.cells
+        far_standins: cfg.far.standins
+        stamps: move stamps
+    })
+}
+
+priv fn StreamedCellWorld.total_cells(sw: StreamedCellWorld) -> u64 {
+    let ext_count: u64 = if sw.has_extent {
+        let dx = (sw.ext_max.x.to_i64() - sw.ext_min.x.to_i64() + 1i64).to_u64()
+        let dy = (sw.ext_max.y.to_i64() - sw.ext_min.y.to_i64() + 1i64).to_u64()
+        let dz = (sw.ext_max.z.to_i64() - sw.ext_min.z.to_i64() + 1i64).to_u64()
+        dx * dy * dz
+    } else {
+        0u64
+    }
+    let extra: u64 = 0u64
+    for i in 0u64..sw.origins.len() {
+        if sw.origins.val_at_view(i) is .Some(c) {
+            let in_ext = sw.has_extent
+                && c.x >= sw.ext_min.x && c.x <= sw.ext_max.x
+                && c.y >= sw.ext_min.y && c.y <= sw.ext_max.y
+                && c.z >= sw.ext_min.z && c.z <= sw.ext_max.z
+            if !in_ext { extra += 1u64 }
+        }
+    }
+    ext_count + extra
+}
+
+priv fn StreamedCellWorld.has_cell(sw: StreamedCellWorld, c: world.CellCoord) -> bool {
+    if sw.has_extent
+        && c.x >= sw.ext_min.x && c.x <= sw.ext_max.x
+        && c.y >= sw.ext_min.y && c.y <= sw.ext_max.y
+        && c.z >= sw.ext_min.z && c.z <= sw.ext_max.z
+    {
+        return true
+    }
+    for i in 0u64..sw.origins.len() {
+        if sw.origins.val_at_view(i) is .Some(oc) && oc == c { return true }
+    }
+    false
+}
+
+priv fn StreamedCellWorld.resolve_cell(sw: StreamedCellWorld, name: str) -> Option<(world.CellCoord, str, bool)> {
+    if sw.origins.get_cloned(name) is .Some(c) {
+        return .Some((c, name.clone(), true))
+    }
+    if lv_parse_cell_key(name) is .Some(c) && sw.has_cell(c) {
+        // Check if this cell also has a named alias
+        for i in 0u64..sw.origins.len() {
+            if sw.origins.val_at_view(i) is .Some(oc) && oc == c {
+                if sw.origins.key_at(i) is .Some(k) { return .Some((c, k.to_owned(), true)) }
+            }
+        }
+        return .Some((c, lv_cell_key(c), false))
+    }
+    .None
+}
+
+priv fn StreamedCellWorld.cell_name(sw: StreamedCellWorld, c: world.CellCoord) -> str {
+    for i in 0u64..sw.origins.len() {
+        if sw.origins.val_at_view(i) is .Some(oc) && oc == c {
+            if sw.origins.key_at(i) is .Some(k) { return k.to_owned() }
+        }
+    }
+    lv_cell_key(c)
+}
+
+priv fn StreamedCellWorld.nth_cell(sw: StreamedCellWorld, idx: u64) -> Option<world.CellCoord> {
+    let ext_count: u64 = if sw.has_extent {
+        let dx = (sw.ext_max.x.to_i64() - sw.ext_min.x.to_i64() + 1i64).to_u64()
+        let dy = (sw.ext_max.y.to_i64() - sw.ext_min.y.to_i64() + 1i64).to_u64()
+        let dz = (sw.ext_max.z.to_i64() - sw.ext_min.z.to_i64() + 1i64).to_u64()
+        dx * dy * dz
+    } else {
+        0u64
+    }
+    if idx < ext_count && sw.has_extent {
+        let dx = (sw.ext_max.x.to_i64() - sw.ext_min.x.to_i64() + 1i64).to_u64()
+        let dz = (sw.ext_max.z.to_i64() - sw.ext_min.z.to_i64() + 1i64).to_u64()
+        let plane = dx * dz
+        let iy = idx / plane
+        let rem = idx % plane
+        let iz = rem / dx
+        let ix = rem % dx
+        return .Some(world.CellCoord.new(
+            sw.ext_min.x + ix.to_i32(),
+            sw.ext_min.y + iy.to_i32(),
+            sw.ext_min.z + iz.to_i32(),
+        ))
+    }
+    let cur = ext_count
+    for i in 0u64..sw.origins.len() {
+        if sw.origins.val_at_view(i) is .Some(c) {
+            let in_ext = sw.has_extent
+                && c.x >= sw.ext_min.x && c.x <= sw.ext_max.x
+                && c.y >= sw.ext_min.y && c.y <= sw.ext_max.y
+                && c.z >= sw.ext_min.z && c.z <= sw.ext_max.z
+            if !in_ext {
+                if cur == idx { return .Some(world.CellCoord.new(c.x, c.y, c.z)) }
+                cur += 1u64
+            }
+        }
+    }
+    .None
+}
+
+/// Determines which streamed cell owns each non-shared entity.
+priv fn StreamedCellWorld.entity_cell(sw: StreamedCellWorld, map: LevelMap, e: EntityDoc) -> Option<world.CellCoord> {
+    let owner = map.owners.get_cloned(e.id) ?? ""
+    if owner.is_empty() { return .None }
+    if sw.assign {
+        let pos = e.transform.translation
+        let base = sw.origins.get_cloned(owner) ?? sw.initial_cell
+        if world.CellAddress.new(base, pos, sw.size) is .Ok(addr) {
+            return .Some(addr.cell)
+        }
+    }
+    if sw.origins.get_cloned(owner) is .Some(c) { return .Some(c) }
+    .Some(sw.initial_cell)
+}
+
+priv fn lv_cell_array(c: world.CellCoord) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    items.push(std.json.Value.from_i64(c.x.to_i64()))
+    items.push(std.json.Value.from_i64(c.y.to_i64()))
+    items.push(std.json.Value.from_i64(c.z.to_i64()))
+    list_value(move items)
+}
+
+@derive(Copy)
+priv struct OpeningCand {
+    cell: world.CellCoord
+    dist2: f64
+}
+
+priv fn lv_budget_obj(sw: StreamedCellWorld) -> std.json.Value {
+    let budget_obj = empty_object()
+    set_member(mut budget_obj, "maxLive", std.json.Value.from_u64(sw.max_live.to_u64()))
+    set_member(mut budget_obj, "loadsPerTick", std.json.Value.from_u64(sw.loads_per_tick.to_u64()))
+    set_member(mut budget_obj, "maxEntities", std.json.Value.from_u64(sw.max_entities.to_u64()))
+    set_member(mut budget_obj, "maxParked", std.json.Value.from_u64(sw.max_parked.to_u64()))
+    move budget_obj
+}
+
+priv fn lv_round_mm(d: f64) -> f64 {
+    std.f64.round(d * 1000.0f64) / 1000.0f64
+}
+
+/// Deterministic `origin/main` `Live::open` + `Live::view` report for `level.inspect` (`opening` / `live`).
+priv fn lv_stream_opening(sw: StreamedCellWorld, center: world.CellCoord, focus: [f32; 3]) -> std.json.Value {
+    let focus_addr = match world.CellAddress.new(center, focus, sw.size) {
+        .Ok(a) => a
+        .Err(_) => world.CellAddress { cell: center, local: [0.0f32, 0.0f32, 0.0f32] }
+    }
+    let c0 = focus_addr.cell
+    let load2 = sw.load_radius * sw.load_radius
+    let reach = std.f64.ceil(sw.load_radius / sw.size.to_f64()).to_i32() + 1i32
+    let limit = 100000.0f64 - sw.size.to_f64() * 0.5f64
+
+    let cands = Vec.new<OpeningCand>()
+    let dy_lo = -reach
+    let dy_hi = reach
+    if sw.has_extent {
+        let min_y = sw.ext_min.y
+        let max_y = sw.ext_max.y
+        for i in 0u64..sw.origins.len() {
+            if sw.origins.val_at_view(i) is .Some(oc) {
+                if oc.y < min_y { min_y = oc.y }
+                if oc.y > max_y { max_y = oc.y }
+            }
+        }
+        if c0.y + dy_lo < min_y { dy_lo = min_y - c0.y }
+        if c0.y + dy_hi > max_y { dy_hi = max_y - c0.y }
+    } else {
+        dy_lo = -1i32
+        dy_hi = 1i32
+    }
+
+    let dy = dy_lo
+    while dy <= dy_hi {
+        let dz = -reach
+        while dz <= reach {
+            let dx = -reach
+            while dx <= reach {
+                let cand = world.CellCoord.new(c0.x + dx, c0.y + dy, c0.z + dz)
+                if sw.has_cell(cand) {
+                    let d2 = world.stream_gap2(focus_addr, cand, sw.size)
+                    let off = world.stream_offset(cand, center, sw.size)
+                    let in_range = std.f64.abs(off[0u64]) <= limit
+                        && std.f64.abs(off[1u64]) <= limit
+                        && std.f64.abs(off[2u64]) <= limit
+                    if d2 <= load2 && in_range {
+                        cands.push(OpeningCand { cell: cand, dist2: d2 })
+                    }
+                }
+                dx += 1i32
+            }
+            dz += 1i32
+        }
+        dy += 1i32
+    }
+
+    // Insertion sort nearest first, tie-break by CellCoord order (matches `origin/main` `rule()`).
+    for i in 1u64..cands.len() {
+        let key = cands[i]
+        let j = i
+        while j > 0u64 {
+            let prev = cands[j - 1u64]
+            let before = key.dist2 < prev.dist2 || (key.dist2 == prev.dist2 && world.cell_cmp(key.cell, prev.cell) == .Less)
+            if !before { break }
+            cands[j] = prev
+            j -= 1u64
+        }
+        cands[j] = key
+    }
+
+    let keep_n = std.num.min(sw.max_live.to_u64(), cands.len())
+    let kept = Vec.with_capacity<OpeningCand>(keep_n)
+    for i in 0u64..keep_n { kept.push(cands[i]) }
+    // Sort live cells by CellCoord (matches `Live::open`).
+    for i in 1u64..kept.len() {
+        let key = kept[i]
+        let j = i
+        while j > 0u64 {
+            let prev = kept[j - 1u64]
+            if world.cell_cmp(key.cell, prev.cell) != .Less { break }
+            kept[j] = prev
+            j -= 1u64
+        }
+        kept[j] = key
+    }
+
+    let live = Vec.with_capacity<std.json.Value>(kept.len())
+    for i in 0u64..kept.len() {
+        let item = kept[i]
+        let d = std.f64.sqrt(item.dist2)
+        let why = if d <= sw.load_radius { "near" } else { "retained" }
+        let row = empty_object()
+        set_member(mut row, "cell", lv_cell_array(item.cell))
+        set_member(mut row, "name", text_value(sw.cell_name(item.cell)))
+        set_member(mut row, "since", std.json.Value.from_u64(0u64))
+        set_member(mut row, "distance", std.json.Value.from_f64(lv_round_mm(d)))
+        set_member(mut row, "reason", text_value(why))
+        live.push(move row)
+    }
+
+    let pending = Vec.new<std.json.Value>()
+    for i in keep_n..cands.len() {
+        let row = empty_object()
+        set_member(mut row, "cell", lv_cell_array(cands[i].cell))
+        set_member(mut row, "reason", text_value("maxLive"))
+        pending.push(move row)
+    }
+
+    let out = empty_object()
+    set_member(mut out, "origin", lv_cell_array(center))
+    set_member(mut out, "focus", text_value(sw.cell_name(c0)))
+    set_member(mut out, "size", std.json.Value.from_u64(sw.size.to_u64()))
+    set_member(mut out, "live", list_value(move live))
+    set_member(mut out, "pending", list_value(move pending))
+    set_member(mut out, "released", list_value(Vec.new<std.json.Value>()))
+    set_member(mut out, "parked", list_value(Vec.new<std.json.Value>()))
+    set_member(mut out, "absent", list_value(Vec.new<std.json.Value>()))
+    set_member(mut out, "visitors", list_value(Vec.new<std.json.Value>()))
+    set_member(mut out, "rebases", std.json.Value.from_u64(0u64))
+    set_member(mut out, "changes", std.json.Value.from_u64(0u64))
+    set_member(mut out, "last", std.json.Value.Null)
+    set_member(mut out, "load", std.json.Value.from_f64(sw.load_radius))
+    set_member(mut out, "release", std.json.Value.from_f64(sw.release_radius))
+    set_member(mut out, "recenter", std.json.Value.from_u64(sw.recenter.to_u64()))
+    set_member(mut out, "budget", lv_budget_obj(sw))
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Stamped Entities (`origin/main:crates/world/src/levels/stream/stamp.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn lv_mix_u32(x_in: u32) -> u32 {
+    let x = x_in ^ (x_in >> 16u32)
+    x = x.wrapping_mul(0x7feb352du32)
+    x = x ^ (x >> 15u32)
+    x = x.wrapping_mul(0x846ca68bu32)
+    x ^ (x >> 16u32)
+}
+
+priv fn lv_rotl_u32(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32u32 - n))
+}
+
+priv fn lv_stamp_cell_key(c: world.CellCoord) -> u32 {
+    let z = lv_rotl_u32(lv_mix_u32(c.z.to_u32()), 11u32)
+    let y = lv_rotl_u32(lv_mix_u32(c.y.to_u32() ^ z), 7u32)
+    lv_mix_u32(c.x.to_u32() ^ y)
+}
+
+priv fn lv_stamp_unit(h: u32) -> f32 {
+    (h >> 8u32).to_f32() / 16777216.0f32
+}
+
+priv fn lv_stamp_salt(id: str) -> u32 {
+    let b: [u8] = id
+    let a: u32 = 0x811c9dc5u32
+    for i in 0u64..b.len() {
+        a = (a ^ b[i].to_u32()).wrapping_mul(0x01000193u32)
+    }
+    a
+}
+
+priv fn lv_prefab_components(prefab_json: str) -> pe_codec.SortedMap<str> {
+    let out = pe_codec.SortedMap.new<str>()
+    let v = object_value(prefab_json)
+    let comps = match v.get_view("tree") {
+        .Some(tv) => match tv.get_view("components") { .Some(cv) if cv.is_object() => cv.to_owned(), _ => empty_object() }
+        .None => match v.get_view("components") { .Some(cv) if cv.is_object() => cv.to_owned(), _ => move v }
+    }
+    if comps is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let _ = out.insert(keys[i].clone(), std.json.encode<std.json.Value>(values[i]))
+        }
+    }
+    out
+}
+
+/// Deterministically expands all configured `cells.stream.stamps` for `cell` into `EntityDoc` rows.
+priv fn lv_stamped_entities_for_cell(p: Project, sw: StreamedCellWorld, cell: world.CellCoord) -> Vec<EntityDoc> {
+    let out = Vec.new<EntityDoc>()
+    if sw.stamps.is_empty() { return move out }
+    let cname = lv_cell_key(cell)
+    for si in 0u64..sw.stamps.len() {
+        let st = sw.stamps[si]
+        let skip_init = j_opt_bool(st, "skipInitial", false)
+        if skip_init && cell == sw.initial_cell { continue }
+        if st.get_view("cells") is .Some(cv) && cv.is_object() {
+            if cv.get_view("min") is .Some(lo_v) && cv.get_view("max") is .Some(hi_v) {
+                if lv_parse_i32_3(lo_v) is .Some(lo) && lv_parse_i32_3(hi_v) is .Some(hi) {
+                    if cell.x < lo.x || cell.x > hi.x || cell.y < lo.y || cell.y > hi.y || cell.z < lo.z || cell.z > hi.z {
+                        continue
+                    }
+                }
+            }
+        }
+        let sid = j_opt_str(st, "id") ?? ""
+        let prefab_name = j_opt_str(st, "prefab") ?? ""
+        if sid.is_empty() || prefab_name.is_empty() { continue }
+        let .Some(prefab_json) = p.scene.prefabs.get_cloned(prefab_name) else { continue }
+        let count = match st.get_view("count") { .Some(cv) => cv.as_u64() ?? 0u64, .None => 0u64 }
+        if count == 0u64 { continue }
+        let chance = j_opt_f64(st, "chance", 1.0f64).to_f32()
+        let seed = match st.get_view("seed") { .Some(sv) => (sv.as_u64() ?? 0u64).to_u32(), .None => 0u32 }
+        let margin = j_opt_f64(st, "margin", 0.0f64).to_f32()
+        let spacing = j_opt_f64(st, "spacing", 0.0f64).to_f32()
+        let yaw_on = j_opt_bool(st, "yaw", false)
+        let tags = match texts_of(st, "tags") { .Ok(ts) => move ts, .Err(_) => Vec.new<str>() }
+
+        let salt = lv_stamp_salt(sid)
+        let h = lv_mix_u32(lv_stamp_cell_key(cell) ^ lv_mix_u32(seed) ^ salt)
+        if chance < 1.0f32 {
+            h = lv_mix_u32(h.wrapping_add(0x9e3779b9u32))
+            if lv_stamp_unit(h) >= chance { continue }
+        }
+        let half = sw.size.to_f32() * 0.5f32 - margin
+        let spacing2 = spacing * spacing
+        let placed_x = Vec.new<f32>()
+        let placed_z = Vec.new<f32>()
+        let comps_base = lv_prefab_components(prefab_json)
+
+        for k in 0u64..count {
+            let found = false
+            let px = 0.0f32
+            let pz = 0.0f32
+            for _ in 0u64..6u64 {
+                h = lv_mix_u32(h.wrapping_add(0x9e3779b9u32))
+                let x = (lv_stamp_unit(h) * 2.0f32 - 1.0f32) * half
+                h = lv_mix_u32(h.wrapping_add(0x9e3779b9u32))
+                let z = (lv_stamp_unit(h) * 2.0f32 - 1.0f32) * half
+                let clear = true
+                for pi in 0u64..placed_x.len() {
+                    let dx = placed_x[pi] - x
+                    let dz = placed_z[pi] - z
+                    if dx * dx + dz * dz < spacing2 { clear = false; break }
+                }
+                if clear {
+                    px = x
+                    pz = z
+                    found = true
+                    break
+                }
+            }
+            if yaw_on { h = lv_mix_u32(h.wrapping_add(0x9e3779b9u32)) }
+            h = lv_mix_u32(h.wrapping_add(0x9e3779b9u32))
+            if !found { continue }
+            placed_x.push(px)
+            placed_z.push(pz)
+            let eid = "${sid}.${cname}.${k}"
+            let ent = EntityDoc.new(eid, prefab_name)
+            for ti in 0u64..tags.len() { ent.tags.push(tags[ti].clone()) }
+            ent.components = comps_base.clone_map()
+            ent.transform.translation = [px, 0.0f32, pz]
+            out.push(move ent)
+        }
+    }
+    move out
+}
+
+priv fn lv_is_stamped_id(id: str) -> bool {
+    if id.contains("~") { return true }
+    let base = match split_once_byte(id, 45u8) {
+        .Some(_) => if id.contains("--") { id.split("--")[0u64].clone() } else { id.clone() }
+        .None => id.clone()
+    }
+    let parts = base.split(".")
+    if parts.len() != 3u64 { return false }
+    if lv_parse_cell_key(parts[1u64]) is .None { return false }
+    let parsed: Option<u64> = try std.num.parse_u64(parts[2u64])
+    parsed is .Some(_)
+}
+
+priv fn lv_trace_segment_cells(size: u32, origin: world.CellCoord, seg: std.json.Value) -> Result<(f32, Vec<world.CellCoord>), EngineFault> {
+    let .Some(fv) = seg.get_view("from") else { return .Err(level_fault("segment needs from:[x,y,z] and to:[x,y,z]")) }
+    let .Some(tv) = seg.get_view("to") else { return .Err(level_fault("segment needs from:[x,y,z] and to:[x,y,z]")) }
+    let .Some(from) = lv_parse_f32_3(fv) else { return .Err(level_fault("segment.from needs [x, y, z]")) }
+    let .Some(to) = lv_parse_f32_3(tv) else { return .Err(level_fault("segment.to needs [x, y, z]")) }
+    let dx = to[0u64] - from[0u64]
+    let dy = to[1u64] - from[1u64]
+    let dz = to[2u64] - from[2u64]
+    let length = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    let step_m = pe_math.f32_max(size.to_f32() * 0.25f32, 1.0f32)
+    let steps = std.num.min(std.num.max(std.f32.ceil(length / step_m).to_u64(), 1u64), 4096u64)
+    let visited = Vec.new<world.CellCoord>()
+    for s in 0u64..(steps + 1u64) {
+        let t = s.to_f32() / steps.to_f32()
+        let pt: [f32; 3] = [from[0u64] + dx * t, from[1u64] + dy * t, from[2u64] + dz * t]
+        if world.CellAddress.new(origin, pt, size) is .Ok(addr) {
+            let seen = false
+            for k in 0u64..visited.len() { if visited[k] == addr.cell { seen = true; break } }
+            if !seen { visited.push(addr.cell) }
+        }
+    }
+    .Ok((length, move visited))
+}
+
+priv fn lv_trace_segment(sw: StreamedCellWorld, size: u32, origin: world.CellCoord, seg: std.json.Value) -> Result<std.json.Value, EngineFault> {
+    let (length, visited) = lv_trace_segment_cells(size, origin, seg)?
+    let cells_json = Vec.with_capacity<std.json.Value>(visited.len())
+    for k in 0u64..visited.len() {
+        let row = empty_object()
+        set_member(mut row, "cell", lv_cell_array(visited[k]))
+        set_member(mut row, "name", text_value(sw.cell_name(visited[k])))
+        cells_json.push(move row)
+    }
+    let out = empty_object()
+    set_member(mut out, "length", std.json.Value.from_f64(length.to_f64()))
+    set_member(mut out, "cells", list_value(move cells_json))
+    .Ok(move out)
+}
+
+priv fn lv_trace_segment_plain(size: u32, origin: world.CellCoord, seg: std.json.Value) -> Result<std.json.Value, EngineFault> {
+    let (length, visited) = lv_trace_segment_cells(size, origin, seg)?
+    let cells_json = Vec.with_capacity<std.json.Value>(visited.len())
+    for k in 0u64..visited.len() {
+        let row = empty_object()
+        set_member(mut row, "cell", lv_cell_array(visited[k]))
+        set_member(mut row, "name", text_value(lv_cell_key(visited[k])))
+        cells_json.push(move row)
+    }
+    let out = empty_object()
+    set_member(mut out, "length", std.json.Value.from_f64(length.to_f64()))
+    set_member(mut out, "cells", list_value(move cells_json))
+    .Ok(move out)
+}
+
+priv fn inspect_streamed_levels(p: Project, map: LevelMap, revision: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let sw = parse_streamed_world(map)?
+    let total = sw.total_cells()
+    let paged = total > STREAM_PAGED_THRESHOLD
+
+    if j_opt_str(args, "id") is .Some(name) {
+        let .Some((cell, resolved_name, is_named)) = sw.resolve_cell(name) else {
+            return .Err(EngineFault.new("not_found", "unknown cell '${name}'"))
+        }
+        let ent_count = 0u64
+        let root_count = 0u64
+        let actor_count = 0u64
+        let visual_count = 0u64
+        let model_count = 0u64
+        let active = p.clone_project()
+        active.scene.entities.retain(|e: EntityDoc| -> bool {
+            match sw.entity_cell(map, e) { .Some(ec) => ec == cell, .None => false }
+        })
+        let stamped = lv_stamped_entities_for_cell(p, sw, cell)
+        for si in 0u64..stamped.len() { active.scene.entities.push(stamped[si].clone_doc()) }
+        for i in 0u64..active.scene.entities.len() {
+            let e = active.scene.entities[i]
+            ent_count += 1u64
+            if e.parent is .None { root_count += 1u64 }
+            if e.components.contains("Driver") || e.components.contains("Body") { actor_count += 1u64 }
+            if e.components.get_view("Visual") is .Some(vtxt) {
+                visual_count += 1u64
+                if j_opt_str(object_value(vtxt), "asset") is .Some(_) { model_count += 1u64 }
+            }
+        }
+        let assets = Vec.new<str>()
+        let ids = p.assets.keys_cloned()
+        for i in 0u64..ids.len() { if !asset_users(active, ids[i]).is_empty() { assets.push(ids[i].clone()) } }
+        let (px, py, pz) = lv_page_coords(cell)
+        let pname = lv_page_name(px, py, pz)
+        let pkg = if paged { "stream/bundles/${pname}.json" } else { "stream/cells/${lv_cell_key(cell)}.json" }
+        let out = empty_object()
+        set_member(mut out, "revision", text_value(revision))
+        set_member(mut out, "enabled", std.json.Value.Bool { value: true })
+        set_member(mut out, "stream", std.json.Value.Bool { value: true })
+        set_member(mut out, "id", text_value(resolved_name))
+        set_member(mut out, "cell", lv_cell_array(cell))
+        set_member(mut out, "named", std.json.Value.Bool { value: is_named })
+        set_member(mut out, "entities", std.json.Value.from_u64(ent_count))
+        set_member(mut out, "roots", std.json.Value.from_u64(root_count))
+        set_member(mut out, "actors", std.json.Value.from_u64(actor_count))
+        set_member(mut out, "visuals", std.json.Value.from_u64(visual_count))
+        set_member(mut out, "models", std.json.Value.from_u64(model_count))
+        set_member(mut out, "assets", texts_value(assets.view_of()))
+        set_member(mut out, "package", text_value(pkg))
+        set_member(mut out, "manifest", text_value("stream/manifests/${pname}.json"))
+        set_member(mut out, "page", text_value(pname))
+        if args.get_view("at") is .Some(at_v) && !at_v.is_null() {
+            let .Some(at) = lv_parse_f32_3(at_v) else { return .Err(level_fault("expected at:[x,y,z] in this cell's frame")) }
+            set_member(mut out, "live", lv_stream_opening(sw, cell, at))
+        }
+        if args.get_view("segment") is .Some(seg_v) && !seg_v.is_null() {
+            set_member(mut out, "segment", lv_trace_segment(sw, sw.size, cell, seg_v)?)
+        }
+        return .Ok(std.json.encode<std.json.Value>(out))
+    }
+
+    let start: u64 = match j_opt_str(args, "cursor") {
+        .Some(cur) => {
+            let .Some((rev_part, idx_part)) = rsplit_once_byte(cur, 58u8) else {
+                return .Err(EngineFault.new("cursor_expired", "invalid stream catalog cursor"))
+            }
+            if rev_part != revision { return .Err(EngineFault.new("cursor_expired", "cursor_expired")) }
+            std.num.parse_u64(idx_part) catch { _ => return .Err(EngineFault.new("cursor_expired", "invalid cursor offset")) }
+        }
+        .None => 0u64
+    }
+    let lim_raw = j_opt_u64(args, "limit", 25u64)?
+    let limit = if lim_raw == 0u64 { 1u64 } else if lim_raw > 250u64 { 250u64 } else { lim_raw }
+    let end = std.num.min(total, start + limit)
+    let cat_rows = Vec.new<std.json.Value>()
+    let idx = start
+    while idx < end {
+        if sw.nth_cell(idx) is .Some(cell) {
+            let ec = 0u64
+            let ac = 0u64
+            for ei in 0u64..p.scene.entities.len() {
+                let e = p.scene.entities[ei]
+                if sw.entity_cell(map, e) == .Some(cell) {
+                    ec += 1u64
+                    if e.components.contains("Driver") || e.components.contains("Body") { ac += 1u64 }
+                }
+            }
+            let stamped = lv_stamped_entities_for_cell(p, sw, cell)
+            for si in 0u64..stamped.len() {
+                ec += 1u64
+                if stamped[si].components.contains("Driver") || stamped[si].components.contains("Body") { ac += 1u64 }
+            }
+            let row = empty_object()
+            set_member(mut row, "name", text_value(sw.cell_name(cell)))
+            set_member(mut row, "cell", lv_cell_array(cell))
+            set_member(mut row, "entities", std.json.Value.from_u64(ec))
+            set_member(mut row, "actors", std.json.Value.from_u64(ac))
+            cat_rows.push(move row)
+        }
+        idx += 1u64
+    }
+
+    let focus_pt: [f32; 3] = match sw.focus {
+        .Some(fid) => match p.find_entity_index(fid) { .Some(at) => p.scene.entities[at].transform.translation, .None => [0.0f32, 0.0f32, 0.0f32] }
+        .None => [0.0f32, 0.0f32, 0.0f32]
+    }
+    let catalog = empty_object()
+    set_member(mut catalog, "rows", list_value(move cat_rows))
+    set_member(mut catalog, "total", std.json.Value.from_u64(total))
+    set_member(mut catalog, "truncated", std.json.Value.Bool { value: end < total })
+    set_member(mut catalog, "cursor", if end < total { text_value("${revision}:${end}") } else { std.json.Value.Null })
+
+    let budget_obj = empty_object()
+    set_member(mut budget_obj, "maxLive", std.json.Value.from_u64(sw.max_live.to_u64()))
+    set_member(mut budget_obj, "loadsPerTick", std.json.Value.from_u64(sw.loads_per_tick.to_u64()))
+    set_member(mut budget_obj, "maxEntities", std.json.Value.from_u64(sw.max_entities.to_u64()))
+    set_member(mut budget_obj, "maxParked", std.json.Value.from_u64(sw.max_parked.to_u64()))
+    let far_obj = empty_object()
+    set_member(mut far_obj, "cells", std.json.Value.from_u64(sw.far_cells.to_u64()))
+    set_member(mut far_obj, "standins", std.json.Value.from_u64(sw.far_standins.to_u64()))
+
+    let out = empty_object()
+    set_member(mut out, "revision", text_value(revision))
+    set_member(mut out, "enabled", std.json.Value.Bool { value: true })
+    set_member(mut out, "stream", std.json.Value.Bool { value: true })
+    set_member(mut out, "initial", text_value(map.initial))
+    set_member(mut out, "version", std.json.Value.from_u64(1u64))
+    set_member(mut out, "size", std.json.Value.from_u64(sw.size.to_u64()))
+    if sw.has_extent {
+        let ext = empty_object()
+        set_member(mut ext, "min", lv_cell_array(sw.ext_min))
+        set_member(mut ext, "max", lv_cell_array(sw.ext_max))
+        set_member(mut out, "extent", move ext)
+    } else {
+        set_member(mut out, "extent", std.json.Value.Null)
+    }
+    set_member(mut out, "cells", std.json.Value.from_u64(total))
+    set_member(mut out, "named", std.json.Value.from_u64(sw.origins.len()))
+    for part in ["shared", "references"] { set_member(mut out, part, texts_value(texts_of(map.config, part)?.view_of())) }
+    set_member(mut out, "manifestMode", text_value(if paged { "paged" } else { "inline" }))
+    set_member(mut out, "load", std.json.Value.from_f64(sw.load_radius))
+    set_member(mut out, "release", std.json.Value.from_f64(sw.release_radius))
+    set_member(mut out, "recenter", std.json.Value.from_u64(sw.recenter.to_u64()))
+    set_member(mut out, "budget", move budget_obj)
+    set_member(mut out, "far", move far_obj)
+    set_member(mut out, "opening", lv_stream_opening(sw, sw.initial_cell, focus_pt))
+    set_member(mut out, "catalog", move catalog)
+    if args.get_view("segment") is .Some(seg_v) && !seg_v.is_null() {
+        set_member(mut out, "segment", lv_trace_segment(sw, sw.size, sw.initial_cell, seg_v)?)
+    }
+    set_member(mut out, "stamps", list_value(move sw.stamps))
+    if j_opt_bool(args, "source", false) { set_member(mut out, "source", map.config.clone()) }
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+priv fn list_streamed_members(p: Project, map: LevelMap, revision: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let sw = parse_streamed_world(map)?
+    let name = j_req_str(args, "id")?
+    let .Some((cell, resolved_name, _)) = sw.resolve_cell(name) else {
+        return .Err(EngineFault.new("not_found", "unknown cell '${name}'"))
+    }
+    // Match `origin/main:crates/engine/src/levels/stream.rs`: list cell-owned authored entities
+    // plus deterministically stamped entities for `cell` (excluding shared roots).
+    let cell_entities = Vec.new<EntityDoc>()
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        if sw.entity_cell(map, e) == .Some(cell) {
+            cell_entities.push(e.clone_doc())
+        }
+    }
+    let stamped = lv_stamped_entities_for_cell(p, sw, cell)
+    for si in 0u64..stamped.len() { cell_entities.push(stamped[si].clone_doc()) }
+
+    let rows = Vec.new<str>()
+    for i in 0u64..cell_entities.len() {
+        let e = cell_entities[i]
+        let has = e.components
+        let row = empty_object()
+        set_member(mut row, "id", text_value(e.id))
+        set_member(mut row, "name", text_value(e.name))
+        set_member(mut row, "parent", match e.parent { .Some(above) => text_value(above), .None => std.json.Value.Null })
+        set_member(mut row, "tags", texts_value(e.tags.view_of()))
+        set_member(mut row, "owner", text_value(resolved_name))
+        set_member(mut row, "shared", std.json.Value.Bool { value: false })
+        set_member(mut row, "stamped", std.json.Value.Bool { value: lv_is_stamped_id(e.id) })
+        set_member(mut row, "actor", std.json.Value.Bool { value: has.contains("Driver") || has.contains("Body") })
+        let body: Option<str> = match has.get_view("Body") { .Some(text) => .Some(j_opt_str(parse_json_obj(text)?, "kind") ?? "dynamic"), .None => .None }
+        set_member(mut row, "body", match body { .Some(kind) => text_value(kind), .None => std.json.Value.Null })
+        set_member(mut row, "visual", std.json.Value.Bool { value: has.contains("Prop") || has.contains("Visual") })
+        rows.push(std.json.encode<std.json.Value>(row))
+    }
+    let page = paginate_rows(rows.view_of(), "${revision}:level:${resolved_name}", j_opt_str(args, "cursor"), j_opt_u64(args, "limit", 25u64)?)?
+    let out = parse_json_obj(page.to_json())?
+    set_member(mut out, "revision", text_value(revision))
+    set_member(mut out, "id", text_value(resolved_name))
+    set_member(mut out, "cell", lv_cell_array(cell))
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+/// Scopes `p` to a single named level (filtering entities and applying level terrain/environment).
+fn scope_project_for_level(p: Project, level_opt: Option<str>) -> Result<Project, EngineFault> {
+    let .Some(level) = level_opt else { return .Ok(p.clone_project()) }
+    let .Some(map) = levels_of(p)? else {
+        return .Err(level_fault("this game has no levels"))
+    }
+    let own = map.definition(level)?
+    let active = p.clone_project()
+    active.scene.entities.retain(|e: EntityDoc| -> bool { map.has(e.id, level) })
+    let game = file_value(active.files, "game.json")?
+    if own.get_view("terrain") is .Some(t) && !t.is_null() {
+        set_member(mut game, "terrain", t.to_owned())
+    }
+    if own.get_view("environment") is .Some(env) && env.is_object() {
+        set_member(mut game, "environment", env.to_owned())
+        active.game.sky_asset = match env.get_view("sky") { .Some(sky) => j_opt_str(sky, "asset"), .None => .None }
+    }
+    if take_member(mut game, "play") is .Some(play_v) {
+        if play_v.is_object() {
+            let _ = drop_member(mut play_v, "levels")
+        }
+        set_member(mut game, "play", move play_v)
+    }
+    // Rewrite scoped scene and game in active.files so ProjectFiles consumers see the single level
+    let scene_path_str = scene_path(active.game.scene)
+    if file_value(active.files, scene_path_str) is .Ok(scene_v) {
+        if scene_v.get_view("entities") is .Some(.List { items }) {
+            let kept = Vec.new<std.json.Value>()
+            for i in 0u64..items.len() {
+                if map.has(id_of(items[i]), level) { kept.push(items[i].clone()) }
+            }
+            set_member(mut scene_v, "entities", list_value(move kept))
+            let _ = active.files.set_json(scene_path_str, scene_v)
+        }
+    }
+    let _ = active.files.set_json("game.json", game)
+    .Ok(move active)
 }
 
 /// `level.inspect`
@@ -149,16 +1010,34 @@ fn inspect_levels(p: Project, revision: str, args: std.json.Value) -> Result<str
         set_member(mut out, "scenes", list_value(Vec.new<std.json.Value>()))
         return .Ok(std.json.encode<std.json.Value>(out))
     }
-    refuse_streams(map)?
-    if args.get_view("segment") is .Some(way) && !way.is_null() {
-        return .Err(EngineFault.new("not_ported", "this version cannot follow a segment through the cells yet"))
+    if is_streamed_levels(map.config) {
+        return inspect_streamed_levels(p, map, revision, args)
+    }
+    let seg_opt: Option<std.json.Value> = match args.get_view("segment") {
+        .Some(v) if !v.is_null() => .Some(v.to_owned())
+        _ => .None
+    }
+    let grid_size = match map.config.get_view("cells") {
+        .Some(c) => j_opt_u64(c, "size", 64u64)?.to_u32()
+        .None => 64u32
     }
     let names = match map.config.get_view("scenes") { .Some(scenes) => member_names(scenes), .None => Vec.new<str>() }
     pe_codec.sort_strings(mut names)
     let rows = Vec.new<std.json.Value>()
     for i in 0u64..names.len() {
         if only is .Some(name) && name != names[i] { continue }
-        rows.push(map.level_row(p, names[i])?)
+        let row = map.level_row(p, names[i])?
+        if seg_opt is .Some(seg) {
+            let origin = match map.config.get_view("cells") {
+                .Some(c) => match c.get_view("origins") {
+                    .Some(o) => match o.get_view(names[i]) { .Some(ov) => lv_parse_i32_3(ov) ?? world.CellCoord.zero(), .None => world.CellCoord.zero() }
+                    .None => world.CellCoord.zero()
+                }
+                .None => world.CellCoord.zero()
+            }
+            set_member(mut row, "segment", lv_trace_segment_plain(grid_size, origin, seg)?)
+        }
+        rows.push(move row)
     }
     if only is .Some(name) && rows.is_empty() { return .Err(EngineFault.new("not_found", "there is no level '${name}'")) }
     set_member(mut out, "enabled", std.json.Value.Bool { value: true })
@@ -251,7 +1130,6 @@ fn asked_level(p: Project, args: std.json.Value) -> Result<Option<(LevelMap, str
         if told is .Some(_) { return .Err(level_fault("this game has no levels")) }
         return .Ok(.None)
     }
-    refuse_streams(map)?
     let level = told ?? map.initial.clone()
     let _ = map.definition(level)?
     .Ok(.Some((move map, move level)))
@@ -260,7 +1138,9 @@ fn asked_level(p: Project, args: std.json.Value) -> Result<Option<(LevelMap, str
 /// `level.members`: the entities of one level, page by page.
 fn list_members(p: Project, revision: str, args: std.json.Value) -> Result<str, EngineFault> {
     let .Some(map) = levels_of(p)? else { return .Err(level_fault("this game has no levels")) }
-    refuse_streams(map)?
+    if is_streamed_levels(map.config) {
+        return list_streamed_members(p, map, revision, args)
+    }
     let level = j_req_str(args, "id")?
     let _ = map.definition(level)?
     let rows = Vec.new<str>()

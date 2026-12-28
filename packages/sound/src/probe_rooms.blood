@@ -1,0 +1,164 @@
+/// Entity-tied zones follow the visible committed pose. The tracker is outside the
+/// simulation and can jump without altering saves or game receipts.
+namespace sound
+
+pub struct RoomTracker {
+    zones: Vec<BankZone>
+    poses: Vec<BankRoomPose> = []
+    previous_tick: Option<u32> = .None
+    visit: Option<u32> = .None
+    pub shifted: bool = false
+}
+
+pub fn RoomTracker.new(zones: [BankZone]) -> Option<RoomTracker> {
+    let tied = Vec.new<BankZone>()
+    for i in 0u64..zones.len() {
+        if zones[i].entity is .Some(_) { tied.push(zones[i].clone_zone()) }
+    }
+    if tied.is_empty() { return .None }
+    .Some(RoomTracker { zones: move tied })
+}
+
+fn acoustic_shift(game: world.Arcade) -> Bv3 {
+    if game.runtime.levels is .Some(level) {
+        let shift = level.frame_shift
+        return bv3(shift[0u64].to_f32(), shift[1u64].to_f32(), shift[2u64].to_f32())
+    }
+    bv3_zero()
+}
+
+priv fn room_visit(game: world.Arcade) -> Option<u32> {
+    if game.runtime.levels is .Some(level) { .Some(level.transitions) } else { .None }
+}
+
+priv fn room_actor(game: world.Arcade, id: str) -> Option<([f32;3], [f32;4])> {
+    let .Some(p) = game.poses.get_view(id) else { return .None }
+    if !p.visible { return .None }
+    if game.physics.pose(id) is .Some(b) && !b.enabled { return .None }
+    if game.sdk_on {
+        let .Some(index) = game.sdk.find_actor(id) else { return .None }
+        if !game.sdk.actors[index].active { return .None }
+    }
+    .Some((p.at.translation, p.at.rotation))
+}
+
+pub fn RoomTracker.resume(mut r: RoomTracker, game: world.Arcade, tick: u32, rooms: [BankRoomPose]) {
+    r.poses.clear()
+    for i in 0u64..r.zones.len() {
+        for j in 0u64..rooms.len() {
+            if rooms[j].zone == r.zones[i].id {
+                let old = rooms[j]
+                r.poses.push(BankRoomPose { zone: old.zone.clone(), at: old.at, rotation: old.rotation, velocity: old.velocity, level: old.level })
+                break
+            }
+        }
+    }
+    r.previous_tick = .Some(tick)
+    r.visit = room_visit(game)
+    r.shifted = false
+}
+
+pub fn RoomTracker.tick(mut r: RoomTracker, game: world.Arcade, tick: u32) {
+    let shift = acoustic_shift(game)
+    let visit = room_visit(game)
+    let passed: Option<u32> = if r.previous_tick is .Some(at) && at <= tick { .Some(tick - at) } else { .None }
+    let step = if passed is .Some(n) { n.to_f32() / 15.0f32 } else { 1.0f32 }
+    let cut = passed is .None || visit != r.visit
+    let poses = Vec.with_capacity<BankRoomPose>(r.zones.len())
+    let j = 0u64
+    for i in 0u64..r.zones.len() {
+        let zone = r.zones[i].id
+        let .Some(entity) = r.zones[i].entity else { continue }
+        let exists = j < r.poses.len() && r.poses[j].zone == zone
+        let level = if exists { r.poses[j].level } else { 0.0f32 }
+        if room_actor(game, entity) is .Some((location, rotation)) {
+            let at = bv3_arr(location).sub(shift)
+            let vel = bv3_zero()
+            if exists && passed is .Some(n) {
+                if n == 0u32 {
+                    vel = bv3_arr(r.poses[j].velocity)
+                } else if !cut {
+                    vel = at.sub(bv3_arr(r.poses[j].at)).mul(60.0f32 / n.to_f32())
+                }
+            }
+            poses.push(BankRoomPose {
+                zone: zone.clone(), at: at.to_arr(), rotation
+                velocity: if vel.length() < 120.0f32 { vel.to_arr() } else { [0.0f32; 3] }
+                level: std.f32.min(1.0f32, level + step)
+            })
+        } else if exists && !cut && level > step {
+            poses.push(BankRoomPose {
+                zone: zone.clone(), at: r.poses[j].at, rotation: r.poses[j].rotation
+                velocity: [0.0f32; 3], level: level - step
+            })
+        }
+        if exists { j += 1u64 }
+    }
+    r.poses = move poses
+    r.shifted = passed is .Some(_) && cut
+    r.previous_tick = .Some(tick)
+    r.visit = visit
+}
+
+pub fn RoomTracker.rooms(r: RoomTracker) -> [BankRoomPose] { r.poses.view_of() }
+
+pub fn RoomTracker.strongest(r: RoomTracker, eye: Bv3) -> Option<(str, f32)> {
+    let places = BankPlaces.new(r.zones.view_of())
+    places.set(r.zones.view_of(), r.poses.view_of(), 0u64)
+    let best: Option<(str, f32)> = .None
+    let amount = 0.0f32
+    for i in 0u64..r.zones.len() {
+        let z = r.zones[i]
+        if z.send <= 0.0f32 { continue }
+        let weight = places.level(i) * z.amount(places.local(i, eye).to_arr()) / z.send
+        let send = weight * z.send
+        if send > 0.0f32 && send >= amount {
+            best = .Some((z.id.clone(), send))
+            amount = send
+        }
+    }
+    move best
+}
+
+/// The stream API wraps rows in an untyped JSON value. Preserve each binary32
+/// number when the browser reads it back into a binary64 JavaScript Number.
+fn probe_numbers(mut j: world.JsonBuf, values: [f32]) {
+    j.push_byte(91u8)
+    for i in 0u64..values.len() {
+        if i != 0u64 { j.push_byte(44u8) }
+        j.push_f64(values[i].to_f64())
+    }
+    j.push_byte(93u8)
+}
+
+fn RoomTracker.write(mut j: world.JsonBuf, r: RoomTracker, eye: Bv3) {
+    j.push_raw("{\"rooms\":[")
+    for i in 0u64..r.poses.len() {
+        let p = r.poses[i]
+        if i > 0u64 { j.push_byte(44u8) }
+        j.push_raw("{\"zone\":")
+        j.push_str(p.zone)
+        j.push_raw(",\"at\":")
+        probe_numbers(mut j, p.at)
+        j.push_raw(",\"rotation\":")
+        probe_numbers(mut j, p.rotation)
+        if p.velocity != [0.0f32; 3] {
+            j.push_raw(",\"velocity\":")
+            probe_numbers(mut j, p.velocity)
+        }
+        j.push_raw(",\"level\":")
+        j.push_f64(p.level.to_f64())
+        j.push_byte(125u8)
+    }
+    j.push_raw("],\"cut\":")
+    j.push_bool(r.shifted)
+    j.push_raw(",\"room\":")
+    if r.strongest(eye) is .Some((zone, send)) {
+        j.push_raw("{\"zone\":")
+        j.push_str(zone)
+        j.push_raw(",\"send\":")
+        j.push_f64(send.to_f64())
+        j.push_byte(125u8)
+    } else { j.push_raw("null") }
+    j.push_byte(125u8)
+}

@@ -384,8 +384,91 @@ priv fn mark_left(d: GameDecal, tick: f32) -> f32 {
     if tick < end { 1.0f32 } else { 0.0f32 }
 }
 
+/// Impact marks tend to share two or three surfaces. Keep their layer
+/// numbers just for this update: material slots may change next frame
+/// (`crates/render/src/decals.rs::Slots`, `cd544c3ae`).
+pub struct DecalSurfaceSlots {
+    recent: [Option<(str, f32)>; 4]
+    next: u64
+}
+
+pub fn DecalSurfaceSlots.new() -> DecalSurfaceSlots {
+    DecalSurfaceSlots { recent: [.None, .None, .None, .None], next: 0u64 }
+}
+
+/// Resolves `id` to `(slot + 1).to_f32()` when `maps` is true, reusing hits and misses
+/// across up to 4 recent surface names in one frame (`decals.rs::Slots::find`, `cd544c3ae`).
+pub fn DecalSurfaceSlots.find(
+    mut s: DecalSurfaceSlots,
+    id: Option<str>,
+    maps: bool,
+    slot: |str| -> Option<u32>,
+    mut missing: pe_codec.SortedMap<bool>,
+) -> f32 {
+    if !maps { return 0.0f32 }
+    let .Some(name) = id else { return 0.0f32 }
+    for i in 0u64..4u64 {
+        if s.recent[i] is .Some(entry) {
+            if entry.0 == name { return entry.1 }
+        }
+    }
+    let value = match slot(name) {
+        .Some(idx) => (idx + 1u32).to_f32()
+        .None => {
+            let _ = missing.insert(name.clone(), true)
+            0.0f32
+        }
+    }
+    s.recent[s.next] = .Some((name.clone(), value))
+    s.next = (s.next + 1u64) % 4u64
+    value
+}
+
+/// Convenience wrapper returning the 0-based material layer slot (`Option<u32>`) for `DecalPaint`.
+pub fn DecalSurfaceSlots.find_slot(
+    mut s: DecalSurfaceSlots,
+    id: Option<str>,
+    maps: bool,
+    slot: |str| -> Option<u32>,
+    mut missing: pe_codec.SortedMap<bool>,
+) -> Option<u32> {
+    let v = s.find(id, maps, slot, mut missing)
+    if v > 0.0f32 { .Some((v - 1.0f32).to_u32()) } else { .None }
+}
+
+/// A serial chooses a slot, never the identity of a mark. Restores and edits can
+/// recycle it. Compare the complete local transform by bits before reusing its inverse.
+@derive(Copy)
+priv struct DecalProjection {
+    key: [u32; 10]
+    local: pe_math.Mat4
+    inverse: pe_math.Mat4
+}
+
+priv fn GameDecal.local(d: GameDecal) -> pe_math.Mat4 {
+    let turn = if d.rotation.is_finite() && d.rotation.length_squared() > 0.00000001f32 { d.rotation.normalize() } else { pe_math.Quat.identity() }
+    pe_math.Mat4.from_scale_rotation_translation(d.size.scale(0.5f32), turn, d.translation)
+}
+
+priv fn GroundDecals.project_mark(mut g: GroundDecals, d: GameDecal) -> DecalProjection {
+    let index = d.serial.to_u64() % g.projections.len()
+    let key = [0u32; 10]
+    for j in 0u64..3u64 {
+        key[j] = std.f32.to_bits(d.translation.to_array()[j])
+        key[7u64 + j] = std.f32.to_bits(d.size.to_array()[j])
+    }
+    for j in 0u64..4u64 { key[3u64 + j] = std.f32.to_bits(d.rotation.to_array()[j]) }
+    if g.projections[index] is .Some(prev) && prev.key == key { return prev }
+    let local = d.local()
+    let value = DecalProjection { key, local, inverse: box_inverse(local) }
+    g.projections[index] = .Some(value)
+    value
+}
+
 /// The decals of a frame as the shaders read them.
 pub struct GroundDecals {
+    missing: pe_codec.SortedMap<bool> = pe_codec.SortedMap.new<bool>()
+    projections: Vec<Option<DecalProjection>> = []
     pub columns: PaintColumns
     pub rows: Vec<DecalRow>
     /// Middle and radius of every box, radius 0 for one that does not show
@@ -508,6 +591,11 @@ pub fn GroundDecals.update(
         g.pack(d.paint, b, enabled && b.opacity > 0.0f32 && all_finite(inverse), shape_word(d.paint.disc, false, 0u32), inverse, maps)
     }
     g.order.clear()
+    if g.projections.len() < marks.len() {
+        let slots = 1u64
+        while slots < marks.len() { slots *= 2u64 }
+        while g.projections.len() < slots { g.projections.push(.None) }
+    }
     for i in 0u64..marks.len() { g.order.push((marks[i].serial.to_u64() << 32u64) | i) }
     g.order.sort_unstable()
     // Of too many marks the newest stay.
@@ -517,12 +605,12 @@ pub fn GroundDecals.update(
     g.placed = g.order.len() - first
     for k in first..g.order.len() {
         let d = marks[g.order[k] & 0xffff_ffffu64]
-        let turn = if d.rotation.is_finite() && d.rotation.length_squared() > 0.00000001f32 { d.rotation.normalize() } else { pe_math.Quat.identity() }
-        let local = pe_math.Mat4.from_scale_rotation_translation(d.size.scale(0.5f32), turn, d.translation)
+        let kept: Option<DecalProjection> = if d.bearer is .None || d.local_space { .Some(g.project_mark(d)) } else { .None }
+        let local = match kept { .Some(still) => still.local, .None => d.local() }
         let b = Projected { box: local, found: local, opacity: 1.0f32, tag: 0u32 }
         if d.bearer is .Some(i) { b = if i.to_u64() < bearers.len() { stuck(d, local, bearers[i.to_u64()]) } else { hidden_box(local, 0u32) } }
         b.opacity = pe_math.f32_clamp(d.paint.opacity, 0.0f32, 1.0f32) * mark_left(d, tick) * b.opacity
-        let inverse = box_inverse(b.box)
+        let inverse = match kept { .Some(still) => still.inverse, .None => box_inverse(b.box) }
         let shown = enabled && b.opacity > 0.0f32 && all_finite(inverse) && all_finite(b.found)
         g.pack(d.paint, b, shown, shape_word(d.paint.disc, d.local_space, b.tag), inverse, maps)
     }
@@ -590,6 +678,38 @@ priv fn covered_share(middle: f32, radius: f32, near: f32, far: f32) -> f32 {
     let a = lo / (if lo < 0.0f32 { near } else { far })
     let b = hi / (if hi > 0.0f32 { near } else { far })
     pe_math.f32_max(pe_math.f32_min(b, 1.0f32) - pe_math.f32_max(a, -1.0f32), 0.0f32) * 0.5f32
+}
+
+/// Telemetry JSON matching `origin/main:crates/render/src/decals.rs::Decals::report`.
+pub fn GroundDecals.report_json(g: GroundDecals, enabled: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("enabled", enabled)
+    w.field_u64("decals", g.fixed + g.placed)
+    w.field_u64("staticDecals", g.fixed)
+    w.field_u64("runtimeDecals", g.placed)
+    w.field_u64("active", g.active)
+    w.field_u64("culled", g.culled)
+    w.field_u64("textured", g.textured)
+    w.field_u64("limit", DECAL_ROWS)
+    w.field_u64("cellLimit", g.limit.to_u64())
+    w.key("cellSizesM"); w.begin_array(); w.f64(COLUMN_SIZES[0u64].to_f64()); w.f64(COLUMN_SIZES[1u64].to_f64()); w.end_array()
+    w.field_f64("extentM", (COLUMN_SIZES[1u64] * ACROSS.to_f32()).to_f64())
+    w.field_u64("largestCell", g.columns.largest)
+    let assigns = if g.columns.words.len() > ALL_COLUMNS { g.columns.words.len() - ALL_COLUMNS } else { 0u64 }
+    w.field_u64("assignments", assigns)
+    w.field_u64("poolLimit", LIST_POOL)
+    w.field_u64("overflow", g.columns.overflow)
+    w.field_u64("bytes", (COLUMN_WORDS + DECAL_ROWS * ROW + LINK_WORDS) * 4u64)
+    w.key("missingSurfaces")
+    w.begin_array()
+    for i in 0u64..g.missing.len() {
+        if g.missing.key_at(i) is .Some(id) { w.str(id) }
+    }
+    w.end_array()
+    w.field_str("appliesTo", "base colour and roughness of lit opaque and blended surfaces, and with a surface their normal, metalness and emission")
+    w.end_object()
+    w.finish()
 }
 
 /// Adds how much of the view the decals fill to the scores of the surfaces they paint with, so

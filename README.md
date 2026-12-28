@@ -22,21 +22,18 @@ No visual editor, no cloud service, no arbitrary host code: agents get compile-t
 
 Psycho Engine and its first-party plugins are available under the [MIT license](LICENSE). Copyright (c) 2026 John Osman-Short. Third-party code, fonts and other assets keep their own terms. See the [software notices](licenses/README.md) for what to retain when distributing an engine build, plugin or game.
 
-## Venom Architecture & Verified Footprint
+## Venom source checkpoint
 
-Psycho Engine runs on the **Venom v4** compiler toolchain (`~/.blood/bin/venom`, source fork of `anomalyco/blood` at `/Users/aster/Documents/venom`) across a **51-package workspace** at repo root ([`workspace.blood`](workspace.blood)) (`386,722` LOC Pure Venom retiring ~711k LOC of legacy Rust), preserving all **234 `.wgsl` shaders** (`58` core render shaders in `packages/render/shaders/`, `1` material stdlib in `packages/world/shaders/stdlib.wgsl`, and `175` plugin shaders under `plugins/*/`), `web/` host modules, and bit-exact 60 Hz determinism across native and browser `wasm32`:
+Use the `venom` branch for games written against `pe.Frame`. The Rust engine continues on `main`. The port is in progress. For reproducible source builds, use the compiler named in [scripts/venom.pin](scripts/venom.pin) and the instructions below.
 
-- **Core & Plugins (`packages/*`, `plugins/*`):** 100% pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI) with `--fp-strict` IEEE-754 determinism, `@deterministic` effect enforcement, `--fuel` step metering, `@pod`/`@gpu_layout` + `@derive(abi.Wgsl)` lockstep, `@component`/`@state`/`@world_coord` floating-origin rebasing, `@derive(std.SoA4)` + `SimPool` parallel physics, and all **22/22 compiled Tier 1 plugins**, **6/6 pure-Venom Tier 2 kits (`pe-kits`)**, **4/4 shipped example games (`pe-examples`)**, and **`pe-verify`** (finite-state model checking + shrinking PBT).
-- **Pure-Venom Scripting (`packages/pe-script/`):** Retires Psychoscript completely in favor of `pe run *.venom` scripting — boilerplate-free `.venom` modules compiled into BLAKE3-cached `cdylib`s (`.dylib`/`.so`/`.dll`) with `world.ScriptAbiTag` / `--state-type` layout guards, `dlopen`ed in-place under atomic `checkpoint()` + rollback, confined via `caps: []` + `@deterministic`, and bounded by deterministic `--fuel` loop-backedge step metering.
-- **Isolated Native FFI (`ffi/*`):** Thin `allow_ffi: true` shims strictly for native `wgpu` (`ffi/wgpu/native`, the one Rust library), `SDL3`, author-only codecs, audited TLS/QUIC, and OS crash/SEH handlers — **zero FFI and zero Rust staticlibs on `wasm32`**.
+```sh
+./scripts/get-venom.sh       # Once per toolchain version
+./scripts/build.sh           # CLI and browser player
+./scripts/native.sh          # Desktop player and native previews
+./pe doctor
+```
 
-| Metric | Legacy Rust Baseline | Venom v4 (`blood/`) | Improvement |
-| --- | ---: | ---: | ---: |
-| `pe` CLI + MCP host (22/22 plugins, `macos-arm64`) | `103.47 MiB` | **`10.27 MiB`** | **`10.08×` smaller (`-90.1%`)** |
-| `player-web.wasm.br` (15 runtime plugins + full `render` + `interface`) | `4.42 MiB` (`392` host imports) | **`1.28 MiB`** (**`0` host imports**) | **`3.47×` smaller (`-71.2%`)** |
-| `player-desktop` (`SDL3` + `wgpu`, 15 runtime plugins) | — | **`6.86 MiB`** (`20.93 s` build) | Native Metal/Vulkan/D3D12 |
-| Cold `--release` build (`pe`) | `416 s` | **`56 s`** (warm `5.98 s`) | **`7.43×` faster (`-86.5%`)** |
-| Warm workspace typecheck (`venom check`) | `41.0 s` (`cargo check`) | **`1.81 s`** (cold `22.4 s`) | **`22.6×` faster warm** |
+The build prepares native libraries from pinned inputs. On macOS, install the Xcode command line tools, SDL3, OpenSSL, Rust and LLVM with LLD. For the CLI alone, run `./scripts/build.sh --no-wasm`. A game with browser or desktop exports needs the corresponding player built from the same checkout.
 
 ## Install
 
@@ -135,7 +132,7 @@ pub fn run(state: str, input: str) -> Result<str, str> {
 
 `pe-script` compiles `.venom` scripts into a **BLAKE3-cached native `cdylib`** (`.dylib` / `.so` / `.dll`), verifies layout compatibility via `world.ScriptAbiTag` / `--state-type`, hot-loads in-place with `dlopen` (sub-20 ms on warm cache hit), enforces deterministic **`--fuel` step budgets** (default 10M steps / 64 MiB heap interactive, up to 500M steps / 512 MiB for background `script.submit` jobs), and executes against an atomic `ProjectStore.checkpoint()` with automatic rollback on failure.
 
-For visual review inside a session, combine `scene.patch`, `render.capture`, `render.compare`, and `revision.revert` (or `script.run` / `script.submit`):
+For visual review inside a session, combine `scene.patch`, `render.capture`, `view.compare`, and `revision.revert` (or `script.run` / `script.submit`):
 
 ```sh
 ./pe --session "$SID" render.capture --camera camera --tick 160 --resolution '[960,540]' --key before-1
@@ -227,7 +224,7 @@ For the separately built reference collection, use `../outputs/play213` as the d
 
 ## Build from source
 
-Requires the **Venom toolchain** named in `scripts/venom.pin`. Run `scripts/get-venom.sh` once to install it (override with `VENOM_BIN` / `BLOOD_STD_STORE`). Also needed are `wasm-ld` (LLD) for `wasm32-unknown-unknown` browser builds, and a C/C++ compiler with native `SDL3` / OpenSSL libraries for native targets. Rust 1.88 or newer builds the graphics library of the desktop player, `scripts/wgpu.sh`; browser builds need no Rust. Local browser checks optionally use Node 24+, Playwright, and Python 3.9+ (none are needed by exported games). Film MP4 encoding on non-macOS hosts additionally uses FFmpeg.
+Requires the **Venom toolchain** named in `scripts/venom.pin`. Run `scripts/get-venom.sh` once to install it (override with `VENOM_BIN` / `BLOOD_STD_STORE`). Also needed are `wasm-ld` (LLD) for `wasm32-unknown-unknown` browser builds, and a C/C++ compiler with native `SDL3` / OpenSSL libraries for native targets. Rust 1.88 or newer builds the shared wgpu library for desktop rendering and CLI shader validation via `scripts/wgpu.sh`. Building the browser player alone needs no Rust. Local browser checks optionally use Node 24+, Playwright, and Python 3.9+ (none are needed by exported games). Film MP4 encoding on non-macOS hosts additionally uses FFmpeg.
 
 ```sh
 ./scripts/build.sh              # Build release Venom `pe` CLI + 0-import `player-web` Wasm player

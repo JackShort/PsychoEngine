@@ -1,0 +1,222 @@
+/// The walk-3 revision covers the same ordered bake inputs as the native
+/// navigation host. A pose alone cannot distinguish a changed collider.
+namespace world
+
+fn terrain_tint(rgb: u32) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let b: [u8; 7] = [35u8; 7]
+    for i in 0u64..6u64 { b[i + 1u64] = digits[((rgb >> ((5u64 - i) * 4u64).to_u32()) & 15u32).to_u64()] }
+    std.text.from_utf8_lossy(b)
+}
+
+priv fn write_nav_color(mut b: JsonBuf, t: Terrain, i: u64, rgb: u32) {
+    if t.written_colors is .Some(src) && color_of(src[i]) == .Some(rgb) {
+        b.push_str(src[i])
+    } else { b.push_str(terrain_tint(rgb)) }
+}
+
+priv fn write_nav_surfaces(mut b: JsonBuf, surfaces: GroundSurfaces) {
+    let names = ["ground","trail","variation","rock","shore"]
+    let tiles = surfaces.tiles()
+    b.push_byte(123u8)
+    for i in 0u64..5u64 {
+        if tiles[i] is .Some(tile) {
+            if i != 0u64 { b.push_byte(44u8) }
+            b.push_key(names[i]); b.push_raw("{\"material\":"); b.push_str(tile.material)
+            b.push_raw(",\"meters\":"); b.push_f32(tile.meters); b.push_byte(125u8)
+        }
+    }
+    b.push_raw(",\"cover\":[")
+    for i in 0u64..surfaces.cover.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        let c = surfaces.cover[i]
+        b.push_raw("{\"material\":"); b.push_str(c.material)
+        b.push_raw(",\"rects\":[")
+        for r in 0u64..c.rects.len() {
+            if r > 0u64 { b.push_byte(44u8) }
+            b.push_f32_4(c.rects[r])
+        }
+        b.push_raw("],\"density\":"); b.push_f32(c.density)
+        b.push_raw(",\"height\":"); b.push_f32_2(c.height)
+        b.push_raw(",\"width\":"); b.push_f32(c.width)
+        b.push_raw(",\"seed\":"); b.push_u32(c.seed)
+        b.push_raw(",\"pathClearance\":"); b.push_f32(c.path_clearance)
+        b.push_raw(",\"maxSlope\":"); b.push_f32(c.max_slope)
+        b.push_raw(",\"tint\":"); b.push_str(c.tint)
+        b.push_raw(",\"minElevation\":"); b.push_f32(c.min_elevation)
+        b.push_raw(",\"maxElevation\":"); b.push_f32(c.max_elevation); b.push_byte(125u8)
+    }
+    b.push_raw("]}")
+}
+
+fn write_walk_terrain(mut b: JsonBuf, t: Terrain) {
+    b.push_raw("{\"form\":"); b.push_str(match t.form {
+        .Flat => "flat", .Hills => "hills", .Island => "island", .Valley => "valley", .Void => "void",
+    })
+    if t.surfaces is .Some(s) { b.push_raw(",\"surfaces\":"); write_nav_surfaces(mut b, s) }
+    b.push_raw(",\"water\":"); b.push_str(match t.water { .Dry => "dry", .Sea => "sea", .River => "river" })
+    b.push_raw(",\"seed\":"); b.push_u32(t.seed)
+    b.push_raw(",\"elevation\":"); b.push_f32(t.elevation)
+    b.push_raw(",\"relief\":"); b.push_f32(t.relief)
+    b.push_raw(",\"wavelength\":"); b.push_f32(t.wavelength)
+    b.push_raw(",\"center\":"); b.push_f32_2(t.center)
+    b.push_raw(",\"radius\":"); b.push_f32_2(t.radius)
+    b.push_raw(",\"shore\":"); b.push_f32(t.shore)
+    b.push_raw(",\"maxGrade\":"); b.push_f32(t.max_grade)
+    b.push_raw(",\"wadeDepth\":"); b.push_f32(t.wade_depth)
+    b.push_raw(",\"turf\":"); write_nav_color(mut b,t,0u64,t.turf)
+    b.push_raw(",\"beach\":"); write_nav_color(mut b,t,1u64,t.beach)
+    b.push_raw(",\"trail\":"); write_nav_color(mut b,t,2u64,t.trail)
+    b.push_raw(",\"waterColor\":"); write_nav_color(mut b,t,3u64,t.water_color)
+    b.push_raw(",\"paths\":[")
+    for i in 0u64..t.paths.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        let p = t.paths[i]
+        b.push_raw("{\"points\":[")
+        for j in 0u64..p.points.len() {
+            if j > 0u64 { b.push_byte(44u8) }
+            b.push_f32_2(p.points[j])
+        }
+        b.push_raw("],\"width\":"); b.push_f32(p.width); b.push_byte(125u8)
+    }
+    b.push_raw("],\"brushes\":[")
+    for i in 0u64..t.brushes.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        let brush = t.brushes[i]
+        b.push_raw("{\"center\":"); b.push_f32_2(brush.center)
+        b.push_raw(",\"radius\":"); b.push_f32(brush.radius)
+        b.push_raw(",\"core\":"); b.push_f32(brush.core)
+        b.push_raw(",\"add\":"); b.push_f32(brush.add)
+        b.push_raw(",\"level\":")
+        if brush.level is .Some(h) { b.push_f32(h) } else { b.push_raw("null") }
+        b.push_byte(125u8)
+    }
+    b.push_raw("],\"field\":")
+    if t.field is .Some(f) {
+        b.push_raw("{\"origin\":"); b.push_f32_2(f.origin)
+        b.push_raw(",\"spacing\":"); b.push_f32(f.spacing)
+        b.push_raw(",\"columns\":"); b.push_u64(f.columns)
+        b.push_raw(",\"rows\":"); b.push_u64(f.rows)
+        b.push_raw(",\"cm\":[")
+        for i in 0u64..f.cm.len() {
+            if i > 0u64 { b.push_byte(44u8) }
+            b.push_i64(f.cm[i].to_i64())
+        }
+        b.push_raw("]}")
+    } else { b.push_raw("null") }
+    b.push_byte(125u8)
+}
+
+priv fn write_nav_profile(mut b: JsonBuf, p: pe_walk.Profile) {
+    b.push_raw("{\"radius\":"); b.push_f32(p.radius)
+    b.push_raw(",\"height\":"); b.push_f32(p.height)
+    b.push_raw(",\"stepHeight\":"); b.push_f32(p.step_height)
+    b.push_raw(",\"maxSlopeDegrees\":"); b.push_f32(p.max_slope_degrees)
+    b.push_raw(",\"padding\":"); b.push_f32(p.padding)
+    b.push_raw(",\"supportRadius\":")
+    if p.support_radius is .Some(n) { b.push_f32(n) } else { b.push_raw("null") }
+    b.push_raw(",\"wadeDepth\":")
+    if p.wade_depth is .Some(n) { b.push_f32(n) } else { b.push_raw("null") }
+    b.push_raw(",\"terrain\":"); b.push_bool(p.terrain)
+    b.push_raw(",\"layer\":"); b.push_u32(p.layer)
+    b.push_raw(",\"mask\":"); b.push_u32(p.mask)
+    if p.traversal != pe_walk.Traversal.default() {
+        let t = p.traversal
+        b.push_raw(",\"traversal\":{\"jumpDistance\":"); b.push_f32(t.jump_distance)
+        b.push_raw(",\"jumpHeight\":"); b.push_f32(t.jump_height)
+        b.push_raw(",\"dropHeight\":"); b.push_f32(t.drop_height)
+        b.push_raw(",\"climbHeight\":"); b.push_f32(t.climb_height)
+        b.push_raw(",\"airSpeed\":"); b.push_f32(t.air_speed)
+        b.push_raw(",\"climbSpeed\":"); b.push_f32(t.climb_speed)
+        b.push_raw(",\"gravity\":"); b.push_f32(t.gravity)
+        b.push_raw(",\"jumpCost\":"); b.push_f32(t.jump_cost)
+        b.push_raw(",\"dropCost\":"); b.push_f32(t.drop_cost)
+        b.push_raw(",\"climbCost\":"); b.push_f32(t.climb_cost); b.push_byte(125u8)
+    }
+    if !p.medium.is_walk() { b.push_raw(",\"medium\":"); b.push_str(p.medium.name()) }
+    if p.volume != pe_walk.Volume.default() {
+        b.push_raw(",\"volume\":{\"cell\":"); b.push_f32(p.volume.cell)
+        b.push_raw(",\"floor\":"); b.push_f32(p.volume.floor)
+        b.push_raw(",\"ceiling\":"); b.push_f32(p.volume.ceiling)
+        b.push_raw(",\"clearance\":"); b.push_f32(p.volume.clearance); b.push_byte(125u8)
+    }
+    b.push_byte(125u8)
+}
+
+fn write_walk_config(mut b: JsonBuf, config: pe_walk.WalkConfig) {
+    b.push_raw("{\"bounds\":"); b.push_f32_4(config.bounds)
+    b.push_raw(",\"cell\":"); b.push_f32(config.cell)
+    b.push_raw(",\"profiles\":{")
+    for i in 0u64..config.profiles.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        if config.profiles.key_at(i) is .Some(k) && config.profiles.val_at_view(i) is .Some(p) {
+            b.push_key(k)
+            write_nav_profile(mut b,p)
+        }
+    }
+    b.push_raw("},\"links\":[")
+    for i in 0u64..config.links.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        let l = config.links[i]
+        b.push_raw("{\"id\":"); b.push_str(l.id)
+        b.push_raw(",\"kind\":"); b.push_str(l.kind.name())
+        b.push_raw(",\"from\":"); b.push_f32_3(l.from)
+        b.push_raw(",\"to\":"); b.push_f32_3(l.to)
+        b.push_raw(",\"body\":")
+        if l.body is .Some(id) { b.push_str(id) } else { b.push_raw("null") }
+        b.push_raw(",\"ride\":")
+        if l.ride is .Some(r) {
+            b.push_raw("{\"board\":"); b.push_f32_3(r.board)
+            b.push_raw(",\"exit\":"); b.push_f32_3(r.exit)
+            b.push_raw(",\"tolerance\":"); b.push_f32(r.tolerance); b.push_byte(125u8)
+        } else { b.push_raw("null") }
+        b.push_raw(",\"width\":"); b.push_f32(l.width)
+        b.push_raw(",\"bidirectional\":"); b.push_bool(l.bidirectional)
+        b.push_raw(",\"extraCost\":"); b.push_f32(l.extra_cost); b.push_byte(125u8)
+    }
+    b.push_raw("],\"blockers\":[")
+    for i in 0u64..config.blockers.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str(config.blockers[i])
+    }
+    b.push_raw("],\"expansionsPerTick\":"); b.push_u64(config.expansions_per_tick)
+    if config.avoidance != pe_walk.Avoidance.default() {
+        let a = config.avoidance
+        b.push_raw(",\"avoidance\":{\"enabled\":"); b.push_bool(a.enabled)
+        b.push_raw(",\"horizon\":"); b.push_f32(a.horizon)
+        b.push_raw(",\"range\":"); b.push_f32(a.range)
+        b.push_raw(",\"neighbors\":"); b.push_u64(a.neighbors); b.push_byte(125u8)
+    }
+    if config.rebake_per_tick != 32u64 { b.push_raw(",\"rebakePerTick\":"); b.push_u64(config.rebake_per_tick) }
+    b.push_byte(125u8)
+}
+
+fn walk_bake_revision(
+    w: Physics, t: Terrain, water_y: f32, config: pe_walk.WalkConfig, places: [u32],
+) -> str {
+    let compound = false
+    for place in places {
+        if w.entries[place.to_u64()].body.shape is .Compound { compound = true; break }
+    }
+    let b = JsonBuf.with_capacity(1024u64 + places.len() * 128u64)
+    b.push_raw(if compound { "[\"walk-3-compound\"," } else { "[\"walk-3\"," })
+    write_walk_config(mut b,config)
+    b.push_byte(44u8); write_walk_terrain(mut b,t)
+    b.push_byte(44u8); b.push_f32(water_y)
+    b.push_byte(44u8); b.push_u32(w.config.terrain_layer)
+    b.push_raw(",{")
+    for i in 0u64..places.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        let entry = w.entries[places[i].to_u64()]
+        b.push_key(entry.id); b.push_byte(91u8)
+        b.push_f32_3(entry.pose.translation); b.push_byte(44u8)
+        b.push_f32_4(entry.pose.rotation); b.push_byte(93u8)
+    }
+    b.push_raw("},[")
+    for i in 0u64..places.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        push_body_json(mut b,w.entries[places[i].to_u64()].body)
+    }
+    b.push_raw("]]")
+    pe_codec.digest(b.bytes.view_of())
+}

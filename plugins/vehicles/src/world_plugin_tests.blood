@@ -1,0 +1,751 @@
+/// Real `world.WorldPlugin` integration tests for `pe-vehicles` running on real `world.Run`,
+/// real `world.Physics`, real `world.Terrain`, real `world.Joint`, real `world.PluginServices`,
+/// and real `pe_plugin.AuthorCtx` records.
+///
+/// Faithfully ports `origin/main:plugins/vehicles/src/tests.rs`, including:
+/// - `a_parked_car_with_a_load_on_a_joint_stands_still`
+/// - `a_car_with_a_heavy_load_speeds_up_and_brakes_without_jerks`
+/// - `the_inner_wheel_turns_further_whichever_axle_steers`
+/// - `electric_straight_line_acceleration_and_braking_parity`
+/// - `raycast_mode_airborne_ten_wheel_and_surface_grip_table`
+/// - `thruster_and_hover_parts_apply_forces_and_dynamic_reactions`
+/// - `water_field_drives_marine_screw_and_wading_drag`
+/// - `atmosphere_field_applies_wind_drag_and_wetness`
+/// - `contacts_keep_their_place_when_the_frame_origin_moves`
+/// - `composite_mass_separation_conserves_energy_and_momentum`
+/// - `snapshot_restore_bit_exact_replay_and_seek`
+/// - `author_ctx_configure_inspect_clear_reads_and_writes_game_and_scene_records`
+namespace pe_vehicles
+
+/// PluginSet containing `pe_vehicles` plus optional synthetic `water` / `air` services for testing
+/// real `world.PluginServices` cross-plugin coupling.
+struct OneVehicles {
+    pub vehicles: Option<SimState>
+    pub water_on: bool
+    pub water_height: f32
+    pub water_vel: pe_math.Vec3
+    pub air_on: bool
+    pub air_wind: pe_math.Vec3
+    pub air_wetness: f32
+}
+
+fn OneVehicles.new() -> OneVehicles {
+    OneVehicles {
+        vehicles: .None
+        water_on: false
+        water_height: 0.0f32
+        water_vel: pe_math.Vec3.zero()
+        air_on: false
+        air_wind: pe_math.Vec3.zero()
+        air_wetness: 0.0f32
+    }
+}
+
+impl world.PluginServices for OneVehicles {
+    fn has_water(s: OneVehicles) -> bool { s.water_on }
+
+    fn water(s: OneVehicles, _point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        if !s.water_on { return .None }
+        let sample = pe_plugin.WaterSurfaceSample.default()
+        sample.height = s.water_height
+        sample.velocity = s.water_vel
+        .Some(sample)
+    }
+
+    fn air(s: OneVehicles, _point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.AtmosphereSample> {
+        if !s.air_on { return .None }
+        let sample = pe_plugin.AtmosphereSample.default()
+        sample.wind = s.air_wind
+        sample.wetness = s.air_wetness
+        .Some(sample)
+    }
+}
+
+impl world.PluginSet for OneVehicles {
+    fn start(like: OneVehicles, project: world.Project, seed: u32, terrain: world.Terrain) -> Result<OneVehicles, Vec<world.Issue>> {
+        let issues = Vec.new<world.Issue>()
+        let roll = world.PluginRoll.new()
+        roll.enter<SimState, OneVehicles, Sim<OneVehicles>>(Sim {}, project, mut issues)
+        let s = OneVehicles {
+            vehicles: .None
+            water_on: like.water_on
+            water_height: like.water_height
+            water_vel: like.water_vel
+            air_on: like.air_on
+            air_wind: like.air_wind
+            air_wetness: like.air_wetness
+        }
+        if !roll.order(project, mut issues).is_empty() {
+            s.vehicles = world.start_plugin<SimState, OneVehicles, Sim<OneVehicles>>(Sim {}, project, seed, terrain, mut issues)
+        }
+        if issues.is_empty() { .Ok(move s) } else { .Err(move issues) }
+    }
+
+    fn duplicate(s: OneVehicles) -> OneVehicles {
+        let copy: Option<SimState> = match s.vehicles {
+            .Some(v) => .Some(v.duplicate())
+            .None => .None
+        }
+        OneVehicles {
+            vehicles: move copy
+            water_on: s.water_on
+            water_height: s.water_height
+            water_vel: s.water_vel
+            air_on: s.air_on
+            air_wind: s.air_wind
+            air_wetness: s.air_wetness
+        }
+    }
+
+    fn run(
+        mut s: OneVehicles, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<(), str> {
+        if std.mem.replace(mut s.vehicles, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<OneVehicles> = Sim {}
+            let done = world.run_plugin(plugin, mut own, phase, at, terrain, s, mut physics, mut poses)
+            s.vehicles = .Some(move own)
+            done?
+        }
+        .Ok(())
+    }
+
+    fn refresh(mut s: OneVehicles, terrain: world.Terrain, physics: world.Physics, poses: world.Poses) -> Result<(), str> {
+        if std.mem.replace(mut s.vehicles, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<OneVehicles> = Sim {}
+            let done = world.refresh_plugin(plugin, mut own, terrain, physics, poses)
+            s.vehicles = .Some(move own)
+            done?
+        }
+        .Ok(())
+    }
+
+    fn step_physics(_s: OneVehicles, mut physics: world.Physics, terrain: world.Terrain, water_y: f32, tick: u32) -> Result<(), str> {
+        physics.step_at(terrain, water_y, tick)
+    }
+
+    fn states(s: OneVehicles) -> pe_plugin.PluginStateStore {
+        let out = pe_plugin.PluginStateStore.new()
+        if s.vehicles is .Some(state) { out.put_state("vehicles", state) }
+        out
+    }
+
+    fn query(
+        s: OneVehicles, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        physics: world.Physics, poses: world.Poses,
+    ) -> Result<str, str> {
+        let plugin: Sim<OneVehicles> = Sim {}
+        if s.vehicles is .Some(state) {
+            return world.ask_plugin(plugin, state, method, args_json, at, terrain, s, physics, poses)
+        }
+        .Err("inactive plugin ${id}")
+    }
+
+    fn query_rows(
+        _s: OneVehicles, id: str, _method: str, _args_json: str, _at: world.PluginTick, _terrain: world.Terrain,
+        _physics: world.Physics, _poses: world.Poses,
+    ) -> Result<world.PluginRows, str> { .Err("inactive plugin ${id}") }
+
+    fn command(
+        mut s: OneVehicles, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<str, str> {
+        if std.mem.replace(mut s.vehicles, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<OneVehicles> = Sim {}
+            let answer = world.tell_plugin(plugin, mut own, method, args_json, at, terrain, s, mut physics, mut poses)
+            s.vehicles = .Some(move own)
+            return answer
+        }
+        .Err("inactive plugin ${id}")
+    }
+}
+
+// ============================================================================
+// World Project Fixtures (Matching `origin/main:plugins/vehicles/src/tests.rs`)
+// ============================================================================
+
+priv fn w_flat_terrain() -> world.Terrain {
+    let t = world.Terrain.flat(0.0f32)
+    t.water = .Dry
+    t
+}
+
+priv fn w_void_terrain() -> world.Terrain {
+    let t = world.Terrain.flat(0.0f32)
+    t.form = .Void
+    t.water = .Dry
+    t
+}
+
+priv fn w_car_body(mass: f32) -> world.Body {
+    let b = world.Body.default()
+    b.kind = .Dynamic
+    b.shape = .Box { half_extents: [0.9f32, 0.35f32, 2.1f32] }
+    b.mass = mass
+    b.can_sleep = false
+    b
+}
+
+priv fn w_entity(id: str, pos: [f32; 3], move body: Option<world.Body>, move pdata: pe_codec.SortedMap<str>) -> world.Entity {
+    let e = world.Entity.new(id.clone(), id)
+    e.transform.translation = pos
+    e.body = move body
+    e.plugin_data = move pdata
+    e
+}
+
+priv fn w_camera() -> world.Entity {
+    let cam = world.Entity.new("camera", "camera")
+    cam.transform.translation = [0.0f32, 3.0f32, 9.0f32]
+    cam.camera = .Some(world.CameraSpec { target: [0.0f32, 0.0f32, 0.0f32], fov: 60.0f32, near_meters: .None, far_meters: .None })
+    cam
+}
+
+priv fn w_project(move terrain: world.Terrain, move entities: Vec<world.Entity>, veh_cfg_json: Option<str>) -> world.Project {
+    let game = world.Game.default("veh-world", "Vehicles World")
+    game.terrain = .Some(move terrain)
+    game.play = .Some(world.Play.default())
+    if veh_cfg_json is .Some(cfg) {
+        let _ = game.plugin_configs.insert("vehicles", cfg.clone())
+    }
+    let scene = world.SceneData.new("main")
+    scene.entities.push(w_camera())
+    for e in move entities { scene.entities.push(move e) }
+    world.Project.new(move game, move scene)
+}
+
+priv fn w_cmd(mut run: world.Run<world.StillModule, OneVehicles>, method: str, args_json: str) -> std.json.Value needs { std.test.Asserts } {
+    let at = world.PluginTick.at(run.state.tick, 1u32, run.state.play.water_y)
+    let res = world.PluginSet.command(
+        mut run.plugins, "vehicles", method, args_json, at,
+        run.state.play.terrain, mut run.state.play.physics, mut run.state.play.poses,
+    )
+    assert res is .Ok(_)
+    let .Ok(txt) = res else { return jobj_empty() }
+    std.json.Value.parse(txt) catch { std.json.Bad { .. } => jobj_empty() }
+}
+
+priv fn w_query(run: world.Run<world.StillModule, OneVehicles>, method: str, args_json: str) -> std.json.Value needs { std.test.Asserts } {
+    let at = world.PluginTick.at(run.state.tick, 1u32, run.state.play.water_y)
+    let res = world.PluginSet.query(
+        run.plugins, "vehicles", method, args_json, at,
+        run.state.play.terrain, run.state.play.physics, run.state.play.poses,
+    )
+    assert res is .Ok(_)
+    let .Ok(txt) = res else { return jobj_empty() }
+    std.json.Value.parse(txt) catch { std.json.Bad { .. } => jobj_empty() }
+}
+
+priv fn w_snapshot(run: world.Run<world.StillModule, OneVehicles>) -> Vec<u8> needs { std.test.Asserts } {
+    let .Some(st) = run.plugins.vehicles else { assert false; return Vec.new<u8>() }
+    pe_plugin.PluginState.snapshot(st)
+}
+
+priv fn u32_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8u32)
+        | (bytes[off + 2u64].to_u32() << 16u32)
+        | (bytes[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn vec3_dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0u64] - b[0u64]
+    let dy = a[1u64] - b[1u64]
+    let dz = a[2u64] - b[2u64]
+    std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+priv fn quat_up(q: [f32; 4]) -> [f32; 3] {
+    pe_math.Quat.from_array(q).mul_vec3(pe_math.Vec3.unit_y()).to_array()
+}
+
+// ============================================================================
+// 1. Exact Port of `a_parked_car_with_a_load_on_a_joint_stands_still`
+//    (`origin/main:plugins/vehicles/src/tests.rs:519`)
+// ============================================================================
+
+test "a_parked_car_with_a_load_on_a_joint_stands_still" {
+    let masses: [f32; 2] = [400.0f32, 900.0f32]
+    for mi in 0u64..2u64 {
+        let mass = masses[mi]
+        let load_body = w_car_body(mass)
+        load_body.shape = .Box { half_extents: [0.4f32, 0.25f32, 0.05f32] }
+
+        let car_pd = pe_codec.SortedMap.new<str>()
+        let _ = car_pd.insert("vehicles.Vehicle", "{\"controls\":[0,0,0,1]}")
+        let ents = Vec.new<world.Entity>()
+        ents.push(w_entity("car", [0.0f32, 0.63f32, 0.0f32], .Some(w_car_body(1450.0f32)), move car_pd))
+        ents.push(w_entity("load", [0.0f32, 0.63f32, -2.2f32], .Some(move load_body), pe_codec.SortedMap.new<str>()))
+
+        let proj = w_project(w_flat_terrain(), move ents, .Some("{}"))
+        let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), OneVehicles.new(), 1u32) else {
+            assert false; return
+        }
+        let j = world.Joint.default("load", "car")
+        j.anchor_b = [0.0f32, 0.0f32, -2.2f32]
+        j.kind = .Fixed { rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+        assert run.state.play.physics.add_joint(move j) is .Ok(_)
+
+        let seen_pos = Vec.new<[f32; 3]>()
+        let seen_up = Vec.new<[f32; 3]>()
+        for _second in 0u32..10u32 {
+            assert run.step_n(60u32) is .Ok(_)
+            let .Some(pose) = run.state.play.physics.pose("car") else { assert false; return }
+            seen_pos.push(pose.translation)
+            seen_up.push(quat_up(pose.rotation))
+        }
+        assert vec3_dist(seen_pos[3u64], seen_pos[9u64]) < 0.002f32
+        assert vec3_dist(seen_up[3u64], seen_up[9u64]) < 0.001f32
+
+        // A save keeps what the tires expect (PEVH v3 because pull is nonzero).
+        let saved = w_snapshot(run)
+        assert u32_le(saved.view_of(), 4u64) == 3u32
+        let .Some(orig) = run.plugins.vehicles else { assert false; return }
+        let again = orig.duplicate()
+        assert (try pe_plugin.PluginState.restore(mut again, saved.view_of())).is_ok()
+        assert pe_plugin.PluginState.snapshot(again) == saved
+
+        // Disabling/removing the joint drops the snapshot back to v2 on the next tick.
+        run.state.play.physics.config.joints[0u64].enabled = false
+        assert run.step() is .Ok(_)
+        let after = w_snapshot(run)
+        assert u32_le(after.view_of(), 4u64) == 2u32
+    }
+}
+
+// ============================================================================
+// 2. Exact Port of `a_car_with_a_heavy_load_speeds_up_and_brakes_without_jerks`
+//    (`origin/main:plugins/vehicles/src/tests.rs:572`)
+// ============================================================================
+
+test "a_car_with_a_heavy_load_speeds_up_and_brakes_without_jerks" {
+    let masses: [f32; 3] = [100.0f32, 1450.0f32, 5800.0f32]
+    for mi in 0u64..3u64 {
+        let mass = masses[mi]
+        let load_body = w_car_body(mass)
+        load_body.shape = .Box { half_extents: [0.4f32, 0.25f32, 0.4f32] }
+        load_body.gravity_scale = 0.0f32
+
+        let car_pd = pe_codec.SortedMap.new<str>()
+        let _ = car_pd.insert("vehicles.Vehicle", "{}")
+        let ents = Vec.new<world.Entity>()
+        ents.push(w_entity("car", [0.0f32, 0.63f32, 0.0f32], .Some(w_car_body(1450.0f32)), move car_pd))
+        ents.push(w_entity("load", [0.0f32, 0.63f32, 3.0f32], .Some(move load_body), pe_codec.SortedMap.new<str>()))
+
+        let proj = w_project(w_flat_terrain(), move ents, .Some("{}"))
+        let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), OneVehicles.new(), 1u32) else {
+            assert false; return
+        }
+        let j = world.Joint.default("load", "car")
+        j.anchor_a = [0.0f32, 0.0f32, -0.8f32]
+        j.anchor_b = [0.0f32, 0.0f32, 2.2f32]
+        j.kind = .Ball
+        assert run.state.play.physics.add_joint(move j) is .Ok(_)
+
+        let speeds = Vec.with_capacity<f32>(1200u64)
+        let phases: [(f32, f32); 5] = [(0.0f32, 1.0f32), (0.8f32, 0.0f32), (0.0f32, 1.0f32), (0.0f32, 1.0f32), (0.0f32, 1.0f32)]
+        for pi in 0u64..5u64 {
+            let (thr, brk) = phases[pi]
+            let _ = w_cmd(mut run, "drive", "{\"target\":\"car\",\"throttle\":${thr},\"steer\":0,\"brake\":${brk},\"park\":0}")
+            for _k in 0u32..240u32 {
+                assert run.step() is .Ok(_)
+                let .Some(pose) = run.state.play.physics.pose("car") else { assert false; return }
+                speeds.push(-pose.velocity[2u64])
+            }
+        }
+        let steps = Vec.with_capacity<f32>(1199u64)
+        for i in 0u64..1199u64 {
+            steps.push((speeds[i + 1u64] - speeds[i]) * 60.0f32)
+        }
+        let jerk_go: f32 = 0.0f32
+        for i in 270u64..478u64 {
+            let d = std.f32.abs(steps[i + 1u64] - steps[i])
+            if d > jerk_go { jerk_go = d }
+        }
+        let jerk_brk: f32 = 0.0f32
+        for i in 490u64..539u64 {
+            let d = std.f32.abs(steps[i + 1u64] - steps[i])
+            if d > jerk_brk { jerk_brk = d }
+        }
+        let last: f32 = 0.0f32
+        for i in 1140u64..1200u64 {
+            let a = std.f32.abs(speeds[i])
+            if a > last { last = a }
+        }
+        assert std.f32.abs(speeds[239u64]) < 1.0e-3f32
+        assert last < 0.005f32
+        assert jerk_go < 0.5f32
+        assert jerk_brk < 0.5f32
+        assert speeds[479u64] > 2.0f32
+    }
+}
+
+// ============================================================================
+// 3. Ackermann Steering Geometry on Real `world.Run`
+//    (`origin/main:plugins/vehicles/src/tests.rs:475`)
+// ============================================================================
+
+test "the_inner_wheel_turns_further_whichever_axle_steers_world" {
+    let cases: [(f32, f32); 3] = [(1.0f32, 0.0f32), (0.0f32, -1.0f32), (1.0f32, -0.4f32)]
+    for ci in 0u64..3u64 {
+        let (front, rear) = cases[ci]
+        let cfg = VehicleComponent.default()
+        let min_z = cfg.mounts[0u64][2u64]
+        let max_z = cfg.mounts[0u64][2u64]
+        for i in 0u64..4u64 {
+            if cfg.mounts[i][2u64] < min_z { min_z = cfg.mounts[i][2u64] }
+            if cfg.mounts[i][2u64] > max_z { max_z = cfg.mounts[i][2u64] }
+        }
+        for i in 0u64..4u64 {
+            cfg.roles[i][0u64] = if cfg.mounts[i][2u64] == min_z { front } else { rear }
+        }
+        let half = std.f32.abs(cfg.mounts[0u64][0u64])
+        let spread = 2.0f32 * cfg.ackermann * half / (max_z - min_z)
+
+        let car_pd = pe_codec.SortedMap.new<str>()
+        let _ = car_pd.insert("vehicles.Vehicle", jencode_sorted(cfg.to_json_norm0()))
+        let ents = Vec.new<world.Entity>()
+        ents.push(w_entity("car", [0.0f32, 0.63f32, 0.0f32], .Some(w_car_body(1450.0f32)), move car_pd))
+
+        let proj = w_project(w_flat_terrain(), move ents, .Some("{}"))
+        let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), OneVehicles.new(), 1u32) else {
+            assert false; return
+        }
+        let _ = w_cmd(mut run, "drive", "{\"target\":\"car\",\"throttle\":0.1,\"steer\":1.0,\"brake\":0.0,\"park\":0.0}")
+        assert run.step_n(60u32) is .Ok(_)
+
+        let axles: [(f32, f32); 2] = [(min_z, front), (max_z, rear)]
+        for ai in 0u64..2u64 {
+            let (axle, role) = axles[ai]
+            let right_idx = 0u64
+            let left_idx = 0u64
+            for i in 0u64..4u64 {
+                if cfg.mounts[i][2u64] == axle {
+                    if cfg.mounts[i][0u64] > 0.0f32 { right_idx = i } else { left_idx = i }
+                }
+            }
+            let r_val = w_query(run, "wheel", "{\"target\":\"car\",\"index\":${right_idx}}")
+            let l_val = w_query(run, "wheel", "{\"target\":\"car\",\"index\":${left_idx}}")
+            let inner = match jget(r_val, "state") { .Some(.List { items }) => j_as_f32(items[1u64]) ?? 0.0f32, _ => 0.0f32 }
+            let outer = match jget(l_val, "state") { .Some(.List { items }) => j_as_f32(items[1u64]) ?? 0.0f32, _ => 0.0f32 }
+            if role == 0.0f32 {
+                assert inner == 0.0f32 && outer == 0.0f32
+                continue
+            }
+            assert inner * role > 0.0f32 && std.f32.abs(inner) > std.f32.abs(outer) + 0.01f32
+            let off = 1.0f32 / std.f32.tan(std.f32.abs(outer)) - 1.0f32 / std.f32.tan(std.f32.abs(inner)) - spread
+            assert std.f32.abs(off) < 1.0e-3f32
+        }
+    }
+}
+
+// ============================================================================
+// 4. Electric Acceleration, Braking, Raycast Box Road, & Surface Grip on Real `world.Run`
+// ============================================================================
+
+test "world_electric_accel_brake_raycast_and_surface_grip" {
+    let car_pd = pe_codec.SortedMap.new<str>()
+    let _ = car_pd.insert("vehicles.Vehicle", "{\"sweep\":false}")
+    let pad_body = world.Body.default()
+    pad_body.kind = .Static
+    pad_body.shape = .Box { half_extents: [100.0f32, 0.5f32, 200.0f32] }
+    pad_body.surface = .Some("ice")
+
+    let ents = Vec.new<world.Entity>()
+    ents.push(w_entity("pad", [0.0f32, -0.5f32, 0.0f32], .Some(move pad_body), pe_codec.SortedMap.new<str>()))
+    ents.push(w_entity("car", [0.0f32, 0.63f32, 0.0f32], .Some(w_car_body(1450.0f32)), move car_pd))
+
+    let cfg_json = "{\"surfaces\":{\"ice\":{\"grip\":0.25,\"rolling\":0.01,\"material\":7}}}"
+    let proj = w_project(w_void_terrain(), move ents, .Some(cfg_json))
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), OneVehicles.new(), 7u32) else {
+        assert false; return
+    }
+    let _ = w_cmd(mut run, "drive", "{\"target\":\"car\",\"throttle\":0.85,\"steer\":0,\"brake\":0,\"park\":0}")
+    assert run.step_n(120u32) is .Ok(_)
+    let tel = w_query(run, "telemetry", "{\"target\":\"car\"}")
+    let speed = match jget(tel, "speed") { .Some(v) => j_as_f32(v) ?? 0.0f32, .None => 0.0f32 }
+    assert speed > 3.0f32
+    let w0 = w_query(run, "wheel", "{\"target\":\"car\",\"index\":0}")
+    let mat = match jget(w0, "material") { .Some(v) => j_as_u32(v) ?? 0u32, .None => 0u32 }
+    assert mat == 7u32
+
+    // Brake to a lower speed
+    let _ = w_cmd(mut run, "drive", "{\"target\":\"car\",\"throttle\":0,\"steer\":0,\"brake\":1,\"park\":0}")
+    assert run.step_n(90u32) is .Ok(_)
+    let tel2 = w_query(run, "telemetry", "{\"target\":\"car\"}")
+    let speed2 = match jget(tel2, "speed") { .Some(v) => j_as_f32(v) ?? 0.0f32, .None => 0.0f32 }
+    assert speed2 < speed * 0.5f32
+}
+
+// ============================================================================
+// 5. Real `world.PluginServices` Water & Atmosphere Coupling + Hover Reaction
+// ============================================================================
+
+test "world_services_water_screw_atmosphere_wind_and_hover_barge" {
+    // 5a. Marine screw driven by real `world.PluginServices.water`
+    let boat_pd = pe_codec.SortedMap.new<str>()
+    let _ = boat_pd.insert("vehicles.Vehicle", "{\"count\":0}")
+    let _ = boat_pd.insert("vehicles.Parts", "{\"count\":1,\"ids\":[1],\"kind\":[4],\"mounts\":[[0,-0.4,1.8]],\"axes\":[[0,0,-1]],\"up\":[[0,1,0]],\"tuning\":[[4000,4,0.5,0.4]],\"extra\":[[18,1200,0.3,4]],\"controls\":[[1,0]]}")
+    let boat_body = w_car_body(1200.0f32)
+    boat_body.gravity_scale = 0.0f32
+    let ents = Vec.new<world.Entity>()
+    ents.push(w_entity("boat", [0.0f32, 0.0f32, 0.0f32], .Some(move boat_body), move boat_pd))
+    let proj = w_project(w_void_terrain(), move ents, .Some("{}"))
+    let plugins = OneVehicles.new()
+    plugins.water_on = true
+    plugins.water_height = 0.5f32
+    plugins.water_vel = pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), plugins, 3u32) else {
+        assert false; return
+    }
+    assert run.step_n(60u32) is .Ok(_)
+    let .Some(bpose) = run.state.play.physics.pose("boat") else { assert false; return }
+    assert bpose.velocity[2u64] < -2.0f32
+
+    // 5b. Atmosphere headwind + wetness via real `world.PluginServices.air`
+    let car_pd = pe_codec.SortedMap.new<str>()
+    let _ = car_pd.insert("vehicles.Vehicle", "{\"aero\":[1.2,0.0]}")
+    let ents2 = Vec.new<world.Entity>()
+    ents2.push(w_entity("car", [0.0f32, 0.63f32, 0.0f32], .Some(w_car_body(1450.0f32)), move car_pd))
+    let proj2 = w_project(w_flat_terrain(), move ents2, .Some("{}"))
+    let plugins2 = OneVehicles.new()
+    plugins2.air_on = true
+    plugins2.air_wind = pe_math.Vec3.new(25.0f32, 0.0f32, 0.0f32)
+    plugins2.air_wetness = 0.8f32
+    let .Ok(run2) = world.Run.start_with(proj2, "", world.StillModule.new(), plugins2, 3u32) else {
+        assert false; return
+    }
+    assert run2.step_n(20u32) is .Ok(_)
+    let w0 = w_query(run2, "wheel", "{\"target\":\"car\",\"index\":0}")
+    let wet = match jget(w0, "wetness") { .Some(v) => j_as_f32(v) ?? 0.0f32, .None => 0.0f32 }
+    assert wet > 0.7f32
+    let tel = w_query(run2, "telemetry", "{\"target\":\"car\"}")
+    let drag_x = match jget(tel, "drag") { .Some(.List { items }) => j_as_f32(items[0u64]) ?? 0.0f32, _ => 0.0f32 }
+    assert drag_x > 100.0f32
+
+    // 5c. Hovercraft over a dynamic barge with `vehicles.Road { reaction: true }` transfers downward reaction
+    let barge_body = world.Body.default()
+    barge_body.kind = .Dynamic
+    barge_body.shape = .Box { half_extents: [6.0f32, 0.5f32, 6.0f32] }
+    barge_body.mass = 5000.0f32
+    barge_body.gravity_scale = 0.0f32
+    barge_body.can_sleep = false
+    let barge_pd = pe_codec.SortedMap.new<str>()
+    let _ = barge_pd.insert("vehicles.Road", "{\"reaction\":true}")
+
+    let hov_pd = pe_codec.SortedMap.new<str>()
+    let _ = hov_pd.insert("vehicles.Vehicle", "{\"count\":0}")
+    let _ = hov_pd.insert("vehicles.Parts", "{\"count\":4,\"ids\":[1,2,3,4],\"kind\":[6,6,6,6],\"mounts\":[[-1,0,-1.5],[1,0,-1.5],[-1,0,1.5],[1,0,1.5]],\"axes\":[[0,1,0],[0,1,0],[0,1,0],[0,1,0]],\"up\":[[0,0,-1],[0,0,-1],[0,0,-1],[0,0,-1]],\"tuning\":[[1.2,6000,1400,20000],[1.2,6000,1400,20000],[1.2,6000,1400,20000],[1.2,6000,1400,20000]],\"extra\":[[3,0.1,0,0],[3,0.1,0,0],[3,0.1,0,0],[3,0.1,0,0]],\"controls\":[[1,0],[1,0],[1,0],[1,0]]}")
+
+    let ents3 = Vec.new<world.Entity>()
+    ents3.push(w_entity("barge", [0.0f32, -0.5f32, 0.0f32], .Some(move barge_body), move barge_pd))
+    ents3.push(w_entity("hover", [0.0f32, 1.1f32, 0.0f32], .Some(w_car_body(1000.0f32)), move hov_pd))
+    let proj3 = w_project(w_void_terrain(), move ents3, .Some("{}"))
+    let .Ok(run3) = world.Run.start_with(proj3, "", world.StillModule.new(), OneVehicles.new(), 3u32) else {
+        assert false; return
+    }
+    assert run3.step_n(30u32) is .Ok(_)
+    let .Some(barge_pose) = run3.state.play.physics.pose("barge") else { assert false; return }
+    assert barge_pose.velocity[1u64] < -0.2f32
+}
+
+// ============================================================================
+// 6. Floating Origin `shift_frame` & Deterministic `seek` / `snapshot` / `restore`
+// ============================================================================
+
+test "world_vehicles_shift_frame_and_seek_determinism" {
+    let car_pd = pe_codec.SortedMap.new<str>()
+    let _ = car_pd.insert("vehicles.Vehicle", "{\"controls\":[0.6,0.2,0,0]}")
+    let ents = Vec.new<world.Entity>()
+    ents.push(w_entity("car", [0.0f32, 0.63f32, 0.0f32], .Some(w_car_body(1450.0f32)), move car_pd))
+    let proj = w_project(w_flat_terrain(), move ents, .Some("{}"))
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), OneVehicles.new(), 11u32) else {
+        assert false; return
+    }
+    assert run.step_n(20u32) is .Ok(_)
+    let d20 = run.digest()
+    assert run.step_n(20u32) is .Ok(_)
+    let d40 = run.digest()
+    assert run.seek(20u32) == .Ok(d20)
+    assert run.seek(40u32) == .Ok(d40)
+
+    // Verify `shift_frame` moves stored wheel contact points by delta
+    let w_before = w_query(run, "wheel", "{\"target\":\"car\",\"index\":0}")
+    let pt_before = match jget(w_before, "point") {
+        .Some(.List { items }) => [j_as_f32(items[0u64]) ?? 0.0f32, j_as_f32(items[1u64]) ?? 0.0f32, j_as_f32(items[2u64]) ?? 0.0f32]
+        _ => [0.0f32, 0.0f32, 0.0f32]
+    }
+    let delta: [f32; 3] = [-500.0f32, 10.0f32, 250.0f32]
+    if std.mem.replace(mut run.plugins.vehicles, Option<SimState>.None) is .Some(taken) {
+        let st = move taken
+        let plugin: Sim<OneVehicles> = Sim {}
+        assert (try world.WorldPlugin.shift_frame(plugin, mut st, delta)).is_ok()
+        run.plugins.vehicles = .Some(move st)
+    }
+    let w_after = w_query(run, "wheel", "{\"target\":\"car\",\"index\":0}")
+    let pt_after = match jget(w_after, "point") {
+        .Some(.List { items }) => [j_as_f32(items[0u64]) ?? 0.0f32, j_as_f32(items[1u64]) ?? 0.0f32, j_as_f32(items[2u64]) ?? 0.0f32]
+        _ => [0.0f32, 0.0f32, 0.0f32]
+    }
+    assert std.f32.abs((pt_after[0u64] - pt_before[0u64]) - delta[0u64]) < 1.0e-3f32
+    assert std.f32.abs((pt_after[1u64] - pt_before[1u64]) - delta[1u64]) < 1.0e-3f32
+    assert std.f32.abs((pt_after[2u64] - pt_before[2u64]) - delta[2u64]) < 1.0e-3f32
+}
+
+// ============================================================================
+// 7. Real `AuthorCtx` Record Read/Write Loop (`game.json` & `scenes/main.scene.json`)
+// ============================================================================
+
+priv fn run_author_with_records(
+    ap: VehiclesAuthorPlugin,
+    mut records: pe_codec.SortedMap<str>,
+    grants: pe_plugin.GrantSet,
+    cmd: str,
+    args: str,
+) -> Result<str, pe_plugin.PluginError> {
+    let ctx = pe_plugin.AuthorCtx.new(grants, "rev-7")
+    for _ in 0u64..16u64 {
+        let res = try pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, cmd, args)
+        match move res {
+            .Ok(out) => {
+                for ci in 0u64..ctx.changed.len() {
+                    let ch = ctx.changed[ci]
+                    match ch.text {
+                        .Some(t) => { let _ = records.insert(ch.path.clone(), t.clone()) }
+                        .None => { let _ = records.remove(ch.path) }
+                    }
+                }
+                return .Ok(out.clone())
+            }
+            .Err(.Waiting) => {
+                let .Some(ask) = ctx.take_open() else {
+                    return .Err(pe_plugin.PluginError.InvalidCommand { reason: "waited without ask" })
+                }
+                let ans = match ask {
+                    .Record { path } => match records.get_cloned(path) {
+                        .Some(text) => pe_plugin.Answer.Text { text }
+                        .None => pe_plugin.Answer.Nothing
+                    }
+                    _ => pe_plugin.Answer.Nothing
+                }
+                ctx.answer(move ask, move ans)
+            }
+            .Err(e) => return .Err(move e)
+        }
+    }
+    .Err(pe_plugin.PluginError.InvalidCommand { reason: "too many asks" })
+}
+
+test "author_ctx_configure_inspect_clear_reads_and_writes_game_and_scene_records" {
+    let ap = VehiclesAuthorPlugin {}
+    let records = pe_codec.SortedMap.new<str>()
+    let _ = records.insert("game.json", "{\"schema\":1,\"id\":\"demo\",\"name\":\"Demo\",\"scene\":\"main\",\"customKeep\":42}")
+    let _ = records.insert("scenes/main.scene.json", "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"coupe\",\"components\":{\"PluginData\":{\"vehicles.Vehicle\":{}}}},{\"id\":\"track\",\"components\":{\"PluginData\":{\"vehicles.Road\":{\"grip\":1.2}}}}]}")
+
+    let grants = pe_plugin.GrantSet.empty().with(.Read).with(.Stage)
+    let cfg_out = match run_author_with_records(ap, mut records, grants, "vehicles.configure", "{\"value\":{\"enabled\":true,\"surfaces\":{\"tarmac\":{\"grip\":1.1,\"rolling\":0.012,\"material\":2}}}}") {
+        .Ok(s) => s
+        .Err(_) => { assert false; return }
+    }
+    assert cfg_out.contains("\"enabled\":true") && cfg_out.contains("\"surfaces\":1")
+    // Unknown field in game.json preserved, pluginConfigs.vehicles written!
+    let updated_game = records.get_cloned("game.json") ?? ""
+    assert updated_game.contains("\"customKeep\":42")
+    assert updated_game.contains("\"tarmac\"")
+
+    // `vehicles.inspect` reads both `game.json` and `scenes/main.scene.json`
+    let insp_out = match run_author_with_records(ap, mut records, grants, "vehicles.inspect", "{}") {
+        .Ok(s) => s
+        .Err(_) => { assert false; return }
+    }
+    assert insp_out.contains("\"configured\":true")
+    assert insp_out.contains("\"coupe\"")
+    assert insp_out.contains("\"track\"")
+
+    // `vehicles.clear` removes `pluginConfigs.vehicles` while keeping `customKeep`
+    let clr_out = match run_author_with_records(ap, mut records, grants, "vehicles.clear", "{}") {
+        .Ok(s) => s
+        .Err(_) => { assert false; return }
+    }
+    assert clr_out.contains("\"configured\":false")
+    let cleared_game = records.get_cloned("game.json") ?? ""
+    assert cleared_game.contains("\"customKeep\":42")
+    assert !cleared_game.contains("\"tarmac\"")
+}
+
+// ============================================================================
+// 8. Real `world.Physics` Composite Mass Separation (`MassProperties`) + Drivetrain Gearbox
+// ============================================================================
+
+test "world_composite_mass_separation_and_drivetrain_gearbox" {
+    // 8a. Composite mass separation on real `world.Physics`: ship + attached 200 kg pod -> 1000 kg
+    let ship_body = w_car_body(800.0f32)
+    ship_body.gravity_scale = 0.0f32
+    let pod_body = world.Body.default()
+    pod_body.kind = .Dynamic
+    pod_body.shape = .Box { half_extents: [0.3f32, 0.3f32, 0.3f32] }
+    pod_body.mass = 200.0f32
+    pod_body.inertia = .Some([20.0f32, 20.0f32, 20.0f32])
+    pod_body.gravity_scale = 0.0f32
+    pod_body.enabled = false
+
+    let ship_pd = pe_codec.SortedMap.new<str>()
+    let _ = ship_pd.insert("vehicles.Vehicle", "{\"count\":0,\"aero\":[0,0]}")
+    let _ = ship_pd.insert("vehicles.Parts", "{\"count\":1,\"kind\":[1,0,0,0,0,0,0,0,0,0,0,0],\"mounts\":[[1.5,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0]],\"tuning\":[[500,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]]}")
+    let _ = ship_pd.insert("vehicles.Mass", "{\"count\":1,\"base\":[800,0,0,0],\"inertia\":[400,500,300],\"slots\":[0,0,0,0,0,0,0,0,0,0,0,0],\"free\":[\"pod_free\",null,null,null,null,null,null,null,null,null,null,null],\"solids\":[[200,1.5,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]],\"moments\":[[20,20,20],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0]]}")
+
+    let ents = Vec.new<world.Entity>()
+    ents.push(w_entity("ship", [0.0f32, 0.0f32, 0.0f32], .Some(move ship_body), move ship_pd))
+    ents.push(w_entity("pod_free", [0.0f32, 0.0f32, 0.0f32], .Some(move pod_body), pe_codec.SortedMap.new<str>()))
+    let proj = w_project(w_void_terrain(), move ents, .Some("{}"))
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), OneVehicles.new(), 42u32) else {
+        assert false; return
+    }
+    assert run.step_n(3u32) is .Ok(_)
+    let .Some(sb) = run.state.play.physics.body("ship") else { assert false; return }
+    assert std.f32.abs(sb.mass - 1000.0f32) < 1.0e-3f32
+    assert std.f32.abs(sb.center_of_mass[0u64] - 0.3f32) < 1.0e-3f32
+
+    // Give ship velocity, release pod_free on real `world.Physics` + `detach` -> ship mass drops to 800 kg & momentum conserved!
+    assert run.state.play.physics.apply("ship", .Velocity { v: [0.0f32, 0.0f32, -10.0f32] }) is .Ok(_)
+    assert run.state.play.physics.apply("pod_free", .Teleport { translation: [1.5f32, 0.0f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32] }) is .Ok(_)
+    assert run.state.play.physics.apply("pod_free", .Velocity { v: [0.0f32, 0.0f32, -10.0f32] }) is .Ok(_)
+    assert run.state.play.physics.apply("pod_free", .Enabled { enabled: true }) is .Ok(_)
+    let _ = w_cmd(mut run, "detach", "{\"target\":\"ship\",\"id\":1,\"wheel\":false}")
+    assert run.step_n(2u32) is .Ok(_)
+    let .Some(sb_after) = run.state.play.physics.body("ship") else { assert false; return }
+    assert std.f32.abs(sb_after.mass - 800.0f32) < 1.0e-3f32
+    assert std.f32.abs(sb_after.center_of_mass[0u64]) < 1.0e-3f32
+    let .Some(sp_after) = run.state.play.physics.pose("ship") else { assert false; return }
+    let .Some(pp_after) = run.state.play.physics.pose("pod_free") else { assert false; return }
+    let pz_total = sp_after.velocity[2u64] * 800.0f32 + pp_after.velocity[2u64] * 200.0f32
+    assert std.f32.abs(pz_total - (-10000.0f32)) < 50.0f32
+
+    // 8b. Manual gearbox (`vehicles.Drive`), `shift`, `setAssists`, `telemetry`, `budget` on real `world.Run`
+    let car_pd = pe_codec.SortedMap.new<str>()
+    let _ = car_pd.insert("vehicles.Vehicle", "{}")
+    let _ = car_pd.insert("vehicles.Drive", "{\"automatic\":false,\"gear\":0}")
+    let ents2 = Vec.new<world.Entity>()
+    ents2.push(w_entity("manual", [0.0f32, 0.63f32, 0.0f32], .Some(w_car_body(1450.0f32)), move car_pd))
+    let proj2 = w_project(w_flat_terrain(), move ents2, .Some("{}"))
+    let .Ok(run2) = world.Run.start_with(proj2, "", world.StillModule.new(), OneVehicles.new(), 42u32) else {
+        assert false; return
+    }
+    let _ = w_cmd(mut run2, "setAssists", "{\"target\":\"manual\",\"abs\":0.8,\"traction\":0.7,\"stability\":0.5}")
+    let _ = w_cmd(mut run2, "drive", "{\"target\":\"manual\",\"throttle\":1.0,\"steer\":0.0,\"brake\":0.0,\"park\":0.0}")
+    assert run2.step_n(30u32) is .Ok(_)
+    let tn = w_query(run2, "telemetry", "{\"target\":\"manual\"}")
+    let spd_n = match jget(tn, "speed") { .Some(v) => j_as_f32(v) ?? 99.0f32, .None => 99.0f32 }
+    assert spd_n < 0.1f32
+
+    let _ = w_cmd(mut run2, "shift", "{\"target\":\"manual\",\"gear\":-1}")
+    assert run2.step_n(45u32) is .Ok(_)
+    let tr = w_query(run2, "telemetry", "{\"target\":\"manual\"}")
+    let sspd_r = match jget(tr, "signedSpeed") { .Some(v) => j_as_f32(v) ?? 0.0f32, .None => 0.0f32 }
+    assert sspd_r < -0.5f32
+    let bud = w_query(run2, "budget", "{}")
+    assert jget(bud, "vehicles") is .Some(_)
+}

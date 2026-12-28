@@ -95,7 +95,7 @@ pub fn run(state: str, input: str) -> Result<str, str> {
 ./pe --session "$SID" render.capture --camera camera --tick 160 --resolution '[960,540]' --key before-1
 ./pe --session "$SID" scene.patch --base "$REV" --ops '[{"op":"game.set","field":"environment.sunStrength","value":4.7}]' --key light-1
 ./pe --session "$SID" render.capture --camera camera --tick 160 --resolution '[960,540]' --key after-1
-./pe --session "$SID" render.compare --before "$BEFORE_ID" --after "$AFTER_ID" --key diff-1
+./pe --session "$SID" view.compare --left "$BEFORE_ID" --right "$AFTER_ID"
 ```
 
 Inspect the returned preview images or clips. Check the tick, lens and changes before keeping an edit. CLI results list PNG paths in `previews`, plus `videoPath` (`.webm` / `.mp4`) and `audioPath` (`.wav`) when capturing multi-frame clips with `audio: true`. MCP includes JPEG thumbnails plus `resource_link` entries for video and audio files (on MCP 2025-06-18+). For multimodal video/audio models, capture short `mp4`/`webm` clips with `audio: true` to review motion, animation, VFX, camera timing and audio sync natively; use single frames with `passes` and `view.buffer` when you need exact pixel-level float measurements. Use [preview and job details](references/preview.md) for named cameras, contact sheets, clips, live clips, large generators, checkpoints and retries. The same reference is available through `pe guide preview`.

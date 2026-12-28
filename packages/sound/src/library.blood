@@ -1,0 +1,449 @@
+/// Plugin DSP node library linker (`origin/main:crates/world/src/audio/library.rs`).
+/// Replaces `{"type":"plugin","plugin":...,"node":...}` nodes with plain engine DSP nodes
+/// before `GraphBank` compiles plans, so native engine, desktop, and Wasm SoundBank produce
+/// bit-exact identical clips and mixes.
+/// Zero capabilities (`caps: []`), zero FFI, Wasm32-clean, deterministic.
+namespace sound
+
+pub const DSP_LIBRARY_VERSION: u32 = 1u32
+
+priv fn lib_clone_val(v: std.json.Value) -> std.json.Value { v.clone() }
+
+priv fn lib_set_field(mut obj: std.json.Value, key: str, move val: std.json.Value) {
+    let cur = std.mem.replace(mut obj, std.json.Value.Null)
+    match move cur {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let found = false
+            let ks = Vec.with_capacity<str>(n + 1u64)
+            let vs = Vec.with_capacity<std.json.Value>(n + 1u64)
+            for i in 0u64..n {
+                ks.push(keys[i].clone())
+                if keys[i] == key {
+                    vs.push(val.clone())
+                    found = true
+                } else {
+                    vs.push(values[i].clone())
+                }
+            }
+            if !found {
+                ks.push(key.clone())
+                vs.push(move val)
+            }
+            obj = std.json.Value.Object { keys: move ks.items, values: move vs.items }
+        }
+        other => { obj = move other }
+    }
+}
+
+priv fn lib_vec_contains(xs: [str], needle: str) -> bool {
+    for i in 0u64..xs.len() { if xs[i] == needle { return true } }
+    false
+}
+
+priv fn lib_insert_unique(mut xs: Vec<str>, item: str) -> bool {
+    if lib_vec_contains(xs.view_of(), item) { return false }
+    xs.push(item.clone())
+    true
+}
+
+priv fn lib_insert_sorted(mut xs: Vec<str>, item: str) {
+    if item.is_empty() || lib_vec_contains(xs.view_of(), item) { return }
+    xs.push(item.clone())
+    let k = xs.len() - 1u64
+    while k > 0u64 && xs[k - 1u64] > xs[k] {
+        xs.swap(k - 1u64, k)
+        k -= 1u64
+    }
+}
+
+/// Names of plugins whose DSP nodes are used in `audio.graphs`.
+pub fn dsp_plugins(audio: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    let graphs = sound_part(audio, "graphs")
+    if graphs is .Object { keys: _, values } {
+        for gi in 0u64..values.len() {
+            if sound_part(values[gi], "nodes") is .List { items } {
+                for ni in 0u64..items.len() {
+                    if sound_text(items[ni], "type") == .Some("plugin") {
+                        let pname = sound_text(items[ni], "plugin") ?? ""
+                        lib_insert_sorted(mut out, if pname.is_empty() { "<empty>" } else { pname })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv struct DspDef {
+    inputs: Vec<str>
+    controls: Vec<AudioParameter>
+    nodes: Vec<std.json.Value>
+    output: str
+}
+
+priv struct DspLibrary {
+    names: Vec<str>
+    defs: Vec<DspDef>
+}
+
+priv fn DspLibrary.find(lib: DspLibrary, name: str) -> Option<u64> {
+    for i in 0u64..lib.names.len() { if lib.names[i] == name { return .Some(i) } }
+    .None
+}
+
+priv fn parse_dsp_def(raw: std.json.Value) -> Result<DspDef, str> {
+    if !(raw is .Object { .. }) { return .Err("DSP node definition must be an object") }
+    let inputs = Vec.new<str>()
+    let inv = sound_part(raw, "inputs")
+    if !(inv is .Null) {
+        let .List { items } = inv else { return .Err("DSP definition inputs must be a list") }
+        for i in 0u64..items.len() {
+            let .Some(s) = items[i].as_str() else { return .Err("DSP input name must be a string") }
+            inputs.push(s)
+        }
+    }
+    let controls = Vec.new<AudioParameter>()
+    let cv = sound_part(raw, "controls")
+    if !(cv is .Null) {
+        let .Object { keys, values } = cv else { return .Err("DSP definition controls must be an object") }
+        for i in 0u64..keys.len() {
+            let cname = keys[i]
+            if !is_sound_name(cname) { return .Err("DSP controls require a valid name, smoothing belongs on audio.parameters") }
+            let .Some(def_n) = sound_number(values[i], "default") else { return .Err("DSP control ${cname} missing default") }
+            let .Some(lo_n) = sound_number(values[i], "min") else { return .Err("DSP control ${cname} missing min") }
+            let .Some(hi_n) = sound_number(values[i], "max") else { return .Err("DSP control ${cname} missing max") }
+            let sm = (sound_number(values[i], "smoothMs") ?? 0.0f64).to_f32()
+            if sm != 0.0f32 { return .Err("DSP controls require a valid name, smoothing belongs on audio.parameters") }
+            let p = AudioParameter { name: cname.clone(), default: def_n.to_f32(), min: lo_n.to_f32(), max: hi_n.to_f32(), smooth_ms: 0.0f32 }
+            p.validate()?
+            controls.push(move p)
+        }
+    }
+    let .List { items: nitems } = sound_part(raw, "nodes") else { return .Err("DSP definition missing nodes") }
+    let nodes = Vec.with_capacity<std.json.Value>(nitems.len())
+    for i in 0u64..nitems.len() { nodes.push(nitems[i].clone()) }
+    let .Some(output) = sound_text(raw, "output") else { return .Err("DSP definition missing output") }
+    if nodes.len() < 1u64 || nodes.len() > 24u64 || controls.len() > 8u64 || inputs.len() > 8u64 {
+        return .Err("DSP definitions allow 1–24 body nodes, up to 8 inputs and 8 controls")
+    }
+    let ids = Vec.new<str>()
+    for i in 0u64..inputs.len() {
+        if !is_sound_name(inputs[i]) || !lib_insert_unique(mut ids, inputs[i]) {
+            return .Err("duplicate or invalid DSP name ${inputs[i]}")
+        }
+    }
+    for i in 0u64..nodes.len() {
+        let nid = sound_text(nodes[i], "id") ?? ""
+        if !is_sound_name(nid) || !lib_insert_unique(mut ids, nid) {
+            return .Err("duplicate or invalid DSP name ${nid}")
+        }
+    }
+    if !lib_vec_contains(ids.view_of(), output) || lib_vec_contains(inputs.view_of(), output) {
+        return .Err("DSP output must name a body node")
+    }
+    .Ok(DspDef { inputs: move inputs, controls: move controls, nodes: move nodes, output })
+}
+
+priv fn parse_dsp_library(raw: std.json.Value) -> Result<DspLibrary, str> {
+    if !(raw is .Object { .. }) { return .Err("a DSP library requires version 1 and at least 1 node definition") }
+    let ver = (sound_number(raw, "version") ?? 0.0f64).to_u32()
+    if ver != DSP_LIBRARY_VERSION {
+        return .Err("a DSP library requires version 1 and at least 1 node definition")
+    }
+    let .Object { keys, values } = sound_part(raw, "nodes") else {
+        return .Err("a DSP library requires version 1 and at least 1 node definition")
+    }
+    if keys.len() == 0u64 {
+        return .Err("a DSP library requires version 1 and at least 1 node definition")
+    }
+    let names = Vec.with_capacity<str>(keys.len())
+    let defs = Vec.with_capacity<DspDef>(keys.len())
+    for i in 0u64..keys.len() {
+        let name = keys[i]
+        if !is_sound_name(name) { return .Err("invalid DSP node name ${name}") }
+        let def = match parse_dsp_def(values[i]) {
+            .Ok(d) => move d
+            .Err(e) => return .Err("DSP library node ${name}: ${e}")
+        }
+        names.push(name.clone())
+        defs.push(move def)
+    }
+    .Ok(DspLibrary { names: move names, defs: move defs })
+}
+
+priv fn rewrite_socket(v: std.json.Value, wires: pe_codec.SortedMap<str>) -> Result<std.json.Value, str> {
+    let .Some(key) = v.as_str() else { return .Err("DSP node edge must be a local name") }
+    let .Some(mapped) = wires.get_cloned(key) else {
+        return .Err("DSP body references undeclared input or node ${key}")
+    }
+    .Ok(std.json.Value.Str { value: move mapped })
+}
+
+priv fn expand_dsp_body(
+    def: DspDef,
+    wires: pe_codec.SortedMap<str>,
+    controls: pe_codec.SortedMap<std.json.Value>,
+) -> Result<Vec<std.json.Value>, str> {
+    let used = Vec.new<str>()
+    let out = Vec.with_capacity<std.json.Value>(def.nodes.len())
+    for ni in 0u64..def.nodes.len() {
+        let row = def.nodes[ni].clone()
+        let .Object { keys, values } = row else { return .Err("DSP body must contain graph nodes") }
+        let ntype = sound_text(row, "type") ?? ""
+        if ntype == "plugin" { return .Err("DSP library bodies cannot nest plugin nodes") }
+        if ntype == "sample" { return .Err("DSP library bodies cannot read samples") }
+        let new_keys = Vec.with_capacity<str>(keys.len())
+        let new_vals = Vec.with_capacity<std.json.Value>(values.len())
+        for ki in 0u64..keys.len() {
+            let k = keys[ki]
+            let v = values[ki].clone()
+            let nv: std.json.Value = if k == "id" || k == "input" || k == "a" || k == "b" {
+                rewrite_socket(v, wires)?
+            } else if k == "modulator" && !(v is .Null) {
+                rewrite_socket(v, wires)?
+            } else if k == "inputs" {
+                let .List { items } = v else { return .Err("mix.inputs must be a list") }
+                let mapped_list = Vec.with_capacity<std.json.Value>(items.len())
+                for mi in 0u64..items.len() {
+                    mapped_list.push(rewrite_socket(items[mi].clone(), wires)?)
+                }
+                std.json.Value.List { items: move mapped_list.items }
+            } else {
+                let is_ctrl_ref = match v {
+                    .Object { keys: cks, .. } => cks.len() == 1u64 && cks[0u64] == "control"
+                    _ => false
+                }
+                if is_ctrl_ref {
+                    let .Some(cname) = sound_text(v, "control") else {
+                        return .Err("a DSP control reference contains only control")
+                    }
+                    let _ = lib_insert_unique(mut used, cname)
+                    let .Some(cval) = controls.get_view(cname) else {
+                        return .Err("undeclared DSP control ${cname}")
+                    }
+                    lib_clone_val(cval.to_owned())
+                } else {
+                    move v
+                }
+            }
+            new_keys.push(k.clone())
+            new_vals.push(move nv)
+        }
+        out.push(std.json.Value.Object { keys: move new_keys.items, values: move new_vals.items })
+    }
+    if used.len() != controls.len() {
+        return .Err("unused DSP control")
+    }
+    .Ok(move out)
+}
+
+priv fn expand_graph_plugins(
+    graph_in: std.json.Value,
+    params: [AudioParameter],
+    libs: pe_codec.SortedMap<DspLibrary>,
+) -> Result<std.json.Value, str> {
+    let graph = graph_in.clone()
+    let continuous = match sound_part(graph, "continuous") { .Bool { value } => value, _ => false }
+    let out_field = sound_part(graph, "output")
+    let infer = out_field is .Null
+    let output_name = sound_text(graph, "output")
+    let .List { items: list } = sound_part(graph, "nodes") else { return .Ok(move graph) }
+
+    let has_plugin = false
+    for i in 0u64..list.len() {
+        if sound_text(list[i], "type") == .Some("plugin") { has_plugin = true; break }
+    }
+    if !has_plugin { return .Ok(move graph) }
+
+    if list.len() > BANK_MAX_NODES { return .Err("graph exceeds ${BANK_MAX_NODES} nodes") }
+    let reserved = Vec.with_capacity<str>(list.len())
+    for i in 0u64..list.len() {
+        let .Some(nid) = sound_text(list[i], "id") else { return .Err("each node needs an id") }
+        if !is_sound_name(nid) || !lib_insert_unique(mut reserved, nid) {
+            return .Err("duplicate or invalid node id ${nid}")
+        }
+    }
+    if output_name is .Some(on) && !lib_vec_contains(reserved.view_of(), on) {
+        return .Err("unknown graph output")
+    }
+    let last_id = sound_text(list[list.len() - 1u64], "id") ?? ""
+    let avoid = Vec.with_capacity<str>(reserved.len() * 2u64)
+    for i in 0u64..reserved.len() { avoid.push(reserved[i].clone()) }
+    for i in 0u64..list.len() {
+        for wk in ["input", "a", "b", "modulator"] {
+            if sound_text(list[i], wk) is .Some(wid) { let _ = lib_insert_unique(mut avoid, wid) }
+        }
+        if sound_part(list[i], "inputs") is .List { items: ins } {
+            for k in 0u64..ins.len() {
+                if ins[k].as_str() is .Some(wid) { let _ = lib_insert_unique(mut avoid, wid) }
+            }
+        }
+    }
+
+    let seq = 0u64
+    let result = Vec.with_capacity<std.json.Value>(list.len())
+    for i in 0u64..list.len() {
+        let node = list[i]
+        if sound_text(node, "type") != .Some("plugin") {
+            result.push(node.clone())
+            continue
+        }
+        // Reject unknown fields on plugin node calls (`serde(deny_unknown_fields)`)
+        if node is .Object { keys: nk, .. } {
+            for ki in 0u64..nk.len() {
+                let f = nk[ki]
+                if f != "id" && f != "type" && f != "plugin" && f != "node" && f != "inputs" && f != "controls" {
+                    return .Err("unknown field `${f}` on plugin node")
+                }
+            }
+        }
+        let .Some(call_id) = sound_text(node, "id") else { return .Err("plugin node missing id") }
+        let .Some(call_plugin) = sound_text(node, "plugin") else { return .Err("plugin node ${call_id} missing plugin") }
+        let .Some(call_node) = sound_text(node, "node") else { return .Err("plugin node ${call_id} missing node") }
+        let .Some(lib) = libs.get_view(call_plugin) else {
+            return .Err("node ${call_id} comes from the plugin ${call_plugin}, which this build does not have or which offers no DSP nodes")
+        }
+        let .Some(di) = lib.find(call_node) else {
+            let known = ""
+            for ki in 0u64..lib.names.len() {
+                if ki > 0u64 { known = "${known}, " }
+                known = "${known}${lib.names[ki]}"
+            }
+            return .Err("the plugin ${call_plugin} has no DSP node ${call_node}, choose from ${known}")
+        }
+        let def = lib.defs[di]
+
+        // Validate call inputs
+        let call_inputs = pe_codec.SortedMap.new<str>()
+        let inv = sound_part(node, "inputs")
+        if !(inv is .Null) {
+            let .Object { keys: ik, values: iv } = inv else { return .Err("${call_id}: inputs must be an object") }
+            for ki in 0u64..ik.len() {
+                let .Some(s) = iv[ki].as_str() else { return .Err("${call_id}: input ${ik[ki]} must be a string") }
+                let _ = call_inputs.insert(ik[ki].clone(), s)
+            }
+        }
+        if call_inputs.len() != def.inputs.len() {
+            return .Err("${call_id} requires the declared inputs and only declared controls")
+        }
+        for ki in 0u64..def.inputs.len() {
+            let .Some(src_id) = call_inputs.get_cloned(def.inputs[ki]) else {
+                return .Err("${call_id} requires the declared inputs and only declared controls")
+            }
+            if !lib_vec_contains(reserved.view_of(), src_id) {
+                return .Err("${call_id} requires the declared inputs and only declared controls")
+            }
+        }
+
+        // Validate call controls & fill defaults
+        let call_controls = pe_codec.SortedMap.new<std.json.Value>()
+        let cv = sound_part(node, "controls")
+        if !(cv is .Null) {
+            let .Object { keys: ck, values: cvals } = cv else { return .Err("${call_id}: controls must be an object") }
+            for ki in 0u64..ck.len() {
+                let found_c = false
+                for ci in 0u64..def.controls.len() { if def.controls[ci].name == ck[ki] { found_c = true; break } }
+                if !found_c {
+                    return .Err("${call_id} requires the declared inputs and only declared controls")
+                }
+                let _ = call_controls.insert(ck[ki].clone(), cvals[ki].clone())
+            }
+        }
+        if result.len() + def.nodes.len() > BANK_MAX_NODES {
+            return .Err("expanded graph exceeds ${BANK_MAX_NODES} nodes")
+        }
+        for ci in 0u64..def.controls.len() {
+            let p = def.controls[ci]
+            if call_controls.get_view(p.name) is .None {
+                let _ = call_controls.insert(p.name.clone(), std.json.Value.from_f64(p.default.to_f64()))
+            }
+            if call_controls.get_view(p.name) is .Some(ctrl_v) {
+                let _ = parse_control(ctrl_v.to_owned(), p.default, continuous, params, p.name, p.min, p.max, 0xffff_ffffu32)?
+            }
+        }
+
+        // Build local wire table mapping def inputs -> caller inputs, def output -> call_id, intermediates -> unique `oeDsp<N>`
+        let wires = pe_codec.SortedMap.new<str>()
+        for ki in 0u64..def.inputs.len() {
+            let in_key = def.inputs[ki]
+            if call_inputs.get_cloned(in_key) is .Some(src_id) {
+                let _ = wires.insert(in_key.clone(), move src_id)
+            }
+        }
+        for bi in 0u64..def.nodes.len() {
+            let bid = sound_text(def.nodes[bi], "id") ?? ""
+            let resolved = if bid == def.output {
+                call_id.clone()
+            } else {
+                let picked = ""
+                while true {
+                    seq += 1u64
+                    let cand = "oeDsp${seq}"
+                    if lib_insert_unique(mut avoid, cand) {
+                        picked = move cand
+                        break
+                    }
+                }
+                move picked
+            }
+            let _ = wires.insert(bid, move resolved)
+        }
+        let body_nodes = expand_dsp_body(def, wires, call_controls)?
+        for bi in 0u64..body_nodes.len() {
+            result.push(body_nodes[bi].clone())
+        }
+    }
+    if result.len() > BANK_MAX_NODES {
+        return .Err("expanded graph exceeds ${BANK_MAX_NODES} nodes")
+    }
+    lib_set_field(mut graph, "nodes", std.json.Value.List { items: move result.items })
+    if infer && !last_id.is_empty() {
+        lib_set_field(mut graph, "output", std.json.Value.Str { value: move last_id })
+    }
+    .Ok(move graph)
+}
+
+/// Replaces `type: "plugin"` DSP nodes using the supplied libraries map (`plugin_id -> library JSON`).
+pub fn link_libraries(audio: std.json.Value, raw_libs: pe_codec.SortedMap<std.json.Value>) -> Result<std.json.Value, str> {
+    let params = parse_parameters(audio)?
+    let libs = pe_codec.SortedMap.new<DspLibrary>()
+    for i in 0u64..raw_libs.len() {
+        if raw_libs.key_at(i) is .Some(k) && raw_libs.val_at_view(i) is .Some(v) {
+            let parsed = parse_dsp_library(v.to_owned())?
+            let _ = libs.insert(k.to_owned(), move parsed)
+        }
+    }
+    let out = audio.clone()
+    let graphs = sound_part(out, "graphs")
+    if graphs is .Object { keys, values } {
+        if keys.len() > BANK_MAX_GRAPHS { return .Err("too many audio graphs") }
+        let new_keys = Vec.with_capacity<str>(keys.len())
+        let new_vals = Vec.with_capacity<std.json.Value>(values.len())
+        for i in 0u64..keys.len() {
+            let gname = keys[i]
+            let expanded = match expand_graph_plugins(values[i], params.view_of(), libs) {
+                .Ok(g) => move g
+                .Err(e) => return .Err("audio.graphs.${gname}: ${e}")
+            }
+            new_keys.push(gname.clone())
+            new_vals.push(move expanded)
+        }
+        lib_set_field(mut out, "graphs", std.json.Value.Object { keys: move new_keys.items, values: move new_vals.items })
+    }
+    .Ok(move out)
+}
+
+/// Links `type: "plugin"` DSP nodes against built-in plugin libraries (`pe_audio.dsp_library()`).
+pub fn linked_config(audio: std.json.Value) -> Result<std.json.Value, str> {
+    let used = dsp_plugins(audio)
+    if used.is_empty() { return .Ok(audio.clone()) }
+    let libs = pe_codec.SortedMap.new<std.json.Value>()
+    for i in 0u64..used.len() {
+        if used[i] == "audio" {
+            let _ = libs.insert("audio", pe_audio.dsp_library())
+        }
+    }
+    link_libraries(audio, libs)
+}

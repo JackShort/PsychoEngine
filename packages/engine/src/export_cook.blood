@@ -1,0 +1,4137 @@
+/// Real project cooking pipeline for Web and Desktop exports:
+/// - Real scenery, model (`VMD1`), surface/material (`MAT1`/`MVP1`/`MLB1`), light, and sky
+///   (`DME1`/`DMB1` -> `world.sky` / `background.sky`) cooking via `packages/art` (`art.cook_scene`)
+/// - Real portable UI (`interface.pui`) compilation via `packages/interface` (`Sheet.parse`,
+///   `jsx_transform`, `Package.from_project_assets`, `encode_pui_for`, `open_pui` roundtrip)
+///   with real project fonts/images + self-contained valid TrueType SFNT system font fallback
+/// - Real audio (`audio/<id>.wav`) RIFF/WAVE PCM validation, budget enforcement, and `audioLimits`
+/// - Real pure-Venom script confinement & bundling (`scripts/*.venom`, `scripts/manifest.json`, `orders.venom`)
+/// - Real browser frontend loading (`target/client/player_bg.wasm`, `player.js`, `web/*.mjs`,
+///   `keep.mjs`, `platform.html`/`arcade.html`, `THIRD-PARTY-NOTICES.txt`).
+namespace engine
+
+// ---------------------------------------------------------------------------
+// Built-in Self-Contained TrueType SFNT Font Builder (ASCII 32..126)
+// ---------------------------------------------------------------------------
+
+priv fn sfnt_put_u16(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+    out.push((v & 0xffu16).to_u8())
+}
+
+priv fn sfnt_put_i16(mut out: Vec<u8>, v: i16) {
+    sfnt_put_u16(mut out, v.to_u16())
+}
+
+priv fn sfnt_put_u32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push((v & 0xffu32).to_u8())
+}
+
+priv fn sfnt_set_u16_be(mut buf: Vec<u8>, pos: u64, v: u16) {
+    buf[pos] = ((v >> 8u16) & 0xffu16).to_u8()
+    buf[pos + 1u64] = (v & 0xffu16).to_u8()
+}
+
+priv fn sfnt_set_i16_be(mut buf: Vec<u8>, pos: u64, v: i16) {
+    sfnt_set_u16_be(mut buf, pos, v.to_u16())
+}
+
+priv fn sfnt_set_u32_be(mut buf: Vec<u8>, pos: u64, v: u32) {
+    buf[pos] = ((v >> 24u32) & 0xffu32).to_u8()
+    buf[pos + 1u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    buf[pos + 2u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    buf[pos + 3u64] = (v & 0xffu32).to_u8()
+}
+
+priv fn sfnt_checksum(data: [u8]) -> u32 {
+    let sum: u32 = 0u32
+    let i: u64 = 0u64
+    let n = data.len()
+    while i < n {
+        let b0 = data[i].to_u32()
+        let b1 = if i + 1u64 < n { data[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if i + 2u64 < n { data[i + 2u64].to_u32() } else { 0u32 }
+        let b3 = if i + 3u64 < n { data[i + 3u64].to_u32() } else { 0u32 }
+        let word = (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+        sum = sum.wrapping_add(word)
+        i += 4u64
+    }
+    sum
+}
+
+priv fn sfnt_rect_glyph(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<u8> {
+    let g = Vec.with_capacity<u8>(32u64)
+    sfnt_put_i16(mut g, 1i16)   // numberOfContours
+    sfnt_put_i16(mut g, x0)     // xMin
+    sfnt_put_i16(mut g, y0)     // yMin
+    sfnt_put_i16(mut g, x1)     // xMax
+    sfnt_put_i16(mut g, y1)     // yMax
+    sfnt_put_u16(mut g, 3u16)   // endPtsOfContours[0] = 3
+    sfnt_put_u16(mut g, 0u16)   // instructionLength = 0
+    // 4 on-curve flags (16-bit delta x/y)
+    g.push(1u8); g.push(1u8); g.push(1u8); g.push(1u8)
+    // X deltas: (x0, y0) -> (x0, y1) -> (x1, y1) -> (x1, y0)
+    sfnt_put_i16(mut g, x0)
+    sfnt_put_i16(mut g, 0i16)
+    sfnt_put_i16(mut g, x1 - x0)
+    sfnt_put_i16(mut g, 0i16)
+    // Y deltas
+    sfnt_put_i16(mut g, y0)
+    sfnt_put_i16(mut g, y1 - y0)
+    sfnt_put_i16(mut g, 0i16)
+    sfnt_put_i16(mut g, y0 - y1)
+    while (g.len() % 4u64) != 0u64 { g.push(0u8) }
+    g
+}
+
+/// Builds a valid, deterministic, self-contained TrueType SFNT font covering printable ASCII
+/// (U+0020..=U+007E plus `.notdef`) so `interface.Package.from_project_assets` and `open_pui`
+/// always have a real, rasterizable TrueType face even without external font files on disk.
+pub fn build_builtin_system_ttf() -> Vec<u8> {
+    // Glyph 0 = .notdef, glyph 1 = space (0x20), glyphs 2..=95 = ASCII 33..=126
+    let num_glyphs: u16 = 96u16
+    let glyf = Vec.with_capacity<u8>(4096u64)
+    let loca = Vec.with_capacity<u8>((num_glyphs.to_u64() + 1u64) * 4u64)
+
+    // Glyph 0: .notdef box
+    sfnt_put_u32(mut loca, glyf.len().to_u32())
+    let notdef = sfnt_rect_glyph(80i16, 0i16, 480i16, 680i16)
+    glyf.push_bytes(notdef.view_of())
+
+    // Glyph 1: space (empty outline)
+    sfnt_put_u32(mut loca, glyf.len().to_u32())
+
+    // Glyphs 2..96: printable ASCII 33..=126
+    for code in 33i16..127i16 {
+        sfnt_put_u32(mut loca, glyf.len().to_u32())
+        let is_lower = code >= 97i16 && code <= 122i16
+        let is_punct = code < 48i16 || (code > 57i16 && code < 65i16) || (code > 90i16 && code < 97i16) || code > 122i16
+        let y0: i16 = if code == 103i16 || code == 106i16 || code == 112i16 || code == 113i16 || code == 121i16 { -180i16 } else { 0i16 }
+        let y1: i16 = if is_punct { 560i16 } else if is_lower { 520i16 } else { 700i16 }
+        let x1: i16 = if is_punct { 320i16 } else if is_lower { 480i16 } else { 540i16 }
+        let g = sfnt_rect_glyph(60i16, y0, x1, y1)
+        glyf.push_bytes(g.view_of())
+    }
+    sfnt_put_u32(mut loca, glyf.len().to_u32())
+
+    let head = Vec.filled<u8>(54u64, 0u8)
+    sfnt_set_u32_be(mut head, 0u64, 0x00010000u32)
+    sfnt_set_u32_be(mut head, 12u64, 0x5F0F3CF5u32)
+    sfnt_set_u16_be(mut head, 18u64, 1000u16) // unitsPerEm
+    sfnt_set_i16_be(mut head, 36u64, 60i16)   // xMin
+    sfnt_set_i16_be(mut head, 38u64, -180i16) // yMin
+    sfnt_set_i16_be(mut head, 40u64, 540i16)  // xMax
+    sfnt_set_i16_be(mut head, 42u64, 700i16)  // yMax
+    sfnt_set_i16_be(mut head, 50u64, 1i16)    // indexToLocFormat = 32-bit
+
+    let hhea = Vec.filled<u8>(36u64, 0u8)
+    sfnt_set_u32_be(mut hhea, 0u64, 0x00010000u32)
+    sfnt_set_i16_be(mut hhea, 4u64, 800i16)   // ascent
+    sfnt_set_i16_be(mut hhea, 6u64, -200i16)  // descent
+    sfnt_set_i16_be(mut hhea, 8u64, 100i16)   // lineGap
+    sfnt_set_u16_be(mut hhea, 10u64, 600u16)  // advanceWidthMax
+    sfnt_set_u16_be(mut hhea, 34u64, num_glyphs)
+
+    let maxp = Vec.filled<u8>(32u64, 0u8)
+    sfnt_set_u32_be(mut maxp, 0u64, 0x00010000u32)
+    sfnt_set_u16_be(mut maxp, 4u64, num_glyphs)
+
+    let hmtx = Vec.with_capacity<u8>(num_glyphs.to_u64() * 4u64)
+    sfnt_put_u16(mut hmtx, 560u16); sfnt_put_i16(mut hmtx, 80i16) // .notdef
+    sfnt_put_u16(mut hmtx, 300u16); sfnt_put_i16(mut hmtx, 0i16)  // space
+    for code in 33i16..127i16 {
+        let adv: u16 = if code < 48i16 || (code > 57i16 && code < 65i16) { 380u16 }
+            else if code >= 97i16 && code <= 122i16 { 540u16 }
+            else { 600u16 }
+        sfnt_put_u16(mut hmtx, adv)
+        sfnt_put_i16(mut hmtx, 60i16)
+    }
+
+    // cmap format 4: 2 segments: [32..=126] -> delta = 1 - 32 = -31, plus sentinel [0xFFFF..=0xFFFF]
+    let sub = Vec.with_capacity<u8>(32u64)
+    sfnt_put_u16(mut sub, 4u16)    // format
+    sfnt_put_u16(mut sub, 32u16)   // length
+    sfnt_put_u16(mut sub, 0u16)    // language
+    sfnt_put_u16(mut sub, 4u16)    // segCountX2 = 2 * 2
+    sfnt_put_u16(mut sub, 4u16)    // searchRange
+    sfnt_put_u16(mut sub, 1u16)    // entrySelector
+    sfnt_put_u16(mut sub, 0u16)    // rangeShift
+    sfnt_put_u16(mut sub, 126u16)  // endCode[0]
+    sfnt_put_u16(mut sub, 0xFFFFu16)
+    sfnt_put_u16(mut sub, 0u16)    // reservedPad
+    sfnt_put_u16(mut sub, 32u16)   // startCode[0]
+    sfnt_put_u16(mut sub, 0xFFFFu16)
+    sfnt_put_i16(mut sub, -31i16)  // idDelta[0]: 32 + (-31) = 1
+    sfnt_put_i16(mut sub, 1i16)    // idDelta[1]: 0xFFFF + 1 = 0
+    sfnt_put_u16(mut sub, 0u16)    // idRangeOffset[0]
+    sfnt_put_u16(mut sub, 0u16)    // idRangeOffset[1]
+
+    let cmap = Vec.with_capacity<u8>(44u64)
+    sfnt_put_u16(mut cmap, 0u16)
+    sfnt_put_u16(mut cmap, 1u16)
+    sfnt_put_u16(mut cmap, 3u16)
+    sfnt_put_u16(mut cmap, 1u16)
+    sfnt_put_u32(mut cmap, 12u32)
+    cmap.push_bytes(sub.view_of())
+
+    // Alphabetically sorted SFNT tags: cmap, glyf, head, hhea, hmtx, loca, maxp (7 tables)
+    let tags: [[u8; 4]; 7] = [
+        [99u8, 109u8, 97u8, 112u8],  // cmap
+        [103u8, 108u8, 121u8, 102u8], // glyf
+        [104u8, 101u8, 97u8, 100u8],  // head
+        [104u8, 104u8, 101u8, 97u8],  // hhea
+        [104u8, 109u8, 116u8, 120u8], // hmtx
+        [108u8, 111u8, 99u8, 97u8],   // loca
+        [109u8, 97u8, 120u8, 112u8],  // maxp
+    ]
+    let datas = Vec.new<Vec<u8>>()
+    datas.push(move cmap)
+    datas.push(move glyf)
+    datas.push(move head)
+    datas.push(move hhea)
+    datas.push(move hmtx)
+    datas.push(move loca)
+    datas.push(move maxp)
+
+    let out = Vec.with_capacity<u8>(4096u64)
+    sfnt_put_u32(mut out, 0x00010000u32)
+    sfnt_put_u16(mut out, 7u16)
+    sfnt_put_u16(mut out, 64u16)
+    sfnt_put_u16(mut out, 2u16)
+    sfnt_put_u16(mut out, 48u16)
+
+    let offset: u32 = 12u32 + 16u32 * 7u32
+    let head_offset: u64 = 0u64
+    for i in 0u64..7u64 {
+        let len = datas[i].len().to_u32()
+        let csum = sfnt_checksum(datas[i].view_of())
+        out.push_bytes(tags[i])
+        sfnt_put_u32(mut out, csum)
+        sfnt_put_u32(mut out, offset)
+        sfnt_put_u32(mut out, len)
+        if i == 2u64 { head_offset = offset.to_u64() }
+        offset += (len + 3u32) & 0xFFFF_FFFCu32
+    }
+    for i in 0u64..7u64 {
+        out.push_bytes(datas[i].view_of())
+        while (out.len() % 4u64) != 0u64 { out.push(0u8) }
+    }
+    let whole_sum = sfnt_checksum(out.view_of())
+    let adj = (0xB1B0AFBAu32).wrapping_sub(whole_sum)
+    sfnt_set_u32_be(mut out, head_offset + 8u64, adj)
+    out
+}
+
+priv fn load_disk_builtin_font(engine_home: Option<str>, mono: bool) -> Vec<u8> needs { std.sys.Fs } {
+    if engine_home is .Some(home) {
+        let candidates: [str; 4] = if mono {
+            ["${home}/fonts/Hack-Regular.ttf", "${home}/tests/fixtures/folio.ui/Hack-Regular.ttf", "${home}/assets/fonts/Hack-Regular.ttf", "${home}/assets/fonts/Ubuntu-Light.ttf"]
+        } else {
+            ["${home}/fonts/Ubuntu-Light.ttf", "${home}/assets/fonts/Ubuntu-Light.ttf", "${home}/tests/fixtures/folio.ui/Hack-Regular.ttf", "${home}/assets/fonts/Hack-Regular.ttf"]
+        }
+        for i in 0u64..candidates.len() {
+            if (try std.sys.Fs.read(candidates[i])) is .Ok(raw) {
+                if raw.len() > 64u64 { return move raw }
+            }
+        }
+    }
+    build_builtin_system_ttf()
+}
+
+// ---------------------------------------------------------------------------
+// Portable UI Validation & Cooking (`crates/engine/src/ui.rs`)
+// ---------------------------------------------------------------------------
+
+pub struct CookedUiResult {
+    pub pui_bytes: Vec<u8>
+    pub style_rules: u64
+    pub font_count: u64
+    pub image_count: u64
+    pub code_bytes: u64
+    pub is_planar: bool
+    pub presentation_json: Option<str>
+    pub license_files: Vec<(str, Vec<u8>)>
+}
+
+priv fn validate_ui_startup_options(v: std.json.Value) -> Result<(), EngineFault> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let val = values[i]
+                if k == "waitForEarlyMaterials" {
+                    if !(val is .Bool { .. }) {
+                        return .Err(EngineFault.new("validation_failed", "presentation.startup.waitForEarlyMaterials must be a boolean"))
+                    }
+                } else if k == "timeoutMs" {
+                    let ok = match val.as_u64() {
+                        .Some(ms) => ms >= 100u64 && ms <= 60000u64
+                        .None => false
+                    }
+                    if !ok {
+                        return .Err(EngineFault.new("validation_failed", "presentation.startup.timeoutMs must be an integer from 100 to 60000"))
+                    }
+                } else {
+                    return .Err(EngineFault.new("validation_failed", "presentation.startup accepts waitForEarlyMaterials and timeoutMs"))
+                }
+            }
+            .Ok(())
+        }
+        _ => .Err(EngineFault.new("validation_failed", "presentation.startup must be an object"))
+    }
+}
+
+priv fn validate_ui_window_options(v: std.json.Value) -> Result<(), EngineFault> {
+    match v {
+        .Object { keys, values } => {
+            if keys.len() != 1u64 || keys[0u64] != "mode" {
+                return .Err(EngineFault.new("validation_failed", "presentation.window needs a mode: windowed, borderless or fullscreen"))
+            }
+            let ok = match values[0u64].as_str() {
+                .Some(m) => m == "windowed" || m == "borderless" || m == "fullscreen"
+                .None => false
+            }
+            if !ok {
+                return .Err(EngineFault.new("validation_failed", "presentation.window needs a mode: windowed, borderless or fullscreen"))
+            }
+            .Ok(())
+        }
+        _ => .Err(EngineFault.new("validation_failed", "presentation.window needs a mode: windowed, borderless or fullscreen"))
+    }
+}
+
+priv fn has_camera_entity(p: Project, id: str) -> bool {
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        if e.id == id && e.components.contains("Camera") { return true }
+    }
+    false
+}
+
+/// Validates a project's portable UI config, presentation settings, CSS, JSX, and asset references
+/// matching `origin/main:crates/engine/src/ui.rs::validate`.
+pub fn validate_project_ui_spec(p: Project) -> Result<(), EngineFault> {
+    if p.ui_json == "null" || p.ui_json.trim().is_empty() { return .Ok(()) }
+    let uv = parse_json_obj(p.ui_json)?
+    if uv.get_view("version") is .Some(vv) {
+        if vv.as_u64() != .Some(1u64) {
+            return .Err(EngineFault.new("validation_failed", "ui.version must be 1"))
+        }
+    }
+    if uv.get_view("presentation") is .Some(pres) {
+        if !(pres is .Null) {
+            let enc = std.json.encode<std.json.Value>(pres)
+            if enc.len() >= 262144u64 {
+                return .Err(EngineFault.new("validation_failed", "presentation exceeds 256 KiB limit"))
+            }
+            match pres {
+                .Object { keys, values } => {
+                    for i in 0u64..keys.len() {
+                        let k = keys[i]
+                        let val = values[i]
+                        if k == "startup" {
+                            validate_ui_startup_options(val)?
+                        } else if k == "window" {
+                            validate_ui_window_options(val)?
+                        } else if k == "openingCamera" || k == "camera" {
+                            let cam_id = match val.as_str() {
+                                .Some(s) => s
+                                .None => return .Err(EngineFault.new("validation_failed", "no ${k} entity named non-string"))
+                            }
+                            if !has_camera_entity(p, cam_id) {
+                                return .Err(EngineFault.new("validation_failed", "no ${k} entity named ${cam_id}"))
+                            }
+                        } else if k == "workload" {
+                            match val {
+                                .Object { keys: wk, values: wv } => {
+                                    for wi in 0u64..wk.len() {
+                                        let fk = wk[wi]
+                                        if fk != "name" && fk != "expect" && fk != "start" && fk != "actions" {
+                                            return .Err(EngineFault.new("validation_failed", "expected name, expect, start or actions in presentation.workload"))
+                                        }
+                                        if fk == "expect" && !(wv[wi] is .Object { .. }) {
+                                            return .Err(EngineFault.new("validation_failed", "workload.expect needs count expectations"))
+                                        }
+                                    }
+                                }
+                                _ => return .Err(EngineFault.new("validation_failed", "presentation.workload needs a profile schedule"))
+                            }
+                        } else if k == "audio" || k == "controls" {
+                            if !(val is .Object { .. }) {
+                                return .Err(EngineFault.new("validation_failed", "presentation.${k} must be an object"))
+                            }
+                        } else {
+                            return .Err(EngineFault.new("validation_failed", "presentation accepts openingCamera, camera, audio, controls, workload, startup, window and up to 256 KiB"))
+                        }
+                    }
+                }
+                _ => return .Err(EngineFault.new("validation_failed", "presentation must be an object"))
+            }
+        }
+    }
+    if uv.get_view("fonts") is .Some(.Object { keys: _, values }) {
+        for i in 0u64..values.len() {
+            let aid = values[i].as_str() ?? ""
+            if aid == "builtin:mono" { continue }
+            let ok = match p.assets.get_view(aid) {
+                .Some(a) => a.format == "ttf" || a.format == "otf" || a.format == "glyphs"
+                .None => false
+            }
+            if !ok {
+                return .Err(EngineFault.new("validation_failed", "missing UI font ${aid}"))
+            }
+        }
+    }
+    if uv.get_view("images") is .Some(.Object { keys: _, values }) {
+        for i in 0u64..values.len() {
+            let aid = values[i].as_str() ?? ""
+            let ok = match p.assets.get_view(aid) {
+                .Some(a) => a.format == "png" || a.format == "svg"
+                .None => false
+            }
+            if !ok {
+                return .Err(EngineFault.new("validation_failed", "missing UI image ${aid}"))
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn compile_ui_package_core(
+    p: Project,
+    uv: std.json.Value,
+    move font_files: Vec<(str, Vec<u8>)>,
+    image_files: [(str, str, Vec<u8>)],
+    move license_files: Vec<(str, Vec<u8>)>,
+    native: bool,
+) -> Result<CookedUiResult, EngineFault> {
+    let css = j_opt_str(uv, "css") ?? ""
+    let jsx = j_opt_str(uv, "jsx") ?? ""
+    let js_code = if jsx.trim().is_empty() {
+        ""
+    } else {
+        interface.jsx_transform(jsx) catch {
+            e => return .Err(EngineFault.new("validation_failed", "UI JSX compile error: ${e.message()}"))
+        }
+    }
+    let code_bytes = std.bytes.of_str(js_code)
+    let code_len = code_bytes.len()
+    let pkg = interface.Package.from_project_assets(uv, css, move code_bytes, move font_files, image_files, native) catch {
+        e => return .Err(EngineFault.new("validation_failed", "UI package build failed: ${e.message()}"))
+    }
+    let style_rules = pkg.sheet.len()
+    let font_count = pkg.fonts.faces.len()
+    let image_count = pkg.images.len()
+    let pui = pkg.encode_pui_for(css, native) catch {
+        e => return .Err(EngineFault.new("validation_failed", "failed to encode interface.pui: ${e.message()}"))
+    }
+    // Roundtrip check to prove the emitted PUI0001 binary envelope is 100% valid & loadable!
+    let _ = interface.Package.open_pui(pui.view_of()) catch {
+        e => return .Err(EngineFault.new("validation_failed", "interface.pui failed roundtrip verification: ${e.message()}"))
+    }
+    let is_planar = match uv.get_view("plane") {
+        .Some(.Object { .. }) => true
+        _ => false
+    }
+    let presentation_json: Option<str> = match uv.get_view("presentation") {
+        .Some(pv) => {
+            if pv is .Null { .None } else { .Some(std.json.encode<std.json.Value>(pv)) }
+        }
+        .None => .None
+    }
+    .Ok(CookedUiResult {
+        pui_bytes: move pui
+        style_rules
+        font_count
+        image_count
+        code_bytes: code_len
+        is_planar
+        presentation_json
+        license_files: move license_files
+    })
+}
+
+priv fn lookup_mem_asset(asset_blobs: pe_codec.SortedMap<Vec<u8>>, aid: str, a: AssetRecord) -> Option<Vec<u8>> {
+    if asset_blobs.get_view(aid) is .Some(v) {
+        let out = Vec.with_capacity<u8>(v.len())
+        out.push_bytes(v.view_of())
+        return .Some(move out)
+    }
+    if is_hex_64(a.digest) {
+        if asset_blobs.get_view(".engine/blobs/${a.digest}") is .Some(v) {
+            let out = Vec.with_capacity<u8>(v.len())
+            out.push_bytes(v.view_of())
+            return .Some(move out)
+        }
+    }
+    if asset_blobs.get_view(a.source) is .Some(v) {
+        let out = Vec.with_capacity<u8>(v.len())
+        out.push_bytes(v.view_of())
+        return .Some(move out)
+    }
+    if is_hex_64(a.digest) {
+        if asset_blobs.get_view(a.digest) is .Some(v) {
+            let out = Vec.with_capacity<u8>(v.len())
+            out.push_bytes(v.view_of())
+            return .Some(move out)
+        }
+    }
+    .None
+}
+
+/// Pure-in-memory UI cooking (zero `std.sys.Fs` capability; used by `pack_project_bundle`).
+pub fn cook_project_interface_pui_mem(
+    p: Project,
+    asset_blobs: pe_codec.SortedMap<Vec<u8>>,
+    native: bool,
+) -> Result<Option<CookedUiResult>, EngineFault> {
+    if p.ui_json == "null" || p.ui_json.trim().is_empty() { return .Ok(.None) }
+    validate_project_ui_spec(p)?
+    let uv = parse_json_obj(p.ui_json)?
+    let font_files = Vec.new<(str, Vec<u8>)>()
+    let has_system = false
+    let uses_mono = false
+    let builtin_ttf = build_builtin_system_ttf()
+
+    if uv.get_view("fonts") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let slot = keys[i]
+            let aid = values[i].as_str() ?? ""
+            if slot == "system" { has_system = true }
+            if aid == "builtin:mono" {
+                uses_mono = true
+                let copy = Vec.with_capacity<u8>(builtin_ttf.len())
+                copy.push_bytes(builtin_ttf.view_of())
+                font_files.push((slot.clone(), move copy))
+            } else if p.assets.get_view(aid) is .Some(asset) {
+                match lookup_mem_asset(asset_blobs, aid, asset) {
+                    .Some(raw) => font_files.push((slot.clone(), move raw))
+                    .None => {
+                        let copy = Vec.with_capacity<u8>(builtin_ttf.len())
+                        copy.push_bytes(builtin_ttf.view_of())
+                        font_files.push((slot.clone(), move copy))
+                    }
+                }
+            }
+        }
+    }
+    if !has_system {
+        let sys_copy = Vec.with_capacity<u8>(builtin_ttf.len())
+        sys_copy.push_bytes(builtin_ttf.view_of())
+        font_files.push(("system", move sys_copy))
+    }
+
+    let image_files = Vec.new<(str, str, Vec<u8>)>()
+    if uv.get_view("images") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let slot = keys[i]
+            let aid = values[i].as_str() ?? ""
+            if p.assets.get_view(aid) is .Some(asset) {
+                if lookup_mem_asset(asset_blobs, aid, asset) is .Some(raw) {
+                    image_files.push((slot.clone(), asset.format.clone(), move raw))
+                }
+            }
+        }
+    }
+
+    let licenses = Vec.new<(str, Vec<u8>)>()
+    if !has_system {
+        licenses.push(("ubuntu-font-license.txt", std.bytes.of_str("Ubuntu Font Licence 1.0 (https://ubuntu.com/legal/font-licence)\n")))
+    }
+    if uses_mono {
+        licenses.push(("hack-font-license.txt", std.bytes.of_str("Hack Font License (MIT / Bitstream Vera)\n")))
+    }
+    .Ok(.Some(compile_ui_package_core(p, uv, move font_files, image_files.view_of(), move licenses, native)?))
+}
+
+/// Resolves a project asset's backing file on disk, preferring the private content-addressed store
+/// `.engine/blobs/<digest>` and falling back to `asset.source` (`assets/data/<digest>.<format>`),
+/// matching `origin/main:crates/engine/src/assets.rs::path`.
+pub fn project_asset_path_on_disk(project_dir: str, asset: AssetRecord) -> Result<Option<str>, EngineFault> needs { std.sys.Fs } {
+    if is_hex_64(asset.digest) {
+        let blob_full = resolve_project_path(project_dir, ".engine/blobs/${asset.digest}")?
+        if (try std.sys.Fs.stat(blob_full)) is .Ok(st) {
+            if st.kind is std.sys.FileKind.File {
+                return .Ok(.Some(blob_full))
+            }
+        }
+    }
+    let src_full = resolve_project_path(project_dir, asset.source)?
+    if (try std.sys.Fs.stat(src_full)) is .Ok(st) {
+        if st.kind is std.sys.FileKind.File {
+            return .Ok(.Some(src_full))
+        }
+    }
+    .Ok(.None)
+}
+
+/// Checks that every runtime-used asset has its immutable payload present in `.engine/blobs/<digest>`
+/// or `assets/data/<digest>.<format>`, matching `origin/main:crates/engine/src/assets.rs::check_sources`.
+pub fn check_project_asset_sources(project_dir: str, p: Project) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    let gone = Vec.new<str>()
+    for i in 0u64..p.assets.len() {
+        if p.assets.key_at(i) is .Some(k) && p.assets.val_at_view(i) is .Some(asset) {
+            if asset_users(p, k).is_empty() { continue }
+            if project_asset_path_on_disk(project_dir, asset)? is .None {
+                gone.push("${k} (${asset.source})")
+            }
+        }
+    }
+    if !gone.is_empty() {
+        let named = if gone.len() > 5u64 { 5u64 } else { gone.len() }
+        let more = gone.len() - named
+        let jb = std.bytes.Bytes.with_capacity(128u64)
+        jb.push_str("the source files of these assets are missing from the project folder: ")
+        for i in 0u64..named {
+            if i > 0u64 { jb.push_str(", ") }
+            jb.push_str(gone[i])
+        }
+        if more > 0u64 { jb.push_str(" and ${more} more") }
+        return .Err(EngineFault.new("missing_asset", jb.into_str_lossy()))
+    }
+    .Ok(())
+}
+
+/// Reads and BLAKE3-verifies a project asset from disk, preferring `.engine/blobs/<digest>` and
+/// falling back to `asset.source` (`assets/data/<digest>.<format>`), matching
+/// `origin/main:crates/engine/src/assets.rs::bytes`.
+pub fn read_verified_project_asset(project_dir: str, aid: str, asset: AssetRecord) -> Result<Vec<u8>, EngineFault> needs { std.sys.Fs } {
+    let .Some(full) = project_asset_path_on_disk(project_dir, asset)? else {
+        return .Err(EngineFault.new("missing_asset", "cannot read asset '${aid}' at '${asset.source}'"))
+    }
+    let raw = std.sys.Fs.read(full) catch {
+        _ => return .Err(EngineFault.new("missing_asset", "cannot read asset '${aid}' at '${asset.source}'"))
+    }
+    let actual = pe_codec.digest(raw.view_of())
+    if (asset.bytes > 0u64 && raw.len() != asset.bytes) || actual != asset.digest {
+        return .Err(EngineFault.new("corrupt_asset", "asset '${aid}' at '${asset.source}' does not match its BLAKE3 digest"))
+    }
+    .Ok(move raw)
+}
+
+priv fn read_license_or_fallback(engine_home: Option<str>, rel: str, fallback: str) -> Vec<u8> needs { std.sys.Fs } {
+    if engine_home is .Some(home) {
+        if (try std.sys.Fs.read("${home}/${rel}")) is .Ok(raw) {
+            if raw.len() > 0u64 { return move raw }
+        }
+    }
+    std.bytes.of_str(fallback)
+}
+
+/// Disk-backed UI cooking loading real project TTF/OTF/UIRG fonts, real PNG/SVG images,
+/// and real license texts from `project_dir` and `engine_home`.
+pub fn cook_project_interface_pui_disk(
+    p: Project,
+    project_dir: str,
+    engine_home: Option<str>,
+    native: bool,
+) -> Result<Option<CookedUiResult>, EngineFault> needs { std.sys.Fs } {
+    if p.ui_json == "null" || p.ui_json.trim().is_empty() { return .Ok(.None) }
+    validate_project_ui_spec(p)?
+    let uv = parse_json_obj(p.ui_json)?
+    let font_files = Vec.new<(str, Vec<u8>)>()
+    let has_system = false
+    let uses_mono = false
+
+    if uv.get_view("fonts") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let slot = keys[i]
+            let aid = values[i].as_str() ?? ""
+            if slot == "system" { has_system = true }
+            if aid == "builtin:mono" {
+                uses_mono = true
+                font_files.push((slot.clone(), load_disk_builtin_font(engine_home, true)))
+            } else {
+                let .Some(asset) = p.assets.get_view(aid) else {
+                    return .Err(EngineFault.new("validation_failed", "missing UI font ${aid}"))
+                }
+                let raw = read_verified_project_asset(project_dir, aid, asset)?
+                font_files.push((slot.clone(), move raw))
+            }
+        }
+    }
+    if !has_system {
+        font_files.push(("system", load_disk_builtin_font(engine_home, false)))
+    }
+
+    let image_files = Vec.new<(str, str, Vec<u8>)>()
+    if uv.get_view("images") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let slot = keys[i]
+            let aid = values[i].as_str() ?? ""
+            let .Some(asset) = p.assets.get_view(aid) else {
+                return .Err(EngineFault.new("validation_failed", "missing UI image ${aid}"))
+            }
+            let raw = read_verified_project_asset(project_dir, aid, asset)?
+            image_files.push((slot.clone(), asset.format.clone(), move raw))
+        }
+    }
+
+    let licenses = Vec.new<(str, Vec<u8>)>()
+    if !has_system {
+        licenses.push((
+            "ubuntu-font-license.txt",
+            read_license_or_fallback(engine_home, "licenses/ubuntu-font.txt", "Ubuntu Font Licence 1.0 (https://ubuntu.com/legal/font-licence)\n"),
+        ))
+    }
+    if uses_mono {
+        licenses.push((
+            "hack-font-license.txt",
+            read_license_or_fallback(engine_home, "licenses/hack-font.txt", "Hack Font License (MIT / Bitstream Vera)\n"),
+        ))
+    }
+    .Ok(.Some(compile_ui_package_core(p, uv, move font_files, image_files.view_of(), move licenses, native)?))
+}
+
+// ---------------------------------------------------------------------------
+// Scenery, Model, Surface/Material & Sky Cooking (`packages/art` `art.cook_scene`)
+// ---------------------------------------------------------------------------
+
+pub struct CookedSceneryResult {
+    pub files: pe_codec.SortedMap<Vec<u8>>
+    pub model_count: u64
+    pub material_layer_count: u64
+    pub page_count: u64
+    pub has_sky: bool
+    pub faults: Vec<str>
+    pub lacks: Vec<str>
+    pub is_native_target: bool
+    pub target_name: str
+}
+
+priv fn finalize_cooked_scenery(
+    world_proj: world.Project,
+    move cooked: art.CookedScene,
+    fail_on_faults: bool,
+) -> Result<CookedSceneryResult, EngineFault> {
+    let faults = Vec.new<str>()
+    for i in 0u64..cooked.faults.len() {
+        faults.push("${cooked.faults[i].path}: ${cooked.faults[i].message}")
+    }
+    let lacks = Vec.new<str>()
+    for i in 0u64..cooked.lacks.len() {
+        lacks.push("${cooked.lacks[i].path}: ${cooked.lacks[i].message}")
+    }
+    if fail_on_faults && !faults.is_empty() {
+        return .Err(EngineFault.new("cook_failed", "scene cooking failed: ${faults[0u64]}"))
+    }
+    let model_count: u64 = 0u64
+    let mat_count: u64 = 0u64
+    let page_count: u64 = 0u64
+    if cooked.files.get_view("scenery.json") is .Some(sc) {
+        if (try art.Catalogue.read(sc.view_of())) is .Ok(cat) {
+            model_count = cat.models.len()
+            mat_count = cat.scene.materials.len()
+            page_count = cat.scene.pages.len()
+        }
+    }
+    let has_sky = cooked.files.contains("world.sky")
+    let target = world_proj.budgets().target
+    let is_native = target == .Native
+    let target_name = match target {
+        .Web => "web"
+        .Native => "native"
+        .Any => "any"
+    }
+    .Ok(CookedSceneryResult {
+        files: move cooked.files
+        model_count
+        material_layer_count: mat_count
+        page_count
+        has_sky
+        faults: move faults
+        lacks: move lacks
+        is_native_target: is_native
+        target_name
+    })
+}
+
+/// Computes the canonical export folder prefix for `level_name` matching
+/// `origin/main:crates/engine/src/levels.rs::prefix` and `web/levels.mjs`:
+/// - `""` for the opening level (or streamed cell worlds sharing one shell)
+/// - `"levels/<20-lower-hex-blake3>/"` for every other discrete level.
+pub fn level_export_prefix(initial: str, streamed: bool, level_name: str) -> str {
+    if level_name == initial || streamed {
+        ""
+    } else {
+        let digest = pe_codec.digest_str(level_name)
+        "levels/${digest[0u64..20u64]}/"
+    }
+}
+
+/// Whether `prefix` matches the exact `web/levels.mjs` non-initial level folder pattern
+/// `/^levels\/[0-9a-f]{20}\/$/`.
+pub fn is_valid_level_folder_prefix(prefix: str) -> bool {
+    let b: [u8] = prefix
+    if b.len() != 28u64 { return false }
+    if !prefix.starts_with("levels/") || b[27u64] != 47u8 { return false }
+    for i in 7u64..27u64 {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn find_level_opening_camera(p: Project, map: LevelMap, level: str) -> Result<str, EngineFault> {
+    let own = map.definition(level)?
+    let told = j_opt_str(own, "camera")
+    let shared_cam: Option<str> = .None
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        if !e.components.contains("Camera") || !map.has(e.id, level) { continue }
+        if told is .Some(name) && name != e.id { continue }
+        if (map.owners.get_cloned(e.id) ?? "") != "" {
+            return .Ok(e.id.clone())
+        }
+        if shared_cam is .None {
+            shared_cam = .Some(e.id.clone())
+        }
+    }
+    match shared_cam {
+        .Some(id) => .Ok(id)
+        .None => .Err(EngineFault.new("validation_failed", "${level}: missing opening Camera in the level or shared roots"))
+    }
+}
+
+/// Scopes `p` to a single discrete level for scenery cooking, matching
+/// `origin/main:crates/world/src/levels/layout.rs::project_with_ground` (entities filtered to
+/// the level + shared roots, opening camera rotated to index 0 while preserving order of all
+/// other entities, level terrain & environment overrides applied).
+priv fn scope_level_for_cook(p: Project, map: LevelMap, level: str) -> Result<Project, EngineFault> {
+    let cam_id = find_level_opening_camera(p, map, level)?
+    let active = scope_project_for_level(p, .Some(level.clone()))?
+    let cam_pos: Option<u64> = .None
+    for i in 0u64..active.scene.entities.len() {
+        if active.scene.entities[i].id == cam_id {
+            cam_pos = .Some(i)
+            break
+        }
+    }
+    if cam_pos is .Some(idx) && idx > 0u64 {
+        let ordered = Vec.with_capacity<EntityDoc>(active.scene.entities.len())
+        ordered.push(active.scene.entities[idx].clone_doc())
+        for i in 0u64..active.scene.entities.len() {
+            if i != idx { ordered.push(active.scene.entities[i].clone_doc()) }
+        }
+        active.scene.entities = move ordered
+        let spath = scene_path(active.game.scene)
+        if file_value(active.files, spath) is .Ok(scene_v) {
+            if scene_v.get_view("entities") is .Some(.List { items }) {
+                let j_idx: Option<u64> = .None
+                for i in 0u64..items.len() {
+                    if id_of(items[i]) == cam_id {
+                        j_idx = .Some(i)
+                        break
+                    }
+                }
+                if j_idx is .Some(ji) && ji > 0u64 {
+                    let ordered_j = Vec.with_capacity<std.json.Value>(items.len())
+                    ordered_j.push(items[ji].clone())
+                    for i in 0u64..items.len() {
+                        if i != ji { ordered_j.push(items[i].clone()) }
+                    }
+                    set_member(mut scene_v, "entities", list_value(move ordered_j))
+                    let _ = active.files.set_json(spath, scene_v)
+                }
+            }
+        }
+    }
+    .Ok(move active)
+}
+
+priv fn build_level_cell_patch(p: Project, map: LevelMap, level: str) -> Option<art.CellTerrainPatch> {
+    let .Some(cells_v) = map.config.get_view("cells") else { return .None }
+    let .Some(tv) = cells_v.get_view("terrain") else { return .None }
+    if !tv.is_object() { return .None }
+    let tmp = p.clone_project()
+    if file_value(tmp.files, "game.json") is .Ok(game) {
+        if take_member(mut game, "play") is .Some(play_v) {
+            if take_member(mut play_v, "levels") is .Some(lv_v) {
+                set_member(mut lv_v, "initial", text_value(level))
+                set_member(mut play_v, "levels", move lv_v)
+            }
+            set_member(mut game, "play", move play_v)
+        }
+        let _ = tmp.files.set_json("game.json", game)
+    }
+    let reading = pe_project.game_project_playable(tmp.files)
+    art.scene_cell_patch(reading.project)
+}
+
+priv fn parse_cell_coord_val(v: std.json.Value) -> Option<world.CellCoord> {
+    let .List { items } = v else { return .None }
+    if items.len() != 3u64 { return .None }
+    let x = items[0u64].as_i64()?
+    let y = items[1u64].as_i64()?
+    let z = items[2u64].as_i64()?
+    .Some(world.CellCoord.new(x.to_i32(), y.to_i32(), z.to_i32()))
+}
+
+/// Builds canonical `levels.json` matching `origin/main:crates/engine/src/levels.rs::catalog` +
+/// `cells.rs::index`, `web/runtime.mjs`, and `web/levels.mjs`.
+priv fn build_levels_catalog_json(
+    p: Project,
+    map: LevelMap,
+    scene_names: [str],
+    cooked_files: pe_codec.SortedMap<Vec<u8>>,
+) -> Result<str, EngineFault> {
+    let jb = JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"version\":1,\"initial\":")
+    jb.push_str(map.initial)
+    jb.push_raw(",\"scenes\":{")
+    for i in 0u64..scene_names.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let name = scene_names[i]
+        jb.push_str(name)
+        jb.push_byte(58u8)
+        jb.push_str(level_export_prefix(map.initial, false, name))
+    }
+    jb.push_raw("},\"cancelInput\":")
+    match j_opt_str(map.config, "cancelInput") {
+        .Some(act) => jb.push_str(act)
+        .None => jb.push_raw("null")
+    }
+
+    if map.config.get_view("cells") is .Some(cells_v) && cells_v.is_object() {
+        let size = j_opt_u64(cells_v, "size", 64u64)?
+        let max_bytes: u64 = match cells_v.get_view("prefetch") {
+            .Some(pv) if pv.is_object() => j_opt_u64(pv, "maxBytes", 16777216u64)?
+            _ => 0u64
+        }
+        let origins = pe_codec.SortedMap.new<world.CellCoord>()
+        if cells_v.get_view("origins") is .Some(.Object { keys, values }) {
+            for i in 0u64..keys.len() {
+                if parse_cell_coord_val(values[i]) is .Some(coord) {
+                    let _ = origins.insert(keys[i].clone(), coord)
+                }
+            }
+        }
+
+        jb.push_raw(",\"cells\":{\"size\":")
+        jb.push_u64(size)
+        jb.push_raw(",\"maxBytes\":")
+        jb.push_u64(max_bytes)
+        jb.push_raw(",\"packages\":{")
+        for i in 0u64..scene_names.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            let name = scene_names[i]
+            let folder = level_export_prefix(map.initial, false, name)
+            let manifest_file = "${folder}scenery.json"
+            let .Some(sc_raw) = cooked_files.get_view(manifest_file) else {
+                return .Err(EngineFault.new("cook_failed", "missing cooked '${manifest_file}' for level '${name}'"))
+            }
+            let cat = art.Catalogue.read(sc_raw.view_of()) catch {
+                e => return .Err(EngineFault.new("cook_failed", "invalid cooked '${manifest_file}': ${e}"))
+            }
+            let (foundation, detail) = cell_level_file_lists(cat.scene, folder, manifest_file)
+            if !cat.scene.materials.is_empty() {
+                foundation.push("${folder}materials/coarse.mat")
+                for li in 0u64..cat.scene.materials.len() {
+                    let l = cat.scene.materials[li]
+                    detail.push("${folder}materials/${l.slot}-256.mat")
+                    detail.push("${folder}materials/${l.slot}-512.mat")
+                    if l.detail_edge is .Some(de) {
+                        detail.push("${folder}materials/${l.slot}-${de}.mat")
+                    }
+                    if l.virtual_edge is .Some(ve) {
+                        let vps = art.vt_pages(ve)
+                        for vi in 0u64..vps.len() {
+                            let c = vps[vi]
+                            detail.push("${folder}${art.vt_page_file(l.slot, c.level, c.x, c.y)}")
+                        }
+                    }
+                }
+            }
+            if cooked_files.contains("${folder}world.sky") {
+                foundation.push("${folder}world.sky")
+                if cat.scene.background_width > 0u32 && cooked_files.contains("${folder}background.sky") {
+                    detail.push("${folder}background.sky")
+                }
+            }
+            let fbytes: u64 = 0u64
+            for fi in 0u64..foundation.len() {
+                if cooked_files.get_view(foundation[fi]) is .Some(fb) {
+                    fbytes += fb.len()
+                }
+            }
+            let orig = origins.get_cloned(name) ?? world.CellCoord.zero()
+            let neighbors = Vec.new<str>()
+            for oi in 0u64..scene_names.len() {
+                let other = scene_names[oi]
+                if other == name { continue }
+                if origins.get_cloned(other) is .Some(oo) {
+                    if world.cell_distance(orig, oo) == 1u32 {
+                        neighbors.push(other.clone())
+                    }
+                }
+            }
+            let tracks = Vec.new<str>()
+            if cells_v.get_view("tracks") is .Some(.Object { keys: tk, values: tv }) {
+                for ti in 0u64..tk.len() {
+                    if j_opt_str(tv[ti], "entity") is .Some(ent) {
+                        if map.owners.get_cloned(ent) == .Some(name.clone()) {
+                            tracks.push(tk[ti].clone())
+                        }
+                    }
+                }
+                pe_codec.sort_strings(mut tracks)
+            }
+
+            jb.push_str(name)
+            jb.push_raw(":{\"origin\":[")
+            jb.push_i64(orig.x.to_i64()); jb.push_byte(44u8)
+            jb.push_i64(orig.y.to_i64()); jb.push_byte(44u8)
+            jb.push_i64(orig.z.to_i64())
+            jb.push_raw("],\"neighbors\":"); jb.push_str_list(neighbors.view_of())
+            jb.push_raw(",\"foundation\":"); jb.push_str_list(foundation.view_of())
+            jb.push_raw(",\"foundationBytes\":"); jb.push_u64(fbytes)
+            jb.push_raw(",\"detail\":"); jb.push_str_list(detail.view_of())
+            jb.push_raw(",\"tracks\":"); jb.push_str_list(tracks.view_of())
+            jb.push_byte(125u8)
+        }
+        let audio_shared = Vec.new<str>()
+        audio_shared.push("world.json")
+        for ai in 0u64..p.assets.len() {
+            if p.assets.key_at(ai) is .Some(aid) && p.assets.val_at_view(ai) is .Some(asset) {
+                if asset.format == "wav" && is_audio_asset_used(p, aid) {
+                    audio_shared.push("audio/${aid.to_owned()}.wav")
+                }
+            }
+        }
+        jb.push_raw("},\"shared\":{\"terrain\":[\"world.json\"],\"collision\":[\"world.json\"],\"navigation\":[\"world.json\"],\"audio\":")
+        jb.push_str_list(audio_shared.view_of())
+        jb.push_raw(",\"gameplay\":[\"world.json\",\"orders.venom\"]}}")
+    }
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+priv fn accumulate_cooked_level_files(
+    level_name: str,
+    prefix: str,
+    move cooked: art.CookedScene,
+    fail_on_faults: bool,
+    mut all_files: pe_codec.SortedMap<Vec<u8>>,
+    mut total_models: u64,
+    mut total_mats: u64,
+    mut total_pages: u64,
+    mut has_sky: bool,
+    mut all_faults: Vec<str>,
+    mut all_lacks: Vec<str>,
+) -> Result<(), EngineFault> {
+    for i in 0u64..cooked.faults.len() {
+        all_faults.push("level ${level_name}: ${cooked.faults[i].path}: ${cooked.faults[i].message}")
+    }
+    for i in 0u64..cooked.lacks.len() {
+        all_lacks.push("level ${level_name}: ${cooked.lacks[i].path}: ${cooked.lacks[i].message}")
+    }
+    if fail_on_faults && !cooked.faults.is_empty() {
+        return .Err(EngineFault.new("cook_failed", "scene cooking failed for level '${level_name}': ${cooked.faults[0u64].path}: ${cooked.faults[0u64].message}"))
+    }
+    if cooked.files.get_view("scenery.json") is .Some(sc) {
+        if (try art.Catalogue.read(sc.view_of())) is .Ok(cat) {
+            total_models += cat.models.len()
+            total_mats += cat.scene.materials.len()
+            total_pages += cat.scene.pages.len()
+        }
+    }
+    if cooked.files.contains("world.sky") { has_sky = true }
+    for fi in 0u64..cooked.files.len() {
+        if cooked.files.key_at(fi) is .Some(k) && cooked.files.val_at_view(fi) is .Some(v) {
+            let dest_key = "${prefix}${k.to_owned()}"
+            if all_files.contains(dest_key) {
+                return .Err(EngineFault.new("cook_failed", "duplicate level resource '${dest_key}'"))
+            }
+            let copy = Vec.with_capacity<u8>(v.len())
+            copy.push_bytes(v.view_of())
+            let _ = all_files.insert(move dest_key, move copy)
+        }
+    }
+    .Ok(())
+}
+
+priv fn cook_project_levels_scenery_mem(
+    p: Project,
+    map: LevelMap,
+    asset_blobs: pe_codec.SortedMap<Vec<u8>>,
+    fail_on_faults: bool,
+    reader: Option<pe_plugin.ModelReader> = .None,
+) -> Result<CookedSceneryResult, EngineFault> {
+    let base_reading = pe_project.game_project_playable(p.files)
+    let target = base_reading.project.budgets().target
+    let is_native = target == .Native
+    let target_name = match target {
+        .Web => "web"
+        .Native => "native"
+        .Any => "any"
+    }
+
+    let scene_names = match map.config.get_view("scenes") {
+        .Some(scenes) => member_names(scenes)
+        .None => Vec.new<str>()
+    }
+    pe_codec.sort_strings(mut scene_names)
+
+    let all_files = pe_codec.SortedMap.new<Vec<u8>>()
+    let total_models: u64 = 0u64
+    let total_mats: u64 = 0u64
+    let total_pages: u64 = 0u64
+    let has_sky = false
+    let all_faults = Vec.new<str>()
+    let all_lacks = Vec.new<str>()
+
+    for si in 0u64..scene_names.len() {
+        let level_name = scene_names[si]
+        let prefix = level_export_prefix(map.initial, false, level_name)
+        let scoped = scope_level_for_cook(p, map, level_name)?
+        let cell_patch = build_level_cell_patch(p, map, level_name)
+        let reading = pe_project.game_project_playable(scoped.files)
+        let world_proj = move reading.project
+        scoped.select_bake(mut world_proj,.Some(level_name.clone()))
+        let wanted = art.scene_assets(world_proj)
+        let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+        for i in 0u64..wanted.len() {
+            let aid = wanted[i]
+            if p.assets.get_view(aid) is .Some(asset) {
+                match lookup_mem_asset(asset_blobs, aid, asset) {
+                    .Some(raw) => {
+                    let model = if pe_plugin.model_exchange_format(asset.format) { model_source_bytes(reader, asset, move raw)? } else { move raw }
+                    let _ = sources.insert(aid.clone(), .Ok(move model))
+                }
+                    .None => { let _ = sources.insert(aid.clone(), .Err("asset bytes not loaded in memory")) }
+                }
+            }
+        }
+        let cooked = art.cook_player_scene(world_proj, sources, pe_stock.DesktopPluginSet.static_water(world_proj), cell_patch, .None, reading.library) catch {
+            e => return .Err(EngineFault.new("cook_failed", "cook level '${level_name}': art.cook_scene failed: ${e}"))
+        }
+        accumulate_cooked_level_files(
+            level_name, prefix, move cooked, fail_on_faults,
+            mut all_files, mut total_models, mut total_mats, mut total_pages, mut has_sky, mut all_faults, mut all_lacks,
+        )?
+    }
+
+    let levels_json = build_levels_catalog_json(p, map, scene_names.view_of(), all_files)?
+    let _ = all_files.insert("levels.json", std.bytes.of_str(levels_json))
+
+    .Ok(CookedSceneryResult {
+        files: move all_files
+        model_count: total_models
+        material_layer_count: total_mats
+        page_count: total_pages
+        has_sky
+        faults: move all_faults
+        lacks: move all_lacks
+        is_native_target: is_native
+        target_name
+    })
+}
+
+priv fn cook_project_levels_scenery_disk(
+    p: Project,
+    map: LevelMap,
+    project_dir: str,
+    fail_on_faults: bool,
+    reader: Option<pe_plugin.ModelReader> = .None,
+) -> Result<CookedSceneryResult, EngineFault> needs { std.sys.Fs } {
+    let base_reading = pe_project.game_project_playable(p.files)
+    let target = base_reading.project.budgets().target
+    let is_native = target == .Native
+    let target_name = match target {
+        .Web => "web"
+        .Native => "native"
+        .Any => "any"
+    }
+
+    let scene_names = match map.config.get_view("scenes") {
+        .Some(scenes) => member_names(scenes)
+        .None => Vec.new<str>()
+    }
+    pe_codec.sort_strings(mut scene_names)
+
+    let all_files = pe_codec.SortedMap.new<Vec<u8>>()
+    let disk_cache = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let total_models: u64 = 0u64
+    let total_mats: u64 = 0u64
+    let total_pages: u64 = 0u64
+    let has_sky = false
+    let all_faults = Vec.new<str>()
+    let all_lacks = Vec.new<str>()
+
+    let shelf = CookPartsShelf.of(project_dir)
+    for si in 0u64..scene_names.len() {
+        let level_name = scene_names[si]
+        let prefix = level_export_prefix(map.initial, false, level_name)
+        let scoped = scope_level_for_cook(p, map, level_name)?
+        let cell_patch = build_level_cell_patch(p, map, level_name)
+        let reading = pe_project.game_project_playable(scoped.files)
+        let world_proj = move reading.project
+        scoped.select_bake(mut world_proj,.Some(level_name.clone()))
+        let wanted = art.scene_assets(world_proj)
+        let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+        for i in 0u64..wanted.len() {
+            let aid = wanted[i]
+            if !disk_cache.contains(aid) {
+                if p.assets.get_view(aid) is .Some(asset) {
+                    match renderer_asset_bytes(project_dir, aid, asset, reader) {
+                        .Ok(raw) => { let _ = disk_cache.insert(aid.clone(), .Ok(move raw)) }
+                        .Err(f) => { let _ = disk_cache.insert(aid.clone(), .Err(f.message.clone())) }
+                    }
+                }
+            }
+            match disk_cache.get_view(aid) {
+                .Some(.Ok(cached)) => {
+                    let copy = Vec.with_capacity<u8>(cached.len())
+                    copy.push_bytes(cached.view_of())
+                    let _ = sources.insert(aid.clone(), .Ok(move copy))
+                }
+                .Some(.Err(why)) => { let _ = sources.insert(aid.clone(), .Err(why.clone())) }
+                .None => {}
+            }
+        }
+        let cache_key = cook_scenery_cache_key("level", level_name, p, scoped, sources, fail_on_faults)
+        if shelf_load_cooked_scenery(mut shelf, cache_key) is .Some(cached_lvl) {
+            for fi in 0u64..cached_lvl.faults.len() { all_faults.push("level ${level_name}: ${cached_lvl.faults[fi]}") }
+            for li in 0u64..cached_lvl.lacks.len() { all_lacks.push("level ${level_name}: ${cached_lvl.lacks[li]}") }
+            total_models += cached_lvl.model_count
+            total_mats += cached_lvl.material_layer_count
+            total_pages += cached_lvl.page_count
+            if cached_lvl.has_sky { has_sky = true }
+            for fi in 0u64..cached_lvl.files.len() {
+                if cached_lvl.files.key_at(fi) is .Some(k) && cached_lvl.files.val_at_view(fi) is .Some(v) {
+                    let dest_key = "${prefix}${k.to_owned()}"
+                    if all_files.contains(dest_key) {
+                        return .Err(EngineFault.new("cook_failed", "duplicate level resource '${dest_key}'"))
+                    }
+                    let copy = Vec.with_capacity<u8>(v.len())
+                    copy.push_bytes(v.view_of())
+                    let _ = all_files.insert(move dest_key, move copy)
+                }
+            }
+        } else {
+            let cooked = art.cook_player_scene(world_proj, sources, pe_stock.DesktopPluginSet.static_water(world_proj), cell_patch, .None, reading.library) catch {
+                e => return .Err(EngineFault.new("cook_failed", "cook level '${level_name}': art.cook_scene failed: ${e}"))
+            }
+            let lvl_res = finalize_cooked_scenery(world_proj, move cooked, fail_on_faults)?
+            shelf_store_cooked_scenery(mut shelf, cache_key, lvl_res)
+            for fi in 0u64..lvl_res.faults.len() { all_faults.push("level ${level_name}: ${lvl_res.faults[fi]}") }
+            for li in 0u64..lvl_res.lacks.len() { all_lacks.push("level ${level_name}: ${lvl_res.lacks[li]}") }
+            total_models += lvl_res.model_count
+            total_mats += lvl_res.material_layer_count
+            total_pages += lvl_res.page_count
+            if lvl_res.has_sky { has_sky = true }
+            for fi in 0u64..lvl_res.files.len() {
+                if lvl_res.files.key_at(fi) is .Some(k) && lvl_res.files.val_at_view(fi) is .Some(v) {
+                    let dest_key = "${prefix}${k.to_owned()}"
+                    if all_files.contains(dest_key) {
+                        return .Err(EngineFault.new("cook_failed", "duplicate level resource '${dest_key}'"))
+                    }
+                    let copy = Vec.with_capacity<u8>(v.len())
+                    copy.push_bytes(v.view_of())
+                    let _ = all_files.insert(move dest_key, move copy)
+                }
+            }
+        }
+    }
+    shelf.finish()
+
+    let levels_json = build_levels_catalog_json(p, map, scene_names.view_of(), all_files)?
+    let _ = all_files.insert("levels.json", std.bytes.of_str(levels_json))
+
+    .Ok(CookedSceneryResult {
+        files: move all_files
+        model_count: total_models
+        material_layer_count: total_mats
+        page_count: total_pages
+        has_sky
+        faults: move all_faults
+        lacks: move all_lacks
+        is_native_target: is_native
+        target_name
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Streamed World Catalog (`levels.json`, `stream/pages/*`, `stream/manifests/*`,
+// `stream/cells/*` or `stream/bundles/*`) — 1:1 with `origin/main:crates/engine/src/levels/stream.rs`
+// & `crates/world/src/levels/stream/{far.rs,stamp.rs,world.rs}`
+// ---------------------------------------------------------------------------
+
+/// Above this cell count, cell packages are bundled per catalogue page under
+/// `stream/bundles/{page}.json` and indexed exclusively by per-page manifests
+/// (`stream/manifests/{page}.json`), matching `origin/main:PAGED_MANIFEST_THRESHOLD`.
+pub const STREAM_PAGED_MANIFEST_THRESHOLD: u64 = 4096u64
+/// Cells per catalogue page edge (`origin/main:far::PAGE`).
+pub const STREAM_FAR_PAGE: i32 = 16i32
+/// Far terrain samples per cell edge in a page (`origin/main:far::FAR_SAMPLES`).
+pub const STREAM_FAR_SAMPLES: u32 = 4u32
+/// Stand-in boxes kept per cell in a catalogue page (`origin/main:far::PROXIES`).
+priv const STREAM_FAR_PROXIES: u64 = 6u64
+/// Floats per proxy row: kind, centre, half extents, rotation, rgb24 (`origin/main:far::STRIDE`).
+priv const STREAM_FAR_STRIDE: u64 = 12u64
+
+@inline
+priv fn stream_div_euclid_i32(a: i32, b: i32) -> i32 {
+    let q = a / b
+    let r = a % b
+    if r != 0i32 && ((r < 0i32) != (b < 0i32)) { q - 1i32 } else { q }
+}
+
+@inline
+priv fn stream_div_euclid_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0i64 && ((r < 0i64) != (b < 0i64)) { q - 1i64 } else { q }
+}
+
+@inline
+priv fn stream_rem_euclid_i64(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0i64 { r + b } else { r }
+}
+
+priv fn stream_cell_key(c: world.CellCoord) -> str { "c${c.x}_${c.y}_${c.z}" }
+
+priv fn stream_page_name(px: i32, y: i32, pz: i32) -> str { "p${px}_${y}_${pz}" }
+
+@inline
+priv fn stream_round_mm(v: f32) -> f32 {
+    let r = std.f32.round(v * 1000.0f32) / 1000.0f32
+    if r == 0.0f32 { 0.0f32 } else { r }
+}
+
+@inline
+priv fn stream_round3(v: [f32; 3]) -> [f32; 3] {
+    [stream_round_mm(v[0u64]), stream_round_mm(v[1u64]), stream_round_mm(v[2u64])]
+}
+
+@inline
+priv fn stream_round4(v: [f32; 4]) -> [f32; 4] {
+    [stream_round_mm(v[0u64]), stream_round_mm(v[1u64]), stream_round_mm(v[2u64]), stream_round_mm(v[3u64])]
+}
+
+priv fn stream_safe_quat(r: [f32; 4]) -> pe_math.Quat {
+    let q = pe_math.Quat.from_array(r)
+    if q.is_finite() && q.length_squared() > 1e-8f32 {
+        q.normalize()
+    } else {
+        pe_math.Quat.identity()
+    }
+}
+
+priv fn stream_rotated_half_extents(rot: pe_math.Quat, half: pe_math.Vec3) -> pe_math.Vec3 {
+    let ax = rot.mul_vec3(pe_math.Vec3.unit_x()).abs()
+    let ay = rot.mul_vec3(pe_math.Vec3.unit_y()).abs()
+    let az = rot.mul_vec3(pe_math.Vec3.unit_z()).abs()
+    pe_math.Vec3.new(
+        ax.x * half.x + ay.x * half.y + az.x * half.z,
+        ax.y * half.x + ay.y * half.y + az.y * half.z,
+        ax.z * half.x + ay.z * half.y + az.z * half.z,
+    )
+}
+
+priv fn stream_proxy_kind(k: str) -> f32 {
+    if k == "sphere" || k == "ellipsoid" {
+        1.0f32
+    } else if k == "cylinder" || k == "capsule" || k == "cone" || k == "tube" || k == "torus" {
+        2.0f32
+    } else {
+        0.0f32
+    }
+}
+
+priv fn stream_hex_nibble(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i32() }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_i32() }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_i32() }
+    -1i32
+}
+
+priv fn stream_parse_hex_rgb24(color: str) -> u32 {
+    let raw: [u8] = color
+    let start: u64 = if !raw.is_empty() && raw[0u64] == 35u8 { 1u64 } else { 0u64 }
+    let n = raw.len() - start
+    if n == 6u64 {
+        let out: u32 = 0u32
+        for i in 0u64..6u64 {
+            let d = stream_hex_nibble(raw[start + i])
+            if d < 0i32 { return 0x808080u32 }
+            out = (out << 4u32) | d.to_u32()
+        }
+        return out & 0x00ff_ffffu32
+    }
+    if n == 3u64 {
+        let out: u32 = 0u32
+        for i in 0u64..3u64 {
+            let d = stream_hex_nibble(raw[start + i])
+            if d < 0i32 { return 0x808080u32 }
+            let byte = (d.to_u32() << 4u32) | d.to_u32()
+            out = (out << 8u32) | byte
+        }
+        return out & 0x00ff_ffffu32
+    }
+    0x808080u32
+}
+
+priv struct StreamExportWorld {
+    size: u32
+    tiles: art.CellTilesConfig
+    origins: pe_codec.SortedMap<world.CellCoord>
+    named_by_cell: pe_codec.SortedMap<str>
+    scene_terrains: pe_codec.SortedMap<world.Terrain>
+    base_terrain: world.Terrain
+    has_extent: bool
+    ext_min: world.CellCoord
+    ext_max: world.CellCoord
+    initial_cell: world.CellCoord
+    load_radius: f64
+    release_radius: f64
+    assign: bool
+    far_cells: u32
+    far_standins: u32
+    max_live: u32
+    max_entities: u32
+    focus_count: u64
+    stamps: Vec<world.StreamStampTemplate>
+    authored_by_cell: pe_codec.SortedMap<Vec<Vec<world.Entity>>>
+}
+
+priv fn stream_entity_mobile(e: world.Entity) -> bool {
+    if !(e.driver is .None) { return true }
+    match e.body {
+        .Some(b) => b.kind != .Static
+        .None => false
+    }
+}
+
+priv fn parse_stream_export_world(p: Project, map: LevelMap, world_proj: world.Project) -> Result<StreamExportWorld, EngineFault> {
+    let .Some(cells_v) = map.config.get_view("cells") else {
+        return .Err(EngineFault.new("invalid_request", "streamed world requires cells configuration"))
+    }
+    let size = j_opt_u64(cells_v, "size", 64u64)?.to_u32()
+    if world.valid_cell_size(size) is .Err(why) {
+        return .Err(EngineFault.new("invalid_request", why))
+    }
+
+    // Reject shared `Prop` entities matching `origin/main:crates/engine/src/levels/stream.rs:155-157`.
+    for i in 0u64..world_proj.scene.entities.len() {
+        let e = world_proj.scene.entities[i]
+        if (map.owners.get_cloned(e.id) ?? "") == "" && e.has_prop {
+            return .Err(EngineFault.new(
+                "invalid_request",
+                "${e.id}: every cell shares this Prop, but a Prop is part of the level's fixed mesh and would jump when the frame origin moves. Give the entity a Visual instead",
+            ))
+        }
+    }
+
+    let tiles = art.CellTilesConfig.default()
+    if cells_v.get_view("terrain") is .Some(tv) && tv.is_object() {
+        tiles.segments = j_opt_u64(tv, "segments", tiles.segments.to_u64())?.to_u32()
+        tiles.seed = j_opt_u64(tv, "seed", tiles.seed.to_u64())?.to_u32()
+        tiles.relief = j_opt_f64(tv, "relief", tiles.relief.to_f64()).to_f32()
+        tiles.max_seam = j_opt_f64(tv, "maxSeam", tiles.max_seam.to_f64()).to_f32()
+        tiles.ridges = j_opt_f64(tv, "ridges", tiles.ridges.to_f64()).to_f32()
+    }
+
+    let origins = pe_codec.SortedMap.new<world.CellCoord>()
+    let named_by_cell = pe_codec.SortedMap.new<str>()
+    if cells_v.get_view("origins") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let .Some(coord) = parse_cell_coord_val(values[i]) else {
+                return .Err(EngineFault.new("invalid_request", "cells.origins.${keys[i]} needs [x, y, z] integer cell coordinates"))
+            }
+            let _ = origins.insert(keys[i].clone(), coord)
+            let _ = named_by_cell.insert(stream_cell_key(coord), keys[i].clone())
+        }
+    }
+    if !origins.contains(map.initial) {
+        let z = world.CellCoord.zero()
+        let _ = origins.insert(map.initial.clone(), z)
+        let _ = named_by_cell.insert(stream_cell_key(z), map.initial.clone())
+    }
+    let initial_cell = origins.get_cloned(map.initial) ?? world.CellCoord.zero()
+
+    let stream_v = match cells_v.get_view("stream") {
+        .Some(sv) if sv.is_object() => sv.to_owned()
+        _ => empty_object()
+    }
+    let has_extent = false
+    let ext_min = world.CellCoord.zero()
+    let ext_max = world.CellCoord.zero()
+    if stream_v.get_view("extent") is .Some(ev) && ev.is_object() {
+        let .Some(lo_v) = ev.get_view("min") else { return .Err(EngineFault.new("invalid_request", "cells.stream.extent needs min and max")) }
+        let .Some(hi_v) = ev.get_view("max") else { return .Err(EngineFault.new("invalid_request", "cells.stream.extent needs min and max")) }
+        let .Some(lo) = parse_cell_coord_val(lo_v) else { return .Err(EngineFault.new("invalid_request", "cells.stream.extent.min needs [x, y, z]")) }
+        let .Some(hi) = parse_cell_coord_val(hi_v) else { return .Err(EngineFault.new("invalid_request", "cells.stream.extent.max needs [x, y, z]")) }
+        if lo.x > hi.x || lo.y > hi.y || lo.z > hi.z {
+            return .Err(EngineFault.new("invalid_request", "cells.stream.extent.min must not exceed max"))
+        }
+        has_extent = true
+        ext_min = lo
+        ext_max = hi
+    }
+
+    let cfg = world.StreamConfig.default()
+    if stream_v.get_view("load") is .Some(v) && !v.is_null() { cfg.load = .Some(j_opt_f64(stream_v, "load", size.to_f64()).to_f32()) }
+    if stream_v.get_view("release") is .Some(v) && !v.is_null() { cfg.release = .Some(j_opt_f64(stream_v, "release", size.to_f64() * 1.25).to_f32()) }
+    if stream_v.get_view("recenter") is .Some(v) && !v.is_null() { cfg.recenter = .Some(j_opt_u64(stream_v, "recenter", 1u64)?.to_u32()) }
+    cfg.assign = j_opt_bool(stream_v, "assign", false)
+    if stream_v.get_view("budget") is .Some(bv) && bv.is_object() {
+        cfg.budget.max_live = j_opt_u64(bv, "maxLive", 25u64)?.to_u32()
+        cfg.budget.loads_per_tick = j_opt_u64(bv, "loadsPerTick", 3u64)?.to_u32()
+        cfg.budget.max_entities = j_opt_u64(bv, "maxEntities", 8192u64)?.to_u32()
+        cfg.budget.max_parked = j_opt_u64(bv, "maxParked", 256u64)?.to_u32()
+    }
+    if stream_v.get_view("far") is .Some(fv) && fv.is_object() {
+        cfg.far.cells = j_opt_u64(fv, "cells", 24u64)?.to_u32()
+        cfg.far.standins = j_opt_u64(fv, "standins", 2048u64)?.to_u32()
+    }
+    if has_extent {
+        cfg.extent = .Some(world.StreamExtent { min: ext_min, max: ext_max })
+    }
+    if cfg.validate(size) is .Err(why) {
+        return .Err(EngineFault.new("invalid_request", why))
+    }
+
+    let base_terrain = world_proj.game.terrain_or_default()
+    let scene_terrains = pe_codec.SortedMap.new<world.Terrain>()
+    if map.config.get_view("scenes") is .Some(.Object { keys: sk, values: sv }) {
+        for i in 0u64..sk.len() {
+            if sv[i].get_view("terrain") is .Some(tv) && tv.is_object() {
+                if world.Terrain.from_text(std.json.encode<std.json.Value>(tv)) is .Ok(terr) {
+                    let _ = scene_terrains.insert(sk[i].clone(), move terr)
+                }
+            }
+        }
+    }
+
+    // Partition non-shared authored entity trees into their home cells once.
+    let children_of = pe_codec.SortedMap.new<Vec<u64>>()
+    for i in 0u64..world_proj.scene.entities.len() {
+        if world_proj.scene.entities[i].parent is .Some(pid) {
+            if children_of.index_of(pid) is .Some(idx) {
+                children_of.with_val_mut(idx, |mut kids: Vec<u64>| { kids.push(i) })
+            } else {
+                let kids = Vec.new<u64>()
+                kids.push(i)
+                let _ = children_of.insert(pid.clone(), move kids)
+            }
+        }
+    }
+
+    let authored_by_cell = pe_codec.SortedMap.new<Vec<Vec<world.Entity>>>()
+    for i in 0u64..world_proj.scene.entities.len() {
+        let root = world_proj.scene.entities[i]
+        if !(root.parent is .None) { continue }
+        let owner = map.owners.get_cloned(root.id) ?? ""
+        if owner.is_empty() { continue }
+        let base_cell = origins.get_cloned(owner) ?? initial_cell
+        let (cell, local_pos) = if cfg.assign {
+            match world.CellAddress.new(base_cell, root.transform.translation, size) {
+                .Ok(addr) => (addr.cell, addr.local)
+                .Err(_) => (base_cell, root.transform.translation)
+            }
+        } else {
+            (base_cell, root.transform.translation)
+        }
+        // BFS tree order matching `origin/main:crates/world/src/levels/stream/world.rs:106-114`.
+        let tree_indices = Vec.new<u64>()
+        tree_indices.push(i)
+        let k: u64 = 0u64
+        while k < tree_indices.len() {
+            let cur_id = world_proj.scene.entities[tree_indices[k]].id
+            if children_of.get_view(cur_id) is .Some(kids) {
+                for ki in 0u64..kids.len() { tree_indices.push(kids[ki]) }
+            }
+            k += 1u64
+        }
+        let tree = Vec.with_capacity<world.Entity>(tree_indices.len())
+        for ti in 0u64..tree_indices.len() {
+            let ent = world_proj.scene.entities[tree_indices[ti]].clone_entity()
+            if ti == 0u64 { ent.transform.translation = local_pos }
+            tree.push(move ent)
+        }
+        let ck = stream_cell_key(cell)
+        if authored_by_cell.index_of(ck) is .Some(cidx) {
+            authored_by_cell.with_val_mut_arg(cidx, move tree, |mut list: Vec<Vec<world.Entity>>, move t: Vec<world.Entity>| {
+                list.push(move t)
+            })
+        } else {
+            let list = Vec.new<Vec<world.Entity>>()
+            list.push(move tree)
+            let _ = authored_by_cell.insert(ck, move list)
+        }
+    }
+
+    let focus_count: u64 = match stream_v.get_view("focus") {
+        .Some(.List { items }) => items.len()
+        _ => 0u64
+    }
+    let stamps = match world.stream_parse_stamp_templates(world_proj, stream_v, size) {
+        .Ok(t) => move t
+        .Err(why) => return .Err(EngineFault.new("invalid_request", why))
+    }
+    let _ = p
+
+    .Ok(StreamExportWorld {
+        size
+        tiles
+        origins: move origins
+        named_by_cell: move named_by_cell
+        scene_terrains: move scene_terrains
+        base_terrain: move base_terrain
+        has_extent
+        ext_min
+        ext_max
+        initial_cell
+        load_radius: cfg.load_radius(size)
+        release_radius: cfg.release_radius(size)
+        assign: cfg.assign
+        far_cells: cfg.far.cells
+        far_standins: cfg.far.standins
+        max_live: cfg.budget.max_live
+        max_entities: cfg.budget.max_entities
+        focus_count
+        stamps: move stamps
+        authored_by_cell: move authored_by_cell
+    })
+}
+
+priv fn StreamExportWorld.has_cell(sw: StreamExportWorld, c: world.CellCoord) -> bool {
+    if sw.has_extent
+        && c.x >= sw.ext_min.x && c.x <= sw.ext_max.x
+        && c.y >= sw.ext_min.y && c.y <= sw.ext_max.y
+        && c.z >= sw.ext_min.z && c.z <= sw.ext_max.z
+    {
+        return true
+    }
+    sw.named_by_cell.contains(stream_cell_key(c))
+}
+
+priv fn StreamExportWorld.total_cells(sw: StreamExportWorld) -> u64 {
+    let ext_count: u64 = if sw.has_extent {
+        let dx = (sw.ext_max.x.to_i64() - sw.ext_min.x.to_i64() + 1i64).to_u64()
+        let dy = (sw.ext_max.y.to_i64() - sw.ext_min.y.to_i64() + 1i64).to_u64()
+        let dz = (sw.ext_max.z.to_i64() - sw.ext_min.z.to_i64() + 1i64).to_u64()
+        dx * dy * dz
+    } else {
+        0u64
+    }
+    let seen_outside = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..sw.origins.len() {
+        if sw.origins.val_at_view(i) is .Some(c) {
+            let in_ext = sw.has_extent
+                && c.x >= sw.ext_min.x && c.x <= sw.ext_max.x
+                && c.y >= sw.ext_min.y && c.y <= sw.ext_max.y
+                && c.z >= sw.ext_min.z && c.z <= sw.ext_max.z
+            if !in_ext {
+                let _ = seen_outside.insert(stream_cell_key(c), true)
+            }
+        }
+    }
+    ext_count + seen_outside.len()
+}
+
+priv fn StreamExportWorld.cell_name(sw: StreamExportWorld, c: world.CellCoord) -> str {
+    let ck = stream_cell_key(c)
+    sw.named_by_cell.get_cloned(ck) ?? ck
+}
+
+/// Unique `([px, pz], y)` catalogue pages in exact `origin/main` `BTreeSet<([i32; 2], i32)>` order.
+priv fn StreamExportWorld.pages(sw: StreamExportWorld) -> Vec<([i32; 2], i32)> {
+    let out = Vec.new<([i32; 2], i32)>()
+    let seen = pe_codec.SortedMap.new<bool>()
+    if sw.has_extent && sw.ext_min.x <= sw.ext_max.x && sw.ext_min.y <= sw.ext_max.y && sw.ext_min.z <= sw.ext_max.z {
+        let px0 = stream_div_euclid_i32(sw.ext_min.x, STREAM_FAR_PAGE)
+        let px1 = stream_div_euclid_i32(sw.ext_max.x, STREAM_FAR_PAGE)
+        let pz0 = stream_div_euclid_i32(sw.ext_min.z, STREAM_FAR_PAGE)
+        let pz1 = stream_div_euclid_i32(sw.ext_max.z, STREAM_FAR_PAGE)
+        let px = px0
+        while px <= px1 {
+            let pz = pz0
+            while pz <= pz1 {
+                let y = sw.ext_min.y
+                while y <= sw.ext_max.y {
+                    let pname = stream_page_name(px, y, pz)
+                    if !seen.contains(pname) {
+                        let _ = seen.insert(pname, true)
+                        out.push(([px, pz], y))
+                    }
+                    y += 1i32
+                }
+                pz += 1i32
+            }
+            px += 1i32
+        }
+    }
+    for i in 0u64..sw.origins.len() {
+        if sw.origins.val_at_view(i) is .Some(c) {
+            let px = stream_div_euclid_i32(c.x, STREAM_FAR_PAGE)
+            let pz = stream_div_euclid_i32(c.z, STREAM_FAR_PAGE)
+            let pname = stream_page_name(px, c.y, pz)
+            if !seen.contains(pname) {
+                let _ = seen.insert(pname, true)
+                out.push(([px, pz], c.y))
+            }
+        }
+    }
+    // Sort by `(px, pz, y)` ascending (matching Rust `BTreeSet<([i32; 2], i32)>`).
+    for i in 1u64..out.len() {
+        let key = out[i]
+        let j = i
+        while j > 0u64 {
+            let prev = out[j - 1u64]
+            let before = key.0[0u64] < prev.0[0u64]
+                || (key.0[0u64] == prev.0[0u64] && key.0[1u64] < prev.0[1u64])
+                || (key.0[0u64] == prev.0[0u64] && key.0[1u64] == prev.0[1u64] && key.1 < prev.1)
+            if !before { break }
+            out[j] = prev
+            j -= 1u64
+        }
+        out[j] = key
+    }
+    move out
+}
+
+priv fn StreamExportWorld.page_cells(sw: StreamExportWorld, page: [i32; 2], y: i32) -> Vec<world.CellCoord> {
+    let out = Vec.new<world.CellCoord>()
+    let dz: i32 = 0i32
+    while dz < STREAM_FAR_PAGE {
+        let dx: i32 = 0i32
+        while dx < STREAM_FAR_PAGE {
+            let c = world.CellCoord.new(page[0u64] * STREAM_FAR_PAGE + dx, y, page[1u64] * STREAM_FAR_PAGE + dz)
+            if sw.has_cell(c) {
+                out.push(c)
+            }
+            dx += 1i32
+        }
+        dz += 1i32
+    }
+    move out
+}
+
+priv fn StreamExportWorld.cell_height_at(sw: StreamExportWorld, c: world.CellCoord, lx: f32, lz: f32) -> Option<f32> {
+    if !sw.scene_terrains.is_empty() {
+        if sw.named_by_cell.get_view(stream_cell_key(c)) is .Some(name) {
+            if sw.scene_terrains.get_view(name) is .Some(t) {
+                return .Some(t.height(lx, lz))
+            }
+            return .Some(sw.base_terrain.height(lx, lz))
+        }
+    }
+    if sw.has_cell(c) {
+        return .Some(sw.base_terrain.height(lx, lz))
+    }
+    .None
+}
+
+priv fn StreamExportWorld.lattice(sw: StreamExportWorld, gx: i64, gz: i64, stratum: i32) -> i16 {
+    let n = sw.tiles.segments.to_i64()
+    if sw.scene_terrains.is_empty() && sw.base_terrain.is_flat_plane() {
+        return art.cell_patch_finish(sw.tiles, sw.base_terrain.elevation, gx, gz)
+    }
+    let step = sw.size.to_f32() / n.to_f32()
+    let hx = gx + n / 2i64
+    let kx = stream_div_euclid_i64(hx, n)
+    let x0 = kx - (if stream_rem_euclid_i64(hx, n) == 0i64 { 1i64 } else { 0i64 })
+    let x1 = kx
+    let hz = gz + n / 2i64
+    let kz = stream_div_euclid_i64(hz, n)
+    let z0 = kz - (if stream_rem_euclid_i64(hz, n) == 0i64 { 1i64 } else { 0i64 })
+    let z1 = kz
+    let sum: f32 = 0.0f32
+    let count: u32 = 0u32
+    let dz = z0
+    while dz <= z1 {
+        let dx = x0
+        while dx <= x1 {
+            if dx >= -2147483648i64 && dx <= 2147483647i64 && dz >= -2147483648i64 && dz <= 2147483647i64 {
+                let c = world.CellCoord.new(dx.to_i32(), stratum, dz.to_i32())
+                if sw.cell_height_at(c, (gx - dx * n).to_f32() * step, (gz - dz * n).to_f32() * step) is .Some(h) {
+                    sum += h
+                    count += 1u32
+                }
+            }
+            dx += 1i64
+        }
+        dz += 1i64
+    }
+    let h = if count == 0u32 { sw.base_terrain.elevation } else { sum / count.to_f32() }
+    art.cell_patch_finish(sw.tiles, h, gx, gz)
+}
+
+priv fn StreamExportWorld.tint(sw: StreamExportWorld, at_x: i64, at_z: i64, y: i32, stride: i64) -> u32 {
+    let n = sw.tiles.segments.to_i64()
+    let gx = at_x - stream_rem_euclid_i64(at_x + n / 2i64, stride)
+    let gz = at_z - stream_rem_euclid_i64(at_z + n / 2i64, stride)
+    let is_beach = art.cell_patch_noise(gx, gz, 8i64, sw.tiles.seed ^ 151u32) > 0.82f32
+    if !sw.scene_terrains.is_empty() {
+        let cx = stream_div_euclid_i64(gx + n / 2i64, n).to_i32()
+        let cz = stream_div_euclid_i64(gz + n / 2i64, n).to_i32()
+        if sw.named_by_cell.get_view(stream_cell_key(world.CellCoord.new(cx, y, cz))) is .Some(name) {
+            if sw.scene_terrains.get_view(name) is .Some(t) {
+                return if is_beach { t.beach } else { t.turf }
+            }
+        }
+    }
+    if is_beach { sw.base_terrain.beach } else { sw.base_terrain.turf }
+}
+
+priv fn stream_sample_cell_heights(heights: [i16], segments: u32, size: u32, x: f32, z: f32) -> f32 {
+    let side = segments.to_u64() + 1u64
+    if heights.len() < side * side || segments == 0u32 { return 0.0f32 }
+    let spacing = size.to_f64() / segments.to_f64()
+    let half = segments.to_f64() * 0.5
+    let max_q = segments.to_f64()
+    let qx = pe_math.f64_clamp(x.to_f64() / spacing + half, 0.0, max_q)
+    let qz = pe_math.f64_clamp(z.to_f64() / spacing + half, 0.0, max_q)
+    let ix = std.num.min(qx.to_u64(), side - 2u64)
+    let jz = std.num.min(qz.to_u64(), side - 2u64)
+    let u = (qx - ix.to_f64()).to_f32()
+    let v = (qz - jz.to_f64()).to_f32()
+    let a = jz * side + ix
+    let v00 = heights[a].to_f32()
+    let v10 = heights[a + 1u64].to_f32()
+    let v01 = heights[a + side].to_f32()
+    let v11 = heights[a + side + 1u64].to_f32()
+    let cm = if u >= v {
+        v00 * (1.0f32 - u) + v10 * (u - v) + v11 * v
+    } else {
+        v00 * (1.0f32 - v) + v01 * (v - u) + v11 * u
+    }
+    cm * 0.01f32
+}
+
+priv struct StreamVisualRef {
+    mesh: str
+    materials: pe_codec.SortedMap<str>
+    proxy: Option<u64> = .None
+    stand: bool = false
+    shadow_only: bool
+    decals: bool
+    entity: str
+    actor: Option<str>
+    kind: str
+    asset: Option<str>
+    asset_digest: Option<str>
+    material: Option<str>
+    material_digest: Option<str>
+    translation: [f32; 3]
+    rotation: [f32; 4]
+    scale: [f32; 3]
+    bounds_half: [f32; 3]
+    color: str
+    roughness: f32
+    metallic: f32
+    emission: f32
+    opacity: f32
+    casts_shadow: bool
+    section_mask: u32
+    clip: Option<str>
+    static_placement: bool
+    lod_radius: f32
+}
+
+priv fn stream_write_visual(mut jb: JsonOut, v: StreamVisualRef, proxy: Option<u64>) {
+    jb.push_raw("{\"entity\":"); jb.push_str(v.entity)
+    if v.actor is .Some(act) { jb.push_raw(",\"actor\":"); jb.push_str(act) }
+    jb.push_raw(",\"kind\":"); jb.push_str(v.kind)
+    if v.asset is .Some(aid) { jb.push_raw(",\"asset\":"); jb.push_str(aid) }
+    if v.asset_digest is .Some(ad) { jb.push_raw(",\"assetDigest\":"); jb.push_str(ad) }
+    if v.material is .Some(mid) { jb.push_raw(",\"material\":"); jb.push_str(mid) }
+    if v.material_digest is .Some(md) { jb.push_raw(",\"materialDigest\":"); jb.push_str(md) }
+    jb.push_raw(",\"translation\":"); jb.push_f32_3(v.translation)
+    jb.push_raw(",\"rotation\":"); jb.push_f32_4(v.rotation)
+    jb.push_raw(",\"scale\":"); jb.push_f32_3(v.scale)
+    jb.push_raw(",\"boundsHalf\":"); jb.push_f32_3(v.bounds_half)
+    jb.push_raw(",\"color\":"); jb.push_str(v.color)
+    jb.push_raw(",\"roughness\":"); jb.push_f32(v.roughness)
+    jb.push_raw(",\"metallic\":"); jb.push_f32(v.metallic)
+    jb.push_raw(",\"emission\":"); jb.push_f32(v.emission)
+    jb.push_raw(",\"opacity\":"); jb.push_f32(v.opacity)
+    jb.push_raw(",\"castsShadow\":"); jb.push_bool(v.casts_shadow)
+    if v.section_mask != std.u32.MAX {
+        jb.push_raw(",\"sectionMask\":"); jb.push_u64(v.section_mask.to_u64())
+    }
+    if v.clip is .Some(cl) { jb.push_raw(",\"clip\":"); jb.push_str(cl) }
+    jb.push_raw(",\"staticPlacement\":"); jb.push_bool(v.static_placement)
+    jb.push_raw(",\"lodRadius\":"); jb.push_f32(v.lod_radius)
+    jb.push_raw(",\"mesh\":"); jb.push_str(v.mesh)
+    if v.shadow_only { jb.push_raw(",\"shadowOnly\":true") }
+    if !v.decals { jb.push_raw(",\"receivesDecals\":false") }
+    if v.stand { jb.push_raw(",\"stand\":true") }
+    if proxy is .Some(index) { jb.push_raw(",\"proxy\":"); jb.push_u64(index) }
+    if !v.materials.is_empty() {
+        jb.push_raw(",\"materials\":{")
+        for i in 0u64..v.materials.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            if v.materials.key_at(i) is .Some(key) && v.materials.val_at_view(i) is .Some(id) {
+                jb.push_str(key); jb.push_byte(58u8); jb.push_str(id)
+            }
+        }
+        jb.push_byte(125u8)
+    }
+    jb.push_byte(125u8)
+}
+
+priv struct StreamAssetRef {
+    role: str
+    format: str
+    digest: str
+    instances: u32
+}
+
+priv struct StreamHlodBucket {
+    used: bool
+    min: pe_math.Vec3
+    max: pe_math.Vec3
+    count: u32
+    models: u32
+    assets: pe_codec.SortedMap<bool>
+    best_vol: f32
+    color: str
+}
+
+priv struct StreamCellBuilt {
+    cell: world.CellCoord
+    key: str
+    name: str
+    entities: u64
+    models: u64
+    asset_keys: Vec<str>
+    json: str
+    bytes_len: u64
+    sha256: str
+    standins: Vec<f32>
+    stands: str
+    hlod_bounds_min: [f32; 3]
+    hlod_bounds_max: [f32; 3]
+    hlod_radius: f32
+    hlod_static_visuals: u32
+    hlod_model_visuals: u32
+}
+
+priv fn stream_record_asset(
+    p: Project,
+    mut assets: pe_codec.SortedMap<StreamAssetRef>,
+    id: str,
+    role: str,
+) -> Option<str> {
+    let fmt = ""
+    let dig = ""
+    if p.assets.get_view(id) is .Some(a) {
+        fmt = a.format.clone()
+        dig = a.digest.clone()
+    }
+    if assets.index_of(id) is .Some(idx) {
+        assets.with_val_mut(idx, |mut r: StreamAssetRef| {
+            r.instances = r.instances.saturating_add(1u32)
+        })
+    } else {
+        let _ = assets.insert(id.clone(), StreamAssetRef {
+            role: role.clone()
+            format: fmt
+            digest: dig.clone()
+            instances: 1u32
+        })
+    }
+    if dig.is_empty() { .None } else { .Some(dig) }
+}
+
+priv fn stream_collect_visual_tree(
+    p: Project,
+    entity_id: str,
+    actor: Option<str>,
+    parent_at: pe_math.Vec3,
+    parent_rot: pe_math.Quat,
+    parent_scale: pe_math.Vec3,
+    v: world.VisualSpec,
+    mut out: Vec<StreamVisualRef>,
+    mut assets: pe_codec.SortedMap<StreamAssetRef>,
+) {
+    if !v.visible || v.shadow_only { return }
+    let v_rot = stream_safe_quat(v.rotation)
+    let v_scale = pe_math.Vec3.from_array(v.scale)
+    let at = parent_at.add(parent_rot.mul_vec3(parent_scale.mul(pe_math.Vec3.from_array(v.translation))))
+    let rot = parent_rot.mul_quat(v_rot).normalize()
+    let scale = parent_scale.mul(v_scale)
+
+    if v.kind != "group" || !(v.asset is .None) {
+        let half = pe_math.Vec3.from_array(v.size).mul(scale).scale(0.5f32).abs()
+        let asset_digest: Option<str> = match v.asset {
+            .Some(aid) => stream_record_asset(p, mut assets, aid, "model")
+            .None => .None
+        }
+        let material_digest: Option<str> = match v.material {
+            .Some(mid) => stream_record_asset(p, mut assets, mid, "material")
+            .None => .None
+        }
+        for mi in 0u64..v.materials.len() {
+            if v.materials.val_at_view(mi) is .Some(mid) {
+                let _ = stream_record_asset(p, mut assets, mid.to_owned(), "material")
+            }
+        }
+        out.push(StreamVisualRef {
+            mesh: art.scene_mesh_key(v)
+            materials: v.materials.clone_map()
+            shadow_only: v.shadow_only
+            decals: v.receives_decals
+            entity: entity_id.clone()
+            actor: actor.clone()
+            kind: v.kind.clone()
+            asset: v.asset.clone()
+            asset_digest
+            material: v.material.clone()
+            material_digest
+            translation: stream_round3(at.to_array())
+            rotation: stream_round4(rot.to_array())
+            scale: stream_round3(scale.to_array())
+            bounds_half: stream_round3(half.to_array())
+            color: v.color.clone()
+            roughness: stream_round_mm(v.roughness)
+            metallic: stream_round_mm(v.metallic)
+            emission: stream_round_mm(v.emission)
+            opacity: stream_round_mm(v.opacity)
+            casts_shadow: v.casts_shadow
+            section_mask: v.section_mask
+            clip: v.clip.clone()
+            static_placement: actor is .None
+            lod_radius: stream_round_mm(half.length())
+        })
+    }
+    for pi in 0u64..v.parts.len() {
+        stream_collect_visual_tree(p, entity_id, actor, at, rot, scale, v.parts[pi], mut out, mut assets)
+    }
+}
+
+priv fn stream_build_cell_package(
+    p: Project,
+    sw: StreamExportWorld,
+    cell: world.CellCoord,
+) -> StreamCellBuilt {
+    let key = stream_cell_key(cell)
+    let name = sw.cell_name(cell)
+    let n = sw.tiles.segments.to_i64()
+    let side = (n + 1i64).to_u64()
+    let heights = Vec.with_capacity<i16>(side * side)
+    let j: i64 = 0i64
+    while j <= n {
+        let i: i64 = 0i64
+        while i <= n {
+            heights.push(sw.lattice(cell.x.to_i64() * n - n / 2i64 + i, cell.z.to_i64() * n - n / 2i64 + j, cell.y))
+            i += 1i64
+        }
+        j += 1i64
+    }
+
+    let trees = Vec.new<Vec<world.Entity>>()
+    if sw.authored_by_cell.get_view(key) is .Some(authored) {
+        for ti in 0u64..authored.len() {
+            let copy = Vec.with_capacity<world.Entity>(authored[ti].len())
+            for ei in 0u64..authored[ti].len() { copy.push(authored[ti][ei].clone_entity()) }
+            trees.push(move copy)
+        }
+    }
+    let stamped = world.stream_expand_stamps_for_cell(sw.stamps.view_of(), cell, sw.initial_cell, sw.size)
+    for si in 0u64..stamped.len() {
+        let copy = Vec.with_capacity<world.Entity>(stamped[si].len())
+        for ei in 0u64..stamped[si].len() { copy.push(stamped[si][ei].clone_entity()) }
+        trees.push(move copy)
+    }
+
+    let entity_count: u64 = 0u64
+    let proxies = Vec.new<f32>()
+    let actors = Vec.new<str>()
+    let roots = pe_codec.SortedMap.new<[f32; 7]>()
+    let visuals = Vec.new<StreamVisualRef>()
+    let lamps = world.JsonBuf.with_capacity(0u64)
+    let assets = pe_codec.SortedMap.new<StreamAssetRef>()
+
+    for ti in 0u64..trees.len() {
+        let tree = trees[ti]
+        if tree.is_empty() { continue }
+        entity_count += tree.len()
+        let is_mobile = stream_entity_mobile(tree[0u64])
+        let first_tree_visual = visuals.len()
+        let actor_opt: Option<str> = if is_mobile { .Some(tree[0u64].id.clone()) } else { .None }
+        let frames_at = Vec.with_capacity<pe_math.Vec3>(tree.len())
+        let frames_rot = Vec.with_capacity<pe_math.Quat>(tree.len())
+        let frames_scale = Vec.with_capacity<pe_math.Vec3>(tree.len())
+        let controllers = Vec.with_capacity<Option<u64>>(tree.len())
+        let pframes_at = Vec.with_capacity<pe_math.Vec3>(tree.len())
+        let pframes_rot = Vec.with_capacity<pe_math.Quat>(tree.len())
+
+        for ei in 0u64..tree.len() {
+            let e = tree[ei]
+            let lt = pe_math.Vec3.from_array(e.transform.translation)
+            let lr = stream_safe_quat(e.transform.rotation)
+            let ls = pe_math.Vec3.from_array(e.transform.scale)
+            let pidx: Option<u64> = match e.parent {
+                .Some(pid) => {
+                    let found: Option<u64> = .None
+                    for k in 0u64..ei { if tree[k].id == pid { found = .Some(k); break } }
+                    found
+                }
+                .None => .None
+            }
+            let (at, rot, sc, pat, prot) = match pidx {
+                .Some(k) => (
+                    frames_at[k].add(frames_rot[k].mul_vec3(frames_scale[k].mul(lt))),
+                    frames_rot[k].mul_quat(lr).normalize(),
+                    frames_scale[k].mul(ls),
+                    pframes_at[k].add(pframes_rot[k].mul_vec3(lt)),
+                    pframes_rot[k].mul_quat(lr).normalize(),
+                )
+                .None => {
+                    let gh = stream_sample_cell_heights(heights.view_of(), sw.tiles.segments, sw.size, lt.x, lt.z)
+                    let lifted = pe_math.Vec3.new(lt.x, lt.y + gh, lt.z)
+                    (lifted, lr, ls, lifted, lr)
+                }
+            }
+            frames_at.push(at)
+            frames_rot.push(rot)
+            frames_scale.push(sc)
+            pframes_at.push(pat)
+            pframes_rot.push(prot)
+
+            // A cell can contain an unmodelled light or a light on a moving child.
+            // Keep the nearest controller and both transforms in the frame of the cell.
+            let controller: Option<u64> = if stream_entity_mobile(e) { .Some(ei) } else {
+                match pidx { .Some(k) => controllers[k], .None => .None }
+            }
+            controllers.push(controller)
+            if e.light is .Some(light) {
+                if lamps.bytes.len() > 0u64 { lamps.push_byte(44u8) }
+                lamps.push_raw("{\"entity\":"); lamps.push_str(e.id)
+                lamps.push_raw(",\"root\":"); lamps.push_str(tree[0u64].id)
+                lamps.push_raw(",\"translation\":"); lamps.push_f32_3(at.to_array())
+                lamps.push_raw(",\"rotation\":"); lamps.push_f32_4(rot.to_array())
+                lamps.push_raw(",\"scale\":"); lamps.push_f32_3(sc.to_array())
+                if controller is .Some(ci) {
+                    lamps.push_raw(",\"controller\":"); lamps.push_str(tree[ci].id)
+                    lamps.push_raw(",\"mount\":{\"translation\":"); lamps.push_f32_3(frames_at[ci].to_array())
+                    lamps.push_raw(",\"rotation\":"); lamps.push_f32_4(frames_rot[ci].to_array())
+                    lamps.push_raw(",\"scale\":"); lamps.push_f32_3(frames_scale[ci].to_array())
+                    lamps.push_byte(125u8)
+                }
+                lamps.push_raw(",\"light\":"); lamps.push_placed_light(light)
+                lamps.push_byte(125u8)
+            }
+            if e.visual is .Some(v) {
+                let first = visuals.len()
+                if v.visible { stream_collect_visual_tree(p, e.id, actor_opt, at, rot, sc, v, mut visuals, mut assets) }
+                if v.visible && !v.shadow_only {
+                    for j in first..visuals.len() { visuals[j].proxy = .Some(actors.len()) }
+                    let vsc = pe_math.Vec3.from_array(e.transform.scale).mul(pe_math.Vec3.from_array(v.scale))
+                    let centre = pat.add(prot.mul_vec3(pe_math.Vec3.from_array(v.translation)))
+                    let r = prot.mul_quat(stream_safe_quat(v.rotation)).normalize()
+                    let half = pe_math.Vec3.from_array(v.size).mul(vsc).scale(0.5f32).abs()
+                    let rgb24 = (stream_parse_hex_rgb24(v.color) & 0x00ff_ffffu32).to_f32()
+                    proxies.push(stream_round_mm(stream_proxy_kind(v.kind)))
+                    proxies.push(stream_round_mm(centre.x))
+                    proxies.push(stream_round_mm(centre.y))
+                    proxies.push(stream_round_mm(centre.z))
+                    proxies.push(stream_round_mm(half.x))
+                    proxies.push(stream_round_mm(half.y))
+                    proxies.push(stream_round_mm(half.z))
+                    proxies.push(stream_round_mm(r.x))
+                    proxies.push(stream_round_mm(r.y))
+                    proxies.push(stream_round_mm(r.z))
+                    proxies.push(stream_round_mm(r.w))
+                    proxies.push(rgb24)
+                    if is_mobile {
+                        actors.push(tree[0u64].id.clone())
+                        if !roots.contains(tree[0u64].id) {
+                            let rt = tree[0u64].transform
+                            let rq = stream_safe_quat(rt.rotation)
+                            let rgh = stream_sample_cell_heights(heights.view_of(), sw.tiles.segments, sw.size, rt.translation[0u64], rt.translation[2u64])
+                            let _ = roots.insert(tree[0u64].id.clone(), [
+                                stream_round_mm(rt.translation[0u64]),
+                                stream_round_mm(rt.translation[1u64] + rgh),
+                                stream_round_mm(rt.translation[2u64]),
+                                stream_round_mm(rq.x),
+                                stream_round_mm(rq.y),
+                                stream_round_mm(rq.z),
+                                stream_round_mm(rq.w),
+                            ])
+                        }
+                    } else {
+                        actors.push("")
+                    }
+                }
+            }
+        }
+        // Retain the whole tree if any of its parts needs a mesh or a material.
+        if !is_mobile {
+            let modelled = for j in first_tree_visual..visuals.len() {
+                let v = visuals[j]
+                let plain = v.kind == "box" || v.kind == "plane" || v.kind == "sphere" || v.kind == "ellipsoid" || v.kind == "cylinder" || v.kind == "capsule"
+                if !plain || v.asset is .Some(_) || v.material is .Some(_) || !v.materials.is_empty() { break true }
+            } else { false }
+            if modelled { for j in first_tree_visual..visuals.len() { visuals[j].stand = true } }
+        }
+    }
+
+    // Top `STREAM_FAR_PROXIES` static proxies by volume for catalogue page stand-ins.
+    let static_rows = Vec.new<(u64, f32)>()
+    let proxy_count = actors.len()
+    for pi in 0u64..proxy_count {
+        if actors[pi].is_empty() {
+            let base = pi * STREAM_FAR_STRIDE
+            let vol = proxies[base + 4u64] * proxies[base + 5u64] * proxies[base + 6u64]
+            static_rows.push((pi, vol))
+        }
+    }
+    for i in 1u64..static_rows.len() {
+        let key_row = static_rows[i]
+        let k = i
+        while k > 0u64 && key_row.1 > static_rows[k - 1u64].1 {
+            static_rows[k] = static_rows[k - 1u64]
+            k -= 1u64
+        }
+        static_rows[k] = key_row
+    }
+    let keep_standins = std.num.min(static_rows.len(), STREAM_FAR_PROXIES)
+    let standins = Vec.with_capacity<f32>(keep_standins * STREAM_FAR_STRIDE)
+    for si in 0u64..keep_standins {
+        let base = static_rows[si].0 * STREAM_FAR_STRIDE
+        for k in 0u64..STREAM_FAR_STRIDE { standins.push(proxies[base + k]) }
+    }
+
+    // A proxy deliberately forgets mesh identity. Preserve the exact model and the
+    // proxy it replaces so cylinders and cones of the same extent never alias.
+    let stands = JsonOut.new()
+    let any_stand = false
+    for i in 0u64..visuals.len() {
+        let v = visuals[i]
+        if !v.stand { continue }
+        if any_stand { stands.push_byte(44u8) }
+        any_stand = true
+        let slot: Option<u64> = .None
+        if v.proxy is .Some(row) {
+            for j in 0u64..keep_standins { if static_rows[j].0 == row { slot = .Some(j); break } }
+        }
+        stream_write_visual(mut stands, v, slot)
+    }
+
+    // Spatial 4-quadrant HLOD summary (`origin/main:far.rs:290-383`).
+    let static_visuals: u32 = 0u32
+    let dynamic_visuals: u32 = 0u32
+    let model_visuals: u32 = 0u32
+    let inf = 1.0e30f32
+    let all_min = pe_math.Vec3.splat(inf)
+    let all_max = pe_math.Vec3.splat(-inf)
+    let buckets = Vec.with_capacity<StreamHlodBucket>(4u64)
+    for _ in 0u64..4u64 {
+        buckets.push(StreamHlodBucket {
+            used: false
+            min: pe_math.Vec3.splat(inf)
+            max: pe_math.Vec3.splat(-inf)
+            count: 0u32
+            models: 0u32
+            assets: pe_codec.SortedMap.new<bool>()
+            best_vol: -1.0f32
+            color: ""
+        })
+    }
+    for vi in 0u64..visuals.len() {
+        let v = visuals[vi]
+        let is_model = !(v.asset is .None) || v.kind == "model"
+        if is_model { model_visuals += 1u32 }
+        if !v.static_placement {
+            dynamic_visuals += 1u32
+            continue
+        }
+        static_visuals += 1u32
+        let center = pe_math.Vec3.from_array(v.translation)
+        let ext = stream_rotated_half_extents(stream_safe_quat(v.rotation), pe_math.Vec3.from_array(v.bounds_half))
+        let vmin = center.sub(ext)
+        let vmax = center.add(ext)
+        all_min = all_min.min(vmin)
+        all_max = all_max.max(vmax)
+        let q: u64 = (if center.x >= 0.0f32 { 1u64 } else { 0u64 }) | (if center.z >= 0.0f32 { 2u64 } else { 0u64 })
+        let vol = pe_math.f32_max(v.bounds_half[0u64] * v.bounds_half[1u64] * v.bounds_half[2u64], 0.0f32)
+        if !buckets[q].used {
+            buckets[q].used = true
+            buckets[q].color = v.color.clone()
+        }
+        buckets[q].min = buckets[q].min.min(vmin)
+        buckets[q].max = buckets[q].max.max(vmax)
+        buckets[q].count += 1u32
+        if is_model { buckets[q].models += 1u32 }
+        if v.asset is .Some(aid) { let _ = buckets[q].assets.insert(aid.clone(), true) }
+        if vol > buckets[q].best_vol {
+            buckets[q].best_vol = vol
+            buckets[q].color = v.color.clone()
+        }
+    }
+    let (hmin, hmax, hrad) = if static_visuals > 0u32 {
+        let r = all_max.sub(all_min).scale(0.5f32).length()
+        (stream_round3(all_min.to_array()), stream_round3(all_max.to_array()), stream_round_mm(r))
+    } else {
+        ([0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], 0.0f32)
+    }
+
+    // Serialize canonical cell package JSON (`origin/main:far.rs:633-647`).
+    let jb = JsonOut.with_capacity(512u64 + heights.len() * 5u64)
+    jb.push_raw("{\"cell\":[")
+    jb.push_i64(cell.x.to_i64()); jb.push_byte(44u8)
+    jb.push_i64(cell.y.to_i64()); jb.push_byte(44u8)
+    jb.push_i64(cell.z.to_i64())
+    jb.push_raw("],\"name\":"); jb.push_str(name)
+    jb.push_raw(",\"size\":"); jb.push_u64(sw.size.to_u64())
+    jb.push_raw(",\"segments\":"); jb.push_i64(n)
+    jb.push_raw(",\"heights\":[")
+    for hi in 0u64..heights.len() {
+        if hi > 0u64 { jb.push_byte(44u8) }
+        jb.push_i64(heights[hi].to_i64())
+    }
+    jb.push_raw("],\"proxies\":[")
+    for pi in 0u64..proxies.len() {
+        if pi > 0u64 { jb.push_byte(44u8) }
+        jb.push_f32(proxies[pi])
+    }
+    jb.push_raw("],\"actors\":"); jb.push_str_list(actors.view_of())
+    jb.push_raw(",\"roots\":{")
+    for ri in 0u64..roots.len() {
+        if roots.key_at(ri) is .Some(rk) && roots.val_at_view(ri) is .Some(rv) {
+            if ri > 0u64 { jb.push_byte(44u8) }
+            jb.push_str(rk.to_owned())
+            jb.push_raw(":[")
+            for k in 0u64..7u64 {
+                if k > 0u64 { jb.push_byte(44u8) }
+                jb.push_f32(rv[k])
+            }
+            jb.push_byte(93u8)
+        }
+    }
+    jb.push_raw("},\"entities\":"); jb.push_u64(entity_count)
+    if lamps.bytes.len() > 0u64 {
+        jb.push_raw(",\"lamps\":["); jb.push_raw(lamps.into_str()); jb.push_byte(93u8)
+    }
+    jb.push_raw(",\"navigation\":null,\"visuals\":[")
+    for vi in 0u64..visuals.len() {
+        if vi > 0u64 { jb.push_byte(44u8) }
+        let v = visuals[vi]
+        stream_write_visual(mut jb, v, .None)
+    }
+    jb.push_raw("],\"assets\":{")
+    let asset_keys = Vec.with_capacity<str>(assets.len())
+    for ai in 0u64..assets.len() {
+        if assets.key_at(ai) is .Some(ak) && assets.val_at_view(ai) is .Some(av) {
+            if ai > 0u64 { jb.push_byte(44u8) }
+            let akey = ak.to_owned()
+            asset_keys.push(akey.clone())
+            jb.push_str(akey)
+            jb.push_raw(":{\"role\":"); jb.push_str(av.role)
+            jb.push_raw(",\"format\":"); jb.push_str(av.format)
+            jb.push_raw(",\"digest\":"); jb.push_str(av.digest)
+            jb.push_raw(",\"instances\":"); jb.push_u64(av.instances.to_u64())
+            jb.push_byte(125u8)
+        }
+    }
+    jb.push_raw("},\"hlod\":{\"boundsMin\":"); jb.push_f32_3(hmin)
+    jb.push_raw(",\"boundsMax\":"); jb.push_f32_3(hmax)
+    jb.push_raw(",\"radius\":"); jb.push_f32(hrad)
+    jb.push_raw(",\"staticVisuals\":"); jb.push_u64(static_visuals.to_u64())
+    jb.push_raw(",\"dynamicVisuals\":"); jb.push_u64(dynamic_visuals.to_u64())
+    jb.push_raw(",\"modelVisuals\":"); jb.push_u64(model_visuals.to_u64())
+    jb.push_raw(",\"clusters\":[")
+    let wrote_cluster = false
+    for qi in 0u64..4u64 {
+        let b = buckets[qi]
+        if !b.used { continue }
+        if wrote_cluster { jb.push_byte(44u8) }
+        wrote_cluster = true
+        let ctr = b.min.add(b.max).scale(0.5f32)
+        let rad = b.max.sub(b.min).scale(0.5f32).length()
+        let bassets = b.assets.keys_cloned()
+        jb.push_raw("{\"id\":"); jb.push_str("q${qi}")
+        jb.push_raw(",\"boundsMin\":"); jb.push_f32_3(stream_round3(b.min.to_array()))
+        jb.push_raw(",\"boundsMax\":"); jb.push_f32_3(stream_round3(b.max.to_array()))
+        jb.push_raw(",\"center\":"); jb.push_f32_3(stream_round3(ctr.to_array()))
+        jb.push_raw(",\"radius\":"); jb.push_f32(stream_round_mm(rad))
+        jb.push_raw(",\"visualCount\":"); jb.push_u64(b.count.to_u64())
+        jb.push_raw(",\"modelCount\":"); jb.push_u64(b.models.to_u64())
+        jb.push_raw(",\"assets\":"); jb.push_str_list(bassets.view_of())
+        jb.push_raw(",\"dominantColor\":"); jb.push_str(b.color)
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("]}}")
+    let json_text = jb.into_str()
+    let raw_bytes: [u8] = json_text
+    let blen = raw_bytes.len()
+    let sha = pe_codec.sha256(raw_bytes)
+
+    StreamCellBuilt {
+        cell
+        key
+        name
+        entities: entity_count
+        models: model_visuals.to_u64()
+        asset_keys: move asset_keys
+        json: move json_text
+        bytes_len: blen
+        sha256: sha
+        standins: move standins
+        stands: stands.into_str()
+        hlod_bounds_min: hmin
+        hlod_bounds_max: hmax
+        hlod_radius: hrad
+        hlod_static_visuals: static_visuals
+        hlod_model_visuals: model_visuals
+    }
+}
+
+/// Builds canonical streamed `levels.json` matching `origin/main:crates/engine/src/levels/stream.rs::catalog_with_threshold`.
+priv fn build_streamed_levels_catalog_json(
+    sw: StreamExportWorld,
+    map: LevelMap,
+    page_names: [str],
+    total_cells: u64,
+    threshold: u64,
+) -> str {
+    let mode = if total_cells > threshold { "paged" } else { "inline" }
+    let jb = JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"version\":1,\"initial\":")
+    jb.push_str(map.initial)
+    jb.push_raw(",\"scenes\":{")
+    jb.push_str(map.initial)
+    jb.push_raw(":\"\"},\"cancelInput\":")
+    match j_opt_str(map.config, "cancelInput") {
+        .Some(act) => jb.push_str(act)
+        .None => jb.push_raw("null")
+    }
+    jb.push_raw(",\"stream\":{\"size\":")
+    jb.push_u64(sw.size.to_u64())
+    jb.push_raw(",\"segments\":")
+    jb.push_u64(sw.tiles.segments.to_u64())
+    jb.push_raw(",\"extent\":")
+    if sw.has_extent {
+        jb.push_raw("{\"min\":[")
+        jb.push_i64(sw.ext_min.x.to_i64()); jb.push_byte(44u8)
+        jb.push_i64(sw.ext_min.y.to_i64()); jb.push_byte(44u8)
+        jb.push_i64(sw.ext_min.z.to_i64())
+        jb.push_raw("],\"max\":[")
+        jb.push_i64(sw.ext_max.x.to_i64()); jb.push_byte(44u8)
+        jb.push_i64(sw.ext_max.y.to_i64()); jb.push_byte(44u8)
+        jb.push_i64(sw.ext_max.z.to_i64())
+        jb.push_raw("]}")
+    } else {
+        jb.push_raw("null")
+    }
+    jb.push_raw(",\"initialCell\":[")
+    jb.push_i64(sw.initial_cell.x.to_i64()); jb.push_byte(44u8)
+    jb.push_i64(sw.initial_cell.y.to_i64()); jb.push_byte(44u8)
+    jb.push_i64(sw.initial_cell.z.to_i64())
+    jb.push_raw("],\"cells\":"); jb.push_u64(total_cells)
+    jb.push_raw(",\"named\":"); jb.push_u64(sw.origins.len())
+    jb.push_raw(",\"page\":"); jb.push_i64(STREAM_FAR_PAGE.to_i64())
+    jb.push_raw(",\"farSamples\":"); jb.push_u64(STREAM_FAR_SAMPLES.to_u64())
+    jb.push_raw(",\"pages\":"); jb.push_str_list(page_names)
+    jb.push_raw(",\"load\":"); jb.push_f64(sw.load_radius)
+    jb.push_raw(",\"release\":"); jb.push_f64(sw.release_radius)
+    jb.push_raw(",\"far\":{\"cells\":"); jb.push_u64(sw.far_cells.to_u64())
+    jb.push_raw(",\"standins\":"); jb.push_u64(sw.far_standins.to_u64())
+    jb.push_raw("},\"folder\":\"stream/\",\"manifest\":{\"version\":1,\"mode\":")
+    jb.push_str(mode)
+    jb.push_raw(",\"threshold\":"); jb.push_u64(threshold)
+    jb.push_raw(",\"folder\":\"stream/manifests/\",\"bundleFolder\":\"stream/bundles/\",\"pages\":")
+    jb.push_str_list(page_names)
+    jb.push_raw("}}}")
+    jb.into_str()
+}
+
+/// In-place O(N log N) heapsort of `(key, bytes)` pairs by ascending lexicographical key.
+priv fn sort_file_entries_by_key(mut entries: Vec<(str, Vec<u8>)>) {
+    let n = entries.len()
+    if n < 2u64 { return }
+    let sift = |mut arr: Vec<(str, Vec<u8>)>, start: u64, end: u64| {
+        let root = start
+        while root * 2u64 + 1u64 < end {
+            let child = root * 2u64 + 1u64
+            let swap_i = root
+            if arr[swap_i].0 < arr[child].0 { swap_i = child }
+            if child + 1u64 < end && arr[swap_i].0 < arr[child + 1u64].0 { swap_i = child + 1u64 }
+            if swap_i == root { break }
+            arr.swap(root, swap_i)
+            root = swap_i
+        }
+    }
+    let i = n / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        sift(mut entries, i, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        entries.swap(0u64, end)
+        sift(mut entries, 0u64, end)
+    }
+}
+
+/// Merges `base` and `extra` into a single sorted map in O((N + M) log(N + M)) time, rejecting duplicate keys.
+priv fn merge_cooked_file_maps(
+    move base: pe_codec.SortedMap<Vec<u8>>,
+    move extra: Vec<(str, Vec<u8>)>,
+) -> Result<pe_codec.SortedMap<Vec<u8>>, EngineFault> {
+    let (bkeys, bvals) = base.into_parts()
+    let total = bkeys.len() + extra.len()
+    let combined = Vec.with_capacity<(str, Vec<u8>)>(total)
+    for i in 0u64..bkeys.len() {
+        combined.push((std.mem.take(mut bkeys[i]), std.mem.take(mut bvals[i])))
+    }
+    for i in 0u64..extra.len() {
+        let (k, v) = std.mem.replace(mut extra[i], ("", Vec.new<u8>()))
+        combined.push((move k, move v))
+    }
+    sort_file_entries_by_key(mut combined)
+    let out_keys = Vec.with_capacity<str>(combined.len())
+    let out_vals = Vec.with_capacity<Vec<u8>>(combined.len())
+    for i in 0u64..combined.len() {
+        if i > 0u64 && combined[i].0 == out_keys[out_keys.len() - 1u64] {
+            return .Err(EngineFault.new("cook_failed", "duplicate level resource '${combined[i].0}'"))
+        }
+        let (k, v) = std.mem.replace(mut combined[i], ("", Vec.new<u8>()))
+        out_keys.push(move k)
+        out_vals.push(move v)
+    }
+    .Ok(pe_codec.SortedMap.from_sorted(move out_keys, move out_vals))
+}
+
+/// Maximum actors that may visit outside their home cells (`origin/main:crates/world/src/levels/stream/live.rs::MAX_VISITORS`).
+priv const STREAM_MAX_VISITORS: u64 = 65536u64
+
+priv struct StreamLookCount {
+    still: u64
+    mobile: u64
+}
+
+priv fn stream_live_cell_limit(sw: StreamExportWorld) -> u64 {
+    let size = sw.size.to_f64()
+    let release = sw.release_radius
+    let reach = std.f64.ceil(release / size).to_i64() + 1i64
+    let r2 = release * release
+    let around: u64 = 0u64
+    let y = -reach
+    while y <= reach {
+        let ay = if y < 0i64 { -y } else { y }
+        let gy = (if ay > 1i64 { ay - 1i64 } else { 0i64 }).to_f64() * size
+        let z = -reach
+        while z <= reach {
+            let az = if z < 0i64 { -z } else { z }
+            let gz = (if az > 1i64 { az - 1i64 } else { 0i64 }).to_f64() * size
+            let x = -reach
+            while x <= reach {
+                let ax = if x < 0i64 { -x } else { x }
+                let gx = (if ax > 1i64 { ax - 1i64 } else { 0i64 }).to_f64() * size
+                if gx * gx + gy * gy + gz * gz <= r2 { around += 1u64 }
+                x += 1i64
+            }
+            z += 1i64
+        }
+        y += 1i64
+    }
+    let mult = 1u64 + sw.focus_count
+    std.num.min(std.u64.saturating_mul(around, mult), sw.max_live.to_u64())
+}
+
+priv fn stream_stamped_copies(sw: StreamExportWorld, st: world.StreamStampTemplate, live_limit: u64) -> u64 {
+    let domain = if st.has_cells {
+        if st.cells_min.x > st.cells_max.x || st.cells_min.y > st.cells_max.y || st.cells_min.z > st.cells_max.z {
+            0u64
+        } else {
+            let dx = (st.cells_max.x.to_i64() - st.cells_min.x.to_i64() + 1i64).to_u64()
+            let dy = (st.cells_max.y.to_i64() - st.cells_min.y.to_i64() + 1i64).to_u64()
+            let dz = (st.cells_max.z.to_i64() - st.cells_min.z.to_i64() + 1i64).to_u64()
+            dx * dy * dz
+        }
+    } else {
+        sw.total_cells()
+    }
+    std.num.min(domain, live_limit) * st.count.to_u64()
+}
+
+priv fn stream_bare_visual(part: world.VisualSpec) -> world.VisualSpec {
+    let b = part.clone_visual()
+    b.translation = [0.0f32, 0.0f32, 0.0f32]
+    b.rotation = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    b.scale = [1.0f32, 1.0f32, 1.0f32]
+    b.opacity = 1.0f32
+    b.visible = true
+    b.parts.clear()
+    b
+}
+
+priv fn stream_look_dedup_key(geom_key: str, part: world.VisualSpec) -> str {
+    let jb = JsonOut.with_capacity(128u64)
+    jb.push_byte(91u8)
+    jb.push_str(geom_key)
+    jb.push_byte(44u8)
+    match part.material {
+        .Some(m) => jb.push_str(m)
+        .None => jb.push_raw("null")
+    }
+    jb.push_raw(",{")
+    for i in 0u64..part.materials.len() {
+        if part.materials.key_at(i) is .Some(mk) && part.materials.val_at_view(i) is .Some(mv) {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_str(mk.to_owned())
+            jb.push_byte(58u8)
+            jb.push_str(mv.to_owned())
+        }
+    }
+    jb.push_raw("},")
+    match part.clip {
+        .Some(cl) => jb.push_str(cl)
+        .None => jb.push_raw("null")
+    }
+    jb.push_byte(93u8)
+    jb.into_str()
+}
+
+priv fn stream_count_visual_parts(
+    v: world.VisualSpec,
+    mobile: bool,
+    mut into: pe_codec.SortedMap<StreamLookCount>,
+    mut own: pe_codec.SortedMap<u64>,
+    mut seen: pe_codec.SortedMap<world.VisualSpec>,
+) {
+    if v.kind != "group" {
+        let key = art.scene_mesh_key(v)
+        let cur = into.get_cloned(key) ?? StreamLookCount { still: 0u64, mobile: 0u64 }
+        cur.still += 1u64
+        if mobile { cur.mobile += 1u64 }
+        let _ = into.insert(key.clone(), cur)
+        let oc = own.get_cloned(key) ?? 0u64
+        let _ = own.insert(key.clone(), oc + 1u64)
+        let dkey = stream_look_dedup_key(key, v)
+        if !seen.contains(dkey) {
+            let _ = seen.insert(move dkey, stream_bare_visual(v))
+        }
+    }
+    for i in 0u64..v.parts.len() {
+        stream_count_visual_parts(v.parts[i], mobile, mut into, mut own, mut seen)
+    }
+}
+
+priv fn stream_count_entity_visuals(
+    e: world.Entity,
+    mobile: bool,
+    mut into: pe_codec.SortedMap<StreamLookCount>,
+    mut most: pe_codec.SortedMap<u64>,
+    mut seen: pe_codec.SortedMap<world.VisualSpec>,
+) {
+    let own = pe_codec.SortedMap.new<u64>()
+    if e.visual is .Some(v) {
+        stream_count_visual_parts(v, mobile, mut into, mut own, mut seen)
+    }
+    for i in 0u64..own.len() {
+        if own.key_at(i) is .Some(k) && own.val_at_view(i) is .Some(n) {
+            let ks = k.to_owned()
+            let nv = n + 0u64
+            let best = most.get_cloned(ks) ?? 0u64
+            if nv > best { let _ = most.insert(move ks, nv) }
+        }
+    }
+}
+
+/// Collects every distinct visual part that streamed cells can draw and the upper bound on live
+/// copies per geometry key (`origin/main:crates/world/src/levels/stream/looks.rs::Looks::new`).
+priv fn stream_build_looks(sw: StreamExportWorld) -> art.StreamCellLooks {
+    let limit = stream_live_cell_limit(sw)
+    let seen = pe_codec.SortedMap.new<world.VisualSpec>()
+    let most = pe_codec.SortedMap.new<u64>()
+    let places = pe_codec.SortedMap.new<u64>()
+    let cells = pe_codec.SortedMap.new<Vec<u64>>()
+    let movers = pe_codec.SortedMap.new<u64>()
+
+    for ci in 0u64..sw.authored_by_cell.len() {
+        let .Some(roots) = sw.authored_by_cell.val_at_view(ci) else { continue }
+        let here = pe_codec.SortedMap.new<StreamLookCount>()
+        for ti in 0u64..roots.len() {
+            let tree = roots[ti]
+            if tree.is_empty() { continue }
+            let mobile = stream_entity_mobile(tree[0u64])
+            for ei in 0u64..tree.len() {
+                stream_count_entity_visuals(tree[ei], mobile, mut here, mut most, mut seen)
+            }
+        }
+        for hi in 0u64..here.len() {
+            if here.key_at(hi) is .Some(k) && here.val_at_view(hi) is .Some(cnt) {
+                let ks = k.to_owned()
+                let prev_m = movers.get_cloned(ks) ?? 0u64
+                let _ = movers.insert(ks.clone(), prev_m + cnt.mobile)
+                if cells.index_of(ks) is .Some(idx) {
+                    cells.with_val_mut(idx, |mut list: Vec<u64>| { list.push(cnt.still) })
+                } else {
+                    let list = Vec.new<u64>()
+                    list.push(cnt.still)
+                    let _ = cells.insert(move ks, move list)
+                }
+            }
+        }
+    }
+
+    for ci in 0u64..cells.len() {
+        if cells.key_at(ci) is .Some(k) && cells.val_at_view(ci) is .Some(list_v) {
+            let ks = k.to_owned()
+            let list = Vec.with_capacity<u64>(list_v.len())
+            list.append_copy(list_v)
+            list.sort_unstable_by(|a: u64, b: u64| b.cmp(a))
+            let take_n = std.num.min(limit, list.len())
+            let sum: u64 = 0u64
+            for j in 0u64..take_n { sum += list[j] }
+            let away = std.num.min(movers.get_cloned(ks) ?? 0u64, STREAM_MAX_VISITORS)
+            let prev = places.get_cloned(ks) ?? 0u64
+            let _ = places.insert(move ks, prev + sum + away)
+        }
+    }
+
+    for si in 0u64..sw.stamps.len() {
+        let st = sw.stamps[si]
+        if st.nodes.is_empty() { continue }
+        let mobile = stream_entity_mobile(st.nodes[0u64].entity)
+        let one = pe_codec.SortedMap.new<StreamLookCount>()
+        for ni in 0u64..st.nodes.len() {
+            stream_count_entity_visuals(st.nodes[ni].entity, mobile, mut one, mut most, mut seen)
+        }
+        let copies = stream_stamped_copies(sw, st, limit)
+        for oi in 0u64..one.len() {
+            if one.key_at(oi) is .Some(k) && one.val_at_view(oi) is .Some(cnt) {
+                let ks = k.to_owned()
+                let add = cnt.still * copies + std.num.min(cnt.mobile * copies, STREAM_MAX_VISITORS)
+                let prev = places.get_cloned(ks) ?? 0u64
+                let _ = places.insert(move ks, prev + add)
+            }
+        }
+    }
+
+    let entities_cap = sw.max_entities.to_u64() + STREAM_MAX_VISITORS
+    let visuals = Vec.with_capacity<world.VisualSpec>(seen.len())
+    for i in 0u64..seen.len() {
+        if seen.val_at_view(i) is .Some(v) { visuals.push(v.clone_visual()) }
+    }
+    let out_places = pe_codec.SortedMap.new<u32>()
+    for i in 0u64..places.len() {
+        if places.key_at(i) is .Some(k) && places.val_at_view(i) is .Some(n) {
+            let ks = k.to_owned()
+            let nv = n + 0u64
+            let per_ent = most.get_cloned(ks) ?? 1u64
+            let capped = std.num.min(nv, std.u64.saturating_mul(per_ent, entities_cap))
+            let clamped = std.num.min(capped, std.u32.MAX.to_u64()).to_u32()
+            let _ = out_places.insert(move ks, clamped)
+        }
+    }
+    art.StreamCellLooks { visuals: move visuals, places: move out_places }
+}
+
+/// Builds the streamed shell scene (shared roots only, opening camera at index 0, void terrain)
+/// matching `origin/main:crates/world/src/levels/stream/region.rs::shell`.
+priv fn stream_build_shell(map: LevelMap, world_proj: world.Project) -> Result<world.Project, EngineFault> {
+    let shell = world_proj.clone_project()
+    let wanted_cam: Option<str> = match map.config.get_view("scenes") {
+        .Some(sc) => match sc.get_view(map.initial) {
+            .Some(lv) => j_opt_str(lv, "camera")
+            .None => .None
+        }
+        .None => .None
+    }
+    let kept = Vec.new<world.Entity>()
+    for i in 0u64..shell.scene.entities.len() {
+        let e = shell.scene.entities[i]
+        let owner = map.owners.get_cloned(e.id) ?? ""
+        if owner.is_empty() {
+            kept.push(e.clone_entity())
+        }
+    }
+    let cam_idx: Option<u64> = .None
+    for i in 0u64..kept.len() {
+        if kept[i].camera is .None { continue }
+        if wanted_cam is .Some(cid) {
+            if kept[i].id == cid { cam_idx = .Some(i); break }
+        } else {
+            cam_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(ci) = cam_idx else {
+        return .Err(EngineFault.new("invalid_request", "${map.initial}: missing opening Camera in shared roots of streamed world"))
+    }
+    if ci > 0u64 {
+        let ordered = Vec.with_capacity<world.Entity>(kept.len())
+        ordered.push(kept[ci].clone_entity())
+        for i in 0u64..kept.len() {
+            if i != ci { ordered.push(kept[i].clone_entity()) }
+        }
+        kept = move ordered
+    }
+    shell.scene.scene = map.initial.clone()
+    shell.scene.entities = move kept
+    let terr = shell.game.terrain_or_default()
+    terr.form = .Void
+    terr.paths.clear()
+    terr.surfaces = .None
+    terr.water = .Dry
+    shell.game.terrain = .Some(move terr)
+    .Ok(move shell)
+}
+
+/// Cooks `levels.json`, `stream/pages/*.json`, `stream/manifests/*.json`, and either
+/// `stream/cells/*.json` (`cells <= threshold`) or `stream/bundles/*.json` (`cells > threshold`),
+/// matching `origin/main:crates/engine/src/levels/stream.rs::cook_with_threshold` 1:1.
+priv fn cook_streamed_level_files_from_world(
+    p: Project,
+    map: LevelMap,
+    sw: StreamExportWorld,
+    threshold: u64,
+) -> Result<Vec<(str, Vec<u8>)>, EngineFault> {
+    let total_cells = sw.total_cells()
+    let paged = total_cells > threshold
+    let page_list = sw.pages()
+    let page_names = Vec.with_capacity<str>(page_list.len())
+    for i in 0u64..page_list.len() {
+        let (pg, y) = page_list[i]
+        page_names.push(stream_page_name(pg[0u64], y, pg[1u64]))
+    }
+
+    let n = sw.tiles.segments.to_i64()
+    let stride = std.num.max(n / STREAM_FAR_SAMPLES.to_i64(), 1i64)
+    let side = STREAM_FAR_PAGE.to_i64() * n / stride + 1i64
+    let est_files = 1u64 + page_list.len() * (if paged { 3u64 } else { 2u64 }) + (if paged { 0u64 } else { total_cells })
+    let out = Vec.with_capacity<(str, Vec<u8>)>(est_files)
+
+    for pi in 0u64..page_list.len() {
+        let (page, y) = page_list[pi]
+        let pname = page_names[pi]
+        let pfile = "stream/pages/${pname}.json"
+        let mfile = "stream/manifests/${pname}.json"
+        let cells = sw.page_cells(page, y)
+
+        // Build every cell package in catalogue order (`dz in 0..16, dx in 0..16`).
+        let built = Vec.with_capacity<StreamCellBuilt>(cells.len())
+        for ci in 0u64..cells.len() {
+            built.push(stream_build_cell_package(p, sw, cells[ci]))
+        }
+
+        // Build far catalogue page (`stream/pages/p*.json`).
+        let base_x = page[0u64].to_i64() * STREAM_FAR_PAGE.to_i64()
+        let base_z = page[1u64].to_i64() * STREAM_FAR_PAGE.to_i64()
+        let pjb = JsonOut.with_capacity(2048u64 + (side * side).to_u64() * 12u64)
+        pjb.push_raw("{\"page\":[")
+        pjb.push_i64(page[0u64].to_i64()); pjb.push_byte(44u8)
+        pjb.push_i64(page[1u64].to_i64())
+        pjb.push_raw("],\"y\":"); pjb.push_i64(y.to_i64())
+        pjb.push_raw(",\"size\":"); pjb.push_u64(sw.size.to_u64())
+        pjb.push_raw(",\"segments\":"); pjb.push_i64(n)
+        pjb.push_raw(",\"stride\":"); pjb.push_i64(stride)
+        pjb.push_raw(",\"side\":"); pjb.push_i64(side)
+        pjb.push_raw(",\"origin\":["); pjb.push_i64(base_x); pjb.push_byte(44u8); pjb.push_i64(base_z)
+        pjb.push_raw("],\"heights\":[")
+        let first_h = true
+        let sj: i64 = 0i64
+        while sj < side {
+            let gz = base_z * n - n / 2i64 + sj * stride
+            let si: i64 = 0i64
+            while si < side {
+                let gx = base_x * n - n / 2i64 + si * stride
+                if !first_h { pjb.push_byte(44u8) }
+                first_h = false
+                pjb.push_i64(sw.lattice(gx, gz, y).to_i64())
+                si += 1i64
+            }
+            sj += 1i64
+        }
+        pjb.push_raw("],\"colors\":[")
+        let first_c = true
+        let cj: i64 = 0i64
+        while cj < side {
+            let gz = base_z * n - n / 2i64 + cj * stride
+            let ci: i64 = 0i64
+            while ci < side {
+                let gx = base_x * n - n / 2i64 + ci * stride
+                if !first_c { pjb.push_byte(44u8) }
+                first_c = false
+                pjb.push_u64(sw.tint(gx, gz, y, stride).to_u64())
+                ci += 1i64
+            }
+            cj += 1i64
+        }
+        pjb.push_raw("],\"cells\":[")
+        for ci in 0u64..built.len() {
+            if ci > 0u64 { pjb.push_byte(44u8) }
+            let cb = built[ci]
+            pjb.push_raw("{\"cell\":[")
+            pjb.push_i64(cb.cell.x.to_i64()); pjb.push_byte(44u8)
+            pjb.push_i64(cb.cell.y.to_i64()); pjb.push_byte(44u8)
+            pjb.push_i64(cb.cell.z.to_i64())
+            pjb.push_raw("],\"name\":"); pjb.push_str(cb.name)
+            pjb.push_raw(",\"entities\":"); pjb.push_u64(cb.entities)
+            pjb.push_raw(",\"proxies\":[")
+            for k in 0u64..cb.standins.len() {
+                if k > 0u64 { pjb.push_byte(44u8) }
+                pjb.push_f32(cb.standins[k])
+            }
+            if !cb.stands.is_empty() { pjb.push_raw("],\"stands\":["); pjb.push_raw(cb.stands) }
+            pjb.push_raw("],\"hlod\":{\"boundsMin\":"); pjb.push_f32_3(cb.hlod_bounds_min)
+            pjb.push_raw(",\"boundsMax\":"); pjb.push_f32_3(cb.hlod_bounds_max)
+            pjb.push_raw(",\"radius\":"); pjb.push_f32(cb.hlod_radius)
+            pjb.push_raw(",\"staticVisuals\":"); pjb.push_u64(cb.hlod_static_visuals.to_u64())
+            pjb.push_raw(",\"modelVisuals\":"); pjb.push_u64(cb.hlod_model_visuals.to_u64())
+            pjb.push_raw("}}")
+        }
+        pjb.push_raw("]}")
+        let page_bytes = std.bytes.of_str(pjb.into_str())
+        let page_len = page_bytes.len()
+        let page_sha = pe_codec.sha256(page_bytes.view_of())
+        out.push((pfile.clone(), move page_bytes))
+
+        // Sort cell indices lexicographically by `cb.key` for deterministic `manifest.cells` & `bundle.cells`.
+        let order = Vec.with_capacity<u64>(built.len())
+        for ci in 0u64..built.len() { order.push(ci) }
+        for i in 1u64..order.len() {
+            let idx = order[i]
+            let j = i
+            while j > 0u64 && built[idx].key < built[order[j - 1u64]].key {
+                order[j] = order[j - 1u64]
+                j -= 1u64
+            }
+            order[j] = idx
+        }
+
+        // Emit either per-page bundle (`paged`) or individual inline cell files (`!paged`).
+        let bundle_len: u64 = 0u64
+        let bundle_sha = ""
+        let bfile = "stream/bundles/${pname}.json"
+        if paged {
+            let bjb = JsonOut.with_capacity(256u64 + built.len() * 512u64)
+            bjb.push_raw("{\"version\":1,\"page\":[")
+            bjb.push_i64(page[0u64].to_i64()); bjb.push_byte(44u8)
+            bjb.push_i64(page[1u64].to_i64())
+            bjb.push_raw("],\"y\":"); bjb.push_i64(y.to_i64())
+            bjb.push_raw(",\"name\":"); bjb.push_str(pname)
+            bjb.push_raw(",\"cells\":{")
+            for oi in 0u64..order.len() {
+                if oi > 0u64 { bjb.push_byte(44u8) }
+                let cb = built[order[oi]]
+                bjb.push_str(cb.key)
+                bjb.push_byte(58u8)
+                // Emit exact verbatim canonical JSON bytes so `extractBundleCellSlices` matches SHA-256 1:1.
+                bjb.push_raw(cb.json)
+            }
+            bjb.push_raw("}}")
+            let bundle_bytes = std.bytes.of_str(bjb.into_str())
+            bundle_len = bundle_bytes.len()
+            bundle_sha = pe_codec.sha256(bundle_bytes.view_of())
+            out.push((bfile.clone(), move bundle_bytes))
+        } else {
+            for oi in 0u64..order.len() {
+                let idx = order[oi]
+                let cpath = "stream/cells/${built[idx].key}.json"
+                out.push((move cpath, std.bytes.of_str(built[idx].json)))
+            }
+        }
+
+        // Build per-page manifest (`stream/manifests/p*.json`).
+        let mjb = JsonOut.with_capacity(256u64 + built.len() * 192u64)
+        mjb.push_raw("{\"version\":1,\"mode\":")
+        mjb.push_str(if paged { "paged" } else { "inline" })
+        mjb.push_raw(",\"page\":[")
+        mjb.push_i64(page[0u64].to_i64()); mjb.push_byte(44u8)
+        mjb.push_i64(page[1u64].to_i64())
+        mjb.push_raw("],\"y\":"); mjb.push_i64(y.to_i64())
+        mjb.push_raw(",\"name\":"); mjb.push_str(pname)
+        mjb.push_raw(",\"pageFile\":{\"path\":"); mjb.push_str(pfile)
+        mjb.push_raw(",\"bytes\":"); mjb.push_u64(page_len)
+        mjb.push_raw(",\"sha256\":"); mjb.push_str(page_sha)
+        mjb.push_raw("},\"cellCount\":"); mjb.push_u64(built.len())
+        mjb.push_raw(",\"cells\":{")
+        for oi in 0u64..order.len() {
+            if oi > 0u64 { mjb.push_byte(44u8) }
+            let cb = built[order[oi]]
+            mjb.push_str(cb.key)
+            mjb.push_raw(":{\"cell\":[")
+            mjb.push_i64(cb.cell.x.to_i64()); mjb.push_byte(44u8)
+            mjb.push_i64(cb.cell.y.to_i64()); mjb.push_byte(44u8)
+            mjb.push_i64(cb.cell.z.to_i64())
+            mjb.push_raw("],\"name\":"); mjb.push_str(cb.name)
+            mjb.push_raw(",\"bytes\":"); mjb.push_u64(cb.bytes_len)
+            mjb.push_raw(",\"sha256\":"); mjb.push_str(cb.sha256)
+            mjb.push_raw(",\"entities\":"); mjb.push_u64(cb.entities)
+            mjb.push_raw(",\"models\":"); mjb.push_u64(cb.models)
+            mjb.push_raw(",\"assets\":"); mjb.push_str_list(cb.asset_keys.view_of())
+            if !paged {
+                mjb.push_raw(",\"path\":"); mjb.push_str("stream/cells/${cb.key}.json")
+            }
+            mjb.push_byte(125u8)
+        }
+        mjb.push_byte(125u8)
+        if paged {
+            mjb.push_raw(",\"bundle\":{\"path\":"); mjb.push_str(bfile)
+            mjb.push_raw(",\"bytes\":"); mjb.push_u64(bundle_len)
+            mjb.push_raw(",\"sha256\":"); mjb.push_str(bundle_sha)
+            mjb.push_byte(125u8)
+        }
+        mjb.push_byte(125u8)
+        out.push((move mfile, std.bytes.of_str(mjb.into_str())))
+    }
+
+    let levels_json = build_streamed_levels_catalog_json(sw, map, page_names.view_of(), total_cells, threshold)
+    out.push(("levels.json", std.bytes.of_str(levels_json)))
+    .Ok(move out)
+}
+
+/// Pure-in-memory streamed-world scenery + catalog cooking with an explicit paged threshold
+/// (matching `origin/main:crates/engine/src/levels/stream.rs::cook_with_threshold`).
+pub fn cook_project_streamed_scenery_mem_with_threshold(
+    p: Project,
+    asset_blobs: pe_codec.SortedMap<Vec<u8>>,
+    threshold: u64,
+    fail_on_faults: bool,
+    reader: Option<pe_plugin.ModelReader> = .None,
+) -> Result<CookedSceneryResult, EngineFault> {
+    let .Some(map) = levels_of(p)? else {
+        return .Err(EngineFault.new("invalid_request", "project has no levels"))
+    }
+    let reading = pe_project.game_project_playable(p.files)
+    let world_proj = move reading.project
+    let sw = parse_stream_export_world(p, map, world_proj)?
+    let shell = stream_build_shell(map, world_proj)?
+    let looks = stream_build_looks(sw)
+    let stream_files = cook_streamed_level_files_from_world(p, map, sw, threshold)?
+    art.select_baked_light(mut shell,.None,"")
+    let wanted = art.scene_assets_with_visuals(shell, looks.visuals.view_of())
+    let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    for i in 0u64..wanted.len() {
+        let aid = wanted[i]
+        if p.assets.get_view(aid) is .Some(asset) {
+            match lookup_mem_asset(asset_blobs, aid, asset) {
+                .Some(raw) => {
+                    let model = if pe_plugin.model_exchange_format(asset.format) { model_source_bytes(reader, asset, move raw)? } else { move raw }
+                    let _ = sources.insert(aid.clone(), .Ok(move model))
+                }
+                .None => { let _ = sources.insert(aid.clone(), .Err("asset bytes not loaded in memory")) }
+            }
+        }
+    }
+    let cooked = art.cook_player_scene(shell, sources, pe_stock.DesktopPluginSet.static_water(shell), .None, .Some(move looks), reading.library) catch {
+        e => return .Err(EngineFault.new("cook_failed", "art.cook_scene_streamed failed: ${e}"))
+    }
+    let res = finalize_cooked_scenery(shell, move cooked, fail_on_faults)?
+    res.files = merge_cooked_file_maps(move res.files, move stream_files)?
+    .Ok(move res)
+}
+
+priv fn cook_project_streamed_scenery_disk(
+    p: Project,
+    map: LevelMap,
+    project_dir: str,
+    fail_on_faults: bool,
+    reader: Option<pe_plugin.ModelReader> = .None,
+) -> Result<CookedSceneryResult, EngineFault> needs { std.sys.Fs } {
+    let shelf = CookPartsShelf.of(project_dir)
+    let reading = pe_project.game_project_playable(p.files)
+    let world_proj = move reading.project
+    let sw = parse_stream_export_world(p, map, world_proj)?
+    let shell = stream_build_shell(map, world_proj)?
+    let looks = stream_build_looks(sw)
+    art.select_baked_light(mut shell,.None,"")
+    let wanted = art.scene_assets_with_visuals(shell, looks.visuals.view_of())
+    let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    for i in 0u64..wanted.len() {
+        let aid = wanted[i]
+        if p.assets.get_view(aid) is .Some(asset) {
+            match renderer_asset_bytes(project_dir, aid, asset, reader) {
+                .Ok(raw) => { let _ = sources.insert(aid.clone(), .Ok(move raw)) }
+                .Err(f) => { let _ = sources.insert(aid.clone(), .Err(f.message.clone())) }
+            }
+        }
+    }
+    let cache_key = cook_scenery_cache_key("stream", "", p, p, sources, fail_on_faults)
+    if shelf_load_cooked_scenery(mut shelf, cache_key) is .Some(cached) {
+        shelf.finish()
+        return .Ok(move cached)
+    }
+    let stream_files = cook_streamed_level_files_from_world(p, map, sw, STREAM_PAGED_MANIFEST_THRESHOLD)?
+    let cooked = art.cook_player_scene(shell, sources, pe_stock.DesktopPluginSet.static_water(shell), .None, .Some(move looks), reading.library) catch {
+        e => return .Err(EngineFault.new("cook_failed", "art.cook_scene_streamed failed: ${e}"))
+    }
+    let res = finalize_cooked_scenery(shell, move cooked, fail_on_faults)?
+    res.files = merge_cooked_file_maps(move res.files, move stream_files)?
+    shelf_store_cooked_scenery(mut shelf, cache_key, res)
+    shelf.finish()
+    .Ok(move res)
+}
+
+/// Pure-in-memory scenery/model/surface/sky cooking via `art.cook_scene` (zero `std.sys.Fs` cap).
+pub fn cook_project_scenery_mem(
+    p: Project,
+    asset_blobs: pe_codec.SortedMap<Vec<u8>>,
+    fail_on_faults: bool,
+    reader: Option<pe_plugin.ModelReader> = .None,
+) -> Result<CookedSceneryResult, EngineFault> {
+    if levels_of(p)? is .Some(map) {
+        if is_streamed_levels(map.config) {
+            return cook_project_streamed_scenery_mem_with_threshold(p, asset_blobs, STREAM_PAGED_MANIFEST_THRESHOLD, fail_on_faults, reader)
+        }
+        return cook_project_levels_scenery_mem(p, map, asset_blobs, fail_on_faults, reader)
+    }
+    let reading = pe_project.game_project_playable(p.files)
+    let world_proj = move reading.project
+    p.select_bake(mut world_proj,.None)
+    let wanted = art.scene_assets(world_proj)
+    let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    for i in 0u64..wanted.len() {
+        let aid = wanted[i]
+        if p.assets.get_view(aid) is .Some(asset) {
+            match lookup_mem_asset(asset_blobs, aid, asset) {
+                .Some(raw) => {
+                    let model = if pe_plugin.model_exchange_format(asset.format) { model_source_bytes(reader, asset, move raw)? } else { move raw }
+                    let _ = sources.insert(aid.clone(), .Ok(move model))
+                }
+                .None => { let _ = sources.insert(aid.clone(), .Err("asset bytes not loaded in memory")) }
+            }
+        }
+    }
+    let cooked = art.cook_player_scene(world_proj, sources, pe_stock.DesktopPluginSet.static_water(world_proj), art.scene_cell_patch(world_proj), .None, reading.library) catch {
+        e => return .Err(EngineFault.new("cook_failed", "art.cook_scene failed: ${e}"))
+    }
+    finalize_cooked_scenery(world_proj, move cooked, fail_on_faults)
+}
+
+/// Disk-backed scenery/model/surface/sky cooking loading every asset named by `art.scene_assets`
+/// from `project_dir` (checking BLAKE3 digests) and running `art.cook_scene`.
+pub fn cook_project_scenery_disk(
+    p: Project,
+    project_dir: str,
+    fail_on_faults: bool,
+    reader: Option<pe_plugin.ModelReader> = .None,
+) -> Result<CookedSceneryResult, EngineFault> needs { std.sys.Fs } {
+    if levels_of(p)? is .Some(map) {
+        if is_streamed_levels(map.config) {
+            return cook_project_streamed_scenery_disk(p, map, project_dir, fail_on_faults, reader)
+        }
+        return cook_project_levels_scenery_disk(p, map, project_dir, fail_on_faults, reader)
+    }
+    let shelf = CookPartsShelf.of(project_dir)
+    let reading = pe_project.game_project_playable(p.files)
+    let world_proj = move reading.project
+    p.select_bake(mut world_proj,.None)
+    let wanted = art.scene_assets(world_proj)
+    let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    for i in 0u64..wanted.len() {
+        let aid = wanted[i]
+        if p.assets.get_view(aid) is .Some(asset) {
+            match renderer_asset_bytes(project_dir, aid, asset, reader) {
+                .Ok(raw) => { let _ = sources.insert(aid.clone(), .Ok(move raw)) }
+                .Err(f) => { let _ = sources.insert(aid.clone(), .Err(f.message.clone())) }
+            }
+        }
+    }
+    let cache_key = cook_scenery_cache_key("scene", "", p, p, sources, fail_on_faults)
+    if shelf_load_cooked_scenery(mut shelf, cache_key) is .Some(cached) {
+        shelf.finish()
+        return .Ok(move cached)
+    }
+    let cooked = art.cook_player_scene(world_proj, sources, pe_stock.DesktopPluginSet.static_water(world_proj), art.scene_cell_patch(world_proj), .None, reading.library) catch {
+        e => return .Err(EngineFault.new("cook_failed", "art.cook_scene failed: ${e}"))
+    }
+    let res = finalize_cooked_scenery(world_proj, move cooked, fail_on_faults)?
+    shelf_store_cooked_scenery(mut shelf, cache_key, res)
+    shelf.finish()
+    .Ok(move res)
+}
+
+// ---------------------------------------------------------------------------
+// Audio Asset Validation, Collection & Budget Enforcement (`pack.rs:438-442`)
+// ---------------------------------------------------------------------------
+
+pub struct CookedAudioResult {
+    pub files: pe_codec.SortedMap<Vec<u8>>
+    pub file_count: u64
+    pub total_encoded_bytes: u64
+    pub total_decoded_bytes: u64
+    pub total_seconds: f64
+    pub audio_limits_json: Option<str>
+    pub audio_report_json: str
+    pub has_graphs: bool
+    pub has_continuous_or_spatial: bool
+}
+
+priv fn inspect_project_audio_flags(p: Project) -> (bool, bool) {
+    let game = value_or_empty(p.files, "game.json")
+    let audio = value_below(game, ["play", "audio"])
+    let has_graphs = false
+    let has_cont_or_spatial = false
+    if audio.get_view("graphs") is .Some(.Object { keys, values }) {
+        if keys.len() > 0u64 { has_graphs = true }
+        for i in 0u64..values.len() {
+            if j_opt_bool(values[i], "continuous", false) {
+                has_cont_or_spatial = true
+            }
+        }
+    }
+    if value_below(audio, ["graphMix", "spatial"]) is .Object { .. } {
+        has_cont_or_spatial = true
+    }
+    (has_graphs, has_cont_or_spatial)
+}
+
+priv fn finalize_cooked_audio(
+    p: Project,
+    move audio_files: pe_codec.SortedMap<Vec<u8>>,
+) -> Result<CookedAudioResult, EngineFault> {
+    let reading = pe_project.game_project_playable(p.files)
+    let ab = reading.project.budgets().assets
+    let (has_graphs, has_cont_or_spatial) = inspect_project_audio_flags(p)
+
+    let count = audio_files.len()
+    if count > ab.max_audio_files {
+        return .Err(EngineFault.new("budget_exceeded", "project uses ${count} audio files, exceeding maxAudioFiles (${ab.max_audio_files})"))
+    }
+
+    let total_enc: u64 = 0u64
+    let total_dec: u64 = 0u64
+    let total_stream: u64 = 0u64
+    let total_sec: f64 = 0.0f64
+    let entries_jb = JsonOut.with_capacity(256u64)
+    entries_jb.push_byte(91u8)
+
+    for i in 0u64..count {
+        if audio_files.key_at(i) is .Some(rel) && audio_files.val_at_view(i) is .Some(raw) {
+            let enc_bytes = raw.len()
+            let (is_stream, rate, channels, frames) = match parse_cooked_stream(raw.view_of())? {
+                .Some(si) => (true, si.rate, si.channels, si.frames)
+                .None => {
+                    let rec = read_recording(raw.view_of())?
+                    (false, rec.rate, rec.channels, rec.frames)
+                }
+            }
+            if is_stream {
+                if enc_bytes > ab.max_file_bytes {
+                    return .Err(EngineFault.new("budget_exceeded", "streamed audio '${rel}' (${enc_bytes} bytes) exceeds maxFileBytes (${ab.max_file_bytes})"))
+                }
+                total_stream += enc_bytes
+                if total_stream > ab.max_audio_stream_bytes {
+                    return .Err(EngineFault.new("budget_exceeded", "streamed audio (${total_stream} bytes) exceeds maxAudioStreamBytes (${ab.max_audio_stream_bytes})"))
+                }
+            } else {
+                if enc_bytes > ab.max_audio_file_bytes {
+                    return .Err(EngineFault.new("budget_exceeded", "audio '${rel}' (${enc_bytes} bytes) exceeds maxAudioFileBytes (${ab.max_audio_file_bytes})"))
+                }
+                if frames > rate * ab.max_audio_seconds {
+                    return .Err(EngineFault.new("budget_exceeded", "audio '${rel}' duration exceeds maxAudioSeconds (${ab.max_audio_seconds})"))
+                }
+            }
+            // Decoded stereo/mono float32 PCM budget (4 bytes per sample; streamed audio charges a 3-second window)
+            let dec_frames = if is_stream {
+                let win = rate * 3u64
+                if frames < win { frames } else { win }
+            } else {
+                frames
+            }
+            let dec_bytes = dec_frames * channels * 4u64
+            let secs = frames.to_f64() / rate.to_f64()
+            total_enc += enc_bytes
+            total_dec += dec_bytes
+            total_sec += secs
+            if i > 0u64 { entries_jb.push_byte(44u8) }
+            entries_jb.push_raw("{\"path\":")
+            entries_jb.push_str(rel.to_owned())
+            entries_jb.push_raw(",\"bytes\":"); entries_jb.push_u64(enc_bytes)
+            entries_jb.push_raw(",\"rate\":"); entries_jb.push_u64(rate)
+            entries_jb.push_raw(",\"channels\":"); entries_jb.push_u64(channels)
+            entries_jb.push_raw(",\"frames\":"); entries_jb.push_u64(frames)
+            entries_jb.push_raw(",\"decodedBytes\":"); entries_jb.push_u64(dec_bytes)
+            entries_jb.push_raw(",\"seconds\":"); entries_jb.push_f64(secs)
+            if is_stream { entries_jb.push_raw(",\"stream\":true") }
+            entries_jb.push_byte(125u8)
+        }
+    }
+    entries_jb.push_byte(93u8)
+
+    if total_dec > ab.max_audio_decoded_bytes {
+        return .Err(EngineFault.new("budget_exceeded", "decoded audio (${total_dec} bytes) exceeds maxAudioDecodedBytes (${ab.max_audio_decoded_bytes})"))
+    }
+
+    let limits_json = "{\"files\":${ab.max_audio_files},\"fileBytes\":${ab.max_audio_file_bytes},\"decodedBytes\":${ab.max_audio_decoded_bytes},\"seconds\":${ab.max_audio_seconds},\"streamFileBytes\":${ab.max_file_bytes},\"streamBytes\":${ab.max_audio_stream_bytes},\"streamWindowSeconds\":3}"
+    let audio_limits: Option<str> = if count > 0u64 { .Some(limits_json.clone()) } else { .None }
+    let rep = JsonOut.with_capacity(512u64)
+    rep.push_raw("{\"files\":")
+    rep.push_raw(entries_jb.into_str())
+    rep.push_raw(",\"totalBytes\":"); rep.push_u64(total_enc)
+    rep.push_raw(",\"decodedBytes\":"); rep.push_u64(total_dec)
+    rep.push_raw(",\"seconds\":"); rep.push_f64(total_sec)
+    rep.push_raw(",\"limits\":"); rep.push_raw(limits_json)
+    rep.push_byte(125u8)
+
+    .Ok(CookedAudioResult {
+        files: move audio_files
+        file_count: count
+        total_encoded_bytes: total_enc
+        total_decoded_bytes: total_dec
+        total_seconds: total_sec
+        audio_limits_json: move audio_limits
+        audio_report_json: rep.into_str()
+        has_graphs
+        has_continuous_or_spatial: has_cont_or_spatial
+    })
+}
+
+/// Checks if a WAV asset is referenced anywhere in `play.audio` (cues, music, ambient, graphs)
+/// or via `asset_users`.
+priv fn is_audio_asset_used(p: Project, aid: str) -> bool {
+    if !asset_users(p, aid).is_empty() { return true }
+    let needle = "\"${aid}\""
+    let game = value_or_empty(p.files, "game.json")
+    let audio = value_below(game, ["play", "audio"])
+    let audio_str = std.json.encode<std.json.Value>(audio)
+    audio_str.contains(needle)
+}
+
+/// Checks whether `asset.settings_json` requests streaming (`{"stream": true}` or `{"stream": {...}}`).
+priv fn audio_asset_wants_stream(asset: AssetRecord) -> bool {
+    if asset.settings_json.is_empty() { return false }
+    let .Ok(v) = try std.json.Value.parse(asset.settings_json) else { return false }
+    match v.get_view("stream") {
+        .Some(.Bool { value }) => value
+        .Some(.Object { .. }) => true
+        _ => false
+    }
+}
+
+/// Ensures audio bytes for `asset` match its streaming setting: if `stream` is requested and `raw`
+/// is still plain PCM WAV (not already IMA-ADPCM), encodes it to cooked IMA-ADPCM (`0x11`).
+priv fn cook_audio_bytes_for_asset(move raw: Vec<u8>, asset: AssetRecord) -> Result<Vec<u8>, EngineFault> {
+    if !audio_asset_wants_stream(asset) { return .Ok(move raw) }
+    if parse_cooked_stream(raw.view_of())? is .Some(_) { return .Ok(move raw) }
+    let clip = match sound.decode_pcm(raw.view_of(), 0u64, 0u64) {
+        .Ok(c) => move c
+        .Err(why) => return .Err(EngineFault.new("invalid_audio", "stream audio '${asset.id}': ${why}"))
+    }
+    let pcm = Vec.with_capacity<i16>(clip.data.len())
+    for i in 0u64..clip.data.len() {
+        let s = std.f32.clamp(clip.data[i], -1.0f32, 1.0f32) * 32767.0f32
+        pcm.push(std.f32.round(s).to_i16())
+    }
+    let (adpcm, _) = sound.encode_adpcm_stream(clip.rate.to_u32(), clip.channels, pcm.view_of())
+    .Ok(move adpcm)
+}
+
+/// Disk-backed audio asset cooking (`audio/<id>.wav` + `audioLimits`).
+pub fn cook_project_audio_disk(p: Project, project_dir: str) -> Result<CookedAudioResult, EngineFault> needs { std.sys.Fs } {
+    let out = pe_codec.SortedMap.new<Vec<u8>>()
+    for i in 0u64..p.assets.len() {
+        if p.assets.key_at(i) is .Some(aid) && p.assets.val_at_view(i) is .Some(asset) {
+            if asset.format != "wav" { continue }
+            if !is_audio_asset_used(p, aid) { continue }
+            let raw = read_verified_project_asset(project_dir, aid, asset)?
+            let cooked = cook_audio_bytes_for_asset(move raw, asset.clone_asset())?
+            let _ = out.insert("audio/${aid.to_owned()}.wav", move cooked)
+        }
+    }
+    finalize_cooked_audio(p, move out)
+}
+
+/// Pure-in-memory audio asset cooking (zero `std.sys.Fs` cap).
+pub fn cook_project_audio_mem(p: Project, asset_blobs: pe_codec.SortedMap<Vec<u8>>) -> Result<CookedAudioResult, EngineFault> {
+    let out = pe_codec.SortedMap.new<Vec<u8>>()
+    for i in 0u64..p.assets.len() {
+        if p.assets.key_at(i) is .Some(aid) && p.assets.val_at_view(i) is .Some(asset) {
+            if asset.format != "wav" { continue }
+            if !is_audio_asset_used(p, aid) { continue }
+            if lookup_mem_asset(asset_blobs, aid, asset) is .Some(raw) {
+                let cooked = cook_audio_bytes_for_asset(move raw, asset.clone_asset())?
+                let _ = out.insert("audio/${aid.to_owned()}.wav", move cooked)
+            }
+        }
+    }
+    finalize_cooked_audio(p, move out)
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Venom Script Confinement & Bundling (Zero Psychoscript!)
+// ---------------------------------------------------------------------------
+
+pub struct CookedScriptsResult {
+    pub files: pe_codec.SortedMap<Vec<u8>>
+    pub script_count: u64
+    pub module_digest: str
+    pub together: bool
+    pub typed_pe: bool = false
+    pub game_entry_path: Option<str> = .None
+    pub game_wasm_path: Option<str> = .None
+    pub game_wasm_bytes: u64 = 0u64
+}
+
+priv fn build_scripts_manifest_and_orders(
+    p: Project,
+    together: bool,
+    typed_pe: bool,
+    game_entry_src: Option<str>,
+    move game_wasm_bytes: Option<Vec<u8>>,
+) -> Result<CookedScriptsResult, EngineFault> {
+    let out = pe_codec.SortedMap.new<Vec<u8>>()
+    let hasher = pe_codec.Blake3Hasher.new()
+    hasher.update_str("venom-orders-1")
+    hasher.update_str(p.game.rules)
+    hasher.update_str(if together { "together" } else { "lone" })
+
+    let man = JsonOut.with_capacity(512u64)
+    man.push_raw("{\"schema\":1,\"runtime\":\"venom\",\"rules\":")
+    man.push_str(p.game.rules)
+    man.push_raw(",\"together\":")
+    man.push_bool(together)
+    if typed_pe {
+        man.push_raw(",\"typed\":true")
+    }
+    man.push_raw(",\"scripts\":[")
+
+    let orders = std.bytes.Bytes.with_capacity(1024u64)
+    orders.push_str("// PsychoEngine Pure-Venom Orders Bundle (schema 1)\n")
+    orders.push_str("// rules: ${p.game.rules}\n")
+    if typed_pe {
+        orders.push_str("// typed: pe.Frame\n")
+    }
+
+    let count: u64 = 0u64
+    for i in 0u64..p.scripts.len() {
+        if p.scripts.key_at(i) is .Some(id) && p.scripts.val_at_view(i) is .Some(src) {
+            let sid = id.to_owned()
+            let text = src.to_owned()
+            if script_out_of_bounds(text, together) is .Some(why) {
+                return .Err(EngineFault.new("confinement_denied", "script '${sid}' rejected during export: ${why}"))
+            }
+            let bytes = std.bytes.of_str(text)
+            let b3 = pe_codec.digest(bytes.view_of())
+            hasher.update_str(sid)
+            hasher.update(bytes.view_of())
+            if count > 0u64 { man.push_byte(44u8) }
+            man.push_raw("{\"id\":"); man.push_str(sid)
+            man.push_raw(",\"path\":"); man.push_str("scripts/${sid}.venom")
+            man.push_raw(",\"bytes\":"); man.push_u64(bytes.len())
+            man.push_raw(",\"blake3\":"); man.push_str(b3)
+            man.push_byte(125u8)
+            orders.push_str("\n// --- module: ${sid} (${b3}) ---\n")
+            orders.push_str(text)
+            if !text.ends_with("\n") { orders.push_str("\n") }
+            let _ = out.insert("scripts/${sid}.venom", move bytes)
+            count += 1u64
+        }
+    }
+
+    let entry_path: Option<str> = .None
+    if game_entry_src is .Some(glue_src) {
+        let gbytes = std.bytes.of_str(glue_src)
+        let gb3 = pe_codec.digest(gbytes.view_of())
+        hasher.update_str("scripts/game_entry.venom")
+        hasher.update(gbytes.view_of())
+        orders.push_str("\n// --- generated: scripts/game_entry.venom (${gb3}) ---\n")
+        orders.push_str(glue_src)
+        if !glue_src.ends_with("\n") { orders.push_str("\n") }
+        let _ = out.insert("scripts/game_entry.venom", move gbytes)
+        entry_path = .Some("scripts/game_entry.venom")
+    }
+
+    let wasm_path: Option<str> = .None
+    let wasm_len: u64 = 0u64
+    let wasm_b3 = ""
+    if move game_wasm_bytes is .Some(wbytes) {
+        wasm_len = wbytes.len()
+        wasm_b3 = pe_codec.digest(wbytes.view_of())
+        hasher.update_str("scripts/game.wasm")
+        hasher.update(wbytes.view_of())
+        orders.push_str("\n// gameWasm: scripts/game.wasm (${wasm_b3}, ${wasm_len} bytes)\n")
+        let _ = out.insert("scripts/game.wasm", move wbytes)
+        wasm_path = .Some("scripts/game.wasm")
+    }
+
+    let module_digest = hasher.finish_hex()
+    man.push_raw("]")
+    if entry_path is .Some(ep) {
+        man.push_raw(",\"entry\":")
+        man.push_str(ep)
+    }
+    if wasm_path is .Some(wp) {
+        man.push_raw(",\"gameWasm\":")
+        man.push_str(wp)
+        man.push_raw(",\"gameWasmBytes\":")
+        man.push_u64(wasm_len)
+        man.push_raw(",\"gameWasmBlake3\":")
+        man.push_str(wasm_b3)
+    }
+    man.push_raw(",\"module\":")
+    man.push_str(module_digest)
+    man.push_byte(125u8)
+
+    let _ = out.insert("scripts/manifest.json", std.bytes.of_str(man.into_str()))
+    let _ = out.insert("orders.venom", std.bytes.of_str(orders.into_str_lossy()))
+
+    .Ok(CookedScriptsResult {
+        files: move out
+        script_count: count
+        module_digest
+        together
+        typed_pe
+        game_entry_path: move entry_path
+        game_wasm_path: move wasm_path
+        game_wasm_bytes: wasm_len
+    })
+}
+
+/// Confines and bundles all `.venom` scripts of `p` into deterministic `scripts/<id>.venom`,
+/// `scripts/manifest.json`, and canonical `orders.venom` (plus generated pure-Venom `pe.Game`
+/// glue `scripts/game_entry.venom` when `p` uses typed `pe.Frame` scripts).
+pub fn cook_project_scripts(p: Project) -> Result<CookedScriptsResult, EngineFault> {
+    let game = value_or_empty(p.files, "game.json")
+    let together = p.scripts_together(game)
+    let typed_pe = together
+    let glue_opt: Option<str> = if typed_pe {
+        match p.scripts_to_compile(game) {
+            .Ok(gs) => match pe_script.generate_game_glue_source(gs) {
+                .Ok(src) => .Some(move src)
+                .Err(why) => return .Err(EngineFault.new("confinement_denied", "typed script rejected during export: ${why}"))
+            }
+            .Err(why) => return .Err(EngineFault.new("confinement_denied", "script config rejected during export: ${why}"))
+        }
+    } else {
+        .None
+    }
+    build_scripts_manifest_and_orders(p, together, typed_pe, glue_opt, .None)
+}
+
+/// Disk-backed script cooking for `export.web`: runs `cook_project_scripts` AND compiles typed
+/// `pe.Frame` scripts into a freestanding 0-import Wasm32 `scripts/game.wasm` artifact via
+/// `pe_script.compile_game_wasm`, recording its digest in `scripts/manifest.json` and `orders.venom`.
+pub fn cook_project_scripts_disk(
+    p: Project,
+    cache_dir: str,
+) -> Result<CookedScriptsResult, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let game = value_or_empty(p.files, "game.json")
+    let together = p.scripts_together(game)
+    let typed_pe = together
+    if !typed_pe {
+        return cook_project_scripts(p)
+    }
+    let gs = match p.scripts_to_compile(game) {
+        .Ok(s) => move s
+        .Err(why) => return .Err(EngineFault.new("confinement_denied", "script config rejected during export: ${why}"))
+    }
+    let glue_src = match pe_script.generate_game_glue_source(gs) {
+        .Ok(src) => move src
+        .Err(why) => return .Err(EngineFault.new("confinement_denied", "typed script rejected during export: ${why}"))
+    }
+    let dir = if cache_dir.is_empty() { pe_script.script_cache_folder() } else { cache_dir.clone() }
+    let opts = pe_script.CompileOptions.default(dir, p.game.id, "")
+    let compiled = match pe_script.compile_game_wasm(opts, gs) {
+        .Ok(c) => move c
+        .Err(why) => return .Err(EngineFault.new("script_compile_failed", "wasm32 game script compile failed: ${why}"))
+    }
+    let wbytes = std.sys.Fs.read(compiled.path) catch {
+        _ => return .Err(EngineFault.new("io_error", "failed to read compiled wasm32 script '${compiled.path}'"))
+    }
+    if wbytes.len() < 8u64 || wbytes[0u64] != 0u8 || wbytes[1u64] != 97u8 || wbytes[2u64] != 115u8 || wbytes[3u64] != 109u8 {
+        return .Err(EngineFault.new("script_compile_failed", "compiled game.wasm is not a valid WebAssembly binary"))
+    }
+    let wasm_opt: Option<Vec<u8>> = .Some(move wbytes)
+    build_scripts_manifest_and_orders(p, together, true, .Some(glue_src), move wasm_opt)
+}
+
+// ---------------------------------------------------------------------------
+// Engine Home & Real Browser Frontend Loader (`pack.rs::root`, `pack.rs::frontend`)
+// ---------------------------------------------------------------------------
+
+priv fn install_root_from_exe(exe_path: str) -> Option<str> {
+    let .Some((dir, _)) = rsplit_once_byte(exe_path, 47u8) else { return .None }
+    if dir.ends_with("/bin") || dir == "bin" {
+        return match rsplit_once_byte(dir, 47u8) { .Some((p, _)) => .Some(p), .None => .None }
+    }
+    let cur = dir
+    for _ in 0u64..4u64 {
+        if cur.ends_with("/target") || cur == "target" {
+            return match rsplit_once_byte(cur, 47u8) { .Some((p, _)) => .Some(p), .None => .None }
+        }
+        match rsplit_once_byte(cur, 47u8) {
+            .Some((p, _)) => { cur = p }
+            .None => break
+        }
+    }
+    .None
+}
+
+/// Discovers the PsychoEngine installation root (`override_home` -> `ENGINE_HOME` -> executable
+/// install root -> current working directory `"."`), matching `pack.rs::root`.
+pub fn discover_engine_home(override_home: Option<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if override_home is .Some(h) {
+        if !h.trim().is_empty() { return h.clone() }
+    }
+    if std.sys.Env.var("ENGINE_HOME") is .Some(h) {
+        if !h.trim().is_empty() { return h }
+    }
+    if (try std.sys.Process.self_path()) is .Ok(exe) {
+        if install_root_from_exe(exe) is .Some(home) {
+            let has_web = std.sys.Fs.exists("${home}/web") catch { _ => false }
+            let has_target = std.sys.Fs.exists("${home}/target") catch { _ => false }
+            if has_web || has_target { return home }
+        }
+    }
+    "."
+}
+
+pub struct LoadedWebFrontend {
+    pub template: str
+    pub files: pe_codec.SortedMap<Vec<u8>>
+    pub notices_bytes: Vec<u8>
+    pub wasm_bytes: u64
+    pub player_js_bytes: u64
+    pub web_module_count: u64
+}
+
+priv fn check_notices_utf8(data: [u8]) -> Result<(), EngineFault> {
+    let txt = std.text.from_utf8_slice(data) catch {
+        _ => return .Err(EngineFault.new("verify_failed", "empty or invalid UTF-8 in ${NOTICES_FILENAME}"))
+    }
+    if txt.trim().is_empty() {
+        return .Err(EngineFault.new("verify_failed", "empty or invalid UTF-8 in ${NOTICES_FILENAME}"))
+    }
+    .Ok(())
+}
+
+pub fn check_notice_link(html: str, folder: str, present: bool) -> Result<(), EngineFault> {
+    if present || html.contains("<link rel=\"license\"") {
+        let wanted = "<link rel=\"license\" href=\"${folder}/${NOTICES_FILENAME}\">"
+        if !present || !html.contains(wanted) {
+            return .Err(EngineFault.new("verify_failed", "missing or inconsistent ${NOTICES_FILENAME} link and manifest entry"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn is_portable_web_file(name: str) -> bool {
+    name == NOTICES_FILENAME
+        || name == "platform.mjs"
+        || name == "resolution.mjs"
+        || name == "input.mjs"
+        || name == "storage.mjs"
+        || name == "progress.mjs"
+        || name == "audio.mjs"
+        || name == "audio-graphs.mjs"
+        || name == "audio-worklet.mjs"
+        || name == "audio-utf8.mjs"
+        || name == "runtime.mjs"
+        || name == "pipelines.mjs"
+        || name == "embed.mjs"
+        || name == "transfer.mjs"
+        || name == "levels.mjs"
+        || name == "keep.mjs"
+        || name == "player.js"
+        || name == "player_bg.wasm"
+        || name == "materials.mjs"
+        || name == "support.mjs"
+        || name == "xr.mjs"
+}
+
+priv fn is_web_asset_ext(name: str) -> bool {
+    let ext = match rsplit_once_byte(name, 46u8) { .Some((_, e)) => ascii_lower(e), .None => "" }
+    ext == "mjs" || ext == "svg" || ext == "woff2" || ext == "css" || ext == "txt"
+}
+
+/// Loads the real browser player (`target/client/player_bg.wasm` + `player.js`) and `web/` runtime
+/// modules, filters portable vs arcade shell files, strips unused audio modules, injects `keep.mjs`
+/// for browser Cache Storage continuity (commit `498759fe2`), and verifies `THIRD-PARTY-NOTICES.txt`
+/// + zero authoring markers (`pack.rs::frontend` + lines 369-394).
+pub fn load_web_frontend(
+    engine_home: str,
+    p: Project,
+    has_audio_graphs: bool,
+    has_continuous_or_spatial: bool,
+) -> Result<LoadedWebFrontend, EngineFault> needs { std.sys.Fs } {
+    load_web_frontend_from(engine_home, "${engine_home}/target/client", false, p, has_audio_graphs, has_continuous_or_spatial)
+}
+
+/// Loads the browser player from `client_dir` (default `target/client` or opt-in threaded
+/// `target/client-threaded` / `PE_WEB_CLIENT` when `threaded` is true, ER-113) and `web/` runtime
+/// modules, filters portable vs arcade shell files, strips unused audio modules, injects `keep.mjs`,
+/// and verifies `THIRD-PARTY-NOTICES.txt` + zero authoring markers.
+pub fn load_web_frontend_from(
+    engine_home: str,
+    client_dir: str,
+    threaded: bool,
+    p: Project,
+    has_audio_graphs: bool,
+    has_continuous_or_spatial: bool,
+) -> Result<LoadedWebFrontend, EngineFault> needs { std.sys.Fs } {
+    let web_dir = "${engine_home}/web"
+    let wasm_path = "${client_dir}/player_bg.wasm"
+    let js_path = "${client_dir}/player.js"
+
+    let wasm = std.sys.Fs.read(wasm_path) catch {
+        _ => return .Err(EngineFault.new("missing_player", "missing WebAssembly player in ${client_dir}, run scripts/wasm.sh web with the same PE_WEB_THREADS setting"))
+    }
+    if wasm.len() < 8u64 || wasm[0u64] != 0u8 || wasm[1u64] != 97u8 || wasm[2u64] != 115u8 || wasm[3u64] != 109u8 {
+        return .Err(EngineFault.new("invalid_player", "'${wasm_path}' is not a valid WebAssembly binary"))
+    }
+    let authoring = scan_authoring_markers(wasm.view_of())
+    if !authoring.authoring_tools.is_empty() {
+        return .Err(EngineFault.new("authoring_leak", "refusing to export web player containing authoring-only tools"))
+    }
+    let player_js = std.sys.Fs.read(js_path) catch {
+        _ => return .Err(EngineFault.new("missing_player", "missing WebAssembly player in ${client_dir}, run scripts/wasm.sh web with the same PE_WEB_THREADS setting"))
+    }
+    if threaded {
+        verify_threaded_web_client(client_dir, player_js.view_of(), wasm.view_of())?
+    }
+
+    let wasm_len = wasm.len()
+    let js_len = player_js.len()
+    let raw_files = pe_codec.SortedMap.new<Vec<u8>>()
+    let _ = raw_files.insert("player_bg.wasm", move wasm)
+    let _ = raw_files.insert("player.js", move player_js)
+
+    let web_entries = std.sys.Fs.list(web_dir) catch {
+        _ => return .Err(EngineFault.new("missing_frontend", "cannot read web frontend directory '${web_dir}'"))
+    }
+    for i in 0u64..web_entries.len() {
+        let de = web_entries[i]
+        let name = de.name
+        if !(de.kind is .File) { continue }
+        if name == "network.mjs" || name == "network-render.mjs" { continue }
+        if !is_web_asset_ext(name) { continue }
+        let bytes = std.sys.Fs.read("${web_dir}/${name}") catch {
+            _ => return .Err(EngineFault.new("io_error", "cannot read '${web_dir}/${name}'"))
+        }
+        let _ = raw_files.insert(name.clone(), move bytes)
+    }
+
+    // Ensure browser Cache Storage continuity helper (`keep.mjs`, commit 498759fe2) is always present!
+    if !raw_files.contains("keep.mjs") {
+        let _ = raw_files.insert("keep.mjs", std.bytes.of_str(KEEP_MJS_SOURCE))
+    }
+
+    let tmpl_name = pack_template_name(p)
+    let tmpl_text = std.sys.Fs.read_text("${web_dir}/${tmpl_name}") catch {
+        _ => return .Err(EngineFault.new("missing_frontend", "missing HTML template '${web_dir}/${tmpl_name}'"))
+    }
+    let notices = match raw_files.get_view(NOTICES_FILENAME) {
+        .Some(nb) => {
+            check_notices_utf8(nb.view_of())?
+            let c = Vec.with_capacity<u8>(nb.len())
+            c.push_bytes(nb.view_of())
+            move c
+        }
+        .None => return .Err(EngineFault.new("missing_frontend", "missing web/${NOTICES_FILENAME}"))
+    }
+    check_notice_link(tmpl_text, "{{APP}}", true)?
+
+    let portable = !(p.ui_json == "null" || p.ui_json.trim().is_empty())
+    let files = pe_codec.SortedMap.new<Vec<u8>>()
+    let mod_count: u64 = 0u64
+
+    if portable {
+        for i in 0u64..raw_files.len() {
+            if raw_files.key_at(i) is .Some(k) && raw_files.val_at_view(i) is .Some(v) {
+                let name = k.to_owned()
+                if !is_portable_web_file(name) { continue }
+                let dest_name = if name == "platform.mjs" { "main.mjs" } else { name }
+                let copy = Vec.with_capacity<u8>(v.len())
+                copy.push_bytes(v.view_of())
+                let _ = files.insert(dest_name, move copy)
+            }
+        }
+        if !files.contains("main.mjs") {
+            return .Err(EngineFault.new("missing_frontend", "missing web/platform.mjs portable player"))
+        }
+    } else {
+        for i in 0u64..raw_files.len() {
+            if raw_files.key_at(i) is .Some(k) && raw_files.val_at_view(i) is .Some(v) {
+                let name = k.to_owned()
+                if name == "platform.mjs" || name == "resolution.mjs" || name == "xr.mjs" { continue }
+                let dest_name = if name == "arcade.css" {
+                    "style.css"
+                } else if name == "arcade.mjs" {
+                    "main.mjs"
+                } else {
+                    name
+                }
+                let copy = Vec.with_capacity<u8>(v.len())
+                copy.push_bytes(v.view_of())
+                let _ = files.insert(dest_name, move copy)
+            }
+        }
+        if !files.contains("main.mjs") || !files.contains("style.css") {
+            return .Err(EngineFault.new("missing_frontend", "missing web/arcade.mjs or web/arcade.css game player"))
+        }
+    }
+
+    if !has_continuous_or_spatial {
+        let _ = files.remove("audio-worklet.mjs")
+        let _ = files.remove("audio-utf8.mjs")
+    }
+    if !has_audio_graphs {
+        let _ = files.remove("audio-graphs.mjs")
+    }
+
+    for i in 0u64..files.len() {
+        if files.key_at(i) is .Some(k) {
+            if k.ends_with(".mjs") { mod_count += 1u64 }
+        }
+    }
+
+    .Ok(LoadedWebFrontend {
+        template: tmpl_text
+        files: move files
+        notices_bytes: move notices
+        wasm_bytes: wasm_len
+        player_js_bytes: js_len
+        web_module_count: mod_count
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Clustered Geometry Build Warning (`origin/main:plugins/importers/src/model/clusters.rs` 1:1)
+// ---------------------------------------------------------------------------
+
+/// Models named in the summary sentence of `models_not_clustered`. Every refused model is still
+/// listed in `models`.
+priv const CLUSTER_WARNING_NAMED_LIMIT: u64 = 4u64
+
+priv struct ClusterWarningRow {
+    asset: str
+    reason: str
+    scenes: Vec<str>
+}
+
+/// Parses an asset's JSON `settings` string into a `std.json.Value` (empty object on blank/malformed).
+priv fn cluster_asset_settings_val(p: Project, world_proj: world.Project, name: str) -> Option<std.json.Value> {
+    let raw_opt: Option<str> = match p.assets.get_view(name) {
+        .Some(a) => .Some(a.settings_json.clone())
+        .None => match world_proj.assets.get_view(name) {
+            .Some(wa) => .Some(wa.settings.clone())
+            .None => .None
+        }
+    }
+    let .Some(raw) = raw_opt else { return .None }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Some(empty_object())
+    }
+    let parsed = std.json.Value.parse(trimmed) catch {
+        std.json.Bad { .. } => return .Some(empty_object())
+    }
+    .Some(move parsed)
+}
+
+/// Explains a cooker cluster-refusal reason in words plus an actionable hint
+/// (`origin/main:plugins/importers/src/model/clusters.rs::explain` 1:1).
+priv fn explain_cluster_refusal(budgets: world.ResolvedBudgets, why: str) -> (str, str) {
+    let unlimited = budgets.target != .Web
+    let limits = art.ClusterLimits.of(unlimited)
+    let off = "Set clustered to false to accept this."
+    if why == "page budget" {
+        let rest = "Otherwise raise pageKiB in the clustered setting of the largest models."
+        let hint = if unlimited {
+            rest
+        } else {
+            "For a desktop game, set game.budgets.target to \"native\", which raises this limit. ${rest}"
+        }
+        return ("With its clusters the scene would need more than ${limits.detail_pages} pages.", hint)
+    }
+    if why == "placed buffer budget" {
+        let rest = "Otherwise place fewer copies, or raise leafTriangles in its clustered setting."
+        let hint = if unlimited {
+            rest
+        } else {
+            "For a desktop game, set game.budgets.target to \"native\", which raises this limit. ${rest}"
+        }
+        return (
+            "Its placements would pass the scene's limit of ${limits.placed_nodes} placed cluster nodes, ${limits.placed_groups} placed parts or ${limits.cut_indices} drawn indices.",
+            hint,
+        )
+    }
+    if why == "stream budget" {
+        return (
+            "With its clusters the scene would pass its ${budgets.geometry.vertices} vertices or ${budgets.geometry.indices} indices.",
+            "Raise game.budgets.geometry, or leave it out in a project that is not for the browser.",
+        )
+    }
+    if why == "animated" {
+        return ("A deformation moves its vertices.", off)
+    }
+    if why == "deformed" {
+        return ("It has blend shapes, which move its vertices.", off)
+    }
+    if why == "transparent" {
+        return ("It is transparent.", "Make its material opaque or masked, or set clustered to false.")
+    }
+    if why == "no reducible cluster" {
+        return ("No part of it can be simplified.", off)
+    }
+    ("The cooker says: ${why}.", off)
+}
+
+priv fn cluster_warning_record(mut rows: Vec<ClusterWarningRow>, asset: str, why: str, level: str) {
+    for i in 0u64..rows.len() {
+        if rows[i].asset == asset && rows[i].reason == why {
+            let n = rows[i].scenes.len()
+            if n == 0u64 || rows[i].scenes[n - 1u64] != level {
+                rows[i].scenes.push(level.clone())
+            }
+            return
+        }
+    }
+    let sc = Vec.new<str>()
+    sc.push(level.clone())
+    rows.push(ClusterWarningRow { asset: asset.clone(), reason: why.clone(), scenes: move sc })
+}
+
+/// Builds the structured `models_not_clustered` build warning JSON object across every `scenery.json`
+/// in `files` (`scenery.json` and `levels/*/scenery.json`), or `.None` when every model/prototype
+/// that requested clusters received them (`origin/main:plugins/importers/src/model/clusters.rs::warning` 1:1).
+pub fn clusters_warning_json(
+    p: Project,
+    files: pe_codec.SortedMap<Vec<u8>>,
+) -> Result<Option<str>, EngineFault> {
+    let reading = pe_project.game_project_playable(p.files)
+    let world_proj = move reading.project
+    let budgets = world_proj.budgets()
+    let rows = Vec.new<ClusterWarningRow>()
+
+    // `files` is a `SortedMap` (lexicographical key order, matching Rust `BTreeMap`).
+    for fi in 0u64..files.len() {
+        let .Some(name) = files.key_at(fi) else { continue }
+        let .Some(bytes) = files.val_at_view(fi) else { continue }
+        let .Some(level) = browser_layers_scene_name(name) else { continue }
+        let text = std.text.from_utf8_lossy(bytes.view_of())
+        if !text.contains("\"conventional\"") && !text.contains("\"unclustered\"") {
+            continue
+        }
+        // Prefer parallel zero-DOM `art.Catalogue.read` for full cooked `scenery.json`, falling back
+        // to `std.json.Value.parse` for minimal partial fixtures.
+        if (try art.Catalogue.read(bytes.view_of())) is .Ok(cat) {
+            for ci in 0u64..cat.conventional.len() {
+                let (slot, why) = cat.conventional[ci]
+                if slot.to_u64() >= cat.models.len() { continue }
+                let source = cat.models[slot.to_u64()].source
+                if source.is_empty() { continue }
+                let .Some(settings_val) = cluster_asset_settings_val(p, world_proj, source) else { continue }
+                if art.clusters_were_refused(settings_val, why) {
+                    cluster_warning_record(mut rows, source, why, level)
+                }
+            }
+            for ui in 0u64..cat.unclustered.len() {
+                let (proto_name, why) = cat.unclustered[ui]
+                cluster_warning_record(mut rows, proto_name, why, level)
+            }
+            continue
+        }
+        let root = std.json.Value.parse(text) catch {
+            std.json.Bad { .. } => {
+                return .Err(EngineFault.new("cook_failed", "malformed ${name} while inspecting clustered models"))
+            }
+        }
+        // 1. Visual models: `visuals.conventional[slot] = why` joined against `visuals.models[slot].source`
+        if root.get_view("visuals") is .Some(vis) {
+            let model_sources = Vec.new<str>()
+            if vis.get_view("models") is .Some(.List { items }) {
+                for mi in 0u64..items.len() {
+                    let src = match items[mi].get_view("source") {
+                        .Some(.Str { value }) => value.clone()
+                        _ => ""
+                    }
+                    model_sources.push(move src)
+                }
+            }
+            if vis.get_view("conventional") is .Some(.Object { keys, values }) {
+                for ci in 0u64..keys.len() {
+                    let slot_opt: Option<u64> = try std.num.parse_u64(keys[ci])
+                    let .Some(slot) = slot_opt else { continue }
+                    if slot >= model_sources.len() { continue }
+                    let source = model_sources[slot]
+                    if source.is_empty() { continue }
+                    let why = match values[ci] {
+                        .Str { value } => value.clone()
+                        _ => continue
+                    }
+                    let .Some(settings_val) = cluster_asset_settings_val(p, world_proj, source) else { continue }
+                    if art.clusters_were_refused(settings_val, why) {
+                        cluster_warning_record(mut rows, source, why, level)
+                    }
+                }
+            }
+        }
+        // 2. Scenery prototypes: top-level `unclustered[name] = why`
+        if root.get_view("unclustered") is .Some(.Object { keys, values }) {
+            for ui in 0u64..keys.len() {
+                let why = match values[ui] {
+                    .Str { value } => value.clone()
+                    _ => continue
+                }
+                cluster_warning_record(mut rows, keys[ui], why, level)
+            }
+        }
+    }
+
+    if rows.is_empty() {
+        return .Ok(.None)
+    }
+
+    // Sort deterministically by `(asset, reason)` ascending (matches Rust `BTreeMap<(String, String), Vec<&str>>`).
+    let order = Vec.with_capacity<u64>(rows.len())
+    for i in 0u64..rows.len() { order.push(i) }
+    for i in 1u64..order.len() {
+        let cur = order[i]
+        let j = i
+        while j > 0u64 {
+            let prev = order[j - 1u64]
+            let a = rows[cur]
+            let b = rows[prev]
+            let before = a.asset < b.asset || (a.asset == b.asset && a.reason < b.reason)
+            if !before { break }
+            order[j] = prev
+            j -= 1u64
+        }
+        order[j] = cur
+    }
+
+    let named_buf = std.bytes.Bytes.with_capacity(64u64)
+    let named_cap = if order.len() < CLUSTER_WARNING_NAMED_LIMIT { order.len() } else { CLUSTER_WARNING_NAMED_LIMIT }
+    for i in 0u64..named_cap {
+        if i > 0u64 { named_buf.push_str(", ") }
+        named_buf.push_str(rows[order[i]].asset)
+    }
+    let named = named_buf.into_str_lossy()
+    let more = if order.len() > CLUSTER_WARNING_NAMED_LIMIT {
+        " and ${order.len() - CLUSTER_WARNING_NAMED_LIMIT} more"
+    } else {
+        ""
+    }
+    let summary = "${named}${more} asked for clusters and kept conventional levels. They stay in graphics memory whole and draw more triangles."
+
+    let jb = JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"severity\":\"warning\",\"kind\":\"models_not_clustered\",\"target\":\"assets\",\"message\":")
+    jb.push_str(summary)
+    jb.push_raw(",\"count\":")
+    jb.push_u64(order.len())
+    jb.push_raw(",\"models\":[")
+    for i in 0u64..order.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let row = rows[order[i]]
+        let (reason_msg, hint_msg) = explain_cluster_refusal(budgets, row.reason)
+        jb.push_raw("{\"asset\":")
+        jb.push_str(row.asset)
+        jb.push_raw(",\"reason\":")
+        jb.push_str(row.reason)
+        jb.push_raw(",\"message\":")
+        jb.push_str(reason_msg)
+        jb.push_raw(",\"hint\":")
+        jb.push_str(hint_msg)
+        jb.push_raw(",\"scenes\":")
+        jb.push_str_list(row.scenes.view_of())
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("]}")
+    .Ok(.Some(jb.into_str()))
+}
+
+test "clusters_warning_json matches origin/main models_not_clustered parity" {
+    let p = Project.blank("cluster-warn", "Cluster Warn")
+    let _ = p.files.set_text("game.json", "{\"id\":\"cluster-warn\",\"name\":\"Cluster Warn\",\"budgets\":{\"target\":\"web\"}}")
+    let add_asset = |mut proj: Project, id: str, settings: str| {
+        let _ = proj.assets.insert(id.clone(), AssetRecord {
+            id: id.clone(), format: "model", digest: "", bytes: 0u64, source: "", author: "", license: "CC0-1.0", distribute: true, settings_json: settings.clone()
+        })
+    }
+    add_asset(mut p, "wall", "{\"clustered\":true}")
+    add_asset(mut p, "glass", "{\"clustered\":{}}")
+    add_asset(mut p, "rock", "{\"clustered\":\"auto\"}")
+    add_asset(mut p, "pane", "{\"clustered\":\"auto\"}")
+    add_asset(mut p, "quiet", "{\"clustered\":true}")
+
+    // Quiet scenes: not requested, disabled, auto below cluster threshold, auto transparent -> no warning
+    let quiet_scenery = "{\"visuals\":{\"models\":[{\"source\":\"shape\"},{\"source\":\"quiet\"},{\"source\":\"rock\"},{\"source\":\"pane\"}],\"conventional\":{\"0\":\"not requested\",\"1\":\"disabled\",\"2\":\"below cluster threshold\",\"3\":\"transparent\"}}}"
+    let files = pe_codec.SortedMap.new<Vec<u8>>()
+    let _ = files.insert("scenery.json", std.bytes.of_str(quiet_scenery))
+    let _ = files.insert("world.json", std.bytes.of_str("-"))
+    let w_none = match clusters_warning_json(p, files) {
+        .Ok(opt) => opt
+        .Err(_) => { assert false; return }
+    }
+    assert w_none is .None
+
+    // Refused models across initial + levels/cave + unclustered prototype -> single structured warning
+    let init_scenery = "{\"visuals\":{\"models\":[{\"source\":\"wall\"},{\"source\":\"glass\"}],\"conventional\":{\"0\":\"stream budget\",\"1\":\"transparent\"}},\"unclustered\":{\"fern\":\"placed buffer budget\"}}"
+    let cave_scenery = "{\"visuals\":{\"models\":[{\"source\":\"wall\"},{\"source\":\"rock\"}],\"conventional\":{\"0\":\"stream budget\",\"1\":\"page budget\"}}}"
+    let _ = files.insert("scenery.json", std.bytes.of_str(init_scenery))
+    let _ = files.insert("levels/cave/scenery.json", std.bytes.of_str(cave_scenery))
+    let w_web_str = match clusters_warning_json(p, files) {
+        .Ok(.Some(s)) => s
+        _ => { assert false; return }
+    }
+    let w_web = parse_json_obj(w_web_str) catch { _ => { assert false; return } }
+    assert j_opt_str(w_web, "severity") == .Some("warning")
+    assert j_opt_str(w_web, "kind") == .Some("models_not_clustered")
+    assert j_opt_str(w_web, "target") == .Some("assets")
+    assert (match w_web.get_view("count") { .Some(c) => c.as_u64() == .Some(4u64), .None => false })
+    let found_rock = false
+    let found_wall = false
+    let found_fern = false
+    if w_web.get_view("models") is .Some(.List { items }) {
+        assert items.len() == 4u64
+        for i in 0u64..items.len() {
+            let row = items[i]
+            let asset = j_opt_str(row, "asset") ?? ""
+            let msg = j_opt_str(row, "message") ?? ""
+            let hint = j_opt_str(row, "hint") ?? ""
+            assert !msg.contains("cooker says")
+            if asset == "rock" {
+                found_rock = true
+                assert j_opt_str(row, "reason") == .Some("page budget")
+                assert msg.contains("1024 pages")
+                assert hint.contains("game.budgets.target to \"native\"")
+            } else if asset == "fern" {
+                found_fern = true
+                assert j_opt_str(row, "reason") == .Some("placed buffer budget")
+                assert hint.contains("game.budgets.target to \"native\"")
+            } else if asset == "wall" {
+                found_wall = true
+                assert msg.contains("2400000")
+                if row.get_view("scenes") is .Some(.List { items: sc }) {
+                    assert sc.len() == 2u64
+                    assert sc[0u64].as_str() == .Some("levels/cave")
+                    assert sc[1u64].as_str() == .Some("initial")
+                } else {
+                    assert false
+                }
+            }
+        }
+    } else {
+        assert false
+    }
+    assert found_rock && found_wall && found_fern
+
+    // With target == "native", page budget cites 1048576 pages and omits the native target hint
+    let _ = p.files.set_text("game.json", "{\"id\":\"cluster-warn\",\"name\":\"Cluster Warn\",\"budgets\":{\"target\":\"native\"}}")
+    let w_nat_str = match clusters_warning_json(p, files) {
+        .Ok(.Some(s)) => s
+        _ => { assert false; return }
+    }
+    let w_nat = parse_json_obj(w_nat_str) catch { _ => { assert false; return } }
+    if w_nat.get_view("models") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let row = items[i]
+            if j_opt_str(row, "asset") == .Some("rock") {
+                let msg = j_opt_str(row, "message") ?? ""
+                let hint = j_opt_str(row, "hint") ?? ""
+                assert msg.contains("1048576 pages")
+                assert !hint.contains("game.budgets.target")
+            }
+        }
+    } else {
+        assert false
+    }
+}

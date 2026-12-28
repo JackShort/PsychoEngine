@@ -1,0 +1,62 @@
+/// Streamed worlds keep solver history when the camera changes cell. Only
+/// absolute points move. Local offsets, velocities and contact phases do not.
+namespace world
+
+priv fn shifted_point(p: [f32; 3], offset: [f32; 3]) -> [f32; 3] {
+    zero3([p[0u64] + offset[0u64], p[1u64] + offset[1u64], p[2u64] + offset[2u64]])
+}
+
+priv fn QueryBvh.shift(mut tree: QueryBvh, d: pe_math.DVec3) {
+    for i in 0u64..tree.nodes.len() {
+        tree.nodes[i].bounds = tree.nodes[i].bounds.translated(d)
+    }
+    for i in 0u64..tree.items.len() {
+        tree.items[i].bounds = tree.items[i].bounds.translated(d)
+    }
+}
+
+/// Re-express the complete solver state in a frame whose origin moved by -offset.
+pub fn Physics.shift_frame(mut w: Physics, offset: [f32; 3]) -> Result<(), str> {
+    for axis in 0u64..3u64 {
+        if !std.f32.is_finite(offset[axis]) { return .Err("invalid frame shift") }
+    }
+    for i in 0u64..w.entries.len() {
+        w.entries[i].pose.translation = shifted_point(w.entries[i].pose.translation, offset)
+        if w.entries[i].target.take() is .Some((point, rotation)) {
+            w.entries[i].target = .Some((shifted_point(point, offset), rotation))
+        }
+        if w.entries[i].pose.movement.take() is .Some(motion) {
+            motion.translation = shifted_point(motion.translation, offset)
+            for h in 0u64..motion.hits.len() {
+                motion.hits[h].point = shifted_point(motion.hits[h].point, offset)
+            }
+            w.entries[i].pose.movement = .Some(move motion)
+        }
+        for j in 0u64..w.entries[i].pose.wheels.len() {
+            w.entries[i].pose.wheels[j].center = shifted_point(w.entries[i].pose.wheels[j].center, offset)
+            if w.entries[i].pose.wheels[j].hit.take() is .Some(hit) {
+                hit.point = shifted_point(hit.point, offset)
+                w.entries[i].pose.wheels[j].hit = .Some(move hit)
+            }
+        }
+    }
+    for i in 0u64..w.events.len() {
+        w.events[i].point = shifted_point(w.events[i].point, offset)
+    }
+    for i in 0u64..w.contact_impulses.len() {
+        if w.contact_impulses[i].b != GROUND_ID { continue }
+        for j in 0u64..w.contact_impulses[i].points.len() {
+            w.contact_impulses[i].points[j].local_b = shifted_point(w.contact_impulses[i].points[j].local_b, offset)
+        }
+    }
+    let d = vec3_d(offset)
+    w.fixed_bvh.shift(d)
+    w.resting_bvh.shift(d)
+    w.static_broad_bvh.shift(d)
+    w.sleep_groups.rest_bvh.shift(d)
+    w.probe_fixed.bvh.shift(d)
+    for i in 0u64..w.probe_fixed.rows.len() {
+        w.probe_fixed.rows[i].translation = shifted_point(w.probe_fixed.rows[i].translation, offset)
+    }
+    .Ok(())
+}

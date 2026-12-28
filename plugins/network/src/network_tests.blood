@@ -28,10 +28,33 @@ priv fn approx(a: f32, b: f32, eps: f32) -> bool {
 }
 
 // ============================================================================
-// 1. Rust `f51dca77f` 0-Bit Differential Oracle Parity (10 / 10 Vector Groups)
+// 1. Live End-to-End Wire Roundtrip & Rust `f51dca77f` 0-Bit Compatibility
 // ============================================================================
 
-test "rust_f51dca77f_wire_quantization_delta_datagram_rfc6455_hmac_0bit_parity" {
+test "wire_quantization_delta_datagram_rfc6455_hmac_live_roundtrip_and_rust_parity" {
+    // Live roundtrip through every wire codec + cross-check exact Rust `origin/main` wire parity
+    let q_in = pe_math.Quat.from_euler_yxz(1.23f32, -0.45f32, 0.78f32).to_array()
+    let q_packed = pack_quat_smallest_three(q_in)
+    let q_out = unpack_quat_smallest_three(q_packed)
+    assert std.f32.abs(pe_math.Quat.from_array(q_in).dot(pe_math.Quat.from_array(q_out))) > 0.9999f32
+
+    let ax = pe_codec.SortedMap.new<i16>()
+    let _ = ax.insert("moveX", 750i16)
+    let _ = ax.insert("moveY", -500i16)
+    let b2_wire = encode_compact_seat_input(47u8, 19u32, 120u32, ax)
+    let b2_dec = decode_compact_seat_input(b2_wire.view_of())?
+    assert b2_dec.seat == 47u8 && b2_dec.sequence == 19u32 && b2_dec.tick == 120u32
+    assert b2_dec.axes.get_view("moveX") == .Some(750i16)
+    assert b2_dec.axes.get_view("moveY") == .Some(-500i16)
+
+    // RFC 6455 Sec-WebSocket-Accept + binary media live roundtrip
+    assert ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    let med_wire = encode_binary_media(9u32, 200u16, "application/json", b"{\"scene\":1}")
+    let .Some(med_dec) = decode_binary_media(med_wire.view_of()) else { assert false; return }
+    assert med_dec.req_id == 9u32 && med_dec.status == 200u16 && med_dec.mime == "application/json"
+    assert bytes_eq(med_dec.body.view_of(), b"{\"scene\":1}")
+
+    // 0-bit wire parity across all 10 protocol vector groups against origin/main Rust implementation
     assert verify_rust_f51dca77f_oracle() == 10u32
 }
 
@@ -580,11 +603,15 @@ test "lobby_watch_pacer_relay_hotpatch_and_local_services" {
     let hp_rt = HotPatchRuntime.new()
     hp_rt.schedule(0u32, HotPatch {
         patch_id: "p_speed", version: 1u32, apply_tick: 5u32
-        speed_scale: .Some(12.0f32), drag: .None, tuning: pe_codec.SortedMap.new<str>(), digest: ""
+        speed_scale: .Some(12.0f32), drag: .None
+        script_sha256: .None, description: .None
+        tuning: pe_codec.SortedMap.new<str>(), tables: pe_codec.SortedMap.new<str>(), digest: ""
     })?
     hp_rt.schedule(0u32, HotPatch {
-        patch_id: "p_cancel", version: 1u32, apply_tick: 8u32
-        speed_scale: .Some(20.0f32), drag: .None, tuning: pe_codec.SortedMap.new<str>(), digest: ""
+        patch_id: "p_cancel", version: 2u32, apply_tick: 8u32
+        speed_scale: .Some(20.0f32), drag: .None
+        script_sha256: .None, description: .None
+        tuning: pe_codec.SortedMap.new<str>(), tables: pe_codec.SortedMap.new<str>(), digest: ""
     })?
     assert hp_rt.rollback("p_cancel")
     let w = SimWorld.new(1u32, 100u32)
@@ -683,10 +710,127 @@ test "layer1_hmac_handoff_and_layer2_mesh_split_merge_proxy" {
 }
 
 // ============================================================================
-// 13. `NetworkSimPlugin` Dormancy, `b"PENT"` Snapshot/Restore & `NetworkAuthorPlugin` 27 Commands
+// 13. `NetworkSimPlugin` Dormancy, `b"PENT"` Snapshot/Restore & All 27 Author Commands
 // ============================================================================
 
-test "sim_plugin_dormancy_pent_snapshot_restore_and_author_plugin_27_commands" {
+priv struct TestAuthorStore {
+    pub records: pe_codec.SortedMap<str>
+    pub files: pe_codec.SortedMap<str>
+    pub blobs: pe_codec.SortedMap<Vec<u8>>
+    pub plugin_configs: pe_codec.SortedMap<str>
+    pub rev_num: u64
+}
+
+priv fn TestAuthorStore.new() -> TestAuthorStore {
+    TestAuthorStore {
+        records: pe_codec.SortedMap.new<str>()
+        files: pe_codec.SortedMap.new<str>()
+        blobs: pe_codec.SortedMap.new<Vec<u8>>()
+        plugin_configs: pe_codec.SortedMap.new<str>()
+        rev_num: 1u64
+    }
+}
+
+/// Faithful host driver matching `targets/pe/src/errands.blood::execute_plugin_author_loop`
+/// AND `commit_plugin_changes` (`ctx.lean` vs `details` envelope!).
+priv fn run_author_cmd(
+    mut store: TestAuthorStore,
+    ap: NetworkAuthorPlugin,
+    cmd: str,
+    args_json: str,
+) -> Result<str, pe_plugin.PluginError> {
+    let base_rev = "rev-e2e-${store.rev_num}"
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), base_rev)
+    for _ in 0u32..32u32 {
+        match try pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, cmd, args_json) {
+            .Ok(out) => {
+                let mutated = !ctx.changed.is_empty()
+                for i in 0u64..ctx.changed.len() {
+                    let ch = ctx.changed[i]
+                    match ch.text {
+                        .Some(t) => { let _ = store.records.insert(ch.path.clone(), t.clone()) }
+                        .None => { let _ = store.records.remove(ch.path) }
+                    }
+                }
+                for i in 0u64..ctx.kept.len() {
+                    let k = ctx.kept[i]
+                    let copy = Vec.with_capacity<u8>(k.bytes.len())
+                    push_bytes(mut copy, k.bytes.view_of())
+                    let _ = store.blobs.insert("${k.digest}:${k.format}", move copy)
+                }
+                for i in 0u64..ctx.plugin_configs.len() {
+                    if ctx.plugin_configs.key_at(i) is .Some(pk) && ctx.plugin_configs.val_at_view(i) is .Some(pv) {
+                        let _ = store.plugin_configs.insert(pk.to_owned(), pv.to_owned())
+                    }
+                }
+                // Mirror `targets/pe/src/errands.blood::commit_plugin_changes` (`ctx.lean` vs `details` envelope!)
+                if !mutated && !ctx.lean {
+                    return .Ok(out.clone())
+                }
+                if mutated { store.rev_num += 1u64 }
+                let new_rev = "rev-e2e-${store.rev_num}"
+                let trimmed = out.trim()
+                if ctx.lean {
+                    let b: [u8] = trimmed
+                    let prefix = std.text.from_utf8_lossy(b[0u64..(b.len() - 1u64)])
+                    let sep = if b.len() > 2u64 { "," } else { "" }
+                    return .Ok("${prefix}${sep}\"revision\":\"${new_rev}\"}")
+                }
+                return .Ok("{\"revision\":\"${new_rev}\",\"base\":\"${base_rev}\",\"details\":${trimmed}}")
+            }
+            .Err(pe_plugin.PluginError.Waiting) => {
+                let .Some(ask) = ctx.take_open() else {
+                    return .Err(pe_plugin.refused("internal", "Waiting without open Ask", "{}"))
+                }
+                let ans = match ask {
+                    .Record { path } => match store.records.get_view(path) {
+                        .Some(t) => pe_plugin.Answer.Text { text: t.to_owned() }
+                        .None => pe_plugin.Answer.Nothing
+                    }
+                    .File { path } => match store.files.get_view(path) {
+                        .Some(t) => pe_plugin.Answer.Text { text: t.to_owned() }
+                        .None => pe_plugin.Answer.Nothing
+                    }
+                    .Stored { digest, format } => match store.blobs.get_view("${digest}:${format}") {
+                        .Some(b) => {
+                            let c = Vec.with_capacity<u8>(b.len())
+                            push_bytes(mut c, b.view_of())
+                            pe_plugin.Answer.Bytes { bytes: move c }
+                        }
+                        .None => pe_plugin.Answer.Nothing
+                    }
+                    _ => pe_plugin.Answer.Nothing
+                }
+                ctx.answer(move ask, move ans)
+            }
+            .Err(e) => return .Err(move e)
+        }
+    }
+    .Err(pe_plugin.refused("ask_limit", "exceeded host Ask loop limit", "{}"))
+}
+
+priv fn must_author_cmd(
+    mut store: TestAuthorStore,
+    ap: NetworkAuthorPlugin,
+    cmd: str,
+    args_json: str,
+) -> str {
+    match run_author_cmd(mut store, ap, cmd, args_json) {
+        .Ok(s) => move s
+        .Err(.Refused { code, message, .. }) => "ERR:${cmd}:${code}:${message}"
+        .Err(.ValidationFailed { reason }) => "ERR:${cmd}:validation:${reason}"
+        .Err(_) => "ERR:${cmd}:other"
+    }
+}
+
+priv fn mark_cmd_called(mut seen: Vec<str>, cmd: str) {
+    for i in 0u64..seen.len() {
+        if seen[i] == cmd { return }
+    }
+    seen.push(cmd.clone())
+}
+
+test "sim_plugin_dormancy_pent_snapshot_restore_and_all_27_author_commands" {
     let sim = NetworkSimPlugin {}
     let dorm = pe_plugin.SimPlugin.init(sim, 7u32, "{}")?
     assert !dorm.active
@@ -711,13 +855,11 @@ test "sim_plugin_dormancy_pent_snapshot_restore_and_author_plugin_27_commands" {
     assert (try pe_plugin.PluginState.restore(mut rt, b"BAD!")).is_err()
     assert (try pe_plugin.PluginState.restore(mut rt, snap.view_of()[0u64..16u64])).is_err()
 
-    // NetworkAuthorPlugin registers all 27 network.* commands + 2 @component schemas + enforces Grant.Execute
+    // Register all 27 network.* commands + 2 @component schemas + enforce Grant.Execute
     let ap = NetworkAuthorPlugin {}
     let cmds = pe_plugin.CommandRegistry.new()
     pe_plugin.AuthorPlugin.register_commands(ap, mut cmds)?
     assert cmds.len() == 27u64
-    assert cmds.contains("network.open") && cmds.contains("network.join") && cmds.contains("network.listen")
-    assert cmds.contains("network.standby") && cmds.contains("network.hotpatch.rollback") && cmds.contains("network.services")
 
     let schemas = pe_plugin.SchemaRegistry.new()
     pe_plugin.AuthorPlugin.register_schemas(ap, mut schemas)?
@@ -727,13 +869,179 @@ test "sim_plugin_dormancy_pent_snapshot_restore_and_author_plugin_27_commands" {
     let unpriv = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty(), "rev0")
     assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut unpriv, "network.open", "{}")).is_err()
 
-    let priv_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev1")
-    let opened = pe_plugin.AuthorPlugin.execute_command(ap, mut priv_ctx, "network.open", "{}")?
-    assert opened.contains("engine-local-v1")
-    let inspected = pe_plugin.AuthorPlugin.execute_command(ap, mut priv_ctx, "network.inspect", "{}")?
-    assert inspected.contains("\"configured\":true")
-    let closed = pe_plugin.AuthorPlugin.execute_command(ap, mut priv_ctx, "network.close", "{}")?
-    assert closed.contains("\"closed\":true")
+    // Execute ALL 27 commands against persistent AuthorCtx project record & blob storage!
+    let store = TestAuthorStore.new()
+    let called = Vec.new<str>()
+
+    // 1. network.open (lockstep with full diagnostic replicas for all 27 commands + projected room check)
+    let r_proj = must_author_cmd(mut store, ap, "network.open", "{\"network\":\"room-proj\",\"build\":\"b-101\",\"seed\":9,\"mode\":\"projected\",\"seats\":[{\"axes\":[\"moveX\",\"moveY\"],\"entities\":[\"p0\"]},{\"axes\":[\"moveX\",\"moveY\"],\"entities\":[\"p1\"]}],\"relevancy\":{\"cellSize\":16,\"radius\":80,\"dormancyTicks\":30,\"byteBudget\":4096}}")
+    assert r_proj.contains("\"mode\":\"projected\"")
+    let r_open = must_author_cmd(mut store, ap, "network.open", "{\"network\":\"room-e2e\",\"build\":\"b-101\",\"seed\":42,\"mode\":\"lockstep\",\"diagnostics\":\"all\",\"seats\":[{\"axes\":[\"moveX\",\"moveY\"],\"entities\":[\"hero0\"]},{\"axes\":[\"aimX\",\"aimY\"],\"entities\":[\"hero1\"]}]}")
+    mark_cmd_called(mut called, "network.open")
+    assert r_open.contains("\"network\":\"room-e2e\"") && r_open.contains("\"mode\":\"lockstep\"")
+    assert store.records.get_view("documents/network-room-room-e2e.json") is .Some(_)
+
+    // 2. network.join (Alice seat 0, Bob seat 1 + bad build & bad protocol handshakes refused)
+    assert run_author_cmd(mut store, ap, "network.join", "{\"network\":\"room-e2e\",\"client\":\"eve\",\"seat\":0,\"handshake\":{\"build\":\"wrong\"}}") is .Err(_)
+    assert run_author_cmd(mut store, ap, "network.join", "{\"network\":\"room-e2e\",\"client\":\"eve\",\"seat\":0,\"handshake\":{\"protocol\":\"wrong-proto\"}}") is .Err(_)
+    let r_j0 = must_author_cmd(mut store, ap, "network.join", "{\"network\":\"room-e2e\",\"client\":\"alice\",\"seat\":0,\"handshake\":{\"protocol\":\"engine-local-v1\",\"build\":\"b-101\"}}")
+    let r_j1 = must_author_cmd(mut store, ap, "network.join", "{\"network\":\"room-e2e\",\"client\":\"bob\",\"seat\":1}")
+    mark_cmd_called(mut called, "network.join")
+    assert r_j0.contains("\"generation\":1") && r_j1.contains("\"seat\":1")
+
+    // 3. network.input (Alice + Bob + stale version conflict refused)
+    let bad_ver = run_author_cmd(mut store, ap, "network.input", "{\"network\":\"room-e2e\",\"version\":1,\"client\":\"alice\",\"tick\":2,\"input\":{\"moveX\":1.0}}")
+    assert bad_ver is .Err(_)
+    let r_in0 = must_author_cmd(mut store, ap, "network.input", "{\"network\":\"room-e2e\",\"client\":\"alice\",\"tick\":2,\"input\":{\"moveX\":1.0}}")
+    let r_in1 = must_author_cmd(mut store, ap, "network.input", "{\"network\":\"room-e2e\",\"client\":\"bob\",\"tick\":2,\"input\":{\"aimY\":-0.5}}")
+    mark_cmd_called(mut called, "network.input")
+    assert r_in0.contains("\"sequence\":1") && r_in1.contains("\"sequence\":1")
+
+    // 4. network.advance
+    let r_adv = must_author_cmd(mut store, ap, "network.advance", "{\"network\":\"room-e2e\",\"ticks\":10,\"settle\":true}")
+    mark_cmd_called(mut called, "network.advance")
+    assert r_adv.contains("\"tick\":10") && r_adv.contains("\"converged\":true")
+
+    // 5. network.inspect
+    let r_ins = must_author_cmd(mut store, ap, "network.inspect", "{\"network\":\"room-e2e\",\"view\":\"server\"}")
+    mark_cmd_called(mut called, "network.inspect")
+    assert r_ins.contains("\"tick\":10") && r_ins.contains("\"configured\":true") && r_ins.contains("\"alice\"") && r_ins.contains("\"bob\"")
+
+    // 6. network.actors (+ invalid alpha refused)
+    assert run_author_cmd(mut store, ap, "network.actors", "{\"network\":\"room-e2e\",\"alpha\":1.5}") is .Err(_)
+    let r_act = must_author_cmd(mut store, ap, "network.actors", "{\"network\":\"room-e2e\",\"entity\":\"hero0\"}")
+    mark_cmd_called(mut called, "network.actors")
+    assert r_act.contains("\"entity\":\"hero0\"") && r_act.contains("\"total\":1")
+
+    // 7. network.history
+    let r_his = must_author_cmd(mut store, ap, "network.history", "{\"network\":\"room-e2e\",\"from\":0,\"to\":10}")
+    mark_cmd_called(mut called, "network.history")
+    assert r_his.contains("\"tick\":10") && r_his.contains("\"rows\":[")
+
+    // 8. network.compare
+    let r_cmp = must_author_cmd(mut store, ap, "network.compare", "{\"network\":\"room-e2e\"}")
+    mark_cmd_called(mut called, "network.compare")
+    assert r_cmp.contains("\"converged\":true") && r_cmp.contains("\"mismatches\":0")
+
+    // 9. network.query (lag-compensated query + out-of-window check)
+    let r_qry = must_author_cmd(mut store, ap, "network.query", "{\"network\":\"room-e2e\",\"tick\":8,\"query\":{\"center\":[0,0,0],\"radius\":50}}")
+    mark_cmd_called(mut called, "network.query")
+    assert r_qry.contains("\"sampleTick\":8") && r_qry.contains("\"ageTicks\":2") && r_qry.contains("\"hero0\"")
+
+    // 10. network.link
+    let r_lnk = must_author_cmd(mut store, ap, "network.link", "{\"network\":\"room-e2e\",\"client\":\"bob\",\"link\":{\"latency\":2,\"jitter\":1,\"loss\":0.05,\"retry\":3,\"seed\":9}}")
+    mark_cmd_called(mut called, "network.link")
+    assert r_lnk.contains("\"latency\":2")
+
+    // 11. network.inject
+    let r_inj = must_author_cmd(mut store, ap, "network.inject", "{\"network\":\"room-e2e\",\"client\":\"bob\",\"tick\":12,\"entity\":\"hero0\",\"field\":\"x\",\"add\":2.5}")
+    mark_cmd_called(mut called, "network.inject")
+    assert r_inj.contains("\"diagnostic\":true") && r_inj.contains("\"targetTick\":12")
+
+    // 12. network.disconnect & 13. network.reconnect
+    let r_dis = must_author_cmd(mut store, ap, "network.disconnect", "{\"network\":\"room-e2e\",\"client\":\"bob\"}")
+    mark_cmd_called(mut called, "network.disconnect")
+    assert r_dis.contains("\"graceUntil\":")
+    let r_rec = must_author_cmd(mut store, ap, "network.reconnect", "{\"network\":\"room-e2e\",\"client\":\"bob\"}")
+    mark_cmd_called(mut called, "network.reconnect")
+    assert r_rec.contains("\"generation\":2")
+
+    // 14. network.hotpatch & 15. network.hotpatch.rollback
+    assert run_author_cmd(mut store, ap, "network.hotpatch", "{\"network\":\"room-e2e\",\"patch\":{\"patchId\":\"bad\"}}") is .Err(_)
+    let r_hp1 = must_author_cmd(mut store, ap, "network.hotpatch", "{\"network\":\"room-e2e\",\"delayTicks\":3,\"patch\":{\"patchId\":\"p_boost\",\"speedScale\":9.5}}")
+    let r_hp2 = must_author_cmd(mut store, ap, "network.hotpatch", "{\"network\":\"room-e2e\",\"delayTicks\":8,\"patch\":{\"patchId\":\"p_drop\",\"speedScale\":1.0}}")
+    mark_cmd_called(mut called, "network.hotpatch")
+    assert r_hp1.contains("\"applyTick\":13") && r_hp2.contains("\"applyTick\":18")
+    let r_hpr = must_author_cmd(mut store, ap, "network.hotpatch.rollback", "{\"network\":\"room-e2e\",\"patchId\":\"p_drop\",\"reason\":\"test_abort\"}")
+    mark_cmd_called(mut called, "network.hotpatch.rollback")
+    assert r_hpr.contains("\"rolledBack\":true")
+    let _ = must_author_cmd(mut store, ap, "network.advance", "{\"network\":\"room-e2e\",\"ticks\":4,\"settle\":true}")
+    let ins_after_hp = must_author_cmd(mut store, ap, "network.inspect", "{\"network\":\"room-e2e\"}")
+    assert ins_after_hp.contains("p_boost") && !ins_after_hp.contains("p_drop")
+
+    // 16. network.recording (rejects predicted, succeeds server lossless)
+    assert run_author_cmd(mut store, ap, "network.recording", "{\"network\":\"room-e2e\",\"view\":\"predicted\"}") is .Err(_)
+    let r_recg = must_author_cmd(mut store, ap, "network.recording", "{\"network\":\"room-e2e\",\"view\":\"server\",\"lossless\":true}")
+    mark_cmd_called(mut called, "network.recording")
+    assert r_recg.contains("\"eventHash\":") && r_recg.contains("\"recordingText\":")
+
+    // 17. network.export & 18. network.verify (persists kept manifest blob + detects tamper!)
+    let r_exp = must_author_cmd(mut store, ap, "network.export", "{\"network\":\"room-e2e\",\"path\":\"dist/arena-v1\"}")
+    mark_cmd_called(mut called, "network.export")
+    assert r_exp.contains("\"verified\":true") && r_exp.contains("\"manifestDigest\":")
+    let r_ver = must_author_cmd(mut store, ap, "network.verify", "{\"network\":\"room-e2e\",\"path\":\"dist/arena-v1\"}")
+    mark_cmd_called(mut called, "network.verify")
+    assert r_ver.contains("\"verified\":true") && r_ver.contains("\"build\":\"b-101\"")
+    // Tampering with the stored manifest blob MUST cause network.verify to refuse with digest_mismatch!
+    let exp_v = std.json.Value.parse(r_exp) catch { _ => { assert false; return } }
+    let kept_dig = json_str_field(exp_v, "manifestDigest").unwrap_or("")
+    let tamper_b = Vec.new<u8>(); push_bytes(mut tamper_b, b"{\"tampered\":true}")
+    let _ = store.blobs.insert("${kept_dig}:json", move tamper_b)
+    assert run_author_cmd(mut store, ap, "network.verify", "{\"network\":\"room-e2e\",\"path\":\"dist/arena-v1\"}") is .Err(_)
+
+    // 19. network.listen, 20. network.standby, 21. network.play, 22. network.pause, 23. network.close
+    let r_lst = must_author_cmd(mut store, ap, "network.listen", "{\"network\":\"room-e2e\",\"transport\":\"ws\",\"lobby\":true,\"standby\":true,\"datagram\":true,\"ttlSeconds\":120}")
+    mark_cmd_called(mut called, "network.listen")
+    assert r_lst.contains("\"joinCode\":") && r_lst.contains("\"standbyToken\":") && r_lst.contains("\"datagram\":")
+    let lst_val = std.json.Value.parse(r_lst) catch { _ => { assert false; return } }
+    let lst_id = json_str_field(lst_val, "listener").unwrap_or("")
+    let sb_tok = json_str_field(lst_val, "standbyToken").unwrap_or("")
+    assert !lst_id.is_empty() && !sb_tok.is_empty()
+
+    let r_stb = must_author_cmd(mut store, ap, "network.standby", "{\"host\":\"ws://127.0.0.1:9001/room-e2e/ws\",\"token\":${json_str_lit(sb_tok)},\"takeoverSeconds\":5,\"datagram\":true}")
+    mark_cmd_called(mut called, "network.standby")
+    assert r_stb.contains("\"standby\":true") && r_stb.contains("\"datagram\":")
+
+    assert run_author_cmd(mut store, ap, "network.play", "{\"network\":\"room-e2e\",\"listener\":\"wrong-lst\",\"ticks\":30}") is .Err(_)
+    let r_ply = must_author_cmd(mut store, ap, "network.play", "{\"network\":\"room-e2e\",\"listener\":${json_str_lit(lst_id)},\"ticks\":30}")
+    mark_cmd_called(mut called, "network.play")
+    assert r_ply.contains("\"state\":\"queued\"")
+
+    let r_pau = must_author_cmd(mut store, ap, "network.pause", "{\"network\":\"room-e2e\"}")
+    mark_cmd_called(mut called, "network.pause")
+    assert r_pau.contains("\"state\":\"paused\"")
+
+    let r_cls = must_author_cmd(mut store, ap, "network.close", "{\"network\":\"room-e2e\"}")
+    mark_cmd_called(mut called, "network.close")
+    assert r_cls.contains("\"closed\":true")
+    let ins_closed = must_author_cmd(mut store, ap, "network.inspect", "{\"network\":\"room-e2e\"}")
+    assert ins_closed.contains("\"closed\":true")
+
+    // 24. network.enqueue, 25. network.flush, 26. network.cancel, 27. network.services
+    let _ = must_author_cmd(mut store, ap, "network.enqueue", "{\"space\":\"ranked\",\"operation\":\"op-id\",\"change\":{\"kind\":\"identity\",\"profile\":\"alice\",\"display\":\"Alice\"}}")
+    let _ = must_author_cmd(mut store, ap, "network.enqueue", "{\"space\":\"ranked\",\"operation\":\"op-sc\",\"change\":{\"kind\":\"score\",\"profile\":\"alice\",\"board\":\"solo\",\"points\":9001}}")
+    let _ = must_author_cmd(mut store, ap, "network.enqueue", "{\"space\":\"ranked\",\"operation\":\"op-s1\",\"change\":{\"kind\":\"save\",\"profile\":\"alice\",\"slot\":\"main\",\"base\":0,\"data\":{\"lvl\":1}}}")
+    let _ = must_author_cmd(mut store, ap, "network.enqueue", "{\"space\":\"ranked\",\"operation\":\"op-s2\",\"change\":{\"kind\":\"save\",\"profile\":\"alice\",\"slot\":\"main\",\"base\":0,\"data\":{\"lvl\":2}}}")
+    let _ = must_author_cmd(mut store, ap, "network.enqueue", "{\"space\":\"ranked\",\"operation\":\"op-drop\",\"change\":{\"kind\":\"score\",\"profile\":\"bob\",\"board\":\"solo\",\"points\":10}}")
+    mark_cmd_called(mut called, "network.enqueue")
+
+    let f_id = must_author_cmd(mut store, ap, "network.flush", "{\"space\":\"ranked\",\"operation\":\"op-id\"}")
+    let f_sc = must_author_cmd(mut store, ap, "network.flush", "{\"space\":\"ranked\",\"operation\":\"op-sc\"}")
+    let f_s1 = must_author_cmd(mut store, ap, "network.flush", "{\"space\":\"ranked\",\"operation\":\"op-s1\"}")
+    let f_s2 = must_author_cmd(mut store, ap, "network.flush", "{\"space\":\"ranked\",\"operation\":\"op-s2\"}")
+    mark_cmd_called(mut called, "network.flush")
+    assert f_id.contains("\"committed\"") && f_sc.contains("\"committed\"")
+    assert f_s1.contains("\"committed\"") && f_s2.contains("\"conflict\"")
+
+    let r_can = must_author_cmd(mut store, ap, "network.cancel", "{\"space\":\"ranked\",\"operation\":\"op-drop\"}")
+    mark_cmd_called(mut called, "network.cancel")
+    assert r_can.contains("\"cancelled\"")
+
+    // Resolve save conflict and query all LocalGameServices views
+    let _ = must_author_cmd(mut store, ap, "network.enqueue", "{\"space\":\"ranked\",\"operation\":\"op-res\",\"change\":{\"kind\":\"resolve\",\"conflict\":\"op-s2\",\"keep\":\"incoming\"}}")
+    let f_res = must_author_cmd(mut store, ap, "network.flush", "{\"space\":\"ranked\",\"operation\":\"op-res\"}")
+    assert f_res.contains("\"committed\"")
+
+    let q_sum = must_author_cmd(mut store, ap, "network.services", "{\"space\":\"ranked\",\"query\":{\"kind\":\"summary\"}}")
+    let q_id  = must_author_cmd(mut store, ap, "network.services", "{\"space\":\"ranked\",\"query\":{\"kind\":\"identity\",\"profile\":\"alice\"}}")
+    let q_sav = must_author_cmd(mut store, ap, "network.services", "{\"space\":\"ranked\",\"query\":{\"kind\":\"save\",\"profile\":\"alice\",\"slot\":\"main\"}}")
+    let q_ldr = must_author_cmd(mut store, ap, "network.services", "{\"space\":\"ranked\",\"query\":{\"kind\":\"leaders\",\"board\":\"solo\"}}")
+    mark_cmd_called(mut called, "network.services")
+    assert q_sum.contains("\"identities\":1") && q_id.contains("\"Alice\"")
+    assert q_sav.contains("\"lvl\":2") && q_ldr.contains("9001")
+
+    // Prove ALL 27 registered commands were executed and verified end-to-end!
+    assert called.len() == 27u64
 }
 
 // ============================================================================
@@ -832,4 +1140,1000 @@ test "wasm_session_native_smoke_and_all_5_scenario_digests" {
     assert network_session_converged(h) == 1u32
     assert network_session_digest(h, mut hex) == 64u32
     assert network_session_close(h)
+}
+
+// ============================================================================
+// 16. Real OS Loopback TCP / UDP / HTTP / RFC 6455 WebSocket / Relay / Mesh Tests
+// ============================================================================
+
+priv fn send_ws_srv(ch: std.sync.Channel<WsHostServer>, move srv: WsHostServer) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    match ch.try_send(move srv) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => item.serve()
+        .Err(.Closed { item }) => item.serve()
+    }
+}
+
+priv fn drain_ws_srv(move ch: std.sync.Channel<WsHostServer>) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    for rem in move std.sync.Channel.into_vec(move ch) { rem.serve() }
+}
+
+priv fn send_mux_srv(ch: std.sync.Channel<WsMultiRoomServer>, move srv: WsMultiRoomServer) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    match ch.try_send(move srv) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => item.serve()
+        .Err(.Closed { item }) => item.serve()
+    }
+}
+
+priv fn drain_mux_srv(move ch: std.sync.Channel<WsMultiRoomServer>) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    for rem in move std.sync.Channel.into_vec(move ch) { rem.serve() }
+}
+
+priv fn send_relay_srv(ch: std.sync.Channel<RelayServer>, move srv: RelayServer) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    match ch.try_send(move srv) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => item.serve()
+        .Err(.Closed { item }) => item.serve()
+    }
+}
+
+priv fn drain_relay_srv(move ch: std.sync.Channel<RelayServer>) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    for rem in move std.sync.Channel.into_vec(move ch) { rem.serve() }
+}
+
+priv fn send_jl_srv(ch: std.sync.Channel<JsonLinesServer>, move srv: JsonLinesServer) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    match ch.try_send(move srv) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => item.serve()
+        .Err(.Closed { item }) => item.serve()
+    }
+}
+
+priv fn drain_jl_srv(move ch: std.sync.Channel<JsonLinesServer>) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    for rem in move std.sync.Channel.into_vec(move ch) { rem.serve() }
+}
+
+priv fn run_shard1_tcp_server(
+    lst_ch: std.sync.Channel<MeshTcpListener>,
+    res_ch: std.sync.Channel<str>,
+) needs { std.sys.Net, std.sys.Clock } {
+    let .Ok(lst) = lst_ch.try_recv() else { return }
+    defer lst.close()
+
+    // (a) Bad token attempt MUST be rejected
+    let accepted_bad: bool = match try lst.accept_handshake(2000u64) {
+        .Ok((bad_c, _, _)) => {
+            bad_c.close()
+            true
+        }
+        .Err(_) => false
+    }
+    if accepted_bad {
+        let _ = res_ch.try_send("ERR:accepted_bad_token")
+        return
+    }
+
+    // (b) Authorized Shard 0 connects with valid token
+    let ok_acc = try lst.accept_handshake(3000u64)
+    let .Ok((conn, sender, _)) = move ok_acc else {
+        let _ = res_ch.try_send("ERR:accept_failed")
+        return
+    }
+    defer conn.close()
+    if sender != "shard-0" {
+        let _ = res_ch.try_send("ERR:bad_sender")
+        return
+    }
+
+    let shard1 = MeshShardNode.new(1u16, CellBounds { min: [1i32, 0i32, 0i32], max: [1i32, 0i32, 0i32] }, 64.0f32)
+    let .Ok(.Some(offer_txt)) = try conn.recv_json(2000u64) else {
+        let _ = res_ch.try_send("ERR:no_offer")
+        return
+    }
+    let ov = std.json.Value.parse(offer_txt) catch { _ => { let _ = res_ch.try_send("ERR:parse_offer"); return } }
+    let hid = json_u32_field(ov, "handoffId").unwrap_or(0u32).to_u64()
+    let os = json_u32_field(ov, "rootOriginShard").unwrap_or(0u32).to_u16()
+    let lid = json_u32_field(ov, "rootLocalId").unwrap_or(0u32)
+    let ep = json_u32_field(ov, "authorityEpoch").unwrap_or(1u32)
+    let ent_id = json_str_field(ov, "rootId").unwrap_or("hero")
+    let gid = GlobalNetId { origin_shard: os, local_id: lid }
+    let ent = MeshEntity {
+        global_id: gid, id: move ent_id, owner_shard: 0u16, authority_epoch: ep, authoritative: true
+        pos: [65000i32, 0i32, 0i32], rot: 0u32, scale: [1000i32, 1000i32, 1000i32]
+        visible: true, state_hash: 2u64, last_changed_tick: 6u32
+    }
+    let new_ep = shard1.accept_handoff(move ent, .Some(0u8))
+    shard1.tick = 6u32
+    let _ = try conn.send_json(mesh_handoff_ack_json(hid, os, lid, 1u16, new_ep, 6u32, .Some(0u8)), 2000u64)
+    let slab1 = shard1.emit_slab_frame(2u64)
+    let _ = try conn.send_json(mesh_slab_frame_json(slab1), 2000u64)
+    let _ = res_ch.try_send("OK:${new_ep}")
+}
+
+/// 1:1 port of `origin/main:plugins/network/src/ws.rs:1675`:
+/// real OS loopback TCP bind (`127.0.0.1:0`), real RFC 6455 HTTP 101 handshake,
+/// transport-layer ping/pong, JSON RPC req/res, subscriber rekey + server push,
+/// binary media frame roundtrip, disallowed external Origin 403 rejection,
+/// plus HTTP `GET /room1/transport.json`, CORS `OPTIONS`, and WS control Ping/Pong.
+test "ws_host_rpc_push_ping_and_binary_media_roundtrip" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (srv, host) = WsHost.bind(WsHostConfig.local("room1"))?
+        defer host.release()
+        assert host.ws_url.starts_with("ws://127.0.0.1:")
+        assert host.ws_url.ends_with("/room1/ws")
+
+        let srv_ch = std.sync.Channel.new<WsHostServer>(1u64)
+        defer drain_ws_srv(move srv_ch)
+        send_ws_srv(srv_ch, move srv)
+
+        scope {
+            let server_task = fork {
+                match srv_ch.try_recv() {
+                    .Ok(s) => s.serve()
+                    .Err(_) => {}
+                }
+            }
+            defer { host.stop(); server_task.join_ok() }
+
+            // Connect a real RFC 6455 WebSocket client over OS loopback TCP!
+            let hdrs = Vec.new<HttpHeader>()
+            hdrs.push(HttpHeader { name: "Origin", value: "http://localhost:9999" })
+            let ws = WsClient.connect(host.ws_url, hdrs.view_of(), 3000u64)?
+            defer ws.close()
+
+            // 1. JSON ping/pong answered immediately on the server transport task
+            ws.send_text("{\"type\":\"ping\",\"t\":12345}")?
+            let .Some(pong) = ws.recv_frame(2000u64)? else { assert false; return }
+            assert pong.opcode == .Text
+            let pong_txt = std.text.from_utf8_lossy(pong.payload.view_of())
+            assert pong_txt.contains("\"type\":\"pong\"") && pong_txt.contains("12345")
+
+            // 1b. RFC 6455 control Ping -> Pong roundtrip
+            ws.send_ping(b"hi-ws")?
+            let .Some(ctrl_pong) = ws.recv_frame(2000u64)? else { assert false; return }
+            assert ctrl_pong.opcode == .Pong && bytes_eq(ctrl_pong.payload.view_of(), b"hi-ws")
+
+            // 2. JSON RPC req -> host.receive -> host.respond -> registers push subscriber
+            ws.send_text("{\"type\":\"req\",\"id\":7,\"invitation\":\"peer_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"message\":{\"op\":\"sync\"}}")?
+            let .Some(pend1) = host.receive(2000u64) else { assert false; return }
+            match pend1.request {
+                .Message { invitation, body } => {
+                    assert invitation == "peer_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    assert std.text.from_utf8_lossy(body.view_of()).contains("\"op\":\"sync\"")
+                }
+                _ => assert false
+            }
+            host.respond(move pend1.ticket, HostReply.json(200u16, "{\"ok\":true,\"to\":3}"))
+            let .Some(res_fr) = ws.recv_frame(2000u64)? else { assert false; return }
+            let res_txt = std.text.from_utf8_lossy(res_fr.payload.view_of())
+            assert res_txt.contains("\"type\":\"res\"") && res_txt.contains("\"id\":7") && res_txt.contains("\"status\":200") && res_txt.contains("\"to\":3")
+
+            // 3. Server push after rekeying the subscriber invitation
+            assert host.has_subscriber("peer_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            host.rekey_subscriber("peer_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "peer_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+            assert !host.has_subscriber("peer_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            assert host.has_subscriber("peer_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+            assert host.push("peer_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", HostReply.json(200u16, "{\"to\":6}"))
+            let .Some(push_fr) = ws.recv_frame(2000u64)? else { assert false; return }
+            let push_txt = std.text.from_utf8_lossy(push_fr.payload.view_of())
+            assert push_txt.contains("\"type\":\"push\"") && push_txt.contains("\"to\":6")
+
+            // 4. Binary media request -> HostRequest.Read -> RFC 6455 Binary reply
+            ws.send_text("{\"type\":\"media\",\"id\":9,\"invitation\":\"peer_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"path\":\"media/scenery.json\"}")?
+            let .Some(pend2) = host.receive(2000u64) else { assert false; return }
+            match pend2.request {
+                .Read { invitation, path } => {
+                    assert invitation == .Some("peer_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+                    assert path == "media/scenery.json"
+                }
+                _ => assert false
+            }
+            let mb = Vec.new<u8>(); push_bytes(mut mb, b"{\"scene\":1}")
+            host.respond(move pend2.ticket, HostReply { status: 200u16, content_type: "application/json", body: move mb })
+            let .Some(bin_fr) = ws.recv_frame(2000u64)? else { assert false; return }
+            assert bin_fr.opcode == .Binary
+            let .Some(dec_m) = decode_binary_media(bin_fr.payload.view_of()) else { assert false; return }
+            assert dec_m.req_id == 9u32 && dec_m.status == 200u16 && dec_m.mime == "application/json"
+            assert bytes_eq(dec_m.body.view_of(), b"{\"scene\":1}")
+
+            // 5. Disallowed external Origin MUST be rejected with 403
+            let evil_hdrs = Vec.new<HttpHeader>()
+            evil_hdrs.push(HttpHeader { name: "Origin", value: "https://evil.example" })
+            let evil_rejected = match try WsClient.connect(host.ws_url, evil_hdrs.view_of(), 2000u64) {
+                .Ok(bad_ws) => { bad_ws.close(); false }
+                .Err(_) => true
+            }
+            assert evil_rejected
+
+            // 6. Real HTTP GET /room1/transport.json + CORS OPTIONS
+            let tj_resp = http_call("127.0.0.1", host.port, "GET", "/room1/transport.json", hdrs.view_of(), b"", 2000u64)?
+            assert tj_resp.status == 200u16 && tj_resp.body_text().contains("\"binaryDelta\":true")
+            let opt_ok = http_call("127.0.0.1", host.port, "OPTIONS", "/room1/messages", hdrs.view_of(), b"", 2000u64)?
+            assert opt_ok.status == 204u16
+            let opt_bad = http_call("127.0.0.1", host.port, "OPTIONS", "/room1/messages", evil_hdrs.view_of(), b"", 2000u64)?
+            assert opt_bad.status == 403u16
+        }
+    }
+}
+
+/// 1:1 port of `origin/main:plugins/network/src/ws.rs:1770`:
+/// unseated lobby subscription (`__lobby__`), roster push, upgrade to `spec_...` on same socket, and clean leave.
+test "ws_host_lobby_subscription_upgrade_and_leave" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (srv, host) = WsHost.bind(WsHostConfig.local_lobby("lobby1"))?
+        defer host.release()
+        let srv_ch = std.sync.Channel.new<WsHostServer>(1u64)
+        defer drain_ws_srv(move srv_ch)
+        send_ws_srv(srv_ch, move srv)
+
+        scope {
+            let server_task = fork {
+                match srv_ch.try_recv() {
+                    .Ok(s) => s.serve()
+                    .Err(_) => {}
+                }
+            }
+            defer { host.stop(); server_task.join_ok() }
+
+            let hdrs = Vec.new<HttpHeader>()
+            hdrs.push(HttpHeader { name: "Origin", value: "http://127.0.0.1:8080" })
+            let ws = WsClient.connect(host.ws_url, hdrs.view_of(), 3000u64)?
+            defer ws.close()
+
+            // 1. Unseated lobby_info subscribes socket under "__lobby__"
+            ws.send_text("{\"type\":\"req\",\"id\":1,\"invitation\":\"\",\"message\":{\"op\":\"lobby_info\",\"code\":\"ABCD-EF23\"}}")?
+            let .Some(p1) = host.receive(2000u64) else { assert false; return }
+            host.respond(move p1.ticket, HostReply.json(200u16, "{\"lobby\":true,\"subscription\":\"__lobby__\"}"))
+            let _ = ws.recv_frame(2000u64)?
+            assert host.has_subscriber("__lobby__")
+
+            // 2. Roster push reaches lobby subscribers
+            assert host.push("__lobby__", HostReply.json(200u16, "{\"kind\":\"roster\",\"revision\":2}"))
+            let .Some(rp) = ws.recv_frame(2000u64)? else { assert false; return }
+            assert std.text.from_utf8_lossy(rp.payload.view_of()).contains("\"revision\":2")
+
+            // 3. Claiming spectator moves same socket from "__lobby__" to "spec_..."
+            ws.send_text("{\"type\":\"req\",\"id\":2,\"invitation\":\"\",\"message\":{\"op\":\"lobby_spectate\"}}")?
+            let .Some(p2) = host.receive(2000u64) else { assert false; return }
+            host.respond(move p2.ticket, HostReply.json(200u16, "{\"role\":\"spectator\",\"invitation\":\"spec_11111111111111111111111111111111\"}"))
+            let _ = ws.recv_frame(2000u64)?
+            assert !host.has_subscriber("__lobby__")
+            assert host.has_subscriber("spec_11111111111111111111111111111111")
+
+            // 4. Leaving spectator unregisters socket cleanly
+            ws.send_text("{\"type\":\"req\",\"id\":3,\"invitation\":\"spec_11111111111111111111111111111111\",\"message\":{\"op\":\"leave_spectator\"}}")?
+            let .Some(p3) = host.receive(2000u64) else { assert false; return }
+            host.respond(move p3.ticket, HostReply.json(200u16, "{\"left\":true}"))
+            let _ = ws.recv_frame(2000u64)?
+            assert !host.has_subscriber("spec_11111111111111111111111111111111")
+        }
+    }
+}
+
+/// Real OS loopback `RoomHostRuntime` + `WsHost` (with live UDP `0xD1` datagram port):
+/// Alice opts into `0xB1` binary deltas, Bob stays on JSON fallback, Alice sends live input over WS,
+/// host runs `advance_and_push`, Alice decodes real binary `0xB1` frame and Bob gets JSON push!
+test "live_loopback_projected_room_host_binary_delta_and_json_fallback" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let room = build_soak_room(2u64, .Projected, Impairment.default(), 17u32)?
+        let rt = RoomHostRuntime.new("arena-1", move room, Lobby.new(false, .None, 4u64, 0u64), .None)
+        let .Some(inv_a) = rt.invitation_of("peer_0") else { assert false; return }
+        let .Some(inv_b) = rt.invitation_of("peer_1") else { assert false; return }
+
+        let cfg = WsHostConfig.local("arena-1")
+        cfg.enable_udp_datagrams = true
+        let (srv, host) = WsHost.bind(cfg)?
+        defer host.release()
+        assert host.datagram_port > 0u16
+        let srv_ch = std.sync.Channel.new<WsHostServer>(1u64)
+        defer drain_ws_srv(move srv_ch)
+        send_ws_srv(srv_ch, move srv)
+
+        scope {
+            let server_task = fork {
+                match srv_ch.try_recv() {
+                    .Ok(s) => s.serve()
+                    .Err(_) => {}
+                }
+            }
+            defer { host.stop(); server_task.join_ok() }
+
+            let empty_h: [HttpHeader; 0] = []
+            let ws_a = WsClient.connect(host.ws_url, empty_h, 3000u64)?
+            defer ws_a.close()
+            let ws_b = WsClient.connect(host.ws_url, empty_h, 3000u64)?
+            defer ws_b.close()
+
+            // Alice syncs with binaryDelta:true; Bob syncs with binaryDelta:false
+            ws_a.send_text("{\"type\":\"req\",\"id\":1,\"invitation\":${json_str_lit(inv_a)},\"message\":{\"op\":\"sync\",\"binaryDelta\":true}}")?
+            let .Some(pa) = host.receive(2000u64) else { assert false; return }
+            host.respond(move pa.ticket, rt.handle_request(pa.request, 100u64))
+            let .Some(ra) = ws_a.recv_frame(2000u64)? else { assert false; return }
+            assert std.text.from_utf8_lossy(ra.payload.view_of()).contains("\"binaryDelta\":true")
+
+            ws_b.send_text("{\"type\":\"req\",\"id\":1,\"invitation\":${json_str_lit(inv_b)},\"message\":{\"op\":\"sync\",\"binaryDelta\":false}}")?
+            let .Some(pb) = host.receive(2000u64) else { assert false; return }
+            host.respond(move pb.ticket, rt.handle_request(pb.request, 100u64))
+            let .Some(rb) = ws_b.recv_frame(2000u64)? else { assert false; return }
+            assert std.text.from_utf8_lossy(rb.payload.view_of()).contains("\"binaryDelta\":false")
+
+            // Alice submits live input over WebSocket
+            ws_a.send_text("{\"type\":\"req\",\"id\":2,\"invitation\":${json_str_lit(inv_a)},\"message\":{\"op\":\"input\",\"tick\":1,\"input\":{\"moveX\":1.0}}}")?
+            let .Some(pi) = host.receive(2000u64) else { assert false; return }
+            host.respond(move pi.ticket, rt.handle_request(pi.request, 100u64))
+            let .Some(ri) = ws_a.recv_frame(2000u64)? else { assert false; return }
+            assert std.text.from_utf8_lossy(ri.payload.view_of()).contains("\"sequence\":1")
+
+            // Authoritative step pushes real 0xB1 binary delta to Alice and JSON push to Bob!
+            let stepped = rt.advance_and_push(host, 6u32)?
+            assert stepped == 6u32
+
+            let .Some(fa) = ws_a.recv_frame(2000u64)? else { assert false; return }
+            assert fa.opcode == .Binary
+            let dec_delta = decode_delta(fa.payload.view_of())?
+            assert dec_delta.to_tick == 6u32 && (dec_delta.flags & FLAG_PROJECTED) != 0u8 && !dec_delta.entities.is_empty()
+
+            let .Some(fb) = ws_b.recv_frame(2000u64)? else { assert false; return }
+            assert fb.opcode == .Text
+            let fb_txt = std.text.from_utf8_lossy(fb.payload.view_of())
+            assert fb_txt.contains("\"type\":\"push\"") && fb_txt.contains("\"to\":6") && fb_txt.contains("\"entities\":[") && fb_txt.contains("\"digest\":\"")
+
+            // Verify live OS UDP 0xD1 hello & reply against WsHost's bound UDP datagram port
+            let udp_cli = OsUdpDatagramPeer.bind(std.sys.SocketAddr.localhost(0u16), 0u32)?
+            defer udp_cli.close()
+            let udp_dst = std.sys.SocketAddr.localhost(host.datagram_port)
+            let hello_s = "{\"type\":\"hello\",\"invitation\":${json_str_lit(inv_a)}}"
+            let hb: [u8] = hello_s
+            assert udp_cli.send_frame(udp_dst, hb)
+            let got_udp: bool = false
+            for _ in 0u32..500u32 {
+                if udp_cli.try_recv_frame() is .Some((_, pkt)) {
+                    assert std.text.from_utf8_lossy(pkt.view_of()).contains("\"ok\":true")
+                    got_udp = true
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(1i64))
+            }
+            assert got_udp
+        }
+    }
+}
+
+/// Real OS loopback multi-room host: 2 isolated rooms on one TCP port, `/rooms.json`,
+/// `/healthz` 200 -> graceful drain `set_draining(true)` -> `/healthz` 503.
+test "live_loopback_multi_room_host_isolation_rooms_json_and_healthz_drain" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (mux_srv, mux_h, handles) = WsMultiRoomHost.bind("127.0.0.1:0", ["alpha", "beta"], true, true)?
+        defer {
+            for h in move handles { h.release() }
+            mux_h.release()
+        }
+        let srv_ch = std.sync.Channel.new<WsMultiRoomServer>(1u64)
+        defer drain_mux_srv(move srv_ch)
+        send_mux_srv(srv_ch, move mux_srv)
+
+        scope {
+            let server_task = fork {
+                match srv_ch.try_recv() {
+                    .Ok(s) => s.serve()
+                    .Err(_) => {}
+                }
+            }
+            defer { mux_h.stop(); server_task.join_ok() }
+
+            let empty_h: [HttpHeader; 0] = []
+            // 1. /rooms.json lists both rooms, /healthz reports 200 ok
+            let rj = http_call("127.0.0.1", mux_h.port, "GET", "/rooms.json", empty_h, b"", 2000u64)?
+            assert rj.status == 200u16 && rj.body_text().contains("alpha") && rj.body_text().contains("beta")
+            let hz1 = http_call("127.0.0.1", mux_h.port, "GET", "/healthz", empty_h, b"", 2000u64)?
+            assert hz1.status == 200u16 && hz1.body_text().contains("\"draining\":false")
+
+            // 2. Room alpha & room beta traffic stay completely isolated on one TCP port
+            let ws_alpha = WsClient.connect(handles[0u64].ws_url, empty_h, 3000u64)?
+            defer ws_alpha.close()
+            let ws_beta = WsClient.connect(handles[1u64].ws_url, empty_h, 3000u64)?
+            defer ws_beta.close()
+
+            ws_alpha.send_text("{\"type\":\"req\",\"id\":1,\"invitation\":\"inv_a\",\"message\":{\"op\":\"who\"}}")?
+            let .Some(pa) = handles[0u64].receive(2000u64) else { assert false; return }
+            assert handles[1u64].receive(20u64) is .None
+            handles[0u64].respond(move pa.ticket, HostReply.json(200u16, "{\"room\":\"alpha\"}"))
+            let .Some(ra) = ws_alpha.recv_frame(2000u64)? else { assert false; return }
+            assert std.text.from_utf8_lossy(ra.payload.view_of()).contains("\"room\":\"alpha\"")
+
+            ws_beta.send_text("{\"type\":\"req\",\"id\":2,\"invitation\":\"inv_b\",\"message\":{\"op\":\"who\"}}")?
+            let .Some(pb) = handles[1u64].receive(2000u64) else { assert false; return }
+            handles[1u64].respond(move pb.ticket, HostReply.json(200u16, "{\"room\":\"beta\"}"))
+            let .Some(rb) = ws_beta.recv_frame(2000u64)? else { assert false; return }
+            assert std.text.from_utf8_lossy(rb.payload.view_of()).contains("\"room\":\"beta\"")
+
+            // 3. Graceful drain flips /healthz to 503
+            mux_h.set_draining(true)
+            let hz2 = http_call("127.0.0.1", mux_h.port, "GET", "/healthz", empty_h, b"", 2000u64)?
+            assert hz2.status == 503u16 && hz2.body_text().contains("\"draining\":true")
+        }
+    }
+}
+
+/// Real OS loopback standby failover & adopted invitation migration:
+/// primary advertises standby successor after authenticated `standby.register`,
+/// primary stops, standby promotes holding only `sha256(primary_invitation)`,
+/// returning player reconnects directly to standby with original invitation!
+test "live_loopback_standby_failover_and_adopted_invitation_migration" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let p_room = build_soak_room(2u64, .Projected, Impairment.default(), 33u32)?
+        let primary_rt = RoomHostRuntime.new("room-fo", move p_room, Lobby.new(false, .None, 4u64, 0u64), .Some("stby_secret_42"))
+        let .Some(orig_inv) = primary_rt.invitation_of("peer_0") else { assert false; return }
+        let adopted_dig = pe_codec.sha256_str(orig_inv)
+
+        let (p_srv, p_host) = WsHost.bind(WsHostConfig.local("room-fo"))?
+        defer p_host.release()
+        let pch = std.sync.Channel.new<WsHostServer>(1u64)
+        defer drain_ws_srv(move pch)
+        send_ws_srv(pch, move p_srv)
+
+        let (s_srv, s_host) = WsHost.bind(WsHostConfig.local("room-fo-stby"))?
+        defer s_host.release()
+        let sch = std.sync.Channel.new<WsHostServer>(1u64)
+        defer drain_ws_srv(move sch)
+        send_ws_srv(sch, move s_srv)
+
+        scope {
+            let pt = fork { match pch.try_recv() { .Ok(s) => s.serve(), .Err(_) => {} } }
+            defer { p_host.stop(); pt.join_ok() }
+            let st = fork { match sch.try_recv() { .Ok(s) => s.serve(), .Err(_) => {} } }
+            defer { s_host.stop(); st.join_ok() }
+
+            let empty_h: [HttpHeader; 0] = []
+            {
+                let ws_stby = WsClient.connect(p_host.ws_url, empty_h, 3000u64)?
+                defer ws_stby.close()
+
+                // Bad standby token rejected with 403
+                ws_stby.send_text("{\"type\":\"req\",\"id\":1,\"invitation\":\"wrong_token\",\"message\":{\"op\":\"standby.register\",\"url\":${json_str_lit(s_host.url)},\"wsUrl\":${json_str_lit(s_host.ws_url)}}}")?
+                let .Some(p_bad) = p_host.receive(2000u64) else { assert false; return }
+                p_host.respond(move p_bad.ticket, primary_rt.handle_request(p_bad.request, 100u64))
+                let .Some(r_bad) = ws_stby.recv_frame(2000u64)? else { assert false; return }
+                assert std.text.from_utf8_lossy(r_bad.payload.view_of()).contains("\"status\":403")
+
+                // Valid standby token registers successor on primary
+                ws_stby.send_text("{\"type\":\"req\",\"id\":2,\"invitation\":\"stby_secret_42\",\"message\":{\"op\":\"standby.register\",\"url\":${json_str_lit(s_host.url)},\"wsUrl\":${json_str_lit(s_host.ws_url)}}}")?
+                let .Some(p_ok) = p_host.receive(2000u64) else { assert false; return }
+                p_host.respond(move p_ok.ticket, primary_rt.handle_request(p_ok.request, 100u64))
+                let .Some(r_ok) = ws_stby.recv_frame(2000u64)? else { assert false; return }
+                assert std.text.from_utf8_lossy(r_ok.payload.view_of()).contains("\"registered\":true")
+                assert primary_rt.roster_json().contains(s_host.ws_url)
+            }
+
+            // Primary stops; Standby promotes with adopted_digest (never saw raw primary invitation!)
+            p_host.stop()
+            let s_room = build_soak_room(2u64, .Projected, Impairment.default(), 33u32)?
+            let adopted = Vec.new<(str, u64, u32, str)>()
+            adopted.push(("peer_0", 0u64, 1u32, adopted_dig))
+            let standby_rt = RoomHostRuntime.promote_from_standby("room-fo", move s_room, Lobby.new(false, .None, 4u64, 0u64), adopted.view_of())
+
+            // Returning player connects to standby with original primary invitation!
+            let ws_ret = WsClient.connect(s_host.ws_url, empty_h, 3000u64)?
+            defer ws_ret.close()
+            ws_ret.send_text("{\"type\":\"req\",\"id\":5,\"invitation\":${json_str_lit(orig_inv)},\"message\":{\"op\":\"sync\",\"binaryDelta\":true}}")?
+            let .Some(p_mig) = s_host.receive(2000u64) else { assert false; return }
+            s_host.respond(move p_mig.ticket, standby_rt.handle_request(p_mig.request, 105u64))
+            let .Some(r_mig) = ws_ret.recv_frame(2000u64)? else { assert false; return }
+            let mig_txt = std.text.from_utf8_lossy(r_mig.payload.view_of())
+            assert mig_txt.contains("\"status\":200") && mig_txt.contains("\"seat\":0")
+        }
+    }
+}
+
+/// Real OS loopback zero-trust `RelayServer` + `RelayClient` + peer `WsClient` end-to-end:
+/// `/healthz`, bad host token rejection, `host_open`/`host_ready`, `/r/<room>/transport.json`,
+/// peer ping/pong, RPC req/res, JSON push, `0xB1` binary push, and binary media roundtrip!
+test "live_loopback_zero_trust_relay_server_client_and_peer_roundtrip" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (r_srv, r_handle) = RelayServer.bind(RelayConfig.local(.Some("relay-tok-99")))?
+        defer r_handle.release()
+        let rch = std.sync.Channel.new<RelayServer>(1u64)
+        defer drain_relay_srv(move rch)
+        send_relay_srv(rch, move r_srv)
+
+        scope {
+            let rt_task = fork {
+                match rch.try_recv() {
+                    .Ok(s) => s.serve()
+                    .Err(_) => {}
+                }
+            }
+            defer { r_handle.stop(); rt_task.join_ok() }
+
+            let empty_h: [HttpHeader; 0] = []
+            // 1. GET /healthz returns 200
+            let hz = http_call("127.0.0.1", r_handle.port, "GET", "/healthz", empty_h, b"", 2000u64)?
+            assert hz.status == 200u16 && hz.body_text().contains("\"ok\":true")
+
+            // 2. Bad relay token MUST fail host_open
+            let bad_rejected = match try RelayClient.connect(r_handle.host_ws_url, .Some("wrong-tok"), 60u32, false, false) {
+                .Ok(bad_rc) => { bad_rc.close(); false }
+                .Err(_) => true
+            }
+            assert bad_rejected
+
+            // 3. Valid RelayClient opens a room tunnel
+            let host_rc = RelayClient.connect(r_handle.host_ws_url, .Some("relay-tok-99"), 120u32, true, true)?
+            defer host_rc.close()
+            assert !host_rc.room_id.is_empty() && host_rc.ws_url.contains("/r/${host_rc.room_id}/ws")
+
+            // Verify transport.json served by relay for the active room
+            let tj = http_call("127.0.0.1", r_handle.port, "GET", "/r/${host_rc.room_id}/transport.json", empty_h, b"", 2000u64)?
+            assert tj.status == 200u16 && tj.body_text().contains("\"relay\":true")
+
+            // 4. Real peer connects to relay room WS URL
+            let peer = WsClient.connect(host_rc.ws_url, empty_h, 3000u64)?
+            defer peer.close()
+
+            // Peer sends JSON ping + RPC req; RelayClient answers ping internally and yields req!
+            peer.send_text("{\"type\":\"ping\",\"t\":777}")?
+            peer.send_text("{\"type\":\"req\",\"id\":4,\"invitation\":\"peer_relay_1\",\"message\":{\"op\":\"sync\"}}")?
+            let .Some(pend1) = host_rc.receive(2000u64)? else { assert false; return }
+            host_rc.respond(move pend1.ticket, HostReply.json(200u16, "{\"relayed\":true}"))?
+
+            // Peer receives pong + res (cid stripped transparently by relay!)
+            let .Some(f_pong) = peer.recv_frame(2000u64)? else { assert false; return }
+            let pong_s = std.text.from_utf8_lossy(f_pong.payload.view_of())
+            assert pong_s.contains("\"type\":\"pong\"") && pong_s.contains("777") && !pong_s.contains("\"cid\"")
+            let .Some(f_res) = peer.recv_frame(2000u64)? else { assert false; return }
+            let res_s = std.text.from_utf8_lossy(f_res.payload.view_of())
+            assert res_s.contains("\"type\":\"res\"") && res_s.contains("\"relayed\":true") && !res_s.contains("\"cid\"")
+
+            // 5. Host pushes JSON + 0xB1 binary delta through zero-trust relay!
+            assert host_rc.push("peer_relay_1", HostReply.json(200u16, "{\"tick\":12}"))?
+            let .Some(f_push) = peer.recv_frame(2000u64)? else { assert false; return }
+            assert std.text.from_utf8_lossy(f_push.payload.view_of()).contains("\"tick\":12")
+
+            let d_bin = Vec.new<u8>(); push_bytes(mut d_bin, b"\xB1\x01\x02\x03delta-bytes")
+            assert host_rc.push("peer_relay_1", HostReply.binary(move d_bin))?
+            let .Some(f_bin) = peer.recv_frame(2000u64)? else { assert false; return }
+            assert f_bin.opcode == .Binary && bytes_eq(f_bin.payload.view_of(), b"\xB1\x01\x02\x03delta-bytes")
+
+            // 6. Binary media request/reply through relay!
+            peer.send_text("{\"type\":\"media\",\"id\":11,\"invitation\":\"peer_relay_1\",\"path\":\"media/tex.bin\"}")?
+            let .Some(pend2) = host_rc.receive(2000u64)? else { assert false; return }
+            let tb = Vec.new<u8>(); push_bytes(mut tb, b"PNGDATA")
+            host_rc.respond(move pend2.ticket, HostReply { status: 200u16, content_type: "image/png", body: move tb })?
+            let .Some(f_med) = peer.recv_frame(2000u64)? else { assert false; return }
+            assert f_med.opcode == .Binary
+            let .Some(dec_m) = decode_binary_media(f_med.payload.view_of()) else { assert false; return }
+            assert dec_m.req_id == 11u32 && dec_m.status == 200u16 && dec_m.mime == "image/png" && bytes_eq(dec_m.body.view_of(), b"PNGDATA")
+            assert r_handle.forwarded_frames() >= 4u64
+        }
+    }
+}
+
+/// Real OS loopback `tcp-json` JSON-lines server + real OS UDP `0xD1` fragmented datagram exchange!
+test "live_loopback_tcp_json_lines_and_os_udp_0xd1_datagram_exchange" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // 1. Live TCP JSON-lines roundtrip
+        let (jl_srv, jl_h) = JsonLinesServer.bind()?
+        defer jl_h.release()
+        let jch = std.sync.Channel.new<JsonLinesServer>(1u64)
+        defer drain_jl_srv(move jch)
+        send_jl_srv(jch, move jl_srv)
+        let cli_ch = std.sync.Channel.new<str>(1u64)
+        defer { let _ = std.sync.Channel.into_vec(move cli_ch) }
+        scope {
+            let st = fork { match jch.try_recv() { .Ok(s) => s.serve(), .Err(_) => {} } }
+            defer { jl_h.stop(); st.join_ok() }
+            let port = jl_h.port
+            let ct = fork {
+                let r = try json_lines_call("127.0.0.1", port, "inv_jl", "{\"op\":\"ping\"}", 3000u64)
+                match r {
+                    .Ok(line) => { let _ = cli_ch.try_send(move line) }
+                    .Err(e) => { let _ = cli_ch.try_send("ERR:${e.message}") }
+                }
+            }
+            defer ct.join_ok()
+            let .Some((tid, req)) = jl_h.receive(2000u64) else { assert false; return }
+            match req {
+                .Message { invitation, .. } => assert invitation == "inv_jl"
+                _ => assert false
+            }
+            jl_h.respond(tid, HostReply.json(200u16, "{\"ok\":true,\"proto\":\"tcp-json\"}"))
+            let resp_line = ""
+            for _ in 0u32..500u32 {
+                if cli_ch.try_recv() is .Ok(s) { resp_line = move s; break }
+                std.sys.Clock.sleep(std.time.millis(1i64))
+            }
+            assert resp_line.contains("\"status\":200") && resp_line.contains("\"tcp-json\"")
+        }
+
+        // 2. Live OS UDP 0xD1 multi-fragment (3317B -> 4 packets) loopback exchange & reassembly
+        let peer_a = OsUdpDatagramPeer.bind(std.sys.SocketAddr.localhost(0u16), 0u32)?
+        defer peer_a.close()
+        let peer_b = OsUdpDatagramPeer.bind(std.sys.SocketAddr.localhost(0u16), 0u32)?
+        defer peer_b.close()
+        let payload = Vec.with_capacity<u8>(3317u64)
+        for i in 0u64..3317u64 { payload.push(((i * 31u64) % 251u64).to_u8()) }
+        assert peer_a.send_frame(std.sys.SocketAddr.localhost(peer_b.local_port), payload.view_of())
+        assert peer_a.stats.transmissions == 4u64
+        let reassembled: Option<Vec<u8>> = .None
+        for _ in 0u32..500u32 {
+            if peer_b.try_recv_frame() is .Some((_, frame)) {
+                reassembled = .Some(move frame)
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(1i64))
+        }
+        let .Some(got_udp) = move reassembled else { assert false; return }
+        assert bytes_eq(got_udp.view_of(), payload.view_of())
+    }
+}
+
+/// 1:1 port of `origin/main:plugins/network/src/mesh/integration_tests.rs:412`:
+/// real loopback TCP `"PM\x01"` server-to-server mesh handshake (bad token rejected, valid token
+/// `Hello`/`Welcome`), 2-step `HandoffOffer`/`HandoffAck` authority transfer across shards,
+/// and `SlabFrame` streaming into `MeshProxy` with invariant wire NetID + stale-epoch guard!
+test "end_to_end_loopback_tcp_mesh_handoff_and_proxy_stream" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = MeshTcpListener.bind("127.0.0.1:0", "mesh-secret-token", 1u64, 64.0f32, 2u64)?
+        let mesh_port = listener.port
+        let lch = std.sync.Channel.new<MeshTcpListener>(1u64)
+        defer { for rem in move std.sync.Channel.into_vec(move lch) { rem.close() } }
+        match lch.try_send(move listener) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => item.close()
+            .Err(.Closed { item }) => item.close()
+        }
+        let res_ch = std.sync.Channel.new<str>(1u64)
+        defer { let _ = std.sync.Channel.into_vec(move res_ch) }
+        let mesh_addr = "127.0.0.1:${mesh_port}"
+
+        scope {
+            let shard1_task = fork { run_shard1_tcp_server(lch, res_ch) }
+            defer shard1_task.join_ok()
+
+            // (a) Rogue client with wrong token MUST be rejected over TCP
+            let bad_rejected = match try MeshTcpConnection.connect(mesh_addr, "rogue", .None, "wrong-token", 2000u64) {
+                .Ok((bad_c, _)) => { bad_c.close(); false }
+                .Err(_) => true
+            }
+            assert bad_rejected
+
+            // (b) Authorized Shard 0 connects over TCP, streams initial SlabFrame to proxy, hands off entity to Shard 1!
+            let (s0_conn, welcome) = MeshTcpConnection.connect(mesh_addr, "shard-0", .Some(0u16), "mesh-secret-token", 3000u64)?
+            defer s0_conn.close()
+            assert welcome.contains("\"type\":\"welcome\"") && welcome.contains("\"version\":1")
+
+            let shard0 = MeshShardNode.new(0u16, CellBounds { min: [0i32, 0i32, 0i32], max: [0i32, 0i32, 0i32] }, 64.0f32)
+            shard0.tick = 5u32
+            let gid = shard0.spawn_owned("ranger", [63.0f32, 0.0f32, 0.0f32], .Some(0u8))
+            let proxy = MeshProxy.new()
+            let slab0_before = shard0.emit_slab_frame(1u64)
+            proxy.ingest_slab(slab0_before)
+            let .Some(wire_before) = proxy.wire_id_of(gid) else { assert false; return }
+            assert wire_before > 0u32
+
+            let .Some((hid, moved_ent, seat_opt)) = shard0.begin_handoff(gid, 1u16) else { assert false; return }
+            s0_conn.send_json(
+                mesh_handoff_offer_json(
+                    hid, 0u16, 1u16, 5u32,
+                    moved_ent.global_id.origin_shard, moved_ent.global_id.local_id,
+                    moved_ent.id, moved_ent.authority_epoch, seat_opt,
+                    [63.0f32, 0.0f32, 0.0f32], 1u32,
+                ),
+                2000u64,
+            )?
+            let .Some(ack_txt) = s0_conn.recv_json(2000u64)? else { assert false; return }
+            let ack_v = std.json.Value.parse(ack_txt) catch { _ => { assert false; return } }
+            assert json_str_field(ack_v, "type") == .Some("handoffAck")
+            let ack_ep = json_u32_field(ack_v, "newEpoch").unwrap_or(0u32)
+            assert ack_ep == 2u32
+            shard0.complete_handoff(gid, 1u16, ack_ep)
+
+            // Receive Shard 1's live SlabFrame over loopback TCP and ingest into MeshProxy!
+            let .Some(slab1_txt) = s0_conn.recv_json(2000u64)? else { assert false; return }
+            let slab1_v = std.json.Value.parse(slab1_txt) catch { _ => { assert false; return } }
+            let slab1 = parse_mesh_slab_frame(slab1_v)?
+            proxy.ingest_slab(slab1)
+            assert proxy.wire_id_of(gid) == .Some(wire_before) // invariant wire NetID across TCP handoff!
+            let .Some(merged) = proxy.get_merged(gid) else { assert false; return }
+            assert merged.owner_shard == 1u16 && merged.authority_epoch == 2u32 && merged.pos[0u64] == 65000i32
+        }
+        let s1_out = match res_ch.try_recv() { .Ok(s) => move s, .Err(_) => "" }
+        assert s1_out == "OK:2"
+    }
+}
+
+// ============================================================================
+// 17. Full 1:1 `tests/e2e/network-projected.mjs` Parity Suite
+// ============================================================================
+
+priv fn find_id_pos(ids: [str], target: str) -> Option<u64> {
+    for i in 0u64..ids.len() {
+        if ids[i] == target { return .Some(i) }
+    }
+    .None
+}
+
+priv fn extract_entity_ids_from_json(body: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    if body is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] == "entities" {
+                if values[i] is .List { items } {
+                    for j in 0u64..items.len() {
+                        if json_str_field(items[j], "id") is .Some(id) {
+                            out.push(move id)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 1:1 parity test for `tests/e2e/network-projected.mjs` Scenarios 1 & 2:
+/// - `ctx.lean = true` top-level `opened.handshake.mode === "projected"` (NO `details` wrapper!)
+/// - Default `network.open` mode is `"lockstep"` (no `mode` field in handshake)
+/// - Scene & `game.play.network` loading (`Driver.visibility`, `Driver.data`, `parent`, `stateVisibility`)
+/// - Strict wire-level redaction (Alice vs Bob) & parent-before-child ordering (`turretBase < turretBarrel < turretTip`)
+/// - `0xB1` binary pushes with name bindings (`clear_binary_baseline`), real projected digest, smaller than JSON fallback
+/// - `HotPatch.compute_digest()` exact JS-parity SHA-256 + `delayTicks` validation + rollback + broadcast + application!
+test "e2e_network_projected_handshake_redaction_hierarchy_0xb1_and_hotpatch" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ap = NetworkAuthorPlugin {}
+        let store = TestAuthorStore.new()
+
+        // Seed exact project records matching `tests/e2e/network-projected.mjs::projectedProjectOps()`
+        let _ = store.records.insert("game.json", "{\"name\":\"Projected Test Arena\",\"rules\":\"game\",\"scene\":\"main\",\"play\":{\"state\":{\"tick\":0,\"publicScore\":0,\"serverOnly\":{\"secret\":\"top-secret-42\"}},\"network\":{\"relevancy\":{\"cellSize\":16,\"radius\":40,\"dormancyTicks\":3,\"byteBudget\":4096},\"stateVisibility\":{\"serverOnly\":\"serverOnly\"}}}}")
+        let _ = store.records.insert("scenes/main.scene.json", "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"cam\",\"components\":{\"Transform\":{\"translation\":[0,8,12]},\"Camera\":{\"target\":[0,0.8,0],\"fov\":50}}},{\"id\":\"p0\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Driver\":{\"visibility\":\"all\"}}},{\"id\":\"p1\",\"components\":{\"Transform\":{\"translation\":[1,0,0]},\"Driver\":{\"visibility\":\"all\"}}},{\"id\":\"p0Hand\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Driver\":{\"visibility\":\"owner\",\"data\":{\"cards\":\"royal-flush\"}}}},{\"id\":\"p1Hand\",\"components\":{\"Transform\":{\"translation\":[1,0,0]},\"Driver\":{\"visibility\":\"owner\",\"data\":{\"cards\":\"pair-of-twos\"}}}},{\"id\":\"blueIntel\",\"components\":{\"Transform\":{\"translation\":[2,0,0]},\"Driver\":{\"visibility\":\"team\",\"data\":{\"plan\":\"flank-left\"}}}},{\"id\":\"serverVault\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Driver\":{\"visibility\":\"serverOnly\",\"data\":{\"secret\":\"top-secret-42\"}}}},{\"id\":\"farActor\",\"components\":{\"Transform\":{\"translation\":[200,0,0]},\"Driver\":{\"visibility\":\"all\"}}},{\"id\":\"turretBase\",\"components\":{\"Transform\":{\"translation\":[0,0,-4]},\"Driver\":{\"visibility\":\"all\"}}},{\"id\":\"turretBarrel\",\"parent\":\"turretBase\",\"components\":{\"Transform\":{\"translation\":[0,1,0]},\"Driver\":{\"visibility\":\"all\"}}},{\"id\":\"turretTip\",\"parent\":\"turretBarrel\",\"components\":{\"Transform\":{\"translation\":[0,0,-1]},\"Driver\":{\"visibility\":\"all\"}}}]}")
+        let _ = store.files.insert(".engine/builds/build-proj-1/manifest.json", "{\"build\":\"build-proj-1\",\"schema\":1}")
+
+        // 1. Default `network.open` (no `mode`) MUST default to `"lockstep"` and expose top-level `handshake`!
+        let r_lock = must_author_cmd(mut store, ap, "network.open", "{\"build\":\"build-proj-1\",\"seats\":[{\"axes\":[\"moveX\"],\"entities\":[\"p0\"]}]}")
+        assert !r_lock.contains("\"details\":")
+        let lock_v = std.json.Value.parse(r_lock) catch { _ => { assert false; return } }
+        assert json_str_field(lock_v, "mode") == .Some("lockstep")
+        assert json_str_field(lock_v, "diagnostics") == .Some("all")
+        let lock_hs_raw = json_raw_field(lock_v, "handshake").unwrap_or("{}")
+        assert !lock_hs_raw.contains("\"mode\":")
+
+        // 2. Projected `network.open` MUST expose top-level `opened.handshake.mode == "projected"`!
+        let r_open = must_author_cmd(mut store, ap, "network.open", "{\"build\":\"build-proj-1\",\"mode\":\"projected\",\"diagnostics\":\"off\",\"snapshotTicks\":1,\"relevancy\":{\"cellSize\":16,\"radius\":40,\"dormancyTicks\":3,\"byteBudget\":4096},\"seats\":[{\"axes\":[\"moveX\"],\"entities\":[\"p0\",\"p0Hand\",\"blueIntel\"],\"team\":\"blue\"},{\"axes\":[\"moveY\"],\"entities\":[\"p1\",\"p1Hand\"],\"team\":\"red\"}]}")
+        assert !r_open.contains("\"details\":")
+        let open_v = std.json.Value.parse(r_open) catch { _ => { assert false; return } }
+        let net_id = json_str_field(open_v, "network").unwrap_or("")
+        assert !net_id.is_empty()
+        let hs_raw = json_raw_field(open_v, "handshake").unwrap_or("{}")
+        let hs_v = std.json.Value.parse(hs_raw) catch { _ => { assert false; return } }
+        assert json_str_field(hs_v, "mode") == .Some("projected")
+        assert json_str_field(hs_v, "protocol") == .Some(PROTOCOL)
+        assert json_str_field(hs_v, "build") == .Some("build-proj-1")
+        assert json_str_field(open_v, "diagnostics") == .Some("off")
+        assert json_str_field(open_v, "revision") is .Some(_)
+
+        // Lockstep handshake MUST be rejected when joining projected room!
+        assert run_author_cmd(mut store, ap, "network.join", "{\"network\":${json_str_lit(net_id)},\"client\":\"eve\",\"seat\":0,\"handshake\":${lock_hs_raw}}") is .Err(_)
+
+        // Join Alice (seat 0, team blue) & Bob (seat 1, team red)
+        let r_ja = must_author_cmd(mut store, ap, "network.join", "{\"network\":${json_str_lit(net_id)},\"client\":\"alice\",\"seat\":0,\"handshake\":${hs_raw}}")
+        let r_jb = must_author_cmd(mut store, ap, "network.join", "{\"network\":${json_str_lit(net_id)},\"client\":\"bob\",\"seat\":1,\"handshake\":${hs_raw}}")
+        assert !r_ja.contains("\"details\":") && !r_jb.contains("\"details\":")
+        assert r_ja.contains("\"handshake\":") && r_jb.contains("\"seat\":1")
+
+        // Listen with datagram + standby -> verify top-level invitations & 32-byte base64 cert hash!
+        let r_lst = must_author_cmd(mut store, ap, "network.listen", "{\"network\":${json_str_lit(net_id)},\"clients\":[\"alice\",\"bob\"],\"transport\":\"ws\",\"bind\":\"127.0.0.1:0\",\"datagram\":true,\"standby\":true,\"ttlSeconds\":120}")
+        assert !r_lst.contains("\"details\":")
+        let lst_v = std.json.Value.parse(r_lst) catch { _ => { assert false; return } }
+        let dg_raw = json_raw_field(lst_v, "datagram").unwrap_or("{}")
+        let dg_v = std.json.Value.parse(dg_raw) catch { _ => { assert false; return } }
+        assert (try validate_datagram_metadata_json(dg_v)).is_ok()
+
+        // 3. Hydrate live `RoomHostRuntime` from the persisted `RoomDoc` and run real WS loopback!
+        let .Some(doc_raw) = store.records.get_view(room_record_path(net_id)) else { assert false; return }
+        let persisted = room_doc_from_json(doc_raw.to_owned())?
+        let rt = RoomHostRuntime.new(net_id, move persisted.room, Lobby.new(false, .None, 4u64, 0u64), .Some("stby_proj_tok_1"))
+        let .Some(inv_a) = rt.invitation_of("alice") else { assert false; return }
+        let .Some(inv_b) = rt.invitation_of("bob") else { assert false; return }
+
+        let wcfg = WsHostConfig.local(net_id)
+        wcfg.enable_udp_datagrams = true
+        let (srv, host) = WsHost.bind(wcfg)?
+        defer host.release()
+        let .Some(host_dg_j) = host.datagram_info_json else { assert false; return }
+        let host_dg_v = std.json.Value.parse(host_dg_j) catch { _ => { assert false; return } }
+        assert (try validate_datagram_metadata_json(host_dg_v)).is_ok()
+
+        let srv_ch = std.sync.Channel.new<WsHostServer>(1u64)
+        defer drain_ws_srv(move srv_ch)
+        send_ws_srv(srv_ch, move srv)
+
+        scope {
+            let server_task = fork { match srv_ch.try_recv() { .Ok(s) => s.serve(), .Err(_) => {} } }
+            defer { host.stop(); server_task.join_ok() }
+
+            let empty_h: [HttpHeader; 0] = []
+            let ws_a = WsClient.connect(host.ws_url, empty_h, 3000u64)?
+            defer ws_a.close()
+            let ws_b = WsClient.connect(host.ws_url, empty_h, 3000u64)?
+            defer ws_b.close()
+
+            // Alice syncs with binaryDelta:true; Bob stays on JSON fallback
+            ws_a.send_text("{\"type\":\"req\",\"id\":1,\"invitation\":${json_str_lit(inv_a)},\"message\":{\"op\":\"sync\",\"handshake\":${hs_raw},\"binaryDelta\":true}}")?
+            let .Some(pa) = host.receive(2000u64) else { assert false; return }
+            host.respond(move pa.ticket, rt.handle_request(pa.request, 100u64))
+            let .Some(ra) = ws_a.recv_frame(2000u64)? else { assert false; return }
+            let wire_a = std.text.from_utf8_lossy(ra.payload.view_of())
+
+            ws_b.send_text("{\"type\":\"req\",\"id\":1,\"invitation\":${json_str_lit(inv_b)},\"message\":{\"op\":\"sync\",\"handshake\":${hs_raw}}}")?
+            let .Some(pb) = host.receive(2000u64) else { assert false; return }
+            host.respond(move pb.ticket, rt.handle_request(pb.request, 100u64))
+            let .Some(rb) = ws_b.recv_frame(2000u64)? else { assert false; return }
+            let wire_b = std.text.from_utf8_lossy(rb.payload.view_of())
+
+            // Exact wire-level redaction assertions from `tests/e2e/network-projected.mjs:244-254`!
+            assert !wire_a.contains("serverVault") && !wire_a.contains("top-secret-42") && !wire_a.contains("serverOnly")
+            assert !wire_a.contains("p1Hand") && !wire_a.contains("pair-of-twos")
+            assert !wire_a.contains("farActor")
+            assert wire_a.contains("p0Hand") && wire_a.contains("royal-flush")
+            assert wire_a.contains("blueIntel") && wire_a.contains("flank-left")
+            assert wire_a.contains("publicScore")
+
+            assert !wire_b.contains("serverVault") && !wire_b.contains("top-secret-42") && !wire_b.contains("serverOnly")
+            assert !wire_b.contains("p0Hand") && !wire_b.contains("royal-flush") && !wire_b.contains("blueIntel")
+            assert !wire_b.contains("farActor")
+            assert wire_b.contains("p1Hand") && wire_b.contains("pair-of-twos")
+            assert wire_b.contains("publicScore")
+
+            // Parent-before-child ordering in JSON baseline (`turretBase < turretBarrel < turretTip`)!
+            let env_a = std.json.Value.parse(wire_a) catch { _ => { assert false; return } }
+            let body_a = std.json.Value.parse(json_raw_field(env_a, "body").unwrap_or("{}")) catch { _ => { assert false; return } }
+            let ids_a = extract_entity_ids_from_json(body_a)
+            let .Some(i_base) = find_id_pos(ids_a.view_of(), "turretBase") else { assert false; return }
+            let .Some(i_bar) = find_id_pos(ids_a.view_of(), "turretBarrel") else { assert false; return }
+            let .Some(i_tip) = find_id_pos(ids_a.view_of(), "turretTip") else { assert false; return }
+            assert i_base < i_bar && i_bar < i_tip
+
+            // Alice moves `p0`; step & push -> verify 0xB1 binary frame carries `names`, non-empty digest, and redaction!
+            ws_a.send_text("{\"type\":\"req\",\"id\":2,\"invitation\":${json_str_lit(inv_a)},\"message\":{\"op\":\"input\",\"tick\":1,\"input\":{\"moveX\":1.0}}}")?
+            let .Some(pi) = host.receive(2000u64) else { assert false; return }
+            host.respond(move pi.ticket, rt.handle_request(pi.request, 100u64))
+            let _ = ws_a.recv_frame(2000u64)?
+
+            let stepped = rt.advance_and_push(host, 6u32)?
+            assert stepped == 6u32
+
+            let .Some(bin_fr) = ws_a.recv_frame(2000u64)? else { assert false; return }
+            assert bin_fr.opcode == .Binary
+            let dec_b = decode_delta(bin_fr.payload.view_of())?
+            assert dec_b.to_tick == 6u32 && (dec_b.flags & FLAG_PROJECTED) != 0u8
+            assert dec_b.digest.len() == 64u64
+            assert !dec_b.names.is_empty()
+            // Ensure redacted names never appear in Alice's binary name table!
+            let saw_p0 = false
+            for ni in 0u64..dec_b.names.len() {
+                let nm = dec_b.names[ni].name
+                assert nm != "serverVault" && nm != "p1Hand" && nm != "farActor"
+                if nm == "p0" { saw_p0 = true }
+            }
+            assert saw_p0
+
+            let .Some(json_fr) = ws_b.recv_frame(2000u64)? else { assert false; return }
+            assert json_fr.opcode == .Text
+            let j_txt = std.text.from_utf8_lossy(json_fr.payload.view_of())
+            assert j_txt.contains("\"to\":6") && !j_txt.contains("serverVault") && !j_txt.contains("p0Hand") && !j_txt.contains("farActor")
+
+            // Step 1 more tick: incremental binary delta is much smaller than equivalent JSON push!
+            let _ = rt.advance_and_push(host, 1u32)?
+            let .Some(bin_inc) = ws_a.recv_frame(2000u64)? else { assert false; return }
+            let .Some(json_inc) = ws_b.recv_frame(2000u64)? else { assert false; return }
+            assert bin_inc.opcode == .Binary && json_inc.opcode == .Text
+            assert bin_inc.payload.len() < json_inc.payload.len()
+
+            // Schedule & rollback live hotpatches on `rt` and verify WS broadcasts (`kind: "hotpatch"` + `"hotpatch_rollback"`)!
+            let tun = pe_codec.SortedMap.new<str>(); let _ = tun.insert("scoreMult", "2")
+            let tab = pe_codec.SortedMap.new<str>(); let _ = tab.insert("rewards", "{\"bonus\":25}")
+            let hp_bal = HotPatch {
+                patch_id: "balance", version: 1u32, apply_tick: 12u32, speed_scale: .None, drag: .None
+                script_sha256: .None, description: .None, tuning: move tun, tables: move tab, digest: ""
+            }
+            let expected_canonical = "{\"applyTick\":12,\"patchId\":\"balance\",\"scriptSha256\":null,\"tables\":{\"rewards\":{\"bonus\":25}},\"tuning\":{\"scoreMult\":2},\"version\":1}"
+            let expected_js_sha = pe_codec.sha256_str(expected_canonical)
+            assert hp_bal.compute_digest() == expected_js_sha
+            rt.room.hotpatches.schedule(rt.room.tick(), move hp_bal)?
+            let hp_mis = HotPatch {
+                patch_id: "mistake", version: 2u32, apply_tick: 100u32, speed_scale: .None, drag: .None
+                script_sha256: .None, description: .None, tuning: pe_codec.SortedMap.new<str>(), tables: pe_codec.SortedMap.new<str>(), digest: ""
+            }
+            rt.room.hotpatches.schedule(rt.room.tick(), move hp_mis)?
+            assert rt.room.hotpatches.rollback_with_reason("mistake", "wrong table", rt.room.tick()) is .Some(_)
+            assert rt.push_hotpatch_broadcasts(host) >= 3u64
+            let .Some(hp_f1) = ws_b.recv_frame(2000u64)? else { assert false; return }
+            let .Some(hp_f2) = ws_b.recv_frame(2000u64)? else { assert false; return }
+            let .Some(hp_f3) = ws_b.recv_frame(2000u64)? else { assert false; return }
+            let hp_t1 = std.text.from_utf8_lossy(hp_f1.payload.view_of())
+            let hp_t2 = std.text.from_utf8_lossy(hp_f2.payload.view_of())
+            let hp_t3 = std.text.from_utf8_lossy(hp_f3.payload.view_of())
+            assert hp_t1.contains("\"kind\":\"hotpatch\"") && hp_t1.contains("\"patchId\":\"balance\"") && hp_t1.contains(expected_js_sha)
+            assert hp_t2.contains("\"patchId\":\"mistake\"")
+            assert hp_t3.contains("\"kind\":\"hotpatch_rollback\"") && hp_t3.contains("\"patchId\":\"mistake\"")
+        }
+
+        // 4. Authoring-layer hotpatch commands (`delayTicks` error, version auto-increment, inspect summary, close)!
+        let bad_hp = run_author_cmd(mut store, ap, "network.hotpatch", "{\"network\":${json_str_lit(net_id)},\"patch\":{\"patchId\":\"nodelay\",\"tuning\":{\"a\":1}}}")
+        match bad_hp {
+            .Err(.Refused { message, .. }) => assert message.contains("delayTicks")
+            _ => assert false
+        }
+        let r_hp1 = must_author_cmd(mut store, ap, "network.hotpatch", "{\"network\":${json_str_lit(net_id)},\"delayTicks\":5,\"patch\":{\"patchId\":\"balance\",\"tuning\":{\"scoreMult\":2},\"tables\":{\"rewards\":{\"bonus\":25}}}}")
+        assert !r_hp1.contains("\"details\":") && r_hp1.contains("\"version\":1") && r_hp1.contains("\"applyTick\":5")
+        let r_hp2 = must_author_cmd(mut store, ap, "network.hotpatch", "{\"network\":${json_str_lit(net_id)},\"delayTicks\":50,\"patch\":{\"patchId\":\"mistake\",\"tuning\":{\"scoreMult\":9}}}")
+        assert r_hp2.contains("\"version\":2")
+        let r_rb = must_author_cmd(mut store, ap, "network.hotpatch.rollback", "{\"network\":${json_str_lit(net_id)},\"patchId\":\"mistake\",\"reason\":\"wrong table\"}")
+        assert !r_rb.contains("\"details\":") && r_rb.contains("\"rolledBack\":true")
+        let _ = must_author_cmd(mut store, ap, "network.advance", "{\"network\":${json_str_lit(net_id)},\"ticks\":6,\"settle\":true}")
+        let r_ins = must_author_cmd(mut store, ap, "network.inspect", "{\"network\":${json_str_lit(net_id)}}")
+        assert r_ins.contains("\"mode\":\"projected\"") && r_ins.contains("\"diagnostics\":\"off\"") && r_ins.contains("\"replicas\":0")
+        assert r_ins.contains("\"patchId\":\"balance\"") && r_ins.contains("\"scheduled\":[]") && !r_ins.contains("mistake")
+        let r_cls = must_author_cmd(mut store, ap, "network.close", "{\"network\":${json_str_lit(net_id)}}")
+        assert !r_cls.contains("\"details\":") && r_cls.contains("\"closed\":true")
+    }
+}
+
+/// 1:1 parity test for `tests/e2e/network-projected.mjs` Scenarios 2 & 3:
+/// - `network.standby` with `takeoverSeconds: 2, datagram: true` + base64 32-byte cert hashes
+/// - Standby `op: "standby"` successor datagram validation (rejects invalid hex hash, accepts valid base64)
+/// - Roster advertises `successor.{wsUrl, datagram.{url, certificateHashes}}`
+/// - Multi-room `lobby_info` join-code isolation (`room-1` accepts `r1.joinCode`, rejects `r2.joinCode` with `/join code/i`)!
+test "e2e_network_standby_datagram_continuity_and_multiroom_lobby_isolation" {
+    let ap = NetworkAuthorPlugin {}
+    let store = TestAuthorStore.new()
+
+    // 1. Standby command accepts `takeoverSeconds: 2` and emits base64 32-byte `certificateHashes`
+    let r_stby = must_author_cmd(mut store, ap, "network.standby", "{\"host\":\"ws://127.0.0.1:9100/r1/ws\",\"token\":\"stby_abcdef1234567890\",\"transport\":\"ws\",\"bind\":\"127.0.0.1:0\",\"datagram\":true,\"takeoverSeconds\":2,\"ttlSeconds\":120}")
+    assert !r_stby.contains("\"details\":")
+    let stby_v = std.json.Value.parse(r_stby) catch { _ => { assert false; return } }
+    assert json_u32_field(stby_v, "takeoverSeconds") == .Some(2u32)
+    let stby_dg_raw = json_raw_field(stby_v, "datagram").unwrap_or("{}")
+    let stby_dg_v = std.json.Value.parse(stby_dg_raw) catch { _ => { assert false; return } }
+    let clean_dg = validate_datagram_metadata_json(stby_dg_v)?
+    assert clean_dg.contains("https://") && clean_dg.contains("certificateHashes")
+
+    // Invalid standby token without `stby_` prefix or out-of-range takeoverSeconds must be refused
+    assert run_author_cmd(mut store, ap, "network.standby", "{\"host\":\"ws://127.0.0.1:9100/r1/ws\",\"token\":\"bad_tok\",\"takeoverSeconds\":2}") is .Err(_)
+    assert run_author_cmd(mut store, ap, "network.standby", "{\"host\":\"ws://127.0.0.1:9100/r1/ws\",\"token\":\"stby_ok\",\"takeoverSeconds\":1}") is .Err(_)
+
+    // 2. Primary `RoomHostRuntime` validates standby datagram metadata & advertises it in `roster`
+    let room1 = build_soak_room(2u64, .Lockstep, Impairment.default(), 11u32)?
+    let rt1 = RoomHostRuntime.new("room-1", move room1, Lobby.new(true, .Some("AAAA-BBBB"), 4u64, 1u64), .Some("stby_tok_99"))
+    let room2 = build_soak_room(2u64, .Lockstep, Impairment.default(), 22u32)?
+    let rt2 = RoomHostRuntime.new("room-2", move room2, Lobby.new(true, .Some("CCCC-DDDD"), 4u64, 1u64), .None)
+
+    // Invalid hex certificateHash (not 32-byte base64) MUST be rejected with 400!
+    let bad_reg_b = Vec.new<u8>()
+    push_bytes(mut bad_reg_b, b"{\"op\":\"standby\",\"after\":0,\"url\":\"http://127.0.0.1:9200/s/\",\"wsUrl\":\"ws://127.0.0.1:9200/s/ws\",\"datagram\":{\"url\":\"https://127.0.0.1:9201/s/wt\",\"certificateHashes\":[\"0000000000000000000000000000000000000000000000000000000000000000\"]}}")
+    let rep_bad = rt1.handle_request(HostRequest.Message { invitation: "stby_tok_99", body: move bad_reg_b }, 100u64)
+    assert rep_bad.status == 400u16
+
+    // Valid base64 32-byte certificateHash MUST register and appear in `roster.successor.datagram`!
+    let good_h = cert_hash_base64("standby-cert-1")
+    let ok_reg_s = "{\"op\":\"standby\",\"after\":0,\"url\":\"http://127.0.0.1:9200/s/\",\"wsUrl\":\"ws://127.0.0.1:9200/s/ws\",\"datagram\":{\"url\":\"https://127.0.0.1:9201/s/wt\",\"certificateHashes\":[${json_str_lit(good_h)}],\"maxFrameBytes\":65536}}"
+    let ok_reg_b = Vec.new<u8>(); let ob: [u8] = ok_reg_s; push_bytes(mut ok_reg_b, ob)
+    let rep_ok = rt1.handle_request(HostRequest.Message { invitation: "stby_tok_99", body: move ok_reg_b }, 100u64)
+    assert rep_ok.status == 200u16
+    let roster_s = rt1.roster_json()
+    assert roster_s.contains("ws://127.0.0.1:9200/s/ws") && roster_s.contains("https://127.0.0.1:9201/s/wt") && roster_s.contains(good_h)
+
+    // 3. Multi-room lobby join-code isolation: room-1 accepts AAAA-BBBB and rejects CCCC-DDDD!
+    let li_ok_b = Vec.new<u8>(); push_bytes(mut li_ok_b, b"{\"op\":\"lobby_info\",\"code\":\"AAAA-BBBB\"}")
+    let li_ok = rt1.handle_request(HostRequest.Message { invitation: "", body: move li_ok_b }, 100u64)
+    assert li_ok.status == 200u16 && std.text.from_utf8_lossy(li_ok.body.view_of()).contains("\"network\":\"room-1\"")
+
+    let li_cross_b = Vec.new<u8>(); push_bytes(mut li_cross_b, b"{\"op\":\"lobby_info\",\"code\":\"CCCC-DDDD\"}")
+    let li_cross = rt1.handle_request(HostRequest.Message { invitation: "", body: move li_cross_b }, 100u64)
+    assert li_cross.status == 403u16 && std.text.from_utf8_lossy(li_cross.body.view_of()).contains("join code")
+
+    let li_r2_b = Vec.new<u8>(); push_bytes(mut li_r2_b, b"{\"op\":\"lobby_info\",\"code\":\"CCCC-DDDD\"}")
+    let li_r2 = rt2.handle_request(HostRequest.Message { invitation: "", body: move li_r2_b }, 100u64)
+    assert li_r2.status == 200u16 && std.text.from_utf8_lossy(li_r2.body.view_of()).contains("\"network\":\"room-2\"")
 }

@@ -1,0 +1,145 @@
+/// Raster coverage for a potential texture sheet, and a fresh unwrap for
+/// missing, overlapping, or out-of-bounds texture coordinates.
+namespace pe_modeler
+
+@derive(Copy)
+priv struct BakeTri {
+    first:[u64;2]
+    end:[u64;2]
+    points:[DVec2;3]
+    area:f64
+}
+
+priv fn bake_cross(a:DVec2,b:DVec2)->f64 {a.x*b.y-b.x*a.y}
+
+priv fn bake_uv_triangle(p:MeshPiece,t:[u32;3],edge:u64)->Option<BakeTri> {
+    if p.uvs.len()!=p.positions.len() {return .None}
+    let g=edge.to_f64()
+    let lo=[edge;2]
+    let hi=[0u64;2]
+    let points=[DVec2.ZERO;3]
+    for k in 0..3 {
+        let uv=p.uvs[t[k].to_u64()]
+        points[k]=DVec2.new(uv[0].to_f64()*g,uv[1].to_f64()*g)
+        for j in 0..2 {
+            let q=kernel.clamp(uv[j].to_f64()*g,0.0,g)
+            lo[j]=std.num.min(lo[j],std.f64.floor(q).to_u64())
+            hi[j]=std.num.max(hi[j],std.f64.ceil(q).to_u64())
+        }
+    }
+    let area=bake_cross(points[1]-points[0],points[2]-points[0])
+    if std.f64.abs(area)<1.0e-12 {return .None}
+    .Some(BakeTri{first:lo,end:hi,points,area})
+}
+
+priv fn bake_coverage(tri:BakeTri,point:DVec2)->DVec3 {
+    let origin=point-tri.points[0]
+    let v=bake_cross(origin,tri.points[2]-tri.points[0])/tri.area
+    let w=bake_cross(tri.points[1]-tri.points[0],origin)/tri.area
+    DVec3.new(1.0-v-w,v,w)
+}
+
+priv fn bake_room(set:MeshSet,worn:[u64])->bool {
+    let edge=256u64
+    let seen=Vec.filled<bool>(edge*edge,false)
+    let filled=0u64
+    let extra=0u64
+    for i in worn {
+        let p=set.pieces[i]
+        if p.uvs.len()!=p.positions.len() {return false}
+        for v in p.uvs {if v[0]<0.0f32 || v[1]<0.0f32 || v[0]>1.0f32 || v[1]>1.0f32 {return false}}
+        for t in p.triangles {
+            let .Some(tri)=bake_uv_triangle(p,t,edge) else {return false}
+            for y in tri.first[1]..tri.end[1] {
+                for x in tri.first[0]..tri.end[0] {
+                    let w=bake_coverage(tri,DVec2.new(x.to_f64()+0.5,y.to_f64()+0.5))
+                    if kernel.min_element(w)<=0.0 {continue}
+                    let j=y*edge+x
+                    if seen[j] {extra+=1} else {seen[j]=true;filled+=1}
+                }
+            }
+        }
+    }
+    filled*10>edge*edge && extra*50<filled
+}
+
+@derive(Copy,Eq,Hash)
+priv struct BakeSplit {
+    original:u32
+    u:u32
+    v:u32
+}
+
+/// Every attribute follows the source vertex across a new UV cut. The new
+/// tangent comes from the derivatives of the reparameterized triangles.
+priv fn bake_split(mut p:MeshPiece,corners:[[[f32;2];3]]) {
+    let found=Map.new<BakeSplit,u32>()
+    let old=Vec.new<u64>()
+    let uv=Vec.new<[f32;2]>()
+    for t in 0..p.triangles.len() {
+        for k in 0..3 {
+            let original=p.triangles[t][k]
+            let coord=corners[t][k]
+            let key=BakeSplit{original,u:coord[0].to_bits(),v:coord[1].to_bits()}
+            if found.get_cloned(key) is .Some(slot) {p.triangles[t][k]=slot}
+            else {
+                let index=old.len().to_u32()
+                found.insert(key,index)
+                old.push(original.to_u64())
+                uv.push(coord)
+                p.triangles[t][k]=index
+            }
+        }
+    }
+    p.positions=[p.positions[i] for i in old]
+    if !p.normals.is_empty() {p.normals=[p.normals[i] for i in old]}
+    if !p.colors.is_empty() {p.colors=[p.colors[i] for i in old]}
+    if !p.joints.is_empty() {p.joints=[p.joints[i] for i in old]}
+    if !p.weights.is_empty() {p.weights=[p.weights[i] for i in old]}
+    for k in 0..p.morphs.len() {
+        p.morphs[k].positions=[p.morphs[k].positions[i] for i in old]
+        p.morphs[k].normals=[p.morphs[k].normals[i] for i in old]
+    }
+    p.uvs=move uv
+    p.tangents=[]
+    let (vertices,_)=piece_draw(p)
+    p.tangents=[v.tangent for v in vertices]
+}
+
+priv fn bake_unwrap(mut set:MeshSet,worn:[u64],edge:u64) fails {pe_plugin.PluginError} {
+    let layouts=Vec.new<Vec<unwrap.Chart>>()
+    let pieces=Vec.new<unwrap.Piece>()
+    let size=if set.bounds() is .Some(b) {b.size().length()} else {1.0}
+    for i in worn {
+        let p=set.pieces[i]
+        let points=mesh_point_ids(p.positions)
+        let triangles:Vec<[u32;3]> = []
+        for t in p.triangles {triangles.push([points[t[0].to_u64()],points[t[1].to_u64()],points[t[2].to_u64()]])}
+        let shape=unwrap.Shape.new(p.positions.clone(),move triangles,Vec.filled<u32>(p.triangles.len(),0u32),[unwrap.SurfaceKind.Free])
+        let charts=unwrap.charts(shape,|_:u32|->bool {true},size*2.0)
+        for k in 0..charts.len() {
+            charts[k].settle(1.0)
+            pieces.push(unwrap.Piece.of(charts[k]))
+        }
+        layouts.push(move charts)
+    }
+    let .Some((_,places))=unwrap.pack(pieces,.Some(edge)) else {
+        fail pe_plugin.refused("bake_uvs","The surface does not fit on a texture of $edge texels.","{\"fix\":\"Use a larger texture or fewer separate pieces.\"}")
+    }
+    let j=0u64
+    for k in 0..worn.len() {
+        let i=worn[k]
+        let corners=Vec.filled<[[f32;2];3]>(set.pieces[i].triangles.len(),[[0.0f32;2];3])
+        for chart in layouts[k] {
+            for t in 0..chart.triangles.len() {
+                let at=chart.triangles[t].to_u64()
+                for v in 0..3 {
+                    let q=places[j].apply(chart.uv[t][v])/unwrap.GRID.to_f64()
+                    corners[at][v]=[q.x.to_f32(),(1.0-q.y).to_f32()]
+                }
+            }
+            j+=1
+        }
+        bake_split(mut set.pieces[i],corners)
+    }
+}

@@ -1,0 +1,113 @@
+/// A script writes its intent during a tick. All agents plan against one
+/// physical frame before any actor edits are applied or any bodies advance.
+namespace world
+
+pub fn Arcade.navigation_frame(game: Arcade) -> pe_walk.LevelFrame {
+    let .Some(active) = game.runtime.levels else { return pe_walk.LevelFrame.empty() }
+    let frame = pe_walk.LevelFrame { level: .Some(active.active_level.clone()), grid: .None }
+    if active.grid is .Some(g) {
+        let levels = pe_codec.SortedMap.with_capacity<[i32; 3]>(g.origins.len())
+        for i in 0u64..g.origins.len() {
+            let origin = g.origins[i]
+            let cell = origin.cell
+            let _ = levels.insert(origin.level.clone(), [cell.x, cell.y, cell.z])
+        }
+        frame.grid = .Some(pe_walk.LevelGrid { size: g.size, origins: move levels })
+    }
+    move frame
+}
+
+fn Arcade.carry_out_navigation<P: PluginSet>(mut a: Arcade, mut plugins: P, at: PluginTick) -> Result<(), str> {
+    if a.runtime.frozen("physics") { return .Ok(()) }
+    let needed = a.navigation is .Some(_)
+    if !needed {
+        for i in 0u64..a.wishes.changes.len() {
+            if a.wishes.changes[i].navigate_json is .Some(_) { needed = true; break }
+        }
+    }
+    if needed { PluginSet.follow_navigation(mut plugins, at, mut a)? }
+    .Ok(())
+}
+
+priv fn Arcade.navigation_goals(mut a: Arcade) -> Result<pe_codec.SortedMap<pe_walk.Goal>, str> {
+    let goals = pe_codec.SortedMap.new<pe_walk.Goal>()
+    for i in 0u64..a.wishes.changes.len() {
+        let .Some(raw) = a.wishes.changes[i].navigate_json.take() else { continue }
+        let id = a.sdk.actors[a.wishes.actors[i]].id
+        if a.runtime.frozen_actor(id) { continue }
+        let .Ok(want) = json_parse(raw) else { return .Err("actors.${id}.navigate: invalid JSON") }
+        if want.is_null() { continue }
+        let goal = match try pe_walk.Goal.from_value(want, pe_walk.DEFAULT_PROFILE, false) {
+            .Ok(g) => move g
+            .Err(e) => return .Err("actors.${id}.navigate: ${e.message}")
+        }
+        if goal.to_level is .Some(name) && goal.cell is .None && goal.exit is .None
+            && a.runtime.levels is .Some(lv) && lv.stream is .Some(_) && lv.grid is .Some(grid)
+            && grid.find_origin(name) is .None && stream_parse_cell(name) is .Some(at) && grid.exists(at) {
+            goal.to_level = .None
+            goal.cell = .Some(at.to_array())
+        }
+        let c = a.wishes.changes[i]
+        if c.translation is .Some(_) || c.velocity is .Some(_) || c.angular_velocity is .Some(_)
+            || c.enabled is .Some(_) || !c.actions.is_empty() || c.impulse is .Some(_)
+            || c.force is .Some(_) || c.torque is .Some(_) {
+            return .Err("actors.${id}: navigate conflicts with physical movement intents")
+        }
+        let _ = goals.insert(id.clone(), move goal)
+    }
+    .Ok(move goals)
+}
+
+priv fn Arcade.walk_on<O: PluginServices>(
+    mut a: Arcade, ground: pe_walk.NavMesh, at: PluginTick, services: O,
+    goals: pe_codec.SortedMap<pe_walk.Goal>,
+) -> Result<(), str> {
+    let frame = a.navigation_frame()
+    let .Some(agents) = a.navigation.take() else { return .Err("navigation state unavailable") }
+    let water: WalkWater<O> = WalkWater { services, water_y: at.water_y, supplied: PluginServices.has_water(services) }
+    let result = try agents.travel(ground, a.terrain, a.physics, at.tick, goals, frame, water)
+    a.navigation = .Some(move agents)
+    let steps = match result {
+        .Ok(moves) => move moves
+        .Err(e) => return .Err(e.message.clone())
+    }
+    for i in 0u64..a.wishes.actors.len() {
+        let id = a.sdk.actors[a.wishes.actors[i]].id
+        let .Some(m) = steps.get_view(id) else { continue }
+        let request = CharacterMove.default()
+        request.displacement = m.displacement
+        request.step_height = m.step_height
+        request.snap_distance = m.snap_distance
+        request.max_slope_degrees = m.max_slope_degrees
+        request.carry = m.carry
+        a.wishes.changes[i].actions.push(.MoveAndSlide { request })
+    }
+    .Ok(())
+}
+
+pub fn Arcade.follow_on<O: PluginServices>(
+    mut a: Arcade, ground: WalkGround, at: PluginTick, services: O,
+) -> Result<(), str> {
+    let goals = a.navigation_goals()?
+    if a.navigation is .None && goals.is_empty() { return .Ok(()) }
+    if ground.mesh() is .Some(mesh) { return a.walk_on(mesh, at, services, goals) }
+    if PluginServices.current_walk(services) is .Some(current) {
+        return a.walk_on(current.keeper.mesh(), at, services, goals)
+    }
+    if !goals.is_empty() { return .Err("navigate needs play.navigation") }
+    // A custom adapter can retain a mesh for its own walkers only.
+    if a.navigation is .Some(_) {
+        let agents = pe_walk.NavAgents.new()
+        agents.begin(at.tick)
+        a.navigation = .Some(move agents)
+    }
+    .Ok(())
+}
+
+pub fn Arcade.has_walkers(a: Arcade) -> bool {
+    a.navigation is .Some(nav) && !nav.followers.is_empty()
+}
+
+pub fn Run.lend_walk<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, mut borrowed: WalkGround) {
+    std.mem.swap(mut r.walk, mut borrowed)
+}

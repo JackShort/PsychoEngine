@@ -163,9 +163,12 @@ pub fn Stands.follow(
     let end = if all { STANDS_SIDE } else { s.row + STANDS_ROWS }
     s.row = end % STANDS_SIDE
 
+    let half = (STANDS_SIDE / 2u64).to_f32()
     let squares = Vec.filled<StandSquare>((end - first) * STANDS_SIDE, EMPTY_SQUARE)
     for i in 0u64..boxes.len() {
         let b = boxes[i]
+        // Reject boxes outside this strip before rounding to map coordinates.
+        if b.min[2u64] - middle_z + half >= end.to_f32() || b.max[2u64] - middle_z + half <= first.to_f32() { continue }
         let (z_lo, z_hi) = square_span(b.min[2u64], b.max[2u64], middle_z)
         let z0 = if z_lo > first { z_lo } else { first }
         let z1 = if z_hi < end { z_hi } else { end }
@@ -180,6 +183,68 @@ pub fn Stands.follow(
         }
     }
 
+    s.finish_strip(first, end, level, all, squares.view_of())
+}
+
+/// Follow `statics` followed by `raw` proxies directly without copying into a `StandBox` list.
+/// Rejects boxes outside the active Z-strip BEFORE inspecting opacity/motion history via `still`.
+pub fn Stands.follow_proxies(
+    mut s: Stands,
+    middle_x: f32,
+    middle_z: f32,
+    eye_y: f32,
+    statics: [art.BoxProxy],
+    raw: [art.BoxProxy],
+    whole: bool,
+    still: |u64, art.BoxProxy| -> bool,
+) -> Vec<StandUpload> {
+    let level = if s.known && std.f32.abs(eye_y - s.origin[1u64]) < 96.0f32 {
+        s.origin[1u64]
+    } else {
+        std.f32.round(eye_y / 64.0f32) * 64.0f32
+    }
+    let all = whole || !s.known || s.origin != [middle_x, level, middle_z]
+    s.origin = [middle_x, level, middle_z]
+    s.known = true
+    let first = if all { 0u64 } else { s.row }
+    let end = if all { STANDS_SIDE } else { s.row + STANDS_ROWS }
+    s.row = end % STANDS_SIDE
+
+    let half = (STANDS_SIDE / 2u64).to_f32()
+    let squares = Vec.filled<StandSquare>((end - first) * STANDS_SIDE, EMPTY_SQUARE)
+    let first_f = first.to_f32()
+    let end_f = end.to_f32()
+    let base_idx = statics.len()
+    for list in 0u64..2u64 {
+        let slice = if list == 0u64 { statics } else { raw }
+        let off = if list == 0u64 { 0u64 } else { base_idx }
+        for k in 0u64..slice.len() {
+            let b = slice[k]
+            // Reject boxes outside this strip before reading their history or
+            // rounding to map coordinates. The strip is usually only 8 m deep.
+            if b.min[2u64] - middle_z + half >= end_f || b.max[2u64] - middle_z + half <= first_f { continue }
+            // Rigs move, and leaves let the light through.
+            if !(b.albedo[0u64] >= 0.0f32 && b.albedo[1u64] >= 0.0f32) || !still(off + k, b) { continue }
+            let (z_lo, z_hi) = square_span(b.min[2u64], b.max[2u64], middle_z)
+            let z0 = if z_lo > first { z_lo } else { first }
+            let z1 = if z_hi < end { z_hi } else { end }
+            if z0 >= z1 { continue }
+            let (x0, x1) = square_span(b.min[0u64], b.max[0u64], middle_x)
+            let square = square_of(StandBox { min: [b.min[0u64], b.min[1u64], b.min[2u64]], max: [b.max[0u64], b.max[1u64], b.max[2u64]] }, level)
+            for z in z0..z1 {
+                for x in x0..x1 {
+                    let cell = (z - first) * STANDS_SIDE + x
+                    squares[cell] = joined(squares[cell], square)
+                }
+            }
+        }
+    }
+
+    s.finish_strip(first, end, level, all, squares.view_of())
+}
+
+@deterministic
+priv fn Stands.finish_strip(mut s: Stands, first: u64, end: u64, level: f32, all: bool, squares: [StandSquare]) -> Vec<StandUpload> {
     let fine = Vec.with_capacity<u32>(squares.len() * 2u64)
     for k in 0u64..squares.len() {
         let q = squares[k]

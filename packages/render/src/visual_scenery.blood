@@ -1,0 +1,189 @@
+/// Fixed GPU addresses for the joints of breakable scenery (`crates/render/src/visual_scenery.rs`,
+/// `ad4d2e515`). A large block can have hundreds of pieces. Once they lie still the shader can keep
+/// reading the same pair of matrices until the simulation changes them.
+///
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, Wasm32-clean).
+namespace pe_render
+
+/// One address per permanent broken part, never reassigned to another actor.
+@derive(Copy, Eq, Show)
+pub struct ScenerySlot {
+    pub at: u64
+    /// Some only if BOTH poses in the GPU buffer match this version.
+    pub still: Option<u64> = .None
+}
+
+/// The moving crowd grows from zero. Reserve the opposite end for fixed
+/// scenery. Guests and streamed cells follow the usual per-picture path.
+pub struct SceneryJoints {
+    start: Option<u64> = .None
+    writes: Vec<(u64, u64)>
+    data: Vec<JointRow>
+}
+
+pub fn SceneryJoints.new() -> SceneryJoints {
+    SceneryJoints { start: .None, writes: [], data: [] }
+}
+
+/// Reserves fixed tail slots for each broken part's joint count (0 skips reservation).
+/// Returns the per-part slots (parallel to `joint_counts`) or an error if capacity is exceeded.
+pub fn SceneryJoints.reserve(mut s: SceneryJoints, joint_counts: [u64], capacity: u64) -> Result<Vec<Option<ScenerySlot>>, str> {
+    let end = capacity
+    let slots = Vec.with_capacity<Option<ScenerySlot>>(joint_counts.len())
+    for i in 0u64..joint_counts.len() {
+        let count = joint_counts[i]
+        if count > 0u64 {
+            if count > end {
+                return .Err("broken parts exceed joint capacity")
+            }
+            end -= count
+            slots.push(.Some(ScenerySlot { at: end, still: .None }))
+        } else {
+            slots.push(.None)
+        }
+    }
+    s.start = .Some(end)
+    .Ok(move slots)
+}
+
+pub fn SceneryJoints.clear(mut s: SceneryJoints) {
+    s.writes.clear()
+    s.data.clear()
+}
+
+/// Stages a dirty upload for `slot` unless both current and previous GPU poses already match `version`.
+pub fn SceneryJoints.changed(
+    mut s: SceneryJoints,
+    mut slot: ScenerySlot,
+    version: u64,
+    pose: [pe_math.Mat4],
+    previous: [pe_math.Mat4],
+    reset: bool,
+) -> u64 {
+    let at = slot.at
+    // The first settled picture after a change needs another upload:
+    // the previous matrices may still contain motion. If the piece was
+    // culled during a change the old version also cannot be reused.
+    let still: Option<u64> = if reset { .Some(version) } else { .None }
+    if !(still is .None) && slot.still == still {
+        return at
+    }
+    slot.still = still
+    let old = if reset { pose } else { previous }
+    let count = pose.len()
+    s.writes.push((at, count))
+    for i in 0u64..count {
+        s.data.push(JointRow {
+            current: pose[i].to_cols_array()
+            previous: old[i].to_cols_array()
+        })
+    }
+    at
+}
+
+pub fn SceneryJoints.count(s: SceneryJoints) -> u64 { s.data.len() }
+
+pub fn SceneryJoints.upload_bytes(s: SceneryJoints) -> u64 {
+    s.data.len() * std.mem.size_of<JointRow>()
+}
+
+pub fn SceneryJoints.send(s: SceneryJoints, low: u64, write: |u64, [JointRow]| -> ()) {
+    if s.start is .Some(start) {
+        // Callers must never overlap the dynamic crowd prefix with reserved scenery tail slots.
+        if low > start { return }
+    }
+    let first = 0u64
+    for i in 0u64..s.writes.len() {
+        let (at, n) = s.writes[i]
+        write(at, s.data.view_of()[first..first + n])
+        first += n
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests (`crates/render/src/visual_scenery.rs` + `visual_tests.rs`, ad4d2e515)
+// ---------------------------------------------------------------------------
+
+test "two poses survive a cull a new break and a reset" {
+    let a = pe_math.Mat4.from_translation(pe_math.Vec3.unit_x())
+    let b = pe_math.Mat4.from_translation(pe_math.Vec3.unit_y())
+    let dirty = SceneryJoints.new()
+    let slot = ScenerySlot { at: 17u64, still: .None }
+    let gpu = [pe_math.Mat4.zero(), pe_math.Mat4.zero()]
+    let steps: [(u64, pe_math.Mat4, pe_math.Mat4, bool, u64); 10] = [
+        (1u64, a, b, true, 1u64),
+        (1u64, a, a, true, 0u64),
+        (3u64, b, a, false, 1u64),
+        (3u64, b, b, true, 1u64),
+        (3u64, b, b, true, 0u64),
+        (4u64, a, b, false, 1u64),
+        (5u64, b, a, false, 1u64),
+        (5u64, b, a, true, 1u64),
+        (5u64, b, b, true, 0u64),
+        (1u64, a, b, true, 1u64),
+    ]
+    for s in steps {
+        let (v, pose, prev, reset, uploads) = s
+        dirty.clear()
+        assert dirty.changed(mut slot, v, [pose], [prev], reset) == 17u64
+        assert dirty.count() == uploads
+        assert dirty.upload_bytes() == uploads * 128u64
+        dirty.send(12u64, |i: u64, rows: [JointRow]| {
+            assert i == 17u64
+            gpu = [pe_math.Mat4.from_cols_array(rows[0u64].current), pe_math.Mat4.from_cols_array(rows[0u64].previous)]
+        })
+        let expected_prev = if reset { pose } else { prev }
+        assert gpu[0u64] == pose && gpu[1u64] == expected_prev
+    }
+}
+
+test "reserved scenery slots match contiguous uploads and skip settled frames" {
+    let scenery = SceneryJoints.new()
+    let .Ok(slots) = scenery.reserve([0u64, 2u64], 11u64) else { assert false; return }
+    assert slots[0u64] is .None
+    let .Some(slot) = slots[1u64] else { assert false; return }
+    assert slot.at == 9u64
+    let zero_row = JointRow { current: [0.0f32; 16], previous: [0.0f32; 16] }
+    let gpu = Vec.filled<JointRow>(11u64, zero_row)
+    let p0 = pe_math.Mat4.identity()
+    let p1 = pe_math.Mat4.from_translation(pe_math.vec3(1.0f32, 0.0f32, 0.0f32))
+    let p2 = pe_math.Mat4.from_translation(pe_math.vec3(2.0f32, 0.0f32, 0.0f32))
+    let p3 = pe_math.Mat4.from_translation(pe_math.vec3(3.0f32, 0.0f32, 0.0f32))
+    let writes: Vec<u64> = []
+    // Whole, break v1 (reset), move v2, settle v2 (reset), rest v2 x3, move v3, whole again -> [0, 2, 2, 2, 0, 0, 0, 2, 0]
+    // Frame 0: whole (no broken upload)
+    scenery.clear()
+    writes.push(scenery.count())
+    // Frames 1..8: broken sequence matching `visual_tests.rs::a_breaking_model_shows_its_whole_or_its_pieces_and_never_both`
+    let frames: [(u64, [pe_math.Mat4; 2], [pe_math.Mat4; 2], bool); 7] = [
+        (1u64, [p1, p0], [p0, p0], true),
+        (2u64, [p2, p1], [p1, p0], false),
+        (2u64, [p2, p1], [p2, p1], true),
+        (2u64, [p2, p1], [p2, p1], true),
+        (2u64, [p2, p1], [p2, p1], true),
+        (2u64, [p2, p1], [p2, p1], true),
+        (3u64, [p3, p2], [p2, p1], false),
+    ]
+    for fr in frames {
+        let (v, pose, prev, reset) = fr
+        scenery.clear()
+        let at = scenery.changed(mut slot, v, pose, prev, reset)
+        assert at == 9u64
+        writes.push(scenery.count())
+        scenery.send(0u64, |dst: u64, rows: [JointRow]| {
+            assert dst == 9u64 && rows.len() == 2u64
+            gpu[dst] = rows[0u64]
+            gpu[dst + 1u64] = rows[1u64]
+        })
+        let expected_prev = if reset { pose } else { prev }
+        assert gpu[9u64] == JointRow { current: pose[0u64].to_cols_array(), previous: expected_prev[0u64].to_cols_array() }
+        assert gpu[10u64] == JointRow { current: pose[1u64].to_cols_array(), previous: expected_prev[1u64].to_cols_array() }
+    }
+    // Frame 8: whole again (no broken upload)
+    scenery.clear()
+    writes.push(scenery.count())
+    assert writes == [0u64, 2u64, 2u64, 2u64, 0u64, 0u64, 0u64, 2u64, 0u64]
+    // Overflow returns Err cleanly
+    let over = SceneryJoints.new()
+    assert over.reserve([5u64], 4u64) is .Err(_)
+}

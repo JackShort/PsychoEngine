@@ -66,7 +66,7 @@ priv fn Walker.first_of(
     k: Walker, w: Physics, x: QueryIndex, terrain: Terrain, shape: Shape, move built: Built, p: pe_math.DVec3, q: pe_math.DQuat, d: pe_math.DVec3,
     led: bool, besides: u64,
 ) -> Option<Found> {
-    let a = Asked.new(shape, move built, p, q, d)
+    let a = Asked.new_in(shape, move built, p, q, d, w.config.plane)
     a.layer = k.layer
     a.mask = k.mask
     a.ground = k.ground && besides != GROUND_PLACE
@@ -102,6 +102,7 @@ priv fn Walker.carried(
     let turn = end_turned.mul_quat(turned.conjugate()).normalize()
     let next = if k.request.carry_rotation { turn.mul_quat(facing).normalize() } else { facing }
     let delta = end.add(turn.mul_vec3(p.sub(at))).sub(p)
+    if w.config.plane is .Some(pl) { delta = pl.project(delta) }
     if delta.length_squared() < 1.0e-14 { return (p, next, .None) }
     let hit = k.first(w, x, terrain, p, next, delta, true, floor.place)
     (travel_to(p, delta, hit), next, hit)
@@ -217,7 +218,8 @@ priv fn Walker.plan(
     let remaining = requested
     let snap = k.request.snap_distance.to_f64() + 3.0 * SKIN
 
-    let floor = k.first(w, x, terrain, p, facing, start_up.neg().scale(snap), false, NO_PLACE)
+    let top_down = w.config.plane == .Some(.Xz)
+    let floor: Option<Found> = if top_down { .None } else { k.first(w, x, terrain, p, facing, start_up.neg().scale(snap), false, NO_PLACE) }
     let standing = false
     if floor is .Some(h) {
         standing = h.normal().dot(start_up) + 1.0e-6 >= k.floor_y
@@ -228,7 +230,9 @@ priv fn Walker.plan(
 
     if frame is .Some(fr) {
         let turn = fr.end_q.mul_quat(fr.q.conjugate()).normalize()
-        p = p.add(fr.end_p.add(turn.mul_vec3(p.sub(fr.p))).sub(p))
+        let fdelta = fr.end_p.add(turn.mul_vec3(p.sub(fr.p))).sub(p)
+        if w.config.plane is .Some(pl) { fdelta = pl.project(fdelta) }
+        p = p.add(fdelta)
         let next = turn.mul_quat(facing).normalize()
         if std.f64.abs(next.dot(facing)) < 1.0 - 1.0e-12 {
             facing = next
@@ -318,7 +322,7 @@ priv fn Walker.plan(
 
     let stepped = step is .Some(_)
     let ground = step
-    if !stepped && requested.dot(k.up) <= 0.0 {
+    if !top_down && !stepped && requested.dot(k.up) <= 0.0 {
         let depth = if may_snap { snap } else { 3.0 * SKIN }
         let down = k.up.neg().scale(depth)
         if k.first(w, x, terrain, p, facing, down, true, NO_PLACE) is .Some(h) {
@@ -335,7 +339,7 @@ priv fn Walker.plan(
     let entries = w.entries.view_of()
     if hits.len() > MOST_HITS { return .Err("Invalid character movement report") }
     let told = Vec.new<Hit>()
-    if !k.still { for i in 0u64..hits.len() { told.push(hits[i].hit(entries, w.config.terrain_surface)) } }
+    if !k.still { for i in 0u64..hits.len() { told.push(hits[i].hit(entries, terrain, w.config.terrain_surface)) } }
     let m = Movement {
         translation: arr_f32(p)
         rotation: .None
@@ -358,17 +362,30 @@ priv fn Walker.plan(
 }
 
 /// Whether a report stays within the limits of the world.
-priv fn Movement.fits(m: Movement) -> bool {
+fn Movement.fits(m: Movement) -> bool {
     if m.rotation is .Some(q) { if !valid_rotation(q) { return false } }
     for i in 0u64..m.hits.len() { if !m.hits[i].fits() { return false } }
     bounded3(m.translation, MAX_POSITION) && bounded3(m.displacement, MAX_SPEED / HZ.to_f32() + 0.01f32)
         && bounded3(m.normal, 1.001f32) && m.hits.len() <= MOST_HITS
 }
 
-/// The numbers alone. Names and surfaces come from bodies, which were checked when they came in.
-priv fn Hit.fits(h: Hit) -> bool {
+/// Full hit validation matching `query.rs::Hit::valid`.
+fn Hit.fits(h: Hit) -> bool {
     let far = MAX_POSITION * 2.0f32
-    bounded3(h.point, far) && std.f64.abs(vec3_d(h.normal).length_squared() - 1.0) < 0.001
+    let id_ok = h.id == GROUND_ID || valid_id(h.id)
+    let surf_ok = match h.surface {
+        .Some(s) => valid_surface(s) || (h.id == GROUND_ID && valid_id(s))
+        .None => true
+    }
+    let tri_ok = match h.triangle { .Some(t) => t.to_u64() < MAX_MESH_FACES, .None => true }
+    let part_ok = match h.part { .Some(p) => p.to_u64() < MAX_PARTS, .None => true }
+    let sec_ok = match h.section { .Some(s) => s <= 65535u32, .None => true }
+    let uv_ok = match h.uv { .Some(uv) => valid_uv(uv), .None => true }
+    let reg_pair_ok = (h.hit_region is .Some(_)) == (h.bone is .Some(_))
+    let reg_ok = match h.hit_region { .Some(r) => valid_surface(r), .None => true }
+    let bone_ok = match h.bone { .Some(b) => valid_bone_name(b), .None => true }
+    id_ok && surf_ok && tri_ok && part_ok && sec_ok && uv_ok && reg_pair_ok && reg_ok && bone_ok
+        && bounded3(h.point, far) && std.f64.abs(vec3_d(h.normal).length_squared() - 1.0) < 0.001
         && physics_within(h.distance, 0.0f32, far) && physics_within(h.fraction, 0.0f32, 1.0f32)
         && physics_within(h.penetration, 0.0f32, far)
 }
@@ -484,12 +501,57 @@ pub fn QueryIndex.walk(
 /// Where a body would walk in the next tick. Nothing changes.
 pub fn Physics.move_and_slide(w: Physics, terrain: Terrain, id: str, request: CharacterMove) -> Result<Movement, str> {
     request.validate()?
+    if w.config.plane is .Some(pl) { pl.linear(request.displacement)? }
     let (known, place) = w.find_body(id)
     if !known { return .Err("Unknown body ${id}") }
     if !(w.entries[place].body.kind is .Kinematic) || w.entries[place].body.sensor || !w.entries[place].pose.enabled {
         return .Err("Character movement needs an enabled, solid kinematic body")
     }
     plan_walk(w, QueryIndex.none(w), terrain, place, request)
+}
+
+/// Predicts a single deterministic character `move_and_slide` step for a transient kinematic body
+/// without inserting it into `w` (`crates/world/src/physics/controller.rs::predict_character_step`).
+/// Used by network prediction & reconciliation.
+pub fn Physics.predict_character_step(
+    w: Physics,
+    terrain: Terrain,
+    body: Body,
+    translation: [f32; 3],
+    rotation: [f32; 4],
+    request: CharacterMove,
+    ignore: Option<str>,
+    static_only: bool,
+) -> Result<Movement, str> {
+    request.validate()?
+    check_transform(translation, rotation)?
+    let transient = body.clone_body()
+    transient.kind = .Kinematic
+    transient.sensor = false
+    transient.validate()?
+    if w.config.plane is .Some(pl) {
+        pl.check_body(transient, rotation)?
+        pl.linear(request.displacement)?
+    }
+    let built = Built.of(transient.shape)
+    let index = w.query_index_where(|e: BodyEntry| -> bool {
+        let skipped = match ignore { .Some(id) => e.id == id, .None => false }
+        !skipped && (!static_only || (e.body.kind is .Static))
+    })
+    let ground_ok = transient.terrain && match ignore { .Some(id) => id != GROUND_ID, .None => true }
+    let k = Walker {
+        place: NO_PLACE
+        shape: transient.shape.clone_shape()
+        built: move built
+        layer: transient.layer
+        mask: transient.mask
+        ground: ground_ok
+        request: request
+        floor_y: request.floor_y()
+        up: pe_math.DVec3.unit_y()
+        still: false
+    }
+    k.plan(w, index, terrain, vec3_d(translation), quat_d(rotation), .None, .None)
 }
 
 /// The ways of all bodies in `places`, one for each. They share one tree, and threads share the work.

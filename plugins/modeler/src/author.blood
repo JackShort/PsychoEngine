@@ -106,17 +106,110 @@ pub fn modeler_command_defs() -> Vec<pe_plugin.CommandDef> {
     ]
 }
 
+priv fn mod_json_parse(raw: str) -> std.json.Value {
+    std.json.Value.parse(raw) catch { std.json.Bad { .. } => std.json.object().finish() }
+}
+
+priv fn mod_json_obj_set(v: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    let replaced = false
+    if v is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] == key {
+                o.push(key.clone(), val)
+                replaced = true
+            } else {
+                o.push(keys[i].clone(), values[i])
+            }
+        }
+    }
+    if !replaced {
+        o.push(key.clone(), val)
+    }
+    o.finish()
+}
+
+priv fn mod_prop_set(props: std.json.Value, prop_key: str, field: str, val: std.json.Value) -> std.json.Value {
+    let cur = match props.get_view(prop_key) {
+        .Some(v) if v.is_object() => v.to_owned()
+        _ => std.json.object().finish()
+    }
+    mod_json_obj_set(props, prop_key, mod_json_obj_set(cur, field, val))
+}
+
+priv fn mod_say(props: std.json.Value, key: str, text: str) -> std.json.Value {
+    if props.get_view(key) is .None { return props.clone() }
+    mod_prop_set(props, key, "description", std.json.Value.Str { value: text.clone() })
+}
+
+/// Enriches modeler command `inputSchema` matching `origin/main:plugins/modeler/src/guide.rs::schema`.
+pub fn modeler_enrich_input_schema(op: str, schema: std.json.Value) -> std.json.Value {
+    if !(op.starts_with("model.") || op == "scene.lint") { return schema.clone() }
+    let props = match schema.get_view("properties") {
+        .Some(pv) if pv.is_object() => pv.to_owned()
+        _ => std.json.object().finish()
+    }
+    if op == "scene.lint" {
+        let lint = mod_json_parse(scene_lint_input_schema_json())
+        if lint.get_view("properties") is .Some(.Object { keys, values }) {
+            for i in 0u64..keys.len() {
+                props = mod_json_obj_set(props, keys[i], values[i])
+            }
+        }
+        return mod_json_obj_set(schema, "properties", props)
+    }
+    if props.get_view("look") is .Some(_) {
+        props = mod_prop_set(props, "look", "enum", mod_json_parse("[\"quick\",\"game\",\"traced\"]"))
+    }
+    props = mod_say(props, "id", "Asset ID of the model.")
+    props = mod_say(props, "views", "Names (hero, front, back, left, right, top, bottom) or explicit camera views. [] draws nothing.")
+    props = mod_say(props, "poses", "Joint values to draw, in degrees or metres: [{door:90}].")
+    props = mod_say(props, "look", "game: renderer preview. quick (default): fast preview with sections, wireframes and marks. traced: path-traced preview.")
+    if op == "model.build" {
+        props = mod_prop_set(props, "quality", "enum", mod_json_parse("[\"draft\",\"standard\",\"high\",\"ultra\"]"))
+        props = mod_say(props, "source", "The recipe. Omit source and path to rebuild the stored one.")
+        props = mod_say(props, "path", "A recipe file inside the project, instead of source.")
+        props = mod_say(props, "only", "Draw just these parts and save nothing.")
+        props = mod_say(props, "strict", "Refuse to save a model whose checks found a problem.")
+    } else if op == "model.bake" {
+        props = mod_prop_set(props, "size", "enum", mod_json_parse("[512,1024,2048,4096]"))
+        props = mod_prop_set(props, "maps", "items", mod_json_parse("{\"enum\":[\"normal\",\"albedo\",\"roughness\",\"metallic\",\"emission\",\"occlusion\",\"ao\"]}"))
+        props = mod_prop_set(props, "to", "enum", mod_json_parse("[\"maps\",\"vertices\"]"))
+        props = mod_prop_set(props, "uv", "enum", mod_json_parse("[\"new\",\"keep\"]"))
+    }
+    mod_json_obj_set(schema, "properties", props)
+}
+
 impl pe_plugin.AuthorPlugin for ModelerAuthorPlugin {
     fn id(_p: ModelerAuthorPlugin) -> pe_plugin.PluginId { pe_plugin.PluginId.from_str_unchecked(MODELER_PLUGIN_ID) }
     fn register_commands(_p: ModelerAuthorPlugin, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
         for d in move modeler_command_defs() { reg.register(d)? }
     }
     fn register_schemas(_p: ModelerAuthorPlugin, mut _reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {}
-    fn execute_command(_p: ModelerAuthorPlugin, mut ctx: pe_plugin.AuthorCtx, cmd: str, args_json: str) -> str fails { pe_plugin.PluginError } {
-        let reg = pe_plugin.CommandRegistry.new()
-        for d in move modeler_command_defs() { reg.register(d)? }
-        reg.authorize(ctx, cmd)?
-        if cmd == "model.build" { return build_model(mut ctx, args_json)? }
-        fail not_ready(cmd, "it is not ported.")
+    fn enrich_input_schema(_p: ModelerAuthorPlugin, name: str, schema: std.json.Value) -> std.json.Value {
+        modeler_enrich_input_schema(name, schema)
     }
+    fn execute_command(_p: ModelerAuthorPlugin, mut ctx: pe_plugin.AuthorCtx, cmd: str, args_json: str) -> str fails { pe_plugin.PluginError } {
+        let cache = kernel.eval.Cache.new()
+        model_command(mut cache, mut ctx, cmd, args_json)?
+    }
+}
+
+fn model_command(
+    mut cache: kernel.eval.Cache, mut ctx: pe_plugin.AuthorCtx, cmd: str, args_json: str,
+) -> str fails { pe_plugin.PluginError } {
+    let reg = pe_plugin.CommandRegistry.new()
+    for d in move modeler_command_defs() { reg.register(d)? }
+    reg.authorize(ctx, cmd)?
+    if cmd == "model.build" { return cached_build(mut cache, mut ctx, args_json, .None)? }
+    if cmd == "model.inspect" { return cached_inspect_model(mut cache, mut ctx, args_json)? }
+    if cmd == "model.camera" { return cached_solve_camera_cmd(mut cache, mut ctx, args_json)? }
+    if cmd == "model.parts" { return parts_cmd(mut ctx, args_json)? }
+    if cmd == "model.export" { return cached_export_model(mut cache, mut ctx, args_json)? }
+    if cmd == "model.levels" { return levels_cmd(mut ctx, args_json)? }
+    if cmd == "model.bake" { return bake_cmd(mut ctx, args_json)? }
+    if cmd == "model.compare" { return compare_cmd(mut ctx, args_json)? }
+    if cmd == "model.mesh" { return mesh_cmd(mut ctx, args_json)? }
+    if cmd == "scene.lint" { return scene_lint_cmd(mut ctx, args_json)? }
+    fail pe_plugin.PluginError.UnknownMethod { plugin: MODELER_PLUGIN_ID, method: cmd.clone() }
 }

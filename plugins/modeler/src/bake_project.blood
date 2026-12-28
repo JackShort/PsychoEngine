@@ -1,0 +1,178 @@
+/// Project surface attributes into a low mesh's tangent frame, accumulate
+/// occlusion and distances, and record where rays had to use a fallback.
+namespace pe_modeler
+
+priv struct BakeAsk {
+    edge:u64
+    fine:u64
+    rays:u64
+    far:f32
+    near:f32
+    maps:Vec<str>
+    files:Vec<str>
+    apart:bool
+    sky:bool
+    thickness:bool
+    curvature:bool
+}
+
+@derive(Copy)
+priv struct BakeReading {
+    color:Vec3=Vec3.ZERO
+    alpha:f32=0.0f32
+    normal:Vec3=Vec3.ZERO
+    object:Vec3=Vec3.ZERO
+    rough:f32=0.0f32
+    metal:f32=0.0f32
+    glow:Vec3=Vec3.ZERO
+    sky:f32=0.0f32
+    ao:f32=0.0f32
+    cavity:f32=0.0f32
+    bent:Vec3=Vec3.ZERO
+    height:f32=0.0f32
+    thickness:f32=0.0f32
+    curvature:f32=0.0f32
+    position:Vec3=Vec3.ZERO
+}
+
+priv struct BakeTally {
+    rays:u64=0
+    missed:u64=0
+    back:u64=0
+    steep:u64=0
+    filled:u64=0
+    shared:u64=0
+    outside:u64=0
+    triangles:u64=0
+    worst:u64=0
+    away:f32=0.0f32
+    by_face:Vec<[u64;3]>=[]
+}
+
+priv fn bake_add_tally(mut a:BakeTally,b:BakeTally) {
+    a.rays+=b.rays
+    a.missed+=b.missed
+    a.back+=b.back
+    a.steep+=b.steep
+    a.filled+=b.filled
+    a.shared+=b.shared
+    a.outside+=b.outside
+    a.triangles+=b.triangles
+    a.worst+=b.worst
+    a.away=kernel.single.max(a.away,b.away)
+    for entry in b.by_face {a.by_face.push(entry)}
+}
+
+priv fn bake_mix(mut a:BakeReading,b:BakeReading) {
+    a.color=a.color+b.color*b.alpha
+    a.alpha+=b.alpha
+    a.normal=a.normal+b.normal
+    a.object=a.object+b.object
+    a.rough+=b.rough
+    a.metal+=b.metal
+    a.glow=a.glow+b.glow
+    a.sky+=b.sky
+    a.ao+=b.ao
+    a.cavity+=b.cavity
+    a.bent=a.bent+b.bent
+    a.height+=b.height
+    a.thickness+=b.thickness
+    a.curvature+=b.curvature
+    a.position=a.position+b.position
+}
+
+priv fn bake_mean(a:BakeReading,count:u64)->BakeReading {
+    let inv=1.0f32/count.to_f32()
+    BakeReading{
+        color:kernel.single.over(a.color,kernel.single.max(a.alpha,1.0e-6f32)),alpha:a.alpha*inv,normal:kernel.single.normalize_or(a.normal,Vec3.Z),
+        object:kernel.single.normalize_or(a.object,Vec3.Y),rough:a.rough*inv,metal:a.metal*inv,
+        glow:a.glow*inv,sky:a.sky*inv,ao:a.ao*inv,cavity:a.cavity*inv,
+        bent:kernel.single.normalize_or(a.bent,Vec3.Z),height:a.height*inv,thickness:a.thickness*inv,
+        curvature:a.curvature*inv,position:a.position*inv
+    }
+}
+
+priv fn bake_local(surface:BakeAxes,d:Vec3)->Vec3 {
+    Vec3.new(Vec3.dot(d,surface.along),Vec3.dot(d,surface.across),Vec3.dot(d,surface.normal))
+}
+
+priv fn bake_phase(seed:u64,salt:u32)->f32 {
+    let hash=seed.to_u32().wrapping_mul(0x9e37_79b1u32)^17u32.wrapping_mul(0x85eb_ca77u32)^5u32.wrapping_mul(0xc2b2_ae3du32)^salt.wrapping_mul(0x27d4_eb2fu32)
+    hash=(hash^(hash>>15)).wrapping_mul(0x2c1b_3c6du32)
+    hash=(hash^(hash>>12)).wrapping_mul(0x297a_2d39u32)
+    ((hash^(hash>>15))>>8).to_f32()*(kernel.TAU.to_f32()/16777216.0f32)
+}
+
+priv fn bake_shadows(mut sample:BakeReading,ask:BakeAsk,source:BakeSurface,axes:BakeAxes,
+                     hit:BakeFound,smooth:Vec3,face:Vec3,seed:u64,rays:u64,sample_index:u64,sample_count:u64) {
+    let u=kernel.single.of(kernel.any_orthonormal_vector(kernel.single.wide(smooth)))
+    let v=Vec3.cross(smooth,u)
+    let lift=source.size*1.0e-5f32
+    let phase=bake_phase(seed,23)
+    let open=0.0f32
+    let cavity=0.0f32
+    let bent=Vec3.ZERO
+    let thick=0.0f32
+    for i in 0..rays {
+        let at=(i*sample_count+sample_index).to_f32()
+        let (s,c)=pe_math.libm_sin_cos((phase+2.3999632f32*at).to_f64())
+        let r2=(at+0.5f32)/(rays*sample_count).to_f32()
+        let z=std.f32.sqrt(1.0f32-r2)
+        let across=(u*c.to_f32()+v*s.to_f32())*std.f32.sqrt(r2)
+        if ask.sky {
+            let dir=across+smooth*z
+            let d=if Vec3.dot(dir,face)<1.0e-3f32 {dir-face*(Vec3.dot(dir,face)-1.0e-3f32)} else {dir}
+            let reach=source.scene.reach(hit.place+face*lift,d,ask.far)
+            let visible=1.0f32-std.f32.sqrt(kernel.single.share(1.0f32-reach/kernel.single.max(ask.far,1.0e-12f32)))
+            open+=visible
+            cavity+=1.0f32-std.f32.sqrt(kernel.single.share(1.0f32-reach/kernel.single.max(ask.near,1.0e-12f32)))
+            bent=bent+d*visible
+        }
+        if ask.thickness {thick+=source.scene.reach(hit.place-face*lift,across-smooth*z,source.size)}
+    }
+    if ask.sky {
+        sample.ao=open/rays.to_f32()
+        sample.cavity=cavity/rays.to_f32()
+        sample.bent=bake_local(axes,kernel.single.normalize_or(bent,smooth))
+    }
+    sample.thickness=thick/rays.to_f32()
+}
+
+priv fn bake_project(ask:BakeAsk,high:MeshSet,source:BakeSurface,tiles:[art.MaterialTile],
+                     low:MeshSet,surface:BakeSurface,cage:BakeCage,triangle:u64,shares:Vec3,
+                     seed:u64,rays:u64,mut tally:BakeTally,sample_index:u64=0,sample_count:u64=1)->BakeReading {
+    let face=surface.faces[triangle]
+    let vertices=surface.corners[triangle]
+    let point=vertices[0]*shares.x+vertices[1]*shares.y+vertices[2]*shares.z
+    let own=low.pieces[face.piece]
+    let hit=bake_cast(point,face.normal,shares,face,cage,high,own.name,source,ask.apart)
+    let target=source.faces[hit.face]
+    let p=high.pieces[target.piece]
+    let paint=bake_paint(p,target.tri,hit.shares,tiles)
+    if source.behind is .Some(glass) {level_glazed(high,source,glass,hit,tiles,mut paint)}
+    let basis=bake_frame(p,target.tri,hit.shares)
+    let axes=bake_frame(own,face.tri,shares)
+    let x=paint.tilt[0]
+    let y=paint.tilt[1]
+    let side=if hit.front {1.0f32} else {-1.0f32}
+    let z=std.f32.sqrt(kernel.single.max(1.0f32-x*x-y*y,0.035f32))
+    let n=kernel.single.normalize_or(basis.normal*z+basis.along*x+basis.across*y,basis.normal)*side
+    let normal=bake_local(axes,n)
+    tally.rays+=1
+    if !hit.met {tally.missed+=1;tally.away=kernel.single.max(tally.away,(hit.place-point).length())}
+    if !hit.front {tally.back+=1}
+    if normal.z<0.187083f32 {tally.steep+=1}
+    if !hit.met || !hit.front {tally.worst+=1}
+    let out=BakeReading{
+        color:paint.color,alpha:paint.alpha,rough:paint.rough,metal:paint.metal,sky:paint.sky,
+        glow:paint.glow,normal,object:n,position:hit.place,height:hit.height,ao:1.0f32,cavity:1.0f32,bent:normal
+    }
+    if ask.sky || ask.thickness {
+        bake_shadows(mut out,ask,source,axes,hit,basis.normal*side,target.normal*side,seed,rays,sample_index,sample_count)
+    }
+    if ask.curvature && hit.face<source.bends.len() {
+        let bend=source.bends[hit.face]
+        out.curvature=bend[0]*hit.shares.x+bend[1]*hit.shares.y+bend[2]*hit.shares.z
+    }
+    out
+}

@@ -451,7 +451,7 @@ pub fn GpuDevice.new(width: u32, height: u32, epoch: u64) -> GpuDevice {
         next_id: 1u32
         submit_serial: 0u32
         free_ids: Vec.with_capacity<u32>(64u64)
-        leases: gpu.LeaseTracker.new(epoch, 16384u64, 64u64, 65536u64)
+        leases: gpu.LeaseTracker.new(epoch, 16384u64, 128u64, 131072u64)
         upload_ring: move ring
         stream: CommandStream.new()
         slot_kinds: Vec.with_capacity<SlotEntry>(128u64)
@@ -707,6 +707,54 @@ pub fn GpuDevice.create_query_set(mut d: GpuDevice, query_type: u32, count: u32)
     d.stream.push_word(query_type)
     d.stream.push_word(count)
     QuerySet { id, lease, count }
+}
+
+/// Generation-aware resource set for renderer state spanning several pictures.
+/// A recycled wire ID must not inherit the old resource's retention.
+pub struct ResourceSet {
+    slots: Vec<Option<gpu.ResourceId>> = []
+}
+
+priv fn ResourceSet.add(mut set: ResourceSet, wire: u32, id: gpu.ResourceId) {
+    let slot = wire.to_u64()
+    while set.slots.len() <= slot { set.slots.push(.None) }
+    set.slots[slot] = .Some(id)
+}
+
+priv fn ResourceSet.contains(set: ResourceSet, wire: u32, id: gpu.ResourceId) -> bool {
+    let slot = wire.to_u64()
+    slot < set.slots.len() && set.slots[slot] == .Some(id)
+}
+
+pub fn ResourceSet.retain_layout(mut set: ResourceSet, layout: BindGroupLayout) {
+    set.add(layout.id, layout.lease)
+}
+
+/// Snapshot before a plugin prepares its resources.
+pub fn GpuDevice.live_resources(d: GpuDevice) -> ResourceSet {
+    let set = ResourceSet {}
+    for entry in d.slot_kinds {
+        if d.leases.is_live(entry.lease) { set.add(entry.id, entry.lease) }
+    }
+    move set
+}
+
+/// Include the plugin's newly allocated resources, even if it released and
+/// replaced an older allocation in the same slot.
+pub fn ResourceSet.include_new(mut set: ResourceSet, d: GpuDevice, before: ResourceSet) {
+    for entry in d.slot_kinds {
+        if !before.contains(entry.id, entry.lease) && d.leases.is_live(entry.lease) { set.add(entry.id, entry.lease) }
+    }
+}
+
+/// Release all other resources through the ordinary submission-fence-aware
+/// retirement path. The retained leases can serve the next picture directly.
+pub fn GpuDevice.retire_except(mut d: GpuDevice, keep: ResourceSet) {
+    let out = Vec.with_capacity<gpu.ResourceId>(d.slot_kinds.len())
+    for entry in d.slot_kinds {
+        if !keep.contains(entry.id, entry.lease) { out.push(entry.lease) }
+    }
+    for id in out { let _ = d.retire_resource(id) }
 }
 
 /// Retires a resource lease in `pkg/gpu`'s `LeaseTracker`. If no in-flight fence holds it,

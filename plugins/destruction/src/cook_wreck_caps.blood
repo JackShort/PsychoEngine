@@ -1,0 +1,129 @@
+/// Close both sides of a break with matching triangles, shared smooth
+/// normals and the material of the largest source face of the solid.
+namespace pe_destruction
+
+fn wr_cap_faces(cells: WCells, mut outlines: WOutlines, key: WCutKey, step: f32) -> (Vec<[pe_math.Vec3;3]>,pe_math.Vec3) {
+    let rings = std.mem.replace(mut outlines.rings,Vec.new<Vec<WDot>>())
+    let sheets = wr_sheets(move rings)
+    let faces = Vec.new<[pe_math.Vec3;3]>()
+    let n = pe_math.Vec3.unit_y()
+    for sheet in sheets {
+        if faces.len() == 0u64 { n = sheet.normal }
+        let halves = |p: WDot,q: WDot| -> Option<WDot> {
+            if p.p.distance(q.p) <= step * 1.01f32 { return .None }
+            let middle = p.p.add(q.p).scale(0.5f32)
+            match outlines.side(p,q) {
+                .Outline => .None
+                .Straight(line) => .Some(WDot { p: middle, ring: WR_NONE, line })
+                .Free => .Some(WDot { p: cells.settle(middle,sheet.normal,key.a,key.b), ring: WR_NONE, line: WR_NONE })
+            }
+        }
+        let pos = |d: WDot| -> pe_math.Vec3 { d.p }
+        let dots = Vec.new<[WDot;3]>()
+        let triangles = sheet.fill()
+        for t in triangles { wr_refine(t,halves,pos,14u32,mut dots) }
+        for t in dots { faces.push([t[0].p,t[1].p,t[2].p]) }
+    }
+    (move faces,n)
+}
+
+fn wr_double_face(mut out: Vec<WTriangle>, key: WCutKey, body: WSolid, inside: WInside,
+    faces: [[pe_math.Vec3;3]], normal: pe_math.Vec3) {
+    let known = Map.new<WBits,u64>()
+    let points = Vec.new<pe_math.Vec3>()
+    let normals = Vec.new<pe_math.Vec3>()
+    let ids = Vec.with_capacity<[u64;3]>(faces.len())
+    for t in faces {
+        let way = t[1].sub(t[0]).cross(t[2].sub(t[0]))
+        let indices = [0u64;3]
+        for k in 0u64..3u64 {
+            let b = wr_bits(t[k])
+            let index = points.len()
+            if known.get_cloned(b) is .Some(j) {
+                index = j
+            } else {
+                known.insert(b,index)
+                points.push(t[k])
+                normals.push(pe_math.Vec3.zero())
+            }
+            indices[k] = index
+            normals[index] = normals[index].add(way)
+        }
+        ids.push(indices)
+    }
+    let u = wr_ortho(normal)
+    let v = normal.cross(u)
+    let paint = inside.paint ?? body.paint
+    let corners = Vec.with_capacity<WCorner>(points.len())
+    for i in 0u64..points.len() {
+        let p = points[i]
+        let uv = inside.uv ?? (if inside.flat { [p.dot(u),p.dot(v)] } else { body.uv })
+        corners.push(WCorner { p, n: wr_normalize(normals[i],normal), paint, uv, tangent: u.extend(1.0f32) })
+    }
+    for t in ids {
+        let cs = [corners[t[0]],corners[t[1]],corners[t[2]]]
+        out.push(WTriangle { corners: cs, solid: key.solid, piece: body.piece, cell: key.a })
+        let back = [cs[0],cs[2],cs[1]]
+        for k in 0u64..3u64 {
+            back[k].n = back[k].n.neg()
+            back[k].tangent.w = -1.0f32
+        }
+        out.push(WTriangle { corners: back, solid: key.solid, piece: body.piece, cell: key.b })
+    }
+}
+
+/// Where several borders almost meet, the two caps may disagree about
+/// a sliver of a triangle. Find each remaining open loop and seal it.
+fn wr_patch_holes(mut out: Vec<WTriangle>, shells: [WShell], solids: [WSolid], inside: WInside) -> u64 {
+    let closed = Map.new<u64,bool>()
+    for t in out {
+        if shells[t.solid.to_u64()].closed { closed.insert(wr_group(t.solid,t.cell),true) }
+    }
+    let all = WCutPlane { point: pe_math.Vec3.zero(), normal: pe_math.Vec3.zero() }
+    let edges = wr_plane_edges(out.view_of(),solids,closed,all)
+    let already = out.len()
+    let first = 0u64
+    while first < edges.len() {
+        let group = edges[first].group
+        let solid = (group >> 32u64).to_u32()
+        let cell = (group & 4294967295u64).to_u32()
+        let body = solids[solid.to_u64()]
+        let end = first+1u64
+        while end < edges.len() && edges[end].group == group { end += 1u64 }
+        let rings = wr_boundary_rings(edges.view_of()[first..end])
+        for ring in rings {
+            let dots = Vec.with_capacity<WDot>(ring.len())
+            for b in ring { dots.push(WDot { p: b.point(), ring: WR_NONE, line: WR_NONE }) }
+            let n = wr_facing(dots.view_of())
+            let sheet = WSheet.new(move dots,n)
+            let patches = sheet.fill()
+            let base = WCorner {
+                p: pe_math.Vec3.zero(), n: sheet.normal, paint: inside.paint ?? body.paint,
+                uv: inside.uv ?? body.uv, tangent: sheet.u.extend(1.0f32)
+            }
+            for patch in patches {
+                let corners = [base;3]
+                for k in 0u64..3u64 { corners[k].p = patch[k].p }
+                out.push(WTriangle { corners,solid,piece: body.piece,cell })
+            }
+        }
+        first = end
+    }
+    out.len()-already
+}
+
+fn wr_close(cells: WCells, move cuts: WCuts, solids: [WSolid], inside: WInside, step: f32, mut out: Vec<WTriangle>) -> u64 {
+    let cache = WFaceCache { keys: Map.new<u64,u64>(), faces: [] }
+    let shells = wr_shells(solids,cuts,out.view_of())
+    let inner = wr_deep(cells,solids,shells.view_of(),mut cache,mut cuts)
+    cuts.keys.sort_by(wr_cut_order)
+    for key in cuts.keys {
+        let i = key.solid.to_u64()
+        let f = cache.entry(cells,key.a,key.b)
+        let index = cuts.slots.get_cloned(key) ?? 0u64
+        let outlines = wr_outlines(cells,cache.faces[f],cuts.edges[index].view_of(),solids[i],inner.contains(key),mut shells[i],step)
+        let (faces,n) = wr_cap_faces(cells,mut outlines,key,step)
+        wr_double_face(mut out,key,solids[i],inside,faces.view_of(),n)
+    }
+    wr_patch_holes(mut out,shells.view_of(),solids,inside)
+}

@@ -299,6 +299,29 @@ priv fn how_many(seen: Vec<Option<(u64, f32)>>) -> u64 {
     n
 }
 
+test "a hidden actor shares its row until it reappears" {
+    let lights = plain_street(33u32)
+    let eye = pe_math.vec3(0.0f32, 0.0f32, 0.0f32)
+    let poses = Vec.filled<Option<LampPose>>(lights.asked.len(), .None)
+    for visible in [false, true, true, false, true] {
+        poses[0u64] = .Some(LampPose { visible, translation: pe_math.vec3(0.0f32, 0.0f32, 1.0f32) })
+        lights.sample(LampMoment { tick: 0u32, alpha: 0.25f32, whole: true }, [eye], poses.view_of())
+        assert (lights.rows.row(0u64) is .Some(_)) == visible
+        if visible {
+            let .Some(row) = lights.rows.row(0u64) else { assert false; return }
+            assert lights.current[row].pos_radius[2u64] == 1.0f32
+            assert lights.current[row].color_watts[3u64] > 0.0f32
+        }
+    }
+    // A dedicated row keeps its transform even while the light is off.
+    let fixed = plain_street(2u32)
+    let fixed_poses = Vec.filled<Option<LampPose>>(fixed.asked.len(), .None)
+    fixed_poses[0u64] = .Some(LampPose { visible: false, translation: pe_math.vec3(0.0f32, 0.0f32, 1.0f32) })
+    fixed.sample(LampMoment { tick: 0u32, alpha: 0.5f32, whole: true }, [eye], fixed_poses.view_of())
+    assert fixed.current[0u64].pos_radius[2u64] == 1.0f32
+    assert fixed.current[0u64].color_watts[3u64] == 0.0f32
+}
+
 test "a level that fits keeps every lamp in its own row" {
     let l = plain_street(31u32)
     let seen = shown_lamps(mut l, pe_math.vec3(0.0f32, 60.0f32, 0.0f32), false)
@@ -420,6 +443,11 @@ test "of more lights than the list holds, those stay that look largest" {
     l.override_with(all, [pe_math.vec3(4.0f32, 2.0f32, 0.0f32)])
     assert l.current.len() == CLUSTER_MAX_LAMPS
     for i in 0u64..10u64 { assert l.current[CLUSTER_MAX_LAMPS - 10u64 + i].pos_radius == [i.to_f32(), 2.0f32, 0.0f32, 25.0f32] }
+    let (compact, omitted) = l.report_lights_limited(32u64)
+    let full = l.report_lights()
+    assert omitted + 32u64 == CLUSTER_MAX_LAMPS
+    assert compact.len() == 32u64 && full.len() == CLUSTER_MAX_LAMPS
+    for i in 0u64..32u64 { assert compact[i] == full[i] }
 }
 
 test "a flicker keeps its mean and never jumps" {
@@ -535,4 +563,23 @@ test "a film may dim and add many lights, however far away" {
     let refused = false
     twice.direct([.Dim { id: "a", source: "lamp0", dimmer: 0.5f32 }, .Dim { id: "b", source: "lamp0", dimmer: 0.5f32 }]) catch { _ => refused = true }
     assert refused && refuses(mut few, .Dim { id: "c", source: "nothing", dimmer: 1.0f32 })
+}
+
+test "threaded lamp batches preserve source order through the partial last row (ER-148)" {
+    let sample = |threads: u64| -> Vec<art.RadianceLight> {
+        std.sync.SimPool.with_threads<Vec<art.RadianceLight>>(threads, || -> Vec<art.RadianceLight> {
+            let entities: Vec<LampEntity> = []
+            for i in 0u64..281u64 {
+                let spec = LampSpec { light: world.LightSpec { color: "#ff9933", radius: 7.0f32, lumens: 800.0f32 + i.to_f32(), source: .None, shadow: .None, spot: .None, scattering: .None } }
+                entities.push(LampEntity { id: "lamp$i", root: "lamp$i", rest: pe_math.Mat4.from_translation(pe_math.vec3(i.to_f32(), 1.0f32, 2.0f32)), spec: move spec })
+            }
+            let l = SceneLamps.new(move entities, ProfileSet.none(), false)
+            l.sample(LampMoment { tick: 99u32, alpha: 0.48f32, whole: true }, [pe_math.Vec3.zero()], [])
+            move l.current
+        })
+    }
+    let serial = sample(1u64)
+    assert serial.len() == 281u64
+    for i in 0u64..serial.len() { assert serial[i].pos_radius[0u64] == i.to_f32() }
+    assert serial == sample(3u64)
 }

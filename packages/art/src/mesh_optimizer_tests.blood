@@ -1,0 +1,105 @@
+namespace art
+
+// Reference values come from the meshopt 0.6.2 archive linked into the
+// arm64 Rust player (meshoptimizer 0.25). The right strip duplicates one
+// column of positions on a discontinuity in the fourth channel.
+priv const SEAM_INDICES: [u32; 54] = [
+    0u32, 1u32, 5u32, 0u32, 5u32, 4u32, 1u32, 2u32, 6u32, 1u32, 6u32, 5u32,
+    16u32, 3u32, 7u32, 16u32, 7u32, 17u32, 4u32, 5u32, 9u32, 4u32, 9u32, 8u32,
+    5u32, 6u32, 10u32, 5u32, 10u32, 9u32, 17u32, 7u32, 11u32, 17u32, 11u32, 18u32,
+    8u32, 9u32, 13u32, 8u32, 13u32, 12u32, 9u32, 10u32, 14u32, 9u32, 14u32, 13u32,
+    18u32, 11u32, 15u32, 18u32, 15u32, 19u32,
+]
+
+priv fn seam_reference(options: u32, protect: bool, expected: [u32], error_bits: u32) needs { std.test.Asserts } {
+    let pos = Vec.with_capacity<f32>(80u64)
+    let attrs = Vec.with_capacity<f32>(120u64)
+    for i in 0u64..20u64 {
+        let x = if i < 16u64 { i % 4u64 } else { 2u64 }
+        let y = if i < 16u64 { i / 4u64 } else { i - 16u64 }
+        pos.push(x.to_f32() * 0.25f32)
+        pos.push(y.to_f32() * 0.125f32)
+        pos.push(((x * y + 2u64 * y + x) % 5u64).to_f32() * 0.0625f32)
+        pos.push(123.0f32)
+        attrs.push(x.to_f32() * 0.25f32)
+        attrs.push(y.to_f32() * 0.25f32)
+        attrs.push(0.25f32)
+        attrs.push(if i >= 16u64 { 1.0f32 } else { -0.25f32 })
+        attrs.push((x + y).to_f32() * 0.03125f32)
+        attrs.push((x.to_f32() - y.to_f32()) * 0.0625f32)
+    }
+    let weights = [1.0f32, 0.7f32, 0.0f32, 0.125f32, 0.25f32, 0.01f32]
+    let pins = [0u8; 20]
+    pins[3u64] = CLUSTER_LOCK
+    if protect { pins[17u64] = CLUSTER_PROTECT; pins[18u64] = CLUSTER_PROTECT }
+    let spec = MeshoptSimplifySpec {
+        target_index_count: 18u32, target_error: 1.0f32, options,
+        vertex_stride: 16u32, vertex_count: 20u32, attribute_count: 6u32,
+    }
+    let (ids, result) = MeshoptSeam.simplify_with_attributes(
+        PureQemMeshopt {}, SEAM_INDICES, pos.view_of(), attrs.view_of(), weights, pins, spec,
+    )
+    assert result.status == 0i32
+    assert result.out_index_count.to_u64() == expected.len() && ids.len() == expected.len()
+    for i in 0u64..expected.len() { assert ids[i] == expected[i] }
+    assert std.f32.to_bits(result.result_error) == error_bits
+}
+
+test "mesh optimizer preserves winding, seam protection and arm64 error bits" {
+    let flags = MESHOPT_OPT_REGULARIZE | MESHOPT_OPT_PERMISSIVE | MESHOPT_OPT_ERROR_ABSOLUTE
+    seam_reference(flags, false, [
+        0u32, 2u32, 8u32, 8u32, 2u32, 14u32, 2u32, 3u32, 15u32,
+        2u32, 15u32, 14u32, 8u32, 14u32, 12u32,
+    ], 0x3e4dddd4u32)
+    seam_reference(flags, true, [
+        0u32, 2u32, 8u32, 8u32, 2u32, 14u32, 16u32, 3u32, 15u32,
+        16u32, 15u32, 19u32, 8u32, 14u32, 12u32,
+    ], 0x3e4aa1a4u32)
+    seam_reference(MESHOPT_OPT_SPARSE | MESHOPT_OPT_ERROR_ABSOLUTE, false, [
+        0u32, 2u32, 8u32, 8u32, 2u32, 10u32, 16u32, 3u32, 18u32,
+        8u32, 10u32, 14u32, 8u32, 14u32, 12u32, 18u32, 3u32, 19u32,
+    ], 0x3e2c70beu32)
+    seam_reference(MESHOPT_OPT_LOCK_BORDER, false, [
+        0u32, 1u32, 4u32, 16u32, 3u32, 7u32, 4u32, 1u32, 8u32, 1u32, 2u32, 14u32,
+        16u32, 7u32, 11u32, 16u32, 11u32, 19u32, 8u32, 1u32, 13u32, 8u32, 13u32, 12u32,
+        1u32, 14u32, 13u32, 19u32, 11u32, 15u32,
+    ], 0x3e826285u32)
+}
+
+test "mesh optimizer removes only small disconnected components under the requested error" {
+    let pts = [
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        2.0f32, 0.0f32, 0.0f32, 2.125f32, 0.0f32, 0.0f32, 2.0f32, 0.125f32, 0.0f32,
+    ]
+    let src = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32]
+    let spec = MeshoptSimplifySpec {
+        target_index_count: 3u32, target_error: 0.125f32,
+        options: MESHOPT_OPT_PRUNE | MESHOPT_OPT_LOCK_BORDER | MESHOPT_OPT_ERROR_ABSOLUTE,
+        vertex_stride: 12u32, vertex_count: 6u32, attribute_count: 0u32,
+    }
+    let opt = PureQemMeshopt {}
+    let (ids, result) = MeshoptSeam.simplify_with_attributes(opt, src, pts, [], [], [], spec)
+    assert result.status == 0i32 && ids.len() == 3u64
+    for i in 0u64..3u64 { assert ids[i] == src[i] }
+    assert std.f32.to_bits(result.result_error) == 0x3dbecfa6u32
+    spec.target_error = 0.01f32
+    let (kept, _) = MeshoptSeam.simplify_with_attributes(opt, src, pts, [], [], [], spec)
+    assert kept.len() == 6u64
+    spec.vertex_count = 5u32
+    let (none, invalid) = MeshoptSeam.simplify_with_attributes(opt, src, pts, [], [], [], spec)
+    assert invalid.status != 0i32 && none.is_empty()
+}
+
+test "mesh optimizer cache scoring and FIFO preserve reference face order" {
+    let opt = PureQemMeshopt {}
+    assert MeshoptSeam.build_meshlets_bound(opt, 54u64, 8u64, 32u64) == 9u64
+    let scored = MeshoptSeam.optimize_vertex_cache(opt, SEAM_INDICES, 20u64)
+    let fifo = MeshoptSeam.optimize_vertex_cache_fifo(opt, SEAM_INDICES, 20u64, 12u32)
+    let by_score = [0u64, 1u64, 3u64, 2u64, 8u64, 6u64, 9u64, 14u64, 7u64, 15u64, 12u64, 13u64, 4u64, 5u64, 10u64, 11u64, 16u64, 17u64]
+    let by_fifo = [0u64, 1u64, 2u64, 3u64, 6u64, 8u64, 9u64, 7u64, 12u64, 14u64, 15u64, 13u64, 4u64, 5u64, 10u64, 11u64, 16u64, 17u64]
+    assert scored.len() == 54u64 && fifo.len() == 54u64
+    for i in 0u64..54u64 {
+        assert scored[i] == SEAM_INDICES[by_score[i / 3u64] * 3u64 + i % 3u64]
+        assert fifo[i] == SEAM_INDICES[by_fifo[i / 3u64] * 3u64 + i % 3u64]
+    }
+}

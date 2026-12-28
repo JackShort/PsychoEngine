@@ -1,0 +1,294 @@
+/// A shared edge is subdivided once. Attributes are interpolated per UV
+/// island, with four joint influences normalized on every new vertex.
+namespace pe_importers
+
+priv fn topo_midpoint(a: art.ModelVertex, b: art.ModelVertex) -> art.ModelVertex fails { pe_plugin.PluginError } {
+    let point = pe_math.Vec3.from_array(a.pos).add(pe_math.Vec3.from_array(b.pos)).scale(0.5f32)
+    let n = art.vec3_normalize_or(topo_normal(a).add(topo_normal(b)), topo_normal(a))
+    let uv = pe_math.Vec2.from_array(a.uv).add(pe_math.Vec2.from_array(b.uv)).scale(0.5f32)
+    let v = art.ModelVertex.new(point, n, uv)
+    for i in 0u64..4u64 {
+        let x = a.color[i].to_f32()
+        let y = b.color[i].to_f32()
+        v.color[i] = if i == 3u64 { std.f32.round((x + y) * 0.5f32).to_u8() }
+            else { std.f32.round(std.f32.sqrt((x * x + y * y) * 0.5f32)).to_u8() }
+    }
+    if a.joints == b.joints && a.weights == b.weights {
+        v.joints = a.joints
+        v.weights = a.weights
+    } else {
+        let ids = [0u16; 8]
+        let scores = [0.0f32; 8]
+        let count = 0u64
+        for source in [a, b] {
+            for i in 0u64..4u64 {
+                let weight = source.weights[i]
+                if weight == 0u8 { continue }
+                let joint = source.joints[i]
+                let index = 0u64
+                while index < count && ids[index] != joint { index += 1u64 }
+                if index == count { ids[index] = joint; count += 1u64 }
+                scores[index] += weight.to_f32()
+            }
+        }
+        let (joints, values) = pack_skin_weights(ids, scores, 65536u64) catch {
+            e => fail pe_plugin.refused("invalid_data", e.message(), "{}")
+        }
+        v.joints = joints
+        v.weights = values
+    }
+    v
+}
+
+priv fn topo_split(mut p: RawPrimitive, a: u32, b: u32) -> u32 fails { pe_plugin.PluginError } {
+    let j = a.to_u64()
+    let k = b.to_u64()
+    let v = topo_midpoint(p.vertices[j], p.vertices[k])?
+    let next = p.vertices.len()
+    if (next + 1u64) * p.targets.len() > 134_217_728u64 {
+        fail pe_plugin.refused("invalid_request", "subdivision exceeds source blend shape budget", "{}")
+    }
+    for t in 0u64..p.targets.len() {
+        let x = p.targets[t].deltas[j]
+        let y = p.targets[t].deltas[k]
+        let position = pe_math.Vec3.from_array(x.position).add(pe_math.Vec3.from_array(y.position)).scale(0.5f32)
+        let normal = pe_math.Vec3.from_array(x.normal).add(pe_math.Vec3.from_array(y.normal)).scale(0.5f32)
+        p.targets[t].deltas.push(MorphDeltaRaw { position: position.to_array(), normal: normal.to_array() })
+    }
+    p.vertices.push(v)
+    next.to_u32()
+}
+
+@inline
+fn push_face(mut output: Vec<u32>, a: u32, b: u32, c: u32) {
+    output.push(a)
+    output.push(b)
+    output.push(c)
+}
+
+fn topo_refine(
+    mut p: RawPrimitive, points: [pe_math.Vec3], limit: f32, mut counts: TopologyCounts,
+) fails { pe_plugin.PluginError } {
+    let split = std.Map.new<u64, u32>()
+    let output = Vec.with_capacity<u32>(p.indices.len())
+    let max2 = limit * limit
+    for i in 0u64..(p.indices.len() / 3u64) {
+        let tri = topo_face(p.indices.view_of(), i, 0u64)
+        let mid = [0xffff_ffffu32; 3]
+        let n = 0u64
+        let one = 0u64
+        let two = 0u64
+        for k in 0u64..3u64 {
+            let a = tri[k]
+            let b = tri[(k + 1u64) % 3u64]
+            if points[a.to_u64()].distance_squared(points[b.to_u64()]) <= max2 {
+                two = (k + 1u64) % 3u64
+                continue
+            }
+            let edge = topo_edge(a, b)
+            mid[k] = if split.lookup(edge) is .Some(index) { index } else {
+                let index = topo_split(mut p, a, b)?
+                split.insert(edge, index)
+                counts.splits += 1u64
+                index
+            }
+            one = k
+            n += 1u64
+        }
+        let k = if n == 1u64 { one } else if n == 2u64 { two } else { 0u64 }
+        let a = tri[k]
+        let b = tri[(k + 1u64) % 3u64]
+        let c = tri[(k + 2u64) % 3u64]
+        let m = mid[k]
+        let r = mid[(k + 1u64) % 3u64]
+        let q = mid[(k + 2u64) % 3u64]
+        if n == 0u64 {
+            push_face(mut output, a, b, c)
+        } else if n == 1u64 {
+            push_face(mut output, a, m, c)
+            push_face(mut output, m, b, c)
+        } else if n == 2u64 {
+            push_face(mut output, m, b, r)
+            let v = p.vertices.view_of()
+            if topo_pos(v, a).distance_squared(topo_pos(v, r)) <= topo_pos(v, m).distance_squared(topo_pos(v, c)) {
+                push_face(mut output, a, m, r)
+                push_face(mut output, a, r, c)
+            } else {
+                push_face(mut output, a, m, c)
+                push_face(mut output, m, r, c)
+            }
+        } else {
+            push_face(mut output, a, m, q)
+            push_face(mut output, m, b, r)
+            push_face(mut output, q, r, c)
+            push_face(mut output, m, r, q)
+        }
+        if output.len() > 300_000_000u64 || p.vertices.len() > 200_000_000u64 {
+            fail pe_plugin.refused("invalid_request", "retopology subdivision exceeds capacity", "{}")
+        }
+    }
+    p.indices = move output
+}
+
+priv fn topo_quality(vertices: [art.ModelVertex], tri: [u32; 3]) -> f32 {
+    let a = topo_pos(vertices, tri[0u64])
+    let b = topo_pos(vertices, tri[1u64])
+    let c = topo_pos(vertices, tri[2u64])
+    let sum = a.distance_squared(b) + b.distance_squared(c) + c.distance_squared(a)
+    b.sub(a).cross(c.sub(a)).length() / pe_math.f32_max(sum, 1e-30f32)
+}
+
+priv fn topo_winding(vertices: [art.ModelVertex], tri: [u32; 3]) -> f32 {
+    let a = pe_math.Vec2.from_array(vertices[tri[0u64].to_u64()].uv)
+    let b = pe_math.Vec2.from_array(vertices[tri[1u64].to_u64()].uv).sub(a)
+    let c = pe_math.Vec2.from_array(vertices[tri[2u64].to_u64()].uv).sub(a)
+    b.x * c.y - b.y * c.x
+}
+
+@derive(Copy)
+struct TopologyEdge {
+    first: u64
+    count: u64
+}
+
+priv fn topo_flip(
+    mut p: RawPrimitive, incident: std.Map<u64, TopologyEdge>, mut counts: TopologyCounts,
+) {
+    let triangles = p.indices.len() / 3u64
+    let used = Vec.filled<bool>(triangles, false)
+    let created = std.Map.new<u64, bool>()
+    let vertices = p.vertices.view_of()
+    for i in 0u64..triangles {
+        if used[i] { continue }
+        for k in 0u64..3u64 {
+            let old = topo_face(p.indices.view_of(), i, k)
+            let a = old[0u64]
+            let b = old[1u64]
+            let c = old[2u64]
+            let .Some(edge) = incident.lookup(topo_edge(a, b)) else { continue }
+            let j = edge.first
+            if edge.count != 2u64 || j >= i || used[j] { continue }
+            let d = 0xffff_ffffu32
+            for s in 0u64..3u64 {
+                let pair = topo_face(p.indices.view_of(), j, s)
+                if pair[0u64] == b && pair[1u64] == a { d = pair[2u64]; break }
+            }
+            if d == 0xffff_ffffu32 || d == c || incident.lookup(topo_edge(c, d)) is .Some(_) ||
+                created.lookup(topo_edge(c, d)) is .Some(_) { continue }
+            let other = [b, a, d]
+            let left = [c, d, b]
+            let right = [d, c, a]
+            let before = pe_math.f32_min(topo_quality(vertices, old), topo_quality(vertices, other))
+            let after = pe_math.f32_min(topo_quality(vertices, left), topo_quality(vertices, right))
+            if after <= before + 0.005f32 { continue }
+            let up = topo_geometric(vertices, old).normalize_or_zero()
+            let uv = topo_winding(vertices, old)
+            let valid = true
+            for face in [other, left, right] {
+                if topo_geometric(vertices, face).normalize_or_zero().dot(up) < 0.965f32 ||
+                    (std.f32.abs(uv) > 1e-10f32 && topo_winding(vertices, face) * uv <= 0.0f32) {
+                    valid = false
+                    break
+                }
+            }
+            if !valid { continue }
+            for slot in 0u64..3u64 {
+                p.indices[i * 3u64 + slot] = left[slot]
+                p.indices[j * 3u64 + slot] = right[slot]
+            }
+            used[i] = true
+            used[j] = true
+            created.insert(topo_edge(c, d), true)
+            counts.flips += 1u64
+            break
+        }
+    }
+}
+
+priv fn topo_relax(
+    mut p: RawPrimitive, incident: std.Map<u64, TopologyEdge>, mut links: Vec<Vec<u32>>,
+    amount: f32, mut counts: TopologyCounts,
+) {
+    let vertices = p.vertices.clone()
+    let moved = 0u64
+    for i in 0u64..links.len() {
+        links[i].sort()
+        let sum = pe_math.Vec3.zero()
+        let count = 0u64
+        let interior = true
+        let previous = 0xffff_ffffu32
+        for j in links[i] {
+            if j == previous { continue }
+            previous = j
+            let .Some(entry) = incident.lookup(topo_edge(i.to_u32(), j)) else { interior = false; break }
+            if entry.count != 2u64 { interior = false; break }
+            sum = sum.add(topo_pos(p.vertices.view_of(), j))
+            count += 1u64
+        }
+        if !interior || count < 3u64 { continue }
+        let center = sum.div(pe_math.Vec3.from_array([count.to_f32(); 3]))
+        let point = pe_math.Vec3.from_array(p.vertices[i].pos)
+        let n = topo_normal(p.vertices[i])
+        let delta = center.sub(point)
+        let shifted = point.add(delta.sub(n.scale(delta.dot(n))).scale(amount))
+        vertices[i].pos = shifted.to_array()
+        if point.to_array() != vertices[i].pos { moved += 1u64 }
+    }
+    for i in 0u64..(p.indices.len() / 3u64) {
+        let tri = topo_face(p.indices.view_of(), i, 0u64)
+        if !(topo_geometric(vertices.view_of(), tri).dot(topo_geometric(p.vertices.view_of(), tri)) > 0.0f32) {
+            return
+        }
+    }
+    p.vertices = move vertices
+    counts.relaxed += moved
+}
+
+fn topo_improve(mut p: RawPrimitive, opts: TopologyOptions, mut counts: TopologyCounts) {
+    let incident = std.Map.new<u64, TopologyEdge>()
+    let links = Vec.new<Vec<u32>>()
+    if opts.relax > 0.0f32 { for _i in 0u64..p.vertices.len() { links.push(Vec.new<u32>()) } }
+    for i in 0u64..(p.indices.len() / 3u64) {
+        let tri = topo_face(p.indices.view_of(), i, 0u64)
+        for k in 0u64..3u64 {
+            let a = tri[k]
+            let b = tri[(k + 1u64) % 3u64]
+            let key = topo_edge(a, b)
+            let edge = incident.lookup(key) ?? TopologyEdge { first: i, count: 0u64 }
+            edge.count += 1u64
+            incident.insert(key, edge)
+            if opts.relax > 0.0f32 {
+                links[a.to_u64()].push(b)
+                links[b.to_u64()].push(a)
+            }
+        }
+    }
+    if opts.flips { topo_flip(mut p, incident, mut counts) }
+    if opts.relax > 0.0f32 { topo_relax(mut p, incident, mut links, opts.relax, mut counts) }
+}
+
+fn topo_recalculate(mut p: RawPrimitive) {
+    let normals = Vec.filled<pe_math.Vec3>(p.vertices.len(), pe_math.Vec3.zero())
+    for i in 0u64..(p.indices.len() / 3u64) {
+        let tri = topo_face(p.indices.view_of(), i, 0u64)
+        let n = topo_geometric(p.vertices.view_of(), tri)
+        for k in tri { normals[k.to_u64()] = normals[k.to_u64()].add(n) }
+    }
+    for i in 0u64..p.vertices.len() {
+        let n = art.vec3_normalize_or(normals[i], topo_normal(p.vertices[i]))
+        p.vertices[i].normal = [
+            std.f32.round(n.x * 127.0f32).to_i8(), std.f32.round(n.y * 127.0f32).to_i8(),
+            std.f32.round(n.z * 127.0f32).to_i8(), 0i8
+        ]
+    }
+    if p.targets.is_empty() { return }
+    let positions = Vec.new<[f32; 3]>()
+    let base = Vec.new<[f32; 3]>()
+    for v in p.vertices {
+        positions.push(v.pos)
+        base.push([v.normal[0u64].to_f32(), v.normal[1u64].to_f32(), v.normal[2u64].to_f32()])
+    }
+    for t in 0u64..p.targets.len() {
+        generate_morph_normals(positions.view_of(), base.view_of(), p.indices.view_of(), mut p.targets[t].deltas)
+    }
+}

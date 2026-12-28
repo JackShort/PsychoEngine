@@ -1,0 +1,87 @@
+/// A camera on a draw, independent of the game camera. Optional fields are
+/// cleared each frame, including after a film observation or a tracked view.
+namespace pe_player_web
+
+@derive(Copy)
+struct PrimaryView {
+    mask: [u32; 4] = [0u32; 4]
+    up: Option<pe_math.Vec3> = .None
+    near: Option<f32> = .None
+    far: Option<f32> = .None
+    viewmodel_fov: Option<f32> = .None
+    viewmodel_near: Option<f32> = .None
+    viewmodel: Option<bool> = .None
+    clip: Option<[f32; 2]> = .None
+}
+
+priv fn primary_number(data: std.json.Value, key: str) -> Result<Option<f32>, str> {
+    if data.get_view(key) is .Some(v) && !v.is_null() {
+        if v.as_f64() is .Some(n) && std.f32.is_finite(n.to_f32()) { return .Ok(.Some(n.to_f32())) }
+        return .Err("${key} requires a finite number")
+    }
+    .Ok(.None)
+}
+
+fn PrimaryView.read(data: std.json.Value, film: Option<pe_render.FilmCamera>) -> Result<PrimaryView, str> {
+    let p = PrimaryView {}
+    if data.get_view("mask") is .Some(v) {
+        let error = "mask requires four unsigned integers"
+        let .List { items } = v else { return .Err(error) }
+        if items.len() != 4u64 { return .Err(error) }
+        for i in 0u64..4u64 {
+            let .Some(n) = items[i].as_u64() else { return .Err(error) }
+            if n > std.u32.MAX.to_u64() { return .Err(error) }
+            p.mask[i] = n.to_u32()
+        }
+    }
+    p.near = primary_number(data, "nearMeters")?
+    p.far = primary_number(data, "farMeters")?
+    p.viewmodel_fov = primary_number(data, "viewmodelFov")?
+    p.viewmodel_near = primary_number(data, "viewmodelNearMeters")?
+    if data.get_view("viewmodel") is .Some(v) && !v.is_null() {
+        let .Some(flag) = v.as_bool() else { return .Err("viewmodel requires a boolean") }
+        p.viewmodel = .Some(flag)
+    }
+    if data.get_view("up") is .Some(v) && !v.is_null() {
+        let msg = "up requires a vector of three numbers"
+        let .List { items } = v else { return .Err(msg) }
+        if items.len() != 3u64 { return .Err(msg) }
+        let a = [0.0f32; 3]
+        for i in 0u64..3u64 {
+            let .Some(x) = items[i].as_f64() else { return .Err(msg) }
+            a[i] = x.to_f32()
+        }
+        p.up = .Some(pe_math.Vec3.from_array(a))
+    }
+    if data.get_view("clip") is .Some(v) && !v.is_null() {
+        p.clip = .Some(pe_render.FilmCamera.read_planes(v.to_owned(), "clip needs finite [near, far] in metres with 0.001 <= near and near * 1.0001 <= far <= 10000000")?)
+    }
+    let directed = p.clip is .Some(_) || (film is .Some(shot) && shot.clip is .Some(_))
+    let check = world.SeatView {
+        lens: world.Lens.default()
+        near: if directed { .None } else { p.near }
+        far: if directed { .None } else { p.far }
+        viewmodel_fov: p.viewmodel_fov, viewmodel_near: p.viewmodel_near
+    }
+    check.validate()?
+    .Ok(p)
+}
+
+fn PrimaryView.active(p: PrimaryView) -> bool {
+    p.up is .Some(_) || p.clip is .Some(_) || p.near is .Some(_) || p.far is .Some(_) ||
+        p.viewmodel_fov is .Some(_) || p.viewmodel_near is .Some(_) || p.viewmodel is .Some(_)
+}
+
+fn PrimaryView.apply(p: PrimaryView, mut l: pe_render.Lens) {
+    l.directed_clip = p.clip is .Some(_) || p.near is .Some(_) || p.far is .Some(_)
+    l.mask = p.mask
+    l.up = p.up
+    l.near = p.near ?? 0.07f32
+    l.far = p.far ?? 490.0f32
+    if p.clip is .Some(bounds) { l.near = bounds[0u64]; l.far = bounds[1u64] }
+    l.viewmodel = p.viewmodel
+    l.viewmodel_fov = p.viewmodel_fov
+    l.viewmodel_near = p.viewmodel_near
+    l.tangents = .None
+    l.orientation = .None
+}

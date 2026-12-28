@@ -1,0 +1,873 @@
+/// 1:1 Port of Rust `crates/interface/src/tests/{atlas,paint,caps}.rs` and `draw/pages.rs` tests:
+/// - `atlas.rs`: live-edit atlas resize + planar UV, `image_atlas_size` gutters/fragmentation,
+///   desktop 512 MiB vs web 128 MiB budgets, multi-ratio glyph consistency across eviction,
+///   repeat-frame 0-upload + shelf patch joining, 240-draw page shrinking to 4 pages,
+///   `unfit` overflow reporting without thrashing, multi-view preservation (`prepare_filtered`),
+///   scrolled-away lines taking zero glyphs.
+/// - `draw/pages.rs`: 6000-round non-overlap & coalesce fuzz (`GlyphPages.check`), >85% packing density.
+/// - `paint.rs`: gradient stops/clamping/errors, sharp & blurred `text-shadow`, Gaussian blur
+///   coverage conservation + `9000px` culling, `text-shadow` em/px/none/negative-blur validation.
+/// - `caps.rs`: 2048 nodes + 128 nesting depth + depth-129 rejection + `inspect` pagination,
+///   >20k quads, >64 KiB & 1200 CSS rules, >16 fonts / 160 images / 80 locales / 48 themes,
+///   >32 world surfaces & curved diegetic segments, select/tabs/rich lifted ceilings,
+///   300 rich runs + icon, 100 tabs Home/End, 100k virtual window, 500k px layout, 4 MiB editing,
+///   LRU shaping cache half-eviction, 40 simultaneous contacts + 80 overlays + long pointer IDs.
+namespace interface
+
+// ---------------------------------------------------------------------------
+// Real Multi-Script TrueType Font Fixture (ASCII + Latin-1 + Greek + Cyrillic)
+// ---------------------------------------------------------------------------
+
+priv fn acp_u16(mut b: Vec<u8>, v: u16) {
+    b.push(((v >> 8u16) & 0xffu16).to_u8())
+    b.push((v & 0xffu16).to_u8())
+}
+priv fn acp_i16(mut b: Vec<u8>, v: i16) { acp_u16(mut b, v.to_u16()) }
+priv fn acp_u32(mut b: Vec<u8>, v: u32) {
+    b.push(((v >> 24u32) & 0xffu32).to_u8())
+    b.push(((v >> 16u32) & 0xffu32).to_u8())
+    b.push(((v >> 8u32) & 0xffu32).to_u8())
+    b.push((v & 0xffu32).to_u8())
+}
+
+priv fn acp_glyph_box(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<u8> {
+    // 6-point L-shaped stroke with full [x0..x1, y0..y1] bbox and realistic 90-unit stem thickness
+    let sw: i16 = 90i16
+    let xs: [i16; 6] = [x0, x1, x1, x0 + sw, x0 + sw, x0]
+    let ys: [i16; 6] = [y0, y0, y0 + sw, y0 + sw, y1, y1]
+    let g = Vec.new<u8>()
+    acp_i16(mut g, 1i16)
+    acp_i16(mut g, x0); acp_i16(mut g, y0); acp_i16(mut g, x1); acp_i16(mut g, y1)
+    acp_u16(mut g, 5u16); acp_u16(mut g, 0u16)
+    for _ in 0u64..6u64 { g.push(1u8) }
+    let px: i16 = 0i16
+    for i in 0u64..6u64 { acp_i16(mut g, xs[i] - px); px = xs[i] }
+    let py: i16 = 0i16
+    for i in 0u64..6u64 { acp_i16(mut g, ys[i] - py); py = ys[i] }
+    while (g.len() % 4u64) != 0u64 { g.push(0u8) }
+    g
+}
+
+priv fn acp_make_wide_ttf() -> Vec<u8> {
+    // Map ASCII 0x20..=0x7E, Latin-1 0xC0..=0xFF, Greek 0x391..=0x3A1, Cyrillic 0x410..=0x44F
+    let cps = Vec.new<u32>()
+    for c in 0x20u32..0x7fu32 { cps.push(c) }
+    for c in 0xc0u32..0x100u32 { cps.push(c) }
+    for c in 0x391u32..0x3a2u32 { cps.push(c) }
+    for c in 0x410u32..0x450u32 { cps.push(c) }
+
+    let n_glyphs = (1u64 + cps.len()).to_u16()
+    let glyf = Vec.new<u8>()
+    let loca = Vec.new<u8>()
+    let hmtx = Vec.new<u8>()
+
+    // gid 0: .notdef
+    acp_u32(mut loca, 0u32)
+    let nd = acp_glyph_box(50i16, 0i16, 450i16, 700i16)
+    push_slice_u8(mut glyf, nd.view_of())
+    acp_u16(mut hmtx, 500u16); acp_i16(mut hmtx, 50i16)
+
+    for i in 0u64..cps.len() {
+        acp_u32(mut loca, glyf.len().to_u32())
+        let cp = cps[i]
+        if cp == 0x20u32 {
+            acp_u16(mut hmtx, 300u16); acp_i16(mut hmtx, 0i16)
+        } else {
+            // Vary glyph contour slightly per codepoint with Hack-like proportions!
+            let dx = ((i % 7u64) * 15u64).to_i16()
+            let dy = ((i % 5u64) * 15u64).to_i16()
+            let gb = acp_glyph_box(40i16 + dx, 0i16 + dy, 620i16 + dx, 760i16 - dy)
+            push_slice_u8(mut glyf, gb.view_of())
+            acp_u16(mut hmtx, 640u16); acp_i16(mut hmtx, 40i16)
+        }
+    }
+    acp_u32(mut loca, glyf.len().to_u32())
+
+    // cmap format 12 with 4 contiguous groups
+    let cmap = Vec.new<u8>()
+    acp_u16(mut cmap, 0u16); acp_u16(mut cmap, 1u16)
+    acp_u16(mut cmap, 3u16); acp_u16(mut cmap, 10u16); acp_u32(mut cmap, 12u32)
+    acp_u16(mut cmap, 12u16); acp_u16(mut cmap, 0u16)
+    acp_u32(mut cmap, 16u32 + 4u32 * 12u32)
+    acp_u32(mut cmap, 0u32); acp_u32(mut cmap, 4u32)
+    let g_ascii: u32 = 1u32
+    let g_latin: u32 = g_ascii + (0x7fu32 - 0x20u32)
+    let g_greek: u32 = g_latin + (0x100u32 - 0xc0u32)
+    let g_cyril: u32 = g_greek + (0x3a2u32 - 0x391u32)
+    acp_u32(mut cmap, 0x20u32); acp_u32(mut cmap, 0x7eu32); acp_u32(mut cmap, g_ascii)
+    acp_u32(mut cmap, 0xc0u32); acp_u32(mut cmap, 0xffu32); acp_u32(mut cmap, g_latin)
+    acp_u32(mut cmap, 0x391u32); acp_u32(mut cmap, 0x3a1u32); acp_u32(mut cmap, g_greek)
+    acp_u32(mut cmap, 0x410u32); acp_u32(mut cmap, 0x44fu32); acp_u32(mut cmap, g_cyril)
+
+    let head = Vec.filled<u8>(54u64, 0u8)
+    head[1u64] = 1u8
+    head[12u64] = 0x5fu8; head[13u64] = 0x0fu8; head[14u64] = 0x3cu8; head[15u64] = 0xf5u8
+    head[18u64] = 0x03u8; head[19u64] = 0xe8u8 // 1000 upem
+    head[40u64] = 0x03u8; head[41u64] = 0xe8u8
+    head[42u64] = 0x03u8; head[43u64] = 0x20u8
+    head[51u64] = 1u8 // long loca
+
+    let hhea = Vec.new<u8>()
+    acp_u32(mut hhea, 0x00010000u32)
+    acp_i16(mut hhea, 800i16); acp_i16(mut hhea, -200i16); acp_i16(mut hhea, 0i16)
+    acp_u16(mut hhea, 1000u16)
+    for _ in 0u64..11u64 { acp_u16(mut hhea, 0u16) }
+    acp_u16(mut hhea, n_glyphs)
+
+    let maxp = Vec.new<u8>()
+    acp_u32(mut maxp, 0x00010000u32); acp_u16(mut maxp, n_glyphs)
+    for _ in 0u64..13u64 { acp_u16(mut maxp, 0u16) }
+
+    // Tables in exact alphabetical order: cmap, glyf, head, hhea, hmtx, loca, maxp
+    let tags: [str; 7] = ["cmap", "glyf", "head", "hhea", "hmtx", "loca", "maxp"]
+    let datas = Vec.new<Vec<u8>>()
+    datas.push(move cmap); datas.push(move glyf); datas.push(move head)
+    datas.push(move hhea); datas.push(move hmtx); datas.push(move loca); datas.push(move maxp)
+
+    let out = Vec.new<u8>()
+    acp_u32(mut out, 0x00010000u32); acp_u16(mut out, 7u16)
+    acp_u16(mut out, 64u16); acp_u16(mut out, 2u16); acp_u16(mut out, 48u16)
+    let off: u32 = 12u32 + 16u32 * 7u32
+    for i in 0u64..7u64 {
+        for k in 0u64..4u64 { out.push(tags[i].byte(k)) }
+        acp_u32(mut out, 0u32); acp_u32(mut out, off)
+        let dl = datas[i].len().to_u32()
+        acp_u32(mut out, dl)
+        off += (dl + 3u32) & 0xffff_fffcu32
+    }
+    for i in 0u64..7u64 {
+        push_slice_u8(mut out, datas[i].view_of())
+        while (out.len() % 4u64) != 0u64 { out.push(0u8) }
+    }
+    out
+}
+
+priv fn acp_pkg(css_src: str) -> Package fails { UiError } {
+    let pkg = Package.empty()
+    pkg.sheet = Sheet.parse(css_src)?
+    pkg.add_font("system", acp_make_wide_ttf())?
+    pkg.refresh_digest()
+    pkg
+}
+
+priv fn acp_pkg_with_pic(w: u32, h: u32, css_src: str) -> Vec<u8> fails { UiError } {
+    let pkg = acp_pkg(css_src)?
+    let px = Vec.filled<u8>((w.to_u64() * h.to_u64() * 4u64), 155u8)
+    pkg.add_image(ImageAsset.new("pic", [w, h], move px)?)?
+    pkg.refresh_atlas_size(false)?
+    pkg.encode_pui(css_src)?
+}
+
+priv fn acp_letters_surface(size_px: str) -> Surface fails { UiError } {
+    let pkg = acp_pkg("#t{font-size:${size_px}px}")?
+    Surface.new(move pkg)
+}
+
+priv fn acp_show_text(mut s: Surface, mut atlas: Atlas, text: str, ratio: f32) -> u64 fails { UiError } {
+    let vp = Viewport.default()
+    vp.size = [4000.0f32, 4000.0f32]
+    vp.pixel_ratio = ratio
+    let ch = Vec.new<Piece>()
+    ch.push(Piece.element("text", j_obj_kv([("id", j_str("t"))]), text, Vec.new<Piece>()))
+    let roots = Vec.new<Piece>()
+    roots.push(Piece.element("screen", j_obj_kv([("id", j_str("s"))]), "", move ch))
+    s.update_pieces(move roots, vp, 0.0f32, .None)?
+    atlas.patches.clear()
+    atlas.prepare(s)?
+    atlas.patches.len()
+}
+
+priv struct FakeCard {
+    pages: Vec<Vec<u8>>
+}
+
+priv fn FakeCard.new() -> FakeCard { FakeCard { pages: Vec.new<Vec<u8>>() } }
+
+priv fn FakeCard.upload(mut c: FakeCard, mut atlas: Atlas) {
+    let want = atlas.page_count()
+    while c.pages.len() < want {
+        c.pages.push(Vec.filled<u8>((GLYPH_PAGE * GLYPH_PAGE).to_u64(), 0u8))
+    }
+    while c.pages.len() > want { let _ = c.pages.pop() catch { NotFound => break } }
+    for pi in 0u64..atlas.patches.len() {
+        let patch = atlas.patches[pi]
+        if patch.page is .Some(pg) {
+            let w = patch.size[0u64].to_u64()
+            let h = patch.size[1u64].to_u64()
+            assert patch.pixels.len() == w * h
+            let stride = GLYPH_PAGE.to_u64()
+            for r in 0u64..h {
+                let dst = (patch.origin[1u64].to_u64() + r) * stride + patch.origin[0u64].to_u64()
+                let src = r * w
+                for x in 0u64..w { c.pages[pg][dst + x] = patch.pixels[src + x] }
+            }
+        }
+    }
+    atlas.patches.clear()
+}
+
+priv fn FakeCard.read(c: FakeCard, atlas: Atlas) -> Vec<Vec<u8>> {
+    let out = Vec.new<Vec<u8>>()
+    let stride = GLYPH_PAGE.to_u64()
+    for qi in 0u64..atlas.quads.len() {
+        let sh = std.simd.f32x4.to_array(atlas.quads[qi].shape)
+        if sh[2u64] > 3.5f32 {
+            let pg = (-sh[3u64]).to_u64()
+            let uv = std.simd.f32x4.to_array(atlas.quads[qi].sprite)
+            let x = (uv[0u64] * GLYPH_PAGE.to_f32()).to_u64()
+            let y = (uv[1u64] * GLYPH_PAGE.to_f32()).to_u64()
+            let w = (uv[2u64] * GLYPH_PAGE.to_f32()).to_u64()
+            let h = (uv[3u64] * GLYPH_PAGE.to_f32()).to_u64()
+            let buf = Vec.with_capacity<u8>(w * h)
+            for r in 0u64..h {
+                let row = (y + r) * stride + x
+                for col in 0u64..w { buf.push(c.pages[pg][row + col]) }
+            }
+            out.push(move buf)
+        }
+    }
+    out
+}
+
+priv fn acp_card_eq(a: [Vec<u8>], b: [Vec<u8>]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i].len() != b[i].len() { return false }
+        for j in 0u64..a[i].len() { if a[i][j] != b[i][j] { return false } }
+    }
+    true
+}
+
+priv const ACP_ABC: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+// ---------------------------------------------------------------------------
+// 1. `tests/atlas.rs` + `draw/pages.rs`
+// ---------------------------------------------------------------------------
+
+test "atlas_replacing_art_resizes_and_preserves_text_and_planar_uvs" {
+    let css = "#pic{width:86px;height:52px}"
+    let small = acp_pkg_with_pic(256u32, 128u32, css)?
+    let big = acp_pkg_with_pic(2048u32, 2048u32, css)?
+    let s = Surface.load(small.view_of())?
+    let atlas = Atlas.from_package(s.package)?
+    let vp = Viewport.default()
+    vp.pixel_ratio = 3.0f32
+
+    let steps: [(u64, u32, [u32; 2]); 3] = [
+        (0u64, 256u32, [512u32, 256u32]),
+        (1u64, 2048u32, [2176u32, 2176u32]),
+        (2u64, 256u32, [512u32, 256u32]),
+    ]
+    for si in 0u64..3u64 {
+        let (kind, side, exp_size) = steps[si]
+        if kind == 1u64 { s.replace(big.view_of())? }
+        else if kind == 2u64 { s.replace(small.view_of())? }
+        let ch = Vec.new<Piece>()
+        ch.push(Piece.element("image", j_obj_kv([("id", j_str("pic")), ("src", j_str("pic"))]), "", Vec.new<Piece>()))
+        ch.push(Piece.element("text", j_empty_obj(), "Ready for takeoff 123", Vec.new<Piece>()))
+        let roots = Vec.new<Piece>()
+        roots.push(Piece.element("screen", j_obj_kv([("id", j_str("ok"))]), "", move ch))
+        s.update_pieces(move roots, vp, 0.0f32, .None)?
+        atlas.prepare(s)?
+        assert atlas.atlas_size()[0u64] == exp_size[0u64] && atlas.atlas_size()[1u64] == exp_size[1u64]
+        let rep = atlas.report()
+        assert j_get_u64(rep, "glyphPages") == .Some(1u64)
+        assert j_get_u64(rep, "dropCount") == .Some(0u64)
+        assert atlas.text_count > 0u64
+        for pi in 0u64..atlas.patches.len() {
+            let p = atlas.patches[pi]
+            let bx = if p.page is .Some(_) { GLYPH_PAGE } else { exp_size[0u64] }
+            let by = if p.page is .Some(_) { GLYPH_PAGE } else { exp_size[1u64] }
+            assert p.origin[0u64] + p.size[0u64] <= bx && p.origin[1u64] + p.size[1u64] <= by
+        }
+        let exp_w = side.to_f32() / exp_size[0u64].to_f32()
+        let found_img = false
+        for qi in 0u64..atlas.quads.len() {
+            let sh = std.simd.f32x4.to_array(atlas.quads[qi].shape)
+            let sp = std.simd.f32x4.to_array(atlas.quads[qi].sprite)
+            if sh[2u64] == 1.0f32 && std.f32.abs(sp[2u64] - exp_w) < 1.0e-5f32 { found_img = true }
+        }
+        assert found_img
+
+        let pitems = Vec.new<PlaneItem>()
+        pitems.push(PlaneItem {
+            image: "pic", id: .None, layer: 0i16, depth: 0.0f32,
+            source: .Some([10u32, 40u32, 128u32, 88u32]),
+            anchor: pe_math.Vec2.zero(), position: pe_math.Vec2.zero(),
+            size: pe_math.Vec2.new(128.0f32, 88.0f32), angle: 0.0f32,
+            flip: [true, false], tint: [1.0f32; 4], nearest: false,
+        })
+        let batch = PlaneBatch {
+            clip: [0.0f32; 16], logical: pe_math.Vec2.new(640.0f32, 360.0f32),
+            clear: [0.0f32; 4], scale: 1.0f32, center: pe_math.Vec2.zero(),
+            items: move pitems, hidden: 0u64, culled: 0u64,
+        }
+        atlas.composite_plane(batch)?
+        let sp1 = std.simd.f32x4.to_array(atlas.quads[1u64].sprite)
+        assert std.f32.abs(sp1[0u64] - 139.0f32 / exp_size[0u64].to_f32()) < 1.0e-5f32
+        assert std.f32.abs(sp1[1u64] - 41.0f32 / exp_size[1u64].to_f32()) < 1.0e-5f32
+        assert std.f32.abs(sp1[2u64] - (-128.0f32 / exp_size[0u64].to_f32())) < 1.0e-5f32
+        assert std.f32.abs(sp1[3u64] - 88.0f32 / exp_size[1u64].to_f32()) < 1.0e-5f32
+        atlas.patches.clear()
+    }
+}
+
+test "atlas_gutters_fragmentation_and_web_vs_desktop_budgets" {
+    let empty_sz: [[u32; 2]; 0] = []
+    assert image_atlas_size(empty_sz, ATLAS_MAX_EDGE)?[0u64] == 1u32
+    assert image_atlas_size([[14u32, 14u32]], ATLAS_MAX_EDGE)?[0u64] == 16u32
+    let s16 = image_atlas_size([[16u32, 14u32]], ATLAS_MAX_EDGE)?
+    assert s16[0u64] == 32u32 && s16[1u64] == 16u32
+    let s8 = image_atlas_size([[80u32, 256u32]; 8], ATLAS_MAX_EDGE)?
+    assert s8[0u64] == 1024u32 && s8[1u64] == 512u32
+    let s2046 = image_atlas_size([[2046u32, 2046u32]], ATLAS_MAX_EDGE)?
+    assert s2046[0u64] == ATLAS_EDGE && s2046[1u64] == ATLAS_EDGE
+    let s2048 = image_atlas_size([[2048u32, 1u32]], ATLAS_MAX_EDGE)?
+    assert s2048[0u64] == 2176u32 && s2048[1u64] == 128u32
+    let s3 = image_atlas_size([[1024u32, 2048u32]; 3], ATLAS_MAX_EDGE)?
+    assert s3[0u64] == 3200u32 && s3[1u64] == 2176u32
+
+    let over4 = try { let _ = image_atlas_size([[2048u32, 2048u32]; 4], ATLAS_MAX_EDGE)?; true } catch { _ => false }
+    assert !over4
+    assert (try { let _ = acp_pkg_with_pic(4094u32, 1u32, "")?; true } catch { _ => false })
+    assert !(try { let _ = acp_pkg_with_pic(4097u32, 1u32, "")?; true } catch { _ => false })
+    assert !(try { let _ = acp_pkg_with_pic(0u32, 1u32, "")?; true } catch { _ => false })
+
+    // Desktop native max edge vs web max edge (9x 2048^2 and 4x 4096^2 fit native, fail web)
+    assert (try { let _ = image_atlas_size([[2048u32, 2048u32]; 9], NATIVE_MAX_EDGE)?; true } catch { _ => false })
+    assert (try { let _ = image_atlas_size([[4096u32, 4096u32]; 4], NATIVE_MAX_EDGE)?; true } catch { _ => false })
+    assert !(try { let _ = image_atlas_size([[2048u32, 2048u32]; 9], ATLAS_MAX_EDGE)?; true } catch { _ => false })
+
+    // Verify web (128 MiB) vs native (512 MiB) package byte budget
+    assert MAX_PACKAGE_BYTES == 128u64 * 1024u64 * 1024u64
+    assert NATIVE_MAX_PACKAGE_BYTES == 512u64 * 1024u64 * 1024u64
+}
+
+test "atlas_cache_consistency_repeat_shrink_unfit_multiview_and_scroll_cull" {
+    // 1) Multi-ratio caching matches fresh rasterization pixel-for-pixel without resetting generation!
+    let s = acp_letters_surface("160")?
+    let atlas = Atlas.empty()
+    let card = FakeCard.new()
+    for i in 0u64..16u64 {
+        let ratio = 0.5f32 + ((i * 27u64) % 40u64).to_f32() * 0.08f32
+        let _ = acp_show_text(mut s, mut atlas, ACP_ABC, ratio)?
+        card.upload(mut atlas)
+        assert atlas.dropped == 0u64 && atlas.text_count == ACP_ABC.len()
+        let fresh = Atlas.empty()
+        let other = FakeCard.new()
+        fresh.prepare(s)?
+        other.upload(mut fresh)
+        assert acp_card_eq(card.read(atlas).view_of(), other.read(fresh).view_of())
+        assert atlas.generation == 1u32
+    }
+
+    // 2) Repeat frame uploads NOTHING, and side-by-side glyphs join into < 12 patches!
+    let s16 = acp_letters_surface("16")?
+    let a16 = Atlas.empty()
+    let first = acp_show_text(mut s16, mut a16, ACP_ABC, 2.0f32)?
+    assert first < 12u64
+    let sub = ACP_ABC[1u64..ACP_ABC.len()].clone()
+    assert acp_show_text(mut s16, mut a16, sub, 2.0f32)? == 0u64
+    assert acp_show_text(mut s16, mut a16, "Ä", 2.0f32)? == 1u64
+    // Idle-frame fast path `Atlas.current` returns true when unchanged!
+    assert a16.current(s16, .All)
+
+    // 3) Pages shrink back to 4 when unused across 240 draws per extra page
+    let s300 = acp_letters_surface("300")?
+    let a300 = Atlas.empty()
+    let _ = acp_show_text(mut s300, mut a300, ACP_ABC, 3.0f32)?
+    let peak = a300.page_count()
+    assert peak > 4u64 && peak <= GLYPH_MAX_PAGES && a300.dropped == 0u64
+    for i in 0u64..(240u64 * (peak - 3u64)) {
+        let ch = if (i % 2u64) == 0u64 { "a" } else { "b" }
+        let _ = acp_show_text(mut s300, mut a300, ch, 1.0f32)?
+    }
+    assert a300.page_count() == 4u64
+
+    // 4) Unfit overflow reports glyph + free sizes and does not thrash generation every frame
+    let s500 = acp_letters_surface("500")?
+    let a500 = Atlas.empty()
+    let _ = acp_show_text(mut s500, mut a500, "abc", 3.0f32)?
+    assert !j_has(a500.report(), "unfit")
+    let mb = std.bytes.Bytes.new()
+    let push_cp = |cp: u32| {
+        if cp < 0x80u32 { mb.push_byte(cp.to_u8()) }
+        else if cp < 0x800u32 {
+            mb.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+            mb.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+        } else {
+            mb.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
+            mb.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+            mb.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+        }
+    }
+    for c in 0x410u32..0x450u32 { push_cp(c) }
+    for c in 0x391u32..0x3a2u32 { push_cp(c) }
+    for c in 0xc0u32..0xd7u32 { push_cp(c) }
+    for c in 0xe0u32..0xf7u32 { push_cp(c) }
+    let many: str = mb.to_str() catch { _ => "" }
+    many.push(ACP_ABC)
+    let _ = acp_show_text(mut s500, mut a500, many, 3.0f32)?
+    let rep = a500.report()
+    assert j_get_u64(rep, "glyphPages") == .Some(GLYPH_MAX_PAGES)
+    assert (j_get_u64(rep, "dropCount") ?? 0u64) > 0u64
+    assert a500.unfit() is .Some(_)
+    let gen_after = a500.generation
+    for i in 0u64..4u64 {
+        let m2 = many.clone()
+        m2.push(fmt_u64(i))
+        let _ = acp_show_text(mut s500, mut a500, m2, 3.0f32)?
+        assert a500.dropped > 0u64
+    }
+    assert a500.generation == gen_after
+
+    // 5) Multi-view of one frame preserves first view's cached letters
+    let sv = acp_letters_surface("300")?
+    let av = Atlas.empty()
+    let cv = FakeCard.new()
+    let _ = acp_show_text(mut sv, mut av, ACP_ABC, 3.0f32)?
+    cv.upload(mut av)
+    let before_quads = Vec.with_capacity<UiDraw>(av.quads.len())
+    for qi in 0u64..av.quads.len() { before_quads.push(av.quads[qi]) }
+    let seen = cv.read(av)
+    let vp2 = Viewport.default(); vp2.size = [4000.0f32, 4000.0f32]; vp2.pixel_ratio = 3.2f32
+    let ch2 = Vec.new<Piece>()
+    ch2.push(Piece.element("text", j_obj_kv([("id", j_str("t"))]), ACP_ABC, Vec.new<Piece>()))
+    let r2 = Vec.new<Piece>()
+    r2.push(Piece.element("screen", j_obj_kv([("id", j_str("s"))]), "", move ch2))
+    sv.update_pieces(move r2, vp2, 0.0f32, .None)?
+    av.prepare_filtered(sv, .ScreenOnly)?
+    cv.upload(mut av)
+    av.quads = move before_quads
+    assert acp_card_eq(cv.read(av).view_of(), seen.view_of())
+
+    // 6) Scrolled-away lines emit zero glyphs!
+    let sc_pkg = acp_pkg("#box{height:100px;width:300px;overflow:auto}#t{font-size:16px;line-height:20px;white-space:pre-wrap}")?
+    let sc = Surface.new(move sc_pkg)
+    let sa = Atlas.empty()
+    let lines200: str = ""
+    for i in 0u64..200u64 {
+        if i > 0u64 { lines200.push("\n") }
+        lines200.push("line")
+    }
+    let tc = Vec.new<Piece>()
+    tc.push(Piece.element("text", j_obj_kv([("id", j_str("t"))]), lines200, Vec.new<Piece>()))
+    let bc = Vec.new<Piece>()
+    bc.push(Piece.element("box", j_obj_kv([("id", j_str("box"))]), "", move tc))
+    let sr = Vec.new<Piece>()
+    sr.push(Piece.element("screen", j_obj_kv([("id", j_str("s"))]), "", move bc))
+    sc.update_pieces(move sr, Viewport.default(), 0.0f32, .None)?
+    sa.prepare(sc)?
+    assert sa.text_count >= 20u64 && sa.text_count <= 40u64
+}
+
+test "draw_pages_fuzz_non_overlap_and_packing_density" {
+    // 1) 6000-round fuzz from `draw/pages.rs::slots_never_overlap_and_come_back_whole`
+    let pages = GlyphPages.empty()
+    pages.add(); pages.add()
+    let taken = Vec.new<(GlyphSpot, [u32; 2])>()
+    let seed: u32 = 7u32
+    let roll = |n: u32| -> u32 {
+        seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+        (seed >> 8u32) % n
+    }
+    for round in 0u64..6000u64 {
+        let thresh: u32 = if round < 3000u64 { 1u32 } else { 4u32 }
+        if roll(5u32) < thresh && taken.len() > 0u64 {
+            let idx = roll(taken.len().to_u32()).to_u64()
+            let last = taken.len() - 1u64
+            if idx != last { taken.swap(idx, last) }
+            let (spot, sz) = taken.pop() catch { NotFound => break }
+            pages.give(spot, sz[0u64])
+        } else {
+            let w = 3u32 + roll(90u32)
+            let h = 3u32 + roll(90u32)
+            if pages.place(w, h) is .Some(spot) {
+                for ti in 0u64..taken.len() {
+                    let (other, osz) = taken[ti]
+                    let overlaps = other.page == spot.page
+                        && spot.origin[0u64] < other.origin[0u64] + osz[0u64]
+                        && other.origin[0u64] < spot.origin[0u64] + w
+                        && spot.origin[1u64] < other.origin[1u64] + osz[1u64]
+                        && other.origin[1u64] < spot.origin[1u64] + h
+                    assert !overlaps
+                }
+                assert spot.origin[0u64] + w <= GLYPH_PAGE && spot.origin[1u64] + h <= GLYPH_PAGE
+                taken.push((spot, [w, h]))
+            }
+        }
+        if (round % 100u64) == 0u64 { let _ = pages.check()? }
+    }
+    for ti in 0u64..taken.len() {
+        pages.give(taken[ti].0, taken[ti].1[0u64])
+    }
+    assert pages.check()? == 0u32
+    let lg = pages.largest()
+    assert lg[0u64] == GLYPH_PAGE && lg[1u64] == GLYPH_PAGE
+
+    // 2) Packing density > 85% from `draw/pages.rs::letters_of_one_size_leave_little_empty`
+    let dense = GlyphPages.empty()
+    dense.add()
+    let used: u32 = 0u32
+    let i: u32 = 0u32
+    while i < 10000u32 {
+        let w = 20u32 + (i * 7u32) % 7u32
+        let h = 21u32 + (i * 11u32) % 6u32
+        if dense.place(w, h) is .None { break }
+        used += w * h
+        i += 1u32
+    }
+    assert used > (GLYPH_PAGE * GLYPH_PAGE / 100u32) * 85u32
+}
+
+// ---------------------------------------------------------------------------
+// 2. `tests/paint.rs` (Gradients & Blurred Text Shadows)
+// ---------------------------------------------------------------------------
+
+priv fn acp_show_paint(css: str, txt: str, ratio: f32) -> (Surface, Atlas) fails { UiError } {
+    let pkg = acp_pkg(css)?
+    let s = Surface.new(move pkg)
+    let vp = Viewport.default()
+    vp.pixel_ratio = ratio
+    let ch = Vec.new<Piece>()
+    if txt.len() > 0u64 {
+        ch.push(Piece.element("text", j_obj_kv([("id", j_str("t"))]), txt, Vec.new<Piece>()))
+    }
+    let roots = Vec.new<Piece>()
+    roots.push(Piece.element("screen", j_obj_kv([("id", j_str("root"))]), "", move ch))
+    s.update_pieces(move roots, vp, 0.0f32, .None)?
+    let atlas = Atlas.from_package(s.package)?
+    atlas.prepare(s)?
+    (s, atlas)
+}
+
+priv fn acp_check_grad(val: str) -> [f32; 4] fails { UiError } {
+    let (s, a) = acp_show_paint("#root{background:linear-gradient(${val})}", "", 1.0f32)?
+    let root_i = s.tree.find_index("root") ?? 0u64
+    let grad = match s.tree.nodes[root_i].paint.gradient { .Some(g) => g, .None => fail UiError.Invalid("missing grad") }
+    let sh = std.simd.f32x4.to_array(a.quads[0u64].shape)
+    assert std.f32.abs(sh[3u64] - (grad.degrees + 1.0f32)) < 1.0e-4f32
+    let from = std.f32.floor(sh[2u64] / 4096.0f32)
+    let d0 = from / 4095.0f32
+    let d1 = (sh[2u64] - from * 4096.0f32) / 4095.0f32
+    assert std.f32.abs(d0 - grad.stops[0u64]) < 0.00015f32
+    assert std.f32.abs(d1 - grad.stops[1u64]) < 0.00015f32
+    [grad.degrees, grad.end[3u64], grad.stops[0u64], grad.stops[1u64]]
+}
+
+test "paint_gradients_and_blurred_text_shadows" {
+    // 1) Gradient stops, clamping, shader packing & validation errors
+    let g0 = acp_check_grad("#000, #0000")?
+    assert g0[0u64] == 180.0f32 && g0[1u64] == 0.0f32 && g0[2u64] == 0.0f32 && g0[3u64] == 1.0f32
+    let g1 = acp_check_grad("to right, #000 30%, #0000")?
+    assert g1[0u64] == 90.0f32 && std.f32.abs(g1[2u64] - 0.3f32) < 1.0e-5f32
+    let g2 = acp_check_grad("to top, #000, #fff 62.5%")?
+    assert g2[0u64] == 0.0f32 && std.f32.abs(g2[3u64] - 0.625f32) < 1.0e-5f32
+    let g3 = acp_check_grad("#000 60%, #fff 20%")?
+    assert std.f32.abs(g3[2u64] - 0.6f32) < 1.0e-5f32 && std.f32.abs(g3[3u64] - 0.6f32) < 1.0e-5f32
+    let bad_grads: [str; 4] = ["#000 -5%, #fff", "#000, #fff 101%", "#000 20px, #fff", "#000, #888 50%, #fff, #000"]
+    for bi in 0u64..4u64 {
+        let ok = try { let _ = acp_check_grad(bad_grads[bi])?; true } catch { _ => false }
+        assert !ok
+    }
+
+    // 2) Sharp & blurred text-shadows beneath every letter + coverage conservation + 9000px culling
+    let (_, base) = acp_show_paint("text{font-size:20px;color:#fff}", "Hive", 2.0f32)?
+    let (_, sharp) = acp_show_paint("text{font-size:20px;color:#fff;text-shadow:1px 2px #f00}", "Hive", 2.0f32)?
+    let (_, soft) = acp_show_paint("text{font-size:20px;color:#fff;text-shadow:1px 2px 6px #f00}", "Hive", 2.0f32)?
+    assert base.quads.len() == 4u64 && sharp.quads.len() == 8u64 && soft.quads.len() == 8u64
+    assert j_get_u64(sharp.report(), "glyphs") == .Some(4u64)
+    assert j_get_u64(soft.report(), "glyphs") == .Some(8u64)
+    for i in 0u64..4u64 {
+        let sf = std.simd.f32x4.to_array(soft.quads[i].fill)
+        assert sf[0u64] == 1.0f32 && sf[1u64] == 0.0f32 && sf[2u64] == 0.0f32
+        let sr = std.simd.f32x4.to_array(soft.quads[i].rect)
+        let lr = std.simd.f32x4.to_array(soft.quads[i + 4u64].rect)
+        let mx = (sr[0u64] + sr[2u64] * 0.5f32) - (lr[0u64] + lr[2u64] * 0.5f32)
+        let my = (sr[1u64] + sr[3u64] * 0.5f32) - (lr[1u64] + lr[3u64] * 0.5f32)
+        assert std.f32.abs(mx - 1.0f32) < 0.75f32 && std.f32.abs(my - 2.0f32) < 0.75f32
+        let sh_s = std.simd.f32x4.to_array(soft.quads[i].shape)
+        assert sh_s[2u64] == 4.0f32
+    }
+
+    // Coverage conservation across blur radii & DPRs
+    let blurs: [str; 3] = ["1", "6", "30"]
+    let ratios: [f32; 2] = [1.0f32, 2.0f32]
+    for bi in 0u64..3u64 {
+        for ri in 0u64..2u64 {
+            let (_, ba) = acp_show_paint("text{font-size:20px;color:#fff;text-shadow:0 0 ${blurs[bi]}px #000}", "Hive", ratios[ri])?
+            let measure_tile = |q: UiDraw| -> (f32, u8, u64) {
+                let uv = std.simd.f32x4.to_array(q.sprite)
+                let rc = std.simd.f32x4.to_array(q.rect)
+                let x = (uv[0u64] * GLYPH_PAGE.to_f32()).to_u64()
+                let y = (uv[1u64] * GLYPH_PAGE.to_f32()).to_u64()
+                let w = (uv[2u64] * GLYPH_PAGE.to_f32()).to_u64()
+                let h = (uv[3u64] * GLYPH_PAGE.to_f32()).to_u64()
+                let sum = 0.0f32
+                let peak: u8 = 0u8
+                for pi in 0u64..ba.patches.len() {
+                    let p = ba.patches[pi]
+                    let lx = p.origin[0u64].to_u64(); let ly = p.origin[1u64].to_u64()
+                    let pw = p.size[0u64].to_u64(); let ph = p.size[1u64].to_u64()
+                    if x >= lx && x < lx + pw && y >= ly && y < ly + ph {
+                        let ox = x - lx; let oy = y - ly
+                        for row in oy..(oy + h) {
+                            for col in ox..(ox + w) {
+                                let a = p.pixels[row * pw + col]
+                                sum += a.to_f32() / 255.0f32
+                                if a > peak { peak = a }
+                            }
+                        }
+                        break
+                    }
+                }
+                let px_area = (rc[2u64] / w.to_f32()) * (rc[2u64] / w.to_f32())
+                (sum * px_area, peak, u64_max(w, h))
+            }
+            let (s_cov, s_peak, s_max) = measure_tile(ba.quads[0u64])
+            let (l_cov, l_peak, l_max) = measure_tile(ba.quads[4u64])
+            assert std.f32.abs(s_cov / l_cov - 1.0f32) < 0.12f32
+            assert s_peak < l_peak
+            assert s_max <= l_max + 20u64
+        }
+    }
+
+    // 9000px blur is too faint to see -> culled cleanly!
+    let (_, huge) = acp_show_paint("text{font-size:20px;color:#fff;text-shadow:0 0 9000px #000}", "Hive", 1.0f32)?
+    assert huge.quads.len() == 4u64 && huge.text_count == 4u64
+
+    // text-shadow em units, none, and validation rejections
+    let (se, _) = acp_show_paint("#t{font-size:20px;text-shadow:0 0.1em 0.5em #0008}", "a", 1.0f32)?
+    let ti = se.tree.find_index("t") ?? 0u64
+    let sh_em = match se.tree.nodes[ti].paint.shadow { .Some(v) => v, .None => fail UiError.Invalid("expected shadow") }
+    assert std.f32.abs(sh_em.offset[1u64] - 2.0f32) < 1.0e-4f32 && std.f32.abs(sh_em.blur - 10.0f32) < 1.0e-4f32
+    let (sn, _) = acp_show_paint("#t{font-size:20px;text-shadow:none}", "a", 1.0f32)?
+    assert sn.tree.nodes[sn.tree.find_index("t") ?? 0u64].paint.shadow is .None
+    let bad_sh: [str; 3] = ["1px #000", "1px 1px 1px 1px #000", "1px 1px -1px #000"]
+    for i in 0u64..3u64 {
+        let ok = try { let _ = acp_show_paint("#t{font-size:20px;text-shadow:${bad_sh[i]}}", "a", 1.0f32)?; true } catch { _ => false }
+        assert !ok
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `tests/caps.rs` (Lifted Ceilings & Stress Tests)
+// ---------------------------------------------------------------------------
+
+test "caps_large_tree_depth_quads_css_packages_and_world_surfaces" {
+    // 1) 2048 nodes + pagination via Surface.inspect
+    let pkg = acp_pkg("#grid{flex-direction:row;flex-wrap:wrap;width:100%;height:100%}.cell{width:16px;height:16px;background:#334455}")?
+    let s = Surface.new(move pkg)
+    let cells = Vec.with_capacity<Piece>(2048u64)
+    for i in 0u64..2048u64 {
+        cells.push(Piece.element("panel", j_obj_kv([("id", j_str("cell-${fmt_u64(i)}")), ("class", j_str("cell"))]), fmt_u64(i), Vec.new<Piece>()))
+    }
+    let roots = Vec.new<Piece>()
+    roots.push(Piece.element("screen", j_obj_kv([("id", j_str("grid"))]), "", move cells))
+    s.update_pieces(move roots, Viewport.default(), 0.0f32, .None)?
+    assert s.tree.nodes.len() == 2049u64
+    assert s.tree.find_index("cell-2047") is .Some(_)
+    let page = s.inspect(1500u64, 100u64, true)
+    assert j_get_u64(page, "start") == .Some(1500u64)
+    let rows_len = match page.get_view("rows") { .Some(.List { items }) => items.len(), _ => 0u64 }
+    assert rows_len == 100u64
+
+    // 2) 128 nesting depth succeeds, 129 fails cleanly!
+    let make_nested = |depth: u64| -> Vec<Piece> {
+        let cur = Piece.element("text", j_obj_kv([("id", j_str("leaf"))]), "deep", Vec.new<Piece>())
+        for _ in 0u64..depth {
+            let wrap = Vec.new<Piece>()
+            wrap.push(move cur)
+            cur = Piece.element("panel", j_empty_obj(), "", move wrap)
+        }
+        let r = Vec.new<Piece>()
+        r.push(move cur)
+        r
+    }
+    let dpkg = acp_pkg("panel{width:100%;height:100%}")?
+    let dt = Tree.empty()
+    let inter = Interaction.default()
+    let strs = Fields.new()
+    dt.resolve(mut dpkg, make_nested(MAX_TREE_DEPTH).view_of(), inter, strs, Viewport.default(), 0.0f32, .None, .None)?
+    assert dt.nodes.len() == MAX_TREE_DEPTH + 1u64
+    let too_deep = try {
+        dt.resolve(mut dpkg, make_nested(MAX_TREE_DEPTH + 1u64).view_of(), inter, strs, Viewport.default(), 0.0f32, .None, .None)?
+        true
+    } catch { _ => false }
+    assert !too_deep
+
+    // 3) >20,000 quads packed without dropping!
+    let qpkg = acp_pkg("#root{flex-direction:row;flex-wrap:wrap;width:100%;height:100%}.line{width:140px;height:18px;font-size:12px;background:#202830;color:#ffffff}")?
+    let qs = Surface.new(move qpkg)
+    let qrows = Vec.with_capacity<Piece>(1000u64)
+    for i in 0u64..1000u64 {
+        qrows.push(Piece.element("text", j_obj_kv([("id", j_str("t${fmt_u64(i)}")), ("class", j_str("line"))]), "ABCDEFGHIJKLMNOPQRST", Vec.new<Piece>()))
+    }
+    let qroots = Vec.new<Piece>()
+    qroots.push(Piece.element("screen", j_obj_kv([("id", j_str("root"))]), "", move qrows))
+    let qvp = Viewport.default(); qvp.size = [2800.0f32, 2000.0f32]
+    qs.update_pieces(move qroots, qvp, 0.0f32, .None)?
+    let qa = Atlas.from_package(qs.package)?
+    qa.prepare(qs)?
+    assert qa.quads.len() > 20000u64 && qa.dropped == 0u64
+    assert j_get_u64(qa.report(), "capacity") == .Some(MAX_QUADS)
+
+    // 4) Large CSS (>64 KiB, 1200 rules) parses and cascades!
+    let big_css: str = ""
+    for i in 0u64..1200u64 {
+        big_css.push(".rule-${fmt_u64(i)} { background: #112233; padding: 4px 8px; margin: 2px; border-radius: 4px; }\n")
+    }
+    assert big_css.len() > 65536u64
+    let sheet = Sheet.parse(big_css)?
+    assert sheet.rules.len() == 1200u64
+
+    // 5) Package accepts >12 fonts (16), >128 images (160), >64 locales (80), >32 themes (48)
+    let mpkg = Package.empty()
+    let base_ttf = acp_make_wide_ttf()
+    for i in 0u64..16u64 { mpkg.add_font("f${fmt_u64(i)}", base_ttf.view_of().to_vec())? }
+    for i in 0u64..160u64 {
+        let px = Vec.filled<u8>(16u64, 200u8)
+        mpkg.add_image(ImageAsset.new("im${fmt_u64(i)}", [2u32, 2u32], move px)?)?
+    }
+    for i in 0u64..80u64 {
+        let f = Fields.new(); let _ = f.insert("k", "v")
+        let _ = mpkg.config.strings.insert("l${fmt_u64(i)}", move f)
+    }
+    for i in 0u64..48u64 {
+        let f = Fields.new(); let _ = f.insert("--c", "#112233")
+        let _ = mpkg.config.themes.insert("t${fmt_u64(i)}", move f)
+    }
+    mpkg.refresh_atlas_size(false)?
+    let mpui = mpkg.encode_pui("")?
+    let mopen = Package.open_pui(mpui.view_of())?
+    assert mopen.fonts.faces.len() == 16u64 && mopen.images.len() == 160u64
+    assert mopen.config.strings.len() == 80u64 && mopen.config.themes.len() == 48u64
+}
+
+test "caps_rich_tabs_virtual_500k_4mib_lru_contacts_and_overlays" {
+    // 1) Icon after 300 rich runs mounts & draws cleanly
+    let rpkg = acp_pkg("text{font-size:16px;color:#ffffff}")?
+    rpkg.add_image(ImageAsset.new("coin", [8u32, 8u32], Vec.filled<u8>(256u64, 255u8))?)?
+    rpkg.refresh_atlas_size(false)?
+    let rs = Surface.new(move rpkg)
+    let rruns = Vec.with_capacity<std.json.Value>(301u64)
+    for _ in 0u64..300u64 {
+        rruns.push(j_obj_kv([("tag", j_str("span")), ("props", j_empty_obj()), ("text", j_str("x"))]))
+    }
+    rruns.push(j_obj_kv([("tag", j_str("icon")), ("props", j_obj_kv([("id", j_str("ic")), ("src", j_str("coin")), ("alt", j_str("c"))]))]))
+    let rp = Piece.element("text", j_obj_kv([("id", j_str("rich"))]), "", Vec.new<Piece>())
+    rp.runs = j_list(rruns)
+    let rroots = Vec.new<Piece>()
+    rroots.push(move rp)
+    rs.update_pieces(move rroots, Viewport.default(), 0.0f32, .None)?
+    let ra = Atlas.from_package(rs.package)?
+    ra.prepare(rs)?
+    assert ra.dropped == 0u64 && ra.quads.len() > 300u64
+
+    // 2) 100 tabs Home/End jump cleanly (matching origin/main caps.rs flex-wrap: wrap; width: 100%)
+    let tpkg = acp_pkg("tabs{flex-direction:row;flex-wrap:wrap;width:100%}tab{width:40px;height:24px}")?
+    let ts = Surface.new(move tpkg)
+    let tlist = Vec.with_capacity<Piece>(100u64)
+    for i in 0u64..100u64 {
+        tlist.push(Piece.element("tab", j_obj_kv([("id", j_str("t${fmt_u64(i)}")), ("value", j_str("v${fmt_u64(i)}"))]), fmt_u64(i), Vec.new<Piece>()))
+    }
+    let tabs_el = Piece.element("tabs", j_obj_kv([("id", j_str("tabs")), ("value", j_str("v0")), ("onChange", j_str("pick"))]), "", move tlist)
+    let troots = Vec.new<Piece>(); troots.push(move tabs_el)
+    ts.update_pieces(move troots, Viewport.default(), 0.0f32, .None)?
+    let _ = ts.event(j_obj_kv([("type", j_str("focus")), ("node", j_str("t0"))]))?
+    let _ = ts.event(j_obj_kv([("type", j_str("key")), ("key", j_str("End"))]))?
+    assert ts.router.input.focus == "t99"
+    let _ = ts.event(j_obj_kv([("type", j_str("key")), ("key", j_str("Home"))]))?
+    assert ts.router.input.focus == "t0"
+
+    // 3) Virtualize 100,000 keyed items + 500,000px container layout
+    let vkeys = Vec.with_capacity<str>(100000u64)
+    for i in 0u64..100000u64 { vkeys.push("k${fmt_u64(i)}") }
+    let wobj = j_empty_obj()
+    let vpieces = virtualize_window(
+        "big", vkeys.view_of(), 40.0f64, 10u64, 4u64, 2_000_000.0f32,
+        |idx: u64, key: str| -> Piece {
+            Piece.element("button", j_obj_kv([("id", j_str("r${fmt_u64(idx)}")), ("key", j_str(key))]), key, Vec.new<Piece>())
+        },
+        mut wobj,
+    )?
+    let wmeta = j_get(wobj, "big")
+    assert j_get_u64(wmeta, "from") == .Some(49996u64)
+    assert j_get_u64(wmeta, "to") == .Some(50014u64)
+    assert j_get_u64(wmeta, "total") == .Some(100000u64)
+    assert vpieces.len() == 20u64 // lead spacer + 18 rows + tail spacer
+    let tall_pkg = acp_pkg("#wrap{width:200px;height:300px;overflow:scroll;flex-direction:column}#tall{width:200px;height:500000px;flex-shrink:0}")?
+    let tall_s = Surface.new(move tall_pkg)
+    let tch = Vec.new<Piece>()
+    tch.push(Piece.element("panel", j_obj_kv([("id", j_str("tall"))]), "", Vec.new<Piece>()))
+    let wch = Vec.new<Piece>()
+    wch.push(Piece.element("panel", j_obj_kv([("id", j_str("wrap"))]), "", move tch))
+    let r_tall = Vec.new<Piece>()
+    r_tall.push(Piece.element("screen", j_empty_obj(), "", move wch))
+    tall_s.update_pieces(move r_tall, Viewport.default(), 0.0f32, .None)?
+    let tall_i = tall_s.tree.find_index("tall") ?? 0u64
+    let wrap_i = tall_s.tree.find_index("wrap") ?? 0u64
+    assert tall_s.tree.nodes[tall_i].local.height == 500000.0f32
+    assert tall_s.tree.nodes[wrap_i].scroll_limit == 499700.0f32
+
+    // 4) Editing up to 4 MiB ceiling
+    assert MAX_EDIT_BYTES == 4u64 * 1024u64 * 1024u64
+    let one_mib_b = std.bytes.Bytes.with_capacity(1024u64 * 1024u64)
+    for _ in 0u64..(1024u64 * 1024u64) { one_mib_b.push_byte(97u8) }
+    let one_mib = one_mib_b.to_str() catch { _ => "" }
+    let c0 = EditContent.new("", .None)
+    let (next, sel) = c0.replace(Selection.at(0u64), one_mib)?
+    assert next.len() == 1024u64 * 1024u64 && sel.caret == 1024u64 * 1024u64
+    let over3_b = std.bytes.Bytes.with_capacity(3u64 * 1024u64 * 1024u64 + 1u64)
+    for _ in 0u64..(3u64 * 1024u64 * 1024u64 + 1u64) { over3_b.push_byte(98u8) }
+    let over3 = over3_b.to_str() catch { _ => "" }
+    let over_ok = try { let _ = EditContent.new(next, .Some(sel)).replace(sel, over3)?; true } catch { _ => false }
+    assert !over_ok
+
+    // 5) Shaping cache evicts LRU half instead of clearing everything!
+    let fonts = Fonts.empty()
+    fonts.add("system", acp_make_wide_ttf())?
+    let st = TextStyle.default(); st.wrap = false
+    let _ = fonts.paragraph("hot", st, 400.0f32)
+    let _ = fonts.paragraph("cold", st, 400.0f32)
+    for i in 0u64..(MAX_CACHE_ENTRIES - 2u64) {
+        if i == MAX_CACHE_ENTRIES - 100u64 { let _ = fonts.paragraph("hot", st, 400.0f32) }
+        let _ = fonts.paragraph(fmt_u64(i), st, 400.0f32)
+    }
+    assert fonts.cache_entries() == MAX_CACHE_ENTRIES
+    let _ = fonts.paragraph("overflow", st, 400.0f32)
+    assert fonts.cache_entries() == MAX_CACHE_ENTRIES / 2u64 + 1u64
+    // Calling "hot" must NOT increase cache_entries (it survived LRU eviction!), whereas "cold" WAS evicted!
+    let after_evict = fonts.cache_entries()
+    let _ = fonts.paragraph("hot", st, 400.0f32)
+    assert fonts.cache_entries() == after_evict
+    let _ = fonts.paragraph("cold", st, 400.0f32)
+    assert fonts.cache_entries() == after_evict + 1u64
+
+    // 6) Lifted input limits: 120-char pointer ID, 40 simultaneous contacts, 80 overlays
+    let ipkg = acp_pkg("#btn{width:200px;height:80px;background:#334455}")?
+    let isurf = Surface.new(move ipkg)
+    let ich = Vec.new<Piece>()
+    ich.push(Piece.element("button", j_obj_kv([("id", j_str("btn")), ("onPress", j_str("go"))]), "Go", Vec.new<Piece>()))
+    let iroots = Vec.new<Piece>()
+    iroots.push(Piece.element("screen", j_obj_kv([("id", j_str("root"))]), "", move ich))
+    isurf.update_pieces(move iroots, Viewport.default(), 0.0f32, .None)?
+    let bi = isurf.tree.find_index("btn") ?? 0u64
+    let bc = isurf.tree.nodes[bi].bounds.center()
+    let long_id: str = "xr-controller-"
+    for _ in 0u64..120u64 { long_id.push("a") }
+    assert isurf.event(j_obj_kv([("type", j_str("pointerdown")), ("id", j_str(long_id)), ("x", j_f32(bc.x)), ("y", j_f32(bc.y))]))?
+    assert isurf.event(j_obj_kv([("type", j_str("pointerup")), ("id", j_str(long_id)), ("x", j_f32(bc.x)), ("y", j_f32(bc.y))]))?
+    for i in 0u64..40u64 {
+        assert isurf.event(j_obj_kv([("type", j_str("touchstart")), ("id", j_u64(i)), ("x", j_f32(bc.x)), ("y", j_f32(bc.y))]))?
+    }
+    assert isurf.router.input.contacts.len() == 40u64
+    assert isurf.event(j_obj_kv([("type", j_str("cancel"))]))?
+    for i in 0u64..80u64 {
+        assert isurf.event(j_obj_kv([
+            ("type", j_str("push")),
+            ("screen", j_obj_kv([("tag", j_str("dialog")), ("props", j_obj_kv([("id", j_str("ov-${fmt_u64(i)}"))])), ("children", j_arr([])), ("text", j_str(""))])),
+        ]))?
+    }
+    assert isurf.overlays.len() == 80u64
+}

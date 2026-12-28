@@ -6,6 +6,8 @@ import fs from 'node:fs'
 import {createHash} from 'node:crypto'
 import {fileURLToPath} from 'node:url'
 import {initFixture,listenLocal,openGPU,previewFiles} from '../tests/runtime/harness.mjs'
+import {diagnose as runWebGpuDiagnose} from '../tests/runtime/diagnostics-view.mjs'
+import {shots as presetShots} from '../tests/runtime/shots.mjs'
 
 const dir=process.argv[2], channel=path.basename(dir)
 const engineRoot=fileURLToPath(new URL('..',import.meta.url))
@@ -37,10 +39,11 @@ async function loadScene(q){
   const manifest=fs.readFileSync(path.join(q.dir,'manifest.json'))
   if(hash(manifest)!==seal)throw Error('Manifest changed during preview')
   const {files}=JSON.parse(manifest)
+  const ordersName = Object.hasOwn(files, 'orders.venom') ? 'orders.venom' : 'orders.psbc'
   const candidate=new Map()
   if(q.candidate){
     if(q.candidate.parent!==seal)throw Error('Candidate belongs to a different build')
-    for(const [name,id] of [['orders.psbc','code'],['world.json','world']]){
+    for(const [name,id] of [[ordersName,'code'],['world.json','world']]){
       const data=fs.readFileSync(path.join(q.work,name))
       if(hash(data)!==q.candidate[id])throw Error('Changed candidate '+name)
       candidate.set(name,data)
@@ -55,7 +58,7 @@ async function loadScene(q){
   }
   // Keep WebGPU resources for script and lighting edits. Rebuild the
   // deterministic simulation at the requested tick using the new bytecode.
-  const signature=String(!!q.compact)+'/'+Object.entries(files).filter(([n])=>!['orders.psbc','world.json','manifest.json'].includes(n))
+  const signature=String(!!q.compact)+'/'+Object.entries(files).filter(([n])=>!['orders.venom','orders.psbc','world.json','manifest.json'].includes(n))
     .map(([n,f])=>n+'='+f.sha256).sort().join(',')
   if(active && active.signature===signature && active.width===width && active.height===height && !active.page.isClosed()){
     const changed=await active.page.evaluate(({text,code})=>{
@@ -63,6 +66,7 @@ async function loadScene(q){
       const stable=project=>{
         const copy=structuredClone(project)
         delete copy.scripts
+        delete copy.files
         for(const key of ['sun','sunStrength','clouds','rain','fog','wind','exposure','dayCycle'])delete copy.game.environment[key]
         return JSON.stringify(copy)
       }
@@ -74,10 +78,10 @@ async function loadScene(q){
       window.opening=initial
       window.world=next
       return true
-    },{text:read('world.json').toString(),code:read('orders.psbc').toString('base64')})
+    },{text:read('world.json').toString(),code:read(ordersName).toString('base64')})
     if(changed){
       active.key=key
-      active.code=read("orders.psbc")
+      active.code=read(ordersName)
       return {warm,loaded:false,reloaded:true}
     }
   }
@@ -108,7 +112,7 @@ async function loadScene(q){
         return route.fulfill({body:manifest,contentType:'application/json'})
       }
       const file=Object.hasOwn(files,name)&&files[name]
-      if(!file&&(name==='audio.mjs'||name==='audio-graphs.mjs')){
+      if(!file&&(name==='audio.mjs'||name==='audio-graphs.mjs'||name==='levels.mjs')){
         return route.fulfill({body:fs.readFileSync(path.join(engineRoot,'web',name)),contentType:'text/javascript'})
       }
       if(!file||file.path!=='app-'+build+'/'+name||name.includes('..'))return route.abort()
@@ -129,7 +133,7 @@ async function loadScene(q){
       window.shownLevel=levelNow()
     },app)
     await active?.page.close()
-    active={page,key,signature,width,height,code:read("orders.psbc"),build}
+    active={page,key,signature,width,height,code:read(ordersName),build}
     return {warm,loaded:true}
   }catch(e){await page.close();throw e}
 }
@@ -349,6 +353,139 @@ async function renderClipAudio({spec,tick,samples,recording,build,app}){
     const [{Occlusion},{SoundProbe}]=await Promise.all([import('./'+app+'/audio-graphs.mjs'),import('./'+app+'/player.js')])
     if(m.occlusion)probe=new Occlusion(SoundProbe,m.occlusion)
   }
+  // Fallback physics-collider occlusion & dynamic entity-tied room tracking for WASM builds
+  // whose SoundProbe does not yet emit `{voice, obstruction}` / `{rooms}` rows directly.
+  const gm=baseAudio.graphMix||{}
+  const tiedZones=(gm.zones||[]).filter(z=>z&&typeof z.entity==='string')
+  const tiedEntityIds=[...new Set(tiedZones.map(z=>z.entity))]
+  const prevZonePos=new Map()
+  const occRaw=gm.spatial&&typeof gm.spatial==='object'?gm.spatial.occlusion:undefined
+  const occEnabled=Boolean(gm.spatial&&typeof gm.spatial==='object')&&occRaw!==false&&occRaw?.enabled!==false
+  const occCfg=occEnabled?{
+    defaultMat:{transmission:occRaw?.default?.transmission??0.12,lowpass:occRaw?.default?.lowpass??900},
+    materials:occRaw?.materials||{},
+    surfaces:occRaw?.surfaces||{},
+    layers:Array.isArray(occRaw?.layers)?occRaw.layers:[],
+    ignore:new Set(Array.isArray(occRaw?.ignore)?occRaw.ignore:[]),
+    rays:Math.max(1,Math.min(64,occRaw?.rays??5)),
+    radius:occRaw?.radius??0.35,
+    clearance:occRaw?.clearance??0.5,
+  }:null
+  const occBodies=[]
+  const dynamicBodyIds=[]
+  if(occCfg){
+    for(const ent of (world.scene?.entities||[])){
+      const body=ent?.components?.Body
+      if(!body||body.sensor)continue
+      const tr=ent.components?.Transform||{}
+      const kind=body.kind||'dynamic'
+      const pos=Array.isArray(tr.translation)&&tr.translation.length===3?[...tr.translation]:[0,0,0]
+      const rot=Array.isArray(tr.rotation)&&tr.rotation.length===4?[...tr.rotation]:[0,0,0,1]
+      const shape=body.shape||{type:'box',halfExtents:[0.5,0.5,0.5]}
+      let half=[0.5,0.5,0.5]
+      if(shape.type==='box'&&Array.isArray(shape.halfExtents))half=[...shape.halfExtents]
+      else if(shape.type==='sphere'&&Number.isFinite(shape.radius))half=[shape.radius,shape.radius,shape.radius]
+      else if(shape.type==='capsule'&&Number.isFinite(shape.radius))half=[shape.radius,shape.radius+(shape.halfHeight||0),shape.radius]
+      occBodies.push({id:ent.id,kind,pos,rot,half,layer:body.layer??0xffffffff})
+      if(kind!=='static'&&dynamicBodyIds.length<16)dynamicBodyIds.push(ent.id)
+    }
+  }
+  const DISC=[[1,0],[-1,0],[0,1],[0,-1],[0.70710677,0.70710677],[-0.70710677,-0.70710677],[0.70710677,-0.70710677],[-0.70710677,0.70710677]]
+  const occMaterial=b=>{
+    let mname=occCfg.surfaces[b.id]
+    if(!mname){
+      const hit=occCfg.layers.find(l=>(l.mask&b.layer)!==0)
+      if(hit)mname=hit.material
+    }
+    const m=mname&&occCfg.materials[mname]
+    return m?{transmission:m.transmission??occCfg.defaultMat.transmission,lowpass:m.lowpass??occCfg.defaultMat.lowpass}:occCfg.defaultMat
+  }
+  const rayHitBox=(ox,oy,oz,dx,dy,dz,maxD,b)=>{
+    const [cx,cy,cz]=b.pos,[hx,hy,hz]=b.half
+    const [qx,qy,qz,qw]=b.rot
+    // Rotate ray into box local frame by q^-1 = (-qx,-qy,-qz,qw)
+    const rx=ox-cx,ry=oy-cy,rz=oz-cz
+    const rotInv=(vx,vy,vz)=>{
+      const tx=2*(-qy*vz+qz*vy),ty=2*(-qz*vx+qx*vz),tz=2*(-qx*vy+qy*vx)
+      return [vx+qw*tx+(-qy*tz+qz*ty),vy+qw*ty+(-qz*tx+qx*tz),vz+qw*tz+(-qx*ty+qy*tx)]
+    }
+    const [lox,loy,loz]=rotInv(rx,ry,rz)
+    const [ldx,ldy,ldz]=rotInv(dx,dy,dz)
+    let tmin=0,tmax=maxD
+    const slab=(o,d,h)=>{
+      if(Math.abs(d)<1e-8)return o>=-h&&o<=h
+      const inv=1/d
+      let t1=(-h-o)*inv,t2=(h-o)*inv
+      if(t1>t2){const tmp=t1;t1=t2;t2=tmp}
+      if(t1>tmin)tmin=t1
+      if(t2<tmax)tmax=t2
+      return tmin<=tmax
+    }
+    if(!slab(lox,ldx,hx)||!slab(loy,ldy,hy)||!slab(loz,ldz,hz))return null
+    return tmin>=0&&tmin<=maxD?tmin:null
+  }
+  const measureFallbackPath=(eye,src)=>{
+    const lx=src[0]-eye[0],ly=src[1]-eye[1],lz=src[2]-eye[2]
+    const dist=Math.hypot(lx,ly,lz)
+    if(dist<0.002)return [1,20000,1,20000]
+    const dx=lx/dist,dy=ly/dist,dz=lz/dist
+    const px=Math.abs(dy)>0.9?1:0,py=Math.abs(dy)>0.9?0:1,pz=0
+    let ux=dy*pz-dz*py,uy=dz*px-dx*pz,uz=dx*py-dy*px
+    const ul=Math.hypot(ux,uy,uz)||1
+    ux/=ul;uy/=ul;uz/=ul
+    const vx=dy*uz-dz*uy,vy=dz*ux-dx*uz,vz=dx*uy-dy*ux
+    const nearC=Math.min(occCfg.clearance,0.5*dist),farC=occCfg.clearance
+    const rays=occCfg.rays,extra=Math.max(0,rays-1)
+    let passSum=0,hzSum=0
+    for(let ri=0;ri<rays;ri++){
+      let tx=src[0],ty=src[1],tz=src[2]
+      if(ri>0){
+        const j=ri-1
+        let ox,oy
+        if(j<DISC.length){ox=DISC[j][0];oy=DISC[j][1]}
+        else{const idx=(j-DISC.length)+0.5,r=Math.min(1,Math.sqrt(idx/Math.max(1,extra-DISC.length))),a=idx*2.3999632;ox=Math.cos(a)*r;oy=Math.sin(a)*r}
+        tx+=(ux*ox+vx*oy)*occCfg.radius;ty+=(uy*ox+vy*oy)*occCfg.radius;tz+=(uz*ox+vz*oy)*occCfg.radius
+      }
+      const sx=tx-eye[0],sy=ty-eye[1],sz=tz-eye[2],sd=Math.hypot(sx,sy,sz)
+      let oneT=1,oneLp=20000
+      if(sd>=0.002){
+        const rdx=sx/sd,rdy=sy/sd,rdz=sz/sd
+        for(const b of occBodies){
+          if(occCfg.ignore.has(b.id))continue
+          const ht=rayHitBox(eye[0],eye[1],eye[2],rdx,rdy,rdz,sd-0.001,b)
+          if(ht!==null&&ht>=nearC&&ht<=sd-farC){
+            const m=occMaterial(b)
+            oneT*=m.transmission
+            if(m.lowpass<oneLp)oneLp=m.lowpass
+          }
+        }
+      }
+      passSum+=oneT;hzSum+=oneLp
+    }
+    return [passSum/rays,hzSum/rays,1,20000]
+  }
+  const graphSpecs=baseAudio.graphs||{}
+  const graphCues=baseAudio.cues||{}
+  const isContinuousCue=cue=>{
+    const gname=graphCues[cue]?.graph??cue
+    return Boolean(graphSpecs[gname]?.continuous)
+  }
+  const finiteCueSamples=cue=>{
+    const gname=graphCues[cue]?.graph??cue
+    const dur=graphSpecs[gname]?.duration
+    return Number.isFinite(dur)?Math.ceil(dur*48000):48000
+  }
+  const fallbackTracked=[]
+  let fallbackVoiceSeq=0
+  const streamCfg=world.game?.play?.levels?.cells?.stream
+  const streamCellSize=world.game?.play?.levels?.cells?.size||0
+  const streamFocusId=streamCfg?.recenter!=null?(Array.isArray(streamCfg.focus)?streamCfg.focus[0]:world.game?.play?.levels?.cells?.focus):null
+  let prevFocusPos=null
+  const recenterShift=[0,0,0]
+  const sampleActors=ids=>{
+    if(!ids.length||typeof g.motion_sample!=='function')return {}
+    try{return JSON.parse(g.motion_sample(ids,1))?.actors||{}}catch{return {}}
+  }
   const rooms=[]
   const acoustics=[]
   const listeners=[]
@@ -405,20 +542,134 @@ async function renderClipAudio({spec,tick,samples,recording,build,app}){
     const lens=resolveLens()
     const play=JSON.parse(g.hud()).play
     const tension=typeof play?.tension==='number'?Math.max(0,Math.min(1,play.tension)):0
-    const ear=heard(lens,play?.soundFrame)
+    // Detect floating-origin recenter shift when WASM hud does not yet emit `play.soundFrame`.
+    let effSoundFrame=play?.soundFrame
+    let synthShift=false
+    if(!effSoundFrame&&streamFocusId&&streamCellSize>0){
+      const fa=sampleActors([streamFocusId])[streamFocusId]
+      const fp=fa?.translation
+      if(Array.isArray(fp)&&fp.length===3){
+        if(prevFocusPos){
+          for(let ax=0;ax<3;ax++){
+            const jump=prevFocusPos[ax]-fp[ax]
+            if(Math.abs(jump)>=streamCellSize*0.8){
+              recenterShift[ax]+=Math.round(jump/streamCellSize)*streamCellSize
+            }
+          }
+        }
+        prevFocusPos=[...fp]
+      }
+      if(recenterShift[0]||recenterShift[1]||recenterShift[2]){
+        effSoundFrame={offset:recenterShift,carried:true}
+        synthShift=true
+      }
+    }
+    const ear=heard(lens,effSoundFrame)
     const sample=(t-baseTick)*800
     const batch=JSON.parse(g.events(eventCursor))
     eventCursor+=batch.length
     const measured=probe?.measure(g,lens.eye,batch)||[]
     if(probe?.error)throw Error('Occlusion: '+probe.error)
-    for(const {voice,obstruction} of measured)if(voice!=null&&sample<totalSamples)acoustics.push({voice,sample,obstruction})
-    const place=measured.find(r=>r.rooms)
+    const hasNativeRooms=measured.some(r=>Array.isArray(r?.rooms))
+    const hasNativeObs=measured.some(r=>r?.voice!=null&&Array.isArray(r?.obstruction)&&r.obstruction.length===4)
+    for(const {voice,obstruction} of measured)if(voice!=null&&Array.isArray(obstruction)&&obstruction.length===4&&sample<totalSamples)acoustics.push({voice,sample,obstruction})
+    let place=measured.find(r=>Array.isArray(r?.rooms))
+    // Fallback entity-tied rooms pose tracking when SoundProbe didn't emit `{rooms}` rows
+    if(!hasNativeRooms&&tiedZones.length&&sample<totalSamples){
+      const sampled=sampleActors(tiedEntityIds)
+      const roomRows=[]
+      let bestSend=0,bestZone=null
+      for(const z of tiedZones){
+        const a=sampled[z.entity]
+        const ent=world.scene?.entities?.find(e=>e.id===z.entity)
+        const basePos=a?.translation??ent?.components?.Transform?.translation
+        if(!Array.isArray(basePos)||basePos.length!==3)continue
+        const pos=[basePos[0]+(synthShift?recenterShift[0]:0),basePos[1]+(synthShift?recenterShift[1]:0),basePos[2]+(synthShift?recenterShift[2]:0)]
+        const rot=Array.isArray(a?.rotation)&&a.rotation.length===4?a.rotation:(ent?.components?.Transform?.rotation??[0,0,0,1])
+        const prev=prevZonePos.get(z.id)
+        const isCut=t===baseTick||ear.cut
+        const vel=prev&&!isCut?[(pos[0]-prev[0])*60,(pos[1]-prev[1])*60,(pos[2]-prev[2])*60]:[0,0,0]
+        prevZonePos.set(z.id,pos)
+        roomRows.push({zone:z.id,at:pos,rotation:rot,velocity:vel,level:1})
+        if(Array.isArray(z.center)&&Array.isArray(z.halfExtents)){
+          const [rx,ry,rz]=[ear.eye[0]-pos[0],ear.eye[1]-pos[1],ear.eye[2]-pos[2]]
+          const [qx,qy,qz,qw]=[-rot[0],-rot[1],-rot[2],rot[3]]
+          const [tx,ty,tz]=[2*(qy*rz-qz*ry),2*(qz*rx-qx*rz),2*(qx*ry-qy*rx)]
+          const lx=rx+qw*tx+(qy*tz-qz*ty),ly=ry+qw*ty+(qz*tx-qx*tz),lz=rz+qw*tz+(qx*ty-qy*tx)
+          const dx=Math.max(0,Math.abs(lx-z.center[0])-z.halfExtents[0])
+          const dy=Math.max(0,Math.abs(ly-z.center[1])-z.halfExtents[1])
+          const dz=Math.max(0,Math.abs(lz-z.center[2])-z.halfExtents[2])
+          const d=Math.hypot(dx,dy,dz)
+          const send=d===0?(z.send??0):(z.fade>0&&d<z.fade?(z.send??0)*(1-d/z.fade):0)
+          if(send>bestSend){bestSend=send;bestZone=z.id}
+        }
+      }
+      place={rooms:roomRows,...(bestZone?{room:{zone:bestZone,send:bestSend}}:{}),cut:false}
+    }
     if(place)rooms.push({sample,rooms:place.rooms})
     listeners.push({
       sample,
       eye:ear.eye,target:ear.target,roll:ear.roll,
-      cut:t===baseTick||ear.cut||!!place?.cut,tension,...(place?.room&&{room:place.room})
+      cut:t===baseTick||t===1||ear.cut||!!place?.cut,tension,...(place?.room&&{room:place.room})
     })
+    const batchFallbackObs=new Map()
+    if(occCfg&&!hasNativeObs){
+      if(dynamicBodyIds.length){
+        const dyn=sampleActors(dynamicBodyIds)
+        for(const b of occBodies){
+          const a=dyn[b.id]
+          if(Array.isArray(a?.translation)&&a.translation.length===3)b.pos=[...a.translation]
+          if(Array.isArray(a?.rotation)&&a.rotation.length===4)b.rot=[...a.rotation]
+        }
+      }
+      for(const e of batch){
+        if(e.kind!=='audio'&&!(baseAudio.events&&Object.hasOwn(baseAudio.events,e.kind)))continue
+        let pkt
+        if(e.kind==='audio'){try{pkt=JSON.parse(e.detail)}catch{continue}}
+        else{const m=baseAudio.events[e.kind];pkt=typeof m==='string'?{cue:m}:(m&&typeof m==='object'?m:null)}
+        if(!pkt||typeof pkt!=='object'||pkt.cursor)continue
+        const delta=Number.isInteger(pkt.offsetSamples)&&pkt.offsetSamples>=0&&pkt.offsetSamples<800?pkt.offsetSamples:0
+        const evS=(e.tick-baseTick)*800+delta
+        if(pkt.move){
+          for(const tv of fallbackTracked){
+            if(tv.name===pkt.move&&!tv.replaced){
+              const dt=Math.max(0,evS-tv.epoch)/48000
+              tv.at=Array.isArray(pkt.at)?[...pkt.at]:[tv.at[0]+tv.vel[0]*dt,tv.at[1]+tv.vel[1]*dt,tv.at[2]+tv.vel[2]*dt]
+              tv.vel=Array.isArray(pkt.velocity)?[...pkt.velocity]:[0,0,0]
+              tv.epoch=evS
+            }
+          }
+          continue
+        }
+        if(pkt.stop){
+          for(const tv of fallbackTracked){
+            if(tv.name===pkt.stop&&!tv.replaced){tv.stopped=true;tv.end=Math.min(tv.end,evS+48000)}
+          }
+          continue
+        }
+        if(pkt.cue&&Array.isArray(pkt.at)&&pkt.at.length===3){
+          if(e.voice==null)e.voice='v'+(fallbackVoiceSeq++)
+          const isC=isContinuousCue(pkt.cue)
+          const vname=isC?(pkt.instance??pkt.cue):e.voice
+          if(isC){
+            for(const tv of fallbackTracked){
+              if(tv.name===vname){tv.replaced=true;if(!tv.stopped)tv.end=Math.min(tv.end,evS)}
+            }
+          }
+          const end=isC?Number.MAX_SAFE_INTEGER:(evS+finiteCueSamples(pkt.cue)*2+800)
+          fallbackTracked.push({name:vname,voice:e.voice,replaced:false,stopped:false,start:evS,end,at:[...pkt.at],vel:Array.isArray(pkt.velocity)?[...pkt.velocity]:[0,0,0],epoch:evS})
+        }
+      }
+      for(const tv of fallbackTracked){
+        const smp=Math.max(sample,tv.start)
+        if(tv.start>=sample+800||tv.end<=smp||smp>=totalSamples)continue
+        const dt=Math.max(0,smp-tv.epoch)/48000
+        const src=[tv.at[0]+tv.vel[0]*dt,tv.at[1]+tv.vel[1]*dt,tv.at[2]+tv.vel[2]*dt]
+        const obs=measureFallbackPath(lens.eye,src)
+        acoustics.push({voice:tv.voice,sample:smp,obstruction:obs})
+        batchFallbackObs.set(tv.voice,obs)
+      }
+    }
     for(let idx=0;idx<batch.length;idx++){
       const e=batch[idx]
       const mapped=baseAudio.events&&Object.hasOwn(baseAudio.events,e.kind)?baseAudio.events[e.kind]:null
@@ -446,16 +697,22 @@ async function renderClipAudio({spec,tick,samples,recording,build,app}){
         continue
       }
       const delta=Number.isInteger(data.offsetSamples)&&data.offsetSamples>=0&&data.offsetSamples<800?data.offsetSamples:0
-      const sample=(e.tick-baseTick)*800+delta
-      if(sample<0||sample>=totalSamples)continue
+      const evSample=(e.tick-baseTick)*800+delta
+      if(evSample<0||evSample>=totalSamples)continue
       const clean={...data}
       delete clean.offsetSamples
+      if(typeof clean.spatial!=='object'||clean.spatial===null||Array.isArray(clean.spatial))delete clean.spatial
+      if(synthShift&&Array.isArray(clean.at)&&clean.at.length===3){
+        clean.at=[clean.at[0]+recenterShift[0],clean.at[1]+recenterShift[1],clean.at[2]+recenterShift[2]]
+      }
       clean.id='ev-'+e.tick+'-'+(eventCursor-batch.length+idx)
       clean.tick=e.tick
-      clean.sample=sample
+      clean.sample=evSample
       if(e.voice!=null){
         clean.voice=e.voice
-        clean.obstruction=measured.find(r=>r.voice===e.voice)?.obstruction
+        const nativeObs=measured.find(r=>r.voice===e.voice&&Array.isArray(r.obstruction)&&r.obstruction.length===4)?.obstruction
+        const obs=nativeObs??batchFallbackObs.get(e.voice)
+        if(obs)clean.obstruction=obs
       }
       events.push(clean)
     }
@@ -565,12 +822,97 @@ async function sweep(q,status,page){
   return {...status,tiles,columns,warmup,jitter,resolution:[width,height],...details,
     tick:tiles[0].tick,lenses:tiles.map(t=>t.lens),browser:browser.version()}
 }
+async function runDiagnose(q,status,page){
+  const {width,height,work,build,seal}=q
+  const args={
+    tick:q.tick,
+    warmup:q.warmup??8,
+    profile:q.profile??(q.compact?'compact':'standard'),
+    shot:q.shot,
+    camera:q.camera,
+    entity:q.entity,
+    part:q.part,
+    isolate:q.isolate??Boolean(q.entity),
+    passes:Array.isArray(q.passes)&&q.passes.length?q.passes:['color'],
+    overlays:Array.isArray(q.overlays)?q.overlays:[],
+    navigation:q.navigation,
+    groundY:q.groundY,
+    xray:q.xray===true,
+    shadowHighlight:q.shadowHighlight,
+    delayPages:q.delayPages,
+  }
+  const manifest=JSON.parse(fs.readFileSync(path.join(q.dir,'manifest.json'),'utf8'))
+  const recordingText=typeof q.recording==='string'?q.recording:q.recording?JSON.stringify(q.recording):undefined
+  const recording=typeof q.recording==='string'?JSON.parse(q.recording):q.recording??null
+  step('diagnose',0,args.passes.length+1)
+  await page.evaluate(({seed,seat,commands,hasRecording})=>{
+    leavePast()
+    if(!hasRecording){
+      if(window.opening)g.restore(window.opening)
+      if(seed!=null||(Array.isArray(commands)&&commands.length)){
+        g.reset(seed??world.game.seed,seat??0)
+        for(const [i,cmd] of (commands??[]).entries()){
+          g.command(typeof cmd==='string'?cmd:JSON.stringify({seat:seat??0,id:'diag-'+i,...cmd}))
+        }
+      }
+    }
+  },{seed:q.seed,seat:q.seat,commands:q.commands,hasRecording:Boolean(recording)})
+  const deviceInfo=await page.evaluate(()=>{
+    try{return JSON.parse(r.report()).device??null}catch{return null}
+  })
+  const report={
+    verdict:'error',
+    runner:'browser',
+    profile:args.profile,
+    build:build||active.build,
+    seal:seal??null,
+    browser:browser.version(),
+    adapter:deviceInfo?.adapter??deviceInfo?.description??'webgpu',
+    platform:process.platform+' '+process.arch,
+    viewport:{width,height},
+    captures:[],
+    errors:[],
+    external:[],
+    harness:hash(fs.readFileSync(new URL(import.meta.url))),
+    presentedFile:'presented.png',
+    ...status,
+  }
+  const snap=async(name)=>{
+    const png=await page.screenshot({type:'png',timeout:15000})
+    fs.writeFileSync(path.join(work,name+'.png'),png)
+    step('diagnose')
+  }
+  await runWebGpuDiagnose({
+    args,
+    recording,
+    recordingText,
+    page,
+    report,
+    shots:presetShots,
+    folder:'app-'+active.build,
+    manifest,
+    snap,
+    output:work,
+  })
+  fs.writeFileSync(path.join(work,'report.json'),JSON.stringify(report))
+  return {
+    ok:true,
+    ...status,
+    reportFile:'report.json',
+    presentedFile:'presented.png',
+    verdict:report.verdict,
+    browser:report.browser,
+    adapter:report.adapter,
+    ...(report.reason?{reason:report.reason}:{}),
+  }
+}
 async function capture(q){
   const {views,width,height,tick,warmup,frames,fps,work}=q
   if(q.pathTrace)throw Error('Only the native preview worker traces pictures')
   const status=await loadScene(q),page=current=active.page
   // The warm renderer is reused. Set the presentation-only debug pass for this request alone.
   await page.evaluate(on=>{r.set_debug_draw?.(on);r.interface_close?.()},q.debugDraw===true)
+  if(q.op==='diagnose'||q.mode==='diagnose')return runDiagnose(q,status,page)
   if(q.series)return sweep(q,status,page)
   const digest=await page.evaluate(pose,{tick,recording:q.recording})
   if(q.interface)await page.evaluate(openInterface,{options:q.interface,size:[width,height],app:'app-'+active.build,tick,profile:q.compact?'compact':'standard'})

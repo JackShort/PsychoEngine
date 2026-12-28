@@ -21,6 +21,8 @@ pub struct KeptRun<M> {
     pub name: str
     pub experiment: bool
     pub run: world.Run<M, world.NoPlugins>
+    /// Cloned live boxed `PluginSet` handle captured at snapshot time (`0u64` when none).
+    pub plugin_handle: u64 = 0u64
 }
 
 fn is_run_change(op: str) -> bool {
@@ -39,78 +41,224 @@ fn tick_of(args: std.json.Value, key: str, default_val: u32) -> Result<u32, Engi
 fn RunnerHost.change<M: world.GameplayModule>(mut host: RunnerHost<M>, session_id: str, op: str, args: std.json.Value) -> Result<str, EngineFault> {
     if op == "run.forget" { return host.forget_snapshot(session_id, j_req_str(args, "snapshot")?) }
     let id = j_req_str(args, "run")?
-    if host.run_of(session_id, id) is .None { return .Err(no_such_run(id)) }
-    let .Some(mr) = host.runs.remove(id) else { return .Err(no_such_run(id)) }
-    let now = mr.run.state.tick
-    let expected = tick_of(args, "expectedTick", now)
-    let out: Result<str, EngineFault> = match expected {
-        .Err(f) => .Err(move f)
-        .Ok(tick) => if tick == now {
-            host.change_run(mut mr, op, args)
-        } else {
-            .Err(EngineFault.with_detail(
-                "tick_conflict",
-                "Read the current run tick before sending another input",
-                "{\"tick\":${now},\"digest\":\"${mr.run.digest()}\"}",
-            ))
-        }
+    let .Some(idx) = host.runs.index_of(id) else { return .Err(no_such_run(id)) }
+    if host.runs.val(idx).session_id != session_id { return .Err(no_such_run(id)) }
+    let now = host.runs.val(idx).run.state.tick
+    let expected = tick_of(args, "expectedTick", now)?
+    if expected != now {
+        return .Err(EngineFault.with_detail(
+            "tick_conflict",
+            "Read the current run tick before sending another input",
+            "{\"tick\":${now},\"digest\":\"${host.runs.val(idx).run.digest()}\"}",
+        ))
     }
-    if op == "run.stop" && out is .Ok(_) { return move out }
-    let _ = host.runs.insert(move id, move mr)
-    move out
-}
-
-priv fn RunnerHost.change_run<M: world.GameplayModule>(
-    mut host: RunnerHost<M>,
-    mut mr: ManagedRun<M>,
-    op: str,
-    args: std.json.Value,
-) -> Result<str, EngineFault> {
-    let failed = |why: str| EngineFault.new("sim_error", why)
-    if op == "run.fork" { return host.branch_run(mut mr, args) }
-    if op == "run.snapshot" { return host.keep_run(mut mr, args) }
+    if op == "run.stop" {
+        let out = with_members(host.runs.val(idx).info(), ",\"stopped\":true")
+        host.close_compiled(id)
+        if host.runs.remove(id) is .Some(mr) {
+            host.close_plugin_handle(mr.plugin_handle)
+        }
+        return .Ok(out)
+    }
+    if op == "run.fork" {
+        let fork_tick = tick_of(args, "tick", 0u32)?
+        let exp_flag = j_opt_bool(args, "experiment", false)
+        let hooks = host.world_hooks
+        let forked = host.runs.with_val_mut_arg(idx, (fork_tick, exp_flag, hooks), |mut mr: ManagedRun<M>, move p: (u32, bool, Option<WorldPluginHooks>)| -> Result<(ManagedRun<M>, str), EngineFault> {
+            let (ft, ef, hk) = p
+            let cvec = Vec.new<EngineCompiledSession>()
+            let (run, child_handle) = match fork_project_run_live(mut mr.run, ft, hk, mr.plugin_handle, mut cvec) {
+                .Ok(pair) => move pair
+                .Err(why) => return .Err(EngineFault.new("sim_error", why))
+            }
+            .Ok((ManagedRun {
+                id: ""
+                session_id: mr.session_id.clone()
+                revision: mr.run.revision_at(ft, mr.revision)
+                origin: .Some(mr.id.clone())
+                experiment: mr.experiment || ef
+                run: move run
+                version: 0u32
+                stream: 0u32
+                plugin_handle: child_handle
+            }, mr.id.clone()))
+        })?
+        let (new_mr, parent_id) = move forked
+        let (_, info) = host.take_in(move new_mr)
+        return .Ok(with_members(info, ",\"parent\":\"${parent_id}\""))
+    }
+    if op == "run.snapshot" {
+        let held = 0u64
+        for i in 0u64..host.snapshots.len() { if host.snapshots[i].session_id == session_id { held += 1u64 } }
+        if held >= MAX_SNAPSHOTS {
+            return .Err(EngineFault.new("snapshot_limit", "a session keeps at most ${MAX_SNAPSHOTS} snapshots. Let go of one with run.forget"))
+        }
+        let snap_name = j_opt_str(args, "name") ?? ""
+        let hooks = host.world_hooks
+        let kept_pair = host.runs.with_val_mut_arg(idx, (move snap_name, hooks), |mut mr: ManagedRun<M>, move p: (str, Option<WorldPluginHooks>)| -> Result<(KeptRun<M>, str), EngineFault> {
+            let (nm, hk) = move p
+            let run = match mr.run.twin() {
+                .Ok(r) => move r
+                .Err(why) => return .Err(EngineFault.new("sim_error", why))
+            }
+            let snap_handle = match hk {
+                .Some(h) => h.call_clone_session(mr.plugin_handle)
+                .None => 0u64
+            }
+            let kept = KeptRun {
+                id: ""
+                session_id: mr.session_id.clone()
+                of_run: mr.id.clone()
+                revision: mr.revision.clone()
+                name: move nm
+                experiment: mr.experiment
+                run: move run
+                plugin_handle: snap_handle
+            }
+            let more = ",\"experiment\":${mr.experiment},\"stream\":${mr.stream},\"sequence\":${mr.run.events.len()}"
+            .Ok((move kept, more))
+        })?
+        let (kept, more) = move kept_pair
+        kept.id = host.mint("snap")
+        let out = with_members(kept.row(), more)
+        host.snapshots.push(move kept)
+        return .Ok(out)
+    }
+    if op == "run.restore" {
+        let wanted = j_req_str(args, "snapshot")?
+        let at = host.place_of_snapshot(session_id, wanted)?
+        let kept = match host.snapshots[at].run.twin() {
+            .Ok(r) => move r
+            .Err(why) => return .Err(EngineFault.new("sim_error", why))
+        }
+        let rev = host.snapshots[at].revision.clone()
+        let exp = host.snapshots[at].experiment
+        let restored_handle = match host.world_hooks {
+            .Some(h) => h.call_clone_session(host.snapshots[at].plugin_handle)
+            .None => 0u64
+        }
+        let cur_id = host.runs.val(idx).id.clone()
+        let cur_sess = host.runs.val(idx).session_id.clone()
+        let cur_origin: Option<str> = match host.runs.val(idx).origin {
+            .Some(o) => .Some(o.clone())
+            .None => .None
+        }
+        let cur_exp = host.runs.val(idx).experiment || exp
+        let cur_ver = host.runs.val(idx).version + 1u32
+        let cur_stream = host.runs.val(idx).stream + 1u32
+        let old_handle = host.runs.val(idx).plugin_handle
+        let restored = ManagedRun {
+            id: move cur_id
+            session_id: move cur_sess
+            revision: move rev
+            origin: move cur_origin
+            experiment: cur_exp
+            run: move kept
+            version: cur_ver
+            stream: cur_stream
+            plugin_handle: restored_handle
+        }
+        let out = with_members(restored.info(), ",\"restored\":\"${wanted}\"")
+        let _ = host.runs.insert(move id, move restored)
+        host.close_plugin_handle(old_handle)
+        return .Ok(out)
+    }
     if op == "run.input" {
-        let id = j_req_str(args, "id")?
-        let seat = j_opt_u64(args, "seat", 0u64)?
-        if seat > 255u64 { return .Err(EngineFault.new("invalid_request", "seat needs a whole number from 0 to 255")) }
-        let input = match j_field_json(args, "input") { .Some(s) => s, .None => "{}" }
-        let at = match mr.run.input(world.Command.input(id, tick_of(args, "tick", 0u32)?, seat.to_u8(), input)) {
-            .Ok(tick) => tick
-            .Err(why) => return .Err(failed(why))
+        if host.runs.val(idx).run.paused_error is .Some(_) {
+            return .Err(EngineFault.new("sim_error", "run paused after script error, seek first"))
         }
-        mr.version += 1u32
-        return .Ok("{\"scheduledTick\":${at},\"run\":${mr.info()}}")
+        let cmd_src: std.json.Value = match args.get_view("command") {
+            .Some(cv) => {
+                if !cv.is_object() {
+                    return .Err(EngineFault.new("invalid_request", "command must be a JSON object"))
+                }
+                cv.to_owned()
+            }
+            .None => args.clone()
+        }
+        let cmd_id = j_req_str(cmd_src, "id")?
+        if j_opt_str(cmd_src, "action") is .Some(act) && act != "input" {
+            return .Err(EngineFault.new("invalid_request", "unsupported command action '${act}'"))
+        }
+        let seat = j_opt_u64(cmd_src, "seat", 0u64)?
+        if seat > 255u64 { return .Err(EngineFault.new("invalid_request", "seat needs a whole number from 0 to 255")) }
+        let input = match j_field_json(cmd_src, "input") {
+            .Some(s) => if s == "null" { "{}" } else { s }
+            .None => "{}"
+        }
+        let cmd = world.Command.input(cmd_id, tick_of(cmd_src, "tick", 0u32)?, seat.to_u8(), input)
+        return host.runs.with_val_mut_arg(idx, move cmd, |mut mr: ManagedRun<M>, move c: world.Command| -> Result<str, EngineFault> {
+            let at = match mr.run.input(move c) {
+                .Ok(tick) => tick
+                .Err(why) => return .Err(EngineFault.new("sim_error", why))
+            }
+            mr.version += 1u32
+            .Ok(with_members(mr.info(), ",\"scheduledTick\":${at},\"scheduled\":${at}"))
+        })
     }
-    let receipts = mr.run.receipts.len()
-    let more = ""
     if op == "run.step" {
         let ticks = tick_of(args, "ticks", 1u32)?
         if ticks == 0u32 || ticks > MAX_PLAY_TICKS { return .Err(EngineFault.new("invalid_request", "ticks needs a whole number from 1 to ${MAX_PLAY_TICKS}")) }
-        // The ticks before one that fails have been played
-        mr.version += 1u32
-        if mr.run.step_n(ticks) is .Err(why) { return .Err(failed(why)) }
-        more = new_receipts(mr.run, receipts)
-    } else if op == "run.seek" {
-        let before = mr.run.state.tick
-        let target = tick_of(args, "tick", 0u32)?
-        mr.version += 1u32
-        let sought = mr.run.seek(target)
-        if mr.run.state.tick < before { mr.stream += 1u32 }
-        if sought is .Err(why) { return .Err(failed(why)) }
-    } else if op == "run.restore" {
-        let wanted = j_req_str(args, "snapshot")?
-        let at = host.place_of_snapshot(mr.session_id, wanted)?
-        let kept = match host.snapshots[at].run.twin() { .Ok(r) => move r, .Err(why) => return .Err(failed(why)) }
-        mr.run = move kept
-        mr.revision = host.snapshots[at].revision.clone()
-        if host.snapshots[at].experiment { mr.experiment = true }
-        mr.version += 1u32
-        mr.stream += 1u32
-        more = ",\"restored\":\"${wanted}\""
-    } else if op == "run.stop" {
-        more = ",\"stopped\":true"
+        let hooks = host.world_hooks
+        let cached_vec = Vec.new<EngineCompiledSession>()
+        if host.compiled.remove(id) is .Some(s) {
+            cached_vec.push(move s)
+        }
+        let stepped = host.runs.with_val_mut_arg(idx, (ticks, hooks, move cached_vec), |mut mr: ManagedRun<M>, move p: (u32, Option<WorldPluginHooks>, Vec<EngineCompiledSession>)| -> (Vec<EngineCompiledSession>, Result<str, EngineFault>) {
+            let (tks, hk, cvec) = move p
+            let receipts = mr.run.receipts.len()
+            mr.version += 1u32
+            if step_project_run_n_live(mut mr.run, tks, hk, mut mr.plugin_handle, mut cvec) is .Err(why) {
+                if mr.run.paused_error is .Some(err) {
+                    let more = new_receipts(mr.run, receipts)
+                    let fb = JsonOut.with_capacity(128u64)
+                    fb.push_raw(",\"failure\":{\"message\":")
+                    fb.push_str(err)
+                    fb.push_raw(",\"lastValidTick\":")
+                    fb.push_u64(mr.run.state.tick.to_u64())
+                    fb.push_raw(",\"retry\":\"run.seek\"}")
+                    return (move cvec, .Ok(with_members(mr.info(), "${more}${fb.into_str()}")))
+                }
+                return (move cvec, .Err(EngineFault.new("sim_error", why)))
+            }
+            mr.revision = mr.run.program_revision(mr.revision)
+            let more = new_receipts(mr.run, receipts)
+            (move cvec, .Ok(with_members(mr.info(), more)))
+        })
+        let (back_vec, res) = move stepped
+        if !back_vec.is_empty() {
+            if (try back_vec.pop()) is .Ok(s) {
+                let _ = host.compiled.insert(id, move s)
+            }
+        }
+        return res
     }
-    .Ok(with_members(mr.info(), more))
+    if op == "run.seek" {
+        let target = tick_of(args, "tick", 0u32)?
+        let hooks = host.world_hooks
+        let cached_vec = Vec.new<EngineCompiledSession>()
+        if host.compiled.remove(id) is .Some(s) {
+            cached_vec.push(move s)
+        }
+        let sought_pair = host.runs.with_val_mut_arg(idx, (target, hooks, move cached_vec), |mut mr: ManagedRun<M>, move p: (u32, Option<WorldPluginHooks>, Vec<EngineCompiledSession>)| -> (Vec<EngineCompiledSession>, Result<str, EngineFault>) {
+            let (tgt, hk, cvec) = move p
+            let before = mr.run.state.tick
+            mr.version += 1u32
+            let sought = seek_project_run_live(mut mr.run, tgt, hk, mut mr.plugin_handle, mut cvec)
+            if mr.run.state.tick < before { mr.stream += 1u32 }
+            mr.revision = mr.run.program_revision(mr.revision)
+            if sought is .Err(why) { return (move cvec, .Err(EngineFault.new("sim_error", why))) }
+            (move cvec, .Ok(mr.info()))
+        })
+        let (back_vec, res) = move sought_pair
+        if !back_vec.is_empty() {
+            if (try back_vec.pop()) is .Ok(s) {
+                let _ = host.compiled.insert(id, move s)
+            }
+        }
+        return res
+    }
+    .Ok(host.runs.val(idx).info())
 }
 
 /// The receipts from this place on, as a member of an answer
@@ -120,47 +268,9 @@ priv fn new_receipts<M: world.GameplayModule>(run: world.Run<M, world.NoPlugins>
     ",\"receipts\":${json_rows(rows.view_of())}"
 }
 
-priv fn RunnerHost.branch_run<M: world.GameplayModule>(mut host: RunnerHost<M>, mut mr: ManagedRun<M>, args: std.json.Value) -> Result<str, EngineFault> {
-    let run = match mr.run.fork(tick_of(args, "tick", 0u32)?) { .Ok(r) => move r, .Err(why) => return .Err(EngineFault.new("sim_error", why)) }
-    let (_, info) = host.take_in(ManagedRun {
-        id: ""
-        session_id: mr.session_id.clone()
-        revision: mr.revision.clone()
-        origin: .Some(mr.id.clone())
-        experiment: mr.experiment || j_opt_bool(args, "experiment", false)
-        run: move run
-        version: 0u32
-        stream: 0u32
-    })
-    .Ok(with_members(info, ",\"parent\":\"${mr.id}\""))
-}
-
 // ---------------------------------------------------------------------------
 // Snapshots
 // ---------------------------------------------------------------------------
-
-priv fn RunnerHost.keep_run<M: world.GameplayModule>(mut host: RunnerHost<M>, mut mr: ManagedRun<M>, args: std.json.Value) -> Result<str, EngineFault> {
-    let held = 0u64
-    for i in 0u64..host.snapshots.len() { if host.snapshots[i].session_id == mr.session_id { held += 1u64 } }
-    if held >= MAX_SNAPSHOTS {
-        return .Err(EngineFault.new("snapshot_limit", "a session keeps at most ${MAX_SNAPSHOTS} snapshots. Let go of one with run.forget"))
-    }
-    let run = match mr.run.twin() { .Ok(r) => move r, .Err(why) => return .Err(EngineFault.new("sim_error", why)) }
-    let id = host.mint("snap")
-    let kept = KeptRun {
-        id: id.clone()
-        session_id: mr.session_id.clone()
-        of_run: mr.id.clone()
-        revision: mr.revision.clone()
-        name: j_opt_str(args, "name") ?? ""
-        experiment: mr.experiment
-        run: move run
-    }
-    let more = ",\"experiment\":${mr.experiment},\"stream\":${mr.stream},\"sequence\":${mr.run.events.len()}"
-    let out = with_members(kept.row(), more)
-    host.snapshots.push(move kept)
-    .Ok(out)
-}
 
 priv fn KeptRun.row<M: world.GameplayModule>(k: KeptRun<M>) -> str {
     let jb = JsonOut.with_capacity(256u64)
@@ -183,7 +293,9 @@ priv fn RunnerHost.place_of_snapshot<M: world.GameplayModule>(host: RunnerHost<M
 
 priv fn RunnerHost.forget_snapshot<M: world.GameplayModule>(mut host: RunnerHost<M>, session_id: str, id: str) -> Result<str, EngineFault> {
     let at = host.place_of_snapshot(session_id, id)?
-    let _ = (try host.snapshots.remove(at)).ok()
+    if (try host.snapshots.remove(at)) is .Ok(kept) {
+        host.close_plugin_handle(kept.plugin_handle)
+    }
     .Ok("{\"id\":\"${id}\",\"status\":\"forgotten\"}")
 }
 
@@ -198,4 +310,38 @@ fn RunnerHost.list_snapshots<M: world.GameplayModule>(host: RunnerHost<M>, sessi
     }
     let page = paginate_rows(rows.view_of(), "${session_id}:${last}:${rows.len()}", j_opt_str(args, "cursor"), j_opt_u64(args, "limit", 25u64)?)?
     .Ok(page.to_json())
+}
+
+test "run.input accepts nested command object (sdk.py) and flat args, and reports error/different session" {
+    let host = RunnerHost.new<world.EchoGame>()
+    let .Ok(level) = world.echo_build_arcade() else { assert false; return }
+    let .Ok(echo) = world.Run.new(world.SimState.new(move level, 1u32, 3600u32, 0u8), world.EchoGame.new(), "echo") else { assert false; return }
+    let (rid, _) = host.add_run("s1", "r_1", move echo)
+
+    // Nested `command: {id, tick, action, input}` matching tests/e2e/sdk.py
+    let nested = object_value("{\"run\":\"${rid}\",\"expectedTick\":0,\"command\":{\"id\":\"move1\",\"tick\":1,\"action\":\"input\",\"input\":{\"record\":1,\"moveX\":1}}}")
+    let .Ok(in1) = host.change("s1", "run.input", nested) else { assert false; return }
+    assert in1.contains("\"scheduledTick\":1,\"scheduled\":1") && in1.contains("\"tick\":0,") && in1.contains("\"error\":null")
+
+    // Nested `command` with omitted tick schedules at current_tick + 1
+    let .Ok(st1) = host.change("s1", "run.step", object_value("{\"run\":\"${rid}\",\"expectedTick\":0,\"ticks\":10}")) else { assert false; return }
+    assert st1.contains("\"tick\":10,") && st1.contains("\"error\":null")
+    let omitted = object_value("{\"run\":\"${rid}\",\"expectedTick\":10,\"command\":{\"id\":\"escape\",\"action\":\"input\",\"input\":{\"moveX\":-1}}}")
+    let .Ok(in2) = host.change("s1", "run.input", omitted) else { assert false; return }
+    assert in2.contains("\"scheduledTick\":11,\"scheduled\":11")
+
+    // Flat args continue working identically
+    let flat = object_value("{\"run\":\"${rid}\",\"expectedTick\":10,\"id\":\"flat15\",\"tick\":15,\"input\":{\"moveX\":1}}")
+    let .Ok(in3) = host.change("s1", "run.input", flat) else { assert false; return }
+    assert in3.contains("\"scheduledTick\":15,")
+
+    // Unsupported action is rejected cleanly
+    let bad = object_value("{\"run\":\"${rid}\",\"expectedTick\":10,\"command\":{\"id\":\"bad\",\"action\":\"teleport\",\"input\":{}}}")
+    assert host.change("s1", "run.input", bad) is .Err(_)
+
+    // Cross-session access reports "different session"
+    match host.read("s2", "run.inspect", object_value("{\"run\":\"${rid}\"}")) {
+        .Err(f) => assert f.message.contains("different session")
+        .Ok(_) => { assert false }
+    }
 }

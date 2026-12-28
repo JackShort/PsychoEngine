@@ -1,26 +1,31 @@
 # Smoke and fire from recipes
 
-An agent, or a person, can simulate smoke, fire, explosions and steam by describing them. A recipe is a short JavaScript program that says where gas comes from and what acts on it. `fluid.build` saves it, simulates it on the graphics card and draws it. `fluid.inspect` looks closer. There is no visual editor.
+Describe a fire, plume, explosion or steam jet with a Venom program. `fluid.build` saves the recipe, simulates it on the graphics card and draws it. `fluid.inspect` retrieves the program, pictures or measurements. You can also use the expression syntax shown in `pe guide fluid`. Save the following program as `recipes/campfire.venom` in your project.
 
 The studio is for authoring. A game holds neither the simulator nor a recipe. For fluid that moves while a game runs, see the `fluids` plugin (`fluids.describe`).
 
-```js
-const p = params({ size: 0.2 })
-fluid({ cell: 0.02, seconds: 3, warm: 1 })
-ground()
-source("fire", cone(p.size, p.size * 0.6, 0.12).at(0, 0.07, 0), { fuel: 0.6, heat: 1200, rough: 0.7 })
-turbulence({ strength: 3, scale: 0.25, speed: 2 })
+```venom
+pub fn run(_state: str, input: str) -> Result<str, str> {
+    let s = Studio.new(input)
+    let size = s.number("size", 0.2)
+    s.fluid(cell: 0.02, seconds: 3.0, warm: 1.0)
+    s.ground()
+    s.source("fire", cone(size, size * 0.6, 0.12).at([0.0, 0.07, 0.0]),
+        fuel: 0.6, heat: 1200.0, rough: 0.7)
+    s.turbulence(strength: 3.0, scale: 0.25, speed: 2.0)
+    s.finish()
+}
 ```
 
 ```sh
-pe --session "$SID" fluid.build --base "$REV" --id campfire --path recipes/campfire.psy --quality draft --key campfire-1
+pe --session "$SID" fluid.build --base "$REV" --id campfire --path recipes/campfire.venom --quality draft --key campfire-1
 ```
 
 Read `pe guide fluid` for the way to work and `pe guide "fluid api"` for every function. `fluid smoke`, `fluid fire`, `fluid explosions`, `fluid loops` and `fluid models` each have a recipe to start from, and `fluid checks` explains the numbers. Finished recipes are in [`plugins/fluid-studio/recipes`](../plugins/fluid-studio/recipes).
 
 ## What it needs
 
-The simulation runs in the authoring player, the one that also draws [path-traced pictures](path-tracer.md). `scripts/native.sh` builds it. It needs a graphics card with Metal, Vulkan or Direct3D 12, and no window. On Windows its tests pass and `fluid.build`, `fluid.bake` and `fluid.export` work with Vulkan and with Direct3D 12, tried on one NVIDIA card.
+The simulation runs in the authoring player, the one that also draws [path-traced pictures](path-tracer.md). `scripts/native.sh` builds it. It needs a graphics card with Metal, Vulkan or Direct3D 12, and no window. Set `PSYCHOENGINE_PLAYER_BIN` to choose an authoring player. A dry run checks the program and parameters without starting the simulator. For a reviewable revision, use `stage: true` and pass the returned `stageId` to `tx.commit`. Building the saved recipe again starts a simulation.
 
 ## Build
 
@@ -110,11 +115,11 @@ macOS can break off work on the graphics card when it needs the card for its win
 
 Recipes are documents of the project, with its revisions and branches. An export leaves them out. Simulated frames are kept in `.engine/fluid`, up to 4 GiB, and the oldest runs go first. They can be deleted at any time.
 
-A kept frame is a `.volume` file: a short head in JSON with the edge of a cell, the origin, the time and the number of bricks, then the position of each brick, the most that each brick holds at any point inside it, and the cells. `plugins/fluid-studio/src/volume.rs` reads and writes it. The upper bounds are there for a renderer that skips empty space.
+A kept frame is a `.volume` file: a short head in JSON with the edge of a cell, the origin, the time and the number of bricks, then the position of each brick, the most that each brick holds at any point inside it, and the cells. `plugins/fluid-studio/src/volume.blood` reads and writes it. The upper bounds are there for a renderer that skips empty space.
 
 ## What it costs
 
-Measured on a laptop with an M2 Max and 64 GB while other programs kept it busy, at a load of 60 to 75. An idle machine is faster.
+The following measurements come from the Rust reference on a laptop with an M2 Max and 64 GB while other programs kept it busy, at a load of 60 to 75. An idle machine is faster.
 
 - **Time.** 60 to 90 ms for a million cells and a step. The campfire recipe with cells of 1.75 cm took two minutes for 4 s, the explosion with cells of 6 cm less than two for 2.5 s.
 - **Memory.** 100 to 150 MiB for a million cells. The largest run so far held 24,688 bricks, 12.6 million cells, in 1.9 GiB.
@@ -126,6 +131,8 @@ Measured on a laptop with an M2 Max and 64 GB while other programs kept it busy,
 - **Rise.** A plume's front rises 2.03 to 2.32 times F^¼ t^¾, depending on where one takes its origin to be. Measured plumes have 2.1 to 2.7, so ours is at their slow end.
 
 ## Limits
+
+- A baked smoke or fire film animates the emitter in the game. It does not animate a spatial field of extinction or emission for the path tracer. See the [renderer limits](gaps.md).
 
 - Gas only. There are no liquids yet.
 - Morph targets of a model are left at rest, and a clip that is used as a source or collider plays alone, without what a script or physics does to the model in a game.
@@ -140,4 +147,7 @@ Measured on a laptop with an M2 Max and 64 GB while other programs kept it busy,
 
 ## Tests
 
-`cargo test -p pe-fluid-studio --features worker,author` runs simulations on the graphics card and prints what it measures: the same digest twice, the swelling that the pressure leaves, smoke that stays all there, bricks that are given back, waves of two cells, how much of a blast's smoke turns to haze, a full memory, flow around a collider, flow around a model of a ball beside that around a ball, a shut room and one with a window, a burning model that stays empty inside, the pressure before a model that moves, flames without stripes, thousands of bricks, the end of a loop against its beginning, marks that drift as far as the wind, bumps that stay on the gas, edges that get narrower, sunlight in smoke against the depth that theory gives it, the light on the floor against that of the drawn fire, the light that a fire gives the ground past its soot, a sill and a wall, the rise of a plume against measured ones, and a film that shows the run it was made from. `tests/e2e/fluid_studio.py` goes through the commands with the real program. It builds a fire with `detail`, and once more with deeper creases, which must not simulate again. It lets smoke out of a hut by cutting a window into its model. It bakes a looping fire twice, compares the bytes, compares the step from the last picture to the first with those between, follows the lamp of a small explosion through a running game, and looks for anything of the studio in an exported one.
+Run `scripts/with-env venom test plugins/fluid-studio --release` for the plugin tests. Two end-to-end tests exercise the actual authoring CLI.
+
+- `scripts/with-env python3 tests/e2e/fluid_venom.py` compares the typed and expression recipes, checks a custom program, tests error reporting, commits a staged edit and rereads historical values. It compares the resulting simulation digests and pictures, then bakes a film. Use `--author-only` to skip the GPU part.
+- `scripts/with-env python3 tests/e2e/fluid_studio.py` checks smoke passing through a window, repeated bakes and loop seams, the lamp of an explosion during gameplay, and the exported game.

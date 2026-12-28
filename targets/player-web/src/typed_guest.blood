@@ -1,0 +1,151 @@
+/// Both Wasm instances are freestanding. Yield at an SDK call and retry the
+/// same atomic tick with the guest replies collected so far. Only the final
+/// successful attempt can publish game state, physics, events or plugin edits.
+namespace pe_player_web
+
+struct WebTypedCall {
+    module: world.CompiledProgramModule<pe.WireProgram>
+    plugins: WebPluginSet
+}
+
+fn game_module(
+    g: WebGameSession, wire: u64, about: str, initial: str,
+) -> Result<world.CompiledProgramModule<pe.WireProgram>, str> {
+    let methods = world.plugin_script_methods(g.run.plugins)
+    let program = pe.WireProgram.new(wire, about, initial)
+    let compiled = if g.run.template is .Some(project) {
+        world.CompiledProgramModule.start<pe.WireProgram>(project, move program, move methods, g.run.state.seed)?
+    } else { world.CompiledProgramModule.start<pe.WireProgram>(g.project, move program, move methods, g.run.state.seed)? }
+    if world.has_json_entry(g.run.module.inner.script_source) {
+        compiled.run.plan.json_rules = g.run.module.inner.script_source.clone()
+    }
+    .Ok(move compiled)
+}
+
+fn WebGameplayModule.step_typed(
+    mut m: WebGameplayModule, mut a: world.Arcade, tick: u32, seat: u8, seed: u32,
+    mut events: Vec<world.SimEvent>, mut finish: Option<world.MatchEnd>,
+) -> Result<bool, str> {
+    let slot = m.typed_call
+    let .Some(ctx) = std.hot.try_box_take<WebTypedCall>(slot) else { return .Err("missing typed script context") }
+    defer { std.hot.box_put<WebTypedCall>(slot, move ctx) }
+    // A checkpoint contains every owner, timer and RNG stream. Keep it out
+    // of the plugin results visible to the scripts themselves.
+    for i in 0u64..a.plugin_answers.len() {
+        if a.plugin_answers[i].owner != "__pe_world_plugin__" || a.plugin_answers[i].key != "compiled_save" { continue }
+        let .Ok(.Str { value }) = try std.json.Value.parse(a.plugin_answers[i].value_json) else {
+            return .Err("invalid typed script checkpoint")
+        }
+        if ctx.module.run.restore(value) is .Some(why) { return .Err(why) }
+        let _ = try a.plugin_answers.remove(i)
+        break
+    }
+    ctx.module.step_with_plugins(mut a, mut ctx.plugins, tick, seat, seed, mut events, mut finish)?
+    let state = ctx.module.saved_world_state()?
+    m.inner.state_json = move state
+    .Ok(true)
+}
+
+fn WebGameSession.start_typed(mut g: WebGameSession) -> Result<(), str> {
+    let module = game_module(g, 0u64, g.wasm_bridge.about_json, g.wasm_bridge.initial_json)?
+    defer { module.close() }
+    let state = module.saved_world_state()?
+    g.run.module.inner.state_json = state.clone()
+    g.run.module.prev_state_json = state.clone()
+    g.run.module.typed = true
+    g.run.simulation = g.project.program_identity()
+    g.run.initial_module = world.GameplayModule.clone_module(g.run.module)
+    g.wasm_bridge.state_json = move state
+    g.wasm_bridge.exchange = pe.WireExchange.new()
+    .Ok(())
+}
+
+priv fn WebGameSession.next_call(mut g: WebGameSession, ticks: u32, replaying: bool) -> Result<str, str> {
+    if !g.wasm_bridge.attached { return .Err("no compiled game.wasm attached") }
+    let waiting = g.wasm_bridge.exchange.request()
+    if !waiting.is_empty() { return .Ok(move waiting) }
+    if ticks == 0u32 || g.run.state.result is .Some(_) { return .Ok("{}") }
+
+    let exchange = std.mem.replace(mut g.wasm_bridge.exchange, pe.WireExchange.new())
+    exchange.begin()
+    let wire = std.hot.box_new<pe.WireExchange>(move exchange)
+    let compiled = match g.guest_for_step(wire) {
+        .Ok(m) => move m
+        .Err(why) => {
+            std.hot.box_drop<pe.WireExchange>(wire)
+            return .Err(why)
+        }
+    }
+    let slot = std.hot.box_new<WebTypedCall>(WebTypedCall { module: move compiled, plugins: WebPluginSet.new() })
+    g.run.module.typed_call = slot
+    let stepped = if replaying { g.run.step_n(1u32) } else { g.advance(1u32) }
+    g.run.module.typed_call = 0u64
+    let ctx = std.hot.box_into_inner<WebTypedCall>(slot)
+    defer { ctx.module.close() }
+    let replies = std.hot.box_into_inner<pe.WireExchange>(wire)
+    let request = replies.request()
+    if !request.is_empty() {
+        g.run.paused_error = .None
+        g.wasm_bridge.exchange = move replies
+        return .Ok(move request)
+    }
+    let _ = stepped?
+    let saved = ctx.module.saved_state()
+    g.run.state.play.plugin_answers.push(world.PluginAnswer {
+        owner: "__pe_world_plugin__"
+        key: "compiled_save"
+        value_json: std.json.encode(saved)
+    })
+    if !g.run.cache.is_empty() {
+        let last = g.run.cache.len() - 1u64
+        if g.run.cache[last].state.tick == g.run.state.tick {
+            let current = g.run.save_snapshot()
+            g.run.cache[last] = move current
+        }
+    }
+    g.run.cross_program()?
+    if !replaying {
+        g.sync_program()
+        g.wasm_bridge.state_json = g.run.module.inner.state_json.clone()
+        g.wasm_bridge.calls += 1u64
+    }
+    .Ok("{}")
+}
+
+/// A pending packet is stable across output-buffer growth in the JS adapter.
+fn WebGameSession.prepare_typed_step(mut g: WebGameSession, ticks: u32) -> Result<str, str> {
+    match g.next_call(ticks, false) {
+        .Ok(packet) => {
+            g.last_err = ""
+            g.last_out = packet.clone()
+            .Ok(move packet)
+        }
+        .Err(why) => { g.last_err = why.clone(); .Err(why) }
+    }
+}
+
+fn WebGameSession.answer_typed_step(mut g: WebGameSession, reply: str) -> Result<u32, str> {
+    if !g.wasm_bridge.attached { return .Err("no compiled game.wasm attached") }
+    if g.wasm_bridge.exchange.answer(reply) is .Err(why) {
+        g.wasm_bridge.exchange = pe.WireExchange.new()
+        g.last_err = why.clone()
+        return .Err(why)
+    }
+    .Ok(g.run.state.tick)
+}
+
+/// A recording advances in its own run. Pending requests belong to the replay,
+/// leaving the live player's current state, audio and script exchange untouched.
+fn WebGameSession.replay_typed_step(mut g: WebGameSession, mut rs: WebReplaySession, reply: str) -> Result<str, str> {
+    if !g.wasm_bridge.attached || g.wasm_bridge.abi_version != 2u32 { return .Err("no typed game.wasm attached") }
+    if !reply.is_empty() { rs.exchange.answer(reply)? }
+    if rs.replay.advance_n(0u32)? { return .Ok("null") }
+    rs.replay.swap_execution(mut g.run)
+    std.mem.swap(mut g.wasm_bridge.exchange, mut rs.exchange)
+    let next = g.next_call(1u32, true)
+    std.mem.swap(mut g.wasm_bridge.exchange, mut rs.exchange)
+    rs.replay.swap_execution(mut g.run)
+    let packet = next?
+    if packet == "{}" && rs.replay.advance_n(0u32)? { return .Ok("null") }
+    .Ok(move packet)
+}

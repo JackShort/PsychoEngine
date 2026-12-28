@@ -1,0 +1,441 @@
+/// Acoustic simulation & adaptive score as a live plugin of a game's world
+/// (`packages/world/src/plugin_contract.blood`, 1:1 with `impl SimPlugin for AudioPlugin`
+/// in `origin/main:plugins/audio/src/sim.rs`).
+///
+/// Exposes `pe_audio.SimState` (`PluginState` with byte-exact `PEAU` v1 snapshots + `PluginServices`)
+/// and `pe_audio.Sim<O>` (`WorldPlugin<SimState, O>`) so `world.Run` drives acoustic rooms,
+/// portals, barriers, emitters, real `world.Physics` ray-fan occlusion (all shapes + real
+/// `world.Terrain`), sibling `AtmosphereField` / `WaterField` (`air`, `water`, `waterfall`)
+/// environmental coupling, deterministic adaptive score & sound commands, floating-origin
+/// `shift_frame`, `snapshot`/`restore` + `refresh`, zero-cost dormancy, and all 18 script methods.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_audio
+
+pub struct SimState {
+    pub audio: AudioState
+}
+
+@derive(Copy)
+pub struct Sim<O> {}
+
+pub fn SimState.duplicate(s: SimState) -> SimState {
+    let raw = pe_plugin.PluginState.snapshot(s.audio)
+    let fresh = AudioState.default()
+    let _ = try pe_plugin.PluginState.restore(mut fresh, raw.view_of())
+    SimState { audio: move fresh }
+}
+
+// ============================================================================
+// Reading `world.Project`, `world.Terrain`, `world.Physics`, `world.Poses`
+// ============================================================================
+
+priv fn read_world_audio_comp_raw(e: world.Entity, kind: str) -> Option<std.json.Value> {
+    let key = "audio.${kind}"
+    if e.plugin_data.get_view(key) is .Some(raw) {
+        if (try jparse_str(raw.to_owned())) is .Ok(v) { return .Some(move v) }
+    }
+    if e.custom_json.get_view("Extensions") is .Some(ext_raw) {
+        if (try jparse_str(ext_raw.to_owned())) is .Ok(ext) {
+            if jget(ext, "audio") is .Some(aobj) {
+                if jget(aobj, kind) is .Some(val) { return .Some(move val) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn world_entity_has_audio(e: world.Entity) -> bool {
+    read_world_audio_comp_raw(e, "Emitter") is .Some(_)
+        || read_world_audio_comp_raw(e, "Zone") is .Some(_)
+        || read_world_audio_comp_raw(e, "Portal") is .Some(_)
+        || read_world_audio_comp_raw(e, "Barrier") is .Some(_)
+        || read_world_audio_comp_raw(e, "Listener") is .Some(_)
+}
+
+/// Zero-cost dormancy check matching `origin/main:plugins/audio/src/sim.rs::AudioPlugin::is_active`.
+pub fn world_audio_is_active(project: world.Project) -> bool {
+    if project.game.plugin_configs.get_view(AUDIO_PLUGIN_ID) is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed == "false" {
+            // Check entities below even if config is false? No — explicit `false` disables config,
+            // fall through to entity check matching Rust `AudioPlugin::is_active`.
+        } else if (try jparse_str(trimmed)) is .Ok(v) {
+            if jas_bool(v) is .Some(b) {
+                if b { return true }
+            } else if jget(v, "enabled") is .Some(ev) && jas_bool(ev) is .Some(b) {
+                if b { return true }
+            } else {
+                return true
+            }
+        } else {
+            return true
+        }
+    }
+    for i in 0u64..project.scene.entities.len() {
+        if world_entity_has_audio(project.scene.entities[i]) { return true }
+    }
+    false
+}
+
+/// Converts a live `world.Project` + `world.Terrain` into an `AudioProject` with true
+/// `project.position_on_ground(e, terrain)` coordinates.
+pub fn audio_project_from_world(project: world.Project, terrain: world.Terrain) -> AudioProject {
+    let ap = AudioProject.blank()
+    ap.seed = project.game.seed
+    ap.terrain_flat = terrain.is_flat_plane()
+    ap.terrain_elevation = terrain.elevation
+    if project.game.plugin_configs.get_view(AUDIO_PLUGIN_ID) is .Some(raw) {
+        if (try jparse_str(raw.to_owned())) is .Ok(v) {
+            let _ = ap.plugin_configs.insert(AUDIO_PLUGIN_ID.clone(), move v)
+        }
+    }
+    if project.game.play is .Some(pl) {
+        let trimmed = pl.audio_json.trim()
+        if !trimmed.is_empty() && trimmed != "{}" {
+            if (try jparse_str(trimmed)) is .Ok(v) {
+                ap.play_audio = .Some(move v)
+            }
+        }
+    }
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        let pos = project.position_on_ground(e, terrain)
+        let ae = AudioEntity.new(e.id, pos)
+        for kind in ["Emitter", "Zone", "Portal", "Barrier", "Listener"] {
+            if read_world_audio_comp_raw(e, kind) is .Some(v) {
+                let _ = ae.plugin_data.insert("audio.${kind}", move v)
+            }
+        }
+        ap.entities.push(move ae)
+    }
+    ap
+}
+
+priv fn world_stage_weather(at: world.PluginTick, terrain: world.Terrain) -> AudioStageWeather {
+    AudioStageWeather {
+        wind: at.weather.wind
+        rain: at.weather.rain
+        snow: at.weather.snow
+        fog: at.weather.fog
+        terrain_flat: terrain.is_flat_plane()
+        terrain_elevation: terrain.elevation
+        // The listener sample below already accounts for the extent of the water.
+        water_enabled: false
+        water_y: at.water_y
+        water_is_sea: terrain.water is .Sea
+    }
+}
+
+priv fn audio_refused(e: AudioError) -> pe_plugin.PluginError {
+    .ValidationFailed { reason: e.message.clone() }
+}
+
+// ============================================================================
+// All 18 Script Method Descriptors (9 Commands + 9 Queries, 1:1 with `sim.rs`)
+// ============================================================================
+
+pub fn audio_world_methods() -> Vec<world.PluginMethod> {
+    [
+        world.PluginMethod {
+            name: "step", command: true
+            about: r##"Advance the adaptive score and acoustic routing controller for this tick (100% parity with arranged audio controllers)."##
+            args_json: r##"{"type":"object","properties":{"music":{"type":"boolean"},"section":{"type":"string"},"quantizeBeats":{"type":"integer","minimum":1,"maximum":64},"listener":{"type":"object","properties":{"at":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"right":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"room":{"type":"string"},"body":{"type":"string"},"cut":{"type":"boolean"}}},"portals":{"type":"object"},"sources":{"type":"object"}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "configure", command: true
+            about: r##"Update runtime mix bus gains, speed of sound, or environment coupling parameters."##
+            args_json: r##"{"type":"object","properties":{"master":{"type":"number","minimum":0,"maximum":4},"music":{"type":"number","minimum":0,"maximum":4},"ambient":{"type":"number","minimum":0,"maximum":4},"effects":{"type":"number","minimum":0,"maximum":4},"dialogue":{"type":"number","minimum":0,"maximum":4},"ui":{"type":"number","minimum":0,"maximum":4},"duck":{"type":"number","minimum":0,"maximum":1},"speedMps":{"type":"number","minimum":50,"maximum":3000},"environmentEnabled":{"type":"boolean"}}}"##
+            result_json: r##"{"type":"object","required":["accepted"],"properties":{"accepted":{"type":"boolean"}}}"##
+        },
+        world.PluginMethod {
+            name: "setListener", command: true
+            about: r##"Update the active acoustic listener pose, right vector, room, and teleport cut flag."##
+            args_json: r##"{"type":"object","required":["at"],"properties":{"at":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"right":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"room":{"type":"string"},"body":{"type":"string"},"cut":{"type":"boolean"}}}"##
+            result_json: r##"{"type":"object","required":["accepted"],"properties":{"accepted":{"type":"boolean"}}}"##
+        },
+        world.PluginMethod {
+            name: "setPortal", command: true
+            about: r##"Open or close a named acoustic portal between rooms."##
+            args_json: r##"{"type":"object","required":["id","open"],"properties":{"id":{"type":"string"},"open":{"type":"boolean"}}}"##
+            result_json: r##"{"type":"object","required":["accepted"],"properties":{"accepted":{"type":"boolean"}}}"##
+        },
+        world.PluginMethod {
+            name: "setSection", command: true
+            about: r##"Schedule a quantized adaptive music section transition or enable/disable music."##
+            args_json: r##"{"type":"object","properties":{"section":{"type":"string"},"quantizeBeats":{"type":"integer","minimum":1,"maximum":64},"music":{"type":"boolean"}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "setEmitter", command: true
+            about: r##"Update an acoustic emitter's position, room, enabled gate, gain, or teleport cut flag."##
+            args_json: r##"{"type":"object","required":["id"],"properties":{"id":{"type":"string"},"at":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"room":{"type":"string"},"enabled":{"type":"boolean"},"gain":{"type":"number","minimum":0,"maximum":2},"cut":{"type":"boolean"}}}"##
+            result_json: r##"{"type":"object","required":["accepted"],"properties":{"accepted":{"type":"boolean"}}}"##
+        },
+        world.PluginMethod {
+            name: "trigger", command: true
+            about: r##"Trigger a pulse emitter or start a named sound cue with unique per-start identity (ER-78)."##
+            args_json: r##"{"type":"object","required":["id"],"properties":{"id":{"type":"string"},"instance":{"type":"string"},"bus":{"type":"string"},"at":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"gain":{"type":"number","minimum":0,"maximum":4},"pitch":{"type":"number","minimum":0.0625,"maximum":4},"offsetSamples":{"type":"integer","minimum":0,"maximum":799}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"startId":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "stop", command: true
+            about: r##"Stop an active emitter or sound instance at an optional sample offset."##
+            args_json: r##"{"type":"object","required":["id"],"properties":{"id":{"type":"string"},"offsetSamples":{"type":"integer","minimum":0,"maximum":799}}}"##
+            result_json: r##"{"type":"object","required":["accepted"],"properties":{"accepted":{"type":"boolean"}}}"##
+        },
+        world.PluginMethod {
+            name: "setParameter", command: true
+            about: r##"Set a named audio parameter at an optional 48 kHz sample offset."##
+            args_json: r##"{"type":"object","required":["id","value"],"properties":{"id":{"type":"string"},"value":{"type":"number"},"offsetSamples":{"type":"integer","minimum":0,"maximum":799}}}"##
+            result_json: r##"{"type":"object","required":["accepted"],"properties":{"accepted":{"type":"boolean"}}}"##
+        },
+        world.PluginMethod {
+            name: "status", command: false
+            about: r##"Inspect current audio tick, sample clock, score, listener, rooms, zones, environment coupling, and totals."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "sampleAt", command: false
+            about: r##"Compute the exact 48 kHz sample index for a beat and anchor under the configured score BPM."##
+            args_json: r##"{"type":"object","required":["beat"],"properties":{"beat":{"type":"integer","minimum":0},"anchor":{"type":"integer","minimum":0}}}"##
+            result_json: r##"{"type":"object","properties":{"beat":{"type":"integer"},"anchor":{"type":"integer"},"sample":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "boundary", command: false
+            about: r##"Compute the next quantized beat boundary at or after `now`."##
+            args_json: r##"{"type":"object","properties":{"now":{"type":"integer","minimum":0},"anchor":{"type":"integer","minimum":0},"quantizeBeats":{"type":"integer","minimum":1,"maximum":64}}}"##
+            result_json: r##"{"type":"object","properties":{"beat":{"type":"integer"},"sample":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "emitter", command: false
+            about: r##"Inspect live probe facts, selected portal path, controls, gate queue, and Doppler state for one emitter."##
+            args_json: r##"{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "zone", command: false
+            about: r##"Evaluate equal-power spatial acoustic zone sends and active room at a world point."##
+            args_json: r##"{"type":"object","required":["point"],"properties":{"point":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "environment", command: false
+            about: r##"Inspect live AtmosphereField and WaterField acoustic coupling and ambient soundscape gains."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "probe", command: false
+            about: r##"Run a non-mutating multi-ray acoustic obstruction and portal-routing probe to a world point or emitter."##
+            args_json: r##"{"type":"object","properties":{"point":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"room":{"type":"string"},"from":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"fromRoom":{"type":"string"},"radius":{"type":"number","minimum":0,"maximum":50},"range":{"type":"number","minimum":0.1,"maximum":10000},"reference":{"type":"number","minimum":0.05,"maximum":10000}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "commands", command: false
+            about: r##"Read the deterministic audio mixer commands emitted during the current simulation tick."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object","properties":{"tick":{"type":"integer"},"commands":{"type":"array"}}}"##
+        },
+        world.PluginMethod {
+            name: "dspLibrary", command: false
+            about: r##"Inspect the compiled-in version 1 Audio DSP library nodes and control ranges."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object"}"##
+        },
+    ]
+}
+
+// ============================================================================
+// Trait Implementations (`PluginState`, `PluginServices`, `WorldPlugin`)
+// ============================================================================
+
+impl pe_plugin.PluginState for SimState {
+    fn snapshot(s: SimState) -> Vec<u8> {
+        pe_plugin.PluginState.snapshot(s.audio)
+    }
+
+    fn restore(mut s: SimState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        pe_plugin.PluginState.restore(mut s.audio, bytes)?
+    }
+}
+
+impl world.PluginServices for SimState {}
+
+priv fn sample_sibling_env<O: world.PluginServices>(
+    others: O,
+    listener_at: [f32; 3],
+    at: world.PluginTick,
+    terrain: world.Terrain,
+) -> (Option<pe_plugin.AtmosphereSample>, Option<pe_plugin.WaterSurfaceSample>, Option<f32>, Option<pe_plugin.WaterSurfaceSample>) {
+    let p = pe_math.Vec3.from_array(listener_at)
+    let seconds = at.tick.to_f32() / 60.0f32
+    let atmo = world.PluginServices.air(others, p, seconds)
+    if !world.PluginServices.has_water(others) {
+        if !terrain.water_at(p.x, p.z) { return (atmo, .None, .None, .None) }
+        let sample = pe_plugin.WaterSurfaceSample.default()
+        sample.height = at.water_y
+        sample.kind = if terrain.water is .Sea { 1u8 } else { 3u8 }
+        return (atmo, .Some(sample), .None, .None)
+    }
+    let water = world.PluginServices.water(others, p, seconds)
+    let waterfall = world.PluginServices.waterfall(others, p, "", [])
+    let bank: Option<f32> = .Some(world.PluginServices.water_bank(others, p.x, p.z))
+    (atmo, water, bank, waterfall)
+}
+
+impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
+    fn id(_p: Sim<O>) -> str { AUDIO_PLUGIN_ID.clone() }
+
+    fn dependencies(_p: Sim<O>) -> Vec<str> { Vec.new<str>() }
+
+    fn optional_dependencies(_p: Sim<O>) -> Vec<str> { ["atmosphere", "ocean"] }
+
+    fn is_active(_p: Sim<O>, project: world.Project) -> bool {
+        world_audio_is_active(project)
+    }
+
+    fn validate_project(_p: Sim<O>, project: world.Project) -> Vec<world.Issue> {
+        let ap = audio_project_from_world(project, project.game.terrain_or_default())
+        let found = validate_audio_project_issues(ap)
+        let out = Vec.with_capacity<world.Issue>(found.len())
+        for i in 0u64..found.len() {
+            out.push(world.Issue { path: found[i].path.clone(), message: found[i].message.clone() })
+        }
+        out
+    }
+
+    fn components(_p: Sim<O>) -> Vec<world.PluginComponent> { script_components() }
+
+    fn methods(_p: Sim<O>) -> Vec<world.PluginMethod> {
+        audio_world_methods()
+    }
+
+    fn start(
+        _p: Sim<O>,
+        project: world.Project,
+        config_json: str,
+        seed: u32,
+        terrain: world.Terrain,
+    ) -> SimState fails { pe_plugin.PluginError } {
+        let trimmed = config_json.trim()
+        let cfg = if trimmed.is_empty() || trimmed == "null" || trimmed == "false" {
+            AudioPluginConfig.default()
+        } else {
+            let v = jparse_str(trimmed) catch { e => fail audio_refused(e) }
+            AudioPluginConfig.from_value(v) catch { e => fail audio_refused(e) }
+        }
+        let ap = audio_project_from_world(project, terrain)
+        let audio = AudioState.from_project(ap, move cfg, seed) catch { e => fail audio_refused(e) }
+        SimState { audio: move audio }
+    }
+
+    fn pre_physics(
+        _p: Sim<O>,
+        mut state: SimState,
+        at: world.PluginTick,
+        _terrain: world.Terrain,
+        _others: O,
+        mut _physics: world.Physics,
+        mut _poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        state.audio.pre_physics_tick(at.tick)
+    }
+
+    fn post_physics(
+        _p: Sim<O>,
+        mut state: SimState,
+        at: world.PluginTick,
+        terrain: world.Terrain,
+        others: O,
+        mut physics: world.Physics,
+        mut poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        let scene = AudioScene.from_world(terrain, physics, poses, world_stage_weather(at, terrain))
+        // Refresh poses first so sibling Atmosphere/Water sampling uses the updated listener ear position
+        state.audio.refresh_entity_poses(scene)
+        let (atmo, water, bank, waterfall) = sample_sibling_env(others, state.audio.listener.at, at, terrain)
+        state.audio.post_physics_tick(at.tick, scene, atmo, water, bank, waterfall) catch {
+            e => fail audio_refused(e)
+        }
+    }
+
+    fn shift_frame(_p: Sim<O>, mut state: SimState, delta: [f32; 3]) fails { pe_plugin.PluginError } {
+        state.audio.shift(delta)
+    }
+
+    fn refresh(
+        _p: Sim<O>,
+        mut state: SimState,
+        terrain: world.Terrain,
+        physics: world.Physics,
+        poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        state.audio.rebuild_derived()
+        let scene = AudioScene.from_world(terrain, physics, poses, AudioStageWeather.dry_void())
+        state.audio.refresh_entity_poses(scene)
+        state.audio.sync_anchor()
+    }
+
+    fn query(
+        _p: Sim<O>,
+        state: SimState,
+        method: str,
+        args_json: str,
+        at: world.PluginTick,
+        terrain: world.Terrain,
+        _others: O,
+        physics: world.Physics,
+        poses: world.Poses,
+    ) -> str fails { pe_plugin.PluginError } {
+        let args = if args_json.trim().is_empty() {
+            jobj_empty()
+        } else {
+            jparse_str(args_json) catch {
+                AudioError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message }
+            }
+        }
+        let scene = AudioScene.from_world(terrain, physics, poses, world_stage_weather(at, terrain))
+        let val = state.audio.script_query(method, args, at.tick, scene) catch {
+            AudioError { message } => {
+                if message.contains("unknown audio query") {
+                    fail pe_plugin.PluginError.UnknownMethod { plugin: AUDIO_PLUGIN_ID.clone(), method: method.clone() }
+                }
+                fail pe_plugin.PluginError.InvalidCommand { reason: message }
+            }
+        }
+        jencode_canonical(val)
+    }
+
+    fn command(
+        _p: Sim<O>,
+        mut state: SimState,
+        method: str,
+        args_json: str,
+        at: world.PluginTick,
+        terrain: world.Terrain,
+        others: O,
+        mut physics: world.Physics,
+        mut poses: world.Poses,
+    ) -> str fails { pe_plugin.PluginError } {
+        let args = if args_json.trim().is_empty() {
+            jobj_empty()
+        } else {
+            jparse_str(args_json) catch {
+                AudioError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message }
+            }
+        }
+        let scene = AudioScene.from_world(terrain, physics, poses, world_stage_weather(at, terrain))
+        let (atmo, water, bank, waterfall) = sample_sibling_env(others, state.audio.listener.at, at, terrain)
+        let val = state.audio.script_command(method, args, at.tick, scene, atmo, water, bank, waterfall) catch {
+            AudioError { message } => {
+                if message.contains("unknown audio command") {
+                    fail pe_plugin.PluginError.UnknownMethod { plugin: AUDIO_PLUGIN_ID.clone(), method: method.clone() }
+                }
+                fail pe_plugin.PluginError.InvalidCommand { reason: message }
+            }
+        }
+        jencode_canonical(val)
+    }
+}

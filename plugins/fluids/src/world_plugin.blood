@@ -1,0 +1,684 @@
+/// Fluids as a live plugin of a game's world (`packages/world/src/plugin_contract.blood`,
+/// 1:1 with `impl SimPlugin for FluidsPlugin` in `origin/main:plugins/fluids/src/sim.rs`).
+///
+/// Exposes the required `pe_fluids.SimState` (`PluginState` + `PluginServices` with live
+/// thermal `LightFeed`) and `pe_fluids.Sim<O>` (`WorldPlugin<SimState, O>`) so `world.Run`
+/// drives local gas/shallow/FLIP simulation, target-bound physics bodies and poses, sibling
+/// Atmosphere wind / Ocean water boundaries, thermal light publication, floating-origin
+/// `shift_frame`, `snapshot`/`restore` + `refresh`, and all 29 script commands & queries.
+namespace pe_fluids
+
+pub struct SimState {
+    pub fluids: FluidsState
+}
+
+@derive(Copy)
+pub struct Sim<O> {}
+
+// ============================================================================
+// Reading `world.Project`, `world.Physics`, `world.Poses`, and `world.Terrain`
+// ============================================================================
+
+/// Read raw JSON text for `PluginData["fluids.<kind>"]`, falling back to legacy
+/// `Extensions.fluids.<kind>` in `custom_json` when present (matches `read_entity_component_raw`).
+priv fn read_world_entity_component_raw(e: world.Entity, kind: str) -> Option<str> {
+    let key = "fluids.${kind}"
+    if e.plugin_data.get_cloned(key) is .Some(text) {
+        return .Some(text)
+    }
+    if e.custom_json.get_view("Extensions") is .Some(ext_raw) {
+        let parsed = std.json.Value.parse(ext_raw) catch { _ => return .None }
+        if jget(parsed, "fluids") is .Some(fobj) {
+            if jget(fobj, kind) is .Some(val) {
+                return .Some(jencode_canonical(val))
+            }
+            if kind == "Domain" && jget(fobj, "domain") is .Some(val) {
+                return .Some(jencode_canonical(val))
+            }
+        }
+    }
+    .None
+}
+
+priv fn world_fluids_config_wanted(project: world.Project) -> bool {
+    let .Some(raw) = project.game.plugin_configs.get_view(PLUGIN_ID) else { return false }
+    let parsed = std.json.Value.parse(raw) catch { _ => return true }
+    match parsed {
+        .Bool { value } => value
+        .Object { .. } => !(parsed.get_view("enabled") is .Some(.Bool { value: false }))
+        _ => true
+    }
+}
+
+/// Whether `project` activates `pe-fluids` via `game.pluginConfigs.fluids` or any `fluids.*`
+/// entity component (`origin/main:schema.rs::project_uses_fluids`).
+pub fn world_project_uses_fluids(project: world.Project) -> bool {
+    if world_fluids_config_wanted(project) { return true }
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        if read_world_entity_component_raw(e, "Domain") is .Some(_)
+            || read_world_entity_component_raw(e, "Emitter") is .Some(_)
+            || read_world_entity_component_raw(e, "Collider") is .Some(_)
+            || read_world_entity_component_raw(e, "Field") is .Some(_)
+            || read_world_entity_component_raw(e, "Watcher") is .Some(_)
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn body_shape_dims(shape: world.Shape) -> (u32, [f32; 3]) {
+    match shape {
+        .Box { half_extents } => (1u32, half_extents)
+        .Sphere { radius } => (2u32, [radius, radius, radius])
+        _ => (0u32, ZERO)
+    }
+}
+
+priv fn take_world_target(
+    mut w: WorldAccess,
+    id: str,
+    physics: world.Physics,
+    poses: world.Poses,
+) {
+    if !w.bodies.contains(id) {
+        if physics.body_ref(id) is .Some(bref) {
+            if physics.body_at(bref) is .Some(entry) {
+                let (shape_kind, dimensions) = body_shape_dims(entry.body.shape)
+                let _ = w.bodies.insert(id.clone(), BodySnapshot {
+                    translation: entry.pose.translation
+                    rotation: entry.pose.rotation
+                    velocity: entry.pose.velocity
+                    angular_velocity: entry.pose.angular_velocity
+                    shape_kind
+                    dimensions
+                })
+            }
+        }
+    }
+    if !w.poses.contains(id) {
+        if poses.get_view(id) is .Some(ap) {
+            let _ = w.poses.insert(id.clone(), PoseEntry {
+                translation: ap.at.translation
+                rotation: ap.at.rotation
+                visible: ap.visible
+            })
+        }
+    }
+}
+
+/// Builds a live `WorldAccess` from `terrain`, `physics`, and `poses` covering every target
+/// referenced by active regions (plus an optional extra target for incoming script commands).
+pub fn build_world_access(
+    state: FluidsState,
+    terrain: world.Terrain,
+    physics: world.Physics,
+    poses: world.Poses,
+    extra_target: Option<str>,
+) -> WorldAccess {
+    let w = WorldAccess.from_terrain(TerrainView.of_world(terrain))
+    if extra_target is .Some(tid) {
+        take_world_target(mut w, tid, physics, poses)
+    }
+    for ri in 0u64..state.regions.len() {
+        let r = state.regions[ri]
+        for i in 0u64..r.sources.len() {
+            if r.sources[i].geo.target is .Some(tid) { take_world_target(mut w, tid, physics, poses) }
+        }
+        for i in 0u64..r.colliders.len() {
+            if r.colliders[i].geo.target is .Some(tid) { take_world_target(mut w, tid, physics, poses) }
+        }
+        for i in 0u64..r.sensors.len() {
+            if r.sensors[i].geo.target is .Some(tid) { take_world_target(mut w, tid, physics, poses) }
+        }
+        for i in 0u64..r.detail.nozzles.len() {
+            if r.detail.nozzles[i].geo.target is .Some(tid) { take_world_target(mut w, tid, physics, poses) }
+        }
+    }
+    w
+}
+
+/// Validates a live `world.Project` for `pe-fluids` (`WorldPlugin.validate_project`).
+pub fn fluids_world_issues(project: world.Project) -> Vec<world.Issue> {
+    let out = Vec.new<world.Issue>()
+    let cfg_regions: u64 = 0u64
+    if project.game.plugin_configs.get_cloned(PLUGIN_ID) is .Some(raw) {
+        let parsed = std.json.Value.parse(raw) catch {
+            _ => {
+                out.push(world.Issue { path: "game.pluginConfigs.fluids", message: "invalid JSON in fluids plugin config" })
+                return out
+            }
+        }
+        let is_false = parsed.as_bool() == .Some(false)
+        if !is_false {
+            match try FluidsConfig.from_json(parsed) {
+                .Ok(cfg) => {
+                    cfg_regions = cfg.regions.len()
+                    if (try cfg.validate()) is .Err(e) {
+                        out.push(world.Issue { path: "game.pluginConfigs.fluids", message: e.message.clone() })
+                    }
+                    for ri in 0u64..cfg.regions.len() {
+                        let r = cfg.regions[ri]
+                        for si in 0u64..r.emitters.len() {
+                            if r.emitters[si].target is .Some(t) && (project.find_entity(t) is .None) {
+                                out.push(world.Issue {
+                                    path: "game.pluginConfigs.fluids.regions[${ri}].emitters[${si}].target"
+                                    message: "unknown target entity ${t}"
+                                })
+                            }
+                        }
+                        for si in 0u64..r.drains.len() {
+                            if r.drains[si].target is .Some(t) && (project.find_entity(t) is .None) {
+                                out.push(world.Issue {
+                                    path: "game.pluginConfigs.fluids.regions[${ri}].drains[${si}].target"
+                                    message: "unknown target entity ${t}"
+                                })
+                            }
+                        }
+                        for ci in 0u64..r.colliders.len() {
+                            if r.colliders[ci].target is .Some(t) && (project.find_entity(t) is .None) {
+                                out.push(world.Issue {
+                                    path: "game.pluginConfigs.fluids.regions[${ri}].colliders[${ci}].target"
+                                    message: "unknown target entity ${t}"
+                                })
+                            }
+                        }
+                        for wi in 0u64..r.watchers.len() {
+                            if r.watchers[wi].target is .Some(t) && (project.find_entity(t) is .None) {
+                                out.push(world.Issue {
+                                    path: "game.pluginConfigs.fluids.regions[${ri}].watchers[${wi}].target"
+                                    message: "unknown target entity ${t}"
+                                })
+                            }
+                        }
+                    }
+                }
+                .Err(e) => out.push(world.Issue { path: "game.pluginConfigs.fluids", message: e.message.clone() })
+            }
+        }
+    }
+
+    let domain_entities: u64 = 0u64
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        let eid = e.id
+        if read_world_entity_component_raw(e, "Domain") is .Some(txt) {
+            domain_entities += 1u64
+            match try FluidDomainComponent.from_json_str(txt) {
+                .Ok(c) => if (try c.validate()) is .Err(err) {
+                    out.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.fluids.Domain", message: err.message.clone() })
+                }
+                .Err(err) => out.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.fluids.Domain", message: "invalid fluids.Domain: ${err.message}" })
+            }
+        }
+        if read_world_entity_component_raw(e, "Emitter") is .Some(txt) {
+            match try FluidEmitterComponent.from_json_str(txt) {
+                .Ok(c) => if (try c.validate()) is .Err(err) {
+                    out.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.fluids.Emitter", message: err.message.clone() })
+                }
+                .Err(err) => out.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.fluids.Emitter", message: "invalid fluids.Emitter: ${err.message}" })
+            }
+        }
+        if read_world_entity_component_raw(e, "Collider") is .Some(txt) {
+            match try FluidColliderComponent.from_json_str(txt) {
+                .Ok(c) => if (try c.validate()) is .Err(err) {
+                    out.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.fluids.Collider", message: err.message.clone() })
+                }
+                .Err(err) => out.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.fluids.Collider", message: "invalid fluids.Collider: ${err.message}" })
+            }
+        }
+        if read_world_entity_component_raw(e, "Field") is .Some(txt) {
+            match try FluidFieldComponent.from_json_str(txt) {
+                .Ok(c) => if (try c.validate()) is .Err(err) {
+                    out.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.fluids.Field", message: err.message.clone() })
+                }
+                .Err(err) => out.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.fluids.Field", message: "invalid fluids.Field: ${err.message}" })
+            }
+        }
+        if read_world_entity_component_raw(e, "Watcher") is .Some(txt) {
+            match try FluidWatcherComponent.from_json_str(txt) {
+                .Ok(c) => if (try c.validate()) is .Err(err) {
+                    out.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.fluids.Watcher", message: err.message.clone() })
+                }
+                .Err(err) => out.push(world.Issue { path: "scene.entities.${eid}.components.PluginData.fluids.Watcher", message: "invalid fluids.Watcher: ${err.message}" })
+            }
+        }
+    }
+    if cfg_regions + domain_entities > MAX_REGIONS {
+        out.push(world.Issue { path: "scene.entities", message: "fluids exceeds MAX_REGIONS combined config + entity regions" })
+    }
+    out
+}
+
+/// Converts a live `world.Project` + `world.Terrain` into a `FluidsState` (`FluidsState.from_project`).
+pub fn fluids_from_world_project(
+    project: world.Project,
+    config_json: str,
+    seed: u32,
+    terrain: world.Terrain,
+) -> FluidsState fails { FluidsError } {
+    let trimmed = config_json.trim()
+    let config = if trimmed.is_empty() || trimmed == "null" {
+        FluidsConfig.default()
+    } else {
+        let parsed = parse_json_str(trimmed)?
+        if parsed.as_bool() == .Some(false) {
+            FluidsConfig.default()
+        } else {
+            FluidsConfig.from_json(parsed)?
+        }
+    }
+
+    // Build FluidsProjectView backed by the real `world.Terrain` and `world.Project` entities.
+    let view = FluidsProjectView.default()
+    view.terrain = TerrainView.of_world(terrain)
+    if project.game.plugin_configs.get_cloned(PLUGIN_ID) is .Some(raw) {
+        view.plugin_config_raw = .Some(raw)
+    }
+
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        let has_any = read_world_entity_component_raw(e, "Domain") is .Some(_)
+            || read_world_entity_component_raw(e, "Emitter") is .Some(_)
+            || read_world_entity_component_raw(e, "Collider") is .Some(_)
+            || read_world_entity_component_raw(e, "Field") is .Some(_)
+            || read_world_entity_component_raw(e, "Watcher") is .Some(_)
+        if !has_any { continue }
+
+        let ev = FluidEntityView.new(e.id)
+        let pos_no_ground = project.position(e)
+        if e.parent is .None {
+            ev.translation = pos_no_ground
+        } else {
+            let on_ground = project.position_on_ground(e, terrain)
+            let local_ground = if view.terrain.has_ground() { view.terrain.height(pos_no_ground[0u64], pos_no_ground[2u64]) } else { 0.0f32 }
+            ev.translation = [pos_no_ground[0u64], on_ground[1u64] - local_ground, pos_no_ground[2u64]]
+        }
+        ev.rotation = e.transform.rotation
+        if e.body is .Some(b) {
+            let (sk, dims) = body_shape_dims(b.shape)
+            ev.body_shape_kind = sk
+            ev.body_dims = dims
+        }
+        if read_world_entity_component_raw(e, "Domain") is .Some(txt) {
+            ev.domain = .Some(FluidDomainComponent.from_json_str(txt)?)
+        }
+        if read_world_entity_component_raw(e, "Emitter") is .Some(txt) {
+            ev.emitter = .Some(FluidEmitterComponent.from_json_str(txt)?)
+        }
+        if read_world_entity_component_raw(e, "Collider") is .Some(txt) {
+            ev.collider = .Some(FluidColliderComponent.from_json_str(txt)?)
+        }
+        if read_world_entity_component_raw(e, "Field") is .Some(txt) {
+            ev.field = .Some(FluidFieldComponent.from_json_str(txt)?)
+        }
+        if read_world_entity_component_raw(e, "Watcher") is .Some(txt) {
+            ev.watcher = .Some(FluidWatcherComponent.from_json_str(txt)?)
+        }
+        view.entities.push(move ev)
+    }
+
+    FluidsState.from_project(view, config, seed)?
+}
+
+// ============================================================================
+// All 29 Script Method Descriptors (15 commands + 14 queries, 1:1 with `sim.rs`)
+// ============================================================================
+
+
+priv fn is_fluids_command(method: str) -> bool {
+    method == "create" || method == "move" || method == "cacheFrame" || method == "material"
+        || method == "radiator" || method == "detail" || method == "nozzle" || method == "emitter"
+        || method == "drain" || method == "setFlow" || method == "collider" || method == "field"
+        || method == "watch" || method == "boundary" || method == "release"
+}
+
+priv fn is_fluids_query(method: str) -> bool {
+    method == "validate" || method == "detailInfo" || method == "radiation" || method == "transfer"
+        || method == "sample" || method == "sampleBatch" || method == "volume" || method == "inspect"
+        || method == "profile" || method == "contact" || method == "visibility" || method == "flux"
+        || method == "slice" || method == "fieldAt"
+}
+
+/// Complete catalog of all 29 script methods (15 commands + 14 queries, 1:1 with `sim.rs::script_schema`).
+pub fn fluids_methods() -> Vec<world.PluginMethod> {
+    [
+        world.PluginMethod {
+            name: "create", command: true
+            about: r##"Create a local coarse fluid region (gas2d, gas3d, shallow, flip2d, flip3d)."##
+            args_json: r##"{"type":"object","properties":{"region":{"type":"integer"},"solver":{"type":"integer"},"mode":{"type":"integer"},"material":{"type":"integer"},"size":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"resolution":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"center":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"rotation":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"particles":{"type":"integer"},"iterations":{"type":"integer"},"interval":{"type":"integer"},"maxSubsteps":{"type":"integer"},"maxSpeed":{"type":"number"},"required":{"type":"integer"},"seed":{"type":"integer"},"openFaces":{"type":"integer"},"terrain":{"type":"boolean"},"slope":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"initialVolume":{"type":"number"},"returnTicks":{"type":"integer"},"initialConcentration":{"type":"number"},"initialHeat":{"type":"number"},"gravity":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"field":{"type":"integer"},"limit":{"type":"integer"}},"required":["accepted","code","field","limit"]}"##
+        },
+        world.PluginMethod {
+            name: "move", command: true
+            about: r##"Translate or yaw-rotate a non-terrain fluid region."##
+            args_json: r##"{"type":"object","properties":{"region":{"type":"integer"},"center":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"rotation":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"field":{"type":"integer"},"limit":{"type":"integer"}},"required":["accepted","code","field","limit"]}"##
+        },
+        world.PluginMethod {
+            name: "cacheFrame", command: true
+            about: r##"Load a held 848-row visual cache frame into a visual-only region."##
+            args_json: r##"{"type":"object","properties":{"region":{"type":"integer"},"first":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4}},"second":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4}},"third":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4}},"fourth":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4}}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"field":{"type":"integer"},"limit":{"type":"integer"}},"required":["accepted","code","field","limit"]}"##
+        },
+        world.PluginMethod {
+            name: "material", command: true
+            about: r##"Update physical and optical material properties of a fluid region."##
+            args_json: r##"{"type":"object","properties":{"region":{"type":"integer"},"density":{"type":"number"},"viscosity":{"type":"number"},"drag":{"type":"number"},"dissipation":{"type":"number"},"cooling":{"type":"number"},"buoyancy":{"type":"number"},"vorticity":{"type":"number"},"extinction":{"type":"number"},"absorption":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"tint":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"scattering":{"type":"number"},"roughness":{"type":"number"},"ior":{"type":"number"},"emission":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"field":{"type":"integer"},"limit":{"type":"integer"}},"required":["accepted","code","field","limit"]}"##
+        },
+        world.PluginMethod {
+            name: "radiator", command: true
+            about: r##"Configure optional blackbody thermal light publication (LightFeed) on a gas region."##
+            args_json: r##"{"type":"object","properties":{"region":{"type":"integer"},"enabled":{"type":"boolean"},"ambientK":{"type":"number"},"fullHeatK":{"type":"number"},"emissivity":{"type":"number"},"areaPerM3":{"type":"number"},"cutoffLux":{"type":"number"},"maxRadius":{"type":"number"},"scattering":{"type":"number"},"priority":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"field":{"type":"integer"},"limit":{"type":"integer"}},"required":["accepted","code","field","limit"]}"##
+        },
+        world.PluginMethod {
+            name: "detail", command: true
+            about: r##"Enable or configure the presentation-only detailed 3D GPU fire/smoke/water/mud layer."##
+            args_json: r##"{"type":"object","properties":{"region":{"type":"integer"},"enabled":{"type":"boolean"},"share":{"type":"integer"},"follow":{"type":"number"},"shadow":{"type":"number"},"turbulence":{"type":"number"},"fuelRatio":{"type":"number"},"ignition":{"type":"number"},"burnRate":{"type":"number"},"coolingGain":{"type":"number"},"buoyancyGain":{"type":"number"},"heatRelease":{"type":"number"},"expansion":{"type":"number"},"soot":{"type":"number"},"flameK":{"type":"number"},"cohesion":{"type":"number"},"yieldStress":{"type":"number"},"splash":{"type":"number"},"foam":{"type":"number"},"capacity":{"type":"number"},"bricks":{"type":"integer"},"particles":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"field":{"type":"integer"},"limit":{"type":"integer"}},"required":["accepted","code","field","limit"]}"##
+        },
+        world.PluginMethod {
+            name: "nozzle", command: true
+            about: r##"Override the detailed-layer opening geometry of one emitter."##
+            args_json: r##"{"type":"object","properties":{"region":{"type":"integer"},"source":{"type":"integer"},"remove":{"type":"boolean"},"shape":{"type":"integer"},"center":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"half":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"rotation":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"velocity":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"target":{"type":["string","null"]}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"field":{"type":"integer"},"limit":{"type":"integer"}},"required":["accepted","code","field","limit"]}"##
+        },
+        world.PluginMethod {
+            name: "emitter", command: true
+            about: r##"Create, replace, or remove a fluid emitter source."##
+            args_json: r##"{"type":"object","properties":{"region":{"type":"integer"},"id":{"type":"integer"},"remove":{"type":"boolean"},"shape":{"type":"integer"},"center":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"half":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"rotation":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"velocity":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"target":{"type":["string","null"]},"flowM3s":{"type":"number"},"heat":{"type":"number"},"concentration":{"type":"number"},"start":{"type":"integer"},"end":{"type":"integer"},"rampTicks":{"type":"integer"},"pulseTicks":{"type":"integer"},"duty":{"type":"number"},"seed":{"type":"integer"},"supply":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"field":{"type":"integer"},"limit":{"type":"integer"}},"required":["accepted","code","field","limit"]}"##
+        },
+        world.PluginMethod {
+            name: "drain", command: true
+            about: r##"Create, replace, or remove a fluid drain sink."##
+            args_json: r##"{"type":"object","properties":{"region":{"type":"integer"},"id":{"type":"integer"},"remove":{"type":"boolean"},"shape":{"type":"integer"},"center":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"half":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"rotation":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"velocity":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"target":{"type":["string","null"]},"flowM3s":{"type":"number"},"heat":{"type":"number"},"concentration":{"type":"number"},"start":{"type":"integer"},"end":{"type":"integer"},"rampTicks":{"type":"integer"},"pulseTicks":{"type":"integer"},"duty":{"type":"number"},"seed":{"type":"integer"},"supply":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"field":{"type":"integer"},"limit":{"type":"integer"}},"required":["accepted","code","field","limit"]}"##
+        },
+        world.PluginMethod {
+            name: "setFlow", command: true
+            about: r##"Update only the flow rate (m³/s) of an existing emitter or drain."##
+            args_json: r##"{"type":"object","properties":{"region":{"type":"integer"},"source":{"type":"integer"},"flowM3s":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"field":{"type":"integer"},"limit":{"type":"integer"}},"required":["accepted","code","field","limit"]}"##
+        },
+        world.PluginMethod {
+            name: "collider", command: true
+            about: r##"Create, replace, or remove a fluid solid collider proxy."##
+            args_json: r##"{"type":"object","properties":{"region":{"type":"integer"},"id":{"type":"integer"},"remove":{"type":"boolean"},"shape":{"type":"integer"},"center":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"half":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"rotation":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"velocity":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"target":{"type":["string","null"]}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"field":{"type":"integer"},"limit":{"type":"integer"}},"required":["accepted","code","field","limit"]}"##
+        },
+        world.PluginMethod {
+            name: "field", command: true
+            about: r##"Create, replace, or remove an ellipsoidal force, thermal, or density field."##
+            args_json: r##"{"type":"object","properties":{"region":{"type":"integer"},"id":{"type":"integer"},"remove":{"type":"boolean"},"kind":{"type":"integer"},"operation":{"type":"integer"},"priority":{"type":"integer"},"start":{"type":"integer"},"end":{"type":"integer"},"center":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"half":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"axis":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"vector":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"strength":{"type":"number"},"falloff":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"field":{"type":"integer"},"limit":{"type":"integer"}},"required":["accepted","code","field","limit"]}"##
+        },
+        world.PluginMethod {
+            name: "watch", command: true
+            about: r##"Create, replace, or remove a 3x3x3 liquid immersion contact watcher."##
+            args_json: r##"{"type":"object","properties":{"region":{"type":"integer"},"id":{"type":"integer"},"remove":{"type":"boolean"},"center":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"half":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"rotation":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"velocity":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"target":{"type":["string","null"]},"enter":{"type":"number"},"exit":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"field":{"type":"integer"},"limit":{"type":"integer"}},"required":["accepted","code","field","limit"]}"##
+        },
+        world.PluginMethod {
+            name: "boundary", command: true
+            about: r##"Bind wind or external water height/velocity boundary conditions."##
+            args_json: r##"{"type":"object","properties":{"region":{"type":"integer"},"face":{"type":"integer"},"provider":{"type":"integer"},"height":{"type":"number"},"velocity":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"wind":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"stamp":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"field":{"type":"integer"},"limit":{"type":"integer"}},"required":["accepted","code","field","limit"]}"##
+        },
+        world.PluginMethod {
+            name: "release", command: true
+            about: r##"Atomically remove a gate collider and transfer shallow water between two regions."##
+            args_json: r##"{"type":"object","properties":{"source":{"type":"integer"},"destination":{"type":"integer"},"gate":{"type":"integer"},"event":{"type":"integer"},"stamp":{"type":"integer"},"volume":{"type":"number"},"spill":{"type":"boolean"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"field":{"type":"integer"},"limit":{"type":"integer"}},"required":["accepted","code","field","limit"]}"##
+        },
+        world.PluginMethod {
+            name: "validate", command: false
+            about: r##"Dry-run validate a candidate fluid region allocation and return cost estimates."##
+            args_json: r##"{"type":"object","properties":{"region":{"type":"integer"},"solver":{"type":"integer"},"size":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"resolution":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"particles":{"type":"integer"},"iterations":{"type":"integer"},"interval":{"type":"integer"},"maxSubsteps":{"type":"integer"},"maxSpeed":{"type":"number"},"required":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "detailInfo", command: false
+            about: r##"Inspect the fitted detailed 3D GPU grid, cell size, particles, and capacity."##
+            args_json: r##"{"type":"object","properties":{"region":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "radiation", command: false
+            about: r##"Inspect the last committed thermal blackbody light publication decision."##
+            args_json: r##"{"type":"object","properties":{"region":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "transfer", command: false
+            about: r##"Inspect a recorded shallow-water gate release receipt by event ID."##
+            args_json: r##"{"type":"object","properties":{"event":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "sample", command: false
+            about: r##"Sample committed fluid properties at a world point."##
+            args_json: r##"{"type":"object","properties":{"region":{"type":"integer"},"point":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "sampleBatch", command: false
+            about: r##"Sample committed fluid properties at four world points simultaneously."##
+            args_json: r##"{"type":"object","properties":{"region":{"type":"integer"},"points":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"minItems":4,"maxItems":4}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "volume", command: false
+            about: r##"Read the mass/volume conservation ledger for a liquid region."##
+            args_json: r##"{"type":"object","properties":{"region":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "inspect", command: false
+            about: r##"Inspect region geometry, material, boundary, and optional source counters."##
+            args_json: r##"{"type":"object","properties":{"region":{"type":"integer"},"source":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "profile", command: false
+            about: r##"Inspect solver diagnostics, residual, divergence, memory, and work estimate."##
+            args_json: r##"{"type":"object","properties":{"region":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "contact", command: false
+            about: r##"Read immersion fraction, displacement, and enter/exit events from a watcher."##
+            args_json: r##"{"type":"object","properties":{"region":{"type":"integer"},"id":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "visibility", command: false
+            about: r##"Integrate gas optical depth and transmittance along a world segment."##
+            args_json: r##"{"type":"object","properties":{"region":{"type":"integer"},"start":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"end":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"steps":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "flux", command: false
+            about: r##"Integrate normal volumetric flux across a 16-sample world cross-section."##
+            args_json: r##"{"type":"object","properties":{"region":{"type":"integer"},"center":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"axis":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"extent":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "slice", command: false
+            about: r##"Read up to 16 local cell or parcel rows starting at an offset."##
+            args_json: r##"{"type":"object","properties":{"region":{"type":"integer"},"start":{"type":"integer"},"particles":{"type":"boolean"}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "fieldAt", command: false
+            about: r##"Evaluate field acceleration, heat source, and density source at a world point."##
+            args_json: r##"{"type":"object","properties":{"region":{"type":"integer"},"point":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"id":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+    ]
+}
+
+// ============================================================================
+// Trait Implementations (`PluginState`, `PluginServices`, `WorldPlugin`)
+// ============================================================================
+
+impl pe_plugin.PluginState for SimState {
+    fn snapshot(s: SimState) -> Vec<u8> {
+        pe_plugin.PluginState.snapshot(s.fluids)
+    }
+
+    fn restore(mut s: SimState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        pe_plugin.PluginState.restore(mut s.fluids, bytes)?
+    }
+}
+
+impl world.PluginServices for SimState {
+    fn collect_lights(s: SimState, mut out: Vec<pe_plugin.PluginLight>) {
+        pe_plugin.LightFeed.collect_lights(s.fluids, mut out)
+    }
+}
+
+priv fn fluids_refused(e: FluidsError) -> pe_plugin.PluginError {
+    .ValidationFailed { reason: e.message.clone() }
+}
+
+priv fn parse_world_args(args_json: str) -> std.json.Value fails { pe_plugin.PluginError } {
+    parse_json_str(args_json) catch {
+        FluidsError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message }
+    }
+}
+
+impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
+    fn id(_p: Sim<O>) -> str { PLUGIN_ID.clone() }
+
+    fn dependencies(_p: Sim<O>) -> Vec<str> { Vec.new<str>() }
+
+    fn optional_dependencies(_p: Sim<O>) -> Vec<str> { ["atmosphere", "ocean"] }
+
+    fn is_active(_p: Sim<O>, project: world.Project) -> bool {
+        world_project_uses_fluids(project)
+    }
+
+    fn validate_project(_p: Sim<O>, project: world.Project) -> Vec<world.Issue> {
+        fluids_world_issues(project)
+    }
+
+    fn components(_p: Sim<O>) -> Vec<world.PluginComponent> { script_components() }
+
+    fn methods(_p: Sim<O>) -> Vec<world.PluginMethod> {
+        fluids_methods()
+    }
+
+    fn start(
+        _p: Sim<O>,
+        project: world.Project,
+        config_json: str,
+        seed: u32,
+        terrain: world.Terrain,
+    ) -> SimState fails { pe_plugin.PluginError } {
+        let fluids = fluids_from_world_project(project, config_json, seed, terrain) catch {
+            e => fail fluids_refused(e)
+        }
+        SimState { fluids: move fluids }
+    }
+
+    fn pre_physics(
+        _p: Sim<O>,
+        mut state: SimState,
+        _at: world.PluginTick,
+        terrain: world.Terrain,
+        _others: O,
+        mut physics: world.Physics,
+        mut poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        let w = build_world_access(state.fluids, terrain, physics, poses, .None)
+        state.fluids.step_pre_physics(.Some(move w))
+    }
+
+    fn post_physics(
+        _p: Sim<O>,
+        mut state: SimState,
+        at: world.PluginTick,
+        terrain: world.Terrain,
+        others: O,
+        mut physics: world.Physics,
+        mut poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        let w = build_world_access(state.fluids, terrain, physics, poses, .None)
+        state.fluids.step_post_physics_with(
+            at.tick,
+            .Some(move w),
+            |p: pe_math.Vec3, secs: f32| -> Option<pe_plugin.AtmosphereSample> {
+                world.PluginServices.air(others, p, secs)
+            },
+            |p: pe_math.Vec3, secs: f32| -> Option<pe_plugin.WaterSurfaceSample> {
+                world.PluginServices.water(others, p, secs)
+            },
+        )
+    }
+
+    fn shift_frame(_p: Sim<O>, mut state: SimState, delta: [f32; 3]) fails { pe_plugin.PluginError } {
+        state.fluids.shift(delta)
+    }
+
+    fn refresh(
+        _p: Sim<O>,
+        mut state: SimState,
+        terrain: world.Terrain,
+        physics: world.Physics,
+        poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        let w = build_world_access(state.fluids, terrain, physics, poses, .None)
+        state.fluids.refresh_gpu_caches(.Some(move w))
+        state.fluids.sync_world_anchor()
+    }
+
+    fn query(
+        _p: Sim<O>,
+        state: SimState,
+        method: str,
+        args_json: str,
+        _at: world.PluginTick,
+        _terrain: world.Terrain,
+        _others: O,
+        _physics: world.Physics,
+        _poses: world.Poses,
+    ) -> str fails { pe_plugin.PluginError } {
+        if !is_fluids_query(method) {
+            fail pe_plugin.PluginError.UnknownMethod { plugin: PLUGIN_ID.clone(), method: method.clone() }
+        }
+        let args = parse_world_args(args_json)?
+        let out = state.fluids.execute_query(method, args) catch {
+            FluidsError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message }
+        }
+        jencode_canonical(out)
+    }
+
+    fn command(
+        _p: Sim<O>,
+        mut state: SimState,
+        method: str,
+        args_json: str,
+        at: world.PluginTick,
+        terrain: world.Terrain,
+        _others: O,
+        mut physics: world.Physics,
+        mut poses: world.Poses,
+    ) -> str fails { pe_plugin.PluginError } {
+        if !is_fluids_command(method) {
+            fail pe_plugin.PluginError.UnknownMethod { plugin: PLUGIN_ID.clone(), method: method.clone() }
+        }
+        let args = parse_world_args(args_json)?
+        let extra_target: Option<str> = match jget(args, "target") {
+            .Some(tv) => match tv.as_str() { .Some(s) => .Some(s.clone()), .None => .None }
+            .None => .None
+        }
+        let w = build_world_access(state.fluids, terrain, physics, poses, extra_target)
+        let tick = max_u32(state.fluids.tick, at.tick)
+        let res = state.fluids.execute_command(method, args, tick, .Some(move w))
+        jencode_canonical(ack_json(res))
+    }
+}

@@ -1,0 +1,243 @@
+/// Reads only the cell packages and catalogue pages requested by the current
+/// view. Each disk read goes through the same signed file list as model pages.
+/// A paged export additionally pins each slice inside its page bundle.
+namespace pe_player_desktop
+
+priv const CELL_FLIGHTS: u64 = 16u64
+priv const CELL_BUNDLE_PAGES: u64 = 32u64
+priv const CELL_RETRIES: u32 = 3u32
+
+struct StreamedCellFeed {
+    frame: u64 = 0u64
+    pending: pe_codec.SortedMap<bool> = pe_codec.SortedMap.new<bool>()
+    failed: pe_codec.SortedMap<u32> = pe_codec.SortedMap.new<u32>()
+    bundles: Vec<pe_render.FarBundle> = []
+    bytes: u64 = 0u64
+    installed: u64 = 0u64
+    manifests_loaded: u64 = 0u64
+    bundles_loaded: u64 = 0u64
+    wanted: std.json.Value = std.json.Value.Null
+    waiting: bool = false
+    missing: u64 = 0u64
+    last_cells: Vec<world.CellCoord> = []
+    models: Vec<u32> = []
+    resident: u64 = 0u64
+    loading_models: bool = false
+}
+
+priv fn StreamedCellFeed.failure(mut f: StreamedCellFeed, key: str) {
+    let count = f.failed.get_cloned(key) ?? 0u32
+    let _ = f.failed.insert(key.clone(), count + 1u32)
+}
+
+priv fn StreamedCellFeed.lost(f: StreamedCellFeed, key: str) -> bool {
+    (f.failed.get_cloned(key) ?? 0u32) >= CELL_RETRIES
+}
+
+priv fn StreamedCellFeed.ask(mut f: StreamedCellFeed, mut files: art.PackFiles, key: str) {
+    if f.lost(key) { return }
+    f.waiting = true
+    if f.pending.len() >= CELL_FLIGHTS || f.pending.contains(key) { return }
+    let _ = files.ask(.Cells, key, .Raw)
+    let _ = f.pending.insert(key.clone(), true)
+}
+
+priv fn cell_stem(path: str) -> str {
+    let file = basename_of(path)
+    let bytes: [u8] = file
+    if bytes.len() < 6u64 || !file.ends_with(".json") { return "" }
+    std.text.from_utf8_lossy(bytes[0u64..bytes.len() - 5u64])
+}
+
+priv fn cell_page_name(stem: str) -> Option<str> {
+    let b: [u8] = stem
+    if !stem.starts_with("c") { return .None }
+    let parts = std.text.from_utf8_lossy(b[1u64..b.len()]).split("_")
+    if parts.len() != 3u64 { return .None }
+    let coords = std.json.Value.parse("[${parts[0u64]},${parts[1u64]},${parts[2u64]}]") catch { _ => return .None }
+    let .List { items } = coords else { return .None }
+    if items.len() != 3u64 { return .None }
+    let c = world.CellCoord.new((items[0u64].as_f64() ?? 0.0).to_i32(), (items[1u64].as_f64() ?? 0.0).to_i32(), (items[2u64].as_f64() ?? 0.0).to_i32())
+    if pe_render.far_cell_key(c) != stem { return .None }
+    let (p, y) = pe_render.far_page_of(c)
+    .Some(pe_render.far_page_name(p, y))
+}
+
+priv fn StreamedCellFeed.arrive(mut f: StreamedCellFeed, mut field: pe_render.FarField, key: str, move raw: Vec<u8>) -> Result<(), str> {
+    f.bytes += raw.len()
+    if key.starts_with("stream/bundles/") {
+        let page = cell_stem(key)
+        let bundle = field.read_bundle(page, move raw, f.frame)?
+        if f.bundles.len() >= CELL_BUNDLE_PAGES {
+            let oldest = 0u64
+            for i in 1u64..f.bundles.len() {
+                if f.bundles[i].used < f.bundles[oldest].used { oldest = i }
+            }
+            let _ = try f.bundles.remove(oldest)
+        }
+        f.bundles.push(move bundle)
+        f.bundles_loaded += 1u64
+    } else {
+        let text = std.text.from_utf8(raw) catch { _ => return .Err("invalid UTF-8") }
+        field.install_data(text)?
+        if key.starts_with("stream/manifests/") {
+            if !field.has_manifest(cell_stem(key)) { return .Err("page manifest name does not match its path") }
+            f.manifests_loaded += 1u64
+        } else {
+            f.installed += 1u64
+        }
+    }
+    .Ok(())
+}
+
+priv fn StreamedCellFeed.collect(mut f: StreamedCellFeed, mut files: art.PackFiles, mut field: pe_render.FarField) {
+    let ready = Vec.new<art.PackArrival>()
+    let _ = files.take(.Cells, CELL_FLIGHTS, mut ready)
+    for item in move ready {
+        let art.PackArrival { name, bytes, .. } = move item
+        let _ = f.pending.remove(name)
+        match move bytes {
+            .Ok(raw) => if f.arrive(mut field, name, move raw) is .Err(_) { f.failure(name) }
+            .Err(_) => f.failure(name)
+        }
+    }
+}
+
+priv fn StreamedCellFeed.request(mut f: StreamedCellFeed, mut files: art.PackFiles, mut field: pe_render.FarField, move want: std.json.Value) {
+    f.missing = 0u64
+    f.waiting = !f.pending.is_empty()
+    let paged = interface.j_get_str(want, "mode") == .Some("paged")
+    if want.get_view("cells") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let .Some(key) = items[i].as_str() else { continue }
+            f.missing += 1u64
+            if f.lost(key) { continue }
+            if !paged {
+                f.ask(mut files, key)
+                continue
+            }
+            let cell = cell_stem(key)
+            let .Some(page) = cell_page_name(cell) else { f.failure(key); continue }
+            if !field.has_manifest(page) {
+                f.ask(mut files, "stream/manifests/${page}.json")
+                continue
+            }
+            let index = for j in 0u64..f.bundles.len() {
+                if f.bundles[j].name == page { break j }
+            } else { f.bundles.len() }
+            if index == f.bundles.len() {
+                f.ask(mut files, "stream/bundles/${page}.json")
+                continue
+            }
+            f.bundles[index].used = f.frame
+            if field.install_cached(f.bundles[index], cell) is .Err(_) {
+                f.failure(key)
+                f.waiting = true
+            } else {
+                f.installed += 1u64
+                f.missing -= 1u64
+            }
+        }
+    }
+    if want.get_view("pages") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let .Some(key) = items[i].as_str() else { continue }
+            f.missing += 1u64
+            f.ask(mut files, key)
+        }
+    }
+    f.wanted = move want
+}
+
+fn StreamedCellFeed.tick(mut f: StreamedCellFeed, mut files: art.PackFiles, mut painter: pe_render.Painter, a: world.Arcade, eyes: [[f32; 3]], finish: bool) {
+    f.tick_field(mut files, mut painter.extras.far_field, a, eyes, finish)
+}
+
+priv fn StreamedCellFeed.tick_field(mut f: StreamedCellFeed, mut files: art.PackFiles, mut field: pe_render.FarField, a: world.Arcade, eyes: [[f32; 3]], finish: bool) {
+    f.collect(mut files, mut field)
+    let frame = f.frame
+    f.frame += 1u64
+    if !finish && frame % 8u64 != 0u64 { return }
+    let want = std.json.Value.parse(pe_stage.field_cell_wants(mut field, a, eyes)) catch { _ => return }
+    f.request(mut files, mut field, move want)
+}
+
+fn StreamedCellFeed.finish(mut f: StreamedCellFeed, mut files: art.PackFiles, mut painter: pe_render.Painter, a: world.Arcade, eye: [f32; 3]) -> u64 needs { std.sys.Fs } {
+    f.finish_field(mut files, mut painter.extras.far_field, a, eye)
+}
+
+fn StreamedCellFeed.finish_field(mut f: StreamedCellFeed, mut files: art.PackFiles, mut field: pe_render.FarField, a: world.Arcade, eye: [f32; 3]) -> u64 needs { std.sys.Fs } {
+    let reader = files.reader(.Cells)
+    let start = std.perf.now_ns()
+    loop {
+        f.tick_field(mut files, mut field, a, [eye], true)
+        if !f.waiting || std.perf.now_ns() - start >= 60_000_000_000u64 { break }
+        for _ in 0u64..CELL_FLIGHTS { if !reader.step() { break } }
+    }
+    reader.close()
+    f.missing
+}
+
+fn StreamedCellFeed.model_status(mut f: StreamedCellFeed, scene: pe_stage.RunningScene) {
+    f.resident = 0u64
+    f.loading_models = false
+    if scene.painter.scene.is_empty() || scene.painter.scene[0u64].pages.is_empty() { return }
+    let pages = scene.painter.scene[0u64].pages[0u64].pages
+    for i in 0u64..f.models.len() {
+        if pages.has(f.models[i]) { f.resident += 1u64 }
+    }
+    f.loading_models = pages.streaming()
+}
+
+fn StreamedCellFeed.report(f: StreamedCellFeed) -> Option<std.json.Value> {
+    let .Object { keys, values } = f.wanted else { return .None }
+    let obj = std.json.object()
+    obj.push("phase", interface.j_str("cells"))
+    obj.push("inFlight", interface.j_u64(f.pending.len()))
+    obj.push("installed", interface.j_u64(f.installed))
+    obj.push("bytes", interface.j_u64(f.bytes))
+    obj.push("failed", interface.j_u64(f.failed.len()))
+    obj.push("manifestsLoaded", interface.j_u64(f.manifests_loaded))
+    obj.push("bundlesLoaded", interface.j_u64(f.bundles_loaded))
+    for i in 0u64..keys.len() { obj.push(keys[i].clone(), values[i].clone()) }
+    .Some(obj.finish())
+}
+
+fn StreamedCellFeed.live(mut f: StreamedCellFeed, mut files: art.PackFiles, mut scene: pe_stage.RunningScene,
+    run: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>, eyes: [[f32; 3]]) {
+    let .Some(levels) = run.state.play.runtime.levels else { return }
+    let .Some(st) = levels.stream else { return }
+    f.tick(mut files, mut scene.painter, run.state.play, eyes, false)
+    let changed = st.cells.len() != f.last_cells.len()
+    if !changed {
+        for i in 0u64..st.cells.len() {
+            if st.cells[i].cell != f.last_cells[i] { changed = true; break }
+        }
+    }
+    if changed {
+        f.last_cells = [c.cell for c in st.cells]
+        if run.template() is .Some(project) {
+            f.models = scene.want_cell_models(project, run.state.play)
+        }
+    } else if !f.models.is_empty() && !scene.painter.scene.is_empty() && !scene.painter.scene[0u64].pages.is_empty() {
+        scene.painter.scene[0u64].pages[0u64].pages.wants.want_now(f.models.view_of())
+    }
+}
+
+fn stream_pack_manifest(root: str) -> Result<art.PackManifest, str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read("${root}/manifest.json") catch { _ => return .Err("Could not open the streamed world manifest") }
+    let manifest = art.PackManifest.read(root, raw.view_of()) catch { e => return .Err("Invalid streamed world manifest: ${e}") }
+    if !manifest.has("levels.json") || !manifest.has("world.json") { return .Err("Missing streamed levels or world data") }
+    .Ok(move manifest)
+}
+
+/// Re-evaluate the model placements after the page pool accepted or evicted
+/// geometry. Terrain and atlas uploads are reused when their sources match.
+fn refresh_cell_models(mut scene: pe_stage.RunningScene, mut k: pe_render.Keeper, play: world.Arcade, eye: pe_math.Vec3, alpha: f32) -> Result<(), str> {
+    scene.prepare_cells(mut k, play, eye, alpha) catch {
+        pe_render.KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
+        pe_render.KeepError.Format { label, format } => return .Err("${label} has an unknown format ${format}")
+        e => return .Err("streamed ground could not be prepared: ${e}")
+    }
+    .Ok(())
+}

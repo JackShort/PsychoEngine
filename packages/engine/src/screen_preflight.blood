@@ -1,0 +1,152 @@
+/// Static validation for authored surface and screen passes. The renderer
+/// owns the shader prelude, placement rules and image aliasing schedule.
+namespace engine
+
+priv fn gpu_fault(message: str) -> EngineFault { EngineFault.new("invalid_request", message) }
+
+fn read_gpu_graph(graph: std.json.Value) -> Result<world.ScreenGraph, EngineFault> {
+    let issues = Vec.new<world.Issue>()
+    let .Some(fields) = world.Fields.of(graph.clone(), "gpu", mut issues) else {
+        return .Err(gpu_fault("gpu graph must be a JSON object"))
+    }
+    let g = world.read_screen_graph(move fields, mut issues)
+    if !issues.is_empty() { return .Err(gpu_fault(with_reasons("invalid GPU graph:", issues))) }
+    if (try g.check()) is .Err(e) { return .Err(gpu_fault(e.message())) }
+    .Ok(move g)
+}
+
+fn check_gpu_targets(g: world.ScreenGraph, project: Project) -> Result<(), EngineFault> {
+    let visuals = Vec.new<str>()
+    for e in project.scene.entities {
+        if e.components.contains("Visual") { visuals.push(e.id.clone()) }
+    }
+    if (try g.check_project(visuals.view_of())) is .Err(e) { return .Err(gpu_fault(e.message())) }
+    .Ok(())
+}
+
+priv fn linked_graph_program(source: str, prefix: str) -> Result<(), EngineFault> needs { Errands } {
+    match Errands.compile_shader(source) {
+        .Err(e) => .Err(gpu_fault("${prefix}${e.message}"))
+        .Ok(.None) => .Err(EngineFault.new("no_compiler", "GPU validation needs a WGSL compiler"))
+        .Ok(.Some(_)) => .Ok(())
+    }
+}
+
+fn analyze_gpu_graph(g: world.ScreenGraph) -> Result<std.json.Value, EngineFault> needs { Errands } {
+    let b = g.budget
+    let pixels = b.width.to_u64() * b.height.to_u64()
+    let stages = Vec.new<std.json.Value>()
+    let warnings = Vec.new<std.json.Value>()
+    let total = 0u64
+    for m in g.materials {
+        let cost = match screen_body_cost(m.source, true, "game.gpu.materials.${m.id}.source", mut warnings) {
+            .Ok(n) => n + 8u64
+            .Err(e) => return .Err(gpu_fault("material ${m.id}: ${e.message}"))
+        }
+        total += cost
+        let stage = empty_object()
+        set_member(mut stage, "id", text_value(m.id))
+        set_member(mut stage, "stage", text_value("material"))
+        set_member(mut stage, "targets", texts_value(m.entities.view_of()))
+        set_member(mut stage, "terrain", std.json.Value.Bool { value: m.terrain })
+        set_member(mut stage, "output", text_value("surface"))
+        set_member(mut stage, "scratchBytes", std.json.Value.from_u64(0u64))
+        set_member(mut stage, "operationsPerPixel", std.json.Value.from_u64(cost))
+        set_member(mut stage, "timing", text_value("shared forward pass"))
+        stages.push(move stage)
+    }
+    for p in g.passes {
+        let cost = match screen_body_cost(p.source, false, "game.gpu.passes.${p.id}.source", mut warnings) {
+            .Ok(n) => n + 40u64
+            .Err(e) => return .Err(gpu_fault("${p.id}: ${e.message}"))
+        }
+        total += cost
+        let stage = empty_object()
+        set_member(mut stage, "id", text_value(p.id))
+        set_member(mut stage, "stage", text_value(p.stage.name()))
+        set_member(mut stage, "inputs", texts_value(p.inputs.view_of()))
+        set_member(mut stage, "output", text_value(p.output))
+        set_member(mut stage, "format", text_value("rgba16float"))
+        let dispatch = if p.stage == .Compute {
+            let lanes = Vec.new<std.json.Value>()
+            lanes.push(std.json.Value.from_u64((b.width.to_u64() + 7u64) / 8u64))
+            lanes.push(std.json.Value.from_u64((b.height.to_u64() + 7u64) / 8u64))
+            lanes.push(std.json.Value.from_u64(1u64))
+            list_value(move lanes)
+        } else { std.json.Value.Null }
+        set_member(mut stage, "dispatch", move dispatch)
+        set_member(mut stage, "scratchBytes", std.json.Value.from_u64(std.u64.saturating_mul(pixels, 8u64)))
+        set_member(mut stage, "operationsPerPixel", std.json.Value.from_u64(cost))
+        stages.push(move stage)
+    }
+    if total > b.operations_per_pixel.to_u64() {
+        return .Err(gpu_fault("Estimated GPU cost ${total} exceeds budget ${b.operations_per_pixel} operations per pixel"))
+    }
+    if !g.materials.is_empty() {
+        let text = pe_render.screen_material_source(g) catch {
+            pe_render.ShaderError.Mark { mark, found } => return .Err(gpu_fault("expected one ${mark} in the linked surface, found ${found}"))
+        }
+        linked_graph_program(text, "")?
+    }
+    for i in 0u64..g.passes.len() {
+        let p = g.passes[i]
+        linked_graph_program(pe_render.screen_pass_source(p, i), "${p.id}: ")?
+    }
+    let plan = parse_json_obj(pe_render.screen_allocation_json(g))?
+    let out = empty_object()
+    set_member(mut out, "valid", std.json.Value.Bool { value: true })
+    set_member(mut out, "version", std.json.Value.from_u64(g.version.to_u64()))
+    set_member(mut out, "stages", list_value(move stages))
+    set_member(mut out, "budget", value_below(plan, ["budget"]))
+    set_member(mut out, "scratchBytes", std.json.Value.from_u64(g.storage_bytes(b.width, b.height)))
+    set_member(mut out, "allocationPlan", value_below(plan, ["allocationPlan"]))
+    set_member(mut out, "operationsPerPixel", std.json.Value.from_u64(total))
+    set_member(mut out, "operationsAtBudget", std.json.Value.from_u64(std.u64.saturating_mul(pixels, total)))
+    set_member(mut out, "limits", parse_json_obj(r#"{"materials":64,"passes":64,"maxScratchBytes":268435456,"requiredDeviceFeatures":[]}"#)?)
+    set_member(mut out, "timing", parse_json_obj(r#"{"gpuMs":null,"reason":"Static weighted IR cost model. Use captured pass timestamps on a device."}"#)?)
+    if !warnings.is_empty() { set_member(mut out, "warnings", list_value(move warnings)) }
+    .Ok(move out)
+}
+
+fn svc_validate_gpu_graph(graph: std.json.Value) -> Result<str, EngineFault> needs { Errands } {
+    let g = read_gpu_graph(graph)?
+    .Ok(analyze_gpu_graph(g)?.encode())
+}
+
+/// Include the default fields of the typed graph in saved project data and
+/// inspector output even when the request omitted them.
+fn gpu_graph_json(g: world.ScreenGraph) -> std.json.Value {
+    let out = empty_object()
+    let budget = empty_object()
+    set_member(mut budget, "width", std.json.Value.from_u64(g.budget.width.to_u64()))
+    set_member(mut budget, "height", std.json.Value.from_u64(g.budget.height.to_u64()))
+    set_member(mut budget, "bytes", std.json.Value.from_u64(g.budget.bytes))
+    set_member(mut budget, "operationsPerPixel", std.json.Value.from_u64(g.budget.operations_per_pixel.to_u64()))
+    set_member(mut out, "version", std.json.Value.from_u64(g.version.to_u64()))
+    set_member(mut out, "budget", move budget)
+    if g.dedicated { set_member(mut out, "dedicated", std.json.Value.Bool { value: true }) }
+    let materials = Vec.new<std.json.Value>()
+    for m in g.materials {
+        let row = empty_object()
+        set_member(mut row, "id", text_value(m.id))
+        set_member(mut row, "entities", texts_value(m.entities.view_of()))
+        set_member(mut row, "terrain", std.json.Value.Bool { value: m.terrain })
+        set_member(mut row, "params", numbers_value(m.params))
+        set_member(mut row, "source", text_value(m.source))
+        materials.push(move row)
+    }
+    set_member(mut out, "materials", list_value(move materials))
+    let passes = Vec.new<std.json.Value>()
+    for p in g.passes {
+        let row = empty_object()
+        set_member(mut row, "id", text_value(p.id))
+        set_member(mut row, "stage", text_value(p.stage.name()))
+        set_member(mut row, "inputs", texts_value(p.inputs.view_of()))
+        set_member(mut row, "output", text_value(p.output))
+        set_member(mut row, "params", numbers_value(p.params))
+        set_member(mut row, "source", text_value(p.source))
+        passes.push(move row)
+    }
+    set_member(mut out, "passes", list_value(move passes))
+    out
+}

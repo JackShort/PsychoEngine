@@ -1,0 +1,192 @@
+/// Bind the same ordered linkage and moving end points used by the kernel
+/// to the simulator. A model's driver watches the bodies addressed here.
+namespace pe_modeler
+
+priv struct PlacementMotion {
+    params:Fields
+    watch:Vec<str>
+    controls:Vec<str>
+}
+
+priv fn place_mover(
+    mut ctx:pe_plugin.AuthorCtx,mut s:StandProject,mut result:PlaceResult,game:std.json.Value,
+    names:[str],base:u64,id:str,source:str,schema:str,motion:Option<PlacementMotion>,
+) fails {pe_plugin.PluginError} {
+    let root=if base<names.len() {names[base].clone()} else {names[0].clone()}
+    for name in names {
+        let .Some(raw)=s.next.get_cloned(name) else {continue}
+        let current=place_child(place_child(place_value(raw)?,"components"),"Driver")
+        let old=place_child(current,"bindings")
+        let bindings=place_fields(old)
+        let driver=place_fields(current)
+        if root==name && motion is .Some(m) {
+            let binding=place_fields(place_child(old,id))
+            binding.put("module",id);binding.raw("params",m.params.text());binding.raw("state","{}")
+            binding.put("watch",m.watch);binding.put("controls",m.controls)
+            bindings.raw(id,binding.text())
+        } else if old.get_view(id) is .Some(_) {let _=bindings.rows.remove(id)}
+        else {continue}
+        if bindings.is_empty() {let _=driver.rows.remove("bindings")} else {driver.raw("bindings",bindings.text())}
+        drive_attach(mut s,mut result,name,"Driver",if driver.is_empty() {.None} else {.Some(driver.text())})?
+    }
+    if motion is .None {return}
+    let play=if result.play is .Some(settings) {place_value(settings)?} else {place_child(game,"play")}
+    let sdk=place_child(play,"sdk")
+    let known=place_child(sdk,"behaviors")
+    let saved=ctx.record("scripts/$id.venom")?
+    let script=mark_rules(source)
+    if saved is .Some(old) && !pristine_rules(old) {
+        if text_arg(place_child(known,id),"script")!=.Some(id.clone()) {
+            fail pe_plugin.refused("name_taken","The project has its own script `$id`. Rename that script to place a model that uses `$id`.","{}")
+        }
+        result.notices.push("`$id` was edited, so it stays as it is.")
+    } else if saved!=.Some(script.clone()) {install_rules(mut result,id,script)}
+    let behaviors=place_fields(known)
+    behaviors.raw(id,schema)
+    let kit=place_fields(sdk)
+    if sdk.get_view("version") is .None {kit.put("version",1u32)}
+    kit.put("sceneGraph",true);kit.raw("behaviors",behaviors.text())
+    let updated=place_fields(play)
+    updated.raw("sdk",kit.text())
+    result.play=.Some(updated.text())
+}
+
+priv fn moving_joint(model:kernel.Model,i:u64,group:[u64],names:[str],active:[str])->Option<(str,Fields)> {
+    let .Some(j)=model.parts[i].joint else {return .None}
+    let screw=j.kind==.Screw
+    let key=if screw {"${names[group[i]]}.slide"} else {names[group[i]].clone()}
+    if !is_listed(active,key) {return .None}
+    let row=Fields.new()
+    row.put("joint",key)
+    if screw || j.kind==.Slider {row.put("travel",true)}
+    else if j.limits is .Some(l) && l[1]-l[0]<6.3 {row.put("middle",tidy((l[0]+l[1])*0.5))}
+    if screw {row.put("climb",tidy(j.climb(1.0)))}
+    .Some((key,row))
+}
+
+priv fn fine_motion(v:f64)->f64 {kernel.round(v*1.0e9)/1.0e9}
+
+priv fn linkage_motion(
+    model:kernel.Model,group:[u64],names:[str],joints:[str],mut notices:Vec<str>,
+)->Option<PlacementMotion> fails {pe_plugin.PluginError} {
+    let active:Vec<str>=[]
+    for raw in joints {active.push(text_arg(place_value(raw)?,"id") ?? "")}
+    let watch:Vec<str>=[]
+    let controls:Vec<str>=[]
+    let heads:Vec<str>=[]
+    let rows:Vec<str>=[]
+    let roots=Map.new<u64,u64>()
+    let done=Map.new<u64,u64>()
+    let waiting:Vec<u64>=[]
+    for i in 0..model.parts.len() {
+        if model.parts[i].joint is .Some(j) && j.follows is .Some(_) {waiting.push(i)}
+    }
+    let attempts=waiting.len()
+    for _ in 0..attempts {
+        if waiting.is_empty() {break}
+        let next:Vec<u64>=[]
+        for i in waiting {
+            let .Some(j)=model.parts[i].joint else {continue}
+            let .Some(f)=j.follows else {continue}
+            let leader=f.leader
+            if model.parts[leader].joint is .Some(other) && other.follows is .Some(_) && !done.contains(leader) {
+                next.push(i)
+                continue
+            }
+            let .Some((key,row))=moving_joint(model,i,group,names,active) else {continue}
+            if done.get_cloned(leader) is .Some(index) {row.put("after",index)}
+            else {
+                if !roots.contains(leader) {
+                    let .Some((head_id,head))=moving_joint(model,leader,group,names,active) else {
+                        notices.push("`${model.parts[i].name}` follows `${model.parts[leader].name}`, which has no joint here, so it stays where it is.")
+                        continue
+                    }
+                    if model.parts[leader].joint is .Some(lead) && lead.limits is .Some(l) {head.put("stops",[tidy(l[0]),tidy(l[1])])}
+                    roots.insert(leader,heads.len())
+                    heads.push(head.text())
+                    watch.push(head_id)
+                }
+                row.put("head",roots.get_cloned(leader) ?? 0u64)
+            }
+            match f.way {
+                .Times(k)=>row.put("times",k)
+                .Values(points)=>row.put("points",[[fine_motion(p[0]),fine_motion(p[1])] for p in points])
+                .Curve(points)=>row.put("points",[[fine_motion(p[0]),fine_motion(p[1]),fine_motion(p[2])] for p in points])
+            }
+            if f.round && !(f.way is .Times(_)) {row.put("round",true)}
+            if j.limits is .None && j.kind!=.Slider {row.put("free",true)}
+            done.insert(i,rows.len())
+            rows.push(row.text())
+            controls.push(key)
+        }
+        waiting=move next
+    }
+    if rows.is_empty() {return .None}
+    if rows.len()>240 {fail pe_plugin.refused("invalid_request","${rows.len()} joints follow another one. A script moves at most 240 in one tick.","{}")}
+    for key in controls {watch.push(key.clone())}
+    let params=Fields.new()
+    params.raw("heads","[${std.text.join(heads,",")}]");params.raw("rows","[${std.text.join(rows,",")}]")
+    .Some(PlacementMotion {params,watch,controls})
+}
+
+priv fn reached_by(model:kernel.Model,leads:[u64],g:u64)->bool {
+    let p=model.parts[leads[g]]
+    p.reach is .Some(_) && p.parent is .Some(_)
+}
+
+priv fn reach_motion(
+    model:kernel.Model,group:[u64],leads:[u64],names:[str],origins:[DVec3],world:[kernel.Affine],rides:[bool],base:u64,
+)->Option<PlacementMotion> {
+    let ends:Vec<u64>=[]
+    let controls:Vec<str>=[]
+    let watch:Vec<str>=[]
+    let links:Vec<str>=[]
+    let bodies:Vec<str>=[]
+    for g in 0..leads.len() {
+        let p=model.parts[leads[g]]
+        let .Some(r)=p.reach else {continue}
+        let .Some(up)=p.parent else {continue}
+        for h in [group[up],group[r.to]] {if !ends.contains(h) {ends.push(h)}}
+        controls.push(names[g].clone())
+    }
+    if ends.is_empty() {return .None}
+    for g in 0..leads.len() {
+        let p=model.parts[leads[g]]
+        if p.reach is .Some(r) && p.parent is .Some(up) {
+            let near=group[up];let far=group[r.to]
+            if r.run is .Some(run) && run.piece!=0 {continue}
+            let link=Fields.new()
+            link.put("near",names[near]);link.put("far",names[far])
+            link.put("from",(world[up].point(r.from)-origins[near]).to_array())
+            link.put("at",(world[r.to].point(r.at)-origins[far]).to_array())
+            link.put("way",r.way.to_array())
+            let pieces:Vec<str>=[names[g].clone()]
+            if r.run is .Some(run) {
+                link.put("length",run.length);link.put("pitch",run.pitch)
+                for h in (g+1)..leads.len() {
+                    if model.parts[leads[h]].reach is .Some(another) && another.run is .Some(chain) && chain.first==run.first {
+                        pieces.push(names[h].clone())
+                    }
+                }
+            }
+            link.put("pieces",pieces)
+            if ends.contains(g) {link.put("holds",true)}
+            links.push(link.text())
+            continue
+        }
+        if !ends.contains(g) {continue}
+        let row=Fields.new()
+        row.put("id",names[g])
+        if rides[g] && base<names.len() {
+            if !watch.contains(names[base]) {
+                let root=Fields.new();root.put("id",names[base])
+                bodies.push(root.text());watch.push(names[base].clone())
+            }
+            row.put("on",names[base])
+        }
+        if !watch.contains(names[g]) {bodies.push(row.text());watch.push(names[g].clone())}
+    }
+    let params=Fields.new()
+    params.raw("links","[${std.text.join(links,",")}]");params.raw("bodies","[${std.text.join(bodies,",")}]")
+    .Some(PlacementMotion {params,watch,controls})
+}

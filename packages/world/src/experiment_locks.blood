@@ -1,0 +1,164 @@
+/// Temporary state held by an experimental branch. Locking a body must leave
+/// momentum and controller state untouched until the branch releases it.
+namespace world
+
+pub struct ExperimentLocks {
+    pub actors: Vec<str> = []
+    pub systems: Vec<str> = []
+}
+
+priv fn lock_keys(move input: Vec<str>) -> Vec<str> {
+    input.sort_by(|a: str, b: str| -> Ordering { pe_codec.cmp_str_bytes(a, b) })
+    let result = Vec.with_capacity<str>(input.len())
+    for i in 0u64..input.len() {
+        if i == 0u64 || input[i] != input[i - 1u64] { result.push(input[i].clone()) }
+    }
+    result
+}
+
+fn Arcade.live_actor(a: Arcade, name: str) -> Result<u64, str> {
+    if a.poses.contains(name) && a.sdk.find_actor(name) is .Some(i) && (!a.sdk_on || a.sdk.actors[i].active) {
+        return .Ok(i)
+    }
+    .Err("no live actor ${name}")
+}
+
+fn ExperimentLocks.parse(move raw: std.json.Value, game: Arcade) -> Result<ExperimentLocks, str> {
+    let issues = Vec.new<Issue>()
+    let .Some(f) = Fields.of(move raw, "freeze", mut issues) else { return .Err("freeze must be an object") }
+    let actors = lock_keys(f.texts("actors"))
+    let systems = lock_keys(f.texts("systems"))
+    f.end([], mut issues)
+    if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+    for name in systems {
+        if name != "physics" && name != "animation" && name != "camera" && name != "scripts" && name != "audio" && name != "weather" {
+            return .Err("freeze systems can include physics, animation, camera, scripts, weather or audio")
+        }
+    }
+    for name in actors { let _ = game.live_actor(name)? }
+    .Ok(ExperimentLocks { actors: move actors, systems: move systems })
+}
+
+fn ExperimentLocks.duplicate(l: ExperimentLocks) -> ExperimentLocks {
+    ExperimentLocks { actors: l.actors.clone(), systems: l.systems.clone() }
+}
+
+fn ExperimentLocks.actor(l: ExperimentLocks, name: str) -> bool {
+    let lo = 0u64
+    let hi = l.actors.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match pe_codec.cmp_str_bytes(l.actors[mid], name) {
+            .Equal => return true
+            .Less => lo = mid + 1u64
+            .Greater => hi = mid
+        }
+    }
+    false
+}
+
+pub fn ArcadeRuntime.frozen(rt: ArcadeRuntime, name: str) -> bool {
+    if rt.locks is .Some(l) {
+        for system in l.systems { if system == name { return true } }
+    }
+    false
+}
+
+fn ArcadeRuntime.frozen_actor(rt: ArcadeRuntime, name: str) -> bool {
+    rt.locks is .Some(l) && l.actor(name)
+}
+
+fn ArcadeRuntime.script_weather(mut rt: ArcadeRuntime, mut weather: TickWeather, raw: str) -> Result<(), str> {
+    if rt.frozen("weather") { return .Ok(()) }
+    rt.apply_weather_json(mut weather, raw)
+}
+
+fn ArcadeRuntime.append_locks(rt: ArcadeRuntime, mut jb: JsonBuf) {
+    let .Some(l) = rt.locks else { return }
+    jb.push_raw("\"locks\":")
+    l.append_json(mut jb)
+    jb.push_byte(44u8)
+}
+
+pub fn ArcadeRuntime.locks_json(rt: ArcadeRuntime) -> str {
+    let .Some(l) = rt.locks else { return "null" }
+    let jb = JsonBuf.with_capacity(96u64)
+    l.append_json(mut jb)
+    jb.into_str()
+}
+
+priv fn ExperimentLocks.append_json(l: ExperimentLocks, mut jb: JsonBuf) {
+    jb.push_raw("{\"actors\":[")
+    for i in 0u64..l.actors.len() {
+        if i != 0u64 { jb.push_byte(44u8) }
+        jb.push_str(l.actors[i])
+    }
+    jb.push_raw("],\"systems\":[")
+    for i in 0u64..l.systems.len() {
+        if i != 0u64 { jb.push_byte(44u8) }
+        jb.push_str(l.systems[i])
+    }
+    jb.push_raw("]}")
+}
+
+pub fn Physics.set_gravity(mut w: Physics, gravity: [f32; 3]) -> Result<(), str> {
+    let config = w.config.clone_config()
+    config.gravity = gravity
+    config.validate()?
+    config.canonicalize()
+    w.config = move config
+    w.forget_sleep_groups()
+    for i in 0u64..w.entries.len() {
+        if !(w.entries[i].body.kind is .Dynamic) { continue }
+        w.entries[i].quiet = 0u16
+        w.entries[i].lift = .None
+        w.entries[i].pose.sleeping = false
+    }
+    .Ok(())
+}
+
+/// The scratch definitions provide stationary collision surfaces to every
+/// substep. Merge back the originals only after the whole step succeeds.
+fn Physics.step_locked<P: PluginSet>(
+    mut w: Physics, plugins: P, terrain: Terrain, water_y: f32, tick: u32, locks: Option<ExperimentLocks>,
+) -> Result<(), str> {
+    let .Some(held) = locks else { return PluginSet.step_physics(plugins, mut w, terrain, water_y, tick) }
+    if held.actors.is_empty() { return PluginSet.step_physics(plugins, mut w, terrain, water_y, tick) }
+    let scratch = w.clone_physics()
+    scratch.forget_sleep_groups()
+    let keep = Vec.with_capacity<u64>(held.actors.len())
+    for id in held.actors {
+        let .Some(i) = scratch.find_body_present(id) else { continue }
+        if scratch.entries[i].body.kind is .Static { continue }
+        keep.push(i)
+        scratch.hold_body(i)
+    }
+    PluginSet.step_physics(plugins, mut scratch, terrain, water_y, tick)?
+    for i in keep { std.mem.swap(mut scratch.entries[i], mut w.entries[i]) }
+    scratch.forget_sleep_groups()
+    w = move scratch
+    .Ok(())
+}
+
+fn Physics.callback_count(w: Physics) -> u64 {
+    if w.callbacks_consumed { 0u64 } else { w.events.len() }
+}
+
+/// Apply the same stationary collision rules to inspection holds and explicit
+/// experiment locks. The caller restores the complete entry after solving.
+fn Physics.hold_body(mut scratch: Physics, i: u64) {
+    scratch.entries[i].body.kind = .Kinematic
+    scratch.entries[i].body.inertia = .None
+    scratch.entries[i].body.inertia_orientation = .None
+    scratch.entries[i].body.center_of_mass = [0.0f32; 3]
+    scratch.entries[i].body.velocity = [0.0f32; 3]
+    scratch.entries[i].body.angular_velocity = [0.0f32; 3]
+    scratch.entries[i].pose.velocity = [0.0f32; 3]
+    scratch.entries[i].pose.angular_velocity = [0.0f32; 3]
+    scratch.entries[i].pose.sleeping = false
+    scratch.entries[i].controller = .None
+    scratch.entries[i].target = .None
+    scratch.entries[i].wheels.clear()
+    scratch.entries[i].force = [0.0f32; 3]
+    scratch.entries[i].torque = [0.0f32; 3]
+}

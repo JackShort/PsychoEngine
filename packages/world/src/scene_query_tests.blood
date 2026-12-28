@@ -1,0 +1,109 @@
+namespace world
+
+priv fn inspect_query(a: Arcade, raw: str) -> Result<str, str> {
+    let .Ok(q) = json_parse(raw) else { return .Err("invalid query text") }
+    let plugins = NoPlugins {}
+    let staged = a.clone_arcade()
+    staged.script_scene(mut plugins, PluginTick.at(31u32, 4u32, a.water_y), q)
+}
+
+priv fn query_test_actor() -> Arcade {
+    let t = Terrain.default()
+    t.form = .Void
+    let a = Arcade.bare(Physics.default(), t, -10.0f32, SdkStore.new("main"))
+    let b = Body.default()
+    b.kind = .Kinematic
+    b.shape = .Sphere { radius: 0.25f32 }
+    let at = Presentation.default()
+    at.translation = [0.0f32, 5.0f32, 0.0f32]
+    a.poses.set("a", ActorPose.new(at))
+    a.poses.begin_tick()
+    at.translation = [2.0f32, 5.0f32, 0.0f32]
+    a.poses.set("a", ActorPose.new(at))
+    let _ = a.physics.insert("a", b, at.translation, IDENTITY_QUAT)
+    let regions = Vec.new<HitRegion>()
+    regions.push(HitRegion {
+        name: "head", bone: "Head", shape: .Sphere { radius: 0.2f32 }
+        offset: [0.0f32, 1.0f32, 0.0f32], rotation: IDENTITY_QUAT
+        inherit_scale: false, surface: .Some("flesh"), layer: .None
+    })
+    a.physics.config.hit_regions.push(HitRegionLink {
+        actor: "a", layer: 1u32, replace_body: true, surface: .None, regions: move regions
+    })
+    move a
+}
+
+test "scene query fast rays match interpolated geometry, names and filters" {
+    let a = query_test_actor()
+    let plan = toy_plan(0i64)?
+    let names = Vec.new<str>()
+    let ray = pe.CastRow {
+        origin: [1.0f32, 6.0f32, -2.0f32], direction: [0.0f32, 0.0f32, 1.0f32], distance: 4.0f32
+        layer: 1u32, mask: 1u32, ignore: pe.NONE, flags: pe.CAST_REGIONS | pe.CAST_TIMED
+        subtick: 0.5004f32, limit: 8u32, spare: [0u32; 3]
+    }
+    let .Ok(hits) = a.script_ray(plan, ray, mut names) else { assert false; return }
+    assert hits.len() == 1u64
+    let hit = hits[0u64]
+    assert hit.actor == 0u32 && hit.generation != 0u32
+    assert names[hit.surface.to_u64() - 1u64] == "flesh"
+    assert names[hit.hit_region.to_u64() - 1u64] == "head"
+    assert names[hit.bone.to_u64() - 1u64] == "Head"
+    assert std.f32.abs(hit.distance - 1.8f32) < 0.00001f32
+    let .Ok(encoded) = inspect_query(a, "{\"type\":\"ray\",\"origin\":[1,6,-2],\"direction\":[0,0,1],\"distance\":4,\"filter\":{\"hitRegions\":true,\"subtick\":0.5004}}") else { assert false; return }
+    assert encoded.contains("head") && encoded.contains("flesh")
+    ray.flags = pe.CAST_TIMED
+    ray.origin[1u64] = 5.0f32
+    let .Ok(mid) = a.script_ray(plan, ray, mut names) else { assert false; return }
+    assert mid.len() == 1u64 && std.f32.abs(mid[0u64].distance - 1.75f32) < 0.00001f32
+    ray.mask = 0u32
+    let .Ok(none) = a.script_ray(plan, ray, mut names) else { assert false; return }
+    assert none.is_empty()
+    ray.mask = 1u32
+    ray.flags = 0u32
+    let .Ok(now) = a.script_ray(plan, ray, mut names) else { assert false; return }
+    assert now.is_empty()
+    ray.flags = pe.CAST_TIMED
+    ray.subtick = 1.1f32
+    assert a.script_ray(plan, ray, mut names) is .Err(_)
+}
+
+test "scene query keeps oriented shapes and predicts a move without mutating the body" {
+    let a = query_test_actor()
+    let .Ok(before) = inspect_query(a, "{\"type\":\"overlap\",\"shape\":{\"type\":\"box\",\"halfExtents\":[1.5,0.1,0.1]},\"translation\":[2,5,1]}") else { assert false; return }
+    assert before == "[]"
+    let .Ok(rotated) = inspect_query(a, "{\"type\":\"overlap\",\"shape\":{\"type\":\"box\",\"halfExtents\":[1.5,0.1,0.1]},\"translation\":[2,5,1],\"rotation\":[0,0.70710678,0,0.70710678]}") else { assert false; return }
+    assert rotated.contains("\"id\":\"a\"")
+    let sweep = "{\"type\":\"sweep\",\"shape\":{\"type\":\"sphere\",\"radius\":0.5},\"translation\":[0,5,0],\"displacement\":[4,0,0]}"
+    let .Ok(found) = inspect_query(a, sweep) else { assert false; return }
+    assert found.contains("\"distance\":1.25")
+    let .Ok(preview) = inspect_query(a, "{\"type\":\"previewMove\",\"actor\":\"a\",\"value\":{\"displacement\":[1,0,0]}}") else { assert false; return }
+    let .Ok(answer) = json_parse(preview) else { assert false; return }
+    let .Ok(point) = scene_point3(answer, "translation") else { assert false; return }
+    assert point == [3.0f32, 5.0f32, 0.0f32]
+    let .Ok(after) = inspect_query(a, sweep) else { assert false; return }
+    assert after == found
+    assert inspect_query(a, "{\"type\":\"previewMove\",\"actor\":\"a\",\"value\":{\"unknown\":10}}") is .Err(_)
+    assert inspect_query(a, "{\"type\":\"sweep\",\"translation\":[0,0,0]}") is .Err(_)
+    assert inspect_query(a, "{\"type\":\"route\",\"from\":[0,0,0],\"to\":[1,0,1]}") is .Err(_)
+    assert inspect_query(a, "{\"type\":\"spots\"}") is .Err(_)
+}
+
+test "scene query omits dry and below-ground water and samples at the beginning of a tick" {
+    let t = Terrain.default()
+    t.form = .Flat
+    t.elevation = 0.0f32
+    let a = Arcade.bare(Physics.default(), t, 2.25f32, SdkStore.new("main"))
+    let question = "{\"type\":\"water\",\"point\":[1,1,0]}"
+    assert inspect_query(a, question) is .Ok("null")
+    a.terrain.water = .Sea
+    let .Ok(wet) = inspect_query(a, question) else { assert false; return }
+    assert wet.contains("\"submerged\":true") && wet.contains("\"depth\":1.25")
+    assert wet.contains("\"waterDepth\":2.25") && wet.contains("\"seconds\":0.5")
+    assert wet.contains("\"kind\":\"ocean\"")
+    assert inspect_query(a, "{\"type\":\"water\",\"point\":[1,-1,0]}") is .Ok("null")
+    assert inspect_query(a, "{\"type\":\"water\",\"point\":[10001,0,0]}") is .Err(_)
+    a.terrain.form = .Void
+    let .Ok(deep) = inspect_query(a, question) else { assert false; return }
+    assert deep.contains("\"waterDepth\":null")
+}

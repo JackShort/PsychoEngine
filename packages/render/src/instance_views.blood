@@ -14,6 +14,49 @@ pub struct ListView {
     pub compact: bool = false
 }
 
+/// Plane extents are constant across all the props drawn by one camera.
+/// Retains the same mid-point transform and order of operations at the clip edges
+/// (`crates/render/src/rig.rs::BoxTest`, ER-113).
+@derive(Copy)
+pub struct BoxTest {
+    clip: pe_math.Mat4
+    planes: [pe_math.Vec3; 6]
+    perspective: bool
+}
+
+pub fn BoxTest.new(v: ListView) -> BoxTest {
+    let (x, y, z, w) = (clip_row(v.clip, 0u64), clip_row(v.clip, 1u64), clip_row(v.clip, 2u64), clip_row(v.clip, 3u64))
+    let perspective = w != pe_math.Vec3.zero()
+    BoxTest {
+        clip: v.clip
+        planes: [
+            w.add(x).abs(), w.sub(x).abs(), w.add(y).abs(), w.sub(y).abs(),
+            if perspective { z.abs() } else { w.add(z).abs() },
+            w.sub(z).abs(),
+        ]
+        perspective
+    }
+}
+
+@inline
+pub fn BoxTest.visible(t: BoxTest, lo: pe_math.Vec3, hi: pe_math.Vec3, pad: f32) -> bool {
+    let mid = lo.add(hi).scale(0.5f32)
+    let ext = hi.sub(lo).scale(0.5f32).add(pe_math.Vec3.splat(pad))
+    let p = t.clip.mul_vec4(mid.extend(1.0f32))
+    p.w + p.x >= -t.planes[0u64].dot(ext)
+        && p.w - p.x >= -t.planes[1u64].dot(ext)
+        && p.w + p.y >= -t.planes[2u64].dot(ext)
+        && p.w - p.y >= -t.planes[3u64].dot(ext)
+        && (if t.perspective { p.z } else { p.w + p.z }) >= -t.planes[4u64].dot(ext)
+        && p.w - p.z >= -t.planes[5u64].dot(ext)
+}
+
+/// Tests an AABB against one camera frustum using precomputed plane extents.
+@inline
+pub fn ListView.visible_box(v: ListView, lo: pe_math.Vec3, hi: pe_math.Vec3, pad: f32) -> bool {
+    BoxTest.new(v).visible(lo, hi, pad)
+}
+
 /// A view with what its tests need, worked out once.
 @derive(Copy)
 priv struct ViewEdges {
@@ -154,6 +197,7 @@ pub fn ListSight.ask(s: ListSight, view: u64, mut asks: Vec<TextureAsk>, b: Piec
 
 /// How much of the picture each texture may fill, which says what to load first.
 pub struct TextureDemand {
+    pub pieces: Vec<u32> = Vec.filled<u32>(art.MAX_LAYERS, 0u32)
     pub scores: Vec<f32>
     /// Only of see-through pieces.
     pub clear_scores: Vec<f32>
@@ -164,13 +208,14 @@ pub fn TextureDemand.new() -> TextureDemand {
 }
 
 fn TextureDemand.begin(mut d: TextureDemand) {
-    for i in 0u64..d.scores.len() { d.scores[i] = 0.0f32 }
+    for i in 0u64..d.scores.len() { d.scores[i] = 0.0f32; d.pieces[i] = 0u32 }
     for i in 0u64..d.clear_scores.len() { d.clear_scores[i] = 0.0f32 }
 }
 
 fn TextureDemand.settle(mut d: TextureDemand, asks: [TextureAsk]) {
     for i in 0u64..asks.len() {
         let (slot, area) = (asks[i].slot.to_u64(), asks[i].area)
+        d.pieces[slot] += 1u32
         d.scores[slot] = pe_math.f32_min(d.scores[slot] + area, 1.0f32)
         if asks[i].clear { d.clear_scores[slot] = pe_math.f32_min(d.clear_scores[slot] + area, 1.0f32) }
     }

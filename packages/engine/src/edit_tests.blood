@@ -327,10 +327,45 @@ test "the interface keeps the parts that a command does not name" {
         assert run_ops(mut p, "[{\"op\":\"ui.set\",\"ui\":{\"version\":1,\"css\":\".hud { color: #ffffff; }\"}}]") == ""
         assert file_text_of(p, "ui/game.jsx") == code && file_text_of(p, "ui/game.css") == ".hud { color: #ffffff; }"
         assert value_at(p, "ui/config.json", "version") == "1" && value_at(p, "ui/config.json", "css") == ""
+        // `origin/main` `source` payload (`debug_draw.py` & `ui-start-event.mjs` contract)
+        assert run_ops(mut p, r##"[{"op":"ui.set","source":{"presentation":{"audio":{"ambient":"wind"}},"css":"screen{padding:16px;gap:12px}button{width:170px;height:46px;background:#283644;color:white}","jsx":"function view(u){return <screen><button id=\"start\" onPress=\"start\">Start</button></screen>}"}}]"##) == ""
+        assert value_at(p, "ui/config.json", "version") == "1"
+        assert value_at(p, "ui/config.json", "presentation/audio/ambient") == "\"wind\""
+        assert file_text_of(p, "ui/game.jsx").contains("onPress=\"start\"")
+        assert file_text_of(p, "ui/game.css").contains("background:#283644")
+        // Exact `debug_draw.py` INTERFACE CSS+JSX (`transition:opacity 400ms linear`, `#bar.on`)
+        assert run_ops(mut p, r##"[{"op":"ui.set","source":{"jsx":"function handle(){}\nfunction view(u){\n  const n=u.game.state.n\n  return <screen><text id=\"tick\">{\"Tick \"+n}</text><panel id=\"bar\" class={n>0?\"on\":\"off\"}/></screen>\n}","css":"text{color:#ffffff;font-size:28px}\n#bar{position:absolute;left:0;bottom:0;width:100%;height:60px;background:#ff8000;opacity:0;transition:opacity 400ms linear}\n#bar.on{opacity:1}"}}]"##) == ""
+        assert file_text_of(p, "ui/game.css").contains("#bar.on{opacity:1}")
+        // Top-level `style` / `jsx` / `controls` fields also work directly on `ui.set`
+        assert run_ops(mut p, r##"[{"op":"ui.set","style":"text{color:#ffffff;font-size:28px}","controls":{"move":true}}]"##) == ""
+        assert file_text_of(p, "ui/game.css").contains("font-size:28px")
+        assert value_at(p, "ui/config.json", "presentation/controls/move") == "true"
+        // Empty `source: {}` clears the interface files (`origin/main` plugins/ui contract)
+        assert run_ops(mut p, "[{\"op\":\"ui.set\",\"source\":{}}]") == ""
+        assert !p.files.contains("ui/config.json") && !p.files.contains("ui/game.jsx") && !p.files.contains("ui/game.css")
         // A game without one gets all three files
         let .Ok(plain) = pe_project.ProjectFiles.read("tests/fixtures/first-game") else { assert false; return }
         assert run_ops(mut plain, "[{\"op\":\"ui.set\",\"ui\":{\"version\":1}}]") == ""
         assert plain.files.contains("ui/game.jsx") && plain.files.contains("ui/game.css") && plain.files.contains("ui/config.json")
+    }
+}
+
+test "validation_failed carries structured issues with rule, path, and message" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = yard() else { assert false; return }
+        let args = std.json.Value.parse(r##"{"ops":[{"op":"create","id":"threshold","at":[0,1,0],"components":{"Body":{"kind":"static","sensor":true,"shape":{"type":"sphere","radius":-1}}}}]}"##) catch { _ => { assert false; return } }
+        match move apply_ops(mut p, args) {
+            .Ok(_) => assert false
+            .Err(f) => {
+                assert f.code == "validation_failed"
+                let .Ok(det) = parse_json_obj(f.detail_json) else { assert false; return }
+                let .Some(.List { items }) = det.get_view("issues") else { assert false; return }
+                assert items.len() >= 1u64
+                assert j_opt_str(items[0u64], "rule") == .Some("physics.invalid")
+                assert !(j_opt_str(items[0u64], "path") ?? "").is_empty()
+                assert !(j_opt_str(items[0u64], "message") ?? "").is_empty()
+            }
+        }
     }
 }
 
@@ -366,4 +401,198 @@ test "values are merged as three versions of one thing" {
     let .Some(own) = difference_json(base, mine) else { assert false; return }
     assert same_json(own, object_value("{\"b\":{\"x\":5},\"d\":4,\"c\":null}"))
     assert difference_json(base, object_value("{\"c\":3.0,\"b\":{\"y\":2,\"x\":1},\"a\":1}")) is .None
+}
+
+test "npc.policy.set and npc.policy.remove work inside scene.patch batches" {
+    provide { std.sys.SystemFs } {
+        let .Ok(p) = pe_project.ProjectFiles.read("tests/fixtures/first-game") else { assert false; return }
+        // Exact `tests/e2e/npc_ai.py:91-217` batch: game.set play + npc.policy.set + Policy/Spot entities
+        let setup_ops = r##"{"ops":[
+            {"op":"game.set","field":"play","value":{"sdk":{"version":1},"navigation":{"bounds":[-8,-8,8,8],"cell":0.5},"npc":{"profiles":{"sentry":{"range":16,"fov":120}},"agents":{},"facts":{"alert":{"type":"boolean"}},"ambient":0.1,"lights":{"lamp":{"origin":[-4,2,-2],"radius":4.0,"intensity":4.0,"shadows":false}},"traceDepth":8}}},
+            {"op":"npc.policy.set","id":"guard_policy","value":{"entry":"patrol","modes":{"patrol":{},"chase":{"minTicks":2,"cooldown":2},"search":{"timeout":2}},"transitions":[{"from":"patrol","to":"chase","when":[{"sensor":"hasVisible"}],"reason":"enemy_sighted"},{"from":"chase","to":"search","when":[{"sensor":"hasVisible","value":false}],"reason":"lost_enemy"},{"from":"search","to":"patrol","onTimeout":true}]}},
+            {"op":"create","id":"watcher","at":[-2,0.9,0],"components":{"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}},"Policy":{"policy":"guard_policy","profile":"sentry","targets":["enemy"],"team":"blue"}}},
+            {"op":"create","id":"leader","at":[0,0.9,1],"components":{"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}}}},
+            {"op":"create","id":"slot_left","parent":"leader","at":[-1.5,-0.9,1.0],"components":{"Spot":{"tags":["formation"],"snapToNav":true,"leaseTicks":5}}},
+            {"op":"create","id":"enemy","at":[0,0.9,-4],"components":{"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}}}},
+            {"op":"create","id":"wall","at":[-2.5,1.5,-1],"components":{"Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.3,1.5,3.0]}}}},
+            {"op":"create","id":"cover_dark","at":[-4,0,1],"components":{"Spot":{"tags":["cover"],"snapToNav":true}}},
+            {"op":"create","id":"cover_lit","at":[-4,0,-2],"components":{"Spot":{"tags":["cover"],"snapToNav":true}}}
+        ]}"##
+        let args = std.json.Value.parse(setup_ops) catch { _ => { assert false; return } }
+        let res_str = match move apply_ops(mut p, args) {
+            .Ok(s) => s
+            .Err(f) => { std.test.assert_eq("${f.code}: ${f.message}", "", "npc_setup_err"); return }
+        }
+        let .Ok(res) = parse_json_obj(res_str) else { assert false; return }
+        assert (j_opt_u64(res, "applied", 0u64) catch { _ => 0u64 }) == 9u64
+        let .Some(.List { items: results }) = res.get_view("results") else { assert false; return }
+        assert results.len() == 9u64
+        let pol_res = results[1u64]
+        assert j_opt_str(pol_res, "op") == .Some("npc.policy.set")
+        assert j_opt_str(pol_res, "id") == .Some("guard_policy")
+        assert (j_opt_u64(pol_res, "policies", 0u64) catch { _ => 0u64 }) == 1u64
+        assert pol_res.get_view("previous") is .Some(.Null)
+        let .Some(pol_summary) = pol_res.get_view("policy") else { assert false; return }
+        assert j_opt_str(pol_summary, "entry") == .Some("patrol")
+        assert (j_opt_u64(pol_summary, "transitions", 0u64) catch { _ => 0u64 }) == 3u64
+        assert j_opt_bool(pol_summary, "compatible", false)
+        assert value_at(p, "game.json", "play/npc/policies/guard_policy/entry") == "\"patrol\""
+        assert value_at(p, "scenes/main.scene.json", "entities/watcher/components/Policy/policy") == "\"guard_policy\""
+
+        // Replacing returns previous digest & detects undeclared facts
+        let upd_args = std.json.Value.parse(r##"{"ops":[{"op":"npc.policy.set","id":"guard_policy","value":{"entry":"idle","modes":{"idle":{},"flee":{}},"transitions":[{"from":"idle","to":"flee","when":[{"fact":"panic"}]}]}}]}"##) catch { _ => { assert false; return } }
+        let upd_str = match move apply_ops(mut p, upd_args) {
+            .Ok(s) => s
+            .Err(f) => { std.test.assert_eq("npc_upd_err", f.message, ""); return }
+        }
+        assert upd_str.contains("\"compatible\":false") && upd_str.contains("\"missingFacts\":[\"panic\"]") && !upd_str.contains("\"previous\":null")
+
+        // Invalid policy replacement is rejected and leaves stored policy intact
+        let bad = run_ops(mut p, r##"[{"op":"npc.policy.set","id":"guard_policy","value":{"entry":"missing","modes":{"idle":{}}}}]"##)
+        assert bad.contains("entry names an unknown mode missing") && bad.contains("\"example\":{\"op\":\"npc.policy.set\"")
+        assert value_at(p, "game.json", "play/npc/policies/guard_policy/entry") == "\"idle\""
+
+        // Unknown field on npc.policy.set is rejected
+        assert run_ops(mut p, r##"[{"op":"npc.policy.set","id":"guard_policy","extra":1,"value":{"entry":"idle","modes":{"idle":{}}}}]"##).contains("does not take extra")
+
+        // npc.policy.remove removes the policy and second remove fails with missing NPC policy
+        let rm_args = std.json.Value.parse(r##"{"ops":[{"op":"npc.policy.remove","id":"guard_policy"}]}"##) catch { _ => { assert false; return } }
+        let rm_str = match move apply_ops(mut p, rm_args) {
+            .Ok(s) => s
+            .Err(f) => { std.test.assert_eq("npc_rm_err", f.message, ""); return }
+        }
+        assert rm_str.contains("\"op\":\"npc.policy.remove\"") && rm_str.contains("\"policies\":0")
+        assert value_at(p, "game.json", "play/npc/policies/guard_policy") == ""
+        assert run_ops(mut p, r##"[{"op":"npc.policy.remove","id":"guard_policy"}]"##).contains("missing NPC policy guard_policy")
+    }
+}
+
+test "water.configure and water.clear work inside scene.patch batches" {
+    provide { std.sys.SystemFs } {
+        let .Ok(p) = pe_project.ProjectFiles.read("tests/fixtures/first-game") else { assert false; return }
+        // Exact `tests/fixtures/water.venom` payload (lake + waterfall + river + dry box)
+        let water_ops = r##"{"ops":[
+            {"op":"terrain.configure","value":{"form":"void","water":"dry","waterColor":"#214e58"}},
+            {"op":"water.configure","value":{"bodies":[{"id":"pool","kind":"lake","center":[0,0],"radius":[12,9],"height":0,"waves":[{"direction":[1,0.4],"amplitude":0.143,"wavelength":5.6,"speed":1.29},{"direction":[-0.41,1],"amplitude":0.056,"wavelength":2.57,"speed":1.75}],"flow":[0.2,0.17]},{"id":"falls","kind":"waterfall","edge":[[-2,-5],[2,-5]],"top":3.48,"bottom":-0.38,"speed":5},{"id":"run","kind":"river","points":[[-0.5,3.5,-13],[0,3.4,-5.1]],"width":4,"speed":1.55}],"dry":[{"center":[5,0,-1],"size":[2,2,3]}]}}
+        ]}"##
+        let args = std.json.Value.parse(water_ops) catch { _ => { assert false; return } }
+        let res_str = match move apply_ops(mut p, args) {
+            .Ok(s) => s
+            .Err(f) => { std.test.assert_eq("${f.code}: ${f.message}", "", "water_setup_err"); return }
+        }
+        let .Ok(res) = parse_json_obj(res_str) else { assert false; return }
+        assert (j_opt_u64(res, "applied", 0u64) catch { _ => 0u64 }) == 2u64
+        let .Some(.List { items: results }) = res.get_view("results") else { assert false; return }
+        let wres = results[1u64]
+        assert j_opt_str(wres, "op") == .Some("water.configure")
+        assert !j_opt_bool(wres, "spectral", true)
+        assert (j_opt_u64(wres, "bodies", 0u64) catch { _ => 0u64 }) == 3u64
+        assert (j_opt_u64(wres, "dry", 0u64) catch { _ => 0u64 }) == 1u64
+        assert (j_opt_u64(wres, "ripples", 1u64) catch { _ => 1u64 }) == 0u64
+        assert value_at(p, "game.json", "pluginConfigs/ocean/bodies").contains("\"pool\"")
+        assert value_at(p, "game.json", "pluginConfigs/ocean/dry").contains("[5,0,-1]")
+
+        // Spectral + bounded bodies + keepSpectral clear + full clear
+        assert run_ops(mut p, r##"[{"op":"water.configure","value":{"spectral":{"level":0,"wind":[-10,0],"fetch":90000},"bodies":[{"id":"bay","kind":"lake","center":[0,0],"radius":[8,6],"height":0}]}}]"##) == ""
+        assert value_at(p, "game.json", "pluginConfigs/ocean/spectral/fetch") == "90000"
+        let keep_args = std.json.Value.parse(r##"{"ops":[{"op":"water.clear","keepSpectral":true}]}"##) catch { _ => { assert false; return } }
+        let keep_str = match move apply_ops(mut p, keep_args) {
+            .Ok(s) => s
+            .Err(f) => { std.test.assert_eq("water_keep_err", f.message, ""); return }
+        }
+        assert keep_str.contains("\"spectral\":true") && keep_str.contains("\"bodies\":0")
+        assert value_at(p, "game.json", "pluginConfigs/ocean/spectral/fetch") == "90000"
+        assert value_at(p, "game.json", "pluginConfigs/ocean/bodies") == ""
+        assert run_ops(mut p, r##"[{"op":"water.clear","keepSpectral":true}]"##).contains("no bounded water bodies to clear")
+        assert run_ops(mut p, r##"[{"op":"water.clear"}]"##) == ""
+        assert value_at(p, "game.json", "pluginConfigs/ocean") == ""
+        assert run_ops(mut p, r##"[{"op":"water.clear"}]"##).contains("no configured water to clear")
+
+        // Validation errors include fields + example metadata
+        let empty_err = run_ops(mut p, r##"[{"op":"water.configure","value":{}}]"##)
+        assert empty_err.contains("requires at least 1 water body or spectral ocean") && empty_err.contains("\"example\":{\"op\":\"water.configure\"")
+        assert run_ops(mut p, r##"[{"op":"water.configure","extra":1,"value":{"spectral":{}}}]"##).contains("does not take extra")
+        assert run_ops(mut p, r##"[{"op":"water.configure","value":{"spectral":{},"dry":[{"center":[0,0,0],"size":[1,1,1],"follow":"ghost"}]}}]"##).contains("hydrology deck requires Body ghost")
+        assert run_ops(mut p, r##"[{"op":"water.configure","value":{"bodies":[{"id":"steep","kind":"lake","center":[0,0],"radius":[5,5],"waves":[{"direction":[1,0],"amplitude":5,"wavelength":1}]}]}}]"##).contains("steepness exceeds one")
+    }
+}
+
+test "navigation.configure and navigation.clear work inside scene.patch batches" {
+    provide { std.sys.SystemFs } {
+        let .Ok(p) = pe_project.ProjectFiles.read("tests/fixtures/first-game") else { assert false; return }
+        // Exact `tests/fixtures/navigation_sdk.venom` payload (bounds + cell + platform ride link)
+        let nav_ops = r##"{"ops":[
+            {"op":"game.set","field":"play","value":{"state":{},"sdk":{"version":1}}},
+            {"op":"create","id":"deck","at":[-0.5,-0.1,0],"components":{"Body":{"kind":"kinematic","shape":{"type":"box","halfExtents":[0.5,0.1,0.95]}}}},
+            {"op":"navigation.configure","value":{"bounds":[-8,-1,8,1],"cell":0.5,"links":[{"id":"crossing","kind":"platform","body":"deck","from":[-1.25,0,0.25],"to":[1.25,0,0.25],"ride":{"board":[-0.5,0,0.25],"exit":[0.5,0,0.25],"tolerance":0.02}}]}}
+        ]}"##
+        let args = std.json.Value.parse(nav_ops) catch { _ => { assert false; return } }
+        let res_str = match move apply_ops(mut p, args) {
+            .Ok(s) => s
+            .Err(f) => { std.test.assert_eq("${f.code}: ${f.message}", "", "nav_setup_err"); return }
+        }
+        let .Ok(res) = parse_json_obj(res_str) else { assert false; return }
+        assert (j_opt_u64(res, "applied", 0u64) catch { _ => 0u64 }) == 3u64
+        let .Some(.List { items: results }) = res.get_view("results") else { assert false; return }
+        let nres = results[2u64]
+        assert j_opt_str(nres, "op") == .Some("navigation.configure")
+        assert j_opt_bool(nres, "configured", false)
+        assert nres.get_view("previous") is .Some(.Null)
+        assert !(j_opt_str(nres, "configuration") ?? "").is_empty()
+        assert value_at(p, "game.json", "play/navigation/bounds") == "[-8,-1,8,1]"
+        assert value_at(p, "game.json", "play/navigation/links").contains("\"crossing\"")
+
+        // Replacing returns previous digest; navigation.clear removes it
+        let upd_args = std.json.Value.parse(r##"{"ops":[{"op":"navigation.configure","value":{"bounds":[-10,-10,10,10],"cell":0.5}}]}"##) catch { _ => { assert false; return } }
+        let upd_str = match move apply_ops(mut p, upd_args) {
+            .Ok(s) => s
+            .Err(f) => { std.test.assert_eq("nav_upd_err", f.message, ""); return }
+        }
+        assert !upd_str.contains("\"previous\":null") && upd_str.contains("\"configured\":true")
+
+        // Per-level navigation.configure & navigation.clear
+        assert run_ops(mut p, r##"[{"op":"level.configure","value":{"version":1,"initial":"a","scenes":{"a":{},"b":{}}}},{"op":"navigation.configure","level":"b","value":{"bounds":[-4,-4,4,4],"cell":0.5}}]"##) == ""
+        assert value_at(p, "game.json", "play/levels/scenes/b/navigation/bounds") == "[-4,-4,4,4]"
+        assert run_ops(mut p, r##"[{"op":"navigation.clear","level":"b"},{"op":"navigation.clear"}]"##) == ""
+        assert value_at(p, "game.json", "play/levels/scenes/b/navigation") == ""
+        assert value_at(p, "game.json", "play/navigation") == ""
+
+        // Invalid navigation configs rejected cleanly with example metadata
+        let bad_nav = run_ops(mut p, r##"[{"op":"navigation.configure","value":{"bounds":[4,4,-4,-4],"cell":0.5}}]"##)
+        assert bad_nav.contains("bounds") && bad_nav.contains("\"example\":{\"op\":\"navigation.configure\"")
+        assert run_ops(mut p, r##"[{"op":"navigation.configure","extra":1,"value":{"bounds":[-4,-4,4,4]}}]"##).contains("does not take extra")
+    }
+}
+
+test "plugin configure and clear ops work inside scene.patch batches" {
+    provide { std.sys.SystemFs } {
+        let .Some(p) = yard() else { assert false; return }
+        with_unknown_fields(mut p)
+        let start = unknown_fields(p)
+        assert run_ops(mut p, r##"[
+            {"op":"atmosphere.configure","value":{"active":true}},
+            {"op":"audio.configure","value":{"enabled":true}},
+            {"op":"animation.configure","value":{"enabled":true}},
+            {"op":"cloth.configure","value":{"enabled":true}},
+            {"op":"crowds.configure","value":{"enabled":true}},
+            {"op":"destruction.configure","value":{"enabled":true}},
+            {"op":"fluids.configure","value":{"enabled":true}},
+            {"op":"vegetation.configure","value":{"active":true}},
+            {"op":"vehicles.configure","value":{"enabled":true}},
+            {"op":"vfx.configure","value":{"enabled":true}}
+        ]"##) == ""
+        assert value_at(p, "game.json", "pluginConfigs/atmosphere/active") == "true"
+        assert value_at(p, "game.json", "pluginConfigs/character-animation/enabled") == "true"
+        assert value_at(p, "game.json", "pluginConfigs/vfx/enabled") == "true"
+        assert run_ops(mut p, r##"[
+            {"op":"atmosphere.clear"},{"op":"audio.clear"},{"op":"animation.clear"},
+            {"op":"cloth.clear"},{"op":"crowds.clear"},{"op":"destruction.clear"},
+            {"op":"fluids.clear"},{"op":"vegetation.clear"},{"op":"vehicles.clear"},{"op":"vfx.clear"}
+        ]"##) == ""
+        assert value_at(p, "game.json", "pluginConfigs") == ""
+        let now = unknown_fields(p)
+        assert now[0u64] == start[0u64] && now[1u64] == start[1u64] && now[2u64] == start[2u64]
+        assert run_ops(mut p, r##"[{"op":"vfx.clear"}]"##).contains("game.pluginConfigs.vfx is not configured")
+        assert run_ops(mut p, r##"[{"op":"cloth.clear"}]"##) == ""
+    }
 }

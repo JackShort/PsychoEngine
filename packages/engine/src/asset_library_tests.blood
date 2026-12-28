@@ -2,7 +2,7 @@
 namespace engine
 
 test "an asset is kept, found and used in another project of its owner" {
-    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, ShaderCompiler.Unavailable, Errands.Folder(words()) } {
         ended_well(keeps_and_uses())
     }
 }
@@ -51,7 +51,7 @@ fn keeps_and_uses() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, pe.f
     assert folder_asks(mut svc, "library.search", "${ask},\"query\":\"harbour SOMEBODY\"").contains("\"total\":1")
     assert folder_asks(mut svc, "library.search", "${ask},\"format\":\"wav\"").contains("\"total\":2")
     assert folder_asks(mut svc, "library.search", "${ask},\"format\":\"png\"").contains("\"total\":0")
-    assert folder_asks(mut svc, "library.inspect", "${ask},\"item\":\"${key}\"") == everywhere
+    assert folder_asks(mut svc, "library.inspect", "${ask},\"item\":\"${key}\"") == verified_receipt_payload(everywhere, "c")
     assert folder_asks(mut svc, "library.inspect", "${ask},\"item\":\"${made}\"").contains("\n")
     end_service(mut svc, db)?
 
@@ -89,7 +89,7 @@ fn keeps_and_uses() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, pe.f
 }
 
 test "an asset of a marketplace is kept and used only under its terms" {
-    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, ShaderCompiler.Unavailable, Errands.Folder(words()) } {
         ended_well(keeps_the_terms())
     }
 }
@@ -103,11 +103,28 @@ fn keeps_the_terms() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, pe.
     assert folder_asks(mut svc, "library.add", add).starts_with("fab_consent_required\n")
     let p = svc.store.read_revision(made)?
     svc.fab_consent = .Some(record_fab_consent(p.game.id, db.root, "local", FAB_EULA_ACCEPT, 10u64)?)
-    assert folder_asks(mut svc, "library.add", "${add},\"includeSources\":true").starts_with("not_ported\n")
+    // Missing Fab source file on disk is rejected when includeSources is true
+    assert folder_asks(mut svc, "library.add", "${add},\"includeSources\":true").starts_with("missing_file\n")
+    // Stage the verified Fab original into the project's private vault and keep with includeSources: true
+    assert (try std.sys.Fs.make_dir_all("${db.root}/.engine/fab/${from}")).is_ok()
+    write_text(db.root, ".engine/fab/${from}/source", "an original")
+    let kept_with_src = folder_asks(mut svc, "library.add", "\"session\":\"${sid}\",\"id\":\"bell\",\"scope\":\"actor\",\"includeSources\":true,\"requestKey\":\"src1\"")
+    assert kept_with_src.contains("\"title\":\"Bells\"") && kept_with_src.contains("\"eligible\":true") && kept_with_src.contains("\"retained\":true")
+    let src_item = value_in(kept_with_src, "item")
+    // Stage the retained original into a second project via `library.source`
+    let (other, other_db, other_sid) = service_of_keeper("terms-other")?
+    other.library.home = "${db.root}/state"
+    let op_proj = other.store.read_revision(head_of(other))?
+    assert folder_asks(mut other, "library.source", "\"session\":\"${other_sid}\",\"item\":\"${src_item}\",\"digest\":\"${from}\",\"requestKey\":\"s1\"").starts_with("fab_consent_required\n")
+    other.fab_consent = .Some(record_fab_consent(op_proj.game.id, other_db.root, "local", FAB_EULA_ACCEPT, 11u64)?)
+    let staged = folder_asks(mut other, "library.source", "\"session\":\"${other_sid}\",\"item\":\"${src_item}\",\"digest\":\"${from}\",\"requestKey\":\"s2\"")
+    assert staged.contains("\"staged\":true") && staged.contains("\"revisionChanged\":false") && staged.contains("\"digest\":\"${from}\"")
+    end_service(mut other, other_db)?
+
     let kept = folder_asks(mut svc, "library.add", add)
     assert kept.contains("\"title\":\"Bells\"") && kept.contains("\"eligible\":true")
     // It is found by its original, too
-    assert folder_asks(mut svc, "library.search", "\"session\":\"${sid}\",\"digest\":\"${from}\"").contains("\"total\":1")
+    assert folder_asks(mut svc, "library.search", "\"session\":\"${sid}\",\"digest\":\"${from}\"").contains("\"total\":2")
     svc.fab_consent = .None
     let item = value_in(kept, "item")
     let take = "\"session\":\"${sid}\",\"base\":\"${made}\",\"id\":\"second\",\"item\":\"${item}\",\"requestKey\":\"b\""

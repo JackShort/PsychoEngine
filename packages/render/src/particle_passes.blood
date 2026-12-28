@@ -26,10 +26,10 @@ priv const DETAIL_FILM_PAIR: str = r#"if config.x>512.{
         let layer=i32(u32(config.z)>>8u)*2;
         if config.x==1024.{
             color=textureSampleLevel(surface_1024,tile,uv,layer,lod);
-            response=textureSampleLevel(surface_1024,tile,uv,layer+1,lod);
+            if need_response{response=textureSampleLevel(surface_1024,tile,uv,layer+1,lod);}
         }else{
             color=textureSampleLevel(surface_2048,tile,uv,layer,lod);
-            response=textureSampleLevel(surface_2048,tile,uv,layer+1,lod);
+            if need_response{response=textureSampleLevel(surface_2048,tile,uv,layer+1,lod);}
         }
     }else"#
 
@@ -189,19 +189,19 @@ priv const GATHER_STRETCH: u32 = 1024u32
 priv const SEND_STRETCH: u64 = 4096u64
 
 /// A buffer and what the card has in it.
-priv struct Mirror {
+struct Mirror {
     buffer: pe_gpu_abi.Buffer
     had: Vec<u8>
 }
 
-priv fn Mirror.new(mut k: Keeper, label: str, size: u64, usage: u32) -> Mirror fails { KeepError, pe_gpu_abi.AbiError } {
+fn Mirror.new(mut k: Keeper, label: str, size: u64, usage: u32) -> Mirror fails { KeepError, pe_gpu_abi.AbiError } {
     let buffer = k.buffer(.Rest, label, size, usage)?
     // The card begins with zeros.
     Mirror { buffer, had: std.Vec.zeroed_u8(buffer.size) }
 }
 
 /// Sends the stretches that differ from what the card has, those next to each other at once.
-priv fn Mirror.send(mut m: Mirror, mut k: Keeper, first: u64, bytes: [u8]) fails { pe_gpu_abi.AbiError } {
+fn Mirror.send(mut m: Mirror, mut k: Keeper, first: u64, bytes: [u8]) fails { pe_gpu_abi.AbiError } {
     let at = 0u64
     while at < bytes.len {
         let from = at
@@ -226,8 +226,13 @@ pub struct ParticleCard {
     pub drawn: pe_gpu_abi.Buffer
     /// Of the one indirect draw
     pub arguments: pe_gpu_abi.Buffer
+    /// Shared corner indices for every billboard/ribbon quad
+    pub quad: pe_gpu_abi.Buffer
     /// The eight numbers of `FlightCounters`
     pub counters: pe_gpu_abi.Buffer
+    /// A storage buffer cannot be mapped. Each in-flight frame uses its own
+    /// MAP_READ buffer until the host returns the corresponding answer.
+    observations: [pe_gpu_abi.Buffer; 3]
     /// What the particles with a state were and will be
     pub states: [pe_gpu_abi.Buffer; 2]
     /// Which of them holds the last step
@@ -244,7 +249,6 @@ pub struct ParticleCard {
     /// The head of 16 bytes, then a row for each film
     films: Mirror
     head: Vec<FilmHead>
-    runs: Mirror
     /// Sprites of the emitters without a simulation, which come first
     airborne: u32
     /// Places of all particles of this picture
@@ -260,9 +264,8 @@ pub struct ParticleCard {
 
 /// The groups that sort, which read nothing of the scene.
 priv struct FilmGroups {
-    near: pe_gpu_abi.BindGroup
-    /// For each step that joins stretches
-    far: Vec<Option<pe_gpu_abi.BindGroup>>
+    /// For each merge step (`near` when `gap == 0`, `far` otherwise)
+    steps: Vec<pe_gpu_abi.BindGroup>
     write: pe_gpu_abi.BindGroup
 }
 
@@ -278,8 +281,16 @@ pub fn ParticleCard.new(mut k: Keeper, f: Flights, air: Air, binding: u64) -> Pa
     ParticleCard {
         sprites: sprites.buffer
         drawn: k.buffer(.Rest, "drawn particles", std.num.max(slots, 1u64) * SPRITE_BYTES, store | from)?
-        arguments: k.buffer(.Rest, "particle draw", 16u64, store | gpu.BUF_INDIRECT | from)?
+        arguments: k.buffer(.Rest, "particle draw", 20u64, store | gpu.BUF_INDIRECT | from)?
+        // The two triangles use identical vertices at corners 2/3 and 1/4 of billboard().
+        // Keep both their winding and the first corner of each triangle (the ribbons light the two ends separately).
+        quad: k.filled(.Rest, "particle corners", gpu.BUF_INDEX, [0u8, 0u8, 1u8, 0u8, 2u8, 0u8, 2u8, 0u8, 1u8, 0u8, 5u8, 0u8])?
         counters: k.buffer(.Rest, "particle counters", FLIGHT_COUNTERS, store | from)?
+        observations: [
+            k.buffer(.Rest, "particle observation 0", FLIGHT_COUNTERS, gpu.BUF_MAP_READ)?
+            k.buffer(.Rest, "particle observation 1", FLIGHT_COUNTERS, gpu.BUF_MAP_READ)?
+            k.buffer(.Rest, "particle observation 2", FLIGHT_COUNTERS, gpu.BUF_MAP_READ)?
+        ]
         states: [
             k.buffer(.Rest, "stateful particles A", std.num.max(f.state_slots, 1u32).to_u64() * std.mem.size_of<FlightState>(), store | from)?
             k.buffer(.Rest, "stateful particles B", std.num.max(f.state_slots, 1u32).to_u64() * std.mem.size_of<FlightState>(), store | from)?
@@ -295,7 +306,6 @@ pub fn ParticleCard.new(mut k: Keeper, f: Flights, air: Air, binding: u64) -> Pa
         step: Mirror.new(mut k, "stateful particle params", std.mem.size_of<FlightStep>(), gpu.BUF_UNIFORM)?
         air: move sprites
         films: Mirror.new(mut k, "particle sheets", 16u64 + films * std.mem.size_of<FilmRow>(), store)?, head: [FilmHead { zero: 0u32, count: 0u32, runs: 0u32, places: 0u32 }]
-        runs: Mirror.new(mut k, "particle sheet runs", films * std.mem.size_of<FilmRun>(), store)?
         airborne: 0u32, places: 0u32, analytic: 0u32, flying: false, films_shown: 0u32, film_rows: f.films.len(), groups: .None, order: .None, gathers: .None
     }
 }
@@ -303,14 +313,15 @@ pub fn ParticleCard.new(mut k: Keeper, f: Flights, air: Air, binding: u64) -> Pa
 /// Gives back all memory.
 pub fn ParticleCard.leave(mut c: ParticleCard, mut k: Keeper) {
     for b in [
-        c.sprites, c.drawn, c.arguments, c.counters, c.states[0u64], c.states[1u64], c.stretches, c.ranks, c.merges, c.blocks.buffer
-        c.points.buffer, c.emitters.buffer, c.step.buffer, c.films.buffer, c.runs.buffer,
+        c.sprites, c.drawn, c.arguments, c.quad, c.counters, c.states[0u64], c.states[1u64], c.stretches, c.ranks, c.merges, c.blocks.buffer
+        c.points.buffer, c.emitters.buffer, c.step.buffer, c.films.buffer,
+        c.observations[0u64], c.observations[1u64], c.observations[2u64],
     ] { k.release_buffer(.Rest, b) }
     c.drop_groups(mut k)
     if c.gathers is .Some(g) { k.let_go([g[0u64].lease, g[1u64].lease, g[2u64].lease]) }
     if c.order is .Some(o) {
-        k.let_go([o.near.lease, o.write.lease])
-        for i in 0u64..o.far.len() { if o.far[i] is .Some(g) { k.let_go([g.lease]) } }
+        k.let_go([o.write.lease])
+        for i in 0u64..o.steps.len() { k.let_go([o.steps[i].lease]) }
     }
     c.gathers = .None
     c.order = .None
@@ -340,7 +351,7 @@ pub fn ParticleCard.read_from(mut c: ParticleCard, mut k: Keeper, p: ParticlePro
     let rank: Option<pe_gpu_abi.BindGroup> = .None
     if p.films is .Some(films) && c.has_films() {
         rank = .Some(k.dev.create_bind_group(films.rank.id, auto, 0u32, [
-            whole(0u32, reads.frame), whole(2u32, c.sprites), whole(9u32, c.films.buffer), whole(10u32, c.runs.buffer), whole(11u32, c.ranks)
+            whole(0u32, reads.frame), whole(2u32, c.sprites), whole(14u32, c.stretches), whole(11u32, c.ranks)
         ])?)
         if c.order is .None { c.order = .Some(c.film_groups(mut k, films)?) }
     }
@@ -348,8 +359,8 @@ pub fn ParticleCard.read_from(mut c: ParticleCard, mut k: Keeper, p: ParticlePro
         let (table, sprites, stretches) = (whole(9u32, c.films.buffer), whole(2u32, c.sprites), whole(14u32, c.stretches))
         c.gathers = .Some([
             k.dev.create_bind_group(p.tally.id, auto, 0u32, [table, sprites, stretches])?
-            k.dev.create_bind_group(p.place.id, auto, 0u32, [table, whole(11u32, c.ranks), stretches, whole(15u32, c.arguments)])?
-            k.dev.create_bind_group(p.gather.id, auto, 0u32, [table, sprites, whole(13u32, c.drawn), stretches])?
+            k.dev.create_bind_group(p.place.id, auto, 0u32, [table, stretches, whole(15u32, c.arguments)])?
+            k.dev.create_bind_group(p.gather.id, auto, 0u32, [table, sprites, whole(11u32, c.ranks), whole(13u32, c.drawn), stretches])?
         ])
     }
     c.groups = .Some(FlightGroups { reads, emit, fly, rank })
@@ -367,19 +378,16 @@ priv fn ParticleCard.flying_group(c: ParticleCard, mut k: Keeper, p: ParticlePro
 
 priv fn ParticleCard.film_groups(c: ParticleCard, mut k: Keeper, p: FilmPrograms) -> FilmGroups fails { pe_gpu_abi.AbiError } {
     let auto = pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO
-    let (table, ranks) = (whole(9u32, c.films.buffer), whole(11u32, c.ranks))
-    let far: Vec<Option<pe_gpu_abi.BindGroup>> = []
+    let (ranges, ranks) = (whole(14u32, c.stretches), whole(11u32, c.ranks))
+    let steps: Vec<pe_gpu_abi.BindGroup> = []
     for i in 0u64..c.steps.len() {
-        if c.steps[i].gap == 0u32 {
-            far.push(.None)
-            continue
-        }
         let step = pe_gpu_abi.BindGroupEntry { offset: (i * MERGE_STRIDE).to_u32(), size: 16u32, ..whole(12u32, c.merges) }
-        far.push(.Some(k.dev.create_bind_group(p.far.id, auto, 0u32, [table, ranks, step])?))
+        let pipe = if c.steps[i].gap == 0u32 { p.near.id } else { p.far.id }
+        steps.push(k.dev.create_bind_group(pipe, auto, 0u32, [ranges, ranks, step])?)
     }
     FilmGroups {
-        near: k.dev.create_bind_group(p.near.id, auto, 0u32, [table, ranks])?, far
-        write: k.dev.create_bind_group(p.write.id, auto, 0u32, [whole(2u32, c.sprites), table, whole(10u32, c.runs.buffer), ranks, whole(13u32, c.drawn)])?
+        steps
+        write: k.dev.create_bind_group(p.write.id, auto, 0u32, [whole(2u32, c.sprites), ranges, ranks, whole(13u32, c.drawn)])?
     }
 }
 
@@ -403,10 +411,9 @@ pub fn ParticleCard.send(mut c: ParticleCard, mut k: Keeper, f: Flights, air: Ai
             k.dev.queue_write_buffer(c.states[c.now], s.slot * row.to_u32(), born[s.from * row..(s.from + s.count) * row])?
         }
     }
-    c.head[0u64] = FilmHead { zero: 0u32, count: f.film_count, runs: f.film_runs.len().to_u32(), places: f.places }
+    c.head[0u64] = FilmHead { zero: 0u32, count: f.film_count, runs: 0u32, places: f.places }
     c.films.send(mut k, 0u64, std.pod.vec_as_bytes<FilmHead>(c.head))?
     c.films.send(mut k, 16u64, std.pod.vec_as_bytes<FilmRow>(f.films))?
-    c.runs.send(mut k, 0u64, std.pod.vec_as_bytes<FilmRun>(f.film_runs))?
 }
 
 /// Moves the particles and writes them as sprites. Particles with a state look for the ground in
@@ -431,11 +438,15 @@ pub fn ParticleCard.move_on(mut c: ParticleCard, mut e: pe_gpu_abi.CommandEncode
 /// longer than most of the steps.
 pub fn ParticleCard.sort(c: ParticleCard, mut e: pe_gpu_abi.CommandEncoder, p: ParticlePrograms) {
     if c.places == 0u32 {
-        e.clear_buffer(c.arguments, 0u32, 16u32)
+        e.clear_buffer(c.arguments, 0u32, 20u32)
         return
     }
     let .Some(gathers) = c.gathers else { return }
     e.begin_compute_pass("particle order")
+    let groups = shares(c.places, GATHER_STRETCH)
+    step_over(mut e, p.tally, gathers[0u64], groups)
+    step_over(mut e, p.place, gathers[1u64], 1u32)
+    step_over(mut e, p.gather, gathers[2u64], groups)
     if c.films_shown > 0u32 && p.films is .Some(films) && c.groups is .Some(g) && g.rank is .Some(rank) && c.order is .Some(order) {
         let stretches = shares(c.films_shown, FILM_STRETCH)
         step_over(mut e, films.rank, rank, stretches)
@@ -444,19 +455,15 @@ pub fn ParticleCard.sort(c: ParticleCard, mut e: pe_gpu_abi.CommandEncoder, p: P
             // The steps of a full buffer begin with those of any smaller number.
             if c.steps[i].block > block && block >= c.films_shown { break }
             block = c.steps[i].block
-            if order.far[i] is .Some(far) {
-                let pairs = shares(c.films_shown, block) * (block / 2u32)
-                step_over(mut e, films.far, far, shares(pairs, 256u32))
+            if c.steps[i].gap == 0u32 {
+                step_over(mut e, films.near, order.steps[i], stretches)
             } else {
-                step_over(mut e, films.near, order.near, stretches)
+                let pairs = shares(c.films_shown, block) * (block / 2u32)
+                step_over(mut e, films.far, order.steps[i], shares(pairs, 256u32))
             }
         }
         step_over(mut e, films.write, order.write, shares(c.films_shown, 256u32))
     }
-    let groups = shares(c.places, GATHER_STRETCH)
-    step_over(mut e, p.tally, gathers[0u64], groups)
-    step_over(mut e, p.place, gathers[1u64], 1u32)
-    step_over(mut e, p.gather, gathers[2u64], groups)
     e.end_compute_pass()
 }
 
@@ -515,7 +522,8 @@ pub fn ParticleCard.draw(c: ParticleCard, mut e: pe_gpu_abi.CommandEncoder, p: P
     let .Some(pair) = p.pairs[groups.look.slot()] else { return }
     e.set_render_pipeline(if layer { pair.layer } else { pair.scene })
     e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, if layer { groups.layer } else { groups.scene }, [])
-    e.draw_indirect(c.arguments, 0u32)
+    e.set_index_buffer(c.quad, .U16, 0u32, 0u32)
+    e.draw_indexed_indirect(c.arguments, 0u32)
 }
 
 /// A copy of all states, for a film that goes back to a moment.
@@ -563,4 +571,92 @@ pub struct FlightCounters {
 }
 
 /// Asks for the counters. The answer has the bytes of a `FlightCounters`.
-pub fn ParticleCard.ask_counters(c: ParticleCard, mut e: pe_gpu_abi.CommandEncoder, request: u32) { e.read_later(request, c.counters, 0u32, FLIGHT_COUNTERS.to_u32()) }
+pub fn ParticleCard.ask_counters(c: ParticleCard, mut e: pe_gpu_abi.CommandEncoder, request: u32) {
+    let staging = c.observations[request.to_u64() % 3u64]
+    e.copy_buffer_to_buffer(c.counters, 0u32, staging, 0u32, FLIGHT_COUNTERS.to_u32())
+    e.read_later(request, staging, 0u32, FLIGHT_COUNTERS.to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// Tests (`22491afbd`: live sheet sort + shared quad vertices)
+// ---------------------------------------------------------------------------
+
+test "22491afbd particle shaders guard detail response and card uses shared indexed quad" {
+    // 1. Detail film pair skips response texture sample when need_response is false.
+    let detail_src = sprite_text(SpriteLook { films: true, detail: true }) catch { _ => { assert false; return } }
+    assert std.text.contains(detail_src, "if need_response{response=textureSampleLevel(surface_1024,tile,uv,layer+1,lod);}")
+    assert std.text.contains(detail_src, "if need_response{response=textureSampleLevel(surface_2048,tile,uv,layer+1,lod);}")
+    let order_src = film_order_text() catch { _ => { assert false; return } }
+    let gather_src = sprite_gather_text() catch { _ => { assert false; return } }
+    assert std.text.contains(order_src, "fn rank(") && std.text.contains(order_src, "fn merge_near(")
+        && std.text.contains(order_src, "fn merge_far(") && std.text.contains(order_src, "fn write_order(")
+    assert std.text.contains(gather_src, "fn tally(") && std.text.contains(gather_src, "fn place(")
+        && std.text.contains(gather_src, "fn gather(")
+
+    // 2. ParticleCard allocates 20-byte indirect arguments and 12-byte u16 quad index buffer,
+    //    gathers before sorting sheets, and draws with set_index_buffer + draw_indexed_indirect.
+    let k = Keeper.new(64u32, 64u32, 1u64 << 28u64)
+    let show = ParticleShow.new(false)
+    let limits = FlightLimits { slots: 0xffff_ffffu32, per_emitter: 0xffff_ffffu32, binding: 1u64 << 24u64 }
+    let flights = Flights.new(show.sources, limits)
+    let air = Air.new(world.Project.new(world.Game.default("t", "T"), world.SceneData.new("main")), [], limits, 0u32, false)
+    let progs = ParticlePrograms.new(mut k) catch { _ => { assert false; return } }
+    let look = SpriteLook { films: true }
+    progs.prepare(mut k, look) catch { _ => { assert false; return } }
+    let card = ParticleCard.new(mut k, flights, air, 1u64 << 24u64) catch { _ => { assert false; return } }
+    assert card.arguments.size == 20u64
+    // 6 u16 quad indices (12 bytes), rounded to WebGPU 16-byte buffer alignment by Keeper.
+    assert card.quad.size == 16u64
+    let frame = k.buffer(.Rest, "frame", 64u64, gpu.BUF_UNIFORM) catch { _ => { assert false; return } }
+    let water = k.buffer(.Rest, "water", 64u64, gpu.BUF_STORAGE) catch { _ => { assert false; return } }
+    let boxes = k.buffer(.Rest, "boxes", 64u64, gpu.BUF_STORAGE) catch { _ => { assert false; return } }
+    let (_, depth) = k.seen(.Rest, "depth", pe_gpu_abi.ImageDesc { width: 4u32, height: 4u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: gpu.TEX_SAMPLED }, pe_gpu_abi.VIEW_2D) catch { _ => { assert false; return } }
+    card.read_from(mut k, progs, FlightReads { frame, water, boxes, depth }) catch { _ => { assert false; return } }
+    card.places = 16u32
+    card.films_shown = 8u32
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    card.sort(mut enc, progs)
+    // Verify dispatch order: tally, place, gather come BEFORE rank and write_order.
+    let order_pipes: Vec<u32> = []
+    let at = 0u64
+    while at < enc.stream.cmds.len() {
+        let head = enc.stream.cmds[at]
+        if (head & 0xffffu32) == pe_gpu_abi.OP_SET_PIPELINE && enc.stream.cmds[at + 1u64] == pe_gpu_abi.PASS_COMPUTE {
+            order_pipes.push(enc.stream.cmds[at + 2u64])
+        }
+        at += (head >> 16u32).to_u64()
+    }
+    assert order_pipes.len() >= 5u64
+    assert order_pipes[0u64] == progs.tally.id && order_pipes[1u64] == progs.place.id && order_pipes[2u64] == progs.gather.id
+    let .Some(fp) = progs.films else { assert false; return }
+    assert order_pipes[3u64] == fp.rank.id && order_pipes[order_pipes.len() - 1u64] == fp.write.id
+
+    // Verify draw emits OP_SET_INDEX_BUFFER (U16, card.quad) + indexed OP_DRAW_INDIRECT (card.arguments).
+    let draw_enc = pe_gpu_abi.CommandEncoder.new()
+    let .Some(gathers) = card.gathers else { assert false; return }
+    let dummy_bg = gathers[0u64]
+    card.draw(mut draw_enc, progs, SpriteGroups { look, scene: dummy_bg, layer: dummy_bg }, false)
+    let saw_idx = false
+    let saw_draw = false
+    let d_at = 0u64
+    while d_at < draw_enc.stream.cmds.len() {
+        let head = draw_enc.stream.cmds[d_at]
+        let op = head & 0xffffu32
+        if op == pe_gpu_abi.OP_SET_INDEX_BUFFER {
+            assert draw_enc.stream.cmds[d_at + 1u64] == card.quad.id && draw_enc.stream.cmds[d_at + 2u64] == 0u32
+            saw_idx = true
+        }
+        if op == pe_gpu_abi.OP_DRAW_INDIRECT {
+            assert draw_enc.stream.cmds[d_at + 1u64] == 1u32 && draw_enc.stream.cmds[d_at + 2u64] == card.arguments.id
+            saw_draw = true
+        }
+        d_at += (head >> 16u32).to_u64()
+    }
+    assert saw_idx && saw_draw
+    card.leave(mut k)
+}
+
+
+fn ParticleCard.descriptor_bytes(c: ParticleCard) -> u64 {
+    c.blocks.buffer.size + c.points.buffer.size + c.emitters.buffer.size + c.step.buffer.size + c.films.buffer.size
+}

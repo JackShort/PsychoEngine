@@ -1,0 +1,139 @@
+/// Wrap each independently moving body with a closed surface, budget it
+/// against any pieces that must stay, and carry the same surface forward
+/// as cheaper and cheaper levels are requested.
+namespace pe_modeler
+
+priv struct LevelWrap {
+    cover:LevelCover
+    heaps:Vec<LevelHeap>
+    skins:Vec<Option<kernel.organic.Skin>>
+}
+
+priv fn level_heaps(high:MeshSet,cover:LevelCover)->Vec<LevelHeap> {
+    let heaps=Vec.new<LevelHeap>()
+    for home in cover.homes {
+        let points=Vec.new<[DVec3;3]>()
+        let sheet=Vec.new<bool>()
+        let from=Vec.new<(u64,u64)>()
+        let single=Vec.new<[Vec3;3]>()
+        for i in 0..cover.body.len() {
+            if cover.body[i]!=home {continue}
+            let p=high.pieces[i]
+            for j in 0..p.triangles.len() {
+                let face=level_face(p,p.triangles[j])
+                points.push(face)
+                sheet.push(!cover.fill[i])
+                from.push((i,j))
+                if high.pieces[home].skin is .Some(_) {
+                    single.push([kernel.single.of(face[0]),kernel.single.of(face[1]),kernel.single.of(face[2])])
+                }
+            }
+        }
+        let scene=kernel.finish.Scene.new(single)
+        heaps.push(LevelHeap{home,points:move points,sheet:move sheet,source:move from,scene:move scene})
+    }
+    heaps
+}
+
+priv fn level_skins(heaps:[LevelHeap],main:u64,cell:f64)->Vec<Option<kernel.organic.Skin>> {
+    let skins=Vec.new<Option<kernel.organic.Skin>>()
+    let ask=kernel.organic.Ask{cell,gap:cell}
+    for i in 0..heaps.len() {
+        let more=Vec.new<[DVec3;3]>()
+        if i==main {
+            for k in 0..heaps.len() {
+                if k==i {continue}
+                for t in heaps[k].points {more.push(t)}
+            }
+        }
+        let heap=heaps[i]
+        let sheet=|t:u64|->bool {heap.sheet[t]}
+        skins.push(kernel.organic.wrap(heap.points,sheet,more,ask))
+    }
+    skins
+}
+
+priv fn level_count(skins:[Option<kernel.organic.Skin>])->u64 {
+    let total=0u64
+    for s in skins {if s is .Some(own) {total+=own.triangles.len()}}
+    total
+}
+
+priv fn level_wrap(high:MeshSet,cover:LevelCover,most:u64)->Option<LevelWrap> {
+    let heaps=level_heaps(high,cover)
+    let all=Vec.new<DVec3>()
+    let first=0u64
+    let size=0.0
+    for i in 0..heaps.len() {
+        let start=all.len()
+        for face in heaps[i].points {for k in 0..3 {all.push(face[k])}}
+        if kernel.Bounds.of(all[start..all.len()]) is .Some(b) && b.size().length()>size {
+            first=i
+            size=b.size().length()
+        }
+    }
+    let .Some(bounds)=kernel.Bounds.of(all) else {return .None}
+    let cell=bounds.size().length()/90.0
+    if !(cell>0.0) {return .None}
+    let count=level_count(level_skins(heaps,first,cell))
+    if count==0 {return .None}
+    cell*=std.f64.sqrt(count.to_f64()/kernel.clamp(most.to_f64()*24.0,120000.0,240000.0))
+    let skins=level_skins(heaps,first,cell)
+    if level_count(skins)==0 {return .None}
+    .Some(LevelWrap{cover:cover.clone(),heaps:move heaps,skins:move skins})
+}
+
+priv fn level_shell(set:MeshSet,high:MeshSet,mut wrap:LevelWrap,most:u64,number:u64)->Option<LevelCut> {
+    let cover=wrap.cover
+    let made=set.clone()
+    let staying=0.0
+    let kinds=0u64
+    for i in 0..set.pieces.len() {
+        let (_,coat)=compare_name(set.pieces[i].material_name)
+        if cover.body[i]<set.pieces.len() || coat {made.pieces[i]=level_blank(set.pieces[i]);continue}
+        if !high.pieces[i].triangles.is_empty() {kinds+=1;staying+=level_area(high.pieces[i])}
+    }
+    let wrapped=0.0
+    let total=level_count(wrap.skins)
+    if total==0 {return .None}
+    for skin in wrap.skins {
+        if skin is .Some(s) {
+            for t in s.triangles {
+                let a=s.points[t[0].to_u64()]
+                let b=s.points[t[1].to_u64()]
+                let c=s.points[t[2].to_u64()]
+                wrapped+=DVec3.cross(b-a,c-a).length()*0.5
+            }
+        }
+    }
+    let share=(most.to_f64()*staying/kernel.max(staying+wrapped,1.0e-30)).to_u64()
+    share=std.num.max(share,std.num.min(kinds*60,most/8))
+    if made.triangle_count()>share {
+        made=cheaper_set(made,LevelWant{triangles:.Some(std.num.max(4u64,share))},true).0
+    }
+    let remaining=std.num.max(most-std.num.min(made.triangle_count(),most),most/4)
+    let ease=4.0*remaining.to_f64()/total.to_f64()
+    let dense=MeshSet{pieces:[],rig:world.Rig.none(),keys:[],maps:[]}
+    let from=Vec.new<u64>()
+    for i in 0..wrap.skins.len() {
+        let .Some(s)=wrap.skins[i].take() else {continue}
+        let keep=std.num.max(500u64,(s.triangles.len().to_f64()*ease).to_u64())
+        let skin=kernel.organic.sparse(s,keep)
+        let own=level_hang(high,cover,wrap.heaps[i],skin.points,skin.triangles,180.0)
+        dense.pieces.push(move own)
+        from.push(i)
+        wrap.skins[i]=.Some(move skin)
+    }
+    if dense.triangle_count()==0 {return .None}
+    let (low,_)=cheaper_set(dense,LevelWant{triangles:.Some(remaining)},true)
+    for i in 0..low.pieces.len() {
+        let p=low.pieces[i]
+        if p.triangles.is_empty() {continue}
+        let heap=wrap.heaps[from[i]]
+        let own=level_hang(high,cover,heap,p.positions,p.triangles,63.0)
+        level_to_home(mut own,set,heap.home)
+        made.pieces[heap.home]=move own
+    }
+    let row=level_measure(high,made,number,true,true)
+    .Some(LevelCut{set:move made,row:move row})
+}

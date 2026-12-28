@@ -840,10 +840,13 @@ pub enum DebugDrawPrim {
 pub struct DebugDrawBuffer {
     pub prims: Vec<DebugDrawPrim>
     pub enabled: bool
+    /// Presentation-only raw `debug` JSON value exactly as returned by the step
+    /// (`origin/main:crates/world/src/debug_draw.rs::Layer`), excluded from digests/saves.
+    pub raw_json: Option<str>
 }
 
 pub fn DebugDrawBuffer.new() -> DebugDrawBuffer {
-    DebugDrawBuffer { prims: Vec.new<DebugDrawPrim>(), enabled: true }
+    DebugDrawBuffer { prims: Vec.new<DebugDrawPrim>(), enabled: true, raw_json: .None }
 }
 
 pub fn DebugDrawBuffer.push_line(mut buf: DebugDrawBuffer, a: [f32; 3], b: [f32; 3], rgb: u32) {
@@ -852,6 +855,7 @@ pub fn DebugDrawBuffer.push_line(mut buf: DebugDrawBuffer, a: [f32; 3], b: [f32;
 
 pub fn DebugDrawBuffer.clear(mut buf: DebugDrawBuffer) {
     buf.prims.clear()
+    buf.raw_json = .None
 }
 
 pub const CAPTION_MAX_BYTES: u64 = 640u64
@@ -886,13 +890,223 @@ pub fn RefillBuffer.new<T>() -> RefillBuffer<T> {
 }
 
 pub fn RefillBuffer.refill_copy<T: Copy>(mut dst: RefillBuffer<T>, src: [T]) {
+    // With no per-item heap storage to keep, copy the contiguous slice in one pass.
     dst.items.clear()
     dst.items.reserve(src.len())
     for i in 0u64..src.len() {
-        let item: T = src[i]
+        let item = src[i]
         dst.items.push(move item)
     }
     dst.refills += 1u64
+}
+
+/// Binary-search lower bound of `key` in a `pe_codec.SortedMap`.
+priv fn sorted_map_lower_bound<V>(map: pe_codec.SortedMap<V>, key: str) -> u64 {
+    let lo = 0u64
+    let hi = map.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let .Some(k) = map.key_at(mid) else { break }
+        if pe_codec.cmp_str_bytes(k, key) is .Less { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+/// Looks up ascending keys by walking along a sorted map. Stays linear for neighbouring keys
+/// (up to 12 steps) and seeks across sparse gaps with a single binary search
+/// (`crates/world/src/shared.rs::Along`).
+@derive(Copy, Eq, Show)
+pub struct AlongCursor {
+    pub pos: u64
+}
+
+pub fn AlongCursor.new() -> AlongCursor { AlongCursor { pos: 0u64 } }
+
+pub fn AlongCursor.from<V>(map: pe_codec.SortedMap<V>, first: str) -> AlongCursor {
+    AlongCursor { pos: sorted_map_lower_bound(map, first) }
+}
+
+/// Seeks the index of `key` in `map`, advancing the cursor. Every call needs a key after the one before.
+pub fn AlongCursor.seek<V>(mut c: AlongCursor, map: pe_codec.SortedMap<V>, key: str) -> Option<u64> {
+    let n = map.len()
+    if c.pos >= n { return .None }
+    // Neighbouring keys are the common case. A sparse reader (for example
+    // emitters mounted on a few actors) can skip thousands in a single seek.
+    let steps = 0u64
+    while steps < 12u64 && c.pos < n {
+        let .Some(k) = map.key_at(c.pos) else { return .None }
+        match pe_codec.cmp_str_bytes(k, key) {
+            .Equal => {
+                let at = c.pos
+                c.pos += 1u64
+                return .Some(at)
+            }
+            .Greater => return .None
+            .Less => {
+                c.pos += 1u64
+                steps += 1u64
+            }
+        }
+    }
+    let lo = c.pos
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let .Some(k) = map.key_at(mid) else { break }
+        if pe_codec.cmp_str_bytes(k, key) is .Less { lo = mid + 1u64 } else { hi = mid }
+    }
+    c.pos = lo
+    if c.pos < n && map.key_at(c.pos) is .Some(k) && k == key {
+        let at = c.pos
+        c.pos += 1u64
+        return .Some(at)
+    }
+    .None
+}
+
+/// Threshold above which `refill_sorted_map_edit` dispatches parallel value refill/edit chunks.
+pub const REFILL_WIDE: u64 = 256u64
+
+priv fn par_refill_chunks<V: std.Storable>(
+    mut vals: [V],
+    ms: [u64],
+    src: pe_codec.SortedMap<V>,
+    refill_val: |mut V, V| -> (),
+    edit: |mut V| -> (),
+) {
+    std.sync.SimPool.par_chunks_mut<V>(mut vals, 64u64, |part: u64, mut chunk: [V]| {
+        let base = part * 64u64
+        for k in 0u64..chunk.len() {
+            let src_idx = ms[base + k]
+            if src_idx != 0xffff_ffff_ffff_ffffu64 {
+                refill_val(mut chunk[k], src.val(src_idx))
+            }
+            edit(mut chunk[k])
+        }
+    })
+}
+
+/// Copies `src` into `dst` while reusing matching ordered entries in one pass and folding a pure
+/// `edit` into each fresh copy (`crates/world/src/shared/refill.rs::over`).
+/// Returns `false` if more than `8 + src.len() / 4` keys differ so the caller can fall back to
+/// cloning `src` cleanly. Deterministic across `SimPool` 1T..8T.
+pub fn refill_sorted_map_edit<V: std.Clone + std.Storable>(
+    mut dst: pe_codec.SortedMap<V>,
+    src: pe_codec.SortedMap<V>,
+    refill_val: |mut V, V| -> (),
+    edit: |mut V| -> (),
+) -> bool {
+    let sn = src.len()
+    let few = 8u64 + sn / 4u64
+    let wide = sn >= REFILL_WIDE && std.sync.SimPool.configured_threads() > 1u64
+    let (dst_keys, dst_vals) = std.mem.replace(mut dst, pe_codec.SortedMap.new<V>()).into_parts()
+    let dn = dst_keys.len()
+    let src_keys = src.keys_view()
+
+    // Most ticks have the same keys. On a single thread pair them directly,
+    // resuming the merge at the first changed key without copying any row twice.
+    let first_diff = 0u64
+    if !wide && dn == sn {
+        let matched_all = true
+        for i in 0u64..sn {
+            if dst_keys[i] != src_keys[i] {
+                first_diff = i
+                matched_all = false
+                break
+            }
+            refill_val(mut dst_vals[i], src.val(i))
+            edit(mut dst_vals[i])
+        }
+        if matched_all {
+            dst = pe_codec.SortedMap.from_sorted(move dst_keys, move dst_vals)
+            return true
+        }
+    }
+
+    // Resume ordered merge from `first_diff` (or 0 when `wide` or lengths differ).
+    let out_keys = Vec.with_capacity<str>(sn)
+    let out_vals = Vec.with_capacity<V>(sn)
+    let matched_src = Vec.with_capacity<u64>(if wide { sn } else { 0u64 })
+    let dst_pool = Vec.with_capacity<Option<V>>(dn)
+    for v in move dst_vals { dst_pool.push(.Some(move v)) }
+    for i in 0u64..first_diff {
+        out_keys.push(dst_keys[i].clone())
+        if std.mem.replace(mut dst_pool[i], Option<V>.None) is .Some(v) {
+            out_vals.push(move v)
+        }
+    }
+    let di = first_diff
+    let si = first_diff
+    let diffs = 0u64
+    while si < sn {
+        let sk = src_keys[si]
+        while di < dn && pe_codec.cmp_str_bytes(dst_keys[di], sk) is .Less {
+            di += 1u64
+            diffs += 1u64
+        }
+        if diffs > few {
+            // Abort: too many keys changed; caller falls back to full copy.
+            return false
+        }
+        if di < dn && dst_keys[di] == sk {
+            out_keys.push(dst_keys[di].clone())
+            if std.mem.replace(mut dst_pool[di], Option<V>.None) is .Some(val) {
+                if wide {
+                    matched_src.push(si)
+                    out_vals.push(move val)
+                } else {
+                    refill_val(mut val, src.val(si))
+                    edit(mut val)
+                    out_vals.push(move val)
+                }
+            }
+            di += 1u64
+        } else {
+            diffs += 1u64
+            if diffs > few { return false }
+            out_keys.push(sk.clone())
+            let .Some(fresh) = src.get_cloned(sk) else { return false }
+            if wide {
+                matched_src.push(0xffff_ffff_ffff_ffffu64)
+                out_vals.push(move fresh)
+            } else {
+                edit(mut fresh)
+                out_vals.push(move fresh)
+            }
+        }
+        si += 1u64
+    }
+    diffs += dn - di
+    if diffs > few { return false }
+
+    if wide && out_vals.len() > 0u64 {
+        let out_n = out_vals.len()
+        par_refill_chunks(mut out_vals.slice_mut(0u64, out_n), matched_src.view_of(), src, refill_val, edit)
+    }
+
+    dst = pe_codec.SortedMap.from_sorted(move out_keys, move out_vals)
+    true
+}
+
+/// Refills `dst` from `src` and applies `edit` to every entry, falling back to cloning `src` when
+/// too many keys differ (`crates/world/src/shared.rs::Shared::edit_values`).
+pub fn refill_or_clone_sorted_map_edit<V: std.Clone + std.Storable>(
+    mut dst: pe_codec.SortedMap<V>,
+    src: pe_codec.SortedMap<V>,
+    refill_val: |mut V, V| -> (),
+    edit: |mut V| -> (),
+) {
+    if refill_sorted_map_edit(mut dst, src, refill_val, edit) { return }
+    let (keys, vals) = src.clone_map().into_parts()
+    let sn = vals.len()
+    if sn >= REFILL_WIDE && std.sync.SimPool.configured_threads() > 1u64 {
+        std.sync.SimPool.par_chunks_mut<V>(mut vals.slice_mut(0u64, sn), 64u64, |_part: u64, mut chunk: [V]| {
+            for k in 0u64..chunk.len() { edit(mut chunk[k]) }
+        })
+    } else {
+        for i in 0u64..sn { edit(mut vals[i]) }
+    }
+    dst = pe_codec.SortedMap.from_sorted(move keys, move vals)
 }
 
 /// Integer-centimetre 2D navigation position matching `crates/world/src/navigation.rs::Pos`.
@@ -1236,4 +1450,40 @@ pub fn ActorNameMap.find(m: ActorNameMap, name: str) -> Option<u64> {
         }
     }
     .None
+}
+
+/// Ascending-order cursor for `ActorNameMap`: stays linear for neighbours (8 steps) and binary-searches
+/// across long gaps of scenery (`crates/world/src/arcade/actors.rs::Actors::along`).
+@derive(Copy, Eq, Show)
+pub struct ActorNameCursor {
+    pub pos: u64
+}
+
+pub fn ActorNameMap.cursor(m: ActorNameMap) -> ActorNameCursor {
+    let _ = m
+    ActorNameCursor { pos: 0u64 }
+}
+
+pub fn ActorNameMap.along(m: ActorNameMap, mut c: ActorNameCursor, id: str) -> Option<u64> {
+    let n = m.entries.len()
+    if c.pos >= n { return .None }
+    if pe_codec.cmp_str_bytes(m.entries[c.pos].name, id) is .Less {
+        if c.pos + 8u64 < n && pe_codec.cmp_str_bytes(m.entries[c.pos + 8u64].name, id) is .Less {
+            let lo = c.pos + 9u64
+            let hi = n
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2u64
+                if pe_codec.cmp_str_bytes(m.entries[mid].name, id) is .Less { lo = mid + 1u64 } else { hi = mid }
+            }
+            c.pos = lo
+        } else {
+            while c.pos < n && pe_codec.cmp_str_bytes(m.entries[c.pos].name, id) is .Less {
+                c.pos += 1u64
+            }
+        }
+    }
+    if c.pos >= n || m.entries[c.pos].name != id { return .None }
+    let idx = m.entries[c.pos].index
+    c.pos += 1u64
+    .Some(idx)
 }

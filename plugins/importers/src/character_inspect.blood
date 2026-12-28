@@ -1,0 +1,223 @@
+/// Read back actual skin, morph, socket and material assignments from
+/// the assembled file. Check all recorded indices before using a recipe.
+namespace pe_importers
+
+fn ch_optional(n: Option<u64>) -> std.json.Value {
+    if n is .Some(i) { j_u64(i) } else { .Null }
+}
+
+struct ChSections {
+    body: Vec<Option<u64>> = []
+    slots: Vec<Option<str>> = []
+    hidden: Vec<u64> = []
+}
+
+fn ch_matched(
+    c: std.json.Value,m: art.ModelFile,kit: ChSkeleton,
+) -> ChSections fails { pe_plugin.PluginError } {
+    let rig=m.model.rig
+    let n=m.model.pieces.len()
+    let mismatch="character skeleton metadata no longer matches the model"
+    if kit.nodes>rig.nodes.len() || kit.nodes+kit.sockets.len()>rig.nodes.len() { fail ch_error(mismatch) }
+    let first=kit.nodes+kit.sockets.len()
+    for i in 0u64..kit.roles.len() { if kit.roles.val(i)>=kit.nodes { fail ch_error(mismatch) } }
+    for i in first..rig.nodes.len() {
+        if mo_find_morph_row(rig,i) is .None { fail ch_error(mismatch) }
+        let .Some(p)=rig.nodes[i].parent else { fail ch_error(mismatch) }
+        if p<kit.nodes || p>=first { fail ch_error(mismatch) }
+    }
+    for i in 0u64..kit.sockets.len() {
+        let name=kit.sockets.keys_view()[i]
+        let socket=kit.sockets.val(i)
+        if socket.node>=rig.nodes.len() { fail ch_error("missing socket node") }
+        let node=rig.nodes[socket.node]
+        if node.parent!=.Some(socket.parent) || socket.parent>=kit.nodes || node.name!="socket.${name}" {
+            fail ch_error("invalid socket binding ${name}")
+        }
+    }
+    for i in 0u64..kit.expressions.len() {
+        let clip=kit.expressions.val(i)
+        if rig.clip(clip) is .None { fail ch_error("missing character clip ${clip}") }
+    }
+    for i in 0u64..kit.actions.len() {
+        let clip=kit.actions.val(i)
+        if rig.clip(clip) is .None { fail ch_error("missing character clip ${clip}") }
+    }
+    let bad="character material sections no longer match the model"
+    let .Some(.List { items })=c.get_view("bodyPieces") else { fail ch_error(bad) }
+    ch_validate_profile(ch_get(c,"profile"),items.len())?
+    let sections=ChSections {}
+    for i in 0u64..items.len() {
+        if items[i] is .Null { sections.hidden.push(i); continue }
+        if items[i].as_u64()!=.Some(sections.body.len()) { fail ch_error(bad) }
+        sections.body.push(.Some(i))
+        sections.slots.push(.None)
+    }
+    let parts=ch_map(c,"parts")?
+    for i in 0u64..parts.len() {
+        let .Some(.List { items: pieces })=parts.val(i).get_view("pieces") else { fail ch_error(bad) }
+        for k in 0u64..pieces.len() {
+            if pieces[k].as_u64()!=.Some(sections.body.len()) { fail ch_error(bad) }
+            sections.body.push(.None)
+            sections.slots.push(.Some(parts.keys_view()[i].clone()))
+        }
+    }
+    if sections.body.len()!=n { fail ch_error(bad) }
+    move sections
+}
+
+fn ch_quality_item(s: art.VisualStream,rig: world.Rig) -> std.json.Value {
+    let o=std.json.object()
+    o.push("triangles",j_u64(s.indices.len()/3u64))
+    o.push("vertices",j_u64(s.vertices.len()))
+    o.push("bytes",j_u64(s.byte_len()))
+    o.push("nodes",j_u64(rig.nodes.len()))
+    o.push("joints",j_u64(rig.joint_count()))
+    o.push("morphTargets",j_u64(rig.morph_count()))
+    o.push("clips",j_u64(rig.clips.len()))
+    o.finish()
+}
+
+fn ch_quality(m: art.ModelFile) -> std.json.Value {
+    let o=std.json.object()
+    let coarse=ch_quality_item(m.stream,m.model.rig)
+    o.push("coarse",coarse)
+    if m.model.detail is .Some(d) {
+        o.push("fine",ch_quality_item(m.detail,m.model.rig))
+        o.push("threshold",ch_num(d.threshold))
+    } else {
+        o.push("fine",coarse)
+        o.push("threshold",.Null)
+    }
+    o.push("sharedRig",j_bool(true))
+    o.finish()
+}
+
+fn ch_region_rows(m: art.ModelFile,c: std.json.Value,sections: ChSections) -> Vec<std.json.Value> fails { pe_plugin.PluginError } {
+    let regions=ch_map(ch_get(c,"profile"),"regions")?
+    let rows=Vec.new<std.json.Value>()
+    let labels=Vec.new<Vec<str>>()
+    let n=sections.hidden.len()
+    for piece in sections.body { if piece is .Some(_) { n+=1u64 } }
+    for _ in 0u64..n { labels.push(Vec.new<str>()) }
+    for j in 0u64..regions.len() {
+        let which=ch_indices(regions.val(j),n,"regions")?
+        for k in which { labels[k].push(regions.keys_view()[j].clone()) }
+    }
+    for i in 0u64..m.model.pieces.len() {
+        let piece=m.model.pieces[i]
+        let row=std.json.object()
+        row.push("piece",j_u64(i))
+        row.push("bodyPiece",ch_optional(sections.body[i]))
+        if sections.body[i] is .Some(k) { row.push("regions",ch_strings(labels[k].view_of())) }
+        else { row.push("regions",ch_strings([])) }
+        row.push("slot",if sections.slots[i] is .Some(slot) { j_str(slot) } else { .Null })
+        row.push("node",ch_optional(piece.node))
+        row.push("skin",ch_optional(piece.skin))
+        let f=MoJson.with_capacity(480u64)
+        f.promoted=true
+        f.finish_obj(piece.material)
+        row.push("material",imp_json_parse(f.into_str()))
+        row.push("coarseTriangles",j_u64(piece.count.to_u64()/3u64))
+        row.push("fineTriangles",j_u64(mo_piece_range(m.model,m.model.detail is .Some(_),i).1/3u64))
+        rows.push(row.finish())
+    }
+    move rows
+}
+
+fn ch_node_rows(
+    m: art.ModelFile,kit: ChSkeleton,pose: world.RigPose,sockets: bool,
+) -> Vec<std.json.Value> {
+    let rows=Vec.new<std.json.Value>()
+    let bind=ch_rest(m)
+    let xf=mo_correction(m.model)
+    let n=if sockets { kit.sockets.len() } else { kit.roles.len() }
+    for i in 0u64..n {
+        let id=if sockets { kit.sockets.keys_view()[i].clone() } else { kit.roles.keys_view()[i].clone() }
+        let k=if sockets { kit.sockets.val(i).node } else { kit.roles.val(i).to_owned() }
+        let node=m.model.rig.nodes[k]
+        let now=xf.mul_mat4(pose.nodes[k])
+        let original=xf.mul_mat4(bind.nodes[k])
+        let row=std.json.object()
+        row.push("id",j_str(id))
+        row.push("node",j_u64(k))
+        row.push("key",j_str("#${k}"))
+        row.push("name",j_str(node.name))
+        row.push("parent",ch_optional(node.parent))
+        row.push("position",ch_vec3(now.w_axis.truncate().to_array()))
+        row.push("matrix",ch_numbers(now.to_cols_array()))
+        row.push("bindPosition",ch_vec3(original.w_axis.truncate().to_array()))
+        row.push("bind",ch_numbers(original.to_cols_array()))
+        row.push("accepts",if sockets { ch_strings(kit.sockets.val(i).accepts.view_of()) } else { ch_strings([]) })
+        rows.push(row.finish())
+    }
+    move rows
+}
+
+fn ch_control_rows(
+    m: art.ModelFile,kit: ChSkeleton,pose: world.RigPose,
+) -> Vec<std.json.Value> fails { pe_plugin.PluginError } {
+    let rows=Vec.new<std.json.Value>()
+    let rig=m.model.rig
+    for i in 0u64..kit.expressions.len() {
+        let clip=kit.expressions.val(i).to_owned()
+        let .Some(ci)=rig.clip(clip) else { fail ch_error("missing character clip ${clip}") }
+        for channel in rig.clips[ci].channels {
+            let .Weights { first }=channel.path else { continue }
+            let .Some(mi)=mo_find_morph_row(rig,channel.node) else { fail ch_error("missing character morph") }
+            if channel.first>=m.stream.keys.len() { fail ch_error("missing expression key") }
+            let values=m.stream.keys[channel.first].value
+            let targets=rig.morphs[mi].targets
+            for j in 0u64..4u64 {
+                let k=first.to_u64()+j
+                if k>=targets.len() { break }
+                let target=targets[k]
+                if std.f32.abs(values[j]-target.weight)<1.0e-7f32 { continue }
+                let row=std.json.object()
+                row.push("expression",j_str(kit.expressions.keys_view()[i]))
+                row.push("clip",j_str(clip))
+                row.push("node",j_u64(channel.node))
+                row.push("name",j_str(rig.nodes[channel.node].name))
+                row.push("index",j_u64(k))
+                row.push("target",j_str(target.name))
+                row.push("rest",ch_num(target.weight))
+                row.push("full",ch_num(values[j]))
+                row.push("sample",ch_num(pose.weights[mi][k]))
+                rows.push(row.finish())
+            }
+        }
+    }
+    move rows
+}
+
+fn ch_rows(
+    m: art.ModelFile,c: std.json.Value,kit: ChSkeleton,pose: world.RigPose,sections: ChSections,table: str,fine: bool,
+) -> Vec<std.json.Value> fails { pe_plugin.PluginError } {
+    if table=="sockets" || table=="roles" { return ch_node_rows(m,kit,pose,table=="sockets") }
+    if table=="controls" { return ch_control_rows(m,kit,pose)? }
+    if table=="regions" { return ch_region_rows(m,c,sections)? }
+    if table=="fit" { return ch_fit_rows(m,c,pose,fine)? }
+    let rows=Vec.new<std.json.Value>()
+    if table=="parts" {
+        let parts=ch_map(c,"parts")?
+        for i in 0u64..parts.len() {
+            let row=std.json.object()
+            row.push("slot",j_str(parts.keys_view()[i]))
+            row.push("part",parts.val(i).to_owned())
+            rows.push(row.finish())
+        }
+    } else if table=="actions" {
+        for i in 0u64..kit.actions.len() {
+            let name=kit.actions.val(i).to_owned()
+            let .Some(ci)=m.model.rig.clip(name) else { fail ch_error("missing character clip ${name}") }
+            let clip=m.model.rig.clips[ci]
+            let row=std.json.object()
+            row.push("id",j_str(kit.actions.keys_view()[i]))
+            row.push("clip",j_str(name))
+            row.push("seconds",ch_num(clip.length))
+            row.push("channels",j_u64(clip.channels.len()))
+            rows.push(row.finish())
+        }
+    } else { fail ch_error("choose sockets, roles, controls, regions, parts, actions or fit") }
+    move rows
+}

@@ -28,7 +28,7 @@ The [resource lock](../crates/engine/src/browser/lock.json) covers Apple silicon
 
 ## Overrides
 
-Use absolute paths and trusted files. A supplied executable or module replaces the corresponding managed component. Its provenance and compatibility belong to the operator. The CLI reports these entries as `explicit`.
+The source CLI uses the same managed browser as an installed CLI. A separate Playwright cache is no longer an implicit override for `pe`. Use absolute paths and trusted files. A supplied executable or module replaces the corresponding managed component. Its provenance and compatibility belong to the operator. The CLI reports these entries as `explicit`.
 
 | Variable | Effect |
 |---|---|

@@ -6,6 +6,136 @@ namespace engine
 
 pub const MAX_CONCURRENT_ACTOR_JOBS: u64 = 2u64
 
+/// Seconds without a heartbeat before a running job's lease is considered expired (`origin/main:crates/engine/src/jobs.rs::LEASE`).
+pub const JOB_LEASE_SECONDS: u64 = 9u64
+
+/// Every background job kind supported by the service queue & `pe __job` worker,
+/// matching `origin/main` core jobs + plugin `AuthorPlugin::job` kinds 1:1.
+@derive(Copy, Eq, Show)
+pub enum JobKind {
+    BuildCreate
+    ExportWeb
+    ExportNative
+    ExportZip
+    RenderCapture
+    SceneBake
+    FluidBuild
+    FluidBake
+    FluidInspect
+    FluidExport
+    FilmRender
+    FilmResume
+    FilmDirect
+    FilmEncode
+    RunSweep
+    QaPlaytest
+    ScriptSubmit
+    ModelInspect
+    ModelCompare
+    ModelBuild
+}
+
+pub fn JobKind.all() -> [JobKind; 20] {
+    [
+        .BuildCreate, .ExportWeb, .ExportNative, .ExportZip,
+        .RenderCapture, .SceneBake,
+        .FluidBuild, .FluidBake, .FluidInspect, .FluidExport,
+        .FilmRender, .FilmResume, .FilmDirect, .FilmEncode,
+        .RunSweep, .QaPlaytest, .ScriptSubmit,
+        .ModelInspect, .ModelCompare, .ModelBuild,
+    ]
+}
+
+pub fn JobKind.operation(k: JobKind) -> str {
+    match k {
+        .BuildCreate => "build.create"
+        .ExportWeb => "export.web"
+        .ExportNative => "export.native"
+        .ExportZip => "export.zip"
+        .RenderCapture => "render.capture"
+        .SceneBake => "scene.bake"
+        .FluidBuild => "fluid.build"
+        .FluidBake => "fluid.bake"
+        .FluidInspect => "fluid.inspect"
+        .FluidExport => "fluid.export"
+        .FilmRender => "film.render"
+        .FilmResume => "film.resume"
+        .FilmDirect => "film.direct"
+        .FilmEncode => "film.encode"
+        .RunSweep => "run.sweep"
+        .QaPlaytest => "qa.playtest"
+        .ScriptSubmit => "script.submit"
+        .ModelInspect => "model.inspect"
+        .ModelCompare => "model.compare"
+        .ModelBuild => "model.build"
+    }
+}
+
+pub fn JobKind.of_operation(op: str) -> Option<JobKind> {
+    let all = JobKind.all()
+    for i in 0u64..20u64 {
+        if all[i].operation() == op { return .Some(all[i]) }
+    }
+    .None
+}
+
+pub fn JobKind.module_name(k: JobKind) -> str {
+    match k {
+        .BuildCreate | .ExportWeb => "web.export"
+        .ExportNative | .ExportZip => "desktop.export"
+        .RenderCapture => "preview"
+        .SceneBake => "light-baker"
+        .FluidBuild | .FluidBake | .FluidInspect | .FluidExport => "fluid-studio"
+        .FilmRender | .FilmResume | .FilmDirect | .FilmEncode => "film"
+        .RunSweep | .QaPlaytest => "sweep"
+        .ScriptSubmit => "script"
+        .ModelInspect | .ModelCompare | .ModelBuild => "modeler"
+    }
+}
+
+pub fn JobKind.default_recovery(k: JobKind) -> str {
+    match k {
+        .BuildCreate => "Correct the inputs and queue a fresh build"
+        .ExportWeb => "Correct the export path or options and queue export.web again with a new requestKey"
+        .ExportNative => "Check the desktop player and export options, then queue export.native again with a new requestKey"
+        .ExportZip => "Verify the exported folder and queue export.zip again with a new requestKey"
+        .RenderCapture => "Queue the capture again with a new requestKey"
+        .SceneBake => "Send the same request with a new requestKey. It carries on with the parts that were finished"
+        .FluidBuild | .FluidInspect => "Follow the fix if there is one, then ask again with fluid.build or fluid.inspect"
+        .FluidBake | .FluidExport => "Follow the fix if there is one, then send the request again with a new requestKey"
+        .FilmRender | .FilmResume => "Check film.preflight and use film.resume for the same compatible plan"
+        .FilmDirect => "Check film.preflight and queue film.direct again with a new requestKey"
+        .FilmEncode => "Verify the rendered film manifest and encoder availability, then queue film.encode again"
+        .RunSweep => "Check the base run with run.inspect and queue the sweep again with a new requestKey"
+        .QaPlaytest => "Check the project with qa.check and queue qa.playtest again with a new requestKey"
+        .ScriptSubmit => "Correct the script or raise its budget, then queue script.submit again with a new requestKey"
+        .ModelInspect | .ModelCompare => "Ask for the pictures again with a new requestKey"
+        .ModelBuild => "Fix the model recipe and queue model.build again with a new requestKey"
+    }
+}
+
+pub fn JobKind.produces_build(k: JobKind) -> bool {
+    k is .BuildCreate
+}
+
+pub fn JobKind.modifies_project(k: JobKind) -> bool {
+    match k {
+        .SceneBake | .FluidBuild | .FluidBake | .FilmRender | .FilmResume | .ModelBuild | .ScriptSubmit => true
+        _ => false
+    }
+}
+
+pub fn is_supported_job_operation(op: str) -> bool {
+    JobKind.of_operation(op) is .Some(_)
+}
+
+pub fn job_default_recovery(op: str) -> str {
+    match JobKind.of_operation(op) {
+        .Some(k) => k.default_recovery()
+        .None => "Correct what the message names, then start the job again with a new requestKey"
+    }
+}
+
 @derive(Copy, Eq, Show)
 pub enum JobState {
     Queued
@@ -337,7 +467,7 @@ pub fn JobQueue.begin_job(mut q: JobQueue, job_id: str) -> Result<JobRecord, Eng
     .Ok(q.store_job(move j))
 }
 
-/// `progress_json` replaces what the job reported before.
+/// `progress_json` replaces what the job reported before, and renews its lease timestamp.
 pub fn JobQueue.report_progress(mut q: JobQueue, job_id: str, progress_json: str) -> Result<(), EngineFault> {
     let j = q.job_in(job_id, .Running)?
     j.progress_json = .Some(progress_json.clone())
@@ -347,12 +477,103 @@ pub fn JobQueue.report_progress(mut q: JobQueue, job_id: str, progress_json: str
     .Ok(())
 }
 
+/// Refreshes the lease timestamp of a running job without changing its progress payload.
+pub fn JobQueue.renew_lease(mut q: JobQueue, job_id: str) -> Result<(), EngineFault> {
+    let j = q.job_in(job_id, .Running)?
+    j.updated = q.now
+    let _ = q.jobs.insert(j.id.clone(), j.clone_job())
+    .Ok(())
+}
+
+/// Whether `job_id` is running and has missed heartbeats beyond `JOB_LEASE_SECONDS`.
+pub fn JobQueue.is_lease_expired(q: JobQueue, job_id: str) -> bool {
+    match q.jobs.get_view(job_id) {
+        .Some(j) => (j.state is .Running) && (j.updated + JOB_LEASE_SECONDS < q.now)
+        .None => false
+    }
+}
+
+/// Reconciles `.engine/work/<job_id>.log` against `origin/main`'s crash-marker policy
+/// (`crates/engine/src/jobs.rs::launch`):
+/// - Two or more worker panics fail the job immediately with `"the worker of this job crashed twice: <reason>"`
+///   and delete the log file.
+/// - One crash (plus any number of silent stops from outside) gets another worker; if the job's lease
+///   has expired, it is requeued without losing an attempt from external stops.
+/// Returns `true` if the job was failed here.
+pub fn JobQueue.reconcile_crashed_worker_log(mut q: JobQueue, root: str, job_id: str) -> Result<bool, EngineFault> needs { std.sys.Fs } {
+    if root.is_empty() { return .Ok(false) }
+    let .Some(existing) = q.jobs.get_view(job_id) else {
+        return .Err(EngineFault.new("unknown_job", "unknown job '${job_id}'"))
+    }
+    if existing.has_ended() { return .Ok(false) }
+    let op = existing.operation.clone()
+    let is_queued = existing.state is .Queued
+    let is_running = existing.state is .Running
+    let log_path = "${root}/${job_log_path(job_id)}"
+    let text = std.sys.Fs.read_text(log_path) catch { _ => "" }
+    let (crash_count, last_reason) = parse_worker_crash_log(text)
+    if crash_count >= MAX_JOB_ATTEMPTS.to_u64() {
+        if last_reason is .Some(reason) {
+            if is_queued {
+                let _ = q.begin_job(job_id)?
+            }
+            let fault = EngineFault.new("worker_crashed", "the worker of this job crashed twice: ${reason}")
+            let _ = q.fail_job(job_id, fault, job_default_recovery(op))?
+            let _ = try std.sys.Fs.remove(log_path)
+            return .Ok(true)
+        }
+    }
+    if is_running && q.is_lease_expired(job_id) {
+        let _ = q.requeue_job(job_id, false)?
+    }
+    .Ok(false)
+}
+
 pub fn JobQueue.complete_job(mut q: JobQueue, job_id: str, result_json: str) -> Result<JobRecord, EngineFault> {
     let j = q.job_in(job_id, .Running)?
     j.state = .Succeeded
     j.progress_json = .None
     j.result_json = .Some(result_json.clone())
     .Ok(q.store_job(move j))
+}
+
+/// Persists a job that completed synchronously in direct CLI mode (e.g. `film.render`,
+/// `film.resume`, `film.direct`) so subsequent `job.wait` or `job.status` calls in the same
+/// session find it in SQLite and return `{"state":"succeeded",...}`.
+pub fn JobQueue.record_completed_job(
+    mut q: JobQueue,
+    job_id: str,
+    actor: str,
+    session_id: str,
+    revision: str,
+    operation: str,
+    args_json: str,
+    result_json: str,
+) -> JobRecord {
+    let created = match q.jobs.get_view(job_id) {
+        .Some(prev) => prev.created
+        .None => q.now
+    }
+    let existed = q.jobs.contains(job_id)
+    let rec = JobRecord {
+        id: job_id.clone()
+        actor: actor.clone()
+        session_id: session_id.clone()
+        revision: revision.clone()
+        operation: operation.clone()
+        args_json: args_json.clone()
+        state: .Succeeded
+        created
+        updated: q.now
+        attempts: 1u32
+        progress_json: .None
+        result_json: .Some(result_json.clone())
+        error_json: .None
+    }
+    let _ = q.jobs.insert(job_id.clone(), rec.clone_job())
+    if !existed { q.order.push(job_id.clone()) }
+    note_once(mut q.unsaved_jobs, job_id)
+    rec
 }
 
 /// `recovery` says what the caller can do now. The progress stays: it shows how far the work came.
@@ -381,7 +602,7 @@ pub fn JobQueue.requeue_job(mut q: JobQueue, job_id: str, counted: bool) -> Resu
     let j = q.job_in(job_id, .Running)?
     j.state = .Queued
     j.progress_json = .None
-    if !counted { j.attempts -= 1u32 }
+    if !counted && j.attempts > 0u32 { j.attempts -= 1u32 }
     .Ok(q.store_job(move j))
 }
 
@@ -452,8 +673,138 @@ pub fn JobQueue.register_sealed_bundle(
     .Ok(())
 }
 
+/// Refreshes a sealed build snapshot directly from disk for `runtime.draft`, always re-reading
+/// `manifest.json` and `parts.b3` (never relying on stale in-memory `sealed_builds` entries) and
+/// choosing this engine's HTML page template (`<engine_home>/web/<arcade|platform>.html`, falling
+/// back to `pack_default_template` for non-frontend unit builds) by comparing `manifest["entry"]["sha256"]`
+/// rather than hashing `parts.b3` (`origin/main:crates/engine/src/live/draft.rs` 1:1).
+///
+/// That way a corrupted `parts.b3` on disk is still decoded and passed to `BuildParts.with_world`
+/// so the draft computes the wrong build ID and triggers rollback when the real build disagrees,
+/// while a build wrapped by a genuinely different player HTML is still rejected with
+/// `"the build that runs has another player"`.
+pub fn JobQueue.refresh_sealed_build_for_draft(
+    mut q: JobQueue,
+    st: ProjectStore,
+    root: str,
+    engine_home: Option<str>,
+    build_id: str,
+) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    let (revision, sha256) = match q.seals.get_view(build_id) {
+        .Some(seal) => (seal.revision.clone(), seal.manifest_sha256.clone())
+        .None => return .Err(EngineFault.new("unknown_build", "unknown build '${build_id}'"))
+    }
+    let place = build_place(root, build_id)
+    let manifest_path = "${place}/manifest.json"
+    let manifest_json = std.sys.Fs.read_text(manifest_path) catch {
+        _ => {
+            let _ = q.sealed_builds.remove(build_id)
+            return .Err(EngineFault.new("build_damaged", "'${manifest_path}' is missing or cannot be read"))
+        }
+    }
+    if pe_codec.sha256_str(manifest_json) != sha256 {
+        let _ = q.sealed_builds.remove(build_id)
+        return .Err(EngineFault.new("seal_conflict", "Another build is at .engine/builds/${build_id}, or that one was changed. Look at the folder and delete it"))
+    }
+    let mv = parse_json_obj(manifest_json)?
+    let native = match j_opt_str(mv, "target") { .Some(t) => t == "native", .None => false }
+    let parts = BuildParts.read_dir(place)?
+    let base_proj = st.read_revision(revision)?
+    let entry_sha = match mv.get_view("entry") {
+        .Some(ev) => j_opt_str(ev, "sha256") ?? ""
+        .None => ""
+    }
+    let def_tmpl = pack_default_template(base_proj)
+    let template = def_tmpl.clone()
+    if engine_home is .Some(home) && !home.is_empty() {
+        let tmpl_path = "${home}/web/${pack_template_name(base_proj)}"
+        let web_tmpl_opt: Option<str> = try std.sys.Fs.read_text(tmpl_path)
+        if web_tmpl_opt is .Some(web_tmpl) {
+            let web_entry_sha = pe_codec.sha256(std.bytes.of_str(pack_html_page(web_tmpl, build_id, base_proj)).view_of())
+            if web_entry_sha == entry_sha {
+                template = web_tmpl
+            } else {
+                let def_entry_sha = pe_codec.sha256(std.bytes.of_str(pack_html_page(def_tmpl, build_id, base_proj)).view_of())
+                if def_entry_sha != entry_sha {
+                    template = web_tmpl
+                }
+            }
+        }
+    }
+    q.clock += 1u64
+    let _ = q.sealed_builds.insert(build_id.clone(), SealedBuildSnapshot {
+        build_id: build_id.clone()
+        revision
+        manifest_json
+        manifest_sha256: sha256
+        parts: move parts
+        template
+        originals_only: native
+        created: q.clock
+    })
+    .Ok(())
+}
+
 pub fn JobQueue.list_builds_ids(q: JobQueue) -> Vec<str> {
     q.seals.keys_cloned()
+}
+
+/// Returns `(build_id, build_dir)` for the newest verified sealed build under `<root>/.engine/builds/`
+/// matching `WIRE_FORMAT`, for incremental build reuse (`origin/main:crates/engine/src/jobs.rs::previous_build`).
+pub fn JobQueue.latest_previous_build(q: JobQueue, root: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    if root.is_empty() { return .None }
+    let i = q.seal_order.len()
+    while i > 0u64 {
+        i -= 1u64
+        let id = q.seal_order[i]
+        let .Some(seal) = q.seals.get_view(id) else { continue }
+        let place = build_place(root, id)
+        let manifest = std.sys.Fs.read_text("${place}/manifest.json") catch { _ => continue }
+        if pe_codec.sha256_str(manifest) != seal.manifest_sha256 { continue }
+        let .Ok(mv) = parse_json_obj(manifest) else { continue }
+        if j_opt_str(mv, "build") != .Some(id.clone()) { continue }
+        if j_opt_str(mv, "wire") != .Some(WIRE_FORMAT) { continue }
+        return .Some((id.clone(), place))
+    }
+    .None
+}
+
+/// Fallback disk scan for the newest valid build under `<root>/.engine/builds/` matching `WIRE_FORMAT`
+/// when `pe __job` runs without an explicit `previousBuild` pointer.
+pub fn find_latest_build_dir_on_disk(root: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    if root.is_empty() { return .None }
+    let builds_dir = "${root}/.engine/builds"
+    let entries = std.sys.Fs.list(builds_dir) catch { _ => return .None }
+    let best_id: Option<str> = .None
+    let best_dir: Option<str> = .None
+    let best_ns: i64 = -1i64
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if !(e.kind is .Dir) || !is_valid_build_id(e.name) { continue }
+        let place = "${builds_dir}/${e.name}"
+        let mpath = "${place}/manifest.json"
+        let manifest = std.sys.Fs.read_text(mpath) catch { _ => continue }
+        let .Ok(mv) = parse_json_obj(manifest) else { continue }
+        if j_opt_str(mv, "build") != .Some(e.name.clone()) { continue }
+        if j_opt_str(mv, "wire") != .Some(WIRE_FORMAT) { continue }
+        let mtime = match (try std.sys.Fs.stat(mpath)) {
+            .Ok(st) => st.modified.ns
+            .Err(_) => 0i64
+        }
+        let newer = match best_id {
+            .None => true
+            .Some(prev_id) => mtime > best_ns || (mtime == best_ns && e.name > prev_id)
+        }
+        if newer {
+            best_ns = mtime
+            best_id = .Some(e.name.clone())
+            best_dir = .Some(place)
+        }
+    }
+    match (best_id, best_dir) {
+        (.Some(id), .Some(dir)) => .Some((id, dir))
+        _ => .None
+    }
 }
 
 /// The finished builds, the newest first.
@@ -576,4 +927,39 @@ priv fn has_not_changed_for(seconds: u64, path: str, now: u64) -> bool needs { s
     // A time before 1970 is as old as can be.
     let changed: u64 = if st.modified.ns > 0i64 { st.modified.ns.to_u64() / 1000000000u64 } else { 0u64 }
     changed + seconds <= now
+}
+
+test "record_completed_job_persists_sync_plugin_jobs_for_job_wait" {
+    let q = JobQueue.new("sync-seed")
+    q.now = 1700000000u64
+    let rec = q.record_completed_job(
+        "job_film_91e4f043",
+        "local",
+        "s_1",
+        "r_2",
+        "film.render",
+        "{\"session\":\"s_1\",\"plan\":\"film_91e4f043\"}",
+        "{\"plan\":\"film_91e4f043\",\"build\":\"b_abc\",\"frames\":3,\"complete\":true}",
+    )
+    assert rec.state is .Succeeded && rec.attempts == 1u32
+    assert q.unsaved_jobs.len() == 1u64 && q.unsaved_jobs[0u64] == "job_film_91e4f043"
+    assert q.order.len() == 1u64
+    let .Ok(found) = q.job_of_session("s_1", "job_film_91e4f043") else { assert false; return }
+    let jtxt = found.to_json()
+    assert jtxt.contains("\"state\":\"succeeded\"") && jtxt.contains("\"build\":\"b_abc\"") && jtxt.contains("\"frames\":3")
+    assert q.job_of_session("s_other", "job_film_91e4f043") is .Err(_)
+
+    // Re-recording the same job ID (e.g. film.resume) updates in place without duplicating order
+    q.now = 1700000042u64
+    let updated = q.record_completed_job(
+        "job_film_91e4f043",
+        "local",
+        "s_1",
+        "r_2",
+        "film.resume",
+        "{\"session\":\"s_1\",\"plan\":\"film_91e4f043\"}",
+        "{\"plan\":\"film_91e4f043\",\"build\":\"b_abc\",\"frames\":3,\"complete\":true}",
+    )
+    assert updated.created == 1700000000u64 && updated.updated == 1700000042u64
+    assert q.order.len() == 1u64 && q.unsaved_jobs.len() == 1u64
 }

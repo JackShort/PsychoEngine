@@ -16,7 +16,16 @@ from author import Client, await_build, root
 
 FPS, SECONDS = 24, 5
 # Clicks at uneven times, so that the engine can measure a delay of the encoded sound.
-SCRIPT = "return {step: f => ({sounds: [7,31,64,120,150,221,262].includes(f.tick) ? [{cue:'click'}] : []})}"
+SCRIPT = r"""@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0i64) catch { _ => 0i64 }
+    if tick == 7i64 || tick == 31i64 || tick == 64i64 || tick == 120i64 || tick == 150i64 || tick == 221i64 || tick == 262i64 {
+        return .Ok("{\"sounds\":[{\"cue\":\"click\"}]}")
+    }
+    .Ok("{\"sounds\":[]}")
+}
+"""
 
 
 def author(client, project):

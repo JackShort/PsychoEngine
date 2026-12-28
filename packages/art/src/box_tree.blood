@@ -25,6 +25,13 @@ priv const MODEL_LEAST: u32 = 8u32
 /// The cuts in which every model is cut anew once, since its limbs turn.
 priv const MODEL_TURNS: u64 = 32u64
 
+// Adjacent moving parts of a vehicle often stay within the same parent.
+// The existing coverage and surface checks still reject a poor fit.
+@inline
+priv fn refit_limit(count: u64) -> u64 {
+    if count >= 4096u64 { count / 2u64 } else { count / 4u64 }
+}
+
 /// The corners of a box. The fourth lanes mean nothing.
 @derive(Copy)
 priv struct BoxRoom {
@@ -143,6 +150,8 @@ pub struct BoxTree {
     priv boxes: Vec<BoxProxy> = Vec.new<BoxProxy>()
     priv marks: Vec<u64> = Vec.new<u64>()
     priv models: Vec<OwnTree> = Vec.new<OwnTree>()
+    /// Owner runs used to lay out the current slots.
+    priv order: Vec<BoxModel> = Vec.new<BoxModel>()
     /// Which models get new cuts next.
     priv turn: u64 = 0u64
     /// The rows of the last frame while new ones replace them, where they began, and the sum of
@@ -158,10 +167,9 @@ pub struct BoxTree {
     priv seated: bool = false
     /// The surface of all inner rows, now and when they were cut.
     priv surface: [f64; 2] = [0.0; 2]
-    /// The boxes that moved, their rows, and the inner rows above those.
+    /// The boxes that moved, and the rows that changed.
     priv changed: Vec<u32> = Vec.new<u32>()
     priv touched: Vec<u32> = Vec.new<u32>()
-    priv inner: Vec<u32> = Vec.new<u32>()
     /// Kept for the room they have.
     priv old: Vec<OwnTree> = Vec.new<OwnTree>()
     priv places: Map<u32, u64> = Map.new<u32, u64>()
@@ -179,10 +187,27 @@ pub fn BoxTree.new() -> BoxTree { BoxTree {} }
 pub fn BoxTree.follow(mut t: BoxTree, mut out: Vec<BoxProxy>, head: [BoxProxy], moved: bool, boxes: [BoxProxy], planes: u64, models: [BoxModel]) -> Vec<RowRange> {
     let known = t.made && out.len() == t.first + std.u64.saturating_sub(2u64 * t.boxes.len(), 1u64)
     if known && !moved && t.first == head.len() && t.boxes.len() == boxes.len() {
-        if t.fit(mut out, boxes, planes) is .Some(rows) { return rows }
+        if t.fit(mut out, boxes, planes) is .Some(rows) {
+            t.order.clear()
+            push_models(mut t.order, models)
+            return rows
+        }
     }
+    if known && !moved && t.first == 0u64 && head.is_empty()
+        && (t.boxes.len() != boxes.len() || !same_models(t.order.view_of(), models))
+        && t.resize(mut out, boxes, planes, models)
+    {
+        return [RowRange { from: 0u64, to: out.len() }]
+    }
+    t.order.clear()
+    push_models(mut t.order, models)
     t.last.clear()
-    if known { push_rows(mut t.last, out.view_of()[t.first..]) }
+    if known && t.first == 0u64 {
+        // Without a static prefix the output is exactly the previous tree.
+        std.mem.swap(mut out, mut t.last)
+    } else if known {
+        push_rows(mut t.last, out.view_of()[t.first..])
+    }
     out.clear()
     push_rows(mut out, head)
     t.build(mut out, boxes, planes, .Some(models))
@@ -194,6 +219,252 @@ pub fn BoxTree.follow(mut t: BoxTree, mut out: Vec<BoxProxy>, head: [BoxProxy], 
     t.seated = false
     if out.is_empty() { return [] }
     [RowRange { from: 0u64, to: out.len() }]
+}
+
+priv const RESIZE_CHANGED: u32 = 1u32 << 31u32
+
+priv fn push_models(mut to: Vec<BoxModel>, models: [BoxModel]) {
+    let at = to.len()
+    to.reserve(models.len())
+    to.items.copy_from_slice(at, models, 0u64, models.len())
+}
+
+priv fn same_models(a: [BoxModel], b: [BoxModel]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i].key != b[i].key || a[i].boxes != b[i].boxes { return false }
+    }
+    true
+}
+
+@inline(always)
+priv fn same_bounds(a: BoxProxy, b: BoxProxy) -> bool {
+    let d = (std.f32.to_bits(a.min[0]) ^ std.f32.to_bits(b.min[0]))
+        | (std.f32.to_bits(a.min[1]) ^ std.f32.to_bits(b.min[1]))
+        | (std.f32.to_bits(a.min[2]) ^ std.f32.to_bits(b.min[2]))
+        | (std.f32.to_bits(a.max[0]) ^ std.f32.to_bits(b.max[0]))
+        | (std.f32.to_bits(a.max[1]) ^ std.f32.to_bits(b.max[1]))
+        | (std.f32.to_bits(a.max[2]) ^ std.f32.to_bits(b.max[2]))
+    d == 0u32
+}
+
+@inline(always)
+priv fn extra_surface(v: BoxProxy, target: BoxRoom) -> f32 {
+    let r = room_of(v)
+    let was = r.cost(1u32)
+    r.with(target.lo, target.hi).cost(1u32) - was
+}
+
+priv fn resize_fill_boxes(mut v: Vec<BoxProxy>, n: u64) {
+    let blank = BoxProxy { min: [0.0f32; 4], max: [0.0f32; 4], albedo: [0.0f32; 4] }
+    if v.len() > n {
+        v.truncate(n)
+    } else if v.len() < n {
+        v.reserve(n - v.len())
+        while v.len() < n { v.push(blank) }
+    }
+}
+
+priv fn resize_fill_u32(mut v: Vec<u32>, n: u64, val: u32) {
+    if v.len() > n {
+        v.truncate(n)
+    } else if v.len() < n {
+        v.reserve(n - v.len())
+        while v.len() < n { v.push(val) }
+    }
+}
+
+priv fn resize_fill_u64(mut v: Vec<u64>, n: u64, val: u64) {
+    if v.len() > n {
+        v.truncate(n)
+    } else if v.len() < n {
+        v.reserve(n - v.len())
+        while v.len() < n { v.push(val) }
+    }
+}
+
+/// Insert or remove a few leaves in an otherwise stable tree. Matching
+/// owner runs suggests seats only. Every matched input is still compared
+/// bitwise, even when a key recurs or a run is out of order.
+@overflow(wrap)
+priv fn BoxTree.resize(mut t: BoxTree, mut out: Vec<BoxProxy>, boxes: [BoxProxy], planes: u64, models: [BoxModel]) -> bool {
+    if boxes.len() < 4096u64 || abs_diff_u64(t.boxes.len(), boxes.len()) > 64u64 || models.is_empty() || t.order.is_empty() {
+        return false
+    }
+    if !t.seated { t.seat(out.view_of()) }
+    if t.surface[0] > t.surface[1] * BOX_TIRED { return false }
+    // live maps each old tree row to a new box index. As we walk
+    // backwards, its high bit also records which rooms need refitting.
+    let displaced = 0u64
+    let live = Vec.filled<u32>(out.len(), NO_BOX)
+    let add: Vec<(u64, u64)> = []
+    let (a, b) = (0u64, 0u64)
+    let (i, j, changes) = (0u64, 0u64, 0u64)
+    while a < t.order.len() || b < models.len() {
+        let has_before = a < t.order.len()
+        let has_now = b < models.len()
+        let old = if has_before && (!has_now || t.order[a].key <= models[b].key) { t.order[a].boxes.to_u64() } else { 0u64 }
+        let new_n = if has_now && (!has_before || models[b].key <= t.order[a].key) { models[b].boxes.to_u64() } else { 0u64 }
+        changes += abs_diff_u64(old, new_n)
+        if (old == 0u64 && new_n == 0u64) || changes > 64u64 || i + old > t.boxes.len() || j + new_n > boxes.len() {
+            return false
+        }
+        let common = std.num.min(old, new_n)
+        for k in 0u64..common {
+            let at = t.rows[i + k].to_u64()
+            let changed = !same_row(t.boxes[i + k], boxes[j + k])
+            // leaf() copies glow into albedo.w. Read the sequential inputs
+            // here instead of probing every old leaf in tree order.
+            if changed && (t.boxes[i + k].max[3] < 0.0f32) != (boxes[j + k].max[3] < 0.0f32) {
+                return false
+            }
+            if changed && !same_bounds(t.boxes[i + k], boxes[j + k]) {
+                displaced += 1u64
+                if displaced > refit_limit(boxes.len()) { return false }
+            }
+            live[at] = (j + k).to_u32() | (if changed { RESIZE_CHANGED } else { 0u32 })
+        }
+        for k in old..new_n {
+            let at = 0u64
+            // Descend toward the child whose surface grows least.
+            // Keep covered and open boxes on their respective sides.
+            let target = room_of(boxes[j + k])
+            let covered = boxes[j + k].max[3] < 0.0f32
+            let depth = 0u32
+            while out[at].max[3] == 0.0f32 {
+                let left = at + 1u64
+                let right = out[left].min[3].to_u64()
+                depth += 1u32
+                if depth >= BOX_DEPTH { return false }
+                let choose_left = if (out[left].albedo[3] < 0.0f32) != (out[right].albedo[3] < 0.0f32) {
+                    (out[left].albedo[3] < 0.0f32) == covered
+                } else {
+                    extra_surface(out[left], target) <= extra_surface(out[right], target)
+                }
+                at = if choose_left { left } else { right }
+            }
+            if (out[at].albedo[3] < 0.0f32) != covered { return false }
+            add.push((at, j + k))
+        }
+        i += old
+        j += new_n
+        if old > 0u64 { a += 1u64 }
+        if new_n > 0u64 { b += 1u64 }
+    }
+    if i != t.boxes.len() || j != boxes.len() { return false }
+    // Reject piles of insertions in one place rather than growing a
+    // long chain of internal rows that wastes the ray visit budget.
+    add.sort_unstable()
+    let run_len = 0u64
+    for idx in 0u64..add.len() {
+        if idx > 0u64 && add[idx].0 == add[idx - 1u64].0 {
+            run_len += 1u64
+        } else {
+            run_len = 1u64
+        }
+        if run_len > 4u64 { return false }
+    }
+    // Backwards preorder visits both children first. NO_BOX means the
+    // entire branch went away. A single surviving child replaces its
+    // parent. A clean pair keeps its exact bounds and subtree sum.
+    let count = 2u64 * boxes.len() - 1u64
+    resize_fill_boxes(mut t.last, count)
+    resize_fill_u32(mut t.rows, boxes.len(), NO_BOX)
+    resize_fill_u64(mut t.marks, boxes.len(), 0u64)
+    resize_fill_u32(mut t.above, count, NO_BOX)
+    resize_fill_u64(mut t.new_sums, count, 1u64)
+    let at = count
+    let old = out.len()
+    while old > 0u64 {
+        old -= 1u64
+        let node = out[old]
+        if node.max[3] == 0.0f32 {
+            let left = live[old + 1u64]
+            let right = live[out[old + 1u64].min[3].to_u64()]
+            if left == NO_BOX || right == NO_BOX {
+                live[old] = if left == right { NO_BOX } else { RESIZE_CHANGED }
+                t.surface[0] -= room_of(node).cost(1u32).to_f64()
+            } else {
+                at -= 1u64
+                live[old] = (left | right) & RESIZE_CHANGED
+                if live[old] == 0u32 {
+                    let jump = at + (node.min[3].to_u64() - old)
+                    let second = at + (out[old + 1u64].min[3].to_u64() - old)
+                    t.last[at] = node
+                    t.last[at].min[3] = jump.to_f32()
+                    t.above[at + 1u64] = at.to_u32()
+                    t.above[second] = at.to_u32()
+                    t.new_sums[at] = t.sums[old]
+                } else {
+                    t.surface[0] -= room_of(node).cost(1u32).to_f64()
+                    t.put_parent(at)
+                }
+            }
+        } else {
+            if live[old] != NO_BOX {
+                at -= 1u64
+                let idx = (live[old] & 0x7fff_ffffu32).to_u64()
+                if (live[old] & RESIZE_CHANGED) != 0u32 {
+                    t.put_leaf(at, idx, boxes, planes)
+                } else {
+                    t.last[at] = node
+                    t.last[at].min[3] = (at + 1u64).to_f32()
+                    t.new_sums[at] = t.sums[old]
+                    t.marks[idx] = t.sums[old]
+                    t.rows[idx] = at.to_u32()
+                }
+            }
+            // New siblings were sorted by old leaf and input index.
+            while !add.is_empty() && add[add.len() - 1u64].0 == old {
+                let index = add[add.len() - 1u64].1
+                add.truncate(add.len() - 1u64)
+                at -= 1u64
+                t.put_leaf(at, index, boxes, planes)
+                if live[old] != NO_BOX {
+                    at -= 1u64
+                    t.put_parent(at)
+                }
+                live[old] = RESIZE_CHANGED
+            }
+        }
+    }
+    t.above[0] = NO_BOX
+    std.mem.swap(mut out, mut t.last)
+    std.mem.swap(mut t.sums, mut t.new_sums)
+    t.order.clear()
+    push_models(mut t.order, models)
+    t.boxes.clear()
+    push_rows(mut t.boxes, boxes)
+    true
+}
+
+/// Emit a new or moved leaf and keep both its row and its mark.
+priv fn BoxTree.put_leaf(mut t: BoxTree, at: u64, i: u64, boxes: [BoxProxy], planes: u64) {
+    let row = box_leaf(boxes[i], planes)
+    let m = row_mark(row)
+    t.new_sums[at] = m
+    t.marks[i] = m
+    t.rows[i] = at.to_u32()
+    row.min[3] = (at + 1u64).to_f32()
+    t.last[at] = row
+}
+
+/// Both children are already in the new row buffer.
+priv fn BoxTree.put_parent(mut t: BoxTree, at: u64) {
+    let last_slice = t.last.slice_mut(0u64, t.last.len())
+    let (surface, second) = fit_row(mut last_slice, at, 0u64)
+    t.above[at + 1u64] = at.to_u32()
+    t.above[second] = at.to_u32()
+    t.surface[0] += surface.to_f64()
+    let jump = t.last[second].min[3]
+    let covered = t.last[at + 1u64].albedo[3] < 0.0f32 && t.last[second].albedo[3] < 0.0f32
+    t.last[at].min[3] = jump
+    t.last[at].albedo[1] = 0.0f32
+    t.last[at].albedo[2] = 0.0f32
+    t.last[at].albedo[3] = if covered { -1.0f32 } else { 0.0f32 }
+    t.last[at].max[3] = 0.0f32
+    // A later full recut must not copy a refitted branch.
+    t.new_sums[at] = 1u64
 }
 
 /// Let the next `follow` build everything, so that nothing before it matters.
@@ -216,7 +487,7 @@ pub fn push_rows(mut to: Vec<BoxProxy>, rows: [BoxProxy]) {
 priv fn BoxTree.fit(mut t: BoxTree, mut out: Vec<BoxProxy>, boxes: [BoxProxy], planes: u64) -> Option<Vec<RowRange>> {
     find_changed(mut t.changed, boxes, t.boxes.view_of())
     if t.changed.is_empty() { return .Some([]) }
-    if t.changed.len() > boxes.len() / 4u64 { return .None }
+    if t.changed.len() > refit_limit(boxes.len()) { return .None }
     let first = t.first
     if !t.seated { t.seat(out.view_of()[first..]) }
     if t.surface[0] > t.surface[1] * BOX_TIRED { return .None }
@@ -225,6 +496,7 @@ priv fn BoxTree.fit(mut t: BoxTree, mut out: Vec<BoxProxy>, boxes: [BoxProxy], p
     for i in t.changed {
         if (box_leaf(boxes[i.to_u64()], planes).albedo[3] < 0.0f32) != (tree[t.rows[i.to_u64()].to_u64()].albedo[3] < 0.0f32) { return .None }
     }
+    let dense = boxes.len() >= 4096u64 && t.changed.len() > boxes.len() / 8u64
     t.touched.clear()
     for changed in t.changed {
         let i = changed.to_u64()
@@ -236,26 +508,48 @@ priv fn BoxTree.fit(mut t: BoxTree, mut out: Vec<BoxProxy>, boxes: [BoxProxy], p
         t.sums[at] = sum
         row.min[3] = tree[at].min[3]
         tree[at] = row
-        t.touched.push(at.to_u32())
+        if dense {
+            t.sums[t.above[at].to_u64()] = 0u64
+        } else {
+            t.touched.push(at.to_u32())
+        }
     }
-    t.inner.clear()
-    for leaf in t.touched {
-        let at = t.above[leaf.to_u64()]
+    if dense {
+        // Children follow their parent. Visit them first without sorting
+        // thousands of touched rows, then upload only the dynamic suffix.
+        let at = tree.len()
+        let surface = t.surface[0]
+        while at > 0u64 {
+            at -= 1u64
+            if t.sums[at] != 0u64 || tree[at].max[3] != 0.0f32 { continue }
+            let old = room_of(tree[at]).cost(1u32).to_f64()
+            surface += fit_row(mut tree, at, first).0.to_f64() - old
+            t.sums[at] = 1u64
+            if at != 0u64 { t.sums[t.above[at].to_u64()] = 0u64 }
+        }
+        t.surface[0] = surface
+        return .Some([RowRange { from: first, to: first + tree.len() }])
+    }
+    let leaves = t.touched.len()
+    for idx in 0u64..leaves {
+        let at = t.above[t.touched[idx].to_u64()]
         // The sign that a row is in the list already is a number that no sum has.
         while at != NO_BOX && t.sums[at.to_u64()] != 0u64 {
             t.sums[at.to_u64()] = 0u64
-            t.inner.push(at)
+            t.touched.push(at)
             at = t.above[at.to_u64()]
         }
     }
-    let inner = t.inner.view_of_mut()
-    inner.sort_u32()
-    // The rows below a row come after it.
+    // Use one ordering for both passes. Reverse order puts each inner
+    // row after its children. Leaves already hold their new values.
+    let touched = t.touched.view_of_mut()
+    touched.sort_u32()
     let surface = t.surface[0]
-    let left = t.inner.len()
+    let left = t.touched.len()
     while left > 0u64 {
         left -= 1u64
-        let at = t.inner[left].to_u64()
+        let at = t.touched[left].to_u64()
+        if tree[at].max[3] != 0.0f32 { continue }
         let old = room_of(tree[at]).cost(1u32).to_f64()
         surface += fit_row(mut tree, at, first).0.to_f64() - old
         // Not zero, so that the next change finds it, and not the sum of what is below, so
@@ -263,9 +557,7 @@ priv fn BoxTree.fit(mut t: BoxTree, mut out: Vec<BoxProxy>, boxes: [BoxProxy], p
         t.sums[at] = 1u64
     }
     t.surface[0] = surface
-    let leaves = t.touched.view_of_mut()
-    leaves.sort_u32()
-    .Some(runs_of(t.touched.view_of(), t.inner.view_of(), first))
+    .Some(runs_of_sorted(t.touched.view_of(), first))
 }
 
 /// The places at which two lists of the same length differ.
@@ -292,14 +584,12 @@ priv fn row_words(v: [f32; 4]) -> simd<u32, 4> {
     std.simd.u32x4.from_array([std.f32.to_bits(v[0]), std.f32.to_bits(v[1]), std.f32.to_bits(v[2]), std.f32.to_bits(v[3])])
 }
 
-/// The ranges that hold the rows of two sorted lists, `first` rows on.
+/// The ranges that hold the rows of one sorted list, `first` rows on.
 @overflow(wrap)
-priv fn runs_of(a: [u32], b: [u32], first: u64) -> Vec<RowRange> {
+priv fn runs_of_sorted(a: [u32], first: u64) -> Vec<RowRange> {
     let runs: Vec<RowRange> = []
-    let (i, k) = (0u64, 0u64)
     let run = RowRange { from: 0u64, to: 0u64 }
-    while i < a.len() || k < b.len() {
-        let row = if k >= b.len() || (i < a.len() && a[i] < b[k]) { i += 1u64; a[i - 1u64] } else { k += 1u64; b[k - 1u64] }
+    for row in a {
         let at = first + row.to_u64()
         // Writing the rows between two that changed is cheaper than another write.
         if run.to > 0u64 && at < run.to + BOX_APART {
@@ -314,13 +604,27 @@ priv fn runs_of(a: [u32], b: [u32], first: u64) -> Vec<RowRange> {
 }
 
 /// Find the row of each box and the row above each row.
-priv fn BoxTree.seat(mut t: BoxTree, tree: [BoxProxy]) {
+fn BoxTree.seat(mut t: BoxTree, tree: [BoxProxy]) {
     t.above.clear()
     t.above.reserve(tree.len())
     let known = Vec.filled<bool>(tree.len(), false)
-    for at in t.rows { if at != NO_BOX { known[at.to_u64()] = true } }
+    // A copied subtree doesn't name the box at each leaf. Group its boxes by
+    // mark, using their vacant row slots as links. Walking backwards puts the
+    // lowest input index first, even when several boxes have the same mark.
+    let first = Map.new<u64, u32>()
+    let i = t.rows.len()
+    while i > 0u64 {
+        i -= 1u64
+        let r = t.rows[i]
+        if r == NO_BOX {
+            let prev = first.get(t.marks[i]) ?? NO_BOX
+            first.insert(t.marks[i], i.to_u32())
+            t.rows[i] = prev
+        } else {
+            known[r.to_u64()] = true
+        }
+    }
     let open: Vec<(u32, u64)> = []
-    let leaves: Vec<(u64, u32)> = []
     let surface = 0.0
     for at in 0u64..tree.len() {
         while !open.is_empty() && open[open.len() - 1u64].1 <= at { open.truncate(open.len() - 1u64) }
@@ -330,15 +634,17 @@ priv fn BoxTree.seat(mut t: BoxTree, tree: [BoxProxy]) {
             open.push((at.to_u32(), row.min[3].to_u64() - t.first))
             surface += room_of(row).cost(1u32).to_f64()
         } else if !known[at] {
-            leaves.push((t.sums[at], at.to_u32()))
+            // Rows arrive in order. Pair equal marks as sorting both lists
+            // by (mark, row) and (mark, input) would, without either sort.
+            let key = t.sums[at]
+            let head = first.get(key) ?? NO_BOX
+            if head != NO_BOX {
+                let next = t.rows[head.to_u64()]
+                t.rows[head.to_u64()] = at.to_u32()
+                first.insert(key, next)
+            }
         }
     }
-    // Parts that were copied don't say which box is in which row, but their marks do.
-    let marks: Vec<(u64, u32)> = []
-    for i in 0u64..t.rows.len() { if t.rows[i] == NO_BOX { marks.push((t.marks[i], i.to_u32())) } }
-    marks.sort_unstable()
-    leaves.sort_unstable()
-    for k in 0u64..std.num.min(marks.len(), leaves.len()) { t.rows[marks[k].1.to_u64()] = leaves[k].1 }
     t.surface = [surface, surface]
     t.seated = true
 }
@@ -351,11 +657,12 @@ priv fn BoxTree.gather(mut t: BoxTree, boxes: [BoxProxy], planes: u64, models: [
     t.places.clear()
     for k in 0u64..t.old.len() { t.places.insert(t.old[k].key, k) }
     t.turn = (t.turn + 1u64) % MODEL_TURNS
-    let start = 0u64
+    // Most street props have only one box. Append consecutive boxes
+    // together, stopping only where an owner's tree replaces them.
+    let (start, plain) = (0u64, 0u64)
     for model in models {
         let end = start + model.boxes.to_u64()
         if model.boxes < MODEL_LEAST {
-            for i in start..end { t.items.push(box_item(boxes[i], i.to_u32(), 1u32)) }
             start = end
             continue
         }
@@ -378,15 +685,15 @@ priv fn BoxTree.gather(mut t: BoxTree, boxes: [BoxProxy], planes: u64, models: [
         } else if !own.loose && own.sums[0] != sum_of(marks) {
             own.fit(part, planes, marks)
         }
-        if own.loose {
-            for i in start..end { t.items.push(box_item(boxes[i], i.to_u32(), 1u32)) }
-        } else {
+        if !own.loose {
+            for i in plain..start { t.items.push(box_item(boxes[i], i.to_u32(), 1u32)) }
             t.items.push(box_item(own.rows[0], (boxes.len() + t.models.len()).to_u32(), model.boxes))
+            plain = end
         }
         t.models.push(move own)
         start = end
     }
-    for i in start..boxes.len() { t.items.push(box_item(boxes[i], i.to_u32(), 1u32)) }
+    for i in plain..boxes.len() { t.items.push(box_item(boxes[i], i.to_u32(), 1u32)) }
     for own in t.models { t.marks.push(if own.sums.is_empty() { 0u64 } else { own.sums[0] }) }
 }
 
@@ -472,7 +779,7 @@ priv fn BoxTree.build(mut t: BoxTree, mut out: Vec<BoxProxy>, boxes: [BoxProxy],
         let at = items[i].index.to_u64()
         let shown = if at < boxes.len() { boxes[at].max[3] >= 0.0f32 } else { t.models[at - boxes.len()].rows[0].albedo[3] >= 0.0f32 }
         if shown {
-            items.swap(i, open)
+            if i != open { items.swap(i, open) }
             open += 1u64
         }
     }

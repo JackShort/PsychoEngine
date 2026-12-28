@@ -1,0 +1,149 @@
+/// Contact transfer is valid only when a carried body rests on exactly the
+/// same support in both cells. A placement or a jump starts fresh.
+namespace world
+
+priv fn cell_pairs_match(carried: std.Set<str>, common: std.Set<str>, a: str, b: str) -> bool {
+    (carried.contains(a) && common.contains(b)) || (carried.contains(b) && common.contains(a))
+}
+
+fn Physics.transfer_cell_contacts(
+    mut w: Physics, old: Physics, grid: CellGrid, from: str, to: str, ids: [str], placed: pe_codec.SortedMap<CellPlacement>,
+) -> Result<(), str> {
+    let .Some(first) = grid.find_origin(from) else { return .Ok(()) }
+    let .Some(next) = grid.find_origin(to) else { return .Ok(()) }
+    if cell_distance(first, next) != 1u32 || first.y != next.y { return .Ok(()) }
+    let carried = std.Set.new<str>()
+    for id in ids { if !placed.contains(id) { let _ = carried.insert(id.clone()) } }
+    if carried.is_empty() { return .Ok(()) }
+    let common = std.Set.new<str>()
+    for e in w.entries {
+        let .Some(owner) = e.cell_owner else { continue }
+        let .Some(i) = old.find_body_present(e.id) else { continue }
+        let prior = old.entries[i]
+        if !(prior.cell_owner is .Some(prev) && prev == owner) { continue }
+        let center = grid.rebase_point(from, to, prior.pose.translation)?
+        let matches = prior.body == e.body && prior.pose.rotation == e.pose.rotation
+        for axis in 0u64..3u64 {
+            if std.f32.abs(center[axis] - e.pose.translation[axis]) > 0.001f32 { matches = false }
+        }
+        if !matches { return .Err("cell collision on ${e.id} disagrees across the boundary") }
+        let _ = common.insert(e.id.clone())
+    }
+    if common.is_empty() { return .Ok(()) }
+
+    let changed = std.Set.new<str>()
+    for link in old.config.joints {
+        let _ = changed.insert(link.a.clone())
+        let _ = changed.insert(link.b.clone())
+    }
+    for link in w.config.joints {
+        let _ = changed.insert(link.a.clone())
+        let _ = changed.insert(link.b.clone())
+    }
+    for c in old.events {
+        if c.sensor || c.phase is .End { continue }
+        if !common.contains(c.b) { let _ = changed.insert(c.a.clone()) }
+        if !common.contains(c.a) { let _ = changed.insert(c.b.clone()) }
+    }
+    let same_gravity = old.config.effective_gravity() == w.config.effective_gravity()
+    for id in ids {
+        if !carried.contains(id) { continue }
+        let .Some(i) = old.find_body_present(id) else { continue }
+        let .Some(j) = w.find_body_present(id) else { continue }
+        let source = old.entries[i]
+        let .Some(support) = source.pose.support else { continue }
+        if !common.contains(support) { continue }
+        w.entries[j].pose.grounded = source.pose.grounded
+        w.entries[j].pose.support = .Some(support.clone())
+        if source.pose.movement is .Some(m) {
+            let ok = true
+            for hit in m.hits { if !common.contains(hit.id) { ok = false; break } }
+            if ok {
+                let movement = m.clone_movement()
+                movement.translation = w.entries[j].pose.translation
+                for k in 0u64..movement.hits.len() {
+                    movement.hits[k].point = zero3(grid.rebase_point(from, to, movement.hits[k].point)?)
+                }
+                w.entries[j].pose.movement = .Some(move movement)
+            }
+        }
+        if source.body.kind is .Dynamic && source.body == w.entries[j].body && same_gravity && !changed.contains(id) {
+            w.entries[j].pose.sleeping = source.pose.sleeping
+            w.entries[j].quiet = source.quiet
+            w.entries[j].lift = source.lift
+        }
+    }
+    for event in old.events {
+        if event.phase is .End || !cell_pairs_match(carried, common, event.a, event.b) { continue }
+        let c = event.clone_event()
+        c.point = zero3(grid.rebase_point(from, to, event.point)?)
+        w.events.push(move c)
+    }
+    for previous in old.contact_impulses {
+        if !cell_pairs_match(carried, common, previous.a, previous.b) { continue }
+        let manifold = previous.clone_manifold()
+        if manifold.b == GROUND_ID {
+            for i in 0u64..manifold.points.len() {
+                manifold.points[i].local_b = zero3(grid.rebase_point(from, to, manifold.points[i].local_b)?)
+            }
+        }
+        w.contact_impulses.push(move manifold)
+    }
+    w.callbacks_consumed = old.callbacks_consumed && !w.events.is_empty()
+    w.validate()
+}
+
+@derive(Copy)
+pub struct CellPlacement {
+    pub translation: Option<[f32; 3]> = .None
+    pub rotation: Option<[f32; 4]> = .None
+    pub stop: bool = false
+}
+
+fn LevelRuntime.read_cell_carry(mut lv: LevelRuntime, v: std.json.Value) -> Result<(), str> {
+    lv.pending_rebase = false
+    lv.pending_places = pe_codec.SortedMap.new<CellPlacement>()
+    if v.get_view("carry") is .Some(c) && c.get_view("rebase") is .Some(rebase) {
+        let .Some(on) = rebase.as_bool() else { return .Err("carry.rebase requires true or false") }
+        if on && lv.grid is .None { return .Err("carry.rebase needs a level cell grid") }
+        lv.pending_rebase = on
+    }
+    let .Some(place) = v.get_view("place") else { return .Ok(()) }
+    let .Object { keys, values } = place else { return .Err("place requires a map") }
+    for i in 0u64..keys.len() {
+        let .Object { keys: fields, values: inputs } = values[i] else { return .Err("place.${keys[i]} requires a placement") }
+        let p = CellPlacement {}
+        for j in 0u64..fields.len() {
+            match fields[j] {
+                "stop" => {
+                    let .Some(on) = inputs[j].as_bool() else { return .Err("place.${keys[i]}.stop needs true or false") }
+                    p.stop = on
+                }
+                "translation" => {
+                    if inputs[j].is_null() { continue }
+                    let .Ok(at) = try std.json.decode<[f32; 3]>(inputs[j].encode()) else { return .Err("invalid placement position") }
+                    p.translation = .Some(at)
+                }
+                "rotation" => {
+                    if inputs[j].is_null() { continue }
+                    let .Ok(rotation) = try std.json.decode<[f32; 4]>(inputs[j].encode()) else { return .Err("invalid placement rotation") }
+                    p.rotation = .Some(rotation)
+                }
+                _ => return .Err("unknown placement field ${fields[j]}")
+            }
+        }
+        check_transform(p.translation ?? [0.0f32,0.0f32,0.0f32], p.rotation ?? [0.0f32,0.0f32,0.0f32,1.0f32])?
+        let _ = lv.pending_places.insert(keys[i].clone(), p)
+    }
+    .Ok(())
+}
+
+fn LevelRuntime.copy_placements(lv: LevelRuntime) -> pe_codec.SortedMap<CellPlacement> {
+    let out = pe_codec.SortedMap.new<CellPlacement>()
+    for i in 0u64..lv.pending_places.len() {
+        if lv.pending_places.key_at(i) is .Some(id) && lv.pending_places.val_at_view(i) is .Some(p) {
+            let _ = out.insert(id.to_owned(), p.to_owned())
+        }
+    }
+    out
+}

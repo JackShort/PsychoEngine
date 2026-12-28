@@ -1,0 +1,227 @@
+/// Read a piece once, align every corner with the right vertex and face, and
+/// split draw ranges by material without splitting the shared animation node.
+namespace pe_modeler
+
+@derive(Copy,Eq,Hash)
+priv struct RawCorner {
+    point:u32
+    normal:[u32;3]
+    group:u64
+    color:[u8;4]
+    uv:[u32;2]
+    tangent:[i8;4]
+    joints:[u16;4]
+    weights:[u8;4]
+}
+
+priv fn mesh_materials(args:std.json.Value)->kernel.Model fails {pe_plugin.PluginError} {
+    let materials=Vec.new<recipe.DocMaterial>()
+    if args.get_view("materials") is .Some(.List{items}) {
+        for i in 0..items.len() {
+            let m=items[i]
+            let .Object{keys,values}=m else {fail mesh_bad("materials[$i] must be a material.")}
+            let whole=Fields.new()
+            let settings=Fields.new()
+            if m.get_view("settings") is .Some(.Object{keys:sub,values:list}) {
+                for k in 0..sub.len() {settings.put(sub[k],list[k])}
+            }
+            for k in 0..keys.len() {
+                let key=keys[k].clone()
+                if key=="name" || key=="preset" || key=="shading" || key=="anisotropy" || key=="shared" {whole.put(key,values[k])}
+                else if key!="settings" {settings.put(key,values[k])}
+            }
+            whole.raw("settings",settings.text())
+            let mat=std.json.decode<recipe.DocMaterial>(whole.text()) catch {_=>fail mesh_bad("Invalid material at materials[$i].")}
+            if mat.name.is_empty() {fail mesh_bad("materials[$i] needs a name.")}
+            kernel.check_material(mat) catch {e=>fail explained(e)}
+            materials.push(move mat)
+        }
+    }
+    kernel.Model{parts:[],materials:move materials,clips:[],skeleton:.None,finish:.None,eyes:.None,stand_ins:[]}
+}
+
+priv fn mesh_empty_piece(name:str,node:u64,materials:kernel.Model,slot:u32,weighted:bool)->MeshPiece {
+    let (finish,known)=build_art_finish(materials,.Some(slot),false)
+    MeshPiece{
+        name:name.clone(),node:.Some(node),skin:if weighted {.Some(0u64)} else {.None},
+        material_index:slot,material_name:known ?? "material_$slot",
+        color:finish.color,roughness:finish.roughness,metallic:finish.metallic,finish:.Some(move finish),
+        positions:[],normals:[],uvs:[],colors:[],joints:[],weights:[],triangles:[]
+    }
+}
+
+priv fn mesh_piece(name:str,obj:std.json.Value,uv_name:Option<str>,node:u64,bones:u64,materials:kernel.Model,
+                   mut pieces:Vec<MeshPiece>,mut notices:Vec<str>) fails {pe_plugin.PluginError} {
+    let known=["positions","triangles","normals","tangents","uvs","colors","joints","weights","materials","hard","crease","indices","uv","name"]
+    let .Object{keys,..}=obj else {fail mesh_bad("A mesh is an object with lists.")}
+    for k in 0..keys.len() {
+        let found=for key in known {if key==keys[k] {break true}} else {false}
+        if !found {
+            let fix=if kernel.nearest(keys[k],known) is .Some(close) {"Use `$close`."} else {"Use positions and triangles."}
+            fail mesh_bad("A mesh has no `${keys[k]}`.",fix)
+        }
+    }
+    let flat=mesh_numbers(obj,"positions",3)?
+    let n=flat.len()/3
+    if n==0 || n*3!=flat.len() {fail mesh_bad("`positions` has ${flat.len()} numbers. It needs three for each vertex.")}
+    let positions=Vec.with_capacity<DVec3>(n)
+    for i in 0..n {
+        let p=DVec3.new(flat[3*i],flat[3*i+1],flat[3*i+2])
+        if kernel.max_element(kernel.abs3(p))>kernel.MAX_COORDINATE {
+            fail pe_plugin.refused("mesh_position","Vertex $i is outside ${kernel.MAX_COORDINATE} metres.","{}")
+        }
+        positions.push(kernel.single.wide(kernel.single.of(p)))
+    }
+    let key=if obj.get_view("indices") is .Some(_) {"indices"} else {"triangles"}
+    let indices=mesh_indices(obj,key,3)?
+    if indices.is_empty() && n%3==0 {indices=[i.to_u32() for i in 0..n]}
+    let count=indices.len()
+    if count==0 || count%3!=0 {fail mesh_bad("`$key` needs three vertex numbers per triangle.")}
+    if count/3>kernel.MAX_TRIANGLES {fail pe_plugin.refused("mesh_too_large","The mesh exceeds ${kernel.MAX_TRIANGLES} triangles.","{}")}
+    for i in 0..count {
+        if indices[i].to_u64()>=n {
+            let one=for v in indices {if v==0 || v.to_u64()>n {break false}} else {true}
+            let fix=if one {"Your list counts from 1. Subtract 1 from every number."} else {"Count vertices from 0."}
+            fail pe_plugin.refused("mesh_index","`$key` number $i is vertex ${indices[i]}, but there are $n, numbered from 0 to ${n-1}.","{\"fix\":${std.json.encode(fix)}}")
+        }
+    }
+    let normals=mesh_rows(obj,"normals",n,count,3)?
+    let colors=mesh_rows(obj,"colors",n,count,3,4)?
+    let uv=mesh_uvs(obj,n,count,uv_name,name,mut notices)?
+    let tangents=mesh_rows(obj,"tangents",n,count,4)?
+    let skin=mesh_skin(obj,n,bones)?
+    let assigned=mesh_indices(obj,"materials",0)?
+    if !assigned.is_empty() && assigned.len()!=count/3 {
+        fail mesh_bad("`materials` has ${assigned.len()} numbers for ${count/3} triangles.","Give one material number per triangle.")
+    }
+    let points=mesh_point_ids(positions)
+    let remain=Vec.with_capacity<u64>(count/3)
+    for t in 0..count/3 {
+        let a=points[indices[3*t].to_u64()]
+        let b=points[indices[3*t+1].to_u64()]
+        let c=points[indices[3*t+2].to_u64()]
+        if a!=b && a!=c && b!=c {remain.push(t)}
+    }
+    if remain.is_empty() {fail mesh_bad("Every triangle has two equal corners, so nothing is left.")}
+    if remain.len()!=count/3 {notices.push("`$name` had ${count/3-remain.len()} triangles without an area, which were left out.")}
+    let groups=Vec.new<u64>()
+    let smooth=Vec.new<DVec3>()
+    if normals.width==0 {
+        let hard=mesh_indices(obj,"hard",2)?
+        if hard.len()%2!=0 {fail mesh_bad("`hard` lists edges, two vertex numbers for each.")}
+        for v in hard {if v.to_u64()>=n {fail mesh_bad("`hard` names a missing vertex.")}}
+        let turn=if obj.get_view("crease") is .Some(angle) && !(angle is .Null) {angle.as_f64() ?? -1.0} else {40.0}
+        if !(turn>=0.0 && turn<=180.0) {fail mesh_bad("`crease` must be an angle from 0 through 180 degrees.")}
+        let (roots,norms)=mesh_frame(points,positions,indices,remain,turn,hard)
+        groups=move roots
+        smooth=move norms
+    } else if obj.get_view("hard") is .Some(_) || obj.get_view("crease") is .Some(_) {
+        fail mesh_bad("`normals` already say which edges are hard.","Leave out hard and crease, or leave out normals.")
+    }
+    let start=pieces.len()
+    let slots=Map.new<u32,u64>()
+    let seen=Vec.new<Map<RawCorner,u32>>()
+    for t in remain {
+        let slot=if assigned.is_empty() {0u32} else {assigned[t]}
+        if !materials.materials.is_empty() && slot.to_u64()>=materials.materials.len() {
+            fail pe_plugin.refused("unknown_material","A triangle has material $slot, but there are ${materials.materials.len()}.","{}")
+        }
+        if slot>65535 {fail mesh_bad("Material $slot is too large to store.")}
+        if !slots.contains(slot) {
+            slots.insert(slot,seen.len())
+            seen.push(Map.new<RawCorner,u32>())
+            pieces.push(mesh_empty_piece(name,node,materials,slot,!skin.is_empty()))
+        }
+        let s=slots.get_cloned(slot) ?? 0u64
+        let at=start+s
+        let tri=[0u32;3]
+        for i in 0..3 {
+            let c=3*t+i
+            let v=indices[c].to_u64()
+            let normal=if normals.width==0 {smooth[c]} else {
+                kernel.normalize_or(DVec3.new(mesh_value(normals,c,v,0),mesh_value(normals,c,v,1),mesh_value(normals,c,v,2)),DVec3.Y)
+            }
+            let group=if normals.width>0 {0u64} else {groups[c]}
+            let color=[255u8;4]
+            for k in 0..colors.width {color[k]=kernel.round(kernel.clamp(mesh_value(colors,c,v,k),0.0,1.0)*255.0).to_u8()}
+            let coord=if uv.width==0 {[0.0f32;2]} else {[mesh_value(uv,c,v,0).to_f32(),mesh_value(uv,c,v,1).to_f32()]}
+            let row=if skin.is_empty() {MeshSkin{}} else {skin[v]}
+            let tangent=[0i8;4]
+            if tangents.width>0 && uv_name is .None {
+                for k in 0..3 {tangent[k]=kernel.round(kernel.clamp(mesh_value(tangents,c,v,k),-1.0,1.0)*127.0).to_i8()}
+                tangent[3]=if mesh_value(tangents,c,v,3)<0.0 {-127i8} else {127i8}
+            }
+            let corner=RawCorner{
+                point:points[v],normal:[mesh_bits(normal.x),mesh_bits(normal.y),mesh_bits(normal.z)],group,
+                color,uv:[coord[0].to_bits(),coord[1].to_bits()],tangent,joints:row.joints,weights:row.weights
+            }
+            if seen[s].get_cloned(corner) is .Some(index) {tri[i]=index;continue}
+            tri[i]=pieces[at].positions.len().to_u32()
+            seen[s].insert(corner,tri[i])
+            pieces[at].positions.push(positions[v])
+            pieces[at].normals.push(normal)
+            if colors.width>0 {pieces[at].colors.push(color)}
+            if uv.width>0 {pieces[at].uvs.push(coord)}
+            if tangents.width>0 && uv_name is .None {pieces[at].tangents.push(tangent)}
+            if !skin.is_empty() {pieces[at].joints.push(row.joints);pieces[at].weights.push(row.weights)}
+        }
+        pieces[at].triangles.push(tri)
+    }
+}
+
+priv fn parse_mesh_set_from_args(args:std.json.Value,mut notices:Vec<str>)->(MeshSet,Vec<str>) fails {pe_plugin.PluginError} {
+    let source=mesh_materials(args)?
+    let uv=text_arg(args,"uv")
+    let bones=if args.get_view("joints") is .Some(.List{items}) {items.len()} else {0u64}
+    let pieces=Vec.new<MeshPiece>()
+    let rig=world.Rig.none()
+    match (args.get_view("mesh"),args.get_view("pieces")) {
+        (.Some(v),.None)=>{
+            mesh_piece("mesh",v,uv,0,bones,source,mut pieces,mut notices)?
+            rig.nodes.push(world.RigNode{name:"mesh",parent:.None,rest:world.BoneTrs.identity(),matrix:.None})
+        }
+        (.None,.Some(.List{items}))=>{
+            for i in 0..items.len() {
+                let name=text_arg(items[i],"name") ?? "piece_${i+1}"
+                let .Some(v)=items[i].get_view("mesh") else {fail mesh_bad("pieces[$i] needs a mesh.")}
+                mesh_piece(name,v,uv,i,bones,source,mut pieces,mut notices)?
+                rig.nodes.push(world.RigNode{name,parent:.None,rest:world.BoneTrs.identity(),matrix:.None})
+            }
+        }
+        _=>fail pe_plugin.refused("mesh_required","Give either mesh or pieces.","{\"fix\":\"mesh: {positions: [0,0,0, 1,0,0, 0,1,0], triangles: [0,1,2]}\"}")
+    }
+    if bones>0 && args.get_view("joints") is .Some(.List{items}) {
+        let base=rig.nodes.len()
+        let joints=Vec.with_capacity<u64>(bones)
+        let inverse=Vec.with_capacity<pe_math.Mat4>(bones)
+        let heads=Vec.with_capacity<DVec3>(bones)
+        for i in 0..bones {
+            let joint=items[i]
+            let name=text_arg(joint,"name") ?? "joint_$i"
+            let head=mesh_numbers(joint,"head",3)?
+            if head.len()!=3 {fail mesh_bad("joints[$i].head needs [x,y,z] in metres.")}
+            let p=DVec3.new(head[0],head[1],head[2])
+            let local=p
+            let parent:Option<u64> = .None
+            if joint.get_view("parent") is .Some(which) && !(which is .Null) {
+                let up:Option<u64> = if which is .Str{value} {
+                    for k in 0..i {if rig.nodes[base+k].name==value {break .Some(k)}} else {.None}
+                } else {level_integer(which)}
+                if up is .Some(index) && index<i {
+                    local=p-heads[index]
+                    parent=.Some(base+index)
+                } else {fail pe_plugin.refused("unknown_joint","joints[$i].parent must name a joint before it.","{}")}
+            }
+            let rest=world.BoneTrs.identity()
+            rest.translation=body_row(local)
+            rig.nodes.push(world.RigNode{name,parent,rest,matrix:.None})
+            joints.push(base+i)
+            inverse.push(pe_math.Mat4.from_translation(pe_math.Vec3.from_array(body_row(-p))))
+            heads.push(p)
+        }
+        rig.skins.push(world.RigSkin{joints:move joints,inverse:move inverse})
+    }
+    let names=[m.name.clone() for m in source.materials]
+    for p in pieces {while names.len()<=p.material_index.to_u64() {names.push("material_${names.len()}")}}
+    (MeshSet{pieces:move pieces,rig:move rig,keys:[],maps:[]},move names)
+}

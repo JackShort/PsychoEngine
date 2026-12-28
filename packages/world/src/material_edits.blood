@@ -1,0 +1,164 @@
+/// Tick-owned material edits. Named programmable materials and the legacy
+/// screen-graph vec4 controls are distinct namespaces. Edits persist until
+/// explicitly cleared, and displays can sample either side of a tick.
+namespace world
+
+@derive(Copy)
+struct MaterialConstraint {
+    kind: MaterialKind
+    min: Option<f32>
+    max: Option<f32>
+}
+
+/// Keep only what the simulation needs. Instances refer to their parent's
+/// layout, and shader code stays with the renderer's library.
+pub struct MaterialSchema {
+    layout: str = ""
+    ids: pe_codec.SortedMap<u32> = pe_codec.SortedMap.new<u32>()
+    masters: Vec<pe_codec.SortedMap<MaterialConstraint>> = []
+    surfaces: pe_codec.SortedMap<bool> = pe_codec.SortedMap.new<bool>()
+}
+
+fn MaterialSchema.of(l: MaterialLibrary, assets: pe_codec.SortedMap<Asset>) -> MaterialSchema {
+    let s = MaterialSchema { layout: l.simulation_layout() }
+    if l.masters.is_empty() { return move s }
+    for i in 0u64..l.masters.len() {
+        let _ = s.ids.insert(l.masters.keys_view()[i].clone(), i.to_u32())
+        let params = pe_codec.SortedMap.new<MaterialConstraint>()
+        let master: view MasterMaterial = l.masters.val(i)
+        for j in 0u64..master.params.len() {
+            let p: view MaterialParam = master.params.val(j)
+            let _ = params.insert(master.params.keys_view()[j].clone(), MaterialConstraint { kind: p.kind, min: p.min, max: p.max })
+        }
+        s.masters.push(move params)
+    }
+    for i in 0u64..l.instances.len() {
+        if l.master_place(l.instances.val(i).parent) is .Some(index) {
+            let _ = s.ids.insert(l.instances.keys_view()[i].clone(), index.to_u32())
+        }
+    }
+    for i in 0u64..assets.len() {
+        if assets.val(i).format == "surface" { let _ = s.surfaces.insert(assets.keys_view()[i].clone(), true) }
+    }
+    move s
+}
+
+fn MaterialSchema.copied(s: MaterialSchema) -> MaterialSchema {
+    let out = MaterialSchema { layout: s.layout.clone() }
+    for i in 0u64..s.ids.len() { let _ = out.ids.insert(s.ids.keys_view()[i].clone(), s.ids.val(i).to_owned()) }
+    for master in s.masters {
+        let params = pe_codec.SortedMap.new<MaterialConstraint>()
+        for j in 0u64..master.len() { let _ = params.insert(master.keys_view()[j].clone(), master.val(j).to_owned()) }
+        out.masters.push(move params)
+    }
+    for id in s.surfaces.keys_view() { let _ = out.surfaces.insert(id.clone(), true) }
+    move out
+}
+
+pub fn copy_material_values(values: pe_codec.SortedMap<MaterialValue>) -> pe_codec.SortedMap<MaterialValue> {
+    let out = pe_codec.SortedMap.new<MaterialValue>()
+    for i in 0u64..values.len() { let _ = out.insert(values.keys_view()[i].clone(), values.val(i).canonical()) }
+    move out
+}
+
+pub fn copy_named_materials(values: pe_codec.SortedMap<pe_codec.SortedMap<MaterialValue>>) -> pe_codec.SortedMap<pe_codec.SortedMap<MaterialValue>> {
+    let out = pe_codec.SortedMap.new<pe_codec.SortedMap<MaterialValue>>()
+    for i in 0u64..values.len() { let _ = out.insert(values.keys_view()[i].clone(), copy_material_values(values.val(i))) }
+    move out
+}
+
+fn copy_actor_slots(values: pe_codec.SortedMap<ActorMaterialSlots>) -> pe_codec.SortedMap<ActorMaterialSlots> {
+    let out = pe_codec.SortedMap.new<ActorMaterialSlots>()
+    for i in 0u64..values.len() { let _ = out.insert(values.keys_view()[i].clone(), values.val(i).clone_slots()) }
+    move out
+}
+
+fn ArcadeRuntime.begin_material_tick(mut rt: ArcadeRuntime) {
+    if !rt.graph_parameters.is_empty() {
+        rt.graph_parameters[0u64].materials.begin_tick()
+        rt.graph_parameters[0u64].passes.begin_tick()
+    }
+    rt.previous_named_materials = copy_named_materials(rt.named_materials)
+    rt.previous_actor_materials = copy_actor_slots(rt.actor_materials)
+}
+
+/// Slots are untyped. A named master or instance is checked against its
+/// declared parameters, including surface references and numeric bounds.
+fn edit_material_values(
+    mut values: pe_codec.SortedMap<MaterialValue>, object: std.json.Value,
+    prefix: str, schema: MaterialSchema, master: Option<u32>,
+) -> Result<(), str> {
+    let .Object { keys, values: entries } = object else { return .Err("${prefix}: expected parameter values") }
+    for i in 0u64..keys.len() {
+        let name = keys[i]
+        let path = "${prefix}.${name}"
+        if !valid_wgsl_name(name) { return .Err("${path}: invalid parameter name") }
+        let spec: Option<MaterialConstraint> = .None
+        if master is .Some(at) {
+            let .Some(c) = schema.masters[at.to_u64()].get_view(name) else { return .Err("${path}: unknown parameter") }
+            spec = .Some(c.to_owned())
+        }
+        if entries[i] is .Null { let _ = values.remove(name); continue }
+        let .Some(v) = material_value(entries[i]) else { return .Err("${path}: expected a number, vector or text") }
+        if spec is .Some(c) {
+            if (try v.check_as(c.kind, c.min, c.max)) is .Err(e) { return .Err("${path}: ${e.message()}") }
+            if c.kind == .Surface && v is .Text(id) && id.len > 0u64 && !schema.surfaces.contains(id) {
+                return .Err("${path}: unknown surface asset ${id}")
+            }
+        } else if (try v.check_untyped()) is .Err(e) { return .Err("${path}: ${e.message()}") }
+        let _ = values.insert(name.clone(), v.canonical())
+        if values.len() > MAX_MATERIAL_PARAMS { return .Err("${prefix}: at most ${MAX_MATERIAL_PARAMS} parameters") }
+    }
+    .Ok(())
+}
+
+pub fn ArcadeRuntime.edit_named_materials(mut rt: ArcadeRuntime, text: str) -> Result<(), str> {
+    let v = std.json.Value.parse(text) catch { _ => return .Err("invalid materialParams JSON") }
+    let .Object { keys, values } = v else { return .Err("materialParams must be an object") }
+    let next = copy_named_materials(rt.named_materials)
+    for i in 0u64..keys.len() {
+        let id = keys[i]
+        let path = "materialParams.${id}"
+        if !valid_material_id(id) { return .Err("${path}: invalid material ID") }
+        let index = rt.material_schema.ids.index_of(id)
+        if !rt.material_schema.ids.is_empty() && index is .None { return .Err("${path}: unknown material or materialInstance") }
+        let master: Option<u32> = match index { .Some(at) => .Some(rt.material_schema.ids.val(at).to_owned()), .None => .None }
+        let edits = match next.remove(id) { .Some(old) => move old, .None => pe_codec.SortedMap.new<MaterialValue>() }
+        edit_material_values(mut edits, values[i], path, rt.material_schema, master)?
+        if !edits.is_empty() { let _ = next.insert(id.clone(), move edits) }
+    }
+    if next.len() > MAX_MATERIAL_ROWS { return .Err("materialParams: at most ${MAX_MATERIAL_ROWS} material entries") }
+    rt.named_materials = move next
+    .Ok(())
+}
+
+test "material edits: instance values persist across ticks and invalid changes are atomic" {
+    let masters = pe_codec.SortedMap.new<str>()
+    let instances = pe_codec.SortedMap.new<str>()
+    let _ = masters.insert("wave", "{\"params\":{\"height\":{\"kind\":\"scalar\",\"default\":0.4,\"min\":0,\"max\":1},\"wind\":{\"kind\":\"vec2\",\"default\":[0,0]}}}")
+    let _ = instances.insert("silk", "{\"parent\":\"wave\"}")
+    let issues: Vec<Issue> = []
+    let library = MaterialLibrary.from_texts(pe_codec.SortedMap.new<str>(), masters, instances, mut issues)
+    assert issues.is_empty()
+    let rt = ArcadeRuntime.empty()
+    rt.material_schema = MaterialSchema.of(library, pe_codec.SortedMap.new<Asset>())
+    rt.begin_material_tick()
+    assert rt.edit_named_materials("{\"silk\":{\"height\":0.2,\"wind\":[1,2]}}") is .Ok(_)
+    rt.begin_material_tick()
+    assert rt.edit_named_materials("{\"silk\":{\"height\":0.8}}") is .Ok(_)
+    let mid = rt.clone_runtime()
+    assert rt.edit_named_materials("{\"silk\":{\"height\":0.3,\"missing\":1}}") is .Err(_)
+    assert rt.edit_named_materials("{\"silk\":{\"wind\":3}}") is .Err(_)
+    assert rt.edit_named_materials("{\"silk\":{\"height\":2}}") is .Err(_)
+    assert rt.edit_named_materials("{\"elsewhere\":{\"height\":0.6}}") is .Err(_)
+    assert rt.named_materials.val(0u64).len() == 2u64
+    assert rt.named_materials.val(0u64).val(0u64).canonical() == MaterialValue.Scalar(0.8f32)
+    rt.begin_material_tick()
+    assert rt.edit_named_materials("{\"silk\":{\"height\":null}}") is .Ok(_)
+    assert rt.named_materials.val(0u64).len() == 1u64
+    assert rt.named_materials.val(0u64).val(0u64).canonical() == MaterialValue.Vec2([1.0f32, 2.0f32])
+    assert mid.named_materials.val(0u64).val(0u64).canonical() == MaterialValue.Scalar(0.8f32)
+    assert mid.previous_named_materials.val(0u64).val(0u64).canonical() == MaterialValue.Scalar(0.2f32)
+    assert rt.edit_named_materials("{\"silk\":{\"wind\":null}}") is .Ok(_)
+    assert rt.named_materials.is_empty()
+}

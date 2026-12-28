@@ -1,0 +1,281 @@
+/// Development audio is a tap on the game's own output graph. Auditions use
+/// immutable revision data and never write back to the project.
+namespace engine
+
+pub const LIVE_AUDIO_FRAMES: u64 = 28800000u64
+priv const AUDITION_BYTES: u64 = 134217728u64
+
+priv fn audio_request_error(why: str) -> EngineFault { EngineFault.new("invalid_request",why) }
+
+priv fn live_bus(name: str) -> bool {
+    name == "music" || name == "ambient" || name == "effects" || name == "dialogue" || name == "ui"
+}
+
+pub fn live_audio_buses(a: std.json.Value) -> Result<Vec<str>, EngineFault> {
+    let buses = Vec.new<str>()
+    let .Some(raw) = a.get_view("buses") else {
+        buses.push("master")
+        return .Ok(move buses)
+    }
+    let message = "select master or 1–5 separate buses"
+    let .List { items } = raw else { return .Err(audio_request_error(message)) }
+    if items.len() < 1u64 || items.len() > 5u64 { return .Err(audio_request_error(message)) }
+    for i in 0u64..items.len() {
+        let .Str { value: name } = items[i] else { return .Err(audio_request_error(message)) }
+        if (name != "master" && !live_bus(name)) || buses.contains(name) {
+            return .Err(audio_request_error("invalid or duplicate audio bus ${name}"))
+        }
+        if name == "master" && items.len() != 1u64 { return .Err(audio_request_error("master already includes all buses")) }
+        buses.push(name.clone())
+    }
+    .Ok(move buses)
+}
+
+priv fn audio_event_range(row: std.json.Value, key: str, min: f64, max: f64) -> Result<(), EngineFault> {
+    if row.get_view(key) is .Some(v) {
+        let .Some(n) = v.as_f64() else { return .Err(audio_request_error("invalid event ${key}")) }
+        if !(n >= min && n <= max) { return .Err(audio_request_error("invalid event ${key}")) }
+    }
+    .Ok(())
+}
+
+pub fn live_audio_events(args: std.json.Value, frames: u64) -> Result<std.json.Value, EngineFault> {
+    let .Some(events) = args.get_view("events") else { return .Ok(list_value(Vec.new<std.json.Value>())) }
+    let .List { items } = events else { return .Err(audio_request_error("events must be an array")) }
+    if items.len() > 1024u64 { return .Err(audio_request_error("at most 1024 scheduled events")) }
+    let last = 0u64
+    for i in 0u64..items.len() {
+        let row = items[i]
+        let .Object { keys, .. } = row else { return .Err(audio_request_error("each event must be an object")) }
+        let count = 0u64
+        let cue = row.get_view("cue") is .Some(_)
+        for j in 0u64..keys.len() {
+            let k = keys[j]
+            match k {
+                "offset" | "gain" | "bus" | "pitch" | "instance" | "at" | "range" | "priority" | "value" | "repeat" => {}
+                "cue" | "parameter" | "stop" => count += 1u64
+                _ => return .Err(audio_request_error("unknown audition event field ${k}"))
+            }
+        }
+        let offset = j_opt_u64(row, "offset", 0u64)?
+        if offset < last || offset >= frames { return .Err(audio_request_error("events need ordered offsets within the sample interval")) }
+        last = offset
+        if count != 1u64 { return .Err(audio_request_error("each event needs exactly one cue, parameter or stop")) }
+        for k in ["cue", "parameter", "instance", "stop"] {
+            if row.get_view(k) is .Some(_) { let _ = check_id(j_req_str(row,k)?)? }
+        }
+        if !cue {
+            for j in 0u64..keys.len() {
+                let k = keys[j]
+                if k != "offset" && k != "parameter" && k != "value" && k != "stop" {
+                    return .Err(audio_request_error("unexpected control fields"))
+                }
+            }
+        }
+        if (row.get_view("parameter") is .Some(_)) != (row.get_view("value") is .Some(_)) {
+            return .Err(audio_request_error("a parameter needs a numeric value"))
+        }
+        if row.get_view("bus") is .Some(_) && !live_bus(j_req_str(row,"bus")?) {
+            return .Err(audio_request_error("invalid event bus"))
+        }
+        let repeat = j_opt_u64(row,"repeat",1u64)?
+        if j_opt_u64(row,"priority",1u64)? > 5u64 || repeat < 1u64 || repeat > 8u64 {
+            return .Err(audio_request_error("priority 0–5 and repeat 1–8"))
+        }
+        audio_event_range(row,"gain",0.0,3.0)?
+        audio_event_range(row,"pitch",0.22,4.0)?
+        audio_event_range(row,"range",0.1,10000.0)?
+        audio_event_range(row,"value",-1e8,1e8)?
+        if row.get_view("at") is .Some(at) {
+            let error = "invalid event coordinates"
+            let .List { items: coords } = at else { return .Err(audio_request_error(error)) }
+            if coords.len() != 3u64 { return .Err(audio_request_error(error)) }
+            for c in 0u64..3u64 {
+                let .Some(v) = coords[c].as_f64() else { return .Err(audio_request_error(error)) }
+                if !std.f32.is_finite(v.to_f32()) { return .Err(audio_request_error(error)) }
+            }
+        }
+    }
+    .Ok(events.to_owned())
+}
+
+pub fn live_sample_range(raw: std.json.Value) -> Result<u64, EngineFault> {
+    let why = "expected half-open [first, end) in output samples"
+    let .List { items } = raw else { return .Err(audio_request_error(why)) }
+    if items.len() != 2u64 { return .Err(audio_request_error(why)) }
+    let .Some(start) = items[0u64].as_u64() else { return .Err(audio_request_error(why)) }
+    let .Some(end) = items[1u64].as_u64() else { return .Err(audio_request_error(why)) }
+    if end <= start || end >= 9007199254740992u64 || end-start > LIVE_AUDIO_FRAMES { return .Err(audio_request_error(why)) }
+    .Ok(end-start)
+}
+
+pub fn live_audio_capture_request(args: std.json.Value, mut q: std.json.Value) -> Result<(), EngineFault> {
+    let n = if args.get_view("range") is .Some(range) {
+        if args.get_view("frames") is .Some(_) || args.get_view("leadSamples") is .Some(_) {
+            return .Err(audio_request_error("choose range or frames with optional leadSamples"))
+        }
+        set_member(mut q,"range",range.to_owned())
+        live_sample_range(range)?
+    } else {
+        let lead = j_opt_u64(args,"leadSamples",4096u64)?
+        if lead > 2880000u64 { return .Err(audio_request_error("leadSamples exceeds 2880000")) }
+        set_member(mut q,"leadSamples",std.json.Value.from_u64(lead))
+        j_opt_u64(args,"frames",48000u64)?
+    }
+    if n == 0u64 || n > LIVE_AUDIO_FRAMES { return .Err(audio_request_error("request 1–${LIVE_AUDIO_FRAMES} audio frames")) }
+    let buses = live_audio_buses(args)?
+    set_member(mut q,"frames",std.json.Value.from_u64(n))
+    set_member(mut q,"buses",texts_value(buses.view_of()))
+    set_member(mut q,"events",live_audio_events(args,n)?)
+    .Ok(())
+}
+
+priv fn audition_graph(
+    root: str, current: Project, candidate: Project, bank: std.json.Value, args: std.json.Value, mut info: std.json.Value,
+) -> Result<Vec<u8>, EngineFault> needs { std.sys.Fs } {
+    let source = std.json.encode<std.json.Value>(bank)
+    let compiled = match sound.GraphBank.compile(source) {
+        .Ok(g) => move g
+        .Err(why) => return .Err(audio_request_error(why))
+    }
+    let files = compiled.sample_ids()
+    let bindings = value_below(args,["sampleBindings"])
+    if args.get_view("sampleBindings") is .Some(_) {
+        let why = "sampleBindings must map 1–512 logical file IDs to {asset, sha256}"
+        let .Object { keys, values } = bindings else { return .Err(audio_request_error(why)) }
+        if keys.len() == 0u64 || keys.len() > 512u64 { return .Err(audio_request_error(why)) }
+        for i in 0u64..keys.len() {
+            if !files.contains(keys[i]) { return .Err(audio_request_error("graph does not read sample ${keys[i]}")) }
+            let .Object { keys: fields, .. } = values[i] else { return .Err(audio_request_error("invalid sampleBindings")) }
+            if fields.len() != 2u64 || j_opt_str(values[i],"asset") is .None || j_opt_str(values[i],"sha256") is .None {
+                return .Err(audio_request_error("invalid sampleBindings"))
+            }
+        }
+    }
+    let data = Vec.new<u8>()
+    let rows = Vec.new<std.json.Value>()
+    let overrides = empty_object()
+    for i in 0u64..files.len() {
+        let file = files[i]
+        if bindings.get_view(file) is .Some(binding) {
+            let id = check_id(j_req_str(binding,"asset")?)?
+            let .Some(replacement) = candidate.assets.get_view(id) else {
+                return .Err(audio_request_error("missing WAV asset ${id} for sample ${file}"))
+            }
+            if replacement.format != "wav" { return .Err(audio_request_error("sample ${file} needs a WAV")) }
+            if replacement.bytes > AUDITION_BYTES-data.len() { return .Err(audio_request_error("audition exceeds 128 MiB")) }
+            let bytes = read_verified_project_asset(root,id,replacement)?
+            if bytes.len() > AUDITION_BYTES-data.len() { return .Err(audio_request_error("audition exceeds 128 MiB")) }
+            let hash = pe_codec.sha256(bytes.view_of())
+            if hash != j_req_str(binding,"sha256")? { return .Err(audio_request_error("sample ${file} checksum mismatch")) }
+            if compiled.bind_sample(file,bytes.view_of()) is .Err(why) { return .Err(audio_request_error(why)) }
+            let row = std.json.object()
+            row.push("file",text_value(file))
+            row.push("asset",text_value(id))
+            row.push("sha256",text_value(hash))
+            row.push("bytes",std.json.Value.from_u64(bytes.len()))
+            let item = row.finish()
+            set_member(mut overrides,file.clone(),item.clone())
+            rows.push(move item)
+            data.push_bytes(bytes.view_of())
+        } else {
+            let .Some(old) = current.assets.get_view(file) else {
+                return .Err(audio_request_error("sample ${file} is absent from live build, supply sampleBindings"))
+            }
+            if !(candidate.assets.get_view(file) is .Some(next) && next.digest == old.digest) {
+                return .Err(audio_request_error("sample ${file} differs from live build, supply sampleBindings"))
+            }
+            if old.format != "wav" { return .Err(audio_request_error("sample ${file} needs a WAV")) }
+            let bytes = read_verified_project_asset(root,file,old)?
+            if compiled.bind_sample(file,bytes.view_of()) is .Err(why) { return .Err(audio_request_error(why)) }
+        }
+    }
+    if !files.is_empty() { set_member(mut info,"samples",value_below(parse_json_obj(compiled.inspect_json())?,["samples"])) }
+    if rows.is_empty() { return .Ok(std.bytes.of_str(source)) }
+    set_member(mut info,"sampleBindings",move overrides)
+    let spec = std.json.object()
+    spec.push("version",std.json.Value.from_u64(1u64))
+    spec.push("bank",bank)
+    spec.push("files",list_value(move rows))
+    let header = std.json.encode<std.json.Value>(spec.finish())
+    let size = 4u64+header.len()+data.len()
+    if size > AUDITION_BYTES { return .Err(audio_request_error("audition exceeds 128 MiB")) }
+    let out = Vec.with_capacity<u8>(size)
+    clip_push_u32_le(mut out,header.len().to_u32())
+    out.push_bytes(header)
+    out.push_bytes(data.view_of())
+    .Ok(move out)
+}
+
+pub fn live_audition_candidate(
+    svc: EngineService, root: str, live: str, args: std.json.Value, preview: str,
+) -> Result<(std.json.Value,Vec<u8>), EngineFault> needs { std.sys.Fs } {
+    let cue = check_id(j_req_str(args,"cue")?)?
+    for k in ["asset","graph","revision","sha256"] {
+        if args.get_view(k) is .Some(_) { let _ = j_req_str(args,k)? }
+    }
+    let revision = j_opt_str(args,"revision") ?? live.clone()
+    let p = svc.store.read_revision(revision)?
+    let config = svc_effective_audio(p)?
+    let fallback = value_below(config,["cues",cue.clone()])
+    let asset = j_opt_str(args,"asset")
+    let graph = j_opt_str(args,"graph")
+    if asset is .Some(_) && graph is .Some(_) { return .Err(audio_request_error("choose a WAV asset or a graph")) }
+    let wav = if asset is .None && graph is .None { j_opt_str(fallback,"file") } else { move asset }
+    let info = empty_object()
+    set_member(mut info,"revision",text_value(revision))
+    set_member(mut info,"cue",text_value(cue))
+    set_member(mut info,"preview",text_value(preview))
+    let data = if wav is .Some(file) {
+        if args.get_view("sampleBindings") is .Some(_) { return .Err(audio_request_error("sampleBindings requires a graph preview")) }
+        let id = check_id(file)?
+        let .Some(record) = p.assets.get_view(id) else { return .Err(audio_request_error("missing preview asset in revision")) }
+        if record.format != "wav" { return .Err(audio_request_error("choose a WAV asset")) }
+        let bytes = read_verified_project_asset(root,id,record)?
+        let pcm = read_recording(bytes.view_of())?
+        let budget = pe_project.game_project_playable(p.files).project.budgets().assets
+        if pcm.frames > pcm.rate * budget.max_audio_seconds || bytes.len() > budget.max_audio_file_bytes
+            || pcm.frames*pcm.channels*4u64 > budget.max_audio_decoded_bytes {
+            return .Err(audio_request_error("WAV exceeds ${budget.max_audio_seconds} seconds, ${budget.max_audio_file_bytes/1048576u64} MiB encoded or ${budget.max_audio_decoded_bytes/1048576u64} MiB decoded"))
+        }
+        let desc = std.json.object()
+        desc.push("sampleRate",std.json.Value.from_u64(pcm.rate))
+        desc.push("frames",std.json.Value.from_u64(pcm.frames))
+        desc.push("channels",std.json.Value.from_u64(pcm.channels))
+        set_member(mut info,"kind",text_value("wav"))
+        set_member(mut info,"asset",text_value(id))
+        set_member(mut info,"digest",text_value(record.digest))
+        set_member(mut info,"pcm",desc.finish())
+        move bytes
+    } else {
+        let id = check_id(graph ?? (j_opt_str(fallback,"graph") ?? cue.clone()))?
+        let audio = match sound.linked_config(config) {
+            .Ok(linked) => move linked
+            .Err(why) => return .Err(audio_request_error(why))
+        }
+        let node = value_below(audio,["graphs",id.clone()])
+        if node is .Null { return .Err(audio_request_error("missing preview graph in revision")) }
+        if sound.GraphBank.compile(std.json.encode<std.json.Value>(audio)) is .Err(why) { return .Err(audio_request_error(why)) }
+        let graphs = std.json.object()
+        graphs.push(id.clone(),node)
+        let selected = std.json.object()
+        selected.push("graph",text_value(id))
+        let cues = std.json.object()
+        cues.push(cue.clone(),selected.finish())
+        let bank = std.json.object()
+        bank.push("graphs",graphs.finish())
+        bank.push("cues",cues.finish())
+        for k in ["parameters","voiceLimits"] {
+            if audio.get_view(k) is .Some(v) { bank.push(k.clone(),v.to_owned()) }
+        }
+        set_member(mut info,"kind",text_value("graph"))
+        set_member(mut info,"graph",text_value(id))
+        audition_graph(root,svc.store.read_revision(live)?,p,bank.finish(),args,mut info)?
+    }
+    if data.len() > AUDITION_BYTES { return .Err(audio_request_error("audition exceeds 128 MiB")) }
+    let hash = pe_codec.sha256(data.view_of())
+    if j_opt_str(args,"sha256") is .Some(pin) && pin != hash { return .Err(audio_request_error("preview checksum mismatch")) }
+    set_member(mut info,"sha256",text_value(hash))
+    set_member(mut info,"bytes",std.json.Value.from_u64(data.len()))
+    .Ok((move info,move data))
+}

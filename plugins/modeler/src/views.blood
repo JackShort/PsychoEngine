@@ -1,0 +1,357 @@
+/// What the artist asked the modeler to draw. All sizes are for individual tiles.
+namespace pe_modeler
+
+pub struct PreviewShot {
+    pub view: str
+    pub label: str
+    pub azimuth_deg: f64
+    pub elevation_deg: f64
+    pub custom_eye: Option<DVec3> = .None
+    pub custom_target: Option<DVec3> = .None
+    pub fov_deg: f64 = 35.0
+    pub roll_deg: f64 = 0.0
+    pub focus_point: Option<DVec3> = .None
+    pub focus_size: Option<f64> = .None
+    pub focus_normal: Option<DVec3> = .None
+    pub focus_named: Vec<str> = []
+    pub exact_width: bool = false
+    pub pose: Map<str, f64>
+    pub bones: Map<str, kernel.Quat>
+    pub clip: Option<(str, f64)> = .None
+    pub section: Option<(DVec3, DVec3)> = .None
+    pub wireframe: bool = false
+    pub pass: str = "beauty"
+    pub aspect: Option<f64> = .None
+    pub size: Option<[u32; 2]> = .None
+}
+
+pub fn PreviewShot.named(view: str) -> PreviewShot {
+    let (az,el): (f64,f64) = match view {
+        "front" => (0.0,0.0)
+        "back" => (180.0,0.0)
+        "right" => (90.0,0.0)
+        "left" => (270.0,0.0)
+        "top" => (0.0,90.0)
+        "bottom" => (0.0,-90.0)
+        _ => (38.0,24.0)
+    }
+    PreviewShot {
+        view: view.clone(), label: view.clone(), azimuth_deg: az, elevation_deg: el
+        pose: Map.new<str,f64>(), bones: Map.new<str,kernel.Quat>()
+    }
+}
+
+pub fn PreviewShot.moved(s: PreviewShot, model: kernel.Model) -> Option<kernel.Model> fails { pe_plugin.PluginError } {
+    if s.clip is .Some((name,time)) {
+        let at = kernel.skin.moment(model, name, time) catch { e => fail explained(e) }
+        return if s.bones.is_empty() { .Some(move at) } else { .Some(kernel.skin.pose(at,s.bones)) }
+    }
+    if s.bones.is_empty() { .None } else { .Some(kernel.skin.pose(model,s.bones)) }
+}
+
+priv const NAMED_VIEWS: [str;7] = ["hero","front","back","left","right","top","bottom"]
+priv const VIEW_FIELDS: [str;17] = [
+    "view","azimuth","elevation","eye","target","fov","roll","aspect","size","focus","pose","clip","time","section","wireframe","label","camera"
+]
+
+pub fn is_listed(list: [str], value: str) -> bool {
+    for x in list { if x == value { return true } }
+    false
+}
+
+priv fn bad_view(field: str, want: str) -> pe_plugin.PluginError {
+    explained(kernel.Fault.new("bad_view","`$field` in a view is not usable.").with_fix(want))
+}
+priv fn triple(v: std.json.Value) -> Option<DVec3> {
+    let .Ok(xyz) = try std.json.decode<[f64; 3]>(v.encode()) else { return .None }
+    let p = DVec3.from_array(xyz)
+    if kernel.is_finite(p) { .Some(p) } else { .None }
+}
+
+priv fn view_number(v: std.json.Value, key: str, fallback: f64) -> f64 fails { pe_plugin.PluginError } {
+    let .Some(arg) = v.get_view(key) else { return fallback }
+    if arg is .Number { value } {
+        if (try std.num.parse_f64(value.text)) is .Ok(n) && std.f64.is_finite(n) { return n }
+    }
+    fail bad_view(key,"a finite number")
+}
+
+pub fn parse_section_plane(v: std.json.Value) -> (DVec3, DVec3) fails { pe_plugin.PluginError } {
+    let want = "Give {axis: \"x\", at: 0} or {point: [0,0,0], normal: [1,0,0]}."
+    if v.get_view("axis") is .Some(.Str { value }) {
+        let n = match value {
+            "x" => DVec3.X, "y" => DVec3.Y, "z" => DVec3.Z
+            _ => fail bad_view("section",want)
+        }
+        return (n * view_number(v,"at",0.0)?,n)
+    }
+    let pt: Option<DVec3> = if v.get_view("point") is .Some(p) { triple(p) } else { .Some(DVec3.ZERO) }
+    if pt is .Some(at) && v.get_view("normal") is .Some(n) && triple(n) is .Some(nn) && kernel.max_element(kernel.abs3(nn)) > 1.0e-9 {
+        return (at, kernel.unit_or_zero(nn))
+    }
+    fail bad_view("section",want)
+}
+
+pub fn facing_view(n: DVec3) -> str {
+    let a = kernel.abs3(n)
+    if a.x >= a.y && a.x >= a.z { if n.x > 0.0 { "right" } else { "left" } }
+    else if a.y >= a.z { if n.y > 0.0 { "top" } else { "bottom" } }
+    else if n.z > 0.0 { "back" } else { "front" }
+}
+
+pub fn preview_pose(model: kernel.Model, v: std.json.Value) -> (Map<str,f64>, Map<str,kernel.Quat>, str) fails { pe_plugin.PluginError } {
+    let .Object { keys, values } = v else {
+        fail explained(kernel.Fault.new("bad_pose","A pose maps part names to joint values.").with_fix("{\"door\":90}"))
+    }
+    let pose = Map.new<str,f64>()
+    let bone_values = Map.new<str,std.json.Value>()
+    let known = [p.name.clone() for p in model.parts if p.joint is .Some(_) && kernel.motion.follows(p) is .None]
+    let bones: Vec<str> = []
+    if model.skeleton is .Some(s) {
+        for b in s.bones { bones.push(b.name.clone()); known.push(b.name.clone()) }
+    }
+    let labels: Vec<str> = []
+    for i in 0..keys.len() {
+        let name = keys[i]
+        if model.find(name) is .Some(pi) {
+            let p = model.parts[pi]
+            if p.reach is .Some(r) {
+                let fix = if p.parent is .Some(up) { "Pose the joints between `${model.parts[up].name}` and `${model.parts[r.to].name}`." } else { "Pose the joints of its two ends." }
+                fail explained(kernel.Fault.new("bad_pose","`$name` reaches between two parts and has no value of its own. It follows them.").with_fix(fix))
+            }
+            if p.joint is .Some(j) {
+                let .Some(value) = values[i].as_f64() else {
+                    fail explained(kernel.Fault.new("bad_pose","The value for `$name` is not a number.").with_fix("{\"door\":90}"))
+                }
+                let x = if is_turning(j.kind) { kernel.radians(value) } else { value }
+                if j.follows is .Some(_) {
+                    let head = model.parts[kernel.motion.head(model.parts,pi)].name
+                    let fix = if kernel.motion.back(model.parts,pi,x) is .Some((leader,where_at)) {
+                        let turn = if model.parts[leader].joint is .Some(link) { is_turning(link.kind) } else { false }
+                        "{\"$head\": ${metres(if turn { kernel.degrees(where_at) } else { where_at })}}"
+                    } else { "Pose `$head`." }
+                    fail explained(kernel.Fault.new("bad_pose","The joint of `$name` follows `$head` and has no value of its own.").with_fix(fix))
+                }
+                pose.insert(name.clone(),x)
+                labels.push("$name ${metres(value)}")
+                continue
+            }
+        }
+        if !bones.contains(name) { fail explained(unknown("joint",name,known)) }
+        bone_values.insert(name.clone(),values[i].clone())
+        let label = match values[i] {
+            .List { items } => std.text.join([metres(items[j].as_f64() ?? 0.0) for j in 0..items.len()],"/")
+            .Object { keys: wanted, .. } => std.text.join([wanted[j].clone() for j in 0..wanted.len()]," ")
+            _ => values[i].encode()
+        }
+        labels.push("$name $label")
+    }
+    let turns = if model.skeleton is .Some(s) {
+        kernel.skin.solved_turns(s.bones, bone_values) catch { e => fail explained(e) }
+    } else { Map.new<str,kernel.Quat>() }
+    (move pose,move turns,std.text.join(labels,", "))
+}
+
+pub fn parse_pose_arg(model: kernel.Model, v: std.json.Value) -> Map<str,f64> fails { pe_plugin.PluginError } {
+    let (pose,_,_) = preview_pose(model,v)?
+    move pose
+}
+
+fn named_place(model: kernel.Model, world: [kernel.Affine], name: str, whole: f64) -> (DVec3,f64,Option<DVec3>) fails { pe_plugin.PluginError } {
+    let owner: Option<u64> = .None
+    let longest = 0u64
+    for i in 0..model.parts.len() {
+        let part = model.parts[i].name
+        if part.len() > longest && name.starts_with("${part}.") { longest = part.len(); owner = .Some(i) }
+    }
+    for scope in [owner,.None] {
+        let query = if scope is .Some(_) { name[(longest+1)..name.len()].clone() } else { name.clone() }
+        for i in 0..model.parts.len() {
+            if scope is .Some(only) && i != only { continue }
+            for socket in model.parts[i].sockets {
+                if socket.name == query {
+                    return (world[i].point(socket.frame.translation),whole*0.2,.Some(world[i].vector(socket.frame.matrix.y_axis)))
+                }
+            }
+        }
+        if model.find(query) is .Some(i) && (scope is .None || scope == .Some(i)) {
+            if kernel.Bounds.of([world[i].point(p) for p in model.parts[i].solid.points]) is .Some(b) {
+                return (b.center(),DVec3.length(b.size()),.None)
+            }
+        }
+        for i in 0..model.parts.len() {
+            if scope is .Some(only) && i != only { continue }
+            let s = model.parts[i].solid
+            let points: Vec<DVec3> = []
+            let normal = DVec3.ZERO
+            let area = 0.0
+            for t in 0..s.triangles.len() {
+                if !s.surfaces[s.owner[t].to_u64()].answers(query) { continue }
+                for p in s.corners(t) { points.push(world[i].point(p)) }
+                let cross = s.cross(t)
+                normal = normal+cross
+                area += DVec3.length(cross)
+            }
+            if kernel.Bounds.of(points) is .Some(b) {
+                let way: Option<DVec3> = if DVec3.length(normal) > area*0.5 { .Some(kernel.unit_or_zero(world[i].vector(normal))) } else { .None }
+                return (b.center(),DVec3.length(b.size()),way)
+            }
+        }
+        if owner is .None { break }
+    }
+    let known = [p.name.clone() for p in model.parts]
+    for p in model.parts {
+        for socket in p.sockets { known.push(socket.name.clone()) }
+        for surface in p.solid.surfaces { if !known.contains(surface.name) { known.push(surface.name.clone()) } }
+    }
+    fail explained(unknown("place",name,known))
+}
+
+priv fn apply_focus(model: kernel.Model, mut shot: PreviewShot, fv: std.json.Value) fails { pe_plugin.PluginError } {
+    if fv is .Object { keys, .. } {
+        if shot.custom_eye is .Some(_) { fail bad_view("focus","Give either a close-up or an explicit camera.") }
+        for i in 0..keys.len() { let k = keys[i]; if k != "at" && k != "size" { fail explained(unknown("focus_field",k,["at","size"])) } }
+        let whole = if model.bounds() is .Some(b) { kernel.max(0.001,kernel.max_element(b.size())) } else { 1.0 }
+        let .Some(av) = fv.get_view("at") else { fail bad_view("focus","Give a place or three coordinates in at.") }
+        let (point,own,normal): (DVec3,f64,Option<DVec3>) = if av is .Str { value } {
+            shot.label.push(", $value")
+            named_place(model,model.world(shot.pose),value,whole)?
+        } else {
+            let .Some(p) = triple(av) else { fail bad_view("focus","Give a place or three coordinates in at.") }
+            shot.label.push(", near ${metres(p.x)} ${metres(p.y)} ${metres(p.z)}")
+            (p,whole*0.2,.None)
+        }
+        let size = view_number(fv,"size",kernel.max(own*1.1,whole*0.02))?
+        shot.exact_width = fv.get_view("size") is .Some(_)
+        if shot.exact_width {
+            if size < 0.001 { fail pe_plugin.refused("closeup_size","A close-up shows at least 0.001 metres across.","{}") }
+            shot.label.push(", ${metres(size)} m wide")
+        }
+        shot.focus_size = .Some(size)
+        shot.focus_point = .Some(point)
+        shot.focus_normal = normal
+        return
+    }
+    let names: Vec<str> = if fv is .Str { value } { [value.clone()] } else {
+        std.json.decode<Vec<str>>(fv.encode()) catch { _ => fail bad_view("focus","Give one or more part names.") }
+    }
+    let known = [p.name.clone() for p in model.parts]
+    if model.skeleton is .Some(sk) { for b in sk.bones { known.push(b.name.clone()) } }
+    for n in names { if !known.contains(n) { fail explained(unknown("part",n,known)) } }
+    if !names.is_empty() { shot.label.push(", ${std.text.join(names,", ")}") }
+    shot.focus_named = move names
+}
+
+priv fn parse_shot(model: kernel.Model, v: std.json.Value) -> PreviewShot fails { pe_plugin.PluginError } {
+    if v is .Str { value } {
+        if !is_listed(NAMED_VIEWS,value) { fail explained(unknown("view",value,NAMED_VIEWS)) }
+        return PreviewShot.named(value)
+    }
+    let .Object { keys, .. } = v else { fail bad_view("view","Give a name such as front, or an object.") }
+    for i in 0..keys.len() { let k = keys[i]; if !is_listed(VIEW_FIELDS,k) { fail explained(unknown("view_field",k,VIEW_FIELDS)) } }
+    let view_name = text_arg(v,"view") ?? "hero"
+    let s = PreviewShot.named(view_name)
+    if v.get_view("aspect") is .Some(_) {
+        let ratio = view_number(v,"aspect",1.0)?
+        if ratio < 0.2 || ratio > 5.0 { fail bad_view("aspect","Width over height, 0.2 to 5.") }
+        s.aspect = .Some(ratio)
+    }
+    if v.get_view("size") is .Some(sz) {
+        let size = std.json.decode<[u32; 2]>(sz.encode()) catch { _ => fail bad_view("size","Give [width,height] in pixels.") }
+        for p in size { if p < 64 || p > 2048 { fail bad_view("size","Pictures are 64 to 2048 pixels on each side.") } }
+        s.size = .Some(size)
+        s.aspect = .Some(size[0].to_f64()/size[1].to_f64())
+    }
+    if v.get_view("eye") is .Some(_) || v.get_view("target") is .Some(_) || v.get_view("fov") is .Some(_) || v.get_view("roll") is .Some(_) || v.get_view("camera") is .Some(_) {
+        if v.get_view("view") is .Some(_) || v.get_view("azimuth") is .Some(_) || v.get_view("elevation") is .Some(_) { fail bad_view("eye","Leave out view, azimuth and elevation with an explicit camera.") }
+        let cam = if v.get_view("camera") is .Some(c) { c.to_owned() } else { v.clone() }
+        let .Some(e) = cam.get_view("eye") else { fail bad_view("eye","Give three coordinates.") }
+        let .Some(t) = cam.get_view("target") else { fail bad_view("target","Give three coordinates.") }
+        let .Some(eye) = triple(e) else { fail bad_view("eye","Give three coordinates.") }
+        let .Some(target) = triple(t) else { fail bad_view("target","Give three coordinates.") }
+        if kernel.max_element(kernel.abs3(eye)) >= 1.0e5 || kernel.max_element(kernel.abs3(target)) >= 1.0e5 || kernel.distance(eye,target) < 1.0e-4 { fail bad_view("target","A place in front of the eye.") }
+        s.view = "camera"; s.custom_eye = .Some(eye); s.custom_target = .Some(target)
+        s.fov_deg = view_number(cam,"fov",35.0)?
+        s.roll_deg = view_number(cam,"roll",0.0)?
+        if s.fov_deg < 5.0 || s.fov_deg > 155.0 { fail bad_view("fov","5 to 155 degrees.") }
+        if std.f64.abs(s.roll_deg) > 360.0 { fail bad_view("roll","From -360 to 360 degrees.") }
+        s.label = "camera, ${metres(kernel.round(s.fov_deg*10.0)/10.0)}°"
+    } else if v.get_view("azimuth") is .Some(_) || v.get_view("elevation") is .Some(_) {
+        s.view = "orbit"
+        s.azimuth_deg = view_number(v,"azimuth",0.0)?
+        s.elevation_deg = view_number(v,"elevation",15.0)?
+        s.label = "${metres(s.azimuth_deg)}° / ${metres(s.elevation_deg)}°"
+    } else if !is_listed(NAMED_VIEWS,view_name) { fail explained(unknown("view",view_name,NAMED_VIEWS)) }
+    if v.get_view("pose") is .Some(pv) {
+        let (joints,bones,label) = preview_pose(model,pv)?
+        s.pose = move joints; s.bones = move bones
+        s.label.push(", $label")
+    }
+    if text_arg(v,"clip") is .Some(clip) {
+        let time = view_number(v,"time",0.0)?
+        s.clip = .Some((clip.clone(),time))
+        s.label.push(", $clip ${metres(time)} s")
+    }
+    if v.get_view("focus") is .Some(fv) {
+        if s.moved(model)? is .Some(m) { apply_focus(m,mut s,fv)? } else { apply_focus(model,mut s,fv)? }
+    }
+    if v.get_view("section") is .Some(sv) { s.section = .Some(parse_section_plane(sv)?); s.label.push(", section") }
+    s.wireframe = bool_arg(v,"wireframe",false)
+    if text_arg(v,"label") is .Some(label) { s.label = clipped_label(label,60) }
+    s
+}
+
+pub fn parse_preview_shots(model: kernel.Model, args: std.json.Value, defaults: [str]) -> Vec<PreviewShot> fails { pe_plugin.PluginError } {
+    let shots: Vec<PreviewShot> = []
+    if args.get_view("views") is .Some(.List { items }) {
+        for i in 0..items.len() { let it = items[i]; shots.push(parse_shot(model,it)?) }
+    } else if args.get_view("poses") is .None {
+        for d in defaults { shots.push(PreviewShot.named(d)) }
+        if defaults.len() > 1 {
+            let open = PreviewShot.named("hero")
+            for p in model.parts {
+                if p.joint is .Some(j) && j.follows is .None && j.limits is .Some(lim) {
+                    open.pose.insert(p.name.clone(),if std.f64.abs(lim[1]) >= std.f64.abs(lim[0]) { lim[1] } else { lim[0] })
+                }
+            }
+            if !open.pose.is_empty() {
+                shots.push(PreviewShot.named("back"))
+                open.label = "joints open"
+                shots.push(move open)
+            }
+        }
+    }
+    if args.get_view("poses") is .Some(.List { items }) {
+        for i in 0..items.len() { let v = items[i];
+            let (joints,bones,label) = preview_pose(model,v)?
+            let s = PreviewShot.named("hero")
+            s.pose = move joints; s.bones = move bones; s.label.push(", $label")
+            shots.push(move s)
+        }
+    }
+    if shots.len() > 16 { fail pe_plugin.refused("too_many_views","${shots.len()} pictures in one request. The limit is 16.","{}") }
+    shots
+}
+
+pub fn preview_tile(shots: [PreviewShot], passes: u64) -> [u32;2] fails { pe_plugin.PluginError } {
+    let count = shots.len()*std.num.max(1u64,passes)
+    if count > 36 { fail pe_plugin.refused("too_many_pictures","$count pictures were requested. One sheet holds 36.","{}") }
+    let edge = if count <= 1 { 768u32 } else if count <= 4 { 480u32 } else if count <= 9 { 400u32 } else { 320u32 }
+    let first: Option<f64> = .None
+    let pixels: Option<[u32;2]> = .None
+    for s in shots {
+        let .Some(aspect) = s.aspect else { continue }
+        if (first is .Some(f) && std.f64.abs(aspect/f-1.0) > 0.002) || (pixels is .Some(_) && s.size is .Some(_) && pixels != s.size) {
+            fail pe_plugin.refused("mixed_sizes","The pictures of one sheet have one size, and these views ask for several.","{}")
+        }
+        if first is .None { first = .Some(aspect) }
+        if s.size is .Some(_) { pixels = s.size }
+    }
+    if pixels is .Some(size) {
+        if size[0].to_u64()*size[1].to_u64()*count > 24u64*1024*1024 { fail pe_plugin.refused("too_many_pictures","One sheet holds up to 24 megapixels.","{}") }
+        return size
+    }
+    let .Some(aspect) = first else { return [edge, edge] }
+    let wide = edge.to_f64()*std.f64.sqrt(aspect)
+    [std.num.max(64u32,kernel.round(wide/2.0).to_u32()*2), std.num.max(64u32,kernel.round(wide/aspect/2.0).to_u32()*2)]
+}

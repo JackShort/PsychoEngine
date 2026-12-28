@@ -1,0 +1,447 @@
+/// Planar 2D worlds (`Xy` side-view, `Xz` top-down) sharing the rigid-body lifecycle with 3D worlds.
+/// Only positions and rotations meaningful on the selected plane enter contact, controller, joint,
+/// and inertia calculations. The hidden depth coordinate is retained on the entity for sprite
+/// ordering and survives checkpoints (`crates/world/src/physics/planar.rs`, `planar/geometry.rs`).
+namespace world
+
+@derive(Copy, Eq, Show)
+pub enum Plane {
+    Xy
+    Xz
+}
+
+@deterministic
+@inline(always)
+pub fn Plane.normal(p: Plane) -> pe_math.DVec3 {
+    match p {
+        .Xy => pe_math.DVec3.unit_z()
+        .Xz => pe_math.DVec3.unit_y()
+    }
+}
+
+@deterministic
+@inline(always)
+pub fn Plane.upright(p: Plane) -> pe_math.DVec3 {
+    match p {
+        .Xy => pe_math.DVec3.unit_y()
+        .Xz => pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 }
+    }
+}
+
+@deterministic
+@inline(always)
+pub fn Plane.project(p: Plane, v: pe_math.DVec3) -> pe_math.DVec3 {
+    match p {
+        .Xy => pe_math.DVec3 { x: v.x, y: v.y, z: 0.0 }
+        .Xz => pe_math.DVec3 { x: v.x, y: 0.0, z: v.z }
+    }
+}
+
+@deterministic
+@inline(always)
+pub fn Plane.depth(p: Plane) -> u64 {
+    match p {
+        .Xy => 2u64
+        .Xz => 1u64
+    }
+}
+
+priv fn Plane.label(p: Plane) -> str {
+    match p {
+        .Xy => "Xy"
+        .Xz => "Xz"
+    }
+}
+
+pub fn Plane.json_name(p: Plane) -> str {
+    match p {
+        .Xy => "xy"
+        .Xz => "xz"
+    }
+}
+
+pub fn Plane.linear(p: Plane, v: [f32; 3]) -> Result<(), str> {
+    if v[p.depth()] != 0.0f32 {
+        return .Err("linear motion must stay on the ${p.label()} physics plane")
+    }
+    .Ok(())
+}
+
+pub fn Plane.angular(p: Plane, v: [f32; 3]) -> Result<(), str> {
+    if !dvec3_is_zero(p.project(vec3_d(v))) {
+        return .Err("rotation must use the normal to the ${p.label()} physics plane")
+    }
+    .Ok(())
+}
+
+pub fn Plane.rotation(p: Plane, r: [f32; 4]) -> Result<(), str> {
+    p.angular([r[0u64], r[1u64], r[2u64]])
+}
+
+pub fn Plane.check_body(p: Plane, b: Body, r: [f32; 4]) -> Result<(), str> {
+    if b.buoyancy != 0.0f32 || b.shape.is_solid() || b.shape is .Mesh { .. } {
+        return .Err("planar physics supports circles, rectangles and capsules without buoyancy")
+    }
+    p.linear(b.center_of_mass)?
+    p.linear(b.velocity)?
+    p.angular(b.angular_velocity)?
+    p.rotation(r)
+}
+
+pub fn Plane.check_entry(p: Plane, e: BodyEntry) -> Result<(), str> {
+    p.check_body(e.body, e.pose.rotation)?
+    p.linear(e.pose.velocity)?
+    p.angular(e.pose.angular_velocity)?
+    p.linear(e.force)?
+    p.angular(e.torque)?
+    if e.target is .Some((_, r)) { p.rotation(r)? }
+    if e.controller is .Some(req) { p.linear(req.displacement)? }
+    if e.pose.movement is .Some(m) {
+        p.linear(m.displacement)?
+        p.linear(m.normal)?
+        for i in 0u64..m.hits.len() { p.linear(m.hits[i].normal)? }
+    }
+    let bad_ground = (p == .Xz && e.pose.grounded) || match e.pose.support { .Some(s) => s == GROUND_ID, .None => false }
+    if !e.wheels.is_empty() || !e.pose.wheels.is_empty() || bad_ground {
+        return .Err("invalid ground or wheels in planar checkpoint")
+    }
+    .Ok(())
+}
+
+pub fn Plane.check_joint(p: Plane, j: Joint) -> Result<(), str> {
+    p.linear(j.anchor_a)?
+    p.linear(j.anchor_b)?
+    match j.kind {
+        .Fixed { rotation } => p.rotation(rotation)
+        .Hinge { axis_a, axis_b, .. } => {
+            p.angular(axis_a)?
+            p.angular(axis_b)?
+            if vec3_d(axis_a).dot(vec3_d(axis_b)) < 0.0 {
+                return .Err("planar hinge axes must point in the same direction")
+            }
+            .Ok(())
+        }
+        .Slider { axis_b, rotation, .. } => {
+            p.linear(axis_b)?
+            p.rotation(rotation)
+        }
+        .ConeTwist { .. } => {
+            .Err("a cone-twist joint requires 3D physics. Use a hinge with limits")
+        }
+        _ => .Ok(())
+    }
+}
+
+pub fn Plane.check_action(p: Plane, a: BodyAction) -> Result<(), str> {
+    match a {
+        .Velocity { v } | .Force { v } | .Impulse { v } => p.linear(v)
+        .ForceAt { force, .. } => p.linear(force)
+        .ImpulseAt { impulse, .. } => p.linear(impulse)
+        .AngularVelocity { w } | .AngularImpulse { w } | .Torque { w } => p.angular(w)
+        .Rotation { rotation } | .KinematicTarget { rotation, .. } | .Teleport { rotation, .. } => p.rotation(rotation)
+        .MoveAndSlide { request } => p.linear(request.displacement)
+        .Wheel { .. } => .Err("wheel suspension requires 3D physics")
+        .MassProperties { .. } | .Frame { .. } | .CollisionFilter { .. } | .Enabled { .. } | .Wake => .Ok(())
+    }
+}
+
+/// Polar moment about the plane normal for uniform areal density.
+/// A stadium is a rectangle plus two translated semicircles.
+@deterministic
+pub fn Plane.moment(p: Plane, b: Body) -> f64 {
+    if b.inertia is .Some(i) {
+        return i[p.depth()].to_f64()
+    }
+    let m = b.mass.to_f64()
+    match b.shape {
+        .Sphere { radius } => {
+            let r = radius.to_f64()
+            m * r * r * 0.5
+        }
+        .Box { half_extents } => {
+            m * p.project(vec3_d(half_extents)).length_squared() / 3.0
+        }
+        .Capsule { radius, half_height } => {
+            let r = radius.to_f64()
+            let h = half_height.to_f64()
+            let pi = pe_math.PI_F64
+            let caps = m * pi * r / (pi * r + 4.0 * h)
+            let bar = (m - caps) * (r * r + h * h) / 3.0
+            bar + caps * (0.5 * r * r + h * h + 8.0 * r * h / (3.0 * pi))
+        }
+        _ => 0.0
+    }
+}
+
+// ============================================================================
+// 2D Narrow-Phase Geometry (planar/geometry.rs)
+// ============================================================================
+
+@derive(Copy)
+priv struct PlanarCore {
+    vertices: [pe_math.DVec3; 4]
+    count: u64
+    radius: f64
+}
+
+@deterministic
+priv fn PlanarCore.new(shape: Shape, pos: pe_math.DVec3, q: pe_math.DQuat, plane: Plane) -> PlanarCore {
+    let p = plane.project(pos)
+    let up = plane.upright()
+    let vertices: [pe_math.DVec3; 4] = [p, p, p, p]
+    let count: u64 = 1u64
+    let radius: f64 = 0.0
+    match shape {
+        .Sphere { radius: r } => {
+            count = 1u64
+            radius = r.to_f64()
+        }
+        .Capsule { radius: r, half_height } => {
+            let h = q.mul_vec3(up).scale(half_height.to_f64())
+            vertices[0u64] = p.sub(h)
+            vertices[1u64] = p.add(h)
+            count = 2u64
+            radius = r.to_f64()
+        }
+        .Box { half_extents } => {
+            let half = vec3_d(half_extents)
+            let u = q.mul_vec3(pe_math.DVec3.unit_x()).scale(half.x)
+            let v = q.mul_vec3(up).scale(std.f64.abs(half.dot(up)))
+            vertices[0u64] = p.sub(u).sub(v)
+            vertices[1u64] = p.add(u).sub(v)
+            vertices[2u64] = p.add(u).add(v)
+            vertices[3u64] = p.sub(u).add(v)
+            count = 4u64
+            radius = 0.0
+        }
+        _ => {}
+    }
+    PlanarCore { vertices, count, radius }
+}
+
+@deterministic
+priv fn PlanarCore.interval(c: PlanarCore, n: pe_math.DVec3) -> (f64, f64) {
+    let lo = n.dot(c.vertices[0u64])
+    let hi = lo
+    for i in 1u64..c.count {
+        let d = n.dot(c.vertices[i])
+        if d < lo { lo = d }
+        if d > hi { hi = d }
+    }
+    (lo, hi)
+}
+
+@deterministic
+priv fn PlanarCore.feature(c: PlanarCore, n: pe_math.DVec3, t: pe_math.DVec3, d: f64, tolerance: f64) -> (f64, f64) {
+    let lo = F64_INF
+    let hi = F64_NEG_INF
+    for i in 0u64..c.count {
+        let p = c.vertices[i]
+        if std.f64.abs(n.dot(p) - d) <= tolerance {
+            let u = t.dot(p)
+            if u < lo { lo = u }
+            if u > hi { hi = u }
+        }
+    }
+    (lo, hi)
+}
+
+@deterministic
+priv fn PlanarCore.bounds(c: PlanarCore) -> Bounds {
+    let b = Bounds.point(c.vertices[0u64])
+    for i in 1u64..c.count {
+        b = b.with_pt(c.vertices[i])
+    }
+    b.grow(c.radius)
+}
+
+@derive(Copy)
+priv struct PlanarSeparator {
+    n: pe_math.DVec3
+    gap: f64
+    low: f64
+    high: f64
+}
+
+@deterministic
+priv fn planar_sep_test(a: PlanarCore, b: PlanarCore, axis: pe_math.DVec3, mut best: PlanarSeparator) {
+    let len2 = axis.length_squared()
+    if len2 < 1.0e-24 { return }
+    let inv = 1.0 / std.f64.sqrt(len2)
+    let n = axis.scale(inv)
+    let (al, ah) = a.interval(n)
+    let (bl, bh) = b.interval(n)
+    let (sn, low, high) = if al - bh >= bl - ah {
+        (n, al, bh)
+    } else {
+        (n.neg(), -ah, -bl)
+    }
+    let gap = low - high - (a.radius + b.radius)
+    if gap > best.gap + 1.0e-12 {
+        best = PlanarSeparator { n: sn, gap, low, high }
+    }
+}
+
+@deterministic
+priv fn PlanarSeparator.new(a: PlanarCore, b: PlanarCore, plane: Plane) -> PlanarSeparator {
+    let best = PlanarSeparator { n: pe_math.DVec3.zero(), gap: F64_NEG_INF, low: 0.0, high: 0.0 }
+    let pn = plane.normal()
+    for i in 0u64..(a.count / 2u64) {
+        planar_sep_test(a, b, a.vertices[i + 1u64].sub(a.vertices[i]).cross(pn), mut best)
+    }
+    for i in 0u64..(b.count / 2u64) {
+        planar_sep_test(a, b, b.vertices[i + 1u64].sub(b.vertices[i]).cross(pn), mut best)
+    }
+    if a.radius + b.radius > 0.0 {
+        for i in 0u64..a.count {
+            for j in 0u64..b.count {
+                planar_sep_test(a, b, a.vertices[i].sub(b.vertices[j]), mut best)
+            }
+        }
+    }
+    if dvec3_is_zero(best.n) {
+        let low = a.vertices[0u64].x
+        let high = b.vertices[0u64].x
+        best = PlanarSeparator {
+            n: pe_math.DVec3.unit_x()
+            gap: low - high - (a.radius + b.radius)
+            low
+            high
+        }
+    }
+    best
+}
+
+@deterministic
+priv fn PlanarSeparator.endpoints(s: PlanarSeparator, a: PlanarCore, b: PlanarCore, plane: Plane, margin: f64) -> [Contact; 2] {
+    let t = plane.normal().cross(s.n)
+    let tolerance = pe_math.f64_max(margin * 0.5, 1.0e-10)
+    let (u, v) = a.feature(s.n, t, s.low, tolerance)
+    let (i, j) = b.feature(s.n, t, s.high, tolerance)
+    let lo = pe_math.f64_max(u, i)
+    let hi = pe_math.f64_min(v, j)
+    if lo > hi {
+        lo = (lo + hi) * 0.5
+        hi = lo
+    }
+    let mid = (s.low - a.radius + s.high + b.radius) * 0.5
+    [
+        Contact { n: s.n, p: s.n.scale(mid).add(t.scale(lo)), gap: s.gap },
+        Contact { n: s.n, p: s.n.scale(mid).add(t.scale(hi)), gap: s.gap },
+    ]
+}
+
+@deterministic
+pub fn planar_bounds(shape: Shape, p: pe_math.DVec3, q: pe_math.DQuat, plane: Plane) -> Bounds {
+    PlanarCore.new(shape, p, q, plane).bounds()
+}
+
+@deterministic
+priv fn planar_reach(shape: Shape, plane: Plane) -> f64 {
+    match shape {
+        .Sphere { .. } => 0.0
+        .Capsule { half_height, .. } => half_height.to_f64()
+        .Box { half_extents } => plane.project(vec3_d(half_extents)).length()
+        _ => 0.0
+    }
+}
+
+@deterministic
+pub fn planar_envelope(
+    shape: Shape,
+    p: pe_math.DVec3,
+    q: pe_math.DQuat,
+    travel: pe_math.DVec3,
+    spin: pe_math.DVec3,
+    center: pe_math.DVec3,
+    plane: Plane,
+) -> Bounds {
+    let b = planar_bounds(shape, p, q, plane)
+    let r = planar_reach(shape, plane) + center.length()
+    b.union_b(b.translated(travel)).grow(pe_math.f64_min(spin.length(), 2.0) * r)
+}
+
+@deterministic
+pub fn planar_contacts(
+    sa: Shape, pa: pe_math.DVec3, qa: pe_math.DQuat,
+    sb: Shape, pb: pe_math.DVec3, qb: pe_math.DQuat,
+    plane: Plane, margin: f64,
+) -> Patch {
+    let a = PlanarCore.new(sa, pa, qa, plane)
+    let b = PlanarCore.new(sb, pb, qb, plane)
+    let d = PlanarSeparator.new(a, b, plane)
+    let patch = Patch.empty()
+    if d.gap <= margin {
+        let eps = d.endpoints(a, b, plane, margin)
+        patch.add(eps[0u64])
+        patch.add(eps[1u64])
+    }
+    patch
+}
+
+@deterministic
+priv fn planar_motion_at(
+    p: pe_math.DVec3, q: pe_math.DQuat, travel: pe_math.DVec3, spin: pe_math.DVec3, center: pe_math.DVec3, t: f64,
+) -> (pe_math.DVec3, pe_math.DQuat) {
+    let q_t = if dvec3_is_zero(spin) {
+        q
+    } else {
+        dquat_from_scaled_axis(spin.scale(t)).mul_quat(q).normalize()
+    }
+    let pivot = p.add(q.mul_vec3(center))
+    let p_t = pivot.add(travel.scale(t)).sub(q_t.mul_vec3(center))
+    (p_t, q_t)
+}
+
+@deterministic
+priv fn planar_orbit(
+    pa: pe_math.DVec3, qa: pe_math.DQuat, ta: pe_math.DVec3, sa_spin: pe_math.DVec3, ca: pe_math.DVec3,
+    sb: Shape, pb: pe_math.DVec3, qb: pe_math.DQuat, tb: pe_math.DVec3, sb_spin: pe_math.DVec3, cb: pe_math.DVec3,
+    t: f64, plane: Plane,
+) -> f64 {
+    let relative = ta.sub(tb)
+    let piv_a = pa.add(qa.mul_vec3(ca))
+    let piv_b = pb.add(qb.mul_vec3(cb))
+    let center = plane.project(piv_b.sub(piv_a).sub(relative.scale(t)))
+    relative.length()
+        + sa_spin.cross(center).length()
+        + sa_spin.sub(sb_spin).length() * (planar_reach(sb, plane) + cb.length())
+}
+
+@deterministic
+pub fn planar_cast(
+    sa: Shape, pa: pe_math.DVec3, qa: pe_math.DQuat, ta: pe_math.DVec3, spin_a_v: pe_math.DVec3, ca: pe_math.DVec3,
+    sb: Shape, pb: pe_math.DVec3, qb: pe_math.DQuat, tb: pe_math.DVec3, spin_b_v: pe_math.DVec3, cb: pe_math.DVec3,
+    plane: Plane,
+) -> Option<CastHit> {
+    let travel = ta.sub(tb)
+    let spin_a = spin_a_v.length() * (planar_reach(sa, plane) + ca.length())
+    let spin_b = spin_b_v.length() * (planar_reach(sb, plane) + cb.length())
+    let fraction = 0.0
+    for _ in 0u64..96u64 {
+        let (pat, qat) = planar_motion_at(pa, qa, ta, spin_a_v, ca, fraction)
+        let (pbt, qbt) = planar_motion_at(pb, qb, tb, spin_b_v, cb, fraction)
+        let u = PlanarCore.new(sa, pat, qat, plane)
+        let v = PlanarCore.new(sb, pbt, qbt, plane)
+        let d = PlanarSeparator.new(u, v, plane)
+        if d.gap <= CAST_EPS {
+            let eps = d.endpoints(u, v, plane, CAST_EPS)
+            let left = eps[0u64]
+            let right = eps[1u64]
+            let contact = Contact { p: left.p.add(right.p).scale(0.5), n: left.n, gap: left.gap }
+            return .Some(CastHit { fraction, contact, feature: Feature.none() })
+        }
+        let closing = -travel.dot(d.n) + spin_a + spin_b
+        if spin_a > 0.0 {
+            closing = pe_math.f64_min(closing, planar_orbit(pa, qa, ta, spin_a_v, ca, sb, pb, qb, tb, spin_b_v, cb, fraction, plane))
+        }
+        if spin_b > 0.0 {
+            closing = pe_math.f64_min(closing, planar_orbit(pb, qb, tb, spin_b_v, cb, sa, pa, qa, ta, spin_a_v, ca, fraction, plane))
+        }
+        if closing <= PHYS_EPS { return .None }
+        fraction += d.gap / closing
+        if fraction > 1.0 + 1.0e-12 { return .None }
+        if fraction > 1.0 { fraction = 1.0 }
+    }
+    .None
+}

@@ -1,0 +1,91 @@
+namespace pe_importers
+
+priv fn repair_fixture() -> RawPrimitive {
+    let x = pe_math.Vec3.unit_x()
+    let a = art.ModelVertex.new(pe_math.Vec3.zero(), x, pe_math.Vec2.zero())
+    let b = art.ModelVertex.new(pe_math.Vec3.new(2.0f32, 0.0f32, 0.0f32), x, pe_math.Vec2.new(2.0f32, 0.0f32))
+    let c = art.ModelVertex.new(pe_math.Vec3.unit_y(), x, pe_math.Vec2.unit_y())
+    b.joints[0u64] = 1u16
+    c.joints[0u64] = 2u16
+    RawPrimitive {
+        vertices: [a, b, c, a], targets: [],
+        indices: [0u32, 1u32, 2u32, 2u32, 3u32, 1u32, 1u32, 1u32, 3u32]
+    }
+}
+
+test "constrained topology repair and partial splits preserve area, winding and skin" {
+    let metric = [pe_math.Vec3.zero(), pe_math.Vec3.unit_x().scale(2.0f32), pe_math.Vec3.unit_y(), pe_math.Vec3.zero()]
+    for (edge, target) in [(2.4f32, 1u64), (2.1f32, 2u64), (1.5f32, 3u64), (0.4f32, 4u64)] {
+        let part = repair_fixture()
+        let counts = TopologyCounts {}
+        topo_repair(mut part, metric, 0.0f32, mut counts)
+        assert counts.welded == 1u64
+        assert counts.duplicates == 1u64
+        assert counts.degenerate == 1u64
+        assert part.vertices.len() == 3u64 && part.indices.len() == 3u64
+        topo_recalculate(mut part)
+        for v in part.vertices { assert v.normal == [0i8, 0i8, 127i8, 0i8] }
+        topo_refine(mut part, metric, edge, mut counts)?
+        assert part.indices.len() / 3u64 == target
+        let area = 0.0f32
+        for i in 0u64..target {
+            let twice = topo_geometric(part.vertices.view_of(), topo_face(part.indices.view_of(), i, 0u64)).z
+            assert twice > 0.0f32
+            area += twice * 0.5f32
+        }
+        assert area == 1.0f32
+        for v in part.vertices {
+            let sum = 0u32
+            for w in v.weights { sum += w.to_u32() }
+            assert sum == 255u32
+        }
+    }
+}
+
+test "topology repair never welds across a morph seam or an authored UV" {
+    let points = [pe_math.Vec3.zero(), pe_math.Vec3.unit_x().scale(2.0f32), pe_math.Vec3.unit_y(), pe_math.Vec3.zero()]
+    for seam in 0u64..2u64 {
+        let part = repair_fixture()
+        if seam == 0u64 {
+            part.vertices[3u64].uv[1u64] = 1.0f32
+        } else {
+            let t = MorphTargetData { name: "open", rest_weight: 0.0f32, deltas: Vec.filled<MorphDeltaRaw>(4u64, MorphDeltaRaw.zero()) }
+            t.deltas[3u64].position[2u64] = 0.1f32
+            part.targets.push(move t)
+        }
+        let counts = TopologyCounts {}
+        topo_repair(mut part, points, 0.0f32, mut counts)
+        assert counts.welded == 0u64 && counts.duplicates == 0u64
+        assert part.vertices.len() == 4u64 && part.indices.len() == 6u64
+        topo_refine(mut part, points, 0.0f32, mut counts)?
+        assert counts.splits == 5u64
+        if seam == 1u64 {
+            assert part.targets[0u64].deltas.len() == part.vertices.len()
+            assert part.targets[0u64].deltas[7u64].position[2u64] == 0.05f32
+        }
+    }
+}
+
+test "derived box topology reports the authored and delivered geometry" {
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "test")
+    let addresses: Vec<bool> = []
+    let (model, _) = inline_model(ctx, imp_json_parse(r#"{"kind":"box"}"#), mut addresses)?
+    let request = imp_json_parse(r#"{"topology":{"mode":"rebuild","relax":0.1}}"#)
+    let inherited = std.json.Value.Null
+    let (bytes, _, report, _) = prepare_model_file(mut model, request, mut inherited, .None)?
+    for v in model.stream.vertices { assert v.tangent[3u64] != 0i8 }
+    // Reference VMD1 from the Rust importer includes all 54 updated tangent frames.
+    assert pe_codec.digest(bytes.view_of()) == "f40a6c4ea6e0cda62e5f0a6ec73504275b2e696d0d668c0c87f8229e328256de"
+    let prep = input_field(report, "preparation")
+    assert mo_json_u64(prep, "sourceTriangles", 0u64) == 12u64
+    let topology = input_field(prep, "topology")
+    assert mo_json_u64(topology, "repairedTriangles", 0u64) == 12u64
+    assert mo_json_u64(topology, "rebuiltTriangles", 0u64) == 48u64
+    assert mo_json_u64(report, "triangles", 0u64) == 48u64
+    let bind = input_field(input_field(input_field(prep, "variants"), "fine"), "bind")
+    assert mo_json_f32(bind, "silhouetteError", 1.0f32) < 0.005f32
+    assert mo_json_f32(bind, "materialContinuity", 0.0f32) > 0.999f32
+    for invalid in [r#"{"mode":"quad"}"#, r#"{"passes":4}"#, r#"{"relax":1}"#, r#"{"maxEdge":0}"#, r#"{"unknown":1}"#] {
+        assert (try TopologyOptions.read(imp_json_parse(invalid))).is_err()
+    }
+}

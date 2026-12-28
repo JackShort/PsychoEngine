@@ -1,0 +1,303 @@
+/// Input rules, control plans and bindings for the browser player.
+namespace pe_player_web
+
+/// Validates and canonicalizes a key binding chord using `world.Chord.parse`.
+pub fn web_binding_code(code: str) -> Option<str> {
+    match world.Chord.parse(code) {
+        .Some(ch) => .Some(ch.name())
+        .None => .None
+    }
+}
+
+/// Keep menu conflict checks in the same order and physical namespaces as the world parser.
+pub fn web_binding_slots_json(code: str) -> str {
+    let .Some(ch) = world.Chord.parse(code) else { return "[]" }
+    page_strings(ch.slots())
+}
+
+/// Reads a page mapping in the same form as the output of Game.bindings.
+priv fn parse_control_plan_for_rules(mapping_json: str) -> Option<world.ControlPlan> {
+    let v = std.json.Value.parse(mapping_json) catch { _ => return .None }
+    let plan = world.ControlPlan.none()
+    plan.walks = j_bool_or(v, "move", false)
+    plan.looks = j_bool_or(v, "look", false)
+    plan.look_delta = j_bool_or(v, "lookDelta", false)
+    plan.invert_y = j_bool_or(v, "invertY", false)
+    plan.move_deadzone = j_f64_or(v, "moveDeadzone", 0.17)
+    plan.look_deadzone = j_f64_or(v, "lookDeadzone", 0.17)
+    plan.trigger = std.num.clamp(j_f64_or(v, "trigger", 0.5), 0.0, 1.0)
+    plan.sensitivity = j_f64_or(v, "sensitivity", 1.0)
+    if plan.look_delta && v.get_view("lookPreview") is .Some(cfg) {
+        if cfg is .Bool { value: true } || cfg is .Object { keys: _, values: _ } {
+            plan.look_preview = .Some(world.LookPreview {
+                yaw_rad: std.num.clamp(j_f64_or(cfg, "yawRad", 1.0), 0.0, 10.0)
+                pitch_rad: std.num.clamp(j_f64_or(cfg, "pitchRad", 1.0), 0.0, 10.0)
+                max_pitch_deg: std.num.clamp(j_f64_or(cfg, "maxPitchDeg", 89.0), 1.0, 89.9)
+                viewmodel: j_bool_or(cfg, "viewmodel", true)
+            })
+        }
+    }
+    if v.get_view("players") is .Some(.List { items: seats }) {
+        for i in 0u64..std.num.min(4u64, seats.len()) {
+            let suffix = match seats[i] { .Str { value } => value.clone(), _ => seats[i].encode() }
+            plan.suffixes.push(move suffix)
+        }
+    }
+    if plan.suffixes.is_empty() { plan.suffixes.push("") }
+    plan.players = plan.suffixes.len().to_u32()
+    if v.get_view("bindings") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let row = items[i]
+            let id = match row.get_view("id") { .Some(.Str { value }) => value.clone(), _ => continue }
+            let label = match row.get_view("label") { .Some(.Str { value }) => value.clone(), _ => id.clone() }
+            let sign = j_f64_or(row, "sign", 1.0)
+            let is_action = j_bool_or(row, "action", false)
+            let touch = j_bool_or(row, "touch", false)
+            let keys = Vec.new<world.Chord>()
+            if row.get_view("keys") is .Some(.List { items: kitems }) {
+                for k in 0u64..kitems.len() {
+                    if kitems[k] is .Str { value: ks } {
+                        if world.Chord.parse(ks.clone()) is .Some(ch) { keys.push(move ch) }
+                    }
+                }
+            }
+            let mouse: Option<u32> = match row.get_view("mouse") {
+                .Some(mv) => match mv.as_f64() { .Some(n) => if n >= 0.0 && n <= 4294967295.0 && std.f64.floor(n) == n { .Some(n.to_u32()) } else { .None }, .None => .None }
+                .None => .None
+            }
+            let button: Option<u32> = match row.get_view("button") {
+                .Some(bv) => match bv.as_f64() { .Some(n) => if n >= 0.0 && n <= 4294967295.0 && std.f64.floor(n) == n { .Some(n.to_u32()) } else { .None }, .None => .None }
+                .None => .None
+            }
+            let stick: Option<u32> = match row.get_view("axis") {
+                .Some(.Str { value: ax }) => match ax {
+                    "moveX" => .Some(0u32)
+                    "moveY" => .Some(1u32)
+                    "lookX" => .Some(2u32)
+                    "lookY" => .Some(3u32)
+                    _ => .None
+                }
+                .Some(a) => match a.as_u64() { .Some(n) => if n < 4u64 { .Some(n.to_u32()) } else { .None }, _ => .None }
+                _ => .None
+            }
+            plan.bindings.push(world.Binding {
+                id: move id
+                backwards: sign < 0.0
+                supplied_sign: .Some(sign)
+                supplied_ref: .Some(match row.get_view("ref") { .Some(.Str { value }) => value.clone(), _ => "" })
+                label: move label
+                is_action
+                touch
+                keys: move keys
+                mouse
+                button
+                stick
+            })
+        }
+    }
+    .Some(move plan)
+}
+
+pub struct WebInputRules {
+    pub input: world.PlayerInput
+    pub pulsed: bool = false
+    pub haptics: PageHaptics = PageHaptics {}
+    pub capture: world.Modifiers
+    pub menu: world.MenuQueue
+    pub last_out: str
+    pub last_err: str
+}
+
+pub fn WebInputRules.new() -> WebInputRules {
+    let input = world.PlayerInput.new(world.ControlPlan.none())
+    input.queue.record_changes = true
+    input.hub.arrival = true
+    WebInputRules {
+        input: move input
+        capture: world.Modifiers.none()
+        menu: world.MenuQueue.new()
+        last_out: ""
+        last_err: ""
+    }
+}
+
+pub fn WebInputRules.bind_json(mut r: WebInputRules, mapping_json: str) -> bool {
+    if parse_control_plan_for_rules(mapping_json) is .Some(plan) {
+        r.input.bind(move plan)
+        r.capture = world.Modifiers.none()
+        r.menu.reset()
+        return true
+    }
+    false
+}
+
+pub fn WebInputRules.controls_json(mut r: WebInputRules, mapping_json: str) -> bool {
+    if parse_control_plan_for_rules(mapping_json) is .Some(plan) {
+        r.input.replace_controls(move plan)
+        return true
+    }
+    false
+}
+
+pub fn WebInputRules.modifiers_bits(r: WebInputRules, shift: bool, control: bool, alt: bool, meta: bool) -> u32 {
+    r.input.held_with(world.Modifiers.flags(shift, control, alt, meta)).bits
+}
+
+pub fn WebInputRules.is_bound(r: WebInputRules, code: str, mod_bits: u32) -> bool {
+    r.input.is_bound(code, world.Modifiers { bits: mod_bits })
+}
+
+pub fn WebInputRules.key(mut r: WebInputRules, code: str, down: bool, mod_bits: u32) -> bool {
+    let held = world.Modifiers { bits: mod_bits }
+    let bound = r.input.is_bound(code, held)
+    if down {
+        r.input.key_down(code, held)
+    } else {
+        r.input.key_up(code)
+    }
+    bound
+}
+
+pub fn WebInputRules.button(mut r: WebInputRules, btn: u32, down: bool, mod_bits: u32) {
+    if down {
+        r.input.button_down(btn, world.Modifiers { bits: mod_bits })
+    } else {
+        r.input.button_up(btn)
+    }
+}
+
+/// Exact 1:1 port of `origin/main:crates/render/src/input/keys.rs::capture_key`.
+/// A tapped modifier binds that physical side on release; a chord captures families + trigger on keydown.
+pub fn WebInputRules.capture_key(mut r: WebInputRules, code: str, down: bool, mod_bits: u32) -> Option<str> {
+    if world.Modifiers.code(code) is .Some(modifier) {
+        if down {
+            r.capture = r.capture.union(modifier)
+            return .None
+        }
+        if !r.capture.contains(modifier) {
+            return .None
+        }
+        r.capture = r.capture.without(modifier)
+        if r.capture.count() == 0u32 {
+            let name = modifier.with_key("")
+            r.last_out = name.clone()
+            return .Some(move name)
+        }
+        return .None
+    }
+    if !down {
+        return .None
+    }
+    let families = world.Modifiers { bits: (r.capture.bits | mod_bits) & 15u32 }
+    r.capture = world.Modifiers.none()
+    let out = if code == "Escape" || code == "Backspace" {
+        code.clone()
+    } else {
+        families.with_key(code)
+    }
+    r.last_out = out.clone()
+    .Some(move out)
+}
+
+pub fn WebInputRules.clear_capture(mut r: WebInputRules) {
+    r.capture = world.Modifiers.none()
+}
+
+pub fn WebInputRules.look(mut r: WebInputRules, dx: f64, dy: f64, locked: bool) {
+    r.input.look(dx, dy, if locked { .Captured } else { .Pointer }, locked)
+}
+
+/// Queues a one-shot UI `emit(name, value)` action (dropped on device `reset()`, cleared on `commit()`).
+pub fn WebInputRules.menu_input(mut r: WebInputRules, name: str, value_json: str) -> bool {
+    r.menu.input(name, value_json)
+}
+
+/// Queues a persistent UI `send(event)` record into `pulse.uiEvents` (survives device `reset()`, cleared by `clear_menu()` and `commit()`).
+pub fn WebInputRules.menu_event(mut r: WebInputRules, event_json: str) -> bool {
+    r.menu.event(event_json)
+}
+
+pub fn WebInputRules.clear_menu(mut r: WebInputRules) {
+    r.menu.clear()
+}
+
+/// Only the analog levels since the last controller poll, before digital bindings and sampling.
+pub fn WebInputRules.levels_json(mut r: WebInputRules) -> str {
+    let out = r.input.levels_json()
+    r.last_out = out.clone()
+    out
+}
+
+fn append_input_levels(mut jb: world.JsonBuf, levels: pe_codec.SortedMap<f64>) {
+    for i in 0u64..levels.len() {
+        let .Some(name) = levels.key_at(i) else { continue }
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_key(name)
+        jb.push_f64(levels.get_cloned(name) ?? 0.0)
+    }
+}
+
+/// Hold a transition, UI event and captured displacement across all pictures before a tick.
+pub fn WebInputRules.sample_json(mut r: WebInputRules, playing: bool, menu: bool, focused: bool, locked: bool, captured: bool) -> str {
+    let offer = r.input.offer_captured(world.InputMoment { playing, menu, focused, locked }, captured)
+    let in_play = playing && !menu && focused
+    let voters = in_play && r.input.hub.seat_count() > 1u32
+    let stamps = if in_play { r.input.queue.subticks() } else { pe_codec.SortedMap.new<f64>() }
+    let include_ui = playing && r.menu.pending()
+    r.pulsed = include_ui || offer.once.len() > 0u64 || stamps.len() > 0u64
+    if offer.held.len() == 0u64 && !voters && !r.pulsed {
+        r.last_out = ""
+        return ""
+    }
+    let jb = world.JsonBuf.with_capacity(256u64)
+    jb.push_raw("{\"values\":{")
+    append_input_levels(mut jb, offer.held)
+    if voters {
+        if offer.held.len() > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw("\"voters\":[")
+        let seats = r.input.hub.taken_seats()
+        for i in 0u64..seats.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_u32(seats[i])
+        }
+        jb.push_byte(93u8)
+    }
+    jb.push_byte(125u8)
+    if r.pulsed {
+        jb.push_raw(",\"pulse\":{")
+        let comma = false
+        if include_ui { comma = r.menu.append(mut jb, offer.once, stamps.len() > 0u64) }
+        if stamps.len() > 0u64 {
+            if comma { jb.push_byte(44u8) }
+            comma = true
+            jb.push_raw("\"subtick\":{")
+            append_input_levels(mut jb, stamps)
+            jb.push_byte(125u8)
+        }
+        if offer.once.len() > 0u64 {
+            if comma { jb.push_byte(44u8) }
+            append_input_levels(mut jb, offer.once)
+        }
+        jb.push_byte(125u8)
+    }
+    jb.push_byte(125u8)
+    let txt = jb.into_str()
+    r.last_out = txt.clone()
+    txt
+}
+
+pub fn WebInputRules.commit(mut r: WebInputRules) {
+    r.input.commit()
+    if r.pulsed {
+        r.clear_menu()
+        r.pulsed = false
+    }
+}
+
+/// Drops device state and one-shot UI actions, but KEEPS queued `uiEvents` records across
+/// start/resume/focus resets (matching `origin/main:crates/render/src/input/menu.rs::reset` 1:1!).
+pub fn WebInputRules.reset(mut r: WebInputRules) {
+    r.input.reset()
+    r.capture = world.Modifiers.none()
+    r.menu.reset()
+}

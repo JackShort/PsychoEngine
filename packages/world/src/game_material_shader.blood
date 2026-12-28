@@ -2,7 +2,7 @@
 /// each parameter lies in its rows, the rows themselves, and the parts of WGSL that go into the
 /// marks of the renderer's shaders. The texts are the same bytes as those of the Rust build.
 ///
-/// Port of `crates/world/src/materials/shader.rs` without its check of the code, which needs a parser.
+/// The same function graph, repeat expander and parameter layout also feed offline shader validation.
 namespace world
 
 /// Rows that the materials of a project may take together, and the table that a bake reads. What
@@ -66,8 +66,55 @@ pub fn ParamLayout.pack(l: ParamLayout, values: [MaterialValue], layer_of: |str|
     }
 }
 
+/// Packs into reusable storage, reading each parameter by name from `value_of`
+/// (`crates/world/src/materials/shader.rs::pack_instance_params_into`).
+/// Clears and refills `rows` to `l.rows * 4` floats without reallocating when capacity suffices.
+/// A moving actor can override individual values without cloning a material.
+pub fn ParamLayout.pack_into(
+    l: ParamLayout,
+    value_of: |str| -> Option<MaterialValue>,
+    layer_of: |str| -> u32,
+    mut rows: Vec<f32>,
+) {
+    rows.clear()
+    let needed = l.rows.to_u64() * 4u64
+    for _ in 0u64..needed { rows.push(0.0f32) }
+    for i in 0u64..l.entries.len() {
+        let entry = l.entries[i]
+        match value_of(entry.name) {
+            .Some(v) => entry.write(v, layer_of, 0u64, mut rows)
+            .None => {
+                if entry.kind == .Surface {
+                    rows[entry.row.to_u64() * 4u64 + entry.lane.to_u64()] = std.f32.from_bits(NO_SURFACE_LAYER)
+                }
+            }
+        }
+    }
+}
+
+/// Patch a copy of this frame's packed rows. Numeric defaults already occupy the
+/// correct lanes. Resolve inherited surfaces again in case bindings have changed.
+pub fn ParamLayout.patch_instance_params(
+    l: ParamLayout, mut rows: Vec<f32>, defaults: [MaterialValue],
+    overrides: pe_codec.SortedMap<MaterialValue>, layer_of: |str| -> u32,
+) {
+    for i in 0u64..l.entries.len() {
+        let e = l.entries[i]
+        if overrides.get_view(e.name) is .Some(v) {
+            e.write(v, layer_of, 0u64, mut rows)
+        } else if e.kind == .Surface {
+            if i < defaults.len() {
+                e.write(defaults[i], layer_of, 0u64, mut rows)
+            } else {
+                e.write(.Text(""), layer_of, 0u64, mut rows)
+            }
+        }
+    }
+}
+
 /// Writes one parameter into the rows that begin at row `first`, over what they held of it.
 pub fn ParamPlace.write(p: ParamPlace, value: MaterialValue, layer_of: |str| -> u32, first: u64, mut rows: Vec<f32>) {
+    if p.lane >= 4u32 || p.kind.width() > 4u32 - p.lane || first + p.row.to_u64() >= rows.len() / 4u64 { return }
     let at = (first + p.row.to_u64()) * 4u64 + p.lane.to_u64()
     if p.kind == .Surface {
         let layer = match value { .Text(s) => if s.len > 0u64 { layer_of(s) } else { NO_SURFACE_LAYER }, _ => NO_SURFACE_LAYER }
@@ -408,15 +455,22 @@ priv fn MaterialKind.wgsl(k: MaterialKind) -> str {
 }
 
 /// The struct of a master's parameters and the function that reads it from its rows.
-priv fn push_params(mut out: str, name: str, reader: str, layout: ParamLayout) {
+priv fn push_param_struct(mut out: str, name: str, layout: ParamLayout) {
     if layout.entries.is_empty() {
         out.push("struct ${name} { _unused: u32 }\n")
-        out.push("fn ${reader}(base: u32) -> ${name} {\n    let _b = base;\n    return ${name}(0u);\n}\n")
         return
     }
     out.push("struct ${name} {\n")
     for i in 0u64..layout.entries.len() { out.push("    ${layout.entries[i].name}: ${layout.entries[i].kind.wgsl()},\n") }
     out.push("}\n")
+}
+
+priv fn push_params(mut out: str, name: str, reader: str, layout: ParamLayout) {
+    push_param_struct(mut out, name, layout)
+    if layout.entries.is_empty() {
+        out.push("fn ${reader}(base: u32) -> ${name} {\n    let _b = base;\n    return ${name}(0u);\n}\n")
+        return
+    }
     out.push("fn ${reader}(base: u32) -> ${name} {\n")
     for r in 0u32..layout.rows { out.push("    let oe_r${r} = oe_mat_params.data[base + ${r}u];\n") }
     out.push("    return ${name}(\n")
@@ -602,4 +656,98 @@ pub fn MaterialLibrary.bake_text(l: MaterialLibrary, id: str) -> str fails { Mat
     if m.mask is .Some(_) { out.push("    o.opacity = clamp(oe_custom_mask_1(p, params), 0.0, 1.0);\n") }
     out.push(BAKE_AFTER)
     out
+}
+
+/// Naga needs real, reachable entry points for late validation. These sampler
+/// signatures let the compiler type-check user code without any GPU bindings.
+priv const OFFLINE_SURFACE_FUNCTIONS: str = r#"
+fn oe_depth_fade(metres: f32) -> f32 {
+    return clamp(1.0 / max(metres, 1e-4), 0.0, 1.0);
+}
+fn oe_bend_scene(metres: vec2f) {}
+fn oe_sample_grad(slot: u32, uv: vec2f, du: vec2f, dv: vec2f) -> OETexSample {
+    let c = vec3f(
+        fract(uv.x + f32(slot) * 0.01),
+        fract(uv.y),
+        clamp(length(du) + length(dv), 0.0, 1.0),
+    );
+    return OETexSample(c, 1.0, vec3f(0.0, 0.0, 1.0), 0.5, 0.0);
+}
+fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
+    return oe_sample_grad(slot, uv, dpdx(uv), dpdy(uv));
+}
+"#
+
+/// A single validation unit. User function names are separate from the
+/// standard library so the host can reject injected declarations.
+pub struct ShaderProbe {
+    pub source: str
+    pub functions: Vec<str>
+    pub vertex: bool
+    pub entry: str = ""
+}
+
+priv fn MaterialLibrary.probe_functions(l: MaterialLibrary, roots: Vec<str>, vertex: bool) -> ShaderProbe fails { MaterialError } {
+    let names = l.function_order(roots)?
+    let text = std.text.with_capacity(MATERIAL_STDLIB.len + 4096u64)
+    if !vertex { text.push("diagnostic(off, derivative_uniformity);\n") }
+    text.push(MATERIAL_STDLIB)
+    text.push("\n")
+    if !vertex {
+        text.push(OFFLINE_SURFACE_FUNCTIONS)
+        text.push(BUMP_AND_TRIPLANAR)
+    }
+    for name in names {
+        let .Some(f) = l.functions.get_view(name) else { fail .Wrong { message: "unknown materialFunction ${name}" } }
+        push_function(mut text, name, f, expand_repeats(f.body)?)
+    }
+    ShaderProbe { source: move text, functions: move names, vertex }
+}
+
+pub fn MaterialLibrary.probe_function(l: MaterialLibrary, id: str, vertex: bool) -> ShaderProbe fails { MaterialError } {
+    l.probe_functions([id.clone()], vertex)?
+}
+
+pub fn MaterialLibrary.shader_probes(l: MaterialLibrary, id: str) -> Vec<ShaderProbe> fails { MaterialError } {
+    let .Some(m) = l.masters.get_view(id) else { fail .Wrong { message: "unknown material ${in_quotes(id)}" } }
+    let out = Vec.new<ShaderProbe>()
+    let layout = layout_params(m.params)
+    if m.has_fragment() {
+        let fragment = l.probe_functions(roots_of(m), false)?
+        push_param_struct(mut fragment.source, "OEParams_0", layout)
+        let base = "vec3f(0.)"
+        let mask = "1."
+        if expanded(m.surface)? is .Some(body) {
+            fragment.source.push("fn oe_custom_surface_0(p: MaterialInput, params: OEParams_0) -> MaterialOutput {\n${body}\n}\n")
+            fragment.functions.push("oe_custom_surface_0")
+            base = "oe_custom_surface_0(MaterialInput(), OEParams_0()).base"
+        }
+        if expanded(m.mask)? is .Some(body) {
+            fragment.source.push("fn oe_custom_mask_0(p: MaterialInput, params: OEParams_0) -> f32 {\n${body}\n}\n")
+            fragment.functions.push("oe_custom_mask_0")
+            mask = "oe_custom_mask_0(MaterialInput(), OEParams_0())"
+        }
+        fragment.entry = "oe_custom_validate_fs"
+        fragment.source.push("override oe_custom_override: f32 = 1.;\n@fragment fn oe_custom_validate_fs() -> @location(0) vec4f {\nreturn vec4f(${base}, ${mask}) * oe_custom_override;\n}\n")
+        out.push(move fragment)
+    }
+    if expanded(m.vertex)? is .Some(body) {
+        let names = names_in(body)
+        let roots = [r.clone() for r in roots_of(m) if names.contains(r)]
+        let vertex = l.probe_functions(roots, true)?
+        push_param_struct(mut vertex.source, "OEParams_0", layout)
+        vertex.functions.push("oe_custom_vertex_0")
+        vertex.entry = "_oe_validate_vs"
+        vertex.source.push("fn oe_custom_vertex_0(v: VertexInput, params: OEParams_0) -> VertexOutput {\n${body}\n}\n")
+        vertex.source.push(r#"override oe_custom_override: f32 = 1.;
+@vertex fn _oe_validate_vs() -> @builtin(position) vec4f {
+    let _v = VertexInput(vec3f(0.0), vec3f(0.0), vec3f(0.0, 1.0, 0.0), vec2f(0.0), vec4f(1.0), vec3f(0.0), 0.0, 0.0, 0u);
+    let _p = OEParams_0();
+    let _o = oe_custom_vertex_0(_v, _p);
+    return vec4f(_o.offset + _o.normal_world, oe_custom_override);
+}
+"#)
+        out.push(move vertex)
+    }
+    move out
 }

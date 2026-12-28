@@ -1,0 +1,197 @@
+/// model.bake transfers detailed surfaces to a native model. Keep the cheap
+/// model's rig and animation in their original frame and project at rest.
+namespace pe_modeler
+
+priv fn bake_record(mut ctx:pe_plugin.AuthorCtx,side:std.json.Value,other:Option<str>)->std.json.Value fails {pe_plugin.PluginError} {
+    if side.get_view("mesh") is .Some(_) || side.get_view("pieces") is .Some(_) {return side.clone()}
+    let id=comparison_id(side) ?? (other.clone() ?? "")
+    if !world.valid_id(id) {fail pe_plugin.refused("bad_side","Give a model id.","{}")}
+    let rev=text_arg(side,"revision") ?? ctx.revision.clone()
+    let raw=if rev==ctx.revision {ctx.record("assets/${id}.asset.json")? ?? ""} else {ctx.script("model.record",rev,id)?}
+    std.json.Value.parse(raw) catch {_=>fail pe_plugin.refused("unknown_model","No model `$id` at $rev.","{}")}
+}
+
+priv fn bake_brief(v:std.json.Value)->str {
+    if v.get_view("mesh") is .Some(_) || v.get_view("pieces") is .Some(_) {"\"lists\""} else {std.json.encode(v)}
+}
+
+priv fn bake_high(mut ctx:pe_plugin.AuthorCtx,given:std.json.Value,mut credits:Vec<std.json.Value>)->(MeshSet,Vec<art.MaterialTile>,bool) fails {pe_plugin.PluginError} {
+    let sides:Vec<std.json.Value> = if given is .List{items} {[items[i].clone() for i in 0..items.len()]} else {[given.clone()]}
+    if sides.len()==0 || sides.len()>8 {fail pe_plugin.refused("bake_source","high names 1 to 8 models.","{}")}
+    let all=MeshSet{pieces:[],rig:world.Rig.none(),keys:[],maps:[]}
+    let paints=Vec.new<art.MaterialTile>()
+    let bare=true
+    for i in 0..sides.len() {
+        let side=sides[i]
+        let (_,set,_)=resolve_model_side(mut ctx,side)?
+        let rights=bake_record(mut ctx,side,.None)?
+        credits.push(move rights)
+        let maps=bake_tiles(set)?
+        if sides.len()==1 {all.maps=set.maps.clone()}
+        let shift=(i*65536).to_u32()
+        for j in 0..maps.len() {
+            maps[j].slot+=shift
+            paints.push(maps[j].clone())
+        }
+        for j in 0..set.pieces.len() {
+            let p=set.pieces[j].clone()
+            if p.finish is .Some(f) {
+                let mat=f.clone()
+                if mat.texture is .Some(k) {mat.texture=.Some(k+shift)}
+                if mat.emissive_map is .Some(k) {mat.emissive_map=.Some(k+shift)}
+                if mat.relief_map is .Some(k) {mat.relief_map=.Some(k+shift)}
+                p.finish=.Some(move mat)
+            }
+            if p.material_name!="clay" && p.material_name!="material_0" && p.material_name!="default" {bare=false}
+            if !maps.is_empty() {bare=false}
+            for c in p.colors {if c!=[255u8;4] {bare=false;break}}
+            all.pieces.push(move p)
+        }
+    }
+    if all.triangle_count()==0 {fail pe_plugin.refused("bake_source","The detailed side has no triangles.","{}")}
+    (move all,move paints,bare)
+}
+
+priv fn bake_credits(mut out:Fields,args:std.json.Value,records:Vec<std.json.Value>,old:std.json.Value,actor:str) {
+    let distribute=bool_arg(args,"distribute",bool_arg(old,"distribute",true))
+    for r in records {distribute=distribute && bool_arg(r,"distribute",true)}
+    out.put("distribute",distribute)
+    for key in ["license","author"] {
+        let choices=Vec.new<str>()
+        let fallback=if key=="license" {"Original work made for this project"} else if actor.trim().is_empty() {"modeler"} else {actor.clone()}
+        for i in 0..records.len() {
+            let name=text_arg(records[i],key) ?? (if i==0 {fallback.clone()} else {""})
+            if !name.trim().is_empty() && !choices.contains(name) {choices.push(move name)}
+        }
+        if choices.is_empty() {choices.push(move fallback)}
+        out.put(key,text_arg(args,key) ?? std.text.join(choices,"; "))
+    }
+}
+
+priv fn mesh_saved(high:MeshSet,low:MeshSet)->str {
+    let saved=Fields.new()
+    let ratio=|a:u64,b:u64|->f64 {1.0-b.to_f64()/std.num.max(a,1u64).to_f64()}
+    saved.put("triangles",compare_short(ratio(high.triangle_count(),low.triangle_count())))
+    saved.put("vertices",compare_short(ratio(high.vertex_count(),low.vertex_count())))
+    saved.put("bytes",compare_short(ratio(mesh_bytes(high),mesh_bytes(low))))
+    saved.text()
+}
+
+pub fn bake_cmd(mut ctx:pe_plugin.AuthorCtx,args_json:str)->str fails {pe_plugin.PluginError} {
+    let args=std.json.Value.parse(args_json) catch {_=>fail pe_plugin.refused("invalid_request","Arguments must be JSON.","{}")}
+    let .Some(id)=text_arg(args,"id") else {fail pe_plugin.refused("invalid_request","model.bake needs an id.","{}")}
+    if !world.valid_id(id) {fail pe_plugin.refused("invalid_id","Invalid model id `$id`.","{}")}
+    let .Some(given)=args.get_view("high") else {fail pe_plugin.refused("bake_source","Give the detailed model or a list of models.","{}")}
+    let .Some(low)=args.get_view("low") else {fail pe_plugin.refused("bad_side","Give the cheap model to receive maps.","{}")}
+    let dry=bool_arg(args,"dryRun",false)
+    let mode=text_arg(args,"to") ?? "maps"
+    let vertices=mode=="vertices" || mode=="vertex"
+    if !vertices && mode!="maps" {fail pe_plugin.refused("bake_target","Choose maps or vertices.","{}")}
+    let old=if ctx.record("assets/${id}.asset.json")? is .Some(raw) {
+        std.json.Value.parse(raw) catch {_=>fail pe_plugin.refused("bad_asset","Invalid asset `$id`.","{}")}
+    } else {std.json.object().finish()}
+    if old.get_view("settings") is .Some(s) && s.get_view(RECORD_FIELD) is .Some(_) {
+        fail pe_plugin.refused("recipe_model","`$id` is built from a recipe, which this would replace.","{\"fix\":\"Choose another id.\"}")
+    }
+    let other=comparison_id(given)
+    let (_,target,_)=resolve_model_side(mut ctx,low,other,true)?
+    let credits:Vec<std.json.Value> = [bake_record(mut ctx,low,other)?]
+    let (high,tiles,bare)=bake_high(mut ctx,given,mut credits)?
+    let notices=Vec.new<str>()
+    let chosen=bake_selected(target,args,mut notices)?
+    let names=Vec.new<str>()
+    for p in high.pieces {if !names.contains(p.name) {names.push(p.name.clone())}}
+    let apart=names.len()>1 && bool_arg(args,"match",true)
+    let matched=Vec.new<str>()
+    for i in chosen {
+        let name=target.pieces[i].name
+        if !names.contains(name) {apart=false}
+        if !matched.contains(name) {matched.push(name.clone())}
+    }
+    let source=bake_surface(high)
+    let ask=bake_options(args,source,apart,vertices,bare)?
+    if ask.curvature {source.bends=bake_bends(high)}
+    let bright=for p in high.pieces {if p.finish is .Some(f) && f.glow!=[0.0f32;3] {break true}} else {false}
+    if !bright {ask.files=[s.clone() for s in ask.files if s!="emission"]}
+    let extrude=bake_distance(args,"extrude")?
+    let reach=bake_distance(args,"reach")?
+    let inherited=bake_tiles(target)?
+    let original=mesh_rest(target)
+    let fresh=false
+    let groups=Vec.new<Vec<u64>>()
+    if !vertices {
+        let (unwrap,sheets)=bake_groups(target,chosen,text_arg(args,"uv"))?
+        fresh=unwrap
+        groups=move sheets
+        if fresh {bake_unwrap(mut target,chosen,ask.edge)?}
+    }
+    let drawn=mesh_rest(target)
+    let surface=bake_surface(drawn)
+    let cage=bake_cage(drawn,surface,high,source,apart,extrude,reach)
+    let files=Fields.new()
+    let tally=BakeTally{}
+    let texel=0.0
+    if vertices {
+        tally=bake_vertices(ask,high,source,tiles,drawn,surface,cage,chosen,mut target)
+    } else {
+        let next=0u32
+        if chosen.len()==target.pieces.len() {target.maps=[]}
+        else {for tile in inherited {next=std.num.max(next,tile.slot+1)}}
+        for i in 0..groups.len() {
+            let sheet=bake_sheet(ask,high,source,tiles,drawn,surface,cage,original,inherited,groups[i])?
+            bake_add_tally(mut tally,sheet.tally)
+            texel=kernel.max(texel,sheet.texel)
+            next=bake_dress(mut target,groups[i],sheet,next)?
+            bake_retained(mut ctx,ask,mut sheet,i,groups.len(),mut files)
+        }
+    }
+    let cooked=cook_layers("bake:$id",target,[])?
+    let length=cooked.bytes.len()
+    let ready=mesh_rest(target)
+    ready.maps=target.maps.clone()
+    let metrics=measure_mesh_comparison(high,ready,40000,0.0,0x5eedu64,true)
+    let out=Fields.new()
+    out.put("id",id)
+    out.put("digest",cooked.digest)
+    out.put("bytes",length)
+    out.put("triangles",ready.triangle_count())
+    let trouble=bake_trouble(tally,surface)
+    bake_report(mut out,ask,cage,tally,texel,groups.len(),fresh,surface.size.to_f64(),trouble)
+    if !files.is_empty() {out.raw("files",files.text())}
+    if apart {matched.sort();out.put("matched",matched)}
+    if !notices.is_empty() {out.put("notices",notices)}
+    out.put("goodTo",metrics.good_to)
+    out.put("verdict",metrics.verdict)
+    out.raw("saved",mesh_saved(high,ready))
+    let high_name=if given is .List{items} {std.text.join([comparison_id(items[i]) ?? "inline" for i in 0..items.len()]," + ")} else {comparison_id(given) ?? "inline"}
+    let views=bake_views(args,tally,trouble,surface.size.to_f64())
+    compare_pictures(mut ctx,views,high_name,high,id,ready,metrics,mut out,true)?
+    if dry {out.put("dryRun",true)}
+    else {
+        let dig=ctx.keep("model",move cooked.bytes)
+        let spec=Fields.new()
+        if given is .List{items} {spec.raw("high",glb_list([bake_brief(items[i]) for i in 0..items.len()]))}
+        else {spec.raw("high",bake_brief(given))}
+        spec.raw("low",bake_brief(low))
+        spec.put("size",ask.edge)
+        let settings=Fields.new()
+        if credits[0].get_view("settings") is .Some(.Object{keys,values}) {
+            for i in 0..keys.len() {
+                if keys[i]!=RECORD_FIELD && keys[i]!="modelerHistory" && keys[i]!="levels" && keys[i]!="bake" && keys[i]!="files" {
+                    settings.put(keys[i],values[i])
+                }
+            }
+        }
+        settings.raw("bake",spec.text())
+        let asset=Fields.new()
+        asset.put("digest",dig)
+        asset.put("format","model")
+        asset.put("source","assets/data/${dig}.model")
+        asset.put("bytes",length)
+        bake_credits(mut asset,args,credits,old,ctx.actor)
+        asset.raw("settings",settings.text())
+        ctx.write("assets/${id}.asset.json",asset.text())
+        ctx.lean=true
+    }
+    out.text()
+}

@@ -1,0 +1,79 @@
+/// The workers that project eligible skins also transform their probe
+/// occluders. The ordered light writer chooses the final split after it
+/// knows what fits, applying the current tint, coverage and held offset.
+/// Caching bounds before translation avoids accumulating rounding error
+/// when an animation beat is held across several moving frames.
+namespace pe_render
+
+@derive(Copy)
+struct PreparedJoint {
+    source: SkinBox
+    bounds: Option<BoxSpan>
+}
+
+struct PreparedSkinLight {
+    origin: pe_math.Mat4 = pe_math.Mat4.identity()
+    pose: u64 = 0u64
+    joints: Vec<PreparedJoint> = []
+    retained: bool = false
+}
+
+priv fn PreparedSkinLight.matches(light: PreparedSkinLight, source: [SkinBox], origin: pe_math.Mat4, stamp: u64) -> bool {
+    if light.pose != stamp || light.origin != origin || light.joints.len() != source.len() { return false }
+    for i in 0u64..source.len() { if source[i] != light.joints[i].source { return false } }
+    true
+}
+
+/// Retain both the ordinary and split choice by leaving the whole-piece
+/// bounds on PosedPiece. PreparedSkinLight holds only the optional split.
+fn SkinSections.prepare_light(
+    mut work: SkinSections, index: u64, p: PiecePoses, poses: [PoseModel], shapes: [BounceModel],
+    compact: bool, available: u64
+) {
+    let row: view PosedPart = p.parts[index]
+    let m = row.model.to_u64()
+    work.light_ready = false
+    if m >= shapes.len() || m >= poses.len() || work.rows.is_empty() || available < 2u64 { return }
+    let .Some(pose) = p.pose_of(index) else { return }
+    let parts: [BouncePiece] = shapes[m].pieces
+    if parts.len() != work.rows.len() || poses[m].shapes.len() != parts.len() { return }
+    let origin = if row.drift is .Some(_) { row.held ?? row.stood } else { row.stood }
+    while work.lights.len() < parts.len() { work.lights.push(PreparedSkinLight {}) }
+    work.lights.truncate(parts.len())
+    for i in 0u64..parts.len() {
+        let shape: view BouncePiece = parts[i]
+        let bent: view PoseShape = poses[m].shapes[i]
+        let source: [SkinBox] = if compact { shape.compact_joints.view_of() } else { shape.joints.view_of() }
+        let limit = if compact { shape.probe_budget(row.stood, 0u64, available) } else { available }
+        work.lights[i].retained = false
+        if !shape.skinned || !(bent.weights is .None) || source.len() < 2u64 || source.len() > limit
+            || shape.rest.moved(origin).radius() <= 0.4f32 {
+            work.lights[i].joints.clear()
+            continue
+        }
+        let stamp = p.pieces[row.first.to_u64() + i].pose
+        if row.need == .Kept && work.lights[i].matches(source, origin, stamp) {
+            work.lights[i].retained = true
+            continue
+        }
+        let start = pose.starts[bent.skin ?? 0u64]
+        work.lights[i].joints.clear()
+        work.lights[i].pose = stamp
+        work.lights[i].origin = origin
+        for j in source {
+            let joint = pose.joints[start + j.joint.to_u64()]
+            let bounds: Option<BoxSpan> = if no_size(joint) { .None } else { .Some(j.span.moved(origin.mul_mat4(joint))) }
+            work.lights[i].joints.push(PreparedJoint { source: j, bounds })
+        }
+    }
+    work.light_ready = true
+}
+
+fn PiecePoses.prepared_joints(p: PiecePoses, own: u64, i: u64, source: [SkinBox], origin: pe_math.Mat4) -> [PreparedJoint] from { p } {
+    if own >= p.sections.len() { return p.no_prepared_joints.view_of() }
+    let part: view SkinSections = p.sections[own]
+    if !part.light_ready || i >= part.lights.len() { return p.no_prepared_joints.view_of() }
+    let result: view PreparedSkinLight = part.lights[i]
+    if result.origin != origin || result.joints.len() != source.len() { return p.no_prepared_joints.view_of() }
+    result.joints.view_of()
+}

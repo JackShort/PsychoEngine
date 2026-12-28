@@ -1,0 +1,168 @@
+/// Adaptive surface refinement shared by source triangles and interior
+/// cut sheets. Whether to halve an edge depends only on its two ends.
+namespace pe_destruction
+
+@derive(Copy, Eq, Hash)
+struct WCutKey { solid: u32, a: u32, b: u32 }
+
+fn wr_cut_order(x: WCutKey, y: WCutKey) -> Ordering {
+    if x.solid != y.solid { return x.solid.cmp(y.solid) }
+    if x.a != y.a { return x.a.cmp(y.a) }
+    x.b.cmp(y.b)
+}
+
+@derive(Copy)
+struct WCutEdge { ends: [pe_math.Vec3;2], third: [u32;2] }
+
+struct WCuts {
+    keys: Vec<WCutKey>
+    slots: Map<WCutKey,u64>
+    edges: Vec<Vec<WCutEdge>>
+}
+
+fn WCuts.new() -> WCuts { WCuts { keys: [], slots: Map.new<WCutKey,u64>(), edges: [] } }
+
+fn WCuts.entry(mut cuts: WCuts, key: WCutKey) -> u64 {
+    if cuts.slots.get_cloned(key) is .Some(i) { return i }
+    let i = cuts.edges.len()
+    cuts.keys.push(key)
+    cuts.slots.insert(key,i)
+    cuts.edges.push([])
+    i
+}
+
+fn WCuts.add(mut cuts: WCuts, solid: u32, p: WCorner, q: WCorner, a: u32, b: u32, third: [u32; 2]) {
+    if a < b && p.p != q.p {
+        let index = cuts.entry(WCutKey { solid, a, b })
+        cuts.edges[index].push(WCutEdge { ends: [q.p,p.p], third: [third[1],third[0]] })
+    }
+}
+
+fn wr_refine<T: Copy>(t: [T;3], halves: |T,T| -> Option<T>, position: |T| -> pe_math.Vec3, depth: u32, mut out: Vec<[T;3]>) {
+    if depth == 0u32 { out.push([t[0],t[1],t[2]]); return }
+    let mid = [t[0],t[1],t[2]]
+    let n = 0u64
+    let single = 0u64
+    let absent = 0u64
+    for k in 0u64..3u64 {
+        if halves(t[k],t[(k+1u64)%3u64]) is .Some(m) {
+            mid[k] = m
+            single = k
+            n += 1u64
+        } else { absent = k }
+    }
+    let d = depth-1u32
+    if n == 0u64 {
+        out.push([t[0],t[1],t[2]])
+    } else if n == 3u64 {
+        wr_refine([t[0],mid[0],mid[2]],halves,position,d,mut out)
+        wr_refine([mid[0],t[1],mid[1]],halves,position,d,mut out)
+        wr_refine([mid[2],mid[1],t[2]],halves,position,d,mut out)
+        wr_refine(mid,halves,position,d,mut out)
+    } else if n == 1u64 {
+        let k = single
+        let other = t[(k+2u64)%3u64]
+        wr_refine([t[k],mid[k],other],halves,position,d,mut out)
+        wr_refine([mid[k],t[(k+1u64)%3u64],other],halves,position,d,mut out)
+    } else {
+        let k = (absent+2u64)%3u64
+        let a = t[k]
+        let b = t[(k+1u64)%3u64]
+        let c = t[(k+2u64)%3u64]
+        let m = mid[k]
+        let other = mid[(k+2u64)%3u64]
+        wr_refine([a,m,other],halves,position,d,mut out)
+        if position(m).distance_squared(position(c)) <= position(b).distance_squared(position(other)) {
+            wr_refine([m,b,c],halves,position,d,mut out)
+            wr_refine([m,c,other],halves,position,d,mut out)
+        } else {
+            wr_refine([m,b,other],halves,position,d,mut out)
+            wr_refine([b,c,other],halves,position,d,mut out)
+        }
+    }
+}
+
+fn wr_change(f: WCells, left: WCorner, right: WCorner, i: u32, j: u32) -> WCorner {
+    let reverse = wr_bit_order(WBits { xyz: left.p.to_bits() },WBits { xyz: right.p.to_bits() }) is .Greater
+    let a = if reverse { right } else { left }
+    let b = if reverse { left } else { right }
+    let x = f.gap(a.p,i,j)
+    let y = f.gap(b.p,i,j)
+    let t = if x == y { 0.5f32 } else { std.f32.clamp(x/(x-y),0.0f32,1.0f32) }
+    a.mix(b,if t == 0.5f32 { 0.500001f32 } else { t })
+}
+
+fn wr_heart(f: WCells, t: [WCorner;3], at: [u32;3]) -> WCorner {
+    let u = [0.0f32;3]
+    let v = [0.0f32;3]
+    for k in 0u64..3u64 {
+        let p = f.bend(t[k].p)
+        let a = f.sites[at[0].to_u64()].distance_squared(p)
+        u[k] = f.sites[at[1].to_u64()].distance_squared(p) - a
+        v[k] = f.sites[at[2].to_u64()].distance_squared(p) - a
+    }
+    let n = pe_math.Vec3.from_array(u).cross(pe_math.Vec3.from_array(v))
+    let w = n.div(pe_math.Vec3.splat(n.x+n.y+n.z))
+    if !w.is_finite() || w.min_element() <= 0.02f32 { w = pe_math.Vec3.splat(1.0f32/3.0f32) }
+    t[0].mix(t[1],w.y/(w.x+w.y)).mix(t[2],w.z)
+}
+
+fn wr_append(mut out: Vec<WTriangle>, t: WTriangle, corners: [WCorner;3], cell: u32) {
+    let area = corners[1].p.sub(corners[0].p).cross(corners[2].p.sub(corners[0].p)).length_squared()
+    if area > 1.0e-14f32 { out.push(WTriangle { corners, solid: t.solid, piece: t.piece, cell }) }
+}
+
+fn wr_divide(f: WCells, source: [WTriangle], whole: [Option<u32>], step: f32) -> (Vec<WTriangle>,WCuts) {
+    let out = Vec.with_capacity<WTriangle>(source.len()*2u64)
+    let cuts = WCuts.new()
+    let small = Vec.new<[WCorner;3]>()
+    let halves = |a: WCorner,b: WCorner| -> Option<WCorner> {
+        let length = a.p.distance(b.p)
+        if length > step && f.border(a.p.add(b.p).scale(0.5f32),length) { .Some(a.mix(b,0.5f32)) } else { .None }
+    }
+    let pos = |c: WCorner| -> pe_math.Vec3 { c.p }
+    for t in source {
+        if whole[t.solid.to_u64()] is .Some(cell) {
+            out.push(WTriangle { corners: t.corners, solid: t.solid, piece: t.piece, cell })
+            continue
+        }
+        small.clear()
+        wr_refine(t.corners,halves,pos,14u32,mut small)
+        for cs in small {
+            let at = [f.at(cs[0].p),f.at(cs[1].p),f.at(cs[2].p)]
+            if at[0] == at[1] && at[1] == at[2] {
+                out.push(WTriangle { corners: cs, solid: t.solid, piece: t.piece, cell: at[0] })
+            } else if at[0] != at[1] && at[1] != at[2] && at[2] != at[0] {
+                let edges = cs
+                for k in 0u64..3u64 {
+                    let j = (k+1u64)%3u64
+                    edges[k] = wr_change(f,cs[k],cs[j],at[k],at[j])
+                }
+                let heart = wr_heart(f,cs,at)
+                for k in 0u64..3u64 {
+                    let j = (k+1u64)%3u64
+                    let h = (k+2u64)%3u64
+                    wr_append(mut out,t,[cs[k],edges[k],heart],at[k])
+                    wr_append(mut out,t,[cs[k],heart,edges[h]],at[k])
+                    cuts.add(t.solid,edges[k],heart,at[k],at[j],[WR_NONE,at[h]])
+                    cuts.add(t.solid,heart,edges[h],at[k],at[h],[at[j],WR_NONE])
+                }
+            } else {
+                let k = if at[0] == at[1] { 2u64 } else if at[0] == at[2] { 1u64 } else { 0u64 }
+                let a = cs[k]
+                let b = cs[(k+1u64)%3u64]
+                let c = cs[(k+2u64)%3u64]
+                let own = at[k]
+                let other = at[(k+1u64)%3u64]
+                let m = wr_change(f,a,b,own,other)
+                let n = wr_change(f,a,c,own,other)
+                wr_append(mut out,t,[a,m,n],own)
+                wr_append(mut out,t,[m,b,c],other)
+                wr_append(mut out,t,[m,c,n],other)
+                cuts.add(t.solid,m,n,own,other,[WR_NONE;2])
+                cuts.add(t.solid,n,m,other,own,[WR_NONE;2])
+            }
+        }
+    }
+    (move out,move cuts)
+}

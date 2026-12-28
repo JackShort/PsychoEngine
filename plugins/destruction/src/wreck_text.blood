@@ -173,7 +173,7 @@ priv fn put_wreck(mut t: StateText, wk: Wreck) {
     }
     t.close(93u8)
     t.key("cut")
-    t.counts(wk.cut.view_of())
+    wk.cut.write(mut t)
     t.key("lies")
     t.open(123u8)
     for i in 0u64..wk.lies.len() {
@@ -241,7 +241,26 @@ priv fn put_wreck(mut t: StateText, wk: Wreck) {
     t.close(125u8)
 }
 
-priv fn put_live(mut t: StateText, live: pe_codec.SortedMap<Wreck>) {
+priv fn put_live(mut t: StateText, live: WreckLive) {
+    t.open(123u8)
+    for i in 0u64..live.rows.len() {
+        t.key(live.rows[i].id)
+        put_wreck(mut t, live.rows[i].wreck)
+    }
+    t.close(125u8)
+}
+
+/// Serializes `WreckLive` as a JSON map in deterministic entity-ID order (matching `serde_json::to_vec(&live)`).
+pub fn put_live_bytes(live: WreckLive) -> Vec<u8> {
+    let t = StateText.new(false)
+    put_live(mut t, live)
+    let StateText { bytes, .. } = move t
+    bytes.into_vec()
+}
+
+/// Serializes a `SortedMap<Wreck>` in deterministic entity-ID order for parity tests against `WreckLive`.
+pub fn put_sorted_live_bytes(live: pe_codec.SortedMap<Wreck>) -> Vec<u8> {
+    let t = StateText.new(false)
     t.open(123u8)
     let keys = live.keys_cloned()
     for i in 0u64..keys.len() {
@@ -251,6 +270,8 @@ priv fn put_live(mut t: StateText, live: pe_codec.SortedMap<Wreck>) {
         }
     }
     t.close(125u8)
+    let StateText { bytes, .. } = move t
+    bytes.into_vec()
 }
 
 priv fn put_log(mut t: StateText, log: BreakLog) {
@@ -279,6 +300,20 @@ priv fn put_log(mut t: StateText, log: BreakLog) {
     }
     t.close(93u8)
     t.key_count("sequence", log.sequence)
+    if !log.playback.is_empty() {
+        t.key("playback")
+        t.open(91u8)
+        for pair in log.playback {
+            t.item()
+            t.open(91u8)
+            t.item()
+            t.count(pair.0)
+            t.item()
+            t.count(pair.1)
+            t.close(93u8)
+        }
+        t.close(93u8)
+    }
     t.close(125u8)
 }
 
@@ -481,7 +516,7 @@ priv fn put_rest(mut t: StateText, w: Wrecks) {
 }
 
 pub fn Wrecks.save_bytes(w: Wrecks) -> Vec<u8> {
-    let short = w.fields.len() == 0u64
+    let short = !w.clock.used() && w.fields.len() == 0u64
         && w.next_field == 0u32
         && !w.unions_dirty
         && w.caches.len() == 0u64
@@ -503,6 +538,14 @@ pub fn Wrecks.save_bytes(w: Wrecks) -> Vec<u8> {
         t.key("log")
         put_log(mut t, w.log)
         put_rest(mut t, w)
+        if w.clock.used() {
+            t.key("clock")
+            t.open(123u8)
+            t.key("pausedAt")
+            if w.clock.paused_at is .Some(n) { t.count(n) } else { t.bytes.push_str("null") }
+            t.key_count("skipped", w.clock.skipped)
+            t.close(125u8)
+        }
         t.close(125u8)
     }
     let StateText { bytes, .. } = move t

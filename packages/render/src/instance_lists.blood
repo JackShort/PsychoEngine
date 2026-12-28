@@ -50,9 +50,48 @@ pub struct InstanceLists {
     /// Pieces and draws of each map of the sun.
     pub sun_parts: [u32; 5] = [0u32; 5]
     pub sun_draws: [u32; 5] = [0u32; 5]
+    /// Number of actors served by the compact single-worker prop path in the last `prepare`.
+    pub fixed_hits: u64 = 0u64
     priv ranges: Vec<MasterRange>
     priv loose_boxes: Vec<PieceBounds>
     priv cut_casters: Vec<CutCaster>
+}
+
+/// Compact per-frame visual telemetry totals (`Visuals::frame_totals`, ER-113).
+@derive(Copy, Eq, Show)
+pub struct VisualFrameTotals {
+    pub entities: u64
+    pub models: u64
+    pub visible: u32
+    pub hidden: u32
+    pub families: [u32; 8]
+    pub parts_submitted: u32
+    pub parts_culled: u32
+    pub parts_fine: u32
+    pub parts_shadow: u32
+    pub parts_transparent: u32
+    pub opaque_triangles: u32
+    pub transparent_triangles: u32
+    pub shadow_triangles: u32
+}
+
+pub fn InstanceLists.frame_totals(l: InstanceLists) -> VisualFrameTotals {
+    let s = l.stats
+    VisualFrameTotals {
+        entities: l.actor_count()
+        models: l.models.len()
+        visible: s.visible
+        hidden: s.hidden
+        families: s.families
+        parts_submitted: s.submitted
+        parts_culled: s.culled
+        parts_fine: s.high
+        parts_shadow: s.shadow
+        parts_transparent: s.transparent
+        opaque_triangles: s.opaque_triangles
+        transparent_triangles: s.transparent_triangles
+        shadow_triangles: s.shadow_triangles
+    }
 }
 
 pub fn InstanceLists.new(move models: Vec<DrawModel>, move actors: Vec<SceneActor>) -> InstanceLists {
@@ -81,17 +120,34 @@ pub fn InstanceLists.actor_count(l: InstanceLists) -> u64 {
 /// Takes all actors out, to change which there are. They keep what is known of them.
 pub fn InstanceLists.take_actors(mut l: InstanceLists) -> Vec<SceneActor> {
     let all: Vec<SceneActor> = []
-    for i in 0u64..l.groups.len() { all.append_move(std.mem.take(mut l.groups[i].actors)) }
+    for i in 0u64..l.groups.len() {
+        l.groups[i].props.clear()
+        all.append_move(std.mem.take(mut l.groups[i].actors))
+    }
+    for m in 0u64..l.models.len() { l.models[m].roots.clear() }
     all
 }
 
 pub fn InstanceLists.set_actors(mut l: InstanceLists, move actors: Vec<SceneActor>) {
     let groups = (actors.len() + ACTORS_PER_GROUP - 1u64) / ACTORS_PER_GROUP
     l.groups.truncate(groups)
-    while l.groups.len() < groups { l.groups.push(ActorGroup { index: l.groups.len().to_u32(), actors: [], lists: ActorLists.new() }) }
-    for i in 0u64..groups { l.groups[i].actors.clear() }
+    while l.groups.len() < groups { l.groups.push(ActorGroup { index: l.groups.len().to_u32(), actors: [], lists: ActorLists.new(), props: CompactProps.new() }) }
+    for i in 0u64..groups {
+        l.groups[i].actors.clear()
+        l.groups[i].props.clear()
+    }
+    for m in 0u64..l.models.len() { l.models[m].roots.clear() }
     let i = 0u64
     for a in move actors {
+        for k in 0u64..a.parts.len() {
+            let slot = a.parts[k].model.to_u64()
+            if slot < l.models.len() {
+                let n = l.models[slot].roots.len()
+                if n == 0u64 || l.models[slot].roots[n - 1u64] != i {
+                    l.models[slot].roots.push(i)
+                }
+            }
+        }
         l.groups[i / ACTORS_PER_GROUP].actors.push(move a)
         i += 1u64
     }
@@ -99,37 +155,96 @@ pub fn InstanceLists.set_actors(mut l: InstanceLists, move actors: Vec<SceneActo
 
 /// Makes the pieces of all actors anew, as after a detailed mesh has loaded or materials have changed.
 pub fn InstanceLists.forget(mut l: InstanceLists) {
-    for g in 0u64..l.groups.len() { for i in 0u64..l.groups[g].actors.len() { l.groups[g].actors[i].forget() } }
+    for g in 0u64..l.groups.len() {
+        l.groups[g].props.clear()
+        for i in 0u64..l.groups[g].actors.len() { l.groups[g].actors[i].forget() }
+    }
+}
+
+/// Invalidates only actors that use `slot` (`Planner::forget_model`, ER-113).
+pub fn InstanceLists.forget_model(mut l: InstanceLists, slot: u64) {
+    if slot >= l.models.len() { return }
+    for idx in l.models[slot].roots {
+        let (g, a) = (idx / ACTORS_PER_GROUP, idx % ACTORS_PER_GROUP)
+        if g < l.groups.len() && a < l.groups[g].actors.len() {
+            l.groups[g].props.invalidate(a)
+            l.groups[g].actors[a].forget()
+        }
+    }
+}
+
+/// Live whole-model detail multiplier on compact views (`Visuals::set_model_bias`, 49d97974a).
+/// Offline captures and full profiles reset this to `1.0`.
+pub fn InstanceLists.set_model_bias(mut l: InstanceLists, bias: f32) {
+    l.frame.model_bias = bias
+}
+
+/// Computes the live whole-model detail bias from profile and scalability (`render.rs`, 49d97974a).
+@deterministic
+pub fn live_model_bias(offline: bool, live: bool, compact: bool, cluster_error_scale: f32) -> f32 {
+    if !offline && live && compact { pe_math.f32_clamp(cluster_error_scale, 1.0f32, 3.0f32) } else { 1.0f32 }
+}
+
+/// Effective split-proxy budget (`visual.rs`, 49d97974a): low geometry on compact (`model_bias >= 2.0`)
+/// uses one whole bounce proxy per piece.
+@deterministic
+pub fn effective_split_limit(proxy_limit: u64, model_bias: f32) -> u64 {
+    if model_bias >= 2.0f32 { 0u64 } else { std.num.min(proxy_limit, SPLIT_BOXES) }
 }
 
 /// The world is told from another origin. Everything in it comes `by` further.
 pub fn InstanceLists.shift(mut l: InstanceLists, by: pe_math.Vec3) {
-    for g in 0u64..l.groups.len() { for i in 0u64..l.groups[g].actors.len() { l.groups[g].actors[i].shift(by) } }
+    for g in 0u64..l.groups.len() {
+        l.groups[g].props.clear()
+        for i in 0u64..l.groups[g].actors.len() { l.groups[g].actors[i].shift(by) }
+    }
 }
 
 /// Goes through all actors. `frame` holds what this picture asks about, `states` where the world says
 /// that they are, and `posed` the pieces that something else moves.
 pub fn InstanceLists.prepare(mut l: InstanceLists, states: [ActorState], posed: [PosedPiece]) {
-    l.fill(states, posed)
+    l.frame.cache_frame()
+    l.fill(states, posed, [])
     l.gather()
 }
 
 /// The same with the poses that `PiecePoses.make` has found. Its tables then hold the joints and shapes of
 /// all that something sees.
-pub fn InstanceLists.prepare_posed(mut l: InstanceLists, states: [ActorState], poses: [PoseModel], mut posed: PiecePoses) {
-    l.fill(states, posed.pieces)
+pub fn InstanceLists.prepare_posed(
+    mut l: InstanceLists, states: [ActorState], poses: [PoseModel], mut posed: PiecePoses,
+    shapes: [BounceModel] = [], compact: bool = false, available: u64 = 0u64
+) {
+    l.frame.cache_frame()
+    posed.project_skins(l)
+    posed.prepare_sections(l, states, poses, shapes, compact, available)
+    l.fill(states, posed.pieces, posed.parts, posed.sections)
     posed.open()
     for g in 0u64..l.groups.len() { l.groups[g].send(poses, mut posed) }
     l.gather()
 }
 
-priv fn InstanceLists.fill(mut l: InstanceLists, states: [ActorState], posed: [PosedPiece]) {
+priv fn InstanceLists.fill(mut l: InstanceLists, states: [ActorState], posed: [PosedPiece], parts: [PosedPart], sections: [SkinSections] = []) {
     let groups = std.mem.take(mut l.groups)
     let f: view ListFrame = l.frame
     let models: [DrawModel] = l.models
-    std.sync.SimPool.par_chunks_mut<ActorGroup>(mut groups.slice_mut(0u64, groups.len()), 1u64, |_: u64, mut group: [ActorGroup]| {
-        group[0u64].fill(f, models, states, posed)
-    })
+    let compact_group = f.split_limit == 0u64 || f.model_bias >= 2.0f32
+    if !prepare_parallel() {
+        for g in 0u64..groups.len() {
+            if f.audit {
+                groups[g].fill(f, models, states, posed, parts, sections)
+            } else {
+                groups[g].fill_direct(f, models, states, posed, parts, sections)
+            }
+        }
+    } else {
+        prepare_fill<ActorGroup>(mut groups.slice_mut(0u64, groups.len()), 1u64, |_: u64, mut group: ActorGroup| {
+            if !f.audit && compact_group {
+                group.fill_direct(f, models, states, posed, parts, sections)
+            } else {
+                group.fill(f, models, states, posed, parts, sections)
+            }
+        })
+    }
     l.groups = move groups
 }
 
@@ -185,8 +300,10 @@ priv fn InstanceLists.join(mut l: InstanceLists) {
     l.ranges.clear()
     l.has_wind = false
     l.stats = ListStats {}
+    l.fixed_hits = 0u64
     for g in 0u64..l.groups.len() {
         let own: view ActorLists = l.groups[g].lists
+        l.fixed_hits += own.fixed_hits
         for p in own.placed {
             let cut = p
             if p.row is .Some(object) {
@@ -264,8 +381,14 @@ pub struct OtherCasters {
 pub fn InstanceLists.sun_state(l: InstanceLists, others: OtherCasters) -> SunState {
     let s = l.sums
     let .Some(maps) = l.frame.sun else { return s }
-    let wind = l.frame.wind != 0.0f32 && (others.meshes > 0u32 || others.any || l.has_wind)
-    let gust = if wind { (std.f32.to_bits(l.frame.wind).to_u64() << 32u64) | std.f32.to_bits(l.frame.wind_clock).to_u64() } else { 0u64 }
+    others.sun_state(s, maps, l.has_wind, l.frame.wind, l.frame.wind_clock)
+}
+
+/// The landscape and its copies cast even when the level has no actor models.
+fn OtherCasters.sun_state(others: OtherCasters, initial: SunState, maps: [OrthoFrustum; 5], moving: bool, strength: f32, clock: f32) -> SunState {
+    let s = initial
+    let wind = strength != 0.0f32 && (others.meshes > 0u32 || others.any || moving)
+    let gust = if wind { (std.f32.to_bits(strength).to_u64() << 32u64) | std.f32.to_bits(clock).to_u64() } else { 0u64 }
     let mix = |to: u64, v: u64| -> u64 { to.wrapping_mul(0x100000001b3u64) ^ v }
     for k in 0u64..SUN_CASCADES {
         s.wind[k] = wind && !maps[k].calm
@@ -292,7 +415,7 @@ pub fn InstanceLists.sun_state(l: InstanceLists, others: OtherCasters) -> SunSta
 }
 
 /// Whether a wide map that draws only some of its tiles draws this box.
-priv fn tile_due(maps: [OrthoFrustum; 5], tiles: [Option<SunTiles>; 2], k: u64, center: pe_math.Vec3, half: pe_math.Vec3) -> bool {
+fn tile_due(maps: [OrthoFrustum; 5], tiles: [Option<SunTiles>; 2], k: u64, center: pe_math.Vec3, half: pe_math.Vec3) -> bool {
     if k < 2u64 || k - 2u64 >= CASCADE_DISTANT { return true }
     match tiles[k - 2u64] {
         .Some(due) => due.touches(maps[k].rect(center, half.add(pe_math.Vec3.splat(SUN_PAD))))

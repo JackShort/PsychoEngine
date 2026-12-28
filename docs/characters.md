@@ -2,41 +2,35 @@
 
 A character is a regular model asset. Assemble a body, skinned clothing, a face and rigid props once. Play the resulting model with the existing `Visual` component and animation controls. Its coarse and fine geometry share the reference rig, socket nodes, animation clips, facial controls, event timing and motion index. The build needs only the selected character asset for playback. Keep the original body and selected donors available in the authoring project for edits.
 
-| CLI or Psychoscript | MCP with `engine mcp --tools models` | Purpose |
+| CLI or Venom authoring program | MCP with `engine mcp --tools models` | Purpose |
 | --- | --- | --- |
 | `models.character` | `models_character` | Inspect a package or preview edits with poses and fit diagnostics |
 | `models.assemble` | `models_assemble` | Bake a reversible outfit into a new project model |
 | `models.cast` | `models_cast` | Find registered characters by actions, measurements, expressions and sockets |
 
-CLI and MCP calls include a session. Psychoscript `call` binds the session. As with [model preparation](models.md), use `base` and a fresh `requestKey` on writes. Pass `dryRun:true` for a preview without publication.
+CLI and MCP calls include a session. Inside `script.run`, the host binds the session and resolves `$revision` to the result of the last successful edit. As with [model preparation](models.md), use `base` and a fresh `requestKey` on writes. Pass `dryRun:true` for a preview without publication.
 
 ## Dress a character
 
-This `script.run` body assumes a prepared `walker` with a `take-seat` clip and left hand, a compatible weighted `uniform` and a rigid `lantern`. Adjust the region and fit intervals to your source. The acceptance fixture builds all inputs locally, including a separate face.
+Run [dress-character.venom](../examples/programs/dress-character.venom) with `script.run`. Pass the file contents as `source`, a fresh `requestKey` and the following object as `input`. The program previews the requested parts at bind, assembles compatible outfits and searches the cast at the resulting revision. This example assumes a prepared `walker` with a `take-seat` clip and left hand, a compatible weighted `uniform` and a rigid `lantern`. Adjust the region and fit intervals to your source.
 
-```js
-const profile = {
-  actions: {sit:"take-seat"},
-  regions: {trim:[1,2]},
-  sockets: {grip:{role:"hand.L",offset:[0,-0.166,0.026],accepts:["lantern"]}}
+```json
+{
+  "source": "walker",
+  "id": "guide",
+  "profile": {
+    "actions": {"sit": "take-seat"},
+    "regions": {"trim": [1, 2]},
+    "sockets": {"grip": {"role": "hand.L", "offset": [0, -0.166, 0.026], "accepts": ["lantern"]}}
+  },
+  "parts": {
+    "light": {"asset": "lantern", "socket": "grip", "kind": "lantern"},
+    "jacket": {"optional": true, "options": [
+      {"asset": "uniform", "hide": ["trim"], "fit": {"height": [1.88, 2.02], "shoulderSpan": [0.62, 0.68]}}
+    ]}
+  },
+  "requires": {"actions": ["sit"], "accepts": ["lantern"], "parts": ["light"]}
 }
-const parts = {
-  light: {asset:"lantern",socket:"grip",kind:"lantern"},
-  jacket: {optional:true,options:[
-    {asset:"uniform",hide:["trim"],fit:{height:[1.88,2.02],shoulderSpan:[0.62,0.68]}}
-  ]}
-}
-const trial = await call("models.character", {
-  id:"walker",profile,parts,action:"sit",seconds:0.85,table:"fit"
-})
-if (!trial.compatible) return trial.issues
-const dressed = await call("models.assemble", {
-  base:ctx.revision,source:"walker",id:"guide",profile,parts,requestKey:"dress-guide"
-})
-const cast = await call("models.cast", {
-  revision:dressed.revision,requires:{actions:["sit"],accepts:["lantern"],parts:["light"]}
-})
-return {revision:dressed.revision,choices:trial.summary.choices,fit:trial.rows,cast:cast.rows}
 ```
 
 A fitted garment can still intersect geometry in an animated pose. Review the fit rows for relevant times before using the outfit. The assembly operation checks compatibility and reports the winning candidates. An optional slot can be omitted if every option fails. A required slot with no match produces a preview with `compatible:false` and prevents publication. Candidate failures are recorded in `summary.choices` in the preview and `details.character.choices` in the write response.
@@ -86,29 +80,32 @@ Each slot accepts a single part, ordered `{options:[...],optional:true}` or `nul
 
 ## Calibrate an attachment and scan motion
 
-Imported bones can use different local axes. Check the hand and finger names in `models.pose` with `table:"nodes"`. The [character authoring library](../examples/programs/lib/characters.psy) uses their fitted positions to place an attachment. Prepend the library to a `script.run` body or add `// @use characters` at the top of a program loaded through `scripts/author.py`.
+Imported bones can use different local axes. Check the hand and finger names in `models.pose` with `table:"nodes"`. Use [characters.venom](../examples/programs/lib/characters.venom) as the `source` of each `script.run` call. The program asks the engine for measurements and returns the result under `result`. For example, this `input` locates a hand socket using two fingertips.
 
-```js
-const pose = {clip:"walk_inplace",seconds:0.62}
-const fit = await calibrateSocket({
-  id:"walker",role:"hand.L",anchors:["index_03_l","middle_03_l"],
-  pose,fraction:1.04,direction:[0,-1,0],accepts:["lantern"]
-})
-const item = {asset:"lantern",kind:"lantern"}
-const seated = await seatAttachment({
-  id:"walker",socket:fit.socket,item,axis:fit.socket.offset,
-  reach:0.06,steps:7,reserve:0.00125,levels:["coarse","fine"],
-  poses:[pose,{clip:"walk_inplace",seconds:1.3}]
-})
-return {profile:{sockets:{grip:seated.socket}},
-        parts:{light:{...item,socket:"grip"}},bracket:seated.interval}
+```json
+{
+  "op": "calibrateSocket", "id": "walker", "role": "hand.L",
+  "anchors": ["index_03_l", "middle_03_l"],
+  "pose": {"clip": "walk_inplace", "seconds": 0.62},
+  "fraction": 1.04, "direction": [0, -1, 0], "accepts": ["lantern"]
+}
 ```
 
 `calibrateSocket` uses one parent `role` or `node` and one to eight named anchor nodes. The desired point is the parent origin plus `fraction` of the vector to the mean anchor position plus an optional fitted `shift`. The item's local `axis` defaults to −Y. It aligns to the fitted `direction` supplied at calibration or to the anchor vector if omitted. The parent then drives that constant offset and rotation through every pose. This leaves authored fingers and wrist motion intact.
 
 `seatAttachment` is optional. Use it when an item begins inside a contact surface and a short outward translation clears that surface. The axis here is in the parent socket's normalized local frame. The helper bisects the interval using actual triangle crossings. It returns a clear socket and the final intersecting-to-clear interval in metres. An optional `reserve` adds an outward allowance for movement after bisection. The helper checks that the new offset is still clear on the supplied samples. The interval measures the search precision along that line. Multiple disjoint surfaces or containment can still produce unwanted placements. Recheck hand contact in the rendered frames.
 
-`await sampleOutfit({id:"guide"},poses)` checks up to 16 pose requests against the coarse and fine levels. Each pose can specify a clip, time, layers and expressions. The result distinguishes incomplete tests from crossings, records an example per failing sample and reports each slot's highest count. The default limit is zero. A third argument such as `{limits:{cuff:3},levels:["fine"]}` sets a project-specific tolerance and level selection.
+For a contact search, set `op` to `seatAttachment`, `id` to the body ID, `socket` to the returned socket, and `axis` to the outward direction. Pass the selected `item`, for example `{"asset":"lantern","kind":"lantern"}`. Choose a positive `reach` up to one metre, 1–10 bisection `steps` and up to four pose and level combinations. Assign the returned `socket` to `profile.sockets.grip` before assembly.
+
+Use `sampleOutfit` to check up to 16 pose requests against both geometry levels. Each pose can specify a clip, time, layers and expressions. The result distinguishes incomplete tests from crossings, records an example per failing sample and reports each slot's highest count. The default limit is zero. Supply `limits` to permit intentional intersections and `levels` to select a subset.
+
+```json
+{
+  "op": "sampleOutfit", "request": {"id": "guide"},
+  "poses": [{"action": "sit", "seconds": 0.85}, {"action": "sit", "seconds": 1.3}],
+  "levels": ["coarse", "fine"], "limits": {"jacket": 3}
+}
+```
 
 ## Expressions and casting
 
@@ -116,34 +113,46 @@ Removing a face or hiding all pieces using a control suspends inherited expressi
 
 Matching morph names suggest `smile`, `blink`, `jawOpen`, `frown` and `browRaise` when present. Define or override a group in `profile.expressions` with one or more existing morph targets, for example `{"wink":[{"node":"part.face.0","target":"blinkLeft","weight":1}]}`. Each target has a full-strength `weight` and an optional `mix` from its authored default. Use `models.character` with `table:"controls", action:"sit", seconds:0.8, expressions:{smile:0.85,wink:0.4}`. Copy `pose.clip` and `pose.animation` to the actor. The generated layers add weighted differences from rest, so controls on the same target accumulate.
 
-```js
-function step(f) {
-  const layers = [
-    {clip:"expression.smile",additive:true,speed:0,weight:0.85},
-    {clip:"expression.blink",additive:true,speed:0,weight:f.tick%180<5 ? 1 : 0}
-  ]
-  return {actors:{pilot:{clip:"wave",seconds:f.tick/60,animation:{layers}}}}
+Use a typed game script to drive the clip and expression layers. In this example the `pilot` actor must have a model with the three named clips.
+
+```venom
+@derive(std.Json)
+pub struct State {}
+
+@derive(std.Json)
+struct Layer { clip: str, additive: bool = true, speed: f32 = 0.0f32, weight: f32 }
+@derive(std.Json)
+struct Animation { layers: Vec<Layer> }
+
+pub fn step(mut _s: State, mut f: pe.Frame) {
+    let blink = if f.tick % 180u32 < 5u32 { 1.0f32 } else { 0.0f32 }
+    f.set_clip("pilot", "wave")
+    f.set_seconds("pilot", f.tick.to_f32() / 60.0f32)
+    f.set_field("pilot", "animation", Animation { layers: [
+        Layer { clip: "expression.smile", weight: 0.85f32 },
+        Layer { clip: "expression.blink", weight: blink },
+    ] })
 }
-return {step}
 ```
 
 A character can play only the clips and targets it actually contains. Action aliases resolve to exact clip names. The cast query `{"requires":{"actions":["sit"],"expressions":["smile"],"accepts":["lantern"]},"includeRejected":true}` checks published assemblies at the selected revision and reports missing capabilities. `accepts` searches explicitly declared socket item types. `parts` requires equipped slot names. Other filters include `roles`, `sockets`, `fit` and `distribute`. All supplied conditions must hold.
 
 For motion-selected action phases, `animation.locomotion` accepts the [same requests as model pose inspection](locomotion.md). For authored clips, choose one `action` alias or a raw `clip` name. When blending face and body motion, a named expression adds one layer to any existing `animation.layers`.
 
-A package can have up to 32 slots, 64 candidates total, 64 sockets including automatic roles, 64 expressions and 256 clips including generated expression clips. The model and animation budgets in [Models](models.md) also apply. Page large queries and check animation status if a requested blend exceeds the runtime layer budget.
+A package can have up to 256 slots, 512 candidates total, 512 sockets including automatic roles, 1,024 expressions and 4,096 clips including generated expression clips. Each expression can use up to 2,048 morph controls. The character record is limited to 4 MiB. The model and animation budgets in [Models](models.md) also apply. Page large queries and check animation status if a requested blend exceeds the runtime layer budget.
 
 ## Reproduce the acceptance check
 
-After building the host and web client, choose a fresh output directory. The Python fixture creates a blank project, checks preview and publication, queries the result through Psychoscript and MCP, detaches and restores a prop, builds, verifies, exports and checks snapshot replay. The browser check uses the exported WebGPU player, compares posed sockets and facial controls to the native checkpoints and captures the changing face. It also reads the blue garment from the albedo pass and the warm lamp from the emission pass. The lamp's visible center is compared to the projected grip transform. Occluded props can shift that center, so the projection test uses the original fixture's clear camera.
+From the repository root, build the host and run both fixtures. Each creates an isolated project and constructs its own models.
 
-For authoring alone pass `--author-only`. The optional `--prepared` route is specific to an already licensed local walking character fixture and leaves that project untouched. It tests gait-index preservation and socket tracking in a private build without exporting the licensed model.
+```sh
+scripts/with-env python3 tests/plugins/model_character.py
+scripts/with-env python3 tests/plugins/model_character_script.py
+```
 
-The fixture writes the chosen parts, measurements and compatibility decisions to `character.json`, native checkpoint poses to `setup.json`, and both levels of each posed crossing test to `clearance.json`. After sealing the build it replaces the same project ID with the unlit variant and then restores the original. `replacements.json` records the three digests, cast results and affected revisions. The browser writes `measurements.json` and PNGs under `standard` and `compact`. The frame sequence includes the rigid face at a fixed head pose, an arm gesture and a seated pose. The separate walking character uses the imported movement clip and a grip calibrated to two finger bones.
+The first checks both geometry levels, weighted clothing, rotated and animated sockets, fit limits, coating permissions, facial targets and reversible edits. The second exercises the Venom programs against real measurements. It checks the returned clearance bracket independently, confirms that rejecting an outfit leaves the project unchanged and inspects the published outfit through MCP.
 
-With `--sweep`, the native test also samples each exercised clip every 1/60 second on both geometry levels, including each endpoint. It stores counts and crossing examples in `fixed.json`. The hand calibration uses two poses. The independent full-clip scan caught brief finger intersections between those poses, so the walking fixture includes a 1.25 mm outward allowance.
-
-### Recorded checks
+### Earlier Rust acceptance measurements
 
 The original export and the private walking build used the same WebGPU client in Chromium 147 on Apple Metal at 800 × 600. Each profile rendered a startup frame before any detail page, followed by eight checkpoints with the detail pages resident. Both restored tick 42, reproduced tick 99 and returned to the same recorded state.
 

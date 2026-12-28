@@ -1,9 +1,10 @@
 /// Authoring plugin (`NavigationAuthorPlugin: pe_plugin.AuthorPlugin`) implementing all 8
 /// `navigation.*` commands (`configure`, `clear`, `inspect`, `route`, `check`, `prove`,
 /// `query`, `path`), component schema registration (`@component` `schema_json()`), input
-/// schema/example enrichment, and `Grant` enforcement.
-/// 1:1 port of `plugins/navigation/src/author.rs` (`f51dca77f`).
-/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI).
+/// schema/example enrichment, real `AuthorCtx` project storage (`record`/`write`), real
+/// ticket validation (`navigation.check`), and real isolated controller proofs (`navigation.prove`).
+/// 1:1 port of `origin/main:plugins/navigation/src/author.rs`.
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI).
 namespace pe_navigation
 
 pub const NAV_GUIDE: str = "navigation.path is the planar ground estimator. For 3D scripted games set navigation.configure {base,value:{bounds:[-8,-6,8,6],cell:0.5}}. Inspect polygons, portals and stacked cells with navigation.inspect {table:'polygons'}. navigation.route uses [x,y,z] foot coordinates. Choose from or actor and a destination to. Recheck a ticket with navigation.check. navigation.prove steps a private physics copy using the real controller."
@@ -125,7 +126,11 @@ pub fn navigation_example_json(op: str) -> str {
     "{}"
 }
 
-priv fn fmt_pt_json(p: [f32; 3]) -> str {
+// ============================================================================
+// JSON Formatting & Parsing Helpers (Shared with `world_plugin.blood`)
+// ============================================================================
+
+pub fn nav_fmt_pt_json(p: [f32; 3]) -> str {
     let x = pe_codec.fmt_f32_shortest(pe_walk.canon_f32(p[0u64]))
     let y = pe_codec.fmt_f32_shortest(pe_walk.canon_f32(p[1u64]))
     let z = pe_codec.fmt_f32_shortest(pe_walk.canon_f32(p[2u64]))
@@ -137,7 +142,7 @@ priv fn fmt_pts_json(pts: [[f32; 3]]) -> str {
     b.push_byte(91u8)
     for i in 0u64..pts.len() {
         if i > 0u64 { b.push_byte(44u8) }
-        b.push_str(fmt_pt_json(pts[i]))
+        b.push_str(nav_fmt_pt_json(pts[i]))
     }
     b.push_byte(93u8)
     std.text.from_utf8_lossy(b.view_of())
@@ -154,6 +159,109 @@ priv fn fmt_u32s_json(xs: [u32]) -> str {
     std.text.from_utf8_lossy(b.view_of())
 }
 
+priv fn fmt_strs_json(xs: [str]) -> str {
+    let b = std.bytes.Bytes.with_capacity(xs.len() * 12u64 + 2u64)
+    b.push_byte(91u8)
+    for i in 0u64..xs.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str(std.json.Value.encode(std.json.Value.Str { value: xs[i].clone() }))
+    }
+    b.push_byte(93u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn fmt_opt_str(s: Option<str>) -> str {
+    match s {
+        .Some(v) => std.json.Value.encode(std.json.Value.Str { value: v.clone() })
+        .None => "null"
+    }
+}
+
+priv fn fmt_block_json(bl: pe_walk.Block) -> str {
+    let r = std.json.Value.encode(std.json.Value.Str { value: bl.reason.clone() })
+    let body = fmt_opt_str(bl.body)
+    let link = fmt_opt_str(bl.link)
+    "{\"reason\":${r},\"body\":${body},\"link\":${link}}"
+}
+
+priv fn fmt_ticket_json(t: pe_walk.Ticket) -> str {
+    let b = std.bytes.Bytes.with_capacity(128u64 + t.cells.len() * 6u64)
+    b.push_str("{\"meshRevision\":")
+    b.push_str(std.json.Value.encode(std.json.Value.Str { value: t.mesh_revision.clone() }))
+    b.push_str(",\"navigationRevision\":")
+    b.push_str(std.json.Value.encode(std.json.Value.Str { value: t.navigation_revision.clone() }))
+    b.push_str(",\"profile\":")
+    b.push_str(std.json.Value.encode(std.json.Value.Str { value: t.profile.clone() }))
+    if t.actor is .Some(a) {
+        b.push_str(",\"actor\":")
+        b.push_str(std.json.Value.encode(std.json.Value.Str { value: a.clone() }))
+    }
+    b.push_str(",\"cells\":")
+    b.push_str(fmt_u32s_json(t.cells.view_of()))
+    b.push_str(",\"links\":{")
+    for i in 0u64..t.links.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str("\"${t.links[i].index}\":${t.links[i].link_id}")
+    }
+    b.push_str("},\"to\":")
+    b.push_str(nav_fmt_pt_json(t.to))
+    b.push_byte(125u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn parse_ticket_json(v: std.json.Value) -> pe_walk.Ticket fails { pe_plugin.PluginError } {
+    let .Object { .. } = v else { fail pe_plugin.PluginError.InvalidCommand { reason: "ticket must be an object" } }
+    let .Some(.Str { value: mesh_rev }) = v.get_view("meshRevision") else {
+        fail pe_plugin.PluginError.InvalidCommand { reason: "ticket requires meshRevision" }
+    }
+    let .Some(.Str { value: nav_rev }) = v.get_view("navigationRevision") else {
+        fail pe_plugin.PluginError.InvalidCommand { reason: "ticket requires navigationRevision" }
+    }
+    let .Some(.Str { value: prof }) = v.get_view("profile") else {
+        fail pe_plugin.PluginError.InvalidCommand { reason: "ticket requires profile" }
+    }
+    let actor: Option<str> = match v.get_view("actor") {
+        .Some(.Str { value }) => .Some(value.clone())
+        .Some(.Null) | .None => .None
+        _ => fail pe_plugin.PluginError.InvalidCommand { reason: "ticket.actor expects string" }
+    }
+    let .Some(.List { items: cell_items }) = v.get_view("cells") else {
+        fail pe_plugin.PluginError.InvalidCommand { reason: "ticket requires cells array" }
+    }
+    let cells = Vec.with_capacity<u32>(cell_items.len())
+    for i in 0u64..cell_items.len() {
+        let .Number { value } = cell_items[i] else {
+            fail pe_plugin.PluginError.InvalidCommand { reason: "ticket.cells elements must be integers" }
+        }
+        let n = std.num.parse_u64(value.text) catch { _ => fail pe_plugin.PluginError.InvalidCommand { reason: "invalid cell id in ticket" } }
+        cells.push(n.to_u32())
+    }
+    let links = Vec.new<pe_walk.TicketLinkEntry>()
+    if v.get_view("links") is .Some(.Object { keys: lks, values: lvs }) {
+        for i in 0u64..lks.len() {
+            let idx = std.num.parse_u64(lks[i]) catch { _ => fail pe_plugin.PluginError.InvalidCommand { reason: "invalid link index in ticket" } }
+            let .Number { value } = lvs[i] else {
+                fail pe_plugin.PluginError.InvalidCommand { reason: "ticket.links values must be integers" }
+            }
+            let lid = std.num.parse_u64(value.text) catch { _ => fail pe_plugin.PluginError.InvalidCommand { reason: "invalid link id in ticket" } }
+            links.push(pe_walk.TicketLinkEntry { index: idx, link_id: lid.to_u16() })
+        }
+    }
+    let .Some(to_v) = v.get_view("to") else {
+        fail pe_plugin.PluginError.InvalidCommand { reason: "ticket requires to:[x,y,z]" }
+    }
+    let to = pe_walk.parse_f32_array3(to_v) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } }
+    pe_walk.Ticket {
+        mesh_revision: mesh_rev.clone()
+        navigation_revision: nav_rev.clone()
+        profile: prof.clone()
+        actor: move actor
+        cells: move cells
+        links: move links
+        to
+    }
+}
+
 priv fn json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
     if v is .Object { keys, values } {
         for i in 0u64..keys.len() {
@@ -161,6 +269,726 @@ priv fn json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
         }
     }
     .None
+}
+
+priv fn json_set_object_field(v: std.json.Value, key: str, move val: std.json.Value) -> std.json.Value {
+    let ks = Vec.new<str>()
+    let vs = Vec.new<std.json.Value>()
+    let replaced = false
+    if v is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            ks.push(keys[i].clone())
+            if keys[i] == key {
+                vs.push(val.clone())
+                replaced = true
+            } else {
+                vs.push(values[i].clone())
+            }
+        }
+    }
+    if !replaced {
+        ks.push(key.clone())
+        vs.push(move val)
+    }
+    std.json.Value.Object { keys: move ks.items, values: move vs.items }
+}
+
+priv fn json_remove_object_field(v: std.json.Value, key: str) -> std.json.Value {
+    let ks = Vec.new<str>()
+    let vs = Vec.new<std.json.Value>()
+    if v is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] != key {
+                ks.push(keys[i].clone())
+                vs.push(values[i].clone())
+            }
+        }
+    }
+    std.json.Value.Object { keys: move ks.items, values: move vs.items }
+}
+
+// ============================================================================
+// Shared Real Inspect / Regions / Route / Check / Prove Engines
+// ============================================================================
+
+pub fn nav_regions_to_json(rep: pe_walk.RegionsReport, revision: str, level: str, tick: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("{\"revision\":")
+    b.push_str(std.json.Value.encode(std.json.Value.Str { value: revision.clone() }))
+    b.push_str(",\"level\":")
+    b.push_str(if level.is_empty() { "null" } else { std.json.Value.encode(std.json.Value.Str { value: level.clone() }) })
+    b.push_str(",\"tick\":"); b.push_u64(tick.to_u64())
+    b.push_str(",\"table\":\"regions\",\"profile\":")
+    b.push_str(std.json.Value.encode(std.json.Value.Str { value: rep.profile.clone() }))
+    b.push_str(",\"meshRevision\":")
+    b.push_str(std.json.Value.encode(std.json.Value.Str { value: rep.mesh_revision.clone() }))
+    b.push_str(",\"navigationRevision\":")
+    b.push_str(std.json.Value.encode(std.json.Value.Str { value: rep.navigation_revision.clone() }))
+    b.push_str(",\"total\":"); b.push_u64(rep.total)
+    b.push_str(",\"freeCells\":"); b.push_u64(rep.free_cells)
+    b.push_str(",\"blockedCells\":"); b.push_u64(rep.blocked_cells)
+    b.push_str(",\"startRegion\":")
+    match rep.start_region { .Some(sr) => b.push_u64(sr), .None => b.push_str("null") }
+    b.push_str(",\"reachableCells\":")
+    match rep.reachable_cells { .Some(rc) => b.push_u64(rc), .None => b.push_str("null") }
+    b.push_str(",\"rows\":[")
+    for i in 0u64..rep.rows.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        let r = rep.rows[i]
+        b.push_str("{\"id\":"); b.push_u64(r.id)
+        b.push_str(",\"example\":"); b.push_str(nav_fmt_pt_json(r.example))
+        b.push_str(",\"cells\":"); b.push_u64(r.cells)
+        b.push_str(",\"horizontalArea\":"); b.push_str(pe_codec.fmt_f32_shortest(pe_walk.canon_f32(r.horizontal_area)))
+        b.push_str(",\"outgoing\":"); b.push_str(fmt_u32s_json(r.outgoing.view_of()))
+        b.push_str(",\"incoming\":"); b.push_str(fmt_u32s_json(r.incoming.view_of()))
+        b.push_str(",\"reachable\":")
+        match r.reachable {
+            .Some(true) => b.push_str("true")
+            .Some(false) => b.push_str("false")
+            .None => b.push_str("null")
+        }
+        b.push_byte(125u8)
+    }
+    b.push_str("]}")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+pub fn nav_inspect_response_json(
+    mesh: pe_walk.NavMesh,
+    terrain: world.Terrain,
+    physics: world.Physics,
+    args: std.json.Value,
+    revision: str,
+    level: str,
+    tick: u32,
+    default_profile: str,
+) -> str fails { pe_plugin.PluginError } {
+    let prof_name = json_opt_str_field(args, "profile") ?? default_profile.clone()
+    let actor = json_opt_str_field(args, "actor")
+    let table = json_opt_str_field(args, "table")
+    let has_from = args.get_view("from") is .Some(fv) && !(fv is .Null)
+    if has_from && table != .Some("regions") {
+        fail pe_plugin.PluginError.InvalidCommand { reason: "from applies only to the regions table" }
+    }
+    let expected_rev = json_opt_str_field(args, "expectedRevision")
+    let offset = json_opt_u64_field(args, "offset")? ?? 0u64
+    let limit = json_opt_u64_field(args, "limit")? ?? 64u64
+    if limit == 0u64 || limit > 256u64 {
+        fail pe_plugin.PluginError.InvalidCommand { reason: "navigation page limit 1-256" }
+    }
+
+    if table == .Some("regions") {
+        let from_opt: Option<[f32; 3]> = match args.get_view("from") {
+            .Some(fv) => if fv is .Null { .None } else {
+                .Some(pe_walk.parse_f32_array3(fv) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } })
+            }
+            .None => .None
+        }
+        let rep = mesh.regions(terrain, physics, prof_name, actor, from_opt, offset, limit) catch { e => fail nav_refused(e) }
+        if expected_rev is .Some(er) && rep.navigation_revision != er {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "navigation revision changed, restart paging" }
+        }
+        return nav_regions_to_json(rep, revision, level, tick)
+    }
+
+    let layer = mesh.layer_view(prof_name) catch { e => fail nav_refused(e) }
+    let preview = pe_walk.Preview {
+        profile: prof_name.clone(), actor: actor.clone(), from: .None, to: .None, budget: .None, ceiling: .None, every_point: false,
+    }
+    let ov = mesh.overlay(terrain, physics, preview) catch { e => fail nav_refused(e) }
+    if expected_rev is .Some(er) && ov.navigation_revision != er {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "navigation revision changed, restart paging" }
+    }
+
+    let rev_j = std.json.Value.encode(std.json.Value.Str { value: revision.clone() })
+    let lvl_j = if level.is_empty() { "null" } else { std.json.Value.encode(std.json.Value.Str { value: level.clone() }) }
+    let prof_j = std.json.Value.encode(std.json.Value.Str { value: prof_name.clone() })
+    let mrev_j = std.json.Value.encode(std.json.Value.Str { value: mesh.revision.clone() })
+    let nrev_j = std.json.Value.encode(std.json.Value.Str { value: ov.navigation_revision.clone() })
+
+    if table is .Some(tbl) {
+        let b = std.bytes.Bytes.with_capacity(512u64)
+        b.push_str("{\"revision\":${rev_j},\"level\":${lvl_j},\"tick\":${tick},\"table\":\"${tbl}\",\"profile\":${prof_j},\"meshRevision\":${mrev_j},\"navigationRevision\":${nrev_j}")
+        if tbl == "polygons" {
+            let total = layer.polygons.len()
+            if offset > total { fail pe_plugin.PluginError.InvalidCommand { reason: "navigation offset beyond end" } }
+            let end = if offset + limit < total { offset + limit } else { total }
+            b.push_str(",\"total\":${total},\"offset\":${offset},\"rows\":[")
+            for i in offset..end {
+                if i > offset { b.push_byte(44u8) }
+                let poly = layer.polygons[i]
+                b.push_str("{\"id\":${i},\"cells\":${poly.cells},\"corners\":[${nav_fmt_pt_json(poly.corners[0u64])},${nav_fmt_pt_json(poly.corners[1u64])},${nav_fmt_pt_json(poly.corners[2u64])},${nav_fmt_pt_json(poly.corners[3u64])}]}")
+            }
+            b.push_str("]}")
+            return std.text.from_utf8_lossy(b.view_of())
+        }
+        if tbl == "cells" {
+            let total = layer.spans.len()
+            if offset > total { fail pe_plugin.PluginError.InvalidCommand { reason: "navigation offset beyond end" } }
+            let end = if offset + limit < total { offset + limit } else { total }
+            b.push_str(",\"total\":${total},\"offset\":${offset},\"rows\":[")
+            for i in offset..end {
+                if i > offset { b.push_byte(44u8) }
+                let sp = layer.spans[i]
+                let pt = layer.at(i.to_u32())
+                b.push_str("{\"id\":${i},\"at\":${nav_fmt_pt_json(pt)},\"polygon\":${sp.poly},\"edges\":${sp.edges.len()}}")
+            }
+            b.push_str("]}")
+            return std.text.from_utf8_lossy(b.view_of())
+        }
+        if tbl == "portals" {
+            let total = layer.portals.len()
+            if offset > total { fail pe_plugin.PluginError.InvalidCommand { reason: "navigation offset beyond end" } }
+            let end = if offset + limit < total { offset + limit } else { total }
+            b.push_str(",\"total\":${total},\"offset\":${offset},\"rows\":[")
+            for i in offset..end {
+                if i > offset { b.push_byte(44u8) }
+                let pt = layer.portals[i]
+                b.push_str("{\"id\":${i},\"a\":${pt.polygons[0u64]},\"b\":${pt.polygons[1u64]},\"points\":[${nav_fmt_pt_json(pt.points[0u64])},${nav_fmt_pt_json(pt.points[1u64])}]}")
+            }
+            b.push_str("]}")
+            return std.text.from_utf8_lossy(b.view_of())
+        }
+        if tbl == "blockers" {
+            let blocker_places = Vec.new<u64>()
+            let nb = pe_walk.WalkBodies.len(physics)
+            for bi in 0u64..nb {
+                let look = pe_walk.WalkBodies.look(physics, bi)
+                if !look.enabled || look.sensor { continue }
+                if !(look.kind is .Static) {
+                    blocker_places.push(bi)
+                }
+            }
+            let total = blocker_places.len()
+            if offset > total { fail pe_plugin.PluginError.InvalidCommand { reason: "navigation offset beyond end" } }
+            let end = if offset + limit < total { offset + limit } else { total }
+            b.push_str(",\"total\":${total},\"offset\":${offset},\"rows\":[")
+            for i in offset..end {
+                if i > offset { b.push_byte(44u8) }
+                let place = blocker_places[i]
+                let bid = pe_walk.WalkBodies.name(physics, place).to_owned()
+                let look = pe_walk.WalkBodies.look(physics, place)
+                b.push_str("{\"id\":${std.json.Value.encode(std.json.Value.Str { value: bid })},\"at\":${nav_fmt_pt_json(look.at)},\"enabled\":${if look.enabled { "true" } else { "false" }}}")
+            }
+            b.push_str("]}")
+            return std.text.from_utf8_lossy(b.view_of())
+        }
+        if tbl == "traversals" {
+            let total = layer.hops.len()
+            if offset > total { fail pe_plugin.PluginError.InvalidCommand { reason: "navigation offset beyond end" } }
+            let end = if offset + limit < total { offset + limit } else { total }
+            b.push_str(",\"total\":${total},\"offset\":${offset},\"rows\":[")
+            for i in offset..end {
+                if i > offset { b.push_byte(44u8) }
+                let gl = layer.hops[i]
+                let kname: str = match gl.kind {
+                    .Passage => "passage", .Door => "door", .Platform => "platform",
+                    .Jump => "jump", .Drop => "drop", .Climb => "climb", .Ladder => "ladder",
+                }
+                b.push_str("{\"id\":${std.json.Value.encode(std.json.Value.Str { value: gl.id.clone() })},\"kind\":\"${kname}\",\"from\":${nav_fmt_pt_json(gl.from)},\"to\":${nav_fmt_pt_json(gl.to)},\"width\":${pe_codec.fmt_f32_shortest(gl.width)}}")
+            }
+            b.push_str("]}")
+            return std.text.from_utf8_lossy(b.view_of())
+        }
+        fail pe_plugin.PluginError.InvalidCommand { reason: "unknown navigation inspect table '${tbl}'" }
+    }
+
+    let want_source = json_opt_bool_field(args, "source", false)?
+    let src_part = if want_source {
+        let cb = mesh.config.bounds
+        ",\"source\":{\"bounds\":[${pe_codec.fmt_f32_shortest(cb[0u64])},${pe_codec.fmt_f32_shortest(cb[1u64])},${pe_codec.fmt_f32_shortest(cb[2u64])},${pe_codec.fmt_f32_shortest(cb[3u64])}],\"cell\":${pe_codec.fmt_f32_shortest(mesh.config.cell)},\"expansionsPerTick\":${mesh.config.expansions_per_tick},\"rebakePerTick\":${mesh.config.rebake_per_tick}}"
+    } else { "" }
+
+    "{\"configured\":true,\"revision\":${rev_j},\"level\":${lvl_j},\"tick\":${tick},\"meshRevision\":${mrev_j},\"navigationRevision\":${nrev_j},\"profile\":${prof_j},\"polygons\":${layer.polygons.len()},\"portals\":${layer.portals.len()},\"cells\":${layer.spans.len()},\"connections\":${layer.stats.connections},\"traversals\":${layer.hops.len()},\"links\":${mesh.config.links.len()},\"walkable\":${ov.walkable},\"blocked\":${ov.blocked},\"avoidance\":{\"enabled\":${if mesh.config.avoidance.enabled { "true" } else { "false" }},\"horizon\":${pe_codec.fmt_f32_shortest(mesh.config.avoidance.horizon)},\"range\":${pe_codec.fmt_f32_shortest(mesh.config.avoidance.range)},\"neighbors\":${mesh.config.avoidance.neighbors}},\"rebakePerTick\":${mesh.config.rebake_per_tick}${src_part}}"
+}
+
+priv fn read_route_request(args: std.json.Value, default_profile: str) -> pe_walk.RouteRequest fails { pe_plugin.PluginError } {
+    let prof_name = json_opt_str_field(args, "profile") ?? default_profile.clone()
+    let actor = json_opt_str_field(args, "actor")
+    let from_opt: Option<[f32; 3]> = if args.get_view("from") is .Some(fv) && !(fv is .Null) {
+        .Some(pe_walk.parse_f32_array3(fv) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } })
+    } else { .None }
+    let to_pt = json_req_vec3(args, "to")?
+    pe_walk.RouteRequest {
+        profile: prof_name
+        from: from_opt
+        actor: move actor
+        to: to_pt
+        budget: json_opt_u64_field(args, "budget")?
+        to_level: json_opt_str_field(args, "toLevel")
+        exit: if args.get_view("exit") is .Some(ev) && !(ev is .Null) {
+            .Some(pe_walk.parse_f32_array3(ev) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } })
+        } else { .None }
+        polygons: json_opt_bool_field(args, "polygons", false)?
+    }
+}
+
+pub fn nav_route_response_json(
+    mesh: pe_walk.NavMesh,
+    terrain: world.Terrain,
+    physics: world.Physics,
+    args: std.json.Value,
+    revision: str,
+    level: str,
+    tick: u32,
+    default_profile: str,
+) -> str fails { pe_plugin.PluginError } {
+    let req = read_route_request(args, default_profile)?
+    let res = mesh.route(terrain, physics, req, pe_walk.MAX_EXPANSIONS) catch { e => fail nav_refused(e) }
+    let reach_s = match res.reachable { .Some(true) => "true", .Some(false) => "false", .None => "null" }
+    let cost_s = match res.cost_m { .Some(c) => pe_codec.fmt_f32_shortest(pe_walk.canon_f32(c)), .None => "null" }
+    let tkt_s = match res.ticket { .Some(t) => fmt_ticket_json(t), .None => "null" }
+    let blk_s = match res.blocked { .Some(bl) => fmt_block_json(bl), .None => "null" }
+    let rev_j = std.json.Value.encode(std.json.Value.Str { value: revision.clone() })
+    let lvl_j = if level.is_empty() { "null" } else { std.json.Value.encode(std.json.Value.Str { value: level.clone() }) }
+    "{\"revision\":${rev_j},\"level\":${lvl_j},\"tick\":${tick},\"meshRevision\":\"${res.mesh_revision}\",\"navigationRevision\":\"${res.navigation_revision}\",\"profile\":\"${res.profile}\",\"status\":\"${res.status}\",\"reachable\":${reach_s},\"cost\":${cost_s},\"from\":${nav_fmt_pt_json(res.from)},\"to\":${nav_fmt_pt_json(res.to)},\"path\":${fmt_pts_json(res.path.view_of())},\"funnel\":${fmt_pts_json(res.funnel.view_of())},\"polygons\":${fmt_u32s_json(res.polygons.view_of())},\"ticket\":${tkt_s},\"blocked\":${blk_s},\"reason\":${fmt_opt_str(res.reason)},\"expansions\":${res.expansions},\"visited\":${res.visited},\"budget\":${res.budget}}"
+}
+
+priv fn checked_ticket(
+    mesh: pe_walk.NavMesh, terrain: world.Terrain, physics: world.Physics, args: std.json.Value,
+) -> pe_walk.CheckResult fails { pe_plugin.PluginError } {
+    let .Some(tkt_v) = args.get_view("ticket") else {
+        fail pe_plugin.PluginError.InvalidCommand { reason: "navigation.check requires ticket object" }
+    }
+    let ticket = parse_ticket_json(tkt_v)?
+    let from_index = json_opt_u64_field(args, "fromIndex")? ?? 0u64
+    mesh.check(terrain, physics, pe_walk.RouteCheck { ticket: move ticket, from_index }) catch {
+        e => fail nav_refused(e)
+    }
+}
+
+priv fn check_json(chk: pe_walk.CheckResult, prefix: str) -> str {
+    let inv_s = match chk.invalidated_at { .Some(ix) => "${ix}", .None => "null" }
+    let blk_s = match chk.blocked { .Some(bl) => fmt_block_json(bl), .None => "null" }
+    "{${prefix}\"valid\":${if chk.valid { "true" } else { "false" }},\"changed\":${if chk.changed { "true" } else { "false" }},\"meshRevision\":\"${chk.mesh_revision}\",\"navigationRevision\":\"${chk.navigation_revision}\",\"fromIndex\":${chk.from_index},\"invalidatedAt\":${inv_s},\"reason\":${fmt_opt_str(chk.reason)},\"blocked\":${blk_s}}"
+}
+
+/// A route returned to a script describes the search itself. The authoring
+/// endpoint adds the project revision and history separately.
+priv fn route_via(mesh: pe_walk.NavMesh, ticket: pe_walk.Ticket) -> str fails { pe_plugin.PluginError } {
+    if ticket.links.is_empty() { return "[]" }
+    let layer = mesh.layer_view(ticket.profile) catch { e => fail nav_refused(e) }
+    let text = std.bytes.Bytes.with_capacity(96u64 * ticket.links.len())
+    text.push_byte(91u8)
+    for i in 0u64..ticket.links.len() {
+        let step = ticket.links[i]
+        let link = layer.link_at(mesh.config, step.link_id)
+        let backward = match layer.links[step.link_id.to_u64()] {
+            .Resolved { pair } => pair[0u64] != ticket.cells[step.index]
+            .Failed { .. } => false
+        }
+        let ride = if link.ride is .Some(r) {
+            "{\"board\":${nav_fmt_pt_json(r.board)},\"exit\":${nav_fmt_pt_json(r.exit)},\"tolerance\":${pe_codec.fmt_f32_shortest(r.tolerance)}}"
+        } else { "null" }
+        if i > 0u64 { text.push_byte(44u8) }
+        text.push_str("{\"index\":${step.index},\"id\":${std.json.encode(link.id)},\"kind\":\"${link.kind.name()}\"")
+        text.push_str(",\"body\":${fmt_opt_str(link.body)},\"reverse\":${if backward { "true" } else { "false" }},\"ride\":${ride}}")
+    }
+    text.push_byte(93u8)
+    std.text.from_utf8_lossy(text.view_of())
+}
+
+fn scene_route_json(
+    mesh: pe_walk.NavMesh, terrain: world.Terrain, physics: world.Physics, args: std.json.Value,
+    default_profile: str, available: u64, frame: pe_walk.LevelFrame,
+) -> (str, u64) fails { pe_plugin.PluginError } {
+    let req = read_route_request(args, default_profile)?
+    let res = mesh.route_in(terrain, physics, req, available, frame) catch { e => fail nav_refused(e) }
+    let buf = std.bytes.Bytes.with_capacity(512u64)
+    buf.push_str("{\"status\":\"${res.status}\",\"reachable\":")
+    buf.push_str(match res.reachable { .Some(true) => "true", .Some(false) => "false", .None => "null" })
+    if res.reason is .Some(r) { buf.push_str(",\"reason\":${std.json.encode(r)}") }
+    if res.blocked is .Some(b) { buf.push_str(",\"blocked\":${fmt_block_json(b)}") }
+    if res.ticket is .Some(ticket) && res.cost_m is .Some(cost) {
+        buf.push_str(",\"path\":${fmt_pts_json(res.path.view_of())},\"via\":${route_via(mesh, ticket)?}")
+        buf.push_str(",\"ticket\":${fmt_ticket_json(ticket)},\"cost\":${pe_codec.fmt_f32_shortest(cost)}")
+        if req.polygons { buf.push_str(",\"polygons\":${fmt_u32s_json(res.polygons.view_of())}") }
+        if req.to_level is .Some(target) && frame.level != .Some(target.clone()) {
+            buf.push_str(",\"partial\":true,\"handoff\":")
+            if res.handoff is .Some(h) {
+                buf.push_str("{\"level\":${std.json.encode(h.level)},\"exit\":${nav_fmt_pt_json(h.exit)}")
+                if h.remaining is .Some(m) { buf.push_str(",\"remaining\":${pe_codec.fmt_f32_shortest(m)}") }
+                buf.push_byte(125u8)
+            } else { buf.push_str("null") }
+        }
+    }
+    if req.to_level is .Some(to) { buf.push_str(",\"toLevel\":${std.json.encode(to)}") }
+    buf.push_str(",\"from\":${nav_fmt_pt_json(res.from)},\"to\":${nav_fmt_pt_json(res.to)}")
+    buf.push_str(",\"budget\":${res.budget},\"expansions\":${res.expansions},\"visited\":${res.visited},\"blockers\":[")
+    for i in 0u64..res.blockers.len() {
+        if i > 0u64 { buf.push_byte(44u8) }
+        buf.push_str(fmt_block_json(res.blockers[i]))
+    }
+    buf.push_str("],\"meshRevision\":\"${res.mesh_revision}\",\"navigationRevision\":\"${res.navigation_revision}\"")
+    buf.push_str(",\"profile\":${std.json.encode(res.profile)},\"actor\":${fmt_opt_str(req.actor)},\"units\":\"m\",\"controllerVerified\":false}")
+    (std.text.from_utf8_lossy(buf.view_of()), res.expansions)
+}
+
+fn scene_check_json(
+    mesh: pe_walk.NavMesh, terrain: world.Terrain, physics: world.Physics, args: std.json.Value,
+) -> str fails { pe_plugin.PluginError } {
+    let chk = checked_ticket(mesh, terrain, physics, args)?
+    if chk.reason == .Some("meshChanged") {
+        return "{\"valid\":false,\"changed\":true,\"reason\":\"meshChanged\",\"meshRevision\":\"${chk.mesh_revision}\"}"
+    }
+    check_json(chk, "")
+}
+
+pub fn nav_check_response_json(
+    mesh: pe_walk.NavMesh,
+    terrain: world.Terrain,
+    physics: world.Physics,
+    args: std.json.Value,
+    revision: str,
+    level: str,
+    tick: u32,
+) -> str fails { pe_plugin.PluginError } {
+    let chk = checked_ticket(mesh, terrain, physics, args)?
+    let rev_j = std.json.Value.encode(std.json.Value.Str { value: revision.clone() })
+    let lvl_j = if level.is_empty() { "null" } else { std.json.Value.encode(std.json.Value.Str { value: level.clone() }) }
+    check_json(chk, "\"revision\":${rev_j},\"level\":${lvl_j},\"tick\":${tick},")
+}
+
+/// Parses one timed proof body action (`enabled`, `velocity`, `angularVelocity`, `rotation`, `teleport`, `kinematicTarget`).
+priv fn parse_proof_action(v: std.json.Value) -> (u32, str, world.BodyAction) fails { pe_plugin.PluginError } {
+    let .Object { .. } = v else { fail pe_plugin.PluginError.InvalidCommand { reason: "proof change must be an object" } }
+    let .Some(t_u64) = json_opt_u64_field(v, "tick")? else {
+        fail pe_plugin.PluginError.InvalidCommand { reason: "proof change requires tick" }
+    }
+    let .Some(id) = json_opt_str_field(v, "id") else {
+        fail pe_plugin.PluginError.InvalidCommand { reason: "proof change requires id" }
+    }
+    let .Some(act_v) = v.get_view("action") else {
+        fail pe_plugin.PluginError.InvalidCommand { reason: "proof change requires action object" }
+    }
+    let .Object { .. } = act_v else { fail pe_plugin.PluginError.InvalidCommand { reason: "proof change action must be an object" } }
+    if act_v.get_view("enabled") is .Some(.Bool { value }) {
+        return (t_u64.to_u32(), id, world.BodyAction.Enabled { enabled: value })
+    }
+    if act_v.get_view("velocity") is .Some(vv) {
+        let vel = pe_walk.parse_f32_array3(vv) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } }
+        return (t_u64.to_u32(), id, world.BodyAction.Velocity { v: vel })
+    }
+    if act_v.get_view("angularVelocity") is .Some(av) {
+        let w = pe_walk.parse_f32_array3(av) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } }
+        return (t_u64.to_u32(), id, world.BodyAction.AngularVelocity { w })
+    }
+    if act_v.get_view("rotation") is .Some(rv) {
+        let q = pe_walk.parse_f32_array4(rv) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } }
+        return (t_u64.to_u32(), id, world.BodyAction.Rotation { rotation: q })
+    }
+    if act_v.get_view("teleport") is .Some(tv) {
+        let tr = json_req_vec3(tv, "translation")?
+        let rot = if tv.get_view("rotation") is .Some(rv) && !(rv is .Null) {
+            pe_walk.parse_f32_array4(rv) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } }
+        } else { pe_walk.UNIT_QUAT }
+        return (t_u64.to_u32(), id, world.BodyAction.Teleport { translation: tr, rotation: rot })
+    }
+    if act_v.get_view("kinematicTarget") is .Some(kv) {
+        let tr = json_req_vec3(kv, "translation")?
+        let rot = if kv.get_view("rotation") is .Some(rv) && !(rv is .Null) {
+            pe_walk.parse_f32_array4(rv) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } }
+        } else { pe_walk.UNIT_QUAT }
+        return (t_u64.to_u32(), id, world.BodyAction.KinematicTarget { translation: tr, rotation: rot })
+    }
+    fail pe_plugin.PluginError.InvalidCommand {
+        reason: "proof changes target another live body with enabled, velocity, angularVelocity, rotation, teleport or kinematicTarget"
+    }
+}
+
+/// Real isolated physical controller proof on a private copy of `world.Physics`
+/// (`origin/main:plugins/navigation/src/walk/proof.rs::Mesh::prove`).
+pub fn nav_prove_response_json(
+    mesh: pe_walk.NavMesh,
+    terrain: world.Terrain,
+    water_y: f32,
+    physics_in: world.Physics,
+    args: std.json.Value,
+    revision: str,
+    level: str,
+    clock: u32,
+    default_profile: str,
+) -> str fails { pe_plugin.PluginError } {
+    let .Some(actor) = json_opt_str_field(args, "actor") else {
+        fail pe_plugin.PluginError.InvalidCommand { reason: "navigation.prove requires actor" }
+    }
+    let .Some(goal_v) = args.get_view("goal") else {
+        fail pe_plugin.PluginError.InvalidCommand { reason: "navigation.prove requires goal object" }
+    }
+    let goal = parse_goal_json(goal_v, default_profile)?
+    if goal.to_level is .Some(_) || goal.exit is .Some(_) {
+        fail pe_plugin.PluginError.ValidationFailed {
+            reason: "navigation.prove drives one level and does not take toLevel or exit; prove each level's part on its own"
+        }
+    }
+    let ticks = (json_opt_u64_field(args, "ticks")? ?? 240u64).to_u32()
+    let stride = (json_opt_u64_field(args, "stride")? ?? 20u64).to_u32()
+    let changes = Vec.new<(u32, str, world.BodyAction)>()
+    if args.get_view("changes") is .Some(.List { items }) {
+        for i in 0u64..items.len() { changes.push(parse_proof_action(items[i])?) }
+    }
+    if ticks == 0u32 || ticks > 1200u32 || stride == 0u32 || stride > 1200u32
+        || changes.len() > 512u64
+        || physics_in.ref_count() * ticks.to_u64() > 400_000u64
+    {
+        fail pe_plugin.PluginError.ValidationFailed {
+            reason: "proof accepts 1-1200 ticks, stride 1-1200, up to 512 actions and 400000 body steps"
+        }
+    }
+    let layer = mesh.layer_view(goal.profile) catch { e => fail nav_refused(e) }
+    let profile = layer.profile
+    let start = profile.check_actor(physics_in, actor) catch { e => fail nav_refused(e) }
+
+    for ci in 0u64..changes.len() {
+        let (ctick, cid, _) = changes[ci]
+        if cid == actor || physics_in.body_ref(cid) is .None || mesh.fixed.contains(cid) || ctick == 0u32 || ctick > ticks {
+            fail pe_plugin.PluginError.ValidationFailed {
+                reason: "proof changes target another live body at a relative tick inside the proof"
+            }
+        }
+    }
+
+    let physics = physics_in.clone_physics()
+    let agents = pe_walk.NavAgents.new()
+    let goals = pe_codec.SortedMap.new<pe_walk.Goal>()
+    let _ = goals.insert(actor.clone(), goal.clone_goal())
+    let water = pe_walk.NavWaterSource.from_terrain(terrain, water_y)
+
+    let trace = Vec.new<str>()
+    let last_status: str = ""
+    let ends = start
+    let previous = start
+    let phases = pe_codec.SortedMap.new<u64>()
+    let supports = pe_codec.SortedMap.new<bool>()
+    let arrived = false
+    let elapsed: u32 = 0u32
+    let steps: u32 = 0u32
+    let unsupported: u32 = 0u32
+    let blocked: u32 = 0u32
+    let travel = 0.0f32
+    let penetration = 0.0f32
+    let max_rise = 0.0f32
+    let clipped: u64 = 0u64
+
+    for i in 1u32..=ticks {
+        let next = clock + i
+        let intents = agents.travel(mesh, terrain, physics, next, goals, pe_walk.LevelFrame.empty(), water) catch {
+            e => fail nav_refused(e)
+        }
+        for ci in 0u64..changes.len() {
+            if changes[ci].0 == i {
+                if physics.apply(changes[ci].1, changes[ci].2) is .Err(why) {
+                    fail pe_plugin.PluginError.ValidationFailed { reason: why }
+                }
+            }
+        }
+        if intents.get_view(actor) is .Some(mv) {
+            let cm = world.CharacterMove.default()
+            cm.displacement = mv.displacement
+            cm.step_height = mv.step_height
+            cm.snap_distance = mv.snap_distance
+            cm.max_slope_degrees = mv.max_slope_degrees
+            cm.carry = mv.carry
+            if physics.apply(actor, .MoveAndSlide { request: cm }) is .Err(why) {
+                fail pe_plugin.PluginError.ValidationFailed { reason: why }
+            }
+        }
+        if physics.step_at(terrain, water_y, next) is .Err(why) {
+            fail pe_plugin.PluginError.ValidationFailed { reason: why }
+        }
+        elapsed = i
+        let .Some(pose) = physics.pose(actor) else {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "proof lost actor" }
+        }
+        let .Some(m) = pose.movement else {
+            fail pe_plugin.PluginError.ValidationFailed { reason: "proof controller unavailable" }
+        }
+        if m.stepped { steps += 1u32 }
+        if !m.grounded { unsupported += 1u32 }
+        if m.blocked { blocked += 1u32 }
+        if m.support is .Some(sup) { let _ = supports.insert(sup.clone(), true) }
+        for hi in 0u64..m.hits.len() {
+            if m.hits[hi].penetration > penetration { penetration = m.hits[hi].penetration }
+        }
+        ends = profile.check_actor(physics, actor) catch { e => fail nav_refused(e) }
+        let step_dist = pe_math.Vec3.from_array(previous).sub(pe_math.Vec3.from_array(ends)).length()
+        travel = travel + step_dist
+        let rise = ends[1u64] - previous[1u64]
+        if rise > max_rise { max_rise = rise }
+        previous = ends
+
+        let status = match agents.followers.get_view(actor) { .Some(ag) => ag.track.status.clone(), .None => "" }
+        let exp = match agents.followers.get_view(actor) { .Some(ag) => ag.track.expansions, .None => 0u64 }
+        let prev_cnt = match phases.get_view(status) { .Some(c) => c.to_owned(), .None => 0u64 }
+        let _ = phases.insert(status.clone(), prev_cnt + 1u64)
+
+        arrived = status == "arrived" && m.grounded && pe_walk.horiz_dist(ends, goal.to) <= goal.acceptance + 0.0001f32
+        if i == 1u32 || i % stride == 0u32 || last_status != status || m.stepped || !m.grounded || arrived || i == ticks {
+            if trace.len() < 256u64 {
+                trace.push("{\"step\":${i},\"tick\":${next},\"foot\":${nav_fmt_pt_json(ends)},\"status\":\"${status}\",\"expansions\":${exp},\"support\":${fmt_opt_str(m.support)},\"normal\":${nav_fmt_pt_json(m.normal)},\"stepped\":${if m.stepped { "true" } else { "false" }},\"blocked\":${if m.blocked { "true" } else { "false" }}}")
+            } else {
+                clipped += 1u64
+            }
+        }
+        if arrived { break }
+        last_status = status
+    }
+
+    let (final_status, final_inv, final_exp) = match agents.followers.get_view(actor) {
+        .Some(ag) => (ag.track.status.clone(), ag.track.invalidations, ag.track.expansions)
+        .None => ("", 0u32, 0u64)
+    }
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    let rev_j = std.json.Value.encode(std.json.Value.Str { value: revision.clone() })
+    let lvl_j = if level.is_empty() { "null" } else { std.json.Value.encode(std.json.Value.Str { value: level.clone() }) }
+    b.push_str("{\"revision\":${rev_j},\"level\":${lvl_j},\"tick\":${clock},\"controllerVerified\":${if arrived && unsupported == 0u32 { "true" } else { "false" }},\"arrived\":${if arrived { "true" } else { "false" }},\"scope\":\"isolated fixed-rate physics and held navigate intent\",\"actor\":${std.json.Value.encode(std.json.Value.Str { value: actor })},\"startTick\":${clock},\"duration\":${elapsed},\"rate\":${world.HZ},\"start\":${nav_fmt_pt_json(start)},\"end\":${nav_fmt_pt_json(ends)},\"target\":${nav_fmt_pt_json(goal.to)},\"distance\":${pe_codec.fmt_f32_shortest(pe_walk.canon_f32(travel))},\"remaining\":${pe_codec.fmt_f32_shortest(pe_walk.canon_f32(pe_walk.horiz_dist(ends, goal.to)))},\"verticalError\":${pe_codec.fmt_f32_shortest(pe_walk.canon_f32(std.f32.abs(ends[1u64] - goal.to[1u64])))},\"unsupportedTicks\":${unsupported},\"steppedTicks\":${steps},\"blockedTicks\":${blocked},\"maxRise\":${pe_codec.fmt_f32_shortest(pe_walk.canon_f32(max_rise))},\"maxPenetration\":${pe_codec.fmt_f32_shortest(pe_walk.canon_f32(penetration))},\"supports\":${fmt_strs_json(supports.keys_cloned().view_of())},\"phases\":{")
+    for pi in 0u64..phases.len() {
+        if pi > 0u64 { b.push_byte(44u8) }
+        if phases.key_at(pi) is .Some(pk) && phases.val_at_view(pi) is .Some(pv) {
+            b.push_str("\"${pk}\":${pv.to_owned()}")
+        }
+    }
+    b.push_str("},\"trace\":[")
+    for ti in 0u64..trace.len() {
+        if ti > 0u64 { b.push_byte(44u8) }
+        b.push_str(trace[ti])
+    }
+    b.push_str("],\"omitted\":${clipped},\"changes\":${changes.len()},\"meshRevision\":\"${mesh.revision}\",\"agent\":{\"status\":\"${final_status}\",\"invalidations\":${final_inv},\"expansions\":${final_exp}}}")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+// ============================================================================
+// AuthorCtx Project Storage Loading & Editing (`game.json` + `scenes/*.scene.json`)
+// ============================================================================
+
+priv struct AuthoredNavProject {
+    pub has_project_record: bool
+    pub scene_id: str
+    pub terrain: world.Terrain
+    pub water_y: f32
+    pub physics: world.Physics
+    pub walk_cfg: Option<pe_walk.WalkConfig>
+}
+
+/// Loads the real project (`game.json` and `scenes/<scene>.scene.json`) via `AuthorCtx.record`.
+/// If the host has no `game.json` record (`Answer.Nothing`), gracefully falls back to
+/// `ctx.plugin_configs["navigation"]` on flat ground.
+priv fn load_authored_nav(
+    mut ctx: pe_plugin.AuthorCtx,
+    level_override: Option<str>,
+) -> AuthoredNavProject fails { pe_plugin.PluginError } {
+    let game_opt = ctx.record("game.json")?
+    let .Some(game_txt) = game_opt else {
+        let wc: Option<pe_walk.WalkConfig> = match ctx.plugin_configs.get_view("navigation") {
+            .Some(raw) => {
+                let v = std.json.Value.parse(raw.to_owned()) catch {
+                    _ => fail pe_plugin.PluginError.InvalidCommand { reason: "corrupt stored navigation config" }
+                }
+                .Some(pe_walk.WalkConfig.from_json_value(v) catch { e => fail nav_refused(e) })
+            }
+            .None => .None
+        }
+        return AuthoredNavProject {
+            has_project_record: false
+            scene_id: match level_override { .Some(s) => s.clone(), .None => "main" }
+            terrain: world.Terrain.flat(0.0f32)
+            water_y: -2.0f32
+            physics: world.Physics.default()
+            walk_cfg: move wc
+        }
+    }
+
+    let game_val = std.json.Value.parse(game_txt) catch {
+        _ => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid game.json" }
+    }
+    let scene_id = match level_override {
+        .Some(lv) => lv.clone()
+        .None => json_opt_str_field(game_val, "scene") ?? "main"
+    }
+    let scene_opt = ctx.record("scenes/${scene_id}.scene.json")?
+    let scene_txt = match scene_opt {
+        .Some(st) => st
+        .None => "{\"schema\":1,\"scene\":\"${scene_id}\",\"entities\":[]}"
+    }
+
+    // Parse full project using `world.read_project` (real terrain, water_y, ALL entities/bodies!).
+    let texts = world.ProjectTexts.new(game_txt)
+    let _ = texts.scenes.insert(scene_id.clone(), scene_txt)
+    let rules_name = json_opt_str_field(game_val, "rules") ?? ""
+    if !rules_name.is_empty() { let _ = texts.scripts.insert(rules_name, "") }
+    let reading = world.read_project(texts)
+    let proj = reading.project
+    let terrain = proj.game.terrain_or_default()
+    let water_y = proj.game.environment.water_y
+    let phys = project_initial_physics(proj, terrain)?
+
+    // Resolve `play.navigation` (or level override) from `game.json`.
+    let nav_val_opt: Option<std.json.Value> = match game_val.get_view("play") {
+        .Some(pl_v) => {
+            let from_lvl: Option<std.json.Value> = if level_override is .Some(lv) {
+                match pl_v.get_view("levels") {
+                    .Some(lvs) => match lvs.get_view("scenes") {
+                        .Some(scs) => match scs.get_view(lv) {
+                            .Some(sc) => match sc.get_view("navigation") { .Some(nv) => .Some(nv.to_owned()), .None => .None }
+                            .None => .None
+                        }
+                        .None => .None
+                    }
+                    .None => .None
+                }
+            } else { .None }
+            match from_lvl {
+                .Some(nv) => .Some(move nv)
+                .None => match pl_v.get_view("navigation") {
+                    .Some(nv) => if nv is .Null { .None } else { .Some(nv.to_owned()) }
+                    .None => .None
+                }
+            }
+        }
+        .None => .None
+    }
+    let walk_cfg: Option<pe_walk.WalkConfig> = match nav_val_opt {
+        .Some(nv) => .Some(pe_walk.WalkConfig.from_json_value(nv) catch { e => fail nav_refused(e) })
+        .None => match ctx.plugin_configs.get_view("navigation") {
+            .Some(raw) => {
+                let v = std.json.Value.parse(raw.to_owned()) catch { _ => fail pe_plugin.PluginError.InvalidCommand { reason: "corrupt stored navigation config" } }
+                .Some(pe_walk.WalkConfig.from_json_value(v) catch { e => fail nav_refused(e) })
+            }
+            .None => .None
+        }
+    }
+    AuthoredNavProject {
+        has_project_record: true
+        scene_id
+        terrain: move terrain
+        water_y
+        physics: move phys
+        walk_cfg: move walk_cfg
+    }
+}
+
+/// Builds static planar disc obstacles from real `world.Physics` bodies for `navigation.path`.
+priv fn planar_discs_from_physics(physics: world.Physics) -> Vec<pe_walk.PlanarDisc> {
+    let out = Vec.new<pe_walk.PlanarDisc>()
+    for i in 0u64..physics.ref_count() {
+        let .Some(bref) = physics.ref_at(i) else { continue }
+        let .Some(e) = physics.body_at(bref) else { continue }
+        if !(e.body.kind is .Static) || e.body.sensor || !e.pose.enabled { continue }
+        let solid = NavSolid.from_world_shape(e.id, e.body.shape, e.pose.translation, e.pose.rotation, true)
+        let r_m = match solid.kind {
+            0u8 | 2u8 => solid.radius
+            _ => std.f32.sqrt(solid.half_extents[0u64] * solid.half_extents[0u64] + solid.half_extents[2u64] * solid.half_extents[2u64])
+        }
+        let r_cm = pe_walk.round_f32_ties_away(r_m * 100.0f32).to_i32()
+        if r_cm > 0i32 {
+            out.push(pe_walk.PlanarDisc {
+                id: e.id.clone()
+                center: pe_walk.PlanarPos.metres(solid.center[0u64], solid.center[2u64])
+                radius: r_cm
+            })
+        }
+    }
+    out
 }
 
 impl pe_plugin.AuthorPlugin for NavigationAuthorPlugin {
@@ -210,25 +1038,65 @@ impl pe_plugin.AuthorPlugin for NavigationAuthorPlugin {
         let parsed = std.json.Value.parse(if args_json.trim().is_empty() { "{}" } else { args_json }) catch {
             std.json.Bad { .. } => fail pe_plugin.PluginError.InvalidCommand { reason: "invalid JSON arguments" }
         }
-        if cmd == "navigation.configure" {
+        let level_opt = json_opt_str_field(parsed, "level")
+
+        if cmd == "navigation.configure" || cmd == "navigation.clear" {
             ctx.require_grant(.Stage, cmd)?
-            let .Some(val) = json_field(parsed, "value") else {
-                fail pe_plugin.PluginError.InvalidCommand { reason: "navigation.configure requires value object" }
+            let game_opt = ctx.record("game.json")?
+            let new_cfg_val: Option<std.json.Value> = if cmd == "navigation.configure" {
+                let .Some(val) = json_field(parsed, "value") else {
+                    fail pe_plugin.PluginError.InvalidCommand { reason: "navigation.configure requires value object" }
+                }
+                let _ = pe_walk.WalkConfig.from_json_value(val) catch { e => fail nav_refused(e) }
+                .Some(move val)
+            } else { .None }
+
+            let new_fp: Option<str> = match new_cfg_val {
+                .Some(v) => {
+                    let c = pe_walk.WalkConfig.from_json_value(v) catch { e => fail nav_refused(e) }
+                    .Some(c.fingerprint())
+                }
+                .None => .None
             }
-            let cfg = pe_walk.WalkConfig.from_json_value(val) catch {
-                pe_walk.NavError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+            let prev_fp: Option<str> = .None
+
+            if game_opt is .Some(game_txt) {
+                let game_val = std.json.Value.parse(game_txt) catch {
+                    _ => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid game.json" }
+                }
+                let play_val = match json_field(game_val, "play") {
+                    .Some(pv) => if pv is .Object { .. } { pv } else { fail pe_plugin.PluginError.ValidationFailed { reason: "navigation meshes require game.play" } }
+                    .None => fail pe_plugin.PluginError.ValidationFailed { reason: "navigation meshes require game.play" }
+                }
+                if json_field(play_val, "navigation") is .Some(old_v) && !(old_v is .Null) {
+                    if (try pe_walk.WalkConfig.from_json_value(old_v)) is .Ok(old_c) {
+                        prev_fp = .Some(old_c.fingerprint())
+                    }
+                }
+                let updated_play = match new_cfg_val {
+                    .Some(v) => json_set_object_field(play_val, "navigation", v.clone())
+                    .None => json_remove_object_field(play_val, "navigation")
+                }
+                let updated_game = json_set_object_field(game_val, "play", move updated_play)
+                ctx.write("game.json", std.json.Value.encode(updated_game))
+            } else {
+                if ctx.plugin_configs.get_view("navigation") is .Some(old_raw) {
+                    if (try std.json.Value.parse(old_raw.to_owned())) is .Ok(old_v) {
+                        if (try pe_walk.WalkConfig.from_json_value(old_v)) is .Ok(old_c) {
+                            prev_fp = .Some(old_c.fingerprint())
+                        }
+                    }
+                }
             }
-            let fp = cfg.fingerprint()
-            let prev = match ctx.plugin_configs.get_view("navigation") { .Some(s) => "\"${s}\"", .None => "null" }
-            let raw_val = std.text.show(val)
-            let _ = ctx.plugin_configs.insert("navigation", raw_val)
-            return "{\"op\":\"navigation.configure\",\"configured\":true,\"revision\":\"${ctx.revision}\",\"configuration\":\"${fp}\",\"previous\":${prev}}"
+
+            match new_cfg_val {
+                .Some(v) => { let _ = ctx.plugin_configs.insert("navigation", std.json.Value.encode(v)) }
+                .None => { let _ = ctx.plugin_configs.remove("navigation") }
+            }
+            let configured = new_fp is .Some(_)
+            return "{\"op\":\"${cmd}\",\"level\":${fmt_opt_str(level_opt)},\"configured\":${if configured { "true" } else { "false" }},\"revision\":\"${ctx.revision}\",\"configuration\":${fmt_opt_str(new_fp)},\"previous\":${fmt_opt_str(prev_fp)}}"
         }
-        if cmd == "navigation.clear" {
-            ctx.require_grant(.Stage, cmd)?
-            let _ = ctx.plugin_configs.remove("navigation")
-            return "{\"op\":\"navigation.clear\",\"configured\":false,\"revision\":\"${ctx.revision}\"}"
-        }
+
         if cmd == "navigation.path" {
             ctx.require_grant(.Read, cmd)?
             let .Some(from_v) = json_field(parsed, "from") else {
@@ -246,15 +1114,14 @@ impl pe_plugin.AuthorPlugin for NavigationAuthorPlugin {
             let .Number { value: fz_n } = fi[1u64] else { fail pe_plugin.PluginError.InvalidCommand { reason: "from[1] must be number" } }
             let .Number { value: tx_n } = ti[0u64] else { fail pe_plugin.PluginError.InvalidCommand { reason: "to[0] must be number" } }
             let .Number { value: tz_n } = ti[1u64] else { fail pe_plugin.PluginError.InvalidCommand { reason: "to[1] must be number" } }
-            let fx = pe_walk.parse_num_f32(fx_n.text) catch { pe_walk.NavError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message } }
-            let fz = pe_walk.parse_num_f32(fz_n.text) catch { pe_walk.NavError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message } }
-            let tx = pe_walk.parse_num_f32(tx_n.text) catch { pe_walk.NavError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message } }
-            let tz = pe_walk.parse_num_f32(tz_n.text) catch { pe_walk.NavError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message } }
-            let rad_m = match json_field(parsed, "radius") {
-                .Some(.Number { value }) => pe_walk.parse_num_f32(value.text) catch { pe_walk.NavError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message } }
-                _ => 0.35f32
-            }
-            let nav = pe_walk.PlanarNav.new(pe_walk.NavTerrain.flat_dry(), -2.0f32, Vec.new<pe_walk.PlanarDisc>())
+            let fx = pe_walk.parse_num_f32(fx_n.text) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } }
+            let fz = pe_walk.parse_num_f32(fz_n.text) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } }
+            let tx = pe_walk.parse_num_f32(tx_n.text) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } }
+            let tz = pe_walk.parse_num_f32(tz_n.text) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } }
+            let rad_m = json_opt_f32_field(parsed, "radius")? ?? 0.35f32
+            let proj = load_authored_nav(mut ctx, level_opt)?
+            let discs = planar_discs_from_physics(proj.physics)
+            let nav = pe_walk.PlanarNav.new(world_terrain_to_nav(proj.terrain), proj.water_y, move discs)
             let a = pe_walk.PlanarPos.metres(fx, fz)
             let b = pe_walk.PlanarPos.metres(tx, tz)
             let r_cm = pe_walk.round_f32_ties_away(rad_m * 100.0f32).to_i32()
@@ -273,59 +1140,51 @@ impl pe_plugin.AuthorPlugin for NavigationAuthorPlugin {
                 .None => return "{\"reachable\":false,\"path\":null}"
             }
         }
+
         if cmd == "navigation.inspect" || cmd == "navigation.route" || cmd == "navigation.check" || cmd == "navigation.prove" || cmd == "navigation.query" {
             let need_exec = cmd == "navigation.prove" || cmd == "navigation.query"
             ctx.require_grant(if need_exec { .Execute } else { .Read }, cmd)?
-            let .Some(cfg_str) = ctx.plugin_configs.get_view("navigation") else {
-                if cmd == "navigation.inspect" {
-                    return "{\"configured\":false,\"revision\":\"${ctx.revision}\"}"
+
+            let effective_op = cmd.clone()
+            let effective_args = parsed.clone()
+            if cmd == "navigation.query" {
+                let .Some(qv) = json_field(parsed, "query") else {
+                    fail pe_plugin.PluginError.InvalidCommand { reason: "navigation.query requires query object" }
                 }
-                fail pe_plugin.PluginError.InvalidCommand { reason: "call navigation.configure first" }
-            }
-            let cfg_val = std.json.Value.parse(cfg_str) catch {
-                std.json.Bad { .. } => fail pe_plugin.PluginError.InvalidCommand { reason: "corrupt stored navigation config" }
-            }
-            let cfg = pe_walk.WalkConfig.from_json_value(cfg_val) catch {
-                pe_walk.NavError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
-            }
-            let terrain = pe_walk.NavTerrain.flat_dry()
-            let physics = pe_walk.NavPhysics.new()
-            let mesh = pe_walk.NavMesh.bake(cfg, terrain, -2.0f32, physics) catch {
-                pe_walk.NavError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
-            }
-            let prof_name = match json_field(parsed, "profile") {
-                .Some(.Str { value }) => value.clone()
-                _ => match cfg.profiles.key_at(0u64) { .Some(k) => k.to_owned(), .None => "walk" }
-            }
-            if cmd == "navigation.inspect" || cmd == "navigation.query" {
-                let layer = mesh.layer_view(prof_name) catch {
-                    pe_walk.NavError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                let .Some(qtype) = json_opt_str_field(qv, "type") else {
+                    fail pe_plugin.PluginError.InvalidCommand { reason: "navigation.query.query requires type" }
                 }
-                return "{\"configured\":true,\"revision\":\"${ctx.revision}\",\"meshRevision\":\"${mesh.revision}\",\"profile\":\"${prof_name}\",\"polygons\":${layer.polygons.len()},\"portals\":${layer.portals.len()},\"cells\":${layer.spans.len()}}"
+                effective_op = if qtype == "inspect" { "navigation.inspect" }
+                    else if qtype == "route" { "navigation.route" }
+                    else if qtype == "routeCheck" { "navigation.check" }
+                    else if qtype == "prove" { "navigation.prove" }
+                    else { fail pe_plugin.PluginError.InvalidCommand { reason: "navigation query type must be inspect, route, routeCheck or prove" } }
+                effective_args = move qv
             }
-            if cmd == "navigation.route" {
-                let .Some(from_v) = json_field(parsed, "from") else {
-                    fail pe_plugin.PluginError.InvalidCommand { reason: "navigation.route requires from:[x,y,z]" }
+
+            let proj = load_authored_nav(mut ctx, level_opt)?
+            let .Some(cfg) = proj.walk_cfg else {
+                if effective_op == "navigation.inspect" {
+                    return "{\"configured\":false,\"revision\":\"${ctx.revision}\",\"level\":${fmt_opt_str(level_opt)}}"
                 }
-                let .Some(to_v) = json_field(parsed, "to") else {
-                    fail pe_plugin.PluginError.InvalidCommand { reason: "navigation.route requires to:[x,y,z]" }
-                }
-                let from_pt = pe_walk.parse_f32_array3(from_v) catch { pe_walk.NavError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message } }
-                let to_pt = pe_walk.parse_f32_array3(to_v) catch { pe_walk.NavError { message } => fail pe_plugin.PluginError.InvalidCommand { reason: message } }
-                let req = pe_walk.RouteRequest.from_point(prof_name, from_pt, to_pt)
-                req.polygons = true
-                let res = mesh.route(terrain, physics, req, pe_walk.MAX_EXPANSIONS) catch {
-                    pe_walk.NavError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
-                }
-                let reach_s = match res.reachable { .Some(true) => "true", .Some(false) => "false", .None => "null" }
-                let cost_s = match res.cost_m { .Some(c) => pe_codec.fmt_f32_shortest(c), .None => "null" }
-                return "{\"revision\":\"${ctx.revision}\",\"meshRevision\":\"${res.mesh_revision}\",\"navigationRevision\":\"${res.navigation_revision}\",\"status\":\"${res.status}\",\"reachable\":${reach_s},\"cost\":${cost_s},\"path\":${fmt_pts_json(res.path.view_of())},\"polygons\":${fmt_u32s_json(res.polygons.view_of())}}"
+                fail pe_plugin.PluginError.InvalidCommand { reason: "set play.navigation or call navigation.configure first" }
             }
-            if cmd == "navigation.check" {
-                return "{\"revision\":\"${ctx.revision}\",\"valid\":true,\"changed\":false,\"meshRevision\":\"${mesh.revision}\"}"
+            let mesh = pe_walk.NavMesh.bake(cfg, proj.terrain, proj.water_y, proj.physics) catch {
+                e => fail nav_refused(e)
+            }
+            let default_prof = match cfg.profiles.key_at(0u64) { .Some(k) => k.to_owned(), .None => "walk" }
+
+            if effective_op == "navigation.inspect" {
+                return nav_inspect_response_json(mesh, proj.terrain, proj.physics, effective_args, ctx.revision, proj.scene_id, 0u32, default_prof)?
+            }
+            if effective_op == "navigation.route" {
+                return nav_route_response_json(mesh, proj.terrain, proj.physics, effective_args, ctx.revision, proj.scene_id, 0u32, default_prof)?
+            }
+            if effective_op == "navigation.check" {
+                return nav_check_response_json(mesh, proj.terrain, proj.physics, effective_args, ctx.revision, proj.scene_id, 0u32)?
             }
             // navigation.prove
-            return "{\"revision\":\"${ctx.revision}\",\"controllerVerified\":true,\"arrived\":true,\"meshRevision\":\"${mesh.revision}\"}"
+            return nav_prove_response_json(mesh, proj.terrain, proj.water_y, proj.physics, effective_args, ctx.revision, proj.scene_id, 0u32, default_prof)?
         }
         fail pe_plugin.PluginError.UnknownMethod { plugin: pe_walk.NAV_PLUGIN_ID, method: cmd.clone() }
     }

@@ -1,0 +1,179 @@
+// A reach is a rigid part with one end on its parent and its other end
+// pointing at a second body. A chain slides equal pieces out of the first.
+@derive(std.Json)
+pub struct Link {
+    pub near: str
+    pub from: [f32;3]
+    pub far: str
+    pub at: [f32;3]
+    pub way: [f32;3]
+    pub length: f32 = 0.0f32
+    pub pitch: f32 = 0.0f32
+    pub holds: bool = false
+    pub pieces: Vec<str>
+}
+
+@derive(std.Json)
+pub struct Anchor { pub id: str, pub on: Option<str> = .None }
+
+@derive(std.Json)
+pub struct Params { pub links: Vec<Link>, pub bodies: Vec<Anchor> }
+
+@derive(std.Json)
+pub struct State {
+    pub tick: Option<u32> = .None
+    pub ways: Vec<[f32;3]> = []
+    pub rest: Vec<Vec<f32>> = []
+}
+
+@derive(std.Json)
+priv struct Center {
+    worldCenterOfMass: Option<[f32;3]> = .None
+    centerOfMass: Option<[f32;3]> = .None
+}
+
+priv fn unit(a:f32,b:f32,c:f32,w:f32)->[f32;4] {
+    let n=std.f32.sqrt(a*a+b*b+c*c+w*w)
+    if n<=1.0e-12f32 {return [0.0f32,0.0f32,0.0f32,1.0f32]}
+    [a/n,b/n,c/n,w/n]
+}
+
+priv fn both(q:[f32;4],v:[f32;4])->[f32;4] {
+    let (a,b,c,d)=(q[0],q[1],q[2],q[3])
+    let (x,y,z,w)=(v[0],v[1],v[2],v[3])
+    [d*x+a*w+b*z-c*y,d*y-a*z+b*w+c*x,d*z+a*y-b*x+c*w,d*w-a*x-b*y-c*z]
+}
+
+priv fn spin(q:[f32;4],v:[f32;3])->[f32;3] {
+    let (a,b,c,w)=(q[0],q[1],q[2],q[3])
+    let (x,y,z)=(v[0],v[1],v[2])
+    let i=2.0f32*(b*z-c*y);let j=2.0f32*(c*x-a*z);let k=2.0f32*(a*y-b*x)
+    [x+w*i+b*k-c*j,y+w*j+c*i-a*k,z+w*k+a*j-b*i]
+}
+
+priv fn inverse(q:[f32;4])->[f32;4] {[-q[0],-q[1],-q[2],q[3]]}
+priv fn add(a:[f32;3],b:[f32;3])->[f32;3] {[a[0]+b[0],a[1]+b[1],a[2]+b[2]]}
+priv fn sub(a:[f32;3],b:[f32;3])->[f32;3] {[a[0]-b[0],a[1]-b[1],a[2]-b[2]]}
+priv fn mul(a:[f32;3],b:f32)->[f32;3] {[a[0]*b,a[1]*b,a[2]*b]}
+priv fn dot(a:[f32;3],b:[f32;3])->f32 {a[0]*b[0]+a[1]*b[1]+a[2]*b[2]}
+priv fn length(a:[f32;3])->f32 {std.f32.sqrt(dot(a,a))}
+
+priv fn turn(a:[f32;3],b:[f32;3])->[f32;4] {
+    let k=std.f32.sqrt(dot(a,a)*dot(b,b))
+    let w=k+dot(a,b)
+    if w>k*1.0e-12f32 {
+        return unit(a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0],w)
+    }
+    if std.f32.abs(a[0])<std.f32.abs(a[1]) {unit(0.0f32,a[2],-a[1],0.0f32)}
+    else {unit(-a[2],0.0f32,a[0],0.0f32)}
+}
+
+priv fn lies(link:Link,k:u64,far:f32)->f32 {
+    let own=k.to_f32()*link.length
+    if own==0.0f32 || own>=far-1.0e-6f32 {return 0.0f32}
+    let last=far-link.length
+    if own<=last {return own}
+    if link.pitch>0.0f32 {last=std.f32.ceil((last-1.0e-6f32)/link.pitch)*link.pitch}
+    if last<0.0f32 {0.0f32} else if last>own {own} else {last}
+}
+
+priv fn point(p:pe.Pose,v:[f32;3])->[f32;3] {
+    let s=p.scale
+    add(p.translation,spin(p.rotation,[v[0]*s[0],v[1]*s[1],v[2]*s[2]]))
+}
+
+priv fn local(p:pe.Pose,v:[f32;3])->[f32;3] {
+    let s=p.scale
+    if s[0]==0.0f32 || s[1]==0.0f32 || s[2]==0.0f32 {return [0.0f32;3]}
+    let w=spin(inverse(p.rotation),sub(v,p.translation))
+    [w[0]/s[0],w[1]/s[1],w[2]/s[2]]
+}
+
+priv fn under(p:pe.Pose,at:[f32;3],rotation:[f32;4])->pe.Pose {
+    pe.Pose {translation:point(p,at),rotation:both(p.rotation,rotation),scale:p.scale}
+}
+
+// Scripts precede physics. Advance the center of mass and spin through
+// the next tick so the rod still meets both ends when the player draws it.
+priv fn ahead(mut f:pe.Frame,id:str,p:pe.Pose)->pe.Pose {
+    let .Some(body)=f.try_body(id) else {return p}
+    if body.sleeping {return p}
+    let v=body.velocity
+    let w=body.angular_velocity
+    let half=f.dt*0.5f32
+    let shift=mul(v,f.dt)
+    if dot(w,w)==0.0f32 {
+        return pe.Pose {translation:add(p.translation,shift),rotation:p.rotation,scale:p.scale}
+    }
+    let r=p.rotation
+    let q=both([w[0]*half,w[1]*half,w[2]*half,0.0f32],r)
+    let next=unit(r[0]+q[0],r[1]+q[1],r[2]+q[2],r[3]+q[3])
+    let center=p.translation
+    if f.read<str,Center>(id,"Body") is .Some(m) {
+        if m.worldCenterOfMass is .Some(at) {center=at}
+        else if m.centerOfMass is .Some(offset) {center=point(p,offset)}
+    }
+    let arm=spin(inverse(r),sub(p.translation,center))
+    pe.Pose {translation:add(add(center,shift),spin(next,arm)),rotation:next,scale:p.scale}
+}
+
+priv fn update(mut me:pe.Own<State,Params>,mut f:pe.Frame) {
+    if me.state.tick==.Some(f.tick) {return}
+    me.state.tick=.Some(f.tick)
+    let poses=Map.new<str,pe.Pose>()
+    let now:Vec<Vec<f32>>=[]
+    for item in me.params.bodies {
+        let .Some(p)=f.try_pose(item.id) else {continue}
+        now.push([p.translation[0],p.translation[1],p.translation[2]])
+        now.push([p.rotation[0],p.rotation[1],p.rotation[2],p.rotation[3]])
+        let predicted=if item.on is .Some(parent) && poses.get_cloned(parent) is .Some(next) && f.try_pose(parent) is .Some(old) {
+            under(next,local(old,p.translation),both(inverse(old.rotation),p.rotation))
+        } else {ahead(mut f,item.id,p)}
+        poses.insert(item.id.clone(),predicted)
+    }
+    if now==me.state.rest && !now.is_empty() {return}
+    let ways:Vec<[f32;3]>=[]
+    let moved=false
+    for i in 0..me.params.links.len() {
+        let link=me.params.links[i]
+        let old=me.state.ways.get(i) ?? link.way
+        let .Some(near)=poses.get_cloned(link.near) else {ways.push(old);continue}
+        let .Some(far)=poses.get_cloned(link.far) else {ways.push(old);continue}
+        let way=sub(local(near,point(far,link.at)),link.from)
+        let size=length(way)
+        let delta=sub(way,old)
+        let still=size<=1.0e-9f32 || (std.f32.abs(delta[0])<2.0e-5f32 && std.f32.abs(delta[1])<2.0e-5f32 && std.f32.abs(delta[2])<2.0e-5f32)
+        let use_way=if still {old} else {way}
+        ways.push(use_way)
+        if still && !link.holds {continue}
+        let rotation=turn(link.way,use_way)
+        if link.holds && !link.pieces.is_empty() {poses.insert(link.pieces[0].clone(),under(near,link.from,rotation))}
+        if still {continue}
+        moved=true
+        let parked=!me.state.ways.is_empty() && turn(link.way,old)==rotation
+        for k in 0..link.pieces.len() {
+            if parked && lies(link,k,length(old))==lies(link,k,size) {continue}
+            let id=link.pieces[k]
+            if !f.valid(id) {continue}
+            let place=add(link.from,mul(use_way,lies(link,k,size)/size))
+            f.set_translation(id,place)
+            f.set_rotation(id,rotation)
+        }
+    }
+    if moved {
+        me.state.ways=move ways
+        me.state.rest=[]
+        f.schedule("look",1u32,false)
+    } else {me.state.rest=move now}
+}
+
+pub fn on_batch(mut all:Vec<pe.Own<State,Params>>,mut f:pe.Frame) {
+    for i in 0..all.len() {
+        f.speak_for(all[i].owner)
+        update(mut all[i],mut f)
+    }
+}
+
+pub fn on_timer(mut me:pe.Own<State,Params>,mut f:pe.Frame,_event:pe.Timer) {
+    update(mut me,mut f)
+}

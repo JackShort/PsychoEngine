@@ -1039,14 +1039,191 @@ priv fn parse_track_map(v: std.json.Value, path: str) -> pe_codec.SortedMap<Trac
     }
 }
 
+priv fn parse_opt_track(v: std.json.Value, key: str) -> Option<Track> fails { CinemaError } {
+    match jget(v, key) {
+        .None | .Some(.Null) => .None
+        .Some(tv) => .Some(Track.from_json(tv)?)
+    }
+}
+
+priv fn parse_pose_track(v: std.json.Value) -> PoseTrack fails { CinemaError } {
+    check_unknown_fields(v, ["part", "inherit", "layers", "joints", "look", "ik", "morphs"], "pose")?
+    let part = jread_str(v, "part", "Visual", "pose")?
+    let inherit = jread_bool(v, "inherit", true, "pose")?
+    let layers = Vec.new<PoseLayer>()
+    if jget(v, "layers") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let it = items[i]
+            check_unknown_fields(it, ["clip", "mask", "seconds", "weight", "looping", "additive"], "pose.layer")?
+            layers.push(PoseLayer {
+                clip: jread_req_str(it, "clip", "pose.layer")?
+                mask: jread_opt_str(it, "mask", "pose.layer")?
+                seconds: parse_opt_track(it, "seconds")?
+                weight: parse_opt_track(it, "weight")?
+                looping: jread_bool(it, "looping", true, "pose.layer")?
+                additive: jread_bool(it, "additive", false, "pose.layer")?
+            })
+        }
+    }
+    let joints = Vec.new<PoseJoint>()
+    if jget(v, "joints") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let it = items[i]
+            check_unknown_fields(it, ["node", "translation", "rotation", "scale", "weight", "additive", "afterIk"], "pose.joint")?
+            joints.push(PoseJoint {
+                node: jread_req_str(it, "node", "pose.joint")?
+                translation: parse_opt_track(it, "translation")?
+                rotation: parse_opt_track(it, "rotation")?
+                scale: parse_opt_track(it, "scale")?
+                weight: parse_opt_track(it, "weight")?
+                additive: jread_bool(it, "additive", false, "pose.joint")?
+                after_ik: jread_bool(it, "afterIk", true, "pose.joint")?
+            })
+        }
+    }
+    let look = Vec.new<PoseLook>()
+    if jget(v, "look") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let it = items[i]
+            check_unknown_fields(it, ["node", "target", "axis", "limit", "weight"], "pose.look")?
+            let .Some(tv) = jget(it, "target") else { fail cin_err("pose.look missing target") }
+            let axis: Option<[f32; 3]> = if jhas(it, "axis") {
+                match jget(it, "axis") { .None | .Some(.Null) => .None, _ => .Some(jread_vec3_f32(it, "axis", [0.0f32, 0.0f32, 1.0f32], "pose.look")?) }
+            } else { .None }
+            let limit: Option<f32> = match jread_opt_f64(it, "limit", "pose.look")? { .Some(x) => .Some(x.to_f32()), .None => .None }
+            look.push(PoseLook {
+                node: jread_req_str(it, "node", "pose.look")?
+                target: Track.from_json(tv)?
+                axis, limit
+                weight: parse_opt_track(it, "weight")?
+            })
+        }
+    }
+    let ik = Vec.new<PoseIk>()
+    if jget(v, "ik") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let it = items[i]
+            check_unknown_fields(it, ["root", "joint", "end", "target", "pole", "weight"], "pose.ik")?
+            let .Some(tv) = jget(it, "target") else { fail cin_err("pose.ik missing target") }
+            ik.push(PoseIk {
+                root: jread_req_str(it, "root", "pose.ik")?
+                joint: jread_req_str(it, "joint", "pose.ik")?
+                end: jread_req_str(it, "end", "pose.ik")?
+                target: Track.from_json(tv)?
+                pole: parse_opt_track(it, "pole")?
+                weight: parse_opt_track(it, "weight")?
+            })
+        }
+    }
+    let morphs = Vec.new<PoseMorph>()
+    if jget(v, "morphs") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let it = items[i]
+            check_unknown_fields(it, ["node", "target", "weight", "mix"], "pose.morph")?
+            let .Some(wv) = jget(it, "weight") else { fail cin_err("pose.morph missing weight") }
+            morphs.push(PoseMorph {
+                node: jread_req_str(it, "node", "pose.morph")?
+                target: jread_req_str(it, "target", "pose.morph")?
+                weight: Track.from_json(wv)?
+                mix: parse_opt_track(it, "mix")?
+            })
+        }
+    }
+    PoseTrack { part, inherit, layers: move layers, joints: move joints, look: move look, ik: move ik, morphs: move morphs }
+}
+
+pub fn pose_track_to_json(pt: PoseTrack) -> std.json.Value {
+    let o = JObj.new()
+    o.put("part", jstr(pt.part))
+    o.put("inherit", jbool(pt.inherit))
+    if !pt.layers.is_empty() {
+        let ls = Vec.with_capacity<std.json.Value>(pt.layers.len())
+        for i in 0u64..pt.layers.len() {
+            let l = pt.layers[i]
+            let lo = JObj.new()
+            lo.put("clip", jstr(l.clip))
+            if l.mask is .Some(m) { lo.put("mask", jstr(m)) }
+            if l.seconds is .Some(s) { lo.put("seconds", s.to_json()) }
+            if l.weight is .Some(w) { lo.put("weight", w.to_json()) }
+            lo.put("looping", jbool(l.looping))
+            lo.put("additive", jbool(l.additive))
+            ls.push(lo.build())
+        }
+        o.put("layers", jlist(move ls))
+    }
+    if !pt.joints.is_empty() {
+        let js = Vec.with_capacity<std.json.Value>(pt.joints.len())
+        for i in 0u64..pt.joints.len() {
+            let j = pt.joints[i]
+            let jo = JObj.new()
+            jo.put("node", jstr(j.node))
+            if j.translation is .Some(t) { jo.put("translation", t.to_json()) }
+            if j.rotation is .Some(r) { jo.put("rotation", r.to_json()) }
+            if j.scale is .Some(s) { jo.put("scale", s.to_json()) }
+            if j.weight is .Some(w) { jo.put("weight", w.to_json()) }
+            jo.put("additive", jbool(j.additive))
+            jo.put("afterIk", jbool(j.after_ik))
+            js.push(jo.build())
+        }
+        o.put("joints", jlist(move js))
+    }
+    if !pt.look.is_empty() {
+        let lks = Vec.with_capacity<std.json.Value>(pt.look.len())
+        for i in 0u64..pt.look.len() {
+            let l = pt.look[i]
+            let lo = JObj.new()
+            lo.put("node", jstr(l.node))
+            lo.put("target", l.target.to_json())
+            if l.axis is .Some(a) { lo.put("axis", jvec3_f32(a)) }
+            if l.limit is .Some(lm) { lo.put("limit", jf32(lm)) }
+            if l.weight is .Some(w) { lo.put("weight", w.to_json()) }
+            lks.push(lo.build())
+        }
+        o.put("look", jlist(move lks))
+    }
+    if !pt.ik.is_empty() {
+        let iks = Vec.with_capacity<std.json.Value>(pt.ik.len())
+        for i in 0u64..pt.ik.len() {
+            let k = pt.ik[i]
+            let ko = JObj.new()
+            ko.put("root", jstr(k.root))
+            ko.put("joint", jstr(k.joint))
+            ko.put("end", jstr(k.end))
+            ko.put("target", k.target.to_json())
+            if k.pole is .Some(p) { ko.put("pole", p.to_json()) }
+            if k.weight is .Some(w) { ko.put("weight", w.to_json()) }
+            iks.push(ko.build())
+        }
+        o.put("ik", jlist(move iks))
+    }
+    if !pt.morphs.is_empty() {
+        let ms = Vec.with_capacity<std.json.Value>(pt.morphs.len())
+        for i in 0u64..pt.morphs.len() {
+            let m = pt.morphs[i]
+            let mo = JObj.new()
+            mo.put("node", jstr(m.node))
+            mo.put("target", jstr(m.target))
+            mo.put("weight", m.weight.to_json())
+            if m.mix is .Some(mx) { mo.put("mix", mx.to_json()) }
+            ms.push(mo.build())
+        }
+        o.put("morphs", jlist(move ms))
+    }
+    o.build()
+}
+
 priv fn parse_actor_override(v: std.json.Value) -> ActorOverride fails { CinemaError } {
     check_unknown_fields(v, ["pose", "clip", "tracks"], "actor")?
+    let pose: Option<PoseTrack> = match jget(v, "pose") {
+        .None | .Some(.Null) => .None
+        .Some(pv) => .Some(parse_pose_track(pv)?)
+    }
     let tracks = match jget(v, "tracks") {
         .Some(tv) => parse_track_map(tv, "actor.tracks")?
         .None => pe_codec.SortedMap.new<Track>()
     }
     ActorOverride {
-        pose: .None
+        pose: move pose
         clip: jread_opt_str(v, "clip", "actor")?
         tracks: move tracks
     }
@@ -1294,6 +1471,7 @@ pub fn Sequence.to_json(seq: Sequence) -> std.json.Value {
             for ai in 0u64..s.actors.len() {
                 if s.actors.key_at(ai) is .Some(ak) && s.actors.val_at_view(ai) is .Some(av) {
                     let aobj = JObj.new()
+                    if av.pose is .Some(pt) { aobj.put("pose", pose_track_to_json(pt)) }
                     if av.clip is .Some(cl) { aobj.put("clip", std.json.Value.Str { value: cl.clone() }) }
                     let ato = JObj.new()
                     for ati in 0u64..av.tracks.len() {
@@ -1319,6 +1497,11 @@ pub fn Sequence.to_json(seq: Sequence) -> std.json.Value {
             }
         }
         o.put("bindings", bo.build())
+    }
+    if seq.audio_json != "null" && !seq.audio_json.is_empty() {
+        if (try parse_json_str(seq.audio_json)) is .Ok(av) {
+            o.put("audio", move av)
+        }
     }
     if !seq.cues.is_empty() {
         let cs = Vec.with_capacity<std.json.Value>(seq.cues.len())

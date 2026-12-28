@@ -30,7 +30,45 @@ function exchange(address,request){
 }
 const failed=told=>Object.assign(Error(told.message||JSON.stringify(told)),{details:told})
 
-export function createEngine({bin,actor='local',session,run=start}){
+// A named service retains the project's writer lock. Commands from its own
+// Studio must return there, including undo, background builds and drafts.
+// Do not retry a refused call in another process or expose the token to a page.
+function projectService(service,actor,session){
+  let sequence=0
+  const unavailable=()=>failed({code:'studio_service_unavailable',message:'The service that opened Studio is unavailable'})
+  const send=async request=>{
+    if(service.socket)return exchange(service.socket,request)
+    if(!Number.isInteger(service.port)||service.port<1||service.port>65535||!service.token)throw unavailable()
+    const reply=await fetch('http://127.0.0.1:'+service.port+'/api/rpc',{
+      method:'POST',redirect:'error',signal:AbortSignal.timeout(PATIENCE),
+      headers:{Authorization:'Bearer '+service.token,'Content-Type':'application/json'},
+      body:JSON.stringify(request)
+    })
+    if(!reply.ok)throw unavailable()
+    const chunks=[]
+    let size=0
+    for await(const chunk of reply.body){
+      size+=chunk.length
+      if(size>LARGEST)throw unavailable()
+      chunks.push(chunk)
+    }
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  }
+  return {
+    ready:()=>Promise.resolve(),
+    async call(op,args){
+      const request={api:1,id:++sequence,actor,op,args:{...args,session}}
+      const reply=await send(request).catch(()=>null)
+      if(!reply||reply.id!==request.id||reply.actor!==actor)throw unavailable()
+      if(reply.error)throw failed(reply.error)
+      if(reply.result===undefined)throw unavailable()
+      return reply.result
+    }
+  }
+}
+
+export function createEngine({bin,actor='local',session,run=start,service}){
+  if(service)return projectService(service,actor,session)
   let stays=null,looking=null
   const alone=async argv=>{
     try{

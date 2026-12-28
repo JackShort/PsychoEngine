@@ -17,6 +17,24 @@ pub struct Play {
     /// What the game sounds like, as an object in JSON. The players read it (`sound.SoundPlan`), the game only
     /// how long each sound is.
     pub audio_json: str = "{}"
+    /// `game.play.sdk` configuration JSON (behaviors, components, events, queries, libraries).
+    pub sdk_json: Option<str> = .None
+    /// `game.play.npc` configuration JSON (needed by `pe-npc` / `tests/e2e/npc_ai.py`).
+    pub npc_json: Option<str> = .None
+    /// `game.play.ui` configuration JSON.
+    pub ui_json: str = "{}"
+    /// `game.play.params` parameter declarations JSON.
+    pub params_json: str = "{}"
+    /// `game.play.triggers` one-shot trigger declarations JSON.
+    pub triggers_json: str = "{}"
+    /// `game.play.animation` animation graphs/locomotion/expressions declarations JSON.
+    pub animation_json: str = "{}"
+    /// `game.play.sequences` authored cutscene sequences JSON.
+    pub sequences_json: str = "{}"
+    /// `game.play.network` multiplayer/rollback config JSON.
+    pub network_json: Option<str> = .None
+    /// `game.play.actorView` plain-script actor view config JSON.
+    pub actor_view_json: Option<str> = .None
 }
 
 pub fn Play.default() -> Play {
@@ -31,10 +49,23 @@ pub fn Play.clone_play(p: Play) -> Play {
         controls: p.controls.clone_plan()
         navigation_json: match p.navigation_json { .Some(text) => .Some(text.clone()), .None => .None }
         audio_json: p.audio_json.clone()
+        sdk_json: match p.sdk_json { .Some(text) => .Some(text.clone()), .None => .None }
+        npc_json: match p.npc_json { .Some(text) => .Some(text.clone()), .None => .None }
+        ui_json: p.ui_json.clone()
+        params_json: p.params_json.clone()
+        triggers_json: p.triggers_json.clone()
+        animation_json: p.animation_json.clone()
+        sequences_json: p.sequences_json.clone()
+        network_json: match p.network_json { .Some(text) => .Some(text.clone()), .None => .None }
+        actor_view_json: match p.actor_view_json { .Some(text) => .Some(text.clone()), .None => .None }
     }
 }
 
 fn read_play(move f: Fields, mut issues: Vec<Issue>) -> Play {
+    read_play_mode(move f, true, mut issues)
+}
+
+fn read_play_mode(move f: Fields, legacy_advisories: bool, mut issues: Vec<Issue>) -> Play {
     let p = Play.default()
     if f.maybe("state") is .Some(v) {
         if v is .Object { .. } {
@@ -54,12 +85,14 @@ fn read_play(move f: Fields, mut issues: Vec<Issue>) -> Play {
         let jb = JsonBuf.with_capacity(256u64)
         push_value(mut jb, v, path, mut f.found)
         p.audio_json = jb.into_str()
-        check_audio(v, path, mut f.found)
+        check_audio(v, path, legacy_advisories, mut f.found)
     }
     if f.object("levels") is .Some(l) {
-        // A picture of the project needs to know who belongs to the level that begins
+        // Always parse `levels` (including `cells` & `stream` config)
         p.levels = .Some(read_level_plan(move l, mut f.found))
-        f.issue("levels", "this version cannot play it yet")
+        if legacy_advisories {
+            f.issue("levels", "this version cannot play it yet")
+        }
     }
     if f.maybe("navigation") is .Some(v) {
         let read = try pe_walk.WalkConfig.from_json_value(v)
@@ -69,16 +102,105 @@ fn read_play(move f: Fields, mut issues: Vec<Issue>) -> Play {
             p.navigation_json = .Some(jb.into_str())
         }
     }
-    // Each of these turns something on as soon as it is there, even if it is empty
-    for name in ["npc", "sdk", "actorView", "network"] {
-        if f.maybe(name) is .Some(_) { f.issue(name, "this version cannot read it yet") }
+    if f.maybe("npc") is .Some(v) {
+        if v.is_object() {
+            let jb = JsonBuf.with_capacity(256u64)
+            push_value(mut jb, v, "${f.path}.npc", mut f.found)
+            p.npc_json = .Some(jb.into_str())
+        } else {
+            f.issue("npc", "needs an object")
+        }
     }
-    f.end(["ui", "params", "triggers", "animation", "sequences"], mut issues)
+    if f.maybe("sdk") is .Some(v) {
+        if v.is_object() {
+            let jb = JsonBuf.with_capacity(256u64)
+            push_value(mut jb, v, "${f.path}.sdk", mut f.found)
+            p.sdk_json = .Some(jb.into_str())
+        } else {
+            f.issue("sdk", "needs an object")
+        }
+        if legacy_advisories {
+            f.issue("sdk", "this version cannot read it yet")
+        }
+    }
+    if f.maybe("actorView") is .Some(v) {
+        if v.is_object() {
+            let jb = JsonBuf.with_capacity(128u64)
+            push_value(mut jb, v, "${f.path}.actorView", mut f.found)
+            p.actor_view_json = .Some(jb.into_str())
+        } else {
+            f.issue("actorView", "needs an object")
+        }
+        if legacy_advisories {
+            f.issue("actorView", "this version cannot read it yet")
+        }
+    }
+    if f.maybe("network") is .Some(v) {
+        if v.is_object() {
+            let jb = JsonBuf.with_capacity(128u64)
+            push_value(mut jb, v, "${f.path}.network", mut f.found)
+            p.network_json = .Some(jb.into_str())
+        } else {
+            f.issue("network", "needs an object")
+        }
+        if legacy_advisories {
+            f.issue("network", "this version cannot read it yet")
+        }
+    }
+    if f.maybe("ui") is .Some(v) {
+        if v.is_object() {
+            let jb = JsonBuf.with_capacity(256u64)
+            push_value(mut jb, v, "${f.path}.ui", mut f.found)
+            p.ui_json = jb.into_str()
+            if legacy_advisories && !empty_value(v) {
+                f.issue("ui", "this version cannot read it yet")
+            }
+        } else {
+            f.issue("ui", "needs an object")
+        }
+    }
+    if f.maybe("params") is .Some(v) {
+        if v.is_object() {
+            let jb = JsonBuf.with_capacity(256u64)
+            push_value(mut jb, v, "${f.path}.params", mut f.found)
+            p.params_json = jb.into_str()
+        } else {
+            f.issue("params", "needs an object")
+        }
+    }
+    if f.maybe("triggers") is .Some(v) {
+        if v.is_object() {
+            let jb = JsonBuf.with_capacity(128u64)
+            push_value(mut jb, v, "${f.path}.triggers", mut f.found)
+            p.triggers_json = jb.into_str()
+        } else {
+            f.issue("triggers", "needs an object")
+        }
+    }
+    if f.maybe("animation") is .Some(v) {
+        if v.is_object() {
+            let jb = JsonBuf.with_capacity(256u64)
+            push_value(mut jb, v, "${f.path}.animation", mut f.found)
+            p.animation_json = jb.into_str()
+        } else {
+            f.issue("animation", "needs an object")
+        }
+    }
+    if f.maybe("sequences") is .Some(v) {
+        if v.is_object() {
+            let jb = JsonBuf.with_capacity(256u64)
+            push_value(mut jb, v, "${f.path}.sequences", mut f.found)
+            p.sequences_json = jb.into_str()
+        } else {
+            f.issue("sequences", "needs an object")
+        }
+    }
+    f.end([], mut issues)
     p
 }
 
 /// What of the sound settings the game itself has to know. A player looks at the rest.
-priv fn check_audio(audio: std.json.Value, path: str, mut issues: Vec<Issue>) {
+priv fn check_audio(audio: std.json.Value, path: str, legacy_advisories: bool, mut issues: Vec<Issue>) {
     if !audio.is_object() {
         issues.push(Issue { path: path.clone(), message: "needs an object" })
         return
@@ -97,6 +219,7 @@ priv fn check_audio(audio: std.json.Value, path: str, mut issues: Vec<Issue>) {
             issues.push(Issue { path: "${path}.voiceLimits", message: "needs an object" })
         }
     }
+    if !legacy_advisories { return }
     // The state of a game counts what these did last.
     for name in ["soundEvents", "parameters"] {
         if audio.get_view(name) is .Some(v) && !empty_value(v) {

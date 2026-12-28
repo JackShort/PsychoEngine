@@ -20,7 +20,7 @@ fn RunnerHost.run_of<M: world.GameplayModule>(host: RunnerHost<M>, session_id: s
 }
 
 fn no_such_run(run_id: str) -> EngineFault {
-    EngineFault.new("unknown_run", "run '${run_id}' is unknown, stopped or belongs to another session")
+    EngineFault.new("unknown_run", "run '${run_id}' is unknown, stopped or belongs to a different session")
 }
 
 /// The answer to one of `RUN_READS`
@@ -30,7 +30,7 @@ fn RunnerHost.read<M: world.GameplayModule>(host: RunnerHost<M>, session_id: str
         let (a, b) = (j_req_str(args, "left")?, j_req_str(args, "right")?)
         let .Some(left) = host.run_of(session_id, a) else { return .Err(no_such_run(a)) }
         let .Some(right) = host.run_of(session_id, b) else { return .Err(no_such_run(b)) }
-        return compare_runs(left.run, right.run)
+        return compare_runs(left.run, right.run, host.world_hooks)
     }
     let id = j_req_str(args, "run")?
     let .Some(mr) = host.run_of(session_id, id) else { return .Err(no_such_run(id)) }
@@ -41,7 +41,7 @@ fn RunnerHost.read<M: world.GameplayModule>(host: RunnerHost<M>, session_id: str
     }
     if op == "trace.explain" { return explain_input(mr.run, j_req_str(args, "input")?) }
     if op == "play.inspect" { return inspect_play(mr.run, args) }
-    if op == "play.actors" { return list_actors(mr, args) }
+    if op == "play.actors" { return list_actors(mr, host.world_hooks, args) }
     if op == "physics.query" { return ask_physics(mr.run, args) }
     list_happened(mr, op, args)
 }
@@ -215,7 +215,11 @@ fn actor_value(play: world.Arcade, id: str, member: Option<u64>) -> Option<std.j
 /// An actor that `play.actors` lists: how far away it is, and its text
 priv struct ListedActor { distance: f32, row: str }
 
-priv fn list_actors<M: world.GameplayModule>(mr: ManagedRun<M>, args: std.json.Value) -> Result<str, EngineFault> {
+priv fn list_actors<M: world.GameplayModule>(
+    mr: ManagedRun<M>,
+    hooks: Option<WorldPluginHooks>,
+    args: std.json.Value,
+) -> Result<str, EngineFault> {
     let play = mr.run.state.play
     let near = args.get_view("near") is .Some(.List { .. })
     let none: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
@@ -228,6 +232,11 @@ priv fn list_actors<M: world.GameplayModule>(mr: ManagedRun<M>, args: std.json.V
     let dormant = j_opt_bool(args, "dormant", false)
     let names = texts_of(args, "fields")?
     let members = members_of(play)
+    let hooks_proj_opt: Option<world.Project> = match (hooks, mr.run.template()) {
+        (.Some(h), .Some(p)) => if h.has_active(p) { .Some(move p) } else { .None }
+        _ => .None
+    }
+    let states_json = if hooks_proj_opt is .Some(_) { get_play_world_plugins_json(play) } else { "" }
     let found = Vec.new<ListedActor>()
     for place in 0u64..play.poses.len() {
         let .Some(key) = play.poses.key_at(place) else { continue }
@@ -244,6 +253,11 @@ priv fn list_actors<M: world.GameplayModule>(mr: ManagedRun<M>, args: std.json.V
             if distance > radius { continue }
         }
         let .Some(whole) = actor_value(play, id, member) else { continue }
+        if hooks is .Some(h) && hooks_proj_opt is .Some(proj) {
+            if h.call_npc_inspect_actor(proj, states_json, id) is .Some(npc_json) {
+                set_member(mut whole, "npc", object_value(npc_json))
+            }
+        }
         let row = if names.is_empty() { move whole } else { only_members(whole, names.view_of()) }
         set_member(mut row, "id", text_value(id))
         let text = std.json.encode<std.json.Value>(row)
@@ -262,21 +276,46 @@ priv fn list_actors<M: world.GameplayModule>(mr: ManagedRun<M>, args: std.json.V
 }
 
 priv fn inspect_play<M: world.GameplayModule>(run: world.Run<M, world.NoPlugins>, args: std.json.Value) -> Result<str, EngineFault> {
-    if args.get_view("sightLines") is .Some(_) {
-        return .Err(EngineFault.new("not_ported", "this version cannot measure the air along sightLines yet"))
+    let air = match run.state.play.inspect_air(args, run.state.tick) {
+        .Ok(v) => move v
+        .Err(why) => return .Err(EngineFault.new("invalid_request", why))
     }
     let play = run.state.play
+    let tl_bank = match run.template() {
+        .Some(proj) => match proj.game.play {
+            .Some(pl) if !pl.audio_json.is_empty() => match try std.json.Value.parse(pl.audio_json) {
+                .Ok(av) => match sound.SoundEventBank.compile(av) {
+                    .Ok(b) => move b
+                    .Err(_) => sound.SoundEventBank.new()
+                }
+                .Err(_) => sound.SoundEventBank.new()
+            }
+            _ => sound.SoundEventBank.new()
+        }
+        .None => sound.SoundEventBank.new()
+    }
+    let tl_raw = get_play_internal_state(play, WORLD_SOUND_TIMELINE_KEY)
+    let tl = match sound.SoundTimeline.from_snapshot_json(tl_raw) {
+        .Ok(t) => move t
+        .Err(_) => sound.SoundTimeline.new()
+    }
     let jb = JsonOut.with_capacity(4096u64)
     jb.push_raw("{\"tick\":"); jb.push_u64(run.state.tick.to_u64())
     jb.push_raw(",\"host\":\"scripted\",\"soundCursors\":"); jb.push_raw(play.named_sounds.view_json())
+    jb.push_raw(",\"soundTimeline\":"); jb.push_raw(tl.inspect_json(tl_bank, run.state.tick))
     jb.push_raw(",\"state\":"); jb.push_raw(run.module.snapshot_state_json())
+    if play.runtime.levels is .Some(lv) {
+        jb.push_raw(",\"level\":"); jb.push_raw(lv.state_json())
+    }
     jb.push_raw(",\"ui\":"); jb.push_raw(play.ui_json)
     jb.push_raw(",\"contacts\":"); jb.push_raw(play.contacts_json())
     jb.push_raw(",\"camera\":"); jb.push_raw(play.camera_json())
     jb.push_raw(",\"cameraSource\":\"scripted\",\"gravity\":"); jb.push_f32_3(play.physics.config.gravity)
-    jb.push_raw(",\"weather\":{\"wind\":"); jb.push_f32(play.weather.wind)
-    jb.push_raw(",\"rain\":"); jb.push_f32(play.weather.rain)
-    jb.push_raw("},\"controls\":"); jb.push_raw(play.controls_json())
+    jb.push_raw(",\"weather\":"); jb.push_raw(play.weather.value_json())
+    jb.push_raw(",\"weatherTransition\":"); jb.push_raw(play.runtime.weather_transition_json())
+    jb.push_raw(",\"freeze\":"); jb.push_raw(play.runtime.locks_json())
+    jb.push_raw(",\"air\":"); jb.push_raw(air)
+    jb.push_raw(",\"controls\":"); jb.push_raw(play.controls_json())
     jb.push_raw(",\"outcome\":"); jb.push_raw(run.state.outcome_json())
     jb.push_raw(",\"hits\":"); jb.push_raw(play.hits_json)
     jb.push_raw(",\"digest\":"); jb.push_str(run.digest())
@@ -291,7 +330,7 @@ priv fn ask_physics<M: world.GameplayModule>(run: world.Run<M, world.NoPlugins>,
     let .Some(query) = world.PhysicsQuery.from_json(asked.to_owned(), "query", mut issues) else {
         return .Err(EngineFault.with_detail("invalid_request", with_reasons("The question cannot be read:", issues), "{\"issues\":${pe_project.issues_json(issues)}}"))
     }
-    match run.state.play.physics.query(run.state.play.terrain, query) {
+    match run.state.play.query_physics(query) {
         .Ok(hits) => .Ok("{\"tick\":${run.state.tick},\"hits\":${world.hits_json(hits.view_of())}}")
         .Err(why) => .Err(EngineFault.new("invalid_request", why))
     }
@@ -345,10 +384,30 @@ priv fn latest_events<M: world.GameplayModule>(r: world.Run<M, world.NoPlugins>,
 }
 
 /// Plays both from their start and tells the first tick in which they are not the same, and where.
-priv fn compare_runs<M: world.GameplayModule>(a: world.Run<M, world.NoPlugins>, b: world.Run<M, world.NoPlugins>) -> Result<str, EngineFault> {
+priv fn compare_runs<M: world.GameplayModule>(
+    a: world.Run<M, world.NoPlugins>,
+    b: world.Run<M, world.NoPlugins>,
+    hooks: Option<WorldPluginHooks>,
+) -> Result<str, EngineFault> {
     let failed = |why: str| EngineFault.new("sim_error", why)
     let left = match a.at_start() { .Ok(r) => move r, .Err(why) => return .Err(failed(why)) }
     let right = match b.at_start() { .Ok(r) => move r, .Err(why) => return .Err(failed(why)) }
+    let left_handle = 0u64
+    let right_handle = 0u64
+    defer {
+        if hooks is .Some(h) {
+            if left_handle != 0u64 { h.call_close_session(left_handle) }
+            if right_handle != 0u64 { h.call_close_session(right_handle) }
+        }
+    }
+    if hooks is .Some(h) {
+        if left.template() is .Some(lp) && h.has_active(lp) {
+            if h.call_open_session(lp, left.state.seed, left.state.play) is .Ok((lh, _)) { left_handle = lh }
+        }
+        if right.template() is .Some(rp) && h.has_active(rp) {
+            if h.call_open_session(rp, right.state.seed, right.state.play) is .Ok((rh, _)) { right_handle = rh }
+        }
+    }
     let end = std.num.min(a.state.tick, b.state.tick)
     for t in 0u32..end + 1u32 {
         let (x, y) = (left.snapshot_json(), right.snapshot_json())
@@ -368,8 +427,8 @@ priv fn compare_runs<M: world.GameplayModule>(a: world.Run<M, world.NoPlugins>, 
             }
         }
         if t < end {
-            if left.step() is .Err(why) { return .Err(failed(why)) }
-            if right.step() is .Err(why) { return .Err(failed(why)) }
+            if step_project_run_one_live(mut left, hooks, mut left_handle) is .Err(why) { return .Err(failed(why)) }
+            if step_project_run_one_live(mut right, hooks, mut right_handle) is .Err(why) { return .Err(failed(why)) }
         }
     }
     let (ins, others) = (a.saved_recording(), b.saved_recording())
@@ -382,4 +441,346 @@ priv fn compare_runs<M: world.GameplayModule>(a: world.Run<M, world.NoPlugins>, 
     jb.push_raw(",\"first\":null,\"sameSimulation\":"); jb.push_bool(a.simulation == b.simulation)
     jb.push_byte(125u8)
     .Ok(jb.into_str())
+}
+
+// ---------------------------------------------------------------------------
+// Live Plugin Run Queries (`npc.spots(run=...)`, Zero `engine -> plugins/*` Dep)
+// ---------------------------------------------------------------------------
+
+priv fn parse_stored_run_cmd(v: std.json.Value, index: u64) -> world.Command {
+    let id = j_opt_str(v, "id") ?? "cmd_${index}"
+    let tick = match v.get_view("tick") {
+        .Some(tv) => (tv.as_u64() ?? 0u64).to_u32()
+        .None => 0u32
+    }
+    let seat = match v.get_view("seat") {
+        .Some(sv) => (sv.as_u64() ?? 0u64).to_u8()
+        .None => 0u8
+    }
+    let input_json = match j_field_json(v, "input") {
+        .Some(s) => s
+        .None => "{}"
+    }
+    world.Command.input(id, tick, seat, input_json)
+}
+
+/// Hydrates a persisted SQLite `RunRecord` into `svc.runner` using `svc.plugins.world_hooks`.
+pub fn EngineService.hydrate_run_with_hooks(mut svc: EngineService, sid: str, run_id: str) -> Result<(), EngineFault> {
+    svc.sync_world_hooks()
+    if svc.runner.runs.contains(run_id) { return .Ok(()) }
+    let rec_opt: Option<RunRecord> = match svc.store.runs.get_view(run_id) {
+        .Some(rr) => .Some(rr.clone_run_rec())
+        .None => .None
+    }
+    let .Some(rr) = rec_opt else { return .Ok(()) }
+    if rr.stopped || rr.session != sid { return .Ok(()) }
+    let .Ok(v) = parse_json_obj(rr.data_json) else { return .Ok(()) }
+    if j_opt_str(v, "kind") != .Some("run") { return .Ok(()) }
+    let seed = (j_opt_u64(v, "seed", 1u64)?).to_u32()
+    let ticks = (j_opt_u64(v, "ticks", 0u64)?).to_u32()
+    let version = (j_opt_u64(v, "version", 0u64)?).to_u32()
+    let stream = (j_opt_u64(v, "stream", 0u64)?).to_u32()
+    let experiment = j_opt_bool(v, "experiment", false)
+    let origin = j_opt_str(v, "origin")
+    let (run, handle) = svc.start_project_with_handle(rr.revision, .Some(seed))?
+    if v.get_view("inputs") is .Some(.List { items }) {
+        for ci in 0u64..items.len() {
+            run.inputs.push(parse_stored_run_cmd(items[ci], ci))
+        }
+    }
+    if ticks > 0u32 {
+        let cvec = Vec.new<EngineCompiledSession>()
+        if step_project_run_n_live(mut run, ticks, svc.plugins.world_hooks, mut handle, mut cvec) is .Err(why) {
+            if handle != 0u64 {
+                if svc.plugins.world_hooks is .Some(h) { h.call_close_session(handle) }
+            }
+            return .Err(EngineFault.new("sim_error", why))
+        }
+    }
+    let mr = ManagedRun {
+        id: run_id.clone()
+        session_id: sid.clone()
+        revision: rr.revision.clone()
+        origin: move origin
+        experiment
+        run: move run
+        version
+        stream
+        plugin_handle: handle
+    }
+    let _ = svc.runner.runs.insert(run_id.clone(), move mr)
+    .Ok(())
+}
+
+/// Evaluates live plugin run queries (currently `npc.spots` when `args` carries a non-null `"run"`).
+/// Returns `.Some(Result<str, EngineFault>)` when handled as a live run query, or `.None` to fall
+/// through to normal offline `AuthorPlugin` dispatch.
+pub fn EngineService.try_live_plugin_op(
+    mut svc: EngineService,
+    op: str,
+    args_json: str,
+) -> Option<Result<str, EngineFault>> {
+    if op != "npc.spots" && op != "water.query" { return .None }
+    let args = match parse_json_obj(args_json) {
+        .Ok(v) => move v
+        .Err(f) => return .Some(.Err(f))
+    }
+    if op == "water.query" { return .Some(svc.live_water_query(args, args_json)) }
+    let .Some(run_id) = j_opt_str(args, "run") else { return .None }
+    let .Some(hooks) = svc.plugins.world_hooks else { return .None }
+
+    let sid = match j_req_str(args, "session") {
+        .Ok(s) => s
+        .Err(f) => return .Some(.Err(f))
+    }
+    let sess = match svc.store.get_session(svc.actor, sid) {
+        .Ok(s) => move s
+        .Err(f) => return .Some(.Err(f))
+    }
+    if !sess.active {
+        return .Some(.Err(EngineFault.new("session_closed", "Session is already closed")))
+    }
+    let grants = pe_plugin.GrantSet { bits: sess.grants.bits & svc.allowed_grants.bits }
+    if !grants.has(.Read) {
+        return .Some(.Err(EngineFault.with_detail(
+            "capability_denied",
+            "Session does not hold required grant 'read' for 'npc.spots'",
+            "{\"capability\":\"read\",\"command\":\"npc.spots\"}",
+        )))
+    }
+    if !grants.has(.Execute) {
+        return .Some(.Err(EngineFault.with_detail(
+            "capability_denied",
+            "Session does not hold required grant 'execute' for 'npc.spots'",
+            "{\"capability\":\"execute\",\"command\":\"npc.spots\"}",
+        )))
+    }
+    if j_opt_str(args, "level") is .Some(_) {
+        return .Some(.Err(EngineFault.new(
+            "invalid_command",
+            "level selection applies only to offline npc.spots; live runs query the loaded level",
+        )))
+    }
+    let .Some(query_json) = j_field_json(args, "query") else {
+        return .Some(.Err(EngineFault.new("invalid_command", "npc.spots requires a query object")))
+    }
+    if svc.hydrate_run_with_hooks(sid, run_id) is .Err(f) {
+        return .Some(.Err(f))
+    }
+    let .Some(mr) = svc.runner.run_of(sid, run_id) else {
+        return .Some(.Err(no_such_run(run_id)))
+    }
+    if j_opt_str(args, "revision") is .Some(req_rev) {
+        if req_rev != mr.revision {
+            return .Some(.Err(EngineFault.new("invalid_command", "requested revision does not match run")))
+        }
+    }
+    let .Some(proj) = mr.run.template() else {
+        return .Some(.Err(EngineFault.new("invalid_command", "npc.spots live mode requires a scripted run")))
+    }
+    if mr.plugin_handle != 0u64 {
+        match hooks.call_session_query(
+            mr.plugin_handle,
+            "npc",
+            "spots",
+            query_json,
+            mr.run.state.tick,
+            mr.run.state.seed,
+            mr.run.state.play,
+        ) {
+            .Ok(rep_json) => {
+                let inner_slice: [u8] = rep_json
+                let inner_body = if inner_slice.len() >= 2u64 {
+                    std.text.from_utf8_lossy(inner_slice[1u64..(inner_slice.len() - 1u64)])
+                } else { "" }
+                let rev_enc = std.json.Value.encode(std.json.Value.Str { value: mr.revision.clone() })
+                let run_enc = std.json.Value.encode(std.json.Value.Str { value: run_id.clone() })
+                return .Some(.Ok("{\"revision\":${rev_enc},\"source\":\"live\",\"run\":${run_enc},\"tick\":${mr.run.state.tick},${inner_body}}"))
+            }
+            .Err(why) => return .Some(.Err(EngineFault.new("validation_failed", why)))
+        }
+    }
+    let states_json = get_play_world_plugins_json(mr.run.state.play)
+    match hooks.call_npc_live_spots(
+        proj,
+        states_json,
+        mr.run.state.tick,
+        mr.run.state.seed,
+        mr.run.state.play,
+        query_json,
+        run_id,
+        mr.revision,
+    ) {
+        .Ok(out) => .Some(.Ok(out))
+        .Err(why) => .Some(.Err(EngineFault.new("validation_failed", why)))
+    }
+}
+
+priv fn EngineService.live_water_query(mut svc: EngineService, args: std.json.Value, raw: str) -> Result<str, EngineFault> {
+    let sid = j_req_str(args, "session")?
+    let id = j_req_str(args, "run")?
+    let session = svc.store.get_session(svc.actor, sid)?
+    if !session.active { return .Err(EngineFault.new("session_closed", "Session is already closed")) }
+    let grants = pe_plugin.GrantSet { bits: session.grants.bits & svc.allowed_grants.bits }
+    if !grants.has(.Execute) {
+        return .Err(EngineFault.with_detail("capability_denied", "Session does not hold required grant 'execute' for 'water.query'",
+            "{\"capability\":\"execute\",\"command\":\"water.query\"}"))
+    }
+    svc.query_live_plugin(sid, id, "ocean", "water_points", raw)
+}
+
+/// Dispatches a read-only runtime plugin query (`WorldPlugin.query`) against a live headless run.
+pub fn EngineService.query_live_plugin(
+    mut svc: EngineService,
+    sid: str,
+    run_id: str,
+    plugin_id: str,
+    method: str,
+    args_json: str,
+) -> Result<str, EngineFault> {
+    let .Some(hooks) = svc.plugins.world_hooks else {
+        return .Err(EngineFault.new("not_supported", "world plugin hooks are not installed"))
+    }
+    svc.hydrate_run_with_hooks(sid, run_id)?
+    let .Some(mr) = svc.runner.run_of(sid, run_id) else { return .Err(no_such_run(run_id)) }
+    let .Some(proj) = mr.run.template() else {
+        return .Err(EngineFault.new("invalid_command", "live plugin query requires a scripted run"))
+    }
+    if mr.plugin_handle != 0u64 {
+        return match hooks.call_session_query(
+            mr.plugin_handle,
+            plugin_id,
+            method,
+            args_json,
+            mr.run.state.tick,
+            mr.run.state.seed,
+            mr.run.state.play,
+        ) {
+            .Ok(out) => .Ok(out)
+            .Err(why) => .Err(EngineFault.new("validation_failed", why))
+        }
+    }
+    let states_json = get_play_world_plugins_json(mr.run.state.play)
+    match hooks.call_ask_query(
+        proj,
+        states_json,
+        plugin_id,
+        method,
+        args_json,
+        mr.run.state.tick,
+        mr.run.state.seed,
+        mr.run.state.play,
+    ) {
+        .Ok(out) => .Ok(out)
+        .Err(why) => .Err(EngineFault.new("validation_failed", why))
+    }
+}
+
+priv fn mock_hook_active(_bits: u64, _p: world.Project) -> Vec<str> { ["npc"] }
+
+priv fn mock_hook_pre_script(_bits: u64, _p: world.Project, _states: str, tick: u32, _seed: u32, _play: world.Arcade) -> Result<(str, str), str> {
+    .Ok(("tick_${tick}", "{\"agents\":{\"watcher\":{\"policy\":{\"mode\":\"chase\"}}},\"spots\":{\"slot_left\":{\"position\":[0.5,0,2.0]}}}"))
+}
+
+priv fn mock_hook_post_physics(
+    _bits: u64, _p: world.Project, states: str, _tick: u32, _seed: u32,
+    _ch: str, _q: str, _pre: bool, play: world.Arcade,
+) -> Result<WorldPluginStepOut, str> {
+    .Ok(WorldPluginStepOut {
+        states_json: states.clone()
+        play: play.clone_arcade()
+        extra_json: "{\"bestCover\":{\"candidates\":[{\"rank\":0,\"id\":\"cover_dark\"}]}}"
+    })
+}
+
+priv fn mock_hook_inspect(_bits: u64, _p: world.Project, states: str, id: str) -> Option<str> {
+    if id == "watcher" {
+        .Some("{\"policy\":{\"mode\":\"patrol\"},\"traces\":[{\"selected\":\"chase\"}],\"stateTag\":\"${states}\"}")
+    } else {
+        .None
+    }
+}
+
+priv fn mock_hook_live_spots(
+    _bits: u64, _p: world.Project, _states: str, tick: u32, _seed: u32,
+    _play: world.Arcade, _q: str, run_id: str, rev: str,
+) -> Result<str, str> {
+    .Ok("{\"revision\":\"${rev}\",\"source\":\"live\",\"run\":\"${run_id}\",\"tick\":${tick},\"candidates\":[{\"rank\":0,\"id\":\"cover_lit\"}]}")
+}
+
+test "engine WorldPluginHooks: runner steps hooks, play.actors attaches npc, try_live_plugin_op enforces grants & hydrates" {
+    let game_json = r##"{"schema":1,"id":"hook-test","name":"HookTest","scene":"main","seed":1,"tickLimit":100,"rules":"game","terrain":{"form":"flat"},"environment":{"waterY":-10},"play":{"state":{}}}"##
+    let scene_json = r##"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[0,0,0],"fov":50}}},{"id":"watcher","name":"watcher","components":{"Transform":{"translation":[0,0.9,0]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}}}}]}"##
+    let script_src = r##"pub fn step(state: str, _input: str) -> Result<str, str> { .Ok("{\"state\":${state}}") }"##
+    let proj = Project.blank("hook-test", "HookTest")
+    assert proj.put_record("game.json", .Some(game_json)) is .Ok(_)
+    assert proj.put_record("scenes/main.scene.json", .Some(scene_json)) is .Ok(_)
+    assert proj.put_record("scripts/game.venom", .Some(script_src)) is .Ok(_)
+    let svc = EngineService.local("hook-test", proj)
+    let mock_hooks = WorldPluginHooks.noop()
+    mock_hooks.active_plugins = mock_hook_active
+    mock_hooks.pre_script = mock_hook_pre_script
+    mock_hooks.post_physics = mock_hook_post_physics
+    mock_hooks.inspect_actor = mock_hook_inspect
+    mock_hooks.live_spots = mock_hook_live_spots
+    svc.plugins.set_world_hooks(mock_hooks)
+    svc.sync_world_hooks()
+
+    let .Ok(open_j) = svc.call("session.open", "{\"requestKey\":\"o\"}") else { assert false; return }
+    let .Ok(open_v) = parse_json_obj(open_j) else { assert false; return }
+    let sid = j_opt_str(open_v, "session") ?? ""
+    let rev = j_opt_str(open_v, "revision") ?? ""
+    let .Ok(st_j) = svc.call("run.start", "{\"session\":\"${sid}\",\"revision\":\"${rev}\",\"seat\":0,\"requestKey\":\"s\"}") else { assert false; return }
+    let .Ok(st_v) = parse_json_obj(st_j) else { assert false; return }
+    let run_id = j_opt_str(st_v, "run") ?? ""
+    assert svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":0,\"ticks\":2,\"requestKey\":\"st\"}") is .Ok(_)
+
+    let .Ok(actors_j) = svc.call("play.actors", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"id\":\"watcher\",\"fields\":[\"npc\"]}") else { assert false; return }
+    assert actors_j.contains("\"stateTag\":\"tick_2\"") && actors_j.contains("\"selected\":\"chase\"")
+
+    let _ = svc.runner.runs.remove(run_id)
+    let .Some(.Ok(live_j)) = svc.try_live_plugin_op("npc.spots", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"query\":{\"type\":\"spots\"}}") else { assert false; return }
+    assert live_j.contains("\"source\":\"live\"") && live_j.contains("\"tick\":2") && live_j.contains("\"id\":\"cover_lit\"")
+    assert svc.try_live_plugin_op("npc.spots", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"level\":\"main\",\"query\":{\"type\":\"spots\"}}") is .Some(.Err(_))
+    assert svc.try_live_plugin_op("npc.spots", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"revision\":\"wrong\",\"query\":{\"type\":\"spots\"}}") is .Some(.Err(_))
+}
+
+test "play.actors emits full animation.locomotion payload and clip after runtime locomotion step" {
+    let motion_json = r##"{"idle":{"seconds":1.0,"locomotion":{"kind":"idle","looping":true,"rig":{"pelvis":"hips","feet":[{"root":"thigh_l","joint":"calf_l","node":"foot_l","toe":"toe_l","sole":[0,-0.08,0],"up":[0,1,0],"forward":[0,0,1],"height":0.08},{"root":"thigh_r","joint":"calf_r","node":"foot_r","toe":"toe_r","sole":[0,-0.08,0],"up":[0,1,0],"forward":[0,0,1],"height":0.08}],"features":["head"]},"samples":[{"path":[0,0,0],"pose":[[0,950,0],[-120,0,0],[120,0,0],[0,1650,0]],"contacts":3},{"path":[0,0,0],"pose":[[0,950,0],[-120,0,0],[120,0,0],[0,1650,0]],"contacts":3}]}},"walk":{"seconds":1.0,"locomotion":{"kind":"cycle","looping":true,"rig":{"pelvis":"hips","feet":[{"root":"thigh_l","joint":"calf_l","node":"foot_l","toe":"toe_l","sole":[0,-0.08,0],"up":[0,1,0],"forward":[0,0,1],"height":0.08},{"root":"thigh_r","joint":"calf_r","node":"foot_r","toe":"toe_r","sole":[0,-0.08,0],"up":[0,1,0],"forward":[0,0,1],"height":0.08}],"features":["head"]},"samples":[{"path":[0,0,0],"pose":[[0,950,0],[-120,0,0],[120,0,0],[0,1650,0]],"contacts":3},{"path":[0,1500,0],"pose":[[0,950,0],[-120,0,0],[120,0,0],[0,1650,0]],"contacts":3}]}}}"##
+    let game_json = r##"{"schema":1,"id":"loco-read","name":"LocoRead","scene":"main","seed":1,"tickLimit":100,"rules":"game","terrain":{"form":"flat"},"environment":{"waterY":-10},"play":{"state":{}}}"##
+    let scene_json = r##"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[0,0,0],"fov":50}}},{"id":"runner","name":"runner","components":{"Transform":{"translation":[0,1.31,0]},"Driver":{},"Visual":{"kind":"model","asset":"walker","clip":"idle"}}},{"id":"deck","name":"deck","components":{"Transform":{"translation":[0,1.15,0]},"Body":{"kind":"kinematic","terrain":false,"shape":{"type":"box","halfExtents":[2.1,0.16,8]}}}}]}"##
+    let script_src = r##"pub fn step(state: str, _input: str) -> Result<str, str> { .Ok("{\"state\":${state},\"actors\":{\"runner\":{\"animation\":{\"locomotion\":{\"facing\":[0,1],\"interval\":5,\"fade\":0.14,\"maxPin\":0.36,\"velocity\":[0,0,1.5]}}}}}") }"##
+    let asset_json = "{\"digest\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"format\":\"model\",\"source\":\"assets/walker.glb\",\"license\":\"CC0\",\"author\":\"Test\",\"distribute\":false,\"bytes\":64,\"settings\":{\"motion\":${motion_json}}}"
+    let proj = Project.blank("loco-read", "LocoRead")
+    assert proj.put_record("game.json", .Some(game_json)) is .Ok(_)
+    assert proj.put_record("scenes/main.scene.json", .Some(scene_json)) is .Ok(_)
+    assert proj.put_record("scripts/game.venom", .Some(script_src)) is .Ok(_)
+    assert proj.put_record("assets/walker.asset.json", .Some(asset_json)) is .Ok(_)
+
+    let svc = EngineService.local("loco-read", proj)
+    let .Ok(open_j) = svc.call("session.open", "{\"requestKey\":\"o\"}") else { assert false; return }
+    let .Ok(open_v) = parse_json_obj(open_j) else { assert false; return }
+    let sid = j_opt_str(open_v, "session") ?? ""
+    let rev = j_opt_str(open_v, "revision") ?? ""
+    let .Ok(st_j) = svc.call("run.start", "{\"session\":\"${sid}\",\"revision\":\"${rev}\",\"seat\":0,\"requestKey\":\"s\"}") else { assert false; return }
+    let .Ok(st_v) = parse_json_obj(st_j) else { assert false; return }
+    let run_id = j_opt_str(st_v, "run") ?? ""
+    assert svc.call("run.step", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"expectedTick\":0,\"ticks\":2,\"requestKey\":\"st\"}") is .Ok(_)
+
+    let .Ok(actors_j) = svc.call("play.actors", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"id\":\"runner\"}") else { assert false; return }
+    let .Ok(actors_v) = parse_json_obj(actors_j) else { assert false; return }
+    let .Some(.List { items: rows }) = actors_v.get_view("rows") else { assert false; return }
+    assert rows.len() == 1u64
+    let row = rows[0u64]
+    assert row.get_view("clip") is .Some(.Str { value: c }) && c == "walk"
+    let .Some(anim) = row.get_view("animation") else { assert false; return }
+    let .Some(gait) = anim.get_view("locomotion") else { assert false; return }
+    assert gait.get_view("request") is .Some(_)
+    assert gait.get_view("decision") is .Some(d) && d.get_view("clip") is .Some(.Str { value: dc }) && dc == "walk"
+    assert gait.get_view("velocity") is .Some(.List { items: vel }) && vel.len() == 3u64
+    let .Some(.List { items: feet }) = gait.get_view("feet") else { assert false; return }
+    assert feet.len() == 2u64
+    for fi in 0u64..feet.len() {
+        assert feet[fi].get_view("support") is .Some(.Str { value: s }) && s == "deck"
+    }
 }

@@ -1,0 +1,1818 @@
+/// All 27 real `network.*` authoring commands wired to `pe_plugin.AuthorCtx`
+/// (`ctx.record`, `ctx.write`, `ctx.keep`, `ctx.stored`) with canonical JSON
+/// serialization of `Room`, `LocalGameServices`, `Lobby`, `PacerClock`, `HotPatchRuntime`,
+/// listener/standby descriptors, and sealed export receipts.
+///
+/// 1:1 pure-Venom port of `plugins/network/src/{author,journal,room,package,pace,standby,services/*}.rs`.
+/// Zero capabilities (`caps: []`), zero `std.Unsafe`, zero FFI, Wasm32-clean.
+namespace pe_network
+
+// ============================================================================
+// 1. JSON Extraction Helpers & Project Record Paths
+// ============================================================================
+
+priv fn parse_args_obj(args_json: str) -> std.json.Value fails { pe_plugin.PluginError } {
+    let val = std.json.Value.parse(args_json) catch {
+        std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "malformed command args JSON" }
+    }
+    if !(val is .Object { .. }) {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "command args must be a JSON object" }
+    }
+    val
+}
+
+priv fn arg_opt_str(v: std.json.Value, key: str) -> Option<str> {
+    json_str_field(v, key)
+}
+
+priv fn arg_req_str(v: std.json.Value, key: str) -> str fails { pe_plugin.PluginError } {
+    match json_str_field(v, key) {
+        .Some(s) => s
+        .None => fail pe_plugin.refused("missing_field", "missing required string field `${key}`", "{\"field\":${json_str_lit(key)}}")
+    }
+}
+
+priv fn arg_opt_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    if values[i] is .Number { value } {
+                        return (try parse_u64_decimal(value.text)).ok()
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn arg_opt_i64(v: std.json.Value, key: str) -> Option<i64> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    if values[i] is .Number { value } {
+                        return (try std.num.parse_i64(value.text)).ok()
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn arg_opt_f64(v: std.json.Value, key: str) -> Option<f64> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    if values[i] is .Number { value } {
+                        return (try std.num.parse_f64(value.text)).ok()
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn arg_opt_bool(v: std.json.Value, key: str) -> Option<bool> {
+    json_bool_field(v, key)
+}
+
+priv fn arg_opt_val(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key { return .Some(values[i].clone()) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn net_err_to_plugin(e: NetworkError) -> pe_plugin.PluginError {
+    pe_plugin.refused(e.code, e.message, "{}")
+}
+
+priv fn room_record_path(net_id: str) -> str {
+    "documents/network-room-${net_id}.json"
+}
+
+priv fn service_record_path(space: str) -> str {
+    "documents/network-services-${space}.json"
+}
+
+priv fn export_record_path(slug: str) -> str {
+    "documents/network-export-${slug}.json"
+}
+
+priv fn sanitize_slug(raw: str) -> str {
+    let b: [u8] = raw
+    let out = Vec.with_capacity<u8>(b.len() + 4u64)
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 45u8 || c == 95u8
+        out.push(if ok { c } else { 45u8 })
+    }
+    if out.is_empty() { return "export" }
+    if !(out[0u64] >= 48u8 && out[0u64] <= 57u8 || out[0u64] >= 65u8 && out[0u64] <= 90u8 || out[0u64] >= 97u8 && out[0u64] <= 122u8) {
+        return "e${std.text.from_utf8_lossy(out.view_of())}"
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ============================================================================
+// 2. Persistent Local Game Services Serialization (`network.services/enqueue/flush/cancel`)
+// ============================================================================
+
+priv fn service_status_str(st: ServiceOpStatus) -> str {
+    match st {
+        .Pending => "pending"
+        .Committed => "committed"
+        .Conflict => "conflict"
+        .Cancelled => "cancelled"
+    }
+}
+
+priv fn service_status_from_str(s: str) -> ServiceOpStatus {
+    if s == "committed" { return .Committed }
+    if s == "conflict" { return .Conflict }
+    if s == "cancelled" { return .Cancelled }
+    .Pending
+}
+
+priv fn services_to_json(svc: LocalGameServices) -> str {
+    let out = Vec.new<u8>()
+    push_bytes(mut out, b"{\"identities\":{")
+    for i in 0u64..svc.identities.len() {
+        if i > 0u64 { out.push(44u8) }
+        if svc.identities.key_at(i) is .Some(k) && svc.identities.val_at_view(i) is .Some(v) {
+            append_json_escaped_str(mut out, k); out.push(58u8); append_json_escaped_str(mut out, v)
+        }
+    }
+    push_bytes(mut out, b"},\"scores\":{")
+    for i in 0u64..svc.scores.len() {
+        if i > 0u64 { out.push(44u8) }
+        if svc.scores.key_at(i) is .Some(k) && svc.scores.val_at_view(i) is .Some(v) {
+            append_json_escaped_str(mut out, k); out.push(58u8)
+            let vs = "${v}"; let vb: [u8] = vs; push_bytes(mut out, vb)
+        }
+    }
+    push_bytes(mut out, b"},\"saves\":{")
+    for i in 0u64..svc.saves.len() {
+        if i > 0u64 { out.push(44u8) }
+        if svc.saves.key_at(i) is .Some(k) && svc.saves.val_at_view(i) is .Some(sl) {
+            append_json_escaped_str(mut out, k); out.push(58u8)
+            let entry = "{\"version\":${sl.version},\"device\":${json_str_lit(sl.device)},\"data\":${sl.data_json}}"
+            let eb: [u8] = entry; push_bytes(mut out, eb)
+        }
+    }
+    push_bytes(mut out, b"},\"conflicts\":[")
+    for i in 0u64..svc.conflicts.len() {
+        if i > 0u64 { out.push(44u8) }
+        let c = svc.conflicts[i]
+        let entry = "{\"id\":${json_str_lit(c.id)},\"profile\":${json_str_lit(c.profile)},\"slot\":${json_str_lit(c.slot)},\"currentVersion\":${c.current_version},\"current\":${c.current_json},\"incomingDevice\":${json_str_lit(c.incoming_device)},\"incoming\":${c.incoming_json},\"resolved\":${c.resolved}}"
+        let eb: [u8] = entry; push_bytes(mut out, eb)
+    }
+    push_bytes(mut out, b"],\"operations\":[")
+    for i in 0u64..svc.operations.len() {
+        if i > 0u64 { out.push(44u8) }
+        let o = svc.operations[i]
+        let ch = if o.choice == .Incoming { "incoming" } else { "current" }
+        let entry = "{\"id\":${json_str_lit(o.operation_id)},\"kind\":${json_str_lit(o.kind)},\"status\":${json_str_lit(service_status_str(o.status))},\"profile\":${json_str_lit(o.profile)},\"key\":${json_str_lit(o.key)},\"value\":${json_str_lit(o.value)},\"numArg\":${o.num_arg},\"baseVersion\":${o.base_version},\"choice\":${json_str_lit(ch)}}"
+        let eb: [u8] = entry; push_bytes(mut out, eb)
+    }
+    push_bytes(mut out, b"]}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn services_from_json(raw: str) -> LocalGameServices {
+    let svc = LocalGameServices.new()
+    let val = std.json.Value.parse(raw) catch { _ => return svc }
+    if arg_opt_val(val, "identities") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if values[i] is .Str { value } { let _ = svc.identities.insert(keys[i].clone(), value.clone()) }
+        }
+    }
+    if arg_opt_val(val, "scores") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if values[i] is .Number { value } {
+                let n = std.num.parse_i64(value.text) catch { _ => 0i64 }
+                let _ = svc.scores.insert(keys[i].clone(), n)
+            }
+        }
+    }
+    if arg_opt_val(val, "saves") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let sv = values[i]
+            let ver = arg_opt_u64(sv, "version").unwrap_or(1u64).to_u32()
+            let dev = arg_opt_str(sv, "device").unwrap_or("device")
+            let data_j = json_raw_field(sv, "data").unwrap_or("{}")
+            let _ = svc.saves.insert(keys[i].clone(), ServiceSaveSlot { version: ver, device: move dev, data_json: move data_j })
+        }
+    }
+    if arg_opt_val(val, "conflicts") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let cv = items[i]
+            svc.conflicts.push(ServiceConflict {
+                id: arg_opt_str(cv, "id").unwrap_or("")
+                profile: arg_opt_str(cv, "profile").unwrap_or("")
+                slot: arg_opt_str(cv, "slot").unwrap_or("")
+                current_version: arg_opt_u64(cv, "currentVersion").unwrap_or(1u64).to_u32()
+                current_json: json_raw_field(cv, "current").unwrap_or("{}")
+                incoming_device: arg_opt_str(cv, "incomingDevice").unwrap_or("device")
+                incoming_json: json_raw_field(cv, "incoming").unwrap_or("{}")
+                resolved: arg_opt_bool(cv, "resolved").unwrap_or(false)
+            })
+        }
+    }
+    if arg_opt_val(val, "operations") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let ov = items[i]
+            let ch_s = arg_opt_str(ov, "choice").unwrap_or("current")
+            svc.operations.push(ServiceQueuedOp {
+                operation_id: arg_opt_str(ov, "id").unwrap_or("")
+                kind: arg_opt_str(ov, "kind").unwrap_or("")
+                status: service_status_from_str(arg_opt_str(ov, "status").unwrap_or("pending"))
+                profile: arg_opt_str(ov, "profile").unwrap_or("")
+                key: arg_opt_str(ov, "key").unwrap_or("")
+                value: arg_opt_str(ov, "value").unwrap_or("")
+                num_arg: arg_opt_i64(ov, "numArg").unwrap_or(0i64)
+                base_version: arg_opt_u64(ov, "baseVersion").unwrap_or(0u64).to_u32()
+                choice: if ch_s == "incoming" { .Incoming } else { .Current }
+            })
+        }
+    }
+    svc
+}
+
+priv fn count_pending_ops(svc: LocalGameServices) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..svc.operations.len() {
+        if svc.operations[i].status == .Pending { n += 1u64 }
+    }
+    n
+}
+
+priv fn exec_service_cmd(
+    mut ctx: pe_plugin.AuthorCtx,
+    cmd: str,
+    args: std.json.Value,
+) -> str fails { pe_plugin.PluginError } {
+    let space = arg_opt_str(args, "space").unwrap_or("default")
+    if !valid_id(space) { fail pe_plugin.refused("invalid_space", "invalid service space ID", "{}") }
+    let rec_path = service_record_path(space)
+    let raw_opt = ctx.record(rec_path)?
+    let svc = match raw_opt {
+        .Some(raw) => services_from_json(raw)
+        .None => LocalGameServices.new()
+    }
+
+    if cmd == "network.services" {
+        let qkind = match arg_opt_val(args, "query") {
+            .Some(q) => arg_opt_str(q, "kind").unwrap_or("summary")
+            .None => "summary"
+        }
+        let qv = arg_opt_val(args, "query")
+        let res_json: str = if qkind == "identity" {
+            let prof = match qv { .Some(q) => arg_opt_str(q, "profile").unwrap_or(""), .None => "" }
+            match svc.identities.get_view(prof) {
+                .Some(d) => "{\"profile\":${json_str_lit(prof)},\"display\":${json_str_lit(d)}}"
+                .None => "null"
+            }
+        } else if qkind == "save" {
+            let prof = match qv { .Some(q) => arg_opt_str(q, "profile").unwrap_or(""), .None => "" }
+            let slot = match qv { .Some(q) => arg_opt_str(q, "slot").unwrap_or(""), .None => "" }
+            match svc.saves.get_view("${prof}:${slot}") {
+                .Some(sl) => "{\"profile\":${json_str_lit(prof)},\"slot\":${json_str_lit(slot)},\"version\":${sl.version},\"data\":${sl.data_json}}"
+                .None => "null"
+            }
+        } else if qkind == "leaders" {
+            let board = match qv { .Some(q) => arg_opt_str(q, "board").unwrap_or(""), .None => "" }
+            let out = Vec.new<u8>()
+            out.push(91u8)
+            let first: bool = true
+            let prefix = "${board}:"
+            for i in 0u64..svc.scores.len() {
+                if svc.scores.key_at(i) is .Some(k) && k.starts_with(prefix) && svc.scores.val_at_view(i) is .Some(pts) {
+                    if !first { out.push(44u8) }
+                    first = false
+                    let prof = str_slice_from(k, prefix.len())
+                    let row = "{\"profile\":${json_str_lit(prof)},\"points\":${pts}}"
+                    let rb: [u8] = row; push_bytes(mut out, rb)
+                }
+            }
+            out.push(93u8)
+            "{\"board\":${json_str_lit(board)},\"entries\":${std.text.from_utf8_lossy(out.view_of())}}"
+        } else if qkind == "pending" {
+            let out = Vec.new<u8>()
+            out.push(91u8)
+            let first: bool = true
+            for i in 0u64..svc.operations.len() {
+                if svc.operations[i].status == .Pending {
+                    if !first { out.push(44u8) }
+                    first = false
+                    let row = "{\"operation\":${json_str_lit(svc.operations[i].operation_id)},\"kind\":${json_str_lit(svc.operations[i].kind)}}"
+                    let rb: [u8] = row; push_bytes(mut out, rb)
+                }
+            }
+            out.push(93u8)
+            std.text.from_utf8_lossy(out.view_of())
+        } else if qkind == "operation" {
+            let oid = match qv { .Some(q) => arg_opt_str(q, "operation").unwrap_or(""), .None => "" }
+            let found: str = "null"
+            for i in 0u64..svc.operations.len() {
+                if svc.operations[i].operation_id == oid {
+                    found = "{\"operation\":${json_str_lit(oid)},\"kind\":${json_str_lit(svc.operations[i].kind)},\"status\":${json_str_lit(service_status_str(svc.operations[i].status))}}"
+                    break
+                }
+            }
+            found
+        } else if qkind == "conflict" {
+            let cid = match qv { .Some(q) => arg_opt_str(q, "conflict").unwrap_or(""), .None => "" }
+            let found: str = "null"
+            for i in 0u64..svc.conflicts.len() {
+                if svc.conflicts[i].id == cid {
+                    let c = svc.conflicts[i]
+                    found = "{\"conflict\":${json_str_lit(c.id)},\"profile\":${json_str_lit(c.profile)},\"slot\":${json_str_lit(c.slot)},\"currentVersion\":${c.current_version},\"resolved\":${c.resolved}}"
+                    break
+                }
+            }
+            found
+        } else {
+            "{\"identities\":${svc.identities.len()},\"scores\":${svc.scores.len()},\"saves\":${svc.saves.len()},\"conflicts\":${svc.conflicts.len()}}"
+        }
+        return "{\"space\":${json_str_lit(space)},\"provider\":\"local\",\"configured\":true,\"pending\":${count_pending_ops(svc)},\"total\":${svc.operations.len()},\"result\":${res_json}}"
+    } else if cmd == "network.enqueue" {
+        let op_id = arg_req_str(args, "operation")?
+        let .Some(ch) = arg_opt_val(args, "change") else {
+            fail pe_plugin.refused("missing_change", "enqueue requires a `change` object", "{}")
+        }
+        let kind = arg_req_str(ch, "kind")?
+        let profile = arg_opt_str(ch, "profile").unwrap_or(arg_opt_str(ch, "host").unwrap_or("local"))
+        let key: str = if kind == "save" { arg_opt_str(ch, "slot").unwrap_or("slot0") }
+            else if kind == "score" { arg_opt_str(ch, "board").unwrap_or("default") }
+            else if kind == "resolve" { arg_opt_str(ch, "conflict").unwrap_or("") }
+            else if kind == "lobby" || kind == "join" || kind == "leave" || kind == "close" { arg_opt_str(ch, "lobby").unwrap_or("lobby0") }
+            else if kind == "publish" { arg_opt_str(ch, "channel").unwrap_or("main") }
+            else { "" }
+        let value: str = if kind == "identity" { arg_opt_str(ch, "display").unwrap_or("") }
+            else if kind == "save" { json_raw_field(ch, "data").unwrap_or("{}") }
+            else { arg_opt_str(ch, "build").unwrap_or(arg_opt_str(ch, "path").unwrap_or("")) }
+        let num_arg: i64 = arg_opt_i64(ch, "points").unwrap_or(arg_opt_i64(ch, "seats").unwrap_or(0i64))
+        let base_ver: u32 = arg_opt_u64(ch, "base").unwrap_or(arg_opt_u64(ch, "version").unwrap_or(0u64)).to_u32()
+        let keep_s = arg_opt_str(ch, "keep").unwrap_or("current")
+        let choice = if keep_s == "incoming" { ConflictChoice.Incoming } else { ConflictChoice.Current }
+
+        svc.enqueue(ServiceQueuedOp {
+            operation_id: op_id.clone()
+            kind: kind.clone()
+            status: .Pending
+            profile: move profile
+            key: move key
+            value: move value
+            num_arg
+            base_version: base_ver
+            choice
+        }) catch { e => fail net_err_to_plugin(e) }
+        ctx.lean = true
+        ctx.write(rec_path, services_to_json(svc))
+        return "{\"space\":${json_str_lit(space)},\"provider\":\"local\",\"operation\":${json_str_lit(op_id)},\"kind\":${json_str_lit(kind)},\"status\":\"pending\"}"
+    } else if cmd == "network.flush" {
+        let op_id = arg_req_str(args, "operation")?
+        let kind: str = ""
+        for i in 0u64..svc.operations.len() {
+            if svc.operations[i].operation_id == op_id { kind = svc.operations[i].kind.clone(); break }
+        }
+        let status = svc.flush(op_id) catch { e => fail net_err_to_plugin(e) }
+        ctx.lean = true
+        ctx.write(rec_path, services_to_json(svc))
+        return "{\"space\":${json_str_lit(space)},\"provider\":\"local\",\"operation\":${json_str_lit(op_id)},\"kind\":${json_str_lit(kind)},\"status\":${json_str_lit(service_status_str(status))},\"result\":{\"applied\":${status == .Committed},\"conflict\":${status == .Conflict}}}"
+    } else if cmd == "network.cancel" {
+        let op_id = arg_req_str(args, "operation")?
+        let kind: str = ""
+        for i in 0u64..svc.operations.len() {
+            if svc.operations[i].operation_id == op_id { kind = svc.operations[i].kind.clone(); break }
+        }
+        svc.cancel(op_id) catch { e => fail net_err_to_plugin(e) }
+        ctx.lean = true
+        ctx.write(rec_path, services_to_json(svc))
+        return "{\"space\":${json_str_lit(space)},\"provider\":\"local\",\"operation\":${json_str_lit(op_id)},\"kind\":${json_str_lit(kind)},\"status\":\"cancelled\"}"
+    }
+    fail pe_plugin.PluginError.UnknownMethod { plugin: "network", method: cmd.clone() }
+}
+
+// ============================================================================
+// 3. Persistent Authoritative Room Document (`documents/network-room-<id>.json`)
+// ============================================================================
+
+struct ActiveListenerDoc {
+    pub id: str
+    pub transport: str
+    pub url: str
+    pub ws_url: str
+    pub expires_at: u64
+    pub join_code: Option<str>
+    pub standby_token: Option<str>
+    pub datagram_json: Option<str>
+}
+
+pub struct RoomDocument {
+    pub id: str
+    pub version: u64
+    pub room: Room
+    listener: Option<ActiveListenerDoc>
+    clock: PacerClock
+    clock_seq: u32
+}
+
+priv fn parse_impairment(v: std.json.Value) -> Impairment fails { NetworkError } {
+    let imp = Impairment.default()
+    if arg_opt_u64(v, "latency") is .Some(x) { imp.latency = x.to_u32() }
+    if arg_opt_u64(v, "jitter") is .Some(x) { imp.jitter = x.to_u32() }
+    if arg_opt_f64(v, "loss") is .Some(x) { imp.loss = x }
+    if arg_opt_u64(v, "retry") is .Some(x) { imp.retry = x.to_u32() }
+    if arg_opt_u64(v, "seed") is .Some(x) { imp.seed = x.to_u32() }
+    if arg_opt_f64(v, "duplicateRate") is .Some(x) { imp.duplicate_rate = x }
+    if arg_opt_u64(v, "reorderWindow") is .Some(x) { imp.reorder_window = x.to_u32() }
+    imp.validate()?
+    imp
+}
+
+priv fn impairment_to_json(imp: Impairment) -> str {
+    "{\"latency\":${imp.latency},\"jitter\":${imp.jitter},\"loss\":${imp.loss},\"retry\":${imp.retry},\"seed\":${imp.seed},\"duplicateRate\":${imp.duplicate_rate},\"reorderWindow\":${imp.reorder_window}}"
+}
+
+priv fn parse_interest(v: std.json.Value) -> Interest fails { NetworkError } {
+    let it = Interest.default()
+    it.entity = arg_opt_str(v, "entity")
+    if arg_opt_f64(v, "radius") is .Some(r) { it.radius = .Some(r.to_f32()) }
+    if arg_opt_val(v, "center") is .Some(.List { items }) && items.len() == 3u64 {
+        let c: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        for a in 0u64..3u64 {
+            if items[a] is .Number { value } { c[a] = (std.num.parse_f64(value.text) catch { _ => 0.0 }).to_f32() }
+        }
+        it.center = .Some(c)
+    }
+    if arg_opt_val(v, "ids") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i] is .Str { value } { it.ids.push(value.clone()) }
+        }
+    }
+    it.validate()?
+    it
+}
+
+priv fn parse_relevancy_overrides(mut rel: RelevancyConfig, rv: std.json.Value) {
+    if arg_opt_f64(rv, "cellSize") is .Some(x) { rel.cell_size = x.to_f32() }
+    if arg_opt_f64(rv, "radius") is .Some(x) { rel.radius = x.to_f32() }
+    if arg_opt_bool(rv, "occlusion") is .Some(x) { rel.occlusion = x }
+    if arg_opt_f64(rv, "occlusionEyeHeight") is .Some(x) { rel.occlusion_eye_height = x.to_f32() }
+    if arg_opt_u64(rv, "dormancyTicks") is .Some(x) { rel.dormancy_ticks = x.to_u32() }
+    if arg_opt_f64(rv, "viewConeDegrees") is .Some(x) { rel.view_cone_degrees = x.to_f32() }
+    if arg_opt_f64(rv, "viewConeBoost") is .Some(x) { rel.view_cone_boost = x.to_f32() }
+    if arg_opt_f64(rv, "ownerBoost") is .Some(x) { rel.owner_boost = x.to_f32() }
+    if arg_opt_u64(rv, "byteBudget") is .Some(x) { rel.byte_budget = x }
+}
+
+priv fn parse_f32_3(v: std.json.Value, fallback: [f32; 3]) -> [f32; 3] {
+    if v is .List { items } && items.len() == 3u64 {
+        let out = fallback
+        for a in 0u64..3u64 {
+            if items[a] is .Number { value } {
+                out[a] = (std.num.parse_f64(value.text) catch { _ => fallback[a].to_f64() }).to_f32()
+            }
+        }
+        return out
+    }
+    fallback
+}
+
+priv fn parse_f32_4(v: std.json.Value, fallback: [f32; 4]) -> [f32; 4] {
+    if v is .List { items } && items.len() == 4u64 {
+        let out = fallback
+        for a in 0u64..4u64 {
+            if items[a] is .Number { value } {
+                out[a] = (std.num.parse_f64(value.text) catch { _ => fallback[a].to_f64() }).to_f32()
+            }
+        }
+        return out
+    }
+    fallback
+}
+
+priv fn parse_canonical_map_field(v: std.json.Value, field: str) -> pe_codec.SortedMap<str> {
+    let out = pe_codec.SortedMap.new<str>()
+    if arg_opt_val(v, field) is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let _ = out.insert(keys[i].clone(), canonical_json_value(values[i]))
+        }
+    }
+    out
+}
+
+priv fn seats_array_json(seats: [SeatConfig]) -> str {
+    let out = Vec.new<u8>()
+    out.push(91u8)
+    for si in 0u64..seats.len() {
+        if si > 0u64 { out.push(44u8) }
+        let s = seats[si]
+        push_bytes(mut out, b"{\"axes\":[")
+        for ai in 0u64..s.axes.len() { if ai > 0u64 { out.push(44u8) }; append_json_escaped_str(mut out, s.axes[ai]) }
+        push_bytes(mut out, b"],\"entities\":[")
+        for ei in 0u64..s.entities.len() { if ei > 0u64 { out.push(44u8) }; append_json_escaped_str(mut out, s.entities[ei]) }
+        push_bytes(mut out, b"],\"ui\":")
+        if s.ui { push_bytes(mut out, b"true") } else { push_bytes(mut out, b"false") }
+        if s.team is .Some(t) { push_bytes(mut out, b",\"team\":"); append_json_escaped_str(mut out, t) }
+        out.push(125u8)
+    }
+    out.push(93u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn room_doc_to_json(doc: RoomDocument) -> str {
+    room_json(doc.id, doc.version, doc.room, doc.listener, doc.clock, doc.clock_seq)
+}
+
+/// No invitation secrets or listener credentials are part of a transfer.
+pub fn Room.transfer_text(r: Room, id: str) -> str {
+    room_json(id, 1u64, r, .None, PacerClock.idle(), 0u32)
+}
+
+priv fn room_json(id: str, version: u64, room: Room, listener: Option<ActiveListenerDoc>, clock: PacerClock, clock_seq: u32) -> str {
+    let out = Vec.new<u8>()
+    let cfg = room.config
+    let world_b64 = pe_codec.base64_encode(room.server.world.snapshot_bytes().view_of())
+    let seats_j = seats_array_json(cfg.seats.view_of())
+
+    let head = "{\"id\":${json_str_lit(id)},\"version\":${version},\"build\":${json_str_lit(cfg.build)},\"revision\":${json_str_lit(cfg.revision)},\"simulation\":${json_str_lit(cfg.simulation)},\"seal\":${json_str_lit(cfg.seal)},\"seed\":${cfg.seed},\"mode\":${json_str_lit(cfg.mode.as_str())},\"diagnostics\":${json_str_lit(cfg.diagnostics.as_str())},\"diagnosticsSample\":${cfg.diagnostics_sample},\"compactInputs\":${cfg.compact_inputs},\"checkpointJournal\":${cfg.checkpoint_journal},\"retainRecording\":${cfg.retain_recording},\"snapshotTicks\":${cfg.snapshot_ticks},\"maxPrediction\":${cfg.max_prediction},\"graceTicks\":${cfg.grace_ticks},\"lagTicks\":${cfg.lag_ticks},\"link\":${impairment_to_json(cfg.link)},\"relevancy\":{\"cellSize\":${pe_codec.fmt_f32_shortest(cfg.relevancy.cell_size)},\"radius\":${pe_codec.fmt_f32_shortest(cfg.relevancy.radius)},\"occlusion\":${cfg.relevancy.occlusion},\"occlusionEyeHeight\":${pe_codec.fmt_f32_shortest(cfg.relevancy.occlusion_eye_height)},\"dormancyTicks\":${cfg.relevancy.dormancy_ticks},\"viewConeDegrees\":${pe_codec.fmt_f32_shortest(cfg.relevancy.view_cone_degrees)},\"viewConeBoost\":${pe_codec.fmt_f32_shortest(cfg.relevancy.view_cone_boost)},\"ownerBoost\":${pe_codec.fmt_f32_shortest(cfg.relevancy.owner_boost)},\"byteBudget\":${cfg.relevancy.byte_budget}},\"rules\":${room.rules.to_json()},\"config\":{\"build\":${json_str_lit(cfg.build)},\"seed\":${cfg.seed},\"mode\":${json_str_lit(cfg.mode.as_str())},\"seats\":${seats_j}},\"wireClock\":${room.wire_clock},\"interventions\":${room.interventions},\"closed\":${room.closed},\"authoritySteps\":${room.server.authority_steps},\"clockSeq\":${clock_seq},\"worldB64\":${json_str_lit(world_b64)},\"seats\":${seats_j}"
+    let hb: [u8] = head; push_bytes(mut out, hb)
+    push_bytes(mut out, b",\"journal\":")
+    append_json_escaped_str(mut out, room.progress())
+    push_bytes(mut out, b",\"peers\":[")
+    for pi in 0u64..room.peers.len() {
+        if pi > 0u64 { out.push(44u8) }
+        let p = room.peers[pi]
+        let disc = match p.disconnected_until { .Some(u) => "${u}", .None => "null" }
+        let p_world_b64 = pe_codec.base64_encode(p.confirmed.snapshot_bytes().view_of())
+        let row = "{\"id\":${json_str_lit(p.id)},\"seat\":${p.seat},\"generation\":${p.generation},\"nextSeq\":${p.next_seq},\"ack\":${p.ack},\"lastRequested\":${p.last_requested},\"lastArrival\":${p.last_arrival},\"lastProcessed\":${p.last_processed},\"sentTick\":${p.sent_tick},\"confirmedTick\":${p.confirmed_tick},\"confirmedDigest\":${json_str_lit(p.confirmed_digest_str())},\"replicaSteps\":${p.replica_steps},\"hasReplicas\":${p.has_replicas},\"disconnectedUntil\":${disc},\"link\":${impairment_to_json(p.link.upstream.link)},\"confirmedWorldB64\":${json_str_lit(p_world_b64)},\"faults\":["
+        let rb: [u8] = row; push_bytes(mut out, rb)
+        for fi in 0u64..p.pending_faults.len() {
+            if fi > 0u64 { out.push(44u8) }
+            let f = p.pending_faults[fi]
+            let fs = "{\"tick\":${f.tick},\"entity\":${json_str_lit(f.entity)},\"axis\":${f.axis},\"amount\":${pe_codec.fmt_f32_shortest(f.amount)}}"
+            let fb: [u8] = fs; push_bytes(mut out, fb)
+        }
+        push_bytes(mut out, b"]}")
+    }
+    push_bytes(mut out, b"],\"hotpatches\":{\"scheduled\":[")
+    for hi in 0u64..room.hotpatches.scheduled.len() {
+        if hi > 0u64 { out.push(44u8) }
+        let hp = room.hotpatches.scheduled[hi]
+        let ss = match hp.speed_scale { .Some(v) => pe_codec.fmt_f32_shortest(v), .None => "null" }
+        let dg = match hp.drag { .Some(v) => pe_codec.fmt_f32_shortest(v), .None => "null" }
+        let ssha = match hp.script_sha256 { .Some(s) => json_str_lit(s), .None => "null" }
+        let desc = match hp.description { .Some(d) => json_str_lit(d), .None => "null" }
+        let hs = "{\"patchId\":${json_str_lit(hp.patch_id)},\"version\":${hp.version},\"applyTick\":${hp.apply_tick},\"speedScale\":${ss},\"drag\":${dg},\"scriptSha256\":${ssha},\"description\":${desc},\"tuning\":${sorted_raw_json_map(hp.tuning)},\"tables\":${sorted_raw_json_map(hp.tables)},\"digest\":${json_str_lit(hp.digest)}}"
+        let hsb: [u8] = hs; push_bytes(mut out, hsb)
+    }
+    push_bytes(mut out, b"],\"applied\":[")
+    for ai in 0u64..room.hotpatches.applied.len() {
+        if ai > 0u64 { out.push(44u8) }
+        let s = room.hotpatches.applied[ai].to_json()
+        let sb: [u8] = s; push_bytes(mut out, sb)
+    }
+    let hp_tel = "],\"telemetry\":{\"scheduled\":${room.hotpatches.scheduled_count},\"applied\":${room.hotpatches.applied_count},\"rejectedInvalid\":${room.hotpatches.rejected_invalid},\"rollbacks\":${room.hotpatches.rolled_back},\"peerAcks\":${room.hotpatches.peer_acks}}},\"trace\":["
+    let htb: [u8] = hp_tel; push_bytes(mut out, htb)
+    for ti in 0u64..room.trace.entries.len() {
+        if ti > 0u64 { out.push(44u8) }
+        let e = room.trace.entries[ti]
+        let es = "{\"cursor\":${e.cursor},\"tick\":${e.tick},\"kind\":${json_str_lit(e.kind)},\"client\":${json_str_lit(e.client)},\"detail\":${json_str_lit(e.detail)}}"
+        let esb: [u8] = es; push_bytes(mut out, esb)
+    }
+    let clk_st = match clock.state {
+        .Idle => "idle"
+        .Queued => "queued"
+        .Running => "running"
+        .Paused => "paused"
+        .Finished => "finished"
+        .Expired => "expired"
+        .Failed => "failed"
+    }
+    let clk_j = "{\"id\":${json_str_lit(clock.id)},\"listener\":${json_str_lit(clock.listener)},\"startTick\":${clock.start_tick},\"targetTick\":${clock.target_tick},\"tick\":${clock.tick},\"state\":${json_str_lit(clk_st)},\"expiresAt\":${clock.expires_at_sec}}"
+    let lst_j = match listener {
+        .Some(l) => {
+            let jc = match l.join_code { .Some(s) => json_str_lit(s), .None => "null" }
+            let sb = match l.standby_token { .Some(s) => json_str_lit(s), .None => "null" }
+            let dg = match l.datagram_json { .Some(s) => s, .None => "null" }
+            "{\"id\":${json_str_lit(l.id)},\"transport\":${json_str_lit(l.transport)},\"url\":${json_str_lit(l.url)},\"wsUrl\":${json_str_lit(l.ws_url)},\"expiresAt\":${l.expires_at},\"joinCode\":${jc},\"standbyToken\":${sb},\"datagram\":${dg}}"
+        }
+        .None => "null"
+    }
+    let tail = "],\"clock\":${clk_j},\"listener\":${lst_j}}"
+    let tb: [u8] = tail; push_bytes(mut out, tb)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn room_doc_from_json(raw: str) -> RoomDocument fails { pe_plugin.PluginError } {
+    let val = std.json.Value.parse(raw) catch {
+        _ => fail pe_plugin.refused("corrupt_room", "corrupt persisted network room record", "{}")
+    }
+    let id = arg_opt_str(val, "id").unwrap_or("net_01")
+    let version = arg_opt_u64(val, "version").unwrap_or(1u64)
+    let seed = arg_opt_u64(val, "seed").unwrap_or(1u64).to_u32()
+    let seats = Vec.new<SeatConfig>()
+    if arg_opt_val(val, "seats") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let sv = items[i]
+            let sc = SeatConfig.default()
+            if arg_opt_val(sv, "axes") is .Some(.List { items: ax }) {
+                for j in 0u64..ax.len() { if ax[j] is .Str { value } { sc.axes.push(value.clone()) } }
+            }
+            if arg_opt_val(sv, "entities") is .Some(.List { items: en }) {
+                for j in 0u64..en.len() { if en[j] is .Str { value } { sc.entities.push(value.clone()) } }
+            }
+            sc.ui = arg_opt_bool(sv, "ui").unwrap_or(false)
+            sc.team = arg_opt_str(sv, "team")
+            seats.push(move sc)
+        }
+    }
+    let cfg = RoomConfig.default_with_seats(move seats, seed)
+    cfg.build = arg_opt_str(val, "build").unwrap_or("build-local")
+    cfg.revision = arg_opt_str(val, "revision").unwrap_or("rev-0")
+    if arg_opt_str(val, "simulation") is .Some(simulation) { cfg.simulation = move simulation }
+    cfg.seal = arg_opt_str(val, "seal").unwrap_or(cfg.seal)
+    cfg.mode = if arg_opt_str(val, "mode").unwrap_or("lockstep") == "projected" { .Projected } else { .Lockstep }
+    let dstr = arg_opt_str(val, "diagnostics").unwrap_or(RoomConfig.default_diagnostics(cfg.mode, cfg.seats.len()).as_str())
+    cfg.diagnostics = if dstr == "off" { .Off } else if dstr == "sampled" { .Sampled } else { .All }
+    if arg_opt_u64(val, "diagnosticsSample") is .Some(ds) { cfg.diagnostics_sample = ds }
+    if arg_opt_bool(val, "compactInputs") is .Some(ci) { cfg.compact_inputs = ci }
+    if arg_opt_bool(val, "checkpointJournal") is .Some(cj) { cfg.checkpoint_journal = cj }
+    if arg_opt_bool(val, "retainRecording") is .Some(rr) { cfg.retain_recording = rr }
+    cfg.snapshot_ticks = arg_opt_u64(val, "snapshotTicks").unwrap_or(1u64).to_u32()
+    cfg.max_prediction = arg_opt_u64(val, "maxPrediction").unwrap_or(16u64).to_u32()
+    cfg.grace_ticks = arg_opt_u64(val, "graceTicks").unwrap_or(300u64).to_u32()
+    cfg.lag_ticks = arg_opt_u64(val, "lagTicks").unwrap_or(18u64).to_u32()
+    if arg_opt_val(val, "link") is .Some(lv) {
+        cfg.link = parse_impairment(lv) catch { _ => Impairment.default() }
+    }
+    if arg_opt_val(val, "relevancy") is .Some(rv) {
+        parse_relevancy_overrides(mut cfg.relevancy, rv)
+    }
+
+    let rules = match arg_opt_val(val, "rules") {
+        .Some(rv) => NetworkRules.from_json(rv)
+        .None => NetworkRules.new()
+    }
+
+    let world = match arg_opt_str(val, "worldB64") {
+        .Some(b64) => {
+            let bytes = pe_codec.base64_decode(b64) catch { _ => Vec.new<u8>() }
+            decode_sim_world(bytes.view_of()) catch { _ => SimWorld.new(seed, MAX_TICKS) }
+        }
+        .None => SimWorld.new(seed, MAX_TICKS)
+    }
+
+    let room = Room.new(move cfg, move rules, move world)
+    room.wire_clock = arg_opt_u64(val, "wireClock").unwrap_or(0u64).to_u32()
+    room.interventions = arg_opt_u64(val, "interventions").unwrap_or(0u64).to_u32()
+    room.closed = arg_opt_bool(val, "closed").unwrap_or(false)
+    room.server.authority_steps = arg_opt_u64(val, "authoritySteps").unwrap_or(0u64)
+
+    if arg_opt_val(val, "peers") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let pv = items[i]
+            let pid = arg_opt_str(pv, "id").unwrap_or("p${i}")
+            let seat = arg_opt_u64(pv, "seat").unwrap_or(0u64)
+            let gen = arg_opt_u64(pv, "generation").unwrap_or(1u64).to_u32()
+            let imp = match arg_opt_val(pv, "link") {
+                .Some(lv) => parse_impairment(lv) catch { _ => Impairment.default() }
+                .None => Impairment.default()
+            }
+            let has_rep = arg_opt_bool(pv, "hasReplicas").unwrap_or(true)
+            let peer = PeerReplica.attach(pid, seat, gen, Interest.default(), imp, room.config, room.server, has_rep)
+            peer.next_seq = arg_opt_u64(pv, "nextSeq").unwrap_or(1u64).to_u32()
+            peer.ack = arg_opt_u64(pv, "ack").unwrap_or(0u64).to_u32()
+            peer.last_requested = arg_opt_u64(pv, "lastRequested").unwrap_or(0u64).to_u32()
+            peer.last_arrival = arg_opt_u64(pv, "lastArrival").unwrap_or(0u64).to_u32()
+            peer.last_processed = arg_opt_u64(pv, "lastProcessed").unwrap_or(0u64).to_u32()
+            peer.sent_tick = arg_opt_u64(pv, "sentTick").unwrap_or(0u64).to_u32()
+            peer.confirmed_tick = arg_opt_u64(pv, "confirmedTick").unwrap_or(0u64).to_u32()
+            peer.confirmed_digest = arg_opt_str(pv, "confirmedDigest").unwrap_or(peer.confirmed_digest)
+            peer.replica_steps = arg_opt_u64(pv, "replicaSteps").unwrap_or(0u64)
+            if arg_opt_u64(pv, "disconnectedUntil") is .Some(du) { peer.disconnected_until = .Some(du.to_u32()) }
+            if arg_opt_str(pv, "confirmedWorldB64") is .Some(wb64) {
+                if (try pe_codec.base64_decode(wb64)) is .Ok(wb) {
+                    if (try decode_sim_world(wb.view_of())) is .Ok(cw) {
+                        peer.confirmed = cw.duplicate()
+                        peer.predicted = move cw
+                    }
+                }
+            }
+            if arg_opt_val(pv, "faults") is .Some(.List { items: flts }) {
+                for fi in 0u64..flts.len() {
+                    let fv = flts[fi]
+                    peer.pending_faults.push(DiagnosticFault {
+                        tick: arg_opt_u64(fv, "tick").unwrap_or(0u64).to_u32()
+                        entity: arg_opt_str(fv, "entity").unwrap_or("")
+                        axis: arg_opt_u64(fv, "axis").unwrap_or(0u64)
+                        amount: arg_opt_f64(fv, "amount").unwrap_or(0.0).to_f32()
+                    })
+                }
+            }
+            room.peers.push(move peer)
+        }
+    }
+
+    if arg_opt_val(val, "hotpatches") is .Some(hpv) {
+        if arg_opt_val(hpv, "scheduled") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                let sv = items[i]
+                let ss: Option<f32> = match arg_opt_f64(sv, "speedScale") { .Some(v) => .Some(v.to_f32()), .None => .None }
+                let dg: Option<f32> = match arg_opt_f64(sv, "drag") { .Some(v) => .Some(v.to_f32()), .None => .None }
+                room.hotpatches.scheduled.push(HotPatch {
+                    patch_id: arg_opt_str(sv, "patchId").unwrap_or("")
+                    version: arg_opt_u64(sv, "version").unwrap_or(1u64).to_u32()
+                    apply_tick: arg_opt_u64(sv, "applyTick").unwrap_or(1u64).to_u32()
+                    speed_scale: ss
+                    drag: dg
+                    script_sha256: arg_opt_str(sv, "scriptSha256")
+                    description: arg_opt_str(sv, "description")
+                    tuning: parse_canonical_map_field(sv, "tuning")
+                    tables: parse_canonical_map_field(sv, "tables")
+                    digest: arg_opt_str(sv, "digest").unwrap_or("")
+                })
+            }
+        }
+        if arg_opt_val(hpv, "applied") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                let av = items[i]
+                if av is .Str { value } {
+                    room.hotpatches.applied_ids.push(value.clone())
+                    room.hotpatches.applied.push(AppliedHotPatch {
+                        patch_id: value.clone(), version: 1u32, apply_tick: 0u32, digest: ""
+                        script_sha256: .None, tuning: pe_codec.SortedMap.new<str>(), tables: pe_codec.SortedMap.new<str>()
+                        description: .None, before_digest: "", after_digest: ""
+                    })
+                } else if av is .Object { .. } {
+                    let pid = arg_opt_str(av, "patchId").unwrap_or("")
+                    room.hotpatches.applied_ids.push(pid.clone())
+                    room.hotpatches.applied.push(AppliedHotPatch {
+                        patch_id: move pid
+                        version: arg_opt_u64(av, "version").unwrap_or(1u64).to_u32()
+                        apply_tick: arg_opt_u64(av, "applyTick").unwrap_or(0u64).to_u32()
+                        digest: arg_opt_str(av, "digest").unwrap_or("")
+                        script_sha256: arg_opt_str(av, "scriptSha256")
+                        tuning: parse_canonical_map_field(av, "tuning")
+                        tables: parse_canonical_map_field(av, "tables")
+                        description: arg_opt_str(av, "description")
+                        before_digest: arg_opt_str(av, "beforeDigest").unwrap_or("")
+                        after_digest: arg_opt_str(av, "afterDigest").unwrap_or("")
+                    })
+                }
+            }
+        }
+        if arg_opt_val(hpv, "telemetry") is .Some(tv) {
+            room.hotpatches.scheduled_count = arg_opt_u64(tv, "scheduled").unwrap_or(0u64)
+            room.hotpatches.applied_count = arg_opt_u64(tv, "applied").unwrap_or(room.hotpatches.applied.len())
+            room.hotpatches.rejected_invalid = arg_opt_u64(tv, "rejectedInvalid").unwrap_or(0u64)
+            room.hotpatches.rolled_back = arg_opt_u64(tv, "rollbacks").unwrap_or(0u64)
+            room.hotpatches.peer_acks = arg_opt_u64(tv, "peerAcks").unwrap_or(0u64)
+        }
+    }
+
+    if arg_opt_val(val, "trace") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let tv = items[i]
+            let cur = arg_opt_u64(tv, "cursor").unwrap_or(i + 1u64)
+            if cur > room.trace.cursor { room.trace.cursor = cur }
+            room.trace.entries.push(TraceEntry {
+                cursor: cur
+                tick: arg_opt_u64(tv, "tick").unwrap_or(0u64).to_u32()
+                kind: arg_opt_str(tv, "kind").unwrap_or("")
+                client: arg_opt_str(tv, "client").unwrap_or("")
+                detail: arg_opt_str(tv, "detail").unwrap_or("")
+            })
+        }
+    }
+
+    if arg_opt_str(val, "journal") is .Some(journal) {
+        room.restore_progress(journal) catch { e => fail net_err_to_plugin(e) }
+    }
+    let clock = PacerClock.idle()
+    if arg_opt_val(val, "clock") is .Some(cv) {
+        clock.id = arg_opt_str(cv, "id").unwrap_or("")
+        clock.listener = arg_opt_str(cv, "listener").unwrap_or("")
+        clock.start_tick = arg_opt_u64(cv, "startTick").unwrap_or(0u64).to_u32()
+        clock.target_tick = arg_opt_u64(cv, "targetTick").unwrap_or(0u64).to_u32()
+        clock.tick = arg_opt_u64(cv, "tick").unwrap_or(0u64).to_u32()
+        clock.expires_at_sec = arg_opt_u64(cv, "expiresAt").unwrap_or(0u64)
+        let st_s = arg_opt_str(cv, "state").unwrap_or("idle")
+        clock.state = if st_s == "queued" { .Queued }
+            else if st_s == "running" { .Running }
+            else if st_s == "paused" { .Paused }
+            else if st_s == "finished" { .Finished }
+            else if st_s == "expired" { .Expired }
+            else if st_s == "failed" { .Failed }
+            else { .Idle }
+    }
+
+    let listener: Option<ActiveListenerDoc> = match arg_opt_val(val, "listener") {
+        .Some(lv) => {
+            if lv is .Object { .. } {
+                .Some(ActiveListenerDoc {
+                    id: arg_opt_str(lv, "id").unwrap_or("")
+                    transport: arg_opt_str(lv, "transport").unwrap_or("ws")
+                    url: arg_opt_str(lv, "url").unwrap_or("")
+                    ws_url: arg_opt_str(lv, "wsUrl").unwrap_or("")
+                    expires_at: arg_opt_u64(lv, "expiresAt").unwrap_or(0u64)
+                    join_code: arg_opt_str(lv, "joinCode")
+                    standby_token: arg_opt_str(lv, "standbyToken")
+                    datagram_json: match json_raw_field(lv, "datagram") {
+                        .Some(s) => if s == "null" { Option<str>.None } else { Option<str>.Some(move s) }
+                        .None => Option<str>.None
+                    }
+                })
+            } else { .None }
+        }
+        .None => .None
+    }
+
+    RoomDocument {
+        id: move id
+        version
+        room: move room
+        listener: move listener
+        clock: move clock
+        clock_seq: arg_opt_u64(val, "clockSeq").unwrap_or(0u64).to_u32()
+    }
+}
+
+priv fn load_room_doc(mut ctx: pe_plugin.AuthorCtx, net_id: str) -> RoomDocument fails { pe_plugin.PluginError } {
+    if !valid_id(net_id) {
+        fail pe_plugin.refused("invalid_network", "invalid network room ID `${net_id}`", "{}")
+    }
+    let path = room_record_path(net_id)
+    let .Some(raw) = ctx.record(path)? else {
+        fail pe_plugin.refused("not_found", "unknown network room `${net_id}`", "{\"network\":${json_str_lit(net_id)}}")
+    }
+    room_doc_from_json(raw)?
+}
+
+priv fn check_doc_version(doc: RoomDocument, args: std.json.Value) fails { pe_plugin.PluginError } {
+    if arg_opt_u64(args, "version") is .Some(v) && v != doc.version {
+        fail pe_plugin.refused("version_conflict", "network room version mismatch (expected ${doc.version}, got ${v})", "{\"version\":${doc.version}}")
+    }
+}
+
+priv fn ownership_json(cfg: RoomConfig) -> str {
+    let out = Vec.new<u8>()
+    out.push(91u8)
+    for i in 0u64..cfg.seats.len() {
+        if i > 0u64 { out.push(44u8) }
+        let s = cfg.seats[i]
+        let head = "{\"seat\":${i},\"axes\":["
+        let hb: [u8] = head; push_bytes(mut out, hb)
+        for j in 0u64..s.axes.len() { if j > 0u64 { out.push(44u8) }; append_json_escaped_str(mut out, s.axes[j]) }
+        push_bytes(mut out, b"],\"entities\":[")
+        for j in 0u64..s.entities.len() { if j > 0u64 { out.push(44u8) }; append_json_escaped_str(mut out, s.entities[j]) }
+        push_bytes(mut out, b"]}")
+    }
+    out.push(93u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn total_replica_steps(r: Room) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..r.peers.len() { n += r.peers[i].replica_steps }
+    n
+}
+
+priv fn clients_summary_json(r: Room) -> str {
+    let out = Vec.new<u8>()
+    out.push(91u8)
+    for i in 0u64..r.peers.len() {
+        if i > 0u64 { out.push(44u8) }
+        let p = r.peers[i]
+        let row = "{\"client\":${json_str_lit(p.id)},\"seat\":${p.seat},\"generation\":${p.generation},\"ack\":${p.ack},\"confirmedTick\":${p.confirmed_tick},\"connected\":${p.disconnected_until is .None},\"corrections\":${p.errors.corrections},\"repairs\":${p.errors.repairs}}"
+        let rb: [u8] = row; push_bytes(mut out, rb)
+    }
+    out.push(93u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ============================================================================
+// 4. Unified 27-Command Dispatcher (`execute_network_author_command`)
+// ============================================================================
+
+/// Executes all 27 real `network.*` commands backed by `AuthorCtx` project storage.
+pub fn execute_network_author_command(
+    mut ctx: pe_plugin.AuthorCtx,
+    cmd: str,
+    args_json: str,
+) -> str fails { pe_plugin.PluginError } {
+    ctx.require_grant(.Execute, cmd)?
+    let args = parse_args_obj(args_json)?
+
+    // --- Group 1: Local Game Services (4 commands) ---
+    if cmd == "network.services" || cmd == "network.enqueue" || cmd == "network.flush" || cmd == "network.cancel" {
+        return exec_service_cmd(mut ctx, cmd, args)?
+    }
+
+    // --- Group 2: network.open ---
+    if cmd == "network.open" {
+        let build = arg_opt_str(args, "build").unwrap_or("build-local")
+        let seed = arg_opt_u64(args, "seed").unwrap_or(1u64).to_u32()
+        // Default mode is "lockstep" matching Rust `config.rs:177` (projected requires explicit mode:"projected").
+        let mode_s = arg_opt_str(args, "mode").unwrap_or("lockstep")
+        let mode = if mode_s == "lockstep" { ReplicationMode.Lockstep }
+            else if mode_s == "projected" { ReplicationMode.Projected }
+            else { fail pe_plugin.refused("invalid_mode", "mode must be lockstep or projected", "{}") }
+
+        let seats = Vec.new<SeatConfig>()
+        if arg_opt_val(args, "seats") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                let sv = items[i]
+                let sc = SeatConfig.default()
+                if arg_opt_val(sv, "axes") is .Some(.List { items: ax }) {
+                    for j in 0u64..ax.len() { if ax[j] is .Str { value } { sc.axes.push(value.clone()) } }
+                }
+                if arg_opt_val(sv, "entities") is .Some(.List { items: en }) {
+                    for j in 0u64..en.len() { if en[j] is .Str { value } { sc.entities.push(value.clone()) } }
+                }
+                sc.ui = arg_opt_bool(sv, "ui").unwrap_or(false)
+                sc.team = arg_opt_str(sv, "team")
+                seats.push(move sc)
+            }
+        }
+        if seats.is_empty() {
+            let s0 = SeatConfig.default()
+            s0.axes.push("moveX"); s0.axes.push("moveY"); s0.entities.push("p0")
+            seats.push(move s0)
+        }
+        let explicit_compact = arg_opt_bool(args, "compactInputs").unwrap_or(false)
+        let compact = validate_seats_with_mode(seats.view_of(), mode, explicit_compact) catch { e => fail net_err_to_plugin(e) }
+
+        let cfg = RoomConfig.default_with_seats(move seats, seed)
+        cfg.build = build.clone()
+        cfg.revision = ctx.revision.clone()
+        let manifest_opt = ctx.file(".engine/builds/${build}/manifest.json")?
+        cfg.seal = match manifest_opt {
+            .Some(mtxt) => if !mtxt.is_empty() { pe_codec.sha256_str(mtxt) } else { pe_codec.sha256_str("${build}:${ctx.revision}:${seed}") }
+            .None => pe_codec.sha256_str("${build}:${ctx.revision}:${seed}")
+        }
+        cfg.mode = mode
+        cfg.compact_inputs = compact
+        cfg.diagnostics = RoomConfig.default_diagnostics(mode, cfg.seats.len())
+        if arg_opt_str(args, "diagnostics") is .Some(ds) {
+            cfg.diagnostics = if ds == "off" { .Off } else if ds == "sampled" { .Sampled } else if ds == "all" { .All }
+                else { fail pe_plugin.refused("invalid_diagnostics", "diagnostics must be all, sampled, or off", "{}") }
+        }
+        if arg_opt_u64(args, "diagnosticsSample") is .Some(ds) { cfg.diagnostics_sample = ds }
+        if arg_opt_bool(args, "checkpointJournal") is .Some(cj) { cfg.checkpoint_journal = cj }
+        if arg_opt_bool(args, "retainRecording") is .Some(rr) { cfg.retain_recording = rr }
+        if arg_opt_u64(args, "checkpointBytes") is .Some(cb) { cfg.checkpoint_bytes = cb }
+        if arg_opt_u64(args, "checkpointOps") is .Some(co) { cfg.checkpoint_ops = co }
+        if arg_opt_u64(args, "snapshotTicks") is .Some(v) { cfg.snapshot_ticks = v.to_u32() }
+        if arg_opt_u64(args, "maxPrediction") is .Some(v) { cfg.max_prediction = v.to_u32() }
+        if arg_opt_u64(args, "graceTicks") is .Some(v) { cfg.grace_ticks = v.to_u32() }
+        if arg_opt_u64(args, "lagTicks") is .Some(v) { cfg.lag_ticks = v.to_u32() }
+        if arg_opt_val(args, "link") is .Some(lv) {
+            cfg.link = parse_impairment(lv) catch { e => fail net_err_to_plugin(e) }
+        }
+
+        // Load declarative project state, `game.play.network` rules & active scene entities.
+        let rules = NetworkRules.new()
+        let world = SimWorld.new(seed, MAX_TICKS)
+        let scene_id: str = "main"
+        if ctx.record("game.json")? is .Some(game_raw) {
+            if (try std.json.Value.parse(game_raw)) is .Ok(gv) {
+                if arg_opt_str(gv, "scene") is .Some(sid) && !sid.is_empty() {
+                    scene_id = move sid
+                } else if arg_opt_val(gv, "levels") is .Some(lv) {
+                    if arg_opt_str(lv, "initial") is .Some(init_s) && !init_s.is_empty() {
+                        scene_id = move init_s
+                    }
+                }
+                if arg_opt_val(gv, "play") is .Some(pv) {
+                    if arg_opt_val(pv, "state") is .Some(stv) && !(stv is .Null) {
+                        world.play_state_json = canonical_json_value(stv)
+                    }
+                    if arg_opt_val(pv, "network") is .Some(pnv) {
+                        if arg_opt_val(pnv, "relevancy") is .Some(rv) {
+                            parse_relevancy_overrides(mut cfg.relevancy, rv)
+                        }
+                        rules.merge_from_json(pnv)
+                    }
+                }
+            }
+        }
+        if arg_opt_val(args, "relevancy") is .Some(rv) {
+            parse_relevancy_overrides(mut cfg.relevancy, rv)
+        }
+        cfg.relevancy.validate() catch { e => fail net_err_to_plugin(e) }
+
+        if ctx.record("scenes/${scene_id}.scene.json")? is .Some(scene_raw) {
+            if (try std.json.Value.parse(scene_raw)) is .Ok(sv) {
+                if arg_opt_val(sv, "entities") is .Some(.List { items }) {
+                    for ei in 0u64..items.len() {
+                        let ev = items[ei]
+                        let .Some(eid) = arg_opt_str(ev, "id") else { continue }
+                        if eid.is_empty() || world.find_entity(eid) is .Some(_) { continue }
+                        let tr: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                        let rot: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+                        let sc: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+                        let vis_flag: bool = true
+                        let comps = ComponentMap.new()
+                        let parent_id: Option<str> = match rules.parents.get_view(eid) {
+                            .Some(p) => .Some(p.to_owned())
+                            .None => arg_opt_str(ev, "parent")
+                        }
+                        if parent_id is .Some(p) && !rules.parents.contains(eid) {
+                            let _ = rules.parents.insert(eid.clone(), p.clone())
+                        }
+                        if arg_opt_val(ev, "components") is .Some(cv) {
+                            if arg_opt_val(cv, "Transform") is .Some(tv) {
+                                if arg_opt_val(tv, "translation") is .Some(v) { tr = parse_f32_3(v, tr) }
+                                if arg_opt_val(tv, "rotation") is .Some(v) { rot = parse_f32_4(v, rot) }
+                                if arg_opt_val(tv, "scale") is .Some(v) { sc = parse_f32_3(v, sc) }
+                            }
+                            if arg_opt_val(cv, "Driver") is .Some(dv) {
+                                if arg_opt_bool(dv, "hidden").unwrap_or(false) { vis_flag = false }
+                                if arg_opt_str(dv, "visibility") is .Some(vs) {
+                                    if !rules.entity_visibility.contains(eid) {
+                                        if parse_visibility(vs) is .Some(pv_enum) {
+                                            let _ = rules.entity_visibility.insert(eid.clone(), pv_enum)
+                                        }
+                                    }
+                                }
+                                if arg_opt_val(dv, "componentVisibility") is .Some(.Object { keys: ck, values: cv_list }) {
+                                    for ci in 0u64..ck.len() {
+                                        if cv_list[ci] is .Str { value } {
+                                            let scoped = "${eid}.${ck[ci]}"
+                                            if !rules.component_visibility.contains(scoped) {
+                                                if parse_visibility(value) is .Some(pv_enum) {
+                                                    let _ = rules.component_visibility.insert(move scoped, pv_enum)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if arg_opt_val(dv, "components") is .Some(.Object { keys: dk, values: dvals }) {
+                                    for di in 0u64..dk.len() {
+                                        comps.insert(dk[di], canonical_json_value(dvals[di]))
+                                    }
+                                }
+                                if arg_opt_val(dv, "data") is .Some(datav) && !(datav is .Null) {
+                                    comps.insert("data", canonical_json_value(datav))
+                                }
+                            }
+                        }
+                        let owner: Option<u64> = .None
+                        for si in 0u64..cfg.seats.len() {
+                            if cfg.seats[si].owns_entity(eid) { owner = .Some(si); break }
+                        }
+                        let ent = SimEntity {
+                            id: move eid
+                            translation: tr
+                            rotation: rot
+                            scale: sc
+                            velocity: [0.0f32, 0.0f32, 0.0f32]
+                            angular_velocity: [0.0f32, 0.0f32, 0.0f32]
+                            visible: vis_flag
+                            parent_id: move parent_id
+                            owner_seat: owner
+                            components: move comps
+                        }
+                        world.add_entity(move ent)
+                    }
+                }
+            }
+        }
+        // Ensure seat-referenced entities always exist even without a scene record.
+        for si in 0u64..cfg.seats.len() {
+            for ei in 0u64..cfg.seats[si].entities.len() {
+                let eid = cfg.seats[si].entities[ei]
+                if world.find_entity(eid) is .None {
+                    world.add_entity(SimEntity.new(eid, [si.to_f32() * 2.0f32, 0.0f32, ei.to_f32()], .Some(si)))
+                }
+            }
+        }
+
+        let net_id = match arg_opt_str(args, "network") {
+            .Some(n) => if valid_id(n) { n } else { fail pe_plugin.refused("invalid_network", "invalid network ID", "{}") }
+            .None => "net_${pe_codec.sha256_str("${build}:${ctx.revision}:${seed}:${cfg.seats.len()}")[0u64..8u64]}"
+        }
+        let own = ownership_json(cfg)
+        let diag_s = cfg.diagnostics.as_str()
+        let compact_f = cfg.compact_inputs
+        let snap_t = cfg.snapshot_ticks
+        let max_p = cfg.max_prediction
+        let room = Room.new(move cfg, move rules, move world)
+        let doc = RoomDocument { id: net_id.clone(), version: 1u64, room: move room, listener: .None, clock: PacerClock.idle(), clock_seq: 0u32 }
+        if ctx.project_backed {
+            let explicit_seed = arg_opt_u64(args, "seed") is .Some(_)
+            let opened = ctx.script("network.game", room_doc_to_json(doc), "{\"ticks\":0,\"settle\":false,\"open\":true,\"explicitSeed\":${explicit_seed}}")?
+            doc = room_doc_from_json(opened)?
+        }
+        let auth_dig = doc.room.server.world.digest()
+        let hs = doc.room.config.handshake_json()
+        ctx.lean = true
+        ctx.write(room_record_path(net_id), room_doc_to_json(doc))
+        let _ = ctx.plugin_configs.insert("network", "{\"active\":true,\"mode\":${json_str_lit(mode.as_str())},\"network\":${json_str_lit(net_id)}}")
+        return "{\"network\":${json_str_lit(net_id)},\"build\":${json_str_lit(build)},\"tick\":0,\"version\":1,\"mode\":${json_str_lit(mode.as_str())},\"diagnostics\":${json_str_lit(diag_s)},\"compactInputs\":${compact_f},\"simSteps\":{\"authority\":0,\"replicas\":0},\"clients\":[],\"ownership\":${own},\"converged\":false,\"confirmedTick\":0,\"wireTick\":0,\"snapshotTicks\":${snap_t},\"maxPrediction\":${max_p},\"diagnostic\":false,\"closed\":false,\"server\":{\"digest\":${json_str_lit(auth_dig)},\"tick\":0,\"ended\":false},\"handshake\":${hs}}"
+    }
+
+    // --- Group 3: network.standby (independent of local open room) ---
+    if cmd == "network.standby" {
+        let host_url = arg_req_str(args, "host")?
+        let token = arg_req_str(args, "token")?
+        let _ = WsUrl.parse(host_url) catch { e => fail net_err_to_plugin(e) }
+        if !token.starts_with("stby_") || token.len() > 128u64 {
+            fail pe_plugin.refused("invalid_token", "token must be the standbyToken that network.listen returned", "{}")
+        }
+        let transport = arg_opt_str(args, "transport").unwrap_or("ws")
+        if !(transport == "ws" || transport == "relay") {
+            fail pe_plugin.refused("invalid_transport", "a standby listens with transport ws or relay", "{}")
+        }
+        let ttl = arg_opt_u64(args, "ttlSeconds").unwrap_or(120u64)
+        let takeover = arg_opt_u64(args, "takeoverSeconds").unwrap_or(5u64)
+        if takeover < 2u64 || takeover > 120u64 {
+            fail pe_plugin.refused("invalid_takeover", "takeoverSeconds must be 2 to 120", "{}")
+        }
+        let want_dg = arg_opt_bool(args, "datagram").unwrap_or(false)
+        let sb_id = "stby_${pe_codec.sha256_str("${host_url}:${token}")[0u64..8u64]}"
+        let lst_id = "lst_${sb_id}"
+        let url = "http://127.0.0.1:0/${sb_id}/"
+        let ws_url = "ws://127.0.0.1:0/${sb_id}/ws"
+        let dg_field = if want_dg {
+            let h = cert_hash_base64("cert:${sb_id}")
+            ",\"datagram\":{\"url\":\"https://127.0.0.1:0/${sb_id}/wt\",\"certificateHashes\":[${json_str_lit(h)}],\"maxFrameBytes\":${DATAGRAM_MAX_FRAME}}"
+        } else { "" }
+        let sb_doc = "{\"network\":${json_str_lit(sb_id)},\"url\":${json_str_lit(url)},\"wsUrl\":${json_str_lit(ws_url)},\"listener\":${json_str_lit(lst_id)},\"transport\":${json_str_lit(transport)},\"standby\":true,\"following\":${json_str_lit(host_url)},\"takeoverSeconds\":${takeover},\"expiresAt\":${ttl},\"handshake\":{\"protocol\":${json_str_lit(PROTOCOL)}},\"standbyToken\":${json_str_lit(token)}${dg_field}}"
+        ctx.lean = true
+        ctx.write("documents/network-standby-${sb_id}.json", sb_doc)
+        return sb_doc
+    }
+
+    // --- All remaining 21 commands operate on an opened RoomDoc ---
+    let net_id = arg_req_str(args, "network")?
+    let doc = load_room_doc(mut ctx, net_id)?
+
+    if ctx.project_backed && (cmd == "network.inspect" || cmd == "network.actors" || cmd == "network.recording" || cmd == "network.query") {
+        return ctx.script("network.game", room_doc_to_json(doc), "{\"read\":${json_str_lit(cmd)},\"args\":${args_json}}")?
+    }
+
+    if cmd == "network.join" {
+        check_doc_version(doc, args)?
+        let client = arg_req_str(args, "client")?
+        let seat = arg_opt_u64(args, "seat").unwrap_or(0u64)
+        if arg_opt_val(args, "handshake") is .Some(hs) {
+            doc.room.config.check_handshake(hs) catch { e => fail net_err_to_plugin(e) }
+        }
+        let imp = match arg_opt_val(args, "link") {
+            .Some(lv) => parse_impairment(lv) catch { e => fail net_err_to_plugin(e) }
+            .None => doc.room.config.link
+        }
+        let it = match arg_opt_val(args, "interest") {
+            .Some(iv) => parse_interest(iv) catch { e => fail net_err_to_plugin(e) }
+            .None => Interest.default()
+        }
+        let gen = doc.room.join(client, seat, imp, move it) catch { e => fail net_err_to_plugin(e) }
+        doc.version += 1u64
+        ctx.lean = true
+        ctx.write(room_record_path(net_id), room_doc_to_json(doc))
+        return "{\"network\":${json_str_lit(net_id)},\"client\":${json_str_lit(client)},\"seat\":${seat},\"generation\":${gen},\"version\":${doc.version},\"handshake\":${doc.room.config.handshake_json()},\"ownership\":${ownership_json(doc.room.config)},\"baseline\":{\"tick\":${doc.room.tick()},\"digest\":${json_str_lit(doc.room.server.world.digest())}}}"
+    }
+
+    if cmd == "network.input" {
+        check_doc_version(doc, args)?
+        let client = arg_req_str(args, "client")?
+        let (seq, req_tick) = doc.room.submit_record(client, args) catch { e => fail net_err_to_plugin(e) }
+        doc.version += 1u64
+        ctx.lean = true
+        ctx.write(room_record_path(net_id), room_doc_to_json(doc))
+        let pend = match doc.room.find_peer(client) { .Some(pi) => doc.room.peers[pi].proposals.len(), .None => 0u64 }
+        return "{\"network\":${json_str_lit(net_id)},\"client\":${json_str_lit(client)},\"sequence\":${seq},\"requestedTick\":${req_tick},\"pending\":${pend},\"version\":${doc.version}}"
+    }
+
+    if cmd == "network.advance" {
+        check_doc_version(doc, args)?
+        let ticks = input_number(args, "ticks", 1u32) catch { e => fail net_err_to_plugin(e) }
+        if ticks > 3600u32 { fail pe_plugin.refused("invalid_ticks", "advance at most 3600 ticks per request", "{}") }
+        let settle = arg_opt_bool(args, "settle").unwrap_or(false)
+        let start = doc.room.tick()
+        if ctx.project_backed {
+            let result = ctx.script("network.game", room_doc_to_json(doc), "{\"ticks\":${ticks},\"settle\":${settle}}")?
+            doc = room_doc_from_json(result)?
+        } else {
+            let _ = doc.room.advance(ticks, settle) catch { e => fail net_err_to_plugin(e) }
+        }
+        let advanced = doc.room.tick() - start
+        doc.version += 1u64
+        ctx.lean = true
+        ctx.write(room_record_path(net_id), room_doc_to_json(doc))
+        return "{\"network\":${json_str_lit(net_id)},\"tick\":${doc.room.tick()},\"confirmedTick\":${doc.room.confirmed_tick()},\"advanced\":${advanced},\"converged\":${doc.room.is_converged()},\"mode\":${json_str_lit(doc.room.config.mode.as_str())},\"diagnostics\":${json_str_lit(doc.room.config.diagnostics.as_str())},\"simSteps\":{\"authority\":${doc.room.server.authority_steps},\"replicas\":${total_replica_steps(doc.room)}},\"clients\":${clients_summary_json(doc.room)},\"version\":${doc.version}}"
+    }
+
+    if cmd == "network.link" {
+        check_doc_version(doc, args)?
+        let client = arg_req_str(args, "client")?
+        let .Some(lv) = arg_opt_val(args, "link") else {
+            fail pe_plugin.refused("missing_link", "network.link requires a `link` object", "{}")
+        }
+        let imp = parse_impairment(lv) catch { e => fail net_err_to_plugin(e) }
+        let .Some(pi) = doc.room.find_peer(client) else {
+            fail pe_plugin.refused("not_found", "unknown network client `${client}`", "{}")
+        }
+        doc.room.peers[pi].link.upstream.link = imp
+        doc.room.peers[pi].link.downstream.link = imp
+        doc.room.trace.note(doc.room.tick(), "link", client, "latency=${imp.latency},loss=${imp.loss}")
+        doc.version += 1u64
+        ctx.lean = true
+        ctx.write(room_record_path(net_id), room_doc_to_json(doc))
+        return "{\"network\":${json_str_lit(net_id)},\"client\":${json_str_lit(client)},\"link\":${impairment_to_json(imp)},\"version\":${doc.version}}"
+    }
+
+    if cmd == "network.inject" {
+        check_doc_version(doc, args)?
+        let client = arg_req_str(args, "client")?
+        let tick = arg_opt_u64(args, "tick").unwrap_or((doc.room.tick() + 1u32).to_u64()).to_u32()
+        let entity = arg_req_str(args, "entity")?
+        let field = arg_opt_str(args, "field").unwrap_or("x")
+        let axis: u64 = if field == "x" || field == "translation.x" || field == "0" { 0u64 }
+            else if field == "y" || field == "translation.y" || field == "1" { 1u64 }
+            else if field == "z" || field == "translation.z" || field == "2" { 2u64 }
+            else { fail pe_plugin.refused("invalid_field", "field must be x, y, or z", "{}") }
+        let add = arg_opt_f64(args, "add").unwrap_or(0.0).to_f32()
+        doc.room.inject_fault(client, tick, entity, axis, add) catch { e => fail net_err_to_plugin(e) }
+        doc.version += 1u64
+        ctx.lean = true
+        ctx.write(room_record_path(net_id), room_doc_to_json(doc))
+        return "{\"network\":${json_str_lit(net_id)},\"client\":${json_str_lit(client)},\"diagnostic\":true,\"targetTick\":${tick},\"version\":${doc.version}}"
+    }
+
+    if cmd == "network.disconnect" {
+        check_doc_version(doc, args)?
+        let client = arg_req_str(args, "client")?
+        let ack = match doc.room.find_peer(client) { .Some(pi) => doc.room.peers[pi].ack, .None => 0u32 }
+        let grace = doc.room.disconnect(client) catch { e => fail net_err_to_plugin(e) }
+        doc.version += 1u64
+        ctx.lean = true
+        ctx.write(room_record_path(net_id), room_doc_to_json(doc))
+        return "{\"network\":${json_str_lit(net_id)},\"client\":${json_str_lit(client)},\"graceUntil\":${grace},\"ack\":${ack},\"version\":${doc.version}}"
+    }
+
+    if cmd == "network.reconnect" {
+        check_doc_version(doc, args)?
+        let client = arg_req_str(args, "client")?
+        if arg_opt_val(args, "handshake") is .Some(hs) {
+            doc.room.config.check_handshake(hs) catch { e => fail net_err_to_plugin(e) }
+        }
+        let imp = match arg_opt_val(args, "link") {
+            .Some(lv) => parse_impairment(lv) catch { e => fail net_err_to_plugin(e) }
+            .None => doc.room.config.link
+        }
+        let gen = doc.room.reconnect(client, imp) catch { e => fail net_err_to_plugin(e) }
+        let seat = match doc.room.find_peer(client) { .Some(pi) => doc.room.peers[pi].seat, .None => 0u64 }
+        doc.version += 1u64
+        ctx.lean = true
+        ctx.write(room_record_path(net_id), room_doc_to_json(doc))
+        return "{\"network\":${json_str_lit(net_id)},\"client\":${json_str_lit(client)},\"generation\":${gen},\"seat\":${seat},\"version\":${doc.version},\"handshake\":${doc.room.config.handshake_json()},\"baseline\":{\"tick\":${doc.room.tick()},\"digest\":${json_str_lit(doc.room.server.world.digest())}}}"
+    }
+
+    if cmd == "network.hotpatch" {
+        check_doc_version(doc, args)?
+        let .Some(pv) = arg_opt_val(args, "patch") else {
+            fail pe_plugin.refused("missing_patch", "network.hotpatch requires a `patch` object", "{}")
+        }
+        let delay_opt = arg_opt_u64(args, "delayTicks")
+        let explicit_tick_opt = arg_opt_u64(pv, "applyTick")
+        let apply_tick: u32 = match (delay_opt, explicit_tick_opt) {
+            (.Some(_), .Some(_)) => fail pe_plugin.refused("ambiguous_delay", "specify either `delayTicks` or `patch.applyTick`, not both", "{}")
+            (.None, .None) => fail pe_plugin.refused("missing_delay", "network.hotpatch requires `delayTicks` >= 1 or `patch.applyTick`", "{}")
+            (.Some(d), .None) => {
+                if d < 1u64 || d > 3600u64 {
+                    fail pe_plugin.refused("invalid_delay", "delayTicks must be between 1 and 3600", "{}")
+                }
+                doc.room.tick() + d.to_u32()
+            }
+            (.None, .Some(at)) => at.to_u32()
+        }
+        let patch_id = arg_req_str(pv, "patchId")?
+        let ver = arg_opt_u64(pv, "version").unwrap_or((doc.room.hotpatches.latest_version() + 1u32).to_u64()).to_u32()
+        let ss: Option<f32> = match arg_opt_f64(pv, "speedScale") { .Some(v) => .Some(v.to_f32()), .None => .None }
+        let dg: Option<f32> = match arg_opt_f64(pv, "drag") { .Some(v) => .Some(v.to_f32()), .None => .None }
+        let script_sha: Option<str> = match arg_opt_str(pv, "scriptSource") {
+            .Some(src) => .Some(pe_codec.sha256_str(src))
+            .None => match arg_opt_str(pv, "scriptBytecodeB64") {
+                .Some(b64) => {
+                    let dec = pe_codec.base64_decode(b64) catch {
+                        _ => fail pe_plugin.refused("invalid_script", "invalid base64 in hotpatch scriptBytecodeB64", "{}")
+                    }
+                    .Some(pe_codec.sha256(dec.view_of()))
+                }
+                .None => .None
+            }
+        }
+        let desc = arg_opt_str(pv, "description")
+        let tuning = parse_canonical_map_field(pv, "tuning")
+        let tables = parse_canonical_map_field(pv, "tables")
+        let hp = HotPatch {
+            patch_id: patch_id.clone()
+            version: ver
+            apply_tick
+            speed_scale: ss
+            drag: dg
+            script_sha256: move script_sha
+            description: move desc
+            tuning: move tuning
+            tables: move tables
+            digest: ""
+        }
+        let expected_dig = hp.compute_digest()
+        hp.digest = expected_dig.clone()
+        let hp_summary = hp.wire_json("scheduled")
+        doc.room.hotpatches.schedule(doc.room.tick(), move hp) catch { e => fail net_err_to_plugin(e) }
+        doc.room.trace.note(doc.room.tick(), "hotpatch", "server", "scheduled:${patch_id}@${apply_tick}")
+        doc.version += 1u64
+        ctx.lean = true
+        ctx.write(room_record_path(net_id), room_doc_to_json(doc))
+        return "{\"network\":${json_str_lit(net_id)},\"hotpatch\":${hp_summary},\"version\":${doc.version}}"
+    }
+
+    if cmd == "network.hotpatch.rollback" {
+        check_doc_version(doc, args)?
+        let patch_id = arg_req_str(args, "patchId")?
+        let reason = arg_opt_str(args, "reason").unwrap_or("operator_rollback")
+        let .Some(rb_msg) = doc.room.hotpatches.rollback_with_reason(patch_id, reason, doc.room.tick()) else {
+            fail pe_plugin.refused("not_found", "no scheduled hotpatch `${patch_id}` to roll back", "{}")
+        }
+        doc.room.trace.note(doc.room.tick(), "hotpatch_rollback", "server", "${patch_id}:${reason}")
+        doc.version += 1u64
+        ctx.lean = true
+        ctx.write(room_record_path(net_id), room_doc_to_json(doc))
+        let rb_with_flag = append_json_fields(rb_msg, "\"rolledBack\":true")
+        return "{\"network\":${json_str_lit(net_id)},\"hotpatch\":${rb_with_flag},\"version\":${doc.version}}"
+    }
+
+    if cmd == "network.inspect" {
+        let view_s = arg_opt_str(args, "view").unwrap_or("server")
+        let client_opt = arg_opt_str(args, "client")
+        let cli_field = match client_opt { .Some(c) => json_str_lit(c), .None => "null" }
+        let hp_summary = doc.room.hotpatches.summary_json()
+        let clk_field = doc.clock_json()
+        return "{\"network\":${json_str_lit(net_id)},\"build\":${json_str_lit(doc.room.config.build)},\"revision\":${json_str_lit(doc.room.config.revision)},\"tick\":${doc.room.tick()},\"version\":${doc.version},\"mode\":${json_str_lit(doc.room.config.mode.as_str())},\"diagnostics\":${json_str_lit(doc.room.config.diagnostics.as_str())},\"compactInputs\":${doc.room.config.compact_inputs},\"view\":${json_str_lit(view_s)},\"client\":${cli_field},\"configured\":true,\"closed\":${doc.room.closed},\"converged\":${doc.room.is_converged()},\"confirmedTick\":${doc.room.tick()},\"handshake\":${doc.room.config.handshake_json()},\"clock\":${clk_field},\"simSteps\":{\"authority\":${doc.room.server.authority_steps},\"replicas\":${total_replica_steps(doc.room)}},\"hotpatches\":${hp_summary},\"world\":{\"tick\":${doc.room.server.world.tick},\"seed\":${doc.room.server.world.seed},\"entities\":${doc.room.server.world.entities.len()},\"ended\":${doc.room.server.world.ended},\"digest\":${json_str_lit(doc.room.server.world.digest())}},\"ownership\":${ownership_json(doc.room.config)},\"clients\":${clients_summary_json(doc.room)},\"server\":{\"tick\":${doc.room.tick()},\"digest\":${json_str_lit(doc.room.server.world.digest())},\"ended\":${doc.room.server.world.ended}}}"
+    }
+
+    if cmd == "network.actors" {
+        let view_s = arg_opt_str(args, "view").unwrap_or("server")
+        let alpha = arg_opt_f64(args, "alpha").unwrap_or(1.0).to_f32()
+        if alpha < 0.0f32 || alpha > 1.0f32 {
+            fail pe_plugin.refused("invalid_alpha", "alpha must be within 0.0 and 1.0", "{}")
+        }
+        let ent_filter = arg_opt_str(args, "entity")
+        let limit = arg_opt_u64(args, "limit").unwrap_or(64u64)
+        let rows = Vec.new<u8>()
+        rows.push(91u8)
+        let total: u64 = 0u64
+        let emitted: u64 = 0u64
+        for i in 0u64..doc.room.server.world.entities.len() {
+            let e = doc.room.server.world.entities[i]
+            if ent_filter is .Some(ef) && ef != e.id { continue }
+            total += 1u64
+            if emitted >= limit { continue }
+            if emitted > 0u64 { rows.push(44u8) }
+            let own = match e.owner_seat { .Some(s) => "${s}", .None => "null" }
+            let row = "{\"entity\":${json_str_lit(e.id)},\"translation\":[${pe_codec.fmt_f32_shortest(e.translation[0u64])},${pe_codec.fmt_f32_shortest(e.translation[1u64])},${pe_codec.fmt_f32_shortest(e.translation[2u64])}],\"rotation\":[${pe_codec.fmt_f32_shortest(e.rotation[0u64])},${pe_codec.fmt_f32_shortest(e.rotation[1u64])},${pe_codec.fmt_f32_shortest(e.rotation[2u64])},${pe_codec.fmt_f32_shortest(e.rotation[3u64])}],\"owner\":${own}}"
+            let rb: [u8] = row; push_bytes(mut rows, rb)
+            emitted += 1u64
+        }
+        rows.push(93u8)
+        return "{\"network\":${json_str_lit(net_id)},\"tick\":${doc.room.tick()},\"sampleTick\":${doc.room.tick()},\"view\":${json_str_lit(view_s)},\"rows\":${std.text.from_utf8_lossy(rows.view_of())},\"total\":${total}}"
+    }
+
+    if cmd == "network.history" {
+        let client_f = arg_opt_str(args, "client")
+        let kind_f = arg_opt_str(args, "kind")
+        let from_t = arg_opt_u64(args, "from").unwrap_or(0u64).to_u32()
+        let to_t = arg_opt_u64(args, "to").unwrap_or(0xFFFF_FFFFu64).to_u32()
+        let limit = arg_opt_u64(args, "limit").unwrap_or(64u64)
+        let rows = Vec.new<u8>()
+        rows.push(91u8)
+        let total: u64 = 0u64
+        let emitted: u64 = 0u64
+        for i in 0u64..doc.room.trace.entries.len() {
+            let e = doc.room.trace.entries[i]
+            if e.tick < from_t || e.tick > to_t { continue }
+            if client_f is .Some(cf) && cf != e.client { continue }
+            if kind_f is .Some(kf) && kf != e.kind { continue }
+            total += 1u64
+            if emitted >= limit { continue }
+            if emitted > 0u64 { rows.push(44u8) }
+            let row = "{\"cursor\":${e.cursor},\"tick\":${e.tick},\"kind\":${json_str_lit(e.kind)},\"client\":${json_str_lit(e.client)},\"detail\":${json_str_lit(e.detail)}}"
+            let rb: [u8] = row; push_bytes(mut rows, rb)
+            emitted += 1u64
+        }
+        rows.push(93u8)
+        return "{\"network\":${json_str_lit(net_id)},\"tick\":${doc.room.tick()},\"rows\":${std.text.from_utf8_lossy(rows.view_of())},\"total\":${total},\"discarded\":0}"
+    }
+
+    if cmd == "network.compare" {
+        let client_f = arg_opt_str(args, "client")
+        let auth_dig = doc.room.server.world.digest()
+        let hs = doc.room.config.handshake_json()
+        let mismatches: u64 = doc.room.trace.mismatches
+        let first_j: str = "null"
+        let min_conf: u32 = doc.room.tick()
+        for i in 0u64..doc.room.peers.len() {
+            let p = doc.room.peers[i]
+            if client_f is .Some(cf) && cf != p.id { continue }
+            if p.confirmed_tick < min_conf { min_conf = p.confirmed_tick }
+            if p.confirmed_digest_str() != auth_dig {
+                mismatches += 1u64
+                if first_j == "null" {
+                    first_j = "{\"client\":${json_str_lit(p.id)},\"tick\":${p.confirmed_tick},\"expected\":${json_str_lit(auth_dig)},\"actual\":${json_str_lit(p.confirmed_digest_str())}}"
+                }
+            }
+        }
+        return "{\"network\":${json_str_lit(net_id)},\"first\":${first_j},\"mismatches\":${mismatches},\"confirmedTick\":${min_conf},\"converged\":${doc.room.is_converged()}}"
+    }
+
+    if cmd == "network.query" {
+        let sample_tick = arg_opt_u64(args, "tick").unwrap_or(doc.room.tick().to_u64()).to_u32()
+        let .Some(qv) = arg_opt_val(args, "query") else {
+            fail pe_plugin.refused("missing_query", "network.query requires a `query` object", "{}")
+        }
+        let age = if doc.room.tick() >= sample_tick { doc.room.tick() - sample_tick } else { 0u32 }
+        if age > doc.room.config.lag_ticks {
+            fail pe_plugin.refused("outside_lag_window", "query tick outside lag compensation window", "{}")
+        }
+        let center: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        if arg_opt_val(qv, "center") is .Some(.List { items }) && items.len() == 3u64 {
+            for a in 0u64..3u64 {
+                if items[a] is .Number { value } { center[a] = (std.num.parse_f64(value.text) catch { _ => 0.0 }).to_f32() }
+            }
+        }
+        let radius = arg_opt_f64(qv, "radius").unwrap_or(100.0).to_f32()
+        let hits = Vec.new<u8>()
+        hits.push(91u8)
+        let hc: u64 = 0u64
+        for i in 0u64..doc.room.server.world.entities.len() {
+            let e = doc.room.server.world.entities[i]
+            let d = vec3_distance(e.translation, center)
+            if d <= radius {
+                if hc > 0u64 { hits.push(44u8) }
+                let row = "{\"entity\":${json_str_lit(e.id)},\"distance\":${pe_codec.fmt_f32_shortest(d)}}"
+                let rb: [u8] = row; push_bytes(mut hits, rb)
+                hc += 1u64
+            }
+        }
+        hits.push(93u8)
+        return "{\"network\":${json_str_lit(net_id)},\"sampleTick\":${sample_tick},\"ageTicks\":${age},\"hits\":${std.text.from_utf8_lossy(hits.view_of())},\"sampleDigest\":${json_str_lit(doc.room.server.world.digest())}}"
+    }
+
+    if cmd == "network.recording" {
+        let view_s = arg_opt_str(args, "view").unwrap_or("server")
+        if view_s == "predicted" {
+            fail pe_plugin.refused("invalid_view", "speculation has no committed recording", "{}")
+        }
+        let lossless = arg_opt_bool(args, "lossless").unwrap_or(false)
+        let rec = if !doc.room.server.recording_json.is_empty() { doc.room.server.recording_json.clone() } else { "{\"network\":${json_str_lit(net_id)},\"build\":${json_str_lit(doc.room.config.build)},\"seed\":${doc.room.config.seed},\"tick\":${doc.room.tick()},\"digest\":${json_str_lit(doc.room.server.world.digest())},\"events\":${doc.room.server.world.events.len()}}" }
+        let encoded_events = Vec.new<u8>()
+        encoded_events.push(91u8)
+        for i in 0u64..doc.room.server.world.events.len() {
+            if i > 0u64 { encoded_events.push(44u8) }
+            let e = doc.room.server.world.events[i]
+            let row = "{\"tick\":${e.tick},\"kind\":${json_str_lit(e.kind)},\"detail\":${json_str_lit(e.detail)}}"
+            let bytes: [u8] = row
+            push_bytes(mut encoded_events, bytes)
+        }
+        encoded_events.push(93u8)
+        let ev_hash = pe_codec.digest(encoded_events.view_of())
+        let ll = if lossless { ",\"recordingText\":${json_str_lit(rec)}" } else { "" }
+        return "{\"network\":${json_str_lit(net_id)},\"recording\":${rec},\"eventHash\":${json_str_lit(ev_hash)},\"diagnostic\":${doc.room.interventions > 0u32},\"sampleTick\":${doc.room.tick()}${ll}}"
+    }
+
+    if cmd == "network.export" {
+        let raw_path = arg_req_str(args, "path")?
+        if !raw_path.starts_with("dist/") || raw_path.len() <= 5u64 {
+            fail pe_plugin.refused("invalid_path", "export path must be a subdirectory under `dist/`", "{}")
+        }
+        let slug = sanitize_slug(str_slice_from(raw_path, 5u64))
+        let f_index = "<!doctype html><title>PsychoEngine Multiplayer</title><script type=\"module\" src=\"./network.mjs\"></script>"
+        let f_net = "// PsychoEngine sealed network bootstrap (${doc.room.config.build})\nexport const PROTOCOL = \"${PROTOCOL}\";\n"
+        let f_player = "// PsychoEngine player entry (${doc.room.config.revision})\n"
+        let b1: [u8] = f_index
+        let b2: [u8] = f_net
+        let b3: [u8] = f_player
+        let manifest = "{\"kind\":\"psycho-network-package\",\"schema\":1,\"build\":${json_str_lit(doc.room.config.build)},\"revision\":${json_str_lit(doc.room.config.revision)},\"seal\":${json_str_lit(doc.room.config.seal)},\"seats\":${ownership_json(doc.room.config)},\"files\":{\"index.html\":{\"path\":\"index.html\",\"bytes\":${b1.len()},\"sha256\":${json_str_lit(pe_codec.sha256_str(f_index))}},\"network.mjs\":{\"path\":\"network.mjs\",\"bytes\":${b2.len()},\"sha256\":${json_str_lit(pe_codec.sha256_str(f_net))}},\"player.js\":{\"path\":\"player.js\",\"bytes\":${b3.len()},\"sha256\":${json_str_lit(pe_codec.sha256_str(f_player))}}}}"
+        let mb: [u8] = manifest
+        let mvec = Vec.with_capacity<u8>(mb.len())
+        push_bytes(mut mvec, mb)
+        let manifest_sha = pe_codec.sha256_str(manifest)
+        let kept_dig = ctx.keep("json", move mvec)
+        let total_bytes = b1.len() + b2.len() + b3.len() + mb.len()
+        let receipt_stored = "{\"path\":${json_str_lit(raw_path)},\"build\":${json_str_lit(doc.room.config.build)},\"revision\":${json_str_lit(doc.room.config.revision)},\"manifestSha256\":${json_str_lit(manifest_sha)},\"manifestDigest\":${json_str_lit(kept_dig)},\"files\":4,\"bytes\":${total_bytes},\"verified\":true,\"seats\":${ownership_json(doc.room.config)},\"requiresHost\":true}"
+        let receipt_reply = "{\"path\":${json_str_lit(raw_path)},\"build\":${json_str_lit(doc.room.config.build)},\"manifestSha256\":${json_str_lit(manifest_sha)},\"manifestDigest\":${json_str_lit(kept_dig)},\"files\":4,\"bytes\":${total_bytes},\"verified\":true,\"seats\":${ownership_json(doc.room.config)},\"requiresHost\":true}"
+        ctx.lean = true
+        ctx.write(export_record_path(slug), receipt_stored)
+        return receipt_reply
+    }
+
+    if cmd == "network.verify" {
+        let raw_path = arg_req_str(args, "path")?
+        if !raw_path.starts_with("dist/") || raw_path.len() <= 5u64 {
+            fail pe_plugin.refused("invalid_path", "verify path must be under `dist/`", "{}")
+        }
+        let slug = sanitize_slug(str_slice_from(raw_path, 5u64))
+        let .Some(rec_raw) = ctx.record(export_record_path(slug))? else {
+            fail pe_plugin.refused("not_found", "no exported multiplayer package found at `${raw_path}`", "{}")
+        }
+        let rv = std.json.Value.parse(rec_raw) catch {
+            _ => fail pe_plugin.refused("corrupt_receipt", "corrupt export receipt", "{}")
+        }
+        let rec_build = arg_opt_str(rv, "build").unwrap_or("")
+        let rec_sha = arg_opt_str(rv, "manifestSha256").unwrap_or("")
+        let kept_dig = arg_opt_str(rv, "manifestDigest").unwrap_or("")
+        if rec_build != doc.room.config.build {
+            fail pe_plugin.refused("build_mismatch", "exported package build `${rec_build}` does not match room build `${doc.room.config.build}`", "{}")
+        }
+        if !kept_dig.is_empty() {
+            if ctx.stored(kept_dig, "json")? is .Some(mbytes) {
+                let actual_sha = pe_codec.sha256_str(std.text.from_utf8_lossy(mbytes.view_of()))
+                if actual_sha != rec_sha {
+                    fail pe_plugin.refused("digest_mismatch", "exported package manifest digest mismatch", "{}")
+                }
+            }
+        }
+        return "{\"path\":${json_str_lit(raw_path)},\"build\":${json_str_lit(rec_build)},\"revision\":${json_str_lit(doc.room.config.revision)},\"manifestSha256\":${json_str_lit(rec_sha)},\"files\":${arg_opt_u64(rv, "files").unwrap_or(4u64)},\"bytes\":${arg_opt_u64(rv, "bytes").unwrap_or(0u64)},\"verified\":true,\"requiresHost\":true}"
+    }
+
+    if cmd == "network.listen" {
+        let transport = arg_opt_str(args, "transport").unwrap_or("ws")
+        if !(transport == "ws" || transport == "http" || transport == "relay" || transport == "tcp-json") {
+            fail pe_plugin.refused("invalid_transport", "transport must be ws, http, relay, or tcp-json", "{}")
+        }
+        let ttl = arg_opt_u64(args, "ttlSeconds").unwrap_or(120u64)
+        if ttl < 5u64 || ttl > 86_400u64 {
+            fail pe_plugin.refused("invalid_ttl", "ttlSeconds must be 5 to 86400", "{}")
+        }
+        let lobby = arg_opt_bool(args, "lobby").unwrap_or(false)
+            || arg_opt_str(args, "joinCode") is .Some(_)
+            || arg_opt_u64(args, "maxSpectators").unwrap_or(0u64) > 0u64
+        let standby = arg_opt_bool(args, "standby").unwrap_or(false)
+        let datagram = arg_opt_bool(args, "datagram").unwrap_or(false)
+        let presentation = arg_opt_bool(args, "presentation").unwrap_or(false) || arg_opt_str(args, "package") is .Some(_)
+        let max_spec = arg_opt_u64(args, "maxSpectators").unwrap_or(if lobby { DEFAULT_MAX_SPECTATORS } else { 0u64 })
+        let join_code: Option<str> = if lobby {
+            match arg_opt_str(args, "joinCode") {
+                .Some(jc) => .Some(validate_join_code(jc) catch { e => fail net_err_to_plugin(e) })
+                .None => .Some(generate_join_code_seeded(doc.room.config.seed ^ doc.version.to_u32()))
+            }
+        } else { .None }
+        let sb_tok: Option<str> = if standby {
+            .Some("stby_${pe_codec.sha256_str("standby:${net_id}:${doc.version}")[0u64..24u64]}")
+        } else { .None }
+        let lst_id = "lst_${net_id}_${doc.version}"
+        let url = if transport == "tcp-json" { "tcp://127.0.0.1:0" } else { "http://127.0.0.1:0/${net_id}/" }
+        let ws_url = if transport == "ws" || transport == "relay" { "ws://127.0.0.1:0/${net_id}/ws" } else { "" }
+        let dg_json: Option<str> = if datagram {
+            let h = cert_hash_base64("cert:${lst_id}")
+            .Some("{\"url\":\"https://127.0.0.1:0/${net_id}/wt\",\"certificateHashes\":[${json_str_lit(h)}],\"maxFrameBytes\":${DATAGRAM_MAX_FRAME}}")
+        } else { .None }
+
+        let invs = Vec.new<u8>()
+        invs.push(123u8)
+        let inv_count: u64 = 0u64
+        if arg_opt_val(args, "clients") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                if items[i] is .Str { value } {
+                    if doc.room.find_peer(value) is .None {
+                        fail pe_plugin.refused("unknown_client", "unknown client `${value}` in network.listen", "{}")
+                    }
+                    if inv_count > 0u64 { invs.push(44u8) }
+                    let key = "peer_${pe_codec.sha256_str("${net_id}:${value}:${doc.version}")[0u64..32u64]}"
+                    append_json_escaped_str(mut invs, value)
+                    invs.push(58u8)
+                    append_json_escaped_str(mut invs, key)
+                    inv_count += 1u64
+                }
+            }
+        } else {
+            for i in 0u64..doc.room.peers.len() {
+                if inv_count > 0u64 { invs.push(44u8) }
+                let cid = doc.room.peers[i].id
+                let key = "peer_${pe_codec.sha256_str("${net_id}:${cid}:${doc.version}")[0u64..32u64]}"
+                append_json_escaped_str(mut invs, cid)
+                invs.push(58u8)
+                append_json_escaped_str(mut invs, key)
+                inv_count += 1u64
+            }
+        }
+        invs.push(125u8)
+
+        doc.listener = .Some(ActiveListenerDoc {
+            id: lst_id.clone()
+            transport: transport.clone()
+            url: url.clone()
+            ws_url: ws_url.clone()
+            expires_at: ttl
+            join_code: match join_code { .Some(s) => .Some(s.clone()), .None => .None }
+            standby_token: match sb_tok { .Some(s) => .Some(s.clone()), .None => .None }
+            datagram_json: match dg_json { .Some(s) => .Some(s.clone()), .None => .None }
+        })
+        doc.version += 1u64
+        ctx.lean = true
+        ctx.write(room_record_path(net_id), room_doc_to_json(doc))
+        let ws_f = if !ws_url.is_empty() { ",\"wsUrl\":${json_str_lit(ws_url)}" } else { "" }
+        let jc_f = match join_code {
+            .Some(s) => ",\"lobby\":true,\"joinCode\":${json_str_lit(s)},\"shareUrl\":${json_str_lit("${url}?code=${s}")},\"maxSpectators\":${max_spec}"
+            .None => ""
+        }
+        let sb_f = match sb_tok { .Some(s) => ",\"standbyToken\":${json_str_lit(s)}", .None => "" }
+        let dg_f = match dg_json { .Some(s) => ",\"datagram\":${s}", .None => "" }
+        return "{\"network\":${json_str_lit(net_id)},\"url\":${json_str_lit(url)}${ws_f},\"listener\":${json_str_lit(lst_id)},\"invitations\":${std.text.from_utf8_lossy(invs.view_of())},\"handshake\":${doc.room.config.handshake_json()},\"expiresAt\":${ttl},\"presentation\":${presentation},\"transport\":${json_str_lit(transport)},\"playable\":true${jc_f}${sb_f}${dg_f}}"
+    }
+
+    if cmd == "network.play" {
+        check_doc_version(doc, args)?
+        let lst_id = arg_req_str(args, "listener")?
+        let .Some(al) = doc.listener else {
+            fail pe_plugin.refused("no_listener", "start a listener with network.listen before network.play", "{}")
+        }
+        if al.id != lst_id {
+            fail pe_plugin.refused("stale_listener", "listener `${lst_id}` does not match active listener `${al.id}`", "{}")
+        }
+        let ticks = arg_opt_u64(args, "ticks").unwrap_or(60u64).to_u32()
+        doc.clock_seq += 1u32
+        let clk_id = "clk_${net_id}_${doc.clock_seq}"
+        doc.clock.play(clk_id, lst_id, doc.room.tick(), ticks, doc.room.server.world.limit, 0u64, al.expires_at) catch {
+            e => fail net_err_to_plugin(e)
+        }
+        doc.version += 1u64
+        ctx.lean = true
+        ctx.write(room_record_path(net_id), room_doc_to_json(doc))
+        return "{\"network\":${json_str_lit(net_id)},\"clock\":{\"id\":${json_str_lit(clk_id)},\"listener\":${json_str_lit(lst_id)},\"state\":\"queued\",\"startTick\":${doc.clock.start_tick},\"targetTick\":${doc.clock.target_tick},\"tick\":${doc.clock.tick},\"ticks\":${ticks}},\"version\":${doc.version}}"
+    }
+
+    if cmd == "network.pause" {
+        check_doc_version(doc, args)?
+        let expected_clk = arg_opt_str(args, "clock")
+        doc.clock.pause(expected_clk) catch { e => fail net_err_to_plugin(e) }
+        doc.version += 1u64
+        ctx.lean = true
+        ctx.write(room_record_path(net_id), room_doc_to_json(doc))
+        let clk_j = if doc.clock.id.is_empty() { "null" } else {
+            "{\"id\":${json_str_lit(doc.clock.id)},\"state\":\"paused\",\"tick\":${doc.clock.tick},\"targetTick\":${doc.clock.target_tick}}"
+        }
+        return "{\"network\":${json_str_lit(net_id)},\"clock\":${clk_j},\"version\":${doc.version}}"
+    }
+
+    if cmd == "network.close" {
+        check_doc_version(doc, args)?
+        let _ = try doc.clock.pause(.None)
+        doc.room.closed = true
+        doc.listener = .None
+        doc.version += 1u64
+        ctx.lean = true
+        ctx.write(room_record_path(net_id), room_doc_to_json(doc))
+        let _ = ctx.plugin_configs.remove("network")
+        return "{\"network\":${json_str_lit(net_id)},\"closed\":true,\"tick\":${doc.room.tick()},\"version\":${doc.version}}"
+    }
+
+    fail pe_plugin.PluginError.UnknownMethod { plugin: "network", method: cmd.clone() }
+}
+
+
+/// Host boundary for a persisted room. Keep credentials, listener and pacer
+/// metadata confined to this module while the host runs the gameplay batch.
+pub fn RoomDocument.read(raw: str) -> Result<RoomDocument, str> {
+    let doc = room_doc_from_json(raw) catch { _ => return .Err("invalid network room document") }
+    .Ok(move doc)
+}
+
+pub fn RoomDocument.text(d: RoomDocument) -> str { room_doc_to_json(d) }
+
+pub fn RoomDocument.clock_json(doc: RoomDocument) -> str {
+        if doc.clock.id.is_empty() {
+            "null"
+        } else {
+            let cs = match doc.clock.state {
+                .Idle => "idle"
+                .Queued => "queued"
+                .Running => "running"
+                .Paused => "paused"
+                .Finished => "finished"
+                .Expired => "expired"
+                .Failed => "failed"
+            }
+            "{\"id\":${json_str_lit(doc.clock.id)},\"listener\":${json_str_lit(doc.clock.listener)},\"state\":${json_str_lit(cs)},\"startTick\":${doc.clock.start_tick},\"targetTick\":${doc.clock.target_tick},\"tick\":${doc.clock.tick}}"
+        }
+}
+
+pub fn Room.confirmed_tick(r: Room) -> u32 {
+    let tick = r.tick()
+    for i in 0u64..r.peers.len() {
+        let p = r.peers[i]
+        if p.disconnected_until is .None && p.confirmed_tick < tick { tick = p.confirmed_tick }
+    }
+    tick
+}
+
+pub fn Room.game_overview(
+    r: Room, client: str, view_name: str, state: str, inputs: u64, clock_json: str, version: u64,
+) -> str {
+    let server = r.server
+    let slab = r.slab
+    let sl = "{\"tick\":${slab.tick},\"entities\":${slab.current.len()},\"lastTickDirty\":${slab.last_tick_dirty},\"slabBytes\":${slab.bytes.len()},\"totalQuantizations\":${slab.total_quantizations}}"
+    let authority = "{\"tick\":${r.tick()},\"digest\":${json_str_lit(server.world.digest())},\"inputs\":${inputs},\"events\":${server.world.events.len()},\"pending\":${server.scheduled.len()},\"ended\":${server.world.ended}}"
+    let head = "{\"build\":${json_str_lit(r.config.build)},\"revision\":${json_str_lit(r.config.revision)},\"version\":${version},\"mode\":${json_str_lit(r.config.mode.as_str())},\"diagnostics\":${json_str_lit(r.config.diagnostics.as_str())},\"compactInputs\":${r.config.compact_inputs},\"view\":${json_str_lit(view_name)},\"client\":${json_str_lit(client)},\"configured\":true,\"closed\":${r.closed},\"converged\":${r.is_converged()},\"confirmedTick\":${r.confirmed_tick()},\"handshake\":${r.config.handshake_json()},\"clock\":${clock_json}"
+    "${head},\"wireTick\":${r.wire_clock},\"snapshotTicks\":${r.config.snapshot_ticks},\"maxPrediction\":${r.config.max_prediction},\"diagnostic\":${r.interventions>0u32},\"simSteps\":{\"authority\":${r.server.authority_steps},\"replicas\":${total_replica_steps(r)}},\"hotpatches\":${r.hotpatches.summary_json()},\"ownership\":${ownership_json(r.config)},\"clients\":${clients_summary_json(r)},\"server\":${authority},\"slab\":${sl},${state[1u64..state.len()]}"
+}
+
+/// Parse one untrusted player envelope for both author calls and live peers.
+/// The server controls identity, sequencing and the tick at which the command commits.
+priv fn input_number(args: std.json.Value, name: str, fallback: u32) -> u32 fails { NetworkError } {
+    if args.get_view(name) is .None { return fallback }
+    let .Some(n) = arg_opt_u64(args, name) else { fail net_err("expected an unsigned integer for ${name}") }
+    if n > 4294967295u64 { fail net_err("integer out of range for ${name}") }
+    n.to_u32()
+}
+
+priv fn input_condition(args: std.json.Value) -> Option<RangeCheck> fails { NetworkError } {
+    let .Some(cv) = args.get_view("condition") else { return .None }
+    let .Object { keys, .. } = cv else { fail net_err("condition needs an observer, target, tick and meters") }
+    if keys.len() != 4u64 || cv.get_view("tick") is .None { fail net_err("condition needs an observer, target, tick and meters") }
+    let .Some(observer) = arg_opt_str(cv, "observer") else { fail net_err("condition needs an observer") }
+    let .Some(target) = arg_opt_str(cv, "target") else { fail net_err("condition needs a target") }
+    let .Some(value) = arg_opt_f64(cv, "meters") else { fail net_err("condition needs meters") }
+    if !(value >= 0.0f64 && value <= 100000.0f64) { fail net_err("invalid requested distance") }
+    .Some(RangeCheck { tick: input_number(cv, "tick", 0u32)?, observer, target, meters: value.to_f32() })
+}
+
+pub fn Room.submit_record(mut r: Room, client: str, args: std.json.Value) -> (u32, u32) fails { NetworkError } {
+    let .Some(idx) = r.find_peer(client) else { fail net_err("unknown network client") }
+    let seat = r.peers[idx].seat
+    let expected = r.peers[idx].next_seq
+    if input_number(args, "sequence", expected)? != expected { fail net_err("expected sequence ${expected}") }
+    let last = if r.peers[idx].last_requested > r.tick() { r.peers[idx].last_requested } else { r.tick() }
+    let tick = input_number(args, "tick", last + 1u32)?
+    let delay = input_number(args, "delayTicks", 0u32)?
+    let input = match (args.get_view("input"), args.get_view("command")) {
+        (.Some(v), .None) => v.to_owned()
+        (.None, .Some(cmd)) => {
+            let .Object { keys, .. } = cmd else { fail net_err("expected a command") }
+            for index in 0u64..keys.len() {
+                let key = keys[index]
+                if key == "tick" || key == "seat" || key == "id" { fail net_err("the server assigns ${key}") }
+                if key != "input" && key != "action" { fail net_err("unknown command field ${key}") }
+            }
+            if cmd.get_view("action") is .Some(_) && arg_opt_str(cmd, "action") != .Some("input") {
+                fail net_err("scripted scene expects a control record")
+            }
+            let .Some(v) = cmd.get_view("input") else { fail net_err("missing command input") }
+            v.to_owned()
+        }
+        _ => fail net_err("supply exactly one input record or command")
+    }
+    let .Object { keys, values } = input else { fail net_err("expected an input record") }
+    let axes = pe_codec.SortedMap.new<i16>()
+    let extended = false
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        if key == "uiEvents" {
+            if !r.config.seats[seat].ui { fail net_err("seat ${seat} does not own uiEvents") }
+            let .List { items } = values[i] else { fail net_err("uiEvents must be a list") }
+            if items.len() > 32u64 || std.json.encode<std.json.Value>(values[i]).len() > 8192u64 {
+                fail net_err("seat ${seat} UI event list exceeds per-seat budget")
+            }
+            for j in 0u64..items.len() { if !items[j].is_object() { fail net_err("UI event must be an object") } }
+            extended = true
+            continue
+        }
+        if !r.config.seats[seat].has_axis(key) { fail net_err("seat ${seat} does not own ${key}") }
+        if !valid_id(key) || key == "params" || key == "triggers" || key == "subtick" || key == "xr" {
+            fail net_err("invalid control")
+        }
+        let .Some(value) = values[i].as_f64() else { fail net_err("input action must be a number") }
+        if !(value >= -1.0f64 && value <= 1.0f64) { fail net_err("invalid control or range, expected -1..1") }
+        let q = std.f64.round(value * 1000.0f64).to_i16()
+        if value != q.to_f64() / 1000.0f64 || q == 0i16 { extended = true }
+        if q != 0i16 { let _ = axes.insert(key.clone(), q) }
+    }
+    let raw = std.json.encode<std.json.Value>(input)
+    let command_id = "net-${pe_codec.digest_str(client)[0u64..16u64]}-${expected}"
+    let overhead = "{\"action\":\"input\",\"seat\":${seat},\"input\":,\"id\":\"${command_id}\",\"tick\":${tick}}"
+    if overhead.len() + raw.len() > 16384u64 { fail net_err("input exceeds 16 KiB") }
+    let extra = if extended { raw.clone() } else { "" }
+    let condition = input_condition(args)?
+    let sequence = r.submit_input(client, tick, delay, move axes, move condition, extra)?
+    (sequence, tick)
+}

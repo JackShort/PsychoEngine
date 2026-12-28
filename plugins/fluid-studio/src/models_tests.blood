@@ -1,0 +1,586 @@
+/// 1:1 Port of `origin/main:plugins/fluid-studio/tests/models.rs`:
+/// Voxelized mesh SDF accuracy, thin-wall closure, open-surface skin handling,
+/// moving surface velocity, smoke around a mesh vs analytical sphere, smoke leaving
+/// a room ONLY through its window, closed model staying empty while burning all around,
+/// and moving model pushing gas via both `.path()` and animated poses.
+namespace pe_fluid_studio
+
+priv fn test_make_mesh(move triangles: Vec<[u32; 3]>, corners: [pe_math.Vec3]) -> StudioMesh {
+    let pose0 = Vec.with_capacity<[f32; 3]>(corners.len())
+    for i in 0u64..corners.len() {
+        pose0.push([corners[i].x, corners[i].y, corners[i].z])
+    }
+    let poses = Vec.with_capacity<Vec<[f32; 3]>>(1u64)
+    poses.push(move pose0)
+    StudioMesh { triangles: move triangles, poses: move poses, seconds: 0.0f32, once: false }
+}
+
+priv fn test_mesh_ball(radius: f32, rows: u32) -> StudioMesh {
+    let around = rows * 2u32
+    let corners = Vec.new<pe_math.Vec3>()
+    corners.push(pe_math.Vec3.new(0.0f32, radius, 0.0f32))
+    corners.push(pe_math.Vec3.new(0.0f32, -radius, 0.0f32))
+    for r in 1u32..rows {
+        let up = pe_math.PI_F32 * r.to_f32() / rows.to_f32()
+        let (su, cu) = std.f32.sin_cos(up)
+        for a in 0u32..around {
+            let turn = pe_math.TAU_F32 * a.to_f32() / around.to_f32()
+            let (st, ct) = std.f32.sin_cos(turn)
+            corners.push(pe_math.Vec3.new(su * ct * radius, cu * radius, su * st * radius))
+        }
+    }
+    let at_fn = |r: u32, a: u32| -> u32 {
+        if r == 0u32 { 0u32 }
+        else if r == rows { 1u32 }
+        else { 2u32 + (r - 1u32) * around + (a % around) }
+    }
+    let tris = Vec.new<[u32; 3]>()
+    for r in 0u32..rows {
+        for a in 0u32..around {
+            let t0: [u32; 3] = [at_fn(r, a), at_fn(r, a + 1u32), at_fn(r + 1u32, a)]
+            let t1: [u32; 3] = [at_fn(r, a + 1u32), at_fn(r + 1u32, a + 1u32), at_fn(r + 1u32, a)]
+            if t0[0u64] != t0[1u64] && t0[1u64] != t0[2u64] && t0[2u64] != t0[0u64] { tris.push(t0) }
+            if t1[0u64] != t1[1u64] && t1[1u64] != t1[2u64] && t1[2u64] != t1[0u64] { tris.push(t1) }
+        }
+    }
+    test_make_mesh(move tris, corners.view_of())
+}
+
+priv fn test_mesh_boxes(list: [(pe_math.Vec3, pe_math.Vec3)]) -> StudioMesh {
+    let tris = Vec.new<[u32; 3]>()
+    let corners = Vec.new<pe_math.Vec3>()
+    let faces: [[u32; 4]; 6] = [
+        [0u32, 4u32, 6u32, 2u32], [1u32, 3u32, 7u32, 5u32], [0u32, 1u32, 5u32, 4u32],
+        [2u32, 6u32, 7u32, 3u32], [0u32, 2u32, 3u32, 1u32], [4u32, 5u32, 7u32, 6u32],
+    ]
+    for bi in 0u64..list.len() {
+        let (lo, hi) = list[bi]
+        let n = corners.len().to_u32()
+        for k in 0u32..8u32 {
+            let x = if (k & 1u32) > 0u32 { hi.x } else { lo.x }
+            let y = if (k & 2u32) > 0u32 { hi.y } else { lo.y }
+            let z = if (k & 4u32) > 0u32 { hi.z } else { lo.z }
+            corners.push(pe_math.Vec3.new(x, y, z))
+        }
+        for fi in 0u64..6u64 {
+            let f = faces[fi]
+            tris.push([f[0u64] + n, f[1u64] + n, f[2u64] + n])
+            tris.push([f[0u64] + n, f[2u64] + n, f[3u64] + n])
+        }
+    }
+    test_make_mesh(move tris, corners.view_of())
+}
+
+priv fn test_mesh_room(thick: f32, window: f32) -> StudioMesh {
+    let r = 0.5f32
+    let w = window * 0.5f32
+    let i = r - thick
+    let all = Vec.new<(pe_math.Vec3, pe_math.Vec3)>()
+    all.push((pe_math.Vec3.new(-r, -r, -r), pe_math.Vec3.new(r, -i, r)))
+    all.push((pe_math.Vec3.new(-r, i, -r), pe_math.Vec3.new(r, r, r)))
+    all.push((pe_math.Vec3.new(-r, -i, -r), pe_math.Vec3.new(-i, i, r)))
+    all.push((pe_math.Vec3.new(-i, -i, -r), pe_math.Vec3.new(i, i, -i)))
+    all.push((pe_math.Vec3.new(-i, -i, i), pe_math.Vec3.new(i, i, r)))
+    if window > 0.0f32 {
+        all.push((pe_math.Vec3.new(i, -i, -r), pe_math.Vec3.new(r, i, -w)))
+        all.push((pe_math.Vec3.new(i, -i, w), pe_math.Vec3.new(r, i, r)))
+        all.push((pe_math.Vec3.new(i, -i, -w), pe_math.Vec3.new(r, -w, w)))
+        all.push((pe_math.Vec3.new(i, w, -w), pe_math.Vec3.new(r, i, w)))
+    } else {
+        all.push((pe_math.Vec3.new(i, -i, -r), pe_math.Vec3.new(r, i, r)))
+    }
+    test_mesh_boxes(all.view_of())
+}
+
+priv fn test_stand(solid: SolidMesh, cell: f32) -> MeshStand {
+    MeshStand {
+        solid: solid.clone_sm()
+        time: 0.0f32
+        pace: 1.0f32
+        scale: pe_math.Vec3.splat(1.0f32)
+        turn: pe_math.Quat.identity()
+        at: pe_math.Vec3.zero()
+        speed: pe_math.Vec3.zero()
+        cell
+    }
+}
+
+priv fn test_quat_euler_xyz(rx: f32, ry: f32, rz: f32) -> pe_math.Quat {
+    let qx = pe_math.Quat.from_axis_angle(pe_math.Vec3.unit_x(), rx)
+    let qy = pe_math.Quat.from_axis_angle(pe_math.Vec3.unit_y(), ry)
+    let qz = pe_math.Quat.from_axis_angle(pe_math.Vec3.unit_z(), rz)
+    qx.mul_quat(qy).mul_quat(qz)
+}
+
+priv fn test_flood_air(f: MeshField, from: [i32; 3], room: i32) -> Option<u64> {
+    let side = (2i32 * room + 1i32).to_u64()
+    let seen = Vec.filled<bool>(side * side * side, false)
+    let idx_of = |c: [i32; 3]| -> u64 {
+        let x = (c[0u64] - from[0u64] + room).to_u64()
+        let y = (c[1u64] - from[1u64] + room).to_u64()
+        let z = (c[2u64] - from[2u64] + room).to_u64()
+        x + side * (y + side * z)
+    }
+    let list = Vec.new<[i32; 3]>()
+    seen[idx_of(from)] = true
+    list.push(from)
+    let count: u64 = 1u64
+    let head: u64 = 0u64
+    while head < list.len() {
+        let c = list[head]
+        head += 1u64
+        if (c[0u64] - from[0u64]) > room || (from[0u64] - c[0u64]) > room
+            || (c[1u64] - from[1u64]) > room || (from[1u64] - c[1u64]) > room
+            || (c[2u64] - from[2u64]) > room || (from[2u64] - c[2u64]) > room
+        {
+            return .None
+        }
+        for n in 0i32..27i32 {
+            let o: [i32; 3] = [c[0u64] + (n % 3i32) - 1i32, c[1u64] + ((n / 3i32) % 3i32) - 1i32, c[2u64] + (n / 9i32) - 1i32]
+            if (o[0u64] - from[0u64]) > room || (from[0u64] - o[0u64]) > room
+                || (o[1u64] - from[1u64]) > room || (from[1u64] - o[1u64]) > room
+                || (o[2u64] - from[2u64]) > room || (from[2u64] - o[2u64]) > room
+            {
+                if f.get(o) >= 0.0f32 { return .None }
+                continue
+            }
+            let id = idx_of(o)
+            if !seen[id] && f.get(o) >= 0.0f32 {
+                seen[id] = true
+                count += 1u64
+                list.push(o)
+            }
+        }
+    }
+    .Some(count)
+}
+
+priv fn test_doc_with_models(source: str, models: [(str, StudioMesh)]) -> Doc {
+    let run = run_recipe_source(source, pe_codec.SortedMap.new<std.json.Value>(), RecipeLimits.default()) catch {
+        f => { assert false; return Doc.default() }
+    }
+    let doc = run.doc
+    let attach = |mut m: ModelSpec| {
+        for i in 0u64..models.len() {
+            if models[i].0 == m.name {
+                let mesh = models[i].1.clone_mesh()
+                let lo = pe_math.Vec3.splat(1.0e30f32)
+                let hi = pe_math.Vec3.splat(-1.0e30f32)
+                for pi in 0u64..mesh.poses.len() {
+                    for vi in 0u64..mesh.poses[pi].len() {
+                        let p = pe_math.Vec3.from_array(mesh.poses[pi][vi])
+                        lo = lo.min(p); hi = hi.max(p)
+                    }
+                }
+                m.low = [lo.x, lo.y, lo.z]
+                m.high = [hi.x, hi.y, hi.z]
+                m.solid = .Some(SolidMesh.new(move mesh, m.hollow))
+                break
+            }
+        }
+    }
+    for i in 0u64..doc.sources.len() {
+        if doc.sources[i].body.shape is .Model(_) {
+            let taken = std.mem.replace(mut doc.sources[i].body.shape, .Sphere { radius: 0.1f32 })
+            if taken is .Model(m) {
+                attach(mut m)
+                doc.sources[i].body.shape = .Model(move m)
+            }
+        }
+    }
+    for i in 0u64..doc.colliders.len() {
+        if doc.colliders[i].body.shape is .Model(_) {
+            let taken = std.mem.replace(mut doc.colliders[i].body.shape, .Sphere { radius: 0.1f32 })
+            if taken is .Model(m) {
+                attach(mut m)
+                doc.colliders[i].body.shape = .Model(move m)
+            }
+        }
+    }
+    doc
+}
+
+test "models_a_file_holds_the_whole_mesh" {
+    let m = test_mesh_ball(0.5f32, 6u32)
+    let p2 = Vec.with_capacity<[f32; 3]>(m.poses[0u64].len())
+    for i in 0u64..m.poses[0u64].len() {
+        let p = m.poses[0u64][i]
+        p2.push([p[0u64] * 2.0f32, p[1u64] * 2.0f32, p[2u64] * 2.0f32])
+    }
+    m.poses.push(move p2)
+    m.seconds = 1.5f32
+    m.once = true
+    let bytes = m.write()
+    assert StudioMesh.read(bytes.view_of()) == .Some(m.clone_mesh())
+    assert StudioMesh.read(bytes[0u64..(bytes.len() - 1u64)]) is .None
+    let broken = bytes.clone()
+    broken[24u64] = 255u8; broken[25u64] = 255u8; broken[26u64] = 255u8; broken[27u64] = 255u8
+    assert StudioMesh.read(broken.view_of()) is .None
+}
+
+test "models_a_ball_of_triangles_is_as_far_as_a_ball" {
+    let solid = SolidMesh.new(test_mesh_ball(0.5f32, 48u32), false)
+    for i in 0u64..solid.closed.len() { assert solid.closed[i] }
+    let .Some(thick) = solid.thick else { assert false; return }
+    assert thick >= 0.98f32 && thick <= 1.01f32
+    let turn = test_quat_euler_xyz(0.3f32, 1.1f32, -0.4f32)
+    let at = pe_math.Vec3.new(0.313f32, 1.27f32, -0.71f32)
+    let scale = pe_math.Vec3.splat(1.2f32)
+    let st_base = MeshStand { solid: solid.clone_sm(), time: 0.0f32, pace: 1.0f32, scale, turn, at, speed: pe_math.Vec3.zero(), cell: 0.05f32 }
+    let .Ok(f) = MeshField.new(st_base, 4.0f32, false) else { assert false; return }
+    let worst: f32 = 0.0f32
+    let inside: u32 = 0u32
+    let z: i32 = -40i32
+    while z < 40i32 {
+        let y: i32 = -10i32
+        while y < 60i32 {
+            let x: i32 = -30i32
+            while x < 40i32 {
+                let pt = pe_math.Vec3.new((x.to_f32() + 0.5f32) * 0.05f32, (y.to_f32() + 0.5f32) * 0.05f32, (z.to_f32() + 0.5f32) * 0.05f32)
+                let true_d = pt.sub(at).length() / 0.05f32 - 12.0f32
+                let d = f.get([x, y, z])
+                assert !std.f32.is_nan(d)
+                assert std.f32.abs(true_d) < 0.05f32 || (d < 0.0f32) == (true_d < 0.0f32)
+                if d < 0.0f32 { inside += 1u32 }
+                if std.f32.abs(true_d) < 3.9f32 {
+                    let err = std.f32.abs(d - true_d)
+                    if err > worst { worst = err }
+                }
+                x += 1i32
+            }
+            y += 1i32
+        }
+        z += 1i32
+    }
+    let st_wall = MeshStand { solid: solid.clone_sm(), time: 0.0f32, pace: 1.0f32, scale, turn, at, speed: pe_math.Vec3.zero(), cell: 0.05f32 }
+    let .Ok(fw) = MeshField.new(st_wall, 4.0f32, true) else { assert false; return }
+    assert fw.thin * 100u64 < inside.to_u64()
+    assert worst < 0.05f32
+    let vol_ratio = inside.to_f64() / (4.0 / 3.0 * pe_math.PI_F64 * 1728.0)
+    assert std.f64.abs(vol_ratio - 1.0) < 0.01
+}
+
+test "models_walls_thinner_than_a_cell_have_no_holes" {
+    let turns: [pe_math.Quat; 4] = [
+        test_quat_euler_xyz(0.0f32, 0.0f32, 0.0f32),
+        test_quat_euler_xyz(0.4f32, 0.9f32, 0.2f32),
+        test_quat_euler_xyz(0.7853982f32, 0.615f32, 0.0f32),
+        test_quat_euler_xyz(1.2f32, -0.3f32, 2.0f32),
+    ]
+    let thicks: [f32; 4] = [0.2f32, 0.05f32, 0.012f32, 0.002f32]
+    let shifts: [f32; 3] = [0.0f32, 0.0213f32, 0.05f32]
+    let hollows: [bool; 2] = [false, true]
+    for ti in 0u64..4u64 {
+        let thick = thicks[ti]
+        let wide = (1.0f32 - 2.0f32 * thick) / 0.05f32
+        let w3 = wide * wide * wide
+        let wm = wide - 1.6f32
+        let wm3 = wm * wm * wm
+        for hi in 0u64..2u64 {
+            let hollow = hollows[hi]
+            let solid_shut = SolidMesh.new(test_mesh_room(thick, 0.0f32), hollow)
+            let solid_open = SolidMesh.new(test_mesh_room(thick, 0.35f32), hollow)
+            for qi in 0u64..4u64 {
+                let turn = turns[qi]
+                for si in 0u64..3u64 {
+                    let shift = shifts[si]
+                    let st_s = MeshStand { solid: solid_shut.clone_sm(), time: 0.0f32, pace: 1.0f32, scale: pe_math.Vec3.splat(1.0f32), turn, at: pe_math.Vec3.splat(shift), speed: pe_math.Vec3.zero(), cell: 0.05f32 }
+                    let .Ok(shut) = MeshField.new(st_s, 2.0f32, true) else { assert false; return }
+                    let .Some(air) = test_flood_air(shut, [0i32; 3], 30i32) else { assert false; return }
+                    assert air.to_f32() < 1.15f32 * w3 && air.to_f32() > 0.5f32 * wm3
+                    if thick < 0.02f32 && !hollow {
+                        let st_b = MeshStand { solid: solid_shut.clone_sm(), time: 0.0f32, pace: 1.0f32, scale: pe_math.Vec3.splat(1.0f32), turn, at: pe_math.Vec3.splat(shift), speed: pe_math.Vec3.zero(), cell: 0.05f32 }
+                        let .Ok(bare) = MeshField.new(st_b, 2.0f32, false) else { assert false; return }
+                        assert test_flood_air(bare, [0i32; 3], 30i32) is .None
+                    }
+                    let st_o = MeshStand { solid: solid_open.clone_sm(), time: 0.0f32, pace: 1.0f32, scale: pe_math.Vec3.splat(1.0f32), turn, at: pe_math.Vec3.splat(shift), speed: pe_math.Vec3.zero(), cell: 0.05f32 }
+                    let .Ok(opened) = MeshField.new(st_o, 2.0f32, true) else { assert false; return }
+                    assert test_flood_air(opened, [0i32; 3], 30i32) is .None
+                }
+            }
+        }
+    }
+}
+
+test "models_a_surface_with_a_hole_is_a_skin" {
+    let m = test_mesh_ball(0.5f32, 16u32)
+    assert SolidMesh.new(m.clone_mesh(), false).thick is .Some(_)
+    let _ = try m.triangles.pop()
+    let open = SolidMesh.new(move m, false)
+    assert open.thick is .None
+    for i in 0u64..open.closed.len() { assert !open.closed[i] }
+    let .Ok(f) = MeshField.new(test_stand(open, 0.05f32), 2.0f32, true) else { assert false; return }
+    assert f.get([0i32; 3]) >= 0.0f32
+    assert pe_math.f32_min(f.get([9i32, 0i32, 0i32]), f.get([10i32, 0i32, 0i32])) < 0.0f32
+    assert f.thin > 0u64
+    let rc = test_mesh_room(0.1f32, 0.4f32).closed()
+    for i in 0u64..rc.len() { assert rc[i] }
+}
+
+test "models_a_moving_model_knows_how_fast_its_surface_is" {
+    let m = test_mesh_ball(0.5f32, 24u32)
+    let scale_pose = |by: f32| -> Vec<[f32; 3]> {
+        let out = Vec.with_capacity<[f32; 3]>(m.poses[0u64].len())
+        for i in 0u64..m.poses[0u64].len() {
+            let p = m.poses[0u64][i]
+            out.push([p[0u64] * by, p[1u64] * by, p[2u64] * by])
+        }
+        out
+    }
+    let poses = Vec.with_capacity<Vec<[f32; 3]>>(3u64)
+    poses.push(scale_pose(1.0f32))
+    poses.push(scale_pose(1.5f32))
+    poses.push(scale_pose(2.0f32))
+    m.poses = move poses
+    m.seconds = 1.0f32
+    m.once = true
+    let solid = SolidMesh.new(move m, false)
+    let st1 = MeshStand {
+        solid: solid.clone_sm(), time: 0.5f32, pace: 2.0f32,
+        scale: pe_math.Vec3.splat(1.0f32), turn: pe_math.Quat.identity(),
+        at: pe_math.Vec3.zero(), speed: pe_math.Vec3.unit_x(), cell: 0.05f32,
+    }
+    let .Ok(f) = MeshField.new(st1, 2.0f32, true) else { assert false; return }
+    let s = f.sample([0i32, 15i32, 0i32], [1.0f32, 0.0f32, 0.0f32])
+    assert std.f32.abs(s[0u64] - 1.0f32) < 0.05f32
+    assert std.f32.abs(s[1u64] - 1.0f32) < 0.03f32
+    assert std.f32.abs(s[2u64]) < 0.05f32
+    assert std.f32.abs(s[3u64] - 0.5f32) < 0.1f32
+    assert std.f32.abs(f.fastest() - 2.0f32) < 0.03f32
+
+    let st2 = MeshStand {
+        solid: solid.clone_sm(), time: 1.5f32, pace: 1.0f32,
+        scale: pe_math.Vec3.splat(1.0f32), turn: pe_math.Quat.identity(),
+        at: pe_math.Vec3.zero(), speed: pe_math.Vec3.zero(), cell: 0.05f32,
+    }
+    let .Ok(f2) = MeshField.new(st2, 2.0f32, true) else { assert false; return }
+    assert f2.fastest() == 0.0f32 && f2.get([0i32, 19i32, 0i32]) < 0.0f32 && f2.get([0i32, 20i32, 0i32]) >= 0.0f32
+}
+
+test "models_smoke_flows_around_a_model_as_around_the_same_shape" {
+    let run_shape = |shape_s: str| -> (pe_codec.SortedMap<f32>, f32) {
+        let src = "fluid({ cell: 0.04, seconds: 2 })\nground()\ncollider(\"ball\", ${shape_s}.at(0, 1, 0))\nsource(\"smoke\", sphere(0.2).at(0, 0.3, 0), { smoke: 1, heat: 250 })"
+        let ms: [(str, StudioMesh); 1] = [("ball", test_mesh_ball(0.2f32, 32u32))]
+        let d = test_doc_with_models(src, ms)
+        let .Ok(take) = Take.new(d.clone_doc()) else { assert false; return (pe_codec.SortedMap.new<f32>(), 0.0f32) }
+        while take.frame < d.frames().to_i64() {
+            assert take.advance() is .Ok(_)
+        }
+        let v = take.solver.volume()
+        let inside: f32 = 0.0f32
+        let above: f32 = 0.0f32
+        let all: f32 = 0.0f32
+        let rows = pe_codec.SortedMap.new<f32>()
+        for b in 0u64..v.places.len() {
+            let p = v.places[b]
+            for i in 0i32..512i32 {
+                let smoke = v.gas[b * 512u64 + i.to_u64()][0u64].to_f32()
+                if smoke <= 0.0f32 { continue }
+                let cx = (p[0u64] * 8i32 + (i % 8i32)).to_f32() + 0.5f32
+                let cy = (p[1u64] * 8i32 + ((i / 8i32) % 8i32)).to_f32() + 0.5f32
+                let cz = (p[2u64] * 8i32 + (i / 64i32)).to_f32() + 0.5f32
+                let at = pe_math.Vec3.new(v.origin[0u64] + cx * v.cell, v.origin[1u64] + cy * v.cell, v.origin[2u64] + cz * v.cell)
+                all += smoke
+                if at.sub(pe_math.Vec3.unit_y()).length() < 0.16f32 { inside += smoke }
+                if at.y > 1.3f32 { above += smoke }
+                let kx = std.f32.floor(at.x / 0.16f32).to_i32()
+                let ky = std.f32.floor(at.y / 0.16f32).to_i32()
+                let kz = std.f32.floor(at.z / 0.16f32).to_i32()
+                let key = "${kx},${ky},${kz}"
+                let prev = rows.get_cloned(key) ?? 0.0f32
+                let _ = rows.insert(move key, prev + smoke)
+            }
+        }
+        assert inside == 0.0f32 && above > 10.0f32 && take.solver.tally.swelling_share < 0.03f32
+        (move rows, all)
+    }
+    let (ra, all_a) = run_shape("sphere(0.2)")
+    let (rb, _all_b) = run_shape("model(\"ball\")")
+    let (rc, _all_c) = run_shape("sphere(0.24)")
+    let apart = |x: pe_codec.SortedMap<f32>, y: pe_codec.SortedMap<f32>, norm: f32| -> f32 {
+        let sum: f32 = 0.0f32
+        for i in 0u64..x.len() {
+            let k = (x.key_at(i) ?? "").to_owned()
+            let vx = x.get_cloned(k) ?? 0.0f32
+            let vy = y.get_cloned(k) ?? 0.0f32
+            sum += std.f32.abs(vx - vy)
+        }
+        for i in 0u64..y.len() {
+            let k = (y.key_at(i) ?? "").to_owned()
+            if !x.contains(k) { sum += std.f32.abs(y.get_cloned(k) ?? 0.0f32) }
+        }
+        sum / norm
+    }
+    let same = apart(ra, rb, all_a)
+    let other = apart(ra, rc, all_a)
+    assert same < 0.05f32 && same < other * 0.5f32
+}
+
+test "models_smoke_leaves_a_room_only_by_its_window" {
+    let turn = pe_math.Quat.from_axis_angle(pe_math.Vec3.unit_y(), 20.0f32 * pe_math.PI_F32 / 180.0f32)
+    let inv_turn = turn.conjugate()
+    let of_pt = |p: pe_math.Vec3| -> pe_math.Vec3 { inv_turn.mul_vec3(p.sub(pe_math.Vec3.new(0.0f32, 0.6f32, 0.0f32))) }
+    let outside = |p: pe_math.Vec3| -> bool {
+        let q = of_pt(p)
+        pe_math.f32_max(pe_math.f32_max(std.f32.abs(q.x), std.f32.abs(q.y)), std.f32.abs(q.z)) > 0.56f32
+    }
+    let cases: [(f32, f32); 3] = [(0.012f32, 0.0f32), (0.012f32, 0.3f32), (0.1f32, 0.3f32)]
+    for ci in 0u64..3u64 {
+        let (thick, window) = cases[ci]
+        let swell = if window > 0.0f32 { "15" } else { "0" }
+        let src = "fluid({ cell: 0.04, seconds: 2 })\ncollider(\"room\", model(\"room\").at(0, 0.6, 0).turn(0, 20, 0))\nsource(\"smoke\", sphere(0.15).at(0, 0.45, 0), { smoke: 1, heat: 250, pressure: ${swell} })"
+        let ms: [(str, StudioMesh); 1] = [("room", test_mesh_room(thick, window))]
+        let d = test_doc_with_models(src, ms)
+        let .Ok(take) = Take.new(d.clone_doc()) else { assert false; return }
+        let has_first = false
+        let first_far: f32 = 0.0f32
+        while take.frame < d.frames().to_i64() {
+            assert take.advance() is .Ok(_)
+            if !has_first {
+                let v = take.solver.volume()
+                let found_out = false
+                let max_d: f32 = 0.0f32
+                for b in 0u64..v.places.len() {
+                    let p = v.places[b]
+                    for i in 0i32..512i32 {
+                        let sm = v.gas[b * 512u64 + i.to_u64()][0u64].to_f32()
+                        if sm <= 1.0e-3f32 { continue }
+                        let at = pe_math.Vec3.new(
+                            v.origin[0u64] + ((p[0u64] * 8i32 + (i % 8i32)).to_f32() + 0.5f32) * v.cell,
+                            v.origin[1u64] + ((p[1u64] * 8i32 + ((i / 8i32) % 8i32)).to_f32() + 0.5f32) * v.cell,
+                            v.origin[2u64] + ((p[2u64] * 8i32 + (i / 64i32)).to_f32() + 0.5f32) * v.cell,
+                        )
+                        if outside(at) {
+                            found_out = true
+                            let q = of_pt(at)
+                            let cl = pe_math.Vec3.new(
+                                pe_math.f32_clamp(q.x, 0.5f32, 0.6f32),
+                                pe_math.f32_clamp(q.y, -0.15f32, 0.15f32),
+                                pe_math.f32_clamp(q.z, -0.15f32, 0.15f32),
+                            )
+                            let dd = q.sub(cl).length()
+                            if dd > max_d { max_d = dd }
+                        }
+                    }
+                }
+                if found_out { has_first = true; first_far = max_d }
+            }
+        }
+        let v = take.solver.volume()
+        let out_s: f32 = 0.0f32
+        let all_s: f32 = 0.0f32
+        for b in 0u64..v.places.len() {
+            let p = v.places[b]
+            for i in 0i32..512i32 {
+                let sm = v.gas[b * 512u64 + i.to_u64()][0u64].to_f32()
+                if sm <= 0.0f32 { continue }
+                let at = pe_math.Vec3.new(
+                    v.origin[0u64] + ((p[0u64] * 8i32 + (i % 8i32)).to_f32() + 0.5f32) * v.cell,
+                    v.origin[1u64] + ((p[1u64] * 8i32 + ((i / 8i32) % 8i32)).to_f32() + 0.5f32) * v.cell,
+                    v.origin[2u64] + ((p[2u64] * 8i32 + (i / 64i32)).to_f32() + 0.5f32) * v.cell,
+                )
+                all_s += sm
+                if outside(at) { out_s += sm }
+            }
+        }
+        assert take.solver.tally.swelling_mean < (if window > 0.0f32 { 0.025f32 } else { 0.005f32 })
+        assert all_s > 100.0f32
+        if window == 0.0f32 {
+            assert out_s == 0.0f32 && !has_first
+        } else {
+            assert out_s / all_s > 0.05f32 && has_first && first_far < 0.2f32
+        }
+    }
+}
+
+test "models_a_closed_model_stays_empty_and_a_burning_one_burns_all_around" {
+    let src = "fluid({ cell: 0.03, seconds: 1 })\nground()\ncollider(\"log\", model(\"log\").at(0, 0.4, 0))\nsource(\"fire\", model(\"log\").at(0, 0.4, 0), { fuel: 1, rough: 0 })"
+    let log_boxes: [(pe_math.Vec3, pe_math.Vec3); 1] = [(pe_math.Vec3.new(-0.5f32, -0.1f32, -0.1f32), pe_math.Vec3.new(0.5f32, 0.1f32, 0.1f32))]
+    let ms: [(str, StudioMesh); 1] = [("log", test_mesh_boxes(log_boxes))]
+    let d = test_doc_with_models(src, ms)
+    let .Ok(t1) = Take.new(d.clone_doc()) else { assert false; return }
+    let early = Volume.default()
+    while t1.frame < d.frames().to_i64() {
+        assert t1.advance() is .Ok(_)
+        if t1.frame == 1i64 { early = t1.solver.volume() }
+    }
+    let dig1 = t1.solver.volume().digest()
+    let .Ok(t2) = Take.new(d.clone_doc()) else { assert false; return }
+    while t2.frame < d.frames().to_i64() { assert t2.advance() is .Ok(_) }
+    assert t2.solver.volume().digest() == dig1
+
+    let inside: f32 = 0.0f32
+    let sides: [f32; 6] = [0.0f32; 6]
+    for b in 0u64..early.places.len() {
+        let p = early.places[b]
+        for i in 0i32..512i32 {
+            let at = [
+                early.origin[0u64] + ((p[0u64] * 8i32 + (i % 8i32)).to_f32() + 0.5f32) * early.cell,
+                early.origin[1u64] + ((p[1u64] * 8i32 + ((i / 8i32) % 8i32)).to_f32() + 0.5f32) * early.cell - 0.4f32,
+                early.origin[2u64] + ((p[2u64] * 8i32 + (i / 64i32)).to_f32() + 0.5f32) * early.cell,
+            ]
+            let g = early.gas[b * 512u64 + i.to_u64()]
+            let held = std.f32.abs(g[0u64].to_f32()) + std.f32.abs(g[1u64].to_f32()) + std.f32.abs(g[2u64].to_f32()) + std.f32.abs(g[3u64].to_f32())
+            let over: [f32; 3] = [std.f32.abs(at[0u64]) - 0.5f32, std.f32.abs(at[1u64]) - 0.1f32, std.f32.abs(at[2u64]) - 0.1f32]
+            if pe_math.f32_max(pe_math.f32_max(over[0u64], over[1u64]), over[2u64]) < -0.02f32 {
+                if held > inside { inside = held }
+            }
+            for k in 0u64..3u64 {
+                if over[k] >= 0.0f32 && over[k] < 0.03f32 {
+                    let ok = true
+                    for j in 0u64..3u64 { if j != k && std.f32.abs(at[j]) >= 0.04f32 { ok = false } }
+                    if ok {
+                        let sidx = 2u64 * k + (if at[k] > 0.0f32 { 1u64 } else { 0u64 })
+                        let hv = g[1u64].to_f32()
+                        if hv > sides[sidx] { sides[sidx] = hv }
+                    }
+                }
+            }
+        }
+    }
+    assert inside == 0.0f32
+    for k in 0u64..6u64 { assert sides[k] > 800.0f32 }
+}
+
+test "models_a_moving_model_pushes_the_gas_before_it" {
+    let run_one = |shape_s: str, mesh: StudioMesh| -> (f32, f32, f32, str) {
+        let src = "fluid({ cell: 0.04, seconds: 1 })\ncollider(\"ball\", ${shape_s})\nsource(\"smoke\", box(1.6, 0.8, 0.8).at(0, 1, 0), { smoke: 1, heat: 0, stop: 0.05 })"
+        let ms: [(str, StudioMesh); 1] = [("ball", mesh.clone_mesh())]
+        let d = test_doc_with_models(src, ms)
+        let .Ok(take) = Take.new(d.clone_doc()) else { assert false; return (0.0f32, 0.0f32, 0.0f32, "") }
+        let fastest: f32 = 0.0f32
+        while take.frame < d.frames().to_i64() {
+            assert take.advance() is .Ok(_)
+            let f = take.solver.moment().fastest
+            if f > fastest { fastest = f }
+        }
+        (take.solver.tally.swelling_share, take.solver.tally.swelling_mean, fastest, take.solver.volume().digest())
+    }
+    let path = ".at(-0.5, 1, 0).path([[0, [0, 0, 0]], [1, [1, 0, 0]]])"
+    let still = test_mesh_ball(0.2f32, 32u32)
+    let (sh_share, sh_mean, sh_fast, _) = run_one("sphere(0.2)${path}", still)
+    let (mo_share, mo_mean, mo_fast, _) = run_one("model(\"ball\")${path}", still)
+
+    let clip = still.clone_mesh()
+    let poses = Vec.with_capacity<Vec<[f32; 3]>>(31u64)
+    for k in 0u32..31u32 {
+        let t = k.to_f32() / 30.0f32
+        let pk = Vec.with_capacity<[f32; 3]>(still.poses[0u64].len())
+        for i in 0u64..still.poses[0u64].len() {
+            let p = still.poses[0u64][i]
+            pk.push([p[0u64] + t, p[1u64], p[2u64]])
+        }
+        poses.push(move pk)
+    }
+    clip.poses = move poses
+    clip.seconds = 1.0f32
+    clip.once = true
+    let moved = "model(\"ball\", { once: true, clip: \"go\" }).at(-0.5, 1, 0)"
+    let (cl_share, cl_mean, cl_fast, dig1) = run_one(moved, clip)
+    let (_, _, _, dig2) = run_one(moved, clip)
+    assert dig1 == dig2
+
+    assert sh_share < 0.055f32 && sh_fast > 1.0f32 && sh_fast < 4.0f32
+    assert mo_share < 0.055f32 && mo_mean <= sh_mean * 1.02f32 && mo_fast > 1.0f32 && mo_fast < 4.0f32
+    assert cl_share < 0.055f32 && cl_mean <= sh_mean * 1.02f32 && cl_fast > 1.0f32 && cl_fast < 4.0f32
+}

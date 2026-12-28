@@ -1,0 +1,56 @@
+/// A live program can migrate values and change rules. The existing physical
+/// world and the identity of each behavior owner must still match the project.
+namespace world
+
+priv fn driver_modules(e: Entity) -> pe_codec.SortedMap<str> {
+    let names = pe_codec.SortedMap.new<str>()
+    let .Some(text) = e.plugin_data.get_view("driver.bindings") else { return move names }
+    if json_parse(text) is .Ok(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if values[i].get_view("module") is .Some(.Str { value }) {
+                let _ = names.insert(keys[i].clone(), value.clone())
+            }
+        }
+    }
+    move names
+}
+
+priv fn same_strings(left: pe_codec.SortedMap<str>, right: pe_codec.SortedMap<str>) -> bool {
+    if left.len() != right.len() { return false }
+    for i in 0u64..left.len() {
+        if left.key_at(i) != right.key_at(i) || left.val_at_view(i) != right.val_at_view(i) { return false }
+    }
+    true
+}
+
+pub fn Project.check_program_topology(old: Project, next: Project) -> Result<(), str> {
+    let changed = "restart_required: changed physical or binding topology"
+    if old.game.id != next.game.id || old.game.scene != next.game.scene || old.game.tick_limit != next.game.tick_limit
+            || old.game.environment.water_y != next.game.environment.water_y
+            || !same_strings(old.game.plugin_configs, next.game.plugin_configs)
+            || !old.game.terrain_or_default().same(next.game.terrain_or_default()) { return .Err(changed) }
+    if old.game.play is .Some(a) {
+        let .Some(b) = next.game.play else { return .Err(changed) }
+        if a.physics != b.physics || a.levels != b.levels { return .Err(changed) }
+    } else if next.game.play is .Some(_) { return .Err(changed) }
+    let left = Vec.new<u64>()
+    let right = Vec.new<u64>()
+    for i in 0u64..old.scene.entities.len() {
+        let e = old.scene.entities[i]
+        if e.body is .Some(_) || e.driver is .Some(_) { left.push(i) }
+    }
+    for i in 0u64..next.scene.entities.len() {
+        let e = next.scene.entities[i]
+        if e.body is .Some(_) || e.driver is .Some(_) { right.push(i) }
+    }
+    if left.len() != right.len() { return .Err(changed) }
+    for i in 0u64..left.len() {
+        let a = old.scene.entities[left[i]]
+        let b = next.scene.entities[right[i]]
+        if a.id != b.id || a.parent != b.parent || a.transform != b.transform || a.body != b.body
+                || (a.driver is .None) != (b.driver is .None)
+                || a.plugin_data.get_view("driver.pool") != b.plugin_data.get_view("driver.pool")
+                || !same_strings(driver_modules(a), driver_modules(b)) { return .Err(changed) }
+    }
+    .Ok(())
+}

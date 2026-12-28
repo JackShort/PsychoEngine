@@ -175,14 +175,14 @@ test "a moved lamp wakes both places and a new order none" {
     let field = rested_at(pe_math.Vec3.zero())
     let rest = field.samples.clone()
     assert field.awake() == 0u64
-    wake_lamp_probes(mut field, m.changed)
+    wake_lamp_probes(mut field, m.changed, m.leaving)
     assert field.awake() > 50u64 && field.awake() < field.count() / 3u64
     // Where the lamp only fades a little the probes go on from what they have.
     field.samples = move rest
     let one = [plain_lamp(20.0f32, 1.0f32)]
-    wake_lamp_probes(mut field, lamps_changed(one, [plain_lamp(20.0f32, 0.9f32)]).changed)
+    wake_lamp_probes(mut field, lamps_changed(one, [plain_lamp(20.0f32, 0.9f32)]).changed, 1u64)
     assert field.awake() > 50u64 && least_samples(field) >= SAMPLES_DRIFT
-    wake_lamp_probes(mut field, lamps_changed(one, []).changed)
+    wake_lamp_probes(mut field, lamps_changed(one, []).changed, 1u64)
     assert least_samples(field) == SAMPLES_CHANGED
 }
 
@@ -202,13 +202,14 @@ test "a lamp wakes the same probes once as twice" {
         ),
     ]
     for c in cases {
-        let lamps = lamps_changed(c.0, c.1).changed
+        let changes = lamps_changed(c.0, c.1)
+        let lamps = changes.changed.view_of()
         assert !lamps.is_empty()
         once.samples = rest.clone()
         each.samples = rest.clone()
         once.woken = 0u32
         each.woken = 0u32
-        wake_lamp_probes(mut once, lamps)
+        wake_lamp_probes(mut once, lamps, changes.leaving)
         for i in 0u64..lamps.len() {
             let fades = false
             for k in 0u64..lamps.len() { if k != i && same_lamp_light(lamps[k], lamps[i], LAMP_FADE_PART) { fades = true } }
@@ -460,7 +461,7 @@ priv fn changing_lamps() -> Vec<u64> {
             for part in [l.pos_radius, l.color_watts, l.direction, l.cone] { for v in part { all = grid_fold(all, std.f32.to_bits(v).to_u64()) } }
         }
         for v in m.was { all = grid_fold(all, if v is .Some(k) { k + 1u64 } else { 0u64 }) }
-        wake_lamp_probes(mut f, m.changed)
+        wake_lamp_probes(mut f, m.changed, m.leaving)
         all = fold_woken(all, mut f, rest)
         old = move now
         if round % 50u64 == 49u64 { out.push(all) }
@@ -626,4 +627,128 @@ test "boxes that change wake and choose what they do in the other engine" {
 
 test "a sky that changes counts as in the other engine" {
     assert changing_sky() == (16482895886863746292u64, 212u32)
+}
+
+test "slow motion survives insertions and removals among the boxes" {
+    let make_row = |i: u64| -> art.BoxProxy {
+        art.BoxProxy { min: [i.to_f32(); 4], max: [0.0f32; 4], albedo: [0.0f32; 4] }
+    }
+    for old in 0u64..9u64 {
+        for now in 0u64..9u64 {
+            let raw = [make_row(20u64 + i) for i in 0u64..now]
+            let lim = std.num.min(old, now)
+            for head in 0u64..lim + 1u64 {
+                for tail in 0u64..(lim - head) + 1u64 {
+                    if old == now && (head != now || tail != 0u64) { continue }
+                    let seen = [make_row(i) for i in 0u64..old]
+                    let expected = raw.clone()
+                    let moved: Vec<u32> = []
+                    for i in 0u64..head {
+                        if i % 3u64 == 1u64 { moved.push(i.to_u32()) } else { expected[i] = seen[i] }
+                    }
+                    for i in (now - tail)..now {
+                        let k = old - (now - i)
+                        if i % 3u64 == 1u64 { moved.push(i.to_u32()) } else { expected[i] = seen[k] }
+                    }
+                    remember_seen(mut seen, raw, head, tail, moved)
+                    assert same_boxes(seen, expected)
+                }
+            }
+        }
+    }
+}
+
+test "lamp strips keep the first match and bright position order" {
+    let source = |x: f32| -> art.RadianceLight { plain_lamp(x, 40.0f32) }
+    let old = [source((i.to_f32() - 360.0f32) * 0.47f32) for i in 0u64..900u64]
+    old[3u64] = source(127.99f32)
+    old[4u64] = source(128.01f32)
+    old[5u64] = source(-0.0f32)
+    let now = Vec.with_capacity<art.RadianceLight>(900u64)
+    for i in 0u64..900u64 { now.push(old[(i + 315u64) % 900u64]) }
+    now[0u64] = source(128.0f32)
+    now[1u64] = source(0.0f32)
+    let idx = 5u64
+    while idx < now.len() {
+        now[idx].pos_radius[0u64] += 0.023f32
+        idx += 13u64
+    }
+    let m = lamps_changed(old, now)
+    let offset = 0i64
+    for i in 0u64..now.len() {
+        let near = i.to_i64() + offset
+        let hit: Option<u64> = .None
+        if near >= 0i64 && near.to_u64() < old.len() && bounce_alike(old[near.to_u64()], now[i]) {
+            hit = .Some(near.to_u64())
+        } else {
+            for k in 0u64..old.len() {
+                if bounce_alike(old[k], now[i]) { hit = .Some(k); break }
+            }
+        }
+        assert m.was[i] == hit
+        if hit is .Some(k) { offset = k.to_i64() - i.to_i64() }
+    }
+    let hot: Vec<pe_math.Vec4> = []
+    let expected: Vec<pe_math.Vec4> = []
+    bright_positions(mut hot, now, m.changed)
+    for list in 0u64..2u64 {
+        let some = if list == 0u64 { now.view_of() } else { m.changed.view_of() }
+        for lamp in some {
+            let p = pe_math.Vec4.from_array(lamp.pos_radius)
+            let has = false
+            for e in expected { if e == p { has = true; break } }
+            if !has { expected.push(p) }
+        }
+    }
+    assert hot == expected
+}
+
+test "unchanged owner runs do not hide duplicates or reorder changes" {
+    let old = [art.BoxProxy.bounds(pe_math.Vec3.splat(i.to_f32()), pe_math.Vec3.one(), pe_math.Vec3.one(), (i / 4u64).to_u32(), 0.0f32) for i in 0u64..1200u64]
+    old[301u64] = old[300u64]
+    let now = [old[i] for i in 1u64..old.len()]
+    let _ = now.try_remove(300u64)
+    insert_at(mut now, 699u64, old[701u64])
+    now.push(old[1199u64])
+    let diff: Vec<art.BoxProxy> = []
+    boxes_came_or_went(mut diff, old, now)
+    let places = [p.min[0u64].to_u64() for p in diff]
+    assert places == [701u64, 1199u64, 0u64, 300u64]
+    now.swap(40u64, 70u64)
+    boxes_came_or_went(mut diff, old, now)
+    let places2 = [p.min[0u64].to_u64() for p in diff]
+    assert places2 == [701u64, 1199u64, 0u64, 300u64]
+}
+
+test "lamp strips keep immediate flash and fade order at rounded boundaries (ER-148)" {
+    let src = |x: f32, watts: f32| -> art.RadianceLight {
+        let lamp = plain_lamp(x, watts)
+        lamp.pos_radius[3u64] = 5.0f32
+        lamp.color_watts = [1.0f32, 0.2f32, 0.1f32, watts]
+        lamp
+    }
+    let a = [src(0.49999997f32, 140.0f32), src(-0.05f32, 201.0f32), src(2.0f32, 150.0f32), src(1.0f32, 148.0f32),
+        src(-0.04f32, 198.0f32), src(2.0f32, 143.0f32), src(2.0f32, 143.0f32), src(-4.0f32, 240.0f32)]
+    let b = [a[i] for i in 0u64..8u64]
+    for i in 0u64..130u64 { b.push(src(1024.0f32 + i.to_f32() * 256.0f32, 140.0f32)) }
+    let (small, packed) = (ProbeGrids.new(true), ProbeGrids.new(true))
+    let focus = pe_math.Vec3.zero()
+    small.follow(focus)
+    packed.follow(focus)
+    for i in 0u64..small.samples.len() { small.samples[i] = 48u8; packed.samples[i] = 48u8 }
+    wake_lamp_probes(mut small, a, 3u64)
+    wake_lamp_probes(mut packed, b, 3u64)
+    assert small.woken == packed.woken && small.samples == packed.samples
+    for i in 0u32..12u32 {
+        small.follow(focus); small.schedule(i, 9u32, false, [])
+        packed.follow(focus); packed.schedule(i, 9u32, false, [])
+        assert small.list == packed.list && small.samples == packed.samples
+    }
+    let old = Vec.filled<art.RadianceLight>(256u64, dark_lamp())
+    let changed = lamps_changed(old, [src(30.0f32, 50.0f32), dark_lamp()])
+    assert changed.was[0u64] is .None && changed.was[1u64] == .Some(1u64)
+    let more = Vec.filled<art.RadianceLight>(256u64, src(30.0f32, 50.0f32))
+    more.push(dark_lamp())
+    let found = lamps_changed(old, more)
+    assert found.was[256u64] == .Some(0u64)
 }

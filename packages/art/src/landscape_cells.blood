@@ -1,0 +1,483 @@
+/// Live streamed cell terrain patches and fixed-lattice ground geometry matching
+/// `crates/world/src/levels/window/tiles.rs` and `crates/art/src/landscape/cells.rs`.
+///
+/// Both full and compact players draw the exact same ground triangles as physics,
+/// split at fixed lattice offsets so adjacent live cells share bit-identical
+/// world-space heights, normals, colors, UVs, and culling boundaries even near `i32` limits.
+namespace art
+
+// ---------------------------------------------------------------------------
+// Streamed Cell Lattice Addressing & Global Noise (`levels/window/tiles.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct CellTilesConfig {
+    /// Intervals per cell edge (`8`, `16`, `32`, `64`, or `128`).
+    pub segments: u32
+    pub seed: u32
+    /// Optional metre amplitude of continuous, globally addressed hills (`0..=32`).
+    pub relief: f32
+    /// Maximum height discrepancy between occupied tiles before welding (`0..=10`).
+    pub max_seam: f32
+    /// Optional metre amplitude of broad ridges spanning two to eight cells (`0..=64`).
+    pub ridges: f32
+}
+
+pub fn CellTilesConfig.default() -> CellTilesConfig {
+    CellTilesConfig {
+        segments: 32u32
+        seed: 83u32
+        relief: 0.0f32
+        max_seam: 0.02f32
+        ridges: 0.0f32
+    }
+}
+
+/// Validates cell terrain tiling parameters against `crates/world/src/levels/window/tiles.rs::Tiles::validate`.
+@deterministic
+pub fn CellTilesConfig.validate(cfg: CellTilesConfig, cell_size: u32) -> Result<(), ArtError> {
+    let seg_ok = cfg.segments >= 8u32 && cfg.segments <= 128u32 && (cfg.segments & (cfg.segments - 1u32)) == 0u32
+    let spacing = if cfg.segments > 0u32 { cell_size.to_f32() / cfg.segments.to_f32() } else { 0.0f32 }
+    if !seg_ok
+        || !(spacing >= 0.25f32 && spacing <= 128.0f32)
+        || !(cfg.relief >= 0.0f32 && cfg.relief <= 32.0f32)
+        || !(cfg.ridges >= 0.0f32 && cfg.ridges <= 64.0f32)
+        || !(cfg.max_seam >= 0.0f32 && cfg.max_seam <= 10.0f32)
+    {
+        return .Err(.InvalidData("cells.terrain uses 8, 16, 32, 64 or 128 segments, spacing 0.25-128 m, relief 0-32 m, ridges 0-64 m and maxSeam 0-10 m"))
+    }
+    .Ok(())
+}
+
+/// One authored cell entry supplied to `cell_patch_build`.
+pub struct CellTerrainEntry {
+    pub name: str
+    pub origin: [i32; 3]
+    pub terrain: world.Terrain
+}
+
+/// A `span x span` cell ground window with a 1-sample border for exact normals and
+/// bit-identical handoff seams across cell origins (`world::levels::window::Patch`).
+pub struct CellTerrainPatch {
+    pub origin: [i32; 3]
+    pub size: u32
+    pub segments: u32
+    pub seed: u32
+    pub spacing: f32
+    pub samples: u32
+    pub shared_samples: u32
+    pub max_gap: f32
+    pub owners: pe_codec.SortedMap<[i32; 2]>
+    /// Cells per edge of the patch: `3` for a level window, more for a region.
+    pub span: u32
+    /// Metres that this cell layer lies above the querying frame.
+    pub lift: f32
+    /// Quantized heights in signed centimetres (`width * width`, `width = span * segments + 3`).
+    pub cm: Vec<i16>
+    /// Originating tile `[turf, beach]` 0xRRGGBB palettes for `(span + 2)^2` cell slots.
+    pub colors: Vec<[u32; 2]>
+    /// Optional trail distances quantized to `1/256` half-widths (`width * width`).
+    pub trails: Option<Vec<u16>>
+}
+
+@deterministic
+@inline
+priv fn div_euclid_i32(a: i32, b: i32) -> i32 {
+    let q = a / b
+    let r = a % b
+    if r < 0i32 { q - 1i32 } else { q }
+}
+
+@deterministic
+@inline
+priv fn rem_euclid_i32(a: i32, b: i32) -> i32 {
+    let r = a % b
+    if r < 0i32 { r + b } else { r }
+}
+
+/// The same lattice noise as the simulation and exporter.
+@deterministic
+pub fn cell_patch_noise(x: i64, z: i64, period: i64, seed: u32) -> f32 {
+    world.window_tile_noise(x, z, period, seed)
+}
+
+/// Palette slot of a cell offset `(dx, dz)` including the outer ring for normals (`tiles.rs::slot`).
+@deterministic
+@inline
+pub fn cell_patch_slot(span: u32, dx: i32, dz: i32) -> u64 {
+    let r = span.to_i32() / 2i32 + 1i32
+    let w = span.to_i32() + 2i32
+    ((clamp_i32(dz, -r, r) + r) * w + clamp_i32(dx, -r, r) + r).to_u64()
+}
+
+/// Canonical owner and first incident owner (`tiles.rs::address`).
+/// Interior samples have one owner (`k == k0`); shared borders have 2 or 4.
+@deterministic
+@inline
+pub fn cell_patch_address(i: i32, n: i32) -> (i32, i32) {
+    let h = i + n / 2i32
+    let k = div_euclid_i32(h, n)
+    let first = if rem_euclid_i32(h, n) == 0i32 { k - 1i32 } else { k }
+    (k, first)
+}
+
+/// Adds globally addressed relief & ridges and quantizes to signed centimetres (`tiles.rs::Tiles::finish`).
+@deterministic
+pub fn cell_patch_finish(cfg: CellTilesConfig, h0: f32, gx: i64, gz: i64) -> i16 {
+    world.window_tile_finish(world.WindowTilesConfig {
+        segments: cfg.segments, seed: cfg.seed, relief: cfg.relief, max_seam: cfg.max_seam, ridges: cfg.ridges
+    }, h0, gx, gz)
+}
+
+/// Global 64-bit integer lattice coordinates for local offset `(i, j)` (`Patch::global`).
+@deterministic
+@inline
+pub fn CellTerrainPatch.global(patch: CellTerrainPatch, i: i32, j: i32) -> [i64; 2] {
+    [
+        patch.origin[0u64].to_i64() * patch.segments.to_i64() + i.to_i64(),
+        patch.origin[2u64].to_i64() * patch.segments.to_i64() + j.to_i64(),
+    ]
+}
+
+/// Palette colors `(turf, beach)` and globally addressed micro-variation `k` at lattice offset `(i, j)`.
+/// Exact port of `levels/window/tiles.rs::Patch::colors`.
+@deterministic
+pub fn CellTerrainPatch.colors(patch: CellTerrainPatch, i: i32, j: i32) -> (u32, u32, f32) {
+    let n = patch.segments.to_i32()
+    let g = patch.global(i, j)
+    let k = 0.67f32 * cell_patch_noise(g[0u64], g[1u64], 8i64, patch.seed ^ 151u32)
+        + 0.33f32 * cell_patch_noise(g[0u64], g[1u64], 2i64, patch.seed ^ 177u32)
+    let (ox, _) = cell_patch_address(i, n)
+    let (oz, _) = cell_patch_address(j, n)
+    let pal = patch.colors[cell_patch_slot(patch.span, ox, oz)]
+    (pal[0u64], pal[1u64], k)
+}
+
+/// Deterministic render-cache fingerprint over neighbor palettes and painted trail samples (`Patch::appearance`).
+@deterministic
+pub fn CellTerrainPatch.appearance(patch: CellTerrainPatch) -> str {
+    let buf = Vec.with_capacity<u8>(patch.colors.len() * 8u64 + 8u64)
+    push_u32_le(mut buf, patch.colors.len().to_u32())
+    for i in 0u64..patch.colors.len() {
+        push_u32_le(mut buf, patch.colors[i][0u64])
+        push_u32_le(mut buf, patch.colors[i][1u64])
+    }
+    match patch.trails {
+        .Some(tr) => {
+            buf.push(1u8)
+            push_u32_le(mut buf, tr.len().to_u32())
+            for i in 0u64..tr.len() { push_u16_le(mut buf, tr[i]) }
+        }
+        .None => buf.push(0u8)
+    }
+    pe_codec.digest(buf.view_of())
+}
+
+@deterministic
+priv fn cell_sample_i16(patch: CellTerrainPatch, x: f32, z: f32) -> f32 {
+    let width = (patch.segments * patch.span).to_u64() + 3u64
+    let half_w = (width / 2u64).to_f64()
+    let max_q = (width - 1u64).to_f64()
+    let qx = pe_math.f64_clamp(x.to_f64() / patch.spacing.to_f64() + half_w, 0.0, max_q)
+    let qz = pe_math.f64_clamp(z.to_f64() / patch.spacing.to_f64() + half_w, 0.0, max_q)
+    let ix = min_u64(qx.to_u64(), width - 2u64)
+    let jz = min_u64(qz.to_u64(), width - 2u64)
+    let u = (qx - ix.to_f64()).to_f32()
+    let v = (qz - jz.to_f64()).to_f32()
+    let a = jz * width + ix
+    world.window_triangle(
+        u, v,
+        patch.cm[a].to_f32(),
+        patch.cm[a + 1u64].to_f32(),
+        patch.cm[a + width].to_f32(),
+        patch.cm[a + width + 1u64].to_f32(),
+    )
+}
+
+/// Exact triangle-sampled height in metres matching `levels/window/tiles.rs::Patch::height`.
+@deterministic
+pub fn CellTerrainPatch.height(patch: CellTerrainPatch, x: f32, z: f32) -> f32 {
+    let h = cell_sample_i16(patch, x, z) * 0.01f32
+    if patch.lift == 0.0f32 { h } else { h + patch.lift }
+}
+
+/// World-space point `(x, height(x, z), z)` on the cell patch.
+@deterministic
+pub fn CellTerrainPatch.position(patch: CellTerrainPatch, x: f32, z: f32) -> pe_math.Vec3 {
+    pe_math.Vec3.new(x, patch.height(x, z), z)
+}
+
+/// Finite-difference surface normal matching `world::Terrain::normal` (`h = 0.25`).
+@deterministic
+pub fn CellTerrainPatch.normal(patch: CellTerrainPatch, x: f32, z: f32) -> pe_math.Vec3 {
+    let h = 0.25f32
+    pe_math.Vec3.new(
+        patch.height(x - h, z) - patch.height(x + h, z),
+        h * 2.0f32,
+        patch.height(x, z - h) - patch.height(x, z + h),
+    ).normalize()
+}
+
+/// Exact triangle-sampled road distance in half-widths matching `levels/window/tiles.rs::Patch::road`.
+@deterministic
+pub fn CellTerrainPatch.road(patch: CellTerrainPatch, x: f32, z: f32) -> f32 {
+    let .Some(tr) = patch.trails else { return 255.0f32 }
+    let width = (patch.segments * patch.span).to_u64() + 3u64
+    let half_w = (width / 2u64).to_f64()
+    let max_q = (width - 1u64).to_f64()
+    let qx = pe_math.f64_clamp(x.to_f64() / patch.spacing.to_f64() + half_w, 0.0, max_q)
+    let qz = pe_math.f64_clamp(z.to_f64() / patch.spacing.to_f64() + half_w, 0.0, max_q)
+    let ix = min_u64(qx.to_u64(), width - 2u64)
+    let jz = min_u64(qz.to_u64(), width - 2u64)
+    let u = (qx - ix.to_f64()).to_f32()
+    let v = (qz - jz.to_f64()).to_f32()
+    let a = jz * width + ix
+    world.window_triangle(
+        u, v,
+        tr[a].to_f32(),
+        tr[a + 1u64].to_f32(),
+        tr[a + width].to_f32(),
+        tr[a + width + 1u64].to_f32(),
+    ) / 256.0f32
+}
+
+/// Converts a `CellTerrainPatch` into a `world.HeightField` for physics/collision handoff.
+@deterministic
+pub fn CellTerrainPatch.to_height_field(patch: CellTerrainPatch) -> world.HeightField {
+    let width = (patch.segments * patch.span).to_u64() + 3u64
+    let mid = (width / 2u64).to_i32()
+    let cm = Vec.with_capacity<i16>(patch.cm.len())
+    cm.append_copy(patch.cm)
+    world.HeightField {
+        columns: width
+        rows: width
+        spacing: patch.spacing
+        origin: [-(mid.to_f32()) * patch.spacing, -(mid.to_f32()) * patch.spacing]
+        cm: move cm
+    }
+}
+
+/// Builds a `span x span` live cell terrain patch around `origin` from authored cell terrains.
+/// Exact 1:1 port of `crates/world/src/levels/window/tiles.rs::Tiles::patch`, including
+/// seam validation (`max_seam`), shared border averaging, global relief/ridge synthesis,
+/// and origin-invariant summation near `i32` limits.
+@deterministic
+pub fn cell_patch_build(
+    cfg: CellTilesConfig,
+    base: world.Terrain,
+    size: u32,
+    origin: [i32; 3],
+    span: u32,
+    id: str,
+    entries: [CellTerrainEntry],
+) -> Result<CellTerrainPatch, ArtError> {
+    let _ = cfg.validate(size)?
+    let n = cfg.segments.to_i32()
+    let width = span.to_i32() * n + 3i32
+    let mid = width / 2i32
+    let reach = span.to_i32() / 2i32 + 1i32
+    let step = size.to_f32() / n.to_f32()
+    let owners = pe_codec.SortedMap.new<[i32; 2]>()
+    let ring = (span + 2u32).to_u64()
+    let colors = Vec.filled<[u32; 2]>(ring * ring, [base.turf, base.beach])
+    let source_idx = Vec.filled<i64>(ring * ring, -1i64)
+    let paint = false
+
+    let dz = -reach
+    while dz <= reach {
+        let dx = -reach
+        while dx <= reach {
+            let cx64 = origin[0u64].to_i64() + dx.to_i64()
+            let cz64 = origin[2u64].to_i64() + dz.to_i64()
+            if cx64 >= -2147483648i64 && cx64 <= 2147483647i64 && cz64 >= -2147483648i64 && cz64 <= 2147483647i64 {
+                let cx = cx64.to_i32()
+                let cy = origin[1u64]
+                let cz = cz64.to_i32()
+                let found: i64 = -1i64
+                for ei in 0u64..entries.len() {
+                    let eo = entries[ei].origin
+                    if eo[0u64] == cx && eo[1u64] == cy && eo[2u64] == cz {
+                        found = ei.to_i64()
+                        break
+                    }
+                }
+                if found >= 0i64 {
+                    let sl = cell_patch_slot(span, dx, dz)
+                    let ent = entries[found.to_u64()]
+                    if ent.terrain.form == .Valley || ent.terrain.form == .Void {
+                        return .Err(.InvalidData("${ent.name}: cells.terrain requires flat, hills or island ground"))
+                    }
+                    source_idx[sl] = found
+                    colors[sl] = [ent.terrain.turf, ent.terrain.beach]
+                    if !ent.terrain.paths.is_empty() { paint = true }
+                    if abs_i32(dx) < reach && abs_i32(dz) < reach {
+                        let _ = owners.insert(ent.name.clone(), [dx, dz])
+                    }
+                }
+            }
+            dx += 1i32
+        }
+        dz += 1i32
+    }
+
+    let sample_count = (width * width).to_u64()
+    let cm = Vec.with_capacity<i16>(sample_count)
+    let paths_vec = Vec.new<u16>()
+    if paint { paths_vec.reserve(sample_count) }
+    let shared_samples: u32 = 0u32
+    let max_gap: f32 = 0.0f32
+
+    let j = -mid
+    while j <= mid {
+        let (z_hi, z_lo) = cell_patch_address(j, n)
+        let i = -mid
+        while i <= mid {
+            let (x_hi, x_lo) = cell_patch_address(i, n)
+            let sum: f32 = 0.0f32
+            let count: u32 = 0u32
+            let lo_h: f32 = std.f32.MAX
+            let hi_h: f32 = -std.f32.MAX
+            let lo_idx: u64 = 0u64
+            let hi_idx: u64 = 0u64
+            let trail: f32 = 255.0f32
+
+            let odz = z_lo
+            while odz <= z_hi {
+                let odx = x_lo
+                while odx <= x_hi {
+                    let sl = cell_patch_slot(span, odx, odz)
+                    let si = source_idx[sl]
+                    if si >= 0i64 {
+                        let ui = si.to_u64()
+                        let px = (i - odx * n).to_f32() * step
+                        let pz = (j - odz * n).to_f32() * step
+                        let h = entries[ui].terrain.height(px, pz)
+                        if h < lo_h { lo_h = h; lo_idx = ui }
+                        if h > hi_h { hi_h = h; hi_idx = ui }
+                        sum += h
+                        count += 1u32
+                        if !entries[ui].terrain.paths.is_empty() {
+                            trail = pe_math.f32_min(trail, entries[ui].terrain.road(px, pz))
+                        }
+                    }
+                    odx += 1i32
+                }
+                odz += 1i32
+            }
+
+            if count > 1u32 {
+                let gap = hi_h - lo_h
+                if gap > cfg.max_seam {
+                    return .Err(.InvalidData("terrain seam ${entries[lo_idx].name} <-> ${entries[hi_idx].name} at ${id} differs by ${gap} m (maxSeam ${cfg.max_seam})"))
+                }
+                max_gap = pe_math.f32_max(max_gap, gap)
+                shared_samples += 1u32
+            }
+            let h = if count == 0u32 { base.elevation } else { sum / count.to_f32() }
+            let gx = origin[0u64].to_i64() * cfg.segments.to_i64() + i.to_i64()
+            let gz = origin[2u64].to_i64() * cfg.segments.to_i64() + j.to_i64()
+            cm.push(cell_patch_finish(cfg, h, gx, gz))
+            if paint {
+                paths_vec.push(std.f32.round(pe_math.f32_clamp(trail * 256.0f32, 0.0f32, 65535.0f32)).to_u16())
+            }
+            i += 1i32
+        }
+        j += 1i32
+    }
+
+    let trails: Option<Vec<u16>> = if paint { .Some(move paths_vec) } else { .None }
+    .Ok(CellTerrainPatch {
+        origin
+        size
+        segments: cfg.segments
+        seed: cfg.seed
+        spacing: step
+        samples: sample_count.to_u32()
+        shared_samples
+        max_gap
+        owners: move owners
+        span
+        lift: 0.0f32
+        cm: move cm
+        colors: move colors
+        trails: move trails
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Live Cell Ground Mesh Generation (`crates/art/src/landscape/cells.rs`)
+// ---------------------------------------------------------------------------
+
+/// Exact 1:1 port of `crates/art/src/landscape/cells.rs::ground` with pluggable `LandscapeWater`.
+/// Produces identical vertices, normals, colors, UVs, and clusters for both Standard and Compact
+/// quality paths, matching physics ground triangles (`(0,0)-(1,1)` diagonal) bit-for-bit.
+@deterministic
+pub fn cell_ground_with_water<W: LandscapeWater>(
+    t: world.Terrain,
+    patch: CellTerrainPatch,
+    water: W,
+) -> Geometry {
+    let geometry = Geometry.new()
+    let half = (patch.segments.to_i32() * patch.span.to_i32()) / 2i32
+    let edge = min_u32(patch.segments, 16u32)
+    let edge_i = edge.to_i32()
+    let row = -half
+    while row < half {
+        let col = -half
+        while col < half {
+            let mesh = Mesh.new()
+            mesh.tag = 1000u32
+            for j in 0u32..(edge + 1u32) {
+                for i in 0u32..(edge + 1u32) {
+                    let x = col + i.to_i32()
+                    let z = row + j.to_i32()
+                    let px = x.to_f32() * patch.spacing
+                    let pz = z.to_f32() * patch.spacing
+                    let point = patch.position(px, pz)
+                    let (turf, beach, k) = patch.colors(x, z)
+                    let sand = LandscapeWater.sand_fraction(water, t, px, pz, point.y, k)
+                    let color = shade(tint(turf, beach, sand), 0.77f32 + 0.49f32 * k)
+                    let pshare = pe_math.f32_min(patch.road(px, pz) / 4.0f32, 1.0f32)
+                    let uv = pe_math.Vec2.new(pshare, sand)
+                    let a = mesh.vert(point, patch.normal(px, pz), surface_mat(color, MAT_GROUND), uv)
+                    if i > 0u32 && j > 0u32 {
+                        mesh.face(a - edge - 2u32, a - 1u32, a, a - edge - 1u32)
+                    }
+                }
+            }
+            geometry.add(mesh, 1000u32, 0u32, SCENE_FIXED | SCENE_CAST, 0u32)
+            col += edge_i
+        }
+        row += edge_i
+    }
+    geometry
+}
+
+/// Exact 1:1 port of `crates/art/src/landscape/cells.rs::ground` using `TerrainWater { water_y }`.
+@deterministic
+pub fn cell_ground(t: world.Terrain, patch: CellTerrainPatch, water_y: f32) -> Geometry {
+    cell_ground_with_water(t, patch, TerrainWater { water_y })
+}
+
+/// Valley ground dispatcher supporting an optional live `CellTerrainPatch` (matching
+/// `landscape.rs::valley_instanced` line 297 `if let Some(patch) = &t.cell_patch { return cells::ground(...) }`).
+@deterministic
+pub fn landscape_valley_or_cells(
+    project: world.Project,
+    compact: bool,
+    mut models: Vec<Prototype>,
+    cell_patch: Option<CellTerrainPatch>,
+) -> Geometry {
+    landscape_at_water(project, compact, mut models, cell_patch, TerrainWater { water_y: project.game.environment.water_y })
+}
+
+@deterministic
+fn landscape_at_water<W: LandscapeWater>(
+    project: world.Project, compact: bool, mut models: Vec<Prototype>,
+    cell_patch: Option<CellTerrainPatch>, water: W,
+) -> Geometry {
+    let t = project.game.terrain_or_default()
+    if t.form == .Void { return Geometry.new() }
+    if cell_patch is .Some(patch) { return cell_ground_with_water(t, patch, water) }
+    landscape_valley_with_water(project, compact, mut models, water, [])
+}

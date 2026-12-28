@@ -25,6 +25,35 @@ priv fn state_text(tick: str, cut: str, y: str, speed: str, seconds: str) -> str
     "{\"tick\":${tick},\"limit\":600,\"seed\":1,\"player\":0,\"result\":null,\"play\":{\"state\":{\"n\":0},\"ui\":{},\"camera\":${lens_text(cut)},\"previousCamera\":${lens_text("true")},\"controls\":{},\"physics\":{\"config\":${CONFIG},\"bodies\":{\"crate\":${body_text(CRATE, y, speed)},\"floor\":${body_text(FLOOR, "0.5", "0.0")}},\"events\":[]},\"poses\":{\"crate\":${pose_text(y, seconds)},\"floor\":${pose_text("0.5", seconds)}},\"previous\":{\"crate\":${pose_text("4.0", "0.0")},\"floor\":${pose_text("0.5", "0.0")}},\"hits\":{}},\"orders\":0}"
 }
 
+/// A game may legitimately name its own fields state and sdk. Only a typed
+/// script host receives an envelope, and hosted and direct guests must
+/// produce identical bytes even after replying to a plugin.
+test "the compiled checkpoint projection is explicit and preserves guest bytes" {
+    let level = Arcade.bare(Physics.default(), Terrain.default(), -10.0f32, SdkStore.new("yard"))
+    let state = SimState.new(move level, 1u32, 600u32, 0u8)
+    let plugins = pe_plugin.PluginStateStore.new()
+    let root = r#"{"z":[3.0,1.25],"a":"a \"quoted\" state"}"#
+    let checkpoint = "{\"state\":${root},\"sdk\":{\"timers\":[2]}}"
+    let legacy = state.snapshot_json(checkpoint,plugins)
+    assert legacy.contains("\"state\":${checkpoint},\"ui\":")
+    assert !legacy.contains("compiled_save")
+    let start = state.snapshot_json(checkpoint,plugins,true)
+    assert start==state.snapshot_json(root,plugins)
+    assert !start.contains("compiled_save")
+    state.tick = 1u32
+    state.play.plugin_answers.push(PluginAnswer { owner:"world", key:"answer", value_json:"42" })
+    let direct = state.snapshot_json(checkpoint,plugins,true)
+    let digest = state.digest(checkpoint,plugins,true)
+    state.play.plugin_answers.push(PluginAnswer {
+        owner:"__pe_world_plugin__"
+        key:"compiled_save"
+        value_json:std.json.encode(checkpoint)
+    })
+    assert direct==state.snapshot_json(root,plugins)
+    assert digest==state.digest(root,plugins)
+    assert direct.contains("\"state\":${root},\"ui\":")
+}
+
 /// The first game, built by hand, so that this test does not depend on the reader of projects.
 priv fn first_game() -> Project {
     let sc = SceneData.new("main")

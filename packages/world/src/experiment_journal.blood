@@ -1,0 +1,50 @@
+namespace world
+
+pub fn Run.intervention_journal<M, P>(r: Run<M, P>) -> str {
+    let out = JsonBuf.with_capacity(r.interventions.len() * 128u64 + 2u64)
+    out.push_byte(91u8)
+    for i in 0u64..r.interventions.len() {
+        if i != 0u64 { out.push_byte(44u8) }
+        out.push_raw(r.interventions[i].text())
+    }
+    out.push_byte(93u8)
+    out.into_str()
+}
+
+/// Only the trusted native editor journal installs these entries. Their
+/// before/after digests are validated again at their actual replay boundaries.
+pub fn Run.trust_interventions<M, P>(mut r: Run<M, P>, rows: std.json.Value) -> Result<(), str> {
+    if r.state.tick != 0u32 || !r.interventions.is_empty() { return .Err("invalid intervention journal") }
+    let .List { items } = rows else { return .Err("invalid intervention journal") }
+    let edits = Vec.with_capacity<Intervention>(items.len())
+    let prior = 0u32
+    for i in 0u64..items.len() {
+        let v = items[i]
+        let .Object { keys, .. } = v else { return .Err("invalid intervention journal") }
+        if keys.len() != 4u64 { return .Err("invalid intervention journal") }
+        let .Some(t) = v.get_view("tick") else { return .Err("missing intervention tick") }
+        let n = t.as_u64() ?? 4294967296u64
+        if n < prior.to_u64() || n > r.state.limit.to_u64() { return .Err("invalid intervention journal") }
+        let .Some(.Str { value: before }) = v.get_view("before") else { return .Err("missing intervention pre-state") }
+        let .Some(.Str { value: after }) = v.get_view("after") else { return .Err("missing intervention post-state") }
+        let .Some(changes) = v.get_view("changes") else { return .Err("missing intervention changes") }
+        prior = n.to_u32()
+        edits.push(Intervention { tick: prior, before: before.clone(), after: after.clone(), changes: changes.encode() })
+    }
+    r.interventions = move edits
+    r.applied_interventions = 0u64
+    .Ok(())
+}
+
+fn Run.seek_interventions<M, P>(mut r: Run<M, P>, checkpoint: Option<u32>) {
+    r.applied_interventions = 0u64
+    if checkpoint is .Some(tick) {
+        while r.applied_interventions < r.interventions.len() && r.interventions[r.applied_interventions].tick <= tick {
+            r.applied_interventions += 1u64
+        }
+    }
+}
+
+pub fn Run.truncate_interventions<M, P>(mut r: Run<M, P>) {
+    r.interventions.truncate(r.applied_interventions)
+}

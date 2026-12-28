@@ -313,6 +313,9 @@ fn vis_raster_payload(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocatio
 
 @compute @workgroup_size(8, 8)
 fn vis_unpack(@builtin(global_invocation_id) id: vec3u) {
+    // A browser can dispatch the screen directly. The payload pass also
+    // suppresses the resolve draw when there are no software clusters.
+    if sw_queue.count == 0u { return; }
     let dim_u = textureDimensions(vis_gbuf0);
     if id.x >= dim_u.x || id.y >= dim_u.y { return; }
     let pixel = vec2i(id.xy);

@@ -15,6 +15,8 @@ pub enum Origin {
     Tone { wave: Wave }
     /// A recording, by its place in the mixer's list.
     Recorded { clip: u64 }
+    /// A cooked IMA-ADPCM stream, by its place in `Mixer.adpcm_streams`.
+    Streamed { stream: u64 }
 }
 
 /// Rises in a line to its peak and then decays.
@@ -49,6 +51,7 @@ pub struct Source {
     pub noise_at: u64
     phase: f32
     filter: pe_audio.Biquad
+    playhead: Option<StreamPlayhead>
     done: bool
 }
 
@@ -56,8 +59,15 @@ pub fn Source.new(origin: Origin, start: u64) -> Source {
     Source {
         origin, start, stop: .None, position: 0.0f64, pitch: 1.0f64, looping: false
         hz: [440.0f32, 440.0f32], sweep: 0.0f64, q: 1.0f32, envelope: .None, level: 1.0f32, wobble: .None, pan: 0.0f32
-        follows: false, noise_at: 0u64, phase: 0.0f32, filter: silent_filter(), done: false
+        follows: false, noise_at: 0u64, phase: 0.0f32, filter: silent_filter(), playhead: .None, done: false
     }
+}
+
+/// Creates a zero-allocation streaming source for a cooked IMA-ADPCM stream.
+pub fn Source.of_stream(stream_id: u64, info: StreamInfo, start: u64) -> Source {
+    let s = Source.new(Origin.Streamed { stream: stream_id }, start)
+    s.playhead = .Some(StreamPlayhead.new(stream_id, info))
+    s
 }
 
 /// The source for one layer of a cue that begins at `time`. `salt` lets two noises differ.
@@ -147,10 +157,12 @@ priv fn wave_at(wave: Wave, phase: f32) -> f32 {
 }
 
 /// Skips what a source missed by coming late. One that belongs to no place in time starts whole.
-fn Source.catch_up(mut s: Source, late: u64, now: u64, clips: [Clip], rate: f64) {
+fn Source.catch_up(mut s: Source, late: u64, now: u64, clips: [Clip], adpcm: [StreamInfo], rate: f64) {
     if s.follows {
         if s.origin is .Recorded { clip } && now > s.start {
             s.position += (now - s.start).to_f64() / rate * s.pitch * clips[clip].rate
+        } else if s.origin is .Streamed { stream } && now > s.start && stream < adpcm.len() {
+            s.position += (now - s.start).to_f64() / rate * s.pitch * adpcm[stream].rate
         }
         return
     }
@@ -166,7 +178,7 @@ priv fn Clip.between(c: Clip, j: u64, k: u64, t: f32, channel: u64) -> f32 {
 }
 
 /// Adds the part of a source from frame `start` on to two lists.
-fn Source.play(mut s: Source, clips: [Clip], noise: [f32], rate: f64, start: u64, mut left: [f32], mut right: [f32]) {
+fn Source.play(mut s: Source, clips: [Clip], adpcm: [StreamInfo], noise: [f32], rate: f64, start: u64, mut left: [f32], mut right: [f32]) {
     let count = left.len()
     if s.done || s.start >= start + count { return }
     let slides = s.sweep > 0.0f64 && s.hz[0u64] != s.hz[1u64]
@@ -196,6 +208,34 @@ fn Source.play(mut s: Source, clips: [Clip], noise: [f32], rate: f64, start: u64
                 l = clips[clip].between(j, k, t, 0u64)
                 r = if clips[clip].channels == 1u64 { l } else { clips[clip].between(j, k, t, 1u64) }
                 s.position += s.pitch * clips[clip].rate / rate
+            }
+            .Streamed { stream } => {
+                if stream >= adpcm.len() {
+                    s.done = true
+                    return
+                }
+                let info = adpcm[stream]
+                let frames = info.frames
+                if s.position >= frames.to_f64() {
+                    if !s.looping || frames == 0u64 {
+                        s.done = true
+                        return
+                    }
+                    while s.position >= frames.to_f64() { s.position -= frames.to_f64() }
+                }
+                let j = s.position.to_u64()
+                let t = (s.position - j.to_f64()).to_f32()
+                let k = if j + 1u64 < frames { j + 1u64 } else if s.looping { 0u64 } else { j }
+                let head_opt = std.mem.replace(mut s.playhead, .None)
+                if head_opt is .Some(head) {
+                    let h = move head
+                    let a = h.at(info, j)
+                    let b = h.at(info, k)
+                    l = a[0u64] + t * (b[0u64] - a[0u64])
+                    r = a[1u64] + t * (b[1u64] - a[1u64])
+                    s.playhead = .Some(move h)
+                }
+                s.position += s.pitch * info.rate / rate
             }
             .Tone { wave } => {
                 let hz = s.hz[0u64]
@@ -237,14 +277,14 @@ fn Source.play(mut s: Source, clips: [Clip], noise: [f32], rate: f64, start: u64
 
 /// Adds the part of a voice from frame `start` on to the two lists of its bus. The other two lists are
 /// for its own use.
-fn Voice.play(mut v: Voice, clips: [Clip], noise: [f32], rate: f64, start: u64, mut own_left: [f32], mut own_right: [f32], mut left: [f32], mut right: [f32]) {
+fn Voice.play(mut v: Voice, clips: [Clip], adpcm: [StreamInfo], noise: [f32], rate: f64, start: u64, mut own_left: [f32], mut own_right: [f32], mut left: [f32], mut right: [f32]) {
     let count = left.len()
     for i in 0u64..count {
         own_left[i] = 0.0f32
         own_right[i] = 0.0f32
     }
     for k in 0u64..v.sources.len() {
-        v.sources[k].play(clips, noise, rate, start, mut own_left, mut own_right)
+        v.sources[k].play(clips, adpcm, noise, rate, start, mut own_left, mut own_right)
     }
     // Its own order stays the same, since sums of samples depend on it.
     let kept = 0u64

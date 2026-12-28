@@ -6,14 +6,30 @@
 /// each tick. They ask through `others`: `PluginServices.has_profile` and `travel`.
 namespace world
 
+/// Navigation always uses still heights. Neither tick phase nor the wave
+/// under the origin may decide whether an unrelated column is flooded.
+pub struct WalkWater<O> {
+    pub services: view O
+    pub water_y: f32
+    pub supplied: bool
+}
+
+impl<O: PluginServices> pe_walk.WaterColumns for WalkWater<O> {
+    fn custom(w: WalkWater<O>) -> bool { w.supplied }
+    fn column(w: WalkWater<O>, x: f32, z: f32) -> Option<f32> {
+        if w.supplied { PluginServices.water_rest_height<O>(w.services, x, z) } else { .Some(w.water_y) }
+    }
+}
+
 struct WalkLevel {
     mesh: pe_walk.NavMesh
     terrain: Terrain
-    water: pe_walk.NavWaterSource
+    water_y: f32
 }
 
 pub struct WalkGround {
     level: Option<WalkLevel>
+    tiles: Option<WalkTiles> = .None
 }
 
 /// Where somebody wants to go. `actor` names a body that is an upright capsule.
@@ -58,25 +74,21 @@ pub fn WalkGround.mesh(w: WalkGround) -> Option<view pe_walk.NavMesh> {
 
 pub fn WalkGround.duplicate(w: WalkGround) -> WalkGround {
     let .Some(l) = w.level else { return WalkGround.none() }
-    WalkGround { level: .Some(WalkLevel { mesh: l.mesh.clone_mesh(), terrain: l.terrain.clone_terrain(), water: l.water }) }
+    WalkGround { tiles: w.tiles.clone(), level: .Some(WalkLevel { mesh: l.mesh.clone_mesh(), terrain: l.terrain.clone_terrain(), water_y: l.water_y }) }
 }
 
 /// Makes the mesh of a level that opens. `physics` holds the bodies as they stand at the start.
-fn WalkGround.of_level(project: Project, terrain: Terrain, water_y: f32, physics: Physics, plugin_water: bool) -> Result<WalkGround, str> {
+pub fn WalkGround.of_level<O: PluginServices>(project: Project, terrain: Terrain, water_y: f32, physics: Physics, plugins: O) -> Result<WalkGround, str> {
     let .Some(play) = project.game.play else { return .Ok(WalkGround.none()) }
     let .Some(text) = play.navigation_json else { return .Ok(WalkGround.none()) }
-    if plugin_water { return .Err("game.play.navigation: this version finds no ways in the water of a plugin yet") }
-    if terrain.water is .River { return .Err("game.play.navigation: this version finds no ways beside a river yet") }
     let settings = std.json.Value.parse(text) catch { _ => return .Err("game.play.navigation: is no JSON") }
     let config = match try pe_walk.WalkConfig.from_json_value(settings) {
         .Ok(read) => move read
         .Err(e) => return .Err("game.play.navigation: ${e.message}")
     }
-    match try pe_walk.NavMesh.bake(config, terrain, water_y, physics) {
-        .Ok(mesh) => {
-            let water = pe_walk.NavWaterSource.from_terrain(terrain, water_y)
-            .Ok(WalkGround { level: .Some(WalkLevel { mesh: move mesh, terrain: terrain.clone_terrain(), water }) })
-        }
+    let field: WalkWater<O> = WalkWater { services: plugins, water_y, supplied: PluginServices.has_water(plugins) }
+    match try pe_walk.NavMesh.bake_with_water(config, terrain, water_y, physics, field) {
+        .Ok(mesh) => .Ok(WalkGround { level: .Some(WalkLevel { mesh: move mesh, terrain: terrain.clone_terrain(), water_y }) })
         .Err(e) => .Err("game.play.navigation: ${e.message}")
     }
 }
@@ -86,6 +98,12 @@ fn WalkGround.of_level(project: Project, terrain: Terrain, water_y: f32, physics
 /// way, and then it walks straight. Whoever had a goal in the tick before and has none now is forgotten.
 pub fn WalkGround.travel(
     w: WalkGround, mut walkers: Walkers, physics: Physics, tick: u32, goals: [WalkGoal],
+) -> Vec<Option<[f32; 3]>> {
+    w.travel_with(mut walkers, physics, tick, goals, NoPlugins {})
+}
+
+pub fn WalkGround.travel_with<O: PluginServices>(
+    w: WalkGround, mut walkers: Walkers, physics: Physics, tick: u32, goals: [WalkGoal], services: O,
 ) -> Vec<Option<[f32; 3]>> {
     let out = Vec.filled<Option<[f32; 3]>>(goals.len(), .None)
     let .Some(level) = w.level else { return out }
@@ -100,8 +118,9 @@ pub fn WalkGround.travel(
         goal.priority = g.priority
         let _ = wanted.insert(g.actor.clone(), move goal)
     }
+    let field: WalkWater<O> = WalkWater { services, water_y: level.water_y, supplied: PluginServices.has_water(services) }
     let went = try walkers.agents.travel(
-        level.mesh, level.terrain, physics, tick, wanted, pe_walk.LevelFrame.empty(), level.water,
+        level.mesh, level.terrain, physics, tick, wanted, pe_walk.LevelFrame.empty(), field,
     )
     if went is .Ok(moves) {
         for i in 0u64..goals.len() {

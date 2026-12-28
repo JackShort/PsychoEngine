@@ -492,17 +492,19 @@ test "author_plugin_commands_grants_views_guides_and_film_light" {
     pe_plugin.AuthorPlugin.register_schemas(ap, mut schemas)?
     assert schemas.len() == 1u64
 
-    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "rev-fs-1")
-    assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, OP_FLUID_BUILD, "{\"id\":\"camp\",\"recipe\":\"campfire\"}")).is_err()
+    let host = TestAuthorHost.new()
+    assert host.run(pe_plugin.GrantSet.empty().with(.Read), OP_FLUID_BUILD, "{\"id\":\"camp\",\"source\":\"source(\\\"s\\\", sphere(0.2), { smoke: 1 })\"}").is_err()
 
-    ctx.grants = pe_plugin.GrantSet.all()
-    let built = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, OP_FLUID_BUILD, "{\"id\":\"camp\",\"recipe\":\"campfire\",\"quality\":\"draft\"}")?
-    assert built.contains("\"digest\"")
-    let insp = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, OP_FLUID_INSPECT, "{\"id\":\"camp\",\"what\":\"pictures\"}")?
-    assert insp.contains("\"shots\":12")
-    let baked = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, OP_FLUID_BAKE, "{\"id\":\"camp\",\"as\":\"camp-film\"}")?
-    assert baked.contains("\"graphicsBytes\"")
-    let exp_out = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, OP_FLUID_EXPORT, "{\"asset\":\"camp-film\",\"path\":\"dist/camp.png\"}")?
+    let fast_src = "fluid({ cell: 0.08, seconds: 0.5, fps: 12 })\\nsource(\\\"fire\\\", sphere(0.25).at(0, 0.25, 0), { fuel: 1, heat: 1200, smoke: 0.5 })"
+    let .Ok(built) = host.run(pe_plugin.GrantSet.all(), OP_FLUID_BUILD, "{\"id\":\"camp\",\"source\":\"${fast_src}\",\"quality\":\"draft\",\"moments\":[0.25,0.5]}") else { assert false; return }
+    assert built.contains("\"digest\"") && built.contains("\"bricks\"")
+    assert host.records.contains("documents/camp.json")
+    let .Ok(insp) = host.run(pe_plugin.GrantSet.all(), OP_FLUID_INSPECT, "{\"id\":\"camp\",\"what\":\"pictures\",\"moments\":[0.5],\"views\":[\"front\"]}") else { assert false; return }
+    assert insp.contains("\"shots\":1")
+    let .Ok(baked) = host.run(pe_plugin.GrantSet.all(), OP_FLUID_BAKE, "{\"id\":\"camp\",\"as\":\"camp-film\",\"frames\":4,\"size\":512,\"view\":\"front\"}") else { assert false; return }
+    assert baked.contains("\"graphicsBytes\"") && baked.contains("\"bytes\"")
+    assert host.records.contains("assets/camp-film.asset.json")
+    let .Ok(exp_out) = host.run(pe_plugin.GrantSet.all(), OP_FLUID_EXPORT, "{\"asset\":\"camp-film\",\"path\":\"dist/camp.png\"}") else { assert false; return }
     assert exp_out.contains("dist/camp.png") && exp_out.contains("dist/camp.json")
 }
 
@@ -761,10 +763,880 @@ test "origin_main_2932a9d15_3f4e49c25_a2aedf996_broken_off_retry_background_and_
     assert effective_wait_ms(a_fg) == 1234u64
     assert inspect_page_bind_key("dig1", a_bg) == inspect_page_bind_key("dig1", a_fg)
 
-    let ap = FluidStudioAuthorPlugin {}
-    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev-bg")
-    let built_bg = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, OP_FLUID_BUILD, "{\"id\":\"camp\",\"recipe\":\"campfire\",\"quality\":\"draft\",\"background\":true}")?
+    let host = TestAuthorHost.new()
+    let bg_src = "fluid({ cell: 0.1, seconds: 0.4, fps: 10 })\\nsource(\\\"s\\\", sphere(0.25), { smoke: 1, heat: 200 })"
+    let .Ok(built_bg) = host.run(pe_plugin.GrantSet.all(), OP_FLUID_BUILD, "{\"id\":\"camp\",\"source\":\"${bg_src}\",\"quality\":\"draft\",\"background\":true,\"moments\":[0.2]}") else { assert false; return }
     assert built_bg.contains("\"waitMs\":0") && built_bg.contains("\"state\":\"running\"")
-    let _ = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, OP_FLUID_BAKE, "{\"id\":\"camp\",\"as\":\"camp-film\"}")?
-    assert ctx.plugin_configs.get_cloned("film.camp-film.phase") == .Some(BAKE_PHASE_PACKING)
+    let .Ok(_) = host.run(pe_plugin.GrantSet.all(), OP_FLUID_BAKE, "{\"id\":\"camp\",\"as\":\"camp-film\",\"frames\":4,\"size\":512,\"view\":\"front\"}") else { assert false; return }
+    assert host.plugin_configs.get_cloned("film.camp-film.phase") == .Some(BAKE_PHASE_PACKING)
+}
+
+// ============================================================================
+// In-Memory AuthorCtx Host Harness (exact Ask/Answer loop of pe-plugin)
+// ============================================================================
+
+priv struct TestCachedRun {
+    sim_key: str
+    run: SimRun
+    volumes: Vec<(u32, Volume)>
+}
+
+priv struct TestAuthorHost {
+    records: pe_codec.SortedMap<str>
+    files: pe_codec.SortedMap<str>
+    stored: pe_codec.SortedMap<Vec<u8>>
+    plugin_configs: pe_codec.SortedMap<str>
+    last_kept: Vec<pe_plugin.KeptFile>
+    gpu_cache: Vec<TestCachedRun>
+    rev_num: u64
+}
+
+priv fn TestAuthorHost.new() -> TestAuthorHost {
+    TestAuthorHost {
+        records: pe_codec.SortedMap.new<str>()
+        files: pe_codec.SortedMap.new<str>()
+        stored: pe_codec.SortedMap.new<Vec<u8>>()
+        plugin_configs: pe_codec.SortedMap.new<str>()
+        last_kept: Vec.new<pe_plugin.KeptFile>()
+        gpu_cache: Vec.new<TestCachedRun>()
+        rev_num: 0u64
+    }
+}
+
+priv fn TestAuthorHost.answer_fluid_gpu(mut h: TestAuthorHost, env_json: str) -> pe_plugin.Answer {
+    let env = match decode_fluid_gpu_envelope(env_json) {
+        .Ok(e) => e
+        .Err(why) => return pe_plugin.Answer.Text { text: encode_fluid_gpu_error_reply("bad_envelope", why) }
+    }
+    if attach_doc_model_blobs(mut env.order.doc, env.models.view_of()) is .Err(why) {
+        return pe_plugin.Answer.Text { text: encode_fluid_gpu_error_reply("bad_model", why) }
+    }
+    let cached_idx: Option<u64> = .None
+    for i in 0u64..h.gpu_cache.len() {
+        if h.gpu_cache[i].sim_key == env.sim_key { cached_idx = .Some(i); break }
+    }
+    let res = match cached_idx {
+        .Some(ci) => execute_order(env.order, .Some(h.gpu_cache[ci].run.clone_run()), h.gpu_cache[ci].volumes.view_of())
+        .None => {
+            let empty_vols: [(u32, Volume); 0] = []
+            execute_order(env.order, .None, empty_vols)
+        }
+    }
+    match res {
+        .Ok(work) => {
+            if work.run.card.is_empty() { work.run.card = "test-cpu-reference" }
+            if work.run.backend.is_empty() { work.run.backend = "test" }
+            if work.run.tally.seconds <= 0.0 { work.run.tally.seconds = 0.001 }
+            // Update in-memory run cache (mirroring `.engine/fluid/<simKey>/gpu-run.json` + `.volume` cache)
+            let vols_copy = Vec.with_capacity<(u32, Volume)>(work.volumes.len())
+            for vi in 0u64..work.volumes.len() {
+                vols_copy.push((work.volumes[vi].0, work.volumes[vi].1.clone_vol()))
+            }
+            match cached_idx {
+                .Some(ci) => {
+                    h.gpu_cache[ci].run = work.run.clone_run()
+                    h.gpu_cache[ci].volumes = move vols_copy
+                }
+                .None => {
+                    h.gpu_cache.push(TestCachedRun {
+                        sim_key: env.sim_key.clone()
+                        run: work.run.clone_run()
+                        volumes: move vols_copy
+                    })
+                }
+            }
+            let shot_n = work.tops.len()
+            let shots = Vec.with_capacity<Option<FluidGpuShotOutput>>(shot_n)
+            for i in 0u64..shot_n {
+                if work.pictures_f16[i] is .Some(b) {
+                    shots.push(.Some(FluidGpuShotOutput {
+                        width: 0u32, height: 0u32, most: 0.0f32, is_film: true, bytes: b.clone(),
+                    }))
+                } else if work.pictures_rgba[i] is .Some(pic) {
+                    shots.push(.Some(FluidGpuShotOutput {
+                        width: pic.width, height: pic.height, most: pic.most, is_film: false, bytes: pic.rgba.clone(),
+                    }))
+                } else {
+                    shots.push(.None)
+                }
+            }
+            let reply_json = encode_fluid_gpu_reply(FluidGpuOrderReply {
+                run: move work.run
+                shots: move shots
+                tops: move work.tops
+            })
+            pe_plugin.Answer.Text { text: move reply_json }
+        }
+        .Err(reason) => pe_plugin.Answer.Text { text: encode_fluid_gpu_error_reply("simulation_failed", reason) }
+    }
+}
+
+priv fn TestAuthorHost.run(
+    mut h: TestAuthorHost,
+    grants: pe_plugin.GrantSet,
+    op: str,
+    args_json: str,
+) -> Result<str, pe_plugin.PluginError> {
+    let ap = FluidStudioAuthorPlugin {}
+    let base_rev = "rev-${h.rev_num}"
+    let ctx = pe_plugin.AuthorCtx.new(grants, base_rev)
+    for _ in 0u32..64u32 {
+        match try pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, op, args_json) {
+            .Ok(out) => {
+                let mutated = !ctx.changed.is_empty()
+                for i in 0u64..ctx.changed.len() {
+                    let ch = ctx.changed[i]
+                    match ch.text {
+                        .Some(t) => { let _ = h.records.insert(ch.path.clone(), t.clone()) }
+                        .None => { let _ = h.records.remove(ch.path) }
+                    }
+                }
+                h.last_kept.clear()
+                for i in 0u64..ctx.kept.len() {
+                    let k = ctx.kept[i]
+                    let _ = h.stored.insert(k.digest.clone(), k.bytes.clone())
+                    h.last_kept.push(pe_plugin.KeptFile { digest: k.digest.clone(), format: k.format.clone(), bytes: k.bytes.clone() })
+                }
+                for i in 0u64..ctx.plugin_configs.len() {
+                    let k = (ctx.plugin_configs.key_at(i) ?? "").to_owned()
+                    if ctx.plugin_configs.val_at_view(i) is .Some(v) {
+                        let _ = h.plugin_configs.insert(move k, v.to_owned())
+                    }
+                }
+                // Mirror `targets/pe/src/errands.blood::commit_plugin_changes` (`ctx.lean` vs `details` envelope!)
+                if !mutated && !ctx.lean {
+                    return .Ok(out.clone())
+                }
+                if mutated { h.rev_num += 1u64 }
+                let new_rev = "rev-${h.rev_num}"
+                let trimmed = out.trim()
+                if ctx.lean {
+                    let b: [u8] = trimmed
+                    let prefix = std.text.from_utf8_lossy(b[0u64..(b.len() - 1u64)])
+                    let sep = if b.len() > 2u64 { "," } else { "" }
+                    return .Ok("${prefix}${sep}\"revision\":\"${new_rev}\"}")
+                }
+                return .Ok("{\"revision\":\"${new_rev}\",\"base\":\"${base_rev}\",\"details\":${trimmed}}")
+            }
+            .Err(pe_plugin.PluginError.Waiting) => {
+                let .Some(ask) = ctx.take_open() else {
+                    return .Err(pe_plugin.refused("host_error", "waiting without ask", "{}"))
+                }
+                let ans = match ask {
+                    .Record { path } => match h.records.get_cloned(path) {
+                        .Some(t) => pe_plugin.Answer.Text { text: move t }
+                        .None => pe_plugin.Answer.Nothing
+                    }
+                    .File { path } => match h.files.get_cloned(path) {
+                        .Some(t) => pe_plugin.Answer.Text { text: move t }
+                        .None => pe_plugin.Answer.Nothing
+                    }
+                    .Stored { digest, format: _ } => match h.stored.get_cloned(digest) {
+                        .Some(b) => pe_plugin.Answer.Bytes { bytes: move b }
+                        .None => pe_plugin.Answer.Nothing
+                    }
+                    .Script { library, source, input: _ } => {
+                        if library == FLUID_GPU_HOST_LIBRARY {
+                            h.answer_fluid_gpu(source)
+                        } else {
+                            pe_plugin.Answer.Nothing
+                        }
+                    }
+                }
+                ctx.answer(move ask, move ans)
+            }
+            .Err(e) => { return .Err(move e) }
+        }
+    }
+    .Err(pe_plugin.refused("host_loop", "too many ask rounds", "{}"))
+}
+
+// ============================================================================
+// Ported `origin/main:plugins/fluid-studio/src/recipe.rs` & `guide.rs` Tests
+// ============================================================================
+
+priv fn recipe_fault(source: str) -> Fault {
+    match try run_recipe_source(source, pe_codec.SortedMap.new<std.json.Value>(), RecipeLimits.default()) {
+        .Ok(_) => { assert false; Fault.new("unexpected_ok", "expected error") }
+        .Err(f) => f
+    }
+}
+
+test "recipe_a_recipe_becomes_a_document" {
+    let text = "const p = params({ size: 0.1 })\nfluid({ cell: 0.01, seconds: 2 })\nground()\nsource(\"fire\", sphere(p.size).at(0, 0.2, 0).path([[0, [0,0,0]], [1, [1,0,0]]]), { fuel: 1 })\nwind([1, 0, 0])\nvortex({ strength: 3 })"
+    let made = run_recipe_source(text, pe_codec.SortedMap.new<std.json.Value>(), RecipeLimits.default()) catch { _ => { assert false; return } }
+    assert made.doc.cell == 0.01f32
+    assert made.doc.ground == .Some(0.0f32)
+    assert made.doc.wind[0u64] == 1.0f32 && made.doc.wind[1u64] == 0.0f32 && made.doc.wind[2u64] == 0.0f32
+    assert made.doc.sources.len() == 1u64
+    assert made.doc.sources[0u64].body.shape == Shape.Sphere { radius: 0.1f32 }
+    assert made.doc.sources[0u64].heat == 1200.0f32
+    assert made.doc.forces.len() == 1u64
+    assert made.params.contains("size")
+    let over = pe_codec.SortedMap.new<std.json.Value>()
+    let _ = over.insert("size", std.json.Value.from_f64(0.3))
+    let other = run_recipe_source(text, over, RecipeLimits.default()) catch { _ => { assert false; return } }
+    assert other.doc.sources[0u64].body.shape == Shape.Sphere { radius: 0.3f32 }
+}
+
+test "recipe_mistakes_name_their_line_and_a_way_out" {
+    let f1 = recipe_fault("ground()\n\nsource(\"a\", sphere(0.2), { smok: 1 })")
+    assert f1.code == "unknown_option" && f1.line == .Some(3u32) && f1.fix == "smoke"
+
+    let f2 = recipe_fault("source(\"a\", sphere(0.2), { smoke: -1 })")
+    assert f2.code == "bad_value" && f2.line == .Some(1u32) && f2.fix == "smoke: 0"
+
+    assert recipe_fault("ground()").code == "no_source"
+    assert recipe_fault("source(\"a\", sphere(0.2), { smoke: 1 })\nbreakup({ settle: 1 })\nrepeat({ seconds: 2 })").message.contains("settle")
+
+    let f5 = recipe_fault("fluid({ cell: 0.1 })\nsource(\"a\", sphere(0.02), { smoke: 1 })")
+    assert f5.code == "source_too_small" && f5.line == .Some(2u32)
+
+    let f6 = recipe_fault("const x = {}\nsource(\"a\", sphere(x.radius), { smoke: 1 })")
+    assert f6.code == "undefined_value" && f6.line == .Some(2u32)
+
+    let f7 = recipe_fault("fluid({})\nsorce(\"a\")")
+    assert f7.code == "recipe_failed" && f7.line == .Some(2u32)
+
+    assert recipe_fault("while (true) {}").code == "too_slow"
+
+    let bad_p = pe_codec.SortedMap.new<std.json.Value>()
+    let _ = bad_p.insert("hight", std.json.Value.from_f64(1.0))
+    match try run_recipe_source("source(\"a\", sphere(0.2), { smoke: 1 })", bad_p, RecipeLimits.default()) {
+        .Ok(_) => assert false
+        .Err(f8) => assert f8.code == "unknown_param"
+    }
+}
+
+test "recipe_detail_follows_the_cells_unless_it_has_a_size" {
+    let get_det = |more: str| -> Option<Detail> {
+        let src = "fluid({ cell: 0.125 })\nsource(\"a\", sphere(1), { smoke: 1 })\n${more}"
+        let r = run_recipe_source(src, pe_codec.SortedMap.new<std.json.Value>(), RecipeLimits.default()) catch { _ => { assert false; return .None } }
+        r.doc.detail
+    }
+    assert get_det("").is_none()
+    assert get_det("detail()") == .Some(Detail { size: 1.25f32, depth: 0.5f32, rough: 0.5f32, crisp: 0.5f32, licks: 0.5f32, cracks: 0.0f32 })
+    assert get_det("detail({ size: 0.5, depth: 1, rough: 0, licks: 1, cracks: 0.7 })") == .Some(Detail { size: 0.5f32, depth: 1.0f32, rough: 0.0f32, crisp: 0.5f32, licks: 1.0f32, cracks: 0.7f32 })
+    assert recipe_fault("source(\"a\", sphere(0.2), { smoke: 1 })\ndetail({ deep: 1 })").code == "unknown_option"
+}
+
+test "recipe_a_path_goes_through_its_keys" {
+    let path = Vec.with_capacity<Key>(3u64)
+    path.push(Key { time: 0.0f32, at: [0.0f32; 3] })
+    path.push(Key { time: 1.0f32, at: [2.0f32, 0.0f32, 0.0f32] })
+    path.push(Key { time: 2.0f32, at: [2.0f32, 2.0f32, 0.0f32] })
+    let body = Body { shape: .Sphere { radius: 1.0f32 }, at: [0.0f32, 1.0f32, 0.0f32], turn: [0.0f32; 3], path: move path }
+    let (p1, _) = body.place(1.0f32)
+    assert p1.x == 2.0f32 && p1.y == 1.0f32 && p1.z == 0.0f32
+    let (p5, v5) = body.place(5.0f32)
+    assert p5.x == 2.0f32 && p5.y == 3.0f32 && p5.z == 0.0f32 && v5.x == 0.0f32 && v5.y == 0.0f32 && v5.z == 0.0f32
+    let (pa, va) = body.place(0.5f32)
+    let (pb, _) = body.place(0.501f32)
+    let diff = pb.sub(pa).scale(1000.0f32).sub(va)
+    assert diff.length() < 0.05f32
+}
+
+test "guide_every_topic_has_a_text_and_the_first_one_names_them_all" {
+    let .Some(first) = lookup_fluid_guide("fluid") else { assert false; return }
+    for i in 0u64..GUIDE_TOPICS.len() {
+        let t = GUIDE_TOPICS[i]
+        let .Some(txt) = lookup_fluid_guide(t) else { assert false; return }
+        assert txt.len() > 300u64
+        if t != "fluid" {
+            assert first.contains("`${t}`")
+        }
+    }
+    assert lookup_fluid_guide("fluid.api") == lookup_fluid_guide("fluid api")
+    assert lookup_fluid_guide("fluid soup").is_none()
+}
+
+priv fn test_find_substr(hay: str, needle: str, from: u64) -> Option<u64> {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    let hl = hb.len()
+    let nl = nb.len()
+    if nl == 0u64 { return .Some(from) }
+    if nl > hl || from + nl > hl { return .None }
+    let i = from
+    let end = hl - nl
+    while i <= end {
+        let ok = true
+        for k in 0u64..nl {
+            if hb[i + k] != nb[k] { ok = false; break }
+        }
+        if ok { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+test "guide_every_recipe_in_the_guide_runs" {
+    let text = GUIDE_MD_TEXT
+    let blocks = Vec.new<str>()
+    let fence = "```js\n"
+    let pos: u64 = 0u64
+    while test_find_substr(text, fence, pos) is .Some(idx) {
+        let start = idx + fence.len()
+        let .Some(end_idx) = test_find_substr(text, "```", start) else { break }
+        blocks.push(text[start..end_idx].clone())
+        pos = end_idx + 3u64
+    }
+    assert blocks.len() >= 5u64
+    for i in 0u64..blocks.len() {
+        let _ = run_recipe_source(blocks[i], pe_codec.SortedMap.new<std.json.Value>(), RecipeLimits.default()) catch {
+            _ => { assert false; return }
+        }
+    }
+    let ex_v = guide_example("fluid.build")
+    let ex_src: str = match ex_v.get_view("source") { .Some(.Str { value }) => value.clone(), _ => { assert false; return } }
+    let _ = run_recipe_source(ex_src, pe_codec.SortedMap.new<std.json.Value>(), RecipeLimits.default()) catch {
+        _ => { assert false; return }
+    }
+}
+
+test "author_ctx_e2e_build_inspect_bake_export_and_lights" {
+    let host = TestAuthorHost.new()
+    // Seed a scene with a rival hand-placed Light near the origin (real PsychoEngine scene schema)
+    let _ = host.records.insert("scenes/main.scene.json", "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"hand\",\"components\":{\"Transform\":{\"translation\":[0,0.4,0]},\"Light\":{\"color\":\"#ffaa44\",\"lumens\":500,\"radius\":8}}}]}")
+
+    // 1. Typo in recipe fails cleanly and writes zero project records
+    match host.run(pe_plugin.GrantSet.all(), OP_FLUID_BUILD, "{\"id\":\"camp\",\"source\":\"source(\\\"f\\\", sphere(0.2), { feul: 1 })\"}") {
+        .Ok(_) => assert false
+        .Err(pe_plugin.PluginError.Refused { code, message: _, details }) => {
+            assert code == "unknown_option" && details.contains("fuel")
+        }
+        .Err(_) => assert false
+    }
+    assert !host.records.contains("documents/camp.json")
+
+    // 2. Build a real non-looping fire simulation
+    let fire_src = "fluid({ cell: 0.08, seconds: 0.5, fps: 12 })\\nground()\\nsource(\\\"fire\\\", sphere(0.25).at(0, 0.25, 0), { fuel: 1.5, heat: 1300, smoke: 0.4 })"
+    let .Ok(b_out) = host.run(pe_plugin.GrantSet.all(), OP_FLUID_BUILD, "{\"id\":\"camp\",\"source\":\"${fire_src}\",\"quality\":\"draft\",\"moments\":[0.25,0.5]}") else { assert false; return }
+    assert b_out.contains("\"digest\"") && b_out.contains("\"hottest\"") && b_out.contains("\"previews\"")
+    assert host.records.contains("documents/camp.json")
+
+    // 3. Inspect recipe and numbers
+    let .Ok(i_rec) = host.run(pe_plugin.GrantSet.all(), OP_FLUID_INSPECT, "{\"id\":\"camp\",\"what\":\"recipe\"}") else { assert false; return }
+    assert i_rec.contains("sphere(0.25)")
+    let .Ok(i_num) = host.run(pe_plugin.GrantSet.all(), OP_FLUID_INSPECT, "{\"id\":\"camp\",\"what\":\"numbers\"}") else { assert false; return }
+    assert i_num.contains("\"hottest\"") && i_num.contains("\"rows\"") && i_num.contains("\"visible\"")
+
+    // 4. Reject invalid ease on bake
+    match host.run(pe_plugin.GrantSet.all(), OP_FLUID_BAKE, "{\"id\":\"camp\",\"as\":\"camp-film\",\"ease\":99}") {
+        .Ok(_) => assert false
+        .Err(pe_plugin.PluginError.Refused { code, .. }) => assert code == "bad_ease"
+        .Err(_) => assert false
+    }
+
+    // 5. Real bake with hide: true near rival hand-placed Light (`hand`):
+    // detects `hand` (`stands: "hand"` and `` `hand` `` in notices) and avoids adding a duplicate lamp
+    let .Ok(bk_out) = host.run(
+        pe_plugin.GrantSet.all(),
+        OP_FLUID_BAKE,
+        "{\"id\":\"camp\",\"as\":\"camp-film\",\"frames\":4,\"size\":512,\"view\":\"front\",\"hide\":true,\"entity\":\"camp-fx\",\"position\":[0,0,0]}",
+    ) else { assert false; return }
+    assert bk_out.contains("\"graphicsBytes\"") && bk_out.contains("\"oneSided\":true")
+    let .Some(asset_txt) = host.records.get_cloned("assets/camp-film.asset.json") else { assert false; return }
+    assert asset_txt.contains("\"format\":\"surface\"") && asset_txt.contains("\"oneSided\":true")
+    let .Some(scene_txt) = host.records.get_cloned("scenes/main.scene.json") else { assert false; return }
+    assert scene_txt.contains("\"camp-fx\"") && scene_txt.contains("\"camp-film\"")
+    if bk_out.contains("\"light\":") {
+        assert bk_out.contains("`hand`") && bk_out.contains("\"stands\":\"hand\"")
+        assert !scene_txt.contains("\"camp-fx-light\"")
+    }
+
+    // 5b. Bake another entity away from `hand` so it creates `pop-fx-light`, `keys`, and `scripts/film-light.venom`
+    let .Ok(bk2) = host.run(
+        pe_plugin.GrantSet.all(),
+        OP_FLUID_BAKE,
+        "{\"id\":\"camp\",\"as\":\"camp-film\",\"frames\":4,\"size\":512,\"view\":\"front\",\"entity\":\"pop-fx\",\"position\":[10,0,0]}",
+    ) else { assert false; return }
+    let .Some(scene_txt2) = host.records.get_cloned("scenes/main.scene.json") else { assert false; return }
+    assert scene_txt2.contains("\"pop-fx\"")
+    if bk2.contains("\"light\":") {
+        assert bk2.contains("\"entity\":\"pop-fx-light\"") && bk2.contains("\"keys\":")
+        assert scene_txt2.contains("\"pop-fx-light\"")
+        assert host.records.contains("scripts/film-light.venom")
+    }
+
+    // 6. Export: reject unknown film & path traversal, then decode real BC7 MLB1 -> PNG + JSON
+    match host.run(pe_plugin.GrantSet.all(), OP_FLUID_EXPORT, "{\"asset\":\"missing\",\"path\":\"dist/x.png\"}") {
+        .Ok(_) => assert false
+        .Err(pe_plugin.PluginError.Refused { code, .. }) => assert code == "unknown_film"
+        .Err(_) => assert false
+    }
+    match host.run(pe_plugin.GrantSet.all(), OP_FLUID_EXPORT, "{\"asset\":\"camp-film\",\"path\":\"../escape.png\"}") {
+        .Ok(_) => assert false
+        .Err(pe_plugin.PluginError.Refused { code, .. }) => assert code == "bad_path"
+        .Err(_) => assert false
+    }
+    let .Ok(ex_out) = host.run(pe_plugin.GrantSet.all(), OP_FLUID_EXPORT, "{\"asset\":\"camp-film\",\"path\":\"dist/camp.png\"}") else { assert false; return }
+    assert ex_out.contains("\"dist/camp.png\"") && ex_out.contains("\"dist/camp.json\"")
+    assert host.last_kept.len() >= 2u64
+    // Verify the exported PNG starts with valid PNG magic bytes (89 50 4E 47)
+    let found_png = false
+    for i in 0u64..host.last_kept.len() {
+        let kf = host.last_kept[i]
+        if kf.format == "png" && kf.bytes.len() > 32u64 {
+            assert kf.bytes[0u64] == 0x89u8 && kf.bytes[1u64] == 0x50u8 && kf.bytes[2u64] == 0x4Eu8 && kf.bytes[3u64] == 0x47u8
+            found_png = true
+        }
+    }
+    assert found_png
+}
+
+@derive(std.Json)
+priv struct TestEmitterRate {
+    pub rate: f64 = 0.0
+}
+
+test "e2e_fluid_studio_build_inspect_contracts" {
+    let host = TestAuthorHost.new()
+    let _ = host.records.insert("game.json", "{\"schema\":1,\"id\":\"fluids\",\"name\":\"Untitled\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":2147483647,\"rules\":\"game\",\"play\":{\"state\":{},\"controls\":{\"move\":false}},\"environment\":{\"vegetation\":0.0},\"terrain\":{}}")
+    let _ = host.records.insert("scenes/main.scene.json", "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Opening\",\"components\":{\"Transform\":{\"translation\":[0,8,16]},\"Camera\":{\"target\":[0,1,0],\"fov\":52}}}]}")
+
+    // 1. `fluid.build`: top-level lean response contract (NO `details` wrapper, ALL required E2E keys present!)
+    let fire_src = "const p = params({ fuel: 0.6 })\\nfluid({ cell: 0.08, seconds: 0.5, fps: 12 })\\nground()\\nsource(\\\"fire\\\", sphere(0.25).at(0, 0.25, 0), { fuel: p.fuel, heat: 1300, smoke: 0.2 })"
+    let .Ok(first_s) = host.run(pe_plugin.GrantSet.all(), OP_FLUID_BUILD, "{\"id\":\"fire\",\"source\":\"${fire_src}\"}") else { assert false; return }
+    let .Ok(first) = (try std.json.Value.parse(first_s)) else { assert false; return }
+    assert first.get_view("details") is .None
+    assert first.get_view("revision") is .Some(.Str { value: "rev-1" })
+    assert first.get_view("what") is .Some(.Str { value: "pictures" })
+    assert first.get_view("digest") is .Some(.Str { .. })
+    assert first.get_view("bricks") is .Some(.Number { .. })
+    assert first.get_view("hottest") is .Some(.Number { .. })
+    assert first.get_view("took") is .Some(.Number { .. })
+    assert first.get_view("card") is .Some(.Str { .. })
+    let hottest_v = match first.get_view("hottest") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+    assert hottest_v > 1000.0
+    let div_share = match first.get_view("divergence") {
+        .Some(dv) => match dv.get_view("share") { .Some(sv) => sv.as_f64() ?? 1.0, .None => 1.0 }
+        .None => 1.0
+    }
+    assert div_share < 0.05
+    // Default build yields 2 preview sheets with `.engine/previews/<digest>.png` paths!
+    match first.get_view("previews") {
+        .Some(.List { items }) => {
+            assert items.len() == 2u64
+            for i in 0u64..items.len() {
+                let ps = items[i].as_str() ?? ""
+                assert ps.starts_with(".engine/previews/") && ps.ends_with(".png")
+            }
+        }
+        _ => assert false
+    }
+    let first_dig = match first.get_view("digest") { .Some(.Str { value }) => value.clone(), _ => "" }
+
+    // 2. `fluid.inspect` numbers & recipe
+    let .Ok(nums_s) = host.run(pe_plugin.GrantSet.all(), OP_FLUID_INSPECT, "{\"id\":\"fire\",\"what\":\"numbers\",\"limit\":100}") else { assert false; return }
+    let .Ok(nums) = (try std.json.Value.parse(nums_s)) else { assert false; return }
+    assert (match nums.get_view("digest") { .Some(.Str { value }) => value == first_dig, _ => false })
+    match nums.get_view("rows") {
+        .Some(.List { items }) => assert items.len() == 7u64
+        _ => assert false
+    }
+    let .Ok(rec_s) = host.run(pe_plugin.GrantSet.all(), OP_FLUID_INSPECT, "{\"id\":\"fire\",\"what\":\"recipe\"}") else { assert false; return }
+    let .Ok(rec_v) = (try std.json.Value.parse(rec_s)) else { assert false; return }
+    let pf = match rec_v.get_view("params") { .Some(pv) => match pv.get_view("fuel") { .Some(fv) => fv.as_f64() ?? 0.0, .None => 0.0 }, .None => 0.0 }
+    assert std.f64.abs(pf - 0.6) < 1.0e-6
+
+    // 3. `detail` depth change preserves `digest` and `fluid.simKey` while changing preview bytes!
+    let skin_src = "const p = params({ fuel: 0.6, deep: 0.5 })\\nfluid({ cell: 0.08, seconds: 0.5, fps: 12 })\\nground()\\nsource(\\\"fire\\\", sphere(0.25).at(0, 0.25, 0), { fuel: p.fuel, heat: 1300, smoke: 0.2 })\\ndetail({ size: 0.2, depth: p.deep })"
+    let .Ok(skin_s) = host.run(pe_plugin.GrantSet.all(), OP_FLUID_BUILD, "{\"id\":\"skin\",\"source\":\"${skin_src}\",\"moments\":[0.5],\"views\":[\"front\"]}") else { assert false; return }
+    let skin_key = host.plugin_configs.get_cloned("fluid.simKey") ?? ""
+    assert skin_key.len() == 24u64
+    let .Ok(skin_v) = (try std.json.Value.parse(skin_s)) else { assert false; return }
+    let skin_dig = match skin_v.get_view("digest") { .Some(.Str { value }) => value.clone(), _ => "" }
+    let skin_prev = match skin_v.get_view("previews") { .Some(.List { items }) if items.len() == 1u64 => items[0u64].as_str() ?? "", _ => "" }
+
+    let .Ok(deep_s) = host.run(pe_plugin.GrantSet.all(), OP_FLUID_BUILD, "{\"id\":\"skin\",\"params\":{\"deep\":1.5},\"moments\":[0.5],\"views\":[\"front\"]}") else { assert false; return }
+    let deep_key = host.plugin_configs.get_cloned("fluid.simKey") ?? ""
+    assert deep_key == skin_key
+    let .Ok(deep_v) = (try std.json.Value.parse(deep_s)) else { assert false; return }
+    let deep_dig = match deep_v.get_view("digest") { .Some(.Str { value }) => value.clone(), _ => "" }
+    let deep_prev = match deep_v.get_view("previews") { .Some(.List { items }) if items.len() == 1u64 => items[0u64].as_str() ?? "", _ => "" }
+    assert deep_dig == skin_dig
+    assert deep_prev != skin_prev
+}
+
+test "e2e_fluid_studio_bake_export_contracts" {
+    let host = TestAuthorHost.new()
+    let _ = host.records.insert("game.json", "{\"schema\":1,\"id\":\"fluids\",\"name\":\"Untitled\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":2147483647,\"rules\":\"game\",\"play\":{\"state\":{},\"controls\":{\"move\":false}},\"environment\":{\"vegetation\":0.0},\"terrain\":{}}")
+    let _ = host.records.insert("scenes/main.scene.json", "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Opening\",\"components\":{\"Transform\":{\"translation\":[0,8,16]},\"Camera\":{\"target\":[0,1,0],\"fov\":52}}}]}")
+
+    let fire_src = "fluid({ cell: 0.08, seconds: 0.5, fps: 12 })\\nground()\\nsource(\\\"fire\\\", sphere(0.25).at(0, 0.25, 0), { fuel: 0.8, heat: 1300, smoke: 0.2 })"
+    let .Ok(_) = host.run(pe_plugin.GrantSet.all(), OP_FLUID_BUILD, "{\"id\":\"fire\",\"source\":\"${fire_src}\",\"channels\":[],\"views\":[]}") else { assert false; return }
+
+    // 1. First bake (`ease: 2`, top-level lean response, slot 0, canonical asset source)
+    let .Ok(bk1_s) = host.run(pe_plugin.GrantSet.all(), OP_FLUID_BAKE, "{\"id\":\"fire\",\"as\":\"fire-film\",\"ease\":2,\"frames\":4,\"size\":512}") else { assert false; return }
+    let .Ok(bk1) = (try std.json.Value.parse(bk1_s)) else { assert false; return }
+    assert bk1.get_view("details") is .None
+    assert bk1.get_view("revision") is .Some(.Str { .. })
+    assert bk1.get_view("bytes") is .Some(.Number { .. })
+    assert bk1.get_view("size") is .Some(.List { .. })
+    assert bk1.get_view("sheet") is .Some(.Object { .. })
+    assert bk1.get_view("sharpFrom") is .Some(.Number { .. })
+    assert bk1.get_view("place") is .Some(.List { .. })
+    let ease_v = match bk1.get_view("emitter") {
+        .Some(em) => match em.get_view("simulation") {
+            .Some(sim) => match sim.get_view("sheet") {
+                .Some(sh) => match sh.get_view("ease") { .Some(ev) => ev.as_f64() ?? 0.0, .None => 0.0 }
+                .None => 0.0
+            }
+            .None => 0.0
+        }
+        .None => 0.0
+    }
+    assert std.f64.abs(ease_v - 2.0) < 1.0e-6
+    // Verify `TestEmitterRate` (`film-light.venom` struct) decodes baked `emitter` JSON cleanly
+    let em_json = match bk1.get_view("emitter") { .Some(ev) => ev.encode(), .None => "{}" }
+    let .Ok(er) = (try std.json.decode<TestEmitterRate>(em_json)) else { assert false; return }
+    assert er.rate > 0.0
+
+    // 2. Second bake with `hide: true` + `entity: "pop"`: slot 1, `sunRight: true`, `film-light` in `game.json`,
+    //    `Driver: {}` on `pop`, `light.keys` peak/zero invariants, ZERO studio words!
+    let .Ok(bk2_s) = host.run(pe_plugin.GrantSet.all(), OP_FLUID_BAKE, "{\"id\":\"fire\",\"as\":\"pop-film\",\"entity\":\"pop\",\"hide\":true,\"frames\":4,\"size\":512}") else { assert false; return }
+    let .Ok(bk2) = (try std.json.Value.parse(bk2_s)) else { assert false; return }
+    assert bk2.get_view("details") is .None
+    assert bk2_s.contains("\"oneSided\":true") && bk2_s.contains("\"sunRight\":true")
+    let peak_lum = match bk2.get_view("light") {
+        .Some(lv) => match lv.get_view("Light") { .Some(lo) => match lo.get_view("lumens") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }, .None => 0.0 }
+        .None => 0.0
+    }
+    assert peak_lum > 0.0
+    match bk2.get_view("light") {
+        .Some(lv) => {
+            assert (match lv.get_view("entity") { .Some(.Str { value }) => value == "pop-light", _ => false })
+            match lv.get_view("keys") {
+                .Some(.List { items }) => {
+                    assert items.len() >= 2u64
+                    let last_l = match items[items.len() - 1u64].get_view("lumens") { .Some(v) => v.as_f64() ?? -1.0, .None => -1.0 }
+                    assert last_l == 0.0
+                    let max_k: f64 = 0.0
+                    for ki in 0u64..items.len() {
+                        let kl = match items[ki].get_view("lumens") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+                        if kl > max_k { max_k = kl }
+                    }
+                    assert std.f64.abs(max_k - peak_lum) < 1.0e-6
+                }
+                _ => assert false
+            }
+        }
+        .None => assert false
+    }
+
+    let .Some(a1_txt) = host.records.get_cloned("assets/fire-film.asset.json") else { assert false; return }
+    let .Some(a2_txt) = host.records.get_cloned("assets/pop-film.asset.json") else { assert false; return }
+    assert a1_txt.contains("\"slot\":0") && a2_txt.contains("\"slot\":1")
+    assert !a1_txt.contains("fluid.bake") && !a2_txt.contains("fluid.bake")
+    assert a1_txt.contains("\"source\":\"assets/data/") && a2_txt.contains("\"source\":\"assets/data/")
+
+    let .Some(game_after) = host.records.get_cloned("game.json") else { assert false; return }
+    assert game_after.contains("\"film-light\"") && game_after.contains("\"Emitter\"") && game_after.contains("\"Light\"")
+    let .Some(scene_after) = host.records.get_cloned("scenes/main.scene.json") else { assert false; return }
+    assert scene_after.contains("\"pop-light\"") && scene_after.contains("\"Driver\":{}")
+    let .Some(script_txt) = host.records.get_cloned("scripts/film-light.venom") else { assert false; return }
+    assert script_txt.contains("pub fn on_tick(mut me: pe.Own<State, Params>, mut f: pe.Frame)")
+    assert !script_txt.contains("fluid-studio") && !script_txt.contains("fluid_studio") && !script_txt.contains("fluid.bake")
+
+    // 3. `look({ glow: 3 })` scales both `light.Light.lumens` and `emitter.simulation.sheet.fire` by ~3x while keeping `simKey`!
+    let k_before = host.plugin_configs.get_cloned("fluid.simKey") ?? ""
+    let .Ok(_) = host.run(pe_plugin.GrantSet.all(), OP_FLUID_BUILD, "{\"id\":\"glowing\",\"source\":\"${fire_src}\\nlook({ glow: 3 })\",\"channels\":[],\"views\":[]}") else { assert false; return }
+    assert (host.plugin_configs.get_cloned("fluid.simKey") ?? "") == k_before
+    let .Ok(bk3_s) = host.run(pe_plugin.GrantSet.all(), OP_FLUID_BAKE, "{\"id\":\"glowing\",\"as\":\"glow-film\",\"hide\":true,\"frames\":4,\"size\":512}") else { assert false; return }
+    let .Ok(bk3) = (try std.json.Value.parse(bk3_s)) else { assert false; return }
+    let glow_lum = match bk3.get_view("light") {
+        .Some(lv) => match lv.get_view("Light") { .Some(lo) => match lo.get_view("lumens") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }, .None => 0.0 }
+        .None => 0.0
+    }
+    let ratio_lum = glow_lum / peak_lum
+    assert std.f64.abs(ratio_lum - 3.0) < 0.15
+
+    // 4. `fluid.export` returns exact ordered files `[pop.png, pop.json, ..., pop-fire.png]` with `sheet` and `fire.full > 0`
+    let .Ok(ex_s) = host.run(pe_plugin.GrantSet.all(), OP_FLUID_EXPORT, "{\"asset\":\"pop-film\",\"path\":\"dist/pop.png\"}") else { assert false; return }
+    let .Ok(ex_v) = (try std.json.Value.parse(ex_s)) else { assert false; return }
+    match ex_v.get_view("files") {
+        .Some(.List { items }) => {
+            assert items.len() >= 3u64
+            assert (items[0u64].get_view("path") is .Some(.Str { value: "dist/pop.png" }))
+            assert (items[1u64].get_view("path") is .Some(.Str { value: "dist/pop.json" }))
+            let last_p = match items[items.len() - 1u64].get_view("path") { .Some(.Str { value }) => value.clone(), _ => "" }
+            assert last_p == "dist/pop-fire.png"
+        }
+        _ => assert false
+    }
+}
+
+test "e2e_round_glow_3x_fire_and_lumens_ratio" {
+    let host = TestAuthorHost.new()
+    let _ = host.records.insert("game.json", "{\"schema\":1,\"id\":\"fluids\",\"name\":\"Untitled\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":2147483647,\"rules\":\"game\",\"play\":{\"state\":{},\"controls\":{\"move\":false}},\"environment\":{\"vegetation\":0.0},\"terrain\":{}}")
+    let _ = host.records.insert("scenes/main.scene.json", "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Opening\",\"components\":{\"Transform\":{\"translation\":[0,8,16]},\"Camera\":{\"target\":[0,1,0],\"fov\":52}}}]}")
+
+    let r1 = "fluid({ cell: 0.04, seconds: 1, warm: 1 })\\nground()\\nsource(\\\"fire\\\", sphere(0.15).at(0, 0.15, 0), { fuel: 0.6, heat: 1300, smoke: 0.3 })\\nrepeat({ seconds: 1, blend: 0.4 })\\ndetail({ size: 0.2 })"
+    let r3 = "${r1}\\nlook({ glow: 3 })"
+
+    let .Ok(_) = host.run(pe_plugin.GrantSet.all(), OP_FLUID_BUILD, "{\"id\":\"round\",\"source\":\"${r1}\",\"channels\":[],\"views\":[]}") else { assert false; return }
+    let .Ok(bk1_s) = host.run(pe_plugin.GrantSet.all(), OP_FLUID_BAKE, "{\"id\":\"round\",\"entity\":\"camp\",\"position\":[1,0,2],\"size\":512,\"frames\":16}") else { assert false; return }
+    let .Ok(_) = host.run(pe_plugin.GrantSet.all(), OP_FLUID_BUILD, "{\"id\":\"glowing\",\"source\":\"${r3}\",\"channels\":[],\"views\":[]}") else { assert false; return }
+    let .Ok(bk3_s) = host.run(pe_plugin.GrantSet.all(), OP_FLUID_BAKE, "{\"id\":\"glowing\",\"size\":512,\"frames\":16}") else { assert false; return }
+
+    let .Ok(bk1) = (try std.json.Value.parse(bk1_s)) else { assert false; return }
+    let .Ok(bk3) = (try std.json.Value.parse(bk3_s)) else { assert false; return }
+
+    let lum1 = match bk1.get_view("light") {
+        .Some(lv) => match lv.get_view("Light") { .Some(lo) => match lo.get_view("lumens") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }, .None => 0.0 }
+        .None => 0.0
+    }
+    let lum3 = match bk3.get_view("light") {
+        .Some(lv) => match lv.get_view("Light") { .Some(lo) => match lo.get_view("lumens") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }, .None => 0.0 }
+        .None => 0.0
+    }
+    let fire1 = match bk1.get_view("emitter") {
+        .Some(ev) => match ev.get_view("simulation") { .Some(sv) => match sv.get_view("sheet") { .Some(sh) => match sh.get_view("fire") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }, .None => 0.0 }, .None => 0.0 }
+        .None => 0.0
+    }
+    let fire3 = match bk3.get_view("emitter") {
+        .Some(ev) => match ev.get_view("simulation") { .Some(sv) => match sv.get_view("sheet") { .Some(sh) => match sh.get_view("fire") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }, .None => 0.0 }, .None => 0.0 }
+        .None => 0.0
+    }
+    assert lum1 > 0.0 && fire1 > 0.0
+    let lum_ratio = lum3 / lum1
+    let fire_ratio = fire3 / fire1
+    assert std.f64.abs(lum_ratio - 3.0) < 0.1
+    assert std.f64.abs(fire_ratio - 3.0) < 0.1
+}
+
+test "e2e_pop_motion_lamp_and_export" {
+    let host = TestAuthorHost.new()
+    let _ = host.records.insert("game.json", "{\"schema\":1,\"id\":\"fluids\",\"name\":\"Untitled\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":2147483647,\"rules\":\"game\",\"play\":{\"state\":{},\"controls\":{\"move\":false}},\"environment\":{\"vegetation\":0.0},\"terrain\":{}}")
+    let _ = host.records.insert("scenes/main.scene.json", "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Opening\",\"components\":{\"Transform\":{\"translation\":[0,8,16]},\"Camera\":{\"target\":[0,1,0],\"fov\":52}}}]}")
+
+    let pop_src = "fluid({ cell: 0.05, seconds: 0.8 })\\nground()\\nburst(\\\"pop\\\", sphere(0.2).at(0, 0.25, 0), { fuel: 3, heat: 1500, smoke: 0.2, spread: 2 })\\nburning({ rate: 5, expand: 2 })"
+    let .Ok(_) = host.run(pe_plugin.GrantSet.all(), OP_FLUID_BUILD, "{\"id\":\"pop\",\"source\":\"${pop_src}\",\"channels\":[],\"views\":[]}") else { assert false; return }
+    let .Ok(bkp_s) = host.run(pe_plugin.GrantSet.all(), OP_FLUID_BAKE, "{\"id\":\"pop\",\"entity\":\"pop\",\"size\":512,\"frames\":16}") else { assert false; return }
+    let .Ok(exp_s) = host.run(pe_plugin.GrantSet.all(), OP_FLUID_EXPORT, "{\"asset\":\"pop-film\",\"path\":\"dist/pop.png\"}") else { assert false; return }
+
+    let .Ok(pop) = (try std.json.Value.parse(bkp_s)) else { assert false; return }
+    let .Ok(exp) = (try std.json.Value.parse(exp_s)) else { assert false; return }
+
+    // Blending & motion assertions (`tests/e2e/fluid_studio.py:259-261`)
+    let moves = match pop.get_view("emitter") {
+        .Some(ev) => match ev.get_view("simulation") { .Some(sv) => match sv.get_view("sheet") { .Some(sh) => match sh.get_view("motion") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }, .None => 0.0 }, .None => 0.0 }
+        .None => 0.0
+    }
+    let has_fire_map = match pop.get_view("emitter") {
+        .Some(ev) => match ev.get_view("simulation") { .Some(sv) => match sv.get_view("sheet") { .Some(sh) => sh.get_view("fireMap") is .Some(.Bool { value: true }), .None => false }, .None => false }
+        .None => false
+    }
+    assert moves > 0.0 && has_fire_map
+    match pop.get_view("blending") {
+        .Some(bl) => {
+            let mot = bl.get_view("motion") is .Some(.Bool { value: true })
+            let faded = match bl.get_view("faded") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+            let moved = match bl.get_view("moved") { .Some(v) => v.as_f64() ?? 999.0, .None => 999.0 }
+            assert mot && moved < faded * 0.8
+        }
+        .None => assert false
+    }
+
+    // Light keys assertions (`tests/e2e/fluid_studio.py:267-270`)
+    match pop.get_view("light") {
+        .Some(lv) => {
+            assert (match lv.get_view("entity") { .Some(.Str { value }) => value == "pop-light", _ => false })
+            let peak = match lv.get_view("Light") { .Some(lo) => match lo.get_view("lumens") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }, .None => 0.0 }
+            assert peak > 0.0
+            match lv.get_view("keys") {
+                .Some(.List { items }) => {
+                    assert items.len() >= 2u64
+                    let last_l = match items[items.len() - 1u64].get_view("lumens") { .Some(v) => v.as_f64() ?? -1.0, .None => -1.0 }
+                    assert last_l == 0.0
+                    let max_k: f64 = 0.0
+                    for ki in 0u64..items.len() {
+                        let kl = match items[ki].get_view("lumens") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+                        if kl > max_k { max_k = kl }
+                    }
+                    assert std.f64.abs(max_k - peak) < 1.0e-6
+                }
+                _ => assert false
+            }
+        }
+        .None => assert false
+    }
+
+    // Export 4 files assertions (`tests/e2e/fluid_studio.py:262-265`)
+    match exp.get_view("files") {
+        .Some(.List { items }) => {
+            assert items.len() == 4u64
+            assert (items[0u64].get_view("path") is .Some(.Str { value: "dist/pop.png" }))
+            assert (items[1u64].get_view("path") is .Some(.Str { value: "dist/pop.json" }))
+            assert (items[2u64].get_view("path") is .Some(.Str { value: "dist/pop-motion.png" }))
+            assert (items[3u64].get_view("path") is .Some(.Str { value: "dist/pop-fire.png" }))
+        }
+        _ => assert false
+    }
+}
+
+test "e2e_unknown_model_names_available_and_closest_hut" {
+    let host = TestAuthorHost.new()
+    let _ = host.records.insert("game.json", "{\"schema\":1,\"id\":\"fluids\",\"name\":\"Untitled\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":2147483647,\"rules\":\"game\",\"play\":{\"state\":{},\"controls\":{\"move\":false}},\"environment\":{\"vegetation\":0.0},\"terrain\":{}}")
+    let _ = host.records.insert("scenes/main.scene.json", "{\"schema\":1,\"scene\":\"main\",\"entities\":[]}")
+
+    let inside_hut = "fluid({ cell: 0.03, seconds: 1 })\\ncollider(\\\"hut\\\", model(\\\"hut\\\"))\\nsource(\\\"smoke\\\", sphere(0.1).at(0, 0.2, 0), { smoke: 1, heat: 300 })"
+    // 1. Before any model exists: refused as `unknown_model` with "none yet" guidance
+    match host.run(pe_plugin.GrantSet.all(), OP_FLUID_BUILD, "{\"id\":\"hut-smoke\",\"source\":\"${inside_hut}\",\"channels\":[],\"views\":[]}") {
+        .Err(.Refused { code, message, .. }) => {
+            std.test.assert_eq("code before hut", code, "unknown_model")
+            assert message.contains("none yet")
+        }
+        _ => assert false
+    }
+
+    // 2. After `hut` model asset exists in revision: `model("hat")` suggests `hut` (`fluid_studio.py:319`)
+    let _ = host.records.insert("assets/hut.asset.json", "{\"digest\":\"abc\",\"format\":\"model\",\"source\":\"modeler\",\"license\":\"CC0\"}")
+    let inside_hat = "fluid({ cell: 0.03, seconds: 1 })\\ncollider(\\\"hut\\\", model(\\\"hat\\\"))\\nsource(\\\"smoke\\\", sphere(0.1).at(0, 0.2, 0), { smoke: 1, heat: 300 })"
+    match host.run(pe_plugin.GrantSet.all(), OP_FLUID_BUILD, "{\"id\":\"hut-smoke\",\"source\":\"${inside_hat}\",\"channels\":[],\"views\":[]}") {
+        .Err(.Refused { code, message, details }) => {
+            std.test.assert_eq("code with hut", code, "unknown_model")
+            assert message.contains("hut") && details.contains("\"fix\":\"hut\"")
+        }
+        _ => assert false
+    }
+
+    // 3. Unrelated collider name (`shed`) still discovers `hut` via `game.lock` assets map
+    let _ = host.files.insert("game.lock", "{\"schema\":1,\"assets\":{\"hut\":\"abc\"}}")
+    let shed_hat = "fluid({ cell: 0.03, seconds: 1 })\\ncollider(\\\"shed\\\", model(\\\"hat\\\"))\\nsource(\\\"smoke\\\", sphere(0.1).at(0, 0.2, 0), { smoke: 1, heat: 300 })"
+    match host.run(pe_plugin.GrantSet.all(), OP_FLUID_BUILD, "{\"id\":\"hut-smoke\",\"source\":\"${shed_hat}\",\"channels\":[],\"views\":[]}") {
+        .Err(.Refused { code, message, details }) => {
+            std.test.assert_eq("code via lock", code, "unknown_model")
+            assert message.contains("hut") && details.contains("\"fix\":\"hut\"")
+        }
+        _ => assert false
+    }
+}
+
+test "author_plugin_gpu_host_envelope_codec_and_no_cpu_fallback" {
+    // 1. Retired CPU shortcut string must never appear in default SimRun
+    let def_run = SimRun.default()
+    assert def_run.card == "" && def_run.backend == ""
+
+    // 2. Full Order + Envelope + Reply JSON roundtrip (including Repeat, Detail, Forces, Shots, Seam, Limited)
+    let src = "fluid({ cell: 0.04, seconds: 1, warm: 1, memory: 256 })\nground()\nwind([0.5, 0, -0.2])\nsource(\"fire\", sphere(0.15).at(0, 0.15, 0), { fuel: 0.6, heat: 1300, smoke: 0.3 })\nvortex({ strength: 2.5, radius: 1.2 })\nrepeat({ seconds: 1, blend: 0.4 })\ndetail({ size: 0.2, depth: 0.8 })\nlook({ glow: 2.5 })"
+    let made = run_recipe_source(src, pe_codec.SortedMap.new<std.json.Value>(), RecipeLimits.default()) catch { _ => { assert false; return } }
+    let keep = Vec.with_capacity<u32>(2u64); keep.push(0u32); keep.push(12u32)
+    let shots = Vec.with_capacity<Shot>(2u64)
+    shots.push(Shot {
+        frame: 12u32, channel: .Beauty,
+        camera: Camera { azimuth: 38.0f32, elevation: 12.0f32, zoom: 1.0f32, at: .None, span: .None, hide: false, right: false, width: 128u32, height: 128u32 },
+    })
+    shots.push(Shot {
+        frame: 12u32, channel: .Ground,
+        camera: Camera { azimuth: 0.0f32, elevation: 0.0f32, zoom: 1.0f32, at: .Some([0.0f32, 0.1f32, 0.0f32]), span: .Some([0.5f32, 0.5f32]), hide: true, right: true, width: 5u32, height: 1u32 },
+    })
+    let order = Order { doc: made.doc.clone_doc(), run_dir: "/tmp/run-x", keep: move keep, shots: move shots, passing: true }
+    let env_json = encode_fluid_gpu_envelope(FluidGpuOrderEnvelope {
+        sim_key: made.doc.sim_key()
+        order: move order
+        models: Vec.new<FluidGpuModelBlob>()
+    })
+    let .Ok(env_rt) = decode_fluid_gpu_envelope(env_json) else { assert false; return }
+    assert env_rt.sim_key == made.doc.sim_key()
+    assert env_rt.order.doc.sim_key() == made.doc.sim_key()
+    assert env_rt.order.passing && env_rt.order.run_dir == "/tmp/run-x"
+    assert env_rt.order.shots.len() == 2u64 && env_rt.order.shots[1u64].channel == .Ground
+    assert env_rt.order.doc.forces.len() == 1u64 && env_rt.order.doc.forces[0u64].kind == .Vortex
+    assert env_rt.order.doc.repeat is .Some(_) && env_rt.order.doc.detail is .Some(_)
+    assert std.f32.abs(env_rt.order.doc.look.glow - 2.5f32) < 1.0e-5f32
+
+    let r = SimRun.default()
+    r.digest = "0123456789abcdef"
+    r.card = "Apple M2 Max"
+    r.backend = "Metal"
+    r.tally.seconds = 0.42
+    r.tally.bricks_most = 27u32
+    r.seam = .Some(Seam { seam: 0.012f32, step: 0.045f32 })
+    r.limited = .Some(Limited { frame: 10u32, bricks: 500u64, room: 400u64, needs: 256u64 })
+    let wline = encode_worker_word_done(r.clone_run(), [0.0f32, 1250.0f32])
+    let .Some((r_rt, tops_rt)) = decode_worker_word_done(wline) else { assert false; return }
+    assert r_rt.card == "Apple M2 Max" && r_rt.backend == "Metal"
+    assert std.f64.abs(r_rt.tally.seconds - 0.42) < 1.0e-6
+    assert r_rt.seam is .Some(_) && r_rt.limited is .Some(_)
+    assert tops_rt.len() == 2u64 && std.f32.abs(tops_rt[1u64] - 1250.0f32) < 1.0e-3f32
+
+    // 3. Without a connected GPU host, AuthorPlugin refuses with `gpu_host_unavailable` (zero silent CPU fallback)
+    let ap = FluidStudioAuthorPlugin {}
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev-0")
+    let req = "{\"id\":\"camp\",\"source\":\"fluid({ cell: 0.08, seconds: 0.5 })\\nsource(\\\"s\\\", sphere(0.2), { smoke: 1 })\",\"channels\":[],\"views\":[]}"
+    let refused_no_gpu = false
+    for _ in 0u32..16u32 {
+        match try pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, OP_FLUID_BUILD, req) {
+            .Ok(_) => { assert false; break }
+            .Err(.Waiting) => {
+                let .Some(ask) = ctx.take_open() else { assert false; break }
+                ctx.answer(move ask, pe_plugin.Answer.Nothing)
+            }
+            .Err(.Refused { code, .. }) => {
+                assert code == "gpu_host_unavailable"
+                refused_no_gpu = true
+                break
+            }
+            .Err(_) => { assert false; break }
+        }
+    }
+    assert refused_no_gpu
+}
+
+test "author_plugin_film_surface_mat1_stack_passes_scene_maps_cook" {
+    // 512px baked film sheet must emit [64, 256, 512] MAT1 tiles passing `art.check_detail_stack` & `cook_surface_files`
+    let make_sheet = |edge: u32| -> FilmSheet {
+        let n = edge.to_u64() * edge.to_u64()
+        let rgba = Vec.with_capacity<u8>(n * 4u64)
+        let heat = Vec.with_capacity<u8>(n)
+        let bright = Vec.with_capacity<u8>(n)
+        for y in 0u32..edge {
+            for x in 0u32..edge {
+                let inside = x >= edge / 4u32 && x < (edge * 3u32) / 4u32 && y >= edge / 4u32 && y < (edge * 3u32) / 4u32
+                if inside {
+                    rgba.push(210u8); rgba.push(140u8); rgba.push(70u8); rgba.push(220u8)
+                    heat.push(180u8); bright.push(160u8)
+                } else {
+                    rgba.push(0u8); rgba.push(0u8); rgba.push(0u8); rgba.push(0u8)
+                    heat.push(0u8); bright.push(0u8)
+                }
+            }
+        }
+        FilmSheet { edge, rgba: move rgba, heat: move heat, bright: move bright }
+    }
+
+    // 1. 512px sheet -> [64, 256, 512]
+    let .Ok((pkt512, gfx512)) = encode_film_mat1_stream(make_sheet(512u32), .None, 3u32) else { assert false; return }
+    assert gfx512 == art.detail_paired_bc7_bytes(512u32)
+    let .Ok(spans512) = try art.parse_material_stream(pkt512.view_of()) else { assert false; return }
+    assert spans512.len() == 3u64
+    assert spans512[0u64].edge == 64u32 && spans512[1u64].edge == 256u32 && spans512[2u64].edge == 512u32
+    let .Ok(det512) = try art.check_detail_stack(spans512.view_of()) else { assert false; return }
+    assert det512 is .None
+    let .Ok((dec512, _)) = decode_largest_surface(pkt512.view_of()) else { assert false; return }
+    assert dec512.edge == 512u32
+
+    // 2. 1024px sheet -> [64, 256, 512, 1024]
+    let .Ok((pkt1024, gfx1024)) = encode_film_mat1_stream(make_sheet(1024u32), .None, 4u32) else { assert false; return }
+    assert gfx1024 == art.detail_paired_bc7_bytes(1024u32) + art.detail_paired_bc7_bytes(512u32)
+    let .Ok(spans1024) = try art.parse_material_stream(pkt1024.view_of()) else { assert false; return }
+    assert spans1024.len() == 4u64
+    assert spans1024[0u64].edge == 64u32 && spans1024[1u64].edge == 256u32 && spans1024[2u64].edge == 512u32 && spans1024[3u64].edge == 1024u32
+    let .Ok(det1024) = try art.check_detail_stack(spans1024.view_of()) else { assert false; return }
+    assert det1024 == .Some(1024u32)
+    let .Ok((dec1024, _)) = decode_largest_surface(pkt1024.view_of()) else { assert false; return }
+    assert dec1024.edge == 1024u32
+
+    // 3. Full `scene_maps` cook + validation across both baked film surfaces
+    let coarse = Vec.new<u8>()
+    let files = pe_codec.SortedMap.new<Vec<u8>>()
+    let .Ok(l3) = art.cook_surface_files(3u32, "again", FILM_MATERIAL_FLAGS, pkt512.view_of(), true, mut coarse, mut files) else { assert false; return }
+    let .Ok(l4) = art.cook_surface_files(4u32, "round-film", FILM_MATERIAL_FLAGS, pkt1024.view_of(), true, mut coarse, mut files) else { assert false; return }
+    let _ = files.insert("materials/coarse.mat", move coarse)
+    let layers = Vec.with_capacity<art.MaterialLayer>(2u64)
+    layers.push(move l3)
+    layers.push(move l4)
+    assert art.validate_scene_material_files(layers.view_of(), files).is_ok()
 }

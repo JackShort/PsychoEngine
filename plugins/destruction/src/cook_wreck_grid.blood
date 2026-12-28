@@ -1,0 +1,202 @@
+/// Authoring grids for regular, directional, staggered and free-site
+/// fracture patterns. Sites live in cell space, vertices in model space.
+namespace pe_destruction
+
+const WR_NONE: u32 = 4294967295u32
+const WR_GRID_LIMIT: u64 = 65536u64
+
+struct WCells {
+    origin: pe_math.Vec3
+    size: pe_math.Vec3
+    count: WGridKey
+    sites: Vec<pe_math.Vec3>
+    buckets: Vec<Vec<u32>>
+    aniso: pe_math.Mat3
+    inverse: pe_math.Mat3
+    seed: u32
+    rough: f32
+}
+
+fn WGridKey.total(c: WGridKey) -> u64 { c.x.to_u64() * c.y.to_u64() * c.z.to_u64() }
+fn WGridKey.offset(c: WGridKey, p: WGridKey) -> u64 {
+    p.x.to_u64() + c.x.to_u64() * (p.y.to_u64() + c.y.to_u64()*p.z.to_u64())
+}
+fn WGridKey.home(c: WGridKey, p: pe_math.Vec3) -> WGridKey {
+    WGridKey {
+        x: std.f32.clamp(std.f32.floor(p.x),0.0f32,(c.x-1i32).to_f32()).to_i32(),
+        y: std.f32.clamp(std.f32.floor(p.y),0.0f32,(c.y-1i32).to_f32()).to_i32(),
+        z: std.f32.clamp(std.f32.floor(p.z),0.0f32,(c.z-1i32).to_f32()).to_i32()
+    }
+}
+
+fn wr_box_corner(lo: pe_math.Vec3, hi: pe_math.Vec3, i: u64) -> pe_math.Vec3 {
+    pe_math.Vec3.new(
+        if (i & 1u64) == 0u64 { lo.x } else { hi.x },
+        if (i & 2u64) == 0u64 { lo.y } else { hi.y },
+        if (i & 4u64) == 0u64 { lo.z } else { hi.z })
+}
+
+fn wr_bounds(lo: pe_math.Vec3, hi: pe_math.Vec3, transform: pe_math.Mat3) -> (pe_math.Vec3,pe_math.Vec3) {
+    if transform == pe_math.Mat3.identity() { return (lo,hi) }
+    let a = transform.mul_vec3(lo)
+    let b = a
+    for k in 1u64..8u64 {
+        let p = transform.mul_vec3(wr_box_corner(lo,hi,k))
+        a = a.min(p)
+        b = b.max(p)
+    }
+    (a,b)
+}
+
+fn wr_metric(g: pe_math.Vec3, e: f32) -> pe_math.Mat3 {
+    pe_math.Mat3.from_cols(
+        pe_math.Vec3.unit_x().add(g.scale(g.x).scale(e)),
+        pe_math.Vec3.unit_y().add(g.scale(g.y).scale(e)),
+        pe_math.Vec3.unit_z().add(g.scale(g.z).scale(e)))
+}
+
+fn wr_rand3(seed: u32, x: i32, y: i32, z: i32, k: u32) -> pe_math.Vec3 {
+    pe_math.Vec3.new(wreck_random(seed,x,y,z,k),wreck_random(seed,x,y,z,k+1u32),wreck_random(seed,x,y,z,k+2u32))
+}
+
+fn wr_grid(lo: pe_math.Vec3, hi: pe_math.Vec3, piece: pe_math.Vec3, bucket: bool,
+    rough: f32, seed: u32) -> WCells fails { DestructionError } {
+    let span = hi.sub(lo).max(pe_math.Vec3.splat(0.01f32))
+    let q = span.div(piece)
+    let dims = pe_math.Vec3.new(std.f32.round(q.x),std.f32.round(q.y),std.f32.round(q.z)).max(pe_math.Vec3.one())
+    if bucket { dims = dims.min(pe_math.Vec3.splat(32.0f32)) }
+    if !dims.is_finite() || dims.max_element() > 2000000.0f32 {
+        fail destr_err("the grid is over the limit of $WR_GRID_LIMIT cells. Use larger pieces")
+    }
+    let count = WGridKey { x: dims.x.to_i32(), y: dims.y.to_i32(), z: dims.z.to_i32() }
+    let n = count.total()
+    if n > WR_GRID_LIMIT { fail destr_err("a grid of $n cells is over the limit of $WR_GRID_LIMIT. Use larger pieces") }
+    let buckets = Vec.new<Vec<u32>>()
+    if bucket { for _ in 0u64..n { buckets.push([]) } }
+    WCells {
+        origin: lo, size: span.div(dims), count, sites: Vec.with_capacity<pe_math.Vec3>(n),
+        buckets: move buckets, aniso: pe_math.Mat3.identity(), inverse: pe_math.Mat3.identity(), seed, rough
+    }
+}
+
+fn wr_regular(lo: pe_math.Vec3, hi: pe_math.Vec3, piece: pe_math.Vec3, rough: f32, recipe: WRecipe) -> WCells fails { DestructionError } {
+    let p = recipe.pattern
+    let aniso = pe_math.Mat3.identity()
+    let inv = pe_math.Mat3.identity()
+    if p.kind == "directional" {
+        let g = wr_normalize(p.grain,pe_math.Vec3.unit_y())
+        aniso = wr_metric(g,1.0f32 / p.elongation - 1.0f32)
+        inv = wr_metric(g,p.elongation - 1.0f32)
+    }
+    let (a,b) = wr_bounds(lo,hi,aniso)
+    let masonry = p.kind == "masonry"
+    let amplitude = if masonry { rough * 0.35f32 } else if p.kind == "planar" { 0.0f32 } else { rough }
+    let field = wr_grid(a,b,piece,false,amplitude,recipe.seed)?
+    field.aniso = aniso
+    field.inverse = inv
+    let j = if masonry { std.f32.clamp(recipe.jitter,0.015f32,0.25f32) } else { std.f32.max(recipe.jitter,0.02f32) }
+    for z in 0i32..field.count.z {
+        for y in 0i32..field.count.y {
+            let shift = if (y & 1i32) == 1i32 { p.stagger } else { 0.0f32 }
+            for x in 0i32..field.count.x {
+                let r = wr_rand3(field.seed,x,y,z,0u32).scale(2.0f32).sub(pe_math.Vec3.one())
+                if masonry {
+                    let px = std.f32.clamp(x.to_f32()+0.5f32+shift+r.x*j,0.05f32,field.count.x.to_f32()-0.05f32)
+                    let py = y.to_f32()+0.5f32+r.y*j*0.2f32
+                    let pz = std.f32.clamp(z.to_f32()+0.5f32+shift*0.5f32+r.z*j,0.05f32,field.count.z.to_f32()-0.05f32)
+                    field.sites.push(pe_math.Vec3.new(px,py,pz))
+                } else {
+                    let center = pe_math.Vec3.new(x.to_f32()+0.5f32,y.to_f32()+0.5f32,z.to_f32()+0.5f32)
+                    field.sites.push(center.add(r.scale(j).mul(pe_math.Vec3.new(1.0f32,0.6f32,1.0f32))))
+                }
+            }
+        }
+    }
+    field
+}
+
+fn WCells.place(mut field: WCells, position: pe_math.Vec3) {
+    let q = position.sub(field.origin).div(field.size)
+    let id = field.count.offset(field.count.home(q))
+    field.buckets[id].push(field.sites.len().to_u32())
+    field.sites.push(q)
+}
+
+fn wr_keep_site(points: [pe_math.Vec3], p: pe_math.Vec3, min_squared: f32) -> bool {
+    for other in points { if other.distance_squared(p) <= min_squared { return false } }
+    true
+}
+
+fn wr_inset(p: pe_math.Vec3, lo: pe_math.Vec3, hi: pe_math.Vec3, distance: f32) -> pe_math.Vec3 {
+    let inset = hi.sub(lo).scale(0.5f32).min(pe_math.Vec3.splat(distance))
+    p.max(lo.add(inset)).min(hi.sub(inset)).max(lo).min(hi)
+}
+
+fn wr_clustered(lo: pe_math.Vec3, hi: pe_math.Vec3, piece: pe_math.Vec3, rough: f32, recipe: WRecipe) -> WCells fails { DestructionError } {
+    let coarse = wr_regular(lo,hi,piece.scale(1.45f32),rough,recipe)?
+    let points = Vec.new<pe_math.Vec3>()
+    for q in coarse.sites { points.push(q.mul(coarse.size).add(coarse.origin)) }
+    let need = if recipe.pieces.to_u64() > points.len() { recipe.pieces.to_u64()-points.len() } else { 0u64 }
+    let minimum = recipe.pattern.centers.len() * 6u64
+    let count = if need > 1024u64 { 1024u64 } else if need > minimum { need } else { minimum }
+    let radius = std.f32.max(recipe.pattern.spread,piece.min_element()*0.5f32)
+    for i in 0u64..count {
+        let c = recipe.pattern.centers[i%recipe.pattern.centers.len()]
+        let r = wr_rand3(recipe.seed,i.to_i32(),31i32,17i32,0u32).scale(2.0f32).sub(pe_math.Vec3.one())
+        let dist = std.f32.pow(wreck_random(recipe.seed,i.to_i32(),31i32,17i32,3u32),0.6f32) * radius
+        let p = wr_inset(c.add(wr_normalize(r,pe_math.Vec3.unit_x()).scale(dist)),lo,hi,0.01f32)
+        if wr_keep_site(points.view_of(),p,0.0001f32) { points.push(p) }
+    }
+    let field = wr_grid(lo,hi,piece,true,rough,recipe.seed)?
+    for q in points { field.place(q) }
+    field
+}
+
+fn wr_radial(lo: pe_math.Vec3, hi: pe_math.Vec3, recipe: WRecipe) -> WCells fails { DestructionError } {
+    let center = recipe.pattern.center ?? lo.add(hi).scale(0.5f32)
+    let n = wr_normalize(recipe.pattern.axis,pe_math.Vec3.unit_z())
+    let u = wr_ortho(n)
+    let v = n.cross(u)
+    let span = hi.sub(lo).max(pe_math.Vec3.splat(0.01f32))
+    let scale = std.f32.min(span.max_element()/0.25f32,1.0f32)
+    let radius = 0.25f32*scale
+    let ax_lo = 3.4028234663852886e38f32
+    let ax_hi = -ax_lo
+    for k in 0u64..8u64 {
+        let c = wr_box_corner(lo,hi,k).sub(center)
+        radius = std.f32.max(radius,std.f32.hypot(c.dot(u),c.dot(v)))
+        let d = c.dot(n)
+        ax_lo = std.f32.min(ax_lo,d)
+        ax_hi = std.f32.max(ax_hi,d)
+    }
+    let rings = recipe.pattern.rings
+    let spokes = recipe.pattern.spokes
+    let pitch = std.f32.min(std.f32.max(0.1f32*scale,radius / rings.to_f32()),span.max_element())
+    let thickness = std.f32.max(0.01f32,ax_hi-ax_lo)
+    let layers = std.f32.clamp(std.f32.round(thickness / (pitch*1.5f32)),1.0f32,8.0f32).to_u32()
+    let points = Vec.new<pe_math.Vec3>()
+    let j = std.f32.clamp(recipe.jitter,0.01f32,0.35f32)
+    let tau = 2.0f32 * std.f32.PI
+    for l in 0u32..layers {
+        let pos = ax_lo + (l.to_f32()+0.5f32) / layers.to_f32() * thickness
+        let twist = l.to_f32() * 0.43f32
+        let off = wr_rand3(recipe.seed,l.to_i32(),7i32,13i32,0u32).sub(pe_math.Vec3.splat(0.5f32)).scale(pitch*0.08f32)
+        points.push(wr_inset(center.add(n.scale(pos)).add(off),lo,hi,0.01f32*scale))
+        for r in 0u32..rings {
+            let rad = (r.to_f32()+0.55f32) / rings.to_f32() * radius * 0.85f32
+            for s in 0u32..spokes {
+                let rand = wr_rand3(recipe.seed,r.to_i32(),s.to_i32(),l.to_i32()+53i32,0u32).scale(2.0f32).sub(pe_math.Vec3.one())
+                let dr = rand.x * j * (radius / rings.to_f32()) * 0.35f32
+                let da = rand.y * j * (tau / spokes.to_f32()) * 0.3f32
+                let dz = rand.z * (thickness / layers.to_f32()) * 0.14f32
+                let angle = twist + (s.to_f32()+0.5f32) / spokes.to_f32() * tau + da
+                let shift = u.scale(std.f32.cos(angle)).add(v.scale(std.f32.sin(angle))).scale(std.f32.max(rad+dr,0.02f32*scale))
+                let p = wr_inset(center.add(n.scale(pos+dz)).add(shift),lo,hi,0.02f32*scale)
+                if wr_keep_site(points.view_of(),p,0.001f32*scale*scale) { points.push(p) }
+            }
+        }
+    }
+    let field = wr_grid(lo,hi,pe_math.Vec3.splat(pitch),true,0.0f32,recipe.seed)?
+    for q in points { field.place(q) }
+    field
+}

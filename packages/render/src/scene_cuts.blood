@@ -192,21 +192,28 @@ fn SceneCuts.follow(mut c: SceneCuts, mut k: Keeper, mut lists: InstanceLists, s
     }
 }
 
+/// Reconstructs the flat `CutRecord` table for every live placement in this scene's cut.
+pub fn SceneCuts.records(c: SceneCuts) -> Vec<CutRecord> { c.cut.records(c.groups.view_of()) }
+
 /// Hands over the pieces that the lists of this picture have, of which `pixels` are drawn.
-fn SceneCuts.take(mut c: SceneCuts, mut k: Keeper, placed: [CutPlaced], pixels: f32) fails { pe_gpu_abi.AbiError } {
+fn SceneCuts.take(
+    mut c: SceneCuts, mut k: Keeper, placed: [CutPlaced], pixels: f32, cluster_error: f32,
+    error_scale: f32, software: bool, objects: [ObjectRow], excluded: Vec<u32>,
+) fails { pe_gpu_abi.AbiError } {
     c.jobs.reset()
     for one in placed {
         let row = one.job.to_u64()
         if one.row is .Some(instance) {
             let style = CutStyle { program: one.program, master: one.master, masked: one.masked, deferred: one.deferred }
-            c.jobs.submit(row, instance, one.place, CutLooks { style, joint_base: one.joints, vis_eligible: one.plain, foliage: one.foliage })
+            let local = software && !excluded.is_empty() && excluded.contains(objects[instance.to_u64()].refs[0u64] & ROW_TAG_MASK)
+            c.jobs.submit(row, instance, one.place, CutLooks { style, joint_base: one.joints, vis_eligible: one.plain && !local, foliage: one.foliage })
             c.jobs.set_wind(row, one.wind)
         } else {
             c.jobs.pose(row, one.joints)
         }
     }
     c.cut.sight(pixels)
-    c.cut.prepare(mut k, c.jobs, -1.0f32, false, 1.0f32)?
+    c.cut.prepare(mut k, c.jobs, cluster_error, software, error_scale)?
 }
 
 /// Draws `casters`: all of them, or those near one face of a lamp that move or do not. The caller has set

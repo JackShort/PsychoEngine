@@ -357,3 +357,46 @@ needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, pe.ffi.sqlite.S
     again.close()
     .Ok(())
 }
+
+test "runner renews lease heartbeats and blocks third launch after two worker panics" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
+        let root = work_root("heartbeat-and-crash")
+        let q = JobQueue.new("hb")
+        q.now = 1000u64
+        let r = JobRunner.new(root)
+
+        // 1. Heartbeat lease renewal while worker runs silently
+        let live_id = match q.enqueue("ada", "s_1", "r_0", "scene.bake", "{}") {
+            .Ok(j) => j.id.clone()
+            .Err(_) => { assert false; return }
+        }
+        r.start(mut q, .None, live_id, start_of(sleeps(), root, "{}", .None))
+        assert !q.is_lease_expired(live_id)
+        q.now = 1005u64
+        let _ = r.look(mut q)
+        assert !q.is_lease_expired(live_id)
+        match q.jobs.get_view(live_id) {
+            .Some(j) => assert j.updated == 1005u64
+            .None => assert false
+        }
+        assert q.cancel_job("s_1", live_id) is .Ok(_)
+        let _ = r.look(mut q)
+
+        // 2. Pre-launch crash-log check stops a job whose previous 2 workers panicked
+        let doomed = match q.enqueue("ada", "s_1", "r_0", "film.render", "{}") {
+            .Ok(j) => j.id.clone()
+            .Err(_) => { assert false; return }
+        }
+        let log_path = "${root}/${job_log_path(doomed)}"
+        let _ = try std.sys.Fs.make_dir_all("${root}/.engine/work")
+        let panic_line = "== worker lease_1\nthread 'worker' panicked at crates/world/src/clip.rs:112:35:\nindex out of bounds: the len is 1 but the index is 1\nstack backtrace:\n"
+        assert (try std.sys.Fs.write(log_path, std.bytes.of_str("${panic_line}${panic_line}"))).is_ok()
+        r.start(mut q, .None, doomed, start_of(says(["{\"result\":{\"ok\":true}}"], 0u64), root, "{}", .None))
+        assert !r.is_busy()
+        let told = how_it_stands(q, doomed)
+        assert told.contains("\"state\":\"failed\"") && told.contains("crashed twice") && told.contains("clip.rs:112:35")
+        assert told.contains("film.preflight")
+        assert !is_there(log_path)
+        r.stop_all(mut q)
+    }
+}

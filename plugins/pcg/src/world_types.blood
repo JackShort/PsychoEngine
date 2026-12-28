@@ -736,92 +736,151 @@ pub fn Terrain.validate(t: Terrain) fails { PcgError } {
     }
 }
 
-@deterministic
-pub fn Terrain.height(t: Terrain, x: f32, z: f32) -> f32 {
-    if t.legacy() { return terrain_valley_height(x, z) }
-    let y = t.elevation
-    if t.form == .Hills || t.form == .Island {
-        let u = x / t.wavelength + (pe_math.mix(t.seed) & 4095u32).to_f32() / 16.0f32
-        let v = z / t.wavelength + (pe_math.mix(t.seed ^ 997u32) & 4095u32).to_f32() / 16.0f32
-        let hills = (terrain_noise(u, v) - 0.5f32) * 1.22f32
-            + (terrain_noise(u * 2.22f32, v * 2.22f32) - 0.5f32) * 0.58f32
-            + (terrain_noise(u * 4.171f32, v * 4.171f32) - 0.5f32) * 0.2f32
-        y += hills * t.relief
-        if t.form == .Island {
-            let a = (x - t.center[0u64]) / t.radius[0u64]
-            let b = (z - t.center[1u64]) / t.radius[1u64]
-            let edge = (std.f32.sqrt(a * a + b * b) - 1.0f32) * pe_math.f32_min(t.radius[0u64], t.radius[1u64])
-            let sea = terrain_smooth(-t.shore * 0.52f32, t.shore * 0.48f32, edge + hills * t.shore * 0.31f32)
-            y += sea * (t.elevation - 4.0f32 - y)
-        }
+priv fn hex_nibble_u32(c: u8) -> u32 {
+    if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u32() }
+    else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u32() }
+    else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u32() }
+    else { 0u32 }
+}
+
+priv fn parse_hex_u32(s: str, fallback: u32) -> u32 {
+    let b: [u8] = s
+    if b.len() != 7u64 || b[0u64] != 35u8 { return fallback }
+    let r = (hex_nibble_u32(b[1u64]) << 4u32) | hex_nibble_u32(b[2u64])
+    let g = (hex_nibble_u32(b[3u64]) << 4u32) | hex_nibble_u32(b[4u64])
+    let bl = (hex_nibble_u32(b[5u64]) << 4u32) | hex_nibble_u32(b[6u64])
+    (r << 16u32) | (g << 8u32) | bl
+}
+
+priv fn hex_digit_u8(v: u32) -> u8 {
+    let n = v & 15u32
+    if n < 10u32 { (48u32 + n).to_u8() } else { (87u32 + n).to_u8() }
+}
+
+priv fn format_hex_u32(c: u32) -> str {
+    let b = Vec.with_capacity<u8>(7u64)
+    b.push(35u8)
+    b.push(hex_digit_u8(c >> 20u32))
+    b.push(hex_digit_u8(c >> 16u32))
+    b.push(hex_digit_u8(c >> 12u32))
+    b.push(hex_digit_u8(c >> 8u32))
+    b.push(hex_digit_u8(c >> 4u32))
+    b.push(hex_digit_u8(c))
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Converts `pe_pcg.Terrain` to the authoritative `world.Terrain` representation.
+pub fn Terrain.to_world(t: Terrain) -> world.Terrain {
+    let wt = world.Terrain.default()
+    wt.form = match t.form {
+        .Flat => .Flat
+        .Hills => .Hills
+        .Island => .Island
+        .Valley => .Valley
+        .Void => .Void
     }
-    if t.field is .Some(field) {
-        let u = pe_math.f32_clamp((x - field.origin[0u64]) / field.spacing, 0.0f32, (field.columns - 1u64).to_f32())
-        let v = pe_math.f32_clamp((z - field.origin[1u64]) / field.spacing, 0.0f32, (field.rows - 1u64).to_f32())
-        let i = min_u64(u.to_u64(), field.columns - 2u64)
-        let j = min_u64(v.to_u64(), field.rows - 2u64)
-        let a = u - i.to_f32()
-        let b = v - j.to_f32()
-        let f0 = field.columns * j + i
-        let f1 = field.columns * (j + 1u64) + i
-        let r0 = field.cm[f0].to_f32() * (1.0f32 - a) + field.cm[f0 + 1u64].to_f32() * a
-        let r1 = field.cm[f1].to_f32() * (1.0f32 - a) + field.cm[f1 + 1u64].to_f32() * a
-        y += (r0 * (1.0f32 - b) + r1 * b) * 0.01f32
+    wt.water = match t.water {
+        .Dry => .Dry
+        .Sea => .Sea
+        .River => .River
+    }
+    wt.seed = t.seed
+    wt.elevation = t.elevation
+    wt.relief = t.relief
+    wt.wavelength = t.wavelength
+    wt.center = t.center
+    wt.radius = t.radius
+    wt.shore = t.shore
+    wt.max_grade = t.max_grade
+    wt.wade_depth = t.wade_depth
+    wt.turf = parse_hex_u32(t.turf, 0x789741u32)
+    wt.beach = parse_hex_u32(t.beach, 0xd8be81u32)
+    wt.trail = parse_hex_u32(t.trail, 0xb68d5cu32)
+    wt.water_color = parse_hex_u32(t.water_color, 0x197084u32)
+    for i in 0u64..t.paths.len() {
+        let pts = Vec.with_capacity<[f32; 2]>(t.paths[i].points.len())
+        for k in 0u64..t.paths[i].points.len() { pts.push(t.paths[i].points[k]) }
+        wt.paths.push(world.Trail { points: move pts, width: t.paths[i].width })
     }
     for i in 0u64..t.brushes.len() {
         let b = t.brushes[i]
-        let dx = x - b.center[0u64]
-        let dz = z - b.center[1u64]
-        let d2 = dx * dx + dz * dz
-        if d2 >= b.radius * b.radius { continue }
-        let k = 1.0f32 - terrain_smooth(b.core * b.radius, b.radius, std.f32.sqrt(d2))
-        let base_lvl = match b.level { .Some(lv) => lv, .None => y }
-        y += (base_lvl + b.add - y) * k
+        wt.brushes.push(world.Brush { center: b.center, radius: b.radius, core: b.core, add: b.add, level: b.level })
     }
-    pe_math.f32_clamp(y, -10_000.0f32, 10_000.0f32)
+    if t.field is .Some(f) {
+        let cm = Vec.with_capacity<i16>(f.cm.len())
+        for i in 0u64..f.cm.len() { cm.push(f.cm[i]) }
+        wt.field = .Some(world.HeightField {
+            columns: f.columns, rows: f.rows, spacing: f.spacing, origin: f.origin, cm: move cm,
+        })
+    }
+    wt
+}
+
+/// Converts an authoritative `world.Terrain` into `pe_pcg.Terrain`.
+pub fn Terrain.from_world(wt: world.Terrain) -> Terrain {
+    let t = Terrain.default()
+    t.form = match wt.form {
+        .Flat => .Flat
+        .Hills => .Hills
+        .Island => .Island
+        .Valley => .Valley
+        .Void => .Void
+    }
+    t.water = match wt.water {
+        .Dry => .Dry
+        .Sea => .Sea
+        .River => .River
+    }
+    t.seed = wt.seed
+    t.elevation = wt.elevation
+    t.relief = wt.relief
+    t.wavelength = wt.wavelength
+    t.center = wt.center
+    t.radius = wt.radius
+    t.shore = wt.shore
+    t.max_grade = wt.max_grade
+    t.wade_depth = wt.wade_depth
+    t.turf = format_hex_u32(wt.turf)
+    t.beach = format_hex_u32(wt.beach)
+    t.trail = format_hex_u32(wt.trail)
+    t.water_color = format_hex_u32(wt.water_color)
+    for i in 0u64..wt.paths.len() {
+        let pts = Vec.with_capacity<[f32; 2]>(wt.paths[i].points.len())
+        for k in 0u64..wt.paths[i].points.len() { pts.push(wt.paths[i].points[k]) }
+        t.paths.push(Trail { points: move pts, width: wt.paths[i].width })
+    }
+    for i in 0u64..wt.brushes.len() {
+        let b = wt.brushes[i]
+        t.brushes.push(Brush { center: b.center, radius: b.radius, core: b.core, add: b.add, level: b.level })
+    }
+    if wt.field is .Some(f) {
+        let cm = Vec.with_capacity<i16>(f.cm.len())
+        for i in 0u64..f.cm.len() { cm.push(f.cm[i]) }
+        t.field = .Some(HeightField {
+            origin: f.origin, spacing: f.spacing, columns: f.columns, rows: f.rows, cm: move cm,
+        })
+    }
+    t
+}
+
+@deterministic
+pub fn Terrain.height(t: Terrain, x: f32, z: f32) -> f32 {
+    t.to_world().height(x, z)
 }
 
 @deterministic
 pub fn Terrain.normal(t: Terrain, x: f32, z: f32) -> pe_math.Vec3 {
-    if t.legacy() { return terrain_valley_normal(x, z) }
-    let h = 0.25f32
-    pe_math.Vec3.new(
-        t.height(x - h, z) - t.height(x + h, z),
-        h * 2.0f32,
-        t.height(x, z - h) - t.height(x, z + h),
-    ).normalize()
+    t.to_world().normal(x, z)
 }
 
 @deterministic
 pub fn Terrain.road(t: Terrain, x: f32, z: f32) -> f32 {
-    if t.legacy() { return terrain_valley_road(x, z) }
-    let q = pe_math.Vec2.new(x, z)
-    let d2 = 1.0e6f32
-    for pi in 0u64..t.paths.len() {
-        let path = t.paths[pi]
-        let n = path.points.len()
-        if n < 2u64 { continue }
-        for k in 0u64..(n - 1u64) {
-            let a = pe_math.Vec2.from_array(path.points[k])
-            let b = pe_math.Vec2.from_array(path.points[k + 1u64])
-            let d = b.sub(a)
-            let denom = pe_math.f32_max(d.length_squared(), 0.0001f32)
-            let s = pe_math.f32_clamp(q.sub(a).dot(d) / denom, 0.0f32, 1.0f32)
-            let proj = a.add(d.scale(s))
-            let dist2 = q.sub(proj).length_squared() * 4.0f32 / (path.width * path.width)
-            if dist2 < d2 { d2 = dist2 }
-        }
-    }
-    std.f32.sqrt(d2)
+    t.to_world().road(x, z)
 }
 
 @deterministic
 pub fn Terrain.water_at(t: Terrain, x: f32, z: f32) -> bool {
-    match t.water {
-        .Dry => false
-        .Sea => true
-        .River => std.f32.abs(x - terrain_stream(z)) < 4.67f32 && std.f32.abs(z) < 68.0f32
-    }
+    t.to_world().water_at(x, z)
 }
 
 @deterministic
@@ -852,7 +911,7 @@ pub fn Terrain.to_json(t: Terrain) -> std.json.Value {
     let bs = Vec.with_capacity<std.json.Value>(t.brushes.len())
     for i in 0u64..t.brushes.len() { bs.push(t.brushes[i].to_json()) }
     o.put("brushes", jlist(move bs))
-    if t.field is .Some(f) { o.put("field", f.to_json()) } else { o.put("field", jnull()) }
+    if t.field is .Some(f) { o.put("field", f.to_json()) }
     o.build()
 }
 
@@ -2387,6 +2446,63 @@ pub fn PrefabTree.clone_tree(t: PrefabTree) -> PrefabTree {
     }
 }
 
+pub fn PrefabNode.to_json(n: PrefabNode) -> std.json.Value {
+    let o = JObj.new()
+    if n.name is .Some(s) { o.put("name", jstr(s)) }
+    if n.prefab is .Some(s) { o.put("prefab", jstr(s)) }
+    if n.at is .Some(a) { o.put("at", jvec3(a)) }
+    if n.rotation is .Some(r) { o.put("rotation", jvec4(r)) }
+    if n.scale is .Some(s) { o.put("scale", jvec3(s)) }
+    if !n.tags.is_empty() { o.put("tags", jstr_list(n.tags.view_of())) }
+    if n.components is .Some(c) { o.put("components", c.to_json()) }
+    if !n.overrides.is_empty() {
+        let ov = JObj.new()
+        let ok = n.overrides.keys_cloned()
+        for i in 0u64..ok.len() {
+            if n.overrides.get_view(ok[i]) is .Some(v) { ov.put(ok[i], jclone(v)) }
+        }
+        o.put("overrides", ov.build())
+    }
+    if !n.children.is_empty() {
+        let ch = JObj.new()
+        let ck = n.children.keys_cloned()
+        for i in 0u64..ck.len() {
+            if n.children.get_view(ck[i]) is .Some(c) { ch.put(ck[i], c.to_json()) }
+        }
+        o.put("children", ch.build())
+    }
+    o.build()
+}
+
+pub fn PrefabTree.to_scene_json(t: PrefabTree) -> std.json.Value {
+    let inner = JObj.new()
+    if t.name is .Some(s) { inner.put("name", jstr(s)) }
+    if !t.tags.is_empty() { inner.put("tags", jstr_list(t.tags.view_of())) }
+    if t.components is .Some(c) { inner.put("components", c.to_json()) }
+    if !t.children.is_empty() {
+        let ch = JObj.new()
+        let ck = t.children.keys_cloned()
+        for i in 0u64..ck.len() {
+            if t.children.get_view(ck[i]) is .Some(c) { ch.put(ck[i], c.to_json()) }
+        }
+        inner.put("children", ch.build())
+    }
+    let wrap = JObj.new()
+    wrap.put("tree", inner.build())
+    wrap.build()
+}
+
+pub fn PrefabTree.from_scene_json(v: std.json.Value) -> Option<PrefabTree> fails { PcgError } {
+    let .Some(tv) = jget(v, "tree") else { return .None }
+    let node = PrefabNode.from_json(tv)?
+    .Some(PrefabTree {
+        name: move node.name
+        tags: move node.tags
+        components: move node.components
+        children: move node.children
+    })
+}
+
 pub struct ExpandedPrefabNode {
     pub path: str
     pub parent: Option<str>
@@ -2398,6 +2514,33 @@ pub struct ExpandedPrefabNode {
 pub struct InstanceRecord {
     pub prefab: str
     pub node_ids: pe_codec.SortedMap<str>
+}
+
+pub fn InstanceRecord.to_scene_json(r: InstanceRecord) -> std.json.Value {
+    let o = JObj.new()
+    o.put("prefab", jstr(r.prefab))
+    let ns = JObj.new()
+    let nk = r.node_ids.keys_cloned()
+    for i in 0u64..nk.len() {
+        if r.node_ids.get_cloned(nk[i]) is .Some(eid) { ns.put(nk[i], jstr(eid)) }
+    }
+    o.put("nodes", ns.build())
+    o.put("original", jobj_empty())
+    o.build()
+}
+
+pub fn InstanceRecord.from_scene_json(v: std.json.Value) -> InstanceRecord fails { PcgError } {
+    let prefab = jget_str(v, "prefab") ?? ""
+    let node_ids = pe_codec.SortedMap.new<str>()
+    if jget(v, "nodes") is .Some(.Object { keys, values }) {
+        let n = min_u64(keys.len(), values.len())
+        for i in 0u64..n {
+            if values[i] is .Str { value } {
+                let _ = node_ids.insert(keys[i].clone(), value.clone())
+            }
+        }
+    }
+    InstanceRecord { prefab: move prefab, node_ids: move node_ids }
 }
 
 @derive(Eq)
@@ -2432,9 +2575,11 @@ pub struct PcgProject {
     pub instances: pe_codec.SortedMap<InstanceRecord>
     pub recipes: pe_codec.SortedMap<std.json.Value>
     pub assets: pe_codec.SortedMap<AssetMeta>
+    pub model_meshes: pe_codec.SortedMap<Mesh>
     pub budgets: WorldBudgets
     pub mesh_terrain: MeshTerrainMode
     pub plugin_configs: pe_codec.SortedMap<std.json.Value>
+    pub ocean_water: OceanWaterField
 }
 
 pub fn PcgProject.blank() -> PcgProject {
@@ -2447,10 +2592,35 @@ pub fn PcgProject.blank() -> PcgProject {
         instances: pe_codec.SortedMap.new<InstanceRecord>()
         recipes: pe_codec.SortedMap.new<std.json.Value>()
         assets: pe_codec.SortedMap.new<AssetMeta>()
+        model_meshes: pe_codec.SortedMap.new<Mesh>()
         budgets: WorldBudgets.default()
         mesh_terrain: .None
         plugin_configs: pe_codec.SortedMap.new<std.json.Value>()
+        ocean_water: OceanWaterField.empty(-0.6f32)
     }
+}
+
+/// Rebuilds `p.ocean_water` from `p.plugin_configs["ocean"]` & `p.water_y`.
+pub fn PcgProject.sync_ocean_water(mut p: PcgProject) {
+    let cfg_opt: Option<std.json.Value> = match p.plugin_configs.get_view("ocean") {
+        .Some(v) => .Some(jclone(v))
+        .None => .None
+    }
+    p.ocean_water = OceanWaterField.from_plugin_config(cfg_opt, p.water_y)
+}
+
+/// Returns the authoritative rest water height at `(x, z)` honoring `pluginConfigs.ocean`
+/// (lakes, rivers, ocean, dry-deck exclusions) with fallback to `world.Terrain` water.
+@deterministic
+pub fn PcgProject.rest_water_height(p: PcgProject, x: f32, z: f32) -> Option<f32> {
+    if p.ocean_water.configured || p.ocean_water.disabled {
+        return p.ocean_water.rest_height(p.terrain, p.water_y, x, z)
+    }
+    if p.plugin_configs.get_view("ocean") is .Some(v) {
+        let wf = OceanWaterField.from_plugin_config(.Some(jclone(v)), p.water_y)
+        return wf.rest_height(p.terrain, p.water_y, x, z)
+    }
+    p.terrain.rest_water_height(p.water_y, x, z)
 }
 
 pub fn PcgProject.clone_project(p: PcgProject) -> PcgProject {
@@ -2497,6 +2667,13 @@ pub fn PcgProject.clone_project(p: PcgProject) -> PcgProject {
             })
         }
     }
+    let mmeshes = pe_codec.SortedMap.new<Mesh>()
+    let mkeys = p.model_meshes.keys_cloned()
+    for i in 0u64..mkeys.len() {
+        if p.model_meshes.get_view(mkeys[i]) is .Some(mm) {
+            let _ = mmeshes.insert(mkeys[i].clone(), mm.clone_mesh())
+        }
+    }
     let pcfgs = pe_codec.SortedMap.new<std.json.Value>()
     let ckeys = p.plugin_configs.keys_cloned()
     for i in 0u64..ckeys.len() {
@@ -2511,9 +2688,11 @@ pub fn PcgProject.clone_project(p: PcgProject) -> PcgProject {
         instances: move insts
         recipes: move recs
         assets: move assets
+        model_meshes: move mmeshes
         budgets: p.budgets
         mesh_terrain: p.mesh_terrain
         plugin_configs: move pcfgs
+        ocean_water: p.ocean_water.clone_field()
     }
 }
 

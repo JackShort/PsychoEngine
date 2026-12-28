@@ -1,0 +1,365 @@
+/// Deterministic fingerprint of the inputs to play. Presentation, export and
+/// cache options stay out of a recording's simulation identity. The script
+/// module gets a separate stamp so this works on both sides of a live edit.
+namespace world
+
+priv struct GameHash {
+    h: pe_codec.Blake3Hasher = pe_codec.Blake3Hasher.new()
+}
+
+priv fn GameHash.text(mut key: GameHash, s: str) {
+    key.h.update_u64_le(s.len())
+    key.h.update_str(s)
+}
+
+priv fn GameHash.flag(mut key: GameHash, yes: bool) {
+    key.h.update_u32_le(if yes { 1u32 } else { 0u32 })
+}
+
+priv fn GameHash.strings(mut key: GameHash, ss: [str]) {
+    key.h.update_u64_le(ss.len())
+    for s in ss { key.text(s) }
+}
+
+priv fn GameHash.floats(mut key: GameHash, xs: [f32]) {
+    key.h.update_u64_le(xs.len())
+    for x in xs { key.h.update_f32_le(x) }
+}
+
+priv fn GameHash.value(mut key: GameHash, raw: str) {
+    if raw.is_empty() || raw == "{}" || raw == "[]" { key.text(raw); return }
+    let ordered = pe_codec.canonicalize_json(raw) catch { _ => raw.clone() }
+    key.text(portable_json(ordered) ?? ordered)
+}
+
+priv fn GameHash.values(mut key: GameHash, rows: pe_codec.SortedMap<str>) {
+    key.h.update_u64_le(rows.len())
+    for i in 0u64..rows.len() {
+        key.text(rows.keys_view()[i])
+        key.value(rows.val(i))
+    }
+}
+
+/// Streamed navigation tiles are an export cache. Strip only this field, and
+/// omit the now empty budget object when it was the sole entry.
+priv fn identity_cell_data(move row: std.json.Value, level: u32) -> std.json.Value {
+    if !row.is_object() { return move row }
+    let .Object { keys, values } = move row else { return .Null }
+    let out = std.json.object()
+    for i in 0u64..keys.len() {
+        let name = keys[i]
+        if level == 2u32 && (name == "navigationCacheKib" || name == "navigationCacheKiB") { continue }
+        let val = std.mem.replace(mut values[i], std.json.Value.Null)
+        if (level == 0u32 && name == "stream") || (level == 1u32 && name == "budget") {
+            let inner = identity_cell_data(move val, level + 1u32)
+            if level == 1u32 && inner is .Object { keys: names, .. } && names.len() == 0u64 { continue }
+            out.push(name, inner)
+        } else { out.push(name, val) }
+    }
+    out.finish()
+}
+
+priv fn GameHash.levels(mut key: GameHash, lv: LevelPlan) {
+    key.text("${lv.version}")
+    key.text(lv.initial)
+    key.strings(lv.shared.view_of())
+    key.h.update_u64_le(lv.scenes.len())
+    for scene in lv.scenes {
+        key.text(scene.id)
+        key.strings(scene.roots.view_of())
+        key.strings(scene.tags.view_of())
+        key.text(scene.camera ?? "")
+        key.value(scene.terrain_json ?? "")
+    }
+    key.flag(lv.streamed)
+    key.h.update_u32_le(lv.cell_size)
+    if lv.cells_json is .Some(raw) {
+        if (try std.json.Value.parse(raw)) is .Ok(value) {
+            key.value(identity_cell_data(move value, 0u32).encode())
+        } else { key.text(raw) }
+    } else { key.text("") }
+}
+
+priv fn GameHash.controls(mut key: GameHash, c: ControlPlan) {
+    key.strings(c.suffixes.view_of())
+    key.h.update_u32_le(c.players)
+    key.flag(c.walks)
+    key.flag(c.looks)
+    key.flag(c.look_delta)
+    key.text("${c.cursor}")
+    key.flag(c.invert_y)
+    key.h.update_f64_le(c.move_deadzone)
+    key.h.update_f64_le(c.look_deadzone)
+    key.h.update_f64_le(c.sensitivity)
+    key.h.update_f64_le(c.trigger)
+    key.flag(c.look_preview is .Some(_))
+    if c.look_preview is .Some(camera) {
+        key.h.update_f64_le(camera.yaw_rad)
+        key.h.update_f64_le(camera.pitch_rad)
+        key.h.update_f64_le(camera.max_pitch_deg)
+        key.flag(camera.viewmodel)
+    }
+    key.h.update_u64_le(c.bindings.len())
+    for binding in c.bindings {
+        key.text(binding.id)
+        key.text(binding.label)
+        key.text(binding.supplied_ref ?? "")
+        key.text("${binding.supplied_sign}")
+        key.text("${binding.button}")
+        key.text("${binding.mouse}")
+        key.text("${binding.stick}")
+        key.flag(binding.is_action)
+        key.flag(binding.backwards)
+        key.flag(binding.touch)
+        key.h.update_u64_le(binding.keys.len())
+        for chord in binding.keys { key.text(chord.name()) }
+    }
+}
+
+priv fn GameHash.play(mut key: GameHash, play: Play) {
+    key.value(play.state_json)
+    let physics = JsonBuf.with_capacity(256u64)
+    push_physics_config_json(mut physics, play.physics)
+    key.text(physics.blake3_hex())
+    key.controls(play.controls)
+    key.flag(play.levels is .Some(_))
+    if play.levels is .Some(lv) { key.levels(lv) }
+    key.value(play.navigation_json ?? "")
+    key.value(play.audio_json)
+    key.value(play.sdk_json ?? "")
+    key.value(play.npc_json ?? "")
+    key.value(play.ui_json)
+    key.value(play.params_json)
+    key.value(play.triggers_json)
+    key.value(play.animation_json)
+    key.value(play.sequences_json)
+    key.value(play.network_json ?? "")
+    key.value(play.actor_view_json ?? "")
+}
+
+priv fn GameHash.ground(mut key: GameHash, ground: Terrain, water_y: f32) {
+    key.text("${ground.form}")
+    key.text("${ground.water}")
+    key.h.update_u32_le(ground.seed)
+    key.floats([ground.elevation, ground.relief, ground.wavelength, ground.shore, ground.max_grade, ground.wade_depth, water_y])
+    key.floats(ground.center)
+    key.floats(ground.radius)
+    key.h.update_u64_le(ground.brushes.len())
+    for brush in ground.brushes {
+        key.floats(brush.center)
+        key.floats([brush.radius, brush.core, brush.add])
+        key.text("${brush.level}")
+    }
+    key.flag(ground.field is .Some(_))
+    if ground.field is .Some(field) {
+        key.h.update_u64_le(field.columns)
+        key.h.update_u64_le(field.rows)
+        key.h.update_f32_le(field.spacing)
+        key.floats(field.origin)
+        key.h.update_u64_le(field.cm.len())
+        for v in field.cm { key.h.update_u32_le((v.to_i32() + 32768i32).to_u32()) }
+    }
+}
+
+priv fn GameHash.environment(mut key: GameHash, env: Environment) {
+    key.text("${env.weather()}")
+    key.floats([env.water_y, env.vegetation, env.day_cycle])
+    key.h.update_u32_le(env.terrain_seed)
+    key.text("${env.grade}")
+    key.flag(env.sky is .Some(_))
+    if env.sky is .Some(sky) {
+        key.text(sky.asset ?? "")
+        key.text(sky.tint)
+        key.floats([sky.brightness, sky.yaw, sky.ambient])
+        key.text("${sky.filter}")
+    }
+    key.flag(env.atmosphere is .Some(_))
+    if env.atmosphere is .Some(air) {
+        key.text("${air.clouds}")
+        key.text("${air.volumes}")
+        key.flag(air.sight)
+        key.flag(air.drawn_light)
+        key.flag(air.optics is .Some(_))
+        if air.optics is .Some(o) {
+            key.floats([o.planet_radius_m, o.top_m, o.sea_level_m, o.molecular_height_m, o.aerosol_height_m,
+                o.aerosol_depth, o.aerosol_g, o.aerosol_albedo, o.ozone, o.moon_lux, o.night_gain,
+                o.dark_exposure_stops, o.fog_height_m, o.orbit_period_s])
+            key.floats(o.ground_albedo)
+            key.floats(o.solar_rgb)
+            key.floats(o.moon_rgb)
+            key.flag(o.moon_direction is .Some(_))
+            if o.moon_direction is .Some(v) { key.floats(v) }
+            key.floats(o.orbit_axis)
+        }
+    }
+    key.h.update_u64_le(env.reflection_probes.len())
+    for probe in env.reflection_probes {
+        key.text(probe.id)
+        key.floats(probe.center)
+        key.floats(probe.half_extents)
+        key.flag(probe.capture is .Some(_))
+        if probe.capture is .Some(v) { key.floats(v) }
+        key.text("${probe.fade}")
+        key.h.update_f32_le(probe.strength)
+    }
+}
+
+/// A visual affects the game through clip selection, visibility and imported
+/// motion tracks. Purely cosmetic mesh, texture and color edits are ignored.
+priv fn GameHash.motion(mut key: GameHash, project: Project, e: Entity) {
+    let .Some(v) = e.visual else { key.text(""); key.flag(false); return }
+    key.text(v.clip ?? "")
+    let motion: Option<std.json.Value> = .None
+    if v.asset is .Some(id) && project.assets.get_view(id) is .Some(a) && a.settings.contains("\"motion\"") {
+        if (try std.json.Value.parse(a.settings)) is .Ok(doc) && doc.get_view("motion") is .Some(m) {
+            motion = .Some(m.to_owned())
+        }
+    }
+    key.flag(!v.visible || motion is .Some(_))
+    if v.visible && motion is .None { return }
+    key.flag(v.visible)
+    key.h.update_f32_le(v.speed)
+    key.flag(v.looping)
+    key.floats(v.size)
+    key.floats(v.scale)
+    key.floats(v.rotation)
+    if motion is .Some(m) {
+        key.value(m.encode())
+        if m is .Object { values, .. } {
+            for i in 0u64..values.len() {
+                if values[i].get_view("locomotion") is .Some(_) { key.floats(v.translation); break }
+            }
+        }
+    } else { key.text("") }
+}
+
+priv fn identity_component(name: str) -> bool {
+    if !name.starts_with("world.") { return true }
+    name == "world.RenderTarget" || name == "world.Collider" || name == "world.BendVolume" || name == "world.Clearing"
+}
+
+priv fn GameHash.entity(mut key: GameHash, project: Project, e: Entity, graph: bool, levels: bool) {
+    let actor = e.body is .Some(_) || e.driver is .Some(_)
+    let free = e.emitter is .Some(em) && em.simulation is .Some(sim) && sim.space is .World
+    let count = 0u64
+    for name in e.plugin_data.keys_view() { if identity_component(name) { count += 1u64 } }
+    if !actor && !levels && !graph && !free && count == 0u64 { return }
+    key.text("entity")
+    key.text(e.id)
+    if graph || levels || free || count != 0u64 { key.text(e.parent ?? "") }
+    if graph || levels { key.strings(e.tags.view_of()) }
+    if graph || actor || free || count != 0u64 {
+        key.floats(e.transform.translation)
+        key.floats(e.transform.rotation)
+        key.floats(e.transform.scale)
+    }
+    if graph {
+        key.text(e.name)
+        key.flag(e.light is .Some(_))
+        if e.light is .Some(l) {
+            let out = JsonBuf.with_capacity(192u64)
+            out.push_placed_light(l)
+            key.text(out.blake3_hex())
+        }
+    }
+    if graph || free { key.text("${e.emitter}") }
+    if levels {
+        key.text("${e.camera}")
+        if e.camera is .Some(_) { key.floats(project.position(e)) }
+    }
+    key.flag(e.driver is .Some(_))
+    if e.driver is .Some(driver) {
+        key.value(driver.data)
+        key.flag(driver.hidden)
+        key.text("${driver.receive}")
+    }
+    key.flag(e.body is .Some(_))
+    if e.body is .Some(b) {
+        // The probe hash covers every body control and shape, including all
+        // mesh vertices and surface indices, without allocating mesh JSON.
+        let body = hash_body(b)
+        key.h.update_u64_le(body[0u64])
+        key.h.update_u64_le(body[1u64])
+    }
+    if actor { key.motion(project, e) }
+    key.h.update_u64_le(count)
+    for i in 0u64..e.plugin_data.len() {
+        let name = e.plugin_data.keys_view()[i]
+        if !identity_component(name) { continue }
+        key.text(name)
+        key.value(e.plugin_data.val(i))
+        if name == "world.Collider" { key.values(e.custom_json) }
+        if name == "world.Collider" || name == "world.RenderTarget" || name == "world.BendVolume" || name == "world.Clearing" {
+            key.floats(project.position(e))
+        }
+    }
+}
+
+fn MaterialLibrary.simulation_layout(lib: MaterialLibrary) -> str {
+    if lib.masters.is_empty() && lib.instances.is_empty() && lib.functions.is_empty() { return "" }
+    let key = GameHash {}
+    key.h.update_u64_le(lib.masters.len())
+    for i in 0u64..lib.masters.len() {
+        key.text(lib.masters.keys_view()[i])
+        let spec = lib.masters.val(i)
+        key.h.update_u64_le(spec.params.len())
+        for j in 0u64..spec.params.len() {
+            key.text(spec.params.keys_view()[j])
+            let definition = spec.params.val(j)
+            key.text(definition.kind.shown())
+            key.text("${definition.initial}")
+            key.text("${definition.min}")
+            key.text("${definition.max}")
+            key.text(definition.description ?? "")
+        }
+    }
+    key.h.update_u64_le(lib.instances.len())
+    for i in 0u64..lib.instances.len() {
+        key.text(lib.instances.keys_view()[i])
+        key.text(lib.instances.val(i).parent)
+    }
+    key.strings(lib.functions.keys_view())
+    key.h.finish_hex()
+}
+
+pub fn Project.simulation_identity(project: Project) -> str {
+    let key = GameHash {}
+    key.text("world-6:simulation")
+    key.h.update_u32_le(ENGINE_API)
+    key.h.update_u32_le(project.game.seed)
+    key.h.update_u32_le(project.game.tick_limit)
+    key.text(project.game.rules)
+    key.flag(project.game.play is .Some(_))
+    let graph = false
+    let levels = false
+    if project.game.play is .Some(play) {
+        key.play(play)
+        levels = play.levels is .Some(_)
+        if play.sdk_json is .Some(raw) && ScriptConfig.parse(raw) is .Ok(config) { graph = config.uses_graph() }
+    }
+    if levels {
+        key.text(project.game.id)
+        key.environment(project.game.environment)
+    }
+    key.flag(project.game.terrain is .Some(_))
+    if project.game.terrain is .Some(t) { key.ground(t, project.game.environment.water_y) }
+    key.flag(project.game.budgets is .Some(_))
+    if project.game.budgets is .Some(_) { key.text("${project.budgets()}") }
+    key.flag(project.game.gpu is .Some(_))
+    if project.game.gpu is .Some(gpu) {
+        key.h.update_u64_le(gpu.materials.len())
+        for m in gpu.materials { key.text(m.id) }
+        key.h.update_u64_le(gpu.passes.len())
+        for p in gpu.passes { key.text(p.id) }
+    }
+    key.values(project.game.plugin_configs)
+    key.text(project.material_schema.layout)
+    for e in project.scene.entities { key.entity(project, e, graph, levels) }
+    key.text("scripts")
+    key.h.update_u64_le(project.scripts.len())
+    for i in 0u64..project.scripts.len() {
+        key.text(project.scripts.keys_view()[i])
+        key.text(project.scripts.val(i))
+    }
+    key.h.finish_hex()
+}

@@ -125,3 +125,116 @@ test "a draft can start from a build that was made before a restart" {
         let _ = try std.sys.Fs.remove_tree(root)
     }
 }
+
+test "a flipped last byte in parts.b3 produces a mismatched draft build id even with web template and warm cache" {
+    provide { std.sys.SystemFs, pe.ffi.codecs.CodecsRaw } {
+        let root = "${BUILD_FOLDER_DIR}/corrupt-parts"
+        let fake_home = "${root}/engine-home"
+        let _ = try std.sys.Fs.remove_tree(root)
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        assert (try std.sys.Fs.make_dir_all("${fake_home}/web")).is_ok()
+
+        // Custom web/platform.html template distinct from `pack_default_template` (matching real builds)
+        let web_tmpl = "<!doctype html><html lang=\"en\"><head><meta name=\"build\" content=\"{{BUILD}}\"><title>{{TITLE}}</title><link rel=\"license\" href=\"{{APP}}/${NOTICES_FILENAME}\"></head><body><canvas id=\"world\"></canvas><script type=\"module\" src=\"{{APP}}/main.mjs\"></script></body></html>\n"
+        assert (try std.sys.Fs.write("${fake_home}/web/platform.html", std.bytes.of_str(web_tmpl))).is_ok()
+
+        // Portable project (`ui_json != "null"`) with a movable desk entity
+        let base_proj = Project.blank("desks", "Desks")
+        base_proj.ui_json = "{\"version\":1}"
+        assert base_proj.put_record("ui/config.json", .Some("{\"version\":1}")) is .Ok(_)
+        let desk_patch = "[{\"op\":\"create\",\"id\":\"desk-3\",\"name\":\"Desk 3\",\"at\":[2.4,0.4,0],\"components\":{\"Visual\":{\"kind\":\"box\",\"size\":[1.6,0.8,0.8],\"color\":\"#d8a068\"}}}]"
+        let _ = changed_by(mut base_proj, desk_patch)
+        assert base_proj.find_entity_index("desk-3") is .Some(_)
+
+        let svc = EngineService.local(root, base_proj.clone_project())
+        let sid = match svc.call("session.open", "{}") {
+            .Ok(t) => match parse_json_obj(t) { .Ok(v) => j_opt_str(v, "session") ?? "", .Err(_) => "" }
+            .Err(_) => ""
+        }
+        let .Ok(head) = svc.store.branch_head("main") else { assert false; return }
+        let .Ok(p0) = svc.store.read_revision(head) else { assert false; return }
+
+        // Pack base build with `xr.mjs` (which sorts AFTER `world.json`, just like portable web builds)
+        // and write `manifest.json`, `index.html`, and `parts.b3` using `web_tmpl`!
+        let extra = pe_codec.SortedMap.new<Vec<u8>>()
+        let _ = extra.insert("xr.mjs", std.bytes.of_str("export const xr = 1;\n"))
+        let .Ok(b_base) = pack_project_bundle(p0, extra, ExportOptions.default()) else { assert false; return }
+
+        // Recompute base build ID + manifest using `web_tmpl` (exact parity with `export_web_project`)
+        let mv0 = match parse_json_obj(b_base.manifest_json) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let names = Vec.new<str>()
+        if mv0.get_view("files") is .Some(.Object { keys, .. }) {
+            for i in 0u64..keys.len() { names.push(keys[i].clone()) }
+        }
+        pe_codec.sort_strings(mut names)
+        assert names[names.len() - 1u64] == "xr.mjs"
+
+        let web_bid = compute_build_identity(web_tmpl, false, names.view_of(), b_base.parts.digests.view_of())
+        let web_html = pack_html_page(web_tmpl, web_bid, p0)
+        let web_html_sha = pe_codec.sha256(std.bytes.of_str(web_html).view_of())
+        let old_html_sha = match mv0.get_view("entry") { .Some(ev) => j_opt_str(ev, "sha256") ?? "", .None => "" }
+        let web_manifest = b_base.manifest_json
+            .replace(b_base.build_id, web_bid)
+            .replace(old_html_sha, web_html_sha)
+        let web_manifest_sha = pe_codec.sha256_str(web_manifest)
+
+        let place = build_place(root, web_bid)
+        assert (try std.sys.Fs.make_dir_all(place)).is_ok()
+        assert (try std.sys.Fs.write("${place}/manifest.json", std.bytes.of_str(web_manifest))).is_ok()
+        assert (try std.sys.Fs.write("${place}/index.html", std.bytes.of_str(web_html))).is_ok()
+        assert b_base.parts.write_dir(place) is .Ok(_)
+        assert svc.jobs.pin_build_seal(web_bid, head, web_manifest_sha, "{\"build\":\"${web_bid}\"}") is .Ok(_)
+
+        // Move desk-3 to create next revision
+        let moved_res = match svc.call("scene.patch", "{\"session\":\"${sid}\",\"base\":\"${head}\",\"requestKey\":\"mv-desk-3\",\"ops\":[{\"op\":\"set\",\"entity\":\"desk-3\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[2.6,0.4,0]}]}") {
+            .Ok(t) => t
+            .Err(_) => { assert false; return }
+        }
+        let rev1 = match parse_json_obj(moved_res) { .Ok(v) => j_opt_str(v, "revision") ?? "", .Err(_) => "" }
+        assert !rev1.is_empty()
+        let .Ok(p1) = svc.store.read_revision(rev1) else { assert false; return }
+
+        // 1. Intact `parts.b3`: `refresh_sealed_build_for_draft` selects `web/platform.html` and predicts exact ID
+        assert svc.jobs.refresh_sealed_build_for_draft(svc.store, root, .Some(fake_home.clone()), web_bid) is .Ok(())
+        let ask = "{\"session\":\"${sid}\",\"fromBuild\":\"${web_bid}\",\"revision\":\"${rev1}\"}"
+        let good_draft_json = match svc.call("runtime.draft", ask) { .Ok(t) => t, .Err(_) => { assert false; return } }
+        let good_v = match parse_json_obj(good_draft_json) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        assert j_opt_bool(good_v, "draft", false)
+        let real_next_id = j_opt_str(good_v, "build") ?? ""
+        assert is_valid_build_id(real_next_id) && real_next_id != web_bid
+        // Verify exact match against direct computation with `p1`'s world.json
+        let expected_next_id = match b_base.parts.with_world(web_manifest, p1, std.bytes.of_str(p1.played_json()).view_of(), web_tmpl, false) {
+            .Ok(.Some(id)) => id
+            _ => { assert false; return }
+        }
+        assert real_next_id == expected_next_id
+
+        // 2. Flip the last byte of `.engine/builds/<web_bid>/parts.b3` on disk (while `web_bid` is
+        //    already cached in `svc.jobs.sealed_builds`!) — mirrors `hand-editing.test.mjs:487-488`.
+        let parts_path = "${place}/${PARTS_FILE_NAME}"
+        let raw_parts = match (try std.sys.Fs.read(parts_path)) { .Ok(b) => move b, .Err(_) => { assert false; return } }
+        let last_idx = raw_parts.len() - 1u64
+        raw_parts[last_idx] = raw_parts[last_idx] ^ 1u8
+        assert (try std.sys.Fs.write(parts_path, raw_parts)).is_ok()
+
+        // Re-refresh from disk -> must NOT keep stale cached `parts` AND must NOT fall back to
+        // `pack_default_template` (which would falsely return `draft: false` / "has another player").
+        assert svc.jobs.refresh_sealed_build_for_draft(svc.store, root, .Some(fake_home.clone()), web_bid) is .Ok(())
+        let bad_draft_json = match svc.call("runtime.draft", ask) { .Ok(t) => t, .Err(_) => { assert false; return } }
+        let bad_v = match parse_json_obj(bad_draft_json) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        assert j_opt_bool(bad_v, "draft", false)
+        let wrong_next_id = j_opt_str(bad_v, "build") ?? ""
+        assert is_valid_build_id(wrong_next_id)
+        assert wrong_next_id != real_next_id && wrong_next_id != web_bid
+
+        // 3. A genuinely different player HTML template in `fake_home/web/platform.html` MUST still
+        //    reject drafting with `"the build that runs has another player"`.
+        let other_tmpl = "<!doctype html><html><body>different player {{BUILD}} {{TITLE}} {{APP}}</body></html>\n"
+        assert (try std.sys.Fs.write("${fake_home}/web/platform.html", std.bytes.of_str(other_tmpl))).is_ok()
+        assert svc.jobs.refresh_sealed_build_for_draft(svc.store, root, .Some(fake_home), web_bid) is .Ok(())
+        let rejected_json = match svc.call("runtime.draft", ask) { .Ok(t) => t, .Err(_) => { assert false; return } }
+        let rej_v = match parse_json_obj(rejected_json) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        assert !j_opt_bool(rej_v, "draft", true)
+        assert j_opt_str(rej_v, "reason") == .Some("the build that runs has another player")
+    }
+}

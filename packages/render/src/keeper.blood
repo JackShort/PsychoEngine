@@ -40,6 +40,8 @@ pub struct Keeper {
     pub limits: PoolLimits
     /// What was counted for each buffer and image, by its number on the device
     held: Vec<Option<KeeperEntry>>
+    name_of: std.Map<str, u32> = std.Map.new<str, u32>()
+    names: Vec<str> = []
     /// What was given back and goes with the next submission
     leaving: Vec<KeeperEntry>
     /// What was given back, and what the card still holds because it may be reading it
@@ -50,7 +52,7 @@ pub struct Keeper {
 
 /// A thing on the card, the pool that it came from, and the bytes that were counted there.
 @derive(Copy)
-priv struct KeeperEntry { lease: gpu.ResourceId, slot: u64, bytes: u64 }
+priv struct KeeperEntry { lease: gpu.ResourceId, slot: u64, bytes: u64, name: u32 = 0u32 }
 
 /// A submission, and the bytes that go when the card has finished it.
 @derive(Copy)
@@ -67,6 +69,45 @@ pub fn Keeper.new(width: u32, height: u32, limit: u64) -> Keeper { Keeper.within
 /// With a limit for each pool
 pub fn Keeper.within(width: u32, height: u32, limits: PoolLimits) -> Keeper {
     Keeper { dev: pe_gpu_abi.GpuDevice.new(width, height, 1u64), bytes: [0u64; 4], limits, held: [], leaving: [], parting: 0u64, flights: [] }
+}
+
+
+priv fn allocation_row(mut w: std.json.Writer, id: str, bytes: u64) {
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_u64("bytes", bytes)
+    w.end_object()
+}
+
+/// Report the actual image and buffer sizes owned by this device. Repeated
+/// names include all live instances. The two near sun maps share a texture.
+pub fn Keeper.write_allocations(k: Keeper, mut w: std.json.Writer) {
+    let totals = Vec.filled<u64>(k.names.len(), 0u64)
+    for entry in k.held {
+        if entry is .Some(h) { totals[h.name.to_u64()] += h.bytes }
+    }
+    let (wide, cache) = (0u64, 0u64)
+    w.key("allocations")
+    w.begin_array()
+    for i in 0u64..totals.len() {
+        if totals[i] == 0u64 { continue }
+        let name = k.names[i]
+        if name == "sun cascades" {
+            allocation_row(mut w, "near sun", totals[i] / 2u64)
+            allocation_row(mut w, "far sun", totals[i] / 2u64)
+        } else if name == "distant sun" || name == "distant sun pose" {
+            wide += totals[i]
+        } else if name == "sun static depth pool" {
+            cache += totals[i]
+        } else if name == "scene behind glass" {
+            allocation_row(mut w, "refraction scene", totals[i])
+        } else {
+            allocation_row(mut w, name, totals[i])
+        }
+    }
+    allocation_row(mut w, "distantSun", wide)
+    allocation_row(mut w, "sunStaticCache", cache)
+    w.end_array()
 }
 
 pub fn Keeper.total(k: Keeper) -> u64 { k.bytes[0u64] + k.bytes[1u64] + k.bytes[2u64] + k.bytes[3u64] }
@@ -87,10 +128,19 @@ priv fn Keeper.fits(k: Keeper, label: str, wanted: u64) fails { KeepError } {
     if wanted > left { fail .Full { label: label.clone(), wanted, left } }
 }
 
-priv fn Keeper.hold(mut k: Keeper, id: u32, lease: gpu.ResourceId, pool: Pool, bytes: u64) {
+priv fn Keeper.hold(mut k: Keeper, id: u32, lease: gpu.ResourceId, pool: Pool, bytes: u64, label: str) {
+    let name = match k.name_of.lookup(label) {
+        .Some(index) => index
+        .None => {
+            let index = k.names.len().to_u32()
+            k.names.push(label.clone())
+            k.name_of.insert(label.clone(), index)
+            index
+        }
+    }
     let at = id.to_u64()
     while k.held.len() <= at { k.held.push(.None) }
-    k.held[at] = .Some(KeeperEntry { lease, slot: pool.slot(), bytes })
+    k.held[at] = .Some(KeeperEntry { lease, slot: pool.slot(), bytes, name })
     k.bytes[pool.slot()] += bytes
 }
 
@@ -147,7 +197,7 @@ pub fn Keeper.buffer(mut k: Keeper, pool: Pool, label: str, size: u64, usage: u3
     let whole = (if size < 16u64 { 16u64 } else { size } + 3u64) / 4u64 * 4u64
     k.fits(label, whole)?
     let made = k.dev.create_buffer(label, gpu.BufferDesc { size: whole, usage: gpu.BufferUsage.from_bits(usage | gpu.BUF_COPY_DST) })?
-    k.hold(made.id, made.lease, pool, whole)
+    k.hold(made.id, made.lease, pool, whole, label)
     made
 }
 
@@ -165,7 +215,7 @@ pub fn Keeper.image(mut k: Keeper, pool: Pool, label: str, desc: pe_gpu_abi.Imag
     let Some(size) = image_bytes(desc) else { fail .Format { label: label.clone(), format: desc.format } }
     k.fits(label, size)?
     let made = k.dev.create_image(label, desc)?
-    k.hold(made.id, made.lease, pool, size)
+    k.hold(made.id, made.lease, pool, size, label)
     made
 }
 
@@ -242,3 +292,9 @@ pub fn Keeper.finished(mut k: Keeper, number: u64) {
 
 /// How many submissions the card may still work on.
 pub fn Keeper.in_flight(k: Keeper) -> u64 { k.flights.len() }
+
+/// The submission number of the oldest still-in-flight stream, for backpressure waits.
+pub fn Keeper.oldest_flight(k: Keeper) -> Option<u64> {
+    if k.flights.is_empty() { return .None }
+    k.flights[0u64].number
+}

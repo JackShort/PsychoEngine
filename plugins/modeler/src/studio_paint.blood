@@ -1,0 +1,155 @@
+/// A row of the preview sheet shares one posed mesh and camera. All unlit
+/// views read the same visible triangle and the same texture footprint.
+namespace pe_modeler
+
+priv fn glass_over(under:Vec3,h:StudioHit,scene:StudioScene,l:StudioLight)->Vec3 {
+    let (body,shine)=studio_body(l,scene.camera,h.at,h.view,h.geo,h.normal,h.look,true)
+    let edge=1.0f32-kernel.single.share(DVec3.dot(h.normal,h.view).to_f32())
+    let film=h.look.opacity+(1.0f32-h.look.opacity)*0.5f32*edge*edge
+    let veil=1.0f32-0.8f32*kernel.single.share(kernel.single.max_element(h.look.glow))
+    let through=kernel.single.lerp(under,preview_tone(body),film)*veil
+    through+(preview_tone(shine)-preview_tone(Vec3.ZERO))*(Vec3.ONE-through)
+}
+
+priv fn studio_pixel(model:kernel.Model,scene:StudioScene,l:StudioLight,v:Visibility,wire:bool,i:u64)->[u8;3] {
+    let x=i%scene.size[0].to_u64();let y=i/scene.size[0].to_u64()
+    let base=i*v.samples
+    let sum=Vec3.ZERO
+    let done=[false;4]
+    for s in 0..v.samples {
+        if done[s] {continue}
+        let a=base+s
+        let hit=v.hits[a]
+        let middle=offset(s,v.samples)
+        let count=1.0f64
+        if v.heads[a]==NO_FACE {
+            for k in (s+1)..v.samples {
+                if v.hits[base+k].id==hit.id && v.heads[base+k]==NO_FACE {
+                    done[k]=true;middle=middle+offset(k,v.samples);count+=1.0
+                }
+            }
+        }
+        let px=x.to_f64()+middle.x/count;let py=y.to_f64()+middle.y/count
+        let color=if hit.id==NO_FACE {
+            studio_floor(l,scene,px,py)
+        } else if hit.id==CUT_FACE {
+            cut_color(v,a,x,y)
+        } else {
+            let face=scene.faces[hit.id.to_u64()]
+            let h=studio_hit(model,scene,face,px,py)
+            let lit=if h.back && !face.tuft {
+                kernel.preview.hex(0xff00d4)*(0.4+0.6*kernel.max(DVec3.dot(h.normal,h.view),0.0)).to_f32()
+            } else {
+                let (body,shine)=studio_body(l,scene.camera,h.at,h.view,h.geo,h.normal,h.look,false)
+                preview_tone(body+shine)
+            }
+            if wire {wire_color(lit,scene.camera,face,h)} else {lit}
+        }
+        let next=v.heads[a]
+        let ghost=0.0f32
+        while next!=NO_FACE && hit.id!=CUT_FACE {
+            let g=v.glass[next.to_u64()]
+            next=g.next
+            if g.hit.depth>=hit.depth {continue}
+            let face=scene.faces[g.hit.id.to_u64()]
+            let h=studio_hit(model,scene,face,px,py)
+            if face.ghost {
+                let edge=1.0f32-kernel.single.share(DVec3.dot(h.normal,h.view).to_f32())
+                ghost=(0.10f32+0.45f32*edge*edge)*(if hit.id==NO_FACE {1.0f32} else {0.3f32})
+            } else {color=glass_over(color,h,scene,l)}
+        }
+        if ghost>0.0f32 {color=kernel.single.lerp(color,kernel.preview.hex(0x5d6b7c),ghost)}
+        sum=sum+color*count.to_f32()
+    }
+    encoded(sum*(1.0f32/v.samples.to_f32()))
+}
+
+priv fn visible_depths(v:Visibility)->Vec<f32> {
+    let count=v.hits.len()/v.samples
+    let depths=Vec.with_capacity<f32>(count)
+    for i in 0..count {
+        let best=v.hits[i*v.samples].depth
+        for s in 1u64..v.samples {best=kernel.single.min(best,v.hits[i*v.samples+s].depth)}
+        depths.push(best)
+    }
+    depths
+}
+
+fn studio_beauty(model:kernel.Model,scene:StudioScene,wire:bool,marks:[kernel.check.Finding])->Picture {
+    let (w,h)=(scene.size[0],scene.size[1])
+    let visibility=studio_visibility(scene,true)
+    let light=make_studio_light(scene)
+    let colors=kernel.check.each<[u8;3]>(w.to_u64()*h.to_u64(),512,|i:u64|->[u8;3] {studio_pixel(model,scene,light,visibility,wire,i)})
+    let rgba=Vec.with_capacity<u8>(colors.len()*4)
+    for c in colors {rgba.push(c[0]);rgba.push(c[1]);rgba.push(c[2]);rgba.push(255)}
+    let pic=Picture {width:w,height:h,rgba:move rgba}
+    let depths=visible_depths(visibility)
+    let cam=scene.camera
+    draw_ruler(mut pic,cam.scale_at(cam.depth),cam.perspective,false)
+    draw_axes(mut pic,cam.right,cam.up,cam.back,depths)
+    pic.plate(0,0,label_scale(w,h),cam.label)
+    model_callouts(mut pic,model,scene,marks,depths)
+    pic
+}
+
+priv fn studio_pass(model:kernel.Model,scene:StudioScene,wire:bool,pass:str,v:Visibility,depths:[f32])->Picture {
+    let (w,h)=(scene.size[0],scene.size[1])
+    let silhouette=pass=="silhouette"
+    let values=Vec.filled<[f32;4]>(v.hits.len(),[0.0f32;4])
+    let lines=Vec.filled<f32>(if wire {v.hits.len()} else {0u64},0.0f32)
+    for i in 0..v.hits.len() {
+        let id=v.hits[i].id
+        if id==NO_FACE {continue}
+        if silhouette {values[i]=[0.004f32,0.004f32,0.004f32,1.0f32];continue}
+        if id==CUT_FACE {continue}
+        let px=(i%w.to_u64()).to_f64()+0.5
+        let py=(i/w.to_u64()).to_f64()+0.5
+        let f=scene.faces[id.to_u64()]
+        let hit=studio_hit(model,scene,f,px,py)
+        values[i]=studio_value(pass,scene.camera,f,hit,px,py)
+        if wire {lines[i]=wire_color(Vec3.ONE,scene.camera,f,hit).x}
+    }
+    let pic=display_pass(if silhouette {"albedo"} else {pass},scene.size,values,1.0f32,if silhouette {MODEL_WHITE} else {MODEL_DARK})
+    if silhouette {return pic}
+    for i in 0..v.hits.len() {
+        let id=v.hits[i].id
+        if id==NO_FACE {continue}
+        if id==CUT_FACE {
+            let c=encoded(cut_color(v,i,i%w.to_u64(),i/w.to_u64()))
+            for k in 0u64..3 {pic.rgba[4*i+k]=c[k]}
+        } else if wire && lines[i]<1.0f32 {
+            let px=(i%w.to_u64()).to_f64()+0.5
+            let py=(i/w.to_u64()).to_f64()+0.5
+            let f=scene.faces[id.to_u64()]
+            let hit=studio_hit(model,scene,f,px,py)
+            let rgb=|k:u64|->f32 {kernel.preview.linear(pic.rgba[4*i+k].to_f32()/255.0f32)}
+            let c=encoded(wire_color(Vec3.new(rgb(0),rgb(1),rgb(2)),scene.camera,f,hit))
+            for k in 0u64..3 {pic.rgba[4*i+k]=c[k]}
+        }
+    }
+    let cam=scene.camera
+    draw_ruler(mut pic,cam.scale_at(cam.depth),cam.perspective,true)
+    draw_axes(mut pic,cam.right,cam.up,cam.back,depths)
+    pic.plate(0,0,label_scale(w,h),"$pass: ${cam.label}")
+    pic
+}
+
+pub fn render_model_tile(model:kernel.Model,shot:PreviewShot,w:u32,h:u32,marks:[kernel.check.Finding])->Picture {
+    let scene=studio_scene(model,shot,[w,h])
+    if shot.pass=="beauty" {return studio_beauty(model,scene,shot.wireframe,marks)}
+    let v=studio_visibility(scene,false)
+    studio_pass(model,scene,shot.wireframe,shot.pass,v,visible_depths(v))
+}
+
+pub fn render_model_row(model:kernel.Model,s:PreviewShot,size:[u32;2],marks:[kernel.check.Finding],passes:[str])->Vec<Picture> {
+    let scene=studio_scene(model,s,size)
+    if passes.is_empty() || (passes.len()==1 && passes[0]=="beauty") {return [studio_beauty(model,scene,s.wireframe,marks)]}
+    let v=studio_visibility(scene,false)
+    let depth=visible_depths(v)
+    let pics:Vec<Picture>=[]
+    for pass in passes {
+        if pass=="beauty" {pics.push(studio_beauty(model,scene,s.wireframe,marks))}
+        else {pics.push(studio_pass(model,scene,s.wireframe,pass,v,depth))}
+    }
+    pics
+}

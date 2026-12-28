@@ -184,11 +184,70 @@ test "a camera is read as scripts write it" {
         ("{\"eye\":[0,0,0],\"target\":[0,0,0],\"fov\":60}", "camera requires distinct eye and target")
         ("{\"eye\":[0,0,0],\"target\":[0,0,1],\"fov\":4}", "camera requires distinct eye and target")
         ("{\"eye\":[0,0,0],\"target\":[0,0,1]}", "camera.fov: is missing")
-        ("{\"eye\":[0,0,0],\"target\":[0,0,1],\"fov\":60,\"up\":[0,1,0]}", "camera.up: ")
+        ("{\"eye\":[0,0,0],\"target\":[0,0,1],\"fov\":60,\"up\":[0,0,0]}", "camera.up needs a direction")
         ("{\"eye\":[0,0,0],\"target\":[0,0,1],\"fov\":60,\"zoom\":2}", "camera.zoom: ")
     ]
     for (text, start) in wrong {
         let .Err(e) = Lens.from_json(text) else { assert false; return }
         assert e.starts_with(start)
     }
+}
+
+test "a diffuse probe target is optional and independent of the camera ray" {
+    let .Ok(a) = Lens.from_json(r#"{"eye":[1,70,55],"target":[1,37,4],"fov":36}"#) else { assert false; return }
+    let .Ok(b) = Lens.from_json(r#"{"eye":[1,70,55],"target":[1,37,4],"fov":36,"probeTarget":[5,7,-6]}"#) else { assert false; return }
+    assert a.probes_between(a, 0.4f32) is .None
+    let plain = JsonBuf.with_capacity(128u64)
+    push_lens_json(mut plain, a)
+    assert !plain.into_str().contains("probeTarget")
+    let mid = b.probes_between(a, 0.5f32)
+    assert mid == .Some([3.0f32, 22.0f32, -1.0f32])
+    assert a.probes_between(b, 0.5f32) == mid
+    assert a.eye == b.eye && a.target == b.target
+    b.cut = true
+    assert b.probes_between(a, 0.1f32) == b.probe_target
+    let saved = JsonBuf.with_capacity(128u64)
+    push_lens_json(mut saved, b)
+    let .Ok(restored) = Lens.from_json(saved.into_str()) else { assert false; return }
+    assert restored == b
+    for bad in [100001.0f32, std.f32.from_bits(0x7fc00000u32), -std.f32.INFINITY] {
+        b.probe_target = .Some([0.0f32, bad, 0.0f32])
+        assert !b.is_valid()
+        assert Lens.validate_probe_target(b.probe_target) is .Err(_)
+    }
+    let .Err(message) = Lens.from_json(r#"{"eye":[1,70,55],"target":[1,37,4],"fov":36,"probeTarget":[1,-100001,3]}"#) else { assert false; return }
+    assert message.contains("probeTarget")
+}
+
+
+test "camera arm requests retain defaults, subject binding, clip planes and ordered interpolation" {
+    let .Ok(old) = Lens.from_json(r#"{"eye":[0,1,3],"target":[0,1,0],"fov":48,"arm":{"ignore":"hero","subjects":[[1,0,0,1]]}}"#) else { assert false; return }
+    let .Ok(now) = Lens.from_json(r#"{"eye":[0,1,3],"target":[0,1,0],"fov":48,"up":[0,1,0],"nearMeters":0.1,"farMeters":900,"viewmodelFov":85,"viewmodelNearMeters":0.04,"viewmodel":false,"arm":{"ignore":"hero","lookAhead":0.1,"maxFov":90,"subjects":[[3,0,0,1.5]]}}"#) else { assert false; return }
+    assert old.arm is .Some(arm) && arm.max_fov is .None && arm.look_ahead is .None && arm.radius == 0.45f32
+    let half = now.interpolated(old, 0.5f32)
+    assert half.arm is .Some(a) && a.subjects[0u64] == [2.0f32, 0.0f32, 0.0f32, 1.25f32]
+    assert half.viewmodel_fov == .Some(66.5f32) && half.far_meters == .Some(695.0f32)
+    assert half.upright() == pe_math.Vec3.unit_y()
+    let kept = JsonBuf.with_capacity(512u64)
+    push_lens_json(mut kept, now)
+    let .Ok(loaded) = Lens.from_json(kept.into_str()) else { assert false; return }
+    assert loaded == now
+    let cut = now
+    cut.cut = true
+    assert cut.interpolated(old, 0.5f32).arm == now.arm
+    cut.shift_subjects([1.0f32, 2.0f32, -3.0f32])
+    assert cut.arm is .Some(b) && b.subjects[0u64] == [2.0f32, -2.0f32, 3.0f32, 1.5f32]
+}
+
+test "camera arm invalid requests never become live" {
+    for arm in [
+        r#"{"speed":2}"#, r#"{"margin":0.49}"#, r#"{"minimum":-1}"#, r#"{"returnHalfLife":0}"#,
+        r#"{"lookAhead":0.31}"#, r#"{"lookAhead":-0.01}"#, r#"{"maxFov":170}"#,
+        r#"{"subjects":[[0,0,0,-1]]}"#, r#"{"ignore":"@terrain"}"#,
+        r#"{"subjects":[[0,0,0,1],[0,0,0,1],[0,0,0,1],[0,0,0,1],[0,0,0,1],[0,0,0,1],[0,0,0,1],[0,0,0,1],[0,0,0,1]]}"#
+    ] {
+        assert Lens.from_json("{\"eye\":[0,1,3],\"target\":[0,1,0],\"fov\":48,\"arm\":${arm}}") is .Err(_)
+    }
+    assert Lens.from_json(r#"{"eye":[0,1,10001],"target":[0,1,0],"fov":48,"arm":{}}"#) is .Err(_)
+    assert Lens.from_json(r#"{"eye":[0,1,2],"target":[0,1,0],"fov":48,"nearMeters":5,"farMeters":4}"#) is .Err(_)
 }

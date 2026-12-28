@@ -1,0 +1,269 @@
+/// Binary glTF 2.0 (`.glb`) writer, validator, receipt/contents analyzer, budget enforcer,
+/// and `model.export` command (1:1 port of `origin/main:plugins/modeler/src/export/`).
+namespace pe_modeler
+
+priv const GLB_MAGIC: u32 = 0x46546C67u32 // "glTF"
+priv const GLB_VERSION: u32 = 2u32
+priv const GLB_CHUNK_JSON: u32 = 0x4E4F534Au32 // "JSON"
+priv const GLB_CHUNK_BIN: u32 = 0x004E4942u32  // "BIN\0"
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct GlbIssue {
+    pub severity: str
+    pub code: str
+    pub at: str
+    pub message: str
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct ExportBudget {
+    @std.Json(omit_empty) pub triangles: Option<u64> = .None
+    @std.Json(omit_empty) pub vertices: Option<u64> = .None
+    @std.Json(omit_empty) pub bytes: Option<u64> = .None
+    @std.Json(omit_empty) pub materials: Option<u64> = .None
+    @std.Json(omit_empty) pub bones: Option<u64> = .None
+    @std.Json(omit_empty) pub max_texture: Option<u32> = .None
+}
+
+priv fn pad_bin_4(mut bin: Vec<u8>) {
+    while (bin.len() % 4u64) != 0u64 { bin.push(0u8) }
+}
+
+/// Validate a binary glTF 2.0 (`.glb`) buffer against core glTF 2.0 structural rules.
+pub fn validate_glb_bytes(bytes: [u8]) -> Vec<GlbIssue> {
+    let issues = Vec.new<GlbIssue>()
+    if bytes.len() < 20u64 {
+        issues.push(GlbIssue { severity: "error", code: "glb_truncated", at: "header", message: "GLB is shorter than 20 bytes." })
+        return issues
+    }
+    if art.read_u32_le(bytes, 0u64) != GLB_MAGIC {
+        issues.push(GlbIssue { severity: "error", code: "glb_magic", at: "header", message: "Invalid GLB magic (expected glTF)." })
+        return issues
+    }
+    if art.read_u32_le(bytes, 4u64) != GLB_VERSION {
+        issues.push(GlbIssue { severity: "error", code: "glb_version", at: "header", message: "GLB version must be 2." })
+    }
+    let total = art.read_u32_le(bytes, 8u64).to_u64()
+    if total != bytes.len() {
+        issues.push(GlbIssue { severity: "error", code: "glb_length", at: "header", message: "GLB header length ($total) does not match byte length (${bytes.len()})." })
+    }
+    let jlen = art.read_u32_le(bytes, 12u64).to_u64()
+    let jtype = art.read_u32_le(bytes, 16u64)
+    if jtype != GLB_CHUNK_JSON || 20u64 + jlen > bytes.len() {
+        issues.push(GlbIssue { severity: "error", code: "glb_json_chunk", at: "chunk[0]", message: "Missing or truncated JSON chunk." })
+        return issues
+    }
+    let jtxt = std.text.from_utf8_slice(bytes[20u64..(20u64 + jlen)]) catch {
+        _ => {
+            issues.push(GlbIssue { severity: "error", code: "glb_json_utf8", at: "chunk[0]", message: "JSON chunk is not valid UTF-8." })
+            return issues
+        }
+    }
+    let doc = std.json.Value.parse(jtxt) catch {
+        _ => {
+            issues.push(GlbIssue { severity: "error", code: "glb_json_parse", at: "chunk[0]", message: "JSON chunk failed to parse." })
+            return issues
+        }
+    }
+    let bin_len = if 20u64 + jlen + 8u64 <= bytes.len() && art.read_u32_le(bytes, 20u64 + jlen + 4u64) == GLB_CHUNK_BIN {
+        art.read_u32_le(bytes, 20u64 + jlen).to_u64()
+    } else { 0u64 }
+
+    // Check glTF asset version.
+    match doc.get_view("asset") {
+        .Some(av) => {
+            if av.get_view("version") is .Some(.Str { value }) {
+                if !value.starts_with("2.") {
+                    issues.push(GlbIssue { severity: "error", code: "gltf_version", at: "asset.version", message: "glTF asset.version must be 2.0." })
+                }
+            } else {
+                issues.push(GlbIssue { severity: "error", code: "gltf_asset_version", at: "asset", message: "Missing asset.version." })
+            }
+        }
+        .None => issues.push(GlbIssue { severity: "error", code: "gltf_asset", at: "root", message: "Missing required `asset` object." })
+    }
+    let bin_start=28u64+jlen
+    if bin_start>bytes.len() || bin_len>bytes.len()-bin_start || jlen%4!=0 || bin_len%4!=0 {
+        glb_issue(mut issues,"GLB_CHUNK_TOO_BIG","/buffers","Unaligned or truncated BIN chunk.")
+    } else {
+        glb_document_check(mut issues,doc,bytes[bin_start..bin_start+bin_len])
+    }
+    issues
+}
+
+priv fn glb_level(args:std.json.Value)->Option<u64> fails {pe_plugin.PluginError} {
+    let .Some(v)=args.get_view("level") else {return .None}
+    if v is .Number{value} {
+        let parsed:Option<u64> = try std.num.parse_u64(value.text)
+        if parsed is .Some(i) {return .Some(i)}
+    }
+    fail pe_plugin.refused("no_such_level","Level must be a whole number. 0 is the finest.","{}")
+}
+
+priv fn glb_nodes_answer(set:MeshSet,model:Option<kernel.Model>,clips:Vec<str>,bones:u64)->str {
+    let report=Fields.new()
+    report.put("bones",bones)
+    report.put("clips",clips)
+    if model is .Some(m) {
+        let joints=0u64
+        let sockets=0u64
+        for p in m.parts {if p.joint is .Some(_) {joints+=1};sockets+=p.sockets.len()}
+        report.put("parts",m.parts.len())
+        report.put("joints",joints)
+        report.put("sockets",sockets)
+    } else {
+        let shapes=0u64
+        for row in set.rig.morphs {shapes+=row.targets.len()}
+        report.put("parts",set.rig.nodes.len())
+        report.put("shapes",shapes)
+    }
+    report.text()
+}
+
+/// Assemble both the display file and its account from the same typed streams.
+/// Validate the uncompressed file first. Compression can alter the transport
+/// encoding but never waive a mesh, rig, or animation check.
+priv fn glb_publish(mut ctx:pe_plugin.AuthorCtx,id:str,path:str,args:std.json.Value,set:MeshSet,model:Option<kernel.Model>,
+                    lower:Vec<MeshSet>,coverage:Vec<f64>,budget:ExportBudget,mut reply:Fields) fails {pe_plugin.PluginError} {
+    if set.triangle_count()==0 {fail pe_plugin.refused("model_empty","The model has no triangles to export.","{}")}
+    let tangents:Option<bool> = match args.get_view("tangents") {.Some(.Bool{value})=>.Some(value),_=>.None}
+    let compress=bool_arg(args,"compress",false)
+    let archive=GlbArchive{}
+    let limit=(budget.max_texture ?? 16384u32).to_u64()
+    let pages=glb_paint(mut archive,set,model,limit)?
+    glb_nodes(mut archive,id,set,model,pages,tangents,lower,coverage)
+    let clips=glb_clips(mut archive,set)
+    let bones=0u64
+    for skin in set.rig.skins {bones+=skin.joints.len()}
+    if model is .Some(m) {bones=if m.skeleton is .Some(sk) {sk.bones.len()} else {0u64}}
+    let file=glb_finish(id,archive,false)
+    let issues=validate_glb_bytes(file.bytes)
+    for issue in issues {
+        if issue.severity=="error" {
+            let problem=Fields.new()
+            problem.put("issues",issues)
+            fail pe_plugin.refused("export_invalid","The file would break a glTF rule: ${issue.code} ${issue.at} ${issue.message}",problem.text())
+        }
+    }
+    if compress {
+        let before=file.bytes.len()
+        file=glb_finish(id,archive,true)
+        let packed=Fields.new()
+        packed.put("from",before)
+        packed.put("to",file.bytes.len())
+        packed.put("moved",std.f64.ceil(file.moved.to_f64()*1.0e7)/1.0e7)
+        packed.put("needs",file.needs)
+        reply.raw("compressed",packed.text())
+    }
+    let (contents,parts)=glb_contents(set,lower,archive,file,bones)
+    glb_hold(budget,file,set,archive,bones,contents,move parts,compress)?
+    if !archive.smaller.is_empty() {reply.raw("smaller",glb_list(archive.smaller))}
+    reply.put("format","glb")
+    reply.put("path",path)
+    reply.put("bytes",file.bytes.len())
+    reply.put("digest",ctx.keep("glb",move file.bytes))
+    reply.put("revision",ctx.revision)
+    reply.put("triangles",set.triangle_count())
+    reply.raw("nodes",glb_nodes_answer(set,model,clips,bones))
+    reply.raw("contents",contents)
+    reply.put("issues",issues)
+}
+
+pub fn export_model(mut ctx:pe_plugin.AuthorCtx,args_json:str)->str fails {pe_plugin.PluginError} {
+    let cache = kernel.eval.Cache.new()
+    cached_export_model(mut cache, mut ctx, args_json)?
+}
+
+fn cached_export_model(
+    mut cache: kernel.eval.Cache, mut ctx: pe_plugin.AuthorCtx, args_json: str,
+) -> str fails { pe_plugin.PluginError } {
+    let args=std.json.Value.parse(args_json) catch {_=>fail pe_plugin.refused("invalid_request","Arguments must be JSON.","{}")}
+    let .Some(id)=text_arg(args,"id") else {fail pe_plugin.refused("invalid_request","model.export needs `id`.","{}")}
+    let path=text_arg(args,"path") ?? "dist/${id}.glb"
+    if (!path.starts_with("dist/") && !(path.starts_with("/") && path.contains("/dist/"))) ||
+       !std.text.lower(path).ends_with(".glb") || path.contains("/../") || path.contains("\\") {
+        fail pe_plugin.refused("bad_export_path","`$path` is not a .glb beneath dist.","{\"fix\":\"path: dist/models/lamp.glb\"}")
+    }
+    let budget=glb_budget(args)?
+    let level=glb_level(args)?
+    let reply=Fields.new()
+    let notices=Vec.new<str>()
+    let (asset,mf,_)=load_vmd1_asset(mut ctx,id)?
+    if asset.get_view("settings") is .Some(settings) && settings.get_view(RECORD_FIELD) is .Some(value) {
+        let record=Record.read(id,std.json.encode(value))?
+        let rebuilt=cached_rebuild(mut cache, mut ctx,record,.None)?
+        let (facts,_,_)=build_model_facts(rebuilt.model)
+        if Record.describe(rebuilt.model,facts).digest!=record.digest {
+            fail pe_plugin.refused("model_changed","This engine builds `$id` differently. Run model.build again before exporting.","{}")
+        }
+        if record.quality=="draft" {reply.put("notice","The model was built as a draft. Build it with quality: \"standard\" and export again for the finished one.")}
+        if !record.shared.is_empty() { notices.push(shared_notice(record.shared, true)) }
+        if !rebuilt.missing.is_empty() { reply.put("findings", [f.to_json() for f in rebuilt.missing]) }
+        let set=portable_recipe_mesh(rebuilt.model,.Exact)
+        let lower=Vec.new<MeshSet>()
+        let coverage=Vec.new<f64>()
+        let counts=Vec.new<u64>()
+        let one=level ?? 0u64
+        if one>0 || (level is .None && bool_arg(args,"levels",true)) {
+            let wants=recipe_levels(rebuilt.doc.finish,set.triangle_count())?
+            if one>wants.len() {
+                fail pe_plugin.refused("no_such_level","The recipe gives this model ${wants.len()} cheaper levels.","{\"fix\":\"finish({ levels: [2000, 300] })\"}")
+            }
+            if !wants.is_empty() {
+                if for w in wants {if level_baked(w) {break true}} else {false} {
+                    notices.push("In the file all levels wear the textures of the model. The maps of their own are only in the asset.")
+                }
+                let count=if one==0 {wants.len()} else {one}
+                for i in 0..wants.len() {
+                    wants[i].maps=.None
+                    wants[i].shell=.Some(false)
+                }
+                let cuts=level_chains(set,mesh_rest(set),wants[0..count])
+                for i in 0..count {
+                    let .Some(candidate)=cuts[i].take() else {
+                        fail pe_plugin.refused("levels_empty","No mesh remains for this level.","{}")
+                    }
+                    if one>0 {
+                        if one==i+1 {
+                            counts.push(candidate.row.triangles)
+                            set=move candidate.set
+                            break
+                        }
+                    } else {
+                        counts.push(candidate.row.triangles)
+                        coverage.push(kernel.min(1.0,candidate.row.good_to.to_f64()/1080.0))
+                        lower.push(move candidate.set)
+                    }
+                }
+                if coverage.len()>1 {
+                    let k=coverage.len()-1
+                    while k>0 {coverage[k-1]=kernel.max(coverage[k-1],coverage[k]);k-=1}
+                }
+            }
+        }
+        if !counts.is_empty() {reply.put("levels",counts)}
+        let reaches=[p.name.clone() for p in rebuilt.model.parts if p.reach is .Some(_)]
+        if !reaches.is_empty() {notices.push("glTF has no live constraints. ${std.text.join(reaches,", ")} follow their sampled clips and otherwise stand at rest.")}
+        for note in rebuilt.notices {notices.push(note.clone())}
+        let model:Option<kernel.Model> = .Some(move rebuilt.model)
+        glb_publish(mut ctx,id,path,args,set,model,lower,coverage,budget,mut reply)?
+    } else {
+        let index=level ?? 0u64
+        let count=if mf.model.detail is .Some(_) {mf.model.steps.len()+2} else {1u64}
+        if index>=count {fail pe_plugin.refused("no_such_level","`$id` has $count levels, numbered from 0.","{\"fix\":\"level: ${count-1}\"}")}
+        if level is .None && count>1 {notices.push("The file has the finest of $count levels. `level: ${count-1}` writes the coarsest.")}
+        let set=mesh_set_from_model_file(mf,index,true)
+        let slots = shared_mesh(mut ctx, mut set, asset, "")?
+        if !slots.is_empty() { notices.push(shared_notice(slots, true)) }
+        let rights=Fields.new()
+        rights.put("author",text_arg(asset,"author") ?? "")
+        rights.put("license",text_arg(asset,"license") ?? "")
+        let distribute=bool_arg(asset,"distribute",true)
+        rights.put("distribute",distribute)
+        reply.raw("rights",rights.text())
+        if !distribute {notices.push("`$id` was imported without permission to distribute it. Do not pass the file on.")}
+        glb_publish(mut ctx,id,path,args,set,.None,[],[],budget,mut reply)?
+    }
+    if !notices.is_empty() {reply.put("notices",notices)}
+    reply.text()
+}

@@ -1,0 +1,190 @@
+/// Side-by-side proportion measurements for a reference without a camera.
+namespace pe_modeler
+
+struct PhotoOutline {
+    aspect: f64
+    fill: Vec<bool>
+}
+
+fn PhotoOutline.crop(mask:PhotoMask)->Option<PhotoOutline> {
+    let x0=mask.width
+    let y0=mask.height
+    let x1=0u64
+    let y1=0u64
+    for i in 0..mask.fill.len() {
+        if !mask.fill[i] {continue}
+        let (x,y)=(i%mask.width,i/mask.width)
+        x0=std.num.min(x0,x);y0=std.num.min(y0,y)
+        x1=std.num.max(x1,x+1);y1=std.num.max(y1,y+1)
+    }
+    if x1<=x0 || y1<=y0 {return .None}
+    let (w,h)=(x1-x0,y1-y0)
+    let fill=Vec.with_capacity<bool>(65536)
+    for i in 0..65536u64 {
+        let x=x0+(i%256*2+1)*w/512
+        let y=y0+(i/256*2+1)*h/512
+        fill.push(mask.fill[y*mask.width+x])
+    }
+    .Some(PhotoOutline {aspect:w.to_f64()/h.to_f64(),fill:move fill})
+}
+
+fn PhotoOutline.width(o:PhotoOutline,from_top:f64)->f64 {
+    let row=std.num.min(255u64,(from_top*256.0).to_u64())
+    let wide=0u64
+    for i in 0..256u64 {if o.fill[row*256+i] {wide+=1}}
+    wide.to_f64()/256.0*o.aspect
+}
+
+fn PhotoOutline.holds(o:PhotoOutline,across:f64,down:f64)->bool {
+    let x=across/o.aspect+0.5
+    x>=0.0 && x<1.0 && down>=0.0 && down<1.0 && o.fill[(down*256.0).to_u64()*256+(x*256.0).to_u64()]
+}
+
+fn PhotoOutline.overlap(a:PhotoOutline,b:PhotoOutline)->f64 {
+    let across=kernel.max(a.aspect,b.aspect)
+    let cols=std.num.clamp((across*200.0).to_u64(),8u64,4000u64)
+    let both=0u64
+    let either=0u64
+    for i in 0..(cols*200) {
+        let x=((i%cols).to_f64()+0.5)/cols.to_f64()-0.5
+        let y=((i/cols).to_f64()+0.5)/200.0
+        let ours=a.holds(x*across,y)
+        let theirs=b.holds(x*across,y)
+        if ours && theirs {both+=1}
+        if ours || theirs {either+=1}
+    }
+    both.to_f64()/std.num.max(1u64,either).to_f64()
+}
+
+priv fn model_outline(model:kernel.Model,shot:PreviewShot)->Option<PhotoOutline> {
+    let (sa,ca)=pe_math.libm_sin_cos(kernel.radians(shot.azimuth_deg))
+    let (se,ce)=pe_math.libm_sin_cos(kernel.radians(shot.elevation_deg))
+    let up=DVec3.new(-sa*se,ce,ca*se)
+    let right=up.cross(DVec3.new(sa*ce,se,-ca*ce))
+    let world=model.world(shot.pose)
+    let flat:Vec<[DVec2;3]>=[]
+    let lo=DVec2.new(kernel.INFINITY,kernel.INFINITY)
+    let hi= -lo
+    for i in 0..model.parts.len() {
+        let solid=model.parts[i].solid
+        for j in 0..solid.triangles.len() {
+            let corners=solid.corners(j)
+            let tri=[DVec2.ZERO;3]
+            for k in 0..3u64 {
+                let p=world[i].point(corners[k])
+                tri[k]=DVec2.new(p.dot(right),-p.dot(up))
+                lo=kernel.min2(lo,tri[k]);hi=kernel.max2(hi,tri[k])
+            }
+            flat.push(tri)
+        }
+    }
+    if flat.is_empty() {return .None}
+    let scale=511.0/kernel.max(kernel.max(hi.x-lo.x,hi.y-lo.y),1.0e-9)
+    let fill=Vec.filled<bool>(512*512, false)
+    for t in flat {
+        let a=(t[0]-lo)*scale
+        let b=(t[1]-lo)*scale
+        let c=(t[2]-lo)*scale
+        let area=kernel.perp_dot(b-a,c-a)
+        if std.f64.abs(area)<1.0e-9 {continue}
+        let low=kernel.min2(a,kernel.min2(b,c))
+        let high=kernel.max2(a,kernel.max2(b,c))
+        for y in low.y.to_u64()..std.num.min(512u64,high.y.to_u64()+1) {
+            for x in low.x.to_u64()..std.num.min(512u64,high.x.to_u64()+1) {
+                let p=DVec2.new(x.to_f64()+0.5,y.to_f64()+0.5)
+                if kernel.perp_dot(b-a,p-a)/area>= -0.01 && kernel.perp_dot(c-b,p-b)/area>= -0.01 && kernel.perp_dot(a-c,p-c)/area>= -0.01 {
+                    fill[y*512+x]=true
+                }
+            }
+        }
+    }
+    PhotoOutline.crop(PhotoMask {width:512,height:512,fill:move fill})
+}
+
+fn lapped(ours:bool,theirs:bool)->[u8;4] {
+    if ours && theirs {[150,150,150,255]} else if ours {[40,110,230,255]} else if theirs {[240,130,20,255]} else {[255,255,255,255]}
+}
+
+fn join_model_sheets(pictures:[Picture])->Picture {
+    let wide=true
+    for p in pictures {if p.width<=p.height*5/4 {wide=false}}
+    let w=0u32
+    let h=0u32
+    for p in pictures {
+        if wide {w=std.num.max(w,p.width);h+=p.height+8}
+        else {h=std.num.max(h,p.height);w+=p.width+8}
+    }
+    if wide {h-=8} else {w-=8}
+    let out=Picture.blank(w,h,[255,255,255,255])
+    let x=0u32
+    let y=0u32
+    for p in pictures {
+        out.place(x,y,p)
+        if wide {y+=p.height+8} else {x+=p.width+8}
+    }
+    move out
+}
+
+fn reference_shape(model:kernel.Model,shot:PreviewShot,photo:Picture)->(str,Picture) fails {pe_plugin.PluginError} {
+    let small=photo.shrunk(1024)
+    let (w,h)=(small.width.to_u64(),small.height.to_u64())
+    let found=find_photo_mask(small,.None)
+    let clean="yes"
+    let theirs=if found is .Some(mask) {
+        let sides=0u64
+        for x in 0..w {if mask.fill[x] || mask.fill[w*(h-1)+x] {sides+=1}}
+        for y in 0..h {if mask.fill[y*w] || mask.fill[(y+1)*w-1] {sides+=1}}
+        if sides*50>w+h {clean="cut"}
+        let .Some(o)=PhotoOutline.crop(mask) else {fail bad_photo("The reference picture is empty.","Give a photograph against a plain wall.")}
+        move o
+    } else {
+        clean="busy"
+        PhotoOutline {aspect:w.to_f64()/h.to_f64(),fill:Vec.filled<bool>(65536,true)}
+    }
+    let .Some(ours)=model_outline(model,shot) else {fail bad_photo("The model has nothing to compare.","Choose a view that shows the model.")}
+    let out=Fields.new()
+    out.put("view",shot.label)
+    out.put("overlap",photo_round(ours.overlap(theirs),1000.0))
+    out.raw("aspect","{\"model\":${photo_round(ours.aspect,1000.0)},\"reference\":${photo_round(theirs.aspect,1000.0)}}")
+    let hints:Vec<str>=[]
+    let off=ours.aspect/theirs.aspect-1.0
+    if std.f64.abs(off)>0.04 {
+        let way=if off>0.0 {"wide"} else {"narrow"}
+        hints.push("The model is ${kernel.fixed(std.f64.abs(off)*100.0,0)}% too $way for its height.")
+    }
+    let widths:Vec<[f64;3]>=[]
+    for i in 0..5u64 {
+        let down=0.1+0.2*i.to_f64()
+        let o=ours.width(down)
+        let t=theirs.width(down)
+        widths.push([photo_round(1.0-down,1000.0),photo_round(o,1000.0),photo_round(t,1000.0)])
+        if std.f64.abs(o-t)>0.04*kernel.max(theirs.aspect,1.0) {
+            hints.push("At ${kernel.fixed((1.0-down)*100.0,0)}% of its height the model is ${kernel.fixed(o,2)} wide, the reference ${kernel.fixed(t,2)}.")
+        }
+    }
+    if clean=="cut" {hints=["The photograph does not show all of the thing, so this score says little. Find the camera with model.camera and give it as `camera` to compare only what the frame shows."]}
+    if clean=="busy" {hints=["The photograph has no even background, so there is no outline and the score says nothing. Give `camera` from model.camera, or use a plain or transparent background."]}
+    out.raw("widths","{\"columns\":[\"height\",\"model\",\"reference\"],\"unit\":\"object height\",\"rows\":${std.json.encode(widths)}}")
+    out.put("hints",hints)
+    out.put("picture","reference, model, outlines (orange is missing, blue is extra)")
+    let card=photo.resized(std.num.clamp(photo.width*480/photo.height,1u32,960u32),480)
+    for i in 0..(card.rgba.len()/4) {
+        let alpha=card.rgba[i*4+3].to_u32()
+        if alpha<255 {
+            for k in 0..3u64 {card.rgba[i*4+k]=(card.rgba[i*4+k].to_u32()*alpha/255+255-alpha).to_u8()}
+            card.rgba[i*4+3]=255
+        }
+    }
+    let look=render_model_tile(model,shot,480,480,[])
+    let aspect=kernel.max(ours.aspect,theirs.aspect)
+    let scale=kernel.min(432.0,912.0/aspect)
+    let wide=(scale*aspect+48.0).to_u32()
+    let lap=Picture.blank(wide,480,[255,255,255,255])
+    for i in 0..(wide.to_u64()*480) {
+        let x=((i%wide.to_u64()).to_f64()+0.5-wide.to_f64()/2.0)/scale
+        let y=((i/wide.to_u64()).to_f64()+0.5-240.0)/scale+0.5
+        let c=lapped(ours.holds(x,y),theirs.holds(x,y))
+        for k in 0..4u64 {lap.rgba[i*4+k]=c[k]}
+    }
+    (out.text(),join_model_sheets([move card,move look,move lap]))
+}

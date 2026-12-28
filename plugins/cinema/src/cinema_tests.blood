@@ -509,10 +509,13 @@ test "settings validation, shutter phases, direct compiler, diagnostics, and wor
     assert (try validate_worker_verification(w_start, 1u64, 0u64, 2u64, "b", ["a", "b", "c"])).is_ok()
     assert (try validate_worker_verification(w_start, 1u64, 0u64, 2u64, "wrong", ["a", "b", "c"])).is_err()
 
-    // Pure export sink + EDL manifest
+    // Pure export sink + EDL manifest (real PNG encoding + honest refusal of fake MP4)
     let sink = MemoryExportSink.new()
     let art1 = CinemaExportSink.write_rgb8_image(mut sink, "png/000000.png", 32u32, 32u32, img_a.view_of()) catch { _ => { assert false; return } }
-    assert art1.bytes_len == 3072u64 && !art1.sha256.is_empty()
+    assert art1.bytes_len > 64u64 && !art1.sha256.is_empty()
+    let .Some(stored_png) = sink.files.get_view("png/000000.png") else { assert false; return }
+    let (pw, ph, dec_rgb) = decode_png_rgb8(stored_png.view_of()) catch { _ => { assert false; return } }
+    assert pw == 32u32 && ph == 32u32 && dec_rgb.len() == 3072u64 && dec_rgb[0u64] == 96u8
     let edl = build_edl_manifest(seq)
     assert edl.len() == 2u64 && edl[0u64].shot_id == "a" && edl[1u64].shot_id == "b"
 }
@@ -593,15 +596,15 @@ test "AuthorPlugin registers all 21 commands, enforces grants, registers 5 schem
     let create_args = "{\"sequence\":\"intro\",\"timeline\":{\"version\":1,\"fps\":[24,1],\"shots\":[{\"id\":\"s1\",\"range\":[0,12],\"camera\":\"camera\"}]}}"
     assert (try pe_plugin.dispatch_author_command(plugin, cmd_reg, mut read_ctx, "sequence.create", create_args)).is_err()
 
-    // Full-grant context creates, reads, validates, samples, plans, and arms!
-    let full_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev-1")
-    let created = pe_plugin.dispatch_author_command(plugin, cmd_reg, mut full_ctx, "sequence.create", create_args) catch { _ => { assert false; return } }
+    // Full-grant context driven by real Ask/Answer project host harness!
+    let host = TestCinemaHost.with_sample_project()
+    let created = host.call(plugin, cmd_reg, "sequence.create", create_args) catch { _ => { assert false; return } }
     assert created.contains("\"frames\":12")
-    let validated = pe_plugin.dispatch_author_command(plugin, cmd_reg, mut full_ctx, "sequence.validate", "{\"sequence\":\"intro\"}") catch { _ => { assert false; return } }
+    let validated = host.call(plugin, cmd_reg, "sequence.validate", "{\"sequence\":\"intro\"}") catch { _ => { assert false; return } }
     assert validated.contains("\"valid\":true")
-    let sampled = pe_plugin.dispatch_author_command(plugin, cmd_reg, mut full_ctx, "sequence.sample", "{\"sequence\":\"intro\",\"frames\":[0,6,11]}") catch { _ => { assert false; return } }
+    let sampled = host.call(plugin, cmd_reg, "sequence.sample", "{\"sequence\":\"intro\",\"frames\":[0,6,11]}") catch { _ => { assert false; return } }
     assert sampled.contains("\"sampleCount\":3")
-    let planned = pe_plugin.dispatch_author_command(plugin, cmd_reg, mut full_ctx, "film.plan", "{\"sequence\":\"intro\",\"preset\":\"review\"}") catch { _ => { assert false; return } }
+    let planned = host.call(plugin, cmd_reg, "film.plan", "{\"sequence\":\"intro\",\"preset\":\"review\",\"width\":128,\"height\":72}") catch { _ => { assert false; return } }
     assert planned.contains("\"ready\":true")
 
     // Schema & example enrichment contract (author.rs test)
@@ -1068,4 +1071,1451 @@ test "the_next_browser_opens_just_in_time_and_respects_vram_budget" {
     let used_big_spare = big.renew(36.5, 8.0, .None, .Some(mk_rep((2048u64 + 1u64) * mib)))?
     assert !used_big_spare && big.batches == 2u32
     big.drop_all()
+}
+
+// ============================================================================
+// Pure-Venom AuthorCtx Project Host Harness for 100% Real 21-Command Testing
+// ============================================================================
+
+priv struct TestCinemaHost {
+    records: pe_codec.SortedMap<str>
+    blobs: pe_codec.SortedMap<Vec<u8>>
+    rev_num: u32
+    disable_gpu_worker: bool
+}
+
+priv fn TestCinemaHost.new() -> TestCinemaHost {
+    TestCinemaHost {
+        records: pe_codec.SortedMap.new<str>()
+        blobs: pe_codec.SortedMap.new<Vec<u8>>()
+        rev_num: 1u32
+        disable_gpu_worker: false
+    }
+}
+
+priv fn TestCinemaHost.with_sample_project() -> TestCinemaHost {
+    let recs = pe_codec.SortedMap.new<str>()
+    let game_json = "{\"name\":\"cinema-demo\",\"scene\":\"main\",\"seed\":7,\"environment\":{\"terrain\":{\"mode\":\"flat\",\"height\":0},\"sun\":[0.4,0.8,0.4],\"sunStrength\":2.0,\"exposure\":1.0},\"play\":{\"audio\":{\"parameters\":{\"level\":{\"default\":0,\"min\":0,\"max\":1,\"smoothMs\":100}},\"graphs\":{\"air\":{\"continuous\":true,\"fade\":0,\"nodes\":[{\"id\":\"osc\",\"type\":\"oscillator\",\"hz\":137}]}},\"cues\":{\"click\":{\"hz\":1000,\"duration\":0.05,\"bus\":\"sfx\",\"gain\":0.7},\"vent\":{\"graph\":\"air\"}}}}}"
+    let scene_json = "{\"id\":\"main\",\"entities\":[{\"id\":\"camera\",\"position\":[0,2,8],\"components\":{\"Camera\":{\"fov\":50,\"target\":[0,1,0]}}},{\"id\":\"hero\",\"position\":[0,1,0],\"components\":{\"Visual\":{\"kind\":\"box\",\"size\":[1,2,1],\"color\":\"#e05544\"}}},{\"id\":\"pillar\",\"position\":[0,2,4],\"components\":{\"Visual\":{\"kind\":\"box\",\"size\":[1.2,4,1.2],\"color\":\"#4477aa\"}}}]}"
+    let _ = recs.insert("game.json", game_json)
+    let _ = recs.insert("scenes/main.scene.json", scene_json)
+    TestCinemaHost {
+        records: move recs
+        blobs: pe_codec.SortedMap.new<Vec<u8>>()
+        rev_num: 1u32
+        disable_gpu_worker: false
+    }
+}
+
+/// Test-only deterministic synthetic responder for `cinema.gpu_render` in pure-Venom unit tests
+/// (no GPU binary required for `plugins/cinema/` unit tests; production `targets/pe/src/errands.blood`
+/// ALWAYS drives the real warm GPU `psychoengine-player --preview-worker` or `tools/preview.mjs`).
+priv fn test_mock_gpu_store(mut h: TestCinemaHost, move bytes: Vec<u8>) -> std.json.Value {
+    let dig = pe_codec.digest(bytes.view_of())
+    let sha = pe_codec.sha256(bytes.view_of())
+    let n = bytes.len()
+    let _ = h.blobs.insert(dig.clone(), move bytes)
+    let o = JObj.new()
+    o.put("digest", jstr(dig))
+    o.put("bytes", ju64(n))
+    o.put("sha256", jstr(sha))
+    o.put("blake3", jstr(dig))
+    o.build()
+}
+
+priv fn test_mock_gpu_render_linear(
+    w: u32,
+    h: u32,
+    plane: str,
+    eye: [f64; 3],
+    flash_visible: bool,
+) -> Vec<[f32; 4]> {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let out = Vec.with_capacity<[f32; 4]>(wu * hu)
+    let cam_shift = ((eye[0u64] * 0.11 + eye[1u64] * 0.07 + eye[2u64] * 0.05) * 0.15).to_f32()
+    for y in 0u64..hu {
+        let fy = (y.to_f32() + 0.5f32) / hu.to_f32()
+        for x in 0u64..wu {
+            let fx = (x.to_f32() + 0.5f32) / wu.to_f32()
+            let in_flash = flash_visible && fx >= 0.2f32 && fx <= 0.8f32 && fy >= 0.08f32 && fy <= 0.45f32
+            if plane == "depth" {
+                let d = pe_math.f32_max(1.0f32, 6.0f32 + cam_shift * 8.0f32 + fx * 2.0f32 + fy)
+                out.push([d, d, d, 1.0f32])
+            } else if plane == "objectId" {
+                let id_v = if in_flash { 2.0f32 / 255.0f32 } else { 1.0f32 / 255.0f32 }
+                out.push([id_v, 0.0f32, 0.0f32, 1.0f32])
+            } else if plane == "materialId" {
+                out.push([1.0f32 / 255.0f32, 0.0f32, 0.0f32, 1.0f32])
+            } else if plane == "normal" {
+                out.push([0.0f32, 1.0f32, 0.0f32, 1.0f32])
+            } else if plane == "motion" {
+                out.push([cam_shift, 0.0f32, 0.0f32, 1.0f32])
+            } else {
+                if in_flash {
+                    out.push([8.0f32, 8.0f32, 8.0f32, 1.0f32])
+                } else {
+                    let r = pe_math.f32_clamp(0.18f32 + 0.22f32 * fx + cam_shift, 0.02f32, 0.85f32)
+                    let g = pe_math.f32_clamp(0.22f32 + 0.18f32 * (1.0f32 - fy), 0.02f32, 0.85f32)
+                    let b = pe_math.f32_clamp(0.32f32 + 0.16f32 * fy - cam_shift * 0.5f32, 0.02f32, 0.85f32)
+                    out.push([r, g, b, 1.0f32])
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn test_mock_gpu_handle_batch(mut h: TestCinemaHost, input: str) -> pe_plugin.Answer {
+    let req = parse_json_str(input) catch { _ => return pe_plugin.Answer.Nothing }
+    let width = jread_u32(req, "width", 64u32, "gpu") catch { _ => 64u32 }
+    let height = jread_u32(req, "height", 64u32, "gpu") catch { _ => 64u32 }
+    let fps = jread_u32_pair(req, "fps", [24u32, 1u32], "gpu") catch { _ => [24u32, 1u32] }
+    let temporal = jread_u32(req, "temporal", 1u32, "gpu") catch { _ => 1u32 }
+    let spatial = jread_u32(req, "spatial", 1u32, "gpu") catch { _ => 1u32 }
+    let iface_mode = jread_str(req, "interface", "off", "gpu") catch { _ => "off" }
+    let has_pt = match jget(req, "pathTrace") { .Some(.Null) | .None => false, _ => true }
+    let want_png = false
+    let want_exr = false
+    let outs_opt = jread_str_vec(req, "outputs", "gpu") catch { _ => .None }
+    if outs_opt is .Some(outs) {
+        for i in 0u64..outs.len() {
+            if outs[i] == "png" { want_png = true }
+            if outs[i] == "exr" { want_exr = true }
+        }
+    }
+    let passes = match jread_str_vec(req, "passes", "gpu") catch { _ => .None } {
+        .Some(ps) => move ps
+        .None => Vec.new<str>()
+    }
+    let frames_list = Vec.new<std.json.Value>()
+    if jget(req, "frames") is .Some(.List { items }) {
+        for fi in 0u64..items.len() { frames_list.push(jclone(items[fi])) }
+    }
+    let frames_out = JObj.new()
+    let cached_png = pe_codec.SortedMap.new<std.json.Value>()
+    let cached_rep = pe_codec.SortedMap.new<std.json.Value>()
+    for fi in 0u64..frames_list.len() {
+        let fitem = frames_list[fi]
+        let frame = jread_u32(fitem, "frame", 0u32, "gpu.f") catch { _ => 0u32 }
+        let sample = match jget(fitem, "sample") { .Some(sv) => move sv, .None => jobj_empty() }
+        let eye: [f64; 3] = [0.0, 2.0, 8.0]
+        let flash_visible = false
+        if jget(fitem, "views") is .Some(.List { items }) && items.len() > 0u64 {
+            let v0 = items[0u64]
+            eye = jread_vec3_f64(v0, "eye", [0.0, 2.0, 8.0], "gpu.v0") catch { _ => [0.0, 2.0, 8.0] }
+            if jget(v0, "actors") is .Some(acts) {
+                if jget(acts, "flash") is .Some(fl) {
+                    let tr: [f64; 3] = jread_vec3_f64(fl, "translation", [0.0, -40.0, -3.0], "gpu.fl") catch { _ => [0.0f64, -40.0, -3.0] }
+                    if tr[1u64] > 0.0 { flash_visible = true }
+                }
+            }
+        }
+        let fo = JObj.new()
+        let ckey = "${eye[0u64].to_bits()}:${eye[1u64].to_bits()}:${eye[2u64].to_bits()}:${if flash_visible { 1u32 } else { 0u32 }}:${iface_mode}"
+        let can_cache = want_png && !want_exr && passes.is_empty() && iface_mode == "off"
+        if can_cache && cached_png.get_view(ckey) is .Some(cp) {
+            fo.put("png", jclone(cp))
+            if cached_rep.get_view(ckey) is .Some(cr) { fo.put("beautyReport", jclone(cr)) }
+        } else {
+            let linear = test_mock_gpu_render_linear(width, height, "beauty", eye, flash_visible)
+            let brep = compute_linear_beauty_report(linear.view_of(), width, height, temporal * spatial)
+            fo.put("beautyReport", jclone(brep))
+            if want_exr {
+                let exr = encode_exr_plane("beauty", frame, width, height, fps, has_pt, linear.view_of(), sample) catch { _ => Vec.new<u8>() }
+                fo.put("exr", test_mock_gpu_store(mut h, move exr))
+            }
+            if want_png {
+                let look = display_look_from_sample(sample) catch { _ => DisplayLook.single(1.0f32, Grade.default()) }
+                let rgb = display_transform_rgb8(width, height, linear.view_of(), look) catch { _ => Vec.new<u8>() }
+                let png = encode_rgb8_png(width, height, rgb.view_of()) catch { _ => Vec.new<u8>() }
+                let pm = test_mock_gpu_store(mut h, move png)
+                if can_cache {
+                    let _ = cached_png.insert(ckey.clone(), jclone(pm))
+                    let _ = cached_rep.insert(ckey, move brep)
+                }
+                fo.put("png", move pm)
+            }
+            if !passes.is_empty() {
+                let po = JObj.new()
+                for pi in 0u64..passes.len() {
+                    let pn = passes[pi]
+                    let plin = test_mock_gpu_render_linear(width, height, pn, eye, flash_visible)
+                    let pexr = encode_exr_plane(pn, frame, width, height, fps, has_pt, plin.view_of(), sample) catch { _ => Vec.new<u8>() }
+                    let pm = test_mock_gpu_store(mut h, move pexr)
+                    jset(mut pm, "format", jstr("exr"))
+                    po.put(pn.clone(), move pm)
+                }
+                fo.put("passes", po.build())
+            }
+            if iface_mode == "separate" || iface_mode == "both" {
+                let rgba = Vec.with_capacity<u8>(width.to_u64() * height.to_u64() * 4u64)
+                for _ in 0u64..(width.to_u64() * height.to_u64()) {
+                    rgba.push(255u8); rgba.push(32u8); rgba.push(16u8); rgba.push(255u8)
+                }
+                let ipng = encode_rgba8_png(width, height, rgba.view_of()) catch { _ => Vec.new<u8>() }
+                fo.put("interfacePng", test_mock_gpu_store(mut h, move ipng))
+            }
+        }
+        frames_out.put("${frame}", fo.build())
+    }
+    let prof = JObj.new()
+    prof.put("readbackBytes", ju64(frames_list.len() * (1u64 + passes.len()) * width.to_u64() * height.to_u64() * 16u64))
+    prof.put("browserBatches", ju64(1u64))
+    prof.put("seconds", jf64(0.001))
+    let resp = JObj.new()
+    resp.put("ok", jbool(true))
+    resp.put("backend", jstr("test-gpu"))
+    resp.put("adapter", jstr("unit-test-gpu"))
+    resp.put("profile", prof.build())
+    resp.put("frames", frames_out.build())
+    pe_plugin.Answer.Text { text: jencode_canonical(resp.build()) }
+}
+
+priv fn TestCinemaHost.call(
+    mut h: TestCinemaHost,
+    plugin: CinemaAuthorPlugin,
+    reg: pe_plugin.CommandRegistry,
+    cmd: str,
+    args_json: str,
+) -> str fails { pe_plugin.PluginError } {
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev-${h.rev_num}")
+    for _ in 0u64..4096u64 {
+        let res = try pe_plugin.dispatch_author_command(plugin, reg, mut ctx, cmd, args_json)
+        match move res {
+            .Ok(out) => {
+                if !ctx.changed.is_empty() {
+                    h.rev_num += 1u32
+                    for i in 0u64..ctx.changed.len() {
+                        let ch = ctx.changed[i]
+                        match ch.text {
+                            .Some(t) => { let _ = h.records.insert(ch.path.clone(), t.clone()) }
+                            .None => { let _ = h.records.remove(ch.path) }
+                        }
+                    }
+                    for i in 0u64..ctx.kept.len() {
+                        let kf = ctx.kept[i]
+                        let cp = Vec.with_capacity<u8>(kf.bytes.len())
+                        for k in 0u64..kf.bytes.len() { cp.push(kf.bytes[k]) }
+                        let _ = h.blobs.insert(kf.digest.clone(), move cp)
+                    }
+                }
+                return out.clone()
+            }
+            .Err(.Waiting) => {
+                let .Some(ask) = ctx.take_open() else {
+                    fail pe_plugin.PluginError.ValidationFailed { reason: "waiting without ask" }
+                }
+                let ans = match ask {
+                    .Record { path } => match h.records.get_view(path) {
+                        .Some(t) => pe_plugin.Answer.Text { text: t.to_owned() }
+                        .None => pe_plugin.Answer.Nothing
+                    }
+                    .Stored { digest, .. } => match h.blobs.get_view(digest) {
+                        .Some(b) => {
+                            let cp = Vec.with_capacity<u8>(b.len())
+                            for k in 0u64..b.len() { cp.push(b[k]) }
+                            pe_plugin.Answer.Bytes { bytes: move cp }
+                        }
+                        .None => pe_plugin.Answer.Nothing
+                    }
+                    .File { path } => match h.records.get_view(path) {
+                        .Some(t) => pe_plugin.Answer.Text { text: t.to_owned() }
+                        .None => pe_plugin.Answer.Nothing
+                    }
+                    .Script { library, input, .. } => {
+                        if library == "cinema.gpu_render" && !h.disable_gpu_worker {
+                            test_mock_gpu_handle_batch(mut h, input)
+                        } else {
+                            pe_plugin.Answer.Nothing
+                        }
+                    }
+                }
+                ctx.answer(move ask, move ans)
+            }
+            .Err(e) => fail e
+        }
+    }
+    fail pe_plugin.PluginError.ValidationFailed { reason: "exceeded ask limit" }
+}
+
+// ============================================================================
+// 10. Ported `origin/main` Rust Unit Tests (sustained, audio_match, media, progress, metrics, codecs)
+// ============================================================================
+
+priv fn test_sustained_bank() -> SustainedBank fails { CinemaError } {
+    let raw = "{\"parameters\":{\"level\":{\"default\":0,\"min\":0,\"max\":1,\"smoothMs\":100}},\"graphs\":{\"air\":{\"continuous\":true,\"fade\":0,\"nodes\":[{\"id\":\"osc\",\"type\":\"oscillator\",\"hz\":137}]}},\"cues\":{\"vent\":{\"graph\":\"air\"}}}"
+    SustainedBank.from_json(parse_json_str(raw)?)?
+}
+
+priv fn run_sustained_case(shots_json: str, ev_rows: [(u32, str)]) -> Vec<std.json.Value> fails { CinemaError } {
+    let seq = Sequence.from_json(parse_json_str("{\"version\":1,\"shots\":${shots_json},\"fps\":[60,1]}")?)?
+    let windows = Vec.with_capacity<ShotWindow>(seq.shots.len())
+    for i in 0u64..seq.shots.len() {
+        windows.push(ShotWindow { shot_index: i, left: seq.shots[i].range[0u64], right: seq.shots[i].range[1u64] })
+    }
+    let input = Vec.with_capacity<TakeEvent>(ev_rows.len())
+    for i in 0u64..ev_rows.len() {
+        input.push(TakeEvent { tick: ev_rows[i].0, id: "event-${i}", data_json: ev_rows[i].1.clone() })
+    }
+    let out = Vec.new<std.json.Value>()
+    sustained_schedule(seq, windows.view_of(), test_sustained_bank()?, input.view_of(), mut out)?
+    out
+}
+
+test "sustained_rs_carry_in_tracks_moved_replacement_and_partial_ramp" {
+    let rows = run_sustained_case(
+        "[{\"id\":\"tail\",\"range\":[0,5],\"startTick\":11}]",
+        [
+            (1u32, "{\"cue\":\"air\",\"instance\":\"fan\"}"),
+            (1u32, "{\"cue\":\"air\",\"instance\":\"old\"}"),
+            (2u32, "{\"stop\":\"old\"}"),
+            (3u32, "{\"cue\":\"vent\",\"instance\":\"fan\",\"at\":[0,0,0],\"offsetSamples\":22}"),
+            (5u32, "{\"move\":\"fan\",\"at\":[1,2,3],\"velocity\":[10,0,0]}"),
+            (6u32, "{\"cue\":\"step\"}"),
+            (10u32, "{\"parameter\":\"level\",\"value\":0.9}"),
+            (11u32, "{\"cue\":\"step\"}"),
+            (12u32, "{\"stop\":\"fan\"}"),
+        ],
+    )?
+    assert rows.len() == 4u64
+    let v0 = jget(rows[0u64], "value").unwrap_or(jnull()).as_f64() ?? -1.0
+    assert approx_f64(v0, 0.15, 1e-6)
+    assert jget(rows[1u64], "sourceElapsed").unwrap_or(jnull()).as_u64() == .Some(800u64)
+    assert jread_str(rows[2u64], "cue", "", "r2")? == "vent"
+    let at2 = jread_vec3_f64(rows[2u64], "at", [0.0, 0.0, 0.0], "r2")?
+    assert approx_f64(at2[0u64], 2.0, 1e-6) && approx_f64(at2[1u64], 2.0, 1e-6) && approx_f64(at2[2u64], 3.0, 1e-6)
+    assert jget(rows[2u64], "sourceElapsed").unwrap_or(jnull()).as_u64() == .Some(8u64 * 800u64 - 22u64)
+    assert !jhas(rows[2u64], "offsetSamples")
+    assert jread_str(rows[3u64], "stop", "", "r3")? == "fan"
+    assert jget(rows[3u64], "sample").unwrap_or(jnull()).as_u64() == .Some(800u64)
+}
+
+test "sustained_rs_cuts_keep_contiguous_voice_then_mute_and_rewind" {
+    let rows = run_sustained_case(
+        "[{\"id\":\"one\",\"range\":[0,3],\"startTick\":3.5},{\"id\":\"two\",\"range\":[3,4],\"startTick\":6.5},{\"id\":\"hold\",\"range\":[4,6],\"startTick\":5,\"speed\":0,\"muteEvents\":true},{\"id\":\"back\",\"range\":[6,10],\"startTick\":1},{\"id\":\"after\",\"range\":[10,12],\"startTick\":10}]",
+        [
+            (1u32, "{\"cue\":\"air\"}"),
+            (6u32, "{\"parameter\":\"level\",\"value\":0.5,\"offsetSamples\":400}"),
+            (9u32, "{\"stop\":\"air\"}"),
+        ],
+    )?
+    let starts = Vec.new<std.json.Value>()
+    let stops = Vec.new<u64>()
+    for i in 0u64..rows.len() {
+        let rc = jread_str(rows[i], "cue", "", "r") catch { _ => "" }
+        if rc == "air" { starts.push(jclone(rows[i])) }
+        let rs = jread_str(rows[i], "stop", "", "r") catch { _ => "" }
+        if rs == "air" {
+            stops.push(jget(rows[i], "sample").unwrap_or(jnull()).as_u64() ?? 0u64)
+        }
+    }
+    assert starts.len() == 2u64
+    assert jget(starts[0u64], "sourceElapsed").unwrap_or(jnull()).as_u64() == .Some(2000u64)
+    assert jget(starts[1u64], "sample").unwrap_or(jnull()).as_u64() == .Some(4800u64)
+    assert !jhas(starts[1u64], "sourceElapsed")
+    assert jget(rows[1u64], "sample").unwrap_or(jnull()).as_u64() == .Some(2400u64)
+    assert stops.len() == 2u64 && stops[0u64] == 3200u64 && stops[1u64] == 8000u64
+}
+
+test "sustained_rs_joined_tone_matches_uninterrupted_pcm" {
+    let scene = CinemaScene.blank()
+    scene.play_audio_json = "{\"parameters\":{\"level\":{\"default\":0,\"min\":0,\"max\":1,\"smoothMs\":100}},\"graphs\":{\"air\":{\"continuous\":true,\"fade\":0,\"nodes\":[{\"id\":\"osc\",\"type\":\"oscillator\",\"hz\":137}]}},\"cues\":{\"vent\":{\"graph\":\"air\"}}}"
+    let full_evs = run_sustained_case("[{\"id\":\"shot\",\"range\":[0,38],\"startTick\":0}]", [(1u32, "{\"cue\":\"vent\",\"offsetSamples\":44}")])?
+    let tail_evs = run_sustained_case("[{\"id\":\"shot\",\"range\":[0,3],\"startTick\":35}]", [(1u32, "{\"cue\":\"vent\",\"offsetSamples\":44}")])?
+    let mk_sched = |move evs: Vec<std.json.Value>, samples: u64| -> std.json.Value {
+        let o = JObj.new()
+        o.put("op", jstr("mix"))
+        o.put("offset", ju64(0u64))
+        o.put("samples", ju64(samples))
+        o.put("listenerHash", jstr("h"))
+        o.put("listeners", jlist(Vec.new<std.json.Value>()))
+        o.put("events", jlist(move evs))
+        o.build()
+    }
+    let empty_stems: [str; 0] = []
+    let full = synthesize_film_audio("full", scene.clone_scene(), mk_sched(move full_evs, 38u64 * 800u64), empty_stems)?
+    let tail = synthesize_film_audio("tail", scene.clone_scene(), mk_sched(move tail_evs, 3u64 * 800u64), empty_stems)?
+    // Compare tail's 2400 stereo samples against full starting at sample 35*800 = 28000
+    let off = 44u64 + 35u64 * 800u64 * 4u64
+    let max_diff: i32 = 0i32
+    let any_loud = false
+    for i in 0u64..(3u64 * 800u64 * 2u64) {
+        let a = (tail.master_wav[44u64 + i * 2u64].to_u16() | (tail.master_wav[44u64 + i * 2u64 + 1u64].to_u16() << 8u16)).to_i16().to_i32()
+        let b = (full.master_wav[off + i * 2u64].to_u16() | (full.master_wav[off + i * 2u64 + 1u64].to_u16() << 8u16)).to_i16().to_i32()
+        if a > 1600i32 || a < -1600i32 { any_loud = true }
+        let d = if a >= b { a - b } else { b - a }
+        if d > max_diff { max_diff = d }
+    }
+    assert any_loud && max_diff <= 1i32
+}
+
+test "audio_match_rs_signed_delay_measured_after_level_changes" {
+    let source = Vec.with_capacity<[i16; 2]>(1024u64)
+    for i in 0u32..1024u32 {
+        source.push([(pe_math.mix(i) & 0xffffu32).to_u16().to_i16(), (pe_math.mix(i + 77u32) & 0xffffu32).to_u16().to_i16()])
+    }
+    let lags: [i32; 3] = [-81i32, 0i32, 94i32]
+    for li in 0u64..3u64 {
+        let lag = lags[li]
+        let shifted = Vec.with_capacity<[i16; 2]>(1408u64)
+        for _ in 0u64..1408u64 { shifted.push([0i16, 0i16]) }
+        for i in 0u64..1024u64 {
+            let dst = (i.to_i32() + 192i32 + lag).to_u64()
+            shifted[dst] = [source[i][0u64] / 2i16, source[i][1u64] / 2i16]
+        }
+        let (found, score, _, power) = best_audio_window(source.view_of(), shifted.view_of(), 192u64)
+        assert found == lag && score > 0.9999 && approx_f64(power, 0.25, 0.001)
+    }
+}
+
+test "media_rs_resample_stereo_wav_preserves_48k_and_resamples_44100" {
+    let src48 = Vec.with_capacity<f32>(960u64)
+    for i in 0u64..480u64 {
+        let s = (0.5 * std.f64.sin(pe_math.TAU_F64 * 1000.0 * i.to_f64() / 48000.0)).to_f32()
+        src48.push(s); src48.push(-s)
+    }
+    let wav48 = resample_stereo_wav(src48.view_of(), 48000u32, 480u64)?
+    validate_wav(wav48.view_of(), 480u64)?
+    let l1 = (wav48[44u64 + 48u64].to_u16() | (wav48[44u64 + 49u64].to_u16() << 8u16)).to_i16()
+    let r1 = (wav48[44u64 + 50u64].to_u16() | (wav48[44u64 + 51u64].to_u16() << 8u16)).to_i16()
+    assert l1 == -r1 && (l1 > 10000i16 || l1 < -10000i16)
+
+    let src44 = Vec.with_capacity<f32>(8820u64)
+    for i in 0u64..4410u64 {
+        let s = (0.4 * std.f64.sin(pe_math.TAU_F64 * 440.0 * i.to_f64() / 44100.0)).to_f32()
+        src44.push(s); src44.push(s)
+    }
+    let wav44 = resample_stereo_wav(src44.view_of(), 44100u32, 4800u64)?
+    validate_wav(wav44.view_of(), 4800u64)?
+    let crossings: u64 = 0u64
+    let prev: i16 = 0i16
+    for i in 0u64..4800u64 {
+        let off = 44u64 + i * 4u64
+        let cur = (wav44[off].to_u16() | (wav44[off + 1u64].to_u16() << 8u16)).to_i16()
+        if prev <= 0i16 && cur > 0i16 { crossings += 1u64 }
+        prev = cur
+    }
+    assert crossings >= 42u64 && crossings <= 46u64
+    let nan_buf: [f32; 2] = [std.f32.NAN, 0.0f32]
+    assert (try resample_stereo_wav(nan_buf, 48000u32, 1u64)).is_err()
+}
+
+test "progress_rs_pass_checkpoint_bound_to_plan_and_previous_receipt" {
+    let saved_empty = parse_json_str("{\"plan\":\"plan-a\",\"frame\":17,\"schedule\":{},\"files\":{},\"seal\":null}")?
+    let work = FrameWork.open(jclone(saved_empty), .None, "plan-a", 17u32)
+    assert !work.staged
+    let sched = JObj.new()
+    sched.put("beauty", jstr("schedule"))
+    jset(mut work.row, "schedule", sched.build())
+    let sample = parse_json_str("{\"frame\":17}")?
+    let cp_json = work.stage_pass("plan-a", 17u32, "beauty", sample)
+
+    let reopened = FrameWork.open(jclone(saved_empty), .Some(jclone(cp_json)), "plan-a", 17u32)
+    assert reopened.staged && reopened.staged_pass("beauty")
+    // Different plan ID must reject checkpoint
+    let other_plan = FrameWork.open(jclone(saved_empty), .Some(jclone(cp_json)), "plan-b", 17u32)
+    assert !other_plan.staged
+    // Tampered checkpoint row must be rejected
+    let corrupt = jclone(cp_json)
+    if jget(corrupt, "row") is .Some(rw) {
+        let sc2 = JObj.new(); sc2.put("beauty", jstr("changed"))
+        jset(mut rw, "schedule", sc2.build())
+        jset(mut corrupt, "row", move rw)
+    }
+    assert !FrameWork.open(jclone(saved_empty), .Some(move corrupt), "plan-a", 17u32).staged
+    // Once frame receipt gets a new seal, old checkpoint is stale and ignored
+    let sealed_saved = jclone(saved_empty)
+    jset(mut sealed_saved, "seal", jstr("new-committed-seal"))
+    assert !FrameWork.open(sealed_saved, .Some(move cp_json), "plan-a", 17u32).staged
+}
+
+test "metrics_rs_resolve_by_binding_across_dissolves" {
+    let left = parse_json_str("{\"shot\":\"one\",\"weight\":0.5,\"subjects\":[{\"id\":\"friend\",\"entity\":\"b\",\"focusErrorMeters\":4.0},{\"id\":\"lead\",\"entity\":\"a\",\"focusErrorMeters\":-0.3,\"motionPxPerSecond\":[3,4],\"visibility\":{\"visibleFraction\":0.0}}]}")?
+    let right = parse_json_str("{\"shot\":\"two\",\"weight\":0.5,\"subjects\":[{\"id\":\"lead\",\"entity\":\"a\",\"focusErrorMeters\":1.5,\"visibility\":{\"visibleFraction\":null}}]}")?
+    let views: [std.json.Value; 2] = [move left, move right]
+    let .Some(a) = TrackedSubject.find(views, "lead", .Some("one")) else { assert false; return }
+    assert a.value("motionPxPerSecond") == .Some(5.0)
+    assert a.value("absoluteFocusErrorMeters") == .Some(0.3)
+    assert a.value("visibleFraction") == .Some(0.0)
+    let .Some(b) = TrackedSubject.find(views, "lead", .None) else { assert false; return }
+    assert jread_str(b.info(), "shot", "", "b")? == "two"
+    assert b.value("focusErrorMeters") == .Some(1.5)
+    assert b.value("visibleFraction") is .None
+    assert TrackedSubject.find(views, "lead", .Some("three")) is .None
+    let .Some(absent) = TrackedSubject.find(views, "friend", .Some("two")) else { assert false; return }
+    assert jread_str(absent.info(), "status", "", "abs")? == "notSampled"
+    assert absent.value("focusErrorMeters") is .None
+}
+
+test "codecs_png_openexr_roundtrip_and_no_fake_mp4_stub" {
+    // 1. RGB8 PNG with sRGB chunk + exact pixel decode roundtrip
+    let rgb = Vec.with_capacity<u8>(16u64 * 8u64 * 3u64)
+    for y in 0u32..8u32 {
+        for x in 0u32..16u32 {
+            rgb.push((x * 16u32).to_u8())
+            rgb.push((y * 32u32).to_u8())
+            rgb.push(123u8)
+        }
+    }
+    let png = encode_rgb8_png(16u32, 8u32, rgb.view_of())?
+    let (pw, ph, dec_rgb) = decode_png_rgb8(png.view_of())?
+    assert pw == 16u32 && ph == 8u32 && dec_rgb.len() == rgb.len()
+    for i in 0u64..rgb.len() { assert dec_rgb[i] == rgb[i] }
+
+    // 2. OpenEXR 2.0 roundtrip for beauty (HALF RGBA), depth (FLOAT Z), and objectId (UINT ID)
+    let linear = Vec.with_capacity<[f32; 4]>(64u64)
+    for i in 0u64..64u64 {
+        linear.push([0.25f32 + (i % 8u64).to_f32() * 0.125f32, 0.5f32, 1.5f32, 1.0f32])
+    }
+    let exr_b = encode_exr_plane("beauty", 7u32, 8u32, 8u32, [24u32, 1u32], false, linear.view_of(), jobj_empty())?
+    let dec_b = decode_exr_plane(exr_b.view_of())?
+    assert dec_b.width == 8u32 && dec_b.height == 8u32 && dec_b.film_frame == 7i32 && dec_b.channels.len() == 4u64
+    assert approx_f32(dec_b.rgba[0u64][0u64], 0.25f32, 0.002f32) && approx_f32(dec_b.rgba[0u64][2u64], 1.5f32, 0.002f32)
+
+    let exr_d = encode_exr_plane("depth", 7u32, 8u32, 8u32, [24u32, 1u32], false, linear.view_of(), jobj_empty())?
+    let dec_d = decode_exr_plane(exr_d.view_of())?
+    assert dec_d.channels.len() == 1u64 && dec_d.channels[0u64] == "Z"
+    assert approx_f32(dec_d.rgba[3u64][0u64], linear[3u64][0u64], 1e-6f32)
+
+    let id_in = Vec.with_capacity<[f32; 4]>(64u64)
+    for i in 0u64..64u64 { id_in.push([5.0f32 / 255.0f32, 1.0f32 / 255.0f32, 0.0f32, 1.0f32]) }
+    let exr_id = encode_exr_plane("objectId", 7u32, 8u32, 8u32, [24u32, 1u32], false, id_in.view_of(), jobj_empty())?
+    let dec_id = decode_exr_plane(exr_id.view_of())?
+    assert dec_id.channels.len() == 1u64 && dec_id.channels[0u64] == "ID" && dec_id.ids[0u64] == 261u32
+
+    // 3. MemoryExportSink NEVER emits a short-text fake MP4/WebM movie!
+    let sink = MemoryExportSink.new()
+    let mp4_spec = DeliverySpec {
+        plan_id: "p", format: "mp4", width: 128u32, height: 72u32,
+        source_width: 128u32, source_height: 72u32, start_frame: 0u32,
+        frame_count: 4u32, fps: [24u32, 1u32], audio_samples: .None
+    }
+    match try CinemaExportSink.encode_delivery(mut sink, mp4_spec) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message.contains("encode_delivery_ffmpeg") && e.message.contains("Master files are intact")
+    }
+}
+
+// ============================================================================
+// 11. All 21 AuthorPlugin Commands End-to-End + Real Tamper Detection
+// ============================================================================
+
+test "author_all_21_commands_real_pipeline_and_tamper_detection" {
+    let plugin = CinemaAuthorPlugin {}
+    let reg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(plugin, mut reg) catch { _ => { assert false; return } }
+    let host = TestCinemaHost.with_sample_project()
+
+    // 1. sequence.create (writes real route `routes/film.demo.json`)
+    let seq_tl = "{\"version\":1,\"fps\":[24,1],\"shots\":[{\"id\":\"wide\",\"range\":[0,4],\"camera\":\"camera\",\"lookAt\":\"hero\",\"focusOn\":\"hero\",\"tracks\":{\"eye\":{\"keys\":[{\"frame\":0,\"value\":[0,2,8]},{\"frame\":3,\"value\":[2,2,8]}]}}}],\"cues\":[{\"cue\":\"click\",\"frame\":0,\"bus\":\"sfx\",\"gain\":0.8},{\"cue\":\"click\",\"frame\":2,\"bus\":\"sfx\",\"gain\":0.7}]}"
+    let c_res = parse_json_str(host.call(plugin, reg, "sequence.create", "{\"sequence\":\"demo\",\"timeline\":${seq_tl}}") catch { _ => { assert false; return } })?
+    assert jread_str(c_res, "path", "", "c")? == "routes/film.demo.json"
+    assert host.records.contains("routes/film.demo.json")
+
+    // 2. sequence.patch (targeted shot+track+keys patch!)
+    let _ = host.call(plugin, reg, "sequence.patch", "{\"sequence\":\"demo\",\"shot\":\"wide\",\"track\":\"eye\",\"keys\":[{\"frame\":0,\"value\":[0,2,9]},{\"frame\":3,\"value\":[1.5,2,9]}]}") catch { _ => { assert false; return } }
+    // 3. sequence.read
+    let r_res = parse_json_str(host.call(plugin, reg, "sequence.read", "{\"sequence\":\"demo\"}") catch { _ => { assert false; return } })?
+    assert jget(r_res, "timeline") is .Some(.Object { .. })
+    // 4. sequence.validate
+    let v_res = parse_json_str(host.call(plugin, reg, "sequence.validate", "{\"sequence\":\"demo\"}") catch { _ => { assert false; return } })?
+    assert jread_bool(v_res, "valid", false, "v")?
+    // 5. sequence.sample (clearance + sightLine + depthOfField against real scene!)
+    let s_res = parse_json_str(host.call(plugin, reg, "sequence.sample", "{\"sequence\":\"demo\",\"frames\":[0,2],\"width\":128,\"height\":72,\"subjects\":[\"hero\"],\"measures\":[\"trajectory\",\"screenBounds\",\"composition\",\"clearance\",\"obstruction\",\"depthOfField\"]}") catch { _ => { assert false; return } })?
+    assert jread_u64(s_res, "sampleCount", 0u64, "s")? == 2u64
+    assert jget(s_res, "measures") is .Some(.Object { .. })
+
+    // 6. film.plan (PNG + EXR + WAV + depth AOV + sfx stem)
+    let p_res = parse_json_str(host.call(plugin, reg, "film.plan", "{\"sequence\":\"demo\",\"preset\":\"review\",\"width\":64,\"height\":64,\"temporal\":1,\"spatial\":1,\"outputs\":[\"png\",\"exr\",\"wav\"],\"passes\":[\"depth\",\"objectId\"],\"stems\":[\"sfx\"],\"subjects\":[\"hero\"]}") catch { _ => { assert false; return } })?
+    let plan_id = jread_str(p_res, "id", "", "p")?
+    assert plan_id == jread_str(p_res, "plan", "", "p")?
+    assert plan_id.starts_with("film_") && host.records.contains("documents/${plan_id}.json")
+    assert jread_str(p_res, "fingerprint", "", "p")? == plan_id[5u64..plan_id.len()]
+    assert jread_str(p_res, "root", "", "p")? == ".engine/films/${plan_id}"
+    assert jread_str(p_res, "manifest", "", "p")? == ".engine/films/${plan_id}/manifest.json"
+
+    // 7. film.preflight BEFORE render -> 0 committed frames, passesToRender > 0
+    let pf0 = parse_json_str(host.call(plugin, reg, "film.preflight", "{\"plan\":\"${plan_id}\"}") catch { _ => { assert false; return } })?
+    assert jread_bool(pf0, "compatible", false, "pf0")?
+    let imgs0 = jget(pf0, "images").unwrap_or(jobj_empty())
+    assert jread_u64(imgs0, "committedFrames", 99u64, "i0")? == 0u64
+    assert jread_u64(imgs0, "passesToRender", 0u64, "i0")? == 12u64
+
+    // 8. film.render -> real PNG + EXR + AOV + WAV + contact sheet stored in blobs!
+    let ren = parse_json_str(host.call(plugin, reg, "film.render", "{\"plan\":\"${plan_id}\",\"requestKey\":\"rk1\"}") catch { _ => { assert false; return } })?
+    assert jread_str(ren, "state", "", "ren")? == "succeeded"
+    assert jread_u64(ren, "renderedFrames", 0u64, "ren")? == 4u64
+    assert jread_bool(ren, "verified", false, "ren")?
+    let ren_res = jget(ren, "result").unwrap_or(jobj_empty())
+    assert jread_u64(ren_res, "renderedFrames", 0u64, "rr")? == 4u64
+
+    // 9. film.verify -> real SHA-256 + receipt v2 seal + PNG/EXR/WAV check passes!
+    let ver1 = parse_json_str(host.call(plugin, reg, "film.verify", "{\"plan\":\"${plan_id}\"}") catch { _ => { assert false; return } })?
+    assert jread_bool(ver1, "valid", false, "ver1")?
+    assert jread_u64(ver1, "checkedFrames", 0u64, "ver1")? == 4u64
+    assert jread_bool(ver1, "audioVerified", false, "ver1")?
+
+    // 10. film.preflight AFTER render with verify:true -> all 4 frames committed, 0 passes to render
+    let pf1 = parse_json_str(host.call(plugin, reg, "film.preflight", "{\"plan\":\"${plan_id}\",\"verify\":true}") catch { _ => { assert false; return } })?
+    let imgs1 = jget(pf1, "images").unwrap_or(jobj_empty())
+    assert jread_u64(imgs1, "committedFrames", 0u64, "i1")? == 4u64
+    assert jread_u64(imgs1, "passesToRender", 99u64, "i1")? == 0u64
+
+    // 11. film.resume -> reuses 100% of frames & audio without re-rendering!
+    let resm = parse_json_str(host.call(plugin, reg, "film.resume", "{\"plan\":\"${plan_id}\",\"requestKey\":\"rk2\"}") catch { _ => { assert false; return } })?
+    assert jread_u64(resm, "reusedFrames", 0u64, "resm")? == 4u64
+    assert jread_u64(resm, "renderedFrames", 99u64, "resm")? == 0u64
+    assert jread_bool(resm, "audioReused", false, "resm")?
+
+    // 12. film.schedule -> matches committed receipt digest!
+    let sch = parse_json_str(host.call(plugin, reg, "film.schedule", "{\"plan\":\"${plan_id}\",\"frame\":1,\"channel\":\"beauty\"}") catch { _ => { assert false; return } })?
+    assert jread_bool(sch, "matchesReceipt", false, "sch")?
+    assert approx_f64(jread_f64(sch, "weightSum", 0.0, "sch")?, 1.0, 1e-9)
+
+    // 13. film.metrics -> reads real rendered linear luminance + subject tracking + test filter!
+    let met = parse_json_str(host.call(plugin, reg, "film.metrics", "{\"plan\":\"${plan_id}\",\"fields\":[\"luminance\",\"linearPeak\",\"imageBytes\"],\"test\":{\"field\":\"imageBytes\",\"op\":\"gt\",\"value\":100}}") catch { _ => { assert false; return } })?
+    assert jread_u32(met, "committed", 0u32, "met")? == 4u32
+    let matches_m = jget(met, "matches").unwrap_or(jobj_empty())
+    assert jread_u32(matches_m, "count", 0u32, "mm")? == 4u32
+
+    // 14. film.audio -> real WAV peak metering (`frames` & `cues` views + `sfx` stem)
+    let aud_f = parse_json_str(host.call(plugin, reg, "film.audio", "{\"plan\":\"${plan_id}\",\"view\":\"frames\",\"stem\":\"sfx\"}") catch { _ => { assert false; return } })?
+    assert jread_u32(aud_f, "rate", 0u32, "af")? == 48000u32
+    let aud_sel = jget(aud_f, "selection").unwrap_or(jobj_empty())
+    assert jread_u64(aud_sel, "cues", 0u64, "as")? == 2u64
+    let aud_pcm = jget(aud_sel, "pcm").unwrap_or(jobj_empty())
+    assert jread_f64(aud_pcm, "peak", 0.0, "ap")? > 0.1
+    let aud_c = parse_json_str(host.call(plugin, reg, "film.audio", "{\"plan\":\"${plan_id}\",\"view\":\"cues\",\"cue\":\"click\"}") catch { _ => { assert false; return } })?
+    assert jread_u64(aud_c, "total", 0u64, "ac")? == 2u64
+
+    // 15. film.inspect -> decodes real PNG + EXR + generates inspection sheet!
+    let ins = parse_json_str(host.call(plugin, reg, "film.inspect", "{\"plan\":\"${plan_id}\",\"frames\":[0,1],\"channels\":[\"png\",\"beauty\",\"depth\"]}") catch { _ => { assert false; return } })?
+    assert jread_u64(ins, "sheetBytes", 0u64, "ins")? > 64u64
+
+    // 16. film.replay -> independent replay matches pinned take!
+    let rep = parse_json_str(host.call(plugin, reg, "film.replay", "{\"plan\":\"${plan_id}\"}") catch { _ => { assert false; return } })?
+    assert jread_bool(rep, "valid", false, "rep")? && jread_bool(rep, "matchesPlan", false, "rep")?
+
+    // 17. film.preview & 18. film.direct (estimate + still + fromPreview)
+    let prev = parse_json_str(host.call(plugin, reg, "film.preview", "{\"sequence\":\"demo\",\"width\":64,\"height\":64,\"frames\":[0,3]}") catch { _ => { assert false; return } })?
+    let prev_id = jread_str(prev, "plan", "", "prev")?
+    assert jread_bool(prev, "verified", false, "prev")?
+    let est = parse_json_str(host.call(plugin, reg, "film.direct", "{\"action\":\"estimate\",\"camera\":\"camera\",\"duration\":0.25,\"resolution\":[64,64]}") catch { _ => { assert false; return } })?
+    assert jget(est, "estimate") is .Some(.Object { .. })
+    let still = parse_json_str(host.call(plugin, reg, "film.direct", "{\"action\":\"still\",\"camera\":\"camera\",\"tick\":0,\"resolution\":[64,64]}") catch { _ => { assert false; return } })?
+    assert jread_bool(still, "verified", false, "still")?
+    let prom = parse_json_str(host.call(plugin, reg, "film.direct", "{\"action\":\"render\",\"fromPreview\":\"${prev_id}\",\"resolution\":[64,64],\"audio\":false}") catch { _ => { assert false; return } })?
+    assert jread_bool(prom, "verified", false, "prom")?
+
+    // 19. film.diff & 20. film.compare (create second plan with moved camera -> detects real pixel diff!)
+    let _ = host.call(plugin, reg, "sequence.patch", "{\"sequence\":\"demo\",\"shot\":\"wide\",\"track\":\"eye\",\"keys\":[{\"frame\":0,\"value\":[4,3,9]},{\"frame\":3,\"value\":[5,3,9]}]}") catch { _ => { assert false; return } }
+    let p2_res = parse_json_str(host.call(plugin, reg, "film.plan", "{\"sequence\":\"demo\",\"preset\":\"review\",\"width\":64,\"height\":64,\"temporal\":1,\"spatial\":1,\"outputs\":[\"png\",\"exr\"],\"passes\":[\"depth\"]}") catch { _ => { assert false; return } })?
+    let plan2_id = jread_str(p2_res, "plan", "", "p2")?
+    let _ = host.call(plugin, reg, "film.render", "{\"plan\":\"${plan2_id}\",\"requestKey\":\"rk3\"}") catch { _ => { assert false; return } }
+    let diff = parse_json_str(host.call(plugin, reg, "film.diff", "{\"left\":\"${plan_id}\",\"right\":\"${plan2_id}\"}") catch { _ => { assert false; return } })?
+    let diff_f = jget(diff, "frames").unwrap_or(jobj_empty())
+    assert jread_u64(diff_f, "count", 0u64, "df")? == 4u64
+    let cmp_same = parse_json_str(host.call(plugin, reg, "film.compare", "{\"left\":\"${plan_id}\",\"right\":\"${plan_id}\",\"frames\":[0],\"decode\":true}") catch { _ => { assert false; return } })?
+    assert jread_bool(cmp_same, "match", false, "cs")?
+    let cmp_diff = parse_json_str(host.call(plugin, reg, "film.compare", "{\"left\":\"${plan_id}\",\"right\":\"${plan2_id}\",\"frames\":[0],\"channels\":[\"png\",\"depth\"],\"sheet\":true}") catch { _ => { assert false; return } })?
+    assert !jread_bool(cmp_diff, "match", true, "cd")?
+    assert jread_u64(cmp_diff, "sheetBytes", 0u64, "cd")? > 64u64
+
+    // 21. film.encode: png succeeds; mp4 refuses honestly with `host_encoder_required` (NO fake MP4!)
+    let enc_png = parse_json_str(host.call(plugin, reg, "film.encode", "{\"plan\":\"${plan_id}\",\"format\":\"png\",\"requestKey\":\"ek1\"}") catch { _ => { assert false; return } })?
+    assert jread_bool(enc_png, "verified", false, "ep")?
+    match try host.call(plugin, reg, "film.encode", "{\"plan\":\"${plan_id}\",\"format\":\"mp4\",\"requestKey\":\"ek2\"}") {
+        .Ok(_) => assert false
+        .Err(pe_plugin.PluginError.Refused { code, message, details }) => {
+            assert code == "host_encoder_required"
+            assert message.contains("encode_delivery_ffmpeg") && details.contains("\"mastersVerified\":true")
+        }
+        .Err(_) => assert false
+    }
+
+    // 22. view.arm: hits the real `pillar` entity from `scenes/main.scene.json`!
+    let arm_res = parse_json_str(host.call(plugin, reg, "view.arm", "{\"build\":\"workspace\",\"samples\":[{\"seconds\":0,\"eye\":[0,2,8],\"target\":[0,2,0]}]}") catch { _ => { assert false; return } })?
+    let arm_sum = jget(arm_res, "summary").unwrap_or(jobj_empty())
+    assert jread_u64(arm_sum, "blocked", 0u64, "arm")? == 1u64 && jread_u64(arm_sum, "adjusted", 0u64, "arm")? == 1u64
+
+    // 23. TAMPER DETECTION: flip 1 byte in a stored PNG blob -> `film.verify` MUST return `valid: false`!
+    let man_raw = match host.records.get_view("documents/${plan_id}.manifest.json") {
+        .Some(s) => s.to_owned()
+        .None => ""
+    }
+    let man_val = parse_json_str(man_raw)?
+    let .Some((png_dig, _)) = resolve_blob_digest_for_path(man_val, "png/000000.png") else { assert false; return }
+    if host.blobs.remove(png_dig) is .Some(tampered) {
+        tampered[0u64] = tampered[0u64] ^ 0xffu8
+        let _ = host.blobs.insert(png_dig, move tampered)
+    }
+    let ver_tampered = parse_json_str(host.call(plugin, reg, "film.verify", "{\"plan\":\"${plan_id}\"}") catch { _ => { assert false; return } })?
+    assert !jread_bool(ver_tampered, "valid", true, "vt")?
+}
+
+// ============================================================================
+// 12. Real Host FFmpeg + FFprobe Delivery, Awkward `%` Path & Waveform Match
+// (Matches `tests/e2e/film_delivery.py` end-to-end with real host binaries!)
+// ============================================================================
+
+test "live_ffmpeg_delivery_mp4_webm_downscale_percent_path_and_waveform_match" {
+    provide {
+        std.sys.Env = std.sys.Env.Snapshot
+        std.sys.Fs = std.sys.SystemFs
+        std.sys.Process = std.sys.SystemProcess
+    } {
+        // Only run live encode checks if host has ffmpeg & ffprobe installed
+        let ff = resolve_ffmpeg_bin(.None)
+        let fp = resolve_ffprobe_bin(.None)
+        let has_ff = std.sys.Fs.exists(ff) catch { std.sys.IoError { .. } => false }
+        let has_fp = std.sys.Fs.exists(fp) catch { std.sys.IoError { .. } => false }
+        if !has_ff || !has_fp { return }
+
+        // Exact awkward path pattern from tests/e2e/film_delivery.py (UTF-8 + spaces + `%03d` + `'`)
+        let root = "/tmp/pe-cinema-e2e-delivery"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let out_dir = "${root}/Film für 灯 & Co, 100%03d/it's a game/film_master"
+        assert frame_pattern_escaped(out_dir).contains("100%%03d/it's a game/film_master/png/%06d.png")
+
+        let scene = CinemaScene.blank()
+        let hero = SceneEntity.default_entity("hero")
+        hero.translation = [0.0f32, 1.0f32, 0.0f32]
+        hero.has_visual = true
+        hero.visual_color = [0.85f32, 0.25f32, 0.2f32]
+        hero.local_bounds = .Some(Box3 { lo: pe_math.DVec3 { x: -0.6, y: -1.0, z: -0.6 }, hi: pe_math.DVec3 { x: 0.6, y: 1.0, z: 0.6 } })
+        scene.entities.push(move hero)
+
+        let seq_json = "{\"version\":1,\"fps\":[24,1],\"shots\":[{\"id\":\"pan\",\"range\":[0,24],\"camera\":\"camera\",\"lookAt\":\"hero\",\"tracks\":{\"eye\":{\"keys\":[{\"frame\":0,\"value\":[-2,2,6]},{\"frame\":23,\"value\":[2,2,6]}]}}}],\"cues\":[{\"cue\":\"click\",\"frame\":0,\"bus\":\"sfx\",\"gain\":0.75},{\"cue\":\"click\",\"frame\":8,\"bus\":\"sfx\",\"gain\":0.75},{\"cue\":\"click\",\"frame\":16,\"bus\":\"sfx\",\"gain\":0.75}]}"
+        let seq = Sequence.from_json(parse_json_str(seq_json)?)?
+        let cfg = PlanSettings.from_args(parse_json_str("{\"preset\":\"review\",\"width\":256,\"height\":144,\"temporal\":1,\"spatial\":1,\"outputs\":[\"png\",\"wav\"]}")?, seq, false)?
+        let take = Take.from_scene(scene.clone_scene(), seq.clone_seq(), seq.take_end(), 1u32)?
+
+        // 1. Render real 24 PNG frames + 48 kHz stereo click-track WAV to disk (using test frame callback for FFmpeg delivery test)!
+        let _ = render_plan_to_disk(
+            "film_e2e_delivery",
+            scene,
+            seq.clone_seq(),
+            move take,
+            cfg,
+            out_dir,
+            |_d: Director, frame: u32, plane: str, s: PlanSettings| -> Result<Vec<[f32; 4]>, CinemaError> {
+                let eye = [frame.to_f64() * 0.1, 2.0, 6.0]
+                .Ok(test_mock_gpu_render_linear(s.width, s.height, plane, eye, false))
+            },
+            |w: u32, h: u32, _frame: u32, _fps: [u32; 2]| -> Result<Vec<u8>, CinemaError> {
+                let rgba = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4u64)
+                for _ in 0u64..(w.to_u64() * h.to_u64() * 4u64) { rgba.push(0u8) }
+                .Ok(move rgba)
+            },
+        )?
+        assert std.sys.Fs.exists("${out_dir}/png/000000.png") catch { std.sys.IoError { .. } => false }
+        assert std.sys.Fs.exists("${out_dir}/png/000023.png") catch { std.sys.IoError { .. } => false }
+        assert std.sys.Fs.exists("${out_dir}/mix.wav") catch { std.sys.IoError { .. } => false }
+        assert std.sys.Fs.exists("${out_dir}/contact.png") catch { std.sys.IoError { .. } => false }
+
+        let total_samples = seq.sample(24u32) - seq.sample(0u32)
+        assert total_samples == 48000u64
+
+        // 2. Missing ffprobe refusal must name ENGINE_FFPROBE, missing program, and preserve masters!
+        let mp4_spec = DeliverySpec {
+            plan_id: "film_e2e_delivery", format: "mp4", width: 256u32, height: 144u32,
+            source_width: 256u32, source_height: 144u32, start_frame: 0u32,
+            frame_count: 24u32, fps: [24u32, 1u32], audio_samples: .Some(total_samples)
+        }
+        match try encode_delivery_ffmpeg(out_dir, out_dir, mp4_spec, .Some(ff.clone()), .Some("/tmp/pe-cinema-no-ffprobe")) {
+            .Ok(_) => assert false
+            .Err(e) => {
+                assert e.message.contains("ENGINE_FFPROBE")
+                assert e.message.contains("no-ffprobe")
+                assert e.message.contains("Master files are intact")
+            }
+        }
+
+        // 3. Real MP4 (H.264 + AAC) delivery at native 256x144 with ffprobe + PCM waveform match!
+        let mp4_rep = encode_delivery_ffmpeg(out_dir, out_dir, mp4_spec, .Some(ff.clone()), .Some(fp.clone()))?
+        assert jread_bool(mp4_rep, "verified", false, "mp4")?
+        assert jread_str(mp4_rep, "path", "", "mp4")? == "${out_dir}/delivery.mp4"
+        assert jread_str(mp4_rep, "adapter", "", "mp4")? == "ffmpeg"
+        assert jread_u64(mp4_rep, "decoded", 0u64, "mp4")? == 24u64
+        assert jread_u32(mp4_rep, "width", 0u32, "mp4")? == 256u32 && jread_u32(mp4_rep, "height", 0u32, "mp4")? == 144u32
+        let mp4_wf = jget(mp4_rep, "waveform").unwrap_or(jobj_empty())
+        assert jread_str(mp4_wf, "status", "", "wf")? == "compared"
+        let mp4_bytes = std.sys.Fs.read("${out_dir}/delivery.mp4") catch { std.sys.IoError { .. } => Vec.new<u8>() }
+        assert mp4_bytes.len() > 512u64
+        // Verify ISO BMFF `ftyp` magic box at bytes 4..8
+        assert mp4_bytes[4u64] == 102u8 && mp4_bytes[5u64] == 116u8 && mp4_bytes[6u64] == 121u8 && mp4_bytes[7u64] == 112u8
+        let mp4_media = jget(mp4_rep, "media").unwrap_or(jobj_empty())
+        assert jread_str(mp4_media, "sha256", "", "mm")? == pe_codec.sha256(mp4_bytes.view_of())
+
+        // 3b. Repeated encode overwrites cleanly (`whole_film.py::traps`)!
+        let mp4_rep2 = encode_delivery_ffmpeg(out_dir, out_dir, mp4_spec, .Some(ff.clone()), .Some(fp.clone()))?
+        assert jread_str(mp4_rep2, "path", "", "mp42")? == "${out_dir}/delivery.mp4"
+        let mp4_bytes2 = std.sys.Fs.read("${out_dir}/delivery.mp4") catch { std.sys.IoError { .. } => Vec.new<u8>() }
+        assert jread_str(jget(mp4_rep2, "media").unwrap_or(jobj_empty()), "sha256", "", "mm2")? == pe_codec.sha256(mp4_bytes2.view_of())
+
+        // 4. Real downscaled MP4 (128x72) -> separate `delivery-128x72.mp4` + `delivery-128x72.json`!
+        let small_spec = DeliverySpec {
+            plan_id: "film_e2e_delivery", format: "mp4", width: 128u32, height: 72u32,
+            source_width: 256u32, source_height: 144u32, start_frame: 0u32,
+            frame_count: 24u32, fps: [24u32, 1u32], audio_samples: .Some(total_samples)
+        }
+        let small_rep = encode_delivery_ffmpeg(out_dir, out_dir, small_spec, .Some(ff.clone()), .Some(fp.clone()))?
+        assert jread_bool(small_rep, "verified", false, "sm")?
+        assert jread_str(small_rep, "path", "", "sm")? == "${out_dir}/delivery-128x72.mp4"
+        assert jread_bool(small_rep, "downsampled", false, "sm")?
+        assert jread_u32(small_rep, "width", 0u32, "sm")? == 128u32 && jread_u32(small_rep, "height", 0u32, "sm")? == 72u32
+        assert std.sys.Fs.exists("${out_dir}/delivery-128x72.mp4") catch { std.sys.IoError { .. } => false }
+        assert std.sys.Fs.exists("${out_dir}/delivery-128x72.json") catch { std.sys.IoError { .. } => false }
+
+        // 5. Real WebM (VP9 + Opus) delivery with ffprobe + PCM waveform match!
+        let webm_spec = DeliverySpec {
+            plan_id: "film_e2e_delivery", format: "webm", width: 256u32, height: 144u32,
+            source_width: 256u32, source_height: 144u32, start_frame: 0u32,
+            frame_count: 24u32, fps: [24u32, 1u32], audio_samples: .Some(total_samples)
+        }
+        let webm_rep = encode_delivery_ffmpeg(out_dir, out_dir, webm_spec, .Some(ff.clone()), .Some(fp.clone()))?
+        assert jread_bool(webm_rep, "verified", false, "wb")?
+        assert jread_u64(webm_rep, "decoded", 0u64, "wb")? == 24u64
+        let webm_wf = jget(webm_rep, "waveform").unwrap_or(jobj_empty())
+        assert jread_str(webm_wf, "status", "", "wbwf")? == "compared"
+        let webm_bytes = std.sys.Fs.read("${out_dir}/delivery.webm") catch { std.sys.IoError { .. } => Vec.new<u8>() }
+        // Verify EBML header magic 0x1A 0x45 0xDF 0xA3
+        assert webm_bytes.len() > 512u64 && webm_bytes[0u64] == 0x1au8 && webm_bytes[1u64] == 0x45u8 && webm_bytes[2u64] == 0xdfu8 && webm_bytes[3u64] == 0xa3u8
+
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+// ============================================================================
+// 13. Additional Ported Parity Tests (`clock.rs::plane`, `clearance.rs`, `depth_of_field.rs`, `sound.rs`)
+// ============================================================================
+
+test "director_plane_halton_pupil_motion_previous_display_and_interface" {
+    let scene = CinemaScene.blank()
+    let hero = SceneEntity.default_entity("hero")
+    hero.translation = [0.0f32, 1.0f32, 0.0f32]
+    hero.has_visual = true
+    hero.local_bounds = .Some(Box3 { lo: pe_math.DVec3.splat(-0.5), hi: pe_math.DVec3.splat(0.5) })
+    scene.entities.push(move hero)
+    let seq = Sequence.from_json(parse_json_str("{\"version\":1,\"fps\":[24,1],\"shots\":[{\"id\":\"s1\",\"range\":[0,6],\"camera\":\"camera\",\"lookAt\":\"hero\",\"tracks\":{\"eye\":{\"keys\":[{\"frame\":0,\"value\":[-2,2,6]},{\"frame\":5,\"value\":[2,2,6]}]}}}]}")?)?
+    let cfg = PlanSettings.from_args(parse_json_str("{\"preset\":\"review\",\"width\":128,\"height\":72,\"temporal\":2,\"spatial\":2,\"samplingSeed\":42,\"outputs\":[\"png\"],\"passes\":[\"motion\"],\"interface\":\"composite\"}")?, seq, false)?
+    let take = Take.from_scene(scene.clone_scene(), seq.clone_seq(), seq.take_end(), 1u32)?
+    let d = Director { scene, seq, take: move take, width: 128u32, height: 72u32 }
+
+    let beauty = d.plane(2u32, "beauty", cfg)?
+    assert jread_str(beauty, "op", "", "b")? == "plane"
+    assert jget(beauty, "interface") is .Some(.Str { .. })
+    assert jget(beauty, "display") is .Some(.List { .. })
+    let samps = match jget(beauty, "samples") { .Some(.List { items }) => move items, _ => { assert false; return } }
+    assert samps.len() == 4u64
+    let wsum: f64 = 0.0
+    for i in 0u64..4u64 { wsum = wsum + (jget(samps[i], "weight").unwrap_or(jnull()).as_f64() ?? 0.0) }
+    assert approx_f64(wsum, 1.0, 1e-12)
+
+    let motion = d.plane(2u32, "motion", cfg)?
+    assert !(jget(motion, "previous").unwrap_or(jnull()).is_null())
+    let iface = d.plane(2u32, "interface", cfg)?
+    assert jread_str(iface, "op", "", "if")? == "interface"
+}
+
+test "clearance_scene_measure_near_plane_and_clip_plane_sight_lines" {
+    let scene = CinemaScene.blank()
+    scene.terrain = CinemaTerrain.flat(0.0f32)
+    let wall = SceneEntity.default_entity("wall")
+    wall.translation = [0.0f32, 1.5f32, 3.0f32]
+    wall.has_visual = true
+    wall.local_bounds = .Some(Box3 { lo: pe_math.DVec3 { x: -2.0, y: -1.5, z: -0.25 }, hi: pe_math.DVec3 { x: 2.0, y: 1.5, z: 0.25 } })
+    scene.entities.push(move wall)
+    let hero = SceneEntity.default_entity("hero")
+    hero.translation = [0.0f32, 1.5f32, 0.0f32]
+    hero.has_visual = true
+    hero.local_bounds = .Some(Box3 { lo: pe_math.DVec3.splat(-0.4), hi: pe_math.DVec3.splat(0.4) })
+    scene.entities.push(move hero)
+
+    let seq = Sequence.from_json(parse_json_str("{\"version\":1,\"fps\":[24,1],\"shots\":[{\"id\":\"s1\",\"range\":[0,4],\"camera\":\"camera\",\"lookAt\":\"hero\",\"tracks\":{\"eye\":[0,1.5,6],\"nearMeters\":3.5,\"farMeters\":20}}]}")?)?
+    let take = Take.from_scene(scene.clone_scene(), seq.clone_seq(), seq.take_end(), 1u32)?
+    let d = Director { scene: scene.clone_scene(), seq: seq.clone_seq(), take: move take, width: 128u32, height: 72u32 }
+    let cam = d.camera(d.seq.shots[0u64], 0.0)?
+    let cs = ClearanceScene.from_scene(scene, true)
+
+    // Physical sight line is blocked by `wall` at z=3 (distance 2.75m),
+    // while visible clipped sight line starts at near=3.5m (past wall!) and is CLEAR!
+    let (vis_sight, phys_opt) = cs.sight(d, cam, pe_math.DVec3 { x: 0.0, y: 1.5, z: 0.0 }, "hero")
+    assert jread_str(vis_sight, "status", "", "vs")? == "clear"
+    assert jread_f64(vis_sight, "startMeters", 0.0, "vs")? > 3.4
+    let .Some(phys) = phys_opt else { assert false; return }
+    assert jread_str(phys, "status", "", "ps")? == "blocked"
+    assert jread_str(phys, "blocker", "", "ps")? == "wall"
+
+    let meas = cs.measure(d, 0u32, .None, cam, 0.2)
+    assert !jread_bool(meas, "collision", true, "m")?
+    assert jread_f64(meas, "minimumMeters", 99.0, "m")? < 2.0
+}
+
+test "dof_inspect_multi_subject_harmonic_suggestion_and_sound_schedule_retime" {
+    let scene = CinemaScene.blank()
+    let a = SceneEntity.default_entity("near_sub")
+    a.translation = [-0.5f32, 1.0f32, 2.0f32]
+    a.local_bounds = .Some(Box3 { lo: pe_math.DVec3.splat(-0.3), hi: pe_math.DVec3.splat(0.3) })
+    let b = SceneEntity.default_entity("far_sub")
+    b.translation = [0.5f32, 1.0f32, -2.0f32]
+    b.local_bounds = .Some(Box3 { lo: pe_math.DVec3.splat(-0.3), hi: pe_math.DVec3.splat(0.3) })
+    scene.entities.push(move a)
+    scene.entities.push(move b)
+
+    let seq = Sequence.from_json(parse_json_str("{\"version\":1,\"fps\":[24,1],\"shots\":[{\"id\":\"s1\",\"range\":[0,4],\"camera\":\"camera\",\"tracks\":{\"eye\":[0,1,6],\"target\":[0,1,0],\"aperture\":1.4,\"focusMeters\":6}}]}")?)?
+    let take = Take.from_scene(scene.clone_scene(), seq.clone_seq(), seq.take_end(), 1u32)?
+    let d = Director { scene, seq, take: move take, width: 1280u32, height: 720u32 }
+    let review = ReviewConfig.from_args(parse_json_str("{\"subjects\":[\"near_sub\",\"far_sub\"],\"measures\":[\"composition\",\"depthOfField\"],\"focusTolerancePx\":1.5}")?)?
+    let ins = Inspector.new(d, review)?
+    let row = ins.sample(d, 0u32)?
+    let v0 = match jget(row, "views") { .Some(.List { items }) => jclone(items[0u64]), _ => { assert false; return } }
+    let dof = jget(v0, "depthOfField").unwrap_or(jobj_empty())
+    let anchors = jget(dof, "anchors").unwrap_or(jobj_empty())
+    let sugg = jget(anchors, "suggestion").unwrap_or(jobj_empty())
+    // Distances from eye(0,1,6) are 4m and 8m -> harmonic mean focus = 2*4*8/(4+8) = 5.3333m!
+    assert approx_f64(jread_f64(sugg, "focusMeters", 0.0, "sg")?, 16.0 / 3.0, 0.05)
+
+    // Sound cursor retiming under speed ramp emits 128-sample quantum rates!
+    let rseq = make_ramp_sequence("{\"keys\":[{\"frame\":0,\"value\":0.5},{\"frame\":8,\"value\":1.5}]}", false)?
+    let wins: [ShotWindow; 1] = [ShotWindow { shot_index: 0u64, left: 0u32, right: 8u32 }]
+    let evs: [TakeEvent; 1] = [TakeEvent {
+        tick: 0u32
+        id: "snd0"
+        data_json: "{\"cue\":\"voice_line\",\"cursor\":{\"generation\":1,\"revision\":1,\"cue\":\"voice_line\",\"rate\":1.0,\"sourceSample\":0,\"sourceFraction\":0,\"lengthSamples\":48000}}"
+    }]
+    let out = Vec.new<std.json.Value>()
+    sound_schedule(rseq, wins, evs, mut out)?
+    assert out.len() == 1u64
+    let rates = match jget(out[0u64], "rates") { .Some(.List { items }) => items.len(), _ => 0u64 }
+    assert rates > 50u64
+}
+
+// ============================================================================
+// 14. E2E Parity Suites: `film_delivery.py`, `whole_film.py`, `film_audio.py`
+// ============================================================================
+
+priv fn wav_window_energy_l(wav: [u8], start_sample: u64, sample_count: u64) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0u64..sample_count {
+        let off = 44u64 + (start_sample + i) * 4u64
+        if off + 1u64 >= wav.len() { break }
+        let lo = wav[off].to_u16()
+        let hi = wav[off + 1u64].to_u16()
+        let s = (lo | (hi << 8u16)).to_i16().to_f64()
+        sum = sum + s * s
+    }
+    sum
+}
+
+priv fn wav_window_peak_l(wav: [u8], start_sample: u64, sample_count: u64) -> f64 {
+    let best: f64 = 0.0
+    for i in 0u64..sample_count {
+        let off = 44u64 + (start_sample + i) * 4u64
+        if off + 1u64 >= wav.len() { break }
+        let lo = wav[off].to_u16()
+        let hi = wav[off + 1u64].to_u16()
+        let s = std.f64.abs((lo | (hi << 8u16)).to_i16().to_f64()) / 32768.0
+        if s > best { best = s }
+    }
+    best
+}
+
+test "e2e_film_delivery_schema_plan_id_render_succeeded_verify_and_7_click_graph" {
+    let plugin = CinemaAuthorPlugin {}
+    let reg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(plugin, mut reg) catch { _ => { assert false; return } }
+
+    let host = TestCinemaHost.new()
+    let game_json = "{\"id\":\"delivery\",\"name\":\"Delivery\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":600,\"terrain\":{\"form\":\"flat\",\"elevation\":0},\"play\":{\"state\":{},\"audio\":{\"reverb\":0,\"graphs\":{\"click\":{\"duration\":0.12,\"nodes\":[{\"type\":\"oscillator\",\"id\":\"tone\",\"hz\":620}]}}}}}"
+    let scene_json = "{\"id\":\"main\",\"entities\":[{\"id\":\"camera\",\"components\":{\"Transform\":{\"translation\":[0,2,6]},\"Camera\":{\"target\":[0,1,0],\"fov\":55}}},{\"id\":\"post\",\"components\":{\"Transform\":{\"translation\":[0,1,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.8,2,0.8],\"color\":\"#d87c4a\"}}}]}"
+    let _ = host.records.insert("game.json", game_json)
+    let _ = host.records.insert("scenes/main.scene.json", scene_json)
+
+    // Exact 7 clicks from tests/e2e/film_delivery.py over 5 seconds (300 ticks, 120 frames at 24 fps)
+    let rec_json = "{\"version\":1,\"seed\":1,\"ticks\":300,\"integrity\":\"rec_delivery_v1\",\"events\":[{\"tick\":7,\"id\":\"c0\",\"data\":{\"cue\":\"click\"}},{\"tick\":31,\"id\":\"c1\",\"data\":{\"cue\":\"click\"}},{\"tick\":64,\"id\":\"c2\",\"data\":{\"cue\":\"click\"}},{\"tick\":120,\"id\":\"c3\",\"data\":{\"cue\":\"click\"}},{\"tick\":150,\"id\":\"c4\",\"data\":{\"cue\":\"click\"}},{\"tick\":221,\"id\":\"c5\",\"data\":{\"cue\":\"click\"}},{\"tick\":262,\"id\":\"c6\",\"data\":{\"cue\":\"click\"}}]}"
+    let plan_req = "{\"build\":\"b_deliv\",\"recording\":${rec_json},\"requestKey\":\"plan\",\"width\":640,\"height\":360,\"preset\":\"review\",\"temporal\":1,\"spatial\":1,\"warmup\":2,\"outputs\":[\"png\",\"wav\"],\"passes\":[],\"sequence\":{\"version\":1,\"title\":\"Turn\",\"sensorMm\":36,\"aspect\":[16,9],\"fps\":[24,1],\"shots\":[{\"id\":\"turn\",\"range\":[0,120],\"tracks\":{\"eye\":[2,2,4],\"target\":[0,1,0],\"focalMm\":30}}]}}"
+
+    let p_res = parse_json_str(host.call(plugin, reg, "film.plan", plan_req) catch { _ => { assert false; return } })?
+    let plan_id = jread_str(p_res, "id", "", "plan")?
+    assert plan_id.starts_with("film_")
+    assert jread_str(p_res, "plan", "", "plan")? == plan_id
+    assert jread_str(p_res, "fingerprint", "", "plan")? == plan_id[5u64..plan_id.len()]
+    assert jread_str(p_res, "root", "", "plan")? == ".engine/films/${plan_id}"
+    assert jread_str(p_res, "manifest", "", "plan")? == ".engine/films/${plan_id}/manifest.json"
+    assert jread_bool(p_res, "ready", false, "plan")?
+
+    let ren = parse_json_str(host.call(plugin, reg, "film.render", "{\"plan\":\"${plan_id}\",\"requestKey\":\"render\"}") catch { _ => { assert false; return } })?
+    assert jread_str(ren, "state", "", "ren")? == "succeeded"
+    assert jread_u64(ren, "renderedFrames", 0u64, "ren")? == 120u64
+    let res_sub = jget(ren, "result").unwrap_or(jobj_empty())
+    assert jread_u64(res_sub, "renderedFrames", 0u64, "res")? == 120u64
+    assert jread_bool(res_sub, "complete", false, "res")?
+    let prof = jget(res_sub, "profile").unwrap_or(jobj_empty())
+    assert jread_u64(prof, "browserBatches", 0u64, "prof")? >= 1u64
+
+    let ver = parse_json_str(host.call(plugin, reg, "film.verify", "{\"plan\":\"${plan_id}\"}") catch { _ => { assert false; return } })?
+    assert jread_bool(ver, "valid", false, "ver")?
+    assert jread_bool(ver, "complete", false, "ver")?
+    assert jread_u64(ver, "checkedFrames", 0u64, "ver")? == 120u64
+    assert jread_u64(ver, "expectedSamples", 0u64, "ver")? == 240_000u64
+
+    // All 7 clicks synthesized cleanly from `play.audio.graphs.click` (620 Hz oscillator, 0.12 s)
+    let aud_c = parse_json_str(host.call(plugin, reg, "film.audio", "{\"plan\":\"${plan_id}\",\"view\":\"cues\",\"cue\":\"click\"}") catch { _ => { assert false; return } })?
+    assert jread_u64(aud_c, "total", 0u64, "ac")? == 7u64
+    assert jread_str(aud_c, "path", "", "ac")? == ".engine/films/${plan_id}/mix.wav"
+    let aud_sel = jget(aud_c, "selection").unwrap_or(jobj_empty())
+    let aud_pcm = jget(aud_sel, "pcm").unwrap_or(jobj_empty())
+    assert jread_f64(aud_pcm, "peak", 0.0, "pcm")? > 0.15
+
+    // film.encode validation: unpaired width without height rejected; valid mp4 refuses cleanly with adapter + audioSamples
+    assert (try host.call(plugin, reg, "film.encode", "{\"plan\":\"${plan_id}\",\"format\":\"mp4\",\"width\":320,\"requestKey\":\"bad_w\"}")).is_err()
+    assert (try host.call(plugin, reg, "film.encode", "{\"plan\":\"${plan_id}\",\"format\":\"mp4\",\"adapter\":\"bogus\",\"requestKey\":\"bad_a\"}")).is_err()
+    match try host.call(plugin, reg, "film.encode", "{\"plan\":\"${plan_id}\",\"format\":\"mp4\",\"adapter\":\"ffmpeg\",\"width\":320,\"height\":180,\"requestKey\":\"e1\"}") {
+        .Ok(_) => assert false
+        .Err(pe_plugin.PluginError.Refused { code, details, .. }) => {
+            assert code == "host_encoder_required"
+            assert details.contains("\"adapter\":\"ffmpeg\"")
+            assert details.contains("\"audioSamples\":240000")
+            assert details.contains("\"outputFile\":\"delivery-320x180.mp4\"")
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "e2e_whole_film_dynamic_flash_actor_seams_direct_default_and_graph_stems" {
+    let plugin = CinemaAuthorPlugin {}
+    let reg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(plugin, mut reg) catch { _ => { assert false; return } }
+
+    let host = TestCinemaHost.new()
+    let game_json = "{\"id\":\"wf\",\"name\":\"WholeFilm\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":600,\"terrain\":{\"form\":\"flat\",\"elevation\":0},\"play\":{\"state\":{\"n\":0},\"audio\":{\"reverb\":0,\"graphs\":{\"click\":{\"duration\":0.05,\"gain\":0.8,\"nodes\":[{\"id\":\"n\",\"type\":\"noise\",\"seed\":8}]}}}}}"
+    let scene_json = "{\"id\":\"main\",\"entities\":[{\"id\":\"camera\",\"components\":{\"Transform\":{\"translation\":[0,2,7]},\"Camera\":{\"target\":[0,1.4,0],\"fov\":45}}},{\"id\":\"flash\",\"components\":{\"Transform\":{\"translation\":[0,-40,-3]},\"Visual\":{\"kind\":\"box\",\"size\":[7,4,0.1],\"color\":\"#ffffff\",\"emission\":6},\"Driver\":{}}}]}"
+    let _ = host.records.insert("game.json", game_json)
+    let _ = host.records.insert("scenes/main.scene.json", scene_json)
+
+    // Recording rows matching whole_film.py: flash jumps to y=2.2 at ticks 60..64 and clicks at ticks 60 & 120
+    let rec_json = "{\"version\":1,\"seed\":1,\"ticks\":180,\"integrity\":\"rec_wf_v1\",\"rows\":[{\"tick\":0,\"actors\":{\"flash\":{\"translation\":[0,-40,-3]}}},{\"tick\":60,\"actors\":{\"flash\":{\"translation\":[0,2.2,-3]}},\"sounds\":[{\"cue\":\"click\"}]},{\"tick\":65,\"actors\":{\"flash\":{\"translation\":[0,-40,-3]}}},{\"tick\":120,\"actors\":{\"flash\":{\"translation\":[0,2.2,-3]}},\"sounds\":[{\"cue\":\"click\"}]},{\"tick\":125,\"actors\":{\"flash\":{\"translation\":[0,-40,-3]}}}]}"
+    let seq_json = "{\"version\":1,\"title\":\"Whole film\",\"sensorMm\":36,\"aspect\":[16,9],\"fps\":[24,1],\"shots\":[{\"id\":\"one\",\"range\":[0,72],\"tracks\":{\"eye\":{\"interpolation\":\"linear\",\"keys\":[{\"frame\":0,\"value\":[-1.5,2,7]},{\"frame\":72,\"value\":[1.5,2,7]}]},\"target\":[0,1.4,0],\"focalMm\":30}}]}"
+
+    // Render whole [20, 32] and two split halves [20, 26] + [26, 32] (seams check!)
+    let p_whole = jread_str(parse_json_str(host.call(plugin, reg, "film.plan", "{\"build\":\"b_wf\",\"recording\":${rec_json},\"sequence\":${seq_json},\"range\":[20,32],\"width\":160,\"height\":90,\"preset\":\"review\",\"temporal\":1,\"spatial\":1,\"outputs\":[\"png\",\"wav\"],\"graph\":{\"id\":\"film-v1\",\"stems\":[\"sfx\"]},\"requestKey\":\"pw\"}") catch { _ => { assert false; return } })?, "id", "", "pw")?
+    let p_h0 = jread_str(parse_json_str(host.call(plugin, reg, "film.plan", "{\"build\":\"b_wf\",\"recording\":${rec_json},\"sequence\":${seq_json},\"range\":[20,26],\"width\":160,\"height\":90,\"preset\":\"review\",\"temporal\":1,\"spatial\":1,\"outputs\":[\"png\",\"wav\"],\"requestKey\":\"ph0\"}") catch { _ => { assert false; return } })?, "id", "", "ph0")?
+    let p_h1 = jread_str(parse_json_str(host.call(plugin, reg, "film.plan", "{\"build\":\"b_wf\",\"recording\":${rec_json},\"sequence\":${seq_json},\"range\":[26,32],\"width\":160,\"height\":90,\"preset\":\"review\",\"temporal\":1,\"spatial\":1,\"outputs\":[\"png\",\"wav\"],\"requestKey\":\"ph1\"}") catch { _ => { assert false; return } })?, "id", "", "ph1")?
+
+    let rw = parse_json_str(host.call(plugin, reg, "film.render", "{\"plan\":\"${p_whole}\",\"requestKey\":\"rw\"}") catch { _ => { assert false; return } })?
+    let rh0 = parse_json_str(host.call(plugin, reg, "film.render", "{\"plan\":\"${p_h0}\",\"requestKey\":\"rh0\"}") catch { _ => { assert false; return } })?
+    let rh1 = parse_json_str(host.call(plugin, reg, "film.render", "{\"plan\":\"${p_h1}\",\"requestKey\":\"rh1\"}") catch { _ => { assert false; return } })?
+    assert jread_str(rw, "state", "", "rw")? == "succeeded" && jread_str(rh0, "state", "", "rh0")? == "succeeded" && jread_str(rh1, "state", "", "rh1")? == "succeeded"
+
+    // 1. Dynamic `flash` actor makes frame 24 (tick 62) dramatically brighter than frame 23 (tick 59),
+    // especially in `whole_film.py:221`'s upper-center crop `iw/4..3*iw/4, ih/8..3*ih/8`!
+    let ins = parse_json_str(host.call(plugin, reg, "film.inspect", "{\"plan\":\"${p_whole}\",\"frames\":[23,24],\"channels\":[\"png\"]}") catch { _ => { assert false; return } })?
+    let irows = match jget(ins, "rows") { .Some(.List { items }) => move items, _ => { assert false; return } }
+    let luma23 = jread_f64(jget(jget(irows[0u64], "channels").unwrap_or(jobj_empty()), "png").unwrap_or(jobj_empty()), "displayLuma8", 0.0, "l23")?
+    let luma24 = jread_f64(jget(jget(irows[1u64], "channels").unwrap_or(jobj_empty()), "png").unwrap_or(jobj_empty()), "displayLuma8", 0.0, "l24")?
+    assert luma24 > luma23 + 20.0
+    let .Some(mw_s) = host.records.get_view("documents/${p_whole}.manifest.json") else { assert false; return }
+    let mw = parse_json_str(mw_s.to_owned())?
+    let .Some((d23, _)) = resolve_blob_digest_for_path(mw, "png/000023.png") else { assert false; return }
+    let .Some((d24, _)) = resolve_blob_digest_for_path(mw, "png/000024.png") else { assert false; return }
+    let .Some(b23) = host.blobs.get_view(d23) else { assert false; return }
+    let .Some(b24) = host.blobs.get_view(d24) else { assert false; return }
+    let (cw23, ch23, rgb23) = decode_png_rgb8(b23.view_of())?
+    let (_, _, rgb24) = decode_png_rgb8(b24.view_of())?
+    let crop_sum23: f64 = 0.0
+    let crop_sum24: f64 = 0.0
+    let crop_cnt: u64 = 0u64
+    for cy in (ch23 / 8u32)..(ch23 * 3u32 / 8u32) {
+        for cx in (cw23 / 4u32)..(cw23 * 3u32 / 4u32) {
+            let off = (cy.to_u64() * cw23.to_u64() + cx.to_u64()) * 3u64
+            crop_sum23 = crop_sum23 + rgb23[off].to_f64() * 0.2126 + rgb23[off + 1u64].to_f64() * 0.7152 + rgb23[off + 2u64].to_f64() * 0.0722
+            crop_sum24 = crop_sum24 + rgb24[off].to_f64() * 0.2126 + rgb24[off + 1u64].to_f64() * 0.7152 + rgb24[off + 2u64].to_f64() * 0.0722
+            crop_cnt += 1u64
+        }
+    }
+    assert (crop_sum24 / crop_cnt.to_f64()) > 240.0 && (crop_sum23 / crop_cnt.to_f64()) < 200.0
+
+    // 2. Seams: split halves PNGs are byte-for-byte identical AND concatenated WAV PCM is byte-for-byte identical!
+    let .Some(mh0_s) = host.records.get_view("documents/${p_h0}.manifest.json") else { assert false; return }
+    let .Some(mh1_s) = host.records.get_view("documents/${p_h1}.manifest.json") else { assert false; return }
+    let mh0 = parse_json_str(mh0_s.to_owned())?
+    let mh1 = parse_json_str(mh1_s.to_owned())?
+    for f in 20u32..32u32 {
+        let fp = "png/${pad_u32(f, 6u64)}.png"
+        let wf = jget(jget(mw, "files").unwrap_or(jobj_empty()), fp).unwrap_or(jobj_empty())
+        let hf = jget(jget(if f < 26u32 { mh0 } else { mh1 }, "files").unwrap_or(jobj_empty()), fp).unwrap_or(jobj_empty())
+        assert jread_str(wf, "sha256", "a", "ws")? == jread_str(hf, "sha256", "b", "hs")?
+    }
+    let .Some((dw, _)) = resolve_blob_digest_for_path(mw, "mix.wav") else { assert false; return }
+    let .Some((dh0, _)) = resolve_blob_digest_for_path(mh0, "mix.wav") else { assert false; return }
+    let .Some((dh1, _)) = resolve_blob_digest_for_path(mh1, "mix.wav") else { assert false; return }
+    let .Some(bw) = host.blobs.get_view(dw) else { assert false; return }
+    let .Some(bh0) = host.blobs.get_view(dh0) else { assert false; return }
+    let .Some(bh1) = host.blobs.get_view(dh1) else { assert false; return }
+    assert (bh0.len() - 44u64) + (bh1.len() - 44u64) == bw.len() - 44u64
+    let half_pcm = bh0.len() - 44u64
+    for i in 0u64..half_pcm {
+        assert bh0[44u64 + i] == bw[44u64 + i]
+        assert bh1[44u64 + i] == bw[44u64 + half_pcm + i]
+    }
+    // Noise click at tick 60 (`frame 24`, offset `4 * 2000 = 8000` samples from frame 20) is loud!
+    assert wav_window_peak_l(bw.view_of(), 8000u64, 2400u64) > 0.2
+
+    // 3. `film.direct` defaults action to "render" & format to "webm" (matching whole_film.py::stopped)
+    let dir_r = parse_json_str(host.call(plugin, reg, "film.direct", "{\"build\":\"b_wf\",\"recording\":${rec_json},\"camera\":\"camera\",\"duration\":0.25,\"fps\":24,\"resolution\":[160,90],\"waitMs\":0,\"requestKey\":\"d1\"}") catch { _ => { assert false; return } })?
+    assert jread_str(dir_r, "action", "", "d")? == "render"
+    assert jread_str(dir_r, "format", "", "d")? == "webm"
+    assert jread_str(dir_r, "state", "", "d")? == "succeeded"
+    assert jread_bool(dir_r, "ready", false, "d")?
+    assert jread_str(dir_r, "job", "", "d")?.starts_with("job_film_")
+}
+
+test "e2e_film_audio_tension_crowd_glide_and_crossing_level_claps" {
+    let plugin = CinemaAuthorPlugin {}
+    let reg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(plugin, mut reg) catch { _ => { assert false; return } }
+
+    // Part 1: `film_audio.py::tension` — crowd ambient bed with 0.31s glide & instant 2.6x late start + camera="game"
+    let host = TestCinemaHost.new()
+    let game_json = "{\"id\":\"tens\",\"name\":\"Tension\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":600,\"terrain\":{\"form\":\"flat\",\"elevation\":0},\"play\":{\"state\":{},\"audio\":{\"reverb\":0,\"ambient\":{\"preset\":\"crowd\",\"gain\":0.3}}}}"
+    let scene_json = "{\"id\":\"main\",\"entities\":[{\"id\":\"camera\",\"components\":{\"Transform\":{\"translation\":[0,1,1]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}}]}"
+    let _ = host.records.insert("game.json", game_json)
+    let _ = host.records.insert("scenes/main.scene.json", scene_json)
+
+    let calm_rec = "{\"version\":1,\"seed\":1,\"ticks\":70,\"integrity\":\"rec_calm\",\"rows\":[{\"tick\":0,\"ui\":{\"tension\":0},\"camera\":{\"eye\":[0,1,1],\"target\":[0,1,0],\"fov\":50}}]}"
+    let tense_rec = "{\"version\":1,\"seed\":1,\"ticks\":70,\"integrity\":\"rec_tense\",\"rows\":[{\"tick\":0,\"ui\":{\"tension\":0},\"camera\":{\"eye\":[0,1,1],\"target\":[0,1,0],\"fov\":50}},{\"tick\":10,\"ui\":{\"tension\":1}},{\"tick\":40,\"ui\":{\"tension\":0}}]}"
+
+    let p_calm_w = jread_str(parse_json_str(host.call(plugin, reg, "film.plan", "{\"build\":\"b_t\",\"recording\":${calm_rec},\"width\":160,\"height\":90,\"temporal\":1,\"spatial\":1,\"preset\":\"review\",\"warmup\":1,\"outputs\":[\"png\",\"wav\"],\"passes\":[],\"sequence\":{\"version\":1,\"title\":\"film\",\"sensorMm\":36,\"aspect\":[16,9],\"fps\":[30,1],\"shots\":[{\"id\":\"a\",\"camera\":\"game\",\"range\":[0,30],\"startTick\":0}]}}") catch { _ => { assert false; return } })?, "id", "", "pcw")?
+    let p_tense_w = jread_str(parse_json_str(host.call(plugin, reg, "film.plan", "{\"build\":\"b_t\",\"recording\":${tense_rec},\"width\":160,\"height\":90,\"temporal\":1,\"spatial\":1,\"preset\":\"review\",\"warmup\":1,\"outputs\":[\"png\",\"wav\"],\"passes\":[],\"sequence\":{\"version\":1,\"title\":\"film\",\"sensorMm\":36,\"aspect\":[16,9],\"fps\":[30,1],\"shots\":[{\"id\":\"a\",\"camera\":\"game\",\"range\":[0,30],\"startTick\":0}]}}") catch { _ => { assert false; return } })?, "id", "", "ptw")?
+    let p_calm_l = jread_str(parse_json_str(host.call(plugin, reg, "film.plan", "{\"build\":\"b_t\",\"recording\":${calm_rec},\"width\":160,\"height\":90,\"temporal\":1,\"spatial\":1,\"preset\":\"review\",\"warmup\":1,\"outputs\":[\"png\",\"wav\"],\"passes\":[],\"sequence\":{\"version\":1,\"title\":\"late\",\"sensorMm\":36,\"aspect\":[16,9],\"fps\":[30,1],\"shots\":[{\"id\":\"a\",\"camera\":\"game\",\"range\":[0,20],\"startTick\":20}]}}") catch { _ => { assert false; return } })?, "id", "", "pcl")?
+    let p_tense_l = jread_str(parse_json_str(host.call(plugin, reg, "film.plan", "{\"build\":\"b_t\",\"recording\":${tense_rec},\"width\":160,\"height\":90,\"temporal\":1,\"spatial\":1,\"preset\":\"review\",\"warmup\":1,\"outputs\":[\"png\",\"wav\"],\"passes\":[],\"sequence\":{\"version\":1,\"title\":\"late\",\"sensorMm\":36,\"aspect\":[16,9],\"fps\":[30,1],\"shots\":[{\"id\":\"a\",\"camera\":\"game\",\"range\":[0,20],\"startTick\":20}]}}") catch { _ => { assert false; return } })?, "id", "", "ptl")?
+
+    let _ = host.call(plugin, reg, "film.render", "{\"plan\":\"${p_calm_w}\"}") catch { _ => { assert false; return } }
+    let _ = host.call(plugin, reg, "film.render", "{\"plan\":\"${p_tense_w}\"}") catch { _ => { assert false; return } }
+    let _ = host.call(plugin, reg, "film.render", "{\"plan\":\"${p_calm_l}\"}") catch { _ => { assert false; return } }
+    let _ = host.call(plugin, reg, "film.render", "{\"plan\":\"${p_tense_l}\"}") catch { _ => { assert false; return } }
+
+    let .Some(m_cw_s) = host.records.get_view("documents/${p_calm_w}.manifest.json") else { assert false; return }
+    let .Some(m_tw_s) = host.records.get_view("documents/${p_tense_w}.manifest.json") else { assert false; return }
+    let .Some(m_cl_s) = host.records.get_view("documents/${p_calm_l}.manifest.json") else { assert false; return }
+    let .Some(m_tl_s) = host.records.get_view("documents/${p_tense_l}.manifest.json") else { assert false; return }
+    let m_cw = parse_json_str(m_cw_s.to_owned())?
+    let m_tw = parse_json_str(m_tw_s.to_owned())?
+    let m_cl = parse_json_str(m_cl_s.to_owned())?
+    let m_tl = parse_json_str(m_tl_s.to_owned())?
+    let .Some((dcw, _)) = resolve_blob_digest_for_path(m_cw, "mix.wav") else { assert false; return }
+    let .Some((dtw, _)) = resolve_blob_digest_for_path(m_tw, "mix.wav") else { assert false; return }
+    let .Some((dcl, _)) = resolve_blob_digest_for_path(m_cl, "mix.wav") else { assert false; return }
+    let .Some((dtl, _)) = resolve_blob_digest_for_path(m_tl, "mix.wav") else { assert false; return }
+    let .Some(w_cw) = host.blobs.get_view(dcw) else { assert false; return }
+    let .Some(w_tw) = host.blobs.get_view(dtw) else { assert false; return }
+    let .Some(w_cl) = host.blobs.get_view(dcl) else { assert false; return }
+    let .Some(w_tl) = host.blobs.get_view(dtl) else { assert false; return }
+
+    // Exact glide formula from tests/e2e/film_audio.py:270-278
+    let g4 = 1.0 - std.f64.exp(-4.0 / 60.0 / 0.31)
+    let g6 = 1.0 - std.f64.exp(-6.0 / 60.0 / 0.31)
+    let g16 = 1.0 - std.f64.exp(-16.0 / 60.0 / 0.31)
+    let g28 = 1.0 - std.f64.exp(-28.0 / 60.0 / 0.31)
+    let top = 1.6 * (1.0 - std.f64.exp(-30.0 / 60.0 / 0.31))
+    let want_w: [f64; 6] = [1.0, 1.0 + 1.6 * g4, 1.0 + 1.6 * g16, 1.0 + 1.6 * g28, 1.0 + top * (1.0 - g6), 1.0 + top * (1.0 - g16)]
+    let ticks_w: [u64; 6] = [4u64, 12u64, 24u64, 36u64, 44u64, 54u64]
+    for i in 0u64..6u64 {
+        let ea = wav_window_energy_l(w_tw.view_of(), ticks_w[i] * 800u64, 3200u64)
+        let eb = wav_window_energy_l(w_cw.view_of(), ticks_w[i] * 800u64, 3200u64)
+        assert eb > 0.0
+        let ratio = std.f64.sqrt(ea / eb)
+        assert std.f64.abs(ratio - want_w[i]) < 0.05
+    }
+    let want_l: [f64; 4] = [2.6, 2.6, 1.0 + 1.6 * (1.0 - g6), 1.0 + 1.6 * (1.0 - g16)]
+    let ticks_l: [u64; 4] = [24u64, 36u64, 44u64, 54u64]
+    for i in 0u64..4u64 {
+        let ea = wav_window_energy_l(w_tl.view_of(), (ticks_l[i] - 20u64) * 800u64, 3200u64)
+        let eb = wav_window_energy_l(w_cl.view_of(), (ticks_l[i] - 20u64) * 800u64, 3200u64)
+        assert eb > 0.0
+        let ratio = std.f64.sqrt(ea / eb)
+        assert std.f64.abs(ratio - want_l[i]) < 0.05
+    }
+
+    // Part 2: `film_audio.py::crossing` — level jump at tick 20 + noise claps at ticks 4 & 34 -> [false, true, false, true]
+    let host_c = TestCinemaHost.new()
+    let c_game = "{\"id\":\"cross\",\"name\":\"Crossing\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":600,\"terrain\":{\"form\":\"flat\",\"elevation\":0},\"play\":{\"state\":{},\"audio\":{\"reverb\":0,\"graphs\":{\"clap\":{\"duration\":0.05,\"gain\":0.9,\"nodes\":[{\"id\":\"n\",\"type\":\"noise\",\"seed\":8}]}}}}}"
+    let c_scene = "{\"id\":\"main\",\"entities\":[{\"id\":\"camera\",\"components\":{\"Transform\":{\"translation\":[0,2,6]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}}]}"
+    let _ = host_c.records.insert("game.json", c_game)
+    let _ = host_c.records.insert("scenes/main.scene.json", c_scene)
+    let c_rec = "{\"version\":1,\"seed\":1,\"ticks\":48,\"integrity\":\"rec_cross\",\"levelChanges\":[{\"level\":\"c4_0_0\",\"tick\":20}],\"events\":[{\"tick\":4,\"id\":\"c0\",\"data\":{\"cue\":\"clap\"}},{\"tick\":34,\"id\":\"c1\",\"data\":{\"cue\":\"clap\"}}]}"
+    let p_cross = jread_str(parse_json_str(host_c.call(plugin, reg, "film.plan", "{\"build\":\"b_c\",\"recording\":${c_rec},\"width\":160,\"height\":90,\"temporal\":1,\"spatial\":1,\"preset\":\"review\",\"warmup\":1,\"outputs\":[\"png\",\"wav\"],\"passes\":[],\"sequence\":{\"version\":1,\"title\":\"Crossing\",\"sensorMm\":36,\"aspect\":[16,9],\"fps\":[10,1],\"shots\":[{\"id\":\"walk\",\"camera\":\"game\",\"range\":[0,8]}]}}") catch { _ => { assert false; return } })?, "id", "", "pc")?
+    let r_cross = parse_json_str(host_c.call(plugin, reg, "film.render", "{\"plan\":\"${p_cross}\"}") catch { _ => { assert false; return } })?
+    assert jread_str(r_cross, "state", "", "rc")? == "succeeded"
+    let .Some(m_cross_s) = host_c.records.get_view("documents/${p_cross}.manifest.json") else { assert false; return }
+    let m_cross = parse_json_str(m_cross_s.to_owned())?
+    let .Some((dc, _)) = resolve_blob_digest_for_path(m_cross, "mix.wav") else { assert false; return }
+    let .Some(w_cross) = host_c.blobs.get_view(dc) else { assert false; return }
+    let check_ticks: [u64; 4] = [0u64, 4u64, 20u64, 34u64]
+    let expect_loud: [bool; 4] = [false, true, false, true]
+    for i in 0u64..4u64 {
+        let loud = wav_window_peak_l(w_cross.view_of(), check_ticks[i] * 800u64, 2400u64) > 0.05
+        assert loud == expect_loud[i]
+    }
+}
+
+test "film_render_refuses_honestly_without_gpu_worker_no_cpu_fallback" {
+    let plugin = CinemaAuthorPlugin {}
+    let reg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(plugin, mut reg) catch { _ => { assert false; return } }
+
+    let host = TestCinemaHost.with_sample_project()
+    host.disable_gpu_worker = true
+
+    let seq_tl = "{\"version\":1,\"fps\":[24,1],\"shots\":[{\"id\":\"s1\",\"range\":[0,2],\"camera\":\"camera\"}]}"
+    let _ = host.call(plugin, reg, "sequence.create", "{\"sequence\":\"nogpu\",\"timeline\":${seq_tl}}") catch { _ => { assert false; return } }
+    let p_res = parse_json_str(host.call(plugin, reg, "film.plan", "{\"sequence\":\"nogpu\",\"preset\":\"review\",\"width\":64,\"height\":64,\"temporal\":1,\"spatial\":1,\"outputs\":[\"png\"]}") catch { _ => { assert false; return } })?
+    let plan_id = jread_str(p_res, "id", "", "p")?
+
+    match try host.call(plugin, reg, "film.render", "{\"plan\":\"${plan_id}\",\"requestKey\":\"rk_nogpu\"}") {
+        .Ok(_) => assert false
+        .Err(pe_plugin.PluginError.Refused { code, message, .. }) => {
+            assert code == "gpu_renderer_unavailable"
+            assert message.contains("GPU")
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "grade_film_named_route_take_and_display_controls_preserve_linear_beauty" {
+    let plugin = CinemaAuthorPlugin {}
+    let reg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(plugin, mut reg) catch { _ => { assert false; return } }
+
+    // Mirror `tests/fixtures/grading.venom` + `tests/e2e/grade-film.py`
+    let host = TestCinemaHost.new()
+    let game_json = "{\"name\":\"Through Glass\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":600,\"environment\":{\"sun\":[0.1,0.9,0.4],\"sunStrength\":0,\"exposure\":1,\"grade\":{\"curve\":\"neutral\",\"bloom\":0,\"sharpen\":0,\"grain\":0,\"vignette\":1.4}},\"play\":{\"state\":{},\"controls\":{\"move\":false},\"sdk\":{\"version\":1},\"ui\":{\"title\":\"Repeatable color\"}}}"
+    let scene_json = "{\"id\":\"main\",\"entities\":[{\"id\":\"camera\",\"components\":{\"Transform\":{\"translation\":[0,1.5,4]},\"Camera\":{\"target\":[0,1.5,0],\"fov\":32}}},{\"id\":\"swatch0\",\"components\":{\"Transform\":{\"translation\":[-1.505,1.75,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.4,0.69,0.035],\"color\":\"#fc3e1f\",\"emission\":0.7}}}]}"
+    let _ = host.records.insert("game.json", game_json)
+    let _ = host.records.insert("scenes/main.scene.json", scene_json)
+    // Input route stored at `routes/focus.json` (by `route.set`)
+    let _ = host.records.insert("routes/focus.json", "{\"id\":\"focus\",\"ticks\":90,\"seat\":0,\"commands\":[],\"expect\":{\"state/ticks\":90}}")
+    // Short input route (< sequence take_end)
+    let _ = host.records.insert("routes/short.json", "{\"id\":\"short\",\"ticks\":2,\"seat\":0,\"commands\":[]}")
+    // Film route (must be rejected as a take!)
+    let _ = host.records.insert("routes/film_only.json", "{\"kind\":\"film\",\"id\":\"film.film_only\",\"timeline\":{\"version\":1,\"fps\":[24,1],\"shots\":[{\"id\":\"s\",\"camera\":\"camera\",\"range\":[0,3]}]}}")
+    // Route with embedded pinned recording
+    let _ = host.records.insert("routes/pinned.json", "{\"id\":\"pinned\",\"recording\":{\"version\":1,\"seed\":1,\"ticks\":20,\"integrity\":\"pin_focus_v1\"}}")
+
+    let base_seq = "{\"version\":1,\"title\":\"Curve study\",\"sensorMm\":36,\"aspect\":[16,9],\"fps\":[24,1],\"shots\":[{\"id\":\"test\",\"camera\":\"camera\",\"range\":[0,3]}]}"
+    let changed_seq = "{\"version\":1,\"title\":\"Curve study\",\"sensorMm\":36,\"aspect\":[16,9],\"fps\":[24,1],\"shots\":[{\"id\":\"test\",\"camera\":\"camera\",\"range\":[0,3],\"grade\":{\"curve\":\"linear\",\"bloom\":0,\"grain\":0,\"vignette\":0,\"sharpen\":0},\"tracks\":{\"grade.stops\":{\"keys\":[{\"frame\":0,\"value\":-1},{\"frame\":2,\"value\":1}]},\"grade.whiteBalance\":[1,0.5,0.3]}}]}"
+
+    // 1. Named route take validation errors (matching `origin/main` `clock.rs::Take::record`)
+    match try host.call(plugin, reg, "sequence.sample", "{\"build\":\"b_grade\",\"take\":\"missing\",\"sequence\":${base_seq},\"frames\":[0,1,2]}") {
+        .Ok(_) => assert false
+        .Err(pe_plugin.PluginError.ValidationFailed { reason }) => assert reason.contains("unknown take missing")
+        .Err(_) => assert false
+    }
+    match try host.call(plugin, reg, "sequence.sample", "{\"build\":\"b_grade\",\"take\":\"film_only\",\"sequence\":${base_seq},\"frames\":[0,1,2]}") {
+        .Ok(_) => assert false
+        .Err(pe_plugin.PluginError.ValidationFailed { reason }) => assert reason.contains("choose an input route for the take")
+        .Err(_) => assert false
+    }
+    match try host.call(plugin, reg, "sequence.sample", "{\"build\":\"b_grade\",\"take\":\"short\",\"sequence\":${base_seq},\"frames\":[0,1,2]}") {
+        .Ok(_) => assert false
+        .Err(pe_plugin.PluginError.ValidationFailed { reason }) => assert reason.contains("named take ends before the sequence")
+        .Err(_) => assert false
+    }
+    match try host.call(plugin, reg, "sequence.sample", "{\"build\":\"b_grade\",\"take\":\"focus\",\"recording\":{\"version\":1,\"ticks\":10},\"sequence\":${base_seq},\"frames\":[0,1,2]}") {
+        .Ok(_) => assert false
+        .Err(pe_plugin.PluginError.ValidationFailed { reason }) => assert reason.contains("choose one of recording, recordingText or a named take")
+        .Err(_) => assert false
+    }
+
+    // Embedded `route.recording` resolves cleanly and preserves integrity!
+    let pin_samp = parse_json_str(host.call(plugin, reg, "sequence.sample", "{\"build\":\"b_grade\",\"take\":\"pinned\",\"sequence\":${base_seq},\"frames\":[0]}") catch { _ => { assert false; return } })?
+    assert jread_str(pin_samp, "take", "", "pin")? == "pin_focus_v1"
+
+    // 2. `sequence.sample` with `take: "focus"` returns `stateHash`, `eventHash`, `build`, `viewport`, and resolved grades!
+    let base_samp = parse_json_str(host.call(plugin, reg, "sequence.sample", "{\"build\":\"b_grade\",\"take\":\"focus\",\"sequence\":${base_seq},\"frames\":[0,1,2]}") catch { _ => { assert false; return } })?
+    let chg_samp = parse_json_str(host.call(plugin, reg, "sequence.sample", "{\"build\":\"b_grade\",\"take\":\"focus\",\"sequence\":${changed_seq},\"frames\":[0,1,2]}") catch { _ => { assert false; return } })?
+    let base_state = jread_str(base_samp, "stateHash", "", "bs")?
+    let chg_state = jread_str(chg_samp, "stateHash", "", "cs")?
+    assert !base_state.is_empty() && base_state == chg_state
+    assert jread_str(base_samp, "build", "", "bb")? == "b_grade"
+    assert jget(base_samp, "viewport") is .Some(.Object { .. })
+
+    let base_rows = match jget(base_samp, "rows") { .Some(.List { items }) => move items, _ => { assert false; return } }
+    let chg_rows = match jget(chg_samp, "rows") { .Some(.List { items }) => move items, _ => { assert false; return } }
+    assert base_rows.len() == 3u64 && chg_rows.len() == 3u64
+    let want_stops: [f64; 3] = [-1.0, 0.0, 1.0]
+    for i in 0u64..3u64 {
+        let bv = match jget(base_rows[i], "views") { .Some(.List { items }) => jclone(items[0u64]), _ => { assert false; return } }
+        let bcam = jget(bv, "camera").unwrap_or(jobj_empty())
+        let bgrade = jget(bcam, "grade").unwrap_or(jobj_empty())
+        assert jread_str(bgrade, "curve", "", "bg")? == "neutral"
+
+        let cv = match jget(chg_rows[i], "views") { .Some(.List { items }) => jclone(items[0u64]), _ => { assert false; return } }
+        let ccam = jget(cv, "camera").unwrap_or(jobj_empty())
+        let cgrade = jget(ccam, "grade").unwrap_or(jobj_empty())
+        assert jread_str(cgrade, "curve", "", "cg")? == "linear"
+        assert approx_f64(jread_f64(cgrade, "stops", 99.0, "cgs")?, want_stops[i], 1e-6)
+    }
+
+    // 3. `film.plan` -> `film.render` -> `film.verify` -> `film.inspect` -> `film.compare`
+    let p_base = jread_str(parse_json_str(host.call(plugin, reg, "film.plan", "{\"build\":\"b_grade\",\"take\":\"focus\",\"sequence\":${base_seq},\"width\":320,\"height\":180,\"temporal\":1,\"spatial\":1,\"preset\":\"review\",\"warmup\":2,\"outputs\":[\"png\",\"exr\"],\"passes\":[]}") catch { _ => { assert false; return } })?, "id", "", "pb")?
+    let p_chg = jread_str(parse_json_str(host.call(plugin, reg, "film.plan", "{\"build\":\"b_grade\",\"take\":\"focus\",\"sequence\":${changed_seq},\"width\":320,\"height\":180,\"temporal\":1,\"spatial\":1,\"preset\":\"review\",\"warmup\":2,\"outputs\":[\"png\",\"exr\"],\"passes\":[]}") catch { _ => { assert false; return } })?, "id", "", "pc")?
+    assert p_base != p_chg
+
+    let r_base = parse_json_str(host.call(plugin, reg, "film.render", "{\"plan\":\"${p_base}\",\"requestKey\":\"rb\"}") catch { _ => { assert false; return } })?
+    let r_chg = parse_json_str(host.call(plugin, reg, "film.render", "{\"plan\":\"${p_chg}\",\"requestKey\":\"rc\"}") catch { _ => { assert false; return } })?
+    assert jread_str(r_base, "state", "", "rb")? == "succeeded" && jread_str(r_chg, "state", "", "rc")? == "succeeded"
+    assert jread_bool(parse_json_str(host.call(plugin, reg, "film.verify", "{\"plan\":\"${p_base}\"}") catch { _ => { assert false; return } })?, "valid", false, "vb")?
+    assert jread_bool(parse_json_str(host.call(plugin, reg, "film.verify", "{\"plan\":\"${p_chg}\"}") catch { _ => { assert false; return } })?, "valid", false, "vc")?
+
+    let ins_b = parse_json_str(host.call(plugin, reg, "film.inspect", "{\"plan\":\"${p_base}\",\"frames\":[0,1,2],\"tileWidth\":240}") catch { _ => { assert false; return } })?
+    let ins_c = parse_json_str(host.call(plugin, reg, "film.inspect", "{\"plan\":\"${p_chg}\",\"frames\":[0,1,2],\"tileWidth\":240}") catch { _ => { assert false; return } })?
+    let chs_b = jread_str_vec(ins_b, "channels", "ib")?.unwrap_or_else(|| Vec.new<str>())
+    assert chs_b.len() == 2u64 && chs_b[0u64] == "png" && chs_b[1u64] == "beauty"
+    assert !jread_str(ins_b, "path", "", "ip")?.is_empty()
+
+    let ib_rows = match jget(ins_b, "rows") { .Some(.List { items }) => move items, _ => { assert false; return } }
+    let ic_rows = match jget(ins_c, "rows") { .Some(.List { items }) => move items, _ => { assert false; return } }
+    assert ib_rows.len() == 3u64 && ic_rows.len() == 3u64
+    for i in 0u64..3u64 {
+        let lb = jget(ib_rows[i], "channels").unwrap_or(jobj_empty())
+        let rc = jget(ic_rows[i], "channels").unwrap_or(jobj_empty())
+        let l_png_sha = jread_str(jget(lb, "png").unwrap_or(jobj_empty()), "sha256", "", "lps")?
+        let r_png_sha = jread_str(jget(rc, "png").unwrap_or(jobj_empty()), "sha256", "", "rps")?
+        assert !l_png_sha.is_empty() && !r_png_sha.is_empty() && l_png_sha != r_png_sha
+        let l_exr_ch = jget(jget(lb, "beauty").unwrap_or(jobj_empty()), "channels").unwrap_or(jnull())
+        let r_exr_ch = jget(jget(rc, "beauty").unwrap_or(jobj_empty()), "channels").unwrap_or(jnull())
+        assert l_exr_ch.is_object() && jhas(l_exr_ch, "R") && jhas(l_exr_ch, "G") && jhas(l_exr_ch, "B") && jhas(l_exr_ch, "A")
+        assert jequal(l_exr_ch, r_exr_ch)
+    }
+
+    let cmp = parse_json_str(host.call(plugin, reg, "film.compare", "{\"left\":\"${p_base}\",\"right\":\"${p_chg}\",\"frames\":[0,1,2],\"decode\":true}") catch { _ => { assert false; return } })?
+    assert jread_bool(cmp, "sameTake", false, "cmp")?
+    let cmp_rows = match jget(cmp, "rows") { .Some(.List { items }) => move items, _ => { assert false; return } }
+    assert cmp_rows.len() == 3u64
+    for i in 0u64..3u64 {
+        let ch = jget(cmp_rows[i], "channels").unwrap_or(jobj_empty())
+        assert jread_bool(jget(ch, "beauty").unwrap_or(jobj_empty()), "equalPixels", false, "cb")?
+        assert !jread_bool(jget(ch, "png").unwrap_or(jobj_empty()), "equalPixels", true, "cp")?
+    }
+
+    // 4. `film.replay` still validates cleanly on named-route plans!
+    let rep_b = parse_json_str(host.call(plugin, reg, "film.replay", "{\"plan\":\"${p_base}\"}") catch { _ => { assert false; return } })?
+    assert jread_bool(rep_b, "valid", false, "repb")? && jread_bool(rep_b, "matchesPlan", false, "repb")?
+}
+
+test "sequence_sample_rig_bone_world_anchor_and_actor_pose_matches_game" {
+    let rig = world.Rig.none()
+    rig.nodes.push(world.RigNode {
+        name: "root"
+        parent: .None
+        rest: world.BoneTrs { translation: [0.0f32, 0.0f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], scale: [1.0f32, 1.0f32, 1.0f32] }
+        matrix: .None
+    })
+    rig.nodes.push(world.RigNode {
+        name: "elbow"
+        parent: .Some(0u64)
+        rest: world.BoneTrs { translation: [0.0f32, 1.0f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], scale: [1.0f32, 1.0f32, 1.0f32] }
+        matrix: .None
+    })
+    let half = 0.7853981633974483f32
+    let keys = Vec.new<world.RigKey>()
+    keys.push(world.RigKey { time: 0.0f32, value: [0.0f32, 0.0f32, 0.0f32, 1.0f32] })
+    keys.push(world.RigKey { time: 0.5f32, value: [std.f32.sin(half), 0.0f32, 0.0f32, std.f32.cos(half)] })
+    let chs = Vec.new<world.RigChannel>()
+    chs.push(world.RigChannel { node: 1u64, path: .Rotation, curve: .Linear, first: 0u64, count: 2u64 })
+    rig.clips.push(world.RigClip { name: "bend", length: 0.5f32, channels: move chs })
+    let dig = pe_codec.digest_str("cinema-arm-test")
+    let rig_id = world.rig_identity(rig, keys.view_of(), [], .None)
+    let .Ok(pin) = world.encode_pose_binding_json(dig, dig, .Some(rig_id), rig, keys.view_of(), [], .None) else {
+        assert false; return
+    }
+
+    let cutscene_script = r##"@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    let joint_res = ci.field("results").field("joint") catch { _ => std.json.Cursor.new("null") }
+    let matrix_raw = std.text.from_utf8_lossy(joint_res.field("matrix").raw() catch { _ => std.text.from_utf8_lossy(cs.field("matrix").raw() catch { _ => "null" }) })
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"state\":{\"matrix\":${matrix_raw}},\"requests\":{\"joint\":{\"type\":\"bone\",\"actor\":\"arm\",\"bone\":\"elbow\"}},\"actors\":{\"arm\":{\"clip\":\"bend\",\"seconds\":0.4,\"animation\":{\"rate\":0}}}")
+    if tick == 59u64 {
+        out.push_str(",\"sequence\":{\"play\":\"point\",\"skip\":true}")
+    } else if tick == 95u64 {
+        out.push_str(",\"sequence\":{\"skip\":true}")
+    }
+    out.push_str("}")
+    .Ok(out.into_str_lossy())
+}
+"##
+    let seq_j = "{\"version\":1,\"fps\":[60,1],\"bindings\":{\"tip\":{\"entity\":\"arm\",\"rig\":{\"node\":\"elbow\"},\"offset\":[0,0.75,0]}},\"shots\":[{\"id\":\"point\",\"range\":[0,40],\"tracks\":{\"eye\":[0,1,6],\"target\":[0,1,0],\"focalMm\":50},\"actors\":{\"arm\":{\"pose\":{\"look\":[{\"node\":\"elbow\",\"axis\":[0,1,0],\"limit\":3,\"target\":{\"keys\":[{\"frame\":0,\"value\":[2,1,0]},{\"frame\":30,\"value\":[-1,3,1]}]},\"weight\":{\"keys\":[{\"frame\":0,\"value\":0},{\"frame\":10,\"value\":1}]}}],\"joints\":[{\"node\":\"elbow\",\"additive\":true,\"rotation\":[0,0.6,0,0.8],\"weight\":{\"keys\":[{\"frame\":10,\"value\":0},{\"frame\":30,\"value\":1}]}}]}}}}]}"
+    let film_j = "{\"version\":1,\"fps\":[60,1],\"bindings\":{\"tip\":{\"entity\":\"arm\",\"rig\":{\"node\":\"elbow\"},\"offset\":[0,0.75,0]}},\"shots\":[{\"id\":\"point\",\"range\":[0,40],\"startTick\":10,\"tracks\":{\"eye\":[0,1,6],\"target\":[0,1,0],\"focalMm\":50},\"actors\":{\"arm\":{\"pose\":{\"look\":[{\"node\":\"elbow\",\"axis\":[0,1,0],\"limit\":3,\"target\":{\"keys\":[{\"frame\":0,\"value\":[2,1,0]},{\"frame\":30,\"value\":[-1,3,1]}]},\"weight\":{\"keys\":[{\"frame\":0,\"value\":0},{\"frame\":10,\"value\":1}]}}],\"joints\":[{\"node\":\"elbow\",\"additive\":true,\"rotation\":[0,0.6,0,0.8],\"weight\":{\"keys\":[{\"frame\":10,\"value\":0},{\"frame\":30,\"value\":1}]}}]}}}}]}"
+    let game_j = "{\"schema\":1,\"id\":\"arm-seq\",\"name\":\"ArmSeq\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"play\":{\"sdk\":{\"version\":1},\"state\":{},\"controls\":{\"move\":false},\"sequences\":{\"point\":${seq_j}}}}"
+    let scene_j = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"camera\",\"components\":{\"Transform\":{\"translation\":[0,1,6]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}},{\"id\":\"arm\",\"name\":\"arm\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Driver\":{},\"Visual\":{\"kind\":\"model\",\"asset\":\"tube\",\"clip\":\"bend\",\"gi\":false}}}]}"
+    let asset_j = "{\"digest\":\"${dig}\",\"format\":\"model\",\"source\":\"assets/data/${dig}.model\",\"license\":\"CC0\",\"author\":\"Test\",\"distribute\":true,\"bytes\":64,\"settings\":{\"visual\":true,\"poseBinding\":${pin}}}"
+
+    // 1. Run the live game to collect `tips[i]` at frames [0, 5, 10, 20, 30, 34] (ticks 61+f)!
+    let texts = world.ProjectTexts.new(game_j)
+    let _ = texts.scenes.insert("main", scene_j.clone())
+    let _ = texts.scripts.insert("game", cutscene_script.clone())
+    let _ = texts.assets.insert("tube", asset_j.clone())
+    let proj = world.read_project_playable(texts).project
+    let vmod = world.VenomScriptModule.for_project(proj)
+    let .Ok(run) = world.Run.start_with(proj, "", move vmod, world.NoPlugins {}, 1u32) else { assert false; return }
+
+    let frames: [u32; 6] = [0u32, 5u32, 10u32, 20u32, 30u32, 34u32]
+    let game_tips = Vec.new<[f64; 3]>()
+    let cur_tick: u32 = 0u32
+    for fi in 0u64..6u64 {
+        let target_t = 61u32 + frames[fi]
+        let delta = target_t - cur_tick
+        assert run.step_n(delta) is .Ok(_)
+        cur_tick = target_t
+        let sv = parse_json_str(run.module.snapshot_state_json())?
+        let .Some(.List { items }) = jget(sv, "matrix") else { assert false; return }
+        assert items.len() == 16u64
+        let m = [0.0f64; 16]
+        for k in 0u64..16u64 { m[k] = items[k].as_f64() ?? 0.0 }
+        game_tips.push([m[4u64] * 0.75 + m[12u64], m[5u64] * 0.75 + m[13u64], m[6u64] * 0.75 + m[14u64]])
+    }
+
+    // 2. Sample the film via `sequence.sample` (with `startTick: 10`, NO recording/take!)
+    let plugin = CinemaAuthorPlugin {}
+    let reg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(plugin, mut reg) catch { _ => { assert false; return } }
+    let host = TestCinemaHost.new()
+    let _ = host.records.insert("game.json", game_j)
+    let _ = host.records.insert("scenes/main.scene.json", scene_j)
+    let _ = host.records.insert("scripts/game.venom", cutscene_script)
+    let _ = host.records.insert("assets/tube.asset.json", asset_j)
+
+    let resp = parse_json_str(host.call(
+        plugin,
+        reg,
+        "sequence.sample",
+        "{\"sequence\":${film_j},\"subjects\":[\"tip\"],\"measures\":[\"screenBounds\"],\"frames\":[0,5,10,20,30,34],\"width\":320,\"height\":180}",
+    ) catch { _ => { assert false; return } })?
+    let .Some(.List { items: rows }) = jget(resp, "rows") else { assert false; return }
+    assert rows.len() == 6u64
+    for i in 0u64..6u64 {
+        let .Some(.List { items: views }) = jget(rows[i], "views") else { assert false; return }
+        let .Some(.List { items: subs }) = jget(views[0u64], "subjects") else { assert false; return }
+        let found = false
+        for si in 0u64..subs.len() {
+            if jread_str(subs[si], "id", "", "sub")? == "tip" {
+                let at = jread_vec3_f64(subs[si], "worldAnchor", [0.0, 0.0, 0.0], "sub")?
+                let gt = game_tips[i]
+                let dx = at[0u64] - gt[0u64]
+                let dy = at[1u64] - gt[1u64]
+                let dz = at[2u64] - gt[2u64]
+                let away = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+                assert away < 1e-4
+                found = true
+            }
+        }
+        assert found
+    }
 }

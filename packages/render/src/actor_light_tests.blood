@@ -601,6 +601,30 @@ test "a crowd posed in turns is what it was" {
     assert lit_walk(0u32, -400.0f32, true) == all
 }
 
+test "draw groups reuse the pose workers' placements without changing rigid or joint history" {
+    let (fast, audit) = (lit_crowd(160u32, true), lit_crowd(160u32, true))
+    fast.lists.frame.sight = ListSight.of(crowd_view())
+    audit.lists.frame.sight = ListSight.of(crowd_view())
+    audit.lists.frame.audit = true
+    let before = lit_walkers(160u32, 0u32, -100.0f32, true)
+    let reused = 0u64
+    for frame in 0u32..32u32 {
+        let now = lit_walkers(160u32, frame, -100.0f32, true)
+        let seconds = 1.0f32 + frame.to_f32() / 60.0f32
+        let cut = frame == 0u32 || frame == 17u32
+        std.sync.SimPool.with_threads<()>(3u64, || { fast.crowd_picture(before, now, seconds, cut) })
+        std.sync.SimPool.with_threads<()>(1u64, || { audit.crowd_picture(before, now, seconds, cut) })
+        for g in fast.lists.groups { reused += g.lists.placed_hits }
+        for g in audit.lists.groups { assert g.lists.placed_hits == 0u64 }
+        assert fast.crowd_rows() == audit.crowd_rows()
+        assert fast.posed.kept == audit.posed.kept
+        assert fast.posed.joints.len() == audit.posed.joints.len()
+        assert fast.lists.frame_totals() == audit.lists.frame_totals()
+        before = move now
+    }
+    assert reused > 160u64
+}
+
 test "an actor that rests is left alone and stands as if it were not" {
     let run = |asked: bool| -> (u64, u32) {
         let s = lit_crowd(90u32, false)
@@ -777,4 +801,84 @@ test "what a joint covers follows the mesh that is there" {
     assert b.pieces[0u64].covers == 0.0625f32 && b.pieces[0u64].joints.len() == 1u64
     let own = b.pieces[0u64].joints[0u64]
     assert (own.joint, own.covers, own.span.hi) == (0u32, 0.0625f32, pe_math.vec3(16.0f32, 1.0f32, 0.0f32))
+}
+
+test "compact joint choice leaves room for supports outside a large body" {
+    let g = art.VisualStream.new()
+    let piece = lit_triangle(mut g, -1.0f32, 2.0f32, 1.0f32, 0u16)
+    piece.skin = .Some(0u64)
+    let b = BouncePiece.of(piece)
+    let xs = [0.0f32, 0.0f32, -9.0f32, -3.0f32, 3.0f32, 9.0f32, 15.0f32, 19.0f32]
+    let lengths = [10.0f32, 7.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 2.0f32, 2.0f32]
+    for i in 0u64..8u64 {
+        let (x, length) = (xs[i], lengths[i])
+        let y = if i < 2u64 { 8.0f32 } else if i < 6u64 { 0.0f32 } else { 3.0f32 }
+        for p in [pe_math.vec3(x - length, y, 0.0f32), pe_math.vec3(x + length, y, 0.0f32), pe_math.vec3(x, y, length)] {
+            let v = art.ModelVertex.new(p, pe_math.Vec3.unit_y(), pe_math.Vec2.zero())
+            v.joints[0u64] = i.to_u16()
+            g.indices.push(g.vertices.len().to_u32())
+            g.vertices.push(v)
+        }
+    }
+    b.measure_skin(8u64, g, [3u32, 24u32])
+    assert b.joints.len() == 8u64
+    assert [v.joint for v in b.compact_joints] == [0u32, 2u32, 3u32, 4u32, 5u32]
+    b.measure_skin(8u64, g, [3u32, 6u32])
+    assert b.compact_joints.len() == 1u64
+}
+
+test "compact light passes between raised sections of large skins" {
+    let g = art.VisualStream.new()
+    let m = lit_model("rig")
+    let piece = lit_triangle(mut g, -5.0f32, 10.0f32, 1.0f32, 0u16)
+    for p in [pe_math.vec3(-5.0f32, 8.0f32, -4.0f32), pe_math.vec3(5.0f32, 8.0f32, -4.0f32), pe_math.vec3(0.0f32, 9.0f32, 4.0f32)] {
+        let v = art.ModelVertex.new(p, pe_math.Vec3.unit_y(), pe_math.Vec2.zero())
+        v.joints[0u64] = 1u16
+        g.indices.push(g.vertices.len().to_u32())
+        g.vertices.push(v)
+    }
+    piece.skin = .Some(0u64)
+    piece.count = 6u32
+    piece.min = [-5.0f32, 0.0f32, -4.0f32]
+    piece.max = [5.0f32, 9.0f32, 4.0f32]
+    m.pieces.push(move piece)
+    for i in 0u32..2u32 { m.rig.nodes.push(lit_node("part$i", .None, [0.0f32; 3])) }
+    m.rig.skins.push(world.RigSkin { joints: [0u64, 1u64], inverse: [pe_math.Mat4.identity(), pe_math.Mat4.identity()] })
+    m.rig.clips.push(world.RigClip { name: "lift", length: 1.0f32, channels: [
+        world.RigChannel { node: 1u64, path: .Translation, curve: .Linear, first: 0u64, count: 2u64 }
+    ] })
+    g.keys.push(world.RigKey { time: 0.0f32, value: [0.0f32; 4] })
+    g.keys.push(world.RigKey { time: 1.0f32, value: [0.0f32, 4.0f32, 0.0f32, 0.0f32] })
+    let project = lit_alone("rig", .None)
+    project.scene.entities[0].driver = .Some(world.Driver {})
+    let .Some(v) = project.scene.entities[0].visual.take() else { assert false; return }
+    v.clip = .Some("lift")
+    project.scene.entities[0].visual = .Some(move v)
+    let s = lit_stage(move project, [move m], move g)
+    s.light.set_model_bias(2u64, 3.0f32)
+    let cut = true
+    let before = pe_codec.SortedMap.new<world.ActorPose>()
+    for t in [0.0f32, 0.25f32, 0.5f32, 0.5f32] {
+        let now = pe_codec.SortedMap.new<world.ActorPose>()
+        let actor = world.ActorPose.new(world.Presentation.default())
+        actor.clip = .Some("lift")
+        actor.seconds = t
+        let _ = now.insert("e000", move actor)
+        s.crowd_picture(before, now, t, cut)
+        assert s.light.boxes.boxes.len() == 2u64
+        assert s.light.boxes.boxes[0].max[1] == 1.0f32
+        assert s.light.boxes.boxes[1].min[1] == 8.0f32 + t * 4.0f32
+        before = move now
+        cut = false
+    }
+    for (limit, scale) in [(1u64, 1.0f32), (10u64, 0.2f32)] {
+        let now = LIT_HOME
+        now.scale = [scale; 3]
+        s.light.set_model_bias(limit, 3.0f32)
+        let next = lit_map([now])
+        s.crowd_picture(before, next, 0.0f32, true)
+        assert s.states.rows[0].scale.x == scale
+        assert s.light.boxes.boxes.len() == 1u64
+        before = move next
+    }
 }

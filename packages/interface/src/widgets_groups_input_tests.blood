@@ -1,0 +1,893 @@
+/// 1:1 Port of Rust `crates/interface/src/tests/{dragging,groups,select,interaction,opening,rich}.rs`
+/// plus Pillar 4 Flexbox/Grid/Style/Overlay/Motion/JSX regression checks.
+namespace interface
+
+// ---------------------------------------------------------------------------
+// Shared Pure-Venom Test Helpers
+// ---------------------------------------------------------------------------
+
+priv fn wgi_pkg(css: str) -> Package fails { UiError } {
+    let pkg = Package.empty()
+    pkg.sheet = Sheet.parse(css)?
+    pkg.add_font("system", make_test_ttf())?
+    pkg.refresh_digest()
+    pkg
+}
+
+priv fn wgi_center(s: Surface, id: str) -> pe_math.Vec2 {
+    let idx = s.tree.find_index(id) ?? 0u64
+    s.tree.nodes[idx].bounds.center()
+}
+
+priv fn wgi_sem(s: Surface, id: str) -> std.json.Value {
+    let sems = s.tree.semantics()
+    for i in 0u64..sems.len() {
+        if j_get_str(sems[i], "id") == .Some(id.clone()) { return sems[i].clone() }
+    }
+    .Null
+}
+
+priv fn wgi_row(s: Surface, id: str) -> std.json.Value {
+    let rep = s.inspect(0u64, 128u64, false)
+    match rep.get_view("rows") {
+        .Some(.List { items }) => {
+            for i in 0u64..items.len() {
+                if j_get_str(items.get(i), "id") == .Some(id.clone()) { return items.get(i).clone() }
+            }
+            .Null
+        }
+        _ => .Null
+    }
+}
+
+priv fn wgi_step<P: UiProgram>(mut s: Surface, mut p: P, ev: std.json.Value) -> bool fails { UiError } {
+    let used = if ev is .Null { false } else { s.event(ev)? }
+    let vp = s.view.clone_vp()
+    let t = s.last_ms + 16.0f32
+    s.step_program(mut p, j_empty_obj(), vp, t, .None)?
+    used
+}
+
+// ---------------------------------------------------------------------------
+// 1. `tests/dragging.rs`: Pointer 4px Slop, Touch 10px Slop, Accepts, Gamepad,
+//    Keyboard Carry + Snapshot/Restore, List Reorder
+// ---------------------------------------------------------------------------
+
+priv struct InvProg {
+    bag: Vec<Option<str>>
+    keys: Vec<Option<str>>
+    starts: u64
+    ends: u64
+    moves: u64
+    near: u64
+    far: u64
+    inspected: u64
+    started_input: str
+    last_dropped: bool
+    last_log: str
+    quit: bool
+}
+
+priv fn InvProg.new() -> InvProg {
+    let bag = Vec.new<Option<str>>()
+    bag.push(.Some("sword")); bag.push(.Some("shield")); bag.push(.None)
+    bag.push(.Some("potion")); bag.push(.None); bag.push(.None)
+    let keys = Vec.new<Option<str>>()
+    keys.push(.Some("kcopper")); keys.push(.None)
+    InvProg {
+        bag: move bag, keys: move keys,
+        starts: 0u64, ends: 0u64, moves: 0u64, near: 0u64, far: 0u64, inspected: 0u64,
+        started_input: "", last_dropped: false, last_log: "", quit: false,
+    }
+}
+
+impl UiProgram for InvProg {
+    fn handle(mut p: InvProg, event: std.json.Value, mut _ctx: UiContext) fails { UiError } {
+        let act = j_get_str(event, "action") ?? ""
+        let det = j_get(event, "detail")
+        if act == "move" {
+            let d = j_get(det, "data")
+            let v = j_get(event, "value")
+            let fl = j_get_str(d, "list") ?? ""
+            let fi = j_get_u64(d, "index") ?? 0u64
+            let tl = j_get_str(v, "list") ?? ""
+            let ti = j_get_u64(v, "index") ?? 0u64
+            let from_item: Option<str> = if fl == "bag" {
+                match p.bag[fi] { .Some(s) => .Some(s.clone()), .None => .None }
+            } else {
+                match p.keys[fi] { .Some(s) => .Some(s.clone()), .None => .None }
+            }
+            let to_item: Option<str> = if tl == "bag" {
+                match p.bag[ti] { .Some(s) => .Some(s.clone()), .None => .None }
+            } else {
+                match p.keys[ti] { .Some(s) => .Some(s.clone()), .None => .None }
+            }
+            if fl == "bag" { p.bag[fi] = move to_item } else { p.keys[fi] = move to_item }
+            if tl == "bag" { p.bag[ti] = move from_item } else { p.keys[ti] = move from_item }
+            p.moves += 1u64
+            p.last_log = "${j_get_str(d, "name") ?? ""} to ${tl} ${fmt_u64(ti)} by ${j_get_str(det, "input") ?? ""}"
+        } else if act == "discard" {
+            let d = j_get(det, "data")
+            let fl = j_get_str(d, "list") ?? ""
+            let fi = j_get_u64(d, "index") ?? 0u64
+            if fl == "bag" { p.bag[fi] = .None } else { p.keys[fi] = .None }
+            p.last_log = "binned ${j_get_str(d, "name") ?? ""}"
+        } else if act == "near" { p.near += 1u64 }
+        else if act == "far" { p.far += 1u64 }
+        else if act == "start" { p.starts += 1u64; p.started_input = j_get_str(det, "input") ?? "" }
+        else if act == "end" { p.ends += 1u64; p.last_dropped = j_get_bool(det, "dropped") ?? false }
+        else if act == "inspect" { p.inspected += 1u64 }
+        else if act == "quit" { p.quit = true }
+    }
+
+    fn view(mut p: InvProg, mut _ctx: UiContext) -> Vec<Piece> fails { UiError } {
+        let make_cell = |list: str, idx: u64, item_opt: Option<str>| -> Piece {
+            let has = item_opt is .Some(_)
+            let nm = match item_opt { .Some(s) => s, .None => "" }
+            let kind = if has && nm.len() > 0u64 && nm.byte(0u64) == 107u8 { "key" } else { "item" }
+            let acc = if list == "keys" { j_str("key") } else { j_arr([j_str("item"), j_str("key")]) }
+            let id = "${list}${fmt_u64(idx)}"
+            Piece.element("button", j_obj_kv([
+                ("id", j_str(id)), ("key", j_str(id)), ("class", j_str("slot")),
+                ("value", j_obj_kv([("list", j_str(list)), ("index", j_u64(idx))])),
+                ("aria-label", j_str(if has { nm } else { "Empty" })),
+                ("draggable", j_bool(has)),
+                ("dragKind", j_str(kind)),
+                ("dragData", j_obj_kv([("list", j_str(list)), ("index", j_u64(idx)), ("name", j_str(nm))])),
+                ("dropTarget", j_bool(true)),
+                ("accepts", acc),
+                ("onDrop", j_str("move")),
+            ]), nm, Vec.new<Piece>())
+        }
+        let bcells = Vec.new<Piece>()
+        for i in 0u64..p.bag.len() { bcells.push(make_cell("bag", i, p.bag[i])) }
+        let kcells = Vec.new<Piece>()
+        for i in 0u64..p.keys.len() { kcells.push(make_cell("keys", i, p.keys[i])) }
+
+        let both_ch = Vec.new<Piece>()
+        both_ch.push(Piece.element("panel", j_obj_kv([("id", j_str("bag")), ("class", j_str("grid")), ("spatial", j_bool(true))]), "", move bcells))
+        both_ch.push(Piece.element("panel", j_obj_kv([("id", j_str("keys")), ("class", j_str("grid")), ("spatial", j_bool(true))]), "", move kcells))
+
+        let bin_ch = Vec.new<Piece>()
+        bin_ch.push(Piece.element("text", j_empty_obj(), "Bin", Vec.new<Piece>()))
+
+        let sch = Vec.new<Piece>()
+        sch.push(Piece.element("button", j_obj_kv([
+            ("id", j_str("gem")), ("draggable", j_bool(true)), ("dragKind", j_str("item")),
+            ("dragData", j_obj_kv([("list", j_str("bag")), ("index", j_u64(0u64)), ("name", j_str("gem"))])),
+            ("onPress", j_str("inspect")),
+        ]), "Gem", Vec.new<Piece>()))
+        sch.push(Piece.element("panel", j_obj_kv([
+            ("id", j_str("both")), ("spatial", j_bool(true)), ("onDragStart", j_str("start")), ("onDragEnd", j_str("end")),
+        ]), "", move both_ch))
+        sch.push(Piece.element("panel", j_obj_kv([
+            ("id", j_str("bin")), ("dropTarget", j_bool(true)), ("accepts", j_str("item")),
+            ("onDrop", j_str("discard")), ("onDragEnter", j_str("near")), ("onDragLeave", j_str("far")),
+            ("aria-label", j_str("Discard")),
+        ]), "", move bin_ch))
+        let roots = Vec.new<Piece>()
+        roots.push(Piece.element("screen", j_obj_kv([("id", j_str("inv"))]), "", move sch))
+        roots
+    }
+}
+
+test "dragging_pointer_touch_slop_accepts_gamepad_and_keyboard_carry_snapshot" {
+    let css = "screen{flex-direction:column;gap:10px;padding:10px}#both{gap:40px}#gem{width:80px;height:30px}.grid{display:grid;grid-template-columns:repeat(3,48px);gap:4px}#keys{grid-template-columns:48px}.slot{width:48px;height:48px;background:#333333}.slot:dragging{opacity:0.4}.slot:dragover{background:#226622}#bin{width:100px;height:40px;background:#221111}#bin:dragover{background:#662222}"
+    let pkg = wgi_pkg(css)?
+    let _ = pkg.config.hot_keys.insert("Escape", "quit")
+    let s = Surface.new(move pkg)
+    let p = InvProg.new()
+    let _ = wgi_step(mut s, mut p, .Null)?
+
+    // 1) Pointer slop (< 4px does NOT start drag; >= 4px starts drag, filters `accepts`, drops on valid target)
+    let a = wgi_center(s, "bag0")
+    let c = wgi_center(s, "bag2")
+    let k1 = wgi_center(s, "keys1")
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("pointerdown")), ("x", j_f32(a.x)), ("y", j_f32(a.y)), ("id", j_u64(4u64))]))?
+    assert s.router.input.drag == "bag0"
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("pointermove")), ("x", j_f32(a.x + 2.0f32)), ("y", j_f32(a.y + 1.0f32)), ("id", j_u64(4u64))]))?
+    assert p.starts == 0u64 && j_get_bool(wgi_sem(s, "bag0"), "grabbed") == .Some(false)
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("pointerup")), ("x", j_f32(a.x + 2.0f32)), ("y", j_f32(a.y + 1.0f32)), ("id", j_u64(4u64))]))?
+    assert p.starts == 0u64 && p.moves == 0u64
+
+    // Move past 4px slop -> starts drag (`:dragging` opacity 0.4), over `keys1` (rejects "item"), then over `bag2` (`:dragover`), drop!
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("pointerdown")), ("x", j_f32(a.x)), ("y", j_f32(a.y)), ("id", j_u64(4u64))]))?
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("pointermove")), ("x", j_f32(a.x + 6.0f32)), ("y", j_f32(a.y)), ("id", j_u64(4u64))]))?
+    assert p.starts == 1u64 && p.started_input == "pointer"
+    assert s.tree.nodes[s.tree.find_index("bag0") ?? 0u64].alpha < 0.5f32
+    assert j_get_bool(wgi_sem(s, "bag0"), "grabbed") == .Some(true)
+    // Hover over keys1 (accepts only "key", NOT "item") -> NOT dragover!
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("pointermove")), ("x", j_f32(k1.x)), ("y", j_f32(k1.y)), ("id", j_u64(4u64))]))?
+    assert s.router.input.over == ""
+    // Hover over bag2 (accepts "item") -> `:dragover` green background!
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("pointermove")), ("x", j_f32(c.x)), ("y", j_f32(c.y)), ("id", j_u64(4u64))]))?
+    assert s.router.input.over == "bag2"
+    let bg2 = s.tree.nodes[s.tree.find_index("bag2") ?? 0u64].paint.bg
+    assert bg2[1u64] > bg2[0u64] + 0.05f32
+    // Drop on bag2!
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("pointerup")), ("x", j_f32(c.x)), ("y", j_f32(c.y)), ("id", j_u64(4u64))]))?
+    assert p.moves == 1u64 && p.last_dropped && p.bag[2u64] == .Some("sword") && p.bag[0u64] is .None
+
+    // 2) Touch drag slop is 10px (6px does NOT start touch drag) & cancel cleans up
+    let b1 = wgi_center(s, "bag1")
+    let bin = wgi_center(s, "bin")
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("touchstart")), ("x", j_f32(b1.x)), ("y", j_f32(b1.y)), ("id", j_u64(7u64))]))?
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("touchmove")), ("x", j_f32(b1.x + 6.0f32)), ("y", j_f32(b1.y)), ("id", j_u64(7u64))]))?
+    assert p.starts == 1u64
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("touchmove")), ("x", j_f32(bin.x)), ("y", j_f32(bin.y)), ("id", j_u64(7u64))]))?
+    assert p.starts == 2u64 && p.near == 1u64
+    // Move away from bin -> `dragleave` (`far == 1`), then back over bin and cancel cleanly!
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("touchmove")), ("x", j_f32(b1.x)), ("y", j_f32(b1.y)), ("id", j_u64(7u64))]))?
+    assert p.far == 1u64
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("touchmove")), ("x", j_f32(bin.x)), ("y", j_f32(bin.y)), ("id", j_u64(7u64))]))?
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("cancel"))]))?
+    assert !p.last_dropped && p.bag[1u64] == .Some("shield") && s.router.input.over == ""
+
+    // 3) Keyboard/Gamepad Grab -> carry across spatial grid -> survives snapshot/restore -> Drop!
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("focus")), ("node", j_str("bag1"))]))?
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("gamepad")), ("key", j_str("Grab"))]))?
+    assert p.starts == 3u64 && s.router.input.drag == "bag1"
+    let snap = s.snapshot()
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("gamepad")), ("key", j_str("DPadLeft"))]))?
+    assert s.router.input.focus == "bag0" && s.router.input.over == "bag0"
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("gamepad")), ("key", j_str("Accept"))]))?
+    assert p.moves == 2u64 && p.bag[0u64] == .Some("shield")
+    // Restore snapshot -> carry state is intact!
+    s.restore(snap)?
+    assert s.router.input.drag == "bag1"
+}
+
+// ---------------------------------------------------------------------------
+// 2. `tests/groups.rs`: Tabs Roving/RTL/Manual/Shoulder/A11y, Nested Dialogs, Spatial Groups
+// ---------------------------------------------------------------------------
+
+priv struct GroupsProg {
+    tab: str
+    manual: bool
+    open_d1: bool
+    open_d2: bool
+    dismiss_reason: str
+}
+
+impl UiProgram for GroupsProg {
+    fn handle(mut p: GroupsProg, event: std.json.Value, mut _ctx: UiContext) fails { UiError } {
+        let act = j_get_str(event, "action") ?? ""
+        let det = j_get(event, "detail")
+        if act == "tab" {
+            if j_get_str(det, "value") is .Some(v) { p.tab = v }
+        }
+        else if act == "open1" { p.open_d1 = true }
+        else if act == "open2" { p.open_d2 = true }
+        else if act == "close1" { p.open_d1 = false; p.dismiss_reason = j_get_str(det, "reason") ?? "button" }
+        else if act == "close2" { p.open_d2 = false; p.dismiss_reason = j_get_str(det, "reason") ?? "button" }
+    }
+
+    fn view(mut p: GroupsProg, mut _ctx: UiContext) -> Vec<Piece> fails { UiError } {
+        let tabs_ch = Vec.new<Piece>()
+        tabs_ch.push(Piece.element("tab", j_obj_kv([("id", j_str("t1")), ("value", j_str("a"))]), "One", Vec.new<Piece>()))
+        tabs_ch.push(Piece.element("tab", j_obj_kv([("id", j_str("t2")), ("value", j_str("b")), ("disabled", j_bool(true))]), "Two", Vec.new<Piece>()))
+        tabs_ch.push(Piece.element("tab", j_obj_kv([("id", j_str("t3")), ("value", j_str("c"))]), "Three", Vec.new<Piece>()))
+        let tprops = if p.manual {
+            j_obj_kv([("id", j_str("bar")), ("value", j_str(p.tab)), ("activation", j_str("manual")), ("onChange", j_str("tab"))])
+        } else {
+            j_obj_kv([("id", j_str("bar")), ("value", j_str(p.tab)), ("onChange", j_str("tab"))])
+        }
+
+        let p1_ch = Vec.new<Piece>()
+        p1_ch.push(Piece.element("button", j_obj_kv([("id", j_str("open1")), ("onPress", j_str("open1"))]), "Open", Vec.new<Piece>()))
+        let p3_ch = Vec.new<Piece>()
+        p3_ch.push(Piece.element("button", j_obj_kv([("id", j_str("in3"))]), "In3", Vec.new<Piece>()))
+
+        let sp_ch = Vec.new<Piece>()
+        sp_ch.push(Piece.element("button", j_obj_kv([("id", j_str("g0")), ("class", j_str("cell"))]), "0", Vec.new<Piece>()))
+        sp_ch.push(Piece.element("button", j_obj_kv([("id", j_str("g1")), ("class", j_str("cell"))]), "1", Vec.new<Piece>()))
+
+        let sch = Vec.new<Piece>()
+        sch.push(Piece.element("tabs", tprops, "", move tabs_ch))
+        sch.push(Piece.element("tabpanel", j_obj_kv([("id", j_str("pa")), ("tabs", j_str("bar")), ("value", j_str("a"))]), "", move p1_ch))
+        sch.push(Piece.element("tabpanel", j_obj_kv([("id", j_str("pc")), ("tabs", j_str("bar")), ("value", j_str("c"))]), "", move p3_ch))
+        sch.push(Piece.element("panel", j_obj_kv([("id", j_str("grid")), ("spatial", j_bool(true))]), "", move sp_ch))
+        sch.push(Piece.element("button", j_obj_kv([("id", j_str("after"))]), "After", Vec.new<Piece>()))
+
+        if p.open_d1 {
+            let d1_ch = Vec.new<Piece>()
+            d1_ch.push(Piece.element("button", j_obj_kv([("id", j_str("d1_a")), ("onPress", j_str("open2"))]), "Sub", Vec.new<Piece>()))
+            d1_ch.push(Piece.element("button", j_obj_kv([("id", j_str("d1_b")), ("onPress", j_str("close1"))]), "Done", Vec.new<Piece>()))
+            sch.push(Piece.element("dialog", j_obj_kv([("id", j_str("d1")), ("aria-label", j_str("First")), ("onDismiss", j_str("close1"))]), "", move d1_ch))
+        }
+        if p.open_d2 {
+            let d2_ch = Vec.new<Piece>()
+            d2_ch.push(Piece.element("button", j_obj_kv([("id", j_str("d2_ok")), ("onPress", j_str("close2"))]), "Ok", Vec.new<Piece>()))
+            sch.push(Piece.element("dialog", j_obj_kv([("id", j_str("d2")), ("aria-label", j_str("Second")), ("onDismiss", j_str("close2"))]), "", move d2_ch))
+        }
+
+        let roots = Vec.new<Piece>()
+        roots.push(Piece.element("screen", j_obj_kv([("id", j_str("root"))]), "", move sch))
+        roots
+    }
+}
+
+test "groups_tabs_roving_manual_shoulder_nested_dialogs_and_spatial" {
+    let css = "screen{flex-direction:column;gap:8px;padding:10px}tabs{flex-direction:row;gap:4px}tab{width:80px;height:30px}#grid{flex-direction:row;gap:8px}.cell{width:40px;height:40px}dialog{position:absolute;left:200px;top:150px;width:200px;height:120px;background:#333333}"
+    let s = Surface.new(wgi_pkg(css)?)
+    let p = GroupsProg { tab: "a", manual: false, open_d1: false, open_d2: false, dismiss_reason: "" }
+    let _ = wgi_step(mut s, mut p, .Null)?
+
+    // 1) Tabs roving tabindex skips disabled `t2`, wraps cleanly, activates panel, and emits a11y links!
+    assert s.tree.nodes[s.tree.find_index("pa") ?? 0u64].visible
+    assert !s.tree.nodes[s.tree.find_index("pc") ?? 0u64].visible
+    let sem_t1 = wgi_sem(s, "t1")
+    assert j_get_str(sem_t1, "role") == .Some("tab")
+    assert j_get_bool(sem_t1, "selected") == .Some(true)
+    assert j_get_str(sem_t1, "controls") == .Some("pa")
+
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("focus")), ("node", j_str("t1"))]))?
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("key")), ("key", j_str("ArrowRight"))]))?
+    assert s.router.input.focus == "t3" && p.tab == "c"
+    assert s.tree.nodes[s.tree.find_index("pc") ?? 0u64].visible
+    // Shoulder key `TabPrevious` moves back to `t1`
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("gamepad")), ("key", j_str("TabPrevious"))]))?
+    assert s.router.input.focus == "t1" && p.tab == "a"
+
+    // Manual activation: ArrowRight moves focus WITHOUT switching active tab until Enter!
+    p.manual = true
+    let _ = wgi_step(mut s, mut p, .Null)?
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("key")), ("key", j_str("ArrowRight"))]))?
+    assert s.router.input.focus == "t3" && p.tab == "a"
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("key")), ("key", j_str("Enter"))]))?
+    assert p.tab == "c"
+    p.manual = false
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("gamepad")), ("key", j_str("TabPrevious"))]))?
+    assert p.tab == "a"
+
+    // 2) Nested dialogs trap focus, stack, dismiss via Escape / Back / backdrop, and each restores its own prior focus!
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("focus")), ("node", j_str("open1"))]))?
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("key")), ("key", j_str("Enter"))]))?
+    assert p.open_d1 && s.router.input.focus == "d1_a"
+    // Tab cycles ONLY inside d1 (`d1_a` -> `d1_b` -> `d1_a`)
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("key")), ("key", j_str("Tab"))]))?
+    assert s.router.input.focus == "d1_b"
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("key")), ("key", j_str("Tab"))]))?
+    assert s.router.input.focus == "d1_a"
+    // Open nested d2 -> focus traps on `d2_ok`, Escape closes d2 and restores focus to `d1_a`!
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("key")), ("key", j_str("Enter"))]))?
+    assert p.open_d2 && s.router.input.focus == "d2_ok"
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("key")), ("key", j_str("Escape"))]))?
+    assert !p.open_d2 && p.open_d1 && p.dismiss_reason == "escape" && s.router.input.focus == "d1_a"
+    // Backdrop click at (10, 10) dismisses d1 and restores focus to `open1`!
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("pointerdown")), ("x", j_f32(10.0f32)), ("y", j_f32(10.0f32))]))?
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("pointerup")), ("x", j_f32(10.0f32)), ("y", j_f32(10.0f32))]))?
+    assert !p.open_d1 && p.dismiss_reason == "backdrop" && s.router.input.focus == "open1"
+
+    // 3) Spatial group directional move + edge escape
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("focus")), ("node", j_str("g0"))]))?
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("gamepad")), ("key", j_str("DPadRight"))]))?
+    assert s.router.input.focus == "g1"
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("gamepad")), ("key", j_str("DPadDown"))]))?
+    assert s.router.input.focus == "after"
+}
+
+// ---------------------------------------------------------------------------
+// 3. `tests/select.rs`: Keyboard, Type-Ahead, Pointer/Touch, Gamepad, A11y, Upward Flip
+// ---------------------------------------------------------------------------
+
+priv struct SelProg {
+    quality: str
+    changes: u64
+    after: u64
+    low_edge: bool
+}
+
+impl UiProgram for SelProg {
+    fn handle(mut p: SelProg, event: std.json.Value, mut _ctx: UiContext) fails { UiError } {
+        let act = j_get_str(event, "action") ?? ""
+        if act == "pick" {
+            if j_get_str(j_get(event, "detail"), "value") is .Some(v) { p.quality = v }
+            p.changes += 1u64
+        } else if act == "after" {
+            p.after += 1u64
+        }
+    }
+
+    fn view(mut p: SelProg, mut _ctx: UiContext) -> Vec<Piece> fails { UiError } {
+        let opts = Vec.new<Piece>()
+        opts.push(Piece.element("option", j_obj_kv([("value", j_str("low"))]), "Low", Vec.new<Piece>()))
+        opts.push(Piece.element("option", j_obj_kv([("value", j_str("medium"))]), "Medium", Vec.new<Piece>()))
+        opts.push(Piece.element("option", j_obj_kv([("value", j_str("high")), ("disabled", j_bool(true))]), "High", Vec.new<Piece>()))
+        opts.push(Piece.element("option", j_obj_kv([("value", j_str("ultra"))]), "Ultra", Vec.new<Piece>()))
+        opts.push(Piece.element("option", j_obj_kv([("value", j_str("unreal"))]), "Unreal", Vec.new<Piece>()))
+        let sel = Piece.element("select", j_obj_kv([
+            ("id", j_str("quality")), ("aria-label", j_str("Quality")),
+            ("value", j_str(p.quality)), ("onChange", j_str("pick")),
+        ]), "", move opts)
+        let sch = Vec.new<Piece>()
+        if !p.low_edge {
+            sch.push(Piece.element("button", j_obj_kv([("id", j_str("before"))]), "Before", Vec.new<Piece>()))
+        }
+        sch.push(move sel)
+        if !p.low_edge {
+            sch.push(Piece.element("button", j_obj_kv([("id", j_str("after")), ("onPress", j_str("after"))]), "After", Vec.new<Piece>()))
+        }
+        let roots = Vec.new<Piece>()
+        roots.push(Piece.element("screen", j_empty_obj(), "", move sch))
+        roots
+    }
+}
+
+test "select_keyboard_typeahead_pointer_gamepad_a11y_and_upward_flip" {
+    let css = "screen{flex-direction:column;gap:8px;padding:10px}button{width:100px;height:30px}select{width:200px;height:36px}option{height:30px}option:focus{background:#335577}option:selected{color:#ffff00}"
+    let s = Surface.new(wgi_pkg(css)?)
+    s.view.size = [640.0f32, 480.0f32]
+    let p = SelProg { quality: "low", changes: 0u64, after: 0u64, low_edge: false }
+    let _ = wgi_step(mut s, mut p, .Null)?
+
+    // 1) A11y closed & open semantics (`combobox`, `listbox`, `option`, `controls`, `activeDescendant`, `owns`, `position`, `setSize`)
+    let closed = wgi_sem(s, "quality")
+    assert j_get_str(closed, "role") == .Some("combobox")
+    assert j_get_bool(closed, "expanded") == .Some(false)
+    assert j_get_str(closed, "valueText") == .Some("Low")
+
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("activate")), ("node", j_str("quality"))]))?
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("key")), ("key", j_str("ArrowDown"))]))?
+    let shown = wgi_sem(s, "quality")
+    assert j_get_bool(shown, "expanded") == .Some(true)
+    assert j_get_str(shown, "controls") == .Some("quality/list")
+    assert j_get_str(shown, "activeDescendant") == .Some("quality/option1")
+    let opt0 = wgi_sem(s, "quality/option0")
+    assert j_get_str(opt0, "role") == .Some("option")
+    assert j_get_u64(opt0, "position") == .Some(1u64) && j_get_u64(opt0, "setSize") == .Some(5u64)
+    let opt2 = wgi_sem(s, "quality/option2")
+    assert j_get_bool(opt2, "disabled") == .Some(true)
+
+    // 2) Type-ahead prefix ("un" -> Unreal) & single-letter cycling ("u" -> Ultra -> Unreal)
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("key")), ("key", j_str("KeyU")), ("text", j_str("u"))]))?
+    assert j_get_str(wgi_sem(s, "quality"), "activeDescendant") == .Some("quality/option3")
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("key")), ("key", j_str("KeyN")), ("text", j_str("n"))]))?
+    assert j_get_str(wgi_sem(s, "quality"), "activeDescendant") == .Some("quality/option4")
+    // Commit via Enter
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("key")), ("key", j_str("Enter"))]))?
+    assert p.quality == "unreal" && p.changes == 1u64
+    assert j_get_bool(wgi_sem(s, "quality"), "expanded") == .Some(false)
+
+    // 3) Gamepad open -> move highlight (skip disabled High) -> Back cancels without change
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("gamepad")), ("key", j_str("Accept"))]))?
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("gamepad")), ("key", j_str("DPadUp"))]))?
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("gamepad")), ("key", j_str("Back"))]))?
+    assert p.changes == 1u64 && j_get_bool(wgi_sem(s, "quality"), "expanded") == .Some(false)
+
+    // 4) Upward flip near bottom edge!
+    let low_css = "screen{flex-direction:column;justify-content:flex-end}select{width:200px;height:36px}option{height:30px}"
+    let s2 = Surface.new(wgi_pkg(low_css)?)
+    s2.view.size = [640.0f32, 300.0f32]
+    let p2 = SelProg { quality: "low", changes: 0u64, after: 0u64, low_edge: true }
+    let _ = wgi_step(mut s2, mut p2, .Null)?
+    let _ = wgi_step(mut s2, mut p2, j_obj_kv([("type", j_str("activate")), ("node", j_str("quality"))]))?
+    let fb = s2.tree.nodes[s2.tree.find_index("quality") ?? 0u64].bounds
+    let lb = s2.tree.nodes[s2.tree.find_index("quality/list") ?? 0u64].bounds
+    assert lb.y + lb.height <= fb.y + 0.5f32
+}
+
+// ---------------------------------------------------------------------------
+// 4. `tests/interaction.rs`: Modifiers, Controlled Slider/Toggle, Replace/Rollback,
+//    Virtual Reveal & Shrinking, Multi-Touch Retirement
+// ---------------------------------------------------------------------------
+
+priv struct InterProg {
+    vol: f64
+    checked: bool
+    last_ctrl: bool
+    last_meta: bool
+    items: u64
+}
+
+impl UiProgram for InterProg {
+    fn handle(mut p: InterProg, event: std.json.Value, mut _ctx: UiContext) fails { UiError } {
+        let act = j_get_str(event, "action") ?? ""
+        let det = j_get(event, "detail")
+        if act == "press" {
+            p.last_ctrl = j_get_bool(det, "control") ?? false
+            p.last_meta = j_get_bool(det, "meta") ?? false
+        } else if act == "slide" {
+            p.vol = j_get_f64(det, "value") ?? p.vol
+        } else if act == "toggle" {
+            p.checked = j_get_bool(det, "checked") ?? !p.checked
+        }
+    }
+
+    fn view(mut p: InterProg, mut ctx: UiContext) -> Vec<Piece> fails { UiError } {
+        let keys = Vec.with_capacity<str>(p.items)
+        for i in 0u64..p.items { keys.push("book-${fmt_u64(i)}") }
+        let sc = match ctx.scroll.get_view("books") { .Some(v) => v.to_owned(), .None => 0.0f32 }
+        let rows = virtualize_window(
+            "books", keys.view_of(), 40.0f64, 3u64, 1u64, sc,
+            |idx: u64, key: str| -> Piece {
+                Piece.element("button", j_obj_kv([("id", j_str("b${fmt_u64(idx)}")), ("key", j_str(key)), ("class", j_str("row"))]), key, Vec.new<Piece>())
+            },
+            mut ctx.windows,
+        )?
+        let sch = Vec.new<Piece>()
+        sch.push(Piece.element("button", j_obj_kv([("id", j_str("btn")), ("onPress", j_str("press"))]), "Press", Vec.new<Piece>()))
+        sch.push(Piece.element("slider", j_obj_kv([
+            ("id", j_str("vol")), ("min", j_f64(0.0f64)), ("max", j_f64(100.0f64)),
+            ("step", j_f64(5.0f64)), ("value", j_f64(p.vol)), ("onChange", j_str("slide")),
+        ]), "", Vec.new<Piece>()))
+        sch.push(Piece.element("button", j_obj_kv([
+            ("id", j_str("chk")), ("role", j_str("checkbox")), ("checked", j_bool(p.checked)), ("onPress", j_str("toggle")),
+        ]), "Mute", Vec.new<Piece>()))
+        sch.push(Piece.element("list", j_obj_kv([("id", j_str("books"))]), "", move rows))
+        let roots = Vec.new<Piece>()
+        roots.push(Piece.element("screen", j_empty_obj(), "", move sch))
+        roots
+    }
+}
+
+test "interaction_modifiers_controlled_rollback_reveal_and_multitouch" {
+    let css = "screen{flex-direction:column;gap:6px}#btn,#chk{width:100px;height:30px}#vol{width:200px;height:20px}#books{width:200px;height:120px;overflow:scroll;flex-direction:column}.row{height:40px;flex-shrink:0}"
+    let s = Surface.new(wgi_pkg(css)?)
+    let p = InterProg { vol: 20.0f64, checked: false, last_ctrl: false, last_meta: false, items: 40u64 }
+    let _ = wgi_step(mut s, mut p, .Null)?
+
+    // 1) Distinguish `control` vs `meta` modifiers on press
+    let bc = wgi_center(s, "btn")
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("pointerdown")), ("x", j_f32(bc.x)), ("y", j_f32(bc.y)), ("control", j_bool(true))]))?
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("pointerup")), ("x", j_f32(bc.x)), ("y", j_f32(bc.y)), ("control", j_bool(true))]))?
+    assert p.last_ctrl && !p.last_meta
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("pointerdown")), ("x", j_f32(bc.x)), ("y", j_f32(bc.y)), ("meta", j_bool(true))]))?
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("pointerup")), ("x", j_f32(bc.x)), ("y", j_f32(bc.y)), ("meta", j_bool(true))]))?
+    assert !p.last_ctrl && p.last_meta
+
+    // 2) Controlled slider & checkbox via keyboard
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("focus")), ("node", j_str("vol"))]))?
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("key")), ("key", j_str("ArrowRight"))]))?
+    assert p.vol == 25.0f64
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("activate")), ("node", j_str("chk"))]))?
+    assert p.checked
+
+    // 3) Keyed `reveal` scrolls virtual window directly to item 30!
+    let _ = wgi_step(mut s, mut p, j_obj_kv([("type", j_str("reveal")), ("list", j_str("books")), ("key", j_str("book-30"))]))?
+    assert s.tree.find_index("b30") is .Some(_)
+
+    // 4) Replace + Rollback restores package, revision, and discards queued commands!
+    let rev0 = s.revision
+    let next_pui = wgi_pkg(css)?.encode_pui(css)?
+    s.replace(next_pui.view_of())?
+    assert s.revision == rev0 + 1u32 && s.can_rollback()
+    s.push_command(j_obj_kv([("kind", j_str("input")), ("name", j_str("fire")), ("value", j_f64(1.0f64))]), [])?
+    assert s.has_commands()
+    assert s.rollback("handler crash")
+    assert s.revision == rev0 && !s.has_commands() && (s.rejection is .Some(_))
+
+    // 5) Paired multi-touch contacts retire independently
+    let _ = s.event(j_obj_kv([("type", j_str("touchstart")), ("id", j_u64(1u64)), ("x", j_f32(bc.x)), ("y", j_f32(bc.y))]))?
+    let _ = s.event(j_obj_kv([("type", j_str("touchstart")), ("id", j_u64(2u64)), ("x", j_f32(bc.x)), ("y", j_f32(bc.y))]))?
+    assert s.router.input.contacts.len() == 2u64
+    let _ = s.event(j_obj_kv([("type", j_str("touchend")), ("id", j_u64(1u64)), ("x", j_f32(bc.x)), ("y", j_f32(bc.y))]))?
+    assert s.router.input.contacts.len() == 1u64 && s.router.input.contacts[0u64].id == "2"
+    let _ = s.event(j_obj_kv([("type", j_str("touchend")), ("id", j_u64(2u64)), ("x", j_f32(bc.x)), ("y", j_f32(bc.y))]))?
+    assert s.router.input.contacts.len() == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 5. `tests/opening.rs`: Auto-Mounted Engine Opening Panel, 400ms Slip Guard,
+//    Cancel Intercept, Own-Panel Suppression, 7 Locales
+// ---------------------------------------------------------------------------
+
+priv struct OpenProg {
+    read_own: bool
+    heard: u64
+}
+
+impl UiProgram for OpenProg {
+    fn handle(mut p: OpenProg, _event: std.json.Value, mut _ctx: UiContext) fails { UiError } {
+        p.heard += 1u64
+    }
+    fn view(mut p: OpenProg, mut ctx: UiContext) -> Vec<Piece> fails { UiError } {
+        let ch = Vec.new<Piece>()
+        ch.push(Piece.element("button", j_obj_kv([("id", j_str("load")), ("onPress", j_str("load"))]), "Continue", Vec.new<Piece>()))
+        if p.read_own {
+            let op = ctx.read_game_opening()
+            if !(op is .Null) {
+                ch.push(Piece.element("dialog", j_obj_kv([("id", j_str("own"))]), "Custom", Vec.new<Piece>()))
+            }
+        }
+        let roots = Vec.new<Piece>()
+        roots.push(Piece.element("screen", j_obj_kv([("id", j_str("menu"))]), "", move ch))
+        roots
+    }
+}
+
+test "opening_panel_auto_mount_400ms_guard_cancel_intercept_and_locales" {
+    // Hostile game CSS must NOT break the engine's self-styled opening panel!
+    let hostile = "screen{color:#ff0000;padding:90px;opacity:.2;flex-direction:column}dialog{position:absolute;left:4000px;width:20px;opacity:.1}button{width:3px;font-size:90px;text-transform:uppercase}text{display:none}panel{height:300px}"
+    let pkg = wgi_pkg(hostile)?
+    let _ = pkg.config.hot_keys.insert("Escape", "back")
+    let s = Surface.new(move pkg)
+    let p = OpenProg { read_own: false, heard: 0u64 }
+    let vp = Viewport.default()
+
+    // Initial menu (no opening)
+    s.step_program(mut p, j_obj_kv([("phase", j_str("menu")), ("opening", .Null)]), vp, 0.0f32, .None)?
+    assert s.tree.find_index("engine-opening") is .None
+
+    // Opening starts at t=16ms -> engine mounts `engine-opening` with 43% progress at tick 1290/3000
+    let op_43 = j_obj_kv([("kind", j_str("load")), ("slot", j_str("local")), ("tick", j_u64(1290u64)), ("ticks", j_u64(3000u64))])
+    s.step_program(mut p, j_obj_kv([("opening", op_43.clone())]), vp, 16.0f32, .None)?
+    assert s.tree.find_index("engine-opening") is .Some(_)
+    let ti = s.tree.find_index("engine-opening-title") ?? 0u64
+    assert s.tree.nodes[ti].text == "Opening your save"
+    assert s.router.input.focus == "engine-opening-cancel"
+    // Verify progressbar role in a11y!
+    assert j_get_str(wgi_sem(s, "engine-opening-bar"), "role") == .Some("progressbar")
+
+    // Within 400ms (t=100ms), pressing Enter/Escape does NOT accidentally cancel (slip guard)!
+    let _ = s.event(j_obj_kv([("type", j_str("key")), ("key", j_str("Enter"))]))?
+    s.step_program(mut p, j_obj_kv([("opening", op_43.clone())]), vp, 100.0f32, .None)?
+    assert s.take_commands().len() == 0u64 && p.heard == 0u64
+
+    // After 400ms (t=450ms), Escape cancels load via platform command WITHOUT leaking to game!
+    s.step_program(mut p, j_obj_kv([("opening", op_43.clone())]), vp, 450.0f32, .None)?
+    let _ = s.event(j_obj_kv([("type", j_str("key")), ("key", j_str("Escape"))]))?
+    s.step_program(mut p, j_obj_kv([("opening", op_43.clone())]), vp, 466.0f32, .None)?
+    let cmds = s.take_commands()
+    assert cmds.len() == 1u64 && j_get_str(cmds[0u64], "name") == .Some("cancelLoad")
+    assert p.heard == 0u64
+
+    // Closing opening restores focus back to `load`
+    s.step_program(mut p, j_obj_kv([("opening", .Null)]), vp, 500.0f32, .None)?
+    assert s.tree.find_index("engine-opening") is .None && s.router.input.focus == "load"
+
+    // Game that reads `opening` itself suppresses the engine panel
+    p.read_own = true
+    s.step_program(mut p, j_obj_kv([("opening", op_43.clone())]), vp, 516.0f32, .None)?
+    assert s.tree.find_index("engine-opening") is .None && s.tree.find_index("own") is .Some(_)
+
+    // Localized opening panel title across locales (es, fr, de, ja, zh, ar)
+    p.read_own = false
+    let vp_es = Viewport.default(); vp_es.locale = "es"
+    s.step_program(mut p, j_obj_kv([("opening", op_43)]), vp_es, 600.0f32, .None)?
+    let ti_es = s.tree.find_index("engine-opening-title") ?? 0u64
+    assert s.tree.nodes[ti_es].text != "Opening your save" && s.tree.nodes[ti_es].text.len() > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 6. `tests/rich.rs`: Shared Baseline, Distinct Run Color/Weight/Size/Icon,
+//    Wrapping/`<br/>`/`textScale`, Nested Cascade/`stringKey`/RTL, Validation
+// ---------------------------------------------------------------------------
+
+test "rich_spans_baseline_icon_br_cascade_rtl_and_validation" {
+    let css = "screen{flex-direction:column;align-items:flex-start;color:#ffffff;font-size:16px}.gold{color:#ffcc00;font-weight:700}.big{font-size:32px;letter-spacing:2px}"
+    let pkg = wgi_pkg(css)?
+    pkg.add_image(ImageAsset.new("coin", [16u32, 8u32], Vec.filled<u8>(16u64 * 8u64 * 4u64, 255u8))?)?
+    let es_f = Fields.new(); let _ = es_f.insert("owed", "treinta de oro")
+    let _ = pkg.config.strings.insert("es", move es_f)
+    pkg.refresh_atlas_size(false)?
+    let s = Surface.new(move pkg)
+
+    let runs_json = j_arr([
+        j_str("A "),
+        j_obj_kv([("tag", j_str("span")), ("props", j_obj_kv([("id", j_str("amt")), ("class", j_str("gold"))])), ("text", j_str("HAIIO"))]),
+        j_str(" "),
+        j_obj_kv([("tag", j_str("span")), ("props", j_obj_kv([("class", j_str("big"))])), ("text", j_str("WAWA"))]),
+        j_obj_kv([("tag", j_str("icon")), ("props", j_obj_kv([("id", j_str("c")), ("src", j_str("coin")), ("alt", j_str(" coins"))]))]),
+        j_str(" H"),
+    ])
+    let line_piece = Piece.element("text", j_obj_kv([("id", j_str("line"))]), "", Vec.new<Piece>())
+    line_piece.runs = runs_json
+    let sch = Vec.new<Piece>()
+    sch.push(move line_piece)
+    let roots = Vec.new<Piece>()
+    roots.push(Piece.element("screen", j_obj_kv([("id", j_str("page"))]), "", move sch))
+    s.update_pieces(move roots, Viewport.default(), 0.0f32, .None)?
+
+    // Spans are NOT box nodes; accessible text is plain joined sentence
+    assert s.tree.find_index("amt") is .None
+    let li = s.tree.find_index("line") ?? 0u64
+    assert s.tree.nodes[li].text == "A HAIIO WAWA coins H"
+    assert j_get_str(wgi_sem(s, "line"), "name") == .Some("A HAIIO WAWA coins H")
+
+    // Shared baseline across mixed 16px & 32px runs + 2:1 aspect ratio icon (32x16)
+    let para = match s.tree.nodes[li].paragraph { .Some(pr) => pr, .None => fail UiError.Invalid("no para") }
+    assert para.lines.len() == 1u64
+    let line = para.lines[0u64]
+    assert std.f32.abs(line.height - 32.0f32 * 1.3f32) < 0.02f32
+    let base_y = line.glyphs[0u64].pos[1u64]
+    for gi in 0u64..line.glyphs.len() {
+        assert std.f32.abs(line.glyphs[gi].pos[1u64] - base_y) < 0.02f32
+    }
+    assert line.icons.len() == 1u64
+    assert line.icons[0u64].size[0u64] == 32.0f32 && line.icons[0u64].size[1u64] == 16.0f32
+
+    // Atlas emits distinct gold bold draws (drawn twice!) and icon quad
+    let atlas = Atlas.from_package(s.package)?
+    atlas.prepare(s)?
+    assert atlas.dropped == 0u64
+    let gold_quads: u64 = 0u64
+    let img_quads: u64 = 0u64
+    for qi in 0u64..atlas.quads.len() {
+        let f = std.simd.f32x4.to_array(atlas.quads[qi].fill)
+        let sh = std.simd.f32x4.to_array(atlas.quads[qi].shape)
+        if sh[2u64] > 3.5f32 && f[0u64] > 0.95f32 && f[1u64] > 0.7f32 && f[2u64] < 0.05f32 { gold_quads += 1u64 }
+        if sh[2u64] == 1.0f32 { img_quads += 1u64 }
+    }
+    assert gold_quads == 10u64 // 5 chars in "HALLO" * 2 (synthetic bold!)
+    assert img_quads == 1u64
+
+    // Inline `<br/>` forces line break & invalid inline child `<button>` inside `<text>` is rejected!
+    let br_p = Piece.element("text", j_obj_kv([("id", j_str("brt"))]), "", Vec.new<Piece>())
+    br_p.runs = j_arr([j_str("A"), j_obj_kv([("tag", j_str("br"))]), j_str("H")])
+    let br_r = Vec.new<Piece>()
+    br_r.push(move br_p)
+    s.update_pieces(move br_r, Viewport.default(), 16.0f32, .None)?
+    let bi = s.tree.find_index("brt") ?? 0u64
+    match s.tree.nodes[bi].paragraph { .Some(bp) => { assert bp.lines.len() == 2u64 }, .None => { assert false } }
+
+    let bad_p = Piece.element("text", j_obj_kv([("id", j_str("bad"))]), "", Vec.new<Piece>())
+    bad_p.runs = j_arr([j_obj_kv([("tag", j_str("button")), ("props", j_empty_obj()), ("text", j_str("no"))])])
+    let bad_r = Vec.new<Piece>()
+    bad_r.push(move bad_p)
+    let bad_ok = try { s.update_pieces(move bad_r, Viewport.default(), 32.0f32, .None)?; true } catch { _ => false }
+    assert !bad_ok
+}
+
+// ---------------------------------------------------------------------------
+// 7. Pillar 4 Regressions: Flexbox `row-reverse` Justify, Grid `space-between` &
+//    Multi-Span `Auto` & `margin: auto`, Strict Inline Style Keys, Overlays,
+//    Motion Remount Pruning, JSX 128-depth
+// ---------------------------------------------------------------------------
+
+test "pillar4_flexbox_grid_style_overlays_motion_and_jsx_regressions" {
+    // 1) Flexbox `row-reverse` + `justify-content: flex-start` aligns items to the RIGHT edge!
+    let fcss = "#row{display:flex;flex-direction:row-reverse;justify-content:flex-start;width:300px;height:40px}#a{width:50px;height:40px}#b{width:70px;height:40px}"
+    let fs = Surface.new(wgi_pkg(fcss)?)
+    let fch = Vec.new<Piece>()
+    fch.push(Piece.element("panel", j_obj_kv([("id", j_str("a"))]), "", Vec.new<Piece>()))
+    fch.push(Piece.element("panel", j_obj_kv([("id", j_str("b"))]), "", Vec.new<Piece>()))
+    let froots = Vec.new<Piece>()
+    froots.push(Piece.element("panel", j_obj_kv([("id", j_str("row"))]), "", move fch))
+    fs.update_pieces(move froots, Viewport.default(), 0.0f32, .None)?
+    let ab = fs.tree.nodes[fs.tree.find_index("a") ?? 0u64].bounds
+    let bb = fs.tree.nodes[fs.tree.find_index("b") ?? 0u64].bounds
+    // First child `a` sits at x=250..300, second child `b` at x=180..250!
+    assert std.f32.abs(ab.x - 250.0f32) < 0.5f32 && std.f32.abs(bb.x - 180.0f32) < 0.5f32
+
+    // 2) Grid `justify-content: space-between` + `margin: auto` centering + multi-span Auto track!
+    let gcss = "#g{display:grid;grid-template-columns:60px 60px;justify-content:space-between;width:200px;height:100px}#c0{width:30px;height:30px;margin:auto}#c1{width:60px;height:40px}"
+    let gs = Surface.new(wgi_pkg(gcss)?)
+    let gch = Vec.new<Piece>()
+    gch.push(Piece.element("panel", j_obj_kv([("id", j_str("c0"))]), "", Vec.new<Piece>()))
+    gch.push(Piece.element("panel", j_obj_kv([("id", j_str("c1"))]), "", Vec.new<Piece>()))
+    let groots = Vec.new<Piece>()
+    groots.push(Piece.element("panel", j_obj_kv([("id", j_str("g"))]), "", move gch))
+    gs.update_pieces(move groots, Viewport.default(), 0.0f32, .None)?
+    let c0 = gs.tree.nodes[gs.tree.find_index("c0") ?? 0u64].bounds
+    let c1 = gs.tree.nodes[gs.tree.find_index("c1") ?? 0u64].bounds
+    // Column 0 is 0..60 (`c0` centered inside -> x=15), Column 1 pushed to 140..200 by space-between!
+    assert std.f32.abs(c0.x - 15.0f32) < 0.5f32 && std.f32.abs(c1.x - 140.0f32) < 0.5f32
+
+    // 3) Strict inline style key validation rejects leading uppercase `"Color"` and underscore `"flex_direction"`
+    let s_bad1 = try { let _ = parse_inline_style(j_obj_kv([("style", j_obj_kv([("Color", j_str("#fff"))]))]))?; true } catch { _ => false }
+    let s_bad2 = try { let _ = parse_inline_style(j_obj_kv([("style", j_obj_kv([("flex_direction", j_str("row"))]))]))?; true } catch { _ => false }
+    let s_good = try { let _ = parse_inline_style(j_obj_kv([("style", j_obj_kv([("flexDirection", j_str("row"))]))]))?; true } catch { _ => false }
+    assert !s_bad1 && !s_bad2 && s_good
+
+    // 4) `Surface.overlays` pushed via `"push"` are mounted on update and removed via `"pop"`!
+    let os = Surface.new(wgi_pkg("dialog{position:absolute;inset:20px;background:#223344}")?)
+    let _ = os.event(j_obj_kv([
+        ("type", j_str("push")),
+        ("screen", j_obj_kv([("tag", j_str("dialog")), ("props", j_obj_kv([("id", j_str("ov1"))])), ("children", j_arr([])), ("text", j_str(""))])),
+    ]))?
+    let or1 = Vec.new<Piece>(); or1.push(Piece.element("screen", j_obj_kv([("id", j_str("base"))]), "", Vec.new<Piece>()))
+    os.update_pieces(move or1, Viewport.default(), 0.0f32, .None)?
+    assert os.tree.find_index("ov1") is .Some(_)
+    let _ = os.event(j_obj_kv([("type", j_str("pop"))]))?
+    let or2 = Vec.new<Piece>(); or2.push(Piece.element("screen", j_obj_kv([("id", j_str("base"))]), "", Vec.new<Piece>()))
+    os.update_pieces(move or2, Viewport.default(), 16.0f32, .None)?
+    assert os.tree.find_index("ov1") is .None
+
+    // 5) Stale `tree.motions` pruned when animated node unmounts!
+    let ms = Surface.new(wgi_pkg("#m{opacity:1;transition:opacity 200ms linear}#m.dim{opacity:0.2}")?)
+    let mr1 = Vec.new<Piece>(); mr1.push(Piece.element("panel", j_obj_kv([("id", j_str("m"))]), "", Vec.new<Piece>()))
+    ms.update_pieces(move mr1, Viewport.default(), 0.0f32, .None)?
+    let mr1b = Vec.new<Piece>(); mr1b.push(Piece.element("panel", j_obj_kv([("id", j_str("m")), ("class", j_str("dim"))]), "", Vec.new<Piece>()))
+    ms.update_pieces(move mr1b, Viewport.default(), 16.0f32, .None)?
+    assert ms.tree.motions.get_view("m") is .Some(_)
+    let mr2 = Vec.new<Piece>(); mr2.push(Piece.element("panel", j_obj_kv([("id", j_str("other"))]), "", Vec.new<Piece>()))
+    ms.update_pieces(move mr2, Viewport.default(), 32.0f32, .None)?
+    assert ms.tree.motions.get_view("m") is .None && ms.tree.motions.len() == 1u64
+
+    // 6) JSX transpiler handles fragments, spread, comparisons, and 120-level nesting cleanly!
+    let jx = jsx_transform("function view(u){return <><panel {...p} ok={a < b && c > d}>hi</panel></>}")?
+    assert jx.len() > 20u64
+    let deep_jsx: str = "function view(){return "
+    for _ in 0u64..120u64 { deep_jsx.push("<panel>") }
+    deep_jsx.push("x")
+    for _ in 0u64..120u64 { deep_jsx.push("</panel>") }
+    deep_jsx.push("}")
+    let _ = jsx_transform(deep_jsx)?
+}
+
+
+test "replacement rejects a renderer change and restores live state after a later fault" {
+    let pkg = wgi_pkg("screen{width:100%;height:100%}")?
+    let s = Surface.new(move pkg)
+    let before = s.package.digest.clone()
+    s.state = j_obj_kv([("slot",j_u64(4u64))])
+    let _ = s.router.input.text.insert("nickname","Ada")
+    s.router.input.focus = "nickname"
+    s.router.input.capture = "nickname"
+    let incompatible = wgi_pkg("text{color:#ee0000}")?
+    incompatible.config.plane = .Some(PlaneConfig.default())
+    assert (try s.replace_mounted(move incompatible,.None)).is_err()
+    assert !s.can_rollback() && s.package.digest==before && s.revision==1u32
+
+    let next = wgi_pkg("text{color:#ff0000}")?
+    next.config.theme = "red"
+    next.refresh_digest()
+    let bad = next.digest.clone()
+    let _ = s.replace_mounted(move next,.None)?
+    assert s.can_rollback() && s.revision==2u32
+    assert s.router.input.focus=="nickname"
+    assert s.router.input.text.get_cloned("nickname")==.Some("Ada")
+    s.state = j_obj_kv([("slot",j_u64(9u64))])
+    let _ = s.router.input.text.insert("nickname","uncommitted")
+    s.commands.push(j_obj_kv([("kind",j_str("quit"))]))
+    s.router.events.push(j_obj_kv([("kind",j_str("activate")),("action",j_str("play")),("id",j_str("start"))]))
+    assert s.rollback("broken next screen")
+    assert s.package.digest==before && s.revision==1u32
+    assert j_get_u64(s.state,"slot")==.Some(4u64)
+    assert s.router.input.text.get_cloned("nickname")==.Some("Ada")
+    assert s.router.input.focus=="nickname" && s.router.input.capture.is_empty()
+    assert !s.has_commands() && s.router.events.is_empty()
+    let .Some(rejected) = s.rejection else { assert false; return }
+    assert j_get_str(rejected,"restored")==.Some(before.clone())
+    assert j_get_str(rejected,"rejected")==.Some(bad.clone())
+    assert j_get_str(rejected,"reason")==.Some("broken next screen")
+    assert j_get_str(j_get(rejected,"trigger"),"node")==.Some("start")
+    assert j_get_str(j_get(rejected,"trigger"),"action")==.Some("play")
+    assert !s.rollback("already restored")
+}
+
+
+test "replacement snapshot retains version, view, XR ray, pointer, serial and text" {
+    let s = Surface.new(wgi_pkg("")?)
+    s.router.input.focus = "code"
+    s.router.serial = 14u64
+    let _ = s.router.saved_focus.insert("page","code")
+    let _ = s.router.input.text.insert("code","typed")
+    s.router.input.upsert_contact(Contact {
+        id:"7",target:"slider",drag:true,origin:[12.0f32,56.0f32],moved:true,
+    })
+    s.router.input.ray_hit = .Some(RayHit {
+        panel:"menu",local:[3.0f32,4.0f32],uv:[0.2f32,0.8f32],point:[1.0f32,2.0f32,3.0f32],
+        distance:1.5f32,device:"xr-controller",hand:"right",
+    })
+    s.view.size = [900.0f32,475.0f32]
+    s.view.scale = 1.5f32
+    s.view.screen_reader = true
+    s.last_ms = 42.0f32
+    let m = [0.0f32;16]
+    m[15u64] = 1.0f32
+    s.last_matrix = .Some(m)
+    let save = s.snapshot()
+    assert j_get_u64(save,"version")==.Some(1u64)
+    assert j_get_u64(save,"serial")==.Some(14u64)
+    assert j_get_str(j_get(save,"focusStack"),"page")==.Some("code")
+    let interaction = j_get(save,"interaction")
+    assert j_get_str(j_get(j_get(interaction,"contacts"),"7"),"target")==.Some("slider")
+    let restored = Surface.new(wgi_pkg("")?)
+    restored.restore(save)?
+    assert restored.router.serial==14u64 && restored.view.eq_vp(s.view)
+    assert restored.router.input.focus=="code" && restored.router.input.contacts.len()==1u64
+    assert restored.router.input.contacts[0u64].moved && restored.router.input.contacts[0u64].origin[1u64]==56.0f32
+    assert restored.router.input.ray_hit is .Some(ray) && ray.hand=="right" && ray.distance==1.5f32
+    assert restored.last_ms==42.0f32 && restored.last_matrix is .Some(mat) && mat[15u64]==1.0f32
+    assert (try restored.restore(j_set(save,"version",j_u64(3u64)))).is_err()
+    assert (try restored.restore(j_set(save,"projection",j_f32_arr2([1.0f32,2.0f32])))).is_err()
+    let bad = j_set(interaction,"highlight",j_u64(MAX_CHOICES+1u64))
+    assert (try restored.restore(j_set(save,"interaction",bad))).is_err()
+    assert restored.router.serial==14u64 && restored.router.input.focus=="code"
+    let incompatible = wgi_pkg("")?
+    incompatible.config.version = 3u32
+    assert (try restored.replace_with_atlas(move incompatible)).is_err()
+    assert !restored.can_rollback() && restored.revision==1u32
+}

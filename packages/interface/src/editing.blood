@@ -341,7 +341,7 @@ pub fn Field.build(
             for i in 0u64..count {
                 let unit = display[offsets[i]..offsets[i + 1u64]].clone()
                 offsets[i] = shaped.len()
-                let mapped = if tf == "uppercase" { std.text.upper(unit) } else { std.text.lower(unit) }
+                let mapped = if tf == "uppercase" { unicode_to_upper(unit) } else { unicode_to_lower(unit) }
                 shaped.push_str(mapped)
             }
             if offsets.len() > 0u64 { offsets[offsets.len() - 1u64] = shaped.len() }
@@ -352,8 +352,8 @@ pub fn Field.build(
     if is_empty {
         display = clean_edit_text(placeholder_str, multiline)
         if transform is .Some(tf) {
-            if tf == "uppercase" { display = std.text.upper(display) }
-            else if tf == "lowercase" { display = std.text.lower(display) }
+            if tf == "uppercase" { display = unicode_to_upper(display) }
+            else if tf == "lowercase" { display = unicode_to_lower(display) }
         }
     }
     (
@@ -664,4 +664,40 @@ pub fn Field.lines_for(f: Field, content: Box2, matrix: Affine2, panel_opt: Opti
         })
     }
     out
+}
+
+/// Inspection record matching `crates/interface/src/editing.rs::Field::inspect`.
+pub fn Field.inspect(f: Field, matrix: Affine2, panel_opt: Option<Panel>) -> std.json.Value {
+    let o = std.json.object()
+    o.push("anchor", j_u64(f.selection.anchor))
+    o.push("caret", j_u64(f.selection.caret))
+    o.push("length", j_u64(f.length))
+    o.push("composing", j_bool(f.composing()))
+    let u16o = std.json.object()
+    u16o.push("anchor", j_u64(f.utf16.anchor))
+    u16o.push("caret", j_u64(f.utf16.caret))
+    o.push("utf16", u16o.finish())
+    if f.caret is .Some(c) {
+        let cb = match panel_opt {
+            .Some(p) => p.bounds(c, matrix)
+            .None => c.transformed(matrix)
+        }
+        o.push("caretBounds", j_box2(cb))
+    }
+    let hs = Vec.with_capacity<std.json.Value>(f.bands.len())
+    for i in 0u64..f.bands.len() {
+        let hb = match panel_opt {
+            .Some(p) => p.bounds(f.bands[i], matrix)
+            .None => f.bands[i].transformed(matrix)
+        }
+        hs.push(j_box2(hb))
+    }
+    o.push("highlights", j_list(hs))
+    if f.multiline {
+        o.push("lines", j_u64(f.rows.len()))
+        let cur_line = if f.rows.len() > 0u64 { f.locate(f.selection.caret, f.selection.upstream) } else { 0u64 }
+        o.push("line", j_u64(cur_line))
+        o.push("upstream", j_bool(f.selection.upstream))
+    }
+    o.finish()
 }

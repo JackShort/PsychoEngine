@@ -12,6 +12,29 @@ from scripts import author
 
 
 class Paths(unittest.TestCase):
+    def test_program_companions_use_the_source_language_and_their_own_libraries(self):
+        with tempfile.TemporaryDirectory(prefix="companions-") as folder:
+            root = Path(folder)
+            source = root / "yard.demo.venom"
+            source.write_text("run")
+            self.assertEqual(author.program_inputs(source), {"gameplay": "", "modules": {}})
+            modules = root / "yard.demo.modules"
+            (root / "lib").mkdir()
+            (modules / "lib").mkdir(parents=True)
+            (root / "lib/shared.venom").write_text("game library")
+            (modules / "lib/shared.venom").write_text("module library")
+            (root / "yard.demo.game.venom").write_text("// @use shared\nstep")
+            (root / "yard.demo.game.psy").write_text("obsolete")
+            (modules / "old.psy").write_text("obsolete")
+            (modules / "terrain.venom").write_text("terrain")
+            (modules / "ball.venom").write_text("// @use shared\nball")
+            (root / "yard.demo.data.json").write_text('{"name":"a"}')
+            inputs = author.program_inputs(source)
+            self.assertEqual(inputs["gameplay"], "game library\n// @use shared\nstep")
+            self.assertEqual(list(inputs["modules"]), ["ball", "terrain"])
+            self.assertEqual(inputs["modules"]["ball"], "module library\n// @use shared\nball")
+            self.assertEqual(inputs["data"], {"name": "a"})
+
     def test_a_folder_may_lie_past_260_characters(self):
         top = Path(tempfile.mkdtemp(prefix="author-"))
         try:

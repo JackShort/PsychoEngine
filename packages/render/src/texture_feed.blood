@@ -47,6 +47,52 @@ pub struct TextureNotice {
     pub why: str
 }
 
+/// A virtual tile page read in flight on `art.PackLane.Tiles`.
+priv struct VtRead {
+    ticket: art.PackTicket
+    slot: u32
+    file: str
+}
+
+/// Raw `MVP1` page cache limit in RAM so subsequent tile masks from the same 4x4 page need no disk I/O.
+priv const VT_PAGE_CACHE_LIMIT: u64 = 16u64 << 20u64
+/// Maximum concurrent virtual page decode jobs.
+priv const VT_MAX_JOBS: u64 = 8u64
+
+/// Transfer counts follow the actual compressed-page reader, cache and
+/// decoder. GPU residency and per-frame uploads are reported separately.
+@derive(Copy, Eq, Show)
+pub struct VirtualTransferStats {
+    pub requested: u64 = 0u64
+    pub fetched: u64 = 0u64
+    pub fetched_bytes: u64 = 0u64
+    pub decoded: u64 = 0u64
+    pub hits: u64 = 0u64
+    pub failed: u64 = 0u64
+    pub applied: u64 = 0u64
+    pub dropped_stale: u64 = 0u64
+    pub cache_resets: u64 = 0u64
+    pub peak_cached: u64 = 0u64
+    pub cached_bytes: u64 = 0u64
+    pub cached_pages: u64 = 0u64
+    pub limit: u64 = VT_PAGE_CACHE_LIMIT
+    pub active: u64 = 0u64
+    pub failed_pages: u64 = 0u64
+}
+
+/// A level change or resource edit discards pending decoder jobs, cached
+/// packets and the failure list. Each generation keeps the cumulative totals.
+pub fn VirtualTransferStats.next_generation(previous: VirtualTransferStats) -> VirtualTransferStats {
+    let out = previous
+    out.dropped_stale += out.active
+    out.cache_resets += 1u64
+    out.cached_bytes = 0u64
+    out.cached_pages = 0u64
+    out.active = 0u64
+    out.failed_pages = 0u64
+    out
+}
+
 pub struct TextureFeed {
     /// Before the names of the files of a level
     prefix: str
@@ -61,12 +107,36 @@ pub struct TextureFeed {
     /// Slots whose finer maps are on their way, and those whose finer maps cannot be had
     jobs: Vec<bool>
     failed: Vec<bool>
+    /// Virtual tile page reads currently in flight
+    vt_reading: Vec<VtRead> = []
+    /// Virtual page files that failed or are missing from the pack
+    vt_failed: Vec<str> = []
+    /// LRU cache of raw `MVP1` page files keyed by full manifest path
+    vt_cache: Vec<(str, Vec<u8>)> = []
+    vt_cache_bytes: u64 = 0u64
+    vt_stats: VirtualTransferStats = VirtualTransferStats {}
     /// The picture whose sizes ranked the surfaces last
     ranked: u32 = 0u32
     /// What a loading screen waits for, at most one
     pub barrier: Vec<LoadingBarrier>
     pub notices: Vec<TextureNotice>
 }
+
+pub fn TextureFeed.virtual_transfer(f: TextureFeed) -> VirtualTransferStats {
+    let out = f.vt_stats
+    out.cached_bytes = f.vt_cache_bytes
+    out.cached_pages = f.vt_cache.len()
+    out.active = f.vt_reading.len()
+    out.failed_pages = f.vt_failed.len()
+    out
+}
+
+/// Apply the host's compressed-page budget to a newly opened feed.
+pub fn TextureFeed.begin_transfer(mut f: TextureFeed, stats: VirtualTransferStats) {
+    f.vt_stats = stats
+}
+
+pub fn TextureFeed.layers_view(f: TextureFeed) -> [art.MaterialLayer] { f.layers.view_of() }
 
 /// The maps of a level of a game, with the names that its files have after `prefix`. `store` says which
 /// of them are there already.
@@ -287,10 +357,116 @@ priv fn TextureFeed.place(f: TextureFeed, mut s: TextureStore, mut k: Keeper, mu
 /// Whether the map that is next in line only has to be copied.
 priv fn TextureFeed.copies(f: TextureFeed) -> bool { !f.ready.is_empty() && f.ready[0u64].blocks }
 
+/// Collects completed virtual tile page packets and dispatches new ones requested by `s.tiles`.
+priv fn TextureFeed.stream_virtual(mut f: TextureFeed, mut s: TextureStore, mut files: art.PackFiles) {
+    if !s.has_tiles() { return }
+    let got: Vec<art.PackArrival> = []
+    if files.take(.Tiles, std.u64.MAX, mut got) > 0u64 {
+        for a in move got {
+            let found: Option<u64> = .None
+            for i in 0u64..f.vt_reading.len() { if f.vt_reading[i].ticket == a.ticket { found = .Some(i); break } }
+            let .Some(at) = found else { f.vt_stats.dropped_stale+=1u64; continue }
+            let job = try { f.vt_reading.remove(at)? } catch { _ => continue }
+            let art.PackArrival { ticket: _, name: _, bytes, file } = move a
+            if !file.is_empty() {
+                f.vt_stats.fetched += 1u64
+                f.vt_stats.fetched_bytes += file.len()
+                f.vt_cache_store(job.file.clone(), move file)
+            }
+            match move bytes {
+                .Ok(packet) => {
+                    f.vt_stats.decoded += 1u64
+                    if s.tiles.receive(job.slot, packet.view_of()) is .Err(why) {
+                        f.vt_mark_failed(job.file)
+                        f.notices.push(TextureNotice { what: "Virtual material tiles unavailable. Keeping the resident maps.", why })
+                    } else {
+                        f.vt_stats.applied += 1u64
+                    }
+                }
+                .Err(why) => {
+                    f.vt_mark_failed(job.file)
+                    f.notices.push(TextureNotice { what: "Virtual material tiles unavailable. Keeping the resident maps.", why })
+                }
+            }
+        }
+    }
+    if !s.tiles.room() { return }
+    let wanted = s.tiles.requests()
+    let n_pages = wanted.len() / 5u64
+    for pi in 0u64..n_pages {
+        if f.vt_reading.len() >= VT_MAX_JOBS { break }
+        let base = pi * 5u64
+        let (slot, level, px, py, mask) = (wanted[base], wanted[base + 1u64], wanted[base + 2u64], wanted[base + 3u64], wanted[base + 4u64])
+        let full = art.material_tiles_file(f.prefix, slot, level, px, py)
+        if f.vt_is_pending(full) || f.vt_is_failed(full) { continue }
+        if !files.has(full) {
+            f.vt_mark_failed(full)
+            continue
+        }
+        let work = art.PackWork.Tiles { format: s.format, mask }
+        let ticket = match f.vt_cache_get(full) {
+            .Some(raw) => files.ask_held(.Tiles, full.clone(), move raw, work)
+            .None => files.ask(.Tiles, full.clone(), work)
+        }
+        f.vt_stats.requested += 1u64
+        f.vt_reading.push(VtRead { ticket, slot, file: move full })
+    }
+}
+
+priv fn TextureFeed.vt_is_pending(f: TextureFeed, full: str) -> bool {
+    for i in 0u64..f.vt_reading.len() { if f.vt_reading[i].file == full { return true } }
+    false
+}
+
+priv fn TextureFeed.vt_is_failed(f: TextureFeed, full: str) -> bool {
+    for i in 0u64..f.vt_failed.len() { if f.vt_failed[i] == full { return true } }
+    false
+}
+
+priv fn TextureFeed.vt_mark_failed(mut f: TextureFeed, full: str) {
+    if !f.vt_is_failed(full) {
+        f.vt_stats.failed += 1u64
+        f.vt_failed.push(full.clone())
+    }
+}
+
+priv fn TextureFeed.vt_cache_get(mut f: TextureFeed, key: str) -> Option<Vec<u8>> {
+    for i in 0u64..f.vt_cache.len() {
+        if f.vt_cache[i].0 == key {
+            let entry = try { f.vt_cache.remove(i)? } catch { _ => return .None }
+            let copy = entry.1.clone()
+            f.vt_stats.hits += 1u64
+            f.vt_cache.push(move entry)
+            return .Some(move copy)
+        }
+    }
+    .None
+}
+
+priv fn TextureFeed.vt_cache_store(mut f: TextureFeed, key: str, move bytes: Vec<u8>) {
+    let sz = bytes.len()
+    if sz == 0u64 || sz > f.vt_stats.limit { return }
+    for i in 0u64..f.vt_cache.len() {
+        if f.vt_cache[i].0 == key {
+            let old = try { f.vt_cache.remove(i)? } catch { _ => break }
+            f.vt_cache_bytes = std.u64.saturating_sub(f.vt_cache_bytes, old.1.len())
+            break
+        }
+    }
+    while f.vt_cache_bytes + sz > f.vt_stats.limit && !f.vt_cache.is_empty() {
+        let evicted = try { f.vt_cache.remove(0u64)? } catch { _ => break }
+        f.vt_cache_bytes = std.u64.saturating_sub(f.vt_cache_bytes, evicted.1.len())
+    }
+    f.vt_cache_bytes += sz
+    if f.vt_cache_bytes>f.vt_stats.peak_cached { f.vt_stats.peak_cached=f.vt_cache_bytes }
+    f.vt_cache.push((key.clone(), move bytes))
+}
+
 /// One frame of loading. `covers` says how much of the screen each slot covers, and `others` how many
 /// other files are being read.
 fn TextureFeed.stream(mut f: TextureFeed, mut s: TextureStore, mut k: Keeper, mut files: art.PackFiles, covers: [f32], others: u64) fails { KeepError, pe_gpu_abi.AbiError } {
     f.collect(mut s, mut files)
+    f.stream_virtual(mut s, mut files)
     let begun = std.perf.now_ns()
     if !f.barrier.is_empty() && f.barrier[0u64].waiting() {
         // Bandwidth and memory go to what the screen waits for.
@@ -340,14 +516,20 @@ pub fn TextureFeed.awaits_base(f: TextureFeed, covers: [f32]) -> bool {
 }
 
 /// Whether nothing is wished for, read or placed at the moment.
-pub fn TextureFeed.idle(f: TextureFeed) -> bool { f.wishes.is_empty() && f.reading.is_empty() && f.ready.is_empty() }
+pub fn TextureFeed.idle(f: TextureFeed) -> bool { f.wishes.is_empty() && f.reading.is_empty() && f.ready.is_empty() && f.vt_reading.is_empty() }
 
 /// Drops what is on its way, before another level gets a feed of its own.
 pub fn TextureFeed.leave(mut f: TextureFeed, mut files: art.PackFiles) {
+    f.vt_stats = f.virtual_transfer().next_generation()
     for r in f.reading { let _ = files.withdraw(r.ticket) }
+    for r in f.vt_reading { let _ = files.withdraw(r.ticket) }
     f.reading.clear()
     f.ready.clear()
     f.wishes.clear()
+    f.vt_reading.clear()
+    f.vt_failed.clear()
+    f.vt_cache.clear()
+    f.vt_cache_bytes = 0u64
 }
 
 // ---------------------------------------------------------------------------
@@ -464,6 +646,7 @@ pub fn Painter.load_textures(mut t: Painter, mut k: Keeper, mut feed: TextureFee
     if feed.ranked != t.count {
         feed.ranked = t.count
         t.wear.rank(covers.view_of())
+        if t.wear.has_tiles() { t.wear.tiles.note_blended_demand(covers.view_of()) }
     }
     feed.stream(mut t.wear, mut k, mut files, covers.view_of(), others)?
 }
@@ -553,4 +736,27 @@ priv fn TextureStore.wanted(s: TextureStore, of: Textures, covers: [f32]) -> Vec
     all.sort_by(|a: (u64, u32), b: (u64, u32)| if worth(a.0) > worth(b.0) { std.Ordering.Less } else if worth(a.0) < worth(b.0) { std.Ordering.Greater } else { a.0.cmp(b.0) })
     all.truncate(FINEST_MAPS)
     all
+}
+
+test "virtual transfers count cache hits, bound bytes and retire stale jobs across resource changes" {
+    let feed = TextureFeed {
+        prefix:"",compact:false,layers:[],held:[],wishes:[],reading:[],ready:[],jobs:[],failed:[],barrier:[],notices:[]
+    }
+    feed.begin_transfer(VirtualTransferStats {limit:4u64})
+    feed.vt_cache_store("a",[1u8,2u8])
+    feed.vt_cache_store("b",[3u8,4u8])
+    assert feed.vt_cache_get("a").is_some()
+    feed.vt_cache_store("c",[5u8,6u8])
+    assert feed.vt_cache_get("b").is_none()
+    assert feed.vt_cache_get("c").is_some()
+    feed.vt_mark_failed("broken")
+    feed.vt_mark_failed("broken")
+    let now = feed.virtual_transfer()
+    assert now.cached_pages==2u64 && now.peak_cached==4u64 && now.cached_bytes==4u64
+    assert now.hits==2u64 && now.failed==1u64 && now.failed_pages==1u64
+    now.active = 2u64
+    let next = now.next_generation()
+    assert next.failed==1u64 && next.failed_pages==0u64 && next.cache_resets==1u64
+    assert next.dropped_stale==2u64 && next.active==0u64
+    assert next.cached_bytes==0u64 && next.cached_pages==0u64 && next.peak_cached==4u64
 }

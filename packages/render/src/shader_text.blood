@@ -111,6 +111,18 @@ pub fn with_surface_reads(source: str, of: ForwardText) -> str fails { ShaderErr
 /// The shader that lights surfaces, with the features of a scene.
 pub fn forward_text(of: ForwardText) -> str fails { ShaderError } {
     let text = with_surface_reads(WGSL_MAIN, of)?
+    // Apple Silicon AGX GPUs non-deterministically merge vs split 2x2 fragment quads across the
+    // sub-pixel triangles of procedural ground (`built == 1u`), making hardware `dpdx`/`dpdy` on
+    // `state.n` vary across identical draws (`docs/gaps.md`, "Noise between runs"). Keep `dpdx`/
+    // `dpdy` in uniform control flow for all models and other scenery, and substitute a matching
+    // analytic footprint variance only when a film is accumulating offline.
+    // Realtime frames keep the renderer's original derivative-based response.
+    text = put_code(
+        text,
+        "   let spec_var=.25*(dot(dndu,dndu)+dot(dndv,dndv));\n   return finish_surface_lighting(",
+        "   let ground_var=min(.012,.0035*min(1.,state.dist/max(f.lens.x,1.)*12.)/max(abs(dot(state.gn,state.V)),.18));\n   let spec_var=select(.25*(dot(dndu,dndu)+dot(dndv,dndv)),ground_var,f.aux.x<0.&&!model_slot&&state.kind==1u);\n   return finish_surface_lighting(",
+        1u64,
+    )?
     if of.pictures {
         text = put_code(text, "/*OE_RTT_DECL*/", "@group(0) @binding(52) var rtt_targets:texture_2d_array<f32>;\n@group(0) @binding(53) var rtt_sampler:sampler;", 1u64)?
         text = put_code(text, "/*OE_RTT_SAMPLE*/", PICTURE_SAMPLE, 1u64)?
@@ -196,3 +208,8 @@ priv const STREAM_CASTER: str = r#"
                 let p=oe_stream_pos(oe_stream_head(instance.refs.w),index,(m*vec4f(point,1.)).xyz,false);
                 projected=light*vec4f(p,1.);
             }"#
+
+/// The model vertex reader and arithmetic aliases without the lighting modules.
+fn unlit_text(parts: [str]) -> str {
+    join_text([ALIASES, WGSL_GLOBAL, join_text(parts)])
+}

@@ -1,0 +1,36 @@
+namespace pe_player_web
+
+test "live parameters: browser previews respect writers, vector bounds, colors and stable committed values" {
+    let doc = r##"{
+      "game": {
+        "schema":1,"id":"live-test","name":"Live","scene":"main","rules":"game","seed":1,"tickLimit":600,
+        "environment":{"waterY":-10},"terrain":{"form":"void","water":"dry"},
+        "play":{"state":{},"controls":{"move":false,"actions":[]},"params":{
+            "wind":{"type":"vec2","default":[0,0],"min":-1,"max":1},
+            "tint":{"type":"color","default":"#00ff00","writers":["host"]},
+            "secret":{"type":"bool","default":false,"writers":["script"]}
+        }}
+      },
+      "scene":{"schema":1,"scene":"main","entities":[{"id":"camera","name":"Camera","tags":[],"components":{
+        "Transform":{"translation":[0,3,9],"rotation":[0,0,0,1],"scale":[1,1,1]},
+        "Camera":{"target":[0,1,0],"fov":48}
+      }}]}
+    }"##
+    let .Ok(g) = WebGameSession.open(doc,[]) else { assert false; return }
+    assert g.set_param("wind","[0.75,1]").is_ok()
+    assert g.set_param_preview("wind","[0,-1]").is_ok()
+    assert g.set_param_preview("tint","\"#4080ff\"").is_ok()
+    let before = g.describe_params_json()
+    assert before.contains("\"source\":\"preview\"")
+    assert g.set_param("unknown","1").is_err()
+    assert g.set_param("secret","true").is_err()
+    assert g.set_param_preview("wind","[0,false]").is_err()
+    assert g.set_param_preview("wind","[0,1.1]").is_err()
+    assert g.set_param_preview("tint","[0,1,66]").is_err()
+    assert before==g.describe_params_json()
+    g.clear_param_preview("")
+    let .Some(.Vec2 { v }) = g.run.state.play.params.get("wind") else { assert false; return }
+    assert v[0u64]==0.75f32 && v[1u64]==1.0f32
+    let .Some(.Vec3 { v:rgb }) = g.run.state.play.params.get("tint") else { assert false; return }
+    assert rgb[0u64]==0.0f32 && rgb[1u64]==1.0f32 && rgb[2u64]==0.0f32
+}

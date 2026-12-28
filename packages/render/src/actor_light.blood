@@ -115,6 +115,8 @@ pub struct ActorLight {
     pub updates: Vec<TraceUpdate>
     /// Up to so many boxes a piece may stand as several. `forget` has to follow a change.
     pub limit: u64 = SPLIT_BOXES
+    /// Room reserved for large skins when ordinary pieces stand as one box.
+    compact_room: u64 = 0u64
     /// How many actors the last picture looked at
     pub seen: u64 = 0u64
     /// The first part of each actor, and the end
@@ -219,6 +221,17 @@ pub fn ActorLight.touch_model(mut l: ActorLight, model: u64) {
 /// The same for everyone, as after the origin of the world has moved.
 pub fn ActorLight.forget(mut l: ActorLight) { for i in 0u64..l.changes.len() { l.touch(i.to_u32()) } }
 
+/// Applies the live compact `model_bias` split-proxy limit (`visual.rs`, 49d97974a).
+pub fn ActorLight.set_model_bias(mut l: ActorLight, proxy_limit: u64, model_bias: f32) {
+    let next = effective_split_limit(proxy_limit, model_bias)
+    let compact = if model_bias >= 2.0f32 { std.num.min(proxy_limit, SPLIT_BOXES) } else { 0u64 }
+    if l.limit != next || l.compact_room != compact {
+        l.limit = next
+        l.compact_room = compact
+        l.forget()
+    }
+}
+
 /// How an actor stands in a picture, and whether nothing of it shows.
 struct ActorStand {
     state: ActorState
@@ -306,7 +319,7 @@ pub fn ActorLight.follow(mut l: ActorLight, lists: InstanceLists, shown: [ShownA
     }
     let own: view ActorLight = l
     let rows: [ActorState] = states.rows
-    std.sync.SimPool.par_chunks_mut<LitTask>(mut tasks.slice_mut(0u64, count), 1u64, |_: u64, mut one: [LitTask]| {
+    pe_codec.PreparePool.par_chunks_mut<LitTask>(mut tasks.slice_mut(0u64, count), 1u64, |_: u64, mut one: [LitTask]| {
         one[0u64].clear()
         for i in one[0u64].from..one[0u64].to {
             let actor = own.changed[i].to_u64()
@@ -372,7 +385,8 @@ priv fn LitTask.put(
         if shows {
             let worn = part.wears(i, count)
             let covered = l.covers(number.to_u64(), i)
-            let where = PieceStand { place: world, world, tag: a.tag, covered, at, room: l.limit }
+            let room = if l.limit == 0u64 { shapes[m].pieces[i].probe_budget(world, 0u64, l.compact_room) } else { l.limit }
+            let where = PieceStand { place: world, world, tag: a.tag, covered, at, room }
             let made = t.piece(where, shapes[m].pieces[i], model.pieces[i], part.paints[worn], look.gives[worn], s.state, l, own, i, poses[m].shapes[i], pose, posed, marks)
             asks = made.0
             split = made.1
@@ -487,7 +501,8 @@ priv fn LitTask.piece(
         color: pe_math.Vec3.from_array(light.albedo).max(pe_math.Vec3.zero()).min(pe_math.Vec3.one()), power: light.power, tag: stand.tag, leafy: light.leafy, covered: stand.covered
         skinned: shape.skinned
     }
-    let parts = if shape.skinned { shape.joints.len() } else { shape.solids.len() }
+    let joints: [SkinBox] = if l.limit == 0u64 { shape.compact_joints.view_of() } else { shape.joints.view_of() }
+    let parts = if shape.skinned { joints.len() } else { shape.solids.len() }
     // Only rays that read boxes need those that follow the ground. The size at rest stays over a clip:
     // a number of boxes that changes with every picture would wake all probes.
     let divides = parts > (if shape.skinned { 1u64 } else { 0u64 }) && !(stand.covered && shape.ground) && shape.rest.moved(place).radius() > 0.4f32
@@ -497,14 +512,26 @@ priv fn LitTask.piece(
     if !divides || stand.at + parts > stand.room {
         t.leaf(solid, shape.filled(.None, shape.rest, place, light.coverage), d, shape.rest, stance, false, from)
         if along is .Some(by) { t.shift(from, by) }
-        return (if divides { parts.to_u32() } else { NEVER_SPLIT }, false)
+        return (if divides && stand.room > 0u64 { parts.to_u32() } else { NEVER_SPLIT }, false)
     }
     let shift = offset ?? PieceBounds { lo: pe_math.Vec3.zero(), hi: pe_math.Vec3.zero() }
     if shape.skinned {
+        if marks is .None && offset is .None && own.posed is .Some(n) {
+            let prepared = posed.prepared_joints(n.to_u64(), i, joints, world)
+            if !prepared.is_empty() {
+                for j in prepared {
+                    if j.bounds is .Some(b) {
+                        t.leaf(b, j.source.covers * light.coverage, d, shape.rest, .None, false, from)
+                    }
+                }
+                if along is .Some(by) { t.shift(from, by) }
+                return (parts.to_u32(), true)
+            }
+        }
         let .Some(p) = pose else { return none }
         let start = p.starts[bent.skin ?? 0u64]
         let place = 0u32
-        for j in shape.joints {
+        for j in joints {
             let joint = p.joints[start + j.joint.to_u64()]
             // One of no size hides what it moves.
             if no_size(joint) { continue }
@@ -612,14 +639,14 @@ priv fn ActorLight.splice(mut l: ActorLight, mut tasks: Vec<LitTask>, count: u64
         let now = TrayRow { row: r.to_u32(), boxes: old.boxes, planes: old.planes, asks: old.asks, split: old.split }
         if fresh && tasks[task].rows[next].some {
             let own = tasks[task].rows[next].boxes.to_u64()
-            if now.asks != NEVER_SPLIT && at + now.asks.to_u64() <= l.limit { some.push((at, task, [box, place, own])) }
+            if now.asks != NEVER_SPLIT && at + now.asks.to_u64() <= std.num.max(l.limit, l.compact_room) { some.push((at, task, [box, place, own])) }
             box += own
             place += own
             next += 1u64
             fresh = false
         }
         if fresh { now = tasks[task].rows[next] }
-        let splits = now.asks != NEVER_SPLIT && at + now.asks.to_u64() <= l.limit
+        let splits = now.asks != NEVER_SPLIT && at + now.asks.to_u64() <= std.num.max(l.limit, l.compact_room)
         let turned = splits != now.split
         if !fresh && !turned {
             l.rows[r].at = at.to_u32()

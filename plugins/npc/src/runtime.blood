@@ -138,24 +138,64 @@ pub fn AgentState.clone_agent_state(a: AgentState) -> AgentState {
     }
 }
 
+/// Flattened agent inspection JSON matching `origin/main:plugins/npc/src/runtime.rs::AgentState::inspect`
+/// (`play.actors(fields=["npc"])` surfaces `policy`, `claims`, `facts`, `visible`, `proximity`, `heard`,
+/// `traces`, `probes`, `generation`, `pendingSounds`, `droppedSounds` directly on the actor's `npc` object).
 pub fn AgentState.inspect_json(a: AgentState) -> str {
     let out = std.bytes.Bytes.with_capacity(512u64)
-    out.push_str("{\"generation\":"); out.push_u64(a.generation.to_u64())
+    out.push_str("{\"claims\":[")
+    for i in 0u64..a.view.claims.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_claimed_spot(mut out, a.view.claims[i])
+    }
+    out.push_str("],\"decide\":"); out.push_str(if a.view.decide { "true" } else { "false" })
     out.push_str(",\"droppedSounds\":"); out.push_u64(a.dropped_sounds.to_u64())
-    out.push_str(",\"pendingSounds\":"); out.push_u64(a.pending.len())
+    out.push_str(",\"facts\":{")
+    for i in 0u64..a.view.facts.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        if a.view.facts.key_at(i) is .Some(k) && a.view.facts.val_at_view(i) is .Some(v) {
+            push_json_str(mut out, k.to_owned())
+            out.push_byte(58u8)
+            push_json_fact(mut out, v)
+        }
+    }
+    out.push_str("},\"generation\":"); out.push_u64(a.generation.to_u64())
+    out.push_str(",\"heard\":[")
+    for i in 0u64..a.view.heard.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_heard(mut out, a.view.heard[i])
+    }
+    out.push_str("],\"pendingSounds\":"); out.push_u64(a.pending.len())
+    if a.view.policy is .Some(pol) {
+        out.push_str(",\"policy\":")
+        push_json_policy_cursor(mut out, pol)
+    }
     out.push_str(",\"probes\":[")
     for i in 0u64..a.probes.len() {
         if i > 0u64 { out.push_byte(44u8) }
         push_json_probe(mut out, a.probes[i])
     }
-    out.push_str("],\"traces\":[")
+    out.push_str("],\"profile\":"); push_json_str(mut out, a.view.profile)
+    out.push_str(",\"proximity\":[")
+    for i in 0u64..a.view.proximity.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_near(mut out, a.view.proximity[i])
+    }
+    out.push_str("],\"sense\":"); out.push_str(if a.view.sense { "true" } else { "false" })
+    out.push_str(",\"senseTick\":")
+    match a.view.sense_tick { .Some(t) => out.push_u64(t.to_u64()), .None => out.push_str("null") }
+    if a.view.team is .Some(tm) { out.push_str(",\"team\":"); push_json_str(mut out, tm) }
+    out.push_str(",\"traces\":[")
     for i in 0u64..a.history.len() {
         if i > 0u64 { out.push_byte(44u8) }
         push_json_trace(mut out, a.history[i])
     }
-    out.push_str("],\"view\":")
-    push_json_observation(mut out, a.view)
-    out.push_byte(125u8)
+    out.push_str("],\"visible\":[")
+    for i in 0u64..a.view.visible.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_visible(mut out, a.view.visible[i])
+    }
+    out.push_str("]}")
     std.text.from_utf8_lossy(out.view_of())
 }
 
@@ -221,8 +261,13 @@ pub fn NpcChanges.default() -> NpcChanges {
 }
 
 pub fn NpcChanges.from_json(v: std.json.Value) -> NpcChanges fails { NpcError } {
-    let .Object { keys, values } = v else { fail npc_err("npc changes expects object") }
     let ch = NpcChanges.default()
+    ch.append(v)?
+    ch
+}
+
+fn NpcChanges.append(mut ch: NpcChanges, v: std.json.Value) fails { NpcError } {
+    let .Object { keys, values } = v else { fail npc_err("npc changes expects object") }
     for i in 0u64..keys.len() {
         let k = keys[i]
         let .List { items } = values[i] else { fail npc_err("npc.${k} expects array") }
@@ -235,7 +280,6 @@ pub fn NpcChanges.from_json(v: std.json.Value) -> NpcChanges fails { NpcError } 
         else if k == "releases" { for j in 0u64..items.len() { ch.releases.push(ReleaseRequest.from_json(items[j])?) } }
         else { fail npc_err("unknown npc changes field '${k}'") }
     }
-    ch
 }
 
 pub fn NpcChanges.from_json_str(text: str) -> NpcChanges fails { NpcError } {
@@ -577,6 +621,40 @@ pub fn NpcStorage.frame_json(st: NpcStorage) -> str {
     out.push_str("},\"decide\":"); push_json_str_vec(mut out, decide_ids.view_of())
     out.push_str(",\"sense\":"); push_json_str_vec(mut out, sense_ids.view_of())
     out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Full per-tick NPC script input frame including live resolved world-space spots (`f.npc.spots`),
+/// matching `origin/main:plugins/npc/src/runtime.rs::NpcStorage::frame_with`.
+pub fn NpcStorage.frame_with_spots_json(st: NpcStorage, plan: NpcPlan, scene: NpcScene) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    let sense_ids = Vec.new<str>()
+    let decide_ids = Vec.new<str>()
+    out.push_str("{\"agents\":{")
+    for i in 0u64..st.agents.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        if st.agents.key_at(i) is .Some(k) && st.agents.val_at_view(i) is .Some(a) {
+            let id = k.to_owned()
+            if a.view.sense { sense_ids.push(id.clone()) }
+            if a.view.decide { decide_ids.push(id.clone()) }
+            push_json_str(mut out, id)
+            out.push_byte(58u8)
+            push_json_observation(mut out, a.view)
+        }
+    }
+    out.push_str("},\"decide\":"); push_json_str_vec(mut out, decide_ids.view_of())
+    out.push_str(",\"sense\":"); push_json_str_vec(mut out, sense_ids.view_of())
+    let resolved = st.resolve_spots(plan, scene)
+    out.push_str(",\"spots\":{")
+    for i in 0u64..resolved.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        if resolved.key_at(i) is .Some(k) && resolved.val_at_view(i) is .Some(rs) {
+            push_json_str(mut out, k.to_owned())
+            out.push_byte(58u8)
+            push_json_resolved_spot(mut out, rs)
+        }
+    }
+    out.push_str("}}")
     std.text.from_utf8_lossy(out.view_of())
 }
 

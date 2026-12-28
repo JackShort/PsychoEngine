@@ -1,0 +1,96 @@
+/// Collect only the media intentionally returned by preview-capable commands.
+/// Arbitrary scene data may itself contain arrays with exactly these names.
+namespace engine
+
+struct AuthorMedia {
+    thumbnails: Vec<std.json.Value>
+    previews: Vec<std.json.Value>
+    videos: Vec<str>
+    audios: Vec<str>
+    logs: Vec<str>
+    log_bytes: u64
+    truncated: bool
+}
+
+fn AuthorMedia.new() -> AuthorMedia {
+    AuthorMedia {
+        thumbnails: Vec.new<std.json.Value>()
+        previews: Vec.new<std.json.Value>()
+        videos: Vec.new<str>()
+        audios: Vec.new<str>()
+        logs: Vec.new<str>()
+        log_bytes: 0u64
+        truncated: false
+    }
+}
+
+fn AuthorMedia.collect(mut m: AuthorMedia, op: str, response: std.json.Value) {
+    match op {
+        "render.capture" | "render.sweep" | "runtime.capture" | "job.wait" |
+        "fluid.build" | "fluid.inspect" | "fluid.bake" |
+        "model.build" | "model.inspect" | "model.camera" | "model.parts" | "model.compare" |
+        "model.bake" | "scene.lint" | "terrain.inspect" |
+        "film.direct" | "film.preview" | "film.encode" => {}
+        _ => return
+    }
+    if op == "job.wait" {
+        if response.get_view("result") is .Some(inner) { m.collect_fields(inner) }
+    } else { m.collect_fields(response) }
+}
+
+priv fn AuthorMedia.collect_fields(mut m: AuthorMedia, data: std.json.Value) {
+    if data.get_view("thumbnails") is .Some(.List { items }) {
+        for i in 0u64..items.len() { m.thumbnails.push(items[i].clone()) }
+    }
+    if data.get_view("previews") is .Some(.List { items }) {
+        for i in 0u64..items.len() { m.previews.push(items[i].clone()) }
+    }
+    if j_opt_str(data, "videoPath") is .Some(path) { m.videos.push(move path) }
+    if j_opt_str(data, "audioPath") is .Some(path) { m.audios.push(move path) }
+}
+
+fn AuthorMedia.log_program(mut m: AuthorMedia, plan: std.json.Value) {
+    if plan.get_view("logs") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i] is .Str { value } {
+                if m.log_bytes + value.len() > 65536u64 || m.logs.len() == 1024u64 {
+                    m.truncated = true
+                    break
+                }
+                m.logs.push(value.clone())
+                m.log_bytes += value.len()
+            }
+        }
+    }
+}
+
+priv fn append_media_items(mut jb: JsonOut, items: [std.json.Value]) {
+    jb.push_byte(91u8)
+    for i in 0u64..items.len() {
+        if i != 0u64 { jb.push_byte(44u8) }
+        jb.push_raw(items[i].encode())
+    }
+    jb.push_byte(93u8)
+}
+
+fn AuthorMedia.append(m: AuthorMedia, mut jb: JsonOut) {
+    jb.push_raw(",\"thumbnails\":")
+    append_media_items(mut jb, m.thumbnails.view_of())
+    jb.push_raw(",\"previews\":")
+    append_media_items(mut jb, m.previews.view_of())
+    jb.push_raw(",\"videos\":")
+    jb.push_str_list(m.videos.view_of())
+    jb.push_raw(",\"audios\":")
+    jb.push_str_list(m.audios.view_of())
+    jb.push_raw(",\"logs\":")
+    jb.push_str_list(m.logs.view_of())
+    jb.push_raw(",\"truncated\":")
+    jb.push_bool(m.truncated)
+}
+
+fn check_author_timeout(started: u64, now: u64, budget: AuthorBudget) -> Result<(), EngineFault> {
+    if std.u64.saturating_sub(now, started) >= budget.timeout_ms {
+        return .Err(EngineFault.new("script_timeout", "host work budget exhausted (timeoutMs=${budget.timeout_ms})"))
+    }
+    .Ok(())
+}

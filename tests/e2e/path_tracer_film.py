@@ -163,7 +163,7 @@ def main():
         # is what one ray through the middle of each pixel meets.
         asked = ["emission", "direct", "indirect", "depth", "normals", "geomNormals", "position", "uv", "albedo", "roughness", "metallic", "ids",
                  "materialId", "motion"]
-        plan = film.plan([frame], passes=asked, outputs=["exr"], samples=64, bounces=3)
+        plan = film.plan([0, frame], passes=asked, outputs=["exr"], samples=64, bounces=3)
         report = film.render(plan)
         kept = film.folder / plan
         whole = read_exr(kept / f"exr/{frame:06}.exr")
@@ -181,6 +181,13 @@ def main():
         assert max(abs(sum(up[c][i]**2 for c in "XYZ") - 1) for i in met) < .001
         assert all(data["ids"]["ID"][i] and data["materialId"]["ID"][i] for i in met)
         assert set(data["uv"]) == {"U", "V"} and set(data["roughness"]) == {"Y"} and set(data["motion"]) == {"X", "Y"}
+        # The first exposure is a cut. At frame 5, the stationary camera
+        # sees the upper end of the bar moving down and to the left.
+        first = read_exr(kept / "passes/motion/000000.exr")
+        assert set(first) == {"X", "Y"} and not any(first["X"]) and not any(first["Y"])
+        dx, dy = data["motion"]["X"], data["motion"]["Y"]
+        moving = [i for i in met if dx[i] < -1 and dy[i] > 1]
+        assert len(moving) > 1000 and min(dx) < -10 and max(dy) > 10, (len(moving), min(dx), max(dy))
         for wrong, trace in (["specular"], dict(samples=8)), (["position"], None):
             try:
                 film.plan([frame], passes=wrong, **(trace or {}), untraced=trace is None)

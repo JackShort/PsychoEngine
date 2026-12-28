@@ -1,0 +1,172 @@
+/// Portable EXT_meshopt_compression payloads. The format and predictors match
+/// meshoptimizer v0.22 in ffi/codecs/vendor/meshoptimizer (see its MIT license).
+/// These operate on plain little-endian bytes, so the authoring plugin remains
+/// independent of the host ABI.
+namespace pe_modeler
+
+/// Each group stores sixteen zig-zag deltas. All-ones in a bit field escapes
+/// to the next full byte after the fixed-width section.
+priv fn glb_delta_group(mut out: Vec<u8>, deltas: [u8;16]) -> u8 {
+    let any = false
+    let tiny = 4u64
+    let half = 8u64
+    for d in deltas {
+        if d != 0u8 { any = true }
+        if d >= 3u8 { tiny += 1 }
+        if d >= 15u8 { half += 1 }
+    }
+    if !any {return 0u8}
+    if tiny >= 16 && half >= 16 {
+        for d in deltas { out.push(d) }
+        return 3u8
+    }
+    let bits = if tiny <= half { 2u32 } else { 4u32 }
+    let per = 8u64 / bits.to_u64()
+    let marker = ((1u32 << bits) - 1u32).to_u8()
+    for k in 0..16u64/per {
+        let byte = 0u32
+        for lane in 0..per {
+            let d = deltas[k*per+lane]
+            byte = (byte << bits) | std.num.min(d,marker).to_u32()
+        }
+        out.push(byte.to_u8())
+    }
+    for d in deltas {if d >= marker {out.push(d)}}
+    if bits == 2u32 {1u8} else {2u8}
+}
+
+/// Byte planes, not float differences, so every bit survives decoding.
+priv fn glb_encode_vertices(src:[u8],stride:u64)->Vec<u8> {
+    if stride == 0 || stride > 256 || stride%4 != 0 || src.is_empty() || src.len()%stride != 0 {return []}
+    let limit = std.num.min(256u64,(8192u64/stride/16u64)*16u64)
+    let out = Vec.with_capacity<u8>(src.len()/2+33)
+    out.push(0xa0u8)
+    let total = src.len()/stride
+    let first = 0u64
+    while first < total {
+        let n = std.num.min(limit,total-first)
+        let groups = (n+15)/16
+        for column in 0..stride {
+            let header = out.len()
+            for _ in 0..(groups+3)/4 {out.push(0u8)}
+            let prev = if first > 0 {src[(first-1)*stride+column]} else {src[column]}
+            for g in 0..groups {
+                let deltas = [0u8;16]
+                for k in 0..std.num.min(n-g*16,16u64) {
+                    let raw = src[(first+g*16+k)*stride+column]
+                    let delta = (256u32+raw.to_u32()-prev.to_u32()) & 255u32
+                    deltas[k] = (if delta < 128u32 {delta*2u32} else {511u32-delta*2u32}).to_u8()
+                    prev = raw
+                }
+                let kind = glb_delta_group(mut out,deltas)
+                let position = header+g/4
+                out[position] = (out[position].to_u32() | (kind.to_u32()<<((g%4)*2).to_u32())).to_u8()
+            }
+        }
+        first += n
+    }
+    if stride < 32 {for _ in stride..32 {out.push(0u8)}}
+    for c in 0..stride {out.push(src[c])}
+    out
+}
+
+/// EXT mode INDICES uses two delta predictors, including for 16-bit indices.
+priv fn glb_encode_indices(src:[u8],stride:u64)->Vec<u8> {
+    if (stride != 2 && stride != 4) || src.len()%stride != 0 {return []}
+    let out = Vec.with_capacity<u8>(src.len()/stride+5)
+    out.push(0xd0u8)
+    let last = [0i64;2]
+    let side = 0u64
+    for i in 0..src.len()/stride {
+        let at = i*stride
+        let index = if stride == 4 {art.read_u32_le(src,at).to_i64()} else {src[at].to_i64()+256i64*src[at+1].to_i64()}
+        let check = index-last[side]
+        if check <= -30i64 || check >= 30i64 {side = 1-side}
+        let d = index-last[side]
+        let v = (if d >= 0i64 {d*4i64} else {-d*4i64-2i64}).to_u64()+side
+        while v >= 128 {out.push((128u64 | (v&127u64)).to_u8()); v = v>>7u64}
+        out.push(v.to_u8())
+        last[side] = index
+    }
+    art.push_u32_le(mut out,0u32)
+    out
+}
+
+priv struct GlbFilter {
+    bytes:Vec<u8>
+    decoded:Vec<u8>
+    stride:u64
+    kind:u32
+    filter:str = "NONE"
+    moved:f32 = 0.0f32
+}
+
+priv fn glb_plain(src:[u8],stride:u64,kind:u32)->GlbFilter {
+    GlbFilter {bytes:[b for b in src],decoded:[],stride,kind}
+}
+
+/// Share an exponent along each component. Accept a precision only after
+/// checking the error of every decoded value, including negative numbers.
+priv fn glb_exponents(src:[u8],stride:u64,limit:f32)->GlbFilter {
+    let width = stride/4
+    let x = [art.read_f32_le(src,i*4) for i in 0..src.len()/4]
+    let powers = [-100i32 for _ in 0..width]
+    for i in 0..x.len() {
+        let e = ((x[i].to_bits()>>23u32)&255u32).to_i32()-126i32
+        powers[i%width] = std.num.max(powers[i%width],e)
+    }
+    for bits in 8i32..25i32 {
+        let largest = 0.0f32
+        let ok = true
+        let step = Vec.new<f32>()
+        for p in powers {
+            let e = p-bits+1i32
+            if e < -126i32 || e > 126i32 {ok=false; break}
+            step.push(std.f32.from_bits((e+127i32).to_u32()<<23u32))
+        }
+        if !ok {continue}
+        for i in 0..x.len() {
+            let s = step[i%width]
+            let m = std.f32.round(x[i]/s)
+            largest = pe_math.f32_max(largest,std.f32.abs(x[i]-m*s))
+            if largest > limit || m > 8388607.0f32 || m < -8388608.0f32 {ok=false;break}
+        }
+        if !ok {continue}
+        let packed = Vec.with_capacity<u8>(src.len())
+        let decoded = Vec.with_capacity<u8>(src.len())
+        for i in 0..x.len() {
+            let s = step[i%width]
+            let m = std.f32.round(x[i]/s)
+            let mantissa = (m.to_i32()+16777216i32).to_u32() & 0x00ff_ffffu32
+            let exponent = (powers[i%width]-bits+257i32).to_u32() & 255u32
+            art.push_u32_le(mut packed,mantissa | (exponent<<24u32))
+            art.push_f32_le(mut decoded,m*s)
+        }
+        return GlbFilter {bytes:move packed,decoded:move decoded,stride,kind:5126u32,filter:"EXPONENTIAL",moved:largest}
+    }
+    glb_plain(src,stride,5126u32)
+}
+
+priv fn glb_signed16(mut out:Vec<u8>,x:f32) {
+    let value = std.f32.round(x).to_i32()
+    art.push_u16_le(mut out,((65536i32+value).to_u32()&65535u32).to_u16())
+}
+
+priv fn glb_directions(src:[u8],stride:u64)->GlbFilter {
+    let packed = Vec.with_capacity<u8>(src.len()/stride*8)
+    let decoded = Vec.with_capacity<u8>(src.len()/stride*8)
+    let sign = |x:f32|->f32{if x<0.0f32 {-1.0f32} else {1.0f32}}
+    for i in 0..src.len()/stride {
+        let at = i*stride
+        let x = art.read_f32_le(src,at)
+        let y = art.read_f32_le(src,at+4)
+        let z = art.read_f32_le(src,at+8)
+        let w = if stride==16 { art.read_f32_le(src,at+12) } else { 0.0f32 }
+        let inv = 1.0f32/pe_math.f32_max(1.0e-12f32,std.f32.abs(x)+std.f32.abs(y)+std.f32.abs(z))
+        let u = if z < 0.0f32 {(1.0f32-std.f32.abs(y*inv))*sign(x)} else {x*inv}
+        let v = if z < 0.0f32 {(1.0f32-std.f32.abs(x*inv))*sign(y)} else {y*inv}
+        for a in [511.0f32*u,511.0f32*v,511.0f32,w*32767.0f32] {glb_signed16(mut packed,a)}
+        for a in [x,y,z,w] {glb_signed16(mut decoded,pe_math.f32_clamp(a,-1.0f32,1.0f32)*32767.0f32)}
+    }
+    GlbFilter{bytes:move packed,decoded:move decoded,stride:8,kind:5122u32,filter:"OCTAHEDRAL"}
+}

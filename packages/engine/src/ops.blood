@@ -43,7 +43,7 @@ priv fn parse_signature_fields(sig: str) -> Vec<OpFieldSpec> {
     out
 }
 
-priv fn mk_op(name: str, sig: str, ex: str) -> OpSpec {
+fn mk_op(name: str, sig: str, ex: str) -> OpSpec {
     OpSpec { name: name.clone(), fields: parse_signature_fields(sig), example_json: ex.clone() }
 }
 
@@ -70,23 +70,23 @@ pub fn builtin_patch_ops() -> Vec<OpSpec> {
     out.push(mk_op("prefab.detach", "entity", "{\"op\":\"prefab.detach\",\"entity\":\"post-1\"}"))
     out.push(mk_op("scatter", "recipe prefab? kind? tint? bounds?:[minX,minZ,maxX,maxZ] seed?:integer count?:integer scale?:[smallest,largest] tags?:array clearRoads?:boolean restoreRemoved?:boolean", "{\"op\":\"scatter\",\"recipe\":\"posts\",\"prefab\":\"post\",\"bounds\":[-20,-20,20,20],\"count\":12,\"seed\":7}"))
     out.push(mk_op("asset.remove", "id", "{\"op\":\"asset.remove\",\"id\":\"crate\"}"))
-    out.push(mk_op("material.set", "id material:object", "{\"op\":\"material.set\",\"id\":\"brass\",\"material\":{\"color\":\"#c9a24b\",\"roughness\":0.3,\"metallic\":1.0}}"))
-    out.push(mk_op("material.instance", "id instance:object", "{\"op\":\"material.instance\",\"id\":\"brass_worn\",\"instance\":{\"parent\":\"brass\",\"roughness\":0.55}}"))
+    out.push(mk_op("material.set", "id material:object", "{\"op\":\"material.set\",\"id\":\"brass\",\"material\":{\"color\":\"#c9a24b\",\"roughness\":0.3,\"metallic\":1.0,\"params\":{\"wear\":{\"kind\":\"scalar\",\"default\":0.2,\"max\":1.0}}}}"))
+    out.push(mk_op("material.instance", "id instance:object", "{\"op\":\"material.instance\",\"id\":\"brass_worn\",\"instance\":{\"parent\":\"brass\",\"params\":{\"wear\":0.55}}}"))
     out.push(mk_op("material.function", "id function:object", "{\"op\":\"material.function\",\"id\":\"stripes\",\"function\":{\"params\":[{\"name\":\"at\",\"type\":\"vec2f\"}],\"returns\":\"f32\",\"body\":\"return fract(at.x * 4.0);\"}}"))
-    out.push(mk_op("material.remove", "id kind?", "{\"op\":\"material.remove\",\"id\":\"brass\"}"))
-    out.push(mk_op("level.configure", "value:object", "{\"op\":\"level.configure\",\"value\":{\"version\":1,\"initial\":\"courtyard\",\"scenes\":{\"courtyard\":{}}}}"))
+    out.push(mk_op("material.remove", "id kind?", "{\"op\":\"material.remove\",\"id\":\"brass_worn\",\"kind\":\"instance\"}"))
+    out.push(mk_op("level.configure", "value:object", "{\"op\":\"level.configure\",\"value\":{\"version\":1,\"initial\":\"courtyard\",\"shared\":[\"camera\"],\"scenes\":{\"courtyard\":{}}}}"))
     out.push(mk_op("level.set", "id value:object", "{\"op\":\"level.set\",\"id\":\"vault\",\"value\":{\"tags\":[\"vault\"]}}"))
-    out.push(mk_op("level.remove", "id", "{\"op\":\"level.remove\",\"id\":\"courtyard\"}"))
+    out.push(mk_op("level.remove", "id", "{\"op\":\"level.remove\",\"id\":\"vault\"}"))
     out.push(mk_op("level.clear", "", "{\"op\":\"level.clear\"}"))
-    out.push(mk_op("audio.set", "id value:object", "{\"op\":\"audio.set\",\"id\":\"chime\",\"value\":{\"gain\":0.8}}"))
+    out.push(mk_op("audio.set", "id value:object", "{\"op\":\"audio.set\",\"id\":\"chime\",\"value\":{\"duration\":0.35,\"bus\":\"ui\",\"nodes\":[{\"id\":\"tone\",\"type\":\"oscillator\",\"hz\":660}]}}"))
     out.push(mk_op("audio.remove", "id", "{\"op\":\"audio.remove\",\"id\":\"chime\"}"))
     out.push(mk_op("animation.set", "id value:object", "{\"op\":\"animation.set\",\"id\":\"door\",\"value\":{\"entry\":\"shut\",\"states\":{\"shut\":{\"clip\":\"shut\"}}}}"))
-    out.push(mk_op("animation.remove", "id", "{\"op\":\"animation.remove\",\"id\":\"door_open\"}"))
+    out.push(mk_op("animation.remove", "id", "{\"op\":\"animation.remove\",\"id\":\"door\"}"))
     out.push(mk_op("terrain.configure", "value:object", "{\"op\":\"terrain.configure\",\"value\":{\"form\":\"flat\"}}"))
     out.push(mk_op("grading.set", "grading:object", "{\"op\":\"grading.set\",\"grading\":{\"exposure\":1.1,\"contrast\":1.05,\"saturation\":1.0}}"))
     out.push(mk_op("kit.apply", "manifest:object digest? dependencies?:array", "{\"op\":\"kit.apply\",\"manifest\":{\"id\":\"doors\",\"version\":\"1.0.0\",\"engineApi\":1,\"targets\":[\"headless\",\"web\"],\"license\":\"Made for this game\"}}"))
     out.push(mk_op("kit.remove", "id", "{\"op\":\"kit.remove\",\"id\":\"doors\"}"))
-    out.push(mk_op("ui.set", "ui:object", "{\"op\":\"ui.set\",\"ui\":{\"version\":1,\"css\":\".hud { color: #ffffff; }\"}}"))
+    out.push(mk_op("ui.set", "source?:object ui?:object version?:integer jsx? css? style? initial?:object fonts?:object images?:object strings?:object themes?:object theme? locale? entry? hotKeys?:object presentation?:object controls?:object plane?:object", "{\"op\":\"ui.set\",\"source\":{\"version\":1,\"css\":\".hud { color: #ffffff; }\",\"jsx\":\"function view(ui) { return <screen id=\\\"hud\\\"/> }\"}}"))
     out
 }
 
@@ -112,8 +112,19 @@ pub fn find_patch_op(name: str) -> Option<OpSpec> {
     .None
 }
 
-pub fn describe_patch_ops_json() -> str {
+pub fn describe_patch_ops_json() -> str { format_patch_ops(builtin_patch_ops()) }
+
+fn linked_patch_ops(host: EnginePluginHost) -> Vec<OpSpec> {
     let ops = builtin_patch_ops()
+    for op in move plugin_patch_ops() {
+        if host.commands.contains(op.name) { ops.push(move op) }
+    }
+    move ops
+}
+
+fn linked_patch_ops_json(host: EnginePluginHost) -> str { format_patch_ops(linked_patch_ops(host)) }
+
+priv fn format_patch_ops(ops: [OpSpec]) -> str {
     let jb = JsonOut.with_capacity(2048u64)
     jb.push_byte(91u8)
     for i in 0u64..ops.len() {
@@ -218,4 +229,1108 @@ pub fn validate_patch_op(op_val: std.json.Value) -> Result<(), EngineFault> {
         ))
     }
     .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Complete 194-Command Core Engine Catalog (1:1 parity with origin/main registry.rs)
+// ---------------------------------------------------------------------------
+
+priv fn ops_cmd(name: str, domain: str, grant: Option<pe_plugin.Grant>, effect: str, sig: str, summary: str, sess: bool, result: str = "") -> CommandSpec {
+    CommandSpec {
+        name: name.clone()
+        domain: domain.clone()
+        grant
+        effect: effect.clone()
+        signature: sig.clone()
+        summary: summary.clone()
+        needs_session: sess
+        result: result.clone()
+    }
+}
+
+/// The 62 core non-plugin commands from `origin/main:crates/engine/src/registry.rs` beyond `builtin_commands()`.
+pub fn extra_core_commands() -> Vec<CommandSpec> {
+    let out = Vec.with_capacity<CommandSpec>(64u64)
+    // SDK & Library
+    out.push(ops_cmd("sdk.libraries", "sdk", .Some(.Read), "read", "revision? session", "List registered Venom gameplay libraries and source digests for this revision.", true, "revision libraries:array"))
+    out.push(ops_cmd("sdk.invoke", "sdk", .Some(.Execute), "read", "revision? id method args?:array budget?:integer session", "Call one detached gameplay library method with JSON arguments in the bounded gameplay VM. Uses no world or authoring host and commits no state. See docs/libraries.md.", true, "revision digest result:any"))
+    out.push(ops_cmd("library.source", "library", .Some(.Acquire), "library", "item digest requestKey session", "Stage an eligible cached Fab source in this project's private vault. Original metadata is verified. No project edits or marketplace calls.", true, "digest staged:boolean networkBytes:integer"))
+
+    // GPU screen graph & Radiance
+    out.push(ops_cmd("gpu.validate", "gpu", .None, "read", "graph:object", "Preflight bounded WGSL, resource dependencies and static costs without a project or GPU. See guide graphics.", false, "valid:boolean stages:array scratchBytes:integer operationsPerPixel:integer timing:object warnings:array"))
+    out.push(ops_cmd("gpu.inspect", "gpu", .Some(.Read), "read", "revision? session", "Read authored material, compute and linear post passes, named image dependencies and estimated memory and cost.", true, "enabled:boolean graph:object analysis:object revision"))
+    out.push(ops_cmd("gpu.install", "gpu", .Some(.Stage), "edit", "base graph?:object clear?:boolean session dryRun?:boolean stage?:boolean message? requestKey?", "Validate all GPU stages and atomically install the graph. Pass clear to remove it. An invalid stage preserves the previous revision.", true, "revision details:object"))
+    out.push(ops_cmd("reflection.inspect", "radiance", .Some(.Read), "read", "revision? level? profile? samples?:array session", "Inspect local reflection probes. Supply up to 128 {point,direction,roughness} samples with world metres and reflected directions to predict parallax, box overlap, background weights and costs. Inspect renderer.lighting.reflections for measured scheduling.", true, "revision probes:array rows:array captureRays:number textureBytes:number"))
+    out.push(ops_cmd("sky.inspect", "radiance", .Some(.Read), "read", "revision? level? directions?:array roughness?:number profile? eye?:array seconds?:number session", "Inspect HDR sky lighting in linear RGB. Predict filtered reflection radiance and diffuse irradiance divided by pi for up to 128 directions. Procedural and constant skies accept profile (compact, standard or offline), eye [x,y,z] metres and seconds. Images report digest, yaw, mip costs and optional separate backgroundDetail. See guide lighting.", true, "revision mode rows:array unavailable:array"))
+
+    // Scene audit, authoring scripts, kits, audio, pose binding
+    out.push(ops_cmd("scene.audit", "scene", .Some(.Read), "read", "revision? run? level? checks?:array ids?:array floatTolerance?:number maxDrop?:number overlapTolerance?:number includeSensors?:boolean clearance?:array sightlines?:array reachability?:object session", "Run spatial scene audits on an authored revision or committed run: floating bodies, collider overlaps, sweep clearances, eye-height sightlines and navigation reachability. Returns structured findings and concise issue summaries.", true, "source revision tick:integer ok:boolean summary:object checks:object issues:array"))
+    out.push(ops_cmd("script.submit", "script", .Some(.Execute), "job", "source requestKey input?:any maxSteps?:integer heapMiB?:integer timeoutMs?:integer session", "Submit a bounded Venom authoring program to a worker and follow it with job.status or job.wait.", true, "id state revision"))
+    out.push(ops_cmd("kit.generate", "kit", .Some(.Execute), "read", "id generator revision? seed?:integer params?:object entities?:array session", "Run a bounded Venom kit generator. Optionally select input entity IDs. Check the returned proposal, then pass base and ops to scene.patch with a new requestKey. No project change occurs during generation.", true, "base id generator digest ops:array committed:boolean"))
+    out.push(ops_cmd("audio.inspect", "audio", .Some(.Read), "read", "revision? id? value?:object source?:boolean bake?:boolean session", "Check play.audio or an inline configuration. Inspect named graphs, cue aliases, buses, voice budget, convolution IR bindings and expected WAV/stream bytes at source rates. Bake to measure source levels.", true, "revision graphs:array files:object verdict"))
+    out.push(ops_cmd("audio.render", "audio", .Some(.Execute), "test", "revision? run? fromTick?:integer mix?:object requestKey session", "Render procedural audio to a retained 48 kHz stereo WAV. Mix accepts samples, offset, events, loops, stem, listeners and acoustics (including optional diffraction paths). Supply a run instead of explicit events for recorded graph cues. With graphMix.spatial a run also measures collider occlusion, multi-hop portal legs and optional edge diffraction.", true, "revision report:object artifact:object"))
+    out.push(ops_cmd("plugin.animation.bind", "animation", .Some(.Stage), "edit", "base asset meshId? clear?:boolean session dryRun?:boolean stage?:boolean message? requestKey?", "Pin a model's rig and animation keys for the simulation. Hit regions on bones, ragdolls that start from the animated pose and bone reads need it. Supply the meshId from models.mesh for a checked bind or clear:true to unbind.", true, "revision details:object"))
+
+    // Builds, exports, publishing
+    out.push(ops_cmd("build.verify", "build", .Some(.Execute), "read", "build session", "Check all manifest digests, required chunks and compressed delivery copies.", true, "build verified:integer"))
+    out.push(ops_cmd("export.zip", "export", .Some(.Execute), "export", "path output? requestKey session", "Put a folder made by export.native into one zip for players and read it back. path is that folder beneath dist. output is a .zip beneath dist, else it lies beside the folder with the game's name, version and platform. Equal folders give equal bytes. A zip already there is replaced once the new one is checked. Sign the program before this. See docs/native-player.md.", true, "path sha256 bytes:integer files:integer target signed:boolean warnings:array"))
+    out.push(ops_cmd("publish.plan", "export", .Some(.Read), "read", "build session", "List the files, MIME types and rollback entry. Never uploads or publishes.", true, "build files:array"))
+
+    // Routes, extended run observation/mutation, QA playtest
+    out.push(ops_cmd("route.play", "qa", .Some(.Execute), "test", "revision? build? route:any runner? seed?:integer ticks?:integer requestKey session", "Run a named test route or inline input recording with assertions in native Rust, browser Wasm or the desktop player.", true, "verdict evidence status:object"))
+    out.push(ops_cmd("run.intervene", "run", .Some(.Execute), "run", "run expectedTick:integer changes:object requestKey session", "Edit an experimental fork at a committed tick. Supports gravity, freeze, actors, components, camera, state and weather. Experimental ledgers cannot be used as player recordings.", true, "run tick:integer digest intervention:object"))
+    out.push(ops_cmd("run.interventions", "run", .Some(.Execute), "read", "run cursor? limit?:integer session", "Read the current experiment ledger, including checksums, changes and ticks.", true, "rows:array total:integer experiment:boolean"))
+    out.push(ops_cmd("run.measure", "run", .Some(.Execute), "read", "run probes:array from?:integer to?:integer every?:integer raw?:boolean start?:integer limit?:integer session", "Measure batches of entity or world fields over replay. JSON pointer fields, optional tests, reductions, extrema, matched ticks and paginated raw samples.", true, "tick:integer summary:object rows:array"))
+    out.push(ops_cmd("run.subscribe", "run", .Some(.Execute), "checkpoint", "run filter:object after?:integer fromTick?:integer expectedTick?:integer requestKey session", "Subscribe to committed events by kind, entity and fields, or a state condition over time.", true, "subscription stream:integer tick:integer"))
+    out.push(ops_cmd("run.wait", "run", .Some(.Execute), "read", "subscription after?:integer fromTick?:integer timeoutMs?:integer session", "Passive bounded wait. Returns matched, cancelled, timed_out, run_ended or stream_gap. Feed returned after or fromTick back to resume.", true, "subscription status after:integer fromTick:integer"))
+    out.push(ops_cmd("run.cancel", "run", .Some(.Execute), "checkpoint", "subscription requestKey session", "Cancel a passive observer without changing game state.", true, "id status"))
+    out.push(ops_cmd("run.until", "run", .Some(.Execute), "run", "run expectedTick:integer filter:object maxTicks?:integer requestKey session", "Explicitly advance up to a tick limit until the next matching event or the first matching committed state.", true, "run tick:integer status advanced:integer"))
+    out.push(ops_cmd("run.reload", "run", .Some(.Execute), "run", "run expectedTick:integer revision requestKey session", "Adopt presentation edits or atomically migrate compatible SDK state at a committed tick. Preserve the prior world when validation fails.", true, "run tick:integer digest"))
+    out.push(ops_cmd("run.profile", "profile", .Some(.Execute), "read", "run start?:integer limit?:integer center?:integer spike? radius?:integer owner? trace?:boolean pairs?:integer session", "Replay committed module costs, shared VM memory and a paused fault if present. Select center tick or spike (cpu.tick, cpu.physics, span.world.burst), radius 0–120, optional owner (world, batch or entity/binding). Request trace for Perfetto, even pairs 2–12 for matched observer overhead.", true, "rows:array tick:integer digest telemetry:object selection:object metrics:object tracked:object samples:array trace:object overhead:object vmMemory:object fault:object"))
+    out.push(ops_cmd("play.bindings", "play", .Some(.Execute), "read", "run id? binding? cursor? limit?:integer session", "Inspect active instances, access, timers, pending messages, query responses, prior state and proposed commands.", true, "rows:array tick:integer"))
+    out.push(ops_cmd("play.why", "play", .Some(.Execute), "read", "run id target?:any targets?:array history?:integer session", "Explain why a scripted actor stopped, collided, failed to navigate, could not see a target or made an NPC decision at the committed tick. Combines physics support, local frame, movement blockers, contacts, navigation follower status, NPC probes, facts, policy mode and decision traces.", true, "tick:integer id summary:array physics:object contacts:array blockers:array navigation:any npc:any"))
+    out.push(ops_cmd("qa.playtest", "qa", .Some(.Execute), "job", "revision? build? seeds?:any ticks?:integer stagnationWindow?:integer actionEvery?:integer exploreUi?:boolean exploreNavigation?:boolean checkAudio?:boolean workers?:integer persist?:boolean minimize?:boolean background?:boolean seat?:integer requestKey session", "Deterministic multi-seed autonomous headless playtester across 1–16 worker threads. Exercises declared controls, portable UI transitions and navigation exploration to detect soft-locks, script faults, dead UI controls and audio issues, returning a verified minimal reproducer per finding. See docs/qa.md.", true, "mode revision verdict summary:object coverage:object seeds:array findings:array persisted:array execution:object id state"))
+
+    // Preview, visual diagnostics, GI, forward & residency profiling
+    out.push(ops_cmd("render.sweep", "preview", .Some(.Execute), "capture", "requestKey revision? build? backend? series:array columns?:integer resolution?:array warmup?:integer profile? jitter?:boolean candidate?:object session", "Compare up to 256 labelled views. Each series specifies independent seed, seat, commands, optional state, samples [{tick,camera,label}]. A candidate may replace scripts (64 MiB together), state, plugin input bindings, exposure, materialParams or materialInstances on this private instance without committing or recompiling shaders. Set backend to auto (default), native or browser.", true, "build revision backend reloaded:any image:object previews:array tiles:array"))
+    out.push(ops_cmd("render.export", "preview", .Some(.Execute), "capture", "manifest path requestKey session", "Export one captured frame with previews, numeric buffers and metadata to a fresh private project .engine/captures subdirectory.", true, "path files:array"))
+    out.push(ops_cmd("render.close", "preview", .Some(.Execute), "capture", "session", "Release this session's private preview renderer.", true, "closed:boolean"))
+    out.push(ops_cmd("view.capture", "diagnostics", .Some(.Execute), "test", "build shot? camera?:object tick?:integer profile? width?:integer height?:integer warmup?:integer debug?:integer requestKey session", "Capture a labelled browser frame, with a named camera or explicit eye and target.", true, "verdict evidence"))
+    out.push(ops_cmd("view.diagnose", "diagnostics", .Some(.Execute), "test", "build? backend? revision? run? recording?:object tick?:integer shot? camera?:object profile? width?:integer height?:integer warmup?:integer entity? part? isolate?:boolean minimum?:number groundY?:number depthRange?:array delayPages?:array passes?:array overlays?:array previewStops?:object xray?:boolean navigation?:object shadowHighlight?:object requestKey session", "Read a sealed WebGPU presentation and pose. Isolate an entity, measure occlusion and ground gaps, capture IDs, depth, normals, material, lighting, wireframe, costs, bounds, colliders, joints, skeleton, navigation and shadowCasters (with per-cascade sun shadow caster attribution). Defaults to 640×360, the game camera, and backend auto (warm native worker when available, otherwise browser). Omit build on native to auto-stage directly from the revision.", true, "verdict evidence backend"))
+    out.push(ops_cmd("view.buffer", "diagnostics", .Some(.Read), "read", "artifact region?:array points?:array selection? tag?:integer samples?:boolean limit?:integer cursor? session", "Read numeric diagnostic pixels and statistics from a retained buffer. Use top-left [x,y] points or [x,y,width,height] region, optional selection covered, subject or all. Enable samples to page the region.", true, "rows:array channels:array stats:object"))
+    out.push(ops_cmd("view.records", "diagnostics", .Some(.Read), "read", "evidence table tag?:integer query? limit?:integer cursor? session", "Page a view.diagnose report. Tables include visuals, shadowCascades, shadowCasters, roster, contacts, batches, regions, clusters, pages, joints, bounds, occluders, colliders, constraints, navigation, labels, draws, submissions, coverage, materials, assets and conditions.", true, "rows:array total:integer"))
+    out.push(ops_cmd("view.sheet", "diagnostics", .Some(.Execute), "test", "tiles:array columns?:integer tileWidth?:integer requestKey session", "Arrange up to 256 retained PNGs into a private, labelled review sheet. Tiles are {artifact,label}. Use it for matched light, pose and material previews.", true, "image width:integer height:integer"))
+    out.push(ops_cmd("view.visibility", "diagnostics", .Some(.Execute), "test", "build entity shot? camera?:object tick?:integer profile? part? minimum?:number width?:integer height?:integer requestKey session", "Find objects blocking a banner or formation using paired object masks.", true, "verdict evidence visibleFraction:number"))
+    out.push(ops_cmd("view.compare", "diagnostics", .Some(.Read), "read", "left right? reference? region?:array threshold?:number session", "Compare two PNG pictures of one size, each a capture or a project-relative file: pixel error, PSNR, SSIM, exposure in stops, contrast, color cast, edge alignment and how far the picture moved, with a line that says it in words.", true, "verdict difference:object analysis:object"))
+    out.push(ops_cmd("material.measure", "diagnostics", .Some(.Read), "read", "artifact region?:array session", "Measure one picture, a capture or a project-relative PNG, or a region of it: display color, brightness in linear light, contrast, color cast, clipping and black.", true, "rgb:array light:number luma:number rmsContrast:number colorCast:object pixels:integer"))
+    out.push(ops_cmd("gi.inspect", "diagnostics", .Some(.Execute), "test", "build shot? camera?:object tick?:integer profile? requestKey session", "Inspect the radiance field, probe ages and indirect frame in a WebGPU capture.", true, "verdict evidence"))
+    out.push(ops_cmd("gi.cost", "diagnostics", .Some(.Execute), "test", "build shot? camera?:object tick?:integer profile? width?:integer height?:integer scale?:number pairs?:integer requestKey session", "Compare GI integration in matched WebGPU forward passes. Probe updates stay active. Use 16–256 even pairs, default 48, scale 0.46–1. This is a separate cost sample, not release cadence.", true, "verdict evidence"))
+    out.push(ops_cmd("gi.measure", "diagnostics", .Some(.Execute), "test", "build profile? requestKey session", "Measure offscreen illumination, blocker leak, color transfer and second bounce.", true, "verdict evidence checks:array"))
+    out.push(ops_cmd("profile.forward", "profile", .Some(.Execute), "test", "build shot? camera?:object tick?:integer profile? width?:integer height?:integer scale?:number pairs?:integer features?:array requestKey session", "Attribute forward and lighting GPU cost across dynamic shading toggles (meshTracing, softShadows, localSoftShadows, ambientOcclusion, sunDetail, lightClusters) using matched ABBA/BAAB pairs at a fixed tick, camera and scale. Reports overlap-immune whole-frame GPU deltas alongside forward pass deltas and renderer geometry/shadow counters.", true, "verdict evidence breakdown:array baseline:object counters:object"))
+    out.push(ops_cmd("geometry.residency", "profile", .Some(.Execute), "test", "build profile? width?:integer height?:integer entity? shot? camera?:object requestKey session", "Sweep a static entity through missing, partial and resident pages. Test protected ID coverage, GPU cut consistency, depth rejection, GI proxies and memory. Omit entity for the Four Banners valley route.", true, "verdict evidence"))
+    out.push(ops_cmd("profile.measure", "profile", .Some(.Execute), "test", "build profile? seconds?:integer warm?:boolean width?:integer height?:integer scale?:number frameLimit?:integer start? actions?:array requestKey session", "Measure WebGPU release cadence, passes and loading without image readback. Omit frameLimit for automatic pacing or use 30, 40, 60, 90 or 120 on a portable UI build. Omit scale for adaptive resolution, or lock the 3D scene at 0.46 to 1. Set a start node and ordered actions with fractional at in 0..1 and a key, down, up or node.", true, "verdict evidence pacing:object"))
+    out.push(ops_cmd("profile.compare", "profile", .Some(.Read), "read", "left right session", "Compare two performance reports with matching devices and profiles.", true, "comparable:boolean differences:object"))
+
+    // Extended live runtime commands
+    out.push(ops_cmd("runtime.selection", "live", .Some(.Read), "live", "attachment capture?:boolean annotate?:boolean requestKey? session", "Read the active live-edit selection (entity IDs, material slots, world hit points), free-fly camera, view mode, overlays, tick and revision. Optionally capture an annotated evidence frame.", true, "instance build revision tick:integer frame:integer paused:boolean viewMode viewCompiling:boolean overlays:array xray:boolean isolate:boolean camera:object selection:array hover:object artifact:object previews:array thumbnails:array"))
+    out.push(ops_cmd("runtime.edit", "live", .Some(.Execute), "live", "attachment paused?:boolean viewMode? overlays?:array xray?:boolean isolate?:boolean camera?:object select?:array append?:boolean clearSelection?:boolean frameSelection?:boolean pick?:object historyOpen?:boolean shadowHighlight?:object freezeShadows?:boolean resampleShadows?:boolean requestKey? session", "Control live-edit pause, free-fly camera, diagnostic buffer viewMode, overlays (including shadowCasters), shadowHighlight/freezeShadows, xray, isolate, entity-ID selection (select/append), Activity Feed drawer toggle, framing and GPU picking on an editable control attachment.", true, "instance build revision paused:boolean tick:integer viewMode viewCompiling:boolean overlays:array xray:boolean isolate:boolean historyOpen:boolean freezeShadows:boolean shadowHighlight:object camera:object selection:array"))
+    out.push(ops_cmd("runtime.graphics", "live", .Some(.Read), "live", "attachment quality? outputResolution? resolution?:any antiAliasing? frameLimit?:any output? shadowCacheMiB?:any vsync? shadows? ambientOcclusion? reflections? geometry? surfaceDetail? postProcess? bloom?:any motionBlur?:any depthOfField?:any outerSunCascade?:any distantCasterLod?:any extendedLightGrid?:any tsrSharpening?:any keepOverrides?:boolean reset?:boolean resetAll?:boolean persist?:boolean requestKey? session", "Read or change live graphics and display settings on a running development game (tier, resolution, render scale, anti-aliasing, frame limit, HDR, shadow cache, shadows, ambient occlusion, reflections, geometry LOD, surface detail, post-processing). Reading works on any attachment; changing settings requires a control attachment and stays session-scoped unless persist is true.", true, "instance build display:object graphics:object graphicsOptions:object shading:object upscaling:object applied:array reconnected:boolean audit:integer"))
+    out.push(ops_cmd("runtime.capture", "live", .Some(.Read), "live", "attachment parts?:array hdrPoints?:array entity? component? start?:integer limit?:integer frames?:integer durationMs?:integer duration?:number fps?:integer audio?:boolean buses?:array format? pathTrace?:any requestKey session", "Retain the actual WebGPU output and same-frame observations as private evidence. Supply frames (2..300), durationMs (100..10000) or duration (0.1..10s) with optional fps (1..60), audio (true to tap live Web Audio), buses and format (webm or mp4) to capture a synchronized live video+audio clip. Optional hdrPoints are normalized [u,v] pairs, up to 128.", true, "instance build artifact:object stamp:object presentation:object video:object videoPath audioArtifact:object audioPath hasAudio:boolean format encoding:object"))
+    out.push(ops_cmd("runtime.audio", "live", .Some(.Read), "read", "attachment listener? session", "Inspect the running game sound clock, camera listener, active voices, buses and temporary cue binding. No device or microphone access.", true, "instance build revision available:boolean listener:object"))
+    out.push(ops_cmd("runtime.audioCapture", "live", .Some(.Execute), "live", "attachment listener? buses?:array range?:array frames?:integer leadSamples?:integer events?:array requestKey session", "Tap the live game mix after the limiter or selected buses at their output. Capture [start,end) in context samples or the next frames. Optional ordered events use sample offsets. Requires control.", true, "instance build revision available:boolean artifact:object floatArtifact:object visual:object analysis:object"))
+    out.push(ops_cmd("runtime.audition", "live", .Some(.Execute), "live", "attachment action cue? events?:array revision? asset? graph? sampleBindings?:object sha256? preview? requestKey session", "Play an installed cue or events, preview a project WAV or graph (optional sampleBindings map from file ID to {asset,sha256}), or restore by preview ID. Control only. No content edits.", true, "instance build revision available:boolean"))
+    out.push(ops_cmd("runtime.ui", "live", .Some(.Read), "read", "attachment hidden?:boolean details?:boolean start?:integer limit?:integer item?:object session", "Inspect active screens, stable IDs, focus, layout, hit testing, style, text and contrast. Supply item:{list,key} to locate a virtual row without scrolling.", true, "instance build ui:object status:object"))
+    out.push(ops_cmd("runtime.feel", "live", .Some(.Read), "read", "attachment entity keyCode? axis? after?:integer epsilon?:number raw?:boolean start?:integer limit?:integer session", "Measure input arrival, first simulation response, velocity, acceleration, braking, animation and audio, camera lag, visible frames and occlusion. First subscribe to an entity with motion and coverage true.", true, "instance build tick:integer frame:integer input:object simulation:object coverage:object transitions:array"))
+    out.push(ops_cmd("runtime.window", "live", .Some(.Read), "read", "attachment after?:integer through?:integer center?:integer radius?:integer spike? start?:integer limit?:integer raw?:boolean session", "Summarize bounded CPU, GPU, loading and script history. Subscribe with profile true for nested tick spans, named markers and GPU pass offsets. Spike selects the maximum metric such as span.world.burst.", true, "instance build window:object metrics:object measured:object"))
+    out.push(ops_cmd("runtime.trace", "live", .Some(.Read), "live", "attachment after?:integer through?:integer center?:integer radius?:integer spike? requestKey session", "Retain the same live sample window as a compressed Perfetto trace. GPU clock alignment is relative.", true, "instance build artifact:object window:object"))
+    out.push(ops_cmd("runtime.subscribe", "live", .Some(.Read), "live", "attachment entities?:array motion?:boolean coverage?:boolean profile?:boolean requestKey session", "Follow frame, event and input streams. Up to 16 entity watches per instance.", true, "instance build watching:array status:object profile:boolean"))
+    out.push(ops_cmd("runtime.poll", "live", .Some(.Read), "read", "attachment after?:integer mode? kind? entity? interval?:integer limit?:integer timeoutMs?:integer session", "Resume frames, events or inputs after a cursor. Detect gaps and deadlines without advancing the simulation.", true, "instance build state mode next:integer rows:array gap:boolean"))
+    out.push(ops_cmd("runtime.input", "live", .Some(.Execute), "live", "attachment actions:array requestKey session", "Send press, tab, pointer, click, wheel or reveal (node and key) to a control attachment. Direct focus, activation, test screens, preview and gamepad simulation are labelled separately.", true, "instance build receipts:array"))
+    out
+}
+
+/// Complete catalog of all 194 core engine commands (132 in `builtin_commands()` + 62 in `extra_core_commands()`).
+pub fn all_core_commands() -> Vec<CommandSpec> {
+    let base = builtin_commands()
+    let extra = extra_core_commands()
+    let out = Vec.with_capacity<CommandSpec>(base.len() + extra.len())
+    for i in 0u64..base.len() { out.push(base[i].clone_spec()) }
+    for i in 0u64..extra.len() { out.push(extra[i].clone_spec()) }
+    out
+}
+
+pub fn find_core_command(name: str) -> Option<CommandSpec> {
+    let all = all_core_commands()
+    for i in 0u64..all.len() {
+        if all[i].name == name { return .Some(all[i].clone_spec()) }
+    }
+    .None
+}
+
+pub fn core_schema_digest() -> str { registry_schema_digest() }
+
+// ---------------------------------------------------------------------------
+// Core Guides, Search, Describe, Recipes & SDK Declarations (`topics.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn guide_sections(host: EnginePluginHost) -> Vec<str> {
+    let topics = Vec.with_capacity<str>(CORE_GUIDE_SECTIONS.len() + 3u64)
+    for topic in CORE_GUIDE_SECTIONS { topics.push(topic.clone()) }
+    if host.commands.contains("fluid.build") { topics.push("fluid") }
+    if host.commands.contains("scene.bake") { topics.push("baked light") }
+    if host.commands.contains("model.build") { topics.push("model") }
+    move topics
+}
+
+pub fn guide_core_topic_json(topic: str) -> Result<str, EngineFault> {
+    guide_for_host(EnginePluginHost.new(), topic)
+}
+
+fn guide_body(host: EnginePluginHost, name: str, topics: [str]) -> Option<str> {
+    for reader in host.guides {
+        let read = reader.read
+        if read(name) is .Some(text) { return .Some(text.clone()) }
+    }
+    let eligible = name == "outerengine" || name == "packages"
+    for listed in topics { if name == listed { eligible = true; break } }
+    if eligible { ops_guide_body(name) } else { .None }
+}
+
+pub fn guide_for_host(host: EnginePluginHost, topic: str) -> Result<str, EngineFault> {
+    let name = if topic.is_empty() { "start" } else { topic.clone() }
+    let topics = guide_sections(host)
+    if guide_body(host, name, topics.view_of()) is .Some(text) {
+        let jb = JsonOut.with_capacity(text.len() + 640u64)
+        jb.push_raw("{\"topic\":")
+        jb.push_str(name)
+        jb.push_raw(",\"guide\":")
+        jb.push_str(text)
+        jb.push_raw(",\"sections\":")
+        jb.push_str_list(topics.view_of())
+        jb.push_raw(",\"schema\":")
+        jb.push_str(host.catalog_digest())
+        jb.push_raw(",\"operations\":")
+        jb.push_u64(all_core_commands().len() + host.commands.len())
+        jb.push_byte(125u8)
+        return .Ok(jb.into_str())
+    }
+    if find_core_command(name) is .Some(_) || host.commands.contains(name) {
+        return describe_core_topic_json(host, name)
+    }
+    .Err(EngineFault.new("unknown_topic", "unknown guide topic '${name}'"))
+}
+
+const OPS_HOOKS: [(str, str, str); 17] = [
+    ("hook.onSpawn", "onSpawn(c: BehaviorContext): void", "Initialize the binding at first dispatch before onStart."),
+    ("hook.onStart", "onStart(c: BehaviorContext): void", "Start once after initialization."),
+    ("hook.onEnable", "onEnable(c: BehaviorContext): void", "Run when a binding becomes active."),
+    ("hook.onDisable", "onDisable(c: BehaviorContext): void", "Run when deactivated, including before destruction of an active binding."),
+    ("hook.onDestroy", "onDestroy(c: BehaviorContext): void", "Finalize before a pooled slot is retired."),
+    ("hook.onTick", "onTick(c: BehaviorContext): void", "Run a scheduled update at the behavior's tick interval."),
+    ("hook.onBatch", "onBatch(frame: BatchFrame, due: BehaviorContext[]): void", "Process stable ordered rows scheduled for this tick. Requires batch mode in the behavior definition."),
+    ("hook.onMessage", "onMessage(c: BehaviorContext, message: Message): void", "Process a targeted or broadcast event from the previous commit."),
+    ("hook.onTimer", "onTimer(c: BehaviorContext, timer: TimerEvent): void", "Receive a scheduled timer before the next update."),
+    ("hook.onContact", "onContact(c: BehaviorContext, event: Contact): void", "Receive committed physical or sensor overlaps. Check begin, stay and end before updating state."),
+    ("hook.onTrigger", "onTrigger(c: BehaviorContext, event: Contact): void", "Receive committed physical or sensor overlaps. Check begin, stay and end before updating state."),
+    ("hook.onReload", "onReload(c: BehaviorContext): void", "Reconcile persistent state after a compatible module change."),
+    ("hook.onMarker", "onMarker(c: BehaviorContext, marker: string): void", "Respond to a crossed animation marker by name."),
+    ("hook.onSequence", "onSequence(c: BehaviorContext, event: SequenceEvent): void", "Hear of the start, markers, skip, stop and end of a sequence, also outside the behavior's tick interval."),
+    ("hook.migrate", "migrate(oldState: Data, fromVersion: number, version: number): Data", "Return schema-compatible state during reload. A failed migration leaves the original run intact."),
+    ("hook.onDecide", "onDecide(c: BehaviorContext): void", "Update the behavior on its scheduled decision tick."),
+    ("hook.onDecideBatch", "onDecideBatch(frame: BatchFrame, due: BehaviorContext[]): void", "Process stable ordered rows scheduled for this tick. Requires batch mode in the behavior definition."),
+]
+
+const OPS_GAMEPLAY_SYMBOLS: [(str, str, str); 50] = [
+    ("gameplay.span", "span<T>(name: string, work: () => T): T", "Measure a synchronous workload on the host. Returns the workload result. Names up to 48 characters. Spans nest to depth 12."),
+    ("gameplay.gauge", "gauge(name: string, value: number, unit?: string): void", "Sample a numeric value on an instrumented invocation, with a stable unit. No observation is returned to gameplay."),
+    ("gameplay.counter", "counter(name: string, delta?: number, unit?: string): void", "Report a counter delta. Defaults to one count. The harness accumulates deltas for the selected range."),
+    ("gameplay.track", "track(name: string, value: string|number|boolean, unit?: string): void", "Track a value or label of at most 96 bytes. Diagnostics are outside the save."),
+    ("gameplay.valid", "valid(ref: Target): boolean", "Test whether an ID or generation-checked reference still resolves. Check after destruction or pooling."),
+    ("gameplay.ref", "ref(target: Target): Handle", "Resolve a live entity to an ID, world and generation. Stale references are rejected."),
+    ("gameplay.draw", "draw(stream?: string): number", "Next deterministic per-binding random value in [0,1). The default stream is main. The cursor survives save and rewind."),
+    ("gameplay.read", "read<K extends string = string>(target: Target, component?: K): ComponentValue<K>", "Read a component or actor from the committed input view. A missing or unreadable component gives null."),
+    ("gameplay.readMany", "readMany<K extends string = string>(targets: Target[], component?: K): ComponentValue<K>[]", "Read the same field on a batch of live targets in the supplied order."),
+    ("gameplay.query", "query(filter?: Selection): SelectionResult", "Select by component, tag, layer, bounds or distance in metres. Aggregate up to eight numeric paths before limiting the rows."),
+    ("gameplay.write", "write(target: Target, key: string, value: unknown): void", "Validate a write to a built-in field group or an existing typed component at commit. A second writer for the same field fails the tick."),
+    ("gameplay.add", "add(target: Target, key: string, value: unknown): void", "Attach a custom component. Declare a schema and write permission. Fails if already present."),
+    ("gameplay.remove", "remove(target: Target, key: string): void", "Remove an existing custom component. Built-in components remain fixed."),
+    ("gameplay.change", "change(target: Target, patch: ActorChange): void", "Set transform, visibility, animation, billboard (face the camera), sortOffset (metres for the order of see-through things), runtime material overrides, light, emitter, body motion or a flight along a known way."),
+    ("gameplay.spawn", "spawn(pool: string, pose?: ActorChange, components?: Data): Handle", "Allocate a prepared prefab slot. Returns a handle for messaging this tick. Live reads start next tick."),
+    ("gameplay.destroy", "destroy(target?: Target): void", "Retire a controlled pool instance at commit. The default target is this behavior's owner. Old handles become stale."),
+    ("gameplay.enable", "enable(target: Target, binding: string, enabled?: boolean): void", "Enable or disable a binding. The value defaults to true. Activation hooks run at dispatch."),
+    ("gameplay.schedule", "schedule(key: string, delayTicks: number, data?: unknown, intervalTicks?: number): void", "Start or replace an owner-scoped timer. Delay 0-36,000 ticks at 60 Hz. Zero schedules the next tick. Interval defaults to zero for one shot."),
+    ("gameplay.cancel", "cancel(key: string): void", "Cancel this owner's timer. A cancellation records whether a timer existed."),
+    ("gameplay.send", "send(target: Target, name: string, data?: unknown, binding?: string): void", "Send a schema-checked event to a binding or world for the next dispatch."),
+    ("gameplay.emit", "emit(name: string, data?: unknown): void", "Broadcast an SDK message to declared subscribers. Data defaults to null."),
+    ("gameplay.scene", "scene<Q extends SceneQuery | readonly [SceneQuery, ...SceneQuery[]] | readonly SceneQuery[]>(query: Q): SceneReply<Q>", "Read the committed physics, animated hit-region, bone, navigation and scored-spot view immediately."),
+    ("gameplay.plugin", "plugin(id: string): NativePlugin", "Call a compiled plugin that the project enables with its configure command."),
+    ("gameplay.request", "request(key: string, query: Data): void", "Enqueue a physics, terrain, path, reachability, sight, route or scored spots request. Points are metres."),
+    ("gameplay.event", "event(kind: string, detail?: unknown): void", "Append a game.* telemetry event. Limit 64 events per step and 1 KiB per payload."),
+    ("gameplay.sound", "sound(cue: string, options?: Data): void", "Schedule an audible cue. Limit 32 sounds per tick, 512 bytes each. This is separate from NPC hearing."),
+    ("gameplay.soundClock", "soundClock(): { tick:number, sample:number, samplesPerTick:number, rate:number }", "Return the simulation mix clock at the start of this tick."),
+    ("gameplay.soundValue", "soundValue(name:string): number | null", "Read a declared, smoothed global audio parameter at tick start."),
+    ("gameplay.soundParameter", "soundParameter(name:string, value:number, offsetSamples?:number): void", "Set an audio parameter at a sample within this tick."),
+    ("gameplay.soundEvent", "soundEvent(event:string, options?:Data): void", "Trigger a declared layered event. Select variations when each layer is due."),
+    ("gameplay.stopSound", "stopSound(instance:string, offsetSamples?:number): void", "Stop a continuous graph instance at this sample offset."),
+    ("gameplay.moveSound", "moveSound(instance:string, at:[number,number,number], options?:{velocity?:[number,number,number], offsetSamples?:number}): void", "Move a playing continuous graph instance."),
+    ("gameplay.soundCursor", "soundCursor(instance: string): SoundCursor | null", "Read a named sound in original source sample frames at this tick."),
+    ("gameplay.soundControl", "soundControl(instance: string, action: 'pause'|'resume'|'stop'|'rate'|'seek', options?: Data): void", "Control a tracked WAV or graph cue previously started by c.sound(cue,{instance})."),
+    ("gameplay.joint", "joint(id: string): JointReading | null", "Read a named physics joint as committed at tick start."),
+    ("gameplay.tuneJoint", "tuneJoint(id: string, patch: JointChange): void", "Change joint-level properties or kind fields on a named joint before this tick's physics step."),
+    ("gameplay.addJoint", "addJoint(id: string, spec: JointChange): void", "Create a named runtime physics joint between two existing bodies before this tick's physics step."),
+    ("gameplay.removeJoint", "removeJoint(id: string): void", "Remove a named physics joint before this tick's physics step."),
+    ("gameplay.playSequence", "playSequence(name: string, options?: SequenceOptions): void", "Play a sequence of game.play.sequences from the next tick on."),
+    ("gameplay.skipSequence", "skipSequence(): void", "End the sequence that plays and leave what watching it to the end leaves."),
+    ("gameplay.stopSequence", "stopSequence(): void", "Stop the sequence that plays where it is."),
+    ("gameplay.sequence", "sequence(): SequenceState | null", "Read the sequence that plays at this tick."),
+    ("gameplay.finish", "finish(win: boolean, reason: string): void", "Finish once with a nonempty 1-256 byte reason and a win or loss."),
+    ("gameplay.remember", "remember(key: string, value: unknown, options?: Data): void", "Store a typed NPC fact at the current committed tick under the declared expiry policy."),
+    ("gameplay.forget", "forget(key: string): void", "Remove a remembered fact."),
+    ("gameplay.shareFact", "shareFact(key: string, to: string): void", "Share an existing fact subject to the NPC profile and permissions."),
+    ("gameplay.emitSound", "emitSound(category: string, intensity?: number, options?: Data): void", "Emit an inaudible gameplay stimulus for nearby listening agents. Intensity defaults to one."),
+    ("gameplay.decide", "decide(selected: string, options?: Data): void", "Record a behavior choice with named conditions and rejected alternatives."),
+    ("gameplay.claimSpot", "claimSpot(spot: string, options?: { priority?: number, leaseTicks?: number, preempt?: boolean }): void", "Reserve a declared or entity-owned Spot deterministically with generation-safe ownership, optional lease duration and priority tie-breaking."),
+    ("gameplay.releaseSpot", "releaseSpot(spot?: string): void", "Release one claimed spot, or omit spot to release all spots held by this actor."),
+]
+
+const OPS_ERRORS: [(str, str); 17] = [
+    ("error.validation_failed", "Inspect issues[].rule and path, then describe rule.<code>. Preview a corrected scene.patch with dryRun."),
+    ("error.unknown_argument", "Use describe with the dotted command name. Remove fields absent from its inputSchema."),
+    ("error.bad_type", "Use the JSON value type shown under expected. Objects and arrays must be passed as JSON, not double encoded."),
+    ("error.request_key_mismatch", "Reuse a requestKey only for a byte-equivalent intent after normalization. Choose a fresh key for a different intent."),
+    ("error.capability_denied", "Check session.attach and the operation's required grant. Changing toolsets cannot grant privileges."),
+    ("error.tick_conflict", "Read run.inspect, compare the current digest and tick, then rebase the action if still appropriate."),
+    ("error.fork_required", "Call run.fork with experiment true and apply changes to the new run."),
+    ("error.experimental_run", "Use run.snapshot for development experiments. Player proofs accept only ordinary recordings."),
+    ("error.conflicting_write", "Resolve the competing owners of the same actor field. Each field has one writer per commit."),
+    ("error.stale_reference", "Check a handle with valid before use. IDs can be reused with a new generation."),
+    ("error.pool_exhausted", "Prepare more slots with prefab.pool or limit concurrent spawns."),
+    ("error.migration_rejected", "Inspect the migration error and old schema. The previous state remains valid."),
+    ("error.restart_required", "Topology or runtime contracts changed. Start a fresh run from the target revision."),
+    ("error.revision_conflict", "The target branch head moved ahead of base. Read the new revision via session.attach and rebase."),
+    ("error.unknown_operation", "The named operation is not registered in this engine build."),
+    ("error.missing_plugin", "The requested operation requires a plugin that is not enabled in this build."),
+    ("error.confinement_denied", "The script referenced a forbidden host capability, OS I/O, or unsafe/FFI construct."),
+]
+
+priv fn ops_valid_fragment_for_rule(rule: str) -> Option<str> {
+    if rule == "physics.invalid" {
+        return .Some("{\"kind\":\"static\",\"sensor\":true,\"shape\":{\"type\":\"sphere\",\"radius\":1.0}}")
+    }
+    if rule == "camera.bounds" {
+        return .Some("{\"fov\":55,\"target\":[0,1,0]}")
+    }
+    if rule == "light.range" {
+        return .Some("{\"color\":\"#fff5e0\",\"radius\":8,\"lumens\":200}")
+    }
+    .None
+}
+
+/// Enriches a command's JSON Schema `inputSchema` with `origin/main` defaults, enums, and bounds
+/// matching `crates/engine/src/{registry.rs, diagnostics/guide.rs, path_trace.rs}`.
+pub fn ops_enriched_input_schema_json(c: CommandSpec) -> str {
+    apply_schema_detail(command_input_schema_json(c), published_input(c.name))
+}
+
+fn ops_command_example_json(c: CommandSpec) -> str {
+    let fields = parse_signature_fields(c.signature)
+    let ex = empty_object()
+    for i in 0u64..fields.len() {
+        let f = fields[i]
+        if !f.required { continue }
+        let val = if f.name == "session" { text_value("s_…") }
+            else if f.name == "requestKey" { text_value("light-review-01") }
+            else if f.name == "path" || f.name == "project" { text_value("/work/game") }
+            else if f.name == "id" || f.name == "entity" { text_value("hero") }
+            else if f.name == "route" { text_value("opening") }
+            else if f.name == "ops" {
+                let tmp = object_value("{\"v\":[{\"op\":\"game.set\",\"field\":\"environment.sunStrength\",\"value\":3.2}]}")
+                match take_member(mut tmp, "v") { .Some(v) => move v, .None => list_value(Vec.new<std.json.Value>()) }
+            }
+            else if f.kind == "object" { empty_object() }
+            else if f.kind == "array" { list_value(Vec.new<std.json.Value>()) }
+            else if f.kind == "integer" || f.kind == "number" { std.json.Value.from_u64(0u64) }
+            else if f.kind == "boolean" { std.json.Value.Bool { value: false } }
+            else { text_value("<${f.name}>") }
+        set_member(mut ex, f.name, move val)
+    }
+    if c.name == "view.diagnose" {
+        set_member(mut ex, "entity", text_value("pilot"))
+        set_member(mut ex, "tick", std.json.Value.from_u64(42u64))
+        set_member(mut ex, "camera", object_value("{\"eye\":[0.85,1.61,4.34],\"target\":[0,1.078,0],\"fov\":32}"))
+        set_member(mut ex, "passes", texts_value(["color", "ids", "depth", "normals", "cost", "wireframe"]))
+        set_member(mut ex, "overlays", texts_value(["bounds", "skeleton", "joints", "colliders", "navigation"]))
+    } else if c.name == "view.buffer" {
+        set_member(mut ex, "artifact", text_value("<buffers.context.sight>"))
+        let pts = object_value("{\"v\":[[320,180],[320,225]]}")
+        if take_member(mut pts, "v") is .Some(pv) { set_member(mut ex, "points", move pv) }
+    } else if c.name == "view.records" {
+        set_member(mut ex, "table", text_value("joints"))
+        set_member(mut ex, "limit", std.json.Value.from_u64(12u64))
+    } else if c.name == "view.sheet" {
+        let tiles = object_value("{\"v\":[{\"artifact\":\"<context-color>\",\"label\":\"Context\"},{\"artifact\":\"<isolated-color>\",\"label\":\"Isolated\"}]}")
+        if take_member(mut tiles, "v") is .Some(tv) { set_member(mut ex, "tiles", move tv) }
+        set_member(mut ex, "columns", std.json.Value.from_u64(2u64))
+    } else if c.name == "render.capture" {
+        set_member(mut ex, "tick", std.json.Value.from_u64(160u64))
+        let res = object_value("{\"v\":[1920,1080]}")
+        if take_member(mut res, "v") is .Some(rv) { set_member(mut ex, "resolution", move rv) }
+    } else if c.name == "render.sweep" {
+        let res = object_value("{\"v\":[512,288]}")
+        if take_member(mut res, "v") is .Some(rv) { set_member(mut ex, "resolution", move rv) }
+        let ser = object_value("{\"v\":[{\"seed\":7,\"samples\":[{\"tick\":15,\"label\":\"0.25 s\"},{\"tick\":60,\"label\":\"1 s\"}]}]}")
+        if take_member(mut ser, "v") is .Some(sv) { set_member(mut ex, "series", move sv) }
+    } else if c.name == "terrain.configure" {
+        set_member(mut ex, "value", object_value("{\"form\":\"flat\"}"))
+    } else if c.name == "prefab.define" {
+        set_member(mut ex, "prefab", text_value("post"))
+        set_member(mut ex, "components", object_value("{\"Visual\":{\"kind\":\"box\",\"color\":\"#806248\"}}"))
+    } else if c.name == "prefab.instantiate" {
+        set_member(mut ex, "prefab", text_value("post"))
+        set_member(mut ex, "id", text_value("post-1"))
+        let at_v = object_value("{\"v\":[1,0,0]}")
+        if take_member(mut at_v, "v") is .Some(av) { set_member(mut ex, "at", move av) }
+    } else if c.name == "prefab.pool" {
+        set_member(mut ex, "prefab", text_value("post"))
+        set_member(mut ex, "count", std.json.Value.from_u64(4u64))
+    }
+    if c.effect == "edit" || c.name == "workspace.import" {
+        set_member(mut ex, "dryRun", std.json.Value.Bool { value: true })
+    }
+    std.json.encode<std.json.Value>(ex)
+}
+
+pub fn describe_core_topic_json(host: EnginePluginHost, name: str) -> Result<str, EngineFault> {
+    let digest = host.catalog_digest()
+    if name == "recipe.trigger-door" {
+        return .Ok(trigger_door_description(digest))
+    }
+    for i in 0u64..OPS_HOOKS.len() {
+        let (hname, decl, summ) = OPS_HOOKS[i]
+        if hname == name {
+            let out = empty_object()
+            set_member(mut out, "name", text_value(hname))
+            set_member(mut out, "kind", text_value("hook"))
+            set_member(mut out, "declaration", text_value(decl))
+            set_member(mut out, "summary", text_value(summ))
+            set_member(mut out, "schemaDigest", text_value(digest))
+            return .Ok(std.json.encode<std.json.Value>(out))
+        }
+    }
+    for i in 0u64..OPS_GAMEPLAY_SYMBOLS.len() {
+        let (gname, decl, summ) = OPS_GAMEPLAY_SYMBOLS[i]
+        if gname == name {
+            let out = empty_object()
+            set_member(mut out, "name", text_value(gname))
+            set_member(mut out, "kind", text_value("gameplay"))
+            set_member(mut out, "declaration", text_value(decl))
+            set_member(mut out, "summary", text_value(summ))
+            set_member(mut out, "schemaDigest", text_value(digest))
+            return .Ok(std.json.encode<std.json.Value>(out))
+        }
+    }
+    for i in 0u64..OPS_ERRORS.len() {
+        let (ename, summ) = OPS_ERRORS[i]
+        if ename == name {
+            let out = empty_object()
+            set_member(mut out, "name", text_value(ename))
+            set_member(mut out, "kind", text_value("error"))
+            set_member(mut out, "summary", text_value(summ))
+            set_member(mut out, "schemaDigest", text_value(digest))
+            return .Ok(std.json.encode<std.json.Value>(out))
+        }
+    }
+    if after(name, "rule.") is .Some(rname) && knows_rule(rname) {
+        let exp = parse_json_obj(explain_rule(rname))?
+        let out = empty_object()
+        let summ = j_opt_str(exp, "explanation") ?? ""
+        set_member(mut out, "rule", text_value(rname))
+        set_member(mut out, "explanation", text_value(summ))
+        set_member(mut out, "name", text_value(name))
+        set_member(mut out, "kind", text_value("rule"))
+        set_member(mut out, "summary", text_value(summ))
+        if ops_valid_fragment_for_rule(rname) is .Some(frag) {
+            set_member(mut out, "validFragment", object_value(frag))
+        }
+        set_member(mut out, "schemaDigest", text_value(digest))
+        return .Ok(std.json.encode<std.json.Value>(out))
+    }
+    if component_topic(host, name)? is .Some(told) { return .Ok(told) }
+    if find_core_command(name) is .Some(c) {
+        return .Ok(catalog_description(host, c, digest))
+    }
+    if host.commands.get_view(name) is .Some(pdef) {
+        return .Ok(catalog_description(host, linked_command(host, pdef), digest))
+    }
+    if find_patch_op(name) is .Some(op) {
+        return .Ok("{\"op\":\"${op.name}\",\"kind\":\"patch_op\",\"example\":${op.example_json},\"schemaDigest\":\"${digest}\"}")
+    }
+    describe_topic_json(name)
+}
+
+/// Complete `origin/main` SDK TypeScript declarations (`gameplay.d.ts` + `topics.rs` + `registry.rs`).
+priv const OPS_SDK_CORE_DTS: str = r##"type Vec2 = [number,number]
+type Vec3 = [number,number,number]
+type Quat = [number,number,number,number]
+type Data = Record<string,unknown>
+interface Handle { world:string, id:string, generation:number }
+type Target = string | Handle
+/** A compiled plugin that the project enables. A query answers at once with the state of the tick before.
+ * A command answers in results[key] at the next tick. Each plugin has its own typed overload below. */
+interface NativePlugin {
+  query(method:string, args?:Data):Data
+  command(key:string, method:string, args?:Data):void
+  request(key:string, method:string, args?:Data):void
+  methods:Record<string, { (args?:Data):Data, (key:string,args?:Data):void }>
+}
+interface Selection { tag?:string, layer?:number, has?:string[], near?:Vec3, min?:Vec3, max?:Vec3, radius?:number, limit?:number, columns?:string[], aggregate?:Record<string,(string|number)[]> }
+interface Aggregate { samples:number, missing:number, sum:number|null, min:number|null, max:number|null, mean:number|null }
+interface SelectionResult { count:number, truncated:boolean, aggregate?:Record<string,Aggregate>, rows:({id:string,ref:Handle,distance:number}&Data)[] }
+interface SceneFilter { layer?:number, mask?:number, ignore?:Target, sensors?:boolean, terrain?:boolean, hitRegions?:boolean, limit?:number, subtick?:number }
+interface SceneConvex {type:"convex",vertices:Vec3[],triangles:[number,number,number][]}
+interface SceneRevolved {type:"cylinder"|"cone", radius:number, halfHeight:number, center?:Vec3, axis?:Vec3}
+type SceneShape = {type:"sphere", radius:number} | {type:"box", halfExtents:Vec3} | {type:"capsule", radius:number, halfHeight:number} | SceneRevolved | SceneConvex | {type:"compound", parts:(SceneConvex|SceneRevolved)[]}
+interface SceneHit { id:string, sensor:boolean, point:Vec3, normal:Vec3, distance:number, fraction:number, penetration:number, surface?:string, triangle?:number, part?:number, section?:number, uv?:Vec2, region?:string, bone?:string }
+type HitRegionShape = {type:"sphere", radius:number} | {type:"box", halfExtents:Vec3} | {type:"capsule", radius:number, halfHeight:number} | {type:"cylinder", radius:number, halfHeight:number, center?:Vec3, axis?:Vec3}
+interface BoneTransform { translation:Vec3, rotation:Quat, matrix:number[], visible:boolean, socket:boolean }
+interface PosedHitRegion { name:string, bone:string, surface?:string, layer:number, translation:Vec3, rotation:Quat, shape:HitRegionShape }
+interface TerrainSample { height:number, normal:Vec3, road:number, ground:boolean, hole?:boolean, layers?:{[id:string]:number} }
+interface WaterSample { id:string, kind:"ocean"|"lake"|"river"|"waterfall", height:number, normal:Vec3, velocity:Vec3, edge:number, depth:number, waterDepth:number|null, submerged:boolean, foam:number, wake:number }
+interface CharacterMove { displacement?:Vec3, stepHeight?:number, snapDistance?:number, maxSlopeDegrees?:number, carry?:boolean, carryRotation?:boolean, localSpace?:boolean, maxSlides?:number }
+interface Movement { translation:Vec3, rotation?:Quat, displacement:Vec3, grounded:boolean, support:string|null, normal:Vec3, stepped:boolean, blocked:boolean, hits:SceneHit[] }
+interface NavigationGoal { to:Vec3, profile?:string, speed?:number, acceptance?:number, avoid?:boolean, priority?:number, lookAhead?:number, partial?:boolean, budget?:number, toLevel?:string, exit?:Vec3 }
+interface Obstruction { reason:string, body?:string, link?:string }
+interface NavigationHandoff { level:string, exit:Vec3, remaining?:number }
+interface NavigationTrack { status:"planning"|"blocked"|"moving"|"waiting"|"boarding"|"riding"|"departing"|"jumping"|"dropping"|"climbing"|"falling"|"handoff"|"arrived", phase:"ground"|"board"|"ride"|"depart"|"hop"|"fall", handoff?:NavigationHandoff, search?:{budget:number,spent:number,retryIn:number}, toLevel?:string, target:Vec3, profile:string, speed:number, link:string|null, next:Vec3|null, navigationRevision:string, blocked:Obstruction|null, invalidated:Obstruction|null, expansions:number, totalExpansions:number, plans:number, invalidations:number, index:number, points:number, stuck:number }
+interface WheelAction { mount?:Vec3, axis?:Vec3, forward?:Vec3, radius?:number, restLength?:number, stiffness?:number, damping?:number, friction?:number, drive?:number, brake?:number }
+interface WheelContact { hit:SceneHit|null, center:Vec3, compression:number, forwardSpeed:number, lateralSpeed:number, force:Vec3 }
+interface MassProperties { mass?:number, inertia?:Vec3, inertiaOrientation?:Quat, centerOfMass?:Vec3, autoInertia?:boolean, keep?:"velocity"|"momentum" }
+type BodyAction = {type:"massProperties",value:MassProperties} | {type:"velocity"|"angularVelocity"|"impulse"|"angularImpulse"|"force"|"torque", value:Vec3}
+  | {type:"rotation", value:Quat} | {type:"teleport"|"kinematicTarget", value:{translation:Vec3,rotation:Quat}}
+  | {type:"moveAndSlide", value:CharacterMove} | {type:"frame", value:string|null}
+  | {type:"collisionFilter", value:{layer?:number, mask?:number, group?:number}}
+  | {type:"enabled", value:boolean} | {type:"wake"}
+  | {type:"impulseAt",value:{point:Vec3,impulse:Vec3}} | {type:"forceAt",value:{point:Vec3,force:Vec3}}
+  | {type:"wheel",value:WheelAction}
+interface BodySnapshot { mass:number, inertia:Vec3, inertiaOrientation:Quat, centerOfMass:Vec3, worldCenterOfMass?:Vec3, autoInertia:boolean, velocity:Vec3, angularVelocity:Vec3, grounded:boolean, enabled:boolean, sleeping:boolean, support:string|null, frame?:string|null, movement?:Movement, wheels?:WheelContact[], navigation?:NavigationTrack }
+interface RouteTicket { meshRevision:string, navigationRevision:string, profile:string, actor?:string, cells:number[], links:Record<string,number>, to:Vec3 }
+interface RouteLink { index:number, id:string, kind:"passage"|"door"|"platform", body:string|null, reverse:boolean, ride:{board:Vec3,exit:Vec3,tolerance:number}|null }
+interface RouteInfo { from:Vec3, to:Vec3, budget:number, expansions:number, visited:number, blockers:Obstruction[], meshRevision:string, navigationRevision:string, profile:string, actor:string|null, units:"m", controllerVerified:false }
+type RouteResult = RouteInfo & ({status:"ready",reachable:true,path:Vec3[],polygons?:number[],via:RouteLink[],ticket:RouteTicket,cost:number} | {status:"blocked",reachable:false,reason:string,blocked:Obstruction} | {status:"budget",reachable:null,reason:"expansionLimit"})
+interface RouteCheck { valid:boolean, changed:boolean, meshRevision:string, navigationRevision?:string, fromIndex?:number, invalidatedAt?:number|null, reason:string|null, blocked?:Obstruction|null }
+interface AtmosphereSample { from:Vec3, to:Vec3, tick:number, sample:{wind:number,clouds:number,rain:number,snow:number}, altitudeM:number, solar:Vec3, lunar:Vec3, primary:"sun"|"moon",shadowDirection:Vec3,direct:Vec3,ambientGain:number,solarVisibility:number,phase:number,moonVisibility:number,solarDepth:Vec3,solarTransmission:Vec3,aerial:[number,number,number,number],clearDepth:number,clearTransmittance:number,transmittance:number }
+type SpotsTargetRef = Vec3 | Target
+type SpotsGenerator =
+  | {kind:"navRing", center?:SpotsTargetRef, minRadius?:number, maxRadius:number, rings?:number, spokes?:number, snapToNav?:boolean, snapRadius?:number, startAngleDeg?:number}
+  | {kind:"navGrid", center?:SpotsTargetRef, halfExtent:number, spacing?:number, snapToNav?:boolean, snapRadius?:number}
+  | {kind:"spots", tags?:string[], unclaimed?:boolean, includeOwned?:boolean, owner?:string, maxDistance?:number, requireNavValid?:boolean}
+  | {kind:"actors", tag?:string, team?:string, excludeSelf?:boolean, maxDistance?:number, includeHidden?:boolean}
+type SpotsCriterion =
+  | {kind:"reachable", name?:string, from?:SpotsTargetRef, maxCost?:number, filter?:boolean, weight?:number}
+  | {kind:"pathCost", name?:string, from?:SpotsTargetRef, min?:number, max?:number, prefer?:number, filter?:boolean, weight?:number}
+  | {kind:"coverFrom", name?:string, from?:SpotsTargetRef, fromList?:SpotsTargetRef[], any?:boolean, offset?:number, targetOffset?:number, layer?:number, mask?:number, terrain?:boolean, filter?:boolean, weight?:number}
+  | {kind:"lineOfSight", name?:string, to:SpotsTargetRef, want?:boolean, offset?:number, targetOffset?:number, layer?:number, mask?:number, terrain?:boolean, filter?:boolean, weight?:number}
+  | {kind:"exposure", name?:string, min?:number, max?:number, prefer?:number, offset?:number, filter?:boolean, weight?:number}
+  | {kind:"distance", name?:string, to?:SpotsTargetRef, min?:number, max?:number, prefer?:number, planar?:boolean, filter?:boolean, weight?:number}
+  | {kind:"facing"|"dot", name?:string, of?:Target, to?:SpotsTargetRef, direction?:Vec3, min?:number, max?:number, prefer?:number, planar?:boolean, filter?:boolean, weight?:number}
+  | {kind:"spacing", name?:string, team?:string, tag?:string, includeClaimedSpots?:boolean, min?:number, max?:number, prefer?:number, planar?:boolean, filter?:boolean, weight?:number}
+interface SpotsQuery {
+  type:"spots", actor?:Target, origin?:Vec3, from:SpotsGenerator, criteria?:SpotsCriterion[],
+  limit?:number, maxCandidates?:number, navProfile?:string, navBudget?:number, eyeHeight?:number, includeRejected?:boolean
+}
+interface SpotsCriterionScore { name:string, kind:string, passed:boolean, score:number, weighted:number, raw?:number, blocker?:string, nearest?:string }
+interface SpotsCandidate {
+  rank:number, id?:string, owner?:string, position:Vec3, facing?:Vec3, tags?:string[],
+  claimed?:number, capacity?:number, available?:number, score:number, breakdown:SpotsCriterionScore[]
+}
+interface SpotsRejected { id?:string, position:Vec3, reason:string, breakdown:SpotsCriterionScore[] }
+interface SpotsReport {
+  type:"spots", origin:Vec3, evaluated:number, passed:number, returned:number,
+  expansions:number, rays:number, budgetExhausted:boolean, candidates:SpotsCandidate[], rejected?:SpotsRejected[]
+}
+type SceneQuery =
+  | {type:"atmosphere",point:Vec3,to?:Vec3}
+  | {type:"ray", origin:Vec3, direction:Vec3, distance:number, filter?:SceneFilter}
+  | {type:"overlap", shape:SceneShape, translation:Vec3, rotation?:Quat, filter?:SceneFilter}
+  | {type:"sweep", shape:SceneShape, translation:Vec3, rotation?:Quat, displacement:Vec3, filter?:SceneFilter}
+  | {type:"terrain", point:[number,number]}
+  | {type:"water", point:Vec3}
+  | {type:"previewMove", actor:Target, value:CharacterMove}
+  | ({type:"route", to:Vec3, profile?:string, budget?:number, polygons?:boolean} & ({actor:Target,from?:never} | {from:Vec3,actor?:never}))
+  | {type:"routeCheck", ticket:RouteTicket, fromIndex?:number}
+  | {type:"bone", actor:Target, bone:string}
+  | {type:"hitRegions", actor:Target}
+  | SpotsQuery
+type SceneReply<Q> = Q extends readonly SceneQuery[] ? { [I in keyof Q]:SceneReply<Q[I]> }
+  : Q extends {type:"atmosphere"} ? AtmosphereSample
+  : Q extends {type:"terrain"} ? TerrainSample : Q extends {type:"water"} ? WaterSample|null
+  : Q extends {type:"previewMove"} ? Movement : Q extends {type:"route"} ? RouteResult
+  : Q extends {type:"routeCheck"} ? RouteCheck
+  : Q extends {type:"bone"} ? BoneTransform|null : Q extends {type:"hitRegions"} ? PosedHitRegion[]
+  : Q extends {type:"spots"} ? SpotsReport : SceneHit[]
+/** Spot cone angles are half angles in degrees. The default local axis is [0,0,-1]. */
+interface LightSpot { direction?:Vec3, inner:number, outer:number }
+/** Emitter size in metres. A rect spans local X by Y and emits towards local -Z. */
+type LightSource = {kind:"sphere",radius:number}|{kind:"rect",width:number,height:number}|{kind:"tube",length:number,radius?:number}
+/** Set point to true to clear an existing cone and source to null to return to a point. Shadow mode is fixed by the authored Light. */
+type LightEdit = { color?:string, radius?:number, lumens?:number, scattering?:number, source?:LightSource|null, flicker?:LightFlicker|null }
+/** Unsteady like a fire: `amount` of its lumens (0–1) up and down, `rate` times a second, up to `sway` metres from its place. */
+type LightFlicker = { amount:number, rate:number, sway?:number }
+  & ({ point?:boolean, spot?:never } | { point?:false, spot:LightSpot })
+/** The rate (particles born per second, 0 to stop), color, size and speed of an existing emitter can change at runtime; authored Emitter.simulation fields (including opt-in GPU particle simulation) are configured via scene.patch.
+ * size (0.01 to 100, default 1) multiplies the radius and spawn volume, and speed (0 to 100, default 1) the launch velocity, spread and outward speed, of the particles born from then on. Both need a simulation. */
+interface EmitterEdit { color?:string, rate?:number, size?:number, speed?:number }
+interface EmitterCollision { floor?:number, restitution?:number, extinguishInWater?:boolean }
+/** 3D divergence-free curl-noise turbulence acceleration for stateful GPU particles. */
+interface EmitterTurbulence { strength?:number, frequency?:number, scrollSpeed?:number }
+/** Opt-in 3D scene collision (against the scene BoxProxy BVH and/or Reverse-Z depth buffer). */
+interface EmitterSceneCollision { enabled?:boolean, friction?:number, restitution?:number, depthBuffer?:boolean, radiusScale?:number }
+/** Point or vortex force center for stateful GPU particles. */
+interface EmitterAttractor { center?:Vec3, strength?:number, radial?:number, swirl?:number, axis?:Vec3, radius?:number, local?:boolean }
+/** Velocity-stretched sparks (segments === 1) or connected multi-segment 3D ribbons (segments 2..16). */
+interface EmitterRibbon { enabled?:boolean, width?:number, segments?:number, stretch?:number }
+/** Secondary impact burst emitter triggered via GPU atomic sub-spawn on collision or water entry. */
+/** Frames of a film on one surface, in rows from the top left. Any number of emitters may play one. */
+interface EmitterSheet {
+  /** Asset ID of the surface. */
+  surface:string,
+  /** Cells across and down, default 8 by 8. */
+  columns?:number, rows?:number,
+  /** Cells in use, default all. */
+  frames?:number,
+  /** Seconds one run takes. Default 0, the particle's lifetime. */
+  seconds?:number,
+  /** How much the film slows toward its end, as an exponent: 1 (default) is even, 2 starts at twice the pace and comes to rest. Not with loop. */
+  ease?:number,
+  /** Start over at the end instead of holding the last frame. */
+  loop?:boolean,
+  /** Begin each particle at a random frame. */
+  randomStart?:boolean,
+  /** Blend each frame into the next. Default true. */
+  blend?:boolean,
+  /** Mirror a random half of the particles left to right. */
+  mirror?:boolean,
+  /** Greatest random turn at birth, either way, in radians. Default 0, upright. */
+  turn?:number,
+  /** Where on the frame the particle sits, from its lower edge (0) to its upper one (1). Default 0.5. */
+  foot?:number,
+  /** Metres over which it fades into geometry behind it. Default 0, by its size. */
+  soft?:number,
+  /** Shares of the lifetime spent fading in and out. Default [0,0.2]. */
+  fade?:Vec2,
+  /** For a film shot through a lens that pulls back: width of the first frame as a share of radius, and the exponent with which it grows. Default [1,1]. */
+  zoom?:Vec2,
+  /** How far a full value of the surface's normal map moves a frame on toward the next while they blend, as a share of the frame. Default 0, no such map. */
+  motion?:number,
+  /** Read the frames as gas that the scene lights: red is sunlight reaching it, blue light from the sky, metallic its heat, alpha how much it hides. */
+  gas?:boolean,
+  /** With gas: the sun of the film stood to its right, not its left. The picture is mirrored to agree with the scene's sun. */
+  sunRight?:boolean,
+  /** With gas: the surface's roughness says how bright the fire is at each place, and metallic only which colour it has. */
+  fireMap?:boolean,
+  /** With gas: never mirrored, for a film that fits one side of a thing beside it, such as smoke from a window. */
+  oneSided?:boolean,
+  /** With gas: brightness of what is hot, default 5. */
+  fire?:number,
+  /** With gas: colour of what is hot, default "#ff7e23". */
+  fireColor?:string
+}
+interface EmitterSubEmitter { burstCount?:number, spread?:number, speed?:number, color?:string, lifetime?:number, radius?:number, onCollision?:boolean, onWater?:boolean }
+/** Authored Emitter.simulation schema (component.Emitter). Setting gpuSim, turbulence, collideScene, attractor, ribbon or subEmitter opts into the presentation-only stateful GPU compute path without affecting deterministic 60 Hz gameplay digests. */
+interface EmitterSimulation {
+  /** "world" leaves particles where they were born and turns velocity, spread and volume with the emitter. "local" (default) keeps world axes and carries live particles along with the emitter. */
+  space?:"local"|"world",
+  /** Particles alive at once, default 256. */
+  capacity?:number,
+  /** Particles born at once when a pulse starts, on top of the rate: when rate goes from 0 to above 0, or the emitter enters with its rate set. At most capacity, default 0. */
+  burst?:number,
+  /** Seconds, default 3. */
+  lifetime?:number,
+  /** Seconds after the game starts before the first birth. */
+  start?:number, seed?:number,
+  /** At birth, in m/s. Default [0,2,0]. */
+  velocity?:Vec3,
+  /** Random addition to velocity, plus or minus m/s on each axis. Default [0.6,0.5,0.6]. */
+  spread?:Vec3,
+  /** Half extents of the birth box in metres. */
+  volume?:Vec3,
+  /** Speed at birth away from the emitter's upright axis, in m/s. Births then fill a disc of volume, not a box, so a burst leaves as a ring. Default 0. */
+  outward?:number,
+  /** m/s² in world axes. Gravity is [0,-9.81,0], the default none. */
+  acceleration?:Vec3,
+  /** Horizontal damping per second. */
+  drag?:number,
+  /** How strongly the weather's wind carries particles, a multiplier. Default 0.5. */
+  wind?:number,
+  /** Share of opacity lost in rain, 0 to 1. */
+  rain?:number,
+  /** Metres at birth and at the end of life. */
+  radius?:Vec2,
+  /** How far a particle's size may lie from radius, either way, as a share of it. 0 to 0.95, default 0. */
+  sizeSpread?:number,
+  opacity?:number,
+  /** Radians per second. */
+  spin?:number,
+  /** Height over width. */
+  aspect?:number,
+  collision?:EmitterCollision,
+  /** Light every sprite, including ribbon trails and subEmitter bursts, with the scene's sun, sky and lamps instead of its own brightness. Default false. */
+  sceneLight?:boolean,
+  /** Play a film on every particle, from its own birth. Drawn from back to front. */
+  sheet?:EmitterSheet,
+  gpuSim?:boolean, turbulence?:EmitterTurbulence, collideScene?:EmitterSceneCollision,
+  attractor?:EmitterAttractor, ribbon?:EmitterRibbon, subEmitter?:EmitterSubEmitter
+}
+interface LightSnapshot {
+  color:string, radius:number, lumens:number, scattering?:number,
+  spot?:Required<LightSpot>, source?:LightSource, emissive?:string, flicker?:LightFlicker
+}
+type EmitterSnapshot = Required<EmitterEdit>
+interface TransformSnapshot {
+  translation:Vec3, rotation:Quat, scale:Vec3,
+  local?:{translation:Vec3,rotation:Quat,scale:Vec3}
+}
+interface VisualSnapshot {
+  clip:string|null, seconds:number, tint:Vec3, visible:boolean, emission:number, opacity:number, sortOffset?:number,
+  roughness?:number, metallic?:number, wetness?:number, wetnessDirect?:boolean,
+  layerBlend?:number, layerBlendOffset?:number,
+  materials?:Record<string,MaterialOverrideSnapshot>
+}
+interface DriverSnapshot { data:unknown }
+interface AnimationSnapshot { animation?:Data, markers?:string[], rootDelta?:Vec3 }
+/** Built-in components readable via c.read(target, key). Author Decal via scene.patch and animate it via ActorChange (translation, rotation, scale, visible, opacity). */
+type ComponentValue<K extends string> = K extends "Transform" ? TransformSnapshot|null
+  : K extends "Body" ? BodySnapshot|null
+  : K extends "Visual" ? VisualSnapshot|null
+  : K extends "Light" ? LightSnapshot|null
+  : K extends "Emitter" ? EmitterSnapshot|null
+  : K extends "Driver" ? DriverSnapshot|null
+  : K extends "Animation" ? AnimationSnapshot|null
+  : unknown
+type TransitionMode = "blend"|"inertialize"
+interface LocomotionRequest {
+  enabled?:boolean, mode?:"match"|"graph"|"manual", velocity?:Vec3, facing?:[number,number],
+  path?:[[number,number],[number,number],[number,number]], action?:string, normal?:Vec3, grounded?:boolean,
+  plant?:number, toePlant?:number, interval?:number, fade?:number, transitionMode?:TransitionMode,
+  minRate?:number, maxRate?:number, stepHeight?:number, maxPin?:number, maxSlide?:number, maxDrop?:number, slopeLimit?:number
+}
+interface AnimationGraphEnter { state:string, blend?:number, offset?:number, mode?:TransitionMode }
+interface AnimationGraphRequest {
+  enabled?:boolean, id?:string, set?:Record<string,boolean|number>, fire?:string[],
+  enter?:string|AnimationGraphEnter, reset?:boolean
+}
+interface FbikEffector {
+  node:string, chainRoot?:string, target:Vec3, rotation?:Quat, pole?:Vec3,
+  weight?:number, rotationWeight?:number, pull?:number, priority?:number
+}
+interface BoneLimit {
+  node:string, swing?:number, twistAxis?:Vec3, twist?:[number,number],
+  hingeAxis?:Vec3, hinge?:[number,number], stiffness?:number
+}
+type FbikRequest = { enabled:false } | {
+  enabled?:true, root:string, effectors:FbikEffector[], limits?:BoneLimit[],
+  iterations?:number, damping?:number, pelvisShift?:number, pelvisTwist?:number,
+  weight?:number, tolerance?:number
+}
+type RigConstraintTarget = Vec3 | { node:string, offset?:Vec3 }
+type RigConstraint =
+  | { type:"aim", node:string, target:RigConstraintTarget, axis?:Vec3, upAxis?:Vec3, worldUp?:Vec3, limit?:number, weight?:number }
+  | { type:"parentSpace", node:string, parent:string, offsetTranslation?:Vec3, offsetRotation?:Quat, translate?:boolean, rotate?:boolean, scale?:boolean, weight?:number }
+  | { type:"twist", node:string, source:string, axis?:Vec3, factor?:number, additive?:boolean, weight?:number }
+  | { type:"copyTransform", node:string, source:string, space?:"local"|"model", translate?:boolean, rotate?:boolean, scale?:boolean, additive?:boolean, weight?:number }
+  | { type:"clamp", node:string, minTranslation?:Vec3, maxTranslation?:Vec3, minScale?:Vec3, maxScale?:Vec3, maxSwing?:number, twistAxis?:Vec3, twist?:[number,number], weight?:number }
+interface ExpressionInput { source:string, from?:number, to?:number, curve?:"linear"|"smooth"|"square"|"cube" }
+interface MorphDrive { node?:string, target:string, weight?:number, additive?:boolean }
+interface JointDrive { node:string, translation?:Vec3, rotation?:Quat, scale?:Vec3 }
+interface ExpressionRule {
+  name:string, inputs:ExpressionInput[], combine?:"multiply"|"min"|"max"|"sum",
+  gain?:number, clamp?:[number,number], morphs?:MorphDrive[], joints?:JointDrive[]
+}
+interface ExpressionsRequest { enabled?:boolean, controls?:Record<string,number>, rules?:ExpressionRule[], useRig?:boolean }
+type RagdollRegion = "pelvis"|"spine"|"chest"|"head"|"upperArm"|"forearm"|"hand"|"thigh"|"shin"|"foot"
+interface RagdollBone { node:string, rotation:Quat, translation?:Vec3 }
+interface RagdollDriveParams { frequency?:number, dampingRatio?:number, maxAcceleration?:number }
+interface RagdollDriveProfile extends RagdollDriveParams {
+  regions?:Partial<Record<RagdollRegion,RagdollDriveParams>>, bones?:Record<string,RagdollDriveParams>
+}
+interface RagdollBlendWeights {
+  default?:number, regions?:Partial<Record<RagdollRegion,number>>, bones?:Record<string,number>
+}
+interface RagdollImpactTrigger {
+  impulse:number, regions?:RagdollRegion[], bones?:string[], blendIn?:number,
+  drive?:RagdollDriveProfile, weights?:RagdollBlendWeights, impulseScale?:number
+}
+interface RagdollGetUp { node:string, axis?:Vec3, spine?:Vec3, up?:string, down?:string }
+interface RagdollRequest {
+  active?:boolean, bones?:RagdollBone[], blendIn?:number, blendOut?:number, getUp?:RagdollGetUp,
+  drive?:RagdollDriveProfile|null, weights?:RagdollBlendWeights,
+  impactTrigger?:RagdollImpactTrigger|null, enabled?:boolean
+}
+interface AnimationChange {
+  fade?:number, fadeMode?:TransitionMode, rate?:number, locomotion?:LocomotionRequest,
+  graph?:AnimationGraphRequest,
+  layers?:{clip:string,seconds?:number,speed?:number,looping?:boolean,weight?:number,additive?:boolean,mask?:string}[],
+  look?:{node:string,axis?:Vec3,target?:Vec3,weight?:number,limit?:number}[],
+  ik?:{root:string,joint:string,end:string,target?:Vec3,pole?:Vec3,weight?:number}[],
+  fbik?:FbikRequest,
+  constraints?:RigConstraint[],
+  morphs?:{node:string,target:string,weight:number,mix?:number}[],
+  expressions?:ExpressionsRequest,
+  ragdoll?:RagdollRequest
+}
+type ShadingFamily = "standard"|"clearcoat"|"glass"|"skin"|"hair"|"fabric"|"foliage"|"eye"
+/** Optional composable top dielectric clearcoat slab over any base shading family. */
+interface CoatSlab { weight?:number, roughness?:number, ior?:number, tint?:Vec3, normalScale?:number }
+/** Optional composable Charlie micro-fibre fuzz / sheen slab over the base slab and beneath any top coat. */
+interface SheenSlab { weight?:number, roughness?:number, color?:Vec3 }
+type BlendMaskMode = "scalar"|"height"|"slope"|"heightSlope"|"vertexR"|"noise"
+/** Procedural or height-aware blend mask controlling secondary material slab coverage. */
+interface BlendMask { mode?:BlendMaskMode, contrast?:number, slopeBias?:number, slopeSharpness?:number, heightBias?:number }
+/** Authored Visual.shading / model material shading declaration with composable Substrate slabs and micro-displacement. */
+interface Shading {
+  family:ShadingFamily, weight?:number, roughness?:number, ior?:number,
+  iris?:number, depth?:number, skinSpecular?:number,
+  coat?:CoatSlab, sheen?:SheenSlab, blendMask?:BlendMask,
+  displacementScale?:number, displacementFrequency?:number,
+  /** Standard only: metal keeps no matte light, as real metal. */
+  conductor?:boolean,
+  /** False keeps these pieces out of every shadow map. */
+  castsShadow?:boolean
+}
+/** Runtime per-material-slot patch accepted by ActorChange.materials. Pass null on a field to clear it back to authored defaults. */
+interface MaterialOverride {
+  tint?:Vec3|string|null, emission?:number|null, emissionColor?:Vec3|string|null, opacity?:number|null,
+  roughness?:number|null, metallic?:number|null, wetness?:number|null, wetnessDirect?:boolean|null,
+  layerBlend?:number|null, layerBlendOffset?:number|null,
+  uvOffset?:[number,number]|null, uvScale?:[number,number]|null,
+  renderTarget?:string|null,
+  /** Top clearcoat slab weight override in [0, 1]. */
+  coatWeight?:number|null,
+  /** Top clearcoat slab roughness override in [0, 1]. */
+  coatRoughness?:number|null,
+  /** Fuzz / sheen slab weight override in [0, 1]. */
+  sheenWeight?:number|null,
+  /** Fuzz / sheen slab roughness override in [0, 1]. */
+  sheenRoughness?:number|null
+}
+/** Committed per-material-slot runtime overrides read from ActorSnapshot.materials or VisualSnapshot.materials. */
+interface MaterialOverrideSnapshot {
+  tint?:Vec3, emission?:number, emissionColor?:Vec3, opacity?:number,
+  roughness?:number, metallic?:number, wetness?:number, wetnessDirect?:boolean,
+  layerBlend?:number, layerBlendOffset?:number,
+  uvOffset?:[number,number], uvScale?:[number,number],
+  renderTarget?:string,
+  coatWeight?:number, coatRoughness?:number, sheenWeight?:number, sheenRoughness?:number
+}
+/** A way that the engine takes the actor along by itself. */
+interface Flight {
+  /** How long the whole way takes. */
+  seconds:number,
+  /** The four points of a cubic Bézier curve. Without them give a velocity. */
+  curve?:[Vec3,Vec3,Vec3,Vec3], velocity?:Vec3, acceleration?:Vec3,
+  /** Seconds that are already over. */
+  at?:number, hold?:boolean,
+  /** "way": +Z along the way, +Y up. "camera": +Y back along the way, +Z toward the camera. */
+  face?:"way"|"camera",
+  /** Radians a second about its own axes. */
+  spin?:Vec3,
+  /** Metres beside the way, in the frame of face "way". */
+  offset?:Vec3,
+  /** At the end hide the actor, put out its light and stop its emitter. */
+  hide?:boolean
+}
+interface ActorChange {
+  light?:LightEdit, emitter?:EmitterEdit,
+  /** `null` ends a flight, `{hold}` stops it for a while. */
+  flight?:Flight|{hold:boolean}|null,
+  mass?:number, inertia?:Vec3, inertiaOrientation?:Quat, centerOfMass?:Vec3, massProperties?:MassProperties,
+  navigate?:NavigationGoal, translation?:Vec3, rotation?:Quat, scale?:Vec3, snap?:boolean, enabled?:boolean, frame?:string|null,
+  visible?:boolean, sectionMask?:number, clip?:string, seconds?:number, animation?:AnimationChange, tint?:Vec3|string, emission?:number, opacity?:number,
+  /** Metres added to the distance by which see-through pieces are sorted. Below 0 the actor draws later, over things that stand nearer. */
+  sortOffset?:number,
+  /** Draw local XY toward the camera. Anchor and sortCenter are local Y, roll is in radians, clearances in metres. Clear with null. */
+  billboard?:{anchor?:number,roll?:number,clearance?:number,sortCenter?:number,sortClearance?:number}|null,
+  roughness?:number|null, metallic?:number|null, wetness?:number|null, wetnessDirect?:boolean|null, layerBlend?:number|null, layerBlendOffset?:number|null,
+  materials?:Record<string,MaterialOverride|null>,
+  velocity?:Vec3, angularVelocity?:Vec3, impulse?:Vec3, force?:Vec3, torque?:Vec3, actions?:BodyAction[]
+}
+interface TimerEvent { owner:string, key:string, due:number, interval:number, data:unknown }
+interface Message { name:string, source:string, target:string, sender:Handle|null, data:unknown, tick:number, sequence:number }
+interface Contact {
+  a:string, b:string, me?:Handle, other?:Handle|null, otherId?:string, layer?:number, sensor:boolean,
+  point:Vec3, normal:Vec3, phase:"begin"|"stay"|"end", impulse:number, penetration:number,
+  tangentImpulse?:number, closingSpeed?:number, tangentSpeed?:number,
+  partA?:number, partB?:number, surfaceA?:string, surfaceB?:string
+}
+/** A named physics joint at tick start. Angles are radians and lengths metres. */
+interface JointReading { separation:number, enabled?:boolean, angle?:number, travel?:number, swing?:number, twist?:number }
+interface JointSpring { stiffness?:number, damping?:number, rest?:number, maxForce?:number }
+/** Deterministic record of a joint that exceeded its breakForce or breakTorque threshold on the prior tick. */
+interface JointBreakEvent { id?:string, index:number, a:string, b:string, force:number, torque:number }
+/** Fields to create, update, enable/disable, or break-configure a named joint. Pass null in changes.joints to remove. */
+interface JointChange {
+  a?:string, b?:string, anchorA?:Vec3, anchorB?:Vec3, kind?:Data, contacts?:boolean,
+  enabled?:boolean, breakForce?:number|null, breakTorque?:number|null,
+  motorSpeed?:number, maxTorque?:number, maxForce?:number, limits?:[number,number]|null, spring?:JointSpring|null,
+  swing?:number, twist?:[number,number]|null, target?:Quat|null, distance?:number, length?:number
+}
+type SoundBus = "music"|"ambient"|"effects"|"dialogue"|"ui"
+interface SoundDistance { model?:"range"|"inverse"|"linear"|"exponential", min?:number, max?:number, rolloff?:number }
+interface SoundSpatial {
+  panning?:"binaural"|"pan", distance?:SoundDistance, air?:number, doppler?:number,
+  occlusion?:number, reverb?:number
+}
+interface SoundCue {
+  cue?:string, id?:string, event?:string, sample?:number, offsetSamples?:number,
+  instance?:string, stop?:string, move?:string, parameter?:string, value?:number,
+  action?:"play"|"stop"|"pause"|"resume"|"seek"|"rate", sourceSample?:number, loop?:boolean, rate?:number,
+  gain?:number, pitch?:number, range?:number, priority?:number, bus?:SoundBus,
+  at?:Vec3, velocity?:Vec3, spatial?:SoundSpatial,
+  [key:string]:unknown
+}
+interface SoundCursor {
+  instance:string, cue:string, tick:number, sourceSample:number, sourceFraction:number, sampleRemainder:number,
+  sourceRate:number, frames:number, rate:number, generation:number, revision:number, loop:boolean,
+  status:"playing"|"paused"|"ended"|"stopped", playing:boolean, paused:boolean, ended:boolean, frozen:boolean,
+  gain:number, at?:Vec3, bus?:SoundBus
+}
+interface BatchFrame extends Pick<GameplayCalls,"span"|"gauge"|"counter"|"track"|"scene"|"query"|"soundCursor"|"soundClock"|"soundValue"|"sequence"> {
+  tick:number, seat:number, dt:number, seed:number, input:Record<string,number>
+}
+interface Weather {
+  rain:number, snow:number, clouds:number, lightning:number, wind:number, fog:number, sun:Vec3,
+  sunStrength:number, exposure:number, wetness?:number, snowCover?:number
+}
+/** World timer, message and reload callbacks receive this context. Only step receives the full scene snapshot. */
+interface GameContext extends GameplayCalls, BatchFrame {
+  owner:string, version:number, fromVersion:number, state:Data, results:Data, timers:TimerEvent[],
+  due:TimerEvent[], messages:Message[], pressed:Record<string,boolean>, released:Record<string,boolean>, weather:Weather,
+  /** When in the tick an action began, from 0 to 1. Only there if the platform measured one. */
+  subtick?:Record<string,number>
+}
+interface NpcPolicyCursor {
+  policy:string, mode:string, since:number, ticksInMode:number, serial:number,
+  previousMode?:string, reason?:string, score?:number, cooldowns:Record<string,number>,
+  scores?:Record<string,number>, data?:unknown
+}
+interface NpcClaimedSpot {
+  spot:string, owner?:string, position:Vec3, facing:Vec3, tags?:string[],
+  priority?:number, claimedAt:number, expires?:number, snapped:boolean, navValid:boolean
+}
+interface NpcClaimHolder { spot:string, holder:Handle, priority?:number, claimedAt:number, expires?:number }
+interface NpcResolvedSpot {
+  id:string, owner?:string, position:Vec3, facing:Vec3, tags?:string[],
+  capacity:number, claimed:number, available:number, holders:NpcClaimHolder[],
+  enabled:boolean, active:boolean, snapped:boolean, navValid:boolean
+}
+interface NpcObservation {
+  profile:string, team?:string, sense:boolean, decide:boolean, senseTick:number|null,
+  visible:Data[], proximity:Data[], heard:Data[], facts:Record<string,Data>,
+  policy?:NpcPolicyCursor, claims:NpcClaimedSpot[]
+}
+interface BehaviorContext extends GameContext {
+  id:string, binding:string, me:Handle, params:Data, started:boolean, active:boolean, enabled:boolean,
+  scheduled:boolean, contacts:Contact[], markers:string[], level?:Data, npc?:NpcObservation
+}
+/** Actor projections can omit pose and component fields. Write intents belong in ActorChange. */
+type ActorSnapshot = Data & Partial<BodySnapshot> & {
+  handle:Handle, tags:string[], layer:number, components:Data, data?:unknown,
+  translation?:Vec3, rotation?:Quat, scale?:Vec3, visible?:boolean, sectionMask?:number, clip?:string|null, seconds?:number,
+  tint?:Vec3, emission?:number, opacity?:number, sortOffset?:number,
+  roughness?:number, metallic?:number, wetness?:number, wetnessDirect?:boolean, layerBlend?:number, layerBlendOffset?:number,
+  materials?:Record<string,MaterialOverrideSnapshot>,
+  light?:LightSnapshot, emitter?:EmitterSnapshot,
+  animation?:Data, clipDuration?:number, clipTime?:number, clipEnded?:boolean, rootDelta?:Vec3, markers?:string[]
+}
+interface RuntimeTrigger {
+  name:string, source:"host"|"script"|"sequence", tick:number, count:number, detail?:unknown, skipped?:boolean
+}
+/** Quantized 6DoF rigid pose in the active WebXR reference space (metres, unit quaternion XYZW). */
+interface XrPose { position:Vec3, orientation:Quat }
+interface XrAimPose extends XrPose { direction:Vec3 }
+interface XrHeadPose extends XrPose { forward:Vec3 }
+/** Articulated WebXR hand joints and deterministic pinch reading (0..1). */
+interface XrHand { wrist:XrPose, thumbTip:XrPose, indexTip:XrPose, pinch:number, pinching:boolean }
+interface XrControllerEdges { select:boolean, squeeze:boolean, pinch:boolean, primary:boolean, secondary:boolean }
+interface XrController {
+  aim?:XrAimPose, grip?:XrPose, trigger:number, squeeze:number, thumbstick:[number,number],
+  buttons:number, select:boolean, squeezePressed:boolean,
+  pressed:XrControllerEdges, released:XrControllerEdges, hand?:XrHand
+}
+/** Deterministic committed WebXR input snapshot for the current tick. */
+interface XrFrame {
+  active:boolean, space:"local"|"local-floor", yawOffset:number,
+  head?:XrHeadPose, left?:XrController, right?:XrController
+}
+interface RumbleRequest {
+  seat?:number, hand?:"left"|"right"|"both", strong?:number, weak?:number, ticks:number
+}
+interface SeatView { eye:Vec3, target:Vec3, fov:number, roll?:number, cut?:boolean, nearMeters?:number, farMeters?:number, viewmodelFov?:number, viewmodelNearMeters?:number, viewmodel?:boolean }
+interface RenderTargetChange {
+  active?:boolean, eye?:Vec3, target?:Vec3, fov?:number, roll?:number, cut?:boolean,
+  nearMeters?:number, farMeters?:number, exposure?:number, every?:number, refresh?:boolean
+}
+type ProgressSections=Record<string,{version:number,data:Data}>
+interface StoredProgress { format:number, serial:number, sections:ProgressSections, resumed?:boolean }
+/** The sequence that plays, at the start of this tick. */
+interface SequenceState {
+  name:string, shot:string, frame:number, frames:number, seconds:number, duration:number, speed:number,
+  canSkip:boolean, holdsInput:boolean,
+  /** With `skipBy` "majority" or "all": the seats that want to skip, how many seats have a player, and how many votes it takes. */
+  skipVotes?:{seats:number[], of:number, needed:number}
+}
+/** `skipped` marks what the player didn't get to see. A stop gives no end. */
+interface SequenceEvent {
+  type:"start"|"marker"|"skip"|"stop"|"end", name:string, frame:number, label?:string, skipped?:boolean
+}
+/** Blends and `prepare` count in ticks, up to 600. `skip` is true for the command alone, or the control that skips as well. `skipBy` says how many players must press that control. */
+interface SequenceOptions {
+  speed?:number, blendIn?:number, blendOut?:number, holdInput?:boolean, skip?:boolean|string, skipBy?:"one"|"majority"|"all", prepare?:number
+}
+interface GameFrame extends GameContext {
+  actors:Record<string,ActorSnapshot>, contacts:Contact[], hits:Data, uiEvents?:Data[], progress?:StoredProgress,
+  joints?:Record<string,JointReading>, jointBreaks?:JointBreakEvent[],
+  /** Only without the SDK. With it, call `sequence()` and listen with `onSequence`. */
+  sequenceState?:SequenceState, sequenceEvents?:SequenceEvent[],
+  params?:Data, triggers?:RuntimeTrigger[], xr?:XrFrame,
+  noise:number, level?:Data, npc?:{agents:Record<string,NpcObservation>,sense:string[],decide:string[],spots?:Record<string,NpcResolvedSpot>}
+}
+interface DisplayGrade {
+  curve?:"film"|"neutral"|"linear", stops?:number, whiteBalance?:Vec3,
+  contrast?:number, saturation?:number, lift?:Vec3, gain?:Vec3, gamma?:number,
+  bloom?:number, bloomThreshold?:number, sharpen?:number, vignette?:number, grain?:number,
+  autoExposure?:{key?:number, minExposure?:number, maxExposure?:number, speed?:number},
+  motionBlur?:{shutterAngle?:number, maxRadiusPx?:number}
+}
+interface LensOptics {
+  focusMeters:number, aperture:number, sensorHeightMm?:number, maxRadiusPx?:number,
+  blades?:number, shutterAngle?:number
+}
+interface LevelCarry {
+  entities?:string[], state?:string[], camera?:boolean, weather?:boolean, worldTimers?:boolean,
+  worldStreams?:boolean, extensions?:string[], rebase?:boolean
+}
+type LevelChange = { cancel:boolean } | {
+  to:string, carry?:LevelCarry, place?:Record<string,{translation?:Vec3,rotation?:Quat,stop?:boolean}>, leadTicks?:number
+}
+interface NpcChanges {
+  write?:{agent:string,key:string,value:unknown,ttl?:number,confidence?:number,subject?:Target}[]
+  forget?:{agent:string,key:string}[]
+  share?:{agent:string,key:string,to:string|string[]}[]
+  sounds?:{category:string,source?:string,origin?:Vec3,intensity?:number,range?:number}[]
+  decisions?:{agent:string,selected:string,reason?:string,inputs?:Data,
+    conditions?:{name:string,passed:boolean,value?:unknown,expected?:unknown}[],
+    rejected?:(string|{name:string,reason:string})[]}[]
+  claims?:{agent:string,spot:string,priority?:number,leaseTicks?:number,preempt?:boolean}[]
+  releases?:{agent:string,spot?:string}[]
+}
+/** Optional presentation-only spring arm for the spatial gameplay camera. */
+interface CameraArm {
+  radius?:number, padding?:number, minimum?:number, returnHalfLife?:number, ignore?:string,
+  /** Optional seconds of static mesh anticipation during steady tracking (0–0.3). */
+  lookAhead?:number,
+  /** Up to eight world [x, y, z, radius] spheres. Margin is per viewport edge. */
+  subjects?:[number,number,number,number][], margin?:number,
+  /** Widening requires explicit permission in vertical degrees. */
+  maxFov?:number
+}
+/** "#rrggbb", "#rrggbbaa", or [r, g, b] / [r, g, b, a] with channels from 0 to 1. */
+type DebugColor = string|[number,number,number]|[number,number,number,number]
+/** Shared by every debug primitive. xray draws through scene geometry. */
+interface DebugStyle { color?:DebugColor, xray?:boolean }
+/**
+ * Presentation-only debug primitives in world metres, replaced by every step.
+ * Drawn only where the host enabled debug draw. Never saved, recorded or hashed.
+ * Malformed entries are skipped. Widths and point sizes are pixels.
+ */
+interface DebugDraw {
+  lines?:(DebugStyle&{from:Vec3,to:Vec3,width?:number})[],
+  /** size is the full extent on each local axis. rotation is a quaternion XYZW. */
+  boxes?:(DebugStyle&{center:Vec3,size:Vec3,rotation?:[number,number,number,number],width?:number})[],
+  spheres?:(DebugStyle&{center:Vec3,radius:number,width?:number})[],
+  points?:(DebugStyle&{at:Vec3,size?:number})[],
+  /** Up to 64 printable ASCII characters. size is pixels per font cell, 1 to 6. */
+  labels?:(DebugStyle&{at:Vec3,text:string,size?:number})[]
+}
+interface ActorBatch {
+  ids:string[], translations?:Vec3[], rotations?:Quat[], scales?:Vec3[], visibles?:boolean[], sectionMasks?:number[], snap?:boolean
+}
+type DecalColor = string|[number,number,number]
+interface RuntimeDecalSpec {
+  id?:string, translation?:Vec3, rotation?:Quat, size:Vec3, color?:DecalColor,
+  opacity?:number, shape?:"box"|"disc", edge?:number, roughness?:number, metallic?:number,
+  normal?:number, emission?:number, texture?:string, emissive?:string,
+  attach?:string, bone?:string, targetOnly?:boolean, localSpace?:boolean,
+  ttlTicks?:number, fadeTicks?:number
+}
+interface RuntimeDecalPatch {
+  translation?:Vec3, rotation?:Quat, size?:Vec3, color?:DecalColor,
+  opacity?:number, shape?:"box"|"disc", edge?:number, roughness?:number|null, metallic?:number|null,
+  normal?:number, emission?:number, texture?:string|null, emissive?:string|null,
+  attach?:string|null, bone?:string|null, targetOnly?:boolean, localSpace?:boolean,
+  ttlTicks?:number|null, fadeTicks?:number|null
+}
+interface DecalChanges {
+  clear?:boolean, remove?:string[], spawn?:RuntimeDecalSpec[], set?:Record<string,RuntimeDecalPatch>
+}
+/** A box that presses foliage with wind bend weights down to its underside. Visual only: no body or query sees it. */
+interface BendPatch {
+  /** Centre of the underside, in world space or in the space of `attach`. */
+  translation?:Vec3, rotation?:Quat,
+  /** Follow this actor. The leaves rise while it is hidden or gone. */
+  attach?:string|null,
+  /** Width, height above the underside and length in metres. A new volume needs it. */
+  size?:Vec3,
+  /** Metres outside the box over which the press fades. Default 0.15. */
+  edge?:number, strength?:number,
+  /** Bend weight from which a leaf goes all the way down. Default 0.1. */
+  flex?:number,
+  /** Seconds. Defaults 0.2 and 0.5. */
+  easeIn?:number, easeOut?:number, active?:boolean
+}
+/** `set` adds or changes volumes by ID; an authored BendVolume has its entity's ID. At most 4096 at once, 64 of them drawn. */
+interface BendChanges { clear?:boolean, remove?:string[], set?:Record<string,BendPatch> }
+interface GameChanges {
+  state?:Data, actors?:Record<string,ActorChange>, actorBatches?:ActorBatch[], joints?:Record<string,JointChange|null>, ui?:Data, debug?:DebugDraw|null, progress?:{sections:ProgressSections},
+  materials?:Record<string,[number,number,number,number]|null>, passes?:Record<string,[number,number,number,number]|null>,
+  decals?:DecalChanges|null, bends?:BendChanges|null,
+  camera?:{eye:Vec3,target:Vec3,fov:number,roll?:number,focus?:number,nearMeters?:number,farMeters?:number,viewmodelFov?:number,viewmodelNearMeters?:number,viewmodel?:boolean,cut?:boolean,grade?:DisplayGrade,optics?:LensOptics,arm?:CameraArm},
+  views?:SeatView[], renderTargets?:Record<string,RenderTargetChange>, rumble?:RumbleRequest[],
+  sounds?:(string|SoundCue)[], weather?:Partial<Weather>&{durationTicks?:number,linear?:boolean,autoSurface?:boolean},
+  events?:{kind:string,detail?:unknown}[], queries?:Data, finish?:{win:boolean,reason:string}|null,
+  sequence?:(SequenceOptions&{play:string})|{skip:true}|{stop:true},
+  level?:LevelChange, distant?:Record<string,"pause"|"resume"|"restart">,
+  npc?:NpcChanges
+}
+interface GameModule {
+  step(f:GameFrame):GameChanges | void
+  onTimer?(c:GameContext, timer:TimerEvent):void
+  onMessage?(c:GameContext, message:Message):void
+  onSequence?(c:GameContext, event:SequenceEvent):void
+  onReload?(c:GameContext):void
+  migrate?(oldState:Data, fromVersion:number, version:number):Data
+}
+interface SceneGraphSendOptions { maxDepth?: number; tags?: string[]; target?: Target; from?: Target }
+interface SceneGraphDescendantOptions { maxDepth?: number; tags?: string[]; tag?: string }
+declare function useLibrary<T = Record<string, (...args: any[]) => any>>(name: string): T
+"##
+
+fn append_gameplay_declarations(mut decl: std.bytes.Bytes) {
+    decl.push_str(OPS_SDK_CORE_DTS)
+    decl.push_str("\ninterface GameplayCalls {\n")
+    for i in 0u64..OPS_GAMEPLAY_SYMBOLS.len() {
+        decl.push_str("  ")
+        decl.push_str(OPS_GAMEPLAY_SYMBOLS[i].1)
+        decl.push_str("\n")
+    }
+    decl.push_str("  parent(target?: Target): Handle | null\n")
+    decl.push_str("  children(target?: Target): Handle[]\n")
+    decl.push_str("  ancestors(target?: Target): Handle[]\n")
+    decl.push_str("  descendants(targetOrOptions?: Target | SceneGraphDescendantOptions, options?: SceneGraphDescendantOptions): Handle[]\n")
+    decl.push_str("  findChild(nameOrTag: string, target?: Target): Handle | null\n")
+    decl.push_str("  sendUp(name: string, data?: unknown, options?: SceneGraphSendOptions): void\n")
+    decl.push_str("  sendDown(name: string, data?: unknown, options?: SceneGraphSendOptions): void\n")
+    decl.push_str("}\ninterface BehaviorModule {\n")
+    for i in 0u64..OPS_HOOKS.len() {
+        let h = OPS_HOOKS[i].1
+        let opt_h = match split_once_byte(h, 40u8) {
+            .Some((pre, post)) => "${pre}?(${post}"
+            .None => h.clone()
+        }
+        decl.push_str("  ")
+        decl.push_str(opt_h)
+        decl.push_str("\n")
+    }
+    decl.push_str("}\n")
+}
+
+pub fn sdk_types_json(host: EnginePluginHost) -> str {
+    let decl = command_declarations(host)
+    let jb = JsonOut.with_capacity(decl.len() + 128u64)
+    jb.push_raw("{\"schema\":")
+    jb.push_str(host.catalog_digest())
+    jb.push_raw(",\"declarations\":")
+    jb.push_str(decl)
+    jb.push_byte(125u8)
+    jb.into_str()
 }

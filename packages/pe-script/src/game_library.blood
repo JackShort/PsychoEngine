@@ -2,7 +2,8 @@
 /// it the rows of the world and takes back a list of commands, both without a copy.
 namespace pe_script
 
-extern service GameDlRaw {
+pub extern service GameDlRaw {
+    fn game_stamp(mut out: [u8]) -> i32 = "pe_script_dl_game_stamp"
     fn open(path: [u8], mut out_handle: u64, mut err_buf: [u8], mut out_err_len: u64) -> i32 = "pe_script_dl_open"
     fn open_game(handle: u64, rt_prefix: [u8], shape: u64, mut out_game: u64) -> i32 = "pe_script_dl_open_game"
     fn gates() -> u64 = "pe_script_dl_game_gates"
@@ -18,6 +19,7 @@ struct Gates {
     drop: fn(u64, u64) -> u64
     why: fn(u64, u64) -> u64
     close: fn(u64) -> u64
+    worker: fn(u64) -> u64
 }
 
 pub struct GameLibrary {
@@ -45,8 +47,26 @@ pub fn GameLibrary.load(path: str) -> Result<GameLibrary, str> needs { GameDlRaw
     }
     // The C side holds the functions in the form of `Gates`, and they stay there.
     let gates = std.ffi.Ptr.from_raw<Gates>(GameDlRaw.gates()).read()
+    GameLibrary.activate(game, gates)
+}
+
+priv fn GameLibrary.activate(game: u64, gates: Gates) -> Result<GameLibrary, str> {
+    if game == 0u64 { return .Err("could not allocate script runtime") }
     let make = gates.make
-    .Ok(GameLibrary { game, gates, live: make(game) })
+    let live = make(game)
+    if live == 0u64 {
+        let close = gates.close
+        let _ = close(game)
+        return .Err("could not start script runtime")
+    }
+    .Ok(GameLibrary { game, gates, live })
+}
+
+impl world.ProgramWorker for GameLibrary {
+    fn worker_program(p: GameLibrary) -> Result<GameLibrary, str> {
+        let worker = p.gates.worker
+        GameLibrary.activate(worker(p.game), p.gates)
+    }
 }
 
 impl pe.Program for GameLibrary {
@@ -85,9 +105,33 @@ impl pe.Program for GameLibrary {
     }
     fn close(mut p: GameLibrary) {
         if p.game == 0u64 { return }
+        if p.live != 0u64 {
+            let drop = p.gates.drop
+            let _ = drop(p.game, p.live)
+            p.live = 0u64
+        }
         let go = p.gates.close
         let _ = go(p.game)
         p.game = 0u64
+    }
+}
+
+impl world.ProgramFork for GameLibrary {
+    fn fork_program(p: GameLibrary) -> GameLibrary {
+        let next_live = if p.game != 0u64 && p.live != 0u64 {
+            let copy = p.gates.copy
+            copy(p.game, p.live)
+        } else {
+            0u64
+        }
+        GameLibrary { game: p.game, gates: p.gates, live: next_live }
+    }
+    fn drop_fork(mut p: GameLibrary) {
+        if p.game != 0u64 && p.live != 0u64 {
+            let drop = p.gates.drop
+            let _ = drop(p.game, p.live)
+            p.live = 0u64
+        }
     }
 }
 

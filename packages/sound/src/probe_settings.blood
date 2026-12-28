@@ -1,0 +1,190 @@
+/// Configuration shared by live acoustic measurements and offline mixes.
+namespace sound
+
+@derive(Copy)
+struct ProbeMaterial {
+    pass: f32 = 1.0f32
+    hz: f32 = 20000.0f32
+}
+
+struct ProbeSettings {
+    enabled: bool = true
+    materials: pe_codec.SortedMap<ProbeMaterial> = pe_codec.SortedMap.new<ProbeMaterial>()
+    surfaces: pe_codec.SortedMap<ProbeMaterial> = pe_codec.SortedMap.new<ProbeMaterial>()
+    layers: Vec<(u32, ProbeMaterial)> = []
+    fallback: ProbeMaterial = ProbeMaterial { pass: 0.12f32, hz: 900.0f32 }
+    terrain: ProbeMaterial = ProbeMaterial { pass: 0.03f32, hz: 500.0f32 }
+    ignore: Vec<str> = []
+    rays: u32 = 5u32
+    radius: f32 = 0.35f32
+    clearance: f32 = 0.5f32
+    budget: u32 = 96u32
+    smooth_ms: f32 = 90.0f32
+    layer: u32 = 0xffffffffu32
+    mask: u32 = 0xffffffffu32
+    diffraction: bool = false
+    margin: f32 = 0.2f32
+    max_detour: f32 = 16.0f32
+    max_edges: u32 = 4u32
+}
+
+priv const PROBE_FIELDS: str = "graphMix.spatial.occlusion accepts up to 1024 materials {transmission 0–1, lowpass 20–20000 Hz}, up to 65536 surfaces and layers naming them, up to 1024 ignored bodies, rays 1–64, radius and clearance 0–10 m, budget 1–65536 rays per tick and smoothMs 0–2000"
+
+fn probe_check_fields(v: std.json.Value, keys: [str]) -> Result<(), str> {
+    let .Object { keys: names, .. } = v else { return .Err(PROBE_FIELDS) }
+    for i in 0u64..names.len() {
+        let known = false
+        for j in 0u64..keys.len() { if keys[j] == names[i] { known = true; break } }
+        if !known { return .Err("graphMix.spatial.occlusion: unknown field ${names[i]}") }
+    }
+    .Ok(())
+}
+
+priv fn probe_real(v: std.json.Value, k: str, fallback: f32) -> Result<f32, str> {
+    let .Some(node) = v.get_view(k) else { return .Ok(fallback) }
+    let .Some(n) = node.as_f64() else { return .Err(PROBE_FIELDS) }
+    .Ok(n.to_f32())
+}
+
+priv fn probe_count(v: std.json.Value, k: str, fallback: u32) -> Result<u32, str> {
+    let .Some(node) = v.get_view(k) else { return .Ok(fallback) }
+    let .Some(n) = node.as_u64() else { return .Err(PROBE_FIELDS) }
+    if n > 0xffffffffu64 { return .Err(PROBE_FIELDS) }
+    .Ok(n.to_u32())
+}
+
+priv fn probe_flag(v: std.json.Value, k: str, fallback: bool) -> Result<bool, str> {
+    let .Some(node) = v.get_view(k) else { return .Ok(fallback) }
+    let .Bool { value } = node else { return .Err(PROBE_FIELDS) }
+    .Ok(value)
+}
+
+priv fn ProbeMaterial.read(v: std.json.Value) -> Result<ProbeMaterial, str> {
+    probe_check_fields(v, ["transmission", "lowpass"])?
+    let pass = probe_real(v, "transmission", -1.0f32)?
+    let hz = probe_real(v, "lowpass", 900.0f32)?
+    if !(pass >= 0.0f32 && pass <= 1.0f32 && hz >= 20.0f32 && hz <= 20000.0f32) { return .Err(PROBE_FIELDS) }
+    .Ok(ProbeMaterial { pass, hz })
+}
+
+fn ProbeSettings.read(mut p: ProbeSettings, v: std.json.Value) -> Result<(), str> {
+    probe_check_fields(v, ["enabled", "materials", "surfaces", "layers", "default", "terrain",
+        "ignore", "rays", "radius", "clearance", "budget", "smoothMs", "layer", "mask", "diffraction"])?
+    p.enabled = probe_flag(v, "enabled", true)?
+    p.rays = probe_count(v, "rays", p.rays)?
+    p.budget = probe_count(v, "budget", p.budget)?
+    p.layer = probe_count(v, "layer", p.layer)?
+    p.mask = probe_count(v, "mask", p.mask)?
+    p.radius = probe_real(v, "radius", p.radius)?
+    p.clearance = probe_real(v, "clearance", p.clearance)?
+    p.smooth_ms = probe_real(v, "smoothMs", p.smooth_ms)?
+    if !(p.rays >= 1u32 && p.rays <= 64u32 && p.budget >= 1u32 && p.budget <= 65536u32
+        && p.radius >= 0.0f32 && p.radius <= 10.0f32 && p.clearance >= 0.0f32 && p.clearance <= 10.0f32
+        && p.smooth_ms >= 0.0f32 && p.smooth_ms <= 2000.0f32) { return .Err(PROBE_FIELDS) }
+    if v.get_view("default") is .Some(m) { p.fallback = ProbeMaterial.read(m)? }
+    if v.get_view("terrain") is .Some(m) { p.terrain = ProbeMaterial.read(m)? }
+    if v.get_view("materials") is .Some(rows) {
+        let .Object { keys, values } = rows else { return .Err(PROBE_FIELDS) }
+        if keys.len() > 1024u64 { return .Err(PROBE_FIELDS) }
+        for i in 0u64..keys.len() {
+            if !world.valid_id(keys[i]) { return .Err(PROBE_FIELDS) }
+            let _ = p.materials.insert(keys[i].clone(), ProbeMaterial.read(values[i])?)
+        }
+    }
+    if v.get_view("surfaces") is .Some(rows) {
+        let .Object { keys, values } = rows else { return .Err(PROBE_FIELDS) }
+        if keys.len() > 65536u64 { return .Err(PROBE_FIELDS) }
+        for i in 0u64..keys.len() {
+            let .Some(name) = values[i].as_str() else { return .Err(PROBE_FIELDS) }
+            let .Some(m) = p.materials.get_view(name) else { return .Err(PROBE_FIELDS) }
+            let _ = p.surfaces.insert(keys[i].clone(), m.to_owned())
+        }
+    }
+    if v.get_view("layers") is .Some(rows) {
+        let .List { items } = rows else { return .Err(PROBE_FIELDS) }
+        if items.len() > 32u64 { return .Err(PROBE_FIELDS) }
+        for i in 0u64..items.len() {
+            probe_check_fields(items[i], ["mask", "material"])?
+            let .Some(name) = sound_text(items[i], "material") else { return .Err(PROBE_FIELDS) }
+            let .Some(m) = p.materials.get_view(name) else { return .Err(PROBE_FIELDS) }
+            if items[i].get_view("mask") is .None { return .Err(PROBE_FIELDS) }
+            p.layers.push((probe_count(items[i], "mask", 0u32)?, m.to_owned()))
+        }
+    }
+    if v.get_view("ignore") is .Some(rows) {
+        let .List { items } = rows else { return .Err(PROBE_FIELDS) }
+        if items.len() > 1024u64 { return .Err(PROBE_FIELDS) }
+        for i in 0u64..items.len() {
+            let .Some(id) = items[i].as_str() else { return .Err(PROBE_FIELDS) }
+            p.ignore.push(id)
+        }
+    }
+    if v.get_view("diffraction") is .Some(d) {
+        probe_check_fields(d, ["enabled", "margin", "maxDetour", "maxEdges"])?
+        p.diffraction = probe_flag(d, "enabled", false)?
+        p.margin = probe_real(d, "margin", p.margin)?
+        p.max_detour = probe_real(d, "maxDetour", p.max_detour)?
+        p.max_edges = probe_count(d, "maxEdges", p.max_edges)?
+        if !(p.margin >= 0.02f32 && p.margin <= 2.0f32 && p.max_detour >= 0.5f32 && p.max_detour <= 100.0f32
+            && p.max_edges >= 1u32 && p.max_edges <= 8u32) {
+            return .Err("graphMix.spatial.occlusion.diffraction accepts margin 0.02–2 m, maxDetour 0.5–100 m and maxEdges 1–8")
+        }
+    }
+    .Ok(())
+}
+
+fn ProbeSettings.material(p: ProbeSettings, w: world.Physics, id: str) -> ProbeMaterial {
+    if id == world.GROUND_ID { return p.terrain }
+    if p.surfaces.get_view(id) is .Some(m) { return m.to_owned() }
+    if !p.layers.is_empty() && w.body(id) is .Some(b) {
+        for i in 0u64..p.layers.len() {
+            let (mask, m) = p.layers[i]
+            if (mask & b.layer) != 0u32 { return m }
+        }
+    }
+    p.fallback
+}
+
+fn validate_bank_zones(zones: [BankZone]) -> Result<(), str> {
+    for i in 0u64..zones.len() {
+        let z = zones[i]
+        let valid = world.valid_id(z.id) && z.fade >= 0.0f32 && z.fade <= 1000.0f32 && z.send >= 0.0f32 && z.send <= 1.0f32
+        if z.entity is .Some(id) && !world.valid_id(id) { valid = false }
+        for k in 0u64..3u64 {
+            if !(std.f32.abs(z.center[k]) <= 100000.0f32 && z.half_extents[k] >= 0.1f32 && z.half_extents[k] <= 10000.0f32) { valid = false }
+        }
+        for value in [z.room,z.damping,z.wall] {
+            if value is .Some(x) && !(x >= 0.0f32 && x <= 1.0f32) { valid = false }
+        }
+        if z.wall_lowpass is .Some(hz) && !(hz >= 20.0f32 && hz <= 20000.0f32) { valid = false }
+        for j in 0u64..i { if zones[j].id == z.id { valid = false; break } }
+        if !valid { return .Err("invalid audio zone ${z.id} (unique id, entity id, center, positive halfExtents, fade 0–1000 metres, send, room, damping and wall 0–1, wallLowpass 20–20000 Hz)") }
+    }
+    .Ok(())
+}
+
+fn BankSpatialConfig.validate_space(s: BankSpatialConfig, zones: [BankZone]) -> Result<(), str> {
+    if !(s.head_radius >= 0.05f32 && s.head_radius <= 0.15f32 && s.speed_of_sound >= 100.0f32 && s.speed_of_sound <= 2000.0f32
+        && s.air >= 0.0f32 && s.air <= 8.0f32 && s.doppler >= 0.0f32 && s.doppler <= 4.0f32)
+        || (s.distance is .Some(d) && !d.valid()) {
+        return .Err("graphMix.spatial accepts headRadius 0.05–0.15 m, speedOfSound 100–2000 m/s, air 0–8, doppler 0–4 and a valid distance model")
+    }
+    let ids = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..s.portals.len() {
+        let p = s.portals[i]
+        let valid = world.valid_id(p.id) && p.gain >= 0.0f32 && p.gain <= 1.0f32
+            && p.zones.len() >= 1u64 && p.zones.len() <= 2u64
+        if ids.insert(p.id.clone(), true) is .Some(_) { valid = false }
+        if p.zones.len() == 2u64 && p.zones[0u64] == p.zones[1u64] { valid = false }
+        for j in 0u64..p.zones.len() {
+            let found = false
+            for k in 0u64..zones.len() { if zones[k].id == p.zones[j] { found = true; break } }
+            if !found { valid = false; break }
+        }
+        for k in 0u64..3u64 {
+            if !(std.f32.abs(p.center[k]) <= 100000.0f32 && p.half_extents[k] >= 0.01f32 && p.half_extents[k] <= 1000.0f32) { valid = false }
+        }
+        if !valid { return .Err("invalid audio portal ${p.id} (unique id, one or two distinct graphMix.zones, center, positive halfExtents, gain 0–1)") }
+    }
+    .Ok(())
+}

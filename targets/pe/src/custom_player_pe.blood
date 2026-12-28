@@ -1,0 +1,761 @@
+/// Custom `pe` CLI/daemon workspace generator (`--target pe`): emits a full compilable `pe`
+/// binary linking ONLY the chosen `AuthorPlugin`s (zero unchosen plugin packages in
+/// `program/package.blood`, zero unchosen plugin references in `program/src/plugins.blood`) so
+/// `pe plugins list` on the built tool lists ONLY the chosen plugins.
+namespace pe
+
+/// Core non-plugin packages that every custom `pe` tool depends on.
+priv const PE_CORE_NEEDS: [str; 15] = [
+    "abi", "pe-math", "pe-codec", "pe-gpu-abi", "pe-plugin", "pe-script",
+    "art", "world", "interface", "engine",
+    "pe.ffi.codecs", "pe.ffi.net-tls", "pe.ffi.sqlite", "pe.ffi.pipe", "pe.ffi.wgpu",
+]
+
+/// Verified third-party `AuthorPlugin` package linked into a custom `pe` tool.
+pub struct ThirdPartyAuthorSpec {
+    pub package_name: str
+    pub namespace_name: str
+    pub struct_name: str
+    pub ctor_expr: str
+    pub command_names: Vec<str>
+}
+
+fn pe_build_words(release: bool) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("build")
+    out.push("pe.main")
+    if release { out.push("--release") }
+    else {
+        // Match the iterative CLI build. All chosen commands and host services
+        // stay linked, with strict floating-point behavior on both profiles.
+        out.push("--dev")
+        out.push("--opt")
+        out.push("0")
+    }
+    out.push("--fp-strict")
+    out
+}
+
+/// Package manifest for `pe-custom-pe`: core `pe` deps plus ONLY the chosen plugin packages.
+fn pe_tool_manifest(chosen_packages: [str], third_party_packages: [str]) -> str {
+    let out = "/// Written by `pe build --custom --target pe`.\nPackage {\n    name: \"${PE_TOOL_PACKAGE}\"\n"
+    out.push("    entry: \"pe.main\"\n    caps: [.Env, .Fs, .Process, .Clock, .Stdio, .Net, .Random]\n    ffi: Ffi {}\n    deps: [\n")
+    for name in ["abi", "pe-math", "pe-codec", "pe-gpu-abi", "pe-plugin"] {
+        out.push("        Dep { name: \"${name}\", caps: [] }\n")
+    }
+    out.push("        Dep { name: \"pe-script\", caps: [.Env, .Fs, .Process], allow_ffi: true }\n")
+    for name in ["art", "world", "interface"] {
+        out.push("        Dep { name: \"${name}\", caps: [] }\n")
+    }
+    out.push("        Dep { name: \"engine\", caps: [.Env, .Fs, .Process, .Clock, .Stdio], allow_ffi: true }\n")
+    for name in ["pe.ffi.codecs", "pe.ffi.net-tls", "pe.ffi.sqlite", "pe.ffi.pipe", "pe.ffi.wgpu"] {
+        out.push("        Dep { name: \"${name}\", allow_ffi: true }\n")
+    }
+    for i in 0u64..chosen_packages.len() {
+        out.push("        Dep { name: \"${chosen_packages[i]}\", caps: [] }\n")
+    }
+    for i in 0u64..third_party_packages.len() {
+        out.push("        Dep { name: \"${third_party_packages[i]}\", caps: [] }\n")
+    }
+    out.push("    ]\n}\n")
+    out
+}
+
+/// Constructor expression for first-party `AuthorPlugin` at catalog index `idx`.
+priv fn author_plugin_ctor(idx: u64) -> str {
+    if idx == IDX_OCEAN { return "pe_ocean.OceanAuthorPlugin {}" }
+    if idx == IDX_ATMOSPHERE { return "pe_atmosphere.AtmosphereAuthorPlugin {}" }
+    if idx == IDX_VFX { return "pe_vfx.VfxAuthorPlugin {}" }
+    if idx == IDX_CLOTH { return "pe_cloth.ClothAuthorPlugin {}" }
+    if idx == IDX_FLUIDS { return "pe_fluids.FluidsAuthorPlugin {}" }
+    if idx == IDX_VEGETATION { return "pe_vegetation.VegetationAuthorPlugin.new()" }
+    if idx == IDX_AUDIO { return "pe_audio.AudioAuthorPlugin {}" }
+    if idx == IDX_ANIMATION { return "pe_animation.AnimationAuthorPlugin {}" }
+    if idx == IDX_VEHICLES { return "pe_vehicles.VehiclesAuthorPlugin {}" }
+    if idx == IDX_DESTRUCTION { return "pe_destruction.DestructionAuthorPlugin.new()" }
+    if idx == IDX_CROWDS { return "pe_crowds.CrowdsAuthorPlugin {}" }
+    if idx == IDX_NETWORK { return "pe_network.NetworkAuthorPlugin {}" }
+    if idx == IDX_CINEMA { return "pe_cinema.CinemaAuthorPlugin {}" }
+    if idx == IDX_NAVIGATION { return "pe_navigation.NavigationAuthorPlugin {}" }
+    if idx == IDX_NPC { return "pe_npc.NpcAuthorPlugin {}" }
+    if idx == IDX_PCG { return "pe_pcg.PcgAuthorPlugin.new()" }
+    if idx == IDX_UI { return "pe_ui.UiAuthorPlugin {}" }
+    if idx == IDX_IMPORTERS { return "pe_importers.ImportersAuthorPlugin.new()" }
+    if idx == IDX_MODELER { return "pe_modeler.ModelerAuthorPlugin.new()" }
+    if idx == IDX_FLUID_STUDIO { return "pe_fluid_studio.FluidStudioAuthorPlugin {}" }
+    if idx == IDX_LIGHT_BAKER { return "pe_light_baker.LightBakerPlugin {}" }
+    if idx == IDX_TERRAIN { return "pe_terrain.TerrainAuthorDesc {}" }
+    ""
+}
+
+/// Constant identifier name for catalog index `idx`.
+priv fn idx_const_name(idx: u64) -> str {
+    if idx == IDX_OCEAN { return "IDX_OCEAN" }
+    if idx == IDX_ATMOSPHERE { return "IDX_ATMOSPHERE" }
+    if idx == IDX_VFX { return "IDX_VFX" }
+    if idx == IDX_CLOTH { return "IDX_CLOTH" }
+    if idx == IDX_FLUIDS { return "IDX_FLUIDS" }
+    if idx == IDX_VEGETATION { return "IDX_VEGETATION" }
+    if idx == IDX_AUDIO { return "IDX_AUDIO" }
+    if idx == IDX_ANIMATION { return "IDX_ANIMATION" }
+    if idx == IDX_VEHICLES { return "IDX_VEHICLES" }
+    if idx == IDX_DESTRUCTION { return "IDX_DESTRUCTION" }
+    if idx == IDX_CROWDS { return "IDX_CROWDS" }
+    if idx == IDX_NETWORK { return "IDX_NETWORK" }
+    if idx == IDX_CINEMA { return "IDX_CINEMA" }
+    if idx == IDX_NAVIGATION { return "IDX_NAVIGATION" }
+    if idx == IDX_NPC { return "IDX_NPC" }
+    if idx == IDX_PCG { return "IDX_PCG" }
+    if idx == IDX_UI { return "IDX_UI" }
+    if idx == IDX_IMPORTERS { return "IDX_IMPORTERS" }
+    if idx == IDX_MODELER { return "IDX_MODELER" }
+    if idx == IDX_FLUID_STUDIO { return "IDX_FLUID_STUDIO" }
+    if idx == IDX_LIGHT_BAKER { return "IDX_LIGHT_BAKER" }
+    if idx == IDX_TERRAIN { return "IDX_TERRAIN" }
+    "0u64"
+}
+
+priv fn format_str_array(items: [str]) -> str {
+    let out = "["
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push("\"${items[i]}\"")
+    }
+    out.push("]")
+    out
+}
+
+/// Detects a third-party `pe_plugin.AuthorPlugin` implementation in a package's `.blood` sources.
+fn inspect_author_plugin(
+    files: pe_codec.SortedMap<Vec<u8>>,
+    pkg_name: str,
+    ns_name: str,
+) -> Result<ThirdPartyAuthorSpec, engine.EngineFault> {
+    let struct_name = ""
+    let has_new = false
+    let cmd_names = Vec.new<str>()
+    let names = files.keys_view()
+    for i in 0u64..names.len() {
+        if !names[i].ends_with(".blood") || names[i].ends_with("_tests.blood") { continue }
+        let text = text_of(files, names[i])
+        if !text.contains("namespace ${ns_name}\n") { continue }
+        if struct_name.is_empty() {
+            let marker = "impl pe_plugin.AuthorPlugin for "
+            if (try std.text.find(text, marker)) is .Ok(at) {
+                let tail = text[at + marker.len()..text.len()].trim()
+                let bytes: [u8] = tail
+                let end = 0u64
+                while end < bytes.len() && bytes[end] != 32u8 && bytes[end] != 123u8 && bytes[end] != 10u8 { end += 1u64 }
+                struct_name = tail[0u64..end].clone()
+            }
+        }
+        // Extract literal `CommandDef { name: "..." }` registrations for owner-map indexing
+        let search_at: u64 = 0u64
+        loop {
+            let .Ok(cd_at) = (try std.text.find_from(text, "CommandDef {", search_at)) else { break }
+            let cd_end = after_braces(text, cd_at)
+            if (try std.text.find_from(text, "name:", cd_at)) is .Ok(nat) && nat < cd_end {
+                let cname = quoted_from(text, nat)
+                if !cname.is_empty() && !cmd_names.contains(cname) { cmd_names.push(move cname) }
+            }
+            search_at = cd_end
+        }
+    }
+    if struct_name.is_empty() {
+        return .Err(refuse("the package '${pkg_name}' holds no authoring plugin (expected 'impl pe_plugin.AuthorPlugin for <Struct>' in namespace ${ns_name})"))
+    }
+    for i in 0u64..names.len() {
+        if !names[i].ends_with(".blood") || names[i].ends_with("_tests.blood") { continue }
+        let text = text_of(files, names[i])
+        if text.contains("pub fn ${struct_name}.new()") { has_new = true }
+    }
+    let ctor = if has_new { "${ns_name}.${struct_name}.new()" } else { "${ns_name}.${struct_name} {}" }
+    .Ok(ThirdPartyAuthorSpec {
+        package_name: pkg_name.clone()
+        namespace_name: ns_name.clone()
+        struct_name: move struct_name
+        ctor_expr: move ctor
+        command_names: move cmd_names
+    })
+}
+
+/// Generates a pruned `program/src/plugins.blood` for a custom `pe` tool that ONLY imports,
+/// compiles, registers, and dispatches the selected first-party & third-party `AuthorPlugin`s.
+fn pe_pruned_plugins_blood(filter: PluginFilter, third_party: [ThirdPartyAuthorSpec]) -> str {
+    let cat = plugin_catalog()
+    let compiled_count = filter.count() + third_party.len()
+
+    let catalog_lines = ""
+    let cmd_branches = ""
+    let reg_lines = ""
+    let reg_cmds_lines = ""
+    let reg_schemas_lines = ""
+    let exec_lines = ""
+    let enrich = ""
+
+    for i in 0u64..cat.len() {
+        let e = cat[i]
+        let is_on = filter.has(i)
+        let idx_c = idx_const_name(i)
+        let req_arr = format_str_array(e.required_deps.view_of())
+        let opt_arr = format_str_array(e.optional_deps.view_of())
+        let comp_s = if is_on { "true" } else { "false" }
+        let ren_s = if e.supports_render { "true" } else { "false" }
+        let auth_s = if e.supports_author { "true" } else { "false" }
+        catalog_lines.push("    out.push(mk_entry(${idx_c}, \"${e.id}\", \"${e.alias}\", ${ren_s}, \"${e.package_name}\", \"${e.namespace_name}\", ${auth_s}, \"${e.rel_path}\", ${comp_s}, ${req_arr}, ${opt_arr}))\n")
+
+        if is_on {
+            let cmds = command_names_for_plugin(i)
+            let ctor = author_plugin_ctor(i)
+            cmd_branches.push("    if idx == ${idx_c} {\n        push_literal_names(mut out, ${format_str_array(cmds.view_of())})\n    }\n")
+            reg_lines.push("    if filter.has(${idx_c}) {\n        list.push(register_and_index_one(mut host, ${idx_c}, cat[${idx_c}], ${ctor})?)\n    }\n")
+            if i == IDX_IMPORTERS {
+                reg_lines.push("    if filter.has(IDX_IMPORTERS) { host.model_reader = .Some(pe_plugin.ModelReader { cook: read_exchange_model }) }\n")
+            }
+            if i == IDX_MODELER {
+                reg_lines.push("    if filter.has(IDX_MODELER) { host.merge_hook = .Some(engine.MergeHook { join: model_merge_join }); host.kit_library_hook = .Some(engine.KitLibraryHook { process: pe_modeler.parts_kit }); host.guides.push(engine.GuideReader { read: pe_modeler.guide_topic, topics: pe_modeler.guide_topics, search_words: pe_modeler.guide_search_words }) }\n")
+            }
+            if i == IDX_FLUID_STUDIO {
+                reg_lines.push("    if filter.has(IDX_FLUID_STUDIO) { host.guides.push(engine.GuideReader { read: pe_fluid_studio.lookup_fluid_guide, topics: pe_fluid_studio.fluid_topics, search_words: pe_fluid_studio.fluid_search_words }) }\n")
+            }
+            reg_cmds_lines.push("        if p.filter.has(${idx_c}) { pe_plugin.AuthorPlugin.register_commands(${ctor}, mut reg)? }\n")
+            reg_schemas_lines.push("        if p.filter.has(${idx_c}) { pe_plugin.AuthorPlugin.register_schemas(${ctor}, mut reg)? }\n")
+            enrich.push("        if idx == ${idx_c} { return pe_plugin.AuthorPlugin.enrich_input_schema(${ctor}, name, schema) }\n")
+            exec_lines.push("        if idx == ${idx_c} { return pe_plugin.AuthorPlugin.execute_command(${ctor}, mut ctx, cmd, clean_args)? }\n")
+        }
+    }
+
+    let tp_reg_lines = ""
+    let tp_reg_cmds = ""
+    let tp_reg_schemas = ""
+    let tp_exec_lines = ""
+    let tp_enrich = ""
+    for i in 0u64..third_party.len() {
+        let tp = third_party[i]
+        let tp_idx = CATALOG_COUNT + i
+        let cmd_arr = format_str_array(tp.command_names.view_of())
+        tp_reg_lines.push("    list.push(register_and_index_third_party(mut host, ${tp_idx}u64, \"${tp.package_name}\", ${cmd_arr}, ${tp.ctor_expr})?)\n")
+        tp_reg_cmds.push("        pe_plugin.AuthorPlugin.register_commands(${tp.ctor_expr}, mut reg)?\n")
+        tp_reg_schemas.push("        pe_plugin.AuthorPlugin.register_schemas(${tp.ctor_expr}, mut reg)?\n")
+        for ci in 0u64..tp.command_names.len() {
+            tp_enrich.push("        if name == \"${tp.command_names[ci]}\" { return pe_plugin.AuthorPlugin.enrich_input_schema(${tp.ctor_expr}, name, schema) }\n")
+            tp_exec_lines.push("        if cmd == \"${tp.command_names[ci]}\" { return pe_plugin.AuthorPlugin.execute_command(${tp.ctor_expr}, mut ctx, cmd, clean_args)? }\n")
+        }
+    }
+
+    PE_PLUGINS_TEMPLATE
+        .replace("@COMPILED_COUNT", "${compiled_count}u64")
+        .replace("@CATALOG_LINES", catalog_lines)
+        .replace("@CMD_BRANCHES", cmd_branches)
+        .replace("@REG_LINES", reg_lines)
+        .replace("@TP_REG_LINES", tp_reg_lines)
+        .replace("@REG_CMDS_LINES", reg_cmds_lines)
+        .replace("@TP_REG_CMDS", tp_reg_cmds)
+        .replace("@REG_SCHEMAS_LINES", reg_schemas_lines)
+        .replace("@ENRICH",enrich).replace("@TP_ENRICH",tp_enrich)
+        .replace("@TP_REG_SCHEMAS", tp_reg_schemas)
+        .replace("@EXEC_LINES", exec_lines)
+        .replace("@TP_EXEC_LINES", tp_exec_lines)
+}
+
+priv const PE_PLUGINS_TEMPLATE: str = r#"/// Written by `pe build --custom --target pe`: pruned plugin catalog and bundle linking ONLY
+/// the selected compiled `AuthorPlugin` packages.
+namespace pe
+
+pub const IDX_OCEAN: u64               = 0u64
+pub const IDX_ATMOSPHERE: u64          = 1u64
+pub const IDX_VFX: u64                 = 2u64
+pub const IDX_CLOTH: u64               = 3u64
+pub const IDX_FLUIDS: u64              = 4u64
+pub const IDX_VEGETATION: u64          = 5u64
+pub const IDX_AUDIO: u64               = 6u64
+pub const IDX_ANIMATION: u64           = 7u64
+pub const IDX_VEHICLES: u64            = 8u64
+pub const IDX_DESTRUCTION: u64         = 9u64
+pub const IDX_CROWDS: u64              = 10u64
+pub const IDX_NETWORK: u64             = 11u64
+pub const IDX_CINEMA: u64              = 12u64
+pub const IDX_NAVIGATION: u64          = 13u64
+pub const IDX_NPC: u64                 = 14u64
+pub const IDX_PCG: u64                 = 15u64
+pub const IDX_UI: u64                  = 16u64
+pub const IDX_IMPORTERS: u64           = 17u64
+pub const IDX_MODELER: u64             = 18u64
+pub const IDX_FLUID_STUDIO: u64        = 19u64
+pub const IDX_LIGHT_BAKER: u64         = 20u64
+pub const IDX_TERRAIN: u64             = 21u64
+
+pub const CATALOG_COUNT: u64 = 22u64
+pub const COMPILED_PLUGIN_COUNT: u64 = @COMPILED_COUNT
+
+@derive(Copy, Eq, Show)
+pub enum BuildTarget {
+    Web
+    Desktop
+    Pe
+}
+
+pub fn BuildTarget.parse(raw: str) -> Result<BuildTarget, engine.EngineFault> {
+    let low = engine.ascii_lower(raw.trim())
+    if low == "web" { return .Ok(.Web) }
+    if low == "desktop" { return .Ok(.Desktop) }
+    if low == "pe" { return .Ok(.Pe) }
+    .Err(engine.EngineFault.new(
+        "invalid_request",
+        "unsupported build target '${raw}'; choose web, desktop, or pe",
+    ))
+}
+
+pub fn BuildTarget.as_str(t: BuildTarget) -> str {
+    match t {
+        .Web => "web"
+        .Desktop => "desktop"
+        .Pe => "pe"
+    }
+}
+
+pub fn BuildTarget.entry_rel_path(t: BuildTarget) -> str {
+    match t {
+        .Web => "src/lib.blood"
+        .Desktop | .Pe => "src/main.blood"
+    }
+}
+
+pub struct PluginCatalogEntry {
+    pub index: u64
+    pub id: str
+    pub alias: str
+    pub package_name: str
+    pub namespace_name: str
+    pub rel_path: str
+    pub supports_render: bool
+    pub supports_author: bool
+    pub compiled: bool
+    pub required_deps: Vec<str>
+    pub optional_deps: Vec<str>
+}
+
+pub fn PluginCatalogEntry.supports_target(e: PluginCatalogEntry, target: BuildTarget) -> bool {
+    match target {
+        .Web | .Desktop => e.supports_render
+        .Pe => e.supports_author
+    }
+}
+
+priv fn mk_entry(
+    index: u64,
+    id: str,
+    alias: str,
+    supports_render: bool,
+    package_name: str,
+    namespace_name: str,
+    supports_author: bool,
+    rel_path: str,
+    compiled: bool,
+    req: [str],
+    opt: [str],
+) -> PluginCatalogEntry {
+    let r = Vec.with_capacity<str>(req.len())
+    for i in 0u64..req.len() { r.push(req[i].clone()) }
+    let o = Vec.with_capacity<str>(opt.len())
+    for i in 0u64..opt.len() { o.push(opt[i].clone()) }
+    PluginCatalogEntry {
+        index
+        id: id.clone()
+        alias: alias.clone()
+        package_name: package_name.clone()
+        namespace_name: namespace_name.clone()
+        rel_path: rel_path.clone()
+        supports_render
+        supports_author
+        compiled
+        required_deps: move r
+        optional_deps: move o
+    }
+}
+
+pub fn plugin_catalog() -> Vec<PluginCatalogEntry> {
+    let out = Vec.with_capacity<PluginCatalogEntry>(CATALOG_COUNT)
+@CATALOG_LINES    out
+}
+
+pub fn lookup_catalog_index(id_or_alias: str) -> Option<u64> {
+    let trimmed = id_or_alias.trim()
+    let cat = plugin_catalog()
+    for i in 0u64..cat.len() {
+        let e = cat[i]
+        if e.id == trimmed || (e.alias.len() > 0u64 && e.alias == trimmed) || e.package_name == trimmed {
+            return .Some(e.index)
+        }
+    }
+    .None
+}
+
+pub fn known_plugin_ids_csv() -> str {
+    let cat = plugin_catalog()
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0u64..cat.len() {
+        if i > 0u64 { b.push_str(", ") }
+        b.push_str(cat[i].id)
+    }
+    b.into_str_lossy()
+}
+
+@derive(Copy, Eq, Show)
+pub struct PluginFilter {
+    pub bits: u64
+}
+
+pub fn PluginFilter.none() -> PluginFilter { PluginFilter { bits: 0u64 } }
+
+pub fn PluginFilter.all_compiled() -> PluginFilter {
+    let cat = plugin_catalog()
+    let mask: u64 = 0u64
+    for i in 0u64..cat.len() {
+        if cat[i].compiled { mask = mask | (1u64 << cat[i].index) }
+    }
+    PluginFilter { bits: mask }
+}
+
+pub fn PluginFilter.all_for_target(target: BuildTarget) -> PluginFilter {
+    let cat = plugin_catalog()
+    let mask: u64 = 0u64
+    for i in 0u64..cat.len() {
+        if cat[i].supports_target(target) { mask = mask | (1u64 << cat[i].index) }
+    }
+    PluginFilter { bits: mask }
+}
+
+@inline
+pub fn PluginFilter.has(f: PluginFilter, idx: u64) -> bool { (f.bits & (1u64 << idx)) != 0u64 }
+
+@inline
+pub fn PluginFilter.with_index(f: PluginFilter, idx: u64) -> PluginFilter { PluginFilter { bits: f.bits | (1u64 << idx) } }
+
+pub fn PluginFilter.count(f: PluginFilter) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..CATALOG_COUNT {
+        if f.has(i) { n += 1u64 }
+    }
+    n
+}
+
+pub fn PluginFilter.parse_csv(
+    csv: str,
+    target: BuildTarget,
+    require_compiled: bool,
+) -> Result<PluginFilter, engine.EngineFault> {
+    let trimmed = csv.trim()
+    if trimmed.len() == 0u64 || trimmed == "none" { return .Ok(PluginFilter.none()) }
+    if trimmed == "all" || trimmed == "*" {
+        return .Ok(if require_compiled { PluginFilter.all_compiled() } else { PluginFilter.all_for_target(target) })
+    }
+    let cat = plugin_catalog()
+    let mask: u64 = 0u64
+    let parts = trimmed.split(",")
+    for i in 0u64..parts.len() {
+        let tok = parts[i].trim()
+        if tok.len() == 0u64 { continue }
+        let .Some(idx) = lookup_catalog_index(tok) else {
+            return .Err(engine.EngineFault.new(
+                "unknown_plugin",
+                "unknown plugin '${tok}'; known plugins: ${known_plugin_ids_csv()}",
+            ))
+        }
+        let e = cat[idx]
+        if !e.supports_target(target) {
+            return .Err(engine.EngineFault.new(
+                "unsupported_plugin_target",
+                "plugin '${e.id}' is not supported on target '${target.as_str()}'",
+            ))
+        }
+        if require_compiled && !e.compiled {
+            return .Err(engine.EngineFault.new(
+                "plugin_pending",
+                "plugin '${e.id}' is not compiled into this custom pe binary",
+            ))
+        }
+        mask = mask | (1u64 << idx)
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0u64..cat.len() {
+            if (mask & (1u64 << i)) == 0u64 { continue }
+            let e = cat[i]
+            for di in 0u64..e.required_deps.len() {
+                if lookup_catalog_index(e.required_deps[di]) is .Some(didx) {
+                    if (mask & (1u64 << didx)) == 0u64 {
+                        if !cat[didx].supports_target(target) {
+                            return .Err(engine.EngineFault.new(
+                                "unsupported_plugin_target",
+                                "required dependency '${cat[didx].id}' of '${e.id}' is not supported on target '${target.as_str()}'",
+                            ))
+                        }
+                        if require_compiled && !cat[didx].compiled {
+                            return .Err(engine.EngineFault.new(
+                                "plugin_pending",
+                                "required dependency '${cat[didx].id}' of '${e.id}' is not compiled into this custom pe binary",
+                            ))
+                        }
+                        mask = mask | (1u64 << didx)
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    .Ok(PluginFilter { bits: mask })
+}
+
+pub fn PluginFilter.enabled_ids(f: PluginFilter) -> Vec<str> {
+    let cat = plugin_catalog()
+    let out = Vec.new<str>()
+    for i in 0u64..cat.len() {
+        if f.has(i) { out.push(cat[i].id.clone()) }
+    }
+    out
+}
+
+priv fn push_literal_names(mut out: Vec<str>, names: [str]) {
+    for i in 0u64..names.len() { out.push(names[i].clone()) }
+}
+
+pub fn command_names_for_plugin(idx: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+@CMD_BRANCHES    out
+}
+
+pub struct RegisteredPluginInfo {
+    pub index: u64
+    pub id: str
+    pub package_name: str
+    pub commands_added: u64
+    pub schemas_added: u64
+    pub supports_render: bool
+    pub supports_author: bool
+    pub command_names: Vec<str>
+}
+
+pub struct PluginRegistrationSummary {
+    pub filter: PluginFilter
+    pub plugins: Vec<RegisteredPluginInfo>
+    pub total_plugins: u64
+    pub total_commands: u64
+    pub total_schemas: u64
+    pub collisions: u64
+}
+
+pub fn PluginRegistrationSummary.to_json(s: PluginRegistrationSummary, include_commands: bool) -> str {
+    let jb = engine.JsonOut.with_capacity(2048u64)
+    jb.push_raw("{\"totalPlugins\":")
+    jb.push_u64(s.total_plugins)
+    jb.push_raw(",\"compiledPlugins\":")
+    jb.push_u64(COMPILED_PLUGIN_COUNT)
+    jb.push_raw(",\"totalCommands\":")
+    jb.push_u64(s.total_commands)
+    jb.push_raw(",\"totalSchemas\":")
+    jb.push_u64(s.total_schemas)
+    jb.push_raw(",\"collisions\":")
+    jb.push_u64(s.collisions)
+    jb.push_raw(",\"reservedSlots\":[],\"plugins\":[")
+    for i in 0u64..s.plugins.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let p = s.plugins[i]
+        jb.push_raw("{\"id\":")
+        jb.push_str(p.id)
+        jb.push_raw(",\"package\":")
+        jb.push_str(p.package_name)
+        jb.push_raw(",\"commands\":")
+        jb.push_u64(p.commands_added)
+        jb.push_raw(",\"schemas\":")
+        jb.push_u64(p.schemas_added)
+        jb.push_raw(",\"supportsRender\":")
+        jb.push_bool(p.supports_render)
+        jb.push_raw(",\"supportsAuthor\":")
+        jb.push_bool(p.supports_author)
+        if include_commands {
+            jb.push_raw(",\"commandNames\":")
+            jb.push_str_list(p.command_names.view_of())
+        }
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("]}")
+    jb.into_str()
+}
+
+priv fn register_and_index_one<P: pe_plugin.AuthorPlugin>(
+    mut host: engine.EnginePluginHost,
+    idx: u64,
+    entry: PluginCatalogEntry,
+    plugin: P,
+) -> Result<RegisteredPluginInfo, engine.EngineFault> {
+    let schemas_before = host.schemas.len()
+    let added = host.register_plugin<P>(plugin)?
+    let schemas_after = host.schemas.len()
+    let pid = pe_plugin.AuthorPlugin.id(plugin).as_str()
+    let names = command_names_for_plugin(idx)
+    for i in 0u64..names.len() { host.index_command(pid, names[i])? }
+    if names.len() != added {
+        return .Err(engine.EngineFault.new(
+            "plugin_index_mismatch",
+            "plugin '${entry.id}' registered ${added} commands but command index listed ${names.len()}",
+        ))
+    }
+    .Ok(RegisteredPluginInfo {
+        index: idx
+        id: entry.id.clone()
+        package_name: entry.package_name.clone()
+        commands_added: added
+        schemas_added: schemas_after - schemas_before
+        supports_render: entry.supports_render
+        supports_author: entry.supports_author
+        command_names: move names
+    })
+}
+
+priv fn register_and_index_third_party<P: pe_plugin.AuthorPlugin>(
+    mut host: engine.EnginePluginHost,
+    idx: u64,
+    pkg_name: str,
+    cmd_list: [str],
+    plugin: P,
+) -> Result<RegisteredPluginInfo, engine.EngineFault> {
+    let schemas_before = host.schemas.len()
+    let added = host.register_plugin<P>(plugin)?
+    let schemas_after = host.schemas.len()
+    let pid = pe_plugin.AuthorPlugin.id(plugin).as_str()
+    let names = Vec.with_capacity<str>(cmd_list.len())
+    for i in 0u64..cmd_list.len() {
+        host.index_command(pid, cmd_list[i])?
+        names.push(cmd_list[i].clone())
+    }
+    .Ok(RegisteredPluginInfo {
+        index: idx
+        id: pid.clone()
+        package_name: pkg_name.clone()
+        commands_added: added
+        schemas_added: schemas_after - schemas_before
+        supports_render: false
+        supports_author: true
+        command_names: move names
+    })
+}
+
+pub fn register_stock_plugins(
+    mut host: engine.EnginePluginHost,
+    filter: PluginFilter,
+) -> Result<PluginRegistrationSummary, engine.EngineFault> {
+    let cat = plugin_catalog()
+    let list = Vec.new<RegisteredPluginInfo>()
+    let cmds_before = host.commands.len()
+    let schemas_before = host.schemas.len()
+@REG_LINES@TP_REG_LINES    let total_plugins = list.len()
+    .Ok(PluginRegistrationSummary {
+        filter
+        plugins: move list
+        total_plugins
+        total_commands: host.commands.len() - cmds_before
+        total_schemas: host.schemas.len() - schemas_before
+        collisions: 0u64
+    })
+}
+
+@derive(Copy, Eq, Show)
+pub struct StockPluginBundle {
+    pub filter: PluginFilter
+}
+
+pub fn StockPluginBundle.new(filter: PluginFilter) -> StockPluginBundle {
+    StockPluginBundle { filter }
+}
+
+priv fn plugin_index_for_command(cmd: str) -> Option<u64> {
+    if cmd.starts_with("ocean.") || cmd.starts_with("water.") { return .Some(IDX_OCEAN) }
+    if cmd.starts_with("atmosphere.") { return .Some(IDX_ATMOSPHERE) }
+    if cmd.starts_with("vfx.") { return .Some(IDX_VFX) }
+    if cmd.starts_with("cloth.") { return .Some(IDX_CLOTH) }
+    if cmd.starts_with("fluids.") { return .Some(IDX_FLUIDS) }
+    if cmd.starts_with("vegetation.") { return .Some(IDX_VEGETATION) }
+    if cmd.starts_with("audio.") { return .Some(IDX_AUDIO) }
+    if cmd.starts_with("animation.") { return .Some(IDX_ANIMATION) }
+    if cmd.starts_with("vehicles.") { return .Some(IDX_VEHICLES) }
+    if cmd.starts_with("destruction.") { return .Some(IDX_DESTRUCTION) }
+    if cmd.starts_with("crowds.") { return .Some(IDX_CROWDS) }
+    if cmd.starts_with("network.") { return .Some(IDX_NETWORK) }
+    if cmd.starts_with("sequence.") || cmd.starts_with("film.") || cmd == "view.arm" { return .Some(IDX_CINEMA) }
+    if cmd.starts_with("navigation.") { return .Some(IDX_NAVIGATION) }
+    if cmd.starts_with("npc.") { return .Some(IDX_NPC) }
+    if cmd.starts_with("geometry.") { return .Some(IDX_PCG) }
+    if cmd.starts_with("ui.") { return .Some(IDX_UI) }
+    if cmd.starts_with("fab.") || cmd.starts_with("models.") || cmd.starts_with("import.") { return .Some(IDX_IMPORTERS) }
+    if cmd.starts_with("model.") || cmd == "scene.lint" { return .Some(IDX_MODELER) }
+    if cmd.starts_with("fluid.") { return .Some(IDX_FLUID_STUDIO) }
+    if cmd == "scene.bake" || cmd == "scene.bakes" { return .Some(IDX_LIGHT_BAKER) }
+    if cmd.starts_with("terrain.") { return .Some(IDX_TERRAIN) }
+    .None
+}
+
+priv fn strip_session_envelope(args_json: str) -> str {
+    let trimmed = args_json.trim()
+    if trimmed.len() == 0u64 { return "{}" }
+    let parsed = std.json.Value.parse(trimmed) catch {
+        std.json.Bad { .. } => return args_json.clone()
+    }
+    let .Object { keys, values } = parsed else { return args_json.clone() }
+    let has_sess = for i in 0u64..keys.len() {
+        if keys[i] == "session" { break true }
+    } else { false }
+    if !has_sess { return args_json.clone() }
+    let jb = engine.JsonOut.with_capacity(trimmed.len())
+    jb.push_byte(123u8)
+    let emitted: u64 = 0u64
+    for i in 0u64..keys.len() {
+        if keys[i] == "session" { continue }
+        if emitted > 0u64 { jb.push_byte(44u8) }
+        jb.push_str(keys[i])
+        jb.push_byte(58u8)
+        jb.push_raw(std.json.encode<std.json.Value>(values[i]))
+        emitted += 1u64
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+impl pe_plugin.AuthorPlugin for StockPluginBundle {
+    fn id(_p: StockPluginBundle) -> pe_plugin.PluginId {
+        pe_plugin.PluginId.from_str_unchecked("pe-custom-bundle")
+    }
+
+    fn register_commands(p: StockPluginBundle, mut reg: pe_plugin.CommandRegistry) fails { pe_plugin.PluginError } {
+@REG_CMDS_LINES@TP_REG_CMDS    }
+
+    fn register_schemas(p: StockPluginBundle, mut reg: pe_plugin.SchemaRegistry) fails { pe_plugin.PluginError } {
+@REG_SCHEMAS_LINES@TP_REG_SCHEMAS    }
+
+    fn enrich_input_schema(p: StockPluginBundle, name: str, schema: std.json.Value) -> std.json.Value {
+@TP_ENRICH        let .Some(idx) = plugin_index_for_command(name) else { return schema.clone() }
+        if !p.filter.has(idx) { return schema.clone() }
+@ENRICH        schema.clone()
+    }
+
+    fn execute_command(
+        p: StockPluginBundle,
+        mut ctx: pe_plugin.AuthorCtx,
+        cmd: str,
+        args_json: str,
+    ) -> str fails { pe_plugin.PluginError } {
+        let clean_args = strip_session_envelope(args_json)
+@TP_EXEC_LINES        let .Some(idx) = plugin_index_for_command(cmd) else {
+            fail pe_plugin.PluginError.UnknownMethod { plugin: "pe-custom-bundle", method: cmd.clone() }
+        }
+        if !p.filter.has(idx) {
+            fail pe_plugin.PluginError.UnknownMethod {
+                plugin: "pe-custom-bundle",
+                method: "${cmd} (not linked into this custom pe build)",
+            }
+        }
+@EXEC_LINES        fail pe_plugin.PluginError.UnknownMethod { plugin: "pe-custom-bundle", method: cmd.clone() }
+    }
+}
+"#

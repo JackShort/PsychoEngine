@@ -1,0 +1,475 @@
+/// Project Model Asset Resolver for Fluid Studio — exact 1:1 port of
+/// `origin/main:plugins/fluid-studio/src/author/models.rs`.
+/// Resolves `model("id", { parts, scale, clip, pace, once, hollow, layer })` references against
+/// project `assets/<id>.asset.json` + stored `VMD1` (`art.ModelFile`) bytes via `AuthorCtx`,
+/// samples `world.Rig` animations at 30 Hz, computes triangle deduplication, wall thickness,
+/// and produces open-surface / thin-wall notices.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_fluid_studio
+
+priv const MODEL_CLIP_RATE: f32 = 30.0f32
+priv const MODEL_FORMATS: [str; 4] = ["glb", "gltf", "model", "prototype"]
+
+priv fn is_model_format(fmt: str) -> bool {
+    for i in 0u64..4u64 { if MODEL_FORMATS[i] == fmt { return true } }
+    false
+}
+
+priv fn str_vec_contains(xs: [str], val: str) -> bool {
+    for i in 0u64..xs.len() { if xs[i] == val { return true } }
+    false
+}
+
+priv fn sort_dedup_strs(move xs: Vec<str>) -> Vec<str> {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > xs[j] {
+            xs.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    let out = Vec.with_capacity<str>(n)
+    for k in 0u64..n {
+        if k == 0u64 || xs[k] != xs[k - 1u64] { out.push(xs[k].clone()) }
+    }
+    out
+}
+
+priv fn piece_matches_parts(piece: art.Piece, rig: world.Rig, parts: [str]) -> bool {
+    if parts.is_empty() { return true }
+    if piece.material_name is .Some(mn) {
+        if str_vec_contains(parts, mn) { return true }
+    }
+    if piece.node is .Some(ni) {
+        if ni < rig.nodes.len() && str_vec_contains(parts, rig.nodes[ni].name) { return true }
+    }
+    false
+}
+
+@derive(Copy, Eq)
+priv struct CornerKey {
+    p0: u32
+    p1: u32
+    p2: u32
+    has_node: bool
+    node: u64
+    has_skin: bool
+    skin: u64
+    joints: [u16; 4]
+    weights: [u8; 4]
+}
+
+@overflow(wrap)
+@deterministic
+priv fn hash_corner_key(k: CornerKey) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let mix = |acc: u64, v: u64| -> u64 { (acc ^ v) * 1099511628211u64 }
+    h = mix(h, k.p0.to_u64()); h = mix(h, k.p1.to_u64()); h = mix(h, k.p2.to_u64())
+    h = mix(h, if k.has_node { k.node + 1u64 } else { 0u64 })
+    h = mix(h, if k.has_skin { k.skin + 1u64 } else { 0u64 })
+    h = mix(h, k.joints[0u64].to_u64() | (k.joints[1u64].to_u64() << 16u64) | (k.joints[2u64].to_u64() << 32u64) | (k.joints[3u64].to_u64() << 48u64))
+    h = mix(h, k.weights[0u64].to_u64() | (k.weights[1u64].to_u64() << 8u64) | (k.weights[2u64].to_u64() << 16u64) | (k.weights[3u64].to_u64() << 24u64))
+    h
+}
+
+/// Extracts a `StudioMesh` (deduplicated triangles + 30 Hz posed keyframes) from an `art.ModelFile`
+/// matching `origin/main:plugins/fluid-studio/src/author/models.rs::read` 1:1.
+@deterministic
+pub fn read_model_file(mf: art.ModelFile, m: ModelSpec) -> StudioMesh fails { Fault } {
+    let model = mf.model
+    let rig = model.rig
+    let clip: Option<u64> = match m.clip {
+        .None => .None
+        .Some(cname) => {
+            if rig.clips.is_empty() {
+                fail Fault.new("no_clip", "The model `${m.name}` has no clips.")
+                    .with_fix("Leave out clip, or move the model with .path([[0, [0, 0, 0]], ...])")
+            }
+            let cnames = Vec.with_capacity<str>(rig.clips.len())
+            let found: Option<u64> = .None
+            for i in 0u64..rig.clips.len() {
+                cnames.push(rig.clips[i].name.clone())
+                if rig.clips[i].name == cname && found is .None { found = .Some(i) }
+            }
+            match found {
+                .Some(ci) => .Some(ci)
+                .None => fail unknown("clip", cname, cnames.view_of())
+            }
+        }
+    }
+    let use_detail = model.detail is .Some(_)
+    let whole = Vec.new<u64>()
+    let raw_names = Vec.new<str>()
+    for i in 0u64..model.pieces.len() {
+        let p = model.pieces[i]
+        if p.tress is .Some(.Strands) { continue }
+        whole.push(i)
+        if p.material_name is .Some(mn) {
+            if !mn.is_empty() { raw_names.push(mn.clone()) }
+        }
+        if p.node is .Some(ni) {
+            if ni < rig.nodes.len() && !rig.nodes[ni].name.is_empty() {
+                raw_names.push(rig.nodes[ni].name.clone())
+            }
+        }
+    }
+    let part_names = sort_dedup_strs(move raw_names)
+    for i in 0u64..m.parts.len() {
+        if !str_vec_contains(part_names.view_of(), m.parts[i]) {
+            fail unknown("part", m.parts[i], part_names.view_of())
+        }
+    }
+
+    // Open-addressed hash table for corner deduplication across seams
+    let stream_v = if use_detail { mf.detail.vertices.view_of() } else { mf.stream.vertices.view_of() }
+    let stream_i = if use_detail { mf.detail.indices.view_of() } else { mf.stream.indices.view_of() }
+    let est_verts = stream_v.len()
+    let cap: u64 = 256u64
+    while cap < est_verts * 2u64 + 16u64 { cap *= 2u64 }
+    let mask = cap - 1u64
+    let ht_used = Vec.filled<bool>(cap, false)
+    let ht_key = Vec.filled<CornerKey>(cap, CornerKey { p0: 0u32, p1: 0u32, p2: 0u32, has_node: false, node: 0u64, has_skin: false, skin: 0u64, joints: [0u16; 4], weights: [0u8; 4] })
+    let ht_val = Vec.filled<u32>(cap, 0u32)
+
+    let corners = Vec.new<(u32, u64)>()
+    let triangles = Vec.new<[u32; 3]>()
+
+    for wi in 0u64..whole.len() {
+        let pi = whole[wi]
+        let piece = model.pieces[pi]
+        if !piece_matches_parts(piece, rig, m.parts.view_of()) { continue }
+        let span = if use_detail { model.range(.Fine { step: 0u64 }, pi) } else { [piece.first, piece.count] }
+        let first = span[0u64].to_u64()
+        let count = span[1u64].to_u64()
+        let ti: u64 = 0u64
+        while ti + 3u64 <= count {
+            let tri: [u32; 3] = [0u32; 3]
+            for c_k in 0u64..3u64 {
+                let v_idx = stream_i[first + ti + c_k]
+                let v = stream_v[v_idx.to_u64()]
+                let (jn, wt) = if piece.skin is .Some(_) { (v.joints, v.weights) } else { ([0u16; 4], [0u8; 4]) }
+                let ck = CornerKey {
+                    p0: std.f32.to_bits(v.pos[0u64] + 0.0f32)
+                    p1: std.f32.to_bits(v.pos[1u64] + 0.0f32)
+                    p2: std.f32.to_bits(v.pos[2u64] + 0.0f32)
+                    has_node: piece.node is .Some(_)
+                    node: piece.node ?? 0u64
+                    has_skin: piece.skin is .Some(_)
+                    skin: piece.skin ?? 0u64
+                    joints: jn
+                    weights: wt
+                }
+                let slot = hash_corner_key(ck) & mask
+                let cid: u32 = 0u32
+                loop {
+                    if !ht_used[slot] {
+                        cid = corners.len().to_u32()
+                        corners.push((v_idx, pi))
+                        ht_used[slot] = true
+                        ht_key[slot] = ck
+                        ht_val[slot] = cid
+                        break
+                    }
+                    if ht_key[slot] == ck {
+                        cid = ht_val[slot]
+                        break
+                    }
+                    slot = (slot + 1u64) & mask
+                }
+                tri[c_k] = cid
+            }
+            if tri[0u64] != tri[1u64] && tri[1u64] != tri[2u64] && tri[2u64] != tri[0u64] {
+                triangles.push(tri)
+            }
+            ti += 3u64
+        }
+    }
+
+    if triangles.is_empty() {
+        fail Fault.new("empty_model", "The model `${m.name}` has no surface.")
+    }
+    if triangles.len() > MESH_MOST || corners.len() > MESH_MOST {
+        fail Fault.new("model_too_large", "The model `${m.name}` has ${triangles.len()} triangles. It may have ${MESH_MOST}.")
+            .with_fix("Name only the parts that matter, parts: [\"...\"]")
+    }
+
+    let seconds: f32 = match clip { .Some(ci) => rig.clips[ci].length, .None => 0.0f32 }
+    let count: u64 = if seconds > 0.0f32 {
+        let raw = std.f32.ceil(seconds * MODEL_CLIP_RATE).to_u64()
+        let hi = 2u64 + MESH_MOST / corners.len()
+        if raw < 2u64 { 2u64 } else if raw > hi { hi } else { raw }
+    } else {
+        1u64
+    }
+    let corr = model.correction ?? pe_math.Mat4.identity()
+    let tracks_exact = Vec.with_capacity<world.RigKey>(mf.stream.keys.len())
+    for i in 0u64..mf.stream.keys.len() { tracks_exact.push(mf.stream.keys[i]) }
+    let tracks_packed = Vec.with_capacity<u32>(mf.stream.packed.len())
+    for i in 0u64..mf.stream.packed.len() { tracks_packed.push(mf.stream.packed[i]) }
+    let tracks = world.RigTracks { exact: move tracks_exact, packed: move tracks_packed }
+
+    let pose = world.RigPose.none()
+    let poses = Vec.with_capacity<Vec<[f32; 3]>>(count)
+    let denom = (count - (if m.once && count > 1u64 { 1u64 } else { 0u64 })).to_f32()
+    for k in 0u64..count {
+        let t = if denom > 0.0f32 { seconds * k.to_f32() / denom } else { 0.0f32 }
+        pose.turn_to(rig, tracks, clip, t, !m.once)
+        let verts = Vec.with_capacity<[f32; 3]>(corners.len())
+        for ci in 0u64..corners.len() {
+            let (vi, pi) = corners[ci]
+            let c = stream_v[vi.to_u64()]
+            let piece = model.pieces[pi]
+            let p = pe_math.Vec3.from_array(c.pos)
+            let at = match piece.skin {
+                .Some(s) => {
+                    let sum = pe_math.Vec3.zero()
+                    let base_j = pose.starts[s]
+                    for j in 0u64..4u64 {
+                        let w = c.weights[j]
+                        if w > 0u8 {
+                            let jm = pose.joints[base_j + c.joints[j].to_u64()]
+                            sum = sum.add(jm.transform_point3(p).scale(w.to_f32() / 255.0f32))
+                        }
+                    }
+                    sum
+                }
+                .None => match piece.node {
+                    .Some(ni) => if ni < pose.nodes.len() { pose.nodes[ni].transform_point3(p) } else { p }
+                    .None => p
+                }
+            }
+            let out_p = corr.transform_point3(at)
+            verts.push([out_p.x, out_p.y, out_p.z])
+        }
+        poses.push(move verts)
+    }
+
+    StudioMesh { triangles: move triangles, poses: move poses, seconds, once: m.once }
+}
+
+priv fn fault_to_plugin_error(f: Fault) -> pe_plugin.PluginError {
+    let o = std.json.object()
+    if !f.fix.is_empty() { o.push("fix", .Str { value: f.fix.clone() }) }
+    if f.line is .Some(l) { o.push("line", std.json.Value.from_u64(l.to_u64())) }
+    pe_plugin.refused(f.code, f.message, o.finish().encode())
+}
+
+priv fn push_unique_model_cand(mut cands: Vec<str>, name: str, missing: str) {
+    if name.is_empty() || name == missing || cands.len() >= 24u64 || !pe_plugin.valid_id(name) { return }
+    for i in 0u64..cands.len() {
+        if cands[i] == name { return }
+    }
+    cands.push(name.clone())
+}
+
+priv fn collect_visual_model_cands(v: std.json.Value, missing: str, mut cands: Vec<str>) {
+    if !v.is_object() { return }
+    if v.get_view("asset") is .Some(.Str { value }) {
+        push_unique_model_cand(mut cands, value.clone(), missing)
+    }
+    if v.get_view("parts") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            collect_visual_model_cands(items[i], missing, mut cands)
+        }
+    }
+}
+
+priv fn discover_known_models(
+    mut c: pe_plugin.AuthorCtx,
+    user: str,
+    missing: str,
+    extra_names: [str],
+) -> Vec<str> fails { pe_plugin.PluginError } {
+    let cands = Vec.new<str>()
+    push_unique_model_cand(mut cands, user, missing)
+    for i in 0u64..extra_names.len() {
+        push_unique_model_cand(mut cands, extra_names[i], missing)
+    }
+    if c.record("game.json")? is .Some(gtxt) {
+        if (try std.json.Value.parse(gtxt)) is .Ok(gv) {
+            let scene_name: str = match gv.get_view("scene") { .Some(.Str { value }) => value.clone(), _ => "main" }
+            if pe_plugin.valid_id(scene_name) {
+                if c.record("scenes/${scene_name}.scene.json")? is .Some(stxt) {
+                    if (try std.json.Value.parse(stxt)) is .Ok(sv) {
+                        if sv.get_view("entities") is .Some(.List { items }) {
+                            for i in 0u64..items.len() {
+                                if items[i].get_view("components") is .Some(comp) {
+                                    if comp.get_view("Visual") is .Some(vis) {
+                                        collect_visual_model_cands(vis, missing, mut cands)
+                                    }
+                                    if comp.get_view("Prop") is .Some(prop) {
+                                        if prop.get_view("asset") is .Some(.Str { value }) {
+                                            push_unique_model_cand(mut cands, value.clone(), missing)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if c.file("game.lock")? is .Some(ltxt) {
+        if (try std.json.Value.parse(ltxt)) is .Ok(lv) {
+            if lv.get_view("assets") is .Some(.Object { keys, .. }) {
+                for i in 0u64..keys.len() {
+                    push_unique_model_cand(mut cands, keys[i].clone(), missing)
+                }
+            }
+        }
+    }
+    let found = Vec.new<str>()
+    for i in 0u64..cands.len() {
+        let name = cands[i]
+        if c.record("assets/${name}.asset.json")? is .Some(atxt) {
+            if (try std.json.Value.parse(atxt)) is .Ok(aj) {
+                if aj.get_view("format") is .Some(.Str { value: fmt }) && is_model_format(fmt) {
+                    found.push(name.clone())
+                }
+            }
+        }
+    }
+    // Deterministic lexicographic order
+    for i in 1u64..found.len() {
+        let j = i
+        while j > 0u64 && pe_codec.cmp_str_bytes(found[j], found[j - 1u64]) is .Less {
+            found.swap(j, j - 1u64)
+            j -= 1u64
+        }
+    }
+    found
+}
+
+priv fn fail_unknown_model(mut c: pe_plugin.AuthorCtx, user: str, missing: str, extra_names: [str]) fails { pe_plugin.PluginError } {
+    let known = discover_known_models(mut c, user, missing, extra_names)?
+    if known.is_empty() {
+        fail fault_to_plugin_error(
+            Fault.new("unknown_model", "There is no model `${missing}`. The project has none yet.")
+                .with_fix("Build one or import a GLB first. See guide \"fluid models\""),
+        )
+    }
+    fail fault_to_plugin_error(unknown("model", missing, known.view_of()))
+}
+
+priv fn resolve_one_model(mut c: pe_plugin.AuthorCtx, cell: f32, user: str, extra_names: [str], mut m: ModelSpec) fails { pe_plugin.PluginError } {
+    let asset_path = "assets/${m.name}.asset.json"
+    let .Some(asset_text) = c.record(asset_path)? else {
+        fail_unknown_model(mut c, user, m.name, extra_names)?
+        return
+    }
+    let aj = std.json.Value.parse(asset_text) catch {
+        _ => fail pe_plugin.refused("unknown_model", "The model asset `${m.name}` cannot be parsed.", "{}")
+    }
+    let fmt: str = match aj.get_view("format") { .Some(.Str { value }) => value.clone(), _ => "" }
+    if !is_model_format(fmt) {
+        fail_unknown_model(mut c, user, m.name, extra_names)?
+        return
+    }
+    let digest: str = match aj.get_view("digest") { .Some(.Str { value }) => value.clone(), _ => "" }
+    if digest.is_empty() {
+        fail pe_plugin.refused("unknown_model", "The model asset `${m.name}` has no stored digest.", "{}")
+    }
+    let .Some(vmd_bytes) = c.model_bytes_of(m.name, aj)? else {
+        fail pe_plugin.refused("unknown_model", "The stored bytes of model `${m.name}` are missing.", "{}")
+    }
+    let mf = art.ModelFile.read(vmd_bytes.view_of()) catch {
+        e => fail pe_plugin.refused("bad_model", "The model `${m.name}` cannot be read: ${e}", "{}")
+    }
+    let mesh = read_model_file(mf, m) catch { f => fail fault_to_plugin_error(f) }
+    let lo = pe_math.Vec3.splat(1.0e30f32)
+    let hi = pe_math.Vec3.splat(-1.0e30f32)
+    for pi in 0u64..mesh.poses.len() {
+        for vi in 0u64..mesh.poses[pi].len() {
+            let pt = pe_math.Vec3.from_array(mesh.poses[pi][vi])
+            lo = lo.min(pt)
+            hi = hi.max(pt)
+        }
+    }
+    m.low = [lo.x, lo.y, lo.z]
+    m.high = [hi.x, hi.y, hi.z]
+    let mbytes = mesh.write()
+    let hex = pe_codec.digest(mbytes.view_of())
+    m.file = hex[0u64..32u64].clone()
+    let sz = m.size()
+    let max_e = pe_math.f32_max(pe_math.f32_max(sz.x, sz.y), sz.z)
+    if max_e < 2.0f32 * cell {
+        let fits = std.f32.round(max_e / 8.0f32 * 10000.0f32) / 10000.0f32
+        fail fault_to_plugin_error(
+            Fault.new("model_too_small", "`${user}` is the model `${m.name}`, ${round_sig3(max_e.to_f64())} m large, and a cell is ${cell} m, so nothing of its shape would be left.")
+                .with_fix("fluid({ cell: ${fits} }), or scale the model up"),
+        )
+    }
+    m.solid = .Some(SolidMesh.new(move mesh, m.hollow))
+}
+
+/// Resolves every `Shape.Model` in `doc` via `AuthorCtx.record` (`assets/<name>.asset.json`)
+/// and `AuthorCtx.stored` (`VMD1` bytes), populating `low`, `high`, `file`, and `solid`
+/// (`origin/main:plugins/fluid-studio/src/author/models.rs::resolve`).
+pub fn resolve_doc_models(mut ctx: pe_plugin.AuthorCtx, mut doc: Doc) fails { pe_plugin.PluginError } {
+    let cell = doc.cell
+    let extra_names = Vec.new<str>()
+    for i in 0u64..doc.sources.len() {
+        if doc.sources[i].body.shape is .Model(ms) { extra_names.push(ms.name.clone()) }
+    }
+    for i in 0u64..doc.colliders.len() {
+        if doc.colliders[i].body.shape is .Model(ms) { extra_names.push(ms.name.clone()) }
+    }
+    for i in 0u64..doc.sources.len() {
+        let is_m = doc.sources[i].body.shape is .Model(_)
+        if is_m {
+            let uname = doc.sources[i].name.clone()
+            let taken = std.mem.replace(mut doc.sources[i].body.shape, .Sphere { radius: 0.1f32 })
+            if taken is .Model(m) {
+                resolve_one_model(mut ctx, cell, uname, extra_names.view_of(), mut m)?
+                doc.sources[i].body.shape = .Model(move m)
+            }
+        }
+    }
+    for i in 0u64..doc.colliders.len() {
+        let is_m = doc.colliders[i].body.shape is .Model(_)
+        if is_m {
+            let uname = doc.colliders[i].name.clone()
+            let taken = std.mem.replace(mut doc.colliders[i].body.shape, .Sphere { radius: 0.1f32 })
+            if taken is .Model(m) {
+                resolve_one_model(mut ctx, cell, uname, extra_names.view_of(), mut m)?
+                doc.colliders[i].body.shape = .Model(move m)
+            }
+        }
+    }
+}
+
+/// Generates open-surface and thin-wall notices for model colliders (`author/models.rs::notices`).
+@deterministic
+pub fn model_notices(doc: Doc) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..doc.colliders.len() {
+        let col = doc.colliders[i]
+        if col.body.shape is .Model(m) {
+            let .Some(solid) = m.solid else { continue }
+            let open: u64 = 0u64
+            for k in 0u64..solid.closed.len() {
+                if !solid.closed[k] { open += 1u64 }
+            }
+            if open > 0u64 && !m.hollow {
+                let pct = if open == solid.closed.len() {
+                    "All of"
+                } else {
+                    let p = std.f32.round(100.0f32 * open.to_f32() / solid.closed.len().to_f32()).to_u64()
+                    "${p} % of"
+                }
+                out.push("${pct} the surface of `${col.name}` has holes or lies open, so gas goes around it as around a skin one cell thick, and what is behind it counts as air. Close the model if it is meant to be solid, or say hollow: true.")
+            }
+            let thick = m.thick()
+            if thick > 0.0f32 && thick < doc.cell {
+                let rt = round_sig3(thick.to_f64())
+                let rh = round_sig3((thick * 0.5f32).to_f64())
+                out.push("Walls of `${col.name}` are only ${rt} m thick and a cell is ${doc.cell} m, so they count as one cell thick, and an opening may lose as much of its width. Nothing gets through them either way. Only cells of ${rh} m would keep their shape.")
+            }
+        }
+    }
+    out
+}

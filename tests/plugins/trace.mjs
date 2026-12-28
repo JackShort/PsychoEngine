@@ -8,15 +8,27 @@ import readline from 'node:readline'
 import {once} from 'node:events'
 const [base,route]=process.argv.slice(2)
 const client=process.env.CLIENT||base
-const {initSync,Game}=await import(pathToFileURL(path.resolve(client,'player.js')).href)
+const {initSync,Game,instantiateGameWasm}=await import(pathToFileURL(path.resolve(client,'player.js')).href)
 initSync({module:fs.readFileSync(path.join(client,'player_bg.wasm'))})
 const read=name=>fs.readFileSync(path.join(base,name))
-const g=new Game(read('world.json').toString(),read('orders.psbc'))
+const ordersFile=fs.existsSync(path.join(base,'orders.venom'))?'orders.venom':'orders.psbc'
+const g=new Game(read('world.json').toString(),read(ordersFile))
+const manifest=fs.existsSync(path.join(base,'manifest.json'))?JSON.parse(read('manifest.json')):{}
+const guest=typeof manifest.gameWasm==='string'&&manifest.files?.[manifest.gameWasm]
+  ?manifest.gameWasm
+  :fs.existsSync(path.join(base,'scripts/game.wasm'))?'scripts/game.wasm':null
+if(guest){
+  const file=path.resolve(base,guest)
+  if(!file.startsWith(path.resolve(base)+path.sep))throw Error('game module outside the app')
+  g.attachGameWasm(await instantiateGameWasm(fs.readFileSync(file)))
+}
 const data=JSON.parse(fs.readFileSync(route))
 const recording=data.recording||data
 g.reset(recording.seed,recording.seat)
 for(const command of recording.inputs)g.command(JSON.stringify(command))
-const native=spawn(process.env.TRACE||'target/debug/examples/trace',[base,route],{stdio:['ignore','pipe','inherit']})
+const traceBin=process.env.TRACE||'target/release/engine'
+const traceArgs=traceBin.endsWith('/engine')||traceBin.endsWith('\\engine.exe')||traceBin.endsWith('/pe')||traceBin.endsWith('\\pe.exe')||traceBin==='pe'||traceBin==='engine'?['__trace',base,route]:[base,route]
+const native=spawn(traceBin,traceArgs,{stdio:['ignore','pipe','inherit']})
 const done=once(native,'close')
 let failures=0,ticks=0
 function walk(a,b,k=''){
@@ -42,3 +54,4 @@ for await(const line of readline.createInterface({input:native.stdout,crlfDelay:
 }
 if((await done)[0]!==0||ticks!==recording.ticks+1||failures)process.exitCode=1
 console.log('Compared',ticks,'states. Final Wasm digest',g.digest())
+g.free?.()

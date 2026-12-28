@@ -195,12 +195,12 @@ pub fn Session.clone_session(s: Session) -> Session {
 
 pub fn grant_set_names(g: pe_plugin.GrantSet) -> Vec<str> {
     let out = Vec.new<str>()
-    if g.has(.Read) { out.push("read") }
-    if g.has(.Stage) { out.push("stage") }
+    if g.has(.Acquire) { out.push("acquire") }
     if g.has(.Commit) { out.push("commit") }
     if g.has(.Execute) { out.push("execute") }
-    if g.has(.Acquire) { out.push("acquire") }
     if g.has(.Native) { out.push("native") }
+    if g.has(.Read) { out.push("read") }
+    if g.has(.Stage) { out.push("stage") }
     out
 }
 
@@ -324,6 +324,44 @@ pub fn StoreEvent.to_json(e: StoreEvent) -> str {
     jb.into_str()
 }
 
+/// Persisted per-session toolset selection (`toolsets` table in SQLite, matching `toolset.rs`).
+pub struct ToolsetRecord {
+    pub session: str
+    pub domains: Vec<str>
+    pub schema: str
+    pub updated: u64
+}
+
+pub fn ToolsetRecord.clone_toolset_rec(r: ToolsetRecord) -> ToolsetRecord {
+    let doms = Vec.with_capacity<str>(r.domains.len())
+    for i in 0u64..r.domains.len() { doms.push(r.domains[i].clone()) }
+    ToolsetRecord {
+        session: r.session.clone()
+        domains: move doms
+        schema: r.schema.clone()
+        updated: r.updated
+    }
+}
+
+/// Persisted run or snapshot ledger row (`runs` table in SQLite, matching `runner.rs`).
+pub struct RunRecord {
+    pub id: str
+    pub session: str
+    pub revision: str
+    pub data_json: str
+    pub stopped: bool
+}
+
+pub fn RunRecord.clone_run_rec(r: RunRecord) -> RunRecord {
+    RunRecord {
+        id: r.id.clone()
+        session: r.session.clone()
+        revision: r.revision.clone()
+        data_json: r.data_json.clone()
+        stopped: r.stopped
+    }
+}
+
 /// The tables that a change of the store can touch.
 @derive(Copy, Eq, Show)
 pub enum RowKind {
@@ -333,6 +371,9 @@ pub enum RowKind {
     Stage
     Receipt
     Event
+    Toolset
+    Run
+    Evidence
 }
 
 /// One row that is new, different or gone. `key` is the key of its map, for an event its sequence.
@@ -356,6 +397,10 @@ pub struct StoreCheckpoint {
     pub clock_tick: u64
     pub checkout_revision: str
     pub checkout_files: pe_codec.SortedMap<str>
+    pub toolsets: pe_codec.SortedMap<ToolsetRecord>
+    pub runs: pe_codec.SortedMap<RunRecord>
+    pub artifacts: pe_codec.SortedMap<EvidenceDescriptor>
+    pub artifact_blobs: pe_codec.SortedMap<Vec<u8>>
     /// How long `ProjectStore.changed` was.
     pub changes: u64
 }
@@ -363,6 +408,8 @@ pub struct StoreCheckpoint {
 /// Core content-addressed project revision/branch/session/audit store.
 pub struct ProjectStore {
     pub root_label: str
+    /// Unix time for the current request. Kept separate from revision order.
+    pub receipt_epoch: u64 = 0u64
     pub pieces: PieceStore
     pub revisions: pe_codec.SortedMap<Revision>
     pub revision_order: Vec<str>
@@ -383,6 +430,55 @@ pub struct ProjectStore {
     pub changed: Vec<ChangedRow>
     /// Goes into new IDs if another service may give IDs for the same project.
     pub token_seed: str = ""
+    /// Persisted session toolset rows (`toolsets` SQLite table).
+    pub toolsets: pe_codec.SortedMap<ToolsetRecord> = pe_codec.SortedMap.new<ToolsetRecord>()
+    /// Persisted headless run & snapshot ledgers (`runs` SQLite table).
+    pub runs: pe_codec.SortedMap<RunRecord> = pe_codec.SortedMap.new<RunRecord>()
+    /// Persisted evidence descriptors (`artifacts` SQLite table) & content-addressed blobs (`artifact_blobs`).
+    pub artifacts: pe_codec.SortedMap<EvidenceDescriptor> = pe_codec.SortedMap.new<EvidenceDescriptor>()
+    pub artifact_blobs: pe_codec.SortedMap<Vec<u8>> = pe_codec.SortedMap.new<Vec<u8>>()
+}
+
+pub fn ProjectStore.save_evidence(mut st: ProjectStore, desc: EvidenceDescriptor, data_opt: Option<[u8]>) {
+    if data_opt is .Some(raw) {
+        if !st.artifact_blobs.contains(desc.digest) {
+            let copy = Vec.with_capacity<u8>(raw.len())
+            copy.push_bytes(raw)
+            let _ = st.artifact_blobs.insert(desc.digest.clone(), move copy)
+        }
+    }
+    let id = desc.id.clone()
+    let _ = st.artifacts.insert(id.clone(), desc.clone_desc())
+    st.touch(.Evidence, id)
+}
+
+pub fn ProjectStore.save_run_record(mut st: ProjectStore, id: str, session: str, revision: str, data_json: str, stopped: bool) {
+    let _ = st.runs.insert(id.clone(), RunRecord {
+        id: id.clone()
+        session: session.clone()
+        revision: revision.clone()
+        data_json: data_json.clone()
+        stopped
+    })
+    st.touch(.Run, id)
+}
+
+pub fn ProjectStore.remove_run_record(mut st: ProjectStore, id: str) {
+    let _ = st.runs.remove(id)
+    st.touch(.Run, id)
+}
+
+pub fn ProjectStore.save_toolset(mut st: ProjectStore, session_id: str, domains: [str], schema: str) {
+    st.clock_tick += 1u64
+    let doms = Vec.with_capacity<str>(domains.len())
+    for i in 0u64..domains.len() { doms.push(domains[i].clone()) }
+    let _ = st.toolsets.insert(session_id.clone(), ToolsetRecord {
+        session: session_id.clone()
+        domains: move doms
+        schema: schema.clone()
+        updated: st.clock_tick
+    })
+    st.touch(.Toolset, session_id)
 }
 
 /// Whether anything but sessions, their branches, receipts and events is new since it was loaded.
@@ -430,17 +526,44 @@ fn ProjectStore.take_sessions(mut st: ProjectStore, old: ProjectStore) {
                 if n == 0u64 || n > old.events.len() { continue }
                 let _ = st.emit_event(old.events[n - 1u64].kind, old.events[n - 1u64].actor, old.events[n - 1u64].data_json)
             }
+            .Toolset => {
+                let .Some(tsr) = old.toolsets.get_view(key) else { continue }
+                if !st.sessions.contains(key) { continue }
+                let _ = st.toolsets.insert(key.clone(), tsr.clone_toolset_rec())
+                st.touch(.Toolset, key)
+            }
+            .Run => {
+                if old.runs.get_view(key) is .Some(rr) {
+                    if st.sessions.contains(rr.session) && st.revisions.contains(rr.revision) {
+                        let _ = st.runs.insert(key.clone(), rr.clone_run_rec())
+                        st.touch(.Run, key)
+                    }
+                }
+            }
+            .Evidence => {
+                if old.artifacts.get_view(key) is .Some(desc) {
+                    if !st.artifact_blobs.contains(desc.digest) {
+                        if old.artifact_blobs.get_view(desc.digest) is .Some(blob) {
+                            let copy = Vec.with_capacity<u8>(blob.len())
+                            copy.push_bytes(blob.view_of())
+                            let _ = st.artifact_blobs.insert(desc.digest.clone(), move copy)
+                        }
+                    }
+                    let _ = st.artifacts.insert(key.clone(), desc.clone_desc())
+                    st.touch(.Evidence, key)
+                }
+            }
             _ => {}
         }
     }
 }
 
-priv fn ProjectStore.touch(mut st: ProjectStore, kind: RowKind, key: str) {
+fn ProjectStore.touch(mut st: ProjectStore, kind: RowKind, key: str) {
     st.changed.push(ChangedRow { kind, key: key.clone() })
 }
 
 /// For a store that is nowhere in a database yet.
-priv fn every_row(st: ProjectStore) -> Vec<ChangedRow> {
+fn every_row(st: ProjectStore) -> Vec<ChangedRow> {
     let out = Vec.new<ChangedRow>()
     for i in 0u64..st.revision_order.len() { out.push(ChangedRow { kind: .Revision, key: st.revision_order[i].clone() }) }
     for i in 0u64..st.branches.len() {
@@ -507,6 +630,48 @@ priv fn clone_receipt_map(m: pe_codec.SortedMap<IdempotencyReceipt>) -> pe_codec
 }
 
 /// Deep-clones a `ProjectStore` (used when syncing a `SqliteProjectStore` into `EngineService`).
+priv fn clone_toolset_map(m: pe_codec.SortedMap<ToolsetRecord>) -> pe_codec.SortedMap<ToolsetRecord> {
+    let out = pe_codec.SortedMap.with_capacity<ToolsetRecord>(m.len())
+    for i in 0u64..m.len() {
+        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(v) {
+            let _ = out.insert(k.to_owned(), v.clone_toolset_rec())
+        }
+    }
+    out
+}
+
+priv fn clone_run_map(m: pe_codec.SortedMap<RunRecord>) -> pe_codec.SortedMap<RunRecord> {
+    let out = pe_codec.SortedMap.with_capacity<RunRecord>(m.len())
+    for i in 0u64..m.len() {
+        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(v) {
+            let _ = out.insert(k.to_owned(), v.clone_run_rec())
+        }
+    }
+    out
+}
+
+priv fn clone_evidence_desc_map(m: pe_codec.SortedMap<EvidenceDescriptor>) -> pe_codec.SortedMap<EvidenceDescriptor> {
+    let out = pe_codec.SortedMap.with_capacity<EvidenceDescriptor>(m.len())
+    for i in 0u64..m.len() {
+        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(v) {
+            let _ = out.insert(k.to_owned(), v.clone_desc())
+        }
+    }
+    out
+}
+
+priv fn clone_blob_map(m: pe_codec.SortedMap<Vec<u8>>) -> pe_codec.SortedMap<Vec<u8>> {
+    let out = pe_codec.SortedMap.with_capacity<Vec<u8>>(m.len())
+    for i in 0u64..m.len() {
+        if m.key_at(i) is .Some(k) && m.val_at_view(i) is .Some(v) {
+            let copy = Vec.with_capacity<u8>(v.len())
+            copy.push_bytes(v.view_of())
+            let _ = out.insert(k.to_owned(), move copy)
+        }
+    }
+    out
+}
+
 pub fn ProjectStore.clone_store(st: ProjectStore) -> ProjectStore {
     let rev_order = Vec.with_capacity<str>(st.revision_order.len())
     for i in 0u64..st.revision_order.len() { rev_order.push(st.revision_order[i].clone()) }
@@ -514,6 +679,7 @@ pub fn ProjectStore.clone_store(st: ProjectStore) -> ProjectStore {
     for i in 0u64..st.events.len() { events.push(st.events[i].clone_event()) }
     ProjectStore {
         root_label: st.root_label.clone()
+        receipt_epoch: st.receipt_epoch
         pieces: st.pieces.clone_store()
         revisions: clone_rev_map(st.revisions)
         revision_order: move rev_order
@@ -531,6 +697,10 @@ pub fn ProjectStore.clone_store(st: ProjectStore) -> ProjectStore {
         rollback_count: st.rollback_count
         changed: clone_changes(st.changed, 0u64)
         token_seed: st.token_seed.clone()
+        toolsets: clone_toolset_map(st.toolsets)
+        runs: clone_run_map(st.runs)
+        artifacts: clone_evidence_desc_map(st.artifacts)
+        artifact_blobs: clone_blob_map(st.artifact_blobs)
     }
 }
 
@@ -604,13 +774,15 @@ pub fn ProjectStore.open_in_memory(root_label: str, initial: Project, actor: str
     st
 }
 
-/// Deterministic store token generator (`prefix_<16hex>`).
+/// The host supplies a seed for the project connection. Session tokens carry
+/// the same 16 bytes as the opaque IDs returned by the Rust service.
 pub fn ProjectStore.mint_token(mut st: ProjectStore, prefix: str) -> str {
     let n = st.next_token
     st.next_token += 1u64
     let label = if st.token_seed.is_empty() { st.root_label.clone() } else { "${st.root_label}:${st.token_seed}" }
     let d = pe_codec.digest_str("${label}:${prefix}:${n}:${st.clock_tick}")
-    "${prefix}_${short_digest(d, 16u64)}"
+    let digits = if prefix == "s" { 32u64 } else { 16u64 }
+    "${prefix}_${short_digest(d, digits)}"
 }
 
 /// Records an audit event in the store's sequential log.
@@ -648,6 +820,10 @@ pub fn ProjectStore.checkpoint(mut st: ProjectStore) {
         clock_tick: st.clock_tick
         checkout_revision: st.checkout_revision.clone()
         checkout_files: st.checkout_files.clone_map()
+        toolsets: clone_toolset_map(st.toolsets)
+        runs: clone_run_map(st.runs)
+        artifacts: clone_evidence_desc_map(st.artifacts)
+        artifact_blobs: clone_blob_map(st.artifact_blobs)
         changes: st.changed.len()
     })
 }
@@ -675,6 +851,10 @@ pub fn ProjectStore.rollback(mut st: ProjectStore) -> bool {
             st.clock_tick = cp.clock_tick
             st.checkout_revision = cp.checkout_revision.clone()
             st.checkout_files = cp.checkout_files.clone_map()
+            st.toolsets = clone_toolset_map(cp.toolsets)
+            st.runs = clone_run_map(cp.runs)
+            st.artifacts = clone_evidence_desc_map(cp.artifacts)
+            st.artifact_blobs = clone_blob_map(cp.artifact_blobs)
             st.rollback_count += 1u64
             // What was changed since then may be saved already, so it has changed once more.
             let again = clone_changes(st.changed, cp.changes)
@@ -767,6 +947,28 @@ pub fn ProjectStore.check_receipt(
     }
 }
 
+/// Store the complete response. A replay returns the same operation ID and
+/// retention window, even when another process opens the workspace.
+pub fn ProjectStore.commit_receipt(
+    mut st: ProjectStore, actor: str, op: str, key: str, input_hash: str, result_json: str,
+) -> Result<str, EngineFault> {
+    let result = parse_json_obj(result_json)?
+    let created = if st.receipt_epoch > 0u64 { st.receipt_epoch } else { st.clock_tick }
+    let suffix = pe_codec.digest_str("${st.root_label}\n${st.token_seed}\n${actor}\n${op}\n${key}\n${input_hash}\n${created}")
+    let receipt = empty_object()
+    set_member(mut receipt, "id", text_value("op_${short_digest(suffix,32u64)}"))
+    set_member(mut receipt, "key", text_value(key))
+    set_member(mut receipt, "created", std.json.Value.from_u64(created))
+    set_member(mut receipt, "retainUntil", std.json.Value.from_u64(created + 86400u64))
+    set_member(mut result, "receipt", move receipt)
+    let saved = result.encode()
+    if saved.len() > 64u64 * 1024u64 * 1024u64 {
+        return .Err(EngineFault.new("invalid_request","receipt over limit"))
+    }
+    st.save_receipt(actor,op,key,input_hash,saved)
+    .Ok(saved)
+}
+
 pub fn ProjectStore.save_receipt(
     mut st: ProjectStore,
     actor: str,
@@ -779,7 +981,7 @@ pub fn ProjectStore.save_receipt(
     let _ = st.receipts.insert(rkey, IdempotencyReceipt {
         input_hash: input_hash.clone()
         result_json: result_json.clone()
-        created: st.clock_tick
+        created: if st.receipt_epoch > 0u64 { st.receipt_epoch } else { st.clock_tick }
     })
     st.touch(.Receipt, "${actor}\n${op}\n${key}")
 }
@@ -793,56 +995,62 @@ pub fn ProjectStore.open_session(
     grants: pe_plugin.GrantSet,
     allowed: pe_plugin.GrantSet,
 ) -> Result<(Session, str), EngineFault> {
+    st.open_session_at(actor, branch_opt, from_branch, .None, grants, allowed)
+}
+
+fn ProjectStore.open_session_at(
+    mut st: ProjectStore,
+    actor: str,
+    branch_opt: Option<str>,
+    from_branch: str,
+    revision: Option<str>,
+    grants: pe_plugin.GrantSet,
+    allowed: pe_plugin.GrantSet,
+) -> Result<(Session, str), EngineFault> {
     if !grants.has(.Read) || (grants.bits & ~allowed.bits) != 0u32 {
         return .Err(EngineFault.new("capability_denied", "requested capabilities outside service grants"))
     }
-    let sid = st.mint_token("s")
-    let target_branch = match branch_opt {
-        .None => {
-            let base_rev = st.branch_head(from_branch)?
-            let bname = "private-${sid}"
-            let _ = st.branches.insert(bname.clone(), Branch {
-                name: bname.clone()
-                head: base_rev
-                owner: .Some(actor.clone())
-                undo_stack: Vec.new<str>()
-                redo_stack: Vec.new<str>()
-            })
-            bname
+    let branch = branch_opt ?? "new"
+    let base = if branch == "new" {
+        let start = match revision {
+            .Some(r) => r.clone()
+            .None => st.branch_head(from_branch)?
         }
-        .Some(name) => {
-            if name == "new" {
-                let base_rev = st.branch_head(from_branch)?
-                let bname = "private-${sid}"
-                let _ = st.branches.insert(bname.clone(), Branch {
-                    name: bname.clone()
-                    head: base_rev
-                    owner: .Some(actor.clone())
-                    undo_stack: Vec.new<str>()
-                    redo_stack: Vec.new<str>()
-                })
-                bname
-            } else {
-                let _ = check_id(name)?
-                let .Some(b) = st.branches.get_view(name) else {
-                    return .Err(EngineFault.new("unknown_branch", "unknown branch '${name}'"))
-                }
-                if b.owner is .Some(own) {
-                    if own != actor {
-                        return .Err(EngineFault.new("capability_denied", "branch '${name}' is private to a different writer"))
-                    }
-                }
-                name.clone()
-            }
+        let _ = st.read_revision(start)?
+        start
+    } else {
+        let _ = check_id(branch)?
+        let .Some(b) = st.branches.get_view(branch) else {
+            return .Err(EngineFault.new("unknown_branch", "unknown branch '${branch}'"))
         }
+        if revision is .Some(_) {
+            return .Err(EngineFault.new("invalid_request", "a revision may be selected when opening a new branch"))
+        }
+        if b.owner is .Some(own) && own != actor {
+            return .Err(EngineFault.new("capability_denied", "branch '${branch}' is private to a different writer"))
+        }
+        b.head.clone()
     }
+    let sid = st.mint_token("s")
+    let target_branch = if branch == "new" {
+        let raw: [u8] = sid
+        let bname = "private-${std.text.from_utf8_lossy(raw[2u64..raw.len()])}"
+        let _ = st.branches.insert(bname.clone(), Branch {
+            name: bname.clone()
+            head: base
+            owner: .Some(actor.clone())
+            undo_stack: Vec.new<str>()
+            redo_stack: Vec.new<str>()
+        })
+        bname
+    } else { branch.clone() }
     st.clock_tick += 1u64
     let sess = Session {
         id: sid.clone()
         actor: actor.clone()
         branch: target_branch.clone()
         grants
-        opened: st.clock_tick
+        opened: if st.receipt_epoch > 0u64 { st.receipt_epoch } else { st.clock_tick }
         active: true
     }
     let _ = st.sessions.insert(sid.clone(), sess.clone_session())
@@ -1025,6 +1233,7 @@ pub fn ProjectStore.stage_tree(
     sess: Session,
     expected_base: str,
     next_project: Project,
+    merged: Option<str> = .None,
 ) -> Result<StageRecord, EngineFault> {
     sess.require_grant(.Stage)?
     let current = st.branch_head(sess.branch)?
@@ -1044,7 +1253,7 @@ pub fn ProjectStore.stage_tree(
         session: sess.id.clone()
         tree: tree_digest
         base: expected_base.clone()
-        merged: .None
+        merged: merged.clone()
         created: st.clock_tick
     }
     let _ = st.stages.insert(stage_id.clone(), rec.clone_stage())

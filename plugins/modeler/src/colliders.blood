@@ -1,0 +1,251 @@
+/// Real collider fitting (box, sphere, capsule, convex hull, compound, mesh) and
+/// canonical part facts generation (`joints`, `sockets`, `colliders`) for `Record`.
+namespace pe_modeler
+
+/// Quantized transform helpers shared across modeler modules.
+@deterministic
+priv fn tidy_arr3(v: [f64; 3]) -> [f64; 3] { [tidy(v[0u64]), tidy(v[1u64]), tidy(v[2u64])] }
+
+@deterministic
+priv fn tidy_quat(q: kernel.Quat) -> [f64; 4] {
+    let s = if q.w < 0.0 { -1.0 } else { 1.0 }
+    [tidy(q.x * s), tidy(q.y * s), tidy(q.z * s), tidy(q.w * s)]
+}
+
+/// Extract a unit quaternion from the rotation part of an `Affine` (assuming orthonormal columns).
+@deterministic
+pub fn affine_rotation_quat(m: kernel.Affine) -> kernel.Quat {
+    let x = kernel.normalize_or(m.matrix.x_axis, DVec3.X)
+    let y = kernel.normalize_or(m.matrix.y_axis, DVec3.Y)
+    let z = kernel.normalize_or(m.matrix.z_axis, DVec3.Z)
+    let m00 = x.x; let m01 = y.x; let m02 = z.x
+    let m10 = x.y; let m11 = y.y; let m12 = z.y
+    let m20 = x.z; let m21 = y.z; let m22 = z.z
+    let trace = m00 + m11 + m22
+    let (qx, qy, qz, qw) = if trace > 0.0 {
+        let s = std.f64.sqrt(trace + 1.0) * 2.0
+        ((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s)
+    } else if m00 > m11 && m00 > m22 {
+        let s = std.f64.sqrt(kernel.max(1.0 + m00 - m11 - m22, 1.0e-12)) * 2.0
+        (0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s)
+    } else if m11 > m22 {
+        let s = std.f64.sqrt(kernel.max(1.0 + m11 - m00 - m22, 1.0e-12)) * 2.0
+        ((m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s)
+    } else {
+        let s = std.f64.sqrt(kernel.max(1.0 + m22 - m00 - m11, 1.0e-12)) * 2.0
+        ((m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s)
+    }
+    let len = std.f64.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if len <= 1.0e-12 { return kernel.Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 } }
+    kernel.Quat { x: qx / len, y: qy / len, z: qz / len, w: qw / len }
+}
+
+/// Fit an axis-aligned box collider to `solid`.
+@deterministic
+pub fn fit_box_collider(solid: kernel.Solid) -> FitRow {
+    let b = solid.bounds() ?? kernel.Bounds { min: DVec3.ZERO, max: DVec3.ZERO }
+    let half = b.size() * 0.5
+    let hx = kernel.max(half.x, 1.0e-4)
+    let hy = kernel.max(half.y, 1.0e-4)
+    let hz = kernel.max(half.z, 1.0e-4)
+    let box_vol = 8.0 * hx * hy * hz
+    let solid_vol = std.f64.abs(solid.volume())
+    let excess = kernel.max(box_vol - solid_vol, 0.0)
+    let err = if box_vol > 1.0e-12 { pe_math.libm_cbrt(excess) * 0.25 } else { 0.0 }
+    let shape_json = "{\"type\":\"box\",\"halfExtents\":[${tidy(hx)},${tidy(hy)},${tidy(hz)}]}"
+    let shape = (try std.json.Value.parse(shape_json)).ok() ?? std.json.Value.Null
+    FitRow {
+        shape
+        translation: tidy3(b.center())
+        rotation: [0.0, 0.0, 0.0, 1.0]
+        error: tidy(err)
+    }
+}
+
+/// Measure the maximum distance outside the recipe's actual solid, using
+/// both corners and face interiors. Hollow solids need tests inside openings.
+priv fn fit_error(body:kernel.check.Body,shape:pe_pcg.Shape,at:DVec3,turn:kernel.Quat)->f64 {
+    let shape=if shape is .Box {half_extents} {body_box(DVec3.ZERO,kernel.Quat.IDENTITY,body_vec(half_extents))} else {shape.clone_shape()}
+    let samples=body_points(shape)
+    if shape is .Convex {vertices,triangles} {
+        let step=std.num.max(1u64,(triangles.len()*7+699)/700)
+        for i in 0..triangles.len() {
+            if i%step!=0 {continue}
+            let tri=triangles[i]
+            let a=body_vec(vertices[tri[0].to_u64()])
+            let b=body_vec(vertices[tri[1].to_u64()])
+            let c=body_vec(vertices[tri[2].to_u64()])
+            let m=(a+b+c)/3.0
+            for v in [m,(a+b)*0.5,(b+c)*0.5,(c+a)*0.5,(a+m)*0.5,(b+m)*0.5,(c+m)*0.5] {samples.push(v)}
+        }
+    }
+    let worst=0.0
+    for p in samples {
+        if body.nearest(at+turn.vec(p),kernel.INFINITY) is .Some(near) {worst=kernel.max(worst,near.signed)}
+    }
+    worst
+}
+
+priv fn fitted_rows(solid:kernel.Solid,kind:recipe.ColliderKind)->Vec<FitRow> {
+    if kind==.None || solid.is_empty() {return []}
+    let mesh=model_mesh(solid)
+    let body=kernel.check.Body.new(solid)
+    let b=solid.bounds() ?? kernel.Bounds {min:DVec3.ZERO,max:DVec3.ZERO}
+    let diagonal=b.size().length()
+    let candidates:Vec<pe_pcg.FitKind>=match kind {
+        .Box=>[.Box]
+        .Sphere=>[.Sphere]
+        .Capsule=>[.Capsule]
+        .Hull=>[.Convex]
+        .Hulls=>[.Decompose]
+        .Auto=>[.Sphere,.Box,.Capsule,.Convex,.Decompose]
+        .None=>[]
+    }
+    let best:Vec<FitRow>=[]
+    for option in candidates {
+        let settings=pe_pcg.FitSettings.default()
+        settings.kind=option
+        settings.max_shapes=16
+        settings.thickness=0.002
+        settings.tolerance=0.03
+        let chosen:Vec<FitRow>=[]
+        let worst=0.0
+        if option==.Convex {
+            let .Ok(shape)=try body_hull(solid.points.view_of()) else {continue}
+            worst=fit_error(body,shape,DVec3.ZERO,kernel.Quat.IDENTITY)
+            chosen.push(FitRow {shape:shape.to_json(),translation:[0.0;3],rotation:[0.0,0.0,0.0,1.0],error:tidy(worst)})
+        } else {
+            let .Ok(fit)=try settings.fit(mesh) else {continue}
+            for row in fit.shapes {
+                let q=row.rotation
+                let turn=kernel.Quat {x:q[0].to_f64(),y:q[1].to_f64(),z:q[2].to_f64(),w:q[3].to_f64()}.normalize()
+                let at=body_vec(row.translation)
+                let pieces:Vec<pe_pcg.Shape>=if row.shape is .Compound {parts} {[p.clone_shape() for p in parts]} else {[row.shape.clone_shape()]}
+                for shape in pieces {
+                    let error=fit_error(body,shape,at,turn)
+                    worst=kernel.max(error,worst)
+                    chosen.push(FitRow {shape:shape.to_json(),translation:tidy3(at),rotation:tidy_quat(turn),error:tidy(error)})
+                }
+            }
+        }
+        if chosen.is_empty() {continue}
+        if kind!=.Auto || worst<=diagonal*0.03 || (option==.Decompose && chosen.len()>1) {return move chosen}
+        if option==.Convex {
+            if worst<=diagonal*0.12 {return move chosen}
+            best=move chosen
+        }
+    }
+    if best.is_empty() {best.push(fit_box_collider(solid))}
+    move best
+}
+
+pub fn fit_hull_collider(solid:kernel.Solid)->FitRow {
+    let rows=fitted_rows(solid,.Hull)
+    if rows.is_empty() {return fit_box_collider(solid)}
+    rows[0].clone()
+}
+
+/// Fingerprint the *inputs* to fitting, including every supplied proxy,
+/// rather than using the fitted shape as its own cache key.
+priv fn collider_mark(part: kernel.Part) -> str {
+    let text = "fit-1/${part.digest}"
+    for c in part.colliders {
+        text.push("/${std.json.encode(c.kind)}")
+        if c.solid is .Some(s) { text.push(pe_codec.hex_encode(kernel.eval.solid_digest(s))) }
+    }
+    digest_of(text)[0..16].clone()
+}
+
+pub fn fit_part_colliders(part:kernel.Part)->(Vec<FitRow>,str) {
+    (fitted_part(part),collider_mark(part))
+}
+
+priv fn fitted_part(part:kernel.Part)->Vec<FitRow> {
+    let fits:Vec<FitRow>=[]
+    if part.colliders.is_empty() {fits=fitted_rows(part.solid,.Auto)}
+    for c in part.colliders {
+        let rows=if c.solid is .Some(s) {fitted_rows(s,c.kind)} else {fitted_rows(part.solid,c.kind)}
+        for row in move rows {fits.push(move row)}
+    }
+    move fits
+}
+
+
+/// Build the `JointRow` for a `kernel.Joint`.
+priv fn joint_row_of(model: kernel.Model, j: kernel.Joint) -> JointRow {
+    let follows: Option<FollowRow> = match j.follows {
+        .Some(f) => {
+            let target_name = if f.leader < model.parts.len() { model.parts[f.leader].name.clone() } else { "" }
+            let slides: Option<bool> = if f.leader < model.parts.len() {
+                match model.parts[f.leader].joint { .Some(tj) => .Some(tj.kind == .Slider), .None => .None }
+            } else { .None }
+            let keeps: Option<str> = match f.keeps {
+                .Some(k) => if k < model.parts.len() { .Some(model.parts[k].name.clone()) } else { .None }
+                .None => .None
+            }
+            let (times, values, curve): (Option<f64>, Option<Vec<[f64; 2]>>, Option<Vec<[f64; 3]>>) = match f.way {
+                .Times(k) => (.Some(tidy(k)), .None, .None)
+                .Values(pairs) => (.None, .Some([[tidy(p[0u64]), tidy(p[1u64])] for p in pairs]), .None)
+                .Curve(pts) => (.None, .None, .Some([tidy_arr3(p) for p in pts]))
+            }
+            .Some(FollowRow { joint: target_name, slides, keeps, times, values, curve })
+        }
+        .None => .None
+    }
+    JointRow {
+        kind: j.kind
+        axis: tidy3(j.axis)
+        limits: match j.limits { .Some(l) => .Some([tidy(l[0u64]), tidy(l[1u64])]), .None => .None }
+        pitch: if j.pitch != 0.0 { .Some(tidy(j.pitch)) } else { .None }
+        follows
+        physics: j.physics.clone()
+    }
+}
+
+/// Build the `facts` JSON object (`{ "parts": [...] }`) and collider marks for `model`.
+/// Consumed by `Record.describe(model, facts)` and `Record.attach(facts)`.
+pub fn build_model_facts(model: kernel.Model) -> (std.json.Value, Vec<str>, Vec<Vec<FitRow>>) {
+    let (facts, marks, rows, _) = model_facts_with_history(model, .None)
+    (move facts, move marks, move rows)
+}
+
+priv fn model_facts_with_history(model: kernel.Model, previous: Option<Record>) -> (std.json.Value, Vec<str>, Vec<Vec<FitRow>>, u64) {
+    let reused = 0u64
+    let part_rows: Vec<str> = []
+    let marks: Vec<str> = []
+    let all_fits: Vec<Vec<FitRow>> = []
+    for i in 0u64..model.parts.len() {
+        let p = model.parts[i]
+        let mark = collider_mark(p)
+        let remembered: Option<Vec<FitRow>> = .None
+        if previous is .Some(r) && r.find(p.name) is .Some(k) && r.parts[k].mark == .Some(mark.clone()) {
+            remembered = r.parts[k].fits.clone()
+        }
+        let fits = if remembered is .Some(old) {
+            reused += 1u64
+            old
+        } else { fitted_part(p) }
+        marks.push(move mark)
+        let row = Fields.new()
+        row.put("name", p.name)
+        if p.joint is .Some(j) {
+            row.put("joint", joint_row_of(model, j))
+        }
+        let sockets: Vec<SocketRow> = []
+        for s in p.sockets {
+            sockets.push(SocketRow {
+                name: s.name.clone()
+                translation: tidy3(s.frame.translation)
+                rotation: tidy_quat(affine_rotation_quat(s.frame))
+                accepts: s.accepts.clone()
+            })
+        }
+        if !sockets.is_empty() { row.put("sockets", sockets) }
+        row.put("colliders", fits)
+        all_fits.push(move fits)
+        part_rows.push(row.text())
+    }
+    let facts_json = "{\"parts\":[${std.text.join(part_rows, ",")}]}"
+    let facts = (try std.json.Value.parse(facts_json)).ok() ?? std.json.Value.Null
+    (move facts, move marks, move all_fits, reused)
+}

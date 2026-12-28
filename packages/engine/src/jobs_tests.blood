@@ -162,3 +162,149 @@ test "closing a session cancels its jobs and no others" {
     q.cancel_session_jobs("s_1")
     assert state_of(q, done) == "succeeded" && state_of(q, mine) == "cancelled" && state_of(q, other) == "queued"
 }
+
+test "a_job_whose_worker_crashes_twice_fails_with_the_reason" {
+    provide { std.sys.SystemFs } {
+        let root = "/tmp/pe-engine-test-jobs-crash-twice"
+        let _ = try std.sys.Fs.remove_tree(root)
+        assert (try std.sys.Fs.make_dir_all("${root}/.engine/work")).is_ok()
+
+        let q = JobQueue.new("crash-twice")
+        q.now = 1_000u64
+
+        let panic_seg = "== worker lease_a\n\nthread 'pe-world-7' (12) panicked at crates/world/src/clip.rs:112:35:\nindex out of bounds: the len is 1 but the index is 1\nstack backtrace:\n"
+
+        // Case 1: job_a has lapsed lease + two worker crashes in its log -> fails immediately with reason & deletes log!
+        let job_a = JobRecord {
+            id: "job_a"
+            actor: "ada"
+            session_id: "s_1"
+            revision: "r_0"
+            operation: "build.create"
+            args_json: "{}"
+            state: .Running
+            created: 0u64
+            updated: 0u64
+            attempts: 1u32
+            progress_json: .None
+            result_json: .None
+            error_json: .None
+        }
+        let _ = q.jobs.insert("job_a", move job_a)
+        q.order.push("job_a")
+        let log_a = "${root}/${job_log_path("job_a")}"
+        assert (try std.sys.Fs.write(log_a, std.bytes.of_str("${panic_seg}${panic_seg}"))).is_ok()
+
+        assert q.reconcile_crashed_worker_log(root, "job_a") == .Ok(true)
+        assert state_of(q, "job_a") == "failed"
+        let out_a = json_of(q, "job_a")
+        assert out_a.contains("\"code\":\"worker_crashed\"")
+        assert out_a.contains("crashed twice") && out_a.contains("clip.rs:112:35") && out_a.contains("the index is 1")
+        assert !out_a.contains("backtrace")
+        assert !(std.sys.Fs.exists(log_a) catch { _ => true })
+
+        // Case 2: One crash and any number of stops from outside get another worker!
+        let job_b = JobRecord {
+            id: "job_b"
+            actor: "ada"
+            session_id: "s_1"
+            revision: "r_0"
+            operation: "build.create"
+            args_json: "{}"
+            state: .Running
+            created: 0u64
+            updated: 0u64
+            attempts: 1u32
+            progress_json: .None
+            result_json: .None
+            error_json: .None
+        }
+        let _ = q.jobs.insert("job_b", move job_b)
+        q.order.push("job_b")
+        let log_b = "${root}/${job_log_path("job_b")}"
+        let mixed = "== worker lease_x\n== worker lease_y\n${panic_seg}== worker lease_z\n"
+        assert (try std.sys.Fs.write(log_b, std.bytes.of_str(mixed))).is_ok()
+
+        let (crash_count, crash_reason) = parse_worker_crash_log(mixed)
+        assert crash_count == 1u64 && crash_reason is .Some(_)
+        assert q.reconcile_crashed_worker_log(root, "job_b") == .Ok(false)
+        assert state_of(q, "job_b") == "queued"
+        assert q.begin_job("job_b") is .Ok(_)
+        assert state_of(q, "job_b") == "running"
+
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "all 20 JobKind job operations roundtrip with module and recovery metadata" {
+    let all = JobKind.all()
+    assert all.len() == 20u64
+    let expected: [str; 20] = [
+        "build.create", "export.web", "export.native", "export.zip",
+        "render.capture", "scene.bake",
+        "fluid.build", "fluid.bake", "fluid.inspect", "fluid.export",
+        "film.render", "film.resume", "film.direct", "film.encode",
+        "run.sweep", "qa.playtest", "script.submit",
+        "model.inspect", "model.compare", "model.build",
+    ]
+    for i in 0u64..20u64 {
+        let op = expected[i]
+        assert is_supported_job_operation(op)
+        let .Some(kind) = JobKind.of_operation(op) else { assert false; return }
+        assert kind.operation() == op
+        assert kind.module_name().len() > 0u64
+        assert kind.default_recovery().len() > 0u64
+        assert kind.produces_build() == (op == "build.create")
+    }
+    assert !is_supported_job_operation("unknown.op")
+    assert JobKind.of_operation("scene.bake") is .Some(k) && k.modifies_project()
+    assert JobKind.of_operation("run.sweep") is .Some(k) && !k.modifies_project()
+}
+
+test "lease renewal keeps a running job fresh and detects stale leases" {
+    let q = JobQueue.new("lease")
+    q.now = 100u64
+    let .Some(id) = queued(mut q, "s_1") else { assert false; return }
+    assert q.begin_job(id) is .Ok(_)
+    assert !q.is_lease_expired(id)
+    q.now = 105u64
+    assert !q.is_lease_expired(id)
+    assert q.renew_lease(id) is .Ok(_)
+    q.now = 114u64
+    assert !q.is_lease_expired(id)
+    q.now = 115u64
+    assert q.is_lease_expired(id)
+}
+
+test "latest_previous_build finds newest verified build for job incremental reuse" {
+    provide { std.sys.SystemFs } {
+        let root = "/tmp/pe-engine-test-prev-build"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let b1 = "11111111111111111111"
+        let b2 = "22222222222222222222"
+        let m1 = "{\"kind\":\"local-webgpu\",\"build\":\"${b1}\",\"wire\":\"${WIRE_FORMAT}\"}"
+        let m2 = "{\"kind\":\"local-webgpu\",\"build\":\"${b2}\",\"wire\":\"${WIRE_FORMAT}\"}"
+        assert (try std.sys.Fs.make_dir_all("${root}/.engine/builds/${b1}")).is_ok()
+        assert (try std.sys.Fs.make_dir_all("${root}/.engine/builds/${b2}")).is_ok()
+        assert (try std.sys.Fs.write("${root}/.engine/builds/${b1}/manifest.json", std.bytes.of_str(m1))).is_ok()
+        assert (try std.sys.Fs.write("${root}/.engine/builds/${b2}/manifest.json", std.bytes.of_str(m2))).is_ok()
+
+        let q = JobQueue.new("prev")
+        assert q.pin_build_seal(b1, "r_0", pe_codec.sha256_str(m1), "{\"build\":\"${b1}\"}") is .Ok(_)
+        assert q.pin_build_seal(b2, "r_1", pe_codec.sha256_str(m2), "{\"build\":\"${b2}\"}") is .Ok(_)
+
+        match q.latest_previous_build(root) {
+            .Some((found_id, found_dir)) => assert found_id == b2 && found_dir == "${root}/.engine/builds/${b2}"
+            .None => assert false
+        }
+
+        // Tamper b2 manifest -> falls back cleanly to verified b1!
+        assert (try std.sys.Fs.write("${root}/.engine/builds/${b2}/manifest.json", std.bytes.of_str("{\"build\":\"${b2}\",\"wire\":\"tampered\"}"))).is_ok()
+        match q.latest_previous_build(root) {
+            .Some((found_id, _)) => assert found_id == b1
+            .None => assert false
+        }
+        assert find_latest_build_dir_on_disk(root) is .Some((disk_id, _)) && disk_id == b1
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}

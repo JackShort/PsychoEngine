@@ -662,6 +662,11 @@ fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
     // The planner has put the share of light that glass blocks into its
     // opacity. The sign tells visual_cutout that it is glass.
     let tint_alpha=instance.tint.a*select(1.,-1.,coating(instance.refs.z).family==2u);
+    // On an opaque draw, vertex alpha can carry material data. Camera
+    // coverage rejects only values below .005. Interpolate the vertex
+    // channel separately so the same test happens per shadow texel.
+    let solid=tint_alpha>=.9999&&instance.response.w<.5&&instance.glow.w==0.;
+    let separate=mask||solid;
     let slab=slab_for(instance.refs.w);
     let disp_n=transform_normal(m,v.norm.xyz);
     let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
@@ -670,7 +675,7 @@ fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
     var projected=light*vec4f(swayed,1.);
     /*OE_STREAM_CASTER*/
     return ModelShadow(projected,v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw,64u+instance_primary_slot(instance),
-        vec4f(tint_alpha*select(v.color.a,1.,mask),instance.glow.w,instance.response.w,select(1.,v.color.a,mask)),
+        vec4f(tint_alpha*select(v.color.a,1.,separate),instance.glow.w,instance.response.w,select(1.,v.color.a,separate)),
         instance.custom_mat,swayed);
 }
 @vertex fn visual_near(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelShadow{return model_shadow(corner,model_instances[inst],f.sun_near);}
@@ -707,7 +712,7 @@ fn even_dots(at:vec2f)->f32{
 }
 @fragment fn visual_cutout(v:ModelShadow){
     let coverage=model_alpha(v.kind,v.uv,dpdx(v.uv),dpdy(v.uv))*v.opacity.w;
-    if coverage<v.opacity.y{discard;}
+    if coverage<v.opacity.y||(v.opacity.y==0.&&v.opacity.w<.005){discard;}
     let opacity=abs(v.opacity.x)*select(1.,coverage,v.opacity.z>.5);
     if opacity<1.&&opacity<select(hash2(floor(v.pos.xy)),even_dots(v.pos.xy),v.opacity.x<0.){discard;}
     /*OE_CUSTOM_SHADOW_MASK*/
@@ -872,7 +877,7 @@ fn hair_sun(p:vec3f,n:vec3f,plane:vec3f,dye:vec3f,px:vec2f)->vec4f{
     let span=sun_span(i);
     // Light spreads between the fibres, so what arrives is a mean over a disk. In a small one
     // the rim of each layer of cards would draw an edge of its own.
-    let count=select(4u,8u,f.settings.x==0u);
+    let count=select(4u,8u,!oe_compact());
     let reach=max(HAIR_SPREAD,1.5*pitch)/(pitch*sun_side(i));
     // The slope of the surface without its relief and the turn of the pattern, as in sun_soft.
     let ax=vec3f(clip[0].x,clip[1].x,clip[2].x);
@@ -1013,13 +1018,13 @@ fn lamp_light(p:vec3f,n:vec3f,gn:vec3f,v:vec3f,f0:vec3f,rough:f32,family:u32,s:F
    let flesh=family==3u;
    let hair=family==4u;
    // Compact and mobile compare once for each lamp, as for other surfaces.
-   if hair&&f.settings.x==0u{hair_stop=hair_takes(pigment);}
+   if hair&&!oe_compact(){hair_stop=hair_takes(pigment);}
    let mode=select(select(0u,1u,hair),2u,flesh);
    // Stochastic 2-reservoir RIS for crowded proxy-shadowed cells (>2 active
    // proxy lights) on interactive Standard non-diagnostic surfaces. Evaluates
    // unshadowed and atlas-mapped lights deterministically, and keeps diagnostic
    // views (lampIrradiance), offline film, Compact, skin, and hair exact.
-   let ris_eligible=f.settings.z==0u&&f.settings.x==0u&&f.aux.x>=0.&&!flesh&&!hair&&list.count>2u;
+   let ris_eligible=f.settings.z==0u&&!oe_compact()&&f.aux.x>=0.&&!flesh&&!hair&&list.count>2u;
    var proxy_count=0u;
    var first0=0u;var first1=0u;
    var res0=0u;var w0=0.;
@@ -1495,7 +1500,7 @@ fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:
         if reach>=PARALLAX_PIXELS&&eff_height>0.{
             let reach_fade=smoothstep(PARALLAX_PIXELS,PARALLAX_PIXELS*2.5,reach);
             let shift=-vec2f(dot(gu,V),dot(gv,V))*(eff_height*reach_fade)/tilt;
-            if f.settings.x==1u{
+            if !oe_has(oe_standard)||f.settings.x==1u{
                 // Compact: one step, limited to the relief's own height.
                 out.uv=uv0+shift*tilt*(1.-surface_color(relief,uv0,lod).a);
             }else{
@@ -1508,7 +1513,7 @@ fn surface_detail(slot:u32,layer:Coating,uv0:vec2f,gn:vec3f,V:vec3f,dx:vec3f,dy:
         // Self-shadowed steep POM along the dominant light tangent vector:
         // evaluates both for view-shifted POM hits and straight-on closeups
         // where view shift is tiny yet an oblique sun still casts relief shadows.
-        if f.settings.x!=1u&&eff_height>0.{
+        if oe_has(oe_standard)&&f.settings.x!=1u&&eff_height>0.{
             let toward=dot(f.sun.xyz,gn);
             if toward>0.{
                 let sun_tilt=max(toward,.16);
@@ -3038,7 +3043,7 @@ fn refraction(v:Varying,layer:Coating,extent:f32,curved:f32,tint:vec3f)->Through
 // searched as finely as a window across the room.
 fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f,scale:f32)->vec4f{
     let film=f.aux.x<0.;
-    let steps=select(select(24,12,f.settings.x!=0u),40,film);
+    let steps=select(select(24,12,oe_compact()),40,film);
     // Glass keeps next to no history, so noise from pixel to pixel would stay
     // as a screen of dots. A film averages many of these for each frame.
     let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));

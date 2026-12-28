@@ -9,7 +9,7 @@ import {installStudio} from './studio.mjs'
 import {handMath} from './hand.mjs'
 import {installHandles} from './handles.mjs'
 import {installPlacing} from './place.mjs'
-import {installModelHooks,swapModels,swapScene,swapMaterials,swapProgram} from './swap.mjs'
+import {installModelHooks,swapModels,swapScene,swapMaterials,swapProgram,swapInterface} from './swap.mjs'
 import {installUI} from './ui.mjs'
 import {audioHost,audioHook} from './audio.mjs'
 import {createEngine} from './engine.mjs'
@@ -145,6 +145,32 @@ function snapshotSummary(snap){
 
 const hand=handMath()
 
+// A runtime.apply plan crosses several host requests. Queue those writes
+// with input and check ownership again inside the queue on every dependent
+// step, including compensation. A different client can change parameters
+// while keeping the same build identifier.
+export function createLiveControlQueue(currentBuild){
+  let tail=Promise.resolve(),lastApply=null
+  function enqueue(run){
+    const task=tail.then(run)
+    tail=task.catch(()=>{})
+    return task
+  }
+  return {
+    input:enqueue,
+    swap:(plan,run)=>enqueue(async()=>{
+      const current=currentBuild()
+      if(plan.expectedBuild!=null&&plan.expectedBuild!==current)
+        throw Error('Live build changed. Current build is '+current)
+      if(plan.continueApply&&(!plan.applyGroup||plan.applyGroup!==lastApply))
+        throw Error('Live controls changed during this update. Inspect the running game before retrying.')
+      const result=await run()
+      lastApply=plan.applyGroup??null
+      return result
+    }),
+  }
+}
+
 export function createStudioBroker({
   config={},
   runPe,
@@ -165,6 +191,23 @@ export function createStudioBroker({
   const revisionSnapshots=new Map()
   const visualCompareCache=new Map()
   let studioSeq=0
+  let applying=null
+
+  // Undo and redo can reuse the bytes of an older build. While the host
+  // waits for the apply receipt, the worker and inspector must already
+  // identify those bytes by the new edit. Reverse steps use the prior edit.
+  function controlForEdit(plan){
+    if(!applying)return plan
+    const out={...plan}
+    for(const part of ['from','scene','material','model','program','input','source']){
+      const build=plan[part+'Build']
+      if(!build)continue
+      const rev=build===applying.next.build?applying.next.revision:
+        build===applying.previous.build?applying.previous.revision:null
+      if(rev)out[part+'Revision']=rev
+    }
+    return out
+  }
   const nextKey=tag=>`studio-${tag}-${Date.now()}-${++studioSeq}`
 
   async function readArtifactDataUrl(artifactId){
@@ -380,9 +423,12 @@ export function createStudioBroker({
         requestKey:nextKey('apply'),
       }
       if(Number.isInteger(expectedTick))applyArgs.expectedTick=expectedTick
-      const applied=await runPe('runtime.apply',applyArgs)
-      setLiveState({build:nextBuild,revision:nextRev})
-      return {ok:true,revision:nextRev,build:nextBuild,preflight,applied}
+      applying={previous:live,next:{build:nextBuild,revision:nextRev}}
+      try{
+        const applied=await runPe('runtime.apply',applyArgs)
+        setLiveState({build:nextBuild,revision:nextRev})
+        return {ok:true,revision:nextRev,build:nextBuild,preflight,applied}
+      }finally{applying=null}
     }
     if(typeof swapDirect==='function'){
       const applied=await swapDirect({
@@ -874,6 +920,7 @@ export function createStudioBroker({
 
   return {
     handleAction,
+    controlForEdit,
     captureSnapshot,
     listSnapshots:()=>[...revisionSnapshots.values()].map(snapshotSummary),
     getSnapshot:rev=>revisionSnapshots.get(rev)||null,
@@ -951,13 +998,14 @@ worker.on('console',m=>{if(['warning','error'].includes(m.type())&&errors.length
 const status=()=>page.evaluate(()=>({...globalThis.__surfaceSession.status(),failure:globalThis.__observePage?.()?.failure||null}))
 const bounds=(v,lo,hi,base)=>Number.isFinite(v)?Math.min(hi,Math.max(lo,v)):base
 const watching=new Map()
-let closed=false,heartbeat=Date.now()
+let closed=false,heartbeat=Date.now(),requestsInFlight=0
 async function stop(){
   if(closed)return
   closed=true
   closeIPC()
   await browser.close().catch(()=>{})
   await server.close().catch(()=>{})
+  await gameAudio.close()
   await fs.rmdir(path.dirname(socket)).catch(()=>{})
   process.exit(0)
 }
@@ -987,7 +1035,7 @@ async function inspect(args,capture){
 }
 async function captureClip(a){
   const frames=a.frames,fps=a.fps
-  if(!Number.isInteger(frames)||frames<2||frames>300||!Number.isInteger(fps)||fps<1||fps>60)
+  if(!Number.isInteger(frames)||frames<2||frames>18000||!Number.isInteger(fps)||fps<1||fps>240||frames>fps*600)
     throw Error('Invalid live clip parameters')
   if(typeof a.work!=='string'||!a.work)throw Error('Missing live clip scratch folder')
   const stat=await fs.stat(a.work)
@@ -998,11 +1046,11 @@ async function captureClip(a){
   if(a.audio){
     audioPrep=await gameAudio('audioPrepare',{attachment:a.attachment,listener:'camera'})
     if(audioPrep?.available&&Number.isFinite(audioPrep.sampleRate)){
-      const audioFrames=Math.max(1,Math.min(audioPrep.sampleRate*11,Math.round((frames/fps)*audioPrep.sampleRate)))
+      const audioFrames=Math.max(1,Math.round((frames/fps)*audioPrep.sampleRate))
       audioTask=gameAudio('audioTap',{
         attachment:a.attachment,listener:'camera',buses:a.buses||['master'],
         frames:audioFrames,leadSamples:0,events:[]
-      })
+      },path.join(a.work,'audio.f32')).catch(error=>({available:false,unavailable:String(error)}))
     }
   }
   const intervalMs=1000/fps
@@ -1029,11 +1077,8 @@ async function captureClip(a){
   if(a.audio){
     if(audioTask){
       const res=await audioTask
-      if(res?.available&&typeof res.pcm==='string'){
-        const raw=Buffer.from(res.pcm,'base64')
-        await fs.writeFile(path.join(a.work,'audio.f32'),raw)
-        const {pcm:_,...meta}=res
-        audioCapture=meta
+      if(res?.available){
+        audioCapture=res
       }else{
         audioCapture={available:false,unavailable:res?.unavailable||'No committed live audio samples'}
       }
@@ -1153,9 +1198,9 @@ async function swapPlugin(a){
     {id,fromBuild,inputBuild,fromRevision,inputRevision,expectedTick,review,input})
 }
 const receipts=new Map()
-let controls=Promise.resolve()
+const controls=createLiveControlQueue(()=>liveBuild)
 let liveBuild=build,liveRevision=config.revision||null,studioAttachment=null,lastCapturedFrame=null
-const engine=config.engineBin&&config.session?createEngine({bin:config.engineBin,actor:config.actor,session:config.session}):null
+const engine=config.engineBin&&config.session?createEngine({bin:config.engineBin,actor:config.actor,session:config.session,service:config.service}):null
 async function runPe(op,args){
   if(!engine)throw Error('Live studio broker unavailable')
   return engine.call(op,args)
@@ -1179,6 +1224,18 @@ async function swapDirect({fromBuild,fromRevision,nextBuild,nextRev,poseMode}){
   const buildRoot=path.join(config.projectRoot,'.engine','builds',nextBuild)
   const [prevM,nextM]=await Promise.all([readBuildManifest(prevRoot),readBuildManifest(buildRoot)])
   const pf=prevM.json.files||{},nf=nextM.json.files||{}
+  // Keep direct (non-resident) sessions on the same guest binary as
+  // web/runtime.mjs. Its source bundle is only a fallback for JSON games.
+  const program=({json:{files={},gameWasm}})=>{
+    const guest=typeof gameWasm==='string'&&Object.hasOwn(files,gameWasm)?gameWasm:
+      files['scripts/game.wasm']?'scripts/game.wasm':null
+    const key=guest??(files['orders.venom']?'orders.venom':'orders.psbc')
+    return {guest:Boolean(guest),key,pin:files[key]}
+  }
+  const prev=program(prevM),next=program(nextM)
+  if(prev.guest!==next.guest)throw Error('Script runtime changed. Restart the game to switch between guest and source code.')
+  const codeChanged=prev.pin?.sha256!==next.pin?.sha256
+  if(codeChanged&&(!next.pin||!nf['world.json']))throw Error('Program replacement requires sealed game code and world.json')
   const sceneChanged=nf['world.json']?.sha256!==pf['world.json']?.sha256
     ||nf['scenery.json']?.sha256!==pf['scenery.json']?.sha256
     ||nf['scenery/foundation.mesh']?.sha256!==pf['scenery/foundation.mesh']?.sha256
@@ -1193,18 +1250,25 @@ async function swapDirect({fromBuild,fromRevision,nextBuild,nextRev,poseMode}){
       poseMode,
     })
   }
-  const nextCode=nf['orders.psbc']
-  if(nextCode&&nextCode.sha256!==pf['orders.psbc']?.sha256&&nf['world.json']){
-    await swapProgram(worker,{
-      fromBuild,
-      programBuild:nextBuild,
-      fromRevision:fromRevision||'',
-      programRevision:nextRev,
-      world:path.join(buildRoot,nf['world.json'].path),
-      worldSha256:nf['world.json'].sha256,
-      code:path.join(buildRoot,nextCode.path),
-      codeSha256:nextCode.sha256,
-    })
+  if(codeChanged){
+    try{
+      await swapProgram(worker,{
+        fromBuild,
+        programBuild:nextBuild,
+        fromRevision:fromRevision||'',
+        programRevision:nextRev,
+        world:path.join(buildRoot,nf['world.json'].path??'world.json'),
+        worldSha256:nf['world.json'].sha256,
+        code:path.join(buildRoot,next.pin.path??next.key),
+        codeSha256:next.pin.sha256,
+      })
+    }catch(error){
+      if(sceneChanged)await swapScene(page,worker,server.url,{
+        root:prevRoot,fromBuild:nextBuild,sceneBuild:fromBuild,fromRevision:nextRev,
+        sceneRevision:fromRevision||'',manifestSha256:prevM.sha256,poseMode:'preserve',
+      })
+      throw error
+    }
   }
   return {direct:true}
 }
@@ -1212,11 +1276,16 @@ const studioBroker=createStudioBroker({
   config,
   runPe,
   describeParams:()=>worker.evaluate(()=>globalThis.__describeParams()),
-  paramPreview:plan=>worker.evaluate(p=>globalThis.__applyParams(p),plan),
+  paramPreview:plan=>controls.swap({},()=>worker.evaluate(p=>globalThis.__applyParams(p),plan)),
   settledPoseOps:()=>worker.evaluate(()=>globalThis.__settledPoseOps()),
   inspectFrame:(args,cap)=>inspect(args,cap),
   getLastCapturedFrame:()=>lastCapturedFrame,
-  swapDirect,
+  swapDirect:plan=>controls.swap({expectedBuild:plan.fromBuild},async()=>{
+    const result=await swapDirect(plan)
+    liveBuild=plan.nextBuild
+    liveRevision=plan.nextRev
+    return result
+  }),
   getLiveState:()=>({build:liveBuild,revision:liveRevision}),
   setLiveState:({build:b,revision:r})=>{if(b)liveBuild=b;if(r)liveRevision=r},
   ensureAttachment:config.editable&&config.controls&&config.engineBin&&config.session?ensureStudioAttachment:null,
@@ -1229,10 +1298,18 @@ async function dispatch({op,args:a={},token}){
   if(token!==config.token)throw Error('Connection refused')
   heartbeat=Date.now()
   switch(op){
-    case 'pluginSwap':case 'modelSwap':case 'sceneSwap':case 'materialSwap':case 'programSwap':{
+    case 'pluginSwap':case 'modelSwap':case 'sceneSwap':case 'materialSwap':case 'programSwap':
+    case 'uiSwap':case 'paramSwap':{
       if(!config.controls||!a.requestKey)throw Error('A control attachment is required')
       if(receipts.has(a.requestKey))return receipts.get(a.requestKey)
       const runSwap=async()=>{
+        a=studioBroker.controlForEdit(a)
+        if(op==='paramSwap')return worker.evaluate(plan=>globalThis.__applyParams(plan),a)
+        if(op==='uiSwap'){
+          const res=await swapInterface(worker,a)
+          if(a.sourceBuild){liveBuild=a.sourceBuild;liveRevision=a.sourceRevision||liveRevision}
+          return {...res,sourceBuild:a.sourceBuild}
+        }
         let res
         if(op==='pluginSwap')res=await swapPlugin(a)
         else if(op==='modelSwap')res=await swapModels(page,worker,server.url,a)
@@ -1246,8 +1323,7 @@ async function dispatch({op,args:a={},token}){
         else if(op==='pluginSwap'&&(res?.inputBuild||a.inputBuild)){liveBuild=res?.inputBuild||a.inputBuild;liveRevision=res?.inputRevision||a.inputRevision||liveRevision}
         return res
       }
-      const task=controls.then(runSwap)
-      controls=task.catch(()=>{})
+      const task=controls.swap(a,runSwap)
       receipts.set(a.requestKey,task)
       if(receipts.size>512)receipts.delete(receipts.keys().next().value)
       return task
@@ -1450,26 +1526,6 @@ async function dispatch({op,args:a={},token}){
       })
       return {status:await status(),ui:tree||await page.evaluate(opts=>globalThis.__inspectUI(opts),a)}
     }
-    case 'uiSwap':{
-      if(!config.controls||!a.requestKey)throw Error('Control attachment required')
-      if(receipts.has(a.requestKey))return receipts.get(a.requestKey)
-      const bytes=await fs.readFile(a.path)
-      if(bytes.length>32*1024*1024||createHash('sha256').update(bytes).digest('hex')!==a.digest)throw Error('Unsealed UI data')
-      const job=worker.evaluate(data=>globalThis.__interfaceSwap(data),bytes.toString('base64'))
-      receipts.set(a.requestKey,job)
-      const res=await job
-      if(a.sourceBuild)liveBuild=a.sourceBuild
-      return {...res,sourceBuild:a.sourceBuild}
-    }
-    case 'paramSwap':{
-      if(!config.controls||!a.requestKey)throw Error('Control attachment required')
-      if(receipts.has(a.requestKey))return receipts.get(a.requestKey)
-      const task=controls.then(()=>worker.evaluate(plan=>globalThis.__applyParams(plan),a))
-      controls=task.catch(()=>{})
-      receipts.set(a.requestKey,task)
-      if(receipts.size>512)receipts.delete(receipts.keys().next().value)
-      return task
-    }
     case 'subscribe':{
       const unique=new Set([...watching].filter(([k])=>k!==a.attachment).flatMap(([,v])=>v.entities||[]).concat(a.entities||[]))
       if(unique.size>16)throw Error('At most 16 watched entities per game')
@@ -1504,7 +1560,7 @@ async function dispatch({op,args:a={},token}){
       return feel(history,a)
     }
     case 'input':{
-      if(!config.controls||!a.requestKey||!Array.isArray(a.actions)||!a.actions.length||a.actions.length>32)throw Error('Invalid input batch')
+      if(!config.controls||!a.requestKey||!Array.isArray(a.actions)||!a.actions.length||a.actions.length>512)throw Error('Invalid input batch')
       if(receipts.has(a.requestKey))return receipts.get(a.requestKey)
       // Reject the whole batch before applying its first action. Slicing
       // UTF-16 at a fixed offset can split an emoji or combining sequence.
@@ -1512,12 +1568,11 @@ async function dispatch({op,args:a={},token}){
         if(action.type==='text'&&(typeof action.text!=='string'||Buffer.byteLength(action.text,'utf8')>4096))
           throw Error('Text input requires a string of at most 4 KiB in UTF-8')
       }
-      const controlsTask=controls.then(async()=>{
+      const controlsTask=controls.input(async()=>{
         const receipts=[]
         for(const action of a.actions)receipts.push(await control(action))
         return {receipts}
       })
-      controls=controlsTask.catch(()=>{})
       receipts.set(a.requestKey,controlsTask)
       if(receipts.size>512)receipts.delete(receipts.keys().next().value)
       return controlsTask
@@ -1534,15 +1589,25 @@ const ipc=net.createServer(client=>{
   client.on('data',async data=>{
     if(busy)return
     request+=data
-    if(request.length>256*1024){client.destroy();return}
+    if(Buffer.byteLength(request)>16*1024*1024){client.destroy();return}
     if(!request.includes('\n'))return
     busy=true
     try{
       const packet=JSON.parse(request)
       // A capture of a new debug view waits for its shaders.
-      if(packet.op==='captureClip'||packet.op==='capture'||packet.op==='selection'||packet.op==='graphics')client.setTimeout(100000,()=>client.destroy())
-      const result=await dispatch(packet)
-      client.end(JSON.stringify({ok:true,instance,build,result})+'\n')
+      if(packet.token!==config.token)throw Error('Connection refused')
+      if(packet.op==='captureClip')client.setTimeout(900000)
+      else if(packet.op==='audioCapture')client.setTimeout(685000)
+      else if(packet.op==='input')client.setTimeout(320000)
+      else if(['capture','selection','graphics'].includes(packet.op))client.setTimeout(100000)
+      requestsInFlight++
+      try{
+        const result=await dispatch(packet)
+        client.end(JSON.stringify({ok:true,instance,build,result})+'\n')
+      }finally{
+        --requestsInFlight
+        heartbeat=Date.now()
+      }
     }catch(e){client.end(JSON.stringify({ok:false,error:String(e).slice(0,1350)})+'\n')}
   })
 })
@@ -1552,5 +1617,5 @@ page.on('close',stop)
 browser.on('disconnected',stop)
 process.on('SIGTERM',stop)
 process.on('SIGINT',stop)
-setInterval(()=>{if(!config.visible&&Date.now()-heartbeat>config.idleMs)stop()},10000).unref()
+setInterval(()=>{if(!config.visible&&!requestsInFlight&&Date.now()-heartbeat>config.idleMs)stop()},10000).unref()
 }

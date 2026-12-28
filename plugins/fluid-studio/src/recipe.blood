@@ -566,156 +566,85 @@ pub fn run_stock_recipe(
     move given: pe_codec.SortedMap<std.json.Value>,
     limits: RecipeLimits,
 ) -> RecipeRun fails { Fault } {
-    if name == "campfire" {
-        return run_metered_recipe(move given, limits) { mut b => try {
-            let sz = b.param_f32("size", 0.2f32)?
-            let wnd = b.param_f32("wind", 0.15f32)?
-            b.fluid(.Some(0.0125f32), .Some(3.0f32), .None, .Some(1.0f32), .None, .None, .None)?
-            b.ground(0.0f32)?
-            let so = SourceOpts.default()
-            so.fuel = 0.5f32; so.heat = .Some(1300.0f32); so.velocity = [0.0f32, 0.3f32, 0.0f32]
-            so.rough = 1.0f32; so.grain = .Some(0.09f32); so.flicker = 4.0f32
-            b.source("embers", cone(sz, sz * 0.7f32, 0.08f32).at_pos(0.0f32, 0.09f32, 0.0f32), so)?
-            for i in 0u32..3u32 {
-                let ang = i.to_f32() * 2.1f32
-                let (sa, ca) = std.f32.sin_cos(ang)
-                let col = capsule(0.045f32, 0.55f32)
-                    .at_pos(0.12f32 * ca, 0.05f32 + 0.03f32 * i.to_f32(), 0.12f32 * sa)
-                    .turn_deg(90.0f32, i.to_f32() * 60.0f32, 0.0f32)
-                b.collider("log${i}", move col)?
-            }
-            let br = Burning.default()
-            br.rate = 5.0f32; br.heat = 2000.0f32; br.soot = 0.08f32; br.expand = 0.6f32
-            b.burning(br)?
-            let g = Gas.default()
-            g.lift = 0.6f32; g.cool = 0.8f32; g.fade = 0.3f32
-            b.gas(g)?
-            b.wind([wnd, 0.0f32, 0.0f32])?
-            b.turbulence(Noise { strength: 2.0f32, scale: 0.25f32, speed: 2.0f32, settle: 0.0f32 })?
-            b.breakup(Noise { strength: 5.0f32, scale: 0.06f32, speed: 4.0f32, settle: 0.0f32 })?
-        } }?
+    let .Some(source) = stock_recipe_source(name) else { fail unknown("recipe", name, STOCK_RECIPES) }
+    run_recipe_source(source, move given, limits)?
+}
+
+/// Original expression recipes remain readable by existing projects and use the same
+/// parser as inline source, including every keyed streak of the thrown-earth example.
+pub fn stock_recipe_source(name: str) -> Option<str> {
+    match name {
+        "campfire" => .Some(r##"// A campfire: three logs, flames that lick and tear off, a little smoke.
+const p = params({ size: 0.2, wind: 0.15 })
+fluid({ cell: 0.0125, seconds: 3, warm: 1 })
+ground()
+source("embers", cone(p.size, p.size * 0.7, 0.08).at(0, 0.09, 0), { fuel: 0.5, heat: 1300, velocity: [0, 0.3, 0], rough: 1, grain: 0.09, flicker: 4 })
+for (let i = 0; i < 3; i++) collider("log" + i, capsule(0.045, 0.55).at(0.12 * Math.cos(i * 2.1), 0.05 + 0.03 * i, 0.12 * Math.sin(i * 2.1)).turn(90, i * 60, 0))
+burning({ rate: 5, heat: 2000, soot: 0.08, expand: 0.6 })
+gas({ lift: 0.6, cool: 0.8, fade: 0.3 })
+wind([p.wind, 0, 0])
+turbulence({ strength: 2, scale: 0.25, speed: 2 })
+breakup({ strength: 5, scale: 0.06, speed: 4 })
+"##)
+        "chimney" => .Some(r##"// Wood smoke from a chimney in a light wind.
+const p = params({ thickness: 1, wind: 0.6 })
+fluid({ cell: 0.04, seconds: 5, warm: 1 })
+source("smoke", cone(0.16, 0.16, 0.2).at(0, 0.1, 0), { smoke: p.thickness, heat: 180, velocity: [0, 1.6, 0] })
+wind([p.wind, 0, 0])
+turbulence({ strength: 1.5, scale: 0.5 })
+breakup({ strength: 4, scale: 0.16 })
+gas({ fade: 0.1 })
+look({ smoke: "#c9c7c4", density: 40 })
+"##)
+        "explosion" => .Some(r##"// A fuel explosion on the ground that rolls up into dark smoke.
+const p = params({ size: 0.6 })
+fluid({ cell: 0.05, seconds: 2.5 })
+ground()
+burst("blast", sphere(p.size).at(0, p.size * 0.8, 0), { fuel: 4, heat: 1600, smoke: 0.3, spread: 9, rough: 1, grain: 0.35, seconds: 0.1 })
+burning({ rate: 5, soot: 1.2, expand: 6, heat: 2600, glow: 2500 })
+gas({ cool: 0.35, swirl: 2, clear: 0.004 })
+turbulence({ strength: 6, scale: 0.7, settle: 0.5 })
+breakup({ strength: 30, scale: 0.2, speed: 4, settle: 0.4 })
+look({ smoke: "#6b625b", density: 100, stage: "day" })
+detail({ size: 0.4, depth: 1.1, rough: 0.45, cracks: 0.7 })
+"##)
+        "steam" => .Some(r##"// Steam over a cup: thin, white, gone after a hand's breadth or two.
+fluid({ cell: 0.005, seconds: 3, warm: 1 })
+source("steam", capsule(0.025, 0.01).at(0, 0.0, 0), { smoke: 0.5, heat: 25, velocity: [0, 0.12, 0], rough: 0.8, flicker: 1 })
+turbulence({ strength: 0.5, scale: 0.08, speed: 0.7 })
+gas({ fade: 0.9 })
+look({ smoke: "#fafafa", density: 25 })
+"##)
+        "thrown-earth" => .Some(r##"// Earth thrown up by a shell, 25 m high: spikes of thin streaks round a thick core. `size` 0.2 is a grenade's.
+const p = params({ size: 1, seed: 8, streaks: 340, spikes: 30, far: 105, near: 20, slow: 4, apart: 0.24, soil: "#8f8373" })
+const r = random(p.seed), pick = (a, b) => a + (b - a) * r(), m = p.size
+fluid({ cell: 0.1 * m, seconds: 5.5, seed: p.seed })
+ground()
+// Few streaks of a spike reach its end, so it runs to a point. They slow down in the air and leave their dust behind.
+for (let i = 0; i < p.streaks; i++) {
+  const spike = i % p.spikes, q = random(p.seed * 100 + spike), turn = spike * 2.39996 + 0.8 * q(), low = q(), tilt = 0.08 + 1.15 * Math.pow(low, 1.1)
+  const fast = (p.near + (p.far - p.near) * Math.pow(q(), 1.3)) * (1.1 - 0.4 * low), reach = 1 - 0.75 * Math.pow(r(), 0.8), loose = p.apart * (1.3 - reach)
+  const a = turn + loose * pick(-1, 1) / Math.max(0.35, Math.sin(tilt)), b = tilt + loose * pick(-1, 1), last = pick(0.3, 0.6), keys = []
+  for (let k = 0; k <= 5; k++) {
+    const t = last * k / 5, far = m * fast * reach * (1 - Math.exp(-p.slow * t)) / p.slow
+    keys.push([t, [Math.cos(a) * Math.sin(b) * far, Math.cos(b) * far - 4.9 * t * t, Math.sin(a) * Math.sin(b) * far]])
+  }
+  burst("streak" + i, sphere(pick(0.05, 0.11) * m).at(Math.cos(a) * 0.8 * m, 0.7 * m, Math.sin(a) * 0.8 * m).path(keys), { smoke: 7 * pick(0.5, 1.2), heat: 6, rough: 1, grain: 0.25 * m, flicker: 12, start: pick(0, 0.12), seconds: last })
+}
+for (let i = 0; i < 6; i++) {
+  const a = i * 2.39996, d = pick(0, 0.9) * m
+  burst("core" + i, sphere(pick(0.8, 1.3) * m).at(Math.cos(a) * d, 0.9 * m, Math.sin(a) * d), { smoke: 7, heat: 60, velocity: [Math.cos(a) * pick(1, 5) * m, pick(17, 30) * m, Math.sin(a) * pick(1, 5) * m], rough: 1, grain: 0.6 * m, flicker: 5, start: pick(0, 0.08), seconds: pick(0.15, 0.35) })
+}
+for (let i = 0; i < 16; i++) {
+  const a = i * 0.3927 + pick(-0.2, 0.2), v = pick(8, 17) * m
+  burst("skirt" + i, sphere(pick(0.35, 0.7) * m).at(Math.cos(a) * 1.7 * m, 0.45 * m, Math.sin(a) * 1.7 * m), { smoke: 7 * pick(0.25, 0.6), heat: 3, velocity: [Math.cos(a) * v, pick(0.5, 3) * m, Math.sin(a) * v], rough: 1, grain: 0.45 * m, start: 0.02, seconds: pick(0.1, 0.25) })
+}
+gas({ weight: 0.15, swirl: 0.8, fade: 0.1 })
+turbulence({ strength: 10 * m, scale: 2 * m, speed: 0.8, settle: 0.2 })
+breakup({ strength: 5 * m, scale: 0.6 * m, speed: 1.5, settle: 0.2 })
+look({ smoke: p.soil, density: 12 / m, stage: "day" })
+detail({ size: 1.4 * m, depth: 0.9, rough: 1, crisp: 0.15 })
+"##)
+        _ => .None
     }
-    if name == "chimney" {
-        return run_metered_recipe(move given, limits) { mut b => try {
-            let thickness = b.param_f32("thickness", 1.0f32)?
-            let wnd = b.param_f32("wind", 0.6f32)?
-            b.fluid(.Some(0.04f32), .Some(5.0f32), .None, .Some(1.0f32), .None, .None, .None)?
-            let so = SourceOpts.default()
-            so.smoke = thickness; so.heat = .Some(180.0f32); so.velocity = [0.0f32, 1.6f32, 0.0f32]
-            b.source("smoke", cone(0.16f32, 0.16f32, 0.2f32).at_pos(0.0f32, 0.1f32, 0.0f32), so)?
-            b.wind([wnd, 0.0f32, 0.0f32])?
-            b.turbulence(Noise { strength: 1.5f32, scale: 0.5f32, speed: 1.0f32, settle: 0.0f32 })?
-            b.breakup(Noise { strength: 4.0f32, scale: 0.16f32, speed: 2.0f32, settle: 0.0f32 })?
-            let g = Gas.default(); g.fade = 0.1f32
-            b.gas(g)?
-            b.look_hex(.Some("#c9c7c4"), .Some(40.0f32), .None, .None, .None, .None)?
-        } }?
-    }
-    if name == "explosion" {
-        return run_metered_recipe(move given, limits) { mut b => try {
-            let sz = b.param_f32("size", 0.6f32)?
-            b.fluid(.Some(0.05f32), .Some(2.5f32), .None, .None, .None, .None, .None)?
-            b.ground(0.0f32)?
-            let so = SourceOpts.default()
-            so.fuel = 4.0f32; so.heat = .Some(1600.0f32); so.smoke = 0.3f32; so.spread = 9.0f32
-            so.rough = 1.0f32; so.grain = .Some(0.35f32); so.seconds = .Some(0.1f32)
-            b.burst("blast", sphere(sz).at_pos(0.0f32, sz * 0.8f32, 0.0f32), so)?
-            let br = Burning.default()
-            br.rate = 5.0f32; br.soot = 1.2f32; br.expand = 6.0f32; br.heat = 2600.0f32; br.glow = 2500.0f32
-            b.burning(br)?
-            let g = Gas.default()
-            g.cool = 0.35f32; g.swirl = 2.0f32; g.clear = 0.004f32
-            b.gas(g)?
-            b.turbulence(Noise { strength: 6.0f32, scale: 0.7f32, speed: 1.0f32, settle: 0.5f32 })?
-            b.breakup(Noise { strength: 30.0f32, scale: 0.2f32, speed: 4.0f32, settle: 0.4f32 })?
-            b.look_hex(.Some("#6b625b"), .Some(100.0f32), .None, .None, .Some(.Day), .None)?
-            b.detail(Detail { size: 0.4f32, depth: 1.1f32, rough: 0.45f32, crisp: 0.5f32, licks: 0.5f32, cracks: 0.7f32 })?
-        } }?
-    }
-    if name == "steam" {
-        return run_metered_recipe(move given, limits) { mut b => try {
-            b.fluid(.Some(0.005f32), .Some(3.0f32), .None, .Some(1.0f32), .None, .None, .None)?
-            let so = SourceOpts.default()
-            so.smoke = 0.5f32; so.heat = .Some(25.0f32); so.velocity = [0.0f32, 0.12f32, 0.0f32]
-            so.rough = 0.8f32; so.flicker = 1.0f32
-            b.source("steam", capsule(0.025f32, 0.01f32).at_pos(0.0f32, 0.0f32, 0.0f32), so)?
-            b.turbulence(Noise { strength: 0.5f32, scale: 0.08f32, speed: 0.7f32, settle: 0.0f32 })?
-            let g = Gas.default(); g.fade = 0.9f32
-            b.gas(g)?
-            b.look_hex(.Some("#fafafa"), .Some(25.0f32), .None, .None, .None, .None)?
-        } }?
-    }
-    if name == "thrown-earth" {
-        return run_metered_recipe(move given, limits) { mut b => try {
-            let m = b.param_f32("size", 1.0f32)?
-            let seed = b.param_u32("seed", 8u32)?
-            let streaks = b.param_u32("streaks", 340u32)?
-            let spikes = b.param_u32("spikes", 30u32)?
-            let far_v = b.param_f32("far", 105.0f32)?
-            let near_v = b.param_f32("near", 20.0f32)?
-            let slow = b.param_f32("slow", 4.0f32)?
-            let apart = b.param_f32("apart", 0.24f32)?
-            let soil = b.param_str("soil", "#8f8373")?
-            let rng = RecipeRng.new(seed)
-            b.fluid(.Some(0.1f32 * m), .Some(5.5f32), .None, .None, .None, .Some(seed), .None)?
-            b.ground(0.0f32)?
-            let sp_mod = if spikes < 1u32 { 1u32 } else { spikes }
-            for i in 0u32..streaks {
-                let spike = i % sp_mod
-                let q = RecipeRng.new(seed * 100u32 + spike)
-                let turn = spike.to_f32() * 2.39996f32 + 0.8f32 * q.next_f32()
-                let low = q.next_f32()
-                let tilt = 0.08f32 + 1.15f32 * std.f32.pow(low, 1.1f32)
-                let fast = (near_v + (far_v - near_v) * std.f32.pow(q.next_f32(), 1.3f32)) * (1.1f32 - 0.4f32 * low)
-                let reach = 1.0f32 - 0.75f32 * std.f32.pow(rng.next_f32(), 0.8f32)
-                let loose = apart * (1.3f32 - reach)
-                let a = turn + loose * rng.range(-1.0f32, 1.0f32) / pe_math.f32_max(0.35f32, std.f32.sin(tilt))
-                let bp = tilt + loose * rng.range(-1.0f32, 1.0f32)
-                let last = rng.range(0.3f32, 0.6f32)
-                let (sa, ca) = std.f32.sin_cos(a)
-                let (sb, cb) = std.f32.sin_cos(bp)
-                let keys = Vec.with_capacity<Key>(6u64)
-                for k in 0u32..=5u32 {
-                    let t = last * k.to_f32() / 5.0f32
-                    let dist = m * fast * reach * (1.0f32 - std.f32.exp(-slow * t)) / slow
-                    keys.push(Key { time: t, at: [ca * sb * dist, cb * dist - 4.9f32 * t * t, sa * sb * dist] })
-                }
-                let so = SourceOpts.default()
-                so.smoke = 7.0f32 * rng.range(0.5f32, 1.2f32); so.heat = .Some(6.0f32)
-                so.rough = 1.0f32; so.grain = .Some(0.25f32 * m); so.flicker = 12.0f32
-                so.start = .Some(rng.range(0.0f32, 0.12f32)); so.seconds = .Some(last)
-                let body = sphere(rng.range(0.05f32, 0.11f32) * m).at_pos(ca * 0.8f32 * m, 0.7f32 * m, sa * 0.8f32 * m).with_path(move keys)
-                b.burst("streak${i}", move body, so)?
-            }
-            for i in 0u32..6u32 {
-                let a = i.to_f32() * 2.39996f32
-                let (sa, ca) = std.f32.sin_cos(a)
-                let d = rng.range(0.0f32, 0.9f32) * m
-                let so = SourceOpts.default()
-                so.smoke = 7.0f32; so.heat = .Some(60.0f32)
-                so.velocity = [ca * rng.range(1.0f32, 5.0f32) * m, rng.range(17.0f32, 30.0f32) * m, sa * rng.range(1.0f32, 5.0f32) * m]
-                so.rough = 1.0f32; so.grain = .Some(0.6f32 * m); so.flicker = 5.0f32
-                so.start = .Some(rng.range(0.0f32, 0.08f32)); so.seconds = .Some(rng.range(0.15f32, 0.35f32))
-                b.burst("core${i}", sphere(rng.range(0.8f32, 1.3f32) * m).at_pos(ca * d, 0.9f32 * m, sa * d), so)?
-            }
-            for i in 0u32..16u32 {
-                let a = i.to_f32() * 0.3927f32 + rng.range(-0.2f32, 0.2f32)
-                let (sa, ca) = std.f32.sin_cos(a)
-                let v = rng.range(8.0f32, 17.0f32) * m
-                let so = SourceOpts.default()
-                so.smoke = 7.0f32 * rng.range(0.25f32, 0.6f32); so.heat = .Some(3.0f32)
-                so.velocity = [ca * v, rng.range(0.5f32, 3.0f32) * m, sa * v]
-                so.rough = 1.0f32; so.grain = .Some(0.45f32 * m)
-                so.start = .Some(0.02f32); so.seconds = .Some(rng.range(0.1f32, 0.25f32))
-                b.burst("skirt${i}", sphere(rng.range(0.35f32, 0.7f32) * m).at_pos(ca * 1.7f32 * m, 0.45f32 * m, sa * 1.7f32 * m), so)?
-            }
-            let g = Gas.default(); g.weight = 0.15f32; g.swirl = 0.8f32; g.fade = 0.1f32
-            b.gas(g)?
-            b.turbulence(Noise { strength: 10.0f32 * m, scale: 2.0f32 * m, speed: 0.8f32, settle: 0.2f32 })?
-            b.breakup(Noise { strength: 5.0f32 * m, scale: 0.6f32 * m, speed: 1.5f32, settle: 0.2f32 })?
-            b.look_hex(.Some(soil), .Some(12.0f32 / m), .None, .None, .Some(.Day), .None)?
-            b.detail(Detail { size: 1.4f32 * m, depth: 0.9f32, rough: 1.0f32, crisp: 0.15f32, licks: 0.5f32, cracks: 0.0f32 })?
-        } }?
-    }
-    fail unknown("recipe", name, STOCK_RECIPES)
 }

@@ -107,6 +107,25 @@ pub struct WorldHooks<S> {
     pub migrate: Option<fn(move std.json.Value, u32) -> S>
 }
 
+/// In a mixed game the host runs the JSON rules against the same pre-commit
+/// world as typed drivers. Keep their state in the same checkpoint as the drivers.
+pub struct JsonRoot { pub state: str }
+
+pub fn JsonRoot.enter(mut root: JsonRoot, move l: Lent) -> i64 {
+    let mode = l.call.mode
+    if mode == MODE_MAKE || mode == MODE_MOVE {
+        let state = l.data_text(l.call.state)
+        if !state.is_empty() && (try std.json.Value.parse(state)) is .Err(_) {
+            return refuse(l, "invalid JSON world state")
+        }
+        root.state = if state.is_empty() { "{}" } else { state.clone() }
+        return 1i64
+    }
+    if mode == MODE_DROP { root.state = "{}"; return 1i64 }
+    if mode == MODE_GIVE { return give(l, root.state, []) }
+    refuse(l, "the host must dispatch the standalone JSON rules")
+}
+
 /// Give the state and the streams of an instance to the engine. The names of streams come in order.
 priv fn give(l: Lent, state: str, streams: Vec<Stream>) -> i64 {
     let order: Vec<u64> = [i for i in 0u64..streams.len()]
@@ -455,9 +474,9 @@ priv fn run_owners_for<S: std.Storable, P: std.Storable>(mut own: Vec<Own<S, P>>
 /// Note which hook of the speaker runs.
 @inline
 priv fn Frame.mark(mut f: Frame, hook: u32) {
-    if f.l.now.len() < 2u64 || f.fault.len() > 0u64 { return }
-    f.l.now[0] = f.at
-    f.l.now[1] = hook
+    if f.fault.len() > 0u64 { return }
+    let mark = f.l.mark
+    mark(f.l.desk, f.at, hook)
 }
 priv fn Frame.accepts(f: Frame, hook: u32) -> bool { f.l.call.flags & CALL_HOOKS == 0u32 || f.l.call.hooks & hook != 0u32 }
 

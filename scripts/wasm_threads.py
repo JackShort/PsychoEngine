@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Atomics build adapter for Venom's freestanding wasm32 backend.
+
+The compiler still emits and checks every function. The opt-in build supplies
+the missing WebAssembly thread primitives for the two scoped worker leaves and
+coordinates the freestanding allocator. Native and ordinary WebAssembly builds
+do not use this adapter.
+"""
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parent
+
+
+def checked_once(text, old, new):
+    if text.count(old) != 1:
+        raise ValueError(f"unexpected Venom WebAssembly ABI for {old}")
+    return text.replace(old, new)
+
+
+def lock_runtime(ir):
+    names = ("__blood_wasm_alloc", "__blood_wasm_free", "realloc")
+    signatures = (
+        ("private noalias ptr", "i32 %size, i32 %align", "ptr"),
+        ("private void", "ptr %p", "void"),
+        ("hidden ptr", "ptr %p, i32 %bytes", "ptr"),
+    )
+    for name, (result, args, kind) in zip(names, signatures):
+        old = f"define {result} @{name}({args}) #0 {{"
+        ir = checked_once(ir, old, f"define private {kind} @pe_unlocked_{name}({args}) #0 {{")
+        assign = "%result = " if kind == "ptr" else ""
+        value = "ptr %result" if kind == "ptr" else "void"
+        ir += f"""
+{old}
+  call void @pe_acquire()
+  {assign}call {kind} @pe_unlocked_{name}({args})
+  call void @pe_unlock()
+  ret {value}
+}}
+"""
+    start = ir.index("define private ptr @pe_unlocked_realloc(")
+    end = ir.index("\n}", start)
+    body = ir[start:end]
+    for name in names[:2]:
+        body = body.replace(f"@{name}(", f"@pe_unlocked_{name}(")
+    if any(f"@{fn}(" in body for fn in ("malloc", "calloc", "realloc", "free")):
+        raise ValueError("realloc calls the shared heap recursively")
+    return ir[:start] + body + ir[end:] + "\n" + (ROOT / "threads.ll").read_text()
+
+
+def scoped_batches(ir):
+    # Keep Venom in charge of slice addressing, checked bounds and invocation
+    # of the typed closure. Reuse the compiler's original function for each
+    # [i, i+1) range on a worker's private stack.
+    pattern = r"^define [^\n]+\.pe_scoped_dispatch_[a-f0-9]+\$[a-f0-9]+\([^\n]*\)[^\n]*\{\n.*?^\}"
+    if not re.search(pattern, ir, re.M | re.S):
+        return ir
+
+    def wrap(match):
+        fn = match.group(0)
+        header = fn.splitlines()[0]
+        if ("fastcc i8 @" not in header or "noinline" not in header
+                or "dereferenceable(16) %arg_0" not in header
+                or "dereferenceable(8) %arg_1" not in header
+                or "i64 noundef %arg_2, i64 noundef %arg_3, i64 noundef %arg_4)" not in header
+                or "call fastcc i8 %" not in fn):
+            raise ValueError("unknown scoped batch layout")
+        symbol = header.split("@", 1)[1].split("(", 1)[0]
+        piece = symbol + "_part"
+        body = fn.replace("@" + symbol + "(", "@" + piece + "(", 1)
+        return body + f"""
+
+{header.split(" noinline")[0]} noinline #0 {{
+  %task = alloca {{ptr, ptr, ptr, i64}}, align 8
+  %slot = getelementptr {{ptr, ptr, ptr, i64}}, ptr %task, i32 0, i32 1
+  %width = getelementptr {{ptr, ptr, ptr, i64}}, ptr %task, i32 0, i32 3
+  %job = getelementptr {{ptr, ptr, ptr, i64}}, ptr %task, i32 0, i32 2
+  store ptr @{piece}, ptr %task
+  store ptr %arg_0, ptr %slot
+  store ptr %arg_1, ptr %job
+  store i64 %arg_4, ptr %width
+  %descriptor = alloca {{ptr, ptr}}, align 4
+  store ptr @pe_work_part, ptr %descriptor
+  %capture = getelementptr ptr, ptr %descriptor, i32 1
+  store ptr %task, ptr %capture
+  %result = call i8 @pe_thread_dispatch(ptr %descriptor, i64 %arg_3)
+  ret i8 %result
+}}"""
+
+    return re.sub(pattern, wrap, ir, flags=re.M | re.S) + """
+define private fastcc i8 @pe_work_part(i64 %index, ptr %task) nounwind {
+  %slot = getelementptr {ptr, ptr, ptr, i64}, ptr %task, i32 0, i32 1
+  %width = getelementptr {ptr, ptr, ptr, i64}, ptr %task, i32 0, i32 3
+  %job = getelementptr {ptr, ptr, ptr, i64}, ptr %task, i32 0, i32 2
+  %code = load ptr, ptr %task
+  %items = load ptr, ptr %slot
+  %callback = load ptr, ptr %job
+  %length = load i64, ptr %width
+  %end = add nuw i64 %index, 1
+  %result = call fastcc i8 %code(ptr %items, ptr %callback, i64 %index, i64 %end, i64 %length)
+  ret i8 %result
+}
+declare hidden i8 @pe_thread_dispatch(ptr, i64)
+"""
+
+
+def lower(ir):
+    ir = ir.replace('"target-features"="+simd128', '"target-features"="+atomics,+simd128')
+    if "define private noalias ptr @__blood_wasm_alloc(" in ir:
+        return lock_runtime(ir)
+    ir = scoped_batches(ir)
+    for name, kind, args, call in (
+        ("pe_scoped_tick_count", "i64", "", "pe_tick_count()"),
+        ("pe_scoped_worker_count", "i64", "", "pe_thread_count()"),
+    ):
+        if f".{name}$" not in ir:
+            continue
+        pattern = rf"^define [^\n]+\.{name}\$[a-f0-9]+\([^\n]*\)[^\n]*\{{\n.*?^\}}"
+        matches = list(re.finditer(pattern, ir, re.M | re.S))
+        if not matches:
+            continue
+        if len(matches) != 1:
+            raise ValueError(f"ambiguous scoped WebAssembly binding {name}")
+        item = matches[0]
+        definition = item.group().splitlines()[0]
+        if "noinline" not in definition or f" {kind} @" not in definition:
+            raise ValueError(f"unexpected signature for {name}")
+        definition = definition.split(" noinline")[0]
+        decl = call.split("(")[0]
+        ir = ir[:item.start()] + f"""{definition} noinline #0 {{
+  %result = call {kind} @{call}
+  ret {kind} %result
+}}
+declare hidden {kind} @{decl}({args})
+""" + ir[item.end():]
+    return ir
+
+
+def compile_clang(args):
+    cc = os.environ["PE_THREAD_CC"]
+    if "-c" not in args or "--" not in args or not args[-1].endswith(".ll"):
+        os.execvp(cc, [cc, *args])
+    source = Path(args[-1])
+    opts = ["-matomics", "-mbulk-memory", "-mmutable-globals", *args]
+    original = source.read_text()
+    updated = lower(original)
+    if updated == original:
+        os.execvp(cc, [cc, *opts])
+    with tempfile.NamedTemporaryFile(suffix=".ll", dir=source.parent) as f:
+        f.write(updated.encode())
+        f.flush()
+        return subprocess.call([cc, *opts[:-1], f.name])
+
+
+def link(args):
+    ld = os.environ["PE_THREAD_LD"]
+    if "--no-entry" not in args:
+        os.execvp(ld, [ld, *args])
+    args = [a + ",+atomics" if a.startswith("--mllvm=-mattr=") else a for a in args]
+    os.execvp(ld, [ld, *args, "--shared-memory", "--max-memory=4294967296",
+                   "--import-memory", "--export=__stack_pointer",
+                   "--export=pe_thread_control", "--export=pe_thread_lane",
+                   "--export=pe_prepare_help", "--export=pe_prepare_stopped",
+                   "--export=__wasm_init_tls", "--export=__tls_base",
+                   "--export=__tls_size", "--export=__tls_align"])
+
+
+if __name__ == "__main__":
+    sys.exit(link(sys.argv[1:]) if "ld" in Path(sys.argv[0]).name else compile_clang(sys.argv[1:]))

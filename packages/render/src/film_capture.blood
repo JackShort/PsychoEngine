@@ -1,0 +1,189 @@
+/// A full-frame FP32 sum before display transforms. All stripes share the
+/// same complete HDR input so screen-space features never see crop seams.
+namespace pe_render
+
+struct FilmCapture {
+    pixels: pe_gpu_abi.Buffer
+    params: pe_gpu_abi.Buffer
+    pipe: pe_gpu_abi.ComputePipeline
+}
+
+pub fn Painter.filming(t: Painter) -> bool { !t.film_capture.is_empty() }
+
+pub fn Painter.start_film(mut t: Painter, mut k: Keeper, shadows: u32, binding: u64, max_side: u32, compact: bool) -> Result<(), str> {
+    if compact || t.count != 0u32 || t.filming() { return .Err("use a fresh standard renderer for film") }
+    let size = t.drawn[0u64].to_u64() * t.drawn[1u64].to_u64() * 16u64
+    if t.drawn != t.shown || size == 0u64 || size > binding || size > std.u32.MAX.to_u64() ||
+        shadows < 512u32 || (shadows & (shadows - 1u32)) != 0u32 || shadows > max_side {
+        return .Err("unsupported film resolution or shadow size")
+    }
+    t.prepare_film(mut k, shadows, size) catch {
+        KeepError.Full { label, wanted, left } => return .Err("film ${label} needs ${wanted} bytes of graphics memory (${left} left)")
+        KeepError.Format { label, format } => return .Err("film ${label} has unknown format ${format}")
+        ShaderError.Mark { mark, found } => return .Err("the shader holds the mark ${mark} ${found} times")
+        e => return .Err("film preparation failed: ${e}")
+    }
+    .Ok(())
+}
+
+priv fn Painter.prepare_film(mut t: Painter, mut k: Keeper, shadows: u32, size: u64) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    let resized = t.light.sun.side != shadows
+    if resized {
+        t.light.sun.film_size(mut k, shadows)?
+        t.air.inputs.sun = t.light.sun.pair
+        film_sun_entries(mut t.reads, t.light.sun.pair, t.light.sun.wide)
+        film_sun_entries(mut t.bounce_reads, t.light.sun.pair, t.light.sun.wide)
+        film_sun_entries(mut t.glossy_reads, t.light.sun.pair, t.light.sun.wide)
+        t.contact.resize(mut k, t.drawn[0u64], t.drawn[1u64], [
+            whole(0u32, t.frame), view(2u32, t.canvas.motion), view(3u32, t.canvas.depth),
+            view(8u32, t.light.sun.pair), sampler(34u32, t.samplers.nearer),
+        ])?
+        for entry in mut t.compose_reads {
+            if entry.binding == 7u32 { entry = view(7u32, t.contact.seen) }
+            if entry.binding == 8u32 { entry = view(8u32, t.light.sun.pair) }
+        }
+    }
+    let more = t.light.lamps.shadows.film(mut k)?
+    if more || resized {
+        let worn = worn_of(t.reads.view_of())
+        t.casters.wear(mut k, t.light, t.frame, t.crowd, worn.view_of())?
+        t.rebind_lamp_resources(mut k)?
+    }
+    let module = k.dev.create_shader_module("linear shutter integration", WGSL_CINEMA)?
+    let pipe = k.dev.create_compute_pipeline(0u32, module, "accumulate", false)?
+    k.let_go([module.lease])
+    let pixels = k.buffer(.Rest, "film linear accumulation", size, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let params = k.buffer(.Rest, "sample weight and channel", 16u64, gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
+    t.film_capture.push(FilmCapture { pixels, params, pipe })
+    let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
+}
+
+priv fn film_sun_entries(mut entries: Vec<pe_gpu_abi.BindGroupEntry>, pair: pe_gpu_abi.ImageView, wide: pe_gpu_abi.ImageView) {
+    for entry in mut entries {
+        if entry.binding == 37u32 { entry = view(37u32, wide) }
+        if entry.binding == 39u32 { entry = view(39u32, pair) }
+    }
+}
+
+/// The renderer is still fresh. No cached depth or submitted frame can refer
+/// to a shadow layer, and its pose buffers and shaders can be kept.
+priv fn SunShadows.film_size(mut s: SunShadows, mut k: Keeper, side: u32) fails { KeepError, pe_gpu_abi.AbiError } {
+    let usage = gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED | gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST
+    let desc = pe_gpu_abi.ImageDesc { width: side, height: side, layers: 2u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage }
+    let (pair_image, pair) = k.seen(.Shadows, "sun cascades", desc, pe_gpu_abi.VIEW_2D_ARRAY)?
+    // Only the near/far pair changes size. The wide depth atlas retains
+    // its device resolution, including the fine detail layer.
+    let near = k.dev.create_image_view(pair_image, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D, layer: 0u32, layers: 1u32 })?
+    let far = k.dev.create_image_view(pair_image, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D, layer: 1u32, layers: 1u32 })?
+    k.let_go([s.pair.lease, s.layers[0u64].lease, s.layers[1u64].lease])
+    k.release(.Shadows, s.images[0u64])
+    s.pair = pair
+    s.images[0u64] = pair_image
+    s.layers[0u64] = near
+    s.layers[1u64] = far
+    s.side = side
+    s.invalidate()
+}
+
+pub fn Painter.film_sample(t: Painter, mut k: Keeper, weight: f32, first: bool, motion: bool) -> Result<(), str> {
+    if !t.filming() { return .Err("film not started") }
+    if t.count == 0u32 || !(weight > 0.0f32 && weight <= 1.0f32) { return .Err("invalid film sample") }
+    let film = t.film_capture[0u64]
+    let source = if motion { t.canvas.motion }
+        else if frame_word_at(t.last, OFF_FRAME_SETTINGS + 8u64) != 0u32 { t.canvas.color }
+        else { t.canvas.history[t.last_shown_turn] }
+    let params = gpu_pt_f32_to_bytes([
+        weight, if first { 1.0f32 } else { 0.0f32 }, if motion { 1.0f32 } else { 0.0f32 }, 0.0f32,
+    ])
+    let result = try {
+        k.dev.queue_write_buffer(film.params, 0u32, params.view_of())?
+        // The resolved target alternates. Always bind the current image.
+        let group = computing(mut k.dev, film.pipe, [view(0u32, source), whole(1u32, film.pixels), whole(2u32, film.params)])?
+        let e = pe_gpu_abi.CommandEncoder.new()
+        run_over(mut e, "integrate film sample", film.pipe, group, (t.drawn[0u64] + 7u32) / 8u32, (t.drawn[1u64] + 7u32) / 8u32)
+        k.let_go([group.lease])
+        let _ = k.submit(e)?
+        Result<(), str>.Ok(())
+    } catch {
+        e => Result<(), str>.Err("film sample submission failed: ${e}")
+    }
+    result
+}
+
+pub fn Painter.film_pixels(mut t: Painter, mut k: Keeper, row: u32, rows: u32, immediate: bool = false) -> Result<u32, str> {
+    if !t.filming() { return .Err("film not started") }
+    let (width, height) = (t.drawn[0u64], t.drawn[1u64])
+    if rows == 0u32 || row >= height || rows > height - row || rows > 256u32 {
+        return .Err("film readback requires 1 to 256 rows inside the frame")
+    }
+    t.release_hdr_region_readback(mut k)
+    let pitch = width * 16u32
+    let len = pitch * rows
+    let result = try {
+        let stage = k.dev.create_buffer("film stripe", gpu.BufferDesc {
+            size: len.to_u64(), usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_DST | gpu.BUF_MAP_READ),
+        })?
+        let e = pe_gpu_abi.CommandEncoder.new()
+        e.copy_buffer_to_buffer(t.film_capture[0u64].pixels, pitch * row, stage, 0u32, len)
+        if immediate { e.request_readback(HDR_REGION_READBACK_ID, stage, 0u32, len) }
+        else { e.read_later(HDR_REGION_READBACK_ID, stage, 0u32, len) }
+        let _ = k.submit(e)?
+        t.hdr_read_leases.push(stage.lease)
+        Result<u32, str>.Ok(len)
+    } catch {
+        e => Result<u32, str>.Err("film stripe readback failed: ${e}")
+    }
+    result
+}
+
+/// Copy the current probe records or all twelve indirect counters without
+/// relying on the asynchronous, lower-frequency residency feedback ring.
+pub fn Painter.film_measure(mut t: Painter, mut k: Keeper, probes: bool) -> Result<u32, str> {
+    if probes && t.count == 0u32 { return .Err("draw a frame first") }
+    t.release_hdr_region_readback(mut k)
+    let result = try {
+        let bytes = if probes { t.light.bounced.card.probes.size } else { 48u64 }
+        let stage = k.dev.create_buffer("scene measurement", gpu.BufferDesc {
+            size: bytes, usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_DST | gpu.BUF_MAP_READ)
+        })?
+        let e = pe_gpu_abi.CommandEncoder.new()
+        if probes { e.copy_buffer_to_buffer(t.light.bounced.card.probes, 0u32, stage, 0u32, bytes.to_u32()) }
+        else if !t.scenery.order.is_empty() {
+            e.copy_buffer_to_buffer(t.scenery.order[0u64].stages.args, 0u32, stage, 0u32, 48u32)
+        } else {
+            // No compute order exists in an empty or a direct-only scene.
+            // There are no cluster draws, misses or refinement requests.
+            let direct = 0u32
+            for span in t.scenery.casts { direct += span[1u64] }
+            let totals = [0u32; 12]
+            totals[0u64] = direct
+            let bytes_out = Vec.with_capacity<u8>(48u64)
+            for n in totals { push_word(mut bytes_out, n) }
+            k.dev.queue_write_buffer(stage, 0u32, bytes_out.view_of())?
+        }
+        e.read_later(HDR_REGION_READBACK_ID, stage, 0u32, bytes.to_u32())
+        let _ = k.submit(e)?
+        t.hdr_read_leases.push(stage.lease)
+        Result<u32, str>.Ok(bytes.to_u32())
+    } catch {
+        e => Result<u32, str>.Err("measurement readback failed: ${e}")
+    }
+    result
+}
+
+pub fn Painter.probe_samples(t: Painter, bytes: [u8]) -> Vec<f32> {
+    unpack_probes(bytes, t.lit.wrapping_sub(1u32))
+}
+
+pub fn Painter.film_partial_lights(t: Painter) -> str {
+    if t.light.lamps.lists.partial.is_empty() { return "" }
+    let names = match t.extras.lamps.sources {
+        .Some(lamps) => lamps.film_slots(t.light.lamps.lists.partial.view_of())
+        .None => Vec.new<str>()
+    }
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for name in names { w.str(name) }
+    w.end_array()
+    w.finish()
+}

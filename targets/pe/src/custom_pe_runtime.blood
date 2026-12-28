@@ -1,0 +1,166 @@
+/// Keep the native engine hook implementation in sync with the stock
+/// registry. Only the concrete world states and their service dispatch
+/// depend on which plugin packages are linked.
+namespace pe
+
+priv fn omit_npc_branches(source: str, branch: str) -> Result<str,engine.EngineFault> {
+    let out = ""
+    let pos = 0u64
+    while (try std.text.find_from(source, branch, pos)) is .Ok(begin) {
+        out.push(source[pos..begin])
+        let .Ok(brace) = (try std.text.find_from(source,"{",begin)) else {
+            return .Err(refuse("incomplete NPC branch in player hooks"))
+        }
+        pos = after_blood_block(source,brace)
+    }
+    out.push(source[pos..source.len()])
+    .Ok(move out)
+}
+
+priv fn pe_runtime_hooks(
+    stock: str, plugins: [LinkedPluginSpec],
+) -> Result<str,engine.EngineFault> {
+    let linked = linked_set_for("pe",plugins)
+    let enter = ""
+    let slots = ""
+    let restore = ""
+    let skip = ""
+    let npc_field = ""
+    for i in 0u64..plugins.len() {
+        let name = plugins[i].package_name
+        let namespace_name = namespace_of(name)
+        let guard = match lookup_catalog_index(name) {
+            .Some(idx) => "filter.has(${idx}u64)"
+            .None => "true"
+        }
+        enter.push("    if ${guard} {\n")
+        enter.push("        slot_map.push(${i}u64)\n")
+        enter.push("        roll.enter<${namespace_name}.SimState,Linked,${namespace_name}.Sim<Linked>>(sim${i}(),project,mut issues)\n    }\n")
+        slots.push("        ${i}u64 => world.WorldPlugin.id(sim${i}())\n")
+        restore.push(RECOVER_PLUGIN.replace("@ID","${i}").replace("@PKG",namespace_name))
+        if name=="pe-npc" {
+            npc_field = "p${i}"
+            skip = "        if skip_npc && s.order[i]==${i}u64 { continue }\n"
+        }
+    }
+    let phase = runtime_function(linked,"fn run(")?
+        .replace("fn run(", "priv fn Linked.run_filtered_phase(")
+        .replace("phase: pe_plugin.SimPhase,", "phase: pe_plugin.SimPhase, skip_npc: bool,")
+        .replace("            match s.order[i] {", "${skip}            match s.order[i] {")
+    let out = linked.replace("pub struct Linked {", "pub struct Linked {\n    filter: PluginFilter = PluginFilter.all_compiled()")
+        .replace("    fn start(_like:", "    fn start(like:")
+        .replace("        let out = Linked.new()\n        out.order = s.order.clone()", "        let out = Linked.with_filter(s.filter)\n        out.order = s.order.clone()")
+    let start = runtime_span(out,"        let roll = world.PluginRoll.new()","        if !s.order.is_empty() { s.slots.push(")?
+    out = out.replace(start, "        let s = Linked.with_filter(like.filter)\n        s.order = compute_filtered_order(like.filter, project, mut issues)\n")
+    out.push("\n")
+    out.push(runtime_function(stock,"priv fn project_for_filtered_roll(")?)
+    out.push("\n\n")
+    out.push(FILTERED_HOOKS.replace("@ENTER",enter).replace("@SLOTS",slots).replace("@RESTORE",restore))
+    out.push(phase)
+    out.push("\n\n")
+    // Shared hooks hydrate, snapshot, clone and drop sessions, and step
+    // both JSON and typed scripts against the same live plugin state.
+    let hooks = runtime_span(stock,"pub fn PeWorldPluginSet.snapshot_bytes(", "priv fn multi_plugin_test_project(")?
+    if !npc_field.is_empty() {
+        hooks = hooks.replace("set.slots[0u64].npc","set.slots[0u64].${npc_field}")
+    } else {
+        hooks = omit_npc_branches(hooks, "if set.slots[0u64].npc is .Some(")?
+        hooks = hooks.replace("if !set.slots.is_empty() && set.slots[0u64].npc is .Some(_) { \"true\" } else { \"false\" }","\"false\"")
+        hooks = omit_npc_branches(hooks, "if !set.slots.is_empty() && set.slots[0u64].npc is .Some(_) {")?
+        let inspect = runtime_function(hooks, "priv fn hook_inspect_actor(")?
+        hooks = hooks.replace(inspect, "priv fn hook_inspect_actor(_filter: u64,_project: world.Project,_states: str,_actor: str) -> Option<str> { .None }\n")
+            .replace("if set.slots.is_empty() || (set.slots[0u64].npc is .None)", "if set.slots.is_empty()")
+        if hooks.contains("pe_npc.") || hooks.contains("set.slots[0u64].npc") {
+            return .Err(refuse("unexpected NPC source in pruned hook implementation"))
+        }
+    }
+    out.push(hooks.replace("PeWorldPluginSet","Linked"))
+    .Ok(out.replace("Linked","PeWorldPluginSet"))
+}
+
+priv const RECOVER_PLUGIN: str = r#"    if store.get_bytes(world.WorldPlugin.id(sim@ID())) is .Some(bytes) {
+        if std.mem.replace(mut s.slots[0u64].p@ID,Option<@PKG.SimState>.None) is .Some(taken) {
+            let state = move taken
+            let result = try pe_plugin.PluginState.restore(mut state,bytes.view_of())
+            s.slots[0u64].p@ID = .Some(move state)
+            if result is .Err(e) { return .Err("restore ${world.WorldPlugin.id(sim@ID())}: ${e}") }
+        }
+    }
+"#
+
+priv const FILTERED_HOOKS: str = r#"priv fn compute_filtered_order(
+    filter: PluginFilter,project: world.Project,mut issues: Vec<world.Issue>,
+) -> Vec<u64> {
+    let roll = world.PluginRoll.new()
+    let slot_map = Vec.new<u64>()
+@ENTER    let pruned = project_for_filtered_roll(project,roll.ids.view_of())
+    let order = roll.order(pruned,mut issues)
+    let out = Vec.with_capacity<u64>(order.len())
+    for i in 0u64..order.len() { out.push(slot_map[order[i]]) }
+    out
+}
+
+priv fn slot_name(slot: u64) -> str {
+    match slot {
+@SLOTS        _ => ""
+    }
+}
+
+pub fn Linked.with_filter(filter: PluginFilter) -> Linked {
+    let set = Linked.new()
+    set.filter = filter
+    set
+}
+
+pub fn Linked.shift_all(mut s: Linked,delta: [f32;3]) -> Result<(),str> {
+    world.PluginSet.shift_frame(mut s,delta)
+}
+
+pub fn Linked.restore_store(mut s: Linked,store: pe_plugin.PluginStateStore) -> Result<(),str> {
+    if s.slots.is_empty() || store.is_empty() { return .Ok(()) }
+@RESTORE    .Ok(())
+}
+
+"#
+
+/// Leave the matching programs out when no command can compile them.
+priv fn prune_recipe_libraries(source: str, models: bool, fluids: bool) -> Result<str,engine.EngineFault> {
+    let body = source.clone()
+    if !models {
+        let block = runtime_span(body, "    // Model recipe library", "    // Fluid recipe library")?
+        body = body.replace(block, "")
+    }
+    if !fluids {
+        let block = runtime_span(body, "    // Fluid recipe library", "    move libraries")?
+        body = body.replace(block, "")
+    }
+    .Ok(move body)
+}
+
+/// A build without the modeler can dispatch directly through the ordinary
+/// plugin registry. Drop the model session layer and its effect with it.
+priv fn prune_author_cache(source: str) -> str {
+    source.replace("AuthorCache.Live, engine.Errands", "engine.Errands")
+        .replace("AuthorCache, engine.Errands", "engine.Errands")
+        .replace("dispatch_in_workspace(bundle, svc.plugins.commands, root, sess_opt,",
+                 "pe_plugin.dispatch_author_command<StockPluginBundle>(bundle, svc.plugins.commands,")
+}
+
+/// The model image and preview callbacks are only reachable through a
+/// registered Modeler authoring command.
+priv fn prune_model_previews(source: str) -> Result<str,engine.EngineFault> {
+    let body = source.clone()
+    if body.contains("model_player_preview(") {
+        let asks = runtime_span(body," else if ask is .Script { library, source, input } && library == \"model.image\"",
+            " else if ask is .Script { library, source, input } && library == \"fluid_gpu\"")?
+        body = body.replace(asks,"")
+    }
+    if body.contains("retain_model_previews(") {
+        let marker = "if (op.starts_with(\"model.\") || op==\"scene.lint\")"
+        let .Ok(first) = (try std.text.find(body,marker)) else { return .Err(refuse("missing model preview retention guard")) }
+        let .Ok(open) = (try std.text.find_from(body,"{",first)) else { return .Err(refuse("incomplete model preview retention guard")) }
+        let end = after_blood_block(body,open)
+        body = body.replace(body[first..end],"")
+    }
+    .Ok(move body)
+}

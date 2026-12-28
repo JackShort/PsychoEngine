@@ -1,0 +1,912 @@
+/// Lightmap post-processing (`Field`), incremental tile re-baking (`Again`/`Stays`),
+/// and reflection cubemap GGX prefiltering (`Mirror`).
+/// 1:1 pure-Venom port of `origin/main:crates/render/src/path_tracer/bake/{finish,again,mirror}.rs`.
+/// Zero capabilities (`caps: []`), `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean.
+namespace pe_light_baker
+
+// ============================================================================
+// Directional Lightmap Field (`finish.rs`)
+// ============================================================================
+
+/// 12-float directional lightmap texel: `a` for `[R, G, B]`, then `b` for R, G, B.
+/// A surface with normal `n` receives `(a + dot(b, n)) / PI` (already divided by PI during bake).
+pub struct Field {
+    pub size: [u32; 2]
+    /// The chart id of each texel (from 1), or 0 between charts.
+    pub chart: Vec<u32>
+    /// Whether light is known at this texel (rays began in the open).
+    pub known: Vec<bool>
+    pub value: Vec<[f32; 12]>
+    /// Brightness at the texel's own normal, and its variance.
+    pub bright: Vec<f32>
+    pub error: Vec<f32>
+}
+
+pub fn Field.new(size: [u32; 2], move chart: Vec<u32>) -> Field {
+    let n = chart.len()
+    Field {
+        size
+        chart: move chart
+        known: Vec.filled<bool>(n, false)
+        value: Vec.filled<[f32; 12]>(n, [0.0f32; 12])
+        bright: Vec.filled<f32>(n, 0.0f32)
+        error: Vec.filled<f32>(n, 0.0f32)
+    }
+}
+
+@deterministic
+@inline
+pub fn field_brightness(c: [f32; 3]) -> f32 {
+    c[0u64] * 0.2126f32 + c[1u64] * 0.7152f32 + c[2u64] * 0.0722f32
+}
+
+/// Deterministic insertion sort on small `(key, index)` lists (max 24 elements in a 5×5 window).
+@deterministic
+priv fn sort_f32_pairs(mut list: Vec<(f32, u64)>) {
+    let n = list.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur = list[i]
+        let j = i
+        while j > 0u64 {
+            let prev = list[j - 1u64]
+            if prev.0 > cur.0 || (std.f32.is_nan(prev.0) && !std.f32.is_nan(cur.0)) {
+                list[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        list[j] = cur
+        i += 1u64
+    }
+}
+
+/// Removes firefly outliers brought by rare specular paths (5×5 same-chart median check),
+/// returning total dropped brightness across all texels (`finish.rs::Field::calm` 1:1).
+@deterministic
+pub fn Field.calm(mut f: Field) -> f64 {
+    let w = f.size[0u64].to_i64()
+    let h = f.size[1u64].to_i64()
+    let n = f.chart.len()
+    let found_i = Vec.new<u64>()
+    let found_twin = Vec.new<u64>()
+    let dropped_sum: f64 = 0.0
+    let list = Vec.with_capacity<(f32, u64)>(24u64)
+
+    for i in 0u64..n {
+        if !f.known[i] { continue }
+        let x = i.to_i64() % w
+        let y = i.to_i64() / w
+        let ch_i = f.chart[i]
+        list.clear()
+        let dy: i64 = -2i64
+        while dy <= 2i64 {
+            let ny = y + dy
+            if ny >= 0i64 && ny < h {
+                let dx: i64 = -2i64
+                while dx <= 2i64 {
+                    let nx = x + dx
+                    if nx >= 0i64 && nx < w && !(dx == 0i64 && dy == 0i64) {
+                        let j = (ny * w + nx).to_u64()
+                        if f.known[j] && f.chart[j] == ch_i {
+                            list.push((f.bright[j], j))
+                        }
+                    }
+                    dx += 1i64
+                }
+            }
+            dy += 1i64
+        }
+        if list.len() < 5u64 { continue }
+        sort_f32_pairs(mut list)
+        let mid = list.len() / 2u64
+        let (usual, twin) = list[mid]
+        let more = f.bright[i] - usual
+        if more <= 0.1f32 * usual || std.f32.sqrt(pe_math.f32_max(f.error[i], 0.0f32)) < 0.4f32 * more {
+            continue
+        }
+        for k in 0u64..list.len() {
+            let jj = list[k].1
+            list[k] = (f.error[jj], jj)
+        }
+        sort_f32_pairs(mut list)
+        let med_err = list[mid].0
+        if more > 4.0f32 * std.f32.sqrt(pe_math.f32_max(med_err, 0.0f32)) {
+            found_i.push(i)
+            found_twin.push(twin)
+            dropped_sum += more.to_f64()
+        }
+    }
+
+    // Copy replacements from pre-modification snapshot so order never matters
+    let new_val = Vec.with_capacity<[f32; 12]>(found_twin.len())
+    let new_br = Vec.with_capacity<f32>(found_twin.len())
+    let new_er = Vec.with_capacity<f32>(found_twin.len())
+    for k in 0u64..found_twin.len() {
+        let j = found_twin[k]
+        new_val.push(f.value[j])
+        new_br.push(f.bright[j])
+        new_er.push(f.error[j])
+    }
+    for k in 0u64..found_i.len() {
+        let i = found_i[k]
+        f.value[i] = new_val[k]
+        f.bright[i] = new_br[k]
+        f.error[i] = new_er[k]
+    }
+    dropped_sum
+}
+
+/// Variance-guided edge-preserving smoothing across same-chart known neighbors (`finish.rs::Field::smooth` 1:1).
+@deterministic
+pub fn Field.smooth(mut f: Field, rounds: u32) {
+    if rounds == 0u32 { return }
+    let w = f.size[0u64].to_i64()
+    let h = f.size[1u64].to_i64()
+    let n = f.chart.len()
+    let snap_val = Vec.filled<[f32; 12]>(n, [0.0f32; 12])
+    let snap_br = Vec.filled<f32>(n, 0.0f32)
+    let snap_er = Vec.filled<f32>(n, 0.0f32)
+
+    for _r in 0u32..rounds {
+        for i in 0u64..n {
+            snap_val[i] = f.value[i]
+            snap_br[i] = f.bright[i]
+            snap_er[i] = f.error[i]
+        }
+        for i in 0u64..n {
+            if !f.known[i] { continue }
+            let x = i.to_i64() % w
+            let y = i.to_i64() / w
+            let ch_i = f.chart[i]
+            let sum = snap_val[i]
+            let light = snap_br[i]
+            let spread = snap_er[i]
+            let all: f32 = 1.0f32
+
+            let dy: i64 = -1i64
+            while dy <= 1i64 {
+                let ny = y + dy
+                if ny >= 0i64 && ny < h {
+                    let dx: i64 = -1i64
+                    while dx <= 1i64 {
+                        let nx = x + dx
+                        if nx >= 0i64 && nx < w && !(dx == 0i64 && dy == 0i64) {
+                            let j = (ny * w + nx).to_u64()
+                            if f.known[j] && f.chart[j] == ch_i {
+                                let gap = snap_br[j] - snap_br[i]
+                                let fl = 0.004f32 * (snap_br[i] + snap_br[j])
+                                let share = 1.0f32 - (gap * gap) / (6.0f32 * (snap_er[i] + snap_er[j]) + fl * fl + 1.0e-20f32)
+                                if share > 0.0f32 {
+                                    for k in 0u64..12u64 { sum[k] += snap_val[j][k] * share }
+                                    light += snap_br[j] * share
+                                    spread += snap_er[j] * share * share
+                                    all += share
+                                }
+                            }
+                        }
+                        dx += 1i64
+                    }
+                }
+                dy += 1i64
+            }
+            let inv = 1.0f32 / all
+            for k in 0u64..12u64 { f.value[i][k] = sum[k] * inv }
+            f.bright[i] = light * inv
+            f.error[i] = spread * inv * inv
+        }
+    }
+}
+
+@deterministic
+priv fn field_beside(f: Field, i: u64, same_chart: bool) -> Option<([f32; 12], f32)> {
+    let w = f.size[0u64].to_i64()
+    let h = f.size[1u64].to_i64()
+    let x = i.to_i64() % w
+    let y = i.to_i64() / w
+    let ch_i = f.chart[i]
+    let near = Vec.with_capacity<u64>(8u64)
+    let dark: f32 = std.f32.MAX
+
+    let dy: i64 = -1i64
+    while dy <= 1i64 {
+        let ny = y + dy
+        if ny >= 0i64 && ny < h {
+            let dx: i64 = -1i64
+            while dx <= 1i64 {
+                let nx = x + dx
+                if nx >= 0i64 && nx < w && !(dx == 0i64 && dy == 0i64) {
+                    let j = (ny * w + nx).to_u64()
+                    if f.known[j] && f.chart[j] != 0u32 && (!same_chart || f.chart[j] == ch_i) {
+                        near.push(j)
+                        if f.bright[j] < dark { dark = f.bright[j] }
+                    }
+                }
+                dx += 1i64
+            }
+        }
+        dy += 1i64
+    }
+    if near.is_empty() { return .None }
+    let sum: [f32; 12] = [0.0f32; 12]
+    let light: f32 = 0.0f32
+    let cnt: f32 = 0.0f32
+    let lim = dark * 2.0f32 + 1.0e-6f32
+    for idx in 0u64..near.len() {
+        let j = near[idx]
+        if f.bright[j] <= lim {
+            for k in 0u64..12u64 { sum[k] += f.value[j][k] }
+            light += f.bright[j]
+            cnt += 1.0f32
+        }
+    }
+    if cnt <= 0.0f32 { return .None }
+    let inv = 1.0f32 / cnt
+    for k in 0u64..12u64 { sum[k] = sum[k] * inv }
+    .Some((sum, light * inv))
+}
+
+/// Fills buried unknown chart texels (darker side wins to prevent light leaking through walls)
+/// and dilates a border ring into `chart == 0` margin texels (`finish.rs::Field::fill` 1:1).
+/// Returns the number of chart texels filled.
+@deterministic
+pub fn Field.fill(mut f: Field) -> u64 {
+    let n = f.chart.len()
+    let filled: u64 = 0u64
+    let ring = Vec.new<u64>()
+    for i in 0u64..n {
+        if f.chart[i] != 0u32 && !f.known[i] { ring.push(i) }
+    }
+    while !ring.is_empty() {
+        let made_i = Vec.new<u64>()
+        let made_v = Vec.new<[f32; 12]>()
+        let made_b = Vec.new<f32>()
+        for ri in 0u64..ring.len() {
+            let i = ring[ri]
+            if field_beside(f, i, true) is .Some((val, br)) {
+                made_i.push(i)
+                made_v.push(val)
+                made_b.push(br)
+            }
+        }
+        if made_i.is_empty() { break }
+        for k in 0u64..made_i.len() {
+            let i = made_i[k]
+            f.value[i] = made_v[k]
+            f.bright[i] = made_b[k]
+            f.known[i] = true
+        }
+        filled += made_i.len()
+        let next_ring = Vec.new<u64>()
+        for ri in 0u64..ring.len() {
+            let i = ring[ri]
+            if !f.known[i] { next_ring.push(i) }
+        }
+        ring = move next_ring
+    }
+
+    // One dilation ring around every chart for bilinear filtering
+    let edge_i = Vec.new<u64>()
+    let edge_v = Vec.new<[f32; 12]>()
+    let edge_b = Vec.new<f32>()
+    for i in 0u64..n {
+        if f.chart[i] == 0u32 {
+            if field_beside(f, i, false) is .Some((val, br)) {
+                edge_i.push(i)
+                edge_v.push(val)
+                edge_b.push(br)
+            }
+        }
+    }
+    for k in 0u64..edge_i.len() {
+        let i = edge_i[k]
+        f.value[i] = edge_v[k]
+        f.bright[i] = edge_b[k]
+        f.known[i] = true
+    }
+    filled
+}
+
+/// Bilinear tap indices and weights at block-local texel position `at` (`finish.rs::Field::reads`).
+@deterministic
+pub fn Field.reads(f: Field, at: [f32; 2]) -> [(u64, f32); 4] {
+    let w = f.size[0u64]
+    let h = f.size[1u64]
+    let px = pe_math.f32_clamp(at[0u64] - 0.5f32, 0.0f32, (w - 1u32).to_f32())
+    let py = pe_math.f32_clamp(at[1u64] - 0.5f32, 0.0f32, (h - 1u32).to_f32())
+    let lx = std.f32.floor(px)
+    let ly = std.f32.floor(py)
+    let fx = px - lx
+    let fy = py - ly
+    let x0 = lx.to_u32()
+    let y0 = ly.to_u32()
+    let x1 = if x0 + 1u32 < w { x0 + 1u32 } else { w - 1u32 }
+    let y1 = if y0 + 1u32 < h { y0 + 1u32 } else { h - 1u32 }
+    let wu = w.to_u64()
+    [
+        (y0.to_u64() * wu + x0.to_u64(), (1.0f32 - fx) * (1.0f32 - fy)),
+        (y0.to_u64() * wu + x1.to_u64(), fx * (1.0f32 - fy)),
+        (y1.to_u64() * wu + x0.to_u64(), (1.0f32 - fx) * fy),
+        (y1.to_u64() * wu + x1.to_u64(), fx * fy),
+    ]
+}
+
+/// Bilinearly samples the directional field at `at` (`finish.rs::Field::at`).
+@deterministic
+pub fn Field.at(f: Field, at: [f32; 2]) -> [f32; 12] {
+    let taps = f.reads(at)
+    let out: [f32; 12] = [0.0f32; 12]
+    for ti in 0u64..4u64 {
+        let (idx, share) = taps[ti]
+        for k in 0u64..12u64 { out[k] += f.value[idx][k] * share }
+    }
+    out
+}
+
+/// Equalizes both sides of every smooth chart seam via 12-pass Kaczmarz projection (`finish.rs::Field::close` 1:1).
+@deterministic
+pub fn Field.close(mut f: Field, seams: [[[f32; 2]; 2]]) {
+    if seams.is_empty() { return }
+    for _pass in 0u32..12u32 {
+        for si in 0u64..seams.len() {
+            let p = seams[si][0u64]
+            let q = seams[si][1u64]
+            let a = f.reads(p)
+            let b = f.reads(q)
+            let one = f.at(p)
+            let two = f.at(q)
+            let sz: f32 = 0.0f32
+            for ti in 0u64..4u64 {
+                sz += a[ti].1 * a[ti].1 + b[ti].1 * b[ti].1
+            }
+            if sz <= 1.0e-12f32 { continue }
+            let inv_sz = 1.0f32 / sz
+            for ti in 0u64..4u64 {
+                let (ia, sa) = a[ti]
+                let fa = sa * inv_sz
+                for k in 0u64..12u64 { f.value[ia][k] += fa * (two[k] - one[k]) }
+            }
+            for ti in 0u64..4u64 {
+                let (ib, sb) = b[ti]
+                let fb = sb * inv_sz
+                for k in 0u64..12u64 { f.value[ib][k] -= fb * (two[k] - one[k]) }
+            }
+        }
+    }
+}
+
+/// Packs one 12-float directional texel into 2 (`shared`) or 4 `rgb9e5ufloat` words (`finish.rs::Field::pack` 1:1).
+@deterministic
+pub fn field_pack(value: [f32; 12], shared: bool) -> ([u32; 4], u64) {
+    let c0 = pe_math.Vec3.new(value[3u64], value[4u64], value[5u64])
+    let c1 = pe_math.Vec3.new(value[6u64], value[7u64], value[8u64])
+    let c2 = pe_math.Vec3.new(value[9u64], value[10u64], value[11u64])
+    let most: [f32; 3] = [
+        pe_math.f32_max(value[0u64], 0.0f32) + c0.length(),
+        pe_math.f32_max(value[1u64], 0.0f32) + c1.length(),
+        pe_math.f32_max(value[2u64], 0.0f32) + c2.length(),
+    ]
+    if shared {
+        let lean_sum = c0.scale(0.2126f32).add(c1.scale(0.7152f32)).add(c2.scale(0.0722f32))
+        let all = most[0u64] * 0.2126f32 + most[1u64] * 0.7152f32 + most[2u64] * 0.0722f32
+        let lean = if all > 0.0f32 { lean_sum.scale(1.0f32 / all) } else { lean_sum }
+        let sh = [
+            pe_math.f32_clamp(lean.x, -1.0f32, 1.0f32) * 0.5f32 + 0.5f32,
+            pe_math.f32_clamp(lean.y, -1.0f32, 1.0f32) * 0.5f32 + 0.5f32,
+            pe_math.f32_clamp(lean.z, -1.0f32, 1.0f32) * 0.5f32 + 0.5f32,
+        ]
+        return ([pack_rgb9e5(most), pack_rgb9e5(sh), 0u32, 0u32], 2u64)
+    }
+    let ax_word = |j: u64| -> u32 {
+        let v0 = if j == 0u64 { c0.x } else if j == 1u64 { c0.y } else { c0.z }
+        let v1 = if j == 0u64 { c1.x } else if j == 1u64 { c1.y } else { c1.z }
+        let v2 = if j == 0u64 { c2.x } else if j == 1u64 { c2.y } else { c2.z }
+        let s0 = if most[0u64] > 0.0f32 { pe_math.f32_clamp(v0 / most[0u64], -1.0f32, 1.0f32) * 0.5f32 + 0.5f32 } else { 0.5f32 }
+        let s1 = if most[1u64] > 0.0f32 { pe_math.f32_clamp(v1 / most[1u64], -1.0f32, 1.0f32) * 0.5f32 + 0.5f32 } else { 0.5f32 }
+        let s2 = if most[2u64] > 0.0f32 { pe_math.f32_clamp(v2 / most[2u64], -1.0f32, 1.0f32) * 0.5f32 + 0.5f32 } else { 0.5f32 }
+        pack_rgb9e5([s0, s1, s2])
+    }
+    ([pack_rgb9e5(most), ax_word(0u64), ax_word(1u64), ax_word(2u64)], 4u64)
+}
+
+/// Unpacks 2 or 4 packed `rgb9e5ufloat` words back into the 12-float directional basis (`finish.rs::Field::value` 1:1).
+@deterministic
+pub fn field_unpack_value(words: [u32]) -> [f32; 12] {
+    let most = unpack_rgb9e5(words[0u64])
+    let out: [f32; 12] = [0.0f32; 12]
+    if words.len() == 2u64 {
+        let u = unpack_rgb9e5(words[1u64])
+        let lean = pe_math.Vec3.new(u[0u64] * 2.0f32 - 1.0f32, u[1u64] * 2.0f32 - 1.0f32, u[2u64] * 2.0f32 - 1.0f32)
+        let l_len = lean.length()
+        let base_f = pe_math.f32_max(1.0f32 - l_len, 0.0f32)
+        for k in 0u64..3u64 {
+            out[k] = most[k] * base_f
+            out[3u64 + k * 3u64] = lean.x * most[k]
+            out[4u64 + k * 3u64] = lean.y * most[k]
+            out[5u64 + k * 3u64] = lean.z * most[k]
+        }
+    } else {
+        let u1 = unpack_rgb9e5(words[1u64])
+        let u2 = unpack_rgb9e5(words[2u64])
+        let u3 = unpack_rgb9e5(words[3u64])
+        for k in 0u64..3u64 {
+            let lean = pe_math.Vec3.new(u1[k] * 2.0f32 - 1.0f32, u2[k] * 2.0f32 - 1.0f32, u3[k] * 2.0f32 - 1.0f32)
+            let base_f = pe_math.f32_max(1.0f32 - lean.length(), 0.0f32)
+            out[k] = most[k] * base_f
+            out[3u64 + k * 3u64] = lean.x * most[k]
+            out[4u64 + k * 3u64] = lean.y * most[k]
+            out[5u64 + k * 3u64] = lean.z * most[k]
+        }
+    }
+    out
+}
+
+/// Evaluates packed lightmap texel words for surface normal `n` (matching `baked.wgsl` and `finish.rs::Field::unpack` 1:1).
+@deterministic
+pub fn field_eval_normal(words: [u32], n: pe_math.Vec3) -> [f32; 3] {
+    let most = unpack_rgb9e5(words[0u64])
+    if words.len() == 2u64 {
+        let u = unpack_rgb9e5(words[1u64])
+        let lean = pe_math.Vec3.new(u[0u64] * 2.0f32 - 1.0f32, u[1u64] * 2.0f32 - 1.0f32, u[2u64] * 2.0f32 - 1.0f32)
+        let f = pe_math.f32_max(1.0f32 - lean.length() + lean.dot(n), 0.0f32)
+        return [most[0u64] * f, most[1u64] * f, most[2u64] * f]
+    }
+    let u1 = unpack_rgb9e5(words[1u64])
+    let u2 = unpack_rgb9e5(words[2u64])
+    let u3 = unpack_rgb9e5(words[3u64])
+    let out: [f32; 3] = [0.0f32; 3]
+    for k in 0u64..3u64 {
+        let lean = pe_math.Vec3.new(u1[k] * 2.0f32 - 1.0f32, u2[k] * 2.0f32 - 1.0f32, u3[k] * 2.0f32 - 1.0f32)
+        out[k] = most[k] * pe_math.f32_max(1.0f32 - lean.length() + lean.dot(n), 0.0f32)
+    }
+    out
+}
+
+/// Packs an entire `Field` into layer-major `rgb9e5ufloat` words (`layers * w * h`).
+@deterministic
+pub fn Field.pack_all(f: Field, shared: bool) -> Vec<u32> {
+    let area = f.size[0u64].to_u64() * f.size[1u64].to_u64()
+    let layers: u64 = if shared { 2u64 } else { 4u64 }
+    let out = Vec.filled<u32>(area * layers, 0u32)
+    for i in 0u64..area {
+        let (ws, _n) = field_pack(f.value[i], shared)
+        for l in 0u64..layers {
+            out[l * area + i] = ws[l]
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Incremental Tile Re-Baking (`again.rs`)
+// ============================================================================
+
+pub const AGAIN_STEP: u32 = 3u32
+pub const AGAIN_LEAST: f32 = 0.03f32
+pub const AGAIN_TILE: u32 = 24u32
+pub const AGAIN_REACH: f32 = 1.5f32
+pub const AGAIN_FAR: f32 = 3.0f32
+
+@derive(Copy, Eq, Show)
+pub struct AgainFound {
+    pub at: [u32; 2]
+    pub more: [f32; 3]
+    pub was: f32
+    pub error: f32
+}
+
+@deterministic
+@inline
+pub fn again_tiles_dims(size: [u32; 2]) -> [u64; 2] {
+    let tw = if size[0u64] == 0u32 { 1u64 } else { ((size[0u64] - 1u32) / AGAIN_TILE + 1u32).to_u64() }
+    let th = if size[1u64] == 0u32 { 1u64 } else { ((size[1u64] - 1u32) / AGAIN_TILE + 1u32).to_u64() }
+    [tw, th]
+}
+
+@deterministic
+@inline
+pub fn again_tile_idx(at: [u32; 2], size: [u32; 2]) -> u64 {
+    let dims = again_tiles_dims(size)
+    (at[1u64] / AGAIN_TILE).to_u64() * dims[0u64] + (at[0u64] / AGAIN_TILE).to_u64()
+}
+
+/// Distance between two world-space AABBs `[lo.x, lo.y, lo.z, hi.x, hi.y, hi.z]`.
+@deterministic
+pub fn aabb_distance(a: [f32; 6], b: [f32; 6]) -> f32 {
+    let dx = pe_math.f32_max(pe_math.f32_max(a[0u64] - b[3u64], b[0u64] - a[3u64]), 0.0f32)
+    let dy = pe_math.f32_max(pe_math.f32_max(a[1u64] - b[4u64], b[1u64] - a[4u64]), 0.0f32)
+    let dz = pe_math.f32_max(pe_math.f32_max(a[2u64] - b[5u64], b[2u64] - a[5u64]), 0.0f32)
+    std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+/// Whether box `b` is close enough to a changed box `change` to require re-tracing (`again.rs::near`).
+@deterministic
+pub fn aabb_near_change(b: [f32; 6], change: [f32; 6]) -> bool {
+    let dx = change[3u64] - change[0u64]
+    let dy = change[4u64] - change[1u64]
+    let dz = change[5u64] - change[2u64]
+    let diag = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    let reach = pe_math.f32_min(diag * AGAIN_REACH, AGAIN_FAR)
+    aabb_distance(b, change) < reach
+}
+
+@deterministic
+priv fn beyond_thresh(val: f32, most: f32) -> bool {
+    std.f32.is_nan(val) || std.f32.is_nan(most) || val > most
+}
+
+/// Detects which `AGAIN_TILE × AGAIN_TILE` tiles changed lighting significantly compared to the last bake
+/// using multi-scale squares `[12, 24, 96, whole]` (`again.rs::changed` 1:1).
+@deterministic
+pub fn tiles_changed(found: [AgainFound], size: [u32; 2]) -> Vec<bool> {
+    let dims = again_tiles_dims(size)
+    let out = Vec.filled<bool>(dims[0u64] * dims[1u64], false)
+    if found.len() == 0u64 { return out }
+
+    let usual_sum: f32 = 0.0f32
+    for i in 0u64..found.len() { usual_sum += found[i].was }
+    let usual = usual_sum / found.len().to_f32()
+    let whole_raw = if size[0u64] > size[1u64] { size[0u64] } else { size[1u64] }
+    let whole = if whole_raw > 0u32 { whole_raw } else { 1u32 }
+
+    let sides = Vec.with_capacity<u32>(4u64)
+    let base_sq: [u32; 3] = [12u32, 24u32, 96u32]
+    for si in 0u64..3u64 {
+        if base_sq[si] < whole { sides.push(base_sq[si]) }
+    }
+    sides.push(whole)
+    let first_side = if 12u32 < whole { 12u32 } else { whole }
+
+    for si in 0u64..sides.len() {
+        let side = sides[si]
+        let gx_n = (size[0u64] / side) + 1u32
+        let gy_n = (size[1u64] / side) + 1u32
+        let buckets = pe_codec.SortedMap.new<Vec<u64>>()
+        for fi in 0u64..found.len() {
+            let f = found[fi]
+            if out[again_tile_idx(f.at, size)] { continue }
+            let bx = f.at[0u64] / side
+            let by = f.at[1u64] / side
+            let bk = "${bx}:${by}"
+            let list = match buckets.remove(bk) {
+                .Some(v) => move v
+                .None => Vec.new<u64>()
+            }
+            list.push(fi)
+            let _ = buckets.insert(move bk, move list)
+        }
+        let _ = gx_n; let _ = gy_n
+        for bi in 0u64..buckets.len() {
+            let .Some(s) = buckets.val_at_view(bi) else { continue }
+            let sn = s.len()
+            if sn == 0u64 { continue }
+            let nf = sn.to_f32()
+            let was_sum: f32 = 0.0f32
+            let err_sq_sum: f32 = 0.0f32
+            let single_cnt: u64 = 0u64
+            for k in 0u64..sn {
+                let f = found[s[k]]
+                was_sum += f.was
+                err_sq_sum += f.error * f.error
+                let s_lim = 6.0f32 * f.error + 0.15f32 * (f.was + 0.01f32 * usual)
+                if beyond_thresh(std.f32.abs(f.more[0u64]), s_lim)
+                    || beyond_thresh(std.f32.abs(f.more[1u64]), s_lim)
+                    || beyond_thresh(std.f32.abs(f.more[2u64]), s_lim)
+                {
+                    single_cnt += 1u64
+                }
+            }
+            let fl = AGAIN_LEAST * (was_sum / nf + 0.01f32 * usual)
+            let chance = err_sq_sum / (nf * nf)
+            let triggered = false
+            if sn >= 8u64 {
+                let denom = if nf - 1.0f32 > 1.0f32 { nf - 1.0f32 } else { 1.0f32 }
+                for ch in 0u64..3u64 {
+                    let m_sum: f32 = 0.0f32
+                    for k in 0u64..sn { m_sum += found[s[k]].more[ch] }
+                    let mean = m_sum / nf
+                    let sp_sum: f32 = 0.0f32
+                    for k in 0u64..sn {
+                        let d = found[s[k]].more[ch] - mean
+                        sp_sum += d * d
+                    }
+                    let spread = (sp_sum / denom) / nf
+                    let thresh = pe_math.f32_max(fl, 6.0f32 * std.f32.sqrt(pe_math.f32_max(spread, chance)))
+                    if beyond_thresh(std.f32.abs(mean), thresh) {
+                        triggered = true
+                        break
+                    }
+                }
+            }
+            if !triggered && side == first_side && single_cnt >= 3u64 {
+                triggered = true
+            }
+            if triggered {
+                for k in 0u64..sn {
+                    out[again_tile_idx(found[s[k]].at, size)] = true
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Kept tiles of a part during incremental re-bake (`again.rs::Stays` 1:1).
+pub struct Stays {
+    pub tiles: Vec<bool>
+    pub words: Vec<u32>
+}
+
+/// Builds `Stays`: tiles neither changed nor 8-adjacent to a changed tile keep their previous light.
+@deterministic
+pub fn Stays.new(changed: [bool], size: [u32; 2], move words: Vec<u32>) -> Stays {
+    let dims = again_tiles_dims(size)
+    let tw = dims[0u64]
+    let th = dims[1u64]
+    let kept = Vec.with_capacity<bool>(tw * th)
+    for i in 0u64..(tw * th) {
+        let tx = i % tw
+        let ty = i / tw
+        let y0 = if ty > 0u64 { ty - 1u64 } else { 0u64 }
+        let y1 = if ty + 1u64 < th { ty + 1u64 } else { th - 1u64 }
+        let x0 = if tx > 0u64 { tx - 1u64 } else { 0u64 }
+        let x1 = if tx + 1u64 < tw { tx + 1u64 } else { tw - 1u64 }
+        let dirty = false
+        for ny in y0..=y1 {
+            for nx in x0..=x1 {
+                if changed[ny * tw + nx] { dirty = true; break }
+            }
+            if dirty { break }
+        }
+        kept.push(!dirty)
+    }
+    Stays { tiles: move kept, words: move words }
+}
+
+@deterministic
+@inline
+pub fn Stays.holds(st: Stays, texel: u32, size: [u32; 2]) -> bool {
+    st.tiles[again_tile_idx([texel % size[0u64], texel / size[0u64]], size)]
+}
+
+/// Restores kept tile words into `words` bit-for-bit (`again.rs::Stays::close` 1:1).
+@deterministic
+pub fn Stays.close(st: Stays, mut words: Vec<u32>, size: [u32; 2]) {
+    let area = size[0u64].to_u64() * size[1u64].to_u64()
+    if area == 0u64 { return }
+    for i in 0u64..words.len() {
+        let t = (i % area).to_u32()
+        if st.holds(t, size) {
+            words[i] = st.words[i]
+        }
+    }
+}
+
+/// Extracts the omnidirectional even RGB part of packed texel words (`again.rs::even` 1:1).
+@deterministic
+pub fn field_even_from_words(words: [u32]) -> [f32; 3] {
+    let v = field_unpack_value(words)
+    [v[0u64], v[1u64], v[2u64]]
+}
+
+// ============================================================================
+// Reflection Volume Cubemap Planning & GGX Prefiltering (`mirror.rs`)
+// ============================================================================
+
+pub const MIRROR_ROUGHEST: f32 = 0.7f32
+pub const MIRROR_TAPS: u32 = 128u32
+pub const MIRROR_LOOK: u32 = 13u32
+pub const MIRROR_MAX_BYTES: u64 = 32u64 << 20u64
+
+@deterministic
+priv fn mirror_ilog2(v: u32) -> u32 {
+    let k: u32 = 0u32
+    let x = v
+    while x > 1u32 { x = x >> 1u32; k += 1u32 }
+    k
+}
+
+@deterministic
+@inline
+priv fn reverse_bits_32(x_in: u32) -> u32 {
+    let x = x_in
+    x = ((x & 0x5555_5555u32) << 1u32) | ((x >> 1u32) & 0x5555_5555u32)
+    x = ((x & 0x3333_3333u32) << 2u32) | ((x >> 2u32) & 0x3333_3333u32)
+    x = ((x & 0x0f0f_0f0fu32) << 4u32) | ((x >> 4u32) & 0x0f0f_0f0fu32)
+    x = ((x & 0x00ff_00ffu32) << 8u32) | ((x >> 8u32) & 0x00ff_00ffu32)
+    (x >> 16u32) | (x << 16u32)
+}
+
+/// Plans reflection volume cubemap pyramid (`mirror.rs::plan` 1:1).
+pub fn plan_mirror(probes: [world.ReflectionProbe], edge: u32) -> (Option<Mirror>, Option<str>) {
+    if probes.len() == 0u64 || edge == 0u32 {
+        return (.None, .None)
+    }
+    if probes.len() > MOST_VOLUMES {
+        return (.None, .Some("the level has ${probes.len()} reflection volumes, and a bake holds ${MOST_VOLUMES}"))
+    }
+    let caps = Vec.with_capacity<[f32; 3]>(probes.len())
+    for i in 0u64..probes.len() { caps.push(probes[i].origin().to_array()) }
+    let out = Mirror { side: edge, levels: 0u32, captures: move caps }
+    loop {
+        out.levels = mirror_ilog2(out.side) - 1u32
+        if out.texels() * 4u64 <= MIRROR_MAX_BYTES || out.side <= 16u32 {
+            return (.Some(move out), .None)
+        }
+        out.side = out.side / 2u32
+    }
+}
+
+/// Cubemap face direction (+X, -X, +Y, -Y, +Z, -Z) for `xy in [-1, 1]^2` (`mirror.rs::direction` 1:1).
+@deterministic
+pub fn cube_direction(face: u64, xy: [f32; 2]) -> pe_math.Vec3 {
+    let x = xy[0u64]
+    let y = xy[1u64]
+    if face == 0u64 { pe_math.Vec3.new(1.0f32, -y, -x) }
+    else if face == 1u64 { pe_math.Vec3.new(-1.0f32, -y, x) }
+    else if face == 2u64 { pe_math.Vec3.new(x, 1.0f32, y) }
+    else if face == 3u64 { pe_math.Vec3.new(x, -1.0f32, -y) }
+    else if face == 4u64 { pe_math.Vec3.new(x, -y, 1.0f32) }
+    else { pe_math.Vec3.new(-x, -y, -1.0f32) }
+}
+
+/// Inverse of `cube_direction`: returns `(face, [u, v])` in `[-1, 1]^2` (`mirror.rs::place` 1:1).
+@deterministic
+pub fn cube_place(d: pe_math.Vec3) -> (u64, [f32; 2]) {
+    let ax = std.f32.abs(d.x)
+    let ay = std.f32.abs(d.y)
+    let az = std.f32.abs(d.z)
+    let axis: u64 = if ax >= ay && ax >= az { 0u64 } else if ay >= az { 1u64 } else { 2u64 }
+    let comp = if axis == 0u64 { d.x } else if axis == 1u64 { d.y } else { d.z }
+    let mag = pe_math.f32_max(if axis == 0u64 { ax } else if axis == 1u64 { ay } else { az }, 1.0e-20f32)
+    let neg: u64 = if comp < 0.0f32 { 1u64 } else { 0u64 }
+    let face = axis * 2u64 + neg
+    let p: [f32; 2] = if face == 0u64 { [-d.z, -d.y] }
+        else if face == 1u64 { [d.z, -d.y] }
+        else if face == 2u64 { [d.x, d.z] }
+        else if face == 3u64 { [d.x, -d.z] }
+        else if face == 4u64 { [d.x, -d.y] }
+        else { [-d.x, -d.y] }
+    (face, [p[0u64] / mag, p[1u64] / mag])
+}
+
+/// Unit direction of texel `i` in a cubemap face array of edge `side` (`mirror.rs::center` 1:1).
+@deterministic
+pub fn cube_center(side: u64, i: u64) -> pe_math.Vec3 {
+    let face = i / (side * side)
+    let fx = ((i % side).to_f32() + 0.5f32) * 2.0f32 / side.to_f32() - 1.0f32
+    let fy = (((i / side) % side).to_f32() + 0.5f32) * 2.0f32 / side.to_f32() - 1.0f32
+    cube_direction(face, [fx, fy]).normalize()
+}
+
+/// 2×2 box downsample of one cubemap level (`mirror.rs::half` 1:1).
+@deterministic
+pub fn cube_half(from: [pe_math.Vec3], side: u64) -> Vec<pe_math.Vec3> {
+    let small = side / 2u64
+    let out = Vec.with_capacity<pe_math.Vec3>(6u64 * small * small)
+    for i in 0u64..(6u64 * small * small) {
+        let face = i / (small * small)
+        let sy = (i / small) % small
+        let sx = i % small
+        let r0 = (face * side + sy * 2u64) * side + sx * 2u64
+        let r1 = (face * side + sy * 2u64 + 1u64) * side + sx * 2u64
+        let sum = from[r0].add(from[r0 + 1u64]).add(from[r1]).add(from[r1 + 1u64]).scale(0.25f32)
+        out.push(sum)
+    }
+    out
+}
+
+/// Bilinear cubemap lookup (`mirror.rs::sample` 1:1).
+@deterministic
+pub fn cube_sample(from: [pe_math.Vec3], side: u64, d: pe_math.Vec3) -> pe_math.Vec3 {
+    let (face, p) = cube_place(d)
+    let sf = side.to_f32()
+    let max_i = sf - 1.0f32
+    let x = pe_math.f32_clamp((p[0u64] + 1.0f32) * 0.5f32 * sf - 0.5f32, 0.0f32, max_i)
+    let y = pe_math.f32_clamp((p[1u64] + 1.0f32) * 0.5f32 * sf - 0.5f32, 0.0f32, max_i)
+    let x0 = std.f32.floor(x).to_u64()
+    let y0 = std.f32.floor(y).to_u64()
+    let x1 = if x0 + 1u64 < side { x0 + 1u64 } else { side - 1u64 }
+    let y1 = if y0 + 1u64 < side { y0 + 1u64 } else { side - 1u64 }
+    let fx = x - x0.to_f32()
+    let fy = y - y0.to_f32()
+    let base = face * side * side
+    let c00 = from[base + y0 * side + x0]
+    let c10 = from[base + y0 * side + x1]
+    let c01 = from[base + y1 * side + x0]
+    let c11 = from[base + y1 * side + x1]
+    c00.lerp(c10, fx).lerp(c01.lerp(c11, fx), fy)
+}
+
+@deterministic
+priv fn orthonormal_pair_f32(n: pe_math.Vec3) -> (pe_math.Vec3, pe_math.Vec3) {
+    let sign: f32 = if (std.f32.to_bits(n.z) >> 31u32) != 0u32 { -1.0f32 } else { 1.0f32 }
+    let a = -1.0f32 / (sign + n.z)
+    let b = n.x * n.y * a
+    let u = pe_math.Vec3.new(1.0f32 + sign * n.x * n.x * a, sign * b, -sign * n.x)
+    let v = pe_math.Vec3.new(b, sign + n.y * n.y * a, -n.y)
+    (u, v)
+}
+
+/// Builds the full GGX-prefiltered cubemap pyramid (`count` levels) from mip 0 (`mirror.rs::levels` 1:1).
+@deterministic
+pub fn cube_levels(move first: Vec<pe_math.Vec3>, side: u32, count: u32) -> Vec<pe_math.Vec3> {
+    let s0 = side.to_u64()
+    let chain = Vec.new<Vec<pe_math.Vec3>>()
+    chain.push(move first)
+    while (s0 >> chain.len()) > 0u64 {
+        let prev_s = s0 >> (chain.len() - 1u64)
+        let next_lvl = cube_half(chain[chain.len() - 1u64].view_of(), prev_s)
+        chain.push(move next_lvl)
+    }
+    let out = Vec.with_capacity<pe_math.Vec3>(s0 * s0 * 8u64)
+    for i in 0u64..chain[0u64].len() { out.push(chain[0u64][i]) }
+
+    for l in 1u32..count {
+        let rough = MIRROR_ROUGHEST * l.to_f32() / (count - 1u32).to_f32()
+        let alpha = rough * rough
+        let a2 = alpha * alpha
+        let taps_dir = Vec.with_capacity<pe_math.Vec3>(MIRROR_TAPS.to_u64())
+        let taps_lvl = Vec.with_capacity<u64>(MIRROR_TAPS.to_u64())
+        let max_lvl = (chain.len() - 1u64).to_f32()
+        for i in 0u32..MIRROR_TAPS {
+            let u = (i.to_f32() + 0.5f32) / MIRROR_TAPS.to_f32()
+            let v = reverse_bits_32(i).to_f32() * (1.0f32 / 4294967296.0f32)
+            let c2 = (1.0f32 - u) / (1.0f32 + (a2 - 1.0f32) * u)
+            let c = std.f32.sqrt(pe_math.f32_max(c2, 0.0f32))
+            let s = std.f32.sqrt(pe_math.f32_max(1.0f32 - c2, 0.0f32))
+            let (sin_p, cos_p) = std.f32.sin_cos(v * pe_math.TAU_F32)
+            let to = pe_math.Vec3.new(2.0f32 * c * s * cos_p, 2.0f32 * c * s * sin_p, 2.0f32 * c2 - 1.0f32)
+            if to.z > 0.0f32 {
+                let d_denom = c2 * (a2 - 1.0f32) + 1.0f32
+                let density = a2 / (pe_math.PI_F32 * d_denom * d_denom) * 0.25f32
+                let texels = 6.0f32 * (s0 * s0).to_f32() / (4.0f32 * pe_math.PI_F32 * MIRROR_TAPS.to_f32() * pe_math.f32_max(density, 1.0e-12f32))
+                let log2_t = std.f32.ln(pe_math.f32_max(texels, 1.0e-12f32)) * 1.4426950408889634f32
+                let lv = pe_math.f32_clamp(0.5f32 * log2_t + 0.5f32, 0.0f32, max_lvl).to_u64()
+                taps_dir.push(to)
+                taps_lvl.push(lv)
+            }
+        }
+        let own = s0 >> l.to_u64()
+        let n_own = 6u64 * own * own
+        let level_out = Vec.filled<pe_math.Vec3>(n_own, pe_math.Vec3.zero())
+        if n_own >= 384u64 && std.sync.SimPool.configured_threads() > 1u64 {
+            let chunk: u64 = 64u64
+            std.sync.SimPool.par_chunks_mut<pe_math.Vec3>(mut level_out.items.slice_mut(0u64, n_own), chunk, |ci: u64, mut slot: [pe_math.Vec3]| {
+                let base_i = ci * chunk
+                for k in 0u64..slot.len() {
+                    let n = cube_center(own, base_i + k)
+                    let (a_ax, b_ax) = orthonormal_pair_f32(n)
+                    let sum = pe_math.Vec3.zero()
+                    let wt: f32 = 0.0f32
+                    for ti in 0u64..taps_dir.len() {
+                        let t = taps_dir[ti]
+                        let lv = taps_lvl[ti]
+                        let dir = a_ax.scale(t.x).add(b_ax.scale(t.y)).add(n.scale(t.z))
+                        sum = sum.add(cube_sample(chain[lv].view_of(), s0 >> lv, dir).scale(t.z))
+                        wt += t.z
+                    }
+                    slot[k] = if wt > 0.0f32 { sum.scale(1.0f32 / wt) } else { pe_math.Vec3.zero() }
+                }
+            })
+        } else {
+            for i in 0u64..n_own {
+                let n = cube_center(own, i)
+                let (a_ax, b_ax) = orthonormal_pair_f32(n)
+                let sum = pe_math.Vec3.zero()
+                let wt: f32 = 0.0f32
+                for ti in 0u64..taps_dir.len() {
+                    let t = taps_dir[ti]
+                    let lv = taps_lvl[ti]
+                    let dir = a_ax.scale(t.x).add(b_ax.scale(t.y)).add(n.scale(t.z))
+                    sum = sum.add(cube_sample(chain[lv].view_of(), s0 >> lv, dir).scale(t.z))
+                    wt += t.z
+                }
+                level_out[i] = if wt > 0.0f32 { sum.scale(1.0f32 / wt) } else { pe_math.Vec3.zero() }
+            }
+        }
+        for i in 0u64..n_own { out.push(level_out[i]) }
+    }
+    out
+}

@@ -1,11 +1,6 @@
 /// All rules between the devices of a player and the controls of a tick (`crates/render/src/input.rs`).
 /// The game sees only named controls. Whoever has the window tells here what the devices do, takes an
 /// `offer` for the next tick, and calls `commit` once a tick has used it.
-///
-/// `main` also sends the seats that may vote and the part of a tick in which a key went down. This
-/// version cannot read either in an input yet, and an input with one would be refused as a whole.
-///
-/// Not compiled yet.
 namespace world
 
 /// What goes on while an input is taken
@@ -75,7 +70,7 @@ pub fn PlayerInput.new(move plan: ControlPlan) -> PlayerInput {
         way: LookWay.none()
         levels: pe_codec.SortedMap.new<f64>()
     }
-    p.hub.set_seats(p.plan.players, mut p.queue)
+    p.hub.set_seats(p.plan, mut p.queue)
     p
 }
 
@@ -83,14 +78,13 @@ pub fn PlayerInput.new(move plan: ControlPlan) -> PlayerInput {
 pub fn PlayerInput.bind(mut p: PlayerInput, move plan: ControlPlan) {
     p.keys = KeyMap.of(plan.bindings)
     p.plan = move plan
-    p.hub.set_seats(p.plan.players, mut p.queue)
+    p.hub.set_seats(p.plan, mut p.queue)
     p.reset()
 }
 
 /// Lets go of everything, as when the window loses the keyboard: nobody tells it of keys that come up.
 pub fn PlayerInput.reset(mut p: PlayerInput) {
-    p.queue.clear()
-    p.modifiers = Modifiers.none()
+    p.clear_queue()
     p.fingers = TouchFingers.none()
     p.speed = LookSpeed.none()
     p.way = LookWay.none()
@@ -122,8 +116,13 @@ pub fn PlayerInput.key_up(mut p: PlayerInput, code: str) {
 
 /// A button of the mouse, counted as browsers do: left, middle, right, back, forward
 pub fn PlayerInput.button_down(mut p: PlayerInput, button: u32, held: Modifiers) {
+    p.point_button(button, .None, true, held)
+}
+
+pub fn PlayerInput.point_button(mut p: PlayerInput, button: u32, pointer: Option<str>, down: bool, held: Modifiers) {
+    let source = if pointer is .Some(id) { "point${id}-${button}" } else { "mouse${button}" }
+    if !down { p.queue.release(source); return }
     p.hub.set_aside()
-    let source = "mouse${button}"
     if p.keys.mouse(button, held) is .Some(hit) {
         p.queue.hold(source, p.plan.bindings[hit.binding].press(0u32), hit.required)
         // What it needs could have come up before the click arrives here.
@@ -141,7 +140,7 @@ pub fn PlayerInput.button_up(mut p: PlayerInput, button: u32) { p.queue.release(
 
 /// The mouse or a finger moved, in pixels of a page, or in its own counts while the game holds it.
 pub fn PlayerInput.look(mut p: PlayerInput, dx: f64, dy: f64, motion: LookMotion, locked: bool) {
-    if !p.plan.looks { return }
+    if !p.plan.looks && !p.hub.arrival { return }
     // A free mouse also moves when somebody bumps into the table.
     if motion != .Pointer { p.hub.set_aside() }
     if motion == .Captured && p.plan.look_delta {
@@ -162,6 +161,11 @@ pub fn PlayerInput.read_pads(mut p: PlayerInput, pads: [Pad], menu: bool) -> Vec
 
 /// The controls for the next tick. The same again until `commit`.
 pub fn PlayerInput.offer(mut p: PlayerInput, now: InputMoment) -> InputOffer {
+    p.offer_captured(now, now.locked && now.playing && !now.menu)
+}
+
+/// The browser tracks pointer capture separately from pointer lock and menu visibility.
+pub fn PlayerInput.offer_captured(mut p: PlayerInput, now: InputMoment, captured: bool) -> InputOffer {
     let levels = std.mem.replace(mut p.levels, pe_codec.SortedMap.new<f64>())
     if !now.locked && p.speed.moved() {
         let _ = levels.insert("lookX", p.speed.level[0u64])
@@ -169,7 +173,7 @@ pub fn PlayerInput.offer(mut p: PlayerInput, now: InputMoment) -> InputOffer {
     }
     let held = if now.menu || !now.focused { pe_codec.SortedMap.new<f64>() } else { p.queue.sample(levels) }
     let once = pe_codec.SortedMap.new<f64>()
-    if now.locked && now.playing && !now.menu {
+    if captured {
         p.way.sample(mut once)
         if p.speed.moved() { p.speed.sample(held, mut once) }
     } else {
@@ -192,4 +196,42 @@ pub fn ControlPlan.of_text(text: str) -> Result<ControlPlan, Vec<Issue>> {
     let .Some(f) = Fields.of_text(text, "controls", mut issues) else { return .Err(move issues) }
     let plan = read_controls(move f, mut issues)
     if issues.is_empty() { .Ok(move plan) } else { .Err(move issues) }
+}
+
+pub fn PlayerInput.slide(mut p: PlayerInput, id: i64, at: [f64; 2], playing: bool, locked: bool) {
+    if p.fingers.slide(0i64, id, at) is .Some(by) {
+        if playing && p.plan.looks { p.look(by[0u64], by[1u64], .Touch, locked) }
+    }
+}
+
+pub fn PlayerInput.preview(p: PlayerInput, captured: bool) -> [f64; 2] {
+    if captured && p.plan.look_preview is .Some(_) { p.way.preview() } else { [0.0; 2] }
+}
+
+pub fn PlayerInput.clear_queue(mut p: PlayerInput) {
+    p.queue.clear()
+    p.modifiers = Modifiers.none()
+}
+
+/// Remap the controls without dropping held sources or reassigning seats.
+pub fn PlayerInput.replace_controls(mut p: PlayerInput, move next: ControlPlan) {
+    p.keys = KeyMap.of(next.bindings)
+    next.players = p.plan.players
+    next.suffixes = [name.clone() for name in p.plan.suffixes]
+    p.plan = move next
+}
+
+pub fn PlayerInput.raise(mut p: PlayerInput, name: str, level: f64) { raise_level(mut p.levels, name, level) }
+
+pub fn PlayerInput.levels_json(p: PlayerInput) -> str {
+    let out = JsonBuf.with_capacity(128u64)
+    out.push_byte(123u8)
+    for i in 0u64..p.levels.len() {
+        let .Some(name) = p.levels.key_at(i) else { continue }
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_key(name)
+        out.push_f64(p.levels.get_cloned(name) ?? 0.0)
+    }
+    out.push_byte(125u8)
+    out.into_str()
 }

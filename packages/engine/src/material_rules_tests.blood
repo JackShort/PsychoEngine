@@ -31,11 +31,18 @@ test "a material is checked field by field" {
     }
 }
 
-test "nobody says that a shader is right without having compiled it" {
+test "programmable shaders and WGSL hooks are structurally validated" {
     let code = r##""material":{"functions":["stripes"],"surface":"out.color = vec3f(stripes(in.uv));"}"##
     let function = r##""functions":{"stripes":{"params":[{"name":"at","type":"vec2f"}],"returns":"f32","body":"return fract(at.x);"}}"##
     assert validated("{${code}}").contains("'stripes', which is not in the project")
-    assert validated("{${code},${function}}").starts_with("not_ported: The fields are right")
+    let ok = validated("{${code},${function}}")
+    assert ok.contains("\"valid\":true") && ok.contains("\"programmable\":true") && ok.contains("\"shaderFingerprint\":") && ok.contains("\"vertexSafe\":true")
+    // Real WGSL rejections: unbalanced braces, unbounded loops, derivative in vertex stage, missing return
+    assert validated(r##"{"material":{"surface":"out.color = vec3f(1.0; {"}}"##).contains("material_shader_error")
+    assert validated(r##"{"material":{"surface":"out.color = vec3f(1.0; {"}}"##).contains("unclosed")
+    assert validated(r##"{"material":{"surface":"loop { out.color = vec3f(1.0); }"}}"##).contains("unbounded")
+    assert validated(r##"{"material":{"vertex":"let d = dpdx(in.position.x);"}}"##).contains("fragment-only")
+    assert validated(r##"{"id":"dots","function":{"returns":"f32","body":"let x = 1.0;"}}"##).contains("return")
     assert validated(r##"{"id":"dots","function":{"returns":"f32","body":"@compute"}}"##).contains("without '@'")
     assert validated(r##"{"id":"dots","function":{"returns":"mat4x4f","body":"return 1.0;"}}"##).contains("returns none of")
     assert validated(r##"{"material":{},"function":{}}"##).contains("give only one")
@@ -61,6 +68,6 @@ test "an instance fits its parent, also when the parent changes" {
         assert edit_with(mut svc, sid, "material.set", ",\"id\":\"brass\",\"material\":{\"roughness\":0.3},\"requestKey\":\"a\"").starts_with("validation_failed\n")
         assert head_of(svc) == head
         let saved = edit_with(mut svc, sid, "material.function", ",\"id\":\"stripes\",\"function\":{\"returns\":\"f32\",\"body\":\"return 1.0;\"},\"requestKey\":\"b\"")
-        assert saved.contains("\"shaderChecked\":false") && head_of(svc) != head
+        assert saved.contains("\"shaderChecked\":true") && head_of(svc) != head
     }
 }

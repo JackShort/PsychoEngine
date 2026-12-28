@@ -1,0 +1,95 @@
+/// A collection hands ownership to existing scene bodies. It reads the live
+/// solver and applies impulses there, using the same rules as the standalone
+/// simulation. No second body simulation or copies of collision meshes.
+namespace pe_destruction
+
+@derive(Copy)
+pub struct OwnerBody {
+    pub pose: BodyPose
+    pub kind: BodyKind
+    pub center: [f32; 3]
+}
+
+pub trait AssemblyBodies {
+    fn owner(b: Self, id: str) -> Option<OwnerBody>
+    fn capacity(b: Self) -> u64
+    fn count(b: Self) -> u64
+    fn overlaps(
+        b: Self, half: [f32; 3], t: [f32; 3], q: [f32; 4], layer: u32, mask: u32, limit: u64,
+    ) -> Result<Vec<OverlapHit>, u32>
+    fn impulse(mut b: Self, id: str, v: [f32; 3], point: [f32; 3]) -> bool
+}
+
+impl AssemblyBodies for PhysicsWorld {
+    fn owner(b: PhysicsWorld, id: str) -> Option<OwnerBody> {
+        let .Some(rec) = b.body_view(id) else { return .None }
+        .Some(OwnerBody { pose: rec.pose, kind: rec.def.kind, center: rec.def.center_of_mass })
+    }
+    fn capacity(b: PhysicsWorld) -> u64 { b.max_bodies }
+    fn count(b: PhysicsWorld) -> u64 { b.len() }
+    fn overlaps(
+        b: PhysicsWorld, half: [f32; 3], t: [f32; 3], q: [f32; 4], layer: u32, mask: u32, limit: u64,
+    ) -> Result<Vec<OverlapHit>, u32> {
+        .Ok(b.overlap_box(half, t, q, layer, mask, .None, limit))
+    }
+    fn impulse(mut b: PhysicsWorld, id: str, v: [f32; 3], point: [f32; 3]) -> bool {
+        b.apply_impulse_at(id, v, point)
+    }
+}
+
+impl AssemblyBodies for world.Physics {
+    fn owner(b: world.Physics, id: str) -> Option<OwnerBody> {
+        let .Some(index) = b.body_ref(id) else { return .None }
+        let .Some(row) = b.body_at(index) else { return .None }
+        let kind: BodyKind = match row.body.kind {
+            .Static => .Static
+            .Dynamic => .Dynamic
+            .Kinematic => .Kinematic
+        }
+        let p = row.pose
+        let pose = BodyPose {
+            translation: p.translation, rotation: p.rotation, enabled: p.enabled, sleeping: p.sleeping,
+            velocity: p.velocity, angular_velocity: p.angular_velocity
+        }
+        .Some(OwnerBody { pose, kind, center: row.body.center_of_mass })
+    }
+    fn capacity(b: world.Physics) -> u64 { b.max_bodies() }
+    fn count(b: world.Physics) -> u64 { b.len() }
+    fn overlaps(
+        b: world.Physics, half: [f32; 3], t: [f32; 3], q: [f32; 4], layer: u32, mask: u32, limit: u64,
+    ) -> Result<Vec<OverlapHit>, u32> {
+        let filter = world.QueryFilter.default()
+        filter.layer = layer
+        filter.mask = mask
+        filter.terrain = false
+        filter.sensors = false
+        filter.limit = limit
+        let query = world.PhysicsQuery.Overlap {
+            shape: .Box { half_extents: half }, translation: t, rotation: q, filter: move filter
+        }
+        // Terrain does not participate in assembly clearance queries.
+        let .Ok(hits) = b.query(world.Terrain.default(), query) else { return .Err(RANGE) }
+        .Ok([OverlapHit { id: hit.id.clone(), penetration: hit.penetration } for hit in hits])
+    }
+    fn impulse(mut b: world.Physics, id: str, v: [f32; 3], point: [f32; 3]) -> bool {
+        b.apply(id, .ImpulseAt { impulse: v, point }) is .Ok(_)
+    }
+}
+
+fn owner_pose<T: AssemblyBodies>(b: T, id: str) -> Option<BodyPose> {
+    match AssemblyBodies.owner(b, id) { .Some(body) => .Some(body.pose), .None => .None }
+}
+
+fn assembly_contacts(physics: world.Physics) -> Vec<ContactEvent> {
+    let out = Vec.with_capacity<ContactEvent>(physics.events.len())
+    for e in physics.events {
+        let phase: ContactPhase = match e.phase { .Begin => .Begin, .Stay => .Stay, .End => .End }
+        out.push(ContactEvent {
+            a: if e.a == world.GROUND_ID { GROUND_ID.clone() } else { e.a.clone() },
+            b: if e.b == world.GROUND_ID { GROUND_ID.clone() } else { e.b.clone() },
+            phase, point: e.point, normal: e.normal, impulse: e.impulse, closing_speed: e.closing_speed, sensor: e.sensor,
+            penetration: e.penetration, part_a: e.part_a, part_b: e.part_b
+        })
+    }
+    move out
+}

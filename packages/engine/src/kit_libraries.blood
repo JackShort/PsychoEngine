@@ -1,0 +1,54 @@
+/// Optional authoring extension for executable parts libraries. A build
+/// without a modeler can still install ordinary project kits.
+namespace engine
+
+@derive(Copy)
+pub struct KitLibraryHook {
+    pub process: fn(mut pe_plugin.AuthorCtx, str, bool, u32) -> Result<str,pe_plugin.PluginError>
+}
+
+fn EngineService.library_kit(svc:EngineService,sess:Session,revision:str,p:Project,data:str,pack:bool)
+    -> Result<str,EngineFault> needs {Errands} {
+    let .Some(hook)=svc.plugins.kit_library_hook else {
+        return .Err(EngineFault.new("missing_plugin","Install the modeler to use a parts library."))
+    }
+    let ctx=pe_plugin.AuthorCtx.new(sess.grants,revision.clone())
+    ctx.actor=svc.actor.clone()
+    ctx.project_backed=true
+    let process=hook.process
+    for _ in 0..MOST_ASKS {
+        let result=process(mut ctx,data,pack,ENGINE_API)
+        match move result {
+            .Ok(text)=>return .Ok(text.clone())
+            .Err(.Waiting)=>{
+                let .Some(ask)=ctx.take_open() else {return .Err(EngineFault.new("plugin_error","A library waited for nothing."))}
+                let answer=if ask is .Record {path} {
+                    match p.record(path) { .Some(text)=>pe_plugin.Answer.Text {text}, .None=>pe_plugin.Answer.Nothing }
+                } else {Errands.run(svc.store.root_label,ask)}
+                ctx.answer(move ask,move answer)
+            }
+            .Err(why)=>return .Err(plugin_error_to_fault(why))
+        }
+    }
+    .Err(EngineFault.new("plugin_error","A library asked for more than $MOST_ASKS things."))
+}
+
+/// Try the proposed kit together with every bundled dependency against the
+/// post-edit snapshot. All trials run before the revision becomes visible.
+fn EngineService.trial_kit_edit(svc:EngineService,sess:Session,revision:str,p:Project,args:std.json.Value,details:str)
+    -> Result<str,EngineFault> needs {Errands} {
+    if args.get_view("dependencies") is .Some(.List {items}) {
+        for i in 0..items.len() {
+            if items[i].get_view("manifest") is .Some(kit) && kit.get_view("models") is .Some(_) {
+                let _=svc.library_kit(sess,revision,p,kit.encode(),false)?
+            }
+        }
+    }
+    if args.get_view("manifest") is .Some(kit) && kit.get_view("models") is .Some(_) {
+        let names=svc.library_kit(sess,revision,p,kit.encode(),false)?
+        let out=parse_json_obj(details)?
+        set_member(mut out,"models",object_value(names))
+        return .Ok(out.encode())
+    }
+    .Ok(details.clone())
+}

@@ -1,0 +1,236 @@
+/// Guest migrations use the same hooks, checkpoint format, ABI verification and
+/// transaction boundaries as the native player. A replacement never lends a
+/// guest the live Arcade or any mutable plugin state.
+namespace pe_player_web
+
+struct WebProgramChange {
+    project: world.Project
+    world_text: str
+    script: str
+    typed: WebGameWasmBridge
+    tick: u32
+    from: str
+    to: str
+    digest: str
+}
+
+struct WebRevision {
+    world_text: str
+    script: str
+    bridge: WebGameWasmBridge
+    identity: str
+    edition: str
+}
+
+struct WebProgramEpoch {
+    previous: WebRevision
+    next: WebRevision
+}
+
+fn WebGameWasmBridge.copy_bridge(bridge: WebGameWasmBridge) -> WebGameWasmBridge {
+    WebGameWasmBridge {
+        attached: bridge.attached
+        shape: bridge.shape
+        abi_version: bridge.abi_version
+        behavior_count: bridge.behavior_count
+        about_json: bridge.about_json.clone()
+        state_json: bridge.state_json.clone()
+        initial_json: bridge.initial_json.clone()
+        calls: bridge.calls
+    }
+}
+
+priv fn WebGameSession.revision(g: WebGameSession) -> WebRevision {
+    WebRevision {
+        world_text: g.world_text.clone()
+        script: g.script_source.clone()
+        bridge: g.wasm_bridge.copy_bridge()
+        identity: g.run.simulation.clone()
+        edition: g.edition.clone()
+    }
+}
+
+fn WebGameSession.check_replacement(g: WebGameSession, reading: world.Reading) -> Result<(), str> {
+    if g.program_changes.len() >= 4096u64 { return .Err("at most 4096 live epochs per run") }
+    for issue in reading.issues {
+        if !g.read_issues.contains(issue) { return .Err("${issue.path}: ${issue.message}") }
+    }
+    g.project.check_program_topology(reading.project)
+}
+
+fn WebGameSession.begin_typed_reload(
+    mut g: WebGameSession, project_text: str, code: [u8], shape: u64, behavior_count: u32, about: str, initial: str,
+    from: str, to: str,
+) -> Result<str, str> {
+    if !g.wasm_bridge.attached || g.wasm_bridge.abi_version != 2u32 {
+        return .Err("restart_required: incompatible game script runtimes")
+    }
+    if shape != pe.shape() { return .Err("game.wasm ABI shape mismatch") }
+    if !g.wasm_bridge.exchange.request().is_empty() { return .Err("cannot reload during a pending game call") }
+    g.pending_reload.clear()
+    let reading = read_web_project(project_text)
+    g.check_replacement(reading)?
+    let project = move reading.project
+    let digest = if project.scripts.is_empty() { pe_codec.digest(code) } else { project.program_identity() }
+    let script = project.scripts.get_cloned(project.game.rules) ?? ""
+    let bridge = WebGameWasmBridge {
+        attached: true, shape, abi_version: 2u32, behavior_count,
+        about_json: about.clone(), state_json: initial.clone(), initial_json: initial.clone(), calls: g.wasm_bridge.calls
+    }
+    g.pending_reload.push(WebProgramChange {
+        project: move project, world_text: project_text.clone(), script: move script, typed: move bridge,
+        tick: g.run.state.tick, from: from.clone(), to: to.clone(), digest: move digest
+    })
+    g.resume_typed_reload("")
+}
+
+struct WebMigrated {
+    play: world.Arcade
+    plugins: WebPluginSet
+    state: str
+}
+
+@inline(never)
+priv fn WebGameSession.try_typed_change(
+    g: WebGameSession, change: WebProgramChange, wire: u64,
+) -> Result<WebMigrated, str> {
+    let module = game_module(g, 0u64, g.wasm_bridge.about_json, g.wasm_bridge.initial_json)?
+    defer { module.close() }
+    let play = g.run.state.play.clone_arcade()
+    let plugins = world.PluginSet.duplicate(g.run.plugins)
+    for i in 0u64..play.plugin_answers.len() {
+        let answer = play.plugin_answers[i]
+        if answer.owner != "__pe_world_plugin__" || answer.key != "compiled_save" { continue }
+        let .Ok(.Str { value }) = try std.json.Value.parse(answer.value_json) else {
+            return .Err("invalid typed script checkpoint")
+        }
+        if module.run.restore(value) is .Some(why) { return .Err(why) }
+        let _ = try play.plugin_answers.remove(i)
+        break
+    }
+    let program = pe.WireProgram.new(wire, change.typed.about_json, change.typed.initial_json)
+    module.reload<pe.WireProgram, WebPluginSet>(
+        change.project, move program, mut play, mut plugins, g.run.state.tick, g.run.state.player, g.run.state.seed,
+    )?
+    let state = module.saved_world_state()?
+    let saved = module.saved_state()
+    play.plugin_answers.push(world.PluginAnswer {
+        owner: "__pe_world_plugin__", key: "compiled_save", value_json: std.json.encode(saved)
+    })
+    .Ok(WebMigrated { play: move play, plugins: move plugins, state: move state })
+}
+
+fn WebGameSession.resume_typed_reload(mut g: WebGameSession, reply: str) -> Result<str, str> {
+    let change = g.pending_reload.pop() catch { _ => return .Err("no pending program reload") }
+    if change.tick != g.run.state.tick { return .Err("game advanced during program reload") }
+    if !reply.is_empty() { change.typed.exchange.answer(reply)? }
+    let exchange = std.mem.replace(mut change.typed.exchange, pe.WireExchange.new())
+    exchange.begin()
+    let wire = std.hot.box_new<pe.WireExchange>(move exchange)
+    let result = g.try_typed_change(change, wire)
+    let answers = std.hot.box_into_inner<pe.WireExchange>(wire)
+    let request = answers.request()
+    if !request.is_empty() {
+        change.typed.exchange = move answers
+        g.pending_reload.push(move change)
+        return .Ok(move request)
+    }
+    let candidate = result?
+    let module = WebGameplayModule.for_script(change.script, change.project.game.rules)
+    module.inner.load_behaviors(change.project, change.script)
+    module.typed = true
+    module.inner.state_json = candidate.state.clone()
+    module.prev_state_json = candidate.state.clone()
+    change.typed.state_json = move candidate.state
+    let before = g.run.digest()
+    g.run.state.play = move candidate.play
+    world.PluginSet.move_tables(mut candidate.plugins, mut g.run.plugins)
+    g.run.plugins = move candidate.plugins
+    .Ok(g.commit_program(move change, move module, before))
+}
+
+fn WebGameSession.commit_program(
+    mut g: WebGameSession, move change: WebProgramChange, move module: WebGameplayModule, before: str,
+) -> str {
+    let previous = g.revision()
+    let old_project = g.project.clone_project()
+    let old_code = g.run.script_code.clone()
+    let identity = if change.digest.is_empty() {
+        world.gameplay_identity(change.project.simulation_identity(), module)
+    } else { change.digest.clone() }
+    g.run.module = move module
+    g.run.simulation = move identity
+    g.run.paused_error = .None
+    g.run.horizon = g.run.state.tick
+    let code: [u8] = change.script
+    g.run.script_code = code.to_vec()
+    g.script_source = move change.script
+    g.project = move change.project
+    g.run.template = .Some(g.project.clone_project())
+    g.reconcile_params_from_project(g.project)
+    g.world_text = move change.world_text
+    g.wasm_bridge = move change.typed
+    if !change.to.is_empty() { g.edition = change.to.clone() }
+    g.scene_epoch += 1u32
+    let stamp = world.RecordingEpoch {
+        tick: g.run.state.tick, from: move change.from, to: move change.to,
+        source: previous.identity.clone(), target: g.run.simulation.clone(),
+        before: before.clone(), after: g.run.digest(), kind: .Some("program"), pose_mode: .None
+    }
+    let text = stamp.text()
+    g.run.remember_program(move old_project, move old_code, move stamp)
+    g.program_changes.truncate(g.applied_changes)
+    g.program_changes.push(WebProgramEpoch { previous: move previous, next: g.revision() })
+    g.applied_changes += 1u64
+    let jb = world.JsonBuf.with_capacity(768u64)
+    jb.push_raw("{\"ok\":true,\"tick\":")
+    jb.push_u32(g.run.state.tick)
+    jb.push_raw(",\"epoch\":")
+    jb.push_raw(text)
+    jb.push_byte(125u8)
+    let out = jb.into_str()
+    g.last_err = ""
+    g.last_out = out.clone()
+    move out
+}
+
+priv fn WebRevision.duplicate(rev: WebRevision) -> WebRevision {
+    WebRevision {
+        world_text: rev.world_text.clone(), script: rev.script.clone(), bridge: rev.bridge.copy_bridge(),
+        identity: rev.identity.clone(), edition: rev.edition.clone()
+    }
+}
+
+fn WebProgramEpoch.duplicate(epoch: WebProgramEpoch) -> WebProgramEpoch {
+    WebProgramEpoch { previous: epoch.previous.duplicate(), next: epoch.next.duplicate() }
+}
+
+/// The run owns its template and program. Synchronize presentation metadata
+/// only when the active revision changes, never on a pending guest request.
+fn WebGameSession.sync_program(mut g: WebGameSession) {
+    if g.applied_changes == g.run.applied_programs || g.program_changes.is_empty() { return }
+    let index = g.run.applied_programs
+    let rev = if index == 0u64 {
+        g.program_changes[0u64].previous.duplicate()
+    } else { g.program_changes[index - 1u64].next.duplicate() }
+    if g.run.template() is .Some(project) { g.project = move project }
+    g.script_source = move rev.script
+    g.edition = move rev.edition
+    g.world_text = move rev.world_text
+    g.wasm_bridge = move rev.bridge
+    g.applied_changes = index
+    g.scene_epoch += 1u32
+}
+
+fn WebGameSession.guest_for_step(g: WebGameSession, wire: u64) -> Result<world.CompiledProgramModule<pe.WireProgram>, str> {
+    if g.run.applied_programs == g.applied_changes || g.program_changes.is_empty() {
+        return game_module(g, wire, g.wasm_bridge.about_json, g.wasm_bridge.initial_json)
+    }
+    let index = g.run.applied_programs
+    if index == 0u64 {
+        let original = g.program_changes[0u64].previous.bridge
+        return game_module(g, wire, original.about_json, original.initial_json)
+    }
+    let active = g.program_changes[index - 1u64].next.bridge
+    game_module(g, wire, active.about_json, active.initial_json)
+}

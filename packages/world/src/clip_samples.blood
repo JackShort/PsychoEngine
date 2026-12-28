@@ -1,0 +1,267 @@
+/// Exact reuse within one evaluator pass on one rig (`crates/world/src/visual/evaluator/shared.rs`,
+/// ER-113 `8bf227edd`). Neither clock ownership nor control sampling is quantized.
+///
+/// `ClipSamples` keeps compact `keys: Vec<ClipTime>` separate from lazily populated `rows: Vec<RigPose>`
+/// so matching a clock only touches compact keys and serial renderers that copy directly from earlier
+/// pose owners via `RigPose.copy_sample` never allocate duplicate pose rows.
+///
+/// 100% Pure Venom (`caps: []`, `wasm32`-clean, `@deterministic`, bit-exact 1T..8T via `SimPool`).
+namespace world
+
+/// Total joint count across all skins of a rig.
+pub fn Rig.joint_count(r: Rig) -> u64 {
+    let total = 0u64
+    for i in 0u64..r.skins.len() { total += r.skins[i].joints.len() }
+    total
+}
+
+/// Total morph target count across all morph rows of a rig.
+pub fn Rig.morph_count(r: Rig) -> u64 {
+    let total = 0u64
+    for i in 0u64..r.morphs.len() { total += r.morphs[i].targets.len() }
+    total
+}
+
+/// Computes the un-clamped clip clock matching `crates/world/src/visual/evaluator/motion.rs::Rig::clock`.
+@deterministic
+pub fn Rig.clock(r: Rig, clip: Option<u64>, seconds: f32, speed: f32, looping: bool) -> f32 {
+    let start = if speed < 0.0f32 && !looping {
+        match clip {
+            .Some(i) => if i < r.clips.len() { r.clips[i].length } else { 0.0f32 }
+            .None => 0.0f32
+        }
+    } else {
+        0.0f32
+    }
+    start + seconds * speed
+}
+
+/// Copy an exact, shareable clip sample from another actor on the same rig.
+/// The source must be the earlier pose from a matching `SampleSource.Keep`
+/// (`crates/world/src/visual/evaluator/shared.rs::Pose::copy_sample`).
+@deterministic
+pub fn RigPose.copy_sample(mut dst: RigPose, src: RigPose) {
+    dst.locals.clear()
+    dst.locals.reserve(src.locals.len())
+    for i in 0u64..src.locals.len() { dst.locals.push(src.locals[i]) }
+    dst.nodes.clear()
+    dst.nodes.reserve(src.nodes.len())
+    for i in 0u64..src.nodes.len() { dst.nodes.push(src.nodes[i]) }
+    dst.joints.clear()
+    dst.joints.reserve(src.joints.len())
+    for i in 0u64..src.joints.len() { dst.joints.push(src.joints[i]) }
+    dst.starts.clear()
+    dst.starts.reserve(src.starts.len())
+    for i in 0u64..src.starts.len() { dst.starts.push(src.starts[i]) }
+    dst.weights.truncate(src.weights.len())
+    while dst.weights.len() < src.weights.len() { dst.weights.push([]) }
+    for i in 0u64..src.weights.len() {
+        dst.weights[i].clear()
+        dst.weights[i].reserve(src.weights[i].len())
+        for j in 0u64..src.weights[i].len() { dst.weights[i].push(src.weights[i][j]) }
+    }
+}
+
+/// Playback inputs for one rig sample (`crates/world/src/visual/evaluator/mod.rs::Playback`).
+pub struct RigPlayback {
+    pub clip: Option<u64> = .None
+    pub seconds: f32 = 0.0f32
+    pub speed: f32 = 1.0f32
+    pub looping: bool = true
+    pub animation: Option<Animation> = .None
+    pub model: pe_math.Mat4 = pe_math.Mat4.identity()
+}
+
+pub fn RigPlayback.default() -> RigPlayback { RigPlayback {} }
+
+/// The exact time passed to channel sampling. Only compare on the same rig
+/// (`crates/world/src/visual/evaluator/shared.rs::ClipTime`).
+@derive(Copy, Eq, Hash, Show)
+pub struct ClipTime {
+    pub index: Option<u64>
+    pub time: u32
+}
+
+@deterministic
+pub fn ClipTime.resolve(rig: Rig, playback: RigPlayback, has_layers: bool) -> Option<ClipTime> {
+    // Rate advances the owner's clock, and fade only configures future
+    // transitions. A live crossfade, target, procedural plant or either
+    // joint layer needs its own evaluator and world matrix.
+    if has_layers { return .None }
+    if playback.animation is .Some(a) {
+        if !(a.transition is .None)
+            || !a.history.is_empty()
+            || !(a.locomotion is .None)
+            || !(a.graph is .None)
+            || !a.look.is_empty()
+            || !a.ik.is_empty()
+            || !a.fbik.is_empty()
+            || !a.constraints.is_empty()
+            || !a.layers.is_empty()
+            || !a.morphs.is_empty()
+            || !a.expressions.is_empty()
+        {
+            return .None
+        }
+    }
+    let time = match playback.clip {
+        .Some(index) => {
+            if index >= rig.clips.len() { return .None }
+            let t = rig.clock(playback.clip, playback.seconds, playback.speed, playback.looping)
+            rig.clips[index].at(t, playback.looping)
+        }
+        .None => 0.0f32
+    }
+    if !std.f32.is_finite(time) { return .None }
+    let norm = if time == 0.0f32 { 0.0f32 } else { time }
+    .Some(ClipTime { index: playback.clip, time: norm.to_bits() })
+}
+
+/// Where an actor's pose comes from (`crates/world/src/visual/evaluator/shared.rs::Source`).
+@derive(Copy, Eq, Show)
+pub enum SampleSource {
+    /// Its own evaluation, which nobody else can use.
+    Own
+    /// Its own evaluation, kept in this row for others.
+    Keep { key: ClipTime, row: u64 }
+    /// The row that an earlier actor left.
+    Read { key: ClipTime, row: u64 }
+}
+
+pub fn SampleSource.evaluates(s: SampleSource) -> bool {
+    !(s is .Read { .. })
+}
+
+/// A small reusable table owned by a single immutable model. Reset it before
+/// every pass, including a repeated tick reached through seek or replay.
+/// Distinct clocks above the allowance use the ordinary direct evaluator
+/// (`crates/world/src/visual/evaluator/shared.rs::ClipSamples`, ER-113 `8bf227edd`).
+pub struct ClipSamples {
+    pub limit: u64
+    // Matching a clock need only touch compact keys. Serial renderers that
+    // remember existing pose owners never allocate duplicate pose rows.
+    pub keys: Vec<ClipTime>
+    pub rows: Vec<RigPose>
+}
+
+pub fn ClipSamples.default() -> ClipSamples {
+    ClipSamples { limit: 0u64, keys: [], rows: [] }
+}
+
+@deterministic
+pub fn ClipSamples.for_model(rig: Rig, instances: u64, mut remaining: u64) -> ClipSamples {
+    if instances < 2u64 || rig.is_empty() { return ClipSamples.default() }
+    let units = rig.nodes.len() + rig.joint_count() + rig.morph_count()
+    let denom = if units > 0u64 { units } else { 1u64 }
+    let cap = std.num.min(instances - 1u64, 32u64)
+    let limit = std.num.min(cap, remaining / denom)
+    remaining -= limit * units
+    ClipSamples { limit, keys: [], rows: [] }
+}
+
+pub fn ClipSamples.reset(mut s: ClipSamples) {
+    s.keys.clear()
+}
+
+/// The first half of `ClipSamples.sample`, without the work: where the pose
+/// comes from. Plan all actors first, evaluate them in any order and on any
+/// thread, then `settle` them in the order of the plans.
+@deterministic
+pub fn ClipSamples.plan(mut s: ClipSamples, rig: Rig, playback: RigPlayback, has_layers: bool) -> SampleSource {
+    if s.limit == 0u64 { return .Own }
+    let .Some(key) = ClipTime.resolve(rig, playback, has_layers) else { return .Own }
+    for i in 0u64..s.keys.len() {
+        if s.keys[i] == key { return .Read { key, row: i } }
+    }
+    if s.keys.len() == s.limit { return .Own }
+    let row = s.keys.len()
+    s.keys.push(key)
+    .Keep { key, row }
+}
+
+/// Leave a pose for the actors that read it, or read one. Returns the
+/// clock that two equal palettes share, and whether the pose was reused.
+@deterministic
+pub fn ClipSamples.settle(mut s: ClipSamples, source: SampleSource, mut out: RigPose) -> (Option<ClipTime>, bool) {
+    match source {
+        .Own => (.None, false)
+        .Keep { key, row } => {
+            while s.rows.len() <= row { s.rows.push(RigPose.none()) }
+            s.rows[row].copy_sample(out)
+            (.Some(key), false)
+        }
+        .Read { key, row } => {
+            out.copy_sample(s.rows[row])
+            (.Some(key), true)
+        }
+    }
+}
+
+/// Evaluates one playback directly into `out`, reusing an exact same-frame sample when available.
+@deterministic
+pub fn ClipSamples.sample(
+    mut s: ClipSamples,
+    rig: Rig,
+    tracks: RigTracks,
+    playback: RigPlayback,
+    mut out: RigPose,
+    has_layers: bool,
+) -> (Option<ClipTime>, bool) {
+    let source = s.plan(rig, playback, has_layers)
+    if source.evaluates() {
+        let t = rig.clock(playback.clip, playback.seconds, playback.speed, playback.looping)
+        out.turn_to(rig, tracks, playback.clip, t, playback.looping)
+    }
+    s.settle(source, mut out)
+}
+
+/// Deterministic batch version of `ClipSamples.sample` (`shared.rs::ClipSamples::sample_batch`).
+/// Assigns cache slots in canonical index order, evaluates unique poses in parallel via `SimPool`
+/// when `playbacks.len() >= 12` and `configured_threads() > 1`, then settles in canonical order
+/// for bit-exact 1T == 2T == 4T == 8T parity.
+@deterministic
+pub fn ClipSamples.sample_batch(
+    mut s: ClipSamples,
+    rig: Rig,
+    tracks: RigTracks,
+    playbacks: [RigPlayback],
+    has_layers: [bool],
+    mut out: [RigPose],
+) -> Vec<(Option<ClipTime>, bool)> {
+    let len = playbacks.len()
+    let results = Vec.with_capacity<(Option<ClipTime>, bool)>(len)
+    if len == 0u64 { return results }
+    if len < 12u64 || std.sync.SimPool.configured_threads() <= 1u64 {
+        for i in 0u64..len {
+            results.push(s.sample(rig, tracks, playbacks[i], mut out[i], has_layers[i]))
+        }
+        return results
+    }
+    let plans = Vec.with_capacity<SampleSource>(len)
+    let own = Vec.new<u64>()
+    for i in 0u64..len {
+        let src = s.plan(rig, playbacks[i], has_layers[i])
+        if src.evaluates() { own.push(i) }
+        plans.push(src)
+    }
+    let n_own = own.len()
+    let poses = Vec.with_capacity<RigPose>(n_own)
+    for k in 0u64..n_own {
+        poses.push(std.mem.replace(mut out[own[k]], RigPose.none()))
+    }
+    let psl = poses.slice_mut(0u64, n_own)
+    let own_v = own.view_of()
+    std.sync.SimPool.par_chunks_mut<RigPose>(mut psl, 1u64, |k: u64, mut slot: [RigPose]| {
+        let idx = own_v[k]
+        let pb = playbacks[idx]
+        let t = rig.clock(pb.clip, pb.seconds, pb.speed, pb.looping)
+        slot[0u64].turn_to(rig, tracks, pb.clip, t, pb.looping)
+    })
+    for k in 0u64..n_own {
+        out[own[k]] = std.mem.replace(mut poses[k], RigPose.none())
+    }
+    for i in 0u64..len {
+        results.push(s.settle(plans[i], mut out[i]))
+    }
+    results
+}

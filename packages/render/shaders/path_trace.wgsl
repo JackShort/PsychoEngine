@@ -77,6 +77,30 @@ fn pt_box(lo:vec3f,hi:vec3f,o:vec3f,inv:vec3f,far:f32)->f32{
     // Widened for the rounding of the slab test.
     return select(PT_FAR*4.,near,near<=exit*1.0000004);
 }
+// Project onto the ray's dominant plane at a shared edge. Testing both
+// triangles against the same endpoints avoids cracks from rounding two
+// different barycentric coordinates. Permit just the roundoff of the
+// products, including when the device fuses one of them with subtraction.
+fn pt_edge(a:vec2f,b:vec2f)->f32{
+    let xy=a.x*b.y;let yx=a.y*b.x;
+    let v=xy-yx;
+    return select(v,0.,abs(v)<=1.192093e-7*(abs(xy)+abs(yx)));
+}
+fn pt_triangle_boundary(tri:PathTriangle,o:vec3f,d:vec3f)->vec3f{
+    let w=abs(d);
+    let k=select(select(0u,1u,w.y>w.x),2u,w.z>max(w.x,w.y));
+    let x=(k+1u)%3u;let y=(x+1u)%3u;
+    let shear=vec2f(d[x],d[y])/d[k];
+    let a=tri.a.xyz-o;let b=(tri.a.xyz+tri.b.xyz)-o;let c=(tri.a.xyz+tri.c.xyz)-o;
+    let pa=vec2f(a[x],a[y])-shear*a[k];
+    let pb=vec2f(b[x],b[y])-shear*b[k];
+    let pc=vec2f(c[x],c[y])-shear*c[k];
+    let edge=vec3f(pt_edge(pb,pc),pt_edge(pc,pa),pt_edge(pa,pb));
+    let det=edge.x+edge.y+edge.z;
+    if det==0.||(any(edge<vec3f(0.))&&any(edge>vec3f(0.))){return vec3f(-1.);}
+    let bary=edge/det;
+    return vec3f(dot(bary,vec3f(a[k],b[k],c[k]))/d[k],bary.yz);
+}
 // Moller and Trumbore 1997 with the edges stored. Returns t, u, v.
 fn pt_cross(tri:PathTriangle,o:vec3f,d:vec3f)->vec3f{
     let e1=tri.b.xyz;let e2=tri.c.xyz;
@@ -86,10 +110,11 @@ fn pt_cross(tri:PathTriangle,o:vec3f,d:vec3f)->vec3f{
     let inv=1./det;
     let s=o-tri.a.xyz;
     let u=dot(s,q)*inv;
-    if u<0.||u>1.{return vec3f(-1.);}
+    if u < -.0001||u>1.0001{return vec3f(-1.);}
     let r=cross(s,e1);
     let v=dot(d,r)*inv;
-    if v<0.||u+v>1.{return vec3f(-1.);}
+    if v < -.0001||u+v>1.0001{return vec3f(-1.);}
+    if u<0.||v<0.||u+v>1.{return pt_triangle_boundary(tri,o,d);}
     return vec3f(dot(e2,r)*inv,u,v);
 }
 // The nearest surface. Blended and cut-out surfaces are passed at random in

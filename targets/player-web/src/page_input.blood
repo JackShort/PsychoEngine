@@ -1,0 +1,180 @@
+/// Page-only devices share the world's key, pointer, analog and controller state machines.
+namespace pe_player_web
+
+fn page_text(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) { .Some(.Str { value }) => value.clone(), _ => "" }
+}
+
+priv fn page_flag(v: std.json.Value, key: str) -> bool { j_bool_or(v, key, false) }
+priv fn page_number(v: std.json.Value, key: str) -> f64 { j_f64_or(v, key, 0.0) }
+
+fn page_strings(values: [str]) -> str {
+    let jb = world.JsonBuf.with_capacity(64u64)
+    jb.push_byte(91u8)
+    for i in 0u64..values.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_str(values[i])
+    }
+    jb.push_byte(93u8)
+    jb.into_str()
+}
+
+priv fn page_numbers(values: [f64]) -> str {
+    let jb = world.JsonBuf.with_capacity(64u64)
+    jb.push_byte(91u8)
+    for i in 0u64..values.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_f64(values[i])
+    }
+    jb.push_byte(93u8)
+    jb.into_str()
+}
+
+priv fn page_changes(mut queue: world.ActionQueue) -> str {
+    let rows = queue.take_changes()
+    if rows.is_empty() { return "" }
+    let jb = world.JsonBuf.with_capacity(128u64)
+    jb.push_byte(91u8)
+    for i in 0u64..rows.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let row = rows[i]
+        jb.push_byte(91u8); jb.push_str(row.source)
+        jb.push_byte(44u8); jb.push_str(row.reference)
+        jb.push_byte(44u8); jb.push_str(row.id)
+        jb.push_byte(44u8); jb.push_bool(row.down)
+        jb.push_byte(44u8); jb.push_f64(row.value)
+        jb.push_byte(93u8)
+    }
+    jb.push_byte(93u8)
+    jb.into_str()
+}
+
+priv fn page_analog(mut queue: world.ActionQueue, v: std.json.Value) -> Result<str, str> {
+    let .Some(.Object { keys, values }) = v.get_view("analog") else { return .Err("analog levels must be an object") }
+    let levels = pe_codec.SortedMap.new<f64>()
+    for i in 0u64..keys.len() {
+        let _ = levels.insert(keys[i].clone(), values[i].as_f64() ?? 0.0)
+    }
+    let held = queue.sample(levels)
+    let jb = world.JsonBuf.with_capacity(128u64)
+    jb.push_byte(123u8)
+    append_input_levels(mut jb, held)
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+priv fn page_poll(mut input: world.PlayerInput, v: std.json.Value) -> str {
+    let pads = Vec.new<world.Pad>()
+    if v.get_view("pads") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let row = items[i]
+            let pad = world.Pad {
+                index: page_number(row, "index").to_u32()
+                name: page_text(row, "id")
+                rumble: page_flag(row, "rumble")
+                buttons: [0.0; 16]
+                axes: [0.0; 4]
+            }
+            if row.get_view("buttons") is .Some(.List { items: buttons }) {
+                for b in 0u64..buttons.len() {
+                    let level = buttons[b].as_f64() ?? 0.0
+                    if b < world.PAD_BUTTONS { pad.buttons[b] = level }
+                    else { pad.extra_buttons.push(level) }
+                }
+            }
+            if row.get_view("axes") is .Some(.List { items: axes }) {
+                for a in 0u64..std.num.min(4u64, axes.len()) { pad.axes[a] = axes[a].as_f64() ?? 0.0 }
+            }
+            pads.push(move pad)
+        }
+    }
+    let keys = input.read_pads(pads, page_flag(v, "menu"))
+    if keys.is_empty() { "" } else { page_strings(keys) }
+}
+
+fn WebInputRules.page(mut r: WebInputRules, text: str) -> Result<str, str> {
+    let v = std.json.Value.parse(text) catch { _ => return .Err("invalid page input") }
+    let op = page_text(v, "op")
+    match op {
+        "takeStop" => return .Ok(if r.input.hub.take_stop() { "true" } else { "false" })
+        "set" => r.input.queue.set(page_text(v, "source"), page_text(v, "id"), page_text(v, "ref"),
+            page_number(v, "sign"), page_flag(v, "action"), page_flag(v, "down"))
+        "source" => return .Ok(r.input.queue.source(page_text(v, "source")) ?? "")
+        "sources" => return .Ok(page_strings(r.input.queue.sources()))
+        "changes" => return .Ok(page_changes(mut r.input.queue))
+        "dropped" => return .Ok("${r.input.queue.dropped}")
+        "clearQueue" => {
+            r.input.clear_queue()
+            r.capture = world.Modifiers.none()
+        }
+        "sampleQueue" => return page_analog(mut r.input.queue, v)
+        "setSubtick" => {
+            let fraction: Option<f64> = match v.get_view("fraction") { .Some(f) => f.as_f64(), _ => .None }
+            r.input.queue.set_subtick(fraction)
+        }
+        "axis" => r.input.axis(page_text(v, "name"), page_number(v, "level"))
+        "raise" => r.input.raise(page_text(v, "name"), page_number(v, "value"))
+        "button" => {
+            let pointer: Option<str> = match v.get_view("pointer") { .Some(.Str { value }) => .Some(value.clone()), _ => .None }
+            r.input.point_button(page_number(v, "button").to_u32(), pointer, page_flag(v, "down"),
+                world.Modifiers { bits: page_number(v, "modifiers").to_u32() })
+        }
+        "land" => r.input.fingers.land_control(page_number(v, "id").to_i64(),
+            [page_number(v, "x"), page_number(v, "y")], page_flag(v, "control"))
+        "slide" => r.input.slide(page_number(v, "id").to_i64(), [page_number(v, "x"), page_number(v, "y")],
+            page_flag(v, "playing"), page_flag(v, "locked"))
+        "lift" => r.input.fingers.lift(0i64, page_number(v, "id").to_i64())
+        "inspectFingers" => return .Ok(r.input.fingers.inspect_json())
+        "lookPreviewConfig" => return .Ok(r.input.plan.preview_json())
+        "lookPreviewDelta" => return .Ok(page_numbers(r.input.preview(page_flag(v, "captured"))))
+        "poll" => return .Ok(page_poll(mut r.input, v))
+        "connected" => return .Ok(if r.input.hub.connected() { "true" } else { "false" })
+        "dropPad" => {
+            let used = r.input.hub.drop_pad(page_number(v, "index").to_u32(), mut r.input.queue)
+            return .Ok(if used { "true" } else { "false" })
+        }
+        "resetPads" => r.input.hub.rest()
+        "inspectPads" => return .Ok(r.input.hub.inspect_json())
+        "controller" => return .Ok(r.input.hub.controller_json())
+        "acceptHaptics" => return r.haptics.accept(v)
+        "inspectHaptics" => return .Ok(r.haptics.inspect())
+        "hapticsReached" => r.haptics.mark(page_number(v, "count").to_u32())
+        "rumble" => {
+            let seat: Option<u32> = match v.get_view("seat") {
+                .Some(value) => match value.as_u64() { .Some(n) => .Some(n.to_u32()), _ => .None }
+                _ => .None
+            }
+            let pulses = r.input.hub.rumble(seat, page_number(v, "strong"), page_number(v, "weak"), page_number(v, "ticks"))
+            return .Ok(page_numbers(pulses))
+        }
+        "rumbleRefused" => r.input.hub.rumble_refused()
+        _ => return .Err("unknown page input command")
+    }
+    .Ok("")
+}
+
+/// Retry an undersized output buffer via pe_input_rules_read_out without consuming a second event.
+@export("pe_input_rules_page")
+pub fn pe_input_rules_page(handle: u64, data: [u8], mut out: [u8]) -> i64 {
+    let .Some(r) = std.hot.try_box_take<WebInputRules>(handle) else { return -1i64 }
+    defer { std.hot.box_put<WebInputRules>(handle, move r) }
+    match r.page(std.text.from_utf8_lossy(data)) {
+        .Ok(result) => {
+            r.last_out = move result
+            write_str_out(r.last_out, mut out).to_i64()
+        }
+        .Err(message) => { r.last_err = move message; -1i64 }
+    }
+}
+
+@export("pe_input_rules_last_error")
+pub fn pe_input_rules_last_error(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<WebInputRules>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WebInputRules>(handle, move r) }
+    write_str_out(r.last_err, mut out)
+}
+
+@export("pe_button_names")
+pub fn pe_button_names(id: [u8], mut out: [u8]) -> u32 {
+    write_str_out(world.PadFamily.of(std.text.from_utf8_lossy(id)).describe_json(), mut out)
+}

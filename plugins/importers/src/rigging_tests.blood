@@ -1,0 +1,298 @@
+/// Unit tests for 1:1 `models.prepare` `settings.rig` (`custom`, `chain`, `humanoid`, `quadruped`,
+/// `auto`, `zones`, `weightCopies`, `replace`, and `tests/fixtures/motion.venom` parity).
+namespace pe_importers
+
+priv struct RigTestStore {
+    rec_paths: Vec<str>
+    rec_texts: Vec<str>
+    blob_digests: Vec<str>
+    blob_bytes: Vec<Vec<u8>>
+    rev_num: u64
+}
+
+priv fn RigTestStore.new() -> RigTestStore {
+    RigTestStore {
+        rec_paths: Vec.new<str>()
+        rec_texts: Vec.new<str>()
+        blob_digests: Vec.new<str>()
+        blob_bytes: Vec.new<Vec<u8>>()
+        rev_num: 1u64
+    }
+}
+
+priv fn RigTestStore.put_blob(mut s: RigTestStore, move bytes: Vec<u8>) {
+    let dig = pe_codec.digest(bytes.view_of())
+    for i in 0u64..s.blob_digests.len() {
+        if s.blob_digests[i] == dig { return }
+    }
+    s.blob_digests.push(move dig)
+    s.blob_bytes.push(move bytes)
+}
+
+priv fn RigTestStore.put_record(mut s: RigTestStore, path: str, text: Option<str>) {
+    for i in 0u64..s.rec_paths.len() {
+        if s.rec_paths[i] == path {
+            s.rec_texts[i] = match text { .Some(t) => t.clone(), .None => "" }
+            return
+        }
+    }
+    if text is .Some(t) {
+        s.rec_paths.push(path.clone())
+        s.rec_texts.push(t.clone())
+    }
+}
+
+priv fn RigTestStore.get_record(s: RigTestStore, path: str) -> Option<str> {
+    for i in 0u64..s.rec_paths.len() {
+        if s.rec_paths[i] == path && !s.rec_texts[i].is_empty() { return .Some(s.rec_texts[i].clone()) }
+    }
+    .None
+}
+
+priv fn RigTestStore.get_blob(s: RigTestStore, digest: str) -> Option<Vec<u8>> {
+    for i in 0u64..s.blob_digests.len() {
+        if s.blob_digests[i] == digest { return .Some(s.blob_bytes[i].clone()) }
+    }
+    .None
+}
+
+priv fn RigTestStore.run_cmd(
+    mut s: RigTestStore,
+    ap: ImportersAuthorPlugin,
+    reg: pe_plugin.CommandRegistry,
+    cmd: str,
+    args_json: str,
+) -> str fails { pe_plugin.PluginError } {
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r_${s.rev_num}")
+    for _step in 0u64..32u64 {
+        let res = try pe_plugin.dispatch_author_command(ap, reg, mut ctx, cmd, args_json)
+        match res {
+            .Ok(out) => {
+                for ki in 0u64..ctx.kept.len() { s.put_blob(ctx.kept[ki].bytes.clone()) }
+                for ci in 0u64..ctx.changed.len() { s.put_record(ctx.changed[ci].path, ctx.changed[ci].text.clone()) }
+                if ctx.changed.is_empty() { return "${out}" }
+                s.rev_num += 1u64
+                return "{\"revision\":\"r_${s.rev_num}\",\"details\":${out}}"
+            }
+            .Err(pe_plugin.PluginError.Waiting) => {
+                let .Some(ask) = ctx.take_open() else {
+                    fail pe_plugin.PluginError.InvalidCommand { reason: "Waiting without open Ask" }
+                }
+                let ans: pe_plugin.Answer = match ask {
+                    .Record { path } => match s.get_record(path) { .Some(t) => .Text { text: t }, .None => .Nothing }
+                    .Stored { digest, format: _ } => match s.get_blob(digest) { .Some(b) => .Bytes { bytes: move b }, .None => .Nothing }
+                    _ => .Nothing
+                }
+                ctx.answer(move ask, move ans)
+            }
+            .Err(e) => fail e
+        }
+    }
+    fail pe_plugin.PluginError.InvalidCommand { reason: "too many Ask roundtrips" }
+}
+
+priv fn rig_test_report(out_str: str) -> Option<std.json.Value> {
+    let v = std.json.Value.parse(out_str) catch { _ => return .None }
+    if v.get_view("details") is .Some(det) {
+        if det.get_view("report") is .Some(rep) { return .Some(rep.to_owned()) }
+    }
+    if v.get_view("report") is .Some(rep) { return .Some(rep.to_owned()) }
+    .None
+}
+
+test "models.prepare motion.venom custom rig + animations + coarseTriangles succeeds" {
+    let ap = ImportersAuthorPlugin.new()
+    let reg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(ap, mut reg)?
+    let store = RigTestStore.new()
+
+    // Exact `tests/fixtures/motion.venom` `models.prepare` call
+    let motion_args = r##"{
+        "id": "sample",
+        "author": "Engine tests",
+        "license": "Local fixture",
+        "distribute": true,
+        "geometry": {
+            "kind": "capsule",
+            "color": "#ec7824",
+            "size": [0.65, 1.5, 0.65],
+            "translation": [0, 0.75, 0],
+            "segments": 18
+        },
+        "settings": {
+            "rig": {
+                "type": "custom",
+                "testPose": false,
+                "joints": [
+                    {"name": "base", "position": [0, 0, 0]},
+                    {"name": "middle", "parent": "base", "position": [0, 0.6, 0]},
+                    {"name": "tip", "parent": "middle", "position": [0, 1, 0], "tip": [0, 1.5, 0]}
+                ]
+            },
+            "animations": [
+                {"name": "idle", "channels": [{"node": "middle", "path": "rotation", "times": [0, 0.28, 0.56], "values": [[0,0,0,1],[0,0,0.04,1],[0,0,0,1]]}]},
+                {"name": "roll", "channels": [{"node": "middle", "path": "rotation", "times": [0, 0.28, 0.56], "values": [[0,0,0,1],[0,0,0.3,1],[0,0,0,1]]}]}
+            ],
+            "triangles": 1800,
+            "coarseTriangles": 320
+        }
+    }"##
+    let out_str = store.run_cmd(ap, reg, "models.prepare", motion_args)?
+    let .Some(rep) = rig_test_report(out_str) else { assert false; return }
+    assert mo_json_u64(rep, "nodes", 0u64) == 3u64
+    assert mo_json_u64(rep, "skins", 0u64) == 1u64
+    assert mo_json_u64(rep, "joints", 0u64) == 3u64
+    assert mo_json_u64(rep, "coarseTriangles", 9999u64) <= 320u64
+    let .Some(.List { items: clips }) = rep.get_view("clips") else { assert false; return }
+    assert clips.len() == 2u64
+    assert mo_json_str(clips[0u64], "name", "") == "idle"
+    assert mo_json_str(clips[1u64], "name", "") == "roll"
+
+    let .Some(rig_rep) = rep.get_view("rigging") else { assert false; return }
+    assert mo_json_str(rig_rep, "type", "") == "custom"
+    assert rig_rep.get_view("testPose") is .Some(.Null)
+    let .Some(wrep) = rig_rep.get_view("weights") else { assert false; return }
+    assert mo_json_u64(wrep, "quantizedSum", 0u64) == 255u64
+    assert mo_json_u64(wrep, "unweighted", 99u64) == 0u64
+
+    // Verify `models.pose` on `roll` moves joint `middle` and `tip`
+    let pose_str = store.run_cmd(ap, reg, "models.pose", r##"{"id":"sample","table":"nodes","clip":"roll","seconds":0.28}"##)?
+    let pose_v = std.json.Value.parse(pose_str)?
+    let .Some(psummary) = pose_v.get_view("summary") else { assert false; return }
+    assert mo_json_str(psummary, "clip", "") == "roll"
+    assert mo_json_u64(psummary, "joints", 0u64) == 3u64
+    let .Some(.List { items: pnodes }) = pose_v.get_view("rows") else { assert false; return }
+    assert pnodes.len() == 3u64
+    assert mo_json_str(pnodes[1u64], "name", "") == "middle"
+
+    // Re-rigging without replace:true is rejected; with replace:true succeeds
+    assert (try store.run_cmd(ap, reg, "models.prepare", r##"{"id":"again","source":"sample","settings":{"rig":{"type":"chain","segments":3}}}"##)).is_err()
+    let rerig_str = store.run_cmd(ap, reg, "models.prepare", r##"{"id":"again","source":"sample","settings":{"rig":{"type":"chain","segments":4,"replace":true,"testPose":true}}}"##)?
+    let .Some(rrep) = rig_test_report(rerig_str) else { assert false; return }
+    assert mo_json_u64(rrep, "joints", 0u64) == 4u64
+    let .Some(.List { items: rclips }) = rrep.get_view("clips") else { assert false; return }
+    assert rclips.len() == 1u64 && mo_json_str(rclips[0u64], "name", "") == "rig-check"
+}
+
+test "models.prepare auto humanoid, quadruped, zones, weightCopies, and unsupported_anatomy" {
+    let ap = ImportersAuthorPlugin.new()
+    let reg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(ap, mut reg)?
+    let store = RigTestStore.new()
+
+    // 1. Procedural upright humanoid figure -> `rig: "auto"` fits `"humanoid"` (17 bones)
+    let humanoid_geom = r##"{
+        "kind": "group",
+        "parts": [
+            {"kind": "capsule", "size": [0.36, 0.72, 0.24], "translation": [0, 1.15, 0], "segments": 12},
+            {"kind": "sphere", "size": [0.22, 0.26, 0.22], "translation": [0, 1.66, 0], "segments": 12},
+            {"kind": "capsule", "size": [0.14, 0.90, 0.14], "translation": [-0.12, 0.45, 0], "segments": 10},
+            {"kind": "capsule", "size": [0.14, 0.90, 0.14], "translation": [0.12, 0.45, 0], "segments": 10},
+            {"kind": "box", "size": [0.55, 0.11, 0.11], "translation": [-0.45, 1.42, 0]},
+            {"kind": "box", "size": [0.55, 0.11, 0.11], "translation": [0.45, 1.42, 0]}
+        ]
+    }"##
+    let h_str = store.run_cmd(
+        ap, reg, "models.prepare",
+        "{\"id\":\"hero\",\"geometry\":${humanoid_geom},\"settings\":{\"rig\":\"auto\"}}",
+    )?
+    let .Some(h_rep) = rig_test_report(h_str) else { assert false; return }
+    assert mo_json_u64(h_rep, "joints", 0u64) == 17u64
+    let .Some(h_rig) = h_rep.get_view("rigging") else { assert false; return }
+    assert mo_json_str(h_rig, "type", "") == "humanoid"
+
+    // 2. Procedural quadruped -> `rig: "auto"` fits `"quadruped"` (18 bones)
+    let quad_geom = r##"{
+        "kind": "group",
+        "parts": [
+            {"kind": "box", "size": [0.42, 0.36, 1.10], "translation": [0, 0.62, 0]},
+            {"kind": "sphere", "size": [0.24, 0.24, 0.30], "translation": [0, 0.88, 0.62], "segments": 10},
+            {"kind": "capsule", "size": [0.12, 0.56, 0.12], "translation": [-0.15, 0.28, 0.38], "segments": 8},
+            {"kind": "capsule", "size": [0.12, 0.56, 0.12], "translation": [0.15, 0.28, 0.38], "segments": 8},
+            {"kind": "capsule", "size": [0.12, 0.56, 0.12], "translation": [-0.15, 0.28, -0.38], "segments": 8},
+            {"kind": "capsule", "size": [0.12, 0.56, 0.12], "translation": [0.15, 0.28, -0.38], "segments": 8}
+        ]
+    }"##
+    let q_str = store.run_cmd(
+        ap, reg, "models.prepare",
+        "{\"id\":\"hound\",\"geometry\":${quad_geom},\"settings\":{\"rig\":\"auto\"}}",
+    )?
+    let .Some(q_rep) = rig_test_report(q_str) else { assert false; return }
+    assert mo_json_u64(q_rep, "joints", 0u64) == 18u64
+    let .Some(q_rig) = q_rep.get_view("rigging") else { assert false; return }
+    assert mo_json_str(q_rig, "type", "") == "quadruped"
+
+    // 3. Zones + weightCopies on multi-piece custom rig
+    let zoned_args = r##"{
+        "id": "zoned",
+        "geometry": {
+            "kind": "group",
+            "parts": [
+                {"kind": "box", "size": [0.4, 0.5, 0.4], "translation": [0, 0.25, 0]},
+                {"kind": "box", "size": [0.4, 0.5, 0.4], "translation": [0, 0.75, 0]}
+            ]
+        },
+        "settings": {
+            "rig": {
+                "type": "custom",
+                "testPose": false,
+                "joints": [
+                    {"name": "root", "position": [0, 0, 0]},
+                    {"name": "top", "parent": "root", "position": [0, 0.5, 0], "tip": [0, 1.0, 0]}
+                ],
+                "zones": [
+                    {"pieces": [0], "joints": ["root"]},
+                    {"pieces": [1], "joints": ["#1"]}
+                ],
+                "weightCopies": [
+                    {"piece": 0, "from": 0, "to": [1, 2]}
+                ]
+            }
+        }
+    }"##
+    let z_str = store.run_cmd(ap, reg, "models.prepare", zoned_args)?
+    let .Some(z_rep) = rig_test_report(z_str) else { assert false; return }
+    let .Some(z_rig) = z_rep.get_view("rigging") else { assert false; return }
+    let .Some(z_w) = z_rig.get_view("weights") else { assert false; return }
+    assert z_w.get_view("zones") is .Some(.List { .. })
+    assert z_w.get_view("weightCopies") is .Some(.Object { .. })
+
+    // 4. Plain box with `rig: "auto"` returns `unsupported_anatomy`
+    let bad_box = try store.run_cmd(ap, reg, "models.prepare", r##"{"id":"crate","geometry":{"kind":"box","size":[1,1,1]},"settings":{"rig":"auto"}}"##)
+    match bad_box {
+        .Ok(_) => assert false
+        .Err(pe_plugin.PluginError.Refused { code, .. }) => assert code == "unsupported_anatomy"
+        .Err(_) => assert false
+    }
+
+    // 5. Parent listed after child fails cleanly
+    let bad_order = try store.run_cmd(ap, reg, "models.prepare", r##"{"id":"bad","geometry":{"kind":"box","size":[1,1,1]},"settings":{"rig":{"type":"custom","joints":[{"name":"child","parent":"root","position":[0,1,0]},{"name":"root","position":[0,0,0]}]}}}"##)
+    assert bad_order.is_err()
+}
+
+test "rig generated shoulder keys retain the original scaled-axis rounding" {
+    let q = rig_quat_from_scaled_axis(pe_math.Vec3.unit_z().scale(0.46f32))
+    assert std.f32.to_bits(q.z) == 0x3e69_72f1u32
+    assert std.f32.to_bits(q.w) == 0x3f79_4233u32
+}
+
+test "models.mesh verifies exchange and cooked bytes before parsing" {
+    let ap = ImportersAuthorPlugin.new()
+    let reg = pe_plugin.CommandRegistry.new()
+    pe_plugin.AuthorPlugin.register_commands(ap, mut reg)?
+    for fmt in ["glb", "gltf", "model", "png"] {
+        let store = RigTestStore.new()
+        let record = "{\"format\":\"${fmt}\",\"digest\":\"wrong\",\"source\":\"legacy.${fmt}\"}"
+        store.put_record("assets/legacy.asset.json", .Some(record))
+        store.blob_digests.push("wrong")
+        store.blob_bytes.push([0u8, 1u8, 2u8])
+        match try store.run_cmd(ap, reg, "models.mesh", r#"{"id":"legacy"}"#) {
+            .Err(pe_plugin.PluginError.Refused { code, message, .. }) => {
+                assert code == "invalid_request"
+                if fmt == "png" { assert message.contains("select a model") }
+                else { assert message.contains("model digest mismatch") }
+            }
+            _ => assert false
+        }
+    }
+}

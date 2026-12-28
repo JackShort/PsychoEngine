@@ -1,0 +1,292 @@
+/// Samples the game's persistent material controls into the rows that the
+/// current picture binds. The table can pack equal values together and move
+/// them apart later, so a material's entry, not its row number, is its identity.
+namespace pe_render
+
+priv fn sampled_slots(rt: world.ArcadeRuntime, id: str, alpha: f32) -> world.ActorMaterialSlots {
+    let out = world.ActorMaterialSlots { slots: pe_codec.SortedMap.new<world.MaterialOverride>() }
+    let .Some(cur) = rt.actor_materials.get_view(id) else { return move out }
+    if alpha >= 1.0f32 { return cur.clone_slots() }
+    let .Some(old) = rt.previous_actor_materials.get_view(id) else { return cur.clone_slots() }
+    for i in 0u64..cur.slots.len() {
+        let slot = cur.slots.keys_view()[i]
+        let value = match old.slots.get_view(slot) {
+            .Some(before) => before.interpolate(cur.slots.val(i), alpha)
+            .None => cur.slots.val(i).clone_override()
+        }
+        let _ = out.slots.insert(slot.clone(), move value)
+    }
+    move out
+}
+
+/// A tint or transform can change without changing any material slot. Keep one
+/// allocation for this actor's overrides until their actual contents change.
+struct MaterialDress {
+    current: Vec<world.ActorMaterialSlots> = []
+    parameters_only: bool = false
+}
+
+priv fn only_parameters(o: world.MaterialOverride) -> bool {
+    o.tint is .None && o.emission is .None && o.emission_color is .None && o.opacity is .None
+        && o.roughness is .None && o.metallic is .None && o.wetness is .None && o.wetness_direct is .None
+        && o.layer_blend is .None && o.layer_blend_offset is .None && o.uv_offset is .None && o.uv_scale is .None
+        && o.render_target is .None && o.coat_weight is .None && o.coat_roughness is .None
+        && o.sheen_weight is .None && o.sheen_roughness is .None
+}
+
+/// A previous builtin override must be removed by the full paint path, even
+/// if its replacement consists exclusively of shader parameter values.
+priv fn parameter_edit(old: world.ActorMaterialSlots, next: world.ActorMaterialSlots) -> bool {
+    old.slots.len() == 1u64 && next.slots.len() == 1u64
+        && old.slots.keys_view()[0u64] == next.slots.keys_view()[0u64]
+        && only_parameters(old.slots.val(0u64)) && only_parameters(next.slots.val(0u64))
+}
+
+priv fn MaterialDress.sample(mut kept: MaterialDress, rt: world.ArcadeRuntime, id: str, alpha: f32) -> bool {
+    kept.parameters_only = false
+    let .Some(cur) = rt.actor_materials.get_view(id) else {
+        if kept.current.is_empty() { return false }
+        kept.current.clear()
+        return true
+    }
+    let steady = alpha >= 1.0f32 || match rt.previous_actor_materials.get_view(id) {
+        .Some(old) => old.slots == cur.slots
+        .None => true
+    }
+    if steady && !kept.current.is_empty() && kept.current[0u64].slots == cur.slots { return false }
+    let sampled = if steady { cur.clone_slots() } else { sampled_slots(rt, id, alpha) }
+    if !kept.current.is_empty() && kept.current[0u64].slots == sampled.slots { return false }
+    kept.parameters_only = !kept.current.is_empty() && parameter_edit(kept.current[0u64], sampled)
+    kept.current.clear()
+    kept.current.push(move sampled)
+    true
+}
+
+priv fn MaterialDress.values(kept: MaterialDress, empty: world.ActorMaterialSlots) -> view world.ActorMaterialSlots from { kept, empty } {
+    if kept.current.is_empty() { empty } else { kept.current[0u64] }
+}
+
+/// Resolve the wildcard first, then a piece's index, then its imported
+/// material name. Each may replace a subset of the previous values.
+priv fn piece_values(slots: world.ActorMaterialSlots, piece: u64, name: Option<str>) -> Option<pe_codec.SortedMap<world.MaterialValue>> {
+    if slots.slots.is_empty() { return .None }
+    let out = pe_codec.SortedMap.new<world.MaterialValue>()
+    let number = "${piece}"
+    for turn in 0u64..3u64 {
+        let slot = match turn {
+            0u64 => "*"
+            1u64 => number.clone()
+            _ => name.clone() ?? ""
+        }
+        let .Some(over) = slots.slots.get_view(slot) else { continue }
+        for j in 0u64..over.params.len() { let _ = out.insert(over.params.keys_view()[j].clone(), over.params.val(j).canonical()) }
+    }
+    if out.is_empty() { .None } else { .Some(move out) }
+}
+
+fn GameMaterialTable.paint_row(mut t: GameMaterialTable, entry: u32, own: Option<pe_codec.SortedMap<world.MaterialValue>>, layer: |str| -> u32) -> ProgramRow {
+    let custom = t.slot_at(entry, own, layer)
+    ProgramRow { entry, custom, params: t.slot_hash(custom[0u64], custom[1u64]) }
+}
+
+/// A table epoch tracks the masters. An actor lease tracks reuse of a dynamic
+/// slot independently. Neither forms part of the value sent to a shader.
+@derive(Copy)
+struct ProgramLease {
+    epoch: u64 = 0u64
+    stamp: u64 = 0u64
+    owner: Option<OwnRows> = .None
+}
+
+fn GameMaterialTable.lease_for(t: GameMaterialTable, row: ProgramRow) -> ProgramLease {
+    ProgramLease {
+        epoch: t.epoch, stamp: t.entries[row.entry.to_u64()].stamp, owner: t.own_rows(row.custom[1u64])
+    }
+}
+
+priv fn ProgramLease.current(p: ProgramLease, table: GameMaterialTable, entry: u32) -> bool {
+    entry.to_u64() < table.entries.len() && p.epoch == table.epoch
+        && p.stamp == table.entries[entry.to_u64()].stamp
+}
+
+/// Only the ordered actor pass can lease rows. A cached draw keeps its own
+/// live lease each frame unless a replacement is about to take its place.
+fn ShownActor.holds_material_rows(a: ShownActor, mut table: GameMaterialTable) -> bool {
+    for i in 0u64..a.parts.len() {
+        for j in 0u64..a.parts[i].from.len() {
+            let .Some(k) = a.parts[i].from[j].known else { continue }
+            let .Some(row) = k.program else { continue }
+            if row.entry == std.u32.MAX { continue }
+            if !k.lease.current(table, row.entry) { return false }
+            if k.lease.owner is .Some(owner) && !table.keeps(owner) { return false }
+        }
+    }
+    true
+}
+
+/// Preserve the rigid template and update both the drawn row and the paint
+/// from which a later slow path will rebuild it. Releasing the old lease is
+/// deliberate. It must not count as seen merely because this actor survived.
+fn ShownPart.refresh_parameters(
+    mut shown: ShownPart, mut part: ActorPart, model: ShownModel, slots: world.ActorMaterialSlots,
+    mut table: GameMaterialTable, layer: |str| -> u32,
+) -> bool {
+    if shown.gi || (part.casts && !part.shadow_only) || part.gi || part.moving.len() != 1u64 || part.paints.len() != 1u64
+        || shown.from.len() != 1u64 || model.model.pieces.len() != 1u64 || slots.slots.len() != 1u64 { return false }
+    let .Some(known) = shown.from[0u64].known else { return false }
+    let .Some(before) = known.program else { return false }
+    if !known.lease.current(table, before.entry) || part.moving[0u64].made.custom_masked || part.moving[0u64].made.bulges
+        || part.paints[0u64] != part.moving[0u64].paint || before.custom != part.paints[0u64].custom { return false }
+    let key = slots.slots.keys_view()[0u64]
+    let name = model.model.pieces[0u64].material_name
+    if key != "*" && key != "0" && !(name is .Some(label) && label == key) { return false }
+    let row = table.paint_row(before.entry, piece_values(slots, 0u64, name), layer)
+    if before.custom[0u64] != row.custom[0u64] || before.custom[2u64] != row.custom[2u64]
+        || before.custom[3u64] != row.custom[3u64] { return false }
+    let next = known
+    next.program = .Some(row)
+    next.lease = table.lease_for(row)
+    shown.from[0u64].known = .Some(next)
+    part.paints[0u64].custom = row.custom
+    part.paints[0u64].params = row.params
+    part.stamped = false
+    part.moving[0u64].paint = part.paints[0u64]
+    part.moving[0u64].made.row.custom[1u64] = row.custom[1u64]
+    true
+}
+
+priv fn ShownPart.move_rows(
+    mut p: ShownPart, model: ShownModel, slots: world.ActorMaterialSlots,
+    mut table: GameMaterialTable, layer: |str| -> u32,
+) -> bool {
+    let changed = false
+    for i in 0u64..p.from.len() {
+        let .Some(known) = p.from[i].known else { continue }
+        let .Some(before) = known.program else { continue }
+        if before.entry == std.u32.MAX { continue }
+        let values = piece_values(slots, i, model.model.pieces[i].material_name)
+        let row = table.paint_row(before.entry, values, layer)
+        let next = known
+        next.program = .Some(row)
+        next.lease = table.lease_for(row)
+        p.from[i].known = .Some(next)
+        if row.custom != before.custom || row.params != before.params { changed = true }
+    }
+    changed
+}
+
+priv fn actor_material_frames(
+    mut l: LivingModels, mut lists: InstanceLists, mut wear: Vec<SceneMaterials>,
+    book: MaterialBook, rt: world.ArcadeRuntime, alpha: f32,
+) {
+    let layer = |id: str| match book.surface(id) { .Some(s) => s.slot, .None => world.NO_SURFACE_LAYER }
+    let named = !rt.named_materials.is_empty() || !rt.previous_named_materials.is_empty()
+    let actors = !rt.actor_materials.is_empty()
+    if !named && !actors && !l.materials_moving { return }
+    l.materials_moving = named || actors
+    let moved = false
+    if !wear.is_empty() {
+        let before = wear[0u64].table.epoch
+        let moves = MaterialMoves {
+            current: world.copy_named_materials(rt.named_materials)
+            previous: world.copy_named_materials(rt.previous_named_materials)
+            alpha
+        }
+        wear[0u64].table.begin_frame(moves, [], layer)
+        moved = before != wear[0u64].table.epoch
+    }
+    let empty = world.ActorMaterialSlots { slots: pe_codec.SortedMap.new<world.MaterialOverride>() }
+    while l.material_overlays.len() < l.shown.len() { l.material_overlays.push(MaterialDress {}) }
+    for i in 0u64..l.shown.len() {
+        let g = i / ACTORS_PER_GROUP
+        let a = i % ACTORS_PER_GROUP
+        let repaint = l.material_overlays[i].sample(rt, l.shown[i].id, alpha)
+        let slots: view world.ActorMaterialSlots = l.material_overlays[i].values(empty)
+        if !moved && !repaint {
+            if wear.is_empty() || slots.slots.is_empty() || l.shown[i].holds_material_rows(mut wear[0u64].table) { continue }
+        }
+        if !moved && repaint && l.material_overlays[i].parameters_only && !wear.is_empty() && l.shown[i].parts.len() == 1u64 {
+            let model = lists.groups[g].actors[a].parts[0u64].model.to_u64()
+            if l.shown[i].parts[0u64].refresh_parameters(
+                mut lists.groups[g].actors[a].parts[0u64], l.models[model], slots, mut wear[0u64].table, layer
+            ) { continue }
+        }
+        let over = WornSlots {}
+        for j in 0u64..slots.slots.len() {
+            over.put(slots.slots.keys_view()[j], SlotWear.of(slots.slots.val(j), |name: str| book.screen(name)))
+        }
+        for j in 0u64..l.shown[i].parts.len() {
+            let model = lists.groups[g].actors[a].parts[j].model.to_u64()
+            let changed = if wear.is_empty() { false } else {
+                l.shown[i].parts[j].move_rows(l.models[model], slots, mut wear[0u64].table, layer)
+            }
+            if !changed && !repaint { continue }
+            let paints = l.shown[i].parts[j].painted(l.models[model], over, book, mut l.slabs)
+            let old = lists.repaint(i, j, move paints)
+            l.slabs.leave(old)
+            l.light.touch(i.to_u32())
+        }
+    }
+}
+
+pub fn Painter.sample_materials(mut t: Painter, rt: world.ArcadeRuntime, alpha: f32) {
+    if t.extras.screen.programs is .Some(_) { t.extras.screen.moves.sample(rt, alpha) }
+    if t.scene.is_empty() || t.scene[0u64].living.is_empty() || t.scene[0u64].books.is_empty() { return }
+    t.scene[0u64].sample_materials(rt, alpha)
+}
+
+priv fn SceneModels.sample_materials(mut m: SceneModels, rt: world.ArcadeRuntime, alpha: f32) {
+    actor_material_frames(mut m.living[0u64], mut m.lists, mut m.wear, m.books[0u64], rt, alpha)
+}
+
+test "material dress retains shared overrides while actors move and restores removed slots (ER-147)" {
+    let rt = world.ArcadeRuntime.empty()
+    let dress = MaterialDress {}
+    assert !dress.sample(rt, "actor", 0.0f32)
+    let patch = |opacity: f32| -> world.ActorMaterialSlots {
+        let slots = pe_codec.SortedMap.new<world.MaterialOverride>()
+        let entry = world.MaterialOverride.default()
+        entry.opacity = .Some(opacity)
+        let _ = slots.insert("*", move entry)
+        world.ActorMaterialSlots { slots: move slots }
+    }
+    let _ = rt.actor_materials.insert("actor", patch(0.8f32))
+    assert dress.sample(rt, "actor", 1.0f32)
+    assert !dress.sample(rt, "actor", 0.9f32)
+    let _ = rt.previous_actor_materials.insert("actor", patch(0.2f32))
+    assert dress.sample(rt, "actor", 0.5f32)
+    assert dress.current[0u64].slots.val(0u64).opacity == .Some(0.5f32)
+    assert !dress.sample(rt, "actor", 0.5f32)
+    assert dress.sample(rt, "actor", 1.0f32)
+    let _ = rt.actor_materials.insert("actor", patch(0.8f32))
+    assert !dress.sample(rt, "actor", 1.0f32)
+    rt.actor_materials = pe_codec.SortedMap.new<world.ActorMaterialSlots>()
+    assert dress.sample(rt, "actor", 1.0f32)
+    assert dress.current.is_empty()
+    assert !dress.sample(rt, "actor", 1.0f32)
+}
+
+test "ER-151 a shader parameter update never retains a previous builtin override" {
+    let rt = world.ArcadeRuntime.empty()
+    let worn = MaterialDress {}
+    let patch = |slot: str, age: f32, stretch: bool| -> world.ActorMaterialSlots {
+        let slots = pe_codec.SortedMap.new<world.MaterialOverride>()
+        let edit = world.MaterialOverride.default()
+        let _ = edit.params.insert("age", .Scalar(age))
+        if stretch { edit.uv_scale = .Some([2.0f32, 2.0f32]) }
+        let _ = slots.insert(slot.clone(), move edit)
+        world.ActorMaterialSlots { slots: move slots }
+    }
+    let _ = rt.actor_materials.insert("actor", patch("ink", 1.0f32, false))
+    assert worn.sample(rt, "actor", 1.0f32) && !worn.parameters_only
+    let _ = rt.actor_materials.insert("actor", patch("ink", 2.0f32, false))
+    assert worn.sample(rt, "actor", 1.0f32) && worn.parameters_only
+    let _ = rt.actor_materials.insert("actor", patch("paper", 2.0f32, false))
+    assert worn.sample(rt, "actor", 1.0f32) && !worn.parameters_only
+    let _ = rt.actor_materials.insert("actor", patch("paper", 3.0f32, true))
+    assert worn.sample(rt, "actor", 1.0f32) && !worn.parameters_only
+    let _ = rt.actor_materials.insert("actor", patch("paper", 4.0f32, false))
+    assert worn.sample(rt, "actor", 1.0f32) && !worn.parameters_only
+    let _ = rt.actor_materials.insert("actor", patch("paper", 5.0f32, false))
+    assert worn.sample(rt, "actor", 1.0f32) && worn.parameters_only
+}

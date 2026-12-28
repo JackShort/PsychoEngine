@@ -10,6 +10,21 @@ The default attachment is read-only. A host created with `controls:true` also ac
 
 Set `profile` on `runtime.open` to `auto`, `mobile`, `compact`, `standard`, `high` or `ultra` to select a starting renderer profile independently of viewport dimensions. The host sets preferences in an isolated browser context. With no override the game chooses. Confirm `renderer.profile` on the actual frame. Live config/input updates carry separate build and revision fields on the frame stamp.
 
+## Optional threaded browser player
+
+Source builds can overlap gameplay and geometry decoding with rendering on machines that support shared WebAssembly memory. WebGPU stays on the player worker. The ordinary player is the default. Launch the browser from a secure context (localhost works) with cross-origin isolation. `runtime.open` supplies the isolation headers. If you host a sealed export yourself, send `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`. Check any embeds and cross-origin assets for compatibility.
+
+Use the pinned Venom compiler from `scripts/get-venom.sh`, Python 3, Node.js, Clang and `wasm-ld`. The standard player has no host imports. The threaded player imports one shared WebAssembly memory. The loader reserves a separate stack for each worker. Idle draw workers can help the simulation update pose clocks and particle trails. GPU submission stays on the player worker.
+
+- Run `PE_WEB_THREADS=1 scripts/wasm.sh web` to build the stock player into `target/client-threaded`.
+- For custom games run `PE_WEB_THREADS=1 pe build --custom "$PROJECT" --target web --compile --release --output "$OUT"`. Set `PE_WEB_CLIENT` to the absolute `build.threadedClient` directory in the result.
+- Pass `PE_WEB_THREADS=1` and any client override to the engine process that plans and seals the game. Serve the local export with `PE_WEB_THREADS=1 pe serve "$EXPORTED_DIR"`.
+- To target browsers without isolation, unset both variables before building a separate ordinary export. Each seal contains one player pair.
+
+After the stock threaded build, run `scripts/with-env node tests/e2e/threaded-player.mjs` to compare worker results with serial simulation. On a WebGPU browser, run `scripts/with-env node tests/e2e/threaded-webgpu.mjs` to exercise drawing and simulation together. Both tests accept an optional player directory for a custom build.
+
+Periodic large-scene telemetry samples up to 32 lights and 32 particle sources. See `omittedLights` and `effects.simulation.modeled.omittedSources` for the counts excluded from a sample. In large page sets the periodic geometry report marks `summary: true`. Ask for a fresh display or renderer inspection to get the full lists.
+
 ## Follow an instance
 
 Open the browser once if no instance exists. Use a unique request key for each call that needs one. Retrying the same command with the original arguments and key returns the existing receipt.

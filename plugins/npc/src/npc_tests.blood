@@ -850,6 +850,26 @@ test "SimPlugin: dormancy, optional navigation order, NavProvider feet probes an
 // 8. AuthorPlugin: 4 Commands, 4 @component Schemas & Grant Enforcement
 // ============================================================================
 
+priv fn run_npc_author_host(
+    author: NpcAuthorPlugin,
+    creg: pe_plugin.CommandRegistry,
+    mut ctx: pe_plugin.AuthorCtx,
+    cmd: str,
+    args: str,
+) -> Result<str, pe_plugin.PluginError> {
+    for _ in 0u32..16u32 {
+        let r = try pe_plugin.dispatch_author_command(author, creg, mut ctx, cmd, args)
+        if r is .Err(.Waiting) {
+            if ctx.take_open() is .Some(ask) {
+                ctx.answer(move ask, .Nothing)
+                continue
+            }
+        }
+        return r
+    }
+    .Err(.Waiting)
+}
+
 test "AuthorPlugin: all 4 npc.* commands, 4 @component schemas and Grant checks" {
     let author = NpcAuthorPlugin {}
     let creg = pe_plugin.CommandRegistry.new()
@@ -865,30 +885,30 @@ test "AuthorPlugin: all 4 npc.* commands, 4 @component schemas and Grant checks"
     // Read-only context cannot run npc.policy.set (Stage grant required)
     let ro_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "rev1")
     let set_ex = npc_example_json("npc.policy.set")
-    assert (try pe_plugin.dispatch_author_command(author, creg, mut ro_ctx, "npc.policy.set", set_ex)).is_err()
+    assert run_npc_author_host(author, creg, mut ro_ctx, "npc.policy.set", set_ex).is_err()
 
     // Full-grant context runs set -> inspect -> preview (missing_facts) -> remove -> spots!
     let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev1")
-    let r_set = pe_plugin.dispatch_author_command(author, creg, mut ctx, "npc.policy.set", set_ex) catch { _ => { assert false; return } }
+    let .Ok(r_set) = run_npc_author_host(author, creg, mut ctx, "npc.policy.set", set_ex) else { assert false; return }
     assert r_set.contains("\"policies\":1") && r_set.contains("\"entry\":\"patrol\"")
 
-    let r_insp = pe_plugin.dispatch_author_command(author, creg, mut ctx, "npc.policy.inspect", "{\"id\":\"sentry\"}") catch { _ => { assert false; return } }
+    let .Ok(r_insp) = run_npc_author_host(author, creg, mut ctx, "npc.policy.inspect", "{\"id\":\"sentry\"}") else { assert false; return }
     assert r_insp.contains("\"verdict\":\"ok\"") && r_insp.contains("\"transitions\":3")
 
-    let r_prev = pe_plugin.dispatch_author_command(
+    let .Ok(r_prev) = run_npc_author_host(
         author, creg, mut ctx, "npc.policy.inspect",
         "{\"value\":{\"entry\":\"idle\",\"modes\":{\"idle\":{},\"flee\":{}},\"transitions\":[{\"from\":\"idle\",\"to\":\"flee\",\"when\":[{\"fact\":\"panic\"}]}]}}",
-    ) catch { _ => { assert false; return } }
+    ) else { assert false; return }
     assert r_prev.contains("\"verdict\":\"missing_facts\"") && r_prev.contains("\"panic\"")
 
-    let r_rm = pe_plugin.dispatch_author_command(author, creg, mut ctx, "npc.policy.remove", "{\"id\":\"sentry\"}") catch { _ => { assert false; return } }
+    let .Ok(r_rm) = run_npc_author_host(author, creg, mut ctx, "npc.policy.remove", "{\"id\":\"sentry\"}") else { assert false; return }
     assert r_rm.contains("\"policies\":0")
-    assert (try pe_plugin.dispatch_author_command(author, creg, mut ctx, "npc.policy.remove", "{\"id\":\"sentry\"}")).is_err()
+    assert run_npc_author_host(author, creg, mut ctx, "npc.policy.remove", "{\"id\":\"sentry\"}").is_err()
 
     // Live npc.spots without Execute grant is denied
     let live_q = "{\"run\":\"r1\",\"query\":{\"type\":\"spots\",\"origin\":[0,0,0],\"from\":{\"kind\":\"navRing\",\"minRadius\":2,\"maxRadius\":4,\"rings\":1,\"spokes\":4,\"snapToNav\":false}}}"
-    assert (try pe_plugin.dispatch_author_command(author, creg, mut ro_ctx, "npc.spots", live_q)).is_err()
-    let r_sp = pe_plugin.dispatch_author_command(author, creg, mut ctx, "npc.spots", live_q) catch { _ => { assert false; return } }
+    assert run_npc_author_host(author, creg, mut ro_ctx, "npc.spots", live_q).is_err()
+    let .Ok(r_sp) = run_npc_author_host(author, creg, mut ctx, "npc.spots", live_q) else { assert false; return }
     assert r_sp.contains("\"source\":\"live\"") && r_sp.contains("\"evaluated\":4")
 }
 

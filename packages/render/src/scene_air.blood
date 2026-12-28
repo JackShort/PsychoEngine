@@ -16,6 +16,8 @@ pub struct PictureAir {
     pub clouds: Option<PlanetClouds> = .None
     /// The sky that the project brings, in place of the one that is worked out
     pub own: Option<OwnSky> = .None
+    /// True for an authored image, including the time before its bytes arrive.
+    pub panorama: bool = false
     /// Its picture, for `Painter.hang_sky`. Without one it has the one colour of `own`.
     pub sky: art.SkyPackage = art.SkyPackage {}
     /// `pe_atmosphere.ambient_gain` of the weather
@@ -24,6 +26,8 @@ pub struct PictureAir {
     /// What play left on the ground, whom it sticks to, and the time in ticks that it fades by
     pub marks: Vec<GameDecal> = Vec.new<GameDecal>()
     pub bearers: Vec<DecalBearer> = Vec.new<DecalBearer>()
+    pub decal_links: Vec<DecalLink> = Vec.new<DecalLink>()
+    pub decal_missing: pe_codec.SortedMap<bool> = pe_codec.SortedMap.new<bool>()
     pub tick: f32 = 0.0f32
     pub bends: Vec<BendSample> = Vec.new<BendSample>()
 }
@@ -33,7 +37,10 @@ pub struct PictureAir {
 pub fn PictureAir.of(e: world.Environment) -> PictureAir {
     let w = e.weather()
     let air = PictureAir { weather: FogWeather { snow: w.snow, lightning: w.lightning, wetness: w.wetness, snow_cover: w.snow_cover }, ambient_gain: 1.0f32 - 0.18f32 * w.rain - 0.11f32 * w.snow }
-    if e.sky is .Some(s) { air.own = .Some(OwnSky { tint: art.linear(art.to_rgb(s.tint)), brightness: s.brightness, ambient: s.ambient, yaw: s.yaw }) }
+    if e.sky is .Some(s) {
+        air.panorama = s.asset is .Some(_)
+        air.own = .Some(OwnSky { tint: art.linear(art.to_rgb(s.tint)), brightness: s.brightness, ambient: s.ambient, yaw: s.yaw })
+    }
     if e.atmosphere is .Some(a) {
         for i in 0u64..a.volumes.len() {
             let v = a.volumes[i]
@@ -77,6 +84,7 @@ struct SkyClouds {
 }
 
 struct SceneAir {
+    visibility: pe_gpu_abi.ShaderModule
     pyramid_programs: PyramidPrograms
     pyramid: DepthPyramid
     programs: FogPrograms
@@ -110,7 +118,7 @@ fn SceneAir.new(
     let groups = grid.bind(mut k, programs, inputs, pyramid.coarse)?
     let compact = tier.is_compact()
     SceneAir {
-        pyramid_programs, pyramid: move pyramid, programs, grid: move grid, groups: move groups, inputs, haze: HazeShadow.new(compact)
+        visibility, pyramid_programs, pyramid: move pyramid, programs, grid: move grid, groups: move groups, inputs, haze: HazeShadow.new(compact)
         store: CloudStore.new(compact), clouds: [], own: [], decals: GroundDecals.new(compact), bends: FoliageBends.new(), clear, blank, size, depth
     }
 }
@@ -148,11 +156,11 @@ fn SceneAir.hang(mut a: SceneAir, mut k: Keeper, file: art.SkyPackage, compact: 
 /// counts the pictures, and `links` says where the relief of each texture lies. What the clouds need
 /// before the picture goes into `e`.
 fn SceneAir.enter(
-    mut a: SceneAir, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, mut f: FrameBlock, p: Picture, cells: pe_gpu_abi.Buffer, links: [[u32; 2]], smooth: pe_gpu_abi.Sampler, count: u32, fresh: bool,
+    mut a: SceneAir, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, mut f: FrameBlock, p: Picture, q: ShadingQuality, scene: [SceneModels], cells: pe_gpu_abi.Buffer, links: [[u32; 2]], smooth: pe_gpu_abi.Sampler, count: u32, fresh: bool,
 ) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
     let air = p.air
     if air.own is .Some(own) {
-        if a.own.is_empty() { a.own.push(SkyPicture.new(mut k, false, p.tier.is_compact())?) }
+        if a.own.is_empty() { a.own.push(SkyPicture.new(mut k, air.panorama, p.tier.is_compact())?) }
         // The finer picture of a sky comes some rows at a time.
         let _ = a.own[0u64].add_rows(mut k)?
         f.show_sky(a.own[0u64], own, air.ambient_gain)
@@ -173,7 +181,15 @@ fn SceneAir.enter(
     if !shown { let _ = a.store.rest() }
     a.bends.load_still(mut f, air.bends, fresh)
     let focus = [p.lens.target.x, p.lens.target.z]
-    if a.decals.update(true, true, focus, air.decals, air.marks, air.bearers, air.tick) { a.decals.write(mut k, cells)? }
+    if q.has(SHADE_DECAL_MAPS) {
+        for i in 0u64..air.decal_missing.len() {
+            if air.decal_missing.key_at(i) is .Some(id) && !a.decals.missing.contains(id) {
+                let _ = a.decals.missing.insert(id.to_owned(), true)
+            }
+        }
+    }
+    let bearers = air.project_bearers(scene)
+    if a.decals.update(q.has(SHADE_DECALS), q.has(SHADE_DECAL_MAPS), focus, air.decals, air.marks, bearers, air.tick) { a.decals.write(mut k, cells)? }
     if a.decals.link(links) { a.decals.write_links(mut k, cells)? }
     a.decals.enter(mut f)
 }
@@ -197,6 +213,25 @@ fn SceneAir.follow(mut a: SceneAir, mut k: Keeper, o: Outlook) fails { KeepError
     a.inputs.clouds = o.shade
     a.groups.let_go(mut k)
     a.groups = a.grid.bind(mut k, a.programs, a.inputs, a.pyramid.coarse)?
+}
+
+/// Recreates screen-sized depth pyramid, fog groups, and active cloud view targets for a new drawn size.
+fn SceneAir.resize(mut a: SceneAir, mut k: Keeper, size: [u32; 2], depth: pe_gpu_abi.ImageView, smooth: pe_gpu_abi.Sampler) fails { KeepError, pe_gpu_abi.AbiError } {
+    let next_pyramid = DepthPyramid.new(mut k, a.pyramid_programs, size[0u64], size[1u64], depth)?
+    let next_groups = a.grid.bind(mut k, a.programs, a.inputs, next_pyramid.coarse)?
+    let old_pyramid = std.mem.replace(mut a.pyramid, move next_pyramid)
+    old_pyramid.leave(mut k)
+    a.groups.let_go(mut k)
+    a.groups = move next_groups
+    a.size = size
+    a.depth = depth
+    if !a.clouds.is_empty() {
+        let next_view = CloudView.new(mut k, size[0u64], size[1u64])?
+        let of = CloudInputs { frame: a.inputs.frame, clear: a.clear, tile: a.inputs.tile }
+        next_view.bind(mut k, a.clouds[0u64].programs, a.store, of, depth, smooth)?
+        let old_view = std.mem.replace(mut a.clouds[0u64].view, move next_view)
+        old_view.leave(mut k)
+    }
 }
 
 /// The shadow and the sky of the clouds, before anything reads them.
@@ -244,4 +279,54 @@ pub fn Painter.refine_sky(mut t: Painter, mut k: Keeper) -> Result<bool, str> {
     if t.air.own.is_empty() { return .Ok(false) }
     let _ = t.air.own[0u64].add_rows(mut k) catch { e => return .Err("the finer sky cannot be shown: ${e}") }
     .Ok(t.air.own[0u64].coming.image is .Some(_))
+}
+
+/// Uploads a bounded number of rows from the page. Painter.look_out observes a new background only
+/// after the final row is resident. Diffuse light and reflections continue using the base image.
+pub fn Painter.background_rows(mut t: Painter, mut k: Keeper, chunk: [u8], size: u64, offset: u32, limit: u32) -> Result<u32, str> {
+    if t.air.own.is_empty() { return .Err("background detail requires a resident Standard panorama") }
+    t.air.own[0u64].background_rows(mut k, chunk, size, offset, limit)
+}
+
+pub fn Painter.write_sky_report(t: Painter, p: Picture, mut w: std.json.Writer) {
+    let ready = t.sky_picture_ready()
+    let filtered = t.sky_picture_filtered()
+    let constant = p.air.own is .Some(_)
+    let width = p.sky.table_size[0u64].to_u64()
+    let bytes = width * p.sky.table_size[1u64].to_u64() * 8u64
+    let staged = 0u32
+    let active = false
+    if !t.air.own.is_empty() {
+        let s: view SkyPicture = t.air.own[0u64]
+        width = s.width.to_u64()
+        staged = s.coming.next
+        active = s.detail is .Some(_)
+        bytes = 2u64 * width * width
+        let side = width / 2u64
+        while side >= 32u64 {
+            bytes += 2u64 * side * side
+            side /= 2u64
+        }
+    }
+    let extra = if active || staged > 0u32 { art.BACKDROP_HEIGHT * art.BACKDROP_ROW } else { 0u64 }
+    let cloud = t.air.store.sky_size()
+    let cloud_bytes = if t.air.store.sky is .Some(_) { cloud[0u64].to_u64() * cloud[1u64].to_u64() * 8u64 } else { 0u64 }
+    w.key("sky"); w.begin_object()
+    w.field_bool("ready", !constant || ready)
+    w.field_bool("pictureReady", ready)
+    w.field_bool("filtered", filtered)
+    w.field_u64("width", width)
+    w.field_bool("resident", ready)
+    w.field_u64("bytes", bytes + extra)
+    w.field_u64("cloudSkyBytes", cloud_bytes)
+    w.field_str("mode", if filtered { "ggx" } else if ready { "box" } else if constant { "constant" } else { "procedural" })
+    w.field_u64("diffuseBands", if filtered || t.air.store.seen_sky() is .Some(_) { 3u64 } else { 0u64 })
+    w.key("background"); w.begin_object()
+    w.field_u64("width", if active { art.BACKDROP_WIDTH } else { width })
+    w.field_bool("detail", active)
+    w.field_u64("uploadRows", staged.to_u64())
+    w.field_u64("detailBytes", extra)
+    w.field_u64("packetBytes", if staged > 0u32 { art.BACKDROP_DECODED } else { 0u64 })
+    w.end_object()
+    w.end_object()
 }

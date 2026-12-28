@@ -1,0 +1,231 @@
+/// Resolve material names before merging adjoining solids. Physical
+/// material overrides and reinforcement operations apply in recipe order.
+namespace pe_destruction
+
+fn wr_infer(name: str) -> Option<str> {
+    for pair in [
+        ["glass","glass"],["window","glass"],["pane","glass"],["glaz","glass"],
+        ["wood","wood"],["timber","wood"],["plank","wood"],["lumber","wood"],
+        ["brick","brick"],["metal","metal"],["steel","metal"],["iron","metal"],
+        ["alumin","metal"],["stone","stone"],["marble","stone"],["granite","stone"],
+        ["ceramic","ceramic"],["porcelain","ceramic"],["tile","ceramic"],["ice","ice"],
+        ["crystal","crystal"],["concrete","concrete"],["cement","concrete"]
+    ] {
+        if name.contains(pair[0]) { return .Some(pair[1].clone()) }
+    }
+    .None
+}
+
+fn wr_piece_material(recipe: WRecipe, name: str, index: u64) -> str {
+    if jget_str(recipe.materials,name) is .Some(m) { return m.clone() }
+    if jget_str(recipe.materials,"$index") is .Some(m) { return m.clone() }
+    let lower = std.text.ascii_lower_str(name)
+    if recipe.materials is .Object { keys, .. } {
+        let chosen = ""
+        for i in 0u64..keys.len() {
+            if lower.contains(std.text.ascii_lower_str(keys[i]))
+                && (chosen.is_empty() || (pe_codec.cmp_str_bytes(keys[i],chosen) is .Less)) {
+                chosen = keys[i].clone()
+            }
+        }
+        if !chosen.is_empty() {
+            if jget_str(recipe.materials,chosen) is .Some(m) { return m.clone() }
+        }
+    }
+    if recipe.auto_materials && !lower.is_empty() {
+        if wr_infer(lower) is .Some(m) { return m.clone() }
+    }
+    recipe.material.clone()
+}
+
+fn wr_intern_material(mut palette: Vec<str>, name: str) -> u32 {
+    for i in 0u64..palette.len() { if palette[i] == name { return i.to_u32() } }
+    let id = palette.len().to_u32()
+    palette.push(name.clone())
+    id
+}
+
+fn wr_resolve(data: art.ModelFile, recipe: WRecipe) -> (Vec<str>,Vec<u32>) {
+    let palette = Vec.new<str>()
+    palette.push(recipe.material.clone())
+    let ids = Vec.new<u32>()
+    for i in 0u64..data.model.pieces.len() {
+        let name = match data.model.pieces[i].material_name { .Some(n) => n.clone(), .None => "" }
+        let choice = wr_piece_material(recipe,name,i)
+        ids.push(wr_intern_material(mut palette,choice))
+    }
+    (move palette,move ids)
+}
+
+struct WTraits {
+    material: Vec<u32>
+    colors: Vec<[f32;3]>
+    clusters: Vec<[u32;4]>
+    levels: u32
+    counts: Vec<u32>
+    strength: Vec<f32>
+}
+
+fn WPart.center(p: WPart) -> pe_math.Vec3 { p.lo.add(p.hi).scale(0.5f32) }
+
+fn wr_paint(tris: [WTriangle], parts: WParts, ids: [u32]) -> WTraits {
+    let n = parts.parts.len()
+    let material = Vec.filled<u32>(n,0u32)
+    let areas = Map.new<u64,f32>()
+    let dominant = Vec.filled<f32>(n,0.0f32)
+    let colors = Vec.filled<[f32;3]>(n,[0.0f32;3])
+    let weight = Vec.filled<f32>(n,0.0f32)
+    for j in 0u64..tris.len() {
+        let i = parts.owners[j].to_u64()
+        if i >= n { continue }
+        let t = tris[j].corners
+        let area = t[1].p.sub(t[0].p).cross(t[2].p.sub(t[0].p)).length()*0.5f32+1.0e-9f32
+        let m = if tris[j].piece.to_u64() < ids.len() { ids[tris[j].piece.to_u64()] } else { 0u32 }
+        let key = wr_group(i.to_u32(),m)
+        let total = (areas.get_cloned(key) ?? 0.0f32)+area
+        areas.insert(key,total)
+        if total > dominant[i] || (total == dominant[i] && m < material[i]) {
+            dominant[i] = total
+            material[i] = m
+        }
+        for k in 0u64..3u64 {
+            let srgb = (t[0].paint[k]+t[1].paint[k]+t[2].paint[k])/3.0f32
+            colors[i][k] += srgb*srgb*area
+        }
+        weight[i] += area
+    }
+    for i in 0u64..n {
+        if weight[i] > 0.0f32 {
+            for k in 0u64..3u64 { colors[i][k] = std.f32.clamp(colors[i][k]/weight[i],0.0f32,1.0f32) }
+        }
+    }
+    WTraits {
+        material: move material, colors: move colors,
+        clusters: Vec.filled<[u32;4]>(n,[0u32;4]), levels: 0u32, counts: [],
+        strength: Vec.filled<f32>(parts.joins.len(),1.0f32)
+    }
+}
+
+fn wr_cluster(mut traits: WTraits, parts: WParts, pitch: f32, r: WRecipe) {
+    let n = parts.parts.len()
+    if r.levels == 0u32 || n == 0u64 { return }
+    let origin = parts.parts[0].lo
+    let adj = Vec.with_capacity<Vec<u64>>(n)
+    for part in parts.parts { origin = origin.min(part.lo); adj.push([]) }
+    for link in parts.joins {
+        adj[link.a.to_u64()].push(link.b.to_u64())
+        adj[link.b.to_u64()].push(link.a.to_u64())
+    }
+    traits.levels = r.levels
+    let scale = r.cluster_scale
+    let squared = scale*scale
+    let powers = [scale,squared,scale*squared,squared*squared]
+    for level in 0u64..r.levels.to_u64() {
+        let step = pe_math.Vec3.splat(std.f32.max(0.1f32,pitch*powers[level]))
+        let buckets = Vec.with_capacity<WGridKey>(n)
+        for p in parts.parts {
+            let h = p.center().sub(origin).div(step)
+            buckets.push(WGridKey {
+                x: std.f32.floor(h.x).to_i32(), y: if p.lies { -2147483648i32 } else { std.f32.floor(h.y).to_i32() },
+                z: std.f32.floor(h.z).to_i32()
+            })
+        }
+        let assigned = Vec.filled<u32>(n,WR_NONE)
+        let next = 0u32
+        let queue = Vec.new<u64>()
+        for start in 0u64..n {
+            if assigned[start] != WR_NONE { continue }
+            let key = buckets[start]
+            let previous = if level > 0u64 { traits.clusters[start][level-1u64] } else { 0u32 }
+            let id = next
+            next += 1u32
+            assigned[start] = id
+            queue.clear()
+            queue.push(start)
+            let cursor = 0u64
+            while cursor < queue.len() {
+                let u = queue[cursor]
+                cursor += 1u64
+                for v in adj[u] {
+                    if assigned[v] != WR_NONE { continue }
+                    let linked = level > 0u64 && traits.clusters[v][level-1u64] == previous
+                    if buckets[v] == key || linked {
+                        assigned[v] = id
+                        queue.push(v)
+                    }
+                }
+            }
+        }
+        // All members of an existing child cluster have one parent,
+        // including clusters straddling a new spatial boundary.
+        if level > 0u64 {
+            let parent = Vec.filled<u32>(n,WR_NONE)
+            for i in 0u64..n {
+                let child = traits.clusters[i][level-1u64].to_u64()
+                if assigned[i] < parent[child] { parent[child] = assigned[i] }
+            }
+            let remap = Vec.filled<u32>(n,WR_NONE)
+            next = 0u32
+            for i in 0u64..n {
+                let child = traits.clusters[i][level-1u64].to_u64()
+                let raw = parent[child].to_u64()
+                if remap[raw] == WR_NONE { remap[raw] = next; next += 1u32 }
+                assigned[i] = remap[raw]
+            }
+        }
+        for i in 0u64..n { traits.clusters[i][level] = assigned[i] }
+        traits.counts.push(next)
+    }
+}
+
+fn WTraits.join_level(traits: WTraits, edge: WJoin) -> u32 {
+    let a = traits.clusters[edge.a.to_u64()]
+    let b = traits.clusters[edge.b.to_u64()]
+    let level = traits.levels.to_u64()
+    while level > 0u64 {
+        if a[level-1u64] != b[level-1u64] { return level.to_u32() }
+        level -= 1u64
+    }
+    0u32
+}
+
+fn WModifier.matches(m: WModifier, p: WPart, name: str) -> bool {
+    if m.area is .Some(a) { if !a.contains(p.center()) { return false } }
+    if m.op == "material" { return true }
+    if m.material is .Some(wanted) { return std.text.ascii_lower_str(wanted) == std.text.ascii_lower_str(name) }
+    true
+}
+
+fn wr_modify(mut traits: WTraits, mut parts: WParts, mut palette: Vec<str>, ops: [WModifier]) {
+    for m in ops {
+        let material = 0u32
+        if m.op == "material" {
+            if m.material is .Some(name) { material = wr_intern_material(mut palette,name) }
+        }
+        if m.op == "cluster" && traits.levels <= m.level { traits.levels = m.level+1u32 }
+        let matches = Vec.with_capacity<bool>(parts.parts.len())
+        for i in 0u64..parts.parts.len() {
+            let matched = m.matches(parts.parts[i],palette[traits.material[i].to_u64()])
+            matches.push(matched)
+            if !matched { continue }
+            if m.op == "anchor" { parts.parts[i].foot = m.anchored }
+            if m.op == "unbreakable" { parts.parts[i].lies = true; parts.parts[i].foot = true }
+            if m.op == "material" { traits.material[i] = material }
+            if m.op == "cluster" { traits.clusters[i][m.level.to_u64()] = m.id }
+        }
+        if m.op != "joinStrength" && m.op != "weakPlane" { continue }
+        let n = wr_normalize(m.plane.normal,pe_math.Vec3.unit_y())
+        for j in 0u64..parts.joins.len() {
+            let link = parts.joins[j]
+            let a = link.a.to_u64()
+            let b = link.b.to_u64()
+            let applies = matches[a] || matches[b]
+            if m.op == "weakPlane" {
+                let da = parts.parts[a].center().sub(m.plane.point).dot(n)
+                let db = parts.parts[b].center().sub(m.plane.point).dot(n)
+                applies = da*db <= 0.0f32 || std.f32.abs((da+db)*0.5f32) <= m.thickness*0.5f32
+            }
+            if applies { traits.strength[j] = std.f32.clamp(traits.strength[j]*m.multiplier,0.05f32,100.0f32) }
+        }
+    }
+}

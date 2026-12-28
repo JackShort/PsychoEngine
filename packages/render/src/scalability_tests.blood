@@ -1,0 +1,112 @@
+/// Scalability and shading quality tests (`crates/render/src/{scalability,quality}.rs`, ER-129, ER-131).
+namespace pe_render
+
+priv fn parse_json_val(text: str) -> std.json.Value needs { std.test.Asserts } {
+    let .Ok(v) = try std.json.Value.parse(text) else {
+        assert false
+        return std.json.Value.Null
+    }
+    v
+}
+
+test "extended_light_grid_is_independent_of_scene_detail" {
+    let g = GraphicsSettings.default()
+    assert g.apply_patch(parse_json_val("{\"extendedLightGrid\":true}")) is .Ok(_)
+    let .Some(stored) = g.to_stored() else { assert false; return }
+    assert GraphicsSettings.from_stored(stored) == g
+    let model = parse_json_val(g.model_json())
+    assert (model.get_view("extendedLightGrid") ?? std.json.Value.Null).as_str() == .Some("on")
+    let compiled_gfx = compile_graphics_settings(.Compact, g)
+    assert compiled_gfx.cluster_error_scale == 1.0f32
+    let .Some(shading_raw) = g.compile_shading_json() else { assert false; return }
+    let .Ok(req) = ShadingOverrides.from_json(parse_json_val(shading_raw)) else { assert false; return }
+    let q_on = ShadingQuality.new(true, false, req, 720.0f32)
+    assert q_on.extended_light_grid
+    let rep_on = parse_json_val(q_on.report_json())
+    let .Some(elg_on) = rep_on.get_view("extendedLightGrid") else { assert false; return }
+    assert (elg_on.get_view("enabled") ?? std.json.Value.Null).as_bool() == .Some(true)
+    assert (elg_on.get_view("appliesTo") ?? std.json.Value.Null).as_str() == .Some("compact local lights across three levels with height slices")
+    assert !ShadingQuality.new(false, false, req, 720.0f32).extended_light_grid
+    req.light_clusters = .Some(false)
+    let q_off = ShadingQuality.new(true, false, req, 720.0f32)
+    assert !q_off.extended_light_grid
+    assert g.apply_patch(parse_json_val("{\"extendedLightGrid\":\"auto\"}")) is .Ok(_)
+    assert g.is_auto()
+    assert GraphicsSettings.options_json().contains("\"extendedLightGrid\":[\"auto\",\"off\",\"on\"]")
+}
+
+test "distant_caster_lod_is_opt_in_and_live_only" {
+    let g = GraphicsSettings.default()
+    let active = |gs: GraphicsSettings, film: bool| -> bool {
+        let raw = gs.compile_shading_json() ?? "{}"
+        let v = parse_json_val(raw)
+        let .Ok(req) = ShadingOverrides.from_json(v) else { assert false; return false }
+        ShadingQuality.new(true, film, req, 720.0f32).distant_caster_lod
+    }
+    assert !active(g, false)
+    assert g.apply_patch(parse_json_val("{\"distantCasterLod\":true}")) is .Ok(_)
+    let model = parse_json_val(g.model_json())
+    assert (model.get_view("distantCasterLod") ?? std.json.Value.Null).as_str() == .Some("on")
+    let .Some(stored) = g.to_stored() else { assert false; return }
+    assert GraphicsSettings.from_stored(stored) == g
+    assert active(g, false)
+    assert !active(g, true)
+    // Verify shading report publishes distantCasterLod status and appliesTo string.
+    let .Ok(req_on) = ShadingOverrides.from_json(parse_json_val(g.compile_shading_json() ?? "{}")) else { assert false; return }
+    let rep_live = parse_json_val(ShadingQuality.new(true, false, req_on, 720.0f32).report_json())
+    let .Some(dcl_live) = rep_live.get_view("distantCasterLod") else { assert false; return }
+    assert (dcl_live.get_view("enabled") ?? std.json.Value.Null).as_bool() == .Some(true)
+    assert (dcl_live.get_view("appliesTo") ?? std.json.Value.Null).as_str() == .Some("opaque conventional geometry on distant sun layers during play")
+    let rep_film = parse_json_val(ShadingQuality.new(true, true, req_on, 720.0f32).report_json())
+    let .Some(dcl_film) = rep_film.get_view("distantCasterLod") else { assert false; return }
+    assert (dcl_film.get_view("enabled") ?? std.json.Value.Null).as_bool() == .Some(false)
+    // Low shadows disables distant cascades, so distantCasterLod stays inactive even when requested.
+    assert g.apply_patch(parse_json_val("{\"shadows\":\"low\"}")) is .Ok(_)
+    assert !active(g, false)
+    assert g.apply_patch(parse_json_val("{\"shadows\":\"auto\",\"distantCasterLod\":\"off\"}")) is .Ok(_)
+    assert !active(g, false)
+    assert g.apply_patch(parse_json_val("{\"distantCasterLod\":\"auto\"}")) is .Ok(_)
+    assert g.is_auto()
+    assert GraphicsSettings.options_json().contains("\"distantCasterLod\":[\"auto\",\"off\",\"on\"]")
+}
+
+test "graphics presets preserve automatic relief and resolve explicit groups before individual switches" {
+    let g = GraphicsSettings.default()
+    assert g.cluster_scale() is .None
+    assert g.compile_shading_json() is .None
+    let relief = parse_json_val(r##"{"meshTracing":false,"sunDetail":false,"softShadows":false,"ambientOcclusion":false}"##)
+    let .Some(base) = g.compile_shading_with_relief(.Some(relief.clone())) else { assert false; return }
+    assert parse_json_val(base).encode() == relief.encode()
+    assert g.apply_patch(parse_json_val(r##"{"shadows":"high","ambientOcclusion":"low","postProcess":"low","bloom":"on","geometry":"medium"}"##)) is .Ok(_)
+    assert g.cluster_scale() == .Some(1.75f32)
+    let .Some(text) = g.compile_shading_with_relief(.Some(relief)) else { assert false; return }
+    let .Ok(over) = ShadingOverrides.from_json(parse_json_val(text)) else { assert false; return }
+    assert over.mesh_tracing == .Some(false)
+    assert over.sun_detail == .Some(true) && over.soft_shadows == .Some(true)
+    assert over.ambient_occlusion == .Some(true) && over.ambient_occlusion_low == .Some(true)
+    let q = ShadingQuality.new(false, false, over, 720.0f32)
+    assert q.occlusion_taps() == 12u32 && q.bloom && !q.motion_blur && !q.depth_of_field
+    assert !q.has(SHADE_MESH_TRACING) && !q.has(SHADE_TSR_RCAS)
+    assert ShadingOverrides.from_json(parse_json_val(r##"{"unknownFlag":true}"##)) is .Err(_)
+}
+
+test "surface detail, glossy reflections and geometry scales follow player settings" {
+    let g = GraphicsSettings.default()
+    for level in ["low", "medium", "high"] {
+        let patch = "{\"surfaceDetail\":\"${level}\",\"geometry\":\"${level}\",\"reflections\":\"${level}\"}"
+        assert g.apply_patch(parse_json_val(patch)) is .Ok(_)
+        let .Some(raw) = g.compile_shading_json() else { assert false; return }
+        let .Ok(r) = ShadingOverrides.from_json(parse_json_val(raw)) else { assert false; return }
+        let high = level == "high"
+        let detailed = level != "low"
+        assert r.parallax == .Some(high) && r.strands == .Some(high) && r.wrinkles == .Some(high)
+        assert r.decals == .Some(detailed) && r.decal_maps == .Some(detailed)
+        assert r.subsurface == .Some(detailed) && r.layer_blend == .Some(detailed) && r.anisotropy == .Some(detailed)
+        assert r.refraction == .Some(detailed) && r.mesh_tracing == .Some(high)
+        if high { assert r.glossy_pass == .Some(true) } else { assert r.glossy_pass is .None }
+        let result = compile_graphics_settings(.Standard, g)
+        let scale = if high { 1.0f32 } else if detailed { 1.75f32 } else { 3.0f32 }
+        assert result.cluster_error_scale == scale
+        assert result.shading_mask == ShadingQuality.new(false, false, r, 720.0f32).features
+    }
+}

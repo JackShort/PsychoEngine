@@ -385,14 +385,21 @@ pub fn build_substep_rows(
     let ji = state.joint_index
     let first = rows.len()
 
+    let plane: Option<Plane> = match a.plane { .Some(p) => .Some(p), .None => b.plane }
     let u = a.q.mul_vec3(vec3_d(joint.anchor_a).sub(a.com))
     let v = b.q.mul_vec3(vec3_d(joint.anchor_b).sub(b.com))
     let delta = a.com_pos().add(u).sub(b.com_pos().add(v))
+    if plane is .Some(pl) {
+        u = pl.project(u)
+        v = pl.project(v)
+        delta = pl.project(delta)
+    }
     let xyz: [pe_math.DVec3; 3] = [pe_math.DVec3.unit_x(), pe_math.DVec3.unit_y(), pe_math.DVec3.unit_z()]
 
     match joint.kind {
         .Ball => {
             for k in 0u64..3u64 {
+                if plane is .Some(pl) && std.f64.abs(pl.normal().dot(xyz[k])) > 0.5 { continue }
                 rows.push(JointRow.rigid(pair, ji, JointAxis.linear(a, b, u, v, xyz[k]), -delta.dot(xyz[k]), softness))
             }
         }
@@ -412,6 +419,7 @@ pub fn build_substep_rows(
                         rows.push(JointRow.rigid(pair, ji, JointAxis.linear(a, b, u, v, n), distance.to_f64() - d, softness))
                     } else {
                         for k in 0u64..3u64 {
+                            if plane is .Some(pl) && std.f64.abs(pl.normal().dot(xyz[k])) > 0.5 { continue }
                             rows.push(JointRow.rigid(pair, ji, JointAxis.linear(a, b, u, v, xyz[k]), -delta.dot(xyz[k]), softness))
                         }
                     }
@@ -425,16 +433,19 @@ pub fn build_substep_rows(
                 rows.push(JointRow.limit(pair, ji, JointAxis.linear(a, b, u, v, n), length.to_f64() - d, -1.0, softness))
             } else {
                 for k in 0u64..3u64 {
+                    if plane is .Some(pl) && std.f64.abs(pl.normal().dot(xyz[k])) > 0.5 { continue }
                     rows.push(JointRow.rigid(pair, ji, JointAxis.linear(a, b, u, v, xyz[k]), -delta.dot(xyz[k]), softness))
                 }
             }
         }
         .Fixed { rotation } => {
             for k in 0u64..3u64 {
+                if plane is .Some(pl) && std.f64.abs(pl.normal().dot(xyz[k])) > 0.5 { continue }
                 rows.push(JointRow.rigid(pair, ji, JointAxis.linear(a, b, u, v, xyz[k]), -delta.dot(xyz[k]), softness))
             }
             let target = rotation_delta(a.q.mul_quat(quat_d(rotation)), b.q)
             for k in 0u64..3u64 {
+                if plane is .Some(pl) && std.f64.abs(pl.normal().dot(xyz[k])) < 0.5 { continue }
                 rows.push(JointRow.rigid(pair, ji, JointAxis.angular(a, b, xyz[k]), target.dot(xyz[k]), softness))
             }
         }
@@ -444,6 +455,7 @@ pub fn build_substep_rows(
             let has_turned = limits is .Some(_) || spring is .Some(_)
             let turned = if has_turned { JointFrames.new(a.q, b.q, axis_a, axis_b).hinge() } else { 0.0 }
             for k in 0u64..3u64 {
+                if plane is .Some(pl) && std.f64.abs(pl.normal().dot(xyz[k])) > 0.5 { continue }
                 rows.push(JointRow.rigid(pair, ji, JointAxis.linear(a, b, u, v, xyz[k]), -delta.dot(xyz[k]), softness))
             }
             if max_torque > 0.0f32 {
@@ -458,18 +470,23 @@ pub fn build_substep_rows(
             if limits is .Some(lim) {
                 push_limit_rows(pair, ji, JointAxis.angular(a, b, aa), turned, lim, true, softness, mut rows)
             }
-            let t = any_orthonormal_vector(aa)
-            let cross = aa.cross(ab)
-            let ang = angle_cos_sin(aa.dot(ab), cross.length())
-            let dir = match dvec3_try_normalize(cross) { .Some(c) => c, .None => t }
-            let target = dir.scale(ang)
-            let n0 = t
-            let n1 = aa.cross(t)
-            rows.push(JointRow.rigid(pair, ji, JointAxis.angular(a, b, n0), target.dot(n0), softness))
-            rows.push(JointRow.rigid(pair, ji, JointAxis.angular(a, b, n1), target.dot(n1), softness))
+            if plane is .None {
+                let t = any_orthonormal_vector(aa)
+                let cross = aa.cross(ab)
+                let ang = angle_cos_sin(aa.dot(ab), cross.length())
+                let dir = match dvec3_try_normalize(cross) { .Some(c) => c, .None => t }
+                let target = dir.scale(ang)
+                let n0 = t
+                let n1 = aa.cross(t)
+                rows.push(JointRow.rigid(pair, ji, JointAxis.angular(a, b, n0), target.dot(n0), softness))
+                rows.push(JointRow.rigid(pair, ji, JointAxis.angular(a, b, n1), target.dot(n1), softness))
+            }
         }
         .Slider { axis_b, rotation, limits, motor_speed, max_force, spring } => {
             let axis = b.q.mul_vec3(vec3_d(axis_b)).normalize()
+            if plane is .Some(pl) {
+                axis = match dvec3_try_normalize(pl.project(axis)) { .Some(v) => v, .None => pe_math.DVec3.unit_x() }
+            }
             let vb = v.add(delta)
             let travel = delta.dot(axis)
             if max_force > 0.0f32 {
@@ -483,12 +500,19 @@ pub fn build_substep_rows(
             if limits is .Some(lim) {
                 push_limit_rows(pair, ji, JointAxis.linear(a, b, u, vb, axis), travel, lim, false, softness, mut rows)
             }
-            let t = any_orthonormal_vector(axis)
+            let t = match plane {
+                .Some(pl) => match dvec3_try_normalize(pl.normal().cross(axis)) { .Some(v) => v, .None => pe_math.DVec3.unit_x() }
+                .None => any_orthonormal_vector(axis)
+            }
             let n1 = axis.cross(t)
-            rows.push(JointRow.rigid(pair, ji, JointAxis.linear(a, b, u, vb, t), -delta.dot(t), softness))
-            rows.push(JointRow.rigid(pair, ji, JointAxis.linear(a, b, u, vb, n1), -delta.dot(n1), softness))
+            let perps: [pe_math.DVec3; 2] = [t, n1]
+            for pk in 0u64..2u64 {
+                if plane is .Some(pl) && std.f64.abs(pl.normal().dot(perps[pk])) > 0.5 { continue }
+                rows.push(JointRow.rigid(pair, ji, JointAxis.linear(a, b, u, vb, perps[pk]), -delta.dot(perps[pk]), softness))
+            }
             let target = rotation_delta(a.q.mul_quat(quat_d(rotation)), b.q)
             for k in 0u64..3u64 {
+                if plane is .Some(pl) && std.f64.abs(pl.normal().dot(xyz[k])) < 0.5 { continue }
                 rows.push(JointRow.rigid(pair, ji, JointAxis.angular(a, b, xyz[k]), target.dot(xyz[k]), softness))
             }
         }

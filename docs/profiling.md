@@ -36,7 +36,7 @@ In the browser, level and scene changes that need new surface pipelines still cr
 
 ## Long frames in the desktop player
 
-`inspect` in a [scripted run](native-player.md) reports under `metrics.frameTime` where the main thread spent each frame. The player keeps the last 1,024 frames and always records. That costs well under a microsecond a frame and is separate from automatic resolution and pacing, which never read it.
+`inspect` in a [scripted run](native-player.md) reports under `metrics.frameTime` where the main thread spent each frame. The player always records and keeps the last 1,024 frames by default. A desktop script can set `{"traceFrames":4096}` before a run and write one trace afterward. In a CPU Frame event, `args.tick` gives the game tick at draw time and can repeat. A frame without presentation has null tick and ID. That costs well under a microsecond a frame and is separate from automatic resolution and pacing, which never read it.
 
 A frame starts with the redraw callback that draws it and ends where the callback that draws the next one starts. `metrics.frameMs` measures the same interval, but only in active play and over 180 frames. The frame being drawn during the inspection is not included yet. Hiding the window ends the record, so hidden time is not a long frame.
 

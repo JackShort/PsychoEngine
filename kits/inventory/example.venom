@@ -1,35 +1,164 @@
-// Pure-Venom `inventory` example (`kits/inventory/example.venom`, `caps: []`, `@deterministic`).
-// A pack (`hero`), `chest`, and `merchant` within reach, rearranged by UI events with save slots.
+// Pure-Venom `inventory` kit example (`kits/inventory/example.venom`, `caps: []`, `@deterministic`).
+// A pack, a chest and a merchant rearranged by UI events, with save slots.
+
+@derive(std.Json)
+pub struct State {
+    pub inventory: inventory_rules.InventoryState = inventory_rules.InventoryState {}
+    pub saves: saves_slots.Store = saves_slots.Store {}
+    pub last: str = ""
+}
+
+@derive(std.Json)
+priv struct UiEvent {
+    pub r#type: str = ""
+    pub kind: str = ""
+    pub holder: str = ""
+    pub from: str = ""
+    pub to: str = ""
+    pub item: str = ""
+    pub slot: str = ""
+    pub count: u64 = 1u64
+    pub partial: bool = false
+    pub label: Option<str> = .None
+    pub document: Option<saves_slots.Document> = .None
+    pub r#as: Option<str> = .None
+    pub overwrite: bool = false
+}
+
+@derive(std.Json)
+priv struct UiOut {
+    pub pack: Option<inventory_rules.HolderView> = .None
+    pub saves: saves_slots.StoreView = saves_slots.StoreView {}
+}
 
 @deterministic
-pub fn step(state: str, input: str) -> Result<str, str> {
-    let cs = std.json.Cursor.new(state)
-    let ci = std.json.Cursor.new(input)
+pub fn catalog() -> inventory_rules.Book {
+    let items = std.Map.new<str, inventory_rules.ItemDef>()
+    let _ = items.insert("coin", inventory_rules.ItemDef { stack: 99u64, weight: 0u64, tags: [] })
+    let _ = items.insert("herb", inventory_rules.ItemDef { stack: 10u64, weight: 1u64, tags: ["reagent"] })
+    let _ = items.insert("sword", inventory_rules.ItemDef { stack: 1u64, weight: 8u64, tags: ["weapon"] })
+    let _ = items.insert("lantern", inventory_rules.ItemDef { stack: 1u64, weight: 2u64, tags: ["light", "tool"] })
+    let _ = items.insert("letter", inventory_rules.ItemDef { stack: 1u64, weight: 0u64, tags: ["paper"] })
+    let _ = items.insert("anvil", inventory_rules.ItemDef { stack: 1u64, weight: 40u64, tags: [] })
 
-    let herbs = cs.u64_or("herbs", 0u64) catch { _ => 0u64 }
-    let saved_herbs = cs.u64_or("savedHerbs", 0u64) catch { _ => 0u64 }
-    let last = cs.str_or("last", "") catch { _ => "" }
-    let ev_type = ci.str_or("type", "") catch { _ => "" }
-    let ev_kind = ci.str_or("kind", "") catch { _ => "" }
+    let holders = std.Map.new<str, inventory_rules.HolderDef>()
 
-    if ev_type == "forage" {
-        herbs += 2u64
-        last = "ok"
-    } else if ev_type == "inventory" {
-        if ev_kind == "transfer" || ev_kind == "equip" || ev_kind == "unequip" {
-            last = "ok"
-        } else {
-            last = "command"
-        }
-    } else if ev_type == "saves" {
-        if ev_kind == "write" {
-            saved_herbs = herbs
-            last = "ok"
-        } else if ev_kind == "load" {
-            herbs = saved_herbs
-            last = "ok"
+    let hero_eq = std.Map.new<str, Vec<str>>()
+    let _ = hero_eq.insert("hand", ["weapon", "tool"])
+    let _ = hero_eq.insert("belt", ["light"])
+    let hero_start = std.Map.new<str, u64>()
+    let _ = hero_start.insert("coin", 12u64)
+    let _ = hero_start.insert("lantern", 1u64)
+    let _ = holders.insert("hero", inventory_rules.HolderDef {
+        slots: 5u64
+        weight: 30u64
+        equip: move hero_eq
+        start: move hero_start
+        worn: std.Map.new<str, str>()
+    })
+
+    let chest_start = std.Map.new<str, u64>()
+    let _ = chest_start.insert("sword", 1u64)
+    let _ = chest_start.insert("herb", 14u64)
+    let _ = chest_start.insert("anvil", 1u64)
+    let _ = holders.insert("chest", inventory_rules.HolderDef {
+        slots: 4u64
+        weight: 0u64
+        equip: std.Map.new<str, Vec<str>>()
+        start: move chest_start
+        worn: std.Map.new<str, str>()
+    })
+
+    let merch_eq = std.Map.new<str, Vec<str>>()
+    let _ = merch_eq.insert("hand", [])
+    let merch_start = std.Map.new<str, u64>()
+    let _ = merch_start.insert("coin", 40u64)
+    let _ = merch_start.insert("herb", 20u64)
+    let _ = merch_start.insert("letter", 1u64)
+    let merch_worn = std.Map.new<str, str>()
+    let _ = merch_worn.insert("hand", "sword")
+    let _ = holders.insert("merchant", inventory_rules.HolderDef {
+        slots: 8u64
+        weight: 0u64
+        equip: move merch_eq
+        start: move merch_start
+        worn: move merch_worn
+    })
+
+    inventory_rules.Book { version: inventory_rules.VERSION, items: move items, holders: move holders }
+}
+
+@deterministic
+pub fn start() -> State {
+    let book = catalog()
+    let inv = match inventory_rules.initial(book) {
+        .Ok(st) => move st
+        .Err(_) => inventory_rules.InventoryState {}
+    }
+    State { inventory: move inv, saves: saves_slots.initial_default(), last: "" }
+}
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let book = catalog()
+    let reach: Vec<str> = ["hero", "chest", "merchant"]
+    for e in f.ui_events<UiEvent>() {
+        if e.r#type == "inventory" {
+            let cmd = inventory_rules.Command {
+                kind: e.kind.clone()
+                holder: e.holder.clone()
+                from: e.from.clone()
+                to: e.to.clone()
+                item: e.item.clone()
+                slot: e.slot.clone()
+                count: e.count
+                partial: e.partial
+            }
+            let reply = inventory_rules.request(book, mut s.inventory, cmd, reach)
+            inventory_rules.publish(mut f, reply.events)
+            s.last = if reply.ok { "ok" } else { reply.reason }
+        } else if e.r#type == "forage" {
+            let reply = inventory_rules.add(book, mut s.inventory, "hero", "herb", 2u64, true)
+            inventory_rules.publish(mut f, reply.events)
+            s.last = if reply.ok { "ok" } else { reply.reason }
+        } else if e.r#type == "saves" {
+            let sections = std.Map.new<str, saves_slots.Section>()
+            let _ = sections.insert("inventory", inventory_rules.save(s.inventory))
+            let contracts = std.Map.new<str, saves_slots.SectionContract>()
+            let _ = contracts.insert("inventory", inventory_rules.contract())
+            let scmd = saves_slots.Command {
+                kind: e.kind.clone()
+                slot: e.slot.clone()
+                label: e.label.clone()
+                document: e.document.clone()
+                r#as: e.r#as.clone()
+                overwrite: e.overwrite
+            }
+            let ctx = saves_slots.CommandContext {
+                tick: f.tick.to_u64()
+                sections: move sections
+                contract: .Some(move contracts)
+            }
+            let reply = saves_slots.command(mut s.saves, scmd, ctx)
+            if reply.ok && e.kind == "load" {
+                let sec = (try reply.sections.get("inventory")).ok() ?? saves_slots.Section {}
+                let back = inventory_rules.restore(book, sec)
+                if back.ok {
+                    if back.state is .Some(restored) { s.inventory = move restored }
+                    saves_slots.publish(mut f, reply.events)
+                    inventory_rules.publish(mut f, back.events)
+                    s.last = "ok"
+                } else {
+                    inventory_rules.publish(mut f, back.events)
+                    s.last = back.reason
+                }
+            } else {
+                saves_slots.publish(mut f, reply.events)
+                s.last = if reply.ok { "ok" } else { reply.reason }
+            }
         }
     }
-
-    .Ok("{\"reach\":[\"hero\",\"chest\",\"merchant\"],\"state\":{\"herbs\":${herbs},\"savedHerbs\":${saved_herbs},\"last\":\"${last}\"},\"ui\":{\"pack\":{\"holder\":\"hero\",\"herbs\":${herbs}},\"last\":\"${last}\"}}")
+    f.ui(UiOut {
+        pack: inventory_rules.view(book, s.inventory, "hero")
+        saves: saves_slots.view(s.saves)
+    })
 }

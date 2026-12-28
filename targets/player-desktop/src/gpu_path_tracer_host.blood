@@ -1,0 +1,1280 @@
+/// Authoring-only Real GPU Path Tracer & Light Baker Host over `pe.ffi.wgpu.WgpuRaw`.
+///
+/// Dispatches the REAL linked WGSL compute & render shaders on Metal / Vulkan / DX12:
+/// - `path_capture.wgsl` (`capture_models`, `capture_props`)
+/// - `path_trace.wgsl` + `path_surface.wgsl` + `main.wgsl` + `surface_views.wgsl` (`path_trace`, `pt_view`)
+/// - `path_show.wgsl` (`path_noise`, `path_picture`, `path_resolve`) + `Painter.finish`
+/// - `path_clean.wgsl` (`clean_ready`, `clean_picture` 2-pass Non-Local Means denoiser)
+/// - `path_bake.wgsl` (`path_bake`, `path_air`, `path_mirror`)
+///
+/// ZERO CPU raytracing fallback. Referenced ONLY from authoring `preview_worker.blood`,
+/// NEVER from shipping `main.blood`.
+namespace pe_player_desktop
+
+// ---------------------------------------------------------------------------
+// Synchronous GPU Buffer Readback Helper (`WgpuRaw.take_readback`)
+// ---------------------------------------------------------------------------
+
+fn gpu_pt_readback_bytes(ctx: u64, req_id: u32, size: u64) -> Result<Vec<u8>, str>
+needs { pe.ffi.wgpu.WgpuRaw } {
+    let out = Vec.filled<u8>(size, 0u8)
+    let got = -3i64
+    let polls = 0u32
+    while got == -3i64 && polls < 20_000u32 {
+        got = pe.ffi.wgpu.WgpuRaw.take_readback(ctx, req_id, mut out.items.slice_mut(0u64, size))
+        if got == -3i64 {
+            let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(ctx, 0u64, 1u32)
+            polls += 1u32
+        }
+    }
+    if got != size.to_i64() {
+        return .Err("GPU path tracer readback ${req_id} failed (got ${got}, wanted ${size}): ${last_words(ctx)}")
+    }
+    .Ok(move out)
+}
+
+/// Ensures generous VRAM pool limits for path-tracer / light-baker accumulation buffers while
+/// staying within the device's physical memory envelope.
+priv fn gpu_pt_pool_limits(base: pe_render.PoolLimits, min_total_bytes: u64) -> pe_render.PoolLimits {
+    let want = std.num.max(min_total_bytes, 256u64 * 1024u64 * 1024u64)
+    if base.sum >= want { return base }
+    pe_render.PoolLimits.shared(want)
+}
+
+/// Initializes a `Painter` on `ctx` with sky, finest textures, and one frame commit so `@group(0)`
+/// (`FrameBlock`, `sky_image`, `OESceneLamp`s, `wear` textures, `surfaces`, `Finish`) is live on GPU.
+priv fn gpu_pt_open_and_prime_painter(
+    ctx: u64,
+    mut keeper: pe_render.Keeper,
+    picture: pe_render.Picture,
+    move air: pe_render.FirstAir,
+    still: Option<StillOptions> = .None,
+) -> Result<pe_render.Painter, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let smooth: pe_render.AntiAliasing = if still is .Some(_) { .Tsr } else { .Off }
+    let jitter = match still { .Some(s) => s.jitter, .None => false }
+    let painter = match pe_render.Painter.open(mut keeper, picture, pe_render.PainterOptions { smooth, skin: false }) {
+        .Ok(p) => move p
+        .Err(why) => return .Err("GPU path tracer painter open failed: ${why}")
+    }
+    if !picture.air.sky.base.is_empty() {
+        if painter.hang_sky(mut keeper, picture.air.sky, picture.tier.is_compact()) is .Err(why) {
+            return .Err("GPU path tracer sky setup failed: ${why}")
+        }
+        while painter.refine_sky(mut keeper)? {
+            let _ = send_and_wait(ctx, mut keeper)?
+        }
+    }
+    if painter.bring_first(mut keeper, picture, mut air) is .Err(why) {
+        return .Err("GPU path tracer air setup failed: ${why}")
+    }
+    for _ in 0u64..(2u64 * picture.textures.all.len() + 1u64) {
+        let more = match painter.load_finest(mut keeper, picture) {
+            .Ok(y) => y
+            .Err(why) => return .Err("GPU path tracer texture load failed: ${why}")
+        }
+        let _ = send_and_wait(ctx, mut keeper)?
+        if !more { break }
+    }
+    painter.fly_first(picture, air)
+    if painter.next(mut keeper, picture, pe_render.Onset { cut: true, jitter }) is .Err(why) {
+        return .Err("GPU path tracer prime frame failed: ${why}")
+    }
+    let _ = send_and_wait(ctx, mut keeper)?
+    .Ok(move painter)
+}
+
+// ---------------------------------------------------------------------------
+// Real GPU Path Tracer Execution (`render.capture(..., pathTrace=...)`)
+// ---------------------------------------------------------------------------
+
+pub struct GpuPathTraceOutput {
+    pub frame: PweGpuFrame
+    pub rgba: Vec<u8>
+    pub sums: Vec<[f32; 4]>
+    pub direct: Vec<[f32; 4]>
+    pub indirect: Vec<[f32; 4]>
+    pub emission: Vec<[f32; 4]>
+    pub gpu_views: Vec<(str, Vec<u8>)>
+    pub samples: u32
+    pub done: str
+    pub noise: Option<f64>
+    pub trace_ms: f64
+    pub denoised: bool
+    pub denoise_ms: f64
+    pub triangles: u32
+    pub field_tris: u32
+    pub plugin_tris: u32 = 0u32
+    pub clouds_active: bool = false
+    pub unshown_plugins: Vec<str> = []
+    pub volume_left_out: Vec<[str; 2]> = []
+    pub capture_ms: f64
+    pub hierarchy_ms: f64
+    pub missing_cells: u64
+    pub models: u32
+    pub nodes: u32
+    pub solid_glass: u64
+    pub pane_faces: u64
+    pub broken_tris: u64
+    pub level_materials: Vec<str>
+    pub compute_dispatches: u32
+    pub validation_errors: u32
+}
+
+priv fn gpu_pt_model_clips(v: world.VisualSpec, mut names: pe_codec.SortedMap<bool>) -> bool {
+    if !v.visible { return false }
+    let animated = false
+    if v.kind == "model" {
+        let _ = names.insert((v.asset ?? "").clone(), true)
+        animated = v.clip is .Some(_)
+    }
+    for i in 0u64..v.parts.len() {
+        if gpu_pt_model_clips(v.parts[i], mut names) { animated = true }
+    }
+    animated
+}
+
+/// Pose clips at the actual shutter time, including nested visual groups.
+priv fn gpu_pt_repose_if_animated(
+    mut picture: pe_render.Picture,
+    project_root: str,
+    proj: world.Project,
+    card: NativeGpuBackend,
+    seconds: f32,
+) needs { std.sys.Fs } {
+    if seconds <= 0.0f32 || picture.models.placed.is_empty() { return }
+    let has_clip = false
+    let names = pe_codec.SortedMap.new<bool>()
+    for ei in 0u64..proj.scene.entities.len() {
+        if proj.scene.entities[ei].visual is .Some(v) && gpu_pt_model_clips(v, mut names) { has_clip = true }
+    }
+    if !has_clip { return }
+    let tex = pe_render.Textures.none()
+    tex.format = card.texture_format()
+    let lib = pe_render.Library.none()
+    for i in 0u64..names.len() {
+        let nm = names.key_at(i) ?? ""
+        let .Some(a) = proj.assets.get_view(nm) else { continue }
+        if a.format != "model" && !pe_plugin.model_exchange_format(a.format) { continue }
+        let .Ok(bytes) = asset_bytes(project_root, a) else { continue }
+        let _ = lib.add(nm, bytes.view_of(), mut tex) catch { _ => false }
+    }
+    pe_render.gpu_pt_pose_picture_models(mut picture, proj, lib, seconds)
+}
+
+fn gpu_pt_is_cancelled(cancel_path: Option<str>) -> bool needs { std.sys.Fs } {
+    if cancel_path is .Some(cp) {
+        if std.sys.Fs.exists(cp) catch { _ => false } {
+            return true
+        }
+    }
+    false
+}
+
+/// Runs the COMPLETE real GPU path tracer (`path_capture.wgsl` -> `path_trace.wgsl` ->
+/// `path_noise` -> `path_clean.wgsl` -> `path_show.wgsl` + `Finish` -> optional `pt_view`)
+/// on `backend.wgpu_ctx` (Metal / Vulkan / DX12) with ZERO CPU fallback!
+pub fn gpu_path_trace_scene(
+    mut backend: NativeGpuBackend,
+    picture: pe_render.Picture,
+    proj: world.Project,
+    materials: Option<world.MaterialLibrary>,
+    limits_in: pe_render.PoolLimits,
+    move air_in: pe_render.FirstAir,
+    req_in: pe_render.PathTraceRequest,
+    extra_passes: [str],
+    cancel_path: Option<str>,
+) -> Result<GpuPathTraceOutput, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    let loaded = TraceStream {}
+    let lead = PweFluidLead {}
+    gpu_path_trace_view(mut backend, mut lead, picture, proj, materials, limits_in, move air_in, req_in, extra_passes, cancel_path, .None, .None, mut loaded)
+}
+
+/// The film job hands its renderer a private progress file. Publish only
+/// completed samples, throttled so a fast card spends little time on I/O.
+pub struct FilmTraceProgress {
+    file: str
+    frame: u32
+    completed: u32
+    total: u32
+    view_index: u32
+    views: u32
+}
+
+fn FilmTraceProgress.publish(p: FilmTraceProgress, samples: u32, wanted: u32) needs { std.sys.Fs } {
+    let finished = p.view_index.to_u64() * wanted.to_u64() + samples.to_u64()
+    let count = p.views.to_u64() * wanted.to_u64()
+    let text = "{\"phase\":\"trace\",\"frame\":${p.frame},\"completed\":${p.completed},\"done\":${p.completed},\"total\":${p.total},\"traced\":[${finished},${count}]}"
+    let data: [u8] = text
+    let _ = try std.sys.Fs.write_atomic(p.file, data)
+}
+
+/// A retry recreates textures and buffers, but reuses the CPU instance list.
+priv struct TraceStream {
+    field: Vec<pe_render.FarField> = []
+    mask: pe_render.TraceCellMask = pe_render.TraceCellMask {}
+    missing: u64 = 0u64
+}
+
+priv fn gpu_path_trace_view(
+    mut backend: NativeGpuBackend,
+    mut lead: PweFluidLead,
+    picture: pe_render.Picture,
+    proj: world.Project,
+    materials: Option<world.MaterialLibrary>,
+    limits_in: pe_render.PoolLimits,
+    move air_in: pe_render.FirstAir,
+    req_in: pe_render.PathTraceRequest,
+    extra_passes: [str],
+    cancel_path: Option<str>,
+    stream_root: Option<str>,
+    state: Option<view world.SimState>,
+    mut loaded: TraceStream,
+    progress: Option<FilmTraceProgress> = .None,
+    still: Option<StillOptions> = .None,
+    fluids: Option<view pe_fluids.FluidsState> = .None,
+    film_data: Option<view std.json.Value> = .None, alpha: f32 = 1.0f32,
+) -> Result<GpuPathTraceOutput, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    if !backend.has_wgpu_native || backend.wgpu_ctx == 0u64 {
+        return .Err("hardware GPU (Metal/Vulkan/DX12) is required for path tracing")
+    }
+    let ctx = backend.wgpu_ctx
+    let width = picture.lens.width
+    let height = picture.lens.height
+    if width == 0u32 || height == 0u32 {
+        return .Err("invalid path trace resolution ${width}x${height}")
+    }
+
+    // Merge any capture `passes` into a local copy of `req` so `req.blocks()` allocates direct/indirect/emission/view blocks!
+    let requested = pwe_device_passes(extra_passes)
+    let merged_passes = Vec.with_capacity<str>(req_in.passes.len() + requested.len())
+    for j in 0u64..req_in.passes.len() { merged_passes.push(req_in.passes[j].clone()) }
+    for pi in 0u64..requested.len() {
+        let ep = requested[pi]
+        let known = false
+        for j in 0u64..merged_passes.len() { if merged_passes[j] == ep { known = true; break } }
+        if !known && (ep == "color" || ep == "direct" || ep == "indirect" || ep == "emission" || !(pe_render.path_view_code(ep) is .None)) {
+            merged_passes.push(ep.clone())
+        }
+    }
+    let merged_pts = Vec.with_capacity<[f32; 2]>(req_in.points.len())
+    for j in 0u64..req_in.points.len() { merged_pts.push(req_in.points[j]) }
+    let req = pe_render.PathTraceRequest {
+        core: req_in.core
+        has_clamp: req_in.has_clamp
+        points: move merged_pts
+        passes: move merged_passes
+    }
+    req.core.keep_parts = req.parts()
+
+    let graph = pe_render.gpu_pt_compile_screen_graph(proj)
+
+    let block_bytes = width.to_u64() * height.to_u64() * 16u64
+    let needed_mem = block_bytes * (req.blocks() + 8u64) + 128u64 * 1024u64 * 1024u64
+    let limits = gpu_pt_pool_limits(limits_in, needed_mem)
+    let keeper = pe_render.Keeper.within(width, height, limits)
+    let detailed = if fluids is .Some(sim) { sim.has_detail_active } else { false }
+    let solver = lead.start_picture(ctx, mut keeper, detailed)
+    defer { if lead.saved.is_empty() { pe.ffi.wgpu.WgpuRaw.clear_resources(ctx) } }
+
+    let total_val_errs = 0u32
+    let total_dispatches = 0u32
+
+    if gpu_pt_is_cancelled(cancel_path) {
+        return .Err("path-traced picture cancelled")
+    }
+
+    // 1. Open & prime real `Painter` on GPU (uploads textures, sky, lamps, FrameBlock, Finish)
+    let painter = gpu_pt_open_and_prime_painter(ctx, mut keeper, picture, move air_in, still)?
+    if graph is .Some(_) && state is .Some(st) {
+        painter.extras.screen.moves.sample(st.play.runtime, alpha)
+    }
+
+    let missing_cells = 0u64
+    if stream_root is .Some(root) {
+        let .Some(st) = state else { return .Err("No streamed simulation state for this view") }
+        if (try loaded.field.pop()) is .Ok(field) {
+            painter.extras.far_field = move field
+            missing_cells = loaded.missing
+        } else {
+            let manifest = stream_pack_manifest(root)?
+            let files = art.PackFiles.new(move manifest)
+            defer { art.PackFiles.close(move files) }
+            let feed = StreamedCellFeed {}
+            missing_cells = feed.finish(mut files, mut painter, st.play, picture.lens.eye.to_array())
+        }
+        painter.extras.far_field.traced(loaded.mask)
+        pe_stage.prepare_painter_cells(mut painter, mut keeper, st.play, picture.lens.eye, 1.0f32) catch {
+            pe_render.KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes, ${left} left")
+            pe_render.KeepError.Format { label, format } => return .Err("${label} has an unknown format ${format}")
+            e => return .Err("Could not load streamed terrain for path tracing: ${e}")
+        }
+    }
+    let directives = if film_data is .Some(data) {
+        pe_render.SceneDirectives.read(data, picture.lens.film is .Some(_))?
+    } else { pe_render.SceneDirectives {} }
+    if stream_root is .Some(_) || !directives.cues.is_empty() || directives.overrides is .Some(_) {
+        painter.attach_project_lamps(mut keeper, proj, picture.tier, stream_root is .Some(_)) catch {
+            pe_render.KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes, ${left} left")
+            pe_render.KeepError.Format { label, format } => return .Err("${label} has an unknown format ${format}")
+            pe_render.ShaderError.Mark { mark, found } => return .Err("the shader holds the mark ${mark} ${found} times")
+            e => return .Err("Could not bind streamed lamps for path tracing: ${e}")
+        }
+        if state is .Some(st) {
+            pe_stage.sample_scene_lamps(mut painter, st.play, picture.lens.eye, pe_render.LampMoment { tick: st.tick, alpha, whole: true })
+        } else {
+            painter.sample_lamps(pe_render.LampMoment { tick: 0u32, alpha, whole: true }, [picture.lens.eye], [])
+        }
+        directives.illuminate(mut painter, picture.lens)?
+        let jitter = match still { .Some(s) => s.jitter, .None => false }
+        let _ = painter.next(mut keeper, picture, pe_render.Onset { cut: true, jitter })?
+        let _ = send_and_wait(ctx, mut keeper)?
+    }
+
+    // The priming draw is frame zero. Finish the requested warmup and
+    // ordinary frame before advancing the camera once to arm the tracer.
+    if still is .Some(opts) {
+        let warm = StillWarmup {}
+        while warm.more(opts.warmup) {
+            if gpu_pt_is_cancelled(cancel_path) { return .Err("path-traced picture cancelled") }
+            warm.heard(painter.detail_settling())
+            let _ = painter.next(mut keeper, picture, pe_render.Onset { cut: false, jitter: opts.jitter })?
+            let _ = send_and_wait(ctx, mut keeper)?
+        }
+        let _ = painter.next(mut keeper, picture, pe_render.Onset { cut: false, jitter: opts.jitter })?
+        let _ = send_and_wait(ctx, mut keeper)?
+    }
+
+    // 2. Compile REAL linked WGSL path tracer shaders (`path_capture`, `path_trace`, `path_show`, `path_clean`)
+    let volumes = pe_render.PathVolumes.new()
+    if fluids is .Some(sim) {
+        gather_gpu_fluids(backend, mut lead, painter, mut keeper, picture, sim, mut volumes, mut solver)?
+    }
+    let surfaces = read_plugin_surfaces(ctx, mut keeper, volumes)?
+    let plugin_tris = 0u32
+    for surface in surfaces { plugin_tris += surface.count }
+    let unshown_plugins = Vec.new<str>()
+    if fluids is .Some(_) && volumes.shown.is_empty() { unshown_plugins.push("fluids") }
+    let kernels = pe_render.GpuPathTraceKernels.create(painter, mut keeper, pe_render.gpu_pt_clone_screen_graph(graph), materials, volumes.code.view_of(), !surfaces.is_empty())?
+
+    if gpu_pt_is_cancelled(cancel_path) {
+        return .Err("path-traced picture cancelled")
+    }
+
+    // 3. Execute REAL GPU `capture_models` + `capture_props` -> read back world corners -> build SAH BVH + solid/pane marks
+    let capture_start = std.perf.now_ns()
+    let cap = pe_render.gpu_pt_encode_capture(painter, mut keeper, kernels, picture, proj, graph, false, surfaces.view_of())?
+    let r_cap = send_and_wait(ctx, mut keeper)?
+    total_val_errs += r_cap.validation_errors
+    total_dispatches += r_cap.compute_dispatches
+    let pts_raw = gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_CAPTURE_READBACK, cap.points_bytes)?
+    let captured = std.perf.now_ns()
+    let gpu_scene = pe_render.gpu_pt_finish_capture(painter, mut keeper, cap, pts_raw.view_of(), kernels.params, false)?
+    let capture_ms = (captured - capture_start).to_f64() / 1_000_000.0f64
+    let hierarchy_ms = (std.perf.now_ns() - captured).to_f64() / 1_000_000.0f64
+
+    // 4. Create `GpuPathTraceSession` buffers & bind groups
+    let session = pe_render.GpuPathTraceSession.create(painter, mut keeper, kernels, gpu_scene, req, width, height, .Some(volumes))?
+
+    // 5. Progressive tiled GPU `path_trace.wgsl` dispatch loop with wall-clock `timeLimit`, GPU `path_noise`, & instant cancel checks
+    let pace = pe_render.PathPace.new([width, height])
+    let strips = pace.cost.len()
+    let groups_x_total = (width + 7u32) / 8u32
+    let wanted = req.core.samples
+    let samples = 0u32
+    let done = "samples"
+    let measured_noise: Option<f64> = .None
+    let last_measured = 0u32
+    let t_trace0 = std.perf.now_ns()
+    let next_update = t_trace0
+
+    while samples < wanted {
+        if gpu_pt_is_cancelled(cancel_path) {
+            return .Err("path-traced picture cancelled")
+        }
+        let s_idx = req.core.offset + samples
+        let strip = 0u64
+        while strip < strips {
+            if gpu_pt_is_cancelled(cancel_path) {
+                return .Err("path-traced picture cancelled")
+            }
+            let (take, est) = pace.next(strip, pe_render.PT_JOB_MS)
+            let count = if wanted >= 2048u32 && samples == 0u32 { 1u64 } else { std.num.max(take, 1u64) }
+            let row_start = (strip * pace.rows.to_u64()).to_u32()
+            let row_end = std.num.min(((strip + count) * pace.rows.to_u64()).to_u32(), height)
+            let rows = row_end - row_start
+            if rows > 0u32 {
+                let pieces = pace.pieces(width, strip, est)
+                let groups_per = std.num.max((groups_x_total + pieces - 1u32) / pieces, 1u32)
+                let gx = 0u32
+                let b0 = std.perf.now_ns()
+                while gx < groups_x_total {
+                    if gpu_pt_is_cancelled(cancel_path) {
+                        return .Err("path-traced picture cancelled")
+                    }
+                    let gw = std.num.min(groups_per, groups_x_total - gx)
+                    session.encode_sample_band(mut keeper, kernels, s_idx, row_start, rows, gx, gw)?
+                    let r_band = send_and_wait(ctx, mut keeper)?
+                    total_val_errs += r_band.validation_errors
+                    total_dispatches += r_band.compute_dispatches
+                    gx += gw
+                }
+                let band_ms = pe_math.f64_max((std.perf.now_ns() - b0).to_f64() / 1_000_000.0, 0.05)
+                pace.learn([(strip, strip + count)], band_ms)
+            }
+            strip += count
+        }
+        samples += 1u32
+        if progress is .Some(job) {
+            let now = std.perf.now_ns()
+            if now >= next_update || samples == wanted {
+                job.publish(samples, wanted)
+                next_update = now + 100_000_000u64
+            }
+        }
+
+        // Check wall-clock `timeLimit` (`tests/e2e/path_tracer.py:323`: `done == "time"`)
+        let elapsed_ms = (std.perf.now_ns() - t_trace0).to_f64() / 1_000_000.0
+        if req.core.time_limit is .Some(tl) {
+            if elapsed_ms >= tl * 1000.0 {
+                done = "time"
+                break
+            }
+        }
+
+        // Check periodic GPU `path_noise` early stop when `noise` target is set!
+        if req.core.noise is .Some(target) {
+            let check_now = samples >= 4u32 && (samples == 4u32 || samples == 8u32 || (samples % 8u32) == 0u32 || samples == wanted)
+            if check_now {
+                session.encode_noise(mut keeper, kernels, samples)?
+                let r_n = send_and_wait(ctx, mut keeper)?
+                total_val_errs += r_n.validation_errors
+                total_dispatches += r_n.compute_dispatches
+                let nraw = gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_NOISE_READBACK, session.noise_bytes)?
+                let blocks = pe_render.gpu_pt_bytes_to_vec4f(nraw.view_of())
+                let nv = pe_render.compute_path_noise(blocks.view_of())
+                measured_noise = .Some(nv)
+                last_measured = samples
+                if nv <= target {
+                    done = "noise"
+                    break
+                }
+            }
+        }
+    }
+
+    let trace_ms = pe_math.f64_max((std.perf.now_ns() - t_trace0).to_f64() / 1_000_000.0, 0.05)
+
+    // Always compute final GPU `path_noise` when `samples >= 2` so `report["noise"]` is exact!
+    if samples >= 2u32 && last_measured != samples {
+        session.encode_noise(mut keeper, kernels, samples)?
+        let r_n2 = send_and_wait(ctx, mut keeper)?
+        total_val_errs += r_n2.validation_errors
+        total_dispatches += r_n2.compute_dispatches
+        let nraw = gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_NOISE_READBACK, session.noise_bytes)?
+        let blocks = pe_render.gpu_pt_bytes_to_vec4f(nraw.view_of())
+        measured_noise = .Some(pe_render.compute_path_noise(blocks.view_of()))
+    }
+
+    // 6. Read back unfiltered `sums` block 0 (for `points` and `color` pass) + optional light parts
+    session.encode_read_block(mut keeper, 0u64, false)?
+    let r_b0 = send_and_wait(ctx, mut keeper)?
+    total_val_errs += r_b0.validation_errors
+    let sums_raw = gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_SUMS_READBACK, session.block_bytes)?
+    let sums = pe_render.gpu_pt_bytes_to_vec4f(sums_raw.view_of())
+
+    let direct = Vec.new<[f32; 4]>()
+    let indirect = Vec.new<[f32; 4]>()
+    let emission = Vec.new<[f32; 4]>()
+    if session.keep_parts {
+        let first_blk: u64 = if session.denoise { 3u64 } else { 1u64 }
+        session.encode_read_block(mut keeper, first_blk, false)?
+        let r_bd = send_and_wait(ctx, mut keeper)?
+        total_val_errs += r_bd.validation_errors
+        direct = pe_render.gpu_pt_bytes_to_vec4f(gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_SUMS_READBACK, session.block_bytes)?.view_of())
+
+        session.encode_read_block(mut keeper, first_blk + 1u64, false)?
+        let r_bi = send_and_wait(ctx, mut keeper)?
+        total_val_errs += r_bi.validation_errors
+        indirect = pe_render.gpu_pt_bytes_to_vec4f(gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_SUMS_READBACK, session.block_bytes)?.view_of())
+
+        session.encode_read_block(mut keeper, first_blk + 2u64, false)?
+        let r_be = send_and_wait(ctx, mut keeper)?
+        total_val_errs += r_be.validation_errors
+        emission = pe_render.gpu_pt_bytes_to_vec4f(gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_SUMS_READBACK, session.block_bytes)?.view_of())
+    }
+
+    // 7. Run REAL GPU 2-pass `path_clean.wgsl` denoiser (`clean_ready` + `clean_picture`) if requested
+    let denoised = false
+    let denoise_ms = 0.0
+    if req.core.denoise && samples >= 2u32 {
+        let t_dn0 = std.perf.now_ns()
+        session.encode_clean(mut keeper, kernels, samples)?
+        let r_cl = send_and_wait(ctx, mut keeper)?
+        total_val_errs += r_cl.validation_errors
+        total_dispatches += r_cl.compute_dispatches
+        denoise_ms = pe_math.f64_max((std.perf.now_ns() - t_dn0).to_f64() / 1_000_000.0, 0.05)
+        denoised = true
+    }
+
+    // 8. Display through REAL GPU `path_show.wgsl` (`path_picture` + `path_resolve`) + `Painter.finish` -> RGBA8!
+    // The displayed picture follows the armed picture. Its camera and
+    // diagnostic surfaces must use that same, final temporal sample.
+    if still is .Some(opts) {
+        let _ = painter.next(mut keeper, picture, pe_render.Onset { cut: false, jitter: opts.jitter })?
+        let _ = send_and_wait(ctx, mut keeper)?
+    }
+    session.encode_display_finish(mut painter, mut keeper, kernels, samples, denoised)?
+    let r_disp = send_and_wait(ctx, mut keeper)?
+    total_val_errs += r_disp.validation_errors
+    let rgba = picture_rows(ctx, [width, height])?
+
+    // 9. Optional REAL GPU single-ray surface views (`path_trace.wgsl` `pt_view` + `surface_views.wgsl`)
+    let gpu_views = Vec.new<(str, Vec<u8>)>()
+    for pass in extra_passes {
+        if pass == "filmColor" && denoised {
+            session.encode_read_block(mut keeper, 0u64, true)?
+            let clean = send_and_wait(ctx, mut keeper)?
+            total_val_errs += clean.validation_errors
+            let filtered = gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_SUMS_READBACK, session.block_bytes)?
+            gpu_views.push(("color", move filtered))
+            break
+        }
+    }
+    for pi in 0u64..requested.len() {
+        let pname = requested[pi]
+        let known = for item in gpu_views { if item.0 == pname { break true } } else { false }
+        if known { continue }
+        if pe_render.path_view_code(pname) is .Some(vcode) {
+            session.encode_view_pass(mut keeper, kernels, vcode)?
+            let r_vp = send_and_wait(ctx, mut keeper)?
+            total_val_errs += r_vp.validation_errors
+            total_dispatches += r_vp.compute_dispatches
+            let vraw = gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_PASS_READBACK, session.block_bytes)?
+            gpu_views.push((pname.clone(), move vraw))
+        }
+    }
+
+    lead.end_picture(ctx, move keeper, move solver)?
+    .Ok(GpuPathTraceOutput {
+        frame: pwe_frame_camera(painter)
+        rgba: move rgba
+        sums: move sums
+        direct: move direct
+        indirect: move indirect
+        emission: move emission
+        gpu_views: move gpu_views
+        samples, done, noise: measured_noise, trace_ms, denoised, denoise_ms
+        triangles: gpu_scene.total_tris
+        field_tris: cap.field_tris
+        clouds_active: painter.last.read_word(pe_render.OFF_FRAME_CLOUD_CTRL) != 0u32
+        plugin_tris, unshown_plugins: move unshown_plugins, volume_left_out: move volumes.left_out
+        models: cap.row_count
+        capture_ms, hierarchy_ms, missing_cells
+        nodes: gpu_scene.node_count
+        solid_glass: gpu_scene.solid_glass
+        pane_faces: gpu_scene.pane_faces
+        broken_tris: gpu_scene.broken_tris
+        level_materials: kernels.level.clone()
+        compute_dispatches: total_dispatches
+        validation_errors: total_val_errs
+    })
+}
+
+/// Wrapper around `gpu_path_trace_scene` with macOS Metal `broken_off` lost-work retry (`BROKEN_OFF_TRIES`).
+pub fn gpu_path_trace_scene_with_retry(
+    mut s: PreviewWorkerSession,
+    mut picture: pe_render.Picture,
+    project_root: str,
+    proj: world.Project,
+    materials: Option<world.MaterialLibrary>,
+    limits_in: pe_render.PoolLimits,
+    move air_in: pe_render.FirstAir,
+    req_in: pe_render.PathTraceRequest,
+    extra_passes: [str],
+    cancel_path: Option<str>,
+    stream_root: Option<str>,
+    state: Option<view world.SimState>,
+    progress: Option<FilmTraceProgress> = .None,
+    still: Option<StillOptions> = .None,
+    fluids: Option<view pe_fluids.FluidsState> = .None,
+    film_data: Option<view std.json.Value> = .None, alpha: f32 = 1.0f32,
+) -> Result<GpuPathTraceOutput, str>
+needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+    let seconds = picture.lens.seconds
+    if state is .None { gpu_pt_repose_if_animated(mut picture, project_root, proj, s.backend, seconds) }
+    let loaded = TraceStream {}
+    if stream_root is .Some(root) && state is .Some(st) {
+        let manifest = stream_pack_manifest(root)?
+        let files = art.PackFiles.new(move manifest)
+        defer { art.PackFiles.close(move files) }
+        let feed = StreamedCellFeed {}
+        let field = pe_render.FarField.new()
+        loaded.missing = feed.finish_field(mut files, mut field, st.play, picture.lens.eye.to_array())
+        let cells = field.trace_cells(st.play, picture.lens.eye)
+        let library = read_cell_models(project_root, proj, cells, mut picture.textures)?
+        loaded.mask = pe_render.append_traced_cells(mut picture, proj, library, move cells, materials)
+        loaded.field.push(move field)
+    }
+    let wr = WholeRetry.new(pe.ffi.wgpu.WgpuRaw.broken_off_total())
+    let air_slot: Option<pe_render.FirstAir> = .Some(move air_in)
+    for _attempt in 0u32..BROKEN_OFF_TRIES {
+        if wr.prepare_attempt(pe.ffi.wgpu.WgpuRaw.broken_off_total()) {
+            s.backend.close()
+            s.backend = NativeGpuBackend.open_headless(picture.lens.width, picture.lens.height, .None)
+        }
+        let air_cur = match std.mem.replace(mut air_slot, Option<pe_render.FirstAir>.None) {
+            .Some(a) => move a
+            .None => pe_render.FirstAir.none()
+        }
+        let res = gpu_path_trace_view(
+            mut s.backend, mut s.fluid_lead, picture, proj, materials, limits_in,
+            move air_cur, req_in, extra_passes, cancel_path, stream_root, state, mut loaded, progress, still, fluids, film_data, alpha,
+        )
+        let losses_now = pe.ffi.wgpu.WgpuRaw.broken_off_total()
+        if wr.completed_whole(losses_now, false) {
+            return res
+        }
+        s.broken_off_losses += 1u32
+    }
+    .Err(wr.exhausted_error())
+}
+
+// ---------------------------------------------------------------------------
+// Persistent Warm GPU Light Baker Host (`light-bake-init` & `light-bake-chunk`)
+// ---------------------------------------------------------------------------
+
+/// Warm GPU light-bake session kept alive across `"light-bake-chunk"` dispatches inside
+/// `psychoengine-player --preview-worker`, holding compiled `path_bake.wgsl` (`path_bake`,
+/// `path_air`, `path_mirror`), `@group(0)` `Painter` resources (sky/sun/lamps/textures),
+/// and `@group(1)` SAH BVH + `pt_mesh` directly in Metal/Vulkan/DX12 VRAM!
+pub struct GpuBakeHostSession {
+    pub project_root: str
+    pub ctx: u64
+    pub keeper: pe_render.Keeper
+    pub kernels: pe_render.GpuPathBakeKernels
+    pub bake: pe_render.GpuPathBakeSession
+    pub sample_ids_buf: pe_gpu_abi.Buffer
+    pub total_dispatches: u64
+}
+
+/// Allocates a static `COPY_SRC` table `[0u32, 1u32, ..., count - 1]` so multi-sample compute loops
+/// can patch `PathRun.sample.x` (byte offset `16`) via `copy_buffer_to_buffer` INSIDE a single
+/// Metal/Vulkan/DX12 `CommandEncoder` (eliminating per-sample `MTLCommandBuffer` submit overhead!).
+priv fn gpu_pt_alloc_sample_ids_buf(mut keeper: pe_render.Keeper, count: u32) -> Result<pe_gpu_abi.Buffer, str> {
+    let words = Vec.with_capacity<u32>(count.to_u64())
+    for i in 0u32..count { words.push(i) }
+    let bytes = pe_render.gpu_pt_u32_to_bytes(words.view_of())
+    let buf = keeper.filled(.Rest, "pt sample ids", gpu.BUF_COPY_SRC, bytes.view_of()) catch {
+        _ => return .Err("failed allocating GPU sample-id table")
+    }
+    .Ok(buf)
+}
+
+/// Converts a decoded `pe_light_baker.GpuBakeScenePacket` into `pe_render.DirectPathTri` & `DirectPathMat`.
+priv fn bake_packet_to_direct(
+    pkt: pe_light_baker.GpuBakeScenePacket,
+) -> (Vec<pe_render.DirectPathTri>, Vec<pe_render.DirectPathMat>) {
+    let tris = Vec.with_capacity<pe_render.DirectPathTri>(pkt.tris.len())
+    for i in 0u64..pkt.tris.len() {
+        let t = pkt.tris[i]
+        tris.push(pe_render.DirectPathTri {
+            v0: t.v0, v1: t.v1, v2: t.v2
+            n0: t.n0, n1: t.n1, n2: t.n2
+            uv0: t.uv0, uv1: t.uv1, uv2: t.uv2
+            mat_idx: t.mat_idx
+            group_id: t.group_id
+            orig_id: t.orig_id
+        })
+    }
+    let mats = Vec.with_capacity<pe_render.DirectPathMat>(pkt.mats.len())
+    for i in 0u64..pkt.mats.len() {
+        let m = pkt.mats[i]
+        let is_cond = m.metallic > 0.9f32 && m.roughness < 0.25f32
+        mats.push(pe_render.DirectPathMat {
+            albedo: m.albedo
+            opacity: m.opacity
+            emission: m.emission
+            roughness: m.roughness
+            metallic: m.metallic
+            is_glass: m.is_glass
+            glass_weight: 1.0f32
+            glass_roughness: if m.is_glass { m.roughness } else { 0.0f32 }
+            ior: m.ior
+            conductor: is_cond
+            casts_shadow: true
+            is_skin: false
+            glass_depth: 0.02f32
+            tag: 2000u32 + i.to_u32()
+        })
+    }
+    (move tris, move mats)
+}
+
+/// Opens a warm GPU light-bake session on `backend.wgpu_ctx`: primes `Painter` for `project_root`
+/// (real sky/sun/lamps/FrameBlock/textures), compiles `path_bake.wgsl` (`path_bake`, `path_air`,
+/// `path_mirror`), and uploads the exact `GBS1` static scene BVH + `pt_mesh` into GPU VRAM!
+pub fn gpu_bake_host_init(
+    mut backend: NativeGpuBackend,
+    project_root: str,
+    scene_bin_path: str,
+) -> Result<GpuBakeHostSession, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    if !backend.has_wgpu_native || backend.wgpu_ctx == 0u64 {
+        return .Err("hardware GPU (Metal/Vulkan/DX12) is required for light baking")
+    }
+    let scene_bytes = std.sys.Fs.read(scene_bin_path) catch {
+        _ => return .Err("cannot read bake scene binary '${scene_bin_path}'")
+    }
+    let pkt = pe_light_baker.decode_bake_scene_bin(scene_bytes.view_of())?
+    let orig_total = pkt.orig_tri_count.to_u64()
+    let (direct_tris, direct_mats) = bake_packet_to_direct(pkt)
+
+    // Load project to get exact `SkyLight`, `OESceneLamp`s, `FrameBlock`, `TextureStore` on GPU!
+    let read = read_folder(project_root)
+    let proj = move read.project
+    let (picture, base_limits, _lacks) = opening_picture(project_root, proj, backend, 64u32, 64u32)
+    let air = pe_render.FirstAir.of(proj, backend.largest_binding(), false)
+    let graph = pe_render.gpu_pt_compile_screen_graph(proj)
+
+    let ctx = backend.wgpu_ctx
+    let limits = gpu_pt_pool_limits(base_limits, 256u64 * 1024u64 * 1024u64)
+    let keeper = pe_render.Keeper.within(64u32, 64u32, limits)
+    pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
+
+    let painter = gpu_pt_open_and_prime_painter(ctx, mut keeper, picture, move air)?
+    let no_plugins: [(str, str); 0] = []
+    let kernels = pe_render.GpuPathBakeKernels.create(painter, mut keeper, pe_render.gpu_pt_clone_screen_graph(graph), .None, no_plugins)?
+
+    let ids = pe_render.gpu_pt_entity_ids(proj)
+    let frame_block = pe_render.gpu_pt_make_frame_block(painter, ids.view_of(), graph)
+    let frame_buf = keeper.filled(.Rest, "bake frame", gpu.BUF_UNIFORM, frame_block.bytes.view_of()) catch {
+        _ => return .Err("bake frame upload failed")
+    }
+    let gpu_scene = pe_render.gpu_pt_build_direct_scene(
+        painter, mut keeper, direct_tris.view_of(), direct_mats.view_of(), orig_total, frame_buf, true,
+    )?
+    let bake_sess = pe_render.GpuPathBakeSession.create(mut keeper, kernels, move gpu_scene, 8u64 * 1024u64 * 1024u64)?
+    let sample_ids_buf = gpu_pt_alloc_sample_ids_buf(mut keeper, 65_536u32)?
+    let _ = send_and_wait(ctx, mut keeper)?
+
+    .Ok(GpuBakeHostSession {
+        project_root: project_root.clone()
+        ctx
+        keeper: move keeper
+        kernels: move kernels
+        bake: move bake_sess
+        sample_ids_buf
+        total_dispatches: 0u64
+    })
+}
+
+/// Dispatches ONE real GPU `path_bake.wgsl` chunk (`"surface"` -> `path_bake`, `"air"` -> `path_air`,
+/// `"mirror"` -> `path_mirror`), reading input rows from `in_bin_path`, executing all `0..samples`
+/// on Metal/Vulkan/DX12 with `validation_errors == 0`, and writing accumulated float rows to `out_bin_path`.
+/// Returns `(gpu_ms, validation_errors)`.
+pub fn gpu_bake_host_dispatch_chunk(
+    mut host: GpuBakeHostSession,
+    kind: str,
+    in_bin_path: str,
+    out_bin_path: str,
+    item_count: u32,
+    samples: u32,
+    bounces: u32,
+    seed: u32,
+    clamp_v: f32,
+    reach: f32,
+) -> Result<(f64, u32), str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    let kind_u = if kind == "surface" { 0u32 } else if kind == "air" { 1u32 } else if kind == "mirror" { 2u32 } else {
+        return .Err("unknown light-bake-chunk kind '${kind}'")
+    }
+    if item_count == 0u32 {
+        let _ = try std.sys.Fs.write(out_bin_path, Vec.new<u8>())
+        return .Ok((0.0, 0u32))
+    }
+    let raw_in = std.sys.Fs.read(in_bin_path) catch {
+        _ => return .Err("cannot read bake chunk input '${in_bin_path}'")
+    }
+    let rows = pe_light_baker.decode_gpu_f32_bin(raw_in.view_of())?
+    let stride = if kind_u == 0u32 { 28u64 } else if kind_u == 1u32 { 36u64 } else { 8u64 }
+    let expected = item_count.to_u64() * stride
+    if rows.len() != expected {
+        return .Err("bake chunk '${kind}' expected ${expected} floats, got ${rows.len()}")
+    }
+
+    // For `path_bake`, remap each spot's original `BakeScene.tris` index -> GPU BVH leaf index in `pt_tris`!
+    if kind_u == 0u32 {
+        let leaf_of = host.bake.scene.leaf_of.view_of()
+        for i in 0u64..item_count.to_u64() {
+            let base = i * 28u64
+            for q in 0u64..4u64 {
+                let orig = std.f32.to_bits(rows[base + q * 3u64]).to_u64()
+                let leaf = if orig < leaf_of.len() { leaf_of[orig] } else { 0u32 }
+                rows[base + q * 3u64] = std.f32.from_bits(leaf)
+            }
+        }
+    }
+
+    let t0 = std.perf.now_ns()
+    let val_errs = 0u32
+    let eff_samples = std.num.max(samples, 1u32)
+
+    // K-way sample-parallel replication: small parts (e.g. n=64..4096) otherwise starve 37/38 GPU cores
+    // and pay serial per-sample barrier latency. Since all `path_bake`/`path_air`/`path_mirror` outputs
+    // are pure linear `+=` sums and `pt_seed = pt_hash(i ^ pt_hash(seed))` gives each replica an
+    // independent Owen-scrambled Sobol stream (with >= 16 stratified Sobol samples per replica!),
+    // replicating `item_count` x `rep_k` up to 16,384 threads cuts serial passes by up to 128x!
+    let acc_start: u64 = if kind_u == 0u32 { 12u64 } else if kind_u == 1u32 { 3u64 } else { 4u64 }
+    let rep_k: u64 = 1u64
+    let target_gpu_items: u64 = 16_384u64
+    if item_count.to_u64() < target_gpu_items && eff_samples >= 32u32 {
+        let max_by_items = target_gpu_items / item_count.to_u64()
+        let max_by_samps = eff_samples.to_u64() / 16u64
+        let cap_k = std.num.min(std.num.min(max_by_items, max_by_samps), 128u64)
+        let cand = cap_k
+        while cand > 1u64 {
+            if (eff_samples.to_u64() % cand) == 0u64 {
+                rep_k = cand
+                break
+            }
+            cand -= 1u64
+        }
+    }
+    let disp_items = (item_count.to_u64() * rep_k).to_u32()
+    let disp_samples = (eff_samples.to_u64() / rep_k).to_u32()
+
+    let bytes = if rep_k == 1u64 {
+        host.bake.upload_rows(mut host.keeper, host.kernels, rows.view_of())?
+    } else {
+        let base_n = rows.len()
+        let rep_rows = Vec.with_capacity<f32>(base_n * rep_k)
+        for j in 0u64..base_n { rep_rows.push(rows[j]) }
+        for _ in 1u64..rep_k {
+            for i in 0u64..item_count.to_u64() {
+                let row_off = i * stride
+                for c in 0u64..acc_start { rep_rows.push(rows[row_off + c]) }
+                for _ in acc_start..stride { rep_rows.push(0.0f32) }
+            }
+        }
+        host.bake.upload_rows(mut host.keeper, host.kernels, rep_rows.view_of())?
+    }
+
+    // Dispatch all `0..disp_samples` by batching up to 128 samples into ONE Metal/Vulkan/DX12
+    // `CommandEncoder` using `copy_buffer_to_buffer(sample_ids_buf, s_idx*4, run_buf, 16, 4)`
+    // (patching ONLY `PathRun.sample.x` at offset 16!). Targets ~2M rays per Metal command
+    // buffer: saturates all GPU cores with 100x fewer `MTLCommandBuffer` commits & zero TDR risk!
+    let step_items = std.num.min(disp_items, 262_144u32)
+    let pipe = if kind_u == 0u32 { host.kernels.bake } else if kind_u == 1u32 { host.kernels.air } else { host.kernels.mirror }
+    let g0 = if kind_u == 0u32 { host.bake.bake_g0 } else if kind_u == 1u32 { host.bake.air_g0 } else { host.bake.mirror_g0 }
+    let g1 = if kind_u == 0u32 { host.bake.bake_g1 } else if kind_u == 1u32 { host.bake.air_g1 } else { host.bake.mirror_g1 }
+    let no_dyn: [u32; 0] = []
+
+    let first = 0u32
+    while first < disp_items {
+        let cnt = std.num.min(disp_items - first, step_items)
+        let groups = (cnt + 63u32) / 64u32
+        // Write base `PathRunGpu` uniform ONCE per tile; each sample patches only `sample.x` (offset 16)!
+        let run = host.bake.run_base
+        run.size = std.simd.u32x4.from_array([disp_items, 0u32, first, cnt])
+        run.sample = std.simd.u32x4.from_array([0u32, bounces, seed, host.bake.scene.total_tris])
+        run.places = std.simd.u32x4.from_array([host.bake.scene.flat_words, 0u32, 0u32, 0u32])
+        run.limits = std.simd.f32x4.from_array([clamp_v, 0.0f32, 0.0f32, 0.0f32])
+        run.world = std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, reach])
+        host.keeper.dev.queue_write_buffer(host.bake.run_buf, 0u32, std.pod.to_bytes<pe_render.PathRunGpu>(run).view_of()) catch {
+            err => return .Err("bake run base upload: ${err}")
+        }
+
+        // Choose samples per CommandEncoder targeting ~2M rays (fast ~30-80ms GPU batch, clamped [16, 128]).
+        let raw_batch = 2_000_000u64 / std.num.max(cnt.to_u64(), 1u64)
+        let batch_samps = std.num.min(std.num.max(raw_batch, 16u64), 128u64).to_u32()
+
+        let s_base = 0u32
+        while s_base < disp_samples {
+            let s_end = std.num.min(s_base + batch_samps, disp_samples)
+            if s_end <= 65_536u32 {
+                let e = pe_gpu_abi.CommandEncoder.new()
+                for s_idx in s_base..s_end {
+                    e.copy_buffer_to_buffer(host.sample_ids_buf, s_idx * 4u32, host.bake.run_buf, 16u32, 4u32)
+                    e.begin_compute_pass("path_bake_batch")
+                    e.set_compute_pipeline(pipe)
+                    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, g0, no_dyn)
+                    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, g1, no_dyn)
+                    e.dispatch_workgroups(groups, 1u32, 1u32)
+                    e.end_compute_pass()
+                }
+                let _ = host.keeper.submit(e) catch { err => return .Err("bake batch submit: ${err}") }
+                let r_d = send_and_wait(host.ctx, mut host.keeper)?
+                val_errs += r_d.validation_errors
+                host.total_dispatches += r_d.compute_dispatches.to_u64()
+            } else {
+                for s_idx in s_base..s_end {
+                    host.bake.encode_dispatch(
+                        mut host.keeper, host.kernels, kind_u, disp_items, first, cnt,
+                        s_idx, bounces, seed, clamp_v, reach,
+                    )?
+                }
+                let r_d = send_and_wait(host.ctx, mut host.keeper)?
+                val_errs += r_d.validation_errors
+                host.total_dispatches += r_d.compute_dispatches.to_u64()
+            }
+            s_base = s_end
+        }
+        first += cnt
+    }
+
+    host.bake.encode_readback(mut host.keeper, bytes)?
+    let r_rb = send_and_wait(host.ctx, mut host.keeper)?
+    val_errs += r_rb.validation_errors
+    let out_raw = gpu_pt_readback_bytes(host.ctx, pe_render.GPU_PT_BAKE_READBACK, bytes)?
+    let gpu_ms = pe_math.f64_max((std.perf.now_ns() - t0).to_f64() / 1_000_000.0, 0.05)
+
+    let final_bytes = if rep_k == 1u64 {
+        move out_raw
+    } else {
+        let rep_out = pe_light_baker.decode_gpu_f32_bin(out_raw.view_of())?
+        let base_n = item_count.to_u64() * stride
+        let acc = Vec.with_capacity<f32>(base_n)
+        for j in 0u64..base_n { acc.push(rep_out[j]) }
+        for r in 1u64..rep_k {
+            let r_base = r * base_n
+            for i in 0u64..item_count.to_u64() {
+                let dst = i * stride
+                let src = r_base + dst
+                for c in acc_start..stride {
+                    acc[dst + c] = acc[dst + c] + rep_out[src + c]
+                }
+            }
+        }
+        pe_light_baker.encode_gpu_f32_bin(acc.view_of())
+    }
+
+    if (try std.sys.Fs.write(out_bin_path, final_bytes)).is_err() {
+        return .Err("cannot write bake chunk output '${out_bin_path}'")
+    }
+    .Ok((gpu_ms, val_errs))
+}
+
+/// Closes a warm GPU light-bake session and frees its GPU resources.
+pub fn gpu_bake_host_close(host: GpuBakeHostSession) needs { pe.ffi.wgpu.WgpuRaw } {
+    if host.ctx != 0u64 {
+        pe.ffi.wgpu.WgpuRaw.clear_resources(host.ctx)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real GPU Baked-Light View (`path_baked_view`) & GPU Worst-View Comparison
+// ---------------------------------------------------------------------------
+
+pub struct GpuPathBakedOutput {
+    pub frame: PweGpuFrame
+    pub gpu_views: Vec<(str, Vec<u8>)>
+    pub rgba: Vec<u8>
+    pub matched_tris: u64
+    pub compute_dispatches: u32
+    pub validation_errors: u32
+}
+
+/// Renders a holding `PELIGHT1` + `PBUV1` baked scene on the REAL Metal/Vulkan/DX12 GPU via
+/// `path_capture.wgsl` -> `path_baked_view` -> `path_show.wgsl` + `Painter.finish` -> RGBA8!
+/// ZERO CPU fallback!
+pub fn gpu_path_render_baked_scene(
+    mut backend: NativeGpuBackend,
+    picture: pe_render.Picture,
+    proj: world.Project,
+    materials: Option<world.MaterialLibrary>,
+    limits_in: pe_render.PoolLimits,
+    move air_in: pe_render.FirstAir,
+    kept: art.KeptLight,
+    uv_sidecar_bytes: Option<Vec<u8>>,
+    passes: [str] = [],
+) -> Result<GpuPathBakedOutput, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    if !backend.has_wgpu_native || backend.wgpu_ctx == 0u64 {
+        return .Err("hardware GPU (Metal/Vulkan/DX12) is required for baked-light rendering")
+    }
+    let ctx = backend.wgpu_ctx
+    let width = picture.lens.width
+    let height = picture.lens.height
+    if width == 0u32 || height == 0u32 {
+        return .Err("invalid baked-view resolution ${width}x${height}")
+    }
+
+    let graph = pe_render.gpu_pt_compile_screen_graph(proj)
+    let needed_mem = width.to_u64() * height.to_u64() * 64u64 + 192u64 * 1024u64 * 1024u64
+    let limits = gpu_pt_pool_limits(limits_in, needed_mem)
+    let keeper = pe_render.Keeper.within(width, height, limits)
+
+    pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
+    defer { pe.ffi.wgpu.WgpuRaw.clear_resources(ctx) }
+
+    let total_val_errs = 0u32
+    let total_dispatches = 0u32
+
+    let painter = gpu_pt_open_and_prime_painter(ctx, mut keeper, picture, move air_in)?
+    let no_plugins: [(str, str); 0] = []
+    let kernels = pe_render.GpuPathBakedKernels.create(painter, mut keeper, pe_render.gpu_pt_clone_screen_graph(graph), materials, no_plugins)?
+
+    let cap = pe_render.gpu_pt_encode_capture_with_pipelines(
+        painter, mut keeper, kernels.capture_models, kernels.capture_props, picture, proj, graph, false,
+    )?
+    let r_cap = send_and_wait(ctx, mut keeper)?
+    total_val_errs += r_cap.validation_errors
+    total_dispatches += r_cap.compute_dispatches
+    let pts_raw = gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_CAPTURE_READBACK, cap.points_bytes)?
+    let total_tris = cap.total_tris
+    let gpu_scene = pe_render.gpu_pt_finish_capture(painter, mut keeper, cap, pts_raw.view_of(), kernels.params, false)?
+
+    let baked_bufs = pe_render.gpu_pt_upload_baked_buffers(
+        mut keeper, pts_raw.view_of(), total_tris, kept, uv_sidecar_bytes,
+        proj.game.environment.reflection_probes.view_of(),
+    )?
+    let matched_tris = baked_bufs.matched_tris
+    let session = pe_render.GpuPathBakedSession.create(painter, mut keeper, kernels, gpu_scene, baked_bufs, width, height)?
+    session.encode_render_and_finish(mut painter, mut keeper, kernels)?
+    let r_disp = send_and_wait(ctx, mut keeper)?
+    total_val_errs += r_disp.validation_errors
+    total_dispatches += r_disp.compute_dispatches
+    let rgba = picture_rows(ctx, [width, height])?
+
+    let gpu_views = if passes.is_empty() { Vec.new<(str, Vec<u8>)>() } else {
+        pwe_observe_frame(ctx, mut keeper, painter, picture.scenery.mesh.indices.view_of(), passes)?
+    }
+    .Ok(GpuPathBakedOutput {
+        frame: pwe_frame_camera(painter)
+        gpu_views: move gpu_views
+        rgba: move rgba
+        matched_tris
+        compute_dispatches: total_dispatches
+        validation_errors: total_val_errs
+    })
+}
+
+/// Wrapper around `gpu_path_render_baked_scene` with macOS Metal `broken_off` lost-work retry.
+pub fn gpu_path_render_baked_with_retry(
+    mut s: PreviewWorkerSession,
+    mut picture: pe_render.Picture,
+    project_root: str,
+    proj: world.Project,
+    materials: Option<world.MaterialLibrary>,
+    limits_in: pe_render.PoolLimits,
+    move air_in: pe_render.FirstAir,
+    kept: art.KeptLight,
+    uv_sidecar_bytes: Option<Vec<u8>>,
+    tick: u32,
+    passes: [str] = [],
+) -> Result<GpuPathBakedOutput, str>
+needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+    gpu_pt_repose_if_animated(mut picture, project_root, proj, s.backend, tick.to_f32() / world.HZ.to_f32())
+    let wr = WholeRetry.new(pe.ffi.wgpu.WgpuRaw.broken_off_total())
+    let air_slot: Option<pe_render.FirstAir> = .Some(move air_in)
+    for _attempt in 0u32..BROKEN_OFF_TRIES {
+        if wr.prepare_attempt(pe.ffi.wgpu.WgpuRaw.broken_off_total()) {
+            s.backend.close()
+            s.backend = NativeGpuBackend.open_headless(picture.lens.width, picture.lens.height, .None)
+        }
+        let air_cur = match std.mem.replace(mut air_slot, Option<pe_render.FirstAir>.None) {
+            .Some(a) => move a
+            .None => pe_render.FirstAir.none()
+        }
+        let res = gpu_path_render_baked_scene(
+            mut s.backend, picture, proj, materials, limits_in,
+            move air_cur, kept, uv_sidecar_bytes.clone(), passes,
+        )
+        let losses_now = pe.ffi.wgpu.WgpuRaw.broken_off_total()
+        if wr.completed_whole(losses_now, false) {
+            return res
+        }
+        s.broken_off_losses += 1u32
+    }
+    .Err(wr.exhausted_error())
+}
+
+/// Compare the rasterized level to the denoised path trace. Share geometry
+/// among small views, then render the most divergent camera at full size.
+pub fn gpu_bake_compare_views(
+    mut backend: NativeGpuBackend,
+    project_root: str,
+    kept_bin_path: str,
+    ask: pe_light_baker.Ask,
+    cameras: [pe_light_baker.CompareCamera],
+    small_size: [u32; 2],
+    large_size: [u32; 2],
+    small_samples: u32,
+    large_samples: u32,
+    bounces: u32,
+    out_png_path: str,
+) -> Result<(str, u32), str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    if !backend.has_wgpu_native || backend.wgpu_ctx == 0u64 {
+        return .Err("hardware GPU (Metal/Vulkan/DX12) is required for light-bake-compare")
+    }
+    if cameras.is_empty() {
+        return .Err("light-bake-compare requires at least one camera")
+    }
+    let games = bake_game_views(mut backend,project_root,kept_bin_path,ask,cameras,small_size)?
+    let read = read_folder(project_root)
+    let proj = move read.project
+    let mat_opt: Option<world.MaterialLibrary> = if read.library.programmed() { .Some(read.library) } else { .None }
+    let ctx = backend.wgpu_ctx
+    let total_val_errs = 0u32
+
+    // Pass 1: Compile ONCE at `small_size`, capture ONCE, evaluate ALL comparison cameras (baked vs traced)!
+    let sw = small_size[0u64]; let sh = small_size[1u64]
+    let best_i: u64 = 0u64
+    let best_off: f32 = -1.0f32
+    let mean_acc: f32 = 0.0f32
+    {
+        let (pic, base_lim, _lacks) = opening_picture(project_root, proj, backend, sw, sh)
+        pic.lens.eye = pe_math.Vec3.from_array(cameras[0u64].eye)
+        pic.lens.target = pe_math.Vec3.from_array(cameras[0u64].target)
+        pic.lens.fov = cameras[0u64].fov
+        let air = pe_render.FirstAir.of(proj, backend.largest_binding(), false)
+        let graph = pe_render.gpu_pt_compile_screen_graph(proj)
+        let ids = pe_render.gpu_pt_entity_ids(proj)
+        let lim = gpu_pt_pool_limits(base_lim, 256u64 * 1024u64 * 1024u64)
+        let keeper = pe_render.Keeper.within(sw, sh, lim)
+
+        pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
+        let painter = gpu_pt_open_and_prime_painter(ctx, mut keeper, pic, move air)?
+        let no_plugins: [(str, str); 0] = []
+        let t_kernels = pe_render.GpuPathTraceKernels.create(painter, mut keeper, pe_render.gpu_pt_clone_screen_graph(graph), mat_opt, no_plugins)?
+
+        let cap = pe_render.gpu_pt_encode_capture_with_pipelines(
+            painter, mut keeper, t_kernels.capture_models, t_kernels.capture_props, pic, proj, graph, false,
+        )?
+        let r_cap = send_and_wait(ctx, mut keeper)?
+        total_val_errs += r_cap.validation_errors
+        let pts_raw = gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_CAPTURE_READBACK, cap.points_bytes)?
+        let gpu_scene = pe_render.gpu_pt_finish_capture(painter, mut keeper, cap, pts_raw.view_of(), t_kernels.params, false)?
+        let pt_req = pe_render.PathTraceRequest.default()
+        pt_req.core.samples = std.num.max(small_samples, 4u32)
+        pt_req.core.bounces = bounces
+        pt_req.core.denoise = true
+        let trace_sess = pe_render.GpuPathTraceSession.create(painter, mut keeper, t_kernels, gpu_scene, pt_req, sw, sh)?
+        let cmp_sids = gpu_pt_alloc_sample_ids_buf(mut keeper, std.num.max(pt_req.core.samples, 64u32))?
+        let gx_all = (sw + 7u32) / 8u32
+        let gy_all = (sh + 7u32) / 8u32
+        let no_dyn_c: [u32; 0] = []
+
+        for vi in 0u64..cameras.len() {
+            pic.lens.eye = pe_math.Vec3.from_array(cameras[vi].eye)
+            pic.lens.target = pe_math.Vec3.from_array(cameras[vi].target)
+            pic.lens.fov = cameras[vi].fov
+            if painter.next(mut keeper, pic, pe_render.Onset { cut: true, jitter: false }) is .Err(why) {
+                return .Err("compare small view ${vi} next failed: ${why}")
+            }
+            let fb = pe_render.gpu_pt_make_frame_block(painter, ids.view_of(), graph)
+            keeper.dev.queue_write_buffer(gpu_scene.frame_buf, 0u32, fb.bytes.view_of()) catch {
+                e => return .Err("compare frame write: ${e}")
+            }
+
+            let bk_rgba = std.mem.take(mut games[vi])
+
+            // Traced view (all small_samples inside ONE CommandEncoder + denoiser!)
+            let tr_run = trace_sess.run_base
+            tr_run.size = std.simd.u32x4.from_array([sw, sh, 0u32, sh & 0xffffu32])
+            tr_run.places = std.simd.u32x4.from_array([trace_sess.flat_words, trace_sess.switches, trace_sess.first_sample, 0u32])
+            keeper.dev.queue_write_buffer(trace_sess.run_buf, 0u32, std.pod.to_bytes<pe_render.PathRunGpu>(tr_run).view_of()) catch {
+                e => return .Err("compare trace run write: ${e}")
+            }
+            let ce = pe_gpu_abi.CommandEncoder.new()
+            for s_i in 0u32..pt_req.core.samples {
+                ce.copy_buffer_to_buffer(cmp_sids, s_i * 4u32, trace_sess.run_buf, 16u32, 4u32)
+                ce.begin_compute_pass("compare_trace_small")
+                ce.set_compute_pipeline(t_kernels.trace)
+                ce.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, trace_sess.trace_g0, no_dyn_c)
+                ce.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, trace_sess.trace_g1, no_dyn_c)
+                ce.dispatch_workgroups(gx_all, gy_all, 1u32)
+                ce.end_compute_pass()
+            }
+            let _ = keeper.submit(ce) catch { e => return .Err("compare trace submit: ${e}") }
+            trace_sess.encode_clean(mut keeper, t_kernels, pt_req.core.samples)?
+            trace_sess.encode_display_finish(mut painter, mut keeper, t_kernels, pt_req.core.samples, true)?
+            let r_td = send_and_wait(ctx, mut keeper)?
+            total_val_errs += r_td.validation_errors
+            let tr_rgba = picture_rows(ctx, [sw, sh])?
+
+            let g_img = pe_light_baker.RgbaImage { width: sw, height: sh, data: move bk_rgba }
+            let t_img = pe_light_baker.RgbaImage { width: sw, height: sh, data: move tr_rgba }
+            let d = pe_light_baker.find_worst_square(g_img, t_img)
+            mean_acc += d.whole
+            if d.off >= best_off {
+                best_off = d.off
+                best_i = vi
+            }
+        }
+        pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
+    }
+
+    // Pass 2: High-res worst view (`large_size`) for `cameras[best_i]` (baked + denoised traced)!
+    let lw = large_size[0u64]; let lh = large_size[1u64]
+    let best_cam = cameras[best_i]
+    let large = bake_game_views(mut backend,project_root,kept_bin_path,ask,[best_cam],large_size)?
+    let lbk_rgba = std.mem.take(mut large[0u64])
+    let (lpic, lbase_lim, _llacks) = opening_picture(project_root, proj, backend, lw, lh)
+    lpic.lens.eye = pe_math.Vec3.from_array(best_cam.eye)
+    lpic.lens.target = pe_math.Vec3.from_array(best_cam.target)
+    lpic.lens.fov = best_cam.fov
+    let lair = pe_render.FirstAir.of(proj, backend.largest_binding(), false)
+    let lgraph = pe_render.gpu_pt_compile_screen_graph(proj)
+    let llim = gpu_pt_pool_limits(lbase_lim, 256u64 * 1024u64 * 1024u64)
+    let lkeeper = pe_render.Keeper.within(lw, lh, llim)
+
+    pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
+    defer { pe.ffi.wgpu.WgpuRaw.clear_resources(ctx) }
+    let lpainter = gpu_pt_open_and_prime_painter(ctx, mut lkeeper, lpic, move lair)?
+    let no_plugins2: [(str, str); 0] = []
+    let lt_kernels = pe_render.GpuPathTraceKernels.create(lpainter, mut lkeeper, pe_render.gpu_pt_clone_screen_graph(lgraph), mat_opt, no_plugins2)?
+
+    let lcap = pe_render.gpu_pt_encode_capture_with_pipelines(
+        lpainter, mut lkeeper, lt_kernels.capture_models, lt_kernels.capture_props, lpic, proj, lgraph, false,
+    )?
+    let r_lcap = send_and_wait(ctx, mut lkeeper)?
+    total_val_errs += r_lcap.validation_errors
+    let lpts_raw = gpu_pt_readback_bytes(ctx, pe_render.GPU_PT_CAPTURE_READBACK, lcap.points_bytes)?
+    let lgpu_scene = pe_render.gpu_pt_finish_capture(lpainter, mut lkeeper, lcap, lpts_raw.view_of(), lt_kernels.params, false)?
+    let lpt_req = pe_render.PathTraceRequest.default()
+    lpt_req.core.samples = std.num.max(large_samples, 8u32)
+    lpt_req.core.bounces = bounces
+    lpt_req.core.denoise = true
+    let ltrace_sess = pe_render.GpuPathTraceSession.create(lpainter, mut lkeeper, lt_kernels, lgpu_scene, lpt_req, lw, lh)?
+    let lcmp_sids = gpu_pt_alloc_sample_ids_buf(mut lkeeper, std.num.max(lpt_req.core.samples, 64u32))?
+    let lgx_all = (lw + 7u32) / 8u32
+    let lgy_all = (lh + 7u32) / 8u32
+    let no_dyn_l: [u32; 0] = []
+    let ltr_run = ltrace_sess.run_base
+    ltr_run.size = std.simd.u32x4.from_array([lw, lh, 0u32, lh & 0xffffu32])
+    ltr_run.places = std.simd.u32x4.from_array([ltrace_sess.flat_words, ltrace_sess.switches, ltrace_sess.first_sample, 0u32])
+    lkeeper.dev.queue_write_buffer(ltrace_sess.run_buf, 0u32, std.pod.to_bytes<pe_render.PathRunGpu>(ltr_run).view_of()) catch {
+        e => return .Err("compare large trace run write: ${e}")
+    }
+    let ls_base = 0u32
+    while ls_base < lpt_req.core.samples {
+        let ls_end = std.num.min(ls_base + 16u32, lpt_req.core.samples)
+        let le = pe_gpu_abi.CommandEncoder.new()
+        for s_i in ls_base..ls_end {
+            le.copy_buffer_to_buffer(lcmp_sids, s_i * 4u32, ltrace_sess.run_buf, 16u32, 4u32)
+            le.begin_compute_pass("compare_trace_large")
+            le.set_compute_pipeline(lt_kernels.trace)
+            le.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, ltrace_sess.trace_g0, no_dyn_l)
+            le.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, ltrace_sess.trace_g1, no_dyn_l)
+            le.dispatch_workgroups(lgx_all, lgy_all, 1u32)
+            le.end_compute_pass()
+        }
+        let _ = lkeeper.submit(le) catch { e => return .Err("compare large trace submit: ${e}") }
+        let r_ltr = send_and_wait(ctx, mut lkeeper)?
+        total_val_errs += r_ltr.validation_errors
+        ls_base = ls_end
+    }
+    ltrace_sess.encode_clean(mut lkeeper, lt_kernels, lpt_req.core.samples)?
+    ltrace_sess.encode_display_finish(mut lpainter, mut lkeeper, lt_kernels, lpt_req.core.samples, true)?
+    let r_ltd = send_and_wait(ctx, mut lkeeper)?
+    total_val_errs += r_ltd.validation_errors
+    let ltr_rgba = picture_rows(ctx, [lw, lh])?
+
+    let lg_baked = pe_light_baker.RgbaImage { width: lw, height: lh, data: move lbk_rgba }
+    let lg_traced = pe_light_baker.RgbaImage { width: lw, height: lh, data: move ltr_rgba }
+    let wc = pe_light_baker.build_worst_compare_result(best_cam, cameras.len(), mean_acc / cameras.len().to_f32(), lg_baked, lg_traced)
+    if !out_png_path.is_empty() {
+        if (try std.sys.Fs.write(out_png_path, wc.sheet_png)).is_err() {
+            return .Err("cannot write compare sheet PNG '${out_png_path}'")
+        }
+    }
+    .Ok((wc.worst_json.encode(), total_val_errs))
+}

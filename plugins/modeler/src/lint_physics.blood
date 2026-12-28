@@ -1,0 +1,155 @@
+/// Authored physics supplies the same floor rays and rigid poses as the game.
+namespace pe_modeler
+
+fn lint_physics(p: world.Project, terrain: world.Terrain, all: Option<world.Project>, level: str) -> world.Physics fails { pe_plugin.PluginError } {
+    let config = match p.game.play { .Some(play) => play.physics.clone_config(), .None => world.PhysicsConfig.default() }
+    let physics = match world.Physics.with_body_limit(move config, p.budgets().world.bodies) {
+        .Ok(value) => move value
+        .Err(why) => fail lint_invalid(why)
+    }
+    let order = std.BTreeMap.new<str,u64>()
+    for i in 0..p.scene.entities.len() { order.insert(p.scene.entities[i].id.clone(), i) }
+    for (id, i) in move order.entries_cloned() {
+        let e = p.scene.entities[i]
+        let .Some(body) = e.body else { continue }
+        let position = pe_math.Vec3.from_array(e.transform.translation)
+        let rotation = pe_math.Quat.from_array(e.transform.rotation).normalize()
+        let at = i
+        let depth = 0u64
+        while p.scene.entities[at].parent is .Some(parent) {
+            depth += 1
+            if depth > order.len() { fail lint_invalid("Parent cycle at $id") }
+            let .Some(k) = order.get_cloned(parent) else { fail lint_invalid("No parent $parent") }
+            at = k
+            let tr = p.scene.entities[k].transform
+            let q = pe_math.Quat.from_array(tr.rotation).normalize()
+            position = pe_math.Vec3.from_array(tr.translation).add(q.mul_vec3(pe_math.Vec3.from_array(tr.scale).mul(position)))
+            rotation = q.mul_quat(rotation).normalize()
+        }
+        let root = p.scene.entities[at].transform.translation
+        position.y += terrain.height(root[0],root[2])
+        if physics.insert(id,body,position.to_array(),rotation.to_array()) is .Err(reason) { fail lint_invalid(reason) }
+    }
+    if all is .Some(original) && original.install_cell_solids(mut physics,terrain,level) is .Err(why) {
+        fail lint_invalid(why)
+    }
+    if physics.validate() is .Err(reason) { fail lint_invalid(reason) }
+    physics
+}
+
+fn lint_floor(s: LintScene, p: DVec3) -> bool {
+    if lint_ground(s,p.x,p.z) is .Some(h) && p.y < h { return false }
+    // A thin wall top is not a floor. An eye needs support in a half-metre circle.
+    for offset in [DVec3.ZERO,DVec3.X*0.25,-DVec3.X*0.25,DVec3.Z*0.25,-DVec3.Z*0.25] {
+        let filter = world.QueryFilter.default()
+        filter.limit = 1
+        let ray = world.PhysicsQuery.Ray { origin:body_row(p+offset),direction:[0.0f32,-1.0f32,0.0f32],distance:2.2f32,filter }
+        let .Ok(hits) = s.index.query(s.physics,s.terrain,ray) else { return false }
+        if hits.is_empty() { return false }
+    }
+    true
+}
+
+priv fn lint_shape(op:recipe.Op) -> kernel.Solid {
+    match try kernel.shapes.build(op) { .Ok((solid,_)) => move solid, .Err(_) => kernel.Solid.empty() }
+}
+
+priv fn lint_round(radius:f32, half:f32, center:[f32;3], axis:[f32;3], top:Option<f64>) -> kernel.Solid {
+    let s = lint_shape(.Cylinder { radius:radius.to_f64(),top,height:2.0*half.to_f64(),axis:.Y,segments:.Some(32) })
+    let turn = kernel.Quat.from_rotation_arc(DVec3.Y,kernel.normalize_or(body_vec(axis),DVec3.Y))
+    s.transform(kernel.Affine.from_rotation_translation(turn,body_vec(center)))
+    s
+}
+
+priv fn lint_soup(vertices:[[f32;3]], triangles:[[u16;3]]) -> kernel.Solid {
+    let s = kernel.Solid.empty()
+    let skin = s.surface(kernel.Surface.new("collider", .Free))
+    s.points = [body_vec(v) for v in vertices]
+    for t in triangles { s.triangle([t[0].to_u32(),t[1].to_u32(),t[2].to_u32()],skin) }
+    s
+}
+
+priv fn lint_solid(shape:world.Shape) -> kernel.Solid {
+    match shape {
+        .Box { half_extents } => lint_shape(.Box { size:(body_vec(half_extents)*2.0).to_array(),round:0.0,segments:.None })
+        .Sphere { radius } => lint_shape(.Sphere { radius:radius.to_f64(),segments:.Some(32) })
+        .Capsule { radius,half_height } => lint_shape(.Capsule {
+            radius:radius.to_f64(),height:2.0*(half_height.to_f64()+radius.to_f64()),axis:.Y,segments:.Some(32)
+        })
+        .Cylinder { radius,half_height,center,axis } => lint_round(radius,half_height,center,axis,.None)
+        .Cone { radius,half_height,center,axis } => lint_round(radius,half_height,center,axis,.Some(0.0))
+        .Convex { vertices,triangles } => lint_soup(vertices,triangles)
+        .Mesh { vertices,triangles } => lint_soup(vertices,triangles)
+        .Compound { parts } => {
+            let all = kernel.Solid.empty()
+            for part in parts { all.append(lint_solid(part)) }
+            all
+        }
+    }
+}
+
+fn lint_hulls(p:world.Project, mut s:LintScene) {
+    for e in p.scene.entities {
+        let .Some(body) = e.body else { continue }
+        if !body.enabled || body.sensor || body.kind == .Kinematic { continue }
+        let .Some(pose) = s.physics.pose(e.id) else { continue }
+        let solid = lint_solid(body.shape)
+        if solid.is_empty() { continue }
+        let place = kernel.Affine.from_rotation_translation(lint_quat(pose.rotation),body_vec(pose.translation))
+        let slot = s.shapes.len()
+        s.shapes.push(kernel.lint.Shape.new(solid))
+        let placed = kernel.lint.Placed.new(s.hulls.len(),slot,s.shapes,place)
+        s.hulls.push(LintHull { id:e.id.clone(), placed })
+    }
+}
+
+priv fn lint_far(mm:f64)->str {
+    let text = lint_length(mm)
+    if mm < 2.0 { text } else { "$text or more" }
+}
+
+fn lint_colliders(s:LintScene, mut out:Vec<LintFinding>) {
+    let drawn = [t.placed for t in s.things]
+    let colliders = [h.placed for h in s.hulls]
+    let off = |p:DVec3| -> bool { if lint_ground(s,p.x,p.z) is .Some(h) { p.y < h || p.y > h+2.0 } else { false } }
+    let found = kernel.check.each(s.hulls.len(), 8, |i:u64| -> Option<(str,LintFinding)> {
+        let h = s.hulls[i]
+        let who = LintWho { id:h.id.clone(),what:"body",at:h.placed.place.translation.to_array() }
+        let air = kernel.lint.outside(s.shapes,h.placed,drawn,2.0,off)
+        let short = kernel.lint.Side { worst:0.0,mean:0.0,at:DVec3.ZERO }
+        for t in s.things {
+            if t.skinned || t.id != h.id { continue }
+            who = lint_who(t)
+            let measured = kernel.lint.outside(s.shapes,t.placed,colliders,2.0,off)
+            if measured.worst > short.worst { short = measured }
+        }
+        let (side,message) = if air.worst >= short.worst {
+            (air, "The collider of `${h.id}` stands up to ${lint_far(air.worst)} outside of what is drawn, ${lint_length(air.mean)} on average. A player bumps into nothing there.")
+        } else {
+            (short, "`${h.id}` is drawn up to ${lint_far(short.worst)} outside of any collider, ${lint_length(short.mean)} on average. A player walks into it there.")
+        }
+        if side.worst <= 0.05 { return .None }
+        let .Some(b) = s.shapes[h.placed.shape].bounds else { return .None }
+        let size = [kernel.round(x * 100.0) for x in b.size().to_array()]
+        let key = "${who.what} ${std.json.encode(size)}"
+        let row = lint_finding("collider",[who],side.worst,side.at,message,"Fit it with model.build, or geometry.fit for an imported model.")
+        .Some((key,row))
+    })
+    let keys = Map.new<str,u64>()
+    let groups = Vec.new<(LintFinding,u64)>()
+    for item in move found {
+        if move item is .Some((key,row)) {
+            if keys.get_cloned(key) is .Some(index) {
+                groups[index].1 += 1
+                if row.mm > groups[index].0.mm { groups[index].0 = move row }
+            } else {
+                keys.insert(key,groups.len())
+                groups.push((row,0u64))
+            }
+        }
+    }
+    for (row,n) in move groups {
+        if n > 0 { row.message.push(" $n more `${row.who[0].what}` have the same collider.") }
+        out.push(move row)
+    }
+}

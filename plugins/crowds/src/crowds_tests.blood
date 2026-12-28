@@ -940,18 +940,41 @@ test "author_plugin_9_commands_all_10_presets_edit_validate_and_grants" {
     assert j_as_bool(jget_or_null(inv, "valid")) == .Some(false)
 
     // Grant enforcement on crowds.configure / crowds.clear / crowds.inspect / crowds.query
+    let run_crowds_auth = |mut c: pe_plugin.AuthorCtx, cmd: str, a: str| -> Result<str, pe_plugin.PluginError> {
+        for _ in 0u32..16u32 {
+            let r = try pe_plugin.AuthorPlugin.execute_command(ap, mut c, cmd, a)
+            if r is .Err(.Waiting) {
+                if c.take_open() is .Some(ask) {
+                    c.answer(move ask, .Nothing)
+                    continue
+                }
+            }
+            return r
+        }
+        .Err(.Waiting)
+    }
+
     let unpriv = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty(), "rev0")
-    assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut unpriv, "crowds.configure", "{\"value\":{\"active\":true}}")).is_err()
-    assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut unpriv, "crowds.inspect", "{}")).is_err()
-    assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut unpriv, "crowds.query", "{}")).is_err()
+    assert run_crowds_auth(mut unpriv, "crowds.configure", "{\"value\":{\"active\":true}}").is_err()
+    assert run_crowds_auth(mut unpriv, "crowds.inspect", "{}").is_err()
+    assert run_crowds_auth(mut unpriv, "crowds.query", "{}").is_err()
 
     let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev1")
-    let r_cfg = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "crowds.configure", "{\"value\":{\"active\":true,\"budgets\":{\"maxMembers\":512}}}")?
+    let .Ok(r_cfg) = run_crowds_auth(mut ctx, "crowds.configure", "{\"value\":{\"active\":true,\"budgets\":{\"maxMembers\":512}}}") else {
+        assert false; return
+    }
     assert j_as_u64(jget_or_null(jget_or_null(parse_json_str(r_cfg)?, "details"), "maxMembers")) == .Some(512u64)
-    let r_ins = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "crowds.inspect", "{}")?
+    let .Ok(r_ins) = run_crowds_auth(mut ctx, "crowds.inspect", "{}") else { assert false; return }
     assert j_as_bool(jget_or_null(parse_json_str(r_ins)?, "configured")) == .Some(true)
-    let r_clr = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "crowds.clear", "{}")?
+    let .Ok(r_clr) = run_crowds_auth(mut ctx, "crowds.clear", "{}") else { assert false; return }
     assert j_as_bool(jget_or_null(jget_or_null(parse_json_str(r_clr)?, "details"), "cleared")) == .Some(true)
+
+    // Real embedded WGSL shaders (zero stand-in shaders!)
+    let linked = crowd_all_linked_shaders()
+    assert linked[0u64].0 == "tiers.wgsl" && linked[0u64].1.contains("scaled_distance") && linked[0u64].1.contains("member % 8u")
+    assert linked[1u64].0 == "district.wgsl" && linked[1u64].1.contains("phase_hash") && linked[1u64].1.contains("aerial_transmittance")
+    assert linked[2u64].0 == "shadows.wgsl" && linked[2u64].1.contains("long_cast") && linked[2u64].1.contains("f.clip")
+    assert linked[3u64].0 == "figures.wgsl" && linked[3u64].1.contains("fn person(") && linked[3u64].1.contains("fn animal(")
 }
 
 // ============================================================================

@@ -1,0 +1,367 @@
+/// Unit tests for model material map cooking (`detailEdge`, `virtualEdge`, 4-plane `reliefMap`,
+/// `MAT_FLAG_CUTOUT`, `emissive_map`), KHR Glass/Clearcoat shading (`shell.glb`), hair `groom`
+/// strand generation (`hair.glb`), `liveCloth` (`flag.glb`), and end-to-end `art.cook_scene`.
+namespace pe_importers
+
+priv fn mmt_make_solid_png(edge: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let px = edge.to_u64() * edge.to_u64()
+    let rgba = Vec.with_capacity<u8>(px * 4u64)
+    for i in 0u64..px {
+        // Subtle 1-texel pattern so JPEG/PNG encode is non-degenerate
+        let stripe = if (i % 16u64) == 0u64 { 12u8 } else { 0u8 }
+        rgba.push(if r > stripe { r - stripe } else { r })
+        rgba.push(g)
+        rgba.push(b)
+        rgba.push(a)
+    }
+    art.png_encode_rgba(rgba.view_of(), edge, edge) catch { _ => Vec.new<u8>() }
+}
+
+priv fn mmt_pack_glb(json_str: str, bin_data: [u8]) -> Vec<u8> {
+    let jb: [u8] = json_str
+    let jpad = (4u64 - (jb.len() % 4u64)) % 4u64
+    let jlen = jb.len() + jpad
+    let bpad = (4u64 - (bin_data.len() % 4u64)) % 4u64
+    let blen = bin_data.len() + bpad
+    let total = 12u64 + 8u64 + jlen + 8u64 + blen
+    let out = Vec.with_capacity<u8>(total)
+    push_str_bytes(mut out, "glTF")
+    push_u32_le(mut out, 2u32)
+    push_u32_le(mut out, total.to_u32())
+    push_u32_le(mut out, jlen.to_u32())
+    push_str_bytes(mut out, "JSON")
+    push_bytes(mut out, jb)
+    for _ in 0u64..jpad { out.push(32u8) }
+    push_u32_le(mut out, blen.to_u32())
+    out.push(66u8); out.push(73u8); out.push(78u8); out.push(0u8) // "BIN\0"
+    push_bytes(mut out, bin_data)
+    for _ in 0u64..bpad { out.push(0u8) }
+    out
+}
+
+priv fn mmt_push_quad_geometry(mut bin: Vec<u8>) -> (u64, u64, u64, u64, u64, u64, u64, u64) {
+    // Positions (4 x vec3 f32 = 48 bytes)
+    let pos_off = bin.len()
+    let corners: [[f32; 3]; 4] = [
+        [-2.0f32, 0.0f32, 0.0f32],
+        [ 2.0f32, 0.0f32, 0.0f32],
+        [ 2.0f32, 4.0f32, 0.0f32],
+        [-2.0f32, 4.0f32, 0.0f32],
+    ]
+    for i in 0u64..4u64 {
+        push_f32_le(mut bin, corners[i][0u64])
+        push_f32_le(mut bin, corners[i][1u64])
+        push_f32_le(mut bin, corners[i][2u64])
+    }
+    let pos_len = bin.len() - pos_off
+
+    // Normals (4 x vec3 f32 = 48 bytes)
+    let nrm_off = bin.len()
+    for _ in 0u64..4u64 {
+        push_f32_le(mut bin, 0.0f32); push_f32_le(mut bin, 0.0f32); push_f32_le(mut bin, 1.0f32)
+    }
+    let nrm_len = bin.len() - nrm_off
+
+    // UVs (4 x vec2 f32 = 32 bytes)
+    let uv_off = bin.len()
+    let uvs: [[f32; 2]; 4] = [[0.0f32, 1.0f32], [1.0f32, 1.0f32], [1.0f32, 0.0f32], [0.0f32, 0.0f32]]
+    for i in 0u64..4u64 {
+        push_f32_le(mut bin, uvs[i][0u64]); push_f32_le(mut bin, uvs[i][1u64])
+    }
+    let uv_len = bin.len() - uv_off
+
+    // Indices (6 x u16 = 12 bytes)
+    let idx_off = bin.len()
+    let idx: [u16; 6] = [0u16, 1u16, 2u16, 2u16, 3u16, 0u16]
+    for i in 0u64..6u64 { push_u16_le(mut bin, idx[i]) }
+    let idx_len = bin.len() - idx_off
+    while (bin.len() % 4u64) != 0u64 { bin.push(0u8) }
+    (pos_off, pos_len, nrm_off, nrm_len, uv_off, uv_len, idx_off, idx_len)
+}
+
+priv fn mmt_make_walls_glb(tex_edge: u32) -> Vec<u8> {
+    let bin = Vec.new<u8>()
+    let (po, pl, no, nl, uo, ul, io, il) = mmt_push_quad_geometry(mut bin)
+    let img0 = mmt_make_solid_png(tex_edge, 180u8, 90u8, 60u8, 255u8)
+    let img1 = mmt_make_solid_png(tex_edge, 70u8, 140u8, 195u8, 255u8)
+    let img2 = mmt_make_solid_png(tex_edge, 128u8, 128u8, 255u8, 255u8)
+
+    let i0_off = bin.len(); push_bytes(mut bin, img0.view_of()); let i0_len = img0.len()
+    while (bin.len() % 4u64) != 0u64 { bin.push(0u8) }
+    let i1_off = bin.len(); push_bytes(mut bin, img1.view_of()); let i1_len = img1.len()
+    while (bin.len() % 4u64) != 0u64 { bin.push(0u8) }
+    let i2_off = bin.len(); push_bytes(mut bin, img2.view_of()); let i2_len = img2.len()
+    while (bin.len() % 4u64) != 0u64 { bin.push(0u8) }
+
+    // 3 primitives (grid, smooth, grid) sharing 2 materials, matching `virtual_texturing.py::walls`
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"material\":0,\"indices\":3,\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2}},{\"material\":1,\"indices\":3,\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2}},{\"material\":0,\"indices\":3,\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2}}]}],\"materials\":[{\"name\":\"grid\",\"pbrMetallicRoughness\":{\"metallicFactor\":0,\"roughnessFactor\":0.8,\"baseColorTexture\":{\"index\":0}}},{\"name\":\"smooth\",\"pbrMetallicRoughness\":{\"metallicFactor\":0,\"roughnessFactor\":0.8,\"baseColorTexture\":{\"index\":1}},\"normalTexture\":{\"index\":2}}],\"textures\":[{\"source\":0},{\"source\":1},{\"source\":2}],\"images\":[{\"mimeType\":\"image/png\",\"bufferView\":4},{\"mimeType\":\"image/png\",\"bufferView\":5},{\"mimeType\":\"image/png\",\"bufferView\":6}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":${po},\"byteLength\":${pl}},{\"buffer\":0,\"byteOffset\":${no},\"byteLength\":${nl}},{\"buffer\":0,\"byteOffset\":${uo},\"byteLength\":${ul}},{\"buffer\":0,\"byteOffset\":${io},\"byteLength\":${il}},{\"buffer\":0,\"byteOffset\":${i0_off},\"byteLength\":${i0_len}},{\"buffer\":0,\"byteOffset\":${i1_off},\"byteLength\":${i1_len}},{\"buffer\":0,\"byteOffset\":${i2_off},\"byteLength\":${i2_len}}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"min\":[-2,0,0],\"max\":[2,4,0]},{\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},{\"bufferView\":2,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},{\"bufferView\":3,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}],\"buffers\":[{\"byteLength\":${bin.len()}}]}"
+    mmt_pack_glb(json, bin.view_of())
+}
+
+priv fn mmt_make_panels_glb(tex_edge: u32) -> Vec<u8> {
+    let bin = Vec.new<u8>()
+    let (po, pl, no, nl, uo, ul, io, il) = mmt_push_quad_geometry(mut bin)
+    let brick_col = mmt_make_solid_png(tex_edge, 150u8, 70u8, 50u8, 255u8)
+    let brick_h = mmt_make_solid_png(tex_edge, 180u8, 180u8, 180u8, 255u8)
+    let leaf_col = mmt_make_solid_png(tex_edge, 200u8, 30u8, 190u8, 220u8)
+    let leaf_glow = mmt_make_solid_png(tex_edge, 40u8, 255u8, 240u8, 255u8)
+
+    let i0_off = bin.len(); push_bytes(mut bin, brick_col.view_of()); let i0_len = brick_col.len()
+    while (bin.len() % 4u64) != 0u64 { bin.push(0u8) }
+    let i1_off = bin.len(); push_bytes(mut bin, brick_h.view_of()); let i1_len = brick_h.len()
+    while (bin.len() % 4u64) != 0u64 { bin.push(0u8) }
+    let i2_off = bin.len(); push_bytes(mut bin, leaf_col.view_of()); let i2_len = leaf_col.len()
+    while (bin.len() % 4u64) != 0u64 { bin.push(0u8) }
+    let i3_off = bin.len(); push_bytes(mut bin, leaf_glow.view_of()); let i3_len = leaf_glow.len()
+    while (bin.len() % 4u64) != 0u64 { bin.push(0u8) }
+
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"material\":0,\"indices\":3,\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2}},{\"material\":1,\"indices\":3,\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2}}]}],\"materials\":[{\"name\":\"bricks\",\"pbrMetallicRoughness\":{\"metallicFactor\":0,\"roughnessFactor\":0.85,\"baseColorTexture\":{\"index\":0}},\"extras\":{\"psychoengine\":{\"version\":1,\"height\":{\"index\":1},\"heightMm\":20}}},{\"name\":\"leaves\",\"alphaMode\":\"MASK\",\"alphaCutoff\":0.5,\"emissiveFactor\":[1,1,1],\"emissiveTexture\":{\"index\":3},\"pbrMetallicRoughness\":{\"metallicFactor\":0,\"roughnessFactor\":0.7,\"baseColorTexture\":{\"index\":2}}}],\"textures\":[{\"source\":0},{\"source\":1},{\"source\":2},{\"source\":3}],\"images\":[{\"mimeType\":\"image/png\",\"bufferView\":4},{\"mimeType\":\"image/png\",\"bufferView\":5},{\"mimeType\":\"image/png\",\"bufferView\":6},{\"mimeType\":\"image/png\",\"bufferView\":7}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":${po},\"byteLength\":${pl}},{\"buffer\":0,\"byteOffset\":${no},\"byteLength\":${nl}},{\"buffer\":0,\"byteOffset\":${uo},\"byteLength\":${ul}},{\"buffer\":0,\"byteOffset\":${io},\"byteLength\":${il}},{\"buffer\":0,\"byteOffset\":${i0_off},\"byteLength\":${i0_len}},{\"buffer\":0,\"byteOffset\":${i1_off},\"byteLength\":${i1_len}},{\"buffer\":0,\"byteOffset\":${i2_off},\"byteLength\":${i2_len}},{\"buffer\":0,\"byteOffset\":${i3_off},\"byteLength\":${i3_len}}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"min\":[-2,0,0],\"max\":[2,4,0]},{\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},{\"bufferView\":2,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},{\"bufferView\":3,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}],\"buffers\":[{\"byteLength\":${bin.len()}}]}"
+    mmt_pack_glb(json, bin.view_of())
+}
+
+priv fn mmt_make_hair_cards_glb() -> Vec<u8> {
+    // 12 hanging hair cards (6 rows each), matching `tests/e2e/first_use.py::hair`
+    let bin = Vec.new<u8>()
+    let n: u32 = 6u32
+    let cards: u32 = 12u32
+    let verts_per_card = (n + 1u32) * 2u32
+    let total_verts = cards * verts_per_card
+    let tris_per_card = n * 2u32
+    let total_indices = cards * tris_per_card * 3u32
+
+    let pos_off = bin.len()
+    for card in 0u32..cards {
+        for y in 0u32..(n + 1u32) {
+            for u in 0u32..2u32 {
+                let px = (card.to_f32() + 0.1f32 + 0.8f32 * u.to_f32()) / 6.0f32 + 1.0f32
+                let py = 3.0f32 - 1.6f32 * y.to_f32() / n.to_f32()
+                let pz = 1.0f32 + 0.1f32 * y.to_f32() / n.to_f32()
+                push_f32_le(mut bin, px); push_f32_le(mut bin, py); push_f32_le(mut bin, pz)
+            }
+        }
+    }
+    let pos_len = bin.len() - pos_off
+
+    let nrm_off = bin.len()
+    for _ in 0u32..total_verts {
+        push_f32_le(mut bin, 0.0f32); push_f32_le(mut bin, 0.0f32); push_f32_le(mut bin, 1.0f32)
+    }
+    let nrm_len = bin.len() - nrm_off
+
+    let uv_off = bin.len()
+    for _ in 0u32..cards {
+        for y in 0u32..(n + 1u32) {
+            for u in 0u32..2u32 {
+                push_f32_le(mut bin, u.to_f32())
+                push_f32_le(mut bin, y.to_f32() / n.to_f32())
+            }
+        }
+    }
+    let uv_len = bin.len() - uv_off
+
+    let idx_off = bin.len()
+    for card in 0u32..cards {
+        let first = card * verts_per_card
+        for y in 0u32..n {
+            let a = (first + y * 2u32).to_u16()
+            push_u16_le(mut bin, a); push_u16_le(mut bin, a + 2u16); push_u16_le(mut bin, a + 1u16)
+            push_u16_le(mut bin, a + 1u16); push_u16_le(mut bin, a + 2u16); push_u16_le(mut bin, a + 3u16)
+        }
+    }
+    let idx_len = bin.len() - idx_off
+    while (bin.len() % 4u64) != 0u64 { bin.push(0u8) }
+
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"material\":0,\"indices\":3,\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2}}]}],\"materials\":[{\"name\":\"hair\",\"doubleSided\":true,\"pbrMetallicRoughness\":{\"metallicFactor\":0,\"roughnessFactor\":0.9,\"baseColorFactor\":[0.7,0.1,0.1,1]}}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":${pos_off},\"byteLength\":${pos_len}},{\"buffer\":0,\"byteOffset\":${nrm_off},\"byteLength\":${nrm_len}},{\"buffer\":0,\"byteOffset\":${uv_off},\"byteLength\":${uv_len}},{\"buffer\":0,\"byteOffset\":${idx_off},\"byteLength\":${idx_len}}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":${total_verts},\"type\":\"VEC3\",\"min\":[1,1.4,1],\"max\":[3.1,3,1.1]},{\"bufferView\":1,\"componentType\":5126,\"count\":${total_verts},\"type\":\"VEC3\"},{\"bufferView\":2,\"componentType\":5126,\"count\":${total_verts},\"type\":\"VEC2\"},{\"bufferView\":3,\"componentType\":5123,\"count\":${total_indices},\"type\":\"SCALAR\"}],\"buffers\":[{\"byteLength\":${bin.len()}}]}"
+    mmt_pack_glb(json, bin.view_of())
+}
+
+priv fn mmt_make_shell_glass_glb() -> Vec<u8> {
+    let bin = Vec.new<u8>()
+    let (po, pl, no, nl, uo, ul, io, il) = mmt_push_quad_geometry(mut bin)
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"material\":0,\"indices\":3,\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2}}]}],\"materials\":[{\"name\":\"shell\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,1,1,1],\"metallicFactor\":0,\"roughnessFactor\":0},\"extensions\":{\"KHR_materials_transmission\":{\"transmissionFactor\":0.72}}}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":${po},\"byteLength\":${pl}},{\"buffer\":0,\"byteOffset\":${no},\"byteLength\":${nl}},{\"buffer\":0,\"byteOffset\":${uo},\"byteLength\":${ul}},{\"buffer\":0,\"byteOffset\":${io},\"byteLength\":${il}}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"min\":[-2,0,0],\"max\":[2,4,0]},{\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},{\"bufferView\":2,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},{\"bufferView\":3,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}],\"buffers\":[{\"byteLength\":${bin.len()}}]}"
+    mmt_pack_glb(json, bin.view_of())
+}
+
+priv fn mmt_make_clearcoat_glb() -> Vec<u8> {
+    let bin = Vec.new<u8>()
+    let (po, pl, no, nl, uo, ul, io, il) = mmt_push_quad_geometry(mut bin)
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"material\":0,\"indices\":3,\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2}}]}],\"materials\":[{\"name\":\"lacquer\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.8,0.1,0.1,1],\"metallicFactor\":0,\"roughnessFactor\":0.4},\"extensions\":{\"KHR_materials_ior\":{\"ior\":1.6},\"KHR_materials_clearcoat\":{\"clearcoatFactor\":0.85,\"clearcoatRoughnessFactor\":0.12}}}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":${po},\"byteLength\":${pl}},{\"buffer\":0,\"byteOffset\":${no},\"byteLength\":${nl}},{\"buffer\":0,\"byteOffset\":${uo},\"byteLength\":${ul}},{\"buffer\":0,\"byteOffset\":${io},\"byteLength\":${il}}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"min\":[-2,0,0],\"max\":[2,4,0]},{\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},{\"bufferView\":2,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},{\"bufferView\":3,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}],\"buffers\":[{\"byteLength\":${bin.len()}}]}"
+    mmt_pack_glb(json, bin.view_of())
+}
+
+test "import_model_walls_detail_edge_and_virtual_edge_maps_and_reports" {
+    let glb = mmt_make_walls_glb(1024u32)
+
+    // 1. Detail edge path (`textureEdge: 2048` on 1024px source -> `detailEdge: 1024`, 2 deduplicated maps across 3 prims)
+    // Keep every authored slot to check the third primitive's texture index.
+    // The default static merge is exercised separately below.
+    let det = import_model_asset("walls.glb", glb.view_of(), "{\"visual\":true,\"textureEdge\":2048,\"mergeStatic\":false}")?
+    std.test.assert_eq("walls detail maps count", det.model_file.maps.len(), 2u64)
+    assert det.model_file.model.pieces.len() == 3u64
+    assert det.model_file.model.pieces[0u64].material.texture == .Some(0u32)
+    assert det.model_file.model.pieces[1u64].material.texture == .Some(1u32)
+    assert det.model_file.model.pieces[2u64].material.texture == .Some(0u32)
+    for mi in 0u64..2u64 {
+        let tiles = art.parse_material_stream(det.model_file.maps[mi].view_of()) catch { _ => { assert false; return } }
+        let d_edge = art.check_detail_stack(tiles.view_of()) catch { _ => { assert false; return } }
+        assert d_edge == .Some(1024u32)
+        let vps = art.stream_virtual_pages(det.model_file.maps[mi].view_of()) catch { _ => { assert false; return } }
+        assert vps.is_empty()
+    }
+    let det_rep = std.json.Value.parse(det.report_json) catch { _ => { assert false; return } }
+    assert det_rep.get_view("textureDetail") is .Some(_)
+    assert det_rep.get_view("virtualTexture") is .None
+
+    // 2. Automatic virtual path (`textureEdge: 4096` -> `cap >= 4096` routes through `MVP1` virtual pages!)
+    let virt = import_model_asset("tiles.glb", glb.view_of(), "{\"visual\":true,\"textureEdge\":4096}")?
+    std.test.assert_eq("tiles virtual maps count", virt.model_file.maps.len(), 2u64)
+    assert virt.model_file.model.pieces.len() == 2u64
+    assert virt.model_file.model.pieces[0u64].material.texture == .Some(0u32)
+    assert virt.model_file.model.pieces[1u64].material.texture == .Some(1u32)
+    assert virt.model_file.model.pieces[0u64].count == 2u32 * virt.model_file.model.pieces[1u64].count
+    assert virt.model_file.model.rig.nodes.is_empty()
+    for mi in 0u64..2u64 {
+        let tiles = art.parse_material_stream(virt.model_file.maps[mi].view_of()) catch { _ => { assert false; return } }
+        let d_edge = art.check_detail_stack(tiles.view_of()) catch { _ => { assert false; return } }
+        assert d_edge is .None
+        let vps = art.stream_virtual_pages(virt.model_file.maps[mi].view_of()) catch { _ => { assert false; return } }
+        let ve = art.check_virtual_pages(vps.view_of(), tiles[0u64].flags) catch { _ => { assert false; return } }
+        assert ve == .Some(1024u32)
+        assert vps.len() == 4u64 // 1024px -> 1 level, 8/4 = 2 -> 2x2 = 4 virtual pages
+    }
+    let virt_rep = std.json.Value.parse(virt.report_json) catch { _ => { assert false; return } }
+    assert virt_rep.get_view("virtualTexture") is .Some(_)
+    assert virt_rep.get_view("textureDetail") is .Some(_)
+}
+
+test "import_model_panels_virtual_relief_cutout_emissive_and_cook_scene_scenery_json" {
+    let walls_glb = mmt_make_walls_glb(1024u32)
+    let panels_glb = mmt_make_panels_glb(1024u32)
+
+    let walls_det = import_model_asset("walls.glb", walls_glb.view_of(), "{\"visual\":true,\"textureEdge\":2048}")?
+    let panels_virt = import_model_asset("panels.glb", panels_glb.view_of(), "{\"visual\":true,\"textureEdge\":1024,\"virtual\":true}")?
+
+    // Panels must have 4 maps: bricks colour, bricks 4-plane relief, leaves cutout colour, leaves emissive
+    std.test.assert_eq("panels maps count", panels_virt.model_file.maps.len(), 4u64)
+    let bricks_fin = panels_virt.model_file.model.pieces[0u64].material
+    let leaves_fin = panels_virt.model_file.model.pieces[1u64].material
+    assert bricks_fin.texture == .Some(0u32)
+    assert bricks_fin.relief_map == .Some(1u32)
+    assert std.f32.abs(bricks_fin.height - 0.02f32) < 1e-5f32
+    assert leaves_fin.texture == .Some(2u32)
+    assert leaves_fin.emissive_map == .Some(3u32)
+    assert leaves_fin.emissive_average is .Some(_)
+
+    // Check bricks relief virtual pages use 4-plane RELIEF_PLANES layout
+    let relief_vps = art.stream_virtual_pages(panels_virt.model_file.maps[1u64].view_of()) catch { _ => { assert false; return } }
+    assert relief_vps.len() == 4u64
+    for pi in 0u64..relief_vps.len() {
+        assert relief_vps[pi].layout == art.VT_RELIEF_PLANES
+    }
+    // Check leaves cutout flag (MAT_FLAG_CUTOUT = 64)
+    let leaves_tiles = art.parse_material_stream(panels_virt.model_file.maps[2u64].view_of()) catch { _ => { assert false; return } }
+    assert (leaves_tiles[0u64].flags & art.MAT_FLAG_CUTOUT) != 0u32
+    assert (leaves_tiles[0u64].flags & art.MAT_FLAG_ALPHA) != 0u32
+    assert (leaves_tiles[0u64].flags & art.MAT_FLAG_LEAVES) != 0u32
+
+    // Check import report has `virtualTexture` and `relief.materials.bricks.heightMm`
+    let prep = std.json.Value.parse(panels_virt.report_json) catch { _ => { assert false; return } }
+    assert prep.get_view("virtualTexture") is .Some(_)
+    let .Some(rel_v) = prep.get_view("relief") else { assert false; return }
+    let .Some(rel_mats) = rel_v.get_view("materials") else { assert false; return }
+    let .Some(bricks_rel) = rel_mats.get_view("bricks") else { assert false; return }
+    assert bricks_rel.get_view("heightMm") is .Some(_)
+
+    // End-to-end `art.cook_scene` check: verify `scenery.json` contains BOTH `detailEdge` and `virtualEdge` + `reliefMap` + `flags & 64`!
+    let scenes = pe_codec.SortedMap.new<str>()
+    let _ = scenes.insert("main", "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"walls\",\"name\":\"Walls\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,0,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Visual\":{\"kind\":\"model\",\"asset\":\"walls\"}}},{\"id\":\"panels\",\"name\":\"Panels\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[6,0,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Visual\":{\"kind\":\"model\",\"asset\":\"panels\"}}}],\"prefabs\":{}}")
+    let assets = pe_codec.SortedMap.new<str>()
+    let _ = assets.insert("walls", "{\"schema\":1,\"id\":\"walls\",\"format\":\"model\",\"source\":\"walls.model\",\"digest\":\"${walls_det.digest}\",\"bytes\":${walls_det.vmd1_bytes.len()}}")
+    let _ = assets.insert("panels", "{\"schema\":1,\"id\":\"panels\",\"format\":\"model\",\"source\":\"panels.model\",\"digest\":\"${panels_virt.digest}\",\"bytes\":${panels_virt.vmd1_bytes.len()}}")
+    let empty_m = pe_codec.SortedMap.new<str>()
+    let proj = world.read_project(world.ProjectTexts {
+        scripts: empty_m.clone(), material_functions: empty_m.clone(), materials: empty_m.clone(), material_instances: move empty_m
+        ui: "", game: "{\"schema\":1,\"id\":\"vt-test\",\"name\":\"VT Test\",\"scene\":\"main\"}"
+        scenes: move scenes, assets: move assets
+    }).project
+    let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let _ = sources.insert("walls", .Ok(move walls_det.vmd1_bytes))
+    let _ = sources.insert("panels", .Ok(move panels_virt.vmd1_bytes))
+    let cooked = art.cook_scene(proj, sources) catch { _ => { assert false; return } }
+    assert cooked.faults.is_empty()
+    let .Some(sc_bytes) = cooked.files.get_view("scenery.json") else { assert false; return }
+    let sc_json = std.json.Value.parse(std.text.from_utf8_lossy(sc_bytes.view_of())) catch { _ => { assert false; return } }
+    let .Some(.List { items: mats }) = sc_json.get_view("materials") else { assert false; return }
+    std.test.assert_eq("total cooked scenery material layers", mats.len(), 6u64)
+
+    let detail_count: u64 = 0u64
+    let virtual_count: u64 = 0u64
+    let found_relief = false
+    let found_cutout = false
+    for i in 0u64..mats.len() {
+        let m = mats[i]
+        if m.get_view("detailEdge") is .Some(dv) && dv.as_u64() == .Some(1024u64) { detail_count += 1u64 }
+        if m.get_view("virtualEdge") is .Some(vv) && vv.as_u64() == .Some(1024u64) { virtual_count += 1u64 }
+        if m.get_view("reliefMap") is .Some(rv) && !(rv is .Null) { found_relief = true }
+        if m.get_view("flags") is .Some(fv) {
+            if (fv.as_u64() ?? 0u64) & 64u64 != 0u64 { found_cutout = true }
+        }
+    }
+    std.test.assert_eq("detailEdge layers", detail_count, 2u64)
+    std.test.assert_eq("virtualEdge layers", virtual_count, 4u64)
+    assert found_relief && found_cutout
+}
+
+test "import_model_hair_groom_strands_and_live_cloth_flag" {
+    let hair_glb = mmt_make_hair_cards_glb()
+    let hair_settings = "{\"visual\":true,\"materials\":{\"hair\":{\"shading\":{\"family\":\"hair\",\"weight\":0.66,\"roughness\":0.47},\"groom\":{\"strands\":600,\"pixels\":32}}}}"
+    let cooked = import_model_asset("hair.glb", hair_glb.view_of(), hair_settings)?
+    let mf = cooked.model_file
+    assert std.f32.abs(mf.model.strand_pixels - 32.0f32) < 1e-4f32
+    std.test.assert_eq("hair pieces (cards + strands)", mf.model.pieces.len(), 2u64)
+    assert mf.model.pieces[0u64].tress == .Some(.Cards)
+    assert mf.model.pieces[1u64].tress == .Some(.Strands)
+    assert mf.model.pieces[1u64].count == 3u32 // stub in base stream
+    assert mf.model.detail is .Some(_)
+    assert mf.detail.vertices.len() > 600u64 * 2u64
+    let .Some(sh) = mf.model.pieces[0u64].material.shading else { assert false; return }
+    assert sh.family == .Hair
+    assert std.f32.abs(sh.weight - 0.66f32) < 1e-4f32
+    assert std.f32.abs(sh.roughness - 0.47f32) < 1e-4f32
+
+    let rep = std.json.Value.parse(cooked.report_json) catch { _ => { assert false; return } }
+    let .Some(gr) = rep.get_view("groom") else { assert false; return }
+    assert gr.get_view("strands") is .Some(sv) && sv.as_u64() == .Some(600u64)
+    assert gr.get_view("cards") is .Some(cv) && cv.as_u64() == .Some(12u64)
+
+    // Flag with liveCloth: true cooks cleanly and roundtrips
+    let flag_out = import_model_asset("flag.glb", hair_glb.view_of(), "{\"visual\":true,\"liveCloth\":true}")?
+    assert flag_out.model_file.model.pieces.len() == 1u64
+    assert flag_out.model_file.model.strand_pixels == 0.0f32
+}
+
+test "import_model_shell_glass_transmission_and_clearcoat_shading" {
+    let shell_glb = mmt_make_shell_glass_glb()
+    let cooked = import_model_asset("shell.glb", shell_glb.view_of(), "{\"visual\":true}")?
+    let fin = cooked.model_file.model.pieces[0u64].material
+    let .Some(sh) = fin.shading else { assert false; return }
+    assert sh.family == .Glass
+    assert std.f32.abs(sh.weight - 0.72f32) < 1e-4f32
+    assert std.f32.abs(sh.roughness - 0.0f32) < 1e-4f32
+    assert std.f32.abs(sh.ior - 1.5f32) < 1e-4f32
+    assert sh.transmission() > 0.5f32
+    assert fin.color[3u64] == 1.0f32
+
+    // Clearcoat + IOR
+    let coat_glb = mmt_make_clearcoat_glb()
+    let cc = import_model_asset("lacquer.glb", coat_glb.view_of(), "{\"visual\":true}")?
+    let .Some(csh) = cc.model_file.model.pieces[0u64].material.shading else { assert false; return }
+    assert csh.family == .Clearcoat
+    assert std.f32.abs(csh.weight - 0.85f32) < 1e-4f32
+    assert std.f32.abs(csh.roughness - 0.12f32) < 1e-4f32
+    assert std.f32.abs(csh.ior - 1.6f32) < 1e-4f32
+
+    // Explicit `shading: null` override clears glTF shading
+    let cleared = import_model_asset("shell.glb", shell_glb.view_of(), "{\"materials\":{\"shell\":{\"shading\":null}}}")?
+    assert cleared.model_file.model.pieces[0u64].material.shading is .None
+}

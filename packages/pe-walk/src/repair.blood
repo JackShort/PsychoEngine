@@ -138,7 +138,7 @@ pub fn MeshKeeper.new(move bake: NavMesh) -> MeshKeeper {
 pub fn MeshKeeper.mesh(k: MeshKeeper) -> view NavMesh { k.mesh }
 
 @deterministic
-pub fn MeshKeeper.step<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(mut k: MeshKeeper, terrain: G, physics: B, water: NavWaterSource, tick: u32) fails { NavError } {
+pub fn MeshKeeper.step<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(mut k: MeshKeeper, terrain: G, physics: B, water: W, tick: u32) fails { NavError } {
     if k.mesh.config.rebake_per_tick == 0u64 || k.mesh.is_tiled { return }
     let moved = k.repair.look(physics)
     if moved.is_empty() && !(k.repair.worked != tick && k.repair.busy()) { return }
@@ -184,12 +184,12 @@ fn MeshRepair.look<B: WalkBodies>(mut r: MeshRepair, physics: B) -> Vec<MovedBod
 
 /// One tick of the repair, for the bodies that `look` has found
 @deterministic
-fn MeshRepair.step<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
+fn MeshRepair.step<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(
     mut r: MeshRepair,
     mut mesh: NavMesh,
     terrain: G,
     physics: B,
-    water: NavWaterSource,
+    water: W,
     tick: u32,
     moved: [MovedBody],
 ) fails { NavError } {
@@ -327,14 +327,14 @@ fn MeshRepair.set_fixed(r: MeshRepair, mut mesh: NavMesh, moved: [MovedBody]) {
 
 /// Spends the columns of this tick, the lowest first, then the links
 @deterministic
-fn MeshRepair.rebuild<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
+fn MeshRepair.rebuild<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(
     mut r: MeshRepair,
     mesh: NavMesh,
     mut layers: Vec<NavLayer>,
     mut touched: Vec<Vec<u32>>,
     terrain: G,
     physics: B,
-    water: NavWaterSource,
+    water: W,
 ) fails { NavError } {
     let left = mesh.config.rebake_per_tick
     let places = r.near(layers, mesh.config, left, physics)
@@ -346,7 +346,7 @@ fn MeshRepair.rebuild<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
     let plain_index = physics.index(others)
     let plain: Among<G, X, B> = Among { ground: terrain, bodies: physics, index: plain_index }
     let vertical = r.vertical()
-    let ctx: BakeContext<G, X, B> = BakeContext {
+    let ctx: BakeContext<G, X, B, W> = BakeContext {
         terrain
         all
         soup
@@ -579,7 +579,7 @@ fn NavSpan.drop_link(mut s: NavSpan, tag: u16) { s.edges.retain(|e| !(e.link is 
 /// A diagonal passage between two spans of diagonal columns, where both ways round exist. It is tested from the
 /// lower row, as in the bake.
 @deterministic
-fn NavLayer.cross<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(mut layer: NavLayer, ctx: BakeContext<G, X, B>, links: [NavLink], m: u32, n: u32, mut touched: Vec<u32>) {
+fn NavLayer.cross<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(mut layer: NavLayer, ctx: BakeContext<G, X, B, W>, links: [NavLink], m: u32, n: u32, mut touched: Vec<u32>) {
     let w = layer.grid.width
     let lower = layer.spans[m.to_u64()].column / w < layer.spans[n.to_u64()].column / w
     let a = if lower { m } else { n }
@@ -601,9 +601,9 @@ fn NavLayer.cross<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(mut layer: 
 
 /// Gives an emptied column its floors and passages back. `room` is how many spans the mesh may still grow by.
 @deterministic
-fn NavLayer.rebuild_column<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
+fn NavLayer.rebuild_column<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(
     mut layer: NavLayer,
-    ctx: BakeContext<G, X, B>,
+    ctx: BakeContext<G, X, B, W>,
     config: WalkConfig,
     column: u64,
     mut room: u64,
@@ -664,7 +664,7 @@ fn NavLayer.rebuild_column<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
 
 /// Withdraws the generated links that start in a column and offers them again
 @deterministic
-fn NavLayer.reoffer_column<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(mut layer: NavLayer, ctx: BakeContext<G, X, B>, config: WalkConfig, column: u64, mut touched: Vec<u32>) {
+fn NavLayer.reoffer_column<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(mut layer: NavLayer, ctx: BakeContext<G, X, B, W>, config: WalkConfig, column: u64, mut touched: Vec<u32>) {
     let authored = config.links.len()
     for slot in 0u64..layer.columns[column].len() {
         let from = layer.columns[column][slot]
@@ -679,7 +679,7 @@ fn NavLayer.reoffer_column<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(mu
 
 /// Resolves every authored link again once the floor is whole
 @deterministic
-fn NavLayer.relink<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(mut layer: NavLayer, ctx: BakeContext<G, X, B>, config: WalkConfig, mut touched: Vec<u32>) {
+fn NavLayer.relink<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>, W: WaterColumns>(mut layer: NavLayer, ctx: BakeContext<G, X, B, W>, config: WalkConfig, mut touched: Vec<u32>) {
     for i in 0u64..config.links.len() {
         let old = layer.links[i].clone_res()
         let before = layer.held(old, i.to_u16())

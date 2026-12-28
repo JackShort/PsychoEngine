@@ -1,0 +1,144 @@
+/// Compare two closed or open surfaces in their common frame. Keep the
+/// unwelded corner attributes beside the welded tree used for distance.
+namespace pe_modeler
+
+@derive(Copy)
+priv struct CompareSpot {
+    face:u64
+    w:[f64;3]
+}
+@derive(Copy)
+priv struct ComparePair {
+    from:CompareSpot
+    to:CompareSpot
+    point:DVec3
+    nearest:DVec3
+    distance:f64
+    lean:f64
+    seen:bool
+}
+priv struct CompareGround {
+    body:kernel.check.Body
+    first:Vec<Option<CompareSpot>>
+    vertices:Vec<Vec3>
+    faces:Vec<BakeFace>
+    until:Vec<f64>
+    bounds:kernel.Bounds
+    open:u64
+    area:f64
+}
+
+priv fn compare_ground(set:MeshSet)->CompareGround {
+    let solid=kernel.Solid.empty()
+    let surface=solid.surface(kernel.Surface.new("mesh",unwrap.SurfaceKind.Flat))
+    let points=Vec.with_capacity<DVec3>(set.vertex_count())
+    for p in set.pieces {for x in p.positions {points.push(x)}}
+    let remap=mesh_point_ids(points)
+    for i in 0..remap.len() {
+        if remap[i].to_u64()==i {remap[i]=solid.point(points[i])}
+        else {remap[i]=remap[remap[i].to_u64()]}
+    }
+    let first=Vec.filled<Option<CompareSpot>>(points.len(),.None)
+    let faces=Vec.with_capacity<BakeFace>(set.triangle_count())
+    let until=Vec.with_capacity<f64>(set.triangle_count())
+    let area=0.0
+    let base=0u64
+    for i in 0..set.pieces.len() {
+        let p=set.pieces[i]
+        for j in 0..p.triangles.len() {
+            let tri=p.triangles[j]
+            let a=p.positions[tri[0].to_u64()]
+            let b=p.positions[tri[1].to_u64()]
+            let c=p.positions[tri[2].to_u64()]
+            let cross=DVec3.cross(b-a,c-a)
+            if cross.length_squared()<=1.0e-30 {continue}
+            let index=[0u32;3]
+            for k in 0..3 {
+                let v=base+tri[k].to_u64()
+                index[k]=remap[v]
+                if first[v] is .None {
+                    let w=[0.0f64;3]
+                    w[k]=1.0
+                    first[v]=.Some(CompareSpot{face:faces.len(),w})
+                }
+            }
+            solid.triangle(index,surface)
+            area+=cross.length()
+            until.push(area)
+            faces.push(BakeFace{piece:i,local:j,tri,normal:kernel.single.of(kernel.normalize_or(cross,DVec3.ZERO))})
+        }
+        base+=p.positions.len()
+    }
+    let open=solid.closure().open
+    let bounds=kernel.Bounds.of(points) ?? kernel.Bounds{min:DVec3.ZERO,max:DVec3.ZERO}
+    let vertices=[kernel.single.of(pt) for pt in points]
+    CompareGround{body:kernel.check.Body.new(solid),open,bounds,vertices:move vertices,first:move first,faces:move faces,until:move until,area}
+}
+
+/// SplitMix64. Generate the sequence before launching any nearest queries,
+/// so changing the worker count never changes which places are measured.
+priv fn compare_random(mut state:u64)->f64 {
+    state=state.wrapping_add(0x9e37_79b9_7f4a_7c15u64)
+    let z=state
+    z=(z^(z>>30)).wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
+    z=(z^(z>>27)).wrapping_mul(0x94d0_49bb_1331_11ebu64)
+    (z^(z>>31)).to_f64()/18446744073709551616.0
+}
+
+priv fn compare_spots(g:CompareGround,count:u64,seed:u64)->Vec<CompareSpot> {
+    let points=Vec.with_capacity<CompareSpot>(count+64)
+    if g.area<=0.0 {return points}
+    let state=seed
+    let t=0u64
+    for i in 0..count {
+        let at=(i.to_f64()+compare_random(mut state))/count.to_f64()*g.area
+        while t+1<g.until.len() && g.until[t]<at {t+=1}
+        let r=std.f64.sqrt(compare_random(mut state))
+        let v=compare_random(mut state)
+        points.push(CompareSpot{face:t,w:[1.0-r,r*(1.0-v),r*v]})
+    }
+    // Include extreme corners, where a flat face can be furthest away.
+    let n=std.num.max(count/200,50u64)
+    let turn=kernel.PI*(3.0-std.f64.sqrt(5.0))
+    let tips=kernel.check.each(n,8,|i:u64|->u64 {
+        let y=1.0-(i.to_f64()+0.5)*2.0/n.to_f64()
+        let r=std.f64.sqrt(1.0-y*y)
+        let a=turn*i.to_f64()
+        let way=Vec3.new((r*std.f64.cos(a)).to_f32(),y.to_f32(),(r*std.f64.sin(a)).to_f32())
+        let furthest= -std.f32.INFINITY
+        let found=0u64
+        for k in 0..g.vertices.len() {
+            let dot=Vec3.dot(g.vertices[k],way)
+            if dot>=furthest && g.first[k] is .Some(_) {found=k;furthest=dot}
+        }
+        found
+    })
+    tips.sort()
+    for i in 0..tips.len() {
+        if i>0 && tips[i-1]==tips[i] {continue}
+        if g.first[tips[i]] is .Some(s) {points.push(s)}
+    }
+    points
+}
+
+priv fn compare_normal(set:MeshSet,g:CompareGround,s:CompareSpot)->DVec3 {
+    let face=g.faces[s.face]
+    let p=set.pieces[face.piece]
+    if p.normals.len()!=p.positions.len() {return kernel.single.wide(face.normal)}
+    let n=Vec3.ZERO
+    for i in 0..3 {n+=kernel.single.of(p.normals[face.tri[i].to_u64()])*s.w[i].to_f32()}
+    kernel.normalize_or(kernel.single.wide(n),DVec3.ZERO)
+}
+
+priv fn compare_sample(g:CompareGround,p:DVec3)->(CompareSpot,DVec3,f64) {
+    let .Some(hit)=g.body.nearest(p,kernel.INFINITY) else {
+        return (CompareSpot{face:0,w:[1.0,0.0,0.0]},p,0.0)
+    }
+    let c=g.body.corners(hit.triangle)
+    let n=DVec3.cross(c[1]-c[0],c[2]-c[0])
+    let whole=n.length_squared()
+    let w=|x:DVec3,y:DVec3|->f64 {kernel.clamp(DVec3.dot(DVec3.cross(x-hit.point,y-hit.point),n)/whole,0.0,1.0)}
+    let u=w(c[1],c[2])
+    let v=w(c[2],c[0])
+    (CompareSpot{face:hit.triangle.to_u64(),w:[u,v,kernel.max(0.0,1.0-u-v)]},hit.point,std.f64.abs(hit.signed))
+}

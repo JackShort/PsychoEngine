@@ -1,65 +1,728 @@
 /// The one place where the window and the picture of a game meet. The window asks for nothing else, so
 /// what draws the picture can change behind these calls:
 ///
-///     open                 once for a card, at any tick of the game
-///     tick                 after each tick
+///     open / open_stage    once for a card, at any tick of the game
+///     tick                 after each tick (advances dynamic actor poses & particle emitters)
 ///     hear                 for each answer of `awaits` that the card has
-///     stream, then draw    for each picture
+///     stream, then draw    for each picture (interpolated camera, living poses, lamps, sky, particles)
+///     draw_ui              composites live `packages/interface` quads onto the finished frame
 ///     resize               once the window has kept another size for a moment
 ///     seen                 the finished picture, for the pass into the window
-///
-/// Today `pe_render.Painter` is behind them. It draws how the game begins, so a tick changes nothing and
-/// nobody waits for an answer. A project that cannot be played has no world, and `still` draws it.
-///
-/// Not compiled yet.
 namespace pe_player_desktop
 
-struct ShownScene {
-    picture: pe_render.Picture
-    painter: pe_render.Painter
+priv const UI_BLIT_WGSL: str = "@group(0) @binding(0) var ui_layer: texture_2d<f32>;\n@group(0) @binding(1) var ui_samp: sampler;\nstruct Corner { @builtin(position) at: vec4f, @location(0) uv: vec2f }\n@vertex fn corner(@builtin(vertex_index) i: u32) -> Corner {\n    let x = f32((i << 1u) & 2u);\n    let y = f32(i & 2u);\n    return Corner(vec4f(x * 2. - 1., 1. - y * 2., 0., 1.), vec2f(x, y));\n}\n@fragment fn over(c: Corner) -> @location(0) vec4f {\n    return textureSampleLevel(ui_layer, ui_samp, c.uv, 0.);\n}\n"
+
+priv const UI_BLIT_BLEND: pe_gpu_abi.Blend = pe_gpu_abi.Blend {
+    color: pe_gpu_abi.BlendPart {
+        src: pe_gpu_abi.FACTOR_SRC_ALPHA
+        dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA
+        op: pe_gpu_abi.BLEND_ADD
+    }
+    alpha: pe_gpu_abi.BlendPart {
+        src: pe_gpu_abi.FACTOR_ONE
+        dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA
+        op: pe_gpu_abi.BLEND_ADD
+    }
 }
 
-/// The size of the picture is the one of its lens.
+@derive(Copy)
+priv struct UiBlitPass {
+    size: [u32; 2]
+    target_format: u32
+    white: f32
+    layer: pe_gpu_abi.Image
+    target_view: pe_gpu_abi.ImageView
+    shader: pe_gpu_abi.ShaderModule
+    sampler: pe_gpu_abi.Sampler
+    pipeline: pe_gpu_abi.RenderPipeline
+    group: pe_gpu_abi.BindGroup
+}
+
+priv fn UiBlitPass.new(mut d: pe_gpu_abi.GpuDevice, size: [u32; 2], target_format: u32, white: f32) -> UiBlitPass fails { pe_gpu_abi.AbiError } {
+    let w = std.num.max<u32>(size[0u64], 1u32)
+    let h = std.num.max<u32>(size[1u64], 1u32)
+    let layer = d.create_image("ui_layer", pe_gpu_abi.ImageDesc {
+        width: w, height: h, format: pe_gpu_abi.FMT_BGRA8UNORM
+        usage: gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
+    })?
+    let target_view = d.create_image_view(layer, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    let source = if white>0.0f32 {
+        // The authored UI is sRGB. Convert it at the same white level as
+        // the scene when the native surface takes a linear scRGB picture.
+        std.text.replace(UI_BLIT_WGSL,"return textureSampleLevel(ui_layer, ui_samp, c.uv, 0.);",
+            "let v=textureSampleLevel(ui_layer,ui_samp,c.uv,0.); let rgb=select(v.rgb/12.92,pow((v.rgb+.055)/1.055,vec3f(2.4)),v.rgb>vec3f(.04045)); return vec4f(rgb*f32(${white}),v.a);")
+    } else { UI_BLIT_WGSL.clone() }
+    let sh = d.create_shader_module("ui_over_scene",source)?
+    let pipeline = d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "ui_over_scene", vertex: sh, vertex_entry: "corner", fragment: .Some(sh), fragment_entry: "over"
+        targets: [pe_gpu_abi.Target { format: target_format, blend: .Some(UI_BLIT_BLEND) }]
+    })?
+    let samp = d.create_wide_sampler(pe_gpu_abi.SamplerWide { mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR })?
+    let entries: [pe_gpu_abi.BindGroupEntry; 2] = [
+        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: target_view.id, offset: 0u32, size: 0u32 },
+        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: samp.id, offset: 0u32, size: 0u32 },
+    ]
+    let group = d.create_bind_group(pipeline.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, entries)?
+    UiBlitPass { size: [w, h], target_format, white, layer, target_view, shader: sh, sampler: samp, pipeline, group }
+}
+
+priv fn UiBlitPass.retire(b: UiBlitPass, mut d: pe_gpu_abi.GpuDevice) {
+    let _ = d.retire_resource(b.group.lease)
+    let _ = d.retire_resource(b.pipeline.lease)
+    let _ = d.retire_resource(b.sampler.lease)
+    let _ = d.retire_resource(b.shader.lease)
+    let _ = d.retire_resource(b.target_view.lease)
+    let _ = d.retire_resource(b.layer.lease)
+}
+
+/// Live scene bridge backing both `pe_stage.RunningScene` (full dynamic actors, skins, lamps,
+/// particles, streamed pages/textures) and direct `pe_render.Painter` fallback, plus optional
+/// `pe_render.UiOverlayPipelines` for compositing `packages/interface` HUD, pause menu & settings.
+struct ShownScene {
+    display_lens: Option<world.Lens> = .None
+    /// Active when opened via `ShownScene.open_stage` (length 0 or 1).
+    stage: Vec<pe_stage.RunningScene>
+    effects: DesktopEffects = DesktopEffects {}
+    /// Active when opened via `ShownScene.open` (length 0 or 1).
+    picture: Vec<pe_render.Picture>
+    painter: Vec<pe_render.Painter>
+    /// Lazily created UI overlay pipeline (`packages/render/src/ui_pass.blood`, real `ui.wgsl`).
+    ui_pipe: Option<pe_render.UiOverlayPipelines>
+    /// Offscreen `FMT_BGRA8UNORM` UI layer & alpha-composite pass onto `FMT_RGBA8UNORM` scene picture.
+    ui_blit: Option<UiBlitPass>
+    /// Live frame/tick telemetry.
+    pub ticks: u32
+    pub frames_drawn: u32
+    pub ui_quads_drawn: u32
+    arm: DesktopArm = DesktopArm.new()
+    menu: bool = false
+    pub last_eye: [f32; 3]
+    pub last_target: [f32; 3]
+    pub last_fov: f32
+    pub fresh: bool
+    jumped: Option<u32>
+    /// Active split-screen viewport rectangles `[x, y, w, h]` for the last drawn frame (`origin/main:lens::{split,place}`).
+    pub presented_views: Vec<[u32; 4]> = Vec.new<[u32; 4]>()
+    /// Active GPU presentation simulations (`liveCloth` & hair `Strands` grooms) in the loaded scene.
+    pub active_cloth: u64 = 0u64
+    pub active_grooms: u64 = 0u64
+    /// Live geometry-pool resize counter and frame number when the last resize completed.
+    pub geometry_resizes_seen: u64 = 0u64
+    pub geometry_resized_frame: Option<u32> = .None
+    /// Mesh-tracing scene summary and active hardware ray-query structures (`RayScene`).
+    pub mesh_tracing_enabled: bool = false
+    pub mesh_tracing_scene_json: Option<str> = .None
+    pub ray_scene: Option<pe_render.RayScene> = .None
+    /// When true, `Painter.present` and `UiBlitPass` target swapchain view `0` directly (`FMT_SWAPCHAIN`).
+    pub swapchain_present: bool = false
+    surface_format: u32 = pe_gpu_abi.FMT_BGRA8UNORM
+    surface_white: f32 = 0.0f32
+    cells: StreamedCellFeed = StreamedCellFeed {}
+    streaming: bool = false
+    last_shown: [u32; 2] = [0u32, 0u32]
+    last_drawn: [u32; 2] = [0u32, 0u32]
+    graphics: Option<pe_render.GraphicsSettings> = .None
+    aa: pe_render.AntiAliasing = .Tsr
+    relief_step: u32 = 0u32
+}
+
+/// Counts active cloth (`liveCloth: true` asset setting) and strand hair groom (`art.Tress.Strands`)
+/// placed instances in `cat` for `project`, matching `origin/main:crates/render/src/gpu_sim.rs` and
+/// `targets/player-web/src/scene_render.blood::count_presentation_sims`.
+pub fn count_presentation_sims(project: world.Project, cat: art.Catalogue) -> (u64, u64) {
+    let cloth_assets = std.Map.new<str, bool>()
+    let akeys = project.assets.keys_view()
+    for i in 0u64..akeys.len() {
+        let k = akeys[i]
+        if project.assets.get_view(k) is .Some(a) {
+            let st = a.settings.trim()
+            if !st.is_empty() {
+                if (try std.json.Value.parse(st)) is .Ok(v) {
+                    if v.get_view("liveCloth") is .Some(lc) && (lc.as_bool() ?? false) {
+                        let _ = cloth_assets.insert(k.clone(), true)
+                        if !a.source.is_empty() { let _ = cloth_assets.insert(a.source.clone(), true) }
+                    }
+                }
+            }
+        }
+    }
+    let model_has_cloth = Vec.filled<bool>(cat.models.len(), false)
+    let model_has_groom = Vec.filled<bool>(cat.models.len(), false)
+    for mi in 0u64..cat.models.len() {
+        let m: view art.Model = cat.models[mi]
+        if cloth_assets.lookup(m.source) is .Some(true) { model_has_cloth[mi] = true }
+        for pi in 0u64..m.pieces.len() {
+            if m.pieces[pi].tress == .Some(art.Tress.Strands) {
+                model_has_groom[mi] = true
+            }
+        }
+    }
+    let active_cloth: u64 = 0u64
+    let active_grooms: u64 = 0u64
+    for si in 0u64..cat.slots.len() {
+        let slot = cat.slots[si].to_u64()
+        if slot < cat.models.len() {
+            if model_has_cloth[slot] { active_cloth += 1u64 }
+            if model_has_groom[slot] { active_grooms += 1u64 }
+        }
+    }
+    (active_cloth, active_grooms)
+}
+
+/// Computes split-screen viewport rectangles `[x, y, w, h]` matching `origin/main:crates/render/src/lens.rs::{split, place}`.
+pub fn split_view_rects(players: u64, size: [u32; 2]) -> Vec<[u32; 4]> {
+    let w = size[0u64]
+    let h = size[1u64]
+    let rects = Vec.new<[f32; 4]>()
+    if players <= 1u64 {
+        rects.push([0.0f32, 0.0f32, 1.0f32, 1.0f32])
+    } else if players == 2u64 && w >= h {
+        rects.push([0.0f32, 0.0f32, 0.5f32, 1.0f32])
+        rects.push([0.5f32, 0.0f32, 0.5f32, 1.0f32])
+    } else if players == 2u64 {
+        rects.push([0.0f32, 0.0f32, 1.0f32, 0.5f32])
+        rects.push([0.0f32, 0.5f32, 1.0f32, 0.5f32])
+    } else if players <= 4u64 {
+        let grid: [[f32; 4]; 4] = [
+            [0.0f32, 0.0f32, 0.5f32, 0.5f32],
+            [0.5f32, 0.0f32, 0.5f32, 0.5f32],
+            [0.0f32, 0.5f32, 0.5f32, 0.5f32],
+            [0.5f32, 0.5f32, 0.5f32, 0.5f32],
+        ]
+        for i in 0u64..players { rects.push(grid[i]) }
+    } else {
+        let count = std.num.min<u64>(players, 16u64)
+        let cols = std.f32.ceil(std.f32.sqrt(count.to_f32())).to_u64()
+        let rows = (count + cols - 1u64) / cols
+        if h > w {
+            let tmp = cols
+            cols = rows
+            rows = tmp
+        }
+        for i in 0u64..count {
+            let c = i % cols
+            let r = i / cols
+            let x0 = c.to_f32() / cols.to_f32()
+            let x1 = (c + 1u64).to_f32() / cols.to_f32()
+            let y0 = r.to_f32() / rows.to_f32()
+            let y1 = (r + 1u64).to_f32() / rows.to_f32()
+            rects.push([x0, y0, x1 - x0, y1 - y0])
+        }
+    }
+    let out = Vec.with_capacity<[u32; 4]>(rects.len())
+    for i in 0u64..rects.len() {
+        let r = rects[i]
+        let x0 = std.num.min<u32>(std.f32.round(r[0u64] * w.to_f32()).to_u32(), w)
+        let y0 = std.num.min<u32>(std.f32.round(r[1u64] * h.to_f32()).to_u32(), h)
+        let x1 = std.num.min<u32>(std.f32.round((r[0u64] + r[2u64]) * w.to_f32()).to_u32(), w)
+        let y1 = std.num.min<u32>(std.f32.round((r[1u64] + r[3u64]) * h.to_f32()).to_u32(), h)
+        let pw = if x1 > x0 { x1 - x0 } else { 0u32 }
+        let ph = if y1 > y0 { y1 - y0 } else { 0u32 }
+        out.push([x0, y0, pw, ph])
+    }
+    out
+}
+
+/// Counts active local split-screen views from `a`. Returns `0` while a cutscene sequence owns the whole display.
+pub fn count_arcade_views(a: world.Arcade) -> u64 {
+    if a.runtime.sequences.is_active() { return 0u64 }
+    a.runtime.view_count().to_u64()
+}
+
+/// Opens a live `pe_stage.RunningScene` backed by a cooked `ScenePack`,
+/// giving every tick dynamic actor poses, interpolated cameras, dynamic lamps, sky, and particles.
+/// Caller owns the linear `art.PackFiles` / readers and passes `files` into `ShownScene.stream_stage`.
+pub fn ShownScene.open_stage(
+    mut k: pe_render.Keeper,
+    move pack: pe_stage.ScenePack,
+    a: world.Arcade,
+    move options: pe_stage.SceneOptions,
+) -> Result<ShownScene, str> {
+    let (active_cloth, active_grooms) = count_presentation_sims(pack.project, pack.catalogue)
+    options.retain_arm = true
+    let shoreline = pe_stock.DesktopPluginSet.static_water(pack.project)
+    pack.terrain_in_water(options.tier.is_compact(), move shoreline)
+    let running = pe_stage.RunningScene.open(mut k, move pack, a, move options)?
+    // Clear initial `options.pages` once `ModelPages` has opened so `SceneModels.stream` does not
+    // re-invoke `retarget()` on every subsequent frame.
+    running.options.pages = .None
+    running.picture.live = true
+    let eye = running.picture.lens.eye
+    let target = running.picture.lens.target
+    let fov = running.picture.lens.fov
+    let stage = Vec.with_capacity<pe_stage.RunningScene>(1u64)
+    stage.push(move running)
+    .Ok(ShownScene {
+        stage: move stage
+        picture: Vec.new<pe_render.Picture>()
+        painter: Vec.new<pe_render.Painter>()
+        ui_pipe: .None
+        ui_blit: .None
+        ticks: 0u32
+        frames_drawn: 0u32
+        ui_quads_drawn: 0u32
+        last_eye: [eye.x, eye.y, eye.z]
+        last_target: [target.x, target.y, target.z]
+        last_fov: fov
+        fresh: true
+        jumped: .None
+        active_cloth
+        active_grooms
+    })
+}
+
+/// Opens a direct `pe_render.Painter` scene from a staged `Picture` (`GamePicture.open`).
+/// Even in this mode, `draw` updates camera, weather, and elapsed seconds every frame.
 fn ShownScene.open(mut k: pe_render.Keeper, move picture: pe_render.Picture) -> Result<ShownScene, str> {
+    picture.live = true
+    let eye = picture.lens.eye
+    let target = picture.lens.target
+    let fov = picture.lens.fov
     match move pe_render.Painter.open(mut k, picture, pe_render.PainterOptions {}) {
-        .Ok(painter) => .Ok(ShownScene { picture: move picture, painter: move painter })
+        .Ok(painter) => {
+            let pics = Vec.with_capacity<pe_render.Picture>(1u64)
+            pics.push(move picture)
+            let pnts = Vec.with_capacity<pe_render.Painter>(1u64)
+            pnts.push(move painter)
+            .Ok(ShownScene {
+                stage: Vec.new<pe_stage.RunningScene>()
+                picture: move pics
+                painter: move pnts
+                ui_pipe: .None
+                ui_blit: .None
+                ticks: 0u32
+                frames_drawn: 0u32
+                ui_quads_drawn: 0u32
+                last_eye: [eye.x, eye.y, eye.z]
+                last_target: [target.x, target.y, target.z]
+                last_fov: fov
+                fresh: true
+                jumped: .None
+            })
+        }
         .Err(why) => .Err("the picture could not be prepared: ${why}")
     }
 }
 
-/// The world has gone on by a tick.
-fn ShownScene.tick(mut _s: ShownScene, _a: world.Arcade) {}
+/// Whether this scene is driven by the full live `pe_stage.RunningScene`.
+pub fn ShownScene.is_staged(s: ShownScene) -> bool { !s.stage.is_empty() }
 
-/// Requests to the card that have no answer yet, with the size of each answer in bytes
-fn ShownScene.awaits(_s: ShownScene) -> Vec<(u32, u64)> { Vec.new<(u32, u64)>() }
+/// Active `(activeCloth, activeGrooms)` presentation simulation counts for `inspect()`.
+pub fn ShownScene.presentation_sim(s: ShownScene) -> (u64, u64) { (s.active_cloth, s.active_grooms) }
+
+/// Forces a temporal cut on the next drawn picture (e.g. after a save load or GPU device recovery).
+pub fn ShownScene.reset_cut(mut s: ShownScene) {
+    if !s.stage.is_empty() { s.stage[0u64].reset_cut() }
+    s.arm.reset()
+    s.fresh = true
+    s.jumped = .None
+}
+
+/// Called only when a tick of the run already on screen changed the active
+/// place. Requests in flight still address the same signed asset catalog.
+fn ShownScene.relocate(mut s: ShownScene, a: world.Arcade, tick: u32) {
+    s.stage[0u64].relocate(a, tick)
+    s.effects.restart = true
+    s.ticks = tick
+    s.arm.reset()
+    s.fresh = true
+    s.jumped = .None
+    s.last_eye = a.camera.eye
+    s.last_target = a.camera.target
+    s.last_fov = a.camera.fov
+    s.cells.last_cells.clear()
+    s.cells.models.clear()
+    s.cells.wanted = std.json.Value.Null
+    s.cells.resident = 0u64
+    s.cells.loading_models = false
+    s.cells.waiting = true
+}
+
+/// The world has gone on by a tick: advances living actor pose histories and particle emitters.
+fn ShownScene.tick(mut s: ShownScene, a: world.Arcade) {
+    s.ticks += 1u32
+    if !s.stage.is_empty() {
+        s.stage[0u64].tick(a)
+    }
+}
+
+/// Requests to the card that have no answer yet, with the size of each answer in bytes.
+fn ShownScene.awaits(s: ShownScene) -> Vec<(u32, u64)> {
+    if !s.stage.is_empty() { return s.stage[0u64].awaits() }
+    if !s.painter.is_empty() { return s.painter[0u64].awaits() }
+    Vec.new<(u32, u64)>()
+}
 
 /// An answer of the card. It is empty if the card gave none.
-fn ShownScene.hear(mut _s: ShownScene, _request: u32, _answer: [u8]) {}
-
-/// Brings what the next pictures need and do not have yet, such as finer textures.
-fn ShownScene.stream(mut _s: ShownScene, mut _k: pe_render.Keeper) -> Result<(), str> { .Ok(()) }
-
-/// The next picture of a game. `alpha` is the part of a tick that has passed since the last one.
-fn ShownScene.draw(mut s: ShownScene, mut k: pe_render.Keeper, _a: world.Arcade, _alpha: f32) -> Result<(), str> { s.still(mut k) }
-
-/// The next picture of a project that cannot be played, as it would begin
-fn ShownScene.still(mut s: ShownScene, mut k: pe_render.Keeper) -> Result<(), str> {
-    match s.painter.next(mut k, s.picture, pe_render.Onset {}) {
-        .Ok(_) => .Ok(())
-        .Err(why) => .Err("the picture could not be prepared: ${why}")
+fn ShownScene.hear(mut s: ShownScene, request: u32, answer: [u8]) {
+    if !s.stage.is_empty() {
+        s.stage[0u64].hear(request, answer)
+    } else if !s.painter.is_empty() {
+        s.painter[0u64].hear(request, answer)
     }
 }
 
-/// Another size to draw in and to show. The painter is made for one size, so its keeper has to be a new
-/// one, and `drawn` is not used yet.
-fn ShownScene.resize(mut s: ShownScene, mut k: pe_render.Keeper, _drawn: [u32; 2], shown: [u32; 2]) -> Result<(), str> {
-    s.picture.lens.width = shown[0u64]
-    s.picture.lens.height = shown[1u64]
-    s.painter = match move pe_render.Painter.open(mut k, s.picture, pe_render.PainterOptions {}) {
-        .Ok(painter) => move painter
-        .Err(why) => return .Err("the picture could not be prepared: ${why}")
+/// Brings what the next staged pictures need and do not have yet from `files`.
+pub fn ShownScene.stream_stage(mut s: ShownScene, mut k: pe_render.Keeper, mut files: art.PackFiles) -> Result<(), str> {
+    if !s.stage.is_empty() {
+        s.stage[0u64].stream(mut k, mut files)?
     }
     .Ok(())
 }
 
-fn ShownScene.seen(s: ShownScene) -> pe_gpu_abi.ImageView { s.painter.picture_view() }
+/// Brings what the next pictures need and do not have yet (compatible signature for `game_picture.blood`).
+fn ShownScene.stream(mut _s: ShownScene, mut _k: pe_render.Keeper) -> Result<(), str> {
+    .Ok(())
+}
+
+fn ShownScene.frame_cut(s:ShownScene,a:world.Arcade)->bool {
+    if s.fresh || (a.camera.cut && s.jumped!=.Some(s.ticks)) {return true}
+    if !s.stage.is_empty() {
+        return s.stage[0u64].missed_camera_cut(a)
+    }
+    false
+}
+
+/// The next picture of a live running game. `alpha` is the part of a tick since the last committed one.
+fn ShownScene.draw(
+    mut s: ShownScene, mut k: pe_render.Keeper, a: world.Arcade, alpha: f32,
+    look: DesktopLook = DesktopLook {}, reduced_motion: bool = false,
+    plugins: Option<view pe_stock.DesktopPluginSet> = .None,
+) -> Result<(), str> {
+    let t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+    let requested = s.display_lens ?? a.camera.interpolated(a.previous_camera, t)
+    s.frames_drawn += 1u32
+
+    let render_size: [u32; 2] = if !s.stage.is_empty() {
+        s.stage[0u64].options.shown
+    } else if !s.picture.is_empty() {
+        [s.picture[0u64].lens.width, s.picture[0u64].lens.height]
+    } else {
+        [0u32, 0u32]
+    }
+    let chosen=s.menu || s.display_lens is .Some(_)
+    let view_n = if chosen {0u64} else {count_arcade_views(a)}
+    let cut = s.fresh || (requested.cut && s.jumped != .Some(s.ticks))
+    if requested.cut { s.jumped = .Some(s.ticks) }
+    let seconds = world.trail_seconds(s.ticks, t)
+    let camera = if !s.menu && view_n == 0u64 && requested.arm is .Some(_) {
+        s.arm.present(mut s.stage, a, requested, seconds, cut, render_size, s.ticks, s.frames_drawn)
+    } else {
+        s.arm.reset()
+        requested
+    }
+    if reduced_motion {camera.roll=0.0f32}
+    let preview:Option<pe_render.LookPreview> = if !chosen && view_n==0u64 {look.display(t,cut)} else {.None}
+    let eye = pe_math.Vec3.from_array(camera.eye)
+    s.last_eye = camera.eye
+    s.last_target = camera.target
+    s.last_fov = camera.fov
+    if view_n >= 2u64 && render_size[0u64] > 0u32 && render_size[1u64] > 0u32 {
+        let views = a.runtime.seat_views(t, render_size[0], render_size[1])
+        let rectangles = Vec.new<[u32; 4]>()
+        for i in 0u64..views.len() {
+            let r = views[i].rect
+            let w = render_size[0].to_f32()
+            let h = render_size[1].to_f32()
+            let x = std.f32.round(r[0] * w).to_u32()
+            let y = std.f32.round(r[1] * h).to_u32()
+            let end_x = std.f32.round((r[0] + r[2]) * w).to_u32()
+            let end_y = std.f32.round((r[1] + r[3]) * h).to_u32()
+            rectangles.push([x, y, end_x - x, end_y - y])
+        }
+        s.presented_views = move rectangles
+    } else {
+        s.presented_views = Vec.new<[u32; 4]>()
+    }
+
+    if !s.stage.is_empty() {
+        refresh_cell_models(mut s.stage[0u64], mut k, a, eye, t)?
+        if plugins is .Some(active) {
+            s.stage[0u64].painter.sample_pieces(active, t, s.fresh || a.poses.reordered())
+        }
+        s.stage[0u64].picture.lens.look_preview=preview
+        let _ = s.effects.draw_stage(mut s.stage[0u64], mut k, a, t, camera, chosen, reduced_motion, plugins)?
+        s.fresh = false
+        return .Ok(())
+    }
+
+    if !s.picture.is_empty() && !s.painter.is_empty() {
+        s.picture[0u64].lens.apply_game(camera)
+        let pivot:Option<pe_math.Mat4> = .None
+        if preview is .Some(turn) {
+            let (target,correction)=turn.apply(eye,pe_math.Vec3.from_array(camera.target))?
+            s.picture[0u64].lens.target=target
+            pivot=correction
+        }
+        if plugins is .Some(active) {
+            s.painter[0u64].sample_pieces(active, t, s.fresh || a.poses.reordered())
+        }
+        if !s.painter[0u64].scene.is_empty() {
+            s.painter[0u64].scene[0u64].step_living(a.poses,t,seconds.to_f32(),cut,pivot)
+        }
+        s.picture[0u64].lens.seconds = seconds.to_f32()
+        pe_stage.apply_conditions(mut s.picture[0u64], a.weather.current(), a.water_y)
+        s.fresh = false
+        match s.effects.draw_picture(mut s.painter[0u64], mut k, s.picture[0u64], pe_render.Onset { cut }, t, plugins) {
+            .Ok(_) => return .Ok(())
+            .Err(why) => return .Err("the picture could not be prepared: ${why}")
+        }
+    }
+    .Err("no active scene painter")
+}
+
+/// The next picture of a project that cannot be played, as it would begin.
+fn ShownScene.still(mut s: ShownScene, mut k: pe_render.Keeper) -> Result<(), str> {
+    s.frames_drawn += 1u32
+    if !s.stage.is_empty() {
+        let cut = s.fresh
+        let .Ok(rs) = try s.stage.pop() else { return .Err("no active scene painter") }
+        let res = rs.painter.next(mut k, rs.picture, pe_render.Onset { cut })
+        s.stage.push(move rs)
+        match res {
+            .Ok(_) => {
+                s.fresh = false
+                return .Ok(())
+            }
+            .Err(why) => return .Err("the picture could not be prepared: ${why}")
+        }
+    }
+    if !s.picture.is_empty() && !s.painter.is_empty() {
+        match s.painter[0u64].next(mut k, s.picture[0u64], pe_render.Onset { cut: s.fresh }) {
+            .Ok(_) => {
+                s.fresh = false
+                return .Ok(())
+            }
+            .Err(why) => return .Err("the picture could not be prepared: ${why}")
+        }
+    }
+    .Err("no active scene painter")
+}
+
+/// Composites the live `packages/interface` UI draw list (`atlas`) onto the finished frame image
+/// using the real `ui.wgsl` pipeline (`pe_render.UiOverlayPipelines`).
+pub fn ShownScene.draw_ui(
+    mut s: ShownScene,
+    mut k: pe_render.Keeper,
+    mut atlas: interface.Atlas,
+    shown_size: [u32; 2],
+) -> Result<u32, str> {
+    if atlas.quads.is_empty() && atlas.panels.is_empty() {
+        s.ui_quads_drawn = 0u32
+        return .Ok(0u32)
+    }
+    let target_format = if s.swapchain_present { s.surface_format } else { pe_gpu_abi.FMT_RGBA8UNORM }
+    let target_view_id = if s.swapchain_present { 0u32 } else { s.seen().id }
+    let need_w = std.num.max<u32>(shown_size[0u64], 1u32)
+    let need_h = std.num.max<u32>(shown_size[1u64], 1u32)
+    let need_blit = match s.ui_blit {
+        .Some(b) => b.size[0u64] != need_w || b.size[1u64] != need_h || b.target_format != target_format || b.white!=s.surface_white
+        .None => true
+    }
+    if need_blit {
+        if s.ui_blit is .Some(old_blit) {
+            old_blit.retire(mut k.dev)
+        }
+        let made_blit = UiBlitPass.new(mut k.dev, [need_w, need_h], target_format,s.surface_white) catch {
+            e => return .Err("the UI composite layer could not be prepared: ${e}")
+        }
+        s.ui_blit = .Some(made_blit)
+    }
+    if s.ui_pipe is .None {
+        let aw = if atlas.size[0u64] > 0u32 { atlas.size[0u64] } else { 64u32 }
+        let ah = if atlas.size[1u64] > 0u32 { atlas.size[1u64] } else { 64u32 }
+        let pages = std.num.max<u32>(atlas.page_count().to_u32(), 1u32)
+        let created = pe_render.UiOverlayPipelines.create(mut k.dev, aw, ah, pages, 512u64) catch {
+            e => return .Err("the UI overlay pipeline could not be prepared: ${e}")
+        }
+        s.ui_pipe = .Some(move created)
+    }
+    let .Some(blit) = s.ui_blit else { return .Ok(0u32) }
+    let .Some(pipe) = s.ui_pipe.take() else { return .Ok(0u32) }
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    let view = pe_render.UiOverlayView.screen_default(need_w, need_h, 0u32)
+    // This is a persistent offscreen layer. Discard the previous menu and
+    // leave uncovered pixels fully transparent for the scene composite.
+    view.clear_alpha = 0.0f32
+    let encoded = try {
+        // 1. Render real `ui.wgsl` quads onto the `FMT_BGRA8UNORM` UI layer (cleared transparent).
+        let n = pe_render.encode_ui_atlas_overlay(mut pipe, mut k.dev, mut enc, blit.target_view.id, view, mut atlas, true, true)?
+        // 2. Alpha-composite the UI layer over the finished scene picture (keeping existing scene pixels).
+        enc.begin_wide_pass("ui_over_scene", [pe_gpu_abi.PassColor { view: target_view_id, load: pe_gpu_abi.LOAD_KEEP }], .None, pe_gpu_abi.PassExtra {})
+        enc.set_render_pipeline(blit.pipeline)
+        enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, blit.group, [])
+        enc.draw(3u32, 1u32, 0u32, 0u32)
+        enc.end_render_pass()
+        let _ = k.submit(enc)?
+        Result<u32, str>.Ok(n)
+    } catch {
+        e => Result<u32, str>.Err("the UI overlay could not be encoded: ${e}")
+    }
+    s.ui_pipe = .Some(move pipe)
+    let drawn = encoded?
+    s.ui_quads_drawn = drawn
+    .Ok(drawn)
+}
+
+/// Routes the active painter's final `present` pass directly into swapchain view `0`, eliminating
+/// an extra full-screen blit pass and second `queue.submit` on every desktop frame.
+pub fn ShownScene.enable_swapchain_present(mut s: ShownScene, mut k: pe_render.Keeper) -> Result<(), str> {
+    if !s.stage.is_empty() {
+        s.stage[0u64].painter.use_swapchain_present(mut k,s.surface_format,s.surface_white)?
+    } else if !s.painter.is_empty() {
+        s.painter[0u64].use_swapchain_present(mut k,s.surface_format,s.surface_white)?
+    } else {
+        return .Err("no active scene painter")
+    }
+    s.swapchain_present = true
+    .Ok(())
+}
+
+/// Preserve the world, resident pages and simulation across changes to display and internal resolution.
+fn ShownScene.resize(mut s: ShownScene, mut k: pe_render.Keeper, drawn: [u32; 2], shown: [u32; 2]) -> Result<(), str> {
+    if s.ui_blit.take() is .Some(old) { old.retire(mut k.dev) }
+    s.fresh = true
+    if !s.stage.is_empty() {
+        s.stage[0u64].painter.resize(mut k, drawn, shown)?
+        s.stage[0u64].options.drawn = drawn
+        s.stage[0u64].options.shown = shown
+        s.stage[0u64].picture.lens.width = drawn[0u64]
+        s.stage[0u64].picture.lens.height = drawn[1u64]
+        if s.swapchain_present {
+            s.stage[0u64].painter.use_swapchain_present(mut k,s.surface_format,s.surface_white)?
+        }
+        return .Ok(())
+    }
+    if !s.picture.is_empty() && !s.painter.is_empty() {
+        s.painter[0u64].resize(mut k, drawn, shown)?
+        s.picture[0u64].lens.width = drawn[0u64]
+        s.picture[0u64].lens.height = drawn[1u64]
+        if s.swapchain_present {
+            s.painter[0u64].use_swapchain_present(mut k,s.surface_format,s.surface_white)?
+        }
+        return .Ok(())
+    }
+    .Err("no active scene painter")
+}
+
+fn ShownScene.seen(s: ShownScene) -> pe_gpu_abi.ImageView {
+    if !s.stage.is_empty() { return s.stage[0u64].painter.picture_view() }
+    s.painter[0u64].picture_view()
+}
+
+/// Requests a `PICTURE_READBACK` copy of the finished frame so `--script` `{"capture": "..."}` can save a PNG.
+pub fn ShownScene.request_readback(mut s: ShownScene, mut k: pe_render.Keeper) -> Result<(), str> {
+    if !s.stage.is_empty() {
+        if s.stage[0u64].painter.read_split_picture(mut k)? { return .Ok(()) }
+        let .Ok(rs) = try s.stage.pop() else { return .Err("no active scene painter") }
+        let res = rs.painter.next(mut k, rs.picture, pe_render.Onset { cut: false, read: true })
+        s.stage.push(move rs)
+        return match res {
+            .Ok(_) => .Ok(())
+            .Err(why) => .Err("capture readback failed: ${why}")
+        }
+    }
+    if !s.picture.is_empty() && !s.painter.is_empty() {
+        return match s.painter[0u64].next(mut k, s.picture[0u64], pe_render.Onset { cut: false, read: true }) {
+            .Ok(_) => .Ok(())
+            .Err(why) => .Err("capture readback failed: ${why}")
+        }
+    }
+    .Err("no active scene painter")
+}
+
+/// Live memory-pool & virtual-texture telemetry snapshot from the active scene painter.
+pub fn ShownScene.pool_report(s: ShownScene, k: pe_render.Keeper) -> pe_render.PainterPoolReport {
+    if !s.stage.is_empty() { return s.stage[0u64].pool_report(k) }
+    if !s.painter.is_empty() { return s.painter[0u64].pool_report(k) }
+    pe_render.PainterPoolReport {}
+}
+
+/// Live cluster-refinement telemetry snapshot (`Cuts.report()`) from the active scene painter.
+pub fn ShownScene.cut_report(s: ShownScene) -> Option<pe_render.CutReport> {
+    if !s.stage.is_empty() && !s.stage[0u64].painter.scene.is_empty() && !s.stage[0u64].painter.scene[0u64].cuts.is_empty() {
+        return .Some(s.stage[0u64].painter.scene[0u64].cuts[0u64].cut.report())
+    }
+    if !s.painter.is_empty() && !s.painter[0u64].scene.is_empty() && !s.painter[0u64].scene[0u64].cuts.is_empty() {
+        return .Some(s.painter[0u64].scene[0u64].cuts[0u64].cut.report())
+    }
+    .None
+}
+
+/// Whether the geometry page pool is currently waiting to resize its GPU buffers.
+pub fn ShownScene.page_resizing(mut s: ShownScene) -> bool {
+    if !s.stage.is_empty() && !s.stage[0u64].painter.scene.is_empty() && !s.stage[0u64].painter.scene[0u64].pages.is_empty() {
+        let has_cuts = !s.stage[0u64].painter.scene[0u64].cuts.is_empty()
+        if has_cuts {
+            let cut = s.stage[0u64].painter.scene[0u64].cuts[0u64].cut.report()
+            let _ = cut
+            return s.stage[0u64].painter.scene[0u64].pages[0u64].pages.report_with(s.stage[0u64].painter.scene[0u64].cuts[0u64].cut).resizing
+        }
+        return s.stage[0u64].painter.scene[0u64].pages[0u64].pages.report(.None).resizing
+    }
+    if !s.painter.is_empty() && !s.painter[0u64].scene.is_empty() && !s.painter[0u64].scene[0u64].pages.is_empty() {
+        if !s.painter[0u64].scene[0u64].cuts.is_empty() {
+            return s.painter[0u64].scene[0u64].pages[0u64].pages.report_with(s.painter[0u64].scene[0u64].cuts[0u64].cut).resizing
+        }
+        return s.painter[0u64].scene[0u64].pages[0u64].pages.report(.None).resizing
+    }
+    false
+}
+
+/// Records the presented frame number whenever the geometry page pool completes a resize.
+pub fn ShownScene.note_resizes(mut s: ShownScene, k: pe_render.Keeper, frame: u32) {
+    let rep = s.pool_report(k)
+    if rep.geometry_resizes > s.geometry_resizes_seen {
+        s.geometry_resizes_seen = rep.geometry_resizes
+        s.geometry_resized_frame = .Some(frame)
+    }
+}
+
+/// Serialized `RayScene.summary()` JSON when hardware ray queries are active and healthy.
+pub fn ShownScene.mesh_tracing_rays_json(s: ShownScene) -> Option<str> {
+    match s.ray_scene {
+        .Some(rs) if rs.failed is .None => .Some(rs.summary())
+        _ => .None
+    }
+}
+
+/// Dynamically resizes texture, virtual-tile, and geometry pools to match `next` budgets.
+pub fn ShownScene.resize_pools(
+    mut s: ShownScene,
+    mut k: pe_render.Keeper,
+    next: pe_render.RenderBudgets,
+    card: Option<pe_render.GpuCard>,
+) -> Result<bool, str> {
+    if !s.stage.is_empty() {
+        let old_budget = if !s.stage[0u64].painter.scene.is_empty() && !s.stage[0u64].painter.scene[0u64].pages.is_empty() {
+            s.stage[0u64].painter.scene[0u64].pages[0u64].pages.pool.budget
+        } else {
+            0u64
+        }
+        let changed = s.stage[0u64].resize_pools(mut k, next, card)?
+        s.stage[0u64].options.pages = .None
+        if next.geometry_budget > old_budget && !s.stage[0u64].painter.scene.is_empty() && !s.stage[0u64].painter.scene[0u64].cuts.is_empty() {
+            s.stage[0u64].painter.scene[0u64].cuts[0u64].cut.forgive()
+        }
+        return .Ok(changed)
+    }
+    if !s.picture.is_empty() && !s.painter.is_empty() {
+        let old_budget = if !s.painter[0u64].scene.is_empty() && !s.painter[0u64].scene[0u64].pages.is_empty() {
+            s.painter[0u64].scene[0u64].pages[0u64].pages.pool.budget
+        } else {
+            0u64
+        }
+        let layers = [s.picture[0u64].textures.all[i].layer.clone() for i in 0u64..s.picture[0u64].textures.all.len()]
+        let changed = s.painter[0u64].resize_pools(mut k, layers.view_of(), next, card)?
+        if next.geometry_budget > old_budget && !s.painter[0u64].scene.is_empty() && !s.painter[0u64].scene[0u64].cuts.is_empty() {
+            s.painter[0u64].scene[0u64].cuts[0u64].cut.forgive()
+        }
+        return .Ok(changed)
+    }
+    .Ok(false)
+}
+
+fn ShownScene.placement_report(s: ShownScene) -> std.json.Value {
+    if !s.stage.is_empty() { return s.stage[0u64].painter.placement_report(s.stage[0u64].picture) }
+    std.json.Value.Null
+}

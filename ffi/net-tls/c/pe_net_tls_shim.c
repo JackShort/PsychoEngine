@@ -46,6 +46,11 @@ typedef size_t pe_iolen_t;
 
 /* Optional audited TLS backend: OpenSSL / BoringSSL */
 #if defined(__has_include) && __has_include(<openssl/ssl.h>) && __has_include(<openssl/evp.h>) && __has_include(<openssl/x509.h>)
+/* Keep OpenSSL's source line diagnostics relocatable in a shipped host. */
+#ifndef OPENSSL_FILE
+#define OPENSSL_FILE "pe_net_tls_shim.c"
+#define OPENSSL_LINE __LINE__
+#endif
 #include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -634,6 +639,28 @@ void pe_net_tls_generate_self_signed(
     }
 
     if (ok) {
+        char san_buf[256];
+        int is_localhost = (strcmp(cn_buf, "localhost") == 0);
+        if (is_localhost) {
+            memcpy(san_buf, "DNS:localhost,IP:127.0.0.1", 27);
+        } else {
+            size_t cn_actual = strlen(cn_buf);
+            if (cn_actual + 34 < sizeof(san_buf)) {
+                memcpy(san_buf, "DNS:", 4);
+                memcpy(san_buf + 4, cn_buf, cn_actual);
+                memcpy(san_buf + 4 + cn_actual, ",DNS:localhost,IP:127.0.0.1", 28);
+            } else {
+                memcpy(san_buf, "DNS:localhost,IP:127.0.0.1", 27);
+            }
+        }
+        X509V3_CTX v3ctx;
+        X509V3_set_ctx_nodb(&v3ctx);
+        X509V3_set_ctx(&v3ctx, x509, x509, NULL, NULL, 0);
+        X509_EXTENSION *ext = X509V3_EXT_conf_nid(NULL, &v3ctx, NID_subject_alt_name, san_buf);
+        if (ext) {
+            X509_add_ext(x509, ext, -1);
+            X509_EXTENSION_free(ext);
+        }
         ok = (X509_sign(x509, pkey, EVP_sha256()) > 0);
     }
     if (!ok) {

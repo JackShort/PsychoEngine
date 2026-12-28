@@ -1,0 +1,173 @@
+/// Ported from meshoptimizer 0.25 by Arseny Kapoulkine (2016–2025).
+/// MIT license and full attribution in licenses/ported/meshoptimizer-0.25-mit.txt.
+namespace art
+
+/// The triangle lists preserve input order, including repeated indices.
+/// Removing an emitted face swaps the last neighbour into its old slot.
+/// Both choices affect equal-score decisions on the next iteration.
+priv struct CacheFaces {
+    counts: Vec<u32>
+    starts: Vec<u32>
+    faces: Vec<u32>
+}
+
+priv fn cache_faces(src: [u32], vertices: u64) -> Option<CacheFaces> {
+    if vertices == 0u64 || src.is_empty() || src.len() % 3u64 != 0u64 { return .None }
+    let counts = Vec.filled<u32>(vertices, 0u32)
+    for v in src {
+        if v.to_u64() >= vertices { return .None }
+        counts[v.to_u64()] += 1u32
+    }
+    let starts = Vec.with_capacity<u32>(vertices)
+    let off = 0u32
+    for n in counts { starts.push(off); off += n }
+    let faces = Vec.filled<u32>(src.len(), 0u32)
+    for i in 0u64..src.len() {
+        let v = src[i].to_u64()
+        faces[starts[v].to_u64()] = (i / 3u64).to_u32()
+        starts[v] += 1u32
+    }
+    for i in 0u64..vertices { starts[i] -= counts[i] }
+    .Some(CacheFaces { counts: move counts, starts: move starts, faces: move faces })
+}
+
+priv const CACHE_SCORES: [f32; 17] = [
+    0.779f32, 0.791f32, 0.789f32, 0.981f32, 0.843f32, 0.726f32, 0.847f32, 0.882f32,
+    0.867f32, 0.799f32, 0.642f32, 0.613f32, 0.600f32, 0.568f32, 0.372f32, 0.234f32, 0.0f32,
+]
+
+priv const LIVE_SCORES: [f32; 9] = [
+    0.0f32, 0.995f32, 0.713f32, 0.450f32, 0.404f32, 0.059f32, 0.005f32, 0.147f32, 0.006f32,
+]
+
+@inline
+priv fn cache_score(place: u64, live: u32) -> f32 {
+    CACHE_SCORES[min_u64(place, 16u64)] + LIVE_SCORES[min_u64(live.to_u64(), 8u64)]
+}
+
+/// Score the faces next to the last sixteen vertices. Include vertices
+/// displaced from that cache when updating the running face scores.
+fn mesh_cache_order(src: [u32], vertices: u64) -> Vec<u32> {
+    let .Some(adj) = cache_faces(src, vertices) else { return Vec.new<u32>() }
+    let n = src.len() / 3u64
+    let emitted = Vec.filled<bool>(n, false)
+    let scores = Vec.with_capacity<f32>(vertices)
+    for live in adj.counts { scores.push(cache_score(16u64, live)) }
+    let faces = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        let j = i * 3u64
+        faces.push(scores[src[j].to_u64()] + scores[src[j + 1u64].to_u64()] + scores[src[j + 2u64].to_u64()])
+    }
+    let recent = [0u32; 19]
+    let used = 0u64
+    let current = 0u64
+    let cursor = 1u64
+    let out = Vec.with_capacity<u32>(src.len())
+    while current < n {
+        let at = current * 3u64
+        let a = src[at]
+        let b = src[at + 1u64]
+        let c = src[at + 2u64]
+        out.push(a); out.push(b); out.push(c)
+        emitted[current] = true
+        faces[current] = 0.0f32
+
+        let next = [0u32; 19]
+        next[0u64] = a; next[1u64] = b; next[2u64] = c
+        let total = 3u64
+        for i in 0u64..used {
+            let v = recent[i]
+            if v != a && v != b && v != c { next[total] = v; total += 1u64 }
+        }
+        recent = next
+        used = min_u64(total, 16u64)
+        for j in 0u64..3u64 {
+            let v = src[at + j].to_u64()
+            let begin = adj.starts[v].to_u64()
+            let end = begin + adj.counts[v].to_u64()
+            for i in begin..end {
+                if adj.faces[i].to_u64() == current {
+                    adj.faces[i] = adj.faces[end - 1u64]
+                    adj.counts[v] -= 1u32
+                    break
+                }
+            }
+        }
+        let best = n
+        let high = 0.0f32
+        for i in 0u64..total {
+            let v = recent[i].to_u64()
+            let count = adj.counts[v]
+            if count == 0u32 { continue }
+            let value = cache_score(i, count)
+            let delta = value - scores[v]
+            scores[v] = value
+            let start = adj.starts[v].to_u64()
+            let end = start + count.to_u64()
+            for j in start..end {
+                let tri = adj.faces[j].to_u64()
+                let points = faces[tri] + delta
+                if points > high { high = points; best = tri }
+                faces[tri] = points
+            }
+        }
+        current = best
+        if current == n {
+            while cursor < n && emitted[cursor] { cursor += 1u64 }
+            current = cursor
+        }
+    }
+    move out
+}
+
+/// FIFO uses the age of an entry, with a guard for all its remaining edges.
+/// The frontier doubles as a stack when the current fan is exhausted.
+fn mesh_cache_fifo(src: [u32], vertices: u64, size: u32) -> Vec<u32> {
+    let .Some(adj) = cache_faces(src, vertices) else { return Vec.new<u32>() }
+    let live = adj.counts.clone()
+    let times = Vec.filled<u64>(vertices, 0u64)
+    let emitted = Vec.filled<bool>(src.len() / 3u64, false)
+    let stack = Vec.filled<u32>(src.len(), 0u32)
+    let top = 0u64
+    let current = 0u64
+    let clock = size.to_u64() + 1u64
+    let cursor = 1u64
+    let out = Vec.with_capacity<u32>(src.len())
+    while current < vertices {
+        let first = top
+        let start = adj.starts[current].to_u64()
+        let end = start + adj.counts[current].to_u64()
+        for i in start..end {
+            let tri = adj.faces[i].to_u64()
+            if emitted[tri] { continue }
+            for j in 0u64..3u64 {
+                let id = src[tri * 3u64 + j]
+                let v = id.to_u64()
+                out.push(id)
+                stack[top] = id; top += 1u64
+                live[v] -= 1u32
+                if clock - times[v] > size.to_u64() { times[v] = clock; clock += 1u64 }
+            }
+            emitted[tri] = true
+        }
+        current = vertices
+        let high = 0u64
+        for i in first..top {
+            let v = stack[i].to_u64()
+            if live[v] == 0u32 { continue }
+            let age = clock - times[v]
+            let priority = if 2u64 * live[v].to_u64() + age <= size.to_u64() { age } else { 0u64 }
+            if current == vertices || priority > high { current = v; high = priority }
+        }
+        while current == vertices && top > 0u64 {
+            top -= 1u64
+            let v = stack[top].to_u64()
+            if live[v] > 0u32 { current = v }
+        }
+        if current == vertices {
+            while cursor < vertices && live[cursor] == 0u32 { cursor += 1u64 }
+            current = cursor
+        }
+    }
+    move out
+}

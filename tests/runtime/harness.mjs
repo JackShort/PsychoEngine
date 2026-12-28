@@ -31,6 +31,8 @@ export async function serve(root, {fixture=false,gzip=true,brotli=true,cache=fal
   }
   const server=http.createServer(async(req,res)=>{
     const url=new URL(req.url,'http://localhost')
+    res.setHeader('Cross-Origin-Opener-Policy','same-origin')
+    res.setHeader('Cross-Origin-Embedder-Policy','require-corp')
     if(fixture&&url.pathname==='/'){
       res.setHeader('Content-Type','text/html')
       res.end('<!doctype html><html><head><meta charset="utf-8"><link rel="icon" href="data:,"><style>*{margin:0}canvas{display:block;width:100vw;height:100vh}</style></head><body><canvas></canvas></body></html>')
@@ -51,8 +53,6 @@ export async function serve(root, {fixture=false,gzip=true,brotli=true,cache=fal
     if(br||zip)res.setHeader('Content-Encoding',encoding)
     res.setHeader('Vary','Accept-Encoding')
     const body=br?file+'.br':zip?file+'.gz':file
-    res.setHeader('Cross-Origin-Opener-Policy','same-origin')
-    res.setHeader('Cross-Origin-Embedder-Policy','require-corp')
     res.setHeader('Content-Length',fs.statSync(body).size)
     if(link)await deliver(res,body,name,encoding)
     else fs.createReadStream(body).pipe(res)
@@ -304,8 +304,9 @@ export async function initFixture(page,config){
       .map(name=>fetchItem(prefix+'scenery/'+name+'.mesh'))).then(async files=>new Uint8Array(await new Blob(files).arrayBuffer()))
     const start=performance.now()
     const list=fetchItem('scenery.json',true)
+    const fetchOrders=()=>fetchItem('orders.venom').catch(()=>fetchItem('orders.psbc'))
     const [{default:init,Game,Renderer,prepare_background,prepare_virtual_page},world,code,meta,base]=await Promise.all([
-       import('./'+client+'/player.js'),fetchItem('world.json',true),fetchItem('orders.psbc'),
+       import('./'+client+'/player.js'),fetchItem('world.json',true),fetchOrders(),
        list,list.then(text=>fetchFoundation('',JSON.parse(text).pages))
     ])
     const wasm=await init()

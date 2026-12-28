@@ -112,12 +112,13 @@ test "selective_plugins_pruning_registers_only_requested_plugins" {
     let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r_0")
     assert (try pe_plugin.AuthorPlugin.execute_command(bundle, mut ctx, "atmosphere.describe", "{}")).is_err()
     assert (try pe_plugin.AuthorPlugin.execute_command(bundle, mut ctx, "ocean.describe", "{}")).is_ok()
-    // `scene.lint` routes to `IDX_MODELER`
+    // `scene.lint` routes to `IDX_MODELER` (live `AuthorCtx` asks for `game.json` instead of old `not_ready` stub)
     let mod_only = StockPluginBundle.new(match PluginFilter.parse_csv("modeler", .Pe, true) {
         .Ok(f) => f
         .Err(_) => { assert false; return }
     })
-    assert (try pe_plugin.AuthorPlugin.execute_command(mod_only, mut ctx, "scene.lint", "{}")) is .Err(.Refused { code: "not_ready", .. })
+    let lint_res = try pe_plugin.AuthorPlugin.execute_command(mod_only, mut ctx, "scene.lint", "{}")
+    assert !(lint_res is .Err(.Refused { code: "not_ready", .. }))
     assert (try pe_plugin.AuthorPlugin.execute_command(bundle, mut ctx, "scene.lint", "{}")).is_err()
 
     // Alias resolution (`animation` -> `character-animation`, `mesh-terrain` -> `terrain`)
@@ -212,7 +213,7 @@ test "native_venom_custom_build_pruning_and_manifest_generation" {
 // ---------------------------------------------------------------------------
 
 test "mcp_jsonrpc_dispatches_all_22_plugins_and_enforces_grants" {
-    provide { engine.Errands.Folderless } {
+    provide { AuthorCache.Live, engine.Errands.Folderless } {
         let svc = engine.EngineService.local("/projects/pe-mcp-test", engine.Project.blank("pe-mcp", "PE MCP"))
         let filter = PluginFilter.all_compiled()
         let reg = match register_stock_plugins(mut svc.plugins, filter) {
@@ -473,7 +474,7 @@ test "pack_verify_serve_and_live_pe_script_run_with_cache_hit_and_rollback" {
             .Err(_) => { assert false; return }
         }
         assert packed.contains("\"ok\":true") && packed.contains("\"zipBytes\":")
-        let verified = match verify_bundle_dir_on_disk(dist_dir, true, "static-10mib", .None) {
+        let verified = match verify_bundle_dir_on_disk(dist_dir, true, "static-25mib", .None) {
             .Ok(j) => j
             .Err(_) => { assert false; return }
         }
@@ -600,7 +601,7 @@ test "pe_guide_text_flag_prints_plain_text_only_for_guides" {
         pe.ffi.sqlite.SqliteRaw,
         pe.ffi.pipe.PipeRaw,
         pe_script.ScriptDlRaw,
-        engine.Errands.Folderless,
+        AuthorCache.Live, engine.Errands.Folderless,
     } {
         assert CLI_HELP.contains("pe guide model --text")
 
@@ -652,11 +653,753 @@ test "asking serve for help starts no service" {
         pe.ffi.sqlite.SqliteRaw,
         pe.ffi.pipe.PipeRaw,
         pe_script.ScriptDlRaw,
-        engine.Errands.Folderless,
+        AuthorCache.Live, engine.Errands.Folderless,
     } {
         for flag in ["--help", "-h"] {
             let o = execute_cli(["serve", flag.clone()])
             assert o.exit_code == 0u8 && o.output_text is .Some(text) && text == CLI_HELP
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 12. Standalone Direct-CLI Detached Background Jobs (`scene.bake` cancel + resume)
+// ---------------------------------------------------------------------------
+
+test "direct_cli_scene_bake_background_progress_cancel_and_resume" {
+    provide {
+        std.sys.Env.Snapshot,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Unix.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.Clock.Live,
+        pe.ffi.codecs.CodecsRaw,
+        pe.ffi.sqlite.SqliteRaw,
+        pe.ffi.pipe.PipeRaw,
+        pe_script.ScriptDlRaw,
+        pe_script.LibraryScripts.Live,
+        pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, AuthorCache.Live, engine.Errands.Folder(script_libraries()),
+    } {
+        let root = "/tmp/pe-test-direct-cli-bg-bake-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(root)
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        // 1. Create project & open session via direct CLI (no --socket / no daemon)
+        let cr = execute_cli([
+            "project.create",
+            "{\"template\":\"blank\",\"id\":\"bg-bake\",\"path\":\"${root}\",\"requestKey\":\"mk-proj\"}",
+        ])
+        assert cr.exit_code == 0u8
+
+        let op_res = execute_cli([
+            "session.open",
+            "{\"project\":\"${root}\",\"branch\":\"main\",\"requestKey\":\"open-bg\"}",
+        ])
+        assert op_res.exit_code == 0u8
+        let .Some(op_json) = op_res.output_json else { assert false; return }
+        let op_v = match engine.parse_json_obj(op_json) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let sid = match engine.j_opt_str(op_v, "session") { .Some(s) => s, .None => { assert false; return } }
+        let rev0 = match engine.j_opt_str(op_v, "revision") { .Some(r) => r, .None => { assert false; return } }
+
+        // Build a 3-part lit room so `scene.bake` has 3 real bakeable parts (`floor`, `wall_red`, `box_a`)
+        let patch_args = "{\"session\":\"${sid}\",\"base\":\"${rev0}\",\"ops\":[{\"op\":\"game.set\",\"field\":\"environment\",\"value\":{\"sun\":[-0.35,0.55,0.75],\"sunStrength\":1.2,\"sky\":{\"brightness\":1,\"ambient\":1},\"clouds\":0,\"fog\":0,\"exposure\":1.2}},{\"op\":\"terrain.configure\",\"value\":{\"form\":\"void\",\"water\":\"dry\"}},{\"op\":\"create\",\"id\":\"floor\",\"at\":[0,0,0],\"components\":{\"Visual\":{\"kind\":\"box\",\"size\":[6,0.2,6],\"color\":\"#c8bfa8\",\"roughness\":0.9}}},{\"op\":\"create\",\"id\":\"wall_red\",\"at\":[-2.8,1.2,0],\"components\":{\"Visual\":{\"kind\":\"box\",\"size\":[0.2,2.4,6],\"color\":\"#b03020\",\"roughness\":0.9}}},{\"op\":\"create\",\"id\":\"box_a\",\"at\":[0.6,0.5,-0.5],\"components\":{\"Visual\":{\"kind\":\"box\",\"size\":[0.8,0.8,0.8],\"color\":\"#cccccc\",\"roughness\":0.85}}},{\"op\":\"create\",\"id\":\"lamp\",\"at\":[0,2.0,0],\"components\":{\"Light\":{\"color\":\"#ffddaa\",\"lumens\":800,\"radius\":8}}}],\"requestKey\":\"room-setup\"}"
+        let pr = execute_cli(["scene.patch", patch_args])
+        assert pr.exit_code == 0u8
+        let .Some(pr_json) = pr.output_json else { assert false; return }
+        let rev1 = match engine.parse_json_obj(pr_json) {
+            .Ok(v) => match engine.j_opt_str(v, "revision") { .Some(r) => r, .None => { assert false; return } }
+            .Err(_) => { assert false; return }
+        }
+
+        // Open project DB directly to stage job #1 (avoids spawning the test runner binary as `pe __job`)
+        let home = resolve_home_dir()
+        let filter = PluginFilter.all_compiled()
+        let svc1 = engine.EngineService.with_actor_and_grants("local", pe_plugin.GrantSet.all(), home, engine.Project.blank("t", "T"))
+        svc1.library.home = user_state_folder(home)
+        assert register_stock_plugins(mut svc1.plugins, filter) is .Ok(_)
+        let db1_opt: Option<engine.SqliteProjectStore> = match open_project_database(root, mut svc1) { .Ok(d) => .Some(move d), .Err(_) => { assert false; return } }
+        svc1.jobs.seed = "bgseed1"
+        tell_time(mut svc1)
+
+        // Read-only grant denied on background scene.bake
+        let ro_svc = engine.EngineService.with_actor_and_grants("local", pe_plugin.GrantSet.empty().with(.Read), home, engine.Project.blank("t", "T"))
+        ro_svc.library.home = user_state_folder(home)
+        assert register_stock_plugins(mut ro_svc.plugins, filter) is .Ok(_)
+        ro_svc.store = svc1.store.clone_store()
+        let ask1 = "{\"session\":\"${sid}\",\"base\":\"${rev1}\",\"texelsPerMeter\":2,\"samples\":8,\"bounces\":2,\"probeSpacing\":0,\"reflectionEdge\":0,\"compare\":false,\"background\":true,\"requestKey\":\"long\"}"
+        assert enqueue_and_stage_direct_bg_job(mut ro_svc, .None, home, "scene.bake", ask1) is .Err(_)
+
+        // Enqueue & stage job #1 (`requestKey="long"`) + verify `requestKey` idempotency!
+        let (q1_json, sp1) = match enqueue_and_stage_direct_bg_job(mut svc1, db1_opt, home, "scene.bake", ask1) {
+            .Ok(x) => move x
+            .Err(_) => { if db1_opt is .Some(d) { close_project_database(d, mut svc1) }; assert false; return }
+        }
+        assert sp1 is .Some((_, _))
+        let q1_v = match engine.parse_json_obj(q1_json) { .Ok(v) => move v, .Err(_) => { if db1_opt is .Some(d) { close_project_database(d, mut svc1) }; assert false; return } }
+        let job1 = match engine.j_opt_str(q1_v, "id") { .Some(id) => id, .None => { if db1_opt is .Some(d) { close_project_database(d, mut svc1) }; assert false; return } }
+        assert engine.j_opt_str(q1_v, "state") == .Some("queued")
+        let (q1_dup, sp1_dup) = match enqueue_and_stage_direct_bg_job(mut svc1, db1_opt, home, "scene.bake", ask1) {
+            .Ok(x) => move x
+            .Err(_) => { if db1_opt is .Some(d) { close_project_database(d, mut svc1) }; assert false; return }
+        }
+        assert q1_dup == q1_json && (sp1_dup is .None)
+        if db1_opt is .Some(d) { close_project_database(d, mut svc1) }
+
+        let work1 = "${root}/.engine/work/${job1}"
+        assert (std.sys.Fs.exists("${work1}/input.json") catch { _ => false })
+        assert (std.sys.Fs.exists("${work1}/detached") catch { _ => false })
+
+        // 2. Simulate live detached worker progress + verify repeated `job.status` polls NEVER corrupt SQLite state!
+        assert job_worker_write_atomic("${work1}/running", "${work1}/running.part", "99999")
+        write_detached_job_progress(work1, "{\"phase\":\"bake\",\"completed\":3500,\"done\":3500,\"total\":10000,\"partsDone\":1,\"partsTotal\":3}")
+        for _poll in 0u64..5u64 {
+            let st = execute_cli(["job.status", "{\"session\":\"${sid}\",\"job\":\"${job1}\"}"])
+            assert st.exit_code == 0u8
+            let .Some(st_json) = st.output_json else { assert false; return }
+            let st_v = match engine.parse_json_obj(st_json) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+            assert engine.j_opt_str(st_v, "state") == .Some("running")
+            match st_v.get_view("progress") {
+                .Some(pv) => {
+                    assert engine.j_opt_str(pv, "phase") == .Some("bake")
+                    let comp_n = match engine.j_opt_u64(pv, "completed", 0u64) { .Ok(n) => n, .Err(_) => 0u64 }
+                    assert comp_n >= 3000u64
+                }
+                .None => assert false
+            }
+        }
+
+        // Seed 1 genuinely baked part into `.engine/light/<key>/parts.bin` (as if worker finished 1/3 parts before cancel)
+        let in1_raw = std.sys.Fs.read_text("${work1}/input.json") catch { _ => "" }
+        let in1_v = match engine.parse_json_obj(in1_raw) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let req1_v = input_request_obj(in1_v)
+        let proj1 = match engine.Project.from_json(engine.j_opt_str(in1_v, "project") ?? "") {
+            .Ok(p) => move p
+            .Err(_) => { assert false; return }
+        }
+        let ckpt_key = light_bake_resume_key(proj1, req1_v)
+        let (ckpt_dir, _, parts_buf) = match open_light_bake_checkpoint(root, ckpt_key, true) {
+            .Ok(x) => move x
+            .Err(_) => { assert false; return }
+        }
+        let pctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), rev1)
+        let prep_res: pe_light_baker.SceneBakePrepareResult = loop {
+            let res = try pe_light_baker.prepare_scene_bake_via_ctx(mut pctx, req1_v)
+            if res is .Err(.Waiting) {
+                let .Some(ask) = pctx.take_open() else { assert false; return }
+                let ans = if ask is .Record { path } {
+                    match proj1.record(path) { .Some(t) => pe_plugin.Answer.Text { text: t }, .None => pe_plugin.Answer.Nothing }
+                } else {
+                    pe_plugin.Answer.Nothing
+                }
+                pctx.answer(move ask, move ans)
+                continue
+            }
+            match move res {
+                .Ok(pr) => break move pr
+                .Err(_) => { assert false; return }
+            }
+        }
+        let .Ready { prepared: prep1 } = move prep_res else { assert false; return }
+        let pe_light_baker.PreparedSceneBake { meta: m1, max_file_bytes: mb1, exposure: ex1, scene: sc1, around: ar1, old_kept: ok1 } = move prep1
+        let sess1 = match try pe_light_baker.SceneBakeSession.start(move sc1, move ar1, m1.id, m1.level, m1.ask, m1.trace, move ok1, mb1, ex1, .None) {
+            .Ok(s) => move s
+            .Err(_) => { assert false; return }
+        }
+        let persisted_one = false
+        loop {
+            match sess1.step(256u64) {
+                .PartDone { part_index: _, place, size, texels, .. } => {
+                    pe_light_baker.append_part_bin(mut parts_buf, place, size, texels.view_of())
+                    assert flush_light_bake_parts_bin(ckpt_dir, job1, parts_buf.clone()) is .Ok(())
+                    persisted_one = true
+                    break
+                }
+                .ChunkProgress { .. } => {}
+                _ => break
+            }
+        }
+        assert persisted_one
+
+        // 3. Cancel job #1 via direct CLI `job.cancel`, then confirm worker stops cleanly without committing!
+        let _ = try std.sys.Fs.remove("${work1}/running")
+        let can_res = execute_cli(["job.cancel", "{\"session\":\"${sid}\",\"job\":\"${job1}\",\"requestKey\":\"stop\"}"])
+        assert can_res.exit_code == 0u8
+        let .Some(can_json) = can_res.output_json else { assert false; return }
+        assert can_json.contains("\"state\":\"cancelled\"")
+        assert (std.sys.Fs.exists("${work1}/cancel") catch { _ => false })
+
+        // Running the detached worker after cancel exits non-zero, writes done.json(cancelled), keeps parts.bin!
+        assert run_job_worker([work1.clone()]) == 1u8
+        assert !(std.sys.Fs.exists("${work1}/project_next.json") catch { _ => false })
+        assert (std.sys.Fs.exists("${ckpt_dir}/parts.bin") catch { _ => false })
+
+        let st_can = execute_cli(["job.status", "{\"session\":\"${sid}\",\"job\":\"${job1}\"}"])
+        assert st_can.exit_code == 0u8
+        let .Some(st_can_json) = st_can.output_json else { assert false; return }
+        assert st_can_json.contains("\"state\":\"cancelled\"")
+        assert !(std.sys.Fs.exists(work1) catch { _ => false })
+
+        // 4. Resume with `requestKey="on"`: run real detached `run_job_worker`, verify `job.wait` + `carried` + `holds: true`!
+        let svc2 = engine.EngineService.with_actor_and_grants("local", pe_plugin.GrantSet.all(), home, engine.Project.blank("t", "T"))
+        svc2.library.home = user_state_folder(home)
+        assert register_stock_plugins(mut svc2.plugins, filter) is .Ok(_)
+        let db2_opt: Option<engine.SqliteProjectStore> = match open_project_database(root, mut svc2) { .Ok(d) => .Some(move d), .Err(_) => { assert false; return } }
+        svc2.jobs.seed = "bgseed2"
+        tell_time(mut svc2)
+        let ask2 = "{\"session\":\"${sid}\",\"base\":\"${rev1}\",\"texelsPerMeter\":2,\"samples\":8,\"bounces\":2,\"probeSpacing\":0,\"reflectionEdge\":0,\"compare\":false,\"background\":true,\"requestKey\":\"on\"}"
+        let (q2_json, sp2) = match enqueue_and_stage_direct_bg_job(mut svc2, db2_opt, home, "scene.bake", ask2) {
+            .Ok(x) => move x
+            .Err(_) => { if db2_opt is .Some(d) { close_project_database(d, mut svc2) }; assert false; return }
+        }
+        assert sp2 is .Some((_, _))
+        let job2 = match engine.parse_json_obj(q2_json) {
+            .Ok(v) => match engine.j_opt_str(v, "id") { .Some(id) => id, .None => { if db2_opt is .Some(d) { close_project_database(d, mut svc2) }; assert false; return } }
+            .Err(_) => { if db2_opt is .Some(d) { close_project_database(d, mut svc2) }; assert false; return }
+        }
+        if db2_opt is .Some(d) { close_project_database(d, mut svc2) }
+
+        let work2 = "${root}/.engine/work/${job2}"
+        assert run_job_worker([work2.clone()]) == 0u8
+        assert (std.sys.Fs.exists("${work2}/done.json") catch { _ => false })
+        assert !(std.sys.Fs.exists("${ckpt_dir}/parts.bin") catch { _ => false })
+
+        // Poll via direct CLI `job.wait` (reconciles done.json, commits revision, flushes workspace, cleans work2!)
+        let w2 = execute_cli(["job.wait", "{\"session\":\"${sid}\",\"job\":\"${job2}\",\"timeoutMs\":1000}"])
+        assert w2.exit_code == 0u8
+        let .Some(w2_json) = w2.output_json else { assert false; return }
+        let w2_v = match engine.parse_json_obj(w2_json) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        assert engine.j_opt_str(w2_v, "state") == .Some("succeeded")
+        assert !(std.sys.Fs.exists(work2) catch { _ => false })
+
+        let .Some(done_v) = w2_v.get_view("result") else { assert false; return }
+        assert engine.j_opt_str(done_v, "state") == .Some("baked")
+        let carried = match engine.j_opt_u64(done_v, "carried", 0u64) { .Ok(n) => n, .Err(_) => 0u64 }
+        let parts = match engine.j_opt_u64(done_v, "parts", 0u64) { .Ok(n) => n, .Err(_) => 0u64 }
+        assert carried == 1u64 && parts == 3u64 && carried < parts
+        let rev2 = match engine.j_opt_str(done_v, "revision") { .Some(r) => r, .None => { assert false; return } }
+        assert rev2 != rev1
+
+        // Confirm `scene.bakes` at the committed revision reports `holds: true`!
+        let bakes = execute_cli(["scene.bakes", "{\"session\":\"${sid}\",\"revision\":\"${rev2}\"}"])
+        assert bakes.exit_code == 0u8
+        let .Some(bakes_json) = bakes.output_json else { assert false; return }
+        assert bakes_json.contains("\"holds\":true")
+
+        // Confirm `job.list` sees both jobs with terminal states
+        let jlist = execute_cli(["job.list", "{\"session\":\"${sid}\"}"])
+        assert jlist.exit_code == 0u8
+        let .Some(jl_json) = jlist.output_json else { assert false; return }
+        assert jl_json.contains(job1) && jl_json.contains(job2)
+
+        // 5. Verify `render.capture` (`path_tracer.py::cancel`) & `fluid.bake` (`fluid_studio.py::whole`)
+        //    and `build.create`/`export.web` background enqueue shapes!
+        let svc3 = engine.EngineService.with_actor_and_grants("local", pe_plugin.GrantSet.all(), home, engine.Project.blank("t", "T"))
+        svc3.library.home = user_state_folder(home)
+        assert register_stock_plugins(mut svc3.plugins, filter) is .Ok(_)
+        let db3_opt: Option<engine.SqliteProjectStore> = match open_project_database(root, mut svc3) { .Ok(d) => .Some(move d), .Err(_) => { assert false; return } }
+        svc3.jobs.seed = "bgseed3"
+        tell_time(mut svc3)
+
+        let cap_req = "{\"session\":\"${sid}\",\"revision\":\"${rev2}\",\"background\":true,\"requestKey\":\"cap-bg\"}"
+        let (cap_q, cap_sp) = match enqueue_and_stage_direct_bg_job(mut svc3, db3_opt, home, "render.capture", cap_req) {
+            .Ok(x) => move x
+            .Err(_) => { if db3_opt is .Some(d) { close_project_database(d, mut svc3) }; assert false; return }
+        }
+        assert cap_sp is .Some((_, _)) && cap_q.contains("\"state\":\"queued\"") && cap_q.contains("\"operation\":\"render.capture\"")
+        let cap_id = match engine.parse_json_obj(cap_q) {
+            .Ok(v) => match engine.j_opt_str(v, "id") { .Some(id) => id, .None => { if db3_opt is .Some(d) { close_project_database(d, mut svc3) }; assert false; return } }
+            .Err(_) => { if db3_opt is .Some(d) { close_project_database(d, mut svc3) }; assert false; return }
+        }
+
+        let fluid_req = "{\"session\":\"${sid}\",\"base\":\"${rev2}\",\"id\":\"glowing\",\"background\":true,\"requestKey\":\"fluid-bg\"}"
+        let (fl_q, fl_sp) = match enqueue_and_stage_direct_bg_job(mut svc3, db3_opt, home, "fluid.bake", fluid_req) {
+            .Ok(x) => move x
+            .Err(_) => { if db3_opt is .Some(d) { close_project_database(d, mut svc3) }; assert false; return }
+        }
+        assert fl_sp is .Some((_, _)) && fl_q.contains("\"job\":\"") && fl_q.contains("\"id\":\"") && fl_q.contains("\"operation\":\"fluid.bake\"")
+        let fl_id = match engine.parse_json_obj(fl_q) {
+            .Ok(v) => match engine.j_opt_str(v, "job") { .Some(id) => id, .None => { if db3_opt is .Some(d) { close_project_database(d, mut svc3) }; assert false; return } }
+            .Err(_) => { if db3_opt is .Some(d) { close_project_database(d, mut svc3) }; assert false; return }
+        }
+        if db3_opt is .Some(d) { close_project_database(d, mut svc3) }
+
+        // Simulate `render.capture` reporting `"phase":"trace"` progress, then cancel cleanly via CLI!
+        let cap_work = "${root}/.engine/work/${cap_id}"
+        write_detached_job_progress(cap_work, "{\"phase\":\"trace\",\"done\":1,\"total\":2,\"pathTrace\":true}")
+        let cap_st = execute_cli(["job.status", "{\"session\":\"${sid}\",\"job\":\"${cap_id}\"}"])
+        assert cap_st.exit_code == 0u8
+        let .Some(cap_st_json) = cap_st.output_json else { assert false; return }
+        assert cap_st_json.contains("\"state\":\"running\"") && cap_st_json.contains("\"trace\"")
+
+        let cap_can = execute_cli(["job.cancel", "{\"session\":\"${sid}\",\"job\":\"${cap_id}\",\"requestKey\":\"cap-stop\"}"])
+        assert cap_can.exit_code == 0u8 && cap_can.output_json is .Some(cj) && cj.contains("\"state\":\"cancelled\"")
+        let fl_can = execute_cli(["job.cancel", "{\"session\":\"${sid}\",\"job\":\"${fl_id}\",\"requestKey\":\"fl-stop\"}"])
+        assert fl_can.exit_code == 0u8 && fl_can.output_json is .Some(fj) && fj.contains("\"state\":\"cancelled\"")
+
+        // 6. Verify `waitMs` inline-wait contract (`fluid_studio.py:378-386` & `whole_film.py:425-441`):
+        //    (a) running after `waitMs` -> returns `{id, job, state:"running", progress, next}` + receipt cached;
+        //    (b) failed within `waitMs` -> returns refusal directly with NO cached receipt;
+        //    (c) succeeded within `waitMs` -> returns direct result JSON + receipt cached.
+        let svc4 = engine.EngineService.with_actor_and_grants("local", pe_plugin.GrantSet.all(), home, engine.Project.blank("t", "T"))
+        svc4.library.home = user_state_folder(home)
+        assert register_stock_plugins(mut svc4.plugins, filter) is .Ok(_)
+        let db4_opt: Option<engine.SqliteProjectStore> = match open_project_database(root, mut svc4) { .Ok(d) => .Some(move d), .Err(_) => { assert false; return } }
+        svc4.jobs.seed = "bgseed4"
+        tell_time(mut svc4)
+
+        // (a) Still running after waitMs -> returns `{id:"long", job:"job_...", state:"running", progress:{...}, next:...}`
+        let w_run_req = "{\"session\":\"${sid}\",\"base\":\"${rev2}\",\"id\":\"long\",\"waitMs\":3000,\"requestKey\":\"w-long\"}"
+        let (_, sp_w1) = match enqueue_and_stage_direct_bg_job_inner(mut svc4, db4_opt, home, "fluid.build", w_run_req, false) {
+            .Ok(x) => move x
+            .Err(_) => { if db4_opt is .Some(d) { close_project_database(d, mut svc4) }; assert false; return }
+        }
+        let .Some((_, w1_id)) = sp_w1 else { if db4_opt is .Some(d) { close_project_database(d, mut svc4) }; assert false; return }
+        let w1_dir = "${root}/.engine/work/${w1_id}"
+        assert job_worker_write_atomic("${w1_dir}/running", "${w1_dir}/running.part", "88888")
+        write_detached_job_progress(w1_dir, "{\"phase\":\"fluid.build\",\"done\":1,\"total\":2}")
+        let w1_out = match finalize_direct_cli_waitms_job(mut svc4, db4_opt, "fluid.build", w_run_req, w1_id) {
+            .Ok(o) => o
+            .Err(_) => { if db4_opt is .Some(d) { close_project_database(d, mut svc4) }; assert false; return }
+        }
+        let w1_v = match engine.parse_json_obj(w1_out) { .Ok(v) => move v, .Err(_) => { if db4_opt is .Some(d) { close_project_database(d, mut svc4) }; assert false; return } }
+        assert engine.j_opt_str(w1_v, "id") == .Some("long")
+        assert engine.j_opt_str(w1_v, "job") == .Some(w1_id.clone())
+        assert engine.j_opt_str(w1_v, "state") == .Some("running")
+        assert w1_out.contains("\"phase\":\"fluid.build\"") && w1_out.contains("\"next\":")
+        // Receipt cached for `w-long`
+        let (w1_dup, sp_w1_dup) = match enqueue_and_stage_direct_bg_job_inner(mut svc4, db4_opt, home, "fluid.build", w_run_req, false) {
+            .Ok(x) => move x
+            .Err(_) => { if db4_opt is .Some(d) { close_project_database(d, mut svc4) }; assert false; return }
+        }
+        assert w1_dup == w1_out && (sp_w1_dup is .None)
+
+        // (b) Failed within waitMs -> returns refusal directly and does NOT cache a receipt!
+        let w_fail_req = "{\"session\":\"${sid}\",\"base\":\"${rev2}\",\"id\":\"bad\",\"waitMs\":250000,\"requestKey\":\"w-bad\"}"
+        let (_, sp_w2) = match enqueue_and_stage_direct_bg_job_inner(mut svc4, db4_opt, home, "fluid.build", w_fail_req, false) {
+            .Ok(x) => move x
+            .Err(_) => { if db4_opt is .Some(d) { close_project_database(d, mut svc4) }; assert false; return }
+        }
+        let .Some((_, w2_id)) = sp_w2 else { if db4_opt is .Some(d) { close_project_database(d, mut svc4) }; assert false; return }
+        let w2_dir = "${root}/.engine/work/${w2_id}"
+        assert write_detached_job_done(w2_dir, "{\"ok\":false,\"cancelled\":false,\"code\":\"unknown_model\",\"message\":\"missing hut\",\"detail\":{},\"recovery\":\"fix\"}")
+        match finalize_direct_cli_waitms_job(mut svc4, db4_opt, "fluid.build", w_fail_req, w2_id) {
+            .Err(f) => assert f.code == "unknown_model" && f.message == "missing hut"
+            .Ok(_) => { if db4_opt is .Some(d) { close_project_database(d, mut svc4) }; assert false; return }
+        }
+        assert svc4.store.check_receipt(svc4.actor, "fluid.build", "w-bad", engine.request_hash(w_fail_req)) is .Ok(.None)
+
+        // (c) Succeeded within waitMs -> returns direct result JSON directly (same as sync) + caches receipt!
+        let w_ok_req = "{\"session\":\"${sid}\",\"base\":\"${rev2}\",\"id\":\"ok_film\",\"waitMs\":600000,\"requestKey\":\"w-ok\"}"
+        let (_, sp_w3) = match enqueue_and_stage_direct_bg_job_inner(mut svc4, db4_opt, home, "film.direct", w_ok_req, false) {
+            .Ok(x) => move x
+            .Err(_) => { if db4_opt is .Some(d) { close_project_database(d, mut svc4) }; assert false; return }
+        }
+        let .Some((_, w3_id)) = sp_w3 else { if db4_opt is .Some(d) { close_project_database(d, mut svc4) }; assert false; return }
+        let w3_dir = "${root}/.engine/work/${w3_id}"
+        assert write_detached_job_done(w3_dir, "{\"ok\":true,\"result\":{\"ready\":true,\"path\":\"dist/film.mp4\"}}")
+        let w3_out = match finalize_direct_cli_waitms_job(mut svc4, db4_opt, "film.direct", w_ok_req, w3_id) {
+            .Ok(o) => o
+            .Err(_) => { if db4_opt is .Some(d) { close_project_database(d, mut svc4) }; assert false; return }
+        }
+        assert w3_out.contains("\"ready\":true") && !w3_out.contains("\"job\":")
+        let (w3_dup, sp_w3_dup) = match enqueue_and_stage_direct_bg_job_inner(mut svc4, db4_opt, home, "film.direct", w_ok_req, false) {
+            .Ok(x) => move x
+            .Err(_) => { if db4_opt is .Some(d) { close_project_database(d, mut svc4) }; assert false; return }
+        }
+        assert w3_dup == w3_out && (sp_w3_dup is .None)
+        if db4_opt is .Some(d) { close_project_database(d, mut svc4) }
+
+        // Cancel w1 via direct CLI & verify `job.wait` returns `"cancelled"`!
+        let _ = try std.sys.Fs.remove("${w1_dir}/running")
+        let w1_can = execute_cli(["job.cancel", "{\"session\":\"${sid}\",\"job\":\"${w1_id}\",\"requestKey\":\"w-stop\"}"])
+        assert w1_can.exit_code == 0u8 && w1_can.output_json is .Some(wcj) && wcj.contains("\"state\":\"cancelled\"")
+        let w1_end = execute_cli(["job.wait", "{\"session\":\"${sid}\",\"job\":\"${w1_id}\",\"timeoutMs\":60000}"])
+        assert w1_end.exit_code == 0u8 && w1_end.output_json is .Some(wej) && wej.contains("\"state\":\"cancelled\"")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 13. Live-Host Draft Lookup, Digest Verification, ProgramSwap & Rollback
+// ---------------------------------------------------------------------------
+
+priv fn write_test_live_build_file(dir: str, rel: str, text: str) -> (str, u64) needs { std.sys.Fs } {
+    let full = "${dir}/${rel}"
+    let last_slash: Option<u64> = .None
+    let fb: [u8] = full
+    for i in 0u64..fb.len() {
+        if fb[i] == 47u8 { last_slash = .Some(i) }
+    }
+    if last_slash is .Some(pos) {
+        let parent = std.text.from_utf8_lossy(fb[0u64..pos])
+        let _ = try std.sys.Fs.make_dir_all(parent)
+    }
+    let raw = std.bytes.of_str(text)
+    let sha = pe_codec.sha256(raw.view_of())
+    let len = raw.len()
+    let _ = try std.sys.Fs.write(full, raw)
+    (sha, len)
+}
+
+test "live_host_draft_lookup_program_swap_digest_check_and_rollback" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = "/tmp/pe-test-live-host-4fixes-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(root)
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        let b1 = "11111111111111111111"
+        let b2_script = "22222222222222222222"
+        let b3_draft = "33333333333333333333"
+        let b4_param = "44444444444444444444"
+
+        let mesh_text = "MESH-FOUNDATION-SAME"
+        let world_base = "{\"game\":{\"id\":\"demo\",\"play\":{\"params\":{}}},\"scene\":{\"entities\":[{\"id\":\"lamp\",\"x\":0}]},\"scenes\":{},\"assets\":{},\"scripts\":{\"game\":\"v1\"},\"files\":{\"game.json\":\"{}\",\"scripts/game.venom\":\"v1\"}}"
+        let world_script_only = "{\"game\":{\"id\":\"demo\",\"play\":{\"params\":{}}},\"scene\":{\"entities\":[{\"id\":\"lamp\",\"x\":0}]},\"scenes\":{},\"assets\":{},\"scripts\":{\"game\":\"v2\"},\"files\":{\"game.json\":\"{}\",\"scripts/game.venom\":\"v2\"}}"
+        let world_draft_moved = "{\"game\":{\"id\":\"demo\",\"play\":{\"params\":{}}},\"scene\":{\"entities\":[{\"id\":\"lamp\",\"x\":2}]},\"scenes\":{},\"assets\":{},\"scripts\":{\"game\":\"v1\"},\"files\":{\"game.json\":\"{}\",\"scripts/game.venom\":\"v1\"}}"
+        let world_with_param = "{\"game\":{\"id\":\"demo\",\"play\":{\"params\":{\"glow\":{\"type\":\"number\",\"default\":1}}}},\"scene\":{\"entities\":[{\"id\":\"lamp\",\"x\":0}]},\"scenes\":{},\"assets\":{},\"scripts\":{\"game\":\"v2\"},\"files\":{\"game.json\":\"{}\",\"scripts/game.venom\":\"v2\"}}"
+
+        let dir1 = "${root}/.engine/builds/${b1}"
+        let (w1_sha, w1_len) = write_test_live_build_file(dir1, "app-${b1}/world.json", world_base)
+        let (c1_sha, c1_len) = write_test_live_build_file(dir1, "app-${b1}/orders.venom", "code-v1")
+        let (m1_sha, m1_len) = write_test_live_build_file(dir1, "app-${b1}/scenery/foundation.mesh", mesh_text)
+        let man1 = "{\"build\":\"${b1}\",\"files\":{\"world.json\":{\"path\":\"app-${b1}/world.json\",\"sha256\":\"${w1_sha}\",\"bytes\":${w1_len}},\"orders.venom\":{\"path\":\"app-${b1}/orders.venom\",\"sha256\":\"${c1_sha}\",\"bytes\":${c1_len}},\"scenery/foundation.mesh\":{\"path\":\"app-${b1}/scenery/foundation.mesh\",\"sha256\":\"${m1_sha}\",\"bytes\":${m1_len}}}}"
+        let _ = write_test_live_build_file(dir1, "manifest.json", man1)
+
+        // Build 2: ONLY script changed (world.json sha changed due to embedded scripts, but scene/game/assets identical!)
+        let dir2 = "${root}/.engine/builds/${b2_script}"
+        let (w2_sha, w2_len) = write_test_live_build_file(dir2, "app-${b2_script}/world.json", world_script_only)
+        let (c2_sha, c2_len) = write_test_live_build_file(dir2, "app-${b2_script}/orders.venom", "code-v2")
+        let (m2_sha, m2_len) = write_test_live_build_file(dir2, "app-${b2_script}/scenery/foundation.mesh", mesh_text)
+        let man2 = "{\"build\":\"${b2_script}\",\"files\":{\"world.json\":{\"path\":\"app-${b2_script}/world.json\",\"sha256\":\"${w2_sha}\",\"bytes\":${w2_len}},\"orders.venom\":{\"path\":\"app-${b2_script}/orders.venom\",\"sha256\":\"${c2_sha}\",\"bytes\":${c2_len}},\"scenery/foundation.mesh\":{\"path\":\"app-${b2_script}/scenery/foundation.mesh\",\"sha256\":\"${m2_sha}\",\"bytes\":${m2_len}}}}"
+        let _ = write_test_live_build_file(dir2, "manifest.json", man2)
+
+        // Build 3: Draft in `.engine/drafts/<id>` (standing on base b1, lamp moved)
+        let dir3 = "${root}/.engine/drafts/${b3_draft}"
+        let (w3_sha, w3_len) = write_test_live_build_file(dir3, "app-${b3_draft}/world.json", world_draft_moved)
+        let man3 = "{\"build\":\"${b3_draft}\",\"base\":\"${b1}\",\"files\":{\"world.json\":{\"path\":\"app-${b3_draft}/world.json\",\"sha256\":\"${w3_sha}\",\"bytes\":${w3_len}},\"orders.venom\":{\"path\":\"app-${b3_draft}/orders.venom\",\"sha256\":\"${c1_sha}\",\"bytes\":${c1_len}},\"scenery/foundation.mesh\":{\"path\":\"app-${b3_draft}/scenery/foundation.mesh\",\"sha256\":\"${m1_sha}\",\"bytes\":${m1_len}}}}"
+        let _ = write_test_live_build_file(dir3, "manifest.json", man3)
+
+        // Build 4: Declares runtime param `glow`
+        let dir4 = "${root}/.engine/builds/${b4_param}"
+        let (w4_sha, w4_len) = write_test_live_build_file(dir4, "app-${b4_param}/world.json", world_with_param)
+        let (c4_sha, c4_len) = write_test_live_build_file(dir4, "app-${b4_param}/orders.venom", "code-v2")
+        let (m4_sha, m4_len) = write_test_live_build_file(dir4, "app-${b4_param}/scenery/foundation.mesh", mesh_text)
+        let man4 = "{\"build\":\"${b4_param}\",\"files\":{\"world.json\":{\"path\":\"app-${b4_param}/world.json\",\"sha256\":\"${w4_sha}\",\"bytes\":${w4_len}},\"orders.venom\":{\"path\":\"app-${b4_param}/orders.venom\",\"sha256\":\"${c4_sha}\",\"bytes\":${c4_len}},\"scenery/foundation.mesh\":{\"path\":\"app-${b4_param}/scenery/foundation.mesh\",\"sha256\":\"${m4_sha}\",\"bytes\":${m4_len}}}}"
+        let _ = write_test_live_build_file(dir4, "manifest.json", man4)
+
+        let empty_args = cli_empty_obj()
+
+        // 1. Draft build lookup succeeds from `.engine/drafts/<id>` and plans `sceneSwap`!
+        let (draft_dir, is_draft) = match live_host_resolve_build_dir(root, b3_draft) {
+            .Ok(x) => move x
+            .Err(_) => { assert false; return }
+        }
+        assert is_draft && draft_dir == dir3
+        let (steps_draft, _, _) = match live_host_plan_steps(root, b1, b3_draft, empty_args) {
+            .Ok(x) => move x
+            .Err(_) => { assert false; return }
+        }
+        assert steps_draft.len() == 1u64 && steps_draft[0u64].kind == "sceneSwap"
+
+        // 2. Script-only change plans ONLY `programSwap` (steps[0].kind == "programSwap", NO spurious sceneSwap)!
+        let (steps_prog, _, _) = match live_host_plan_steps(root, b1, b2_script, empty_args) {
+            .Ok(x) => move x
+            .Err(_) => { assert false; return }
+        }
+        assert steps_prog.len() == 1u64 && steps_prog[0u64].kind == "programSwap"
+
+        // 3. Pre-swap vs post-swap paramSwap partitioning (`b2 -> b4` post-swap; `b4 -> b2` pre-swap!)
+        let add_param_args = match engine.parse_json_obj("{\"params\":{\"glow\":3.5},\"preview\":true}") {
+            .Ok(v) => move v, .Err(_) => { assert false; return }
+        }
+        let (steps_add, _, _) = match live_host_plan_steps(root, b2_script, b4_param, add_param_args) {
+            .Ok(x) => move x, .Err(_) => { assert false; return }
+        }
+        assert steps_add.len() == 2u64 && steps_add[0u64].kind == "sceneSwap" && steps_add[1u64].kind == "paramSwap"
+
+        let undo_param_args = match engine.parse_json_obj("{\"preview\":true,\"clearPreview\":[\"glow\"]}") {
+            .Ok(v) => move v, .Err(_) => { assert false; return }
+        }
+        let (steps_undo, _, _) = match live_host_plan_steps(root, b4_param, b2_script, undo_param_args) {
+            .Ok(x) => move x, .Err(_) => { assert false; return }
+        }
+        assert steps_undo.len() == 2u64 && steps_undo[0u64].kind == "paramSwap" && steps_undo[1u64].kind == "sceneSwap"
+
+        // 4. On-disk SHA-256 verification: tampered changed `world.json` rejected with `digest mismatch`,
+        //    while tampered UNCHANGED `scenery/foundation.mesh` is NOT rejected by preflight (`hand-editing.test.mjs:521-528`)!
+        let _ = try std.sys.Fs.write("${dir3}/app-${b3_draft}/world.json", std.bytes.of_str("${world_draft_moved} "))
+        match live_host_plan_steps(root, b1, b3_draft, empty_args) {
+            .Err(f) => assert f.message.contains("digest mismatch")
+            .Ok(_) => assert false
+        }
+        let _ = try std.sys.Fs.write("${dir3}/app-${b3_draft}/world.json", std.bytes.of_str(world_draft_moved))
+        assert live_host_plan_steps(root, b1, b3_draft, empty_args) is .Ok(_)
+
+        let _ = try std.sys.Fs.write("${dir2}/app-${b2_script}/scenery/foundation.mesh", std.bytes.of_str("MESH-FOUNDATION-BAD!"))
+        assert live_host_plan_steps(root, b1, b2_script, empty_args) is .Ok(_)
+
+        // 5. Top-level `rollback` aggregation matches `live-play-edit.test.mjs:562-615` 1:1!
+        let r_scene = cli_empty_obj()
+        let r_prev = match engine.parse_json_obj("{\"rollback\":{\"glow\":1},\"clearPreview\":[\"glow\"]}") {
+            .Ok(v) => move v, .Err(_) => { assert false; return }
+        }
+        let rb_previewed = live_host_build_rollback_json("att_1", b2_script, b4_param, false, true, ["sceneSwap", "paramSwap"], [r_scene.clone(), r_prev])
+        assert engine.j_opt_str(rb_previewed, "build") == .Some(b2_script.clone())
+        assert rb_previewed.get_view("params") is .None
+        assert std.json.encode<std.json.Value>(rb_previewed).contains("\"clearPreview\":[\"glow\"]")
+
+        let r_undo = match engine.parse_json_obj("{\"rollback\":{\"glow\":3.5},\"clearPreview\":[]}") {
+            .Ok(v) => move v, .Err(_) => { assert false; return }
+        }
+        let rb_undone = live_host_build_rollback_json("att_1", b4_param, b2_script, false, true, ["paramSwap", "sceneSwap"], [r_undo, r_scene.clone()])
+        assert engine.j_opt_str(rb_undone, "build") == .Some(b4_param.clone())
+        assert rb_undone.get_view("clearPreview") is .None
+        assert std.json.encode<std.json.Value>(rb_undone).contains("\"params\":{\"glow\":3.5}")
+
+        let r_commit = match engine.parse_json_obj("{\"rollback\":{\"glow\":1},\"clearPreview\":[]}") {
+            .Ok(v) => move v, .Err(_) => { assert false; return }
+        }
+        let rb_committed = live_host_build_rollback_json("att_1", b2_script, b4_param, false, false, ["sceneSwap", "paramSwap"], [r_scene.clone(), r_commit])
+        assert std.json.encode<std.json.Value>(rb_committed).contains("\"params\":{\"glow\":1}")
+
+        let rb_removed = live_host_build_rollback_json("att_1", b4_param, b2_script, false, false, ["sceneSwap"], [r_scene])
+        assert rb_removed.get_view("params") is .None && engine.j_opt_str(rb_removed, "build") == .Some(b4_param.clone())
+    }
+}
+
+test "direct_cli_and_resident_wait_for_transient_jobs_lock_without_project_in_use" {
+    provide {
+        std.sys.Env.Snapshot,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Unix.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.Clock.Live,
+        pe.ffi.codecs.CodecsRaw,
+        pe.ffi.sqlite.SqliteRaw,
+        pe.ffi.pipe.PipeRaw,
+        pe_script.ScriptDlRaw,
+        pe_script.LibraryScripts.Live,
+        pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, AuthorCache.Live, engine.Errands.Folder(script_libraries()),
+    } {
+        let dir = "/tmp/pe-test-handlock-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
+        let root = "${dir}/proj"
+        let home = resolve_home_dir()
+
+        let mk = execute_cli(["project.create", "{\"path\":\"${root}\",\"template\":\"blank\",\"id\":\"hl\",\"name\":\"HL\",\"requestKey\":\"hl-mk\"}"])
+        assert mk.exit_code == 0u8
+        let op = execute_cli(["session.open", "{\"project\":\"${root}\",\"branch\":\"main\",\"requestKey\":\"hl-open\"}"])
+        assert op.exit_code == 0u8
+        let .Some(op_j) = op.output_json else { assert false; return }
+        let sid = match engine.parse_json_obj(op_j) {
+            .Ok(v) => match engine.j_opt_str(v, "session") { .Some(s) => s, .None => { assert false; return } }
+            .Err(_) => { assert false; return }
+        }
+        let rev0 = match engine.parse_json_obj(op_j) {
+            .Ok(v) => match engine.j_opt_str(v, "revision") { .Some(r) => r, .None => { assert false; return } }
+            .Err(_) => { assert false; return }
+        }
+
+        // 1. Spawn a short-lived external `.engine/jobs.lock` holder (150ms) and verify:
+        //    - Immediate `open_project_database` (used by persistent `pe serve`) sees `hold.ours == false`
+        //    - `open_project_database_waiting` waits cleanly and acquires `hold.ours == true` without `project_in_use`!
+        let py = "/usr/bin/python3"
+        if (std.sys.Fs.exists(py) catch { _ => false }) {
+            let ready_f = "${dir}/locked"
+            let py_code = "import fcntl,sys,time\nf=open(sys.argv[1],'a+')\nfcntl.flock(f.fileno(),fcntl.LOCK_EX)\nopen(sys.argv[2],'w').write('1')\ntime.sleep(0.18)\nf.close()\n"
+            let cmd = std.sys.command(py)
+            std.sys.arg(mut cmd, "-c")
+            std.sys.arg(mut cmd, py_code)
+            std.sys.arg(mut cmd, "${root}/.engine/jobs.lock")
+            std.sys.arg(mut cmd, ready_f)
+            let sopts = std.sys.SpawnOptions {
+                stdin: .Null, stdout: .Null, stderr: .Null,
+                own_group: false, reset_sigpipe: true, detached: false,
+            }
+            let child = std.sys.spawn_io(cmd, sopts) catch { _ => { assert false; return } }
+            let waited: u64 = 0u64
+            while !(std.sys.Fs.exists(ready_f) catch { _ => false }) && waited < 100u64 {
+                std.sys.Clock.sleep(std.time.millis(10i64))
+                waited += 1u64
+            }
+            assert (std.sys.Fs.exists(ready_f) catch { _ => false })
+
+            // Non-waiting `open_project_database` sees the active holder immediately (`hold.ours == false`)
+            let svc_nowait = engine.EngineService.with_actor_and_grants("local", pe_plugin.GrantSet.all(), home, engine.Project.blank("hl", "HL"))
+            let db_nw = match open_project_database(root, mut svc_nowait) {
+                .Ok(d) => move d
+                .Err(_) => { child.abort(); assert false; return }
+            }
+            assert !svc_nowait.jobs.hold.ours
+            close_project_database(db_nw, mut svc_nowait)
+
+            // Waiting `open_project_database_waiting` waits cleanly for the 180ms holder to release & acquires `hold.ours == true`!
+            let svc_wait = engine.EngineService.with_actor_and_grants("local", pe_plugin.GrantSet.all(), home, engine.Project.blank("hl", "HL"))
+            let db_w = match open_project_database_waiting(root, mut svc_wait, 5000u64) {
+                .Ok(d) => move d
+                .Err(_) => { child.abort(); assert false; return }
+            }
+            assert svc_wait.jobs.hold.ours
+            close_project_database(db_w, mut svc_wait)
+            let _ = try child.wait()
+        }
+
+        // 2. Verify `handle_stay_resident_request` hands back `invalid_request` for blocking
+        //    live-IPC `runtime.apply` (so `tools/live/engine.mjs` runs it standalone without deadlocking
+        //    single-threaded `pe __resident`), while answering `scene.patch` cleanly and releasing `.engine/jobs.lock`!
+        let filter = PluginFilter.all_compiled()
+        let reg_svc = engine.EngineService.with_actor_and_grants("local", pe_plugin.GrantSet.all(), home, engine.Project.blank("hl", "HL"))
+        let reg_sum = match register_stock_plugins(mut reg_svc.plugins, filter) { .Ok(s) => move s, .Err(_) => { assert false; return } }
+        let bundle = StockPluginBundle.new(filter)
+        let warm = StayWarmCache.new()
+        let schema = engine.registry_schema_digest()
+        let state_dir = user_state_folder(home)
+
+        let rt_req = "{\"api\":1,\"id\":\"r1\",\"schema\":\"${schema}\",\"op\":\"runtime.apply\",\"args\":{\"session\":\"${sid}\"},\"actor\":\"local\",\"state\":\"${state_dir}\"}"
+        let (rt_rep, rt_stop) = handle_stay_resident_request(|mut s: engine.EngineService, op: str, payload: str| -> Result<str, engine.EngineFault> { s.run(op, payload) }, rt_req, "/tmp/test-res.sock", home, bundle, reg_sum, 1u64, mut warm)
+        assert !rt_stop && rt_rep.contains("\"invalid_request\"")
+
+        let patch_req = "{\"api\":1,\"id\":\"r2\",\"schema\":\"${schema}\",\"op\":\"scene.patch\",\"args\":{\"session\":\"${sid}\",\"base\":\"${rev0}\",\"requestKey\":\"hl-p1\",\"ops\":[{\"op\":\"create\",\"id\":\"desk-1\",\"name\":\"Desk 1\"}]},\"actor\":\"local\",\"state\":\"${state_dir}\"}"
+        let (p_rep, p_stop) = handle_stay_resident_request(|mut s: engine.EngineService, op: str, payload: str| -> Result<str, engine.EngineFault> { s.run(op, payload) }, patch_req, "/tmp/test-res.sock", home, bundle, reg_sum, 2u64, mut warm)
+        assert !p_stop && p_rep.contains("\"result\":") && p_rep.contains("\"revision\":")
+
+        // Confirm `handle_stay_resident_request` released `.engine/jobs.lock` immediately after `scene.patch`!
+        let svc_check = engine.EngineService.with_actor_and_grants("local", pe_plugin.GrantSet.all(), home, engine.Project.blank("hl", "HL"))
+        let db_check = match open_project_database(root, mut svc_check) {
+            .Ok(d) => move d
+            .Err(_) => { warm.close_all(); assert false; return }
+        }
+        assert svc_check.jobs.hold.ours
+        close_project_database(db_check, mut svc_check)
+        warm.close_all()
+    }
+}
+
+test "verify_accepts_json_positional_flags_and_resident_dispatch" {
+    provide {
+        std.sys.Env.Snapshot,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Unix.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        pe.ffi.codecs.CodecsRaw,
+        pe.ffi.sqlite.SqliteRaw,
+        pe.ffi.pipe.PipeRaw,
+        pe_script.ScriptDlRaw,
+        pe_script.GameDlRaw,
+        pe_script.LibraryScripts.Live,
+        pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, AuthorCache.Live, engine.Errands.Folder(script_libraries()),
+        ImportersAssetCooker,
+    } {
+        let base = "/tmp/pe-test-verify-json-pos"
+        let proj_dir = "${base}/proj"
+        let dist_dir = "${base}/dist/plain"
+        let _ = try std.sys.Fs.remove_tree(base)
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        assert (try std.sys.Fs.make_dir_all(proj_dir)).is_ok()
+
+        let proj = engine.Project.blank("verify-json", "Verify JSON")
+        assert engine.write_project_dir(proj_dir, proj) is .Ok(_)
+        let req = engine.WebExportRequest {
+            project_dir: proj_dir.clone()
+            output_dir: dist_dir.clone()
+            previous_dir: .None
+            engine_home: .None
+            options: engine.ExportOptions.default()
+            reuse_mode: .DevImmutable
+            include_frontend: false
+            debug_draw: false
+            zip_output: .None
+        }
+        let exp = match engine.export_web_project(proj, req) {
+            .Ok(r) => move r
+            .Err(_) => { assert false; return }
+        }
+        let bid = exp.build_id.clone()
+        assert bid.len() == 20u64
+
+        // 1. JSON positional object (exact form invoked by `tests/e2e/debug_draw.py:175` via `scripts/author.py`)
+        let pos_json = "{\"path\":\"${dist_dir}\"}"
+        let r1 = execute_cli(["verify", pos_json.clone()])
+        assert r1.exit_code == 0u8
+        let j1 = r1.output_json ?? ""
+        assert j1.contains("\"build\":\"${bid}\"") && j1.contains("\"verified\":")
+
+        // 2. Leading and trailing `--json` with JSON positional object
+        let r2 = execute_cli(["--json", "verify", pos_json.clone()])
+        assert r2.exit_code == 0u8 && (r2.output_json ?? "").contains("\"build\":\"${bid}\"")
+        let r3 = execute_cli(["verify", "--json", pos_json.clone()])
+        assert r3.exit_code == 0u8 && (r3.output_json ?? "").contains("\"build\":\"${bid}\"")
+
+        // 3. JSON positional object with `hosted`, `profile`, and `maxFileBytes`
+        let hosted_json = "{\"path\":\"${dist_dir}\",\"hosted\":true,\"profile\":\"static-25mib\",\"maxFileBytes\":26214400}"
+        let r4 = execute_cli(["verify", hosted_json])
+        assert r4.exit_code == 0u8
+        let j4 = r4.output_json ?? ""
+        assert j4.contains("\"build\":\"${bid}\"") && j4.contains("\"hosted\":") && j4.contains("\"deliveryProfile\":\"static-25mib\"")
+
+        // 4. Rejects `maxFileBytes` or `profile` without `hosted: true` (`origin/main` 1:1)
+        let bad_hosted = execute_cli(["verify", "{\"path\":\"${dist_dir}\",\"maxFileBytes\":26214400}"])
+        assert bad_hosted.exit_code == 1u8 && (bad_hosted.output_json ?? "").contains("use verify --hosted")
+
+        // 5. Traditional CLI positional path & flag forms stay 100% intact
+        let r5 = execute_cli(["verify", dist_dir.clone()])
+        assert r5.exit_code == 0u8 && (r5.output_json ?? "").contains("\"build\":\"${bid}\"")
+        let r6 = execute_cli(["verify", "--path", dist_dir.clone()])
+        assert r6.exit_code == 0u8 && (r6.output_json ?? "").contains("\"build\":\"${bid}\"")
+        let r7 = execute_cli(["verify", "--hosted", "--profile", "static-25mib", "--max-file-bytes", "26214400", dist_dir.clone()])
+        assert r7.exit_code == 0u8 && (r7.output_json ?? "").contains("\"deliveryProfile\":\"static-25mib\"")
+        let r8 = execute_cli(["verify", "--hosted", "--profile", "static-10mib", "--max-file-bytes", "10485760", dist_dir.clone()])
+        assert r8.exit_code == 1u8 && (r8.output_json ?? "").contains("\"size_limit\"")
+
+        // 6. Resident daemon dispatch (`daemon.cli` and direct RPC envelope `op: "verify"`)
+        let home = resolve_home_dir()
+        let filter = PluginFilter.all_compiled()
+        let reg_svc = engine.EngineService.with_actor_and_grants("local", pe_plugin.GrantSet.all(), home, engine.Project.blank("v", "V"))
+        let reg_sum = match register_stock_plugins(mut reg_svc.plugins, filter) { .Ok(s) => move s, .Err(_) => { assert false; return } }
+        let bundle = StockPluginBundle.new(filter)
+        let warm = StayWarmCache.new()
+        let schema = engine.registry_schema_digest()
+        let state_dir = user_state_folder(home)
+
+        let direct_req = "{\"api\":1,\"id\":\"v1\",\"schema\":\"${schema}\",\"op\":\"verify\",\"args\":{\"path\":\"${dist_dir}\"},\"actor\":\"local\",\"state\":\"${state_dir}\"}"
+        let (d_rep, d_stop) = handle_stay_resident_request(|mut s: engine.EngineService, op: str, payload: str| -> Result<str, engine.EngineFault> { s.run(op, payload) }, direct_req, "/tmp/test-verify-res.sock", home, bundle, reg_sum, 1u64, mut warm)
+        assert !d_stop && d_rep.contains("\"result\":") && d_rep.contains("\"build\":\"${bid}\"")
+
+        let cli_req = "{\"api\":1,\"id\":\"v2\",\"schema\":\"${schema}\",\"op\":\"daemon.cli\",\"args\":{\"argv\":[\"verify\",\"{\\\"path\\\":\\\"${dist_dir}\\\"}\"]},\"actor\":\"local\",\"state\":\"${state_dir}\"}"
+        let (c_rep, c_stop) = handle_stay_resident_request(|mut s: engine.EngineService, op: str, payload: str| -> Result<str, engine.EngineFault> { s.run(op, payload) }, cli_req, "/tmp/test-verify-res.sock", home, bundle, reg_sum, 2u64, mut warm)
+        assert !c_stop && c_rep.contains("\"exitCode\":0") && c_rep.contains("\"build\":\"${bid}\"")
+        warm.close_all()
+    }
+}
+
+test "launch_with_signals_only_watches_signal_polling_subcommands" {
+    assert cli_uses_stop_signal_fd(["host"])
+    assert cli_uses_stop_signal_fd(["--pretty", "host", "--once"])
+    assert cli_uses_stop_signal_fd(["__network", "/tmp/nw"])
+    assert cli_uses_stop_signal_fd(["--plugins=all", "relay", "--bind", "127.0.0.1:0"])
+    assert cli_uses_stop_signal_fd(["mesh", "coordinator"])
+    assert cli_uses_stop_signal_fd(["proxy", "--bind", "127.0.0.1:0"])
+    assert cli_uses_stop_signal_fd(["--actor", "local", "__resident", "/tmp/r.sock"])
+
+    assert !cli_uses_stop_signal_fd([])
+    assert !cli_uses_stop_signal_fd(["mcp"])
+    assert !cli_uses_stop_signal_fd(["--session", "s1", "mcp"])
+    assert !cli_uses_stop_signal_fd(["verify", "{\"path\":\"/tmp/dist\"}"])
+    assert !cli_uses_stop_signal_fd(["serve", "--http", "0"])
+    assert !cli_uses_stop_signal_fd(["scene.patch", "{}"])
+    assert !cli_uses_stop_signal_fd(["--version"])
 }

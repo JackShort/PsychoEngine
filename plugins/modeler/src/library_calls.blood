@@ -1,0 +1,183 @@
+/// Locate use("id@version") in recipe code without touching quoted text or
+/// comments. Keep byte offsets and line numbers so diagnostics still point
+/// at the author's source after replacing an import by its receiver.
+namespace pe_modeler
+
+struct LibraryToken {
+    text: str
+    start: u64
+    end: u64
+    line: u64
+}
+
+struct LibraryCall {
+    spec: str
+    id: str
+    want: str
+    start: u64
+    end: u64
+    line: u64
+    methods: Vec<str> = []
+}
+
+priv fn library_word(b:u8) -> bool {
+    b=='_' || (b>='0' && b<='9') || (b>='A' && b<='Z') || (b>='a' && b<='z') || b>=128u8
+}
+
+priv fn library_tokens(source:str) -> Vec<LibraryToken> {
+    let b:[u8]=source
+    let n=b.len()
+    let at=|i:u64|->u8 {if i<n {b[i]} else {0u8}}
+    let tokens=Vec.new<LibraryToken>()
+    let i=0u64
+    let line=1u64
+    let interpolated=Vec.new<u64>()
+    let depth=0u64
+    let resumed=false
+    while i<n {
+        let start=i
+        let row=line
+        let c=b[i]
+        if !resumed {
+            if c=='\n' {line+=1;i+=1;continue}
+            if c==' ' || c=='\t' || c=='\r' {i+=1;continue}
+            if c=='/' && at(i+1)=='/' {
+                while i<n && b[i]!='\n' {i+=1}
+                continue
+            }
+            if c=='/' && at(i+1)=='*' {
+                i+=2
+                while i<n && !(b[i]=='*' && at(i+1)=='/') {
+                    if b[i]=='\n' {line+=1}
+                    i+=1
+                }
+                i+=2
+                continue
+            }
+            if c=='r' || (c=='b' && at(i+1)=='r') {
+                let first=if c=='r' {i+1} else {i+2}
+                let stop=first
+                while at(stop)=='#' {stop+=1}
+                if at(stop)=='"' {
+                    i=stop+1
+                    while i<n {
+                        if b[i]=='\n' {line+=1}
+                        if b[i]=='"' {
+                            let count=0u64
+                            while count<stop-first && at(i+1+count)=='#' {count+=1}
+                            if count==stop-first {i+=1+count;break}
+                        }
+                        i+=1
+                    }
+                    continue
+                }
+            }
+        }
+        if resumed || c=='"' || c=='\'' {
+            let quote=if resumed {'"'} else {c}
+            if !resumed {i+=1}
+            resumed=false
+            while i<n {
+                if b[i]=='\n' {line+=1}
+                if b[i]=='\\' || (b[i]=='$' && at(i+1)=='$') {i=std.num.min(n,i+2);continue}
+                if quote=='"' && b[i]=='$' && at(i+1)=='{' {
+                    interpolated.push(depth)
+                    depth=0
+                    i+=2
+                    break
+                }
+                if b[i]==quote {i+=1;break}
+                i+=1
+            }
+        } else if library_word(c) {
+            while i<n && library_word(b[i]) {i+=1}
+        } else {
+            if c=='{' {depth+=1}
+            if c=='}' {
+                if depth>0 {depth-=1}
+                else if (try interpolated.pop()).ok() is .Some(level) {depth=level;resumed=true}
+            }
+            i+=1
+        }
+        tokens.push(LibraryToken {text:source[start..i].clone(),start,end:i,line:row})
+    }
+    tokens
+}
+
+priv fn library_method(tokens:[LibraryToken],index:u64,mut names:Vec<str>) {
+    if index+2>=tokens.len() || tokens[index].text!="." || tokens[index+2].text!="(" {return}
+    let name=tokens[index+1].text
+    if !names.contains(name) {names.push(name.clone())}
+}
+
+fn library_imports(source:str) -> Vec<LibraryCall> fails {pe_plugin.PluginError} {
+    let calls=Vec.new<LibraryCall>()
+    if !source.contains("use") {return calls}
+    let tokens=library_tokens(source)
+    for i in 0..tokens.len() {
+        if tokens[i].text!="use" || i+1>=tokens.len() || tokens[i+1].text!="(" {continue}
+        if i>0 && tokens[i-1].text=="." {continue}
+        let line=tokens[i].line
+        let bad=|| pe_plugin.refused("bad_library","use() needs a library name as a string.","{\"line\":$line,\"fix\":\"use(\\\"stock@1\\\")\"}")
+        if i+3>=tokens.len() || tokens[i+3].text!=")" {fail bad()}
+        let spec=std.json.decode<str>(tokens[i+2].text) catch {_=>fail bad()}
+        let words=spec.split("@")
+        if words.is_empty() || words.len()>2 || !library_identifier(words[0]) || (words.len()==2 && words[1].is_empty()) {fail bad()}
+        let id=words[0].clone()
+        let want=if words.len()==1 {""} else {words[1].clone()}
+        let methods=Vec.new<str>()
+        library_method(tokens,i+4,mut methods)
+        if i>=2 && tokens[i-1].text=="=" {
+            let alias=tokens[i-2].text
+            for j in 0..tokens.len() {
+                if tokens[j].text==alias {library_method(tokens,j+1,mut methods)}
+            }
+        }
+        calls.push(LibraryCall {spec,id,want,start:tokens[i].start,end:tokens[i+3].end,line,methods})
+    }
+    calls
+}
+
+/// An entry may use other entries from the same library, as the two
+/// handles on a door do. Include all such dependencies in the pin.
+fn library_reach(book:PartLibrary,chosen:[str]) -> Vec<str> fails {pe_plugin.PluginError} {
+    let names=[name.clone() for name in chosen]
+    let i=0u64
+    while i<names.len() {
+        let key=names[i].clone()
+        i+=1
+        let .Some(entry)=book.entries.get_view(key) else {
+            if book.partial {
+                let fix=if book.newer.is_empty() {"Install ${book.id} again with kit.apply."}
+                    else {"Build with update: [\"${book.id}\"] to move to ${book.newer}."}
+                fail library_problem("unknown_entry","The library ${book.id} has no entry `$key`. This model keeps only the entries it used, and that version of ${book.id} is no longer installed.",fix)
+            }
+            fail explained(unknown("entry",key,library_names(book)))
+        }
+        let tokens=library_tokens(entry.source)
+        for j in 0..tokens.len() {
+            if j+2<tokens.len() && tokens[j].text=="." && tokens[j+2].text=="(" {
+                let called=tokens[j+1].text
+                if book.entries.contains(called) && !names.contains(called) {names.push(called.clone())}
+            }
+        }
+    }
+    names.sort()
+    names
+}
+
+fn library_bind(source:str,books:Map<str,PartLibrary>) -> str fails {pe_plugin.PluginError} {
+    let parts=Vec.new<str>()
+    let offset=0u64
+    for call in library_imports(source)? {
+        let .Some(book)=books.get_view(call.id) else {fail explained(unknown("library",call.id,library_ids(books)))}
+        parts.push(source[offset..call.start].clone())
+        parts.push("(${book.receiver} {})")
+        let bytes:[u8]=source
+        for j in call.start..call.end {if bytes[j]=='\n' {parts.push("\n")}}
+        offset=call.end
+    }
+    if offset==0 {return source.clone()}
+    parts.push(source[offset..source.len()].clone())
+    std.text.join(parts,"")
+}

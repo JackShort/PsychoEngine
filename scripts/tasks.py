@@ -4,13 +4,15 @@
 Subcommands:
   list                       List all tasks in `tasks/` with their kind and summary.
   prove [task|all]           Free CI check: confirm each hidden `check.py` FAILS
-                             on the starter project and PASSES after `solution.psy`.
+                             on the starter project and PASSES after `solution.venom`.
   try <task|all> <agent-cmd> Run an external headless CLI agent in an isolated
-                             workspace (no `tasks/`, no `solution.psy`, no `check.py`,
+                             workspace (no `tasks/`, no `solution.venom`, no `check.py`,
                              no `.git`), then grade with hidden `check.py` and write
                              a scorecard (pass rate & false-done rate) under
                              `target/tasks/<timestamp>/`.
 """
+
+from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
@@ -26,6 +28,9 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 TASKS_DIR = ROOT / "tasks"
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+import release_env
 
 
 def discover_tasks() -> list[Path]:
@@ -54,8 +59,16 @@ def select_tasks(selector: str) -> list[Path]:
     return chosen
 
 
+def find_task_script(task_dir: Path, stem: str) -> Path | None:
+    for suffix in (".venom", ".psy"):
+        cand = task_dir / f"{stem}{suffix}"
+        if cand.is_file():
+            return cand
+    return None
+
+
 def task_summary(task_dir: Path) -> tuple[str, str]:
-    kind = "fix" if (task_dir / "setup.psy").is_file() else "author"
+    kind = "fix" if find_task_script(task_dir, "setup") is not None else "author"
     first = ""
     for line in (task_dir / "ask.md").read_text(encoding="utf-8").splitlines():
         s = line.strip().lstrip("#").strip()
@@ -71,18 +84,33 @@ def resolve_engine_bin(explicit: str | None) -> Path:
         if not p.is_file():
             raise SystemExit(f"Engine binary not found: {p}")
         return p
-    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
-    cand = target / "debug" / ("engine.exe" if os.name == "nt" else "engine")
+    target = Path(os.environ.get("PE_TARGET_DIR", ROOT / "target"))
+    bin_name = "engine.exe" if os.name == "nt" else "engine"
+    cand = target / "release" / bin_name
     if cand.is_file():
         return cand
-    print("==> Building `engine` binary...", flush=True)
+    print("==> Building Pure-Venom `engine` binary (`pe.main`)...", flush=True)
+    env = release_env.tool_environment(os.environ)
+    venom = env["VENOM_BIN"]
+    if not Path(venom).is_file():
+        raise SystemExit(f"Venom compiler not found at VENOM_BIN={venom} (run scripts/get-venom.sh)")
+    if not Path(env["BLOOD_STD_STORE"]).is_dir():
+        raise SystemExit(f"Venom std-store not found at BLOOD_STD_STORE={env['BLOOD_STD_STORE']}")
+    db_dir = Path(env.get("VENOM_DB") or (target / "venom-db"))
+    cand.parent.mkdir(parents=True, exist_ok=True)
+    db_dir.mkdir(parents=True, exist_ok=True)
+    tmp_bin = cand.with_name(cand.name + ".new")
+    tmp_bin.unlink(missing_ok=True)
     proc = subprocess.run(
-        ["cargo", "build", "--locked", "-p", "pe", "--bin", "engine"],
+        [venom, "build", "pe.main", "--release", "--fp-strict", "--db", str(db_dir), "-o", str(tmp_bin)],
         cwd=ROOT,
-        env=os.environ.copy(),
+        env=env,
     )
-    if proc.returncode != 0 or not cand.is_file():
-        raise SystemExit("Failed to build `engine` binary.")
+    if proc.returncode != 0 or not tmp_bin.is_file():
+        raise SystemExit("Failed to build Pure-Venom `engine` binary.")
+    release_env.host(tmp_bin)
+    os.replace(tmp_bin, cand)
+    cand.chmod(0o755)
     return cand
 
 
@@ -125,8 +153,8 @@ def init_workspace(bin_path: Path, work_dir: Path, task_dir: Path) -> tuple[Path
     )
     sid = opened["session"]
     rev = opened["revision"]
-    setup = task_dir / "setup.psy"
-    if setup.is_file():
+    setup = find_task_script(task_dir, "setup")
+    if setup is not None:
         pe_call(
             bin_path,
             state_dir,
@@ -209,9 +237,9 @@ def cmd_prove(selector: str, engine_arg: str | None, timeout: int) -> int:
     failed = 0
     t_all = time.monotonic()
     for task_dir in tasks:
-        sol = task_dir / "solution.psy"
-        if not sol.is_file():
-            print(f"FAIL   {task_dir.name}: missing solution.psy", file=sys.stderr)
+        sol = find_task_script(task_dir, "solution")
+        if sol is None:
+            print(f"FAIL   {task_dir.name}: missing solution.venom", file=sys.stderr)
             failed += 1
             continue
         t0 = time.monotonic()
@@ -220,7 +248,7 @@ def cmd_prove(selector: str, engine_arg: str | None, timeout: int) -> int:
             pre_pass, pre_msg, _ = run_hidden_check(bin_path, state_dir, project_dir, sid, task_dir, timeout, salt="pre")
             if pre_pass:
                 print(
-                    f"FAIL   {task_dir.name}: hidden check PASSED BEFORE solution.psy (trivial check!)",
+                    f"FAIL   {task_dir.name}: hidden check PASSED BEFORE {sol.name} (trivial check!)",
                     file=sys.stderr,
                 )
                 failed += 1
@@ -237,14 +265,14 @@ def cmd_prove(selector: str, engine_arg: str | None, timeout: int) -> int:
                     session=sid,
                 )
             except Exception as exc:
-                print(f"FAIL   {task_dir.name}: solution.psy failed: {exc}", file=sys.stderr)
+                print(f"FAIL   {task_dir.name}: {sol.name} failed: {exc}", file=sys.stderr)
                 failed += 1
                 continue
             post_pass, post_msg, _ = run_hidden_check(bin_path, state_dir, project_dir, sid, task_dir, timeout, salt="post")
             dt = time.monotonic() - t0
             if not post_pass:
                 print(
-                    f"FAIL   {task_dir.name}: hidden check FAILED AFTER solution.psy ({dt:.2f}s): {post_msg}",
+                    f"FAIL   {task_dir.name}: hidden check FAILED AFTER {sol.name} ({dt:.2f}s): {post_msg}",
                     file=sys.stderr,
                 )
                 failed += 1
@@ -259,7 +287,7 @@ def cmd_try(selector: str, agent_cmd: str, engine_arg: str | None, timeout: int,
     bin_path = resolve_engine_bin(engine_arg)
     tasks = select_tasks(selector)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    base_target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
+    base_target = Path(os.environ.get("PE_TARGET_DIR", ROOT / "target"))
     report_dir = Path(out_dir).resolve() if out_dir else (base_target / "tasks" / stamp)
     report_dir.mkdir(parents=True, exist_ok=True)
 
@@ -393,7 +421,7 @@ def main() -> int:
 
     sub.add_parser("list", help="List all benchmark tasks.")
 
-    p_prove = sub.add_parser("prove", help="Verify hidden checks fail before solution.psy and pass after.")
+    p_prove = sub.add_parser("prove", help="Verify hidden checks fail before solution.venom and pass after.")
     p_prove.add_argument("task", nargs="?", default="all", help="Task name, comma list, or 'all'.")
     p_prove.add_argument("--engine", help="Path to built engine binary.")
     p_prove.add_argument("--timeout", type=int, default=120, help="Per-check timeout in seconds.")

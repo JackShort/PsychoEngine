@@ -1,0 +1,334 @@
+/// 1:1 unit tests matching `origin/main:crates/render/src/debug_draw.rs::tests`,
+/// plus exact `tests/e2e/debug_draw.py` payload & GPU pipeline verification.
+namespace pe_render
+
+priv fn dbg_f4(v: simd<f32, 4>) -> [f32; 4] { std.simd.f32x4.to_array(v) }
+priv fn dbg_u4(v: simd<u32, 4>) -> [u32; 4] { std.simd.u32x4.to_array(v) }
+
+priv fn dbg_vec3_of(v: simd<f32, 4>) -> pe_math.Vec3 {
+    let a = dbg_f4(v)
+    pe_math.Vec3.new(a[0u64], a[1u64], a[2u64])
+}
+
+priv fn dbg_f32_near(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn dbg_popcount_u64(v: u64) -> u32 {
+    let x = v
+    let n: u32 = 0u32
+    while x != 0u64 {
+        x = x & (x - 1u64)
+        n += 1u32
+    }
+    n
+}
+
+test "debug_draw: mark and scene layout match WGSL shader records" {
+    assert std.Pod.pod_size<DebugMarkGpu>() == 64u64
+    assert std.Pod.pod_size<DebugSceneGpu>() == 96u64
+    assert std.GpuLayout.gpu_size<DebugMarkGpu>() == 64u64
+    assert std.GpuLayout.gpu_size<DebugSceneGpu>() == 96u64
+    assert DEBUG_DRAW_BODY_WGSL == WGSL_DEBUG_DRAW
+}
+
+test "debug_draw: each kind expands to its marks (1:1 origin/main)" {
+    let payload = "{\"lines\":[{\"from\":[0,0,0],\"to\":[1,2,3],\"color\":\"#ff000080\",\"width\":4,\"xray\":true}],\"boxes\":[{\"center\":[0,1,0],\"size\":[2,4,6]}],\"spheres\":[{\"center\":[5,0,0],\"radius\":2,\"color\":[0,1,0]}],\"points\":[{\"at\":[1,1,1],\"size\":10}],\"labels\":[{\"at\":[0,3,0],\"text\":\"Hi!\",\"size\":3}]}"
+    let built = build_debug_draw_str(payload)
+    assert built.accepted[0u64] == 1u32
+    assert built.accepted[1u64] == 1u32
+    assert built.accepted[2u64] == 1u32
+    assert built.accepted[3u64] == 1u32
+    assert built.accepted[4u64] == 1u32
+    assert built.skipped == 0u32
+    assert built.marks.len() == 1u64 + 12u64 + 72u64 + 1u64 + 3u64
+
+    // Line
+    let line = built.marks[0u64]
+    let la = dbg_f4(line.a); let lb = dbg_f4(line.b); let lc = dbg_f4(line.color); let ld = dbg_u4(line.data)
+    assert dbg_f32_near(la[0u64], 0.0f32, 1.0e-5f32)
+    assert dbg_f32_near(la[1u64], 0.0f32, 1.0e-5f32)
+    assert dbg_f32_near(la[2u64], 0.0f32, 1.0e-5f32)
+    assert dbg_f32_near(la[3u64], 2.0f32, 1.0e-5f32)
+    assert dbg_f32_near(lb[0u64], 1.0f32, 1.0e-5f32)
+    assert dbg_f32_near(lb[1u64], 2.0f32, 1.0e-5f32)
+    assert dbg_f32_near(lb[2u64], 3.0f32, 1.0e-5f32)
+    assert dbg_f32_near(lc[0u64], 1.0f32, 1.0e-5f32)
+    assert dbg_f32_near(lc[1u64], 0.0f32, 1.0e-5f32)
+    assert dbg_f32_near(lc[2u64], 0.0f32, 1.0e-5f32)
+    assert dbg_f32_near(lc[3u64], 128.0f32 / 255.0f32, 1.0e-5f32)
+    assert ld[0u64] == (DEBUG_KIND_LINE | DEBUG_FLAG_XRAY)
+
+    // 12 box edges
+    for ei in 1u64..13u64 {
+        let edge = built.marks[ei]
+        let a = dbg_vec3_of(edge.a)
+        let b = dbg_vec3_of(edge.b)
+        let dx = std.f32.abs(b.x - a.x)
+        let dy = std.f32.abs(b.y - a.y)
+        let dz = std.f32.abs(b.z - a.z)
+        let valid_axis = (dbg_f32_near(dx, 2.0f32, 1.0e-4f32) && dbg_f32_near(dy, 0.0f32, 1.0e-4f32) && dbg_f32_near(dz, 0.0f32, 1.0e-4f32))
+            || (dbg_f32_near(dx, 0.0f32, 1.0e-4f32) && dbg_f32_near(dy, 4.0f32, 1.0e-4f32) && dbg_f32_near(dz, 0.0f32, 1.0e-4f32))
+            || (dbg_f32_near(dx, 0.0f32, 1.0e-4f32) && dbg_f32_near(dy, 0.0f32, 1.0e-4f32) && dbg_f32_near(dz, 6.0f32, 1.0e-4f32))
+        assert valid_axis
+        assert dbg_f32_near(std.f32.abs(a.x - 0.0f32), 1.0f32, 1.0e-4f32)
+        assert dbg_f32_near(std.f32.abs(a.y - 1.0f32), 2.0f32, 1.0e-4f32)
+        assert dbg_f32_near(std.f32.abs(a.z - 0.0f32), 3.0f32, 1.0e-4f32)
+        assert dbg_u4(edge.data)[0u64] == DEBUG_KIND_LINE
+    }
+
+    // 3 contiguous 24-segment closed rings on sphere centered at (5,0,0) radius 2
+    let sc = pe_math.Vec3.new(5.0f32, 0.0f32, 0.0f32)
+    for ring in 0u64..3u64 {
+        let base = 13u64 + ring * 24u64
+        for k in 0u64..24u64 {
+            let seg = built.marks[base + k]
+            let a = dbg_vec3_of(seg.a)
+            let b = dbg_vec3_of(seg.b)
+            assert dbg_f32_near(a.sub(sc).length(), 2.0f32, 1.0e-4f32)
+            let next_a = dbg_vec3_of(built.marks[base + ((k + 1u64) % 24u64)].a)
+            assert b.sub(next_a).length() < 1.0e-4f32
+            let scol = dbg_f4(seg.color)
+            assert dbg_f32_near(scol[0u64], 0.0f32, 1.0e-5f32)
+            assert dbg_f32_near(scol[1u64], 1.0f32, 1.0e-5f32)
+            assert dbg_f32_near(scol[2u64], 0.0f32, 1.0e-5f32)
+            assert dbg_f32_near(scol[3u64], 1.0f32, 1.0e-5f32)
+        }
+    }
+
+    // Point
+    let pt = built.marks[85u64]
+    let pa = dbg_f4(pt.a); let pd = dbg_u4(pt.data)
+    assert dbg_f32_near(pa[0u64], 1.0f32, 1.0e-5f32)
+    assert dbg_f32_near(pa[1u64], 1.0f32, 1.0e-5f32)
+    assert dbg_f32_near(pa[2u64], 1.0f32, 1.0e-5f32)
+    assert dbg_f32_near(pa[3u64], 5.0f32, 1.0e-5f32)
+    assert pd[0u64] == DEBUG_KIND_POINT
+
+    // Label "Hi!"
+    let hi_codes: [u32; 3] = [72u32, 105u32, 33u32]
+    for i in 0u64..3u64 {
+        let gm = built.marks[86u64 + i]
+        let ga = dbg_f4(gm.a); let gb = dbg_f4(gm.b); let gd = dbg_u4(gm.data)
+        assert dbg_f32_near(ga[0u64], 0.0f32, 1.0e-5f32)
+        assert dbg_f32_near(ga[1u64], 3.0f32, 1.0e-5f32)
+        assert dbg_f32_near(ga[2u64], 0.0f32, 1.0e-5f32)
+        assert dbg_f32_near(ga[3u64], 3.0f32, 1.0e-5f32)
+        assert dbg_f32_near(gb[0u64], -9.0f32 + 6.0f32 * i.to_f32(), 1.0e-5f32)
+        assert dbg_f32_near(gb[1u64], -9.0f32, 1.0e-5f32)
+        assert gd[0u64] == DEBUG_KIND_GLYPH
+        let got_bits = gd[1u64].to_u64() | (gd[2u64].to_u64() << 32u64)
+        assert got_bits == debug_glyph(hi_codes[i])
+    }
+}
+
+test "debug_draw: rotated box keeps edge lengths (1:1 origin/main)" {
+    let built = build_debug_draw_str("{\"boxes\":[{\"center\":[0,0,0],\"size\":[2,2,8],\"rotation\":[0,0.70710678,0,0.70710678]}]}")
+    assert built.marks.len() == 12u64
+    let n200: u32 = 0u32
+    let n800: u32 = 0u32
+    let reach: f32 = 0.0f32
+    for i in 0u64..12u64 {
+        let m = built.marks[i]
+        let a = dbg_vec3_of(m.a)
+        let b = dbg_vec3_of(m.b)
+        let len_cm = std.f32.round(b.sub(a).length() * 100.0f32).to_i32()
+        if len_cm == 200i32 { n200 += 1u32 }
+        else if len_cm == 800i32 { n800 += 1u32 }
+        let ax = std.f32.abs(a.x)
+        if ax > reach { reach = ax }
+    }
+    assert n200 == 8u32 && n800 == 4u32
+    assert dbg_f32_near(reach, 4.0f32, 1.0e-3f32)
+}
+
+test "debug_draw: malformed entries are skipped and never fail (1:1 origin/main)" {
+    let odds: [str; 4] = ["null", "\"text\"", "[1,2,3]", "7"]
+    for i in 0u64..4u64 {
+        let b = build_debug_draw_str(odds[i])
+        assert b.marks.is_empty() && b.skipped == 1u32
+    }
+    let empty = build_debug_draw_str("{}")
+    assert empty.marks.is_empty() && empty.skipped == 0u32
+    let unk = build_debug_draw_str("{\"unknown\":[1],\"lines\":[]}")
+    assert unk.marks.is_empty() && unk.skipped == 0u32
+
+    let messy = "{\"lines\":[{\"from\":[0,0,0],\"to\":[1,0,0]},{\"from\":[0,0,0]},{\"from\":[0,0],\"to\":[1,0,0]},{\"from\":[0,0,\"x\"],\"to\":[1,0,0]},{\"from\":[0,0,0],\"to\":[1e30,0,0]},{\"from\":[0,0,0],\"to\":[1,0,0],\"color\":\"red\"},{\"from\":[0,0,0],\"to\":[1,0,0],\"color\":\"#12345\"},{\"from\":[0,0,0],\"to\":[1,0,0],\"color\":[1,2]},{\"from\":[0,0,0],\"to\":[1,0,0],\"width\":\"wide\"},{\"from\":[0,0,0],\"to\":[1,0,0],\"xray\":1},\"line\",4,null],\"boxes\":{\"center\":[0,0,0]},\"spheres\":[{\"center\":[0,0,0],\"radius\":-1},{\"center\":[0,0,0]},{\"center\":[0,0,0],\"radius\":1}],\"points\":[{\"at\":[0,0,0],\"size\":1000},{\"at\":\"origin\"}],\"labels\":[{\"at\":[0,0,0],\"text\":5},{\"at\":[0,0,0]},{\"at\":[0,0,0],\"text\":\"\"}]}"
+    let built = build_debug_draw_str(messy)
+    assert built.accepted[0u64] == 1u32
+    assert built.accepted[1u64] == 0u32
+    assert built.accepted[2u64] == 1u32
+    assert built.accepted[3u64] == 1u32
+    assert built.accepted[4u64] == 1u32
+    assert built.skipped == 12u32 + 1u32 + 2u32 + 1u32 + 2u32
+    assert built.marks.len() == 1u64 + 72u64 + 1u64
+    assert dbg_f32_near(dbg_f4(built.marks[73u64].a)[3u64], 16.0f32, 1.0e-5f32)
+
+    let bad_boxes = build_debug_draw_str("{\"boxes\":[{\"center\":[0,0,0],\"size\":[1,1,1],\"rotation\":[0,0,0,0]},{\"center\":[0,0,0],\"size\":[1,-1,1]},{\"center\":[0,0,0],\"size\":[1,1,1],\"rotation\":[0,0,1]}]}")
+    assert bad_boxes.marks.is_empty() && bad_boxes.skipped == 3u32
+}
+
+test "debug_draw: defaults and clamps are applied (1:1 origin/main)" {
+    let built = build_debug_draw_str("{\"lines\":[{\"from\":[0,0,0],\"to\":[1,0,0]},{\"from\":[0,0,0],\"to\":[1,0,0],\"width\":100,\"color\":[2,-1,0.5,0.25]}],\"labels\":[{\"at\":[0,0,0],\"text\":\"a\",\"size\":40}]}")
+    assert built.marks.len() == 3u64
+    let c0 = dbg_f4(built.marks[0u64].color)
+    let a0 = dbg_f4(built.marks[0u64].a)
+    let d0 = dbg_u4(built.marks[0u64].data)
+    assert dbg_f32_near(c0[0u64], 1.0f32, 1.0e-5f32)
+    assert dbg_f32_near(c0[1u64], 0.85f32, 1.0e-5f32)
+    assert dbg_f32_near(c0[2u64], 0.2f32, 1.0e-5f32)
+    assert dbg_f32_near(c0[3u64], 1.0f32, 1.0e-5f32)
+    assert dbg_f32_near(a0[3u64], 0.75f32, 1.0e-5f32)
+    assert d0[0u64] == DEBUG_KIND_LINE
+    let a1 = dbg_f4(built.marks[1u64].a)
+    let c1 = dbg_f4(built.marks[1u64].color)
+    assert dbg_f32_near(a1[3u64], 4.0f32, 1.0e-5f32)
+    assert dbg_f32_near(c1[0u64], 1.0f32, 1.0e-5f32)
+    assert dbg_f32_near(c1[1u64], 0.0f32, 1.0e-5f32)
+    assert dbg_f32_near(c1[2u64], 0.5f32, 1.0e-5f32)
+    assert dbg_f32_near(c1[3u64], 0.25f32, 1.0e-5f32)
+    assert dbg_f32_near(dbg_f4(built.marks[2u64].a)[3u64], 6.0f32, 1.0e-5f32)
+}
+
+test "debug_draw: output is capped and whole shapes are dropped (1:1 origin/main)" {
+    let cap: u64 = 256u64
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("lines")
+    w.begin_array()
+    for _i in 0u64..(cap - 100u64) {
+        w.begin_object()
+        w.key("from"); w.begin_array(); w.f64(0.0); w.f64(0.0); w.f64(0.0); w.end_array()
+        w.key("to"); w.begin_array(); w.f64(1.0); w.f64(0.0); w.f64(0.0); w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.key("spheres")
+    w.begin_array()
+    for _i in 0u64..3u64 {
+        w.begin_object()
+        w.key("center"); w.begin_array(); w.f64(0.0); w.f64(0.0); w.f64(0.0); w.end_array()
+        w.field_f64("radius", 1.0)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("points")
+    w.begin_array()
+    for _i in 0u64..40u64 {
+        w.begin_object()
+        w.key("at"); w.begin_array(); w.f64(0.0); w.f64(0.0); w.f64(0.0); w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    let x600 = std.bytes.Bytes.with_capacity(600u64)
+    for _i in 0u64..600u64 { x600.push_byte(120u8) }
+    w.key("labels")
+    w.begin_array()
+    w.begin_object()
+    w.key("at"); w.begin_array(); w.f64(0.0); w.f64(0.0); w.f64(0.0); w.end_array()
+    w.field_str("text", x600.into_str_lossy())
+    w.end_object()
+    w.end_array()
+    w.end_object()
+
+    let .Ok(val) = try std.json.Value.parse(w.finish()) else { assert false; return }
+    let built = build_debug_draw_with_limit(val, cap)
+    assert built.accepted[0u64] == (cap - 100u64).to_u32()
+    assert built.accepted[1u64] == 0u32
+    assert built.accepted[2u64] == 1u32
+    assert built.accepted[3u64] == 28u32
+    assert built.accepted[4u64] == 0u32
+    assert built.marks.len() == cap
+    assert built.skipped == 2u32 + 12u32 + 1u32
+
+    assert debug_grow_mark_capacity(DEBUG_DEFAULT_CAPACITY, DEBUG_DEFAULT_CAPACITY + 1u64, 1_000_000u64) == DEBUG_DEFAULT_CAPACITY * 2u64
+    assert debug_grow_mark_capacity(DEBUG_DEFAULT_CAPACITY, 70_000u64, 1_000_000u64) == 131_072u64
+    assert debug_grow_mark_capacity(DEBUG_DEFAULT_CAPACITY, 900_000u64, 500_000u64) == 500_000u64
+}
+
+test "debug_draw: font covers printable ASCII with distinct 5x7 glyphs (1:1 origin/main)" {
+    assert debug_glyph(32u32) == 0u64
+    let seen = Vec.with_capacity<u64>(95u64)
+    for code in 33u32..127u32 {
+        let bits = debug_glyph(code)
+        assert bits != 0u64 && bits < (1u64 << 35u64)
+        let ones = dbg_popcount_u64(bits)
+        assert ones >= 2u32 || code == 46u32 || code == 39u32
+        for j in 0u64..seen.len() {
+            assert seen[j] != bits
+        }
+        seen.push(bits)
+    }
+    // Non-ASCII and control characters fall back to '?'
+    assert debug_glyph(0xe9u32) == debug_glyph(63u32)
+    assert debug_glyph(10u32) == debug_glyph(63u32)
+
+    // Row 0 is the top: T has a full top row and a centre stem
+    let t = debug_glyph(84u32)
+    assert (t & 0x1fu64) == 0x1fu64
+    for row in 1u64..7u64 {
+        assert ((t >> (row * 5u64)) & 0x1fu64) == 0x04u64
+    }
+    // Column 0 is the left: L has a left stem and a full bottom row
+    let l = debug_glyph(76u32)
+    for row in 0u64..6u64 {
+        assert ((l >> (row * 5u64)) & 0x1fu64) == 0x01u64
+    }
+    assert ((l >> 30u64) & 0x1fu64) == 0x1fu64
+}
+
+test "debug_draw: e2e debug_draw.py payload and GPU pipeline parity" {
+    let e2e_debug = "{\"lines\":[{\"from\":[-2,1,0],\"to\":[2,1,0],\"color\":\"#ff00ff\",\"width\":6,\"xray\":true}],\"boxes\":[{\"center\":[0,1,0],\"size\":[1.5,1.5,1.5],\"rotation\":[0,0.3827,0,0.9239],\"color\":\"#00ffff\",\"width\":4,\"xray\":true}],\"spheres\":[{\"center\":[0,1,0],\"radius\":1.4,\"color\":[1,1,0],\"width\":3,\"xray\":true}],\"points\":[{\"at\":[0,2.9,0],\"size\":24,\"color\":\"#ff00ff\",\"xray\":true},{\"at\":[0,0.6,-9],\"size\":32,\"color\":\"#00ff00\"},{\"at\":[3,0.6,-9],\"size\":32,\"color\":\"#0000ff\",\"xray\":true},{\"at\":[-3,0.6,2],\"size\":32,\"color\":\"#0000ff\"}],\"labels\":[{\"at\":[0,3.2,0],\"text\":\"debug 42\",\"size\":4,\"color\":\"#ffffff\",\"xray\":true}],\"notes\":[{\"ignored\":true}]}"
+    let built = build_debug_draw_str(e2e_debug)
+    assert built.skipped == 0u32
+    assert built.accepted[0u64] == 1u32
+    assert built.accepted[1u64] == 1u32
+    assert built.accepted[2u64] == 1u32
+    assert built.accepted[3u64] == 4u32
+    assert built.accepted[4u64] == 1u32
+    // 1 line + 12 box edges + 72 sphere segs + 4 points + 8 glyphs ("debug 42") = 97 marks
+    assert built.marks.len() == 97u64
+    // Magenta line: half-width = 3.0, xray = true
+    assert dbg_f32_near(dbg_f4(built.marks[0u64].a)[3u64], 3.0f32, 1.0e-5f32)
+    assert dbg_u4(built.marks[0u64].data)[0u64] == (DEBUG_KIND_LINE | DEBUG_FLAG_XRAY)
+    // Magenta point: radius = 12.0, xray = true
+    assert dbg_f32_near(dbg_f4(built.marks[85u64].a)[3u64], 12.0f32, 1.0e-5f32)
+    assert dbg_u4(built.marks[85u64].data)[0u64] == (DEBUG_KIND_POINT | DEBUG_FLAG_XRAY)
+    // Green point behind wall: radius = 16.0, xray = false (depth-tested!)
+    assert dbg_f32_near(dbg_f4(built.marks[86u64].a)[3u64], 16.0f32, 1.0e-5f32)
+    assert dbg_u4(built.marks[86u64].data)[0u64] == DEBUG_KIND_POINT
+    // Blue points: [87] xray = true, [88] xray = false
+    assert dbg_u4(built.marks[87u64].data)[0u64] == (DEBUG_KIND_POINT | DEBUG_FLAG_XRAY)
+    assert dbg_u4(built.marks[88u64].data)[0u64] == DEBUG_KIND_POINT
+    // White label "debug 42": 8 glyphs, cell = 4.0, xray = true, centred at left = -24.0
+    assert dbg_f32_near(dbg_f4(built.marks[89u64].a)[3u64], 4.0f32, 1.0e-5f32)
+    assert dbg_f32_near(dbg_f4(built.marks[89u64].b)[0u64], -24.0f32, 1.0e-5f32)
+    assert dbg_f32_near(dbg_f4(built.marks[89u64].b)[1u64], -9.0f32, 1.0e-5f32)
+    assert dbg_u4(built.marks[89u64].data)[0u64] == (DEBUG_KIND_GLYPH | DEBUG_FLAG_XRAY)
+
+    // Verify GPU pipeline creation + real WGSL_DEBUG_DRAW + depth rebind + pass encode
+    let dev = pe_gpu_abi.GpuDevice.new(640u32, 360u32, 1u64)
+    let dp = DebugDrawPipelines.create(mut dev, 32u32) catch { _ => { assert false; return } }
+    let depth_img = dev.create_image("test_depth", pe_gpu_abi.ImageDesc {
+        width: 640u32, height: 360u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT
+        usage: gpu.TEX_SAMPLED | gpu.TEX_RENDER_ATTACHMENT
+    }) catch { _ => { assert false; return } }
+    let depth_view = dev.create_image_view(depth_img, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D }) catch { _ => { assert false; return } }
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    let scene = DebugSceneGpu.new(pe_math.Mat4.identity(), 640u32, 360u32, 0.0f32)
+    let drawn = encode_debug_draw_pass(mut dp, mut dev, mut enc, built, scene, 1u32, depth_view.id, 640u32, 360u32) catch { _ => { assert false; return } }
+    assert drawn == 97u32
+    assert dp.marks_capacity >= 97u64
+    assert dp.bound_depth_view_id == depth_view.id
+
+    // Verify DebugDrawPass report JSON & toggle reset
+    let pass = DebugDrawPass.new()
+    assert !pass.enabled
+    pass.set_enabled(true)
+    pass.count = drawn
+    let rep = pass.report_json()
+    assert rep.contains("\"enabled\":true") && rep.contains("\"marks\":97")
+    pass.set_enabled(false)
+    let rep_off = pass.report_json()
+    assert rep_off.contains("\"enabled\":false") && rep_off.contains("\"marks\":0")
+}

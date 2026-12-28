@@ -2,8 +2,8 @@
 /// picture is put together, each from one or two images into another one. What the last one writes
 /// takes the place of the picture for all that follows: anti-aliasing, bloom and the screen.
 ///
-/// Port of `crates/render/src/graphics.rs`. The times of the passes are left out of the report,
-/// because this renderer measures none.
+/// Port of `crates/render/src/graphics.rs`. Device callbacks publish stage
+/// durations only while the matching graph and scratch allocation are live.
 namespace pe_render
 
 /// The code of a project's surfaces in a shader that draws them, before anything else is linked in.
@@ -29,6 +29,38 @@ pub struct GraphMoves {
     pub passes_before: pe_codec.SortedMap<[f32; 4]> = pe_codec.SortedMap.new<[f32; 4]>()
     /// How far the picture is from the tick before to this one
     pub alpha: f32 = 1.0f32
+}
+
+priv fn sync_graph_channel(mut dest: pe_codec.SortedMap<[f32; 4]>, src: pe_codec.SortedMap<[f32; 4]>) {
+    if dest.len() == src.len() {
+        let same = true
+        for i in 0u64..src.len() {
+            if src.keys_view()[i] != dest.keys_view()[i] || src.val(i) != dest.val(i) {
+                same = false
+                break
+            }
+        }
+        if same { return }
+    }
+    dest = src.clone_map()
+}
+
+/// Retain maps between pictures. Rewind and scene replacement can present
+/// different endpoints at the same tick, so compare their actual values.
+pub fn GraphMoves.sample(mut m: GraphMoves, rt: world.ArcadeRuntime, alpha: f32) {
+    m.alpha = alpha
+    if rt.graph_parameters.is_empty() {
+        m.materials.clear()
+        m.materials_before.clear()
+        m.passes.clear()
+        m.passes_before.clear()
+        return
+    }
+    let g: view world.GraphParameters = rt.graph_parameters[0u64]
+    sync_graph_channel(mut m.materials, g.materials.now)
+    sync_graph_channel(mut m.materials_before, g.materials.before)
+    sync_graph_channel(mut m.passes, g.passes.now)
+    sync_graph_channel(mut m.passes_before, g.passes.before)
 }
 
 priv fn moved_four(now: pe_codec.SortedMap<[f32; 4]>, before: pe_codec.SortedMap<[f32; 4]>, id: str, own: [f32; 4], alpha: f32) -> [f32; 4] {
@@ -70,6 +102,10 @@ pub struct ScreenPrograms {
     images: Vec<pe_gpu_abi.Image>
     views: Vec<pe_gpu_abi.ImageView>
     groups: Vec<pe_gpu_abi.BindGroup>
+    /// The browser records the original authored labels directly.
+    native_timing: bool = false
+    labels: Vec<str> = []
+    times: Vec<Option<(u32, f32)>> = []
 }
 
 pub fn ScreenPrograms.new(mut k: Keeper, move graph: world.ScreenGraph) -> ScreenPrograms fails { ShaderError, pe_gpu_abi.AbiError } {
@@ -85,10 +121,13 @@ pub fn ScreenPrograms.new(mut k: Keeper, move graph: world.ScreenGraph) -> Scree
 /// screen read, and `picture` what they start from.
 pub fn ScreenPrograms.fit(mut s: ScreenPrograms, mut k: Keeper, size: [u32; 2], frame: pe_gpu_abi.Buffer, picture: pe_gpu_abi.ImageView) fails { KeepError, pe_gpu_abi.AbiError } {
     for i in 0u64..s.images.len() { k.release(.Rest, s.images[i]) }
-    k.let_go([g.lease for g in s.groups])
+    k.let_go([v.lease for v in s.views].view_of())
+    k.let_go([g.lease for g in s.groups].view_of())
     s.images.clear()
     s.views.clear()
     s.groups.clear()
+    s.times.clear()
+    s.labels.clear()
     s.plan = .None
     if !s.graph.within_profile(size[0u64], size[1u64]) { return }
     let plan = s.graph.schedule(size[0u64], size[1u64])
@@ -110,6 +149,12 @@ pub fn ScreenPrograms.fit(mut s: ScreenPrograms, mut k: Keeper, size: [u32; 2], 
             .Pixel(p) => k.dev.create_bind_group(p.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, entries[0u64..3u64])?
         })
     }
+    if s.native_timing {
+        for i in 0u64..s.groups.len() {
+            s.labels.push("pe-screen/${s.groups[i].id}/${i}/${s.graph.passes[i].id}")
+            s.times.push(.None)
+        }
+    }
     s.plan = .Some(move plan)
 }
 
@@ -126,15 +171,43 @@ pub fn ScreenPrograms.result(s: ScreenPrograms, picture: pe_gpu_abi.ImageView) -
 pub fn ScreenPrograms.record(s: ScreenPrograms, mut e: pe_gpu_abi.CommandEncoder) {
     let .Some(plan) = s.plan else { return }
     for i in 0u64..s.items.len() {
+        let label = if s.native_timing { s.labels[i] } else { s.graph.passes[i].id }
         match s.items[i] {
-            .Kernel(p) => run_over(mut e, s.graph.passes[i].id, p, s.groups[i], (plan.width + 7u32) / 8u32, (plan.height + 7u32) / 8u32)
-            .Pixel(p) => cover(mut e, s.graph.passes[i].id, p, [s.groups[i]], s.views[plan.resources[i].physical.to_u64()])
+            .Kernel(p) => run_over(mut e, label, p, s.groups[i], (plan.width + 7u32) / 8u32, (plan.height + 7u32) / 8u32)
+            .Pixel(p) => cover(mut e, label, p, [s.groups[i]], s.views[plan.resources[i].physical.to_u64()])
         }
     }
 }
 
 /// The graph for the report of the renderer, as JSON.
-pub fn ScreenPrograms.report(s: ScreenPrograms) -> str { graph_report(s.graph, s.plan) }
+pub fn ScreenPrograms.report(s: ScreenPrograms) -> str {
+    let w = std.json.Writer.new()
+    write_graph_report_into(mut w, s.graph, s.plan, s.times.view_of())
+    w.finish()
+}
+
+pub fn Painter.write_graph_report(t: Painter, mut w: std.json.Writer) {
+    if t.extras.screen.programs is .Some(s) {
+        write_graph_report_into(mut w, s.graph, s.plan, s.times.view_of())
+    } else {
+        w.begin_object()
+        w.field_bool("enabled", false)
+        w.end_object()
+    }
+}
+
+/// Each fit gives every stage a fresh bind group. Delayed readbacks for an
+/// old group cannot become the duration of its replacement at the same slot.
+pub fn Painter.sample_screen_pass(mut t: Painter, group: u32, stage: u32, frame: u32, ms: f32) {
+    if t.extras.screen.programs.take() is .Some(s) {
+        let i = stage.to_u64()
+        if i < s.times.len() && s.groups[i].id == group && ms > 0.0f32 && ms <= 10000.0f32 {
+            let current = if s.times[i] is .Some((past, _)) { frame.wrapping_sub(past) < 0x80000000u32 } else { true }
+            if current { s.times[i] = .Some((frame, ms)) }
+        }
+        t.extras.screen.programs = .Some(move s)
+    }
+}
 
 priv fn untimed(mut w: std.json.Writer, reason: str) {
     w.key("timing")
@@ -153,8 +226,13 @@ priv fn text_list(mut w: std.json.Writer, name: str, texts: [str]) {
 
 /// The same from the graph and the plan that runs, or none if the picture is too large.
 fn graph_report(g: world.ScreenGraph, plan: Option<world.GraphPlan>) -> str {
-    let over = plan is .None && !g.passes.is_empty()
     let w = std.json.Writer.new()
+    write_graph_report_into(mut w, g, plan, [])
+    w.finish()
+}
+
+priv fn write_graph_report_into(mut w: std.json.Writer, g: world.ScreenGraph, plan: Option<world.GraphPlan>, times: [Option<(u32, f32)>]) {
+    let over = plan is .None && !g.passes.is_empty()
     w.begin_object()
     w.field_bool("enabled", true)
     w.key("budget")
@@ -175,13 +253,23 @@ fn graph_report(g: world.ScreenGraph, plan: Option<world.GraphPlan>) -> str {
         untimed(mut w, "Included in forward lighting")
         w.end_object()
     }
-    for p in g.passes {
+    for i in 0u64..g.passes.len() {
+        let p: view world.GraphPass = g.passes[i]
         w.begin_object()
         w.field_str("id", p.id)
         w.field_str("stage", p.stage.name())
         text_list(mut w, "inputs", p.inputs.view_of())
         w.field_str("output", p.output)
-        untimed(mut w, if over { "Screen pass exceeds declared dimensions" } else { "Timestamp query unavailable, below resolution, or awaiting a completed batch" })
+        if !over && i < times.len() && times[i] is .Some((frame, ms)) {
+            w.key("timing")
+            w.begin_object()
+            w.field_u64("frame", frame.to_u64())
+            w.field_f64("gpuMs", ms.to_f64())
+            w.field_str("source", "timestamp-query")
+            w.end_object()
+        } else {
+            untimed(mut w, if over { "Screen pass exceeds declared dimensions" } else { "Timestamp query unavailable, below resolution, or awaiting a completed batch" })
+        }
         w.field_bool("executing", !over)
         w.end_object()
     }
@@ -223,5 +311,4 @@ fn graph_report(g: world.ScreenGraph, plan: Option<world.GraphPlan>) -> str {
     w.field_bool("overBudget", over)
     w.field_u64("scratchBytes", match plan { .Some(p) => p.physical_bytes, .None => 0u64 })
     w.end_object()
-    w.finish()
 }

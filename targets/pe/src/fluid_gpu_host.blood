@@ -1,0 +1,249 @@
+/// Native host bridge in `pe` connecting pure-Venom `pe_fluid_studio` (`fluid.build`,
+/// `fluid.inspect`, `fluid.bake`, `fluid.export`) to the authoring-only `wgpu` Metal/Vulkan/DX12
+/// GPU compute solver in `target/native/authoring/psychoengine-player --fluid-worker`.
+///
+/// Zero CPU simulation shortcuts: every simulation and volumetric paint order executes all 31
+/// real WGSL compute shaders on hardware `wgpu`, persists reusable `.volume` + `gpu-run.json`
+/// caches under `<project>/.engine/fluid/<simKey>/`, and cleans up all temporary order folders
+/// so `.engine/fluid/` contains exclusively `<simKey>` run directories.
+namespace pe
+
+/// Default subprocess timeout for a single fluid GPU order (10 minutes).
+priv const FLUID_GPU_WORKER_TIMEOUT_NS: u64 = 600_000_000_000u64
+
+priv fn fluid_host_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { _ => false }
+}
+
+priv fn fluid_parent_dir(path: str) -> str {
+    let b: [u8] = path
+    let i = b.len()
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == 47u8 || b[i] == 92u8 {
+            return std.text.from_utf8_lossy(b[0u64..i])
+        }
+    }
+    ""
+}
+
+/// Discovers the authoring-capable `psychoengine-player` binary (`--fluid-worker` / `wgpu`).
+pub fn discover_fluid_authoring_player(repo_root: str, project_root: str) -> Option<str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !repo_root.is_empty() {
+        if engine.discover_native_player_bin(repo_root) is .Some(bin) { return .Some(bin) }
+    }
+    if engine.discover_native_player_bin("") is .Some(bin) { return .Some(bin) }
+    if !project_root.is_empty() {
+        if engine.discover_native_player_bin(project_root) is .Some(bin) { return .Some(bin) }
+    }
+    if (try std.sys.Process.self_path()) is .Ok(self_p) && !self_p.is_empty() {
+        let exe_dir = fluid_parent_dir(self_p)
+        if !exe_dir.is_empty() {
+            let parent_dir = fluid_parent_dir(exe_dir)
+            let cands: [str; 4] = [
+                "${exe_dir}/authoring/psychoengine-player",
+                "${parent_dir}/native/authoring/psychoengine-player",
+                "${parent_dir}/authoring/psychoengine-player",
+                "${exe_dir}/psychoengine-player",
+            ]
+            for i in 0u64..4u64 {
+                if fluid_host_exists(cands[i]) { return .Some(cands[i].clone()) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn fluid_split_lines(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let b: [u8] = text
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 10u8 {
+            let end = if i > start && b[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            out.push(std.text.from_utf8_lossy(b[start..end]))
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < b.len() {
+        out.push(std.text.from_utf8_lossy(b[start..b.len()]))
+    }
+    out
+}
+
+priv fn fluid_host_has_disk_root(root: str) -> bool needs { std.sys.Fs } {
+    !root.is_empty() && root != "." && fluid_host_exists(root)
+}
+
+/// Runs a fluid `Order` JSON (plus any posed `PEMODEL1` model blobs) through the real authoring
+/// `psychoengine-player --fluid-worker` GPU process and returns the encoded `FluidGpuOrderReply` JSON.
+pub fn host_run_fluid_gpu_order(
+    repo_root: str,
+    project_root: str,
+    sim_key: str,
+    order_json: str,
+    model_blobs: [pe_fluid_studio.FluidGpuModelBlob],
+) -> Result<str, (str, str)>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(player_bin) = discover_fluid_authoring_player(repo_root, project_root) else {
+        return .Err((
+            "gpu_host_unavailable",
+            "Authoring `psychoengine-player` with wgpu GPU support was not found. Build it with `scripts/native.sh` or set `PSYCHOENGINE_PLAYER_BIN`.",
+        ))
+    }
+
+    let order = match pe_fluid_studio.decode_order_json(order_json) {
+        .Ok(o) => o
+        .Err(why) => return .Err(("bad_order", why))
+    }
+
+    let stamp = std.perf.now_ns()
+    let has_proj = fluid_host_has_disk_root(project_root)
+    let key = if !sim_key.is_empty() { sim_key.clone() } else { order.doc.sim_key() }
+    let temp_root = if has_proj {
+        "${project_root}/.engine/fluid-orders/order-${stamp}"
+    } else {
+        "/tmp/pe-fluid-order-${stamp}"
+    }
+    let run_dir = if !order.run_dir.is_empty() {
+        order.run_dir.clone()
+    } else if has_proj {
+        "${project_root}/.engine/fluid/${key}"
+    } else {
+        "${temp_root}/run"
+    }
+    order.run_dir = run_dir.clone()
+
+    std.sys.Fs.make_dir_all(temp_root) catch {
+        std.sys.IoError { kind, .. } => return .Err(("io_error", "cannot create fluid order dir `${temp_root}`: ${kind.message()}"))
+    }
+    defer {
+        let _ = try std.sys.Fs.remove_tree(temp_root)
+    }
+
+    std.sys.Fs.make_dir_all(run_dir) catch {
+        std.sys.IoError { kind, .. } => return .Err(("io_error", "cannot create fluid run dir `${run_dir}`: ${kind.message()}"))
+    }
+
+    // Materialize posed `PEMODEL1` meshes inside `<run_dir>/<hash>.mesh`
+    for i in 0u64..model_blobs.len() {
+        let mb = model_blobs[i]
+        if mb.file.is_empty() { continue }
+        let mpath = "${run_dir}/${pe_fluid_studio.mesh_filename(mb.file)}"
+        if !fluid_host_exists(mpath) {
+            std.sys.Fs.write(mpath, mb.bytes.clone()) catch {
+                std.sys.IoError { kind, .. } => return .Err(("io_error", "cannot write model mesh `${mpath}`: ${kind.message()}"))
+            }
+        }
+    }
+
+    let final_order_json = pe_fluid_studio.encode_order_json(order)
+    let order_path = "${temp_root}/${pe_fluid_studio.ORDER_FILE}"
+    std.sys.Fs.write(order_path, std.bytes.of_str(final_order_json)) catch {
+        std.sys.IoError { kind, .. } => return .Err(("io_error", "cannot write `${order_path}`: ${kind.message()}"))
+    }
+
+    let cmd = std.sys.command(player_bin)
+    std.sys.arg(mut cmd, "--fluid-worker")
+    std.sys.arg(mut cmd, temp_root)
+    std.sys.timeout(mut cmd, FLUID_GPU_WORKER_TIMEOUT_NS)
+
+    let proc_out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => {
+            return .Err(("simulation_timeout", "fluid GPU worker timed out running `${player_bin}`"))
+        }
+        std.sys.IoError { .. } => {
+            return .Err(("gpu_host_unavailable", "failed spawning fluid GPU worker `${player_bin}`"))
+        }
+    }
+
+    let lines = fluid_split_lines(proc_out.stdout)
+    let done_opt: Option<(pe_fluid_studio.SimRun, Vec<f32>)> = .None
+    let failed_opt: Option<str> = .None
+    for i in 0u64..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() { continue }
+        if pe_fluid_studio.decode_worker_word_done(ln) is .Some(pair) {
+            done_opt = .Some(move pair)
+        } else if pe_fluid_studio.decode_worker_word_failed(ln) is .Some(why) {
+            failed_opt = .Some(why)
+        }
+    }
+
+    if failed_opt is .Some(why) {
+        return .Err(("simulation_failed", why))
+    }
+    let exit_ok = match proc_out.status {
+        std.sys.Exit.Code { code } => code == 0u8
+        _ => false
+    }
+    let .Some((run, tops)) = done_opt else {
+        let err_tail = proc_out.stderr.trim()
+        let msg = if !err_tail.is_empty() {
+            err_tail
+        } else if !exit_ok {
+            "fluid GPU worker exited without a result"
+        } else {
+            "fluid GPU worker produced no `done` message"
+        }
+        return .Err(("simulation_failed", msg))
+    }
+
+    let shot_n = order.shots.len()
+    let shots_out = Vec.with_capacity<Option<pe_fluid_studio.FluidGpuShotOutput>>(shot_n)
+    for i in 0u64..shot_n {
+        let sh = order.shots[i]
+        let ppath = "${temp_root}/${pe_fluid_studio.Order.picture_name(i)}"
+        if fluid_host_exists(ppath) {
+            let bytes = std.sys.Fs.read(ppath) catch {
+                std.sys.IoError { kind, .. } => return .Err(("io_error", "cannot read rendered shot `${ppath}`: ${kind.message()}"))
+            }
+            let top_v = if i < tops.len() { tops[i] } else { 0.0f32 }
+            shots_out.push(.Some(pe_fluid_studio.FluidGpuShotOutput {
+                width: sh.camera.width
+                height: sh.camera.height
+                most: top_v
+                is_film: sh.channel.is_film()
+                bytes: move bytes
+            }))
+        } else {
+            shots_out.push(.None)
+        }
+    }
+
+    let reply_json = pe_fluid_studio.encode_fluid_gpu_reply(pe_fluid_studio.FluidGpuOrderReply {
+        run: move run
+        shots: move shots_out
+        tops: move tops
+    })
+    .Ok(move reply_json)
+}
+
+/// Exact 1-line `AuthorCtx.script("fluid_gpu", ...)` handler for `targets/pe/src/errands.blood::execute_plugin_author_loop`:
+/// ```blood
+/// } else if ask is .Script { library, source, input } && library == pe_fluid_studio.FLUID_GPU_HOST_LIBRARY {
+///     host_answer_fluid_gpu_ask(root, source, input)
+/// ```
+pub fn host_answer_fluid_gpu_ask(
+    project_root: str,
+    envelope_json: str,
+    sim_key: str,
+) -> pe_plugin.Answer needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let env = match pe_fluid_studio.decode_fluid_gpu_envelope(envelope_json) {
+        .Ok(e) => e
+        .Err(why) => return pe_plugin.Answer.Text {
+            text: pe_fluid_studio.encode_fluid_gpu_error_reply("bad_envelope", why)
+        }
+    }
+    let key = if !sim_key.is_empty() { sim_key } else { env.sim_key }
+    let order_json = pe_fluid_studio.encode_order_json(env.order)
+    match host_run_fluid_gpu_order("", project_root, key, order_json, env.models.view_of()) {
+        .Ok(reply_json) => pe_plugin.Answer.Text { text: move reply_json }
+        .Err((code, message)) => pe_plugin.Answer.Text {
+            text: pe_fluid_studio.encode_fluid_gpu_error_reply(code, message)
+        }
+    }
+}

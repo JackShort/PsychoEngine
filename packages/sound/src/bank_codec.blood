@@ -1,0 +1,1235 @@
+/// Exact 1:1 port of `origin/main:crates/world/src/audio/{codec.rs, sample.rs}` + audio asset
+/// budget resolution (`budgets.rs`):
+/// - Zero-expansion streamed audio assets (IMA-ADPCM WAV `0x11` & RFC 9639 FLAC with SEEKTABLE)
+/// - Plain PCM16 WAV sample backing (`PcmAsset`)
+/// - Fixed-point 4-point cubic `SampleHead` (`ONE = 48000 << 20`) with 2-slot LRU block cache
+/// - Exact `AudioBudgets` resolution & validation error messages matching `audio-graph-budgets.mjs`
+///
+/// Zero capabilities (`caps: []`), zero FFI, Wasm32-clean, deterministic.
+namespace sound
+
+pub const BANK_RATE: u32 = 48000u32
+pub const BANK_HZ: f32 = 48000.0f32
+pub const BANK_TICK: u32 = 800u32
+pub const BANK_MAX_SAMPLES: u32 = 48000u32 * 600u32
+pub const BANK_MAX_FRAMES: u32 = 48000u32 * 3600u32
+pub const BANK_MAX_EVENTS: u64 = 1024u64
+pub const BANK_MAX_GRAPHS: u64 = 256u64
+pub const BANK_MAX_NODES: u64 = 128u64
+pub const BANK_MAX_WORK: u64 = 1_000_000_000u64
+
+pub const BUDGET_SAFE_MAX_COUNT: u64 = 2147483647u64
+pub const BUDGET_SAFE_MAX_BYTES: u64 = 1099511627776u64
+pub const BUDGET_SAFE_MAX_SECONDS: u64 = 4294967295u64
+pub const BUDGET_DEFAULT_MAX_FILE_BYTES: u64 = 24u64 * 1024u64 * 1024u64
+pub const BUDGET_DEFAULT_AUDIO_FILES: u64 = 32u64
+pub const BUDGET_DEFAULT_AUDIO_DECODED_BYTES: u64 = 24u64 * 1024u64 * 1024u64
+pub const BUDGET_DEFAULT_AUDIO_FILE_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+pub const BUDGET_DEFAULT_AUDIO_STREAM_BYTES: u64 = 48u64 * 1024u64 * 1024u64
+pub const BUDGET_DEFAULT_AUDIO_SECONDS: u64 = 180u64
+
+pub const BANK_ADPCM_ALIGN: u64 = 1024u64
+pub const BANK_FLAC_BLOCK: u64 = 2048u64
+pub const SAMPLE_HEAD_ONE: u64 = (48000u64) << 20u64
+
+// ---------------------------------------------------------------------------
+// Portable `glam::Vec2` + `libm` f32 math helpers (bit-exact with origin/main)
+// ---------------------------------------------------------------------------
+
+@inline
+pub fn bank_from_angle(angle: f32) -> [f32; 2] {
+    let (s, c) = pe_math.libm_sin_cos_f32(angle)
+    [c, s]
+}
+
+@inline
+pub fn bank_to_angle(x: f32, y: f32) -> f32 {
+    pe_math.libm_atan2_f32(y, x)
+}
+
+@inline
+pub fn bank_exp_f32(x: f32) -> f32 {
+    pe_math.libm_exp_f32(x)
+}
+
+@inline
+pub fn bank_pow_f32(x: f32, n: f32) -> f32 {
+    pe_math.libm_pow_f32(x, n)
+}
+
+@inline
+pub fn bank_ln_f32(x: f32) -> f32 {
+    pe_math.libm_log_f32(x)
+}
+
+@inline
+pub fn bank_arc(x: f32) -> f32 {
+    let xc = std.f32.clamp(x, -1.0f32, 1.0f32)
+    bank_to_angle(xc, std.f32.sqrt(1.0f32 - xc * xc))
+}
+
+@inline
+pub fn bank_frames(seconds: f32) -> u32 {
+    std.f32.round(std.f32.max(seconds, 0.0f32) * BANK_HZ).to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Audio Asset Budgets (`crates/world/src/budgets.rs` + `sample.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct AudioBudgets {
+    pub max_file_bytes: u64
+    pub max_audio_files: u64
+    pub max_audio_decoded_bytes: u64
+    pub max_audio_file_bytes: u64
+    pub max_audio_stream_bytes: u64
+    pub max_audio_seconds: u64
+}
+
+pub fn AudioBudgets.unlimited() -> AudioBudgets {
+    AudioBudgets {
+        max_file_bytes: BUDGET_SAFE_MAX_BYTES
+        max_audio_files: BUDGET_SAFE_MAX_COUNT
+        max_audio_decoded_bytes: BUDGET_SAFE_MAX_BYTES
+        max_audio_file_bytes: BUDGET_SAFE_MAX_BYTES
+        max_audio_stream_bytes: BUDGET_SAFE_MAX_BYTES
+        max_audio_seconds: BUDGET_SAFE_MAX_SECONDS
+    }
+}
+
+pub fn AudioBudgets.web() -> AudioBudgets {
+    AudioBudgets {
+        max_file_bytes: BUDGET_DEFAULT_MAX_FILE_BYTES
+        max_audio_files: BUDGET_DEFAULT_AUDIO_FILES
+        max_audio_decoded_bytes: BUDGET_DEFAULT_AUDIO_DECODED_BYTES
+        max_audio_file_bytes: BUDGET_DEFAULT_AUDIO_FILE_BYTES
+        max_audio_stream_bytes: BUDGET_DEFAULT_AUDIO_STREAM_BYTES
+        max_audio_seconds: BUDGET_DEFAULT_AUDIO_SECONDS
+    }
+}
+
+priv fn budget_u64(v: std.json.Value, key: str, field: str, lo: u64, hi: u64) -> Result<Option<u64>, str> {
+    let part = sound_part(v, key)
+    if part is .Null { return .Ok(.None) }
+    let .Some(n) = part.as_f64() else { return .Err("game.budgets.${field} must be an integer") }
+    if !std.f64.is_finite(n) || n < 0.0f64 || n != std.f64.floor(n) {
+        return .Err("game.budgets.${field} must be a non-negative integer")
+    }
+    let u = n.to_u64()
+    if u < lo || u > hi {
+        return .Err("game.budgets.${field} must be in ${lo}..=${hi}, got ${u}")
+    }
+    .Ok(.Some(u))
+}
+
+/// Parses `game.budgets` JSON into `AudioBudgets` matching `world::Budgets::resolve`.
+pub fn AudioBudgets.parse_json(text: str) -> Result<AudioBudgets, str> {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .Err("budgets must be valid JSON") }
+    if !(v is .Object { .. }) { return .Err("budgets must be a JSON object") }
+    let out = AudioBudgets.unlimited()
+    let prof = sound_text(v, "profile")
+    let target = sound_text(v, "target")
+    if prof is .Some(p) {
+        if p == "web" || p == "mobile" {
+            out = AudioBudgets.web()
+        } else if p == "desktop" || p == "native" || p == "ultra" || p == "unlimited" {
+            out = AudioBudgets.unlimited()
+        } else {
+            return .Err("unknown game.budgets.profile \"${p}\"")
+        }
+    } else if target is .Some(t) && t == "web" {
+        out = AudioBudgets.web()
+    }
+    let assets = sound_part(v, "assets")
+    if assets is .Object { .. } {
+        if budget_u64(assets, "maxFileBytes", "assets.maxFileBytes", 1u64, BUDGET_SAFE_MAX_BYTES)? is .Some(x) {
+            out.max_file_bytes = x
+        }
+        if budget_u64(assets, "maxAudioFiles", "assets.maxAudioFiles", 1u64, BUDGET_SAFE_MAX_COUNT)? is .Some(x) {
+            out.max_audio_files = x
+        }
+        if budget_u64(assets, "maxAudioDecodedBytes", "assets.maxAudioDecodedBytes", 1u64, BUDGET_SAFE_MAX_BYTES)? is .Some(x) {
+            out.max_audio_decoded_bytes = x
+        }
+        if budget_u64(assets, "maxAudioFileBytes", "assets.maxAudioFileBytes", 1u64, BUDGET_SAFE_MAX_BYTES)? is .Some(x) {
+            out.max_audio_file_bytes = x
+        }
+        if budget_u64(assets, "maxAudioStreamBytes", "assets.maxAudioStreamBytes", 1u64, BUDGET_SAFE_MAX_BYTES)? is .Some(x) {
+            out.max_audio_stream_bytes = x
+        }
+        if budget_u64(assets, "maxAudioSeconds", "assets.maxAudioSeconds", 1u64, BUDGET_SAFE_MAX_SECONDS)? is .Some(x) {
+            out.max_audio_seconds = x
+        }
+    }
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Streamed Asset Containers: IMA-ADPCM WAV (`0x11`) & RFC 9639 FLAC (`fLaC`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum BankStreamCodec {
+    ImaAdpcm
+    Flac
+}
+
+pub fn BankStreamCodec.as_str(c: BankStreamCodec) -> str {
+    match c {
+        .ImaAdpcm => "ima-adpcm"
+        .Flac => "flac"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct BankStreamInfo {
+    pub codec: BankStreamCodec
+    pub channels: u64
+    pub rate: u64
+    pub frames: u64
+    pub block_frames: u64
+}
+
+pub fn BankStreamInfo.blocks(info: BankStreamInfo) -> u64 {
+    if info.frames == 0u64 || info.block_frames == 0u64 { 0u64 } else { (info.frames + info.block_frames - 1u64) / info.block_frames }
+}
+
+pub struct BankStreamAsset {
+    pub info: BankStreamInfo
+    pub data: Vec<u8>
+    pub offsets: Vec<u32>
+}
+
+pub fn BankStreamAsset.clone_asset(a: BankStreamAsset) -> BankStreamAsset {
+    let data = Vec.with_capacity<u8>(a.data.len())
+    for i in 0u64..a.data.len() { data.push(a.data[i]) }
+    let offsets = Vec.with_capacity<u32>(a.offsets.len())
+    for i in 0u64..a.offsets.len() { offsets.push(a.offsets[i]) }
+    BankStreamAsset { info: a.info, data: move data, offsets: move offsets }
+}
+
+pub fn BankStreamAsset.block_len(a: BankStreamAsset, block_idx: u32) -> u64 {
+    let start = block_idx.to_u64() * a.info.block_frames
+    if a.info.frames <= start { return 0u64 }
+    let rem = a.info.frames - start
+    if rem < a.info.block_frames { rem } else { a.info.block_frames }
+}
+
+@overflow(wrap)
+pub fn flac_crc8(bytes: [u8]) -> u8 {
+    let crc = 0u8
+    for i in 0u64..bytes.len() {
+        crc = crc ^ bytes[i]
+        for _ in 0u64..8u64 {
+            crc = if (crc & 0x80u8) != 0u8 { (crc << 1u8) ^ 0x07u8 } else { crc << 1u8 }
+        }
+    }
+    crc
+}
+
+@overflow(wrap)
+pub fn flac_crc16(bytes: [u8]) -> u16 {
+    let crc = 0u16
+    for i in 0u64..bytes.len() {
+        crc = crc ^ (bytes[i].to_u16() << 8u16)
+        for _ in 0u64..8u64 {
+            crc = if (crc & 0x8000u16) != 0u16 { (crc << 1u16) ^ 0x8005u16 } else { crc << 1u16 }
+        }
+    }
+    crc
+}
+
+@inline
+priv fn le_u16(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1u64].to_u16() << 8u16)
+}
+
+@inline
+priv fn le_i16(b: [u8], at: u64) -> i32 {
+    let u = le_u16(b, at)
+    if u >= 32768u16 { u.to_i32() - 65536i32 } else { u.to_i32() }
+}
+
+@inline
+priv fn le_u32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1u64].to_u32() << 8u32) | (b[at + 2u64].to_u32() << 16u32) | (b[at + 3u64].to_u32() << 24u32)
+}
+
+@inline
+priv fn be_u16(b: [u8], at: u64) -> u16 {
+    (b[at].to_u16() << 8u16) | b[at + 1u64].to_u16()
+}
+
+@inline
+priv fn be_u64(b: [u8], at: u64) -> u64 {
+    (b[at].to_u64() << 56u64)
+        | (b[at + 1u64].to_u64() << 48u64)
+        | (b[at + 2u64].to_u64() << 40u64)
+        | (b[at + 3u64].to_u64() << 32u64)
+        | (b[at + 4u64].to_u64() << 24u64)
+        | (b[at + 5u64].to_u64() << 16u64)
+        | (b[at + 6u64].to_u64() << 8u64)
+        | b[at + 7u64].to_u64()
+}
+
+@inline
+priv fn eq_tag4(b: [u8], at: u64, t: [u8]) -> bool {
+    at + 4u64 <= b.len() && b[at] == t[0u64] && b[at + 1u64] == t[1u64] && b[at + 2u64] == t[2u64] && b[at + 3u64] == t[3u64]
+}
+
+priv fn u8_leading_ones(x: u8) -> u64 {
+    let n = 0u64
+    let v = x
+    while n < 8u64 && (v & 0x80u8) != 0u8 {
+        n += 1u64
+        v = v << 1u8
+    }
+    n
+}
+
+priv fn u8_leading_zeros(x: u8) -> u32 {
+    if x == 0u8 { return 8u32 }
+    let n = 0u32
+    let v = x
+    while (v & 0x80u8) == 0u8 {
+        n += 1u32
+        v = v << 1u8
+    }
+    n
+}
+
+priv fn flac_read_utf8_num(bytes: [u8], pos: u64) -> Result<(u64, u64), str> {
+    if pos >= bytes.len() { return .Err("truncated FLAC frame number") }
+    let first = bytes[pos]
+    let p = pos + 1u64
+    if first < 0x80u8 { return .Ok((first.to_u64(), p)) }
+    let extra = u8_leading_ones(first)
+    if extra < 2u64 || extra > 7u64 { return .Err("invalid FLAC UTF-8 frame number") }
+    let mask = if extra == 7u64 { 0u8 } else { ((1u16 << (7u64 - extra).to_u16()) - 1u16).to_u8() }
+    let val = (first & mask).to_u64()
+    for _ in 1u64..extra {
+        if p >= bytes.len() { return .Err("truncated FLAC frame number") }
+        let b = bytes[p]
+        p += 1u64
+        if (b & 0xc0u8) != 0x80u8 { return .Err("invalid FLAC UTF-8 continuation byte") }
+        val = (val << 6u64) | (b & 0x3fu8).to_u64()
+    }
+    .Ok((val, p))
+}
+
+priv fn validate_flac_frame_envelope(frame: [u8], info: BankStreamInfo, index: u64) -> Result<(), str> {
+    if frame.len() < 8u64 { return .Err("truncated FLAC frame") }
+    if frame[0u64] != 0xffu8 || frame[1u64] != 0xf8u8 { return .Err("invalid FLAC frame sync") }
+    let bs_code = frame[2u64] >> 4u8
+    let sr_code = frame[2u64] & 0x0fu8
+    let ch_assign = frame[3u64] >> 4u8
+    let ss_code = (frame[3u64] >> 1u8) & 0x07u8
+    if (frame[3u64] & 1u8) != 0u8 || ss_code != 4u8 {
+        return .Err("unsupported FLAC frame sample format")
+    }
+    let valid_ch = if info.channels == 1u64 {
+        ch_assign == 0u8
+    } else if info.channels == 2u64 {
+        ch_assign == 1u8 || ch_assign == 8u8 || ch_assign == 9u8 || ch_assign == 10u8
+    } else {
+        false
+    }
+    if !valid_ch { return .Err("invalid FLAC channel assignment") }
+    let (number, pos) = flac_read_utf8_num(frame, 4u64)?
+    if number != index { return .Err("FLAC frame number mismatch") }
+    if bs_code == 6u8 {
+        pos += 1u64
+    } else if bs_code == 7u8 {
+        pos += 2u64
+    } else if bs_code == 0u8 {
+        return .Err("invalid FLAC block size code")
+    }
+    if sr_code == 12u8 {
+        pos += 1u64
+    } else if sr_code == 13u8 || sr_code == 14u8 {
+        pos += 2u64
+    } else if sr_code == 15u8 {
+        return .Err("invalid FLAC sample rate code")
+    }
+    if pos + 3u64 > frame.len() { return .Err("truncated FLAC frame header") }
+    if flac_crc8(frame[0u64..pos]) != frame[pos] {
+        return .Err("FLAC frame header CRC mismatch")
+    }
+    let stored_crc16 = be_u16(frame, frame.len() - 2u64)
+    if flac_crc16(frame[0u64..(frame.len() - 2u64)]) != stored_crc16 {
+        return .Err("FLAC frame CRC-16 mismatch")
+    }
+    .Ok(())
+}
+
+priv fn parse_adpcm_asset(data: [u8]) -> Result<Option<BankStreamAsset>, str> {
+    if data.len() < 24u64 || !eq_tag4(data, 0u64, b"RIFF") || !eq_tag4(data, 8u64, b"WAVE") || !eq_tag4(data, 12u64, b"fmt ") || le_u16(data, 20u64) != ADPCM_TAG {
+        return .Ok(.None)
+    }
+    if data.len() <= ADPCM_HEADER { return .Err("truncated streamed audio header") }
+    let channels = le_u16(data, 22u64).to_u64()
+    let rate = le_u32(data, 24u64).to_u64()
+    let frames = le_u32(data, 48u64).to_u64()
+    let size = le_u32(data, 56u64).to_u64()
+    let info = BankStreamInfo { codec: .ImaAdpcm, channels, rate, frames, block_frames: ADPCM_BLOCK }
+    let ok_hdr = le_u32(data, 16u64) == 20u32
+        && channels >= 1u64 && channels <= 2u64
+        && rate >= 8000u64 && rate <= 96000u64
+        && le_u16(data, 32u64).to_u64() == BANK_ADPCM_ALIGN * channels
+        && le_u16(data, 34u64) == 4u16
+        && le_u16(data, 36u64) == 2u16
+        && le_u16(data, 38u64).to_u64() == ADPCM_BLOCK
+        && eq_tag4(data, 40u64, b"fact")
+        && le_u32(data, 44u64) == 4u32
+        && eq_tag4(data, 52u64, b"data")
+    if !ok_hdr {
+        return .Err("unsupported ADPCM layout: import the original recording with settings.stream")
+    }
+    let blocks = info.blocks()
+    if !(frames > 0u64
+        && size == blocks * BANK_ADPCM_ALIGN * channels
+        && data.len() == ADPCM_HEADER + size
+        && le_u32(data, 4u64).to_u64() + 8u64 == data.len()
+        && data.len() <= BUDGET_SAFE_MAX_BYTES)
+    {
+        return .Err("streamed audio length does not match its header")
+    }
+    let stride = BANK_ADPCM_ALIGN * channels
+    for bi in 0u64..blocks {
+        let base = ADPCM_HEADER + bi * stride
+        for ch in 0u64..channels {
+            if data[base + ch * 4u64 + 2u64] > 88u8 || data[base + ch * 4u64 + 3u64] != 0u8 {
+                return .Err("invalid ADPCM block header")
+            }
+        }
+    }
+    let copy = Vec.with_capacity<u8>(data.len())
+    for i in 0u64..data.len() { copy.push(data[i]) }
+    .Ok(.Some(BankStreamAsset { info, data: move copy, offsets: Vec.new<u32>() }))
+}
+
+priv fn parse_flac_asset(data: [u8]) -> Result<BankStreamAsset, str> {
+    if data.len() > BUDGET_SAFE_MAX_BYTES { return .Err("streamed FLAC audio exceeds maximum bytes") }
+    if data.len() < 42u64 { return .Err("truncated streamed FLAC header") }
+    let pos = 4u64
+    let info_opt: Option<BankStreamInfo> = .None
+    let seek_sample = Vec.new<u64>()
+    let seek_offset = Vec.new<u64>()
+    let seek_count = Vec.new<u16>()
+    let blocks_seen = 0u64
+    while true {
+        if pos + 4u64 > data.len() { return .Err("truncated FLAC metadata header") }
+        blocks_seen += 1u64
+        if blocks_seen > 256u64 { return .Err("too many FLAC metadata blocks") }
+        let header = data[pos]
+        let is_last = (header & 0x80u8) != 0u8
+        let kind = header & 0x7fu8
+        let len = (data[pos + 1u64].to_u64() << 16u64) | (data[pos + 2u64].to_u64() << 8u64) | data[pos + 3u64].to_u64()
+        pos += 4u64
+        if pos + len > data.len() { return .Err("truncated FLAC metadata block") }
+        let body_start = pos
+        pos += len
+        if kind == 0u8 {
+            if info_opt is .Some(_) || len != 34u64 { return .Err("invalid FLAC STREAMINFO block") }
+            let min_bs = be_u16(data, body_start).to_u64()
+            let max_bs = be_u16(data, body_start + 2u64).to_u64()
+            let packed = be_u64(data, body_start + 10u64)
+            let rate = (packed >> 44u64) & 0xfffffu64
+            let channels = ((packed >> 41u64) & 0x7u64) + 1u64
+            let bps = ((packed >> 36u64) & 0x1fu64) + 1u64
+            let frames = packed & 0xfffffffffu64
+            if min_bs < 16u64 || min_bs > 65535u64 || min_bs != max_bs
+                || rate < 8000u64 || rate > 96000u64
+                || channels < 1u64 || channels > 2u64
+                || bps != 16u64
+                || frames == 0u64
+                || frames > rate * BUDGET_SAFE_MAX_SECONDS
+            {
+                return .Err("unsupported FLAC stream format: use fixed-block 16-bit mono/stereo at 8–96 kHz")
+            }
+            info_opt = .Some(BankStreamInfo { codec: .Flac, channels, rate, frames, block_frames: max_bs })
+        } else if kind == 3u8 {
+            if !seek_sample.is_empty() || len % 18u64 != 0u64 { return .Err("invalid FLAC SEEKTABLE block") }
+            let count = len / 18u64
+            for i in 0u64..count {
+                let p = body_start + i * 18u64
+                seek_sample.push(be_u64(data, p))
+                seek_offset.push(be_u64(data, p + 8u64))
+                seek_count.push(be_u16(data, p + 16u64))
+            }
+        } else if kind == 127u8 {
+            return .Err("invalid FLAC metadata block type")
+        }
+        if is_last { break }
+    }
+    let .Some(info) = info_opt else { return .Err("missing FLAC STREAMINFO") }
+    let frames_start = pos
+    if frames_start >= data.len() { return .Err("missing FLAC audio frames") }
+    let blocks = info.blocks()
+    if seek_sample.len() != blocks { return .Err("FLAC stream requires one seekpoint per block") }
+    let offsets = Vec.with_capacity<u32>(blocks + 1u64)
+    let prev_end = frames_start
+    for i in 0u64..blocks {
+        let expected_sample = i * info.block_frames
+        let rem = if info.frames > expected_sample { info.frames - expected_sample } else { 0u64 }
+        let expected_count = if rem < info.block_frames { rem } else { info.block_frames }
+        let rel = seek_offset[i]
+        let abs = frames_start + rel
+        if seek_sample[i] != expected_sample
+            || seek_count[i].to_u64() != expected_count
+            || abs < prev_end
+            || abs >= data.len()
+            || (i == 0u64 && rel != 0u64)
+        {
+            return .Err("invalid FLAC seektable entry")
+        }
+        offsets.push(abs.to_u32())
+        prev_end = abs + 1u64
+    }
+    offsets.push(data.len().to_u32())
+    for i in 0u64..blocks {
+        let s = offsets[i].to_u64()
+        let e = offsets[i + 1u64].to_u64()
+        validate_flac_frame_envelope(data[s..e], info, i)?
+    }
+    let copy = Vec.with_capacity<u8>(data.len())
+    for i in 0u64..data.len() { copy.push(data[i]) }
+    .Ok(BankStreamAsset { info, data: move copy, offsets: move offsets })
+}
+
+pub fn parse_stream_asset(data: [u8]) -> Result<Option<BankStreamAsset>, str> {
+    if data.len() >= 4u64 && eq_tag4(data, 0u64, b"fLaC") {
+        let asset = parse_flac_asset(data)?
+        return .Ok(.Some(move asset))
+    }
+    parse_adpcm_asset(data)
+}
+
+priv struct FlacBitReader {
+    byte: u64
+    bit: u8
+}
+
+priv fn FlacBitReader.read_u32(mut r: FlacBitReader, bytes: [u8], n_in: u32) -> Result<u32, str> {
+    let n = n_in
+    let out = 0u32
+    while n > 0u32 {
+        if r.byte >= bytes.len() { return .Err("unexpected end of FLAC bitstream") }
+        let b = bytes[r.byte]
+        let avail = (8u8 - r.bit).to_u32()
+        let take = if n < avail { n } else { avail }
+        let shift = (avail - take).to_u8()
+        let mask = ((1u16 << take.to_u16()) - 1u16).to_u8()
+        out = (out << take) | ((b >> shift) & mask).to_u32()
+        r.bit += take.to_u8()
+        if r.bit == 8u8 {
+            r.bit = 0u8
+            r.byte += 1u64
+        }
+        n -= take
+    }
+    .Ok(out)
+}
+
+priv fn FlacBitReader.read_signed(mut r: FlacBitReader, bytes: [u8], n: u32) -> Result<i32, str> {
+    if n == 0u32 { return .Ok(0i32) }
+    let raw = r.read_u32(bytes, n)?
+    if n >= 32u32 {
+        let v = if raw >= 0x8000_0000u32 { raw.to_i64() - 4294967296i64 } else { raw.to_i64() }
+        return .Ok(v.to_i32())
+    }
+    let sign_bit = 1u32 << (n - 1u32)
+    if (raw & sign_bit) != 0u32 {
+        let v = raw.to_i64() - (1i64 << n.to_i64())
+        .Ok(v.to_i32())
+    } else {
+        .Ok(raw.to_i32())
+    }
+}
+
+priv fn FlacBitReader.read_unary(mut r: FlacBitReader, bytes: [u8]) -> Result<u32, str> {
+    let zeros = 0u32
+    while true {
+        if r.byte >= bytes.len() { return .Err("unexpected end of FLAC bitstream") }
+        let b = bytes[r.byte]
+        let avail = (8u8 - r.bit).to_u32()
+        let masked = b & (((1u16 << avail.to_u16()) - 1u16).to_u8())
+        if masked != 0u8 {
+            let lead = u8_leading_zeros(masked) - r.bit.to_u32()
+            zeros += lead
+            r.bit += (lead + 1u32).to_u8()
+            if r.bit == 8u8 {
+                r.bit = 0u8
+                r.byte += 1u64
+            }
+            return .Ok(zeros)
+        }
+        zeros += avail
+        if zeros > 1_048_576u32 { return .Err("FLAC unary code overflow") }
+        r.bit = 0u8
+        r.byte += 1u64
+    }
+    .Ok(zeros)
+}
+
+priv fn decode_flac_residual(mut r: FlacBitReader, bytes: [u8], mut out: Vec<i32>, order: u64) -> Result<(), str> {
+    let method = r.read_u32(bytes, 2u32)?
+    let (param_bits, escape) = if method == 0u32 {
+        (4u32, 15u32)
+    } else if method == 1u32 {
+        (5u32, 31u32)
+    } else {
+        return .Err("unsupported FLAC residual coding method")
+    }
+    let po = r.read_u32(bytes, 4u32)?
+    let partitions = 1u64 << po.to_u64()
+    let n = out.len()
+    if n % partitions != 0u64 || (n >> po.to_u64()) < order {
+        return .Err("invalid FLAC residual partition order")
+    }
+    let part_len = n >> po.to_u64()
+    let cursor = order
+    for part in 0u64..partitions {
+        let count = if part == 0u64 { part_len - order } else { part_len }
+        let param = r.read_u32(bytes, param_bits)?
+        if param == escape {
+            let raw_bits = r.read_u32(bytes, 5u32)?
+            for _ in 0u64..count {
+                out[cursor] = r.read_signed(bytes, raw_bits)?
+                cursor += 1u64
+            }
+        } else {
+            for _ in 0u64..count {
+                let q = r.read_unary(bytes)?
+                let rem = if param > 0u32 { r.read_u32(bytes, param)? } else { 0u32 }
+                let u = (q.to_u64() << param.to_u64()) | rem.to_u64()
+                if u > 0xffff_ffffu64 { return .Err("FLAC residual overflow") }
+                let signed = if (u & 1u64) != 0u64 { -((u >> 1u64).to_i64()) - 1i64 } else { (u >> 1u64).to_i64() }
+                out[cursor] = signed.to_i32()
+                cursor += 1u64
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn decode_flac_subframe(mut r: FlacBitReader, bytes: [u8], n: u64, bps_in: u32) -> Result<Vec<i32>, str> {
+    let bps = bps_in
+    let header = r.read_u32(bytes, 8u32)?
+    if (header & 0x80u32) != 0u32 { return .Err("invalid FLAC subframe padding bit") }
+    let kind = (header >> 1u32) & 0x3fu32
+    let wasted = 0u32
+    if (header & 1u32) != 0u32 {
+        wasted = r.read_unary(bytes)? + 1u32
+        if wasted >= bps { return .Err("invalid FLAC wasted bits") }
+        bps -= wasted
+    }
+    let out = Vec.filled<i32>(n, 0i32)
+    if kind == 0u32 {
+        let val = r.read_signed(bytes, bps)?
+        for i in 0u64..n { out[i] = val }
+    } else if kind == 1u32 {
+        for i in 0u64..n { out[i] = r.read_signed(bytes, bps)? }
+    } else if kind >= 8u32 && kind <= 12u32 {
+        let order = (kind - 8u32).to_u64()
+        if order > n { return .Err("FLAC fixed predictor order exceeds block size") }
+        for i in 0u64..order { out[i] = r.read_signed(bytes, bps)? }
+        decode_flac_residual(mut r, bytes, mut out, order)?
+        for i in order..n {
+            let res = out[i].to_i64()
+            let pred = if order == 0u64 {
+                0i64
+            } else if order == 1u64 {
+                out[i - 1u64].to_i64()
+            } else if order == 2u64 {
+                2i64 * out[i - 1u64].to_i64() - out[i - 2u64].to_i64()
+            } else if order == 3u64 {
+                3i64 * out[i - 1u64].to_i64() - 3i64 * out[i - 2u64].to_i64() + out[i - 3u64].to_i64()
+            } else {
+                4i64 * out[i - 1u64].to_i64() - 6i64 * out[i - 2u64].to_i64() + 4i64 * out[i - 3u64].to_i64() - out[i - 4u64].to_i64()
+            }
+            out[i] = (res + pred).to_i32()
+        }
+    } else if kind >= 32u32 && kind <= 63u32 {
+        let order = (kind - 31u32).to_u64()
+        if order > n { return .Err("FLAC LPC predictor order exceeds block size") }
+        for i in 0u64..order { out[i] = r.read_signed(bytes, bps)? }
+        let prec = r.read_u32(bytes, 4u32)? + 1u32
+        if prec == 16u32 { return .Err("invalid FLAC LPC precision") }
+        let shift = r.read_signed(bytes, 5u32)?
+        if shift < 0i32 { return .Err("negative FLAC LPC shift") }
+        let coeffs: [i64; 32] = [0i64; 32]
+        for j in 0u64..order { coeffs[j] = r.read_signed(bytes, prec)?.to_i64() }
+        decode_flac_residual(mut r, bytes, mut out, order)?
+        let sh = shift.to_i64()
+        for i in order..n {
+            let sum = 0i64
+            for j in 0u64..order {
+                sum += coeffs[j] * out[i - 1u64 - j].to_i64()
+            }
+            out[i] = (out[i].to_i64() + (sum >> sh)).to_i32()
+        }
+    } else {
+        return .Err("unsupported FLAC subframe type")
+    }
+    if wasted > 0u32 {
+        for i in 0u64..n { out[i] = (out[i].to_i64() << wasted.to_i64()).to_i32() }
+    }
+    .Ok(move out)
+}
+
+priv fn clamp_i16(v: i32) -> i16 {
+    if v < -32768i32 { -32768i16 } else if v > 32767i32 { 32767i16 } else { v.to_i16() }
+}
+
+priv fn decode_flac_frame_bytes(frame: [u8], info: BankStreamInfo, want_frames: u64, mut out: Vec<i16>) -> Result<(), str> {
+    let bs_code = frame[2u64] >> 4u8
+    let sr_code = frame[2u64] & 0x0fu8
+    let ch_assign = frame[3u64] >> 4u8
+    let (_, pos) = flac_read_utf8_num(frame, 4u64)?
+    let block_size = if bs_code == 1u8 {
+        192u64
+    } else if bs_code >= 2u8 && bs_code <= 5u8 {
+        576u64 << (bs_code - 2u8).to_u64()
+    } else if bs_code == 6u8 {
+        let v = frame[pos].to_u64() + 1u64
+        pos += 1u64
+        v
+    } else if bs_code == 7u8 {
+        let v = be_u16(frame, pos).to_u64() + 1u64
+        pos += 2u64
+        v
+    } else if bs_code >= 8u8 && bs_code <= 15u8 {
+        256u64 << (bs_code - 8u8).to_u64()
+    } else {
+        return .Err("invalid FLAC block size")
+    }
+    if sr_code == 12u8 { pos += 1u64 }
+    else if sr_code == 13u8 || sr_code == 14u8 { pos += 2u64 }
+    pos += 1u64 // CRC-8
+    if block_size != want_frames { return .Err("FLAC block size mismatch") }
+    let payload = frame[pos..(frame.len() - 2u64)]
+    let reader = FlacBitReader { byte: 0u64, bit: 0u8 }
+    let n = info.channels
+    let ch0 = decode_flac_subframe(mut reader, payload, block_size, if ch_assign == 9u8 { 17u32 } else { 16u32 })?
+    let ch1 = if n == 2u64 {
+        decode_flac_subframe(mut reader, payload, block_size, if ch_assign == 8u8 || ch_assign == 10u8 { 17u32 } else { 16u32 })?
+    } else {
+        Vec.new<i32>()
+    }
+    out.clear()
+    if n == 1u64 {
+        for i in 0u64..block_size { out.push(clamp_i16(ch0[i])) }
+    } else {
+        for i in 0u64..block_size {
+            let a = ch0[i]
+            let b = ch1[i]
+            let (l, r) = if ch_assign == 1u8 {
+                (a, b)
+            } else if ch_assign == 8u8 {
+                (a, a - b)
+            } else if ch_assign == 9u8 {
+                (a + b, b)
+            } else if ch_assign == 10u8 {
+                let mid = (a << 1i32) + (b & 1i32)
+                ((mid + b) >> 1i32, (mid - b) >> 1i32)
+            } else {
+                return .Err("invalid FLAC channel assignment")
+            }
+            out.push(clamp_i16(l))
+            out.push(clamp_i16(r))
+        }
+    }
+    .Ok(())
+}
+
+priv fn decode_adpcm_asset_block(a: BankStreamAsset, block_idx: u32, want_frames: u64, mut out: Vec<i16>) -> Result<(), str> {
+    let n = a.info.channels
+    let stride = BANK_ADPCM_ALIGN * n
+    let base = ADPCM_HEADER + block_idx.to_u64() * stride
+    if base + stride > a.data.len() { return .Err("truncated ADPCM block") }
+    out.clear()
+    for _ in 0u64..(ADPCM_BLOCK * n) { out.push(0i16) }
+    for ch in 0u64..n {
+        let p = le_i16(a.data.view_of(), base + ch * 4u64)
+        let idx = a.data[base + ch * 4u64 + 2u64].to_i32()
+        if idx > 88i32 { idx = 88i32 }
+        out[ch] = p.to_i16()
+        let frame = 1u64
+        let body = base + 4u64 * n
+        let groups = (stride - 4u64 * n) / (4u64 * n)
+        for g in 0u64..groups {
+            let word = body + (g * n + ch) * 4u64
+            for bi in 0u64..4u64 {
+                let byte = a.data[word + bi]
+                let codes: [u8; 2] = [byte & 15u8, byte >> 4u8]
+                for ci in 0u64..2u64 {
+                    let code = codes[ci]
+                    let step = ADPCM_STEPS[idx.to_u64()]
+                    let delta = step >> 3i32
+                    if (code & 4u8) != 0u8 { delta += step }
+                    if (code & 2u8) != 0u8 { delta += step >> 1i32 }
+                    if (code & 1u8) != 0u8 { delta += step >> 2i32 }
+                    p = if (code & 8u8) != 0u8 { p - delta } else { p + delta }
+                    if p < -32768i32 { p = -32768i32 } else if p > 32767i32 { p = 32767i32 }
+                    idx += ADPCM_MOVES[(code & 7u8).to_u64()]
+                    if idx < 0i32 { idx = 0i32 } else if idx > 88i32 { idx = 88i32 }
+                    out[frame * n + ch] = p.to_i16()
+                    frame += 1u64
+                }
+            }
+        }
+    }
+    out.truncate(want_frames * n)
+    .Ok(())
+}
+
+pub fn BankStreamAsset.decode_block(a: BankStreamAsset, block_idx: u32, mut out: Vec<i16>) -> Result<(), str> {
+    let blocks = a.info.blocks()
+    if block_idx.to_u64() >= blocks { return .Err("stream block index out of range") }
+    let want = a.block_len(block_idx)
+    match a.info.codec {
+        .ImaAdpcm => decode_adpcm_asset_block(a, block_idx, want, mut out)
+        .Flac => {
+            let i = block_idx.to_u64()
+            let s = a.offsets[i].to_u64()
+            let e = a.offsets[i + 1u64].to_u64()
+            decode_flac_frame_bytes(a.data.view_of()[s..e], a.info, want, mut out)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sample Asset (`PcmAsset`) & Fixed-Point 4-Point Cubic Reader (`SampleHead`)
+// ---------------------------------------------------------------------------
+
+pub enum PcmBacking {
+    Pcm16 { data: Vec<u8> }
+    Stream { asset: BankStreamAsset }
+}
+
+pub struct PcmAsset {
+    pub hz: u32
+    pub channels: u16
+    pub frames: u32
+    pub encoded: u64
+    pub peak: f32
+    pub backing: PcmBacking
+}
+
+pub fn PcmAsset.is_stream(p: PcmAsset) -> bool {
+    p.backing is .Stream { .. }
+}
+
+pub fn PcmAsset.codec_name(p: PcmAsset) -> str {
+    match p.backing {
+        .Pcm16 { .. } => "pcm16"
+        .Stream { asset } => asset.info.codec.as_str()
+    }
+}
+
+pub fn PcmAsset.pcm_bytes(p: PcmAsset) -> u64 {
+    match p.backing {
+        .Pcm16 { data } => data.len()
+        .Stream { asset } => {
+            let cap = asset.info.rate * STREAM_WINDOW_SECONDS
+            let win = if asset.info.frames < cap { asset.info.frames } else { cap }
+            win * asset.info.channels * 2u64
+        }
+    }
+}
+
+pub fn PcmAsset.clone_asset(p: PcmAsset) -> PcmAsset {
+    let backing = match p.backing {
+        .Pcm16 { data } => {
+            let copy = Vec.with_capacity<u8>(data.len())
+            for i in 0u64..data.len() { copy.push(data[i]) }
+            PcmBacking.Pcm16 { data: move copy }
+        }
+        .Stream { asset } => PcmBacking.Stream { asset: asset.clone_asset() }
+    }
+    PcmAsset { hz: p.hz, channels: p.channels, frames: p.frames, encoded: p.encoded, peak: p.peak, backing: move backing }
+}
+
+@inline
+priv fn read_pcm16_frame(data: [u8], channels: u16, frame: u32) -> [f32; 2] {
+    let i = 2u64 * frame.to_u64() * channels.to_u64()
+    let l = le_i16(data, i).to_f32() * (1.0f32 / 32768.0f32)
+    let r = if channels == 1u16 { l } else { le_i16(data, i + 2u64).to_f32() * (1.0f32 / 32768.0f32) }
+    [l, r]
+}
+
+pub fn PcmAsset.decode(src: [u8]) -> Result<PcmAsset, str> {
+    if parse_stream_asset(src)? is .Some(asset) {
+        let info = asset.info
+        return .Ok(PcmAsset {
+            hz: info.rate.to_u32()
+            channels: info.channels.to_u16()
+            frames: info.frames.to_u32()
+            encoded: src.len()
+            peak: 1.0f32
+            backing: PcmBacking.Stream { asset: move asset }
+        })
+    }
+    if src.len() < 12u64 || !eq_tag4(src, 0u64, b"RIFF") || !eq_tag4(src, 8u64, b"WAVE") {
+        return .Err("sample needs a PCM16 WAV or cooked stream")
+    }
+    let body = le_u32(src, 4u64).to_u64()
+    if body < 4u64 || body > src.len() - 8u64 { return .Err("invalid RIFF length") }
+    let end = body + 8u64
+    let pos = 12u64
+    let have_fmt = false
+    let channels = 0u16
+    let hz = 0u32
+    let have_data = false
+    let data_start = 0u64
+    let data_len = 0u64
+    while pos + 8u64 <= end {
+        let tag_pos = pos
+        let n = le_u32(src, pos + 4u64).to_u64()
+        pos += 8u64
+        if n > end - pos { return .Err("invalid sample chunk") }
+        if eq_tag4(src, tag_pos, b"fmt ") {
+            if have_fmt || n < 16u64 || le_u16(src, pos) != 1u16 || le_u16(src, pos + 14u64) != 16u16 {
+                return .Err("expected one PCM16 WAV format")
+            }
+            channels = le_u16(src, pos + 2u64)
+            hz = le_u32(src, pos + 4u64)
+            if channels < 1u16 || channels > 2u16 || le_u16(src, pos + 12u64) != 2u16 * channels || hz < 8000u32 || hz > 96000u32 {
+                return .Err("sample requires mono/stereo PCM16 at 8–96 kHz")
+            }
+            have_fmt = true
+        } else if eq_tag4(src, tag_pos, b"data") {
+            if have_data { return .Err("multiple sample data chunks") }
+            have_data = true
+            data_start = pos
+            data_len = n
+        }
+        pos += n + (n & 1u64)
+    }
+    if !have_fmt { return .Err("missing sample format") }
+    if !have_data { return .Err("missing sample data") }
+    let stride = 2u64 * channels.to_u64()
+    if data_len == 0u64 || data_len % stride != 0u64 { return .Err("incomplete PCM frame") }
+    let frames = (data_len / stride).to_u32()
+    let peak_u = 0i32
+    let copy = Vec.with_capacity<u8>(data_len)
+    let k = 0u64
+    while k < data_len {
+        let lo = src[data_start + k]
+        let hi = src[data_start + k + 1u64]
+        copy.push(lo)
+        copy.push(hi)
+        let v = le_i16(src, data_start + k)
+        let av = if v < 0i32 { -v } else { v }
+        if av > peak_u { peak_u = av }
+        k += 2u64
+    }
+    .Ok(PcmAsset {
+        hz, channels, frames, encoded: src.len()
+        peak: peak_u.to_f32() * (1.0f32 / 32768.0f32)
+        backing: PcmBacking.Pcm16 { data: move copy }
+    })
+}
+
+pub fn PcmAsset.decode_all(p: PcmAsset, max_frames: u64) -> Result<Vec<[f32; 2]>, str> {
+    let f64_n = p.frames.to_u64()
+    let count = if f64_n < max_frames { f64_n } else { max_frames }
+    let out = Vec.with_capacity<[f32; 2]>(count)
+    match p.backing {
+        .Pcm16 { data } => {
+            for f in 0u64..count { out.push(read_pcm16_frame(data.view_of(), p.channels, f.to_u32())) }
+        }
+        .Stream { asset } => {
+            let n = asset.info.channels
+            let block_buf = Vec.new<i16>()
+            let blocks = (count + asset.info.block_frames - 1u64) / asset.info.block_frames
+            for b in 0u64..blocks {
+                asset.decode_block(b.to_u32(), mut block_buf)?
+                let nf = block_buf.len() / n
+                for fi in 0u64..nf {
+                    if out.len() >= count { break }
+                    let l = block_buf[fi * n].to_f32() * (1.0f32 / 32768.0f32)
+                    let r = if n == 1u64 { l } else { block_buf[fi * n + 1u64].to_f32() * (1.0f32 / 32768.0f32) }
+                    out.push([l, r])
+                }
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+/// Checks single-file, aggregate, and duration budgets matching `origin/main:sample.rs::check_budget`.
+pub fn check_sample_budget(
+    limits: AudioBudgets,
+    id: str,
+    pcm: PcmAsset,
+    bound_bytes: [u64],
+    bound_stream: [bool],
+) -> Result<(), str> {
+    let is_st = pcm.is_stream()
+    let single = if is_st { limits.max_file_bytes } else { limits.max_audio_file_bytes }
+    let total = if is_st { limits.max_audio_stream_bytes } else { limits.max_audio_decoded_bytes }
+    let field0 = if is_st { "maxFileBytes" } else { "maxAudioFileBytes" }
+    let field1 = if is_st { "maxAudioStreamBytes" } else { "maxAudioDecodedBytes" }
+    let size = pcm.encoded
+    if size > single {
+        return .Err("sample ${id} is ${size} bytes, limit ${single} (raise game.budgets.assets.${field0})")
+    }
+    let used = 0u64
+    for i in 0u64..bound_bytes.len() {
+        if bound_stream[i] == is_st { used += bound_bytes[i] }
+    }
+    if used + size > total {
+        let kind = if is_st { "streamed" } else { "PCM" }
+        let sum = used + size
+        return .Err("${kind} sample files total ${sum} bytes with ${id}, limit ${total} (raise game.budgets.assets.${field1})")
+    }
+    if !is_st && pcm.frames.to_u64() > pcm.hz.to_u64() * limits.max_audio_seconds {
+        return .Err("sample ${id} exceeds ${limits.max_audio_seconds} seconds (raise game.budgets.assets.maxAudioSeconds)")
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Fixed-Point 4-Point Cubic `SampleHead` (`origin/main:sample.rs::Head`)
+// ---------------------------------------------------------------------------
+
+pub struct SampleHead {
+    pub pcm_idx: u64
+    pub hz: u32
+    pub peak: f32
+    pub start: u32
+    pub size: u32
+    pub span: u64
+    pub position: u64
+    pub looping: bool
+    pub wraps: u64
+    block0: u32
+    buf0: Vec<i16>
+    block1: u32
+    buf1: Vec<i16>
+    next_slot: u8
+}
+
+pub fn SampleHead.new(pcm_idx: u64, pcm: PcmAsset, start: u32, end: Option<u32>, looping: bool) -> SampleHead {
+    let e = end ?? pcm.frames
+    let size = if e > start { e - start } else { 0u32 }
+    SampleHead {
+        pcm_idx, hz: pcm.hz, peak: pcm.peak, start, size
+        span: size.to_u64() * SAMPLE_HEAD_ONE, position: 0u64, looping, wraps: 0u64
+        block0: 0xffff_ffffu32, buf0: Vec.new<i16>()
+        block1: 0xffff_ffffu32, buf1: Vec.new<i16>()
+        next_slot: 0u8
+    }
+}
+
+pub fn SampleHead.clone_clock(h: SampleHead) -> SampleHead {
+    SampleHead {
+        pcm_idx: h.pcm_idx, hz: h.hz, peak: h.peak, start: h.start, size: h.size
+        span: h.span, position: h.position, looping: h.looping, wraps: h.wraps
+        block0: 0xffff_ffffu32, buf0: Vec.new<i16>()
+        block1: 0xffff_ffffu32, buf1: Vec.new<i16>()
+        next_slot: 0u8
+    }
+}
+
+priv fn rem_euclid_i64(a: i64, m: i64) -> u64 {
+    let r = a % m
+    if r < 0i64 { (r + m).to_u64() } else { r.to_u64() }
+}
+
+priv fn SampleHead.read_at(mut h: SampleHead, pcm: PcmAsset, i: i32) -> [f32; 2] {
+    let n = h.size.to_i32()
+    if n <= 0i32 { return [0.0f32, 0.0f32] }
+    let index = if i >= 0i32 && i < n {
+        i.to_u32()
+    } else if h.looping {
+        rem_euclid_i64(i.to_i64(), n.to_i64()).to_u32()
+    } else if i < 0i32 {
+        0u32
+    } else {
+        (n - 1i32).to_u32()
+    }
+    let frame = h.start + index
+    match pcm.backing {
+        .Pcm16 { data } => read_pcm16_frame(data.view_of(), pcm.channels, frame)
+        .Stream { asset } => {
+            let block = (frame.to_u64() / asset.info.block_frames).to_u32()
+            let within = frame.to_u64() % asset.info.block_frames
+            let ch = asset.info.channels
+            let use_slot = if h.block0 == block {
+                0u8
+            } else if h.block1 == block {
+                1u8
+            } else {
+                let target = h.next_slot
+                h.next_slot = 1u8 - target
+                if target == 0u8 {
+                    if asset.decode_block(block, mut h.buf0) is .Ok(_) {
+                        h.block0 = block
+                    } else {
+                        h.block0 = 0xffff_ffffu32
+                        return [0.0f32, 0.0f32]
+                    }
+                } else {
+                    if asset.decode_block(block, mut h.buf1) is .Ok(_) {
+                        h.block1 = block
+                    } else {
+                        h.block1 = 0xffff_ffffu32
+                        return [0.0f32, 0.0f32]
+                    }
+                }
+                target
+            }
+            let base = within * ch
+            if use_slot == 0u8 {
+                if base >= h.buf0.len() { return [0.0f32, 0.0f32] }
+                let l = h.buf0[base].to_f32() * (1.0f32 / 32768.0f32)
+                let r = if ch == 1u64 { l } else { h.buf0[base + 1u64].to_f32() * (1.0f32 / 32768.0f32) }
+                [l, r]
+            } else {
+                if base >= h.buf1.len() { return [0.0f32, 0.0f32] }
+                let l = h.buf1[base].to_f32() * (1.0f32 / 32768.0f32)
+                let r = if ch == 1u64 { l } else { h.buf1[base + 1u64].to_f32() * (1.0f32 / 32768.0f32) }
+                [l, r]
+            }
+        }
+    }
+}
+
+pub fn SampleHead.step(h: SampleHead, rate: f32, pitch: f32) -> u64 {
+    std.f64.round(rate.to_f64() * pitch.to_f64() * h.hz.to_f64() * 1048576.0f64).to_u64()
+}
+
+pub fn SampleHead.go_steps(mut h: SampleHead, step_val: u64, n: u32) {
+    if h.span == 0u64 { return }
+    // Handle `n == 1` fast path without overflow.
+    if n == 1u32 {
+        let rem_to_span = h.span - h.position
+        if step_val < rem_to_span {
+            h.position += step_val
+        } else if h.looping {
+            let over = step_val - rem_to_span
+            h.wraps += 1u64 + over / h.span
+            h.position = over % h.span
+        } else {
+            h.position = h.span
+        }
+        return
+    }
+    // General `n`: avoid u64 overflow by reducing step_val mod span if looping, or bounding.
+    if !h.looping {
+        let rem = h.span - h.position
+        if step_val == 0u64 { return }
+        if n.to_u64() >= (rem + step_val - 1u64) / step_val {
+            h.position = h.span
+        } else {
+            h.position += step_val * n.to_u64()
+        }
+        return
+    }
+    // Looping with arbitrary `n`: binary doubling of (step_val, wraps) mod h.span.
+    let q_unit = step_val / h.span
+    let r_unit = step_val % h.span
+    h.wraps += q_unit * n.to_u64()
+    let cur_w = 0u64
+    let cur_r = r_unit
+    let tot_w = 0u64
+    let tot_r = h.position
+    let k = n.to_u64()
+    while k > 0u64 {
+        if (k & 1u64) != 0u64 {
+            tot_w += cur_w
+            let room = h.span - tot_r
+            if cur_r < room {
+                tot_r += cur_r
+            } else {
+                tot_r = cur_r - room
+                tot_w += 1u64
+            }
+        }
+        k >>= 1u64
+        if k > 0u64 {
+            let next_w = cur_w + cur_w
+            let room = h.span - cur_r
+            let next_r = if cur_r < room {
+                cur_r + cur_r
+            } else {
+                next_w += 1u64
+                cur_r - room
+            }
+            cur_w = next_w
+            cur_r = next_r
+        }
+    }
+    h.wraps += tot_w
+    h.position = tot_r
+}
+
+pub fn SampleHead.skip(mut h: SampleHead, n: u32, rate: f32, pitch: f32) {
+    h.go_steps(h.step(rate, pitch), n)
+}
+
+pub fn SampleHead.back(mut h: SampleHead, n: u32, rate: f32, pitch: f32) {
+    if h.position >= h.span || h.span == 0u64 { return }
+    let s = h.step(rate, pitch)
+    if !h.looping {
+        if s == 0u64 { return }
+        if n.to_u64() >= (h.position + s - 1u64) / s {
+            h.position = 0u64
+        } else {
+            h.position -= s * n.to_u64()
+        }
+        return
+    }
+    // Compute `(s * n) % span` via binary doubling and subtract mod span.
+    let cur_r = s % h.span
+    let way_r = 0u64
+    let k = n.to_u64()
+    while k > 0u64 {
+        if (k & 1u64) != 0u64 {
+            let room = h.span - way_r
+            way_r = if cur_r < room { way_r + cur_r } else { cur_r - room }
+        }
+        k >>= 1u64
+        if k > 0u64 {
+            let room = h.span - cur_r
+            cur_r = if cur_r < room { cur_r + cur_r } else { cur_r - room }
+        }
+    }
+    if h.position >= way_r {
+        h.position -= way_r
+    } else {
+        h.position = h.span - (way_r - h.position)
+    }
+}
+
+pub fn SampleHead.loudest(h: SampleHead) -> f32 {
+    if h.position >= h.span { 0.0f32 } else { h.peak }
+}
+
+pub fn SampleHead.next(mut h: SampleHead, pcm: PcmAsset, rate: f32, pitch: f32) -> [f32; 2] {
+    if h.position >= h.span { return [0.0f32, 0.0f32] }
+    let i = (h.position / SAMPLE_HEAD_ONE).to_i32()
+    let part = h.position % SAMPLE_HEAD_ONE
+    let a = h.read_at(pcm, i)
+    let out = if part == 0u64 {
+        a
+    } else {
+        let t = part.to_f32() / (SAMPLE_HEAD_ONE.to_f32())
+        let p = h.read_at(pcm, i - 1i32)
+        let b = h.read_at(pcm, i + 1i32)
+        let c = h.read_at(pcm, i + 2i32)
+        let hx = (b[0u64] - p[0u64]) * 0.5f32
+        let hy = (b[1u64] - p[1u64]) * 0.5f32
+        let kx = (c[0u64] - a[0u64]) * 0.5f32
+        let ky = (c[1u64] - a[1u64]) * 0.5f32
+        let ox = a[0u64] + t * (hx + t * ((b[0u64] - a[0u64]) * 3.0f32 - hx * 2.0f32 - kx + t * ((a[0u64] - b[0u64]) * 2.0f32 + hx + kx)))
+        let oy = a[1u64] + t * (hy + t * ((b[1u64] - a[1u64]) * 3.0f32 - hy * 2.0f32 - ky + t * ((a[1u64] - b[1u64]) * 2.0f32 + hy + ky)))
+        [ox, oy]
+    }
+    h.go_steps(h.step(rate, pitch), 1u32)
+    out
+}

@@ -137,57 +137,10 @@ test "gltf_sparse_normalized_lights_cameras_and_embedded_surface" {
 }
 
 // ============================================================================
-// 2. Skins, Weight Packing & Custom `ImporterCodecSeam` Hook (Draco/FBX/BasisU)
+// 2. Skins, Weight Packing & Real Pure-Blood Codec Seam (FBX/Draco/BasisU/Audio/QEM)
 // ============================================================================
 
-@derive(Copy, Eq, Show)
-priv struct MockNativeCodecSeam {}
-
-impl ImporterCodecSeam for MockNativeCodecSeam {
-    fn capabilities(_s: Self) -> CodecCapabilities {
-        CodecCapabilities { has_ufbx: true, has_draco: true, has_basisu: true, has_meshopt: true, has_miniaudio: true, has_brotli: true }
-    }
-    fn decode_fbx(_s: Self, file: str, _data: [u8]) -> ImportedScene fails { ImportError } {
-        let sc = ImportedScene.new(.FbxBinary, file)
-        sc.nodes.push(SceneNode.new("fbx_node", .None))
-        let m = ImportMesh.new("fbx_tri")
-        m.node_index = .Some(0u32)
-        m.positions.push([0.0f32, 0.0f32, 0.0f32]); m.positions.push([1.0f32, 0.0f32, 0.0f32]); m.positions.push([0.0f32, 1.0f32, 0.0f32])
-        m.normals.push([0.0f32, 0.0f32, 1.0f32]); m.normals.push([0.0f32, 0.0f32, 1.0f32]); m.normals.push([0.0f32, 0.0f32, 1.0f32])
-        m.uv0.push([0.0f32, 0.0f32]); m.uv0.push([1.0f32, 0.0f32]); m.uv0.push([0.0f32, 1.0f32])
-        m.indices.push(0u32); m.indices.push(1u32); m.indices.push(2u32)
-        sc.meshes.push(move m)
-        sc
-    }
-    fn decode_draco(_s: Self, _data: [u8], _p: u32, _n: Option<u32>, _u: Option<u32>) -> DracoDecodedPrimitive fails { ImportError } {
-        let ps = Vec.new<[f32; 3]>()
-        ps.push([0.0f32, 0.0f32, 0.0f32]); ps.push([2.0f32, 0.0f32, 0.0f32]); ps.push([0.0f32, 2.0f32, 0.0f32])
-        let ns = Vec.new<[f32; 3]>()
-        ns.push([0.0f32, 0.0f32, 1.0f32]); ns.push([0.0f32, 0.0f32, 1.0f32]); ns.push([0.0f32, 0.0f32, 1.0f32])
-        let uvs = Vec.new<[f32; 2]>()
-        uvs.push([0.0f32, 0.0f32]); uvs.push([1.0f32, 0.0f32]); uvs.push([0.0f32, 1.0f32])
-        let idx = Vec.new<u32>(); idx.push(0u32); idx.push(1u32); idx.push(2u32)
-        DracoDecodedPrimitive { positions: move ps, normals: move ns, uv0: move uvs, indices: move idx }
-    }
-    fn transcode_basisu(_s: Self, _b: [u8], width: u32, height: u32, _uastc: bool) -> DecodedRgba fails { ImportError } {
-        DecodedRgba { width, height, pixels: Vec.filled<u8>(width.to_u64() * height.to_u64() * 4u64, 200u8) }
-    }
-    fn simplify_mesh(_s: Self, _v: [art.ModelVertex], indices: [u32], _t: u64, _e: f32, _l: bool) -> MeshOptResult fails { ImportError } {
-        let out = Vec.with_capacity<u32>(indices.len())
-        for i in 0u64..indices.len() { out.push(indices[i]) }
-        MeshOptResult { indices: move out, achieved_error: 0.0f32 }
-    }
-    fn optimize_vertex_cache(_s: Self, indices: [u32], _vc: u64) -> Vec<u32> {
-        let out = Vec.with_capacity<u32>(indices.len())
-        for i in 0u64..indices.len() { out.push(indices[i]) }
-        out
-    }
-    fn decode_audio(_s: Self, _d: [u8], ch: u32, sr: u32) -> DecodedAudioPcm fails { ImportError } {
-        DecodedAudioPcm { sample_rate: sr, channels: ch, samples: Vec.filled<f32>(ch.to_u64() * 4u64, 0.25f32) }
-    }
-}
-
-test "skin_weights_packing_and_codec_seam_draco_fbx_hooks" {
+test "skin_weights_packing_and_pure_codec_seam_capabilities" {
     let js: [u16; 6] = [0u16, 1u16, 2u16, 3u16, 4u16, 5u16]
     let ws: [f32; 6] = [0.05f32, 0.50f32, 0.10f32, 0.30f32, 0.20f32, 0.02f32]
     let (pj, pw) = pack_skin_weights(js, ws, 8u64)?
@@ -196,21 +149,25 @@ test "skin_weights_packing_and_codec_seam_draco_fbx_hooks" {
     let sum = pw[0u64].to_u32() + pw[1u64].to_u32() + pw[2u64].to_u32() + pw[3u64].to_u32()
     assert sum == 255u32
 
-    // Pure fallback reports CodecUnavailable on FBX & Draco; MockNativeCodecSeam succeeds!
-    let fbx_hdr = "Kaydara FBX Binary  \0\x1a\0"
-    let fbx_raw: [u8] = fbx_hdr
-    assert (try import_scene_auto("hero.fbx", fbx_raw, .None, ImportLimits.default(), PureFallbackCodecSeam {})).is_err()
-    let fbx_sc = import_scene_auto("hero.fbx", fbx_raw, .None, ImportLimits.default(), MockNativeCodecSeam {})?
-    assert fbx_sc.total_triangles() == 1u64
+    // PureFallbackCodecSeam reports real pure-Blood codecs enabled (zero CodecUnavailable stand-ins!)
+    let seam = PureFallbackCodecSeam {}
+    let caps = seam.capabilities()
+    assert caps.has_ufbx && caps.has_draco && caps.has_basisu && caps.has_meshopt && caps.has_miniaudio
 
-    // Draco hook inside glTF primitive
-    let draco_bin: [u8; 8] = [68u8, 82u8, 65u8, 67u8, 79u8, 0u8, 0u8, 0u8]
-    let draco_doc = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"name\":\"d\",\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{},\"extensions\":{\"KHR_draco_mesh_compression\":{\"bufferView\":0,\"attributes\":{\"POSITION\":0}}}}]}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":8}],\"buffers\":[{\"byteLength\":8}]}"
-    let draco_glb = encode_glb_container(draco_doc, draco_bin)
-    assert (try parse_gltf_scene("d.glb", draco_glb.view_of(), .None, ImportLimits.default(), PureFallbackCodecSeam {})).is_err()
-    let d_sc = parse_gltf_scene("d.glb", draco_glb.view_of(), .None, ImportLimits.default(), MockNativeCodecSeam {})?
-    assert d_sc.total_triangles() == 1u64
-    assert approx_f32(d_sc.meshes[0u64].positions[1u64][0u64], 2.0f32, 1.0e-5f32)
+    // Real truncated FBX header is rejected cleanly as Truncated/InvalidFormat, while real FBX parses!
+    let bad_fbx = "Kaydara FBX Binary  \0\x1a\0"
+    let bad_raw: [u8] = bad_fbx
+    assert (try import_scene_auto("bad.fbx", bad_raw, .None, ImportLimits.default(), seam)).is_err()
+    let real_fbx_raw: [u8] = ORIGIN_MAIN_FBX_PANEL
+    let fbx_sc = import_scene_auto("panel.fbx", real_fbx_raw, .None, ImportLimits.default(), seam)?
+    assert fbx_sc.total_triangles() == 2u64
+
+    // Real Draco v2.2 primitive decodes directly through glTF + PureFallbackCodecSeam (81 verts, 128 tris)
+    let draco_s5 = ge_b64_decode(DRACO_GRID_SPEED_5_B64)?
+    let dglb = build_draco_grid_glb(draco_s5.view_of())
+    let d_sc = parse_gltf_scene("grid.glb", dglb.view_of(), .None, ImportLimits.default(), seam)?
+    assert d_sc.total_triangles() == 128u64
+    assert d_sc.meshes[0u64].positions.len() == 81u64
 }
 
 // ============================================================================
@@ -950,4 +907,310 @@ test "origin_main_0f7768b74_prepared_textures_edges_reads_headers_without_unpack
     // Invalid magic or truncated header fails cleanly.
     let bad_hdr: [u8; 8] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
     assert (try mat1_stream_max_edge(bad_hdr)).is_err()
+}
+
+priv fn run_importers_with_store(
+    mut records: pe_codec.SortedMap<str>,
+    blobs: pe_codec.SortedMap<Vec<u8>>,
+    cmd: str,
+    args_json: str,
+) -> Result<(str, pe_plugin.AuthorCtx), pe_plugin.PluginError> {
+    let plug = ImportersAuthorPlugin.new()
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev-1")
+    for _ in 0u64..32u64 {
+        match try pe_plugin.AuthorPlugin.execute_command(plug, mut ctx, cmd, args_json) {
+            .Ok(out) => {
+                for i in 0u64..ctx.changed.len() {
+                    let ch = ctx.changed[i]
+                    match ch.text {
+                        .Some(t) => { let _ = records.insert(ch.path.clone(), t.clone()) }
+                        .None => { let _ = records.remove(ch.path) }
+                    }
+                }
+                return .Ok((out.clone(), move ctx))
+            }
+            .Err(.Waiting) => {
+                let .Some(ask) = ctx.take_open() else {
+                    return .Err(pe_plugin.refused("plugin_error", "waiting with no ask", "{}"))
+                }
+                let ans = match ask {
+                    .Record { path } => match records.get_view(path) {
+                        .Some(t) => pe_plugin.Answer.Text { text: t.to_owned() }
+                        .None => pe_plugin.Answer.Nothing
+                    }
+                    .Stored { digest, .. } => match blobs.get_view(digest) {
+                        .Some(b) => pe_plugin.Answer.Bytes { bytes: b.to_owned() }
+                        .None => pe_plugin.Answer.Nothing
+                    }
+                    _ => pe_plugin.Answer.Nothing
+                }
+                ctx.answer(move ask, move ans)
+            }
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Err(pe_plugin.refused("plugin_error", "too many asks", "{}"))
+}
+
+test "models_refinement_schema_enrichment_and_full_lifecycle_parity" {
+    let plug = ImportersAuthorPlugin.new()
+    let base_schema = std.json.Value.parse("{\"type\":\"object\",\"properties\":{\"base\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"digest\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\"},\"settings\":{\"type\":\"object\"}},\"required\":[\"base\",\"id\",\"digest\",\"mode\"]}")?
+    let enriched = pe_plugin.AuthorPlugin.enrich_input_schema(plug, "models.refinement", base_schema)
+    let enc_schema = std.json.encode<std.json.Value>(enriched)
+    assert enc_schema.contains("\"contourSupport\":{\"type\":\"boolean\"")
+    assert enc_schema.contains("\"nearSupportKiB\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":32")
+    assert enc_schema.contains("\"enum\":[\"auto\",\"on\",\"off\"]")
+
+    // Prepare immutable model bytes & asset record matching `model_refinement.py`
+    let raw_bytes: Vec<u8> = [86u8, 77u8, 68u8, 49u8, 1u8, 2u8, 3u8, 4u8]
+    let digest = pe_codec.digest(raw_bytes.view_of())
+    let expected_sha = pe_codec.sha256(raw_bytes.view_of())
+    let orig_rec = "{\"author\":\"Test\",\"bytes\":8,\"digest\":\"${digest}\",\"distribute\":false,\"format\":\"model\",\"license\":\"Original generated geometry\",\"settings\":{\"coarseTriangles\":420,\"triangles\":6000,\"visual\":true},\"source\":\"assets/data/${digest}.model\"}"
+
+    let records = pe_codec.SortedMap.new<str>()
+    let _ = records.insert("assets/crown.asset.json", orig_rec.clone())
+    let _ = records.insert("game.json", "{\"scene\":\"main\",\"environment\":{}}")
+    let _ = records.insert("scenes/main.scene.json", "{\"entities\":[]}")
+    let blobs = pe_codec.SortedMap.new<Vec<u8>>()
+    let _ = blobs.insert(digest.clone(), move raw_bytes)
+
+    // 1. All 5 invalid requests from `tests/e2e/model_refinement.py` must be rejected with expected messages!
+    let bad_cases: [(str, str); 5] = [
+        ("{\"id\":\"crown\",\"digest\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"mode\":\"on\",\"settings\":{\"contourSupport\":true,\"pageKiB\":144}}", "digest changed"),
+        ("{\"id\":\"crown\",\"digest\":\"${digest}\",\"mode\":\"off\",\"settings\":{\"contourSupport\":true,\"pageKiB\":144}}", "require mode on"),
+        ("{\"id\":\"crown\",\"digest\":\"${digest}\",\"mode\":\"on\",\"settings\":{\"distribute\":true}}", "distribute"),
+        ("{\"id\":\"crown\",\"digest\":\"${digest}\",\"mode\":\"on\",\"settings\":{\"pageKiB\":4096}}", "pageKiB"),
+        ("{\"id\":\"crown\",\"digest\":\"${digest}\",\"mode\":\"on\",\"settings\":{\"nearSupportKiB\":33}}", "nearSupportKiB"),
+    ]
+    for ci in 0u64..5u64 {
+        let (req, want_reason) = bad_cases[ci]
+        match run_importers_with_store(mut records, blobs, "models.refinement", req) {
+            .Ok(_) => assert false
+            .Err(.Refused { message, .. }) => assert message.contains(want_reason)
+            .Err(_) => assert false
+        }
+    }
+
+    // 2. mode="on" with {contourSupport:true, pageKiB:144} updates only settings.clustered, keeps bytes immutable!
+    let (out1, ctx1) = match run_importers_with_store(
+        mut records,
+        blobs,
+        "models.refinement",
+        "{\"id\":\"crown\",\"digest\":\"${digest}\",\"mode\":\"on\",\"settings\":{\"contourSupport\":true,\"pageKiB\":144}}",
+    ) {
+        .Ok(r) => move r
+        .Err(_) => { assert false; return }
+    }
+    assert ctx1.kept.is_empty()
+    assert ctx1.changed.len() == 1u64
+    let v1 = std.json.Value.parse(out1)?
+    assert mo_json_str(v1, "sha256", "") == expected_sha
+    assert mo_json_bool(v1, "changed", false)
+    assert v1.get_view("previous") is .Some(.Null)
+    assert out1.contains("\"configured\":{\"contourSupport\":true,\"pageKiB\":144}")
+    assert out1.contains("\"appliesAt\":\"build\"")
+
+    // 3. Re-applying exact same policy yields changed:false while still emitting a record write for save_edit!
+    let (out_noop, ctx_noop) = match run_importers_with_store(
+        mut records,
+        blobs,
+        "models.refinement",
+        "{\"id\":\"crown\",\"digest\":\"${digest}\",\"mode\":\"on\",\"settings\":{\"contourSupport\":true,\"pageKiB\":144}}",
+    ) {
+        .Ok(r) => move r
+        .Err(_) => { assert false; return }
+    }
+    assert ctx_noop.changed.len() == 1u64
+    let v_noop = std.json.Value.parse(out_noop)?
+    assert !mo_json_bool(v_noop, "changed", true)
+
+    // 4. Add nearSupportKiB:20 -> previous is prior policy, configured has nearSupportKiB:20
+    let (out2, _) = match run_importers_with_store(
+        mut records,
+        blobs,
+        "models.refinement",
+        "{\"id\":\"crown\",\"digest\":\"${digest}\",\"mode\":\"on\",\"settings\":{\"contourSupport\":true,\"nearSupportKiB\":20,\"pageKiB\":144}}",
+    ) {
+        .Ok(r) => move r
+        .Err(_) => { assert false; return }
+    }
+    assert out2.contains("\"previous\":{\"contourSupport\":true,\"pageKiB\":144}")
+    assert out2.contains("\"configured\":{\"contourSupport\":true,\"nearSupportKiB\":20,\"pageKiB\":144}")
+
+    // 5. mode="off" -> previous is prior policy, configured is false, resolved is null
+    let (out3, _) = match run_importers_with_store(
+        mut records,
+        blobs,
+        "models.refinement",
+        "{\"id\":\"crown\",\"digest\":\"${digest}\",\"mode\":\"off\"}",
+    ) {
+        .Ok(r) => move r
+        .Err(_) => { assert false; return }
+    }
+    assert out3.contains("\"configured\":false")
+    assert out3.contains("\"resolved\":null")
+
+    // 6. mode="auto" -> previous is false, configured is null, record restored to original!
+    let (out4, _) = match run_importers_with_store(
+        mut records,
+        blobs,
+        "models.refinement",
+        "{\"id\":\"crown\",\"digest\":\"${digest}\",\"mode\":\"auto\"}",
+    ) {
+        .Ok(r) => move r
+        .Err(_) => { assert false; return }
+    }
+    assert out4.contains("\"previous\":false")
+    assert out4.contains("\"configured\":null")
+    assert records.get_view("assets/crown.asset.json") == .Some(orig_rec)
+}
+
+priv fn make_test_arm_vmd1(elbow_name: str, turn: f32) -> (Vec<u8>, str, art.ModelFile) {
+    let rig = world.Rig.none()
+    rig.nodes.push(world.RigNode {
+        name: "root"
+        parent: .None
+        rest: world.BoneTrs { translation: [0.0f32, 0.0f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], scale: [1.0f32, 1.0f32, 1.0f32] }
+        matrix: .None
+    })
+    rig.nodes.push(world.RigNode {
+        name: elbow_name.clone()
+        parent: .Some(0u64)
+        rest: world.BoneTrs { translation: [0.0f32, 1.0f32, 0.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], scale: [1.0f32, 1.0f32, 1.0f32] }
+        matrix: .None
+    })
+    let half = turn * 0.7853981633974483f32
+    let sx = std.f32.sin(half)
+    let cx = std.f32.cos(half)
+    let keys = Vec.new<world.RigKey>()
+    keys.push(world.RigKey { time: 0.0f32, value: [0.0f32, 0.0f32, 0.0f32, 1.0f32] })
+    keys.push(world.RigKey { time: 0.5f32, value: [sx, 0.0f32, 0.0f32, cx] })
+    let chs = Vec.new<world.RigChannel>()
+    chs.push(world.RigChannel { node: 1u64, path: .Rotation, curve: .Linear, first: 0u64, count: 2u64 })
+    rig.clips.push(world.RigClip { name: "bend", length: 0.5f32, channels: move chs })
+
+    let model = art.Model.none()
+    model.source = "arm"
+    model.rig = move rig
+    model.pieces.push(art.Piece {
+        first: 0u32
+        count: 3u32
+        min: [0.0f32, 0.0f32, 0.0f32]
+        max: [0.2f32, 1.0f32, 0.2f32]
+        node: .Some(0u64)
+    })
+    let stream = art.VisualStream.new()
+    stream.vertices.push(art.ModelVertex.new(pe_math.Vec3.new(0.0f32, 0.0f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(0.0f32, 0.0f32)))
+    stream.vertices.push(art.ModelVertex.new(pe_math.Vec3.new(0.2f32, 0.0f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(1.0f32, 0.0f32)))
+    stream.vertices.push(art.ModelVertex.new(pe_math.Vec3.new(0.1f32, 1.0f32, 0.2f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(0.5f32, 1.0f32)))
+    stream.indices.push(0u32)
+    stream.indices.push(1u32)
+    stream.indices.push(2u32)
+    stream.keys = move keys
+    let mf = art.ModelFile {
+        model: move model
+        stream: move stream
+        detail: art.VisualStream.new()
+        maps: Vec.new<Vec<u8>>()
+    }
+    let raw = mf.write()
+    let digest = pe_codec.digest(raw.view_of())
+    (move raw, digest, move mf)
+}
+
+test "models_compatibility_and_replace_rebind_hit_regions_parity" {
+    let (tube_raw, tube_dig, tube_mf) = make_test_arm_vmd1("elbow", -1.0f32)
+    let (old_raw, old_dig, _) = make_test_arm_vmd1("elbow", 1.0f32)
+    let (ren_raw, ren_dig, _) = make_test_arm_vmd1("forearm", 1.0f32)
+
+    let tube_rig_id = world.rig_identity(tube_mf.model.rig, tube_mf.stream.keys.view_of(), [], .None)
+    let .Ok(tube_pin) = world.encode_pose_binding_json(
+        tube_dig, tube_dig, .Some(tube_rig_id), tube_mf.model.rig, tube_mf.stream.keys.view_of(), [], .None,
+    ) else { assert false; return }
+
+    let records = pe_codec.SortedMap.new<str>()
+    let _ = records.insert(
+        "game.json",
+        "{\"schema\":1,\"id\":\"arm-rep\",\"name\":\"ArmRep\",\"scene\":\"main\",\"seed\":1,\"rules\":\"game\",\"play\":{\"sdk\":{\"version\":1},\"state\":{},\"controls\":{\"move\":false},\"physics\":{\"hitRegions\":[{\"actor\":\"arm\",\"layer\":4,\"surface\":\"enamel\",\"regions\":[{\"name\":\"tip\",\"bone\":\"elbow\",\"offset\":[0,0.75,0],\"shape\":{\"type\":\"sphere\",\"radius\":0.125}}]}]}}}",
+    )
+    let _ = records.insert(
+        "scenes/main.scene.json",
+        "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"camera\",\"components\":{\"Transform\":{\"translation\":[0,1,4]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}},{\"id\":\"arm\",\"name\":\"arm\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Driver\":{\"receive\":false},\"Visual\":{\"kind\":\"model\",\"asset\":\"tube\",\"clip\":\"bend\",\"gi\":false}}}]}",
+    )
+    let _ = records.insert(
+        "assets/tube.asset.json",
+        "{\"author\":\"Test\",\"bytes\":${tube_raw.len()},\"digest\":\"${tube_dig}\",\"distribute\":true,\"format\":\"model\",\"license\":\"Original\",\"settings\":{\"poseBinding\":${tube_pin},\"visual\":true},\"source\":\"assets/data/${tube_dig}.model\"}",
+    )
+    let _ = records.insert(
+        "assets/old.asset.json",
+        "{\"author\":\"Test\",\"bytes\":${old_raw.len()},\"digest\":\"${old_dig}\",\"distribute\":true,\"format\":\"model\",\"license\":\"Original\",\"settings\":{\"visual\":true},\"source\":\"assets/data/${old_dig}.model\"}",
+    )
+    let _ = records.insert(
+        "assets/renamed.asset.json",
+        "{\"author\":\"Test\",\"bytes\":${ren_raw.len()},\"digest\":\"${ren_dig}\",\"distribute\":true,\"format\":\"model\",\"license\":\"Original\",\"settings\":{\"visual\":true},\"source\":\"assets/data/${ren_dig}.model\"}",
+    )
+
+    let blobs = pe_codec.SortedMap.new<Vec<u8>>()
+    let _ = blobs.insert(tube_dig.clone(), move tube_raw)
+    let _ = blobs.insert(old_dig.clone(), move old_raw)
+    let _ = blobs.insert(ren_dig.clone(), move ren_raw)
+
+    // 1. Without `rebind: true`, donor has no poseBinding -> hitRegions.arm rejects with `rebind: true` hint!
+    let (compat_no_rebind, _) = match run_importers_with_store(
+        mut records, blobs, "models.compatibility", "{\"id\":\"tube\",\"replacement\":\"old\"}",
+    ) {
+        .Ok(r) => move r
+        .Err(_) => { assert false; return }
+    }
+    let c1 = std.json.Value.parse(compat_no_rebind)?
+    assert !mo_json_bool(c1, "compatible", true)
+    assert compat_no_rebind.contains("hitRegions.arm") && compat_no_rebind.contains("rebind: true")
+
+    // 2. `models.replace` without `rebind: true` refuses with `incompatible_replacement`!
+    match run_importers_with_store(
+        mut records, blobs, "models.replace", "{\"id\":\"tube\",\"replacement\":\"old\"}",
+    ) {
+        .Ok(_) => assert false
+        .Err(.Refused { code, .. }) => assert code == "incompatible_replacement"
+        .Err(_) => assert false
+    }
+
+    // 3. Donor with renamed bone (`forearm` instead of `elbow`) fails even with `rebind: true`!
+    match run_importers_with_store(
+        mut records, blobs, "models.replace", "{\"id\":\"tube\",\"replacement\":\"renamed\",\"rebind\":true}",
+    ) {
+        .Ok(_) => assert false
+        .Err(.Refused { code, details, .. }) => {
+            assert code == "incompatible_replacement"
+            assert details.contains("hitRegions.arm") && details.contains("tube has no bone elbow")
+        }
+        .Err(_) => assert false
+    }
+
+    // 4. Compatible donor with `rebind: true` passes `models.compatibility` and `models.replace`,
+    //    re-encodes `settings.poseBinding`, and reports `stale: false`, `lostNodes: []`!
+    let (compat_ok, _) = match run_importers_with_store(
+        mut records, blobs, "models.compatibility", "{\"id\":\"tube\",\"replacement\":\"old\",\"rebind\":true}",
+    ) {
+        .Ok(r) => move r
+        .Err(_) => { assert false; return }
+    }
+    let c2 = std.json.Value.parse(compat_ok)?
+    assert mo_json_bool(c2, "compatible", false)
+
+    let (rep_ok, ctx_ok) = match run_importers_with_store(
+        mut records, blobs, "models.replace", "{\"id\":\"tube\",\"replacement\":\"old\",\"rebind\":true}",
+    ) {
+        .Ok(r) => move r
+        .Err(_) => { assert false; return }
+    }
+    assert ctx_ok.changed.len() == 1u64
+    let rv = std.json.Value.parse(rep_ok)?
+    let .Some(bv) = rv.get_view("binding") else { assert false; return }
+    assert mo_json_bool(bv, "bound", false)
+    assert !mo_json_bool(bv, "stale", true)
+    assert std.json.encode<std.json.Value>(bv.get_view("lostNodes") ?? std.json.Value.Null) == "[]"
+    // Persisted `assets/tube.asset.json` now carries the new `poseBinding` for `old_dig`!
+    let .Some(saved_tube) = records.get_view("assets/tube.asset.json") else { assert false; return }
+    assert saved_tube.contains("\"poseBinding\"") && saved_tube.contains(old_dig)
 }

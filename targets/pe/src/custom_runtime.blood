@@ -1,0 +1,146 @@
+/// Ship the same project player that the stock targets build. Keep the
+/// entrypoints, native handles and portable UI in those targets. Replace the
+/// registry at the source boundary so the compiler never sees dormant plugin
+/// dependencies, including those of the stock integration-test demos.
+namespace pe
+
+/// Anchors are checked against the version of the source being packaged.
+/// Refuse a mismatched source tree before touching the output directory.
+priv fn runtime_span(text: str, from: str, until: str) -> Result<str, engine.EngineFault> {
+    let .Ok(a) = (try std.text.find(text, from)) else {
+        return .Err(refuse("player source is missing '${from}'"))
+    }
+    if until.is_empty() { return .Ok(text[a..text.len()].clone()) }
+    let .Ok(b) = (try std.text.find_from(text, until, a + from.len())) else {
+        return .Err(refuse("player source following '${from}' is missing '${until}'"))
+    }
+    .Ok(text[a..b].clone())
+}
+
+priv fn runtime_function(text: str, signature: str) -> Result<str, engine.EngineFault> {
+    let .Ok(a) = (try std.text.find(text, signature)) else {
+        return .Err(refuse("player source is missing '${signature}'"))
+    }
+    let .Some(b) = find_fn_body_end(text, a) else {
+        return .Err(refuse("incomplete player function '${signature}'"))
+    }
+    .Ok(text[a..b].clone())
+}
+
+priv fn runtime_web_exports(source: str, ocean: bool) -> Result<str, engine.EngineFault> {
+    let text = runtime_span(source, "namespace pe_player_web", "pub fn build_real_ocean_world(")?
+    if ocean { text.push(runtime_function(source,"pub fn build_real_ocean_world(")?); text.push("\n\n") }
+    text.push(runtime_span(source, "pub struct WebPlayerSession", "    pub sim: Option<std.Box<StockSimWorld>>")?)
+    text.push(runtime_span(source, "    pub scene_painter:", "@inline(never)\npriv fn open_stock_demo_sim(")?)
+    text.push("@inline(never)\npriv fn open_session_impl(width: u32, height: u32, _demo: bool) -> u64 {\n")
+    text.push(runtime_span(source, "    let fg_cfg = pe_render.FrameGraphConfig", "    if with_stock_demo {")?)
+    text.push(runtime_span(source, "    let sess = std.Box.new(WebPlayerSession {", "        sim: move sim_opt")?)
+    text.push(runtime_span(source, "        scene_painter: .None", "        tick: if with_stock_demo")?)
+    text.push("        tick: 0u32\n        time_seconds: 0.0f32\n")
+    text.push(runtime_span(source, "        last_scene_out:", "@inline(never)\npriv fn run_stock_render_frame(")?)
+    // The frame endpoint accepts the same handles as the production player.
+    // With no attached project there is no current frame to submit.
+    text.push(runtime_span(source, "@inline(never)\npriv fn step_frame_impl(", "    defer { std.hot.box_put<std.Box<WebPlayerSession>>")?)
+    text.push("    std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb)\n    0u32\n}\n\n")
+    text.push(runtime_span(source, "@export(\"pe_integ_art_slice\")", "@export(\"pe_integ_ocean_buoyancy\")")?)
+    if ocean { text.push(runtime_span(source, "@export(\"pe_integ_ocean_buoyancy\")", "@inline(never)\npriv fn echo_route_main(")?) }
+    text.push(runtime_span(source, "@inline(never)\npriv fn echo_route_main(", "@export(\"pe_integ_sim_15_plugins\")")?)
+    text.push(runtime_span(source, "@export(\"pe_gpu_cmd_stream_blake3\")", "")?)
+    .Ok(text.replace("test_plugin.run_verify_golden_math(", "run_verify_golden_math(")
+        .replace("test_plugin.run_codec_blake3_hex(", "run_codec_blake3_hex("))
+}
+
+fn PlayerFiles.add_runtime_sources(
+    mut p: PlayerFiles, root: str, web: bool,
+) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    let path = if web { "targets/player-web" } else { "targets/player-desktop" }
+    let stock = if web { "pe_player_web" } else { "pe_player_desktop" }
+    let ns = namespace_of(if web { WEB_PLAYER_PACKAGE } else { PLAYER_PACKAGE })
+    let registry = if web { "WebPluginSet" } else { "DesktopPluginSet" }
+    let src = read_folder_for_build("${root}/${path}/src", true)?
+    let names = src.keys_view()
+    let found_entry = false
+    for i in 0u64..names.len() {
+        let file = names[i]
+        if !file.ends_with(".blood") || file=="author_main.blood" || file=="web_plugins.blood"
+            || file=="desktop_plugins.blood" || file.starts_with("gpu_")
+            || file.starts_with("preview_worker_") { continue }
+        let .Some(bytes) = src.get_view(file) else { continue }
+        let body = std.text.from_utf8_lossy(bytes.view_of()).replace("\r\n","\n")
+        let dest = file.clone()
+        if web && file=="lib.blood" {
+            body = runtime_web_exports(body,p.in_world.contains("pe-ocean"))?
+            dest = "exports.blood"
+            found_entry = true
+        } else if web && file=="game_session.blood" {
+            let marker = "    jb.push_raw(\",\\\"activePlugins\\\":[\")"
+            if !body.contains(marker) { return .Err(refuse("player status is missing its plugin list")) }
+            body = body.replace(marker, "    custom_status(g, mut jb)\n${marker}")
+            // A pruned game must reject a missing project plugin instead of
+            // running a fallback simulation with different physics.
+            body = body.replace(".Err(_) => build_fallback_run_for_project(project, script_source, seed, seat)",
+                ".Err(issues) => .Err(if issues.is_empty() { \"game start failed\" } else { issues[0u64].message.clone() })")
+        } else if !web && file=="main.blood" {
+            let event = runtime_function(body, "priv fn zero_sdl_event(")?
+            body = "namespace ${stock}\n\n${event}\n"
+            dest = "events.blood"
+            found_entry = true
+        } else if !web && file=="desktop_effects.blood" {
+            // Linked's numbered slots and in_world both follow package name order.
+            // A player without fluids keeps only the ordinary drawing branches.
+            if p.in_world.contains("pe-fluids") {
+                for j in 0u64..p.in_world.len() {
+                    if p.in_world[j] == "pe-fluids" {
+                        body = body.replace("plugins.slots[0u64].fluids", "plugins.slots[0u64].p${j}")
+                        break
+                    }
+                }
+            } else {
+                body = runtime_span(body, "namespace pe_player_desktop", "fn desktop_visible_fluids(")?
+                body = body.replace(runtime_span(body, "    fluids: pe_fluids.", "\n")?, "")
+                for _ in 0u64..2u64 {
+                    let branch = "    if plugins is .Some(set) && desktop_visible_fluids"
+                    if !body.contains(branch) { break }
+                    body = body.replace(runtime_span(body, branch, "    e.restart = true\n")?, "")
+                }
+            }
+        } else if !web && file=="preview_worker.blood" {
+            body = runtime_span(body, "namespace pe_player_desktop","pub struct ArtSliceReport")?
+            body = body.replace("pub struct DesktopCli {", "pub struct DesktopCli {\n    pub custom_seed: Option<u32> = .None")
+            dest = "options.blood"
+        } else if !web && file=="play_project.blood" {
+            let marker = "    let project_copy = read.project.clone_project()"
+            if !body.contains(marker) { return .Err(refuse("no project seed selection point in player")) }
+            body = body.replace(marker, "    if cli.custom_seed is .Some(seed) { read.project.game.seed = seed }\n${marker}")
+        } else if file=="stock_runtime.blood" {
+            if web {
+                let ui = runtime_span(body,"namespace pe_player_web","pub struct StockSimWorld")?
+                ui.push(runtime_function(body,"pub fn digest_cmd_stream_words(")?)
+                ui.push("\n")
+                body = move ui
+            } else {
+                body = runtime_span(body, "namespace pe_player_desktop","pub struct InterfaceSliceReport")?
+            }
+            dest = "interface_assets.blood"
+        }
+        if !body.contains("namespace ${stock}") {
+            return .Err(refuse("unexpected package in ${path}/src/${file}"))
+        }
+        p.put("program/src/${dest}", body.replace(stock, ns).replace("pe_stock.DesktopPluginSet","Linked").replace(registry, "Linked"))
+    }
+    if !found_entry { return .Err(refuse("missing runtime entrypoint in ${path}/src")) }
+    if web {
+        // Reuse just the two pure helpers used by Player.verifyMath and
+        // Player.blake3 without depending on any synthetic test plugins.
+        let helpers = std.sys.Fs.read_text("${root}/packages/test-plugin/src/wasm_entry.blood") catch {
+            _ => return .Err(refuse("missing freestanding math and codec exports"))
+        }
+        let support = "namespace ${ns}\n\n"
+        support.push(runtime_function(helpers,"pub fn run_verify_golden_math(")?)
+        support.push("\n\n")
+        support.push(runtime_function(helpers,"pub fn run_codec_blake3_hex(")?)
+        support.push("\n")
+        p.put("program/src/checks.blood",support)
+    }
+    .Ok(())
+}

@@ -1,0 +1,88 @@
+/// A worker owns its scripts and all plugin handles it opens. The immutable
+/// program image stays loaded while any worker is using it. State references
+/// and the plugin boxes are created and released on the same worker.
+namespace engine
+
+priv fn worker_edition(
+    source: world.ScriptRun<pe_script.GameLibrary>, project: world.Project, seed: u32,
+) -> Result<EngineCompiledSession, str> {
+    let initial = project.initial_state_json()?
+    let script_run = source.on_worker(seed)?
+    if project.game.play is .Some(_) && script_run.apply_initial_world_state(initial) is .Some(why) {
+        script_run.close()
+        return .Err(why)
+    }
+    let save = match script_run.save() {
+        .Ok(text) => move text
+        .Err(why) => { script_run.close(); return .Err(why) }
+    }
+    let seen = world.ScriptSeen.of(script_run.plan)
+    .Ok(EngineCompiledSession {
+        script_run: move script_run, seen: move seen, initial_save: save.clone(), last_save: move save, seed
+    })
+}
+
+priv fn EngineCompiledSession.worker_edition(
+    s: EngineCompiledSession, index: u64, project: world.Project, seed: u32,
+) -> Result<EngineCompiledSession, str> {
+    if s.active_index == index { return worker_edition(s.script_run, project, seed) }
+    for i in 0u64..s.editions.len() {
+        let ed = s.editions[i]
+        if ed.index == index { return worker_edition(ed.script_run, project, seed) }
+    }
+    .Err("missing compiled program for epoch ${index}")
+}
+
+fn EngineCompiledSession.worker_session(
+    s: EngineCompiledSession, run: world.Run<world.StillModule, world.NoPlugins>, seed: u32,
+) -> Result<EngineCompiledSession, str> {
+    let .Some(project) = run.template else { return .Err("missing game template") }
+    if run.program_epochs.is_empty() { return s.worker_edition(0u64, project, seed) }
+    let out = s.worker_edition(0u64, run.program_epochs[0u64].previous, seed)?
+    for i in 0u64..run.program_epochs.len() {
+        match s.worker_edition(i + 1u64, run.program_epochs[i].next, seed) {
+            .Ok(next) => out.replace_program(move next)
+            .Err(why) => { out.close(); return .Err(move why) }
+        }
+    }
+    if out.select_program(0u64) is .Err(why) { out.close(); return .Err(why) }
+    .Ok(move out)
+}
+
+fn worker_programs(
+    source: [EngineCompiledSession], run: world.Run<world.StillModule, world.NoPlugins>, seed: u32,
+) -> Result<Vec<EngineCompiledSession>, EngineFault> {
+    let out = Vec.new<EngineCompiledSession>()
+    if source.len() > 0u64 {
+        match source[0u64].worker_session(run, seed) {
+            .Ok(session) => out.push(move session)
+            .Err(why) => return .Err(EngineFault.new("sim_error", why))
+        }
+    } else if run.template is .Some(proj) && project_uses_compiled_pe_frame(proj) {
+        return .Err(EngineFault.new("sim_error", "compiled guest is not loaded"))
+    }
+    .Ok(move out)
+}
+
+/// Test a typed intervention with a separate VM state so malformed world or
+/// member edits fail before the editor publishes the new timeline.
+fn EngineCompiledSession.check_intervention(
+    mut s: EngineCompiledSession, run: world.Run<world.StillModule, world.NoPlugins>,
+) -> Result<(), str> {
+    s.select_program(run.applied_programs)?
+    let save = ""
+    for answer in run.state.play.plugin_answers {
+        if answer.owner == "__pe_world_plugin__" && answer.key == "compiled_save" {
+            let .Ok(.Str { value }) = try std.json.Value.parse(answer.value_json) else { return .Err("invalid guest checkpoint") }
+            save = move value
+            break
+        }
+    }
+    if save.is_empty() { save = run.guest_opening(s.initial_save)? }
+    if save.is_empty() { return .Ok(()) }
+    let trial = s.script_run.fork_run()
+    let rejection = trial.restore(save)
+    trial.drop_fork()
+    if rejection is .Some(why) { return .Err(why) }
+    .Ok(())
+}

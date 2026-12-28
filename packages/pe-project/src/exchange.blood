@@ -1,0 +1,42 @@
+/// The project owns an exchange file. The editor and the desktop player can
+/// share its derived VMD1 without changing the revision or shipping an importer
+/// in a built game. The index binds the model bytes to the source and options.
+namespace pe_project
+
+fn exchange_key(digest: str, format: str, settings: str) -> str {
+    let opts = pe_codec.canonicalize_json(settings) catch { _ => settings.clone() }
+    pe_codec.digest("exchange-v1:${format}:${digest}:${opts}")
+}
+
+fn exchange_pin(key: str, bytes: [u8]) -> str {
+    pe_codec.digest("${key}:${pe_codec.digest(bytes)}")
+}
+
+/// Call after verifying the original file against its asset record.
+pub fn cached_model(root: str, digest: str, format: str, settings: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let key = exchange_key(digest, format, settings)
+    let base = "${root}/.engine/models/${key}"
+    let pin = std.sys.Fs.read_text("${base}.pin") catch { _ => return .None }
+    if pin.len() != 64u64 { return .None }
+    let path = "${base}.model"
+    let stat = std.sys.Fs.stat(path) catch { _ => return .None }
+    if stat.len < 20u64 || stat.len > 1024u64 * 1024u64 * 1024u64 { return .None }
+    let bytes = std.sys.Fs.read(path) catch { _ => return .None }
+    if bytes.len() != stat.len || exchange_pin(key, bytes.view_of()) != pin { return .None }
+    .Some(move bytes)
+}
+
+/// Only the editor publishes cache entries. A failed or interrupted write is a
+/// cache miss on the next access. Source storage is independent of this cache.
+pub fn cache_model(
+    root: str, digest: str, format: str, settings: str, bytes: [u8],
+) -> bool needs { std.sys.Fs } {
+    let key = exchange_key(digest, format, settings)
+    let dir = "${root}/.engine/models"
+    let base = "${dir}/${key}"
+    let pin = exchange_pin(key, bytes)
+    let p: [u8] = pin
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() { return false }
+    if (try std.sys.Fs.write_durable("${base}.model", bytes, .Stable)).is_err() { return false }
+    (try std.sys.Fs.write_durable("${base}.pin", p, .Stable)).is_ok()
+}

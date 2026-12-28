@@ -1,42 +1,84 @@
 // Pure-Venom `saves` example (`kits/saves/example.venom`, `caps: []`, `@deterministic`).
-// A purse that accumulates `coins += tick` every tick with UI-driven save slot write/load/export.
+// A purse that fills every tick, with save slots driven by UI events via `saves.slots`.
 
-@deterministic
-pub fn step(state: str, input: str) -> Result<str, str> {
-    let cs = std.json.Cursor.new(state)
-    let ci = std.json.Cursor.new(input)
+@derive(std.Json)
+pub struct State {
+    pub coins: u64 = 0u64
+    pub last: str = ""
+    pub saves: saves_slots.Store = saves_slots.initial_default()
+}
 
-    let coins = cs.u64_or("coins", 0u64) catch { _ => 0u64 }
-    let saved_coins = cs.u64_or("savedCoins", 0u64) catch { _ => 0u64 }
-    let last = cs.str_or("last", "") catch { _ => "" }
-    let tick = ci.u64_or("tick", 1u64) catch { _ => 1u64 }
-    let ev_type = ci.str_or("type", "") catch { _ => "" }
-    let ev_kind = ci.str_or("kind", "") catch { _ => "" }
+@derive(std.Json)
+struct PurseData {
+    coins: u64 = 0u64
+}
 
-    coins += tick
-    let has_doc = false
-    if ev_type == "saves" {
-        if ev_kind == "write" {
-            saved_coins = coins
-            last = "ok"
-        } else if ev_kind == "load" {
-            coins = saved_coins
-            last = "ok"
-        } else if ev_kind == "exportSlot" {
-            has_doc = true
-            last = "ok"
-        } else {
-            last = "command"
+@derive(std.Json)
+struct UiEvent {
+    r#type: str = ""
+    kind: str = ""
+    slot: str = ""
+    label: Option<str> = .None
+    document: Option<saves_slots.Document> = .None
+    r#as: Option<str> = .None
+    overwrite: bool = false
+}
+
+@derive(std.Json)
+struct UiOut {
+    coins: u64
+    last: str
+    saves: saves_slots.StoreView
+    document: Option<saves_slots.Document>
+}
+
+pub fn start() -> State {
+    State { coins: 0u64, last: "", saves: saves_slots.initial_default() }
+}
+
+pub fn step(mut s: State, mut f: pe.Frame) {
+    s.coins += f.tick.to_u64()
+    let document: Option<saves_slots.Document> = .None
+    let contract = std.Map.new<str, saves_slots.SectionContract>()
+    let _ = contract.insert("purse", saves_slots.SectionContract { version: .Some(1u64) })
+
+    for e in f.ui_events<UiEvent>() {
+        if e.r#type != "saves" { continue }
+        let sections = std.Map.new<str, saves_slots.Section>()
+        let purse_val = std.json.Value.parse(std.json.encode(PurseData { coins: s.coins })) catch { _ => std.json.Value.Null }
+        let _ = sections.insert("purse", saves_slots.Section { version: 1u64, data: move purse_val })
+        let cmd = saves_slots.Command {
+            kind: e.kind.clone()
+            slot: e.slot.clone()
+            label: e.label.clone()
+            document: e.document.clone()
+            r#as: e.r#as.clone()
+            overwrite: e.overwrite
+        }
+        let ctx = saves_slots.CommandContext {
+            tick: f.tick.to_u64()
+            sections: move sections
+            contract: .Some(contract.clone())
+        }
+        let reply = saves_slots.command(mut s.saves, cmd, ctx)
+        saves_slots.publish(mut f, reply.events)
+        s.last = if reply.ok { "ok" } else { reply.reason.clone() }
+        if reply.ok && e.kind == "load" {
+            if (try reply.sections.get("purse")).ok() is .Some(sec) {
+                if (try std.json.decode<PurseData>(std.json.encode(sec.data))).ok() is .Some(pd) {
+                    s.coins = pd.coins
+                }
+            }
+        }
+        if reply.ok && e.kind == "exportSlot" {
+            document = reply.document
         }
     }
 
-    let out = std.bytes.Bytes.with_capacity(512u64)
-    out.push_str("{\"state\":{\"coins\":${coins},\"savedCoins\":${saved_coins},\"last\":\"${last}\"},\"contract\":{\"purse\":{\"version\":1}},\"ui\":{\"coins\":${coins},\"document\":")
-    if has_doc {
-        out.push_str("{\"format\":1,\"sections\":{\"purse\":{\"version\":1,\"data\":{\"coins\":${coins}}}}}")
-    } else {
-        out.push_str("null")
-    }
-    out.push_str("}}")
-    .Ok(out.into_str_lossy())
+    f.ui(UiOut {
+        coins: s.coins
+        last: s.last.clone()
+        saves: saves_slots.view(s.saves)
+        document
+    })
 }

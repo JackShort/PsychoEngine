@@ -1,9 +1,10 @@
 /// M-NET-1..6, P-NET-1..6, and P-PARSE-2 (`pe_verify`):
 ///
-/// Ports `verify/tests/mbt_network.rs`, `tear/src/network_room.rs`, `tear/tests/pbt_network.rs`,
-/// and `verify/tests/pbt_parsers.rs` (P-PARSE-2) directly against REAL pure-Blood `pe_network`
-/// (`Room`, `SimWorld`, `RelayRouter`, `WsFrameParser`, `BinaryEntityDelta`, `SpatialGrid`,
-/// `pack_quat_smallest_three`/`unpack_quat_smallest_three`, `project_seats_simpool`)!
+/// 1:1 port of `verify/tests/mbt_network.rs`, `tear/src/network_room.rs`, `tear/tests/pbt_network.rs`,
+/// and `verify/tests/pbt_parsers.rs` (P-PARSE-2) directly against REAL pure-Venom `pe_network`
+/// (`Room`, `SimWorld`, `RelayRouter`, `WsFrameParser`, `ws_write_frame`, `security_headers`,
+/// `policy_headers`, `BinaryEntityDelta`, `SpatialGrid`, `pack_quat_smallest_three` /
+/// `unpack_quat_smallest_three`, `encode_compact_seat_input` / `decode_compact_seat_input`)!
 namespace pe_verify
 
 /// Parameters for `P-NET-1` quantized binary delta round-trip check.
@@ -162,6 +163,43 @@ pub fn net_delta_roundtrip_check(
         && pe_network.ComponentMap.equals(mirror.components, cur_ent.components)
 }
 
+/// P-PARSE-2 helper: feeds arbitrary byte chunks across randomized chunk splits,
+/// `max_payload in {0, 16, 1024}`, and `require_masked in {true, false}` into real
+/// `pe_network.WsFrameParser`, plus verifies RSV-bit and oversized frames are rejected fail-closed!
+pub fn verify_ws_parser_fuzz_and_rsv_rejection(
+    bytes: [u8],
+    splits: [u64],
+    require_masked: bool,
+    max_payload: u64,
+) -> bool {
+    let parser = pe_network.WsFrameParser.new(max_payload, require_masked)
+    let off: u64 = 0u64
+    for si in 0u64..splits.len() {
+        if off >= bytes.len() { break }
+        let step = if splits[si] == 0u64 { 1u64 } else { splits[si] }
+        let end = if off + step < bytes.len() { off + step } else { bytes.len() }
+        parser.push(bytes[off..end])
+        let _ = try parser.next_frame()
+        off = end
+    }
+    if off < bytes.len() {
+        parser.push(bytes[off..bytes.len()])
+        let _ = try parser.next_frame()
+    }
+    // Explicit RSV1/RSV2/RSV3 bit frame must be rejected cleanly!
+    let rsv_parser = pe_network.WsFrameParser.new(1024u64, false)
+    let rsv_frame: [u8; 2] = [0xC1u8, 0x00u8] // FIN=1, RSV1=1, opcode=Text, len=0
+    rsv_parser.push(rsv_frame)
+    if (try rsv_parser.next_frame()).is_ok() { return false }
+
+    // Explicit oversized payload frame must be rejected cleanly!
+    let tiny_parser = pe_network.WsFrameParser.new(4u64, false)
+    let big_wire = pe_network.ws_write_frame(.Binary, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8], false, [0u8; 4])
+    tiny_parser.push(big_wire.view_of())
+    if (try tiny_parser.next_frame()).is_ok() { return false }
+    true
+}
+
 /// P-NET-5 helper: computes exact sorted indices from BOTH `pe_network.SpatialGrid.query_radius`
 /// and brute-force Euclidean scan so `verify.compare` proves exact set parity!
 pub fn net_spatial_grid_query_sorted(positions: [[f32; 3]], cell_size: f32, center: [f32; 3], radius: f32) -> Vec<u32> {
@@ -173,7 +211,6 @@ pub fn net_spatial_grid_query_sorted(positions: [[f32; 3]], cell_size: f32, cent
     slab.capture(1u32, srcs.view_of())
     let grid = pe_network.SpatialGrid.build(slab, cell_size)
     let got = grid.query_radius(slab, center, radius)
-    // Insertion sort to canonical sorted order
     let i: u64 = 1u64
     while i < got.len() {
         let key = got[i]
@@ -217,10 +254,29 @@ pub fn net_bruteforce_query_sorted(positions: [[f32; 3]], center: [f32; 3], radi
     out
 }
 
+priv fn has_http_header(hdrs: [pe_network.HttpHeader], name: str, value: str) -> bool {
+    for i in 0u64..hdrs.len() {
+        if hdrs[i].name == name && hdrs[i].value == value { return true }
+    }
+    false
+}
+
+/// Verifies `M-NET-6` CORS header policy invariants on real `pe_network.security_headers`.
+pub fn verify_relay_cors_policy_headers() -> bool {
+    let allowed = pe_network.security_headers(.Some("https://allowed.example"))
+    let denied = pe_network.security_headers(.None)
+    let ok_allow = has_http_header(allowed.view_of(), "Access-Control-Allow-Origin", "https://allowed.example")
+        && has_http_header(allowed.view_of(), "Vary", "Origin")
+    let ok_deny = !has_http_header(denied.view_of(), "Access-Control-Allow-Origin", "https://allowed.example")
+        && has_http_header(denied.view_of(), "Cross-Origin-Resource-Policy", "same-origin")
+    ok_allow && ok_deny
+}
+
 /// Executes a real `pe_network.Room` + `RelayRouter` stateful trace covering `M-NET-1..6`:
-/// exclusive seat ownership, disconnect/reconnect monotonic generation fencing, link impairment
-/// (latency, jitter, packet loss), rollback/resimulation convergence after `settle = true`,
-/// and `RelayRouter` max_rooms / auth token enforcement.
+/// exclusive seat ownership, disconnect/reconnect monotonic generation fencing, dynamic `SetLink`
+/// impairment (latency, jitter, packet loss), per-step reference-model parity on seat owners &
+/// generations, rollback/resimulation convergence after `settle = true`, `RelayRouter` max_rooms /
+/// auth token / attach / forward enforcement, and CORS security headers!
 pub fn run_real_network_room_trace(seed: u32, ops_mask: [u8]) -> bool {
     let seats = Vec.with_capacity<pe_network.SeatConfig>(2u64)
     let s0 = pe_network.SeatConfig.default()
@@ -243,7 +299,7 @@ pub fn run_real_network_room_trace(seed: u32, ops_mask: [u8]) -> bool {
     let peer_gen: [u32; 3] = [0u32, 0u32, 0u32]
 
     let relay = pe_network.RelayRouter.new(.Some("secret"), 2u64)
-    let open_rooms: u64 = 0u64
+    let open_rooms = Vec.new<str>()
 
     for step_i in 0u64..ops_mask.len() {
         let op = ops_mask[step_i]
@@ -261,7 +317,6 @@ pub fn run_real_network_room_trace(seed: u32, ops_mask: [u8]) -> bool {
             if joined[cidx] {
                 if res.is_ok() { return false }
             } else {
-                // Check if seat already owned by another peer
                 let occ = room.seat_occupied(seat)
                 match res {
                     .Ok(gen) => {
@@ -302,18 +357,30 @@ pub fn run_real_network_room_trace(seed: u32, ops_mask: [u8]) -> bool {
             } else {
                 if res.is_ok() { return false }
             }
-        } else if kind == 3u8 || kind == 4u8 {
-            // Submit seat input
+        } else if kind == 3u8 {
+            // Submit seat input (and verify disconnected client is fenced!)
+            let axes = pe_codec.SortedMap.new<i16>()
+            let ax_name = if peer_seat[cidx] == 0u64 { "p0" } else { "p1" }
+            let val: i16 = if (op & 1u8) == 0u8 { 500i16 } else { -500i16 }
+            let _ = axes.insert(ax_name, val)
+            let req_tick = room.tick() + 1u32
+            let sub_res = try room.submit_input(cid, req_tick, 0u32, move axes, .None)
+            if !joined[cidx] || disconnected[cidx] {
+                if sub_res.is_ok() { return false }
+            }
+        } else if kind == 4u8 {
+            // Dynamic SetLink impairment mutation mid-session (`NetOp::SetLink`)
             if joined[cidx] && !disconnected[cidx] {
-                let axes = pe_codec.SortedMap.new<i16>()
-                let ax_name = if peer_seat[cidx] == 0u64 { "p0" } else { "p1" }
-                let val: i16 = if (op & 1u8) == 0u8 { 500i16 } else { -500i16 }
-                let _ = axes.insert(ax_name, val)
-                let req_tick = room.tick() + 1u32
-                let sub_res = try room.submit_input(cid, req_tick, 0u32, move axes, .None)
-                match sub_res {
-                    .Ok(_) => {}
-                    .Err(_) => {}
+                if room.find_peer(cid) is .Some(pidx) {
+                    let imp = pe_network.Impairment.default()
+                    imp.latency = ((op >> 5u8) & 3u8).to_u32()
+                    imp.jitter = (op & 1u8).to_u32()
+                    imp.loss = (((op >> 1u8) & 3u8).to_f64()) * 0.08
+                    imp.retry = 3u32
+                    if (try imp.validate()).is_ok() {
+                        room.peers[pidx].link.upstream.link = imp
+                        room.peers[pidx].link.downstream.link = imp
+                    }
                 }
             }
         } else if kind == 5u8 {
@@ -321,33 +388,95 @@ pub fn run_real_network_room_trace(seed: u32, ops_mask: [u8]) -> bool {
             let dt = 1u32 + (op & 1u8).to_u32()
             if (try room.advance(dt, false)).is_err() { return false }
         } else if kind == 6u8 {
-            // Relay room open / bad token / cap enforcement (M-NET-4..6)
+            // Relay room open / bad token / cap enforcement + peer attach & frame forward (M-NET-4..5)
             let bad_tok = (op & 1u8) == 1u8
             let tok: Option<str> = if bad_tok { .Some("wrong") } else { .Some("secret") }
             let rid = "r${step_i}"
             let res = try relay.open_room(rid, 9999u64, false, false, tok)
             if bad_tok {
                 if res.is_ok() { return false }
-            } else if open_rooms >= 2u64 {
+            } else if open_rooms.len() >= 2u64 {
                 if res.is_ok() { return false }
             } else {
                 if res.is_err() { return false }
-                open_rooms += 1u64
+                open_rooms.push(rid.clone())
+                let .Ok(pid) = (try relay.attach_peer(rid, 10u64)) else { return false }
+                let msg: [u8; 4] = [0xB1u8, 1u8, 0u8, 0u8]
+                if (try relay.forward_peer_to_host(rid, pid, true, msg)).is_err() { return false }
+                if (try relay.forward_host_to_peer(rid, pid, true, msg)).is_err() { return false }
             }
+            if relay.rooms.len() > 2u64 || relay.rooms.len() != open_rooms.len() { return false }
         } else {
-            // Relay token verification sanity
+            // Relay token + CORS header policy sanity (`M-NET-6`)
             if !relay.verify_token(.Some("secret")) { return false }
             if relay.verify_token(.Some("bad")) { return false }
+            if !verify_relay_cors_policy_headers() { return false }
         }
 
-        // M-NET-1: active peers never exceed 2-seat room capacity
+        // Universal per-step invariants (`M-NET-1`, `M-NET-2`):
         if room.active_replica_count() > 2u64 { return false }
+        for ci in 0u64..3u64 {
+            if joined[ci] {
+                let .Some(pidx) = room.find_peer(clients[ci]) else { return false }
+                if room.peers[pidx].seat != peer_seat[ci] { return false }
+                if room.peers[pidx].generation != peer_gen[ci] { return false }
+                if (room.peers[pidx].disconnected_until is .Some(_)) != disconnected[ci] { return false }
+            }
+        }
+        // Distinct joined clients never own the same seat
+        for i in 0u64..3u64 {
+            for j in (i + 1u64)..3u64 {
+                if joined[i] && joined[j] && peer_seat[i] == peer_seat[j] { return false }
+            }
+        }
     }
 
     // M-NET-3: settle & assert every connected peer converged to authoritative server digest!
     if (try room.advance(1u32, true)).is_err() { return false }
     if room.active_replica_count() > 0u64 && !room.is_converged() { return false }
     true
+}
+
+/// Deterministic reconnect, seat contention, impairment, and fencing regression trace
+/// matching `verify/tests/mbt_network.rs::m_net_deterministic_reconnect_and_fencing_trace`!
+pub fn verify_deterministic_network_reconnect_trace() -> bool {
+    let seats = Vec.with_capacity<pe_network.SeatConfig>(2u64)
+    let s0 = pe_network.SeatConfig.default(); s0.axes.push("p0"); seats.push(move s0)
+    let s1 = pe_network.SeatConfig.default(); s1.axes.push("p1"); seats.push(move s1)
+    let cfg = pe_network.RoomConfig.default_with_seats(move seats, 7u32)
+    let w = pe_network.SimWorld.new(7u32, 2000u32)
+    w.add_entity(pe_network.SimEntity.new("p0", [0.0f32, 0.0f32, 0.0f32], .Some(0u64)))
+    w.add_entity(pe_network.SimEntity.new("p1", [2.0f32, 0.0f32, 0.0f32], .Some(1u64)))
+    let room = pe_network.Room.new(move cfg, pe_network.NetworkRules.new(), move w)
+
+    // c0 joins seat 0 (gen 1); c1 tries seat 0 -> seat_occupied; c1 joins seat 1 (gen 1)
+    let .Ok(1u32) = (try room.join("c0", 0u64, pe_network.Impairment.default(), pe_network.Interest.default())) else { return false }
+    if (try room.join("c1", 0u64, pe_network.Impairment.default(), pe_network.Interest.default())).is_ok() { return false }
+    let .Ok(1u32) = (try room.join("c1", 1u64, pe_network.Impairment.default(), pe_network.Interest.default())) else { return false }
+
+    // Set impaired link on c0 (latency 2, jitter 1, loss 20%, retry 3)
+    let .Some(i0) = room.find_peer("c0") else { return false }
+    let imp = pe_network.Impairment.default()
+    imp.latency = 2u32; imp.jitter = 1u32; imp.loss = 0.2; imp.retry = 3u32
+    room.peers[i0].link.upstream.link = imp
+    room.peers[i0].link.downstream.link = imp
+
+    let ax1 = pe_codec.SortedMap.new<i16>(); let _ = ax1.insert("p0", 1000i16)
+    if (try room.submit_input("c0", room.tick() + 1u32, 0u32, move ax1, .None)).is_err() { return false }
+    if (try room.advance(2u32, false)).is_err() { return false }
+
+    // Disconnect c0 -> input rejected while disconnected -> reconnect increments gen to 2!
+    if (try room.disconnect("c0")).is_err() { return false }
+    let ax_disc = pe_codec.SortedMap.new<i16>(); let _ = ax_disc.insert("p0", -500i16)
+    if (try room.submit_input("c0", room.tick() + 1u32, 0u32, move ax_disc, .None)).is_ok() { return false }
+    let .Ok(2u32) = (try room.reconnect("c0", pe_network.Impairment.default())) else { return false }
+
+    // Submit valid gen-2 input, advance 4 ticks, settle, and assert exact convergence!
+    let ax2 = pe_codec.SortedMap.new<i16>(); let _ = ax2.insert("p0", -1000i16)
+    if (try room.submit_input("c0", room.tick() + 1u32, 0u32, move ax2, .None)).is_err() { return false }
+    if (try room.advance(4u32, false)).is_err() { return false }
+    if (try room.advance(1u32, true)).is_err() { return false }
+    room.is_converged()
 }
 
 // ============================================================================

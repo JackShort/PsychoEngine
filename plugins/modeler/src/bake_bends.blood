@@ -1,0 +1,53 @@
+/// Area-weighted normals at coincident vertices remove seams from the
+/// curvature estimate. Each closed edge contributes in proportion to its
+/// length. A boundary has no second face and contributes no curvature.
+namespace pe_modeler
+
+priv fn bake_bends(set:MeshSet)->Vec<[f32;3]> {
+    let points=Vec.with_capacity<DVec3>(set.vertex_count())
+    for p in set.pieces {for v in p.positions {points.push(v)}}
+    let same=mesh_point_ids(points)
+    let normals=Vec.filled<Vec3>(points.len(),Vec3.ZERO)
+    let triangles=Vec.with_capacity<[u32;3]>(set.triangle_count())
+    let base=0u64
+    for p in set.pieces {
+        for tri in p.triangles {
+            let a=p.positions[tri[0].to_u64()]
+            let b=p.positions[tri[1].to_u64()]
+            let c=p.positions[tri[2].to_u64()]
+            let cross=kernel.single.of(DVec3.cross(b-a,c-a))
+            let indices=[0u32;3]
+            for k in 0..3 {
+                let j=same[base+tri[k].to_u64()]
+                indices[k]=j
+                normals[j.to_u64()]+=cross
+            }
+            triangles.push(indices)
+        }
+        base+=p.positions.len()
+    }
+    for k in 0..normals.len() {normals[k]=kernel.single.normalize_or(normals[k],Vec3.ZERO)}
+    let edges=kernel.solid_edges(triangles)
+    let sums=Vec.filled<Vec2>(points.len(),Vec2.ZERO)
+    let i=0u64
+    while i<edges.len() {
+        let edge=edges[i]
+        let j=i+1
+        while j<edges.len() && edges[j].lo==edge.lo && edges[j].hi==edge.hi {j+=1}
+        if j-i==2 {
+            let a=edge.lo.to_u64()
+            let b=edge.hi.to_u64()
+            let side=kernel.single.of(points[b]-points[a])
+            let length=kernel.single.max(side.length(),1.0e-12f32)
+            let k=Vec3.dot(normals[b]-normals[a],side)/(length*length)
+            let item=Vec2.new(k*length,length)
+            sums[a]+=item
+            sums[b]+=item
+        }
+        i=j
+    }
+    let curvature=[s.x/kernel.single.max(s.y,1.0e-12f32) for s in sums]
+    let result=Vec.with_capacity<[f32;3]>(triangles.len())
+    for t in triangles {result.push([curvature[t[0].to_u64()],curvature[t[1].to_u64()],curvature[t[2].to_u64()]])}
+    result
+}

@@ -1,141 +1,208 @@
-// Pure-Venom kinematic walk & camera boom library (`examples/programs/lib/walk.venom`, `caps: []`).
-// Drives a kinematic capsule centered at torso height (`up = 0.86`, `eye = 1.62`) with
-// exponential acceleration response, footstep phase, and optional 3rd-person sphere-sweep boom.
+// Pure-Venom kinematic walk & camera boom library (`examples/programs/lib/walk.venom`, `caps: []`, `@deterministic`).
+// Kinematic capsule motion, exponential velocity response, shortest-arc facing wrap,
+// shortest-arc facing wrap, footstep phase crossing, sway bob, and 3rd-person sphere-sweep boom or cameraArm.
 
-@derive(Copy, Eq, Show)
+@derive(std.Json)
+pub struct WalkMotion {
+    pub yaw: f32 = 0.0f32
+    pub pitch: f32 = 0.0f32
+    pub vx: f32 = 0.0f32
+    pub vy: f32 = 0.0f32
+    pub vz: f32 = 0.0f32
+    pub heading: Option<f32> = .None
+    pub facing: Option<f32> = .None
+    pub last: Option<[f32; 2]> = .None
+    pub phase: f32 = 0.0f32
+    pub arm: Option<f32> = .None
+}
+
+@derive(std.Json)
 pub struct WalkOptions {
-    pub height: f32
-    pub eye_height: f32
-    pub look_speed: f32
-    pub speed: f32
-    pub response: f32
-    pub step_height: f32
-    pub stride: f32
-    pub sway: f32
-    pub fov: f32
-    pub distance: f32
-    pub shoulder: f32
-    pub pivot: f32
-    pub lift: f32
-    pub jump: f32
-    pub locked: bool
-    pub face_motion: bool
+    pub height: f32 = 0.86f32
+    pub eye_height: f32 = 1.62f32
+    pub look_speed: f32 = 2.25f32
+    pub speed: f32 = 3.9f32
+    pub response: f32 = 19.0f32
+    pub step_height: f32 = 0.23f32
+    pub stride: f32 = 1.65f32
+    pub sway: f32 = 0.014f32
+    pub fov: f32 = 68.0f32
+    pub distance: f32 = 0.0f32
+    pub shoulder: f32 = 0.0f32
+    pub pivot: f32 = 1.22f32
+    pub lift: f32 = 0.72f32
+    pub jump: f32 = 0.0f32
+    pub locked: bool = false
+    pub face_motion: bool = false
+    pub use_camera_arm: bool = false
 }
 
-pub fn WalkOptions.defaults() -> WalkOptions {
-    WalkOptions {
-        height: 0.86f32
-        eye_height: 1.62f32
-        look_speed: 2.25f32
-        speed: 3.9f32
-        response: 19.0f32
-        step_height: 0.23f32
-        stride: 1.65f32
-        sway: 0.014f32
-        fov: 68.0f32
-        distance: 0.0f32
-        shoulder: 0.0f32
-        pivot: 1.22f32
-        lift: 0.72f32
-        jump: 0.0f32
-        locked: false
-        face_motion: false
-    }
-}
-
-@derive(Copy, Eq, Show)
+@derive(std.Json)
 pub struct WalkResult {
-    pub displacement: Vec3
-    pub rotation: Quat
-    pub eye: Vec3
-    pub target: Vec3
-    pub forward: Vec3
-    pub feet: Vec3
-    pub speed: f32
-    pub heading: f32
-    pub fov: f32
+    pub displacement: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub rotation: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    pub eye: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub target: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub forward: [f32; 3] = [0.0f32, 0.0f32, -1.0f32]
+    pub feet: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub speed: f32 = 0.0f32
+    pub footstep: bool = false
+    pub heading: f32 = 0.0f32
+    pub fov: f32 = 68.0f32
+    pub cut: bool = false
+    pub boom_pivot: Option<[f32; 3]> = .None
+    pub boom_arm: Option<[f32; 3]> = .None
 }
 
 priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
     if v < lo { lo } else if v > hi { hi } else { v }
 }
 
+priv fn exp_neg(x: f32) -> f32 {
+    std.f32.pow(2.71828183f32, -x)
+}
+
 @deterministic
 pub fn walk_step(
-    pos: Vec3,
+    mut s: WalkMotion,
+    pos: [f32; 3],
     grounded: bool,
-    yaw_in: f32,
-    pitch_in: f32,
-    vel_in: Vec3,
-    move_in: Vec2,
-    look_in: Vec2,
+    move_in: [f32; 2],
+    look_in: [f32; 2],
     dt: f32,
+    tick: u32,
+    boom_hit_fraction: Option<f32>,
     o: WalkOptions,
 ) -> WalkResult {
-    let yaw = yaw_in + look_in.x * dt * o.look_speed
-    let pitch = clamp_f32(pitch_in + look_in.y * dt * 1.33f32, -1.19f32, 1.14f32)
-    let (sy, cy) = std.f32.sin_cos(yaw)
-    let (sp, cp) = std.f32.sin_cos(pitch)
-    let mlen = move_in.length()
+    s.yaw += look_in[0u64] * dt * o.look_speed
+    s.pitch = clamp_f32(s.pitch + look_in[1u64] * dt * 1.33f32, -1.19f32, 1.14f32)
+    let (sy, cy) = std.f32.sin_cos(s.yaw)
+    let (sp, cp) = std.f32.sin_cos(s.pitch)
+    let mlen = std.f32.sqrt(move_in[0u64] * move_in[0u64] + move_in[1u64] * move_in[1u64])
     let norm = if mlen > 1.0f32 { mlen } else { 1.0f32 }
     let gain = if o.locked { 0.0f32 } else { o.speed / norm }
-    let approach = 1.0f32 - std.f32.exp(-o.response * dt)
-    let vx = vel_in.x * (1.0f32 - approach) + (cy * move_in.x + sy * move_in.y) * gain * approach
-    let vz = vel_in.z * (1.0f32 - approach) + (sy * move_in.x - cy * move_in.y) * gain * approach
-    let hspeed = Vec2.new(vx, vz).length()
+    let approach = 1.0f32 - exp_neg(o.response * dt)
+    s.vx = s.vx * (1.0f32 - approach) + (cy * move_in[0u64] + sy * move_in[1u64]) * gain * approach
+    s.vz = s.vz * (1.0f32 - approach) + (sy * move_in[0u64] - cy * move_in[1u64]) * gain * approach
+    let hspeed = std.f32.sqrt(s.vx * s.vx + s.vz * s.vz)
     if hspeed < 0.008f32 {
-        vx = 0.0f32
-        vz = 0.0f32
+        s.vx = 0.0f32
+        s.vz = 0.0f32
     }
-    let vy = if grounded { 0.0f32 } else { clamp_f32(vel_in.y - dt * 19.0f32, -19.0f32, 19.0f32) }
-    if o.jump > 0.0f32 && grounded && !o.locked { vy = o.jump }
-    let heading = if hspeed > 0.12f32 && o.face_motion { std.f32.atan2(vx, -vz) } else { yaw }
-    let forward = Vec3.new(sy * cp, sp, -cy * cp)
-    let eye = if o.distance > 0.0f32 {
-        let piv = Vec3.new(pos.x + cy * o.shoulder, pos.y + o.pivot - o.height, pos.z + sy * o.shoulder)
-        piv + Vec3.new(-forward.x * o.distance, o.lift - forward.y * o.distance, -forward.z * o.distance)
+    s.vy = if grounded { 0.0f32 } else { clamp_f32(s.vy - dt * 19.0f32, -19.0f32, 19.0f32) }
+    if o.jump > 0.0f32 && grounded && !o.locked { s.vy = o.jump }
+
+    if hspeed > 0.12f32 { s.heading = .Some(std.f32.atan2(s.vx, -s.vz)) }
+    let angle = if o.face_motion { s.heading ?? s.yaw } else { s.yaw }
+    let prev_face = s.facing ?? angle
+    let diff = angle - prev_face
+    let wrapped = std.f32.atan2(std.f32.sin(diff), std.f32.cos(diff))
+    let blend = if dt * 16.0f32 < 1.0f32 { dt * 16.0f32 } else { 1.0f32 }
+    let next_face = prev_face + wrapped * blend
+    s.facing = .Some(next_face)
+    let rotation: [f32; 4] = [0.0f32, -std.f32.sin(next_face * 0.5f32), 0.0f32, std.f32.cos(next_face * 0.5f32)]
+
+    let actual = match s.last {
+        .Some(prev) => {
+            let dx = prev[0u64] - pos[0u64]
+            let dz = prev[1u64] - pos[2u64]
+            std.f32.sqrt(dx * dx + dz * dz)
+        }
+        .None => 0.0f32
+    }
+    s.last = .Some([pos[0u64], pos[2u64]])
+    let prev_phase = s.phase
+    let stride = if o.stride > 0.001f32 { o.stride } else { 1.65f32 }
+    s.phase = prev_phase + actual / stride
+    let footstep = std.f32.floor(prev_phase * 2.0f32) != std.f32.floor(s.phase * 2.0f32) && grounded
+    let clamp_spd = if hspeed < 1.0f32 { hspeed } else { 1.0f32 }
+    let sway = std.f32.sin(6.283185f32 * s.phase) * clamp_spd * o.sway
+    let forward: [f32; 3] = [sy * cp, sp, -cy * cp]
+
+    let eye: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let target: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let cut = tick == 1u32
+    let fov = o.fov
+    let boom_pivot: Option<[f32; 3]> = .None
+    let boom_arm: Option<[f32; 3]> = .None
+
+    if o.distance > 0.0f32 {
+        let piv: [f32; 3] = [pos[0u64] + cy * o.shoulder, pos[1u64] + o.pivot - o.height, pos[2u64] + sy * o.shoulder]
+        let arm: [f32; 3] = [-forward[0u64] * o.distance, o.lift - forward[1u64] * o.distance, -forward[2u64] * o.distance]
+        let prev_arm = s.arm ?? 1.0f32
+        let next_arm = if o.use_camera_arm {
+            1.0f32
+        } else {
+            boom_pivot = .Some(piv)
+            boom_arm = .Some(arm)
+            let limit = match boom_hit_fraction {
+                .Some(fr) => {
+                    let tr = fr - 0.012f32
+                    if tr > 0.036f32 { tr } else { 0.036f32 }
+                }
+                .None => 1.0f32
+            }
+            let relaxed = prev_arm + (1.0f32 - prev_arm) * dt * 9.0f32
+            if limit < relaxed { limit } else { relaxed }
+        }
+        s.arm = .Some(next_arm)
+        eye = [piv[0u64] + arm[0u64] * next_arm, piv[1u64] + arm[1u64] * next_arm, piv[2u64] + arm[2u64] * next_arm]
+        target = [piv[0u64] + forward[0u64] * 1.4f32, piv[1u64] + forward[1u64] * 1.4f32, piv[2u64] + forward[2u64] * 1.4f32]
+        cut = tick == 1u32 || (prev_arm - next_arm) > 0.5f32
+        if fov == 68.0f32 { fov = 51.0f32 }
     } else {
-        Vec3.new(pos.x, pos.y + o.eye_height - o.height, pos.z)
+        let h = pos[1u64] + o.eye_height - o.height
+        eye = [pos[0u64] + sway * cy, h + std.f32.abs(sway) * 1.55f32, pos[2u64] + sway * sy]
+        target = [eye[0u64] + 3.0f32 * forward[0u64], eye[1u64] + 3.0f32 * forward[1u64], eye[2u64] + 3.0f32 * forward[2u64]]
     }
-    let target = if o.distance > 0.0f32 {
-        let piv = Vec3.new(pos.x + cy * o.shoulder, pos.y + o.pivot - o.height, pos.z + sy * o.shoulder)
-        piv + forward * 1.4f32
-    } else {
-        eye + forward * 3.0f32
-    }
+
     WalkResult {
-        displacement: Vec3.new(vx * dt, vy * dt, vz * dt)
-        rotation: Quat.from_rotation_y(-heading)
+        displacement: [s.vx * dt, s.vy * dt, s.vz * dt]
+        rotation
         eye
         target
         forward
-        feet: Vec3.new(pos.x, pos.y - o.height, pos.z)
-        speed: hspeed
-        heading
-        fov: o.fov
+        feet: [pos[0u64], pos[1u64] - o.height, pos[2u64]]
+        speed: if dt > 0.00001f32 { actual / dt } else { 0.0f32 }
+        footstep
+        heading: next_face
+        fov
+        cut
+        boom_pivot
+        boom_arm
     }
 }
 
 @deterministic
 pub fn step(state: str, input: str) -> Result<str, str> {
-    let cs = std.json.Cursor.new(state)
-    let ci = std.json.Cursor.new(input)
-    let yaw = (cs.f64_or("yaw", 0.0f64) catch { _ => 0.0f64 }).to_f32()
-    let pitch = (cs.f64_or("pitch", 0.0f64) catch { _ => 0.0f64 }).to_f32()
-    let vel = Vec3.new(
-        (cs.f64_or("vx", 0.0f64) catch { _ => 0.0f64 }).to_f32(),
-        (cs.f64_or("vy", 0.0f64) catch { _ => 0.0f64 }).to_f32(),
-        (cs.f64_or("vz", 0.0f64) catch { _ => 0.0f64 }).to_f32(),
-    )
-    let mv = Vec2.new(
-        (ci.f64_or("moveX", 0.0f64) catch { _ => 0.0f64 }).to_f32(),
-        (ci.f64_or("moveY", 0.0f64) catch { _ => 0.0f64 }).to_f32(),
-    )
-    let lk = Vec2.new(
-        (ci.f64_or("lookX", 0.0f64) catch { _ => 0.0f64 }).to_f32(),
-        (ci.f64_or("lookY", 0.0f64) catch { _ => 0.0f64 }).to_f32(),
-    )
-    let dt = (ci.f64_or("dt", 0.0166667f64) catch { _ => 0.0166667f64 }).to_f32()
-    let r = walk_step(Vec3.new(0.0f32, 0.86f32, 0.0f32), true, yaw, pitch, vel, mv, lk, dt, WalkOptions.defaults())
-    .Ok("{\"displacement\":[${r.displacement.x},${r.displacement.y},${r.displacement.z}],\"eye\":[${r.eye.x},${r.eye.y},${r.eye.z}],\"target\":[${r.target.x},${r.target.y},${r.target.z}],\"speed\":${r.speed},\"fov\":${r.fov}}")
+    let motion = if state.trim().len() == 0u64 || state.trim() == "{}" {
+        WalkMotion {}
+    } else {
+        (try std.json.decode<WalkMotion>(state)).ok() ?? WalkMotion {}
+    }
+    let req = std.json.Value.parse(input) catch { _ => std.json.Value.Null }
+    let pos: [f32; 3] = match req.get_view("position") {
+        .Some(v) => {
+            let a = (try std.json.decode<Vec<f32>>(std.json.encode(v.to_owned()))).ok() ?? []
+            if a.len() >= 3u64 { [a[0u64], a[1u64], a[2u64]] } else { [0.0f32, 0.86f32, 0.0f32] }
+        }
+        .None => [0.0f32, 0.86f32, 0.0f32]
+    }
+    let grounded = match req.get_view("grounded") { .Some(v) => v.as_bool() ?? true, .None => true }
+    let mx = match req.get_view("moveX") { .Some(v) => (v.as_f64() ?? 0.0).to_f32(), .None => 0.0f32 }
+    let my = match req.get_view("moveY") { .Some(v) => (v.as_f64() ?? 0.0).to_f32(), .None => 0.0f32 }
+    let lx = match req.get_view("lookX") { .Some(v) => (v.as_f64() ?? 0.0).to_f32(), .None => 0.0f32 }
+    let ly = match req.get_view("lookY") { .Some(v) => (v.as_f64() ?? 0.0).to_f32(), .None => 0.0f32 }
+    let dt = match req.get_view("dt") { .Some(v) => (v.as_f64() ?? (1.0 / 60.0)).to_f32(), .None => 1.0f32 / 60.0f32 }
+    let tick = match req.get_view("tick") { .Some(v) => (v.as_u64() ?? 1u64).to_u32(), .None => 1u32 }
+    let hit_f: Option<f32> = match req.get_view("boomHitFraction") {
+        .Some(v) => match v.as_f64() { .Some(fr) => .Some(fr.to_f32()), .None => .None }
+        .None => .None
+    }
+    let opts = match req.get_view("options") {
+        .Some(v) => (try std.json.decode<WalkOptions>(std.json.encode(v.to_owned()))).ok() ?? WalkOptions {}
+        .None => WalkOptions {}
+    }
+    let res = walk_step(mut motion, pos, grounded, [mx, my], [lx, ly], dt, tick, hit_f, opts)
+    .Ok("{\"state\":${std.json.encode(motion)},\"result\":${std.json.encode(res)}}")
 }

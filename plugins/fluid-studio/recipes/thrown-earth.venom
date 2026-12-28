@@ -1,45 +1,78 @@
-// Fluid Studio recipe: Thrown Earth (`plugins/fluid-studio/recipes/thrown-earth.venom`, `caps: []`).
-// Shell impact dirt plume (25 m tall at size=1.0; size=0.2 for a grenade): deterministic PRNG
-// ballistic streak trajectories, central core ejecta, and radial dust skirt.
-
-priv fn next_lcg(mut seed: u64) -> f32 {
-    seed = (seed * 6364136223846793005u64 + 1442695040888963407u64) & 0xffffffffu64
-    seed.to_f32() / 4294967296.0f32
-}
-
-@deterministic
-pub fn run(state: str, input: str) -> Result<str, str> {
-    let _ = state
-    let cur = std.json.Cursor.new(input)
-    let m = (cur.f64_or("size", 1.0f64) catch { _ => 1.0f64 }).to_f32()
-    let seed = cur.u64_or("seed", 8u64) catch { _ => 8u64 }
-    let streaks = cur.u64_or("streaks", 340u64) catch { _ => 340u64 }
-    let spikes = cur.u64_or("spikes", 30u64) catch { _ => 30u64 }
-    let far_v = (cur.f64_or("far", 105.0f64) catch { _ => 105.0f64 }).to_f32()
-    let near_v = (cur.f64_or("near", 20.0f64) catch { _ => 20.0f64 }).to_f32()
-    let slow = (cur.f64_or("slow", 4.0f64) catch { _ => 4.0f64 }).to_f32()
-    let apart = (cur.f64_or("apart", 0.24f64) catch { _ => 0.24f64 }).to_f32()
-    let soil = cur.str_or("soil", "#8f8373") catch { _ => "#8f8373" }
-
-    let rng = seed + 1u64
-    let first_spike_peak = 0.0f32
-    let safe_spikes = if spikes > 0u64 { spikes } else { 1u64 }
-    for i in 0u64..16u64 {
-        let _ = next_lcg(mut rng)
-        let sp = i % safe_spikes
-        let low = sp.to_f32() / safe_spikes.to_f32()
-        let tilt = 0.08f32 + 1.15f32 * std.f32.pow(low, 1.1f32)
-        let h = m * (near_v + (far_v - near_v) * 0.5f32) * std.f32.cos(tilt) / slow
-        if h > first_spike_peak { first_spike_peak = h }
+// Earth thrown 25 metres high, in fine streaks round a thick core.
+// Lower size to 0.2 for a smaller detonation.
+pub fn run(_state: str, input: str) -> Result<str, str> {
+    let s = Studio.new(input)
+    let m = s.number("size", 1.0)
+    let seed = s.number("seed", 8.0)
+    let streaks = s.number("streaks", 340.0)
+    let spikes = s.number("spikes", 30.0)
+    let far_speed = s.number("far", 105.0)
+    let near_speed = s.number("near", 20.0)
+    let slow = s.number("slow", 4.0)
+    let apart = s.number("apart", 0.24)
+    let soil = s.text("soil", "#8f8373")
+    if spikes < 1.0 || slow <= 0.0 || streaks < 0.0 || streaks > 16350.0 {
+        return .Err("Use positive spikes and slow, and 0 to 16350 streaks.")
     }
+    let r = random(seed)
+    s.fluid(cell: 0.1 * m, seconds: 5.5, seed: seed)
+    s.ground()
 
-    let out = std.bytes.Bytes.with_capacity(1024u64)
-    out.push_str("{\"recipe\":\"thrown-earth\",\"params\":{\"size\":${m},\"seed\":${seed},\"streaks\":${streaks},\"spikes\":${safe_spikes},\"far\":${far_v},\"near\":${near_v},\"slow\":${slow},\"apart\":${apart},\"soil\":\"${soil}\"},")
-    out.push_str("\"fluid\":{\"cell\":${0.1f32 * m},\"seconds\":5.5,\"seed\":${seed}},\"ground\":true,")
-    out.push_str("\"counts\":{\"streaks\":${streaks},\"core\":6,\"skirt\":16,\"peakHeightEstimate\":${first_spike_peak}},")
-    out.push_str("\"gas\":{\"weight\":0.15,\"swirl\":0.8,\"fade\":0.1},")
-    out.push_str("\"turbulence\":{\"strength\":${10.0f32 * m},\"scale\":${2.0f32 * m},\"speed\":0.8,\"settle\":0.2},")
-    out.push_str("\"breakup\":{\"strength\":${5.0f32 * m},\"scale\":${0.6f32 * m},\"speed\":1.5,\"settle\":0.2},")
-    out.push_str("\"look\":{\"smoke\":\"${soil}\",\"density\":${12.0f32 / m},\"stage\":\"day\"},\"detail\":{\"size\":${1.4f32 * m},\"depth\":0.9,\"rough\":1,\"crisp\":0.15}}")
-    .Ok(out.into_str_lossy())
+    // Each spike tapers because only a few streaks reach its tip.
+    for i in 0u32..std.f64.ceil(streaks).to_u32() {
+        let n = i.to_f64()
+        let spike = n - std.f64.floor(n / spikes) * spikes
+        let q = random(seed * 100.0 + spike)
+        let turn = spike * 2.39996 + 0.8 * q.next()
+        let low = q.next()
+        let tilt = 0.08 + 1.15 * std.f64.pow(low, 1.1)
+        let fast = (near_speed + (far_speed - near_speed) * std.f64.pow(q.next(), 1.3)) * (1.1 - 0.4 * low)
+        let reach = 1.0 - 0.75 * std.f64.pow(r.next(), 0.8)
+        let loose = apart * (1.3 - reach)
+        let a = turn + loose * r.pick(-1.0, 1.0) / std.num.max(0.35, std.f64.sin(tilt))
+        let b = tilt + loose * r.pick(-1.0, 1.0)
+        let last = r.pick(0.3, 0.6)
+        let keys: Vec<Key> = []
+        for k in 0u32..=5u32 {
+            let t = last * k.to_f64() / 5.0
+            let d = m * fast * reach * (1.0 - std.f64.exp(-slow * t)) / slow
+            keys.push(key(t, [
+                std.f64.cos(a) * std.f64.sin(b) * d,
+                std.f64.cos(b) * d - 4.9 * t * t,
+                std.f64.sin(a) * std.f64.sin(b) * d,
+            ]))
+        }
+        let body = sphere(r.pick(0.05, 0.11) * m)
+            .at([std.f64.cos(a) * 0.8 * m, 0.7 * m, std.f64.sin(a) * 0.8 * m]).path(keys)
+        let smoke = 7.0 * r.pick(0.5, 1.2)
+        s.burst("streak$i", body, smoke: smoke, heat: 6.0, rough: 1.0, grain: 0.25 * m,
+            flicker: 12.0, start: r.pick(0.0, 0.12), seconds: last)
+    }
+    for i in 0u32..6u32 {
+        let a = i.to_f64() * 2.39996
+        let d = r.pick(0.0, 0.9) * m
+        let body = sphere(r.pick(0.8, 1.3) * m).at([std.f64.cos(a) * d, 0.9 * m, std.f64.sin(a) * d])
+        let vx = std.f64.cos(a) * r.pick(1.0, 5.0) * m
+        let vy = r.pick(17.0, 30.0) * m
+        let vz = std.f64.sin(a) * r.pick(1.0, 5.0) * m
+        let start = r.pick(0.0, 0.08)
+        s.burst("core$i", body, smoke: 7.0, heat: 60.0, velocity: [vx, vy, vz], rough: 1.0,
+            grain: 0.6 * m, flicker: 5.0, start: start, seconds: r.pick(0.15, 0.35))
+    }
+    for i in 0u32..16u32 {
+        let a = i.to_f64() * 0.3927 + r.pick(-0.2, 0.2)
+        let v = r.pick(8.0, 17.0) * m
+        let body = sphere(r.pick(0.35, 0.7) * m)
+            .at([std.f64.cos(a) * 1.7 * m, 0.45 * m, std.f64.sin(a) * 1.7 * m])
+        let smoke = 7.0 * r.pick(0.25, 0.6)
+        let vy = r.pick(0.5, 3.0) * m
+        s.burst("skirt$i", body, smoke: smoke, heat: 3.0, velocity: [std.f64.cos(a) * v, vy, std.f64.sin(a) * v],
+            rough: 1.0, grain: 0.45 * m, start: 0.02, seconds: r.pick(0.1, 0.25))
+    }
+    s.gas(weight: 0.15, swirl: 0.8, fade: 0.1)
+    s.turbulence(strength: 10.0 * m, scale: 2.0 * m, speed: 0.8, settle: 0.2)
+    s.breakup(strength: 5.0 * m, scale: 0.6 * m, speed: 1.5, settle: 0.2)
+    s.look(smoke: soil, density: 12.0 / m, stage: "day")
+    s.detail(size: 1.4 * m, depth: 0.9, rough: 1.0, crisp: 0.15)
+    s.finish()
 }

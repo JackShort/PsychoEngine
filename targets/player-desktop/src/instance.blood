@@ -1,0 +1,102 @@
+/// One running copy of a game for each folder of saves.
+/// Exact port of `origin/main:crates/desktop/src/instance.rs`.
+///
+/// The first copy holds a flock on `running.lock` that the OS releases however the process ends.
+/// A second copy writes `show.request`, waits up to 15 seconds for the first copy to remove it
+/// (or release the lock), and exits cleanly so the first copy can bring its window to the front.
+namespace pe_player_desktop
+
+/// How long a second copy waits for the first to answer or exit (15 seconds).
+pub const INSTANCE_WAIT_NS: u64 = 15_000_000_000u64
+/// How often the first copy checks for `show.request` (250 ms).
+pub const INSTANCE_LOOK_NS: u64 = 250_000_000u64
+
+pub struct SingleInstance {
+    /// Raw open file descriptor holding `running.lock`, or -1 when unlocked/released.
+    raw: i32
+    request_path: str
+    looked_ns: u64
+}
+
+pub fn SingleInstance.none() -> SingleInstance {
+    SingleInstance { raw: -1i32, request_path: "", looked_ns: 0u64 }
+}
+
+pub fn SingleInstance.is_held(s: SingleInstance) -> bool {
+    s.raw >= 0i32
+}
+
+/// Whether another copy was started since the last check (polls at most every 250 ms).
+pub fn SingleInstance.asked(mut s: SingleInstance, now_ns: u64) -> bool needs { std.sys.Fs } {
+    if s.raw < 0i32 || s.request_path.is_empty() { return false }
+    if now_ns < s.looked_ns + INSTANCE_LOOK_NS { return false }
+    s.looked_ns = now_ns
+    let exists = std.sys.Fs.exists(s.request_path) catch { _ => false }
+    if !exists { return false }
+    (try std.sys.Fs.remove(s.request_path)).is_ok()
+}
+
+/// Releases `running.lock` so another copy may take over.
+pub fn SingleInstance.release(mut s: SingleInstance) needs { std.sys.Fs } {
+    if s.raw >= 0i32 {
+        std.sys.Fs.close_quiet(std.os.from_raw(s.raw))
+        s.raw = -1i32
+    }
+}
+
+pub enum InstanceClaim {
+    /// This copy owns the data folder and may write.
+    First { hold: SingleInstance }
+    /// Another copy was already running and acknowledged `show.request`.
+    Shown
+}
+
+pub fn claim_instance(data_dir: str) -> Result<InstanceClaim, str> needs { std.sys.Fs, std.sys.Clock } {
+    claim_instance_within(data_dir, INSTANCE_WAIT_NS)
+}
+
+pub fn claim_instance_within(data_dir: str, limit_ns: u64) -> Result<InstanceClaim, str> needs { std.sys.Fs, std.sys.Clock } {
+    let _ = try std.sys.Fs.make_dir_all(data_dir)
+    let lock_path = "${data_dir}/running.lock"
+    let request_path = "${data_dir}/show.request"
+    let fd = std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreateNoFollow) catch {
+        _ => return .Ok(.First { hold: SingleInstance.none() })
+    }
+    let start_ns = std.sys.Clock.now()
+    let asked = false
+    loop {
+        match try std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking) {
+            .Ok(_) => {
+                let _ = try std.sys.Fs.remove(request_path)
+                return .Ok(.First {
+                    hold: SingleInstance {
+                        raw: std.os.into_raw(move fd)
+                        request_path
+                        looked_ns: std.sys.Clock.now()
+                    }
+                })
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    std.sys.Fs.close_quiet(move fd)
+                    return .Ok(.First { hold: SingleInstance.none() })
+                }
+            }
+        }
+        let req_exists = std.sys.Fs.exists(request_path) catch { _ => false }
+        if asked && !req_exists {
+            std.sys.Fs.close_quiet(move fd)
+            return .Ok(.Shown)
+        }
+        if !asked {
+            asked = (try std.sys.Fs.write(request_path, [])).is_ok()
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= start_ns + limit_ns {
+            let _ = try std.sys.Fs.remove(request_path)
+            std.sys.Fs.close_quiet(move fd)
+            return .Err("This game is already running. Close it first.")
+        }
+        std.sys.Clock.sleep(std.time.millis(50i64))
+    }
+}

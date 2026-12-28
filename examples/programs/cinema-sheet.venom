@@ -1,42 +1,48 @@
-// Pure-Venom authoring script converted from `examples/programs/cinema-sheet.psy` (`caps: []`, `@deterministic`).
-// Run this after cinema-arch.venom with input.source set to its returned source.
-
-@derive(Copy, Eq, Show)
-pub struct SceneRig {
-    pub eye: Vec3
-    pub target: Vec3
-    pub fov: f32
-    pub sun: Vec3
-}
+// Pure-Venom 8-frame contact-sheet & seek-determinism verifier (`examples/programs/cinema-sheet.venom`, `caps: []`, `@deterministic`).
+// Checks repeated frame 364/143/364 determinism on `input.source`, then builds a 4-column contact sheet
+// over `[143, 144, 335, 336, 364, 479, 480, 575]` and verifies tile order/timecode/shot alignment.
 
 @deterministic
-pub fn default_rig() -> SceneRig {
-    SceneRig {
-        eye: Vec3.new(0.0f32, 4.0f32, 10.0f32)
-        target: Vec3.new(0.0f32, 1.0f32, 0.0f32)
-        fov: 50.0f32
-        sun: Vec3.new(-0.5f32, 0.8f32, 0.4f32)
+pub fn verify_tiles(expected_frames: Vec<u64>, tile_frames: Vec<u64>) -> Result<bool, str> {
+    if tile_frames.len() != expected_frames.len() {
+        return .Err("Preview used a different selection or replay")
     }
-}
-
-priv fn push_payload(mut out: std.bytes.Bytes) {
-    out.push_str("{\"script\":\"examples/programs/cinema-sheet.venom\",\"name\":\"cinema-sheet\",\"opCount\":1,\"entityCount\":0,\"routes\":[],\"calls\":[{\"op\":\"sequence.sample\",\"args\":{\"0\":\"c\",\"1\":\"i\",\"2\":\"n\",\"3\":\"e\",\"4\":\"m\",\"5\":\"a\",\"6\":\"-\",\"7\":\"s\",\"8\":")
-    out.push_str("\"h\",\"9\":\"e\",\"10\":\"e\",\"11\":\"t\",\"width\":640,\"height\":360,\"frames\":[364,143,364]}}]}")
+    for i in 0u64..expected_frames.len() {
+        if tile_frames[i] != expected_frames[i] {
+            return .Err("Wrong contact-sheet tile ${i}")
+        }
+    }
+    .Ok(true)
 }
 
 @deterministic
 pub fn run(state: str, input: str) -> Result<str, str> {
     let _ = state
-    let cur = std.json.Cursor.new(input)
-    let seed = cur.u64_or("seed", 0u64) catch { _ => 0u64 }
-    let rig = default_rig()
-    let look = rig.target - rig.eye
-    let look_dist = look.length()
-    let sun_len = rig.sun.length()
-    let sun_dir = if sun_len > 0.0001f32 { rig.sun * (1.0f32 / sun_len) } else { Vec3.UP }
-    let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("{\"seed\":${seed},\"hasCamera\":false,\"camera\":{\"eye\":[${rig.eye.x},${rig.eye.y},${rig.eye.z}],\"target\":[${rig.target.x},${rig.target.y},${rig.target.z}],\"fov\":${rig.fov},\"distance\":${look_dist}},\"sunDir\":[${sun_dir.x},${sun_dir.y},${sun_dir.z}],\"plan\":")
-    push_payload(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+    let req = std.json.Value.parse(input) catch { _ => return .Err("invalid input JSON") }
+    let task = match req.get_view("task") { .Some(v) => v.as_str() ?? "cinema-sheet", .None => "cinema-sheet" }
+    let overlays_json = match req.get_view("overlays") {
+        .Some(v) => std.json.encode(v.to_owned())
+        .None => "[]"
+    }
+    let expected: Vec<u64> = [143u64, 144u64, 335u64, 336u64, 364u64, 479u64, 480u64, 575u64]
+
+    if req.get_view("tileFrames") is .Some(tfv) {
+        let got: Vec<u64> = (try std.json.decode<Vec<u64>>(std.json.encode(tfv.to_owned()))).ok() ?? []
+        let _ = verify_tiles(expected, got)?
+        return .Ok("{\"ok\":true,\"tiles\":${got.len()}}")
+    }
+
+    let src_fields = std.bytes.Bytes.with_capacity(256u64)
+    if req.get_view("source") is .Some(sv) {
+        match sv.to_owned() {
+            .Object { keys, values } => {
+                for i in 0u64..keys.len() {
+                    src_fields.push_str("${std.json.encode(keys[i])}:${std.json.encode(values[i])},")
+                }
+            }
+            _ => {}
+        }
+    }
+    let prefix = src_fields.into_str_lossy()
+    .Ok("{\"script\":\"examples/programs/cinema-sheet.venom\",\"frames\":${std.json.encode(expected)},\"calls\":[{\"op\":\"sequence.sample\",\"args\":{${prefix}\"width\":640,\"height\":360,\"frames\":[364,143,364]}},{\"op\":\"film.preview\",\"args\":{${prefix}\"width\":640,\"height\":360,\"frames\":${std.json.encode(expected)},\"subjects\":[\"oak-rider\"],\"measures\":[\"visibility\",\"focus\",\"trajectory\"],\"contactSheet\":{\"columns\":4,\"width\":480,\"labels\":[\"shot\",\"frame\",\"timecode\"],\"overlays\":${overlays_json}},\"requestKey\":${std.json.encode("${task}/sheet")}}}]}")
 }

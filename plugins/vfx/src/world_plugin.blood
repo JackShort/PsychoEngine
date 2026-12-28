@@ -1,0 +1,720 @@
+/// VFX as a plugin of a game's live world (`impl world.WorldPlugin<SimState, O> for Sim<O>`),
+/// matching `origin/main:plugins/vfx/src/sim.rs` (`impl SimPlugin for VfxPlugin`) and the
+/// `packages/world/src/plugin_contract.blood` contract 1:1.
+///
+/// Connects compiled VFX emitters, ribbons, decals, beams, trails, lights, and GPU particle
+/// systems directly to live actor poses (`world.Poses`), rigid-body ray/sphere sweeps
+/// (`world.Physics`), terrain heightfields (`world.Terrain`), water (`PluginServices.water` +
+/// terrain water fallback), wind/atmosphere (`PluginServices.air` + weather + air volumes),
+/// animated joint sockets/skins (`PluginServices.joint`), dynamic lights
+/// (`PluginServices.collect_lights`), floating-origin `shift_frame`, deterministic
+/// `PEVX` v2 `snapshot`/`restore`, zero-cost dormancy, and all 29 script methods.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_vfx
+
+pub const VFX_PLUGIN_ID: str = "vfx"
+
+pub struct SimState {
+    pub vfx: VfxState
+    pub air_volumes: Vec<world.AirVolume>
+}
+
+pub fn SimState.duplicate(s: SimState) -> SimState {
+    let vols = Vec.with_capacity<world.AirVolume>(s.air_volumes.len())
+    for i in 0u64..s.air_volumes.len() {
+        vols.push(world.AirVolume { id: s.air_volumes[i].id.clone(), ..s.air_volumes[i] })
+    }
+    SimState {
+        vfx: s.vfx.duplicate()
+        air_volumes: move vols
+    }
+}
+
+@derive(Copy)
+pub struct Sim<O> {}
+
+// ============================================================================
+// Project Inspection (`world.Project` -> `VfxProjectView`)
+// ============================================================================
+
+priv fn clone_air_volumes(project: world.Project) -> Vec<world.AirVolume> {
+    let out = Vec.new<world.AirVolume>()
+    if project.game.environment.atmosphere is .Some(a) {
+        for i in 0u64..a.volumes.len() {
+            out.push(world.AirVolume { id: a.volumes[i].id.clone(), ..a.volumes[i] })
+        }
+    }
+    out
+}
+
+/// Converts a live `world.Project` into a `VfxProjectView`, reading `game.pluginConfigs.vfx`
+/// (with optional `config_override` when passed to `WorldPlugin.start`) and every entity's
+/// `vfx.Emitter`, `vfx.Source`, and `vfx.Decal` `pluginData` entries.
+pub fn vfx_project_view_of(project: world.Project, config_override: Option<str>) -> VfxProjectView {
+    let view = VfxProjectView.default()
+    let raw_cfg: Option<str> = match config_override {
+        .Some(txt) => {
+            let trimmed = txt.trim()
+            if trimmed.is_empty() || trimmed == "null" { .None } else { .Some(txt.clone()) }
+        }
+        .None => match project.game.plugin_configs.get_view(VFX_PLUGIN_ID) {
+            .Some(txt) => {
+                let trimmed = txt.trim()
+                if trimmed.is_empty() || trimmed == "null" { .None } else { .Some(txt.to_owned()) }
+            }
+            .None => .None
+        }
+    }
+    if raw_cfg is .Some(txt) {
+        if (try parse_json_str(txt)) is .Ok(v) {
+            view.plugin_config_raw = .Some(move v)
+        } else {
+            // Preserve invalid text as a JSON string so validation reports a clear diagnostic.
+            view.plugin_config_raw = .Some(jstr(txt))
+        }
+    }
+    view.rain = project.game.environment.rain
+    if project.game.environment.atmosphere is .Some(a) { view.snow = a.snow }
+
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        let ev = VfxEntityView.new(e.id)
+        ev.has_core_emitter = e.has_emitter || (e.emitter is .Some(_))
+        for comp_name in [COMP_VFX_EMITTER, COMP_VFX_SOURCE, COMP_VFX_DECAL] {
+            if e.plugin_data.get_view(comp_name) is .Some(raw_txt) {
+                if (try parse_json_str(raw_txt.to_owned())) is .Ok(val) {
+                    let _ = ev.plugin_data.insert(comp_name.clone(), move val)
+                } else {
+                    let _ = ev.plugin_data.insert(comp_name.clone(), jstr(raw_txt.to_owned()))
+                }
+            }
+        }
+        view.entities.push(move ev)
+    }
+    view
+}
+
+priv fn refresh_vfx_entity_keys(mut vfx: VfxState, physics: world.Physics, poses: world.Poses) {
+    for i in 0u64..physics.ref_count() {
+        let .Some(r) = physics.ref_at(i) else { continue }
+        let .Some(entry) = physics.body_at(r) else { continue }
+        let k = "${vfx_key(entry.id)}"
+        if !vfx.entity_keys.contains(k) {
+            let _ = vfx.entity_keys.insert(move k, entry.id.clone())
+        }
+    }
+    for i in 0u64..poses.len() {
+        let .Some(id) = poses.key_at(i) else { continue }
+        let k = "${vfx_key(id)}"
+        if !vfx.entity_keys.contains(k) {
+            let _ = vfx.entity_keys.insert(move k, id.to_owned())
+        }
+    }
+}
+
+// ============================================================================
+// Live World Environment (`VfxEnvironment` backed by `world.{Terrain,Physics,Poses,PluginServices}`)
+// ============================================================================
+
+priv fn sample_air_volume(v: world.AirVolume, p: pe_math.Vec3, seconds: f32, wind: f32) -> f32 {
+    let shift_x = v.velocity[0u64] * seconds + wind * 0.25f32 * seconds
+    let shift_y = v.velocity[1u64] * seconds
+    let shift_z = v.velocity[2u64] * seconds
+    let rx = pe_math.f32_max(v.radii[0u64], 0.001f32)
+    let ry = pe_math.f32_max(v.radii[1u64], 0.001f32)
+    let rz = pe_math.f32_max(v.radii[2u64], 0.001f32)
+    let dx = (p.x - (v.center[0u64] + shift_x)) / rx
+    let dy = (p.y - (v.center[1u64] + shift_y)) / ry
+    let dz = (p.z - (v.center[2u64] + shift_z)) / rz
+    let d2 = dx * dx + dy * dy + dz * dz
+    if d2 >= 1.0f32 { return 0.0f32 }
+    let edge = 1.0f32 - d2
+    pe_math.f32_max(edge * edge * v.density, 0.0f32)
+}
+
+priv fn plan_uses_scene_collision(plan: Plan) -> bool {
+    let ec = plan.emitter_count.to_u64()
+    for ei in 0u64..ec {
+        let e = plan.emitters[ei]
+        let mc = e.module_count.to_u64()
+        for mi in 0u64..mc {
+            let m = e.modules[mi]
+            if m.op == OP_COLLIDE && (m.mode & COLL_SCENE) != 0u32 { return true }
+        }
+    }
+    false
+}
+
+priv struct LiveWorldEnv {
+    pub tick: u32
+    pub seconds: f32
+    pub weather: world.TickWeather
+    pub terrain: world.Terrain
+    pub physics_opt: Option<world.Physics>
+    pub entity_keys: pe_codec.SortedMap<str>
+    pub owner_transforms: pe_codec.SortedMap<EntityTransform>
+    pub air_volumes: Vec<world.AirVolume>
+    pub max_casts: u32
+    pub casts_submitted: u32
+    pub casts_denied: u32
+}
+
+priv fn clone_key_map(src: pe_codec.SortedMap<str>) -> pe_codec.SortedMap<str> {
+    let out = pe_codec.SortedMap.new<str>()
+    let ks = src.keys_cloned()
+    for i in 0u64..ks.len() {
+        if src.get_cloned(ks[i]) is .Some(v) { let _ = out.insert(ks[i].clone(), move v) }
+    }
+    out
+}
+
+priv fn clone_vol_vec(src: Vec<world.AirVolume>) -> Vec<world.AirVolume> {
+    let out = Vec.with_capacity<world.AirVolume>(src.len())
+    for i in 0u64..src.len() {
+        out.push(world.AirVolume { id: src[i].id.clone(), ..src[i] })
+    }
+    out
+}
+
+priv fn snapshot_owner_transforms(
+    entity_keys: pe_codec.SortedMap<str>,
+    fallback_transforms: pe_codec.SortedMap<EntityTransform>,
+    physics: world.Physics,
+    poses: world.Poses,
+) -> pe_codec.SortedMap<EntityTransform> {
+    let out = pe_codec.SortedMap.new<EntityTransform>()
+    let ks = entity_keys.keys_cloned()
+    for i in 0u64..ks.len() {
+        let .Some(id) = entity_keys.get_cloned(ks[i]) else { continue }
+        if physics.pose(id) is .Some(p) {
+            let _ = out.insert(id.clone(), EntityTransform {
+                translation: p.translation, rotation: p.rotation, scale: [1.0f32, 1.0f32, 1.0f32]
+            })
+        } else if poses.get_view(id) is .Some(p) {
+            let _ = out.insert(id.clone(), EntityTransform {
+                translation: p.at.translation, rotation: p.at.rotation, scale: p.at.scale
+            })
+        } else if fallback_transforms.get_cloned(id) is .Some(tr) {
+            let _ = out.insert(id.clone(), tr)
+        }
+    }
+    out
+}
+
+priv fn LiveWorldEnv.from_tick(
+    state: SimState,
+    at: world.PluginTick,
+    terrain: world.Terrain,
+    physics: world.Physics,
+    poses: world.Poses,
+    need_physics_sweeps: bool,
+) -> LiveWorldEnv {
+    let secs = (if at.tick > 0u32 { at.tick - 1u32 } else { 0u32 }).to_f32() / HZ
+    let ekeys = clone_key_map(state.vfx.entity_keys)
+    let transforms = snapshot_owner_transforms(ekeys, state.vfx.entity_transforms, physics, poses)
+    LiveWorldEnv {
+        tick: at.tick
+        seconds: secs
+        weather: at.weather
+        terrain: terrain.clone_terrain()
+        physics_opt: if need_physics_sweeps { .Some(physics.clone_physics()) } else { .None }
+        entity_keys: move ekeys
+        owner_transforms: move transforms
+        air_volumes: clone_vol_vec(state.air_volumes)
+        max_casts: state.vfx.budgets.max_casts
+        casts_submitted: 0u32
+        casts_denied: 0u32
+    }
+}
+
+priv fn LiveWorldEnv.fallback_wind(e: LiveWorldEnv, p: pe_math.Vec3) -> pe_math.Vec3 {
+    let sum: f32 = 0.0f32
+    let drift = pe_math.Vec3.zero()
+    for i in 0u64..e.air_volumes.len() {
+        let vol = e.air_volumes[i]
+        let d = sample_air_volume(vol, p, e.seconds, e.weather.wind)
+        if d > 0.0f32 {
+            sum += d
+            drift = drift.add(pe_math.Vec3.from_array(vol.velocity).scale(d))
+        }
+    }
+    if sum > 0.0f32 { drift = drift.scale(1.0f32 / sum) }
+    pe_math.Vec3.new(e.weather.wind * 5.0f32 + drift.x, drift.y, drift.z)
+}
+
+impl<O: world.PluginServices> VfxEnvironment<O> for LiveWorldEnv {
+    fn anchor(mut e: LiveWorldEnv, others: O, owner: u32, socket: Socket) -> Result<Anchor, u32> {
+        let .Some(id) = e.entity_keys.get_cloned("${owner}") else { return .Err(STATUS_MISSING) }
+        let .Some(tr) = e.owner_transforms.get_cloned(id) else { return .Err(STATUS_MISSING) }
+        if socket.part != 0u32 || socket.node != 0u32 {
+            if world.PluginServices.joint(others, id, socket.node) is .Some(m) {
+                return .Ok(Anchor {
+                    position: [m.w_axis.x, m.w_axis.y, m.w_axis.z]
+                    axes: [
+                        [m.x_axis.x, m.x_axis.y, m.x_axis.z],
+                        [m.y_axis.x, m.y_axis.y, m.y_axis.z],
+                        [m.z_axis.x, m.z_axis.y, m.z_axis.z],
+                    ]
+                })
+            }
+            if socket.part != 0u32 { return .Err(BIND_UNAVAILABLE) }
+        }
+        .Ok(Anchor { position: tr.translation, axes: quat_to_axes(tr.rotation, tr.scale) })
+    }
+
+    fn pose_tick(e: LiveWorldEnv) -> Option<u32> { .Some(e.tick) }
+
+    fn terrain(mut e: LiveWorldEnv, _others: O, _previous: [f32; 3], position: [f32; 3]) -> Option<Surface> {
+        let x = position[0u64]
+        let z = position[2u64]
+        let .Some(h) = e.terrain.ground(x, z) else { return .None }
+        if !std.f32.is_finite(h) { return .None }
+        let eps = 0.25f32
+        let hx = e.terrain.height(x + eps, z) - e.terrain.height(x - eps, z)
+        let hz = e.terrain.height(x, z + eps) - e.terrain.height(x, z - eps)
+        let n = pe_math.Vec3.new(-hx / (2.0f32 * eps), 1.0f32, -hz / (2.0f32 * eps)).normalize_or_zero()
+        let norm = if n.length_squared() > 0.5f32 { n.to_array() } else { [0.0f32, 1.0f32, 0.0f32] }
+        .Some(Surface { tick: e.tick, wet: 1u32, point: [x, h, z], normal: norm, velocity: [0.0f32; 3] })
+    }
+
+    fn sweep(mut e: LiveWorldEnv, _others: O, previous: [f32; 3], current: [f32; 3], rule: PlanModule, owner: u32) -> Option<Surface> {
+        if e.casts_submitted >= e.max_casts {
+            e.casts_denied = sat_add_u32(e.casts_denied, 1u32)
+            return .None
+        }
+        let disp = v3_sub(current, previous)
+        let dist = vfx_root(v3_dot(disp, disp))
+        if !std.f32.is_finite(dist) || dist <= 1.0e-6f32 {
+            return .Some(Surface { tick: e.tick, wet: 0u32, point: [0.0f32; 3], normal: [0.0f32; 3], velocity: [0.0f32; 3] })
+        }
+        e.casts_submitted = sat_add_u32(e.casts_submitted, 1u32)
+        let .Some(physics) = e.physics_opt else {
+            return .Some(Surface { tick: e.tick, wet: 0u32, point: [0.0f32; 3], normal: [0.0f32; 3], velocity: [0.0f32; 3] })
+        }
+        let radius = rule.a[1u64]
+        let layer = std.f32.to_bits(rule.b[0u64])
+        let mask = std.f32.to_bits(rule.b[1u64])
+        let ignore_owner = (rule.mode & COLL_IGNORE_OWNER) != 0u32
+        let sensors = (rule.mode & COLL_SENSORS) != 0u32
+        let ignore: Option<str> = if ignore_owner && owner != 0u32 {
+            e.entity_keys.get_cloned("${owner}")
+        } else {
+            .None
+        }
+        let filter = world.QueryFilter {
+            layer: if layer == 0u32 { 0xffff_ffffu32 } else { layer }
+            mask: if mask == 0u32 { 0xffff_ffffu32 } else { mask }
+            ignore: move ignore
+            sensors
+            terrain: false
+            limit: 1u64
+        }
+        let query = if radius <= 0.0f32 {
+            world.PhysicsQuery.Ray {
+                origin: previous
+                direction: v3_scale(disp, 1.0f32 / dist)
+                distance: dist
+                filter: move filter
+            }
+        } else {
+            world.PhysicsQuery.Sweep {
+                shape: world.Shape.Sphere { radius: if radius > 0.001f32 { radius } else { 0.001f32 } }
+                translation: previous
+                rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+                displacement: disp
+                filter: move filter
+            }
+        }
+        match physics.query(e.terrain, query) {
+            .Ok(hits) => {
+                if !hits.is_empty() {
+                    let h = hits[0u64]
+                    .Some(Surface { tick: e.tick, wet: 1u32, point: h.point, normal: h.normal, velocity: [0.0f32; 3] })
+                } else {
+                    .Some(Surface { tick: e.tick, wet: 0u32, point: [0.0f32; 3], normal: [0.0f32; 3], velocity: [0.0f32; 3] })
+                }
+            }
+            .Err(_) => .None
+        }
+    }
+
+    fn wind(mut e: LiveWorldEnv, others: O, position: [f32; 3]) -> Option<[f32; 3]> {
+        let p = pe_math.Vec3.from_array(position)
+        if world.PluginServices.air(others, p, e.seconds) is .Some(sample) {
+            if sample.wind.is_finite() { return .Some(sample.wind.to_array()) }
+        }
+        .Some(e.fallback_wind(p).to_array())
+    }
+
+    fn cast_counts(e: LiveWorldEnv) -> [u32; 2] { [e.casts_submitted, e.casts_denied] }
+}
+
+// ============================================================================
+// All 29 `world.PluginMethod` Descriptors (21 Commands + 8 Queries)
+// ============================================================================
+
+pub fn vfx_plugin_methods() -> Vec<world.PluginMethod> {
+    [
+        world.PluginMethod {
+            name: "reconfigure", command: true
+            about: r##"Migrate live VFX instances cleanly across a compiled plan replacement."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "play", command: true
+            about: r##"Start a standalone VFX instance at a world position or entity owner."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object","properties":{"status":{"type":"integer"},"handle":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "playSet", command: true
+            about: r##"Start a standalone VFX instance with initial parameter overrides."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object","properties":{"status":{"type":"integer"},"handle":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "start", command: true
+            about: r##"Start a member effect instance from a composed library."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object","properties":{"status":{"type":"integer"},"handle":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "startSet", command: true
+            about: r##"Start a member effect instance with initial parameter overrides."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object","properties":{"status":{"type":"integer"},"handle":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "startPriority", command: true
+            about: r##"Start an effect instance with explicit priority (0..255) and initial parameter overrides."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object","properties":{"status":{"type":"integer"},"handle":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "priority", command: true
+            about: r##"Update admission priority (0..255) for an active VFX instance."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object","properties":{"status":{"type":"integer"},"handle":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "set", command: true
+            about: r##"Set a manual VFX parameter value on an active instance."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object","properties":{"status":{"type":"integer"},"handle":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "choose", command: true
+            about: r##"Select a named enum/curve/gradient/asset choice on an active instance."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object","properties":{"status":{"type":"integer"},"handle":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "burst", command: true
+            about: r##"Queue an explicit particle burst on a specific emitter."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object","properties":{"status":{"type":"integer"},"handle":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "place", command: true
+            about: r##"Move a free VFX instance to a world position."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object","properties":{"status":{"type":"integer"},"handle":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "attach", command: true
+            about: r##"Attach a VFX instance to an entity transform with a local offset."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object","properties":{"status":{"type":"integer"},"handle":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "socket", command: true
+            about: r##"Attach a VFX instance to an animated entity bone/socket."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object","properties":{"status":{"type":"integer"},"handle":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "skin", command: true
+            about: r##"Attach a VFX instance to a 4-bone weighted skinned surface point."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object","properties":{"status":{"type":"integer"},"handle":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "detach", command: true
+            about: r##"Detach a VFX instance from its entity/socket/skin anchor."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object","properties":{"status":{"type":"integer"},"handle":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "pause", command: true
+            about: r##"Pause simulation ticks for a VFX instance."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object","properties":{"status":{"type":"integer"},"handle":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "resume", command: true
+            about: r##"Resume simulation ticks for a paused VFX instance."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object","properties":{"status":{"type":"integer"},"handle":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "stop", command: true
+            about: r##"Stop a VFX instance (0=drain, 1=fade, 2=clear)."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object","properties":{"status":{"type":"integer"},"handle":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "comfort", command: true
+            about: r##"Toggle reduced-flash comfort mode for an active VFX instance."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object","properties":{"status":{"type":"integer"},"handle":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "quality", command: true
+            about: r##"Supply a deterministic reference-view quality score observation."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object","properties":{"status":{"type":"integer"},"handle":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "surface", command: true
+            about: r##"Submit a local water/contact tangent plane for an active instance."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object","properties":{"status":{"type":"integer"},"handle":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "inspect", command: false
+            about: r##"Read lifecycle, transform, binding, quality, and priority state for an instance."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "value", command: false
+            about: r##"Read current/target parameter vector and selected choice key for an instance."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "receipt", command: false
+            about: r##"Read admission receipt for a play/start/burst request ID."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "queuedEvent", command: false
+            about: r##"Read a pending inter-emitter child event group on the committed tick."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "lightStats", command: false
+            about: r##"Read native VFX dynamic point light submission and suppression counts."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "stats", command: false
+            about: r##"Read cumulative and live emitter counters and bounding box metrics."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "particle", command: false
+            about: r##"Inspect a single live particle slot by emitter and live ring index."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "sample", command: false
+            about: r##"Evaluate closed-form analytic particle motion at a given age without stepping."##
+            args_json: r##"{"type":"object"}"##
+            result_json: r##"{"type":"object"}"##
+        },
+    ]
+}
+
+// ============================================================================
+// Trait Implementations (`PluginState`, `PluginServices`, `WorldPlugin<SimState, O>`)
+// ============================================================================
+
+impl pe_plugin.PluginState for SimState {
+    fn snapshot(s: SimState) -> Vec<u8> { pe_plugin.PluginState.snapshot(s.vfx) }
+
+    fn restore(mut s: SimState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        pe_plugin.PluginState.restore(mut s.vfx, bytes)?
+    }
+}
+
+impl world.PluginServices for SimState {
+    fn collect_lights(s: SimState, mut out: Vec<pe_plugin.PluginLight>) {
+        pe_plugin.LightFeed.collect_lights(s.vfx, mut out)
+    }
+}
+
+priv fn vfx_refused(e: VfxError) -> pe_plugin.PluginError {
+    .ValidationFailed { reason: e.message.clone() }
+}
+
+priv fn is_vfx_query(method: str) -> bool {
+    method == "inspect" || method == "value" || method == "receipt" || method == "queuedEvent"
+        || method == "lightStats" || method == "stats" || method == "particle" || method == "sample"
+}
+
+priv fn is_vfx_command(method: str) -> bool {
+    method == "reconfigure" || method == "play" || method == "playSet" || method == "start"
+        || method == "startSet" || method == "startPriority" || method == "priority"
+        || method == "set" || method == "choose" || method == "burst" || method == "place"
+        || method == "attach" || method == "socket" || method == "skin" || method == "detach"
+        || method == "pause" || method == "resume" || method == "stop" || method == "comfort"
+        || method == "quality" || method == "surface"
+}
+
+impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
+    fn id(_p: Sim<O>) -> str { VFX_PLUGIN_ID.clone() }
+
+    fn optional_dependencies(_p: Sim<O>) -> Vec<str> { ["atmosphere", "ocean"] }
+
+    fn is_active(_p: Sim<O>, project: world.Project) -> bool {
+        is_project_active(vfx_project_view_of(project, .None))
+    }
+
+    fn validate_project(_p: Sim<O>, project: world.Project) -> Vec<world.Issue> {
+        let found = validate_project_issues(vfx_project_view_of(project, .None))
+        let out = Vec.with_capacity<world.Issue>(found.len())
+        for i in 0u64..found.len() {
+            out.push(world.Issue { path: found[i].path.clone(), message: found[i].message.clone() })
+        }
+        out
+    }
+
+    fn components(_p: Sim<O>) -> Vec<world.PluginComponent> { script_components() }
+
+    fn methods(_p: Sim<O>) -> Vec<world.PluginMethod> { vfx_plugin_methods() }
+
+    fn start(
+        _p: Sim<O>, project: world.Project, config_json: str, seed: u32, _terrain: world.Terrain,
+    ) -> SimState fails { pe_plugin.PluginError } {
+        let view = vfx_project_view_of(project, .Some(config_json.clone()))
+        let bundle = compile_project_vfx(view) catch { e => fail vfx_refused(e) }
+        let entity_ids = Vec.with_capacity<str>(project.scene.entities.len())
+        for i in 0u64..project.scene.entities.len() {
+            entity_ids.push(project.scene.entities[i].id.clone())
+        }
+        let vfx = VfxState.from_bundle(move bundle, seed, entity_ids.view_of())
+        for i in 0u64..project.scene.entities.len() {
+            let ent = project.scene.entities[i]
+            vfx.register_entity(ent.id, EntityTransform {
+                translation: ent.transform.translation
+                rotation: ent.transform.rotation
+                scale: ent.transform.scale
+            })
+        }
+        SimState {
+            vfx: move vfx
+            air_volumes: clone_air_volumes(project)
+        }
+    }
+
+    fn refresh(
+        _p: Sim<O>, mut state: SimState, _terrain: world.Terrain, physics: world.Physics, poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        refresh_vfx_entity_keys(mut state.vfx, physics, poses)
+    }
+
+    fn pre_physics(
+        _p: Sim<O>, mut state: SimState, at: world.PluginTick, terrain: world.Terrain, others: O,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        refresh_vfx_entity_keys(mut state.vfx, physics, poses)
+        let seconds = (if at.tick > 0u32 { at.tick - 1u32 } else { 0u32 }).to_f32() / HZ
+        let handles = Vec.new<u32>()
+        let positions = Vec.new<[f32; 3]>()
+        for i in 0u64..state.vfx.runtime.instances.len() {
+            if state.vfx.runtime.instances[i].active() {
+                handles.push(state.vfx.runtime.instances[i].handle)
+                positions.push(state.vfx.runtime.instances[i].position())
+            }
+        }
+        let has_plugin_water = world.PluginServices.has_water(others)
+        let has_terrain_water = !(terrain.water is .Dry)
+        if !has_plugin_water && !has_terrain_water { return }
+
+        for i in 0u64..handles.len() {
+            let pos = positions[i]
+            let sample_opt: Option<pe_plugin.WaterSurfaceSample> = if has_plugin_water {
+                world.PluginServices.water(others, pe_math.Vec3.from_array(pos), seconds)
+            } else if has_terrain_water && terrain.water_at(pos[0u64], pos[2u64]) {
+                let w = pe_plugin.WaterSurfaceSample.default()
+                w.height = at.water_y
+                .Some(w)
+            } else {
+                .None
+            }
+            if sample_opt is .Some(samp) {
+                let n = samp.normal.normalize_or_zero()
+                let norm = if n.length_squared() > 0.5f32 { n.to_array() } else { [0.0f32, 1.0f32, 0.0f32] }
+                let _ = state.vfx.runtime.surface(handles[i], Surface {
+                    tick: at.tick
+                    wet: 1u32
+                    point: [pos[0u64], samp.height, pos[2u64]]
+                    normal: norm
+                    velocity: samp.velocity.to_array()
+                })
+            }
+        }
+    }
+
+    fn post_physics(
+        _p: Sim<O>, mut state: SimState, at: world.PluginTick, terrain: world.Terrain, others: O,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        refresh_vfx_entity_keys(mut state.vfx, physics, poses)
+        let need_sweeps = plan_uses_scene_collision(state.vfx.plan)
+        let env = LiveWorldEnv.from_tick(state, at, terrain, physics, poses, need_sweeps)
+        state.vfx.step_tick_env_ctx(at.tick, mut env, others)?
+    }
+
+    fn shift_frame(_p: Sim<O>, mut state: SimState, delta: [f32; 3]) fails { pe_plugin.PluginError } {
+        state.vfx.shift(delta)
+        for i in 0u64..state.air_volumes.len() {
+            state.air_volumes[i].center = v3_add(state.air_volumes[i].center, delta)
+        }
+    }
+
+    fn query(
+        _p: Sim<O>, state: SimState, method: str, args_json: str, _at: world.PluginTick,
+        _terrain: world.Terrain, _others: O, _physics: world.Physics, _poses: world.Poses,
+    ) -> str fails { pe_plugin.PluginError } {
+        if !is_vfx_query(method) {
+            fail pe_plugin.PluginError.UnknownMethod { plugin: VFX_PLUGIN_ID.clone(), method: method.clone() }
+        }
+        let args = if args_json.trim().is_empty() {
+            jobj_empty()
+        } else {
+            parse_json_str(args_json) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } }
+        }
+        let ans = vfx_script_query(state.vfx, method, args) catch {
+            e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message }
+        }
+        jencode(ans)
+    }
+
+    fn command(
+        _p: Sim<O>, mut state: SimState, method: str, args_json: str, at: world.PluginTick,
+        terrain: world.Terrain, others: O, mut physics: world.Physics, mut poses: world.Poses,
+    ) -> str fails { pe_plugin.PluginError } {
+        if !is_vfx_command(method) {
+            fail pe_plugin.PluginError.UnknownMethod { plugin: VFX_PLUGIN_ID.clone(), method: method.clone() }
+        }
+        refresh_vfx_entity_keys(mut state.vfx, physics, poses)
+        let args = if args_json.trim().is_empty() {
+            jobj_empty()
+        } else {
+            parse_json_str(args_json) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } }
+        }
+        let env = LiveWorldEnv.from_tick(state, at, terrain, physics, poses, false)
+        let ans = vfx_script_command_with_env_ctx(mut state.vfx, method, args, mut env, others) catch {
+            e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message }
+        }
+        jencode(ans)
+    }
+}

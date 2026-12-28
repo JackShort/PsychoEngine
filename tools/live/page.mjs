@@ -61,7 +61,10 @@ export function instrument() {
         if(data?.type!=='frame'||!data.observed)return
         for(const entry of data.surveys||[]){
           const match=frames.findLast(s=>s.frame===entry.frame)
-          if(match){match.survey=entry;match.gpuFrame=entry.gpuFrame}
+          if(match){
+            if(entry.unavailable)match.surveyUnavailable=entry.unavailable
+            else{match.survey=entry;match.gpuFrame=entry.gpuFrame}
+          }
         }
         const row=data.observed
         // Bind diagnostic results to the exact submitted frame. An inspect()

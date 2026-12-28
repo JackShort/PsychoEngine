@@ -1,6 +1,7 @@
-/// Material authoring, presets, WGSL identifier checking, color grading, and real GPU block
-/// texture baking (`MLB1` BC7 / ASTC 4x4 / ETC2 RGBA8 via `art.prepare_material_from_tile`)
-/// matching `crates/engine/src/materials.rs` and `crates/engine/src/grading.rs`.
+/// Material authoring, presets, WGSL identifier checking, color grading, and real PBR surface /
+/// GPU block texture baking (`MAT1`, `MVP1` virtual pages, and `MLB1` BC7 / ASTC 4x4 / ETC2 RGBA8
+/// via `packages/art`) matching `crates/engine/src/materials.rs`, `crates/engine/src/surfaces.rs`,
+/// `crates/world/src/materials/bake.rs`, and `crates/engine/src/grading.rs`.
 namespace engine
 
 pub struct MaterialPreset {
@@ -99,7 +100,7 @@ pub struct BakedMaterialResult {
 }
 
 /// Bakes a deterministic procedural material tile into real GPU block formats (`MLB1` BC7,
-/// ASTC 4x4, and ETC2 RGBA8) using pure-Venom `art.prepare_material_from_tile`!
+/// ASTC 4x4, and ETC2 RGBA8) using pure-Venom `art.prepare_material_from_tile`.
 pub fn bake_material_tile(slot: u32, edge: u32, r_base: u8, g_base: u8, b_base: u8, roughness_u8: u8, metallic_u8: u8) -> Result<BakedMaterialResult, EngineFault> {
     if edge < 4u32 || edge > 256u32 || (edge % 4u32) != 0u32 {
         return .Err(EngineFault.new("invalid_request", "material tile edge must be a multiple of 4 in 4..256"))
@@ -136,4 +137,898 @@ pub fn bake_material_tile(slot: u32, edge: u32, r_base: u8, g_base: u8, b_base: 
 
 pub fn inspect_grading(p: Project, rev: str) -> str {
     "{\"revision\":\"${rev}\",\"exposure\":${pe_codec.fmt_f32_shortest(p.game.exposure)},\"grading\":${p.game.grading_json}}"
+}
+
+// ---------------------------------------------------------------------------
+// Real PBR Surface & Texture Baking (`materials.rs` + `surfaces.rs` + `bake.rs`)
+// ---------------------------------------------------------------------------
+
+priv const BAKE_DEFAULT_ROUGHNESS: f32 = 0.55f32
+
+/// Decoded input surface texture layer supplied to `bake_material_planes` for `baseSurface`.
+pub struct BakeSurfaceInput {
+    pub width: u32
+    pub height: u32
+    /// Tightly packed RGBA8 gamma-2 base color + linear alpha (`width * height * 4`).
+    pub color: Vec<u8>
+    /// Tightly packed RGBA8 tangent normal XY, roughness, metallic (`width * height * 4`).
+    pub response: Vec<u8>
+}
+
+pub fn BakeSurfaceInput.from_mat1(raw: [u8]) -> Result<BakeSurfaceInput, EngineFault> {
+    let tiles = art.parse_material_stream(raw) catch {
+        e => return .Err(EngineFault.new("invalid_surface", "cannot parse surface MAT1 stream: ${e}"))
+    }
+    if tiles.is_empty() {
+        return .Err(EngineFault.new("invalid_surface", "surface asset contains no MAT1 tiles"))
+    }
+    let best_idx: u64 = 0u64
+    for i in 1u64..tiles.len() {
+        if tiles[i].edge > tiles[best_idx].edge { best_idx = i }
+    }
+    let decoded = art.decode_material_tile(raw, tiles[best_idx]) catch {
+        e => return .Err(EngineFault.new("invalid_surface", "cannot decode surface MAT1 tile: ${e}"))
+    }
+    .Ok(BakeSurfaceInput {
+        width: decoded.edge
+        height: decoded.edge
+        color: move decoded.color
+        response: move decoded.response
+    })
+}
+
+@derive(Copy, Eq, Show)
+pub struct BakeMaterialOptions {
+    pub edge: u32
+    pub time: f32
+    pub wetness: f32
+    pub tile_scale: f32
+    pub virtual_texture: bool
+    pub slot: Option<u32>
+}
+
+pub fn BakeMaterialOptions.default_with(edge: u32) -> BakeMaterialOptions {
+    BakeMaterialOptions {
+        edge
+        time: 0.0f32
+        wetness: 0.0f32
+        tile_scale: 1.0f32
+        virtual_texture: false
+        slot: .None
+    }
+}
+
+/// Deterministic baked PBR planes (`edge x edge`) matching `crates/world/src/materials/bake.rs::BakedSurface`.
+pub struct BakedSurfacePlanes {
+    pub edge: u32
+    /// RGBA8 gamma-2 RGB + linear alpha (`edge * edge * 4`).
+    pub color: Vec<u8>
+    /// RGBA8 tangent normal XY (0.5 + 0.5*n.xy), roughness, metallic (`edge * edge * 4`).
+    pub response: Vec<u8>
+    /// RGBA8 AO plane (`edge * edge * 4`, default 255).
+    pub ao: Vec<u8>
+    pub has_alpha: bool
+    pub has_emission: bool
+    pub blend: str
+    pub cutoff: f32
+    pub default_flags: u32
+}
+
+pub struct BakedProjectMaterial {
+    pub id: str
+    pub baked_from: str
+    pub edge: u32
+    pub slot: u32
+    pub flags: u32
+    pub mat1_bytes: Vec<u8>
+    pub digest: str
+    pub has_alpha: bool
+    pub has_emission: bool
+    pub is_virtual: bool
+    pub virtual_edge: Option<u32>
+    pub virtual_pages: u64
+    pub levels: Vec<u32>
+    pub bc7_bytes: u64
+    pub astc_bytes: u64
+    pub etc2_bytes: u64
+    pub bc7_digest: str
+    pub astc_digest: str
+    pub etc2_digest: str
+}
+
+pub fn BakedProjectMaterial.to_json(r: BakedProjectMaterial) -> str {
+    let jb = JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"id\":")
+    jb.push_str(r.id)
+    jb.push_raw(",\"bakedFrom\":")
+    jb.push_str(r.baked_from)
+    jb.push_raw(",\"edge\":")
+    jb.push_u64(r.edge.to_u64())
+    jb.push_raw(",\"slot\":")
+    jb.push_u64(r.slot.to_u64())
+    jb.push_raw(",\"flags\":")
+    jb.push_u64(r.flags.to_u64())
+    jb.push_raw(",\"bytes\":")
+    jb.push_u64(r.mat1_bytes.len())
+    jb.push_raw(",\"digest\":")
+    jb.push_str(r.digest)
+    jb.push_raw(",\"hasAlpha\":")
+    jb.push_bool(r.has_alpha)
+    jb.push_raw(",\"hasEmission\":")
+    jb.push_bool(r.has_emission)
+    jb.push_raw(",\"virtual\":")
+    jb.push_bool(r.is_virtual)
+    jb.push_raw(",\"levels\":[")
+    for i in 0u64..r.levels.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_u64(r.levels[i].to_u64())
+    }
+    jb.push_raw("],\"bc7Bytes\":")
+    jb.push_u64(r.bc7_bytes)
+    jb.push_raw(",\"astcBytes\":")
+    jb.push_u64(r.astc_bytes)
+    jb.push_raw(",\"etc2Bytes\":")
+    jb.push_u64(r.etc2_bytes)
+    jb.push_raw(",\"bc7Digest\":")
+    jb.push_str(r.bc7_digest)
+    jb.push_raw(",\"astcDigest\":")
+    jb.push_str(r.astc_digest)
+    jb.push_raw(",\"etc2Digest\":")
+    jb.push_str(r.etc2_digest)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+@inline
+priv fn bake_f32_to_u8(v: f32) -> u8 {
+    if !std.f32.is_finite(v) { return 0u8 }
+    let c = pe_math.f32_clamp(v, 0.0f32, 1.0f32)
+    (c * 255.0f32 + 0.5f32).to_u8()
+}
+
+@inline
+priv fn bake_fract(x: f32) -> f32 {
+    x - std.f32.floor(x)
+}
+
+@inline
+priv fn wrap_coord(c: i64, lim: i64) -> u64 {
+    let m = c % lim
+    if m < 0i64 { (m + lim).to_u64() } else { m.to_u64() }
+}
+
+/// Bilinearly samples a tightly-packed RGBA8 texture with wrapping UV coordinates
+/// matching `crates/world/src/materials/bake.rs::sample_rgba8_bilinear`.
+pub fn sample_rgba8_bilinear(data: [u8], width: u32, height: u32, u: f32, v: f32) -> [f32; 4] {
+    let w = width.to_i64()
+    let h = height.to_i64()
+    let fu = bake_fract(u)
+    let fv = bake_fract(v)
+    let tx = fu * width.to_f32() - 0.5f32
+    let ty = fv * height.to_f32() - 0.5f32
+    let x0 = std.f32.floor(tx).to_i64()
+    let y0 = std.f32.floor(ty).to_i64()
+    let fx = tx - x0.to_f32()
+    let fy = ty - y0.to_f32()
+
+    let ix0 = wrap_coord(x0, w)
+    let ix1 = wrap_coord(x0 + 1i64, w)
+    let iy0 = wrap_coord(y0, h)
+    let iy1 = wrap_coord(y0 + 1i64, h)
+    let wu = width.to_u64()
+
+    let w00 = (1.0f32 - fx) * (1.0f32 - fy)
+    let w10 = fx * (1.0f32 - fy)
+    let w01 = (1.0f32 - fx) * fy
+    let w11 = fx * fy
+    let inv = 1.0f32 / 255.0f32
+
+    let b00 = (iy0 * wu + ix0) * 4u64
+    let b10 = (iy0 * wu + ix1) * 4u64
+    let b01 = (iy1 * wu + ix0) * 4u64
+    let b11 = (iy1 * wu + ix1) * 4u64
+
+    let out: [f32; 4] = [0.0f32; 4]
+    for c in 0u64..4u64 {
+        let v00 = data[b00 + c].to_f32() * inv
+        let v10 = data[b10 + c].to_f32() * inv
+        let v01 = data[b01 + c].to_f32() * inv
+        let v11 = data[b11 + c].to_f32() * inv
+        out[c] = v00 * w00 + v10 * w10 + v01 * w01 + v11 * w11
+    }
+    out
+}
+
+/// Resizes an RGBA8 square image (`src_edge -> dst_edge`) using bilinear/triangle filtering
+/// matching `surfaces.rs::Maps::planes`.
+priv fn resize_rgba8_square(src: [u8], src_edge: u32, dst_edge: u32) -> Vec<u8> {
+    if src_edge == dst_edge {
+        let copy = Vec.with_capacity<u8>(src.len())
+        copy.push_bytes(src)
+        return copy
+    }
+    let n = dst_edge.to_u64()
+    let out = Vec.with_capacity<u8>(n * n * 4u64)
+    let inv = 1.0f32 / dst_edge.to_f32()
+    for y in 0u32..dst_edge {
+        let v = (y.to_f32() + 0.5f32) * inv
+        for x in 0u32..dst_edge {
+            let u = (x.to_f32() + 0.5f32) * inv
+            let s = sample_rgba8_bilinear(src, src_edge, src_edge, u, v)
+            out.push(bake_f32_to_u8(s[0u64]))
+            out.push(bake_f32_to_u8(s[1u64]))
+            out.push(bake_f32_to_u8(s[2u64]))
+            out.push(bake_f32_to_u8(s[3u64]))
+        }
+    }
+    out
+}
+
+/// Evaluates a real project `MaterialAsset` or `MaterialInstance` (or built-in preset name) into
+/// deterministic RGBA8 PBR planes, sampling any referenced `baseSurface` and applying real
+/// linear albedo, roughness, metallic, opacity, wetness, emission, and blend/cutoff settings.
+pub fn bake_material_planes(
+    p: Project,
+    mat_id: str,
+    inputs: pe_codec.SortedMap<BakeSurfaceInput>,
+    opts: BakeMaterialOptions,
+) -> Result<BakedSurfacePlanes, EngineFault> {
+    if opts.edge < 4u32 || opts.edge > 8192u32 || (opts.edge % 2u32) != 0u32 {
+        return .Err(EngineFault.new("invalid_request", "bake edge must be an even integer in 4..8192"))
+    }
+    if !std.f32.is_finite(opts.time) {
+        return .Err(EngineFault.new("invalid_request", "time must be finite"))
+    }
+    if !std.f32.is_finite(opts.wetness) || opts.wetness < 0.0f32 || opts.wetness > 1.0f32 {
+        return .Err(EngineFault.new("invalid_request", "wetness must be finite in [0, 1]"))
+    }
+    if !std.f32.is_finite(opts.tile_scale) || opts.tile_scale < 0.001f32 || opts.tile_scale > 65536.0f32 {
+        return .Err(EngineFault.new("invalid_request", "tileScale must be finite in [0.001, 65536]"))
+    }
+
+    let shelf = shelf_of(p)
+    let resolved_opt = shelf.resolve(mat_id)?
+
+    let base_rgb: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    let rough_base: f32 = BAKE_DEFAULT_ROUGHNESS
+    let metal_base: f32 = 0.0f32
+    let opacity_base: f32 = 1.0f32
+    let em_scale: f32 = 0.0f32
+    let mat_wetness: f32 = 1.0f32
+    let mat_repeat: f32 = 1.0f32
+    let blend: str = "opaque"
+    let cutoff: f32 = 0.0f32
+    let base_surface_id: Option<str> = .None
+
+    if resolved_opt is .Some(res) {
+        if j_opt_str(res, "color") is .Some(hex) {
+            base_rgb = match world.parse_hex_color_linear(hex) {
+                .Ok(c) => c
+                .Err(msg) => return .Err(EngineFault.new("invalid_request", msg))
+            }
+        }
+        rough_base = pe_math.f32_clamp(j_opt_f64(res, "roughness", BAKE_DEFAULT_ROUGHNESS.to_f64()).to_f32(), 0.04f32, 1.0f32)
+        metal_base = pe_math.f32_clamp(j_opt_f64(res, "metallic", 0.0).to_f32(), 0.0f32, 1.0f32)
+        opacity_base = pe_math.f32_clamp(j_opt_f64(res, "opacity", 1.0).to_f32(), 0.0f32, 1.0f32)
+        em_scale = pe_math.f32_max(j_opt_f64(res, "emission", 0.0).to_f32(), 0.0f32)
+        mat_wetness = pe_math.f32_clamp(j_opt_f64(res, "wetness", 1.0).to_f32(), 0.0f32, 1.0f32)
+        mat_repeat = pe_math.f32_max(j_opt_f64(res, "repeat", 1.0).to_f32(), 0.001f32)
+        blend = j_opt_str(res, "blend") ?? "opaque"
+        cutoff = pe_math.f32_clamp(j_opt_f64(res, "cutoff", if blend == "masked" { 0.5 } else { 0.0 }).to_f32(), 0.0f32, 1.0f32)
+        if j_opt_str(res, "baseSurface") is .Some(bs) {
+            if !bs.is_empty() { base_surface_id = .Some(bs) }
+        }
+    } else if find_material_preset(mat_id) is .Some(preset) {
+        base_rgb = match world.parse_hex_color_linear(preset.base_color) {
+            .Ok(c) => c
+            .Err(_) => [0.5f32, 0.5f32, 0.5f32]
+        }
+        rough_base = pe_math.f32_clamp(preset.roughness, 0.04f32, 1.0f32)
+        metal_base = pe_math.f32_clamp(preset.metallic, 0.0f32, 1.0f32)
+        em_scale = pe_math.f32_max(preset.emissive, 0.0f32)
+    } else {
+        return .Err(EngineFault.new("not_found", "unknown material or materialInstance '${mat_id}'"))
+    }
+
+    let has_base_surf = false
+    let bs_w: u32 = 1u32
+    let bs_h: u32 = 1u32
+    let bs_color = Vec.new<u8>()
+    let bs_resp = Vec.new<u8>()
+    if base_surface_id is .Some(bs_id) {
+        let .Some(surf) = inputs.get_view(bs_id) else {
+            return .Err(EngineFault.new("missing_surface", "missing referenced surface asset '${bs_id}'"))
+        }
+        let expected = surf.width.to_u64() * surf.height.to_u64() * 4u64
+        if surf.width == 0u32 || surf.height == 0u32 || surf.color.len() != expected || surf.response.len() != expected {
+            return .Err(EngineFault.new("invalid_surface", "input surface '${bs_id}' dimensions or buffer mismatch"))
+        }
+        has_base_surf = true
+        bs_w = surf.width
+        bs_h = surf.height
+        bs_color.push_bytes(surf.color.view_of())
+        bs_resp.push_bytes(surf.response.view_of())
+    }
+
+    let edge = opts.edge.to_u64()
+    let px_count = edge * edge
+    let color = Vec.with_capacity<u8>(px_count * 4u64)
+    let response = Vec.with_capacity<u8>(px_count * 4u64)
+    let ao = Vec.filled<u8>(px_count * 4u64, 255u8)
+
+    let eff_wetness = pe_math.f32_clamp(opts.wetness * mat_wetness, 0.0f32, 1.0f32)
+    let wet_darken = 1.0f32 - 0.35f32 * eff_wetness
+    let wet_rough = 1.0f32 - 0.72f32 * eff_wetness
+    let scale = pe_math.f32_max(opts.tile_scale * mat_repeat, 0.0001f32)
+    let inv_edge = 1.0f32 / opts.edge.to_f32()
+    let max_em: f32 = 0.0f32
+    let min_alpha: u8 = 255u8
+
+    for py in 0u64..edge {
+        let v = (py.to_f32() + 0.5f32) * inv_edge * scale
+        for px in 0u64..edge {
+            let u = (px.to_f32() + 0.5f32) * inv_edge * scale
+            let b0 = base_rgb[0u64]
+            let b1 = base_rgb[1u64]
+            let b2 = base_rgb[2u64]
+            let r = rough_base
+            let m = metal_base
+            let op = opacity_base
+            let ntx = 0.0f32
+            let nty = 0.0f32
+
+            if has_base_surf {
+                let tex = sample_rgba8_bilinear(bs_color.view_of(), bs_w, bs_h, u, v)
+                let nrm = sample_rgba8_bilinear(bs_resp.view_of(), bs_w, bs_h, u, v)
+                b0 = b0 * tex[0u64] * tex[0u64]
+                b1 = b1 * tex[1u64] * tex[1u64]
+                b2 = b2 * tex[2u64] * tex[2u64]
+                op = pe_math.f32_clamp(op * tex[3u64], 0.0f32, 1.0f32)
+                r = pe_math.f32_clamp(r * nrm[2u64], 0.04f32, 1.0f32)
+                m = pe_math.f32_clamp(m * nrm[3u64], 0.0f32, 1.0f32)
+                let dx = pe_math.f32_max((nrm[0u64] * 255.0f32 - 128.0f32) / 127.0f32, -1.0f32)
+                let dy = pe_math.f32_max((nrm[1u64] * 255.0f32 - 128.0f32) / 127.0f32, -1.0f32)
+                let dz = std.f32.sqrt(pe_math.f32_max(1.0f32 - (dx * dx + dy * dy), 0.035f32))
+                let inv_len = 1.0f32 / std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+                ntx = pe_math.f32_clamp(dx * inv_len, -1.0f32, 1.0f32)
+                nty = pe_math.f32_clamp(dy * inv_len, -1.0f32, 1.0f32)
+            }
+
+            // Apply wetness darkening & specular smoothing on non-metallic surfaces
+            let dielec = 1.0f32 - m
+            b0 = b0 * (1.0f32 - dielec * (1.0f32 - wet_darken))
+            b1 = b1 * (1.0f32 - dielec * (1.0f32 - wet_darken))
+            b2 = b2 * (1.0f32 - dielec * (1.0f32 - wet_darken))
+            r = pe_math.f32_clamp(r * (1.0f32 - dielec * (1.0f32 - wet_rough)), 0.04f32, 1.0f32)
+
+            let em0 = b0 * em_scale
+            let em1 = b1 * em_scale
+            let em2 = b2 * em_scale
+            max_em = pe_math.f32_max(max_em, pe_math.f32_max(em0, pe_math.f32_max(em1, em2)))
+
+            let r8 = bake_f32_to_u8(std.f32.sqrt(pe_math.f32_clamp(b0, 0.0f32, 1.0f32)))
+            let g8 = bake_f32_to_u8(std.f32.sqrt(pe_math.f32_clamp(b1, 0.0f32, 1.0f32)))
+            let b8 = bake_f32_to_u8(std.f32.sqrt(pe_math.f32_clamp(b2, 0.0f32, 1.0f32)))
+            let a8 = bake_f32_to_u8(op)
+            if a8 < min_alpha { min_alpha = a8 }
+            let nx8 = bake_f32_to_u8(0.5f32 + 0.5f32 * ntx)
+            let ny8 = bake_f32_to_u8(0.5f32 + 0.5f32 * nty)
+            let rough8 = bake_f32_to_u8(r)
+            let metal8 = bake_f32_to_u8(m)
+
+            color.push(r8); color.push(g8); color.push(b8); color.push(a8)
+            response.push(nx8); response.push(ny8); response.push(rough8); response.push(metal8)
+        }
+    }
+
+    let has_alpha = min_alpha < 254u8 || blend != "opaque"
+    let default_flags: u32 = if blend == "masked" {
+        art.MAT_FLAG_ALPHA | art.mat_cutout_flags(cutoff)
+    } else if blend == "translucent" || has_alpha {
+        art.MAT_FLAG_ALPHA
+    } else {
+        0u32
+    }
+
+    .Ok(BakedSurfacePlanes {
+        edge: opts.edge
+        color: move color
+        response: move response
+        ao: move ao
+        has_alpha
+        has_emission: max_em > 0.0001f32
+        blend
+        cutoff
+        default_flags
+    })
+}
+
+/// Allocates a free material surface slot (or preserves existing slot for `key`) matching
+/// `crates/engine/src/surfaces.rs::binding`.
+pub fn surface_slot_binding(p: Project, key: str, requested_slot: Option<u32>, default_flags: u32) -> Result<(u32, u32), EngineFault> {
+    let taken = Vec.filled<bool>(art.MAX_LAYERS, false)
+    let prev_slot: Option<u32> = .None
+    let prev_flags: Option<u32> = .None
+    for i in 0u64..p.assets.len() {
+        if p.assets.key_at(i) is .Some(aid) && p.assets.val_at_view(i) is .Some(a) {
+            if a.format != "surface" { continue }
+            if parse_json_obj(a.settings_json) is .Ok(sv) {
+                let s = match j_opt_u64(sv, "slot", art.MAX_LAYERS) { .Ok(v) => v, .Err(_) => art.MAX_LAYERS }
+                let f = match j_opt_u64(sv, "flags", 0u64) { .Ok(v) => v.to_u32(), .Err(_) => 0u32 }
+                if aid == key {
+                    if s < art.MAX_LAYERS { prev_slot = .Some(s.to_u32()) }
+                    prev_flags = .Some(f)
+                } else if s < art.MAX_LAYERS {
+                    taken[s] = true
+                }
+            }
+        }
+    }
+    let is_auto = requested_slot is .None
+    let slot: u32 = match requested_slot {
+        .Some(s) => s
+        .None => match prev_slot {
+            .Some(ps) => ps
+            .None => {
+                let found: Option<u32> = .None
+                for idx in 0u64..art.MAX_LAYERS {
+                    if !taken[idx] { found = .Some(idx.to_u32()); break }
+                }
+                match found {
+                    .Some(s) => s
+                    .None => return .Err(EngineFault.new("limit_exceeded", "all named surface slots are occupied"))
+                }
+            }
+        }
+    }
+    if slot.to_u64() >= art.MAX_LAYERS || taken[slot.to_u64()] {
+        return .Err(EngineFault.new("invalid_request", "missing, invalid or duplicate material slot ${slot}"))
+    }
+    let flags = default_flags
+    if is_auto && (prev_slot is .None || ((prev_flags ?? 0u32) & art.MAT_FLAG_MODEL) != 0u32) {
+        flags = flags | art.MAT_FLAG_MODEL
+    }
+    .Ok((slot, flags))
+}
+
+/// Encodes one RGBA8 color+response plane into a `MAT1` packet matching `surfaces.rs::encode`.
+priv fn encode_one_mat1(edge: u32, slot: u32, flags: u32, color: [u8], response: [u8]) -> Result<Vec<u8>, EngineFault> {
+    let n = edge.to_u64() * edge.to_u64()
+    let rgb = Vec.with_capacity<u8>(n * 3u64)
+    let resp3 = Vec.with_capacity<u8>(n * 3u64)
+    let extra = Vec.with_capacity<u8>(n * 2u64)
+    for i in 0u64..n {
+        let i4 = i * 4u64
+        rgb.push(color[i4]); rgb.push(color[i4 + 1u64]); rgb.push(color[i4 + 2u64])
+        resp3.push(response[i4]); resp3.push(response[i4 + 1u64]); resp3.push(response[i4 + 2u64])
+        extra.push(color[i4 + 3u64]); extra.push(response[i4 + 3u64])
+    }
+    let jpg_c = art.jpeg_encode_baseline(rgb.view_of(), edge, edge, 3u8, 89u32) catch {
+        e => return .Err(EngineFault.new("encode_failed", "failed encoding MAT1 color JPEG: ${e}"))
+    }
+    let jpg_r = art.jpeg_encode_baseline(resp3.view_of(), edge, edge, 3u8, 88u32) catch {
+        e => return .Err(EngineFault.new("encode_failed", "failed encoding MAT1 response JPEG: ${e}"))
+    }
+    let def_extra = pe_codec.asset_deflate(extra.view_of(), 5u8)
+    .Ok(art.write_mat1_packet(slot, edge, flags, jpg_c.view_of(), jpg_r.view_of(), def_extra.view_of()))
+}
+
+/// Encodes one virtual texture mip level (`edge >> level`) into `MVP1` bordered tile pages
+/// matching `surfaces.rs::cut_level`.
+priv fn encode_virtual_level_pages(edge: u32, level: u32, flags: u32, color: [u8], response: [u8]) -> Result<Vec<u8>, EngineFault> {
+    let n = edge >> level
+    let side = art.vt_side(edge, level)
+    let span = art.vt_tiles(edge, level) / side
+    let out = Vec.new<u8>()
+    let slot_px = (art.VT_SLOT * art.VT_SLOT).to_u64()
+    for gy in 0u32..span {
+        for gx in 0u32..span {
+            let planes = Vec.with_capacity<Vec<u8>>((side * side * art.VT_PLANES).to_u64())
+            for ty in (gy * side)..((gy + 1u32) * side) {
+                for tx in (gx * side)..((gx + 1u32) * side) {
+                    let a = art.vt_window(color, n, tx, ty)
+                    let b = art.vt_window(response, n, tx, ty)
+                    let c3 = Vec.with_capacity<u8>(slot_px * 3u64)
+                    let r3 = Vec.with_capacity<u8>(slot_px * 3u64)
+                    let e2 = Vec.with_capacity<u8>(slot_px * 2u64)
+                    for i in 0u64..slot_px {
+                        let i4 = i * 4u64
+                        c3.push(a[i4]); c3.push(a[i4 + 1u64]); c3.push(a[i4 + 2u64])
+                        r3.push(b[i4]); r3.push(b[i4 + 1u64]); r3.push(b[i4 + 2u64])
+                        e2.push(a[i4 + 3u64]); e2.push(b[i4 + 3u64])
+                    }
+                    let jc = art.jpeg_encode_baseline(c3.view_of(), art.VT_SLOT, art.VT_SLOT, 3u8, 89u32) catch {
+                        e => return .Err(EngineFault.new("encode_failed", "failed encoding MVP1 color tile: ${e}"))
+                    }
+                    let jr = art.jpeg_encode_baseline(r3.view_of(), art.VT_SLOT, art.VT_SLOT, 3u8, 88u32) catch {
+                        e => return .Err(EngineFault.new("encode_failed", "failed encoding MVP1 response tile: ${e}"))
+                    }
+                    let de = pe_codec.asset_deflate(e2.view_of(), 5u8)
+                    planes.push(move jc)
+                    planes.push(move jr)
+                    planes.push(move de)
+                }
+            }
+            let page = art.write_virtual_page(edge, level, gx, gy, flags, art.VT_PLANES, planes.view_of())
+            out.push_bytes(page.view_of())
+        }
+    }
+    .Ok(move out)
+}
+
+/// Encodes `BakedSurfacePlanes` into a complete `MAT1` (+ optional detail / `MVP1` virtual pages)
+/// surface asset stream matching `crates/engine/src/surfaces.rs::Maps::encode` 1:1.
+pub fn encode_surface_mat1_stream(
+    planes: BakedSurfacePlanes,
+    slot: u32,
+    flags: u32,
+    texture_edge: u32,
+    virtual_req: bool,
+) -> Result<Vec<u8>, EngineFault> {
+    if slot.to_u64() >= art.MAX_LAYERS {
+        return .Err(EngineFault.new("invalid_request", "material slot ${slot} exceeds MAX_LAYERS"))
+    }
+    if !art.valid_material_flags(flags) {
+        return .Err(EngineFault.new("invalid_request", "invalid material flags ${flags}"))
+    }
+    let valid_edge = texture_edge == 512u32 || texture_edge == 1024u32 || texture_edge == 2048u32 || texture_edge == 4096u32 || texture_edge == 8192u32
+    if !valid_edge {
+        return .Err(EngineFault.new("invalid_request", "textureEdge must be 512, 1024, 2048, 4096 or 8192"))
+    }
+    let out = Vec.new<u8>()
+
+    // 1. Base 64 / 256 / 512 MAT1 stack
+    if (flags & art.MAT_FLAG_ALPHA) != 0u32 {
+        // Alpha/cutout surfaces build 512->256->64 from one padded source so silhouette coverage holds.
+        let c512 = resize_rgba8_square(planes.color.view_of(), planes.edge, 512u32)
+        let r512 = resize_rgba8_square(planes.response.view_of(), planes.edge, 512u32)
+        art.pad_tile(mut c512.items.slice_mut(0u64, c512.len()), mut r512.items.slice_mut(0u64, r512.len()), 512u64)
+        let levels = art.tile_build_levels(art.MaterialTile { slot, edge: 512u32, flags, color: move c512, response: move r512 })
+        let want: [u32; 3] = [64u32, 256u32, 512u32]
+        for wi in 0u64..3u64 {
+            for li in 0u64..levels.len() {
+                if levels[li].edge == want[wi] {
+                    let pkt = encode_one_mat1(want[wi], slot, flags, levels[li].color.view_of(), levels[li].response.view_of())?
+                    out.push_bytes(pkt.view_of())
+                    break
+                }
+            }
+        }
+    } else {
+        let base_edges: [u32; 3] = [64u32, 256u32, 512u32]
+        for i in 0u64..3u64 {
+            let n = base_edges[i]
+            let cn = resize_rgba8_square(planes.color.view_of(), planes.edge, n)
+            let rn = resize_rgba8_square(planes.response.view_of(), planes.edge, n)
+            let pkt = encode_one_mat1(n, slot, flags, cn.view_of(), rn.view_of())?
+            out.push_bytes(pkt.view_of())
+        }
+    }
+
+    // 2. Detail (1024/2048) or Virtual Texture (`MVP1`, 1024..8192) extension
+    if texture_edge > 512u32 {
+        let limit = if planes.edge < texture_edge { planes.edge } else { texture_edge }
+        let use_virtual = texture_edge >= 4096u32 || virtual_req
+        if use_virtual {
+            let v_edge: Option<u32> = .None
+            let v_edges: [u32; 4] = [8192u32, 4096u32, 2048u32, 1024u32]
+            for i in 0u64..4u64 {
+                if v_edges[i] <= limit { v_edge = .Some(v_edges[i]); break }
+            }
+            if v_edge is .Some(ve) {
+                let lvls = art.vt_levels(ve)
+                if (flags & art.MAT_FLAG_ALPHA) != 0u32 {
+                    let cv = resize_rgba8_square(planes.color.view_of(), planes.edge, ve)
+                    let rv = resize_rgba8_square(planes.response.view_of(), planes.edge, ve)
+                    art.pad_tile(mut cv.items.slice_mut(0u64, cv.len()), mut rv.items.slice_mut(0u64, rv.len()), ve.to_u64())
+                    let mips = art.tile_build_levels(art.MaterialTile { slot: 0u32, edge: ve, flags, color: move cv, response: move rv })
+                    for l in 0u32..lvls {
+                        let target_side = ve >> l
+                        for mi in 0u64..mips.len() {
+                            if mips[mi].edge == target_side {
+                                let pages = encode_virtual_level_pages(ve, l, flags, mips[mi].color.view_of(), mips[mi].response.view_of())?
+                                out.push_bytes(pages.view_of())
+                                break
+                            }
+                        }
+                    }
+                } else {
+                    for l in 0u32..lvls {
+                        let target_side = ve >> l
+                        let cl = resize_rgba8_square(planes.color.view_of(), planes.edge, target_side)
+                        let rl = resize_rgba8_square(planes.response.view_of(), planes.edge, target_side)
+                        let pages = encode_virtual_level_pages(ve, l, flags, cl.view_of(), rl.view_of())?
+                        out.push_bytes(pages.view_of())
+                    }
+                }
+            }
+        } else {
+            let d_edge: Option<u32> = if limit >= 2048u32 { .Some(2048u32) } else if limit >= 1024u32 { .Some(1024u32) } else { .None }
+            if d_edge is .Some(de) {
+                let cd = resize_rgba8_square(planes.color.view_of(), planes.edge, de)
+                let rd = resize_rgba8_square(planes.response.view_of(), planes.edge, de)
+                let pkt = encode_one_mat1(de, slot, flags, cd.view_of(), rd.view_of())?
+                out.push_bytes(pkt.view_of())
+            }
+        }
+    }
+
+    .Ok(move out)
+}
+
+/// Bakes a real resolved project material or preset into `MLB1` GPU block formats (BC7, ASTC 4x4,
+/// ETC2 RGBA8) via `art.prepare_material_from_tile` using the material's real color, roughness,
+/// metallic, wetness, opacity, and referenced `baseSurface` (no fixed stand-in colors!).
+pub fn bake_project_material_mlb1(
+    p: Project,
+    mat_id: str,
+    slot: u32,
+    edge: u32,
+    inputs: pe_codec.SortedMap<BakeSurfaceInput>,
+) -> Result<BakedMaterialResult, EngineFault> {
+    if edge < 4u32 || edge > 256u32 || (edge % 4u32) != 0u32 {
+        return .Err(EngineFault.new("invalid_request", "material tile edge must be a multiple of 4 in 4..256"))
+    }
+    let opts = BakeMaterialOptions.default_with(edge)
+    let planes = bake_material_planes(p, mat_id, inputs, opts)?
+    let tile = art.MaterialTile {
+        slot
+        edge
+        flags: planes.default_flags
+        color: move planes.color
+        response: move planes.response
+    }
+    let mlb_bc7 = art.prepare_material_from_tile(tile, .Bc7, edge)
+    let mlb_astc = art.prepare_material_from_tile(tile, .Astc4x4, edge)
+    let mlb_etc2 = art.prepare_material_from_tile(tile, .Etc2Rgba8, edge)
+    .Ok(BakedMaterialResult {
+        slot
+        edge
+        bc7_bytes: mlb_bc7.len()
+        astc_bytes: mlb_astc.len()
+        etc2_bytes: mlb_etc2.len()
+        bc7_digest: pe_codec.digest(mlb_bc7.view_of())
+        astc_digest: pe_codec.digest(mlb_astc.view_of())
+        etc2_digest: pe_codec.digest(mlb_etc2.view_of())
+    })
+}
+
+/// Loads referenced `baseSurface` asset streams for `mat_id` from `inline_blobs` or `root_opt`.
+priv fn collect_material_inputs(
+    p: Project,
+    mat_id: str,
+    root_opt: Option<str>,
+    inline_blobs: pe_codec.SortedMap<Vec<u8>>,
+) -> Result<pe_codec.SortedMap<BakeSurfaceInput>, EngineFault> needs { std.sys.Fs } {
+    let out = pe_codec.SortedMap.new<BakeSurfaceInput>()
+    let shelf = shelf_of(p)
+    let .Some(res) = shelf.resolve(mat_id)? else { return .Ok(move out) }
+    let needed = Vec.new<str>()
+    if j_opt_str(res, "baseSurface") is .Some(bs) {
+        if !bs.is_empty() { needed.push(bs) }
+    }
+    if res.get_view("params") is .Some(.Object { keys: _, values }) {
+        for i in 0u64..values.len() {
+            if values[i] is .Str { value } {
+                if !value.is_empty() && p.assets.contains(value) {
+                    if p.assets.get_view(value) is .Some(a) && a.format == "surface" {
+                        needed.push(value.clone())
+                    }
+                }
+            }
+        }
+    }
+    for i in 0u64..needed.len() {
+        let sid = needed[i]
+        if out.contains(sid) { continue }
+        let raw_opt: Option<Vec<u8>> = match inline_blobs.get_view(sid) {
+            .Some(v) => {
+                let copy = Vec.with_capacity<u8>(v.len())
+                copy.push_bytes(v.view_of())
+                .Some(move copy)
+            }
+            .None => match p.assets.get_view(sid) {
+                .Some(asset) => match root_opt {
+                    .Some(root) => {
+                        let path = resolve_project_path(root, asset.source)?
+                        let bytes = std.sys.Fs.read(path) catch {
+                            std.sys.IoError { .. } => return .Err(EngineFault.new("missing_surface", "cannot read referenced surface asset '${sid}' at '${asset.source}'"))
+                        }
+                        if pe_codec.digest(bytes.view_of()) != asset.digest {
+                            return .Err(EngineFault.new("corrupt_asset", "surface asset '${sid}' digest mismatch"))
+                        }
+                        .Some(move bytes)
+                    }
+                    .None => .None
+                }
+                .None => return .Err(EngineFault.new("missing_surface", "missing referenced surface asset '${sid}'"))
+            }
+        }
+        let .Some(raw) = raw_opt else {
+            return .Err(EngineFault.new("missing_surface", "missing bytes for referenced surface asset '${sid}'"))
+        }
+        let _ = out.insert(sid.clone(), BakeSurfaceInput.from_mat1(raw.view_of())?)
+    }
+    .Ok(move out)
+}
+
+/// Full 1:1 `material.bake` engine operation matching `crates/engine/src/materials.rs::bake`:
+/// resolves real material/instance properties + `baseSurface`, bakes deterministic PBR planes,
+/// encodes a full `MAT1` (+ optional `MVP1` virtual texture) surface asset AND `MLB1` GPU blocks,
+/// persists `assets/data/<digest>.surface` when `!dryRun` and `root_opt` is set, and registers
+/// `assets/<id>.asset.json` in `p`.
+pub fn bake_project_material(
+    root_opt: Option<str>,
+    mut p: Project,
+    out_id: str,
+    mat_id: str,
+    opts: BakeMaterialOptions,
+    dry_run: bool,
+    inline_blobs: pe_codec.SortedMap<Vec<u8>>,
+) -> Result<BakedProjectMaterial, EngineFault> needs { std.sys.Fs } {
+    let clean_id = check_id(out_id)?
+    if p.materials.contains(clean_id) || p.material_instances.contains(clean_id) {
+        return .Err(EngineFault.new("invalid_request", "baked surface ID '${clean_id}' collides with an existing material or materialInstance"))
+    }
+    let valid_edge = opts.edge == 512u32 || opts.edge == 1024u32 || opts.edge == 2048u32 || opts.edge == 4096u32 || opts.edge == 8192u32
+    if !valid_edge {
+        return .Err(EngineFault.new("invalid_request", "edge must be 512, 1024, 2048, 4096 or 8192"))
+    }
+
+    let inputs = collect_material_inputs(p, mat_id, root_opt, inline_blobs)?
+    let planes = bake_material_planes(p, mat_id, inputs, opts)?
+    let (slot, flags) = surface_slot_binding(p, clean_id, opts.slot, planes.default_flags)?
+    let content = encode_surface_mat1_stream(planes, slot, flags, opts.edge, opts.virtual_texture)?
+
+    // Validate resulting MAT1 + MVP1 stream via packages/art
+    let spans = art.parse_material_stream(content.view_of()) catch {
+        e => return .Err(EngineFault.new("encode_failed", "baked MAT1 stream failed validation: ${e}"))
+    }
+    let levels = Vec.with_capacity<u32>(spans.len())
+    for i in 0u64..spans.len() { levels.push(spans[i].edge) }
+    let vpages = art.stream_virtual_pages(content.view_of()) catch {
+        e => return .Err(EngineFault.new("encode_failed", "baked MVP1 pages failed validation: ${e}"))
+    }
+    let vt_edge = art.check_virtual_pages(vpages.view_of(), flags) catch {
+        e => return .Err(EngineFault.new("encode_failed", "baked MVP1 page layout invalid: ${e}"))
+    }
+
+    // Prepare MLB1 GPU block encodings (BC7, ASTC 4x4, ETC2 RGBA8) from the real 64x64 base MAT1 tile
+    let base_tile = art.decode_material_tile(content.view_of(), spans[0u64]) catch {
+        e => return .Err(EngineFault.new("encode_failed", "failed decoding base baked MAT1 tile: ${e}"))
+    }
+    let mlb_bc7 = art.prepare_material_from_tile(base_tile, .Bc7, base_tile.edge)
+    let mlb_astc = art.prepare_material_from_tile(base_tile, .Astc4x4, base_tile.edge)
+    let mlb_etc2 = art.prepare_material_from_tile(base_tile, .Etc2Rgba8, base_tile.edge)
+
+    let digest = pe_codec.digest(content.view_of())
+    let is_virtual = vt_edge is .Some(_)
+
+    let sj = JsonOut.with_capacity(512u64)
+    sj.push_raw("{\"slot\":")
+    sj.push_u64(slot.to_u64())
+    sj.push_raw(",\"flags\":")
+    sj.push_u64(flags.to_u64())
+    sj.push_raw(",\"bakedFrom\":")
+    sj.push_str(mat_id)
+    sj.push_raw(",\"edge\":")
+    sj.push_u64(opts.edge.to_u64())
+    sj.push_raw(",\"time\":")
+    sj.push_f32(opts.time)
+    sj.push_raw(",\"wetness\":")
+    sj.push_f32(opts.wetness)
+    sj.push_raw(",\"tileScale\":")
+    sj.push_f32(opts.tile_scale)
+    sj.push_raw(",\"hasAlpha\":")
+    sj.push_bool(planes.has_alpha)
+    sj.push_raw(",\"hasEmission\":")
+    sj.push_bool(planes.has_emission)
+    sj.push_raw(",\"virtual\":")
+    sj.push_bool(is_virtual)
+    sj.push_raw(",\"levels\":[")
+    for i in 0u64..levels.len() {
+        if i > 0u64 { sj.push_byte(44u8) }
+        sj.push_u64(levels[i].to_u64())
+    }
+    sj.push_raw("],\"importer\":1")
+    if (flags & art.MAT_FLAG_MODEL) != 0u32 {
+        sj.push_raw(",\"visualOnly\":true")
+    }
+    if vt_edge is .Some(ve) {
+        let vp_bytes: u64 = 0u64
+        for i in 0u64..vpages.len() { vp_bytes += vpages[i].packet_end - vpages[i].packet_start }
+        sj.push_raw(",\"virtualTexture\":{\"edge\":")
+        sj.push_u64(ve.to_u64())
+        sj.push_raw(",\"pages\":")
+        sj.push_u64(vpages.len())
+        sj.push_raw(",\"tiles\":")
+        sj.push_u64(art.vt_total_tiles(ve).to_u64())
+        sj.push_raw(",\"bytes\":")
+        sj.push_u64(vp_bytes)
+        sj.push_raw(",\"tile\":")
+        sj.push_u64(art.VT_TILE.to_u64())
+        sj.push_raw(",\"border\":")
+        sj.push_u64(art.VT_BORDER.to_u64())
+        sj.push_byte(125u8)
+    }
+    sj.push_byte(125u8)
+    let settings_json = sj.into_str()
+
+    let _ = import_asset_bytes(mut p, clean_id, "surface", content.view_of(), "material.bake", "MIT", true, settings_json)?
+
+    if !dry_run {
+        if root_opt is .Some(root) {
+            let rel = canonical_asset_source(digest, "surface")
+            let full = resolve_project_path(root, rel)?
+            if rsplit_once_byte(full, 47u8) is .Some((par, _)) {
+                std.sys.Fs.make_dir_all(par) catch {
+                    std.sys.IoError { .. } => return .Err(EngineFault.new("io_error", "failed creating '${par}'"))
+                }
+            }
+            std.sys.Fs.write(full, content) catch {
+                std.sys.IoError { .. } => return .Err(EngineFault.new("io_error", "failed writing '${full}'"))
+            }
+        }
+    }
+
+    .Ok(BakedProjectMaterial {
+        id: clean_id
+        baked_from: mat_id.clone()
+        edge: opts.edge
+        slot
+        flags
+        mat1_bytes: move content
+        digest
+        has_alpha: planes.has_alpha
+        has_emission: planes.has_emission
+        is_virtual
+        virtual_edge: vt_edge
+        virtual_pages: vpages.len()
+        levels: move levels
+        bc7_bytes: mlb_bc7.len()
+        astc_bytes: mlb_astc.len()
+        etc2_bytes: mlb_etc2.len()
+        bc7_digest: pe_codec.digest(mlb_bc7.view_of())
+        astc_digest: pe_codec.digest(mlb_astc.view_of())
+        etc2_digest: pe_codec.digest(mlb_etc2.view_of())
+    })
+}
+
+/// Ready-to-wire `material.bake` operation entrypoint for `service.blood`.
+/// Supports full `origin/main` surface baking (`{id, material, edge?, time?, wetness?, tileScale?,
+/// virtual?, slot?, dryRun?}`) as well as direct GPU block baking (`{material?, slot?, edge?}`).
+pub fn handle_material_bake_op(
+    root_opt: Option<str>,
+    mut p: Project,
+    args: std.json.Value,
+) -> Result<str, EngineFault> needs { std.sys.Fs } {
+    if j_opt_str(args, "id") is .Some(out_id) {
+        let mat_id = j_req_str(args, "material")?
+        let edge = (j_opt_u64(args, "edge", 512u64)?).to_u32()
+        let time = j_opt_f64(args, "time", 0.0).to_f32()
+        let wetness = j_opt_f64(args, "wetness", 0.0).to_f32()
+        let tile_scale = j_opt_f64(args, "tileScale", 1.0).to_f32()
+        let virt = j_opt_bool(args, "virtual", false)
+        let dry_run = j_opt_bool(args, "dryRun", false)
+        let slot_opt: Option<u32> = match args.get_view("slot") {
+            .Some(.Null) | .None => .None
+            _ => .Some((j_opt_u64(args, "slot", 0u64)?).to_u32())
+        }
+        let opts = BakeMaterialOptions { edge, time, wetness, tile_scale, virtual_texture: virt, slot: slot_opt }
+        let res = bake_project_material(root_opt, mut p, out_id, mat_id, opts, dry_run, pe_codec.SortedMap.new<Vec<u8>>())?
+        return .Ok(res.to_json())
+    }
+    // Direct MLB1 tile bake using real resolved project material or preset (never hardcoded fixed color!)
+    let slot = (j_opt_u64(args, "slot", 1u64)?).to_u32()
+    let edge = (j_opt_u64(args, "edge", 16u64)?).to_u32()
+    let mat_name = match j_opt_str(args, "material") {
+        .Some(m) => m
+        .None => match p.materials.key_at(0u64) {
+            .Some(k) => k.to_owned()
+            .None => "stone"
+        }
+    }
+    let inputs = collect_material_inputs(p, mat_name, root_opt, pe_codec.SortedMap.new<Vec<u8>>())?
+    let baked = bake_project_material_mlb1(p, mat_name, slot, edge, inputs)?
+    .Ok("{\"material\":\"${mat_name}\",\"slot\":${baked.slot},\"edge\":${baked.edge},\"bc7Bytes\":${baked.bc7_bytes},\"astcBytes\":${baked.astc_bytes},\"etc2Bytes\":${baked.etc2_bytes},\"bc7Digest\":\"${baked.bc7_digest}\",\"astcDigest\":\"${baked.astc_digest}\",\"etc2Digest\":\"${baked.etc2_digest}\"}")
 }

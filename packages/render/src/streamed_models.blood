@@ -1,0 +1,128 @@
+/// Streamed cells feed the same lists as actors in the initial scene. Recipe
+/// changes rebuild the appended part of the cast. Pose changes only replace a
+/// moving actor's parent matrix. A pending model retains its old proxy until
+/// all the pieces of that cell can take over in the same frame.
+namespace pe_render
+
+struct StreamedMotion {
+    actor: u64
+    id: str
+    local: pe_math.Mat4
+}
+
+struct StreamedDraws {
+    signature: u64 = 0u64
+    first: Option<u64> = .None
+    live: pe_codec.SortedMap<bool> = pe_codec.SortedMap.new<bool>()
+    distant: pe_codec.SortedMap<bool> = pe_codec.SortedMap.new<bool>()
+    motion: Vec<StreamedMotion> = []
+    count: u32 = 0u32
+    models: u64 = 0u64
+    remaining: u64 = 0u64
+}
+
+struct StreamedSlot {
+    slot: u32
+    triangles: u64
+    ready: bool
+    page: Option<u32>
+}
+
+fn streamed_slots(scene: SceneModels) -> pe_codec.SortedMap<StreamedSlot> {
+    let slots = pe_codec.SortedMap.new<StreamedSlot>()
+    let atlas = scene.pages[0u64].catalogue
+    for i in 0u64..atlas.cells.len() {
+        let slot = atlas.cells[i].1.slot
+        let n = slot.to_u64()
+        if n >= scene.lists.models.len() || n >= scene.living[0u64].models.len() || n >= atlas.models.len() { continue }
+        let m = scene.lists.models[n]
+        let triangles = 0u64
+        for piece in m.pieces { triangles += piece.count.to_u64() / 3u64 }
+        let _ = slots.insert(atlas.cells[i].0.clone(), StreamedSlot {
+            slot, triangles, ready: m.base is .Some(_), page: atlas.models[n].page
+        })
+    }
+    slots
+}
+
+fn StreamedDraws.begin(mut d: StreamedDraws, mut lists: InstanceLists, signature: u64, tracing: bool) -> SceneCast {
+    let actors = lists.take_actors()
+    if d.first is .Some(first) { actors.truncate(first) }
+    d.first = .Some(actors.len())
+    d.live = pe_codec.SortedMap.new<bool>()
+    d.distant = pe_codec.SortedMap.new<bool>()
+    d.motion.clear()
+    d.count = 0u32
+    d.models = 0u64
+    d.signature = signature
+    d.remaining = if tracing { 6000000u64 } else { 1500000u64 }
+    SceneCast { actors: move actors, shown: [], controllers: [], slabs: SlabRows.new(), posed: 0u32 }
+}
+
+fn StreamedDraws.append_cell(
+    mut d: StreamedDraws, mut cast: SceneCast, scene: SceneModels, slots: pe_codec.SortedMap<StreamedSlot>,
+    visuals: [FarVisualRef], off: pe_math.Vec3, pack: Option<view FarPack>, mut needed: Vec<u32>,
+) -> bool {
+    if visuals.is_empty() { return false }
+    let total = 0u64
+    let ready = true
+    for v in visuals {
+        let .Some(s) = slots.get_view(v.mesh) else { return false }
+        total += s.triangles
+        if !s.ready {
+            ready = false
+            if s.page is .Some(p) && !needed.contains(p) { needed.push(p) }
+        }
+    }
+    let distant = pack is .None
+    if !ready || (distant && total > d.remaining) { return false }
+    let base = cast.actors.len()
+    let before = d.motion.len()
+    let models = 0u64
+    let count = 0u32
+    for v in visuals {
+        let .Some(s) = slots.get_view(v.mesh) else { continue }
+        let at = pe_math.Vec3.from_array(v.translation)
+        let r = far_safe_quat(v.rotation)
+        let place = pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.splat(1.0f32), r, at.add(off))
+        let tag = 2000u32 + cast.actors.len().to_u32()
+        let .Ok(actor) = cast.streamed(v, s.slot, scene.living[0u64].models, scene.books[0u64], tag, place) else {
+            cast.actors.truncate(base)
+            d.motion.truncate(before)
+            return false
+        }
+        if v.actor is .Some(id) && pack is .Some(p) && p.roots.get_view(id) is .Some(root) {
+            let inv = far_safe_quat([root[3u64], root[4u64], root[5u64], root[6u64]]).conjugate()
+            let centre = at.sub(pe_math.Vec3.new(root[0u64], root[1u64], root[2u64]))
+            let local = pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.splat(1.0f32), inv.mul_quat(r), inv.mul_vec3(centre))
+            d.motion.push(StreamedMotion { actor: cast.actors.len(), id: id.clone(), local })
+        }
+        if v.asset is .Some(_) || v.kind == "model" { models += 1u64 }
+        if v.static_placement { count += 1u32 }
+        cast.actors.push(move actor)
+    }
+    if distant { d.remaining -= total } else {
+        d.count += count
+        d.models += models
+    }
+    true
+}
+
+fn StreamedDraws.update(d: StreamedDraws, mut lists: InstanceLists, poses: world.Poses, alpha: f32) {
+    for m in d.motion {
+        let g = m.actor / ACTORS_PER_GROUP
+        let i = m.actor % ACTORS_PER_GROUP
+        let .Some(now) = poses.get_view(m.id) else {
+            lists.groups[g].actors[i].visible = false
+            continue
+        }
+        lists.groups[g].actors[i].visible = now.visible
+        let t = pe_math.Vec3.from_array(now.at.translation)
+        let r = far_safe_quat(now.at.rotation)
+        if poses.before(m.id) is .Some(b) {
+            t = pe_math.Vec3.from_array(b.at.translation).lerp(t, alpha)
+            r = far_safe_quat(b.at.rotation).slerp(r, alpha)
+        }
+        lists.groups[g].actors[i].fallback = pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.splat(1.0f32), r, t).mul_mat4(m.local)
+    }
+}

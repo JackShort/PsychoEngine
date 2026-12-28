@@ -1,0 +1,81 @@
+/// Runtime parameters accepted by native and browser editor sessions.
+namespace world
+
+pub fn project_allows_host_write(project: Project, name: str) -> bool {
+    let .Some(play) = project.game.play else { return false }
+    let .Ok(specs) = try std.json.Value.parse(play.params_json) else { return false }
+    let .Some(spec) = specs.get_view(name) else { return false }
+    if spec.get_view("writers") is .Some(.List { items }) && items.len()>0u64 {
+        for i in 0u64..items.len() {
+            if items[i] is .Str { value } && value=="host" { return true }
+        }
+        return false
+    }
+    true
+}
+
+priv fn parameter_component(name: str, raw: f64, lo: f32, hi: f32) -> Result<f32,str> {
+    if !(raw >= -1e7 && raw<=1e7) { return .Err("parameter ${name} must be finite within ±1e7") }
+    let f = raw.to_f32()
+    if f<lo { return .Err("parameter ${name} value ${f} is below min ${lo}") }
+    if f>hi { return .Err("parameter ${name} value ${f} exceeds max ${hi}") }
+    .Ok(f)
+}
+
+pub fn parse_param_input(name: str, kind: ParamType, min: Option<f32>, max: Option<f32>, raw: std.json.Value) -> Result<ParamValue,str> {
+    let color = kind == .Color
+    let lo = min ?? if color { 0.0f32 } else { -1e7f32 }
+    let hi = max ?? if color { 64.0f32 } else { 1e7f32 }
+    if kind == .Bool {
+        let .Bool { value } = raw else { return .Err("parameter ${name} expects a boolean") }
+        return .Ok(.Bool { v:value })
+    }
+    if kind == .Number {
+        let .Some(n) = raw.as_f64() else { return .Err("parameter ${name} expects a number") }
+        return .Ok(.Number { v:parameter_component(name,n,lo,hi)? })
+    }
+    if color && raw is .Str { value } {
+        let .Ok(rgb) = parse_hex_color_linear(value) else { return .Err("parameter ${name} expects #RRGGBB or [r, g, b]") }
+        for i in 0u64..3u64 { let _ = parameter_component(name,rgb[i].to_f64(),lo,hi)? }
+        return .Ok(.Vec3 { v:rgb })
+    }
+    let (ty,expected) = match kind {
+        .Vec2 => ("vec2","[x, y]")
+        .Vec3 => ("vec3","[x, y, z]")
+        .Vec4 => ("vec4","[x, y, z, w]")
+        .Color => ("color","#RRGGBB or [r, g, b]")
+        _ => return .Err("invalid parameter type")
+    }
+    if raw is .List { items } && items.len()==kind.dim().to_u64() {
+        let x = [0.0f32,0.0f32,0.0f32,0.0f32]
+        for i in 0u64..items.len() {
+            let .Some(n) = items[i].as_f64() else { return .Err("non-numeric ${ty}") }
+            x[i] = parameter_component(name,n,lo,hi)?
+        }
+        if items.len()==2u64 { return .Ok(.Vec2 { v:[x[0u64],x[1u64]] }) }
+        if items.len()==3u64 { return .Ok(.Vec3 { v:[x[0u64],x[1u64],x[2u64]] }) }
+        return .Ok(.Vec4 { v:x })
+    }
+    .Err("parameter ${name} expects ${expected}")
+}
+
+pub fn ParamStore.host_value(
+    store: ParamStore, project: Project, name: str, value: std.json.Value,
+) -> Result<ParamValue,str> {
+    let .Some(spec) = store.specs.get_view(name) else { return .Err("unknown runtime parameter \"${name}\"") }
+    if !project_allows_host_write(project,name) { return .Err("host cannot write parameter ${name}") }
+    parse_param_input(name,spec.kind,spec.min,spec.max,value)
+}
+
+test "runtime parameters validate vector components, scalar bounds and color before changing a game" {
+    let .Ok(good) = try std.json.Value.parse("[1, -2]") else { assert false; return }
+    let .Ok(bad) = try std.json.Value.parse("[1, false]") else { assert false; return }
+    assert parse_param_input("p",.Vec2,.None,.None,good).is_ok()
+    assert parse_param_input("p",.Vec2,.None,.None,bad).is_err()
+    assert parse_param_input("p",.Vec2,.Some(0.0f32),.None,good).is_err()
+    assert parse_param_input("p",.Vec3,.None,.None,good).is_err()
+    let c = std.json.Value.Str { value:"#4080ff" }
+    assert parse_param_input("c",.Color,.None,.None,c).is_ok()
+    assert parse_param_input("c",.Color,.None,.Some(0.8f32),c).is_err()
+    assert parse_param_input("c",.Vec3,.None,.None,c).is_err()
+}

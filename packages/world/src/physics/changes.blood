@@ -21,8 +21,16 @@ priv fn Body.check_push(b: Body, v: [f32; 3]) -> Result<(), str> {
 }
 
 /// `turn` counts for a target only.
-fn BodyEntry.check_change(e: BodyEntry, change: BodyChange, v: [f32; 3], turn: [f32; 4]) -> Result<(), str> {
+fn BodyEntry.check_change(e: BodyEntry, change: BodyChange, v: [f32; 3], turn: [f32; 4], plane: Option<Plane>) -> Result<(), str> {
+    if e.cell_owner is .Some(owner) { return .Err("immutable cell collision owned by ${owner}") }
     let still = [0.0f32, 0.0f32, 0.0f32]
+    if plane is .Some(axis) {
+        match change {
+            .Velocity | .Impulse => axis.linear(v)?
+            .Spin | .AngularImpulse => axis.angular(v)?
+            .Target => axis.rotation(turn)?
+        }
+    }
     match change {
         .Velocity => e.body.check_motion(v, still)
         .Spin => e.body.check_motion(still, v)
@@ -31,7 +39,8 @@ fn BodyEntry.check_change(e: BodyEntry, change: BodyChange, v: [f32; 3], turn: [
         .Target => {
             if !(e.body.kind is .Kinematic) { return .Err("Only kinematic bodies accept a target") }
             check_transform(v, turn)?
-            let way = vec3_d(v).sub(vec3_d(e.pose.translation))
+            let delta = vec3_d(v).sub(vec3_d(e.pose.translation))
+            let way = match plane { .Some(axis) => axis.project(delta), .None => delta }
             let arc = rotation_delta(quat_d(e.pose.rotation), quat_d(turn))
             e.body.check_motion(arr_f32(way.scale(HZ.to_f64())), arr_f32(arc.scale(HZ.to_f64())))
         }
@@ -61,7 +70,7 @@ fn BodyEntry.walk(mut e: BodyEntry, request: CharacterMove) -> Result<(), str> {
 
 /// Makes a change that `check_change` has passed. What an impulse would throw too fast goes on at the
 /// limit in the same direction. `Physics.touch` has to follow.
-fn BodyEntry.make_change(mut e: BodyEntry, change: BodyChange, v: [f32; 3], turn: [f32; 4]) {
+fn BodyEntry.make_change(mut e: BodyEntry, change: BodyChange, v: [f32; 3], turn: [f32; 4], plane: Option<Plane>) {
     match change {
         .Velocity => {
             e.pose.velocity = zero3(v)
@@ -82,7 +91,7 @@ fn BodyEntry.make_change(mut e: BodyEntry, change: BodyChange, v: [f32; 3], turn
                 e.pose.velocity = arr_f32(next)
             }
         }
-        .AngularImpulse => { e.twist(vec3_d(v)) }
+        .AngularImpulse => { e.twist(vec3_d(v), plane) }
         .Target => {
             e.target = .Some((zero3(v), unit_quat(turn)))
             e.controller = .None
@@ -91,10 +100,16 @@ fn BodyEntry.make_change(mut e: BodyEntry, change: BodyChange, v: [f32; 3], turn
 }
 
 /// What an angular impulse does to the spin.
-priv fn BodyEntry.twist(mut e: BodyEntry, push: pe_math.DVec3) {
+priv fn BodyEntry.twist(mut e: BodyEntry, push: pe_math.DVec3, plane: Option<Plane>) {
     if dvec3_is_zero(push) || e.body.lock_rotation { return }
-    let axes = turned_axes(e.principal, quat_d(e.pose.rotation))
-    let next = vec3_d(e.pose.angular_velocity).add(turn_tensor(axes, dvec3_recip(e.moments), push))
+    let dw = match plane {
+        .Some(axis) => dvec3_over(push, axis.moment(e.body))
+        .None => {
+            let axes = turned_axes(e.principal, quat_d(e.pose.rotation))
+            turn_tensor(axes, dvec3_recip(e.moments), push)
+        }
+    }
+    let next = vec3_d(e.pose.angular_velocity).add(dw)
     hold_vec(mut next, MAX_SPIN)
     e.pose.angular_velocity = arr_f32(next)
 }
@@ -110,14 +125,16 @@ priv fn BodyEntry.pull(mut e: BodyEntry, force: pe_math.DVec3, torque: pe_math.D
 }
 
 /// From the centre of mass to a place in the world.
-priv fn BodyEntry.lever(e: BodyEntry, point: [f32; 3]) -> pe_math.DVec3 {
-    vec3_d(point).sub(e.center())
+priv fn BodyEntry.lever(e: BodyEntry, point: [f32; 3], plane: Option<Plane>) -> pe_math.DVec3 {
+    let delta = vec3_d(point).sub(e.center())
+    match plane { .Some(axis) => axis.project(delta), .None => delta }
 }
 
 /// `Physics.touch` has to follow.
 fn Physics.change(mut w: Physics, idx: u64, change: BodyChange, v: [f32; 3], turn: [f32; 4]) -> Result<(), str> {
-    w.entries[idx].check_change(change, v, turn)?
-    w.entries[idx].make_change(change, v, turn)
+    let pl = w.config.plane
+    w.entries[idx].check_change(change, v, turn, pl)?
+    w.entries[idx].make_change(change, v, turn, pl)
     .Ok(())
 }
 
@@ -142,9 +159,26 @@ priv fn Physics.change_frame(mut w: Physics, idx: u64, frame: Option<str>) -> Re
     .Ok(())
 }
 
+/// How a kinematic body gets to a place by the next tick. It sweeps there, unless that is
+/// farther than anything moves in one tick. Then it is there at once (`568fdadfe`).
+pub fn Physics.lead(w: Physics, id: str, translation: [f32; 3], rotation: [f32; 4]) -> BodyAction {
+    let far = match w.pose(id) {
+        .Some(p) => {
+            let delta = vec3_d(translation).sub(vec3_d(p.translation))
+            let way = match w.config.plane { .Some(axis) => axis.project(delta), .None => delta }
+            !bounded3(arr_f32(way.scale(HZ.to_f64())), MAX_SPEED)
+        }
+        .None => false
+    }
+    if far { .Teleport { translation, rotation } } else { .KinematicTarget { translation, rotation } }
+}
+
 pub fn Physics.apply(mut w: Physics, id: str, action: BodyAction) -> Result<(), str> {
     let (found, idx) = w.find_body(id)
     if !found { return .Err("Unknown body ${id}") }
+    if w.entries[idx].cell_owner is .Some(owner) { return .Err("${id}: immutable cell collision owned by ${owner}") }
+    let pl = w.config.plane
+    if pl is .Some(axis) { axis.check_action(action)? }
     let upright = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
     let still = [0.0f32, 0.0f32, 0.0f32]
     match action {
@@ -164,14 +198,14 @@ pub fn Physics.apply(mut w: Physics, id: str, action: BodyAction) -> Result<(), 
         .ImpulseAt { impulse, point } => {
             w.entries[idx].body.check_push(impulse)?
             if !bounded3(point, MAX_POSITION) { return .Err("Invalid impulse point") }
-            let around = w.entries[idx].lever(point).cross(vec3_d(impulse))
-            w.entries[idx].make_change(.Impulse, impulse, upright)
-            w.entries[idx].twist(around)
+            let around = w.entries[idx].lever(point, pl).cross(vec3_d(impulse))
+            w.entries[idx].make_change(.Impulse, impulse, upright, pl)
+            w.entries[idx].twist(around, pl)
         }
         .ForceAt { force, point } => {
             w.entries[idx].body.check_push(force)?
             if !bounded3(point, MAX_POSITION) { return .Err("Invalid force point") }
-            let around = w.entries[idx].lever(point).cross(vec3_d(force))
+            let around = w.entries[idx].lever(point, pl).cross(vec3_d(force))
             w.entries[idx].pull(vec3_d(force), around)?
         }
         .Rotation { rotation } => {
@@ -191,10 +225,21 @@ pub fn Physics.apply(mut w: Physics, id: str, action: BodyAction) -> Result<(), 
             w.entries[idx].pose.grounded = false
             w.entries[idx].pose.support = .None
             w.entries[idx].pose.movement = .None
+            w.entries[idx].pose.wheels.clear()
             w.entries[idx].target = .None
             w.entries[idx].controller = .None
         }
         .MoveAndSlide { request } => { w.entries[idx].walk(request)? }
+        .Wheel { wheel } => {
+            if !(w.entries[idx].body.kind is .Dynamic) { return .Err("Forces and impulses require a dynamic body") }
+            if w.entries[idx].body.sensor || w.entries[idx].wheels.len() >= MAX_WHEELS {
+                return .Err("Expected a solid chassis with at most ${MAX_WHEELS} wheels")
+            }
+            wheel.validate()?
+            let wc = wheel
+            wc.canonicalize()
+            w.entries[idx].wheels.push(wc)
+        }
         .Frame { frame } => { w.change_frame(idx, frame)? }
         .CollisionFilter { layer, mask, group } => {
             if layer is .Some(n) {
@@ -206,7 +251,7 @@ pub fn Physics.apply(mut w: Physics, id: str, action: BodyAction) -> Result<(), 
         }
         .MassProperties { patch } => {
             // The same again wakes nobody
-            let changed = w.entries[idx].change_mass(patch)?
+            let changed = w.entries[idx].change_mass(patch, pl)?
             if !changed { return .Ok(()) }
         }
         .Enabled { enabled } => {
@@ -215,6 +260,8 @@ pub fn Physics.apply(mut w: Physics, id: str, action: BodyAction) -> Result<(), 
             if !enabled {
                 w.entries[idx].pose.grounded = false
                 w.entries[idx].pose.support = .None
+                w.entries[idx].pose.wheels.clear()
+                w.entries[idx].wheels.clear()
                 w.entries[idx].force = still
                 w.entries[idx].torque = still
                 w.entries[idx].target = .None

@@ -1,0 +1,162 @@
+/// Assemble the stitched walking surface only when the live set or the
+/// floating origin changes. Cache baked cells by global signed coordinates.
+/// Neither the cache nor polygon tables enter a simulation checkpoint.
+namespace world
+
+struct WalkTiles {
+    config: pe_walk.WalkConfig
+    initial: [i32; 3]
+    tiles: pe_codec.SortedMap<pe_walk.NavTile>
+    recent: Vec<str>
+    spare: u64
+}
+
+priv fn WalkTiles.cell_ground(terrain: Terrain, cell: CellCoord) -> Terrain {
+    let .Some(f) = terrain.field else { return terrain.clone_terrain() }
+    let .Some(w) = f.window else { return terrain.clone_terrain() }
+    let n = w.tiles.segments.to_i64()
+    let width = 3u64 * n.to_u64() + 3u64
+    let mid = (width / 2u64).to_i64()
+    let cm = Vec.with_capacity<i16>(width * width)
+    for j in 0u64..width {
+        let gz = cell.z.to_i64() * n + j.to_i64() - mid
+        for i in 0u64..width {
+            let gx = cell.x.to_i64() * n + i.to_i64() - mid
+            let (h, _, _) = w.lattice_at(gx, gz, cell.y, false)
+            cm.push(h)
+        }
+    }
+    let result = Terrain.flat(0.0f32)
+    let start = -mid.to_f32() * f.spacing
+    result.field = .Some(HeightField { columns: width, rows: width, spacing: f.spacing, origin: [start, start], cm: move cm })
+    result.max_grade = terrain.max_grade
+    result.wade_depth = terrain.wade_depth
+    move result
+}
+
+priv fn WalkTiles.bake(
+    cache: WalkTiles, cell: CellCoord, grid: CellGrid, stream: StreamLive, a: Arcade,
+) -> Result<pe_walk.NavTile, str> {
+    let physics = Physics.new(a.physics.config.clone_config())?
+    let offset = stream_offset(cell, stream.origin, grid.size)
+    for i in 0u64..a.physics.entries.len() {
+        let entry = a.physics.entries[i]
+        if !(entry.body.kind is .Static) || entry.body.sensor || !entry.pose.enabled { continue }
+        let excluded = false
+        for id in cache.config.blockers { if id == entry.id { excluded = true; break } }
+        for link in cache.config.links {
+            if link.body is .Some(id) && id == entry.id { excluded = true; break }
+        }
+        if excluded { continue }
+        let p = entry.pose.translation
+        let near = true
+        for j in 0u64..3u64 {
+            p[j] = (p[j].to_f64() - offset[j]).to_f32()
+            if std.f32.abs(p[j]) > 1.5f32 * grid.size.to_f32() { near = false }
+        }
+        if near { physics.insert(entry.id, entry.body, p, entry.pose.rotation)? }
+    }
+    let half = grid.size.to_f32() * 0.5f32
+    let below = cell.y > -2147483648i32 && grid.exists(CellCoord.new(cell.x, cell.y - 1i32, cell.z))
+    let above = cell.y < 2147483647i32 && grid.exists(CellCoord.new(cell.x, cell.y + 1i32, cell.z))
+    let vertical = [if below { -half } else { -1.0e30f32 }, if above { half } else { 1.0e30f32 }]
+    let ground = WalkTiles.cell_ground(a.terrain, cell)
+    match try pe_walk.tile_bake_in(cache.config, grid.size, ground, a.water_y, physics, vertical) {
+        .Ok(tile) => .Ok(move tile)
+        .Err(e) => .Err("navigation tile ${stream_cell_name(cell)}: ${e.message}")
+    }
+}
+
+priv fn WalkTiles.region(
+    mut cache: WalkTiles, grid: CellGrid, stream: StreamLive, a: Arcade,
+) -> Result<pe_walk.NavMesh, str> {
+    let cells = Vec.with_capacity<CellCoord>(stream.cells.len())
+    for r in stream.cells { cells.push(r.cell) }
+    cells.sort_by(|x: CellCoord, y: CellCoord| -> Ordering { pe_walk.cmp_c3(x.to_array(), y.to_array()) })
+    let placed = Vec.with_capacity<pe_walk.PlacedTileInput>(cells.len())
+    let order = Vec.with_capacity<str>(cells.len())
+    let needed = std.Set.new<str>()
+    for c in cells {
+        let key = stream_cell_name(c)
+        let tile = match cache.tiles.remove(key) {
+            .Some(old) => move old
+            .None => cache.bake(c, grid, stream, a)?
+        }
+        placed.push(pe_walk.PlacedTileInput { cell: c.to_array(), tile: move tile })
+        let _ = needed.insert(key.clone())
+        order.push(move key)
+    }
+    let named = Vec.with_capacity<[i32; 3]>(grid.origins.len())
+    for entry in grid.origins { named.push(entry.cell.to_array()) }
+    let built = try pe_walk.assemble_tiles_in(cache.config, grid.size, stream.origin.to_array(), cache.initial, a.water_y, placed.view_of(), named.view_of())
+    for entry in move placed {
+        let key = stream_cell_name(CellCoord.new(entry.cell[0u64],entry.cell[1u64],entry.cell[2u64]))
+        let _ = cache.tiles.insert(move key, move entry.tile)
+    }
+    let limit = if grid.stream is .Some(sc) { sc.budget.navigation_cache_kib.to_u64() * 1024u64 } else { 0u64 }
+    cache.spare = 0u64
+    for i in 0u64..cache.recent.len() {
+        let key = cache.recent[i]
+        if needed.contains(key) { continue }
+        let size = if cache.tiles.get_view(key) is .Some(t) { t.bytes() } else { continue }
+        if cache.spare + size <= limit {
+            cache.spare += size
+            order.push(key.clone())
+        } else {
+            let _ = cache.tiles.remove(key)
+        }
+    }
+    cache.recent = move order
+    let mesh = match built {
+        .Ok(m) => move m
+        .Err(e) => return .Err(e.message.clone())
+    }
+    if grid.stream is .Some(sc) && sc.extent is .Some(e) {
+        let .Some(info) = mesh.tiled_info.take() else { return .Err("missing stitched navigation tables") }
+        info.extent = .Some((e.min.to_array(), e.max.to_array()))
+        mesh.tiled_info = .Some(move info)
+    }
+    .Ok(move mesh)
+}
+
+pub fn Arcade.needs_walk_tiles(a: Arcade) -> bool {
+    a.navigation is .Some(_) && a.runtime.levels is .Some(lv) && lv.stream is .Some(_)
+}
+
+pub fn WalkGround.prepare_stream(mut w: WalkGround, a: Arcade) -> Result<(), str> {
+    let .Some(lv) = a.runtime.levels else { return .Ok(()) }
+    let .Some(grid) = lv.grid else { return .Ok(()) }
+    let .Some(stream) = lv.stream else { return .Ok(()) }
+    if w.level is .Some(l) && l.mesh.tiled_info is .Some(info) && info.origin == stream.origin.to_array()
+        && info.cells.len() == stream.cells.len() {
+        let ready = true
+        for r in stream.cells {
+            if !info.live(r.cell.to_array()) { ready = false; break }
+        }
+        if ready { return .Ok(()) }
+    }
+    let cache = match w.tiles.take() {
+        .Some(c) => move c
+        .None => {
+            let config = if w.level is .Some(l) {
+                l.mesh.config.clone_config()
+            } else if a.walk_settings is .Some(raw) {
+                let value = json_parse(raw)?
+                match try pe_walk.WalkConfig.from_json_value(value) {
+                    .Ok(c) => move c
+                    .Err(e) => return .Err(e.message.clone())
+                }
+            } else { return .Err("navigate needs play.navigation") }
+            let initial = stream.origin.to_array()
+            for k in 0u64..3u64 {
+                initial[k] = (initial[k].to_i64() - std.f64.round(lv.frame_shift[k] / grid.size.to_f64()).to_i64()).to_i32()
+            }
+            WalkTiles { config: move config, initial, tiles: pe_codec.SortedMap.new<pe_walk.NavTile>(), recent: [], spare: 0u64 }
+        }
+    }
+    let result = cache.region(grid, stream, a)
+    w.tiles = .Some(move cache)
+    let mesh = result?
+    w.level = .Some(WalkLevel { mesh: move mesh, terrain: a.terrain.clone_terrain(), water_y: a.water_y })
+    .Ok(())
+}

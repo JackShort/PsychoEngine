@@ -1,0 +1,357 @@
+/// Platform commands from the authored interface. Controls are outside
+/// gameplay until a validated input command is committed to the tape.
+namespace pe_player_desktop
+
+fn desktop_presentation(root:str, project:world.Project) -> std.json.Value needs { std.sys.Fs } {
+    let manifest=text_or("${root}/manifest.json","")
+    if (try std.json.Value.parse(manifest)) is .Ok(v) && v.get_view("presentation") is .Some(p) && p.is_object() {
+        return p.to_owned()
+    }
+    if (try std.json.Value.parse(project.ui)) is .Ok(v) {
+        if v.get_view("presentation") is .Some(p) && p.is_object() { return p.to_owned() }
+        if v.is_object() { return move v }
+    }
+    interface.j_empty_obj()
+}
+
+fn desktop_control_layout(root:str,presentation:std.json.Value) -> str needs { std.sys.Fs } {
+    if presentation.get_view("controls") is .Some(v) && !(v is .Null) { return v.encode() }
+    let text=text_or("${root}/game.json","")
+    if text.is_empty() { text=text_or("${root}/world.json","") }
+    let source=std.json.Value.parse(text) catch { _ => return "null" }
+    let game = if source.get_view("game") is .Some(g) && g.is_object() { g.to_owned() }
+    else if source.get_view("files") is .Some(f) && f.get_view("game.json") is .Some(file) {
+        match file {
+            .Str {value} => std.json.Value.parse(value) catch { _ => return "null" }
+            _ => file.to_owned()
+        }
+    } else { source.clone() }
+    if game.get_view("play") is .Some(play) && play.get_view("controls") is .Some(v) { return v.encode() }
+    "null"
+}
+
+fn DeviceInput.change_controls(mut d:DeviceInput, data:std.json.Value) -> Result<(),str> {
+    let reset=interface.j_get_flag(data,"reset")
+    let reference=interface.j_get_str(data,"ref") ?? ""
+    let proposal=if reset || !d.remap.is_object() { interface.j_empty_obj() } else { d.remap.clone() }
+    let has_map=false
+    if data.get_view("remap") is .Some(.Object {keys,values}) {
+        has_map=true
+        if !reset {
+            for i in 0u64..keys.len() { proposal=interface.j_set(proposal,keys[i],values[i]) }
+        }
+    }
+    if !reset && !has_map && (reference.is_empty() || data.get_view("key") is .None) {
+        return .Err("Expected a binding reference and key")
+    }
+    if !reference.is_empty() {
+        let key=interface.j_get(data,"key")
+        proposal=if key is .Null { interface.j_remove(proposal,reference) } else { interface.j_set(proposal,reference,key) }
+    }
+    let plan=world.ControlPlan.resolve(d.layout,proposal.encode())?
+    d.input.bind(move plan)
+    d.remap=move proposal
+    d.binding_error=""
+    d.binding_mode="memory"
+    d.binding_dirty=true
+    .Ok(())
+}
+
+fn DeviceInput.commit_controls(mut d:DeviceInput, folder:SaveFolder,game:str) needs { std.sys.Fs } {
+    if !d.binding_dirty { return }
+    if d.save_bindings(folder,game) { d.binding_mode="persistent" }
+    else { d.binding_mode="memory" }
+    d.binding_dirty=false
+}
+
+fn DeviceInput.control_model(d:DeviceInput,listening:Option<str>) -> std.json.Value {
+    let out=std.json.Value.parse(d.input.plan.mapping_json()) catch { _ => interface.j_empty_obj() }
+    out=interface.j_set(out,"mode",interface.j_str(d.binding_mode))
+    if d.remap.is_object() { out=interface.j_set(out,"remap",d.remap) }
+    if listening is .Some(reference) { out=interface.j_set(out,"listening",interface.j_str(reference)) }
+    if !d.binding_error.is_empty() { out=interface.j_set(out,"error",interface.j_str(d.binding_error)) }
+    out
+}
+
+fn PlayerUi.ask_binding(mut ui:PlayerUi,mut devices:DeviceInput,data:std.json.Value) {
+    devices.capture=world.Modifiers.none()
+    ui.rebinding=.None
+    let reference=interface.j_get_str(data,"ref") ?? ""
+    if interface.j_get_flag(data,"listen") && !reference.is_empty() {
+        for binding in devices.input.plan.bindings {
+            if binding.reference()==reference {
+                devices.let_go()
+                ui.rebinding=.Some(reference.clone())
+                devices.binding_error=""
+                return
+            }
+        }
+    }
+    if devices.change_controls(data) is .Err(why) { devices.binding_error=why.clone() }
+}
+
+fn PlayerUi.listen_key(mut ui:PlayerUi,mut devices:DeviceInput,ev:pe.ffi.sdl3.PeSdlEvent)->bool {
+    let .Some(reference)=ui.rebinding else {return false}
+    if ev.kind!=pe.ffi.sdl3.EV_KEY_DOWN && ev.kind!=pe.ffi.sdl3.EV_KEY_UP { return false }
+    if devices.capture_key(ev) is .Some(chord) {
+        let request=std.json.object()
+        request.push("ref",interface.j_str(reference))
+        request.push("key",interface.j_str(chord))
+        ui.ask_binding(mut devices,request.finish())
+    }
+    true
+}
+
+fn PlayerUi.apply_display_settings(mut ui:PlayerUi,data:std.json.Value) {
+    let next=ui.viewport_preferences.clone()
+    if data is .Object {keys,values} {
+        if !next.is_object() { next=interface.j_empty_obj() }
+        for i in 0u64..keys.len() { next=interface.j_set(next,keys[i],values[i]) }
+    }
+    let check=interface.Viewport.default()
+    desktop_viewport_settings(mut check,next)
+    if (try check.validate()) is .Err(err) { ui.notice=err.message();return }
+    ui.viewport_preferences=move next
+}
+
+fn desktop_viewport_settings(mut vp:interface.Viewport,data:std.json.Value) {
+    vp.scale=(interface.j_get_f64(data,"scale") ?? vp.scale.to_f64()).to_f32()
+    vp.text_scale=(interface.j_get_f64(data,"textScale") ?? vp.text_scale.to_f64()).to_f32()
+    if interface.j_get_str(data,"locale") is .Some(locale) {vp.locale=locale.clone()}
+    if interface.j_get_str(data,"theme") is .Some(theme) {vp.theme=theme.clone()}
+    vp.reduced_motion=interface.j_get_bool(data,"reducedMotion") ?? vp.reduced_motion
+    vp.contrast=interface.j_get_bool(data,"contrast") ?? vp.contrast
+    vp.screen_reader=interface.j_get_bool(data,"screenReader") ?? vp.screen_reader
+    if data.get_view("variables") is .Some(.Object {keys,values}) {
+        for i in 0u64..keys.len() {
+            if values[i] is .Str {value} {let _=vp.variables.insert(keys[i].clone(),value.clone())}
+        }
+    }
+}
+
+fn DeviceInput.axis_from_menu(mut d:DeviceInput,data:std.json.Value)->bool {
+    let name=interface.j_get_str(data,"name") ?? ""
+    // Same 1–96 byte identifier grammar for menu axes and saved slots.
+    if !is_slot(name) {return false}
+    let value=interface.j_get_f64(data,"value") ?? 0.0f64
+    let level=if std.f64.is_finite(value) { std.f64.clamp(value,-1.0f64,1.0f64) } else { 0.0f64 }
+    d.input.axis(name,level)
+    true
+}
+
+fn MouseHold.ui_value(h:MouseHold,simulated:bool)->std.json.Value {
+    let out=std.json.object()
+    let mode=desktop_cursor_name(h.mode)
+    out.push("mode",interface.j_str(mode))
+    out.push("actual",interface.j_str(h.actual_name()))
+    out.push("supported",interface.j_bool(true))
+    out.push("simulated",interface.j_bool(simulated))
+    out.push("locked",interface.j_bool(h.locked))
+    out.push("pending",interface.j_bool(false))
+    out.push("error",if h.error.is_empty(){std.json.Value.Null}else{interface.j_str(h.error)})
+    out.push("attempts",interface.j_u64(h.attempts))
+    out.finish()
+}
+
+fn PlaySession.refresh_cameras(mut s:PlaySession,project:world.Project,presentation:std.json.Value) {
+    let cameras=std.json.object()
+    let menu=interface.j_get_str(presentation,"openingCamera") ?? ""
+    let base=interface.j_get_str(presentation,"camera") ?? ""
+    let start=std.json.Value.Null
+    let default_view=std.json.Value.Null
+    for entity in project.scene.entities {
+        if entity.camera is .Some(spec) {
+            let lens=world.Lens.opening(project.position(entity),spec.target,spec.fov)
+            lens.cut=false
+            lens.near_meters=spec.near_meters
+            lens.far_meters=spec.far_meters
+            let view=world.PresentationLens {lens,grade:spec.grade,optics:spec.optics}
+            let v=view.value()
+            if start is .Null || entity.id==menu { start=v.clone() }
+            if entity.id==base { default_view=v.clone() }
+            cameras.push(entity.id.clone(),v)
+        }
+    }
+    s.cameras=cameras.finish()
+    s.default_camera=move default_view
+    s.menu_camera=desktop_camera_value(start)
+    if s.follows_default || s.selected_camera is .Null { s.reset_view(.None,true) }
+}
+
+fn PlaySession.reset_view(mut s:PlaySession,id:Option<str>,cut:bool) {
+    let choice=if id is .Some(k) && !k.is_empty() { interface.j_get(s.cameras,k) } else { std.json.Value.Null }
+    let source=if choice.is_object() { choice.clone() } else { s.default_camera.clone() }
+    s.follows_default=!choice.is_object()
+    s.view_camera=desktop_camera_value(source)
+    s.selected_camera=move source
+    s.camera_cut=cut
+    s.arm_listener=.None
+}
+
+fn PlaySession.set_view(mut s:PlaySession,data:std.json.Value)->Result<(),str> {
+    let cut=interface.j_get_flag(data,"cut")
+    let id=interface.j_get_str(data,"id") ?? ""
+    let value=if !id.is_empty() {interface.j_get(s.cameras,id)} else {interface.j_get(data,"lens")}
+    if !value.is_object() {s.reset_view(.None,cut);return .Ok(())}
+    let .Ok(view)=world.PresentationLens.read(value.encode()) else {return .Err("Invalid camera lens")}
+    // Fully validate the override before changing presentation. A camera
+    // command cannot mutate the world camera or its recording digest.
+    view.lens.cut=false
+    s.selected_camera=view.value()
+    s.view_camera=.Some(view)
+    s.camera_cut=cut
+    s.follows_default=false
+    s.arm_listener=.None
+    .Ok(())
+}
+
+priv fn desktop_camera_value(value:std.json.Value)->Option<world.PresentationLens> {
+    if !value.is_object() { return .None }
+    match world.PresentationLens.read(value.encode()) { .Ok(view)=>.Some(view),.Err(_)=>.None }
+}
+
+fn PlaySession.presentation_lens(s:PlaySession)->Option<world.PresentationLens> {
+    if s.mode=="menu" {s.menu_camera} else {s.view_camera}
+}
+
+fn PlaySession.listener_lens(s:PlaySession)->Option<world.Lens> {
+    if s.arm_listener is .Some(arm) { return .Some(arm) }
+    if s.presentation_lens() is .Some(camera) { return .Some(camera.lens) }
+    .None
+}
+
+/// Retain the measured display range when changing the camera's color grade.
+priv fn grade_desktop_lens(mut now:pe_render.Conditions,camera:world.PresentationLens) {
+    if camera.grade is .Some(grade) {
+        let range=now.display[4u64].w
+        now.display=grade.compile().params
+        now.display[4u64].w=range
+        now.adapts=grade.adapts()
+        now.streaks=grade.streaks(camera.optics)
+        now.graded=true
+    }
+    if camera.optics is .Some(o) && o.compile(camera.lens.fov,1.0f32) is .Ok(sharpness) {
+        now.optics=sharpness
+        if camera.grade is .None { now.streaks=world.Grade.default().streaks(camera.optics) }
+    }
+}
+
+fn ShownScene.apply_view(mut scene:ShownScene,camera:Option<world.PresentationLens>) -> Option<pe_render.Conditions> {
+    let .Some(v)=camera else {scene.display_lens=.None;return .None}
+    scene.display_lens=.Some(v.lens)
+    if !scene.stage.is_empty() {
+        let base=scene.stage[0u64].picture.now
+        grade_desktop_lens(mut scene.stage[0u64].picture.now,v)
+        return .Some(base)
+    }
+    if !scene.picture.is_empty() {
+        let base=scene.picture[0u64].now
+        grade_desktop_lens(mut scene.picture[0u64].now,v)
+        return .Some(base)
+    }
+    .None
+}
+
+priv fn restore_desktop_grade(mut now:pe_render.Conditions,base:pe_render.Conditions) {
+    now.display=base.display
+    now.adapts=base.adapts
+    now.streaks=base.streaks
+    now.optics=base.optics
+    now.graded=base.graded
+}
+
+fn ShownScene.restore_view(mut scene:ShownScene,base:Option<pe_render.Conditions>) {
+    let .Some(orig)=base else {return}
+    if !scene.stage.is_empty() {restore_desktop_grade(mut scene.stage[0u64].picture.now,orig)}
+    else if !scene.picture.is_empty() {restore_desktop_grade(mut scene.picture[0u64].now,orig)}
+}
+
+
+/// The menu sees the same bus order as the sound mixer. Keep a raw copy of
+/// any vendor settings, but route each standard level into the live mix.
+const DESKTOP_SOUND_BUSES:[str;5]=["music","ambient","effects","dialogue","ui"]
+
+fn PlayerSettings.adjust_sound(mut prefs:PlayerSettings,data:std.json.Value) {
+    if data is .Object {keys,values} {
+        if !prefs.audio_extras.is_object() { prefs.audio_extras=interface.j_empty_obj() }
+        for i in 0u64..keys.len() {
+            let key=keys[i]
+            if key=="sound" { prefs.sound.on=interface.j_get_bool(data,key) ?? true }
+            else if key=="captions" { prefs.captions=interface.j_get_bool(data,key) ?? true }
+            else if key=="volume" {
+                prefs.sound.volume=std.f64.clamp(interface.j_get_f64(data,key) ?? 0.76f64,0.0f64,1.0f64)
+            } else if sound.Bus.named(key) is .Some(bus) {
+                prefs.sound.levels[bus.index()]=std.f64.clamp(interface.j_get_f64(data,key) ?? 1.0f64,0.0f64,1.0f64)
+            } else { prefs.audio_extras=interface.j_set(prefs.audio_extras,key,values[i]) }
+        }
+    }
+}
+
+fn PlayerSettings.audio_model(prefs:PlayerSettings)->std.json.Value {
+    let result=std.json.object()
+    result.push("sound",interface.j_bool(prefs.sound.on))
+    result.push("volume",interface.j_f64(prefs.sound.volume))
+    for i in 0u64..5u64 { result.push(DESKTOP_SOUND_BUSES[i],interface.j_f64(prefs.sound.levels[i])) }
+    result.push("captions",interface.j_bool(prefs.captions))
+    if prefs.audio_extras is .Object {keys,values} {
+        for i in 0u64..keys.len() { result.push(keys[i],values[i]) }
+    }
+    result.finish()
+}
+
+/// Newest wins, including an empty caption when a named cue stops. Keep the
+/// language object intact so a running menu can switch locales mid-caption.
+fn PlaySession.take_captions(mut s:PlaySession,mut speaker:SoundOutput,now_ns:u64) {
+    let now_ms=now_ns.to_f64()/1_000_000.0f64
+    if now_ms>=s.caption_until_ms { s.caption=.Null }
+    if speaker.conductor.captions.is_empty() { return }
+    let latest=speaker.conductor.captions.pop() catch { _ => return }
+    speaker.conductor.captions.clear()
+    s.caption=std.json.Value.parse(latest.json) catch { _ => .Null }
+    let ms=if latest.ms>0.0f64 && std.f64.is_finite(latest.ms) { latest.ms } else { 2000.0f64 }
+    s.caption_until_ms=now_ms+ms
+}
+
+fn PlaySession.caption_value(s:PlaySession)->std.json.Value {
+    if s.caption is .Null { return interface.j_str("") }
+    s.caption.clone()
+}
+
+fn desktop_cursor_name(mode:world.CursorMode)->str {
+    match mode { .Hidden=>"hidden",.Captured=>"captured",.Visible=>"visible" }
+}
+
+fn PlayerSettings.set_cursor(mut prefs:PlayerSettings,mode:world.CursorMode,wanted:str) {
+    prefs.cursor_preference=if wanted=="default" { .None } else { .Some(mode) }
+}
+
+
+/// Desktop simulation commits input synchronously. With no complete tick,
+/// the pending sample remains visible. A multi-tick catch-up consumed it
+/// on the first tick, so the last interpolated tick has no remaining turn.
+@derive(Copy)
+struct DesktopLook {
+    config: Option<world.LookPreview> = .None
+    pending: [f64;2] = [0.0f64;2]
+    previous: [f64;2] = [0.0f64;2]
+}
+
+fn DesktopLook.sample(mut turn:DesktopLook,cfg:Option<world.LookPreview>,offer:world.InputOffer,ticks:u32) {
+    turn.config=cfg
+    if cfg is .None {
+        turn.pending=[0.0f64;2]
+        turn.previous=[0.0f64;2]
+        return
+    }
+    let pulse=[offer.once.get_cloned("lookDX") ?? 0.0f64,offer.once.get_cloned("lookDY") ?? 0.0f64]
+    if ticks==0u32 {turn.pending=pulse}
+    else {
+        turn.pending=[0.0f64;2]
+        turn.previous=if ticks==1u32 {pulse} else {[0.0f64;2]}
+    }
+}
+
+fn DesktopLook.display(turn:DesktopLook,alpha:f32,cut:bool)->Option<pe_render.LookPreview> {
+    let .Some(config)=turn.config else {return .None}
+    pe_render.LookPreview.continuous(config,turn.pending,turn.previous,alpha.to_f64(),cut)
+}

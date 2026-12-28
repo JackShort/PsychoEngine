@@ -3,6 +3,7 @@
 import argparse
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 if __package__:
@@ -23,11 +24,41 @@ def _recorded_target(path):
     head = path.read_text(encoding="utf-8", errors="replace").splitlines()[:2]
     if not head:
         return None
-    match = re.match(r"^PsychoEngine Native Distribution for ([a-z0-9_-]+)$", head[0].strip())
+    match = re.match(r"^PsychoEngine desktop player for ([a-z0-9_-]+)$", head[0].strip())
     return match.group(1) if match else None
 
 
-def render(book, root=ROOT):
+def zig_runtime(prefix=None):
+    """Notices of the C runtime that Zig links into a windows-gnu player.
+
+    The linker map is not read. Every notice in the runtime's source that names
+    a copyright holder is kept, linked or not.
+    """
+    if prefix is None:
+        try:
+            text = subprocess.run(["zig", "env"], capture_output=True, text=True, check=True).stdout
+        except (OSError, subprocess.CalledProcessError):
+            raise licenses.InventoryError("Zig is required for the notices of a windows-gnu player")
+        found = re.search(r'"?lib_dir"?\s*[=:]\s*"([^"]+)"', text)
+        require(found, "could not locate Zig's library folder")
+        prefix = Path(found[1])
+    grant = next((p for p in (prefix.parent / "LICENSE", prefix.parent.parent / "LICENSE") if p.is_file()), None)
+    require(grant, "missing Zig license")
+    rows = [("Zig compiler runtime", grant.read_bytes())]
+    for name, title in [("libcxx", "LLVM C++ library"), ("libcxxabi", "LLVM C++ ABI library"), ("libunwind", "LLVM unwinder")]:
+        rows.append((title, (prefix / name / "LICENSE.TXT").read_bytes()))
+    mingw = prefix / "libc/mingw"
+    rows.append(("MinGW-w64 runtime", (mingw / "COPYING").read_bytes()))
+    seen = {}
+    for path in sorted(p for p in mingw.rglob("*") if p.suffix in (".c", ".h", ".S") and p.is_file()):
+        for comment in re.findall(rb"/\*.*?\*/", path.read_bytes(), re.S):
+            if re.search(rb"(?i)copyright\s*(?:\(c\)|\d{4})", comment):
+                seen.setdefault(comment, path.relative_to(mingw).as_posix())
+    require(len(seen) > 5, "incomplete MinGW-w64 source notices")
+    return rows + [("MinGW-w64 " + name, comment) for comment, name in seen.items()]
+
+
+def render(book, root=ROOT, runtime=()):
     first = common.read(root, "LICENSE")
     require(
         first.startswith(b"MIT License\n") and b"Copyright (c) 2026 John Osman-Short\n" in first,
@@ -54,7 +85,7 @@ def render(book, root=ROOT):
     ]
     require({"abi", "gpu"} <= {p["name"] for p in native_vendored}, "incomplete Venom vendored pkg/* set")
 
-    title = "PsychoEngine Native Distribution for " + target
+    title = "PsychoEngine desktop player for " + target
     lines = [
         title,
         "=" * len(title),
@@ -169,6 +200,11 @@ def render(book, root=ROOT):
             *("  " + line for line in font["copyright"]),
         ]
 
+    if runtime:
+        lines += ["", "C and C++ Runtime", "Linked into the program from Zig's distribution of MinGW-w64 and LLVM."]
+        for rt_title, raw in runtime:
+            lines.append(f"  [{texts.setdefault(raw, 'N%03d' % (1 + len(texts)))}] {rt_title}")
+
     lines += ["", "License and Attribution Texts", "============================="]
     for raw, label in texts.items():
         common.append_text(lines, f"[{label}]", raw)
@@ -179,8 +215,8 @@ def render(book, root=ROOT):
     return body, open_review
 
 
-def check(root, book, rel=DEFAULT_REL):
-    body, review = render(book, root)
+def check(root, book, rel=DEFAULT_REL, runtime=()):
+    body, review = render(book, root, runtime=runtime)
     if isinstance(rel, Path) and rel.is_absolute():
         require(not rel.is_symlink() and rel.is_file(), "missing native notice file: " + str(rel))
         actual = rel.read_bytes()
@@ -212,17 +248,18 @@ def main(argv=None):
         target = _recorded_target(target_path)
 
     book = licenses.collect(target)
+    runtime = zig_runtime() if book.data["target"].endswith("-windows-gnu") else ()
     if write_mode:
         target_path.parent.mkdir(parents=True, exist_ok=True)
         require(not target_path.is_symlink(), "refusing to overwrite symlink native notice")
-        body, review = render(book, ROOT)
+        body, review = render(book, ROOT, runtime=runtime)
         target_path.write_bytes(body)
         # Re-verify written bytes immediately.
         rel = target_path.resolve() if args.output is not None else DEFAULT_REL
-        body, review = check(ROOT, book, rel=rel)
+        body, review = check(ROOT, book, rel=rel, runtime=runtime)
     else:
         rel = target_path.resolve() if args.output is not None else DEFAULT_REL
-        body, review = check(ROOT, book, rel=rel)
+        body, review = check(ROOT, book, rel=rel, runtime=runtime)
 
     print(
         licenses.encoded(

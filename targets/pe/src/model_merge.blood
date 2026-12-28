@@ -1,0 +1,76 @@
+/// The modeler owns generated files and placements. Keep the ordinary
+/// project merge in the engine so custom builds can omit this plugin.
+namespace pe
+
+priv fn model_merge_view(p:engine.Project,revision:str) -> pe_modeler.MergePoint {
+    let point=pe_modeler.MergePoint {
+        revision:revision.clone()
+        game:p.record("game.json") ?? "{}"
+        scene:p.record("scenes/${p.game.scene}.scene.json") ?? "{}"
+    }
+    for i in 0..p.assets.len() {
+        let .Some(asset)=p.assets.val_at_view(i) else {continue}
+        if asset.format!="model" || !asset.settings_json.contains("\"modeler\"") {continue}
+        let .Some(id)=p.assets.key_at(i) else {continue}
+        if p.record("assets/${id}.asset.json") is .Some(text) {
+            let _=point.assets.insert(id.to_owned(),text.clone())
+        }
+    }
+    for i in 0..p.scripts.len() {
+        if p.scripts.key_at(i) is .Some(id) && p.scripts.val_at_view(i) is .Some(source) {
+            let _=point.scripts.insert("scripts/${id}.venom",source.to_owned())
+        }
+    }
+    point
+}
+
+priv fn model_merge_update(p:engine.Project,point:pe_modeler.MergePoint)
+    -> Result<engine.Project,engine.EngineFault> {
+    let adjusted=p.clone_project()
+    let scene="scenes/${p.game.scene}.scene.json"
+    if adjusted.record("game.json")!=.Some(point.game.clone()) {
+        adjusted.put_record("game.json",.Some(point.game.clone()))?
+    }
+    if adjusted.record(scene)!=.Some(point.scene.clone()) {
+        adjusted.put_record(scene,.Some(point.scene.clone()))?
+    }
+    for i in 0..point.writes.len() {
+        adjusted.put_record(point.writes.keys_view()[i],.Some(point.writes.values_view()[i].clone()))?
+    }
+    .Ok(move adjusted)
+}
+
+priv fn model_merge_projects(common:engine.Project,ours:engine.Project,theirs:engine.Project,points:[pe_modeler.MergePoint])
+    -> Result<engine.Project,engine.EngineFault> {
+    let ancestor=model_merge_update(common,points[2])?
+    let left=model_merge_update(ours,points[0])?
+    let right=model_merge_update(theirs,points[1])?
+    engine.merge_projects(ancestor,left,right)
+}
+
+fn model_merge_join(mut ctx:pe_plugin.AuthorCtx,common:engine.Project,ours:engine.Project,theirs:engine.Project,
+    ancestor:str,other:str,args_json:str) -> Result<(engine.Project,str),pe_plugin.PluginError> {
+    ctx.material_masters = ours.materials.clone_map()
+    ctx.material_instances = ours.material_instances.clone_map()
+    for i in 0u64..theirs.materials.len() {
+        let id = theirs.materials.keys_view()[i]
+        if !ctx.material_masters.contains(id) && !common.materials.contains(id) {
+            if theirs.materials.val_at_view(i) is .Some(text) { let _ = ctx.material_masters.insert(id.clone(), text.to_owned()) }
+        }
+    }
+    for i in 0u64..theirs.material_instances.len() {
+        let id = theirs.material_instances.keys_view()[i]
+        if !ctx.material_instances.contains(id) && !common.material_instances.contains(id) {
+            if theirs.material_instances.val_at_view(i) is .Some(text) { let _ = ctx.material_instances.insert(id.clone(), text.to_owned()) }
+        }
+    }
+    let points=Vec.new<pe_modeler.MergePoint>()
+    points.push(model_merge_view(ours,ctx.revision))
+    points.push(model_merge_view(theirs,other))
+    points.push(model_merge_view(common,ancestor))
+    let notes=(try pe_modeler.merge_points(mut ctx,mut points,args_json))?
+    match model_merge_projects(common,ours,theirs,points) {
+        .Ok(project)=>.Ok((project.clone_project(),notes.clone()))
+        .Err(fault)=>.Err(pe_plugin.refused(fault.code,fault.message,fault.detail_json))
+    }
+}

@@ -1,0 +1,486 @@
+/// Solids of revolution with exact curved surfaces (`crates/world/src/physics/curved.rs` of `main`).
+/// A cylinder and a cone are both the convex hull of two coaxial discs, so one support mapping,
+/// one ray test and one set of volume moments serve either shape. Only elementary operations and
+/// square roots are used, on native and wasm32.
+namespace world
+
+pub const UPWARD_AXIS: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+
+@deterministic
+@inline
+pub fn is_centered_f32(v: [f32; 3]) -> bool {
+    v[0u64] == 0.0f32 && v[1u64] == 0.0f32 && v[2u64] == 0.0f32
+}
+
+@deterministic
+@inline
+pub fn is_upright_axis(v: [f32; 3]) -> bool {
+    v[0u64] == 0.0f32 && v[1u64] == 1.0f32 && v[2u64] == 0.0f32
+}
+
+/// The convex hull of a base disc of radius `r` at `c - a * h` and a top disc of radius `top` at
+/// `c + a * h`. A cone has a zero top radius.
+@derive(Copy, Eq, Show)
+pub struct Frustum {
+    pub c: pe_math.DVec3
+    /// Unit axis from the base disc toward the top disc.
+    pub a: pe_math.DVec3
+    pub h: f64
+    pub r: f64
+    pub top: f64
+    /// A unit direction across the axis that turns with the body. Points placed on a rim from it
+    /// stay put on the body from step to step.
+    pub x: pe_math.DVec3
+}
+
+/// Local placement of a cylinder or cone, None for every other shape.
+@deterministic
+pub fn Shape.frustum(s: Shape) -> Option<Frustum> {
+    let (radius, half_height, center, axis, cone) = match s {
+        .Cylinder { radius, half_height, center, axis } => (radius, half_height, center, axis, false)
+        .Cone { radius, half_height, center, axis } => (radius, half_height, center, axis, true)
+        _ => return .None
+    }
+    let r = radius.to_f64()
+    let a = vec3_d(zero3(axis)).normalize()
+    .Some(Frustum {
+        c: vec3_d(zero3(center))
+        a: a
+        h: half_height.to_f64()
+        r: r
+        top: if cone { 0.0 } else { r }
+        x: any_orthonormal_vector(a)
+    })
+}
+
+/// Shapes that carry a prepared solid with derived mass properties.
+@deterministic
+pub fn Shape.is_solid(s: Shape) -> bool {
+    match s {
+        .Convex { .. } | .Compound { .. } | .Cylinder { .. } | .Cone { .. } => true
+        _ => false
+    }
+}
+
+/// Corners of the local bounding box of a cylinder or cone. Other shapes return None.
+@deterministic
+pub fn Shape.revolved_bounds(s: Shape) -> Option<([f32; 3], [f32; 3])> {
+    let .Some(f) = s.frustum() else { return .None }
+    let (lo, hi) = f.bounds_pair()
+    .Some((arr_f32(lo), arr_f32(hi)))
+}
+
+/// Greatest extent of a cylinder or cone along either sense of a local direction, measured from the
+/// body origin.
+@deterministic
+pub fn Shape.revolved_reach(s: Shape, direction: [f32; 3]) -> Option<f32> {
+    let .Some(f) = s.frustum() else { return .None }
+    let d = vec3_d(direction)
+    .Some(pe_math.f64_max(f.extent(d), f.extent(d.neg())).to_f32())
+}
+
+/// The largest signed distance to the caps and the lateral surface of a cylinder or cone at a local
+/// point. Negative inside.
+@deterministic
+pub fn Shape.revolved_distance(s: Shape, point: [f64; 3]) -> Option<f64> {
+    let .Some(f) = s.frustum() else { return .None }
+    .Some(f.outside(pe_math.DVec3.from_array(point)).0)
+}
+
+/// Equal-volume 12-sided convex prism or pyramid proxy mesh for downstream consumers (e.g. ocean).
+@deterministic
+pub fn Shape.revolved_proxy_mesh(s: Shape) -> Option<(Vec<[f32; 3]>, Vec<[u16; 3]>)> {
+    let .Some(f) = s.frustum() else { return .None }
+    let (pts, tris) = f.proxy()
+    let vs = Vec.with_capacity<[f32; 3]>(pts.len())
+    for i in 0u64..pts.len() { vs.push(arr_f32(pts[i])) }
+    let ts = Vec.with_capacity<[u16; 3]>(tris.len())
+    for i in 0u64..tris.len() {
+        ts.push([tris[i][0u64].to_u16(), tris[i][1u64].to_u16(), tris[i][2u64].to_u16()])
+    }
+    .Some((move vs, move ts))
+}
+
+pub fn check_frustum(s: Shape) -> Result<Frustum, str> {
+    let (radius, half_height, center, axis) = match s {
+        .Cylinder { radius, half_height, center, axis } => (radius, half_height, center, axis)
+        .Cone { radius, half_height, center, axis } => (radius, half_height, center, axis)
+        _ => return .Err("Expected a cylinder or cone")
+    }
+    if !physics_within(radius, 0.001f32, 1000.0f32)
+        || !physics_within(half_height, 0.001f32, 1000.0f32)
+        || !bounded3(center, 1000.0f32)
+        || !bounded3(axis, 1.0f32)
+        || std.f64.abs(vec3_d(axis).length_squared() - 1.0) >= 0.001
+    {
+        return .Err("Cylinder and cone require radius and halfHeight 0.001–1000 m, a local center within ±1000 m and a unit axis")
+    }
+    match s.frustum() {
+        .Some(f) => .Ok(f)
+        .None => .Err("Expected a cylinder or cone")
+    }
+}
+
+@deterministic
+@inline
+pub fn Frustum.is_cone(f: Frustum) -> bool { f.top == 0.0 }
+
+@deterministic
+@inline
+pub fn Frustum.placed(f: Frustum, q: pe_math.DQuat, p: pe_math.DVec3) -> Frustum {
+    Frustum {
+        c: p.add(q.mul_vec3(f.c))
+        a: q.mul_vec3(f.a)
+        h: f.h
+        r: f.r
+        top: f.top
+        x: q.mul_vec3(f.x)
+    }
+}
+
+@deterministic
+@inline
+pub fn Frustum.shifted(f: Frustum, d: pe_math.DVec3) -> Frustum {
+    Frustum { c: f.c.add(d), a: f.a, h: f.h, r: f.r, top: f.top, x: f.x }
+}
+
+@deterministic
+@inline
+pub fn Frustum.base(f: Frustum) -> pe_math.DVec3 { f.c.sub(f.a.scale(f.h)) }
+
+@deterministic
+@inline
+pub fn Frustum.tip(f: Frustum) -> pe_math.DVec3 { f.c.add(f.a.scale(f.h)) }
+
+@deterministic
+@inline
+pub fn Frustum.split(f: Frustum, d: pe_math.DVec3) -> (f64, pe_math.DVec3) {
+    let x = d.dot(f.a)
+    (x, d.sub(f.a.scale(x)))
+}
+
+/// Support function about the frustum centre for any, not necessarily unit, direction.
+/// Returns `(value, is_top, radial, s)`.
+@deterministic
+pub fn Frustum.reach(f: Frustum, d: pe_math.DVec3) -> (f64, bool, pe_math.DVec3, f64) {
+    let (x, radial_raw) = f.split(d)
+    let radial = radial_raw.sub(f.a.scale(radial_raw.dot(f.a)))
+    let s = radial.length()
+    if s <= 1.0e-13 * std.f64.abs(x) {
+        radial = pe_math.DVec3.zero()
+        s = 0.0
+    }
+    let high = f.h * x + f.top * s
+    let low = -f.h * x + f.r * s
+    (pe_math.f64_max(high, low), high >= low, radial, s)
+}
+
+@deterministic
+pub fn Frustum.extent(f: Frustum, d: pe_math.DVec3) -> f64 {
+    let (v, _, _, _) = f.reach(d)
+    f.c.dot(d) + v
+}
+
+/// A furthest point along `d`. On a flat cap any point is extreme, so the disc centre stands for
+/// a direction along the axis.
+@deterministic
+pub fn Frustum.support(f: Frustum, d: pe_math.DVec3) -> pe_math.DVec3 {
+    let (_, high, radial, s) = f.reach(d)
+    let end = if high { f.tip() } else { f.base() }
+    let radius = if high { f.top } else { f.r }
+    if s > 0.0 && radius > 0.0 {
+        end.add(radial.scale(radius / s))
+    } else {
+        end
+    }
+}
+
+@deterministic
+pub fn Frustum.bounds_pair(f: Frustum) -> (pe_math.DVec3, pe_math.DVec3) {
+    let (rx_p, _, _, _) = f.reach(pe_math.DVec3.unit_x())
+    let (rx_n, _, _, _) = f.reach(pe_math.DVec3.unit_x().neg())
+    let (ry_p, _, _, _) = f.reach(pe_math.DVec3.unit_y())
+    let (ry_n, _, _, _) = f.reach(pe_math.DVec3.unit_y().neg())
+    let (rz_p, _, _, _) = f.reach(pe_math.DVec3.unit_z())
+    let (rz_n, _, _, _) = f.reach(pe_math.DVec3.unit_z().neg())
+    (
+        pe_math.DVec3 { x: f.c.x - rx_n, y: f.c.y - ry_n, z: f.c.z - rz_n },
+        pe_math.DVec3 { x: f.c.x + rx_p, y: f.c.y + ry_p, z: f.c.z + rz_p },
+    )
+}
+
+@deterministic
+pub fn Frustum.bounds(f: Frustum) -> Bounds {
+    let (lo, hi) = f.bounds_pair()
+    Bounds { min: lo, max: hi }
+}
+
+/// Greatest distance of any point from the origin of this frame.
+@deterministic
+pub fn Frustum.radius(f: Frustum) -> f64 {
+    let best = 0.0
+    let ends: [(pe_math.DVec3, f64); 2] = [(f.base(), f.r), (f.tip(), f.top)]
+    for i in 0u64..2u64 {
+        let (end, radius) = ends[i]
+        let (x, radial) = f.split(end)
+        let y = radial.length() + radius
+        best = pe_math.f64_max(best, x * x + y * y)
+    }
+    std.f64.sqrt(best)
+}
+
+/// Bound on the rate of change of the support function for a spin `w` about the origin of this frame.
+@deterministic
+pub fn Frustum.turning(f: Frustum, w: pe_math.DVec3) -> f64 {
+    w.cross(f.c).length() + std.f64.sqrt(f.h * f.h + f.r * f.r) * w.cross(f.a).length()
+}
+
+@deterministic
+@inline
+priv fn Frustum.taper(f: Frustum) -> (f64, f64) {
+    ((f.r + f.top) * 0.5, (f.top - f.r) / (2.0 * f.h))
+}
+
+/// The largest of the signed distances to the two cap planes and the lateral surface. Negative
+/// inside, like the faces of a polyhedron.
+@deterministic
+pub fn Frustum.outside(f: Frustum, p: pe_math.DVec3) -> (f64, pe_math.DVec3) {
+    let (y, radial) = f.split(p.sub(f.c))
+    let s = radial.length()
+    let (k0, k1) = f.taper()
+    let scale = 1.0 / std.f64.sqrt(1.0 + k1 * k1)
+    let u = if s > 1.0e-300 { dvec3_over(radial, s) } else { any_orthonormal_vector(f.a) }
+    let best_d = (s - (k0 + k1 * y)) * scale
+    let best_n = u.sub(f.a.scale(k1)).scale(scale)
+    let d1 = y - f.h
+    if d1 > best_d {
+        best_d = d1
+        best_n = f.a
+    }
+    let d2 = -y - f.h
+    if d2 > best_d {
+        best_d = d2
+        best_n = f.a.neg()
+    }
+    (best_d, best_n)
+}
+
+/// Clip a segment `origin + t * travel`, `t in [0, 1]`, to the solid. A start inside reports the
+/// nearest surface with fraction zero.
+@deterministic
+pub fn Frustum.ray(f: Frustum, origin: pe_math.DVec3, travel: pe_math.DVec3) -> Option<(f64, pe_math.DVec3, f64)> {
+    let eps = 1.0e-10
+    let (nearest, axis) = f.outside(origin)
+    if nearest <= eps {
+        return .Some((0.0, axis, nearest))
+    }
+    let (y, radial) = f.split(origin.sub(f.c))
+    let (dy, lateral) = f.split(travel)
+    let enter: f64 = 0.0
+    let exit: f64 = 1.0
+    let normal = pe_math.DVec3.zero()
+    let caps: [(f64, f64, pe_math.DVec3); 2] = [
+        (y - f.h, dy, f.a),
+        (-y - f.h, -dy, f.a.neg()),
+    ]
+    for i in 0u64..2u64 {
+        let (d, rate, n) = caps[i]
+        if rate < 0.0 {
+            let t = -d / rate
+            if t > enter {
+                enter = t
+                normal = n
+            }
+        } else if rate > 0.0 {
+            exit = pe_math.f64_min(exit, -d / rate)
+        } else if d > eps {
+            return .None
+        }
+    }
+    if enter > exit + 1.0e-13 { return .None }
+    let (k0, k1) = f.taper()
+    let width = k0 + k1 * y
+    let a = lateral.length_squared() - k1 * k1 * dy * dy
+    let b = radial.dot(lateral) - k1 * dy * width
+    let c = radial.length_squared() - width * width
+    let scale = lateral.length_squared() + k1 * k1 * dy * dy
+    let lo: f64 = -1.0e308
+    let hi: f64 = 1.0e308
+    if std.f64.abs(a) <= 1.0e-14 * scale {
+        if std.f64.abs(b) <= 1.0e-14 * std.f64.sqrt(scale) * (radial.length() + std.f64.abs(width)) {
+            if c > 0.0 { return .None }
+        } else if b < 0.0 {
+            lo = -c / (2.0 * b)
+        } else {
+            hi = -c / (2.0 * b)
+        }
+    } else {
+        let disc = b * b - a * c
+        if disc < 0.0 && a > 0.0 { return .None }
+        let root = std.f64.sqrt(pe_math.f64_max(disc, 0.0))
+        let q = -(b + if b < 0.0 { -root } else { root })
+        let t0 = if q == 0.0 { 0.0 } else { q / a }
+        let t1 = if q == 0.0 { 0.0 } else { c / q }
+        let first = pe_math.f64_min(t0, t1)
+        let second = pe_math.f64_max(t0, t1)
+        if a > 0.0 {
+            lo = first
+            hi = second
+        } else if k1 * dy > 0.0 {
+            lo = second
+        } else {
+            hi = first
+        }
+    }
+    if lo > enter {
+        enter = lo
+        let (_, rad_hit) = f.split(origin.add(travel.scale(lo)).sub(f.c))
+        let s = rad_hit.length()
+        let u = if s > 1.0e-300 { dvec3_over(rad_hit, s) } else { pe_math.DVec3.zero() }
+        normal = u.sub(f.a.scale(k1)).normalize_or_zero()
+    }
+    exit = pe_math.f64_min(exit, hi)
+    if enter > exit + 1.0e-13 || dvec3_is_zero(normal) || enter > 1.0 {
+        return .None
+    }
+    .Some((pe_math.f64_min(enter, 1.0), normal, 0.0))
+}
+
+/// Surface points that can first meet a height field or a plane: the exact lowest point, four
+/// points around each rim and the apex. A curved field also probes the cap centres and the lateral
+/// mid-lines.
+@deterministic
+pub fn Frustum.ground_samples(f: Frustum, curved: bool, mut out: Vec<pe_math.DVec3>) {
+    out.push(f.support(pe_math.DVec3.unit_y().neg()))
+    let (_, radial) = f.split(pe_math.DVec3.unit_y().neg())
+    let (u, v) = match dvec3_try_normalize(radial) {
+        .Some(ru) => if radial.length_squared() > 1.0e-12 { (ru, f.a.cross(ru)) } else { any_orthonormal_pair(f.a) }
+        .None => any_orthonormal_pair(f.a)
+    }
+    let dirs: [pe_math.DVec3; 4] = [u, v, u.neg(), v.neg()]
+    let ends: [(pe_math.DVec3, f64); 2] = [(f.base(), f.r), (f.tip(), f.top)]
+    for ei in 0u64..2u64 {
+        let (end, radius) = ends[ei]
+        if radius == 0.0 {
+            out.push(end)
+            continue
+        }
+        for k in 0u64..4u64 { out.push(end.add(dirs[k].scale(radius))) }
+        if curved { out.push(end) }
+    }
+    if curved {
+        let middle = (f.r + f.top) * 0.5
+        for k in 0u64..4u64 { out.push(f.c.add(dirs[k].scale(middle))) }
+    }
+}
+
+@deterministic
+pub fn Frustum.volume(f: Frustum) -> f64 {
+    let pi = pe_math.PI_F64
+    if f.is_cone() {
+        pi * f.r * f.r * f.h * (2.0 / 3.0)
+    } else {
+        pi * f.r * f.r * f.h * 2.0
+    }
+}
+
+@deterministic
+pub fn Frustum.centroid(f: Frustum) -> pe_math.DVec3 {
+    if f.is_cone() { f.c.sub(f.a.scale(f.h * 0.5)) } else { f.c }
+}
+
+/// Second central moments per unit mass along and across the axis.
+@deterministic
+pub fn Frustum.variances(f: Frustum) -> (f64, f64) {
+    let height = 2.0 * f.h
+    if f.is_cone() {
+        (3.0 * height * height / 80.0, 3.0 * f.r * f.r / 20.0)
+    } else {
+        (f.h * f.h / 3.0, f.r * f.r / 4.0)
+    }
+}
+
+/// Distance from the centroid to the nearest bounding surface.
+@deterministic
+pub fn Frustum.depth(f: Frustum) -> f64 {
+    -f.outside(f.centroid()).0
+}
+
+/// Closed-form volume moments of a cylinder or cone (`convex/inertia.rs::Integral::revolved`).
+@deterministic
+pub fn Volume.revolved(f: Frustum) -> Volume {
+    let (along, across) = f.variances()
+    let diag = pe_math.DMat3.from_cols(
+        pe_math.DVec3.new(across, 0.0, 0.0),
+        pe_math.DVec3.new(0.0, across, 0.0),
+        pe_math.DVec3.new(0.0, 0.0, across),
+    )
+    let outer_a = pe_math.DMat3.from_cols(
+        f.a.scale(f.a.x),
+        f.a.scale(f.a.y),
+        f.a.scale(f.a.z),
+    )
+    Volume {
+        size: f.volume()
+        middle: f.centroid()
+        spread: dmat3_add(diag, dmat3_scale(outer_a, along - across))
+    }
+}
+
+/// An equal-volume prism or pyramid over a regular dodecagon. Only displaced-volume integrals use
+/// it. Contacts stay on the true surface.
+@deterministic
+pub fn Frustum.proxy(f: Frustum) -> (Vec<pe_math.DVec3>, Vec<[u32; 3]>) {
+    let half: f64 = 0.5
+    let root: f64 = std.f64.sqrt(0.75)
+    let ring: [(f64, f64); 12] = [
+        (1.0, 0.0),
+        (root, half),
+        (half, root),
+        (0.0, 1.0),
+        (-half, root),
+        (-root, half),
+        (-1.0, 0.0),
+        (-root, -half),
+        (-half, -root),
+        (0.0, -1.0),
+        (half, -root),
+        (root, -half),
+    ]
+    let grow = std.f64.sqrt(pe_math.PI_F64 / 3.0)
+    let u = any_orthonormal_vector(f.a)
+    let v = f.a.cross(u)
+    let points = Vec.with_capacity<pe_math.DVec3>(24u64)
+    let base = f.base()
+    for i in 0u64..12u64 {
+        let (x, z) = ring[i]
+        points.push(base.add(u.scale(x).add(v.scale(z)).scale(f.r * grow)))
+    }
+    let triangles = Vec.with_capacity<u32>(0u64)
+    let _ = move triangles
+    let tris = Vec.with_capacity<[u32; 3]>(48u64)
+    for i in 1u64..11u64 {
+        tris.push([0u32, (i + 1u64).to_u32(), i.to_u32()])
+    }
+    if f.is_cone() {
+        points.push(f.tip())
+        for i in 0u64..12u64 {
+            tris.push([i.to_u32(), ((i + 1u64) % 12u64).to_u32(), 12u32])
+        }
+    } else {
+        let tip = f.tip()
+        for i in 0u64..12u64 {
+            let (x, z) = ring[i]
+            points.push(tip.add(u.scale(x).add(v.scale(z)).scale(f.top * grow)))
+        }
+        for i in 1u64..11u64 {
+            tris.push([12u32, (12u64 + i).to_u32(), (12u64 + i + 1u64).to_u32()])
+        }
+        for i in 0u64..12u64 {
+            let j = (i + 1u64) % 12u64
+            tris.push([i.to_u32(), j.to_u32(), (12u64 + j).to_u32()])
+            tris.push([i.to_u32(), (12u64 + j).to_u32(), (12u64 + i).to_u32()])
+        }
+    }
+    (move points, move tris)
+}

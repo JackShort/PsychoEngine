@@ -136,19 +136,20 @@ pub fn BodyRow.target(body: BodyRef, place: [f32; 3], rotation: [f32; 4]) -> Bod
 /// refused, none is made, and the error names its row.
 pub fn Physics.apply_rows(mut w: Physics, rows: [BodyRow]) -> Result<(), str> {
     // No row alters what the check of a later one looks at, so all can be checked first
+    let pl = w.config.plane
     for i in 0u64..rows.len() {
         let r = rows[i]
         let .Some(place) = w.indices.place_of(r.body) else {
             return .Err("Row ${i}: there is no body ${r.body.index} of generation ${r.body.generation}")
         }
-        if w.entries[place].check_change(r.change, r.vector, r.rotation) is .Err(why) {
+        if w.entries[place].check_change(r.change, r.vector, r.rotation, pl) is .Err(why) {
             return .Err("Row ${i}, ${w.entries[place].id}: ${why}")
         }
     }
     for i in 0u64..rows.len() {
         let r = rows[i]
         if w.indices.place_of(r.body) is .Some(place) {
-            w.entries[place].make_change(r.change, r.vector, r.rotation)
+            w.entries[place].make_change(r.change, r.vector, r.rotation, pl)
             w.touch(place, false)
         }
     }
@@ -206,7 +207,11 @@ pub fn Physics.walk_rows_each(mut w: Physics, rows: [WalkRow]) -> u32 {
             // A number that is too large for the field is out of its limits, too
             request.max_slides = if r.max_slides > 255u32 { 255u8 } else { r.max_slides.to_u8() }
             request.carry = r.carry
-            taken = w.entries[place].walk(request) is .Ok(_)
+            let plane_ok = match w.config.plane {
+                .Some(pl) => pl.linear(request.displacement) is .Ok(_)
+                .None => true
+            }
+            taken = plane_ok && (w.entries[place].walk(request) is .Ok(_))
             if taken { w.touch(place, false) }
         }
         if !taken { refused += 1u32 }

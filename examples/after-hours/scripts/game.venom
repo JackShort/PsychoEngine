@@ -1,218 +1,205 @@
-// Pure-Venom gameplay script for After Hours (`caps: []`, `@deterministic`).
-// Five makes, eight shots: court positioning, shot charge timing, ballistic arc release,
-// rim/backboard/floor contact tracking, net ripple, and broadcast camera framing.
+// Pure-Venom gameplay script for After Hours (`examples/after-hours/scripts/game.venom`).
+// Five makes. Eight shots. Real basketball arc physics, rim/backboard/floor contacts, net ripple, and HUD.
 
-@derive(Copy, Eq, Show)
-pub struct CourtState {
-    pub x: f32
-    pub z: f32
-    pub made: u64
-    pub attempts: u64
-    pub air: u64
-    pub charge: u64
-    pub target: i64
-    pub release: i64
-    pub scored: bool
-    pub touched: bool
-    pub streak: u64
-    pub net: u64
-    pub cut: bool
-    pub last_pos: Vec3
+@derive(std.Json)
+pub struct State {
+    pub made: i32 = 0i32
+    pub attempts: i32 = 0i32
+    pub air: i32 = 0i32
+    pub charge: i32 = 0i32
+    pub scored: bool = false
+    pub call: str = ""
+    pub x: f32 = 0.0f32
+    pub z: f32 = 4.6f32
+    pub streak: i32 = 0i32
+    pub side: i32 = 0i32
+    pub target: i32 = 42i32
+    pub release: i32 = 0i32
+    pub lastX: f32 = 0.0f32
+    pub lastY: f32 = 0.0f32
+    pub lastZ: f32 = 0.0f32
+    pub touched: bool = false
+    pub net: i32 = 0i32
+    pub cut: bool = false
 }
 
-priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
-    if v < lo { lo } else if v > hi { hi } else { v }
+@derive(std.Json)
+priv struct ReleaseEvent {
+    pub chargeError: i32 = 0i32
 }
 
-priv fn push_vec3(mut out: std.bytes.Bytes, v: Vec3) {
-    out.push_str("[${v.x},${v.y},${v.z}]")
+@derive(std.Json)
+priv struct BasketEvent {
+    pub x: f32 = 0.0f32
+    pub z: f32 = 0.0f32
+    pub streak: i32 = 0i32
 }
 
-priv fn spot_for_attempt(attempt: u64) -> Vec2 {
-    if attempt == 1u64 { Vec2.new(-2.3f32, 4.5f32) }
-    else if attempt == 2u64 { Vec2.new(2.15f32, 5.5f32) }
-    else if attempt == 3u64 { Vec2.new(-3.35f32, 3.5f32) }
-    else if attempt == 4u64 { Vec2.new(0.0f32, 5.8f32) }
-    else if attempt == 5u64 { Vec2.new(2.5f32, 3.6f32) }
-    else if attempt == 6u64 { Vec2.new(-1.1f32, 5.3f32) }
-    else { Vec2.new(0.0f32, 4.6f32) }
+@derive(std.Json)
+priv struct CameraOut {
+    pub eye: [f32; 3] = [0.0f32, 1.72f32, 4.94f32]
+    pub target: [f32; 3] = [0.0f32, 2.21f32, 0.0f32]
+    pub fov: f32 = 51.0f32
+    pub cut: bool = false
+}
+
+@derive(std.Json)
+priv struct StatRow {
+    pub label: str = ""
+    pub value: i32 = 0i32
+    pub max: i32 = 0i32
+}
+
+@derive(std.Json)
+priv struct UiOut {
+    pub stats: Vec<StatRow> = []
+    pub callout: str = ""
+}
+
+priv fn clamp_f32(v: f32, a: f32, b: f32) -> f32 {
+    if v < a { a } else if v > b { b } else { v }
+}
+
+priv fn min_f32(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
 }
 
 @deterministic
-pub fn step(state: str, input: str) -> Result<str, str> {
-    let cs = std.json.Cursor.new(state)
-    let ci = std.json.Cursor.new(input)
+pub fn start() -> State {
+    State {}
+}
 
-    let s = CourtState {
-        x: (cs.f64_or("x", 0.0f64) catch { _ => 0.0f64 }).to_f32()
-        z: (cs.f64_or("z", 4.6f64) catch { _ => 4.6f64 }).to_f32()
-        made: cs.u64_or("made", 0u64) catch { _ => 0u64 }
-        attempts: cs.u64_or("attempts", 0u64) catch { _ => 0u64 }
-        air: cs.u64_or("air", 0u64) catch { _ => 0u64 }
-        charge: cs.u64_or("charge", 0u64) catch { _ => 0u64 }
-        target: cs.i64_or("target", 42i64) catch { _ => 42i64 }
-        release: cs.i64_or("release", 0i64) catch { _ => 0i64 }
-        scored: cs.bool_or("scored", false) catch { _ => false }
-        touched: cs.bool_or("touched", false) catch { _ => false }
-        streak: cs.u64_or("streak", 0u64) catch { _ => 0u64 }
-        net: cs.u64_or("net", 0u64) catch { _ => 0u64 }
-        cut: cs.bool_or("cut", false) catch { _ => false }
-        last_pos: Vec3.new(
-            (cs.f64_or("lastX", 0.0f64) catch { _ => 0.0f64 }).to_f32(),
-            (cs.f64_or("lastY", 1.525f64) catch { _ => 1.525f64 }).to_f32(),
-            (cs.f64_or("lastZ", 4.05f64) catch { _ => 4.05f64 }).to_f32(),
-        )
-    }
-
-    let move_x = (ci.f64_or("moveX", 0.0f64) catch { _ => 0.0f64 }).to_f32()
-    let move_y = (ci.f64_or("moveY", 0.0f64) catch { _ => 0.0f64 }).to_f32()
-    let shoot = ci.bool_or("shoot", false) catch { _ => false }
-    let tick = ci.u64_or("tick", 1u64) catch { _ => 1u64 }
-    let ball_p = Vec3.new(
-        (ci.f64_or("ballX", s.last_pos.x.to_f64()) catch { _ => s.last_pos.x.to_f64() }).to_f32(),
-        (ci.f64_or("ballY", s.last_pos.y.to_f64()) catch { _ => s.last_pos.y.to_f64() }).to_f32(),
-        (ci.f64_or("ballZ", s.last_pos.z.to_f64()) catch { _ => s.last_pos.z.to_f64() }).to_f32(),
-    )
-
-    let ready = s.air == 0u64
-    let clamp_charge = 68u64
-    let callout = ""
-    let has_ball = false
-    let ball_pos = ball_p
-    let ball_vel = Vec3.new(0.0f32, 0.1635f32, 0.0f32)
-    let ball_ang = Vec3.new(0.0f32, 0.42f32, 0.13f32)
-    let released_now = false
-    let release_delta = 0i64
-    let scored_now = false
-    let score_xz = Vec2.ZERO
-    let has_net = false
-    let net_scale = Vec3.ONE
-    let finished = false
-    let won = false
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let p = f.pose("ball").translation
+    let ready = s.air == 0i32
+    let clamp_charge = 68i32
+    let pi = 3.14159265f32
 
     if ready {
-        s.x = clamp_f32(s.x + move_x * 0.038f32, -3.8f32, 3.8f32)
-        s.z = clamp_f32(s.z - move_y * 0.038f32, 3.05f32, 6.32f32)
-        let court_xy = Vec2.new(s.x, s.z)
-        let dist = court_xy.length()
-        s.target = std.f32.round(42.0f32 + 5.0f32 * (dist - 4.6f32)).to_i64()
-        if shoot { s.charge += 1u64 }
-        let lift_raw = s.charge.to_f32() / 40.0f32
-        let lift = if lift_raw < 1.0f32 { lift_raw } else { 1.0f32 }
-        let bob = 0.012f32 * std.f32.sin(tick.to_f32() * 0.12f32)
-        let origin = Vec3.new(s.x + 0.18f32, 1.525f32 + lift * 0.248f32 + bob, s.z - 0.55f32)
-        has_ball = true
-        ball_pos = origin
-
-        if s.charge > 0u64 && (!shoot || s.charge > clamp_charge) {
-            let delta = s.charge.to_i64() - s.target
-            let abs_d = if delta < 0i64 { (-delta).to_f32() } else { delta.to_f32() }
-            let sign = if delta < 0i64 { -1.0f32 } else { 1.0f32 }
-            let factor = sign * std.f32.pow(abs_d / 12.0f32, 1.6f32)
+        s.x = clamp_f32(s.x + f.input("moveX") * 0.038f32, -3.8f32, 3.8f32)
+        s.z = clamp_f32(s.z - f.input("moveY") * 0.038f32, 3.05f32, 6.32f32)
+        let dist = std.f32.sqrt(s.x * s.x + s.z * s.z)
+        s.target = std.f32.round(42.0f32 + 5.0f32 * (dist - 4.6f32)).to_i32()
+        let shooting = f.input("shoot") > 0.0f32
+        if shooting { s.charge += 1i32 }
+        s.call = ""
+        let lift = min_f32(1.0f32, s.charge.to_f32() / 40.0f32)
+        let bob = 0.012f32 * std.f32.sin(f.tick.to_f32() * 0.12f32)
+        let origin: [f32; 3] = [s.x + 0.18f32, 1.525f32 + lift * 0.248f32 + bob, s.z - 0.55f32]
+        if s.charge > 0i32 && (!shooting || s.charge > clamp_charge) {
+            let delta = s.charge - s.target
+            let sign = if delta < 0i32 { -1.0f32 } else { 1.0f32 }
+            let factor = sign * std.f32.pow(std.f32.abs(delta.to_f32()) / 12.0f32, 1.6f32)
             let miss = clamp_f32(factor, -2.3f32, 2.3f32)
-            let flight_t = 0.93f32 + 0.04f32 * (s.z - 4.6f32)
-            let vy = (3.05f32 - origin.y) / flight_t + 0.5f32 * 9.81f32 * (flight_t + 0.01f32)
-            ball_vel = Vec3.new(-origin.x / flight_t, vy + 0.41f32 * miss, (-origin.z - 0.32f32 * miss) / flight_t)
-            ball_ang = Vec3.new(9.0f32, 0.0f32, -s.x)
+            let t = 0.93f32 + 0.04f32 * (s.z - 4.6f32)
+            let vy = (3.05f32 - origin[1u64]) / t + 0.5f32 * 9.81f32 * (t + 0.01f32)
+            f.set_translation("ball", origin)
+            f.set_angular_velocity("ball", [9.0f32, 0.0f32, -s.x])
+            f.set_velocity("ball", [-origin[0u64] / t, vy + 0.41f32 * miss, (-origin[2u64] - 0.32f32 * miss) / t])
             s.release = delta
-            s.attempts += 1u64
-            s.air = 1u64
-            s.charge = 0u64
+            s.attempts += 1i32
+            s.air = 1i32
+            s.charge = 0i32
             s.scored = false
-            s.last_pos = origin
+            s.lastX = origin[0u64]
+            s.lastY = origin[1u64]
+            s.lastZ = origin[2u64]
             s.touched = false
-            s.net = 0u64
-            released_now = true
-            release_delta = delta
+            s.net = 0i32
+            f.sound("release", pe.Plain {})
+            f.event("release", ReleaseEvent { chargeError: delta })
+        } else {
+            f.set_translation("ball", origin)
+            f.set_velocity("ball", [0.0f32, 0.1635f32, 0.0f32])
+            f.set_angular_velocity("ball", [0.0f32, 0.42f32, 0.13f32])
         }
     } else {
-        s.air += 1u64
-        if !s.scored && s.last_pos.y >= 3.05f32 && ball_p.y < 3.05f32 {
-            let denom = s.last_pos.y - ball_p.y
-            let w = if denom > 0.00001f32 { (s.last_pos.y - 3.05f32) / denom } else { 0.0f32 }
-            let cross_pt = s.last_pos + (ball_p - s.last_pos) * w
-            let rim_xz = cross_pt.xz
-            if rim_xz.length_squared() < 0.0175f32 {
-                s.scored = true
-                s.made += 1u64
-                s.streak += 1u64
-                s.net = 1u64
-                callout = if s.touched { "In off the rim" } else { "Swish" }
-                scored_now = true
-                score_xz = rim_xz
+        s.air += 1i32
+        for c in f.contacts() {
+            if c.phase != pe.PHASE_BEGIN { continue }
+            let a_name = f.name(c.me)
+            let b_name = if c.other.index != pe.NONE { f.name(c.other) } else { f.text(c.other_name) }
+            if a_name != "ball" && b_name != "ball" { continue }
+            let other = if a_name == "ball" { b_name } else { a_name }
+            if other == "floor" {
+                f.sound("bounce", pe.Plain {})
+            } else {
+                s.touched = true
+                f.sound("frame", pe.Plain {})
             }
         }
-        s.last_pos = ball_p
-        if s.net > 0u64 {
-            let angle = (s.net - 1u64).to_f32() / 29.0f32
-            let fall = std.f32.sin(3.14159265f32 * angle) * 0.195f32
-            has_net = true
-            net_scale = Vec3.new(1.0f32 + fall * 0.36f32, 1.0f32 + fall, 1.0f32 + fall * 0.36f32)
-            s.net = if s.net < 30u64 { s.net + 1u64 } else { 0u64 }
+        if !s.scored && s.lastY >= 3.05f32 && p[1u64] < 3.05f32 {
+            let denom = s.lastY - p[1u64]
+            if denom > 0.00001f32 {
+                let w = (s.lastY - 3.05f32) / denom
+                let x = s.lastX + (p[0u64] - s.lastX) * w
+                let z = s.lastZ + (p[2u64] - s.lastZ) * w
+                if x * x + z * z < 0.0175f32 {
+                    s.scored = true
+                    s.made += 1i32
+                    s.streak += 1i32
+                    s.net = 1i32
+                    s.call = if s.touched { "In off the rim" } else { "Swish" }
+                    f.sound("make", pe.Plain {})
+                    f.event("basket", BasketEvent { x, z, streak: s.streak })
+                }
+            }
         }
-        if !s.scored && s.air > 72u64 {
-            callout = if s.release < 0i64 { "Short" } else { "Too strong" }
+        s.lastX = p[0u64]
+        s.lastY = p[1u64]
+        s.lastZ = p[2u64]
+        if s.net > 0i32 {
+            let angle = (s.net - 1i32).to_f32() / 29.0f32
+            let fall = std.f32.sin(pi * angle) * 0.195f32
+            f.set_scale("mesh", [1.0f32 + fall * 0.36f32, 1.0f32 + fall, 1.0f32 + fall * 0.36f32])
+            s.net = if s.net < 30i32 { s.net + 1i32 } else { 0i32 }
         }
-        if s.air > 113u64 {
-            if !s.scored { s.streak = 0u64 }
-            if s.made >= 5u64 || s.attempts >= 8u64 {
-                finished = true
-                won = s.made >= 5u64
+        if !s.scored && s.air > 72i32 {
+            s.call = if s.release < 0i32 { "Short" } else { "Too strong" }
+        }
+        if s.air > 113i32 {
+            if !s.scored { s.streak = 0i32 }
+            if s.made >= 5i32 || s.attempts >= 8i32 {
+                f.finish(s.made >= 5i32, "${s.made} baskets in ${s.attempts} attempts.")
             } else {
-                let q = spot_for_attempt(s.attempts)
-                s.x = q.x
-                s.z = q.y
-                s.air = 0u64
+                let spots: [[f32; 2]; 8] = [
+                    [0.0f32, 4.6f32],
+                    [-2.3f32, 4.5f32],
+                    [2.15f32, 5.5f32],
+                    [-3.35f32, 3.5f32],
+                    [0.0f32, 5.8f32],
+                    [2.5f32, 3.6f32],
+                    [-1.1f32, 5.3f32],
+                    [0.0f32, 4.6f32],
+                ]
+                let idx = if s.attempts >= 0i32 && s.attempts < 8i32 { s.attempts.to_u64() } else { 0u64 }
+                s.x = spots[idx][0u64]
+                s.z = spots[idx][1u64]
+                s.air = 0i32
                 s.cut = true
             }
         }
     }
 
-    let cut_now = ready && s.cut
-    if cut_now { s.cut = false }
-    let air_frac = if s.air > 69u64 { 1.0f32 } else { s.air.to_f32() / 69.0f32 }
-    let cam_lift = if s.air > 0u64 { std.f32.sin(3.14159265f32 * air_frac) * 0.68f32 } else { 0.0f32 }
-    let cam_eye = Vec3.new(s.x * 1.09f32, 1.72f32, s.z + 0.34f32)
-    let cam_target = Vec3.new(0.0f32, 2.21f32 + cam_lift, 0.0f32)
-    let cam_cut = cut_now || tick == 1u64
-
-    let out = std.bytes.Bytes.with_capacity(1024u64)
-    out.push_str("{\"state\":{\"x\":${s.x},\"z\":${s.z},\"made\":${s.made},\"attempts\":${s.attempts},\"air\":${s.air},\"charge\":${s.charge},\"target\":${s.target},\"release\":${s.release},\"scored\":${s.scored},\"touched\":${s.touched},\"streak\":${s.streak},\"net\":${s.net},\"cut\":${s.cut},\"lastX\":${s.last_pos.x},\"lastY\":${s.last_pos.y},\"lastZ\":${s.last_pos.z},\"call\":\"${callout}\"},")
-    out.push_str("\"camera\":{\"eye\":")
-    push_vec3(mut out, cam_eye)
-    out.push_str(",\"target\":")
-    push_vec3(mut out, cam_target)
-    out.push_str(",\"fov\":51,\"cut\":${cam_cut}},\"actors\":{")
-    if has_ball {
-        out.push_str("\"ball\":{\"translation\":")
-        push_vec3(mut out, ball_pos)
-        out.push_str(",\"velocity\":")
-        push_vec3(mut out, ball_vel)
-        out.push_str(",\"angularVelocity\":")
-        push_vec3(mut out, ball_ang)
-        out.push_byte(125u8)
-    }
-    if has_net {
-        if has_ball { out.push_byte(44u8) }
-        out.push_str("\"mesh\":{\"scale\":")
-        push_vec3(mut out, net_scale)
-        out.push_byte(125u8)
-    }
-    out.push_str("},\"events\":[")
-    if released_now {
-        out.push_str("{\"kind\":\"release\",\"detail\":{\"chargeError\":${release_delta}}}")
-    } else if scored_now {
-        out.push_str("{\"kind\":\"basket\",\"detail\":{\"x\":${score_xz.x},\"z\":${score_xz.y},\"streak\":${s.streak}}}")
-    }
-    out.push_str("],\"sounds\":[")
-    if released_now { out.push_str("\"release\"") }
-    else if scored_now { out.push_str("\"make\"") }
-    out.push_str("],\"finish\":")
-    if finished {
-        out.push_str("{\"win\":${won},\"reason\":\"${s.made} baskets in ${s.attempts} attempts.\"}")
+    let cut = ready && s.cut
+    if cut { s.cut = false }
+    let height = if s.air > 0i32 {
+        min_f32(1.0f32, std.f32.sin(pi * min_f32(1.0f32, s.air.to_f32() / 69.0f32))) * 0.68f32
     } else {
-        out.push_str("null")
+        0.0f32
     }
-    out.push_str(",\"ui\":{\"stats\":[{\"label\":\"Made\",\"value\":${s.made},\"max\":5},{\"label\":\"Attempts\",\"value\":${s.attempts},\"max\":8}],\"callout\":\"${callout}\"}}")
-    .Ok(out.into_str_lossy())
+    f.camera(CameraOut {
+        eye: [s.x * 1.09f32, 1.72f32, s.z + 0.34f32]
+        target: [0.0f32, 2.21f32 + height, 0.0f32]
+        fov: 51.0f32
+        cut: cut || f.tick == 1u32
+    })
+    f.gauge("height", p[1u64].to_f64(), "m")
+    f.ui(UiOut {
+        stats: [
+            StatRow { label: "Made", value: s.made, max: 5i32 },
+            StatRow { label: "Attempts", value: s.attempts, max: 8i32 },
+        ]
+        callout: s.call.clone()
+    })
 }

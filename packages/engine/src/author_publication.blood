@@ -1,0 +1,146 @@
+/// Queued authoring runs on an isolated copy of the session's selected revision.
+/// Keep the real base and the IDs minted by the worker throughout the operation.
+/// Returned IDs may be embedded in game assets, diagnostics, or nested user data.
+namespace engine
+
+pub fn ProjectStore.bind_script_worker(
+    mut st: ProjectStore, job: str, base: str, branch: str, sid: str, actor: str, grants: pe_plugin.GrantSet,
+) -> Result<(), EngineFault> {
+    if st.revision_order.len() != 1u64 || job.is_empty() || sid.is_empty() || base.is_empty() {
+        return .Err(EngineFault.new("invalid_request", "a script worker needs a fresh project and a pinned revision"))
+    }
+    let .Some(initial) = st.revisions.remove(st.revision_order[0u64]) else {
+        return .Err(EngineFault.new("unknown_revision", "no worker project"))
+    }
+    initial.id = base.clone()
+    let _ = st.revisions.insert(base.clone(), move initial)
+    st.revision_order[0u64] = base.clone()
+    st.checkout_revision = base.clone()
+    st.token_seed = job.clone()
+    st.events.clear()
+    st.branches = pe_codec.SortedMap.new<Branch>()
+    let _ = st.branches.insert(branch.clone(), Branch {
+        name: branch.clone(), head: base.clone(), owner: .None
+        undo_stack: Vec.new<str>(), redo_stack: Vec.new<str>()
+    })
+    st.sessions = pe_codec.SortedMap.new<Session>()
+    let _ = st.sessions.insert(sid.clone(), Session {
+        id: sid.clone(), branch: branch.clone(), actor: actor.clone(), grants, opened: st.clock_tick, active: true
+    })
+    st.changed = every_row(st)
+    st.touch(.Session, sid)
+    let _ = st.emit_event("script.started", actor, "{\"job\":${json_str_literal(job)},\"revision\":${json_str_literal(base)}}")
+    .Ok(())
+}
+
+priv fn bad_script_journal(reason: str) -> EngineFault {
+    EngineFault.new("invalid_job_result", "cannot publish this script: ${reason}")
+}
+
+/// Reconcile on a private copy. A late conflict (including a duplicate stage,
+/// snapshot or evidence ID) must leave the durable head and all its rows alone.
+pub fn ProjectStore.publish_script(
+    mut st: ProjectStore, written: ProjectStore, job: str, base: str, sid: str, actor: str,
+) -> Result<(), EngineFault> {
+    let session = st.get_session(actor, sid)?
+    session.require_grant(.Execute)?
+    let worker = written.get_session(actor, sid)?
+    if worker.branch != session.branch || worker.grants.bits & session.grants.bits != worker.grants.bits {
+        return .Err(EngineFault.new("capability_denied", "the authoring session changed while the worker ran"))
+    }
+    if written.revision_order.is_empty() || written.revision_order[0u64] != base ||
+        written.revision_text(base)? != st.revision_text(base)? || written.events.is_empty() ||
+        written.events[0u64].kind != "script.started" ||
+        j_opt_str(parse_json_obj(written.events[0u64].data_json)?, "job") != .Some(job.clone()) {
+        return .Err(bad_script_journal("the job or pinned project differs"))
+    }
+    let edits = written.revision_order.len() > 1u64
+    if !edits && written.stages.is_empty() && written.runs.is_empty() && written.artifacts.is_empty() {
+        return .Ok(())
+    }
+    let current = st.branch_head(session.branch)?
+    if (edits || !written.stages.is_empty()) && current != base {
+        return .Err(EngineFault.with_detail("revision_conflict", "The target branch advanced",
+            "{\"base\":\"${base}\",\"head\":\"${current}\",\"retry\":\"read_then_rebase\"}"))
+    }
+    let next = st.clone_store()
+    if edits {
+        session.require_grant(.Stage)?
+        session.require_grant(.Commit)?
+        let .Some(view) = st.branches.get_view(session.branch) else { return .Err(bad_script_journal("missing target branch")) }
+        let target = view.clone_branch()
+        target.redo_stack.clear()
+        for i in 1u64..written.revision_order.len() {
+            let id = written.revision_order[i]
+            let .Some(rev) = written.revisions.get_view(id) else { return .Err(bad_script_journal("missing revision")) }
+            if !id.starts_with("r_") || next.revisions.contains(id) || rev.actor != actor ||
+                rev.parent != .Some(target.head.clone()) || rev.merged is .Some(_) {
+                return .Err(bad_script_journal("conflicting revision or out of order parent"))
+            }
+            let project = written.read_revision(id)?
+            if project.validate() is .Err(_) { project.validate_since(next.read_revision(target.head)?)? }
+            let saved = rev.clone_rev()
+            saved.sequence = next.next_seq
+            next.next_seq += 1u64
+            next.clock_tick += 1u64
+            saved.created = next.clock_tick
+            saved.tree = next.pieces.put(written.revision_text(id)?)
+            if saved.tree != rev.tree { return .Err(bad_script_journal("invalid revision digest")) }
+            let _ = next.revisions.insert(id.clone(), move saved)
+            next.revision_order.push(id.clone())
+            next.touch(.Revision, id)
+            let _ = next.emit_event("revision.committed", actor,
+                "{\"branch\":${json_str_literal(session.branch)},\"revision\":\"${id}\",\"base\":\"${target.head}\",\"tree\":\"${rev.tree}\"}")
+            target.undo_stack.push(target.head.clone())
+            target.head = id.clone()
+        }
+        if written.branch_head(worker.branch)? != target.head {
+            return .Err(bad_script_journal("worker head differs from its final revision"))
+        }
+        let _ = next.branches.insert(session.branch.clone(), move target)
+        next.touch(.Branch, session.branch)
+    }
+    for i in 0u64..written.stages.len() {
+        session.require_grant(.Stage)?
+        if written.stages.val_at_view(i) is .Some(stage) {
+            if stage.session != sid || next.stages.contains(stage.id) || !written.revisions.contains(stage.base) {
+                return .Err(bad_script_journal("stage conflict"))
+            }
+            let saved = stage.clone_stage()
+            saved.tree = next.pieces.put(written.pieces.get(stage.tree)?)
+            if saved.tree != stage.tree { return .Err(bad_script_journal("invalid stage digest")) }
+            next.clock_tick += 1u64
+            saved.created = next.clock_tick
+            let _ = next.stages.insert(stage.id.clone(), move saved)
+            next.touch(.Stage, stage.id)
+        }
+    }
+    for i in 0u64..written.runs.len() {
+        if written.runs.val_at_view(i) is .Some(run) {
+            if run.session != sid || next.runs.contains(run.id) || !written.revisions.contains(run.revision) {
+                return .Err(bad_script_journal("run or snapshot conflict"))
+            }
+            next.save_run_record(run.id, sid, run.revision, run.data_json, run.stopped)
+        }
+    }
+    for i in 0u64..written.artifacts.len() {
+        if written.artifacts.val_at_view(i) is .Some(desc) {
+            if next.artifacts.get_view(desc.id) is .Some(old) {
+                if old.digest != desc.digest { return .Err(bad_script_journal("evidence conflict")) }
+                continue
+            }
+            let .Some(bytes) = written.artifact_blobs.get_view(desc.digest) else {
+                return .Err(bad_script_journal("evidence bytes missing"))
+            }
+            if bytes.len() != desc.bytes || pe_codec.digest(bytes.view_of()) != desc.digest {
+                return .Err(bad_script_journal("evidence digest differs"))
+            }
+            let saved = desc.clone_desc()
+            next.clock_tick += 1u64
+            saved.created = next.clock_tick
+            next.save_evidence(saved, .Some(bytes.view_of()))
+        }
+    }
+    st = move next
+    .Ok(())
+}

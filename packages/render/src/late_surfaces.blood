@@ -1,0 +1,65 @@
+/// Compile the exact forward variants used by SceneModels.bind and GlassPass.
+/// The host collects a descriptor, compiles it asynchronously, then publishes
+/// it to the active scene. A foreground draw can always make the same variant
+/// immediately while a background compile is pending.
+namespace pe_render
+
+@derive(Copy)
+pub struct PreparedSurface {
+    pub kind: u32
+    module: pe_gpu_abi.ShaderModule
+    absent: u32
+    pub pipeline: pe_gpu_abi.RenderPipeline
+}
+
+fn SceneModels.active_surface_programs(m: SceneModels) -> SurfaceKindSet {
+    let held = SurfaceKindSet.empty()
+    for p in m.lit { held.add(SurfaceKind.of_program(p.program), true) }
+    held.add(.Sheer, m.clear[0u64] is .Some(_))
+    held.add(.Blend, m.clear[1u64] is .Some(_))
+    held
+}
+
+/// Viewmodel and ordinary blended geometry use the same compiled program
+/// here. The pass still binds the viewmodel's own transforms and depth.
+pub fn Painter.next_surface_program(t: Painter, switching: bool, coats: bool) -> Option<u32> {
+    if t.scene.is_empty() { return .None }
+    let held = t.scene[0u64].active_surface_programs()
+    let left = possible_surface_kinds_for(held, switching, coats, false).without(held)
+    for i in 0u64..7u64 {
+        if left.has(SURFACE_KIND_ALL[i]) { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// No material group can refer to a pending program until the host admits it.
+pub fn Painter.prepare_surface_program(t: Painter, mut k: Keeper, kind: u32) -> Option<PreparedSurface> fails { pe_gpu_abi.AbiError } {
+    if kind >= 7u32 || t.scene.is_empty() { return .None }
+    let which = kind.to_u64()
+    if t.scene[0u64].active_surface_programs().has(SURFACE_KIND_ALL[which]) { return .None }
+    let absent = t.surfaces.absent
+    let pipeline = if which < 5u64 {
+        let program = SURFACE_KIND_OPAQUE[which].0
+        forward_pipeline(mut k.dev, t.signals, t.module, t.signals.lit_vertex(), program.entry_point(), .Surface, absent, crowd_layout())?
+    } else {
+        clear_pipeline(mut k.dev, t.module, CLEAR_ENTRIES[which - 5u64], absent)?
+    }
+    .Some(PreparedSurface { kind, module: t.module, absent, pipeline })
+}
+
+/// Recheck shader ownership and specialization after any intervening edit.
+pub fn Painter.admit_surface_program(mut t: Painter, mut k: Keeper, pending: PreparedSurface) {
+    let i = pending.kind.to_u64()
+    if t.scene.is_empty() || pending.module != t.module || pending.absent & ~t.surfaces.absent != 0u32
+        || t.scene[0u64].active_surface_programs().has(SURFACE_KIND_ALL[i]) {
+        k.let_go([pending.pipeline.lease])
+        return
+    }
+    if i < 5u64 {
+        t.scene[0u64].lit.push(LitPieces {
+            program: SURFACE_KIND_OPAQUE[i].0, absent: pending.absent, pipeline: pending.pipeline, group: .None
+        })
+    } else {
+        t.scene[0u64].clear[i - 5u64] = .Some(ClearProgram { absent: pending.absent, pipeline: pending.pipeline })
+    }
+}

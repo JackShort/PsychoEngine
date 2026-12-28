@@ -22,6 +22,7 @@ enum {
     PE_CRASH_TRIAL_ILLEGAL = 4,
     PE_CRASH_TRIAL_HEAP    = 5, /* these two only on Windows */
     PE_CRASH_TRIAL_OLD_HEAP = 6,
+    PE_CRASH_TRIAL_PANIC   = 7,
 };
 
 enum {
@@ -90,6 +91,33 @@ int32_t pe_crash_write_report_now(
 );
 
 void pe_crash_trigger_trial(uint32_t kind);
+
+int32_t pe_crash_install_desktop(
+    const uint8_t *dir_ptr,     uint64_t dir_len,
+    const uint8_t *name_ptr,    uint64_t name_len,
+    const uint8_t *engine_ptr,  uint64_t engine_len,
+    const uint8_t *game_ptr,    uint64_t game_len,
+    const uint8_t *version_ptr, uint64_t version_len,
+    const uint8_t *card_ptr,    uint64_t card_len,
+    const uint8_t *data_ptr,    uint64_t data_len,
+    const uint8_t *content_ptr, uint64_t content_len,
+    const uint8_t *exe_ptr,     uint64_t exe_len
+);
+
+int32_t pe_crash_set_desktop_facts(
+    const uint8_t *name_ptr,    uint64_t name_len,
+    const uint8_t *game_ptr,    uint64_t game_len,
+    const uint8_t *version_ptr, uint64_t version_len,
+    const uint8_t *card_ptr,    uint64_t card_len
+);
+
+uint64_t pe_crash_desktop_preview(
+    const uint8_t *cause_ptr, uint64_t cause_len,
+    uint8_t *out_ptr,         uint64_t out_len
+);
+
+void pe_crash_run_trial(uint32_t kind);
+void pe_crash_exit_now(int32_t code);
 
 #ifdef __cplusplus
 }

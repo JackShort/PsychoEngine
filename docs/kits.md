@@ -1,4 +1,4 @@
-# Reusable Psychoscript kits
+# Reusable gameplay and model kits
 
 The engine installs local, versioned SDK packages through `kit.apply`. Start a blank project with `project.create` and open its main branch. Load [rhythm.json](../kits/cadence/rhythm.json) followed by [cadence 1.0.0](../kits/cadence/1.0.0.json). For each call supply `base`, a fresh `requestKey` and either the inline `manifest` or a project-local `path`. The receipt records the digest. Use `dryRun` to preview a change. Installations run through revision checks and validation.
 
@@ -6,14 +6,17 @@ The engine installs local, versioned SDK packages through `kit.apply`. Start a b
 
 The following is a `script.run` program for a project with Cadence installed.
 
-```js
-const patch=await call("kit.generate",{
-  id:"cadence",generator:"line",params:{count:3,space:1.5}
-})
-if(patch.base!==ctx.revision||patch.committed)throw new Error("Unexpected base")
-return await call("scene.patch",{
-  base:patch.base,ops:patch.ops,requestKey:ctx.task+"/place"
-})
+```venom
+@deterministic
+pub fn run(_state: str, _input: str) -> Result<str, str> {
+    .Ok(r##"{
+        "calls": [
+            {"op":"kit.generate","args":{"id":"cadence","generator":"line","params":{"count":3,"space":1.5}}},
+            {"op":"scene.patch","args":{"ops":"$calls.0.ops","base":"$calls.0.base"}}
+        ],
+        "return":"$calls.1"
+    }"##)
+}
 ```
 
 A generator receives only its checked `params`, `seed` and the entities explicitly selected by the caller. `scene.read` must be declared to request entity data. The generator has no authoring host calls. `scene.stage` allows it to propose up to 512 creation, component, placement, instancing, tagging and geometry operations. A temporary project validates the result. The reply includes a digest and operations for review. Only a caller with edit permission can apply them.
@@ -22,7 +25,7 @@ Use `kit.describe` to find the parameter schemas and examples. `kit.bundle` retu
 
 ## Model parts
 
-A kit can hold a parts library for [modeler recipes](modeler.md#parts-libraries) in its `models` field. `kit.apply` also takes the library file itself, `path: "parts/fence.psy"`, and makes the manifest from its `library(…)` line. It builds every entry once and refuses the kit if one fails. `kit.list` shows such a kit with the `model.parts` call that draws it. Exported games carry neither the library nor its source.
+A kit can hold a parts library for [modeler recipes](modeler.md#parts-libraries) in its `models` field. `kit.apply` also takes the library file itself, `path: "parts/fence.venom"`, and makes the manifest from its `// library` metadata line. It builds every entry once and refuses the kit if one fails. `kit.list` shows such a kit with the `model.parts` call that draws it. Exported games carry neither the library nor its source.
 
 ## Gameplay, migration and rollback
 
@@ -41,4 +44,4 @@ These kits ship as [libraries](libraries.md) in the same package format. Each pa
 | [quest](quests.md) | `quest.rules` | Staged objectives, prerequisites, completion, failure, time limits and progress queries. |
 | [dialogue](dialogue.md) | `dialogue.rules` | Branching lines and choices with conditions and effects over flags, inventories and quests. |
 
-`cargo test --locked -p engine --lib kit` covers validation, conflicts and rollback. `python3 tests/e2e/agent.py --socket --browser` exercises CLI and MCP package management for the older declarative component and order-filter format. The local distribution path has no hosted registry dependency.
+`scripts/with-env venom test packages/engine --release -k kit` covers validation, conflicts and rollback. `scripts/with-env python3 tests/e2e/model_parts.py` checks model libraries, pinning, upgrades and bundles through the CLI.

@@ -1,7 +1,12 @@
-/// Offline unidirectional path tracer, BVH scene packer, baked-light SH cubic fitting,
-/// Woodcock/residual-ratio volumetric tracking, Owen-scrambled Sobol QMC sampling, and
-/// GPU compute pass encoder locked byte-for-byte against `crates/render/src/path_tracer.rs`
-/// & `shaders/{path_trace,path_surface,path_bake,path_volumes}.wgsl` (`f51dca77f`).
+/// Offline unidirectional path tracer: real linked WGSL shader construction (`path_capture`,
+/// `path_surface`, `path_media`, `path_volumes`, `path_dry`, `surface_views`, `path_trace`,
+/// `path_custom`, `path_bake`, `path_show`, `path_clean`), adaptive strip pacer (`PathPace`),
+/// surface view & light-part pass dispatch, noise estimator, 2-pass Rousselle-Knaus-Zwicker
+/// denoiser, linear point readout, and GPU pipeline/pass encoder over `pe-gpu-abi`.
+///
+/// 1:1 port of `origin/main:crates/render/src/path_tracer.rs` locked byte-for-byte against
+/// `packages/render/shaders/path_*.wgsl` and `surface_views.wgsl` (ZERO stand-in shaders!).
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean, `@deterministic`).
 namespace pe_render
 
 pub const PT_TRIANGLE_WORDS: u64 = 29u64
@@ -29,11 +34,48 @@ pub const PT_SWITCH_STILL: u32      = 2u32
 pub const PT_SWITCH_GUIDES: u32     = 4u32
 pub const PT_SWITCH_PARTS: u32      = 8u32
 
+// Pacing & custom material trait constants matching `path_tracer.rs`
+pub const PT_JOB_MS: f64   = 50.0
+pub const PT_LONG_MS: f64  = 200.0
+pub const PT_MAT_CUTS: u32 = 2u32
+pub const PT_MAT_MOVES: u32 = 16u32
+
+/// Parts of light that sum to `color` (`path_tracer.rs::LIGHT`).
+pub const PT_LIGHT_PASSES: [str; 3] = ["direct", "indirect", "emission"]
+
+/// Bindings of `main.wgsl` that material code reads from the path tracer before optional
+/// detail (`35, 36`), virtual tiles (`40..=43`), RTT pictures (`52, 53`), and custom params (`16`).
+pub const PT_SCENE_BINDINGS: [u32; 13] = [0u32, 8u32, 9u32, 10u32, 11u32, 12u32, 22u32, 23u32, 28u32, 29u32, 45u32, 46u32, 47u32]
+
+/// Surface view code matching `path_tracer.rs::VIEWS` and `path_trace.wgsl::pt_view`.
+pub fn path_view_code(name: str) -> Option<u32> {
+    if name == "sight" { return .Some(1u32) }
+    if name == "albedo" { return .Some(2u32) }
+    if name == "material" { return .Some(3u32) }
+    if name == "normals" { return .Some(4u32) }
+    if name == "uv" { return .Some(30u32) }
+    if name == "position" { return .Some(31u32) }
+    if name == "geomNormals" { return .Some(32u32) }
+    if name == "backfaces" { return .Some(33u32) }
+    if name == "matcap" { return .Some(34u32) }
+    if name == "tangents" { return .Some(35u32) }
+    if name == "bitangents" { return .Some(36u32) }
+    if name == "tangentSign" { return .Some(37u32) }
+    .None
+}
+
+pub fn path_light_pass_index(name: str) -> Option<u64> {
+    if name == "direct" { return .Some(0u64) }
+    if name == "indirect" { return .Some(1u64) }
+    if name == "emission" { return .Some(2u64) }
+    .None
+}
+
 // ---------------------------------------------------------------------------
-// `@pod` + `@gpu_layout` Structs Locked Against `path_*.wgsl`
+// `@pod` + `@gpu_layout` Structs Locked Byte-for-Byte Against `path_*.wgsl`
 // ---------------------------------------------------------------------------
 
-/// Exact 64-byte `std430` BVH node matching `path_trace.wgsl::PathNode`.
+/// Exact 64-byte `std430` BVH node matching `path_trace.wgsl::PathNode` & `scene.rs::Node`.
 @repr(C, nopad)
 @align(16)
 @pod
@@ -73,6 +115,60 @@ pub struct PathRunHeaderGpu {
     pub world: simd<f32, 4>
 }
 
+/// Exact 2128-byte `std140` full `PathRun` uniform (`80 + 128 * 16`) matching `path_surface.wgsl::PathRun`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct PathRunGpu {
+    pub size: simd<u32, 4>
+    pub sample: simd<u32, 4>
+    pub places: simd<u32, 4>
+    pub limits: simd<f32, 4>
+    pub world: simd<f32, 4>
+    pub energy: [simd<f32, 4>; 128]
+}
+
+/// Exact 32-byte `std140` capture uniform matching `path_capture.wgsl::PathCapture`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct PathCaptureUniformGpu {
+    pub chunks: u32
+    pub rows: u32
+    pub phase_x: f32
+    pub phase_y: f32
+    pub own: u32
+    pub list: u32
+    pub pad0: u32
+    pub pad1: u32
+}
+
+/// Exact 32-byte `std140` show/noise uniform matching `path_show.wgsl::PathShow`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct PathShowUniformGpu {
+    pub size: simd<u32, 4>
+    pub scale: simd<f32, 4>
+}
+
+/// Exact 32-byte `std140` denoiser uniform matching `path_clean.wgsl::PathClean`.
+@repr(C, nopad)
+@align(16)
+@pod
+@gpu_layout(std140)
+@derive(abi.C, abi.Wgsl)
+pub struct PathCleanUniformGpu {
+    pub size: simd<u32, 4>
+    pub count: simd<f32, 4>
+}
+
 /// Exact 20-byte `std430` capture chunk matching `path_tracer/scene.rs::Chunk`.
 @repr(C, nopad)
 @align(4)
@@ -101,25 +197,38 @@ pub struct TracedSpanGpu {
 }
 
 // ---------------------------------------------------------------------------
-// Options, Owen-Scrambled Sobol QMC, Baked-Light SH Fit & Volumetric Tracking
+// Options (`path_tracer.rs::Options`), QMC, Baked-Light Fit & Volume Free-Flight
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Show)
 pub struct PathTraceOptions {
-    pub samples: u32
-    pub bounces: u32
-    pub clamp: f32
-    pub seed: u32
-    pub show_lamps: bool
-    pub denoise: bool
-    pub keep_parts: bool
-    pub offset: u32
+    pub samples: u32 = 256u32
+    pub bounces: u32 = 8u32
+    pub clamp: f32 = 0.0f32
+    pub seed: u32 = 0u32
+    pub show_lamps: bool = false
+    pub denoise: bool = false
+    pub keep_parts: bool = false
+    pub offset: u32 = 0u32
+    pub time_limit: Option<f64> = .None
+    pub noise: Option<f64> = .None
+    pub lens: Option<[f32; 2]> = .None
+}
+
+/// Extended options including variable-length `points` and `passes` (`path_tracer.rs::Options`).
+@derive(Eq, Show)
+pub struct PathTraceRequest {
+    pub core: PathTraceOptions = PathTraceOptions {}
+    pub has_clamp: bool = false
+    pub points: Vec<[f32; 2]> = []
+    pub passes: Vec<str> = []
 }
 
 pub fn PathTraceOptions.default() -> PathTraceOptions {
     PathTraceOptions {
         samples: 256u32, bounces: 8u32, clamp: 0.0f32, seed: 0u32
         show_lamps: false, denoise: false, keep_parts: false, offset: 0u32
+        time_limit: .None, noise: .None, lens: .None
     }
 }
 
@@ -127,8 +236,149 @@ pub fn PathTraceOptions.validate(o: PathTraceOptions) -> Result<(), str> {
     if o.samples < 1u32 || o.samples > 65536u32 { return .Err("pathTrace samples must be 1 to 65536") }
     if o.bounces > 64u32 { return .Err("pathTrace bounces must be 0 to 64") }
     if o.clamp < 0.0f32 || !std.f32.is_finite(o.clamp) { return .Err("pathTrace clamp must be finite and >= 0") }
-    if o.denoise && o.samples < 8u32 { return .Err("pathTrace denoise needs at least 8 samples") }
+    if o.time_limit is .Some(tl) {
+        if !(tl > 0.0 && tl <= 86400.0) { return .Err("pathTrace timeLimit must be above 0 and at most 86400 seconds") }
+    }
+    if o.noise is .Some(nv) {
+        if !(nv > 0.0 && nv < 1.0) { return .Err("pathTrace noise must be between 0 and 1") }
+    }
+    if o.denoise && o.samples < 8u32 {
+        return .Err("pathTrace denoise needs at least 8 samples, in a film for each moment of a frame")
+    }
+    if o.lens is .Some(ln) {
+        if !(ln[0u64] >= 0.0f32 && std.f32.is_finite(ln[0u64]) && ln[1u64] > 0.0f32 && std.f32.is_finite(ln[1u64])) {
+            return .Err("pathTrace lens needs a radius and a focus distance in metres")
+        }
+    }
     .Ok(())
+}
+
+pub fn PathTraceRequest.default() -> PathTraceRequest { PathTraceRequest {} }
+
+pub fn PathTraceRequest.parts(r: PathTraceRequest) -> bool {
+    if r.core.keep_parts { return true }
+    for i in 0u64..r.passes.len() {
+        if path_light_pass_index(r.passes[i]) is .Some(_) { return true }
+    }
+    false
+}
+
+/// Pictures of four floats that `pt_sums` takes (`path_tracer.rs::Options::blocks`).
+pub fn PathTraceRequest.blocks(r: PathTraceRequest) -> u64 {
+    let own: u64 = if r.parts() { 3u64 } else if !r.passes.is_empty() { 1u64 } else { 0u64 }
+    if r.core.denoise { 3u64 + own } else { 1u64 + own }
+}
+
+pub fn PathTraceRequest.check(r: PathTraceRequest) -> Result<(), str> {
+    if r.has_clamp && !(r.core.clamp > 0.0f32 && std.f32.is_finite(r.core.clamp)) {
+        return .Err("pathTrace clamp must be above 0")
+    }
+    PathTraceOptions.validate(r.core)?
+    for i in 0u64..r.passes.len() {
+        let p = r.passes[i]
+        if p != "color" && path_light_pass_index(p) is .None && path_view_code(p) is .None {
+            return .Err("the path tracer has no buffer ${p}")
+        }
+    }
+    if r.points.len() > 128u64 {
+        return .Err("pathTrace points are at most 128 pairs from 0 to 1")
+    }
+    for i in 0u64..r.points.len() {
+        let pt = r.points[i]
+        if !(pt[0u64] >= 0.0f32 && pt[0u64] <= 1.0f32 && pt[1u64] >= 0.0f32 && pt[1u64] <= 1.0f32) {
+            return .Err("pathTrace points are at most 128 pairs from 0 to 1")
+        }
+    }
+    .Ok(())
+}
+
+/// Parses `PathTraceRequest` from JSON enforcing `camelCase` + `deny_unknown_fields` (`path_tracer.rs::Options`).
+pub fn PathTraceRequest.from_json(text: str) -> Result<PathTraceRequest, str> {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .Err("invalid pathTrace options JSON") }
+    let .Object { keys, values } = v else { return .Err("pathTrace options must be a JSON object") }
+    let out = PathTraceRequest.default()
+    let n = std.num.min(keys.len(), values.len())
+    for i in 0u64..n {
+        let k = keys[i]
+        let val = values[i]
+        if k == "samples" {
+            let .Some(f) = val.as_f64() else { return .Err("samples must be an integer") }
+            if f < 0.0 || f > 4294967295.0 { return .Err("samples out of range") }
+            out.core.samples = f.to_u32()
+        } else if k == "bounces" {
+            let .Some(f) = val.as_f64() else { return .Err("bounces must be an integer") }
+            if f < 0.0 || f > 4294967295.0 { return .Err("bounces out of range") }
+            out.core.bounces = f.to_u32()
+        } else if k == "timeLimit" {
+            match val {
+                .Null => { out.core.time_limit = .None }
+                _ => {
+                    let .Some(f) = val.as_f64() else { return .Err("timeLimit must be a number") }
+                    out.core.time_limit = .Some(f)
+                }
+            }
+        } else if k == "noise" {
+            match val {
+                .Null => { out.core.noise = .None }
+                _ => {
+                    let .Some(f) = val.as_f64() else { return .Err("noise must be a number") }
+                    out.core.noise = .Some(f)
+                }
+            }
+        } else if k == "clamp" {
+            match val {
+                .Null => { out.has_clamp = false; out.core.clamp = 0.0f32 }
+                _ => {
+                    let .Some(f) = val.as_f64() else { return .Err("clamp must be a number") }
+                    out.has_clamp = true
+                    out.core.clamp = f.to_f32()
+                }
+            }
+        } else if k == "seed" {
+            let .Some(f) = val.as_f64() else { return .Err("seed must be an integer") }
+            out.core.seed = f.to_u32()
+        } else if k == "showLamps" {
+            let .Some(b) = val.as_bool() else { return .Err("showLamps must be a boolean") }
+            out.core.show_lamps = b
+        } else if k == "denoise" {
+            let .Some(b) = val.as_bool() else { return .Err("denoise must be a boolean") }
+            out.core.denoise = b
+        } else if k == "offset" {
+            let .Some(f) = val.as_f64() else { return .Err("offset must be an integer") }
+            out.core.offset = f.to_u32()
+        } else if k == "lens" {
+            match val {
+                .Null => { out.core.lens = .None }
+                .List { items } => {
+                    if items.len() != 2u64 { return .Err("lens must be [radius, focus]") }
+                    let .Some(r) = items[0u64].as_f64() else { return .Err("lens radius must be a number") }
+                    let .Some(fc) = items[1u64].as_f64() else { return .Err("lens focus must be a number") }
+                    out.core.lens = .Some([r.to_f32(), fc.to_f32()])
+                }
+                _ => return .Err("lens must be [radius, focus]")
+            }
+        } else if k == "points" {
+            let .List { items } = val else { return .Err("points must be an array") }
+            for j in 0u64..items.len() {
+                let .List { items: pair } = items[j] else { return .Err("point must be [u, v]") }
+                if pair.len() != 2u64 { return .Err("point must have 2 coordinates") }
+                let .Some(px) = pair[0u64].as_f64() else { return .Err("point x must be a number") }
+                let .Some(py) = pair[1u64].as_f64() else { return .Err("point y must be a number") }
+                out.points.push([px.to_f32(), py.to_f32()])
+            }
+        } else if k == "passes" {
+            let .List { items } = val else { return .Err("passes must be an array") }
+            for j in 0u64..items.len() {
+                let .Some(ps) = items[j].as_str() else { return .Err("pass name must be a string") }
+                out.passes.push(ps.clone())
+            }
+        } else {
+            return .Err("unknown pathTrace option: ${k}")
+        }
+    }
+    out.core.keep_parts = out.parts()
+    out.check()?
+    .Ok(move out)
 }
 
 /// Bit-reversal of 32-bit unsigned integer matching WGSL `reverseBits(u32)`.
@@ -198,7 +448,460 @@ pub fn path_volume_meet(start: f32, span: TracedSpanGpu, u: f32) -> f32 {
 }
 
 // ---------------------------------------------------------------------------
-// Deterministic Path-Tracer Scene Packer & BVH Builder
+// Real Linked WGSL Shader Assembly (`path_tracer.rs::{retarget,capture_source,trace_source,show_source}`)
+// ---------------------------------------------------------------------------
+
+/// Replaces each `(from, to)` once in `forward`, failing with the exact anchor name if `main.wgsl` changed.
+pub fn path_retarget(forward: str, edits: [(str, str)]) -> Result<str, str> {
+    let code = forward.clone()
+    for i in 0u64..edits.len() {
+        let from = edits[i].0
+        let to = edits[i].1
+        if count_marks(code, from) != 1u64 {
+            return .Err("the path tracer no longer matches main.wgsl at `${from}`")
+        }
+        code = std.text.replace(code, from, to)
+    }
+    .Ok(move code)
+}
+
+/// Builds the forward shader text the path tracer borrows from (with `baked: false`).
+pub fn path_forward_source(
+    detail: bool,
+    tiles: bool,
+    rtt: bool,
+    signals0: Signals,
+    graph: Option<world.ScreenGraph>,
+) -> Result<str, str> {
+    let s = signals0
+    s.baked = false
+    let base = forward_text(ForwardText { detail, tiles, pictures: rtt }) catch {
+        ShaderError.Mark { mark, found } => return .Err("forward_text mark `${mark}` found ${found} times")
+    }
+    let with_g = with_graph_surfaces(base, graph) catch {
+        ShaderError.Mark { mark, found } => return .Err("graph surfaces mark `${mark}` found ${found} times")
+    }
+    let linked = s.link(with_g) catch {
+        ShaderError.Mark { mark, found } => return .Err("signals.link mark `${mark}` found ${found} times")
+    }
+    .Ok(move linked)
+}
+
+/// Builds the real vertex-capture compute shader by retargeting `main.wgsl` and appending `WGSL_PATH_CAPTURE`
+/// (`path_tracer.rs::capture_source`).
+pub fn path_capture_source(forward: str) -> Result<str, str> {
+    let code = path_retarget(forward, [
+        (
+            "@vertex fn visual(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->Varying{",
+            "fn visual(inst:u32,corner:u32)->Varying{",
+        ),
+        (
+            "@vertex fn scenery(v:Vertex,obj:Object)->Varying{",
+            "fn scenery(v:Vertex,obj:Object)->Varying{",
+        ),
+    ])?
+    .Ok(join_text([code, WGSL_PATH_CAPTURE]))
+}
+
+/// Builds a per-material capture shader for a custom material that moves vertices (`path_tracer.rs::path_movers`).
+pub fn path_mover_capture_source(forward: str, shader: world.MasterShader) -> Result<str, str> {
+    let base = path_capture_source(forward)?
+    .Ok(shader.apply(base))
+}
+
+/// Whether any material in `materials` reads the custom parameter table in surface/mask code (`path_tracer.rs::own_params`).
+pub fn path_own_params(materials: world.MaterialLibrary) -> bool {
+    if !materials.programmed() { return false }
+    let keys = materials.masters.keys_view()
+    for i in 0u64..keys.len() {
+        let s = materials.shader_of(keys[i]) catch { _ => continue }
+        if s.reads.surface_params || s.reads.mask_params { return true }
+    }
+    false
+}
+
+priv fn pt_split_before(source: str, end_mark: str) -> Result<str, str> {
+    let .Some(at) = place(source, end_mark) else {
+        return .Err("the path tracer no longer finds `${end_mark}`")
+    }
+    .Ok(source[0u64..at].clone())
+}
+
+/// Builds the real full path-tracer compute shader linking `main.wgsl`, shared `far_field.wgsl`,
+/// `path_surface.wgsl`, shared `air.wgsl`, `path_media.wgsl`, `path_volumes.wgsl` (+ plugin volumes),
+/// `path_dry.wgsl`, `surface_views.wgsl`, `path_trace.wgsl`, optional custom materials (`apply_all` +
+/// `path_custom.wgsl`), and screen-derivative rewriting (`path_slopes_give`) (`path_tracer.rs::trace_source`).
+pub fn path_trace_source(
+    forward: str,
+    rtt: bool,
+    materials: Option<world.MaterialLibrary>,
+    plugins: [(str, str)],
+) -> Result<(str, Vec<str>), str> {
+    let code = path_retarget(forward, [(
+        "let dir=v.p-f.eye.xyz;let dist=length(dir);let V=-dir/max(.001,dist);",
+        "let dist=pt_eye.w;let V=pt_eye.xyz;",
+    )])?
+    let picture = if rtt {
+        "if slot>=RTT_FIRST&&slot<RTT_END&&(f.rtt.y&(1u<<(slot-RTT_FIRST)))!=0u{\n            glow=v.dye.xyz*textureSampleGrad(rtt_targets,rtt_sampler,clamp(v.uv,vec2f(0.),vec2f(1.)),i32(slot-RTT_FIRST),q.ds,q.dt).rgb;\n        }"
+    } else {
+        ""
+    }
+    let surface = std.text.replace(WGSL_PATH_SURFACE, "/*PT_PICTURE*/", picture)
+    let air = match pt_split_before(WGSL_AIR, "// Local sources scatter") {
+        .Ok(s) => move s
+        .Err(_) => pt_split_before(WGSL_AIR, "fn air_sun_shadow(")?
+    }
+    let ground = match pt_split_before(WGSL_FAR_FIELD, "// ---- End of what is shared ----") {
+        .Ok(ground_head) => {
+            let .Some(g_start) = place(ground_head, "// ---- Shared with the path tracer") else {
+                return .Err("the path tracer no longer finds the streamed ground")
+            }
+            let after_mark = ground_head[g_start..ground_head.len]
+            match place(after_mark, "\n") {
+                .Some(nl) => after_mark[nl + 1u64..after_mark.len].clone()
+                .None => ""
+            }
+        }
+        .Err(_) => {
+            let ground_head = pt_split_before(WGSL_FAR_FIELD, "fn bayer4(")?
+            let .Some(g_start) = place(ground_head, "fn hash2p(") else {
+                return .Err("the path tracer no longer finds the streamed ground")
+            }
+            ground_head[g_start..ground_head.len].clone()
+        }
+    }
+    let joined = join_text([
+        code,
+        ground,
+        surface,
+        air,
+        WGSL_PATH_MEDIA,
+        path_volume_source(plugins),
+        WGSL_PATH_DRY,
+        WGSL_SURFACE_VIEWS,
+        WGSL_PATH_TRACE,
+    ])
+    let has_own = match materials {
+        .Some(lib) => lib.programmed()
+        .None => false
+    }
+    if !has_own {
+        return .Ok(path_slopes_give(joined))
+    }
+    let .Some(lib) = materials else { return .Ok(path_slopes_give(joined)) }
+    let with_custom = join_text([joined, WGSL_PATH_CUSTOM])
+    let with_mats = std.text.replace(
+        lib.apply_all(with_custom),
+        "/*PT_CUSTOM_OPEN*/",
+        "if row.custom.x!=0u{let own=pt_own_open(at_tri,bary,d,width,coverage);if own<0.{return vec3f(1.);}if row.data.y>.5{opacity=own;}}",
+    )
+    let .Some(at) = place(with_mats, "fn pt_masked(") else {
+        return .Err("the path tracer lost its cut-out test")
+    }
+    let head = with_mats[0u64..at].clone()
+    let tail = with_mats[at..with_mats.len].clone()
+    if count_marks(tail, "{ discard; }") != 1u64 {
+        return .Err("the path tracer no longer finds the cut-out of a custom material")
+    }
+    let fixed_tail = std.text.replace(tail, "{ discard; }", "{ return true; }")
+    let combined = std.text.with_capacity(head.len + fixed_tail.len)
+    combined.push(head)
+    combined.push(fixed_tail)
+    .Ok(path_slopes_give(combined))
+}
+
+/// Real display & noise-reduction shader (`WGSL_PATH_SHOW`, `path_tracer.rs::show_source`).
+pub fn path_show_source() -> str { WGSL_PATH_SHOW }
+
+/// Real 2-pass Non-Local Means denoiser shader (`WGSL_PATH_CLEAN`).
+pub fn path_clean_source() -> str { WGSL_PATH_CLEAN }
+
+// ---------------------------------------------------------------------------
+// Adaptive Strip Pacer (`path_tracer.rs::Pace`)
+// ---------------------------------------------------------------------------
+
+/// Measures per-strip GPU cost so no submission triggers a 2-second driver TDR reset.
+pub struct PathPace {
+    pub rows: u32
+    /// Milliseconds per strip (`None` before first sample of that strip).
+    pub cost: Vec<Option<f64>>
+    /// Horizontal submissions per strip.
+    pub parts: Vec<u32>
+}
+
+pub fn PathPace.new(size: [u32; 2]) -> PathPace {
+    let w = std.num.max(size[0u64], 1u32)
+    let raw_rows = (65_536u32 + w - 1u32) / w
+    let rows = ((raw_rows + 7u32) / 8u32) * 8u32
+    let strips = ((size[1u64] + rows - 1u32) / rows).to_u64()
+    PathPace {
+        rows
+        cost: Vec.filled<Option<f64>>(strips, .None)
+        parts: Vec.filled<u32>(strips, 1u32)
+    }
+}
+
+/// Returns `(strip_count, expected_ms)` starting from `strip` within `room` ms (`path_tracer.rs::Pace::next`).
+pub fn PathPace.next(p: PathPace, strip: u64, room: f64) -> (u64, Option<f64>) {
+    let sum = 0.0
+    let n = 0u64
+    let i = strip
+    while i < p.cost.len() {
+        match p.cost[i] {
+            .Some(ms) => {
+                if sum + ms <= room {
+                    sum += ms
+                } else if n == 0u64 {
+                    return (1u64, .Some(ms))
+                } else {
+                    return (n, .Some(sum))
+                }
+            }
+            .None => {
+                if n == 0u64 { return (1u64, .None) } else { return (n, .Some(sum)) }
+            }
+        }
+        n += 1u64
+        i += 1u64
+    }
+    (p.cost.len() - strip, .Some(sum))
+}
+
+/// Submissions into which a strip is split (`path_tracer.rs::Pace::pieces`).
+pub fn PathPace.pieces(p: PathPace, width: u32, strip: u64, cost: Option<f64>) -> u32 {
+    let like = if cost is .None && strip > 0u64 { strip - 1u64 } else { strip }
+    let groups = (width / 8u32) + (if (width & 7u32) != 0u32 { 1u32 } else { 0u32 })
+    let max_g = std.num.max(groups, 1u32)
+    std.num.min(p.parts[like], max_g)
+}
+
+/// Updates strip costs and piece splits after `bands` took `ms` together (`path_tracer.rs::Pace::learn`).
+pub fn PathPace.learn(mut p: PathPace, bands: [(u64, u64)], ms: f64) {
+    if bands.len() == 1u64 && bands[0u64].1 - bands[0u64].0 == 1u64 {
+        let s = bands[0u64].0
+        let had = p.pieces(std.u32.MAX, s, p.cost[s])
+        let mul = pe_math.f64_max(std.f64.ceil(ms / had.to_f64() / PT_LONG_MS), 1.0).to_u32()
+        let prod = had.to_u64() * mul.to_u64()
+        p.parts[s] = if prod > std.u32.MAX.to_u64() { std.u32.MAX } else { prod.to_u32() }
+    }
+    let known = 0.0
+    for bi in 0u64..bands.len() {
+        for i in bands[bi].0..bands[bi].1 {
+            known += p.cost[i] ?? 1.0
+        }
+    }
+    let seen = Vec.filled<bool>(p.cost.len(), false)
+    for bi in 0u64..bands.len() {
+        for i in bands[bi].0..bands[bi].1 {
+            if !seen[i] {
+                seen[i] = true
+                let cur = p.cost[i] ?? 1.0
+                p.cost[i] = .Some(pe_math.f64_max(cur * ms / known, 1.0e-3))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Flags, Gaps, Noise Metric & Point Readout (`path_tracer.rs`)
+// ---------------------------------------------------------------------------
+
+/// Computes triangle flags for a placed model (`path_tracer.rs::model_flags`).
+@deterministic
+pub fn path_model_flags(
+    det: f32,
+    casts: bool,
+    blend: bool,
+    opacity: f32,
+    cutoff: f32,
+    custom_traits: u32,
+    family: u32,
+    weight: f32,
+) -> u32 {
+    let flags = if det < 0.0f32 { PT_FLAG_MIRROR } else { 0u32 }
+    if casts { flags |= PT_FLAG_SHADE }
+    if blend || opacity < 0.9999f32 || cutoff != 0.0f32 || (custom_traits & PT_MAT_CUTS) != 0u32 {
+        flags |= PT_FLAG_TEST
+    }
+    if family == 2u32 && weight > 0.0f32 { flags |= PT_FLAG_GLASS }
+    else if family == 3u32 { flags |= PT_FLAG_SKIN }
+    else if family == 4u32 || family == 6u32 { flags |= PT_FLAG_LEAF }
+    flags
+}
+
+/// Procedural scenery kinds whose normals do not follow the face (`path_tracer.rs::leafy`).
+@deterministic
+pub fn path_leafy(kind: u32) -> bool {
+    kind == 2u32 || kind == 3u32 || kind == 11u32 || kind == 22u32 || kind == 23u32 || (kind >= 29u32 && kind < 64u32)
+}
+
+/// One gap reported in `notTraced` (`path_tracer.rs::path_gaps`).
+@derive(Eq, Show)
+pub struct PathGap {
+    pub feature: str
+    pub instead: str
+}
+
+/// Frame conditions used to collect `notTraced` report entries (`path_tracer.rs::path_gaps`).
+pub struct PathGapInputs {
+    pub clouds_active: bool = false
+    pub particles_airborne: bool = false
+    pub unshown_plugins: Vec<str> = []
+    pub volume_left_out: Vec<[str; 2]> = []
+    pub level_materials: Vec<str> = []
+    pub viewmodel_active: bool = false
+    pub pictured_trees: u32 = 0u32
+    pub broken_triangles: u64 = 0u64
+}
+
+pub fn path_collect_gaps(g: PathGapInputs) -> Vec<PathGap> {
+    let out: Vec<PathGap> = []
+    if g.clouds_active {
+        out.push(PathGap {
+            feature: "volumetric clouds"
+            instead: "the clouds' shadows and their light on the scene are kept; the sky shows their low-resolution image"
+        })
+    }
+    if g.particles_airborne {
+        out.push(PathGap {
+            feature: "particles"
+            instead: "laid over the picture by the real-time renderer: no reflection, no shadow and no traced light"
+        })
+    }
+    for i in 0u64..g.unshown_plugins.len() {
+        out.push(PathGap {
+            feature: "what the plugin ${g.unshown_plugins[i]} draws"
+            instead: "laid over the picture by the real-time renderer: no reflection, no shadow and no traced light"
+        })
+    }
+    for i in 0u64..g.volume_left_out.len() {
+        out.push(PathGap { feature: g.volume_left_out[i][0u64].clone(), instead: g.volume_left_out[i][1u64].clone() })
+    }
+    for i in 0u64..g.level_materials.len() {
+        out.push(PathGap {
+            feature: "a screen derivative in the material ${g.level_materials[i]}"
+            instead: "taken as zero, because its type could not be read from the code"
+        })
+    }
+    if g.viewmodel_active {
+        out.push(PathGap { feature: "first-person viewmodel", instead: "laid over the picture by the real-time renderer" })
+    }
+    if g.pictured_trees > 0u32 {
+        out.push(PathGap {
+            feature: "${g.pictured_trees} distant trees that the real-time renderer draws as pictures"
+            instead: "not drawn: the ground or the sky shows in their place"
+        })
+    }
+    if g.broken_triangles > 0u64 {
+        out.push(PathGap {
+            feature: "${g.broken_triangles} triangles with a corner that is not a finite number"
+            instead: "not drawn, and they cast no shadow: a fault in the model or in the engine"
+        })
+    }
+    out
+}
+
+/// Aggregates 16x16 block noise outputs from `path_noise` into one relative picture noise number (`path_tracer.rs::path_noise`).
+@deterministic
+pub fn compute_path_noise(blocks: [[f32; 4]]) -> f64 {
+    let light = 0.0
+    let pixels = 0.0
+    for i in 0u64..blocks.len() {
+        light += blocks[i][1u64].to_f64()
+        pixels += blocks[i][2u64].to_f64()
+    }
+    let floor = 0.05 * light / pe_math.f64_max(pixels, 1.0)
+    let sum = 0.0
+    for i in 0u64..blocks.len() {
+        let v = blocks[i][0u64].to_f64()
+        let l = blocks[i][1u64].to_f64()
+        let p = pe_math.f64_max(blocks[i][2u64].to_f64(), 1.0)
+        sum += std.f64.sqrt(pe_math.f64_max(v / p, 0.0)) / pe_math.f64_max(l / p + floor, 1.0e-12)
+    }
+    sum / std.num.max(blocks.len(), 1u64).to_f64()
+}
+
+/// One sampled point report (`uv`, linear `rgb`, and standard `error`, `path_tracer.rs::path_points`).
+@derive(Copy, Eq, Show)
+pub struct PathPointSample {
+    pub uv: [f32; 2]
+    pub rgb: [f64; 3]
+    pub error: f64
+}
+
+/// Samples linear light (5x5 pixel mean and standard error) from raw `pt_sums` (`path_tracer.rs::path_points`).
+@deterministic
+pub fn sample_path_points(
+    sums: [[f32; 4]],
+    size: [u32; 2],
+    samples: u32,
+    points: [[f32; 2]],
+) -> Vec<PathPointSample> {
+    let w = size[0u64].to_i64()
+    let h = size[1u64].to_i64()
+    let n = pe_math.f64_max(samples.to_f64(), 1.0)
+    let denom_n1 = pe_math.f64_max(n - 1.0, 1.0)
+    let out = Vec.with_capacity<PathPointSample>(points.len())
+    for pi in 0u64..points.len() {
+        let u = points[pi][0u64]
+        let v = points[pi][1u64]
+        let cx = (u.to_f64() * w.to_f64()).to_i64()
+        let cy = (v.to_f64() * h.to_f64()).to_i64()
+        let rgb: [f64; 3] = [0.0; 3]
+        let spread: f64 = 0.0
+        let pixels: f64 = 0.0
+        let dy = -2i64
+        while dy <= 2i64 {
+            let y = cy + dy
+            if y >= 0i64 && y < h {
+                let dx = -2i64
+                while dx <= 2i64 {
+                    let x = cx + dx
+                    if x >= 0i64 && x < w {
+                        let c = sums[(y * w + x).to_u64()]
+                        let c0 = c[0u64].to_f64()
+                        let c1 = c[1u64].to_f64()
+                        let c2 = c[2u64].to_f64()
+                        let c3 = c[3u64].to_f64()
+                        let mean = (0.2126 * c0 + 0.7152 * c1 + 0.0722 * c2) / n
+                        rgb[0u64] += c0 / n
+                        rgb[1u64] += c1 / n
+                        rgb[2u64] += c2 / n
+                        spread += pe_math.f64_max(c3 / n - mean * mean, 0.0) / denom_n1
+                        pixels += 1.0f64
+                    }
+                    dx += 1i64
+                }
+            }
+            dy += 1i64
+        }
+        let p = pe_math.f64_max(pixels, 1.0)
+        out.push(PathPointSample {
+            uv: [u, v]
+            rgb: [rgb[0u64] / p, rgb[1u64] / p, rgb[2u64] / p]
+            error: std.f64.sqrt(spread) / p
+        })
+    }
+    out
+}
+
+/// Normalizes one block of accumulated `vec4f` pixels by `samples`, setting alpha to 1 (`path_tracer.rs::path_block`).
+@deterministic
+pub fn normalize_path_block(mut data: [f32], samples: f32) {
+    if samples == 1.0f32 || samples <= 0.0f32 { return }
+    let inv = 1.0f32 / samples
+    let n = data.len() / 4u64
+    for i in 0u64..n {
+        let b = i * 4u64
+        data[b] *= inv
+        data[b + 1u64] *= inv
+        data[b + 2u64] *= inv
+        data[b + 3u64] = 1.0f32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Path-Tracer Scene Packer & SAH BVH Wrapper (Preserved Public API)
 // ---------------------------------------------------------------------------
 
 pub struct PathScene {
@@ -246,137 +949,151 @@ pub fn PathScene.add_triangle(
     thickness: f32,
 ) {
     let id = sc.triangles.len().to_u32()
-    let e1 = v1.sub(v0)
-    let e2 = v2.sub(v0)
-    sc.triangles.push(PathTriangleGpu {
-        a: f32x4(v0.x, v0.y, v0.z, std.f32.from_bits(id))
-        b: f32x4(e1.x, e1.y, e1.z, std.f32.from_bits(flags))
-        c: f32x4(e2.x, e2.y, e2.z, thickness)
-    })
+    sc.triangles.push(pt_tri_new(v0, id, v1.sub(v0), flags, v2.sub(v0), thickness))
 }
 
-@deterministic
-priv fn tri_bounds(tri: PathTriangleGpu) -> (pe_math.Vec3, pe_math.Vec3) {
-    let a = std.simd.f32x4.to_array(tri.a)
-    let b = std.simd.f32x4.to_array(tri.b)
-    let c = std.simd.f32x4.to_array(tri.c)
-    let v0 = pe_math.Vec3.new(a[0u64], a[1u64], a[2u64])
-    let v1 = pe_math.Vec3.new(a[0u64] + b[0u64], a[1u64] + b[1u64], a[2u64] + b[2u64])
-    let v2 = pe_math.Vec3.new(a[0u64] + c[0u64], a[1u64] + c[1u64], a[2u64] + c[2u64])
-    (v0.min(v1).min(v2), v0.max(v1).max(v2))
-}
-
-/// Builds a deterministic flat binary BVH of `PathNodeGpu` over `sc.triangles` (midpoint split
-/// along longest centroid axis, leaf size <= 4 triangles).
+/// Builds the full 16-bin SAH binary BVH (`path_scene_build`) over `sc.triangles`.
 pub fn PathScene.build_bvh(mut sc: PathScene) -> u32 {
     sc.bvh_nodes.clear()
     let n = sc.triangles.len()
     if n == 0u64 { return 0u32 }
-    build_bvh_range(mut sc.triangles, mut sc.bvh_nodes, 0u64, n)
+    let points = Vec.with_capacity<f32>(n * PT_POINT_WORDS)
+    let flags = Vec.with_capacity<u32>(n)
+    let panes = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        let t = sc.triangles[i]
+        let v0 = pt_tri_a(t)
+        let v1 = v0.add(pt_tri_e1(t))
+        let v2 = v0.add(pt_tri_e2(t))
+        points.push(v0.x); points.push(v0.y); points.push(v0.z)
+        points.push(v1.x); points.push(v1.y); points.push(v1.z)
+        points.push(v2.x); points.push(v2.y); points.push(v2.z)
+        points.push(0.0f32)
+        flags.push(pt_tri_flags(t))
+        panes.push(pt_tri_pane(t))
+    }
+    let (nodes, reordered) = path_scene_build(points.view_of(), flags.view_of(), panes.view_of())
+    sc.bvh_nodes = move nodes
+    sc.triangles = move reordered
     sc.bvh_nodes.len().to_u32()
-}
-
-priv fn build_bvh_range(
-    mut tris: Vec<PathTriangleGpu>,
-    mut nodes: Vec<PathNodeGpu>,
-    start: u64,
-    count: u64,
-) -> (u32, pe_math.Vec3, pe_math.Vec3) {
-    let (lo0, hi0) = tri_bounds(tris[start])
-    let bmin = lo0
-    let bmax = hi0
-    for i in (start + 1u64)..(start + count) {
-        let (lo, hi) = tri_bounds(tris[i])
-        bmin = bmin.min(lo)
-        bmax = bmax.max(hi)
-    }
-    let node_idx = nodes.len().to_u32()
-    if count <= 4u64 {
-        // Leaf node: a = (bmin, first_tri), b = (bmax, count), c/d = zero
-        nodes.push(PathNodeGpu {
-            a: f32x4(bmin.x, bmin.y, bmin.z, std.f32.from_bits(start.to_u32()))
-            b: f32x4(bmax.x, bmax.y, bmax.z, std.f32.from_bits(count.to_u32()))
-            c: f32x4_zero()
-            d: f32x4_zero()
-        })
-        return (node_idx, bmin, bmax)
-    }
-
-    // Split along longest bounding box axis at midpoint
-    let ext = bmax.sub(bmin)
-    let axis: u32 = if ext.x >= ext.y && ext.x >= ext.z { 0u32 } else if ext.y >= ext.z { 1u32 } else { 2u32 }
-    let mid = match axis {
-        0u32 => (bmin.x + bmax.x) * 0.5f32
-        1u32 => (bmin.y + bmax.y) * 0.5f32
-        _    => (bmin.z + bmax.z) * 0.5f32
-    }
-    let left_end = start
-    for i in start..(start + count) {
-        let (lo, hi) = tri_bounds(tris[i])
-        let c = match axis {
-            0u32 => (lo.x + hi.x) * 0.5f32
-            1u32 => (lo.y + hi.y) * 0.5f32
-            _    => (lo.z + hi.z) * 0.5f32
-        }
-        if c < mid {
-            if i != left_end { tris.swap(i, left_end) }
-            left_end += 1u64
-        }
-    }
-    let left_count = left_end - start
-    if left_count == 0u64 || left_count == count {
-        left_count = count / 2u64
-    }
-
-    // Reserve internal node slot before recursing
-    nodes.push(PathNodeGpu { a: f32x4_zero(), b: f32x4_zero(), c: f32x4_zero(), d: f32x4_zero() })
-    let (l_idx, l_lo, l_hi) = build_bvh_range(mut tris, mut nodes, start, left_count)
-    let (r_idx, r_lo, r_hi) = build_bvh_range(mut tris, mut nodes, start + left_count, count - left_count)
-    nodes[node_idx.to_u64()] = PathNodeGpu {
-        a: f32x4(l_lo.x, l_lo.y, l_lo.z, std.f32.from_bits(l_idx))
-        b: f32x4(l_hi.x, l_hi.y, l_hi.z, std.f32.from_bits(0u32))
-        c: f32x4(r_lo.x, r_lo.y, r_lo.z, std.f32.from_bits(r_idx))
-        d: f32x4(r_hi.x, r_hi.y, r_hi.z, std.f32.from_bits(0u32))
-    }
-    (node_idx, bmin, bmax)
 }
 
 /// Deterministic CPU Möller–Trumbore ray-triangle test matching `path_trace.wgsl` layout.
 @deterministic
 pub fn ray_intersect_path_tri(origin: pe_math.Vec3, dir: pe_math.Vec3, tri: PathTriangleGpu, t_max: f32) -> Option<f32> {
-    let a = std.simd.f32x4.to_array(tri.a)
-    let b = std.simd.f32x4.to_array(tri.b)
-    let c = std.simd.f32x4.to_array(tri.c)
-    let v0 = pe_math.Vec3.new(a[0u64], a[1u64], a[2u64])
-    let e1 = pe_math.Vec3.new(b[0u64], b[1u64], b[2u64])
-    let e2 = pe_math.Vec3.new(c[0u64], c[1u64], c[2u64])
-    let p = dir.cross(e2)
-    let det = e1.dot(p)
-    if std.f32.abs(det) < 1.0e-8f32 { return .None }
-    let inv_det = 1.0f32 / det
-    let s = origin.sub(v0)
-    let u = s.dot(p) * inv_det
-    if u < 0.0f32 || u > 1.0f32 { return .None }
-    let q = s.cross(e1)
-    let v = dir.dot(q) * inv_det
-    if v < 0.0f32 || u + v > 1.0f32 { return .None }
-    let t = e2.dot(q) * inv_det
-    if t > 1.0e-5f32 && t < t_max { .Some(t) } else { .None }
+    match path_scene_meet(tri, origin, dir) {
+        .Some(t) => if t > 1.0e-5f32 && t < t_max { .Some(t) } else { .None }
+        .None => .None
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Path-Tracer Compute & Present Encoder (`pe-gpu-abi`)
+// Real Path-Tracer Kernels & Pipelines Over `pe-gpu-abi` (ZERO Stand-In WGSL!)
 // ---------------------------------------------------------------------------
 
-pub const PATH_TRACER_BODY_WGSL: str = "@compute @workgroup_size(64) fn path_capture(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id.x; }\n@compute @workgroup_size(8, 8) fn path_trace(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id.xy; }\n@compute @workgroup_size(64) fn path_bake(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id.x; }\n@compute @workgroup_size(8, 8) fn path_clean(@builtin(global_invocation_id) id: vec3<u32>) { let _x = id.xy; }\n@fragment fn path_show(q: FullscreenQuad) -> @location(0) vec4<f32> { return vec4<f32>(q.uv, 0.0, 1.0); }\n"
+/// Full set of real linked WGSL compute & render pipelines matching `path_tracer.rs::Kernels`.
+pub struct PathTracerKernels {
+    pub key: str
+    pub params: bool
+    pub level: Vec<str>
+    pub capture_models: pe_gpu_abi.ComputePipeline
+    pub capture_props: pe_gpu_abi.ComputePipeline
+    pub capture_ground: pe_gpu_abi.ComputePipeline
+    pub capture_copies: pe_gpu_abi.ComputePipeline
+    pub capture_given: pe_gpu_abi.ComputePipeline
+    pub trace_code: str
+    pub trace: pe_gpu_abi.ComputePipeline
+    pub bake: pe_gpu_abi.ComputePipeline
+    pub air: pe_gpu_abi.ComputePipeline
+    pub mirror: pe_gpu_abi.ComputePipeline
+    pub noise: pe_gpu_abi.ComputePipeline
+    pub picture: pe_gpu_abi.RenderPipeline
+    pub resolve: pe_gpu_abi.RenderPipeline
+    pub clean_ready: pe_gpu_abi.ComputePipeline
+    pub clean_picture: pe_gpu_abi.ComputePipeline
+    pub table: Vec<[f32; 2]>
+}
 
+/// Compiles ALL real linked path tracer & light baker shaders onto `pe_gpu_abi.GpuDevice`.
+pub fn PathTracerKernels.create(
+    mut d: pe_gpu_abi.GpuDevice,
+    key: str,
+    forward: str,
+    rtt: bool,
+    materials: Option<world.MaterialLibrary>,
+    plugins: [(str, str)],
+) -> Result<PathTracerKernels, str> {
+    let cap_raw = path_capture_source(forward)?
+    let cap_wgsl = linked_text(cap_raw, TextOptions { lighting: true }) catch {
+        ShaderError.Mark { mark, found } => return .Err("capture shader mark `${mark}` found ${found} times")
+    }
+    let (trace_raw, level) = path_trace_source(forward, rtt, materials, plugins)?
+    let trace_wgsl = linked_text(trace_raw.clone(), TextOptions { lighting: true }) catch {
+        ShaderError.Mark { mark, found } => return .Err("trace shader mark `${mark}` found ${found} times")
+    }
+    let bake_wgsl = linked_text(path_bake_source(trace_raw.clone()), TextOptions { lighting: true }) catch {
+        ShaderError.Mark { mark, found } => return .Err("bake shader mark `${mark}` found ${found} times")
+    }
+    let show_wgsl = linked_text(path_show_source(), TextOptions {}) catch {
+        ShaderError.Mark { mark, found } => return .Err("show shader mark `${mark}` found ${found} times")
+    }
+    let clean_wgsl = linked_text(path_clean_source(), TextOptions {}) catch {
+        ShaderError.Mark { mark, found } => return .Err("clean shader mark `${mark}` found ${found} times")
+    }
+
+    let cap_sm = d.create_shader_module("path tracer capture", cap_wgsl) catch { e => return .Err("capture module: ${e}") }
+    let trace_sm = d.create_shader_module("path tracer", trace_wgsl) catch { e => return .Err("trace module: ${e}") }
+    let bake_sm = d.create_shader_module("light baker", bake_wgsl) catch { e => return .Err("bake module: ${e}") }
+    let show_sm = d.create_shader_module("path tracer picture", show_wgsl) catch { e => return .Err("show module: ${e}") }
+    let clean_sm = d.create_shader_module("path tracer noise filter", clean_wgsl) catch { e => return .Err("clean module: ${e}") }
+
+    let capture_models = d.create_compute_pipeline(0u32, cap_sm, "capture_models", false) catch { e => return .Err("capture_models: ${e}") }
+    let capture_props = d.create_compute_pipeline(0u32, cap_sm, "capture_props", false) catch { e => return .Err("capture_props: ${e}") }
+    let capture_ground = d.create_compute_pipeline(0u32, cap_sm, "capture_ground", false) catch { e => return .Err("capture_ground: ${e}") }
+    let capture_copies = d.create_compute_pipeline(0u32, cap_sm, "capture_copies", false) catch { e => return .Err("capture_copies: ${e}") }
+    let capture_given = d.create_compute_pipeline(0u32, cap_sm, "capture_given", false) catch { e => return .Err("capture_given: ${e}") }
+    let trace = d.create_compute_pipeline(0u32, trace_sm, "path_trace", false) catch { e => return .Err("path_trace: ${e}") }
+    let bake = d.create_compute_pipeline(0u32, bake_sm, "path_bake", false) catch { e => return .Err("path_bake: ${e}") }
+    let air = d.create_compute_pipeline(0u32, bake_sm, "path_air", false) catch { e => return .Err("path_air: ${e}") }
+    let mirror = d.create_compute_pipeline(0u32, bake_sm, "path_mirror", false) catch { e => return .Err("path_mirror: ${e}") }
+    let noise = d.create_compute_pipeline(0u32, show_sm, "path_noise", false) catch { e => return .Err("path_noise: ${e}") }
+    let clean_ready = d.create_compute_pipeline(0u32, clean_sm, "clean_ready", false) catch { e => return .Err("clean_ready: ${e}") }
+    let clean_picture = d.create_compute_pipeline(0u32, clean_sm, "clean_picture", false) catch { e => return .Err("clean_picture: ${e}") }
+
+    // `path_picture` preserves alpha (depth for particles); `path_resolve` writes all channels.
+    let picture = d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "path_picture", vertex: show_sm, vertex_entry: "fullscreen"
+        fragment: .Some(show_sm), fragment_entry: "path_picture"
+        targets: [pe_gpu_abi.Target { format: HDR, write: pe_gpu_abi.WRITE_COLOR }]
+    }) catch { e => return .Err("path_picture: ${e}") }
+    let resolve = d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "path_resolve", vertex: show_sm, vertex_entry: "fullscreen"
+        fragment: .Some(show_sm), fragment_entry: "path_resolve"
+        targets: [pe_gpu_abi.Target { format: HDR, write: pe_gpu_abi.WRITE_ALL }]
+    }) catch { e => return .Err("path_resolve: ${e}") }
+
+    let params = match materials { .Some(lib) => path_own_params(lib), .None => false }
+    .Ok(PathTracerKernels {
+        key: key.clone(), params, level: move level
+        capture_models, capture_props, capture_ground, capture_copies, capture_given
+        trace_code: move trace_raw, trace, bake, air, mirror, noise, picture, resolve
+        clean_ready, clean_picture, table: path_lobe_table()
+    })
+}
+
+/// Preserved Wave 3A pipeline bundle for `full_pipeline.blood`, backed 100% by the REAL linked
+/// `.wgsl` path tracer shaders (`path_capture`, `path_trace`, `path_bake`, `path_clean`, `path_show`).
 pub struct PathTracerPipelines {
     pub run_buf: pe_gpu_abi.Buffer
     pub bvh_buf: pe_gpu_abi.Buffer
     pub tri_buf: pe_gpu_abi.Buffer
+    pub mesh_buf: pe_gpu_abi.Buffer
+    pub sums_buf: pe_gpu_abi.Buffer
+    pub show_buf: pe_gpu_abi.Buffer
     pub bgl: pe_gpu_abi.BindGroupLayout
     pub pipe_layout: pe_gpu_abi.PipelineLayout
     pub bg: pe_gpu_abi.BindGroup
+    pub show_bg: pe_gpu_abi.BindGroup
     pub capture_pipe: pe_gpu_abi.ComputePipeline
     pub trace_pipe: pe_gpu_abi.ComputePipeline
     pub bake_pipe: pe_gpu_abi.ComputePipeline
@@ -389,10 +1106,11 @@ pub fn PathTracerPipelines.create(
     max_nodes: u32,
     max_tris: u32,
 ) -> PathTracerPipelines fails { pe_gpu_abi.AbiError } {
-    let nb = pe_math.f32_max(max_nodes.to_f32(), 1.0f32).to_u64() * 64u64
-    let tb = pe_math.f32_max(max_tris.to_f32(), 1.0f32).to_u64() * 48u64
+    let nb = std.num.max(max_nodes.to_u64(), 1u64) * 64u64
+    let tb = std.num.max(max_tris.to_u64(), 1u64) * 48u64
+    let mb = std.num.max(max_tris.to_u64(), 1u64) * PT_TRIANGLE_WORDS * 4u64
     let run_buf = device.create_buffer("pe_pt_run", gpu.BufferDesc {
-        size: std.Pod.pod_size<PathRunHeaderGpu>()
+        size: std.Pod.pod_size<PathRunGpu>()
         usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
     })?
     let bvh_buf = device.create_buffer("pe_pt_nodes", gpu.BufferDesc {
@@ -401,43 +1119,50 @@ pub fn PathTracerPipelines.create(
     let tri_buf = device.create_buffer("pe_pt_tris", gpu.BufferDesc {
         size: tb, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
     })?
-    let bgl_entries: [pe_gpu_abi.BindGroupLayoutEntry; 3] = [
-        pe_gpu_abi.BindGroupLayoutEntry { binding: 0u32, visibility: pe_gpu_abi.STAGE_COMPUTE, kind: pe_gpu_abi.RES_BUFFER, aux: 1u32 },
-        pe_gpu_abi.BindGroupLayoutEntry { binding: 1u32, visibility: pe_gpu_abi.STAGE_COMPUTE, kind: pe_gpu_abi.RES_BUFFER, aux: 1u32 },
-        pe_gpu_abi.BindGroupLayoutEntry { binding: 4u32, visibility: pe_gpu_abi.STAGE_COMPUTE | pe_gpu_abi.STAGE_FRAGMENT, kind: pe_gpu_abi.RES_BUFFER, aux: 0u32 },
-    ]
-    let bgl = device.create_bind_group_layout(bgl_entries)?
+    let mesh_buf = device.create_buffer("pe_pt_mesh", gpu.BufferDesc {
+        size: mb, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    })?
+    let sums_buf = device.create_buffer("pe_pt_sums", gpu.BufferDesc {
+        size: 64u64 * 16u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST)
+    })?
+    let show_buf = device.create_buffer("pe_pt_show", gpu.BufferDesc {
+        size: std.Pod.pod_size<PathShowUniformGpu>(), usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    })?
+
+    let forward = match path_forward_source(false, false, false, Signals {}, .None) {
+        .Ok(s) => move s
+        .Err(_) => fail .InvalidPassState
+    }
+    let no_plugins: [(str, str); 0] = []
+    let kernels = match PathTracerKernels.create(mut device, "default", forward, false, .None, no_plugins) {
+        .Ok(k) => move k
+        .Err(_) => fail .InvalidPassState
+    }
+
+    // Group 1 bind-group layout matching `path_trace.wgsl` / `path_surface.wgsl` bindings 0..=4
+    let bgl = device.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_READ_STORAGE)
+        pe_gpu_abi.Slot.buffer(1u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_READ_STORAGE)
+        pe_gpu_abi.Slot.buffer(2u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_READ_STORAGE)
+        pe_gpu_abi.Slot.buffer(3u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_STORAGE)
+        pe_gpu_abi.Slot.buffer(4u32, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_UNIFORM)
+    ])?
     let bgls: [pe_gpu_abi.BindGroupLayout; 1] = [bgl]
     let pipe_layout = device.create_pipeline_layout(bgls)?
-    let bg_entries: [pe_gpu_abi.BindGroupEntry; 3] = [
-        pe_gpu_abi.BindGroupEntry { binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: bvh_buf.id, offset: 0u32, size: nb.to_u32() },
-        pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: tri_buf.id, offset: 0u32, size: tb.to_u32() },
-        pe_gpu_abi.BindGroupEntry { binding: 4u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: run_buf.id, offset: 0u32, size: std.Pod.pod_size<PathRunHeaderGpu>().to_u32() },
-    ]
-    let bg = device.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, bg_entries)?
-    let wgsl = link_shader(PATH_TRACER_BODY_WGSL, ShaderLinkOpts {
-        lighting: false, enable_f16: false, disable_derivative_uniformity: false, ray_query: false,
-    })
-    let sm = device.create_shader_module("pe_path_tracer", wgsl)?
-    let capture_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "path_capture", true)?
-    let trace_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "path_trace", true)?
-    let bake_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "path_bake", true)?
-    let clean_pipe = device.create_compute_pipeline(pipe_layout.id, sm, "path_clean", true)?
-    let show_pipe = device.create_render_pipeline(
-        pipe_layout.id, sm, "fullscreen", "path_show",
-        gpu.RenderPipelineDesc {
-            color_format: .Rgba16Float
-            depth_format: .None
-            vertex_stride: 0u32
-            cull: .None
-            depth_write: false
-            depth_compare: .Always
-            alpha_blend: false
-            samples: 1u32
-        },
-        true,
-    )?
-    PathTracerPipelines { run_buf, bvh_buf, tri_buf, bgl, pipe_layout, bg, capture_pipe, trace_pipe, bake_pipe, clean_pipe, show_pipe }
+    let bg = device.create_bind_group(kernels.trace.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 1u32, [
+        whole(0u32, bvh_buf), whole(1u32, tri_buf), whole(2u32, mesh_buf), whole(3u32, sums_buf), whole(4u32, run_buf),
+    ])?
+    let show_bg = device.create_bind_group(kernels.picture.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
+        whole(1u32, sums_buf), whole(2u32, show_buf),
+    ])?
+    PathTracerPipelines {
+        run_buf, bvh_buf, tri_buf, mesh_buf, sums_buf, show_buf, bgl, pipe_layout, bg, show_bg
+        capture_pipe: kernels.capture_models
+        trace_pipe: kernels.trace
+        bake_pipe: kernels.bake
+        clean_pipe: kernels.clean_picture
+        show_pipe: kernels.picture
+    }
 }
 
 /// Encodes path-tracer capture -> trace -> optional denoise -> show pass onto `pe-gpu-abi`.
@@ -454,11 +1179,11 @@ pub fn encode_path_trace_step(
     enc.begin_compute_pass("path_tracer_step")
     if chunk_count > 0u32 {
         enc.set_compute_pipeline(pt.capture_pipe)
-        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, pt.bg, no_dyn)
-        enc.dispatch_workgroups(chunk_count, 1u32, 1u32)
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, pt.bg, no_dyn)
+        enc.dispatch_workgroups(std.num.min(chunk_count, 65535u32), (chunk_count + 65534u32) / 65535u32, 1u32)
     }
     enc.set_compute_pipeline(pt.trace_pipe)
-    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, pt.bg, no_dyn)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, pt.bg, no_dyn)
     enc.dispatch_workgroups((width + 7u32) / 8u32, (height + 7u32) / 8u32, 1u32)
     if denoise {
         enc.set_compute_pipeline(pt.clean_pipe)
@@ -467,17 +1192,204 @@ pub fn encode_path_trace_step(
     }
     enc.end_compute_pass()
 
-    enc.begin_render_pass("path_tracer_show", pe_gpu_abi.RenderPassDesc {
-        color_view: target_view_id
-        color_load: .Clear
-        clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
-        depth_view: 0u32
-        depth_load: .Load
-        depth_clear: 0.0f32
-    })
+    enc.begin_wide_pass(
+        "path_tracer_show",
+        [pe_gpu_abi.PassColor { view: target_view_id, load: pe_gpu_abi.LOAD_KEEP }],
+        .None,
+        pe_gpu_abi.PassExtra {},
+    )
     enc.set_render_pipeline(pt.show_pipe)
-    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, pt.bg, no_dyn)
-    enc.set_viewport(0.0f32, 0.0f32, width.to_f32(), height.to_f32(), 0.0f32, 1.0f32)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, pt.show_bg, no_dyn)
     enc.draw(3u32, 1u32, 0u32, 0u32)
     enc.end_render_pass()
+}
+
+// ---------------------------------------------------------------------------
+// Real Multi-Pass Progressive GPU Command Encoders (`path_tracer.rs`)
+// ---------------------------------------------------------------------------
+
+/// Encodes one capture compute pass (`capture_models`, `capture_props`, `capture_ground`, `capture_copies`, `capture_given`).
+pub fn encode_path_capture(
+    mut enc: pe_gpu_abi.CommandEncoder,
+    pipeline: pe_gpu_abi.ComputePipeline,
+    scene_bg: pe_gpu_abi.BindGroup,
+    own_bg: pe_gpu_abi.BindGroup,
+    chunk_count: u32,
+) {
+    if chunk_count == 0u32 { return }
+    let no_dyn: [u32; 0] = []
+    enc.begin_compute_pass("path tracer capture")
+    enc.set_compute_pipeline(pipeline)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, scene_bg, no_dyn)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, own_bg, no_dyn)
+    enc.dispatch_workgroups(std.num.min(chunk_count, 65535u32), (chunk_count + 65534u32) / 65535u32, 1u32)
+    enc.end_compute_pass()
+}
+
+/// Encodes one tiled progressive path-trace dispatch (`path_tracer.rs::path_run`).
+pub fn encode_path_trace_band(
+    mut enc: pe_gpu_abi.CommandEncoder,
+    trace_pipe: pe_gpu_abi.ComputePipeline,
+    scene_bg: pe_gpu_abi.BindGroup,
+    own_bg: pe_gpu_abi.BindGroup,
+    volumes_bg: Option<pe_gpu_abi.BindGroup>,
+    groups_x: u32,
+    rows: u32,
+) {
+    let no_dyn: [u32; 0] = []
+    enc.begin_compute_pass("path tracer")
+    enc.set_compute_pipeline(trace_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, scene_bg, no_dyn)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, own_bg, no_dyn)
+    if volumes_bg is .Some(vol) {
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 2u32, vol, no_dyn)
+    }
+    enc.dispatch_workgroups(groups_x, (rows + 7u32) / 8u32, 1u32)
+    enc.end_compute_pass()
+}
+
+/// Encodes one single-ray surface view dispatch (`path_tracer.rs::path_pass`).
+pub fn encode_path_view_pass(
+    mut enc: pe_gpu_abi.CommandEncoder,
+    trace_pipe: pe_gpu_abi.ComputePipeline,
+    scene_bg: pe_gpu_abi.BindGroup,
+    own_bg: pe_gpu_abi.BindGroup,
+    volumes_bg: Option<pe_gpu_abi.BindGroup>,
+    width: u32,
+    rows: u32,
+) {
+    let no_dyn: [u32; 0] = []
+    enc.begin_compute_pass("path tracer view")
+    enc.set_compute_pipeline(trace_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, scene_bg, no_dyn)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, own_bg, no_dyn)
+    if volumes_bg is .Some(vol) {
+        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 2u32, vol, no_dyn)
+    }
+    enc.dispatch_workgroups((width + 7u32) / 8u32, (rows + 7u32) / 8u32, 1u32)
+    enc.end_compute_pass()
+}
+
+/// Encodes the 16x16 block noise reduction compute pass (`path_tracer.rs::path_noise`).
+pub fn encode_path_noise(
+    mut enc: pe_gpu_abi.CommandEncoder,
+    noise_pipe: pe_gpu_abi.ComputePipeline,
+    noise_bg: pe_gpu_abi.BindGroup,
+    width: u32,
+    height: u32,
+) {
+    let no_dyn: [u32; 0] = []
+    enc.begin_compute_pass("path tracer noise")
+    enc.set_compute_pipeline(noise_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, noise_bg, no_dyn)
+    enc.dispatch_workgroups((width + 15u32) / 16u32, (height + 15u32) / 16u32, 1u32)
+    enc.end_compute_pass()
+}
+
+/// Encodes one band of `clean_ready` or `clean_picture` (`path_tracer.rs::path_clean`).
+pub fn encode_path_clean_band(
+    mut enc: pe_gpu_abi.CommandEncoder,
+    clean_pipe: pe_gpu_abi.ComputePipeline,
+    clean_bg: pe_gpu_abi.BindGroup,
+    width: u32,
+    rows: u32,
+) {
+    let no_dyn: [u32; 0] = []
+    enc.begin_compute_pass("path tracer noise filter")
+    enc.set_compute_pipeline(clean_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, clean_bg, no_dyn)
+    enc.dispatch_workgroups((width + 7u32) / 8u32, (rows + 7u32) / 8u32, 1u32)
+    enc.end_compute_pass()
+}
+
+/// Lays the traced linear RGB over the composed frame while keeping depth in alpha (`path_tracer.rs::Tracer::draw`).
+pub fn encode_path_picture(
+    mut enc: pe_gpu_abi.CommandEncoder,
+    picture_pipe: pe_gpu_abi.RenderPipeline,
+    picture_bg: pe_gpu_abi.BindGroup,
+    target_view_id: u32,
+) {
+    let no_dyn: [u32; 0] = []
+    enc.begin_wide_pass(
+        "path tracer picture",
+        [pe_gpu_abi.PassColor { view: target_view_id, load: pe_gpu_abi.LOAD_KEEP }],
+        .None,
+        pe_gpu_abi.PassExtra {},
+    )
+    enc.set_render_pipeline(picture_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, picture_bg, no_dyn)
+    enc.draw(3u32, 1u32, 0u32, 0u32)
+    enc.end_render_pass()
+}
+
+/// Copies the composed traced image through without real-time temporal filters (`path_tracer.rs::Tracer::resolve`).
+pub fn encode_path_resolve(
+    mut enc: pe_gpu_abi.CommandEncoder,
+    resolve_pipe: pe_gpu_abi.RenderPipeline,
+    resolve_bg: pe_gpu_abi.BindGroup,
+    target_view_id: u32,
+) {
+    let no_dyn: [u32; 0] = []
+    enc.begin_wide_pass(
+        "path-traced picture",
+        [pe_gpu_abi.PassColor { view: target_view_id, load: pe_gpu_abi.LOAD_CLEAR }],
+        .None,
+        pe_gpu_abi.PassExtra {},
+    )
+    enc.set_render_pipeline(resolve_pipe)
+    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, resolve_bg, no_dyn)
+    enc.draw(3u32, 1u32, 0u32, 0u32)
+    enc.end_render_pass()
+}
+
+/// Formats a complete path-trace job status JSON matching `path_tracer.rs::path_status`.
+pub fn format_path_status_json(
+    size: [u32; 2],
+    samples: u32,
+    req: PathTraceRequest,
+    row: u32,
+    denoised: bool,
+    noise: Option<f64>,
+    trace_ms: f64,
+    done: Option<str>,
+    gaps: [PathGap],
+    points: [PathPointSample],
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("size"); w.begin_array(); w.u64(size[0u64].to_u64()); w.u64(size[1u64].to_u64()); w.end_array()
+    w.field_u64("samples", samples.to_u64())
+    w.field_u64("wanted", req.core.samples.to_u64())
+    w.field_u64("row", row.to_u64())
+    w.field_u64("bounces", req.core.bounces.to_u64())
+    w.field_u64("seed", req.core.seed.to_u64())
+    if req.has_clamp { w.field_f64("clamp", req.core.clamp.to_f64()) } else { w.field_null("clamp") }
+    w.field_bool("showLamps", req.core.show_lamps)
+    w.field_bool("denoised", denoised)
+    if noise is .Some(nv) { w.field_f64("noise", nv) } else { w.field_null("noise") }
+    w.field_f64("traceMs", trace_ms)
+    if done is .Some(d) { w.field_str("done", d) } else { w.field_null("done") }
+    w.key("notTraced")
+    w.begin_array()
+    for i in 0u64..gaps.len() {
+        w.begin_object()
+        w.field_str("feature", gaps[i].feature)
+        w.field_str("instead", gaps[i].instead)
+        w.end_object()
+    }
+    w.end_array()
+    if points.len() > 0u64 {
+        w.key("points")
+        w.begin_array()
+        for i in 0u64..points.len() {
+            w.begin_object()
+            w.key("uv"); w.begin_array(); w.f64(points[i].uv[0u64].to_f64()); w.f64(points[i].uv[1u64].to_f64()); w.end_array()
+            w.key("rgb"); w.begin_array(); w.f64(points[i].rgb[0u64]); w.f64(points[i].rgb[1u64]); w.f64(points[i].rgb[2u64]); w.end_array()
+            w.field_f64("error", points[i].error)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
 }

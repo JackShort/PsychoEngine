@@ -1,0 +1,475 @@
+/// Performance observation is outside the simulated state. A staged tick
+/// records its own samples and hands them to the run only at the commit barrier.
+/// Rejected ticks, retries, snapshots and recordings never publish these clocks.
+namespace world
+
+priv const PROFILE_CAPACITY: u64 = 4096u64
+
+/// Freestanding Wasm has no clock imports. Give this one no-inline leaf a
+/// distinct link marker so scripts/wasm_profile.py can attach a nullable
+/// profiler clock without changing unrelated reads of the monotonic clock.
+/// Both the unlinked and unbound Wasm forms return zero.
+priv const PROFILE_CLOCK_TAG: u64 = 0x50455f434c4f434bu64
+@inline(never)
+priv fn marked_clock_ns() -> u64 { std.perf.now_ns() ^ PROFILE_CLOCK_TAG }
+pub fn profile_clock_ns() -> u64 { marked_clock_ns() ^ PROFILE_CLOCK_TAG }
+
+pub struct RuntimeCall {
+    pub kind: str = "module"
+    pub name: str = ""
+    pub unit: str = "ms"
+    pub value: f64 = 0.0
+    pub self_value: f64 = 0.0
+    pub callback_ns: u64 = 0u64
+    pub callbacks: u64 = 0u64
+    pub id: u64 = 0u64
+    pub parent: u64 = 0u64
+    pub depth: u64 = 0u64
+    pub module: str
+    pub tick: u32
+    pub phase: str
+    pub rows: u64
+    pub owner: str
+    pub start_ns: u64
+    pub end_ns: u64
+    pub costs_json: str
+    pub call: u64 = 0u64
+}
+
+pub fn RuntimeCall.duration_ms(r: RuntimeCall) -> f64 {
+    (std.num.max(r.end_ns,r.start_ns)-r.start_ns).to_f64()/1000000.0
+}
+
+pub fn RuntimeCall.to_json(r: RuntimeCall) -> str {
+    let module = r.kind=="module"
+    let j = JsonBuf.with_capacity(320u64+r.costs_json.len())
+    j.push_raw("{\"kind\":"); j.push_str(r.kind)
+    j.push_raw(",\"name\":"); j.push_str(if module { r.module.clone() } else { r.name.clone() })
+    j.push_raw(",\"module\":"); j.push_str(r.module)
+    j.push_raw(",\"tick\":"); j.push_u32(r.tick)
+    j.push_raw(",\"phase\":"); j.push_str(r.phase)
+    if module { j.push_raw(",\"rows\":"); j.push_u64(r.rows) }
+    j.push_raw(",\"at\":"); j.push_f64(r.start_ns.to_f64()/1000000.0)
+    j.push_raw(",\"value\":"); j.push_f64(if module { r.duration_ms() } else { r.value })
+    j.push_raw(",\"unit\":"); j.push_str(r.unit)
+    j.push_raw(",\"call\":"); j.push_u64(r.call)
+    j.push_raw(",\"id\":"); j.push_u64(r.id)
+    j.push_raw(",\"parent\":")
+    if module { j.push_raw("null") } else { j.push_u64(r.parent) }
+    j.push_raw(",\"owner\":"); j.push_str(r.owner)
+    j.push_raw(",\"shared\":"); j.push_bool((module && r.rows>1u64) || r.owner=="batch")
+    if module {
+        j.push_raw(",\"selfMs\":"); j.push_f64(r.duration_ms())
+        j.push_raw(",\"hostCallbackMs\":"); j.push_f64(r.callback_ns.to_f64()/1000000.0)
+        j.push_raw(",\"callbacks\":"); j.push_u64(r.callbacks)
+    } else {
+        j.push_raw(",\"depth\":"); j.push_u64(r.depth)
+        j.push_raw(",\"timeBasis\":\"invocation start\"")
+        if r.kind=="span" { j.push_raw(",\"selfSteps\":"); j.push_f64(r.self_value) }
+    }
+    if !r.costs_json.is_empty() { j.push_raw(",\"costs\":"); j.push_raw(r.costs_json) }
+    j.push_byte(125u8)
+    j.into_str()
+}
+
+/// Fine-grained cuts are only retained by the native replay recorder.
+/// Each phase spans the previous cut to the named operation's completion.
+pub struct RuntimePhase {
+    pub name: str
+    pub start_ns: u64
+    pub end_ns: u64
+}
+
+pub struct RuntimeMetrics {
+    pub native: bool = false
+    pub phases: Vec<RuntimePhase> = Vec.new<RuntimePhase>()
+    pub enabled: bool
+    pub timing: bool
+    pub moments: [u64;7]
+    pub rows: Vec<RuntimeCall>
+    pub dropped: u64
+}
+
+pub fn RuntimeMetrics.empty() -> RuntimeMetrics {
+    RuntimeMetrics { enabled:false, timing:false, moments:[0u64;7], rows:Vec.new<RuntimeCall>(), dropped:0u64 }
+}
+
+pub fn RuntimeMetrics.staged(m: RuntimeMetrics) -> RuntimeMetrics {
+    let out = RuntimeMetrics {
+        enabled:m.enabled, timing:m.timing, native:m.native, moments:m.moments,
+        rows:Vec.new<RuntimeCall>(), dropped:m.dropped
+    }
+    // Some hosts dispatch a guest before handing the stage to SimState.
+    // The post-physics proposal must retain those calls until final commit.
+    for i in 0u64..m.rows.len() {
+        let r = m.rows[i]
+        out.rows.push(RuntimeCall {
+            module:r.module.clone(), tick:r.tick, phase:r.phase.clone(), rows:r.rows,
+            owner:r.owner.clone(), start_ns:r.start_ns, end_ns:r.end_ns,
+            costs_json:r.costs_json.clone(), call:r.call,
+            kind:r.kind.clone(), name:r.name.clone(), unit:r.unit.clone(), value:r.value,
+            self_value:r.self_value, id:r.id, parent:r.parent, depth:r.depth,
+            callback_ns:r.callback_ns, callbacks:r.callbacks
+        })
+    }
+    for i in 0u64..m.phases.len() {
+        let r = m.phases[i]
+        out.phases.push(RuntimePhase { name:r.name.clone(), start_ns:r.start_ns, end_ns:r.end_ns })
+    }
+    move out
+}
+
+pub fn RuntimeMetrics.now_ns(m: RuntimeMetrics) -> u64 {
+    if m.enabled || m.timing { profile_clock_ns() } else { 0u64 }
+}
+
+priv fn RuntimeMetrics.cut_at(mut m: RuntimeMetrics, name: str, end: u64) {
+    let n = m.phases.len()
+    let start = if n == 0u64 { m.moments[0u64] } else { m.phases[n-1u64].end_ns }
+    m.phases.push(RuntimePhase { name:name.clone(), start_ns:start, end_ns:end })
+}
+
+pub fn RuntimeMetrics.cut(mut m: RuntimeMetrics, name: str) {
+    if m.native { m.cut_at(name,profile_clock_ns()) }
+}
+
+pub fn RuntimeMetrics.stamp(mut m: RuntimeMetrics, index: u64) {
+    if !m.enabled && !m.timing { return }
+    // A compiled host may have run the real guest before the empty post-step.
+    if m.moments[index] != 0u64 { return }
+    let now = profile_clock_ns()
+    m.moments[index] = now
+    if !m.native || index == 0u64 { return }
+    let name = match index {
+        1u64 => "cpu.frame"
+        2u64 => "cpu.script"
+        3u64 => "cpu.navigation"
+        4u64 => "cpu.physics"
+        5u64 => "cpu.commit"
+        _ => "cpu.trail"
+    }
+    m.cut_at(name,now)
+}
+
+pub fn Arcade.record_module(
+    mut a: Arcade, module: str, tick: u32, phase: str, rows: u64, owner: str,
+    started: u64, finished: u64, costs_json: str,
+) {
+    if !a.metrics.enabled { return }
+    if a.metrics.rows.len() >= PROFILE_CAPACITY { a.metrics.dropped += 1u64; return }
+    let name = if module.is_empty() { "world" } else { module.clone() }
+    a.metrics.rows.push(RuntimeCall {
+        module:move name, tick, phase:phase.clone(), rows, owner:owner.clone(),
+        start_ns:started, end_ns:finished, costs_json:costs_json.clone()
+    })
+}
+
+fn Arcade.record_hook(
+    mut a: Arcade, module: str, tick: u32, phase: str, rows: u64, owner: str,
+    started: u64, before: StepBudget, after: StepBudget,
+) {
+    if !a.metrics.enabled { return }
+    let cost = after.used - std.num.min(before.used,after.used)
+    let finish = a.metrics.now_ns()
+    a.record_module(module,tick,phase,rows,owner,started,finish,"{\"instructions\":${cost},\"instructionBudget\":${before.limit}}")
+}
+
+pub struct RuntimeModule {
+    pub window: Vec<f64> = Vec.new<f64>()
+    pub start: u64 = 0u64
+    pub totals: pe_codec.SortedMap<f64> = pe_codec.SortedMap.new<f64>()
+    pub vm: pe_codec.SortedMap<f64> = pe_codec.SortedMap.new<f64>()
+    pub invocations: u64 = 0u64
+    pub rows: u64 = 0u64
+    pub total_ms: f64 = 0.0
+    pub max_ms: f64 = 0.0
+    pub last_tick: u32 = 0u32
+}
+
+priv fn add_numbers(mut totals: pe_codec.SortedMap<f64>, obj: std.json.Value) {
+    if obj is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if values[i].as_f64() is .Some(n) {
+                let previous = totals.remove(keys[i]) ?? 0.0
+                let _ = totals.insert(keys[i].clone(),previous+n)
+            }
+        }
+    }
+}
+
+priv fn RuntimeModule.record(mut module: RuntimeModule, row: RuntimeCall) {
+    module.invocations += 1u64
+    module.rows += row.rows
+    let ms = row.duration_ms()
+    module.total_ms += ms
+    module.max_ms = std.f64.max(module.max_ms,ms)
+    module.last_tick = row.tick
+    if module.window.len() < PROFILE_CAPACITY {
+        module.window.push(ms)
+    } else {
+        module.window[module.start] = ms
+        module.start = (module.start+1u64)%PROFILE_CAPACITY
+    }
+    if !row.costs_json.is_empty() && (try std.json.Value.parse(row.costs_json)) is .Ok(costs) {
+        add_numbers(mut module.totals,costs)
+        if costs.get_view("vm") is .Some(vm) { add_numbers(mut module.vm,vm) }
+    }
+}
+
+pub struct RuntimeTick {
+    pub phases: Vec<RuntimePhase>
+    pub tick: u32
+    pub moments: [u64;7]
+}
+
+pub fn RuntimeTick.times(sample: RuntimeTick) -> [f64;7] {
+    let row = [0.0f64;7]
+    for i in 0u64..7u64 { row[i] = sample.moments[i].to_f64()/1000000.0 }
+    row
+}
+
+/// Duration row consumed by the player HUD. All durations share one clock.
+pub fn RuntimeTick.durations(sample: RuntimeTick) -> [f32;7] {
+    let t = sample.times()
+    [sample.tick.to_f32(),(t[6u64]-t[0u64]).to_f32(),(t[2u64]-t[1u64]).to_f32(),
+        (t[3u64]-t[0u64]).to_f32(),(t[4u64]-t[3u64]).to_f32(),
+        (t[5u64]-t[4u64]).to_f32(),(t[6u64]-t[5u64]).to_f32()]
+}
+
+pub struct RuntimeProfile {
+    pub callbacks: u64 = 0u64
+    pub callback_ns: u64 = 0u64
+    names: pe_codec.SortedMap<str> = pe_codec.SortedMap.new<str>()
+    pub enabled: bool
+    pub timing: bool
+    pub streaming: bool = false
+    pub modules: pe_codec.SortedMap<RuntimeModule>
+    pub calls: u64
+    pub expired: u64
+    pub dropped: u64
+    pub ticks: Vec<RuntimeTick>
+    first_tick: u64 = 0u64
+    rows: Vec<RuntimeCall>
+    oldest: u64
+}
+
+pub fn RuntimeProfile.empty() -> RuntimeProfile {
+    RuntimeProfile {
+        enabled:false, timing:false, calls:0u64, expired:0u64, dropped:0u64, oldest:0u64,
+        modules:pe_codec.SortedMap.new<RuntimeModule>(), rows:Vec.new<RuntimeCall>(), ticks:Vec.new<RuntimeTick>()
+    }
+}
+
+pub fn RuntimeProfile.begin(p: RuntimeProfile) -> RuntimeMetrics {
+    let out = RuntimeMetrics.empty()
+    out.enabled = p.enabled
+    out.timing = p.timing
+    out.native = p.enabled && !p.streaming
+    out.stamp(0u64)
+    move out
+}
+
+pub fn Run.instrument<M,P>(mut r: Run<M,P>, enabled: bool) { r.profile.enabled = enabled }
+
+pub fn RuntimeProfile.finish(mut p: RuntimeProfile,tick: u32,mut m: RuntimeMetrics) {
+    if !m.enabled && !m.timing { return }
+    m.stamp(6u64)
+    let done = std.mem.replace(mut m,RuntimeMetrics.empty())
+    if !p.streaming || (done.timing && p.ticks.len() < 384u64) {
+        let phases = std.mem.replace(mut done.phases,Vec.new<RuntimePhase>())
+        let sample = RuntimeTick { tick, moments:done.moments, phases:move phases }
+        if p.ticks.len() < PROFILE_CAPACITY {
+            p.ticks.push(move sample)
+        } else {
+            p.ticks[p.first_tick] = move sample
+            p.first_tick = (p.first_tick+1u64)%PROFILE_CAPACITY
+        }
+    }
+    if !done.enabled { return }
+    p.dropped += done.dropped
+    let pending = std.mem.replace(mut done.rows,Vec.new<RuntimeCall>())
+    for row in move pending {
+        if row.kind=="module" {
+            p.calls += 1u64
+            p.callbacks += row.callbacks
+            p.callback_ns += row.callback_ns
+            if !p.streaming {
+                let aggregate = p.modules.remove(row.module) ?? RuntimeModule {}
+                aggregate.record(row)
+                let _ = p.modules.insert(row.module.clone(),move aggregate)
+            }
+        } else {
+            let key = "${row.module}/${row.name}"
+            let descriptor = "${row.kind}/${row.unit}"
+            if p.names.get_view(key) is .Some(found) {
+                if found != descriptor { p.dropped += 1u64; continue }
+            } else if p.names.len() >= 128u64 {
+                p.dropped += 1u64
+                continue
+            } else { let _ = p.names.insert(move key,move descriptor) }
+        }
+        row.call = p.calls
+        if p.rows.len() < PROFILE_CAPACITY {
+            p.rows.push(move row)
+        } else {
+            p.rows[p.oldest] = move row
+            p.oldest = (p.oldest+1u64)%PROFILE_CAPACITY
+            p.expired += 1u64
+        }
+    }
+}
+
+pub fn RuntimeProfile.tick_at(p: RuntimeProfile,index: u64) -> view RuntimeTick from { p } {
+    p.ticks[(p.first_tick+index)%PROFILE_CAPACITY]
+}
+
+pub fn RuntimeProfile.row_count(p: RuntimeProfile) -> u64 { p.rows.len() }
+
+pub fn RuntimeProfile.row(p: RuntimeProfile,i: u64) -> view RuntimeCall from { p } {
+    p.rows[(p.oldest+i)%PROFILE_CAPACITY]
+}
+
+pub fn RuntimeProfile.page(p: RuntimeProfile,start: u64,limit: u64) -> str {
+    let j = JsonBuf.with_capacity(384u64)
+    j.push_raw("{\"enabled\":"); j.push_bool(p.enabled)
+    j.push_raw(",\"keys\":"); j.push_u64(p.names.len())
+    j.push_raw(",\"capacity\":"); j.push_u64(PROFILE_CAPACITY)
+    j.push_raw(",\"keyLimit\":128,\"marksPerInvocation\":256,\"maxDepth\":12,\"stored\":"); j.push_u64(p.rows.len())
+    j.push_raw(",\"dropped\":"); j.push_u64(p.dropped)
+    j.push_raw(",\"expired\":"); j.push_u64(p.expired)
+    j.push_raw(",\"callbacks\":"); j.push_u64(p.callbacks)
+    j.push_raw(",\"hostCallbackMs\":"); j.push_f64(p.callback_ns.to_f64()/1000000.0)
+    j.push_raw(",\"excludes\":\"VM argument conversion, buffering and serialization\"")
+    j.push_raw(",\"attribution\":\"Calls are shared or owned. Step spans subtract nested fuel in selfSteps and share the enclosing module timestamp. A missing parent may indicate a dropped or expired mark.\"")
+    let begin = std.num.min(start,p.rows.len())
+    let end = begin+std.num.min(limit,p.rows.len()-begin)
+    j.push_raw(",\"rows\":[")
+    for i in begin..end {
+        if i>begin { j.push_byte(44u8) }
+        j.push_raw(p.row(i).to_json())
+    }
+    j.push_raw("],\"next\":")
+    if end<p.rows.len() { j.push_u64(end) } else { j.push_raw("null") }
+    j.push_byte(125u8)
+    j.into_str()
+}
+
+pub fn RuntimeProfile.drain(mut p: RuntimeProfile) -> str {
+    let data = p.page(0u64,p.rows.len())
+    p.rows.clear()
+    p.callbacks = 0u64
+    p.callback_ns = 0u64
+    p.dropped = 0u64
+    p.expired = 0u64
+    p.oldest = 0u64
+    move data
+}
+
+priv struct OpenMark {
+    name: str
+    owner: str
+    start: f64
+    children: f64
+    id: u64
+}
+
+priv fn metric_unit(unit: str) -> bool {
+    let b: [u8] = unit
+    if b.len()>24u64 { return false }
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if (c>=48u8 && c<=57u8) || (c>=65u8 && c<=90u8) || (c>=97u8 && c<=122u8) { continue }
+        if c==37u8 || c==46u8 || c==47u8 || c==95u8 || c==94u8 || c==32u8 || c==45u8 { continue }
+        return false
+    }
+    true
+}
+
+/// TELL rows contain fuel readings for spans, so durations remain exact
+/// instruction counts. Their host time is the start of the enclosing call.
+/// No clock or recorder state is ever returned to a deterministic guest.
+pub fn RuntimeMetrics.marks(mut m: RuntimeMetrics,told: [ScriptTold]) {
+    if !m.enabled || told.is_empty() { return }
+    let n = m.rows.len()
+    if n==0u64 || n>=PROFILE_CAPACITY || m.rows[n-1u64].kind!="module" {
+        m.dropped += told.len()
+        return
+    }
+    let index = n-1u64
+    let started = m.now_ns()
+    m.rows[index].callbacks += told.len()
+    let call_owner = m.rows[index].owner.clone()
+    let shared = m.rows[index].rows>1u64 || call_owner=="batch"
+    let stack = Vec.new<OpenMark>()
+    let ignored = 0u64
+    for i in 0u64..told.len() {
+        let mark = told[i]
+        let begin = mark.kind==pe.TELL_BEGIN
+        let end = mark.kind==pe.TELL_END
+        if ignored>0u64 || i>=256u64 || m.rows.len()>=PROFILE_CAPACITY {
+            if begin { ignored += 1u64 } else if end && ignored>0u64 { ignored -= 1u64 }
+            m.dropped += 1u64
+            continue
+        }
+        let detail = std.json.Value.parse(mark.detail) catch { _ => std.json.Value.Null }
+        let value: Option<f64> = match detail.get_view("value") { .Some(v) => v.as_f64(), .None => .None }
+        let unit = match detail.get_view("unit") {
+            .Some(v) => match v.as_str() { .Some(u) => u.clone(), .None => "" }
+            .None => ""
+        }
+        if mark.name.len()>48u64 || !valid_id(mark.name) || mark.owner.is_empty() ||
+            (!shared && mark.owner!=call_owner) || (begin && stack.len()>=12u64) ||
+            !metric_unit(unit) || (value is .None) || ((begin || end) && unit!="steps") {
+            if begin { ignored += 1u64 }
+            m.dropped += 1u64
+            continue
+        }
+        let reading = value ?? 0.0
+        if !std.f64.is_finite(reading) || std.f64.abs(reading)>1.0e18 {
+            if begin { ignored += 1u64 }
+            m.dropped += 1u64
+            continue
+        }
+        if begin {
+            stack.push(OpenMark {
+                name:mark.name.clone(), owner:mark.owner.clone(), start:reading,
+                children:0.0, id:i+1u64
+            })
+            continue
+        }
+        let id = i+1u64
+        let own = 0.0
+        let kind = match mark.kind {
+            pe.TELL_COUNTER => "counter"
+            pe.TELL_GAUGE => "gauge"
+            pe.TELL_TRACK => "track"
+            pe.TELL_END => "span"
+            _ => { m.dropped += 1u64; continue }
+        }
+        if end {
+            let level = stack.len()
+            if level==0u64 || stack[level-1u64].name!=mark.name || stack[level-1u64].owner!=mark.owner {
+                m.dropped += 1u64
+                continue
+            }
+            let .Ok(open) = (try stack.pop()) else { m.dropped += 1u64; continue }
+            reading = std.f64.max(0.0,reading-open.start)
+            own = std.f64.max(0.0,reading-open.children)
+            id = open.id
+            if level>1u64 { stack[level-2u64].children += reading }
+        }
+        let module = m.rows[index].module.clone()
+        let phase = m.rows[index].phase.clone()
+        let at = m.rows[index].start_ns
+        let tick = m.rows[index].tick
+        let parent = if stack.is_empty() { 0u64 } else { stack[stack.len()-1u64].id }
+        m.rows.push(RuntimeCall {
+            kind:move kind, name:mark.name.clone(), unit:move unit, value:reading, self_value:own,
+            id, parent, depth:stack.len(), module:move module, phase:move phase, tick,
+            owner:mark.owner.clone(), rows:0u64, start_ns:at, end_ns:at, costs_json:""
+        })
+    }
+    m.dropped += stack.len()
+    let finished = m.now_ns()
+    m.rows[index].callback_ns += std.num.max(finished,started)-started
+}

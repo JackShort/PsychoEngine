@@ -1,0 +1,927 @@
+/// Stock runtime simulation shared by native routes, live play and the desktop player.
+/// Custom players supply their own PluginSet through the same world contract.
+///  0. `ocean`               (`pe_ocean.Sim<O>` / `pe_ocean.SimState`)
+///  1. `destruction`         (`pe_destruction.Sim<O>` / `pe_destruction.SimState`)
+///  2. `atmosphere`          (`pe_atmosphere.Sim<O>` / `pe_atmosphere.SimState`)
+///  3. `vegetation`          (`pe_vegetation.Sim<O>` / `pe_vegetation.SimState`)
+///  4. `fluids`              (`pe_fluids.Sim<O>` / `pe_fluids.SimState`)
+///  5. `vfx`                 (`pe_vfx.Sim<O>` / `pe_vfx.SimState`)
+///  6. `vehicles`            (`pe_vehicles.Sim<O>` / `pe_vehicles.SimState`)
+///  7. `cloth`               (`pe_cloth.Sim<O>` / `pe_cloth.SimState`)
+///  8. `navigation`          (`pe_navigation.Sim<O>` / `pe_navigation.SimState`)
+///  9. `npc`                 (`pe_npc.Sim<O>` / `pe_npc.SimState`)
+/// 10. `crowds`              (`pe_crowds.Sim<O>` / `pe_crowds.SimState`)
+/// 11. `character-animation` (`pe_animation.Sim<O>` / `pe_animation.SimState`)
+/// 12. `audio`               (`pe_audio.Sim<O>` / `pe_audio.SimState`)
+/// 13. `ui`                  (`pe_ui.Sim<O>` / `pe_ui.SimState`)
+namespace pe_stock
+
+pub struct DesktopPluginSlots {
+    pub ocean: Option<pe_ocean.SimState>
+    pub destruction: Option<pe_destruction.SimState>
+    pub atmosphere: Option<pe_atmosphere.SimState>
+    pub vegetation: Option<pe_vegetation.SimState>
+    pub fluids: Option<pe_fluids.SimState>
+    pub vfx: Option<pe_vfx.SimState>
+    pub vehicles: Option<pe_vehicles.SimState>
+    pub cloth: Option<pe_cloth.SimState>
+    pub navigation: Option<pe_navigation.SimState>
+    pub npc: Option<pe_npc.SimState>
+    pub crowds: Option<pe_crowds.SimState>
+    pub animation: Option<pe_animation.SimState>
+    pub audio: Option<pe_audio.SimState>
+    pub ui: Option<pe_ui.SimState>
+}
+
+pub fn DesktopPluginSlots.empty() -> DesktopPluginSlots {
+    DesktopPluginSlots {
+        ocean: .None
+        destruction: .None
+        atmosphere: .None
+        vegetation: .None
+        fluids: .None
+        vfx: .None
+        vehicles: .None
+        cloth: .None
+        navigation: .None
+        npc: .None
+        crowds: .None
+        animation: .None
+        audio: .None
+        ui: .None
+    }
+}
+
+pub struct DesktopPluginSet {
+    pub order: Vec<u64>
+    /// Heap-boxed active plugin slots: empty when dormant (0 active plugins), 1 element when active.
+    pub slots: Vec<DesktopPluginSlots>
+    pub walk: world.WalkGround
+}
+
+pub fn DesktopPluginSet.new() -> DesktopPluginSet {
+    DesktopPluginSet {
+        order: Vec.new<u64>()
+        slots: Vec.new<DesktopPluginSlots>()
+        walk: world.WalkGround.none()
+    }
+}
+
+pub fn DesktopPluginSet.has_ocean(s: DesktopPluginSet) -> bool {
+    !s.slots.is_empty() && s.slots[0u64].ocean is .Some(_)
+}
+
+pub fn DesktopPluginSet.active_names(s: DesktopPluginSet) -> Vec<str> {
+    let out = Vec.new<str>()
+    if s.slots.is_empty() { return out }
+    for i in 0u64..s.order.len() {
+        match s.order[i] {
+            0u64  => { if s.slots[0u64].ocean is .Some(_) { out.push("ocean") } }
+            1u64  => { if s.slots[0u64].destruction is .Some(_) { out.push("destruction") } }
+            2u64  => { if s.slots[0u64].atmosphere is .Some(_) { out.push("atmosphere") } }
+            3u64  => { if s.slots[0u64].vegetation is .Some(_) { out.push("vegetation") } }
+            4u64  => { if s.slots[0u64].fluids is .Some(_) { out.push("fluids") } }
+            5u64  => { if s.slots[0u64].vfx is .Some(_) { out.push("vfx") } }
+            6u64  => { if s.slots[0u64].vehicles is .Some(_) { out.push("vehicles") } }
+            7u64  => { if s.slots[0u64].cloth is .Some(_) { out.push("cloth") } }
+            8u64  => { if s.slots[0u64].navigation is .Some(_) { out.push("navigation") } }
+            9u64  => { if s.slots[0u64].npc is .Some(_) { out.push("npc") } }
+            10u64 => { if s.slots[0u64].crowds is .Some(_) { out.push("crowds") } }
+            11u64 => { if s.slots[0u64].animation is .Some(_) { out.push("character-animation") } }
+            12u64 => { if s.slots[0u64].audio is .Some(_) { out.push("audio") } }
+            13u64 => { if s.slots[0u64].ui is .Some(_) { out.push("ui") } }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn dp_clone_veg(o: Option<pe_vegetation.SimState>) -> Option<pe_vegetation.SimState> {
+    match o { .Some(st) => .Some(st.clone_state()), .None => .None }
+}
+
+priv fn dp_clone_vfx(o: Option<pe_vfx.SimState>) -> Option<pe_vfx.SimState> {
+    match o { .Some(st) => .Some(st.duplicate()), .None => .None }
+}
+
+priv fn dp_clone_veh(o: Option<pe_vehicles.SimState>) -> Option<pe_vehicles.SimState> {
+    match o { .Some(st) => .Some(st.duplicate()), .None => .None }
+}
+
+priv fn dp_clone_cloth(o: Option<pe_cloth.SimState>) -> Option<pe_cloth.SimState> {
+    match o { .Some(st) => .Some(st.duplicate()), .None => .None }
+}
+
+priv fn dp_clone_npc(o: Option<pe_npc.SimState>) -> Option<pe_npc.SimState> {
+    match o {
+        .Some(st) => match world.PluginServices.without_tables(st) {
+            .Some(c) => { c.tables = st.tables.clone_tables(); .Some(move c) }
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn dp_clone_crowds(o: Option<pe_crowds.SimState>) -> Option<pe_crowds.SimState> {
+    match o {
+        .Some(st) => match world.PluginServices.without_tables(st) {
+            .Some(c) => { c.tables = st.tables.clone_tables(); .Some(move c) }
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn dp_clone_anim(o: Option<pe_animation.SimState>) -> Option<pe_animation.SimState> {
+    match o { .Some(st) => .Some(st.duplicate()), .None => .None }
+}
+
+priv fn dp_clone_audio(o: Option<pe_audio.SimState>) -> Option<pe_audio.SimState> {
+    match o { .Some(st) => .Some(st.duplicate()), .None => .None }
+}
+
+priv fn dp_clone_ui(o: Option<pe_ui.SimState>) -> Option<pe_ui.SimState> {
+    match o { .Some(st) => .Some(st.duplicate()), .None => .None }
+}
+
+priv fn dp_duplicate_slots(st: DesktopPluginSlots) -> DesktopPluginSlots {
+    DesktopPluginSlots {
+        ocean: st.ocean.clone()
+        destruction: st.destruction.clone()
+        atmosphere: st.atmosphere.clone()
+        vegetation: dp_clone_veg(st.vegetation)
+        fluids: st.fluids.clone()
+        vfx: dp_clone_vfx(st.vfx)
+        vehicles: dp_clone_veh(st.vehicles)
+        cloth: dp_clone_cloth(st.cloth)
+        navigation: st.navigation.clone()
+        npc: dp_clone_npc(st.npc)
+        crowds: dp_clone_crowds(st.crowds)
+        animation: dp_clone_anim(st.animation)
+        audio: dp_clone_audio(st.audio)
+        ui: dp_clone_ui(st.ui)
+    }
+}
+
+priv fn dp_copy_slots_without_tables(st: DesktopPluginSlots) -> DesktopPluginSlots {
+    let npc_light: Option<pe_npc.SimState> = match st.npc {
+        .Some(n) => world.PluginServices.without_tables(n)
+        .None => .None
+    }
+    let crowds_light: Option<pe_crowds.SimState> = match st.crowds {
+        .Some(c) => world.PluginServices.without_tables(c)
+        .None => .None
+    }
+    DesktopPluginSlots {
+        ocean: st.ocean.clone()
+        destruction: world.state_without_tables(st.destruction)
+        atmosphere: st.atmosphere.clone()
+        vegetation: dp_clone_veg(st.vegetation)
+        fluids: st.fluids.clone()
+        vfx: dp_clone_vfx(st.vfx)
+        vehicles: dp_clone_veh(st.vehicles)
+        cloth: dp_clone_cloth(st.cloth)
+        navigation: world.state_without_tables(st.navigation)
+        npc: move npc_light
+        crowds: move crowds_light
+        animation: dp_clone_anim(st.animation)
+        audio: dp_clone_audio(st.audio)
+        ui: dp_clone_ui(st.ui)
+    }
+}
+
+impl world.PluginServices for DesktopPluginSet {
+    fn has_water(s: DesktopPluginSet) -> bool {
+        if s.slots.is_empty() { return false }
+        for i in 0u64..s.order.len() {
+            if s.order[i] == 0u64 {
+                if s.slots[0u64].ocean is .Some(st) && world.PluginServices.has_water(st) { return true }
+            }
+        }
+        false
+    }
+
+    fn water(s: DesktopPluginSet, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        if s.slots.is_empty() { return .None }
+        for i in 0u64..s.order.len() {
+            if s.order[i] == 0u64 {
+                if s.slots[0u64].ocean is .Some(st) && world.PluginServices.has_water(st) {
+                    return world.PluginServices.water(st, point, seconds)
+                }
+            }
+        }
+        .None
+    }
+
+    fn water_rest_height(s: DesktopPluginSet, x: f32, z: f32) -> Option<f32> {
+        if !s.slots.is_empty() && s.slots[0u64].ocean is .Some(st) {
+            return world.PluginServices.water_rest_height(st, x, z)
+        }
+        .None
+    }
+
+    fn water_bank(s: DesktopPluginSet, x: f32, z: f32) -> f32 {
+        if !s.slots.is_empty() && s.slots[0u64].ocean is .Some(st) {
+            return world.PluginServices.water_bank(st, x, z)
+        }
+        1000.0f32
+    }
+
+    fn water_sand_fraction(s: DesktopPluginSet, x: f32, z: f32, height: f32, noise: f32) -> f32 {
+        if !s.slots.is_empty() && s.slots[0u64].ocean is .Some(st) {
+            return world.PluginServices.water_sand_fraction(st, x, z, height, noise)
+        }
+        0.0f32
+    }
+
+    fn water_records(s: DesktopPluginSet) -> Vec<u8> {
+        if s.slots.is_empty() { return Vec.new<u8>() }
+        for i in 0u64..s.order.len() {
+            if s.order[i] == 0u64 {
+                if s.slots[0u64].ocean is .Some(st) && world.PluginServices.has_water(st) {
+                    return world.PluginServices.water_records(st)
+                }
+            }
+        }
+        Vec.new<u8>()
+    }
+
+    fn water_decks(s: DesktopPluginSet) -> Vec<str> {
+        if s.slots.is_empty() { return Vec.new<str>() }
+        for i in 0u64..s.order.len() {
+            if s.order[i] == 0u64 {
+                if s.slots[0u64].ocean is .Some(st) && world.PluginServices.has_water(st) {
+                    return world.PluginServices.water_decks(st)
+                }
+            }
+        }
+        Vec.new<str>()
+    }
+
+    fn water_for_body(
+        s: DesktopPluginSet,
+        point: pe_math.Vec3,
+        seconds: f32,
+        body: str,
+        places: [Option<pe_plugin.DeckPlace>],
+    ) -> Option<pe_plugin.WaterSurfaceSample> {
+        if s.slots.is_empty() { return .None }
+        for i in 0u64..s.order.len() {
+            if s.order[i] == 0u64 {
+                if s.slots[0u64].ocean is .Some(st) && world.PluginServices.has_water(st) {
+                    return world.PluginServices.water_for_body(st, point, seconds, body, places)
+                }
+            }
+        }
+        .None
+    }
+
+    fn water_is_clipped(
+        s: DesktopPluginSet,
+        point: pe_math.Vec3,
+        body: str,
+        places: [Option<pe_plugin.DeckPlace>],
+    ) -> bool {
+        if s.slots.is_empty() { return false }
+        for i in 0u64..s.order.len() {
+            if s.order[i] == 0u64 {
+                if s.slots[0u64].ocean is .Some(st) && world.PluginServices.has_water(st) {
+                    return world.PluginServices.water_is_clipped(st, point, body, places)
+                }
+            }
+        }
+        false
+    }
+
+    fn waterfall(
+        s: DesktopPluginSet,
+        point: pe_math.Vec3,
+        body: str,
+        places: [Option<pe_plugin.DeckPlace>],
+    ) -> Option<pe_plugin.WaterSurfaceSample> {
+        if s.slots.is_empty() { return .None }
+        for i in 0u64..s.order.len() {
+            if s.order[i] == 0u64 {
+                if s.slots[0u64].ocean is .Some(st) && world.PluginServices.has_water(st) {
+                    return world.PluginServices.waterfall(st, point, body, places)
+                }
+            }
+        }
+        .None
+    }
+
+    fn air(s: DesktopPluginSet, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.AtmosphereSample> {
+        if s.slots.is_empty() { return .None }
+        for i in 0u64..s.order.len() {
+            if s.order[i] == 2u64 {
+                if s.slots[0u64].atmosphere is .Some(st) {
+                    if world.PluginServices.air(st, point, seconds) is .Some(sample) {
+                        return .Some(sample)
+                    }
+                }
+            }
+        }
+        .None
+    }
+
+    fn joint(s: DesktopPluginSet, entity: str, joint_idx: u32) -> Option<pe_math.Mat4> {
+        if s.slots.is_empty() { return .None }
+        for i in 0u64..s.order.len() {
+            if s.order[i] == 11u64 {
+                if s.slots[0u64].animation is .Some(st) {
+                    if world.PluginServices.joint(st, entity, joint_idx) is .Some(m) {
+                        return .Some(m)
+                    }
+                }
+            }
+        }
+        .None
+    }
+
+    fn current_walk(s: DesktopPluginSet) -> Option<world.WalkView> {
+        if !s.slots.is_empty() && world.plugin_view(s.slots[0u64].navigation) is .Some(state) {
+            return world.PluginServices.current_walk(state)
+        }
+        .None
+    }
+
+    fn walkable(s: DesktopPluginSet, point: pe_math.Vec3) -> Option<bool> {
+        if s.slots.is_empty() { return .None }
+        for i in 0u64..s.order.len() {
+            if s.order[i] == 8u64 {
+                if s.slots[0u64].navigation is .Some(st) {
+                    if world.PluginServices.walkable(st, point) is .Some(w) {
+                        return .Some(w)
+                    }
+                }
+            }
+        }
+        .None
+    }
+
+    fn floor(s: DesktopPluginSet, from: pe_math.Vec3, to: pe_math.Vec3) -> Option<f32> {
+        if s.slots.is_empty() { return .None }
+        for i in 0u64..s.order.len() {
+            if s.order[i] == 8u64 {
+                if s.slots[0u64].navigation is .Some(st) {
+                    if world.PluginServices.floor(st, from, to) is .Some(y) {
+                        return .Some(y)
+                    }
+                }
+            }
+        }
+        .None
+    }
+
+    fn collect_lights(s: DesktopPluginSet, mut out: Vec<pe_plugin.PluginLight>) {
+        if s.slots.is_empty() { return }
+        for i in 0u64..s.order.len() {
+            match s.order[i] {
+                2u64 => { if s.slots[0u64].atmosphere is .Some(st) { world.PluginServices.collect_lights(st, mut out) } }
+                4u64 => { if s.slots[0u64].fluids is .Some(st) { world.PluginServices.collect_lights(st, mut out) } }
+                5u64 => { if s.slots[0u64].vfx is .Some(st) { world.PluginServices.collect_lights(st, mut out) } }
+                _ => {}
+            }
+        }
+    }
+
+    fn pieces_version(s: DesktopPluginSet, entity: str, alpha: f32) -> Option<u64> {
+        if s.slots.is_empty() { return .None }
+        for i in 0u64..s.order.len() {
+            if s.order[i] == 1u64 {
+                if s.slots[0u64].destruction is .Some(st) {
+                    if world.PluginServices.pieces_version(st, entity, alpha) is .Some(v) {
+                        return .Some(v)
+                    }
+                }
+            }
+        }
+        .None
+    }
+
+    fn pieces_into(s: DesktopPluginSet, entity: str, alpha: f32, mut out: world.ShownPieces) -> bool {
+        if s.slots.is_empty() { return false }
+        for i in 0u64..s.order.len() {
+            if s.order[i] == 1u64 {
+                if s.slots[0u64].destruction is .Some(st) {
+                    if world.PluginServices.pieces_into(st, entity, alpha, mut out) {
+                        return true
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn has_profile(s: DesktopPluginSet, profile: str) -> bool {
+        if !s.slots.is_empty() {
+            for i in 0u64..s.order.len() {
+                if s.order[i] == 8u64 {
+                    if s.slots[0u64].navigation is .Some(st) && world.PluginServices.has_profile(st, profile) {
+                        return true
+                    }
+                }
+            }
+        }
+        s.walk.has_profile(profile)
+    }
+
+    fn travel(
+        s: DesktopPluginSet,
+        mut walkers: world.Walkers,
+        physics: world.Physics,
+        tick: u32,
+        goals: [world.WalkGoal],
+    ) -> Vec<Option<[f32; 3]>> {
+        s.walk.travel_with(mut walkers, physics, tick, goals, s)
+    }
+}
+
+impl pe_plugin.WaterField for DesktopPluginSet {
+    fn sample(s: DesktopPluginSet, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        world.PluginServices.water(s, point, seconds)
+    }
+
+    fn rest_height(s: DesktopPluginSet, x: f32, z: f32) -> Option<f32> {
+        world.PluginServices.water_rest_height(s, x, z)
+    }
+
+    fn bank(s: DesktopPluginSet, x: f32, z: f32) -> f32 {
+        world.PluginServices.water_bank(s, x, z)
+    }
+
+    fn sand_fraction(s: DesktopPluginSet, x: f32, z: f32, height: f32, noise: f32) -> f32 {
+        world.PluginServices.water_sand_fraction(s, x, z, height, noise)
+    }
+
+    fn decks(s: DesktopPluginSet) -> Vec<str> {
+        world.PluginServices.water_decks(s)
+    }
+
+    fn sample_for_body(
+        s: DesktopPluginSet,
+        point: pe_math.Vec3,
+        seconds: f32,
+        body: str,
+        places: [Option<pe_plugin.DeckPlace>],
+    ) -> Option<pe_plugin.WaterSurfaceSample> {
+        world.PluginServices.water_for_body(s, point, seconds, body, places)
+    }
+
+    fn is_clipped(s: DesktopPluginSet, point: pe_math.Vec3) -> bool {
+        world.PluginServices.water_is_clipped(s, point, "", [])
+    }
+
+    fn is_clipped_for_body(
+        s: DesktopPluginSet,
+        point: pe_math.Vec3,
+        body: str,
+        places: [Option<pe_plugin.DeckPlace>],
+    ) -> bool {
+        world.PluginServices.water_is_clipped(s, point, body, places)
+    }
+
+    fn waterfall(s: DesktopPluginSet, point: pe_math.Vec3) -> Option<pe_plugin.WaterSurfaceSample> {
+        world.PluginServices.waterfall(s, point, "", [])
+    }
+
+    fn waterfall_for_body(
+        s: DesktopPluginSet,
+        point: pe_math.Vec3,
+        body: str,
+        places: [Option<pe_plugin.DeckPlace>],
+    ) -> Option<pe_plugin.WaterSurfaceSample> {
+        world.PluginServices.waterfall(s, point, body, places)
+    }
+}
+
+/// Strips known author-only / non-runtime plugin keys from a cloned project before `PluginRoll.order`
+/// so shipping desktop player plays authored projects smoothly while still rejecting unknown plugin names.
+priv fn desktop_project_for_roll(project: world.Project) -> world.Project {
+    let cloned = project.clone_project()
+    let author_only: [str; 8] = [
+        "cinema", "pcg", "importers", "modeler", "fluid-studio", "light-baker", "terrain", "network"
+    ]
+    for i in 0u64..author_only.len() {
+        let _ = cloned.game.plugin_configs.remove(author_only[i])
+    }
+    cloned
+}
+
+impl world.PluginSet for DesktopPluginSet {
+    fn start(
+        _like: DesktopPluginSet,
+        project: world.Project,
+        seed: u32,
+        terrain: world.Terrain,
+    ) -> Result<DesktopPluginSet, Vec<world.Issue>> {
+        let issues = Vec.new<world.Issue>()
+        let roll = world.PluginRoll.new()
+        roll.enter<pe_ocean.SimState, DesktopPluginSet, pe_ocean.Sim<DesktopPluginSet>>(pe_ocean.Sim {}, project, mut issues)
+        roll.enter<pe_destruction.SimState, DesktopPluginSet, pe_destruction.Sim<DesktopPluginSet>>(pe_destruction.Sim {}, project, mut issues)
+        roll.enter<pe_atmosphere.SimState, DesktopPluginSet, pe_atmosphere.Sim<DesktopPluginSet>>(pe_atmosphere.Sim {}, project, mut issues)
+        roll.enter<pe_vegetation.SimState, DesktopPluginSet, pe_vegetation.Sim<DesktopPluginSet>>(pe_vegetation.Sim {}, project, mut issues)
+        roll.enter<pe_fluids.SimState, DesktopPluginSet, pe_fluids.Sim<DesktopPluginSet>>(pe_fluids.Sim {}, project, mut issues)
+        roll.enter<pe_vfx.SimState, DesktopPluginSet, pe_vfx.Sim<DesktopPluginSet>>(pe_vfx.Sim {}, project, mut issues)
+        roll.enter<pe_vehicles.SimState, DesktopPluginSet, pe_vehicles.Sim<DesktopPluginSet>>(pe_vehicles.Sim {}, project, mut issues)
+        roll.enter<pe_cloth.SimState, DesktopPluginSet, pe_cloth.Sim<DesktopPluginSet>>(pe_cloth.Sim {}, project, mut issues)
+        roll.enter<pe_navigation.SimState, DesktopPluginSet, pe_navigation.Sim<DesktopPluginSet>>(pe_navigation.Sim {}, project, mut issues)
+        roll.enter<pe_npc.SimState, DesktopPluginSet, pe_npc.Sim<DesktopPluginSet>>(pe_npc.Sim {}, project, mut issues)
+        roll.enter<pe_crowds.SimState, DesktopPluginSet, pe_crowds.Sim<DesktopPluginSet>>(pe_crowds.Sim {}, project, mut issues)
+        roll.enter<pe_animation.SimState, DesktopPluginSet, pe_animation.Sim<DesktopPluginSet>>(pe_animation.Sim {}, project, mut issues)
+        roll.enter<pe_audio.SimState, DesktopPluginSet, pe_audio.Sim<DesktopPluginSet>>(pe_audio.Sim {}, project, mut issues)
+        roll.enter<pe_ui.SimState, DesktopPluginSet, pe_ui.Sim<DesktopPluginSet>>(pe_ui.Sim {}, project, mut issues)
+
+        let proj_for_roll = desktop_project_for_roll(project)
+        let s = DesktopPluginSet.new()
+        s.order = roll.order(proj_for_roll, mut issues)
+        if !s.order.is_empty() {
+            s.slots.push(DesktopPluginSlots.empty())
+            for i in 0u64..s.order.len() {
+                match s.order[i] {
+                    0u64  => { s.slots[0u64].ocean = world.start_plugin<pe_ocean.SimState, DesktopPluginSet, pe_ocean.Sim<DesktopPluginSet>>(pe_ocean.Sim {}, project, seed, terrain, mut issues) }
+                    1u64  => { s.slots[0u64].destruction = world.start_plugin<pe_destruction.SimState, DesktopPluginSet, pe_destruction.Sim<DesktopPluginSet>>(pe_destruction.Sim {}, project, seed, terrain, mut issues) }
+                    2u64  => { s.slots[0u64].atmosphere = world.start_plugin<pe_atmosphere.SimState, DesktopPluginSet, pe_atmosphere.Sim<DesktopPluginSet>>(pe_atmosphere.Sim {}, project, seed, terrain, mut issues) }
+                    3u64  => { s.slots[0u64].vegetation = world.start_plugin<pe_vegetation.SimState, DesktopPluginSet, pe_vegetation.Sim<DesktopPluginSet>>(pe_vegetation.Sim {}, project, seed, terrain, mut issues) }
+                    4u64  => { s.slots[0u64].fluids = world.start_plugin<pe_fluids.SimState, DesktopPluginSet, pe_fluids.Sim<DesktopPluginSet>>(pe_fluids.Sim {}, project, seed, terrain, mut issues) }
+                    5u64  => { s.slots[0u64].vfx = world.start_plugin<pe_vfx.SimState, DesktopPluginSet, pe_vfx.Sim<DesktopPluginSet>>(pe_vfx.Sim {}, project, seed, terrain, mut issues) }
+                    6u64  => { s.slots[0u64].vehicles = world.start_plugin<pe_vehicles.SimState, DesktopPluginSet, pe_vehicles.Sim<DesktopPluginSet>>(pe_vehicles.Sim {}, project, seed, terrain, mut issues) }
+                    7u64  => { s.slots[0u64].cloth = world.start_plugin<pe_cloth.SimState, DesktopPluginSet, pe_cloth.Sim<DesktopPluginSet>>(pe_cloth.Sim {}, project, seed, terrain, mut issues) }
+                    8u64  => { s.slots[0u64].navigation = world.start_plugin<pe_navigation.SimState, DesktopPluginSet, pe_navigation.Sim<DesktopPluginSet>>(pe_navigation.Sim {}, project, seed, terrain, mut issues) }
+                    9u64  => { s.slots[0u64].npc = world.start_plugin<pe_npc.SimState, DesktopPluginSet, pe_npc.Sim<DesktopPluginSet>>(pe_npc.Sim {}, project, seed, terrain, mut issues) }
+                    10u64 => { s.slots[0u64].crowds = world.start_plugin<pe_crowds.SimState, DesktopPluginSet, pe_crowds.Sim<DesktopPluginSet>>(pe_crowds.Sim {}, project, seed, terrain, mut issues) }
+                    11u64 => { s.slots[0u64].animation = world.start_plugin<pe_animation.SimState, DesktopPluginSet, pe_animation.Sim<DesktopPluginSet>>(pe_animation.Sim {}, project, seed, terrain, mut issues) }
+                    12u64 => { s.slots[0u64].audio = world.start_plugin<pe_audio.SimState, DesktopPluginSet, pe_audio.Sim<DesktopPluginSet>>(pe_audio.Sim {}, project, seed, terrain, mut issues) }
+                    13u64 => { s.slots[0u64].ui = world.start_plugin<pe_ui.SimState, DesktopPluginSet, pe_ui.Sim<DesktopPluginSet>>(pe_ui.Sim {}, project, seed, terrain, mut issues) }
+                    _ => {}
+                }
+            }
+        }
+        if issues.is_empty() { .Ok(move s) } else { .Err(move issues) }
+    }
+
+    fn duplicate(s: DesktopPluginSet) -> DesktopPluginSet {
+        let out_slots = Vec.new<DesktopPluginSlots>()
+        if !s.slots.is_empty() {
+            out_slots.push(dp_duplicate_slots(s.slots[0u64]))
+        }
+        DesktopPluginSet {
+            order: s.order.clone()
+            slots: move out_slots
+            walk: world.WalkGround.none()
+        }
+    }
+
+    fn copy_for_checkpoint(s: DesktopPluginSet) -> DesktopPluginSet {
+        let kept = world.PluginSet.copy_without_tables(s)
+        if !s.slots.is_empty() { kept.slots[0u64].navigation = s.slots[0u64].navigation.clone() }
+        move kept
+    }
+
+    fn copy_without_tables(s: DesktopPluginSet) -> DesktopPluginSet {
+        let out_slots = Vec.new<DesktopPluginSlots>()
+        if !s.slots.is_empty() {
+            out_slots.push(dp_copy_slots_without_tables(s.slots[0u64]))
+        }
+        DesktopPluginSet {
+            order: s.order.clone()
+            slots: move out_slots
+            walk: world.WalkGround.none()
+        }
+    }
+
+    fn move_tables(mut s: DesktopPluginSet, mut from: DesktopPluginSet) {
+        if s.slots.is_empty() || from.slots.is_empty() { return }
+        world.hand_tables(mut s.slots[0u64].destruction, mut from.slots[0u64].destruction)
+        world.hand_tables(mut s.slots[0u64].navigation, mut from.slots[0u64].navigation)
+        if std.mem.replace(mut s.slots[0u64].npc, Option<pe_npc.SimState>.None) is .Some(a) {
+            let own = move a
+            if std.mem.replace(mut from.slots[0u64].npc, Option<pe_npc.SimState>.None) is .Some(b) {
+                let oth = move b
+                world.PluginServices.take_tables(mut own, mut oth)
+                from.slots[0u64].npc = .Some(move oth)
+            }
+            s.slots[0u64].npc = .Some(move own)
+        }
+        if std.mem.replace(mut s.slots[0u64].crowds, Option<pe_crowds.SimState>.None) is .Some(a) {
+            let own = move a
+            if std.mem.replace(mut from.slots[0u64].crowds, Option<pe_crowds.SimState>.None) is .Some(b) {
+                let oth = move b
+                world.PluginServices.take_tables(mut own, mut oth)
+                from.slots[0u64].crowds = .Some(move oth)
+            }
+            s.slots[0u64].crowds = .Some(move own)
+        }
+    }
+
+    fn require_npc_plan(_s: DesktopPluginSet) -> bool { true }
+
+    fn sense_npc(mut s: DesktopPluginSet, at: world.PluginTick, a: world.Arcade) -> Result<str, str> {
+        if s.slots.is_empty() { return .Ok("") }
+        let .Some(own) = std.mem.take(mut s.slots[0u64].npc) else { return .Ok("") }
+        let result = pe_npc.sense_frame(mut own, at, a, s)
+        s.slots[0u64].npc = .Some(move own)
+        result
+    }
+
+    fn scene_spots(s: DesktopPluginSet, query: std.json.Value, at: world.PluginTick, a: world.Arcade, actors: [world.ScriptActor]) -> Result<str, str> {
+        if !s.slots.is_empty() && s.slots[0u64].npc is .Some(state) {
+            return pe_npc.scene_spots(s, state.tables, state.storage, query, at, a, actors)
+        }
+        pe_npc.scene_spots(s, pe_npc.NpcWorldTables.empty(), .None, query, at, a, actors)
+    }
+
+    fn scene_route(mut s: DesktopPluginSet, method: str, query: std.json.Value, at: world.PluginTick, mut a: world.Arcade) -> Result<str, str> {
+        if s.slots.is_empty() { return .Err("route queries need play.navigation") }
+        let .Some(own) = std.mem.take(mut s.slots[0u64].navigation) else { return .Err("route queries need play.navigation") }
+        let result = pe_navigation.linked_route(mut own, method, query, at, s, mut a)
+        s.slots[0u64].navigation = .Some(move own)
+        result
+    }
+
+    fn surface_records(s: DesktopPluginSet) -> Vec<u8> { world.PluginServices.water_records(s) }
+    fn surface_at(s: DesktopPluginSet, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        world.PluginServices.water(s, point, seconds)
+    }
+
+    fn has_own_water(s: DesktopPluginSet) -> bool {
+        world.PluginServices.has_water(s)
+    }
+
+    fn walk_level(s: DesktopPluginSet, project: world.Project, terrain: world.Terrain, water_y: f32, physics: world.Physics) -> Result<world.WalkGround, str> {
+        world.WalkGround.of_level(project, terrain, water_y, physics, s)
+    }
+
+    fn follow_navigation(mut s: DesktopPluginSet, at: world.PluginTick, mut a: world.Arcade) -> Result<(), str> {
+        if a.needs_walk_tiles() { s.walk.prepare_stream(a)? }
+        a.follow_on(s.walk, at, s)
+    }
+
+    fn swap_walk(mut s: DesktopPluginSet, mut walk: world.WalkGround) {
+        std.mem.swap(mut s.walk, mut walk)
+    }
+
+    fn methods(s: DesktopPluginSet) -> Vec<world.PluginMethods> {
+        let out = Vec.new<world.PluginMethods>()
+        for i in 0u64..s.order.len() {
+            match s.order[i] {
+                0u64  => out.push(world.methods_of<pe_ocean.SimState, DesktopPluginSet, pe_ocean.Sim<DesktopPluginSet>>(pe_ocean.Sim {}))
+                1u64  => out.push(world.methods_of<pe_destruction.SimState, DesktopPluginSet, pe_destruction.Sim<DesktopPluginSet>>(pe_destruction.Sim {}))
+                2u64  => out.push(world.methods_of<pe_atmosphere.SimState, DesktopPluginSet, pe_atmosphere.Sim<DesktopPluginSet>>(pe_atmosphere.Sim {}))
+                3u64  => out.push(world.methods_of<pe_vegetation.SimState, DesktopPluginSet, pe_vegetation.Sim<DesktopPluginSet>>(pe_vegetation.Sim {}))
+                4u64  => out.push(world.methods_of<pe_fluids.SimState, DesktopPluginSet, pe_fluids.Sim<DesktopPluginSet>>(pe_fluids.Sim {}))
+                5u64  => out.push(world.methods_of<pe_vfx.SimState, DesktopPluginSet, pe_vfx.Sim<DesktopPluginSet>>(pe_vfx.Sim {}))
+                6u64  => out.push(world.methods_of<pe_vehicles.SimState, DesktopPluginSet, pe_vehicles.Sim<DesktopPluginSet>>(pe_vehicles.Sim {}))
+                7u64  => out.push(world.methods_of<pe_cloth.SimState, DesktopPluginSet, pe_cloth.Sim<DesktopPluginSet>>(pe_cloth.Sim {}))
+                8u64  => out.push(world.methods_of<pe_navigation.SimState, DesktopPluginSet, pe_navigation.Sim<DesktopPluginSet>>(pe_navigation.Sim {}))
+                9u64  => out.push(world.methods_of<pe_npc.SimState, DesktopPluginSet, pe_npc.Sim<DesktopPluginSet>>(pe_npc.Sim {}))
+                10u64 => out.push(world.methods_of<pe_crowds.SimState, DesktopPluginSet, pe_crowds.Sim<DesktopPluginSet>>(pe_crowds.Sim {}))
+                11u64 => out.push(world.methods_of<pe_animation.SimState, DesktopPluginSet, pe_animation.Sim<DesktopPluginSet>>(pe_animation.Sim {}))
+                12u64 => out.push(world.methods_of<pe_audio.SimState, DesktopPluginSet, pe_audio.Sim<DesktopPluginSet>>(pe_audio.Sim {}))
+                13u64 => out.push(world.methods_of<pe_ui.SimState, DesktopPluginSet, pe_ui.Sim<DesktopPluginSet>>(pe_ui.Sim {}))
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn run(
+        mut s: DesktopPluginSet,
+        phase: pe_plugin.SimPhase,
+        at: world.PluginTick,
+        terrain: world.Terrain,
+        mut physics: world.Physics,
+        mut poses: world.Poses,
+    ) -> Result<(), str> {
+        if s.slots.is_empty() { return .Ok(()) }
+        for i in 0u64..s.order.len() {
+            match s.order[i] {
+                0u64  => { if std.mem.replace(mut s.slots[0u64].ocean, Option<pe_ocean.SimState>.None) is .Some(t) { let o = move t; let p: pe_ocean.Sim<DesktopPluginSet> = pe_ocean.Sim {}; let r = world.run_plugin(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].ocean = .Some(move o); r? } }
+                1u64  => { if std.mem.replace(mut s.slots[0u64].destruction, Option<pe_destruction.SimState>.None) is .Some(t) { let o = move t; let p: pe_destruction.Sim<DesktopPluginSet> = pe_destruction.Sim {}; let r = world.run_plugin(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].destruction = .Some(move o); r? } }
+                2u64  => { if std.mem.replace(mut s.slots[0u64].atmosphere, Option<pe_atmosphere.SimState>.None) is .Some(t) { let o = move t; let p: pe_atmosphere.Sim<DesktopPluginSet> = pe_atmosphere.Sim {}; let r = world.run_plugin(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].atmosphere = .Some(move o); r? } }
+                3u64  => { if std.mem.replace(mut s.slots[0u64].vegetation, Option<pe_vegetation.SimState>.None) is .Some(t) { let o = move t; let p: pe_vegetation.Sim<DesktopPluginSet> = pe_vegetation.Sim {}; let r = world.run_plugin(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].vegetation = .Some(move o); r? } }
+                4u64  => { if std.mem.replace(mut s.slots[0u64].fluids, Option<pe_fluids.SimState>.None) is .Some(t) { let o = move t; let p: pe_fluids.Sim<DesktopPluginSet> = pe_fluids.Sim {}; let r = world.run_plugin(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].fluids = .Some(move o); r? } }
+                5u64  => { if std.mem.replace(mut s.slots[0u64].vfx, Option<pe_vfx.SimState>.None) is .Some(t) { let o = move t; let p: pe_vfx.Sim<DesktopPluginSet> = pe_vfx.Sim {}; let r = world.run_plugin(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].vfx = .Some(move o); r? } }
+                6u64  => { if std.mem.replace(mut s.slots[0u64].vehicles, Option<pe_vehicles.SimState>.None) is .Some(t) { let o = move t; let p: pe_vehicles.Sim<DesktopPluginSet> = pe_vehicles.Sim {}; let r = world.run_plugin(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].vehicles = .Some(move o); r? } }
+                7u64  => { if std.mem.replace(mut s.slots[0u64].cloth, Option<pe_cloth.SimState>.None) is .Some(t) { let o = move t; let p: pe_cloth.Sim<DesktopPluginSet> = pe_cloth.Sim {}; let r = world.run_plugin(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].cloth = .Some(move o); r? } }
+                8u64  => { if std.mem.replace(mut s.slots[0u64].navigation, Option<pe_navigation.SimState>.None) is .Some(t) { let o = move t; let p: pe_navigation.Sim<DesktopPluginSet> = pe_navigation.Sim {}; let r = world.run_plugin(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].navigation = .Some(move o); r? } }
+                9u64  => { if std.mem.replace(mut s.slots[0u64].npc, Option<pe_npc.SimState>.None) is .Some(t) { let o = move t; let p: pe_npc.Sim<DesktopPluginSet> = pe_npc.Sim {}; let r = world.run_plugin(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].npc = .Some(move o); r? } }
+                10u64 => { if std.mem.replace(mut s.slots[0u64].crowds, Option<pe_crowds.SimState>.None) is .Some(t) { let o = move t; let p: pe_crowds.Sim<DesktopPluginSet> = pe_crowds.Sim {}; let r = world.run_plugin(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].crowds = .Some(move o); r? } }
+                11u64 => { if std.mem.replace(mut s.slots[0u64].animation, Option<pe_animation.SimState>.None) is .Some(t) { let o = move t; let p: pe_animation.Sim<DesktopPluginSet> = pe_animation.Sim {}; let r = world.run_plugin(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].animation = .Some(move o); r? } }
+                12u64 => { if std.mem.replace(mut s.slots[0u64].audio, Option<pe_audio.SimState>.None) is .Some(t) { let o = move t; let p: pe_audio.Sim<DesktopPluginSet> = pe_audio.Sim {}; let r = world.run_plugin(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].audio = .Some(move o); r? } }
+                13u64 => { if std.mem.replace(mut s.slots[0u64].ui, Option<pe_ui.SimState>.None) is .Some(t) { let o = move t; let p: pe_ui.Sim<DesktopPluginSet> = pe_ui.Sim {}; let r = world.run_plugin(p, mut o, phase, at, terrain, s, mut physics, mut poses); s.slots[0u64].ui = .Some(move o); r? } }
+                _ => {}
+            }
+        }
+        .Ok(())
+    }
+
+    fn refresh(
+        mut s: DesktopPluginSet,
+        terrain: world.Terrain,
+        physics: world.Physics,
+        poses: world.Poses,
+    ) -> Result<(), str> {
+        if s.slots.is_empty() { return .Ok(()) }
+        for i in 0u64..s.order.len() {
+            match s.order[i] {
+                0u64  => { if std.mem.replace(mut s.slots[0u64].ocean, Option<pe_ocean.SimState>.None) is .Some(t) { let o = move t; let p: pe_ocean.Sim<DesktopPluginSet> = pe_ocean.Sim {}; let r = world.refresh_linked(p, mut o, terrain, physics, poses, s); s.slots[0u64].ocean = .Some(move o); r? } }
+                1u64  => { if std.mem.replace(mut s.slots[0u64].destruction, Option<pe_destruction.SimState>.None) is .Some(t) { let o = move t; let p: pe_destruction.Sim<DesktopPluginSet> = pe_destruction.Sim {}; let r = world.refresh_linked(p, mut o, terrain, physics, poses, s); s.slots[0u64].destruction = .Some(move o); r? } }
+                2u64  => { if std.mem.replace(mut s.slots[0u64].atmosphere, Option<pe_atmosphere.SimState>.None) is .Some(t) { let o = move t; let p: pe_atmosphere.Sim<DesktopPluginSet> = pe_atmosphere.Sim {}; let r = world.refresh_linked(p, mut o, terrain, physics, poses, s); s.slots[0u64].atmosphere = .Some(move o); r? } }
+                3u64  => { if std.mem.replace(mut s.slots[0u64].vegetation, Option<pe_vegetation.SimState>.None) is .Some(t) { let o = move t; let p: pe_vegetation.Sim<DesktopPluginSet> = pe_vegetation.Sim {}; let r = world.refresh_linked(p, mut o, terrain, physics, poses, s); s.slots[0u64].vegetation = .Some(move o); r? } }
+                4u64  => { if std.mem.replace(mut s.slots[0u64].fluids, Option<pe_fluids.SimState>.None) is .Some(t) { let o = move t; let p: pe_fluids.Sim<DesktopPluginSet> = pe_fluids.Sim {}; let r = world.refresh_linked(p, mut o, terrain, physics, poses, s); s.slots[0u64].fluids = .Some(move o); r? } }
+                5u64  => { if std.mem.replace(mut s.slots[0u64].vfx, Option<pe_vfx.SimState>.None) is .Some(t) { let o = move t; let p: pe_vfx.Sim<DesktopPluginSet> = pe_vfx.Sim {}; let r = world.refresh_linked(p, mut o, terrain, physics, poses, s); s.slots[0u64].vfx = .Some(move o); r? } }
+                6u64  => { if std.mem.replace(mut s.slots[0u64].vehicles, Option<pe_vehicles.SimState>.None) is .Some(t) { let o = move t; let p: pe_vehicles.Sim<DesktopPluginSet> = pe_vehicles.Sim {}; let r = world.refresh_linked(p, mut o, terrain, physics, poses, s); s.slots[0u64].vehicles = .Some(move o); r? } }
+                7u64  => { if std.mem.replace(mut s.slots[0u64].cloth, Option<pe_cloth.SimState>.None) is .Some(t) { let o = move t; let p: pe_cloth.Sim<DesktopPluginSet> = pe_cloth.Sim {}; let r = world.refresh_linked(p, mut o, terrain, physics, poses, s); s.slots[0u64].cloth = .Some(move o); r? } }
+                8u64  => { if std.mem.replace(mut s.slots[0u64].navigation, Option<pe_navigation.SimState>.None) is .Some(t) { let o = move t; let p: pe_navigation.Sim<DesktopPluginSet> = pe_navigation.Sim {}; let r = world.refresh_linked(p, mut o, terrain, physics, poses, s); s.slots[0u64].navigation = .Some(move o); r? } }
+                9u64  => { if std.mem.replace(mut s.slots[0u64].npc, Option<pe_npc.SimState>.None) is .Some(t) { let o = move t; let p: pe_npc.Sim<DesktopPluginSet> = pe_npc.Sim {}; let r = world.refresh_linked(p, mut o, terrain, physics, poses, s); s.slots[0u64].npc = .Some(move o); r? } }
+                10u64 => { if std.mem.replace(mut s.slots[0u64].crowds, Option<pe_crowds.SimState>.None) is .Some(t) { let o = move t; let p: pe_crowds.Sim<DesktopPluginSet> = pe_crowds.Sim {}; let r = world.refresh_linked(p, mut o, terrain, physics, poses, s); s.slots[0u64].crowds = .Some(move o); r? } }
+                11u64 => { if std.mem.replace(mut s.slots[0u64].animation, Option<pe_animation.SimState>.None) is .Some(t) { let o = move t; let p: pe_animation.Sim<DesktopPluginSet> = pe_animation.Sim {}; let r = world.refresh_linked(p, mut o, terrain, physics, poses, s); s.slots[0u64].animation = .Some(move o); r? } }
+                12u64 => { if std.mem.replace(mut s.slots[0u64].audio, Option<pe_audio.SimState>.None) is .Some(t) { let o = move t; let p: pe_audio.Sim<DesktopPluginSet> = pe_audio.Sim {}; let r = world.refresh_linked(p, mut o, terrain, physics, poses, s); s.slots[0u64].audio = .Some(move o); r? } }
+                13u64 => { if std.mem.replace(mut s.slots[0u64].ui, Option<pe_ui.SimState>.None) is .Some(t) { let o = move t; let p: pe_ui.Sim<DesktopPluginSet> = pe_ui.Sim {}; let r = world.refresh_linked(p, mut o, terrain, physics, poses, s); s.slots[0u64].ui = .Some(move o); r? } }
+                _ => {}
+            }
+        }
+        .Ok(())
+    }
+
+    fn step_physics(
+        s: DesktopPluginSet,
+        mut physics: world.Physics,
+        terrain: world.Terrain,
+        water_y: f32,
+        tick: u32,
+    ) -> Result<(), str> {
+        if world.PluginServices.has_water(s) {
+            return physics.step_at_with_water(terrain, water_y, tick, s)
+        }
+        physics.step_at(terrain, water_y, tick)
+    }
+
+    fn states(s: DesktopPluginSet) -> pe_plugin.PluginStateStore {
+        let out = pe_plugin.PluginStateStore.new()
+        if s.slots.is_empty() { return out }
+        if s.slots[0u64].ocean is .Some(st) { out.put_state("ocean", st) }
+        if s.slots[0u64].destruction is .Some(st) { out.put_state("destruction", st) }
+        if s.slots[0u64].atmosphere is .Some(st) { out.put_state("atmosphere", st) }
+        if s.slots[0u64].vegetation is .Some(st) { out.put_state("vegetation", st) }
+        if s.slots[0u64].fluids is .Some(st) { out.put_state("fluids", st) }
+        if s.slots[0u64].vfx is .Some(st) { out.put_state("vfx", st) }
+        if s.slots[0u64].vehicles is .Some(st) { out.put_state("vehicles", st) }
+        if s.slots[0u64].cloth is .Some(st) { out.put_state("cloth", st) }
+        if s.slots[0u64].navigation is .Some(st) { out.put_state("navigation", st) }
+        if s.slots[0u64].npc is .Some(st) { out.put_state("npc", st) }
+        if s.slots[0u64].crowds is .Some(st) { out.put_state("crowds", st) }
+        if s.slots[0u64].animation is .Some(st) { out.put_state("character-animation", st) }
+        if s.slots[0u64].audio is .Some(st) { out.put_state("audio", st) }
+        if s.slots[0u64].ui is .Some(st) { out.put_state("ui", st) }
+        out
+    }
+
+    fn query(
+        s: DesktopPluginSet,
+        id: str,
+        method: str,
+        args_json: str,
+        at: world.PluginTick,
+        terrain: world.Terrain,
+        physics: world.Physics,
+        poses: world.Poses,
+    ) -> Result<str, str> {
+        if s.slots.is_empty() { return .Err("inactive plugin ${id}") }
+        if id == "ocean" && s.slots[0u64].ocean is .Some(st) { let p: pe_ocean.Sim<DesktopPluginSet> = pe_ocean.Sim {}; return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "destruction" && s.slots[0u64].destruction is .Some(st) { let p: pe_destruction.Sim<DesktopPluginSet> = pe_destruction.Sim {}; return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "atmosphere" && s.slots[0u64].atmosphere is .Some(st) { let p: pe_atmosphere.Sim<DesktopPluginSet> = pe_atmosphere.Sim {}; return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "vegetation" && s.slots[0u64].vegetation is .Some(st) { let p: pe_vegetation.Sim<DesktopPluginSet> = pe_vegetation.Sim {}; return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "fluids" && s.slots[0u64].fluids is .Some(st) { let p: pe_fluids.Sim<DesktopPluginSet> = pe_fluids.Sim {}; return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "vfx" && s.slots[0u64].vfx is .Some(st) { let p: pe_vfx.Sim<DesktopPluginSet> = pe_vfx.Sim {}; return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "vehicles" && s.slots[0u64].vehicles is .Some(st) { let p: pe_vehicles.Sim<DesktopPluginSet> = pe_vehicles.Sim {}; return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "cloth" && s.slots[0u64].cloth is .Some(st) { let p: pe_cloth.Sim<DesktopPluginSet> = pe_cloth.Sim {}; return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "navigation" && s.slots[0u64].navigation is .Some(st) { let p: pe_navigation.Sim<DesktopPluginSet> = pe_navigation.Sim {}; return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "npc" && s.slots[0u64].npc is .Some(st) { let p: pe_npc.Sim<DesktopPluginSet> = pe_npc.Sim {}; return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "crowds" && s.slots[0u64].crowds is .Some(st) { let p: pe_crowds.Sim<DesktopPluginSet> = pe_crowds.Sim {}; return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "character-animation" && s.slots[0u64].animation is .Some(st) { let p: pe_animation.Sim<DesktopPluginSet> = pe_animation.Sim {}; return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "audio" && s.slots[0u64].audio is .Some(st) { let p: pe_audio.Sim<DesktopPluginSet> = pe_audio.Sim {}; return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "ui" && s.slots[0u64].ui is .Some(st) { let p: pe_ui.Sim<DesktopPluginSet> = pe_ui.Sim {}; return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses) }
+        .Err("inactive plugin ${id}")
+    }
+
+    fn query_rows(
+        s: DesktopPluginSet,
+        id: str,
+        method: str,
+        args_json: str,
+        at: world.PluginTick,
+        terrain: world.Terrain,
+        physics: world.Physics,
+        poses: world.Poses,
+    ) -> Result<world.PluginRows, str> {
+        if s.slots.is_empty() { return .Err("inactive plugin ${id}") }
+        if id == "ocean" && s.slots[0u64].ocean is .Some(st) { let p: pe_ocean.Sim<DesktopPluginSet> = pe_ocean.Sim {}; return world.ask_plugin_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "destruction" && s.slots[0u64].destruction is .Some(st) { let p: pe_destruction.Sim<DesktopPluginSet> = pe_destruction.Sim {}; return world.ask_plugin_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "atmosphere" && s.slots[0u64].atmosphere is .Some(st) { let p: pe_atmosphere.Sim<DesktopPluginSet> = pe_atmosphere.Sim {}; return world.ask_plugin_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "vegetation" && s.slots[0u64].vegetation is .Some(st) { let p: pe_vegetation.Sim<DesktopPluginSet> = pe_vegetation.Sim {}; return world.ask_plugin_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "fluids" && s.slots[0u64].fluids is .Some(st) { let p: pe_fluids.Sim<DesktopPluginSet> = pe_fluids.Sim {}; return world.ask_plugin_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "vfx" && s.slots[0u64].vfx is .Some(st) { let p: pe_vfx.Sim<DesktopPluginSet> = pe_vfx.Sim {}; return world.ask_plugin_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "vehicles" && s.slots[0u64].vehicles is .Some(st) { let p: pe_vehicles.Sim<DesktopPluginSet> = pe_vehicles.Sim {}; return world.ask_plugin_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "cloth" && s.slots[0u64].cloth is .Some(st) { let p: pe_cloth.Sim<DesktopPluginSet> = pe_cloth.Sim {}; return world.ask_plugin_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "navigation" && s.slots[0u64].navigation is .Some(st) { let p: pe_navigation.Sim<DesktopPluginSet> = pe_navigation.Sim {}; return world.ask_plugin_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "npc" && s.slots[0u64].npc is .Some(st) { let p: pe_npc.Sim<DesktopPluginSet> = pe_npc.Sim {}; return world.ask_plugin_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "crowds" && s.slots[0u64].crowds is .Some(st) { let p: pe_crowds.Sim<DesktopPluginSet> = pe_crowds.Sim {}; return world.ask_plugin_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "character-animation" && s.slots[0u64].animation is .Some(st) { let p: pe_animation.Sim<DesktopPluginSet> = pe_animation.Sim {}; return world.ask_plugin_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "audio" && s.slots[0u64].audio is .Some(st) { let p: pe_audio.Sim<DesktopPluginSet> = pe_audio.Sim {}; return world.ask_plugin_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        if id == "ui" && s.slots[0u64].ui is .Some(st) { let p: pe_ui.Sim<DesktopPluginSet> = pe_ui.Sim {}; return world.ask_plugin_rows(p, st, method, args_json, at, terrain, s, physics, poses) }
+        .Err("inactive plugin ${id}")
+    }
+
+    fn command(
+        mut s: DesktopPluginSet,
+        id: str,
+        method: str,
+        args_json: str,
+        at: world.PluginTick,
+        terrain: world.Terrain,
+        mut physics: world.Physics,
+        mut poses: world.Poses,
+    ) -> Result<str, str> {
+        if s.slots.is_empty() { return .Err("inactive plugin ${id}") }
+        if id == "ocean" { if std.mem.replace(mut s.slots[0u64].ocean, Option<pe_ocean.SimState>.None) is .Some(t) { let o = move t; let p: pe_ocean.Sim<DesktopPluginSet> = pe_ocean.Sim {}; let r = world.tell_plugin(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].ocean = .Some(move o); return r } }
+        if id == "destruction" { if std.mem.replace(mut s.slots[0u64].destruction, Option<pe_destruction.SimState>.None) is .Some(t) { let o = move t; let p: pe_destruction.Sim<DesktopPluginSet> = pe_destruction.Sim {}; let r = world.tell_plugin(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].destruction = .Some(move o); return r } }
+        if id == "atmosphere" { if std.mem.replace(mut s.slots[0u64].atmosphere, Option<pe_atmosphere.SimState>.None) is .Some(t) { let o = move t; let p: pe_atmosphere.Sim<DesktopPluginSet> = pe_atmosphere.Sim {}; let r = world.tell_plugin(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].atmosphere = .Some(move o); return r } }
+        if id == "vegetation" { if std.mem.replace(mut s.slots[0u64].vegetation, Option<pe_vegetation.SimState>.None) is .Some(t) { let o = move t; let p: pe_vegetation.Sim<DesktopPluginSet> = pe_vegetation.Sim {}; let r = world.tell_plugin(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].vegetation = .Some(move o); return r } }
+        if id == "fluids" { if std.mem.replace(mut s.slots[0u64].fluids, Option<pe_fluids.SimState>.None) is .Some(t) { let o = move t; let p: pe_fluids.Sim<DesktopPluginSet> = pe_fluids.Sim {}; let r = world.tell_plugin(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].fluids = .Some(move o); return r } }
+        if id == "vfx" { if std.mem.replace(mut s.slots[0u64].vfx, Option<pe_vfx.SimState>.None) is .Some(t) { let o = move t; let p: pe_vfx.Sim<DesktopPluginSet> = pe_vfx.Sim {}; let r = world.tell_plugin(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].vfx = .Some(move o); return r } }
+        if id == "vehicles" { if std.mem.replace(mut s.slots[0u64].vehicles, Option<pe_vehicles.SimState>.None) is .Some(t) { let o = move t; let p: pe_vehicles.Sim<DesktopPluginSet> = pe_vehicles.Sim {}; let r = world.tell_plugin(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].vehicles = .Some(move o); return r } }
+        if id == "cloth" { if std.mem.replace(mut s.slots[0u64].cloth, Option<pe_cloth.SimState>.None) is .Some(t) { let o = move t; let p: pe_cloth.Sim<DesktopPluginSet> = pe_cloth.Sim {}; let r = world.tell_plugin(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].cloth = .Some(move o); return r } }
+        if id == "navigation" { if std.mem.replace(mut s.slots[0u64].navigation, Option<pe_navigation.SimState>.None) is .Some(t) { let o = move t; let p: pe_navigation.Sim<DesktopPluginSet> = pe_navigation.Sim {}; let r = world.tell_plugin(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].navigation = .Some(move o); return r } }
+        if id == "npc" { if std.mem.replace(mut s.slots[0u64].npc, Option<pe_npc.SimState>.None) is .Some(t) { let o = move t; let p: pe_npc.Sim<DesktopPluginSet> = pe_npc.Sim {}; let r = world.tell_plugin(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].npc = .Some(move o); return r } }
+        if id == "crowds" { if std.mem.replace(mut s.slots[0u64].crowds, Option<pe_crowds.SimState>.None) is .Some(t) { let o = move t; let p: pe_crowds.Sim<DesktopPluginSet> = pe_crowds.Sim {}; let r = world.tell_plugin(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].crowds = .Some(move o); return r } }
+        if id == "character-animation" { if std.mem.replace(mut s.slots[0u64].animation, Option<pe_animation.SimState>.None) is .Some(t) { let o = move t; let p: pe_animation.Sim<DesktopPluginSet> = pe_animation.Sim {}; let r = world.tell_plugin(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].animation = .Some(move o); return r } }
+        if id == "audio" { if std.mem.replace(mut s.slots[0u64].audio, Option<pe_audio.SimState>.None) is .Some(t) { let o = move t; let p: pe_audio.Sim<DesktopPluginSet> = pe_audio.Sim {}; let r = world.tell_plugin(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].audio = .Some(move o); return r } }
+        if id == "ui" { if std.mem.replace(mut s.slots[0u64].ui, Option<pe_ui.SimState>.None) is .Some(t) { let o = move t; let p: pe_ui.Sim<DesktopPluginSet> = pe_ui.Sim {}; let r = world.tell_plugin(p, mut o, method, args_json, at, terrain, s, mut physics, mut poses); s.slots[0u64].ui = .Some(move o); return r } }
+        .Err("inactive plugin ${id}")
+    }
+
+    fn shift_frame(mut s: DesktopPluginSet, delta: [f32; 3]) -> Result<(), str> {
+        s.shift_all(delta)
+    }
+}
+
+/// Shifts floating-origin coordinates across all active runtime plugins in topological order.
+pub fn DesktopPluginSet.shift_all(mut s: DesktopPluginSet, delta: [f32; 3]) -> Result<(), str> {
+    if s.slots.is_empty() { return .Ok(()) }
+    for i in 0u64..s.order.len() {
+        match s.order[i] {
+            0u64  => { if std.mem.replace(mut s.slots[0u64].ocean, Option<pe_ocean.SimState>.None) is .Some(t) { let o = move t; let p: pe_ocean.Sim<DesktopPluginSet> = pe_ocean.Sim {}; let r = try world.WorldPlugin.shift_frame(p, mut o, delta); s.slots[0u64].ocean = .Some(move o); if r is .Err(e) { return .Err("shift ocean: ${e}") } } }
+            1u64  => { if std.mem.replace(mut s.slots[0u64].destruction, Option<pe_destruction.SimState>.None) is .Some(t) { let o = move t; let p: pe_destruction.Sim<DesktopPluginSet> = pe_destruction.Sim {}; let r = try world.WorldPlugin.shift_frame(p, mut o, delta); s.slots[0u64].destruction = .Some(move o); if r is .Err(e) { return .Err("shift destruction: ${e}") } } }
+            2u64  => { if std.mem.replace(mut s.slots[0u64].atmosphere, Option<pe_atmosphere.SimState>.None) is .Some(t) { let o = move t; let p: pe_atmosphere.Sim<DesktopPluginSet> = pe_atmosphere.Sim {}; let r = try world.WorldPlugin.shift_frame(p, mut o, delta); s.slots[0u64].atmosphere = .Some(move o); if r is .Err(e) { return .Err("shift atmosphere: ${e}") } } }
+            3u64  => { if std.mem.replace(mut s.slots[0u64].vegetation, Option<pe_vegetation.SimState>.None) is .Some(t) { let o = move t; let p: pe_vegetation.Sim<DesktopPluginSet> = pe_vegetation.Sim {}; let r = try world.WorldPlugin.shift_frame(p, mut o, delta); s.slots[0u64].vegetation = .Some(move o); if r is .Err(e) { return .Err("shift vegetation: ${e}") } } }
+            4u64  => { if std.mem.replace(mut s.slots[0u64].fluids, Option<pe_fluids.SimState>.None) is .Some(t) { let o = move t; let p: pe_fluids.Sim<DesktopPluginSet> = pe_fluids.Sim {}; let r = try world.WorldPlugin.shift_frame(p, mut o, delta); s.slots[0u64].fluids = .Some(move o); if r is .Err(e) { return .Err("shift fluids: ${e}") } } }
+            5u64  => { if std.mem.replace(mut s.slots[0u64].vfx, Option<pe_vfx.SimState>.None) is .Some(t) { let o = move t; let p: pe_vfx.Sim<DesktopPluginSet> = pe_vfx.Sim {}; let r = try world.WorldPlugin.shift_frame(p, mut o, delta); s.slots[0u64].vfx = .Some(move o); if r is .Err(e) { return .Err("shift vfx: ${e}") } } }
+            6u64  => { if std.mem.replace(mut s.slots[0u64].vehicles, Option<pe_vehicles.SimState>.None) is .Some(t) { let o = move t; let p: pe_vehicles.Sim<DesktopPluginSet> = pe_vehicles.Sim {}; let r = try world.WorldPlugin.shift_frame(p, mut o, delta); s.slots[0u64].vehicles = .Some(move o); if r is .Err(e) { return .Err("shift vehicles: ${e}") } } }
+            7u64  => { if std.mem.replace(mut s.slots[0u64].cloth, Option<pe_cloth.SimState>.None) is .Some(t) { let o = move t; let p: pe_cloth.Sim<DesktopPluginSet> = pe_cloth.Sim {}; let r = try world.WorldPlugin.shift_frame(p, mut o, delta); s.slots[0u64].cloth = .Some(move o); if r is .Err(e) { return .Err("shift cloth: ${e}") } } }
+            8u64  => { if std.mem.replace(mut s.slots[0u64].navigation, Option<pe_navigation.SimState>.None) is .Some(t) { let o = move t; let p: pe_navigation.Sim<DesktopPluginSet> = pe_navigation.Sim {}; let r = try world.WorldPlugin.shift_frame(p, mut o, delta); s.slots[0u64].navigation = .Some(move o); if r is .Err(e) { return .Err("shift navigation: ${e}") } } }
+            9u64  => { if std.mem.replace(mut s.slots[0u64].npc, Option<pe_npc.SimState>.None) is .Some(t) { let o = move t; let p: pe_npc.Sim<DesktopPluginSet> = pe_npc.Sim {}; let r = try world.WorldPlugin.shift_frame(p, mut o, delta); s.slots[0u64].npc = .Some(move o); if r is .Err(e) { return .Err("shift npc: ${e}") } } }
+            10u64 => { if std.mem.replace(mut s.slots[0u64].crowds, Option<pe_crowds.SimState>.None) is .Some(t) { let o = move t; let p: pe_crowds.Sim<DesktopPluginSet> = pe_crowds.Sim {}; let r = try world.WorldPlugin.shift_frame(p, mut o, delta); s.slots[0u64].crowds = .Some(move o); if r is .Err(e) { return .Err("shift crowds: ${e}") } } }
+            11u64 => { if std.mem.replace(mut s.slots[0u64].animation, Option<pe_animation.SimState>.None) is .Some(t) { let o = move t; let p: pe_animation.Sim<DesktopPluginSet> = pe_animation.Sim {}; let r = try world.WorldPlugin.shift_frame(p, mut o, delta); s.slots[0u64].animation = .Some(move o); if r is .Err(e) { return .Err("shift character-animation: ${e}") } } }
+            12u64 => { if std.mem.replace(mut s.slots[0u64].audio, Option<pe_audio.SimState>.None) is .Some(t) { let o = move t; let p: pe_audio.Sim<DesktopPluginSet> = pe_audio.Sim {}; let r = try world.WorldPlugin.shift_frame(p, mut o, delta); s.slots[0u64].audio = .Some(move o); if r is .Err(e) { return .Err("shift audio: ${e}") } } }
+            13u64 => { if std.mem.replace(mut s.slots[0u64].ui, Option<pe_ui.SimState>.None) is .Some(t) { let o = move t; let p: pe_ui.Sim<DesktopPluginSet> = pe_ui.Sim {}; let r = try world.WorldPlugin.shift_frame(p, mut o, delta); s.slots[0u64].ui = .Some(move o); if r is .Err(e) { return .Err("shift ui: ${e}") } } }
+            _ => {}
+        }
+    }
+    .Ok(())
+}
+
+/// Encodes all active desktop plugin states into deterministic snapshot bytes.
+pub fn DesktopPluginSet.snapshot_bytes(s: DesktopPluginSet) -> Vec<u8> {
+    let store = world.PluginSet.states(s)
+    if store.is_empty() { return Vec.new<u8>() }
+    let json = store.to_base64_json()
+    let b: [u8] = json
+    let out = Vec.with_capacity<u8>(b.len())
+    for i in 0u64..b.len() { out.push(b[i]) }
+    out
+}
+
+/// Restores all active desktop plugin states from deterministic snapshot bytes.
+pub fn DesktopPluginSet.restore_bytes(mut s: DesktopPluginSet, bytes: [u8]) -> Result<(), str> {
+    if bytes.is_empty() || s.slots.is_empty() { return .Ok(()) }
+    let store = pe_plugin.PluginStateStore.from_base64_json(std.text.from_utf8_lossy(bytes)) catch {
+        e => return .Err("restore_bytes: ${e}")
+    }
+    if store.get_bytes("ocean") is .Some(b) { if std.mem.replace(mut s.slots[0u64].ocean, Option<pe_ocean.SimState>.None) is .Some(t) { let o = move t; let r = try pe_plugin.PluginState.restore(mut o, b.view_of()); s.slots[0u64].ocean = .Some(move o); if r is .Err(e) { return .Err("restore ocean: ${e}") } } }
+    if store.get_bytes("destruction") is .Some(b) { if std.mem.replace(mut s.slots[0u64].destruction, Option<pe_destruction.SimState>.None) is .Some(t) { let o = move t; let r = try pe_plugin.PluginState.restore(mut o, b.view_of()); s.slots[0u64].destruction = .Some(move o); if r is .Err(e) { return .Err("restore destruction: ${e}") } } }
+    if store.get_bytes("atmosphere") is .Some(b) { if std.mem.replace(mut s.slots[0u64].atmosphere, Option<pe_atmosphere.SimState>.None) is .Some(t) { let o = move t; let r = try pe_plugin.PluginState.restore(mut o, b.view_of()); s.slots[0u64].atmosphere = .Some(move o); if r is .Err(e) { return .Err("restore atmosphere: ${e}") } } }
+    if store.get_bytes("vegetation") is .Some(b) { if std.mem.replace(mut s.slots[0u64].vegetation, Option<pe_vegetation.SimState>.None) is .Some(t) { let o = move t; let r = try pe_plugin.PluginState.restore(mut o, b.view_of()); s.slots[0u64].vegetation = .Some(move o); if r is .Err(e) { return .Err("restore vegetation: ${e}") } } }
+    if store.get_bytes("fluids") is .Some(b) { if std.mem.replace(mut s.slots[0u64].fluids, Option<pe_fluids.SimState>.None) is .Some(t) { let o = move t; let r = try pe_plugin.PluginState.restore(mut o, b.view_of()); s.slots[0u64].fluids = .Some(move o); if r is .Err(e) { return .Err("restore fluids: ${e}") } } }
+    if store.get_bytes("vfx") is .Some(b) { if std.mem.replace(mut s.slots[0u64].vfx, Option<pe_vfx.SimState>.None) is .Some(t) { let o = move t; let r = try pe_plugin.PluginState.restore(mut o, b.view_of()); s.slots[0u64].vfx = .Some(move o); if r is .Err(e) { return .Err("restore vfx: ${e}") } } }
+    if store.get_bytes("vehicles") is .Some(b) { if std.mem.replace(mut s.slots[0u64].vehicles, Option<pe_vehicles.SimState>.None) is .Some(t) { let o = move t; let r = try pe_plugin.PluginState.restore(mut o, b.view_of()); s.slots[0u64].vehicles = .Some(move o); if r is .Err(e) { return .Err("restore vehicles: ${e}") } } }
+    if store.get_bytes("cloth") is .Some(b) { if std.mem.replace(mut s.slots[0u64].cloth, Option<pe_cloth.SimState>.None) is .Some(t) { let o = move t; let r = try pe_plugin.PluginState.restore(mut o, b.view_of()); s.slots[0u64].cloth = .Some(move o); if r is .Err(e) { return .Err("restore cloth: ${e}") } } }
+    if store.get_bytes("navigation") is .Some(b) { if std.mem.replace(mut s.slots[0u64].navigation, Option<pe_navigation.SimState>.None) is .Some(t) { let o = move t; let r = try pe_plugin.PluginState.restore(mut o, b.view_of()); s.slots[0u64].navigation = .Some(move o); if r is .Err(e) { return .Err("restore navigation: ${e}") } } }
+    if store.get_bytes("npc") is .Some(b) { if std.mem.replace(mut s.slots[0u64].npc, Option<pe_npc.SimState>.None) is .Some(t) { let o = move t; let r = try pe_plugin.PluginState.restore(mut o, b.view_of()); s.slots[0u64].npc = .Some(move o); if r is .Err(e) { return .Err("restore npc: ${e}") } } }
+    if store.get_bytes("crowds") is .Some(b) { if std.mem.replace(mut s.slots[0u64].crowds, Option<pe_crowds.SimState>.None) is .Some(t) { let o = move t; let r = try pe_plugin.PluginState.restore(mut o, b.view_of()); s.slots[0u64].crowds = .Some(move o); if r is .Err(e) { return .Err("restore crowds: ${e}") } } }
+    if store.get_bytes("character-animation") is .Some(b) { if std.mem.replace(mut s.slots[0u64].animation, Option<pe_animation.SimState>.None) is .Some(t) { let o = move t; let r = try pe_plugin.PluginState.restore(mut o, b.view_of()); s.slots[0u64].animation = .Some(move o); if r is .Err(e) { return .Err("restore character-animation: ${e}") } } }
+    if store.get_bytes("audio") is .Some(b) { if std.mem.replace(mut s.slots[0u64].audio, Option<pe_audio.SimState>.None) is .Some(t) { let o = move t; let r = try pe_plugin.PluginState.restore(mut o, b.view_of()); s.slots[0u64].audio = .Some(move o); if r is .Err(e) { return .Err("restore audio: ${e}") } } }
+    if store.get_bytes("ui") is .Some(b) { if std.mem.replace(mut s.slots[0u64].ui, Option<pe_ui.SimState>.None) is .Some(t) { let o = move t; let r = try pe_plugin.PluginState.restore(mut o, b.view_of()); s.slots[0u64].ui = .Some(move o); if r is .Err(e) { return .Err("restore ui: ${e}") } } }
+    .Ok(())
+}

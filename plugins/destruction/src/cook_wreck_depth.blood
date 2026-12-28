@@ -1,0 +1,132 @@
+/// Recover borders of interior cells that never reach the exterior.
+namespace pe_destruction
+
+struct WFaceCache {
+    keys: Map<u64,u64>
+    faces: Vec<Option<WFace>>
+}
+
+fn WFaceCache.entry(mut cache: WFaceCache, cells: WCells, a: u32, b: u32) -> u64 {
+    let key = wr_group(a,b)
+    if cache.keys.get_cloned(key) is .Some(i) { return i }
+    let index = cache.faces.len()
+    cache.faces.push(cells.face(a,b))
+    cache.keys.insert(key,index)
+    index
+}
+
+fn wr_within(triangles: [[pe_math.Vec3;3]], p: pe_math.Vec3) -> bool {
+    let ray = pe_math.Vec3.new(0.5773f32,0.6123f32,0.5401f32)
+    let inside = false
+    for t in triangles {
+        let u = t[1].sub(t[0])
+        let v = t[2].sub(t[0])
+        let o = p.sub(t[0])
+        let h = ray.cross(v)
+        let d = u.dot(h)
+        if std.f32.abs(d) < 1.0e-12f32 { continue }
+        let x = o.dot(h) / d
+        if x < 0.0f32 { continue }
+        let k = o.cross(u)
+        let y = ray.dot(k) / d
+        if y >= 0.0f32 && x+y < 1.0f32 && v.dot(k)/d > 0.0f32 { inside = !inside }
+    }
+    inside
+}
+
+fn wr_apart(t: [pe_math.Vec3;3], p: pe_math.Vec3) -> f32 {
+    let n = t[1].sub(t[0]).cross(t[2].sub(t[0])).normalize_or_zero()
+    let over = n != pe_math.Vec3.zero()
+    let best = 3.4028234663852886e38f32
+    for k in 0u64..3u64 {
+        let d = t[(k+1u64)%3u64].sub(t[k])
+        let m = p.sub(t[k])
+        if d.cross(m).dot(n) < 0.0f32 { over = false }
+        let amount = std.f32.clamp(m.dot(d)/std.f32.max(d.length_squared(),1.0e-12f32),0.0f32,1.0f32)
+        best = std.f32.min(best,m.sub(d.scale(amount)).length())
+    }
+    if over { std.f32.abs(p.sub(t[0]).dot(n)) } else { best }
+}
+
+struct WShell {
+    surface: Vec<[pe_math.Vec3;3]>
+    known: Map<WBits,f32>
+    closed: bool
+}
+
+fn WShell.outside(mut shell: WShell, body: WSolid, p: pe_math.Vec3, step: f32) -> f32 {
+    let margin = pe_math.Vec3.splat(step*1.3f32)
+    if p.sub(body.lo.sub(margin)).min_element() < 0.0f32 || p.sub(body.hi.add(margin)).max_element() > 0.0f32 {
+        return 3.4028234663852886e38f32
+    }
+    let key = wr_bits(p)
+    if shell.known.get_cloned(key) is .Some(value) { return value }
+    let value = 0.0f32
+    if shell.closed && !wr_within(shell.surface.view_of(),p) {
+        let best = 3.4028234663852886e38f32
+        for t in shell.surface { best = std.f32.min(best,wr_apart(t,p)) }
+        value = best / step
+    }
+    shell.known.insert(key,value)
+    value
+}
+
+fn wr_shells(solids: [WSolid], cuts: WCuts, tris: [WTriangle]) -> Vec<WShell> {
+    let shells = Vec.with_capacity<WShell>(solids.len())
+    for _ in solids { shells.push(WShell { surface: [], known: Map.new<WBits,f32>(), closed: false }) }
+    for key in cuts.keys {
+        let index = key.solid.to_u64()
+        shells[index].closed = solids[index].closed
+    }
+    for t in tris {
+        let index = t.solid.to_u64()
+        if shells[index].closed {
+            shells[index].surface.push([t.corners[0].p,t.corners[1].p,t.corners[2].p])
+        }
+    }
+    shells
+}
+
+fn wr_inner_face(f: WFace, body: WSolid, shell: WShell, cuts: WCuts, key: WCutKey) -> bool {
+    let inside = 0u64
+    for p in f.corners {
+        if p.sub(body.lo).min_element() > 0.0f32 && p.sub(body.hi).max_element() < 0.0f32 { inside += 1u64 }
+    }
+    if 2u64 * inside <= f.corners.len() { return false }
+    if cuts.slots.get_cloned(key) is .Some(slot) {
+        for edge in cuts.edges[slot] { if edge.third != [WR_NONE;2] { return false } }
+    }
+    inside = 0u64
+    for p in f.corners {
+        if wr_within(shell.surface.view_of(),p) { inside += 1u64 }
+    }
+    2u64 * inside > f.corners.len()
+}
+
+fn wr_deep(cells: WCells, solids: [WSolid], shells: [WShell], mut cache: WFaceCache, mut cuts: WCuts) -> Map<WCutKey,bool> {
+    let thick = Vec.new<u64>()
+    let depth = cells.pitch() * 0.4f32
+    for i in 0u64..solids.len() {
+        if shells[i].closed && solids[i].hi.sub(solids[i].lo).min_element() > depth { thick.push(i) }
+    }
+    let inner = Map.new<WCutKey,bool>()
+    if thick.len() == 0u64 { return inner }
+    for a in 0u32..cells.sites.len().to_u32() {
+        let after = cells.after(a)
+        for b in after {
+            let id = cache.entry(cells,a,b)
+            let .Some(face) = cache.faces[id] else { continue }
+            let bounded = true
+            for side in face.beside { if side == WR_NONE { bounded = false; break } }
+            if !bounded { continue }
+            for i in thick {
+                let key = WCutKey { solid: i.to_u32(), a,b }
+                if wr_inner_face(face,solids[i],shells[i],cuts,key) {
+                    let _ = cuts.entry(key)
+                    inner.insert(key,true)
+                }
+            }
+        }
+    }
+    inner
+}

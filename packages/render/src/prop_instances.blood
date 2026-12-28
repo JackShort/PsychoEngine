@@ -1,8 +1,8 @@
 /// The copies of prefabs: which of them a picture shows, with which mesh, and which cast shadows.
 ///
 /// Copies stand still, so all that depends on where they are is worked out once. Those whose prefab is
-/// drawn as clusters only leave a row and their number here. The lists of what lies under a selection of
-/// the editor and the notes for reports about shadows are not made.
+/// drawn as clusters only leave a row and their number here. When requested, retain each sun
+/// submission until the cache has chosen which layers are drawn.
 namespace pe_render
 
 pub const PROP_ROW_BYTES: u64 = 80u64
@@ -56,6 +56,9 @@ priv struct PropGroup {
 }
 
 pub struct PropInstances {
+    attribute_sun: bool = false
+    shadow_sources: Vec<ShadowSubmission> = []
+    shadow_names: Vec<str> = []
     groups: Vec<PropGroup>
     rows: Vec<PropRow>
     tags: Vec<u32>
@@ -139,6 +142,7 @@ pub fn PropInstances.new(groups: [art.Prototype], clustered: [u32]) -> PropInsta
             jobs += g.instances.len().to_u32()
             break
         }
+        p.shadow_names.push(if g.name.is_empty() { "prototype#${g.id}" } else { g.name.clone() })
         p.groups.push(PropGroup { id: g.id, from, to: p.rows.len(), job })
     }
     p
@@ -166,8 +170,9 @@ pub fn PropInstances.wear(mut p: PropInstances, clusters: [art.Cluster]) {
 
 /// Chooses what a picture shows. `sun` has the maps of the sun, if it has any, and `lamps` tells whether
 /// lamps cast shadows too. A second camera that lamps are told of lies at `focus`, `pair` metres wide.
-pub fn PropInstances.update(mut p: PropInstances, sight: ListSight, sun: Option<[OrthoFrustum; 5]>, lamps: bool, focus: pe_math.Vec3, pair: f32) {
+pub fn PropInstances.update(mut p: PropInstances, sight: ListSight, sun: Option<[OrthoFrustum; 5]>, lamps: bool, focus: pe_math.Vec3, pair: f32, excluded: [u32] = []) {
     p.items.clear()
+    p.shadow_sources.clear()
     p.draws.clear()
     p.shadows.clear()
     p.cuts.clear()
@@ -198,6 +203,7 @@ pub fn PropInstances.update(mut p: PropInstances, sight: ListSight, sun: Option<
         let needed = false
         for at in first..p.groups[g].to {
             let (ball, tag) = (p.balls[at], p.tags[at])
+            if !excluded.is_empty() && target_hidden(excluded, tag) { continue }
             let (middle, r, row) = (ball.truncate(), ball.w, at.to_u32())
             let view = sight.views[sight.largest(middle, r + 0.25f32)]
             let far = middle.distance(view.eye)
@@ -236,6 +242,18 @@ pub fn PropInstances.update(mut p: PropInstances, sight: ListSight, sun: Option<
                 let detailed = sharp && (k < 2u64 || k == 4u64)
                 p.sun_bins[k * 2u64 + (if detailed { 1u64 } else { 0u64 })].push(row)
                 let block = if detailed { c.fine } else { c.coarse }
+                if p.attribute_sun {
+                    let extent = pe_math.Vec3.splat(r)
+                    let id = p.groups[g].id.to_u64()
+                    p.shadow_sources.push(ShadowSubmission {
+                        cascade: k.to_u32(), source: 1u32, model: g.to_u32()
+                        detail: if detailed { 0u32 } else if own is .Some(_) { 2u32 } else { 1u32 }
+                        moving: false, instance: (id << 32u64) | (at - first)
+                        draw: (id << 1u64) | (if detailed { 1u64 } else { 0u64 })
+                        triangles: block[1u64] / 3u32, bounds: PieceBounds { lo: middle.sub(extent), hi: middle.add(extent) }
+                        reasons: SHADOW_REASON_STILL, tag
+                    })
+                }
                 let stamp = c.coarse[2u64].to_u64().wrapping_mul(0x9e37_79b9_7f4a_7c15u64) ^ ((at - first) << 16u64) ^ (block[0u64].to_u64() << 32u64) ^ block[1u64].to_u64()
                 p.sums[k] = p.sums[k].wrapping_mul(0x100_0000_01b3u64) ^ stamp
                 p.counts[k] += 1u32
@@ -317,4 +335,20 @@ pub fn PropInstances.bytes(p: PropInstances) -> [u8] from p { std.pod.vec_as_byt
 /// What `InstanceLists.sun_state` asks about them. `meshes` counts those of the level itself.
 pub fn PropInstances.casters(p: PropInstances, meshes: u32) -> OtherCasters {
     OtherCasters { meshes, any: !p.rows.is_empty(), counts: p.counts, sums: p.sums }
+}
+
+fn PropInstances.path_rows(p: PropInstances) -> Vec<PathPrototype> {
+    let groups = Vec.with_capacity<PathPrototype>(p.groups.len())
+    for group in p.groups {
+        let instances = Vec.with_capacity<PathPrototypeInstance>(group.to - group.from)
+        for i in group.from..group.to {
+            let v = p.rows[i]
+            instances.push(PathPrototypeInstance {
+                matrix: pe_math.Mat4.from_cols_array(v.place), color: [v.tint[0u64], v.tint[1u64], v.tint[2u64]]
+                tag: p.tags[i], shadow: p.shadows_of[i]
+            })
+        }
+        groups.push(PathPrototype { id: group.id, instances: move instances })
+    }
+    move groups
 }

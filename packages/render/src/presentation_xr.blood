@@ -1,0 +1,304 @@
+/// The display may receive a controller pose after the game has committed
+/// its tick. Resolve it once per stereo frame in the same rig as both eyes.
+/// All transforms below are renderer-owned and never enter a recording.
+namespace pe_render
+
+@derive(Copy, Eq)
+enum XrSpace { Grip, Aim, Wrist }
+
+@derive(Copy, Eq)
+struct XrPlacement {
+    p: pe_math.Vec3
+    q: pe_math.Quat
+}
+
+@derive(Copy)
+struct FreshHand {
+    grip: Option<XrPlacement>
+    aim: Option<XrPlacement>
+    wrist: Option<XrPlacement>
+}
+
+@derive(Copy)
+struct HandBinding {
+    right: bool
+    space: XrSpace = .Grip
+    direct: bool = false
+    offset: pe_math.Vec3 = pe_math.Vec3.zero()
+    rotation: pe_math.Quat = pe_math.Quat.identity()
+}
+
+struct BoundHand {
+    id: str
+    binding: HandBinding
+}
+
+pub struct XrHandsPreview {
+    left: Option<FreshHand>
+    right: Option<FreshHand>
+    actors: Vec<BoundHand>
+    auto_tags: bool
+}
+
+@derive(Copy)
+struct HandAdjustment {
+    direct: bool
+    placement: XrPlacement
+}
+
+pub struct XrOverrides {
+    changes: pe_codec.SortedMap<HandAdjustment> = pe_codec.SortedMap.new<HandAdjustment>()
+}
+
+priv fn tracking_vector_ok(v:[f32;3], bound:f32, q:pe_math.Quat) -> bool {
+    for x in v { if !(std.f32.abs(x)<bound) { return false } }
+    std.f32.abs(q.length_squared()-1.0f32)<=0.01f32
+}
+
+priv fn fresh_placement(move row:Option<std.json.Value>) -> Result<Option<XrPlacement>,str> {
+    let .Some(value)=move row else { return .Ok(.None) }
+    let issues=Vec.new<world.Issue>()
+    let .Some(f)=world.Fields.of(move value,"xrHands pose",mut issues) else { return .Err("xrHands pose needs an object") }
+    f.needs(["position","orientation"])
+    let p=f.triple("position",[0.0f32;3])
+    let q=pe_math.Quat.from_array(f.quad("orientation",[0.0f32;4]))
+    f.end([],mut issues)
+    if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+    if !tracking_vector_ok(p,1000.0f32,q) {
+        return .Err("xrHands pose requires finite position within 1 km and unit orientation")
+    }
+    .Ok(.Some(XrPlacement { p:pe_math.Vec3.from_array(p),q:q.normalize() }))
+}
+
+priv fn fresh_hand(move row:Option<std.json.Value>) -> Result<Option<FreshHand>,str> {
+    let .Some(value)=move row else { return .Ok(.None) }
+    let issues=Vec.new<world.Issue>()
+    let .Some(f)=world.Fields.of(move value,"xrHands",mut issues) else { return .Err("xrHands hand needs an object") }
+    let grip_input=f.maybe("grip")
+    let aim_input=f.maybe("aim")
+    let wrist_input=f.maybe("wrist")
+    f.end([],mut issues)
+    if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+    let grip=fresh_placement(move grip_input)?
+    let aim=fresh_placement(move aim_input)?
+    let wrist=fresh_placement(move wrist_input)?
+    .Ok(.Some(FreshHand { grip,aim,wrist }))
+}
+
+priv fn hand_binding(row: std.json.Value) -> Result<BoundHand,str> {
+    let issues=Vec.new<world.Issue>()
+    let .Some(f)=world.Fields.of(row.clone(),"xrHands.actors",mut issues) else { return .Err("xrHands actor needs an object") }
+    f.needs(["id","hand"])
+    let id=f.text("id","")
+    let hand=f.text("hand","")
+    let space=f.text("space","grip")
+    let mode=f.text("mode","delta")
+    let offset=f.triple("offset",[0.0f32;3])
+    let rotation=pe_math.Quat.from_array(f.quad("rotation",[0.0f32,0.0f32,0.0f32,1.0f32]))
+    f.end([],mut issues)
+    if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+    if !world.valid_id(id) { return .Err("invalid xrHands actor id \"${id}\"") }
+    if hand!="left" && hand!="right" { return .Err("xrHands actor hand must be left or right") }
+    if mode!="delta" && mode!="direct" { return .Err("xrHands actor mode must be delta or direct") }
+    let which:XrSpace=if space=="aim" { .Aim } else if space=="wrist" { .Wrist }
+        else if space=="grip" { .Grip } else { return .Err("xrHands space must be grip, aim or wrist") }
+    if !tracking_vector_ok(offset,100.0f32,rotation) {
+        return .Err("xrHands actor offset/rotation must be finite with unit quaternion")
+    }
+    .Ok(BoundHand { id:move id,binding:HandBinding {
+        right:hand=="right",space:which,direct:mode=="direct",offset:pe_math.Vec3.from_array(offset),rotation:rotation.normalize()
+    } })
+}
+
+pub fn XrHandsPreview.read(row:std.json.Value) -> Result<XrHandsPreview,str> {
+    let issues=Vec.new<world.Issue>()
+    let .Some(f)=world.Fields.of(row.clone(),"xrHands",mut issues) else { return .Err("xrHands must be an object") }
+    let left_input=f.maybe("left")
+    let right_input=f.maybe("right")
+    let bindings=f.list("actors")
+    let auto_tags=f.flag("autoTags",true)
+    f.end([],mut issues)
+    if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+    let left=fresh_hand(move left_input)?
+    let right=fresh_hand(move right_input)?
+    if bindings.len()>64u64 { return .Err("xrHands.actors supports at most 64 actors") }
+    let actors=Vec.with_capacity<BoundHand>(bindings.len())
+    for row in bindings { actors.push(hand_binding(row)?) }
+    .Ok(XrHandsPreview { left,right,actors:move actors,auto_tags })
+}
+
+priv fn hand_tag(tag:str) -> Option<HandBinding> {
+    if !tag.starts_with("xr:") { return .None }
+    let fields=tag.split(":")
+    if fields.len()<2u64 || (fields[1u64]!="left" && fields[1u64]!="right") { return .None }
+    let binding=HandBinding { right:fields[1u64]=="right" }
+    for i in 2u64..fields.len() {
+        let item=fields[i]
+        if item=="aim" { binding.space=.Aim }
+        else if item=="grip" { binding.space=.Grip }
+        else if item=="wrist" { binding.space=.Wrist }
+        else if item=="direct" { binding.direct=true }
+        else if item=="delta" { binding.direct=false }
+        else { return .None }
+    }
+    .Some(binding)
+}
+
+priv fn FreshHand.pose(hand:FreshHand, space:XrSpace) -> Option<XrPlacement> {
+    if space==.Aim && hand.aim is .Some(p) { return .Some(p) }
+    if space==.Wrist && hand.wrist is .Some(p) { return .Some(p) }
+    if hand.grip is .Some(p) { return .Some(p) }
+    if hand.wrist is .Some(p) { return .Some(p) }
+    hand.aim
+}
+
+priv fn XrHandsPreview.adjustment(
+    h:XrHandsPreview,rig:StereoRig,c:world.ControlsState,binding:HandBinding,
+) -> Option<HandAdjustment> {
+    let side=if binding.right { h.right } else { h.left }
+    let .Some(hand)=side else { return .None }
+    let .Some(fresh)=hand.pose(binding.space) else { return .None }
+    let at=rig.place_point(fresh.p)
+    let turn=rig.place_orientation(fresh.q)
+    if binding.direct {
+        return .Some(HandAdjustment { direct:true,placement:XrPlacement {
+            p:at.add(turn.mul_vec3(binding.offset)),q:turn.mul_quat(binding.rotation).normalize()
+        } })
+    }
+    let space=match binding.space { .Grip=>"grip",.Aim=>"aim",.Wrist=>"wrist" }
+    let .Some((position,orientation))=c.xr_tracking_pose(binding.right,space) else { return .None }
+    // Preserve the grab offset. Without a committed pose the detached
+    // actor remains in the previous world location.
+    let old_at=rig.place_point(pe_math.Vec3.from_array(position))
+    let old_turn=rig.place_orientation(pe_math.Quat.from_array(orientation))
+    let delta=turn.mul_quat(old_turn.conjugate()).normalize()
+    .Some(HandAdjustment { direct:false,placement:XrPlacement {
+        p:at.sub(delta.mul_vec3(old_at)),q:delta
+    } })
+}
+
+pub fn XrHandsPreview.resolve(
+    h:XrHandsPreview,rig:StereoRig,project:world.Project,c:world.ControlsState,
+) -> Result<XrOverrides,str> {
+    let out=XrOverrides {}
+    if h.left is .None && h.right is .None { return .Ok(move out) }
+    if h.auto_tags {
+        for entity in project.scene.entities {
+            for tag in entity.tags {
+                let .Some(binding)=hand_tag(tag) else { continue }
+                if h.adjustment(rig,c,binding) is .Some(change) { out.changes.insert(entity.id.clone(),change) }
+                break
+            }
+        }
+    }
+    // Explicit bindings win over scene tags. A disconnected hand never
+    // overwrites a usable transform.
+    for actor in h.actors {
+        if h.adjustment(rig,c,actor.binding) is .Some(change) { out.changes.insert(actor.id.clone(),change) }
+    }
+    .Ok(move out)
+}
+
+fn HandAdjustment.apply(change:HandAdjustment,at:pe_math.Vec3,turn:pe_math.Quat) -> XrPlacement {
+    if change.direct { return change.placement }
+    let delta=change.placement
+    XrPlacement { p:delta.p.add(delta.q.mul_vec3(at)),q:delta.q.mul_quat(turn.normalize_or_identity()).normalize() }
+}
+
+pub fn XrOverrides.lookup(
+    frame:XrOverrides,a:world.Arcade,id:str,t:f32,
+) -> Option<world.ActorPose> {
+    let .Some(p)=a.root_presentation(id,t) else { return .None }
+    if frame.changes.get_view(id) is .Some(change) {
+        let pose=change.apply(pe_math.Vec3.from_array(p.at.translation), pe_math.Quat.from_array(p.at.rotation))
+        p.at.translation=pose.p.to_array()
+        p.at.rotation=pose.q.to_array()
+    }
+    .Some(p)
+}
+
+test "xrHands direct bindings outrank tags and use aim, wrist and rig placement" {
+    let packet = std.json.Value.parse(r#"{
+        "left":{"aim":{"position":[1,2,3],"orientation":[0,0,0,1]}},
+        "right":{"wrist":{"position":[0,1,0],"orientation":[0,0,0.70710678,0.70710678]}},
+        "actors":[{"id":"tool","hand":"right","mode":"direct","offset":[0.5,0,0]}]
+    }"#)?
+    let .Ok(hands) = XrHandsPreview.read(packet) else { assert false; return }
+    let scene = world.SceneData.new("main")
+    for id in ["tool","glove"] {
+        let e = world.Entity.new(id,id)
+        e.tags.push("xr:malformed")
+        e.tags.push("xr:left:direct:aim")
+        e.tags.push("xr:right:wrist")
+        scene.entities.push(move e)
+    }
+    let project = world.Project.new(world.Game.default("play","Play"),move scene)
+    let eye = pe_math.Vec3.new(4.0f32,3.0f32,1.0f32)
+    let .Some(rig) = StereoRig.from_camera(eye,eye.sub(pe_math.Vec3.unit_z()),1.0f32) else { assert false; return }
+    let .Ok(display) = hands.resolve(rig,project,world.ControlsState.default()) else { assert false; return }
+    assert display.changes.len() == 2u64
+    let .Some(tool) = display.changes.get_view("tool") else { assert false; return }
+    let .Some(glove) = display.changes.get_view("glove") else { assert false; return }
+    assert tool.placement.p.distance(pe_math.Vec3.new(4.0f32,3.5f32,1.0f32)) < 0.00001f32
+    assert glove.placement.p.distance(pe_math.Vec3.new(5.0f32,4.0f32,4.0f32)) < 0.00001f32
+    assert tool.placement.q.mul_vec3(pe_math.Vec3.unit_x()).distance(pe_math.Vec3.unit_y()) < 0.00001f32
+}
+
+test "xrHands delta preserves grip offset and restores a resting model even at the same alpha" {
+    let packet = std.json.Value.parse(r#"{
+        "right":{"grip":{"position":[2,1,0],"orientation":[0,0,0.70710678,0.70710678]}},
+        "actors":[{"id":"box","hand":"right"}],"autoTags":false
+    }"#)?
+    let .Ok(hands) = XrHandsPreview.read(packet) else { assert false; return }
+    let project=world.Project.new(world.Game.default("play","Play"),world.SceneData.new("main"))
+    let c=world.ControlsState.default()
+    let rig=StereoRig { origin:pe_math.Vec3.zero(),turn:pe_math.Quat.identity() }
+    let .Ok(first)=hands.resolve(rig,project,c) else { assert false; return }
+    assert first.changes.is_empty()
+    assert c.apply(r#"{"xr":{"right":{"grip":{"position":[1,1,0],"orientation":[0,0,0,1]}}}}"#) is .Ok(_)
+    let .Ok(next)=hands.resolve(rig,project,c) else { assert false; return }
+    let states=ActorStates.new(["box"])
+    let at=pe_math.Vec3.new(1.5f32,1.0f32,0.0f32)
+    states.rows[0u64]=ActorState { translation:at,opacity:0.65f32 }
+    let _=states.blend(0.25f32)
+    states.track(next)
+    let placed=states.rows[0u64].translation
+    assert placed.distance(pe_math.Vec3.new(2.0f32,1.5f32,0.0f32))<0.00001f32
+    assert states.stirred.len()==1u64
+    states.heard()
+    let _=states.blend(0.25f32)
+    assert states.rows[0u64].translation==at
+    assert states.rows[0u64].rotation==pe_math.Quat.identity()
+    assert states.rows[0u64].opacity==0.65f32
+    assert states.stirred.len()==1u64
+    states.heard()
+    states.track(next)
+    assert states.rows[0u64].translation==placed
+    assert c.xr_tracking_pose(true,"grip") is .Some(_)
+}
+
+test "xrHands rejects invalid bindings, poses and excess actor packets" {
+    for text in [
+        r#"{"right":{"aim":{"position":[-1000,0,0],"orientation":[0,0,0,1]}}}"#,
+        r#"{"left":{"wrist":{"position":[0,0,0],"orientation":[0,0,0,0.2]}}}"#,
+        r#"{"actors":[{"id":"item","hand":"left","rotation":[0,0,0,0]}]}"#,
+        r#"{"actors":[{"id":"item","hand":"right","offset":[0,100,0]}]}"#,
+        r#"{"actors":[{"id":"tool","hand":"left","space":"wrong"}]}"#,
+        r#"{"actors":[{"id":"tool","hand":"right","mode":"paused"}]}"#,
+        r#"{"actors":[{"id":"a/b","hand":"left"}]}"#,
+        r#"{"autoTags":true,"unknown":0}"#
+    ] {
+        let value=std.json.Value.parse(text)?
+        assert XrHandsPreview.read(value) is .Err(_)
+    }
+    let list=Vec.new<std.json.Value>()
+    for i in 0u64..65u64 {
+        let row=std.json.object()
+        row.push("id",std.json.Value.Str { value:"unit${i}" })
+        row.push("hand",std.json.Value.Str { value:"right" })
+        list.push(row.finish())
+    }
+    let root=std.json.object()
+    root.push("actors",std.json.Value.List { items:move list.items })
+    assert XrHandsPreview.read(root.finish()) is .Err(_)
+}

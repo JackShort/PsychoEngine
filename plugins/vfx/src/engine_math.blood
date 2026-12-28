@@ -647,29 +647,30 @@ pub fn sdf_sample(table: [[f32; 4]], m: PlanModule, p: [f32; 3], tick: u32) -> O
 // Environment Trait & Skin/Attachment Sampler (`engine/mod.rs` + `engine/binding.rs`)
 // ============================================================================
 
-pub trait VfxEnvironment {
+pub trait VfxEnvironment<C> {
     fn cast_counts(env: Self) -> [u32; 2] { [0u32, 0u32] }
-    fn anchor(mut env: Self, _owner: u32, _socket: Socket) -> Result<Anchor, u32> { .Err(STATUS_MISSING) }
+    fn anchor(mut env: Self, _ctx: C, _owner: u32, _socket: Socket) -> Result<Anchor, u32> { .Err(STATUS_MISSING) }
     fn pose_tick(env: Self) -> Option<u32> { .None }
-    fn terrain(mut env: Self, _previous: [f32; 3], _position: [f32; 3]) -> Option<Surface> { .None }
-    fn sweep(mut env: Self, _previous: [f32; 3], _current: [f32; 3], _rule: PlanModule, _owner: u32) -> Option<Surface> { .None }
-    fn wind(mut env: Self, _position: [f32; 3]) -> Option<[f32; 3]> { .None }
+    fn terrain(mut env: Self, _ctx: C, _previous: [f32; 3], _position: [f32; 3]) -> Option<Surface> { .None }
+    fn sweep(mut env: Self, _ctx: C, _previous: [f32; 3], _current: [f32; 3], _rule: PlanModule, _owner: u32) -> Option<Surface> { .None }
+    fn wind(mut env: Self, _ctx: C, _position: [f32; 3]) -> Option<[f32; 3]> { .None }
 }
 
 @derive(Copy, Eq, Show)
 pub struct EmptyEnv {}
 
-impl VfxEnvironment for EmptyEnv {}
+impl VfxEnvironment<()> for EmptyEnv {}
 
-pub fn attachment_sample<E: VfxEnvironment>(
+pub fn attachment_sample_ctx<C, E: VfxEnvironment<C>>(
     mut env: E,
+    ctx: C,
     owner: u32,
     socket: Socket,
     skin: Skin,
 ) -> Result<(Anchor, Option<u32>), u32> {
     if owner == 0u32 { return .Ok((Anchor.world(), .None)) }
     if !skin.attached() {
-        let a = match VfxEnvironment.anchor(mut env, owner, socket) {
+        let a = match VfxEnvironment.anchor(mut env, ctx, owner, socket) {
             .Ok(v) => v
             .Err(code) => return .Err(code)
         }
@@ -683,7 +684,7 @@ pub fn attachment_sample<E: VfxEnvironment>(
         let weight = skin.weights[j]
         if weight == 0.0f32 { continue }
         let bone_sock = Socket { part: socket.part, asset: socket.asset, node: skin.nodes[j], mesh_id: socket.mesh_id }
-        let bone = match VfxEnvironment.anchor(mut env, owner, bone_sock) {
+        let bone = match VfxEnvironment.anchor(mut env, ctx, owner, bone_sock) {
             .Ok(v) => v
             .Err(code) => return .Err(code)
         }
@@ -702,6 +703,15 @@ pub fn attachment_sample<E: VfxEnvironment>(
         return .Err(BIND_INVALID_BINDING)
     }
     .Ok((res, tick))
+}
+
+pub fn attachment_sample<E: VfxEnvironment<()>>(
+    mut env: E,
+    owner: u32,
+    socket: Socket,
+    skin: Skin,
+) -> Result<(Anchor, Option<u32>), u32> {
+    attachment_sample_ctx(mut env, (), owner, socket, skin)
 }
 
 // ============================================================================

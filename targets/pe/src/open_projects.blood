@@ -28,6 +28,7 @@ struct OpenProject {
     db: Option<engine.SqliteProjectStore>
     jobs: ServiceJobs
     games: LiveHost
+    net: NetworkListenerHost
     /// When it was last used, on the clock of `std.perf.now_ns`.
     used_ns: u64
 }
@@ -39,26 +40,35 @@ needs { std.sys.Fs } {
     let root = match db { .Some(d) => d.root.clone(), .None => "" }
     let jobs = ServiceJobs.new(root, mut own, opts.job_worker)
     let games = LiveHost.new(mut own, opts)
-    OpenProject { number, folder: folder.clone(), svc: move own, db: move db, jobs: move jobs, games: move games, used_ns: std.perf.now_ns() }
+    let net = NetworkListenerHost.new()
+    OpenProject { number, folder: folder.clone(), svc: move own, db: move db, jobs: move jobs, games: move games, net: move net, used_ns: std.perf.now_ns() }
 }
 
 /// How long the service may sleep, at most, without keeping a job or a game of this project waiting.
-fn OpenProject.may_sleep_ns(p: OpenProject, now_ns: u64) -> u64 { p.games.may_sleep_ns(p.svc, now_ns, p.jobs.may_sleep_ns()) }
+fn OpenProject.may_sleep_ns(p: OpenProject, now_ns: u64) -> u64 {
+    let base = p.games.may_sleep_ns(p.svc, now_ns, p.jobs.may_sleep_ns())
+    if p.net.len() > 0u64 { std.num.min(base, 20_000_000u64) } else { base }
+}
 
-/// One look at its jobs and games. No more than `room` jobs begin. With `ends` nothing does, and whoever
-/// waits for a game hears that.
+/// One look at its jobs, live games, and live network listeners. No more than `room` jobs begin.
+/// With `ends` nothing does, and whoever waits for a game hears that.
 fn OpenProject.turn(mut p: OpenProject, mut poller: std.sys.Poller, now_ns: u64, room: u64, ends: bool)
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, pe.ffi.sqlite.SqliteRaw } {
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
     if ends {
         p.games.stop(mut p.svc, mut poller)
         return
     }
     p.jobs.turn(mut p.svc, p.db, room)
     p.games.turn(mut p.svc, mut poller, now_ns)
+    if p.net.len() > 0u64 {
+        let _ = p.net.pump_all(now_ns / 1_000_000_000u64)
+    }
 }
 
 /// Whether something goes on in it without any request.
-priv fn OpenProject.is_at_work(p: OpenProject) -> bool { p.svc.live.games.count_running() > 0u64 || p.jobs.has_work(p.svc.jobs) }
+priv fn OpenProject.is_at_work(p: OpenProject) -> bool {
+    p.svc.live.games.count_running() > 0u64 || !p.games.sessions.is_empty() || p.net.len() > 0u64 || p.jobs.has_work(p.svc.jobs)
+}
 
 /// Whether nobody has used it for so long that it can close. With `at_once` that is no time at all, but
 /// for one that would lose something.
@@ -72,19 +82,23 @@ priv fn OpenProject.can_close(p: OpenProject, now_ns: u64, at_once: bool) -> boo
 /// Whether its history is still where it was when the project was opened.
 priv fn OpenProject.is_there(p: OpenProject) -> bool needs { std.sys.Fs } { p.folder.is_empty() || engine.has_history(p.folder) }
 
-/// Stops its players, gives its jobs back to the queue for the next service, and saves. Returns why
-/// something is not saved.
+/// Stops its players and network listeners, gives its jobs back to the queue for the next service, and saves.
+/// Returns why something is not saved.
 fn OpenProject.end(move p: OpenProject, mut poller: std.sys.Poller) -> Option<engine.EngineFault>
-needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, pe.ffi.sqlite.SqliteRaw } {
-    let OpenProject { number: _, folder: _, svc, db, jobs, games, used_ns: _ } = move p
+needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    let OpenProject { number: _, folder: _, svc, db, jobs, games, net, used_ns: _ } = move p
     let own = move svc
     let players = move games
+    net.close_all()
     players.stop(mut own, mut poller)
     players.end(mut poller)
     jobs.end(mut own)
     let unsaved = save_changes(db, mut own)
     if db is .Some(d) {
-        let _ = d.wal_checkpoint()
+        let flushed = own.sync_on_service_close(mut d)
+        if unsaved is .None {
+            if flushed is .Err(f) { unsaved = .Some(f) }
+        }
         close_project_database(d, mut own)
     }
     unsaved
@@ -132,7 +146,7 @@ fn OpenProjects.has_sockets(all: OpenProjects) -> bool {
 
 /// One look at the jobs and games of all projects, which share the room for processes.
 fn OpenProjects.turn(mut all: OpenProjects, mut poller: std.sys.Poller, now_ns: u64, ends: bool)
-needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, pe.ffi.sqlite.SqliteRaw } {
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
     let running: u64 = 0u64
     for i in 0u64..all.list.len() { running += all.list[i].jobs.runner.count() }
     all.first += 1u64
@@ -148,7 +162,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std
 /// Closes the projects that nobody uses any more. One that is at work is in use without any request, and
 /// one that cannot be saved stays open and is tried again. The first never closes.
 fn OpenProjects.close_unused(mut all: OpenProjects, mut poller: std.sys.Poller, now_ns: u64)
-needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, pe.ffi.sqlite.SqliteRaw } {
+needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
     if now_ns < all.look_at_ns { return }
     all.look_at_ns = now_ns + UNUSED_LOOK_NS
     let i: u64 = 1u64
@@ -161,7 +175,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, pe.ffi.sqlite.Sq
 
 /// Closes a project once everything of it is saved. Whether that is so.
 priv fn OpenProjects.close_saved(mut all: OpenProjects, at: u64, mut poller: std.sys.Poller, now_ns: u64) -> bool
-needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, pe.ffi.sqlite.SqliteRaw } {
+needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
     if !all.list[at].is_saved() {
         all.list[at].used_ns = now_ns
         return false
@@ -174,7 +188,7 @@ priv fn OpenProject.is_saved(mut p: OpenProject) -> bool needs { std.sys.Fs, pe.
 
 /// Makes room for one more project: the one that nobody has used for longest closes.
 priv fn OpenProjects.make_room(mut all: OpenProjects, mut poller: std.sys.Poller) -> Result<(), engine.EngineFault>
-needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, pe.ffi.sqlite.SqliteRaw } {
+needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
     let now = std.perf.now_ns()
     while all.list.len() >= MOST_OPEN_PROJECTS {
         let oldest: Option<u64> = .None
@@ -193,7 +207,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, pe.ffi.sqlite.Sq
 
 /// Ends all of them. One that cannot be saved keeps no other from it. Returns the first reason.
 fn OpenProjects.end(move all: OpenProjects, mut poller: std.sys.Poller) -> Option<engine.EngineFault>
-needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, pe.ffi.sqlite.SqliteRaw } {
+needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
     let OpenProjects { list, folders: _, next: _, pages: _, first: _, look_at_ns: _ } = move all
     let unsaved: Option<engine.EngineFault> = .None
     for one in move list {
@@ -228,6 +242,7 @@ priv fn OpenProjects.place_of(all: OpenProjects, number: u64) -> Option<u64> {
 /// has to wait. The rest is as for `answer_client`.
 fn OpenProjects.answer(
     mut all: OpenProjects,
+    program: |mut engine.EngineService, str, str| -> Result<str, engine.EngineFault>,
     mut poller: std.sys.Poller,
     mut c: DaemonClient,
     mut slots: engine.ConnectionSlots,
@@ -240,7 +255,7 @@ fn OpenProjects.answer(
     reg_summary: PluginRegistrationSummary,
     served: u64,
 ) -> (u64, bool) needs {
-    engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw
+    AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw, pe.ffi.codecs.CodecsRaw, pe_script.ScriptDlRaw
 } {
     let count: u64 = 0u64
     let waited = has_waited
@@ -268,6 +283,7 @@ fn OpenProjects.answer(
         let elsewhere = all.games_but_of(at)
         all.list[at].svc.live.games.elsewhere = elsewhere
         let (n, ends) = all.list[at].answer(
+            program,
             mut poller, mut c, mut slots, waited, opts, actual_http_port, web_token, mut mcp, bundle, reg_summary, served + count,
         )
         count += n
@@ -283,9 +299,236 @@ priv fn OpenProjects.games_but_of(all: OpenProjects, at: u64) -> u64 {
     n
 }
 
+/// Enqueues any background-capable operation (`scene.bake`, `fluid.bake`, `render.capture`, etc.)
+/// with `"background": true` into `p.svc.jobs` with full grant enforcement, idempotency receipts,
+/// and `base ?? revision ?? branch_head` revision resolution (matching `origin/main` 1:1).
+priv fn enqueue_host_background_job(
+    mut p: OpenProject,
+    op: str,
+    payload: str,
+) -> Result<str, engine.EngineFault> {
+    let _ = engine.check_id(p.svc.actor)?
+    let args = engine.parse_json_obj(payload)?
+    let sid = engine.j_req_str(args, "session")?
+    let sess = p.svc.store.get_session(p.svc.actor, sid)?
+    if !sess.active {
+        return .Err(engine.EngineFault.new("session_closed", "Session is already closed"))
+    }
+    sess.grants = pe_plugin.GrantSet { bits: sess.grants.bits & p.svc.allowed_grants.bits }
+    if p.svc.plugins.commands.get_view(op) is .Some(def) {
+        if def.grant is .Some(g) { sess.require_grant(g)? }
+    } else if engine.find_core_command(op) is .Some(spec) {
+        if spec.grant is .Some(g) { sess.require_grant(g)? }
+    } else {
+        return .Err(engine.EngineFault.new("unknown_operation", "unknown operation '${op}'"))
+    }
+    let key = engine.extract_request_key(args)?
+    let rhash = engine.request_hash(payload)
+    if p.svc.store.check_receipt(p.svc.actor, op, key, rhash)? is .Some(prev) {
+        return .Ok(prev)
+    }
+    if !p.svc.jobs.has_worker && p.svc.jobs.hold.ours {
+        return .Err(engine.EngineFault.new(
+            "needs_service",
+            "Nothing here works on jobs, so '${op}' with background=true would never begin. Send it to a running pe serve that works on them",
+        ))
+    }
+    let head_rev = p.svc.store.branch_head(sess.branch)?
+    let selected_rev = match engine.j_opt_str(args, "base") {
+        .Some(b) if !b.is_empty() => b
+        _ => match engine.j_opt_str(args, "revision") {
+            .Some(r) if !r.is_empty() => r
+            _ => head_rev
+        }
+    }
+    let _ = p.svc.store.read_revision(selected_rev)?
+    let job = p.svc.jobs.enqueue(p.svc.actor, sid, selected_rev, op, payload)?
+    let out = job.to_json()
+    out = p.svc.store.commit_receipt(p.svc.actor, op, key, rhash, out)?
+    .Ok(out)
+}
+
+/// Attempts to handle one framed daemon envelope or HTTP `POST /api/rpc` request directly on `OpenProject` for:
+/// 1. Background jobs (`background: true` on `scene.bake`, `fluid.bake`, `render.capture`, etc.)
+///    over both `daemon.cli` and direct RPC envelopes (`enqueue_host_background_job`),
+/// 2. Extended Row #21 `runtime.*` live editing operations (`LiveHost.handle_op`),
+/// 3. `asset.import` via `ImportersAssetCooker` (`import_model_asset_host`), and
+/// 4. All 22 compiled plugins via full `AuthorCtx` host loop + kept materialization +
+///    Cinema FFmpeg delivery handoff + live `NetworkListenerHost` (`execute_plugin_with_network_host`).
+/// Also intercepts `daemon.cli` forwarded commands whose inner op requires `LiveHost` or `NetworkListenerHost`.
+/// For HTTP `POST /api/rpc`, enforces `engine.refuse_web_request` (token + Host/Origin web guard) FIRST.
+priv fn OpenProject.try_answer_host_envelope(
+    mut p: OpenProject,
+    mut poller: std.sys.Poller,
+    mut c: DaemonClient,
+    mut slots: engine.ConnectionSlots,
+    opts: DaemonOptions,
+    actual_http_port: Option<u16>,
+    web_token: str,
+    bundle: StockPluginBundle,
+) -> Option<(u64, bool)> needs {
+    AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw
+} {
+    if c.waiting is .Some(_) || c.game_wait is .Some(_) { return .None }
+    let is_http = c.kind is .Http
+    let line = ""
+    let consumed: u64 = 0u64
+    if is_http {
+        let req_opt = match engine.try_parse_complete_http_request(c.rx.view_of()) {
+            .Ok(x) => x
+            .Err(_) => return .None
+        }
+        let .Some(http_req) = req_opt else { return .None }
+        let clean_path = engine.strip_http_query(http_req.path)
+        if clean_path != "/api/rpc" || http_req.method != "POST" { return .None }
+        let port = match actual_http_port { .Some(pp) => pp, .None => 0u16 }
+        if engine.refuse_web_request(http_req, port, web_token) is .Some(_) { return .None }
+        line = http_req.body.clone()
+    } else if c.kind is .Unix | .Pipe {
+        let line_opt = match engine.decode_framed_line(c.rx.view_of()) {
+            .Ok(x) => x
+            .Err(_) => return .None
+        }
+        let .Some((raw_line, raw_consumed)) = line_opt else { return .None }
+        line = raw_line
+        consumed = raw_consumed
+    } else {
+        return .None
+    }
+    let trimmed = line.trim()
+    if trimmed.is_empty() || is_mcp_message(trimmed) { return .None }
+    let req = match engine.parse_json_obj(trimmed) {
+        .Ok(v) => move v
+        .Err(_) => return .None
+    }
+    let op_name = engine.j_opt_str(req, "op") ?? ""
+    if op_name.is_empty() || program_request(op_name) { return .None }
+    let schema = engine.registry_schema_digest()
+    if engine.j_opt_str(req, "actor") is .Some(a) && a != p.svc.actor { return .None }
+    if engine.j_opt_str(req, "schema") is .Some(sc) && !sc.is_empty() && sc != schema { return .None }
+    let id_json = match engine.j_field_json(req, "id") { .Some(s) => s, .None => "null" }
+    let args_json = match engine.j_field_json(req, "args") { .Some(a) => a, .None => "{}" }
+    if daemon_browser_operation(p.svc, op_name, args_json) { return .None }
+
+    let reply = ""
+    if op_name == engine.DAEMON_CLI_OP {
+        let argv = match engine.parse_json_obj(args_json) {
+            .Ok(av) => engine.j_opt_str_list(av, "argv")
+            .Err(_) => return .None
+        }
+        if argv.is_empty() { return .None }
+        let cli_op = argv[0u64]
+        if program_request(cli_op) { return .None }
+        let cli_is_bg_op = cli_op != "build.create" && engine.JobKind.of_operation(cli_op) is .Some(_)
+        let wants_host = cli_op.starts_with("runtime.") || p.svc.plugins.commands.contains(cli_op) || cli_is_bg_op
+        if !wants_host { return .None }
+        let cli_payload = match build_direct_args_json_checked(cli_op, argv.view_of()) {
+            .Ok(pl) => pl
+            .Err(_) => return .None
+        }
+        if daemon_browser_operation(p.svc, cli_op, cli_payload) { return .None }
+        let is_bg_req = false
+        if cli_is_bg_op {
+            if engine.parse_json_obj(cli_payload) is .Ok(av) {
+                is_bg_req = engine.j_opt_bool(av, "background", false)
+            }
+        }
+        let cli_res_opt: Option<Result<str, engine.EngineFault>> = if is_bg_req {
+            .Some(enqueue_host_background_job(mut p, cli_op, cli_payload))
+        } else if p.games.should_handle_op(p.svc, cli_op, cli_payload) {
+            read_named_builds(cli_payload, mut p.svc)
+            .Some(p.games.handle_op(mut p.svc, cli_op, cli_payload))
+        } else if p.svc.plugins.commands.contains(cli_op) {
+            read_named_builds(cli_payload, mut p.svc)
+            .Some(execute_plugin_with_network_host(mut p.svc, mut p.net, bundle, cli_op, cli_payload))
+        } else {
+            .None
+        }
+        let .Some(cli_res) = cli_res_opt else { return .None }
+        reply = if save_changes(p.db, mut p.svc) is .Some(sf) {
+            fault_envelope(p.svc.actor, id_json, schema, op_name, sf)
+        } else {
+            match cli_res {
+                .Ok(val) => cli_envelope(p.svc.actor, id_json, schema, 0u8, .Some(val), .None)
+                .Err(f) => cli_envelope(p.svc.actor, id_json, schema, 1u8, .Some(f.to_envelope_json(cli_op)), .None)
+            }
+        }
+    } else {
+        let is_bg_req = false
+        if op_name != "build.create" && engine.JobKind.of_operation(op_name) is .Some(_) {
+            if engine.parse_json_obj(args_json) is .Ok(av) {
+                is_bg_req = engine.j_opt_bool(av, "background", false)
+            }
+        }
+
+        let res_opt: Option<Result<str, engine.EngineFault>> = if is_bg_req {
+            .Some(enqueue_host_background_job(mut p, op_name, args_json))
+        } else if p.games.should_handle_op(p.svc, op_name, args_json) {
+            read_named_builds(trimmed, mut p.svc)
+            .Some(p.games.handle_op(mut p.svc, op_name, args_json))
+        } else if op_name == "asset.import" {
+            read_named_builds(trimmed, mut p.svc)
+            .Some(import_model_asset_host(mut p.svc, args_json))
+        } else if p.svc.plugins.commands.contains(op_name) {
+            read_named_builds(trimmed, mut p.svc)
+            .Some(execute_plugin_with_network_host(mut p.svc, mut p.net, bundle, op_name, args_json))
+        } else {
+            .None
+        }
+        let .Some(res) = res_opt else { return .None }
+
+        reply = if save_changes(p.db, mut p.svc) is .Some(sf) {
+            fault_envelope(p.svc.actor, id_json, schema, op_name, sf)
+        } else {
+            match res {
+                .Ok(r) => {
+                    let jb = engine.JsonOut.with_capacity(r.len() + 192u64)
+                    jb.push_raw("{\"api\":")
+                    jb.push_u64(engine.ENGINE_API.to_u64())
+                    jb.push_raw(",\"id\":")
+                    jb.push_raw(id_json)
+                    jb.push_raw(",\"actor\":")
+                    jb.push_str(p.svc.actor)
+                    jb.push_raw(",\"schema\":")
+                    jb.push_str(schema)
+                    jb.push_raw(",\"result\":")
+                    jb.push_raw(r)
+                    jb.push_byte(125u8)
+                    jb.into_str()
+                }
+                .Err(f) => fault_envelope(p.svc.actor, id_json, schema, op_name, f)
+            }
+        }
+    }
+
+    if is_http {
+        let resp = engine.http_text_response(200u32, "OK", "application/json; charset=utf-8", reply)
+        let wire = engine.encode_http_binary_response(resp, false)
+        c.rx.clear()
+        c.tx = move wire
+        c.tx_off = 0u64
+        c.close_after_tx = true
+        let ends = opts.once
+        flush_client_tx(mut poller, mut c, mut slots)
+        return .Some((1u64, ends))
+    }
+
+    c.drop_line(consumed)
+    c.tx.push_str(reply)
+    c.tx.push_byte(10u8)
+    let ends = opts.once
+    if ends { c.close_after_tx = true }
+    flush_client_tx(mut poller, mut c, mut slots)
+    if !c.closed && c.gone && !c.is_waiting() && c.tx_off >= c.tx.len() {
+        close_and_deregister_client(mut poller, mut c, mut slots)
+    }
+    .Some((1u64, ends))
+}
+
 /// The next request of this caller, which is about this project.
 priv fn OpenProject.answer(
     mut p: OpenProject,
+    program: |mut engine.EngineService, str, str| -> Result<str, engine.EngineFault>,
     mut poller: std.sys.Poller,
     mut c: DaemonClient,
     mut slots: engine.ConnectionSlots,
@@ -297,8 +540,26 @@ priv fn OpenProject.answer(
     bundle: StockPluginBundle,
     reg_summary: PluginRegistrationSummary,
     served: u64,
-) -> (u64, bool) needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw } {
+) -> (u64, bool) needs { AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw, pe.ffi.codecs.CodecsRaw, pe_script.ScriptDlRaw } {
+    // The private launcher passes this endpoint only to the local broker.
+    // Browser code and exported games never receive service credentials.
+    if p.svc.live.broker_service is .None {
+        let endpoint = std.json.object()
+        if opts.socket_path is .Some(socket) {
+            endpoint.push("socket", std.json.Value.Str { value: socket.clone() })
+        } else if actual_http_port is .Some(port) {
+            endpoint.push("port", std.json.Value.from_u64(port.to_u64()))
+            endpoint.push("token", std.json.Value.Str { value: web_token.clone() })
+        }
+        p.svc.live.broker_service = .Some(std.json.encode<std.json.Value>(endpoint.finish()))
+    }
+    if !has_waited {
+        if p.try_answer_host_envelope(mut poller, mut c, mut slots, opts, actual_http_port, web_token, bundle) is .Some(done) {
+            return done
+        }
+    }
     answer_client(
+        program,
         mut poller, mut c, mut slots, has_waited, true, opts, actual_http_port, web_token,
         mut p.svc, mut mcp, bundle, reg_summary, p.db, served,
     )
@@ -403,7 +664,7 @@ priv fn service_like(first: engine.EngineService, bundle: StockPluginBundle) -> 
 
 /// Ends the project at this place. Whoever asks for it next opens it again.
 priv fn OpenProjects.close(mut all: OpenProjects, at: u64, mut poller: std.sys.Poller) -> Option<engine.EngineFault>
-needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, pe.ffi.sqlite.SqliteRaw } {
+needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
     // The last one takes its place
     let one = all.list.swap_remove(at) catch { _ => return .None }
     one.end(mut poller)

@@ -7,7 +7,7 @@ const SERVICE_JOBS_DIR: str = "/tmp/pe-test-service-jobs"
 /// Sends commands one after another to a service that has just started on `root`, and ends it. In an
 /// argument, `@s` stands for the session that the first command opened. Returns the answers.
 priv fn one_service(root: str, seed: str, commands: [(str, str)]) -> Vec<str>
-needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.sqlite.SqliteRaw } {
+needs { AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.sqlite.SqliteRaw, pe.ffi.codecs.CodecsRaw, pe_script.ScriptDlRaw } {
     let told = Vec.new<str>()
     let svc = engine.EngineService.local(root, engine.Project.blank("jobs", "Jobs"))
     svc.jobs.seed = seed.clone()
@@ -34,7 +34,7 @@ needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.sqlite.
     for i in 0u64..commands.len() {
         let (op, args) = commands[i]
         let line = engine.encode_daemon_request_envelope("${i}", svc.actor, op, args.replace("@s", session))
-        let (reply, _) = dispatch_daemon_message(line, opts, .None, mut svc, mut mcp, bundle, reg, db, 1u64, 1u64)
+        let (reply, _) = dispatch_daemon_message(|mut s: engine.EngineService, op: str, payload: str| -> Result<str, engine.EngineFault> { s.run(op, payload) }, line, opts, .None, mut svc, mut mcp, bundle, reg, db, 1u64, 1u64)
         let answer = match reply { .Some(r) => r, .None => "nothing" }
         if op == "session.open" { session = told_text(answer, "session") }
         told.push(answer)
@@ -51,7 +51,7 @@ priv fn told_text(answer: str, key: str) -> str {
 }
 
 test "a queued build outlives the service that took it" {
-    provide { engine.Errands.Folderless, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe.ffi.sqlite.SqliteRaw } {
+    provide { AuthorCache.Live, engine.Errands.Folderless, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe.ffi.sqlite.SqliteRaw, pe.ffi.codecs.CodecsRaw, pe_script.ScriptDlRaw } {
         let root = "${SERVICE_JOBS_DIR}/queued"
         let _ = try std.sys.Fs.remove_tree(root)
         assert (try std.sys.Fs.make_dir_all(root)).is_ok()
@@ -253,5 +253,82 @@ test "a service without a worker or without a project says that nobody works" {
         let other = ServiceJobs.new("/tmp/pe-test-no-such-project", mut svc, without.job_worker)
         assert !svc.jobs.has_worker
         other.end(mut svc)
+    }
+}
+
+test "ServiceJobs passes previousBuild across restarts and publishes mutating non-build jobs atomically" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
+        let root = "${SERVICE_JOBS_DIR}/incremental-and-mutate"
+        let _ = try std.sys.Fs.remove_tree(root)
+        assert (try std.sys.Fs.make_dir_all(root)).is_ok()
+        let initial = engine.Project.blank("inc", "Inc")
+        assert engine.write_project_dir(root, initial) is .Ok(_)
+
+        // Worker records input.json per job and handles both `build.create` and `scene.bake`
+        let b1 = "11111111111111111111"
+        let b2 = "22222222222222222222"
+        let m1 = "{\"kind\":\"local-webgpu\",\"build\":\"${b1}\",\"wire\":\"${engine.WIRE_FORMAT}\"}"
+        let m2 = "{\"kind\":\"local-webgpu\",\"build\":\"${b2}\",\"wire\":\"${engine.WIRE_FORMAT}\"}"
+        let s1 = pe_codec.sha256_str(m1)
+        let s2 = pe_codec.sha256_str(m2)
+        assert (try std.sys.Fs.make_dir_all("${root}/.engine/made1")).is_ok()
+        assert (try std.sys.Fs.make_dir_all("${root}/.engine/made2")).is_ok()
+        assert (try std.sys.Fs.write("${root}/.engine/made1/manifest.json", std.bytes.of_str(m1))).is_ok()
+        assert (try std.sys.Fs.write("${root}/.engine/made2/manifest.json", std.bytes.of_str(m2))).is_ok()
+
+        let updated_proj = initial.clone_project()
+        assert updated_proj.put_record("scenes/main.scene.json", .Some("{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"baked_floor\",\"name\":\"BakedFloor\",\"components\":{\"Transform\":{\"translation\":[0,0,0]}}}]}") ) is .Ok(_)
+        assert (try std.sys.Fs.write("${root}/.engine/staged_next.json", std.bytes.of_str(updated_proj.to_json()))).is_ok()
+
+        let posix_w = "if grep -q '\"operation\":\"scene.bake\"' \"$2/input.json\"; then\n  cp .engine/staged_next.json \"$2/project_next.json\"\n  echo '{\"result\":{\"asset\":\"baked-light\",\"parts\":1}}'\nelif grep -q previousBuild \"$2/input.json\"; then\n  cp \"$2/input.json\" seen_second.json\n  cp -r .engine/made2 \"$2/out\"\n  echo '{\"result\":{\"build\":\"${b2}\",\"manifestSha256\":\"${s2}\"}}'\nelse\n  cp -r .engine/made1 \"$2/out\"\n  echo '{\"result\":{\"build\":\"${b1}\",\"manifestSha256\":\"${s1}\"}}'\nfi\n"
+        let win_w = "@echo off\r\ncp \"$2/input.json\" seen.json\r\n"
+        let worker = write_worker(root, posix_w, win_w)
+
+        // First service builds b1
+        let (svc1, db1) = service_on(root, "a", 100u64)
+        let jobs1 = ServiceJobs.new(root, mut svc1, .Some(JobWorker { program: worker.program.clone(), args: worker.args.clone() }))
+        let sid = match svc1.call("session.open", "{\"branch\":\"main\"}") { .Ok(t) => text_of_answer(t, "session"), .Err(f) => f.message.clone() }
+        let id1 = match svc1.call("build.create", "{\"session\":\"${sid}\",\"requestKey\":\"b1\"}") { .Ok(t) => text_of_answer(t, "id"), .Err(f) => f.message.clone() }
+        assert save_changes(db1, mut svc1) is .None
+        jobs1.turn(mut svc1, db1, engine.MAX_RUNNING_JOBS)
+        let began = std.perf.now_ns()
+        while jobs1.may_sleep_ns() == BUSY_WAIT_NS && std.perf.now_ns() - began < 20_000_000_000u64 {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+            jobs1.turn(mut svc1, db1, engine.MAX_RUNNING_JOBS)
+        }
+        assert state_of(mut svc1, "{\"session\":\"${sid}\",\"job\":\"${id1}\"}") == "succeeded"
+        jobs1.end(mut svc1)
+        if db1 is .Some(d) { close_project_database(d, mut svc1) }
+
+        // Restart service: build #2 automatically receives `previousBuild` pointing to b1, AND `scene.bake` commits a new revision!
+        let (svc2, db2) = service_on(root, "b", 200u64)
+        let jobs2 = ServiceJobs.new(root, mut svc2, .Some(move worker))
+        let id2 = match svc2.call("build.create", "{\"session\":\"${sid}\",\"requestKey\":\"b2\"}") { .Ok(t) => text_of_answer(t, "id"), .Err(f) => f.message.clone() }
+        let head_before = match svc2.store.branch_head("main") { .Ok(r) => r, .Err(_) => "" }
+        let bake_job = match svc2.jobs.enqueue("local", sid, head_before, "scene.bake", "{\"requestKey\":\"bk1\"}") {
+            .Ok(j) => j.id.clone()
+            .Err(_) => { assert false; return }
+        }
+        assert save_changes(db2, mut svc2) is .None
+        jobs2.turn(mut svc2, db2, engine.MAX_RUNNING_JOBS)
+        let began2 = std.perf.now_ns()
+        while (jobs2.may_sleep_ns() == BUSY_WAIT_NS || jobs2.has_work(svc2.jobs)) && std.perf.now_ns() - began2 < 20_000_000_000u64 {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+            jobs2.turn(mut svc2, db2, engine.MAX_RUNNING_JOBS)
+        }
+        let st2 = match svc2.call("job.status", "{\"session\":\"${sid}\",\"job\":\"${id2}\"}") { .Ok(t) => t, .Err(_) => "" }
+        assert text_of_answer(st2, "state") == "succeeded" && text_of_answer(st2, "build") == b2
+        let seen2 = std.sys.Fs.read_text("${root}/seen_second.json") catch { _ => "" }
+        assert seen2.contains("\"previousBuild\":\"${root}/.engine/builds/${b1}\"")
+
+        let st_bake = match svc2.call("job.status", "{\"session\":\"${sid}\",\"job\":\"${bake_job}\"}") { .Ok(t) => t, .Err(_) => "" }
+        assert text_of_answer(st_bake, "state") == "succeeded"
+        let head_after = match svc2.store.branch_head("main") { .Ok(r) => r, .Err(_) => "" }
+        assert head_after != head_before && st_bake.contains(head_after)
+        assert svc2.store.read_revision(head_after) is .Ok(p) && p.scene.to_json().contains("baked_floor")
+
+        jobs2.end(mut svc2)
+        if db2 is .Some(d) { close_project_database(d, mut svc2) }
+        let _ = try std.sys.Fs.remove_tree(root)
     }
 }

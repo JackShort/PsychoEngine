@@ -1,0 +1,1410 @@
+/// Unit tests for `VenomScriptModule`, `vm_apply_step_output`, `vm_build_input_json`,
+/// `HookCtx`/`ScriptIntent` extensions, and `Arcade.apply_intents`/`make_world_view`:
+/// - Non-clobbering of `state` on action-only return objects (`camera`, `actors`, `debugDraw`, `npc`, `level`, `weather`, `lighting`, `post`, `requests`)
+/// - Full `actors.<id>` `ActorChange` fields (`emitter`, `light`, `navigate`, `flight`, `morphs`/`weights`, `materials`, `roughness`/`metallic`/`wetness`/`layerBlend`, `sectionMask`, `mass`/`actions`, `#RRGGBB` `tint`)
+/// - `camera` output + invalid camera atomic rollback
+/// - Full `sounds` array (`"cue"`, `{cue,at,gain}`, `{cue,instance,at,velocity}`, `{cue,instance,at}` continuous spatial, `{move,at,velocity}`, `{stop}`, tracked `SoundTransport`, `event`, `parameter`)
+/// - `debug` / `debugDraw` shapes (lines, boxes, spheres, rays, points, labels) without perturbing simulation digest
+/// - `level` / `levels`, `npc` claims/releases/facts, `requests`, `pluginCommands`, `weather`, `sequence`
+/// - `vm_build_input_json` rich fields + bit-exact `StillModule` & `bell-yard` parity.
+namespace world
+
+priv fn vm_test_project(game_json: str, scene_json: str, script: str) -> Project {
+    let texts = ProjectTexts.new(game_json)
+    let _ = texts.scenes.insert("main", scene_json.clone())
+    let _ = texts.scripts.insert("game", script.clone())
+    let r = read_project_playable(texts)
+    assert r.issues.is_empty()
+    r.project
+}
+
+test "venom_script: action-only return objects do not clobber state" {
+    let game = r##"{
+        "schema":1,"id":"state-keep","name":"State Keep","scene":"main","seed":1,"tickLimit":600,"rules":"game",
+        "environment":{},"terrain":{"form":"flat"},
+        "play":{"state":{"score":42,"phase":"active"}}
+    }"##
+    let scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"pop","name":"Pop","components":{"Transform":{"translation":[0,1,0]},"Driver":{},"Emitter":{"kind":"smoke","color":"#ff8800","rate":0}}},
+            {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,3,8]},"Camera":{"target":[0,1,0],"fov":45}}}
+        ]
+    }"##
+    let script = r##"
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0)
+    if tick == 1 {
+        return .Ok("{\"camera\":{\"eye\":[0,4,10],\"target\":[0,1,0],\"fov\":50}}")
+    }
+    if tick == 2 {
+        return .Ok("{\"actors\":{\"pop\":{\"emitter\":{\"rate\":0.0001}}}}")
+    }
+    if tick == 3 {
+        return .Ok("{\"debugDraw\":{\"lines\":[{\"from\":[0,0,0],\"to\":[1,2,3],\"color\":\"#ff00ff\"}]}}")
+    }
+    if tick == 4 {
+        return .Ok("{\"npc\":{\"claims\":[{\"agent\":\"watcher\",\"spot\":\"slot_left\"}]}}")
+    }
+    if tick == 5 {
+        return .Ok("{\"level\":{\"to\":\"vault\"}}")
+    }
+    if tick == 6 {
+        return .Ok("{\"weather\":{\"wind\":4.5,\"rain\":0.25}}")
+    }
+    if tick == 7 {
+        return .Ok("{\"lighting\":{\"exposure\":1.2},\"post\":{\"bloom\":0.4}}")
+    }
+    if tick == 8 {
+        return .Ok("{\"requests\":{\"bestCover\":{\"type\":\"spots\"}}}")
+    }
+    if tick == 9 {
+        return .Ok("{\"state\":{\"score\":99,\"phase\":\"done\"}}")
+    }
+    return .Ok("{\"score\":100}")
+}
+"##
+    let proj = vm_test_project(game, scene, script)
+    let .Ok(run) = Run.start(proj, script, VenomScriptModule.for_script(script, "game"), 1u32) else { assert false; return }
+    std.test.assert_eq("initial state", run.module.snapshot_state_json(), "{\"score\":42,\"phase\":\"active\"}")
+
+    // Ticks 1..8 all return action-only objects and MUST preserve `state` untouched!
+    for t in 1u32..9u32 {
+        if run.step() is .Err(why) {
+            std.test.assert_eq("action-only step ${t} failed: ${why}", why, "")
+            assert false
+            return
+        }
+        std.test.assert_eq("state preserved tick ${t}", run.module.snapshot_state_json(), "{\"score\":42,\"phase\":\"active\"}")
+        if t >= 7u32 {
+            assert run.state.play.weather.exposure == 1.2f32
+            assert run.state.play.runtime.post_grade is .Some(g) && g.bloom == 0.4f32
+        }
+    }
+    // Tick 9 explicitly sets `state`
+    assert run.step() is .Ok(_)
+    std.test.assert_eq("explicit state tick 9", run.module.snapshot_state_json(), "{\"score\":99,\"phase\":\"done\"}")
+    // Tick 10 returns a bare state object with no action keys
+    assert run.step() is .Ok(_)
+    std.test.assert_eq("bare state tick 10", run.module.snapshot_state_json(), "{\"score\":100}")
+}
+
+test "venom_script: actors emitter, light, navigate, flight, morphs, materials, look and body fields" {
+    let game = r##"{
+        "schema":1,"id":"actor-fields","name":"Actor Fields","scene":"main","seed":3,"tickLimit":600,"rules":"game",
+        "environment":{},"terrain":{"form":"flat"},
+        "play":{"physics":{"gravity":[0,0,0]},"state":{}}
+    }"##
+    let scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"pop","name":"Pop","components":{"Transform":{"translation":[0,1,0]},"Driver":{},"Emitter":{"kind":"smoke","color":"#ff8800","rate":0}}},
+            {"id":"lamp","name":"Lamp","components":{"Transform":{"translation":[2,2,0]},"Driver":{},"Light":{"color":"#ffffff","lumens":100,"radius":6}}},
+            {"id":"flower","name":"Flower","components":{"Transform":{"translation":[-2,0,0]},"Driver":{},"Visual":{"kind":"box"}}},
+            {"id":"hero","name":"Hero","components":{"Transform":{"translation":[0,1,0]},"Driver":{},"Body":{"kind":"dynamic","shape":{"type":"sphere","radius":0.5},"mass":1}}},
+            {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[0,1,0],"fov":45}}}
+        ]
+    }"##
+    let conflicting = r##"
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0)
+    if tick == 1 {
+        return .Ok("{\"actors\":{\"pop\":{\"emitter\":{\"rate\":0.0001,\"color\":\"#ff4400\",\"size\":2.5,\"speed\":3}},\"lamp\":{\"light\":{\"color\":\"#ffcc66\",\"lumens\":450,\"radius\":12,\"scattering\":1.5,\"spot\":{\"direction\":[0,-1,0],\"inner\":10,\"outer\":25}}},\"flower\":{\"clip\":\"bloom\",\"seconds\":0.5,\"morphs\":[{\"node\":\"crown\",\"target\":\"drift\",\"weight\":-0.25,\"mix\":0.5}],\"materials\":{\"*\":{\"roughness\":0.2,\"metallic\":0.8}},\"tint\":\"#ff0000\",\"sectionMask\":3,\"roughness\":0.25,\"metallic\":0.75,\"wetness\":0.4,\"wetnessDirect\":true,\"layerBlend\":0.6},\"hero\":{\"navigate\":{\"to\":[4,0,-3],\"speed\":14,\"acceptance\":0.4},\"flight\":{\"thrust\":2.5},\"mass\":5,\"actions\":[{\"type\":\"impulse\",\"v\":[10,0,0]}]}}}")
+    }
+    if tick == 2 {
+        return .Ok("{\"actors\":{\"pop\":{\"emitter\":{\"rate\":0}},\"flower\":{\"clip\":null,\"weights\":{\"smile\":0.8},\"roughness\":null,\"metallic\":null,\"wetness\":null,\"wetnessDirect\":null,\"layerBlend\":null}}}")
+    }
+    return .Ok("{}")
+}
+"##
+    let original = vm_test_project(game, scene, conflicting)
+    let .Ok(invalid) = Run.start(original, conflicting, VenomScriptModule.for_script(conflicting, "game"), 3u32) else { assert false; return }
+    let before = invalid.digest()
+    let .Err(reason) = invalid.step() else { assert false; return }
+    assert reason.contains("actors.hero: navigate conflicts with physical movement intents")
+    assert invalid.state.tick == 0u32 && invalid.digest() == before
+
+    // The dynamic body keeps its impulse. A separate capsule walks.
+    let game_play = game.replace("\"play\":{", "\"play\":{\"navigation\":{\"bounds\":[-6,-6,6,6],\"cell\":0.5},")
+    let actor_scene = scene.replace("\"entities\":[", r#""entities":[{"id":"walker","name":"Walker","components":{"Transform":{"translation":[-4,0.9,-3]},"Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}}}},"#)
+    let script = conflicting.replace(r#"\"hero\":{\"navigate\""#, r#"\"walker\":{\"navigate\""#)
+        .replace(r#"\"acceptance\":0.4},\"flight\""#, r#"\"acceptance\":0.4}},\"hero\":{\"flight\""#)
+    let proj = vm_test_project(game_play, actor_scene, script)
+    let .Ok(run) = Run.start(proj, script, VenomScriptModule.for_script(script, "game"), 3u32) else { assert false; return }
+
+    // Tick 1: verify every single ActorChange field took effect
+    match run.step() {
+        .Ok(_) => {}
+        .Err(e) => { std.test.assert_eq("tick 1 failed", e, ""); return }
+    }
+    let .Some(pop_pose) = run.state.play.poses.get_view("pop") else { assert false; return }
+    let .Some(pop_em) = pop_pose.emitter else { assert false; return }
+    assert std.f32.abs(pop_em.rate - 0.0001f32) < 1e-6f32
+    std.test.assert_eq("emitter color", pop_em.color, "#ff4400")
+    std.test.assert_eq("emitter size", pop_em.size, 2.5f32)
+    std.test.assert_eq("emitter speed", pop_em.speed, 3.0f32)
+
+    let .Some(lamp_pose) = run.state.play.poses.get_view("lamp") else { assert false; return }
+    let .Some(lamp_l) = lamp_pose.light else { assert false; return }
+    std.test.assert_eq("light color", lamp_l.color, "#ffcc66")
+    std.test.assert_eq("light lumens", lamp_l.lumens, 450.0f32)
+    std.test.assert_eq("light radius", lamp_l.radius, 12.0f32)
+    assert lamp_l.scattering == .Some(1.5f32)
+    assert lamp_l.spot is .Some(sp) && sp.inner == 10.0f32 && sp.outer == 25.0f32
+
+    let .Some(fl_pose) = run.state.play.poses.get_view("flower") else { assert false; return }
+    std.test.assert_eq("flower clip", fl_pose.clip ?? "", "bloom")
+    std.test.assert_eq("flower seconds", fl_pose.seconds, 0.5f32)
+    std.test.assert_eq("flower section_mask", fl_pose.section_mask, 3u32)
+    assert fl_pose.tint[0u64] == 1.0f32 && fl_pose.tint[1u64] == 0.0f32 && fl_pose.tint[2u64] == 0.0f32
+    assert fl_pose.roughness == .Some(0.25f32) && fl_pose.metallic == .Some(0.75f32)
+    assert fl_pose.wetness == .Some(0.4f32) && fl_pose.wetness_direct == .Some(true) && fl_pose.layer_blend == .Some(0.6f32)
+    let .Some(fl_anim) = fl_pose.animation else { assert false; return }
+    assert fl_anim.morphs.len() == 1u64
+    std.test.assert_eq("morph node", fl_anim.morphs[0u64].node, "crown")
+    std.test.assert_eq("morph target", fl_anim.morphs[0u64].target, "drift")
+    assert std.f32.abs(fl_anim.morphs[0u64].weight - (-0.25f32)) < 1e-6f32
+    assert std.f32.abs(fl_anim.morphs[0u64].mix - 0.5f32) < 1e-6f32
+    let .Some(fl_mats) = run.state.play.runtime.actor_materials.get_view("flower") else { assert false; return }
+    let .Some(fl_slot) = fl_mats.slots.get_view("*") else { assert false; return }
+    assert fl_slot.roughness == .Some(0.2f32) && fl_slot.metallic == .Some(0.8f32)
+
+    let .Some(nav) = run.state.play.navigation else { assert false; return }
+    let .Some(walker) = nav.followers.get_view("walker") else { assert false; return }
+    assert walker.goal.speed == 14.0f32 && walker.goal.acceptance == 0.4f32
+    assert run.state.play.physics.pose("walker") is .Some(p) && p.translation[0u64] > -4.0f32
+    let flt_str = run.state.play.runtime.flights.get_cloned("hero") ?? ""
+    assert flt_str.contains("\"thrust\":2.5")
+    // Mass changed to 5 + impulse [10, 0, 0] -> velocity x == 2.0 -> moved > 0 in tick 1!
+    let .Some(hero_bp) = run.state.play.physics.pose("hero") else { assert false; return }
+    assert hero_bp.velocity[0u64] > 1.5f32 && hero_bp.translation[0u64] > 0.01f32
+
+    // Tick 2: emitter rate drops back to 0, nullable look overrides clear, `weights` map applies morph!
+    match run.step() {
+        .Ok(_) => {}
+        .Err(e) => { std.test.assert_eq("tick 2 failed", e, ""); return }
+    }
+    let .Some(pop_pose2) = run.state.play.poses.get_view("pop") else { assert false; return }
+    let .Some(pop_em2) = pop_pose2.emitter else { assert false; return }
+    std.test.assert_eq("emitter rate off", pop_em2.rate, 0.0f32)
+
+    let .Some(fl_pose2) = run.state.play.poses.get_view("flower") else { assert false; return }
+    assert fl_pose2.clip is .None
+    assert fl_pose2.roughness is .None && fl_pose2.metallic is .None && fl_pose2.wetness is .None
+    assert fl_pose2.wetness_direct is .None && fl_pose2.layer_blend is .None
+    let .Some(fl_anim2) = fl_pose2.animation else { assert false; return }
+    assert fl_anim2.morphs.len() == 1u64
+    std.test.assert_eq("weights morph target", fl_anim2.morphs[0u64].target, "smile")
+    assert std.f32.abs(fl_anim2.morphs[0u64].weight - 0.8f32) < 1e-6f32
+}
+
+test "venom_script: camera output and atomic rollback on invalid lens" {
+    let game = r##"{
+        "schema":1,"id":"cam-test","name":"Cam Test","scene":"main","seed":1,"tickLimit":600,"rules":"game",
+        "environment":{},"terrain":{"form":"flat"},"play":{"state":{}}
+    }"##
+    let scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,2,7]},"Camera":{"target":[0,1,0],"fov":45}}}
+        ]
+    }"##
+    let script = r#"
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0)
+    if tick == 1 {
+        return .Ok("{\"camera\":{\"eye\":[1,4,10],\"target\":[0,1,0],\"fov\":55,\"roll\":5,\"focus\":8.5,\"up\":[0,1,0],\"near\":0.1,\"far\":500}}")
+    }
+    if tick == 2 {
+        return .Ok("{\"camera\":{\"eye\":[5,2,5],\"target\":[0,0,0],\"fov\":40,\"cut\":true}}")
+    }
+    return .Ok("{\"camera\":{\"eye\":[0,0,0],\"target\":[0,0,0],\"fov\":50}}")
+}
+"#
+    let proj = vm_test_project(game, scene, script)
+    let .Ok(run) = Run.start(proj, script, VenomScriptModule.for_script(script, "game"), 1u32) else { assert false; return }
+
+    assert run.step() is .Ok(_)
+    assert run.state.play.camera.eye == [1.0f32, 4.0f32, 10.0f32]
+    assert run.state.play.camera.target == [0.0f32, 1.0f32, 0.0f32]
+    std.test.assert_eq("cam fov 1", run.state.play.camera.fov, 55.0f32)
+    std.test.assert_eq("cam roll 1", run.state.play.camera.roll, 5.0f32)
+    std.test.assert_eq("cam focus 1", run.state.play.camera.focus, 8.5f32)
+    assert run.state.play.camera.up == .Some([0.0f32, 1.0f32, 0.0f32])
+    assert run.state.play.camera.near_meters == .Some(0.1f32)
+    assert run.state.play.camera.far_meters == .Some(500.0f32)
+    assert !run.state.play.camera.cut
+
+    assert run.step() is .Ok(_)
+    std.test.assert_eq("prev cam fov", run.state.play.previous_camera.fov, 55.0f32)
+    std.test.assert_eq("cam fov 2", run.state.play.camera.fov, 40.0f32)
+    assert run.state.play.camera.cut
+
+    // Tick 3 emits degenerate camera (eye == target) -> must fail and roll back atomically!
+    let before = run.digest()
+    assert run.step() is .Err(_)
+    std.test.assert_eq("rollback tick", run.state.tick, 2u32)
+    std.test.assert_eq("rollback digest", run.digest(), before)
+}
+
+test "venom_script: named spatial sounds (instance, at, velocity, move, stop, tracked, event, parameter)" {
+    let game = r##"{
+        "schema":1,"id":"spatial-audio","name":"Spatial Audio","scene":"main","seed":7,"tickLimit":600,"rules":"game",
+        "environment":{},"terrain":{"form":"flat"},
+        "play":{
+            "state":{},
+            "audio":{
+                "cues":{"bell":{},"clap":{},"talk":{"file":"line","pitch":1}},
+                "graphs":{
+                    "motor":{"continuous":true,"gain":0.35,"nodes":[{"id":"hum","type":"oscillator","hz":450}]},
+                    "hum":{"continuous":true,"gain":0.3,"nodes":[{"id":"n","type":"oscillator","hz":330}]}
+                },
+                "soundEvents":{"steps":{"cues":["step_a","step_b"],"selection":"sequential"}},
+                "parameters":{"tension":{"min":0,"max":1,"default":0.1}}
+            }
+        }
+    }"##
+    let scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,1,1]},"Camera":{"target":[0,1,0],"fov":50}}}
+        ]
+    }"##
+    let script = r#"
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0)
+    if tick == 1 {
+        return .Ok("{\"sounds\":[\"bell\",{\"cue\":\"clap\",\"at\":[2,1,-3],\"gain\":0.75},{\"cue\":\"motor\",\"instance\":\"craft\",\"at\":[-3,1,0],\"velocity\":[0,0,0]},{\"cue\":\"hum\",\"instance\":\"h\",\"at\":[0,2,0]},{\"cue\":\"talk\",\"instance\":\"ann\",\"bus\":\"dialogue\",\"gain\":0.8,\"at\":[1,2,0]},{\"event\":\"steps\"},{\"parameter\":\"tension\",\"value\":0.9}]}")
+    }
+    if tick == 2 {
+        return .Ok("{\"sounds\":[{\"move\":\"craft\",\"at\":[3,1,0],\"velocity\":[1,0,0]},{\"instance\":\"ann\",\"action\":\"pause\"}]}")
+    }
+    if tick == 3 {
+        return .Ok("{\"sounds\":[{\"stop\":\"craft\",\"fade\":0.1},{\"stop\":\"h\"}]}")
+    }
+    return .Ok("{\"sounds\":[]}")
+}
+"#
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", scene)
+    let _ = texts.scripts.insert("game", script.clone())
+    let wav_asset = "{\"digest\":\"d\",\"format\":\"wav\",\"source\":\"assets/data/d.wav\",\"license\":\"MIT\",\"bytes\":5,\"settings\":{\"cue\":\"talk\",\"pcm\":{\"sampleRate\":22050,\"frames\":22050,\"channels\":1}}}"
+    let _ = texts.assets.insert("line", wav_asset)
+    let r = read_project_playable(texts)
+    assert r.issues.is_empty()
+
+    let .Ok(run) = Run.start(r.project, script, VenomScriptModule.for_script(script, "game"), 7u32) else { assert false; return }
+
+    // Tick 1: all 7 sound orders dispatch cleanly!
+    match run.step() {
+        .Ok(_) => {}
+        .Err(e) => { std.test.assert_eq("sound tick 1", e, ""); return }
+    }
+    let t1_audio = Vec.new<str>()
+    for i in 0u64..run.events.len() {
+        if run.events[i].tick == 1u32 && run.events[i].kind == "audio" {
+            t1_audio.push(run.events[i].detail.clone())
+        }
+    }
+    std.test.assert_eq("tick 1 audio count", t1_audio.len(), 7u64)
+    std.test.assert_eq("bell simple cue", t1_audio[0u64], "{\"cue\":\"bell\"}")
+    assert t1_audio[1u64].contains("\"clap\"") && t1_audio[1u64].contains("\"at\"")
+    assert t1_audio[2u64].contains("\"motor\"") && t1_audio[2u64].contains("\"craft\"")
+    assert t1_audio[3u64].contains("\"hum\"") && t1_audio[3u64].contains("\"instance\":\"h\"")
+    assert t1_audio[4u64].contains("\"action\":\"play\"") && t1_audio[4u64].contains("\"ann\"")
+    assert t1_audio[5u64].contains("\"step_a\"")
+    assert t1_audio[6u64].contains("\"tension\"")
+
+    assert run.state.play.runtime.sound_rt.active_positions.get_cloned("craft") == .Some([-3.0f32, 1.0f32, 0.0f32])
+    assert run.state.play.runtime.sound_rt.active_positions.get_cloned("h") == .Some([0.0f32, 2.0f32, 0.0f32])
+    assert std.f32.abs((run.state.play.runtime.sound_rt.parameters.get_cloned("tension") ?? 0.0f32) - 0.9f32) < 1e-5f32
+    assert run.state.play.named_sounds.cursors().len() == 1u64
+    std.test.assert_eq("tracked cursor name", run.state.play.named_sounds.cursors()[0u64].instance, "ann")
+
+    // Tick 2: move craft + pause ann
+    match run.step() {
+        .Ok(_) => {}
+        .Err(e) => { std.test.assert_eq("sound tick 2", e, ""); return }
+    }
+    assert run.state.play.runtime.sound_rt.active_positions.get_cloned("craft") == .Some([3.0f32, 1.0f32, 0.0f32])
+    assert run.state.play.runtime.sound_rt.active_velocities.get_cloned("craft") == .Some([1.0f32, 0.0f32, 0.0f32])
+    assert run.state.play.named_sounds.cursors()[0u64].status == .Paused
+
+    // Tick 3: stop craft + stop h
+    match run.step() {
+        .Ok(_) => {}
+        .Err(e) => { std.test.assert_eq("sound tick 3", e, ""); return }
+    }
+    assert run.state.play.runtime.sound_rt.active_positions.get_cloned("craft") is .None
+    assert run.state.play.runtime.sound_rt.active_positions.get_cloned("h") is .None
+    let t3_stops = 0u64
+    for i in 0u64..run.events.len() {
+        if run.events[i].tick == 3u32 && run.events[i].kind == "audio" && run.events[i].detail.contains("\"stop\"") {
+            t3_stops += 1u64
+        }
+    }
+    std.test.assert_eq("tick 3 stops", t3_stops, 2u64)
+}
+
+test "venom_script: debug and debugDraw populate DebugDrawBuffer without changing digest" {
+    let game = r##"{
+        "schema":1,"id":"dbg-draw","name":"Dbg Draw","scene":"main","seed":1,"tickLimit":600,"rules":"game",
+        "environment":{},"terrain":{"form":"flat"},"play":{"state":{"n":0}}
+    }"##
+    let scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,2,9]},"Camera":{"target":[0,1.4,0],"fov":50}}}
+        ]
+    }"##
+    let plain_script = r#"
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0)
+    return .Ok("{\"state\":{\"n\":${tick}}}")
+}
+"#
+    let debug_script = r##"
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0)
+    return .Ok("{\"state\":{\"n\":${tick}},\"debug\":{\"lines\":[{\"from\":[-2,1,0],\"to\":[2,1,0],\"color\":\"#ff00ff\"}],\"rays\":[{\"origin\":[0,0,0],\"direction\":[0,1,0],\"length\":3,\"color\":\"#00ff00\"}],\"boxes\":[{\"center\":[0,1,0],\"size\":[2,2,2],\"color\":\"#00ffff\"}],\"spheres\":[{\"center\":[0,1,0],\"radius\":1.4,\"color\":[1,1,0]}],\"points\":[{\"at\":[0,3,0],\"size\":24,\"color\":\"#ff00ff\"}],\"labels\":[{\"at\":[0,3.2,0],\"text\":\"debug 42\",\"color\":\"#ffffff\"}]}}")
+}
+"##
+    let p_plain = vm_test_project(game, scene, plain_script)
+    let p_debug = vm_test_project(game, scene, debug_script)
+    let .Ok(r_plain) = Run.start(p_plain, plain_script, VenomScriptModule.for_script(plain_script, "game"), 1u32) else { assert false; return }
+    let .Ok(r_debug) = Run.start(p_debug, debug_script, VenomScriptModule.for_script(debug_script, "game"), 1u32) else { assert false; return }
+
+    assert r_plain.step() is .Ok(_)
+    assert r_debug.step() is .Ok(_)
+
+    // Debug draw MUST NOT perturb the authoritative simulation digest!
+    std.test.assert_eq("debug draw digest invariant", r_debug.digest(), r_plain.digest())
+
+    let prims = r_debug.state.play.runtime.debug_draw.prims
+    std.test.assert_eq("debug prim count", prims.len(), 6u64)
+    assert prims[0u64] == DebugDrawPrim.Line { a: [-2.0f32, 1.0f32, 0.0f32], b: [2.0f32, 1.0f32, 0.0f32], rgb: 0xff00ffu32 }
+    assert prims[1u64] == DebugDrawPrim.Line { a: [0.0f32, 0.0f32, 0.0f32], b: [0.0f32, 3.0f32, 0.0f32], rgb: 0x00ff00u32 }
+    assert prims[2u64] == DebugDrawPrim.Sphere { center: [0.0f32, 1.0f32, 0.0f32], radius: 1.4f32, rgb: 0xffff00u32 }
+    assert prims[3u64] == DebugDrawPrim.Box { min: [-1.0f32, 0.0f32, -1.0f32], max: [1.0f32, 2.0f32, 1.0f32], rgb: 0x00ffffu32 }
+}
+
+test "venom_script: level, npc claims/releases, requests, weather, sequence and input JSON" {
+    let game = r##"{
+        "schema":1,"id":"world-cmds","name":"World Cmds","scene":"main","seed":11,"tickLimit":600,"rules":"game",
+        "environment":{},"terrain":{"form":"flat"},
+        "play":{
+            "state":{},
+            "params":{"speed":{"type":"number","default":1.5}},
+            "sequences":{"intro":{"durationTicks":15,"shots":[{"id":"s1","fromTick":0,"toTick":15,"eye":[0,5,10],"target":[0,0,0],"fov":50}]}}
+        }
+    }"##
+    let scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"watcher","name":"Watcher","components":{"Transform":{"translation":[-2,0.9,0]},"Driver":{},"Policy":{"policy":"guard"}}},
+            {"id":"slot_left","name":"Slot Left","components":{"Transform":{"translation":[1,0,1]},"Spot":{"kind":"cover","capacity":1}}},
+            {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[0,0,0],"fov":45}}}
+        ]
+    }"##
+    let script = r#"
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0)
+    if tick == 1 {
+        return .Ok("{\"level\":{\"to\":\"vault\",\"carry\":[\"watcher\"]},\"npc\":{\"claims\":[{\"agent\":\"watcher\",\"spot\":\"slot_left\"}],\"releases\":[{\"agent\":\"watcher\",\"spot\":\"old_slot\"}],\"facts\":{\"alert\":true},\"actors\":{\"watcher\":{\"mode\":\"chase\"}}},\"requests\":{\"bestCover\":{\"type\":\"spots\",\"actor\":\"watcher\"}},\"weather\":{\"wind\":6.5,\"rain\":0.75},\"sequence\":{\"play\":\"intro\"}}")
+    }
+    return .Ok("{\"levels\":[{\"load\":\"cave\"}]}")
+}
+"#
+    let proj = vm_test_project(game, scene, script)
+    let .Ok(run) = Run.start(proj, script, VenomScriptModule.for_script(script, "game"), 11u32) else { assert false; return }
+
+    // Verify `vm_build_input_json` exposes rich fields cleanly from `Arcade.make_world_view`
+    let view = run.state.play.make_world_view(1u32, 0u8, 11u32, .None)
+    let inp_json = vm_build_input_json(view)
+    let parsed_inp = std.json.Value.parse(inp_json) catch { _ => { assert false; return } }
+    assert parsed_inp.get_view("tick") is .Some(_)
+    assert parsed_inp.get_view("seed") is .Some(_)
+    assert parsed_inp.get_view("dt") is .Some(_)
+    assert parsed_inp.get_view("input") is .Some(.Object { .. })
+    assert parsed_inp.get_view("uiEvents") is .Some(.List { .. })
+    assert parsed_inp.get_view("params") is .Some(.Object { .. })
+    assert parsed_inp.get_view("actors") is .Some(.Object { .. })
+    assert parsed_inp.get_view("contacts") is .Some(.List { .. })
+    assert parsed_inp.get_view("results") is .Some(.Object { .. })
+    assert parsed_inp.get_view("npc") is .Some(.Object { .. })
+    assert parsed_inp.get_view("level") is .Some(_)
+    assert parsed_inp.get_view("levels") is .Some(_)
+    assert inp_json.contains("\"watcher\"") && inp_json.contains("\"slot_left\"") && inp_json.contains("\"speed\":1.5")
+
+    match run.step() {
+        .Ok(_) => {}
+        .Err(e) => { std.test.assert_eq("world cmds tick 1", e, ""); return }
+    }
+    let .Some(lv) = run.state.play.runtime.levels else { assert false; return }
+    let .Some(req) = lv.loader.pending else { assert false; return }
+    std.test.assert_eq("pending level target", req.target_level, "vault")
+    assert lv.pending_carry.len() == 1u64 && lv.pending_carry[0u64] == "watcher"
+
+    assert run.state.play.runtime.npc_world_json.contains("\"slot_left\"")
+    assert run.state.play.runtime.npc_world_json.contains("\"old_slot\"")
+    assert run.state.play.runtime.npc_world_json.contains("\"alert\":true")
+    let w_ord = run.state.play.runtime.npc_actor_orders.get_cloned("watcher") ?? ""
+    assert w_ord.contains("\"chase\"")
+    assert run.state.play.runtime.queries_json.contains("\"bestCover\"")
+    std.test.assert_eq("weather wind", run.state.play.weather.wind, 6.5f32)
+    std.test.assert_eq("weather rain", run.state.play.weather.rain, 0.75f32)
+    assert run.state.play.runtime.sequences.is_active()
+    // The sequence is queued at tick + 1 + prepare, as in Arcade::request_cutscene.
+    assert run.state.play.runtime.sequences.playing_id is .None
+    assert run.state.play.runtime.sequences.pending_play is .Some(pending) && pending.id == "intro" && pending.at_tick == 2u32
+
+    // Tick 2: `levels` array with preload directive
+    match run.step() {
+        .Ok(_) => {}
+        .Err(e) => { std.test.assert_eq("world cmds tick 2", e, ""); return }
+    }
+    let .Some(lv2) = run.state.play.runtime.levels else { assert false; return }
+    assert run.state.play.runtime.sequences.playing_id == .Some("intro")
+    assert run.state.play.runtime.queries_json.is_empty()
+    let .Some(req2) = lv2.loader.pending else { assert false; return }
+    std.test.assert_eq("preload level target", req2.target_level, "cave")
+    assert req2.directive == .Preload
+}
+
+test "venom_script: pluginCommands dispatch via HookCtx and Arcade.apply_intents" {
+    let arc = Arcade.bare(Physics.default(), Terrain.default(), -10.0f32, SdkStore.new("main"))
+    let view = arc.make_world_view(1u32, 0u8, 1u32, .None)
+    let me = ActorRef { world_id: "main", id: "world", generation: 0u32 }
+    let ctx = HookCtx.new(move view, "", "", move me, StepBudget.new(1000u64))
+    let script = r#"
+pub fn step(state: str, input: str) -> Result<str, str> {
+    return .Ok("{\"pluginCommands\":[{\"plugin\":\"diary\",\"method\":\"write\",\"key\":\"entry1\",\"args\":{\"n\":7}}]}")
+}
+"#
+    let m = VenomScriptModule.for_script(script, "game")
+    assert m.step(mut ctx) is .Ok(_)
+    std.test.assert_eq("plugin intent count", ctx.intents.len(), 1u64)
+    let fin: Option<MatchEnd> = .None
+    assert arc.apply_intents(ctx.intents.view_of(), 1u32, mut fin) is .Ok(_)
+    assert arc.sdk_on
+    // Duplicate key rejected by `wish_plugin`
+    assert arc.apply_intents(ctx.intents.view_of(), 1u32, mut fin) is .Err(_)
+}
+
+test "venom_script: StillModule bit-exact parity and bell-yard miss/ring determinism" {
+    // 1. Identity script matches `StillModule` ABI tags and digests bit-for-bit (`first-game`)
+    let game = r##"{
+        "schema":1,"id":"first-game","name":"First","scene":"main","seed":1,"tickLimit":600,"rules":"game",
+        "environment":{},"terrain":{"form":"flat"},"play":{"state":{"n":0}}
+    }"##
+    let scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"box","name":"Box","components":{"Transform":{"translation":[0,2,0]},"Body":{"kind":"dynamic","shape":{"type":"box","halfExtents":[0.5,0.5,0.5]},"mass":1}}},
+            {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,3,8]},"Camera":{"target":[0,1,0],"fov":45}}}
+        ]
+    }"##
+    let still_src = r#"// The first game does nothing
+@deterministic
+pub fn step(state: str, _input: str) -> Result<str, str> {
+    .Ok("{\"state\":${state}}")
+}
+"#
+    let p1 = vm_test_project(game, scene, still_src)
+    let p2 = vm_test_project(game, scene, still_src)
+    let vmod = VenomScriptModule.for_script(still_src, "game")
+    let smod = StillModule.new()
+    assert vmod.still
+    std.test.assert_eq("still module_id", vmod.module_id(), smod.module_id())
+    assert vmod.abi_tag() == smod.abi_tag()
+    let .Ok(rv) = Run.start(p1, still_src, move vmod, 1u32) else { assert false; return }
+    let .Ok(rs) = Run.start(p2, still_src, move smod, 1u32) else { assert false; return }
+    std.test.assert_eq("still simulation id", rv.simulation, rs.simulation)
+    assert rv.step_n(15u32) is .Ok(15u32)
+    assert rs.step_n(15u32) is .Ok(15u32)
+    std.test.assert_eq("still bit-exact digest", rv.digest(), rs.digest())
+
+    // 2. Bell-yard throw + contact + sound + event + UI determinism
+    let bell_game = r##"{
+        "schema":1,"id":"bell-yard","name":"Bell Yard","scene":"main","seed":1,"tickLimit":600,"rules":"game",
+        "environment":{},"terrain":{"form":"flat"},
+        "play":{"state":{"air":0,"charge":0,"attempts":0,"rung":0,"hit":false},"physics":{"gravity":[0,-9.81,0]}}
+    }"##
+    let bell_scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"ball","name":"Ball","components":{"Transform":{"translation":[0,0.38,5]},"Driver":{},"Body":{"kind":"dynamic","shape":{"type":"sphere","radius":0.25},"mass":1}}},
+            {"id":"bell","name":"Bell","components":{"Transform":{"translation":[0,2.2,0]},"Body":{"kind":"static","shape":{"type":"sphere","radius":0.7}}}},
+            {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,3,9]},"Camera":{"target":[0,1.5,0],"fov":45}}}
+        ]
+    }"##
+    let bell_script = r#"
+@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+    let air = cs.u64_or("air", 0u64) catch { _ => 0u64 }
+    let charge = cs.u64_or("charge", 0u64) catch { _ => 0u64 }
+    let attempts = cs.u64_or("attempts", 0u64) catch { _ => 0u64 }
+    let rung = cs.u64_or("rung", 0u64) catch { _ => 0u64 }
+    let hit = cs.bool_or("hit", false) catch { _ => false }
+    let throw_btn = ci.bool_or("throw", false) catch { _ => false }
+    let bell_hit = ci.bool_or("bellContact", false) catch { _ => false }
+    let has_ball = false
+    let ball_pos = Vec3.new(0.0f32, 0.38f32, 5.0f32)
+    let ball_vel = Vec3.ZERO
+    let sound = ""
+    let rung_now = false
+    if air == 0u64 {
+        if throw_btn && charge < 60u64 {
+            charge += 1u64
+        } else if charge > 0u64 {
+            let power = 4.0f32 + charge.to_f32() * 0.12f32
+            has_ball = true
+            ball_pos = Vec3.new(0.0f32, 1.4f32, 5.0f32)
+            ball_vel = Vec3.new(0.0f32, power * 0.62f32, -power)
+            attempts += 1u64
+            air = 1u64
+            charge = 0u64
+            hit = false
+            sound = "throw"
+        }
+    } else {
+        air += 1u64
+        if bell_hit && !hit {
+            hit = true
+            rung += 1u64
+            sound = "bell"
+            rung_now = true
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"state\":{\"air\":${air},\"charge\":${charge},\"attempts\":${attempts},\"rung\":${rung},\"hit\":${hit}},\"actors\":{")
+    if has_ball {
+        out.push_str("\"ball\":{\"translation\":[${ball_pos.x},${ball_pos.y},${ball_pos.z}],\"velocity\":[${ball_vel.x},${ball_vel.y},${ball_vel.z}]}")
+    }
+    out.push_str("},\"events\":[")
+    if rung_now { out.push_str("{\"kind\":\"rung\",\"detail\":{\"after\":${air}}}") }
+    out.push_str("],\"sounds\":[")
+    if !sound.is_empty() { out.push_str("\"${sound}\"") }
+    out.push_str("],\"ui\":{\"rung\":${rung},\"attempts\":${attempts}}}")
+    .Ok(out.into_str_lossy())
+}
+"#
+    let bp1 = vm_test_project(bell_game, bell_scene, bell_script)
+    let bp2 = vm_test_project(bell_game, bell_scene, bell_script)
+    let .Ok(br1) = Run.start(bp1, bell_script, VenomScriptModule.for_script(bell_script, "game"), 1u32) else { assert false; return }
+    let .Ok(br2) = Run.start(bp2, bell_script, VenomScriptModule.for_script(bell_script, "game"), 1u32) else { assert false; return }
+    assert br1.input(Command.input("c1", 1u32, 0u8, "{\"throw\":1}")) is .Ok(_)
+    assert br1.input(Command.input("c2", 35u32, 0u8, "{}")) is .Ok(_)
+    assert br2.input(Command.input("c1", 1u32, 0u8, "{\"throw\":1}")) is .Ok(_)
+    assert br2.input(Command.input("c2", 35u32, 0u8, "{}")) is .Ok(_)
+    assert br1.step_n(90u32) is .Ok(90u32)
+    assert br2.step_n(90u32) is .Ok(90u32)
+    std.test.assert_eq("bell-yard deterministic digest", br1.digest(), br2.digest())
+    assert br1.module.snapshot_state_json().contains("\"attempts\":1")
+    let saw_throw = false
+    for i in 0u64..br1.events.len() {
+        if br1.events[i].kind == "audio" && br1.events[i].detail == "{\"cue\":\"throw\"}" {
+            saw_throw = true
+        }
+    }
+    assert saw_throw
+}
+
+test "venom_script: whole_film.py exact script (sin/cos trig, %, flash wall & click at tick 60)" {
+    let game = r##"{
+        "schema":1,"id":"whole-film","name":"Whole Film","scene":"main","seed":1,"tickLimit":600,"rules":"game",
+        "environment":{},"terrain":{"form":"flat"},
+        "play":{"state":{"n":0},"sdk":{"version":1},"controls":{"move":false,"look":false}}
+    }"##
+    let scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,2,7]},"Camera":{"target":[0,1.4,0],"fov":45}}},
+            {"id":"flash","name":"Flash","components":{"Transform":{"translation":[0,-40,-3]},"Driver":{}}},
+            {"id":"turn","name":"Turn","components":{"Transform":{"translation":[0,0.6,1]},"Driver":{}}}
+        ]
+    }"##
+    let script = r#"@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0i64) catch { _ => 0i64 }
+    let rem = tick % 60i64
+    let flash_y = -40.0f64
+    if tick >= 60i64 && rem < 5i64 {
+        flash_y = 2.2f64
+    }
+    let ang = tick.to_f64() / 60.0f64
+    let ry = std.f64.sin(ang)
+    let rw = std.f64.cos(ang)
+    if tick >= 60i64 && rem == 0i64 {
+        return .Ok("{\"state\":{\"n\":${tick}},\"actors\":{\"flash\":{\"translation\":[0,${flash_y},-3]},\"turn\":{\"rotation\":[0,${ry},0,${rw}]}},\"sounds\":[{\"cue\":\"click\"}]}")
+    }
+    .Ok("{\"state\":{\"n\":${tick}},\"actors\":{\"flash\":{\"translation\":[0,${flash_y},-3]},\"turn\":{\"rotation\":[0,${ry},0,${rw}]}},\"sounds\":[]}")
+}
+"#
+    let p = vm_test_project(game, scene, script)
+    let .Ok(run) = Run.start(p, script, VenomScriptModule.for_script(script, "game"), 1u32) else { assert false; return }
+
+    // Tick 1: flash hidden at y = -40, no click sound
+    assert run.step() is .Ok(_)
+    let .Some(fl1) = run.state.play.poses.get_view("flash") else { assert false; return }
+    assert std.f32.abs(fl1.at.translation[1u64] - (-40.0f32)) < 1e-4f32
+    let clicks_before = 0u64
+    for i in 0u64..run.events.len() {
+        if run.events[i].kind == "audio" && run.events[i].detail.contains("\"click\"") { clicks_before += 1u64 }
+    }
+    std.test.assert_eq("no clicks at tick 1", clicks_before, 0u64)
+
+    // Advance to tick 60: flash lifts to y = 2.2, turn rotates by sin(1)/cos(1), click fires
+    assert run.step_n(59u32) is .Ok(60u32)
+    let .Some(fl60) = run.state.play.poses.get_view("flash") else { assert false; return }
+    assert std.f32.abs(fl60.at.translation[1u64] - 2.2f32) < 1e-4f32
+    let .Some(tn60) = run.state.play.poses.get_view("turn") else { assert false; return }
+    assert std.f32.abs(tn60.at.rotation[1u64] - std.f64.sin(1.0f64).to_f32()) < 1e-4f32
+    assert std.f32.abs(tn60.at.rotation[3u64] - std.f64.cos(1.0f64).to_f32()) < 1e-4f32
+    std.test.assert_eq("state at tick 60", run.module.snapshot_state_json(), "{\"n\":60}")
+    let clicks_60 = 0u64
+    for i in 0u64..run.events.len() {
+        if run.events[i].kind == "audio" && run.events[i].detail.contains("\"click\"") { clicks_60 += 1u64 }
+    }
+    std.test.assert_eq("one click at tick 60", clicks_60, 1u64)
+
+    // Tick 64: still flashing (rem == 4 < 5), no new click
+    assert run.step_n(4u32) is .Ok(64u32)
+    let .Some(fl64) = run.state.play.poses.get_view("flash") else { assert false; return }
+    assert std.f32.abs(fl64.at.translation[1u64] - 2.2f32) < 1e-4f32
+
+    // Tick 65: flash drops back to y = -40
+    assert run.step() is .Ok(_)
+    let .Some(fl65) = run.state.play.poses.get_view("flash") else { assert false; return }
+    assert std.f32.abs(fl65.at.translation[1u64] - (-40.0f32)) < 1e-4f32
+}
+
+test "venom_script: desktop_player.py edited exact script (params.glow raw value and null)" {
+    let script = r#"@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let params_c = ci.field("params") catch { _ => std.json.Cursor.new("{}") }
+    let glow_c = params_c.field("glow") catch { _ => std.json.Cursor.new("null") }
+    let glow_raw = std.text.from_utf8_lossy(glow_c.raw() catch { _ => "null" })
+    .Ok("{\"state\":{},\"ui\":{\"glow\":${glow_raw}}}")
+}
+"#
+    let scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,2,6]},"Camera":{"target":[0,1,0],"fov":45}}}
+        ]
+    }"##
+    // Case 1: with `glow` param set to 2.5
+    let game_with = r##"{
+        "schema":1,"id":"edited-with","name":"Edited","scene":"main","seed":1,"tickLimit":600,"rules":"game",
+        "environment":{},"terrain":{"form":"flat"},
+        "play":{"state":{},"sdk":{"version":1},"params":{"glow":{"type":"number","default":1,"min":0,"max":10}}}
+    }"##
+    let p1 = vm_test_project(game_with, scene, script)
+    let .Ok(r1) = Run.start(p1, script, VenomScriptModule.for_script(script, "game"), 1u32) else { assert false; return }
+    assert r1.input(Command.input("p1", 1u32, 0u8, "{\"params\":{\"glow\":2.5}}")) is .Ok(_)
+    assert r1.step() is .Ok(_)
+    let ui1 = std.json.Value.parse(r1.state.play.ui_json) catch { _ => { assert false; return } }
+    let .Some(g1) = ui1.get_view("glow") else { assert false; return }
+    assert std.f64.abs((g1.as_f64() ?? 0.0f64) - 2.5f64) < 1e-6f64
+
+    // Case 2: without `glow` param -> `ui.glow` is JSON `null`
+    let game_plain = r##"{
+        "schema":1,"id":"edited-plain","name":"Plain","scene":"main","seed":1,"tickLimit":600,"rules":"game",
+        "environment":{},"terrain":{"form":"flat"},
+        "play":{"state":{},"sdk":{"version":1}}
+    }"##
+    let p2 = vm_test_project(game_plain, scene, script)
+    let .Ok(r2) = Run.start(p2, script, VenomScriptModule.for_script(script, "game"), 1u32) else { assert false; return }
+    assert r2.step() is .Ok(_)
+    let ui2 = std.json.Value.parse(r2.state.play.ui_json) catch { _ => { assert false; return } }
+    assert ui2.get_view("glow") is .Some(.Null)
+}
+
+test "venom_script: ui-start-event.mjs exact script (while next_elem uiEvents & seen accumulation)" {
+    let game = r##"{
+        "schema":1,"id":"ui-start","name":"UI Start","scene":"main","seed":42,"tickLimit":600,"rules":"game",
+        "environment":{},"terrain":{"form":"flat"},
+        "play":{"sdk":{"version":1},"state":{"seen":[],"moves":0}}
+    }"##
+    let scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,2,6]},"Camera":{"target":[0,1,0],"fov":45}}}
+        ]
+    }"##
+    let script = r#"@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    let seed = ci.u64_or("seed", 0u64) catch { _ => 0u64 }
+    let moves = cs.u64_or("moves", 0u64) catch { _ => 0u64 }
+    let mx = ci.f64_or("move_x", 0.0f64) catch { _ => 0.0f64 }
+    let fire = ci.bool_or("fire", false) catch { _ => false }
+    if mx != 0.0f64 || fire {
+        moves += 1u64
+    }
+    let seen_buf = std.bytes.Bytes.with_capacity(256u64)
+    seen_buf.push_str("[")
+    let first_s = true
+    let prev_it = cs.field("seen") catch { _ => std.json.Cursor.new("[]") }
+    while (prev_it.next_elem() catch { _ => .None }) is .Some(item) {
+        if !first_s {
+            seen_buf.push_str(",")
+        }
+        let raw_item = std.text.from_utf8_lossy(item.raw() catch { _ => "[]" })
+        seen_buf.push_str(raw_item)
+        first_s = false
+    }
+    let ev_it = ci.field("uiEvents") catch { _ => std.json.Cursor.new("[]") }
+    while (ev_it.next_elem() catch { _ => .None }) is .Some(ev) {
+        let kind = ev.str_or("kind", "") catch { _ => "" }
+        if !first_s {
+            seen_buf.push_str(",")
+        }
+        seen_buf.push_str("[\"${kind}\",${tick}]")
+        first_s = false
+    }
+    seen_buf.push_str("]")
+    let seen_json = seen_buf.into_str_lossy()
+    .Ok("{\"state\":{\"seen\":${seen_json},\"moves\":${moves}},\"ui\":{\"seen\":${seen_json},\"moves\":${moves},\"seed\":${seed}}}")
+}
+"#
+    let p = vm_test_project(game, scene, script)
+    let .Ok(arc) = Arcade.from_project(p) else { assert false; return }
+    let vmod = VenomScriptModule.for_script(script, "game")
+    assert vmod.restore_state_json("{\"seen\":[],\"moves\":0}") is .Ok(_)
+    let ctrl = ControlsState.default()
+    let fin: Option<MatchEnd> = .None
+
+    // Tick 1: UI start event via ControlsState.apply_full (exact runner.blood uiEvents path)
+    ctrl.begin_tick()
+    assert ctrl.apply_full("{\"uiEvents\":[{\"kind\":\"start\"}]}") is .Ok(_)
+    let v1 = arc.make_world_view(1u32, 0u8, 42u32, .Some(ctrl.clone_controls()))
+    let c1 = HookCtx.new(move v1, "", "", ActorRef { world_id: "main", id: "world", generation: 0u32 }, StepBudget.new(4096u64))
+    assert vmod.step(mut c1) is .Ok(_)
+    assert arc.apply_intents(c1.intents.view_of(), 1u32, mut fin) is .Ok(_)
+    std.test.assert_eq("tick 1 state", vmod.snapshot_state_json(), "{\"seen\":[[\"start\",1]],\"moves\":0}")
+
+    // Tick 2: movement + fire + UI settings event
+    ctrl.begin_tick()
+    assert ctrl.apply_full("{\"moveX\":1,\"fire\":1,\"uiEvents\":[{\"kind\":\"settings\"}]}") is .Ok(_)
+    let v2 = arc.make_world_view(2u32, 0u8, 42u32, .Some(ctrl.clone_controls()))
+    let c2 = HookCtx.new(move v2, "", "", ActorRef { world_id: "main", id: "world", generation: 0u32 }, StepBudget.new(4096u64))
+    assert vmod.step(mut c2) is .Ok(_)
+    assert arc.apply_intents(c2.intents.view_of(), 2u32, mut fin) is .Ok(_)
+    std.test.assert_eq("tick 2 state", vmod.snapshot_state_json(), "{\"seen\":[[\"start\",1],[\"settings\",2]],\"moves\":1}")
+
+    // Tick 3: clear input + UI apply event
+    ctrl.begin_tick()
+    assert ctrl.apply_full("{\"moveX\":0,\"fire\":0,\"uiEvents\":[{\"kind\":\"apply\"}]}") is .Ok(_)
+    let v3 = arc.make_world_view(3u32, 0u8, 42u32, .Some(ctrl.clone_controls()))
+    let c3 = HookCtx.new(move v3, "", "", ActorRef { world_id: "main", id: "world", generation: 0u32 }, StepBudget.new(4096u64))
+    assert vmod.step(mut c3) is .Ok(_)
+    assert arc.apply_intents(c3.intents.view_of(), 3u32, mut fin) is .Ok(_)
+    std.test.assert_eq(
+        "tick 3 state",
+        vmod.snapshot_state_json(),
+        "{\"seen\":[[\"start\",1],[\"settings\",2],[\"apply\",3]],\"moves\":1}",
+    )
+    std.test.assert_eq(
+        "tick 3 ui",
+        arc.ui_json,
+        "{\"seen\":[[\"start\",1],[\"settings\",2],[\"apply\",3]],\"moves\":1,\"seed\":42}",
+    )
+}
+
+test "venom_script: film_audio.py VOYAGE and CROSSING exact scripts" {
+    // 1. VOYAGE: reads actors.hero.translation[0], emits camera.cut and spatial motor/craft + move
+    let voyage_game = r##"{
+        "schema":1,"id":"voyage","name":"Voyage","scene":"main","seed":1,"tickLimit":600,"rules":"game",
+        "environment":{},"terrain":{"form":"flat"},
+        "play":{"state":{},"controls":{"move":false,"look":false},"physics":{"gravity":[0,0,0]}}
+    }"##
+    let voyage_scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,2,6]},"Camera":{"target":[0,1,0],"fov":50}}},
+            {"id":"hero","name":"Hero","components":{"Transform":{"translation":[0,4,0]},"Driver":{},"Body":{"kind":"dynamic","velocity":[60,0,0],"linearDamping":0,"shape":{"type":"sphere","radius":0.4}}}}
+        ]
+    }"##
+    let voyage_script = r#"@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    // The origin of the frame follows the hero. The view cuts to the far side of the sound and back.
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0i64) catch { _ => 0i64 }
+    let actors_c = ci.field("actors") catch { _ => std.json.Cursor.new("{}") }
+    let hero_c = actors_c.field("hero") catch { _ => std.json.Cursor.new("{}") }
+    let tr_c = hero_c.field("translation") catch { _ => std.json.Cursor.new("[0,0,0]") }
+    let x_c = tr_c.index(0u64) catch { _ => std.json.Cursor.new("0") }
+    let hx = x_c.as_f64() catch { _ => 0.0f64 }
+    let eye_x = hx
+    if tick >= 30i64 && tick < 44i64 {
+        eye_x = hx + 9.0f64
+    }
+    let tgt_x = hx + 3.0f64
+    let ahead = hx + 4.5f64
+    if tick == 2i64 {
+        ahead = hx + 4.0f64
+    }
+    let is_cut = tick == 30i64 || tick == 44i64
+    let rem = tick % 20i64
+    if tick == 2i64 {
+        return .Ok("{\"camera\":{\"eye\":[${eye_x},2,6],\"target\":[${tgt_x},1,0],\"fov\":50,\"cut\":${is_cut}},\"sounds\":[{\"cue\":\"motor\",\"instance\":\"craft\",\"at\":[${ahead},1,0],\"velocity\":[60,0,0]}]}")
+    }
+    if rem == 0i64 {
+        return .Ok("{\"camera\":{\"eye\":[${eye_x},2,6],\"target\":[${tgt_x},1,0],\"fov\":50,\"cut\":${is_cut}},\"sounds\":[{\"move\":\"craft\",\"at\":[${ahead},1,0],\"velocity\":[60,0,0]}]}")
+    }
+    .Ok("{\"camera\":{\"eye\":[${eye_x},2,6],\"target\":[${tgt_x},1,0],\"fov\":50,\"cut\":${is_cut}}}")
+}
+"#
+    let vp = vm_test_project(voyage_game, voyage_scene, voyage_script)
+    let .Ok(vrun) = Run.start(vp, voyage_script, VenomScriptModule.for_script(voyage_script, "game"), 1u32) else { assert false; return }
+    assert vrun.step_n(2u32) is .Ok(2u32)
+    // At tick 2, hero has moved 1 tick at v=60 -> hx = 1.0, craft started at x = 5.0
+    let .Some(craft_p2) = vrun.state.play.runtime.sound_rt.active_positions.get_view("craft") else { assert false; return }
+    assert std.f32.abs(craft_p2[0u64] - 5.0f32) < 0.05f32
+    assert !vrun.state.play.camera.cut
+
+    // Advance to tick 20 -> move craft updates position
+    assert vrun.step_n(18u32) is .Ok(20u32)
+    let .Some(craft_p20) = vrun.state.play.runtime.sound_rt.active_positions.get_view("craft") else { assert false; return }
+    assert craft_p20[0u64] > 20.0f32
+
+    // Advance to tick 30 -> cut == true and eye_x == hx + 9.0
+    assert vrun.step_n(10u32) is .Ok(30u32)
+    assert vrun.state.play.camera.cut
+    assert std.f32.abs(vrun.state.play.camera.eye[0u64] - (29.0f32 + 9.0f32)) < 0.1f32
+
+    // Advance to tick 44 -> cut == true and eye_x back to hx
+    assert vrun.step_n(14u32) is .Ok(44u32)
+    assert vrun.state.play.camera.cut
+    assert std.f32.abs(vrun.state.play.camera.eye[0u64] - 43.0f32) < 0.1f32
+
+    // 2. CROSSING: emits `level.to` with object `carry: {"entities": ["hero"]}` and claps at ticks 4 & 34
+    let crossing_script = r#"@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0i64) catch { _ => 0i64 }
+    if tick == 4i64 || tick == 34i64 {
+        return .Ok("{\"camera\":{\"eye\":[0,2,6],\"target\":[0,1,0],\"fov\":50},\"sounds\":[{\"cue\":\"clap\"}]}")
+    }
+    if tick == 20i64 {
+        return .Ok("{\"camera\":{\"eye\":[0,2,6],\"target\":[0,1,0],\"fov\":50},\"level\":{\"to\":\"c4_0_0\",\"carry\":{\"entities\":[\"hero\"]}}}")
+    }
+    .Ok("{\"camera\":{\"eye\":[0,2,6],\"target\":[0,1,0],\"fov\":50}}")
+}
+"#
+    let cp = vm_test_project(voyage_game, voyage_scene, crossing_script)
+    let .Ok(crun) = Run.start(cp, crossing_script, VenomScriptModule.for_script(crossing_script, "game"), 1u32) else { assert false; return }
+    assert crun.step_n(20u32) is .Ok(20u32)
+    let .Some(lv) = crun.state.play.runtime.levels else { assert false; return }
+    let .Some(req) = lv.loader.pending else { assert false; return }
+    std.test.assert_eq("crossing target cell", req.target_level, "c4_0_0")
+    assert lv.pending_carry.len() == 1u64 && lv.pending_carry[0u64] == "hero"
+
+    assert crun.step_n(14u32) is .Ok(34u32)
+    let claps = 0u64
+    for i in 0u64..crun.events.len() {
+        if crun.events[i].kind == "audio" && crun.events[i].detail.contains("\"clap\"") { claps += 1u64 }
+    }
+    std.test.assert_eq("crossing two claps", claps, 2u64)
+}
+
+test "venom_script: levels_stream.py exact script (level.stream, actors.hero.translation & navigation)" {
+    let game = r##"{
+        "schema":1,"id":"levels-stream","name":"Levels Stream","scene":"main","seed":1,"tickLimit":600,"rules":"game",
+        "environment":{},"terrain":{"form":"flat"},"play":{"state":{},"physics":{"gravity":[0,0,0]}}
+    }"##
+    let scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"camera","name":"Camera","components":{"Transform":{"translation":[-9,7,11]},"Camera":{"target":[0,1,0],"fov":55}}},
+            {"id":"hero","name":"Hero","components":{"Transform":{"translation":[10,0.9,-4]},"Driver":{}}}
+        ]
+    }"##
+    let script = r#"@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let actors_c = ci.field("actors") catch { _ => std.json.Cursor.new("{}") }
+    let hero_c = actors_c.field("hero") catch { _ => std.json.Cursor.new("{}") }
+    let tr_c = hero_c.field("translation") catch { _ => std.json.Cursor.new("[0,0,0]") }
+    let c0 = tr_c.index(0u64) catch { _ => std.json.Cursor.new("0") }
+    let c1 = tr_c.index(1u64) catch { _ => std.json.Cursor.new("0") }
+    let c2 = tr_c.index(2u64) catch { _ => std.json.Cursor.new("0") }
+    let px = c0.as_f64() catch { _ => 0.0f64 }
+    let py = c1.as_f64() catch { _ => 0.0f64 }
+    let pz = c2.as_f64() catch { _ => 0.0f64 }
+    let nav_c = hero_c.field("navigation") catch { _ => std.json.Cursor.new("{}") }
+    let nav_status = nav_c.str_or("status", "none") catch { _ => "none" }
+    let long_c = nav_c.field("longRange") catch { _ => std.json.Cursor.new("{}") }
+    let long_status = long_c.str_or("status", "none") catch { _ => "none" }
+    let lvl_c = ci.field("level") catch { _ => std.json.Cursor.new("{}") }
+    let stream_c = lvl_c.field("stream") catch { _ => std.json.Cursor.new("{}") }
+    let cell = stream_c.str_or("focus", "") catch { _ => "" }
+    let live_n = 0i64
+    let live_it = stream_c.field("live") catch { _ => std.json.Cursor.new("[]") }
+    while (live_it.next_elem() catch { _ => .None }) is .Some(_el) {
+        live_n += 1i64
+    }
+    let pending_n = 0i64
+    let pend_it = stream_c.field("pending") catch { _ => std.json.Cursor.new("[]") }
+    while (pend_it.next_elem() catch { _ => .None }) is .Some(_el) {
+        pending_n += 1i64
+    }
+    let rebases = stream_c.i64_or("rebases", 0i64) catch { _ => 0i64 }
+    let changes = stream_c.i64_or("changes", 0i64) catch { _ => 0i64 }
+    let orig_c = stream_c.field("origin") catch { _ => std.json.Cursor.new("[0,0,0]") }
+    let orig_json = std.text.from_utf8_lossy(orig_c.raw() catch { _ => "[0,0,0]" })
+    let ex = px - 9.0f64
+    let ey = py + 6.5f64
+    let ez = pz + 11.0f64
+    let ty = py + 1.0f64
+    let st = "{\"cell\":\"${cell}\",\"live\":${live_n},\"pending\":${pending_n},\"rebases\":${rebases},\"changes\":${changes},\"origin\":${orig_json},\"status\":\"${nav_status}\",\"long\":\"${long_status}\"}"
+    .Ok("{\"camera\":{\"eye\":[${ex},${ey},${ez}],\"target\":[${px},${ty},${pz}],\"fov\":55},\"actors\":{\"hero\":{\"navigate\":{\"to\":[4,0,-3],\"cell\":[24,0,9],\"speed\":14,\"acceptance\":0.4}}},\"state\":${st},\"ui\":${st}}")
+}
+"#
+    let original = vm_test_project(game, scene, script)
+    let .Ok(invalid) = Run.start(original, script, VenomScriptModule.for_script(script, "game"), 1u32) else { assert false; return }
+    let before = invalid.digest()
+    let .Err(why) = invalid.step() else { assert false; return }
+    assert why.contains("navigate needs play.navigation")
+    assert invalid.state.tick == 0u32 && invalid.digest() == before
+
+    let mesh_game = game.replace(r#""play":{"state":{}"#, r#""play":{"navigation":{"bounds":[-16,-16,16,16],"cell":1,"expansionsPerTick":4096},"state":{}"#)
+    let actors = scene.replace(r#""Driver":{}"#, r#""Driver":{},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}}"#)
+    let p = vm_test_project(mesh_game, actors, script)
+    let .Ok(run) = Run.start(p, script, VenomScriptModule.for_script(script, "game"), 1u32) else { assert false; return }
+
+    // Attach a live streamed LevelRuntime to exercise `LevelRuntime.state_json` -> `level.stream`
+    let grid = CellGrid.new(32u32)
+    assert grid.add_origin("start", CellCoord.new(0i32, 0i32, 0i32)) is .Ok(_)
+    let config = StreamConfig.default()
+    config.extent = .Some(StreamExtent { min: CellCoord.zero(), max: CellCoord.new(24i32, 0i32, 9i32) })
+    grid.stream = .Some(move config)
+    let st = StreamLive.new(CellCoord.new(0i32, 0i32, 0i32))
+    st.cells.push(LevelResident { cell: CellCoord.new(1i32, 0i32, 0i32), since: 0u32 })
+    st.pending.push(LevelWaiting { cell: CellCoord.new(2i32, 0i32, 0i32), reason: "near" })
+    st.rebases = 2u32
+    st.changes = 5u32
+    st.parked.push(ParkedActor {
+        id: "cart1",
+        at: CellAddress { cell: CellCoord.new(1i32, 0i32, 0i32), local: [1.0f32, 0.0f32, 2.0f32] },
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        since: 1u32,
+    })
+    let lv = LevelRuntime {
+        active_level: "start",
+        entered_tick: 0u32,
+        loader: LevelLoaderMachine.new("start"),
+        pending_carry: Vec.new<str>(),
+        grid: .Some(move grid),
+        stream: .Some(move st),
+        frame_shift: [0.0f64, 0.0f64, 0.0f64],
+        transitions: 0u32,
+    }
+    let lv_json = lv.state_json()
+    let lv_parsed = std.json.Value.parse(lv_json) catch { _ => { assert false; return } }
+    let .Some(stream_v) = lv_parsed.get_view("stream") else { assert false; return }
+    assert stream_v.get_view("focus") is .Some(.Str { value: "start" })
+    assert stream_v.get_view("parked") is .Some(.List { items }) && items.len() == 1u64
+    run.state.play.runtime.levels = .Some(move lv)
+
+    // Tick 1: before the first navigation tick, status & long are "none"; camera follows hero; navigate goal stored
+    assert run.step() is .Ok(_)
+    let s1 = std.json.Value.parse(run.module.snapshot_state_json()) catch { _ => { assert false; return } }
+    assert s1.get_view("cell") is .Some(.Str { value: "start" })
+    assert s1.get_view("live") is .Some(v) && v.as_i64() == .Some(2i64)
+    assert s1.get_view("pending") is .Some(v) && v.as_i64() == .Some(1i64)
+    assert s1.get_view("rebases") is .Some(v) && v.as_i64() == .Some(2i64)
+    assert s1.get_view("changes") is .Some(v) && v.as_i64() == .Some(5i64)
+    assert s1.get_view("status") is .Some(.Str { value: "none" })
+    assert s1.get_view("long") is .Some(.Str { value: "none" })
+    assert std.f32.abs(run.state.play.camera.eye[0u64] - 1.0f32) < 1e-4f32
+    assert std.f32.abs(run.state.play.camera.eye[1u64] - 7.4f32) < 1e-4f32
+    assert std.f32.abs(run.state.play.camera.eye[2u64] - 7.0f32) < 1e-4f32
+
+    // Tick 2: the prior intent has a real route and selected the seam of the last live tile.
+    assert run.step() is .Ok(_)
+    let s2 = std.json.Value.parse(run.module.snapshot_state_json()) catch { _ => { assert false; return } }
+    assert s2.get_view("status") is .Some(.Str { value: "moving" })
+    assert s2.get_view("long") is .Some(.Str { value: "seam" })
+    assert run.state.play.physics.pose("hero") is .Some(pose) && pose.translation[0u64] > 10.0f32
+
+    // Enter the destination cell and place the hero on its requested floor.
+    if run.state.play.runtime.levels is .Some(lv0) {
+        let lv_next = lv0.clone_level()
+        let st_next = StreamLive.new(CellCoord.new(24i32, 0i32, 9i32))
+        st_next.rebases = 12u32
+        st_next.changes = 30u32
+        lv_next.frame_shift = [768.0f64, 0.0f64, 288.0f64]
+        lv_next.stream = .Some(move st_next)
+        run.state.play.runtime.levels = .Some(move lv_next)
+    }
+    assert run.state.play.physics.apply("hero", .Teleport { translation: [4.0f32, 0.9f32, -3.0f32], rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32] }) is .Ok(_)
+    if run.state.play.poses.ref_of("hero") is .Some(who) {
+        let _ = run.state.play.poses.edit(who, |mut pose: ActorPose| -> () {
+            pose.at.translation = [4.0f32, 0.9f32, -3.0f32]
+        })
+    }
+    if run.state.play.actor_index("hero") is .Some(hi) {
+        run.state.play.sdk.actors[hi].translation = [4.0f32, 0.9f32, -3.0f32]
+    }
+    assert run.step() is .Ok(_)
+    // Movement commits after the script. A route may first visit the
+    // center of the last tile, then steer back to the requested point.
+    for _ in 0u32..12u32 {
+        assert run.step() is .Ok(_)
+        let state = std.json.Value.parse(run.module.snapshot_state_json()) catch { _ => { assert false; return } }
+        if state.get_view("status") is .Some(.Str { value: "arrived" }) { break }
+    }
+    let s3 = std.json.Value.parse(run.module.snapshot_state_json()) catch { _ => { assert false; return } }
+    assert s3.get_view("cell") is .Some(.Str { value: "c24_0_9" })
+    assert s3.get_view("status") is .Some(.Str { value: "arrived" })
+    assert s3.get_view("long") is .Some(.Str { value: "local" })
+}
+
+test "venom_script: npc_ai.py exact script (results.bestCover, npc.agents.watcher, npc.spots.slot_left)" {
+    let game = r##"{
+        "schema":1,"id":"npc-ai","name":"NPC AI","scene":"main","seed":1,"tickLimit":600,"rules":"game",
+        "environment":{},"terrain":{"form":"flat"},"play":{"sdk":{"version":1},"state":{},"physics":{"gravity":[0,0,0]}}
+    }"##
+    let scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,5,10]},"Camera":{"target":[0,1,0],"fov":45}}},
+            {"id":"watcher","name":"Watcher","components":{"Transform":{"translation":[-2,0.9,0]},"Driver":{}}},
+            {"id":"leader","name":"Leader","components":{"Transform":{"translation":[0,0.9,1]},"Driver":{}}},
+            {"id":"slot_left","name":"Slot","components":{"Transform":{"translation":[0.5,0,2]}}},
+            {"id":"enemy","name":"Enemy","components":{"Transform":{"translation":[0,0.9,-4]},"Driver":{}}}
+        ]
+    }"##
+    let game_script = r#"@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0i64) catch { _ => 0i64 }
+    let npc_in = ci.field("npc") catch { _ => std.json.Cursor.new("{}") }
+    let agents_c = npc_in.field("agents") catch { _ => std.json.Cursor.new("{}") }
+    let watcher_c = agents_c.field("watcher") catch { _ => std.json.Cursor.new("{}") }
+    let policy_c = watcher_c.field("policy") catch { _ => std.json.Cursor.new("{}") }
+    let mode = policy_c.str_or("mode", "") catch { _ => "" }
+    let reason_c = policy_c.field("reason") catch { _ => std.json.Cursor.new("null") }
+    let reason_json = std.text.from_utf8_lossy(reason_c.raw() catch { _ => "null" })
+    let spots_c = npc_in.field("spots") catch { _ => std.json.Cursor.new("{}") }
+    let slot_c = spots_c.field("slot_left") catch { _ => std.json.Cursor.new("{}") }
+    let slot_pos_c = slot_c.field("position") catch { _ => std.json.Cursor.new("[0,0,0]") }
+    let slot_pos_json = std.text.from_utf8_lossy(slot_pos_c.raw() catch { _ => "[0,0,0]" })
+    let claimed_buf = std.bytes.Bytes.with_capacity(128u64)
+    claimed_buf.push_str("[")
+    let first_cl = true
+    let claims_it = watcher_c.field("claims") catch { _ => std.json.Cursor.new("[]") }
+    while (claims_it.next_elem() catch { _ => .None }) is .Some(cl) {
+        let sp = cl.str_or("spot", "") catch { _ => "" }
+        if !first_cl {
+            claimed_buf.push_str(",")
+        }
+        claimed_buf.push_str("\"${sp}\"")
+        first_cl = false
+    }
+    claimed_buf.push_str("]")
+    let claimed_json = claimed_buf.into_str_lossy()
+    let res_c = ci.field("results") catch { _ => std.json.Cursor.new("{}") }
+    let best_c = res_c.field("bestCover") catch { _ => std.json.Cursor.new("{}") }
+    let cands_c = best_c.field("candidates") catch { _ => std.json.Cursor.new("[]") }
+    let cand0_c = cands_c.index(0u64) catch { _ => std.json.Cursor.new("{}") }
+    let cand_id = cand0_c.str_or("id", "") catch { _ => "" }
+    let prev_pick = cs.str_or("coverPick", "") catch { _ => "" }
+    let cover_pick_json = "null"
+    if !cand_id.is_empty() {
+        cover_pick_json = "\"${cand_id}\""
+    } else if !prev_pick.is_empty() {
+        cover_pick_json = "\"${prev_pick}\""
+    }
+    let actors_json = "{}"
+    let npc_out_json = "{}"
+    let req_json = "null"
+    if tick == 1i64 {
+        req_json = "{\"bestCover\":{\"type\":\"spots\",\"actor\":\"watcher\",\"from\":{\"kind\":\"spots\",\"tags\":[\"cover\"],\"unclaimed\":true},\"criteria\":[{\"kind\":\"reachable\",\"filter\":true},{\"kind\":\"coverFrom\",\"from\":\"enemy\",\"filter\":true,\"weight\":2.0},{\"kind\":\"exposure\",\"max\":4.0,\"weight\":1.5}]}}"
+        actors_json = "{\"leader\":{\"translation\":[2,0.9,1]}}"
+        npc_out_json = "{\"claims\":[{\"agent\":\"watcher\",\"spot\":\"slot_left\"}]}"
+    }
+    if tick == 2i64 && !cand_id.is_empty() {
+        npc_out_json = "{\"releases\":[{\"agent\":\"watcher\",\"spot\":\"slot_left\"}],\"claims\":[{\"agent\":\"watcher\",\"spot\":\"${cand_id}\"}]}"
+        actors_json = "{\"enemy\":{\"visible\":false}}"
+    }
+    .Ok("{\"actors\":${actors_json},\"npc\":${npc_out_json},\"requests\":${req_json},\"state\":{\"mode\":\"${mode}\",\"reason\":${reason_json},\"coverPick\":${cover_pick_json},\"claimed\":${claimed_json},\"slotPos\":${slot_pos_json}}}")
+}
+"#
+    let p = vm_test_project(game, scene, game_script)
+    let .Ok(run) = Run.start(p, game_script, VenomScriptModule.for_script(game_script, "game"), 1u32) else { assert false; return }
+
+    // Seed live NPC view data (spot definition without position -> Arcade injects pose; watcher policy & claims)
+    let _ = run.state.play.runtime.spots.insert("slot_left", "{\"tags\":[\"formation\"]}")
+    run.state.play.runtime.npc_world_json = "{\"agents\":{\"watcher\":{\"policy\":{\"mode\":\"chase\",\"reason\":\"enemy_sighted\"},\"claims\":[{\"spot\":\"slot_left\"}]}}}"
+
+    // Tick 1: submits `bestCover` request, moves `leader`, claims `slot_left`, reads watcher mode/reason/claims/slotPos
+    assert run.step() is .Ok(_)
+    let s1 = std.json.Value.parse(run.module.snapshot_state_json()) catch { _ => { assert false; return } }
+    assert s1.get_view("mode") is .Some(.Str { value: "chase" })
+    assert s1.get_view("reason") is .Some(.Str { value: "enemy_sighted" })
+    assert s1.get_view("coverPick") is .Some(.Null)
+    let .Some(.List { items: cl1 }) = s1.get_view("claimed") else { assert false; return }
+    assert cl1.len() == 1u64 && cl1[0u64] is .Str { value: "slot_left" }
+    let .Some(.List { items: sp1 }) = s1.get_view("slotPos") else { assert false; return }
+    assert sp1.len() == 3u64 && std.f64.abs((sp1[0u64].as_f64() ?? 0.0f64) - 0.5f64) < 1e-4f64
+    assert std.f64.abs((sp1[2u64].as_f64() ?? 0.0f64) - 2.0f64) < 1e-4f64
+    assert run.state.play.runtime.queries_json.contains("\"bestCover\"")
+    let .Some(ldr) = run.state.play.poses.get_view("leader") else { assert false; return }
+    assert std.f32.abs(ldr.at.translation[0u64] - 2.0f32) < 1e-4f32
+
+    // Tick 2: deliver `bestCover` query result -> claims `cover_dark`, hides `enemy`
+    run.state.play.hits_json = "{\"bestCover\":{\"candidates\":[{\"id\":\"cover_dark\",\"score\":3.5}]}}"
+    assert run.step() is .Ok(_)
+    let s2 = std.json.Value.parse(run.module.snapshot_state_json()) catch { _ => { assert false; return } }
+    assert s2.get_view("coverPick") is .Some(.Str { value: "cover_dark" })
+    assert run.state.play.runtime.npc_world_json.contains("\"cover_dark\"")
+    assert run.state.play.runtime.npc_world_json.contains("\"releases\"")
+    let .Some(enm) = run.state.play.poses.get_view("enemy") else { assert false; return }
+    assert !enm.visible
+
+    // Tick 3: clear hits_json -> preserves `prev_pick` ("cover_dark") and empty `npc:{}` does not wipe prior npc_world_json
+    run.state.play.hits_json = "{}"
+    assert run.step() is .Ok(_)
+    let s3 = std.json.Value.parse(run.module.snapshot_state_json()) catch { _ => { assert false; return } }
+    assert s3.get_view("coverPick") is .Some(.Str { value: "cover_dark" })
+    assert run.state.play.runtime.npc_world_json.contains("\"cover_dark\"")
+}
+
+test "venom_script: ident ending in e arithmetic, sci notation, f32/f64 math, and Cursor leaf methods" {
+    let script = r#"@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let score = 10i64
+    let time = 2.5f64
+    let x1e = 7i64
+    let diff = score - 3i64
+    let sum = time + 1.5f64
+    let xdiff = x1e - 2i64
+    let sci = 1e-3 + 2.5E+1
+    let a64 = std.f64.abs(-3.25f64)
+    let s32 = std.f32.sin(0.0f32)
+    let c32 = std.f32.cos(0.0f32)
+    let a32 = std.f32.abs(-4.5f32)
+    let doc = std.json.Cursor.new("{\"arr\":[42,-7,true,\"hi\",3.5]}")
+    let arr = doc.field("arr") catch { _ => std.json.Cursor.new("[]") }
+    let e0 = arr.index(0u64) catch { _ => std.json.Cursor.new("0") }
+    let e1 = arr.index(1u64) catch { _ => std.json.Cursor.new("0") }
+    let e2 = arr.index(2u64) catch { _ => std.json.Cursor.new("false") }
+    let e3 = arr.index(3u64) catch { _ => std.json.Cursor.new("\"\"") }
+    let e4 = arr.index(4u64) catch { _ => std.json.Cursor.new("0") }
+    let u0 = e0.as_u64() catch { _ => 99u64 }
+    let i1 = e1.as_i64() catch { _ => 99i64 }
+    let u1_fb = e1.as_u64() catch { _ => 77u64 }
+    let b2 = e2.as_bool() catch { _ => false }
+    let st3 = e3.as_str() catch { _ => "bad" }
+    let f4 = e4.as_f64() catch { _ => 0.0f64 }
+    let miss_fb = (arr.index(99u64) catch { _ => std.json.Cursor.new("123") }).as_i64() catch { _ => 0i64 }
+    .Ok("{\"state\":{\"diff\":${diff},\"sum\":${sum},\"xdiff\":${xdiff},\"sci\":${sci},\"a64\":${a64},\"s32\":${s32},\"c32\":${c32},\"a32\":${a32},\"u0\":${u0},\"i1\":${i1},\"u1_fb\":${u1_fb},\"b2\":${b2},\"st3\":\"${st3}\",\"f4\":${f4},\"miss_fb\":${miss_fb}}}")
+}
+"#
+    let game = r##"{"schema":1,"id":"math-cur","name":"Math","scene":"main","seed":1,"tickLimit":10,"rules":"game","environment":{},"terrain":{"form":"flat"},"play":{"state":{}}}"##
+    let scene = r##"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,2,6]},"Camera":{"target":[0,1,0],"fov":45}}}]}"##
+    let p = vm_test_project(game, scene, script)
+    let .Ok(run) = Run.start(p, script, VenomScriptModule.for_script(script, "game"), 1u32) else { assert false; return }
+    assert run.step() is .Ok(_)
+    let st = std.json.Value.parse(run.module.snapshot_state_json()) catch { _ => { assert false; return } }
+    assert st.get_view("diff") is .Some(v) && v.as_i64() == .Some(7i64)
+    assert st.get_view("sum") is .Some(v) && std.f64.abs((v.as_f64() ?? 0.0f64) - 4.0f64) < 1e-6f64
+    assert st.get_view("xdiff") is .Some(v) && v.as_i64() == .Some(5i64)
+    assert st.get_view("sci") is .Some(v) && std.f64.abs((v.as_f64() ?? 0.0f64) - 25.001f64) < 1e-6f64
+    assert st.get_view("a64") is .Some(v) && std.f64.abs((v.as_f64() ?? 0.0f64) - 3.25f64) < 1e-6f64
+    assert st.get_view("s32") is .Some(v) && std.f64.abs(v.as_f64() ?? 1.0f64) < 1e-6f64
+    assert st.get_view("c32") is .Some(v) && std.f64.abs((v.as_f64() ?? 0.0f64) - 1.0f64) < 1e-6f64
+    assert st.get_view("a32") is .Some(v) && std.f64.abs((v.as_f64() ?? 0.0f64) - 4.5f64) < 1e-6f64
+    assert st.get_view("u0") is .Some(v) && v.as_i64() == .Some(42i64)
+    assert st.get_view("i1") is .Some(v) && v.as_i64() == .Some(-7i64)
+    assert st.get_view("u1_fb") is .Some(v) && v.as_i64() == .Some(77i64)
+    assert st.get_view("b2") is .Some(.Bool { value: true })
+    assert st.get_view("st3") is .Some(.Str { value: "hi" })
+    assert st.get_view("f4") is .Some(v) && std.f64.abs((v.as_f64() ?? 0.0f64) - 3.5f64) < 1e-6f64
+    assert st.get_view("miss_fb") is .Some(v) && v.as_i64() == .Some(123i64)
+}
+
+test "venom_script: echo.game.venom full SDK switches route and s.links >= 16u64 threshold patch" {
+    let echo_game_json = r##"{
+        "schema":1,"id":"echo-sdk","name":"Echo","scene":"main","seed":1,"tickLimit":3600,"rules":"game",
+        "terrain":{"form":"void","water":"dry"},"environment":{"waterY":-10},
+        "play":{
+            "physics":{"gravity":[0,0,0]},
+            "state":{"left":{},"right":{}},
+            "sdk":{
+                "version":1,
+                "components":{"Plate":{"type":"object","properties":{"player":{"type":"boolean","default":false},"copy":{"type":"boolean","default":false}}},"Memory":{"type":"object","properties":{"path":{"type":"array","maxItems":120,"items":{"type":"vec3"},"default":[]}}}},
+                "events":{"weight":{"type":"object","properties":{"player":{"type":"boolean","default":false},"copy":{"type":"boolean","default":false}}},"retrace":{"type":"array","maxItems":120,"items":{"type":"vec3"},"default":[]},"expired":{"type":"null"}},
+                "stateSchema":{"type":"object","properties":{"path":{"type":"array","maxItems":120,"items":{"type":"vec3"},"default":[]},"recording":{"type":"boolean","default":false},"previous":{"type":"ref","nullable":true},"stale":{"type":"boolean","default":false},"links":{"type":"integer","minimum":0,"default":0},"releases":{"type":"integer","minimum":0,"default":0},"x":{"type":"number","minimum":-5,"maximum":5,"default":-3},"left":{"type":"object","properties":{"player":{"type":"boolean","default":false},"copy":{"type":"boolean","default":false}}},"right":{"type":"object","properties":{"player":{"type":"boolean","default":false},"copy":{"type":"boolean","default":false}}},"open":{"type":"boolean","default":false},"ranOut":{"type":"boolean","default":false}}},
+                "behaviors":{
+                    "pads":{"script":"plate","batch":true,"read":["Plate"],"write":["Plate","Visual"],"publish":["weight"],"hooks":["onTrigger","onBatch"],"state":{"type":"object","properties":{"player":{"type":"boolean","default":false},"copy":{"type":"boolean","default":false},"dirty":{"type":"boolean","default":false}}}},
+                    "rewind":{"script":"rewind","read":["Memory"],"write":["Transform","Animation","Visual"],"subscribe":["retrace"],"publish":["expired"],"hooks":["onSpawn","onMessage","onTimer","onTick","onDestroy"],"params":{"type":"object","properties":{"hold":{"type":"integer","minimum":16,"maximum":90,"default":48}}},"state":{"type":"object","properties":{"positions":{"type":"array","maxItems":120,"items":{"type":"vec3"},"default":[]},"started":{"type":"boolean","default":false},"done":{"type":"boolean","default":false}}}}
+                }
+            }
+        }
+    }"##
+    let echo_scene_json = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,8.4,8.7]},"Camera":{"target":[0,0,-0.8],"fov":41}}},
+            {"id":"gate","name":"Gate","components":{"Transform":{"translation":[0,1.1,-2.41]},"Driver":{}}},
+            {"id":"player","name":"Player","components":{"Transform":{"translation":[-3,0.39,0]},"Driver":{},"Body":{"kind":"kinematic","terrain":false,"shape":{"type":"sphere","radius":0.27},"layer":2,"mask":4}}},
+            {"id":"left","name":"Left","components":{"Transform":{"translation":[-3,0.06,0]},"Driver":{"components":{"Plate":{}},"bindings":{"switch":{"module":"pads"}}},"Body":{"kind":"static","sensor":true,"layer":4,"mask":2,"terrain":false,"shape":{"type":"box","halfExtents":[0.41,0.52,0.47]}}}},
+            {"id":"right","name":"Right","components":{"Transform":{"translation":[3,0.06,0]},"Driver":{"components":{"Plate":{}},"bindings":{"switch":{"module":"pads"}}},"Body":{"kind":"static","sensor":true,"layer":4,"mask":2,"terrain":false,"shape":{"type":"box","halfExtents":[0.41,0.52,0.47]}}}},
+            {"id":"afterimage_0","name":"Afterimage","components":{"Transform":{"translation":[-3,0.39,0]},"Driver":{"pool":"afterimage","components":{"Memory":{}},"bindings":{"walk":{"module":"rewind","params":{"hold":48}}}},"Body":{"kind":"kinematic","terrain":false,"shape":{"type":"sphere","radius":0.27},"layer":2,"mask":4}}}
+        ]
+    }"##
+    let (echo_v1, plate, rewind_ok) = provide { std.sys.SystemFs } {
+        let main = std.sys.Fs.read_text("tests/fixtures/echo.game.venom") catch { _ => "" }
+        let pads = std.sys.Fs.read_text("tests/fixtures/echo.modules/plate.venom") catch { _ => "" }
+        let rewind = std.sys.Fs.read_text("tests/fixtures/echo.modules/rewind.venom") catch { _ => "" }
+        (move main, move pads, move rewind)
+    }
+    assert !echo_v1.is_empty() && !plate.is_empty() && !rewind_ok.is_empty()
+    let echo_v2 = echo_v1.replace("s.links >= 7u64", "s.links >= 16u64")
+
+    // 1. Original `s.links >= 7u64` completes `switches` route with spawn, cancel, retrace, open=true
+    let p1 = vm_test_project(echo_game_json, echo_scene_json, echo_v1)
+    let _ = p1.scripts.insert("plate", plate.clone())
+    let _ = p1.scripts.insert("rewind", rewind_ok.clone())
+    let .Ok(r1) = Run.start(p1, echo_v1, VenomScriptModule.for_script(echo_v1, "game"), 1u32) else { assert false; return }
+    assert r1.input(Command.input("m1", 1u32, 0u8, "{\"moveX\":1,\"record\":1}")) is .Ok(_)
+    assert r1.input(Command.input("m61", 61u32, 0u8, "{}")) is .Ok(_)
+    if r1.step_n(190u32) is .Err(e) { std.test.assert_eq("step failed tick ${r1.state.tick}", e, "") }
+    let end1 = r1.state.tick
+    if !(r1.state.result is .Some(MatchEnd { winner: .Some(0u8), .. })) { std.test.assert_eq("Echo did not win ${r1.module.snapshot_state_json()}", end1, 0u32); assert false }
+    assert end1 < 160u32
+    assert r1.module.snapshot_state_json().contains("\"open\":true")
+    let saw_spawn = false
+    let saw_cancel = false
+    let saw_retrace = false
+    for i in 0u64..r1.events.len() {
+        if r1.events[i].kind == "entity.spawn" { saw_spawn = true }
+        if r1.events[i].kind == "timer.cancelled" { saw_cancel = true }
+        if r1.events[i].kind == "message.sent" && r1.events[i].detail.contains("\"retrace\"") { saw_retrace = true }
+    }
+    assert saw_spawn && saw_cancel && saw_retrace
+
+    // 2. Patched `s.links >= 16u64` takes exactly +9 ticks (`sdk.py:186`)!
+    let p2 = vm_test_project(echo_game_json, echo_scene_json, echo_v2)
+    let _ = p2.scripts.insert("plate", plate.clone())
+    let _ = p2.scripts.insert("rewind", rewind_ok.clone())
+    let .Ok(r2) = Run.start(p2, echo_v2, VenomScriptModule.for_script(echo_v2, "game"), 1u32) else { assert false; return }
+    assert r2.input(Command.input("m1", 1u32, 0u8, "{\"moveX\":1,\"record\":1}")) is .Ok(_)
+    assert r2.input(Command.input("m61", 61u32, 0u8, "{}")) is .Ok(_)
+    if r2.step_n(190u32) is .Err(e) { std.test.assert_eq("step failed tick ${r2.state.tick}", e, "") }
+    std.test.assert_eq("patched links>=16 takes +9 ticks", r2.state.tick, end1 + 9u32)
+    assert r2.module.snapshot_state_json().contains("\"open\":true")
+}
+
+test "venom_script: struct literals, field mutation, inline if/else, clamp_f32, push_byte" {
+    let script = r#"@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+    let s = Pod {
+        x: (cs.f64_or("x", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+        count: cs.u64_or("count", 0u64) catch { _ => 0u64 }
+        active: cs.bool_or("active", false) catch { _ => false }
+    }
+    let dx = (ci.f64_or("move_x", 0.0f64) catch { _ => 0.0f64 }).to_f32()
+    s.x = clamp_f32(s.x + dx * 2.0f32, -1.5f32, 1.5f32)
+    s.count += 1u64
+    s.active = s.count >= 2u64
+    let label = if s.active { "on" }
+        else if s.x > 0.0f32 { "warming" }
+        else { "idle" }
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"state\":{\"x\":${s.x},\"count\":${s.count},\"active\":${s.active},\"label\":\"${label}\"}")
+    out.push_byte(125u8)
+    .Ok(out.into_str_lossy())
+}
+"#
+    let game = r##"{"schema":1,"id":"pod","name":"Pod","scene":"main","seed":1,"tickLimit":20,"rules":"game","environment":{},"terrain":{"form":"flat"},"play":{"state":{}}}"##
+    let scene = r##"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,2,6]},"Camera":{"target":[0,1,0],"fov":45}}}]}"##
+    let p = vm_test_project(game, scene, script)
+    let .Ok(run) = Run.start(p, script, VenomScriptModule.for_script(script, "game"), 1u32) else { assert false; return }
+    assert run.input(Command.input("c1", 1u32, 0u8, "{\"moveX\":1}")) is .Ok(_)
+    assert run.step() is .Ok(_)
+    let s1 = std.json.Value.parse(run.module.snapshot_state_json()) catch { _ => { assert false; return } }
+    assert s1.get_view("x") is .Some(v) && std.f64.abs((v.as_f64() ?? 0.0f64) - 1.5f64) < 1e-5f64
+    assert s1.get_view("count") is .Some(v) && v.as_i64() == .Some(1i64)
+    assert s1.get_view("label") is .Some(.Str { value: "warming" })
+
+    assert run.step() is .Ok(_)
+    let s2 = std.json.Value.parse(run.module.snapshot_state_json()) catch { _ => { assert false; return } }
+    assert s2.get_view("active") is .Some(.Bool { value: true })
+    assert s2.get_view("label") is .Some(.Str { value: "on" })
+}
+
+test "venom_script: read_project_playable accepts game.gpu, Decal, Prop, and object clouds cleanly" {
+    let game = r##"{
+        "schema":1,"id":"gfx-decals","name":"Gfx Decals","scene":"main","seed":1,"tickLimit":600,"rules":"game",
+        "environment":{"sun":[-0.5,0.7,0.5],"clouds":{"cover":0.35,"altitude":1200}},
+        "terrain":{"form":"flat","water":"dry"},
+        "gpu":{
+            "version":1,
+            "budget":{"width":1920,"height":1200,"bytes":40123000,"operationsPerPixel":512},
+            "materials":[{"id":"bands","entities":["sample"],"params":[16,0.1,0.4,1],"source":"return SurfaceOutput(p.base,0.5,0.0,vec3f(0.0));"}],
+            "passes":[{"id":"edges","stage":"compute","inputs":["scene"],"output":"ink","source":"return abs(p.left-p.right);"}]
+        },
+        "play":{"state":{},"controls":{"move":false},"sdk":{"version":1}}
+    }"##
+    let scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,2,6]},"Camera":{"target":[0,1,0],"fov":45}}},
+            {"id":"sample","name":"Sample","components":{"Visual":{"kind":"sphere","size":[2,2,2],"color":"#e85629"}}},
+            {"id":"decal_a","name":"DecalA","components":{"Decal":{"size":[2,1,2],"color":"#10c020","shape":"disc","edge":0.5,"roughness":0.2,"texture":"sign","emissive":"glow","emission":4}}},
+            {"id":"wall_p","name":"WallP","components":{"Prop":{"kind":"wall"}}},
+            {"id":"torch_p","name":"TorchP","components":{"Prop":{"kind":"torch"}}}
+        ]
+    }"##
+    let script = "@deterministic\npub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state) }\n"
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", scene)
+    let _ = texts.scripts.insert("game", script)
+    let r = read_project_playable(texts)
+    std.test.assert_eq("playable issues count", r.issues.len(), 0u64)
+    assert r.project.game.gpu is .Some(sg) && sg.materials.len() == 1u64 && sg.passes.len() == 1u64
+    assert std.f32.abs(r.project.game.environment.clouds - 0.35f32) < 1e-5f32
+    let .Some(di) = r.project.find_entity("decal_a") else { assert false; return }
+    assert r.project.scene.entities[di].has_decal
+    assert r.project.scene.entities[di].plugin_data.contains("world.Decal")
+    let .Some(wi) = r.project.find_entity("wall_p") else { assert false; return }
+    assert r.project.scene.entities[wi].has_prop && !r.project.scene.entities[wi].has_torch
+    let .Some(ti) = r.project.find_entity("torch_p") else { assert false; return }
+    assert r.project.scene.entities[ti].has_prop && r.project.scene.entities[ti].has_torch
+}
+
+test "venom_script: world defaults are visible at tick zero and after returning partial state" {
+    let game = r##"{
+        "schema":1,"id":"defaults","name":"Defaults","scene":"main","seed":1,"tickLimit":60,"rules":"game",
+        "environment":{},"terrain":{"form":"flat"},
+        "play":{"state":{"status":{},"last":{"world":"defaults","id":"retired","generation":3}},
+            "sdk":{"version":1,"stateSchema":{"type":"object","properties":{
+                "status":{"type":"object","properties":{"count":{"type":"integer","default":7}}},
+                "path":{"type":"array","items":{"type":"vec3"},"default":[]},
+                "last":{"type":"ref","nullable":true}
+            }}}}
+    }"##
+    let scene = r##"{"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,3,8]},"Camera":{"target":[0,1,0],"fov":45}}}
+    ]}"##
+    let script = r##"pub fn step(state: str, input: str) -> Result<str, str> {
+        .Ok("{\"state\":{\"status\":{}}}")
+    }"##
+    let p = vm_test_project(game, scene, script)
+    let .Ok(run) = Run.start(p, script, VenomScriptModule.for_script(script, "game"), 1u32) else { assert false; return }
+    let initial = run.module.snapshot_state_json()
+    assert initial.contains("\"count\":7")
+    assert initial.contains("\"path\":[]")
+    assert initial.contains("\"id\":\"retired\"") && initial.contains("\"generation\":3")
+    assert run.step() is .Ok(_)
+    let next = run.module.snapshot_state_json()
+    assert next.contains("\"count\":7")
+    assert next.contains("\"path\":[]")
+    assert !next.contains("retired")
+}

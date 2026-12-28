@@ -4,7 +4,7 @@ namespace pe_player_desktop
 
 /// The texts of a project's folder, and what could not be read.
 priv fn read_folder(root: str) -> world.Reading needs { std.sys.Fs } {
-    world.read_project(world.ProjectTexts {
+    world.read_project_playable(world.ProjectTexts {
         game: text_or("${root}/game.json", "")
         scenes: texts_in("${root}/scenes", ".scene.json")
         scripts: texts_in("${root}/scripts", ".venom")
@@ -42,6 +42,12 @@ fn asset_bytes(root: str, a: world.Asset) -> Result<Vec<u8>, str> needs { std.sy
     if bytes.len() != a.bytes || pe_codec.hex_encode(std.hash.blake3(bytes.view_of())) != a.digest {
         return .Err("'${a.source}' does not hold the bytes that its record names")
     }
+    if pe_plugin.model_exchange_format(a.format) {
+        let .Some(model) = pe_project.cached_model(root, a.digest, a.format, a.settings) else {
+            return .Err("the derived model for '${a.source}' is missing or stale")
+        }
+        return .Ok(move model)
+    }
     .Ok(move bytes)
 }
 
@@ -76,11 +82,16 @@ priv fn read_models(root: str, p: world.Project, mut textures: pe_render.Texture
     out.learn_surfaces(textures)
     let names = pe_codec.SortedMap.new<bool>()
     for i in 0u64..p.scene.entities.len() { if p.scene.entities[i].visual is .Some(v) { models_in(v, mut names) } }
+    add_named_models(mut out, root, p, names, mut textures, mut issues)
+    out
+}
+
+priv fn add_named_models(mut out: pe_render.Library, root: str, p: world.Project, names: pe_codec.SortedMap<bool>, mut textures: pe_render.Textures, mut issues: Vec<world.Issue>) needs { std.sys.Fs } {
     for i in 0u64..names.len() {
         let name = names.key_at(i) ?? ""
         let lacks = |message: str| world.Issue { path: "assets/${name}", message: message.clone() }
         let .Some(a) = p.assets.get_view(name) else { issues.push(lacks("there is no such asset")); continue }
-        if a.format != "model" { issues.push(lacks("a model in the format '${a.format}' has to be imported first, which this version cannot do yet")); continue }
+        if a.format != "model" && !pe_plugin.model_exchange_format(a.format) { issues.push(lacks("the asset '${a.source}' is not a model")); continue }
         let bytes = match move asset_bytes(root, a) {
             .Ok(b) => move b
             .Err(why) => { issues.push(lacks(why)); continue }
@@ -88,7 +99,20 @@ priv fn read_models(root: str, p: world.Project, mut textures: pe_render.Texture
         let all = out.add(name, bytes.view_of(), mut textures) catch { why => { issues.push(lacks("'${a.source}' is no model that this version reads: ${why}")); continue } }
         if !all { issues.push(lacks("its tiles for looks from close by are not drawn yet")) }
     }
-    out
+}
+
+fn read_cell_models(root: str, p: world.Project, cells: [pe_render.TraceCell], mut textures: pe_render.Textures) -> Result<pe_render.Library, str> needs { std.sys.Fs } {
+    let out = pe_render.Library.none()
+    out.learn_surfaces(textures)
+    let names = pe_codec.SortedMap.new<bool>()
+    for cell in cells { for part in cell.parts { models_in(part.visual, mut names) } }
+    let issues = Vec.new<world.Issue>()
+    add_named_models(mut out, root, p, names, mut textures, mut issues)
+    for i in 0u64..names.len() {
+        let .Some(id) = names.key_at(i) else { continue }
+        if !out.models.contains(id) { return .Err("streamed model '${id}' could not be loaded") }
+    }
+    .Ok(move out)
 }
 
 /// The sky that a project has as a picture, from the file of its asset.
@@ -108,12 +132,12 @@ priv fn read_sky(root: str, p: world.Project, mut issues: Vec<world.Issue>) -> a
 
 /// The picture of a project before play begins, with everything that it lacks. Its textures are for
 /// whoever can read files to add, and so are the models in `library`.
-pub fn project_picture(p: world.Project, library: pe_render.Library, width: u32, height: u32) -> (pe_render.Picture, Vec<world.Issue>) {
-    let pe_render.Staged { lens, now, scenery, terrain, models, lamps, tiles, issues } = pe_render.Staged.of(p, library, width, height)
+pub fn project_picture(p: world.Project, library: pe_render.Library, width: u32, height: u32, supplied: bool = false, selected: Option<pe_render.OpeningCamera> = .None, compact: bool = false, materials: Option<world.MaterialLibrary> = .None, sample: Option<view world.Arcade> = .None, alpha: f32 = 1.0f32, seconds: f32 = 0.0f32) -> (pe_render.Picture, Vec<world.Issue>) {
+    let pe_render.Staged { lens, now, scenery, terrain, models, lamps, tiles, issues } = pe_render.Staged.of(p, library, width, height, supplied, selected, compact, materials, sample, alpha, seconds)
     let env = p.game.environment
     let weather = env.weather()
-    let (sky, gain) = sky_light(pe_atmosphere.SkyEnvironment.of(env), weather, lens.eye, 0.0f32)
-    now.exposure = weather.exposure * gain
+    let (sky, _gain) = sky_light(pe_atmosphere.SkyEnvironment.of(env), weather, lens.eye, 0.0f32)
+    now.exposure = weather.exposure
     let air = pe_render.PictureAir.of(env)
     air.clouds = .Some(planet_clouds(pe_atmosphere.ResolvedClouds.resolve(pe_atmosphere.SkyEnvironment.of(env), weather)))
     let picture = pe_render.Picture {
@@ -133,18 +157,64 @@ pub fn project_picture(p: world.Project, library: pe_render.Library, width: u32,
     (move picture, move issues)
 }
 
+/// Only authored props and prototype meshes need the asset-backed cook.
+/// Ordinary terrain and the unsealed camera use the same landscape builder.
+priv fn has_fixed_scenery(p: world.Project) -> bool {
+    if p.game.plugin_configs.contains("ocean") || p.game.terrain_or_default().water != .Dry { return true }
+    for e in p.scene.entities { if e.has_prop { return true } }
+    for i in 0u64..p.assets.len() {
+        if p.assets.val_at_view(i) is .Some(a) && a.format == "prototype" { return true }
+    }
+    p.assets.contains("spruce-tip") && p.assets.contains("pine-spray") && p.assets.contains("beech-bark")
+}
+
+priv fn read_fixed_scenery(root: str, p: world.Project, mut picture: pe_render.Picture, binding: u64) -> Result<(), str> needs { std.sys.Fs } {
+    let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    for e in p.scene.entities {
+        if e.has_prop && art.prop_spec_of_entity(e) is .Some(spec) && spec.asset is .Some(key) && p.assets.get_view(key) is .Some(a) {
+            if !sources.contains(key) { let _ = sources.insert(key.clone(), asset_bytes(root, a)) }
+        }
+    }
+    for i in 0u64..p.assets.len() {
+        let .Some(a) = p.assets.val_at_view(i) else { continue }
+        if a.format != "prototype" { continue }
+        let name = p.assets.keys_view()[i]
+        if !sources.contains(name) { let _ = sources.insert(name.clone(), asset_bytes(root, a)) }
+        let low = "${name}~base"
+        if p.assets.get_view(low) is .Some(detail) { let _ = sources.insert(low.clone(), asset_bytes(root, detail)) }
+    }
+    let fixed = art.fixed_in_water(p, sources, true, pe_stock.DesktopPluginSet.static_water(p), .Some(picture.tier.is_compact())) catch { why => return .Err("scenery cook failed: ${why}") }
+    picture.take_scenery(move fixed, binding)
+}
+
 /// The opening picture of a project for a card, with the memory that it may take and one line for each
 /// thing that is missing in it.
-fn opening_picture(root: str, p: world.Project, card: NativeGpuBackend, width: u32, height: u32) -> (pe_render.Picture, pe_render.PoolLimits, Vec<str>)
+fn opening_picture(root: str, p: world.Project, card: NativeGpuBackend, width: u32, height: u32, selected: Option<pe_render.OpeningCamera> = .None, selected_tier: Option<pe_render.QualityTier> = .None, materials: Option<world.MaterialLibrary> = .None, sample: Option<view world.Arcade> = .None, alpha: f32 = 1.0f32, seconds: f32 = 0.0f32) -> (pe_render.Picture, pe_render.PoolLimits, Vec<str>)
 needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
     let missing = Vec.new<world.Issue>()
     let textures = read_textures(root, p, card.texture_format(), mut missing)
     let library = read_models(root, p, mut textures, mut missing)
-    let (picture, lacks) = project_picture(p, library, width, height)
+    // The preview worker already owns the validated library. Standalone
+    // pictures, bake jobs and other direct callers read the same three folders.
+    if materials is .None {
+        library.materials = world.MaterialLibrary.from_texts(
+            texts_in("${root}/material-functions", ".json"),
+            texts_in("${root}/materials", ".json"),
+            texts_in("${root}/material-instances", ".json"),
+            mut missing,
+        )
+    }
+    let fixed = has_fixed_scenery(p)
+    let (choice, limits) = card.level(p)
+    let tier = selected_tier ?? choice.tier
+    let (picture, lacks) = project_picture(p, library, width, height, fixed, selected, tier.is_compact(), materials, sample, alpha, seconds)
+    picture.tier = tier
+    if fixed && read_fixed_scenery(root, p, mut picture, card.largest_binding()) is .Err(why) {
+        picture.recipes.push(.Err(why.clone()))
+        missing.push(world.Issue { path: "scenery", message: why.clone() })
+    }
     picture.textures = move textures
     picture.air.sky = read_sky(root, p, mut missing)
-    let (choice, limits) = card.level(p)
-    picture.tier = choice.tier
     let lines = issue_lines(missing)
     let more = issue_lines(lacks)
     for i in 0u64..more.len() { lines.push(more[i].clone()) }

@@ -1,0 +1,188 @@
+/// Resolve each distinct model and primitive once. The shape cache is keyed by
+/// geometry, nested transforms and section masks. A placement can then move
+/// through hundreds of sampled poses without rebuilding its acceleration tree.
+namespace pe_modeler
+
+struct LintSource {
+    solids: Vec<kernel.Solid> = []
+    count: u64 = 0
+    skin: Option<LintSkin> = .None
+    skinned: bool = false
+    why: str = ""
+}
+
+priv fn lint_skin(set: MeshSet) -> Option<LintSkin> {
+    let edges = Map.new<u32,f64>()
+    for stream in set.maps {
+        let spans = art.parse_material_stream(stream) catch { _ => continue }
+        for item in spans { edges.insert(item.slot, item.edge.to_f64()) }
+    }
+    let (all, bare, pulled) = (0.0f64,0.0f64,0.0f64)
+    let dense = Vec.new<(f64,f64)>()
+    let measure = 0.0
+    for p in set.pieces {
+        let .Some(f) = p.finish else { continue }
+        let .Some(slot) = f.texture else { continue }
+        let .Some(edge) = edges.get_cloned(slot) else { continue }
+        let at = |k: u32| -> DVec2 {
+            if k.to_u64() >= p.uvs.len() { return DVec2.ZERO }
+            let uv = p.uvs[k.to_u64()]
+            DVec2.new(uv[0].to_f64(), uv[1].to_f64())
+        }
+        let none = true
+        for t in p.triangles {
+            if at(t[0]) != DVec2.ZERO || at(t[1]) != DVec2.ZERO || at(t[2]) != DVec2.ZERO { none = false; break }
+        }
+        for t in p.triangles {
+            let pts = [p.positions[t[0].to_u64()], p.positions[t[1].to_u64()], p.positions[t[2].to_u64()]]
+            let uv = [at(t[0]), at(t[1]), at(t[2])]
+            let .Some(g) = kernel.lint.grain(pts, uv, [edge, edge]) else { continue }
+            all += g.area
+            if none { bare += g.area }
+            else if g.span > 1.0 {
+                dense.push((g.texels, g.area))
+                measure += g.area
+                if g.pulled > 8.0 && g.span > 8.0 { pulled += g.area }
+            }
+        }
+    }
+    if all <= 0.0 { return .None }
+    dense.sort_by { a, b => unwrap.f64_total_cmp(a.0, b.0) }
+    let sum = 0.0
+    let texels: Option<f64> = .None
+    for point in dense {
+        sum += point.1
+        if sum >= measure * 0.5 { texels = .Some(point.0); break }
+    }
+    .Some(LintSkin { texels, bare: bare / all, pulled: pulled / all })
+}
+
+priv fn lint_model(mut ctx: pe_plugin.AuthorCtx, id: str) -> LintSource fails { pe_plugin.PluginError } {
+    let model = match try load_vmd1_asset(mut ctx, id) {
+        .Ok((_, file, _)) => mesh_set_from_model_file(file, 0)
+        .Err(.Waiting) => fail pe_plugin.PluginError.Waiting
+        .Err(.Refused { message, .. }) => return LintSource { why: message.clone() }
+        .Err(_) => return LintSource { why: "the model `$id` is missing" }
+    }
+    let source = LintSource { skin: lint_skin(model), count: model.triangle_count() }
+    for piece in model.pieces {
+        if piece.skin is .Some(_) { source.skinned = true }
+        let solid = kernel.Solid.empty()
+        let owner = solid.surface(kernel.Surface.new("skin", .Free))
+        solid.points = piece.positions.clone()
+        for t in piece.triangles { solid.triangle(t, owner) }
+        source.solids.push(move solid)
+    }
+    source
+}
+
+fn lint_primitive(v: world.VisualSpec) -> LintSource {
+    let spec = art.VisualSpec.new(v.kind, v.size)
+    spec.segments = v.segments
+    spec.tube = v.tube
+    spec.bevel = v.bevel
+    spec.uv_meters = v.uv_meters
+    if v.kind == "mesh" {
+        spec.positions = v.mesh.positions.clone()
+        spec.indices = v.mesh.indices.clone()
+        spec.normals = v.mesh.normals.clone()
+        spec.uv = v.mesh.uv.clone()
+    }
+    let made = art.build_primitive(spec) catch { e => return LintSource { why: "$e" } }
+    let solid = kernel.Solid.empty()
+    let owner = solid.surface(kernel.Surface.new("skin", .Free))
+    solid.points = [body_vec(v.pos) for v in made.vertices]
+    for k in 0..made.indices.len()/3 {
+        solid.triangle([made.indices[k*3],made.indices[k*3+1],made.indices[k*3+2]], owner)
+    }
+    LintSource { count: solid.triangles.len(), solids: [move solid] }
+}
+
+priv fn lint_collect(v: world.VisualSpec, mut ids: std.BTreeMap<str,u64>, mut primitives: pe_codec.SortedMap<LintSource>) {
+    if v.asset is .Some(id) { ids.insert(id.clone(), 0) }
+    else if v.kind != "group" {
+        let key = art.scene_mesh_key(v)
+        if !primitives.contains(key) { let _ = primitives.insert(key, lint_primitive(v)) }
+    }
+    for part in v.parts { lint_collect(part, mut ids, mut primitives) }
+}
+
+fn lint_sources(mut ctx: pe_plugin.AuthorCtx, p: world.Project, hidden: bool, most: u64)
+    -> pe_codec.SortedMap<LintSource> fails { pe_plugin.PluginError } {
+    let sources = pe_codec.SortedMap.new<LintSource>()
+    let ids = std.BTreeMap.new<str,u64>()
+    for e in p.scene.entities {
+        if !lint_shown(e, hidden) { continue }
+        if e.visual is .Some(v) { lint_collect(v, mut ids, mut sources) }
+    }
+    let order = Vec.new<(u64,str)>()
+    for (id, _) in move ids.entries_cloned() {
+        let raw = ctx.record("assets/${id}.asset.json")? ?? "{}"
+        let record = place_value(raw)?
+        order.push((u64_arg(record,"bytes",0), id.clone()))
+    }
+    order.sort_by { a, b => unwrap.u64_cmp(a.0,b.0) }
+    let sum = 0u64
+    let fits = true
+    for i in 0..order.len() {
+        if i % 8 == 0 { fits = sum <= most }
+        let id = order[i].1
+        let source = if fits { lint_model(mut ctx,id)? } else {
+            LintSource { why: "the models before it have more than $most triangles, which is all that fits in one look" }
+        }
+        sum += source.count
+        let _ = sources.insert("asset/$id", move source)
+    }
+    sources
+}
+
+fn lint_shown(e: world.Entity, hidden: bool) -> bool {
+    if !hidden && e.driver is .Some(d) && d.hidden { return false }
+    if e.visual is .Some(v) { v.visible && !v.viewmodel && v.opacity > 0.0f32 } else { false }
+}
+
+fn lint_first(v: world.VisualSpec) -> str {
+    if v.asset is .Some(id) { return id.clone() }
+    if v.kind != "group" { return v.kind.clone() }
+    for part in v.parts {
+        let name = lint_first(part)
+        if !name.is_empty() { return name }
+    }
+    ""
+}
+
+fn lint_key(v: world.VisualSpec, sources: pe_codec.SortedMap<LintSource>, mut key: str, mut count: u64) {
+    let mesh = art.scene_mesh_key(v)
+    if sources.get_view(mesh) is .Some(src) { count += src.count }
+    key.push("[")
+    key.push(std.json.encode(mesh))
+    key.push(std.json.encode(v.translation))
+    key.push(std.json.encode(v.rotation))
+    key.push(std.json.encode(v.scale))
+    key.push(std.json.encode(v.size))
+    key.push("/${v.section_mask}/${v.visible}/${v.shadow_only}/")
+    key.push(match v.form { .Some(.Broken) => "broken", .Some(.Whole) => "whole", _ => "both" })
+    for part in v.parts { lint_key(part, sources, mut key, mut count) }
+    key.push("]")
+}
+
+fn lint_add(mut out: kernel.Solid, v: world.VisualSpec, parent: kernel.Affine, sources: pe_codec.SortedMap<LintSource>) -> Option<str> {
+    if !v.visible || v.shadow_only || v.form is .Some(.Broken) { return .None }
+    let local = parent.mul(kernel.Affine.from_scale_rotation_translation(body_vec(v.scale),lint_quat(v.rotation),body_vec(v.translation)))
+    if v.asset is .Some(_) || v.kind != "group" {
+        let key = art.scene_mesh_key(v)
+        let .Some(source) = sources.get_view(key) else { return .Some("the model is missing") }
+        if !source.why.is_empty() { return .Some(source.why.clone()) }
+        let at = local.mul(kernel.Affine.from_scale(body_vec(v.size)))
+        for i in 0..source.solids.len() {
+            if v.asset is .Some(_) && i < 32 && (v.section_mask & (1u32 << i.to_u32())) == 0 { continue }
+            let solid = source.solids[i].clone()
+            solid.transform(at)
+            out.append(solid)
+        }
+    }
+    for part in v.parts {
+        if lint_add(mut out,part,local,sources) is .Some(reason) { return .Some(reason.clone()) }
+    }
+    .None
+}

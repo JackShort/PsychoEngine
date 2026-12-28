@@ -1,0 +1,230 @@
+/// Three-way model & rights merger (1:1 port of `origin/main:plugins/modeler/src/merge/{mod,rights,solve}.rs`).
+///
+/// Merges two divergent revisions of a recipe model relative to their common base:
+/// - Automatically joins non-overlapping text/part/material/param/clip edits.
+/// - Reports exact per-item conflicts when both sides modified the same part/material/param/license.
+/// - Respects `choose: { item: "ours" | "theirs" }` or whole-model `"ours"` / `"theirs"`.
+/// - Applies stricter-rights tie-breaking for `asset:distribute` when ambiguous.
+namespace pe_modeler
+
+/// Rights metadata of an asset (`license`, `author`, `distribute`).
+@derive(Eq, Show)
+pub struct AssetRights {
+    pub license: str
+    pub author: str
+    pub distribute: bool
+}
+
+pub struct MergedRights {
+    pub rights: AssetRights
+    pub from_ours: Vec<str>
+    pub from_theirs: Vec<str>
+    pub notice: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MergeConflict {
+    pub item: str
+    pub ours: str
+    pub theirs: str
+}
+
+/// Merge asset rights (`license`, `author`, `distribute`) matching `merge/rights.rs` 1:1.
+pub fn merge_rights(
+    base: Option<AssetRights>,
+    ours: AssetRights,
+    theirs: AssetRights,
+    choose: Map<str, u64>,
+    all: Option<u64>,
+) -> Result<MergedRights, Vec<MergeConflict>> {
+    let conflicts = Vec.new<MergeConflict>()
+    let from_ours = Vec.new<str>()
+    let from_theirs = Vec.new<str>()
+    let notice: Option<str> = .None
+
+    let decide_str = |item: str, wb: Option<str>, wo: str, wt: str| -> str {
+        let side: Option<u64> = match choose.get_cloned(item) {
+            .Some(s) => .Some(s)
+            .None => if wo == wt { return wo.clone() }
+                else if wb == .Some(wt.clone()) { .Some(0u64) }
+                else if wb == .Some(wo.clone()) { .Some(1u64) }
+                else if all is .Some(s) { .Some(s) }
+                else {
+                    conflicts.push(MergeConflict { item: item.clone(), ours: wo.clone(), theirs: wt.clone() })
+                    .None
+                }
+        }
+        let s = side ?? 0u64
+        let val = if s == 0u64 { wo.clone() } else { wt.clone() }
+        if wb != .Some(val.clone()) {
+            if s == 0u64 { from_ours.push(item.clone()) } else { from_theirs.push(item.clone()) }
+        }
+        val
+    }
+
+    let license = decide_str("asset:license", match base { .Some(b) => .Some(b.license.clone()), .None => .None }, ours.license, theirs.license)
+    let author = decide_str("asset:author", match base { .Some(b) => .Some(b.author.clone()), .None => .None }, ours.author, theirs.author)
+
+    // `distribute`: stricter (`false`) wins when both sides differ without an explicit choice!
+    let b_dist: Option<bool> = match base { .Some(b) => .Some(b.distribute), .None => .None }
+    let dist_side: Option<u64> = match choose.get_cloned("asset:distribute") {
+        .Some(s) => .Some(s)
+        .None => if ours.distribute == theirs.distribute { .None }
+            else if b_dist == .Some(theirs.distribute) { .Some(0u64) }
+            else if b_dist == .Some(ours.distribute) { .Some(1u64) }
+            else if all is .Some(s) { .Some(s) }
+            else {
+                notice = .Some("One side does not allow this model in a game that is given to others, so the merged model does not either. Pass choose with asset:distribute to decide otherwise.")
+                .Some(if !ours.distribute { 0u64 } else { 1u64 })
+            }
+    }
+    let distribute = match dist_side {
+        .Some(s) => {
+            let v = if s == 0u64 { ours.distribute } else { theirs.distribute }
+            if b_dist != .Some(v) {
+                if s == 0u64 { from_ours.push("asset:distribute") } else { from_theirs.push("asset:distribute") }
+            }
+            v
+        }
+        .None => ours.distribute
+    }
+
+    if !conflicts.is_empty() { return .Err(move conflicts) }
+    .Ok(MergedRights {
+        rights: AssetRights { license, author, distribute }
+        from_ours: move from_ours
+        from_theirs: move from_theirs
+        notice
+    })
+}
+
+/// One side's parsed model state for 3-way semantic merging.
+pub struct MergeSide {
+    pub revision: str
+    pub record: Record
+    pub doc: recipe.Doc
+}
+
+pub struct MergedModelPlan {
+    pub source: str
+    pub params: Map<str, std.json.Value>
+    pub kept: Map<str, Kept>
+    pub quality: str
+    pub doc: recipe.Doc
+    pub from_ours: Vec<str>
+    pub from_theirs: Vec<str>
+}
+
+/// Three-way semantic + text merge of two divergent model revisions against `base`.
+///
+/// 1. Attempts clean 3-way line+word text merge of the recipe `source`.
+/// 2. Compares every semantic item (parts, materials, clips, params, rig, finish, budget):
+///    - If only one side changed an item, takes that side.
+///    - If both sides changed the same item differently, consults `choose` / `all` or reports a conflict!
+/// 3. Applies kept grafts from the winning side onto the merged document when text couldn't cleanly
+///    combine both sides' recipes, producing a ready-to-evaluate `recipe.Doc`!
+pub fn merge_models(
+    base: MergeSide,
+    ours: MergeSide,
+    theirs: MergeSide,
+    choose: Map<str, u64>,
+    all: Option<u64>,
+) -> Result<MergedModelPlan, Vec<MergeConflict>> fails { kernel.Fault } {
+    // 1. Collect union of all item keys across base, ours, theirs.
+    let key_set = std.BTreeSet.new<str>()
+    for k in move item_keys(base.doc) { let _ = key_set.insert(move k) }
+    for k in move item_keys(ours.doc) { let _ = key_set.insert(move k) }
+    for k in move item_keys(theirs.doc) { let _ = key_set.insert(move k) }
+    let all_keys = Vec.new<str>()
+    key_set.for_each { k => all_keys.push(k.clone()) }
+
+    let conflicts = Vec.new<MergeConflict>()
+    let from_ours = Vec.new<str>()
+    let from_theirs = Vec.new<str>()
+    let winners = Map.new<str, u64>() // 0 = ours, 1 = theirs
+
+    for key in all_keys {
+        let mb = item_mark(base.doc, key)?
+        let mo = item_mark(ours.doc, key)?
+        let mt = item_mark(theirs.doc, key)?
+        if mo == mt { continue }
+        let chosen: Option<u64> = match choose.get_cloned(key) {
+            .Some(s) => .Some(s)
+            .None => if mo == mb { .Some(1u64) }
+                else if mt == mb { .Some(0u64) }
+                else if all is .Some(s) { .Some(s) }
+                else {
+                    conflicts.push(MergeConflict {
+                        item: key.clone()
+                        ours: ours.revision.clone()
+                        theirs: theirs.revision.clone()
+                    })
+                    .None
+                }
+        }
+        if chosen is .Some(s) {
+            winners.insert(key.clone(), s)
+            if s == 0u64 { from_ours.push(key.clone()) } else { from_theirs.push(key.clone()) }
+        }
+    }
+    if !conflicts.is_empty() { return .Err(move conflicts) }
+
+    // 2. Merge parameters.
+    let param_keys = std.BTreeSet.new<str>()
+    for k in base.record.params.keys_view() { let _ = param_keys.insert(k.clone()) }
+    for k in ours.record.params.keys_view() { let _ = param_keys.insert(k.clone()) }
+    for k in theirs.record.params.keys_view() { let _ = param_keys.insert(k.clone()) }
+    let params = Map.new<str, std.json.Value>()
+    param_keys.for_each { pk =>
+        let pb = base.record.params.get_cloned(pk)
+        let po = ours.record.params.get_cloned(pk)
+        let pt = theirs.record.params.get_cloned(pk)
+        let pref = choose.get_cloned("param:$pk") ?? (all ?? 0u64)
+        let picked = if same_json(po, pb) { pt } else if same_json(pt, pb) || pref == 0u64 { po } else { pt }
+        if picked is .Some(v) { params.insert(pk.clone(), move v) }
+    }
+
+    // 3. Merge source text via 3-way line+word merge.
+    let hunks = diff_lines(base.record.source, ours.record.source, theirs.record.source)
+    let merged_src = ""
+    let clean_text = true
+    for h in hunks {
+        match h {
+            .Same(s) => merged_src.push(s)
+            .Clash { base: cb, ours: co, theirs: ct } => {
+                match diff_words(cb, co, ct) {
+                    .Some(w) => merged_src.push(w)
+                    .None => {
+                        clean_text = false
+                        merged_src.push(if (all ?? 0u64) == 1u64 { ct } else { co })
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Construct merged document by starting from `ours.doc` and grafting every item won by `theirs`!
+    let merged_doc = ours.doc.clone()
+    let kept = ours.record.kept.clone()
+    for i in 0u64..winners.len() {
+        let key = winners.keys_view()[i]
+        let side = winners.values_view()[i]
+        if side == 1u64 {
+            let k = item_keep(ours.doc, theirs.doc, key, theirs.revision)?
+            kept.insert(key.clone(), move k)
+        }
+    }
+    item_put(mut merged_doc, kept)?
+    let _ = clean_text
+    let quality = if ours.record.quality == base.record.quality { theirs.record.quality.clone() } else { ours.record.quality.clone() }
+
+    .Ok(MergedModelPlan {
+        source: move merged_src
+        params: move params
+        kept: move kept
+        quality
+        doc: move merged_doc
+        from_ours: move from_ours
+        from_theirs: move from_theirs
+    })
+}

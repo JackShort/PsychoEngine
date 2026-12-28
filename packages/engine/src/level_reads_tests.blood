@@ -65,3 +65,51 @@ test "levels that do not divide the scene cleanly are refused" {
         }
     }
 }
+
+test "streamed cell worlds are inspected with opening, catalog, segment trace, and members" {
+    provide { std.sys.SystemFs } {
+        let .Some((svc, sid)) = yard_service() else { assert false; return }
+        let stream_ops = r##"{"op":"prefab.define","prefab":"crate","components":{"Transform":{"translation":[0,0.6,0]},"Visual":{"kind":"box","size":[1.2,1.2,1.2],"color":"#A0703C"},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.6,0.6,0.6]}}}},{"op":"create","id":"tower","components":{"Transform":{"translation":[72,0,0]},"Visual":{"kind":"box"}}},{"op":"level.configure","value":{"version":1,"initial":"hub","shared":["camera"],"cells":{"size":64,"origins":{"hub":[0,0,0],"east":[1,0,0]},"stream":{"extent":{"min":[-1,0,-1],"max":[1,0,1]},"load":96,"release":140,"assign":true,"stamps":[{"id":"crate","prefab":"crate","count":3,"seed":4,"margin":2,"spacing":3,"yaw":true,"skipInitial":true}]}},"scenes":{"hub":{},"east":{}}}}"##
+        assert changed_with(mut svc, sid, stream_ops)
+        let top = read_with(mut svc, sid, "level.inspect", ",\"segment\":{\"from\":[0,0,0],\"to\":[90,0,0]}")
+        assert top.contains("\"enabled\":true") && top.contains("\"stream\":true") && top.contains("\"cells\":9")
+        assert top.contains("\"opening\":") && top.contains("\"catalog\":") && top.contains("\"segment\":")
+        assert top.contains("\"name\":\"hub\"") && top.contains("\"name\":\"east\"")
+        // Verify opening.live carries structured cell objects (`origin/main` Live::view), NOT bare strings!
+        let .Ok(top_v) = parse_json_obj(top) else { assert false; return }
+        let opening = value_below(top_v, ["opening"])
+        let .Some(.List { items: live_rows }) = opening.get_view("live") else { assert false; return }
+        assert live_rows.len() > 0u64
+        let saw_hub = false
+        for i in 0u64..live_rows.len() {
+            let nm = j_opt_str(live_rows[i], "name") ?? ""
+            let reason = j_opt_str(live_rows[i], "reason") ?? ""
+            assert !nm.is_empty()
+            assert reason == "near" || reason == "retained"
+            assert live_rows[i].get_view("cell") is .Some(.List { .. })
+            if nm == "hub" { saw_hub = true }
+        }
+        assert saw_hub
+
+        // Verify per-cell inspect counts both authored and stamped entities and returns structured live object
+        let cell_one = read_with(mut svc, sid, "level.inspect", ",\"id\":\"east\",\"at\":[8,0,0]")
+        assert cell_one.contains("\"cell\":[1,0,0]") && cell_one.contains("\"live\":")
+        let .Ok(c1_v) = parse_json_obj(cell_one) else { assert false; return }
+        let c1_ents = match c1_v.get_view("entities") { .Some(ev) => ev.as_u64() ?? 0u64, .None => 0u64 }
+        assert c1_ents >= 4u64
+        let .Some(.List { items: c1_live }) = value_below(c1_v, ["live"]).get_view("live") else { assert false; return }
+        assert c1_live.len() > 0u64 && (j_opt_str(c1_live[0u64], "name") ?? "") != ""
+
+        // Verify level.members lists cell-owned + stamped entities (and NOT shared camera)
+        let members = read_with(mut svc, sid, "level.members", ",\"id\":\"east\"")
+        assert members.contains("\"id\":\"tower\"") && members.contains("\"stamped\":true") && !members.contains("\"id\":\"camera\"")
+        // A far cell with only stamps has only stamped members (`levels_stream.py` contract)
+        let west_members = read_with(mut svc, sid, "level.members", ",\"id\":\"c-1_0_0\"")
+        let .Ok(wm_v) = parse_json_obj(west_members) else { assert false; return }
+        let .Some(.List { items: wm_rows }) = wm_v.get_view("rows") else { assert false; return }
+        assert wm_rows.len() == 3u64
+        for i in 0u64..wm_rows.len() {
+            assert j_opt_bool(wm_rows[i], "stamped", false)
+        }
+    }
+}

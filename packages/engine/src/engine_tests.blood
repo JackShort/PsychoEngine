@@ -17,6 +17,20 @@
 /// 7. `pkg/verify` PBT suites on store checkpoint/rollback invariants & pack dedup/ZIP/TAR roundtrips.
 namespace engine
 
+/// A replay must include the same operation metadata. Independent requests
+/// for the same output have different keys and operation identifiers.
+fn verified_receipt_payload(answer: str, key: str) -> str needs { std.test.Asserts } {
+    let .Ok(body) = parse_json_obj(answer) else { assert false; return "" }
+    let row = value_below(body, ["receipt"])
+    let id = j_opt_str(row, "id") ?? ""
+    assert id.starts_with("op_") && id.len() == 35u64
+    assert j_opt_str(row, "key") == .Some(key.clone())
+    let .Some(ts) = value_below(row, ["created"]).as_u64() else { assert false; return "" }
+    assert value_below(row, ["retainUntil"]).as_u64() == .Some(ts + 86400u64)
+    assert drop_member(mut body, "receipt")
+    body.encode()
+}
+
 // ---------------------------------------------------------------------------
 // Custom Test `pe_plugin.AuthorPlugin` Exercising `Grant` Matrix + MCP Dispatch
 // ---------------------------------------------------------------------------
@@ -964,7 +978,7 @@ test "preview_worker_live_subprocess_and_binary_http_framing" {
         assert wire_txt.contains("Content-Length: 4\r\n")
 
         // Real subprocess preview worker roundtrip if target/native/psychoengine-player is present
-        let repo_root = "/Users/aster/Documents/PsychoEngine"
+        let repo_root = "."
         if discover_native_player_bin(repo_root) is .Some(bin) {
             let wdir = "/tmp/pe-engine-test-preview-worker"
             let _ = try std.sys.Fs.remove_tree(wdir)
@@ -1022,14 +1036,17 @@ test "origin_main_browser_layers_hand_tools_jobs_and_harness_fault_parity" {
         assert browser_layers_warning_json(true, scenes, holders) is .None
         match browser_layers_warning_json(false, scenes, holders) {
             .Some(w) => {
-                assert w.contains("The scene levels/c needs 401 material layers, but a browser has 256.")
-                assert w.contains("2 more scenes have too many as well.")
+                assert w.contains("The scene levels/c needs 401 material layers. WebGPU guarantees 256. The browser player requests up to 2016 on supported adapters.")
+                assert w.contains("2 more scenes exceed the baseline.")
                 assert w.contains("hut (120), tower (9)")
             }
             .None => assert false
         }
         assert browser_layers_plan_sentence(256u64, holders) is .None
-        assert browser_layers_plan_sentence(259u64, holders) is .Some(_)
+        match browser_layers_plan_sentence(259u64, holders) {
+            .Some(s) => assert s.contains("needs 259 material layers. WebGPU guarantees 256.")
+            .None => assert false
+        }
 
         // 2. desktop.blood player_script_misfit + explain_script_mismatch (`d36e4a569`, `039a9500c`)
         assert player_script_misfit(b"bin pe-script-modules:v4 ok", "pe-script-modules:v4") is .None
@@ -1587,7 +1604,7 @@ test "origin_main_f858dd229_texts_state_the_limits_of_the_code" {
         assert skill_src.contains("${fmt_comma_u64(volumes)} per level and ${bends} drawn")
         assert network_src.contains("sealed build for up to ${seats} seats")
         assert network_src.contains("multiplayer listener for up to ${seats} seats")
-        assert delivery_src.contains("A build holds ${fmt_comma_u64(max_layers)} unique ones. **A browser holds ${browser_layers}**")
+        assert delivery_src.contains("A build holds ${fmt_comma_u64(max_layers)} unique ones. **WebGPU guarantees ${browser_layers}**")
         assert lighting_src.contains("A scene with ${decals} visible decals of its own leaves none.")
 
         match describe_topic_json("decal.capacity") {

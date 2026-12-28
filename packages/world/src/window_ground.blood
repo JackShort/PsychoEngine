@@ -1,0 +1,274 @@
+/// The same integer terrain lattice supplies actors, collision, streamed cells and the renderer.
+namespace world
+
+/// Terrain sources are authored grounds, never other windows. Slot zero is the game terrain.
+pub struct GroundWindow {
+    pub origin: CellCoord
+    pub tiles: WindowTilesConfig
+    pub span: u32
+    pub spacing: f32
+    pub extent: Option<StreamExtent>
+    pub streamed: bool
+    pub named: Vec<CellCoord>
+    pub labels: Vec<str>
+    pub indices: Vec<u64>
+    pub sources: Vec<Terrain>
+    pub trails: Vec<u16>
+}
+
+fn GroundWindow.duplicate(w: GroundWindow) -> GroundWindow {
+    let sources = Vec.with_capacity<Terrain>(w.sources.len())
+    for i in 0u64..w.sources.len() { sources.push(w.sources[i].clone_terrain()) }
+    GroundWindow {
+        origin: w.origin, tiles: w.tiles, span: w.span, spacing: w.spacing, extent: w.extent, streamed: w.streamed
+        named: w.named.clone(), labels: w.labels.clone(), indices: w.indices.clone()
+        sources: move sources, trails: w.trails.clone()
+    }
+}
+
+fn GroundWindow.same(w: GroundWindow, other: GroundWindow) -> bool {
+    if w.origin != other.origin || w.tiles != other.tiles || w.span != other.span || w.spacing != other.spacing
+        || w.extent != other.extent || w.streamed != other.streamed || w.named.len() != other.named.len()
+        || w.sources.len() != other.sources.len() { return false }
+    for i in 0u64..w.named.len() {
+        if w.named[i] != other.named[i] || w.indices[i] != other.indices[i] || w.labels[i] != other.labels[i] { return false }
+    }
+    for i in 0u64..w.sources.len() { if !w.sources[i].same(other.sources[i]) { return false } }
+    true
+}
+
+@deterministic
+pub fn GroundWindow.source(w: GroundWindow, cell: CellCoord) -> Option<u64> {
+    for i in 0u64..w.named.len() { if w.named[i] == cell { return .Some(w.indices[i]) } }
+    if w.extent is .Some(e) && e.contains(cell) { return .Some(0u64) }
+    .None
+}
+
+@deterministic
+priv fn terrain_cell_range(g: i64, n: i64) -> (i64, i64) {
+    let h = g + n / 2i64
+    let q = h / n
+    let r = h % n
+    let k = if r < 0i64 { q - 1i64 } else { q }
+    (if r == 0i64 { k - 1i64 } else { k }, k)
+}
+
+/// Evaluate every incident cell in z,x order, weld the border and quantize only once.
+@deterministic
+pub fn GroundWindow.lattice(w: GroundWindow, gx: i64, gz: i64, paint: bool) -> (i16, f32, u16) {
+    w.lattice_at(gx, gz, w.origin.y, paint)
+}
+
+@deterministic
+pub fn GroundWindow.lattice_at(w: GroundWindow, gx: i64, gz: i64, layer: i32, paint: bool) -> (i16, f32, u16) {
+    if w.sources.len() == 1u64 && w.sources[0u64].is_flat_plane() && !paint {
+        return (window_tile_finish(w.tiles, w.sources[0u64].elevation, gx, gz), 0.0f32, 65280u16)
+    }
+    let n = w.tiles.segments.to_i64()
+    let (x0, x1) = terrain_cell_range(gx, n)
+    let (z0, z1) = terrain_cell_range(gz, n)
+    let sum = 0.0f32
+    let count = 0u32
+    let lo = 0.0f32
+    let hi = 0.0f32
+    let trail = 255.0f32
+    let dz = z0
+    while dz <= z1 {
+        let dx = x0
+        while dx <= x1 {
+            if dx >= -2147483648i64 && dx <= 2147483647i64 && dz >= -2147483648i64 && dz <= 2147483647i64 {
+                let c = CellCoord.new(dx.to_i32(), layer, dz.to_i32())
+                if w.source(c) is .Some(si) {
+                    let px = (gx - dx * n).to_f32() * w.spacing
+                    let pz = (gz - dz * n).to_f32() * w.spacing
+                    let t = w.sources[si]
+                    let h = t.height(px, pz)
+                    if count == 0u32 || h < lo { lo = h }
+                    if count == 0u32 || h > hi { hi = h }
+                    sum += h
+                    count += 1u32
+                    if paint && !t.paths.is_empty() { trail = pe_math.f32_min(trail, t.road(px, pz)) }
+                }
+            }
+            dx += 1i64
+        }
+        dz += 1i64
+    }
+    let height = if count == 0u32 { w.sources[0u64].elevation } else { sum / count.to_f32() }
+    (window_tile_finish(w.tiles, height, gx, gz), hi - lo, std.f32.round(trail * 256.0f32).to_u16())
+}
+
+@deterministic
+priv fn terrain_axis(p: f32, spacing: f32, width: u64) -> (u64, f32) {
+    let q = pe_math.f64_clamp(p.to_f64() / spacing.to_f64() + (width / 2u64).to_f64(), 0.0, (width - 1u64).to_f64())
+    let ix = std.num.min(q.to_u64(), width - 2u64)
+    (ix, (q - ix.to_f64()).to_f32())
+}
+
+/// A shared actor may query beyond the live patch. Sample the same global lattice there.
+@deterministic
+fn GroundWindow.height(w: GroundWindow, field: HeightField, x: f32, z: f32) -> f32 {
+    let edge = (field.columns / 2u64).to_f32() * w.spacing
+    if w.streamed && (std.f32.abs(x) > edge || std.f32.abs(z) > edge) && std.f32.is_finite(x + z) {
+        let qx = x.to_f64() / w.spacing.to_f64()
+        let qz = z.to_f64() / w.spacing.to_f64()
+        let nx = std.f64.floor(qx)
+        let nz = std.f64.floor(qz)
+        let n = w.tiles.segments.to_i64()
+        let gx = w.origin.x.to_i64() * n + nx.to_i32().to_i64()
+        let gz = w.origin.z.to_i64() * n + nz.to_i32().to_i64()
+        return window_triangle((qx - nx).to_f32(), (qz - nz).to_f32(),
+            w.lattice(gx, gz, false).0.to_f32(), w.lattice(gx + 1i64, gz, false).0.to_f32(),
+            w.lattice(gx, gz + 1i64, false).0.to_f32(), w.lattice(gx + 1i64, gz + 1i64, false).0.to_f32()) * 0.01f32
+    }
+    let (i, u) = terrain_axis(x, field.spacing, field.columns)
+    let (j, v) = terrain_axis(z, field.spacing, field.rows)
+    let a = j * field.columns + i
+    let b = a + field.columns
+    window_triangle(u, v, field.cm[a].to_f32(), field.cm[a + 1u64].to_f32(), field.cm[b].to_f32(), field.cm[b + 1u64].to_f32()) * 0.01f32
+}
+
+@deterministic
+fn GroundWindow.road(w: GroundWindow, field: HeightField, x: f32, z: f32) -> f32 {
+    if w.trails.is_empty() { return 255.0f32 }
+    let (i, u) = terrain_axis(x, field.spacing, field.columns)
+    let (j, v) = terrain_axis(z, field.spacing, field.rows)
+    let a = j * field.columns + i
+    let b = a + field.columns
+    window_triangle(u, v, w.trails[a].to_f32(), w.trails[a + 1u64].to_f32(), w.trails[b].to_f32(), w.trails[b + 1u64].to_f32()) / 256.0f32
+}
+
+fn StreamLive.ground_span(st: StreamLive) -> u32 {
+    let radius = 0i64
+    for i in 0u64..st.cells.len() {
+        let c = st.cells[i].cell
+        if c.y != st.origin.y { continue }
+        let x = c.x.to_i64() - st.origin.x.to_i64()
+        let z = c.z.to_i64() - st.origin.z.to_i64()
+        radius = std.num.max(radius, std.num.max(if x < 0i64 { -x } else { x }, if z < 0i64 { -z } else { z }))
+    }
+    std.num.min(radius * 2i64 + 1i64, 4294967295i64).to_u32()
+}
+
+priv fn LevelPlan.tiles(plan: LevelPlan, size: u32) -> Result<Option<WindowTilesConfig>, str> {
+    let .Some(raw) = plan.cells_json else { return .Ok(.None) }
+    let value = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return .Err("invalid levels.cells JSON") }
+    let cfg = WindowTilesConfig.default()
+    if value.get_view("terrain") is .Some(v) && !(v is .Null) {
+        let issues = Vec.new<Issue>()
+        let .Some(f) = Fields.of(v.to_owned(), "levels.cells.terrain", mut issues) else { return .Err("invalid cells.terrain") }
+        cfg.segments = f.count("segments", cfg.segments)
+        cfg.seed = f.count("seed", cfg.seed)
+        cfg.relief = f.within("relief", cfg.relief, 0.0f32, 32.0f32)
+        cfg.ridges = f.within("ridges", cfg.ridges, 0.0f32, 64.0f32)
+        cfg.max_seam = f.within("maxSeam", cfg.max_seam, 0.0f32, 10.0f32)
+        f.end([], mut issues)
+        if !issues.is_empty() { return .Err("invalid cells.terrain") }
+    } else if !plan.streamed { return .Ok(.None) }
+    let n = cfg.segments
+    if n < 8u32 || n > 128u32 || (n & (n - 1u32)) != 0u32 ||
+        size.to_f32() / n.to_f32() < 0.25f32 || size.to_f32() / n.to_f32() > 128.0f32 {
+        return .Err("cells.terrain uses 8, 16, 32, 64 or 128 segments, spacing 0.25-128 m, relief 0-32 m, ridges 0-64 m and maxSeam 0-10 m")
+    }
+    .Ok(.Some(cfg))
+}
+
+priv fn LevelPlan.scene_ground(plan: LevelPlan, id: str) -> Result<Option<Terrain>, str> {
+    for i in 0u64..plan.scenes.len() {
+        let s = plan.scenes[i]
+        if s.id == id && s.terrain_json is .Some(text) {
+            return match move Terrain.from_text(text) {
+                .Ok(t) => .Ok(.Some(move t))
+                .Err(_) => .Err("invalid terrain in level ${id}")
+            }
+        }
+    }
+    .Ok(.None)
+}
+
+pub fn Project.window_ground(project: Project, plan: LevelPlan, grid: CellGrid, origin: CellCoord, span: u32, id: str) -> Result<Terrain, str> {
+    let .Some(tiles) = plan.tiles(grid.size)? else { return project.scene_ground(plan, id) }
+    let width = span.to_u64() * tiles.segments.to_u64() + 3u64
+    if width > 4097u64 { return .Err("live terrain exceeds 4097 samples per edge") }
+    let spacing = grid.size.to_f32() / tiles.segments.to_f32()
+    let w = GroundWindow {
+        origin, tiles, span, spacing, streamed: plan.streamed
+        extent: match grid.stream { .Some(sc) => sc.extent, .None => .None }
+        named: Vec.new<CellCoord>(), labels: Vec.new<str>(), indices: Vec.new<u64>()
+        sources: Vec.new<Terrain>(), trails: Vec.new<u16>()
+    }
+    w.sources.push(project.game.terrain_or_default())
+    let paint = !w.sources[0u64].paths.is_empty()
+    for i in 0u64..grid.origins.len() {
+        let entry = grid.origins[i]
+        w.named.push(entry.cell)
+        w.labels.push(entry.level.clone())
+        let terrain = plan.scene_ground(entry.level)?
+        if move terrain is .Some(t) {
+            paint = paint || !t.paths.is_empty()
+            w.indices.push(w.sources.len())
+            w.sources.push(move t)
+        } else { w.indices.push(0u64) }
+    }
+    let result = w.sources[w.source(origin) ?? 0u64].clone_terrain()
+    if plan.streamed { result.paths.clear(); result.water = .Dry; result.surfaces = .None }
+    let cm = Vec.with_capacity<i16>(width * width)
+    if paint { w.trails = Vec.with_capacity<u16>(width * width) }
+    let mid = (width / 2u64).to_i64()
+    let n = tiles.segments.to_i64()
+    for j in 0u64..width {
+        let gz = origin.z.to_i64() * n + j.to_i64() - mid
+        for i in 0u64..width {
+            let gx = origin.x.to_i64() * n + i.to_i64() - mid
+            let (height, gap, trail) = w.lattice(gx, gz, paint)
+            if gap > tiles.max_seam {
+                return .Err("terrain seam at ${id} local [${(i.to_i64() - mid).to_f32() * spacing}, ${(j.to_i64() - mid).to_f32() * spacing}] differs by ${gap} m (maxSeam ${tiles.max_seam})")
+            }
+            cm.push(height)
+            if paint { w.trails.push(trail) }
+        }
+    }
+    let start = -mid.to_f32() * spacing
+    result.field = .Some(HeightField { columns: width, rows: width, spacing, origin: [start, start], cm: move cm, window: .Some(move w) })
+    result.form = .Flat
+    result.elevation = 0.0f32
+    result.brushes.clear()
+    result.validate()?
+    .Ok(move result)
+}
+
+fn Project.scene_ground(project: Project, plan: LevelPlan, id: str) -> Result<Terrain, str> {
+    let t = plan.scene_ground(id)?
+    if move t is .Some(ground) { return .Ok(move ground) }
+    .Ok(project.game.terrain_or_default())
+}
+
+pub fn Project.level_ground(project: Project, plan: LevelPlan, id: str, grid: Option<CellGrid>, stream: Option<StreamLive>) -> Result<Terrain, str> {
+    if grid is .Some(g) {
+        if stream is .Some(st) { return project.window_ground(plan, g, st.origin, st.ground_span(), id) }
+        if g.find_origin(id) is .Some(origin) { return project.window_ground(plan, g, origin, 3u32, id) }
+    }
+    project.scene_ground(plan, id)
+}
+
+/// The initial terrain of a level, with the same window and sampling rules as
+/// a newly opened game. The empty level selects the project's opening state.
+pub fn Project.ground_for_level(project: Project, level: str) -> Result<Terrain, str> {
+    let .Some(play) = project.game.play else { return .Ok(project.game.terrain_or_default()) }
+    let .Some(plan) = play.levels else { return .Ok(project.game.terrain_or_default()) }
+    let id = if level.is_empty() { plan.initial.clone() } else { level.clone() }
+    let grid = plan.build_cell_grid()?
+    if plan.streamed && grid is .Some(g) {
+        let cell = match g.find_origin(id) {
+            .Some(at) => at
+            .None => match stream_parse_cell(id) {
+                .Some(at) => at
+                .None => return .Err("unknown streamed level ${id}")
+            }
+        }
+        if !g.exists(cell) { return .Err("streamed target cell ${id} outside extent") }
+        let live = StreamLive.new(cell)
+        return project.window_ground(plan, g, cell, live.ground_span(), id)
+    }
+    project.level_ground(plan, id, grid, .None)
+}

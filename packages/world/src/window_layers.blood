@@ -1,0 +1,65 @@
+/// Ground layers visible from the camera of a streamed world.
+namespace world
+
+/// Highest layer at or below the eye, falling back to the lowest above it.
+pub fn choose_ground_layer(before: Option<i32>, y: i32, layer: i32) -> Option<i32> {
+    let .Some(old) = before else { return .Some(y) }
+    if (y <= layer && (old > layer || y > old)) || (y > layer && y < old) { .Some(y) } else { before }
+}
+
+pub fn GroundWindow.layer_under(w: GroundWindow, at: [f32; 3]) -> i32 {
+    let low = w.origin.y
+    let high = low
+    if w.extent is .Some(e) { low = e.min.y; high = e.max.y }
+    for c in w.named {
+        low = std.num.min(low, c.y)
+        high = std.num.max(high, c.y)
+    }
+    if low == high { return low }
+    for v in at { if !std.f32.is_finite(v) { return low } }
+    let n = w.tiles.segments.to_f64()
+    let size = std.f64.round(n * w.spacing.to_f64())
+    let x = w.origin.x.to_f64() * size + at[0].to_f64()
+    let y = w.origin.y.to_f64() * size + at[1].to_f64()
+    let z = w.origin.z.to_f64() * size + at[2].to_f64()
+    if size <= 0.0 { return low }
+    let i = std.f64.round(x / size * n).to_i64()
+    let j = std.f64.round(z / size * n).to_i64()
+    // One metre of slack keeps a camera dipping through a slope on its layer.
+    // Lattice samples are signed centimetres. Higher layers cannot reach us.
+    let top = pe_math.f64_clamp(std.f64.floor((y + 1.0 + 327.68) / size), low.to_f64(), high.to_f64()).to_i32()
+    while top > low {
+        if top.to_f64() * size + w.lattice_at(i, j, top, false).0.to_f64() * 0.01 <= y + 1.0 { return top }
+        top -= 1i32
+    }
+    low
+}
+
+pub fn GroundWindow.shown_layer(w: GroundWindow, x: i32, z: i32, layer: i32) -> Option<i32> {
+    let best: Option<i32> = .None
+    if w.extent is .Some(e) && e.contains(CellCoord.new(x, e.min.y, z)) {
+        best = .Some(std.num.max(e.min.y, std.num.min(layer, e.max.y)))
+        if best == .Some(layer) { return best }
+    }
+    for c in w.named {
+        if c.x == x && c.z == z { best = choose_ground_layer(best, c.y, layer) }
+    }
+    best
+}
+
+/// Column at one global lattice point. Division rounds toward negative infinity.
+pub fn window_column(g: i64, n: i64) -> i32 {
+    let h = g + n / 2i64
+    (h / n - (if h % n < 0i64 { 1i64 } else { 0i64 })).to_i32()
+}
+
+/// Sample the same 4-interval-per-cell palette as the far catalogue.
+pub fn GroundWindow.tint(w: GroundWindow, i: i64, j: i64, layer: i32) -> u32 {
+    let n = w.tiles.segments.to_i64()
+    let step = std.num.max(1i64, n / 4i64)
+    let gx = i - ((i + n / 2i64) % step + step) % step
+    let gz = j - ((j + n / 2i64) % step + step) % step
+    let cell = CellCoord.new(window_column(gx, n), layer, window_column(gz, n))
+    let t = w.sources[w.source(cell) ?? 0u64]
+    if window_tile_noise(gx, gz, 8i64, w.tiles.seed ^ 151u32) > 0.82f32 { t.beach } else { t.turf }
+}

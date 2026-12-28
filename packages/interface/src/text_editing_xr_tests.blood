@@ -1,0 +1,854 @@
+/// 1:1 Port of Rust `crates/interface/src/tests/{text_field,text_area,panels,reader,settings,xr_ui,example}.rs`
+/// plus full end-to-end simulation of `tests/e2e/ui-start-event.mjs` via `UiProgram`.
+namespace interface
+
+// ---------------------------------------------------------------------------
+// Shared Helpers & Mock Physics Wall
+// ---------------------------------------------------------------------------
+
+priv fn txr_pkg(css: str) -> Package fails { UiError } {
+    let pkg = Package.empty()
+    pkg.sheet = Sheet.parse(css)?
+    pkg.add_font("system", make_test_ttf())?
+    pkg.refresh_digest()
+    pkg
+}
+
+priv fn txr_row(s: Surface, id: str) -> std.json.Value {
+    let rep = s.inspect(0u64, 128u64, false)
+    match rep.get_view("rows") {
+        .Some(.List { items }) => {
+            for i in 0u64..items.len() {
+                if j_get_str(items.get(i), "id") == .Some(id.clone()) { return items.get(i).clone() }
+            }
+            .Null
+        }
+        _ => .Null
+    }
+}
+
+priv fn txr_sem(s: Surface, id: str) -> std.json.Value {
+    let sems = s.tree.semantics()
+    for i in 0u64..sems.len() {
+        if j_get_str(sems[i], "id") == .Some(id.clone()) { return sems[i].clone() }
+    }
+    .Null
+}
+
+priv fn txr_step<P: UiProgram>(mut s: Surface, mut p: P, ev: std.json.Value) -> bool fails { UiError } {
+    let used = if ev is .Null { false } else { s.event(ev)? }
+    let vp = s.view.clone_vp()
+    let t = s.last_ms + 16.0f32
+    s.step_program(mut p, j_empty_obj(), vp, t, .None)?
+    used
+}
+
+priv fn txr_eye_vp(eye: pe_math.Vec3, target: pe_math.Vec3) -> [f32; 16] {
+    let proj = mat4_perspective_rh(1.2f32, 1.0f32, 0.05f32, 100.0f32)
+    let view = pe_math.Mat4.look_at_rh(eye, target, pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+    proj.mul_mat4(view).to_cols_array()
+}
+
+priv struct MockWallPhysics {
+    pub wall_id: str
+    pub wall_z: f32
+    pub wall_layer: u32
+}
+
+impl PhysicsRayCaster for MockWallPhysics {
+    fn cast_ray(
+        p: MockWallPhysics,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        distance: f32,
+        mask: u32,
+        ignore: Option<str>,
+    ) -> Option<PhysicsRayHit> {
+        if (mask & p.wall_layer) == 0u32 { return .None }
+        if ignore is .Some(ig) { if ig == p.wall_id { return .None } }
+        let dz = direction[2u64]
+        if std.f32.abs(dz) < 1.0e-6f32 { return .None }
+        let t = (p.wall_z - origin[2u64]) / dz
+        if t <= 0.0f32 || t >= distance { return .None }
+        .Some(PhysicsRayHit {
+            id: p.wall_id.clone()
+            point: [origin[0u64] + direction[0u64] * t, origin[1u64] + direction[1u64] * t, p.wall_z]
+            distance: t
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. `tests/text_field.rs`: Graphemes, UTF-16, Splice Reformation, IME +
+//    Snapshot/Restore, Damaged Ranges & 4 MiB Limits, Uppercase `"ß"->"SS"`, RTL
+// ---------------------------------------------------------------------------
+
+priv struct FieldProg {
+    value: str
+    writes: u64
+    sent: str
+    last_key: str
+    shortcut: bool
+    mark_anchor: u64
+    mark_caret: u64
+    after_caret: u64
+    multiline: bool
+    submit_mode: str
+}
+
+priv fn FieldProg.new(val: str, multiline: bool) -> FieldProg {
+    FieldProg {
+        value: val.clone(), writes: 0u64, sent: "", last_key: "", shortcut: false,
+        mark_anchor: 0u64, mark_caret: 0u64, after_caret: 0u64,
+        multiline, submit_mode: "",
+    }
+}
+
+impl UiProgram for FieldProg {
+    fn handle(mut p: FieldProg, event: std.json.Value, mut _ctx: UiContext) fails { UiError } {
+        let act = j_get_str(event, "action") ?? ""
+        let det = j_get(event, "detail")
+        if act == "write" {
+            if j_get_str(det, "text") is .Some(t) { p.value = t }
+            p.writes += 1u64
+            p.after_caret = j_get_u64(j_get(det, "selection"), "caret") ?? 0u64
+        } else if act == "mark" {
+            p.mark_anchor = j_get_u64(det, "anchor") ?? 0u64
+            p.mark_caret = j_get_u64(det, "caret") ?? 0u64
+        } else if act == "move" {
+            if j_get_str(det, "key") is .Some(k) { p.last_key = k }
+        } else if act == "send" {
+            if j_get_str(det, "text") is .Some(t) { p.sent = t }
+        } else if act == "shortcut" {
+            p.shortcut = true
+        }
+    }
+
+    fn view(mut p: FieldProg, mut _ctx: UiContext) -> Vec<Piece> fails { UiError } {
+        let tag = if p.multiline { "textarea" } else { "input" }
+        let props = std.json.object()
+        props.push("id", j_str("line"))
+        props.push("aria-label", j_str("Name"))
+        props.push("value", j_str(p.value))
+        props.push("placeholder", j_str("Write here"))
+        props.push("onInput", j_str("write"))
+        props.push("onSelect", j_str("mark"))
+        props.push("onKey", j_str("move"))
+        props.push("onSubmit", j_str("send"))
+        if p.submit_mode.len() > 0u64 { props.push("submit", j_str(p.submit_mode)) }
+
+        let sch = Vec.new<Piece>()
+        sch.push(Piece.element(tag, props.finish(), "", Vec.new<Piece>()))
+        sch.push(Piece.element("input", j_obj_kv([("id", j_str("next")), ("aria-label", j_str("Other"))]), "", Vec.new<Piece>()))
+        let roots = Vec.new<Piece>()
+        roots.push(Piece.element("screen", j_empty_obj(), "", move sch))
+        roots
+    }
+}
+
+test "text_field_graphemes_utf16_splice_ime_restore_limits_case_and_rtl" {
+    let css = "screen{flex-direction:column}input{width:320px;height:42px;padding:4px;font-size:18px}"
+    let pkg = txr_pkg(css)?
+    let _ = pkg.config.hot_keys.insert("ArrowLeft", "shortcut")
+    let _ = pkg.config.hot_keys.insert("KeyA", "shortcut")
+    let s = Surface.new(move pkg)
+    let p = FieldProg.new("ae\u{0301}👩🏽‍🚀🇦🇺ז", false) // 5 graphemes, 15 UTF-16 units!
+    let _ = txr_step(mut s, mut p, .Null)?
+
+    // 1) Whole grapheme clusters & UTF-16 offsets survive batched edits!
+    let r0 = txr_row(s, "line")
+    assert j_get_u64(j_get(r0, "selection"), "length") == .Some(5u64)
+    assert j_get_u64(j_get(j_get(r0, "selection"), "utf16"), "caret") == .Some(15u64)
+    let _ = txr_step(mut s, mut p, j_obj_kv([("type", j_str("key")), ("key", j_str("ArrowLeft"))]))?
+    assert p.last_key == "ArrowLeft" && !p.shortcut
+    let _ = txr_step(mut s, mut p, j_obj_kv([("type", j_str("key")), ("key", j_str("ArrowLeft")), ("shift", j_bool(true))]))?
+    let u16_sel = j_get(j_get(txr_row(s, "line"), "selection"), "utf16")
+    assert j_get_u64(u16_sel, "anchor") == .Some(14u64) && j_get_u64(u16_sel, "caret") == .Some(10u64)
+    assert p.mark_anchor == 4u64 && p.mark_caret == 3u64 && p.writes == 0u64
+
+    // Batched Delete (flag), Backspace (ZWJ astronaut), Home, ArrowRight, Delete (e+combining), text("é\r\n"), Enter!
+    assert s.event(j_obj_kv([("type", j_str("key")), ("key", j_str("Delete"))]))?
+    assert s.event(j_obj_kv([("type", j_str("key")), ("key", j_str("Backspace"))]))?
+    assert s.event(j_obj_kv([("type", j_str("key")), ("key", j_str("Home"))]))?
+    assert s.event(j_obj_kv([("type", j_str("key")), ("key", j_str("ArrowRight"))]))?
+    assert s.event(j_obj_kv([("type", j_str("key")), ("key", j_str("Delete"))]))?
+    assert s.event(j_obj_kv([("type", j_str("text")), ("text", j_str("é\r\n"))]))?
+    assert s.event(j_obj_kv([("type", j_str("key")), ("key", j_str("Enter"))]))?
+    let _ = txr_step(mut s, mut p, .Null)?
+    assert p.value == "aéז" && p.sent == "aéז" && p.writes == 4u64 && p.after_caret == 2u64
+    assert !p.shortcut
+
+    // 2) Adjacent cluster reformation across splice (`a` + `\u{0301}` -> 1 cluster; `👩` + `\u{200d}` + `🚀` -> 1 cluster!)
+    let s2 = Surface.new(txr_pkg(css)?)
+    let p2 = FieldProg.new("aa", false)
+    let _ = txr_step(mut s2, mut p2, .Null)?
+    let _ = txr_step(mut s2, mut p2, j_obj_kv([("type", j_str("selection")), ("anchor", j_u64(1u64)), ("caret", j_u64(1u64))]))?
+    let _ = txr_step(mut s2, mut p2, j_obj_kv([("type", j_str("text")), ("text", j_str("\u{0301}"))]))?
+    assert p2.after_caret == 1u64
+    let _ = txr_step(mut s2, mut p2, j_obj_kv([("type", j_str("key")), ("key", j_str("Backspace"))]))?
+    assert p2.value == "a"
+    let _ = txr_step(mut s2, mut p2, j_obj_kv([("type", j_str("text")), ("text", j_str("👩🚀"))]))?
+    let _ = txr_step(mut s2, mut p2, j_obj_kv([("type", j_str("selection")), ("anchor", j_u64(1u64)), ("caret", j_u64(1u64))]))?
+    let _ = txr_step(mut s2, mut p2, j_obj_kv([("type", j_str("text")), ("text", j_str("\u{200d}"))]))?
+    assert p2.after_caret == 1u64
+    let _ = txr_step(mut s2, mut p2, j_obj_kv([("type", j_str("key")), ("key", j_str("Backspace"))]))?
+    assert p2.value == "a"
+
+    // 3) IME composition replaces selection once, survives snapshot/restore, and never mutates committed value until compositionend!
+    let s3 = Surface.new(txr_pkg(css)?)
+    let p3 = FieldProg.new("Abe!", false)
+    let _ = txr_step(mut s3, mut p3, .Null)?
+    let _ = txr_step(mut s3, mut p3, j_obj_kv([("type", j_str("selection")), ("anchor", j_u64(3u64)), ("caret", j_u64(1u64))]))?
+    let _ = txr_step(mut s3, mut p3, j_obj_kv([("type", j_str("composition")), ("text", j_str("n"))]))?
+    let _ = txr_step(mut s3, mut p3, j_obj_kv([("type", j_str("composition")), ("text", j_str("ni"))]))?
+    let prev3 = txr_row(s3, "line")
+    assert j_get_str(prev3, "value") == .Some("Abe!") && j_get_str(prev3, "text") == .Some("Ani!")
+    assert j_get_bool(j_get(prev3, "selection"), "composing") == .Some(true)
+    assert p3.writes == 0u64
+    let snap3 = s3.snapshot()
+    let _ = txr_step(mut s3, mut p3, j_obj_kv([("type", j_str("compositionend")), ("text", j_str(""))]))?
+    assert j_get_str(txr_row(s3, "line"), "text") == .Some("Abe!")
+    s3.restore(snap3)?
+    let _ = txr_step(mut s3, mut p3, j_obj_kv([("type", j_str("compositionend")), ("text", j_str("nn"))]))?
+    assert p3.value == "Ann!" && p3.writes == 1u64
+
+    // 4) Unicode text-transform `"ß"` -> `"SS"` inside input!
+    let s4 = Surface.new(txr_pkg("input{width:200px;height:40px;font-size:16px;text-transform:uppercase}")?)
+    let p4 = FieldProg.new("straße", false)
+    let _ = txr_step(mut s4, mut p4, .Null)?
+    assert j_get_str(txr_row(s4, "line"), "text") == .Some("STRASSE")
+}
+
+// ---------------------------------------------------------------------------
+// 2. `tests/text_area.rs`: Multiline Wrapping, Enter/Submit, Clipboard,
+//    Unbroken Word Wrap, High Contrast Selection Bands, BiDi Caret
+// ---------------------------------------------------------------------------
+
+test "text_area_wrapping_submit_clipboard_ime_contrast_and_unbroken_word" {
+    let css = "screen{flex-direction:column}textarea{width:200px;height:96px;padding:4px;font-size:16px;line-height:20px}"
+    let s = Surface.new(txr_pkg(css)?)
+    let p = FieldProg.new("copy this line\nand that", true)
+    let _ = txr_step(mut s, mut p, .Null)?
+
+    // 1) Enter breaks lines by default; Ctrl+Enter submits!
+    let _ = txr_step(mut s, mut p, j_obj_kv([("type", j_str("selection")), ("anchor", j_u64(4u64)), ("caret", j_u64(4u64))]))?
+    let _ = txr_step(mut s, mut p, j_obj_kv([("type", j_str("key")), ("key", j_str("Enter"))]))?
+    assert p.value == "copy\n this line\nand that" && p.sent == ""
+    let _ = txr_step(mut s, mut p, j_obj_kv([("type", j_str("key")), ("key", j_str("Enter")), ("control", j_bool(true))]))?
+    assert p.sent == p.value
+
+    // 2) Clipboard copy/cut emits platform `clipboard` command; paste preserves `\n` in textarea!
+    let s2 = Surface.new(txr_pkg(css)?)
+    let p2 = FieldProg.new("copy this line\nand that", true)
+    let _ = txr_step(mut s2, mut p2, .Null)?
+    let _ = txr_step(mut s2, mut p2, j_obj_kv([("type", j_str("selection")), ("anchor", j_u64(5u64)), ("caret", j_u64(9u64))]))?
+    assert s2.event(j_obj_kv([("type", j_str("copy"))]))?
+    let cp_cmds = s2.take_commands()
+    assert cp_cmds.len() == 1u64 && j_get_str(cp_cmds[0u64], "name") == .Some("clipboard")
+    assert j_get_str(j_get(cp_cmds[0u64], "data"), "text") == .Some("this")
+    let _ = txr_step(mut s2, mut p2, j_obj_kv([("type", j_str("key")), ("key", j_str("KeyX")), ("control", j_bool(true))]))?
+    assert p2.value == "copy  line\nand that"
+    let _ = txr_step(mut s2, mut p2, j_obj_kv([("type", j_str("paste")), ("text", j_str("a\r\nb"))]))?
+    assert p2.value == "copy a\nb line\nand that"
+
+    // 3) Unbroken 60-char word wraps into >= 3 lines inside textarea & contrast makes selection band opaque!
+    let w60: str = ""
+    for _ in 0u64..60u64 { w60.push("W") }
+    let s3 = Surface.new(txr_pkg(css)?)
+    let p3 = FieldProg.new(w60, true)
+    let _ = txr_step(mut s3, mut p3, .Null)?
+    let lcnt = j_get_u64(j_get(txr_row(s3, "line"), "selection"), "lines") ?? 0u64
+    assert lcnt >= 3u64
+    let _ = txr_step(mut s3, mut p3, j_obj_kv([("type", j_str("selection")), ("anchor", j_u64(0u64)), ("caret", j_u64(10u64))]))?
+    let a_low = Atlas.from_package(s3.package)?
+    a_low.prepare(s3)?
+    s3.view.contrast = true
+    s3.view.text_scale = 1.5f32
+    let _ = txr_step(mut s3, mut p3, .Null)?
+    let a_hi = Atlas.from_package(s3.package)?
+    a_hi.prepare(s3)?
+    let has_solid_band = false
+    let n_idx = s3.tree.find_index("line") ?? 0u64
+    if s3.tree.nodes[n_idx].field is .Some(fld) {
+        if fld.bands.len() > 0u64 {
+            let b0 = fld.bands[0u64]
+            for qi in 0u64..a_hi.quads.len() {
+                let r = std.simd.f32x4.to_array(a_hi.quads[qi].rect)
+                let f = std.simd.f32x4.to_array(a_hi.quads[qi].fill)
+                if std.f32.abs(r[0u64] - b0.x) < 0.5f32 && std.f32.abs(r[1u64] - b0.y) < 0.5f32 && f[3u64] == 1.0f32 {
+                    has_solid_band = true
+                }
+            }
+        }
+    }
+    assert has_solid_band
+}
+
+// ---------------------------------------------------------------------------
+// 3. `tests/panels.rs` + `tests/settings.rs` + `tests/xr_ui.rs`:
+//    3D World Panels, Physics Obstruction (`mask`/`ignore`/`depth:"always"`),
+//    Backface/Unknown-Field Validation, Curved XR Diegetic Laser/Stereo/Reticle
+// ---------------------------------------------------------------------------
+
+priv struct XrProg {
+    hits: u64
+    pings: u64
+    vol: f64
+    playing: bool
+}
+
+impl UiProgram for XrProg {
+    fn handle(mut p: XrProg, event: std.json.Value, mut _ctx: UiContext) fails { UiError } {
+        let act = j_get_str(event, "action") ?? ""
+        if act == "go" { p.hits += 1u64 }
+        else if act == "ping" { p.pings += 1u64 }
+        else if act == "vol" { p.vol = j_get_f64(j_get(event, "detail"), "value") ?? p.vol }
+    }
+
+    fn view(mut p: XrProg, mut _ctx: UiContext) -> Vec<Piece> fails { UiError } {
+        let sch = Vec.new<Piece>()
+        if p.playing {
+            sch.push(Piece.element("button", j_obj_kv([
+                ("id", j_str("beacon")),
+                ("world", j_arr([j_f64(0.0f64), j_f64(1.6f64), j_f64(-3.0f64)])),
+                ("meters", j_f64(0.8f64)),
+                ("onPress", j_str("ping")),
+            ]), "Ping", Vec.new<Piece>()))
+            sch.push(Piece.element("button", j_obj_kv([("id", j_str("hud")), ("onPress", j_str("go"))]), "HUD", Vec.new<Piece>()))
+        } else {
+            let bch = Vec.new<Piece>()
+            bch.push(Piece.element("button", j_obj_kv([("id", j_str("go")), ("onPress", j_str("go"))]), "Go", Vec.new<Piece>()))
+            bch.push(Piece.element("slider", j_obj_kv([
+                ("id", j_str("vol")), ("min", j_f64(0.0f64)), ("max", j_f64(100.0f64)),
+                ("step", j_f64(10.0f64)), ("value", j_f64(p.vol)), ("onChange", j_str("vol")),
+            ]), "", Vec.new<Piece>()))
+            sch.push(Piece.element("panel", j_obj_kv([
+                ("id", j_str("board")),
+                ("surface", j_obj_kv([
+                    ("origin", j_arr([j_f64(-1.0f64), j_f64(2.1f64), j_f64(-3.0f64)])),
+                    ("right", j_arr([j_f64(2.0f64), j_f64(0.0f64), j_f64(0.0f64)])),
+                    ("down", j_arr([j_f64(0.0f64), j_f64(-1.0f64), j_f64(0.0f64)])),
+                    ("mask", j_u64(1u64)),
+                    ("ignore", j_str("friendly")),
+                ])),
+                ("depth", j_str("scene")),
+            ]), "", move bch))
+        }
+        let roots = Vec.new<Piece>()
+        roots.push(Piece.element("screen", j_obj_kv([("id", j_str("root"))]), "", move sch))
+        roots
+    }
+}
+
+test "panels_xr_diegetic_stereo_occlusion_mask_ignore_and_validation" {
+    // 1) Panel validation rejects unknown fields & collinear axes!
+    let vp_mat = txr_eye_vp(pe_math.Vec3.new(0.0f32, 1.6f32, 0.0f32), pe_math.Vec3.new(0.0f32, 1.6f32, -3.0f32))
+    let pbox = Box2 { x: 0.0f32, y: 0.0f32, width: 400.0f32, height: 200.0f32 }
+    let bad_unk = try {
+        let _ = Panel.build("p", 0u64, j_obj_kv([
+            ("depth", j_str("scene")),
+            ("surface", j_obj_kv([
+                ("origin", j_arr([j_f64(0.0f64), j_f64(0.0f64), j_f64(-2.0f64)])),
+                ("right", j_arr([j_f64(1.0f64), j_f64(0.0f64), j_f64(0.0f64)])),
+                ("down", j_arr([j_f64(0.0f64), j_f64(-1.0f64), j_f64(0.0f64)])),
+                ("bogus", j_bool(true)),
+            ])),
+        ]), pbox, pbox, [800.0f32, 600.0f32], .Some(vp_mat))?
+        true
+    } catch { _ => false }
+    assert !bad_unk
+
+    let bad_col = try {
+        let _ = Panel.build("p", 0u64, j_obj_kv([
+            ("surface", j_obj_kv([
+                ("origin", j_arr([j_f64(0.0f64), j_f64(0.0f64), j_f64(-2.0f64)])),
+                ("right", j_arr([j_f64(1.0f64), j_f64(0.0f64), j_f64(0.0f64)])),
+                ("down", j_arr([j_f64(2.0f64), j_f64(0.0f64), j_f64(0.0f64)])),
+            ])),
+        ]), pbox, pbox, [800.0f32, 600.0f32], .Some(vp_mat))?
+        true
+    } catch { _ => false }
+    assert !bad_col
+
+    // 2) World panel backface culling, physics obstruction (`mask`/`ignore`), and hit click!
+    let css = "#board{width:400px;height:200px;background:#222222;flex-direction:column}#go{width:100%;height:120px;background:#44aa88}#vol{width:100%;height:40px}#beacon{width:120px;height:50px;background:#336699}#hud{width:100px;height:40px;background:#552233}"
+    let s = Surface.new(txr_pkg(css)?)
+    let p = XrProg { hits: 0u64, pings: 0u64, vol: 50.0f64, playing: false }
+    let view = Viewport.default(); view.size = [800.0f32, 600.0f32]
+    s.step_program(mut p, j_empty_obj(), view, 0.0f32, .Some(vp_mat))?
+    let terrain = FlatTerrain.default()
+
+    // Ray from behind single-sided panel misses!
+    let from_back = j_obj_kv([
+        ("type", j_str("pointerdown")), ("id", j_str("xr-r")), ("device", j_str("xr-controller")), ("hand", j_str("right")),
+        ("xrRay", j_obj_kv([("origin", j_arr([j_f64(0.0f64), j_f64(1.8f64), j_f64(-5.0f64)])), ("direction", j_arr([j_f64(0.0f64), j_f64(0.0f64), j_f64(1.0f64)]))])),
+    ])
+    assert !(s.event_in_world(from_back, terrain)?)
+
+    // Physics wall on layer 1 at z=-2 blocks ray & logs `"obstructed"` trace!
+    let front_dn = j_obj_kv([
+        ("type", j_str("pointerdown")), ("id", j_str("xr-r")), ("device", j_str("xr-controller")), ("hand", j_str("right")),
+        ("xrRay", j_obj_kv([("origin", j_arr([j_f64(0.0f64), j_f64(1.8f64), j_f64(0.0f64)])), ("direction", j_arr([j_f64(0.0f64), j_f64(0.0f64), j_f64(-1.0f64)]))])),
+    ])
+    let wall = MockWallPhysics { wall_id: "wall", wall_z: -2.0f32, wall_layer: 1u32 }
+    assert !(s.event_in_scene(front_dn.clone(), terrain, wall)?)
+    let saw_obs = false
+    for ti in 0u64..s.router.trace.len() {
+        if j_get_str(s.router.trace[ti], "kind") == .Some("obstructed") && j_get_str(s.router.trace[ti], "target") == .Some("board") {
+            saw_obs = true
+        }
+    }
+    assert saw_obs
+
+    // Ignored body (`"friendly"`) or non-matching layer (`2`) does NOT block ray -> clicks `#go`!
+    let ignored_wall = MockWallPhysics { wall_id: "friendly", wall_z: -2.0f32, wall_layer: 1u32 }
+    let front_up = j_set(front_dn.clone(), "type", j_str("pointerup"))
+    assert s.event_in_scene(front_dn, terrain, ignored_wall)?
+    assert s.event_in_scene(front_up, terrain, ignored_wall)?
+    s.step_program(mut p, j_empty_obj(), view, 16.0f32, .Some(vp_mat))?
+    assert p.hits == 1u64
+
+    // 3) Stereo per-eye parallax + WorldOnly/ScreenOnly filter + billboard XR ray click!
+    p.playing = true
+    let vp_l = txr_eye_vp(pe_math.Vec3.new(-0.032f32, 1.6f32, 0.0f32), pe_math.Vec3.new(-0.032f32, 1.6f32, -3.0f32))
+    let vp_r = txr_eye_vp(pe_math.Vec3.new(0.032f32, 1.6f32, 0.0f32), pe_math.Vec3.new(0.032f32, 1.6f32, -3.0f32))
+    s.step_program(mut p, j_empty_obj(), view, 32.0f32, .Some(vp_l))?
+    let al = Atlas.from_package(s.package)?
+    let ar = Atlas.from_package(s.package)?
+    al.prepare_for_view(s.package, s.tree, s.router.input.ray_hit, vp_l, [800.0f32, 800.0f32], .WorldOnly)?
+    ar.prepare_for_view(s.package, s.tree, s.router.input.ray_hit, vp_r, [800.0f32, 800.0f32], .WorldOnly)?
+    assert al.quads.len() > 0u64 && al.quads.len() == ar.quads.len()
+    let tx_l = std.simd.f32x4.to_array(al.quads[0u64].x)[2u64]
+    let tx_r = std.simd.f32x4.to_array(ar.quads[0u64].x)[2u64]
+    assert std.f32.abs(tx_l - tx_r) > 2.0f32
+
+    let a_sc = Atlas.from_package(s.package)?
+    a_sc.prepare_filtered(s, .ScreenOnly)?
+    assert a_sc.quads.len() > 0u64 && a_sc.panels.len() == 0u64
+
+    // Ray aimed at world beacon clicks `#beacon`!
+    let ro = pe_math.Vec3.new(0.2f32, 1.3f32, -0.2f32)
+    let rd = pe_math.Vec3.new(0.0f32, 1.6f32, -3.0f32).sub(ro).normalize()
+    let ray_dn = j_obj_kv([
+        ("type", j_str("pointerdown")), ("id", j_str("xr-r")), ("device", j_str("xr-controller")), ("hand", j_str("right")),
+        ("xrRay", j_obj_kv([("origin", j_f32_arr3(ro.to_array())), ("direction", j_f32_arr3(rd.to_array()))])),
+    ])
+    assert s.event_in_world(ray_dn.clone(), terrain)?
+    assert s.event_in_world(j_set(ray_dn, "type", j_str("pointerup")), terrain)?
+    s.step_program(mut p, j_empty_obj(), view, 48.0f32, .Some(vp_l))?
+    assert p.pings == 1u64
+
+    // 4) Curved XR diegetic panel laser hover -> reticle quad!
+    let dieg = Diegetic.from_json(j_obj_kv([
+        ("center", j_arr([j_f64(0.0f64), j_f64(1.6f64), j_f64(-2.0f64)])),
+        ("orientation", j_arr([j_f64(0.0f64), j_f64(0.0f64), j_f64(0.0f64), j_f64(1.0f64)])),
+        ("width", j_f64(1.6f64)),
+        ("height", j_f64(0.9f64)),
+        ("curvatureRadius", j_f64(2.0f64)),
+        ("segments", j_u64(8u64)),
+    ]))?
+    s.set_diegetic(.Some(dieg))?
+    p.playing = false
+    s.step_program(mut p, j_empty_obj(), view, 64.0f32, .Some(vp_mat))?
+    let a_dieg = Atlas.from_package(s.package)?
+    a_dieg.prepare(s)?
+    assert a_dieg.panels.len() > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 4. `tests/reader.rs` + `tests/settings.rs`: Screen Reader Mode, Bulk `"value"`,
+//    Incremental `Tree.elements_diff`, `Field.lines_for`, Contrast & Reduced-Motion `@media`
+// ---------------------------------------------------------------------------
+
+test "reader_screen_reader_bulk_value_elements_diff_and_settings_media_queries" {
+    let css = "screen{flex-direction:column;width:300px;height:120px}#sc{width:300px;height:80px;overflow:scroll;flex-direction:column}.row{height:40px;flex-shrink:0}#visitor{width:200px;height:30px;font-size:16px}#vol{width:200px;height:20px}@media (prefers-contrast: more){#vol{border:2px solid #ffffff}}@media (prefers-reduced-motion: reduce){#visitor{color:#00ff00}}"
+    let s = Surface.new(txr_pkg(css)?)
+    let build_roots = |visitor_val: str, vol_val: f64| -> Vec<Piece> {
+        let rows = Vec.new<Piece>()
+        for i in 0u64..10u64 {
+            rows.push(Piece.element("button", j_obj_kv([("id", j_str("row${fmt_u64(i)}")), ("class", j_str("row"))]), "Row ${fmt_u64(i)}", Vec.new<Piece>()))
+        }
+        let sch = Vec.new<Piece>()
+        sch.push(Piece.element("input", j_obj_kv([("id", j_str("visitor")), ("value", j_str(visitor_val)), ("onInput", j_str("v"))]), "", Vec.new<Piece>()))
+        sch.push(Piece.element("slider", j_obj_kv([("id", j_str("vol")), ("min", j_f64(0.0f64)), ("max", j_f64(100.0f64)), ("value", j_f64(vol_val)), ("onChange", j_str("s"))]), "", Vec.new<Piece>()))
+        sch.push(Piece.element("panel", j_obj_kv([("id", j_str("sc"))]), "", move rows))
+        let r = Vec.new<Piece>()
+        r.push(Piece.element("screen", j_obj_kv([("id", j_str("root"))]), "", move sch))
+        r
+    }
+
+    // Without screenReader: off-screen rows are omitted from elements!
+    let vp = Viewport.default(); vp.size = [300.0f32, 200.0f32]
+    s.update_pieces(build_roots("Ada 👩🏽‍🚀", 25.0f64), vp, 0.0f32, .None)?
+    let els_off = s.tree.elements()
+    let has_row9_off = false
+    for i in 0u64..els_off.len() { if els_off[i].about.id == "row9" { has_row9_off = true } }
+    assert !has_row9_off
+
+    // With screenReader=true: off-screen rows & structure ARE exposed, and `elements_diff` detects changes!
+    vp.screen_reader = true
+    s.update_pieces(build_roots("Ada 👩🏽‍🚀", 25.0f64), vp, 16.0f32, .None)?
+    let els_on = s.tree.elements()
+    let has_row9_on = false
+    for i in 0u64..els_on.len() { if els_on[i].about.id == "row9" { has_row9_on = true } }
+    assert has_row9_on
+    let (els_same, reused_same) = s.tree.elements_diff(els_on.view_of())
+    assert reused_same == els_on.len() && els_same.len() == els_on.len()
+
+    // Bulk `"value"` event sets slider and text field at once!
+    assert s.event(j_obj_kv([("type", j_str("value")), ("node", j_str("vol")), ("value", j_f64(75.0f64))]))?
+    assert s.event(j_obj_kv([("type", j_str("value")), ("node", j_str("visitor")), ("value", j_str("Grace"))]))?
+    assert s.router.events.len() >= 2u64
+
+    // Field `lines` reports normalized glyph stops `[0.0 .. 1.0]`!
+    let vis_row = txr_row(s, "visitor")
+    match vis_row.get_view("lines") {
+        .Some(.List { items }) => {
+            assert items.len() >= 1u64
+            match items.get(0u64).get_view("stops") {
+                .Some(.List { items: st }) => {
+                    assert st.len() == 6u64
+                    assert (st.get(0u64).as_f64() ?? -1.0) == 0.0
+                    assert (st.get(5u64).as_f64() ?? -1.0) == 1.0
+                }
+                _ => { assert false }
+            }
+        }
+        _ => { assert false }
+    }
+
+    // `@media (prefers-contrast: more)` and `(prefers-reduced-motion: reduce)` reach controls!
+    vp.contrast = true
+    vp.reduced_motion = true
+    s.update_pieces(build_roots("Grace", 75.0f64), vp, 32.0f32, .None)?
+    let (_, reused_after) = s.tree.elements_diff(els_on.view_of())
+    assert reused_after < els_on.len()
+    let vi = s.tree.find_index("vol") ?? 0u64
+    assert s.tree.nodes[vi].paint.border_width == 2.0f32
+    let visi = s.tree.find_index("visitor") ?? 0u64
+    assert s.tree.nodes[visi].paint.color[1u64] > 0.95f32 && s.tree.nodes[visi].paint.color[0u64] < 0.05f32
+}
+
+// ---------------------------------------------------------------------------
+// 5. Faithful End-to-End Flow of `tests/e2e/ui-start-event.mjs` via `UiProgram`
+// ---------------------------------------------------------------------------
+
+priv struct UiStartProg {
+    fresh: bool
+    saved: bool
+}
+
+impl UiProgram for UiStartProg {
+    fn handle(mut p: UiStartProg, event: std.json.Value, mut ctx: UiContext) fails { UiError } {
+        let act = j_get_str(event, "action") ?? ""
+        if act == "fresh" {
+            p.fresh = true
+            ctx.command("start", j_obj_kv([("seed", j_str("session"))]))
+            ctx.send(j_obj_kv([("kind", j_str(act))]))
+        } else if act == "start" || act == "restart" {
+            if act == "restart" && p.fresh {
+                ctx.command("restart", j_obj_kv([("seed", j_str("session"))]))
+            } else {
+                ctx.command(act, j_empty_obj())
+            }
+            ctx.send(j_obj_kv([("kind", j_str(act))]))
+        } else if act == "settings" {
+            ctx.send(j_obj_kv([("kind", j_str("settings"))]))
+            p.saved = true
+        } else if act == "pause" {
+            p.saved = false
+            ctx.emit("fire", 1.0f64)
+            ctx.command("pause", j_empty_obj())
+        } else if act == "resume" {
+            ctx.send(j_obj_kv([("kind", j_str("apply"))]))
+            ctx.command("resume", j_empty_obj())
+        } else if act == "quiet" {
+            ctx.command("audio", j_obj_kv([("sound", j_bool(false))]))
+            ctx.command("start", j_empty_obj())
+        } else if act == "sound" {
+            ctx.command("audio", j_obj_kv([("sound", j_bool(true))]))
+        } else if act == "exit" {
+            ctx.command("menu", j_empty_obj())
+        }
+    }
+
+    fn view(mut p: UiStartProg, mut ctx: UiContext) -> Vec<Piece> fails { UiError } {
+        let phase = j_get_str(ctx.game, "phase") ?? "menu"
+        let ch = Vec.new<Piece>()
+        if phase == "menu" {
+            ch.push(Piece.element("button", j_obj_kv([("id", j_str("start")), ("onPress", j_str("start"))]), "Start", Vec.new<Piece>()))
+            ch.push(Piece.element("button", j_obj_kv([("id", j_str("quiet")), ("onPress", j_str("quiet"))]), "Start muted", Vec.new<Piece>()))
+            ch.push(Piece.element("button", j_obj_kv([("id", j_str("fresh")), ("onPress", j_str("fresh"))]), "New session", Vec.new<Piece>()))
+        } else if phase == "paused" {
+            let lbl = if p.saved { "Saved" } else { "Settings" }
+            ch.push(Piece.element("button", j_obj_kv([("id", j_str("settings")), ("onPress", j_str("settings"))]), lbl, Vec.new<Piece>()))
+            ch.push(Piece.element("button", j_obj_kv([("id", j_str("resume")), ("onPress", j_str("resume"))]), "Resume", Vec.new<Piece>()))
+            ch.push(Piece.element("button", j_obj_kv([("id", j_str("restart")), ("onPress", j_str("restart"))]), "Restart", Vec.new<Piece>()))
+            ch.push(Piece.element("button", j_obj_kv([("id", j_str("exit")), ("onPress", j_str("exit"))]), "Exit", Vec.new<Piece>()))
+            ch.push(Piece.element("button", j_obj_kv([("id", j_str("sound")), ("onPress", j_str("sound"))]), "Sound", Vec.new<Piece>()))
+        } else {
+            ch.push(Piece.element("button", j_obj_kv([("id", j_str("pause")), ("onPress", j_str("pause"))]), "Pause", Vec.new<Piece>()))
+            ch.push(Piece.element("button", j_obj_kv([("id", j_str("sound")), ("onPress", j_str("sound"))]), "Sound", Vec.new<Piece>()))
+        }
+        let roots = Vec.new<Piece>()
+        roots.push(Piece.element("screen", j_empty_obj(), "", move ch))
+        roots
+    }
+}
+
+priv fn txr_click_sem(
+    mut surf: Surface,
+    mut prog: UiStartProg,
+    id: str,
+    next_phase: str,
+    vp: Viewport,
+    ms: f32,
+) -> Vec<std.json.Value> fails { UiError } {
+    let sem = txr_sem(surf, id)
+    assert j_get_bool(sem, "interactive") == .Some(true)
+    let b = j_get(sem, "bounds")
+    let cx = ((j_get_f64(b, "x") ?? 0.0) + (j_get_f64(b, "width") ?? 0.0) * 0.5).to_f32()
+    let cy = ((j_get_f64(b, "y") ?? 0.0) + (j_get_f64(b, "height") ?? 0.0) * 0.5).to_f32()
+    assert surf.event(j_obj_kv([("type", j_str("pointerdown")), ("x", j_f32(cx)), ("y", j_f32(cy))]))?
+    assert surf.event(j_obj_kv([("type", j_str("pointerup")), ("x", j_f32(cx)), ("y", j_f32(cy))]))?
+    surf.step_program(mut prog, j_obj_kv([("phase", j_str(next_phase))]), vp, ms, .None)?
+    surf.take_commands()
+}
+
+test "e2e_ui_start_event_mjs_semantics_clicks_and_command_packets" {
+    let css = "screen{padding:16px;gap:12px}button{width:170px;height:46px;background:#283644;color:white}"
+    let s = Surface.new(txr_pkg(css)?)
+    let p = UiStartProg { fresh: false, saved: false }
+    let vp = Viewport.default(); vp.size = [640.0f32, 400.0f32]
+    let atlas = Atlas.from_package(s.package)?
+
+    // Frame 0: menu
+    s.step_program(mut p, j_obj_kv([("phase", j_str("menu"))]), vp, 0.0f32, .None)?
+    atlas.prepare(s)?
+    assert atlas.dropped == 0u64 && atlas.quads.len() > 0u64
+
+    // 1) Click `start` -> emits platform("start") + event({kind:"start"})
+    let c1 = txr_click_sem(mut s, mut p, "start", "playing", vp, 16.0f32)?
+    assert c1.len() == 2u64
+    assert j_get_str(c1[0u64], "kind") == .Some("platform") && j_get_str(c1[0u64], "name") == .Some("start")
+    assert j_get_str(c1[1u64], "kind") == .Some("event") && j_get_str(j_get(c1[1u64], "event"), "kind") == .Some("start")
+
+    // 2) Click `pause` -> emits input("fire") + platform("pause"), switches to paused screen
+    let c2 = txr_click_sem(mut s, mut p, "pause", "paused", vp, 32.0f32)?
+    assert c2.len() == 2u64
+    assert j_get_str(c2[0u64], "kind") == .Some("input") && j_get_str(c2[0u64], "name") == .Some("fire")
+    assert j_get_str(c2[1u64], "kind") == .Some("platform") && j_get_str(c2[1u64], "name") == .Some("pause")
+
+    // 3) Click `settings` while paused -> emits event({kind:"settings"}) & updates accessible name to "Saved"!
+    let c3 = txr_click_sem(mut s, mut p, "settings", "paused", vp, 48.0f32)?
+    assert c3.len() == 1u64 && j_get_str(j_get(c3[0u64], "event"), "kind") == .Some("settings")
+    assert j_get_str(txr_sem(s, "settings"), "name") == .Some("Saved")
+
+    // 4) Click `resume` -> emits event({kind:"apply"}) + platform("resume")
+    let c4 = txr_click_sem(mut s, mut p, "resume", "playing", vp, 64.0f32)?
+    assert c4.len() == 2u64
+    assert j_get_str(j_get(c4[0u64], "event"), "kind") == .Some("apply")
+    assert j_get_str(c4[1u64], "name") == .Some("resume")
+
+    // 5) Pause -> Exit -> menu -> Fresh -> emits start({seed:"session"}) + event({kind:"fresh"})
+    let _ = txr_click_sem(mut s, mut p, "pause", "paused", vp, 80.0f32)?
+    let c_exit = txr_click_sem(mut s, mut p, "exit", "menu", vp, 96.0f32)?
+    assert c_exit.len() == 1u64 && j_get_str(c_exit[0u64], "name") == .Some("menu")
+    let c_fresh = txr_click_sem(mut s, mut p, "fresh", "playing", vp, 112.0f32)?
+    assert c_fresh.len() == 2u64
+    assert j_get_str(c_fresh[0u64], "name") == .Some("start")
+    assert j_get_str(j_get(c_fresh[0u64], "data"), "seed") == .Some("session")
+    assert j_get_str(j_get(c_fresh[1u64], "event"), "kind") == .Some("fresh")
+
+    // 6) Pause -> Restart while fresh=true -> emits restart({seed:"session"}) + event({kind:"restart"})
+    let _ = txr_click_sem(mut s, mut p, "pause", "paused", vp, 128.0f32)?
+    let c_rest = txr_click_sem(mut s, mut p, "restart", "playing", vp, 144.0f32)?
+    assert c_rest.len() == 2u64 && j_get_str(c_rest[0u64], "name") == .Some("restart")
+    assert j_get_str(j_get(c_rest[0u64], "data"), "seed") == .Some("session")
+
+    // 7) Exit -> Quiet (audio:false + start) -> Sound (audio:true)
+    let _ = txr_click_sem(mut s, mut p, "pause", "paused", vp, 160.0f32)?
+    let _ = txr_click_sem(mut s, mut p, "exit", "menu", vp, 176.0f32)?
+    let c_quiet = txr_click_sem(mut s, mut p, "quiet", "playing", vp, 192.0f32)?
+    assert c_quiet.len() == 2u64
+    assert j_get_str(c_quiet[0u64], "name") == .Some("audio") && j_get_bool(j_get(c_quiet[0u64], "data"), "sound") == .Some(false)
+    assert j_get_str(c_quiet[1u64], "name") == .Some("start")
+    let c_snd = txr_click_sem(mut s, mut p, "sound", "playing", vp, 208.0f32)?
+    assert c_snd.len() == 1u64 && j_get_str(c_snd[0u64], "name") == .Some("audio")
+    assert j_get_bool(j_get(c_snd[0u64], "data"), "sound") == .Some(true)
+    atlas.prepare(s)?
+    assert atlas.dropped == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 6. `tests/example.rs`: Full Toolkit Screen Across Devices & Player Settings
+//    (Contrast, TextScale, Theme Switching, Narrow Scaled RTL Phone View)
+// ---------------------------------------------------------------------------
+
+priv struct CampProg {
+    page: str
+    theme: str
+    size: str
+    note: str
+    bag: Vec<Option<str>>
+    ask: bool
+}
+
+impl UiProgram for CampProg {
+    fn handle(mut p: CampProg, event: std.json.Value, mut ctx: UiContext) fails { UiError } {
+        let act = j_get_str(event, "action") ?? ""
+        let det = j_get(event, "detail")
+        if act == "page" {
+            if j_get_str(det, "value") is .Some(v) { p.page = v }
+        } else if act == "size" {
+            if j_get_str(det, "value") is .Some(v) {
+                p.size = v.clone()
+                let sc = if v == "1.25" { 1.25f64 } else { 1.0f64 }
+                ctx.command("settings", j_obj_kv([("textScale", j_f64(sc))]))
+            }
+        } else if act == "theme" {
+            if j_get_str(det, "value") is .Some(v) {
+                p.theme = v.clone()
+                ctx.command("settings", j_obj_kv([("theme", j_str(v))]))
+            }
+        } else if act == "note" {
+            if j_get_str(det, "text") is .Some(t) { p.note = t }
+        } else if act == "ask" { p.ask = true }
+        else if act == "clear" {
+            p.ask = false
+            for i in 0u64..p.bag.len() { p.bag[i] = .None }
+        } else if act == "cancel" { p.ask = false }
+        else if act == "move" {
+            let fi = j_get_u64(j_get(det, "data"), "index") ?? 0u64
+            let ti = j_get_u64(event, "value") ?? 0u64
+            let a_opt: Option<str> = match p.bag[fi] { .Some(s) => .Some(s.clone()), .None => .None }
+            let b_opt: Option<str> = match p.bag[ti] { .Some(s) => .Some(s.clone()), .None => .None }
+            p.bag[fi] = move b_opt
+            p.bag[ti] = move a_opt
+        }
+    }
+
+    fn view(mut p: CampProg, mut _ctx: UiContext) -> Vec<Piece> fails { UiError } {
+        let tabs_ch = Vec.new<Piece>()
+        tabs_ch.push(Piece.element("tab", j_obj_kv([("id", j_str("tab-pack")), ("value", j_str("pack"))]), "Pack", Vec.new<Piece>()))
+        tabs_ch.push(Piece.element("tab", j_obj_kv([("id", j_str("tab-journal")), ("value", j_str("journal"))]), "Journal", Vec.new<Piece>()))
+        tabs_ch.push(Piece.element("tab", j_obj_kv([("id", j_str("tab-options")), ("value", j_str("options"))]), "Options", Vec.new<Piece>()))
+
+        let slots = Vec.new<Piece>()
+        for i in 0u64..p.bag.len() {
+            let has = p.bag[i] is .Some(_)
+            let lbl = match p.bag[i] { .Some(s) => s, .None => "" }
+            slots.push(Piece.element("button", j_obj_kv([
+                ("id", j_str("bag-${fmt_u64(i)}")), ("class", j_str("slot")), ("value", j_u64(i)),
+                ("draggable", j_bool(has)), ("dragData", j_obj_kv([("index", j_u64(i))])),
+                ("dropTarget", j_bool(true)), ("onDrop", j_str("move")),
+            ]), lbl, Vec.new<Piece>()))
+        }
+        let pack_ch = Vec.new<Piece>()
+        pack_ch.push(Piece.element("panel", j_obj_kv([("id", j_str("grid")), ("spatial", j_bool(true))]), "", move slots))
+        pack_ch.push(Piece.element("text", j_obj_kv([("id", j_str("purse"))]), "Carry rope and lamp for the trail ahead", Vec.new<Piece>()))
+        pack_ch.push(Piece.element("button", j_obj_kv([("id", j_str("reset")), ("onPress", j_str("ask"))]), "Empty", Vec.new<Piece>()))
+
+        let jrn_ch = Vec.new<Piece>()
+        jrn_ch.push(Piece.element("textarea", j_obj_kv([("id", j_str("note")), ("value", j_str(p.note)), ("onInput", j_str("note"))]), "", Vec.new<Piece>()))
+
+        let sz_opts = Vec.new<Piece>()
+        sz_opts.push(Piece.element("option", j_obj_kv([("value", j_str("1"))]), "Normal", Vec.new<Piece>()))
+        sz_opts.push(Piece.element("option", j_obj_kv([("value", j_str("1.25"))]), "Large", Vec.new<Piece>()))
+        let th_opts = Vec.new<Piece>()
+        th_opts.push(Piece.element("option", j_obj_kv([("value", j_str("dusk"))]), "Dusk", Vec.new<Piece>()))
+        th_opts.push(Piece.element("option", j_obj_kv([("value", j_str("noon"))]), "Noon", Vec.new<Piece>()))
+        let opt_ch = Vec.new<Piece>()
+        opt_ch.push(Piece.element("select", j_obj_kv([("id", j_str("size")), ("value", j_str(p.size)), ("onChange", j_str("size"))]), "", move sz_opts))
+        opt_ch.push(Piece.element("select", j_obj_kv([("id", j_str("theme")), ("value", j_str(p.theme)), ("onChange", j_str("theme"))]), "", move th_opts))
+
+        let sch = Vec.new<Piece>()
+        sch.push(Piece.element("tabs", j_obj_kv([("id", j_str("pages")), ("value", j_str(p.page)), ("onChange", j_str("page"))]), "", move tabs_ch))
+        sch.push(Piece.element("tabpanel", j_obj_kv([("id", j_str("p-pack")), ("tabs", j_str("pages")), ("value", j_str("pack"))]), "", move pack_ch))
+        sch.push(Piece.element("tabpanel", j_obj_kv([("id", j_str("p-journal")), ("tabs", j_str("pages")), ("value", j_str("journal"))]), "", move jrn_ch))
+        sch.push(Piece.element("tabpanel", j_obj_kv([("id", j_str("p-options")), ("tabs", j_str("pages")), ("value", j_str("options"))]), "", move opt_ch))
+        if p.ask {
+            let dch = Vec.new<Piece>()
+            dch.push(Piece.element("button", j_obj_kv([("id", j_str("cancel")), ("onPress", j_str("cancel"))]), "Keep", Vec.new<Piece>()))
+            dch.push(Piece.element("button", j_obj_kv([("id", j_str("confirm")), ("onPress", j_str("clear"))]), "Clear", Vec.new<Piece>()))
+            sch.push(Piece.element("dialog", j_obj_kv([("id", j_str("warning")), ("onDismiss", j_str("cancel"))]), "", move dch))
+        }
+        let roots = Vec.new<Piece>()
+        roots.push(Piece.element("screen", j_obj_kv([("id", j_str("camp"))]), "", move sch))
+        roots
+    }
+}
+
+test "example_full_toolkit_screen_devices_and_player_settings" {
+    let css = ":root{--ink:#eeeeee;--bg:#1c2228}screen{width:100%;height:100%;flex-direction:column;gap:8px;padding:10px;background:var(--bg);color:var(--ink)}tabs{flex-direction:row;gap:6px}tab{width:90px;height:30px;font-size:18px}#grid{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;width:100%}.slot{height:44px;background:#2a343d;color:var(--ink)}#purse{width:100%;font-size:16px}textarea{width:300px;height:100px}select{width:160px;height:32px}option{height:28px}dialog{position:absolute;left:100px;top:80px;width:240px;height:120px;background:#332222}@media (prefers-contrast: more){.slot{border:2px solid var(--ink)}}"
+    let pkg = txr_pkg(css)?
+    let noon = Fields.new()
+    let _ = noon.insert("--ink", "#111111")
+    let _ = noon.insert("--bg", "#f5f2ea")
+    let _ = pkg.config.themes.insert("noon", move noon)
+    let s = Surface.new(move pkg)
+    let bag = Vec.new<Option<str>>()
+    bag.push(.Some("rope")); bag.push(.Some("lamp")); bag.push(.None); bag.push(.None)
+    let p = CampProg { page: "pack", theme: "dusk", size: "1", note: "Day 1", bag: move bag, ask: false }
+    let wide = Viewport.default(); wide.size = [960.0f32, 600.0f32]
+    s.step_program(mut p, j_empty_obj(), wide, 0.0f32, .None)?
+
+    // 1) Dialog 3-way dismiss & confirm clear + shoulder tab to journal (IME + paste) + options settings commands
+    let _ = s.event(j_obj_kv([("type", j_str("activate")), ("node", j_str("reset"))]))?
+    s.step_program(mut p, j_empty_obj(), wide, 16.0f32, .None)?
+    assert p.ask && s.router.input.focus == "cancel"
+    let _ = s.event(j_obj_kv([("type", j_str("key")), ("key", j_str("Tab"))]))?
+    let _ = s.event(j_obj_kv([("type", j_str("key")), ("key", j_str("Enter"))]))?
+    s.step_program(mut p, j_empty_obj(), wide, 32.0f32, .None)?
+    assert !p.ask && (p.bag[0u64] is .None)
+
+    // Switch to Journal via gamepad shoulder key & compose IME + paste BiDi text
+    let _ = s.event(j_obj_kv([("type", j_str("gamepad")), ("key", j_str("TabNext"))]))?
+    s.step_program(mut p, j_empty_obj(), wide, 48.0f32, .None)?
+    assert p.page == "journal"
+    let _ = s.event(j_obj_kv([("type", j_str("focus")), ("node", j_str("note"))]))?
+    let _ = s.event(j_obj_kv([("type", j_str("key")), ("key", j_str("End")), ("control", j_bool(true))]))?
+    let _ = s.event(j_obj_kv([("type", j_str("key")), ("key", j_str("Enter"))]))?
+    let _ = s.event(j_obj_kv([("type", j_str("composition")), ("text", j_str("ming"))]))?
+    let _ = s.event(j_obj_kv([("type", j_str("compositionend")), ("text", j_str("明"))]))?
+    let _ = s.event(j_obj_kv([("type", j_str("paste")), ("text", j_str(" שלום"))]))?
+    s.step_program(mut p, j_empty_obj(), wide, 64.0f32, .None)?
+    assert p.note == "Day 1\n明 שלום"
+
+    // Switch to Options & select textScale=1.25 and theme="noon" -> emits platform settings commands!
+    let _ = s.event(j_obj_kv([("type", j_str("gamepad")), ("key", j_str("TabNext"))]))?
+    s.step_program(mut p, j_empty_obj(), wide, 80.0f32, .None)?
+    let _ = s.event(j_obj_kv([("type", j_str("activate")), ("node", j_str("size"))]))?
+    let _ = s.event(j_obj_kv([("type", j_str("key")), ("key", j_str("ArrowDown"))]))?
+    let _ = s.event(j_obj_kv([("type", j_str("key")), ("key", j_str("Enter"))]))?
+    s.step_program(mut p, j_empty_obj(), wide, 96.0f32, .None)?
+    let _ = s.event(j_obj_kv([("type", j_str("activate")), ("node", j_str("theme"))]))?
+    let _ = s.event(j_obj_kv([("type", j_str("key")), ("key", j_str("ArrowDown"))]))?
+    let _ = s.event(j_obj_kv([("type", j_str("key")), ("key", j_str("Enter"))]))?
+    s.step_program(mut p, j_empty_obj(), wide, 112.0f32, .None)?
+    let cmds = s.take_commands()
+    assert cmds.len() == 2u64
+    assert j_get_f64(j_get(cmds[0u64], "data"), "textScale") == .Some(1.25f64)
+    assert j_get_str(j_get(cmds[1u64], "data"), "theme") == .Some("noon")
+
+    // 2) Contrast, textScale=1.5, theme="noon", AND narrow scaled Arabic RTL phone viewport!
+    p.page = "pack"
+    let plain_ink = s.tree.nodes[s.tree.find_index("camp") ?? 0u64].paint.color
+    wide.contrast = true
+    wide.text_scale = 1.5f32
+    wide.theme = "noon"
+    s.step_program(mut p, j_empty_obj(), wide, 128.0f32, .None)?
+    assert s.tree.nodes[s.tree.find_index("tab-pack") ?? 0u64].paint.text.size == 27.0f32
+    assert s.tree.nodes[s.tree.find_index("camp") ?? 0u64].paint.color[0u64] < plain_ink[0u64] - 0.5f32
+    assert s.tree.nodes[s.tree.find_index("bag-2") ?? 0u64].paint.border_width == 2.0f32
+
+    let phone = Viewport.default()
+    phone.size = [640.0f32, 900.0f32]
+    phone.scale = 1.6f32
+    phone.locale = "ar"
+    s.step_program(mut p, j_empty_obj(), phone, 144.0f32, .None)?
+    assert s.tree.nodes[s.tree.find_index("purse") ?? 0u64].paint.text.rtl
+    let atlas = Atlas.from_package(s.package)?
+    atlas.prepare(s)?
+    assert atlas.dropped == 0u64
+}

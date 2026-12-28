@@ -1,0 +1,1237 @@
+/// Pure-Venom (`caps: []`, `@deterministic`, zero FFI, zero `std.Unsafe`) GPU bake chunk
+/// extraction, binary scene/row transport codec, and `path_bake.wgsl` (`path_bake`,
+/// `path_air`, `path_mirror`) result ingestion for `SceneBakeSession`.
+///
+/// Allows `targets/pe/src/job_worker.blood` (`work_scene_bake`) to execute EVERY surface,
+/// air-probe, and reflection-volume ray on the real Metal/Vulkan/DX12 GPU via the warm
+/// authoring `psychoengine-player --preview-worker` (`op: "light-bake-init"` / `"light-bake-chunk"`),
+/// preserving cooperative per-chunk progress, cancellation (`parts.bin`), partial rebake
+/// (`kept`/`traced`), and resume (`carried`).
+namespace pe_light_baker
+
+// ---------------------------------------------------------------------------
+// Binary Transport Codec (`PGBS1` Scene + Raw Little-Endian `f32` Row Buffers)
+// ---------------------------------------------------------------------------
+
+priv const GPU_BAKE_SCENE_MAGIC: u32 = 0x3153_4247u32 // "GBS1"
+
+priv fn gbc_push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+priv fn gbc_push_f32(mut out: Vec<u8>, v: f32) {
+    gbc_push_u32(mut out, std.f32.to_bits(v))
+}
+
+priv fn gbc_push_vec3(mut out: Vec<u8>, v: pe_math.Vec3) {
+    gbc_push_f32(mut out, v.x)
+    gbc_push_f32(mut out, v.y)
+    gbc_push_f32(mut out, v.z)
+}
+
+priv fn gbc_read_u32(raw: [u8], mut pos: u64) -> Result<u32, str> {
+    if pos + 4u64 > raw.len() { return .Err("unexpected EOF reading u32 in bake binary") }
+    let v = raw[pos].to_u32()
+        | (raw[pos + 1u64].to_u32() << 8u32)
+        | (raw[pos + 2u64].to_u32() << 16u32)
+        | (raw[pos + 3u64].to_u32() << 24u32)
+    pos += 4u64
+    .Ok(v)
+}
+
+priv fn gbc_read_f32(raw: [u8], mut pos: u64) -> Result<f32, str> {
+    let w = gbc_read_u32(raw, mut pos)?
+    .Ok(std.f32.from_bits(w))
+}
+
+priv fn gbc_read_vec3(raw: [u8], mut pos: u64) -> Result<pe_math.Vec3, str> {
+    let x = gbc_read_f32(raw, mut pos)?
+    let y = gbc_read_f32(raw, mut pos)?
+    let z = gbc_read_f32(raw, mut pos)?
+    .Ok(pe_math.Vec3.new(x, y, z))
+}
+
+/// Decoded static triangle record sent to the GPU bake host.
+@derive(Copy)
+pub struct GpuBakeTriPacket {
+    pub orig_id: u32
+    pub v0: pe_math.Vec3
+    pub v1: pe_math.Vec3
+    pub v2: pe_math.Vec3
+    pub n0: pe_math.Vec3
+    pub n1: pe_math.Vec3
+    pub n2: pe_math.Vec3
+    pub uv0: [f32; 2]
+    pub uv1: [f32; 2]
+    pub uv2: [f32; 2]
+    pub mat_idx: u32
+    pub group_id: u32
+}
+
+/// Decoded static scene packet sent once per bake via `"light-bake-init"`.
+pub struct GpuBakeScenePacket {
+    pub orig_tri_count: u32
+    pub tris: Vec<GpuBakeTriPacket>
+    pub mats: Vec<BakeMat>
+}
+
+/// Encodes all non-moving triangles and materials of `scene` into exact binary `GBS1` format
+/// preserving original `BakeScene.tris` indices (`orig_id`) so GPU `path_bake` `CoverSpot.tri_id`
+/// maps 1:1 to BVH leaf indices!
+@deterministic
+pub fn encode_bake_scene_bin(scene: BakeScene) -> Vec<u8> {
+    let static_n = 0u64
+    for i in 0u64..scene.tris.len() {
+        if !scene.tris[i].moving { static_n += 1u64 }
+    }
+    let out = Vec.with_capacity<u8>(16u64 + static_n * 108u64 + scene.mats.len() * 44u64)
+    gbc_push_u32(mut out, GPU_BAKE_SCENE_MAGIC)
+    gbc_push_u32(mut out, scene.tris.len().to_u32())
+    gbc_push_u32(mut out, static_n.to_u32())
+    gbc_push_u32(mut out, scene.mats.len().to_u32())
+    for i in 0u64..scene.tris.len() {
+        let tr = scene.tris[i]
+        if tr.moving { continue }
+        let v1 = tr.v0.add(tr.e1)
+        let v2 = tr.v0.add(tr.e2)
+        let group_id = if tr.part_idx != unwrap.NONE_U32 {
+            tr.part_idx
+        } else {
+            1_000_000u32 + tr.mat_idx
+        }
+        gbc_push_u32(mut out, i.to_u32())
+        gbc_push_vec3(mut out, tr.v0)
+        gbc_push_vec3(mut out, v1)
+        gbc_push_vec3(mut out, v2)
+        gbc_push_vec3(mut out, tr.n0)
+        gbc_push_vec3(mut out, tr.n1)
+        gbc_push_vec3(mut out, tr.n2)
+        gbc_push_f32(mut out, tr.uv0[0u64]); gbc_push_f32(mut out, tr.uv0[1u64])
+        gbc_push_f32(mut out, tr.uv1[0u64]); gbc_push_f32(mut out, tr.uv1[1u64])
+        gbc_push_f32(mut out, tr.uv2[0u64]); gbc_push_f32(mut out, tr.uv2[1u64])
+        gbc_push_u32(mut out, tr.mat_idx)
+        gbc_push_u32(mut out, group_id)
+    }
+    for i in 0u64..scene.mats.len() {
+        let m = scene.mats[i]
+        gbc_push_vec3(mut out, m.albedo)
+        gbc_push_vec3(mut out, m.emission)
+        gbc_push_f32(mut out, m.roughness)
+        gbc_push_f32(mut out, m.metallic)
+        gbc_push_u32(mut out, if m.is_glass { 1u32 } else { 0u32 })
+        gbc_push_f32(mut out, m.ior)
+        gbc_push_f32(mut out, m.opacity)
+    }
+    out
+}
+
+/// Decodes a `GBS1` binary scene packet inside the authoring preview worker.
+pub fn decode_bake_scene_bin(raw: [u8]) -> Result<GpuBakeScenePacket, str> {
+    let pos = 0u64
+    let magic = gbc_read_u32(raw, mut pos)?
+    if magic != GPU_BAKE_SCENE_MAGIC { return .Err("invalid GBS1 bake scene header") }
+    let orig_tri_count = gbc_read_u32(raw, mut pos)?
+    let static_n = gbc_read_u32(raw, mut pos)?.to_u64()
+    let mat_n = gbc_read_u32(raw, mut pos)?.to_u64()
+    let tris = Vec.with_capacity<GpuBakeTriPacket>(static_n)
+    for _ in 0u64..static_n {
+        let orig_id = gbc_read_u32(raw, mut pos)?
+        let v0 = gbc_read_vec3(raw, mut pos)?
+        let v1 = gbc_read_vec3(raw, mut pos)?
+        let v2 = gbc_read_vec3(raw, mut pos)?
+        let n0 = gbc_read_vec3(raw, mut pos)?
+        let n1 = gbc_read_vec3(raw, mut pos)?
+        let n2 = gbc_read_vec3(raw, mut pos)?
+        let u0 = gbc_read_f32(raw, mut pos)?; let w0 = gbc_read_f32(raw, mut pos)?
+        let u1 = gbc_read_f32(raw, mut pos)?; let w1 = gbc_read_f32(raw, mut pos)?
+        let u2 = gbc_read_f32(raw, mut pos)?; let w2 = gbc_read_f32(raw, mut pos)?
+        let mat_idx = gbc_read_u32(raw, mut pos)?
+        let group_id = gbc_read_u32(raw, mut pos)?
+        tris.push(GpuBakeTriPacket {
+            orig_id, v0, v1, v2, n0, n1, n2
+            uv0: [u0, w0], uv1: [u1, w1], uv2: [u2, w2]
+            mat_idx, group_id
+        })
+    }
+    let mats = Vec.with_capacity<BakeMat>(mat_n)
+    for _ in 0u64..mat_n {
+        let albedo = gbc_read_vec3(raw, mut pos)?
+        let emission = gbc_read_vec3(raw, mut pos)?
+        let roughness = gbc_read_f32(raw, mut pos)?
+        let metallic = gbc_read_f32(raw, mut pos)?
+        let is_glass = gbc_read_u32(raw, mut pos)? != 0u32
+        let ior = gbc_read_f32(raw, mut pos)?
+        let opacity = gbc_read_f32(raw, mut pos)?
+        mats.push(BakeMat { albedo, emission, roughness, metallic, is_glass, ior, opacity })
+    }
+    .Ok(GpuBakeScenePacket { orig_tri_count, tris: move tris, mats: move mats })
+}
+
+/// Encodes a flat `f32` array into raw little-endian bytes for zero-loss GPU IPC.
+pub fn encode_gpu_f32_bin(vals: [f32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(vals.len() * 4u64)
+    for i in 0u64..vals.len() { gbc_push_f32(mut out, vals[i]) }
+    out
+}
+
+/// Decodes raw little-endian `f32` bytes returned by the GPU bake host.
+pub fn decode_gpu_f32_bin(raw: [u8]) -> Result<Vec<f32>, str> {
+    if (raw.len() & 3u64) != 0u64 { return .Err("unaligned f32 GPU bake payload") }
+    let n = raw.len() / 4u64
+    let out = Vec.with_capacity<f32>(n)
+    let pos = 0u64
+    for _ in 0u64..n {
+        out.push(gbc_read_f32(raw, mut pos)?)
+    }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// GPU Bake Work Item & Cooperative State Machine (`path_bake`, `path_air`, `path_mirror`)
+// ---------------------------------------------------------------------------
+
+/// One GPU compute dispatch chunk yielded by `SceneBakeSession.next_gpu_work`.
+pub enum BakeGpuChunk {
+    /// Dispatch `path_bake.wgsl::path_bake` (`rows`: `item_count * 28` floats; spots hold original `tri_id`).
+    Surface {
+        part_index: u64
+        place: u32
+        is_probe: bool
+        samples: u32
+        bounces: u32
+        seed: u32
+        clamp: Option<f32>
+        rows: Vec<f32>
+        item_count: u32
+    }
+    /// Dispatch `path_bake.wgsl::path_air` (`rows`: `item_count * 36` floats).
+    Air {
+        is_look: bool
+        samples: u32
+        bounces: u32
+        seed: u32
+        clamp: Option<f32>
+        reach: f32
+        rows: Vec<f32>
+        item_count: u32
+    }
+    /// Dispatch `path_bake.wgsl::path_mirror` (`rows`: `item_count * 8` floats).
+    Mirror {
+        vol_index: u64
+        is_probe: bool
+        samples: u32
+        bounces: u32
+        seed: u32
+        clamp: Option<f32>
+        rows: Vec<f32>
+        item_count: u32
+    }
+    /// Immediate session step without GPU dispatch (e.g., incremental part kept whole or `AllDone`).
+    StepReady {
+        step: BakeStepResult
+    }
+}
+
+/// Active GPU state tracked inside `SceneBakeSession` across chunked GPU dispatches.
+priv enum GpuBakeDriverState {
+    Idle
+    /// Waiting for GPU incremental change-probe results (`path_bake` with `<= 32` samples).
+    SurfaceProbe {
+        part_idx: u64
+        cover: Cover
+        prev_words: Vec<u32>
+        near: Vec<bool>
+        probe_list: Vec<CoverTexel>
+        probe_samples: u32
+    }
+    /// Streaming full-sample surface texel chunks for one part (`path_bake`).
+    SurfaceBake {
+        part_idx: u64
+        cover: Cover
+        field: Field
+        stays: Option<Stays>
+        to_trace: Vec<CoverTexel>
+        cursor: u64
+        batch_len: u64
+        noise_sum: f64
+        noise_count: u64
+        bright_sum: f64
+        dropped_sum: f64
+    }
+    /// Streaming 7-offset candidate wall-avoidance probes (`path_air`, `bounces = 0`).
+    AirLook {
+        air: Air
+        total_candidates: u64
+        cursor: u64
+        batch_len: u64
+        reach: f32
+        buried_shares: Vec<f32>
+        min_walls: Vec<f32>
+    }
+    /// Streaming settled air-probe lighting (`path_air`, full `bounces`).
+    AirLight {
+        air: Air
+        chosen_pos: Vec<pe_math.Vec3>
+        valid_flags: Vec<bool>
+        moved_flags: Vec<bool>
+        cursor: u64
+        batch_len: u64
+        reach: f32
+        samples: u32
+        packed_probes: Vec<u32>
+        inside_count: u64
+    }
+    /// Waiting for GPU reflection-volume incremental reuse probe (`path_mirror`, 8 samples).
+    MirrorProbe {
+        mirror: Mirror
+        vol_idx: u64
+        old_base: u64
+        probe_indices: Vec<u64>
+        cubes_out: Vec<u32>
+        inside_ids: Vec<str>
+    }
+    /// Streaming cubemap face texel chunks for volume `vol_idx` (`path_mirror`).
+    MirrorBake {
+        mirror: Mirror
+        vol_idx: u64
+        cursor: u64
+        batch_len: u64
+        samples: u32
+        mip0: Vec<pe_math.Vec3>
+        seen_total: u64
+        cubes_out: Vec<u32>
+        inside_ids: Vec<str>
+    }
+}
+
+priv fn gpu_part_near_tiles(part: BakePart, tris: [BakeTri], texels: [CoverTexel], change_boxes: [[f32; 6]]) -> Vec<bool> {
+    let dims = again_tiles_dims(part.block.size)
+    let out = Vec.filled<bool>(dims[0u64] * dims[1u64], false)
+    let relevant = Vec.new<[f32; 6]>()
+    for ci in 0u64..change_boxes.len() {
+        if aabb_near_change(part.bounds, change_boxes[ci]) {
+            relevant.push(change_boxes[ci])
+        }
+    }
+    if relevant.is_empty() { return out }
+    let w = part.block.size[0u64]
+    for ti in 0u64..texels.len() {
+        let t = texels[ti]
+        let tile_i = again_tile_idx([t.index % w, t.index / w], part.block.size)
+        if out[tile_i] { continue }
+        let sp = t.spots[0u64]
+        let tri = tris[sp.tri_id.to_u64()]
+        let p = tri.v0.add(tri.e1.scale(sp.u)).add(tri.e2.scale(sp.v))
+        let pb: [f32; 6] = [p.x, p.y, p.z, p.x, p.y, p.z]
+        for ri in 0u64..relevant.len() {
+            if aabb_near_change(pb, relevant[ri]) { out[tile_i] = true; break }
+        }
+    }
+    out
+}
+
+priv fn pack_surface_rows(texels: [CoverTexel]) -> Vec<f32> {
+    let out = Vec.filled<f32>(texels.len() * 28u64, 0.0f32)
+    for i in 0u64..texels.len() {
+        let base = i * 28u64
+        let t = texels[i]
+        for q in 0u64..4u64 {
+            let sp = t.spots[q]
+            out[base + q * 3u64] = std.f32.from_bits(sp.tri_id)
+            out[base + q * 3u64 + 1u64] = sp.u
+            out[base + q * 3u64 + 2u64] = sp.v
+        }
+    }
+    out
+}
+
+priv fn pack_air_candidate_rows(air: Air, first: u64, count: u64) -> Vec<f32> {
+    let step = pe_math.Vec3.from_array(air.step)
+    let sides: [pe_math.Vec3; 7] = [
+        pe_math.Vec3.zero(),
+        pe_math.Vec3.unit_y(), pe_math.Vec3.unit_y().neg(),
+        pe_math.Vec3.unit_x(), pe_math.Vec3.unit_x().neg(),
+        pe_math.Vec3.unit_z(), pe_math.Vec3.unit_z().neg(),
+    ]
+    let out = Vec.filled<f32>(count * 36u64, 0.0f32)
+    for k in 0u64..count {
+        let idx = first + k
+        let pi = idx / 7u64
+        let si = idx % 7u64
+        let base_p = pe_math.Vec3.from_array(air.place(pi))
+        let cand = base_p.add(sides[si].mul(step).scale(AIR_ASIDE))
+        let o = k * 36u64
+        out[o] = cand.x
+        out[o + 1u64] = cand.y
+        out[o + 2u64] = cand.z
+    }
+    out
+}
+
+priv fn pack_air_pos_rows(positions: [pe_math.Vec3], first: u64, count: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(count * 36u64, 0.0f32)
+    for k in 0u64..count {
+        let p = positions[first + k]
+        let o = k * 36u64
+        out[o] = p.x
+        out[o + 1u64] = p.y
+        out[o + 2u64] = p.z
+    }
+    out
+}
+
+priv fn u32_log2_exact(v_in: u32) -> u32 {
+    let v = v_in
+    let r = 0u32
+    while v > 1u32 { v = v >> 1u32; r += 1u32 }
+    r
+}
+
+/// Packs cubemap texel descriptor word matching `path_bake.wgsl::path_mirror:115-125`:
+/// `bits[0..3]=face`, `bits[3..13]=x`, `bits[13..23]=y`, `bits[23..28]=log2(side)`.
+priv fn pack_mirror_word(side: u32, texel_i: u64) -> u32 {
+    let s64 = side.to_u64()
+    let face_area = s64 * s64
+    let face = (texel_i / face_area).to_u32() & 7u32
+    let rem = texel_i % face_area
+    let y = (rem / s64).to_u32() & 1023u32
+    let x = (rem % s64).to_u32() & 1023u32
+    let lg = u32_log2_exact(side) & 31u32
+    face | (x << 3u32) | (y << 13u32) | (lg << 23u32)
+}
+
+priv fn pack_mirror_range_rows(origin: [f32; 3], side: u32, first: u64, count: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(count * 8u64, 0.0f32)
+    for k in 0u64..count {
+        let word = pack_mirror_word(side, first + k)
+        let o = k * 8u64
+        out[o] = origin[0u64]
+        out[o + 1u64] = origin[1u64]
+        out[o + 2u64] = origin[2u64]
+        out[o + 3u64] = std.f32.from_bits(word)
+    }
+    out
+}
+
+priv fn pack_mirror_list_rows(origin: [f32; 3], side: u32, indices: [u64]) -> Vec<f32> {
+    let out = Vec.filled<f32>(indices.len() * 8u64, 0.0f32)
+    for k in 0u64..indices.len() {
+        let word = pack_mirror_word(side, indices[k])
+        let o = k * 8u64
+        out[o] = origin[0u64]
+        out[o + 1u64] = origin[1u64]
+        out[o + 2u64] = origin[2u64]
+        out[o + 3u64] = std.f32.from_bits(word)
+    }
+    out
+}
+
+/// Decodes one 28-float GPU `path_bake` row into `(valid, value[12], bright, variance)`.
+priv fn unpack_gpu_surface_row(rows: [f32], row_i: u64, samples: u32) -> (bool, [f32; 12], f32, f32) {
+    let b = row_i * 28u64
+    if b + 28u64 > rows.len() { return (false, [0.0f32; 12], 0.0f32, 0.0f32) }
+    let valid_f = rows[b + 15u64]
+    let valid_n = if std.f32.is_finite(valid_f) && valid_f > 0.0f32 { std.f32.round(valid_f).to_u32() } else { 0u32 }
+    if valid_n == 0u32 || valid_n * 4u32 < samples {
+        return (false, [0.0f32; 12], 0.0f32, 0.0f32)
+    }
+    let nf = valid_n.to_f32()
+    let inv_n = 1.0f32 / nf
+    let val: [f32; 12] = [
+        rows[b + 12u64] * inv_n, rows[b + 13u64] * inv_n, rows[b + 14u64] * inv_n,
+        rows[b + 16u64] * inv_n, rows[b + 17u64] * inv_n, rows[b + 18u64] * inv_n,
+        rows[b + 20u64] * inv_n, rows[b + 21u64] * inv_n, rows[b + 22u64] * inv_n,
+        rows[b + 24u64] * inv_n, rows[b + 25u64] * inv_n, rows[b + 26u64] * inv_n,
+    ]
+    let lum_sum = rows[b + 19u64].to_f64()
+    let lum_sq = rows[b + 23u64].to_f64()
+    let br = (lum_sum / nf.to_f64()).to_f32()
+    let denom = if valid_n > 1u32 { (valid_n - 1u32).to_f64() } else { 1.0 }
+    let variance = pe_math.f64_max(lum_sq / nf.to_f64() - br.to_f64() * br.to_f64(), 0.0) / denom
+    (true, val, br, variance.to_f32())
+}
+
+/// Packs one 36-float GPU `path_air` lighting row into the exact 16-word `Probe` format.
+priv fn pack_gpu_air_probe_row(rows: [f32], row_i: u64, pos: pe_math.Vec3, valid: bool, samples: u32) -> [u32; 16] {
+    let b = row_i * 36u64
+    let cnt_f = if b + 36u64 <= rows.len() { pe_math.f32_max(rows[b + 7u64], 1.0f32) } else { 1.0f32 }
+    let inv_n = 1.0f32 / cnt_f
+    let mean_l = pe_math.Vec3.new(rows[b + 4u64], rows[b + 5u64], rows[b + 6u64]).scale(inv_n)
+    let lean = pe_math.Vec3.new(1.83f32, 2.0f32, 1.83f32)
+    let lr = pe_math.Vec3.new(rows[b + 8u64], rows[b + 9u64], rows[b + 10u64]).mul(lean).scale(inv_n)
+    let lg = pe_math.Vec3.new(rows[b + 12u64], rows[b + 13u64], rows[b + 14u64]).mul(lean).scale(inv_n)
+    let lb = pe_math.Vec3.new(rows[b + 16u64], rows[b + 17u64], rows[b + 18u64]).mul(lean).scale(inv_n)
+
+    let p_wt = pe_math.Vec3.new(pe_math.f32_max(rows[b + 11u64], 1.0e-5f32), pe_math.f32_max(rows[b + 15u64], 1.0e-5f32), pe_math.f32_max(rows[b + 19u64], 1.0e-5f32))
+    let m_wt = pe_math.Vec3.new(pe_math.f32_max(rows[b + 23u64], 1.0e-5f32), pe_math.f32_max(rows[b + 27u64], 1.0e-5f32), pe_math.f32_max(rows[b + 31u64], 1.0e-5f32))
+    let p1 = pe_math.Vec3.new(rows[b + 20u64] / p_wt.x, rows[b + 21u64] / p_wt.y, rows[b + 22u64] / p_wt.z)
+    let m1 = pe_math.Vec3.new(rows[b + 24u64] / m_wt.x, rows[b + 25u64] / m_wt.y, rows[b + 26u64] / m_wt.z)
+    let p2 = pe_math.Vec3.new(rows[b + 28u64] / p_wt.x, rows[b + 29u64] / p_wt.y, rows[b + 30u64] / p_wt.z)
+    let m2 = pe_math.Vec3.new(rows[b + 32u64] / m_wt.x, rows[b + 33u64] / m_wt.y, rows[b + 34u64] / m_wt.z)
+
+    let high = (rows[b + 35u64] * inv_n) / pe_math.f32_max(field_brightness([mean_l.x, mean_l.y, mean_l.z]), 1.0e-6f32)
+    let bal_i = std.f32.round(pe_math.f32_clamp(high, -0.5f32, 1.0f32) * 2047.0f32).to_i32()
+    let bal_u = bal_i.to_u32() & 0xfffu32
+    let n_bits = if samples < 1023u32 { samples } else { 1023u32 }
+    let flags: u32 = (if valid { 1u32 } else { 0u32 }) | (n_bits << 1u32) | (bal_u << 20u32)
+
+    let clamp_h = |v: f32| -> f32 { pe_math.f32_clamp(v, -65000.0f32, 65000.0f32) }
+    [
+        std.f32.to_bits(pos.x), std.f32.to_bits(pos.y), std.f32.to_bits(pos.z), flags,
+        pack_f16x2(clamp_h(mean_l.x), clamp_h(mean_l.y)),
+        pack_f16x2(clamp_h(mean_l.z), clamp_h(lr.z)),
+        pack_f16x2(clamp_h(lr.x), clamp_h(lg.x)),
+        pack_f16x2(clamp_h(lb.x), clamp_h(lg.z)),
+        pack_f16x2(clamp_h(lr.y), clamp_h(lg.y)),
+        pack_f16x2(clamp_h(lb.y), clamp_h(lb.z)),
+        pack_f16x2(clamp_h(p1.x), clamp_h(p1.y)),
+        pack_f16x2(clamp_h(p1.z), clamp_h(m1.x)),
+        pack_f16x2(clamp_h(m1.y), clamp_h(m1.z)),
+        pack_f16x2(clamp_h(p2.x), clamp_h(p2.y)),
+        pack_f16x2(clamp_h(p2.z), clamp_h(m2.x)),
+        pack_f16x2(clamp_h(m2.y), clamp_h(m2.z)),
+    ]
+}
+
+priv fn start_mirror_volume(
+    mut s: SceneBakeSession,
+    move mir: Mirror,
+    vol_idx: u64,
+    move cubes_out: Vec<u32>,
+    move inside_ids: Vec<str>,
+    chunk_items: u64,
+) -> BakeGpuChunk {
+    let each = mir.each()
+    let side = mir.side.to_u64()
+    let n_mip0 = 6u64 * side * side
+    let vi = vol_idx
+
+    while vi < mir.captures.len() {
+        let cap_arr = mir.captures[vi]
+        // Check incremental reuse against `old_kept.mirror`
+        let old_match: Option<u64> = .None
+        if s.old_kept is .Some(ok) {
+            if ok.mirror is .Some(om) {
+                if om.side == mir.side && om.levels == mir.levels {
+                    for k in 0u64..om.captures.len() {
+                        let oc = om.captures[k]
+                        if oc[0u64] == cap_arr[0u64] && oc[1u64] == cap_arr[1u64] && oc[2u64] == cap_arr[2u64] {
+                            let base = k * each
+                            if base + each <= ok.cubes.len() {
+                                old_match = .Some(base)
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if old_match is .Some(old_base) {
+            let n_look = n_mip0 / MIRROR_LOOK.to_u64()
+            if n_look > 0u64 {
+                let idxs = Vec.with_capacity<u64>(n_look)
+                for li in 0u64..n_look {
+                    idxs.push(li * MIRROR_LOOK.to_u64() + (MIRROR_LOOK / 2u32).to_u64())
+                }
+                let rows = pack_mirror_list_rows(cap_arr, mir.side, idxs.view_of())
+                s.gpu_state = .Some(.MirrorProbe {
+                    mirror: move mir, vol_idx: vi, old_base, probe_indices: move idxs
+                    cubes_out: move cubes_out, inside_ids: move inside_ids
+                })
+                return .Mirror {
+                    vol_index: vi, is_probe: true, samples: 8u32, bounces: s.trace.bounces
+                    seed: s.trace.seed ^ (vi.to_u32() * 0x9e37_79b9u32), clamp: s.trace.clamp
+                    rows: move rows, item_count: n_look.to_u32()
+                }
+            }
+        }
+
+        // Fresh volume bake on GPU (`path_mirror`)
+        let cube_samples = if s.trace.samples < 16u32 {
+            if s.trace.samples < 4u32 { 4u32 } else { s.trace.samples }
+        } else if s.trace.samples > 64u32 {
+            64u32
+        } else {
+            s.trace.samples
+        }
+        let batch_n = if chunk_items < n_mip0 { chunk_items } else { n_mip0 }
+        let rows = pack_mirror_range_rows(cap_arr, mir.side, 0u64, batch_n)
+        s.gpu_state = .Some(.MirrorBake {
+            mirror: move mir, vol_idx: vi, cursor: 0u64, batch_len: batch_n
+            samples: cube_samples, mip0: Vec.with_capacity<pe_math.Vec3>(n_mip0), seen_total: 0u64
+            cubes_out: move cubes_out, inside_ids: move inside_ids
+        })
+        return .Mirror {
+            vol_index: vi, is_probe: false, samples: cube_samples, bounces: s.trace.bounces
+            seed: s.trace.seed ^ (vi.to_u32() * 0x9e37_79b9u32), clamp: s.trace.clamp
+            rows: move rows, item_count: batch_n.to_u32()
+        }
+    }
+
+    // All volumes finished!
+    s.cubes = cubes_out.clone()
+    s.refl_inside = move inside_ids
+    s.mirrors_done = true
+    s.done_work += s.mirror_weight
+    let comp = s.progress_completed(0u64, false)
+    s.gpu_state = .Some(.Idle)
+    .StepReady {
+        step: .MirrorsDone {
+            mirror: move mir, cubes: move cubes_out, completed: comp, total: 10_000u64
+            traced_texels: s.traced_texels, parts_done: s.persisted_parts, parts_total: s.scene.parts.len()
+        }
+    }
+}
+
+/// Yields the next GPU compute chunk (`path_bake`, `path_air`, or `path_mirror`) for `SceneBakeSession`.
+/// Call `absorb_gpu_work` with the GPU-returned float rows after dispatching on Metal/Vulkan/DX12!
+@deterministic
+pub fn SceneBakeSession.next_gpu_work(mut s: SceneBakeSession, chunk_texels_in: u64) -> BakeGpuChunk {
+    let chunk_texels = if chunk_texels_in < 64u64 { 64u64 } else { chunk_texels_in }
+    let n_parts = s.scene.parts.len()
+
+    let cur = std.mem.replace<Option<GpuBakeDriverState>>(mut s.gpu_state, .None)
+    match move cur {
+        .Some(.SurfaceBake { part_idx, cover, field, stays, to_trace, cursor, batch_len: _, noise_sum, noise_count, bright_sum, dropped_sum }) => {
+            let part = s.scene.parts[part_idx]
+            let rem = to_trace.len() - cursor
+            let take = if rem < chunk_texels { rem } else { chunk_texels }
+            let rows = pack_surface_rows(to_trace.view_of()[cursor..(cursor + take)])
+            let n_samp = if s.trace.samples < 4u32 { 4u32 } else { s.trace.samples }
+            s.gpu_state = .Some(.SurfaceBake {
+                part_idx, cover: move cover, field: move field, stays: move stays, to_trace: move to_trace
+                cursor, batch_len: take, noise_sum, noise_count, bright_sum, dropped_sum
+            })
+            return .Surface {
+                part_index: part_idx, place: part.block.place, is_probe: false
+                samples: n_samp, bounces: s.trace.bounces, seed: s.trace.seed ^ part.block.place
+                clamp: s.trace.clamp, rows: move rows, item_count: take.to_u32()
+            }
+        }
+        .Some(.AirLook { air, total_candidates, cursor, batch_len: _, reach, buried_shares, min_walls }) => {
+            let chunk_c = if chunk_texels > 1024u64 { chunk_texels } else { 1024u64 }
+            let rem = total_candidates - cursor
+            let take = if rem < chunk_c { rem } else { chunk_c }
+            let rows = pack_air_candidate_rows(air, cursor, take)
+            s.gpu_state = .Some(.AirLook {
+                air, total_candidates, cursor, batch_len: take, reach
+                buried_shares: move buried_shares, min_walls: move min_walls
+            })
+            return .Air {
+                is_look: true, samples: AIR_LOOK_RAYS, bounces: 0u32
+                seed: s.trace.seed ^ cursor.to_u32(), clamp: .None, reach
+                rows: move rows, item_count: take.to_u32()
+            }
+        }
+        .Some(.AirLight { air, chosen_pos, valid_flags, moved_flags, cursor, batch_len: _, reach, samples, packed_probes, inside_count }) => {
+            let pcount = chosen_pos.len()
+            let rem = pcount - cursor
+            let take = if rem < chunk_texels { rem } else { chunk_texels }
+            let rows = pack_air_pos_rows(chosen_pos.view_of(), cursor, take)
+            s.gpu_state = .Some(.AirLight {
+                air, chosen_pos: move chosen_pos, valid_flags: move valid_flags, moved_flags: move moved_flags
+                cursor, batch_len: take, reach, samples, packed_probes: move packed_probes, inside_count
+            })
+            return .Air {
+                is_look: false, samples, bounces: s.trace.bounces
+                seed: s.trace.seed ^ 0x1234_5678u32 ^ cursor.to_u32(), clamp: s.trace.clamp, reach
+                rows: move rows, item_count: take.to_u32()
+            }
+        }
+        .Some(.MirrorBake { mirror, vol_idx, cursor, batch_len: _, samples, mip0, seen_total, cubes_out, inside_ids }) => {
+            let n_mip0 = 6u64 * mirror.side.to_u64() * mirror.side.to_u64()
+            let rem = n_mip0 - cursor
+            let take = if rem < chunk_texels { rem } else { chunk_texels }
+            let rows = pack_mirror_range_rows(mirror.captures[vol_idx], mirror.side, cursor, take)
+            s.gpu_state = .Some(.MirrorBake {
+                mirror: move mirror, vol_idx, cursor, batch_len: take, samples
+                mip0: move mip0, seen_total, cubes_out: move cubes_out, inside_ids: move inside_ids
+            })
+            return .Mirror {
+                vol_index: vol_idx, is_probe: false, samples, bounces: s.trace.bounces
+                seed: s.trace.seed ^ (vol_idx.to_u32() * 0x9e37_79b9u32) ^ cursor.to_u32()
+                clamp: s.trace.clamp, rows: move rows, item_count: take.to_u32()
+            }
+        }
+        _ => {}
+    }
+
+    // Skip already-carried scene parts
+    while s.order_cursor < s.bake_order.len() {
+        let pi = s.bake_order[s.order_cursor]
+        if s.part_texels[pi] is .Some(_) {
+            s.order_cursor += 1u64
+        } else {
+            break
+        }
+    }
+
+    // Start next pending surface part
+    if s.order_cursor < s.bake_order.len() {
+        let pi = s.bake_order[s.order_cursor]
+        let part = s.scene.parts[pi]
+        let size = part.block.size
+        let area = size[0u64].to_u64() * size[1u64].to_u64()
+        let layers = s.layers.to_u64()
+        let cover = build_cover(part.faces.view_of(), size)
+
+        // Check incremental rebake against `old_kept`
+        let prev_opt: Option<Vec<u32>> = match s.old_kept {
+            .Some(ok) => match s.old_by_digest.get_cloned(part.block.digest) {
+                .Some(obi) => {
+                    let pw = ok.part_texels(obi)
+                    if pw.len() == area * layers { .Some(move pw) } else { .None }
+                }
+                .None => .None
+            }
+            .None => .None
+        }
+        if prev_opt is .Some(prev) {
+            let near = gpu_part_near_tiles(part, s.scene.tris.view_of(), cover.texels.view_of(), s.change_boxes.view_of())
+            let w = size[0u64]
+            let few = cover.texels.len() < 256u64
+            let probe_list = Vec.new<CoverTexel>()
+            for i in 0u64..cover.texels.len() {
+                let t = cover.texels[i]
+                let tx = t.index % w; let ty = t.index / w
+                if !near[again_tile_idx([tx, ty], size)] && (few || ((tx % AGAIN_STEP) == 1u32 && (ty % AGAIN_STEP) == 1u32)) {
+                    probe_list.push(t)
+                }
+            }
+            if !probe_list.is_empty() {
+                let probe_samps = if s.trace.samples < 32u32 {
+                    if s.trace.samples < 4u32 { 4u32 } else { s.trace.samples }
+                } else {
+                    32u32
+                }
+                let rows = pack_surface_rows(probe_list.view_of())
+                let cnt = probe_list.len().to_u32()
+                s.gpu_state = .Some(.SurfaceProbe {
+                    part_idx: pi, cover: move cover, prev_words: move prev, near: move near
+                    probe_list: move probe_list, probe_samples: probe_samps
+                })
+                return .Surface {
+                    part_index: pi, place: part.block.place, is_probe: true
+                    samples: probe_samps, bounces: s.trace.bounces, seed: s.trace.seed ^ 0xa9a1_0001u32 ^ part.block.place
+                    clamp: s.trace.clamp, rows: move rows, item_count: cnt
+                }
+            }
+            // All tiles already marked near a change -> build Stays directly
+            let any_dirty = false
+            for i in 0u64..near.len() { if near[i] { any_dirty = true; break } }
+            if !any_dirty {
+                s.kept_parts += 1u64
+                s.part_texels[pi] = .Some(prev.clone())
+                s.done_work += area
+                s.persisted_parts += 1u64
+                s.order_cursor += 1u64
+                let comp = s.progress_completed(0u64, false)
+                return .StepReady {
+                    step: .PartDone {
+                        part_index: pi, place: part.block.place, size, texels: move prev
+                        completed: comp, total: 10_000u64, traced_texels: s.traced_texels
+                        parts_done: s.persisted_parts, parts_total: n_parts
+                    }
+                }
+            }
+            let st = Stays.new(near.view_of(), size, prev.clone())
+            let field = Field.new(size, cover.chart.clone())
+            let to_trace = Vec.new<CoverTexel>()
+            for i in 0u64..cover.texels.len() {
+                let t = cover.texels[i]
+                let idx_u = t.index.to_u64()
+                if st.holds(t.index, size) {
+                    let old_w = Vec.with_capacity<u32>(layers)
+                    for l in 0u64..layers { old_w.push(st.words[l * area + idx_u]) }
+                    let v = field_unpack_value(old_w.view_of())
+                    let n = s.scene.tris[t.spots[0u64].tri_id.to_u64()].geo_n
+                    let c0 = v[0u64] + std.f32.abs(pe_math.Vec3.new(v[3u64], v[4u64], v[5u64]).dot(n))
+                    let c1 = v[1u64] + std.f32.abs(pe_math.Vec3.new(v[6u64], v[7u64], v[8u64]).dot(n))
+                    let c2 = v[2u64] + std.f32.abs(pe_math.Vec3.new(v[9u64], v[10u64], v[11u64]).dot(n))
+                    field.known[idx_u] = true
+                    field.value[idx_u] = v
+                    field.bright[idx_u] = field_brightness([c0, c1, c2])
+                } else {
+                    to_trace.push(t)
+                }
+            }
+            if to_trace.is_empty() {
+                s.kept_parts += 1u64
+                s.part_texels[pi] = .Some(prev.clone())
+                s.done_work += area
+                s.persisted_parts += 1u64
+                s.order_cursor += 1u64
+                let comp = s.progress_completed(0u64, false)
+                return .StepReady {
+                    step: .PartDone {
+                        part_index: pi, place: part.block.place, size, texels: move prev
+                        completed: comp, total: 10_000u64, traced_texels: s.traced_texels
+                        parts_done: s.persisted_parts, parts_total: n_parts
+                    }
+                }
+            }
+            s.gpu_state = .Some(.SurfaceBake {
+                part_idx: pi, cover: move cover, field: move field, stays: .Some(move st)
+                to_trace: move to_trace, cursor: 0u64, batch_len: 0u64
+                noise_sum: 0.0, noise_count: 0u64, bright_sum: 0.0, dropped_sum: 0.0
+            })
+            return s.next_gpu_work(chunk_texels)
+        }
+
+        // Fresh surface part
+        let field = Field.new(size, cover.chart.clone())
+        let to_trace = cover.texels.clone()
+        if to_trace.is_empty() {
+            let packed = field.pack_all(s.trace.shared)
+            s.part_texels[pi] = .Some(packed.clone())
+            s.done_work += area
+            s.persisted_parts += 1u64
+            s.order_cursor += 1u64
+            let comp = s.progress_completed(0u64, false)
+            return .StepReady {
+                step: .PartDone {
+                    part_index: pi, place: part.block.place, size, texels: move packed
+                    completed: comp, total: 10_000u64, traced_texels: s.traced_texels
+                    parts_done: s.persisted_parts, parts_total: n_parts
+                }
+            }
+        }
+        s.gpu_state = .Some(.SurfaceBake {
+            part_idx: pi, cover: move cover, field: move field, stays: .None
+            to_trace: move to_trace, cursor: 0u64, batch_len: 0u64
+            noise_sum: 0.0, noise_count: 0u64, bright_sum: 0.0, dropped_sum: 0.0
+        })
+        return s.next_gpu_work(chunk_texels)
+    }
+
+    // Air probes (`path_air`)
+    if !s.probes_done {
+        if s.air_plan is .Some(air) {
+            let pcount = air.count()
+            let total_c = pcount * 7u64
+            let step = pe_math.Vec3.from_array(air.step)
+            let max_step = pe_math.f32_max(pe_math.f32_max(step.x, step.y), step.z)
+            let reach = AIR_REACH * max_step
+            s.gpu_state = .Some(.AirLook {
+                air, total_candidates: total_c, cursor: 0u64, batch_len: 0u64, reach
+                buried_shares: Vec.with_capacity<f32>(total_c)
+                min_walls: Vec.with_capacity<f32>(total_c)
+            })
+            return s.next_gpu_work(chunk_texels)
+        }
+        s.probes_done = true
+    }
+
+    // Reflection volumes (`path_mirror`)
+    if !s.mirrors_done {
+        if s.mirror_plan is .Some(mir) {
+            let cubes_out = Vec.with_capacity<u32>(mir.texels())
+            return start_mirror_volume(mut s, mir.clone_m(), 0u64, move cubes_out, Vec.new<str>(), chunk_texels)
+        }
+        s.mirrors_done = true
+    }
+
+    .StepReady { step: .AllDone }
+}
+
+/// Absorbs GPU-returned `pt_sums` floats for the active work item emitted by `next_gpu_work`,
+/// returning cooperative progress / finished-part events (`BakeStepResult`).
+@deterministic
+pub fn SceneBakeSession.absorb_gpu_work(mut s: SceneBakeSession, gpu_rows: [f32]) -> BakeStepResult {
+    let n_parts = s.scene.parts.len()
+    let cur = std.mem.replace<Option<GpuBakeDriverState>>(mut s.gpu_state, .None)
+
+    match move cur {
+        .Some(.SurfaceProbe { part_idx, cover, prev_words, near, probe_list, probe_samples }) => {
+            let part = s.scene.parts[part_idx]
+            let size = part.block.size
+            let area = size[0u64].to_u64() * size[1u64].to_u64()
+            let layers = s.layers.to_u64()
+            let w = size[0u64]
+            let dirty = near.clone()
+            let found = Vec.new<AgainFound>()
+            for pi in 0u64..probe_list.len() {
+                let (valid, val, br, err) = unpack_gpu_surface_row(gpu_rows, pi, probe_samples)
+                if !valid { continue }
+                let idx_u = probe_list[pi].index.to_u64()
+                let old_w = Vec.with_capacity<u32>(layers)
+                for l in 0u64..layers { old_w.push(prev_words[l * area + idx_u]) }
+                let was_rgb = field_even_from_words(old_w.view_of())
+                let was_br = field_brightness(was_rgb)
+                let ratio = pe_math.f32_clamp(was_br / pe_math.f32_max(br, 1.0e-12f32), 0.5f32, 2.0f32)
+                found.push(AgainFound {
+                    at: [probe_list[pi].index % w, probe_list[pi].index / w]
+                    more: [val[0u64] - was_rgb[0u64], val[1u64] - was_rgb[1u64], val[2u64] - was_rgb[2u64]]
+                    was: was_br
+                    error: std.f32.sqrt(pe_math.f32_max(err, 0.0f32)) * ratio
+                })
+            }
+            let ch = tiles_changed(found.view_of(), size)
+            for i in 0u64..dirty.len() { dirty[i] = dirty[i] || ch[i] }
+            let any_dirty = false
+            for i in 0u64..dirty.len() { if dirty[i] { any_dirty = true; break } }
+            if !any_dirty {
+                s.kept_parts += 1u64
+                s.part_texels[part_idx] = .Some(prev_words.clone())
+                s.done_work += area
+                s.persisted_parts += 1u64
+                s.order_cursor += 1u64
+                s.gpu_state = .Some(.Idle)
+                let comp = s.progress_completed(0u64, false)
+                return .PartDone {
+                    part_index: part_idx, place: part.block.place, size, texels: move prev_words
+                    completed: comp, total: 10_000u64, traced_texels: s.traced_texels
+                    parts_done: s.persisted_parts, parts_total: n_parts
+                }
+            }
+            let st = Stays.new(dirty.view_of(), size, prev_words.clone())
+            let field = Field.new(size, cover.chart.clone())
+            let to_trace = Vec.new<CoverTexel>()
+            for i in 0u64..cover.texels.len() {
+                let t = cover.texels[i]
+                let idx_u = t.index.to_u64()
+                if st.holds(t.index, size) {
+                    let old_w = Vec.with_capacity<u32>(layers)
+                    for l in 0u64..layers { old_w.push(st.words[l * area + idx_u]) }
+                    let v = field_unpack_value(old_w.view_of())
+                    let n = s.scene.tris[t.spots[0u64].tri_id.to_u64()].geo_n
+                    let c0 = v[0u64] + std.f32.abs(pe_math.Vec3.new(v[3u64], v[4u64], v[5u64]).dot(n))
+                    let c1 = v[1u64] + std.f32.abs(pe_math.Vec3.new(v[6u64], v[7u64], v[8u64]).dot(n))
+                    let c2 = v[2u64] + std.f32.abs(pe_math.Vec3.new(v[9u64], v[10u64], v[11u64]).dot(n))
+                    field.known[idx_u] = true
+                    field.value[idx_u] = v
+                    field.bright[idx_u] = field_brightness([c0, c1, c2])
+                } else {
+                    to_trace.push(t)
+                }
+            }
+            if to_trace.is_empty() {
+                s.kept_parts += 1u64
+                s.part_texels[part_idx] = .Some(prev_words.clone())
+                s.done_work += area
+                s.persisted_parts += 1u64
+                s.order_cursor += 1u64
+                s.gpu_state = .Some(.Idle)
+                let comp = s.progress_completed(0u64, false)
+                return .PartDone {
+                    part_index: part_idx, place: part.block.place, size, texels: move prev_words
+                    completed: comp, total: 10_000u64, traced_texels: s.traced_texels
+                    parts_done: s.persisted_parts, parts_total: n_parts
+                }
+            }
+            s.gpu_state = .Some(.SurfaceBake {
+                part_idx, cover: move cover, field: move field, stays: .Some(move st)
+                to_trace: move to_trace, cursor: 0u64, batch_len: 0u64
+                noise_sum: 0.0, noise_count: 0u64, bright_sum: 0.0, dropped_sum: 0.0
+            })
+            let comp = s.progress_completed(0u64, false)
+            return .ChunkProgress {
+                part_index: part_idx, place: part.block.place, completed: comp, total: 10_000u64
+                traced_texels: s.traced_texels, parts_done: s.persisted_parts, parts_total: n_parts
+            }
+        }
+        .Some(.SurfaceBake { part_idx, cover, field, stays, to_trace, cursor, batch_len, noise_sum, noise_count, bright_sum, dropped_sum }) => {
+            let part = s.scene.parts[part_idx]
+            let size = part.block.size
+            let area = size[0u64].to_u64() * size[1u64].to_u64()
+            let n_samp = if s.trace.samples < 4u32 { 4u32 } else { s.trace.samples }
+            for k in 0u64..batch_len {
+                let (valid, val, br, err) = unpack_gpu_surface_row(gpu_rows, k, n_samp)
+                if !valid { continue }
+                let idx_u = to_trace[cursor + k].index.to_u64()
+                field.known[idx_u] = true
+                field.value[idx_u] = val
+                field.bright[idx_u] = br
+                field.error[idx_u] = err
+                noise_sum += std.f64.sqrt(pe_math.f64_max(err.to_f64(), 0.0))
+                bright_sum += br.to_f64()
+                noise_count += 1u64
+            }
+            s.traced_texels += batch_len
+            cursor += batch_len
+            if cursor < to_trace.len() {
+                let in_prog = if !to_trace.is_empty() { (cursor * area) / to_trace.len() } else { 0u64 }
+                let comp = s.progress_completed(in_prog, false)
+                s.gpu_state = .Some(.SurfaceBake {
+                    part_idx, cover: move cover, field: move field, stays: move stays, to_trace: move to_trace
+                    cursor, batch_len: 0u64, noise_sum, noise_count, bright_sum, dropped_sum
+                })
+                return .ChunkProgress {
+                    part_index: part_idx, place: part.block.place, completed: comp, total: 10_000u64
+                    traced_texels: s.traced_texels, parts_done: s.persisted_parts, parts_total: n_parts
+                }
+            }
+            // Finalize part (`calm` -> `smooth` -> `fill` -> `close` -> `pack_all` -> `stays.close`)
+            dropped_sum += field.calm()
+            field.smooth(s.trace.smooth)
+            let _filled = field.fill()
+            field.close(cover.seams.view_of())
+            let packed = field.pack_all(s.trace.shared)
+            if stays is .Some(st) { st.close(mut packed, size) }
+            s.noise_sum += noise_sum
+            s.noise_count += noise_count
+            s.bright_sum += bright_sum
+            s.dropped_sum += dropped_sum
+            s.part_texels[part_idx] = .Some(packed.clone())
+            s.done_work += area
+            s.persisted_parts += 1u64
+            s.order_cursor += 1u64
+            s.gpu_state = .Some(.Idle)
+            let comp = s.progress_completed(0u64, false)
+            return .PartDone {
+                part_index: part_idx, place: part.block.place, size, texels: move packed
+                completed: comp, total: 10_000u64, traced_texels: s.traced_texels
+                parts_done: s.persisted_parts, parts_total: n_parts
+            }
+        }
+        .Some(.AirLook { air, total_candidates, cursor, batch_len, reach, buried_shares, min_walls }) => {
+            for k in 0u64..batch_len {
+                let b = k * 36u64
+                if b + 36u64 <= gpu_rows.len() {
+                    let cnt = pe_math.f32_max(gpu_rows[b + 7u64], 1.0f32)
+                    let bsh = gpu_rows[b + 3u64] / cnt
+                    let p_wt = pe_math.Vec3.new(pe_math.f32_max(gpu_rows[b + 11u64], 1.0e-5f32), pe_math.f32_max(gpu_rows[b + 15u64], 1.0e-5f32), pe_math.f32_max(gpu_rows[b + 19u64], 1.0e-5f32))
+                    let m_wt = pe_math.Vec3.new(pe_math.f32_max(gpu_rows[b + 23u64], 1.0e-5f32), pe_math.f32_max(gpu_rows[b + 27u64], 1.0e-5f32), pe_math.f32_max(gpu_rows[b + 31u64], 1.0e-5f32))
+                    let plus = pe_math.Vec3.new(gpu_rows[b + 20u64] / p_wt.x, gpu_rows[b + 21u64] / p_wt.y, gpu_rows[b + 22u64] / p_wt.z)
+                    let minus = pe_math.Vec3.new(gpu_rows[b + 24u64] / m_wt.x, gpu_rows[b + 25u64] / m_wt.y, gpu_rows[b + 26u64] / m_wt.z)
+                    let mn = plus.min(minus)
+                    buried_shares.push(bsh)
+                    min_walls.push(pe_math.f32_min(pe_math.f32_min(mn.x, mn.y), mn.z))
+                } else {
+                    buried_shares.push(1.0f32)
+                    min_walls.push(0.0f32)
+                }
+            }
+            cursor += batch_len
+            if cursor < total_candidates {
+                let in_p = (cursor * s.probe_weight) / (total_candidates * 4u64)
+                let comp = s.progress_completed(in_p, false)
+                s.gpu_state = .Some(.AirLook {
+                    air, total_candidates, cursor, batch_len: 0u64, reach
+                    buried_shares: move buried_shares, min_walls: move min_walls
+                })
+                return .ChunkProgress {
+                    part_index: 0u64, place: 0u32, completed: comp, total: 10_000u64
+                    traced_texels: s.traced_texels, parts_done: s.persisted_parts, parts_total: n_parts
+                }
+            }
+            // Settle best offset per probe (`radiance.blood:1031-1054` 1:1)
+            let pcount = air.count()
+            let step = pe_math.Vec3.from_array(air.step)
+            let min_step = pe_math.f32_min(pe_math.f32_min(step.x, step.y), step.z)
+            let least = 0.1f32 * min_step
+            let sides: [pe_math.Vec3; 7] = [
+                pe_math.Vec3.zero(),
+                pe_math.Vec3.unit_y(), pe_math.Vec3.unit_y().neg(),
+                pe_math.Vec3.unit_x(), pe_math.Vec3.unit_x().neg(),
+                pe_math.Vec3.unit_z(), pe_math.Vec3.unit_z().neg(),
+            ]
+            let chosen_pos = Vec.with_capacity<pe_math.Vec3>(pcount)
+            let valid_flags = Vec.with_capacity<bool>(pcount)
+            let moved_flags = Vec.with_capacity<bool>(pcount)
+            for pi in 0u64..pcount {
+                let base_p = pe_math.Vec3.from_array(air.place(pi))
+                let best_pick = 0u64
+                let best_buried = 2.0f32
+                let best_wall = -1.0f32
+                let chosen = base_p
+                for si in 0u64..7u64 {
+                    let ci = pi * 7u64 + si
+                    let cand = base_p.add(sides[si].mul(step).scale(AIR_ASIDE))
+                    let bsh = buried_shares[ci]
+                    let mw = min_walls[ci]
+                    if bsh < 0.02f32 && mw > least {
+                        best_pick = si; best_buried = bsh; chosen = cand; break
+                    }
+                    if bsh < best_buried || (bsh == best_buried && mw > best_wall) {
+                        best_pick = si; best_buried = bsh; best_wall = mw; chosen = cand
+                    }
+                }
+                let ok = best_buried < 0.25f32
+                chosen_pos.push(chosen)
+                valid_flags.push(ok)
+                moved_flags.push(ok && best_pick > 0u64)
+            }
+            let light_samples = if s.trace.samples * 2u32 < 16u32 { 16u32 } else { s.trace.samples * 2u32 }
+            s.gpu_state = .Some(.AirLight {
+                air, chosen_pos: move chosen_pos, valid_flags: move valid_flags, moved_flags: move moved_flags
+                cursor: 0u64, batch_len: 0u64, reach, samples: light_samples
+                packed_probes: Vec.with_capacity<u32>(pcount * PROBE_WORDS), inside_count: 0u64
+            })
+            let comp = s.progress_completed(s.probe_weight / 4u64, false)
+            return .ChunkProgress {
+                part_index: 0u64, place: 0u32, completed: comp, total: 10_000u64
+                traced_texels: s.traced_texels, parts_done: s.persisted_parts, parts_total: n_parts
+            }
+        }
+        .Some(.AirLight { air, chosen_pos, valid_flags, moved_flags, cursor, batch_len, reach, samples, packed_probes, inside_count }) => {
+            for k in 0u64..batch_len {
+                let pi = cursor + k
+                let ok = valid_flags[pi]
+                if !ok { inside_count += 1u64 }
+                let words = pack_gpu_air_probe_row(gpu_rows, k, chosen_pos[pi], ok, samples)
+                for w in 0u64..PROBE_WORDS { packed_probes.push(words[w]) }
+            }
+            cursor += batch_len
+            let pcount = chosen_pos.len()
+            if cursor < pcount {
+                let in_p = s.probe_weight / 4u64 + (cursor * (s.probe_weight * 3u64 / 4u64)) / std.num.max(pcount, 1u64)
+                let comp = s.progress_completed(in_p, false)
+                s.gpu_state = .Some(.AirLight {
+                    air, chosen_pos: move chosen_pos, valid_flags: move valid_flags, moved_flags: move moved_flags
+                    cursor, batch_len: 0u64, reach, samples, packed_probes: move packed_probes, inside_count
+                })
+                return .ChunkProgress {
+                    part_index: 0u64, place: 0u32, completed: comp, total: 10_000u64
+                    traced_texels: s.traced_texels, parts_done: s.persisted_parts, parts_total: n_parts
+                }
+            }
+            s.probes = packed_probes.clone()
+            s.probes_inside = .Some(inside_count)
+            s.probes_done = true
+            s.done_work += s.probe_weight
+            s.gpu_state = .Some(.Idle)
+            let comp = s.progress_completed(0u64, false)
+            return .ProbesDone {
+                air, probes: move packed_probes, completed: comp, total: 10_000u64
+                traced_texels: s.traced_texels, parts_done: s.persisted_parts, parts_total: n_parts
+            }
+        }
+        .Some(.MirrorProbe { mirror, vol_idx, old_base, probe_indices, cubes_out, inside_ids }) => {
+            let side = mirror.side.to_u64()
+            let each = mirror.each()
+            let reused = false
+            if s.old_kept is .Some(ok) {
+                let found = Vec.with_capacity<AgainFound>(probe_indices.len())
+                for k in 0u64..probe_indices.len() {
+                    let ti = probe_indices[k]
+                    let was = unpack_rgb9e5(ok.cubes[old_base + ti])
+                    let b = k * 8u64
+                    let seen = if b + 8u64 <= gpu_rows.len() { gpu_rows[b + 7u64] } else { 0.0f32 }
+                    let rgb = if seen > 0.0f32 { [gpu_rows[b + 4u64] / seen, gpu_rows[b + 5u64] / seen, gpu_rows[b + 6u64] / seen] } else { [0.0f32; 3] }
+                    let wb = field_brightness(was)
+                    found.push(AgainFound {
+                        at: [(ti % side).to_u32(), (ti / side).to_u32()]
+                        more: [rgb[0u64] - was[0u64], rgb[1u64] - was[1u64], rgb[2u64] - was[2u64]]
+                        was: wb, error: wb * 0.3f32
+                    })
+                }
+                let ch = tiles_changed(found.view_of(), [mirror.side, mirror.side * 6u32])
+                let any_ch = false
+                for ci in 0u64..ch.len() { if ch[ci] { any_ch = true; break } }
+                if !any_ch {
+                    for j in 0u64..each { cubes_out.push(ok.cubes[old_base + j]) }
+                    reused = true
+                }
+            }
+            if reused {
+                let next_vi = vol_idx + 1u64
+                if next_vi >= mirror.captures.len() {
+                    s.cubes = cubes_out.clone()
+                    s.refl_inside = move inside_ids
+                    s.mirrors_done = true
+                    s.done_work += s.mirror_weight
+                    s.gpu_state = .Some(.Idle)
+                    let comp = s.progress_completed(0u64, false)
+                    return .MirrorsDone {
+                        mirror: move mirror, cubes: move cubes_out, completed: comp, total: 10_000u64
+                        traced_texels: s.traced_texels, parts_done: s.persisted_parts, parts_total: n_parts
+                    }
+                }
+                s.gpu_state = .Some(.MirrorBake {
+                    mirror: move mirror, vol_idx: next_vi, cursor: 0u64, batch_len: 0u64
+                    samples: if s.trace.samples < 4u32 { 4u32 } else if s.trace.samples > 64u32 { 64u32 } else { s.trace.samples }
+                    mip0: Vec.new<pe_math.Vec3>(), seen_total: 0u64
+                    cubes_out: move cubes_out, inside_ids: move inside_ids
+                })
+                let comp = s.progress_completed(0u64, false)
+                return .ChunkProgress {
+                    part_index: vol_idx, place: 1u32 + vol_idx.to_u32(), completed: comp, total: 10_000u64
+                    traced_texels: s.traced_texels, parts_done: s.persisted_parts, parts_total: n_parts
+                }
+            }
+            // Volume changed -> trace full cubemap on GPU
+            let n_mip0 = 6u64 * side * side
+            let cube_samples = if s.trace.samples < 4u32 { 4u32 } else if s.trace.samples > 64u32 { 64u32 } else { s.trace.samples }
+            s.gpu_state = .Some(.MirrorBake {
+                mirror: move mirror, vol_idx, cursor: 0u64, batch_len: 0u64
+                samples: cube_samples, mip0: Vec.with_capacity<pe_math.Vec3>(n_mip0), seen_total: 0u64
+                cubes_out: move cubes_out, inside_ids: move inside_ids
+            })
+            let comp = s.progress_completed(0u64, false)
+            return .ChunkProgress {
+                part_index: vol_idx, place: 1u32 + vol_idx.to_u32(), completed: comp, total: 10_000u64
+                traced_texels: s.traced_texels, parts_done: s.persisted_parts, parts_total: n_parts
+            }
+        }
+        .Some(.MirrorBake { mirror, vol_idx, cursor, batch_len, samples, mip0, seen_total, cubes_out, inside_ids }) => {
+            for k in 0u64..batch_len {
+                let b = k * 8u64
+                if b + 8u64 <= gpu_rows.len() {
+                    let seen_f = gpu_rows[b + 7u64]
+                    let seen_u = if std.f32.is_finite(seen_f) && seen_f > 0.0f32 { std.f32.round(seen_f).to_u64() } else { 0u64 }
+                    seen_total += seen_u
+                    if seen_u > 0u64 {
+                        let inv = 1.0f32 / seen_f
+                        mip0.push(pe_math.Vec3.new(gpu_rows[b + 4u64] * inv, gpu_rows[b + 5u64] * inv, gpu_rows[b + 6u64] * inv))
+                    } else {
+                        mip0.push(pe_math.Vec3.zero())
+                    }
+                } else {
+                    mip0.push(pe_math.Vec3.zero())
+                }
+            }
+            cursor += batch_len
+            let n_mip0 = 6u64 * mirror.side.to_u64() * mirror.side.to_u64()
+            if cursor < n_mip0 {
+                let in_p = (cursor * s.mirror_weight) / std.num.max(n_mip0 * std.num.max(mirror.captures.len(), 1u64), 1u64)
+                let comp = s.progress_completed(in_p, false)
+                s.gpu_state = .Some(.MirrorBake {
+                    mirror: move mirror, vol_idx, cursor, batch_len: 0u64, samples
+                    mip0: move mip0, seen_total, cubes_out: move cubes_out, inside_ids: move inside_ids
+                })
+                return .ChunkProgress {
+                    part_index: vol_idx, place: 1u32 + vol_idx.to_u32(), completed: comp, total: 10_000u64
+                    traced_texels: s.traced_texels, parts_done: s.persisted_parts, parts_total: n_parts
+                }
+            }
+            if seen_total.to_f64() < 0.5 * samples.to_f64() * n_mip0.to_f64() {
+                if vol_idx < s.scene.reflection_probes.len() {
+                    inside_ids.push(s.scene.reflection_probes[vol_idx].id.clone())
+                }
+            }
+            let pyramid = cube_levels(move mip0, mirror.side, mirror.levels)
+            for i in 0u64..pyramid.len() {
+                let c = pyramid[i]
+                cubes_out.push(pack_rgb9e5([c.x, c.y, c.z]))
+            }
+            let next_vi = vol_idx + 1u64
+            if next_vi < mirror.captures.len() {
+                s.gpu_state = .Some(.MirrorBake {
+                    mirror: move mirror, vol_idx: next_vi, cursor: 0u64, batch_len: 0u64, samples
+                    mip0: Vec.with_capacity<pe_math.Vec3>(n_mip0), seen_total: 0u64
+                    cubes_out: move cubes_out, inside_ids: move inside_ids
+                })
+                let comp = s.progress_completed(0u64, false)
+                return .ChunkProgress {
+                    part_index: vol_idx, place: 1u32 + vol_idx.to_u32(), completed: comp, total: 10_000u64
+                    traced_texels: s.traced_texels, parts_done: s.persisted_parts, parts_total: n_parts
+                }
+            }
+            s.cubes = cubes_out.clone()
+            s.refl_inside = move inside_ids
+            s.mirrors_done = true
+            s.done_work += s.mirror_weight
+            s.gpu_state = .Some(.Idle)
+            let comp = s.progress_completed(0u64, false)
+            return .MirrorsDone {
+                mirror: move mirror, cubes: move cubes_out, completed: comp, total: 10_000u64
+                traced_texels: s.traced_texels, parts_done: s.persisted_parts, parts_total: n_parts
+            }
+        }
+        _ => .AllDone
+    }
+}

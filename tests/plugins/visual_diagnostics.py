@@ -83,7 +83,14 @@ def author(client, out):
     ops = [
         dict(op="terrain.configure", value=dict(form="flat", water="dry", turf="#48556a")),
         dict(op="game.set", field="play", value=dict(state=dict(n=0))),
-        dict(op="script.set", id="game", source="function step(f){return {state:{n:f.tick}}} return {step}"),
+        dict(op="script.set", id="game", source=(
+            "@deterministic\n"
+            "pub fn step(_state: str, input: str) -> Result<str, str> {\n"
+            '    let ci = std.json.Cursor.new(input)\n'
+            '    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }\n'
+            '    .Ok("{\\"state\\":{\\"n\\":${tick}}}")\n'
+            "}\n"
+        )),
         dict(op="component.set", entity="camera", component="Transform", value=dict(translation=[3, 2.7, 7])),
         dict(op="component.set", entity="camera", component="Camera", value=dict(target=[0, 1.2, 0], fov=50)),
         dict(op="create", id="pilot", at=[0, .12, 0], components={
@@ -245,39 +252,165 @@ def inspect(client, out, setup, data, pinned):
                 matched=comparable, mismatched=compare, tone=tone, earlier=single["evidence"])
 
 
+def _check_material_reference(observation, reference):
+    scope = reference.get("scope", "isolated")
+    selection = reference.get("selection", "subject")
+    checks = []
+    verdict = observation.get("verdict")
+    if verdict != "pass":
+        return {"pass": False, "checks": checks, "reason": observation.get("reason") or verdict}
+    tests = reference.get("tests") or []
+    if not tests:
+        raise ValueError("Supply at least one material test")
+    buffers = observation["buffers"]
+    passed = True
+    for rule in tests:
+        key = rule["buffer"]
+        measurement = buffers.get(key)
+        if not measurement or not measurement.get("artifact"):
+            raise ValueError("Missing measured pass " + key)
+        row = measurement["stats"].get(rule["channel"])
+        if not row:
+            raise ValueError(f"Unknown channel {rule['channel']} in {key}")
+        statistic = rule.get("statistic", "mean")
+        observed = row.get(statistic)
+        tolerance = rule.get("tolerance", 0)
+        minimum = rule["target"] - tolerance if "minimum" not in rule else rule["minimum"]
+        maximum = rule["target"] + tolerance if "maximum" not in rule else rule["maximum"]
+        if not (minimum <= maximum):
+            raise ValueError("Choose target and tolerance or a min/max range")
+        valid = (row.get("invalid", 0) == 0 and row.get("count", 0) > 0
+                 and observed is not None and minimum <= observed <= maximum)
+        checks.append(dict(buffer=key, channel=rule["channel"], statistic=statistic,
+                           minimum=minimum, maximum=maximum, observed=observed,
+                           count=row["count"], artifact=measurement["artifact"],
+                           region=measurement.get("region"), **{"pass": valid}))
+        if not valid:
+            passed = False
+    return {"pass": passed, "checks": checks, "evidence": observation.get("evidence"),
+            "scope": scope, "selection": selection}
+
+
 def light_study(client, out, setup, pinned):
-    library = (root / "examples/programs/lib/diagnostics.venom").read_text()
-    program = library + """
-    const p=ctx.input.pinned
-    const swatch=await call("view.diagnose",{
-      build:p.build, run:p.run, entity:"screen",width:240,height:160,warmup:3,passes:["albedo","material"],overlays:[],
-      camera:{eye:[-.46,.61,2.02],target:[-.46,.61,.68],rain:0},requestKey:ctx.task+"/swatch"
-    })
-    const good=await checkMaterialReference(swatch,ctx.input.reference)
-    const wrong=await checkMaterialReference(swatch,{region:ctx.input.reference.region,
-      tests:[{buffer:"material",channel:"metallic",target:1,tolerance:.1}]})
-    const study=await previewLights({...p,width:432,height:260,warmup:5},[
-      {label:"Morning",sun:[-.7,1,.9],strength:3.5},
-      {label:"Copper rim",sun:[.8,.4,-.6],strength:5,lights:[{pos_radius:[-1.5,1.7,1,5],color_watts:[1,.21,.06,30]}]},
-      {label:"Cool fill",sun:[0,1,0],strength:.35,lights:[{pos_radius:[1.4,.95,1,4],color_watts:[.05,.56,1,30]}]}
-    ],{tileWidth:330,reference:{tests:[
-      {buffer:"material",channel:"metallic",minimum:.15,maximum:.35},
-      {buffer:"material",channel:"roughness",minimum:.15,maximum:.5}
-    ]}})
-    return {good,wrong,study}
-    """
+    # Pure-Venom light-study & material reference program (mirrors `examples/programs/lib/diagnostics.venom`).
+    setups = [
+        dict(label="Morning", sun=[-.7, 1, .9], strength=3.5),
+        dict(label="Copper rim", sun=[.8, .4, -.6], strength=5,
+             lights=[dict(pos_radius=[-1.5, 1.7, 1, 5], color_watts=[1, .21, .06, 30])]),
+        dict(label="Cool fill", sun=[0, 1, 0], strength=.35,
+             lights=[dict(pos_radius=[1.4, .95, 1, 4], color_watts=[.05, .56, 1, 30])]),
+    ]
+    cameras = [{**pinned["camera"], **{k: v for k, v in item.items() if k in ("sun", "strength", "lights")}}
+               for item in setups]
+    columns = ["color", "direct", "indirect", "specular"]
+    passes = columns + ["material"]
+    calls = [
+        {"op": "view.diagnose", "args": {
+            "build": "$input.pinned.build", "run": "$input.pinned.run", "entity": "screen",
+            "width": 240, "height": 160, "warmup": 3, "passes": ["albedo", "material"], "overlays": [],
+            "camera": {"eye": [-0.46, 0.61, 2.02], "target": [-0.46, 0.61, 0.68], "rain": 0},
+            "requestKey": "$task/swatch",
+        }},
+        {"op": "view.buffer", "args": {
+            "artifact": "$calls.0.buffers.isolated.albedo", "selection": "subject",
+            "region": "$input.reference.region",
+        }},
+        {"op": "view.buffer", "args": {
+            "artifact": "$calls.0.buffers.isolated.material", "selection": "subject",
+            "region": "$input.reference.region",
+        }},
+    ]
+    for i in range(len(setups)):
+        calls.append({"op": "view.diagnose", "args": {
+            "build": "$input.pinned.build", "run": "$input.pinned.run", "entity": "$input.pinned.entity",
+            "width": 432, "height": 260, "warmup": 5, "passes": passes, "overlays": [], "isolate": True,
+            "camera": f"$input.cameras.{i}", "requestKey": f"$task/preview/sample-{i}",
+        }})
+    for i in range(len(setups)):
+        calls.append({"op": "view.buffer", "args": {
+            "artifact": f"$calls.{3 + i}.buffers.isolated.material", "selection": "subject",
+        }})
+    tiles = [
+        {"label": f"{item['label']} · {ch}", "artifact": f"$calls.{3 + i}.captures.isolated-{ch}"}
+        for i, item in enumerate(setups) for ch in columns
+    ]
+    calls.append({"op": "view.sheet", "args": {
+        "columns": len(columns), "tileWidth": 330, "tiles": tiles, "requestKey": "$task/preview/sheet",
+    }})
+    ret = {
+        "swatch": {
+            "verdict": "$calls.0.verdict", "reason": "$calls.0.reason", "evidence": "$calls.0.evidence",
+            "buffers": {
+                "albedo": {"artifact": "$calls.0.buffers.isolated.albedo", "stats": "$calls.1.stats", "region": "$calls.1.region"},
+                "material": {"artifact": "$calls.0.buffers.isolated.material", "stats": "$calls.2.stats", "region": "$calls.2.region"},
+            },
+        },
+        "samples": [
+            {
+                "label": item["label"],
+                "verdict": f"$calls.{3 + i}.verdict",
+                "reason": f"$calls.{3 + i}.reason",
+                "frame": f"$calls.{3 + i}.frameStamp",
+                "evidence": f"$calls.{3 + i}.evidence",
+                "color": f"$calls.{3 + i}.captures.isolated-color",
+                "visibleFraction": f"$calls.{3 + i}.visibleFraction",
+                "tone": f"$calls.{3 + i}.measurements.isolated.tone",
+                "buffers": {"material": {
+                    "artifact": f"$calls.{3 + i}.buffers.isolated.material",
+                    "stats": f"$calls.{6 + i}.stats",
+                    "region": f"$calls.{6 + i}.region",
+                }},
+            }
+            for i, item in enumerate(setups)
+        ],
+        "sheet": "$calls.9.image",
+        "warnings": "$calls.9.warnings",
+    }
+    payload = json.dumps({"calls": calls, "return": ret}, separators=(",", ":"), ensure_ascii=False)
+    program = (
+        "@deterministic\n"
+        "pub fn run(_state: str, _input: str) -> Result<str, str> {\n"
+        f'    .Ok(r#"{payload}"#)\n'
+        "}\n"
+    )
     reference = [dict(buffer="albedo", channel=k, target=(v / 255) ** 2, tolerance=.002)
                  for k, v in zip(["red", "green", "blue"], [23, 64, 89])]
     reference += [dict(buffer="material", channel="roughness", target=.37, tolerance=.006),
                   dict(buffer="material", channel="metallic", target=0, tolerance=.002)]
+    swatch_ref = dict(region=[108, 68, 24, 24], tests=reference)
+    wrong_ref = dict(region=[108, 68, 24, 24],
+                     tests=[dict(buffer="material", channel="metallic", target=1, tolerance=.1)])
+    study_ref = dict(tests=[
+        dict(buffer="material", channel="metallic", minimum=.15, maximum=.35),
+        dict(buffer="material", channel="roughness", minimum=.15, maximum=.5),
+    ])
     response = client("script.run", source=program, input=dict(
-        pinned=pinned, reference=dict(region=[108, 68, 24, 24], tests=reference)), requestKey="inspect-study")
-    result = response["result"]
+        pinned=pinned, reference=swatch_ref, cameras=cameras), requestKey="inspect-study")
+    raw = response["result"]
+    good = _check_material_reference(raw["swatch"], swatch_ref)
+    wrong = _check_material_reference(raw["swatch"], wrong_ref)
+    first_stamp = None
+    study_pass = True
+    rows = []
+    for sample in raw["samples"]:
+        if sample.get("verdict") != "pass":
+            study_pass = False
+        stamp = sample["frame"]
+        if first_stamp is None:
+            first_stamp = stamp
+        elif any(stamp.get(k) != first_stamp.get(k) for k in ("digest", "tick", "recording", "build", "alpha")):
+            study_pass = False
+        check = _check_material_reference(sample, study_ref)
+        if not check["pass"]:
+            study_pass = False
+        rows.append(dict(label=sample["label"], frame=stamp, evidence=sample["evidence"],
+                         color=sample["color"], visibleFraction=sample["visibleFraction"],
+                         tone=sample["tone"], check=check))
+    study = {"pass": study_pass, "samples": rows, "sheet": raw["sheet"], "warnings": raw["warnings"]}
+    result = dict(good=good, wrong=wrong, study=study)
     (out / "study.json").write_text(json.dumps(result, indent=2))
     assert result["good"]["pass"] and not result["wrong"]["pass"], result
-    study = result["study"]
     assert study["pass"] and not study["warnings"], study
-    rows = study["samples"]
     assert len(rows) == 3 and all(row["frame"]["digest"] == setup["digest"] for row in rows)
     assert max(row["tone"]["luma"] for row in rows) - min(row["tone"]["luma"] for row in rows) > .04
     assert max(row["visibleFraction"] for row in rows) == min(row["visibleFraction"] for row in rows)
@@ -291,13 +424,31 @@ def light_study(client, out, setup, pinned):
 def bundled_frame(client, pinned):
     options = dict(build=pinned["build"], run=pinned["run"], camera=pinned["camera"],
                    resolution=[320, 180], tick=30, passes="all", previewStops={"indirect": 3})
-    script = """
-    const {render}=studio()
-    const f=await render.capture(ctx.input)
-    return {frame:f.data, center:await f.inspectPixel(160,90),
-            stats:await f.inspectRegion({x:140,y:70,width:40,height:40}),
-            diff:await f.compare(f,"normals"), files:await f.export("./frame30")}
-    """
+    calls = [
+        {"op": "render.capture", "args": {
+            "build": "$input.build", "run": "$input.run", "camera": "$input.camera",
+            "resolution": "$input.resolution", "tick": "$input.tick", "passes": "$input.passes",
+            "previewStops": "$input.previewStops", "requestKey": "$task/studio/1",
+        }},
+        {"op": "view.buffer", "args": {"artifact": "$calls.0.buffers.sight", "points": [[160, 90]]}},
+        {"op": "view.buffer", "args": {"artifact": "$calls.0.buffers.sight", "region": [140, 70, 40, 40]}},
+        {"op": "view.compare", "args": {"left": "$calls.0.captures.normals", "right": "$calls.0.captures.normals"}},
+        {"op": "render.export", "args": {"manifest": "$calls.0.manifest", "path": "./frame30", "requestKey": "$task/studio/2"}},
+    ]
+    ret = {
+        "frame": "$calls.0",
+        "center": {"sight": "$calls.1.rows.0"},
+        "stats": {"sight": "$calls.2.stats"},
+        "diff": "$calls.3",
+        "files": "$calls.4",
+    }
+    payload = json.dumps({"calls": calls, "return": ret}, separators=(",", ":"), ensure_ascii=False)
+    script = (
+        "@deterministic\n"
+        "pub fn run(_state: str, _input: str) -> Result<str, str> {\n"
+        f'    .Ok(r#"{payload}"#)\n'
+        "}\n"
+    )
     data = client("script.run", input=options, source=script, requestKey="bundle30")["result"]
     frame = data["frame"]
     assert frame["frameStamp"]["tick"] == 30 and len(frame["captures"]) == 35 and {"skin", "cloud"} <= set(frame["captures"])

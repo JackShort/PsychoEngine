@@ -202,6 +202,18 @@ pub struct PageDemand {
     pub needed: Vec<u64> = []
 }
 
+/// An imminent replacement can take space from idle pages, but must
+/// leave the other replacements ready. Never used for a real draw.
+pub fn PageDemand.hold(mut d: PageDemand, pages: [u32]) {
+    let most = 0u64
+    for page in pages {
+        let end = page.to_u64() + 1u64
+        if end > most { most = end }
+    }
+    while d.needed.len() < most { d.needed.push(0u64) }
+    for page in pages { d.needed[page.to_u64()] = d.seen }
+}
+
 @inline
 pub fn PageDemand.last(d: PageDemand, page: u32) -> u64 {
     let k = page.to_u64()
@@ -649,6 +661,20 @@ pub fn PagePool.vacancy(p: PagePool, demand: PageDemand) -> PageRoom {
     }
     room.bytes = std.u64.saturating_sub(std.u64.saturating_add(p.limit, spare), p.used)
     room
+}
+
+/// Of the room available to a draw, exclude idle pages already
+/// staged for breaking models. A draw can still reclaim those.
+pub fn PagePool.staging(p: PagePool, room: PageRoom, demand: PageDemand, pages: [u32]) -> PageRoom {
+    let out = room
+    for page in pages {
+        if p.entry(page) is .Some(e) {
+            if may_leave(e, demand) {
+                out.take([e.vertex[1u64], e.index[1u64]])
+            }
+        }
+    }
+    out
 }
 
 /// Whether free runs hold a page of this size after no more than a few others slid.

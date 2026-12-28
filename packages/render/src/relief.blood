@@ -4,9 +4,7 @@
 /// which is what the wide probe grid and its rays reach. The wide samples are
 /// taken a few rows a frame, so walking never costs a long frame.
 ///
-/// Port of `crates/render/src/lighting/relief.rs`. Three things that it reads have no type in
-/// Venom: the cells of a streamed world, a plugin's water, and the surfaces that a terrain is
-/// painted with. The first two are options here that can only be none, and the third is a flag.
+/// A streamed world uses the collision lattice and palette of the cells below the eye.
 namespace pe_render
 
 /// Samples along one side of a square, and in all of it.
@@ -63,10 +61,7 @@ pub struct Relief {
     shown: Option<StreamedAt>
 }
 
-/// Where samples from the cells of a streamed world have their place. No function makes one, as
-/// `rows` could not read it.
-pub struct StreamedGround { place: bool }
-/// The same for the water of a plugin.
+/// The water of a plugin.
 pub struct PluginWater { place: bool }
 
 /// What the samples are taken from, beside the terrain.
@@ -75,7 +70,115 @@ pub struct ReliefGround {
     /// Whether the terrain has surfaces of its own.
     pub painted: bool
     pub water: Option<PluginWater> = Option.None
-    pub cells: Option<StreamedGround> = Option.None
+    pub cells: Option<StreamedAt> = Option.None
+}
+
+/// For a hole at the edge of a page, extend the edge layer up to that page's
+/// boundary. Do not turn a gap between two pages into a wall for probe rays.
+priv fn relief_layer(w: world.GroundWindow, x: i32, z: i32, layer: i32) -> (i32, bool) {
+    if w.shown_layer(x, z, layer) is .Some(y) { return (y, false) }
+    let p = far_page_of(world.CellCoord.new(x, 0i32, z)).0
+    let found: Option<i32> = .None
+    if w.extent is .Some(e) {
+        let a = far_page_of(e.min).0
+        let b = far_page_of(e.max).0
+        if p[0] >= a[0] && p[0] <= b[0] && p[1] >= a[1] && p[1] <= b[1] {
+            found = .Some(std.num.max(e.min.y, std.num.min(layer, e.max.y)))
+        }
+    }
+    for c in w.named {
+        if far_page_of(c).0 == p && w.shown_layer(c.x, c.z, layer) is .Some(y) {
+            found = world.choose_ground_layer(found, y, layer)
+        }
+    }
+    (found ?? layer, found is .None)
+}
+
+/// Caches the last column and quad. When the scan line enters the next quad
+/// two of the heights it needs were sampled for the previous one.
+priv struct ReliefScan {
+    column: Option<[i32; 2]> = .None
+    ground: (i32, bool)
+    quad: Option<[i64; 3]> = .None
+    corners: [f32; 4] = [0.0f32; 4]
+}
+
+priv fn ReliefScan.layer(mut scan: ReliefScan, w: world.GroundWindow, i: i64, j: i64, layer: i32) -> (i32, bool) {
+    let n = w.tiles.segments.to_i64()
+    let column = [world.window_column(i, n), world.window_column(j, n)]
+    if scan.column != .Some(column) {
+        scan.column = .Some(column)
+        scan.ground = relief_layer(w, column[0], column[1], layer)
+    }
+    scan.ground
+}
+
+priv fn relief_point(p: f32, at: StreamedAt, n: i64, axis: u64) -> (i64, f32) {
+    let q = p.to_f64() * n.to_f64() / at.size.to_f64()
+    let a = std.f64.floor(q)
+    (at.origin[axis].to_i64() * n + a.to_i64(), (q - a).to_f32())
+}
+
+priv fn ReliefScan.sample(mut scan: ReliefScan, w: world.GroundWindow, at: StreamedAt, x: f32, z: f32) -> (f32, bool, u32) {
+    let n = w.tiles.segments.to_i64()
+    let (i, u) = relief_point(x, at, n, 0u64)
+    let (j, v) = relief_point(z, at, n, 2u64)
+    let (layer, open) = scan.layer(w, i, j, at.layer)
+    let key = [i, j, layer.to_i64()]
+    if scan.quad != .Some(key) {
+        let next = scan.quad == .Some([i - 1i64, j, layer.to_i64()])
+        scan.quad = .Some(key)
+        scan.corners[0] = if next { scan.corners[1] } else { w.lattice_at(i, j, layer, false).0.to_f32() * 0.01f32 }
+        scan.corners[2] = if next { scan.corners[3] } else { w.lattice_at(i, j + 1i64, layer, false).0.to_f32() * 0.01f32 }
+        scan.corners[1] = w.lattice_at(i + 1i64, j, layer, false).0.to_f32() * 0.01f32
+        scan.corners[3] = w.lattice_at(i + 1i64, j + 1i64, layer, false).0.to_f32() * 0.01f32
+    }
+    let k = scan.corners
+    let y = world.window_triangle(u, v, k[0], k[1], k[2], k[3])
+    let lift = (layer.to_i64() - at.origin[1].to_i64()) * at.size.to_i64()
+    let gx = i + (if u >= 0.5f32 { 1i64 } else { 0i64 })
+    let gz = j + (if v >= 0.5f32 { 1i64 } else { 0i64 })
+    let tint = w.tint(gx, gz, scan.layer(w, gx, gz, at.layer).0)
+    (y + lift.to_f32(), open, tint)
+}
+
+priv fn relief_closed(y: f32) -> f32 { if y < -0.5f32 * OPEN_GROUND { y + OPEN_GROUND } else { y } }
+
+priv fn relief_color(turf: u32, y: f32, up: f32) -> f32 {
+    let c = art.linear(turf).mul(pe_math.Vec3.new(0.98f32, 1.01f32, 0.9f32))
+        .lerp(pe_math.Vec3.new(0.195f32, 0.1525f32, 0.0985f32), 0.65f32 * (1.0f32 - world.terrain_smooth(-1.15f32, -0.1f32, y)))
+        .lerp(pe_math.Vec3.new(0.215f32, 0.1975f32, 0.175f32), world.terrain_smooth(0.14f32, 0.4f32, 1.0f32 - up))
+    let q = |v: f32| -> u32 { std.f32.round(std.f32.sqrt(v.clamp(0.0f32, 1.0f32)) * 255.0f32).to_u32() }
+    (q(c.x) | (q(c.y) << 8u32) | (q(c.z) << 16u32)).to_f32()
+}
+
+priv fn streamed_rows(w: world.GroundWindow, at: StreamedAt, origin: [f32; 2], step: f32, from: u64, to: u64, mut out: ReliefSquare) {
+    let half = (RELIEF_SIDE / 2u64).to_f32()
+    let scan = ReliefScan { ground: (0i32, true) }
+    let sea_level = at.origin[1].to_f32() * at.size.to_f32()
+    for j in from..to {
+        let z = origin[1] + (j.to_f32() - half) * step
+        for i in 0u64..RELIEF_SIDE {
+            let x = origin[0] + (i.to_f32() - half) * step
+            let (y, open, tint) = scan.sample(w, at, x, z)
+            let k = out.heights.len()
+            let dx = if i > 0u64 { (y - relief_closed(out.heights[k - 1u64])) / step } else { 0.0f32 }
+            let dz = if j > 0u64 { (y - relief_closed(out.heights[k - RELIEF_SIDE])) / step } else { 0.0f32 }
+            let up = 1.0f32 / pe_math.Vec3.new(dx, 1.0f32, dz).length()
+            out.heights.push(if open { y - OPEN_GROUND } else { y })
+            out.shares.push(relief_color(tint, y + sea_level, up))
+        }
+    }
+}
+
+pub fn streamed_ground(terrain: world.Terrain, eye: pe_math.Vec3) -> Option<StreamedAt> {
+    if terrain.field is .Some(field) && field.window is .Some(w) && w.streamed {
+        return .Some(StreamedAt {
+            origin: [w.origin.x, w.origin.y, w.origin.z], layer: w.layer_under(eye.to_array())
+            size: std.f32.round(w.spacing * w.tiles.segments.to_f32()).to_u32()
+        })
+    }
+    .None
 }
 
 /// Five bits for each of four shares, as a whole number.
@@ -91,6 +194,10 @@ priv fn ReliefGround.rows(g: ReliefGround, terrain: world.Terrain, origin: [f32;
     let half = (RELIEF_SIDE / 2u64).to_f32()
     out.heights.reserve((to - from) * RELIEF_SIDE)
     out.shares.reserve((to - from) * RELIEF_SIDE)
+    if g.cells is .Some(at) && terrain.field is .Some(field) && field.window is .Some(w) {
+        streamed_rows(w, at, origin, step, from, to, mut out)
+        return
+    }
     for j in from..to {
         let z = origin[1] + (j.to_f32() - half) * step
         for i in 0u64..RELIEF_SIDE {
@@ -132,7 +239,7 @@ pub fn Relief.new(terrain: world.Terrain, ground: ReliefGround) -> (Relief, Vec<
     all.append_copy(wide.heights)
     all.append_copy(near.shares)
     all.append_copy(wide.shares)
-    (Relief { near: [0.0f32; 2], wide: [0.0f32; 2], next: [ReliefNext {}, ReliefNext {}], shown: .None }, all)
+    (Relief { near: [0.0f32; 2], wide: [0.0f32; 2], next: [ReliefNext {}, ReliefNext {}], shown: ground.cells }, all)
 }
 
 /// Move the squares along with the origin of a streamed world. Answers

@@ -137,3 +137,118 @@ test "planes that turn, come and go have the rows of the other engine" {
     let expected: Vec<u64> = [10721834890736258520u64, 18268295110702598065u64, 9955659020852618730u64]
     assert turned_planes() == expected
 }
+
+test "invalid reuse restarts dense packing and clears tentative tags" {
+    let raw = [blank_box(); 5]
+    raw[4].albedo[3] = -0.5f32
+    let last = raw
+    let now = raw
+    let side = PlaneRows.new()
+    let _ = side.prepare_with_prior(0u64, mut last[..], 1u64, planes_at([2u64, 0u64]), .None)
+    // Index 1 has no previous slot. Duplicating it must reject reuse even
+    // though the first copy hasn't yet been assigned its final position.
+    let other = a_plane()
+    other.min[3] = 81.0f32
+    let input: [PlaneRow; 5] = [
+        PlaneRow { index: 0u64, row: other },
+        PlaneRow { index: 1u64, row: a_plane() },
+        PlaneRow { index: 1u64, row: other },
+        PlaneRow { index: 3u64, row: a_plane() },
+        PlaneRow { index: std.u64.MAX, row: a_plane() },
+    ]
+    assert !side.prepare_with_prior(0u64, mut now[..], 1u64, input, .Some(PlanePrior { last: last[..], seen: raw[..], raw: raw[..] }))
+    assert [now[0].min[3], now[1].min[3], now[2].min[3], now[3].min[3], now[4].min[3]] == [0.0f32, -2.0f32, -3.0f32, 0.0f32, 0.0f32]
+    assert side.fallbacks == 3u64
+    assert art.same_row(side.rows[0], other) && art.same_row(side.rows[1], a_plane())
+}
+
+test "upload comparison checks every word even when only its sign differs" {
+    let side = PlaneRows.new()
+    let input = [blank_box(); 64]
+    let source = [PlaneRow { index: k, row: blank_box() } for k in 0u64..64u64]
+    let _ = side.prepare_with_prior(0u64, mut input[..], 0u64, source, .None)
+    let _ = side.prepare_with_prior(0u64, mut input[..], 0u64, source, .None)
+    side.compare(input, .None)
+    assert !side.renewed
+    for i in 0u64..12u64 {
+        let index = if i % 2u64 == 0u64 { 0u64 } else { 63u64 }
+        let part = i / 4u64
+        let lane = i % 4u64
+        if part == 0u64 {
+            source[index].row.min[lane] = std.f32.from_bits(std.f32.to_bits(source[index].row.min[lane]) ^ (1u32 << 31u32))
+        } else if part == 1u64 {
+            source[index].row.max[lane] = std.f32.from_bits(std.f32.to_bits(source[index].row.max[lane]) ^ (1u32 << 31u32))
+        } else {
+            source[index].row.albedo[lane] = std.f32.from_bits(std.f32.to_bits(source[index].row.albedo[lane]) ^ (1u32 << 31u32))
+        }
+        let _ = side.prepare_with_prior(0u64, mut input[..], 0u64, source, .None)
+        side.compare(input, .None)
+        assert side.renewed
+    }
+}
+
+test "losing an early plane only moves the last plane into its hole" {
+    let raw = [blank_box(); 512]
+    let source = [PlaneRow { index: i, row: a_plane() } for i in 0u64..512u64]
+    let side = PlaneRows.new()
+    let last = raw
+    let _ = side.prepare_with_prior(0u64, mut last[..], 0u64, source, .None)
+    let _ = source.try_remove(3u64)
+    let now = raw
+    assert !side.prepare_with_prior(0u64, mut now[..], 0u64, source, .Some(PlanePrior { last: last[..], seen: raw[..], raw: raw[..] }))
+    assert now[3].min[3] == 0.0f32
+    assert now[511].min[3] == last[3].min[3]
+    for i in 4u64..511u64 {
+        assert now[i].min[3] == last[i].min[3]
+    }
+    // On the next frame only the leaf in the relocated slot turns.
+    source[source.len() - 1u64].row.max[3] += 1.0f32
+    last = now
+    assert side.prepare_with_prior(0u64, mut now[..], 0u64, source, .Some(PlanePrior { last: last[..], seen: raw[..], raw: raw[..] }))
+    side.compare(now, .Some([art.RowRange { from: 511u64, to: 512u64 }]))
+    assert side.renewed && side.changed(last[511], now[511])
+}
+
+test "packed planes stay attached across owner and box changes" {
+    let side = PlaneRows.new()
+    let tree = art.BoxTree.new()
+    let last: Vec<art.BoxProxy> = []
+    let seen: Vec<art.BoxProxy> = []
+    let nodes: Vec<art.BoxProxy> = []
+    for frame in 0u32..24u32 {
+        let raw: Vec<art.BoxProxy> = [blank_box()]
+        let source: Vec<PlaneRow> = []
+        for i in 1u32..160u32 {
+            if (i + frame) % 27u32 == 0u32 { continue }
+            let lo = pe_math.Vec3.splat(i.to_f32())
+            let owner = if frame % 4u32 == 0u32 { 160u32 - i } else { i / 3u32 }
+            if (i + frame) % 5u32 != 0u32 {
+                let row = a_plane()
+                row.min[3] = i.to_f32()
+                source.push(PlaneRow { index: raw.len() - 1u64, row })
+            }
+            raw.push(art.BoxProxy.bounds(lo, lo.add(pe_math.Vec3.one()), pe_math.Vec3.one(), owner, 0.0f32))
+        }
+        let now = raw.clone()
+        let _ = side.prepare_with_prior(
+            0u64,
+            mut now.slice_mut(0u64, now.len()),
+            1u64,
+            source,
+            .Some(PlanePrior { last: last.view_of(), seen: seen.view_of(), raw: raw.view_of() }),
+        )
+        let _ = tree.follow(mut nodes, [], false, now, side.rows.len(), [])
+        let used = Vec.filled<bool>(source.len(), false)
+        for b in nodes {
+            if b.max[3] < 2.0f32 { continue }
+            let slot = b.max[3].to_u64() - 2u64
+            assert !used[slot]
+            used[slot] = true
+            assert side.rows[slot].min[3] == b.min[0]
+            assert (b.min[0].to_u32() + frame) % 5u32 != 0u32
+        }
+        for u in used { assert u }
+        last = move now
+        seen = move raw
+    }
+}

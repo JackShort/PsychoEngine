@@ -1,0 +1,77 @@
+/// Keep the requested camera in simulation and the resolved pose in the
+/// presenter. Startup, menu transitions, level changes and cuts reset damping.
+namespace pe_player_desktop
+
+struct DesktopArm {
+    state: pe_render.ArmController
+    index: Vec<pe_render.ArmIndex> = []
+    cold: bool = true
+    active: bool = false
+    shown: u32 = 0u32
+    geometry_error: str = ""
+    report: str = "null"
+    listener: Option<world.Lens> = .None
+}
+
+fn DesktopArm.new() -> DesktopArm { DesktopArm { state: pe_render.ArmController.new() } }
+
+fn DesktopArm.reset(mut arm: DesktopArm) {
+    arm.active = false
+    arm.report = "null"
+    arm.listener = .None
+}
+
+fn DesktopArm.present(
+    mut arm: DesktopArm, mut stage: Vec<pe_stage.RunningScene>, play: world.Arcade, lens: world.Lens,
+    seconds: f64, cut: bool, size: [u32; 2], tick: u32, frame: u32,
+) -> world.Lens {
+    let started = std.perf.now_ns()
+    let first = arm.cold
+    if first {
+        if !stage.is_empty() {
+            match move stage[0u64].camera_index() {
+                .Ok(index) => arm.index.push(move index)
+                .Err(reason) => arm.geometry_error = move reason
+            }
+        } else { arm.geometry_error = "missing camera foundation" }
+        arm.cold = false
+    }
+    let reset = cut || !arm.active || play.runtime.missed_camera_cut(arm.shown, tick)
+    let aspect = size[0u64].to_f32() / std.num.max(size[1u64], 1u32).to_f32()
+    let delta = pe_render.ArmController.frame_shift(play)
+    let result = if arm.index.is_empty() {
+        arm.state.solve(play.physics, play.terrain, .None, delta, lens, .None, seconds, reset, aspect)
+    } else {
+        arm.state.solve(play.physics, play.terrain, .Some(arm.index[0u64]), delta, lens, .None, seconds, reset, aspect)
+    }
+    let body = world.JsonBuf.with_capacity(1024u64)
+    body.push_raw("{\"requested\":")
+    world.push_lens_json(mut body, lens)
+    let resolved = lens
+    match result {
+        .Ok(report) => {
+            arm.active = true
+            arm.shown = tick
+            resolved = report.lens
+            arm.listener = .Some(resolved)
+            body.push_raw(",\"cold\":")
+            body.push_bool(first)
+            body.push_raw(",\"cpuMs\":")
+            body.push_f64(std.u64.saturating_sub(std.perf.now_ns(), started).to_f64() / 1000000.0)
+            body.push_byte(44u8)
+            report.write_fields(mut body, arm.geometry_error)
+        }
+        .Err(why) => {
+            arm.reset()
+            body.push_raw(",\"status\":\"unavailable\",\"reason\":")
+            body.push_str(why)
+        }
+    }
+    body.push_raw(",\"tick\":")
+    body.push_u32(tick)
+    body.push_raw(",\"frame\":")
+    body.push_u32(frame)
+    body.push_byte(125u8)
+    arm.report = body.into_str()
+    resolved
+}

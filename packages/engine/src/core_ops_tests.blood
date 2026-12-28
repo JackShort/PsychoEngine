@@ -1,0 +1,556 @@
+/// Ported Rust contract tests (`every_operation_is_described_and_its_example_runs`,
+/// `every_command_a_guide_names_exists`, `qa_check_passes_clean_project_and_catches_broken_references`)
+/// plus end-to-end verification of `qa.playtest`, `run.sweep`, `script.run`, `export.*`,
+/// `gpu.*`, `view.*`, `profile.*`, `audio.*`, and the `tests/e2e/reference.py` protocol.
+namespace engine
+
+priv fn co_open_blank() -> (EngineService, str, str) needs { std.test.Asserts } {
+    let p = Project.blank("examples", "Examples")
+    let cam_scene = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Camera\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,3,8],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Camera\":{\"fov\":55,\"target\":[0,1,0]}}}]}"
+    assert p.put_record("scenes/main.scene.json", .Some(cam_scene)) is .Ok(_)
+    let svc = EngineService.local("examples", p)
+    let opened = match svc.call("session.open", "{\"branch\":\"main\",\"capabilities\":[\"read\",\"stage\",\"commit\",\"execute\",\"native\",\"acquire\"]}") {
+        .Ok(o) => o
+        .Err(f) => { std.test.assert_eq("session.open: ${f.code}: ${f.message}", f.message, ""); "" }
+    }
+    let sid = value_in(opened, "session")
+    let head = head_of(svc)
+    (move svc, sid, head)
+}
+
+priv fn co_open_playable() -> (EngineService, str, str) needs { std.sys.Fs, std.test.Asserts } {
+    let p = game_with("", [])
+    let svc = EngineService.local("playable", p)
+    let opened = match svc.call("session.open", "{\"branch\":\"main\",\"capabilities\":[\"read\",\"stage\",\"commit\",\"execute\",\"native\",\"acquire\"]}") {
+        .Ok(o) => o
+        .Err(f) => { std.test.assert_eq("session.open: ${f.code}: ${f.message}", f.message, ""); "" }
+    }
+    let sid = value_in(opened, "session")
+    let head = head_of(svc)
+    (move svc, sid, head)
+}
+
+priv fn co_call_ok(mut svc: EngineService, op: str, args: str) -> str needs { std.test.Asserts } {
+    match svc.call(op, args) {
+        .Ok(out) => out
+        .Err(f) => {
+            std.test.assert_eq("${op} => ${f.code}: ${f.message}", "${f.code}: ${f.message}", "ok")
+            ""
+        }
+    }
+}
+
+priv fn co_before_ops(name: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if name == "remove" || name == "duplicate" || name == "rename" || name == "tags"
+        || name == "set" || name == "component.set" || name == "component.remove"
+    {
+        out.push("create")
+    } else if name == "route.remove" {
+        out.push("route.set")
+    } else if name == "prefab.instantiate" || name == "prefab.pool" || name == "prefab.remove" || name == "scatter" {
+        out.push("prefab.define")
+    } else if name == "prefab.detach" {
+        out.push("prefab.define")
+        out.push("prefab.instantiate")
+    } else if name == "level.set" || name == "level.clear" {
+        out.push("level.configure")
+    } else if name == "level.remove" {
+        out.push("level.configure")
+        out.push("level.set")
+    } else if name == "audio.remove" {
+        out.push("audio.set")
+    } else if name == "animation.remove" {
+        out.push("animation.set")
+    } else if name == "material.instance" {
+        out.push("material.set")
+    } else if name == "material.remove" {
+        out.push("material.set")
+        out.push("material.instance")
+    } else if name == "kit.remove" {
+        out.push("kit.apply")
+    }
+    out
+}
+
+/// Port of `origin/main:crates/engine/src/ops.rs::every_operation_is_described_and_its_example_runs`
+/// plus full 194-command core catalog registration & handler coverage audit.
+test "every_operation_is_described_and_its_example_runs" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid, head) = co_open_blank()
+
+        // 1. Verify every scene.patch operation is described with fields + example, and every example runs cleanly in scene.plan
+        let desc_str = co_call_ok(mut svc, "describe", "{\"name\":\"scene.patch\"}")
+        let .Ok(desc) = parse_json_obj(desc_str) else { assert false; return }
+        let .Some(.List { items: rows }) = desc.get_view("operations") else { assert false; return }
+        assert rows.len() >= 34u64
+
+        let failed = Vec.new<str>()
+        for i in 0u64..rows.len() {
+            let row = rows[i]
+            let name = j_opt_str(row, "op") ?? ""
+            assert !name.is_empty()
+            assert match row.get_view("fields") { .Some(f) => f.is_object(), .None => false }
+            let .Some(ex) = row.get_view("example") else { assert false; return }
+            assert j_opt_str(ex, "op") == .Some(name.clone())
+
+            let ops = Vec.new<std.json.Value>()
+            let pre = co_before_ops(name)
+            for pi in 0u64..pre.len() {
+                let .Some(pspec) = find_patch_op(pre[pi]) else { assert false; return }
+                ops.push(object_value(pspec.example_json))
+            }
+            if name == "script.remove" {
+                ops.push(object_value("{\"op\":\"script.set\",\"id\":\"rules\",\"source\":\"pub fn run(s: str, _i: str) -> Result<str, str> { .Ok(s) }\"}"))
+            }
+            if name == "reparent" {
+                let .Some(cspec) = find_patch_op("create") else { assert false; return }
+                ops.push(object_value(cspec.example_json))
+                ops.push(object_value("{\"op\":\"create\",\"entity\":\"desk\"}"))
+            }
+            ops.push(ex.to_owned())
+
+            let plan_req = empty_object()
+            set_member(mut plan_req, "session", text_value(sid))
+            set_member(mut plan_req, "base", text_value(head))
+            set_member(mut plan_req, "ops", list_value(move ops))
+            let res = svc.call("scene.plan", std.json.encode<std.json.Value>(plan_req))
+            if name == "asset.remove" {
+                match res {
+                    .Err(f) if f.code == "not_found" || f.message.contains("no file") || f.message.contains("unknown asset") => {}
+                    .Ok(_) => failed.push("asset.remove unexpectedly succeeded")
+                    .Err(f) => failed.push("asset.remove wrong error: ${f.code}: ${f.message}")
+                }
+            } else if res is .Err(f) {
+                failed.push("${name}: ${f.code}: ${f.message}")
+            }
+        }
+        let fail_summary = std.text.join(failed, " | ")
+        std.test.assert_eq("failed_patch_examples: ${fail_summary}", fail_summary, "")
+
+        // 2. Verify all 194 core commands (191 origin/main + 3 Venom branch ops) are uniquely registered,
+        //    every one is described with inputSchema & matching schemaDigest, and none lacks a handler.
+        let cmds = all_core_commands()
+        assert cmds.len() == 194u64
+        let digest = core_schema_digest()
+        let seen = std.Set.new<str>()
+        for ci in 0u64..cmds.len() {
+            let cname = cmds[ci].name
+            assert seen.insert(cname.clone())
+            let d = co_call_ok(mut svc, "describe", "{\"name\":${json_str_literal(cname)}}")
+            assert d.contains("\"schemaDigest\":\"${digest}\"")
+            if cname != "scene.patch" {
+                assert d.contains("\"inputSchema\":")
+            }
+            // Confirm dispatch knows every command (never returns unknown_operation or "has no handler")
+            if is_library_command(cname) { continue }
+            match svc.call(cname, "{\"session\":\"${sid}\"}") {
+                .Ok(_) => {}
+                .Err(f) => {
+                    assert f.code != "unknown_operation"
+                    assert !f.message.contains("has no handler")
+                }
+            }
+        }
+        // Confirm all 5 library commands including library.source are wired into EngineService.run
+        for lc in ["library.add", "library.search", "library.inspect", "library.use", "library.source"] {
+            assert is_library_command(lc)
+        }
+    }
+}
+
+priv fn co_is_token_byte(c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8)
+        || c == 46u8 || c == 95u8 || c == 47u8
+}
+
+priv fn co_trim_dots(s: str) -> str {
+    let b: [u8] = s
+    let a = 0u64
+    let z = b.len()
+    while a < z && b[a] == 46u8 { a += 1u64 }
+    while z > a && b[z - 1u64] == 46u8 { z -= 1u64 }
+    if a >= z { "" } else { std.text.from_utf8_lossy(b[a..z]) }
+}
+
+/// Port of `origin/main:crates/pe/tests/every_plugin.rs::every_command_a_guide_names_exists`.
+test "every_command_a_guide_names_exists" {
+    provide { std.sys.SystemFs } {
+        let (svc, _, _) = co_open_blank()
+        let known = std.Set.new<str>()
+        let domains = std.Set.new<str>()
+        let cmds = all_core_commands()
+        for i in 0u64..cmds.len() {
+            let _ = known.insert(cmds[i].name.clone())
+            if split_once_byte(cmds[i].name, 46u8) is .Some((dom, _)) { let _ = domains.insert(dom) }
+        }
+        let pops = builtin_patch_ops()
+        for i in 0u64..pops.len() {
+            let _ = known.insert(pops[i].name.clone())
+            if split_once_byte(pops[i].name, 46u8) is .Some((dom, _)) { let _ = domains.insert(dom) }
+        }
+
+        // This host deliberately links no plugin binaries. Resolve references
+        // against their published contracts and edits, as the stock host does.
+        let plugin_ops = plugin_patch_ops()
+        for i in 0u64..plugin_ops.len() {
+            let _ = known.insert(plugin_ops[i].name.clone())
+            if split_once_byte(plugin_ops[i].name, 46u8) is .Some((dom, _)) { let _ = domains.insert(dom) }
+        }
+        // These dotted paths are data in the engine's docs, not operations.
+        let fields: [str] = [
+            "animation.constraints", "animation.expressions", "animation.fbik", "animation.graph", "animation.ik",
+            "animation.layers", "animation.locomotion", "animation.look", "animation.morphs", "animation.ragdoll",
+            "animation.write", "component.Emitter", "fab.accept", "film.direct.shots", "geometry.visuals.clusterAdvice",
+            "grade.stops", "grade.whiteBalance", "material.params", "material.vertex", "terrain.paths",
+            "view.depthOfField.anchors.suggestion", "water.surface"
+        ]
+        for i in 0u64..fields.len() { let _ = known.insert(fields[i].clone()) }
+        let wrong = Vec.new<str>()
+        for gi in 0u64..CORE_GUIDE_SECTIONS.len() {
+            let topic = CORE_GUIDE_SECTIONS[gi]
+            let g_json = co_call_ok(mut svc, "guide", "{\"topic\":\"${topic}\"}")
+            let .Ok(gv) = parse_json_obj(g_json) else { assert false; return }
+            let text = j_opt_str(gv, "guide") ?? ""
+            assert !text.is_empty()
+            let b: [u8] = text
+            let n = b.len()
+            let pos = 0u64
+            while pos < n {
+                while pos < n && !co_is_token_byte(b[pos]) { pos += 1u64 }
+                if pos >= n { break }
+                let start = pos
+                while pos < n && co_is_token_byte(b[pos]) { pos += 1u64 }
+                let raw = std.text.from_utf8_lossy(b[start..pos])
+                let word = co_trim_dots(raw)
+                let .Some((dom, _)) = split_once_byte(word, 46u8) else { continue }
+                if word.contains("/") || word.ends_with(".md") || word.ends_with(".json") || word.ends_with(".venom") {
+                    continue
+                }
+                if word.starts_with("game.") || word.starts_with("play.") || word.starts_with("ui.game.") {
+                    continue
+                }
+                if !domains.contains(dom) { continue }
+                if !known.contains(word) && published_command(word) is .None {
+                    wrong.push("${topic}: ${word}")
+                }
+            }
+        }
+        let wrong_summary = std.text.join(wrong, " | ")
+        std.test.assert_eq("unknown_guide_commands: ${wrong_summary}", wrong_summary, "")
+    }
+}
+
+/// Port of `origin/main:crates/engine/src/runner/qa_tests.rs::qa_check_passes_clean_project_and_catches_broken_references`.
+test "qa_check_passes_clean_project_and_catches_broken_references" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid, _) = co_open_playable()
+        let clean = co_call_ok(mut svc, "qa.check", "{\"session\":\"${sid}\"}")
+        assert part_of(clean, "verdict") == "pass"
+        assert clean.contains("\"errors\":0,")
+
+        // Inject broken entity, asset, clip, audio cue, script, behavior, sequence, and unread progress references
+        let play = r##""sdk":{"behaviors":{"patrol":{"script":"missing_patrol_script","hooks":["onTick"]}}},"audio":{"cues":{"boom":{"file":"missing_wav_asset"}}},"sequences":{"intro":{"shots":[{"id":"one","duration":1.0,"actors":{"hero":{"clip":"bow"}}}],"cues":[{"frame":0,"cue":"boom"},{"frame":9,"cue":"phantom_bell"}]}}"##
+        let hero = r##"{"id":"hero","name":"Hero","parent":"ghost_parent","tags":[],"components":{"Transform":{"translation":[0,0,0],"rotation":[0,0,0,1],"scale":[1,1,1]},"Prop":{"kind":"mesh","asset":"missing_mesh_asset"},"Visual":{"kind":"model","asset":"hero_rig","clip":"dance"},"Driver":{"bindings":{"brain":{"module":"missing_behavior","params":{},"state":{}}}}}}"##
+        let script = r##"pub fn step(f: str, _i: str) -> Result<str, str> { let _a = progress:{sections:{lvl:1}}; .Ok("{\"sounds\":[\"phantom_cue\",\"phantom-${f}\",\"${f}-phantom\",\"boom\"]}") }"##
+        let p = game_with(play, [
+            ("assets/hero_rig.asset.json", some_asset("model", "{\"motion\":{\"idle\":{\"seconds\":1}}}")),
+            ("scripts/game.venom", script),
+        ])
+        let scene = p.record("scenes/main.scene.json") ?? ""
+        let sv = object_value(scene)
+        let .Some(ents) = take_member(mut sv, "entities") else { assert false; return }
+        let .List { items } = move ents else { assert false; return }
+        items.push(object_value(hero))
+        set_member(mut sv, "entities", std.json.Value.List { items: move items })
+        assert p.put_record("scenes/main.scene.json", .Some(std.json.encode<std.json.Value>(sv))) is .Ok(_)
+
+        let (bsvc, bsid) = service_playing(p)
+        let report = co_call_ok(mut bsvc, "qa.check", "{\"session\":\"${bsid}\"}")
+        assert part_of(report, "verdict") == "fail"
+        for kind in [
+            "broken_entity_reference",
+            "broken_asset_reference",
+            "broken_clip_reference",
+            "broken_audio_cue_reference",
+            "broken_script_reference",
+            "broken_behavior_reference",
+            "unread_progress",
+        ] {
+            assert report.contains("\"kind\":\"${kind}\"")
+        }
+        assert report.contains("\"target\":\"play.sequences/intro/cue/phantom_bell\"")
+        assert report.contains("\"target\":\"play.sequences/intro/actor/hero\"")
+        assert report.contains("\"target\":\"script/game/cue/phantom_cue\"")
+
+        // Every issue carries required structured fields
+        let .Ok(rv) = parse_json_obj(report) else { assert false; return }
+        let .Some(.List { items: issues }) = rv.get_view("issues") else { assert false; return }
+        assert issues.len() >= 8u64
+        for i in 0u64..issues.len() {
+            let sev = j_opt_str(issues[i], "severity") ?? ""
+            assert sev == "error" || sev == "warning" || sev == "info"
+            assert !(j_opt_str(issues[i], "kind") ?? "").is_empty()
+            assert !(j_opt_str(issues[i], "target") ?? "").is_empty()
+            assert !(j_opt_str(issues[i], "message") ?? "").is_empty()
+            assert !(j_opt_str(issues[i], "hint") ?? "").is_empty()
+        }
+        // Deterministic across repeated runs
+        let again = co_call_ok(mut bsvc, "qa.check", "{\"session\":\"${bsid}\"}")
+        assert report == again
+    }
+}
+
+test "qa_playtest_runs_deterministic_multi_seed_playtest_and_catches_dead_ui" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid, _) = co_open_playable()
+        let first = co_call_ok(mut svc, "qa.playtest", "{\"session\":\"${sid}\",\"seeds\":2,\"ticks\":24,\"seed\":17,\"requestKey\":\"pt1\"}")
+        let second = co_call_ok(mut svc, "qa.playtest", "{\"session\":\"${sid}\",\"seeds\":2,\"ticks\":24,\"seed\":17,\"requestKey\":\"pt2\"}")
+        assert verified_receipt_payload(first, "pt1") == verified_receipt_payload(second, "pt2")
+        assert first.contains("\"verdict\":") && first.contains("\"summary\":") && first.contains("\"seeds\":[")
+        assert first.contains("\"execution\":")
+
+        // Persisting a playtest run keeps an inspectable experiment run list (stagnation triggers persisted run)
+        let kept = co_call_ok(mut svc, "qa.playtest", "{\"session\":\"${sid}\",\"seeds\":1,\"ticks\":12,\"stagnationWindow\":5,\"persist\":true,\"requestKey\":\"pt3\"}")
+        assert kept.contains("\"persisted\":[")
+
+        // Dead UI control in ui/game.jsx is surfaced during playtest
+        let bad_ui = game_with_screen("function view(ui) { return <screen id=\"hud\"><button id=\"broken\">Play</button></screen> }", "{\"version\":1}", "")
+        let usvc = EngineService.local("bad-ui", bad_ui)
+        let usid = value_in(co_call_ok(mut usvc, "session.open", "{\"branch\":\"main\",\"capabilities\":[\"read\",\"stage\",\"commit\",\"execute\"]}"), "session")
+        let ui_rep = co_call_ok(mut usvc, "qa.playtest", "{\"session\":\"${usid}\",\"seeds\":1,\"ticks\":12,\"requestKey\":\"pt4\"}")
+        assert ui_rep.contains("\"kind\":\"dead_ui_control\"") && ui_rep.contains("\"verdict\":\"fail\"")
+    }
+}
+
+test "run_sweep_and_observation_ops_measure_diverge_intervene_and_replay" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid, head) = co_open_playable()
+        let started = co_call_ok(mut svc, "run.start", "{\"session\":\"${sid}\",\"revision\":\"${head}\",\"seed\":42,\"requestKey\":\"r0\"}")
+        let run_id = value_in(started, "run")
+        let _ = co_call_ok(mut svc, "run.step", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"ticks\":5,\"requestKey\":\"r1\"}")
+
+        // run.measure across ticks 0..5 with probe test
+        let meas = co_call_ok(mut svc, "run.measure", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"from\":0,\"to\":5,\"every\":5,\"probes\":[{\"name\":\"t\",\"field\":\"/tick\",\"test\":\"ge\",\"value\":0}]}")
+        assert meas.contains("\"total\":2") && meas.contains("\"matched\":true")
+
+        // run.until advancing until tick >= 8
+        let until = co_call_ok(mut svc, "run.until", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"maxTicks\":10,\"filter\":{\"condition\":{\"field\":\"/tick\",\"test\":\"ge\",\"value\":8}},\"requestKey\":\"r2\"}")
+        assert until.contains("\"matched\":true") && until.contains("\"tick\":8")
+
+        // run.sweep with counterfactual seed + intervention + persist
+        let sweep = co_call_ok(mut svc, "run.sweep", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"every\":5,\"persist\":true,\"probes\":[{\"name\":\"t\",\"field\":\"/tick\"}],\"variants\":[{\"name\":\"baseline\",\"ticks\":5},{\"name\":\"alt_seed\",\"seed\":99,\"ticks\":5,\"inputs\":[{\"id\":\"jump\",\"tick\":9,\"input\":{\"jump\":1}}]}],\"requestKey\":\"sw1\"}")
+        std.test.assert_eq(sweep, sweep.contains("\"count\":2") && sweep.contains("\"failed\":0") && sweep.contains("\"persisted\":["), true)
+
+        let bad_sweep = co_call_ok(mut svc, "run.sweep", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"probes\":[{\"field\":\"/tick\"}],\"workers\":2,\"variants\":[{\"name\":\"same\",\"ticks\":1},{\"name\":\"late\",\"inputs\":[{\"id\":\"late_jump\",\"tick\":2,\"input\":{\"jump\":1}}]}],\"requestKey\":\"sw-invalid\"}")
+        std.test.assert_eq(bad_sweep, bad_sweep.contains("\"failed\":1") && bad_sweep.contains("invalid_input_tick") && bad_sweep.contains("\"status\":\"completed\""), true)
+
+        let bool_sweep = co_call_ok(mut svc, "run.sweep", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"probes\":[{\"field\":\"/tick\"}],\"variants\":[{\"name\":\"bad_axis\",\"inputs\":[{\"id\":\"bad\",\"tick\":9,\"input\":{\"jump\":true}}]}],\"requestKey\":\"sw-type\"}")
+        assert bool_sweep.contains("\"failed\":1") && bool_sweep.contains("input action must be a number")
+
+        // run.intervene requires an experiment fork
+        assert svc.call("run.intervene", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"changes\":{\"state\":{}},\"requestKey\":\"iv0\"}") is .Err(f0) && f0.code == "fork_required"
+        let forked = co_call_ok(mut svc, "run.fork", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"experiment\":true,\"requestKey\":\"fk1\"}")
+        let exp_id = value_in(forked, "run")
+        let .Some(current) = svc.runner.run_of(sid, exp_id) else { assert false; return }
+        let unchanged = current.run.module.snapshot_state_json()
+        assert svc.call("run.intervene", "{\"session\":\"${sid}\",\"run\":\"${exp_id}\",\"changes\":{\"state\":${unchanged}},\"requestKey\":\"no-change\"}") is .Err(noop) && noop.message.contains("no change")
+        let iv = co_call_ok(mut svc, "run.intervene", "{\"session\":\"${sid}\",\"run\":\"${exp_id}\",\"changes\":{\"weather\":{\"rain\":0.6}},\"requestKey\":\"iv1\"}")
+        assert iv.contains("\"intervention\":")
+        assert iv.contains("\"before\":") && iv.contains("\"after\":")
+        assert iv.contains("\"changes\":{\"weather\":")
+        let ivs = co_call_ok(mut svc, "run.interventions", "{\"session\":\"${sid}\",\"run\":\"${exp_id}\"}")
+        assert ivs.contains("\"total\":1")
+
+        // run.subscribe / run.wait / run.cancel / run.profile / play.bindings / play.why / route.play
+        let sub = co_call_ok(mut svc, "run.subscribe", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"filter\":{\"condition\":{\"field\":\"/tick\",\"test\":\"ge\",\"value\":1}},\"requestKey\":\"sub1\"}")
+        let sub_id = value_in(sub, "subscription")
+        let waited = co_call_ok(mut svc, "run.wait", "{\"session\":\"${sid}\",\"subscription\":\"${sub_id}\"}")
+        assert waited.contains("\"matched\":true")
+        let cancelled = co_call_ok(mut svc, "run.cancel", "{\"session\":\"${sid}\",\"subscription\":\"${sub_id}\",\"requestKey\":\"sub2\"}")
+        assert cancelled.contains("\"cancelled\":true")
+
+        let prof = co_call_ok(mut svc, "run.profile", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"radius\":4,\"requestKey\":\"rp1\"}")
+        assert prof.contains("\"center\":") && prof.contains("\"ticks\":[")
+        let binds = co_call_ok(mut svc, "play.bindings", "{\"session\":\"${sid}\",\"run\":\"${run_id}\"}")
+        assert binds.contains("\"rows\":[")
+        let why = co_call_ok(mut svc, "play.why", "{\"session\":\"${sid}\",\"run\":\"${run_id}\",\"id\":\"crate\",\"target\":[0,1,0]}")
+        assert why.contains("\"sightlines\":[") && why.contains("\"clear\":")
+        let rplay = co_call_ok(mut svc, "route.play", "{\"session\":\"${sid}\",\"route\":{\"id\":\"smoke\",\"steps\":[{\"tick\":1,\"input\":{\"jump\":1}}]},\"ticks\":8,\"requestKey\":\"rt1\"}")
+        assert rplay.contains("\"route\":\"smoke\"") && rplay.contains("\"ticks\":8")
+    }
+}
+
+test "script_run_executes_pure_venom_calls_and_enforces_confinement_and_rollback" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid, head) = co_open_playable()
+
+        // 1. Confinement denies host OS I/O or unsafe/FFI constructs
+        let denied = svc.call("script.run", "{\"session\":\"${sid}\",\"source\":\"use std.sys.Fs\\npub fn run(s: str, _i: str) -> Result<str, str> { .Ok(s) }\",\"requestKey\":\"sc0\"}")
+        assert denied is .Err(fd) && fd.code == "confinement_denied"
+
+        // 2. Declarative Pure-Venom script runs scene.patch atomically and advances revision
+        let src = "pub fn run(_s: str, _i: str) -> Result<str, str> {\n    .Ok(\"{\\\"calls\\\":[{\\\"op\\\":\\\"scene.patch\\\",\\\"args\\\":{\\\"ops\\\":[{\\\"op\\\":\\\"create\\\",\\\"id\\\":\\\"beacon\\\",\\\"at\\\":[1,2,3],\\\"components\\\":{\\\"Visual\\\":{\\\"kind\\\":\\\"box\\\"}}}]}}]}\")\n}"
+        let ran = co_call_ok(mut svc, "script.run", "{\"session\":\"${sid}\",\"source\":${json_str_literal(src)},\"requestKey\":\"sc1\"}")
+        assert ran.contains("\"callsExecuted\":1")
+        let after = head_of(svc)
+        assert after != head
+        let q = co_call_ok(mut svc, "scene.query", "{\"session\":\"${sid}\",\"id\":\"beacon\"}")
+        assert q.contains("\"id\":\"beacon\"")
+
+        // 3. Failure in second call rolls back first call atomically
+        let bad_src = "pub fn run(_s: str, _i: str) -> Result<str, str> {\n    .Ok(\"{\\\"calls\\\":[{\\\"op\\\":\\\"scene.patch\\\",\\\"args\\\":{\\\"ops\\\":[{\\\"op\\\":\\\"create\\\",\\\"id\\\":\\\"ghost\\\"}]}},{\\\"op\\\":\\\"scene.patch\\\",\\\"args\\\":{\\\"ops\\\":[{\\\"op\\\":\\\"remove\\\",\\\"entity\\\":\\\"does_not_exist\\\"}]}}]}\")\n}"
+        assert svc.call("script.run", "{\"session\":\"${sid}\",\"source\":${json_str_literal(bad_src)},\"requestKey\":\"sc2\"}") is .Err(_)
+        assert head_of(svc) == after
+    }
+}
+
+test "export_gpu_audio_view_profile_and_diagnostics_core_ops" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid, head) = co_open_playable()
+
+        // Web & Native export + build verification + zip + publish plan
+        let web = co_call_ok(mut svc, "export.web", "{\"session\":\"${sid}\",\"revision\":\"${head}\",\"requestKey\":\"ex1\"}")
+        let bid = value_in(web, "buildId")
+        assert !bid.is_empty() && web.contains("\"notices\":true")
+        let ver = co_call_ok(mut svc, "build.verify", "{\"session\":\"${sid}\",\"build\":\"${bid}\"}")
+        assert ver.contains("\"verified\":true")
+        let pub_plan = co_call_ok(mut svc, "publish.plan", "{\"session\":\"${sid}\",\"build\":\"${bid}\"}")
+        assert pub_plan.contains("\"published\":false") && pub_plan.contains("\"entry\":\"index.html\"")
+        let nat = co_call_ok(mut svc, "export.native", "{\"session\":\"${sid}\",\"target\":\"macos-arm64\",\"requestKey\":\"ex2\"}")
+        assert nat.contains("\"archiveFormat\":\"zip\"") && nat.contains("\"notices\":true")
+        let zip = co_call_ok(mut svc, "export.zip", "{\"session\":\"${sid}\",\"path\":\"dist\",\"requestKey\":\"ex3\"}")
+        assert zip.contains("\"sha256\":\"")
+        let mbake = co_call_ok(mut svc, "material.bake", "{\"session\":\"${sid}\",\"material\":\"stone\",\"edge\":16}")
+        assert mbake.contains("\"bc7Bytes\":") && mbake.contains("\"astcBytes\":") && mbake.contains("\"etc2Bytes\":")
+
+        // Scene audit, reflection, sky, audio inspect & deterministic WAV render
+        assert co_call_ok(mut svc, "scene.audit", "{\"session\":\"${sid}\"}").contains("\"bodies\":")
+        assert co_call_ok(mut svc, "reflection.inspect", "{\"session\":\"${sid}\"}").contains("\"probes\":")
+        assert co_call_ok(mut svc, "sky.inspect", "{\"session\":\"${sid}\"}").contains("\"sunStrength\":")
+        assert co_call_ok(mut svc, "audio.inspect", "{\"session\":\"${sid}\"}").contains("\"cues\":")
+        let wav = co_call_ok(mut svc, "audio.render", "{\"session\":\"${sid}\",\"requestKey\":\"au1\"}")
+        assert wav.contains("\"sampleRate\":48000") && wav.contains("\"channels\":2")
+
+        // Render & View diagnostics + RGBA capture/buffer/compare/visibility/sheet + GI & Profile
+        assert co_call_ok(mut svc, "render.capture", "{\"session\":\"${sid}\",\"width\":320,\"height\":180}").contains("\"stageKey\":\"")
+        // A service without the browser host must not invent images or performance reports.
+        for operation in ["view.capture", "view.visibility", "gi.inspect", "gi.measure", "gi.cost",
+            "profile.forward", "geometry.residency", "profile.measure"] {
+            let got = svc.call(operation, "{\"session\":\"${sid}\",\"build\":\"${bid}\",\"requestKey\":\"probe\"}")
+            let .Err(fault) = got else { assert false; return }
+            std.test.assert_eq(operation, fault.code, "preview_unavailable")
+        }
+        let source = RgbaImage.solid(16u32, 16u32, 87u8, 15u8, 122u8, 255u8)
+        let png = art.png_encode_rgba(source.rgba.view_of(), source.width, source.height) catch { _ => { assert false; return } }
+        let .Ok(shot) = svc.retain_evidence(head, "image/png", png.view_of(), r#"{"operation":"view.diagnose","scope":"subject","tick":15}"#) else { assert false; return }
+        let art_id = shot.id
+        assert co_call_ok(mut svc, "view.buffer", "{\"session\":\"${sid}\",\"artifact\":\"${art_id}\"}").contains("\"meanLuma\":")
+        let match_result = co_call_ok(mut svc, "view.compare", "{\"session\":\"${sid}\",\"left\":\"${art_id}\",\"right\":\"${art_id}\"}")
+        assert match_result.contains("\"verdict\":\"pass\"") && match_result.contains("\"changed\":0")
+        assert match_result.contains("\"conditionsMatch\":true") && match_result.contains("\"includeAlpha\":true")
+        source.rgba[3u64] = 2u8
+        let other = art.png_encode_rgba(source.rgba.view_of(), source.width, source.height) catch { _ => { assert false; return } }
+        let .Ok(second) = svc.retain_evidence(head, "image/png", other.view_of(), r#"{"operation":"view.diagnose","scope":"scene","tick":17}"#) else { assert false; return }
+        let changed = co_call_ok(mut svc, "view.compare", "{\"session\":\"${sid}\",\"left\":\"${art_id}\",\"right\":\"${second.id}\"}")
+        assert changed.contains("\"verdict\":\"fail\"") && changed.contains("\"alphaChanged\":1") && changed.contains("\"changed\":1")
+        assert changed.contains("\"conditionsMatch\":false") && changed.contains("\"tick\"")
+        assert co_call_ok(mut svc, "view.sheet", "{\"session\":\"${sid}\",\"tiles\":[{\"artifact\":\"${art_id}\"}],\"requestKey\":\"vs1\"}").contains("\"tiles\":[")
+        let initial = r#"{"operation":"profile.measure","adapter":"gpu","profile":"standard","browser":"123","viewport":[800,600],"platform":"mac","settings":{},"harness":"v1","profileHarness":"v2","build":"one","metrics":{"fps":60,"ms":10.5,"note":"measured"}}"#
+        let latest = initial.replace("\"one\"", "\"two\"").replace("\"ms\":10.5", "\"ms\":8")
+        let different = latest.replace("\"gpu\"", "\"other\"")
+        let .Ok(a) = svc.retain_evidence(head, "application/json", std.bytes.of_str(initial), "{}") else { assert false; return }
+        let .Ok(b) = svc.retain_evidence(head, "application/json", std.bytes.of_str(latest), "{}") else { assert false; return }
+        let .Ok(c) = svc.retain_evidence(head, "application/json", std.bytes.of_str(different), "{}") else { assert false; return }
+        let equal_setup = co_call_ok(mut svc, "profile.compare", "{\"session\":\"${sid}\",\"left\":\"${a.id}\",\"right\":\"${b.id}\"}")
+        assert equal_setup.contains("\"comparable\":true") && equal_setup.contains("\"ms\":-2.5")
+        assert equal_setup.contains("\"build\":[\"one\",\"two\"]") && !equal_setup.contains("\"note\"")
+        let diff_setup = co_call_ok(mut svc, "profile.compare", "{\"session\":\"${sid}\",\"left\":\"${a.id}\",\"right\":\"${c.id}\"}")
+        assert diff_setup.contains("\"comparable\":false") && diff_setup.contains("\"mismatches\":[\"adapter\"]") && diff_setup.contains("\"differences\":{}")
+        let k_applied = co_call_ok(mut svc, "kit.apply", "{\"session\":\"${sid}\",\"base\":\"${head}\",\"manifest\":{\"id\":\"sample-kit\",\"version\":\"1.0.0\",\"engineApi\":1,\"targets\":[\"headless\",\"web\"],\"license\":\"MIT\"},\"requestKey\":\"ka1\"}")
+        assert k_applied.contains("\"revision\":\"")
+        let kgen = co_call_ok(mut svc, "kit.generate", "{\"session\":\"${sid}\",\"id\":\"sample-kit\",\"generator\":\"grid\",\"seed\":7,\"requestKey\":\"kg1\"}")
+        assert kgen.contains("\"id\":\"sample-kit\"") && kgen.contains("\"generator\":\"grid\"") && kgen.contains("\"ops\":[")
+        assert co_call_ok(mut svc, "sdk.libraries", "{\"session\":\"${sid}\"}").contains("\"libraries\":")
+    }
+}
+
+/// Verifies the exact search -> describe -> sdk.types -> script.run -> rule.explain contract
+/// exercised by `tests/e2e/reference.py`.
+test "reference_e2e_protocol_contract" {
+    provide { std.sys.SystemFs } {
+        let (svc, sid, _) = co_open_playable()
+
+        // 1. Search for "trigger a door" returns recipe first with schema digest
+        let sr = co_call_ok(mut svc, "search", "{\"query\":\"trigger a door\"}")
+        let .Ok(srv) = parse_json_obj(sr) else { assert false; return }
+        let schema_digest = j_opt_str(srv, "schema") ?? ""
+        assert !schema_digest.is_empty()
+        let .Some(.List { items: matches }) = srv.get_view("matches") else { assert false; return }
+        assert matches.len() > 0u64
+        assert j_opt_str(matches[0u64], "kind") == .Some("recipe")
+        let recipe_name = j_opt_str(matches[0u64], "name") ?? ""
+
+        // 2. Describe recipe matches schema digest and includes runnable script.run payload
+        let rdesc = co_call_ok(mut svc, "describe", "{\"name\":${json_str_literal(recipe_name)}}")
+        let .Ok(rdv) = parse_json_obj(rdesc) else { assert false; return }
+        assert j_opt_str(rdv, "schemaDigest") == .Some(schema_digest.clone())
+        let run_spec = value_below(rdv, ["run"])
+        assert j_opt_str(run_spec, "operation") == .Some("script.run")
+        let run_args = value_below(run_spec, ["arguments"])
+        set_member(mut run_args, "session", text_value(sid))
+        let ran = co_call_ok(mut svc, "script.run", std.json.encode<std.json.Value>(run_args))
+        assert ran.contains("\"callsExecuted\":1")
+        assert co_call_ok(mut svc, "scene.query", "{\"session\":\"${sid}\",\"id\":\"threshold\"}").contains("\"id\":\"threshold\"")
+        assert co_call_ok(mut svc, "scene.query", "{\"session\":\"${sid}\",\"id\":\"door\"}").contains("\"id\":\"door\"")
+
+        // 3. Search by kind works across all reference kinds
+        for k in ["component", "hook", "gameplay", "operation", "rule", "error"] {
+            let ks = co_call_ok(mut svc, "search", "{\"kind\":\"${k}\",\"limit\":5}")
+            assert ks.contains("\"kind\":\"${k}\"")
+        }
+
+        // 4. sdk.types declares delayTicks, onTrigger?, call(name: "run.measure", plus Area 2 NPC symbols
+        let types = co_call_ok(mut svc, "sdk.types", "{}")
+        assert types.contains("delayTicks") && types.contains("onTrigger?") && types.contains("run.measure")
+        for sym in ["claimSpot", "releaseSpot", "SpotsQuery", "NpcPolicyCursor"] {
+            assert types.contains(sym)
+        }
+        // Verify exact reference.py declaration containment
+        let sched_desc = co_call_ok(mut svc, "describe", "{\"name\":\"gameplay.schedule\"}")
+        let .Ok(sched_v) = parse_json_obj(sched_desc) else { assert false; return }
+        let sched_decl = j_opt_str(sched_v, "declaration") ?? ""
+        let .Ok(types_v) = parse_json_obj(types) else { assert false; return }
+        let decl_text = j_opt_str(types_v, "declarations") ?? ""
+        assert sched_decl.contains("delayTicks") && decl_text.contains(sched_decl)
+        let trig_desc = co_call_ok(mut svc, "describe", "{\"name\":\"hook.onTrigger\"}")
+        let .Ok(trig_v) = parse_json_obj(trig_desc) else { assert false; return }
+        let trig_decl = (j_opt_str(trig_v, "declaration") ?? "").replace("onTrigger", "onTrigger?")
+        assert decl_text.contains(trig_decl)
+
+        // 5. rule.physics.invalid carries a validFragment
+        let rphys = co_call_ok(mut svc, "describe", "{\"name\":\"rule.physics.invalid\"}")
+        assert rphys.contains("\"validFragment\":")
+
+        // 6. describe("view.diagnose") & describe("render.capture") emit inputSchema defaults & examples
+        let vd_str = co_call_ok(mut svc, "describe", "{\"name\":\"view.diagnose\"}")
+        let .Ok(vd) = parse_json_obj(vd_str) else { assert false; return }
+        let vd_w = value_below(vd, ["inputSchema", "properties", "width"])
+        assert (match vd_w.get_view("default") { .Some(v) => v.as_u64() == .Some(640u64), .None => false })
+        let .Some(.List { items: vd_ex }) = vd.get_view("examples") else { assert false; return }
+        assert vd_ex.len() >= 1u64 && j_opt_str(vd_ex[0u64], "entity") == .Some("pilot")
+
+        let rc_str = co_call_ok(mut svc, "describe", "{\"name\":\"render.capture\"}")
+        let .Ok(rc) = parse_json_obj(rc_str) else { assert false; return }
+        // The capture API takes a resolution pair. Separate width and height
+        // defaults belong to view.diagnose. Keep all three backend choices.
+        let fields = value_below(rc, ["inputSchema", "properties"])
+        assert fields.get_view("width") is .None && fields.get_view("height") is .None
+        assert j_opt_str(value_below(fields, ["resolution"]), "type") == .Some("array")
+        let rc_b = value_below(fields, ["backend"])
+        assert j_opt_str(rc_b, "type") == .Some("string")
+        assert value_below(rc_b, ["enum"]).encode() == "[\"auto\",\"native\",\"browser\"]"
+        let .Some(.List { items: examples }) = rc.get_view("examples") else { assert false; return }
+        assert examples.len() > 0u64 && value_below(examples[0u64], ["resolution"]).encode() == "[1920,1080]"
+    }
+}

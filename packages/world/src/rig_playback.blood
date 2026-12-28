@@ -1,0 +1,227 @@
+/// Crossfades, masked local tracks and targets for sampled visual skeletons.
+namespace world
+
+fn rig_clock(r: Rig, clip: Option<u64>, seconds: f32, speed: f32, looping: bool) -> f32 {
+    let delay = if speed < 0.0f32 && !looping && clip is .Some(i) && i < r.clips.len() { r.clips[i].length } else { 0.0f32 }
+    delay + seconds * speed
+}
+
+priv fn rig_fade_from(r: Rig, tracks: RigTracks, fade: ClipFade, speed: f32, looping: bool, mut stats: RigMotion) -> RigPose {
+    let source: Option<u64> = match fade.clip { .Some(name) => r.clip(name), .None => .None }
+    if !(fade.clip is .None) && source is .None { stats.missing_clips += 1u64 }
+    r.pose(tracks, source, rig_clock(r, source, fade.seconds, speed, looping), looping)
+}
+
+fn mix_from(mut target: RigPose, source: RigPose, weight: f32, mut stats: RigMotion) {
+    for i in 0u64..target.locals.len() { target.locals[i] = BoneTrs.lerp(source.locals[i], target.locals[i], weight) }
+    for i in 0u64..target.weights.len() {
+        for j in 0u64..target.weights[i].len() {
+            let a = source.weights[i][j]
+            target.weights[i][j] = a + (target.weights[i][j] - a) * weight
+        }
+    }
+    stats.fades += 1u64
+}
+
+/// Layer only channels that this clip authors, including values packed as rest.
+priv fn rig_layer_path(r: Rig, mut target: RigPose, src: RigPose, layer: ClipLayer, node: u64, path: RigPath) {
+    let rest = r.nodes[node].rest
+    let dst = target.locals[node]
+    let sampled = src.locals[node]
+    let w = layer.weight
+    match path {
+        .Translation => {
+            let base = pe_math.Vec3.from_array(dst.translation)
+            let v = pe_math.Vec3.from_array(sampled.translation)
+            if layer.additive { v = v.add(base.sub(pe_math.Vec3.from_array(rest.translation))) }
+            target.locals[node].translation = base.lerp(v, w).to_array()
+        }
+        .Rotation => {
+            let base = pe_math.Quat.from_array(dst.rotation)
+            let v = pe_math.Quat.from_array(sampled.rotation)
+            if layer.additive { v = base.mul_quat(pe_math.Quat.from_array(rest.rotation).conjugate()).mul_quat(v).normalize() }
+            target.locals[node].rotation = base.slerp(v, w).normalize().to_array()
+        }
+        .Scale => {
+            let scale = sampled.scale
+            if layer.additive {
+                for j in 0u64..3u64 {
+                    scale[j] = if std.f32.abs(rest.scale[j]) > 1e-8f32 { dst.scale[j] * scale[j] / rest.scale[j] } else { dst.scale[j] }
+                }
+            }
+            target.locals[node].scale = pe_math.Vec3.from_array(dst.scale).lerp(pe_math.Vec3.from_array(scale), w).to_array()
+        }
+        .Weights { first } => {
+            for i in 0u64..r.morphs.len() {
+                if r.morphs[i].node != node { continue }
+                let last = std.num.min(first.to_u64() + 4u64, target.weights[i].len())
+                for j in first.to_u64()..last {
+                    let base = target.weights[i][j]
+                    let diff = src.weights[i][j] - (if layer.additive { r.morphs[i].targets[j].weight } else { base })
+                    target.weights[i][j] = pe_math.f32_clamp(base + diff * w, -VISUAL_MORPH_LIMIT, VISUAL_MORPH_LIMIT)
+                }
+            }
+        }
+    }
+}
+
+priv fn rig_layer(r: Rig, tracks: RigTracks, mut dst: RigPose, layer: ClipLayer, mut stats: RigMotion) {
+    if layer.weight <= 0.0f32 { return }
+    let .Some(index) = r.clip(layer.clip) else { stats.missing_clips += 1u64; return }
+    let mask: Option<u64> = match layer.mask { .Some(name) => r.node(name), .None => .None }
+    if !(layer.mask is .None) && mask is .None { stats.unresolved += 1u64; return }
+    let clip: view RigClip = r.clips[index]
+    let time = layer.seconds + (if layer.speed < 0.0f32 && !layer.looping { clip.length } else { 0.0f32 })
+    let source = r.pose(tracks, .Some(index), time, layer.looping)
+    for channel in clip.channels {
+        if mask is .Some(root) && !node_in_subtree(r, channel.node, root) { continue }
+        rig_layer_path(r, mut dst, source, layer, channel.node, channel.path)
+    }
+    if r.block(index) is .Some(range) {
+        let words = tracks.packed[range[0u64]..range[1u64]]
+        if PackedBlock.open(words) is .Some(b) {
+            for id in b.ids(words, 0u64) {
+                let node = track_node(id)
+                if mask is .Some(root) && !node_in_subtree(r, node, root) { continue }
+                rig_layer_path(r, mut dst, source, layer, node, track_path(id))
+            }
+        }
+    }
+    stats.layers += 1u64
+}
+
+priv fn rig_morph(r: Rig, mut dst: RigPose, m: MorphControl) -> bool {
+    let .Some(node) = r.node(m.node) else { return false }
+    for i in 0u64..r.morphs.len() {
+        if r.morphs[i].node != node { continue }
+        for j in 0u64..r.morphs[i].targets.len() {
+            if r.morphs[i].targets[j].name != m.target { continue }
+            let base = dst.weights[i][j]
+            dst.weights[i][j] = pe_math.f32_clamp(base + (m.weight - base) * m.mix, -VISUAL_MORPH_LIMIT, VISUAL_MORPH_LIMIT)
+            return true
+        }
+    }
+    false
+}
+
+priv fn rig_fabrik(r: Rig, mut out: RigPose, target: FabrikTarget, inverse: pe_math.Mat4) -> bool {
+    if target.chain.len() < 2u64 { return false }
+    let nodes = Vec.with_capacity<u64>(target.chain.len())
+    let points = Vec.with_capacity<pe_math.Vec3>(target.chain.len())
+    for i in 0u64..target.chain.len() {
+        let .Some(index) = r.node(target.chain[i]) else { return false }
+        if !(r.nodes[index].matrix is .None) || (i > 0u64 && r.nodes[index].parent != .Some(nodes[i - 1u64])) { return false }
+        nodes.push(index)
+        points.push(out.nodes[index].w_axis.truncate())
+    }
+    let goal = inverse.transform_point3(pe_math.Vec3.from_array(target.target))
+    let path = solve_fabrik(points.view_of(), goal, target.iterations, 0.0001f32)
+    for i in 1u64..nodes.len() {
+        let axis = pe_math.Vec3.from_array(out.locals[nodes[i]].translation)
+        if !rig_aim_node(r, mut out.locals, mut out.nodes, nodes[i - 1u64], axis, path[i], target.weight, 3.14159265f32) { return false }
+    }
+    true
+}
+
+priv fn rig_constraint(r: Rig, mut out: RigPose, c: RigConstraint) -> bool {
+    let .Some(i) = r.node(c.node) else { return false }
+    if !(r.nodes[i].matrix is .None) { return false }
+    let base = pe_math.Quat.from_array(out.locals[i].rotation)
+    if c.kind == "cone" || c.kind == "limit" {
+        let rest = pe_math.Quat.from_array(r.nodes[i].rest.rotation)
+        let angle = 2.0f32 * anim_angle_from_dot(std.f32.abs(base.dot(rest)))
+        if angle <= c.max_rad || angle < 1e-7f32 { return true }
+        let w = c.weight * (1.0f32 - c.max_rad / angle)
+        out.locals[i].rotation = base.slerp(rest, w).normalize().to_array()
+    } else {
+        let .Some(to) = r.node(c.target) else { return false }
+        if c.kind == "aim" {
+            let target = out.nodes[to].w_axis.truncate()
+            return rig_aim_node(r, mut out.locals, mut out.nodes, i, pe_math.Vec3.from_array(c.axis), target, c.weight, c.max_rad)
+        }
+        if c.kind != "coupled" && c.kind != "copyRotation" { return false }
+        let delta = pe_math.Quat.from_array(r.nodes[to].rest.rotation).conjugate().mul_quat(pe_math.Quat.from_array(out.locals[to].rotation))
+        let rotated = pe_math.Quat.from_array(r.nodes[i].rest.rotation).mul_quat(delta)
+        out.locals[i].rotation = base.slerp(rotated, c.weight).normalize().to_array()
+    }
+    compose_rig_world(r, out.locals.view_of(), i, mut out.nodes)
+    true
+}
+
+/// Apply controls to the base clip at its sampled time. A new palette describes
+/// exactly the same bones as the contact report, including post-IK edits.
+pub fn RigPose.controlled(mut out: RigPose, r: Rig, tracks: RigTracks, actor: ActorPose, model: pe_math.Mat4, speed: f32, looping: bool) -> RigMotion {
+    let stats = RigMotion {}
+    if actor.animation is .Some(a) {
+        if a.transition is .Some(ending) {
+            let repeat = match a.locomotion { .Some(l) => l.previous_looping, .None => looping }
+            let source = rig_fade_from(r, tracks, ending, speed, repeat, mut stats)
+            if !a.history.is_empty() {
+                let previous = rig_fade_from(r, tracks, a.history[0u64].fade, speed, a.history[0u64].looping ?? looping, mut stats)
+                for i in 1u64..a.history.len() {
+                    let next = rig_fade_from(r, tracks, a.history[i].fade, speed, a.history[i].looping ?? looping, mut stats)
+                    mix_from(mut next, previous, a.history[i - 1u64].weight(), mut stats)
+                    previous = move next
+                }
+                mix_from(mut source, previous, a.history[a.history.len() - 1u64].weight(), mut stats)
+            }
+            mix_from(mut out, source, ending.weight(), mut stats)
+        }
+        if out.inertialized(r, tracks, a.inertialize.view_of(), speed, !(a.locomotion is .None) || looping) {
+            stats.inertialized += 1u64
+        }
+        for layer in a.layers { rig_layer(r, tracks, mut out, layer, mut stats) }
+        for m in a.morphs {
+            if rig_morph(r, mut out, m) { stats.morphs += 1u64 } else { stats.unresolved += 1u64 }
+        }
+        for weight in a.expressions {
+            let hits = 0u64
+            for i in 0u64..r.morphs.len() {
+                for j in 0u64..r.morphs[i].targets.len() {
+                    if r.morphs[i].targets[j].name != weight.name { continue }
+                    out.weights[i][j] = pe_math.f32_clamp(weight.value, -VISUAL_MORPH_LIMIT, VISUAL_MORPH_LIMIT)
+                    hits += 1u64
+                }
+            }
+            if hits == 0u64 { stats.unresolved += 1u64 } else { stats.expressions += 1u64 }
+        }
+    }
+    if actor.staged is .Some(st) {
+        for j in st.joints { if !j.after_ik { let _ = apply_staged_joint(j, mut out.locals) } }
+    }
+    compose_rig_world(r, out.locals.view_of(), 0u64, mut out.nodes)
+    if actor.animation is .Some(a) {
+        if a.locomotion is .Some(gait) { rig_apply_plants(r, mut out, gait, model, mut stats) }
+        let inverse = anim_mat4_inverse(model)
+        for aim in a.look {
+            if aim.weight <= 0.0f32 { continue }
+            let goal = inverse.transform_point3(pe_math.Vec3.from_array(aim.target))
+            if r.node(aim.node) is .Some(i) && rig_aim_node(r, mut out.locals, mut out.nodes, i, pe_math.Vec3.from_array(aim.axis), goal, aim.weight, aim.limit) {
+                stats.look += 1u64
+            } else { stats.unresolved += 1u64 }
+        }
+        for chain in a.ik {
+            if chain.weight <= 0.0f32 { continue }
+            if r.node(chain.root) is .Some(i) && r.node(chain.joint) is .Some(j) && r.node(chain.end) is .Some(k)
+                && rig_solve_nodes(r, mut out.locals, mut out.nodes, chain, inverse, i, j, k) {
+                stats.ik += 1u64
+            } else { stats.unresolved += 1u64 }
+        }
+        for goal in a.fbik {
+            if goal.weight <= 0.0f32 { continue }
+            if rig_fabrik(r, mut out, goal, inverse) { stats.fbik += 1u64 } else { stats.unresolved += 1u64 }
+        }
+        for c in a.constraints {
+            if c.weight <= 0.0f32 { continue }
+            if rig_constraint(r, mut out, c) { stats.constraints += 1u64 } else { stats.unresolved += 1u64 }
+        }
+    }
+    if actor.staged is .Some(st) {
+        let changed = false
+        for j in st.joints { if j.after_ik && apply_staged_joint(j, mut out.locals) { changed = true } }
+        if changed { compose_rig_world(r, out.locals.view_of(), 0u64, mut out.nodes) }
+    }
+    if actor.animation is .Some(a) && a.locomotion is .Some(gait) { rig_measure_plants(r, out, gait, model, mut stats) }
+    out.palette(r)
+    stats
+}

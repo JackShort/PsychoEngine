@@ -4,7 +4,7 @@ namespace pe
 priv fn blake(text: str) -> str { pe_codec.digest(std.bytes.of_str(text).view_of()) }
 
 /// The answer to `model.build` with these arguments.
-priv fn model_build(root: str, args: str) -> str needs { engine.Errands } {
+priv fn model_build(root: str, args: str) -> str needs { AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let svc = engine.EngineService.local(root, engine.Project.blank("recipes", "Recipes"))
     let filter = match PluginFilter.parse_csv("modeler", .Pe, true) { .Ok(f) => f, .Err(_) => return "no filter" }
     if register_stock_plugins(mut svc.plugins, filter) is .Err(_) { return "not registered" }
@@ -36,14 +36,14 @@ test "every recipe gives the document that it always gave" {
 }
 
 test "model.build runs a recipe and tells its mistakes with their lines" {
-    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, engine.Errands.Folder(script_libraries()) } {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, AuthorCache.Live, engine.Errands.Folder(script_libraries()) } {
         let root = "/tmp/pe-recipe-tests"
         std.sys.Fs.make_dir_all("$root/recipes")?
         let head = "pub fn model() needs { Recipe } {\n"
-        let told = |source: str| -> str { model_build(root, "{\"id\":\"crate\",\"source\":${std.json.encode(source)}}") }
+        let told = |source: str| -> str { model_build(root, "{\"id\":\"crate\",\"dryRun\":true,\"source\":${std.json.encode(source)}}") }
 
         let right = told("$head    let wide = param(\"wide\", 1.0)\n    part(\"body\", box(wide, 1.0, 1.0))\n}")
-        assert right.starts_with("not_ready: ") && right.contains("1 parts in 1 steps")
+        assert right.contains("\"id\":\"crate\"") && right.contains("\"partCount\":1") && right.contains("\"triangles\":12")
         let word = told("$head    part(\"body\", bocks(1.0, 1.0, 1.0))\n}")
         assert word.starts_with("script_refused: Line 2: Nothing is called `bocks`.")
         assert told("$head    part(\"body\", boxx(1.0, 1.0, 1.0))\n}").starts_with("script_refused: Line 2: boxx is not bound; did you mean box?")
@@ -54,7 +54,7 @@ test "model.build runs a recipe and tells its mistakes with their lines" {
 
         // From a file of the project, with a value for a parameter that the recipe does not have.
         std.sys.Fs.write("$root/recipes/crate.venom", std.bytes.of_str("$head    part(\"body\", box(1.0, 1.0, 1.0))\n}"))?
-        assert model_build(root, "{\"id\":\"crate\",\"path\":\"recipes/crate.venom\"}").starts_with("not_ready: ")
+        assert model_build(root, "{\"id\":\"crate\",\"dryRun\":true,\"path\":\"recipes/crate.venom\"}").contains("\"partCount\":1")
         assert model_build(root, "{\"id\":\"crate\",\"path\":\"recipes/crate.venom\",\"params\":{\"wide\":2}}").starts_with("unknown_param: The recipe has no parameter \"wide\".")
         assert model_build(root, "{\"id\":\"crate\",\"path\":\"recipes/none.venom\"}").starts_with("recipe_not_found: ")
         assert model_build(root, "{\"id\":\"crate\",\"path\":\"../secret.venom\"}").starts_with("invalid_request: unsafe path")

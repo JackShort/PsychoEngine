@@ -1,0 +1,846 @@
+/// Live `world.WorldPlugin` co-execution tests inside `world.Run.start_with`,
+/// real `AuthorCtx` ask/answer project I/O tests, ALL 23 real `.wgsl` shader tests,
+/// and full `VfxRenderPlugin` pipeline / bind-group / dynamic growth / resize tests.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_vfx
+
+// ============================================================================
+// Test PluginSets (`OneVfx` and multi-plugin `VfxWorldRig`)
+// ============================================================================
+
+struct OneVfx {
+    vfx: Option<SimState>
+}
+
+fn OneVfx.new() -> OneVfx { OneVfx { vfx: .None } }
+
+impl world.PluginServices for OneVfx {
+    fn collect_lights(s: OneVfx, mut out: Vec<pe_plugin.PluginLight>) {
+        if s.vfx is .Some(st) { world.PluginServices.collect_lights(st, mut out) }
+    }
+}
+
+impl world.PluginSet for OneVfx {
+    fn start(_like: OneVfx, project: world.Project, seed: u32, terrain: world.Terrain) -> Result<OneVfx, Vec<world.Issue>> {
+        let issues = Vec.new<world.Issue>()
+        let roll = world.PluginRoll.new()
+        roll.enter<SimState, OneVfx, Sim<OneVfx>>(Sim {}, project, mut issues)
+        let s = OneVfx.new()
+        if !roll.order(project, mut issues).is_empty() {
+            s.vfx = world.start_plugin<SimState, OneVfx, Sim<OneVfx>>(Sim {}, project, seed, terrain, mut issues)
+        }
+        if issues.is_empty() { .Ok(move s) } else { .Err(move issues) }
+    }
+
+    fn duplicate(s: OneVfx) -> OneVfx {
+        OneVfx { vfx: match s.vfx { .Some(st) => .Some(st.duplicate()), .None => .None } }
+    }
+
+    fn methods(s: OneVfx) -> Vec<world.PluginMethods> {
+        let out = Vec.new<world.PluginMethods>()
+        if s.vfx is .Some(_) {
+            let plugin: Sim<OneVfx> = Sim {}
+            out.push(world.methods_of<SimState, OneVfx, Sim<OneVfx>>(plugin))
+        }
+        out
+    }
+
+    fn run(
+        mut s: OneVfx, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<(), str> {
+        if std.mem.replace(mut s.vfx, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<OneVfx> = Sim {}
+            let done = world.run_plugin(plugin, mut own, phase, at, terrain, s, mut physics, mut poses)
+            s.vfx = .Some(move own)
+            done?
+        }
+        .Ok(())
+    }
+
+    fn refresh(mut s: OneVfx, terrain: world.Terrain, physics: world.Physics, poses: world.Poses) -> Result<(), str> {
+        if std.mem.replace(mut s.vfx, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<OneVfx> = Sim {}
+            let done = world.refresh_plugin(plugin, mut own, terrain, physics, poses)
+            s.vfx = .Some(move own)
+            done?
+        }
+        .Ok(())
+    }
+
+    fn step_physics(_s: OneVfx, mut physics: world.Physics, terrain: world.Terrain, water_y: f32, tick: u32) -> Result<(), str> {
+        physics.step_at(terrain, water_y, tick)
+    }
+
+    fn states(s: OneVfx) -> pe_plugin.PluginStateStore {
+        let out = pe_plugin.PluginStateStore.new()
+        if s.vfx is .Some(st) { out.put_state("vfx", st) }
+        out
+    }
+
+    fn query(
+        s: OneVfx, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        physics: world.Physics, poses: world.Poses,
+    ) -> Result<str, str> {
+        if id != "vfx" { return .Err("inactive plugin ${id}") }
+        let plugin: Sim<OneVfx> = Sim {}
+        if s.vfx is .Some(st) { return world.ask_plugin(plugin, st, method, args_json, at, terrain, s, physics, poses) }
+        .Err("inactive plugin ${id}")
+    }
+
+    fn query_rows(
+        _s: OneVfx, id: str, _method: str, _args_json: str, _at: world.PluginTick, _terrain: world.Terrain,
+        _physics: world.Physics, _poses: world.Poses,
+    ) -> Result<world.PluginRows, str> { .Err("inactive plugin ${id}") }
+
+    fn command(
+        mut s: OneVfx, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<str, str> {
+        if id != "vfx" { return .Err("inactive plugin ${id}") }
+        if std.mem.replace(mut s.vfx, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<OneVfx> = Sim {}
+            let ans = world.tell_plugin(plugin, mut own, method, args_json, at, terrain, s, mut physics, mut poses)
+            s.vfx = .Some(move own)
+            return ans
+        }
+        .Err("inactive plugin ${id}")
+    }
+}
+
+/// Multi-plugin rig combining `pe_vfx` with mock ocean (`WaterSurfaceSample`),
+/// atmosphere (`AtmosphereSample`), and skeletal pose (`Mat4` joint) services.
+struct VfxWorldRig {
+    vfx: Option<SimState>
+    water_enabled: bool
+    water_height: f32
+    water_vel: [f32; 3]
+    air_enabled: bool
+    air_wind: [f32; 3]
+    joint_pos: [f32; 3]
+}
+
+fn VfxWorldRig.new(water_enabled: bool, water_height: f32, air_enabled: bool, air_wind: [f32; 3], joint_pos: [f32; 3]) -> VfxWorldRig {
+    VfxWorldRig {
+        vfx: .None
+        water_enabled
+        water_height
+        water_vel: [2.5f32, 0.0f32, -1.0f32]
+        air_enabled
+        air_wind
+        joint_pos
+    }
+}
+
+impl world.PluginServices for VfxWorldRig {
+    fn has_water(s: VfxWorldRig) -> bool { s.water_enabled }
+
+    fn water(s: VfxWorldRig, _point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        if !s.water_enabled { return .None }
+        let w = pe_plugin.WaterSurfaceSample.default()
+        w.height = s.water_height
+        w.velocity = pe_math.Vec3.from_array(s.water_vel)
+        .Some(w)
+    }
+
+    fn air(s: VfxWorldRig, _point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.AtmosphereSample> {
+        if !s.air_enabled { return .None }
+        let a = pe_plugin.AtmosphereSample.default()
+        a.wind = pe_math.Vec3.from_array(s.air_wind)
+        .Some(a)
+    }
+
+    fn joint(s: VfxWorldRig, entity: str, joint_idx: u32) -> Option<pe_math.Mat4> {
+        if entity == "hero" && joint_idx == 3u32 {
+            return .Some(pe_math.Mat4.from_translation(pe_math.Vec3.from_array(s.joint_pos)))
+        }
+        if entity == "hero" && joint_idx == 4u32 {
+            return .Some(pe_math.Mat4.from_translation(pe_math.Vec3.new(s.joint_pos[0u64] + 2.0f32, s.joint_pos[1u64], s.joint_pos[2u64])))
+        }
+        .None
+    }
+
+    fn collect_lights(s: VfxWorldRig, mut out: Vec<pe_plugin.PluginLight>) {
+        if s.vfx is .Some(st) { world.PluginServices.collect_lights(st, mut out) }
+    }
+}
+
+impl pe_plugin.WaterField for VfxWorldRig {
+    fn sample(s: VfxWorldRig, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        world.PluginServices.water(s, point, seconds)
+    }
+}
+
+impl world.PluginSet for VfxWorldRig {
+    fn start(like: VfxWorldRig, project: world.Project, seed: u32, terrain: world.Terrain) -> Result<VfxWorldRig, Vec<world.Issue>> {
+        let issues = Vec.new<world.Issue>()
+        let roll = world.PluginRoll.new()
+        roll.enter<SimState, VfxWorldRig, Sim<VfxWorldRig>>(Sim {}, project, mut issues)
+        let s = VfxWorldRig {
+            vfx: .None
+            water_enabled: like.water_enabled
+            water_height: like.water_height
+            water_vel: like.water_vel
+            air_enabled: like.air_enabled
+            air_wind: like.air_wind
+            joint_pos: like.joint_pos
+        }
+        if !roll.order(project, mut issues).is_empty() {
+            s.vfx = world.start_plugin<SimState, VfxWorldRig, Sim<VfxWorldRig>>(Sim {}, project, seed, terrain, mut issues)
+        }
+        if issues.is_empty() { .Ok(move s) } else { .Err(move issues) }
+    }
+
+    fn duplicate(s: VfxWorldRig) -> VfxWorldRig {
+        VfxWorldRig {
+            vfx: match s.vfx { .Some(st) => .Some(st.duplicate()), .None => .None }
+            water_enabled: s.water_enabled
+            water_height: s.water_height
+            water_vel: s.water_vel
+            air_enabled: s.air_enabled
+            air_wind: s.air_wind
+            joint_pos: s.joint_pos
+        }
+    }
+
+    fn run(
+        mut s: VfxWorldRig, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<(), str> {
+        if std.mem.replace(mut s.vfx, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<VfxWorldRig> = Sim {}
+            let done = world.run_plugin(plugin, mut own, phase, at, terrain, s, mut physics, mut poses)
+            s.vfx = .Some(move own)
+            done?
+        }
+        .Ok(())
+    }
+
+    fn refresh(mut s: VfxWorldRig, terrain: world.Terrain, physics: world.Physics, poses: world.Poses) -> Result<(), str> {
+        if std.mem.replace(mut s.vfx, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<VfxWorldRig> = Sim {}
+            let done = world.refresh_plugin(plugin, mut own, terrain, physics, poses)
+            s.vfx = .Some(move own)
+            done?
+        }
+        .Ok(())
+    }
+
+    fn step_physics(s: VfxWorldRig, mut physics: world.Physics, terrain: world.Terrain, water_y: f32, tick: u32) -> Result<(), str> {
+        if world.PluginServices.has_water(s) { return physics.step_at_with_water(terrain, water_y, tick, s) }
+        physics.step_at(terrain, water_y, tick)
+    }
+
+    fn states(s: VfxWorldRig) -> pe_plugin.PluginStateStore {
+        let out = pe_plugin.PluginStateStore.new()
+        if s.vfx is .Some(st) { out.put_state("vfx", st) }
+        out
+    }
+
+    fn query(
+        s: VfxWorldRig, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        physics: world.Physics, poses: world.Poses,
+    ) -> Result<str, str> {
+        if id != "vfx" { return .Err("inactive plugin ${id}") }
+        let plugin: Sim<VfxWorldRig> = Sim {}
+        if s.vfx is .Some(st) { return world.ask_plugin(plugin, st, method, args_json, at, terrain, s, physics, poses) }
+        .Err("inactive plugin ${id}")
+    }
+
+    fn query_rows(
+        _s: VfxWorldRig, id: str, _method: str, _args_json: str, _at: world.PluginTick, _terrain: world.Terrain,
+        _physics: world.Physics, _poses: world.Poses,
+    ) -> Result<world.PluginRows, str> { .Err("inactive plugin ${id}") }
+
+    fn command(
+        mut s: VfxWorldRig, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<str, str> {
+        if id != "vfx" { return .Err("inactive plugin ${id}") }
+        if std.mem.replace(mut s.vfx, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<VfxWorldRig> = Sim {}
+            let ans = world.tell_plugin(plugin, mut own, method, args_json, at, terrain, s, mut physics, mut poses)
+            s.vfx = .Some(move own)
+            return ans
+        }
+        .Err("inactive plugin ${id}")
+    }
+}
+
+priv fn make_world_project(game_json: str, scene_json: str) -> world.Project needs { std.test.Asserts } {
+    let texts = world.ProjectTexts.new(game_json)
+    let _ = texts.scenes.insert("main", scene_json.clone())
+    let _ = texts.scripts.insert("game", "")
+    let reading = world.read_project(texts)
+    std.test.assert_eq("project issues", reading.issues.len(), 0u64)
+    reading.project.clone_project()
+}
+
+priv fn jarr_at(v: std.json.Value, i: u64) -> std.json.Value {
+    match v {
+        .List { items } => if i < items.len() { jclone(items[i]) } else { jnull() }
+        _ => jnull()
+    }
+}
+
+priv fn jarr_count(v: std.json.Value) -> u64 {
+    match v {
+        .List { items } => items.len()
+        _ => 0u64
+    }
+}
+
+priv fn base_scene(extra_entities: str) -> str {
+    "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"camera\",\"components\":{\"Transform\":{\"translation\":[0,3,9]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}}${extra_entities}]}"
+}
+
+priv fn base_game(terrain_json: str, env_json: str, vfx_cfg_json: str) -> str {
+    let pc = if vfx_cfg_json.is_empty() { "{}" } else { "{\"vfx\":${vfx_cfg_json}}" }
+    "{\"schema\":1,\"id\":\"vfxtest\",\"name\":\"VfxTest\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":6000,\"rules\":\"game\",\"environment\":${env_json},\"terrain\":${terrain_json},\"play\":{\"state\":{},\"controls\":{\"move\":false}},\"pluginConfigs\":${pc}}"
+}
+
+// ============================================================================
+// 1. Live 3D Slab Opening + Real `world.Physics` Sweep Collision (`tests.rs`)
+// ============================================================================
+
+test "world_plugin_particles_fall_through_3d_opening_and_collide_with_slab_below" {
+    // 1:1 port of origin/main `particles_fall_through_a_3d_opening_and_collide_with_slab_below`
+    // running inside a real `world.Run.start_with` with a live static Box slab at [9, 2.95, 0].
+    let emitters = "[{\"id\":\"e0\",\"capacity\":4,\"spawn\":{\"rate\":0,\"bursts\":[{\"time\":0.0,\"count\":1}]},\"shape\":{\"type\":\"point\",\"at\":[0.0,5.0,0.0]},\"init\":{\"life\":9.0,\"width\":0.1},\"update\":[{\"id\":\"fall\",\"type\":\"gravity\",\"value\":[0,-9.8,0]},{\"id\":\"hit\",\"type\":\"collide\",\"surface\":\"scene\",\"response\":\"stick\",\"radius\":0.02}],\"render\":[{\"type\":\"sprite\"}]},{\"id\":\"e1\",\"capacity\":4,\"spawn\":{\"rate\":0,\"bursts\":[{\"time\":0.0,\"count\":1}]},\"shape\":{\"type\":\"point\",\"at\":[0.0,1.0,0.0]},\"init\":{\"life\":9.0,\"width\":0.1},\"update\":[{\"id\":\"fall\",\"type\":\"gravity\",\"value\":[0,-9.8,0]},{\"id\":\"hit\",\"type\":\"collide\",\"surface\":\"scene\",\"response\":\"stick\",\"radius\":0.02}],\"render\":[{\"type\":\"sprite\"}]},{\"id\":\"e2\",\"capacity\":4,\"spawn\":{\"rate\":0,\"bursts\":[{\"time\":0.0,\"count\":1}]},\"shape\":{\"type\":\"point\",\"at\":[9.0,5.0,0.0]},\"init\":{\"life\":9.0,\"width\":0.1},\"update\":[{\"id\":\"fall\",\"type\":\"gravity\",\"value\":[0,-9.8,0]},{\"id\":\"hit\",\"type\":\"collide\",\"surface\":\"scene\",\"response\":\"stick\",\"radius\":0.02}],\"render\":[{\"type\":\"sprite\"}]},{\"id\":\"e3\",\"capacity\":4,\"spawn\":{\"rate\":0,\"bursts\":[{\"time\":0.0,\"count\":1}]},\"shape\":{\"type\":\"point\",\"at\":[9.0,1.0,0.0]},\"init\":{\"life\":9.0,\"width\":0.1},\"update\":[{\"id\":\"fall\",\"type\":\"gravity\",\"value\":[0,-9.8,0]},{\"id\":\"hit\",\"type\":\"collide\",\"surface\":\"scene\",\"response\":\"stick\",\"radius\":0.02}],\"render\":[{\"type\":\"sprite\"}]},{\"id\":\"e4\",\"capacity\":4,\"spawn\":{\"rate\":0,\"bursts\":[{\"time\":0.0,\"count\":1}]},\"shape\":{\"type\":\"point\",\"at\":[9.0,2.5,0.0]},\"init\":{\"life\":9.0,\"width\":0.1},\"update\":[{\"id\":\"fall\",\"type\":\"gravity\",\"value\":[0,1.0,0]},{\"id\":\"hit\",\"type\":\"collide\",\"surface\":\"scene\",\"response\":\"slide\",\"radius\":0.02}],\"render\":[{\"type\":\"sprite\"}]}]"
+    let vfx_cfg = "{\"enabled\":true,\"effect\":{\"schema\":1,\"id\":\"drops\",\"seed\":4,\"emitters\":${emitters}},\"instances\":[{}]}"
+    let slab = ",{\"id\":\"upper_slab\",\"name\":\"upper_slab\",\"components\":{\"Transform\":{\"translation\":[9.0,2.95,0.0]},\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[5.0,0.05,5.0]}}}}"
+    let proj = make_world_project(
+        base_game("{\"form\":\"void\",\"water\":\"dry\"}", "{\"waterY\":-50}", vfx_cfg),
+        base_scene(slab),
+    )
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), OneVfx.new(), 1u32) else { assert false; return }
+    assert run.step_n(90u32) is .Ok(_)
+
+    let play = run.state.play
+    let at = world.PluginTick.at(90u32, 1u32, play.water_y)
+    let expected_has: [bool; 5] = [false, false, true, false, true]
+    let expected_y: [f64; 5] = [0.0f64, 0.0f64, 3.0f64, 0.0f64, 2.9f64]
+    for i in 0u64..5u64 {
+        let key = vfx_key("e${i}")
+        let .Ok(ans) = world.PluginSet.query(run.plugins, "vfx", "particle", "{\"emitter\":${key},\"index\":0}", at, play.terrain, play.physics, play.poses) else { assert false; return }
+        let obj = parse_json_str(ans)?
+        let pos = jget_or_null(obj, "position")
+        let end_y = jarr_at(pos, 1u64).as_f64().unwrap_or(999.0f64)
+        if expected_has[i] {
+            assert std.f64.abs(end_y - expected_y[i]) < 0.05f64
+        } else {
+            assert end_y < -4.0f64
+        }
+    }
+}
+
+// ============================================================================
+// 2. Floating-Origin `shift_frame` Invariance Across Forces, Contacts, VIR1,
+//    Moving Rigid Body Owner & Native Lights (`tests.rs`)
+// ============================================================================
+
+priv fn collect_world_places(st: SimState, origin_offset: [f32; 3]) -> Vec<[f32; 3]> {
+    let out = Vec.new<[f32; 3]>()
+    for i in 0u64..st.vfx.active_lights.len() {
+        let l = st.vfx.active_lights[i]
+        out.push(v3_add(l.position.to_array(), origin_offset))
+        out.push(v3_add(l.previous_position.to_array(), origin_offset))
+    }
+    let ec = st.vfx.plan.emitter_count.to_u64()
+    for ei in 0u64..ec {
+        let live = st.vfx.runtime.stats(ei).live.to_u64()
+        for idx in 0u64..live {
+            if st.vfx.runtime.particle(st.vfx.plan, ei, idx) is .Some(p) {
+                out.push(v3_add(p.body.position, origin_offset))
+                out.push(v3_add(p.body.previous, origin_offset))
+                out.push(v3_add(p.origin, origin_offset))
+            }
+        }
+    }
+    for i in 0u64..st.vfx.packed_rows.len() {
+        let r = st.vfx.packed_rows[i]
+        out.push(v3_add([std.f32.from_bits(r[0u64]), std.f32.from_bits(r[1u64]), std.f32.from_bits(r[2u64])], origin_offset))
+    }
+    out
+}
+
+test "world_plugin_particles_keep_place_when_frame_origin_moves" {
+    // 1:1 port of origin/main `particles_keep_their_place_when_the_frame_origin_moves`:
+    // compares an unshifted world against one shifted twice by large floating-origin deltas
+    // across attract+drag, vortex+orbit, curlNoise, vectorField, terrain collide + event ->
+    // VIR1 particleSpawn/particleEvent/particleUpdate, SDF collide, plane collide, moving cart, and lights.
+    let e0 = "{\"id\":\"e0\",\"capacity\":48,\"spawn\":{\"rate\":12},\"shape\":{\"type\":\"sphere\",\"radius\":0.6},\"init\":{\"life\":1.6,\"width\":0.1,\"velocity\":[0.4,1.0,0.2]},\"update\":[{\"id\":\"pull\",\"type\":\"attract\",\"origin\":[2,2,-3],\"strength\":6},{\"id\":\"slow\",\"type\":\"drag\",\"value\":1}],\"render\":[{\"type\":\"light\",\"transport\":\"native\",\"lumens\":900.0,\"radius\":4.0}]}"
+    let e1 = "{\"id\":\"e1\",\"capacity\":48,\"spawn\":{\"rate\":12},\"shape\":{\"type\":\"sphere\",\"radius\":0.6},\"init\":{\"life\":1.6,\"width\":0.1,\"velocity\":[0.4,1.0,0.2]},\"update\":[{\"id\":\"turn\",\"type\":\"vortex\",\"origin\":[2,0,-3],\"strength\":5},{\"id\":\"ring\",\"type\":\"orbit\",\"origin\":[5,0,4],\"strength\":1}],\"render\":[{\"type\":\"light\",\"transport\":\"native\",\"lumens\":900.0,\"radius\":4.0}]}"
+    let e2 = "{\"id\":\"e2\",\"capacity\":48,\"spawn\":{\"rate\":12},\"shape\":{\"type\":\"sphere\",\"radius\":0.6},\"init\":{\"life\":1.6,\"width\":0.1,\"velocity\":[0.4,1.0,0.2]},\"update\":[{\"id\":\"curl\",\"type\":\"curlNoise\",\"strength\":3,\"frequency\":0.7,\"speed\":0.5}],\"render\":[{\"type\":\"light\",\"transport\":\"native\",\"lumens\":900.0,\"radius\":4.0}]}"
+    let e3 = "{\"id\":\"e3\",\"capacity\":48,\"spawn\":{\"rate\":12},\"shape\":{\"type\":\"sphere\",\"radius\":0.6},\"init\":{\"life\":1.6,\"width\":0.1,\"velocity\":[0.4,1.0,0.2]},\"update\":[{\"id\":\"grid\",\"type\":\"vectorField\",\"origin\":[1,0,-4],\"spacing\":2,\"dimensions\":[2,2,2],\"values\":[[-1,1,-1],[1,1,-1],[-1,1,-1],[1,1,-1],[-1,1,1],[1,1,1],[-1,1,1],[1,1,1]]}],\"render\":[{\"type\":\"light\",\"transport\":\"native\",\"lumens\":900.0,\"radius\":4.0}]}"
+    let e4 = "{\"id\":\"e4\",\"capacity\":48,\"spawn\":{\"rate\":12},\"shape\":{\"type\":\"sphere\",\"radius\":0.6},\"init\":{\"life\":1.6,\"width\":0.1,\"velocity\":[0.4,1.0,0.2]},\"update\":[{\"id\":\"fall\",\"type\":\"gravity\",\"value\":[0,-9,0]},{\"id\":\"hit\",\"type\":\"collide\",\"surface\":\"terrain\",\"response\":\"bounce\",\"radius\":0.05}],\"events\":[{\"on\":\"firstContact\",\"emit\":\"e5\",\"count\":2}],\"render\":[{\"type\":\"light\",\"transport\":\"native\",\"lumens\":900.0,\"radius\":4.0}]}"
+    let e5 = "{\"id\":\"e5\",\"capacity\":48,\"spawn\":{\"eventOnly\":true,\"modules\":[{\"id\":\"lift\",\"module\":\"lift\"},{\"id\":\"splash\",\"module\":\"splash\"}]},\"shape\":{\"type\":\"sphere\",\"radius\":0.6},\"init\":{\"life\":1.6,\"width\":0.1,\"velocity\":[0.4,1.0,0.2]},\"update\":[{\"id\":\"own\",\"type\":\"custom\",\"module\":\"home\"}],\"render\":[{\"type\":\"light\",\"transport\":\"native\",\"lumens\":900.0,\"radius\":4.0}]}"
+    let e6 = "{\"id\":\"e6\",\"capacity\":48,\"spawn\":{\"rate\":12},\"shape\":{\"type\":\"sphere\",\"radius\":0.6},\"init\":{\"life\":1.6,\"width\":0.1,\"velocity\":[0.4,1.0,0.2]},\"update\":[{\"id\":\"fall\",\"type\":\"gravity\",\"value\":[0,-9,0]},{\"id\":\"slab\",\"type\":\"collide\",\"surface\":\"sdf\",\"asset\":\"slab\",\"response\":\"bounce\",\"radius\":0.05}],\"render\":[{\"type\":\"light\",\"transport\":\"native\",\"lumens\":900.0,\"radius\":4.0}]}"
+    let e7 = "{\"id\":\"e7\",\"capacity\":48,\"spawn\":{\"rate\":12},\"shape\":{\"type\":\"sphere\",\"radius\":0.6},\"init\":{\"life\":1.6,\"width\":0.1,\"velocity\":[0.4,1.0,0.2]},\"update\":[{\"id\":\"fall\",\"type\":\"gravity\",\"value\":[0,-9,0]},{\"id\":\"floor\",\"type\":\"collide\",\"surface\":\"plane\",\"planeY\":0.4,\"response\":\"bounce\",\"radius\":0.05}],\"render\":[{\"type\":\"light\",\"transport\":\"native\",\"lumens\":900.0,\"radius\":4.0}]}"
+    let mods = "[{\"version\":1,\"id\":\"home\",\"stage\":\"particleUpdate\",\"writes\":[\"position\",\"velocity\"],\"source\":\"function home(p, inputs, dt) { return { velocity: p.velocity + (vec3(2, 1, -3) - p.position) * dt, position: p.position + vec3(0, dt * 0.1, 0) } }\"},{\"version\":1,\"id\":\"lift\",\"stage\":\"particleSpawn\",\"writes\":[\"position\",\"velocity\"],\"source\":\"function lift(p, inputs, dt) { return { position: p.position + vec3(0, 0.5, 0), velocity: p.position * 0.1 } }\"},{\"version\":1,\"id\":\"splash\",\"stage\":\"particleEvent\",\"writes\":[\"position\"],\"source\":\"function splash(p, inputs, dt) { return { position: p.eventPosition + vec3(0, 0.2, 0) } }\"}]"
+    let res = "{\"slab\":{\"type\":\"distanceField\",\"data\":{\"origin\":[-2,0,-6],\"spacing\":12,\"dimensions\":[2,2,2],\"values\":[-1.3,1.6,10.3,13.2,-1.3,1.6,10.3,13.2]}}}"
+    let vfx_cfg = "{\"enabled\":true,\"effect\":{\"schema\":1,\"id\":\"many\",\"seed\":4,\"emitters\":[${e0},${e1},${e2},${e3},${e4},${e5},${e6},${e7}],\"resources\":${res},\"modules\":${mods}},\"instances\":[{\"position\":[2.0,1.0,-3.0],\"seed\":99}]}"
+    let cart = ",{\"id\":\"cart\",\"name\":\"Cart\",\"components\":{\"Transform\":{\"translation\":[-6,2,0]},\"Body\":{\"kind\":\"dynamic\",\"gravityScale\":0,\"terrain\":false,\"linearDamping\":0,\"velocity\":[1,0,0],\"shape\":{\"type\":\"sphere\",\"radius\":0.3}}}}"
+    let game_json = base_game("{\"form\":\"flat\",\"water\":\"dry\",\"elevation\":0}", "{\"waterY\":-50}", vfx_cfg)
+    let scene_json = base_scene(cart)
+
+    let proj_a = make_world_project(game_json, scene_json)
+    let proj_b = make_world_project(game_json, scene_json)
+    let .Ok(run_a) = world.Run.start_with(proj_a, "", world.StillModule.new(), OneVfx.new(), 1u32) else { assert false; return }
+    let .Ok(run_b) = world.Run.start_with(proj_b, "", world.StillModule.new(), OneVfx.new(), 1u32) else { assert false; return }
+
+    let cart_key = vfx_key("cart")
+    let shift_accum: [f32; 3] = [0.0f32; 3]
+    for tick in 1u32..=45u32 {
+        if tick == 2u32 || tick == 24u32 {
+            let ax = 5.0f32
+            let az = 4.0f32
+            let bx = ax + shift_accum[0u64]
+            let bz = az + shift_accum[2u64]
+            assert run_a.state.play.wish_plugin("world", "p${tick}", "vfx", "play", "{\"request\":${tick},\"seed\":${tick},\"position\":[${ax},1.0,${az}]}") is .Ok(_)
+            assert run_b.state.play.wish_plugin("world", "p${tick}", "vfx", "play", "{\"request\":${tick},\"seed\":${tick},\"position\":[${bx},1.0,${bz}]}") is .Ok(_)
+        }
+        if tick == 3u32 {
+            assert run_a.state.play.wish_plugin("world", "cart", "vfx", "play", "{\"request\":7,\"seed\":5,\"owner\":${cart_key}}") is .Ok(_)
+            assert run_b.state.play.wish_plugin("world", "cart", "vfx", "play", "{\"request\":7,\"seed\":5,\"owner\":${cart_key}}") is .Ok(_)
+        }
+        if tick == 15u32 || tick == 30u32 {
+            let delta: [f32; 3] = if tick == 15u32 { [-64.0f32, 0.0f32, 64.0f32] } else { [128.0f32, 0.0f32, -64.0f32] }
+            // Shift run_b's VFX plugin AND cart body position in lockstep
+            if std.mem.replace(mut run_b.plugins.vfx, Option<SimState>.None) is .Some(st) {
+                let own = move st
+                let plugin: Sim<OneVfx> = Sim {}
+                assert (try world.WorldPlugin.shift_frame(plugin, mut own, delta)).is_ok()
+                run_b.plugins.vfx = .Some(move own)
+            }
+            if run_b.state.play.physics.pose("cart") is .Some(cp) {
+                let c = world.ActorChange.none()
+                c.translation = .Some(v3_add(cp.translation, delta))
+                if run_b.state.play.sdk.find_actor("cart") is .Some(cid) {
+                    let _ = run_b.state.play.wish_actor(cid, move c)
+                }
+            }
+            shift_accum = v3_add(shift_accum, delta)
+        }
+        assert run_a.step() is .Ok(_)
+        assert run_b.step() is .Ok(_)
+    }
+
+    let .Some(sa) = run_a.plugins.vfx else { assert false; return }
+    let .Some(sb) = run_b.plugins.vfx else { assert false; return }
+    let pa = collect_world_places(sa, [0.0f32; 3])
+    let pb = collect_world_places(sb, [-shift_accum[0u64], -shift_accum[1u64], -shift_accum[2u64]])
+    assert pa.len() > 200u64
+    std.test.assert_eq("shifted vs unshifted place count", pb.len(), pa.len())
+    for i in 0u64..pa.len() {
+        for d in 0u64..3u64 {
+            assert std.f32.abs(pa[i][d] - pb[i][d]) < 0.02f32
+        }
+    }
+}
+
+// ============================================================================
+// 3. Live `world.Run.start_with`, `wish_plugin`, Snapshot/Restore, Seek, Fork
+// ============================================================================
+
+test "world_plugin_live_run_wish_plugin_answers_snapshot_restore_seek_fork" {
+    let vfx_cfg = "{\"enabled\":true,\"effect\":{\"schema\":1,\"id\":\"torch_lights\",\"seed\":42,\"emitters\":[{\"id\":\"lanterns\",\"capacity\":32,\"spawn\":{\"rate\":0,\"bursts\":[{\"time\":0.0,\"count\":4}]},\"shape\":{\"type\":\"point\",\"at\":[0.0,1.5,0.0]},\"init\":{\"life\":2.0,\"width\":0.3,\"velocity\":[0.5,0.2,0.0],\"tint\":[1.0,0.65,0.25,0.8]},\"render\":[{\"type\":\"light\",\"transport\":\"native\",\"lumens\":1500.0,\"radius\":6.0,\"priority\":25,\"scattering\":0.3}]}]},\"instances\":[{\"position\":[2.0,1.0,-3.0],\"seed\":99,\"priority\":10}],\"budgets\":{\"maxSlots\":2048,\"maxLights\":8}}"
+    let proj = make_world_project(
+        base_game("{\"form\":\"flat\",\"water\":\"dry\"}", "{\"waterY\":-50}", vfx_cfg),
+        base_scene(""),
+    )
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), OneVfx.new(), 123u32) else { assert false; return }
+
+    // 29 registered WorldPlugin methods (21 commands + 8 queries)
+    let ms = world.PluginSet.methods(run.plugins)
+    assert ms.len() == 1u64
+    assert ms[0u64].plugin == "vfx"
+    assert ms[0u64].methods.len() == 29u64
+
+    // Step 5 ticks and verify live native LightFeed via world.PluginServices.collect_lights
+    assert run.step_n(5u32) is .Ok(_)
+    let lights = Vec.new<pe_plugin.PluginLight>()
+    world.PluginServices.collect_lights(run.plugins, mut lights)
+    assert lights.len() == 4u64
+    for i in 0u64..4u64 {
+        assert lights[i].priority == 25u32
+        assert std.f32.abs(lights[i].radius - 6.0f32) < 1.0e-4f32
+        assert lights[i].lumens > 1000.0f32
+        assert lights[i].previous_lumens > 1000.0f32
+    }
+
+    // Snapshot / restore / seek / fork determinism
+    let d5 = run.digest()
+    let snap5 = run.save_snapshot()
+    let .Some(st5) = run.plugins.vfx else { assert false; return }
+    let pevx_bytes = pe_plugin.PluginState.snapshot(st5)
+    assert pevx_bytes.len() > 52u64
+    assert pevx_bytes[0u64] == 80u8 && pevx_bytes[1u64] == 69u8 && pevx_bytes[2u64] == 86u8 && pevx_bytes[3u64] == 88u8
+
+    // Queue script plugin command via live world.Run `wish_plugin`
+    assert run.state.play.wish_plugin("world", "spawn2", "vfx", "play", "{\"request\":500,\"seed\":77,\"position\":[0.0,2.0,0.0]}") is .Ok(_)
+    assert run.step() is .Ok(_)
+    let .Some(ans_str) = run.state.play.plugin_answer("world", "spawn2") else { assert false; return }
+    let ans = parse_json_str(ans_str)?
+    assert jget_or_null(ans, "status").as_u64().unwrap_or(0u64) == STATUS_ACCEPTED.to_u64()
+    let h2 = jget_or_null(ans, "handle").as_u64().unwrap_or(0u64)
+    assert h2 > 0u64
+
+    // Query & command mismatch error messages match world.PluginSet contract
+    let at6 = world.PluginTick.at(6u32, 123u32, run.state.play.water_y)
+    let q_wrong = world.PluginSet.query(run.plugins, "vfx", "play", "{}", at6, run.state.play.terrain, run.state.play.physics, run.state.play.poses)
+    assert q_wrong is .Err(_)
+    if q_wrong is .Err(msg) { assert msg.contains("is a command") }
+    let c_wrong = world.PluginSet.command(mut run.plugins, "vfx", "stats", "{}", at6, run.state.play.terrain, mut run.state.play.physics, mut run.state.play.poses)
+    assert c_wrong is .Err(_)
+    if c_wrong is .Err(msg) { assert msg.contains("is a query") }
+
+    // Step forward to tick 10, then restore snapshot at tick 5 and verify bit-exact digest!
+    let .Ok(forked) = run.fork(5u32) else { assert false; return }
+    assert forked.digest() == d5
+    assert run.step_n(4u32) is .Ok(_)
+    assert run.restore_snapshot(snap5) == .Ok(d5.clone())
+    assert run.seek(3u32) is .Ok(_)
+    assert run.seek(5u32) == .Ok(d5.clone())
+
+    // Restore PEVX v2 bytes into a fresh SimState + refresh and confirm identical continuation!
+    let .Ok(fresh_set) = world.PluginSet.start(OneVfx.new(), proj, 123u32, proj.game.terrain_or_default()) else { assert false; return }
+    let .Some(st_fresh) = std.mem.replace(mut fresh_set.vfx, Option<SimState>.None) else { assert false; return }
+    let own_fresh = move st_fresh
+    assert (try pe_plugin.PluginState.restore(mut own_fresh, pevx_bytes.view_of())).is_ok()
+    run.plugins.vfx = .Some(move own_fresh)
+    assert world.PluginSet.refresh(mut run.plugins, run.state.play.terrain, run.state.play.physics, run.state.play.poses) is .Ok(())
+    assert run.digest() == d5
+    assert run.step_n(3u32) is .Ok(_)
+    assert forked.step_n(3u32) is .Ok(_)
+    std.test.assert_eq("PEVX restore continuation digest", run.digest(), forked.digest())
+}
+
+// ============================================================================
+// 4. Multi-Plugin Water + Atmosphere + Animated Joint Coupling inside `world.Run`
+// ============================================================================
+
+test "world_plugin_multi_plugin_water_air_and_joint_coupling" {
+    // 1. Live PluginServices.water at y=1.75 catches falling water-collide particles in pre_physics!
+    // 2. Live PluginServices.air wind [12, 0, 0] pushes wind-coupled particles in post_physics!
+    // 3. Live PluginServices.joint("hero", 3) anchors a socket-attached instance at [4, 2, -1]!
+    let eff = "{\"schema\":1,\"id\":\"coupled\",\"seed\":9,\"emitters\":[{\"id\":\"rain\",\"capacity\":8,\"spawn\":{\"bursts\":[{\"time\":0.0,\"count\":1}]},\"shape\":{\"type\":\"point\",\"at\":[0.0,2.0,0.0]},\"init\":{\"life\":3.0,\"width\":0.1,\"velocity\":[0.0,-6.0,0.0]},\"update\":[{\"id\":\"w\",\"type\":\"collide\",\"surface\":\"water\",\"response\":\"bounce\",\"restitution\":1.0}],\"render\":[{\"type\":\"sprite\"}]},{\"id\":\"leaf\",\"capacity\":8,\"spawn\":{\"bursts\":[{\"time\":0.0,\"count\":1}]},\"shape\":{\"type\":\"point\",\"at\":[0.0,3.0,0.0]},\"init\":{\"life\":3.0,\"width\":0.1,\"velocity\":[0.0,0.0,0.0]},\"update\":[{\"id\":\"breeze\",\"type\":\"wind\",\"coupling\":1.0}],\"render\":[{\"type\":\"sprite\"}]},{\"id\":\"spark\",\"capacity\":8,\"spawn\":{\"bursts\":[{\"time\":0.0,\"count\":1}]},\"shape\":{\"type\":\"point\",\"at\":[0.0,0.0,0.0]},\"init\":{\"life\":3.0,\"width\":0.1,\"velocity\":[0.0,0.0,0.0]},\"render\":[{\"type\":\"sprite\"}]}]}"
+    let hero = ",{\"id\":\"hero\",\"name\":\"hero\",\"components\":{\"Transform\":{\"translation\":[0.0,0.0,0.0]}}}"
+    let proj = make_world_project(
+        base_game("{\"form\":\"flat\",\"water\":\"dry\",\"elevation\":-10}", "{\"waterY\":-10,\"wind\":0.0}", "{\"enabled\":true,\"effect\":${eff},\"instances\":[{\"position\":[0,0,0],\"seed\":7}]}"),
+        base_scene(hero),
+    )
+    let rig = VfxWorldRig.new(true, 1.75f32, true, [12.0f32, 0.0f32, 0.0f32], [4.0f32, 2.0f32, -1.0f32])
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), rig, 7u32) else { assert false; return }
+
+    // Attach a socket instance to hero bone 3
+    let hero_key = vfx_key("hero")
+    assert run.state.play.wish_plugin("world", "s1", "vfx", "play", "{\"request\":10,\"seed\":11,\"position\":[0,0,0]}") is .Ok(_)
+    assert run.step() is .Ok(_)
+    let .Some(s1_ans) = run.state.play.plugin_answer("world", "s1") else { assert false; return }
+    let h_sock = jget_or_null(parse_json_str(s1_ans)?, "handle").as_u64().unwrap_or(0u64)
+    assert run.state.play.wish_plugin("world", "sock", "vfx", "socket", "{\"handle\":${h_sock},\"owner\":${hero_key},\"part\":1,\"node\":3,\"offset\":[0.0,0.5,0.0]}") is .Ok(_)
+    assert run.step_n(10u32) is .Ok(_)
+
+    let .Some(st) = run.plugins.vfx else { assert false; return }
+    // 1. Water contact happened against elevated ocean surface y=1.75!
+    assert st.vfx.runtime.stats(0u64).contacts >= 1u32
+    assert std.f32.abs(st.vfx.runtime.stats(0u64).last_contact[1u64] - 1.75f32) < 0.05f32
+    // 2. Atmosphere wind [12, 0, 0] pushed leaf in +X!
+    let .Some(leaf) = st.vfx.runtime.particle(st.vfx.plan, 1u64, 0u64) else { assert false; return }
+    assert leaf.body.velocity[0u64] > 0.5f32
+    // 3. Socket instance resolved hero joint 3 at [4, 2, -1] + offset [0, 0.5, 0] = [4, 2.5, -1]!
+    let .Some(insp) = st.vfx.runtime.inspect(h_sock.to_u32()) else { assert false; return }
+    let spos = insp.position()
+    assert std.f32.abs(spos[0u64] - 4.0f32) < 1.0e-4f32
+    assert std.f32.abs(spos[1u64] - 2.5f32) < 1.0e-4f32
+    assert std.f32.abs(spos[2u64] - (-1.0f32)) < 1.0e-4f32
+
+    // 4. Terrain water fallback (when no ocean plugin is active) ALSO wets water-collide emitters!
+    let proj_sea = make_world_project(
+        base_game("{\"form\":\"flat\",\"water\":\"sea\",\"elevation\":-5}", "{\"waterY\":1.6,\"wind\":2.0}", "{\"enabled\":true,\"effect\":${eff},\"instances\":[{\"position\":[0,0,0],\"seed\":7}]}"),
+        base_scene(""),
+    )
+    let .Ok(run_sea) = world.Run.start_with(proj_sea, "", world.StillModule.new(), OneVfx.new(), 7u32) else { assert false; return }
+    assert run_sea.step_n(12u32) is .Ok(_)
+    let .Some(st_sea) = run_sea.plugins.vfx else { assert false; return }
+    assert st_sea.vfx.runtime.stats(0u64).contacts >= 1u32
+    assert std.f32.abs(st_sea.vfx.runtime.stats(0u64).last_contact[1u64] - 1.6f32) < 0.05f32
+    // Fallback weather wind (2.0 * 5.0 = 10.0) also accelerated leaf in +X!
+    let .Some(leaf2) = st_sea.vfx.runtime.particle(st_sea.vfx.plan, 1u64, 0u64) else { assert false; return }
+    assert leaf2.body.velocity[0u64] > 0.5f32
+}
+
+// ============================================================================
+// 5. Dormancy, `validate_project`, Entity Components & `world.check_plugins`
+// ============================================================================
+
+test "world_plugin_dormancy_validation_and_entity_components" {
+    let sim: Sim<OneVfx> = Sim {}
+    let dry = make_world_project(base_game("{\"form\":\"flat\",\"water\":\"dry\"}", "{}", ""), base_scene(""))
+    assert !world.WorldPlugin.is_active(sim, dry)
+    assert world.WorldPlugin.validate_project(sim, dry).is_empty()
+
+    let off = make_world_project(base_game("{\"form\":\"flat\",\"water\":\"dry\"}", "{}", "{\"enabled\":false,\"preset\":\"campfire\"}"), base_scene(""))
+    assert !world.WorldPlugin.is_active(sim, off)
+
+    let src_ent = ",{\"id\":\"torch_1\",\"name\":\"torch_1\",\"components\":{\"Transform\":{\"translation\":[0,1,0]},\"PluginData\":{\"vfx.Source\":{\"rate\":12,\"capacity\":64,\"lightLumens\":800,\"lightRadius\":5}}}}"
+    let p_src = make_world_project(base_game("{\"form\":\"flat\",\"water\":\"dry\"}", "{}", ""), base_scene(src_ent))
+    assert world.WorldPlugin.is_active(sim, p_src)
+    assert world.WorldPlugin.validate_project(sim, p_src).is_empty()
+
+    let dec_ent = ",{\"id\":\"scorch\",\"name\":\"scorch\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"PluginData\":{\"vfx.Decal\":{\"size\":[2,0.4,2],\"opacity\":0.9,\"filterMode\":\"allow\",\"materialIds\":[2,5]}}}}"
+    let p_dec = make_world_project(base_game("{\"form\":\"flat\",\"water\":\"dry\"}", "{}", ""), base_scene(dec_ent))
+    assert world.WorldPlugin.is_active(sim, p_dec)
+    assert world.WorldPlugin.validate_project(sim, p_dec).is_empty()
+    let .Ok(run_dec) = world.Run.start_with(p_dec, "", world.StillModule.new(), OneVfx.new(), 1u32) else { assert false; return }
+    let .Some(st_dec) = run_dec.plugins.vfx else { assert false; return }
+    assert !st_dec.vfx.surfaces_table.is_empty()
+
+    // Invalid config reported by validate_project
+    let bad = make_world_project(base_game("{\"form\":\"flat\",\"water\":\"dry\"}", "{}", "{\"preset\":\"no_such_preset\"}"), base_scene(""))
+    assert world.WorldPlugin.is_active(sim, bad)
+    assert !world.WorldPlugin.validate_project(sim, bad).is_empty()
+}
+
+// ============================================================================
+// 6. Real `AuthorCtx` Ask/Answer Project I/O (`configure`, `clear`, `file`,
+//    `record`, `stored`, `keep`, `write`, auto-load from `game.json`)
+// ============================================================================
+
+test "author_ctx_real_project_io_configure_clear_file_stored_and_asset_keep" {
+    let ap = VfxAuthorPlugin {}
+    let records = pe_codec.SortedMap.new<str>()
+    let files = pe_codec.SortedMap.new<Vec<u8>>()
+    let _ = records.insert("game.json", "{\"schema\":1,\"id\":\"demo\",\"name\":\"Demo\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":600,\"rules\":\"game\",\"pluginConfigs\":{}}")
+    let _ = records.insert("scenes/main.scene.json", "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"decal1\",\"components\":{\"PluginData\":{\"vfx.Decal\":{\"size\":[1,0.2,1],\"filterMode\":\"allow\",\"materialIds\":[3]}}}}]}")
+
+    // 1. Configure empty `{}` against scene with `vfx.Decal` entity -> reads scenes/main.scene.json & emits surfaces!
+    let ctx0 = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev0")
+    let r0 = test_drive_author(ap, mut ctx0, "vfx.configure", "{\"value\":{}}", records, files)?
+    let j0 = parse_json_str(r0)?
+    assert jget_or_null(j0, "configured").as_bool().unwrap_or(false)
+    assert jget_or_null(j0, "hasSurfaces").as_bool().unwrap_or(false)
+    assert ctx0.changed.len() == 1u64
+
+    // 2. Put an effect JSON file into project files and configure via `value.effectFile` (`ctx.file`)
+    let camp_str = jencode(preset_doc("campfire")?)
+    let camp_b: [u8] = camp_str
+    let camp_vec = Vec.with_capacity<u8>(camp_b.len())
+    for i in 0u64..camp_b.len() { camp_vec.push(camp_b[i]) }
+    let _ = files.insert("effects/hearth.vfx.json", move camp_vec)
+
+    let ctx1 = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev1")
+    let r1 = test_drive_author(ap, mut ctx1, "vfx.configure", "{\"value\":{\"effectFile\":\"effects/hearth.vfx.json\"}}", records, files)?
+    let j1 = parse_json_str(r1)?
+    assert jget_or_null(j1, "configured").as_bool().unwrap_or(false)
+    assert jget_or_null(j1, "planVersion").as_u64().unwrap_or(0u64) == 2u64
+    assert ctx1.changed.len() == 1u64
+    assert ctx1.changed[0u64].path == "game.json"
+    let .Some(g1) = ctx1.changed[0u64].text else { assert false; return }
+    let _ = records.insert("game.json", g1.clone())
+
+    // `vfx.read` with empty args `{}` auto-loads active `game.pluginConfigs.vfx` from real `game.json`!
+    let ctx2 = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev2")
+    let r2 = test_drive_author(ap, mut ctx2, "vfx.read", "{}", records, files)?
+    let j2 = parse_json_str(r2)?
+    assert jget_or_null(j2, "ok").as_bool().unwrap_or(false)
+    assert jget_or_null(jget_or_null(j2, "report"), "planVersion").as_u64().unwrap_or(0u64) >= 2u64
+
+    // `vfx.publish` with `store: true` and `assetId` calls `ctx.keep(...)` and writes `assets/hearth.asset.json`!
+    let ctx3 = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev3")
+    let r3 = test_drive_author(ap, mut ctx3, "vfx.publish", "{\"preset\":\"leaves\",\"store\":true,\"assetId\":\"hearth_leaves\"}", records, files)?
+    let j3 = parse_json_str(r3)?
+    assert jget_or_null(j3, "ok").as_bool().unwrap_or(false)
+    assert ctx3.kept.len() >= 2u64
+    assert ctx3.changed.len() == 1u64
+    assert ctx3.changed[0u64].path == "assets/hearth_leaves.asset.json"
+    let prods = jget_or_null(j3, "products")
+    assert jarr_count(prods) >= 2u64
+    assert jhas(jarr_at(prods, 0u64), "storedDigest")
+
+    // `files` entry referencing `{digest, format}` (binary stored PNG) + `{record}` (text JSON) through AuthorCtx
+    let rgba = Vec.with_capacity<u8>(64u64)
+    for _ in 0u64..16u64 { rgba.push(255u8); rgba.push(80u8); rgba.push(10u8); rgba.push(255u8) }
+    let png_tile = encode_png_rgba(rgba.view_of(), 4u32, 4u32)?
+    let _ = files.insert("sha_tile_0", png_tile.clone())
+    let _ = files.insert("sha_tile_1", png_tile.clone())
+    let ctx4 = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev4")
+    let r4 = test_drive_author(
+        ap, mut ctx4, "vfx.bake",
+        "{\"preset\":\"campfire\",\"store\":true,\"assetId\":\"baked_camp\",\"files\":{\"frame0\":{\"digest\":\"sha_tile_0\",\"format\":\"png\"},\"frame1\":{\"digest\":\"sha_tile_1\",\"format\":\"png\"}},\"atlas\":{\"camera\":{\"eye\":[0,1,4],\"target\":[0,1,0],\"fov\":45},\"width\":4,\"height\":4,\"padding\":1,\"fps\":12,\"columns\":2,\"images\":[\"frame0\",\"frame1\"],\"alpha\":\"straight\"}}",
+        records, files,
+    )?
+    let j4 = parse_json_str(r4)?
+    assert jget_or_null(jget_or_null(jget_or_null(j4, "report"), "bake"), "status").as_str().unwrap_or("") == "baked"
+    assert ctx4.kept.len() >= 1u64
+    assert ctx4.changed.len() == 1u64
+    assert ctx4.changed[0u64].path == "assets/baked_camp.asset.json"
+}
+
+// ============================================================================
+// 7. ALL 23 Real `.wgsl` Shaders + 14 Linked Pipeline Shaders + Zero Stand-ins
+// ============================================================================
+
+test "all_23_real_wgsl_shaders_linked_sources_and_no_standin_macros" {
+    let raw23 = vfx_all_23_raw_shaders()
+    assert raw23.len() == 23u64
+    let total_bytes: u64 = 0u64
+    for i in 0u64..raw23.len() {
+        let (name, src) = raw23[i]
+        assert !name.is_empty()
+        assert src.len() > 100u64
+        assert !src.contains("oe:repeat")
+        assert !src.contains("oe.screen.zw")
+        assert !src.contains("stand-in")
+        total_bytes += src.len()
+    }
+    // Real WGSL corpus is ~150KB+ across all 23 files
+    assert total_bytes > 100000u64
+
+    // All 14 linked core VFX shaders (8 compute + 6 draw)
+    let linked14 = vfx_all_linked_shaders()
+    assert linked14.len() == 14u64
+    for i in 0u64..linked14.len() {
+        let (name, src) = linked14[i]
+        assert src.len() > 2000u64
+        assert !src.contains("oe:repeat")
+        assert !src.contains("oe.screen.zw")
+        assert !src.contains("stand-in")
+        if i < 8u64 {
+            assert src.contains("@compute")
+            assert src.contains("fn cs_main")
+        } else {
+            assert src.contains("var<uniform> f: Frame;")
+            assert src.contains("@vertex")
+            assert src.contains("@fragment")
+            assert src.contains("fn vs_main")
+            assert src.contains("fn fs_main")
+        }
+    }
+
+    // All 4 particle compute shaders + 6 particle draw combinations
+    assert vfx_particle_emission_wgsl().contains("@compute")
+    assert vfx_particle_order_wgsl().contains("@compute")
+    assert vfx_particle_gather_wgsl().contains("@compute")
+    assert vfx_particle_sheets_wgsl().contains("fn sheet_card")
+    for lamps in [false, true] {
+        for sheets in [false, true] {
+            let src = vfx_particle_shader_source(lamps, sheets, sheets)
+            assert src.contains("struct Sprite")
+            assert src.contains("@vertex")
+            assert src.contains("@fragment")
+            if lamps { assert src.contains("fn dust_lamps") }
+            if sheets { assert src.contains("var surface_colors") }
+        }
+    }
+}
+
+// ============================================================================
+// 8. Full WebGPU Pipelines, Bind Groups, Bank Upload, Dynamic Growth & Resize
+// ============================================================================
+
+test "wgpu_all_vfx_pipelines_bind_groups_growth_bank_upload_and_resize" {
+    let rp = VfxRenderPlugin {}
+    assert !is_project_active(VfxProjectView.default())
+
+    let proj = VfxProjectView.default()
+    proj.plugin_config_raw = .Some(parse_json_str("{\"preset\":\"prism-fan\",\"instances\":[{}]}")?)
+    assert is_project_active(proj)
+
+    let dev = pe_gpu_abi.GpuDevice.new(64u32, 64u32, 1u64)
+    dev.begin_frame()
+    dev.configure_surface(64u32, 64u32, pe_gpu_abi.FMT_BGRA8UNORM, 0u32)
+    let inst = pe_plugin.RenderPlugin.create(rp, mut dev)?
+    let _ = dev.finish_frame()
+
+    let rep0 = inst.report_json()
+    assert jget_or_null(rep0, "computePipelines").as_u64().unwrap_or(0u64) == 8u64
+    assert jget_or_null(rep0, "renderPipelines").as_u64().unwrap_or(0u64) == 8u64
+    assert jget_or_null(rep0, "bindGroups").as_u64().unwrap_or(0u64) == 16u64
+    assert jget_or_null(rep0, "shaders").as_u64().unwrap_or(0u64) == 14u64
+    assert jget_or_null(rep0, "realWgsl").as_bool().unwrap_or(false)
+    assert jget_or_null(rep0, "slots").as_u64().unwrap_or(0u64) == 2048u64
+
+    // Prepare + encode on prism-fan (presentation + grid + ping-pong accumulate)
+    let st = step_preset_20("prism-fan")?
+    let fv = pe_plugin.FrameView.default()
+    let frame = pe_plugin.FrameView {
+        clip: fv.clip, previous_clip: fv.previous_clip, inverse_clip: fv.inverse_clip,
+        eye: pe_math.Vec3.new(0.0f32, 2.0f32, 8.0f32),
+        sun_dir: pe_math.Vec3.new(0.3f32, 0.8f32, 0.5f32).normalize(),
+        sun_strength: 1.0f32, weather: pe_math.Vec4.zero(), storm: pe_math.Vec4.zero(),
+        screen: pe_math.Vec4.new(64.0f32, 64.0f32, 1.0f32 / 64.0f32, 1.0f32 / 64.0f32),
+        time_seconds: 0.333f32, dt: VFX_DT, tick: 20u32, alpha: 1.0f32, gpu_frame: 1u32,
+        reset: false, camera_cut: false, restart: false, compact_profile: false, offline: false,
+        origin: pe_math.Vec3.zero(),
+    }
+    let pass_ctx = pe_plugin.RenderPassCtx {
+        color_view_id: 0u32, depth_view_id: 0u32, width: 64u32, height: 64u32, origin: pe_math.Vec3.zero()
+    }
+    dev.begin_frame()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, st, frame)?
+    {
+        let enc = pe_gpu_abi.CommandEncoder.new()
+        pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc, pass_ctx)?
+        pe_plugin.RenderPlugin.encode(rp, mut inst, .Translucent, mut enc, pass_ctx)?
+        let fence = dev.queue_submit(enc)?
+        let _ = dev.complete_fence(fence)
+    }
+    let h_pf = dev.finish_frame()
+    assert h_pf.compute_dispatches >= 8u32
+    assert h_pf.draw_calls == 8u32
+
+    // Resize updates extent, receiver_ids image, and bind groups cleanly
+    dev.begin_frame()
+    pe_plugin.RenderPlugin.resize(rp, mut inst, mut dev, 128u32, 96u32)?
+    let _ = dev.finish_frame()
+    let rep_r = inst.report_json()
+    let ext = jget_or_null(rep_r, "extent")
+    assert jarr_at(ext, 0u64).as_u64().unwrap_or(0u64) == 128u64
+    assert jarr_at(ext, 1u64).as_u64().unwrap_or(0u64) == 96u64
+
+    // Dynamic GPU buffer growth past legacy 2048 slots to >= 4500
+    let big_proj = VfxProjectView.default()
+    big_proj.plugin_config_raw = .Some(parse_json_str("{\"enabled\":true,\"effect\":{\"schema\":1,\"id\":\"gpu_4500\",\"seed\":1,\"emitters\":[{\"id\":\"sparks\",\"capacity\":3500,\"spawn\":{\"rate\":0,\"bursts\":[{\"time\":0.0,\"count\":3500}]},\"init\":{\"life\":2.0,\"width\":0.1},\"render\":[{\"type\":\"sprite\",\"softFadeDistance\":1.2}]},{\"id\":\"trails\",\"capacity\":1000,\"spawn\":{\"rate\":0,\"bursts\":[{\"time\":0.0,\"count\":1000}]},\"init\":{\"life\":2.0,\"width\":0.08},\"render\":[{\"type\":\"ribbon\",\"softFadeDistance\":0.8}]}]},\"instances\":[{}]}")?)
+    let big_bundle = compile_project_vfx(big_proj)?
+    let empty_ids: [str; 0] = []
+    let big_st = VfxState.from_bundle(move big_bundle, 7u32, empty_ids)
+    let e_empty = EmptyEnv {}
+    big_st.step_tick_env(1u32, mut e_empty)?
+    dev.begin_frame()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, big_st, frame)?
+    let _ = dev.finish_frame()
+    let rep_big = inst.report_json()
+    assert jget_or_null(rep_big, "slots").as_u64().unwrap_or(0u64) >= 4500u64
+    assert jget_or_null(rep_big, "liveRows").as_u64().unwrap_or(0u64) == 4500u64
+
+    // Upload custom surfaces filter & run receiver-filtered decal pass
+    let decal_proj = VfxProjectView.default()
+    let de = VfxEntityView.new("scorch")
+    let _ = de.plugin_data.insert(COMP_VFX_DECAL.clone(), parse_json_str("{\"size\":[2,0.4,2],\"filterMode\":\"allow\",\"materialIds\":[2,5]}")?)
+    decal_proj.entities.push(move de)
+    let dec_bundle = compile_project_vfx(decal_proj)?
+    let dec_st = VfxState.from_bundle(move dec_bundle, 3u32, ["scorch"])
+    dec_st.register_entity("scorch", EntityTransform.identity())
+    let dec_env = EmptyEnv {}
+    dec_st.step_tick_env(1u32, mut dec_env)?
+    dev.begin_frame()
+    pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, dec_st, frame)?
+    {
+        let enc2 = pe_gpu_abi.CommandEncoder.new()
+        pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc2, pass_ctx)?
+        pe_plugin.RenderPlugin.encode(rp, mut inst, .Translucent, mut enc2, pass_ctx)?
+        let fence2 = dev.queue_submit(enc2)?
+        let _ = dev.complete_fence(fence2)
+    }
+    let _ = dev.finish_frame()
+    let rep_dec = inst.report_json()
+    assert jget_or_null(rep_dec, "hasSurfaces").as_bool().unwrap_or(false)
+}

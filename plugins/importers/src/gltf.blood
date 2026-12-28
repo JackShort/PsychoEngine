@@ -346,11 +346,18 @@ priv fn read_accessor_f32_s(
         let buf = gltf_buf_slice(bv.buffer, glb_buf_idx, glb_bin, buffers)
         let stride = match bv.byte_stride { .Some(s) => s, .None => elem_size }
         if stride < elem_size || stride > 252u64 {
-            fail .ValidationFailed { reason: "invalid accessor byteStride ${stride}" }
+            fail .ValidationFailed { reason: "invalid accessor stride or range ${stride}" }
+        }
+        if acc.byte_offset > bv.byte_length || elem_size > bv.byte_length - acc.byte_offset {
+            fail .Truncated { reason: "accessor stride or range exceeds bufferView" }
+        }
+        let max_extra = bv.byte_length - acc.byte_offset - elem_size
+        if (acc.count - 1u64) > max_extra / stride {
+            fail .Truncated { reason: "accessor stride or range exceeds bufferView" }
         }
         let end_off = acc.byte_offset + (acc.count - 1u64) * stride + elem_size
-        if end_off > bv.byte_length || bv.byte_offset + end_off > buf.len() {
-            fail .Truncated { reason: "accessor exceeds bufferView range" }
+        if bv.byte_offset + end_off > buf.len() {
+            fail .Truncated { reason: "accessor stride or range exceeds bufferView" }
         }
         let base0 = bv.byte_offset + acc.byte_offset
         if acc.component_type == GLTF_COMP_F32 && stride == elem_size {
@@ -417,11 +424,17 @@ priv fn read_accessor_vec3_s(
             let buf = gltf_buf_slice(bv.buffer, glb_buf_idx, glb_bin, buffers)
             let stride = match bv.byte_stride { .Some(s) => s, .None => 12u64 }
             if stride < 12u64 || stride > 252u64 {
-                fail .ValidationFailed { reason: "invalid accessor byteStride ${stride}" }
+                fail .ValidationFailed { reason: "invalid accessor stride or range ${stride}" }
+            }
+            if acc.byte_offset > bv.byte_length || 12u64 > bv.byte_length - acc.byte_offset {
+                fail .Truncated { reason: "accessor stride or range exceeds bufferView" }
+            }
+            if (vcount - 1u64) > (bv.byte_length - acc.byte_offset - 12u64) / stride {
+                fail .Truncated { reason: "accessor stride or range exceeds bufferView" }
             }
             let end_off = acc.byte_offset + (vcount - 1u64) * stride + 12u64
-            if end_off > bv.byte_length || bv.byte_offset + end_off > buf.len() {
-                fail .Truncated { reason: "accessor exceeds bufferView range" }
+            if bv.byte_offset + end_off > buf.len() {
+                fail .Truncated { reason: "accessor stride or range exceeds bufferView" }
             }
             let out = Vec.filled<[f32; 3]>(vcount, [0.0f32; 3])
             let out_m = out.items.slice_mut(0u64, vcount)
@@ -480,11 +493,17 @@ priv fn read_accessor_vec2_s(
             let buf = gltf_buf_slice(bv.buffer, glb_buf_idx, glb_bin, buffers)
             let stride = match bv.byte_stride { .Some(s) => s, .None => 8u64 }
             if stride < 8u64 || stride > 252u64 {
-                fail .ValidationFailed { reason: "invalid accessor byteStride ${stride}" }
+                fail .ValidationFailed { reason: "invalid accessor stride or range ${stride}" }
+            }
+            if acc.byte_offset > bv.byte_length || 8u64 > bv.byte_length - acc.byte_offset {
+                fail .Truncated { reason: "accessor stride or range exceeds bufferView" }
+            }
+            if (vcount - 1u64) > (bv.byte_length - acc.byte_offset - 8u64) / stride {
+                fail .Truncated { reason: "accessor stride or range exceeds bufferView" }
             }
             let end_off = acc.byte_offset + (vcount - 1u64) * stride + 8u64
-            if end_off > bv.byte_length || bv.byte_offset + end_off > buf.len() {
-                fail .Truncated { reason: "accessor exceeds bufferView range" }
+            if bv.byte_offset + end_off > buf.len() {
+                fail .Truncated { reason: "accessor stride or range exceeds bufferView" }
             }
             let out = Vec.filled<[f32; 2]>(vcount, [0.0f32; 2])
             let out_m = out.items.slice_mut(0u64, vcount)
@@ -695,6 +714,7 @@ pub fn parse_gltf_scene<C: ImporterCodecSeam>(
     archive: Option<view ArchiveMap>,
     limits: ImportLimits,
     seam: C,
+    prototype: Option<view std.json.Value> = .None,
 ) -> ImportedScene fails { ImportError } {
     if bytes.len() > limits.max_file_bytes {
         fail .LimitExceeded { reason: "glTF/GLB exceeds max_file_bytes" }
@@ -744,12 +764,14 @@ pub fn parse_gltf_scene<C: ImporterCodecSeam>(
         std.json.Bad { .. } => fail .InvalidFormat { reason: "malformed glTF JSON" }
     }
     check_gltf_doc_value(doc)?
+    if prototype is .Some(settings) { prototype_check_parts(doc, settings)? }
 
     let fmt = if is_glb { AssetFormat.Glb } else { AssetFormat.Gltf }
     let scene = ImportedScene.new(fmt, file)
 
-    // 1. Decode buffers (zero-copy slice for embedded GLB BIN chunk!)
+    // 1. Decode buffers (zero-copy slice for embedded GLB BIN chunk + EXT_meshopt_compression fallback buffers!)
     let buffers = Vec.new<Vec<u8>>()
+    let buffer_is_fallback = Vec.new<bool>()
     let glb_bin_slice = if has_glb_bin { bytes[glb_bin_start..glb_bin_end] } else { bytes[0u64..0u64] }
     let glb_bin_available = has_glb_bin
     let glb_buf_idx: i64 = -1i64
@@ -759,6 +781,13 @@ pub fn parse_gltf_scene<C: ImporterCodecSeam>(
             for i in 0u64..items.len() {
                 let b_item = items[i]
                 let declared_len = json_u64_opt(b_item, "byteLength") ?? 0u64
+                let is_mopt_fallback: bool = match b_item.get_view("extensions") {
+                    .Some(ext) => match ext.get_view("EXT_meshopt_compression") {
+                        .Some(mc) => json_bool(mc, "fallback", false)
+                        .None => false
+                    }
+                    .None => false
+                }
                 match b_item.get_view("uri") {
                     .Some(uv) => match uv.as_str() {
                         .Some(uri) => {
@@ -785,31 +814,38 @@ pub fn parse_gltf_scene<C: ImporterCodecSeam>(
                                 fail .LimitExceeded { reason: "total glTF buffer size exceeds limit" }
                             }
                             buffers.push(move raw)
+                            buffer_is_fallback.push(false)
                         }
                         .None => fail .InvalidFormat { reason: "glTF buffer uri must be a string" }
                     }
                     .None => {
-                        if !glb_bin_available {
-                            fail .InvalidData { reason: "missing GLB binary chunk for buffer ${i}" }
+                        if glb_bin_available && i == 0u64 {
+                            glb_bin_available = false
+                            if glb_bin_slice.len() < declared_len {
+                                fail .Truncated { reason: "glTF buffer ${i} shorter than declared byteLength" }
+                            }
+                            total_buf_bytes += glb_bin_slice.len()
+                            if total_buf_bytes > limits.max_file_bytes * 4u64 {
+                                fail .LimitExceeded { reason: "total glTF buffer size exceeds limit" }
+                            }
+                            glb_buf_idx = buffers.len().to_i64()
+                            buffers.push(Vec.new<u8>())
+                            buffer_is_fallback.push(false)
+                        } else if is_mopt_fallback {
+                            buffers.push(Vec.new<u8>())
+                            buffer_is_fallback.push(true)
+                        } else {
+                            fail .InvalidData { reason: "glTF buffer ${i} has no data" }
                         }
-                        glb_bin_available = false
-                        if glb_bin_slice.len() < declared_len {
-                            fail .Truncated { reason: "glTF buffer ${i} shorter than declared byteLength" }
-                        }
-                        total_buf_bytes += glb_bin_slice.len()
-                        if total_buf_bytes > limits.max_file_bytes * 4u64 {
-                            fail .LimitExceeded { reason: "total glTF buffer size exceeds limit" }
-                        }
-                        glb_buf_idx = buffers.len().to_i64()
-                        buffers.push(Vec.new<u8>())
                     }
                 }
             }
         }
     }
 
-    // 2. Parse bufferViews
+    // 2. Parse bufferViews (decoding `EXT_meshopt_compression` views transparently!)
     let views = Vec.new<GltfBufferView>()
+    let mopt_budget = limits.max_file_bytes * 8u64
     if doc.get_view("bufferViews") is .Some(bvv) {
         if bvv is .List { items } {
             if items.len() > MAX_IMPORT_BUFFER_VIEWS {
@@ -817,28 +853,85 @@ pub fn parse_gltf_scene<C: ImporterCodecSeam>(
             }
             for i in 0u64..items.len() {
                 let item = items[i]
-                let buf_idx = json_u64_opt(item, "buffer") ?? MAX_IMPORT_BUFFER_VIEWS
-                if buf_idx >= buffers.len() {
-                    fail .ValidationFailed { reason: "bufferView ${i} references missing buffer ${buf_idx}" }
-                }
-                let boff = json_u64_opt(item, "byteOffset") ?? 0u64
                 let blen = json_u64_opt(item, "byteLength") ?? 0u64
-                let actual_len = if buf_idx.to_i64() == glb_buf_idx { glb_bin_slice.len() } else { buffers[buf_idx].len() }
-                if boff + blen > actual_len {
-                    fail .Truncated { reason: "bufferView ${i} exceeds buffer bounds" }
-                }
                 let bstride = json_u64_opt(item, "byteStride")
-                views.push(GltfBufferView {
-                    buffer: buf_idx
-                    byte_offset: boff
-                    byte_length: blen
-                    byte_stride: bstride
-                })
+
+                let handled_mopt = false
+                if item.get_view("extensions") is .Some(ext) {
+                    if ext.get_view("EXT_meshopt_compression") is .Some(mc) {
+                        handled_mopt = true
+                        let src_buf_idx = json_u64_opt(mc, "buffer") ?? MAX_IMPORT_BUFFER_VIEWS
+                        if src_buf_idx >= buffers.len() {
+                            fail .ValidationFailed { reason: "bufferView ${i} meshopt references missing buffer ${src_buf_idx}" }
+                        }
+                        if buffer_is_fallback[src_buf_idx] {
+                            fail .ValidationFailed { reason: "bufferView ${i} points into a fallback buffer without compressed data" }
+                        }
+                        let src_off = json_u64_opt(mc, "byteOffset") ?? 0u64
+                        let src_len = json_u64_opt(mc, "byteLength") ?? 0u64
+                        let src_slice_all = gltf_buf_slice(src_buf_idx, glb_buf_idx, glb_bin_slice, buffers.view_of())
+                        if src_off > src_slice_all.len() || src_len > src_slice_all.len() - src_off {
+                            fail .Truncated { reason: "invalid glTF buffer view ${i} meshopt range" }
+                        }
+                        let mode = json_str(mc, "mode", "ATTRIBUTES")
+                        let filter = json_str(mc, "filter", "NONE")
+                        let count = json_u64_opt(mc, "count") ?? 0u64
+                        let stride = json_u64_opt(mc, "byteStride") ?? 0u64
+                        let decoded = meshopt_decode_view(
+                            mode,
+                            filter,
+                            count,
+                            stride,
+                            blen,
+                            src_slice_all[src_off..src_off + src_len],
+                            mopt_budget,
+                        )?
+                        let new_buf_idx = buffers.len()
+                        buffers.push(move decoded)
+                        buffer_is_fallback.push(false)
+                        views.push(GltfBufferView {
+                            buffer: new_buf_idx
+                            byte_offset: 0u64
+                            byte_length: blen
+                            byte_stride: bstride
+                        })
+                    }
+                }
+                if !handled_mopt {
+                    let buf_idx = json_u64_opt(item, "buffer") ?? MAX_IMPORT_BUFFER_VIEWS
+                    if buf_idx >= buffers.len() {
+                        fail .ValidationFailed { reason: "bufferView ${i} references missing buffer ${buf_idx}" }
+                    }
+                    if buffer_is_fallback[buf_idx] {
+                        fail .ValidationFailed { reason: "bufferView ${i} points into a fallback buffer without compressed data" }
+                    }
+                    let boff = json_u64_opt(item, "byteOffset") ?? 0u64
+                    let actual_len = if buf_idx.to_i64() == glb_buf_idx { glb_bin_slice.len() } else { buffers[buf_idx].len() }
+                    if boff > actual_len || blen > actual_len - boff {
+                        fail .Truncated { reason: "invalid glTF buffer view ${i}: exceeds buffer bounds" }
+                    }
+                    views.push(GltfBufferView {
+                        buffer: buf_idx
+                        byte_offset: boff
+                        byte_length: blen
+                        byte_stride: bstride
+                    })
+                }
             }
         }
     }
 
-    // 3. Parse accessors
+    // 3. Parse accessors (allow bufferView-less accessors populated by `KHR_draco_mesh_compression`)
+    let doc_has_draco: bool = false
+    if doc.get_view("extensionsUsed") is .Some(eu) {
+        if eu is .List { items: eitems } {
+            for ei in 0u64..eitems.len() {
+                if eitems[ei].as_str() is .Some(ename) {
+                    if ename == "KHR_draco_mesh_compression" { doc_has_draco = true }
+                }
+            }
+        }
+    }
     let accessors = Vec.new<GltfAccessor>()
     if doc.get_view("accessors") is .Some(acv) {
         if acv is .List { items } {
@@ -863,6 +956,9 @@ pub fn parse_gltf_scene<C: ImporterCodecSeam>(
                 }
                 let sp_opt: Option<GltfSparseInfo> = match item.get_view("sparse") {
                     .Some(sp) => {
+                        if comp != GLTF_COMP_F32 && (ncomp == 2u64 || ncomp == 3u64) {
+                            fail .Unsupported { reason: "sparse quantized accessors are not supported" }
+                        }
                         let scnt = json_u64_opt(sp, "count") ?? 0u64
                         if scnt == 0u64 || scnt > cnt {
                             fail .ValidationFailed { reason: "invalid sparse count on accessor ${i}" }
@@ -886,7 +982,7 @@ pub fn parse_gltf_scene<C: ImporterCodecSeam>(
                     }
                     .None => .None
                 }
-                if bv_opt is .None && sp_opt is .None {
+                if bv_opt is .None && sp_opt is .None && !doc_has_draco {
                     fail .ValidationFailed { reason: "accessor ${i} has neither bufferView nor sparse data" }
                 }
                 accessors.push(GltfAccessor {
@@ -1055,6 +1151,7 @@ pub fn parse_gltf_scene<C: ImporterCodecSeam>(
                     if ext.get_view("KHR_materials_anisotropy") is .Some(an_ext) {
                         mat.anisotropy_strength = pe_math.f32_clamp(json_f32(an_ext, "anisotropyStrength", 0.0f32), 0.0f32, 1.0f32)
                         mat.anisotropy_rotation = json_f32(an_ext, "anisotropyRotation", 0.0f32)
+                        mat.anisotropy_tex = parse_texture_ref(an_ext, "anisotropyTexture", tex_sources.view_of(), .None)
                     }
                 }
 
@@ -1068,6 +1165,37 @@ pub fn parse_gltf_scene<C: ImporterCodecSeam>(
                         mat.carried_version = ver.to_u32()
                         if pe.get_view("material") is .Some(mrv) {
                             if mrv.as_str() is .Some(mr) { mat.material_ref = .Some(mr.clone()) }
+                        }
+                        mat.height_tex = parse_texture_ref(pe, "height", tex_sources.view_of(), .None)
+                        if pe.get_view("heightMm") is .Some(hv) {
+                            if hv.as_f64() is .Some(hf) {
+                                mat.height_mm = .Some(hf.to_f32())
+                            } else if hv.as_i64() is .Some(hi) {
+                                mat.height_mm = .Some(hi.to_f32())
+                            } else if hv.as_u64() is .Some(hu) {
+                                mat.height_mm = .Some(hu.to_f32())
+                            }
+                        }
+                        if pe.get_view("shading") is .Some(sv) {
+                            mat.carried_shading_json = .Some(std.json.encode<std.json.Value>(sv.to_owned()))
+                        }
+                        if pe.get_view("groom") is .Some(gv) {
+                            mat.carried_groom_json = .Some(std.json.encode<std.json.Value>(gv.to_owned()))
+                        }
+                        if pe.get_view("wetness") is .Some(wv) {
+                            if wv.as_f64() is .Some(wf) {
+                                mat.carried_wetness = .Some(wf.to_f32())
+                            } else if wv.as_i64() is .Some(wi) {
+                                mat.carried_wetness = .Some(wi.to_f32())
+                            } else if wv.as_u64() is .Some(wu) {
+                                mat.carried_wetness = .Some(wu.to_f32())
+                            }
+                        }
+                        if pe.get_view("loadEarly") is .Some(lv) {
+                            if lv.as_bool() is .Some(lb) { mat.carried_load_early = .Some(lb) }
+                        }
+                        if pe.get_view("relief") is .Some(rv) {
+                            if rv.as_bool() is .Some(rb) { mat.carried_relief = .Some(rb) }
                         }
                     }
                 }
@@ -1369,36 +1497,123 @@ pub fn parse_gltf_scene<C: ImporterCodecSeam>(
                     if json_u64_opt(prim, "material") is .Some(mati) {
                         if mati < scene.materials.len() {
                             im.material_index = .Some(mati.to_u32())
-                            im.material_name = .Some(scene.materials[mati].name.clone())
+                            // A generated display name is not an authored slot.
+                            if doc.get_view("materials") is .Some(.List {items}) && mati < items.len()
+                                && items[mati].get_view("name") is .Some(label)
+                                && label.as_str() is .Some(text) && !text.is_empty() {
+                                im.material_name = .Some(text.clone())
+                            }
                         }
                     }
 
-                    // Check for KHR_draco_mesh_compression hook
-                    let draco_used: bool = false
+                    // Check for KHR_draco_mesh_compression: decode full Draco mesh and bind ALL
+                    // decoded attributes (POSITION, NORMAL, TEXCOORD_*, COLOR_0, TANGENT, JOINTS_*,
+                    // WEIGHTS_*) + indices into views/accessors so the unified primitive path reads them!
+                    let draco_indices_acc: Option<u64> = .None
                     if prim.get_view("extensions") is .Some(pext) {
                         if pext.get_view("KHR_draco_mesh_compression") is .Some(dext) {
+                            if mode != 4u32 {
+                                fail .ValidationFailed { reason: "Draco primitives must use triangle list mode" }
+                            }
                             let bvi = json_u64_opt(dext, "bufferView") ?? MAX_IMPORT_BUFFER_VIEWS
-                            if bvi >= views.len() { fail .ValidationFailed { reason: "Draco bufferView out of range" } }
+                            if bvi >= views.len() {
+                                fail .ValidationFailed { reason: "missing glTF buffer view ${bvi}" }
+                            }
                             let bv = views[bvi]
+                            if bv.byte_stride is .Some(_) {
+                                fail .ValidationFailed { reason: "a Draco buffer view cannot have a stride" }
+                            }
                             let src_b = gltf_buf_slice(bv.buffer, glb_buf_idx, glb_bin_slice, buffers.view_of())
                             let dbytes = src_b[bv.byte_offset..bv.byte_offset + bv.byte_length]
-                            let pos_id: u32 = 0u32
-                            let norm_id: Option<u32> = .None
-                            let uv_id: Option<u32> = .None
-                            if dext.get_view("attributes") is .Some(da) {
-                                if json_u64_opt(da, "POSITION") is .Some(pid) { pos_id = pid.to_u32() }
-                                if json_u64_opt(da, "NORMAL") is .Some(nid) { norm_id = .Some(nid.to_u32()) }
-                                if json_u64_opt(da, "TEXCOORD_0") is .Some(uid) { uv_id = .Some(uid.to_u32()) }
+                            let dmesh = draco_decode_mesh(dbytes, limits)?
+                            if dmesh.num_points == 0u64 || dmesh.num_faces == 0u64 {
+                                fail .InvalidData { reason: "Draco stream holds no triangles" }
                             }
-                            let dec = ImporterCodecSeam.decode_draco(seam, dbytes, pos_id, norm_id, uv_id)?
-                            im.positions = move dec.positions
-                            im.normals = move dec.normals
-                            im.uv0 = move dec.uv0
-                            im.indices = move dec.indices
-                            draco_used = true
+
+                            let .Some(d_links) = dext.get_view("attributes") else {
+                                fail .ValidationFailed { reason: "Draco extension lacks attributes" }
+                            }
+                            let .Some(p_attrs) = prim.get_view("attributes") else {
+                                fail .ValidationFailed { reason: "primitive missing attributes" }
+                            }
+                            if d_links is .Object { keys: dkeys, values: dvals } {
+                                for li in 0u64..dkeys.len() {
+                                    let sem = dkeys[li]
+                                    let uid_u64 = dvals[li].as_u64() ?? MAX_IMPORT_ACCESSORS
+                                    let uid = uid_u64.to_u32()
+                                    let found_ai: i64 = -1i64
+                                    for ai in 0u64..dmesh.attributes.len() {
+                                        if dmesh.attributes[ai].unique_id == uid { found_ai = ai.to_i64(); break }
+                                    }
+                                    if found_ai < 0i64 {
+                                        fail .ValidationFailed { reason: "Draco stream has no attribute ${uid} for ${sem}" }
+                                    }
+                                    let da = dmesh.attributes[found_ai.to_u64()]
+                                    let comp = draco_data_type_to_gltf_comp(da.data_type)?
+                                    let .Some(acc_idx) = json_u64_opt(p_attrs, sem) else {
+                                        fail .ValidationFailed { reason: "a Draco attribute names a missing accessor for ${sem}" }
+                                    }
+                                    if acc_idx >= accessors.len() {
+                                        fail .ValidationFailed { reason: "a Draco attribute names a missing accessor" }
+                                    }
+                                    let target_acc = accessors[acc_idx]
+                                    let dt_len = draco_data_type_byte_len(da.data_type)?
+                                    if da.num_components.to_u64() != target_acc.num_components
+                                        || da.data.len() != dmesh.num_points * target_acc.num_components * dt_len
+                                    {
+                                        fail .ValidationFailed { reason: "Draco attribute ${sem} does not match its accessor type" }
+                                    }
+                                    let copy = Vec.with_capacity<u8>(da.data.len())
+                                    push_bytes(mut copy, da.data.view_of())
+                                    let dlen = copy.len()
+                                    let new_buf_i = buffers.len()
+                                    buffers.push(move copy)
+                                    buffer_is_fallback.push(false)
+                                    let new_view_i = views.len()
+                                    views.push(GltfBufferView { buffer: new_buf_i, byte_offset: 0u64, byte_length: dlen, byte_stride: .None })
+                                    accessors[acc_idx] = GltfAccessor {
+                                        buffer_view: .Some(new_view_i)
+                                        byte_offset: 0u64
+                                        component_type: comp
+                                        normalized: if comp == GLTF_COMP_F32 { false } else { target_acc.normalized }
+                                        count: dmesh.num_points
+                                        num_components: target_acc.num_components
+                                        sparse: .None
+                                    }
+                                }
+                            }
+                            let idx_bytes = Vec.with_capacity<u8>(dmesh.indices.len() * 4u64)
+                            for ii in 0u64..dmesh.indices.len() {
+                                push_u32_le(mut idx_bytes, dmesh.indices[ii])
+                            }
+                            let ilen = idx_bytes.len()
+                            let ibuf_i = buffers.len()
+                            buffers.push(move idx_bytes)
+                            buffer_is_fallback.push(false)
+                            let iview_i = views.len()
+                            views.push(GltfBufferView { buffer: ibuf_i, byte_offset: 0u64, byte_length: ilen, byte_stride: .None })
+                            let new_idx_acc = GltfAccessor {
+                                buffer_view: .Some(iview_i)
+                                byte_offset: 0u64
+                                component_type: GLTF_COMP_U32
+                                normalized: false
+                                count: dmesh.indices.len()
+                                num_components: 1u64
+                                sparse: .None
+                            }
+                            if json_u64_opt(prim, "indices") is .Some(iai) {
+                                if iai >= accessors.len() { fail .ValidationFailed { reason: "primitive indices names a missing accessor" } }
+                                accessors[iai] = new_idx_acc
+                                draco_indices_acc = .Some(iai)
+                            } else {
+                                let new_ai = accessors.len()
+                                accessors.push(new_idx_acc)
+                                draco_indices_acc = .Some(new_ai)
+                            }
                         }
                     }
 
+                    let draco_used = false
                     if !draco_used {
                         let .Some(attrs) = prim.get_view("attributes") else {
                             fail .ValidationFailed { reason: "primitive missing attributes" }
@@ -1414,7 +1629,11 @@ pub fn parse_gltf_scene<C: ImporterCodecSeam>(
                         im.positions = read_accessor_vec3_s(pos_acc, views.view_of(), glb_buf_idx, glb_bin_slice, buffers.view_of(), true)?
 
                         // Indices (triangles, triangle strip, triangle fan)
-                        let raw_idx = match json_u64_opt(prim, "indices") {
+                        let idx_acc_opt: Option<u64> = match draco_indices_acc {
+                            .Some(di) => .Some(di)
+                            .None => json_u64_opt(prim, "indices")
+                        }
+                        let raw_idx = match idx_acc_opt {
                             .Some(iai) => {
                                 let iacc = accessors[iai]
                                 if iacc.num_components != 1u64 {

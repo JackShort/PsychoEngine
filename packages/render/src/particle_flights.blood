@@ -199,12 +199,23 @@ pub struct Flights {
     priv origin: pe_math.Vec3
     priv origin_step: pe_math.Vec3
     priv origin_last: pe_math.Vec3
+    /// Bit-exact origin of the cached floor and nonlocal attractor fields.
+    priv packed_origin: Option<[u32; 3]> = .None
     /// The next step clears all states
     pub reset_pending: bool
     /// The step at hand was recorded, and whether it cleared all states
     priv recorded: Option<bool>
     priv fresh: Vec<Newborn>
     priv runs: Vec<world.BirthRun>
+}
+
+pub fn Flights.source_count(f: Flights) -> u64 { f.sites.len() + f.flying.len() }
+
+
+fn Flights.count_at(f: Flights, i: u64) -> FlightCount {
+    let stateful = i >= f.sites.len()
+    let s: view FlightSite = if stateful { f.flying[i - f.sites.len()].site } else { f.sites[i] }
+    FlightCount { source: s.of, window: s.window, enabled: s.enabled, stateful, samples: s.samples }
 }
 
 /// All flying particles at one moment of a film, without their states on the card.
@@ -357,6 +368,7 @@ pub fn Flights.new(sources: [FlightSource], limits: FlightLimits) -> Flights {
     let trails_first = up_to(f.spark_first, f.spark_slots)
     for s in mut f.flying {
         if s.row.ribbon_info[0u64] >= 2u32 { s.row.ribbon_info[2u64] = up_to(s.row.ribbon_info[2u64], trails_first) }
+        f.emitters.push(s.row)
     }
     f.state_slots = std.num.max(up_to(trails_first, trail_states), 1u32)
     f.flying_sprites = up_to(f.flying_sprites, f.spark_slots)
@@ -386,10 +398,9 @@ priv fn no_births() -> world.BirthWindow {
 
 /// Finds the emitters in the book of a game. Call it whenever the emitters of either have changed.
 pub fn Flights.follow(mut f: Flights, sources: [FlightSource], book: world.EmitterBook) {
-    let known = pe_codec.SortedMap.new<u64>()
-    for i in 0u64..book.places.len() { let _ = known.insert(book.places[i].id.clone(), i) }
-    for s in mut f.sites { s.entry = known.get_cloned(sources[s.of].id) }
-    for s in mut f.flying { s.site.entry = known.get_cloned(sources[s.site.of].id) }
+    let cursor = 0u64
+    for s in mut f.sites { s.entry = book.find_next(sources[s.of].id, mut cursor) }
+    for s in mut f.flying { s.site.entry = book.find_next(sources[s.site.of].id, mut cursor) }
 }
 
 /// Starts over if `world` is not the game that was drawn so far: a loaded game or another scene. A cut
@@ -661,14 +672,13 @@ priv fn add_runs(runs: Vec<world.BirthRun>, at: f64, stand: Stand, mut points: V
 
 /// The step of all particles that keep a state.
 priv fn Flights.fly(mut f: Flights, book: world.EmitterBook, poses: [Option<FlightPose>], moment: FlightMoment, seconds: f32) {
-    if f.recorded is .Some(reset) {
+    // Settle the shared clock once. Apply its consumption and any rewind
+    // as each site is prepared, before looking at that site's next births.
+    let recorded = f.recorded
+    if !(recorded is .None) {
         f.recorded = .None
         f.clock += f.span.to_f64()
         f.stepped = f.last_seconds ?? seconds
-        for s in mut f.flying {
-            s.births.consumed(reset)
-            s.left = .Some(s.at)
-        }
         f.origin_last = f.origin_step
     }
     // A picture of a paused game falls back by the part of a tick that was not spent. That is not a
@@ -683,10 +693,6 @@ priv fn Flights.fly(mut f: Flights, book: world.EmitterBook, poses: [Option<Flig
         f.reset_pending = true
         f.clock = 0.0
         f.stepped = seconds
-        for s in mut f.flying {
-            s.births.restart()
-            s.left = .None
-        }
         f.origin_step = f.origin
         f.origin_last = f.origin
     }
@@ -707,9 +713,19 @@ priv fn Flights.fly(mut f: Flights, book: world.EmitterBook, poses: [Option<Flig
     let squeeze = (if elapsed > dt { dt / elapsed } else { 1.0f32 }).to_f64()
     let kernel_now = f.clock + dt.to_f64()
     let at = world.trail_seconds(moment.tick, moment.alpha)
-    f.emitters.clear()
+    let origin_bits = [f.origin.x.to_bits(), f.origin.y.to_bits(), f.origin.z.to_bits()]
+    let shifted = f.packed_origin != .Some(origin_bits)
+    if shifted { f.packed_origin = .Some(origin_bits) }
     let sprite = up_to(moment.offset, f.analytic_count)
     for i in 0u64..f.flying.len() {
+        if recorded is .Some(reset) {
+            f.flying[i].births.consumed(reset)
+            f.flying[i].left = .Some(f.flying[i].at)
+        }
+        if afresh {
+            f.flying[i].births.restart()
+            f.flying[i].left = .None
+        }
         let stand = f.flying[i].site.stand(poses[f.flying[i].site.of], moment.enabled)
         f.flying[i].at = stand.pos
         let first = f.flying[i].take_births(book, stand, waited, Moments { at, now: now.to_f64(), last: last.to_f64() }, moment.enabled, mut f.runs, mut f.fresh)
@@ -734,22 +750,22 @@ priv fn Flights.fly(mut f: Flights, book: world.EmitterBook, poses: [Option<Flig
 
         let s = f.flying[i]
         let (live, refused) = (s.births.live.len().to_u32(), s.births.refused.len().to_u32())
-        let row = s.row
-        let flags = row.ribbon_info[3u64]
+        let flags = s.row.ribbon_info[3u64]
         if s.site.enabled { flags |= FLIGHT_ENABLED }
         if s.births.clear { flags |= FLIGHT_CLEAR }
-        row.ribbon_info[1u64] = sprite
-        row.ribbon_info[3u64] = flags
-        row.origin_life = [stand.pos.x, stand.pos.y, stand.pos.z, row.origin_life[3u64]]
-        row.turb_floor[3u64] += f.origin.y
-        if s.site.config.attractor is .Some(a) && !a.local {
-            row.attr_pos[0u64] += f.origin.x
-            row.attr_pos[1u64] += f.origin.y
-            row.attr_pos[2u64] += f.origin.z
+        f.emitters[i].ribbon_info[1u64] = sprite
+        f.emitters[i].ribbon_info[3u64] = flags
+        f.emitters[i].origin_life = [stand.pos.x, stand.pos.y, stand.pos.z, s.row.origin_life[3u64]]
+        if shifted {
+            f.emitters[i].turb_floor[3u64] = s.row.turb_floor[3u64] + f.origin.y
+            if s.site.config.attractor is .Some(a) && !a.local {
+                f.emitters[i].attr_pos[0u64] = s.row.attr_pos[0u64] + f.origin.x
+                f.emitters[i].attr_pos[1u64] = s.row.attr_pos[1u64] + f.origin.y
+                f.emitters[i].attr_pos[2u64] = s.row.attr_pos[2u64] + f.origin.z
+            }
         }
         let carry = if s.site.config.space == .Local { stand.pos.sub(s.left ?? stand.pos) } else { shift }
-        row.carry = [carry.x, carry.y, carry.z, 0.0f32]
-        f.emitters.push(row)
+        f.emitters[i].carry = [carry.x, carry.y, carry.z, 0.0f32]
 
         let window = world.BirthWindow {
             first: if s.births.admitted > live { s.births.admitted - live } else { 0u32 }, active: live, requested: live + refused
@@ -792,6 +808,7 @@ priv fn FlyingSite.take_births(mut s: FlyingSite, book: world.EmitterBook, stand
 
 /// The states that the next step reads. Another call before that step gives them new ages only.
 priv fn FlyingSite.fill_states(s: FlyingSite, emitter: u32, stand: Stand, now: f64, squeeze: f64, mut born: Vec<FlightState>, mut states: Vec<StateRun>) {
+    if s.births.waiting.is_empty() { return }
     let c: view world.EmitterConfig = s.site.config
     let (volume, velocity, spread) = (pe_math.Vec3.from_array(c.volume), pe_math.Vec3.from_array(c.velocity), pe_math.Vec3.from_array(c.spread))
     for k in 0u64..s.births.waiting.len() {

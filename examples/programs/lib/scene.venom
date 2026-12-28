@@ -1,6 +1,6 @@
 // Pure-Venom scene authoring library (`examples/programs/lib/scene.venom`, `caps: []`, `@deterministic`).
-// Provides quaternion helpers (`turn`, `tilt`, `bank`), cylinder segment alignment (`segment_rotation`),
-// static collider half-extents, and circle profiles on Venom v4 `Vec3`/`Quat`.
+// Provides quaternion helpers (`turn`, `tilt`, `bank`), cylinder segment alignment (`segment_transform`),
+// static collider half-extents, circle profiles, Catmull-Rom curve sampling, and `SceneBuilder` ops emission.
 
 @derive(Copy, Eq, Show)
 pub struct SegmentTransform {
@@ -45,7 +45,7 @@ pub fn segment_transform(a: Vec3, b: Vec3) -> Result<SegmentTransform, str> {
     let rot = if denom_sq < 0.0000000001f32 {
         Quat.new(1.0f32, 0.0f32, 0.0f32, 0.0f32)
     } else {
-        let f = std.f32.pow(denom_sq, 0.5f32)
+        let f = std.f32.sqrt(denom_sq)
         Quat.new(d.z / f, 0.0f32, -d.x / f, (len + d.y) / f)
     }
     .Ok(SegmentTransform {
@@ -69,11 +69,82 @@ pub fn circle_profile(r: f32, n: u64) -> Vec<Vec2> {
     pts
 }
 
+pub struct SceneBuilder {
+    pub ops: Vec<str>
+    pub entity_count: u64
+}
+
+pub fn SceneBuilder.new() -> SceneBuilder {
+    SceneBuilder { ops: [], entity_count: 0u64 }
+}
+
+pub fn SceneBuilder.remove_staged(mut b: SceneBuilder, ids: Vec<str>) {
+    for id in ids {
+        b.ops.push("{\"op\":\"remove\",\"entity\":${std.json.encode(id)}}")
+    }
+}
+
+pub fn SceneBuilder.begin(
+    mut b: SceneBuilder,
+    name: str,
+    description: str,
+    environment_json: str,
+    play_json: str,
+    eye: Vec3,
+    target: Vec3,
+    fov: f32,
+    terrain_json: str,
+    gameplay: str,
+) {
+    b.ops.push("{\"op\":\"game.set\",\"field\":\"name\",\"value\":${std.json.encode(name)}}")
+    b.ops.push("{\"op\":\"game.set\",\"field\":\"description\",\"value\":${std.json.encode(description)}}")
+    b.ops.push("{\"op\":\"game.set\",\"field\":\"environment\",\"value\":${environment_json}}")
+    b.ops.push("{\"op\":\"game.set\",\"field\":\"play\",\"value\":${play_json}}")
+    b.ops.push("{\"op\":\"game.set\",\"field\":\"rules\",\"value\":\"game\"}")
+    b.ops.push("{\"op\":\"set\",\"entity\":\"camera\",\"component\":\"Transform\",\"field\":\"translation\",\"value\":[${eye.x},${eye.y},${eye.z}]}")
+    b.ops.push("{\"op\":\"set\",\"entity\":\"camera\",\"component\":\"Camera\",\"field\":\"target\",\"value\":[${target.x},${target.y},${target.z}]}")
+    b.ops.push("{\"op\":\"set\",\"entity\":\"camera\",\"component\":\"Camera\",\"field\":\"fov\",\"value\":${fov}}")
+    b.ops.push("{\"op\":\"terrain.configure\",\"value\":${terrain_json}}")
+    b.ops.push("{\"op\":\"script.set\",\"id\":\"game\",\"source\":${std.json.encode(gameplay)}}")
+}
+
+pub fn SceneBuilder.entity(mut b: SceneBuilder, id: str, at: Vec3, components_json: str, parent: Option<str>) {
+    let p_part = match parent {
+        .Some(pid) => ",\"parent\":${std.json.encode(pid)}"
+        .None => ""
+    }
+    b.ops.push("{\"op\":\"create\",\"id\":${std.json.encode(id)},\"tags\":[\"staged\"]${p_part},\"at\":[${at.x},${at.y},${at.z}],\"components\":${components_json}}")
+    b.entity_count += 1u64
+}
+
+pub fn SceneBuilder.light(mut b: SceneBuilder, id: str, at: Vec3, color: str, lumens: f32, radius: f32, parent: Option<str>) {
+    b.entity(id, at, "{\"Light\":{\"color\":${std.json.encode(color)},\"lumens\":${lumens},\"radius\":${radius}}}", parent)
+}
+
+pub fn SceneBuilder.route(mut b: SceneBuilder, id: str, ticks: u64, commands_json: str, expect_json: str) {
+    b.ops.push("{\"op\":\"route.set\",\"id\":${std.json.encode(id)},\"route\":{\"ticks\":${ticks},\"seat\":0,\"commands\":${commands_json},\"expect\":${expect_json}}}")
+}
+
+pub fn SceneBuilder.to_patch_json(b: SceneBuilder, base: str, request_key: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.ops.len() * 128u64 + 128u64)
+    out.push_str("{\"base\":${std.json.encode(base)},\"requestKey\":${std.json.encode(request_key)},\"ops\":[")
+    for i in 0u64..b.ops.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(b.ops[i])
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
 @deterministic
 pub fn run(state: str, input: str) -> Result<str, str> {
     let _ = state
-    let _ = input
+    let req = std.json.Value.parse(input) catch { _ => std.json.Value.Null }
+    let r = match req.get_view("radius") { .Some(v) => (v.as_f64() ?? 0.5).to_f32(), .None => 0.5f32 }
+    let n = match req.get_view("segments") { .Some(v) => v.as_u64() ?? 8u64, .None => 8u64 }
     let seg = segment_transform(Vec3.ZERO, Vec3.new(0.0f32, 2.0f32, 0.0f32))?
-    let prof = circle_profile(0.5f32, 8u64)
-    .Ok("{\"library\":\"scene\",\"tag\":\"staged\",\"segmentLength\":${seg.length},\"profilePoints\":${prof.len()}}")
+    let prof = circle_profile(r, n)
+    let sb = SceneBuilder.new()
+    sb.light("key", Vec3.new(0.0f32, 4.0f32, 2.0f32), "#ffffff", 240.0f32, 8.0f32, .None)
+    .Ok("{\"library\":\"scene\",\"tag\":\"staged\",\"segmentLength\":${seg.length},\"profilePoints\":${prof.len()},\"samplePatch\":${sb.to_patch_json("rev_0", "scene/sample")}}")
 }

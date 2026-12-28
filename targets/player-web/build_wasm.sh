@@ -8,8 +8,8 @@ set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$DIR/../.." && pwd)"
 OUT_WASM="${1:-$DIR/player_web.wasm}"
-VENOM_BIN="${VENOM_BIN:-$HOME/.blood/toolchains/venom-v7/venom}"
-export BLOOD_STD_STORE="${BLOOD_STD_STORE:-$HOME/.blood/toolchains/venom-v7/std-store}"
+VENOM_BIN="${VENOM_BIN:-$HOME/.blood/toolchains/venom-v8/venom}"
+export BLOOD_STD_STORE="${BLOOD_STD_STORE:-$HOME/.blood/toolchains/venom-v8/std-store}"
 DB_DIR="${PE_WASM_DB:-$ROOT/target/venom-db-wasm}"
 
 WASM_LD_DIR=""
@@ -38,7 +38,7 @@ Workspace {
 }
 EOF
 cp -R "$ROOT/pkg" "$STAGE/pkg"
-for p in pe-math pe-codec pe-gpu-abi pe-play pe-plugin pe-walk test-plugin unwrap art world interface render; do
+for p in pe-math pe-codec pe-gpu-abi pe-play pe-plugin pe-walk test-plugin unwrap art world sound interface render pe-stage; do
     cp -R "$ROOT/packages/$p" "$STAGE/packages/$p"
 done
 for pl in ocean atmosphere vfx cloth fluids vegetation audio character-animation vehicles destruction crowds navigation npc ui network; do

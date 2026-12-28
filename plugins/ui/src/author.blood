@@ -1,7 +1,9 @@
 /// Authoring plugin (`UiAuthorPlugin: pe_plugin.AuthorPlugin`) registering all 7 `ui.*` commands
 /// (`ui.set`, `ui.read`, `ui.bindings`, `ui.schema`, `ui.transform`, `ui.test`, `ui.reload`),
 /// component schema `"ui"`, controls validation & remapping, JSX lowering via `interface.jsx_transform`,
-/// and deterministic `ui.test` replay via `UiReplaySession`.
+/// real `AuthorCtx` project record/file storage (`ui/config.json`, `ui/game.jsx`, `ui/game.css`,
+/// `game.json`, `.engine/builds/<id>/manifest.json`), and deterministic `ui.test` replay over
+/// `packages/interface` (`Tree`, `Router`, `Atlas`, `Sheet`).
 /// 1:1 port of `plugins/ui/src/author.rs` (`f51dca77f`).
 /// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
 namespace pe_ui
@@ -13,7 +15,7 @@ pub const UI_JSX_TYPES: str = "declare function __jsx(tag: string, props: Record
 pub const UI_SCHEMA_JSON: str = "{\"type\":\"object\",\"properties\":{\"enabled\":{\"type\":\"boolean\",\"default\":true},\"initialScreen\":{\"type\":\"string\",\"maxLength\":2048},\"revision\":{\"type\":\"integer\",\"minimum\":0},\"jsx\":{\"type\":\"string\"},\"css\":{\"type\":\"string\"},\"config\":{\"type\":\"object\"},\"presentation\":{\"type\":\"object\"}}}"
 
 // ---------------------------------------------------------------------------
-// Portable UI Schema Contract (`ui.schema`)
+// Portable UI Schema Contract (`ui.schema`) — 1:1 with `plugins/ui/src/author.rs`
 // ---------------------------------------------------------------------------
 
 pub fn ui_schema_value() -> std.json.Value {
@@ -49,17 +51,52 @@ pub fn ui_schema_value() -> std.json.Value {
         "onCancel", "onPointerDown", "onPointerUp", "onHover",
     ])
 
+    let startup = std.json.object()
+    startup.push("field", interface.j_str("presentation.startup"))
+    startup.push("waitForEarlyMaterials", interface.j_bool(false))
+    startup.push("timeoutMs", interface.j_u64(12000u64))
+    let range_ms = Vec.with_capacity<std.json.Value>(2u64)
+    range_ms.push(interface.j_u64(100u64))
+    range_ms.push(interface.j_u64(60000u64))
+    startup.push("rangeMs", interface.j_list(range_ms))
+    startup.push("model", interface.j_str("When enabled, handle phase loading with loading.ready and loading.total before the menu. Mark materials with loadEarly."))
+
+    let plane = std.json.object()
+    plane.push("axis", interface.j_str("xy or xz"))
+    plane.push("height", interface.j_u64(18u64))
+    let center2 = Vec.with_capacity<std.json.Value>(2u64)
+    center2.push(interface.j_u64(0u64))
+    center2.push(interface.j_u64(0u64))
+    plane.push("center", interface.j_list(center2))
+    plane.push("follow", interface.j_str("optional root id"))
+    plane.push("clear", interface.j_str("#10141c"))
+    plane.push("snap", interface.j_bool(true))
+    plane.push("sortY", interface.j_bool(true))
+    plane.push("nearest", interface.j_bool(true))
+
     let cursor = std.json.object()
     cursor.push("field", interface.j_str("controls.cursor"))
     cursor.push("default", interface.j_str("visible"))
     cursor.push("modes", str_arr_json(["visible", "hidden", "captured"]))
     cursor.push("command", interface.j_str("command('cursor',{mode:'captured',persist:false})"))
     cursor.push("reset", interface.j_str("default"))
+    cursor.push("observe", interface.j_str("ui.game.cursor or runtime.query input.cursor"))
+    cursor.push("capture", interface.j_str("Uses a player gesture for relative look. A denied request hides the cursor in play. Pause and modal screens restore it."))
+
+    let mod_aliases = std.json.object()
+    mod_aliases.push("Ctrl", interface.j_str("Control"))
+    mod_aliases.push("Option", interface.j_str("Alt"))
+    mod_aliases.push("Command", interface.j_str("Meta"))
+    mod_aliases.push("Cmd", interface.j_str("Meta"))
 
     let modifiers = std.json.object()
     modifiers.push("keys", str_arr_json(["Control", "Shift", "Alt", "Meta"]))
+    modifiers.push("aliases", mod_aliases.finish())
+    modifiers.push("sides", interface.j_str("Append Left or Right for a physical key, or omit the side to accept either."))
     modifiers.push("bindings", str_arr_json(["AltRight", "Control+Shift+KeyK", "Option+Mouse0", "MetaLeft+Mouse2"]))
+    modifiers.push("trigger", interface.j_str("In a key or keys alias, prefix a physical key or Mouse0 through Mouse4 with modifiers joined by +. The most specific match wins on press. System shortcuts may take precedence."))
     modifiers.push("detail", str_arr_json(["ctrl", "shift", "alt", "meta", "control"]))
+    modifiers.push("pointer", interface.j_str("Use detail.ctrl for Control alone. For compatibility detail.control includes Command."))
 
     let controls = std.json.object()
     let ta = std.json.object()
@@ -78,6 +115,8 @@ pub fn ui_schema_value() -> std.json.Value {
     let o = std.json.object()
     o.push("properties", interface.j_list(prop_vals))
     o.push("lengths", lengths)
+    o.push("startup", startup.finish())
+    o.push("plane", plane.finish())
     o.push("selectors", selectors)
     o.push("media", media)
     o.push("cursor", cursor.finish())
@@ -163,6 +202,14 @@ pub fn validate_controls(controls: std.json.Value) fails { pe_plugin.PluginError
     }
 }
 
+priv fn canon_chord_key(raw: str) -> str from {} {
+    let owned = raw.clone()
+    match world.Chord.parse(owned) {
+        .Some(c) => c.name().clone()
+        .None => owned
+    }
+}
+
 /// Resolves portable control bindings + optional `remap`, rejecting duplicate key conflicts.
 pub fn resolve_bindings(controls: std.json.Value, remap: std.json.Value) -> std.json.Value fails { pe_plugin.PluginError } {
     validate_controls(controls)?
@@ -192,7 +239,6 @@ pub fn resolve_bindings(controls: std.json.Value, remap: std.json.Value) -> std.
                 }
                 let ref_name = "${id}+"
                 let key_list = Vec.new<str>()
-                // Apply remap override if present for `ref_name`
                 let remapped = match remap.get_view(ref_name) {
                     .Some(rv) => !rv.is_null()
                     .None => false
@@ -200,12 +246,17 @@ pub fn resolve_bindings(controls: std.json.Value, remap: std.json.Value) -> std.
                 if remapped {
                     if remap.get_view(ref_name) is .Some(rv) {
                         match rv {
-                            .Str { value } => key_list.push(value.clone())
+                            .Str { value } => key_list.push(canon_chord_key(value.clone()))
+                            .List { items: ks } => {
+                                for k in 0u64..ks.len() {
+                                    if ks.get(k) is .Str { value } { key_list.push(canon_chord_key(value.clone())) }
+                                }
+                            }
                             .Object { .. } => {
                                 if rv.get_view("keys") is .Some(kv) {
                                     if kv is .List { items: ks } {
                                         for k in 0u64..ks.len() {
-                                            if ks.get(k) is .Str { value } { key_list.push(value.clone()) }
+                                            if ks.get(k) is .Str { value } { key_list.push(canon_chord_key(value.clone())) }
                                         }
                                     }
                                 }
@@ -215,25 +266,43 @@ pub fn resolve_bindings(controls: std.json.Value, remap: std.json.Value) -> std.
                     }
                 } else {
                     if act.get_view("key") is .Some(kv) {
-                        if kv is .Str { value } { key_list.push(value.clone()) }
+                        match kv {
+                            .Str { value } => key_list.push(canon_chord_key(value.clone()))
+                            .List { items: ks } => {
+                                for k in 0u64..ks.len() {
+                                    if ks.get(k) is .Str { value } { key_list.push(canon_chord_key(value.clone())) }
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                     if act.get_view("keys") is .Some(ksv) {
                         if ksv is .List { items: ks } {
                             for k in 0u64..ks.len() {
-                                if ks.get(k) is .Str { value } { key_list.push(value.clone()) }
+                                if ks.get(k) is .Str { value } { key_list.push(canon_chord_key(value.clone())) }
                             }
                         }
                     }
                 }
-                // Check for key conflicts across distinct actions
                 for k in 0u64..key_list.len() {
                     let key_name = key_list[k]
-                    if used_keys.get_view(key_name) is .Some(owner) {
-                        if owner != id {
-                            fail pe_plugin.PluginError.ValidationFailed { reason: "binding conflict on ${key_name}" }
+                    let slots = match world.Chord.parse(key_name) {
+                        .Some(c) => c.slots()
+                        .None => {
+                            let one = Vec.with_capacity<str>(1u64)
+                            one.push(key_name.clone())
+                            move one
                         }
-                    } else {
-                        let _ = used_keys.insert(key_name.clone(), id.clone())
+                    }
+                    for si in 0u64..slots.len() {
+                        let slot_name = slots[si]
+                        if used_keys.get_view(slot_name) is .Some(owner) {
+                            if owner != id {
+                                fail pe_plugin.PluginError.ValidationFailed { reason: "${slot_name} cannot be assigned to both ${owner} and ${id}" }
+                            }
+                        } else {
+                            let _ = used_keys.insert(slot_name.clone(), id.clone())
+                        }
                     }
                 }
                 let entry = std.json.object()
@@ -242,6 +311,9 @@ pub fn resolve_bindings(controls: std.json.Value, remap: std.json.Value) -> std.
                 let kvals = Vec.with_capacity<std.json.Value>(key_list.len())
                 for k in 0u64..key_list.len() { kvals.push(interface.j_str(key_list[k])) }
                 entry.push("keys", interface.j_list(kvals))
+                if act.get_view("mouse") is .Some(mv) && !mv.is_null() { entry.push("mouse", mv.to_owned()) }
+                if act.get_view("button") is .Some(bv) && !bv.is_null() { entry.push("button", bv.to_owned()) }
+                if act.get_view("axis") is .Some(axv) && !axv.is_null() { entry.push("axis", axv.to_owned()) }
                 bindings.push(entry.finish())
             }
         }
@@ -259,7 +331,252 @@ pub fn resolve_bindings(controls: std.json.Value, remap: std.json.Value) -> std.
 }
 
 // ---------------------------------------------------------------------------
-// `ui.set` Validation & Staging
+// Deterministic JSX Markup -> `interface.Piece` Tree Builder
+// Extracts real `<screen>`, `<button>`, `<text>`, `<panel>`, `<box>`, `<input>`,
+// `<textarea>`, `<list>`, `<row>`, `<column>` elements + attributes from authored JSX!
+// ---------------------------------------------------------------------------
+
+priv struct JsxScan {
+    pos: u64
+}
+
+priv fn jsx_skip_ws(b: [u8], mut s: JsxScan) {
+    while s.pos < b.len() {
+        let c = b[s.pos]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { s.pos += 1u64 } else { break }
+    }
+}
+
+priv fn jsx_is_ident(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 45u8
+}
+
+priv fn jsx_take_ident(b: [u8], mut s: JsxScan) -> str {
+    let start = s.pos
+    while s.pos < b.len() && jsx_is_ident(b[s.pos]) { s.pos += 1u64 }
+    std.text.from_utf8_lossy(b[start..s.pos])
+}
+
+priv fn jsx_parse_element(b: [u8], mut s: JsxScan, depth: u32) -> Option<interface.Piece> {
+    if depth > 32u32 || s.pos >= b.len() || b[s.pos] != 60u8 { return .None }
+    s.pos += 1u64 // skip '<'
+    if s.pos >= b.len() || b[s.pos] == 47u8 { return .None }
+    let tag = jsx_take_ident(b, mut s)
+    if tag.len() == 0u64 { return .None }
+
+    let props_obj = std.json.object()
+    let self_closing = false
+    while s.pos < b.len() {
+        jsx_skip_ws(b, mut s)
+        if s.pos >= b.len() { break }
+        if b[s.pos] == 47u8 && s.pos + 1u64 < b.len() && b[s.pos + 1u64] == 62u8 {
+            s.pos += 2u64
+            self_closing = true
+            break
+        }
+        if b[s.pos] == 62u8 {
+            s.pos += 1u64
+            break
+        }
+        let attr = jsx_take_ident(b, mut s)
+        if attr.len() == 0u64 {
+            s.pos += 1u64
+            continue
+        }
+        jsx_skip_ws(b, mut s)
+        if s.pos < b.len() && b[s.pos] == 61u8 {
+            s.pos += 1u64
+            jsx_skip_ws(b, mut s)
+            if s.pos < b.len() && (b[s.pos] == 34u8 || b[s.pos] == 39u8) {
+                let q = b[s.pos]
+                s.pos += 1u64
+                let vstart = s.pos
+                while s.pos < b.len() && b[s.pos] != q { s.pos += 1u64 }
+                let val_s = std.text.from_utf8_lossy(b[vstart..s.pos])
+                if s.pos < b.len() { s.pos += 1u64 }
+                props_obj.push(attr, interface.j_str(val_s))
+            } else if s.pos < b.len() && b[s.pos] == 123u8 {
+                let brace = 1u32
+                s.pos += 1u64
+                let vstart = s.pos
+                while s.pos < b.len() && brace > 0u32 {
+                    if b[s.pos] == 123u8 { brace += 1u32 }
+                    else if b[s.pos] == 125u8 { brace -= 1u32 }
+                    if brace > 0u32 { s.pos += 1u64 }
+                }
+                let raw_expr = interface.str_trim(std.text.from_utf8_lossy(b[vstart..s.pos]))
+                if s.pos < b.len() { s.pos += 1u64 }
+                if raw_expr == "true" { props_obj.push(attr, interface.j_bool(true)) }
+                else if raw_expr == "false" { props_obj.push(attr, interface.j_bool(false)) }
+                else if (try std.json.Value.parse(raw_expr)) is .Ok(parsed_v) { props_obj.push(attr, parsed_v) }
+                else { props_obj.push(attr, interface.j_str(raw_expr)) }
+            }
+        } else {
+            props_obj.push(attr, interface.j_bool(true))
+        }
+    }
+
+    let children = Vec.new<interface.Piece>()
+    let text_acc = ""
+    if !self_closing {
+        while s.pos < b.len() {
+            if b[s.pos] == 60u8 {
+                if s.pos + 1u64 < b.len() && b[s.pos + 1u64] == 47u8 {
+                    // closing tag `</tag>`
+                    s.pos += 2u64
+                    let _ = jsx_take_ident(b, mut s)
+                    while s.pos < b.len() && b[s.pos] != 62u8 { s.pos += 1u64 }
+                    if s.pos < b.len() { s.pos += 1u64 }
+                    break
+                }
+                if jsx_parse_element(b, mut s, depth + 1u32) is .Some(child) {
+                    children.push(move child)
+                } else {
+                    s.pos += 1u64
+                }
+            } else {
+                let tstart = s.pos
+                while s.pos < b.len() && b[s.pos] != 60u8 { s.pos += 1u64 }
+                let chunk = interface.str_trim(std.text.from_utf8_lossy(b[tstart..s.pos]))
+                if chunk.len() > 0u64 {
+                    if text_acc.len() > 0u64 { text_acc = "${text_acc} ${chunk}" } else { text_acc = chunk }
+                }
+            }
+        }
+    }
+    .Some(interface.Piece.element(tag, props_obj.finish(), text_acc, move children))
+}
+
+/// Parses root JSX element trees (`<screen ...>...</screen>`) from authored JSX source.
+pub fn parse_jsx_pieces(jsx: str) -> Vec<interface.Piece> {
+    let out = Vec.new<interface.Piece>()
+    let b: [u8] = jsx
+    let s = JsxScan { pos: 0u64 }
+    while s.pos < b.len() {
+        if b[s.pos] == 60u8 && s.pos + 1u64 < b.len() {
+            let next = b[s.pos + 1u64]
+            let is_alpha = (next >= 65u8 && next <= 90u8) || (next >= 97u8 && next <= 122u8)
+            if is_alpha {
+                let saved = s.pos
+                if jsx_parse_element(b, mut s, 0u32) is .Some(el) {
+                    out.push(move el)
+                    continue
+                }
+                s.pos = saved + 1u64
+                continue
+            }
+        }
+        s.pos += 1u64
+    }
+    out
+}
+
+/// Builds a live `UiReplaySession` from a portable UI source JSON object (`{jsx?, css?, ...}`).
+pub fn build_session_from_source(
+    src_val: std.json.Value,
+    width: f32,
+    height: f32,
+    seed: u32,
+    initial_screen: str,
+) -> UiReplaySession fails { pe_plugin.PluginError } {
+    let css: str = match src_val.get_view("css") {
+        .Some(.Str { value }) => value.clone()
+        _ => ""
+    }
+    let jsx: str = match src_val.get_view("jsx") {
+        .Some(.Str { value }) => value.clone()
+        _ => ""
+    }
+    let pkg = interface.Package.empty()
+    if css.trim().len() > 0u64 {
+        let sheet = interface.Sheet.parse(css) catch {
+            e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message() }
+        }
+        pkg.sheet = move sheet
+    }
+    pkg.refresh_digest()
+
+    let roots = if jsx.trim().len() > 0u64 {
+        let parsed = parse_jsx_pieces(jsx)
+        if parsed.len() > 0u64 { move parsed } else { Vec.new<interface.Piece>() }
+    } else {
+        Vec.new<interface.Piece>()
+    }
+    if roots.len() == 0u64 {
+        let fallback_props = std.json.object()
+        let scr_id = if initial_screen.len() > 0u64 { initial_screen.clone() } else { "root" }
+        fallback_props.push("id", interface.j_str(scr_id))
+        roots.push(interface.Piece.element("screen", fallback_props.finish(), "", Vec.new<interface.Piece>()))
+    }
+    let active_screen = if initial_screen.len() > 0u64 {
+        initial_screen.clone()
+    } else {
+        match roots[0u64].props.get_view("id") {
+            .Some(.Str { value }) => value.clone()
+            _ => "menu"
+        }
+    }
+    let raw_src = src_val.encode()
+    let sim = UiPluginState {
+        tick: 0u32
+        seed
+        revision: 1u64
+        has_ui: true
+        active_screen
+        source_digest: canonical_json_fingerprint(raw_src)
+        update_count: 0u64
+    }
+    let vp = interface.Viewport.default()
+    vp.size = [width, height]
+    let sess = UiReplaySession.new(move sim, move pkg, move roots, vp)?
+    let _ = sess.update(0.0f32)?
+    sess
+}
+
+// ---------------------------------------------------------------------------
+// Real `AuthorCtx` Project Record Storage (`ui/config.json`, `ui/game.jsx`, `ui/game.css`)
+// ---------------------------------------------------------------------------
+
+/// Reads the authored UI source from real project records (`ui/config.json`, `ui/game.jsx`,
+/// `ui/game.css`), falling back to `ctx.plugin_configs["ui.source"]` when records are absent.
+pub fn load_ui_source_ctx(mut ctx: pe_plugin.AuthorCtx) -> std.json.Value fails { pe_plugin.PluginError } {
+    let cfg_rec = ctx.record("ui/config.json")?
+    let jsx_rec = ctx.record("ui/game.jsx")?
+    let css_rec = ctx.record("ui/game.css")?
+
+    let has_any_rec = (cfg_rec is .Some(_)) || (jsx_rec is .Some(_)) || (css_rec is .Some(_))
+    if !has_any_rec {
+        return match ctx.plugin_configs.get_cloned("ui.source") {
+            .Some(raw) => std.json.Value.parse(raw) catch { std.json.Bad { .. } => interface.j_empty_obj() }
+            .None => interface.j_empty_obj()
+        }
+    }
+
+    let obj = std.json.object()
+    if cfg_rec is .Some(cfg_txt) && interface.str_trim(cfg_txt).len() > 0u64 {
+        let parsed = std.json.Value.parse(cfg_txt) catch {
+            std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid ui/config.json record" }
+        }
+        if parsed is .Object { keys, values } {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                if keys[i] != "jsx" && keys[i] != "css" {
+                    obj.push(keys[i].clone(), values[i].clone())
+                }
+            }
+        }
+    }
+    if jsx_rec is .Some(jsx_txt) && jsx_txt.len() > 0u64 {
+        obj.push("jsx", interface.j_str(jsx_txt))
+    }
+    if css_rec is .Some(css_txt) && css_txt.len() > 0u64 {
+        obj.push("css", interface.j_str(css_txt))
+    }
+    obj.finish()
+}
+
+// ---------------------------------------------------------------------------
+// `ui.set` Validation & Real `AuthorCtx` Record Staging
 // ---------------------------------------------------------------------------
 
 pub fn validate_and_stage_ui(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> std.json.Value fails { pe_plugin.PluginError } {
@@ -271,9 +588,14 @@ pub fn validate_and_stage_ui(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value)
         _ => fail pe_plugin.PluginError.ValidationFailed { reason: "UI needs source" }
     }
     if is_empty {
+        // Clear real project records (`ui/config.json`, `ui/game.jsx`, `ui/game.css`) and local cache.
+        ctx.remove("ui/config.json")
+        ctx.remove("ui/game.jsx")
+        ctx.remove("ui/game.css")
         let _ = ctx.plugin_configs.remove("ui.source")
         let o = std.json.object()
         o.push("cleared", interface.j_bool(true))
+        o.push("revision", interface.j_str(ctx.revision))
         return o.finish()
     }
 
@@ -284,21 +606,32 @@ pub fn validate_and_stage_ui(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value)
         }
     }
 
+    // Read existing records first so partial updates keep untouched `ui/game.jsx` / `ui/game.css`
+    // (matches `packages/engine/src/edit_ops.blood::set_interface`).
+    let prev_jsx = ctx.record("ui/game.jsx")? ?? ""
+    let prev_css = ctx.record("ui/game.css")? ?? ""
+
     // Validate CSS via `interface.Sheet.parse`
+    let css_out = prev_css
     let style_count: u64 = match src_val.get_view("css") {
         .Some(cv) => match cv {
             .Str { value } => {
                 let sheet = interface.Sheet.parse(value) catch {
                     e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message() }
                 }
+                css_out = value.clone()
                 sheet.len()
             }
-            _ => 0u64
+            _ => fail pe_plugin.PluginError.ValidationFailed { reason: "css must be a string" }
         }
-        .None => 0u64
+        .None => if css_out.trim().len() > 0u64 {
+            let sheet = interface.Sheet.parse(css_out) catch { _ => interface.Sheet.empty() }
+            sheet.len()
+        } else { 0u64 }
     }
 
     // Validate JSX via `interface.jsx_transform`
+    let jsx_out = prev_jsx
     let bytecode_len: u64 = match src_val.get_view("jsx") {
         .Some(jv) => match jv {
             .Str { value } => {
@@ -306,12 +639,37 @@ pub fn validate_and_stage_ui(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value)
                 let lowered = interface.jsx_transform(jsx_owned) catch {
                     e => fail pe_plugin.PluginError.ValidationFailed { reason: e.message() }
                 }
+                jsx_out = value.clone()
                 lowered.len()
             }
-            _ => 0u64
+            _ => fail pe_plugin.PluginError.ValidationFailed { reason: "jsx must be a string" }
         }
-        .None => 0u64
+        .None => if jsx_out.trim().len() > 0u64 {
+            let lowered = interface.jsx_transform(jsx_out) catch { _ => "" }
+            lowered.len()
+        } else { 0u64 }
     }
+
+    // Split into canonical `ui/config.json`, `ui/game.jsx`, `ui/game.css` project records!
+    let cfg_obj = std.json.object()
+    let has_version = false
+    if src_val is .Object { keys, values } {
+        let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+        for i in 0u64..n {
+            let k = keys[i]
+            if k == "jsx" || k == "css" { continue }
+            if k == "version" { has_version = true }
+            cfg_obj.push(k.clone(), values[i].clone())
+        }
+    }
+    if !has_version {
+        cfg_obj.push("version", interface.j_u64(1u64))
+    }
+    let cfg_json = cfg_obj.finish().encode()
+
+    ctx.write("ui/config.json", cfg_json)
+    ctx.write("ui/game.jsx", jsx_out)
+    ctx.write("ui/game.css", css_out)
 
     let raw_src = src_val.encode()
     let digest = canonical_json_fingerprint(raw_src)
@@ -446,10 +804,7 @@ impl pe_plugin.AuthorPlugin for UiAuthorPlugin {
         }
         if cmd == "ui.read" {
             ctx.require_grant(.Read, cmd)?
-            let src = match ctx.plugin_configs.get_cloned("ui.source") {
-                .Some(raw) => std.json.Value.parse(raw) catch { std.json.Bad { .. } => interface.j_empty_obj() }
-                .None => interface.j_empty_obj()
-            }
+            let src = load_ui_source_ctx(mut ctx)?
             let o = std.json.object()
             o.push("revision", interface.j_str(ctx.revision))
             o.push("source", src)
@@ -459,15 +814,12 @@ impl pe_plugin.AuthorPlugin for UiAuthorPlugin {
             ctx.require_grant(.Read, cmd)?
             let jsx_opt: Option<str> = match args.get_view("jsx") {
                 .Some(v) => match v { .Str { value } => .Some(value.clone()), _ => .None }
-                .None => match ctx.plugin_configs.get_cloned("ui.source") {
-                    .Some(raw) => {
-                        let sv = std.json.Value.parse(raw) catch { std.json.Bad { .. } => .Null }
-                        match sv.get_view("jsx") {
-                            .Some(jv) => match jv { .Str { value } => .Some(value.clone()), _ => .None }
-                            .None => .None
-                        }
+                .None => {
+                    let src = load_ui_source_ctx(mut ctx)?
+                    match src.get_view("jsx") {
+                        .Some(.Str { value }) => .Some(value.clone())
+                        _ => .None
                     }
-                    .None => .None
                 }
             }
             let .Some(jsx) = jsx_opt else {
@@ -486,18 +838,34 @@ impl pe_plugin.AuthorPlugin for UiAuthorPlugin {
             ctx.require_grant(.Read, cmd)?
             let controls: std.json.Value = match args.get_view("controls") {
                 .Some(cv) => cv.to_owned()
-                .None => match ctx.plugin_configs.get_cloned("ui.source") {
-                    .Some(raw) => {
-                        let sv = std.json.Value.parse(raw) catch { std.json.Bad { .. } => std.json.Value.Null }
-                        match sv.get_view("presentation") {
-                            .Some(pv) => match pv.get_view("controls") {
-                                .Some(cv2) => cv2.to_owned()
+                .None => {
+                    let src = load_ui_source_ctx(mut ctx)?
+                    let from_ui: Option<std.json.Value> = match src.get_view("presentation") {
+                        .Some(pv) => match pv.get_view("controls") {
+                            .Some(cv2) => .Some(cv2.to_owned())
+                            .None => .None
+                        }
+                        .None => .None
+                    }
+                    match move from_ui {
+                        .Some(v) => move v
+                        .None => {
+                            let game_rec = ctx.record("game.json")?
+                            match game_rec {
+                                .Some(gt) => {
+                                    let gv = std.json.Value.parse(gt) catch { std.json.Bad { .. } => std.json.Value.Null }
+                                    match gv.get_view("play") {
+                                        .Some(pl) => match pl.get_view("controls") {
+                                            .Some(c) => c.to_owned()
+                                            .None => std.json.Value.Null
+                                        }
+                                        .None => std.json.Value.Null
+                                    }
+                                }
                                 .None => std.json.Value.Null
                             }
-                            .None => std.json.Value.Null
                         }
                     }
-                    .None => std.json.Value.Null
                 }
             }
             let remap: std.json.Value = match args.get_view("remap") { .Some(rv) => rv.to_owned(), .None => std.json.Value.Null }
@@ -516,7 +884,40 @@ impl pe_plugin.AuthorPlugin for UiAuthorPlugin {
                 if vpv.get_view("width") is .Some(wv) { if wv.as_f64() is .Some(v) { w = v.to_f32() } }
                 if vpv.get_view("height") is .Some(hv) { if hv.as_f64() is .Some(v) { h = v.to_f32() } }
             }
-            let sess = build_sample_menu_session(w, h, 42u32)?
+
+            // Read real project UI source (or explicit `args.source` override) + `game.json` seed
+            let seed: u32 = 42u32
+            let proj_src: std.json.Value = match args.get_view("source") {
+                .Some(sv) => {
+                    if sv.get_view("presentation") is .Some(pv) {
+                        if pv.get_view("controls") is .Some(cv) { validate_controls(cv.to_owned())? }
+                    }
+                    sv.to_owned()
+                }
+                .None => {
+                    if ctx.record("game.json")? is .Some(gt) {
+                        let gv = std.json.Value.parse(gt) catch { std.json.Bad { .. } => std.json.Value.Null }
+                        if gv.get_view("seed") is .Some(sv) { if sv.as_u64() is .Some(su) { seed = su.to_u32() } }
+                    }
+                    load_ui_source_ctx(mut ctx)?
+                }
+            }
+
+            let has_authored = match proj_src {
+                .Object { keys, .. } => keys.len() > 0u64
+                _ => false
+            }
+            let sess = if has_authored {
+                build_session_from_source(proj_src, w, h, seed, "")?
+            } else {
+                build_sample_menu_session(w, h, seed)?
+            }
+
+            if args.get_view("timeMs") is .Some(tv) {
+                if tv.as_f64() is .Some(ms) {
+                    let _ = sess.update(ms.to_f32())?
+                }
+            }
             if args.get_view("inputs") is .Some(iv) {
                 if iv is .List { items } {
                     if items.len() > MAX_REPLAY_INPUTS {
@@ -527,6 +928,10 @@ impl pe_plugin.AuthorPlugin for UiAuthorPlugin {
                     }
                 }
             }
+            let start = match args.get_view("start") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+            let limit = match args.get_view("limit") { .Some(v) => v.as_u64() ?? 64u64, .None => 64u64 }
+            let hidden = match args.get_view("hidden") { .Some(v) => v.as_bool() ?? false, .None => false }
+
             let tl = Vec.with_capacity<std.json.Value>(sess.timeline.len())
             for i in 0u64..sess.timeline.len() { tl.push(sess.timeline[i].to_json()) }
             let cmds = Vec.with_capacity<std.json.Value>(sess.commands.len())
@@ -543,6 +948,7 @@ impl pe_plugin.AuthorPlugin for UiAuthorPlugin {
 
             let out = std.json.object()
             out.push("revision", interface.j_str(ctx.revision))
+            out.push("ui", sess.tree.inspect(sess.router.input, start, limit, hidden))
             out.push("timeline", interface.j_list(tl))
             out.push("commands", interface.j_list(cmds))
             out.push("snapshot", snap_obj.finish())
@@ -560,17 +966,47 @@ impl pe_plugin.AuthorPlugin for UiAuthorPlugin {
             if build_id.len() == 0u64 {
                 fail pe_plugin.PluginError.ValidationFailed { reason: "ui.reload requires build id" }
             }
+            let digest_out = ""
             if args.get_view("manifestSha256") is .Some(ms) && args.get_view("payloadBytes") is .Some(pb) {
                 if ms is .Str { value: expected } && pb is .Str { value: raw_payload } {
                     let actual = pe_codec.sha256_str(raw_payload)
                     if actual != expected {
                         fail pe_plugin.PluginError.ValidationFailed { reason: "replacement UI differs from build manifest" }
                     }
+                    digest_out = actual
+                }
+            } else {
+                // Read sealed build manifest & interface.pui through real `AuthorCtx.file`!
+                let man_path = ".engine/builds/${build_id}/manifest.json"
+                if ctx.file(man_path)? is .Some(man_txt) {
+                    let mv = std.json.Value.parse(man_txt) catch {
+                        std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid build manifest JSON" }
+                    }
+                    let files_v = mv.get_view("files")
+                    let pui_entry: Option<view std.json.Value> = match files_v { .Some(fv) => fv.get_view("interface.pui"), .None => .None }
+                    let .Some(entry) = pui_entry else {
+                        fail pe_plugin.PluginError.ValidationFailed { reason: "build manifest missing files['interface.pui']" }
+                    }
+                    let rel_path = match entry.get_view("path") { .Some(.Str { value }) => value.clone(), _ => "" }
+                    let expected_sha = match entry.get_view("sha256") { .Some(.Str { value }) => value.clone(), _ => "" }
+                    if rel_path.len() == 0u64 || expected_sha.len() == 0u64 {
+                        fail pe_plugin.PluginError.ValidationFailed { reason: "manifest interface.pui entry requires path and sha256" }
+                    }
+                    let pui_path = ".engine/builds/${build_id}/${rel_path}"
+                    let .Some(pui_txt) = ctx.file(pui_path)? else {
+                        fail pe_plugin.PluginError.ValidationFailed { reason: "missing sealed UI payload ${pui_path}" }
+                    }
+                    let actual_sha = pe_codec.sha256_str(pui_txt)
+                    if actual_sha != expected_sha {
+                        fail pe_plugin.PluginError.ValidationFailed { reason: "replacement UI differs from build manifest" }
+                    }
+                    digest_out = actual_sha
                 }
             }
             let out = std.json.object()
             out.push("build", interface.j_str(build_id))
             out.push("revision", interface.j_str(ctx.revision))
+            if digest_out.len() > 0u64 { out.push("digest", interface.j_str(digest_out)) }
             out.push("swapped", interface.j_bool(true))
             return out.finish().encode()
         }

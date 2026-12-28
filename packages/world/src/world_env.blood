@@ -77,6 +77,64 @@ pub struct Grade {
     pub motion_blur: Option<MotionBlurConfig>
 }
 
+/// Match the grading and physical-lens interpolation used by the display sampler.
+priv fn camera_mix(a: f32, b: f32, t: f32) -> f32 {
+    a * (1.0f32 - t) + b * t
+}
+
+priv fn camera_channels(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [camera_mix(a[0], b[0], t), camera_mix(a[1], b[1], t), camera_mix(a[2], b[2], t)]
+}
+
+pub fn Grade.blend(a: Grade, b: Grade, t: f32) -> Grade {
+    if a == b || t <= 0.0f32 { return a }
+    if a.curve != b.curve || t >= 1.0f32 { return b }
+    let exposure = if t < 0.5f32 { a.auto_exposure } else { b.auto_exposure }
+    if a.auto_exposure is .Some(left) && b.auto_exposure is .Some(right) {
+        exposure = .Some(AutoExposure {
+            key: camera_mix(left.key, right.key, t)
+            min_exposure: camera_mix(left.min_exposure, right.min_exposure, t)
+            max_exposure: camera_mix(left.max_exposure, right.max_exposure, t)
+            speed: camera_mix(left.speed, right.speed, t)
+        })
+    }
+    let blur = if t < 0.5f32 { a.motion_blur } else { b.motion_blur }
+    if a.motion_blur is .Some(left) && b.motion_blur is .Some(right) {
+        blur = .Some(MotionBlurConfig {
+            shutter_angle: camera_mix(left.shutter_angle, right.shutter_angle, t)
+            max_radius_px: camera_mix(left.max_radius_px, right.max_radius_px, t)
+        })
+    }
+    Grade {
+        curve: a.curve
+        stops: camera_mix(a.stops, b.stops, t)
+        white_balance: camera_channels(a.white_balance, b.white_balance, t)
+        contrast: camera_mix(a.contrast, b.contrast, t)
+        saturation: camera_mix(a.saturation, b.saturation, t)
+        lift: camera_channels(a.lift, b.lift, t)
+        gain: camera_channels(a.gain, b.gain, t)
+        gamma: camera_mix(a.gamma, b.gamma, t)
+        vignette: camera_mix(a.vignette, b.vignette, t)
+        bloom: camera_mix(a.bloom, b.bloom, t)
+        bloom_threshold: camera_mix(a.bloom_threshold, b.bloom_threshold, t)
+        sharpen: camera_mix(a.sharpen, b.sharpen, t)
+        grain: camera_mix(a.grain, b.grain, t)
+        auto_exposure: exposure
+        motion_blur: blur
+    }
+}
+
+pub fn CameraOptics.blend(a: CameraOptics, b: CameraOptics, t: f32) -> CameraOptics {
+    CameraOptics {
+        focus_meters: a.focus_meters + (b.focus_meters - a.focus_meters) * t
+        aperture: a.aperture + (b.aperture - a.aperture) * t
+        sensor_height_mm: a.sensor_height_mm + (b.sensor_height_mm - a.sensor_height_mm) * t
+        max_radius_px: a.max_radius_px + (b.max_radius_px - a.max_radius_px) * t
+        shutter_angle: a.shutter_angle + (b.shutter_angle - a.shutter_angle) * t
+        blades: if t < 0.5f32 { a.blades } else { b.blades }
+    }
+}
+
 pub fn Grade.default() -> Grade {
     Grade {
         curve: .Film

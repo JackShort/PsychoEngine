@@ -607,6 +607,7 @@ pub struct TiledInfo {
     pub once: Vec<CellPair>
     pub ranges: pe_codec.SortedMap<Vec<CellRange>>
     pub known_world_cells: Vec<[i32; 3]>
+    pub extent: Option<([i32; 3], [i32; 3])> = .None
 }
 
 pub fn TiledInfo.clone_tiled(t: TiledInfo) -> TiledInfo {
@@ -629,13 +630,17 @@ pub fn TiledInfo.clone_tiled(t: TiledInfo) -> TiledInfo {
     TiledInfo {
         origin: t.origin, size: t.size, side: t.side,
         cells: move cells, joined: move joined, once: move once,
-        ranges: move ranges, known_world_cells: move kw,
+        ranges: move ranges, known_world_cells: move kw, extent: t.extent,
     }
 }
 
 @deterministic
 pub fn TiledInfo.cell_exists(t: TiledInfo, c: [i32; 3]) -> bool {
-    if t.known_world_cells.is_empty() { return true }
+    if t.extent is .Some(bounds) {
+        let inside = true
+        for k in 0u64..3u64 { if c[k] < bounds.0[k] || c[k] > bounds.1[k] { inside = false } }
+        if inside { return true }
+    } else if t.known_world_cells.is_empty() { return true }
     for i in 0u64..t.known_world_cells.len() {
         if t.known_world_cells[i] == c { return true }
     }
@@ -1179,11 +1184,14 @@ pub fn coarse_route(t: TiledInfo, from: [i32; 3], to: [i32; 3], blocked: [CellPa
         spent += 1u64
         if spent > MAX_COARSE_STEPS { return .None }
         for di in 0u64..6u64 {
-            let n: [i32; 3] = [
-                cur.cell[0u64] + dirs[di][0u64],
-                cur.cell[1u64] + dirs[di][1u64],
-                cur.cell[2u64] + dirs[di][2u64],
-            ]
+            let n = cur.cell
+            let good = true
+            for k in 0u64..3u64 {
+                let next = n[k].to_i64() + dirs[di][k].to_i64()
+                if next < -2147483648i64 || next > 2147483647i64 { good = false; break }
+                n[k] = next.to_i32()
+            }
+            if !good { continue }
             if !t.cell_exists(n) { continue }
             let cp = canonical_cell_pair(cur.cell, n)
             let is_bl = for bi in 0u64..blocked.len() {

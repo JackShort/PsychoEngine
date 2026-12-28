@@ -1227,3 +1227,185 @@ test "corrupted_ttf_and_css_fuzz_resilience" {
     }
     assert cyc_err
 }
+
+// ---------------------------------------------------------------------------
+// 11. Lazy View Live-State Sharing & JS Key Enumeration Order (ER-122 / fc47e8e6b)
+// ---------------------------------------------------------------------------
+
+priv struct LiveStateProg {
+    /// 0 = `u.game.state && u.game.state.h ? u.game.state.h.score : 'empty'` (parted read)
+    /// 1 = `JSON.stringify(u.game.state)` (reads all keys in JS enumeration order)
+    /// 2 = `JSON.stringify(structuredClone(u.game.state))` (whole-state read)
+    mode: u32
+}
+
+impl UiProgram for LiveStateProg {
+    fn handle(mut _p: LiveStateProg, _event: std.json.Value, mut _ctx: UiContext) fails { UiError } {}
+
+    fn view(mut p: LiveStateProg, mut ctx: UiContext) -> Vec<Piece> fails { UiError } {
+        let text: str = if p.mode == 0u32 {
+            match ctx.read_game_state_field("h") {
+                .Some(hv) => match j_get_str(hv, "score") {
+                    .Some(s) => s
+                    .None => "empty"
+                }
+                .None => "empty"
+            }
+        } else if p.mode == 1u32 {
+            let st = ctx.read_game_state_whole()
+            json_stringify_js_order(st)
+        } else {
+            let st = ctx.read_game_state_whole()
+            // `structuredClone` preserves exact value + JS key order
+            json_stringify_js_order(st.clone())
+        }
+        let line = Piece.element("text", j_set(j_empty_obj(), "id", j_str("line")), text, Vec.new<Piece>())
+        let scr = Piece.element("screen", j_set(j_empty_obj(), "id", j_str("s")), "", [move line])
+        [move scr]
+    }
+}
+
+priv fn parse_test_json(s: str) -> std.json.Value {
+    std.json.Value.parse(s) catch { _ => .Null }
+}
+
+priv fn tree_node_text(s: Surface, id: str) -> str {
+    match s.tree.find_index(id) {
+        .Some(i) => s.tree.nodes[i].text.clone()
+        .None => ""
+    }
+}
+
+test "live_state_matches_owned_state_on_rebind_reuse_and_inspection" {
+    let modes: [u32; 3] = [0u32, 1u32, 2u32]
+    let states: [str; 8] = [
+        "{\"h\":{\"score\":\"ten\"},\"body\":[4,5]}",
+        "{\"h\":{\"score\":\"ten\"},\"body\":[4,6]}",
+        "{\"h\":{\"score\":\"five\"},\"body\":[4,6]}",
+        "{\"body\":[4,6],\"h\":{\"score\":\"five\"}}",
+        "[1,2]",
+        "42",
+        "null",
+        "{\"h\":{\"score\":\"end\"}}",
+    ]
+    for mi in 0u64..3u64 {
+        let mode = modes[mi]
+        let live_pkg = make_test_package("")?
+        let owned_pkg = make_test_package("")?
+        let live = Surface.new(move live_pkg)
+        let owned = Surface.new(move owned_pkg)
+        let live_prog = LiveStateProg { mode }
+        let owned_prog = LiveStateProg { mode }
+
+        for i in 0u64..8u64 {
+            let st = parse_test_json(states[i])
+            let time = i.to_f32() * 40.0f32
+            let plat = j_obj_kv([("phase", j_str("playing"))])
+            let bound_lent = bind_world_model(plat, i.to_u32(), .Null, .Some(st.clone()), .Some(j_empty_obj()), .Some(.Null), .None, .None, true)
+            let bound_owned = bind_world_model(plat, i.to_u32(), .Null, .Some(st.clone()), .Some(j_empty_obj()), .Some(.Null), .None, .None, false)
+
+            live.step_program_live(mut live_prog, bound_lent, .Some(st.clone()), i + 1u64, Viewport.default(), time, .None)?
+            owned.step_program(mut owned_prog, bound_owned, Viewport.default(), time, .None)?
+
+            // Owned model parity via bound_model(), snapshot()["model"], and inspect()["bindings"]
+            assert json_same_order(live.bound_model(), bound_owned)
+            assert json_same_order(j_get(live.snapshot(), "model"), bound_owned)
+            assert json_same_order(j_get(live.inspect(0u64, 32u64, false), "bindings"), bound_owned)
+            assert tree_node_text(live, "line") == tree_node_text(owned, "line")
+
+            // Parted mode (mode 0) must skip re-running view on i == 1 when only unread `body` changed!
+            if mode == 0u32 && i == 1u64 {
+                assert live.view_evals == 1u64
+                assert owned.view_evals == 1u64
+            }
+
+            // Explicit owned rebind at i == 2 replaces lent state cleanly
+            if i == 2u64 {
+                let rebound_st = parse_test_json("{\"h\":{\"score\":\"rebound\"}}")
+                let rebound_model = j_set(bound_owned, "state", rebound_st)
+                live.step_program(mut live_prog, rebound_model, Viewport.default(), time + 10.0f32, .None)?
+                assert live.live_state is .None
+                assert json_same_order(live.bound_model(), rebound_model)
+                assert str_contains(tree_node_text(live, "line"), "rebound")
+            }
+        }
+    }
+}
+
+test "reads_state_like_preserves_js_key_order_including_nested_arrays_and_pointer_reuse" {
+    // 1. Key-order sensitivity on top-level objects and objects nested inside arrays (ER-122)
+    let a = parse_test_json("{\"h\":{\"score\":\"five\"},\"body\":[{\"x\":1,\"y\":2}]}")
+    let b = parse_test_json("{\"body\":[{\"x\":1,\"y\":2}],\"h\":{\"score\":\"five\"}}")
+    let c = parse_test_json("{\"h\":{\"score\":\"five\"},\"body\":[{\"y\":2,\"x\":1}]}")
+    assert !json_same_order(a, b)
+    assert !json_same_order(a, c)
+    assert json_same_order(a, parse_test_json("{\"h\":{\"score\":\"five\"},\"body\":[{\"x\":1,\"y\":2}]}"))
+
+    // 2. ECMA-262 array-index-first key order
+    let indexed = parse_test_json("{\"b\":1,\"10\":2,\"2\":3,\"a\":4,\"0\":5}")
+    let order = json_js_key_order(indexed)
+    assert order.len() == 5u64
+    assert order[0u64] == "0" && order[1u64] == "2" && order[2u64] == "10" && order[3u64] == "b" && order[4u64] == "a"
+    assert json_stringify_js_order(indexed) == "{\"0\":5,\"2\":3,\"10\":2,\"b\":1,\"a\":4}"
+
+    // 3. Key-order swap without rebind forces view re-eval even on parted state, while pointer motion skips view
+    let pkg = make_test_package("screen{width:400px;height:200px} text{width:200px;height:40px}")?
+    let surf = Surface.new(move pkg)
+    let prog = LiveStateProg { mode: 1u32 }
+    let plat = j_obj_kv([("phase", j_str("playing"))])
+    let s1 = parse_test_json("{\"h\":{\"score\":\"five\"},\"body\":[4,6]}")
+    let s2 = parse_test_json("{\"body\":[4,6],\"h\":{\"score\":\"five\"}}")
+    let b1 = bind_world_model(plat, 1u32, .Null, .Some(s1.clone()), .Some(j_empty_obj()), .Some(.Null), .None, .None, true)
+    let b2 = bind_world_model(plat, 1u32, .Null, .Some(s2.clone()), .Some(j_empty_obj()), .Some(.Null), .None, .None, true)
+
+    surf.step_program_live(mut prog, b1, .Some(s1.clone()), 10u64, Viewport.default(), 0.0f32, .None)?
+    assert surf.view_evals == 1u64
+    assert tree_node_text(surf, "line") == "{\"h\":{\"score\":\"five\"},\"body\":[4,6]}"
+
+    // Pointer motion with identical lent revision skips view re-evaluation completely!
+    let pm = std.json.object()
+    pm.push("type", j_str("pointermove"))
+    pm.push("x", j_f64(25.0))
+    pm.push("y", j_f64(20.0))
+    let _ = surf.event(pm.finish())?
+    surf.step_program_live(mut prog, b1, .Some(s1.clone()), 10u64, Viewport.default(), 16.0f32, .None)?
+    assert surf.view_evals == 1u64
+
+    // Swapped key order forces re-evaluation and updates rendered JSON text!
+    surf.step_program_live(mut prog, b2, .Some(s2.clone()), 11u64, Viewport.default(), 32.0f32, .None)?
+    assert surf.view_evals == 2u64
+    assert tree_node_text(surf, "line") == "{\"body\":[4,6],\"h\":{\"score\":\"five\"}}"
+}
+
+test "flex column automatic minimum height keeps text non-zero in tight viewport" {
+    let noop = NoopMeasurer {}
+    let lt = LayoutTree.new()
+    let b1 = lt.add_node(style_from_pairs([("padding", "12px")])?)
+    lt.set_intrinsic(b1, [80.0f32, 20.0f32], [80.0f32, 20.0f32])
+    let b2 = lt.add_node(style_from_pairs([("padding", "12px")])?)
+    lt.set_intrinsic(b2, [80.0f32, 20.0f32], [80.0f32, 20.0f32])
+    let txt = lt.add_node(style_from_pairs([])?)
+    lt.set_intrinsic(txt, [60.0f32, 18.0f32], [60.0f32, 18.0f32])
+    let explicit_zero = lt.add_node(style_from_pairs([("min-height", "0px")])?)
+    lt.set_intrinsic(explicit_zero, [60.0f32, 18.0f32], [60.0f32, 18.0f32])
+    let hidden_ov = lt.add_node(style_from_pairs([("overflow", "hidden")])?)
+    lt.set_intrinsic(hidden_ov, [60.0f32, 18.0f32], [60.0f32, 18.0f32])
+    let menu = add_box_with_kids(
+        mut lt,
+        style_from_pairs([
+            ("display", "flex"),
+            ("flex-direction", "column"),
+            ("width", "320px"),
+            ("height", "180px"),
+            ("padding", "60px"),
+            ("gap", "16px"),
+        ])?,
+        [b1, b2, txt, explicit_zero, hidden_ov],
+    )
+    lt.compute(menu, .Definite(320.0f32), .Definite(180.0f32), mut noop)
+    // CSS Flexbox §4.5: overflow:visible + min-height:auto preserves intrinsic text height (18px)
+    assert approx(lt.nodes[txt].layout.height, 18.0f32, 0.5f32)
+    // Explicit min-height: 0 and overflow: hidden can still shrink below content height
+    assert lt.nodes[explicit_zero].layout.height < 1.0f32
+    assert lt.nodes[hidden_ov].layout.height < 1.0f32
+}

@@ -1,0 +1,95 @@
+namespace pe_modeler
+
+priv fn lint_test_scene(scene:str) -> world.Project {
+    let files = world.ProjectTexts.new(r#"{"schema":1,"id":"yard","name":"Yard","scene":"main","seed":1,"tickLimit":400,"rules":"game","terrain":{"form":"flat"}}"#)
+    let _ = files.scenes.insert("main",scene.clone())
+    let _ = files.scripts.insert("game","")
+    let reading = world.read_project_playable(files)
+    move reading.project
+}
+
+test "scene_lint_measures_small_shapes_first_without_hiding_exclusions" {
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(),"r1")
+    let p = lint_test_scene(r#"{"schema":1,"scene":"main","entities":[
+        {"id":"ball","components":{"Transform":{"translation":[0,0.9,0]},"Visual":{"kind":"sphere","size":[0.2,0.2,0.2]}}},
+        {"id":"table","components":{"Transform":{"translation":[0,0.4,0]},"Visual":{"kind":"box","size":[2,0.8,1]}}}
+    ]}"#)
+    let .Ok(few) = try lint_gather(mut ctx,p,false,false,100) else { assert false; return }
+    assert few.things.len() == 1 && few.things[0].id == "table"
+    assert few.left.len() == 1 && few.left[0].0 == "ball"
+    assert few.left[0].1.contains("more than the 100")
+}
+
+test "scene_lint_compares_native_map_density_to_portable_export" {
+    let lab = ModelerLab.new()
+    let _ = lab.call_json("model.build", r#"{"id":"crate","source":"BRICK_WALL","views":[]}"#)
+    let .Some(files) = lab.revisions.get_cloned(lab.head) else { assert false; return }
+    let .Some(asset) = files.get_cloned("assets/crate.asset.json") else { assert false; return }
+    let .Ok(record) = try place_value(asset) else { assert false; return }
+    let digest = text_arg(record,"digest") ?? ""
+    let format = text_arg(record,"format") ?? "model"
+    let .Some(bytes) = lab.blobs.get_cloned("${digest}.${format}") else { assert false; return }
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(),lab.head.clone())
+    ctx.answer(.Record{path:"assets/crate.asset.json"},.Text{text:asset})
+    ctx.answer(.Stored{digest,format},.Bytes{bytes})
+    let p = lint_test_scene(r#"{"schema":1,"scene":"main","entities":[
+        {"id":"one","components":{"Visual":{"kind":"model","asset":"crate"}}},
+        {"id":"two","components":{"Transform":{"translation":[5,0,0],"scale":[2,2,2]},"Visual":{"kind":"model","asset":"crate"}}}
+    ]}"#)
+    let .Ok(few) = try lint_gather(mut ctx,p,false,false,kernel.lint.TRIANGLES) else { assert false; return }
+    assert few.things.len() == 2 && few.shapes.len() == 2
+    let .Some(fine) = few.things[0].skin else { assert false; return }
+    assert fine.bare == 0.0 && fine.pulled < 0.01
+    let maps = lab.call_json("model.export",r#"{"id":"crate","path":"dist/crate.glb"}"#)
+    let told = j_f64(j_obj(j_obj(maps,"contents"),"texels"),"middle")
+    let share = (fine.texels ?? 0.0) / told
+    assert std.f64.abs(share-1.0) < 0.02 || std.f64.abs(share*2.0-1.0) < 0.02 || std.f64.abs(share*4.0-1.0) < 0.02
+}
+
+test "scene_lint_scopes_the_active_level_with_shared_entities_and_children" {
+    let lab = ModelerLab.new()
+    lab.write_record("game.json",r#"{"schema":1,"id":"levels","name":"Levels","scene":"main","rules":"game","terrain":{"form":"flat"},"play":{
+        "levels":{"version":1,"initial":"yard","shared":["eye","lamp"],"scenes":{"yard":{},"room":{"roots":["desk"]}}}
+    }}"#)
+    lab.write_record("scenes/main.scene.json",r#"{"schema":1,"scene":"main","entities":[
+        {"id":"eye","components":{"Transform":{"translation":[5,1,4]},"Camera":{"target":[0,0,0],"fov":50}}},
+        {"id":"lamp","components":{"Transform":{"translation":[10,0.25,0]},"Visual":{"kind":"box","size":[0.5,0.5,0.5]}}},
+        {"id":"yard","components":{"Transform":{"translation":[0,0.4,0]},"Visual":{"kind":"box","size":[2,0.8,1]}}},
+        {"id":"desk","components":{"Transform":{"translation":[0,0.4,0]},"Visual":{"kind":"box","size":[2,0.8,1]}}},
+        {"id":"book","parent":"desk","components":{"Transform":{"translation":[0,0.45,0]},"Visual":{"kind":"box","size":[0.3,0.1,0.2]}}}
+    ]}"#)
+    let yard = lab.call_json("scene.lint","{}")
+    let room = lab.call_json("scene.lint",r#"{"level":"room"}"#)
+    assert j_u64(yard,"things") == 2 && j_u64(room,"things") == 3
+    assert lab.call_raw("scene.lint",r#"{"level":"missing"}"#) is .Err(_)
+}
+
+test "scene_lint_handles_neighboring_cells_and_their_level_ground" {
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(),"r1")
+    let game = r#"{"schema":1,"id":"harbor","name":"Harbor","scene":"main","seed":4,"tickLimit":600,"rules":"game","environment":{},"terrain":{"form":"flat"},
+        "play":{"levels":{"version":1,"initial":"dock","shared":["camera","hero"],"references":["door","hero"],
+        "scenes":{"dock":{},"hall":{"roots":["door"],"terrain":{"form":"flat","elevation":2}}},
+        "cells":{"size":32,"origins":{"dock":[2000000000,0,-1900000000],"hall":[2000000001,0,-1900000000]},
+        "collision":{"tags":["solid"],"margin":2}}}}}"#
+    let scene = r#"{"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
+        {"id":"hero","name":"Hero","components":{"Transform":{"translation":[0,4,0]},"Body":{"kind":"dynamic","shape":{"type":"sphere","radius":0.5}}}},
+        {"id":"door","name":"Door","tags":["solid"],"components":{"Transform":{"translation":[-14.25,2,-1.125]},"Visual":{"kind":"box","size":[1,2,2]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.5,1,1]}}}}
+    ]}"#
+    ctx.answer(.Record{path:"game.json"},.Text{text:game})
+    ctx.answer(.Record{path:"scenes/main.scene.json"},.Text{text:scene})
+    for level in ["dock","hall"] {
+        let .Ok(args) = try place_value("{\"level\":\"$level\"}") else { assert false; return }
+        let .Ok((p,all)) = try lint_project(mut ctx,args) else { assert false; return }
+        let .Ok(s) = try lint_gather(mut ctx,p,false,false,100,all,level) else { assert false; return }
+        let .Some(door) = s.physics.pose("door") else { assert false; return }
+        if level == "dock" {
+            assert s.things.is_empty() && s.physics.cell_owner("door") == .Some("hall")
+            assert door.translation == [17.75f32,4.0f32,-1.125f32]
+        } else {
+            assert s.things.len() == 1 && s.things[0].id == "door"
+            assert s.things[0].placed.place.translation == DVec3.new(-14.25,4.0,-1.125)
+            assert door.translation == [-14.25f32,4.0f32,-1.125f32]
+        }
+    }
+}

@@ -1,0 +1,271 @@
+/// Slice a mesh by authored planes. An edge is clipped in canonical
+/// endpoint order so the two triangles meeting at it agree bit for bit.
+namespace pe_destruction
+
+@derive(Copy)
+struct WInside {
+    paint: Option<[f32; 4]>
+    uv: Option<[f32; 2]>
+    flat: bool
+}
+
+@derive(Copy, Eq, Hash)
+struct WBits { xyz: [u32; 3] }
+
+fn wr_bits(p: pe_math.Vec3) -> WBits {
+    WBits { xyz: p.add(pe_math.Vec3.zero()).to_bits() }
+}
+
+fn WBits.point(b: WBits) -> pe_math.Vec3 { pe_math.Vec3.from_bits(b.xyz) }
+
+fn wr_bit_order(x: WBits, y: WBits) -> Ordering {
+    for k in 0u64..3u64 {
+        if x.xyz[k] != y.xyz[k] { return x.xyz[k].cmp(y.xyz[k]) }
+    }
+    .Equal
+}
+
+@derive(Copy)
+struct WBoundary {
+    group: u64
+    a: WBits
+    b: WBits
+    count: i64
+}
+
+fn wr_boundary_order(x: WBoundary, y: WBoundary) -> Ordering {
+    if x.group != y.group { return x.group.cmp(y.group) }
+    if x.a != y.a { return wr_bit_order(x.a,y.a) }
+    wr_bit_order(x.b,y.b)
+}
+
+fn wr_group(solid: u32, cell: u32) -> u64 { (solid.to_u64() << 32u64) | cell.to_u64() }
+
+fn wr_clip_fan(mut out: Vec<WTriangle>, ring: [WCorner], src: WTriangle, cell: u32) {
+    if ring.len() < 3u64 { return }
+    for j in 1u64..(ring.len()-1u64) {
+        let c = [ring[0],ring[j],ring[j+1u64]]
+        let cross = c[1].p.sub(c[0].p).cross(c[2].p.sub(c[0].p))
+        if cross.length_squared() > 1.0e-14f32 {
+            out.push(WTriangle { corners: c, solid: src.solid, piece: src.piece, cell })
+        }
+    }
+}
+
+fn wr_clip_triangle(t: WTriangle, plane: WCutPlane, bit: u32,
+    mut out: Vec<WTriangle>, mut touched: Map<u64,bool>) {
+    let eps = 0.0001f32
+    let d = [0.0f32; 3]
+    let neg = 0u64
+    let pos = 0u64
+    for i in 0u64..3u64 {
+        d[i] = t.corners[i].p.sub(plane.point).dot(plane.normal)
+        if d[i] < -eps { neg += 1u64 }
+        if d[i] > eps { pos += 1u64 }
+    }
+    if pos == 0u64 {
+        if neg <= 1u64 { touched.insert(wr_group(t.solid,t.cell),true) }
+        out.push(t)
+        return
+    }
+    if neg == 0u64 {
+        out.push(WTriangle { corners: t.corners, solid: t.solid, piece: t.piece, cell: t.cell | bit })
+        return
+    }
+    touched.insert(wr_group(t.solid,t.cell),true)
+    let back = [t.corners[0]; 4]
+    let front = [t.corners[0]; 4]
+    let nb = 0u64
+    let nf = 0u64
+    for i in 0u64..3u64 {
+        let j = (i+1u64)%3u64
+        let a = t.corners[i]
+        let b = t.corners[j]
+        let da = d[i]
+        let db = d[j]
+        if da <= eps { back[nb] = a; nb += 1u64 }
+        if da >= -eps { front[nf] = a; nf += 1u64 }
+        if (da < -eps && db > eps) || (da > eps && db < -eps) {
+            let mid = if wr_bit_order(wr_bits(a.p),wr_bits(b.p)) is .Greater {
+                b.mix(a,std.f32.clamp(db / (db - da),0.0f32,1.0f32))
+            } else {
+                a.mix(b,std.f32.clamp(da / (da - db),0.0f32,1.0f32))
+            }
+            back[nb] = mid
+            nb += 1u64
+            front[nf] = mid
+            nf += 1u64
+        }
+    }
+    wr_clip_fan(mut out,back[0u64..nb],t,t.cell)
+    wr_clip_fan(mut out,front[0u64..nf],t,t.cell | bit)
+}
+
+fn wr_plane_edges(triangles: [WTriangle], solids: [WSolid], touched: Map<u64,bool>, plane: WCutPlane) -> Vec<WBoundary> {
+    let edges = Vec.new<WBoundary>()
+    for t in triangles {
+        let group = wr_group(t.solid,t.cell)
+        if !touched.contains(group) || !solids[t.solid.to_u64()].closed { continue }
+        for k in 0u64..3u64 {
+            let a = t.corners[k].p
+            let b = t.corners[(k+1u64)%3u64].p
+            if std.f32.abs(a.sub(plane.point).dot(plane.normal)) > 0.0004f32
+                || std.f32.abs(b.sub(plane.point).dot(plane.normal)) > 0.0004f32 { continue }
+            let x = wr_bits(a)
+            let y = wr_bits(b)
+            if x == y { continue }
+            if wr_bit_order(x,y) is .Less {
+                edges.push(WBoundary { group, a: x, b: y, count: 1i64 })
+            } else {
+                edges.push(WBoundary { group, a: y, b: x, count: -1i64 })
+            }
+        }
+    }
+    edges.sort_by(wr_boundary_order)
+    // Shared edges cancel. Reverse unmatched edges to cap the back face.
+    let open_edges = Vec.new<WBoundary>()
+    let i = 0u64
+    while i < edges.len() {
+        let e = edges[i]
+        i += 1u64
+        while i < edges.len() && edges[i].group == e.group && edges[i].a == e.a && edges[i].b == e.b {
+            e.count += edges[i].count
+            i += 1u64
+        }
+        if e.count > 0i64 {
+            open_edges.push(WBoundary { group: e.group, a: e.b, b: e.a, count: e.count })
+        } else if e.count < 0i64 {
+            open_edges.push(WBoundary { group: e.group, a: e.a, b: e.b, count: -e.count })
+        }
+    }
+    open_edges.sort_by(wr_boundary_order)
+    open_edges
+}
+
+@derive(Copy)
+struct WSection {
+    plane: WCutPlane
+    u: pe_math.Vec3
+    v: pe_math.Vec3
+    inside: WInside
+    bit: u32
+}
+
+fn WSection.corner(s: WSection, body: WSolid, p: pe_math.Vec3, sign: f32) -> WCorner {
+    let uv = s.inside.uv ?? (if s.inside.flat { [p.dot(s.u),p.dot(s.v)] } else { body.uv })
+    WCorner { p, n: s.plane.normal.scale(sign), paint: s.inside.paint ?? body.paint, uv, tangent: s.u.extend(sign) }
+}
+
+fn WSection.fill(s: WSection, body: WSolid, group: u64, ring: [WBits], mut out: Vec<WTriangle>) {
+    if ring.len() < 3u64 { return }
+    let xy = Vec.with_capacity<f32>(ring.len()*2u64)
+    for b in ring {
+        let d = b.point().sub(s.plane.point)
+        xy.push(d.dot(s.u))
+        xy.push(d.dot(s.v))
+    }
+    let indices = pe_math.triangulate_2d_f32(xy.view_of(),[]) catch { pe_math.TriangulationError { .. } => return }
+    let cell = (group & 4294967295u64).to_u32()
+    let solid = (group >> 32u64).to_u32()
+    for i in 0u64..(indices.len()/3u64) {
+        let a = ring[indices[3u64*i]].point()
+        let q = ring[indices[3u64*i+1u64]].point()
+        let r = ring[indices[3u64*i+2u64]].point()
+        let n = q.sub(a).cross(r.sub(a))
+        if n.length_squared() <= 1.0e-14f32 { continue }
+        let flip = n.dot(s.plane.normal) < 0.0f32
+        let b = if flip { r } else { q }
+        let c = if flip { q } else { r }
+        out.push(WTriangle {
+            corners: [s.corner(body,a,1.0f32),s.corner(body,b,1.0f32),s.corner(body,c,1.0f32)],
+            solid, piece: body.piece, cell
+        })
+        out.push(WTriangle {
+            corners: [s.corner(body,a,-1.0f32),s.corner(body,c,-1.0f32),s.corner(body,b,-1.0f32)],
+            solid, piece: body.piece, cell: cell | s.bit
+        })
+    }
+}
+
+/// Within a cell follow outgoing edges in descending bit order. When
+/// a walk revisits a vertex, detach just that closed ring and continue.
+fn wr_boundary_rings(edges: [WBoundary]) -> Vec<Vec<WBits>> {
+    let rings = Vec.new<Vec<WBits>>()
+    let slots = Map.new<WBits,u64>()
+    let rows = Vec.new<Vec<WBits>>()
+    let keys = Vec.new<WBits>()
+    for e in edges {
+        if keys.len() == 0u64 || keys[keys.len()-1u64] != e.a {
+            slots.insert(e.a,keys.len())
+            keys.push(e.a)
+            rows.push([])
+        }
+        for _ in 0i64..e.count { rows[rows.len()-1u64].push(e.b) }
+    }
+    for i in 0u64..keys.len() {
+        while rows[i].len() > 0u64 {
+            let path = Vec.new<WBits>()
+            path.push(keys[i])
+            while path.len() > 0u64 {
+                let at = path[path.len()-1u64]
+                let .Some(slot) = slots.get_cloned(at) else { break }
+                if rows[slot].len() == 0u64 { break }
+                let to = rows[slot].pop() catch { std.NotFound => break }
+                for k in 0u64..path.len() {
+                    if path[k] == to {
+                        if path.len()-k > 2u64 {
+                            let ring = Vec.with_capacity<WBits>(path.len()-k)
+                            for j in k..path.len() { ring.push(path[j]) }
+                            rings.push(move ring)
+                        }
+                        path.truncate(k)
+                        break
+                    }
+                }
+                path.push(to)
+            }
+        }
+    }
+    rings
+}
+
+fn WSection.close(s: WSection, body: WSolid, edges: [WBoundary], mut out: Vec<WTriangle>) {
+    let rings = wr_boundary_rings(edges)
+    for ring in rings { s.fill(body,edges[0].group,ring.view_of(),mut out) }
+}
+
+fn wr_slice_planar(source: [WTriangle], solids: [WSolid], whole: [Option<u32>],
+    planes: [WCutPlane], inside: WInside) -> (Vec<WTriangle>,u64) {
+    let tris = Vec.with_capacity<WTriangle>(source.len())
+    for t in source {
+        tris.push(WTriangle { corners: t.corners, solid: t.solid, piece: t.piece, cell: whole[t.solid.to_u64()] ?? 0u32 })
+    }
+    let faces = 0u64
+    for i in 0u64..planes.len() {
+        let n = wr_normalize(planes[i].normal,pe_math.Vec3.unit_y())
+        let u = wr_ortho(n)
+        let s = WSection {
+            plane: WCutPlane { point: planes[i].point, normal: n }, u, v: n.cross(u),
+            bit: 1u32 << i.to_u32(), inside
+        }
+        let next = Vec.with_capacity<WTriangle>(tris.len())
+        let touched = Map.new<u64,bool>()
+        for t in tris {
+            if whole[t.solid.to_u64()] is .Some(_) { next.push(t) }
+            else { wr_clip_triangle(t,s.plane,s.bit,mut next,mut touched) }
+        }
+        let count = next.len()
+        let edges = wr_plane_edges(next.view_of(),solids,touched,s.plane)
+        let first = 0u64
+        while first < edges.len() {
+            let group = edges[first].group
+            let end = first + 1u64
+            while end < edges.len() && edges[end].group == group { end += 1u64 }
+            s.close(solids[group >> 32u64],edges.view_of()[first..end],mut next)
+            first = end
+        }
+        faces += next.len()-count
+        tris = move next
+    }
+    (move tris,faces)
+}

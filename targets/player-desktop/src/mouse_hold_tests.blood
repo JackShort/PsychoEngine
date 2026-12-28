@@ -27,3 +27,43 @@ test "a mouse that cannot be held is asked for once each time" {
     let _ = h.follow(false)
     assert h.error.is_empty() && h.follow(true) == .Some(pe.ffi.sdl3.CURSOR_CAPTURED) && h.locked
 }
+
+test "viewport drag tracks virtual position until its own release" {
+    let c = MouseHold.new(.Visible)
+    let _ = c.follow(true)
+    // Quick tap released before command arrives must not start a grab
+    c.observe("pointerdown", 2i64, 7i64, 34.0, 18.0)
+    c.observe("pointerup", 2i64, 7i64, 34.0, 18.0)
+    assert c.drag(2i64) is .None && !c.locked
+
+    // Switch to hidden, press right button, move before capture, reject wrong button
+    assert c.set_mode(.Hidden) == .Some(pe.ffi.sdl3.CURSOR_HIDDEN)
+    c.observe("pointerdown", 2i64, 7i64, 34.0, 18.0)
+    c.observe("pointermove", -1i64, 7i64, 40.0, 29.0)
+    assert c.drag(1i64) is .None && !c.locked
+
+    // Right-button drag acquires temporary capture and tracks unbounded virtual coordinates
+    assert c.drag(2i64) == .Some(pe.ffi.sdl3.CURSOR_CAPTURED) && c.locked
+    let .Some(moved) = c.drag_by(-700.0, 35.0) else { assert false; return }
+    assert moved.x == -660.0 && moved.y == 64.0
+    let (wrong_end, _) = c.end_drag(1i64)
+    assert wrong_end is .None && c.locked
+    let (end_opt, end_sdl) = c.end_drag(2i64)
+    let .Some(end) = end_opt else { assert false; return }
+    assert end.x == -660.0 && end.y == 64.0 && end.id == 7i64
+    assert end_sdl == .Some(pe.ffi.sdl3.CURSOR_HIDDEN)
+    assert c.actual_name() == "hidden" && !c.locked
+
+    // Focus loss / pause ends temporary capture and restores prior policy without re-locking
+    c.observe("pointerdown", 2i64, 7i64, 34.0, 18.0)
+    assert c.drag(2i64) == .Some(pe.ffi.sdl3.CURSOR_CAPTURED) && c.locked
+    let _ = c.follow(false)
+    let _ = c.follow(true)
+    assert !c.locked && c.actual_name() == "hidden"
+
+    // Ordinary persistent capture is unaffected by drag_by / end_drag
+    assert c.set_mode(.Captured) == .Some(pe.ffi.sdl3.CURSOR_CAPTURED) && c.locked
+    assert c.drag_by(2.0, 1.0) is .None
+    let (no_end, _) = c.end_drag(2i64)
+    assert no_end is .None && c.locked
+}

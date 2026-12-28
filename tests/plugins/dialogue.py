@@ -108,8 +108,7 @@ def test(binary,folder,browser):
     back=len(log)+2
     log.append(dict(tick=back,event=None,reason=None))
     act("choose",choice="buy")
-    game="\n".join(["const items="+json.dumps(items),"const tasks="+json.dumps(tasks),"const book="+json.dumps(book),
-                    (root/"kits/dialogue/example.psy").read_text()])
+    game=(root/"kits/dialogue/example.venom").read_text()
     shapes=dict(inventory=bag("schema",items),quest=quest("schema",tasks),dialogue=lib("schema",book))
     schema=dict(type="object",required=["inventory","quests","talk","saves","locale","last"],properties=dict(
         inventory=shapes["inventory"],quests=shapes["quest"],talk=shapes["dialogue"],saves=saves("schema",shapes),

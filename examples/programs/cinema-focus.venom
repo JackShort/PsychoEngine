@@ -1,44 +1,52 @@
-// Pure-Venom authoring script converted from `examples/programs/cinema-focus.psy` (`caps: []`, `@deterministic`).
-// Choose a common focus for a group without moving the camera or actors.
-// Supply a build, subjects, eye and target. This program writes no project files.
-
-@derive(Copy, Eq, Show)
-pub struct SceneRig {
-    pub eye: Vec3
-    pub target: Vec3
-    pub fov: f32
-    pub sun: Vec3
-}
+// Pure-Venom group depth-of-field solver (`examples/programs/cinema-focus.venom`, `caps: []`, `@deterministic`).
+// Computes hyperfocal / group focus & minimum f-number adjustments from depthOfField span suggestions
+// without moving camera or actors, and emits `sequence.sample` + `film.estimate` calls.
 
 @deterministic
-pub fn default_rig() -> SceneRig {
-    SceneRig {
-        eye: Vec3.new(0.0f32, 4.0f32, 10.0f32)
-        target: Vec3.new(0.0f32, 1.0f32, 0.0f32)
-        fov: 50.0f32
-        sun: Vec3.new(-0.5f32, 0.8f32, 0.4f32)
-    }
-}
-
-priv fn push_payload(mut out: std.bytes.Bytes) {
-    out.push_str("{\"script\":\"examples/programs/cinema-focus.venom\",\"name\":\"cinema-focus\",\"opCount\":1,\"entityCount\":0,\"routes\":[],\"calls\":[{\"op\":\"sequence.sample\",\"args\":{\"build\":\"build_0\",\"revision\":\"rev_0\",\"sequence\":{\"version\":1,\"aspect")
-    out.push_str("\":[640,400],\"fps\":[24,1],\"shots\":[{\"id\":\"check\",\"range\":[0,1],\"startTick\":0,\"tracks\":{\"focalMm\":35,\"nearMeters\":0.07,\"farMeters\":490,\"focusMeters\":3,\"aperture\":2}}]},\"focusTolerancePx\":1,\"width\":640,\"height\":400,\"frame\":")
-    out.push_str("0}}]}")
+pub fn adjust_lens(cur_aperture: f64, suggested_focus: f64, min_f_number: f64) -> (f64, f64) {
+    let ap = if cur_aperture > min_f_number { cur_aperture } else { min_f_number }
+    (suggested_focus, ap)
 }
 
 @deterministic
 pub fn run(state: str, input: str) -> Result<str, str> {
     let _ = state
-    let cur = std.json.Cursor.new(input)
-    let seed = cur.u64_or("seed", 0u64) catch { _ => 0u64 }
-    let rig = default_rig()
-    let look = rig.target - rig.eye
-    let look_dist = look.length()
-    let sun_len = rig.sun.length()
-    let sun_dir = if sun_len > 0.0001f32 { rig.sun * (1.0f32 / sun_len) } else { Vec3.UP }
-    let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("{\"seed\":${seed},\"hasCamera\":false,\"camera\":{\"eye\":[${rig.eye.x},${rig.eye.y},${rig.eye.z}],\"target\":[${rig.target.x},${rig.target.y},${rig.target.z}],\"fov\":${rig.fov},\"distance\":${look_dist}},\"sunDir\":[${sun_dir.x},${sun_dir.y},${sun_dir.z}],\"plan\":")
-    push_payload(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+    let req = std.json.Value.parse(input) catch { _ => return .Err("invalid input JSON") }
+    let build = match req.get_view("build") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let rev = match req.get_view("revision") { .Some(v) => v.as_str() ?? "rev_0", .None => "rev_0" }
+    let res: Vec<u64> = match req.get_view("resolution") {
+        .Some(v) => (try std.json.decode<Vec<u64>>(std.json.encode(v.to_owned()))).ok() ?? [640u64, 400u64]
+        .None => [640u64, 400u64]
+    }
+    let width = if res.len() >= 1u64 { res[0u64] } else { 640u64 }
+    let height = if res.len() >= 2u64 { res[1u64] } else { 400u64 }
+    let limit_px = match req.get_view("limitPx") { .Some(v) => v.as_f64() ?? 1.0, .None => 1.0 }
+    let focal_mm = match req.get_view("focalMm") { .Some(v) => v.as_f64() ?? 35.0, .None => 35.0 }
+    let near_m = match req.get_view("nearMeters") { .Some(v) => v.as_f64() ?? 0.07, .None => 0.07 }
+    let far_m = match req.get_view("farMeters") { .Some(v) => v.as_f64() ?? 490.0, .None => 490.0 }
+    let focus_m = match req.get_view("focusMeters") { .Some(v) => v.as_f64() ?? 3.0, .None => 3.0 }
+    let aperture = match req.get_view("aperture") { .Some(v) => v.as_f64() ?? 2.0, .None => 2.0 }
+    let tick = match req.get_view("tick") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    let spatial = match req.get_view("samples") { .Some(v) => v.as_u64() ?? 8u64, .None => 8u64 }
+    let cover_bounds = match req.get_view("coverBounds") { .Some(v) => v.as_bool() ?? false, .None => false }
+    let eye_json = match req.get_view("eye") { .Some(v) => std.json.encode(v.to_owned()), .None => "[0,1.6,4]" }
+    let tgt_json = match req.get_view("target") { .Some(v) => std.json.encode(v.to_owned()), .None => "[0,1.4,0]" }
+    let subj_json = match req.get_view("subjects") { .Some(v) => std.json.encode(v.to_owned()), .None => "[]" }
+
+    // If caller provides a depthOfField suggestion from the initial sample, compute the adjusted lens directly.
+    if req.get_view("suggestion") is .Some(sug) {
+        let excluded = match req.get_view("excluded") { .Some(v) => v.as_bool() ?? false, .None => false }
+        let feasible = match sug.get_view("feasible") { .Some(v) => v.as_bool() ?? false, .None => false }
+        if excluded || !feasible {
+            return .Ok("{\"ready\":false,\"coverBounds\":${cover_bounds}}")
+        }
+        let sf = match sug.get_view("focusMeters") { .Some(v) => v.as_f64() ?? focus_m, .None => focus_m }
+        let mf = match sug.get_view("minimumFNumber") { .Some(v) => v.as_f64() ?? aperture, .None => aperture }
+        let (new_focus, new_ap) = adjust_lens(aperture, sf, mf)
+        return .Ok("{\"ready\":true,\"tracks\":{\"eye\":${eye_json},\"target\":${tgt_json},\"focalMm\":${focal_mm},\"nearMeters\":${near_m},\"farMeters\":${far_m},\"focusMeters\":${new_focus},\"aperture\":${new_ap}}}")
+    }
+
+    let seq = "{\"version\":1,\"aspect\":[${width},${height}],\"fps\":[24,1],\"shots\":[{\"id\":\"check\",\"range\":[0,1],\"startTick\":${tick},\"tracks\":{\"eye\":${eye_json},\"target\":${tgt_json},\"focalMm\":${focal_mm},\"nearMeters\":${near_m},\"farMeters\":${far_m},\"focusMeters\":${focus_m},\"aperture\":${aperture}}}]}"
+    let common = "\"build\":${std.json.encode(build)},\"revision\":${std.json.encode(rev)},\"sequence\":${seq},\"subjects\":${subj_json},\"focusTolerancePx\":${limit_px}"
+    .Ok("{\"script\":\"examples/programs/cinema-focus.venom\",\"coverBounds\":${cover_bounds},\"calls\":[{\"op\":\"sequence.sample\",\"args\":{${common},\"width\":${width},\"height\":${height},\"frame\":0}},{\"op\":\"film.estimate\",\"args\":{${common},\"resolution\":[${width},${height}],\"temporal\":1,\"spatial\":${spatial}}}]}")
 }

@@ -132,9 +132,8 @@ pub fn Wheel.default() -> Wheel {
 }
 
 @deterministic
-priv fn sample_suspension(
-    physics: VehiclePhysicsWorld,
-    stage: StageView,
+priv fn sample_suspension_with(
+    query_fn: |PhysicsQuery| -> Vec<PhysicsHit>,
     b: BodySnapshot,
     vehicle_mask: u32,
     sweep: bool,
@@ -172,7 +171,7 @@ priv fn sample_suspension(
             filter: move filter
         }
     }
-    let hits = physics.query(stage, query)
+    let hits = query_fn(query)
     for i in 0u64..hits.len() {
         let h = hits[i]
         let normal = pe_math.Vec3.from_array(h.normal)
@@ -192,17 +191,14 @@ priv fn sample_suspension(
     .None
 }
 
-/// Probe all wheel slots, build contact roads, apply anti-roll load transfer,
-/// evaluate surface wetness & wading water drag, and compute tire friction limits.
-/// Returns `(wheels, roads, water_drag_forces)`.
+/// Backend-agnostic wheel probe used by both `world.WorldPlugin` and standalone `VehiclePhysicsWorld`.
 @deterministic
-pub fn contact_probe(
-    physics: VehiclePhysicsWorld,
-    stage: StageView,
-    atmo: UniformAtmoField,
-    water: UniformWaterField,
+pub fn contact_probe_with(
+    query_fn: |PhysicsQuery| -> Vec<PhysicsHit>,
+    road_fn: |PhysicsHit, [f32; 2]| -> Road,
+    air_fn: |pe_math.Vec3| -> (pe_math.Vec3, f32),
+    water_fn: |pe_math.Vec3| -> Option<(pe_plugin.WaterSurfaceSample, u32)>,
     cfg: VehiclesConfig,
-    road_components: pe_codec.SortedMap<RoadComponent>,
     b: BodySnapshot,
     car: Motion,
     entry: VehicleEntry,
@@ -285,8 +281,8 @@ pub fn contact_probe(
         }
         hub_centers[i] = mount_world.sub(up.scale(rest))
 
-        let .Some((hit, length, incidence)) = sample_suspension(
-            physics, stage, b, entry.vehicle.mask, entry.vehicle.sweep,
+        let .Some((hit, length, incidence)) = sample_suspension_with(
+            query_fn, b, entry.vehicle.mask, entry.vehicle.sweep,
             origin, up, probe_radius, rest,
         ) else {
             all[i] = w
@@ -314,7 +310,7 @@ pub fn contact_probe(
                 }
             }
             if idx == roads.len() {
-                roads.push(Road.from_hit(hit, physics, road_components, cfg, entry.vehicle.terrain))
+                roads.push(road_fn(hit, entry.vehicle.terrain))
             }
         }
 
@@ -364,7 +360,7 @@ pub fn contact_probe(
         out.wet[i] = if explicit_fresh {
             ground.wet[i]
         } else if ground.present && out.support[i] != 0u32 {
-            let (_aw, awet) = sample_atmosphere(frame.tick, stage, atmo, cfg, pe_math.Vec3.from_array(out.points[i]))
+            let (_aw, awet) = air_fn(pe_math.Vec3.from_array(out.points[i]))
             awet
         } else {
             body_wet
@@ -375,7 +371,7 @@ pub fn contact_probe(
         {
             let hub = hub_centers[i]
             let r = entry.vehicle.mounts[i][3u64]
-            if sample_water(frame.tick, stage, water, hub) is .Some((ws, _prov)) {
+            if water_fn(hub) is .Some((ws, _prov)) {
                 let bottom_y = hub.y - r
                 if ws.height > bottom_y {
                     let sub = f32_clamp((ws.height - bottom_y) / f32_max(2.0f32 * r, 0.01f32), 0.0f32, 1.0f32)
@@ -465,4 +461,33 @@ pub fn contact_probe(
     }
 
     (move all, move roads, move water_drags)
+}
+
+/// Probe all wheel slots, build contact roads, apply anti-roll load transfer,
+/// evaluate surface wetness & wading water drag, and compute tire friction limits.
+/// Returns `(wheels, roads, water_drag_forces)`.
+@deterministic
+pub fn contact_probe(
+    physics: VehiclePhysicsWorld,
+    stage: StageView,
+    atmo: UniformAtmoField,
+    water: UniformWaterField,
+    cfg: VehiclesConfig,
+    road_components: pe_codec.SortedMap<RoadComponent>,
+    b: BodySnapshot,
+    car: Motion,
+    entry: VehicleEntry,
+    ground: GroundView,
+    roles: [[f32; 4]],
+    frame: StepFrame,
+    mut out: StepReport,
+    body_wet: f32,
+) -> (Vec<Wheel>, Vec<Road>, Vec<(pe_math.Vec3, pe_math.Vec3)>) {
+    contact_probe_with(
+        |q: PhysicsQuery| -> Vec<PhysicsHit> { physics.query(stage, q) },
+        |hit: PhysicsHit, def_t: [f32; 2]| -> Road { Road.from_hit(hit, physics, road_components, cfg, def_t) },
+        |pt: pe_math.Vec3| -> (pe_math.Vec3, f32) { sample_atmosphere(frame.tick, stage, atmo, cfg, pt) },
+        |pt: pe_math.Vec3| -> Option<(pe_plugin.WaterSurfaceSample, u32)> { sample_water(frame.tick, stage, water, pt) },
+        cfg, b, car, entry, ground, roles, frame, mut out, body_wet,
+    )
 }

@@ -1,0 +1,76 @@
+/// A row contains the high model, the candidate and a distance map, in the
+/// same camera. A native pair also reports differences over their union.
+namespace pe_modeler
+
+priv fn compare_labelled(image:art.RgbaImage,cam:PreviewCamera)->Picture {
+    let tile=Picture{width:image.width,height:image.height,rgba:image.rgba.clone()}
+    draw_ruler(mut tile,cam.scale_at(cam.depth),true,true)
+    stamp_label(mut tile,cam.label)
+    tile
+}
+
+priv fn compare_pictures(mut ctx:pe_plugin.AuthorCtx,args:std.json.Value,h_name:str,high:MeshSet,l_name:str,low:MeshSet,
+                         report:CompareMetrics,mut out:Fields,baking:bool=false) fails {pe_plugin.PluginError} {
+    let style=picture_style(args)?
+    if args.get_view("views") is .Some(.List{items}) && items.len()==0 {return}
+    let mh=preview_model_of_set(high)
+    let ml=preview_model_of_set(low)
+    let shots=if baking {parse_preview_shots(mh,args,["hero","front"])?} else {parse_preview_shots(mh,args,["hero","front","right"])?}
+    let a=compare_ground(high)
+    let b=compare_ground(low)
+    let size=a.bounds.size().length()
+    let worst=if report.visible_max>0.0 {report.visible_at} else {report.worst_at}
+    let where=DVec3.new(worst[0],worst[1],worst[2])
+    let far=if report.visible_max>0.0 {report.visible_max} else {report.max_err}
+    let mark:Option<DVec3>=if far>size*1.0e-5 {.Some(where)} else {.None}
+    if !baking && args.get_view("views") is .None && mark is .Some(_) {
+        if report.added {shots.push(compare_worst_shot(b,low,where,far))}
+        else {shots.push(compare_worst_shot(a,high,where,far))}
+    }
+    if shots.is_empty() {return}
+    if shots.len()>8 {fail pe_plugin.refused("too_many_views","The comparison limit is eight views, each with three pictures.","{}")}
+    let top=compare_heat_top(report,args)?
+    let edge=if shots.len()<=1 {480u32} else if shots.len()<=4 {400u32} else {320u32}
+    let tile=[edge;2]
+    let stored=h_name!="inline" && l_name!="inline" && !h_name.contains(" + ")
+    if style.look!="quick" {
+        for shot in shots {
+            if !shot.pose.is_empty() || !shot.bones.is_empty() || shot.clip is .Some(_) || !shot.focus_named.is_empty() {
+                fail pe_plugin.refused("quick_only","The native player compares models whole and at rest.","{\"fix\":\"Use the quick preview for poses and named parts.\"}")
+            }
+        }
+    }
+    let player=compare_player(mut ctx,high,low,mh,shots,tile,style,stored,mut out)?
+    let h_maps=bake_tiles(high)?
+    let l_maps=bake_tiles(low)?
+    let pictures=Vec.with_capacity<Picture>(shots.len()*3)
+    let differences=Vec.new<str>()
+    for i in 0..shots.len() {
+        let shot=shots[i]
+        let cam=frame_shot(mh,shot,tile,player is .Some(_))
+        let x=compare_stage(high,cam,shot,tile,h_maps,h_name)
+        let y=compare_stage(low,cam,shot,tile,l_maps,l_name)
+        let (map,visible)=compare_heat(a,b,x,y,top,mark)
+        if player is .Some(sheet) {
+            let one=compare_tile(sheet,tile,i,0)
+            let two=compare_tile(sheet,tile,i,1)
+            differences.push(compare_difference(shot.label,one,two,visible)?)
+            pictures.push(compare_labelled(one,x.camera))
+            pictures.push(compare_labelled(two,y.camera))
+        } else {
+            pictures.push(studio_beauty(mh,x,shot.wireframe,[]))
+            pictures.push(studio_beauty(ml,y,shot.wireframe,[]))
+        }
+        pictures.push(move map)
+    }
+    if !differences.is_empty() {out.raw("differences",glb_list(differences))}
+    let heat=Fields.new()
+    heat.put("from",0u64);heat.put("to",top);heat.put("unit","m")
+    if mark is .Some(_) {heat.put("marks","1 is the worst place")} else {heat.raw("marks","null")}
+    out.raw("heat",heat.text())
+    let sheet=picture_grid(pictures,3)
+    let (_,path,thumb)=keep_preview_picture(mut ctx,sheet,"compare")
+    let paths:Vec<str>=[path]
+    out.put("previews",paths)
+    out.raw("thumbnails","[$thumb]")
+}

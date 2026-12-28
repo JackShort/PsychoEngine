@@ -996,8 +996,50 @@ test "render_plugin_lifecycle_dormancy_passes_and_growth" {
 }
 
 // ============================================================================
-// 12. `AuthorPlugin`: All 11 Commands, All 3 Schemas & `Grant` Checks
+// 12. `AuthorPlugin`: All 11 Commands, All 3 Schemas, Real `AuthorCtx` & `Grant` Checks
 // ============================================================================
+
+priv fn run_veg_author_with_records(
+    ap: VegetationAuthorPlugin,
+    cmds: pe_plugin.CommandRegistry,
+    grants: pe_plugin.GrantSet,
+    rev: str,
+    cmd: str,
+    args_json: str,
+    mut files: pe_codec.SortedMap<str>,
+) -> Result<str, pe_plugin.PluginError> {
+    let ctx = pe_plugin.AuthorCtx.new(grants, rev)
+    for _ in 0u64..32u64 {
+        let done = try pe_plugin.dispatch_author_command<VegetationAuthorPlugin>(ap, cmds, mut ctx, cmd, args_json)
+        match move done {
+            .Ok(result_json) => {
+                for ci in 0u64..ctx.changed.len() {
+                    let ch = ctx.changed[ci]
+                    match ch.text {
+                        .Some(txt) => { let _ = files.insert(ch.path.clone(), txt.clone()) }
+                        .None => { let _ = files.remove(ch.path) }
+                    }
+                }
+                return .Ok(result_json.clone())
+            }
+            .Err(.Waiting) => {
+                let .Some(ask) = ctx.take_open() else {
+                    return .Err(pe_plugin.PluginError.ValidationFailed { reason: "waited with no open ask" })
+                }
+                let answer = match ask {
+                    .Record { path } => match files.get_cloned(path) {
+                        .Some(text) => pe_plugin.Answer.Text { text }
+                        .None => pe_plugin.Answer.Nothing
+                    }
+                    _ => pe_plugin.Answer.Nothing
+                }
+                ctx.answer(move ask, move answer)
+            }
+            .Err(other) => return .Err(other)
+        }
+    }
+    .Err(pe_plugin.PluginError.InvalidCommand { reason: "too many AuthorCtx rounds" })
+}
 
 test "author_plugin_registers_all_commands_schemas_and_grant_checks" {
     let ap = VegetationAuthorPlugin.new()
@@ -1020,38 +1062,112 @@ test "author_plugin_registers_all_commands_schemas_and_grant_checks" {
     assert schemas.contains(COMP_STAND)
     assert schemas.contains(COMP_TRAMPLER)
 
-    // Grant enforcement: empty grants allow cooker describe, deny configure (Stage) and inspect (Read)
-    let no_grants = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty(), "rev-0")
-    assert (try pe_plugin.dispatch_author_command<VegetationAuthorPlugin>(ap, cmds, mut no_grants, "vegetation.describe", "{}")).is_ok()
-    assert (try pe_plugin.dispatch_author_command<VegetationAuthorPlugin>(ap, cmds, mut no_grants, "vegetation.configure", "{\"value\":{}}")).is_err()
-    assert (try pe_plugin.dispatch_author_command<VegetationAuthorPlugin>(ap, cmds, mut no_grants, "vegetation.inspect", "{}")).is_err()
-    assert (try pe_plugin.dispatch_author_command<VegetationAuthorPlugin>(ap, cmds, mut no_grants, "vegetation.query", "{}")).is_err()
+    // Real project records with non-flat `hills` terrain + scene Plot/Stand/Trampler entities!
+    let files = pe_codec.SortedMap.new<str>()
+    let _ = files.insert("game.json", r#"{"schema":1,"id":"meadow","name":"Meadow","scene":"main","seed":17,"tickLimit":600,"rules":"game","environment":{"waterY":-2.0,"rain":0.25},"terrain":{"form":"hills","elevation":4.0,"relief":10.0,"wavelength":20.0,"seed":91},"play":{"state":{},"controls":{"move":false},"levels":{"scenes":{"intro":"main"}}},"pluginConfigs":{}}"#)
+    let _ = files.insert("scenes/main.scene.json", r#"{"schema":1,"scene":"main","entities":[
+        {"id":"oak_plot","name":"oak_plot","components":{"Transform":{"translation":[4,0,2]},"PluginData":{"vegetation.Plot":{"stable":101,"guild":1,"initial":0.6}}}},
+        {"id":"grove","name":"grove","components":{"Transform":{"translation":[-6,0,4]},"PluginData":{"vegetation.Stand":{"biome":"woodland","radiusM":12,"density":1.5}}}},
+        {"id":"hiker","name":"hiker","components":{"Transform":{"translation":[0,0,0]},"PluginData":{"vegetation.Trampler":{"radius":0.8,"strength":0.9}}}}
+    ]}"#)
 
-    // Full grants: configure -> inspect -> site -> query -> clear round-trip
-    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev-1")
-    let cfg_res = pe_plugin.dispatch_author_command<VegetationAuthorPlugin>(
-        ap, cmds, mut ctx, "vegetation.configure",
-        "{\"value\":{\"climate\":{\"mean\":15.0,\"rain\":4.2},\"stands\":[{\"id\":\"north\",\"biome\":\"woodland\"}]}}",
+    // Grant enforcement: empty grants allow cooker describe, deny configure (Stage), inspect (Read), query (Execute)
+    assert run_veg_author_with_records(ap, cmds, pe_plugin.GrantSet.empty(), "rev-0", "vegetation.describe", "{}", mut files) is .Ok(_)
+    assert run_veg_author_with_records(ap, cmds, pe_plugin.GrantSet.empty(), "rev-0", "vegetation.configure", "{\"value\":{}}", mut files) is .Err(_)
+    assert run_veg_author_with_records(ap, cmds, pe_plugin.GrantSet.empty(), "rev-0", "vegetation.inspect", "{}", mut files) is .Err(_)
+    assert run_veg_author_with_records(ap, cmds, pe_plugin.GrantSet.empty(), "rev-0", "vegetation.query", "{}", mut files) is .Err(_)
+
+    // Full grants: configure -> writes real game.json -> inspect sees real scene entities -> site evaluates real non-flat hills -> query -> clear
+    let cfg_res = run_veg_author_with_records(
+        ap, cmds, pe_plugin.GrantSet.all(), "rev-1", "vegetation.configure",
+        "{\"level\":\"intro\",\"value\":{\"climate\":{\"mean\":15.0,\"rain\":4.2},\"stands\":[{\"id\":\"north\",\"biome\":\"woodland\"}]}}",
+        mut files,
     ) catch { _ => { assert false; "" } }
     let cfg_j = parse_json_str(cfg_res) catch { VegError { .. } => jobj_empty() }
     assert jget(jget(cfg_j, "details").unwrap_or(jobj_empty()), "stands").unwrap_or(jnull()).as_u64() == .Some(1u64)
+    let saved_game = files.get_cloned("game.json") ?? ""
+    assert saved_game.contains("\"north\"") && saved_game.contains("\"woodland\"")
 
-    let ins_res = pe_plugin.dispatch_author_command<VegetationAuthorPlugin>(ap, cmds, mut ctx, "vegetation.inspect", "{}") catch { _ => { assert false; "" } }
+    // Unknown level is rejected cleanly!
+    assert run_veg_author_with_records(
+        ap, cmds, pe_plugin.GrantSet.all(), "rev-1", "vegetation.configure",
+        "{\"level\":\"ghost\",\"value\":{}}", mut files,
+    ) is .Err(_)
+
+    let ins_res = run_veg_author_with_records(ap, cmds, pe_plugin.GrantSet.all(), "rev-2", "vegetation.inspect", "{}", mut files) catch { _ => { assert false; "" } }
     let ins_j = parse_json_str(ins_res) catch { VegError { .. } => jobj_empty() }
     assert jget(ins_j, "configured") == .Some(jbool(true))
     assert jget(ins_j, "active") == .Some(jbool(true))
+    let ents_j = jget(ins_j, "entities").unwrap_or(jobj_empty())
+    assert jencode_canonical(ents_j).contains("oak_plot")
+    assert jencode_canonical(ents_j).contains("grove")
+    assert jencode_canonical(ents_j).contains("hiker")
 
-    let site_res = pe_plugin.dispatch_author_command<VegetationAuthorPlugin>(ap, cmds, mut ctx, "vegetation.site", "{\"day\":160,\"points\":[[0,0],[10,-5]]}") catch { _ => { assert false; "" } }
+    // `vegetation.site` evaluates real `world.Terrain` hills heights (different heights across XZ, non-zero slope)!
+    let site_res = run_veg_author_with_records(ap, cmds, pe_plugin.GrantSet.all(), "rev-2", "vegetation.site", "{\"day\":160,\"points\":[[0,0],[10,-5],[25,17]]}", mut files) catch { _ => { assert false; "" } }
     let site_j = parse_json_str(site_res) catch { VegError { .. } => jobj_empty() }
     if jget(site_j, "samples") is .Some(.List { items }) {
-        assert items.len() == 2u64
+        assert items.len() == 3u64
         assert jget(items[0u64], "ground") == .Some(jbool(true))
+        let h0 = jget(items[0u64], "height").unwrap_or(jnull()).as_f64().unwrap_or(0.0)
+        let h1 = jget(items[1u64], "height").unwrap_or(jnull()).as_f64().unwrap_or(0.0)
+        let h2 = jget(items[2u64], "height").unwrap_or(jnull()).as_f64().unwrap_or(0.0)
+        assert std.f64.abs(h0 - h1) > 0.05 || std.f64.abs(h1 - h2) > 0.05
     } else {
         assert false
     }
 
-    assert (try pe_plugin.dispatch_author_command<VegetationAuthorPlugin>(ap, cmds, mut ctx, "vegetation.clear", "{}")).is_ok()
-    assert !ctx.plugin_configs.contains("vegetation")
+    // `vegetation.query` builds live state from authored game + scene records
+    let qry_res = run_veg_author_with_records(ap, cmds, pe_plugin.GrantSet.all(), "rev-2", "vegetation.query", "{}", mut files) catch { _ => { assert false; "" } }
+    let qry_j = parse_json_str(qry_res) catch { VegError { .. } => jobj_empty() }
+    assert jget(qry_j, "active") == .Some(jbool(true))
+    assert jget(qry_j, "gpuInstances").unwrap_or(jnull()).as_u64().unwrap_or(0u64) > 0u64
+
+    // `vegetation.clear` removes game.pluginConfigs.vegetation from persisted game.json
+    assert run_veg_author_with_records(ap, cmds, pe_plugin.GrantSet.all(), "rev-3", "vegetation.clear", "{}", mut files) is .Ok(_)
+    let cleared_game = parse_json_str(files.get_cloned("game.json") ?? "{}") catch { VegError { .. } => jobj_empty() }
+    assert !jhas(jget(cleared_game, "pluginConfigs").unwrap_or(jobj_empty()), "vegetation")
+}
+
+// ============================================================================
+// 12b. Verbatim Disk Lockstep & Linked Shader Validation for ALL 5 `.wgsl` Files
+// ============================================================================
+
+priv fn read_veg_repo_file(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch { _ => "" }
+}
+
+test "all_5_wgsl_files_match_disk_verbatim_and_link_cleanly" {
+    provide { std.sys.SystemFs } {
+        for i in 0u64..ALL_RAW_SHADER_FILES.len() {
+            let (name, embedded) = ALL_RAW_SHADER_FILES[i]
+            let disk = read_veg_repo_file("plugins/vegetation/shaders/${name}")
+            assert !disk.is_empty()
+            assert disk == embedded
+        }
+    }
+
+    let linked = all_linked_shaders()
+    assert linked.len() == 5u64
+    // clear_indirect is standalone `@group(0)`
+    assert linked[1u64].1.contains("struct VegUniform")
+    assert linked[1u64].1.contains("@group(0) @binding(0) var<uniform> veg: VegUniform")
+    assert linked[1u64].1.contains("fn cs_main")
+    // cull_compact linked with core `@group(0)` Frame (`f: Frame`) + `@group(1)` vegetation
+    assert linked[2u64].1.contains("var<uniform> f: Frame")
+    assert linked[2u64].1.contains("@group(1) @binding(0) var<uniform> veg: VegUniform")
+    assert linked[2u64].1.contains("veg_wind_offset")
+    assert linked[2u64].1.contains("veg_trample_bend")
+    // shadow_cast linked with core `@group(0)` Frame (`f.sun_near`) + vertex-only `vs_main`
+    assert linked[3u64].1.contains("var<uniform> f: Frame")
+    assert linked[3u64].1.contains("f.sun_near")
+    assert linked[3u64].1.contains("fn vs_main")
+    // foliage_draw linked with core `@group(0)` lighting (`umbra`, `cloud_shadow`, `lamp_list`, `aerial_transmittance`)
+    assert linked[4u64].1.contains("var<uniform> f: Frame")
+    assert linked[4u64].1.contains("fn umbra(")
+    assert linked[4u64].1.contains("fn aerial_transmittance(")
+    assert linked[4u64].1.contains("textureSampleCompareLevel")
+    assert linked[4u64].1.contains("fn fs_main")
 }
 
 // ============================================================================

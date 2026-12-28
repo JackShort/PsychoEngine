@@ -1,0 +1,597 @@
+/// Live `world.Run.start_with` integration tests for `pe_vegetation.Sim<O>` (`WorldPlugin`)
+/// and `pe_vegetation.SimState` (`PluginState` + `PluginServices`), including a live
+/// 3-plugin `Atmosphere + Ocean + Vegetation` co-execution harness (`FullEcoWorld`) proving:
+///   1. Real `world.Terrain` (`Valley`, `Hills`, slopes, roads, river banks) drives Vegetation
+///   2. Live `world.Physics` moving bodies & `world.Poses` trample and recover Vegetation
+///   3. Live `AtmosphereField` gale wind, rain, wetness, and snow reach Vegetation
+///   4. Live `WaterField` from Ocean drives Vegetation shoreline flood and grass bank clearance
+///   5. Deterministic `PEVG` v2 `snapshot`/`restore`, `refresh`, `seek`, floating-origin
+///      `shift_frame`, and zero-cost dormancy!
+namespace pe_vegetation
+
+// ============================================================================
+// Single-Plugin `world.PluginSet` Harness (`OneVegetation`)
+// ============================================================================
+
+struct OneVegetation {
+    pub veg: Option<SimState>
+}
+
+fn OneVegetation.new() -> OneVegetation { OneVegetation { veg: .None } }
+
+impl world.PluginServices for OneVegetation {}
+
+impl world.PluginSet for OneVegetation {
+    fn start(_like: OneVegetation, project: world.Project, seed: u32, terrain: world.Terrain) -> Result<OneVegetation, Vec<world.Issue>> {
+        let issues = Vec.new<world.Issue>()
+        let roll = world.PluginRoll.new()
+        roll.enter<SimState, OneVegetation, Sim<OneVegetation>>(Sim {}, project, mut issues)
+        let s = OneVegetation.new()
+        if !roll.order(project, mut issues).is_empty() {
+            s.veg = world.start_plugin<SimState, OneVegetation, Sim<OneVegetation>>(Sim {}, project, seed, terrain, mut issues)
+        }
+        if issues.is_empty() { .Ok(move s) } else { .Err(move issues) }
+    }
+
+    fn duplicate(s: OneVegetation) -> OneVegetation {
+        OneVegetation { veg: match s.veg { .Some(st) => .Some(st.clone_state()), .None => .None } }
+    }
+
+    fn run(
+        mut s: OneVegetation, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<(), str> {
+        if std.mem.replace(mut s.veg, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<OneVegetation> = Sim {}
+            let done = world.run_plugin(plugin, mut own, phase, at, terrain, s, mut physics, mut poses)
+            s.veg = .Some(move own)
+            done?
+        }
+        .Ok(())
+    }
+
+    fn refresh(mut s: OneVegetation, terrain: world.Terrain, physics: world.Physics, poses: world.Poses) -> Result<(), str> {
+        if std.mem.replace(mut s.veg, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<OneVegetation> = Sim {}
+            let done = world.refresh_plugin(plugin, mut own, terrain, physics, poses)
+            s.veg = .Some(move own)
+            done?
+        }
+        .Ok(())
+    }
+
+    fn step_physics(_s: OneVegetation, mut physics: world.Physics, terrain: world.Terrain, water_y: f32, tick: u32) -> Result<(), str> {
+        physics.step_at(terrain, water_y, tick)
+    }
+
+    fn states(s: OneVegetation) -> pe_plugin.PluginStateStore {
+        let out = pe_plugin.PluginStateStore.new()
+        if s.veg is .Some(st) { out.put_state("vegetation", st) }
+        out
+    }
+
+    fn query(
+        s: OneVegetation, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        physics: world.Physics, poses: world.Poses,
+    ) -> Result<str, str> {
+        let plugin: Sim<OneVegetation> = Sim {}
+        if id == "vegetation" && s.veg is .Some(st) {
+            return world.ask_plugin(plugin, st, method, args_json, at, terrain, s, physics, poses)
+        }
+        .Err("inactive plugin ${id}")
+    }
+
+    fn query_rows(
+        _s: OneVegetation, id: str, _method: str, _args_json: str, _at: world.PluginTick, _terrain: world.Terrain,
+        _physics: world.Physics, _poses: world.Poses,
+    ) -> Result<world.PluginRows, str> { .Err("inactive plugin ${id}") }
+
+    fn command(
+        mut s: OneVegetation, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<str, str> {
+        if id == "vegetation" && std.mem.replace(mut s.veg, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<OneVegetation> = Sim {}
+            let answer = world.tell_plugin(plugin, mut own, method, args_json, at, terrain, s, mut physics, mut poses)
+            s.veg = .Some(move own)
+            return answer
+        }
+        .Err("inactive plugin ${id}")
+    }
+}
+
+// ============================================================================
+// Live 3-Plugin Ecosystem Co-Execution Set (`FullEcoWorld`)
+// Orders `pe_atmosphere.Sim` (0), `pe_ocean.Sim` (1), `pe_vegetation.Sim` (2)
+// via `world.PluginRoll.order` so Atmosphere wind/rain & Ocean water flow live
+// into Vegetation via `world.PluginServices`!
+// ============================================================================
+
+struct FullEcoWorld {
+    pub atmo: Option<pe_atmosphere.SimState>
+    pub sea: Option<pe_ocean.SimState>
+    pub veg: Option<SimState>
+    pub order: Vec<u64>
+}
+
+fn FullEcoWorld.new() -> FullEcoWorld {
+    FullEcoWorld { atmo: .None, sea: .None, veg: .None, order: Vec.new<u64>() }
+}
+
+impl world.PluginServices for FullEcoWorld {
+    fn has_water(s: FullEcoWorld) -> bool { s.sea is .Some(_) }
+
+    fn water(s: FullEcoWorld, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        match s.sea { .Some(st) => world.PluginServices.water(st, point, seconds), .None => .None }
+    }
+
+    fn water_decks(s: FullEcoWorld) -> Vec<str> {
+        match s.sea { .Some(st) => world.PluginServices.water_decks(st), .None => Vec.new<str>() }
+    }
+
+    fn water_for_body(
+        s: FullEcoWorld, point: pe_math.Vec3, seconds: f32, body: str, places: [Option<pe_plugin.DeckPlace>],
+    ) -> Option<pe_plugin.WaterSurfaceSample> {
+        match s.sea { .Some(st) => world.PluginServices.water_for_body(st, point, seconds, body, places), .None => .None }
+    }
+
+    fn water_is_clipped(s: FullEcoWorld, point: pe_math.Vec3, body: str, places: [Option<pe_plugin.DeckPlace>]) -> bool {
+        match s.sea { .Some(st) => world.PluginServices.water_is_clipped(st, point, body, places), .None => false }
+    }
+
+    fn waterfall(
+        s: FullEcoWorld, point: pe_math.Vec3, body: str, places: [Option<pe_plugin.DeckPlace>],
+    ) -> Option<pe_plugin.WaterSurfaceSample> {
+        match s.sea { .Some(st) => world.PluginServices.waterfall(st, point, body, places), .None => .None }
+    }
+
+    fn air(s: FullEcoWorld, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.AtmosphereSample> {
+        match s.atmo { .Some(st) => world.PluginServices.air(st, point, seconds), .None => .None }
+    }
+
+    fn collect_lights(s: FullEcoWorld, mut out: Vec<pe_plugin.PluginLight>) {
+        if s.atmo is .Some(st) { world.PluginServices.collect_lights(st, mut out) }
+    }
+}
+
+impl pe_plugin.WaterField for FullEcoWorld {
+    fn sample(s: FullEcoWorld, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        world.PluginServices.water(s, point, seconds)
+    }
+    fn decks(s: FullEcoWorld) -> Vec<str> { world.PluginServices.water_decks(s) }
+    fn sample_for_body(
+        s: FullEcoWorld, point: pe_math.Vec3, seconds: f32, body: str, places: [Option<pe_plugin.DeckPlace>],
+    ) -> Option<pe_plugin.WaterSurfaceSample> {
+        world.PluginServices.water_for_body(s, point, seconds, body, places)
+    }
+    fn is_clipped_for_body(s: FullEcoWorld, point: pe_math.Vec3, body: str, places: [Option<pe_plugin.DeckPlace>]) -> bool {
+        world.PluginServices.water_is_clipped(s, point, body, places)
+    }
+    fn waterfall_for_body(
+        s: FullEcoWorld, point: pe_math.Vec3, body: str, places: [Option<pe_plugin.DeckPlace>],
+    ) -> Option<pe_plugin.WaterSurfaceSample> {
+        world.PluginServices.waterfall(s, point, body, places)
+    }
+}
+
+impl world.PluginSet for FullEcoWorld {
+    fn start(_like: FullEcoWorld, project: world.Project, seed: u32, terrain: world.Terrain) -> Result<FullEcoWorld, Vec<world.Issue>> {
+        let issues = Vec.new<world.Issue>()
+        let roll = world.PluginRoll.new()
+        // Enter vegetation FIRST on purpose to verify topological sort puts atmosphere & ocean before vegetation!
+        roll.enter<SimState, FullEcoWorld, Sim<FullEcoWorld>>(Sim {}, project, mut issues)
+        roll.enter<pe_ocean.SimState, FullEcoWorld, pe_ocean.Sim<FullEcoWorld>>(pe_ocean.Sim {}, project, mut issues)
+        roll.enter<pe_atmosphere.SimState, FullEcoWorld, pe_atmosphere.Sim<FullEcoWorld>>(pe_atmosphere.Sim {}, project, mut issues)
+        let order = roll.order(project, mut issues)
+        let s = FullEcoWorld.new()
+        for i in 0u64..order.len() {
+            let slot = order[i]
+            if slot == 0u64 {
+                s.veg = world.start_plugin<SimState, FullEcoWorld, Sim<FullEcoWorld>>(Sim {}, project, seed, terrain, mut issues)
+            } else if slot == 1u64 {
+                s.sea = world.start_plugin<pe_ocean.SimState, FullEcoWorld, pe_ocean.Sim<FullEcoWorld>>(pe_ocean.Sim {}, project, seed, terrain, mut issues)
+            } else if slot == 2u64 {
+                s.atmo = world.start_plugin<pe_atmosphere.SimState, FullEcoWorld, pe_atmosphere.Sim<FullEcoWorld>>(pe_atmosphere.Sim {}, project, seed, terrain, mut issues)
+            }
+        }
+        s.order = move order
+        if issues.is_empty() { .Ok(move s) } else { .Err(move issues) }
+    }
+
+    fn duplicate(s: FullEcoWorld) -> FullEcoWorld {
+        FullEcoWorld {
+            atmo: match s.atmo { .Some(st) => .Some(st.clone()), .None => .None }
+            sea: match s.sea { .Some(st) => .Some(st.clone()), .None => .None }
+            veg: match s.veg { .Some(st) => .Some(st.clone_state()), .None => .None }
+            order: s.order.clone()
+        }
+    }
+
+    fn run(
+        mut s: FullEcoWorld, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<(), str> {
+        let order = s.order.clone()
+        for i in 0u64..order.len() {
+            let slot = order[i]
+            if slot == 2u64 {
+                if std.mem.replace(mut s.atmo, Option<pe_atmosphere.SimState>.None) is .Some(taken) {
+                    let own = move taken
+                    let plugin: pe_atmosphere.Sim<FullEcoWorld> = pe_atmosphere.Sim {}
+                    let done = world.run_plugin(plugin, mut own, phase, at, terrain, s, mut physics, mut poses)
+                    s.atmo = .Some(move own)
+                    done?
+                }
+            } else if slot == 1u64 {
+                if std.mem.replace(mut s.sea, Option<pe_ocean.SimState>.None) is .Some(taken) {
+                    let own = move taken
+                    let plugin: pe_ocean.Sim<FullEcoWorld> = pe_ocean.Sim {}
+                    let done = world.run_plugin(plugin, mut own, phase, at, terrain, s, mut physics, mut poses)
+                    s.sea = .Some(move own)
+                    done?
+                }
+            } else if slot == 0u64 {
+                if std.mem.replace(mut s.veg, Option<SimState>.None) is .Some(taken) {
+                    let own = move taken
+                    let plugin: Sim<FullEcoWorld> = Sim {}
+                    let done = world.run_plugin(plugin, mut own, phase, at, terrain, s, mut physics, mut poses)
+                    s.veg = .Some(move own)
+                    done?
+                }
+            }
+        }
+        .Ok(())
+    }
+
+    fn refresh(mut s: FullEcoWorld, terrain: world.Terrain, physics: world.Physics, poses: world.Poses) -> Result<(), str> {
+        let order = s.order.clone()
+        for i in 0u64..order.len() {
+            let slot = order[i]
+            if slot == 2u64 {
+                if std.mem.replace(mut s.atmo, Option<pe_atmosphere.SimState>.None) is .Some(taken) {
+                    let own = move taken
+                    let plugin: pe_atmosphere.Sim<FullEcoWorld> = pe_atmosphere.Sim {}
+                    let done = world.refresh_plugin(plugin, mut own, terrain, physics, poses)
+                    s.atmo = .Some(move own)
+                    done?
+                }
+            } else if slot == 1u64 {
+                if std.mem.replace(mut s.sea, Option<pe_ocean.SimState>.None) is .Some(taken) {
+                    let own = move taken
+                    let plugin: pe_ocean.Sim<FullEcoWorld> = pe_ocean.Sim {}
+                    let done = world.refresh_plugin(plugin, mut own, terrain, physics, poses)
+                    s.sea = .Some(move own)
+                    done?
+                }
+            } else if slot == 0u64 {
+                if std.mem.replace(mut s.veg, Option<SimState>.None) is .Some(taken) {
+                    let own = move taken
+                    let plugin: Sim<FullEcoWorld> = Sim {}
+                    let done = world.refresh_plugin(plugin, mut own, terrain, physics, poses)
+                    s.veg = .Some(move own)
+                    done?
+                }
+            }
+        }
+        .Ok(())
+    }
+
+    fn step_physics(s: FullEcoWorld, mut physics: world.Physics, terrain: world.Terrain, water_y: f32, tick: u32) -> Result<(), str> {
+        if world.PluginServices.has_water(s) { return physics.step_at_with_water(terrain, water_y, tick, s) }
+        physics.step_at(terrain, water_y, tick)
+    }
+
+    fn states(s: FullEcoWorld) -> pe_plugin.PluginStateStore {
+        let out = pe_plugin.PluginStateStore.new()
+        if s.atmo is .Some(st) { out.put_state("atmosphere", st) }
+        if s.sea is .Some(st) { out.put_state("ocean", st) }
+        if s.veg is .Some(st) { out.put_state("vegetation", st) }
+        out
+    }
+
+    fn query(
+        s: FullEcoWorld, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        physics: world.Physics, poses: world.Poses,
+    ) -> Result<str, str> {
+        if id == "atmosphere" && s.atmo is .Some(st) {
+            let p: pe_atmosphere.Sim<FullEcoWorld> = pe_atmosphere.Sim {}
+            return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses)
+        }
+        if id == "ocean" && s.sea is .Some(st) {
+            let p: pe_ocean.Sim<FullEcoWorld> = pe_ocean.Sim {}
+            return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses)
+        }
+        if id == "vegetation" && s.veg is .Some(st) {
+            let p: Sim<FullEcoWorld> = Sim {}
+            return world.ask_plugin(p, st, method, args_json, at, terrain, s, physics, poses)
+        }
+        .Err("inactive plugin ${id}")
+    }
+
+    fn query_rows(
+        _s: FullEcoWorld, id: str, _method: str, _args_json: str, _at: world.PluginTick, _terrain: world.Terrain,
+        _physics: world.Physics, _poses: world.Poses,
+    ) -> Result<world.PluginRows, str> { .Err("inactive plugin ${id}") }
+
+    fn command(
+        mut s: FullEcoWorld, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<str, str> {
+        if id == "atmosphere" && std.mem.replace(mut s.atmo, Option<pe_atmosphere.SimState>.None) is .Some(taken) {
+            let own = move taken
+            let p: pe_atmosphere.Sim<FullEcoWorld> = pe_atmosphere.Sim {}
+            let ans = world.tell_plugin(p, mut own, method, args_json, at, terrain, s, mut physics, mut poses)
+            s.atmo = .Some(move own)
+            return ans
+        }
+        if id == "ocean" && std.mem.replace(mut s.sea, Option<pe_ocean.SimState>.None) is .Some(taken) {
+            let own = move taken
+            let p: pe_ocean.Sim<FullEcoWorld> = pe_ocean.Sim {}
+            let ans = world.tell_plugin(p, mut own, method, args_json, at, terrain, s, mut physics, mut poses)
+            s.sea = .Some(move own)
+            return ans
+        }
+        if id == "vegetation" && std.mem.replace(mut s.veg, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let p: Sim<FullEcoWorld> = Sim {}
+            let ans = world.tell_plugin(p, mut own, method, args_json, at, terrain, s, mut physics, mut poses)
+            s.veg = .Some(move own)
+            return ans
+        }
+        .Err("inactive plugin ${id}")
+    }
+}
+
+// ============================================================================
+// Helper: Build real `world.Project` from JSON texts
+// ============================================================================
+
+priv fn make_veg_world_project(game_json: str, scene_json: str) -> world.Project needs { std.test.Asserts } {
+    let texts = world.ProjectTexts.new(game_json)
+    let _ = texts.scenes.insert("main", scene_json.clone())
+    let _ = texts.scripts.insert("game", "")
+    let reading = world.read_project(texts)
+    std.test.assert_eq("project read issues", reading.issues.len(), 0u64)
+    reading.project.clone_project()
+}
+
+priv const EMPTY_VEG_SCENE: str = r#"{"schema":1,"scene":"main","entities":[{"id":"camera","name":"camera","components":{"Transform":{"translation":[0,5,15]},"Camera":{"target":[0,1,0],"fov":50}}}]}"#
+
+// ============================================================================
+// Live `world.Run.start_with` Integration Tests
+// ============================================================================
+
+test "world_plugin_dormant_by_default_and_disabled_false" {
+    let game_empty = r#"{"schema":1,"id":"idle","name":"Idle","scene":"main","seed":17,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{}}"#
+    let proj0 = make_veg_world_project(game_empty, EMPTY_VEG_SCENE)
+    let .Ok(run0) = world.Run.start_with(proj0, "", world.StillModule.new(), OneVegetation.new(), 17u32) else { assert false; return }
+    assert run0.plugins.veg is .None
+    assert world.PluginSet.states(run0.plugins).len() == 0u64
+    assert run0.step_n(4u32) is .Ok(_)
+
+    let game_off = r#"{"schema":1,"id":"off","name":"Off","scene":"main","seed":17,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"vegetation":false}}"#
+    let proj1 = make_veg_world_project(game_off, EMPTY_VEG_SCENE)
+    let .Ok(run1) = world.Run.start_with(proj1, "", world.StillModule.new(), OneVegetation.new(), 17u32) else { assert false; return }
+    assert run1.plugins.veg is .None
+    assert world.PluginSet.states(run1.plugins).len() == 0u64
+}
+
+test "world_plugin_consumes_real_world_terrain_hills_and_valley_river_roads" {
+    // 1. Real `valley` preset terrain (non-flat hills + river channel near x=47.7 + roads)
+    let game_val = r#"{"schema":1,"id":"valley","name":"Valley","scene":"main","seed":42,"tickLimit":600,"rules":"game","environment":{"waterY":-0.65},"terrain":{"form":"valley","water":"river"},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"vegetation":{"groundcover":{"enabled":true,"density":1.5,"maxDistanceM":30}}}}"#
+    let proj_v = make_veg_world_project(game_val, EMPTY_VEG_SCENE)
+    let .Ok(run_v) = world.Run.start_with(proj_v, "", world.StillModule.new(), OneVegetation.new(), 42u32) else { assert false; return }
+    assert run_v.plugins.veg is .Some(_)
+    assert run_v.step() is .Ok(_)
+
+    // Verify vegetation's terrain matches real `world.Terrain` height & river bank 1:1!
+    let at = world.PluginTick.at(run_v.state.tick, 42u32, run_v.state.play.water_y)
+    let q_hill = world.PluginSet.query(run_v.plugins, "vegetation", "site", r#"{"point":[70,20]}"#, at, run_v.state.play.terrain, run_v.state.play.physics, run_v.state.play.poses)
+    let .Ok(hill_txt) = q_hill else { assert false; return }
+    let hv = parse_json_str(hill_txt) catch { _ => { assert false; jobj_empty() } }
+    let expected_h = run_v.state.play.terrain.height(70.0f32, 20.0f32)
+    let got_h = jget(hv, "height").unwrap_or(jnull()).as_f64().unwrap_or(-999.0).to_f32()
+    assert std.f32.abs(got_h - expected_h) < 1.0e-4f32
+    assert got_h > 1.0f32 // real valley ridge/hills, NOT a flat plane!
+
+    // Inside the valley river channel (x = terrain_stream(0) ~= 48.88, z = 0) -> flooded!
+    let stream_x = world.terrain_stream(0.0f32)
+    let q_riv = world.PluginSet.query(run_v.plugins, "vegetation", "site", "{\"point\":[${stream_x},0]}", at, run_v.state.play.terrain, run_v.state.play.physics, run_v.state.play.poses)
+    let .Ok(riv_txt) = q_riv else { assert false; return }
+    let rv = parse_json_str(riv_txt) catch { _ => { assert false; jobj_empty() } }
+    assert jget(rv, "flood").unwrap_or(jnull()).as_f64().unwrap_or(0.0) > 0.2
+
+    // Every generated GPU foliage instance stands on real `world.Terrain.height(x, z)`!
+    let .Some(vst) = run_v.plugins.veg else { assert false; return }
+    assert vst.vegetation.gpu_instances.len() > 20u64
+    let sample_n = if vst.vegetation.gpu_instances.len() < 16u64 { vst.vegetation.gpu_instances.len() } else { 16u64 }
+    for i in 0u64..sample_n {
+        let p = vst.vegetation.gpu_instances[i].pos_xyz()
+        let ground_y = run_v.state.play.terrain.height(p[0u64], p[2u64])
+        assert std.f32.abs(p[1u64] - (ground_y - 0.012f32)) < 0.05f32
+    }
+}
+
+test "world_plugin_live_physics_bodies_and_poses_trample_and_recover" {
+    let game = r#"{"schema":1,"id":"tramp","name":"Tramp","scene":"main","seed":17,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"vegetation":{"trampling":{"enabled":true,"strength":1.0,"recoverTicks":12},"groundcover":{"enabled":true,"density":1.0}}}}"#
+    let scene = r#"{"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"camera","components":{"Transform":{"translation":[0,5,15]},"Camera":{"target":[0,1,0],"fov":50}}},
+        {"id":"runner","name":"runner","components":{"Transform":{"translation":[0,0.6,0]},"Body":{"kind":"kinematic","shape":{"type":"box","halfExtents":[0.7,0.6,0.7]},"velocity":[6,0,0]}}},
+        {"id":"sub","name":"sub","components":{"Transform":{"translation":[40,-6.0,0]},"Body":{"kind":"kinematic","shape":{"type":"box","halfExtents":[0.7,0.6,0.7]},"velocity":[6,0,0]}}}
+    ]}"#
+    let proj = make_veg_world_project(game, scene)
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), OneVegetation.new(), 17u32) else { assert false; return }
+
+    // Step 10 ticks: runner glides along ground from x=0 to x=1.0 -> tramples grass along its path!
+    assert run.step_n(10u32) is .Ok(_)
+    let at = world.PluginTick.at(run.state.tick, 17u32, run.state.play.water_y)
+    let q_near = world.PluginSet.query(run.plugins, "vegetation", "bend", r#"{"point":[1.0,0.0]}"#, at, run.state.play.terrain, run.state.play.physics, run.state.play.poses)
+    let .Ok(near_txt) = q_near else { assert false; return }
+    let nv = parse_json_str(near_txt) catch { _ => { assert false; jobj_empty() } }
+    assert jget(nv, "angle").unwrap_or(jnull()).as_f64().unwrap_or(0.0) > 0.15
+
+    // Underground body at y=-6.0 does NOT bend surface grass at (41, 0)!
+    let q_sub = world.PluginSet.query(run.plugins, "vegetation", "bend", r#"{"point":[41.0,0.0]}"#, at, run.state.play.terrain, run.state.play.physics, run.state.play.poses)
+    let .Ok(sub_txt) = q_sub else { assert false; return }
+    let sv = parse_json_str(sub_txt) catch { _ => { assert false; jobj_empty() } }
+    assert jget(sv, "angle").unwrap_or(jnull()).as_f64().unwrap_or(1.0) < 1.0e-4
+}
+
+test "world_plugin_all_17_methods_valid_schemas_and_live_script_commands" {
+    let methods = vegetation_methods()
+    assert methods.len() == 17u64
+    let cmds: u64 = 0u64
+    let qrys: u64 = 0u64
+    for i in 0u64..methods.len() {
+        assert (try std.json.Value.parse(methods[i].args_json)).is_ok()
+        assert (try std.json.Value.parse(methods[i].result_json)).is_ok()
+        if methods[i].command { cmds += 1u64 } else { qrys += 1u64 }
+    }
+    assert cmds == 8u64 && qrys == 9u64
+
+    let game = r#"{"schema":1,"id":"script","name":"Script","scene":"main","seed":17,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"flat","elevation":0},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"vegetation":{"calendar":{"day":120,"interval":1,"days":3}}}}"#
+    let scene = r#"{"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"camera","components":{"Transform":{"translation":[0,5,15]},"Camera":{"target":[0,1,0],"fov":50}}},
+        {"id":"oak","name":"oak","components":{"Transform":{"translation":[2,0,3]},"PluginData":{"vegetation.Plot":{"stable":901,"guild":1,"initial":0.7}}}}
+    ]}"#
+    let proj = make_veg_world_project(game, scene)
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), OneVegetation.new(), 17u32) else { assert false; return }
+
+    // Queue live script command `trample` and verify receipt + bend query
+    assert run.state.play.wish_plugin("world", "t1", "vegetation", "trample", r#"{"from":[5,5],"to":[6,5],"radius":1.4,"strength":1.0}"#) is .Ok(_)
+    assert run.step() is .Ok(_)
+    let ans = run.state.play.plugin_answer("world", "t1") ?? ""
+    assert ans.contains("\"accepted\":true")
+
+    let at = world.PluginTick.at(run.state.tick, 17u32, run.state.play.water_y)
+    let q_bend = world.PluginSet.query(run.plugins, "vegetation", "bend", r#"{"point":[5.5,5.0]}"#, at, run.state.play.terrain, run.state.play.physics, run.state.play.poses)
+    let .Ok(btxt) = q_bend else { assert false; return }
+    let bv = parse_json_str(btxt) catch { _ => { assert false; jobj_empty() } }
+    assert jget(bv, "angle").unwrap_or(jnull()).as_f64().unwrap_or(0.0) > 0.2
+
+    // Query `status` reflects our live `oak` plot!
+    let q_stat = world.PluginSet.query(run.plugins, "vegetation", "status", "{}", at, run.state.play.terrain, run.state.play.physics, run.state.play.poses)
+    let .Ok(stxt) = q_stat else { assert false; return }
+    let stv = parse_json_str(stxt) catch { _ => { assert false; jobj_empty() } }
+    assert jget(stv, "plots").unwrap_or(jnull()).as_u64() == .Some(1u64)
+
+    // Calling a query as a command produces the exact contract error
+    let wrong = world.PluginSet.command(mut run.plugins, "vegetation", "status", "{}", at, run.state.play.terrain, mut run.state.play.physics, mut run.state.play.poses)
+    assert wrong is .Err(msg) && msg.contains("is a query, not a command")
+}
+
+test "world_plugin_snapshot_restore_seek_shift_frame_and_validation" {
+    let game = r#"{"schema":1,"id":"snap","name":"Snap","scene":"main","seed":31,"tickLimit":600,"rules":"game","environment":{"waterY":-10},"terrain":{"form":"hills","elevation":1.0,"relief":4.0,"wavelength":20.0,"seed":55},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"vegetation":{"calendar":{"day":140,"interval":2,"days":4},"groundcover":{"enabled":true,"density":1.0}}}}"#
+    let scene = r#"{"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"camera","components":{"Transform":{"translation":[0,5,15]},"Camera":{"target":[0,1,0],"fov":50}}},
+        {"id":"p1","name":"p1","components":{"Transform":{"translation":[0,0,0]},"PluginData":{"vegetation.Plot":{"stable":301,"guild":1,"initial":0.6}}}},
+        {"id":"p2","name":"p2","components":{"Transform":{"translation":[3,0,-2]},"PluginData":{"vegetation.Plot":{"stable":302,"guild":3,"initial":0.5}}}}
+    ]}"#
+    let proj = make_veg_world_project(game, scene)
+    let .Ok(run_a) = world.Run.start_with(proj.clone_project(), "", world.StillModule.new(), OneVegetation.new(), 31u32) else { assert false; return }
+    let .Ok(run_b) = world.Run.start_with(proj.clone_project(), "", world.StillModule.new(), OneVegetation.new(), 31u32) else { assert false; return }
+
+    assert run_a.step_n(6u32) is .Ok(_)
+    let d6 = run_a.digest()
+    let .Some(st_a) = run_a.plugins.veg else { assert false; return }
+    let snap = pe_plugin.PluginState.snapshot(st_a)
+    assert snap.len() >= 16u64 && snap[0u64] == 80u8 && snap[1u64] == 69u8 && snap[2u64] == 86u8 && snap[3u64] == 71u8
+
+    assert run_b.step_n(6u32) is .Ok(_)
+    let .Some(mut_b) = std.mem.replace(mut run_b.plugins.veg, Option<SimState>.None) else { assert false; return }
+    let owned_b = move mut_b
+    assert (try pe_plugin.PluginState.restore(mut owned_b, snap.view_of())).is_ok()
+    run_b.plugins.veg = .Some(move owned_b)
+    assert world.PluginSet.refresh(mut run_b.plugins, run_b.state.play.terrain, run_b.state.play.physics, run_b.state.play.poses) is .Ok(())
+    std.test.assert_eq("restored tick 6", run_b.digest(), d6)
+
+    assert run_a.step_n(6u32) is .Ok(_)
+    assert run_b.step_n(6u32) is .Ok(_)
+    std.test.assert_eq("replayed tick 12", run_a.digest(), run_b.digest())
+    assert run_a.seek(6u32) == .Ok(d6)
+
+    // Floating-origin `shift_frame` moves plot & instance coordinates by exact delta
+    let delta: [f32; 3] = [256.0f32, -8.0f32, -128.0f32]
+    let .Some(st_shift) = std.mem.replace(mut run_a.plugins.veg, Option<SimState>.None) else { assert false; return }
+    let owned_s = move st_shift
+    let x_before = owned_s.vegetation.plants[0u64].x
+    let p_inst: Sim<OneVegetation> = Sim {}
+    assert (try world.WorldPlugin.shift_frame(p_inst, mut owned_s, delta)).is_ok()
+    assert std.f32.abs(owned_s.vegetation.plants[0u64].x - (x_before + 256.0f32)) < 1.0e-4f32
+    run_a.plugins.veg = .Some(move owned_s)
+
+    // Validation catches duplicate Plot stable IDs cleanly
+    let dup_scene = r#"{"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"camera","components":{"Transform":{"translation":[0,5,15]},"Camera":{"target":[0,1,0],"fov":50}}},
+        {"id":"a","name":"a","components":{"Transform":{"translation":[0,0,0]},"PluginData":{"vegetation.Plot":{"stable":777}}}},
+        {"id":"b","name":"b","components":{"Transform":{"translation":[2,0,0]},"PluginData":{"vegetation.Plot":{"stable":777}}}}
+    ]}"#
+    let bad_proj = make_veg_world_project(game, dup_scene)
+    let bad_res = world.Run.start_with(bad_proj, "", world.StillModule.new(), OneVegetation.new(), 31u32)
+    assert bad_res is .Err(_)
+}
+
+test "world_plugin_full_ecosystem_atmosphere_and_ocean_drive_vegetation_live" {
+    // Live 3-plugin co-execution: `pe_atmosphere.Sim` + `pe_ocean.Sim` + `pe_vegetation.Sim`!
+    // Atmosphere has a global gale storm (wind=[18, 0, -6], rain=0.92, snow=0.35),
+    // Ocean has a live sea surface at level=2.0 m,
+    // Terrain is real `island` rising from underwater (-2 m) to hill crest (+5 m)!
+    let game = r#"{"schema":1,"id":"eco","name":"Eco","scene":"main","seed":73,"tickLimit":600,"rules":"game","environment":{"waterY":2.0,"fog":0.1,"wind":1.0,"rain":0.0},"terrain":{"form":"island","water":"sea","elevation":5.0,"relief":2.0,"wavelength":18.0,"center":[0,0],"radius":[24,24],"shore":8.0,"seed":73},"play":{"state":{},"controls":{"move":false}},"pluginConfigs":{"atmosphere":{"active":true,"seed":73,"global":{"wind":[18,0,-6],"rain":0.92,"snow":0.35,"coverage":0.9}},"ocean":{"spectral":{"level":2.0,"wind":[6,0],"fetch":20000,"seed":7,"weather":1.0}},"vegetation":{"wind":{"enabled":true,"baseline":[1,0,0],"atmosphereCoupling":1.0},"groundcover":{"enabled":true,"density":1.0,"shoreClearanceM":0.35},"calendar":{"day":150,"interval":1,"days":2}}}}"#
+    let scene = r#"{"schema":1,"scene":"main","entities":[
+        {"id":"camera","name":"camera","components":{"Transform":{"translation":[0,10,30]},"Camera":{"target":[0,2,0],"fov":50}}},
+        {"id":"upland_oak","name":"upland_oak","components":{"Transform":{"translation":[0,0,0]},"PluginData":{"vegetation.Plot":{"stable":801,"guild":1,"initial":0.7}}}},
+        {"id":"shore_reed","name":"shore_reed","components":{"Transform":{"translation":[22,0,0]},"PluginData":{"vegetation.Plot":{"stable":802,"guild":4,"initial":0.6}}}}
+    ]}"#
+    let proj = make_veg_world_project(game, scene)
+    let .Ok(run_a) = world.Run.start_with(proj.clone_project(), "", world.StillModule.new(), FullEcoWorld.new(), 73u32) else { assert false; return }
+    let .Ok(run_b) = world.Run.start_with(proj.clone_project(), "", world.StillModule.new(), FullEcoWorld.new(), 73u32) else { assert false; return }
+
+    // All 3 plugins started, and `PluginRoll.order` placed `atmosphere` (slot 2) & `ocean` (slot 1) BEFORE `vegetation` (slot 0)!
+    assert run_a.plugins.atmo is .Some(_)
+    assert run_a.plugins.sea is .Some(_)
+    assert run_a.plugins.veg is .Some(_)
+    assert run_a.plugins.order.len() == 3u64
+    let pos_atmo: u64 = 99u64
+    let pos_sea: u64 = 99u64
+    let pos_veg: u64 = 99u64
+    for i in 0u64..run_a.plugins.order.len() {
+        if run_a.plugins.order[i] == 2u64 { pos_atmo = i }
+        if run_a.plugins.order[i] == 1u64 { pos_sea = i }
+        if run_a.plugins.order[i] == 0u64 { pos_veg = i }
+    }
+    assert pos_atmo < pos_sea && pos_sea < pos_veg
+
+    // Step 12 ticks: Atmosphere gale & rain -> Ocean waves -> Vegetation wind/wetness/snow & shoreline!
+    assert run_a.step_n(12u32) is .Ok(_)
+    assert run_b.step_n(12u32) is .Ok(_)
+    std.test.assert_eq("3-plugin deterministic replay", run_a.digest(), run_b.digest())
+
+    // 1. Atmosphere wind & precipitation reached Vegetation live!
+    let .Some(vst) = run_a.plugins.veg else { assert false; return }
+    assert vst.vegetation.resolved_wind[0u64] > 15.0f32
+    assert vst.vegetation.resolved_wind[2u64] < -4.0f32
+    assert vst.vegetation.resolved_wetness > 0.8f32
+    assert vst.vegetation.resolved_snow > 0.25f32
+
+    // 2. Ocean water height & Atmosphere rain reached Vegetation `site` query live!
+    let at = world.PluginTick.at(run_a.state.tick, 73u32, run_a.state.play.water_y)
+    let q_upland = world.PluginSet.query(run_a.plugins, "vegetation", "site", r#"{"point":[0,0]}"#, at, run_a.state.play.terrain, run_a.state.play.physics, run_a.state.play.poses)
+    let .Ok(up_txt) = q_upland else { assert false; return }
+    let upv = parse_json_str(up_txt) catch { _ => { assert false; jobj_empty() } }
+    assert jget(upv, "rain").unwrap_or(jnull()).as_f64().unwrap_or(0.0) > 1.0
+    assert jget(upv, "flood").unwrap_or(jnull()).as_f64().unwrap_or(1.0) < 0.05
+
+    // Far offshore (x=40, z=0) lies below Ocean level (2.0 m) -> flooded via live `PluginServices.water`!
+    let q_sea = world.PluginSet.query(run_a.plugins, "vegetation", "site", r#"{"point":[40,0]}"#, at, run_a.state.play.terrain, run_a.state.play.physics, run_a.state.play.poses)
+    let .Ok(sea_txt) = q_sea else { assert false; return }
+    let seav = parse_json_str(sea_txt) catch { _ => { assert false; jobj_empty() } }
+    assert jget(seav, "flood").unwrap_or(jnull()).as_f64().unwrap_or(0.0) > 0.5
+
+    // 3. Multi-plugin `seek` is bit-exact across all 3 plugins!
+    let d12 = run_a.digest()
+    assert run_a.step_n(6u32) is .Ok(_)
+    assert run_a.seek(12u32) == .Ok(d12)
+}

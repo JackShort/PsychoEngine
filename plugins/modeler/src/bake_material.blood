@@ -1,0 +1,154 @@
+/// Sample the detailed mesh's actual finish, interpolated vertex colours and
+/// tangent-space material maps. Every primitive keeps its own texture slot.
+namespace pe_modeler
+
+priv fn bake_tiles(set:MeshSet)->Vec<art.MaterialTile> fails {pe_plugin.PluginError} {
+    let tiles=Vec.new<art.MaterialTile>()
+    for raw in set.maps {
+        let spans=art.parse_material_stream(raw) catch {e=>fail pe_plugin.refused("bad_texture","Stored material stream: $e","{}")}
+        for span in spans {
+            if for s in spans {if s.slot==span.slot && s.edge>span.edge {break true}} else {false} {continue}
+            let tile=art.decode_material_tile(raw,span) catch {e=>fail pe_plugin.refused("bad_texture","Stored material tile: $e","{}")}
+            tiles.push(move tile)
+        }
+    }
+    tiles
+}
+
+@derive(Copy)
+priv struct BakeAxes {
+    normal:Vec3
+    along:Vec3
+    across:Vec3
+}
+
+priv fn bake_frame(p:MeshPiece,tri:[u32;3],at:Vec3)->BakeAxes {
+    let n=Vec3.ZERO
+    let t=Vec3.ZERO
+    let sign=0.0f32
+    let w=at.to_array()
+    for k in 0..3 {
+        let i=tri[k].to_u64()
+        n=n+kernel.single.of(p.normals[i])*w[k]
+        if i<p.tangents.len() {
+            let v=p.tangents[i]
+            t=t+Vec3.new(v[0].to_f32(),v[1].to_f32(),v[2].to_f32())*(w[k]/127.0f32)
+            sign+=v[3].to_f32()*w[k]/127.0f32
+        }
+    }
+    n=kernel.single.normalize_or(n,Vec3.Y)
+    t=t-n*Vec3.dot(n,t)
+    if std.f32.abs(sign)>0.5f32 && t.length_squared()>1.0e-12f32 {
+        let along=kernel.single.normalize_or(t,Vec3.X)
+        let across=Vec3.cross(n,along)*(if sign<0.0f32 {-1.0f32} else {1.0f32})
+        return BakeAxes{normal:n,along,across}
+    }
+    let a=tri[0].to_u64()
+    let b=tri[1].to_u64()
+    let c=tri[2].to_u64()
+    let right=kernel.single.of(kernel.any_orthonormal_vector(kernel.single.wide(n)))
+    let up=Vec3.cross(n,right)
+    if p.uvs.len()==p.positions.len() {
+        let e=kernel.single.of(p.positions[b]-p.positions[a])
+        let f=kernel.single.of(p.positions[c]-p.positions[a])
+        let s=p.uvs[b][0]-p.uvs[a][0]
+        let v=p.uvs[b][1]-p.uvs[a][1]
+        let u=p.uvs[c][0]-p.uvs[a][0]
+        let y=p.uvs[c][1]-p.uvs[a][1]
+        let reverse=if s*y-v*u<0.0f32 {-1.0f32} else {1.0f32}
+        let run=(e*y-f*v)*reverse
+        right=kernel.single.normalize_or(run-n*Vec3.dot(n,run),right)
+        up=Vec3.cross(n,right)
+        if Vec3.dot(up,(e*u-f*s)*reverse)<0.0f32 {up= -up}
+    }
+    BakeAxes{normal:n,along:right,across:up}
+}
+
+@derive(Copy)
+priv struct BakePaint {
+    color:Vec3=Vec3.ONE
+    alpha:f32=1.0f32
+    rough:f32=1.0f32
+    metal:f32=0.0f32
+    glow:Vec3=Vec3.ZERO
+    sky:f32=1.0f32
+    tilt:[f32;2]=[0.0f32;2]
+}
+
+priv fn bake_rgba(tile:art.MaterialTile,coord:[f32;2])->([f32;4],[f32;4]) {
+    let edge=tile.edge.to_u64()
+    let uv=[0.0f32;2]
+    let start=[0u64;2]
+    for k in 0..2 {
+        let x=(coord[k]-std.f32.floor(coord[k]))*edge.to_f32()+edge.to_f32()-0.5f32
+        let y=std.f32.floor(x)
+        uv[k]=x-y
+        start[k]=y.to_u64()%edge
+    }
+    let tint=[0.0f32;4]
+    let response=[0.0f32;4]
+    for y in 0..2 {
+        let h=if y==0 {1.0f32-uv[1]} else {uv[1]}
+        for x in 0..2 {
+            let factor=h*(if x==0 {1.0f32-uv[0]} else {uv[0]})
+            let i=4*((start[0]+x)%edge+edge*((start[1]+y)%edge))
+            for k in 0..4 {
+                let v=tile.color[i+k].to_f32()/255.0f32
+                tint[k]+=factor*v
+                response[k]+=factor*tile.response[i+k].to_f32()/255.0f32
+            }
+        }
+    }
+    for k in 0..3 {tint[k]*=tint[k]}
+    (tint,response)
+}
+
+priv fn bake_paint(p:MeshPiece,tri:[u32;3],at:Vec3,tiles:[art.MaterialTile])->BakePaint {
+    let tex:Option<u32> = .None
+    let emissive:Option<u32> = .None
+    let relief:Option<u32> = .None
+    let repeat=1.0f32
+    let paint=BakePaint{
+        color:Vec3.new(p.color[0],p.color[1],p.color[2]),alpha:p.color[3],
+        rough:p.roughness,metal:p.metallic
+    }
+    if p.finish is .Some(f) {
+        tex=f.texture
+        emissive=f.emissive_map
+        if !(f.shading is .Some(s) && s.family==.Skin) {relief=f.relief_map}
+        repeat=f.repeat
+        paint.glow=Vec3.new(f.glow[0],f.glow[1],f.glow[2])
+    }
+    let shares=at.to_array()
+    let uv=[0.0f32;2]
+    let color=[0.0f32;4]
+    for k in 0..3 {
+        let v=tri[k].to_u64()
+        if v<p.uvs.len() {for j in 0..2 {uv[j]+=p.uvs[v][j]*shares[k]*repeat}}
+        if v<p.colors.len() {for j in 0..4 {color[j]+=p.colors[v][j].to_f32()*(shares[k]/255.0f32)}}
+    }
+    if !p.colors.is_empty() {
+        let tint=Vec3.new(color[0],color[1],color[2])
+        paint.color=paint.color*tint*tint
+        paint.alpha*=color[3]
+    }
+    for tile in tiles {
+        if tex==.Some(tile.slot) {
+            let (base,mask)=bake_rgba(tile,uv)
+            paint.color=paint.color*Vec3.new(base[0],base[1],base[2])
+            paint.alpha*=base[3]
+            paint.tilt=[(mask[0]*255.0f32-128.0f32)/127.0f32,(mask[1]*255.0f32-128.0f32)/127.0f32]
+            paint.rough*=mask[2]
+            paint.metal*=mask[3]
+        }
+        if emissive==.Some(tile.slot) {
+            let (c,_)=bake_rgba(tile,uv)
+            paint.glow=paint.glow*Vec3.new(c[0],c[1],c[2])
+        }
+        if relief==.Some(tile.slot) {
+            let (c,_)=bake_rgba(tile,uv)
+            paint.sky=c[0]
+        }
+    }
+    paint
+}

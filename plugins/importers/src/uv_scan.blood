@@ -1,0 +1,182 @@
+/// A sweep over texture and U limits work before the exact orientation
+/// tests. Keep the total counts even when overlap rows hit the page ceiling.
+namespace pe_importers
+
+struct UvAnalysis {
+    summary: std.json.Value
+    faces: Vec<UvTriangle>
+    charts: Vec<UvIsland>
+    seams: Vec<UvLink>
+    pairs: Vec<[u64; 2]>
+}
+
+priv fn uv_layer(layer: Option<u32>) -> u64 {
+    if layer is .Some(v) { v.to_u64() + 1u64 } else { 0u64 }
+}
+
+priv fn uv_sort(mut order: Vec<(u64, f32, u64)>) {
+    order.sort_by(|a, b| {
+        if a.0 != b.0 { a.0.cmp(b.0) }
+        else if a.1 < b.1 { .Less }
+        else if a.1 > b.1 { .Greater }
+        else if std.f32.to_bits(a.1) != std.f32.to_bits(b.1) {
+            std.f32.to_bits(b.1).cmp(std.f32.to_bits(a.1))
+        } else { a.2.cmp(b.2) }
+    })
+}
+
+priv fn uv_overlaps(
+    faces: [UvTriangle], mut charts: Vec<UvIsland>, mut rows: Vec<[u64; 2]>,
+) -> (u64, bool) {
+    let order = Vec.with_capacity<(u64, f32, u64)>(faces.len())
+    for i in 0u64..faces.len() {
+        if faces[i].projected > 0.0f64 { order.push((uv_layer(faces[i].layer), faces[i].lo.x, i)) }
+    }
+    uv_sort(mut order)
+    let work = 0u64
+    let count = 0u64
+    for k in 0u64..order.len() {
+        let i = order[k].2
+        let face = faces[i]
+        for at in (k + 1u64)..order.len() {
+            let j = order[at].2
+            let other = faces[j]
+            if other.layer != face.layer || other.lo.x >= face.hi.x { break }
+            work += 1u64
+            if work > UV_MAX_WORK { return (count, false) }
+            if other.lo.y >= face.hi.y || other.hi.y <= face.lo.y || !uv_intersect(face.uv, other.uv) { continue }
+            if rows.len() < UV_MAX_PAIRS { rows.push([i, j]) }
+            count += 1u64
+            charts[face.chart].overlaps += 1u64
+            if face.chart != other.chart { charts[other.chart].overlaps += 1u64 }
+        }
+    }
+    (count, true)
+}
+
+priv fn uv_padding(faces: [UvTriangle], charts: [UvIsland]) -> (f64, Option<f64>, bool) {
+    let order = Vec.with_capacity<(u64, f32, u64)>(charts.len())
+    let border = std.f64.from_bits(0x7ff0_0000_0000_0000u64)
+    for i in 0u64..charts.len() {
+        let c = charts[i]
+        order.push((uv_layer(faces[c.first].layer), c.lo.x, i))
+        let n = c.border()
+        if n < border { border = n }
+    }
+    uv_sort(mut order)
+    let gap = std.f32.from_bits(0x7f80_0000u32)
+    let work = 0u64
+    for k in 0u64..order.len() {
+        let a = charts[order[k].2]
+        for at in (k + 1u64)..order.len() {
+            let b = charts[order[at].2]
+            if order[k].0 != order[at].0 || b.lo.x - a.hi.x >= gap { break }
+            work += 1u64
+            if work > UV_MAX_WORK { return (border, .None, false) }
+            let d = b.lo.sub(a.hi).max(a.lo.sub(b.hi))
+            let distance = pe_math.f32_max(0.0f32, pe_math.f32_max(d.x, d.y))
+            if distance < gap { gap = distance }
+            if gap == 0.0f32 { return (border, .Some(0.0f64), true) }
+        }
+    }
+    let pixels: Option<f64> = if gap.is_finite() { .Some(gap.to_f64() * UV_EDGE) } else { .None }
+    (border, pixels, true)
+}
+
+priv fn uv_faces(mf: art.ModelFile, detail: bool) -> Vec<UvTriangle> fails { pe_plugin.PluginError } {
+    let stream = if detail { mf.detail } else { mf.stream }
+    let count = if detail { finest_triangles(mf) } else { stream.indices.len() / 3u64 }
+    if count > 600_000u64 {
+        fail pe_plugin.refused("invalid_request", "select the coarse LOD or prepare a variant under 600000 triangles for UV inspection", "{}")
+    }
+    let faces = Vec.with_capacity<UvTriangle>(count)
+    let pose = source_pose(mf)
+    let matrix = mo_correction(mf.model)
+    for i in 0u64..mf.model.pieces.len() {
+        let part = mf.model.pieces[i]
+        let (first, size) = mo_piece_range(mf.model, detail, i)
+        for j in 0u64..(size / 3u64) {
+            let xyz = [pe_math.Vec3.zero(); 3]
+            let uv = [pe_math.Vec2.zero(); 3]
+            for k in 0u64..3u64 {
+                let id = stream.indices[first + j * 3u64 + k]
+                let v = stream.vertices[id.to_u64()]
+                let (point, _) = mo_piece_deformed(part, mf.model.rig, stream, detail, id, pose)
+                xyz[k] = mo_model_point(matrix, part, pose, v, point)
+                uv[k] = pe_math.Vec2.from_array(v.uv)
+            }
+            faces.push(UvTriangle.new(i, part.material.texture, xyz, uv))
+        }
+    }
+    move faces
+}
+
+fn UvAnalysis.read(mf: art.ModelFile, fine: bool) -> UvAnalysis fails { pe_plugin.PluginError } {
+    let faces = uv_faces(mf, fine && mf.model.detail is .Some(_))?
+    let (charts, seams) = uv_segment(mut faces)
+    let pairs: Vec<[u64; 2]> = []
+    let (overlaps, complete) = uv_overlaps(faces.view_of(), mut charts, mut pairs)
+    let (border, gap, safe) = uv_padding(faces.view_of(), charts.view_of())
+    let layers = std.Map.new<u64, bool>()
+    let textures = 0u64
+    let degenerate = 0u64
+    let area = 0.0f64
+    let projected = 0.0f64
+    let outside = 0u64
+    let boundary = 0u64
+    let non_manifold = 0u64
+    for face in faces {
+        let layer = uv_layer(face.layer)
+        if layers.lookup(layer) is .None { layers.insert(layer, true); textures += 1u64 }
+        if face.projected == 0.0f64 { degenerate += 1u64 }
+    }
+    for c in charts { area += c.area; projected += c.projected; outside += c.outside }
+    for s in seams {
+        if s.other is .None { boundary += 1u64 }
+        if s.extra { non_manifold += 1u64 }
+    }
+    let summary = std.json.object()
+    summary.push("resolution", measure_number(UV_EDGE))
+    summary.push("textures", j_u64(textures))
+    summary.push("charts", j_u64(charts.len()))
+    summary.push("seams", j_u64(seams.len() - boundary))
+    summary.push("boundaries", j_u64(boundary))
+    summary.push("nonManifold", j_u64(non_manifold))
+    summary.push("outOfBounds", j_u64(outside))
+    summary.push("degenerateUv", j_u64(degenerate))
+    summary.push("overlapPairs", j_u64(overlaps))
+    summary.push("overlapComplete", j_bool(complete))
+    summary.push("listedPairs", j_u64(pairs.len()))
+    summary.push("areaSquareMetres", measure_number(area))
+    summary.push("uvArea", measure_number(projected))
+    if complete && overlaps == 0u64 && outside == 0u64 {
+        summary.push("coverage", measure_number(projected / (if textures > 0u64 { textures.to_f64() } else { 1.0f64 })))
+    } else { summary.push("coverage", .Null) }
+    summary.push("texelsPerMetre", uv_density(area, projected))
+    summary.push("borderPixels", if border.is_finite() { measure_number(border) } else { .Null })
+    summary.push("islandGapPixels", if gap is .Some(distance) { measure_number(distance) } else { .Null })
+    let padding = border
+    if gap is .Some(n) && n * 0.5f64 < padding { padding = n * 0.5f64 }
+    if padding < 0.0f64 { padding = 0.0f64 }
+    summary.push("safePaddingPixels", if safe && padding.is_finite() { measure_number(padding) } else { .Null })
+    UvAnalysis { summary: summary.finish(), faces, charts, pairs, seams }
+}
+
+fn UvAnalysis.len(data: UvAnalysis, table: str) -> u64 {
+    if table == "charts" { data.charts.len() } else if table == "seams" { data.seams.len() }
+    else if table == "overlaps" { data.pairs.len() } else { 1u64 }
+}
+
+fn UvAnalysis.row(data: UvAnalysis, table: str, i: u64) -> std.json.Value {
+    if table == "charts" { return data.charts[i].row(i, data.faces.view_of()) }
+    if table == "seams" { return data.seams[i].row(data.faces.view_of()) }
+    if table == "overlaps" {
+        let a = data.pairs[i][0u64]
+        let b = data.pairs[i][1u64]
+        let row = std.json.object()
+        row.push("first", data.faces[a].row(a))
+        row.push("other", data.faces[b].row(b))
+        return row.finish()
+    }
+    data.summary.clone()
+}

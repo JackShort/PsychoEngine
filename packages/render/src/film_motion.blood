@@ -1,0 +1,44 @@
+namespace pe_render
+
+/// A film motion plane always comes from the raster draw, including when a
+/// traced frame supplies its light and surface passes. Use the actual motion
+/// target (sky, transparent surfaces and particles included) and the same
+/// accumulation shader as the other host. Its units are pixels per frame.
+pub fn Painter.encode_film_motion(t: Painter, mut k: Keeper) -> Result<GpuDiagBatch, str> {
+    let result = film_motion_batch(t, mut k) catch {
+        KeepError.Full { label, wanted, left } => return .Err("film ${label} needs ${wanted} bytes of graphics memory (${left} left)")
+        KeepError.Format { label, format } => return .Err("film ${label} has unknown format ${format}")
+        e => return .Err("film motion GPU command stream error: ${e}")
+    }
+    .Ok(move result)
+}
+
+priv fn film_motion_batch(t: Painter, mut k: Keeper) -> GpuDiagBatch fails { KeepError, pe_gpu_abi.AbiError } {
+    let (w, h) = (t.drawn[0u64], t.drawn[1u64])
+    let size = w.to_u64() * h.to_u64() * 16u64
+    if size == 0u64 || size > std.u32.MAX.to_u64() { fail pe_gpu_abi.AbiError.InvalidLayout }
+    let module = k.dev.create_shader_module("film motion", WGSL_CINEMA)?
+    let pipe = k.dev.create_compute_pipeline(0u32, module, "accumulate", false)?
+    let pixels = k.buffer(.Rest, "film motion", size, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+    let read = k.buffer(.Rest, "film motion readback", size, gpu.BUF_MAP_READ)?
+    let params = k.filled(.Rest, "film sample", gpu.BUF_UNIFORM, gpu_pt_f32_to_bytes([1.0f32, 1.0f32, 1.0f32, 0.0f32]).view_of())?
+    let bind = k.dev.create_bind_group(pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [
+        view(0u32, t.canvas.motion), whole(1u32, pixels), whole(2u32, params),
+    ])?
+    let e = pe_gpu_abi.CommandEncoder.new()
+    e.begin_wide_compute("integrate film sample", .None)
+    run_program(mut e, pipe, bind)
+    e.dispatch_workgroups((w + 7u32) / 8u32, (h + 7u32) / 8u32, 1u32)
+    e.end_compute_pass()
+    e.copy_buffer_to_buffer(pixels, 0u32, read, 0u32, size.to_u32())
+    e.request_readback(DIAG_READBACK_BASE, read, 0u32, size.to_u32())
+    let _ = k.submit(e)?
+    GpuDiagBatch {
+        slots: [GpuReadbackSlot {
+            id: DIAG_READBACK_BASE, key: "velocity", row_bytes: 0u32, tight_row: 0u32, height: h, byte_len: size
+        }]
+        images: []
+        buffers: [pixels, read, params]
+        leases: [module.lease, pipe.lease, bind.lease]
+    }
+}

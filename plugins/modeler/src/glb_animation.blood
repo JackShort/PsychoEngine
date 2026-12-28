@@ -1,0 +1,146 @@
+/// Convert the same sampled channels the player consumes. glTF stores all
+/// morph weights on a node in one channel and allows cubic key triples.
+namespace pe_modeler
+
+priv fn glb_skins(mut out:GlbArchive,set:MeshSet) {
+    for skin in set.rig.skins {
+        let bytes=Vec.with_capacity<u8>(skin.joints.len()*64)
+        for matrix in skin.inverse {
+            for x in matrix.to_cols_array() {art.push_f32_le(mut bytes,x)}
+        }
+        let row=Fields.new()
+        row.put("joints",skin.joints)
+        row.put("inverseBindMatrices",glb_put(mut out,"inverseBindMatrices",move bytes,64,5126u32,"MAT4",0u32))
+        let roots=Vec.new<u64>()
+        for node in skin.joints {
+            let p=set.rig.nodes[node].parent
+            if p is .Some(up) && skin.joints.contains(up) {continue}
+            roots.push(node)
+        }
+        if roots.len()>1 {
+            let common=set.rig.nodes[roots[0]].parent
+            let same=for node in roots {if set.rig.nodes[node].parent!=common {break false}} else {true}
+            if same && common is .Some(up) {row.put("skeleton",up)}
+        }
+        out.skins.push(row.text())
+    }
+}
+
+priv struct GlbAnimation {
+    channels:Vec<str> = []
+    samplers:Vec<str> = []
+    times:Vec<Vec<f32>> = []
+    inputs:Vec<u64> = []
+}
+
+priv fn glb_channel(mut out:GlbArchive,mut anim:GlbAnimation,node:u64,path:str,curve:world.RigCurve,
+                    times:Vec<f32>,move bytes:Vec<u8>,width:u64) {
+    if times.is_empty() || bytes.is_empty() {return}
+    let known=for i in 0..anim.times.len() {if anim.times[i]==times {break i}} else {anim.times.len()}
+    if known==anim.times.len() {
+        let word=Vec.with_capacity<u8>(4*times.len())
+        let previous = -1.0f32
+        for t in times {
+            let value=if t>previous {t} else {std.f32.from_bits(previous.to_bits()+1u32)}
+            art.push_f32_le(mut word,value)
+            previous=value
+        }
+        anim.inputs.push(glb_put(mut out,"time",move word,4,5126u32,"SCALAR",0u32,false,true))
+        anim.times.push(times.clone())
+    }
+    let shape=if width==1 {"SCALAR"} else if width==4 {"VEC4"} else {"VEC3"}
+    let output=glb_put(mut out,path,move bytes,width*4,5126u32,shape,0u32)
+    let sampler=Fields.new()
+    sampler.put("input",anim.inputs[known])
+    sampler.put("output",output)
+    sampler.put("interpolation",match curve {.Step=>"STEP",.Linear=>"LINEAR",.Cubic=>"CUBICSPLINE"})
+    let channel=Fields.new()
+    channel.put("sampler",anim.samplers.len())
+    channel.raw("target","{\"node\":$node,\"path\":${std.json.encode(path)}}")
+    anim.samplers.push(sampler.text())
+    anim.channels.push(channel.text())
+}
+
+priv fn glb_weights(mut out:GlbArchive,mut anim:GlbAnimation,set:MeshSet,clip:world.RigClip,row:world.MorphRow) {
+    let channels=Vec.new<world.RigChannel>()
+    for ch in clip.channels {
+        if ch.node==row.node && ch.path is .Weights{first:_} { channels.push(ch) }
+    }
+    if channels.is_empty() || row.targets.is_empty() {return}
+    let first=channels[0]
+    let each=if first.curve==.Cubic {3u64} else {1u64}
+    let n=first.count*each
+    if n==0 || first.first+n>set.keys.len() {return}
+    let times=[set.keys[first.first+k*each+each/2].time for k in 0..first.count]
+    let same=true
+    for ch in channels {
+        if ch.curve!=first.curve || ch.count!=first.count || ch.first+n>set.keys.len() {same=false;break}
+        for k in 0..n {if set.keys[first.first+k].time!=set.keys[ch.first+k].time {same=false;break}}
+    }
+    let values=Vec.with_capacity<u8>(n*row.targets.len()*4)
+    if same {
+        for k in 0..n {
+            let current=[if k%each==each/2 {t.weight} else {0.0f32} for t in row.targets]
+            for ch in channels {
+                let .Weights{first:start}=ch.path else {continue}
+                let key=set.keys[ch.first+k]
+                for c in 0..4 {
+                    if start.to_u64()+c<current.len() {current[start.to_u64()+c]=key.value[c]}
+                }
+            }
+            for v in current {art.push_f32_le(mut values,v)}
+        }
+    } else {
+        // Different timelines cannot coexist on one glTF weights channel.
+        // Keep every original instant and sample all four-weight groups there.
+        for ch in channels {
+            let stride=if ch.curve==.Cubic {3u64} else {1u64}
+            for i in 0..ch.count {
+                let t=set.keys[ch.first+i*stride+stride/2].time
+                if !times.contains(t) {times.push(t)}
+            }
+        }
+        times.sort_by(|a,b| {if a<b {.Less} else if a>b {.Greater} else {.Equal}})
+        let tracks=world.RigTracks{exact:set.keys.clone()}
+        for time in times {
+            let current=[t.weight for t in row.targets]
+            for ch in channels {
+                let .Weights{first:start}=ch.path else {continue}
+                let value=ch.sample(tracks,time)
+                for c in 0..4 {if start.to_u64()+c<current.len() {current[start.to_u64()+c]=value[c]}}
+            }
+            for v in current {art.push_f32_le(mut values,v)}
+        }
+    }
+    glb_channel(mut out,mut anim,row.node,"weights",if same {first.curve} else {.Linear},times,move values,1)
+}
+
+priv fn glb_clips(mut out:GlbArchive,set:MeshSet)->Vec<str> {
+    let names=Vec.new<str>()
+    for clip in set.rig.clips {
+        let anim=GlbAnimation{}
+        for ch in clip.channels {
+            let path=match ch.path {.Translation=>"translation",.Rotation=>"rotation",.Scale=>"scale",.Weights{first:_}=>continue}
+            let width=if ch.path==.Rotation {4u64} else {3u64}
+            let each=if ch.curve==.Cubic {3u64} else {1u64}
+            let total=ch.count*each
+            if total==0 || ch.first+total>set.keys.len() {continue}
+            let times=[set.keys[ch.first+k*each+each/2].time for k in 0..ch.count]
+            let bytes=Vec.with_capacity<u8>(total*width*4)
+            for k in 0..total {
+                let value=set.keys[ch.first+k].value
+                for i in 0..width {art.push_f32_le(mut bytes,value[i])}
+            }
+            glb_channel(mut out,mut anim,ch.node,path,ch.curve,times,move bytes,width)
+        }
+        for row in set.rig.morphs {glb_weights(mut out,mut anim,set,clip,row)}
+        if anim.channels.is_empty() {continue}
+        let fields=Fields.new()
+        fields.put("name",clip.name)
+        fields.raw("samplers",glb_list(anim.samplers))
+        fields.raw("channels",glb_list(anim.channels))
+        out.animations.push(fields.text())
+        names.push(clip.name.clone())
+    }
+    names
+}

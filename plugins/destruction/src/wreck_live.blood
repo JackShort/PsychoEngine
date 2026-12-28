@@ -1,0 +1,209 @@
+/// Ordered damaged-model storage with an O(1) lookup table for renderer queries
+/// (`plugins/destruction/src/wreck/live.rs`, `30324edfd`), plus a monotonic sorted-key
+/// cursor (`world::shared::Along`) for walking `WreckModels.defs` in entity order.
+///
+/// Simulation and snapshots walk `rows` in deterministic entity-ID byte order.
+/// The renderer instead queries one entity at a time (including many intact ones),
+/// served directly from `slots` without binary search until membership changes.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_destruction
+
+pub struct LiveRow {
+    pub id: str
+    pub wreck: Wreck
+}
+
+pub fn LiveRow.duplicate(r: LiveRow) -> LiveRow {
+    LiveRow { id: r.id.clone(), wreck: r.wreck.duplicate() }
+}
+
+pub struct WreckLive {
+    pub rows: Vec<LiveRow>
+    priv slots: std.Map<str, u64>
+}
+
+pub fn WreckLive.new() -> WreckLive {
+    WreckLive {
+        rows: Vec.new<LiveRow>()
+        slots: std.Map.new<str, u64>()
+    }
+}
+
+pub fn WreckLive.duplicate(l: WreckLive) -> WreckLive {
+    let rows = Vec.with_capacity<LiveRow>(l.rows.len())
+    for i in 0u64..l.rows.len() { rows.push(l.rows[i].duplicate()) }
+    WreckLive { rows: move rows, slots: l.slots.clone() }
+}
+
+pub fn WreckLive.from_sorted_map(move map: pe_codec.SortedMap<Wreck>) -> WreckLive {
+    let (keys, vals) = map.into_parts()
+    let n = keys.len()
+    let rows = Vec.with_capacity<LiveRow>(n)
+    let slots = std.Map.with_capacity<str, u64>(n)
+    // Consume `keys` and `vals` in sorted order; `into_parts` preserves sorted order.
+    let i = 0u64
+    let kv = move keys
+    let vv = move vals
+    let ks_rev = Vec.with_capacity<str>(n)
+    let vs_rev = Vec.with_capacity<Wreck>(n)
+    while (try kv.pop()).ok() is .Some(k) {
+        if (try vv.pop()).ok() is .Some(v) {
+            ks_rev.push(move k)
+            vs_rev.push(move v)
+        }
+    }
+    while (try ks_rev.pop()).ok() is .Some(k) {
+        if (try vs_rev.pop()).ok() is .Some(v) {
+            let _ = slots.insert(k.clone(), i)
+            rows.push(LiveRow { id: move k, wreck: move v })
+            i += 1u64
+        }
+    }
+    WreckLive { rows: move rows, slots: move slots }
+}
+
+@inline
+pub fn WreckLive.len(l: WreckLive) -> u64 { l.rows.len() }
+
+@inline
+pub fn WreckLive.is_empty(l: WreckLive) -> bool { l.rows.is_empty() }
+
+/// Binary search position in sorted `rows` (exact `BTreeMap` byte order).
+priv fn WreckLive.position(l: WreckLive, id: str) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = l.rows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let ord = pe_codec.cmp_str_bytes(l.rows[mid].id, id)
+        if ord is .Equal { return (true, mid) }
+        if ord is .Less { lo = mid + 1u64 } else { hi = mid }
+    }
+    (false, lo)
+}
+
+/// O(1) slot lookup via `slots` map.
+@inline
+pub fn WreckLive.find(l: WreckLive, id: str) -> Option<u64> {
+    if l.rows.is_empty() { return .None }
+    l.slots.lookup(id)
+}
+
+@inline
+pub fn WreckLive.contains(l: WreckLive, id: str) -> bool {
+    l.find(id) is .Some(_)
+}
+
+/// Renderer fast-path: returns the wreck only if present and `broken`.
+pub fn WreckLive.shown(l: WreckLive, id: str) -> Option<view Wreck> {
+    if l.rows.is_empty() { return .None }
+    let .Some(idx) = l.slots.lookup(id) else { return .None }
+    if l.rows[idx].wreck.broken { .Some(l.rows[idx].wreck) } else { .None }
+}
+
+pub fn WreckLive.get_view(l: WreckLive, id: str) -> Option<view Wreck> {
+    let .Some(idx) = l.find(id) else { return .None }
+    .Some(l.rows[idx].wreck)
+}
+
+/// Ensures `id` exists in sorted order and returns its row index.
+/// Updates `slots` only when a new entity enters the live set.
+pub fn WreckLive.ensure(mut l: WreckLive, id: str, make: || -> Wreck) -> u64 {
+    if l.slots.lookup(id) is .Some(idx) { return idx }
+    let (found, at) = l.position(id)
+    if found { return at }
+    let n = l.rows.len()
+    l.rows.push(LiveRow { id: id.clone(), wreck: make() })
+    let k = n
+    while k > at {
+        l.rows.swap(k, k - 1u64)
+        k -= 1u64
+    }
+    for j in at..l.rows.len() {
+        let _ = l.slots.insert(l.rows[j].id.clone(), j)
+    }
+    at
+}
+
+/// Inserts or replaces `id` in sorted order, keeping `slots` synchronized.
+pub fn WreckLive.insert(mut l: WreckLive, move id: str, move wreck: Wreck) -> Option<Wreck> {
+    if l.slots.lookup(id) is .Some(idx) {
+        let old = std.mem.replace(mut l.rows[idx].wreck, move wreck)
+        return .Some(move old)
+    }
+    let (_, at) = l.position(id)
+    let n = l.rows.len()
+    l.rows.push(LiveRow { id: move id, wreck: move wreck })
+    let k = n
+    while k > at {
+        l.rows.swap(k, k - 1u64)
+        k -= 1u64
+    }
+    for j in at..l.rows.len() {
+        let _ = l.slots.insert(l.rows[j].id.clone(), j)
+    }
+    .None
+}
+
+/// Removes `id` while preserving sorted order and rebuilding shifted `slots`.
+pub fn WreckLive.remove(mut l: WreckLive, id: str) -> Option<Wreck> {
+    let .Some(at) = l.find(id) else { return .None }
+    let _ = l.slots.remove(id)
+    let last = l.rows.len() - 1u64
+    let k = at
+    while k < last {
+        l.rows.swap(k, k + 1u64)
+        k += 1u64
+    }
+    let .Ok(removed) = try l.rows.pop() else { return .None }
+    for j in at..l.rows.len() {
+        let _ = l.slots.insert(l.rows[j].id.clone(), j)
+    }
+    .Some(move removed.wreck)
+}
+
+pub fn WreckLive.keys_cloned(l: WreckLive) -> Vec<str> {
+    let out = Vec.with_capacity<str>(l.rows.len())
+    for i in 0u64..l.rows.len() { out.push(l.rows[i].id.clone()) }
+    out
+}
+
+/// Monotonic cursor for ordered joins over sorted key slices (`world::shared::Along`).
+/// Neighbouring keys advance linearly (up to 12 steps); sparse jumps binary-search forward.
+@derive(Copy, Eq, Show)
+pub struct SortedCursor {
+    pub pos: u64
+}
+
+pub fn SortedCursor.new() -> SortedCursor {
+    SortedCursor { pos: 0u64 }
+}
+
+pub fn SortedCursor.seek(mut c: SortedCursor, keys: [str], key: str) -> Option<u64> {
+    let n = keys.len()
+    let steps: u64 = 0u64
+    while steps < 12u64 && c.pos < n {
+        let ord = pe_codec.cmp_str_bytes(keys[c.pos], key)
+        if ord is .Equal {
+            let found = c.pos
+            c.pos += 1u64
+            return .Some(found)
+        }
+        if ord is .Greater { return .None }
+        c.pos += 1u64
+        steps += 1u64
+    }
+    if c.pos >= n { return .None }
+    let lo = c.pos
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if pe_codec.cmp_str_bytes(keys[mid], key) is .Less { lo = mid + 1u64 } else { hi = mid }
+    }
+    c.pos = lo
+    if lo < n && keys[lo] == key {
+        c.pos = lo + 1u64
+        .Some(lo)
+    } else {
+        .None
+    }
+}

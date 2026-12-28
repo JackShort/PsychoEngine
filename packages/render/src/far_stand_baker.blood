@@ -1,0 +1,162 @@
+/// Draw each distinct distant model into a sheet of 8 by 8 views. Keep the
+/// outline at full resolution, normals at half, and wind weights at quarter.
+namespace pe_render
+
+@derive(Copy)
+struct StandBaker {
+    paint: pe_gpu_abi.RenderPipeline
+    color: pe_gpu_abi.RenderPipeline
+    form: pe_gpu_abi.RenderPipeline
+    weight: pe_gpu_abi.RenderPipeline
+}
+
+fn StandBaker.new(mut k: Keeper) -> StandBaker fails { pe_gpu_abi.AbiError } {
+    let module = k.dev.create_shader_module("far pictures", unlit_text([WGSL_FAR_VIEWS, WGSL_FAR_BAKE]))?
+    let rgba = pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA8UNORM }
+    let rg = pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RG8UNORM }
+    let paint = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "far pictures", vertex: module, vertex_entry: "model", fragment: .Some(module), fragment_entry: "paint"
+        targets: [rgba, rgba, rg]
+        depth: .Some(pe_gpu_abi.DepthState { format: pe_gpu_abi.FMT_DEPTH32FLOAT, write: true, compare: pe_gpu_abi.CMP_GREATER })
+    })?
+    let color = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "far colors", vertex: module, vertex_entry: "whole", fragment: .Some(module), fragment_entry: "halve_color", targets: [rgba]
+    })?
+    let form = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "far shapes", vertex: module, vertex_entry: "whole", fragment: .Some(module), fragment_entry: "halve", targets: [rgba]
+    })?
+    let weight = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "far weights", vertex: module, vertex_entry: "whole", fragment: .Some(module), fragment_entry: "halve", targets: [rg]
+    })?
+    k.let_go([module.lease])
+    StandBaker { paint, color, form, weight }
+}
+
+@derive(Copy)
+struct StandPicture {
+    edge: u32
+    maps: u64
+    uniform: pe_gpu_abi.Buffer
+    color: pe_gpu_abi.Image
+    form: pe_gpu_abi.Image
+    weight: pe_gpu_abi.Image
+    group: pe_gpu_abi.BindGroup
+}
+
+fn StandPicture.release(p: StandPicture, mut k: Keeper) {
+    k.let_go([p.group.lease])
+    k.release_buffer(.Rest, p.uniform)
+    k.release(.Textures, p.color)
+    k.release(.Textures, p.form)
+    k.release(.Textures, p.weight)
+}
+
+fn StandShape.uniform(s: StandShape, edge: u32) -> Vec<u8> {
+    let buf = Vec.with_capacity<u8>(48u64)
+    for f in s.centre.extend(std.f32.sqrt(s.wide * s.wide + s.high * s.high)).to_array() { far_push_f32_le(mut buf, f) }
+    for f in [s.wide, s.high, edge.to_f32(), s.frequency] { far_push_f32_le(mut buf, f) }
+    for f in s.sway.to_array() { far_push_f32_le(mut buf, f) }
+    move buf
+}
+
+fn StandShape.piece_rows(s: StandShape, textures: TextureStore) -> Vec<u8> {
+    let buf = Vec.with_capacity<u8>(s.pieces.len() * 256u64)
+    for p in s.pieces {
+        let t = p.place
+        let normal = pe_math.Mat3.from_cols(t.x_axis.truncate(), t.y_axis.truncate(), t.z_axis.truncate()).inverse().transpose()
+        let amplitude = if p.wind is .Some(w) && s.sway.w > 0.0f32 { w.amplitude / s.sway.w } else { 0.0f32 }
+        let turn = pe_math.Mat4.from_cols(normal.x_axis.extend(amplitude), normal.y_axis.extend(0.0f32), normal.z_axis.extend(0.0f32), pe_math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32))
+        for f in t.to_cols_array() { far_push_f32_le(mut buf, f) }
+        for f in turn.to_cols_array() { far_push_f32_le(mut buf, f) }
+        for f in p.paint.tint.mul(p.paint.color).extend(p.paint.roughness).to_array() { far_push_f32_le(mut buf, f) }
+        let (layer, first) = if p.paint.texture is .Some(i) { (i.to_f32(), textures.base_row(i)[1u64]) } else { (-1.0f32, 0.0f32) }
+        for f in [layer, first, p.paint.cutoff, p.paint.repeat] { far_push_f32_le(mut buf, f) }
+        for _i in 0u64..24u64 { far_push_u32_le(mut buf, 0u32) }
+    }
+    move buf
+}
+
+fn stand_sheet(mut k: Keeper, label: str, width: u32, mips: u32, format: u32) -> pe_gpu_abi.Image fails { KeepError, pe_gpu_abi.AbiError } {
+    let depth = format == pe_gpu_abi.FMT_DEPTH32FLOAT
+    let usage = if depth { gpu.TEX_RENDER_ATTACHMENT } else { gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED }
+    k.image(.Textures, label, pe_gpu_abi.ImageDesc { width, height: width, mips, format, usage })?
+}
+
+fn stand_mip(mut k: Keeper, image: pe_gpu_abi.Image, mip: u32) -> pe_gpu_abi.ImageView fails { pe_gpu_abi.AbiError } {
+    let v = k.dev.create_image_view(image, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D, mip, mips: 1u32 })?
+    k.let_go([v.lease])
+    v
+}
+
+fn stand_halve(mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, pipe: pe_gpu_abi.RenderPipeline, image: pe_gpu_abi.Image, from: u32, dest: pe_gpu_abi.Image, to: u32) fails { pe_gpu_abi.AbiError } {
+    let source = stand_mip(mut k, image, from)?
+    let target = stand_mip(mut k, dest, to)?
+    let group = k.dev.create_bind_group(pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [view(0u32, source)])?
+    e.begin_wide_pass("far pictures, smaller", [pe_gpu_abi.PassColor { view: target.id }], .None, pe_gpu_abi.PassExtra {})
+    e.set_render_pipeline(pipe)
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, [])
+    e.draw(3u32, 1u32, 0u32, 0u32)
+    e.end_render_pass()
+    k.let_go([group.lease])
+}
+
+fn StandBaker.bake(
+    baker: StandBaker, mut k: Keeper, geometry: ModelGeometry, textures: TextureStore, samplers: Samplers,
+    layout: pe_gpu_abi.BindGroupLayout, s: StandShape, edge: u32, maps: u64,
+) -> StandPicture fails { KeepError, pe_gpu_abi.AbiError } {
+    let width = edge * STAND_FRAMES
+    let rgba = pe_gpu_abi.FMT_RGBA8UNORM
+    let rg = pe_gpu_abi.FMT_RG8UNORM
+    let color = stand_sheet(mut k, "far colors", width, STAND_LEVELS, rgba)?
+    let form = stand_sheet(mut k, "far shapes", width / 2u32, STAND_LEVELS - 1u32, rgba)?
+    let full = stand_sheet(mut k, "far shapes, full", width, 1u32, rgba)?
+    let weights = stand_sheet(mut k, "far weights", width, 2u32, rg)?
+    let depth = stand_sheet(mut k, "far depth", width, 1u32, pe_gpu_abi.FMT_DEPTH32FLOAT)?
+    let bends = s.sway.w > 0.0f32
+    let weight = stand_sheet(mut k, "far weights, small", if bends { width / 4u32 } else { 1u32 }, 1u32, rg)?
+    let uniform = k.filled(.Rest, "far look", gpu.BUF_UNIFORM, s.uniform(edge))?
+    let rows = k.filled(.Rest, "far pieces", gpu.BUF_UNIFORM, s.piece_rows(textures))?
+    let colors = stand_mip(mut k, color, 0u32)?
+    let forms = stand_mip(mut k, full, 0u32)?
+    let speeds = stand_mip(mut k, weights, 0u32)?
+    let z = stand_mip(mut k, depth, 0u32)?
+    let e = pe_gpu_abi.CommandEncoder.new()
+    e.begin_wide_pass("far pictures", [
+        pe_gpu_abi.PassColor { view: colors.id }
+        pe_gpu_abi.PassColor { view: forms.id }
+        pe_gpu_abi.PassColor { view: speeds.id }
+    ], .Some(pe_gpu_abi.PassDepth { view: z.id, store: pe_gpu_abi.STORE_DISCARD }), pe_gpu_abi.PassExtra {})
+    e.set_render_pipeline(baker.paint)
+    e.set_index_buffer(geometry.indices, .U32, 0u32, 0u32)
+    for i in 0u64..s.pieces.len() {
+        let piece = s.pieces[i]
+        let row = pe_gpu_abi.BindGroupEntry { binding: 1u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: rows.id, offset: i.to_u32() * 256u32, size: 160u32 }
+        let group = k.dev.create_bind_group(baker.paint.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [
+            whole(0u32, uniform), row, view(2u32, textures.seen[0u64]), sampler(3u32, samplers.tile), whole(60u32, geometry.vertices)
+        ])?
+        e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, [])
+        e.draw_indexed(piece.count, STAND_FRAMES * STAND_FRAMES, piece.first, 0i32, 0u32)
+        k.let_go([group.lease])
+    }
+    e.end_render_pass()
+    for i in 1u32..STAND_LEVELS { stand_halve(mut k, mut e, baker.color, color, i - 1u32, color, i)? }
+    stand_halve(mut k, mut e, baker.form, full, 0u32, form, 0u32)?
+    for i in 1u32..(STAND_LEVELS - 1u32) { stand_halve(mut k, mut e, baker.form, form, i - 1u32, form, i)? }
+    if bends {
+        stand_halve(mut k, mut e, baker.weight, weights, 0u32, weights, 1u32)?
+        stand_halve(mut k, mut e, baker.weight, weights, 1u32, weight, 0u32)?
+    }
+    k.release(.Textures, full)
+    k.release(.Textures, weights)
+    k.release(.Textures, depth)
+    k.release_buffer(.Rest, rows)
+    let _ = k.submit(e)?
+    let c = k.dev.create_image_view(color, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    let f = k.dev.create_image_view(form, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    let w = k.dev.create_image_view(weight, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?
+    let group = k.dev.create_bind_group(layout.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        whole(0u32, uniform), view(1u32, c), view(2u32, f), sampler(3u32, samplers.smooth), view(4u32, w)
+    ])?
+    k.let_go([c.lease, f.lease, w.lease])
+    StandPicture { edge, maps, uniform, color, form, weight, group }
+}

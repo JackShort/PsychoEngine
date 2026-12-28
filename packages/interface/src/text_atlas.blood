@@ -68,6 +68,34 @@ pub fn Raster.rasterize_indexed(r: Raster, id: u16, px: f32) -> (GlyphMetrics, V
     }
 }
 
+pub fn Raster.lookup_variation(r: Raster, cp: u32, selector: u32) -> Option<u16> {
+    match r {
+        .Native(o) => o.index_variation(cp, selector)
+        .Masks(_) => .None
+    }
+}
+
+pub fn Raster.colr_layers(r: Raster, id: u16) -> Vec<ColrLayer> {
+    match r {
+        .Native(o) => o.colr_layers(id)
+        .Masks(_) => Vec.new<ColrLayer>()
+    }
+}
+
+pub fn Raster.rasterize_color(r: Raster, id: u16, px: f32, foreground: [f32; 4]) -> Option<ColorGlyphBitmap> {
+    match r {
+        .Native(o) => o.rasterize_color(id, px, foreground)
+        .Masks(_) => .None
+    }
+}
+
+pub fn Raster.rasterize_bitmap_color(r: Raster, id: u16, px: f32) -> Option<ColorGlyphBitmap> {
+    match r {
+        .Native(o) => o.rasterize_bitmap_color(id, px)
+        .Masks(_) => .None
+    }
+}
+
 priv fn has_uirg_magic(bytes: [u8]) -> bool {
     if bytes.len() < 8u64 { return false }
     for i in 0u64..8u64 {
@@ -249,6 +277,8 @@ pub fn strip_outline_tables(bytes: [u8]) -> Vec<u8> fails { UiError } {
             || tag_eq(bytes, off, 118u8, 104u8, 101u8, 97u8) // vhea
             || tag_eq(bytes, off, 118u8, 109u8, 116u8, 120u8) // vmtx
             || tag_eq(bytes, off, 66u8, 65u8, 83u8, 69u8) // BASE
+            || tag_eq(bytes, off, 67u8, 79u8, 76u8, 82u8) // COLR
+            || tag_eq(bytes, off, 67u8, 80u8, 65u8, 76u8) // CPAL
         if !keep { continue }
         let start = read_u32_be(bytes, off + 8u64).to_u64()
         let len = read_u32_be(bytes, off + 12u64).to_u64()
@@ -304,9 +334,17 @@ pub fn bake_glyph_atlas(bytes: [u8], em: u16) -> Vec<u8> fails { UiError } {
     let charset_gid = Vec.new<u16>()
     let shown = Vec.filled<bool>(gcount.to_u64(), false)
     if gcount > 0u16 { shown[0u64] = true }
-    // Scan BMP + common supplementary symbols
+    // Scan BMP + SMP emoji planes (U+1F000..U+1FAFF)
     for cp in 0u32..0x10000u32 {
         if cp >= 0xd800u32 && cp <= 0xdfffu32 { continue }
+        let gid = outlines.index(cp)
+        if gid != 0u16 {
+            charset_cp.push(cp)
+            charset_gid.push(gid)
+            if gid.to_u64() < shown.len() { shown[gid.to_u64()] = true }
+        }
+    }
+    for cp in 0x1f000u32..0x1fb00u32 {
         let gid = outlines.index(cp)
         if gid != 0u16 {
             charset_cp.push(cp)

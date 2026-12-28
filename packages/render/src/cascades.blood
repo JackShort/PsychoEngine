@@ -65,7 +65,7 @@ pub fn orthographic_reverse_rh(left: f32, right: f32, bottom: f32, top: f32, nea
 @deterministic
 pub fn cascade_light_basis(sun: pe_math.Vec3) -> pe_math.Mat4 {
     let up = if std.f32.abs(sun.y) > 0.992f32 { pe_math.Vec3.unit_z() } else { pe_math.Vec3.unit_y() }
-    pe_math.Mat4.look_at_rh(pe_math.Vec3.zero(), sun.neg(), up)
+    pe_math.Mat4.look_to_rh(pe_math.Vec3.zero(), sun.neg(), up)
 }
 
 /// Depth reach of a distant cascade (`cascades.rs::reach`).
@@ -146,6 +146,8 @@ pub struct OrthoFrustum {
     /// Plants cast from where they stand without wind. A live distant layer sets it, because
     /// there they sway by less than a texel or little more, and its depth can then be kept.
     pub calm: bool
+    /// Zero follows the camera. Positive only on requested live distant sun layers.
+    pub caster_texels_per_m: f32 = 0.0f32
     pub gather: SunGather = .All
     /// The frame that gathered the still casters of the kept depth. It counts from one.
     pub kept: u32 = 0u32
@@ -284,9 +286,26 @@ pub fn CascadePlan.new(compact: bool, offline: bool, cascades: bool, soft: bool)
     CascadePlan { distant, interval, blocker_taps: bt, filter_taps: ft }
 }
 
+/// Applies the independent `outerSunCascade` shading override (ER-127) while keeping the profile's
+/// texel budget, refresh schedule, filters and near detail intact.
+pub fn CascadePlan.with_outer(p: CascadePlan, offline: bool, outer: Option<bool>) -> CascadePlan {
+    let out = p
+    if !offline && out.distant > 0u32 {
+        if outer is .Some(wide) {
+            out.distant = if wide { 2u32 } else { 1u32 }
+        }
+    }
+    out
+}
+
 /// Cascades that the shader walks, including the near and far pair.
 pub fn CascadePlan.count(p: CascadePlan) -> u32 {
     2u32 + p.distant
+}
+
+/// World-space width in metres of distant sun cascade `layer` (`cascades.rs::Plan::width`).
+pub fn CascadePlan.width(layer: u64) -> f32 {
+    DISTANT_WIDTHS[layer]
 }
 
 /// A layer renders when its turn comes, on a cut, or when it has no depth yet. Offsetting by the

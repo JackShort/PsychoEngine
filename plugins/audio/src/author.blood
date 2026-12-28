@@ -2,7 +2,9 @@
 /// Registers all 8 non-colliding `audio.*` commands (`describe`, `validate`, `edit`,
 /// `analyze`, `arrange`, `configure`, `clear`, `probe`), all 5 Venom `@component`
 /// schemas (`audio.Emitter`, `audio.Zone`, `audio.Portal`, `audio.Barrier`, `audio.Listener`),
-/// `scene.patch` ops, and `Grant` enforcement.
+/// `scene.patch` ops, `Grant` enforcement, and real `AuthorCtx` project record/file/stored
+/// integration (`game.json`, `scenes/<scene>.scene.json`, `assets/<id>.asset.json`, `ctx.stored`,
+/// `ctx.file`, `ctx.write`, `ctx.keep`).
 /// 1:1 port of `plugins/audio/src/author.rs` (`f51dca77f`).
 /// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI).
 namespace pe_audio
@@ -74,6 +76,66 @@ pub fn audio_command_defs() -> Vec<pe_plugin.CommandDef> {
     out
 }
 
+priv fn str_to_bytes_vec(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out = Vec.with_capacity<u8>(b.len())
+    for i in 0u64..b.len() { out.push(b[i]) }
+    out
+}
+
+priv fn json_obj_set_key(obj: std.json.Value, key: str, move val: std.json.Value) -> std.json.Value {
+    let out = JObj.new()
+    let replaced = false
+    if obj is .Object { keys, values } {
+        let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+        for i in 0u64..n {
+            if keys[i] == key {
+                out.put(key, jclone(val))
+                replaced = true
+            } else {
+                out.put(keys[i], jclone(values[i]))
+            }
+        }
+    }
+    if !replaced { out.put(key, move val) }
+    out.build()
+}
+
+priv fn json_obj_remove_key(obj: std.json.Value, key: str) -> (std.json.Value, bool) {
+    let out = JObj.new()
+    let removed = false
+    if obj is .Object { keys, values } {
+        let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+        for i in 0u64..n {
+            if keys[i] == key {
+                removed = true
+            } else {
+                out.put(keys[i], jclone(values[i]))
+            }
+        }
+    }
+    (out.build(), removed)
+}
+
+priv fn check_level_in_game(game: std.json.Value, level_opt: Option<str>) -> Option<str> fails { pe_plugin.PluginError } {
+    let .Some(level_id) = level_opt else { return .None }
+    let play_v = jget(game, "play")
+    let levels_v: Option<std.json.Value> = match play_v { .Some(pv) => jget(pv, "levels"), .None => .None }
+    let scenes_v: Option<std.json.Value> = match levels_v { .Some(lv) => jget(lv, "scenes"), .None => .None }
+    let .Some(scenes) = scenes_v else {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "set level.configure first" }
+    }
+    if !jhas(scenes, level_id) {
+        fail pe_plugin.PluginError.ValidationFailed { reason: "unknown level ${level_id}" }
+    }
+    if jget(scenes, level_id) is .Some(lv_entry) {
+        if jget(lv_entry, "scene") is .Some(sv) && jas_str(sv) is .Some(sn) {
+            return .Some(move sn)
+        }
+    }
+    .Some(level_id.clone())
+}
+
 priv fn decode_inline_file_val(val: std.json.Value, id: str) -> Vec<u8> fails { AudioError } {
     if jas_str(val) is .Some(b64) {
         return pe_codec.base64_decode(b64) catch {
@@ -86,45 +148,108 @@ priv fn decode_inline_file_val(val: std.json.Value, id: str) -> Vec<u8> fails { 
     fail audio_err("files.${id} must be a base64 string or JSON document")
 }
 
-priv fn resolve_inline_files(args: std.json.Value) -> pe_codec.SortedMap<Vec<u8>> fails { AudioError } {
+/// Resolves cooker `files` supporting inline `{base64|json}` AND real project assets (`{asset: id}`
+/// via `ctx.record("assets/<id>.asset.json")` + `ctx.stored(digest, format)` / `ctx.file(source)`)
+/// and direct project files (`{path: "..."}` via `ctx.file(path)`).
+priv fn resolve_files_ctx(
+    mut ctx: pe_plugin.AuthorCtx,
+    args: std.json.Value,
+) -> pe_codec.SortedMap<Vec<u8>> fails { pe_plugin.PluginError } {
     let out = pe_codec.SortedMap.new<Vec<u8>>()
     let .Some(fv) = jget(args, "files") else { return out }
     match fv {
         .Object { keys, values } => {
             let n = if keys.len() < values.len() { keys.len() } else { values.len() }
             for i in 0u64..n {
-                let bytes = decode_inline_file_val(values[i], keys[i])?
+                let bytes = decode_inline_file_val(values[i], keys[i]) catch {
+                    AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
                 let _ = out.insert(keys[i].clone(), move bytes)
             }
         }
         .List { items } => {
             for i in 0u64..items.len() {
                 let entry = items[i]
-                let id = jreq_str(entry, "id", "files[]")?
+                let id = jreq_str(entry, "id", "files[]") catch {
+                    AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
                 let bytes: Vec<u8> = if jget(entry, "base64") is .Some(bv) && jas_str(bv) is .Some(b64) {
-                    pe_codec.base64_decode(b64) catch { std.Malformed => fail audio_err("files.${id}: invalid base64") }
+                    pe_codec.base64_decode(b64) catch {
+                        std.Malformed => fail pe_plugin.PluginError.ValidationFailed { reason: "files.${id}: invalid base64" }
+                    }
                 } else if jget(entry, "json") is .Some(jv) {
                     jencode_canonical_bytes(jv)
+                } else if jget(entry, "asset") is .Some(av) && jas_str(av) is .Some(asset_id) {
+                    let .Some(asset_rec) = ctx.record("assets/${asset_id}.asset.json")? else {
+                        fail pe_plugin.PluginError.ValidationFailed { reason: "unknown project audio asset ${asset_id}" }
+                    }
+                    let asset_v = jparse_str(asset_rec) catch {
+                        AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid asset ${asset_id}: ${message}" }
+                    }
+                    let dig = match jget(asset_v, "digest") { .Some(v) => jas_str(v) ?? "", .None => "" }
+                    let fmt = match jget(asset_v, "format") { .Some(v) => jas_str(v) ?? "wav", .None => "wav" }
+                    let src_path = match jget(asset_v, "source") { .Some(v) => jas_str(v) ?? "", .None => "" }
+                    if dig.len() > 0u64 {
+                        match ctx.stored(dig, fmt)? {
+                            .Some(raw) => move raw
+                            .None => if src_path.len() > 0u64 {
+                                let .Some(ftxt) = ctx.file(src_path)? else {
+                                    fail pe_plugin.PluginError.ValidationFailed { reason: "missing stored bytes for audio asset ${asset_id}" }
+                                }
+                                str_to_bytes_vec(ftxt)
+                            } else {
+                                fail pe_plugin.PluginError.ValidationFailed { reason: "missing stored bytes for audio asset ${asset_id}" }
+                            }
+                        }
+                    } else if src_path.len() > 0u64 {
+                        let .Some(ftxt) = ctx.file(src_path)? else {
+                            fail pe_plugin.PluginError.ValidationFailed { reason: "missing source file ${src_path} for audio asset ${asset_id}" }
+                        }
+                        str_to_bytes_vec(ftxt)
+                    } else {
+                        fail pe_plugin.PluginError.ValidationFailed { reason: "asset ${asset_id} has neither digest nor source" }
+                    }
+                } else if jget(entry, "path") is .Some(pv) && jas_str(pv) is .Some(fpath) {
+                    let .Some(ftxt) = ctx.file(fpath)? else {
+                        fail pe_plugin.PluginError.ValidationFailed { reason: "files.${id}: project file '${fpath}' not found" }
+                    }
+                    str_to_bytes_vec(ftxt)
                 } else {
-                    fail audio_err("files.${id} requires base64 or json")
+                    fail pe_plugin.PluginError.ValidationFailed { reason: "files.${id} requires base64, json, asset, or path" }
                 }
                 if jget(entry, "sha256") is .Some(sv) && jas_str(sv) is .Some(expected) {
                     let actual = pe_codec.sha256(bytes.view_of())
                     if actual != expected {
-                        fail audio_err("files.${id} SHA-256 mismatch: expected ${expected}, got ${actual}")
+                        fail pe_plugin.PluginError.ValidationFailed { reason: "files.${id} SHA-256 mismatch: expected ${expected}, got ${actual}" }
                     }
                 }
                 let _ = out.insert(move id, move bytes)
             }
         }
-        _ => fail audio_err("files must be an object map or array of {id, base64|json}")
+        _ => fail pe_plugin.PluginError.ValidationFailed { reason: "files must be an object map or array of {id, base64|json|asset|path}" }
     }
     out
 }
 
-priv fn dispatch_cook_cmd(method: str, raw_args: std.json.Value) -> std.json.Value fails { AudioError } {
-    let include_b64 = jopt_bool_field(raw_args, "includeBase64", false, "audio.${method}")?
-    let files = resolve_inline_files(raw_args)?
+priv fn product_format_from_mime(mime: str) -> str {
+    if mime == "audio/wav" { return "wav" }
+    if mime == "image/png" { return "png" }
+    if mime == "application/json" { return "json" }
+    "bin"
+}
+
+priv fn dispatch_cook_cmd_ctx(
+    mut ctx: pe_plugin.AuthorCtx,
+    method: str,
+    raw_args: std.json.Value,
+) -> std.json.Value fails { pe_plugin.PluginError } {
+    let include_b64 = jopt_bool_field(raw_args, "includeBase64", false, "audio.${method}") catch {
+        AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+    }
+    let keep_products = jopt_bool_field(raw_args, "keepProducts", false, "audio.${method}") catch {
+        AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+    }
+    let files = resolve_files_ctx(mut ctx, raw_args)?
     let inner_args: std.json.Value = match jget(raw_args, "args") {
         .Some(inner) => move inner
         .None => match raw_args {
@@ -133,7 +258,7 @@ priv fn dispatch_cook_cmd(method: str, raw_args: std.json.Value) -> std.json.Val
                 let n = if keys.len() < values.len() { keys.len() } else { values.len() }
                 for i in 0u64..n {
                     let k = keys[i]
-                    if k != "files" && k != "includeBase64" {
+                    if k != "files" && k != "includeBase64" && k != "keepProducts" {
                         o.put(k, jclone(values[i]))
                     }
                 }
@@ -142,7 +267,9 @@ priv fn dispatch_cook_cmd(method: str, raw_args: std.json.Value) -> std.json.Val
             _ => jclone(raw_args)
         }
     }
-    let (report, products) = cook_handler(method, inner_args, files)?
+    let (report, products) = cook_handler(method, inner_args, files) catch {
+        AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+    }
     if method == "validate" { return report }
     let out_prods = JObj.new()
     for i in 0u64..products.len() {
@@ -151,6 +278,12 @@ priv fn dispatch_cook_cmd(method: str, raw_args: std.json.Value) -> std.json.Val
         entry.put("mime", jstr(p.mime))
         entry.put("bytes", ju64(p.data.len()))
         entry.put("sha256", jstr(pe_codec.sha256(p.data.view_of())))
+        if keep_products {
+            let copy = Vec.with_capacity<u8>(p.data.len())
+            for bi in 0u64..p.data.len() { copy.push(p.data[bi]) }
+            let digest = ctx.keep(product_format_from_mime(p.mime), move copy)
+            entry.put("digest", jstr(digest))
+        }
         if p.mime == "application/json" {
             if (try jparse_bytes(p.data.view_of())) is .Ok(parsed) {
                 entry.put("json", move parsed)
@@ -164,6 +297,96 @@ priv fn dispatch_cook_cmd(method: str, raw_args: std.json.Value) -> std.json.Val
     out.put("report", move report)
     out.put("products", out_prods.build())
     out.build()
+}
+
+/// Builds a real `AudioProject` from `game.json` and `scenes/<scene>.scene.json` records via `AuthorCtx`.
+priv fn load_audio_project_from_ctx(
+    mut ctx: pe_plugin.AuthorCtx,
+    level_opt: Option<str>,
+) -> AudioProject fails { pe_plugin.PluginError } {
+    let proj = AudioProject.blank()
+    let game_rec = ctx.record("game.json")?
+    if game_rec is .None {
+        if ctx.plugin_configs.get_view("audio") is .Some(cfg_txt) {
+            if (try jparse_str(cfg_txt.to_owned())) is .Ok(cv) {
+                let _ = proj.plugin_configs.insert("audio", move cv)
+            }
+        }
+        return proj
+    }
+    let .Some(game_txt) = game_rec else { return proj }
+    let game = jparse_str(game_txt) catch {
+        AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid game.json: ${message}" }
+    }
+    let scene_override = check_level_in_game(game, level_opt)?
+    if jget(game, "seed") is .Some(sv) && jas_u64(sv) is .Some(su) { proj.seed = su.to_u32() }
+    if jget(game, "pluginConfigs") is .Some(pcfgs) && pcfgs is .Object { keys, values } {
+        let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+        for i in 0u64..n {
+            let _ = proj.plugin_configs.insert(keys[i].clone(), jclone(values[i]))
+        }
+    }
+    if jget(game, "play") is .Some(pl) {
+        if jget(pl, "audio") is .Some(pa) { proj.play_audio = .Some(move pa) }
+    }
+    if jget(game, "budgets") is .Some(bv) {
+        if jget(bv, "profile") is .Some(pv) && jas_str(pv) is .Some(ps) && ps == "web" {
+            proj.web_constrained = true
+        }
+    }
+    if jget(game, "terrain") is .Some(tv) {
+        if jget(tv, "form") is .Some(fv) && jas_str(fv) is .Some(fs) && fs == "flat" {
+            proj.terrain_flat = true
+        }
+        if jget(tv, "elevation") is .Some(ev) && jas_f32(ev) is .Some(ef) {
+            proj.terrain_elevation = ef
+        }
+    }
+    let scene_name = match scene_override {
+        .Some(sn) => move sn
+        .None => match jget(game, "scene") { .Some(sv) => jas_str(sv) ?? "main", .None => "main" }
+    }
+    if ctx.record("scenes/${scene_name}.scene.json")? is .Some(scene_txt) {
+        if (try jparse_str(scene_txt)) is .Ok(scene_v) {
+            if jget(scene_v, "entities") is .Some(.List { items }) {
+                for i in 0u64..items.len() {
+                    let ent_v = items[i]
+                    let eid = match jget(ent_v, "id") { .Some(v) => jas_str(v) ?? "", .None => "" }
+                    if eid.is_empty() { continue }
+                    let pos: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                    if jget(ent_v, "components") is .Some(comps) {
+                        if jget(comps, "Transform") is .Some(tr) {
+                            if jget(tr, "translation") is .Some(tv) {
+                                if (try jparse_vec3(tv, "translation")) is .Ok(p) { pos = p }
+                            }
+                        }
+                        let ae = AudioEntity.new(eid, pos)
+                        if jget(comps, "PluginData") is .Some(.Object { keys: pks, values: pvs }) {
+                            let pn = if pks.len() < pvs.len() { pks.len() } else { pvs.len() }
+                            for k in 0u64..pn {
+                                if pks[k].starts_with("audio.") {
+                                    let _ = ae.plugin_data.insert(pks[k].clone(), jclone(pvs[k]))
+                                }
+                            }
+                        }
+                        if jget(comps, "Extensions") is .Some(ext) {
+                            if jget(ext, "audio") is .Some(.Object { keys: eks, values: evs }) {
+                                let en = if eks.len() < evs.len() { eks.len() } else { evs.len() }
+                                for k in 0u64..en {
+                                    let full_key = "audio.${eks[k]}"
+                                    if !ae.plugin_data.contains(full_key) {
+                                        let _ = ae.plugin_data.insert(move full_key, jclone(evs[k]))
+                                    }
+                                }
+                            }
+                        }
+                        proj.entities.push(move ae)
+                    }
+                }
+            }
+        }
+    }
+    proj
 }
 
 /// Apply `audio.configure` or `audio.clear` directly to an `AudioProject` (`scene.patch`).
@@ -330,13 +553,17 @@ impl pe_plugin.AuthorPlugin for AudioAuthorPlugin {
             return jencode_canonical(rep)
         }
         if cmd == "audio.validate" || cmd == "audio.edit" || cmd == "audio.analyze" || cmd == "audio.arrange" {
+            if cmd == "audio.edit" {
+                if jget(args, "mode") is .Some(mv) && jas_str(mv) is .Some(ms) && ms == "gridLoop" {
+                    let res = dispatch_grid_loop_ctx(mut ctx, args)?
+                    return jencode_canonical(res)
+                }
+            }
             let short = if cmd == "audio.validate" { "validate" }
                 else if cmd == "audio.edit" { "edit" }
                 else if cmd == "audio.analyze" { "analyze" }
                 else { "arrange" }
-            let res = dispatch_cook_cmd(short, args) catch {
-                AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
-            }
+            let res = dispatch_cook_cmd_ctx(mut ctx, short, args)?
             return jencode_canonical(res)
         }
         if cmd == "audio.configure" {
@@ -350,16 +577,55 @@ impl pe_plugin.AuthorPlugin for AudioAuthorPlugin {
             cfg.validate() catch {
                 AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
             }
-            let _ = ctx.plugin_configs.insert("audio", jencode_canonical(cfg.to_json()))
+            let level_opt: Option<str> = match jget(args, "level") { .Some(v) => jas_str(v), .None => .None }
+            let cfg_val = cfg.to_json()
+            let cfg_str = jencode_canonical(jclone(cfg_val))
+
+            // Read & update real `game.json` project record via `AuthorCtx`!
+            if ctx.record("game.json")? is .Some(game_txt) {
+                let game = jparse_str(game_txt) catch {
+                    AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid game.json: ${message}" }
+                }
+                let _ = check_level_in_game(game, match level_opt { .Some(l) => .Some(l.clone()), .None => .None })?
+                let pcfgs = match jget(game, "pluginConfigs") {
+                    .Some(pc) => if pc.is_object() { pc } else { jobj_empty() }
+                    .None => jobj_empty()
+                }
+                let pcfgs2 = json_obj_set_key(pcfgs, "audio", move cfg_val)
+                let game2 = json_obj_set_key(game, "pluginConfigs", move pcfgs2)
+                ctx.write("game.json", jencode_canonical(game2))
+            }
+            let _ = ctx.plugin_configs.insert("audio", move cfg_str)
             let o = JObj.new()
             o.put("revision", jstr(ctx.revision)); o.put("op", jstr(cmd)); o.put("enabled", jbool(cfg.enabled))
+            o.put("music", jbool(cfg.music is .Some(_))); o.put("acoustics", jbool(cfg.acoustics is .Some(_)))
             o.put("zones", ju64(cfg.zones.len())); o.put("soundscapes", ju64(cfg.soundscapes.len()))
+            o.put("graphs", ju64(cfg.graphs.len())); o.put("presets", ju64(cfg.presets.len()))
             return jencode_canonical(o.build())
         }
         if cmd == "audio.clear" {
             ctx.require_grant(.Stage, cmd)?
-            if ctx.plugin_configs.remove("audio") is .None {
-                fail pe_plugin.PluginError.ValidationFailed { reason: "no configured audio plugin config to clear" }
+            let level_opt: Option<str> = match jget(args, "level") { .Some(v) => jas_str(v), .None => .None }
+            if ctx.record("game.json")? is .Some(game_txt) {
+                let game = jparse_str(game_txt) catch {
+                    AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid game.json: ${message}" }
+                }
+                let _ = check_level_in_game(game, match level_opt { .Some(l) => .Some(l.clone()), .None => .None })?
+                let pcfgs = match jget(game, "pluginConfigs") {
+                    .Some(pc) => if pc.is_object() { pc } else { jobj_empty() }
+                    .None => jobj_empty()
+                }
+                let (pcfgs2, removed) = json_obj_remove_key(pcfgs, "audio")
+                if !removed {
+                    fail pe_plugin.PluginError.ValidationFailed { reason: "no configured audio plugin config to clear" }
+                }
+                let game2 = json_obj_set_key(game, "pluginConfigs", move pcfgs2)
+                ctx.write("game.json", jencode_canonical(game2))
+                let _ = ctx.plugin_configs.remove("audio")
+            } else {
+                if ctx.plugin_configs.remove("audio") is .None {
+                    fail pe_plugin.PluginError.ValidationFailed { reason: "no configured audio plugin config to clear" }
+                }
             }
             let o = JObj.new()
             o.put("revision", jstr(ctx.revision)); o.put("op", jstr(cmd)); o.put("cleared", jbool(true))
@@ -367,12 +633,8 @@ impl pe_plugin.AuthorPlugin for AudioAuthorPlugin {
         }
         if cmd == "audio.probe" {
             ctx.require_grant(.Read, cmd)?
-            let proj = AudioProject.blank()
-            if ctx.plugin_configs.get_view("audio") is .Some(cfg_txt) {
-                if (try jparse_str(cfg_txt.to_owned())) is .Ok(cv) {
-                    let _ = proj.plugin_configs.insert("audio", move cv)
-                }
-            }
+            let level_opt: Option<str> = match jget(args, "level") { .Some(v) => jas_str(v), .None => .None }
+            let proj = load_audio_project_from_ctx(mut ctx, level_opt)?
             let rep = probe_audio_project(proj, ctx.revision, args) catch {
                 AudioError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
             }

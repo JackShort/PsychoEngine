@@ -1,0 +1,202 @@
+/// Evaluate candidates in order against the unmodified body. A rejected
+/// candidate cannot reserve a name, hide geometry or contribute credits.
+namespace pe_importers
+
+struct ChAddition {
+    slot: str
+    pairs: Vec<ChPair>
+    tracks: ChSocketTracks
+    maps: Vec<Vec<u8>>
+    choice: std.json.Value
+    alignment: std.json.Value
+    ignored: u64
+    digest: str
+    hide: Vec<bool>
+}
+
+fn ch_model(mut ctx: pe_plugin.AuthorCtx,asset: std.json.Value,id: str) -> art.ModelFile fails { pe_plugin.PluginError } {
+    let loaded = load_project_model_asset(mut ctx, asset, id)?
+    move loaded.model_file
+}
+
+fn ch_limits(choice: std.json.Value,kit: ChSkeleton,measures: std.json.Value) -> f32 fails { pe_plugin.PluginError } {
+    if choice.get_view("reference") is .Some(.Str { value }) && value!=kit.reference {
+        fail ch_error("different reference skeleton")
+    }
+    let tolerance=mo_json_f32(choice,"tolerance",0.02f32)
+    if tolerance<0.0f32 || tolerance>1.0f32 { fail ch_error("fit tolerance must be in 0..1 m") }
+    let fit=ch_map(choice,"fit")?
+    let values=ch_get(measures,"values")
+    for i in 0u64..fit.len() {
+        let name=fit.keys_view()[i]
+        let .List { items }=fit.val(i) else { fail ch_error("invalid fit interval for ${name}") }
+        if items.len()!=2u64 { fail ch_error("invalid fit interval for ${name}") }
+        let lo=ch_f32(items[0],name)?
+        let hi=ch_f32(items[1],name)?
+        if lo>hi { fail ch_error("invalid fit interval for ${name}") }
+        let .Some(v)=values.get_view(name) else { fail ch_error("unavailable measurement ${name}") }
+        let n=ch_f32(v,name)?
+        if n<lo || n>hi {
+            let measured=ch_fixed(n,5u64)
+            let a=pe_codec.fmt_f32_shortest(lo)
+            let b=pe_codec.fmt_f32_shortest(hi)
+            fail ch_error("${name} ${measured} m outside [${a}, ${b}]")
+        }
+    }
+    tolerance
+}
+
+fn ch_trial(
+    mut ctx: pe_plugin.AuthorCtx,body: art.ModelFile,rest: world.RigPose,profile: std.json.Value,
+    kit: ChSkeleton,measures: std.json.Value,capacity: ChClipSpace,mut trials: ChTrials,mut remaining: u64,
+    slot: str,asset: std.json.Value,option: std.json.Value,
+) -> ChAddition fails { pe_plugin.PluginError } {
+    let choice=option.clone()
+    let tolerance=ch_limits(choice,kit,measures)?
+    let hidden=Vec.filled<bool>(body.model.pieces.len(),false)
+    let regions=ch_get(profile,"regions")
+    let hide=ch_texts(choice,"hide")?
+    for label in hide {
+        let .Some(set)=regions.get_view(label) else { fail ch_error("unknown region ${label}") }
+        let list=ch_indices(set,hidden.len(),"region")?
+        for i in list { hidden[i]=true }
+    }
+    let kind=mo_json_str(choice,"kind","")
+    let socket=mo_json_str(choice,"socket","")
+    let map=ch_read_map(choice,"map")?
+    let mount: Option<u64> = .None
+    let parent=0u64
+    if !(ch_get(choice,"socket") is .Null) {
+        let .Some(s)=kit.sockets.get_view(socket) else { fail ch_error("unavailable socket ${socket}") }
+        if !s.accepts.is_empty() && !ch_contains(s.accepts.view_of(),kind) {
+            let types=""
+            for ty in s.accepts { if !types.is_empty() { types.push(", ") }; types.push(ty) }
+            fail ch_error("socket ${socket} accepts ${types}")
+        }
+        if map.len()!=0u64 { fail ch_error("joint maps apply only to skinned outfits") }
+        mount=.Some(s.node)
+        parent=s.parent
+    }
+    if !(ch_get(choice,"kind") is .Null) { ch_id(kind)? }
+    let scale=pe_math.Vec3.from_array(ch_vector(choice,"scale",[1.0f32;3])?)
+    let translation=pe_math.Vec3.from_array(ch_vector(choice,"translation",[0.0f32;3])?)
+    if scale.min_element()<0.0001f32 || scale.max_element()>10000.0f32 || translation.abs().max_element()>1000.0f32 {
+        fail ch_error("invalid part placement")
+    }
+    let place=pe_math.Mat4.from_scale_rotation_translation(scale,ch_rotation(ch_quaternion(choice)?)?,translation)
+    let id=mo_json_str(choice,"asset","")
+    let donor=ch_model(mut ctx,asset,id)?
+    let pose=ch_rest(donor)
+    let list=ch_indices(ch_get(choice,"pieces"),donor.model.pieces.len(),"pieces") catch {
+        _ => fail ch_error("select unique existing donor pieces")
+    }
+    if list.is_empty() { fail ch_error("select unique existing donor pieces") }
+    let lookup=ch_lookup(donor)
+    let pairs=Vec.with_capacity<ChPair>(list.len())
+    let alignment=if mount is .Some(node) {
+        let xf=place.mul_mat4(mo_correction(donor.model))
+        for i in list {
+            let raw=ch_pair(donor,i,mut lookup)
+            if raw.skin is .Some(_) { fail ch_error("a socket needs rigid geometry. Omit socket to bind a weighted outfit") }
+            let local=if raw.node is .Some(n) { pose.nodes[n] } else { pe_math.Mat4.identity() }
+            raw.bake(xf.mul_mat4(local))?
+            if raw.low.targets.is_empty() && raw.high.targets.is_empty() { raw.node=.Some(node) }
+            pairs.push(move raw)
+        }
+        let row=std.json.object()
+        row.push("mode",j_str("socket"))
+        row.push("node",j_u64(node))
+        row.push("parent",j_u64(parent))
+        row.push("placement",ch_numbers(place.to_cols_array()))
+        row.finish()
+    } else {
+        let outfit=ChOutfit.new(body,donor,kit,place,map,tolerance)?
+        for i in list {
+            let raw=ch_pair(donor,i,mut lookup)
+            outfit.bind(body.model.rig,rest,donor.model.rig,kit,mut raw)?
+            pairs.push(move raw)
+        }
+        outfit.finish(body.model.rig,donor.model.rig)?
+    }
+    let clips=ch_read_map(choice,"clips")?
+    let tracks=capacity.select(donor,pairs.view_of(),mount is .Some(_),clips)?
+    if clips.len()!=0u64 { alignment=imp_json_obj_set(alignment,"clips",ch_text_map(clips)) }
+    if ch_get(choice,"maxCrossingTriangles").as_u64() is .Some(limit) {
+        let fit=trials.check(body,rest,hidden.view_of(),pairs.view_of(),donor,pose,mount,limit)?
+        alignment=imp_json_obj_set(alignment,"bindFit",fit)
+    }
+    let maps=move donor.maps
+    let style=ch_get(choice,"material")
+    if !(style is .Null) {
+        let all=ch_indices(.Null,pairs.len(),"pieces")?
+        ch_paint(mut ctx,mut maps,mut pairs,all.view_of(),mut style,mut remaining)?
+        choice=imp_json_obj_set(choice,"material",style)
+    }
+    ChAddition {
+        slot: slot.clone(),pairs: move pairs,tracks: move tracks,maps: move maps,choice: move choice,
+        alignment: move alignment,ignored: donor.model.rig.clips.len()-clips.len(),digest: mo_json_str(asset,"digest",""),
+        hide: move hidden
+    }
+}
+
+struct ChSelection {
+    additions: Vec<ChAddition> = []
+    attempts: Vec<std.json.Value> = []
+    issues: Vec<std.json.Value> = []
+    hidden: Vec<bool>
+    remaining: u64 = 134217728u64
+}
+
+fn ch_rejected(asset: str,reason: str) -> std.json.Value {
+    let row=std.json.object()
+    row.push("asset",j_str(asset))
+    row.push("reason",j_str(reason))
+    row.finish()
+}
+
+fn ch_select(
+    mut ctx: pe_plugin.AuthorCtx,mut inputs: ModelInputs,body: art.ModelFile,rest: world.RigPose,
+    profile: std.json.Value,kit: ChSkeleton,measures: std.json.Value,slots: [ChSlot],
+) -> ChSelection fails { pe_plugin.PluginError } {
+    let selection=ChSelection { hidden: Vec.filled<bool>(body.model.pieces.len(),false) }
+    let capacity=ChClipSpace.of(body,kit)
+    let trials=ChTrials {}
+    for slot in slots {
+        let chosen: std.json.Value = .Null
+        let log=Vec.new<std.json.Value>()
+        for choice in slot.options {
+            let id=mo_json_str(choice,"asset","")
+            let .Some(asset)=ch_asset_record(mut ctx,id)? else {
+                log.push(ch_rejected(id,"missing_asset"))
+                continue
+            }
+            let charge=mo_json_u64(asset,"bytes",0u64)
+            if charge>selection.remaining { fail ch_error("assembly exceeds 128 MiB of attempted input reads") }
+            selection.remaining-=charge
+            let result=try ch_trial(mut ctx,body,rest,profile,kit,measures,capacity,mut trials,mut selection.remaining,slot.name,asset,choice)
+            match move result {
+                .Err(.Refused { message,.. }) => { log.push(ch_rejected(id,message)) }
+                .Err(e) => fail move e
+                .Ok(addition) => {
+                    capacity.reserve(addition.tracks)
+                    for i in 0u64..selection.hidden.len() { if addition.hide[i] { selection.hidden[i]=true } }
+                    inputs.include(mut ctx,id)?
+                    let paint=ch_get(addition.choice,"material")
+                    if paint.get_view("surface") is .Some(.Str { value }) { inputs.include(mut ctx,value)? }
+                    chosen=j_str(id)
+                    selection.additions.push(move addition)
+                    break
+                }
+            }
+        }
+        let o=std.json.object()
+        o.push("slot",j_str(slot.name))
+        o.push("optional",j_bool(slot.optional))
+        o.push("selected",chosen)
+        o.push("rejected",j_list(move log))
+        let row=o.finish()
+        if chosen is .Null && !slot.optional { selection.issues.push(row.clone()) }
+        selection.attempts.push(move row)
+    }
+    move selection
+}

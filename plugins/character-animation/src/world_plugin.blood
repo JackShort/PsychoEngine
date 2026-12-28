@@ -1,0 +1,504 @@
+/// Character animation, locomotion, full-body IK, spatial attention, active ragdolls,
+/// ensembles, and facial speech/dialogue as a live plugin of a game's world
+/// (`packages/world/src/plugin_contract.blood`, 1:1 with `impl SimPlugin for AnimationPlugin`
+/// in `origin/main:plugins/character-animation/src/sim.rs`).
+///
+/// Exposes `pe_animation.SimState` (`pe_plugin.PluginState` with byte-exact `PEAN` v1 snapshots
+/// + `world.PluginServices` providing `fn joint(...)` as the real `PoseProvider` cross-domain
+/// service!) and `pe_animation.Sim<O>` (`world.WorldPlugin<SimState, O>`) so `world.Run` drives
+/// all 25 components against real `world.Terrain`, real `world.Physics` (raycasts, capsule
+/// overlaps, and dynamic PD forces/torques/impulses), and real `world.Poses` (including
+/// `writePresentation` IK/look write-back), with zero-cost dormancy, `@world_coord` `shift_frame`,
+/// `snapshot`/`restore` + `refresh`, and all 32 script methods.
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_animation
+
+pub struct SimState {
+    pub anim: AnimationState
+}
+
+@derive(Copy)
+pub struct Sim<O> {}
+
+pub fn SimState.duplicate(s: SimState) -> SimState {
+    let raw = pe_plugin.PluginState.snapshot(s.anim)
+    let fresh = AnimationState.default()
+    let _ = try pe_plugin.PluginState.restore(mut fresh, raw.view_of())
+    SimState { anim: move fresh }
+}
+
+// ============================================================================
+// Bridging `world.Poses` <-> `pe_codec.SortedMap<AnimPresentation>`
+// ============================================================================
+
+priv fn anim_poses_from_world(poses: world.Poses) -> pe_codec.SortedMap<AnimPresentation> {
+    let out = pe_codec.SortedMap.with_capacity<AnimPresentation>(poses.len())
+    for i in 0u64..poses.len() {
+        let .Some(id) = poses.key_at(i) else { continue }
+        let .Some(ap) = poses.val_at_view(i) else { continue }
+        let pres = AnimPresentation {
+            translation: ap.at.translation
+            rotation: ap.at.rotation
+            scale: ap.at.scale
+            ik: Vec.new<AnimVisualIk>()
+            look: Vec.new<AnimVisualLook>()
+        }
+        let _ = out.insert(id.to_owned(), move pres)
+    }
+    out
+}
+
+priv fn sync_anim_presentation_to_world_poses(
+    anim_poses: pe_codec.SortedMap<AnimPresentation>,
+    mut poses: world.Poses,
+) {
+    for i in 0u64..anim_poses.len() {
+        let .Some(id_view) = anim_poses.key_at(i) else { continue }
+        let .Some(pres) = anim_poses.val_at_view(i) else { continue }
+        let id = id_view.to_owned()
+        let .Some(who) = poses.ref_of(id) else { continue }
+        let has_new = !pres.ik.is_empty() || !pres.look.is_empty()
+        let had_old = match poses.at(who) {
+            .Some(ap) => match ap.animation {
+                .Some(a) => !a.ik.is_empty() || !a.look.is_empty()
+                .None => false
+            }
+            .None => false
+        }
+        if !has_new && !had_old { continue }
+        let _ = poses.edit(who, { mut pose: world.ActorPose =>
+            let anim = match pose.animation {
+                .Some(existing) => existing.clone()
+                .None => world.Animation {}
+            }
+            let ik_out = Vec.with_capacity<world.LimbTarget>(pres.ik.len())
+            for j in 0u64..pres.ik.len() {
+                let it = pres.ik[j]
+                ik_out.push(world.LimbTarget {
+                    root: it.root.clone()
+                    joint: it.joint.clone()
+                    end: it.end.clone()
+                    target: it.target
+                    pole: it.pole
+                    weight: it.weight
+                })
+            }
+            let look_out = Vec.with_capacity<world.LookTarget>(pres.look.len())
+            for j in 0u64..pres.look.len() {
+                let it = pres.look[j]
+                look_out.push(world.LookTarget {
+                    node: it.node.clone()
+                    axis: it.axis
+                    target: it.target
+                    weight: it.weight
+                    limit: it.limit
+                })
+            }
+            anim.ik = move ik_out
+            anim.look = move look_out
+            pose.animation = .Some(move anim)
+        })
+    }
+}
+
+priv fn anim_refused(e: AnimError) -> pe_plugin.PluginError {
+    .ValidationFailed { reason: e.message.clone() }
+}
+
+// ============================================================================
+// All 32 Script Method Descriptors (18 Commands + 14 Queries, 1:1 with `sim.rs`)
+// ============================================================================
+
+pub fn anim_world_methods() -> Vec<world.PluginMethod> {
+    [
+        world.PluginMethod {
+            name: "steer", command: true
+            about: r##"Steer a Performer actor's locomotion velocity, facing, style, and holdFeet."##
+            args_json: r##"{"type":"object","required":["actor"],"properties":{"actor":{"type":"string"},"velocity":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"facing":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"style":{"type":"number","minimum":0,"maximum":1},"holdFeet":{"type":"integer","minimum":0,"maximum":3}}}"##
+            result_json: r##"{"type":"object","required":["accepted"],"properties":{"accepted":{"type":"boolean"}}}"##
+        },
+        world.PluginMethod {
+            name: "speak", command: true
+            about: r##"Trigger a timed 8-viseme speech track on a Performer actor."##
+            args_json: r##"{"type":"object","required":["actor","speech"],"properties":{"actor":{"type":"string"},"speech":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"minItems":8,"maxItems":8},"speechRate":{"type":"number","minimum":0.1,"maximum":4}}}"##
+            result_json: r##"{"type":"object","required":["accepted"],"properties":{"accepted":{"type":"boolean"}}}"##
+        },
+        world.PluginMethod {
+            name: "reset", command: true
+            about: r##"Reset Performer, Posture, Mover, and Dialogue runtime state for an actor."##
+            args_json: r##"{"type":"object","required":["actor"],"properties":{"actor":{"type":"string"}}}"##
+            result_json: r##"{"type":"object","required":["accepted"],"properties":{"accepted":{"type":"boolean"}}}"##
+        },
+        world.PluginMethod {
+            name: "articulate", command: false
+            about: r##"Evaluate 4-channel viseme mouth weights at a given time in seconds."##
+            args_json: r##"{"type":"object","required":["seconds","speech"],"properties":{"seconds":{"type":"number"},"speech":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"minItems":8,"maxItems":8}}}"##
+            result_json: r##"{"type":"object","properties":{"mouth":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"active":{"type":"integer"},"valid":{"type":"boolean"}}}"##
+        },
+        world.PluginMethod {
+            name: "inspect", command: false
+            about: r##"Inspect the latest solved locomotion, wrist, torso, and face channels of a Performer."##
+            args_json: r##"{"type":"object","required":["actor"],"properties":{"actor":{"type":"string"}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "reach", command: true
+            about: r##"Assign or update an end-effector IK goal on a Posture chain slot."##
+            args_json: r##"{"type":"object","required":["actor","id","slot"],"properties":{"actor":{"type":"string"},"id":{"type":"integer","minimum":1,"maximum":16777215},"slot":{"type":"integer","minimum":0,"maximum":127},"space":{"type":"integer","minimum":0,"maximum":3},"relativeTo":{"type":["string","null"]},"point":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"orientation":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"weight":{"type":"number","minimum":0,"maximum":1},"priority":{"type":"integer","minimum":0,"maximum":255},"tolerance":{"type":"number","minimum":0.0001,"maximum":10},"fadeTicks":{"type":"integer","minimum":0,"maximum":600},"releaseTicks":{"type":"integer","minimum":0,"maximum":600}}}"##
+            result_json: r##"{"type":"object","required":["accepted","code"],"properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "release", command: true
+            about: r##"Fade out and release an active Posture IK goal by constraint id."##
+            args_json: r##"{"type":"object","required":["actor","id"],"properties":{"actor":{"type":"string"},"id":{"type":"integer","minimum":1,"maximum":16777215},"fadeTicks":{"type":"integer","minimum":0,"maximum":600}}}"##
+            result_json: r##"{"type":"object","required":["accepted","code"],"properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "grip", command: true
+            about: r##"Set finger and thumb curl weights on an active Posture IK goal."##
+            args_json: r##"{"type":"object","required":["actor","id"],"properties":{"actor":{"type":"string"},"id":{"type":"integer","minimum":1,"maximum":16777215},"name":{"type":"integer"},"fingers":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"thumb":{"type":"number","minimum":0,"maximum":1}}}"##
+            result_json: r##"{"type":"object","required":["accepted","code"],"properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "constraint", command: false
+            about: r##"Inspect the active IK goal, error, and convergence state on a Posture slot."##
+            args_json: r##"{"type":"object","required":["actor","slot"],"properties":{"actor":{"type":"string"},"slot":{"type":"integer","minimum":0,"maximum":127}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "joint", command: false
+            about: r##"Inspect base and solved local position/rotation of a single Rig joint."##
+            args_json: r##"{"type":"object","required":["actor","index"],"properties":{"actor":{"type":"string"},"index":{"type":"integer","minimum":0,"maximum":1023}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "intent", command: true
+            about: r##"Write 6x vec4 motion-matching intent inputs on a Mover actor."##
+            args_json: r##"{"type":"object","required":["actor","input"],"properties":{"actor":{"type":"string"},"input":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"minItems":6,"maxItems":6}}}"##
+            result_json: r##"{"type":"object","required":["accepted","code"],"properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "match", command: false
+            about: r##"Run a read-only motion-matching search query for a Mover actor."##
+            args_json: r##"{"type":"object","required":["actor"],"properties":{"actor":{"type":"string"}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "clocks", command: false
+            about: r##"Batch-read clip clocks and contact masks for Mover/Follower actors."##
+            args_json: r##"{"type":"object","required":["actors"],"properties":{"actors":{"type":"array","items":{"type":["string","null"]},"maxItems":32}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "gazeState", command: false
+            about: r##"Inspect solved gaze filter state, target bearing, and marker observations."##
+            args_json: r##"{"type":"object","required":["actor"],"properties":{"actor":{"type":"string"}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "enter", command: true
+            about: r##"Preflight and start a synchronized multi-actor Ensemble sequence."##
+            args_json: r##"{"type":"object","required":["group","occurrence"],"properties":{"group":{"type":"string"},"occurrence":{"type":"integer","minimum":1,"maximum":16777215}}}"##
+            result_json: r##"{"type":"object","required":["accepted","code"],"properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "interrupt", command: true
+            about: r##"Begin smooth exit release for an active Ensemble occurrence."##
+            args_json: r##"{"type":"object","required":["group","occurrence"],"properties":{"group":{"type":"string"},"occurrence":{"type":"integer","minimum":1,"maximum":16777215}}}"##
+            result_json: r##"{"type":"object","required":["accepted","code"],"properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "retime", command: true
+            about: r##"Seek cursor or scale playback speed on an active Ensemble occurrence."##
+            args_json: r##"{"type":"object","required":["group","occurrence"],"properties":{"group":{"type":"string"},"occurrence":{"type":"integer","minimum":1,"maximum":16777215},"tick":{"type":"number","minimum":-1,"maximum":86400},"speed":{"type":"number","minimum":0,"maximum":4}}}"##
+            result_json: r##"{"type":"object","required":["accepted","code"],"properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "phase", command: false
+            about: r##"Inspect playback status, cursor, phase, and raised markers of an Ensemble."##
+            args_json: r##"{"type":"object","required":["group"],"properties":{"group":{"type":"string"}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "physical", command: true
+            about: r##"Blend physical Drive limbs or full ragdoll with optional handoff impulse."##
+            args_json: r##"{"type":"object","required":["actor","mask"],"properties":{"actor":{"type":"string"},"mask":{"type":"integer","minimum":0,"maximum":4294967295},"all":{"type":"boolean"},"bodies":{"type":"array","items":{"type":"integer","minimum":0,"maximum":255}},"strength":{"type":"number","minimum":0,"maximum":1},"ticks":{"type":"integer","minimum":0,"maximum":600},"linear":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"angular":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}}}"##
+            result_json: r##"{"type":"object","required":["accepted","code"],"properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "recover", command: true
+            about: r##"Initiate floor-clearance check and recovery transition from full ragdoll."##
+            args_json: r##"{"type":"object","required":["actor"],"properties":{"actor":{"type":"string"},"ticks":{"type":"integer","minimum":2,"maximum":600}}}"##
+            result_json: r##"{"type":"object","required":["accepted","code"],"properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "physicalState", command: false
+            about: r##"Inspect Puppet actuation mode, recovery clip, clearance status, and heading."##
+            args_json: r##"{"type":"object","required":["actor"],"properties":{"actor":{"type":"string"}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "line", command: true
+            about: r##"Select an Utterance line, quality tier, and playback clock on a Dialogue actor."##
+            args_json: r##"{"type":"object","required":["actor","line"],"properties":{"actor":{"type":"string"},"line":{"type":"string"},"quality":{"type":"integer","minimum":1,"maximum":3},"allowed":{"type":"integer","minimum":0,"maximum":7},"source":{"type":"number","minimum":0,"maximum":86400},"speed":{"type":"number","minimum":0,"maximum":4}}}"##
+            result_json: r##"{"type":"object","required":["accepted","code"],"properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "transport", command: true
+            about: r##"Seek, pause, or scale playback speed on a Dialogue actor."##
+            args_json: r##"{"type":"object","required":["actor"],"properties":{"actor":{"type":"string"},"source":{"type":"number","minimum":-1,"maximum":86400},"speed":{"type":"number","minimum":0,"maximum":4},"pause":{"type":"boolean"}}}"##
+            result_json: r##"{"type":"object","required":["accepted","code"],"properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "gaze", command: true
+            about: r##"Set Dialogue face gaze aim vector and head tracking weight."##
+            args_json: r##"{"type":"object","required":["actor","aim"],"properties":{"actor":{"type":"string"},"aim":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"headWeight":{"type":"number","minimum":0,"maximum":1}}}"##
+            result_json: r##"{"type":"object","required":["accepted","code"],"properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "expression", command: true
+            about: r##"Set Dialogue mood vector and manual blink weight."##
+            args_json: r##"{"type":"object","required":["actor","mood"],"properties":{"actor":{"type":"string"},"mood":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"blink":{"type":"number","minimum":0,"maximum":1}}}"##
+            result_json: r##"{"type":"object","required":["accepted","code"],"properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "direct", command: true
+            about: r##"Apply a timed fade override to one of the 4 Dialogue output channels."##
+            args_json: r##"{"type":"object","required":["actor","channel","value"],"properties":{"actor":{"type":"string"},"channel":{"type":"integer","minimum":0,"maximum":3},"value":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"mask":{"type":"integer","minimum":1,"maximum":15},"ticks":{"type":"integer","minimum":1,"maximum":36000},"fadeTicks":{"type":"integer","minimum":0,"maximum":600}}}"##
+            result_json: r##"{"type":"object","required":["accepted","code"],"properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "face", command: false
+            about: r##"Inspect active Dialogue quality, viseme mouth, expression, eyes, and gesture."##
+            args_json: r##"{"type":"object","required":["actor"],"properties":{"actor":{"type":"string"}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "sampleBone", command: false
+            about: r##"Read current and previous world-space 4x4 joint matrices for an animated actor."##
+            args_json: r##"{"type":"object","required":["actor","node"],"properties":{"actor":{"type":"string"},"node":{"type":"integer","minimum":0,"maximum":1023},"asset":{"type":"integer"},"part":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "presentation", command: false
+            about: r##"Read compact locomotion, posture, pose-input, and voice presentation summary."##
+            args_json: r##"{"type":"object","required":["actor"],"properties":{"actor":{"type":"string"}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "readComponent", command: false
+            about: r##"Read a character-animation component on an entity as JSON (or null)."##
+            args_json: r##"{"type":"object","required":["entity","component"],"properties":{"entity":{"type":"string"},"component":{"type":"string"}}}"##
+            result_json: r##"{}"##
+        },
+        world.PluginMethod {
+            name: "members", command: false
+            about: r##"List sorted entity IDs carrying a specific character-animation component."##
+            args_json: r##"{"type":"object","required":["component"],"properties":{"component":{"type":"string"}}}"##
+            result_json: r##"{"type":"array","items":{"type":"string"}}"##
+        },
+        world.PluginMethod {
+            name: "writeComponent", command: true
+            about: r##"Merge a JSON patch into a character-animation component on an entity."##
+            args_json: r##"{"type":"object","required":["entity","component","patch"],"properties":{"entity":{"type":"string"},"component":{"type":"string"},"patch":{"type":"object"}}}"##
+            result_json: r##"{"type":"object","required":["accepted"],"properties":{"accepted":{"type":"boolean"}}}"##
+        },
+    ]
+}
+
+// ============================================================================
+// Trait Implementations (`PluginState`, `PluginServices`, `WorldPlugin`)
+// ============================================================================
+
+impl pe_plugin.PluginState for SimState {
+    fn snapshot(s: SimState) -> Vec<u8> {
+        pe_plugin.PluginState.snapshot(s.anim)
+    }
+
+    fn restore(mut s: SimState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        pe_plugin.PluginState.restore(mut s.anim, bytes)?
+    }
+}
+
+/// Real `PoseProvider` cross-domain service exposed to sibling plugins (`cloth`, `vfx`,
+/// `audio`, `cameras`, `destruction`) through `world.PluginServices.joint`!
+impl world.PluginServices for SimState {
+    fn joint(s: SimState, entity: str, joint: u32) -> Option<pe_math.Mat4> {
+        pe_plugin.PoseProvider.joint_world_matrix(s.anim, entity, joint)
+    }
+}
+
+impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
+    fn id(_p: Sim<O>) -> str { PLUGIN_ID }
+
+    fn dependencies(_p: Sim<O>) -> Vec<str> { Vec.new<str>() }
+
+    fn optional_dependencies(_p: Sim<O>) -> Vec<str> { Vec.new<str>() }
+
+    fn is_active(_p: Sim<O>, project: world.Project) -> bool {
+        let cfg_opt: Option<str> = match project.game.plugin_configs.get_view(PLUGIN_ID) {
+            .Some(raw) => .Some(raw.to_owned())
+            .None => .None
+        }
+        anim_is_active_json(cfg_opt)
+    }
+
+    fn validate_project(_p: Sim<O>, project: world.Project) -> Vec<world.Issue> {
+        validate_world_anim_project(project)
+    }
+
+    fn components(_p: Sim<O>) -> Vec<world.PluginComponent> { script_components() }
+
+    fn methods(_p: Sim<O>) -> Vec<world.PluginMethod> {
+        anim_world_methods()
+    }
+
+    fn start(
+        _p: Sim<O>,
+        project: world.Project,
+        config_json: str,
+        seed: u32,
+        terrain: world.Terrain,
+    ) -> SimState fails { pe_plugin.PluginError } {
+        let trimmed = config_json.trim()
+        let cfg = if trimmed.is_empty() || trimmed == "null" || trimmed == "true" {
+            AnimationConfig.default()
+        } else {
+            AnimationConfig.from_json_str(trimmed) catch { e => fail anim_refused(e) }
+        }
+        let anim = AnimationState.from_world_project(project, move cfg, seed, terrain) catch {
+            e => fail anim_refused(e)
+        }
+        SimState { anim: move anim }
+    }
+
+    fn pre_physics(
+        _p: Sim<O>,
+        mut state: SimState,
+        at: world.PluginTick,
+        _terrain: world.Terrain,
+        _others: O,
+        mut physics: world.Physics,
+        mut poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        let anim_phys = AnimPhysics.from_world(physics)
+        let anim_poses = anim_poses_from_world(poses)
+        state.anim.pre_physics_world(at.tick, at.dt, at.seed, mut anim_phys, anim_poses) catch {
+            e => fail anim_refused(e)
+        }
+        // Flush every PD force, torque, impulse, and angular impulse applied by Puppet/Drive
+        // onto the real `world.Physics` bodies!
+        for i in 0u64..anim_phys.applied_actions.len() {
+            let (bid, act) = anim_phys.applied_actions[i]
+            let world_act = match act {
+                .Force { value } => world.BodyAction.Force { v: value }
+                .Torque { value } => world.BodyAction.Torque { w: value }
+                .Impulse { value } => world.BodyAction.Impulse { v: value }
+                .AngularImpulse { value } => world.BodyAction.AngularImpulse { w: value }
+            }
+            let _ = physics.apply(bid, world_act)
+        }
+    }
+
+    fn animation(
+        _p: Sim<O>,
+        mut state: SimState,
+        at: world.PluginTick,
+        terrain: world.Terrain,
+        _others: O,
+        mut physics: world.Physics,
+        mut poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        let anim_phys = AnimPhysics.from_world(physics)
+        let anim_terrain = AnimTerrain.of_world(terrain)
+        let anim_poses = anim_poses_from_world(poses)
+        state.anim.animation_world(at.tick, at.dt, at.seed, anim_phys, anim_terrain, mut anim_poses) catch {
+            e => fail anim_refused(e)
+        }
+        if state.anim.config.write_presentation {
+            sync_anim_presentation_to_world_poses(anim_poses, mut poses)
+        }
+    }
+
+    fn post_physics(
+        _p: Sim<O>,
+        mut state: SimState,
+        at: world.PluginTick,
+        terrain: world.Terrain,
+        _others: O,
+        mut physics: world.Physics,
+        mut poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        let anim_phys = AnimPhysics.from_world(physics)
+        let anim_terrain = AnimTerrain.of_world(terrain)
+        let anim_poses = anim_poses_from_world(poses)
+        state.anim.post_physics_world(at.tick, at.seed, anim_phys, anim_terrain, anim_poses) catch {
+            e => fail anim_refused(e)
+        }
+    }
+
+    fn shift_frame(_p: Sim<O>, mut state: SimState, delta: [f32; 3]) fails { pe_plugin.PluginError } {
+        state.anim.shift(delta)
+    }
+
+    fn refresh(
+        _p: Sim<O>,
+        mut state: SimState,
+        _terrain: world.Terrain,
+        physics: world.Physics,
+        poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        if state.anim.pose_cache.is_empty() && !state.anim.postures.is_empty() {
+            let anim_phys = AnimPhysics.from_world(physics)
+            let anim_poses = anim_poses_from_world(poses)
+            let authored = pe_codec.SortedMap.with_capacity<ActorPose>(anim_poses.len())
+            for i in 0u64..anim_poses.len() {
+                if anim_poses.key_at(i) is .Some(id_v) {
+                    let id = id_v.to_owned()
+                    if actor_pose(id, anim_phys, anim_poses) is .Some(ap) {
+                        let _ = authored.insert(move id, ap)
+                    }
+                }
+            }
+            state.anim.seed_bind_poses(authored)
+        } else {
+            state.anim.sync_anchor()
+        }
+    }
+
+    fn query(
+        _p: Sim<O>,
+        state: SimState,
+        method: str,
+        args_json: str,
+        at: world.PluginTick,
+        _terrain: world.Terrain,
+        _others: O,
+        physics: world.Physics,
+        poses: world.Poses,
+    ) -> str fails { pe_plugin.PluginError } {
+        let anim_phys = AnimPhysics.from_world(physics)
+        let anim_poses = anim_poses_from_world(poses)
+        state.anim.script_query(method, args_json, at.tick, anim_phys, anim_poses) catch {
+            e => fail anim_refused(e)
+        }
+    }
+
+    fn command(
+        _p: Sim<O>,
+        mut state: SimState,
+        method: str,
+        args_json: str,
+        at: world.PluginTick,
+        _terrain: world.Terrain,
+        _others: O,
+        mut physics: world.Physics,
+        mut poses: world.Poses,
+    ) -> str fails { pe_plugin.PluginError } {
+        let anim_phys = AnimPhysics.from_world(physics)
+        let anim_poses = anim_poses_from_world(poses)
+        state.anim.script_command(method, args_json, at.tick, anim_phys, anim_poses) catch {
+            e => fail anim_refused(e)
+        }
+    }
+}

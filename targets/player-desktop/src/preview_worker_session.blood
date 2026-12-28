@@ -1,0 +1,894 @@
+/// Stateful `--preview-worker` session, request-file executor (`<dir>/preview_request.json` &
+/// `request.json`), and warm JSON-lines stdin/stdout server (`{"ready":true}\n` -> commands ->
+/// `{"close":true}\n`) matching `origin/main:crates/desktop/src/preview_worker/**` and
+/// `packages/engine/src/preview.blood`.
+namespace pe_player_desktop
+
+pub struct PreviewWorkerSession {
+    fluid_lead: PweFluidLead = PweFluidLead {}
+    pub worker_dir: str
+    pub backend: NativeGpuBackend
+    pub active_path: Option<PwPathTracer>
+    pub active_bake: Option<PwLightBaker>
+    pub last_export_dir: Option<str>
+    pub last_frame_json: Option<str>
+    pub last_report: MetalSceneRenderReport
+    pub last_digest: str
+    pub last_tick: u32
+    pub last_draws: u32
+    pub requests_handled: u32
+    pub broken_off_losses: u32
+}
+
+pub fn PreviewWorkerSession.open(
+    worker_dir: str,
+    width: u32,
+    height: u32,
+    graphics_memory_mib: Option<u32>,
+) -> PreviewWorkerSession needs { pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+    pe.ffi.wgpu.WgpuRaw.broken_off_listen()
+    let backend = NativeGpuBackend.open_headless(width, height, graphics_memory_mib)
+    let empty_rep = MetalSceneRenderReport.empty(backend.gpu_backend.clone(), backend.gpu_adapter.clone())
+    PreviewWorkerSession {
+        worker_dir: worker_dir.clone()
+        backend: move backend
+        active_path: .None
+        active_bake: .None
+        last_export_dir: .None
+        last_frame_json: .None
+        last_report: move empty_rep
+        last_digest: ""
+        last_tick: 0u32
+        last_draws: 0u32
+        requests_handled: 0u32
+        broken_off_losses: 0u32
+    }
+}
+
+pub fn PreviewWorkerSession.close(mut s: PreviewWorkerSession) needs { pe.ffi.wgpu.WgpuRaw } {
+    s.fluid_lead.close()
+    s.active_path = .None
+    s.active_bake = .None
+    s.backend.close()
+}
+
+// ---------------------------------------------------------------------------
+// JSON Parsing & Safe Directory Validation Helpers
+// ---------------------------------------------------------------------------
+
+priv fn pws_j_get(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj.get_view(key) {
+        .Some(inner) => .Some(inner.to_owned())
+        .None => .None
+    }
+}
+
+priv fn pws_j_str(obj: std.json.Value, key: str) -> Option<str> {
+    match pws_j_get(obj, key) {
+        .Some(v) => match v.as_str() { .Some(s) => .Some(s.clone()), .None => .None }
+        .None => .None
+    }
+}
+
+priv fn pws_j_u32(obj: std.json.Value, key: str, fallback: u32) -> u32 {
+    match pws_j_get(obj, key) {
+        .Some(v) => match v.as_f64() {
+            .Some(f) => if f >= 0.0 && f <= 4294967295.0 { f.to_u32() } else { fallback }
+            .None => fallback
+        }
+        .None => fallback
+    }
+}
+
+priv fn pws_j_f32(obj: std.json.Value, key: str, fallback: f32) -> f32 {
+    match pws_j_get(obj, key) {
+        .Some(v) => match v.as_f64() { .Some(f) => f.to_f32(), .None => fallback }
+        .None => fallback
+    }
+}
+
+priv fn pws_j_bool(obj: std.json.Value, key: str, fallback: bool) -> bool {
+    match pws_j_get(obj, key) {
+        .Some(v) => v.as_bool() ?? fallback
+        .None => fallback
+    }
+}
+
+priv fn pws_j_vec3_opt(obj: std.json.Value, key: str) -> Option<pe_math.Vec3> {
+    match pws_j_get(obj, key) {
+        .Some(.List { items }) => {
+            if items.len() >= 3u64 {
+                let x = (items[0u64].as_f64() ?? 0.0).to_f32()
+                let y = (items[1u64].as_f64() ?? 0.0).to_f32()
+                let z = (items[2u64].as_f64() ?? 0.0).to_f32()
+                return .Some(pe_math.Vec3.new(x, y, z))
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn pws_j_str_list(obj: std.json.Value, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if pws_j_get(obj, key) is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i].as_str() is .Some(s) { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+priv fn pws_parse_resolution(req: std.json.Value, def_w: u32, def_h: u32) -> (u32, u32) {
+    let w = pws_j_u32(req, "width", def_w)
+    let h = pws_j_u32(req, "height", def_h)
+    if pws_j_get(req, "resolution") is .Some(.List { items }) {
+        if items.len() >= 2u64 {
+            let rw = (items[0u64].as_f64() ?? w.to_f64()).to_u32()
+            let rh = (items[1u64].as_f64() ?? h.to_f64()).to_u32()
+            if rw >= 8u32 && rh >= 8u32 { w = rw; h = rh }
+        }
+    }
+    (std.num.max(w, 8u32), std.num.max(h, 8u32))
+}
+
+/// Validates that an export directory name is a single safe folder name (no `..`, `/`, or `\`),
+/// matching `tests/plugins/visual_diagnostics.py` (`"single directory"`).
+pub fn validate_single_export_dir(name: str) -> Result<(), str> {
+    if name.is_empty() || name == "." || name == ".." || name.contains("..") || name.contains("/") || name.contains("\\") {
+        return .Err("export path '${name}' must be a single directory name")
+    }
+    .Ok(())
+}
+
+priv fn pws_err_json(msg: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("error", msg)
+    w.end_object()
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Project Loading + Real Simulation Tick Stepping + Camera/Lighting Overrides
+// ---------------------------------------------------------------------------
+
+priv struct PreparedProjectScene {
+    picture: pe_render.Picture
+    limits: pe_render.PoolLimits
+    air: pe_render.FirstAir
+    pw_cam: PwCamera
+    digest: str
+    tick: u32
+    lacks: Vec<str>
+    project_root: str
+    script_debug_raw: Option<str>
+}
+
+/// Loads `project_root`, optionally switches `scene`, runs `world.Run.start` + `step_n(tick)`
+/// (propagating live physics poses into entity visuals!), builds the staged `pe_render.Picture`,
+/// and applies any request camera/lighting overrides.
+priv fn pws_prepare_project(
+    root: str,
+    req: std.json.Value,
+    backend: NativeGpuBackend,
+    width: u32,
+    height: u32,
+) -> Result<PreparedProjectScene, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    let read = read_folder(root)
+    if read.project.scene.entities.is_empty() {
+        return .Err("project '${root}' has no scene entities to render")
+    }
+    let proj = move read.project
+    let tick = pws_j_u32(req, "tick", 0u32)
+    let seed = pws_j_u32(req, "seed", proj.game.seed)
+
+    // Step deterministic simulation and apply real physics transforms onto entities
+    let digest = ""
+    let script_debug_raw: Option<str> = .None
+    let script_src = proj.scripts.get_cloned(proj.game.rules) ?? ""
+    let script_mod = world.VenomScriptModule.for_project(proj)
+    match world.Run.preview_with(proj, script_src, move script_mod, pe_stock.DesktopPluginSet.new(), seed) {
+        .Ok(run) => {
+            pwe_load_recording_and_commands(mut run, req, .None, tick)?
+            if run.state.tick < tick { let _ = run.step_n(tick)? }
+            if run.state.tick != tick { return .Err("The run ended before the requested tick ${tick}") }
+            digest = run.digest()
+            script_debug_raw = match run.state.play.runtime.debug_draw.raw_json {
+                .Some(s) => .Some(s.clone())
+                .None => .None
+            }
+            let phys = run.state.play.physics
+            for ei in 0u64..proj.scene.entities.len() {
+                let eid = proj.scene.entities[ei].id
+                let (found, bidx) = phys.find_body(eid)
+                if found {
+                    let pose = phys.entries[bidx].pose
+                    proj.scene.entities[ei].transform.translation = pose.translation
+                    proj.scene.entities[ei].transform.rotation = pose.rotation
+                }
+            }
+        }
+        .Err(why) => return .Err("Could not start preview: ${why}")
+    }
+
+    // Apply optional camera & environment overrides directly onto `proj` BEFORE staging
+    let cam_obj = pws_j_get(req, "camera")
+    if cam_obj is .Some(co) {
+        let ov_eye = pws_j_vec3_opt(co, "eye")
+        let ov_tgt = pws_j_vec3_opt(co, "target")
+        let ov_fov = pws_j_f32(co, "fov", -1.0f32)
+        let ov_sun = pws_j_vec3_opt(co, "sun")
+        let ov_str = pws_j_f32(co, "strength", pws_j_f32(co, "sunStrength", -1.0f32))
+        let ov_exp = pws_j_f32(co, "exposure", -1.0f32)
+        let ov_fog = pws_j_f32(co, "fog", -1.0f32)
+
+        if ov_sun is .Some(sd) { proj.game.environment.sun = sd.to_array() }
+        if ov_str >= 0.0f32 { proj.game.environment.sun_strength = ov_str }
+        if ov_exp > 0.0f32 { proj.game.environment.exposure = ov_exp }
+        if ov_fog >= 0.0f32 { proj.game.environment.fog = ov_fog }
+
+        let updated_cam = false
+        for ei in 0u64..proj.scene.entities.len() {
+            if proj.scene.entities[ei].camera is .Some(cm) {
+                if ov_eye is .Some(ev) { proj.scene.entities[ei].transform.translation = ev.to_array() }
+                let cm2 = cm
+                if ov_tgt is .Some(tv) { cm2.target = tv.to_array() }
+                if ov_fov > 0.0f32 { cm2.fov = ov_fov }
+                proj.scene.entities[ei].camera = .Some(cm2)
+                updated_cam = true
+                break
+            }
+        }
+        if !updated_cam && (ov_eye is .Some(_) || ov_tgt is .Some(_)) {
+            let e_arr = match ov_eye { .Some(v) => v.to_array(), .None => [0.0f32, 2.0f32, 8.0f32] }
+            let t_arr = match ov_tgt { .Some(v) => v.to_array(), .None => [0.0f32, 0.0f32, 0.0f32] }
+            let cam_ent = proj.scene.entities[0u64].clone_entity()
+            cam_ent.id = "__preview_camera"
+            cam_ent.visual = .None
+            cam_ent.light = .None
+            cam_ent.emitter = .None
+            cam_ent.has_emitter = false
+            cam_ent.driver = .None
+            cam_ent.transform.translation = e_arr
+            cam_ent.transform.rotation = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            cam_ent.camera = .Some(world.CameraSpec {
+                target: t_arr
+                fov: if ov_fov > 0.0f32 { ov_fov } else { 49.0f32 }
+                near_meters: .None
+                far_meters: .None
+            })
+            proj.scene.entities.push(move cam_ent)
+        }
+    }
+
+    let (picture, limits, lacks) = opening_picture(root, proj, backend, width, height)
+    let air = pe_render.FirstAir.of(proj, backend.largest_binding(), false)
+    let env = proj.game.environment
+    let pw_cam = PwCamera.from_lens(
+        picture.lens,
+        pe_math.Vec3.from_array(env.sun),
+        env.sun_strength,
+        picture.now.exposure,
+        picture.now.fog,
+    )
+    .Ok(PreparedProjectScene {
+        picture: move picture
+        limits
+        air: move air
+        pw_cam
+        digest
+        tick
+        lacks: move lacks
+        project_root: root.clone()
+        script_debug_raw
+    })
+}
+
+/// Renders a prepared `pe_render.Picture` on the live hardware GPU wrapped in `WholeRetry`
+/// (`BROKEN_OFF_TRIES = 4`) so macOS Metal lost-work interruptions retry cleanly.
+priv fn pws_render_picture_with_retry(
+    mut s: PreviewWorkerSession,
+    picture: pe_render.Picture,
+    limits: pe_render.PoolLimits,
+    still: StillOptions,
+    move air: pe_render.FirstAir,
+) -> Result<SceneView, str> needs { pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+    let wr = WholeRetry.new(pe.ffi.wgpu.WgpuRaw.broken_off_total())
+    let air_slot: Option<pe_render.FirstAir> = .Some(move air)
+    for _attempt in 0u32..BROKEN_OFF_TRIES {
+        if wr.prepare_attempt(pe.ffi.wgpu.WgpuRaw.broken_off_total()) {
+            s.backend.close()
+            s.backend = NativeGpuBackend.open_headless(picture.lens.width, picture.lens.height, .None)
+        }
+        let air_in = match std.mem.replace(mut air_slot, Option<pe_render.FirstAir>.None) {
+            .Some(a) => move a
+            .None => pe_render.FirstAir.none()
+        }
+        let res = s.backend.view_within(picture, limits, still, move air_in)
+        let losses_now = pe.ffi.wgpu.WgpuRaw.broken_off_total()
+        if wr.completed_whole(losses_now, false) {
+            return res
+        }
+        s.broken_off_losses += 1u32
+    }
+    .Err(wr.exhausted_error())
+}
+
+// ---------------------------------------------------------------------------
+// Command Handlers
+// ---------------------------------------------------------------------------
+
+priv fn pws_handle_capture(mut s: PreviewWorkerSession, req: std.json.Value, op: str) -> str
+needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+    let (width, height) = pws_parse_resolution(req, s.backend.width, s.backend.height)
+    let tick = pws_j_u32(req, "tick", 0u32)
+    let jitter = pws_j_bool(req, "jitter", false)
+    let warmup = pws_j_u32(req, "warmup", 2u32)
+    let debug_draw = pws_j_bool(req, "debugDraw", op == "debug-draw")
+    let iface_mode = pws_j_str(req, "interface") ?? ""
+    let passes = pws_j_str_list(req, "passes")
+    if (op == "diagnose" || op == "frame") && passes.is_empty() {
+        passes.push("beauty")
+        passes.push("depth")
+        passes.push("ids")
+        passes.push("normals")
+        passes.push("albedo")
+    }
+    let out_dir = pws_j_str(req, "outDir") ?? (pws_j_str(req, "exportDir") ?? s.worker_dir.clone())
+    let _ = try std.sys.Fs.make_dir_all(out_dir)
+
+    let out_png_path = match pws_j_str(req, "outputPng") {
+        .Some(p) => p
+        .None => match pws_j_str(req, "out") {
+            .Some(p) => p
+            .None => "${out_dir}/image.png"
+        }
+    }
+
+    // Inline `pathTrace` capture request (matching `tests/e2e/path_tracer.py`)
+    if pws_j_get(req, "pathTrace") is .Some(pt_val) {
+        if !(pt_val is .Null) {
+            let pt_str = pt_val.encode()
+            let pt_req = match pe_render.PathTraceRequest.from_json(pt_str) {
+                .Ok(r) => move r
+                .Err(e) => return pws_err_json(e)
+            }
+            let .Some(proj_root) = pws_j_str(req, "project") else {
+                return pws_err_json("pathTrace capture requires a 'project' path")
+            }
+            let prep = match pws_prepare_project(proj_root, req, s.backend, width, height) {
+                .Ok(p) => move p
+                .Err(e) => return pws_err_json(e)
+            }
+            let wgsl_ok = match compile_path_tracer_wgsl_on_gpu(s.backend) {
+                .Ok(n) => n
+                .Err(e) => return pws_err_json(e)
+            }
+            let geom = PwSceneGeom.from_picture(prep.picture)
+            let pt = PwPathTracer.start(move geom, prep.pw_cam, move pt_req, wgsl_ok)
+            pt.step(pt.req.core.samples)
+            let rgba = pt.to_rgba8()
+            let png = match encode_rgba8_png(width, height, rgba.view_of()) {
+                .Ok(b) => move b
+                .Err(e) => return pws_err_json(e)
+            }
+            if (try std.sys.Fs.write(out_png_path, png)).is_err() {
+                return pws_err_json("failed writing '${out_png_path}'")
+            }
+            let rep = analyze_rgba8_report(s.backend.gpu_backend, s.backend.gpu_adapter, width, height, move rgba, wgsl_ok, true)
+            let b3 = rep.blake3_hex.clone()
+            let pt_status = pt.status_json()
+            s.last_report = move rep
+            s.last_digest = prep.digest.clone()
+            s.last_tick = prep.tick
+            s.requests_handled += 1u32
+            return "{\"ok\":true,\"op\":\"capture\",\"image\":\"${out_png_path}\",\"width\":${width},\"height\":${height},\"tick\":${prep.tick},\"digest\":\"${prep.digest}\",\"blake3\":\"${b3}\",\"pathTrace\":[${pt_status}]}"
+        }
+    }
+
+    // Real project GPU capture vs standalone GPU camera capture
+    let proj_opt = pws_j_str(req, "project")
+    match proj_opt {
+        .Some(proj_root) => {
+            let prep = match pws_prepare_project(proj_root, req, s.backend, width, height) {
+                .Ok(p) => move p
+                .Err(e) => return pws_err_json(e)
+            }
+            let geom_needed = debug_draw || !passes.is_empty()
+            let geom_opt: Option<PwSceneGeom> = if geom_needed { .Some(PwSceneGeom.from_picture(prep.picture)) } else { .None }
+
+            let seen = match pws_render_picture_with_retry(mut s, prep.picture, prep.limits, StillOptions { warmup, jitter }, move prep.air) {
+                .Ok(sv) => move sv
+                .Err(e) => return pws_err_json(e)
+            }
+            let rgba = move seen.rgba
+
+            // Optional 3D depth-tested debug draw (never leaks to next request!)
+            if debug_draw {
+                let dd = match pws_j_get(req, "debug") {
+                    .Some(dv) => parse_debug_draw_json(dv)
+                    .None => PwDebugDraw.empty()
+                }
+                if prep.script_debug_raw is .Some(raw) {
+                    if (try std.json.Value.parse(raw)) is .Ok(sv) {
+                        let sdd = parse_debug_draw_json(sv)
+                        for i in 0u64..sdd.lines.len() { dd.lines.push(sdd.lines[i]) }
+                        for i in 0u64..sdd.boxes.len() { dd.boxes.push(sdd.boxes[i]) }
+                        for i in 0u64..sdd.spheres.len() { dd.spheres.push(sdd.spheres[i]) }
+                        for i in 0u64..sdd.points.len() { dd.points.push(sdd.points[i]) }
+                        for i in 0u64..sdd.labels.len() {
+                            let lb = sdd.labels[i]
+                            dd.labels.push(PwDebugLabel { at: lb.at, text: lb.text.clone(), size: lb.size, color: lb.color, xray: lb.xray })
+                        }
+                    }
+                }
+                if !dd.is_empty() {
+                    if geom_opt is .Some(g) {
+                        let depth_buf = compute_scene_axial_depth(g, prep.pw_cam)
+                        render_debug_draw_onto_rgba8(mut rgba, depth_buf.view_of(), prep.pw_cam, dd)
+                    }
+                }
+            }
+
+            // Optional real project interface layer / composite (`tests/e2e/debug_draw.py`)
+            let iface_layer_path = ""
+            if iface_mode == "layer" || iface_mode == "composite" {
+                let vp = interface.Viewport.default()
+                vp.size = [width.to_f32(), height.to_f32()]
+                vp.pixel_ratio = 1.0f32
+                let hud_title = "Tick ${prep.tick}"
+                match run_project_interface_slice(proj_root, hud_title, vp) {
+                    .Ok((_, _, layer_rgba)) => {
+                        if iface_mode == "layer" {
+                            iface_layer_path = "${out_dir}/interface_layer.png"
+                            if encode_rgba8_png(width, height, layer_rgba.view_of()) is .Ok(lpng) {
+                                let _ = try std.sys.Fs.write(iface_layer_path, lpng)
+                            }
+                        } else {
+                            composite_rgba8_over(mut rgba, layer_rgba.view_of())
+                        }
+                    }
+                    .Err(e) => return pws_err_json("interface render failed: ${e}")
+                }
+            }
+
+            // Write main rendered PNG
+            let png = match encode_rgba8_png(width, height, rgba.view_of()) {
+                .Ok(b) => move b
+                .Err(e) => return pws_err_json(e)
+            }
+            if (try std.sys.Fs.write(out_png_path, png)).is_err() {
+                return pws_err_json("failed writing '${out_png_path}'")
+            }
+            let metal_copy = "${s.worker_dir}/metal_render.png"
+            if metal_copy != out_png_path {
+                let _ = try std.sys.Fs.make_dir_all(s.worker_dir)
+                let _ = try std.sys.Fs.write(metal_copy, png)
+            }
+
+            // Optional diagnostic passes + raw buffers + `frame.json`
+            let frame_json_path = ""
+            if !passes.is_empty() {
+                if geom_opt is .Some(g) {
+                    match export_diagnostic_passes(g, prep.pw_cam, rgba.view_of(), passes.view_of(), prep.tick, prep.digest, out_dir) {
+                        .Ok((_, fj)) => {
+                            frame_json_path = "${out_dir}/frame.json"
+                            s.last_export_dir = .Some(out_dir.clone())
+                            s.last_frame_json = .Some(fj)
+                        }
+                        .Err(e) => return pws_err_json(e)
+                    }
+                }
+            }
+
+            let rep = analyze_rgba8_report(s.backend.gpu_backend, s.backend.gpu_adapter, width, height, move rgba, 3u32, true)
+            let b3 = rep.blake3_hex.clone()
+            let non_black = rep.non_black_pixels
+            let uniq = rep.unique_colors
+            s.last_report = move rep
+            s.last_digest = prep.digest.clone()
+            s.last_tick = prep.tick
+            s.last_draws = seen.draws
+            s.requests_handled += 1u32
+
+            let jw = std.json.Writer.new()
+            jw.begin_object()
+            jw.field_bool("ok", true)
+            jw.field_str("op", op)
+            jw.field_str("backend", s.backend.gpu_backend)
+            jw.field_str("adapter", s.backend.gpu_adapter)
+            jw.field_str("image", out_png_path)
+            jw.field_u64("width", width.to_u64())
+            jw.field_u64("height", height.to_u64())
+            jw.field_u64("tick", prep.tick.to_u64())
+            jw.field_u64("draws", seen.draws.to_u64())
+            jw.field_u64("nonBlackPixels", non_black.to_u64())
+            jw.field_u64("uniqueColors", uniq.to_u64())
+            jw.field_str("digest", prep.digest)
+            jw.field_str("blake3", b3)
+            if debug_draw { jw.field_bool("debugDraw", true) }
+            if !iface_layer_path.is_empty() { jw.field_str("interfaceLayer", iface_layer_path) }
+            if !frame_json_path.is_empty() {
+                jw.field_str("frameJson", frame_json_path)
+                jw.field_str("manifest", out_dir)
+            }
+            jw.end_object()
+            jw.finish()
+        }
+        .None => {
+            // Standalone camera/ocean GPU capture (responds genuinely to camera, tick, size, sun!)
+            let eye_v = pe_math.Vec3.new(-1.35f32, 2.35f32, 7.60f32)
+            let tgt_v = pe_math.Vec3.new(0.0f32, 1.4f32, -3.4f32)
+            let fov_v = 65.0f32
+            let sun_str = 1.15f32
+            if pws_j_get(req, "camera") is .Some(co) {
+                if pws_j_vec3_opt(co, "eye") is .Some(e) { eye_v = e }
+                if pws_j_vec3_opt(co, "target") is .Some(t) { tgt_v = t }
+                fov_v = pws_j_f32(co, "fov", fov_v)
+                sun_str = pws_j_f32(co, "strength", pws_j_f32(co, "sunStrength", sun_str))
+            }
+            let t_sec = 1.65f32 + tick.to_f32() / 60.0f32
+            let wave_h = pws_j_f32(req, "waveHeight", 0.38f32)
+            let mr = match s.backend.render_camera_scene(
+                width, height, eye_v.to_array(), tgt_v.to_array(), fov_v, wave_h, sun_str, t_sec,
+            ) {
+                .Ok(r) => move r
+                .Err(e) => return pws_err_json(e)
+            }
+            let png = match encode_rgba8_png(mr.width, mr.height, mr.rgba_pixels.view_of()) {
+                .Ok(b) => move b
+                .Err(e) => return pws_err_json(e)
+            }
+            if (try std.sys.Fs.write(out_png_path, png)).is_err() {
+                return pws_err_json("failed writing '${out_png_path}'")
+            }
+            let b3 = mr.blake3_hex.clone()
+            let non_black = mr.non_black_pixels
+            let uniq = mr.unique_colors
+            s.last_report = move mr
+            s.last_digest = b3.clone()
+            s.last_tick = tick
+            s.last_draws = 1u32
+            s.requests_handled += 1u32
+
+            let jw = std.json.Writer.new()
+            jw.begin_object()
+            jw.field_bool("ok", true)
+            jw.field_str("op", op)
+            jw.field_str("backend", s.backend.gpu_backend)
+            jw.field_str("adapter", s.backend.gpu_adapter)
+            jw.field_str("image", out_png_path)
+            jw.field_u64("width", width.to_u64())
+            jw.field_u64("height", height.to_u64())
+            jw.field_u64("tick", tick.to_u64())
+            jw.field_u64("nonBlackPixels", non_black.to_u64())
+            jw.field_u64("uniqueColors", uniq.to_u64())
+            jw.field_str("blake3", b3)
+            jw.end_object()
+            jw.finish()
+        }
+    }
+}
+
+priv fn pws_handle_sweep(mut s: PreviewWorkerSession, req: std.json.Value) -> str
+needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+    let (tw, th) = pws_parse_resolution(req, 160u32, 120u32)
+    let out_dir = pws_j_str(req, "outDir") ?? s.worker_dir.clone()
+    let _ = try std.sys.Fs.make_dir_all(out_dir)
+    let out_png = pws_j_str(req, "outputPng") ?? "${out_dir}/sweep.png"
+
+    let tiles = Vec.new<Vec<u8>>()
+    let labels = Vec.new<str>()
+    let proj_opt = pws_j_str(req, "project")
+
+    let angles: [(str, [f32; 3]); 4] = [
+        ("FRONT", [0.0f32, 2.5f32, 8.0f32]),
+        ("RIGHT", [8.0f32, 2.5f32, 0.0f32]),
+        ("BACK",  [0.0f32, 2.5f32, -8.0f32]),
+        ("LEFT",  [-8.0f32, 2.5f32, 0.0f32]),
+    ]
+    for i in 0u64..4u64 {
+        let (lbl, eye) = angles[i]
+        match proj_opt {
+            .Some(proj_root) => {
+                let sub_req = std.json.Value.parse("{\"camera\":{\"eye\":[${eye[0u64]},${eye[1u64]},${eye[2u64]}],\"target\":[0,1,0],\"fov\":50}}") catch {
+                    std.json.Bad { .. } => return pws_err_json("internal sweep view error")
+                }
+                let prep = match pws_prepare_project(proj_root, sub_req, s.backend, tw, th) {
+                    .Ok(p) => move p
+                    .Err(e) => return pws_err_json(e)
+                }
+                let seen = match pws_render_picture_with_retry(mut s, prep.picture, prep.limits, StillOptions { warmup: 1u32, jitter: false }, move prep.air) {
+                    .Ok(sv) => move sv
+                    .Err(e) => return pws_err_json(e)
+                }
+                tiles.push(move seen.rgba)
+                labels.push(lbl.clone())
+            }
+            .None => {
+                let mr = match s.backend.render_camera_scene(tw, th, eye, [0.0f32, 1.4f32, -3.4f32], 60.0f32, 0.38f32, 1.15f32, 1.65f32) {
+                    .Ok(r) => move r
+                    .Err(e) => return pws_err_json(e)
+                }
+                tiles.push(move mr.rgba_pixels)
+                labels.push(lbl.clone())
+            }
+        }
+    }
+    let (sw, sh, sheet_rgba) = compose_sweep_sheet_rgba8(tiles.view_of(), labels.view_of(), tw, th)
+    let png = match encode_rgba8_png(sw, sh, sheet_rgba.view_of()) {
+        .Ok(b) => move b
+        .Err(e) => return pws_err_json(e)
+    }
+    if (try std.sys.Fs.write(out_png, png)).is_err() {
+        return pws_err_json("failed writing sweep sheet '${out_png}'")
+    }
+    let b3 = pe_codec.digest(sheet_rgba.view_of())
+    s.requests_handled += 1u32
+    "{\"ok\":true,\"op\":\"sweep\",\"image\":\"${out_png}\",\"width\":${sw},\"height\":${sh},\"viewCount\":${labels.len()},\"blake3\":\"${b3}\"}"
+}
+
+priv fn pws_handle_path_start(mut s: PreviewWorkerSession, req: std.json.Value) -> str
+needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    let (width, height) = pws_parse_resolution(req, 160u32, 90u32)
+    let pt_val = match pws_j_get(req, "pathTrace") {
+        .Some(v) => v
+        .None => match pws_j_get(req, "options") {
+            .Some(v) => v
+            .None => std.json.Value.parse("{\"samples\":16}") catch { std.json.Bad { .. } => return pws_err_json("bad default pathTrace") }
+        }
+    }
+    let pt_req = match pe_render.PathTraceRequest.from_json(pt_val.encode()) {
+        .Ok(r) => move r
+        .Err(e) => return pws_err_json(e)
+    }
+    let .Some(proj_root) = pws_j_str(req, "project") else {
+        return pws_err_json("path.start requires 'project'")
+    }
+    let prep = match pws_prepare_project(proj_root, req, s.backend, width, height) {
+        .Ok(p) => move p
+        .Err(e) => return pws_err_json(e)
+    }
+    let wgsl_ok = match compile_path_tracer_wgsl_on_gpu(s.backend) {
+        .Ok(n) => n
+        .Err(e) => return pws_err_json(e)
+    }
+    let geom = PwSceneGeom.from_picture(prep.picture)
+    let pt = PwPathTracer.start(move geom, prep.pw_cam, move pt_req, wgsl_ok)
+    let status = pt.status_json()
+    s.active_path = .Some(move pt)
+    s.requests_handled += 1u32
+    status
+}
+
+priv fn pws_handle_path_step(mut s: PreviewWorkerSession, req: std.json.Value) -> str {
+    let count = pws_j_u32(req, "samples", pws_j_u32(req, "steps", 4u32))
+    let taken = std.mem.replace(mut s.active_path, Option<PwPathTracer>.None)
+    let .Some(pt) = taken else { return pws_err_json("no active path trace job; call path.start first") }
+    pt.step(count)
+    let status = pt.status_json()
+    s.active_path = .Some(move pt)
+    s.requests_handled += 1u32
+    status
+}
+
+priv fn pws_handle_path_show(mut s: PreviewWorkerSession, req: std.json.Value) -> str needs { std.sys.Fs } {
+    let out_png = pws_j_str(req, "outputPng") ?? (pws_j_str(req, "out") ?? "${s.worker_dir}/path_trace.png")
+    let taken = std.mem.replace(mut s.active_path, Option<PwPathTracer>.None)
+    let .Some(pt) = taken else { return pws_err_json("no active path trace job") }
+    let rgba = pt.to_rgba8()
+    let w = pt.width; let h = pt.height; let smps = pt.samples; let den = pt.denoised
+    let b3 = pe_codec.digest(rgba.view_of())
+    let png_res = encode_rgba8_png(w, h, rgba.view_of())
+    s.active_path = .Some(move pt)
+    let png = match png_res { .Ok(b) => move b, .Err(e) => return pws_err_json(e) }
+    let _ = try std.sys.Fs.make_dir_all(s.worker_dir)
+    if (try std.sys.Fs.write(out_png, png)).is_err() { return pws_err_json("failed writing '${out_png}'") }
+    s.requests_handled += 1u32
+    "{\"ok\":true,\"op\":\"path.show\",\"image\":\"${out_png}\",\"width\":${w},\"height\":${h},\"samples\":${smps},\"denoised\":${den},\"blake3\":\"${b3}\"}"
+}
+
+priv fn pws_handle_path_pixels(mut s: PreviewWorkerSession, req: std.json.Value) -> str {
+    let taken = std.mem.replace(mut s.active_path, Option<PwPathTracer>.None)
+    let .Some(pt) = taken else { return pws_err_json("no active path trace job") }
+    let status = pt.status_json()
+    s.active_path = .Some(move pt)
+    s.requests_handled += 1u32
+    status
+}
+
+priv fn pws_handle_path_pass(mut s: PreviewWorkerSession, req: std.json.Value) -> str needs { std.sys.Fs } {
+    let pass_name = pws_j_str(req, "pass") ?? "color"
+    let out_dir = pws_j_str(req, "outDir") ?? s.worker_dir.clone()
+    let _ = try std.sys.Fs.make_dir_all(out_dir)
+    let taken = std.mem.replace(mut s.active_path, Option<PwPathTracer>.None)
+    let .Some(pt) = taken else { return pws_err_json("no active path trace job") }
+    let w = pt.width; let h = pt.height
+    let res = pt.export_light_pass_zlib(pass_name)
+    s.active_path = .Some(move pt)
+    let zbytes = match res { .Ok(b) => move b, .Err(e) => return pws_err_json(e) }
+    let fpath = "${out_dir}/path_${pass_name}.bin"
+    let sha = pe_codec.sha256(zbytes.view_of())
+    if (try std.sys.Fs.write(fpath, zbytes)).is_err() { return pws_err_json("failed writing '${fpath}'") }
+    s.requests_handled += 1u32
+    "{\"ok\":true,\"op\":\"path.pass\",\"pass\":\"${pass_name}\",\"file\":\"${fpath}\",\"sha256\":\"${sha}\",\"width\":${w},\"height\":${h},\"pixelFormat\":\"4xf32\",\"stride\":16}"
+}
+
+priv fn pws_handle_bake_start(mut s: PreviewWorkerSession, req: std.json.Value, run_all: bool) -> str
+needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    let .Some(proj_root) = pws_j_str(req, "project") else { return pws_err_json("bake requires 'project'") }
+    let out_dir = pws_j_str(req, "outDir") ?? "${s.worker_dir}/bake"
+    let samples = pws_j_u32(req, "samples", 8u32)
+    let prep = match pws_prepare_project(proj_root, req, s.backend, 64u32, 64u32) {
+        .Ok(p) => move p
+        .Err(e) => return pws_err_json(e)
+    }
+    let geom = PwSceneGeom.from_picture(prep.picture)
+    let bk = match PwLightBaker.start(move geom, prep.pw_cam, out_dir, samples) {
+        .Ok(b) => move b
+        .Err(e) => return pws_err_json(e)
+    }
+    if run_all {
+        if bk.step(bk.parts.len() + 1u64) is .Err(e) { return pws_err_json(e) }
+    }
+    let st = bk.status_json()
+    s.active_bake = .Some(move bk)
+    s.requests_handled += 1u32
+    st
+}
+
+priv fn pws_handle_bake_step(mut s: PreviewWorkerSession, req: std.json.Value) -> str needs { std.sys.Fs } {
+    let n = pws_j_u32(req, "parts", 1u32).to_u64()
+    let taken = std.mem.replace(mut s.active_bake, Option<PwLightBaker>.None)
+    let .Some(bk) = taken else { return pws_err_json("no active bake job; call bake.start first") }
+    let r = bk.step(n)
+    let st = bk.status_json()
+    s.active_bake = .Some(move bk)
+    if r is .Err(e) { return pws_err_json(e) }
+    s.requests_handled += 1u32
+    st
+}
+
+priv fn pws_handle_bake_take(mut s: PreviewWorkerSession) -> str {
+    let taken = std.mem.replace(mut s.active_bake, Option<PwLightBaker>.None)
+    let .Some(bk) = taken else { return pws_err_json("no active bake job") }
+    let st = bk.status_json()
+    s.active_bake = .Some(move bk)
+    s.requests_handled += 1u32
+    st
+}
+
+priv fn pws_handle_render_export(mut s: PreviewWorkerSession, req: std.json.Value) -> str needs { std.sys.Fs } {
+    let name = pws_j_str(req, "path") ?? ""
+    if validate_single_export_dir(name) is .Err(e) {
+        return pws_err_json(e)
+    }
+    let src_dir = match pws_j_str(req, "manifest") {
+        .Some(m) => m
+        .None => match s.last_export_dir {
+            .Some(d) => d.clone()
+            .None => return pws_err_json("no captured frame available to export")
+        }
+    }
+    let base_out = pws_j_str(req, "outDir") ?? "${s.worker_dir}/exports"
+    let dst_dir = "${base_out}/${name}"
+    if (try std.sys.Fs.make_dir_all(dst_dir)).is_err() {
+        return pws_err_json("failed creating export directory '${dst_dir}'")
+    }
+    let entries = std.sys.Fs.list(src_dir) catch { _ => return pws_err_json("source manifest dir '${src_dir}' unreadable") }
+    let copied: u64 = 0u64
+    for i in 0u64..entries.len() {
+        let fname = entries[i].name
+        if fname.ends_with(".png") || fname.ends_with(".bin") || fname == "frame.json" {
+            if (try std.sys.Fs.read("${src_dir}/${fname}")) is .Ok(bytes) {
+                if (try std.sys.Fs.write("${dst_dir}/${fname}", bytes)).is_ok() {
+                    copied += 1u64
+                }
+            }
+        }
+    }
+    s.requests_handled += 1u32
+    "{\"ok\":true,\"op\":\"render.export\",\"path\":\"${dst_dir}\",\"filesCopied\":${copied}}"
+}
+
+/// Dispatches ONE JSON preview-worker request string and returns `(reply_json, should_close)`.
+pub fn PreviewWorkerSession.handle_request_json(mut s: PreviewWorkerSession, raw_json: str) -> (str, bool)
+needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() { return (pws_err_json("empty preview worker request"), false) }
+    let val = std.json.Value.parse(trimmed) catch {
+        std.json.Bad { .. } => return (pws_err_json("invalid preview worker request JSON"), false)
+    }
+    if !(val is .Object { .. }) {
+        return (pws_err_json("preview worker request must be a JSON object"), false)
+    }
+    if pws_j_bool(val, "close", false) {
+        return ("{\"ok\":true,\"closed\":true}", true)
+    }
+    let op = pws_j_str(val, "op") ?? (pws_j_str(val, "cmd") ?? (pws_j_str(val, "kind") ?? "capture"))
+    if op == "close" { return ("{\"ok\":true,\"closed\":true}", true) }
+    if op == "sweep" { return (pws_handle_sweep(mut s, val), false) }
+    if op == "path.start" { return (pws_handle_path_start(mut s, val), false) }
+    if op == "path.step" { return (pws_handle_path_step(mut s, val), false) }
+    if op == "path.show" { return (pws_handle_path_show(mut s, val), false) }
+    if op == "path.pixels" { return (pws_handle_path_pixels(mut s, val), false) }
+    if op == "path.pass" { return (pws_handle_path_pass(mut s, val), false) }
+    if op == "path.stop" {
+        s.active_path = .None
+        s.requests_handled += 1u32
+        return ("{\"ok\":true,\"op\":\"path.stop\"}", false)
+    }
+    if op == "bake" { return (pws_handle_bake_start(mut s, val, true), false) }
+    if op == "bake.start" { return (pws_handle_bake_start(mut s, val, false), false) }
+    if op == "bake.step" { return (pws_handle_bake_step(mut s, val), false) }
+    if op == "bake.take" { return (pws_handle_bake_take(mut s), false) }
+    if op == "bake.stop" {
+        s.active_bake = .None
+        s.requests_handled += 1u32
+        return ("{\"ok\":true,\"op\":\"bake.stop\"}", false)
+    }
+    if op == "render.export" { return (pws_handle_render_export(mut s, val), false) }
+
+    // Default: capture / frame / diagnose / debug-draw
+    (pws_handle_capture(mut s, val, op), false)
+}
+
+/// Checks `<dir>/preview_request.json` or `<dir>/request.json` and returns its contents if present.
+pub fn find_preview_request_file(dir: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let p1 = "${dir}/preview_request.json"
+    if fs_try_read_text(p1) is .Some(txt) {
+        if !txt.trim().is_empty() { return .Some((p1, txt)) }
+    }
+    let p2 = "${dir}/request.json"
+    if fs_try_read_text(p2) is .Some(txt) {
+        if !txt.trim().is_empty() { return .Some((p2, txt)) }
+    }
+    .None
+}
+
+/// Runs the persistent warm JSON-lines preview worker loop on `stdin`/`stdout` (matching
+/// `packages/engine/src/preview.blood::WarmPreviewPipePool`), emitting `{"ready":true}\n`,
+/// reading one JSON request per line, writing `<dir>/preview_response.json` + stdout JSON line,
+/// and stopping cleanly on `{"close":true}` or stdin EOF.
+pub fn run_preview_worker_stdio_loop(mut s: PreviewWorkerSession) -> Result<(), str>
+needs { std.sys.Fs, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+    let _ = try std.sys.Fs.make_dir_all(s.worker_dir)
+    std.sys.Stdio.write_out("{\"ready\":true}\n") catch { _ => return .Err("failed writing ready line to stdout") }
+    let line_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    let closed = false
+    while !closed {
+        chunk.clear()
+        let got = std.sys.Stdio.read_in(mut chunk) catch { _ => break }
+        if got == 0u64 { break }
+        let view = chunk.view_of()
+        for i in 0u64..view.len() {
+            let b = view[i]
+            if b == 10u8 {
+                let raw = std.text.from_utf8_lossy(line_buf.view_of())
+                line_buf.clear()
+                let trimmed = raw.trim()
+                if trimmed.is_empty() { continue }
+                let (reply, should_close) = s.handle_request_json(trimmed)
+                let _ = try std.sys.Fs.write("${s.worker_dir}/preview_response.json", std.bytes.of_str("${reply}\n"))
+                std.sys.Stdio.write_out("${reply}\n") catch { _ => { closed = true; break } }
+                if should_close { closed = true; break }
+            } else if b != 13u8 {
+                line_buf.push_byte(b)
+            }
+        }
+    }
+    // Handle trailing line without trailing newline on EOF
+    if !closed && line_buf.len() > 0u64 {
+        let raw = std.text.from_utf8_lossy(line_buf.view_of())
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            let (reply, _) = s.handle_request_json(trimmed)
+            let _ = try std.sys.Fs.write("${s.worker_dir}/preview_response.json", std.bytes.of_str("${reply}\n"))
+            let _ = try std.sys.Stdio.write_out("${reply}\n")
+        }
+    }
+    .Ok(())
+}

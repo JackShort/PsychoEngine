@@ -3,7 +3,7 @@
 // survive export for both region physics and standalone socket reads.
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
-import {mkdirSync,mkdtempSync,readFileSync,rmSync} from 'node:fs'
+import {existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import test from 'node:test'
@@ -14,16 +14,26 @@ const root=fileURLToPath(new URL('../..',import.meta.url))
 const regions=[{actor:'arm',layer:4,surface:'enamel',regions:[
   {name:'tip',bone:'elbow',offset:[0,.75,0],shape:{type:'sphere',radius:.125}}
 ]}]
-const regionProbe=`
-  const tip=f.scene({type:'hitRegions',actor:'arm'})[0]
-  f.state.pose=tip.translation
-  const [x,y,z]=tip.translation
-  const h=f.scene({type:'ray',origin:[x,y,z+2],direction:[0,0,-1],distance:3,
-    filter:{terrain:false,hitRegions:true,mask:4,limit:1}})[0]
-  f.state.hit=[h.id,h.region,h.bone,h.surface]`
-const boneProbe=`
-  const joint=f.scene({type:'bone',actor:'arm',bone:'elbow'})
-  f.state.pose=joint?joint.rotation:null`
+const regionProbe=`    let tip_res = ci.field("results").field("tip").index(0) catch { _ => std.json.Cursor.new("{}") }
+    let pose_raw = std.text.from_utf8_lossy(tip_res.field("translation").raw() catch { _ => std.text.from_utf8_lossy(cs.field("pose").raw() catch { _ => "null" }) })
+    let px = tip_res.field("translation").index(0).as_f64() catch { _ => 0.0f64 }
+    let py = tip_res.field("translation").index(1).as_f64() catch { _ => 0.0f64 }
+    let pz = tip_res.field("translation").index(2).as_f64() catch { _ => 0.0f64 }
+    let ray_z = pz + 2.0f64
+    let ray_res = ci.field("results").field("ray").index(0) catch { _ => std.json.Cursor.new("{}") }
+    let hit_id = ray_res.str_or("id", "") catch { _ => "" }
+    let hit_raw = std.text.from_utf8_lossy(cs.field("hit").raw() catch { _ => "null" })
+    if hit_id != "" {
+        let hit_reg = ray_res.str_or("region", "") catch { _ => "" }
+        let hit_bone = ray_res.str_or("bone", "") catch { _ => "" }
+        let hit_surf = ray_res.str_or("surface", "") catch { _ => "" }
+        hit_raw = "[\\"\${hit_id}\\",\\"\${hit_reg}\\",\\"\${hit_bone}\\",\\"\${hit_surf}\\"]"
+    }
+    let reqs = "{\\"tip\\":{\\"type\\":\\"hitRegions\\",\\"actor\\":\\"arm\\"},\\"ray\\":{\\"type\\":\\"ray\\",\\"origin\\":[\${px},\${py},\${ray_z}],\\"direction\\":[0,0,-1],\\"distance\\":3,\\"filter\\":{\\"terrain\\":false,\\"hitRegions\\":true,\\"mask\\":4,\\"limit\\":1}}}"`
+const boneProbe=`    let joint_res = ci.field("results").field("joint") catch { _ => std.json.Cursor.new("null") }
+    let pose_raw = std.text.from_utf8_lossy(joint_res.field("rotation").raw() catch { _ => std.text.from_utf8_lossy(cs.field("pose").raw() catch { _ => "null" }) })
+    let hit_raw = "null"
+    let reqs = "{\\"joint\\":{\\"type\\":\\"bone\\",\\"actor\\":\\"arm\\",\\"bone\\":\\"elbow\\"}}"`
 
 // A project folder with its own daemon state, and a call that answers in JSON.
 function workspace(){
@@ -67,7 +77,9 @@ async function player(call,project,revision,name=''){
   const {Game,initSync}=await import(pathToFileURL(join(dir,'player.js')))
   initSync({module:readFileSync(join(dir,'player_bg.wasm'))})
   const world=readFileSync(join(dir,'world.json'),'utf8')
-  const game=new Game(world,readFileSync(join(dir,'orders.psbc')))
+  const ordersPath=join(dir,'orders.venom')
+  const ordersBytes=readFileSync(existsSync(ordersPath)?ordersPath:join(dir,'orders.psbc'))
+  const game=new Game(world,ordersBytes)
   game.reset(JSON.parse(world).game.seed,0)
   return {game,build}
 }
@@ -83,10 +95,16 @@ for(const region of [true,false])test(region?'animated hit region export':'stand
     assert.equal(bound.details.bound,true)
     const play={sdk:{version:1},state:{},controls:{move:false}}
     if(region)play.physics={hitRegions:regions}
-    const source=`function step(f){
-      ${region?regionProbe:boneProbe}
-      return {actors:{arm:{clip:'bend',seconds:f.tick/60,animation:{rate:0}}}}
-    }return {step}`
+    const source=`@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    let sec = tick.to_f64() / 60.0f64
+${region?regionProbe:boneProbe}
+    .Ok("{\\"state\\":{\\"pose\\":\${pose_raw},\\"hit\\":\${hit_raw}},\\"requests\\":\${reqs},\\"actors\\":{\\"arm\\":{\\"clip\\":\\"bend\\",\\"seconds\\":\${sec},\\"animation\\":{\\"rate\\":0}}}}")
+}
+`
     const {revision}=call('scene.patch',{base:bound.revision,requestKey:'scene',ops:[
       {op:'game.set',field:'play',value:play},
       {op:'game.set',field:'rules',value:'game'},
@@ -132,12 +150,23 @@ test('reimported clip keeps its hit regions',async t=>{
     const {revision:before}=edit('scene.patch',{base:imported.revision,ops:[
       {op:'game.set',field:'play',value:{sdk:{version:1},state:{},controls:{move:false},physics:{hitRegions:regions}}},
       {op:'game.set',field:'rules',value:'game'},
-      {op:'script.set',id:'game',source:`function step(f){
-        ${regionProbe}
-        f.state.level=f.level.id
-        return {actors:{arm:{clip:'bend',seconds:f.tick/60,animation:{rate:0}}},
-          ...f.tick===4?{level:{to:'vault'}}:{}}
-      }return {step}`},
+      {op:'script.set',id:'game',source:`@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    let sec = tick.to_f64() / 60.0f64
+    let lid = ci.field("level").str_or("id", "") catch { _ => "" }
+${regionProbe}
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\\"state\\":{\\"pose\\":\${pose_raw},\\"hit\\":\${hit_raw},\\"level\\":\\"\${lid}\\"},\\"requests\\":\${reqs},\\"actors\\":{\\"arm\\":{\\"clip\\":\\"bend\\",\\"seconds\\":\${sec},\\"animation\\":{\\"rate\\":0}}}")
+    if tick == 4u64 {
+        out.push_str(",\\"level\\":{\\"to\\":\\"vault\\"}")
+    }
+    out.push_str("}")
+    .Ok(out.into_str_lossy())
+}
+`},
       {op:'create',id:'arm',at:[0,0,0],components:{Driver:{receive:false},
         Visual:{kind:'model',asset:'tube',clip:'bend',gi:false}}},
       {op:'level.configure',value:{version:1,initial:'shore',shared:['camera','arm'],references:['arm'],
@@ -193,7 +222,7 @@ test('reimported clip keeps its hit regions',async t=>{
 
     // Without a hit region nothing refuses a lost pin, so the import says so.
     const free=edit('scene.patch',{base:undone.revision,ops:[{op:'game.set',field:'play',value:{sdk:{version:1},state:{},controls:{move:false}}},
-      {op:'script.set',id:'game',source:'function step(f){return {}}return {step}'}]})
+      {op:'script.set',id:'game',source:'@deterministic\npub fn step(state: str, _input: str) -> Result<str, str> {\n    .Ok("{\\"state\\":${state}}")\n}\n'}]})
     assert.equal(tube(free.revision,path,{dryRun:true,requestKey:undefined}).details.binding.dropped,true)
     assert.deepEqual(tube(free.revision,renamed,{dryRun:true,rebind:true,requestKey:undefined}).details.binding.lostNodes,['elbow'])
     t.diagnostic(`tip ${old.pose} then ${now.pose}`)
@@ -219,12 +248,25 @@ test('a cutscene poses an actor as a film does',async t=>{
       shots:[{id:'point',range:[0,40],tracks:{eye:[0,1,6],target:[0,1,0],focalMm:50},actors:{arm:{pose}}}]}
     const play={sdk:{version:1},state:{},controls:{move:false},sequences:{point:sequence}}
     // The film looks at the ticks before the game shows the same as a cutscene.
-    const source=`function step(f){
-      const joint=f.scene({type:'bone',actor:'arm',bone:'elbow'})
-      f.state.matrix=joint?joint.matrix:null
-      f.state.own=f.actors.arm.animation??null
-      return {actors:{arm:{clip:'bend',seconds:.4,animation:{rate:0}}},...f.tick===59?{sequence:{play:'point',skip:true}}:{},...f.tick===95?{sequence:{skip:true}}:{}}
-    }return {step}`
+    const source=`@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    let joint_res = ci.field("results").field("joint") catch { _ => std.json.Cursor.new("null") }
+    let matrix_raw = std.text.from_utf8_lossy(joint_res.field("matrix").raw() catch { _ => std.text.from_utf8_lossy(cs.field("matrix").raw() catch { _ => "null" }) })
+    let own_raw = std.text.from_utf8_lossy(ci.field("actors").field("arm").field("animation").raw() catch { _ => "null" })
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\\"state\\":{\\"matrix\\":\${matrix_raw},\\"own\\":\${own_raw}},\\"requests\\":{\\"joint\\":{\\"type\\":\\"bone\\",\\"actor\\":\\"arm\\",\\"bone\\":\\"elbow\\"}},\\"actors\\":{\\"arm\\":{\\"clip\\":\\"bend\\",\\"seconds\\":0.4,\\"animation\\":{\\"rate\\":0}}}")
+    if tick == 59u64 {
+        out.push_str(",\\"sequence\\":{\\"play\\":\\"point\\",\\"skip\\":true}")
+    } else if tick == 95u64 {
+        out.push_str(",\\"sequence\\":{\\"skip\\":true}")
+    }
+    out.push_str("}")
+    .Ok(out.into_str_lossy())
+}
+`
     const {revision}=call('scene.patch',{base:asset.revision,requestKey:'scene',ops:[
       {op:'game.set',field:'play',value:play},
       {op:'game.set',field:'rules',value:'game'},

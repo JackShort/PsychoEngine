@@ -1,0 +1,193 @@
+/// A product-shot light rig. Depth maps work in both directions so the 64
+/// axes admit light from the whole sky. Sixteen maps sample the key lamp.
+namespace pe_modeler
+
+struct StudioMap {
+    axis:DVec3
+    u:DVec3
+    v:DVec3
+    scale:f64
+    size:u64
+    center:DVec3
+    reach:Vec<[f32;2]>
+}
+struct StudioLight {
+    maps:Vec<StudioMap>
+    up:DVec3
+    fill:DVec3
+    center:DVec3
+    radius:f64
+}
+
+priv fn shadow_map(scene:StudioScene,d:DVec3,size:u64,center:DVec3,radius:f64,both:bool)->StudioMap {
+    let hint=if std.f64.abs(d.y)<0.8 {DVec3.Y} else {DVec3.X}
+    let u=kernel.unit_or_zero(DVec3.cross(hint,d)); let v=DVec3.cross(d,u)
+    let scale=size.to_f64()*0.5/(radius*1.01)
+    let half=size.to_f64()*0.5
+    let reach=Vec.filled<[f32;2]>(size*size,[-1.0e30f32,1.0e30f32])
+    let place=|q:DVec3|->DVec3 {
+        let p=q-center
+        DVec3.new(DVec3.dot(p,u)*scale+half,DVec3.dot(p,v)*scale+half,DVec3.dot(p,d))
+    }
+    for f in scene.faces {
+        if f.ghost || f.tuft || f.look.opacity<1.0f32 {continue}
+        let a=place(f.p[0]); let b=place(f.p[1]); let c=place(f.p[2])
+        let ab=b-a; let ac=c-a
+        let area=ab.x*ac.y-ab.y*ac.x
+        if std.f64.abs(area)<1.0e-9 || (!both && area<0.0) {continue}
+        let lo=kernel.min3(a,kernel.min3(b,c)); let hi=kernel.max3(a,kernel.max3(b,c))
+        let x0=kernel.max(std.f64.ceil(lo.x-0.5),0.0).to_u64()
+        let x1=kernel.min(std.f64.floor(hi.x-0.5),size.to_f64()-1.0)
+        let y0=kernel.max(std.f64.ceil(lo.y-0.5),0.0).to_u64()
+        let y1=kernel.min(std.f64.floor(hi.y-0.5),size.to_f64()-1.0)
+        if x0.to_f64()>x1 || y0.to_f64()>y1 {continue}
+        let bx=ac.y/area; let by= -ac.x/area
+        let cx= -ab.y/area; let cy=ab.x/area
+        for y in y0..=y1.to_u64() {
+            let py=y.to_f64()+0.5-a.y
+            for x in x0..=x1.to_u64() {
+                let px=x.to_f64()+0.5-a.x
+                let wb=px*bx+py*by; let wc=px*cx+py*cy
+                if wb < -1.0e-4 || wc < -1.0e-4 || wb+wc>1.0001 {continue}
+                if scene.section is .Some((at,n)) {
+                    let q=f.p[0]+(f.p[1]-f.p[0])*wb+(f.p[2]-f.p[0])*wc
+                    if DVec3.dot(q-at,n)>0.0 {continue}
+                }
+                let z=kernel.clamp(a.z+wb*ab.z+wc*ac.z,lo.z,hi.z).to_f32()
+                let i=y*size+x; let r=reach[i]
+                reach[i]=[kernel.single.max(r[0],z),kernel.single.min(r[1],z)]
+            }
+        }
+    }
+    StudioMap {axis:d,u,v,scale,size,center,reach:move reach}
+}
+
+fn make_studio_light(scene:StudioScene)->StudioLight {
+    let cam=scene.camera
+    let center=cam.bounds.center()
+    let radius=kernel.max(1.0e-7,DVec3.length(cam.bounds.size())*0.5)
+    let turn=|d:DVec3|->DVec3 {kernel.unit_or_zero(cam.right*d.x+cam.up*d.y+cam.back*d.z)}
+    let key=turn(DVec3.new(0.50,0.66,0.56))
+    let a=kernel.unit_or_zero(DVec3.cross(key,cam.up)); let b=DVec3.cross(key,a)
+    let maps=kernel.check.each<StudioMap>(81,1,|i:u64|->StudioMap {
+        if i<64 {
+            let y=1.0-(i.to_f64()+0.5)/64.0
+            let r=std.f64.sqrt(1.0-y*y); let t=i.to_f64()*2.3999632
+            shadow_map(scene,DVec3.new(r*kernel.cos(t),y,r*kernel.sin(t)),256,center,radius,true)
+        } else {
+            let t=(i-64).to_f64()
+            let r=0.12*std.f64.sqrt((t+0.5)/16.0)
+            let lamp=kernel.unit_or_zero(key+a*(kernel.cos(t*2.3999632)*r)+b*(kernel.sin(t*2.3999632)*r))
+            let d=if i==80 {turn(DVec3.new(-0.55,0.45,-0.70))} else {lamp}
+            shadow_map(scene,d,448,center,radius,scene.section is .Some(_))
+        }
+    })
+    StudioLight {maps:move maps,center,radius,up:if cam.back.y < -0.5 {-DVec3.Y} else {DVec3.Y},fill:turn(DVec3.new(-0.80,0.05,0.60))}
+}
+
+@inline
+priv fn light_open(m:StudioMap,at:DVec3,side:f64)->f64 {
+    let p=at-m.center; let half=m.size.to_f64()*0.5
+    let x=DVec3.dot(p,m.u)*m.scale+half; let y=DVec3.dot(p,m.v)*m.scale+half
+    if x<0.0 || y<0.0 || x>=m.size.to_f64() || y>=m.size.to_f64() {return 1.0}
+    let reach=m.reach[y.to_u64()*m.size+x.to_u64()]
+    let depth=DVec3.dot(p,m.axis)
+    let dist=if side>=0.0 {reach[0].to_f64()-depth} else {depth-reach[1].to_f64()}
+    1.0-kernel.clamp((dist*m.scale-0.5)*0.7,0.0,1.0)
+}
+
+priv fn smoothstep(a:f64,b:f64,x:f64)->f64 {
+    let t=kernel.clamp((x-a)/(b-a),0.0,1.0)
+    t*t*(3.0-2.0*t)
+}
+
+priv fn panel(d:DVec3,dir:DVec3,w:f64,h:f64,power:f64,blur:f64)->f64 {
+    let n=kernel.unit_or_zero(dir)
+    let c=DVec3.dot(d,n)
+    if c<=0.05 {return 0.0}
+    let u=kernel.unit_or_zero(DVec3.cross(DVec3.Y,n));let v=DVec3.cross(n,u)
+    let side=|x:f64,width:f64|->f64 {smoothstep(width+blur,width-blur,std.f64.abs(x)/c)*width/(width+blur*0.35)}
+    power*side(DVec3.dot(d,u),w)*side(DVec3.dot(d,v),h)*smoothstep(0.05,0.3,c)
+}
+
+priv fn reflection(l:StudioLight,c:PreviewCamera,at:DVec3,r:DVec3,rough:f64)->f64 {
+    let d=kernel.unit_or_zero(r*2.5+(at-l.center)*(1.0/l.radius))
+    let blur=0.06+rough*0.75
+    let y=DVec3.dot(d,l.up)
+    let floor=0.50-0.22*smoothstep(-0.75-blur,-0.12,y)
+    let ceiling=0.24*smoothstep(-0.12,0.10+blur*0.4,y)+0.42*smoothstep(0.1,0.85+blur*0.3,y)
+    let local=DVec3.new(DVec3.dot(d,c.right),DVec3.dot(d,c.up),DVec3.dot(d,c.back))
+    let side=1.0+0.28*local.x
+    let screen=0.30*smoothstep(0.2-blur*0.5,1.0,local.z)
+    let flags=kernel.clamp(kernel.sin(local.x*11.0+y*3.0)*1.6,-1.0,1.0)*std.f64.exp(-60.0*blur*blur)
+    let room=0.88*((floor+ceiling)*side+screen)*(1.0+0.55*flags)
+    room+panel(local,DVec3.new(0.50,0.66,0.56),0.42,0.42,2.4,blur)
+        +panel(local,DVec3.new(-0.93,0.10,0.30),0.14,0.8,1.5,blur)
+        +panel(local,DVec3.new(-0.55,0.45,-0.70),0.5,0.2,1.6,blur)
+}
+
+fn preview_tone(c:Vec3)->Vec3 {
+    let raw=c*0.87f32
+    let film=kernel.single.clamp3(Vec3.new(filmic(raw.x),filmic(raw.y),filmic(raw.z)),0.0f32,1.0f32)
+    let gray=Vec3.ONE*(film.x*0.2126f32+film.y*0.7152f32+film.z*0.0722f32)
+    kernel.single.clamp3(kernel.single.lerp(gray,film,1.018f32)*Vec3.new(1.014f32,1.006f32,0.987f32)+Vec3.new(0.002f32,0.004f32,0.009f32),0.0f32,1.0f32)
+}
+
+priv fn cast_shade(l:StudioLight,p:DVec3,n:DVec3,r:DVec3)->(f64,f64,f64) {
+    let sky=0.0; let sky_sum=0.0; let bounce=0.0; let bounce_sum=0.0
+    for i in 0u64..64 {
+        let axis=l.maps[i].axis
+        let a=DVec3.dot(n,axis); let b=DVec3.dot(r,axis)
+        let x=std.f64.abs(a)*(0.62+0.38*DVec3.dot(l.up,axis)*(if a>=0.0 {1.0} else {-1.0}))
+        let y=std.f64.abs(b*b*b)
+        let o=light_open(l.maps[i],p,a)
+        sky+=x*o;sky_sum+=x
+        bounce+=y*(if a*b>=0.0 {o} else {light_open(l.maps[i],p,b)})
+        bounce_sum+=y
+    }
+    let key=0.0
+    for i in 64u64..80 {
+        let amount=DVec3.dot(n,l.maps[i].axis)
+        if amount>0.0 {key+=amount*light_open(l.maps[i],p,1.0)}
+    }
+    (sky/kernel.max(1.0e-6,sky_sum),key/16.0,bounce/kernel.max(1.0e-6,bounce_sum))
+}
+
+fn studio_floor(l:StudioLight,scene:StudioScene,x:f64,y:f64)->Vec3 {
+    let u=x/scene.size[0].to_f64()-0.5;let v=y/scene.size[1].to_f64()-0.42
+    let wall=kernel.preview.hex(0xbcc0c5)*(1.0-0.95*(u*u+v*v)).to_f32()
+    let (origin,dir)=scene.camera.ray(x,y)
+    let floor=scene.camera.bounds.min.y
+    if std.f64.abs(dir.y)<1.0e-6 && origin.y<floor {return wall*0.86f32}
+    if dir.y>= -1.0e-6 || origin.y<=floor {return wall}
+    let p=origin+dir*((floor-origin.y)/dir.y)
+    if DVec3.length_squared(p-l.center)>l.radius*l.radius*16.0 {return wall}
+    let (share,key,_)=cast_shade(l,p+DVec3.Y*(0.3/l.maps[0].scale),DVec3.Y,DVec3.Y)
+    let full=0.78*kernel.max(0.0,l.maps[64].axis.y)
+    let shade=(0.42*share+key*0.78)/(0.42+full)
+    wall*(0.18+0.82*kernel.min(1.0,shade)).to_f32()
+}
+
+fn studio_body(l:StudioLight,c:PreviewCamera,p:DVec3,view:DVec3,g:DVec3,n:DVec3,look:kernel.preview.Look,clear:bool)->(Vec3,Vec3) {
+    let facing=kernel.max(0.0,DVec3.dot(n,view))
+    let r=n*(2.0*facing)-view
+    let at=p+g*(1.2/l.maps[80].scale)
+    let (share,key,escape)=if clear {(1.0f64,kernel.max(0.0,DVec3.dot(n,l.maps[64].axis)),1.0f64)} else {cast_shade(l,at,n,r)}
+    let dome=0.62+0.38*DVec3.dot(n,l.up)*(2.0/3.0)
+    let pale=0.35*smoothstep(0.25,0.7,share)
+    key=pale*kernel.max(0.0,DVec3.dot(n,l.maps[64].axis))+(1.0-pale)*key
+    let rim=kernel.max(0.0,DVec3.dot(n,l.maps[80].axis))*light_open(l.maps[80],at,1.0)
+    let fill=kernel.max(0.0,DVec3.dot(n,l.fill)*0.6+0.4)
+    let sky=Vec3.new(1.02f32,1.04f32,0.94f32)
+    let sun=Vec3.new(1.16f32,1.06f32,0.83f32)
+    let light=sky*(0.42*dome).to_f32()*(look.color*((1.0-share)*0.16).to_f32()+Vec3.ONE*share.to_f32())
+        +sun*(0.78*key+0.22*rim+0.1*fill*share).to_f32()
+    let rough=kernel.max(0.05,look.roughness.to_f64())
+    let f0=kernel.single.lerp(Vec3.ONE*0.04f32,look.color,look.metal)
+    let rx=1.0-rough
+    let a=kernel.min(rx*rx,pe_math.libm_pow(2.0,-9.28*facing))*rx+0.0425-0.0275*rough
+    let scale= -1.04*a+1.04-0.572*rough;let bias=kernel.max(0.0,1.04*a+0.022*rough-0.04)
+    let mirror=reflection(l,c,p,r,rough)*escape+(1.0-escape)*0.10
+    let shine=(f0*scale.to_f32()+Vec3.ONE*bias.to_f32())*mirror.to_f32()*sky
+    (look.color*(1.0f32-look.metal)*light,shine+look.glow)
+}

@@ -1,0 +1,135 @@
+/// Immutable program editions trusted by a live run. A recording only carries
+/// their stamps. It cannot supply a module, a checkpoint or an executable.
+namespace world
+
+/// A typed game has different machine code on native and WebAssembly. Name
+/// its program by the shared compiler inputs, including imported modules and
+/// the SDK schema, so a changed behavior cannot inherit a previous identity.
+pub fn Project.program_identity(project: Project) -> str {
+    pe_codec.digest_str("world-6:pe.Frame/${project.simulation_identity()}")
+}
+
+pub struct ProgramEpoch<M, P> {
+    pub stamp: RecordingEpoch
+    pub previous: Project
+    previous_code: Vec<u8>
+    pub next: Project
+    next_code: Vec<u8>
+    next_module: M
+    checkpoint: RunSnapshot<P>
+}
+
+fn ProgramEpoch.duplicate<M: GameplayModule, P: PluginSet>(entry: ProgramEpoch<M, P>) -> ProgramEpoch<M, P> {
+    ProgramEpoch {
+        stamp: entry.stamp.clone(), previous: entry.previous.clone_project(), previous_code: entry.previous_code.clone(),
+        next: entry.next.clone_project(), next_code: entry.next_code.clone(), next_module: entry.next_module.clone_module(),
+        checkpoint: entry.checkpoint.clone_snap()
+    }
+}
+
+/// Record a migration after the candidate program, its script owners, and its
+/// plugin changes all succeeded together. A new branch supersedes later edits.
+pub fn Run.remember_program<M: GameplayModule, P: PluginSet>(
+    mut r: Run<M, P>, move previous: Project, move old_code: Vec<u8>, move stamp: RecordingEpoch,
+) {
+    let .Some(next) = r.template() else { return }
+    r.events.push(SimEvent.new(r.state.tick, "module.reloaded", stamp.text()))
+    r.horizon = r.state.tick
+    r.paused_error = .None
+    while !r.cache.is_empty() && r.cache[r.cache.len() - 1u64].state.tick >= r.state.tick {
+        r.cache.truncate(r.cache.len() - 1u64)
+    }
+    r.program_epochs.truncate(r.applied_programs)
+    r.program_epochs.push(ProgramEpoch {
+        stamp: move stamp, previous: move previous, previous_code: move old_code, next: move next,
+        next_code: r.script_code.clone(), next_module: r.module.clone_module(), checkpoint: r.save_snapshot()
+    })
+    r.applied_programs += 1u64
+}
+
+pub fn Run.epoch_stamps<M, P>(r: Run<M, P>) -> Vec<RecordingEpoch> {
+    [e.stamp.clone() for e in r.program_epochs]
+}
+
+pub fn Run.copy_programs_from<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, other: Run<M, P>) {
+    r.program_epochs = [e.duplicate() for e in other.program_epochs]
+    r.applied_programs = other.applied_programs
+    r.interventions = [e.clone_edit() for e in other.interventions]
+    r.applied_interventions = other.applied_interventions
+}
+
+/// A checkpoint at tick t contains the edition applied at that tick. With no
+/// checkpoint start before all edits, including those at the opening tick.
+pub fn Run.rewind_program<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, checkpoint: Option<u32>) {
+    r.seek_interventions(checkpoint)
+    if r.program_epochs.is_empty() { return }
+    let applied = 0u64
+    if checkpoint is .Some(tick) {
+        while applied < r.program_epochs.len() && r.program_epochs[applied].stamp.tick <= tick {
+            applied += 1u64
+        }
+    }
+    r.applied_programs = applied
+    if applied == 0u64 {
+        r.template = .Some(r.program_epochs[0u64].previous.clone_project())
+        r.script_code = r.program_epochs[0u64].previous_code.clone()
+        r.simulation = r.program_epochs[0u64].stamp.source.clone()
+        r.module = r.initial_module.clone_module()
+    } else {
+        let edit = r.program_epochs[applied - 1u64]
+        r.template = .Some(edit.next.clone_project())
+        r.script_code = edit.next_code.clone()
+        r.simulation = edit.stamp.target.clone()
+        r.module = edit.next_module.clone_module()
+    }
+}
+
+/// A migrated checkpoint is reusable only for the original pre-state and
+/// program identity. Recheck both sides, including timers, queues and plugins.
+pub fn Run.cross_program<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> Result<(), str> {
+    while r.applied_programs < r.program_epochs.len() {
+        let i = r.applied_programs
+        if r.program_epochs[i].stamp.tick != r.state.tick { break }
+        if r.simulation != r.program_epochs[i].stamp.source || r.digest() != r.program_epochs[i].stamp.before {
+            return .Err("pre-migration state mismatch")
+        }
+        let snap = r.program_epochs[i].checkpoint.clone_snap()
+        r.module = r.program_epochs[i].next_module.clone_module()
+        let actual = r.restore_snapshot(snap)?
+        if actual != r.program_epochs[i].stamp.after { return .Err("post-migration state mismatch") }
+        r.simulation = r.program_epochs[i].stamp.target.clone()
+        r.template = .Some(r.program_epochs[i].next.clone_project())
+        r.script_code = r.program_epochs[i].next_code.clone()
+        r.events.push(SimEvent.new(r.state.tick, "module.reloaded", r.program_epochs[i].stamp.text()))
+        r.applied_programs += 1u64
+    }
+    r.cross_interventions()
+}
+
+fn Run.can_replay_programs<M, P>(r: Run<M, P>, rec: SavedRecording) -> bool {
+    if rec.epochs.len() > r.program_epochs.len() { return false }
+    if r.program_epochs.is_empty() { return rec.simulation == r.simulation }
+    let identity = r.program_epochs[0u64].stamp.source.clone()
+    for i in 0u64..rec.epochs.len() {
+        if !r.program_epochs[i].stamp.equals(rec.epochs[i]) { return false }
+        if rec.epochs[i].tick <= rec.ticks { identity = rec.epochs[i].target.clone() }
+    }
+    rec.simulation == identity
+}
+
+/// The same run can be inspected on either side of a live edit.
+pub fn Run.program_revision<M, P>(r: Run<M, P>, fallback: str) -> str {
+    if r.program_epochs.is_empty() { return fallback.clone() }
+    if r.applied_programs == 0u64 { return r.program_epochs[0u64].stamp.from.clone() }
+    r.program_epochs[r.applied_programs - 1u64].stamp.to.clone()
+}
+
+/// A fork before the first edit retains its original revision even though
+/// the child no longer has that (now future) edit in its own ledger.
+pub fn Run.revision_at<M, P>(r: Run<M, P>, tick: u32, fallback: str) -> str {
+    for entry in r.program_epochs {
+        if tick < entry.stamp.tick { return entry.stamp.from.clone() }
+    }
+    if r.program_epochs.is_empty() { return fallback.clone() }
+    r.program_epochs[r.program_epochs.len() - 1u64].stamp.to.clone()
+}

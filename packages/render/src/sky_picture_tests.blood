@@ -32,15 +32,22 @@ test "a sky of the project goes into the frame as in the Rust renderer" {
 /// A sky of one colour in each level, with bands and a table. The first level is wider than a
 /// small card shows and holds nothing that could be read.
 priv fn small_sky(filtered: bool) -> Vec<u8> fails { art.ArtError } {
+    sky_fixture(filtered, true)?
+}
+
+priv fn sky_fixture(filtered: bool, compact: bool) -> Vec<u8> fails { art.ArtError } {
     let file = Vec.new<u8>()
     for b in [68u8, 77u8, 69u8, if filtered { 50u8 } else { 49u8 }] { file.push(b) }
     if filtered {
         for i in 0u32..27u32 { push_word(mut file, std.f32.to_bits(i.to_f32() * 0.25f32)) }
         for i in 0u64..art.SKY_LUT_BYTES { file.push((i % 251u64).to_u8()) }
     }
-    push_word(mut file, 3u32)
-    for _ in 0u32..3u32 { file.push(1u8) }
-    for i in 1u32..7u32 {
+    let first = if compact { 1u32 } else { 0u32 }
+    if compact {
+        push_word(mut file, 3u32)
+        for _ in 0u32..3u32 { file.push(1u8) }
+    }
+    for i in first..7u32 {
         let n = 2048u32 >> i
         let pixels = Vec.filled((n * n / 2u32 * 3u32).to_u64(), 100u8)
         let packed = art.jpeg_encode_baseline(pixels.view_of(), n, n / 2u32, 3u8, 80u32)?
@@ -70,4 +77,42 @@ test "a sky brings its bands, and a file with a fault changes nothing" {
     assert try { plain.install(mut k, good.view_of())?; false } catch { SkyPictureError.Undeclared => true, _ => ? }
     // The finer picture needs the whole width.
     assert try { s.refine(mut k, Vec.new())?; false } catch { SkyPictureError.Stranger { .. } => true, _ => ? }
+}
+
+test "page sky detail streams 64 rows at a time and publishes only its last complete row" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let s = SkyPicture.new(mut k, true, false)?
+    let size = art.BACKDROP_DECODED
+    let chunk = Vec.filled<u8>(art.BACKDROP_HEADER + 64u64 * art.BACKDROP_ROW, 81u8)
+    let magic = [68u8, 77u8, 80u8, 49u8]
+    for i in 0u64..4u64 { chunk[i] = magic[i] }
+    assert s.background_rows(mut k, chunk.view_of(), size, 0u32, 4096u32) is .Err(_)
+    let base = sky_fixture(true, false)?
+    s.install(mut k, base.view_of())?
+    let original = s.seen
+    assert s.background_rows(mut k, chunk.view_of(), size, 0u32, 4096u32) is .Err(_)
+    let hash = pe_codec.digest_bytes(base.view_of())
+    for i in 0u64..32u64 { chunk[4u64 + i] = hash[i] }
+    assert s.background_rows(mut k, chunk.view_of(), size, 0u32, 2048u32) is .Err(_)
+    assert s.background_rows(mut k, chunk.view_of(), size - 1u64, 0u32, 4096u32) is .Err(_)
+    assert s.background_rows(mut k, chunk.view_of(), size, 0u32, 4096u32) == .Ok(64u32)
+    assert !s.add_rows(mut k)?
+    assert s.background_rows(mut k, chunk.view_of(), size, 0u32, 4096u32) is .Err(_)
+    let rows = chunk.view_of()[art.BACKDROP_HEADER..chunk.len()]
+    assert s.background_rows(mut k, rows, size, 128u32, 4096u32) is .Err(_)
+    for group in 1u32..32u32 {
+        assert s.background().id == original.id
+        let offset = group * 64u32
+        let next = if group == 31u32 { 0u32 } else { offset + 64u32 }
+        k.dev.begin_frame()
+        assert s.background_rows(mut k, rows, size, offset, 4096u32) == .Ok(next)
+        let _ = k.dev.finish_frame()
+    }
+    assert s.seen.id == original.id && s.background().id != original.id
+    assert s.background_rows(mut k, chunk.view_of(), size, 0u32, 4096u32) == .Ok(0u32)
+    s.install(mut k, base.view_of())?
+    assert s.background().id == original.id
+    assert s.background_rows(mut k, chunk.view_of(), size, 0u32, 4096u32) == .Ok(64u32)
+    s.install(mut k, base.view_of())?
+    assert s.background_rows(mut k, rows, size, 64u32, 4096u32) is .Err(_)
 }

@@ -75,6 +75,9 @@ const {health, falling} = stone.condition({target: "office"})
 - `applyField` / `cancelField` / `fields` apply immediate or scheduled spatial fields (`uniform`, `sphere`, `box`, `slab`, `cylinder`, `ray` with `none`/`linear`/`quadratic` falloff) in modes `strain`, `impulse`, `radialVelocity`, `crumble`, `anchor`, `releaseAnchor`, `wake`, `sleep`, and clearance-checked partial `repair`.
 - `union` / `unweld` / `unions` dynamically weld or detach multiple breakable entities in a shared Cross-Entity Cluster Union so support and collapse propagate across entity seams.
 - `cacheRecord` / `cachePlay` / `cacheSeek` / `cacheStop` / `cacheLoad` / `cacheExport` / `caches` record deterministic destruction cache tracks and replay or scrub them forward/backward with zero rigid-body physics overhead.
+- `pauseWrecks` takes `{paused: true}` to hold all live buildings at their last completed tick. Pass `{paused: false}` to resume on the next Wreck tick. `wreckClock({})` returns `{paused, tick}`. Repeating a setting has no effect. Scripts, camera motion and the rest of the world keep running.
+
+  A hold freezes loose bodies, impacts, settling, live debris, scheduled fields, cleanup deadlines and recording. A save preserves the hold and pending work. New changes to live buildings, including strikes, repairs and field cancellations, return `BUSY`. Existing cache playback can still run, loop or seek. Playback skips cues crossed during a hold so they do not arrive in a burst on resume.
 - `inspectBreakable` inspects live structural load ratios (`force / strength`), piece states, cluster hierarchy IDs, active lump colliders, and ready-to-render `debugLines` for `debug-draw` overlays without mutating intact models.
 - `condition` returns `health`, `most`, `standing`, `pieces`, `moving`, `top` in metres above the entity, `broken` and `falling`.
 - `collapse` brings a building down at once. `repair` makes it whole again.

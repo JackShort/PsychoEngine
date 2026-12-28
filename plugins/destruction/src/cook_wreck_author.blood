@@ -1,0 +1,157 @@
+/// Cook the exact visible model at the caller's base revision. Read all
+/// source records before cutting: waiting for a record restarts a command.
+namespace pe_destruction
+
+fn wr_invalid(message: str) -> pe_plugin.PluginError {
+    pe_plugin.PluginError.ValidationFailed { reason: message.clone() }
+}
+
+fn wr_json(text: str) -> std.json.Value fails { pe_plugin.PluginError } {
+    parse_json_str(text) catch { DestructionError { message } => fail wr_invalid(message) }
+}
+
+fn wr_legacy_colors(mut data: art.ModelFile, settings: std.json.Value) fails { pe_plugin.PluginError } {
+    let report = jget(settings,"report") ?? jobj_empty()
+    let file = jget_str(report,"file") ?? ""
+    let repair = !jhas(report,"vertexColors") && std.text.ascii_lower_str(file).ends_with(".fbx")
+    let fine = data.model.detail is .Some(_)
+    for slot in 0u64..data.model.pieces.len() {
+        let piece = data.model.pieces[slot]
+        let finish = piece.material
+        let .Some(texture) = finish.texture else { continue }
+        if texture.to_u64() >= data.maps.len() { fail wr_invalid("a derived model names an image that its source does not have") }
+        if !repair || finish.blend || finish.cutoff != 0.0f32 || finish.color[3] < 1.0f32 { continue }
+        let span = if data.model.detail is .Some(d) { d.ranges[slot] } else { [piece.first,piece.count] }
+        if fine {
+            wr_legacy_alpha(mut data.detail,span)?
+        } else {
+            wr_legacy_alpha(mut data.stream,span)?
+        }
+    }
+}
+
+fn wr_legacy_alpha(mut mesh: art.VisualStream, span: [u32;2]) fails { pe_plugin.PluginError } {
+    let end = span[0].to_u64()+span[1].to_u64()
+    if end > mesh.indices.len() { fail wr_invalid("model piece is outside its mesh") }
+    for k in span[0].to_u64()..end {
+        let i = mesh.indices[k].to_u64()
+        if i >= mesh.vertices.len() { fail wr_invalid("model index is outside its vertices") }
+        if mesh.vertices[i].color == [0u8;4] {
+            mesh.vertices[i].color = [255u8;4]
+        } else {
+            mesh.vertices[i].color[3] = 255u8
+        }
+    }
+}
+
+fn wr_attach(mut scene: std.json.Value, asset: str, into: str, args: std.json.Value) -> Vec<str> fails { pe_plugin.PluginError } {
+    let ids = Vec.new<str>()
+    let .Some(.List { items }) = jget(scene,"entities") else { return ids }
+    let component = JObj.new()
+    component.put("model",jstr(into))
+    if jget(args,"health") is .Some(value) && !(value is .Null) { component.put("health",jclone(value)) }
+    let breakable = component.build()
+    let entities = Vec.with_capacity<std.json.Value>(items.len())
+    for i in 0u64..items.len() {
+        let row = jclone(items[i])
+        let fields = jget(row,"components") ?? jobj_empty()
+        let visual = jget(fields,"Visual") ?? jobj_empty()
+        if jget_str(visual,"asset") == .Some(asset.clone()) {
+            if ids.len() == 0u64 {
+                let _ = BreakableComponent.from_json(breakable) catch {
+                    DestructionError { message } => fail wr_invalid(message)
+                }
+            }
+            let parts = Vec.new<std.json.Value>()
+            if jget(visual,"parts") is .Some(.List { items: old }) {
+                for j in 0u64..old.len() {
+                    if jget_str(old[j],"form") != .Some("broken") { parts.push(jclone(old[j])) }
+                }
+            }
+            let part = JObj.new()
+            part.put("kind",jstr("model"))
+            part.put("form",jstr("broken"))
+            part.put("asset",jstr(into))
+            for key in ["size","material","materials"] {
+                if jget(visual,key) is .Some(v) { part.put(key,jclone(v)) }
+            }
+            parts.push(part.build())
+            jset(mut visual,"form",jstr("whole"))
+            jset(mut visual,"parts",jlist(move parts))
+            jset(mut fields,"Visual",move visual)
+            let plugins = jget(fields,"PluginData") ?? jobj_empty()
+            jset(mut plugins,COMP_BREAKABLE,jclone(breakable))
+            jset(mut fields,"PluginData",move plugins)
+            jset(mut row,"components",move fields)
+            ids.push(jget_str(row,"id") ?? "")
+        }
+        entities.push(move row)
+    }
+    if ids.len() != 0u64 { jset(mut scene,"entities",jlist(move entities)) }
+    ids
+}
+
+fn wr_author(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    let .Some(asset) = jget_str(args,"asset") else { fail pe_plugin.PluginError.InvalidCommand { reason: "asset is required" } }
+    if !world.valid_id(asset) { fail wr_invalid("unknown asset $asset") }
+    let .Some(record) = ctx.record("assets/${asset}.asset.json")? else { fail wr_invalid("unknown asset $asset") }
+    let source = wr_json(record)?
+    let format = jget_str(source,"format") ?? ""
+    let settings = jget(source,"settings") ?? jobj_empty()
+    if !(format == "model" || format == "glb" || format == "gltf") || jhas(settings,"breakable") {
+        fail wr_invalid("asset $asset must be a whole model")
+    }
+    let into = jget_str(args,"into") ?? "${asset}.broken"
+    if !world.valid_id(into) { fail wr_invalid("invalid ID \"$into\"") }
+    if asset == into { fail wr_invalid("into must name another asset") }
+    let recipe = WRecipe.read(jget(args,"recipe") ?? jnull()) catch {
+        DestructionError { message } => fail wr_invalid(message)
+    }
+    let digest = jget_str(source,"digest") ?? ""
+    let .Some(bytes) = ctx.model_bytes_of(asset, source)? else { fail wr_invalid("missing model $asset") }
+    let game = wr_json(ctx.record("game.json")? ?? "{}")?
+    let attach = jget_bool(args,"attach") ?? true
+    let scene_id = jget_str(game,"scene") ?? "main"
+    let path = "scenes/${scene_id}.scene.json"
+    let scene = if attach { wr_json(ctx.record(path)? ?? "{}")? } else { jobj_empty() }
+    let ids = if attach { wr_attach(mut scene,asset,into,args)? } else { Vec.new<str>() }
+    let data = art.ModelFile.read(bytes.view_of()) catch {
+        _ => fail wr_invalid("cannot read the model $asset")
+    }
+    wr_legacy_colors(mut data,settings)?
+    let product = wr_product(move data,recipe) catch {
+        DestructionError { message } => fail wr_invalid(message)
+    }
+    let packed = product.model.write()
+    let size = packed.len()
+    let key = ctx.keep("model",move packed)
+    let derived = JObj.new()
+    derived.put("breakable",move product.table)
+    derived.put("recipe",recipe.json())
+    derived.put("of",jstr(asset))
+    derived.put("report",jclone(product.report))
+    for k in ["clustered","nearSupportKiB","vertexColors"] {
+        if jget(settings,k) is .Some(v) { derived.put(k,jclone(v)) }
+    }
+    jset(mut source,"digest",jstr(key))
+    jset(mut source,"source",jstr("assets/data/${key}.model"))
+    jset(mut source,"format",jstr("model"))
+    jset(mut source,"bytes",ju64(size))
+    jset(mut source,"settings",derived.build())
+    ctx.write("assets/${into}.asset.json",std.json.encode<std.json.Value>(source))
+    let configs = jget(game,"pluginConfigs") ?? jobj_empty()
+    if !jhas(configs,"destruction") {
+        jset(mut configs,"destruction",jobj_empty())
+        jset(mut game,"pluginConfigs",move configs)
+        ctx.write("game.json",std.json.encode<std.json.Value>(game))
+        let _ = ctx.plugin_configs.insert("destruction","{}")
+    }
+    if ids.len() != 0u64 { ctx.write(path,std.json.encode<std.json.Value>(scene)) }
+    let report = JObj.new()
+    report.put("op",jstr("destruction.breakable"))
+    report.put("asset",jstr(into))
+    report.put("bytes",ju64(size))
+    report.put("entities",jstr_list(ids.view_of()))
+    report.put("report",move product.report)
+    std.json.encode<std.json.Value>(report.build())
+}

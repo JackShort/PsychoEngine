@@ -1,0 +1,177 @@
+/// Sweep placed bounds, then walk just the neighbouring shells. The placement
+/// may turn and translate the shape. Its scale was baked before measuring.
+namespace kernel.lint
+
+pub const PAIRS: u64 = 2000000
+pub const HEAVY: u64 = 100000
+
+@derive(Copy)
+pub struct Cross {
+    pub depth: f64
+    pub at: DVec3
+    pub sheet: bool
+}
+
+pub fn Shape.placed(s: Shape, place: kernel.Affine) -> Option<kernel.Bounds> {
+    if s.bounds is .Some(b) { .Some(kernel.check.moved_bounds(b, place)) } else { .None }
+}
+
+@derive(Copy)
+priv struct BoxAt {
+    index: u64
+    box: kernel.Bounds
+}
+
+priv fn order(mut boxes: Vec<BoxAt>) {
+    boxes.sort_by { a, b =>
+        match unwrap.f64_total_cmp(a.box.min.x, b.box.min.x) {
+            .Equal => unwrap.u64_cmp(a.index, b.index)
+            o => o
+        }
+    }
+}
+
+pub fn close(boxes: [Option<kernel.Bounds>], reach: f64) -> Vec<[u64; 2]> {
+    let sweep = Vec.new<BoxAt>()
+    for i in 0..boxes.len() {
+        if boxes[i] is .Some(box) { sweep.push(BoxAt { index: i, box }) }
+    }
+    order(mut sweep)
+    let pairs = Vec.new<[u64; 2]>()
+    for i in 0..sweep.len() {
+        let a = sweep[i]
+        for j in i + 1..sweep.len() {
+            let b = sweep[j]
+            if b.box.min.x > a.box.max.x + reach { break }
+            if kernel.check.boxes_apart(a.box, b.box) <= reach {
+                pairs.push([std.num.min(a.index, b.index), std.num.max(a.index, b.index)])
+            }
+        }
+    }
+    pairs.sort_by { a, b =>
+        match unwrap.u64_cmp(a[0], b[0]) { .Equal => unwrap.u64_cmp(a[1], b[1]), o => o }
+    }
+    pairs
+}
+
+/// Retain O(shells) scratch even if the permitted number of pairs is exceeded.
+struct Couples {
+    mine: Vec<BoxAt>
+    theirs: Vec<BoxAt>
+    reach: f64
+    i: u64 = 0
+    j: u64 = 0
+}
+
+fn couples(a: Shape, b: Shape, place: kernel.Affine, reach: f64, sheets: bool) -> Couples {
+    let out = Couples { mine: [], theirs: [], reach }
+    let .Some(far) = b.placed(place) else { return out }
+    let .Some(near) = a.placed(place.inverse()) else { return out }
+    let count = |s: Shape| -> u64 { if sheets { s.bodies.len() } else { s.closed } }
+    for i in 0..count(a) {
+        if a.bodies[i].bounds() is .Some(box) && kernel.check.boxes_apart(box, far) <= reach {
+            out.mine.push(BoxAt { index: i, box })
+        }
+    }
+    for i in 0..count(b) {
+        if b.bodies[i].bounds() is .Some(box) && kernel.check.boxes_apart(box, near) <= reach {
+            out.theirs.push(BoxAt { index: i, box: kernel.check.moved_bounds(box, place) })
+        }
+    }
+    order(mut out.theirs)
+    out
+}
+
+fn Couples.more(mut c: Couples) -> Option<[u64; 2]> {
+    while c.i < c.mine.len() {
+        let a = c.mine[c.i]
+        while c.j < c.theirs.len() {
+            let b = c.theirs[c.j]
+            if b.box.min.x > a.box.max.x + c.reach { break }
+            c.j += 1
+            if kernel.check.boxes_apart(a.box, b.box) <= c.reach { return .Some([a.index, b.index]) }
+        }
+        c.i += 1
+        c.j = 0
+    }
+    .None
+}
+
+pub fn weigh(a: Shape, b: Shape, place: kernel.Affine, reach: f64, most: u64) -> u64 {
+    let n = 0u64
+    let pairs = couples(a, b, place, reach, false)
+    while pairs.more() is .Some(pair) {
+        n += 1
+        let m = a.bodies[pair[0]]
+        let p = b.bodies[pair[1]]
+        let walk = kernel.check.Walk.new(m, p, place, reach)
+        while walk.next(m, p) is .Some(near) {
+            let (heads, tails) = (m.nodes[near[0]].count, p.nodes[near[1]].count)
+            if heads == 0 || tails == 0 { walk.enter(m, p, near) }
+            else { n += heads * tails }
+            if n > most { return most + 1 }
+        }
+        if n > most { return most + 1 }
+    }
+    n
+}
+
+priv fn sheets(a: Shape, b: Shape, place: kernel.Affine, world: kernel.Affine, threshold: f64, enough: f64) -> Option<Cross> {
+    if a.closed == a.bodies.len() || b.closed == 0 { return .None }
+    let .Some(there) = a.placed(place) else { return .None }
+    let .Some(whole) = b.bounds else { return .None }
+    if kernel.check.boxes_apart(there, whole) >= 0.0 { return .None }
+    let body = a.bodies[a.closed]
+    let list = body.reaching(place, whole)
+    let step = std.num.max((list.len() + 999) / 1000, 1u64)
+    let (depth, at) = (threshold, DVec3.ZERO)
+    let i = 0u64
+    while i < list.len() {
+        let c = body.corners(list[i])
+        for p in [c[0], c[1], c[2], kernel.over(c[0] + c[1] + c[2], 3.0)] {
+            if b.inside(place.point(p)) is .Some(d) && d > depth {
+                depth = d
+                at = world.point(p)
+                if d > enough { return .Some(Cross { depth, at, sheet: true }) }
+            }
+        }
+        i += step
+    }
+    if depth > threshold { .Some(Cross { depth, at, sheet: true }) } else { .None }
+}
+
+pub fn crossing(a: Shape, pa: kernel.Affine, b: Shape, pb: kernel.Affine, slack: f64, enough: f64) -> Option<Cross> {
+    let place = pa.inverse().mul(pb)
+    let pairs = couples(a, b, place, 0.0, false)
+    let ask = kernel.check.Ask { slack, enough, thorough: true }
+    let best: Option<Cross> = .None
+    let depth = slack
+    while pairs.more() is .Some(pair) {
+        let m = a.bodies[pair[0]]
+        let n = b.bodies[pair[1]]
+        if kernel.check.depth_of(m, n, place, ask, kernel.check.Rub.none()) is .Some(d) && d.depth > depth {
+            depth = d.depth
+            best = .Some(Cross { depth, at: pa.point(d.at), sheet: false })
+            if depth > enough { return best }
+        }
+    }
+    if sheets(a, b, place.inverse(), pa, depth, enough) is .Some(hit) {
+        best = .Some(hit)
+        depth = hit.depth
+        if depth > enough { return best }
+    }
+    if sheets(b, a, place, pb, depth, enough) is .Some(hit) { best = .Some(hit) }
+    best
+}
+
+pub fn swallowed(a: Shape, pa: kernel.Affine, b: Shape, pb: kernel.Affine) -> bool {
+    let place = pb.inverse().mul(pa)
+    let any = false
+    for body in a.bodies {
+        for p in body.points {
+            if b.inside(place.point(p)) is .None { return false }
+            any = true
+        }
+    }
+    any
+}

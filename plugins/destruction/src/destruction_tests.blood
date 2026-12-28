@@ -817,10 +817,29 @@ test "author_plugin_17_commands_10_schemas_and_grants" {
     assert jhas(mat_v, "preset") && jhas(mat_v, "values")
 
     let full_ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "r1")
-    let brk_out = pe_plugin.AuthorPlugin.execute_command(ap, mut full_ctx, "destruction.breakable", "{\"asset\":\"pillar\",\"material\":\"brick\",\"pattern\":{\"type\":\"voronoi\",\"count\":5,\"seed\":2}}")?
+    let file = wr_test_model([[pe_math.Vec3.zero(),pe_math.Vec3.new(2.0f32,4.0f32,2.0f32)]])
+    let packed = file.write()
+    let digest = pe_codec.digest(packed.view_of())
+    let info = "{\"format\":\"model\",\"digest\":\"$digest\",\"license\":\"CC0-1.0\",\"settings\":{\"clustered\":true}}"
+    full_ctx.answer(.Record { path: "assets/pillar.asset.json" },.Text { text: info })
+    full_ctx.answer(.Stored { digest, format: "model" },.Bytes { bytes: move packed })
+    full_ctx.answer(.Record { path: "game.json" },.Text { text: r#"{"scene":"main"}"# })
+    full_ctx.answer(.Record { path: "scenes/main.scene.json" },.Text { text: r#"{"entities":[{"id":"post","components":{"Visual":{"asset":"pillar","kind":"model","parts":[{"kind":"model","form":"broken","asset":"old"},{"kind":"box"}]}}}]}"# })
+    let brk_out = pe_plugin.AuthorPlugin.execute_command(ap,mut full_ctx,"destruction.breakable",r#"{"asset":"pillar","recipe":{"material":"brick","rubble":0,"pattern":{"type":"planar","planes":[{"point":[1,2,1],"normal":[1,0,0]}]}}}"#)?
     let brk_v = parse_json_str(brk_out)?
-    let brk_tbl = jget(brk_v, "table") ?? jnull()
-    assert jhas(brk_tbl, "parts") && jhas(brk_tbl, "joins")
+    assert jget_str(brk_v,"asset") == .Some("pillar.broken")
+    assert full_ctx.kept.len() == 1u64 && full_ctx.changed.len() == 3u64
+    let baked = parse_json_str(full_ctx.record("assets/pillar.broken.asset.json")? ?? "")?
+    let settings = jget(baked,"settings") ?? jnull()
+    assert jget_str(baked,"license") == .Some("CC0-1.0")
+    assert jget_bool(settings,"clustered") == .Some(true)
+    let brk_tbl = jget(settings,"breakable") ?? jnull()
+    assert jhas(brk_tbl,"parts") && jhas(brk_tbl,"joins")
+    let table = WreckTable.read(brk_tbl,pe_math.Mat4.identity())?
+    assert table.parts.len() == 2u64 && table.joins.len() == 1u64
+    let scene = full_ctx.record("scenes/main.scene.json")? ?? ""
+    assert scene.contains("destruction.Breakable") && scene.contains("pillar.broken")
+    assert scene.contains("\"whole\"") && scene.contains("\"box\"") && !scene.contains("\"old\"")
 
     // `destruction.clear` removes config
     let clr_out = pe_plugin.AuthorPlugin.execute_command(ap, mut stage_ctx, "destruction.clear", "{}")?
@@ -927,12 +946,12 @@ test "wasm_session_native_smoke_and_command_validation" {
 
 
 // ============================================================================
-// 15. All 44 Script Methods, Scheduled Fields, Queries & Level Carry
+// 15. All 46 Script Methods, Scheduled Fields, Queries & Level Carry
 // ============================================================================
 
-test "all_44_script_methods_scheduled_fields_queries_and_carry" {
+test "all_46_script_methods_scheduled_fields_queries_and_carry" {
     let methods = all_script_methods()
-    assert methods.len() == 44u64
+    assert methods.len() == 46u64
 
     let st = build_demo_destruction_state()
     let sim = DestructionSimPlugin.new()

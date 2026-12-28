@@ -1,0 +1,225 @@
+/// Pose-corrected body measurements and model-space triangle access for fitting.
+namespace pe_importers
+
+struct ChSurface {
+    cache: Vec<pe_math.Vec3>
+    owner: Vec<u64>
+    fine: bool
+    correction: pe_math.Mat4
+}
+
+fn ChSurface.of(m: art.ModelFile, fine: bool) -> ChSurface {
+    let detail = fine && m.model.detail is .Some(_)
+    let n = if detail { m.detail.vertices.len() } else { m.stream.vertices.len() }
+    ChSurface {
+        cache: Vec.filled<pe_math.Vec3>(n, pe_math.Vec3.zero())
+        owner: Vec.filled<u64>(n, 0u64)
+        fine: detail
+        correction: mo_correction(m.model)
+    }
+}
+
+/// A piece owns the morph span and skin. A vertex shared by two pieces
+/// consequently has to be transformed once per piece.
+fn ChSurface.triangle(
+    mut s: ChSurface, m: art.ModelFile, pose: world.RigPose, piece: u64, first: u64,
+) -> [pe_math.Vec3;3] fails { pe_plugin.PluginError } {
+    let stream = if s.fine { m.detail } else { m.stream }
+    let pts = [pe_math.Vec3.zero();3]
+    let p = m.model.pieces[piece]
+    for i in 0u64..3u64 {
+        let vi = stream.indices[first+i]
+        let k = vi.to_u64()
+        if s.owner[k] != piece+1u64 {
+            let (local,_) = mo_piece_deformed(p,m.model.rig,stream,s.fine,vi,pose)
+            let point = mo_model_point(s.correction,p,pose,stream.vertices[k],local)
+            if !point.is_finite() { fail ch_error("non-finite character geometry") }
+            s.owner[k] = piece+1u64
+            s.cache[k] = point
+        }
+        pts[i] = s.cache[k]
+    }
+    pts
+}
+
+struct ChSection {
+    label: str
+    center: pe_math.Vec3
+    axes: [pe_math.Vec2;48]
+    distance: [f32;48]
+}
+
+fn ChSection.new(label: str, center: pe_math.Vec3) -> ChSection {
+    let rays = [pe_math.Vec2.zero();48]
+    for k in 0u64..48u64 {
+        let a = 2.0f32 * std.f32.PI * k.to_f32() / 48.0f32
+        rays[k] = pe_math.Vec2.new(std.f32.cos(a),std.f32.sin(a))
+    }
+    ChSection { label: label.clone(), center, axes: rays, distance: [std.f32.from_bits(0x7f800000u32);48] }
+}
+
+fn ch_perp(a: pe_math.Vec2, b: pe_math.Vec2) -> f32 { a.x*b.y-a.y*b.x }
+
+fn ChSection.add(mut s: ChSection, points: [pe_math.Vec3;3]) {
+    let h = s.center.y
+    let cut = [pe_math.Vec2.zero();2]
+    let n = 0u64
+    for i in 0u64..3u64 {
+        let a = points[i]
+        let b = points[(i+1u64)%3u64]
+        if (a.y > h) == (b.y > h) { continue }
+        let d = rig_section_lerp(a,b,(h-a.y)/(b.y-a.y)).sub(s.center)
+        cut[n] = pe_math.Vec2.new(d.x,d.z)
+        n += 1u64
+    }
+    if n != 2u64 { return }
+    let a = cut[0]
+    let v = cut[1].sub(a)
+    for i in 0u64..48u64 {
+        let ray = s.axes[i]
+        let den = ch_perp(ray,v)
+        if std.f32.abs(den) < 1.0e-10f32 { continue }
+        let along = ch_perp(a,v)/den
+        let t = ch_perp(a,ray)/den
+        if t >= -0.00001f32 && t <= 1.00001f32 && along > 0.00001f32 {
+            s.distance[i] = std.f32.min(s.distance[i],along)
+        }
+    }
+}
+
+fn ChSection.row(s: ChSection, mut values: pe_codec.SortedMap<f32>) -> std.json.Value {
+    let hits = 0u64
+    for d in s.distance { if std.f32.is_finite(d) { hits += 1u64 } }
+    let row = std.json.object()
+    row.push("name",j_str(s.label))
+    row.push("center",ch_vec3(s.center.to_array()))
+    row.push("hits",j_u64(hits))
+    row.push("rays",j_u64(48u64))
+    row.push("complete",j_bool(hits == 48u64))
+    // No circumference can be inferred if even one ray missed a surface.
+    if hits == 48u64 {
+        let width = s.distance[0] + s.distance[24]
+        let depth = s.distance[12] + s.distance[36]
+        let length = 0.0f32
+        for i in 0u64..48u64 {
+            let k = (i+1u64)%48u64
+            length += s.axes[i].scale(s.distance[i]).sub(s.axes[k].scale(s.distance[k])).length()
+        }
+        let _ = values.insert("${s.label}Width",width)
+        let _ = values.insert("${s.label}Depth",depth)
+        let _ = values.insert("${s.label}Circumference",length)
+        row.push("width",ch_num(width))
+        row.push("depth",ch_num(depth))
+        row.push("circumference",ch_num(length))
+    }
+    row.finish()
+}
+
+fn ch_measure(
+    m: art.ModelFile, profile: std.json.Value, roles: pe_codec.SortedMap<u64>, rest: world.RigPose,
+) -> std.json.Value fails { pe_plugin.PluginError } {
+    let choose = ch_indices(ch_get(profile,"measurePieces"),m.model.pieces.len(),"measurePieces")?
+    let surface = ChSurface.of(m,true)
+    let lo = pe_math.Vec3.splat(std.f32.from_bits(0x7f7fffffu32))
+    let hi = lo.neg()
+    let landmarks = pe_codec.SortedMap.new<pe_math.Vec3>()
+    for name in roles.keys_view() {
+        let index = roles.get_cloned(name) ?? rest.nodes.len()
+        if index >= rest.nodes.len() { fail ch_error("unknown role node ${name}") }
+        let pos = surface.correction.mul_mat4(rest.nodes[index]).w_axis.truncate()
+        let _ = landmarks.insert(name.clone(),pos)
+    }
+    for i in choose {
+        let (first,count) = mo_piece_range(m.model,surface.fine,i)
+        for j in 0u64..(count/3u64) {
+            let points = surface.triangle(m,rest,i,first+3u64*j)?
+            for v in points { lo = lo.min(v); hi = hi.max(v) }
+        }
+    }
+    let size = hi.sub(lo)
+    if !size.is_finite() || size.min_element() < 0.0f32 || size.max_element() > 1000000.0f32 {
+        fail ch_error("invalid measured body bounds")
+    }
+    let values = pe_codec.SortedMap.new<f32>()
+    let _ = values.insert("width",size.x)
+    let _ = values.insert("depth",size.z)
+    let _ = values.insert("height",size.y)
+    for triple in [
+        ["shoulderSpan","upperArm.L","upperArm.R"],["hipSpan","thigh.L","thigh.R"],
+        ["handSpan","hand.L","hand.R"],["eyeSpacing","eye.L","eye.R"],["torsoLength","pelvis","neck"],
+    ] {
+        if landmarks.get_cloned(triple[1]) is .Some(a) && landmarks.get_cloned(triple[2]) is .Some(b) {
+            let _ = values.insert(triple[0].clone(),a.distance(b))
+        }
+    }
+    for role in ["pelvis","neck","head","eye.L","eye.R"] {
+        if landmarks.get_cloned(role) is .Some(p) { let _ = values.insert("${role}Height",p.y-lo.y) }
+    }
+    for side in ["L","R"] {
+        for row in [["leg","thigh","calf","foot"],["arm","upperArm","lowerArm","hand"]] {
+            if landmarks.get_cloned("${row[1]}.${side}") is .Some(a) &&
+                landmarks.get_cloned("${row[2]}.${side}") is .Some(b) && landmarks.get_cloned("${row[3]}.${side}") is .Some(c) {
+                let _ = values.insert("${row[0]}Length.${side}",a.distance(b)+b.distance(c))
+            }
+        }
+    }
+    let sections = Vec.new<std.json.Value>()
+    let center = lo.add(hi).scale(0.5f32)
+    let pelvis = landmarks.get_cloned("pelvis")
+    let upper = landmarks.get_cloned("chest")
+    if upper is .None { upper = landmarks.get_cloned("neck") }
+    if upper is .None { upper = landmarks.get_cloned("spine") }
+    if pelvis is .Some(p) && upper is .Some(q) && q.y > p.y + 0.02f32*size.y {
+        let slices = [
+            ChSection.new("hips",rig_section_lerp(p,q,0.05f32)),ChSection.new("waist",rig_section_lerp(p,q,0.38f32)),
+            ChSection.new("chest",rig_section_lerp(p,q,0.85f32))
+        ]
+        for i in choose {
+            let (first,count) = mo_piece_range(m.model,surface.fine,i)
+            for j in 0u64..(count/3u64) {
+                let points = surface.triangle(m,rest,i,first+3u64*j)?
+                for k in 0u64..3u64 { slices[k].add(points) }
+            }
+        }
+        for s in slices { sections.push(s.row(mut values)) }
+    }
+    let trunk = pelvis ?? center
+    let width = 0.0f32
+    for key in ["chestWidth","waistWidth","hipsWidth","shoulderSpan","chestDepth","hipsDepth"] {
+        width = std.f32.max(width,values.get_cloned(key) ?? 0.0f32)
+    }
+    let radius = if width > 0.0f32 { width*0.5f32 } else { std.f32.min(size.x,size.z)*0.5f32 }
+    radius = std.f32.min(std.f32.max(radius,0.001f32),size.y*0.5f32)
+    let half = std.f32.max(0.5f32*size.y-radius,0.0f32)
+    let origin = pe_math.Vec3.new(trunk.x,center.y,trunk.z)
+    let spec = ch_get(profile,"capsule")
+    let explicit = !(spec is .Null)
+    if explicit {
+        ch_fields(spec,["center","radius","halfHeight"],"capsule")?
+        origin = pe_math.Vec3.from_array(ch_xyz(ch_get(spec,"center"),"capsule center")?)
+        radius = ch_f32(ch_get(spec,"radius"),"capsule radius")?
+        half = ch_f32(ch_get(spec,"halfHeight"),"capsule halfHeight")?
+    }
+    let capsule = std.json.Value.Null
+    let shape = world.Shape.Capsule { radius, half_height: half }
+    if shape.validate().is_ok() && origin.abs().max_element() <= 1000000.0f32 {
+        let c = std.json.object()
+        let form = std.json.object()
+        form.push("type",j_str("capsule"))
+        form.push("radius",ch_num(radius))
+        form.push("halfHeight",ch_num(half))
+        c.push("shape",form.finish())
+        c.push("center",ch_vec3(origin.to_array()))
+        c.push("visualOffset",ch_vec3(origin.neg().to_array()))
+        c.push("source",j_str(if explicit { "profile" } else { "trunkEstimate" }))
+        capsule = c.finish()
+    } else if explicit { fail ch_error("invalid capsule center or dimensions") }
+    let record = std.json.object()
+    let data = std.json.object()
+    for k in values.keys_view() { data.push(k.clone(),ch_num(values.get_cloned(k) ?? 0.0f32)) }
+    record.push("values",data.finish())
+    record.push("bounds",j_list([ch_vec3(lo.to_array()),ch_vec3(hi.to_array())]))
+    record.push("sections",j_list(move sections))
+    record.push("capsule",capsule)
+    record.finish()
+}

@@ -1,0 +1,200 @@
+/// Aggregate the comparisons in a fixed order so worker scheduling cannot
+/// change the answer at a level transition.
+namespace pe_modeler
+
+@derive(Copy)
+priv struct CompareWay {
+    mean:f64=0.0
+    rms:f64=0.0
+    p99:f64=0.0
+    max:f64=0.0
+}
+priv fn compare_way(mut all:Vec<f64>)->CompareWay {
+    if all.is_empty() {return CompareWay{}}
+    compare_sort(mut all)
+    let sum=0.0
+    let squares=0.0
+    for d in all {sum+=d;squares+=d*d}
+    let count=all.len().to_f64()
+    CompareWay{mean:sum/count,rms:std.f64.sqrt(squares/count),p99:compare_quantile(all,0.99),max:all[all.len()-1]}
+}
+
+priv fn compare_way_json(way:CompareWay)->str {
+    let out=Fields.new()
+    out.put("mean",compare_short(way.mean))
+    out.put("rms",compare_short(way.rms))
+    out.put("p99",compare_short(way.p99))
+    out.put("max",compare_short(way.max))
+    out.text()
+}
+
+priv struct CompareWorst {
+    at:DVec3=DVec3.ZERO
+    nearest:DVec3=DVec3.ZERO
+    part:str=""
+    what:str=""
+    distance:f64=0.0
+}
+
+priv fn compare_worst(set:MeshSet,g:CompareGround,pairs:[ComparePair],visible:bool,missing:bool)->CompareWorst {
+    let found:Option<ComparePair>=.None
+    let distance=0.0
+    for p in pairs {
+        if (!visible || p.seen) && p.distance>=distance {distance=p.distance;found=.Some(p)}
+    }
+    if found is .Some(p) {
+        let name=set.pieces[g.faces[p.from.face].piece].name
+        return CompareWorst{at:p.point,nearest:p.nearest,part:name.clone(),what:if missing {"missing"} else {"added"},distance}
+    }
+    CompareWorst{}
+}
+
+priv fn compare_worst_json(w:CompareWorst)->str {
+    let out=Fields.new()
+    out.put("at",compare_vec(w.at))
+    out.put("nearest",compare_vec(w.nearest))
+    out.put("part",w.part)
+    out.put("what",w.what)
+    out.text()
+}
+
+priv struct CompareSurface {
+    ab:CompareWay
+    ba:CompareWay
+    visible:CompareWay
+    worst:CompareWorst
+    visible_worst:CompareWorst
+    angle:f64
+    p95:f64
+    max:f64
+    json:str
+}
+
+priv fn compare_surface(high:MeshSet,a:CompareGround,low:MeshSet,b:CompareGround,there:[ComparePair],back:[ComparePair])->CompareSurface {
+    let x=[p.distance for p in there]
+    let y=[p.distance for p in back]
+    let exposed=Vec.with_capacity<f64>(there.len()+back.len())
+    let lean=Vec.with_capacity<f64>(there.len())
+    for p in there {if p.seen {lean.push(p.lean);exposed.push(p.distance)}}
+    for p in back {if p.seen {exposed.push(p.distance)}}
+    let ab=compare_way(mut x)
+    let ba=compare_way(mut y)
+    let visible=compare_way(mut exposed)
+    compare_sort(mut lean)
+    let sum=0.0
+    for v in lean {sum+=v}
+    let angle=sum/std.num.max(1u64,lean.len()).to_f64()
+    let p95=compare_quantile(lean,0.95)
+    let worst_for=|shown:bool|->CompareWorst {
+        let one=compare_worst(high,a,there,shown,true)
+        let two=compare_worst(low,b,back,shown,false)
+        if one.distance>=two.distance {move one} else {move two}
+    }
+    let worst=worst_for(false)
+    let visible_worst=worst_for(true)
+    let max=kernel.max(ab.max,ba.max)
+    let normals=Fields.new()
+    normals.put("mean",compare_short(angle))
+    normals.put("p95",compare_short(p95))
+    let out=Fields.new()
+    out.put("mean",compare_short((ab.mean+ba.mean)*0.5))
+    out.put("chamfer",compare_short(ab.mean+ba.mean))
+    out.put("rms",compare_short(kernel.max(ab.rms,ba.rms)))
+    out.put("hausdorff",compare_short(max))
+    out.put("max",compare_short(max))
+    out.put("hausdorffShare",compare_short(max/kernel.max(a.bounds.size().length(),1.0e-12)))
+    out.raw("worst",compare_worst_json(worst))
+    out.put("worstAt",compare_vec(worst.at))
+    out.raw("highToLow",compare_way_json(ab))
+    out.raw("lowToHigh",compare_way_json(ba))
+    out.raw("visible",compare_way_json(visible))
+    out.raw("visibleWorst",compare_worst_json(visible_worst))
+    out.raw("normals",normals.text())
+    CompareSurface{ab,ba,visible,worst:move worst,visible_worst:move visible_worst,angle,p95,max,json:out.text()}
+}
+
+priv struct CompareOutline {
+    off:f64
+    gap:f64
+    lost:f64
+    json:str
+}
+priv fn compare_outline(views:[CompareView])->CompareOutline {
+    let names=["front","side","top","front right","front left","front right, from below","front left, from below"]
+    let off=0.0
+    let gap=0.0
+    let lost=0.0
+    let mean=0.0
+    let least=1.0
+    let rows=Vec.new<str>()
+    for i in 0..views.len() {
+        let v=views[i]
+        off=kernel.max(off,v.off)
+        gap=kernel.max(gap,v.gap)
+        lost=kernel.max(lost,v.lost)
+        mean+=v.overlap
+        least=kernel.min(least,v.overlap)
+        let row=Fields.new()
+        row.put("view",names[i])
+        row.put("overlap",compare_short(v.overlap))
+        row.put("off",compare_short(v.off))
+        rows.push(row.text())
+    }
+    let out=Fields.new()
+    out.put("mean",compare_short(mean/std.num.max(1u64,views.len()).to_f64()))
+    out.put("least",compare_short(least))
+    out.put("off",compare_short(off))
+    out.put("gap",compare_short(gap))
+    out.put("lost",compare_short(lost))
+    out.raw("views",glb_list(rows))
+    CompareOutline{off,gap,lost,json:out.text()}
+}
+
+priv struct CompareMaterials {
+    off:f64
+    inside:f64
+    lost:Vec<str>
+    json:str
+}
+
+priv fn compare_materials(views:[CompareView],labels:CompareLabels)->CompareMaterials {
+    let x=Vec.filled<u64>(labels.names.len()+2,0u64)
+    let y=x.clone()
+    let total_a=0u64
+    let total_b=0u64
+    let all=Vec.new<f64>()
+    for v in views {
+        for k in 0..x.len() {
+            x[k]+=v.first.shown[k]
+            y[k]+=v.second.shown[k]
+        }
+        total_a+=v.first.total
+        total_b+=v.second.total
+        for d in v.first.off {if d>0.0 {all.push(d)}}
+        for d in v.second.off {if d>0.0 {all.push(d)}}
+    }
+    let lost=Vec.new<str>()
+    if labels.known {
+        for k in 2..x.len() {if x[k]>20 && y[k]==0 {lost.push(labels.names[k-2].clone())}}
+    }
+    let total=total_a+total_b
+    let index=(total.to_f64()*0.99).to_u64()
+    let zeros=total-all.len()
+    let off=if index>=zeros && index<total {compare_sort(mut all);all[index-zeros]} else {0.0}
+    let inside=kernel.max(0.0,y[1].to_f64()/std.num.max(1u64,total_b).to_f64()-x[1].to_f64()/std.num.max(1u64,total_a).to_f64())
+    let row=Fields.new()
+    row.put("off",compare_short(off))
+    row.put("insideOut",compare_short(inside))
+    if !lost.is_empty() {row.put("lost",lost)}
+    CompareMaterials{off,inside,lost:move lost,json:row.text()}
+}
+
+priv fn compare_counts(set:MeshSet,open:u64,name:str)->str {
+    let row=Fields.new()
+    row.put("triangles",set.triangle_count())
+    row.put("vertices",set.vertex_count())
+    row.put("bytes",mesh_bytes(set))
+    row.put("openEdges",open)
+    row.put("model",name)
+    row.text()
+}

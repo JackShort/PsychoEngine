@@ -910,7 +910,7 @@ priv fn EngineState.follow_parent(mut s: EngineState, plan: Plan, mut a: Particl
     a.flags = a.flags & (PFLAG_FOLLOWING ^ 0xffff_ffffu32)
 }
 
-priv fn EngineState.step_motion<E: VfxEnvironment>(
+priv fn EngineState.step_motion<C, E: VfxEnvironment<C>>(
     mut s: EngineState,
     plan: Plan,
     ei: u64,
@@ -918,6 +918,7 @@ priv fn EngineState.step_motion<E: VfxEnvironment>(
     mut a: Particle,
     stages: Stages,
     mut env: E,
+    ctx: C,
     track_hits: bool,
     mut hits: SignalHits,
 ) -> bool {
@@ -968,7 +969,7 @@ priv fn EngineState.step_motion<E: VfxEnvironment>(
             let f = curl_noise(v3_sub(a.body.position, frame), a.body.age * m.a[2u64], m.a[1u64])
             a.body.velocity = v3_add(a.body.velocity, v3_scale(f, dt * m.a[0u64]))
         } else if m.op == OP_WIND {
-            let w = match VfxEnvironment.wind(mut env, a.body.position) {
+            let w = match VfxEnvironment.wind(mut env, ctx, a.body.position) {
                 .Some(wv) => wv
                 .None => {
                     s.emitters[ei].field_misses = sat_add_u32(s.emitters[ei].field_misses, 1u32)
@@ -1014,7 +1015,7 @@ priv fn EngineState.step_motion<E: VfxEnvironment>(
     true
 }
 
-priv fn EngineState.step_contacts<E: VfxEnvironment>(
+priv fn EngineState.step_contacts<C, E: VfxEnvironment<C>>(
     mut s: EngineState,
     plan: Plan,
     ei: u64,
@@ -1022,6 +1023,7 @@ priv fn EngineState.step_contacts<E: VfxEnvironment>(
     mut a: Particle,
     stages: Stages,
     mut env: E,
+    ctx: C,
 ) -> bool {
     if (a.flags & PFLAG_STUCK) != 0u32 { return true }
     let mask = stages.contacts
@@ -1046,10 +1048,10 @@ priv fn EngineState.step_contacts<E: VfxEnvironment>(
                 .Some(sf)
             }
         } else if (m.mode & COLL_TERRAIN) != 0u32 {
-            VfxEnvironment.terrain(mut env, a.body.previous, a.body.position)
+            VfxEnvironment.terrain(mut env, ctx, a.body.previous, a.body.position)
         } else if (m.mode & COLL_SCENE) != 0u32 {
             let before = VfxEnvironment.cast_counts(env)
-            let hit = VfxEnvironment.sweep(mut env, a.body.previous, a.body.position, m, s.instances[handle_index(a.handle)].owner)
+            let hit = VfxEnvironment.sweep(mut env, ctx, a.body.previous, a.body.position, m, s.instances[handle_index(a.handle)].owner)
             let after = VfxEnvironment.cast_counts(env)
             s.scene_casts[ei][0u64] = sat_add_u32(s.scene_casts[ei][0u64], sat_sub_u32(after[0u64], before[0u64]))
             s.scene_casts[ei][1u64] = sat_add_u32(s.scene_casts[ei][1u64], sat_sub_u32(after[1u64], before[1u64]))
@@ -1129,7 +1131,7 @@ priv fn EngineState.step_contacts<E: VfxEnvironment>(
     true
 }
 
-priv fn EngineState.step_standard<E: VfxEnvironment>(
+priv fn EngineState.step_standard<C, E: VfxEnvironment<C>>(
     mut s: EngineState,
     p: Plan,
     ei: u64,
@@ -1137,12 +1139,13 @@ priv fn EngineState.step_standard<E: VfxEnvironment>(
     src: u64,
     stages: Stages,
     mut env: E,
+    ctx: C,
 ) -> bool {
     let particle = s.particles[src]
     let ix = handle_index(particle.handle)
     let track_named = (p.magic == PLAN_EVENT_MAGIC || p.magic == PLAN_CHOICE_MAGIC) && e.event_count != 0u32
     let hits = SignalHits.default()
-    let ok = s.step_motion(p, ei, e, mut particle, stages, mut env, track_named, mut hits)
+    let ok = s.step_motion(p, ei, e, mut particle, stages, mut env, ctx, track_named, mut hits)
         && eval_appearance(p, e, s.instances[ix], mut particle, stages)
     if ok && track_named {
         let m = hits.mask
@@ -1154,7 +1157,7 @@ priv fn EngineState.step_standard<E: VfxEnvironment>(
             s.emit_signal(e, ei, snap, MODULE_EVENT + j, [0.0f32; 3])
         }
     }
-    if !ok || (stages.contacts != 0u32 && !s.step_contacts(p, ei, e, mut particle, stages, mut env))
+    if !ok || (stages.contacts != 0u32 && !s.step_contacts(p, ei, e, mut particle, stages, mut env, ctx))
         || particle.body.age >= particle.body.life
     {
         s.emitters[ei].deaths = sat_add_u32(s.emitters[ei].deaths, 1u32)
@@ -1303,7 +1306,7 @@ priv fn motion_simd4_eligible(p: Plan, e: PlanEmitter, stages: Stages) -> bool {
     true
 }
 
-priv fn EngineState.advance<E: VfxEnvironment>(mut s: EngineState, p: Plan, ei: u64, e: PlanEmitter, mut env: E) {
+priv fn EngineState.advance<C, E: VfxEnvironment<C>>(mut s: EngineState, p: Plan, ei: u64, e: PlanEmitter, mut env: E, ctx: C) {
     let stages = Stages.new(e)
     let head = s.heads[ei]
     let live = s.emitters[ei].live
@@ -1396,7 +1399,7 @@ priv fn EngineState.advance<E: VfxEnvironment>(mut s: EngineState, p: Plan, ei: 
                 let ix = handle_index(a.handle)
                 if s.instances[ix].paused == 0u32 {
                     if (a.flags & (PFLAG_STUCK | PFLAG_FOLLOWING)) != 0u32 {
-                        if !s.step_standard(p, ei, e, src, stages, mut env) { continue }
+                        if !s.step_standard(p, ei, e, src, stages, mut env, ctx) { continue }
                     } else {
                         a.ticks = sat_add_u32(a.ticks, 1u32)
                         a.body.age = a.ticks.to_f32() * VFX_DT
@@ -1414,7 +1417,7 @@ priv fn EngineState.advance<E: VfxEnvironment>(mut s: EngineState, p: Plan, ei: 
                         }
                         if a.body.age >= a.body.life || a.body.position[1u64] <= k.plane {
                             let a2 = s.particles[src]
-                            if (stages.contacts != 0u32 && !s.step_contacts(p, ei, e, mut a2, stages, mut env))
+                            if (stages.contacts != 0u32 && !s.step_contacts(p, ei, e, mut a2, stages, mut env, ctx))
                                 || a2.body.age >= a2.body.life
                             {
                                 s.emitters[ei].deaths = sat_add_u32(s.emitters[ei].deaths, 1u32)
@@ -1436,7 +1439,7 @@ priv fn EngineState.advance<E: VfxEnvironment>(mut s: EngineState, p: Plan, ei: 
             let ix = handle_index(a.handle)
             if s.instances[ix].paused == 0u32 {
                 if (a.flags & (PFLAG_STUCK | PFLAG_FOLLOWING)) != 0u32 {
-                    if !s.step_standard(p, ei, e, src, stages, mut env) { j += 1u32; continue }
+                    if !s.step_standard(p, ei, e, src, stages, mut env, ctx) { j += 1u32; continue }
                 } else {
                     a.ticks = sat_add_u32(a.ticks, 1u32)
                     a.body.age = a.ticks.to_f32() * VFX_DT
@@ -1455,7 +1458,7 @@ priv fn EngineState.advance<E: VfxEnvironment>(mut s: EngineState, p: Plan, ei: 
                     }
                     if a.body.age >= a.body.life || a.body.position[1u64] <= k.plane {
                         let a2 = s.particles[src]
-                        if (stages.contacts != 0u32 && !s.step_contacts(p, ei, e, mut a2, stages, mut env))
+                        if (stages.contacts != 0u32 && !s.step_contacts(p, ei, e, mut a2, stages, mut env, ctx))
                             || a2.body.age >= a2.body.life
                         {
                             s.emitters[ei].deaths = sat_add_u32(s.emitters[ei].deaths, 1u32)
@@ -1544,10 +1547,10 @@ priv fn EngineState.advance<E: VfxEnvironment>(mut s: EngineState, p: Plan, ei: 
                         vz4 = vz4 + (xs - yc) * k4
                     } else if m.op == OP_WIND {
                         let w_fb = v3_xyz(m.a)
-                        let w0 = match VfxEnvironment.wind(mut env, p0.body.position) { .Some(wv) => wv, .None => { wind_misses += 1u32; w_fb } }
-                        let w1 = match VfxEnvironment.wind(mut env, p1.body.position) { .Some(wv) => wv, .None => { wind_misses += 1u32; w_fb } }
-                        let w2 = match VfxEnvironment.wind(mut env, p2.body.position) { .Some(wv) => wv, .None => { wind_misses += 1u32; w_fb } }
-                        let w3 = match VfxEnvironment.wind(mut env, p3.body.position) { .Some(wv) => wv, .None => { wind_misses += 1u32; w_fb } }
+                        let w0 = match VfxEnvironment.wind(mut env, ctx, p0.body.position) { .Some(wv) => wv, .None => { wind_misses += 1u32; w_fb } }
+                        let w1 = match VfxEnvironment.wind(mut env, ctx, p1.body.position) { .Some(wv) => wv, .None => { wind_misses += 1u32; w_fb } }
+                        let w2 = match VfxEnvironment.wind(mut env, ctx, p2.body.position) { .Some(wv) => wv, .None => { wind_misses += 1u32; w_fb } }
+                        let w3 = match VfxEnvironment.wind(mut env, ctx, p3.body.position) { .Some(wv) => wv, .None => { wind_misses += 1u32; w_fb } }
                         let wx4 = std.simd.f32x4.from_array([w0[0u64], w1[0u64], w2[0u64], w3[0u64]])
                         let wy4 = std.simd.f32x4.from_array([w0[1u64], w1[1u64], w2[1u64], w3[1u64]])
                         let wz4 = std.simd.f32x4.from_array([w0[2u64], w1[2u64], w2[2u64], w3[2u64]])
@@ -1703,7 +1706,7 @@ priv fn EngineState.advance<E: VfxEnvironment>(mut s: EngineState, p: Plan, ei: 
             for lane in 0u32..4u32 {
                 let src = ring_slot(e, head, j + lane)
                 let ix = handle_index(s.particles[src].handle)
-                if s.instances[ix].paused == 0u32 && !s.step_standard(p, ei, e, src, stages, mut env) { continue }
+                if s.instances[ix].paused == 0u32 && !s.step_standard(p, ei, e, src, stages, mut env, ctx) { continue }
                 s.relocate(src, ring_slot(e, head, kept))
                 kept += 1u32
             }
@@ -1712,7 +1715,7 @@ priv fn EngineState.advance<E: VfxEnvironment>(mut s: EngineState, p: Plan, ei: 
         while j < live {
             let src = ring_slot(e, head, j)
             let ix = handle_index(s.particles[src].handle)
-            if s.instances[ix].paused == 0u32 && !s.step_standard(p, ei, e, src, stages, mut env) { j += 1u32; continue }
+            if s.instances[ix].paused == 0u32 && !s.step_standard(p, ei, e, src, stages, mut env, ctx) { j += 1u32; continue }
             s.relocate(src, ring_slot(e, head, kept))
             kept += 1u32
             j += 1u32
@@ -1725,14 +1728,14 @@ priv fn EngineState.advance<E: VfxEnvironment>(mut s: EngineState, p: Plan, ei: 
     for j in 0u32..live {
         let src = ring_slot(e, head, j)
         let ix = handle_index(s.particles[src].handle)
-        if s.instances[ix].paused == 0u32 && !s.step_standard(p, ei, e, src, stages, mut env) { continue }
+        if s.instances[ix].paused == 0u32 && !s.step_standard(p, ei, e, src, stages, mut env, ctx) { continue }
         s.relocate(src, ring_slot(e, head, kept))
         kept += 1u32
     }
     s.emitters[ei].live = kept
 }
 
-priv fn EngineState.prepare_instances<E: VfxEnvironment>(mut s: EngineState, p: Plan, mut env: E) {
+priv fn EngineState.prepare_instances<C, E: VfxEnvironment<C>>(mut s: EngineState, p: Plan, mut env: E, ctx: C) {
     let ec = p.emitter_count.to_u64()
     for ix in 0u64..s.instances.len() {
         if !s.instances[ix].active() { continue }
@@ -1743,7 +1746,7 @@ priv fn EngineState.prepare_instances<E: VfxEnvironment>(mut s: EngineState, p: 
             s.instances[ix] = v
             continue
         }
-        let base = attachment_sample(mut env, v.owner, v.socket, v.skin)
+        let base = attachment_sample_ctx(mut env, ctx, v.owner, v.socket, v.skin)
         v.previous = v.current
         match base {
             .Ok((a_in, stamp)) => {
@@ -1796,7 +1799,7 @@ priv fn EngineState.prepare_instances<E: VfxEnvironment>(mut s: EngineState, p: 
             if p.param_members[i] != v.effect { continue }
             let d = p.params[i]
             if d.binding == 4u32 || d.binding == 5u32 {
-                let w_opt = VfxEnvironment.wind(mut env, v.current.position)
+                let w_opt = VfxEnvironment.wind(mut env, ctx, v.current.position)
                 if w_opt is .Some(wind) && finite3(wind) {
                     let sp = v3_length(wind)
                     let inp: [f32; 4] = if d.binding == 4u32 { [wind[0u64], wind[1u64], wind[2u64], sp] } else { [sp, 0.0f32, 0.0f32, 0.0f32] }
@@ -2032,8 +2035,8 @@ priv fn EngineState.select_lights(mut s: EngineState, plan: Plan) {
     }
 }
 
-/// Main 60 Hz deterministic simulation step (`engine::State::step`).
-pub fn EngineState.step<E: VfxEnvironment>(mut s: EngineState, plan: Plan, tick: u32, mut env: E) {
+/// Main 60 Hz deterministic simulation step (`engine::State::step`) with borrowed context `ctx`.
+pub fn EngineState.step_ctx<C, E: VfxEnvironment<C>>(mut s: EngineState, plan: Plan, tick: u32, mut env: E, ctx: C) {
     if s.started != 0u32 && tick <= s.tick { return }
     if s.started == 0u32 && !plan_valid(plan) {
         s.fault = 1u32
@@ -2045,7 +2048,7 @@ pub fn EngineState.step<E: VfxEnvironment>(mut s: EngineState, plan: Plan, tick:
     s.budget = birth_budget(plan)
     let lb = sat_add_u32(s.budget, sat_add_u32(s.budget, sat_add_u32(s.budget, s.budget)))
     s.lookup_budget = if lb > 8192u32 { lb } else { 8192u32 }
-    s.prepare_instances(plan, mut env)
+    s.prepare_instances(plan, mut env, ctx)
 
     let old_side = s.side & 1u32
     let prior = if old_side == 0u32 { s.pending0.len() } else { s.pending1.len() }
@@ -2063,7 +2066,7 @@ pub fn EngineState.step<E: VfxEnvironment>(mut s: EngineState, plan: Plan, tick:
     let ec = plan.emitter_count.to_u64()
     for ei in 0u64..ec {
         if s.emitters[ei].live > 0u32 {
-            s.advance(plan, ei, plan.emitters[ei], mut env)
+            s.advance(plan, ei, plan.emitters[ei], mut env, ctx)
         }
     }
     let credits = spawn_credits(plan)
@@ -2093,6 +2096,11 @@ pub fn EngineState.step<E: VfxEnvironment>(mut s: EngineState, plan: Plan, tick:
     if old_side == 0u32 { s.pending0.clear() } else { s.pending1.clear() }
     s.finish_step(plan)
     if plan.has_lights() { s.select_lights(plan) }
+}
+
+/// Main 60 Hz deterministic simulation step (`engine::State::step`) with unit context.
+pub fn EngineState.step<E: VfxEnvironment<()>>(mut s: EngineState, plan: Plan, tick: u32, mut env: E) {
+    s.step_ctx(plan, tick, mut env, ())
 }
 
 // ============================================================================

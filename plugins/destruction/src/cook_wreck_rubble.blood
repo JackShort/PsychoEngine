@@ -1,0 +1,188 @@
+/// Ground heaps use the colors, textures and material proportions of the
+/// fractured model. Each heap has a separate joint for the runtime to raise.
+namespace pe_destruction
+
+const WR_TURN: f32 = 6.283185307179586f32
+struct WRoll { seed: u32, heap: i32, turn: u32 }
+
+fn WRoll.draw(mut dice: WRoll) -> f32 {
+    dice.turn += 1u32
+    wreck_random(dice.seed ^ 0x77u32,dice.heap,3i32,11i32,dice.turn)
+}
+
+fn WRoll.between(mut dice: WRoll, a: f32, b: f32) -> f32 { a + (b-a)*dice.draw() }
+
+fn WRoll.spin(mut dice: WRoll) -> pe_math.Quat {
+    let u = dice.draw()
+    let v = dice.draw()*WR_TURN
+    let w = dice.draw()*WR_TURN
+    let a = std.f32.sqrt(1.0f32-u)
+    let b = std.f32.sqrt(u)
+    pe_math.Quat.from_xyzw(a*std.f32.sin(v),a*std.f32.cos(v),b*std.f32.sin(w),b*std.f32.cos(w)).normalize()
+}
+
+@derive(Copy)
+struct WMix { total: f32, solid: WSolid }
+
+fn wr_pick(mix: [WMix], at: f32) -> WSolid {
+    let target = at*mix[mix.len()-1u64].total
+    let lo = 0u64
+    let hi = mix.len()-1u64
+    while lo < hi {
+        let mid = (lo+hi)/2u64
+        if mix[mid].total < target { lo = mid+1u64 } else { hi = mid }
+    }
+    mix[lo].solid
+}
+
+fn wr_profile(r: f32) -> f32 { 0.42f32 * std.f32.pow(std.f32.max(1.0f32-r,0.0f32),1.25f32) }
+
+@derive(Copy)
+struct WHeap {
+    at: pe_math.Vec3
+    radius: f32
+    cell: u32
+    turn: pe_math.Quat
+    long: f32
+}
+
+fn WHeap.lay(h: WHeap, p: pe_math.Vec3) -> pe_math.Vec3 {
+    h.turn.mul_vec3(pe_math.Vec3.new(p.x*h.long,p.y,p.z/h.long))
+}
+
+fn WHeap.add(h: WHeap, mut out: Vec<WTriangle>, piece: u32, corners: [WCorner;3]) {
+    let placed = corners
+    for i in 0u64..3u64 {
+        let c = corners[i]
+        let normal = h.turn.mul_vec3(pe_math.Vec3.new(c.n.x/h.long,c.n.y,c.n.z*h.long))
+        placed[i] = WCorner {
+            p: h.at.add(h.lay(c.p.sub(h.at))), n: wr_normalize(normal,pe_math.Vec3.unit_y()),
+            paint: c.paint, uv: c.uv,
+            tangent: wr_normalize(h.lay(c.tangent.truncate()),pe_math.Vec3.unit_x()).extend(c.tangent.w)
+        }
+    }
+    out.push(WTriangle { corners: placed, solid: WR_NONE, piece, cell: h.cell })
+}
+
+fn wr_soil(h: WHeap, bumps: [f32], dust: [f32;4], uv: [f32;2], ring: u64, side: u64) -> WCorner {
+    let off = if ring == 0u64 { 0u64 } else { (ring-1u64)*18u64 }
+    let bump = bumps[off+side%18u64]
+    let shade = 0.8f32+0.2f32*bump
+    let p = if ring == 0u64 {
+        pe_math.Vec3.unit_y().scale(wr_profile(0.0f32)*h.radius)
+    } else {
+        let r = (ring.to_f32() + (if ring < 6u64 { 0.45f32*bump } else { 0.0f32 })) / 6.0f32
+        let a = (side%18u64).to_f32()/18.0f32*WR_TURN + bump*0.1f32
+        let y = if ring == 6u64 { -0.06f32 } else { wr_profile(r)+bump*0.035f32 }
+        pe_math.Vec3.new(std.f32.cos(a)*r,y,std.f32.sin(a)*r).scale(h.radius)
+    }
+    let flat = wr_normalize(pe_math.Vec3.new(p.x,0.0f32,p.z),pe_math.Vec3.zero())
+    WCorner {
+        p: h.at.add(p), n: pe_math.Vec3.new(flat.x*0.5f32,1.0f32,flat.z*0.5f32).normalize(),
+        paint: [dust[0]*shade,dust[1]*shade,dust[2]*shade,dust[3]], uv,
+        tangent: pe_math.Vec3.unit_x().extend(1.0f32)
+    }
+}
+
+fn wr_slabs(h: WHeap, mix: [WMix], mut dice: WRoll, mut out: Vec<WTriangle>) {
+    let faces = [
+        [0u64,4u64,6u64,2u64], [1u64,3u64,7u64,5u64],
+        [0u64,1u64,5u64,4u64], [2u64,6u64,7u64,3u64],
+        [0u64,2u64,3u64,1u64], [4u64,5u64,7u64,6u64]
+    ]
+    for i in 0u64..84u64 {
+        let s = wr_pick(mix,dice.draw())
+        let large = i%12u64 == 0u64
+        let size = (if large { dice.between(0.22f32,0.4f32) } else { dice.between(0.05f32,0.17f32) }) * h.radius
+        let flat = dice.between(0.18f32,0.6f32)
+        let half = pe_math.Vec3.new(size,size*flat,size*dice.between(0.35f32,0.9f32)).scale(0.5f32)
+        let r = std.f32.sqrt(dice.draw()) * (if large { 0.7f32 } else { 1.05f32 })
+        let angle = dice.draw()*WR_TURN
+        let place = pe_math.Vec3.new(std.f32.cos(angle)*r,wr_profile(r)+dice.between(-0.02f32,0.05f32),std.f32.sin(angle)*r).scale(h.radius)
+        let turn = dice.spin()
+        let shade = dice.between(0.7f32,1.1f32)
+        let paint = [s.paint[0]*shade,s.paint[1]*shade,s.paint[2]*shade,s.paint[3]]
+        for k in 0u64..4u64 { paint[k] = std.f32.min(paint[k],1.0f32) }
+        let corners = [pe_math.Vec3.zero();8]
+        for k in 0u64..8u64 {
+            let sign = pe_math.Vec3.new((k&1u64).to_f32(),((k>>1u64)&1u64).to_f32(),(k>>2u64).to_f32()).scale(2.0f32).sub(pe_math.Vec3.one())
+            let wx = dice.between(0.62f32,1.0f32)
+            let wy = dice.between(0.7f32,1.0f32)
+            let wear = pe_math.Vec3.new(wx,wy,dice.between(0.62f32,1.0f32))
+            corners[k] = h.at.add(place).add(turn.mul_vec3(half.mul(sign).mul(wear)))
+        }
+        for f in faces {
+            let q = [corners[f[0]],corners[f[1]],corners[f[2]],corners[f[3]]]
+            let n = wr_normalize(q[2].sub(q[0]).cross(q[3].sub(q[1])),pe_math.Vec3.unit_y())
+            let tangent = wr_normalize(q[1].sub(q[0]),pe_math.Vec3.unit_x()).extend(1.0f32)
+            let c = |k: u64| -> WCorner { WCorner { p: q[k], n, paint, uv: s.uv, tangent } }
+            h.add(mut out,s.piece,[c(0u64),c(1u64),c(2u64)])
+            h.add(mut out,s.piece,[c(0u64),c(2u64),c(3u64)])
+        }
+    }
+}
+
+fn wr_heap(index: i32, seed: u32, at: pe_math.Vec3, radius: f32, mix: [WMix], first: u32, mut out: Vec<WTriangle>) -> WreckMound {
+    let volume = 0.42f32*WR_TURN/2.0f32*(radius*radius*radius)*2.0f32/(2.25f32*3.25f32)
+    let mound = WreckMound { at: at.to_array(),radius,volume }
+    if mix.len() == 0u64 { return mound }
+    let dice = WRoll { seed, heap: index, turn: 0u32 }
+    let dust = [0.0f32;4]
+    let common = mix[0].solid
+    for i in 0u64..24u64 {
+        let s = wr_pick(mix,dice.draw())
+        if i == 0u64 { common = s }
+        for k in 0u64..4u64 { dust[k] += s.paint[k]/24.0f32 }
+    }
+    let bumps = [0.0f32;108]
+    for k in 0u64..108u64 { bumps[k] = dice.between(-1.0f32,1.0f32) }
+    let long = dice.between(1.0f32,1.3f32)
+    let turn = pe_math.Quat.from_rotation_y(dice.draw()*WR_TURN)
+    let h = WHeap { at,radius,cell: first+index.to_u32(),turn,long }
+    let soil = |ring: u64,side: u64| -> WCorner { wr_soil(h,bumps,dust,common.uv,ring,side) }
+    for side in 0u64..18u64 {
+        h.add(mut out,common.piece,[soil(0u64,0u64),soil(1u64,side+1u64),soil(1u64,side)])
+        for ring in 1u64..6u64 {
+            let a = soil(ring,side)
+            let b = soil(ring,side+1u64)
+            let c = soil(ring+1u64,side+1u64)
+            let d = soil(ring+1u64,side)
+            h.add(mut out,common.piece,[a,b,c])
+            h.add(mut out,common.piece,[a,c,d])
+        }
+    }
+    wr_slabs(h,mix,mut dice,mut out)
+    mound
+}
+
+fn wr_near(seed: u32, i: i32, k: i32, n: i32, lane: u32) -> f32 {
+    std.f32.clamp(0.5f32+k.to_f32()+0.62f32*(wreck_random(seed,i,91i32,5i32,lane)-0.5f32),0.4f32,n.to_f32()-0.4f32)
+}
+
+fn wr_heaps(mut cut: WCut, mut parts: WParts, r: WRecipe) -> Vec<WreckMound> {
+    let mounds = Vec.new<WreckMound>()
+    if r.rubble <= 0.0f32 { return mounds }
+    let mix = Vec.new<WMix>()
+    let total = 0.0f32
+    for s in cut.solids {
+        if s.closed {
+            let e = s.hi.sub(s.lo)
+            total += e.x*e.y + e.y*e.z + e.z*e.x
+            mix.push(WMix { total, solid: s })
+        }
+    }
+    let spread = std.f32.max(cut.size.x,cut.size.z)*1.1f32
+    let span = cut.hi.sub(cut.lo)
+    let nx = std.f32.clamp(std.f32.round(span.x/spread),1.0f32,12.0f32).to_i32()
+    let nz = std.f32.clamp(std.f32.round(span.z/spread),1.0f32,12.0f32).to_i32()
+    let x = span.x/nx.to_f32()
+    let z = span.z/nz.to_f32()
+    let first = parts.parts.len().to_u32()
+    for i in 0i32..(nx*nz) {
+        let at = pe_math.Vec3.new(cut.lo.x+wr_near(r.seed,i,i%nx,nx,0u32)*x,cut.lo.y,cut.lo.z+wr_near(r.seed,i,i/nx,nz,1u32)*z)
+        let radius = std.f32.max(x,z)*(0.62f32+0.36f32*wreck_random(r.seed,i,91i32,5i32,2u32))
+        mounds.push(wr_heap(i,r.seed,at,radius,mix.view_of(),first,mut cut.triangles))
+    }
+    for j in parts.owners.len()..cut.triangles.len() { parts.owners.push(cut.triangles[j].cell) }
+    mounds
+}

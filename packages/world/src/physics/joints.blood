@@ -1,0 +1,392 @@
+/// Live joint queries, readings, removal, toggling, anchor updates, retuning, and JSON patch
+/// editing (`crates/world/src/physics/joints.rs` of `main`).
+namespace world
+
+/// Where a joint currently sits. Angles are radians and lengths metres.
+@derive(Copy, Eq, Show)
+pub struct JointReading {
+    /// Distance between the two anchors.
+    pub separation: f32
+    pub enabled: bool
+    pub angle: Option<f32>
+    pub travel: Option<f32>
+    pub swing: Option<f32>
+    pub twist: Option<f32>
+}
+
+pub fn JointReading.default() -> JointReading {
+    JointReading {
+        separation: 0.0f32
+        enabled: true
+        angle: .None
+        travel: .None
+        swing: .None
+        twist: .None
+    }
+}
+
+priv fn same_joint_kind_variant(a: JointKind, b: JointKind) -> bool {
+    match (a, b) {
+        (.Ball, .Ball) => true
+        (.Distance { .. }, .Distance { .. }) => true
+        (.Rope { .. }, .Rope { .. }) => true
+        (.Hinge { .. }, .Hinge { .. }) => true
+        (.Fixed { .. }, .Fixed { .. }) => true
+        (.Slider { .. }, .Slider { .. }) => true
+        (.ConeTwist { .. }, .ConeTwist { .. }) => true
+        _ => false
+    }
+}
+
+pub fn Physics.joint_index(w: Physics, id: str) -> Option<u64> {
+    for i in 0u64..w.config.joints.len() {
+        if w.config.joints[i].id is .Some(jid) {
+            if jid == id { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Measure a joint from the committed poses with the solver's own coordinates.
+pub fn Physics.joint_reading(w: Physics, index: u64) -> Option<JointReading> {
+    if index >= w.config.joints.len() { return .None }
+    let joint = w.config.joints[index]
+    let (has_a, ia) = w.find_body(joint.a)
+    let (has_b, ib) = w.find_body(joint.b)
+    if !has_a || !has_b { return .None }
+    let pa = w.entries[ia].pose
+    let pb = w.entries[ib].pose
+    let qa = quat_d(pa.rotation)
+    let qb = quat_d(pb.rotation)
+    let delta = vec3_d(pa.translation).add(qa.mul_vec3(vec3_d(joint.anchor_a)))
+        .sub(vec3_d(pb.translation))
+        .sub(qb.mul_vec3(vec3_d(joint.anchor_b)))
+    let reading = JointReading {
+        separation: delta.length().to_f32()
+        enabled: joint.enabled
+        angle: .None
+        travel: .None
+        swing: .None
+        twist: .None
+    }
+    match joint.kind {
+        .Hinge { axis_a, axis_b, .. } => {
+            reading.angle = .Some(JointFrames.new(qa, qb, axis_a, axis_b).hinge().to_f32())
+        }
+        .Slider { axis_b, .. } => {
+            reading.travel = .Some(delta.dot(qb.mul_vec3(vec3_d(axis_b)).normalize()).to_f32())
+        }
+        .ConeTwist { axis_a, axis_b, .. } => {
+            let cone = JointFrames.new(qa, qb, axis_a, axis_b).cone()
+            reading.swing = .Some(cone.swing.to_f32())
+            reading.twist = .Some(cone.twist.to_f32())
+        }
+        _ => {}
+    }
+    .Some(reading)
+}
+
+/// Readings of every named joint, in canonical sorted order.
+pub fn Physics.named_joints(w: Physics) -> pe_codec.SortedMap<JointReading> {
+    let out = pe_codec.SortedMap.new<JointReading>()
+    for i in 0u64..w.config.joints.len() {
+        if w.config.joints[i].id is .Some(jid) {
+            if w.joint_reading(i) is .Some(r) {
+                let _ = out.insert(jid.clone(), r)
+            }
+        }
+    }
+    out
+}
+
+/// Remove a joint by index, waking both endpoints and preserving remaining impulses.
+pub fn Physics.remove_joint(mut w: Physics, index: u64) -> Result<Joint, str> {
+    if index >= w.config.joints.len() { return .Err("Unknown joint ${index}") }
+    w.check_cell_joint(index)?
+    w.forget_sleep_groups()
+    w.joint_body_cache_valid = false
+    if index < w.joint_impulses.len() {
+        let _ = try w.joint_impulses.remove(index)
+    }
+    let removed = w.config.joints[index].clone_joint()
+    let _ = try w.config.joints.remove(index)
+    w.wake_body(removed.a)
+    w.wake_body(removed.b)
+    .Ok(move removed)
+}
+
+/// Remove a named joint by ID.
+pub fn Physics.remove_joint_by_id(mut w: Physics, id: str) -> Result<Joint, str> {
+    let .Some(index) = w.joint_index(id) else { return .Err("Unknown joint ${id}") }
+    w.remove_joint(index)
+}
+
+/// Suspend or re-enable a joint without removing it or disabling its endpoints.
+pub fn Physics.set_joint_enabled(mut w: Physics, index: u64, enabled: bool) -> Result<(), str> {
+    if index >= w.config.joints.len() { return .Err("Unknown joint ${index}") }
+    w.check_cell_joint(index)?
+    if w.config.joints[index].enabled == enabled { return .Ok(()) }
+    w.config.joints[index].enabled = enabled
+    if index < w.joint_impulses.len() {
+        w.joint_impulses[index] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+    w.joint_body_cache_valid = false
+    w.wake_joint(index)
+    .Ok(())
+}
+
+/// Update a joint's local attachment anchors on bodies A and B.
+pub fn Physics.set_joint_anchors(mut w: Physics, index: u64, anchor_a: [f32; 3], anchor_b: [f32; 3]) -> Result<(), str> {
+    if index >= w.config.joints.len() { return .Err("Unknown joint ${index}") }
+    w.check_cell_joint(index)?
+    let next = w.config.joints[index].clone_joint()
+    next.anchor_a = anchor_a
+    next.anchor_b = anchor_b
+    w.check_joint(next)?
+    next.canonicalize()
+    if w.config.joints[index] == next { return .Ok(()) }
+    w.config.joints[index] = move next
+    if index < w.joint_impulses.len() {
+        w.joint_impulses[index] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+    w.wake_joint(index)
+    .Ok(())
+}
+
+priv fn Physics.tuned(w: Physics, index: u64, kind: JointKind) -> Result<Joint, str> {
+    if index >= w.config.joints.len() { return .Err("Unknown joint ${index}") }
+    w.check_cell_joint(index)?
+    let next = w.config.joints[index].clone_joint()
+    next.kind = kind
+    w.check_joint(next)?
+    next.canonicalize()
+    .Ok(move next)
+}
+
+/// Replace a joint's kind while keeping its bodies and anchors: a motor speed, limits, a spring or
+/// its target. The remembered load survives unless the kind variant itself changes.
+pub fn Physics.retune(mut w: Physics, index: u64, kind: JointKind) -> Result<(), str> {
+    let one: [(u64, JointKind); 1] = [(index, kind)]
+    w.retune_all(one)
+}
+
+/// Replace the kinds of several joints, or of none if one of them is invalid.
+pub fn Physics.retune_all(mut w: Physics, kinds: [(u64, JointKind)]) -> Result<(), str> {
+    let tuned_list = Vec.with_capacity<(u64, Joint)>(kinds.len())
+    for i in 0u64..kinds.len() {
+        let (index, kind) = kinds[i]
+        let joint = w.tuned(index, kind)?
+        tuned_list.push((index, move joint))
+    }
+    for item in move tuned_list {
+        let (index, joint) = move item
+        if w.config.joints[index] == joint { continue }
+        let old_kind = w.config.joints[index].kind
+        let new_kind = joint.kind
+        w.config.joints[index] = move joint
+        if !same_joint_kind_variant(old_kind, new_kind) && index < w.joint_impulses.len() {
+            w.joint_impulses[index] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        }
+        w.wake_joint(index)
+    }
+    .Ok(())
+}
+
+priv fn clone_json_value(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Null => .Null
+        .Bool { value } => .Bool { value }
+        .Number { value } => .Number { value: std.json.Number { text: value.text.clone() } }
+        .Str { value } => .Str { value: value.clone() }
+        .List { items } => {
+            let out = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0u64..items.len() { out.push(clone_json_value(items[i])) }
+            .List { items: move out.items }
+        }
+        .Object { keys, values } => {
+            let ks = Vec.with_capacity<str>(keys.len())
+            let vs = Vec.with_capacity<std.json.Value>(values.len())
+            for i in 0u64..keys.len() {
+                ks.push(keys[i].clone())
+                vs.push(clone_json_value(values[i]))
+            }
+            .Object { keys: move ks.items, values: move vs.items }
+        }
+    }
+}
+
+priv fn json_f32(v: std.json.Value, name: str) -> Result<f32, str> {
+    if v is .Number { value } {
+        if (try std.num.parse_f64(value.text)) is .Ok(x) {
+            let y = x.to_f32()
+            if std.f32.is_finite(y) { return .Ok(y) }
+        }
+    }
+    .Err("${name}: needs a number")
+}
+
+priv fn json_f32_3(v: std.json.Value, name: str) -> Result<[f32; 3], str> {
+    let .List { items } = v else { return .Err("${name}: needs 3 numbers") }
+    if items.len() != 3u64 { return .Err("${name}: needs 3 numbers") }
+    let a = json_f32(items[0u64], name)?
+    let b = json_f32(items[1u64], name)?
+    let c = json_f32(items[2u64], name)?
+    .Ok([a, b, c])
+}
+
+/// Apply a gameplay joint command for named joint `id`:
+/// - `null` removes the named joint.
+/// - An object with `a` and `b` when `id` does not exist creates a new named joint.
+/// - Otherwise tunes an existing joint's properties (`enabled`, `anchorA`, `anchorB`, `contacts`,
+///   `breakForce`, `breakTorque`, `kind`) and/or merges fields into its `kind`.
+pub fn Physics.apply_joint_edit(mut w: Physics, id: str, edit: std.json.Value) -> Result<(), str> {
+    if edit is .Null {
+        let _ = w.remove_joint_by_id(id)?
+        return .Ok(())
+    }
+    if w.joint_index(id) is .None {
+        if edit is .Object { keys, values } {
+            let has_a = false
+            let has_b = false
+            let spec_keys = Vec.with_capacity<str>(keys.len() + 1u64)
+            let spec_vals = Vec.with_capacity<std.json.Value>(values.len() + 1u64)
+            let has_id = false
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if k == "a" { has_a = true }
+                if k == "b" { has_b = true }
+                if k == "id" {
+                    has_id = true
+                    let same_id = match values[i] {
+                        .Str { value } => value == id
+                        _ => false
+                    }
+                    if !same_id { return .Err("Joint spec id does not match key ${id}") }
+                }
+                spec_keys.push(k.clone())
+                spec_vals.push(clone_json_value(values[i]))
+            }
+            if has_a && has_b {
+                if !has_id {
+                    spec_keys.push("id")
+                    spec_vals.push(.Str { value: id.clone() })
+                }
+                let issues = Vec.new<Issue>()
+                let .Some(f) = Fields.of(.Object { keys: move spec_keys.items, values: move spec_vals.items }, "joint", mut issues) else {
+                    return .Err(if !issues.is_empty() { issues[0u64].message.clone() } else { "Invalid joint" })
+                }
+                let joint = read_joint(move f, mut issues)
+                if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+                let _ = w.add_joint(move joint)?
+                return .Ok(())
+            }
+        }
+    }
+    w.tune(id, edit)
+}
+
+/// Merge fields into a named joint's properties or `kind`, as gameplay scripts do:
+/// `{"motorSpeed": 2}`, `{"spring": {"stiffness": 40, "damping": 4}}`,
+/// or `{"enabled": false, "anchorA": [0, 0.2, 0], "breakForce": 800}`.
+pub fn Physics.tune(mut w: Physics, id: str, patch: std.json.Value) -> Result<(), str> {
+    let .Some(index) = w.joint_index(id) else { return .Err("Unknown joint ${id}") }
+    w.check_cell_joint(index)?
+    let old = w.config.joints[index].clone_joint()
+    let .Object { keys: ekeys, values: evals } = patch else {
+        return .Err("A joint change is an object of joint or kind fields")
+    }
+    let next = old.clone_joint()
+    let explicit_kind: Option<JointKind> = .None
+    let k_keys = Vec.new<str>()
+    let k_vals = Vec.new<std.json.Value>()
+    for i in 0u64..ekeys.len() {
+        let key = ekeys[i]
+        let val = evals[i]
+        if key == "enabled" {
+            let .Bool { value } = val else { return .Err("enabled: needs true or false") }
+            next.enabled = value
+        } else if key == "contacts" {
+            let .Bool { value } = val else { return .Err("contacts: needs true or false") }
+            next.contacts = value
+        } else if key == "anchorA" {
+            next.anchor_a = json_f32_3(val, "anchorA")?
+        } else if key == "anchorB" {
+            next.anchor_b = json_f32_3(val, "anchorB")?
+        } else if key == "breakForce" {
+            next.break_force = if val is .Null { .None } else { .Some(json_f32(val, "breakForce")?) }
+        } else if key == "breakTorque" {
+            next.break_torque = if val is .Null { .None } else { .Some(json_f32(val, "breakTorque")?) }
+        } else if key == "kind" {
+            let issues = Vec.new<Issue>()
+            let .Some(kf) = Fields.of(clone_json_value(val), "kind", mut issues) else {
+                return .Err(if !issues.is_empty() { issues[0u64].message.clone() } else { "Invalid joint kind" })
+            }
+            let k = read_joint_kind(move kf, mut issues)
+            if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+            explicit_kind = .Some(k)
+        } else {
+            k_keys.push(key.clone())
+            k_vals.push(clone_json_value(val))
+        }
+    }
+    if !(explicit_kind is .None) && !k_keys.is_empty() {
+        return .Err("Specify either `kind` or individual kind fields, not both")
+    }
+    if explicit_kind is .Some(k) {
+        next.kind = k
+    } else if !k_keys.is_empty() {
+        let jb = JsonBuf.with_capacity(256u64)
+        push_joint_kind_json(mut jb, next.kind)
+        let kind_val = std.json.decode<std.json.Value>(jb.into_str()) catch { _ => return .Err("A joint change is an object of kind fields") }
+        let .Object { keys: mkeys_buf, values: mvals_buf } = move kind_val else {
+            return .Err("A joint change is an object of kind fields")
+        }
+        let mkeys = Vec.with_capacity<str>(mkeys_buf.len() + k_keys.len())
+        let mvals = Vec.with_capacity<std.json.Value>(mvals_buf.len() + k_vals.len())
+        for mi in 0u64..mkeys_buf.len() {
+            mkeys.push(mkeys_buf[mi].clone())
+            mvals.push(clone_json_value(mvals_buf[mi]))
+        }
+        for ei in 0u64..k_keys.len() {
+            let ek = k_keys[ei]
+            let ev = clone_json_value(k_vals[ei])
+            let found_at = mkeys.len()
+            for mi in 0u64..mkeys.len() {
+                if mkeys[mi] == ek { found_at = mi; break }
+            }
+            if ev is .Null {
+                if found_at < mkeys.len() {
+                    let _ = try mkeys.remove(found_at)
+                    let _ = try mvals.remove(found_at)
+                }
+            } else if found_at < mkeys.len() {
+                mvals[found_at] = move ev
+            } else {
+                mkeys.push(ek.clone())
+                mvals.push(move ev)
+            }
+        }
+        let issues = Vec.new<Issue>()
+        let .Some(kf) = Fields.of(.Object { keys: move mkeys.items, values: move mvals.items }, "kind", mut issues) else {
+            return .Err(if !issues.is_empty() { issues[0u64].message.clone() } else { "Invalid joint kind" })
+        }
+        let k = read_joint_kind(move kf, mut issues)
+        if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+        next.kind = k
+    }
+    w.check_joint(next)?
+    next.canonicalize()
+    if w.config.joints[index] == next { return .Ok(()) }
+    let connectivity_changed = old.enabled != next.enabled || old.contacts != next.contacts
+    let reset_impulse = !same_joint_kind_variant(old.kind, next.kind)
+        || old.anchor_a != next.anchor_a
+        || old.anchor_b != next.anchor_b
+        || old.enabled != next.enabled
+    w.config.joints[index] = move next
+    if connectivity_changed { w.joint_body_cache_valid = false }
+    if reset_impulse && index < w.joint_impulses.len() {
+        w.joint_impulses[index] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+    w.wake_joint(index)
+    .Ok(())
+}

@@ -76,7 +76,7 @@ function summarize(history){
         put('selfModule.'+r.name,r.selfMs)
         for(const [phase,ms] of Object.entries(r.costs?.vm||{}))put('vm.'+r.name+'.'+phase,ms)
       }
-      else if(r.kind==='span')put('self.'+name.slice(5),r.selfMs)
+      else if(r.kind==='span')put('self.'+name.slice(5),r.selfMs??r.selfSteps)
     }
     prev=f
     return {frame,tick,prior,run,gpuFrame,values,ticks,markers:m,timestamps,allocation:a,raw:f}
@@ -122,6 +122,7 @@ function report(rows,window,history,a){
     for(const m of r.markers){
       const k=markerKey(m)
       labels.set(k,m.unit)
+      if(m.kind==='span')labels.set('self.'+k.slice(5),m.unit)
       if(m.kind==='counter')counters.add(k)
       if(m.kind==='track')tracked.set(k,{value:m.value,tick:m.tick,frame:r.frame,unit:m.unit})
     }
@@ -147,7 +148,7 @@ function report(rows,window,history,a){
       allocationSample:end.allocation,
       variance:'population variance, squared units',mad:'median absolute deviation',
       overhead:'observer.draw, observer.motionRead and observer.telemetry are measured subsets. Includes no estimate for IPC or scheduling.',
-      attribution:'Allocation snapshots are estimates shared across draws. Worker includes encode and submit. Module times include VM marshalling. selfMs subtracts direct nested spans. Batch overhead is shared. Frame intervals include waits.',
+      attribution:'Allocation snapshots are estimates shared across draws. Worker includes encode and submit. Module times include VM marshalling. Step spans subtract nested fuel in selfSteps and share the enclosing module timestamp. Batch overhead is shared. Frame intervals include waits.',
       unavailable:[!metrics['gpu.total']&&'No GPU timestamp queries returned for these frames',
         !metrics['cpu.tick']&&'Detailed tick boundaries require a profile subscription and compatible build',
         !metrics['memory.gpuEstimate']&&'No new allocation report in range',
@@ -223,6 +224,7 @@ function trace({rows,window},history,id){
       const tags={...ref,owner:m.owner,module:m.module,tick:m.tick,unit:m.unit,depth:m.depth,rows:m.rows,
         call:m.call,id:m.id,parent:m.parent,selfMs:m.selfMs,shared:m.shared,phase:m.phase}
       if(m.kind==='extension')x(7,key,m.at,m.value,{...tags,costs:m.costs},'extension')
+      else if(m.kind==='span'&&m.unit==='steps')event(key,m.at,{...tags,value:m.value,selfSteps:m.selfSteps,timeBasis:m.timeBasis},4)
       else if(m.kind==='span'||m.kind==='module')x(4,m.name,m.at,m.value,{...tags,costs:m.costs},'script')
       else if(m.kind==='track')event(key,m.at,{...tags,value:m.value},4)
       else{

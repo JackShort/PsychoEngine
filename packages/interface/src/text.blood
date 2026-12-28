@@ -168,6 +168,10 @@ pub fn Fonts.cache_entries(f: Fonts) -> u64 {
 }
 
 pub fn Fonts.add(mut f: Fonts, name: str, move bytes: Vec<u8>) fails { UiError } {
+    f.add_face(name, move bytes, 0u32)?
+}
+
+pub fn Fonts.add_face(mut f: Fonts, name: str, move bytes: Vec<u8>, face_index: u32) fails { UiError } {
     if bytes.len() > MAX_FONT_BYTES || f.faces.len() >= MAX_FONT_FACES || name.len() == 0u64 || name.len() > 256u64 {
         fail UiError.Invalid("invalid or duplicate font ${name}")
     }
@@ -176,7 +180,15 @@ pub fn Fonts.add(mut f: Fonts, name: str, move bytes: Vec<u8>) fails { UiError }
             fail UiError.Invalid("invalid or duplicate font ${name}")
         }
     }
-    let (shaping_bytes, info, raster) = raster_load(move bytes, name)?
+    let (shaping_bytes, info, raster) = if face_index == 0u32 {
+        raster_load(move bytes, name)?
+    } else {
+        let info0 = SfntInfo.parse_face(bytes.view_of(), name, face_index)?
+        let copy_b = Vec.with_capacity<u8>(bytes.len())
+        push_slice_u8(mut copy_b, bytes.view_of())
+        let outlines = Outlines.new_face(move bytes, name, face_index)?
+        (copy_b, info0, Raster.Native(move outlines))
+    }
     f.faces.push(Font {
         name: name.clone()
         bytes: move shaping_bytes
@@ -211,10 +223,14 @@ priv fn Fonts.pick_face(f: Fonts, preferred: [u64], cp: u32, mut missing: Vec<u3
     for fi in 0u64..f.faces.len() {
         if f.faces[fi].raster.lookup_glyph_index(cp) != 0u16 { return fi }
     }
-    if !is_unicode_control(cp) && cp != 0x200du32 && cp != 0x200cu32 && cp != 0xfe0fu32 {
+    if !is_unicode_control(cp) && cp != 0x200du32 && cp != 0x200cu32 && cp != 0xfe0fu32 && cp != 0xfe0eu32 {
         insert_missing_sorted(mut missing, cp)
     }
     if preferred.len() > 0u64 { preferred[0u64] } else { 0u64 }
+}
+
+priv fn is_run_join_char(cp: u32) -> bool {
+    cp == 0x200du32 || cp == 0x200cu32 || (cp >= 0xfe00u32 && cp <= 0xfe0fu32) || (cp >= 0xe0100u32 && cp <= 0xe01efu32)
 }
 
 priv fn Fonts.font_scale_baseline(f: Fonts, font_idx: u64, style: TextStyle) -> (f32, f32) {
@@ -238,14 +254,18 @@ priv fn Fonts.shape_piece_plain(
 
     for di in 0u64..dirs.len() {
         let dr = dirs[di]
-        // Split directional run into per-font runs
+        // Split directional run into per-font runs (keeping joiners/VS with preceding face)
         let seg_fonts = Vec.new<u64>()
         let seg_starts = Vec.new<u64>()
         let seg_ends = Vec.new<u64>()
         let p = dr.start
         while p < dr.end {
             let dc = decode_utf8_at(b, p)
-            let fi = f.pick_face(preferred, dc.cp, mut missing)
+            let fi = if is_run_join_char(dc.cp) && seg_fonts.len() > 0u64 {
+                seg_fonts[seg_fonts.len() - 1u64]
+            } else {
+                f.pick_face(preferred, dc.cp, mut missing)
+            }
             if seg_fonts.len() > 0u64 && seg_fonts[seg_fonts.len() - 1u64] == fi {
                 seg_ends[seg_ends.len() - 1u64] = dc.end
             } else {
@@ -263,7 +283,7 @@ priv fn Fonts.shape_piece_plain(
             let s_end = seg_ends[s_idx]
             let (scale, baseline) = f.font_scale_baseline(fi, style)
 
-            // Decode codepoints in segment
+            // Decode codepoints in logical order for OpenType GSUB/GPOS shaping
             let seg_chars = Vec.new<DecodedChar>()
             let sp = s_start
             while sp < s_end {
@@ -271,32 +291,31 @@ priv fn Fonts.shape_piece_plain(
                 seg_chars.push(dc)
                 sp = dc.end
             }
-            let cn = seg_chars.len()
-            let prev_gid: u16 = 0u16
-            let has_prev = false
-            for ck in 0u64..cn {
-                let ci = if dr.rtl { cn - 1u64 - ck } else { ck }
-                let dc = seg_chars[ci]
-                let gid = f.faces[fi].raster.lookup_glyph_index(dc.cp)
-                if has_prev {
-                    let kern = f.faces[fi].info.kern_pair(f.faces[fi].bytes.view_of(), prev_gid, gid)
-                    if kern != 0i16 {
-                        line.width += kern.to_f32() * scale
-                    }
-                }
+            let shaped = ot_shape_run(
+                f.faces[fi].info,
+                f.faces[fi].bytes.view_of(),
+                f.faces[fi].raster,
+                seg_chars.view_of(),
+                dr.rtl,
+                style.lang,
+            )
+            for gi in 0u64..shaped.len() {
+                let g = shaped[gi]
                 let start_x = line.width
                 line.glyphs.push(Glyph {
                     font: fi
-                    index: gid
+                    index: g.glyph_id
                     run: 0u16
-                    pos: [start_x, baseline]
+                    pos: [
+                        start_x + g.x_offset.to_f32() * scale,
+                        baseline - g.y_offset.to_f32() * scale,
+                    ]
                 })
-                let adv = f.faces[fi].info.advance(f.faces[fi].bytes.view_of(), gid).to_i32()
-                if adv != 0i32 {
-                    line.width += adv.to_f32() * scale + style.letter
+                if g.x_advance != 0i32 {
+                    line.width += g.x_advance.to_f32() * scale + style.letter
                 }
                 if style.editable {
-                    let byte = dc.start
+                    let byte = g.cluster
                     if line.clusters.len() > 0u64 && line.clusters[line.clusters.len() - 1u64].byte == byte {
                         let last = line.clusters.len() - 1u64
                         if dr.rtl { line.clusters[last].from = line.width }
@@ -306,8 +325,6 @@ priv fn Fonts.shape_piece_plain(
                         line.clusters.push(Cluster { byte, from: cf, to: ct })
                     }
                 }
-                prev_gid = gid
-                has_prev = true
             }
         }
     }
@@ -643,30 +660,29 @@ priv fn Fonts.shape_rich_range(
                         seg_chars.push(dc)
                         sp = dc.end
                     }
-                    let cn = seg_chars.len()
-                    let prev_gid: u16 = 0u16
-                    let has_prev = false
-                    for ck in 0u64..cn {
-                        let ci = if dr.rtl { cn - 1u64 - ck } else { ck }
-                        let dc = seg_chars[ci]
-                        let gid = f.faces[fi].raster.lookup_glyph_index(dc.cp)
-                        if has_prev {
-                            let kern = f.faces[fi].info.kern_pair(f.faces[fi].bytes.view_of(), prev_gid, gid)
-                            if kern != 0i16 { line.width += kern.to_f32() * scale }
-                        }
+                    let shaped = ot_shape_run(
+                        f.faces[fi].info,
+                        f.faces[fi].bytes.view_of(),
+                        f.faces[fi].raster,
+                        seg_chars.view_of(),
+                        dr.rtl,
+                        style.lang,
+                    )
+                    for gi in 0u64..shaped.len() {
+                        let g = shaped[gi]
                         line.glyphs.push(Glyph {
                             font: fi
-                            index: gid
+                            index: g.glyph_id
                             run: run.to_u16()
-                            pos: [line.width, 0.0f32]
+                            pos: [
+                                line.width + g.x_offset.to_f32() * scale,
+                                -g.y_offset.to_f32() * scale,
+                            ]
                         })
-                        let adv = f.faces[fi].info.advance(f.faces[fi].bytes.view_of(), gid).to_i32()
-                        if adv != 0i32 {
-                            line.width += adv.to_f32() * scale + style.letter
+                        if g.x_advance != 0i32 {
+                            line.width += g.x_advance.to_f32() * scale + style.letter
                             tail = style.letter
                         }
-                        prev_gid = gid
-                        has_prev = true
                     }
                 }
             }

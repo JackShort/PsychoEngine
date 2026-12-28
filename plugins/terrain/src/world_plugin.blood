@@ -1,0 +1,194 @@
+/// `world.WorldPlugin` contract adapter for `pe-terrain` (`packages/world/src/plugin_contract.blood`).
+///
+/// On `origin/main`, Partitioned 3D Mesh Terrain (`pe-terrain`) compiles partitions into
+/// ordinary `Visual` (`VMD1` `.model`) + static `Body` (`Shape::Mesh`) entities at authoring
+/// time, so shipped game players incur zero runtime authoring cost. When `pe-terrain` is
+/// linked in a `world.PluginSet`, `Sim<O>` validates `game.pluginConfigs.terrain`, binds
+/// cleanly to `world.Terrain`, supports deterministic snapshot/restore and floating-origin
+/// `shift_frame`, and exposes ground/mesh queries to scripts.
+namespace pe_terrain
+
+pub struct SimState {
+    pub terrain: TerrainSimState
+    pub base_ground: world.Terrain
+    pub authored_ids: Vec<str>
+}
+
+pub fn SimState.dormant() -> SimState {
+    SimState {
+        terrain: TerrainSimState.dormant()
+        base_ground: world.Terrain.default()
+        authored_ids: Vec.new<str>()
+    }
+}
+
+pub fn SimState.clone_sim(s: SimState) -> SimState {
+    let snap = pe_plugin.PluginState.snapshot(s.terrain)
+    let cloned_t = TerrainSimState.dormant()
+    let _ = try pe_plugin.PluginState.restore(mut cloned_t, snap.view_of())
+    let ids = Vec.with_capacity<str>(s.authored_ids.len())
+    for i in 0u64..s.authored_ids.len() { ids.push(s.authored_ids[i].clone()) }
+    SimState {
+        terrain: move cloned_t
+        base_ground: s.base_ground.clone_terrain()
+        authored_ids: move ids
+    }
+}
+
+impl pe_plugin.PluginState for SimState {
+    fn snapshot(s: Self) -> Vec<u8> {
+        pe_plugin.PluginState.snapshot(s.terrain)
+    }
+
+    fn restore(mut s: Self, bytes: [u8]) fails { pe_plugin.PluginError } {
+        pe_plugin.PluginState.restore(mut s.terrain, bytes)?
+    }
+}
+
+impl world.PluginServices for SimState {
+    fn floor(s: Self, from: pe_math.Vec3, _to: pe_math.Vec3) -> Option<f32> {
+        if s.terrain.field is .Some(fl) {
+            if fl.bounds.contains_xz([from.x, from.z]) {
+                return .Some(fl.sample_height(from.x, from.z))
+            }
+        }
+        s.base_ground.ground(from.x, from.z)
+    }
+
+    fn walkable(s: Self, point: pe_math.Vec3) -> Option<bool> {
+        if s.terrain.field is .Some(fl) {
+            if fl.bounds.contains_xz([point.x, point.z]) {
+                let slope = fl.sample_slope_deg(point.x, point.z)
+                let max_deg = pe_math.f32_clamp(std.f32.atan(s.base_ground.max_grade) * (180.0f32 / pe_math.PI_F32), 0.0f32, 89.0f32)
+                return .Some(slope <= max_deg)
+            }
+        }
+        .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Sim<O> {}
+
+impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
+    fn id(_p: Sim<O>) -> str { PLUGIN_ID }
+
+    fn is_active(_p: Sim<O>, project: world.Project) -> bool {
+        let .Some(raw) = project.game.plugin_configs.get_view(PLUGIN_ID) else { return false }
+        let trimmed = raw.trim()
+        if trimmed == "false" || trimmed == "null" || trimmed.is_empty() { return false }
+        let parsed = std.json.Value.parse(trimmed) catch { std.json.Bad { .. } => return true }
+        if parsed is .Bool { value } { return value }
+        if parsed is .Null { return false }
+        if parsed.is_object() {
+            if parsed.get_view("enabled") is .Some(.Bool { value }) {
+                return value
+            }
+        }
+        true
+    }
+
+    fn optional_dependencies(_p: Sim<O>) -> Vec<str> { ["ocean"] }
+
+    fn validate_project(_p: Sim<O>, project: world.Project) -> Vec<world.Issue> {
+        let issues = Vec.new<world.Issue>()
+        let .Some(raw) = project.game.plugin_configs.get_view(PLUGIN_ID) else { return issues }
+        let parsed = std.json.Value.parse(raw) catch {
+            std.json.Bad { .. } => {
+                issues.push(world.Issue { path: "game.pluginConfigs.terrain", message: "invalid JSON" })
+                return issues
+            }
+        }
+        if parsed is .Bool { .. } { return issues }
+        if !parsed.is_object() {
+            issues.push(world.Issue { path: "game.pluginConfigs.terrain", message: "expected an object or boolean" })
+            return issues
+        }
+        if jget(parsed, "spec") is .Some(sv) {
+            match try TerrainSpec.from_json(sv) {
+                .Ok(sp) => {
+                    if (try sp.validate()) is .Err(TerrainError { message }) {
+                        issues.push(world.Issue { path: "game.pluginConfigs.terrain.spec", message: move message })
+                    }
+                }
+                .Err(TerrainError { message }) => {
+                    issues.push(world.Issue { path: "game.pluginConfigs.terrain.spec", message: move message })
+                }
+            }
+        }
+        issues
+    }
+
+    fn start(
+        _p: Sim<O>,
+        _project: world.Project,
+        config_json: str,
+        seed: u32,
+        terrain: world.Terrain,
+    ) -> SimState fails { pe_plugin.PluginError } {
+        let authored_ids = Vec.new<str>()
+        if (try std.json.Value.parse(config_json)) is .Ok(v) {
+            if jget(v, "terrains") is .Some(.List { items }) {
+                for i in 0u64..items.len() {
+                    if items[i] is .Str { value } { authored_ids.push(value.clone()) }
+                }
+            }
+        }
+        let inner = pe_plugin.SimPlugin.init(TerrainSimPlugin {}, seed, config_json)?
+        SimState {
+            terrain: move inner
+            base_ground: terrain.clone_terrain()
+            authored_ids: move authored_ids
+        }
+    }
+
+    fn post_physics(
+        _p: Sim<O>,
+        mut state: SimState,
+        at: world.PluginTick,
+        _terrain: world.Terrain,
+        _others: O,
+        mut _physics: world.Physics,
+        mut _poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        if !state.terrain.active { return }
+        state.terrain.tick = at.tick
+    }
+
+    fn shift_frame(
+        _p: Sim<O>,
+        mut state: SimState,
+        delta: [f32; 3],
+    ) fails { pe_plugin.PluginError } {
+        if !state.terrain.active { return }
+        state.terrain.shift_frame(pe_math.Vec3.from_array(delta))
+    }
+
+    fn query(
+        _p: Sim<O>,
+        state: SimState,
+        method: str,
+        args_json: str,
+        _at: world.PluginTick,
+        terrain: world.Terrain,
+        _others: O,
+        _physics: world.Physics,
+        _poses: world.Poses,
+    ) -> str fails { pe_plugin.PluginError } {
+        if method == "height" {
+            let args = std.json.Value.parse(args_json) catch {
+                std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON args" }
+            }
+            let x = (jget(args, "x") ?? jf32(0.0f32)).as_f64().unwrap_or(0.0).to_f32()
+            let z = (jget(args, "z") ?? jf32(0.0f32)).as_f64().unwrap_or(0.0).to_f32()
+            let h = match state.terrain.field {
+                .Some(fl) => if fl.bounds.contains_xz([x, z]) { fl.sample_height(x, z) } else { terrain.height(x, z) }
+                .None => terrain.height(x, z)
+            }
+            let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
+            jpush_kv(mut ks, mut vs, "height", jf32(h))
+            return jencode(jobj(move ks, move vs))
+        }
+        fail pe_plugin.PluginError.UnknownMethod { plugin: PLUGIN_ID, method: method.clone() }
+    }
+}

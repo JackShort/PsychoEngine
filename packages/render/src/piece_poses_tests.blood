@@ -283,3 +283,409 @@ test "nobody keeps a pose while there is room, across a cut, or while time stand
     p.plan(1.6f32, false)
     assert holding(p) == 0u32
 }
+
+test "serial sample owners change with visibility and match parallel parts" {
+    let run = |threads: u64| -> Vec<(u64, u64, u32, u32)> {
+        std.sync.SimPool.with_threads<Vec<(u64, u64, u32, u32)>>(threads, || -> Vec<(u64, u64, u32, u32)> {
+            let (man, stream) = posed_man(.Linear)
+            let shapes = [PoseShape.of(man.pieces[i], man, stream) for i in 0u64..3u64]
+            let (poses, tracks) = ([PoseModel { shapes: move shapes }], stream.take_tracks())
+            let models = [ShownModel { model: move man, means: Vec.filled<pe_math.Vec3>(3u64, pe_math.Vec3.one()) }]
+            let scene = world.SceneData.new("main")
+            let names: [str; 2] = ["first", "second"]
+            for i in 0u64..2u64 {
+                let e = world.Entity.new(names[i].clone(), names[i].clone())
+                let v = man_look(.Some("walk"))
+                let sub = man_look(.Some("walk"))
+                sub.translation = [0.2f32, 0.0f32, 0.0f32]
+                v.parts.push(move sub)
+                e.visual = .Some(move v)
+                let body = world.Body.default()
+                body.kind = .Dynamic
+                e.body = .Some(move body)
+                scene.entities.push(move e)
+            }
+            let game = world.Game.default("t", "T")
+            game.terrain = .Some(world.Terrain.default())
+            let proj = world.Project.new(move game, move scene)
+            let .Ok(c) = SceneCast.of(proj, models, MaterialBook.of([]), |_: world.VisualSpec| -> Option<u32> { .Some(0u32) }) else { return [] }
+            let states = ActorStates.new(c.controllers)
+            let pp = PiecePoses.new(c, models, poses)
+            let out: Vec<(u64, u64, u32, u32)> = []
+            for frame in 0u32..4u32 {
+                let time = frame.to_f32() * 0.1f32
+                let now = pe_codec.SortedMap.new<world.ActorPose>()
+                for name in names {
+                    let pose = world.ActorPose.new(world.Presentation.default())
+                    pose.clip = .Some("walk")
+                    pose.seconds = time
+                    pose.visible = name != "first" || frame % 2u32 == 0u32
+                    let _ = now.insert(name.clone(), move pose)
+                }
+                let standing = poses_at_start(now)
+                states.tick(standing)
+                let _ = states.blend(1.0f32)
+                pp.make(models, poses, tracks, states, standing, time, frame == 0u32)
+                assert pp.made == 1u32
+                assert pp.reused == (if frame % 2u32 == 0u32 { 3u32 } else { 1u32 })
+                pp.open()
+                let js = PoseSum {}
+                let bs = PoseSum {}
+                for n in 0u64..pp.pieces.len() {
+                    let own = pp.pieces[n]
+                    if pp.pose_of(own.part.to_u64() - 1u64) is .None { continue }
+                    let ask = PoseAsk { part: own.part, piece: (n % 3u64).to_u32(), skinned: own.joints != 0u32, shaped: own.morph != 0u32, detail: false, fresh: false, slab: 0u32 }
+                    let _ = pp.send(poses, ask)
+                    bs.reals(own.bounds.lo.to_array())
+                    bs.reals(own.bounds.hi.to_array())
+                }
+                for j in pp.joints { js.reals(j.current); js.reals(j.previous) }
+                out.push((js.sum, bs.sum, pp.made, pp.reused))
+            }
+            out
+        })
+    }
+    assert run(1u64) == run(2u64)
+}
+
+/// ER-147. One skinned actor streams out before the others in root order and
+/// returns two frames later. Compare every submitted palette and bound on all workers.
+priv fn resident_pose_run(threads: u64, roots: u32, controlled: bool) -> Vec<(u64, u64, u64)> {
+    std.sync.SimPool.with_threads<Vec<(u64, u64, u64)>>(threads, || -> Vec<(u64, u64, u64)> {
+        let (away, first) = posed_man(.Linear)
+        away.source = "away"
+        let (here, second) = posed_man(.Linear)
+        let poses = [
+            PoseModel { shapes: [PoseShape.of(away.pieces[i], away, first) for i in 0u64..3u64] },
+            PoseModel { shapes: [PoseShape.of(here.pieces[i], here, second) for i in 0u64..3u64] }
+        ]
+        let tracks = first.take_tracks()
+        let models = [
+            ShownModel { model: move away, means: Vec.filled<pe_math.Vec3>(3u64, pe_math.Vec3.one()) },
+            ShownModel { model: move here, means: Vec.filled<pe_math.Vec3>(3u64, pe_math.Vec3.one()) }
+        ]
+        let scene = world.SceneData.new("main")
+        for i in 0u32..roots {
+            let e = world.Entity.new(man_name(i), "M")
+            let v = man_look(.Some("walk"))
+            if i == 0u32 { v.asset = .Some("away") }
+            e.visual = .Some(move v)
+            let body = world.Body.default()
+            body.kind = .Dynamic
+            e.body = .Some(move body)
+            scene.entities.push(move e)
+        }
+        let game = world.Game.default("t", "T")
+        game.terrain = .Some(world.Terrain.default())
+        let project = world.Project.new(move game, move scene)
+        let cast = SceneCast.of(project, models, MaterialBook.of([]), |v: world.VisualSpec| -> Option<u32> {
+            if v.asset is .Some(id) && id == "away" { .Some(0u32) } else { .Some(1u32) }
+        })
+        let .Ok(c) = cast else { return [] }
+        let states = ActorStates.new(c.controllers)
+        let pp = PiecePoses.new(c, models, poses)
+        let pages = [DrawModel.of([]), DrawModel.of([])]
+        let frames: Vec<(u64, u64, u64)> = []
+        for f in 0u32..5u32 {
+            let out = f == 1u32 || f == 2u32
+            pages[0u64].base = if out { .None } else { .Some(0u32) }
+            let seconds = f.to_f32() * 0.1f32
+            let now = pe_codec.SortedMap.new<world.ActorPose>()
+            for i in 0u32..roots {
+                let pose = world.ActorPose.new(world.Presentation.default())
+                pose.clip = .Some("walk")
+                pose.seconds = seconds + i.to_f32() * 0.003f32
+                pose.at.translation = [i.to_f32() * 0.2f32, 0.5f32, 5.0f32]
+                if controlled { pose.animation = .Some(world.Animation {}) }
+                let _ = now.insert(man_name(i), move pose)
+            }
+            let standing = poses_at_start(now)
+            states.tick(standing)
+            let _ = states.blend(1.0f32)
+            pp.make_resident(models, poses, tracks, states, standing, seconds, f == 0u32, pages)
+            let expected = if out { roots - 1u32 } else { roots }
+            assert pp.planned == expected.to_u64()
+            assert pp.made == expected
+            pp.open()
+            let (bounds, palette) = (PoseSum {}, PoseSum {})
+            for n in 0u64..pp.pieces.len() {
+                let row = pp.pieces[n]
+                let idx = row.part.to_u64() - 1u64
+                if out && pp.parts[idx].model == 0u32 {
+                    assert pp.pose_of(idx) is .None
+                    continue
+                }
+                assert pp.pose_of(idx) is .Some(_)
+                let ask = PoseAsk { part: row.part, piece: (n % 3u64).to_u32(), skinned: row.joints != 0u32, shaped: row.morph != 0u32, detail: false, fresh: false, slab: 0u32 }
+                let _ = pp.send(poses, ask)
+                bounds.reals(row.bounds.lo.to_array())
+                bounds.reals(row.bounds.hi.to_array())
+            }
+            for j in pp.joints { palette.reals(j.current); palette.reals(j.previous) }
+            assert !pp.joints.is_empty()
+            frames.push((palette.sum, bounds.sum, pp.planned))
+        }
+        frames
+    })
+}
+
+test "an absent rig page leaves every later pose, palette and bound in order (ER-147)" {
+    for (count, controlled) in [(3u32, false), (69u32, true)] {
+        let serial = resident_pose_run(1u64, count, controlled)
+        assert serial.len() == 5u64
+        assert serial[1u64].0 != serial[2u64].0
+        assert serial == resident_pose_run(2u64, count, controlled)
+        assert serial == resident_pose_run(4u64, count, controlled)
+    }
+}
+
+/// Extend the worker comparison to every visible, depth, shadow and demand list.
+priv fn skin_roster(threads: u64) -> Vec<u64> {
+    std.sync.SimPool.with_threads<Vec<u64>>(threads, || -> Vec<u64> {
+        let (man, stream) = posed_man(.Linear)
+        man.pieces.truncate(1u64)
+        let pose_models = [PoseModel { shapes: [PoseShape.of(man.pieces[0u64], man, stream)] }]
+        let tracks = stream.take_tracks()
+        let models = [ShownModel { model: move man, means: [pe_math.Vec3.one()] }]
+        let count = 273u32
+        let scene = world.SceneData.new("main")
+        for i in 0u32..count {
+            let entity = world.Entity.new(man_name(i), "M")
+            entity.visual = .Some(man_look(.Some("walk")))
+            let body = world.Body.default()
+            body.kind = .Dynamic
+            entity.body = .Some(move body)
+            scene.entities.push(move entity)
+        }
+        let game = world.Game.default("t", "T")
+        game.terrain = .Some(world.Terrain.default())
+        let project = world.Project.new(move game, move scene)
+        let .Ok(c) = SceneCast.of(project, models, MaterialBook.of([]), |_: world.VisualSpec| -> Option<u32> { .Some(0u32) }) else { return [] }
+        let states = ActorStates.new(c.controllers)
+        let pp = PiecePoses.new(c, models, pose_models)
+        let m = DrawModel.of([ModelPiece { first: 0u32, count: 3u32, rest: PieceBounds {}, skinned: true, posed: true }])
+        m.rigged = true
+        m.leaves = true
+        m.detail = .Some(ModelDetail { page: 17u32, threshold: 20.0f32, ranges: [[0u32, 3u32]] })
+        let lists = InstanceLists.new([move m], move c.actors)
+        let output: Vec<u64> = []
+        for f in 0u32..7u32 {
+            let now = pe_codec.SortedMap.new<world.ActorPose>()
+            for i in 0u32..count {
+                let pose = world.ActorPose.new(world.Presentation.default())
+                pose.clip = .Some("walk")
+                pose.seconds = f.to_f32() * 0.065f32 + i.to_f32() * 0.003f32
+                pose.at.translation = [(i % 21u32).to_f32() - 10.0f32, 0.5f32, -(i / 21u32).to_f32() - 1.0f32]
+                let _ = now.insert(man_name(i), move pose)
+            }
+            let standing = poses_at_start(now)
+            states.tick(standing)
+            let _ = states.blend(1.0f32)
+            lists.models[0u64].loaded = if f == 0u32 { .None } else { .Some(3u32) }
+            lists.models[0u64].pieces[0u64].wind = if f == 4u32 { .Some(art.VisualWind { amplitude: 0.2f32, flutter: 0.1f32, frequency: 1.0f32 }) } else { .None }
+            pp.make_resident(models, pose_models, tracks, states, standing, f.to_f32() * 0.065f32, f == 0u32, lists.models)
+            let eye = pe_math.vec3(f.to_f32() * 0.05f32, 0.0f32, 6.0f32)
+            let view = test_view(eye, pe_math.Quat.identity(), 1.0f32, 768.0f32, false)
+            if f == 3u32 { lists.frame.sight.look([view, view]) } else { lists.frame.sight.look([view]) }
+            lists.frame.audit = f == 5u32
+            lists.frame.reset = f == 0u32
+            lists.frame.picture = f + 1u32
+            lists.frame.keyed = true
+            lists.frame.sun = .Some([OrthoFrustum.from_clip(test_map(pe_math.Quat.identity(), eye, 30.0f32)); 5])
+            // A simulation that can move the silhouette must use the full bounds path.
+            if f == 2u32 { pp.pieces[0u64].simulated = true; pp.pieces[0u64].travel = 0.45f32 }
+            lists.prepare_posed(states.rows, pose_models, mut pp)
+            let projected = 0u32
+            for row in pp.parts { if row.projected is .Some(_) { projected += 1u32 } }
+            let active = threads > 1u64 && f != 3u32 && f != 4u32 && f != 5u32
+            assert projected == (if active { if f == 2u32 { count - 1u32 } else { count } } else { 0u32 })
+            assert !lists.instances.is_empty() && !pp.joints.is_empty()
+            if f == 0u32 { assert !lists.requests.is_empty() }
+            let joints = PoseSum {}
+            for j in pp.joints { joints.reals(j.current); joints.reals(j.previous) }
+            output.push(joints.sum)
+            lists.compare_skin_lists(mut output, f, eye)
+        }
+        output
+    })
+}
+
+test "worker skin projections match serial rows, shadows and page requests across groups (ER-147)" {
+    let serial = skin_roster(1u64)
+    assert serial.len() == 56u64
+    assert serial == skin_roster(2u64)
+    assert serial == skin_roster(4u64)
+}
+
+test "ER-148 moving bone decal world and bind-space attachments follow fresh poses" {
+    let (man, mesh) = posed_man(.Linear)
+    let poses = [PoseModel { shapes: [PoseShape.of(man.pieces[i], man, mesh) for i in 0u64..3u64] }]
+    let models = [ShownModel { model: move man, means: Vec.filled<pe_math.Vec3>(3u64, pe_math.Vec3.one()) }]
+    let scene = world.SceneData.new("main")
+    let e = world.Entity.new("mover", "Mover")
+    e.visual = .Some(man_look(.Some("walk")))
+    let body = world.Body.default()
+    body.kind = .Dynamic
+    e.body = .Some(move body)
+    scene.entities.push(move e)
+    let game = world.Game.default("t", "T")
+    game.terrain = .Some(world.Terrain.default())
+    let project = world.Project.new(move game, move scene)
+    let .Ok(c) = SceneCast.of(project, models, MaterialBook.of([]), |_v: world.VisualSpec| -> Option<u32> { .Some(0u32) }) else { assert false; return }
+    let states = ActorStates.new(c.controllers)
+    let pp = PiecePoses.new(c, models, poses)
+    let pages = [DrawModel.of([])]
+    let tracks = mesh.take_tracks()
+    let rest = models[0u64].model.rig.at_rest()
+    for i in 0u32..4u32 {
+        pages[0u64].base = if i == 2u32 { .None } else { .Some(0u32) }
+        let seconds = i.to_f32() * 0.1f32
+        let now = pe_codec.SortedMap.new<world.ActorPose>()
+        let actor = world.ActorPose.new(world.Presentation.default())
+        actor.clip = .Some("walk")
+        actor.seconds = seconds
+        let _ = now.insert("mover", move actor)
+        let standing = poses_at_start(now)
+        states.tick(standing)
+        let _ = states.blend(1.0f32)
+        pp.make_resident(models, poses, tracks, states, standing, seconds, i == 0u32, pages)
+        pp.open()
+        let parent = pe_math.Mat4.from_translation(pe_math.vec3(i.to_f32(), 2.0f32, 3.0f32))
+        c.actors[0u64].last_parent = parent
+        c.actors[0u64].hidden = i == 1u32
+        let d = decal_drawn(c.actors[0u64], c.shown[0u64], models, pp, .Some("bone3"))
+        assert d.tag == 2000u32 && d.visible == (i != 1u32)
+        assert d.mesh_world == parent.mul_mat4(c.actors[0u64].parts[0u64].local)
+        let bad = decal_drawn(c.actors[0u64], c.shown[0u64], models, pp, .Some("absent"))
+        assert bad.bone_world is .None && bad.bone_delta is .None
+        if i == 2u32 {
+            assert d.bone_world is .None && d.bone_delta is .None
+        } else {
+            let .Some(p) = pp.pose_of(0u64) else { assert false; return }
+            let .Some(at) = d.bone_world else { assert false; return }
+            let .Some(delta) = d.bone_delta else { assert false; return }
+            assert at == d.mesh_world.mul_mat4(p.nodes[3u64])
+            let rebound = delta.mul_mat4(rest[3u64])
+            assert rebound.w_axis.truncate().distance(at.w_axis.truncate()) < 0.0001f32
+        }
+    }
+}
+
+/// Nineteen pictures with the same four budgets, 540 actors, camera
+/// scale and section masks as the parallel planner regression in ER-155.
+priv fn projected_crowd(threads: u64) -> Vec<u64> {
+    std.sync.SimPool.with_threads<Vec<u64>>(threads, || -> Vec<u64> {
+        let (man, stream) = posed_man(.Linear)
+        man.pieces.truncate(1u64)
+        for x in [2.0f32, 17.0f32] {
+            let first = stream.indices.len().to_u32()
+            for bone in 0u16..3u16 {
+                for corner in [pe_math.vec3(-1.0f32, 0.0f32, 0.0f32), pe_math.Vec3.unit_x(), pe_math.Vec3.unit_y()] {
+                    let point = corner.add(pe_math.vec3(x, bone.to_f32() * 0.25f32, 0.0f32))
+                    let v = art.ModelVertex.new(point, pe_math.Vec3.unit_z(), pe_math.Vec2.zero())
+                    v.joints[0u64] = bone
+                    v.weights[0u64] = 255u8
+                    stream.indices.push(stream.vertices.len().to_u32())
+                    stream.vertices.push(v)
+                }
+            }
+            man.pieces.push(art.Piece {
+                first, count: 9u32, min: [x - 1.0f32, 0.0f32, 0.0f32], max: [x + 1.0f32, 1.5f32, 0.0f32], skin: .Some(0u64)
+            })
+        }
+        let poses = [PoseModel { shapes: [PoseShape.of(man.pieces[i], man, stream) for i in 0u64..3u64] }]
+        let bounce = BounceModel.of(man)
+        bounce.place(man, stream, [[0u32, 3u32], [9u32, 9u32], [18u32, 9u32]])
+        let shapes = [move bounce]
+        let tracks = stream.take_tracks()
+        let models = [ShownModel { model: move man, means: Vec.filled<pe_math.Vec3>(3u64, pe_math.Vec3.one()) }]
+        let n = 540u32
+        let scene = world.SceneData.new("main")
+        for i in 0u32..n {
+            let entity = world.Entity.new(man_name(i), "Crowd")
+            entity.visual = .Some(man_look(.Some("walk")))
+            let body = world.Body.default()
+            body.kind = .Dynamic
+            entity.body = .Some(move body)
+            scene.entities.push(move entity)
+        }
+        let game = world.Game.default("t", "T")
+        game.terrain = .Some(world.Terrain.default())
+        let project = world.Project.new(move game, move scene)
+        let .Ok(c) = SceneCast.of(project, models, MaterialBook.of([]), |_: world.VisualSpec| -> Option<u32> { .Some(0u32) }) else { return [] }
+        let states = ActorStates.new(c.controllers)
+        let pp = PiecePoses.new(c, models, poses)
+        pp.budget = 1u32
+        let lighting = ActorLight.new(c, models)
+        let m = DrawModel.of([ModelPiece {
+            first: p.first, count: p.count, rest: PieceBounds { lo: pe_math.Vec3.from_array(p.min), hi: pe_math.Vec3.from_array(p.max) }
+            skinned: true, posed: true
+        } for p in models[0u64].model.pieces])
+        m.rigged = true
+        let lists = InstanceLists.new([move m], move c.actors)
+        let output: Vec<u64> = []
+        let (prepared, held, retained, shared) = (0u64, 0u64, 0u64, 0u64)
+        for frame in 0u32..19u32 {
+            let now = pe_codec.SortedMap.new<world.ActorPose>()
+            let time = frame.to_f32() / 90.0f32
+            for i in 0u32..n {
+                let pose = world.ActorPose.new(world.Presentation.default())
+                pose.at.translation = [(i % 42u32).to_f32() + time, 0.0f32, 0.0f32]
+                pose.clip = .Some("walk")
+                pose.seconds = time + (i % 8u32).to_f32() * 0.1f32
+                pose.visible = (i + frame) % 29u32 != 7u32
+                pose.opacity = if (i + frame) % 31u32 == 8u32 { 0.82f32 } else { 1.0f32 }
+                pose.section_mask = if (i + frame) % 13u32 == 1u32 { 5u32 } else { std.u32.MAX }
+                let _ = now.insert(man_name(i), move pose)
+            }
+            let standing = poses_at_start(now)
+            states.tick(standing)
+            let _ = states.blend(1.0f32)
+            let reset = frame == 0u32 || frame == 14u32
+            let bias = if frame >= 4u32 && frame < 11u32 { 3.0f32 } else { 1.0f32 }
+            let limit = [0u64, 15u64, 8000u64, 1001u64][(frame % 4u32).to_u64()]
+            pp.make_resident(models, poses, tracks, states, standing, time, reset, lists.models)
+            let eye = pe_math.vec3(0.0f32, 0.0f32, 6.0f32)
+            let camera = test_view(eye, pe_math.Quat.identity(), 1.0f32, 18.0f32, frame % 2u32 == 0u32)
+            lists.frame.sight.look([camera])
+            lists.frame.reset = reset
+            lists.frame.picture = frame + 1u32
+            lists.frame.keyed = frame % 4u32 != 1u32
+            lists.frame.sun = if frame % 4u32 == 3u32 { .None } else { .Some([OrthoFrustum.from_clip(camera.clip); 5]) }
+            lists.set_model_bias(bias)
+            lighting.set_model_bias(limit, bias)
+            lists.frame.split_limit = lighting.limit
+            lists.prepare_posed(states.rows, poses, mut pp, shapes, lighting.limit == 0u64, std.num.max(lighting.limit, lighting.compact_room))
+            lighting.follow(lists, c.shown, shapes, poses, states, pp)
+            states.heard()
+            held += pp.kept.to_u64()
+            shared += pp.shared_palettes.to_u64()
+            for section in pp.sections {
+                prepared += section.rows.len()
+                if section.light_ready { for lit in section.lights { if lit.retained { retained += 1u64 } } }
+            }
+            let joints = PoseSum {}
+            for j in pp.joints { joints.reals(j.current); joints.reals(j.previous) }
+            output.push(joints.sum)
+            output.push(pp.kept.to_u64())
+            output.push(pp.shared_palettes.to_u64())
+            let boxes = PoseSum {}
+            for b in lighting.boxes.boxes { boxes.reals(b.min); boxes.reals(b.max); boxes.reals(b.albedo) }
+            output.push(boxes.sum)
+            output.push(lighting.boxes.boxes.len())
+            lists.compare_skin_lists(mut output, frame, eye)
+        }
+        assert held > n.to_u64() && shared > 0u64
+        if threads > 1u64 {
+            assert prepared > n.to_u64()
+            assert retained > 0u64
+        } else { assert prepared == 0u64 }
+        output
+    })
+}
+
+test "ER-155 projected rig sections preserve ordered palettes, shadow rows and held proxy bounds" {
+    let order = projected_crowd(1u64)
+    assert order.len() == 19u64 * 12u64
+    assert order == projected_crowd(4u64)
+}

@@ -1,0 +1,944 @@
+/// Ported from meshoptimizer 0.25 by Arseny Kapoulkine (2016–2025).
+/// MIT license and full attribution in licenses/ported/meshoptimizer-0.25-mit.txt.
+namespace art
+
+
+/// The topological vertex is a ring of wedges at one position. Keep the
+/// original wedge IDs on texture boundaries and in the returned indices.
+/// Only position quadrics and the face-flip check weld the ring.
+priv const Q_NONE: u32 = 0xffff_ffffu32
+priv const Q_MANIFOLD: u8 = 0u8
+priv const Q_BORDER: u8 = 1u8
+priv const Q_SEAM: u8 = 2u8
+priv const Q_COMPLEX: u8 = 3u8
+priv const Q_LOCKED: u8 = 4u8
+
+@derive(Copy)
+priv struct QEdge { next: u32, prev: u32 }
+
+priv struct QAdjacency {
+    starts: Vec<u32>
+    edges: Vec<QEdge>
+}
+
+priv fn QAdjacency.new(n: u64, count: u64) -> QAdjacency {
+    QAdjacency {
+        starts: Vec.filled<u32>(n + 1u64, 0u32),
+        edges: Vec.filled<QEdge>(count, QEdge { next: 0u32, prev: 0u32 }),
+    }
+}
+
+@inline
+priv fn q_lookup(map: [u32], vertex: u32) -> u32 {
+    if map.is_empty() { vertex } else { map[vertex.to_u64()] }
+}
+
+/// Populate adjacency in face order using the counts as insertion cursors.
+/// Before insertion starts[v+1] gives the first slot for v. After insertion
+/// it gives the first slot for v+1.
+priv fn QAdjacency.rebuild(mut adj: QAdjacency, indices: [u32], remap: [u32]) {
+    for i in 0u64..adj.starts.len() { adj.starts[i] = 0u32 }
+    for v in indices { adj.starts[q_lookup(remap, v).to_u64() + 1u64] += 1u32 }
+    let at = 0u32
+    for i in 1u64..adj.starts.len() {
+        let count = adj.starts[i]
+        adj.starts[i] = at
+        at += count
+    }
+    for i in 0u64..indices.len() / 3u64 {
+        let tri = i * 3u64
+        let a = q_lookup(remap, indices[tri])
+        let b = q_lookup(remap, indices[tri + 1u64])
+        let c = q_lookup(remap, indices[tri + 2u64])
+        let p = a.to_u64() + 1u64
+        let q = b.to_u64() + 1u64
+        let r = c.to_u64() + 1u64
+        adj.edges[adj.starts[p].to_u64()] = QEdge { next: b, prev: c }
+        adj.starts[p] += 1u32
+        adj.edges[adj.starts[q].to_u64()] = QEdge { next: c, prev: a }
+        adj.starts[q] += 1u32
+        adj.edges[adj.starts[r].to_u64()] = QEdge { next: a, prev: b }
+        adj.starts[r] += 1u32
+    }
+}
+
+priv fn QAdjacency.has(adj: QAdjacency, a: u32, b: u32) -> bool {
+    let v = a.to_u64()
+    for i in adj.starts[v].to_u64()..adj.starts[v + 1u64].to_u64() {
+        if adj.edges[i].next == b { return true }
+    }
+    false
+}
+
+priv struct QTopology {
+    root: Vec<u32>
+    wedge: Vec<u32>
+    kind: Vec<u8>
+    forward: Vec<u32>
+    reverse: Vec<u32>
+}
+
+priv fn QTopology.has_edge(t: QTopology, adj: QAdjacency, a: u32, b: u32) -> bool {
+    let v = a.to_u64()
+    loop {
+        for i in adj.starts[v].to_u64()..adj.starts[v + 1u64].to_u64() {
+            if t.root[adj.edges[i].next.to_u64()] == t.root[b.to_u64()] { return true }
+        }
+        v = t.wedge[v].to_u64()
+        if v == a.to_u64() { break }
+    }
+    false
+}
+
+priv fn q_buckets(n: u64) -> u64 {
+    let size = 1u64
+    while size < n + n / 4u64 + 1u64 { size *= 2u64 }
+    size
+}
+
+/// First-appearance order avoids a full vertex-sized remap for a small
+/// cluster using a subset of a much larger source mesh.
+priv fn q_sparse(mut indices: Vec<u32>, n: u64) -> Vec<u32> {
+    let seen = Vec.filled<u8>((n + 7u64) / 8u64, 0u8)
+    let unique = 0u64
+    for i in indices {
+        let at = i.to_u64() / 8u64
+        let bit = 1u8 << (i % 8u32).to_u8()
+        if seen[at] & bit == 0u8 { unique += 1u64; seen[at] = seen[at] | bit }
+    }
+    let size = q_buckets(unique)
+    let table = Vec.filled<u32>(size, Q_NONE)
+    let source = Vec.with_capacity<u32>(unique)
+    for i in 0u64..indices.len() {
+        let v = indices[i]
+        let key = (v.to_u64() * 2654435761u64) & (size - 1u64)
+        let step = 1u64
+        while table[key] != Q_NONE && source[table[key].to_u64()] != v {
+            key = (key + step) & (size - 1u64)
+            step += 1u64
+        }
+        if table[key] == Q_NONE {
+            table[key] = source.len().to_u32()
+            source.push(v)
+        }
+        indices[i] = table[key]
+    }
+    move source
+}
+
+@inline
+priv fn q_bits(f: f32) -> u32 {
+    let v = if f == 0.0f32 { 0u32 } else { std.f32.to_bits(f) }
+    v ^ (v >> 17u32)
+}
+
+@inline @overflow(wrap)
+priv fn q_hash(p: pe_math.Vec3) -> u32 {
+    (q_bits(p.x) * 73856093u32) ^ (q_bits(p.y) * 19349663u32) ^ (q_bits(p.z) * 83492791u32)
+}
+
+priv fn q_weld(points: [pe_math.Vec3]) -> QTopology {
+    let n = points.len()
+    let size = q_buckets(n)
+    let table = Vec.filled<u32>(size, Q_NONE)
+    let root = Vec.with_capacity<u32>(n)
+    let wedge = Vec.with_capacity<u32>(n)
+    for i in 0u64..n {
+        let p = points[i]
+        let key = q_hash(p).to_u64() & (size - 1u64)
+        let step = 1u64
+        while table[key] != Q_NONE {
+            let q = points[table[key].to_u64()]
+            if p.x == q.x && p.y == q.y && p.z == q.z { break }
+            key = (key + step) & (size - 1u64)
+            step += 1u64
+        }
+        if table[key] == Q_NONE { table[key] = i.to_u32() }
+        let r = table[key].to_u64()
+        root.push(table[key])
+        wedge.push(if r == i { i.to_u32() } else { wedge[r] })
+        wedge[r] = i.to_u32()
+    }
+    QTopology {
+        root: move root, wedge: move wedge,
+        kind: Vec.filled<u8>(n, Q_LOCKED),
+        forward: Vec.filled<u32>(n, Q_NONE),
+        reverse: Vec.filled<u32>(n, Q_NONE),
+    }
+}
+
+/// Self-links denote multiple open edges. One wedge with two open edges
+/// meeting the same position terminates a seam. Two opposite wedge pairs
+/// can move only together along the seam.
+priv fn QTopology.classify(mut t: QTopology, adj: QAdjacency, locks: [u8], options: u32) {
+    let n = t.root.len()
+    for i in 0u64..n {
+        let v = i.to_u32()
+        for j in adj.starts[i].to_u64()..adj.starts[i + 1u64].to_u64() {
+            let q = adj.edges[j].next
+            let k = q.to_u64()
+            if q == v {
+                t.reverse[i] = v
+                t.forward[i] = v
+            } else if !adj.has(q, v) {
+                t.reverse[k] = if t.reverse[k] == Q_NONE { v } else { q }
+                t.forward[i] = if t.forward[i] == Q_NONE { q } else { v }
+            }
+        }
+    }
+    for i in 0u64..n {
+        let v = i.to_u32()
+        if t.root[i] != v { t.kind[i] = t.kind[t.root[i].to_u64()]; continue }
+        let a = t.reverse[i]
+        let b = t.forward[i]
+        let w = t.wedge[i]
+        if w == v {
+            if a == Q_NONE && b == Q_NONE {
+                t.kind[i] = Q_MANIFOLD
+            } else if a != Q_NONE && b != Q_NONE && t.root[a.to_u64()] == t.root[b.to_u64()] && a != v {
+                t.kind[i] = Q_SEAM
+            } else if a != v && b != v {
+                t.kind[i] = Q_BORDER
+            }
+        } else if t.wedge[w.to_u64()] == v {
+            let c = t.reverse[w.to_u64()]
+            let d = t.forward[w.to_u64()]
+            if a != Q_NONE && a != v && b != Q_NONE && b != v
+                && c != Q_NONE && c != w && d != Q_NONE && d != w
+                && t.root[a.to_u64()] == t.root[d.to_u64()] && t.root[b.to_u64()] == t.root[c.to_u64()]
+                && t.root[a.to_u64()] != t.root[b.to_u64()] {
+                t.kind[i] = Q_SEAM
+            }
+        }
+    }
+    if options & MESHOPT_OPT_PERMISSIVE != 0u32 {
+        for i in 0u64..n {
+            if t.kind[i] != Q_SEAM && t.kind[i] != Q_LOCKED { continue }
+            if t.root[i] != i.to_u32() { t.kind[i] = t.kind[t.root[i].to_u64()]; continue }
+            let v = i
+            let protect = false
+            loop {
+                if !locks.is_empty() && locks[v] & CLUSTER_PROTECT != 0u8 { protect = true; break }
+                for j in adj.starts[v].to_u64()..adj.starts[v + 1u64].to_u64() {
+                    if !t.has_edge(adj, adj.edges[j].next, v.to_u32()) { protect = true; break }
+                }
+                v = t.wedge[v].to_u64()
+                if protect || v == i { break }
+            }
+            if !protect { t.kind[i] = Q_COMPLEX }
+        }
+    }
+    if !locks.is_empty() {
+        for i in 0u64..n {
+            if locks[i] & CLUSTER_LOCK != 0u8 { t.kind[t.root[i].to_u64()] = Q_LOCKED }
+        }
+    }
+    for i in 0u64..n {
+        if t.kind[t.root[i].to_u64()] == Q_LOCKED
+            || (options & MESHOPT_OPT_LOCK_BORDER != 0u32 && t.kind[i] == Q_BORDER) {
+            t.kind[i] = Q_LOCKED
+        }
+    }
+}
+
+/// Match the single rounding at the arm64 Rust cook's contraction sites
+/// on all targets, including strict Wasm. The product of two binary32
+/// numbers is exactly representable as a binary64 number. Double rounding
+/// can only matter at a binary32 midpoint. In that case recover the exact
+/// residual with TwoSum and move the intermediate one binary64 step toward
+/// the true sum before converting. Include every subnormal midpoint.
+@inline
+priv fn q_fma(x: f32, y: f32, z: f32) -> f32 {
+    let product = x.to_f64() * y.to_f64()
+    let addend = z.to_f64()
+    let sum = product + addend
+    let bits = std.f64.to_bits(sum)
+    let magnitude = bits & 0x7fff_ffff_ffff_ffffu64
+    if magnitude >= 0x3810_0000_0000_0000u64 && (bits & 0x1fff_ffffu64) != 0x1000_0000u64 {
+        return sum.to_f32()
+    }
+    let part = sum - product
+    let residual = (product - (sum - part)) + (addend - part)
+    if residual == 0.0f64 || sum == 0.0f64 || !std.f64.is_finite(sum) { return sum.to_f32() }
+    let toward = if (residual > 0.0f64) == (sum > 0.0f64) { bits + 1u64 } else { bits - 1u64 }
+    std.f64.from_bits(toward).to_f32()
+}
+
+@inline(always)
+priv fn q_dot(a: pe_math.Vec3, b: pe_math.Vec3) -> f32 {
+    q_fma(a.z, b.z, q_fma(a.x, b.x, a.y * b.y))
+}
+
+@inline(always)
+priv fn q_length(a: pe_math.Vec3) -> f32 { std.f32.sqrt(q_dot(a, a)) }
+
+@inline(always)
+priv fn q_cross(a: pe_math.Vec3, b: pe_math.Vec3) -> pe_math.Vec3 {
+    pe_math.Vec3.new(
+        q_fma(a.y, b.z, -a.z * b.y),
+        q_fma(a.z, b.x, -a.x * b.z),
+        q_fma(a.x, b.y, -a.y * b.x),
+    )
+}
+
+@inline(always)
+priv fn q_madd(a: pe_math.Vec3, scale: f32, b: pe_math.Vec3) -> pe_math.Vec3 {
+    pe_math.Vec3.new(q_fma(a.x, scale, b.x), q_fma(a.y, scale, b.y), q_fma(a.z, scale, b.z))
+}
+
+/// Upper triangle of a symmetric 4x4 form, grouped by diagonal,
+/// mixed terms xy/xz/yz, linear terms and constant.
+@derive(Copy)
+priv struct QForm {
+    diagonal: pe_math.Vec3
+    mixed: pe_math.Vec3
+    linear: pe_math.Vec3
+    constant: f32
+    weight: f32
+}
+
+@derive(Copy)
+priv struct QGradient {
+    dir: pe_math.Vec3
+    offset: f32
+}
+
+@inline
+priv fn QForm.zero() -> QForm {
+    let v = pe_math.Vec3.zero()
+    QForm { diagonal: v, mixed: v, linear: v, constant: 0.0f32, weight: 0.0f32 }
+}
+
+@inline
+priv fn QForm.add(mut q: QForm, r: QForm) {
+    q.diagonal = q.diagonal.add(r.diagonal)
+    q.mixed = q.mixed.add(r.mixed)
+    q.linear = q.linear.add(r.linear)
+    q.constant += r.constant
+    q.weight += r.weight
+}
+
+@inline
+priv fn QGradient.add(mut g: QGradient, r: QGradient) {
+    g.dir = g.dir.add(r.dir)
+    g.offset += r.offset
+}
+
+@inline
+priv fn QForm.eval(q: QForm, v: pe_math.Vec3) -> f32 {
+    let x = q_fma(q.diagonal.x, v.x, q_fma(q.mixed.x, v.y, q.linear.x) * 2.0f32)
+    let y = q_fma(q.diagonal.y, v.y, q_fma(q.mixed.z, v.z, q.linear.y) * 2.0f32)
+    let z = q_fma(q.diagonal.z, v.z, q_fma(q.mixed.y, v.x, q.linear.z) * 2.0f32)
+    q_fma(z, v.z, q_fma(y, v.y, q_fma(x, v.x, q.constant)))
+}
+
+@inline
+priv fn QForm.distance(q: QForm, v: pe_math.Vec3) -> f32 {
+    let scale = if q.weight == 0.0f32 { 0.0f32 } else { 1.0f32 / q.weight }
+    std.f32.abs(q.eval(v)) * scale
+}
+
+@inline
+priv fn QForm.plane(normal: pe_math.Vec3, d: f32, w: f32) -> QForm {
+    let v = normal.scale(w)
+    let dw = d * w
+    QForm {
+        diagonal: normal.mul(v),
+        mixed: pe_math.Vec3.new(normal.x * v.y, normal.x * v.z, normal.y * v.z),
+        linear: normal.scale(dw),
+        constant: d * dw,
+        weight: w,
+    }
+}
+
+@inline
+priv fn QForm.triangle(a: pe_math.Vec3, b: pe_math.Vec3, c: pe_math.Vec3, w: f32) -> QForm {
+    let normal = q_cross(b.sub(a), c.sub(a))
+    let area = q_length(normal)
+    if area > 0.0f32 { normal = normal.div(pe_math.Vec3.splat(area)) }
+    QForm.plane(normal, -q_dot(normal, a), std.f32.sqrt(area) * w)
+}
+
+@inline
+priv fn QForm.edge(a: pe_math.Vec3, b: pe_math.Vec3, c: pe_math.Vec3, w: f32) -> QForm {
+    let u = b.sub(a)
+    let v = c.sub(a)
+    let sq = q_dot(u, u)
+    let normal = q_madd(v, sq, u.scale(-q_dot(v, u)))
+    let size = q_length(normal)
+    if size > 0.0f32 { normal = normal.div(pe_math.Vec3.splat(size)) }
+    let q = QForm.plane(normal, -q_dot(normal, a), std.f32.sqrt(sq) * w)
+    let face = QForm.triangle(a, b, c, w)
+    face.weight = 0.0f32
+    q.add(face)
+    q
+}
+
+priv struct QMetric {
+    points: Vec<pe_math.Vec3>
+    geometry: Vec<QForm>
+    channels: u64
+    samples: Vec<f32>
+    attributes: Vec<QForm>
+    gradients: Vec<QGradient>
+}
+
+@inline
+priv fn q_rim(kind: u8) -> bool { kind == Q_BORDER || kind == Q_SEAM }
+
+priv fn QMetric.new(
+    move points: Vec<pe_math.Vec3>, move samples: Vec<f32>, channels: u64,
+    ids: [u32], t: QTopology, regularize: bool,
+) -> QMetric {
+    let n = points.len()
+    let geo = Vec.filled<QForm>(n, QForm.zero())
+    for i in 0u64..ids.len() / 3u64 {
+        let j = i * 3u64
+        let a = ids[j].to_u64()
+        let b = ids[j + 1u64].to_u64()
+        let c = ids[j + 2u64].to_u64()
+        let q = QForm.triangle(points[a], points[b], points[c], 1.0f32)
+        geo[t.root[a].to_u64()].add(q)
+        geo[t.root[b].to_u64()].add(q)
+        geo[t.root[c].to_u64()].add(q)
+    }
+    let factor = if regularize { 0.1f32 } else { 1e-7f32 }
+    for i in 0u64..n {
+        if t.root[i].to_u64() != i { continue }
+        let v = points[i]
+        let w = geo[i].weight * factor
+        geo[i].add(QForm {
+            diagonal: pe_math.Vec3.splat(w),
+            mixed: pe_math.Vec3.zero(),
+            linear: v.scale(-w),
+            constant: q_dot(v, v) * w,
+            weight: w,
+        })
+    }
+    for i in 0u64..ids.len() / 3u64 {
+        let j = i * 3u64
+        for k in 0u64..3u64 {
+            let a = ids[j + k].to_u64()
+            let b = ids[j + (k + 1u64) % 3u64].to_u64()
+            let ka = t.kind[a]
+            let kb = t.kind[b]
+            if !q_rim(ka) && !q_rim(kb) { continue }
+            if q_rim(ka) && t.forward[a] != b.to_u32() { continue }
+            if q_rim(kb) && t.reverse[b] != a.to_u32() { continue }
+            let c = ids[j + (k + 2u64) % 3u64].to_u64()
+            let w = if ka == Q_BORDER || kb == Q_BORDER { 10.0f32 } else { 0.5f32 }
+            let q = QForm.edge(points[a], points[b], points[c], w)
+            geo[t.root[a].to_u64()].add(q)
+            geo[t.root[b].to_u64()].add(q)
+        }
+    }
+    let m = QMetric {
+        points: move points,
+        geometry: move geo,
+        channels,
+        samples: move samples,
+        attributes: Vec.filled<QForm>(if channels == 0u64 { 0u64 } else { n }, QForm.zero()),
+        gradients: Vec.filled<QGradient>(n * channels, QGradient { dir: pe_math.Vec3.zero(), offset: 0.0f32 }),
+    }
+    if channels > 0u64 {
+        for i in 0u64..ids.len() / 3u64 {
+            let j = i * 3u64
+            m.add_attributes(ids[j].to_u64(), ids[j + 1u64].to_u64(), ids[j + 2u64].to_u64())
+        }
+    }
+    move m
+}
+
+/// Fit each weighted channel over a triangle. The geometric terms are
+/// shared across channels, but keep separate gradients for UVs, normals
+/// and skin weights at each wedge.
+priv fn QMetric.add_attributes(mut m: QMetric, a: u64, b: u64, c: u64) {
+    let p = m.points[a]
+    let u = m.points[b].sub(p)
+    let v = m.points[c].sub(p)
+    let w = q_length(q_cross(u, v)) * 0.5f32
+    let uu = q_dot(u, u)
+    let uv = q_dot(u, v)
+    let vv = q_dot(v, v)
+    let d = q_fma(uu, vv, -uv * uv)
+    let scale = if d == 0.0f32 { 0.0f32 } else { 1.0f32 / d }
+    let gu = q_madd(u, vv, v.scale(-uv)).scale(scale)
+    let gv = q_madd(v, uu, u.scale(-uv)).scale(scale)
+    let q = QForm.zero()
+    q.weight = w
+    for k in 0u64..m.channels {
+        let ia = a * m.channels + k
+        let ib = b * m.channels + k
+        let ic = c * m.channels + k
+        let x = m.samples[ia]
+        let g = q_madd(gu, m.samples[ib] - x, gv.scale(m.samples[ic] - x))
+        let h = q_fma(-p.z, g.z, q_fma(-p.y, g.y, q_fma(-p.x, g.x, x)))
+        let terms = pe_math.Vec3.new(g.y * g.x, g.z * g.x, g.z * g.y)
+        // The reference cook reduces full four-channel groups in input
+        // order with rounded products. Its scalar tail contracts the add.
+        if k < m.channels / 4u64 * 4u64 {
+            q.diagonal = q.diagonal.add(g.mul(g).scale(w))
+            q.mixed = q.mixed.add(terms.scale(w))
+            q.linear = q.linear.add(g.scale(h).scale(w))
+            q.constant += w * (h * h)
+        } else {
+            q.diagonal = q_madd(g.mul(g), w, q.diagonal)
+            q.mixed = q_madd(terms, w, q.mixed)
+            q.linear = q_madd(g.scale(h), w, q.linear)
+            q.constant = q_fma(w, h * h, q.constant)
+        }
+        let gradient = QGradient { dir: g.scale(w), offset: w * h }
+        m.gradients[ia].add(gradient)
+        m.gradients[ib].add(gradient)
+        m.gradients[ic].add(gradient)
+    }
+    m.attributes[a].add(q)
+    m.attributes[b].add(q)
+    m.attributes[c].add(q)
+}
+
+priv fn QMetric.attr_error(m: QMetric, a: u64, b: u64) -> f32 {
+    let q = m.attributes[a]
+    let p = m.points[b]
+    let r = q.eval(p)
+    for k in 0u64..m.channels {
+        let gradient = m.gradients[a * m.channels + k]
+        let x = m.samples[b * m.channels + k]
+        let y = q_dot(p, gradient.dir) + gradient.offset
+        let factor = q_fma(x, q.weight, -2.0f32 * y)
+        if k < m.channels / 4u64 * 4u64 { r += x * factor } else { r = q_fma(x, factor, r) }
+    }
+    std.f32.abs(r)
+}
+
+@derive(Copy)
+priv struct QCollapse { src: u32, dst: u32, cost: f32 }
+
+@inline
+priv fn q_can_collapse(a: u8, b: u8) -> bool {
+    a != Q_LOCKED && (a == Q_MANIFOLD || a == b || b == Q_LOCKED)
+}
+
+@inline
+priv fn q_has_opposite(a: u8, b: u8) -> bool {
+    a == Q_MANIFOLD || b == Q_MANIFOLD || (a == Q_SEAM && b != Q_COMPLEX) || (b == Q_SEAM && a != Q_COMPLEX)
+}
+
+@inline
+priv fn QTopology.seam_end(t: QTopology, a: u64, b: u64) -> u32 {
+    let other = t.wedge[a].to_u64()
+    let end = if t.forward[a].to_u64() == b { t.reverse[other] } else { t.forward[other] }
+    if end == Q_NONE { t.wedge[b] } else { end }
+}
+
+/// Preserve the original triangle and edge ordering on ties. Reverse a
+/// bidirectional candidate only for a strictly lower combined error.
+priv fn QMetric.rank(m: QMetric, t: QTopology, a: u64, b: u64, both: bool) -> QCollapse {
+    let f = m.geometry[t.root[a].to_u64()].distance(m.points[b])
+    let r = if both { m.geometry[t.root[b].to_u64()].distance(m.points[a]) } else { std.f32.MAX }
+    if m.channels > 0u64 {
+        f += m.attr_error(a, b)
+        if both { r += m.attr_error(b, a) }
+        if t.kind[a] == Q_SEAM {
+            let s = t.wedge[a].to_u64()
+            let e = t.seam_end(a, b).to_u64()
+            f += m.attr_error(s, e)
+            if both { r += m.attr_error(e, s) }
+        } else {
+            if t.kind[a] == Q_COMPLEX {
+                let v = t.wedge[a].to_u64()
+                while v != a { f += m.attr_error(v, b); v = t.wedge[v].to_u64() }
+            }
+            if both && t.kind[b] == Q_COMPLEX {
+                let v = t.wedge[b].to_u64()
+                while v != b { r += m.attr_error(v, a); v = t.wedge[v].to_u64() }
+            }
+        }
+    }
+    if both && r < f {
+        QCollapse { src: b.to_u32(), dst: a.to_u32(), cost: r }
+    } else {
+        QCollapse { src: a.to_u32(), dst: b.to_u32(), cost: if r < f { r } else { f } }
+    }
+}
+
+priv fn q_bound(adj: QAdjacency, t: QTopology, count: u64) -> u64 {
+    let paired = 0u64
+    for i in 0u64..t.kind.len() {
+        if t.kind[i] == Q_MANIFOLD || t.kind[i] == Q_SEAM {
+            paired += (adj.starts[i + 1u64] - adj.starts[i]).to_u64()
+        }
+    }
+    count - paired / 2u64 + 3u64
+}
+
+priv fn q_pick(mut candidates: Vec<QCollapse>, cap: u64, ids: [u32], t: QTopology, m: QMetric) {
+    candidates.clear()
+    for i in 0u64..ids.len() / 3u64 {
+        // The capacity estimate can be conservative for non-manifold
+        // inputs. Process the remaining faces in a later pass.
+        if candidates.len() + 3u64 > cap { break }
+        let base = i * 3u64
+        for j in 0u64..3u64 {
+            let a = ids[base + j].to_u64()
+            let b = ids[base + (j + 1u64) % 3u64].to_u64()
+            if t.root[a] == t.root[b] { continue }
+            let ka = t.kind[a]
+            let kb = t.kind[b]
+            let ab = q_can_collapse(ka, kb)
+            let ba = q_can_collapse(kb, ka)
+            if !ab && !ba { continue }
+            if q_has_opposite(ka, kb) && t.root[b] > t.root[a] { continue }
+            if q_rim(ka) && kb != Q_MANIFOLD && t.forward[a].to_u64() != b { continue }
+            if q_rim(kb) && ka != Q_MANIFOLD && t.reverse[b].to_u64() != a { continue }
+            candidates.push(if ab { m.rank(t, a, b, ba) } else { m.rank(t, b, a, false) })
+        }
+    }
+}
+
+@inline
+priv fn q_bin(cost: f32) -> u64 {
+    min_u64(((std.f32.to_bits(cost) >> 19u32) & 4095u32).to_u64(), 2559u64)
+}
+
+/// Stable counting sort using the exponent and high four mantissa bits.
+/// A comparison sort changes topology for equal and closely ranked costs.
+priv fn q_order(mut order: Vec<u32>, candidates: [QCollapse]) {
+    let bins = [0u32; 2560]
+    for c in candidates { bins[q_bin(c.cost)] += 1u32 }
+    let at = 0u32
+    for i in 0u64..2560u64 {
+        let count = bins[i]
+        bins[i] = at
+        at += count
+    }
+    for i in 0u64..candidates.len() {
+        let bin = q_bin(candidates[i].cost)
+        order[bins[bin].to_u64()] = i.to_u32()
+        bins[bin] += 1u32
+    }
+}
+
+priv fn QAdjacency.flips(adj: QAdjacency, points: [pe_math.Vec3], changes: [u32], src: u64, dst: u64) -> bool {
+    for i in adj.starts[src].to_u64()..adj.starts[src + 1u64].to_u64() {
+        let a = changes[adj.edges[i].next.to_u64()].to_u64()
+        let b = changes[adj.edges[i].prev.to_u64()].to_u64()
+        if a == b || a == dst || b == dst { continue }
+        let origin = points[a]
+        let axis = points[b].sub(origin)
+        let before = q_cross(axis, points[src].sub(origin))
+        let after = q_cross(axis, points[dst].sub(origin))
+        if q_dot(before, after) <= 0.25f32 * std.f32.sqrt(q_dot(before, before) * q_dot(after, after)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn q_commit(
+    mut changes: Vec<u32>, mut locked: Vec<bool>, mut worst: f32,
+    candidates: [QCollapse], order: [u32], t: QTopology,
+    points: [pe_math.Vec3], adj: QAdjacency, goal: u64, limit: f32,
+) -> bool {
+    for i in 0u64..changes.len() { changes[i] = i.to_u32(); locked[i] = false }
+    let edges = goal / 2u64
+    let removed = 0u64
+    for i in 0u64..candidates.len() {
+        let c = candidates[order[i].to_u64()]
+        if c.cost > limit || removed >= goal { break }
+        if edges < candidates.len() && c.cost > 1.5f32 * candidates[order[edges].to_u64()].cost
+            && c.cost > worst && removed > goal / 6u64 { break }
+        let a = c.src.to_u64()
+        let b = c.dst.to_u64()
+        let u = t.root[a].to_u64()
+        let v = t.root[b].to_u64()
+        if locked[u] || locked[v] { continue }
+        if adj.flips(points, changes.view_of(), u, v) { edges += 1u64; continue }
+        changes[a] = c.dst
+        if t.kind[a] == Q_COMPLEX {
+            let w = t.wedge[a].to_u64()
+            while w != a { changes[w] = c.dst; w = t.wedge[w].to_u64() }
+        } else if t.kind[a] == Q_SEAM {
+            changes[t.wedge[a].to_u64()] = t.seam_end(a, b)
+        }
+        locked[u] = true
+        locked[v] = true
+        removed += if t.kind[a] == Q_BORDER { 1u64 } else { 2u64 }
+        if worst < c.cost { worst = c.cost }
+    }
+    removed != 0u64
+}
+
+priv fn QMetric.merge(mut m: QMetric, t: QTopology, changes: [u32], mut geometric_error: f32) {
+    for i in 0u64..changes.len() {
+        let j = changes[i].to_u64()
+        if i == j { continue }
+        let root = t.root[j].to_u64()
+        if t.root[i].to_u64() == i {
+            let old = m.geometry[i]
+            m.geometry[root].add(old)
+            if m.channels > 0u64 {
+                let d = old.distance(m.points[root])
+                if geometric_error < d { geometric_error = d }
+            }
+        }
+        if m.channels > 0u64 {
+            let form = m.attributes[i]
+            m.attributes[j].add(form)
+            for k in 0u64..m.channels {
+                let g = m.gradients[i * m.channels + k]
+                m.gradients[j * m.channels + k].add(g)
+            }
+        }
+    }
+}
+
+priv fn q_update_rim(mut links: Vec<u32>, changes: [u32]) {
+    for i in 0u64..links.len() {
+        let old = links[i]
+        if old == Q_NONE { continue }
+        let v = changes[old.to_u64()]
+        if v.to_u64() == i {
+            let next = links[old.to_u64()]
+            links[i] = if next == Q_NONE { Q_NONE } else { changes[next.to_u64()] }
+        } else {
+            links[i] = v
+        }
+    }
+}
+
+priv fn q_remove_faces(mut ids: Vec<u32>, changes: [u32], roots: [u32]) {
+    let at = 0u64
+    for i in 0u64..ids.len() / 3u64 {
+        let j = i * 3u64
+        let a = changes[ids[j].to_u64()]
+        let b = changes[ids[j + 1u64].to_u64()]
+        let c = changes[ids[j + 2u64].to_u64()]
+        let ra = roots[a.to_u64()]
+        let rb = roots[b.to_u64()]
+        let rc = roots[c.to_u64()]
+        if ra == rb || rb == rc || ra == rc { continue }
+        ids[at] = a
+        ids[at + 1u64] = b
+        ids[at + 2u64] = c
+        at += 3u64
+    }
+    ids.truncate(at)
+}
+
+priv fn q_find(mut parents: Vec<u32>, start: u32) -> u32 {
+    let v = start
+    while parents[v.to_u64()] != v {
+        let p = parents[v.to_u64()]
+        parents[v.to_u64()] = parents[p.to_u64()]
+        v = p
+    }
+    v
+}
+
+/// Pruning uses the squared radius around each component centroid measured
+/// before any collapses. Count all wedges when computing the centroid.
+priv struct QComponents {
+    groups: Vec<u32>
+    radius: Vec<f32>
+    next: f32
+}
+
+priv fn q_components(points: [pe_math.Vec3], ids: [u32], roots: [u32], prune: bool) -> QComponents {
+    if !prune { return QComponents { groups: Vec.new<u32>(), radius: Vec.new<f32>(), next: std.f32.MAX } }
+    let n = points.len()
+    let groups = Vec.with_capacity<u32>(n)
+    for i in 0u64..n { groups.push(i.to_u32()) }
+    for i in 0u64..ids.len() / 3u64 {
+        let base = i * 3u64
+        for j in 0u64..3u64 {
+            let a = q_find(mut groups, roots[ids[base + j].to_u64()])
+            let b = q_find(mut groups, roots[ids[base + (j + 1u64) % 3u64].to_u64()])
+            if a < b { groups[b.to_u64()] = a } else if a > b { groups[a.to_u64()] = b }
+        }
+    }
+    for i in 0u64..n {
+        if roots[i].to_u64() == i {
+            let leader = q_find(mut groups, i.to_u32())
+            groups[i] = leader
+        }
+    }
+    let count = 0u64
+    for i in 0u64..n {
+        let leader = if roots[i].to_u64() == i { groups[i] } else { roots[i] }
+        if leader.to_u64() == i {
+            groups[i] = count.to_u32()
+            count += 1u64
+        } else {
+            groups[i] = groups[leader.to_u64()]
+        }
+    }
+    let centers = Vec.filled<pe_math.Vec3>(count, pe_math.Vec3.zero())
+    let radius = Vec.filled<f32>(count, 0.0f32)
+    for i in 0u64..n {
+        let at = groups[i].to_u64()
+        centers[at] = centers[at].add(points[i])
+        radius[at] += 1.0f32
+    }
+    for i in 0u64..count {
+        centers[i] = centers[i].scale(1.0f32 / radius[i])
+        radius[i] = 0.0f32
+    }
+    for i in 0u64..n {
+        let at = groups[i].to_u64()
+        let delta = points[i].sub(centers[at])
+        let rsq = q_dot(delta, delta)
+        if rsq > radius[at] { radius[at] = rsq }
+    }
+    let next = std.f32.MAX
+    for r in radius { if r < next { next = r } }
+    QComponents { groups: move groups, radius: move radius, next }
+}
+
+priv fn QComponents.remove(mut c: QComponents, mut ids: Vec<u32>, limit: f32) {
+    c.next = std.f32.MAX
+    let at = 0u64
+    for i in 0u64..ids.len() / 3u64 {
+        let j = i * 3u64
+        let r = c.radius[c.groups[ids[j].to_u64()].to_u64()]
+        if r > limit {
+            if c.next > r { c.next = r }
+            ids[at] = ids[j]
+            ids[at + 1u64] = ids[j + 1u64]
+            ids[at + 2u64] = ids[j + 2u64]
+            at += 3u64
+        }
+    }
+    ids.truncate(at)
+}
+
+priv fn q_invalid() -> (Vec<u32>, MeshoptSimplifyResult) {
+    (Vec.new<u32>(), MeshoptSimplifyResult { out_index_count: 0u32, result_error: 0.0f32, status: -1i32 })
+}
+
+priv fn q_result(move ids: Vec<u32>, result_error: f32) -> (Vec<u32>, MeshoptSimplifyResult) {
+    let out_index_count = ids.len().to_u32()
+    (move ids, MeshoptSimplifyResult { out_index_count, result_error, status: 0i32 })
+}
+
+fn mesh_simplify(
+    idx: [u32], pos: [f32], attr: [f32], weights: [f32], locks: [u8], spec: MeshoptSimplifySpec,
+) -> (Vec<u32>, MeshoptSimplifyResult) {
+    let n = spec.vertex_count.to_u64()
+    let stride = spec.vertex_stride.to_u64() / 4u64
+    let width = spec.attribute_count.to_u64()
+    let target = spec.target_index_count.to_u64()
+    let flags = spec.options
+    if idx.len() % 3u64 != 0u64 || idx.len() > 0xffff_ffffu64 || flags > 63u32
+        || spec.vertex_stride % 4u32 != 0u32 || stride < 3u64 || stride > 64u64
+        || (n > 0u64 && pos.len() < (n - 1u64) * stride + 3u64)
+        || width > 32u64 || attr.len() < n * width || weights.len() < width
+        || (!locks.is_empty() && locks.len() < n) || !(spec.target_error >= 0.0f32) {
+        return q_invalid()
+    }
+    let active = [0u64; 32]
+    let channels = 0u64
+    for i in 0u64..width {
+        if !std.f32.is_finite(weights[i]) || weights[i] < 0.0f32 { return q_invalid() }
+        if weights[i] != 0.0f32 { active[channels] = i; channels += 1u64 }
+    }
+    let ids = Vec.with_capacity<u32>(idx.len())
+    for v in idx {
+        if v.to_u64() >= n { return q_invalid() }
+        ids.push(v)
+    }
+    if ids.len() <= target { return q_result(move ids, 0.0f32) }
+
+    let source = if flags & MESHOPT_OPT_SPARSE != 0u32 { q_sparse(mut ids, n) } else { Vec.new<u32>() }
+    if !source.is_empty() { n = source.len() }
+    let points = Vec.with_capacity<pe_math.Vec3>(n)
+    let samples = Vec.with_capacity<f32>(n * channels)
+    let pin = Vec.with_capacity<u8>(if locks.is_empty() { 0u64 } else { n })
+    let low = pe_math.Vec3.splat(std.f32.MAX)
+    let high = pe_math.Vec3.splat(-std.f32.MAX)
+    for i in 0u64..n {
+        let v = q_lookup(source.view_of(), i.to_u32()).to_u64()
+        let j = v * stride
+        let p = pe_math.Vec3.new(pos[j], pos[j + 1u64], pos[j + 2u64])
+        if !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y) || !std.f32.is_finite(p.z) { return q_invalid() }
+        points.push(p)
+        low = low.min(p)
+        high = high.max(p)
+        if !locks.is_empty() { pin.push(locks[v]) }
+        for k in 0u64..channels {
+            let slot = active[k]
+            let value = attr[v * width + slot] * weights[slot]
+            if !std.f32.is_finite(value) { return q_invalid() }
+            samples.push(value)
+        }
+    }
+
+    let adj = QAdjacency.new(n, ids.len())
+    adj.rebuild(ids.view_of(), [])
+    let top = q_weld(points.view_of())
+    top.classify(adj, pin.view_of(), flags)
+    let extent = high.sub(low).max_element()
+    let scale = if extent == 0.0f32 { 0.0f32 } else { 1.0f32 / extent }
+    for i in 0u64..n { points[i] = points[i].sub(low).scale(scale) }
+    let metric = QMetric.new(move points, move samples, channels, ids.view_of(), top, flags & MESHOPT_OPT_REGULARIZE != 0u32)
+    let prune = flags & MESHOPT_OPT_PRUNE != 0u32
+    let components = q_components(metric.points.view_of(), ids.view_of(), top.root.view_of(), prune)
+    let capacity = q_bound(adj, top, ids.len())
+    let candidates = Vec.with_capacity<QCollapse>(capacity)
+    let order = Vec.filled<u32>(capacity, 0u32)
+    let changes = Vec.filled<u32>(n, 0u32)
+    let locked = Vec.filled<bool>(n, false)
+    let error_scale = if flags & MESHOPT_OPT_ERROR_ABSOLUTE != 0u32 { extent } else { 1.0f32 }
+    let squared = spec.target_error * spec.target_error
+    let limit = if error_scale == 0.0f32 { std.f32.MAX } else { squared / (error_scale * error_scale) }
+    let worst = 0.0f32
+    let geometric_error = 0.0f32
+    while ids.len() > target {
+        adj.rebuild(ids.view_of(), top.root.view_of())
+        q_pick(mut candidates, capacity, ids.view_of(), top, metric)
+        if candidates.is_empty() { break }
+        q_order(mut order, candidates.view_of())
+        let goal = (ids.len() - target) / 3u64
+        if !q_commit(mut changes, mut locked, mut worst, candidates.view_of(), order.view_of(), top,
+            metric.points.view_of(), adj, goal, limit) { break }
+        metric.merge(top, changes.view_of(), mut geometric_error)
+        if channels == 0u64 { geometric_error = worst }
+        q_update_rim(mut top.forward, changes.view_of())
+        q_update_rim(mut top.reverse, changes.view_of())
+        q_remove_faces(mut ids, changes.view_of(), top.root.view_of())
+        if prune && ids.len() > target && components.next <= geometric_error {
+            components.remove(mut ids, geometric_error)
+        }
+    }
+
+    // An entire connected component can disappear during an edge pass,
+    // so the cached minimum radius may require one refresh.
+    let stale = true
+    while prune && ids.len() > target && components.next <= limit {
+        let cutoff = pe_math.f32_min(components.next * 1.5f32, limit)
+        let largest = 0.0f32
+        for r in components.radius { if r <= cutoff && r > largest { largest = r } }
+        let prior = ids.len()
+        components.remove(mut ids, cutoff)
+        if prior == ids.len() && !stale { break }
+        stale = false
+        if largest > worst { worst = largest }
+    }
+    if !source.is_empty() {
+        for i in 0u64..ids.len() { ids[i] = source[ids[i].to_u64()] }
+    }
+    q_result(move ids, std.f32.sqrt(worst) * error_scale)
+}
+
+test "mesh optimizer rounds products once even when binary64 rounds onto a midpoint" {
+    let a = std.f32.from_bits(0x3f800001u32)
+    let tiny = std.f32.from_bits(0x0d800000u32)
+    // (1 + 2^-23) * 1.5 lies exactly between adjacent binary32 values.
+    assert std.f32.to_bits(q_fma(a, 1.5f32, tiny)) == 0x3fc00002u32
+    assert std.f32.to_bits(q_fma(a, 1.5f32, -tiny)) == 0x3fc00001u32
+    assert std.f32.to_bits(q_fma(-a, 1.5f32, tiny)) == 0xbfc00001u32
+    assert std.f32.to_bits(q_fma(-a, 1.5f32, -tiny)) == 0xbfc00002u32
+    let least = std.f32.from_bits(1u32)
+    assert std.f32.to_bits(q_fma(0.5f32, least, 0.0f32)) == 0u32
+    assert std.f32.to_bits(q_fma(1.5f32, least, 0.0f32)) == 2u32
+}

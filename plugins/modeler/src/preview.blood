@@ -1,0 +1,142 @@
+/// RGBA storage, tiles and host handoff for the modeler.
+namespace pe_modeler
+
+pub struct Picture {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+pub fn Picture.blank(width: u32, height: u32, bg: [u8; 4]) -> Picture {
+    let w = std.num.max(width, 1u32)
+    let h = std.num.max(height, 1u32)
+    let n = w.to_u64() * h.to_u64()
+    let rgba = Vec.with_capacity<u8>(n * 4u64)
+    for _ in 0u64..n {
+        rgba.push(bg[0u64]); rgba.push(bg[1u64]); rgba.push(bg[2u64]); rgba.push(bg[3u64])
+    }
+    Picture { width: w, height: h, rgba: move rgba }
+}
+
+pub fn Picture.set_px(mut p: Picture, x: i64, y: i64, c: [u8; 4]) {
+    if x < 0i64 || y < 0i64 || x >= p.width.to_i64() || y >= p.height.to_i64() { return }
+    let off = (y.to_u64() * p.width.to_u64() + x.to_u64()) * 4u64
+    p.rgba[off] = c[0u64]
+    p.rgba[off + 1u64] = c[1u64]
+    p.rgba[off + 2u64] = c[2u64]
+    p.rgba[off + 3u64] = c[3u64]
+}
+
+pub fn Picture.place(mut dst: Picture, ox: u32, oy: u32, src: Picture) {
+    for y in 0u32..src.height {
+        let dy = oy + y
+        if dy >= dst.height { break }
+        for x in 0u32..src.width {
+            let dx = ox + x
+            if dx >= dst.width { break }
+            let so = (y.to_u64() * src.width.to_u64() + x.to_u64()) * 4u64
+            let doff = (dy.to_u64() * dst.width.to_u64() + dx.to_u64()) * 4u64
+            dst.rgba[doff] = src.rgba[so]
+            dst.rgba[doff + 1u64] = src.rgba[so + 1u64]
+            dst.rgba[doff + 2u64] = src.rgba[so + 2u64]
+            dst.rgba[doff + 3u64] = src.rgba[so + 3u64]
+        }
+    }
+}
+
+pub fn Picture.png(p: Picture) -> Vec<u8> {
+    kernel.png.write(p.width.to_u64(), p.height.to_u64(), 4u64, 8u64, p.rgba.view_of())
+}
+
+/// Arrange equal-sized tiles into a clean studio sheet with a dark 2-pixel gutter.
+pub fn picture_grid(tiles: [Picture], cols_in: u64) -> Picture {
+    if tiles.is_empty() { return Picture.blank(64u32, 64u32, [28u8, 30u8, 34u8, 255u8]) }
+    let cols = std.num.max(cols_in, 1u64)
+    let gap = 2u32
+    let tw = tiles[0u64].width
+    let th = tiles[0u64].height
+    let rows = (tiles.len() + cols - 1u64) / cols
+    let w = cols.to_u32() * (tw + gap) - gap
+    let h = std.num.max(rows.to_u32(), 1u32) * (th + gap) - gap
+    let out = Picture.blank(w, h, [24u8, 27u8, 32u8, 255u8])
+    for i in 0u64..tiles.len() {
+        let cx = (i % cols).to_u32()
+        let cy = (i / cols).to_u32()
+        out.place(cx * (tw + gap), cy * (th + gap), tiles[i])
+    }
+    out
+}
+
+pub fn grid_columns(count: u64) -> u64 {
+    if count <= 3u64 { return std.num.max(count, 1u64) }
+    if count == 4u64 { return 2u64 }
+    let c = 1u64
+    while c * c < count { c += 1u64 }
+    c
+}
+
+/// Draw a 2D line segment (Bresenham) onto a `Picture`.
+pub fn draw_line(mut p: Picture, x0: i64, y0: i64, x1: i64, y1: i64, c: [u8; 4]) {
+    let dx = std.i64.abs(x1 - x0)
+    let dy = -std.i64.abs(y1 - y0)
+    let sx = if x0 < x1 { 1i64 } else { -1i64 }
+    let sy = if y0 < y1 { 1i64 } else { -1i64 }
+    let err = dx + dy
+    let (cx, cy) = (x0, y0)
+    for _ in 0u64..4096u64 {
+        p.set_px(cx, cy, c)
+        if cx == x1 && cy == y1 { break }
+        let e2 = err * 2i64
+        if e2 >= dy { err += dy; cx += sx }
+        if e2 <= dx { err += dx; cy += sy }
+    }
+}
+
+/// Draw a circle outline onto `p` (for findings & camera markers).
+pub fn draw_circle(mut p: Picture, cx: i64, cy: i64, r: i64, c: [u8; 4]) {
+    let steps = 24i64
+    let prev_x = cx + r
+    let prev_y = cy
+    for s in 1i64..=steps {
+        let a = kernel.TAU * s.to_f64() / steps.to_f64()
+        let nx = cx + kernel.round(kernel.cos(a) * r.to_f64()).to_i64()
+        let ny = cy + kernel.round(kernel.sin(a) * r.to_f64()).to_i64()
+        draw_line(mut p, prev_x, prev_y, nx, ny, c)
+        prev_x = nx; prev_y = ny
+    }
+}
+
+/// Render a multi-view studio contact sheet PNG for `model`.
+pub fn render_model_sheet(
+    model: kernel.Model,
+    shots: [PreviewShot],
+    tile_w: u32,
+    tile_h: u32,
+    marks: [kernel.check.Finding],
+) -> Picture {
+    let tiles = Vec.with_capacity<Picture>(shots.len())
+    for s in shots {
+        tiles.push(render_model_tile(model, s, tile_w, tile_h, marks))
+    }
+    picture_grid(tiles.view_of(), grid_columns(tiles.len()))
+}
+
+/// Keep a rendered PNG via `ctx.keep("png", ...)` and return preview path + thumbnail metadata JSON.
+pub fn keep_preview_picture(
+    mut ctx: pe_plugin.AuthorCtx,
+    pic: Picture,
+    label: str,
+) -> (str, str, str) {
+    let png_bytes = pic.png()
+    let byte_len = png_bytes.len()
+    let digest = ctx.keep("png", move png_bytes)
+    let path = "assets/data/${digest}.png"
+    let thumb = Fields.new()
+    thumb.put("digest", digest)
+    thumb.put("path", path)
+    thumb.put("width", pic.width)
+    thumb.put("height", pic.height)
+    thumb.put("bytes", byte_len)
+    if !label.is_empty() { thumb.put("label", label) }
+    (move digest, move path, thumb.text())
+}

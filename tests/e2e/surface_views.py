@@ -120,7 +120,7 @@ def close(got, wanted, by=.01):
 
 
 class Studio:
-    def __init__(self, engine, out):
+    def __init__(self, engine, out, exchange=False):
         self.out, self.count = out, 0
         self.client = c = Client(engine, out / "state")
         folder = out / "project"
@@ -130,7 +130,18 @@ class Studio:
         (folder / "assets").mkdir(exist_ok=True)
         mesh(folder / "assets/panels.glb")
         made = c("asset.import", id="panels", path="assets/panels.glb", author="Test", license="Made by this test", distribute=False,
-                 settings=dict(visual=True, triangles=6000), base=opened["revision"], requestKey="import")
+                 settings=dict(visual=not exchange, triangles=6000), base=opened["revision"], requestKey="import")
+        if exchange:
+            record = made["details"]["asset"]
+            assert record["format"] == "glb"
+            original = folder / ".engine/blobs" / record["digest"]
+            assert original.read_bytes() == (folder / "assets/panels.glb").read_bytes()
+            # A copied project need only retain its original blobs. Force
+            # both previews to start without the importer's model cache.
+            cache = folder / ".engine/models"
+            if cache.is_dir():
+                cache.rename(out / "authored-cache")
+            (folder / "assets/panels.glb").unlink()
         put = dict(op="create", id="panels", at=AT, components=dict(Visual=dict(kind="model", asset="panels")))
         self.revision = c("scene.patch", base=made["revision"], ops=[put], requestKey="put")["revision"]
 
@@ -195,12 +206,13 @@ def sums(shot, least):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--engine", type=Path, default=root / "target/release/engine")
+    parser.add_argument("--exchange", action="store_true", help="retain the original GLB and discard the import cache")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     out = args.out or Path(tempfile.mkdtemp(prefix="surface-views-"))
     out.mkdir(parents=True, exist_ok=True)
     print("Pictures in", out / "pictures")
-    s = Studio(args.engine.resolve(), out.resolve())
+    s = Studio(args.engine.resolve(), out.resolve(), args.exchange)
     try:
         print("real-time")
         drawn = Shot(s, "drawn", SURFACE)
@@ -211,6 +223,8 @@ def main():
         alike(drawn, traced)
         print("light")
         sums(Shot(s, "light", ["color", "direct", "indirect", "emission"], pathTrace=dict(samples=32, clamp=2)), 1e-4)
+        if args.exchange:
+            assert not (out / "project/.engine/models").exists(), "a preview wrote into the project's import cache"
     finally:
         s.client("session.close", requestKey="close")
     print("surface views passed")

@@ -1,0 +1,98 @@
+/// WebGPU film operations share the scene's command encoder and keeper. The
+/// JS transport forwards the same command stream and readback as live views.
+namespace pe_player_web
+
+priv fn WebScenePainter.verify_film_pages(sp: WebScenePainter) -> Result<(), str> {
+    let rsl = sp.running.view_of()
+    for page in sp.pages_meta {
+        if page.id == 0u32 { continue }
+        if !rsl[0u64].painter.scene.is_empty() && !rsl[0u64].painter.scene[0u64].pages.is_empty() {
+            let pages: view pe_render.ModelPages = rsl[0u64].painter.scene[0u64].pages[0u64].pages
+            if pages.has(page.id) || pages.wants.owner(page.id) is .Some(_) { continue }
+        }
+        return .Err("all other geometry pages must be resident before film capture")
+    }
+    .Ok(())
+}
+
+priv fn WebScenePainter.film_command(mut sp: WebScenePainter, op: u32, a: u32, b: u32, weight: f32) -> Result<(u32, pe_gpu_abi.FrameHeader), str> {
+    if op == 0u32 {
+        if sp.frames_drawn != 0u32 || sp.compact || sp.film_shadows != 0u32 {
+            return .Err("use a fresh standard renderer for film")
+        }
+        sp.verify_film_pages()?
+    }
+    sp.begin_stream()
+    let result = {
+        let scenes = sp.running.view_of_mut()
+        if op == 0u32 {
+            scenes[0u64].painter.start_film(mut sp.keeper, a, sp.binding_limit, b, sp.compact)?
+            sp.film_shadows = a
+            sp.film_max_side = b
+            1u32
+        } else if op == 1u32 {
+            scenes[0u64].painter.film_sample(mut sp.keeper, weight, a != 0u32, b != 0u32)?
+            1u32
+        } else if op == 2u32 {
+            scenes[0u64].painter.film_pixels(mut sp.keeper, a, b)?
+        } else if op == 3u32 || op == 4u32 {
+            scenes[0u64].painter.film_measure(mut sp.keeper, op == 3u32)?
+        } else {
+            return .Err("unknown film operation")
+        }
+    }
+    .Ok((result, sp.keeper.dev.finish_frame()))
+}
+
+@export("pe_gpu_film")
+pub fn pe_gpu_film(handle: u64, op: u32, a: u32, b: u32, weight: f32, mut header: [u32]) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let res = {
+            let spl = spb.view_of_mut()
+            spl[0u64].film_command(op, a, b, weight)
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return match res {
+            .Ok((value, fh)) => if fh.write_words(mut header) { value } else { 0u32 }
+            .Err(why) => { sl[0u64].last_scene_err = why; 0u32 }
+        }
+    }
+    0u32
+}
+
+@export("pe_gpu_probe_samples")
+pub fn pe_gpu_probe_samples(handle: u64, bytes: [u8], mut out: [f32]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sessions = sb.view_of()
+    if sessions[0u64].scene_painter is .Some(spb) {
+        let painters = spb.view_of()
+        let running = painters[0u64].running.view_of()
+        let samples = running[0u64].painter.probe_samples(bytes)
+        if out.len() >= samples.len() {
+            for i in 0u64..samples.len() { out[i] = samples[i] }
+        }
+        return samples.len().to_u32()
+    }
+    0u32
+}
+
+@export("pe_gpu_film_partial")
+pub fn pe_gpu_film_partial(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sessions = sb.view_of()
+    if sessions[0u64].scene_painter is .Some(spb) {
+        let painters = spb.view_of()
+        let running = painters[0u64].running.view_of()
+        let text = running[0u64].painter.film_partial_lights()
+        let bytes: [u8] = text
+        if out.len() >= bytes.len() { let _ = std.slice.copy_bytes(mut out[..bytes.len()], bytes) }
+        return bytes.len().to_u32()
+    }
+    0u32
+}

@@ -1,0 +1,303 @@
+/// Collect placements and lights from the same world records as the renderer.
+namespace pe_modeler
+
+@derive(Copy)
+struct LintSkin {
+    texels: Option<f64>
+    bare: f64
+    pulled: f64
+}
+
+struct LintThing {
+    id: str
+    group: str
+    what: str
+    moves: bool
+    loose: bool
+    clear: bool
+    shades: bool
+    skinned: bool
+    skin: Option<LintSkin>
+    placed: kernel.lint.Placed
+    size: kernel.Mat3
+    controller: Option<str>
+    relative: kernel.Affine
+    places: Vec<Option<kernel.Affine>> = []
+}
+
+struct LintBulb {
+    who: LintWho
+    beam: Option<(DVec3, f64)>
+    radius: f64
+}
+
+struct LintHull {
+    id: str
+    placed: kernel.lint.Placed
+}
+
+struct LintScene {
+    terrain: world.Terrain
+    shapes: Vec<kernel.lint.Shape> = []
+    things: Vec<LintThing> = []
+    lamps: Vec<LintBulb> = []
+    hulls: Vec<LintHull> = []
+    physics: world.Physics
+    index: world.QueryIndex
+    left: Vec<(str,str)> = []
+    ticks: Vec<u32> = []
+}
+
+fn lint_project(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> (world.Project,Option<world.Project>) fails { pe_plugin.PluginError } {
+    let game = ctx.record("game.json")? ?? r#"{"schema":1,"scene":"main","terrain":{"form":"flat"}}"#
+    let game_json = place_value(game)?
+    let scene = text_arg(game_json,"scene") ?? "main"
+    let .Some(text) = ctx.record("scenes/${scene}.scene.json")? else { fail lint_invalid("There is no scene `$scene`.") }
+    let files = world.ProjectTexts.new(game)
+    let _ = files.scenes.insert(scene.clone(), text.clone())
+    // Reading also diagnoses absent scripts and materials. Only scene geometry
+    // is used here. Resolve models individually below to report what was left.
+    let reading = world.read_project_playable(files)
+    let project = move reading.project
+    let wanted = text_arg(args,"level")
+    let indices = Vec.new<u64>()
+    let all: Option<world.Project> = .None
+    if project.game.play is .Some(play) && play.levels is .Some(plan) {
+        let name = wanted ?? plan.initial.clone()
+        indices = match project.level_entities(plan, name) {
+            .Ok(list) => move list
+            .Err(reason) => fail lint_invalid(reason)
+        }
+        if plan.cells_json is .Some(_) { all = .Some(project.clone_project()) }
+    } else {
+        if wanted is .Some(name) { fail lint_invalid("unknown level $name") }
+        return (move project,.None)
+    }
+    let owned = Vec.filled<bool>(project.scene.entities.len(), false)
+    for i in indices { owned[i] = true }
+    let entities = Vec.new<world.Entity>()
+    for i in 0..owned.len() { if owned[i] { entities.push(project.scene.entities[i].clone_entity()) } }
+    project.scene.entities = move entities
+    (move project,move all)
+}
+
+fn lint_ground(scene: LintScene, x: f64, z: f64) -> Option<f64> {
+    if scene.terrain.ground(x.to_f32(), z.to_f32()) is .Some(h) { .Some(h.to_f64()) } else { .None }
+}
+
+fn lint_quat(row: [f32;4]) -> kernel.Quat {
+    let q = kernel.Quat { x:row[0].to_f64(), y:row[1].to_f64(), z:row[2].to_f64(), w:row[3].to_f64() }
+    if q.dot(q) > 1.0e-18 { q.normalize() } else { kernel.Quat.IDENTITY }
+}
+
+fn lint_split(m: kernel.Affine) -> (kernel.Affine, kernel.Mat3) {
+    let (_, rotation, _) = m.to_scale_rotation_translation()
+    let q = if std.f64.is_finite(rotation.dot(rotation)) && rotation.dot(rotation) > 1.0e-18 {
+        rotation.normalize()
+    } else { kernel.Quat.IDENTITY }
+    let place = kernel.Affine.from_rotation_translation(q, m.translation)
+    (place, place.matrix.transpose().mul(m.matrix))
+}
+
+fn lint_groups(project: world.Project) -> Vec<str> {
+    let names = Vec.new<str>()
+    let by_id = Map.new<str,u64>()
+    for i in 0..project.scene.entities.len() { by_id.insert(project.scene.entities[i].id.clone(), i) }
+    for i in 0..project.scene.entities.len() {
+        let up = i
+        for _ in 0..project.scene.entities.len() {
+            let .Some(parent) = project.scene.entities[up].parent else { break }
+            let .Some(k) = by_id.get_cloned(parent) else { break }
+            up = k
+        }
+        names.push(project.scene.entities[up].id.split(".")[0].clone())
+    }
+    let links = Map.new<str,str>()
+    let root = |links: Map<str,str>, id: str| -> str {
+        let here = id.clone()
+        while links.get_cloned(here) is .Some(parent) { here = parent.clone() }
+        here
+    }
+    if project.game.play is .Some(play) {
+        for j in play.physics.joints {
+            if by_id.get_cloned(j.a) is .Some(a) && by_id.get_cloned(j.b) is .Some(b) {
+                let x = root(links, names[a])
+                let y = root(links, names[b])
+                if x < y { links.insert(y, x) } else if y < x { links.insert(x, y) }
+            }
+        }
+    }
+    [root(links, name) for name in names]
+}
+
+struct LintAnchor {
+    place: kernel.Affine
+    size: kernel.Mat3
+    controller: Option<str>
+    relative: kernel.Affine
+    moves: bool
+}
+
+fn lint_anchor(p: world.Project, index: u64, terrain: world.Terrain) -> LintAnchor fails { pe_plugin.PluginError } {
+    let here = index
+    let moves = false
+    let relative = kernel.Affine.IDENTITY
+    let controller: Option<str> = .None
+    let chain = Vec.new<pe_math.Mat4>()
+    loop {
+        let e = p.scene.entities[here]
+        if chain.len() >= p.scene.entities.len() { fail lint_invalid("visual parent cycle detected at ${e.id}") }
+        let driven = e.driver is .Some(_) || e.body is .Some(_) || (e.visual is .Some(v) && v.breaks())
+        if controller is .None && driven { controller = .Some(e.id.clone()) }
+        if e.driver is .Some(_) || (e.body is .Some(b) && b.kind != .Static) { moves = true }
+        let t = e.transform
+        let pos = pe_math.Vec3.from_array(t.translation)
+        if e.parent is .None { pos.y += terrain.height(pos.x, pos.z) }
+        let q = pe_math.Quat.from_xyzw(t.rotation[0],t.rotation[1],t.rotation[2],t.rotation[3]).normalize()
+        chain.push(pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.from_array(t.scale), q, pos))
+        if e.parent is .None {
+            if controller is .None && p.game.play is .Some(play) && play.levels is .Some(plan) && plan.streamed && plan.shared.contains(e.id) {
+                controller = .Some(e.id.clone())
+            }
+            break
+        }
+        if controller is .None {
+            let local = kernel.Affine.from_scale_rotation_translation(body_vec(t.scale), lint_quat(t.rotation), body_vec(t.translation))
+            relative = local.mul(relative)
+        }
+        if e.parent is .Some(parent) && p.find_entity(parent) is .Some(k) { here = k } else { fail lint_invalid("missing visual parent") }
+    }
+    let n = chain.len() - 1
+    let matrix = chain[n]
+    while n > 0 { n -= 1; matrix = matrix.mul_mat4(chain[n]) }
+    let data = matrix.to_cols_array()
+    let col = |i: u64| -> DVec3 { DVec3.new(data[i].to_f64(),data[i+1].to_f64(),data[i+2].to_f64()) }
+    let (place, raw) = lint_split(kernel.Affine.new(kernel.Mat3.from_cols(col(0),col(4),col(8)), col(12)))
+    let trim = |x: f64| -> f64 { kernel.check.tidied(x,1.0e6) }
+    let row = |v: DVec3| -> DVec3 { DVec3.new(trim(v.x),trim(v.y),trim(v.z)) }
+    let size = kernel.Mat3.from_cols(row(raw.x_axis),row(raw.y_axis),row(raw.z_axis))
+    LintAnchor { place, size, controller, relative, moves }
+}
+
+fn lint_left(left: [(str,str)]) -> str {
+    let groups = std.BTreeMap.new<str,u64>()
+    for pair in left { groups.insert(pair.1.clone(), (groups.get_cloned(pair.1) ?? 0u64) + 1) }
+    let rows = Vec.new<str>()
+    for (why,count) in move groups.entries_cloned() {
+        let ent = Vec.new<str>()
+        for pair in left { if pair.1 == why && ent.len() < 6 { ent.push(pair.0.clone()) } }
+        let row = Fields.new()
+        row.put("why", why)
+        row.put("count", count)
+        row.put("entities", ent)
+        rows.push(row.text())
+    }
+    glb_list(rows)
+}
+
+struct LintWant {
+    entity: u64
+    size: kernel.Mat3
+    count: u64
+    key: str
+}
+
+struct LintEntry {
+    entity: u64
+    want: u64
+    anchor: LintAnchor
+}
+
+fn lint_gather(mut ctx: pe_plugin.AuthorCtx, p: world.Project, hidden: bool, hulls: bool, most: u64,
+               all: Option<world.Project> = .None, level: str = "")
+    -> LintScene fails { pe_plugin.PluginError } {
+    let sources = lint_sources(mut ctx,p,hidden,most)?
+    let groups = lint_groups(p)
+    let terrain = match p.ground_for_level(level) {
+        .Ok(land) => move land
+        .Err(why) => fail lint_invalid(why)
+    }
+    let physics = lint_physics(p,terrain,all,level)?
+    let index = physics.query_index()
+    let scene = LintScene { terrain, physics, index }
+    let named = Map.new<str,u64>()
+    let wants = Vec.new<LintWant>()
+    let entries = Vec.new<LintEntry>()
+    for i in 0..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        let later = !hidden && e.driver is .Some(d) && d.hidden
+        let drawn = lint_shown(e, hidden)
+        if later || (!drawn && e.light is .None) { continue }
+        let anchor = lint_anchor(p,i,scene.terrain)?
+        if e.light is .Some(l) && l.lumens > 0.0f32 && !(l.shadow is .Some(.None)) {
+            let beam: Option<(DVec3,f64)> = .None
+            if l.spot is .Some(spot) {
+                let direction = kernel.normalize_or(anchor.place.vector(body_vec(spot.direction)),-DVec3.Z)
+                beam = .Some((direction,kernel.radians(spot.outer.to_f64())))
+            }
+            let who = LintWho { id:e.id.clone(),what:"light",at:anchor.place.translation.to_array() }
+            scene.lamps.push(LintBulb { who, beam, radius:l.radius.to_f64() })
+        }
+        if !drawn { continue }
+        let .Some(v) = e.visual else { continue }
+        let size = anchor.size
+        let key = std.json.encode([size.x_axis.to_array(),size.y_axis.to_array(),size.z_axis.to_array()])
+        let count = 0u64
+        lint_key(v,sources,mut key,mut count)
+        let want = if named.get_cloned(key) is .Some(k) { k } else {
+            let k = wants.len()
+            named.insert(key.clone(),k)
+            wants.push(LintWant { entity:i,size,count,key })
+            k
+        }
+        entries.push(LintEntry { entity:i,want,anchor })
+    }
+    let order = [i for i in 0..wants.len()]
+    order.sort_by { i,j =>
+        if wants[i].count != wants[j].count { unwrap.u64_cmp(wants[i].count,wants[j].count) }
+        else if wants[i].key < wants[j].key { .Less } else if wants[j].key < wants[i].key { .Greater } else { .Equal }
+    }
+    let total = 0u64
+    let fits = Vec.filled<bool>(wants.len(),false)
+    for i in order { total += wants[i].count; fits[i] = total <= most }
+    let prepared = kernel.check.each(wants.len(), 8, |i: u64| -> Result<kernel.lint.Shape,str> {
+        let want = wants[i]
+        if !fits[i] { return .Err("its ${want.count} triangles are more than the $most that fit in one look") }
+        let .Some(v) = p.scene.entities[want.entity].visual else { return .Err("the visual is missing") }
+        let solid = kernel.Solid.empty()
+        if lint_add(mut solid,v,kernel.Affine.from_mat3(want.size),sources) is .Some(reason) { return .Err(reason.clone()) }
+        .Ok(kernel.lint.Shape.new(solid))
+    })
+    let slots = Vec.new<Result<u64,str>>()
+    for item in move prepared {
+        match move item {
+            .Ok(shape) => { slots.push(.Ok(scene.shapes.len())); scene.shapes.push(move shape) }
+            .Err(reason) => slots.push(.Err(move reason))
+        }
+    }
+    for entry in entries {
+        let e = p.scene.entities[entry.entity]
+        let .Some(v) = e.visual else { continue }
+        let slot = match slots[entry.want] {
+            .Ok(k) => k
+            .Err(why) => { scene.left.push((e.id.clone(),why.clone())); continue }
+        }
+        if scene.shapes[slot].bounds is .None { continue }
+        let anchor = entry.anchor
+        let placed = kernel.lint.Placed.new(scene.things.len(), slot, scene.shapes, anchor.place)
+        let skinned = false
+        let skin: Option<LintSkin> = .None
+        if v.asset is .Some(id) && sources.get_view("asset/$id") is .Some(src) {
+            skinned = src.skinned
+            if v.material is .None && v.materials.is_empty() { skin = src.skin }
+        }
+        let loose = anchor.moves && e.body is .Some(body) && body.kind != .Static
+        scene.things.push(LintThing {
+            id:e.id.clone(), group:groups[entry.entity].clone(), what:lint_first(v),
+            moves:anchor.moves, loose, clear:v.opacity < 1.0f32, shades:v.casts_shadow, skinned, skin,
+            placed, size:anchor.size, controller:anchor.controller.clone(), relative:anchor.relative
+        })
+    }
+    if hulls { lint_hulls(p,mut scene) }
+    scene
+}

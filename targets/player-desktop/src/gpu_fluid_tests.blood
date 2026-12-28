@@ -1,0 +1,275 @@
+/// Real hardware Metal/Vulkan/DX12 GPU integration tests for `pe_player_desktop`'s
+/// `gpu_fluid_host` executing ALL 31 WGSL compute & raymarch shaders from
+/// `plugins/fluid-studio/src/shaders/*.wgsl` directly on the hardware GPU.
+namespace pe_player_desktop
+
+priv fn test_fluid_pixel_spread(rgba: [u8]) -> u8 {
+    if rgba.is_empty() { return 0u8 }
+    let lo: u8 = 255u8
+    let hi: u8 = 0u8
+    for i in 0u64..rgba.len() {
+        let v = rgba[i]
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+    }
+    hi - lo
+}
+
+test "gpu_fluid_round_fire_metal_hardware_solver_and_painter" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+    } {
+        // Exact `ROUND` looping fire recipe with `detail({ size: 0.2 })` from `tests/e2e/fluid_studio.py`
+        let round_src = "fluid({ cell: 0.04, seconds: 1, warm: 1 })\nground()\nsource(\"fire\", sphere(0.15).at(0, 0.15, 0), { fuel: 0.6, heat: 1300, smoke: 0.3 })\nrepeat({ seconds: 1, blend: 0.4 })\ndetail({ size: 0.2 })"
+        let made = pe_fluid_studio.run_recipe_source(
+            round_src,
+            pe_codec.SortedMap.new<std.json.Value>(),
+            pe_fluid_studio.RecipeLimits.default(),
+        ) catch {
+            f => {
+                std.sys.Stdio.eprintln("recipe failed: ${f.message}")
+                assert false
+                return
+            }
+        }
+        let doc = made.doc
+        let last_frame = doc.frames() - 1u32
+        let cam_preview = pe_fluid_studio.Camera {
+            azimuth: 38.0f32, elevation: 12.0f32, zoom: 1.0f32,
+            at: .None, span: .None, hide: false, right: false, width: 128u32, height: 128u32,
+        }
+        let cam_film = pe_fluid_studio.Camera {
+            azimuth: 0.0f32, elevation: 0.0f32, zoom: 1.0f32,
+            at: .Some([0.0f32, 0.4f32, 0.0f32]), span: .Some([1.2f32, 1.2f32]),
+            hide: false, right: false, width: 64u32, height: 64u32,
+        }
+        let cam_ground = pe_fluid_studio.Camera {
+            azimuth: 0.0f32, elevation: 0.0f32, zoom: 1.0f32,
+            at: .Some([0.0f32, 0.0f32, 0.0f32]), span: .Some([0.6f32, 0.6f32]),
+            hide: false, right: false, width: 5u32, height: 1u32,
+        }
+        let shots = Vec.with_capacity<pe_fluid_studio.Shot>(6u64)
+        shots.push(pe_fluid_studio.Shot { frame: last_frame, channel: .Beauty, camera: cam_preview })
+        shots.push(pe_fluid_studio.Shot { frame: last_frame, channel: .Temperature, camera: cam_preview })
+        shots.push(pe_fluid_studio.Shot { frame: last_frame, channel: .Velocity, camera: cam_preview })
+        shots.push(pe_fluid_studio.Shot { frame: last_frame, channel: .Light, camera: cam_film })
+        shots.push(pe_fluid_studio.Shot { frame: last_frame, channel: .Glow, camera: cam_film })
+        shots.push(pe_fluid_studio.Shot { frame: last_frame, channel: .Ground, camera: cam_ground })
+        let keep = Vec.with_capacity<u32>(1u64)
+        keep.push(last_frame)
+
+        let order = pe_fluid_studio.Order {
+            doc: doc.clone_doc()
+            run_dir: ""
+            keep: move keep
+            shots: move shots
+            passing: false
+        }
+        let .Ok(out) = run_fluid_gpu_order_core(move order, .None, false) else {
+            assert false
+            return
+        }
+
+        // 1. Hardware GPU validation & shader execution checks
+        assert out.validation_errors == 0u32
+        assert out.shaders_compiled >= 31u32
+        assert out.pipelines_compiled >= 31u32
+        assert out.compute_dispatches > 100u32
+        assert !out.gpu_adapter.is_empty()
+        assert out.gpu_adapter != "pure-venom-gpu-abi" && out.gpu_adapter != "none"
+        assert out.run.card == out.gpu_adapter
+        assert out.run.card != "pure-venom-gpu-abi"
+        assert out.run.backend == "Metal" || out.run.backend == "Vulkan" || out.run.backend == "Dx12"
+        assert out.run.tally.seconds > 0.0
+
+        // 2. Physical solver & loop seam metrics
+        assert out.run.digest.len() == 16u64
+        assert out.run.tally.bricks_most > 0u32
+        assert out.run.tally.swelling_mean < 0.05f32
+        assert out.run.tally.swelling_share < 0.05f32
+        let peak_hot: f32 = 0.0f32
+        for i in 0u64..out.run.moments.len() {
+            if out.run.moments[i].hottest > peak_hot { peak_hot = out.run.moments[i].hottest }
+        }
+        assert peak_hot > 800.0f32
+        match out.run.seam {
+            .Some(sm) => {
+                assert sm.seam > 0.0f32 && sm.seam < sm.step
+            }
+            .None => assert false
+        }
+
+        // 3. Real GPU-painted channels: Beauty, Temperature, Velocity (motion), Light, Glow (fire), Ground
+        let .Some(pic_beauty) = out.pictures_rgba[0u64] else { assert false; return }
+        assert pic_beauty.rgba.len() == 128u64 * 128u64 * 4u64
+        assert test_fluid_pixel_spread(pic_beauty.rgba.view_of()) > 60u8
+
+        let .Some(pic_temp) = out.pictures_rgba[1u64] else { assert false; return }
+        assert pic_temp.most > 800.0f32
+        assert test_fluid_pixel_spread(pic_temp.rgba.view_of()) > 40u8
+
+        let .Some(pic_vel) = out.pictures_rgba[2u64] else { assert false; return }
+        assert pic_vel.most > 0.2f32
+        assert test_fluid_pixel_spread(pic_vel.rgba.view_of()) > 30u8
+
+        let .Some(f16_light) = out.pictures_f16[3u64] else { assert false; return }
+        let light_quads = pe_fluid_studio.decode_f16_quads(f16_light.view_of())
+        assert light_quads.len() == 64u64 * 64u64
+        let max_alpha: f32 = 0.0f32
+        for i in 0u64..light_quads.len() {
+            if light_quads[i][3u64] > max_alpha { max_alpha = light_quads[i][3u64] }
+        }
+        assert max_alpha > 0.1f32
+
+        let .Some(f16_glow) = out.pictures_f16[4u64] else { assert false; return }
+        let glow_quads = pe_fluid_studio.decode_f16_quads(f16_glow.view_of())
+        assert glow_quads.len() == 64u64 * 64u64
+        let max_glow: f32 = 0.0f32
+        for i in 0u64..glow_quads.len() {
+            let g = glow_quads[i][0u64] + glow_quads[i][1u64] + glow_quads[i][2u64]
+            if g > max_glow { max_glow = g }
+        }
+        assert max_glow > 0.1f32
+
+        let .Some(f16_ground) = out.pictures_f16[5u64] else { assert false; return }
+        let ground_quads = pe_fluid_studio.decode_f16_quads(f16_ground.view_of())
+        assert ground_quads.len() == 5u64
+        let side_lum = ground_quads[4u64][0u64] + ground_quads[4u64][1u64] + ground_quads[4u64][2u64]
+        assert side_lum > 0.0f32
+    }
+}
+
+test "gpu_fluid_worker_dir_cache_reuse_and_passing_replay" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+    } {
+        let stamp = std.perf.now_ns()
+        let base_dir = "/tmp/pe-gpu-fluid-test-${stamp}"
+        let run_dir = "${base_dir}/run"
+        let order1_dir = "${base_dir}/order1"
+        let order2_dir = "${base_dir}/order2"
+        let order3_dir = "${base_dir}/order3"
+        assert (try std.sys.Fs.make_dir_all(order1_dir)).is_ok()
+        assert (try std.sys.Fs.make_dir_all(order2_dir)).is_ok()
+        assert (try std.sys.Fs.make_dir_all(order3_dir)).is_ok()
+        defer {
+            let _ = try std.sys.Fs.remove_tree(base_dir)
+        }
+
+        let fire_src = "fluid({ cell: 0.05, seconds: 0.5, fps: 12 })\nground()\nsource(\"fire\", sphere(0.2).at(0, 0.2, 0), { fuel: 0.6, heat: 1300, smoke: 0.25 })"
+        let made = pe_fluid_studio.run_recipe_source(
+            fire_src,
+            pe_codec.SortedMap.new<std.json.Value>(),
+            pe_fluid_studio.RecipeLimits.default(),
+        ) catch { _ => { assert false; return } }
+        let doc = made.doc
+        let cam = pe_fluid_studio.Camera {
+            azimuth: 25.0f32, elevation: 10.0f32, zoom: 1.0f32,
+            at: .None, span: .None, hide: false, right: false, width: 96u32, height: 96u32,
+        }
+
+        // Order 1: simulate + persist `gpu-run.json` & `00006.volume` + render Beauty
+        let keep1 = Vec.with_capacity<u32>(1u64); keep1.push(6u32)
+        let shots1 = Vec.with_capacity<pe_fluid_studio.Shot>(1u64)
+        shots1.push(pe_fluid_studio.Shot { frame: 6u32, channel: .Beauty, camera: cam })
+        let o1 = pe_fluid_studio.Order { doc: doc.clone_doc(), run_dir: run_dir.clone(), keep: move keep1, shots: move shots1, passing: false }
+        assert (try std.sys.Fs.write("${order1_dir}/order.json", std.bytes.of_str(pe_fluid_studio.encode_order_json(o1)))).is_ok()
+        let .Ok(res1) = run_fluid_gpu_order_dir(order1_dir, false) else { assert false; return }
+        assert res1.validation_errors == 0u32
+        assert res1.run.card != "pure-venom-gpu-abi" && !res1.run.card.is_empty()
+        assert res1.run.tally.seconds > 0.0
+        assert (std.sys.Fs.exists("${run_dir}/${pe_fluid_studio.FLUID_GPU_RUN_FILE}") catch { _ => false })
+        assert (std.sys.Fs.exists("${run_dir}/00006.volume") catch { _ => false })
+        assert (std.sys.Fs.exists("${order1_dir}/shot-0.rgba") catch { _ => false })
+
+        // Order 2: cache hit (reuses `gpu-run.json` + `00006.volume` with ZERO re-simulation!)
+        let keep2 = Vec.with_capacity<u32>(1u64); keep2.push(6u32)
+        let shots2 = Vec.with_capacity<pe_fluid_studio.Shot>(2u64)
+        shots2.push(pe_fluid_studio.Shot { frame: 6u32, channel: .Gas, camera: cam })
+        shots2.push(pe_fluid_studio.Shot { frame: 6u32, channel: .Slice, camera: cam })
+        let o2 = pe_fluid_studio.Order { doc: doc.clone_doc(), run_dir: run_dir.clone(), keep: move keep2, shots: move shots2, passing: false }
+        assert (try std.sys.Fs.write("${order2_dir}/order.json", std.bytes.of_str(pe_fluid_studio.encode_order_json(o2)))).is_ok()
+        let .Ok(res2) = run_fluid_gpu_order_dir(order2_dir, false) else { assert false; return }
+        assert res2.validation_errors == 0u32
+        assert res2.run.digest == res1.run.digest
+        assert res2.shaders_compiled == 8u32 // ONLY painter shaders compiled — ZERO solver re-simulation!
+        assert (std.sys.Fs.exists("${order2_dir}/shot-0.rgba") catch { _ => false }) && (std.sys.Fs.exists("${order2_dir}/shot-1.rgba") catch { _ => false })
+
+        // Order 3: `passing: true` deterministic GPU replay verifying `vol.digest() == run.digest`
+        let shots3 = Vec.with_capacity<pe_fluid_studio.Shot>(2u64)
+        let fcam = pe_fluid_studio.Camera {
+            azimuth: 0.0f32, elevation: 0.0f32, zoom: 1.0f32,
+            at: .Some([0.0f32, 0.35f32, 0.0f32]), span: .Some([1.0f32, 1.0f32]),
+            hide: false, right: false, width: 48u32, height: 48u32,
+        }
+        shots3.push(pe_fluid_studio.Shot { frame: 3u32, channel: .Light, camera: fcam })
+        shots3.push(pe_fluid_studio.Shot { frame: 3u32, channel: .Glow, camera: fcam })
+        let o3 = pe_fluid_studio.Order { doc: doc.clone_doc(), run_dir: run_dir.clone(), keep: Vec.new<u32>(), shots: move shots3, passing: true }
+        assert (try std.sys.Fs.write("${order3_dir}/order.json", std.bytes.of_str(pe_fluid_studio.encode_order_json(o3)))).is_ok()
+        let .Ok(res3) = run_fluid_gpu_order_dir(order3_dir, false) else { assert false; return }
+        assert res3.validation_errors == 0u32
+        assert res3.run.digest == res1.run.digest
+        assert (std.sys.Fs.exists("${order3_dir}/shot-0.rgba") catch { _ => false }) && (std.sys.Fs.exists("${order3_dir}/shot-1.rgba") catch { _ => false })
+    }
+}
+
+test "gpu_fluid_tight_memory_cap_reports_limited" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        pe.ffi.wgpu.WgpuRaw,
+        pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+    } {
+        // Exact `tight` recipe from `tests/e2e/fluid_studio.py:373` (`memory: 128` triggers clean `limited` without Metal errors)
+        let tight_src = "fluid({ cell: 0.02, seconds: 3, memory: 128 })\nsource(\"smoke\", sphere(0.3), { smoke: 1, heat: 300 })"
+        let made = pe_fluid_studio.run_recipe_source(
+            tight_src,
+            pe_codec.SortedMap.new<std.json.Value>(),
+            pe_fluid_studio.RecipeLimits.default(),
+        ) catch {
+            f => {
+                std.sys.Stdio.eprintln("tight recipe failed: ${f.message}")
+                assert false
+                return
+            }
+        }
+        let order = pe_fluid_studio.Order {
+            doc: made.doc
+            run_dir: ""
+            keep: Vec.new<u32>()
+            shots: Vec.new<pe_fluid_studio.Shot>()
+            passing: false
+        }
+        match run_fluid_gpu_order_core(move order, .None, false) {
+            .Ok(out) => {
+                assert out.validation_errors == 0u32
+                assert out.run.limited is .Some(_)
+                if out.run.limited is .Some(lim) {
+                    assert lim.needs > 128u64
+                }
+            }
+            .Err(why) => {
+                // If already full at frame 0, must report exact studio memory-full diagnostic
+                assert why.contains("the memory is full before the first picture")
+            }
+        }
+    }
+}

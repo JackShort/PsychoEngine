@@ -1,0 +1,673 @@
+/// Cook a validated assembly into the public controller, the component records
+/// consumed by the simulation, and a one-tick physics probe.
+namespace pe_destruction
+
+priv const COOK_UNIT: [f64; 4] = [0.0,0.0,0.0,1.0]
+priv const COOK_ZERO: [f64; 3] = [0.0,0.0,0.0]
+
+priv fn cook_holder(a: CookAssembly, index: u64) -> std.json.Value {
+    if a.free { return jnull() }
+    jstr("${a.name}.pin${index}")
+}
+
+priv fn cook_body_name(a: CookAssembly, mask: PartSet) -> str {
+    if mask.words.len() == 1u64 {
+        let hex = cook_hex(mask.words[0u64])
+        let bytes: [u8] = hex
+        let start = 0u64
+        while start < 7u64 && bytes[start] == 48u8 { start += 1u64 }
+        return "${a.name}.piece${hex[start..8u64]}"
+    }
+    let key = Vec.new<std.json.Value>()
+    key.push(jstr(a.name))
+    key.push(jstr("body"))
+    key.push(cook_names(a.parts.view_of(), mask))
+    let hash = cook_digest(jlist(move key))
+    "${a.name}.piece-${hash[0u64..16u64]}"
+}
+
+fn cook_recipe_product(a: CookAssembly, doc: std.json.Value) -> std.json.Value {
+    let regions = Vec.new<std.json.Value>()
+    if doc.get_view("pieces") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let item = items[i]
+            let name = jget_str(item, "id") ?? ""
+            let source = JObj.new()
+            source.put("kind", jstr("box"))
+            source.put("centre", jget(item, "centre") ?? jnull())
+            source.put("size", jget(item, "size") ?? jnull())
+            source.put("material", jstr(name))
+            let region_row = JObj.new()
+            region_row.put("id", jstr(name))
+            region_row.put("source", source.build())
+            for key in ["material","properties"] {
+                if jget(item, key) is .Some(v) { region_row.put(key, move v) }
+            }
+            regions.push(region_row.build())
+        }
+    }
+    let groups = Vec.new<std.json.Value>()
+    if doc.get_view("groups") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let row = JObj.new()
+            row.put("id", jstr(keys[i]))
+            row.put("members", jclone(values[i]))
+            groups.push(row.build())
+        }
+    }
+    let joins = Vec.new<std.json.Value>()
+    for j in a.joins { joins.push(jclone(j.value)) }
+    let budgets = JObj.new()
+    budgets.put("activeBodies", ju32(a.active))
+    budgets.put("releasesPerTick", ju32(a.rate))
+    budgets.put("cosmeticPieces", ju32(a.capacity))
+    let recipe = JObj.new()
+    recipe.put("id", jstr(a.name))
+    recipe.put("material", jstr(jget_str(doc, "material") ?? "stone"))
+    recipe.put("regions", jlist(move regions))
+    recipe.put("groups", jlist(move groups))
+    recipe.put("anchors", jclone(a.anchors))
+    recipe.put("joins", jlist(move joins))
+    recipe.put("budgets", budgets.build())
+    for key in ["properties","effects"] {
+        if jget(doc, key) is .Some(v) { recipe.put(key, move v) }
+    }
+    recipe.build()
+}
+
+priv fn cook_visual(a: CookAssembly, m: PartSet, p: CookProxy) -> std.json.Value {
+    let parts = Vec.new<std.json.Value>()
+    let orientation = q64_inv(p.q)
+    for i in m.members() {
+        let piece = a.parts[i]
+        let relative = q64_turn(orientation, v64_sub(piece.centre, p.pivot))
+        if a.surface_refs.get_view(piece.name) is .Some(.List { items }) {
+            for index in 0u64..items.len() {
+                let key = items[index]
+                let row = JObj.new()
+                row.put("kind", jstr("model"))
+                row.put("asset", jclone(key))
+                row.put("rotation", jvec4_f64(orientation))
+                row.put("translation", jvec3_f64(relative))
+                parts.push(row.build())
+            }
+            continue
+        }
+        let edge = 0.5f64
+        for side in piece.size { if side < edge { edge = side } }
+        let row = JObj.new()
+        row.put("kind", jstr("box"))
+        row.put("size", jvec3_f64(piece.size))
+        row.put("color", jstr(piece.tint))
+        row.put("translation", jvec3_f64(relative))
+        row.put("rotation", jvec4_f64(orientation))
+        row.put("bevel", jf64(edge * 0.018f64))
+        parts.push(row.build())
+    }
+    let group = JObj.new()
+    group.put("kind", jstr("group"))
+    group.put("parts", jlist(move parts))
+    group.build()
+}
+
+priv struct CookBodies {
+    records: JObj
+    actors: JObj
+    declared: JObj
+    publication: JObj
+    owners: Vec<std.json.Value>
+    active: pe_codec.SortedMap<bool>
+    names: pe_codec.SortedMap<bool>
+    warnings: Vec<std.json.Value>
+    entities: Vec<std.json.Value>
+    leaves: Vec<CookHull>
+    candidates: pe_codec.SortedMap<Result<CookHull,str>>
+    hulls: JObj
+    fallback: Vec<std.json.Value>
+    compounds: u64
+    convex: u64
+    visible_placements: u64
+    parts: u64
+}
+
+priv fn CookBodies.make(a: CookAssembly, layout: CookLayout) -> CookBodies fails { DestructionError } {
+    let owners = Vec.with_capacity<std.json.Value>(a.parts.len())
+    let active = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..a.parts.len() { owners.push(cook_holder(a, i)) }
+    for m in layout.loose {
+        let name = cook_body_name(a, m)
+        for i in m.members() { owners[i] = jstr(name) }
+    }
+    for owner in owners {
+        if owner.as_str() is .Some(name) { let _ = active.insert(name.clone(), true) }
+    }
+    CookBodies {
+        records: JObj.new(), actors: JObj.new(), declared: JObj.new(), publication: JObj.new(),
+        owners: move owners, active: move active, names: pe_codec.SortedMap.new<bool>(),
+        warnings: Vec.new<std.json.Value>(), entities: Vec.new<std.json.Value>(), leaves: cook_leaves(a)?,
+        candidates: pe_codec.SortedMap.new<Result<CookHull,str>>(), hulls: JObj.new(),
+        fallback: Vec.new<std.json.Value>(), compounds: 0u64, convex: 0u64, parts: 0u64, visible_placements: 0u64
+    }
+}
+
+/// Actor identifiers are verified once against the name set. Append directly
+/// so a large preallocated pool does not scan every previously written record.
+priv fn cook_append(mut table: JObj, name: str, move value: std.json.Value) {
+    table.keys.push(name.clone())
+    table.values.push(move value)
+}
+
+
+priv fn CookBodies.add(mut b: CookBodies, a: CookAssembly, name: str, m: PartSet, origin: [f64; 3], dynamic: bool) -> CookProxy fails { DestructionError } {
+    if b.names.contains(name) { fail destr_err("Two bodies share an ID. Rename the assembly") }
+    let _ = b.names.insert(name.clone(), true)
+    let p = cook_geometry_proxy(a.parts.view_of(), m, dynamic)?
+    let solid = a.parts[0u64].solid is .Some(_)
+    let compound = a.collision == "compound"
+    let multi = compound && m.count() > 1u32
+    let exact = compound
+    let candidate_key = cook_mask_key(m)
+    let info = JObj.new()
+    if solid {
+        info.put("mask", m.to_json())
+        if !compound {
+            // The holder and the detached actor of a part have the same hull.
+            if !b.candidates.contains(candidate_key) {
+                let candidate: Result<CookHull,str> = match try cook_exact_hull(a.parts.view_of(), m) {
+                    .Ok(h) => .Ok(move h)
+                    .Err(DestructionError { message }) => .Err(move message)
+                }
+                let _ = b.candidates.insert(candidate_key.clone(), move candidate)
+            }
+            match b.candidates.get_view(candidate_key) {
+                .Some(.Ok(_)) => exact = a.collision != "innerBox"
+                .Some(.Err(borrowed)) => {
+                    let reason = borrowed.clone()
+                    if a.collision == "convex" { fail destr_err("Owner mask ${m.to_json().encode()} needs a different collider. $reason") }
+                    if a.collision == "auto" {
+                        let note = JObj.new()
+                        note.put("body", jstr(name))
+                        note.put("reason", jstr(reason))
+                        b.fallback.push(note.build())
+                    }
+                    info.put("exact", jbool(false))
+                    info.put("reason", jstr(reason))
+                }
+                .None => fail destr_err("Missing collider candidate")
+            }
+        }
+    }
+    let principal = p.q
+    if exact {
+        p.q = COOK_UNIT
+        p.offset = COOK_ZERO
+        p.pivot = p.centre
+        p.excess = 0.0f64
+    } else if solid {
+        principal = cook_fit_box(a.parts.view_of(), m, mut p)?
+    }
+    let at = v64_add(a.rest, p.pivot)
+    let active = b.active.contains(name)
+    let .Some(first) = m.first() else { fail destr_err("Expected body members") }
+    let material = a.parts[first]
+    let candidate: Option<std.json.Value> = .None
+    let coverage = fit_volume(p.half) / p.volume
+    if compound {
+        let (data,ratio) = cook_compound(a, b.leaves.view_of(), m, p.pivot) catch {
+            DestructionError { message } => fail destr_err("Owner mask ${m.to_json().encode()} needs a different collider. ${message}")
+        }
+        candidate = .Some(move data)
+        coverage = ratio
+    } else if solid && b.candidates.get_view(candidate_key) is .Some(.Ok(hull)) {
+        candidate = .Some(hull.shape(p.pivot, p.q))
+        if exact { coverage = hull.ratio }
+        info.put("volumeRatio", jf64(hull.ratio))
+    }
+    if exact {
+        if multi { b.compounds += 1u64 } else { b.convex += 1u64 }
+    }
+    if solid {
+        info.put("installed", jbool(exact))
+        if candidate is .Some(data) {
+            info.put("shape", jclone(data))
+            info.put("exact", jbool(true))
+            if compound { info.put("volumeRatio", jf64(coverage)) }
+            if multi { info.put("components", cook_names(a.parts.view_of(), m)) }
+        }
+        cook_append(mut b.hulls, name, info.build())
+    }
+    let shape = if exact {
+        let .Some(data) = candidate else { fail destr_err("Missing collider candidate") }
+        move data
+    } else {
+        let bounds = JObj.new()
+        bounds.put("type", jstr("box"))
+        bounds.put("halfExtents", jvec3_f64(p.half))
+        bounds.build()
+    }
+    let config = JObj.new()
+    config.put("kind", jstr(if dynamic { "dynamic" } else { "kinematic" }))
+    config.put("shape", move shape)
+    config.put("layer", ju32(16u32))
+    config.put("mask", ju32(0xffff_ffffu32))
+    config.put("friction", jf64(material.friction))
+    config.put("restitution", jf64(material.restitution))
+    config.put("enabled", jbool(active))
+    if !dynamic && a.parts.len() > N {
+        config.put("group", ju32(cook_tag_u32(jstr_list([a.name.clone(), "held"]))))
+    }
+    if dynamic {
+        let velocity = v64_add(a.velocity, v64_cross(a.spin, v64_sub(p.centre, origin)))
+        config.put("mass", jf64(p.mass))
+        config.put("inertia", jvec3_f64(p.inertia))
+        if exact || solid { config.put("inertiaOrientation", jvec4_f64(principal)) }
+        config.put("centerOfMass", jvec3_f64(p.offset))
+        config.put("velocity", jvec3_f64(velocity))
+        config.put("angularVelocity", jvec3_f64(a.spin))
+        if a.body is .Object { keys, values } {
+            for i in 0u64..keys.len() { config.put(keys[i], jclone(values[i])) }
+        }
+    }
+    let body = config.build()
+    let node = JObj.new()
+    node.put("owner", jstr(a.name))
+    node.put("members", m.to_json())
+    let components = jwith(jobj_empty(), "Node", node.build())
+    let entity = JObj.new()
+    entity.put("id", jstr(name))
+    entity.put("at", jvec3_f64(at))
+    entity.put("rotation", jvec4_f64(p.q))
+    entity.put("body", jclone(body))
+    entity.put("components", jclone(components))
+    b.entities.push(entity.build())
+    cook_append(mut b.records, name, move components)
+    let actor = JObj.new()
+    actor.put("at", jvec3_f64(at))
+    actor.put("rotation", jvec4_f64(p.q))
+    actor.put("visible", jbool(active))
+    actor.put("body", move body)
+    let visual = cook_visual(a, m, p)
+    if active && visual.get_view("parts") is .Some(.List { items }) { b.visible_placements += items.len() }
+    actor.put("visual", move visual)
+    cook_append(mut b.actors, name, actor.build())
+    let frame = JObj.new()
+    frame.put("members", m.to_json())
+    frame.put("pivot", jvec3_f64(p.pivot))
+    frame.put("rotation", jvec4_f64(p.q))
+    frame.put("centre", jvec3_f64(if dynamic { p.centre } else { p.pivot }))
+    frame.put("dynamic", jbool(dynamic))
+    cook_append(mut b.declared, name, frame.build())
+    let published = JObj.new()
+    published.put("parts", cook_names(a.parts.view_of(), m))
+    published.put("pivot", jvec3_f64(p.pivot))
+    published.put("rotation", jvec4_f64(p.q))
+    published.put("centre", jvec3_f64(p.centre))
+    published.put("centerOfMass", jvec3_f64(p.offset))
+    published.put("mass", jf64(p.mass))
+    if !exact { published.put("half", jvec3_f64(p.half)) }
+    published.put("excessRatio", jf64(p.excess))
+    published.put("inertia", if dynamic { jvec3_f64(p.inertia) } else { jnull() })
+    if solid || exact {
+        if exact { published.put("shape", jstr(if multi { "compound" } else { "convex" })) }
+        published.put("coverage", jf64(coverage))
+        if dynamic { published.put("inertiaOrientation", jvec4_f64(principal)) }
+        if coverage < 0.6f64 {
+            let warning = JObj.new()
+            warning.put("code", jstr("proxy.reduced"))
+            warning.put("body", jstr(name))
+            warning.put("coverage", jf64(coverage))
+            b.warnings.push(warning.build())
+        }
+    }
+    cook_append(mut b.publication, name, published.build())
+    b.parts += m.count().to_u64()
+    if p.excess > 0.1f64 {
+        let warning = JObj.new()
+        warning.put("code", jstr("proxy.excess"))
+        warning.put("body", jstr(name))
+        warning.put("excessRatio", jf64(p.excess))
+        b.warnings.push(warning.build())
+    }
+    p
+}
+
+priv fn cook_collection(a: CookAssembly, revision: u32) -> std.json.Value {
+    let part = Vec.new<std.json.Value>()
+    let local = Vec.new<std.json.Value>()
+    let radius = Vec.new<std.json.Value>()
+    let material = Vec.new<std.json.Value>()
+    let hold = Vec.new<std.json.Value>()
+    for i in 0u64..a.parts.len() {
+        let p = a.parts[i]
+        part.push(ju32(p.key))
+        local.push(jvec3_f64(p.bounds_centre()))
+        radius.push(jvec3_f64(v64_scale(p.size, 0.5)))
+        material.push(ju32(cook_tag_u32(jstr(p.profile))))
+        hold.push(cook_holder(a, i))
+    }
+    let c = JObj.new()
+    c.put("count", ju64(a.parts.len()))
+    c.put("bonds", ju64(a.joins.len()))
+    c.put("revision", ju32(revision))
+    c.put("free", jbool(a.free))
+    c.put("part", cook_pad(move part, N, ju32(0u32)))
+    c.put("local", cook_pad(move local, N, jvec3_f64(COOK_ZERO)))
+    c.put("radius", cook_pad(move radius, N, jvec3_f64(COOK_ZERO)))
+    c.put("material", cook_pad(move material, N, ju32(0u32)))
+    c.put("hold", cook_pad(move hold, N, jnull()))
+    c.put("rest", jvec3_f64(a.rest))
+    c.put("rotation", jvec4_f64(COOK_UNIT))
+    c.put("support", jopt_str(a.support))
+    c.put("original", a.pins.to_json())
+    c.put("active", ju32(a.active))
+    c.put("rate", ju32(a.rate))
+    c.put("impulseScale", jf64(a.impulse))
+    c.put("impactRadius", jf64(a.radius))
+    c.put("impactFloor", jf64(a.floor))
+    c.put("layer", ju32(16u32))
+    c.put("mask", ju32(0xffff_ffffu32))
+    if a.split { c.put("split", jbool(true)) }
+    if a.collision != "bounds" && !a.free {
+        let pivots = Vec.new<std.json.Value>()
+        let orientations = Vec.new<std.json.Value>()
+        for p in a.parts {
+            pivots.push(jvec3_f64(p.centre))
+            orientations.push(jvec4_f64(COOK_UNIT))
+        }
+        c.put("holderFrames", jbool(true))
+        c.put("holderPivot", cook_pad(move pivots, N, jvec3_f64(COOK_ZERO)))
+        c.put("holderRotation", cook_pad(move orientations, N, jvec4_f64(COOK_UNIT)))
+    }
+    c.build()
+}
+
+fn cook_edge(j: CookBond, n: u64) -> std.json.Value {
+    let edge = Edge.Pair { ends: [j.a.to_u32(), j.b.to_u32()] }
+    edge.fit(n)
+    edge.to_json()
+}
+
+priv fn cook_links(a: CookAssembly) -> std.json.Value {
+    let ids = Vec.new<std.json.Value>()
+    let edges = Vec.new<std.json.Value>()
+    let centres = Vec.new<std.json.Value>()
+    let materials = Vec.new<std.json.Value>()
+    let thresholds = Vec.new<std.json.Value>()
+    let retention = Vec.new<std.json.Value>()
+    let brittle = Vec.new<std.json.Value>()
+    for j in a.joins {
+        ids.push(ju32(j.key))
+        edges.push(cook_edge(j, a.parts.len()))
+        centres.push(jvec3_f64(j.centre))
+        materials.push(ju32(cook_tag_u32(jstr(j.material))))
+        thresholds.push(jf64(j.strength))
+        retention.push(jf64(j.retention))
+        brittle.push(jf64(j.brittle))
+    }
+    let blank = Edge.default()
+    blank.fit(a.parts.len())
+    let limits = cook_pad(move thresholds, B, ju32(0u32))
+    let links = JObj.new()
+    links.put("id", cook_pad(move ids, B, ju32(0u32)))
+    links.put("edge", cook_pad(move edges, B, blank.to_json()))
+    links.put("centre", cook_pad(move centres, B, jvec3_f64(COOK_ZERO)))
+    links.put("material", cook_pad(move materials, B, ju32(0u32)))
+    links.put("threshold", jclone(limits))
+    links.put("original", move limits)
+    links.put("retention", cook_pad(move retention, B, ju32(0u32)))
+    links.put("brittle", cook_pad(move brittle, B, ju32(0u32)))
+    links.build()
+}
+
+
+priv fn cook_controller(a: CookAssembly, revision: u32, move declared: JObj) -> std.json.Value {
+    let groups = JObj.new()
+    for i in 0u64..a.groups.len() {
+        cook_append(mut groups, a.groups.keys_view()[i], a.groups.val(i).to_json())
+    }
+    let bonds = pe_codec.SortedMap.new<u32>()
+    for j in a.joins { let _ = bonds.insert(j.label.clone(), j.key) }
+    let indices = JObj.new()
+    for i in 0u64..bonds.len() {
+        cook_append(mut indices, bonds.keys_view()[i], ju32(bonds.val(i)))
+    }
+    let controller = JObj.new()
+    controller.put("target", jstr(a.name))
+    controller.put("revision", ju32(revision))
+    controller.put("rest", jvec3_f64(a.rest))
+    controller.put("rotation", jvec4_f64(COOK_UNIT))
+    controller.put("support", jopt_str(a.support))
+    controller.put("bodies", declared.build())
+    controller.put("groups", groups.build())
+    controller.put("n", ju64(a.parts.len()))
+    controller.put("bonds", indices.build())
+    if a.query_motion { controller.put("motion", jstr("query")) }
+    controller.build()
+}
+
+priv fn cook_probe(a: CookAssembly, components: std.json.Value, move actors: Vec<std.json.Value>) -> std.json.Value fails { DestructionError } {
+    let entities = Vec.with_capacity<std.json.Value>(actors.len() + 2u64)
+    let main_actor = JObj.new()
+    main_actor.put("id", jstr(a.name))
+    main_actor.put("components", jclone(components))
+    entities.push(main_actor.build())
+    if a.support is .Some(s) {
+        let holder = JObj.new()
+        holder.put("id", jstr(s))
+        holder.put("at", jvec3_f64(COOK_ZERO))
+        holder.put("components", jobj_empty())
+        holder.put("body", parse_json_str(r#"{"kind":"kinematic","shape":{"type":"box","halfExtents":[0.1,0.1,0.1]},"mask":0,"terrain":false}"#)?)
+        entities.push(holder.build())
+    }
+    for entity in move actors { entities.push(move entity) }
+    let event = JObj.new()
+    event.put("tick", ju32(1u32))
+    event.put("method", jstr("inspect"))
+    event.put("args", jwith(jobj_empty(), "target", jstr(a.name)))
+    let calls = Vec.new<std.json.Value>()
+    calls.push(event.build())
+    let probe = JObj.new()
+    probe.put("entities", jlist(move entities))
+    probe.put("ticks", ju32(1u32))
+    probe.put("terrain", parse_json_str(r#"{"form":"void","water":"dry"}"#)?)
+    probe.put("calls", jlist(move calls))
+    probe.build()
+}
+
+struct CookOutcome {
+    binding: std.json.Value
+    probe: std.json.Value
+    report: std.json.Value
+    hulls: std.json.Value
+    visible_placements: u64
+}
+
+fn cook_compile_package(a: CookAssembly, layout: CookLayout, doc: std.json.Value) -> CookOutcome fails { DestructionError } {
+    let n = a.parts.len()
+    let source = cook_digest(doc)
+    let revision = cook_tag_u32(doc)
+    let intact = cook_geometry_proxy(a.parts.view_of(), PartSet.first_n(n), false)?
+    let b = CookBodies.make(a, layout)?
+    let keys = Vec.new<std.json.Value>()
+    let hold = Vec.new<std.json.Value>()
+    for i in 0u64..n {
+        let holder = cook_holder(a, i)
+        keys.push(jstr(a.parts[i].name))
+        if holder.as_str() is .Some(name) {
+            let _ = b.add(a, name, PartSet.one(n, i), intact.centre, false)?
+        }
+        hold.push(move holder)
+    }
+    let bodies = Vec.new<std.json.Value>()
+    let members = Vec.new<std.json.Value>()
+    let centres = Vec.new<std.json.Value>()
+    let rotations = Vec.new<std.json.Value>()
+    for m in layout.slots {
+        let name = cook_body_name(a, m)
+        let frame = b.add(a, name, m, intact.centre, true)?
+        bodies.push(jstr(name))
+        members.push(m.to_json())
+        centres.push(jvec3_f64(frame.pivot))
+        rotations.push(jvec4_f64(frame.q))
+    }
+    if !layout.complete && !a.split {
+        let warning = JObj.new()
+        warning.put("code", jstr("pool.incomplete"))
+        warning.put("slots", ju64(if a.search { a.limit } else { layout.slots.len() }))
+        b.warnings.push(warning.build())
+    }
+    if !a.free && !layout.loose.is_empty() {
+        let sets = Vec.new<std.json.Value>()
+        for m in layout.loose { sets.push(m.to_json()) }
+        let warning = JObj.new()
+        warning.put("code", jstr("unanchored"))
+        warning.put("sets", jlist(move sets))
+        b.warnings.push(warning.build())
+    }
+    let initial = Vec.new<std.json.Value>()
+    for owner in b.owners { initial.push(jclone(owner)) }
+    let dispatch = JObj.new()
+    dispatch.put("now", cook_pad(move initial, N, jnull()))
+    dispatch.put("supported", layout.static_mask.to_json())
+    dispatch.put("pins", a.pins.to_json())
+    dispatch.put("goalPins", a.pins.to_json())
+    dispatch.put("poolSize", ju64(layout.slots.len()))
+    dispatch.put("load", ju64(layout.loose.len()))
+    dispatch.put("members", cook_pad(move members, P, PartSet.sized(n).to_json()))
+    dispatch.put("bodies", cook_pad(move bodies, P, jnull()))
+    dispatch.put("centre", cook_pad(move centres, P, jvec3_f64(COOK_ZERO)))
+    dispatch.put("orientation", cook_pad(move rotations, P, jvec4_f64(COOK_UNIT)))
+    let records = JObj.new()
+    records.put("Collection", cook_collection(a, revision))
+    records.put("Links", cook_links(a))
+    records.put("Dispatch", dispatch.build())
+    records.put("History", jobj_empty())
+    records.put("ContactTail", jobj_empty())
+    records.put("Scheduled", jobj_empty())
+    cook_debris(mut records, a, revision)?
+    let components = records.build()
+    let actors = b.entities.len() + (if a.support is .Some(_) { 1u64 } else { 0u64 })
+    let probe = cook_probe(a, components, move b.entities)?
+    cook_append(mut b.records, a.name, move components)
+    let binding = JObj.new()
+    binding.put("target", jstr(a.name))
+    binding.put("source", jstr(source))
+    binding.put("controller", cook_controller(a, revision, move b.declared))
+    binding.put("records", b.records.build())
+    binding.put("actors", b.actors.build())
+    binding.put("publication", b.publication.build())
+    binding.put("allConnectedSubsets", jbool(layout.complete))
+    binding.put("initialOwners", jlist(move b.owners))
+    binding.put("slots", ju64(layout.slots.len()))
+    binding.put("keys", jlist(move keys))
+    binding.put("anchors", jlist(move hold))
+    let report = JObj.new()
+    report.put("ok", jbool(true))
+    report.put("id", jstr(a.name))
+    report.put("revision", ju32(revision))
+    report.put("hash", jstr(source))
+    report.put("parts", ju64(n))
+    report.put("joins", ju64(a.joins.len()))
+    report.put("massKg", jf64(intact.mass))
+    report.put("volumeM3", jf64(intact.volume))
+    report.put("massCentre", jvec3_f64(intact.centre))
+    report.put("estimatedTriangles", ju64(b.parts * 12u64))
+    report.put("slots", ju64(layout.slots.len()))
+    report.put("active", ju64(layout.loose.len()))
+    report.put("actors", ju64(actors))
+    report.put("complete", jbool(layout.complete))
+    report.put("warnings", jlist(move b.warnings))
+    report.put("selection", jclone(layout.summary))
+    if a.collision == "compound" || a.parts[0u64].solid is .Some(_) {
+        let collision = JObj.new()
+        collision.put("policy", jstr(a.collision))
+        collision.put("convex", ju64(b.convex))
+        collision.put("box", ju64(b.names.len() - b.convex - b.compounds))
+        collision.put("fallback", jlist(move b.fallback))
+        if a.collision == "compound" { collision.put("compound", ju64(b.compounds)) }
+        report.put("collision", collision.build())
+    }
+    CookOutcome { binding: binding.build(), probe: move probe, report: report.build(),
+        hulls: b.hulls.build(), visible_placements: b.visible_placements }
+}
+
+
+fn cook_inspect_part(a: CookAssembly, base: CookLayout, args: std.json.Value) -> std.json.Value fails { DestructionError } {
+    let name = cook_id(jget(args, "part") ?? jnull(), "part")?
+    let idx = a.parts.len()
+    for i in 0u64..a.parts.len() { if a.parts[i].name == name { idx = i; break } }
+    if idx == a.parts.len() { fail destr_err("Unknown part") }
+    let p = a.parts[idx]
+    let row = JObj.new()
+    row.put("id", jstr(p.name))
+    row.put("key", ju32(p.key))
+    row.put("material", jstr(p.profile))
+    row.put("profile", jclone(p.physics))
+    row.put("origin", jclone(p.origin))
+    row.put("centre", jvec3_f64(p.centre))
+    row.put("size", jvec3_f64(p.size))
+    row.put("volumeM3", jf64(p.volume))
+    row.put("massKg", jf64(p.mass))
+    let paths = jget(base.summary, "paths") ?? jobj_empty()
+    row.put("path", jget(paths, name) ?? jnull())
+    let joins = Vec.new<std.json.Value>()
+    let responses = Vec.new<std.json.Value>()
+    for j in a.joins {
+        if j.a != idx && j.b != idx { continue }
+        joins.push(jclone(j.value))
+        let response = JObj.new()
+        response.put("id", jstr(j.label))
+        response.put("key", ju32(j.key))
+        response.put("material", jstr(j.material))
+        response.put("profile", jclone(j.physics))
+        response.put("origin", jclone(j.origin))
+        response.put("strength", jf64(j.strength))
+        let threshold = if jhas(j.value, "threshold") { "join/${j.label}" } else { jget_str(j.origin, "resistance") ?? "" }
+        response.put("thresholdSource", jstr(threshold))
+        responses.push(response.build())
+    }
+    row.put("joins", jlist(move joins))
+    row.put("responses", jlist(move responses))
+    row.build()
+}
+
+fn cook_project_joins(mut out: std.json.Value, a: CookAssembly, base: CookLayout, args: std.json.Value) fails { DestructionError } {
+    let failed = Vec.new<str>()
+    if cook_array(args, "failed", MAX_BONDS)? is .List { items } {
+        for i in 0u64..items.len() {
+            let .Some(name) = items[i].as_str() else { fail destr_err("Expected a join name") }
+            failed.push(name.clone())
+        }
+    }
+    let proj = cook_graph_layout(a, failed.view_of())?
+    let missing = Vec.new<std.json.Value>()
+    for m in proj.loose {
+        let found = false
+        for slot in base.slots { if slot.eq_set(m) { found = true; break } }
+        if !found { missing.push(m.to_json()) }
+    }
+    jset(mut out, "projection", move proj.summary)
+    jset(mut out, "missingOwners", jlist(move missing))
+    let rows = Vec.new<std.json.Value>()
+    for j in a.joins {
+        let row = JObj.new()
+        row.put("id", jstr(j.label))
+        row.put("key", ju32(j.key))
+        row.put("mask", cook_edge(j, a.parts.len()))
+        row.put("strength", jf64(j.strength))
+        row.put("area", jget(j.value, "area") ?? jf64(j.area))
+        row.put("point", jvec3_f64(j.centre))
+        row.put("material", jstr(j.material))
+        rows.push(row.build())
+    }
+    jset(mut out, "joins", jlist(move rows))
+}
+
+/// Products are independently consumable files. Keep their unprefixed
+/// public aliases in the command result for callers using the inline form.
+fn cook_products(mut out: std.json.Value, products: std.json.Value) {
+    for key in ["source","binding","probe","recipe","proxies","geometry","surfaces"] {
+        if !jhas(out, key) && jget(products, key) is .Some(v) { jset(mut out, key, move v) }
+    }
+    jset(mut out, "products", jclone(products))
+}

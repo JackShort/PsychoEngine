@@ -1,0 +1,202 @@
+/// One implementation for the hosted and direct gameplay bridges. Queries read
+/// a frozen tick. The script desk checks access before entering either bridge.
+namespace world
+
+fn Arcade.script_scene<P: PluginSet>(
+    mut a: Arcade, mut plugins: P, at: PluginTick, query: std.json.Value, actors: [ScriptActor] = [],
+) -> Result<str, str> {
+    let kind = if query.get_view("type") is .Some(t) { t.as_str() ?? "" } else { "" }
+    if kind == "terrain" { return a.scene_terrain(query) }
+    if kind == "atmosphere" { return a.scene_air(query, at.tick) }
+    if kind == "water" { return a.scene_water(plugins, query, at.tick) }
+    if kind == "bone" || kind == "hitRegions" { return a.scene_rig(kind, query) }
+    if kind == "previewMove" {
+        let .Some(id) = query.get_view("actor") else { return .Err("previewMove needs an actor") }
+        let .Some(actor) = id.as_str_view() else { return .Err("previewMove needs an actor") }
+        let .Some(raw) = query.get_view("value") else { return .Err("previewMove needs a value") }
+        let issues = Vec.new<Issue>()
+        let .Some(f) = Fields.of(raw.to_owned(), "value", mut issues) else { return .Err("previewMove needs a move object") }
+        let request = read_move(mut f)
+        f.end([], mut issues)
+        if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+        let movement = a.physics.move_and_slide(a.terrain, actor, request)?
+        let jb = JsonBuf.with_capacity(512u64)
+        push_movement_json(mut jb, movement)
+        return .Ok(jb.into_str())
+    }
+    if kind == "route" || kind == "routeCheck" || kind == "path" || kind == "reachable" {
+        let method = if kind == "routeCheck" { "check" } else { "route" }
+        return PluginSet.scene_route(mut plugins, method, query, at, mut a)
+    }
+    if kind == "spots" {
+        return PluginSet.scene_spots(plugins, query, at, a, actors)
+    }
+    let hits = a.query_physics(scene_physics_question(query)?)?
+    .Ok(hits_json(hits.view_of()))
+}
+
+fn Arcade.scene_rig(a: Arcade, kind: str, query: std.json.Value) -> Result<str, str> {
+    let .Some(av) = query.get_view("actor") else { return .Err("${kind} needs an actor") }
+    let .Some(actor) = av.as_str_view() else { return .Err("${kind} needs an actor") }
+    if kind == "bone" {
+        let bone = if query.get_view("bone") is .Some(bv) { bv.as_str() ?? "" }
+            else if query.get_view("node") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+        if bone.is_empty() { return .Err("bone needs a bone name") }
+        return .Ok(encode_bone_transform_json(a.animated_catalog.bone_world(actor, bone, a.poses)))
+    }
+    let regions = a.animated_catalog.actor_hit_regions(actor, a.physics, a.poses)
+    .Ok(encode_posed_hit_regions_json(regions.view_of()))
+}
+
+/// Use the same water owner and the same start-of-tick time as the solver.
+/// A dry patch in a bounded water field must stay dry over legacy sea terrain.
+fn Arcade.scene_water<P: PluginSet>(a: Arcade, plugins: P, query: std.json.Value, tick: u32) -> Result<str, str> {
+    let field = if query.get_view("point") is .Some(_) { "point" } else { "at" }
+    let p = scene_point3(query, field)?
+    pe_plugin.validate_water_point(p) catch { _ => return .Err("water point must contain finite XYZ coordinates within ±10000 m") }
+    let seconds = if tick == 0u32 { 0.0f32 } else { (tick - 1u32).to_f32() / 60.0f32 }
+    let floor = a.terrain.ground(p[0u64], p[2u64])
+    if floor is .Some(h) && p[1u64] < h { return .Ok("null") }
+    let s = if PluginSet.has_own_water(plugins) {
+        let .Some(sample) = PluginSet.surface_at(plugins, pe_math.Vec3.from_array(p), seconds) else { return .Ok("null") }
+        sample
+    } else {
+        if !a.terrain.water_at(p[0u64], p[2u64]) { return .Ok("null") }
+        let sample = pe_plugin.WaterSurfaceSample.default()
+        sample.height = a.water_y
+        sample.kind = if a.terrain.water == .Sea { 1u8 } else { 3u8 }
+        sample
+    }
+    let normal = pe_plugin.validate_water_sample(s) catch { _ => return .Err("invalid water surface sample") }
+    if floor is .Some(h) && h >= s.height { return .Ok("null") }
+    let fall = s.is_waterfall || s.kind == 4u8
+    let depth = if fall || p[1u64] >= s.height { 0.0f32 } else { s.height - p[1u64] }
+    let jb = JsonBuf.with_capacity(256u64)
+    jb.push_raw("{\"height\":"); jb.push_f32(s.height)
+    jb.push_raw(",\"normal\":"); jb.push_f32_3(normal.to_array())
+    jb.push_raw(",\"velocity\":"); jb.push_f32_3(s.velocity.to_array())
+    jb.push_raw(",\"depth\":"); jb.push_f32(depth)
+    jb.push_raw(",\"waterDepth\":")
+    if fall { jb.push_raw("0") } else if floor is .Some(h) { jb.push_f32(s.height - h) } else { jb.push_raw("null") }
+    jb.push_raw(",\"foam\":"); jb.push_f32(pe_math.f32_clamp(s.foam, 0.0f32, 1.0f32))
+    jb.push_raw(",\"wake\":"); jb.push_f32(pe_math.f32_clamp(s.wake, 0.0f32, 1.0f32))
+    jb.push_raw(",\"edge\":"); jb.push_f32(s.edge)
+    jb.push_raw(",\"kind\":"); jb.push_str(pe_plugin.water_kind_name(s))
+    jb.push_raw(",\"submerged\":"); jb.push_bool(depth > 0.0f32)
+    jb.push_raw(",\"seconds\":"); jb.push_f32(seconds)
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+fn scene_physics_question(query: std.json.Value) -> Result<PhysicsQuery, str> {
+    let issues = Vec.new<Issue>()
+    if PhysicsQuery.from_json(query.clone(), "query", mut issues) is .Some(q) { return .Ok(move q) }
+    if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+    .Err("invalid physics query")
+}
+
+/// Shared by deferred queries in one tick. Only animated region links need
+/// interpolated bones. Only moved actors need a previous transform.
+struct SceneCasts {
+    previous: pe_codec.SortedMap<([f32; 3], [f32; 4])> = pe_codec.SortedMap.new<([f32; 3], [f32; 4])>()
+    have_previous: bool = false
+    at: Option<f32> = .None
+    regions: Vec<ActorRegions> = Vec.new<ActorRegions>()
+}
+
+pub fn Arcade.query_physics(a: Arcade, q: PhysicsQuery) -> Result<Vec<Hit>, str> {
+    let casts = SceneCasts {}
+    casts.ask(a, q)
+}
+
+fn SceneCasts.ask(mut casts: SceneCasts, a: Arcade, q: PhysicsQuery) -> Result<Vec<Hit>, str> {
+    let (include, time) = match q {
+        .Ray { filter, .. } => (filter.hit_regions, filter.subtick)
+        .Sweep { filter, .. } => (filter.hit_regions, filter.subtick)
+        .Overlap { filter, .. } => (filter.hit_regions, filter.subtick)
+    }
+    let t = time ?? 1.0f32
+    if !std.f32.is_finite(t) || t < 0.0f32 || t > 1.0f32 {
+        return .Err("subtick fraction must be a finite number in 0..1")
+    }
+    // The animation cache in the reference engine uses thousandths of a tick.
+    let alpha = std.f32.round(t * 1000.0f32) / 1000.0f32
+    let links = a.physics.config.hit_regions
+    let regions = include && !links.is_empty()
+    if regions && casts.at != .Some(alpha) {
+        if alpha == 1.0f32 {
+            casts.regions = a.animated_catalog.active_hit_regions(a.physics, a.poses)
+        } else {
+            let sampled = Poses.new()
+            for i in 0u64..links.len() {
+                let id = links[i].actor
+                if sampled.contains(id) { continue }
+                let .Some(who) = a.poses.ref_of(id) else { continue }
+                let .Some(place) = a.poses.place_of(who) else { continue }
+                let .Some(now) = a.poses.val_at_view(place) else { continue }
+                let .Some(old) = a.poses.before_at(place) else { continue }
+                sampled.set(id, now.sample(old, a.poses.seconds_before(place), alpha))
+            }
+            casts.regions = a.animated_catalog.active_hit_regions(a.physics, sampled)
+        }
+        casts.at = .Some(alpha)
+    }
+    if t < 1.0f32 {
+        if alpha < 1.0f32 && !casts.have_previous {
+            a.poses.previous_transforms(mut casts.previous)
+            casts.have_previous = true
+        }
+        let selected: Option<[ActorRegions]> = if regions { .Some(casts.regions.view_of()) } else { .None }
+        return a.physics.query_subtick(a.terrain, q, alpha.to_f64(), casts.previous, selected)
+    }
+    if regions { return a.physics.query_with_hit_regions(a.terrain, q, casts.regions.view_of()) }
+    a.physics.query(a.terrain, q)
+}
+
+
+priv fn bridge_intern_name(mut names: Vec<str>, text: str) -> u32 {
+    for i in 0u64..names.len() {
+        if names[i] == text { return (i + 1u64).to_u32() }
+    }
+    names.push(text.clone())
+    names.len().to_u32()
+}
+
+fn Arcade.script_ray(a: Arcade, plan: ScriptPlan, row: pe.CastRow, mut names: Vec<str>) -> Result<Vec<pe.RayHit>, str> {
+    let filter = QueryFilter {
+        layer: row.layer
+        mask: row.mask
+        hit_regions: (row.flags & pe.CAST_REGIONS) != 0u32
+        subtick: if (row.flags & pe.CAST_TIMED) != 0u32 { .Some(row.subtick) } else { .None }
+        ignore: if row.ignore != pe.NONE && row.ignore.to_u64() < plan.actors.len() {
+            .Some(plan.actors[row.ignore.to_u64()].id.clone())
+        } else { .None }
+        sensors: (row.flags & pe.CAST_SENSORS) != 0u32
+        terrain: (row.flags & pe.CAST_TERRAIN) != 0u32
+        limit: row.limit.to_u64()
+    }
+    let found = a.query_physics(
+        .Ray { origin: row.origin, direction: row.direction, distance: row.distance, filter },
+    )?
+    let out = Vec.with_capacity<pe.RayHit>(found.len())
+    for i in 0u64..found.len() {
+        let h = found[i]
+        let actor_idx = plan.names.get_cloned(h.id) ?? pe.NONE
+        let gen = if actor_idx != pe.NONE {
+            match a.poses.ref_of(h.id) { .Some(aid) => aid.generation, .None => 1u32 }
+        } else { 0u32 }
+        let surf_word: u32 = match h.surface { .Some(s) if !s.is_empty() => bridge_intern_name(mut names, s), _ => 0u32 }
+        let reg_word: u32 = match h.hit_region { .Some(r) if !r.is_empty() => bridge_intern_name(mut names, r), _ => 0u32 }
+        let bone_word: u32 = match h.bone { .Some(b) if !b.is_empty() => bridge_intern_name(mut names, b), _ => 0u32 }
+        let uv_val: [f32; 2] = h.uv ?? [0.0f32, 0.0f32]
+        let hit_flags: u32 = (if h.sensor { 1u32 } else { 0u32 }) | (if h.uv is .Some(_) { 2u32 } else { 0u32 })
+        out.push(pe.RayHit {
+            actor: actor_idx, generation: gen, flags: hit_flags, triangle: h.triangle ?? pe.NONE
+            point: h.point, distance: h.distance, normal: h.normal, fraction: h.fraction, penetration: h.penetration
+            part: match h.part { .Some(p) => p.to_u32(), .None => pe.NONE }
+            section: h.section ?? pe.NONE
+            surface: surf_word, uv: uv_val, hit_region: reg_word, bone: bone_word
+        })
+    }
+    .Ok(move out)
+}

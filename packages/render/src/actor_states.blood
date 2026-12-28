@@ -21,6 +21,7 @@ priv struct PoseLook {
     visible: bool
     sections: u32
     sort_offset: f32
+    billboard: Option<world.Billboard>
     wear: ActorWear
 }
 
@@ -28,7 +29,7 @@ priv struct PoseLook {
 priv fn PoseLook.of(p: world.ActorPose) -> PoseLook {
     PoseLook {
         translation: p.at.translation, rotation: p.at.rotation, scale: p.at.scale, tint: p.tint, emission: p.emission, opacity: p.opacity, visible: p.visible
-        sections: p.section_mask, sort_offset: p.sort_offset
+        sections: p.section_mask, sort_offset: p.sort_offset, billboard: p.billboard
         wear: ActorWear {
             roughness: p.roughness, metallic: p.metallic, wetness: p.wetness, wetness_direct: p.wetness_direct, layer_blend: p.layer_blend, layer_offset: p.layer_blend_offset
         }
@@ -48,9 +49,13 @@ priv fn PoseLook.state(p: PoseLook) -> ActorState {
     place.opacity = p.opacity
     place.sections = p.sections
     place.sort_offset = p.sort_offset
+    place.billboard = p.billboard
     place.wear = p.wear
     place
 }
+
+/// The staged path tracer and raster presenter consume the same pose fields.
+fn ActorState.from_pose(p: world.ActorPose) -> ActorState { PoseLook.of(p).state() }
 
 /// Blending two equal values may still change their last bit, and another one for every `t`. So these stay.
 @inline
@@ -84,7 +89,7 @@ priv fn PoseLook.between(a: PoseLook, b: PoseLook, t: f32) -> ActorState {
     ActorState {
         translation: mixed_pose(a.translation, b.translation, t), rotation: turned, scale: mixed_pose(a.scale, b.scale, t), tint: mixed_pose(a.tint, b.tint, t)
         emission: a.emission + (b.emission - a.emission) * t, opacity: a.opacity + (b.opacity - a.opacity) * t
-        sections: b.sections, sort_offset: a.sort_offset + (b.sort_offset - a.sort_offset) * t, wear: a.wear.between(b.wear, t)
+        sections: b.sections, sort_offset: a.sort_offset + (b.sort_offset - a.sort_offset) * t, billboard: b.billboard, wear: a.wear.between(b.wear, t)
     }
 }
 
@@ -100,6 +105,9 @@ priv const NO_PLACE: u32 = std.u32.MAX
 pub struct ActorStates {
     /// For `InstanceLists.prepare`
     pub rows: Vec<ActorState>
+    /// Only the transformed fields of the last headset picture. Keep these
+    /// apart from pose interpolation and piece/joint state.
+    tracked: Vec<TrackedRow> = []
     /// Whom each row belongs to, sorted
     ids: Vec<str>
     /// Where the map of poses has each of them, or `NO_PLACE`, and who is at each place of that map
@@ -240,12 +248,16 @@ priv fn ActorStates.follow(mut s: ActorStates, k: u64, poses: world.Poses) {
 
 /// The world has gone on by a tick. It knows who changed, and nobody else is looked at but those that
 /// moved until now. Call this after each tick, also if no picture lies between two of them.
-pub fn ActorStates.tick(mut s: ActorStates, poses: world.Poses) {
+pub fn ActorStates.tick(mut s: ActorStates, poses: world.Poses, projected: bool = false) {
+    s.restore_tracking()
     s.shown = .None
-    if poses.reordered() || s.at_place.len() != poses.len() {
+    if projected || poses.reordered() || s.at_place.len() != poses.len() {
         s.place(poses)
         s.moving.clear()
-        for k in 0u64..s.ids.len() { s.follow(k, poses) }
+        for k in 0u64..s.ids.len() {
+            if projected { s.stir(k) }
+            s.follow(k, poses)
+        }
         return
     }
     std.mem.swap(mut s.moving, mut s.moved)
@@ -266,6 +278,7 @@ pub fn ActorStates.tick(mut s: ActorStates, poses: world.Poses) {
 /// Puts everyone where they are in a picture, `t` of the way from the last tick but one to the last, and
 /// says how many rows it wrote.
 pub fn ActorStates.blend(mut s: ActorStates, t: f32) -> u64 {
+    s.restore_tracking()
     let part = pe_math.f32_clamp(t, 0.0f32, 1.0f32)
     if s.shown == .Some(part) { return 0u64 }
     s.shown = .Some(part)
@@ -297,7 +310,43 @@ fn ActorStates.seconds(s: ActorStates, row: u64, poses: world.Poses) -> f32 {
 /// through all of them, in the order that `set_actors` took.
 pub fn InstanceLists.repaint(mut l: InstanceLists, actor: u64, part: u64, move paints: Vec<PiecePaint>) -> Vec<PiecePaint> {
     let (g, a) = (actor / ACTORS_PER_GROUP, actor % ACTORS_PER_GROUP)
+    l.groups[g].props.invalidate(a)
     let old = std.mem.replace(mut l.groups[g].actors[a].parts[part].paints, move paints)
     l.groups[g].actors[a].forget()
     old
+}
+
+@derive(Copy)
+priv struct TrackedRow {
+    row: u64
+    at: pe_math.Vec3
+    rotation: pe_math.Quat
+}
+
+fn ActorStates.track(mut s: ActorStates, frame: XrOverrides) {
+    for i in 0u64..frame.changes.len() {
+        let .Some(id) = frame.changes.key_at(i) else { continue }
+        let .Some(row) = s.row_of(id) else { continue }
+        if !s.rows[row].known { continue }
+        let .Some(change) = frame.changes.get_view(id) else { continue }
+        let at = s.rows[row].translation
+        let rotation = s.rows[row].rotation
+        s.tracked.push(TrackedRow { row, at, rotation })
+        let shown = change.apply(at, rotation)
+        s.rows[row].translation = shown.p
+        s.rows[row].rotation = shown.q
+        s.stir(row)
+    }
+}
+
+/// Restore before the next tick *or* picture (including identical alpha),
+/// so hand loss cannot leave a resting or interpolated actor suspended.
+priv fn ActorStates.restore_tracking(mut s: ActorStates) {
+    for i in 0u64..s.tracked.len() {
+        let saved = s.tracked[i]
+        s.rows[saved.row].translation = saved.at
+        s.rows[saved.row].rotation = saved.rotation
+        s.stir(saved.row)
+    }
+    s.tracked.clear()
 }

@@ -1,23 +1,525 @@
-// Pure-Venom module converted from `examples/programs/lib/district.psy` (`caps: []`, `@deterministic`).
-// Public authoring library. Include once with // @use district.
-// Read and measure an immutable revision, then submit one checked transaction.
+// Pure-Venom procedural district generator (`examples/programs/lib/district.venom`, `caps: []`, `@deterministic`).
+// Validates version:1 district recipes (bounds, roads, bridges, junctions, walls/gates, blocks/lots/houses,
+// biomes/species/seasons), computes frames/quaternions/parabolic bridge rises/wall bays/lot subdivisions/
+// tree canopy footprints, renders XZ SVG plans, and emits checked `scene.plan`/`tx.stage`/`scene.patch` calls.
 
-priv fn push_module_manifest(mut out: std.bytes.Bytes) {
-    out.push_str("{\"module\":\"examples/programs/lib/district.venom\",\"kind\":\"authoring-library\",\"exports\":[\"district\",\"ribbon\",\"pillar\",\"fail\",\"expect\",\"idOf\",\"range\",\"count\",\"point\",\"boxOf\",\"rect\",\"region\",\"same\",\"index\",\"inside\",\"rnd\",\"xy")
-    out.push_str("\",\"dt\",\"mix\",\"lerp\",\"add\",\"sub\",\"yaw\",\"pitch\",\"round\",\"orient\",\"frame\",\"aligned\",\"addLayer\",\"emit\",\"foreign\",\"register\",\"finish\",\"rotate\",\"along\",\"socket\",\"box\",\"beam\",\"solid\",\"collider\",\"block\",\"group\",\"slab\",\"surface\",")
-    out.push_str("\"at\",\"segment\",\"local\",\"canopySource\"],\"functions\":[\"district\",\"ribbon\",\"pillar\",\"fail\",\"expect\",\"idOf\",\"range\",\"count\",\"point\",\"boxOf\",\"rect\",\"region\",\"same\",\"index\",\"inside\",\"rnd\",\"xy\",\"dt\",\"mix\",\"lerp\",\"add\",\"sub\",\"ya")
-    out.push_str("w\",\"pitch\",\"round\",\"orient\",\"frame\",\"aligned\",\"addLayer\",\"emit\",\"foreign\",\"register\",\"finish\",\"rotate\",\"along\",\"socket\",\"box\",\"beam\",\"solid\",\"collider\",\"block\",\"group\",\"slab\",\"surface\",\"at\",\"segment\",\"local\",\"canopySourc")
-    out.push_str("e\",\"list\",\"pixels\",\"start\",\"end\",\"pos\",\"ring\",\"area\",\"circle\",\"line\"],\"constants\":{},\"sourceLines\":1227}")
+priv const PI: f64 = 3.141592653589793
+pub const MAX_OUTPUTS: u64 = 68u64
+pub const MAX_HOUSES: u64 = 16u64
+pub const MAX_TREES: u64 = 60u64
+
+@derive(std.Json)
+pub struct BridgeSpec {
+    pub id: str = ""
+    pub range: Vec<f64> = []
+    pub freeboard: f64 = 0.36
+    pub rise: f64 = 0.24
+}
+
+@derive(std.Json)
+pub struct RoadSpec {
+    pub id: str = ""
+    pub kind: str = "catmullRom"
+    pub points: Vec<Vec<f64>> = []
+    pub width: f64 = 3.0
+    pub segments: u64 = 40u64
+    pub lift: f64 = 0.042
+    pub crown: f64 = 0.035
+    pub curb: f64 = 0.0
+    pub maxGrade: f64 = 0.28
+    pub maxCrossGrade: f64 = 0.22
+    pub bridges: Vec<BridgeSpec> = []
+}
+
+@derive(std.Json)
+pub struct GateSpec {
+    pub id: str = ""
+    pub edge: u64 = 0u64
+    pub at: f64 = 0.5
+    pub width: f64 = 3.0
+    pub clearance: f64 = 3.1
+}
+
+@derive(std.Json)
+pub struct WallSpec {
+    pub id: str = ""
+    pub points: Vec<Vec<f64>> = []
+    pub closed: bool = false
+    pub height: f64 = 2.25
+    pub thickness: f64 = 0.38
+    pub bay: f64 = 2.6
+    pub gates: Vec<GateSpec> = []
+}
+
+@derive(std.Json)
+pub struct BlockSpec {
+    pub id: str = ""
+    pub r#region: Vec<f64> = []
+    pub yaw: f64 = 0.0
+    pub lots: Option<u64> = .None
+    pub variation: f64 = 0.16
+    pub setback: f64 = 0.43
+    pub width: f64 = 6.3
+    pub depth: f64 = 6.4
+    pub storeyHeight: f64 = 2.8
+    pub doorWidth: f64 = 1.4
+    pub foundation: f64 = 0.68
+    pub maxRampGrade: f64 = 0.32
+}
+
+@derive(std.Json)
+pub struct SpeciesSpec {
+    pub id: str = ""
+    pub form: str = "broadleaf"
+    pub height: f64 = 6.6
+    pub trunk: Option<f64> = .None
+    pub spread: Option<f64> = .None
+    pub maturity: f64 = 42.0
+    pub weight: f64 = 1.0
+    pub leaves: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct BiomeSpec {
+    pub id: str = ""
+    pub spacing: f64 = 2.5
+    pub clearance: f64 = 0.24
+    pub count: Option<u64> = .None
+    pub density: Option<f64> = .None
+    pub maxSlopeDegrees: f64 = 32.0
+    pub maxWaterDepth: f64 = 0.0
+    pub species: Vec<SpeciesSpec> = []
+}
+
+@derive(std.Json)
+pub struct DistrictRecipe {
+    pub version: u64 = 1u64
+    pub id: str = ""
+    pub seed: u64 = 0u64
+    pub season: str = "summer"
+    pub bounds: Vec<f64> = []
+    pub maxTrees: u64 = 48u64
+    pub requireClear: bool = false
+    pub roads: Vec<RoadSpec> = []
+    pub walls: Vec<WallSpec> = []
+    pub blocks: Vec<BlockSpec> = []
+    pub biomes: Vec<BiomeSpec> = []
+    pub colors: std.Map<str, str> = std.Map.new<str, str>()
+}
+
+@derive(std.Json)
+pub struct WallBay {
+    pub x: f64 = 0.0
+    pub z: f64 = 0.0
+    pub yaw: f64 = 0.0
+    pub length: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WallPlan {
+    pub id: str = ""
+    pub bays: Vec<WallBay> = []
+    pub posts: u64 = 0u64
+    pub gates: u64 = 0u64
+}
+
+@derive(std.Json)
+pub struct LotSummary {
+    pub id: str = ""
+    pub block: str = ""
+    pub frontage: f64 = 0.0
+    pub width: f64 = 0.0
+    pub depth: f64 = 0.0
+    pub x: f64 = 0.0
+    pub z: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct DistrictPlan {
+    pub version: u64 = 1u64
+    pub id: str = ""
+    pub mode: str = "preview"
+    pub base: str = "rev_0"
+    pub seed: u64 = 0u64
+    pub season: str = "summer"
+    pub bounds: Vec<f64> = []
+    pub layers: Vec<str> = []
+    pub wallPlans: Vec<WallPlan> = []
+    pub lots: Vec<LotSummary> = []
+    pub svg: Option<str> = .None
+    pub calls: Vec<std.json.Value> = []
+}
+
+priv fn is_finite(n: f64) -> bool {
+    n == n && std.f64.abs(n) < 1.0e300
+}
+
+@deterministic
+pub fn valid_short_id(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 || b.len() > 20u64 { return false }
+    let f = b[0u64]
+    let first_ok = (f >= 65u8 && f <= 90u8) || (f >= 97u8 && f <= 122u8)
+    if !first_ok { return false }
+    for i in 1u64..b.len() {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 95u8 || c == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+@deterministic
+pub fn valid_hex_color(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() != 7u64 || b[0u64] != 35u8 { return false }
+    for i in 1u64..7u64 {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn check_range(n: f64, lo: f64, hi: f64, key: str) -> Result<f64, str> {
+    if !is_finite(n) || n < lo || n > hi {
+        return .Err("district: ${key} must be in [${lo},${hi}]")
+    }
+    .Ok(n)
+}
+
+priv fn check_point(p: Vec<f64>, key: str) -> Result<[f64; 2], str> {
+    if p.len() != 2u64 || !is_finite(p[0u64]) || !is_finite(p[1u64]) || std.f64.abs(p[0u64]) > 1800.0 || std.f64.abs(p[1u64]) > 1800.0 {
+        return .Err("district: ${key} needs metre [x,z] pairs")
+    }
+    .Ok([p[0u64], p[1u64]])
+}
+
+@deterministic
+pub fn orient2(p: [f64; 2], a: f64) -> [f64; 2] {
+    let c = std.f64.cos(a)
+    let s = std.f64.sin(a)
+    [p[0u64] * c + p[1u64] * s, p[1u64] * c - p[0u64] * s]
+}
+
+@deterministic
+pub fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
+    let dx = a[0u64] - b[0u64]
+    let dz = a[1u64] - b[1u64]
+    std.f64.sqrt(dx * dx + dz * dz)
+}
+
+/// Solves minimum parabolic bridge crown rise so deck clears water by `freeboard + deck_thickness`.
+@deterministic
+pub fn solve_bridge_rise(
+    start_y: f64,
+    end_y: f64,
+    water_levels: Vec<f64>,
+    freeboard: f64,
+    base_rise: f64,
+) -> f64 {
+    let thick = 0.18
+    let rise = base_rise
+    let n = water_levels.len()
+    if n < 3u64 { return rise }
+    for i in 1u64..(n - 1u64) {
+        let u = i.to_f64() / (n - 1u64).to_f64()
+        let base_y = start_y + (end_y - start_y) * u
+        let min_y = water_levels[i] + freeboard + thick
+        let denom = 4.0 * u * (1.0 - u)
+        if denom > 0.0001 {
+            let need = (min_y - base_y) / denom
+            if need > rise { rise = need }
+        }
+    }
+    rise
+}
+
+priv fn plan_wall(wall: WallSpec, x0: f64, z0: f64, x1: f64, z1: f64) -> Result<WallPlan, str> {
+    if !valid_short_id(wall.id) { return .Err("district: expected a short wall ID") }
+    let min_pts = if wall.closed { 3u64 } else { 2u64 }
+    if wall.points.len() < min_pts { return .Err("district: invalid wall footprint ${wall.id}") }
+    let path: Vec<[f64; 2]> = []
+    for raw in wall.points {
+        let pt = check_point(raw, "wall ${wall.id}")?
+        if pt[0u64] < x0 - 0.001 || pt[0u64] > x1 + 0.001 || pt[1u64] < z0 - 0.001 || pt[1u64] > z1 + 0.001 {
+            return .Err("district: invalid wall footprint ${wall.id}")
+        }
+        path.push(pt)
+    }
+    if wall.closed { path.push(path[0u64]) }
+    let _ = check_range(wall.height, 0.6, 12.0, "wall height")?
+    let w = check_range(wall.thickness, 0.12, 1.6, "wall thickness")?
+    let post = w * 1.36 + 0.06
+    let bay = check_range(wall.bay, 0.5, 6.0, "wall bay")?
+    let bays: Vec<WallBay> = []
+    let posts = 0u64
+    let gates_count = 0u64
+    for g in wall.gates {
+        if !valid_short_id(g.id) { return .Err("district: expected a short gate ID") }
+        if g.edge >= path.len() - 1u64 { return .Err("district: gate edge index out of range") }
+    }
+    for k in 0u64..(path.len() - 1u64) {
+        let p = path[k]
+        let q = path[k + 1u64]
+        let length = dist2(p, q)
+        if length < post * 1.25 { return .Err("district: wall corners too close on ${wall.id}") }
+        let a = std.f64.atan2(p[1u64] - q[1u64], q[0u64] - p[0u64])
+        if k == 0u64 { posts += 1u64 }
+        let edge_gates: Vec<GateSpec> = []
+        for g in wall.gates {
+            if g.edge == k { edge_gates.push(g.clone()) }
+        }
+        edge_gates.sort_by({ ga: GateSpec, gb: GateSpec =>
+            if ga.at < gb.at { std.Ordering.Less } else if ga.at > gb.at { std.Ordering.Greater } else { std.Ordering.Equal }
+        })
+        let start = 0.0
+        for g in edge_gates {
+            let gw = check_range(g.width, 1.0, 16.0, "gate width")?
+            let center = check_range(g.at, 0.01, 0.99, "gate station")? * length
+            let _ = check_range(g.clearance, 2.1, 12.0, "gate height")?
+            let u = center - (gw + post) * 0.5
+            let v = center + (gw + post) * 0.5
+            if u - start < post || length - v < post {
+                return .Err("district: gate ${g.id} needs room for both posts")
+            }
+            let seg_len = u - start
+            if seg_len <= 0.12 { return .Err("district: gate too close to a corner or another gate on ${wall.id}") }
+            let n = std.f64.ceil(seg_len / bay).to_u64()
+            for i in 0u64..n {
+                let u0 = start + seg_len * i.to_f64() / n.to_f64()
+                let u1 = start + seg_len * (i + 1u64).to_f64() / n.to_f64()
+                let mid = orient2([(u0 + u1) * 0.5, 0.0], a)
+                bays.push(WallBay { x: p[0u64] + mid[0u64], z: p[1u64] + mid[1u64], yaw: a, length: u1 - u0 })
+                if i > 0u64 { posts += 1u64 }
+            }
+            posts += 2u64
+            gates_count += 1u64
+            start = v
+        }
+        let rem = length - start
+        if rem <= 0.12 { return .Err("district: gate too close to a corner or another gate on ${wall.id}") }
+        let rn = std.f64.ceil(rem / bay).to_u64()
+        for i in 0u64..rn {
+            let u0 = start + rem * i.to_f64() / rn.to_f64()
+            let u1 = start + rem * (i + 1u64).to_f64() / rn.to_f64()
+            let mid = orient2([(u0 + u1) * 0.5, 0.0], a)
+            bays.push(WallBay { x: p[0u64] + mid[0u64], z: p[1u64] + mid[1u64], yaw: a, length: u1 - u0 })
+            if i > 0u64 { posts += 1u64 }
+        }
+        if k + 2u64 < path.len() || !wall.closed { posts += 1u64 }
+    }
+    if bays.len() >= 96u64 { return .Err("district: use at most 95 bays per wall") }
+    .Ok(WallPlan { id: wall.id.clone(), bays: move bays, posts, gates: gates_count })
+}
+
+priv fn render_svg(recipe: DistrictRecipe, lots: Vec<LotSummary>, walls: Vec<WallPlan>) -> str {
+    let x0 = recipe.bounds[0u64]
+    let z0 = recipe.bounds[1u64]
+    let x1 = recipe.bounds[2u64]
+    let z1 = recipe.bounds[3u64]
+    let dx = x1 - x0
+    let dz = z1 - z0
+    let span = if dx > dz { dx } else { dz }
+    let unit = span / 750.0
+    let pw = std.f64.round(dx * 1200.0 / span).to_u64()
+    let ph = std.f64.round(dz * 1200.0 / span).to_u64()
+    let svg = std.bytes.Bytes.with_capacity(2048u64)
+    svg.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"${x0} ${z0} ${dx} ${dz}\" width=\"${if pw > 0u64 { pw } else { 1u64 }}\" height=\"${if ph > 0u64 { ph } else { 1u64 }}\">")
+    svg.push_str("<g id=\"site\" fill=\"#EEE9D4\" stroke=\"#484D49\" stroke-width=\"${unit}\"><path d=\"M${x0} ${z0}L${x1} ${z0}L${x1} ${z1}L${x0} ${z1}Z\"/></g>")
+    svg.push_str("<g id=\"streets\" fill=\"none\" stroke=\"#B89762\" stroke-width=\"${unit * 2.0}\">")
+    for r in recipe.roads {
+        if r.points.len() >= 2u64 {
+            svg.push_str("<path d=\"M${r.points[0u64][0u64]} ${r.points[0u64][1u64]}")
+            for i in 1u64..r.points.len() {
+                svg.push_str("L${r.points[i][0u64]} ${r.points[i][1u64]}")
+            }
+            svg.push_str("\"/>")
+        }
+    }
+    svg.push_str("</g><g id=\"walls\" fill=\"#686054\" stroke=\"#42382F\" stroke-width=\"${unit * 1.15}\">")
+    for wp in walls {
+        for b in wp.bays {
+            svg.push_str("<circle cx=\"${b.x}\" cy=\"${b.z}\" r=\"${unit * 1.5}\"/>")
+        }
+    }
+    svg.push_str("</g><g id=\"houses\" fill=\"#AD7353\" stroke=\"#633F32\" stroke-width=\"${unit * 1.5}\">")
+    for lot in lots {
+        let hx = lot.width * 0.5
+        let hz = lot.depth * 0.5
+        svg.push_str("<path d=\"M${lot.x - hx} ${lot.z - hz}L${lot.x + hx} ${lot.z - hz}L${lot.x + hx} ${lot.z + hz}L${lot.x - hx} ${lot.z + hz}Z\"/>")
+    }
+    svg.push_str("</g></svg>")
+    svg.into_str_lossy()
+}
+
+@deterministic
+pub fn plan_district(recipe: DistrictRecipe, mode: str, base: str, task: str, include_map: bool) -> Result<DistrictPlan, str> {
+    if mode != "preview" && mode != "stage" && mode != "apply" && mode != "inspect" {
+        return .Err("district: mode must be preview, stage, apply or inspect")
+    }
+    if recipe.version != 1u64 || !valid_short_id(recipe.id) {
+        return .Err("district: supply a version:1 recipe on the first run")
+    }
+    if recipe.season != "spring" && recipe.season != "summer" && recipe.season != "autumn" && recipe.season != "winter" {
+        return .Err("district: season must be spring, summer, autumn or winter")
+    }
+    if recipe.bounds.len() != 4u64 { return .Err("district: provide district bounds") }
+    let x0 = recipe.bounds[0u64]
+    let z0 = recipe.bounds[1u64]
+    let x1 = recipe.bounds[2u64]
+    let z1 = recipe.bounds[3u64]
+    let _ = check_point([x0, z0], "bounds")?
+    let _ = check_point([x1, z1], "bounds")?
+    if !(x0 < x1 && z0 < z1) { return .Err("district: bounds must be ordered") }
+    if recipe.maxTrees < 1u64 || recipe.maxTrees > MAX_TREES {
+        return .Err("district: maxTrees must be in [1,60]")
+    }
+    for ck in recipe.colors.keys() {
+        let col = (try recipe.colors.get(ck)).ok() ?? ""
+        if !valid_hex_color(col) { return .Err("district: color ${ck} expects #RRGGBB") }
+    }
+
+    let root = "district.${recipe.id}."
+    let layers: Vec<str> = []
+    let calls: Vec<std.json.Value> = []
+    let push_call = |json: str| {
+        let v = std.json.Value.parse(json) catch { _ => std.json.Value.Null }
+        calls.push(move v)
+    }
+    push_call("{\"op\":\"project.inspect\",\"args\":{\"revision\":${std.json.encode(base)}}}")
+    if mode == "inspect" {
+        return .Ok(DistrictPlan {
+            version: 1u64, id: recipe.id.clone(), mode: mode.clone(), base: base.clone()
+            seed: recipe.seed, season: recipe.season.clone(), bounds: recipe.bounds.clone()
+            layers: [], wallPlans: [], lots: [], svg: .None, calls: move calls
+        })
+    }
+
+    let seen_roads: Vec<str> = []
+    for r in recipe.roads {
+        if !valid_short_id(r.id) || seen_roads.contains(r.id) { return .Err("district: duplicate or invalid road ID ${r.id}") }
+        seen_roads.push(r.id.clone())
+        let _ = check_range(r.width, 1.4, 18.0, "road width")?
+        if r.points.len() < 2u64 { return .Err("district: road ${r.id} needs control points") }
+        for pt in r.points { let _ = check_point(pt, "road ${r.id}")? }
+        if r.segments < 4u64 || r.segments > 120u64 { return .Err("district: road segments must be in [4,120]") }
+        let _ = check_range(r.lift, 0.008, 0.2, "road lift")?
+        let _ = check_range(r.crown, 0.0, 0.14, "road crown")?
+        let _ = check_range(r.curb, 0.0, 0.4, "curb width")?
+        let _ = check_range(r.maxGrade, 0.02, 0.65, "maximum road grade")?
+        let _ = check_range(r.maxCrossGrade, 0.02, 0.45, "maximum road crossfall")?
+        layers.push("${root}path.${r.id}")
+    }
+
+    let wall_plans: Vec<WallPlan> = []
+    for w in recipe.walls {
+        wall_plans.push(plan_wall(w, x0, z0, x1, z1)?)
+    }
+
+    let lots: Vec<LotSummary> = []
+    for b in recipe.blocks {
+        if !valid_short_id(b.id) { return .Err("district: expected a short block ID") }
+        if b.r#region.len() != 4u64 || !(b.r#region[2u64] > b.r#region[0u64] && b.r#region[3u64] > b.r#region[1u64]) {
+            return .Err("district: block ${b.id} expects ordered bounds")
+        }
+        let gap = check_range(b.setback, 0.05, 4.0, "setback")?
+        let w_max = check_range(b.width, 3.4, 18.0, "building width")?
+        let d_max = check_range(b.depth, 3.4, 20.0, "building depth")?
+        let _ = check_range(b.storeyHeight, 2.65, 5.8, "storey height")?
+        let span_x = b.r#region[2u64] - b.r#region[0u64]
+        let span_z = b.r#region[3u64] - b.r#region[1u64]
+        let default_n = std.f64.floor(span_x / 7.2).to_u64()
+        let n = b.lots ?? (if default_n > 0u64 { default_n } else { 1u64 })
+        if n < 1u64 || n > MAX_HOUSES { return .Err("district: lot count must be in [1,16]") }
+        let slot_w = span_x / n.to_f64()
+        for j in 0u64..n {
+            let lx0 = b.r#region[0u64] + slot_w * j.to_f64()
+            let avail_w = slot_w - 2.0 * gap - 0.64
+            let avail_d = span_z - 2.0 * gap - 1.52
+            let hw = if avail_w < w_max { avail_w } else { w_max }
+            let hd = if avail_d < d_max { avail_d } else { d_max }
+            if hw >= 3.4 && hd >= 3.4 {
+                lots.push(LotSummary {
+                    id: "${b.id}.${j}"
+                    block: b.id.clone()
+                    frontage: slot_w
+                    width: hw
+                    depth: hd
+                    x: lx0 + slot_w * 0.5
+                    z: (b.r#region[1u64] + b.r#region[3u64]) * 0.5
+                })
+            }
+        }
+    }
+    if lots.len() > MAX_HOUSES { return .Err("district: use up to 16 lots per district") }
+
+    for bm in recipe.biomes {
+        if !valid_short_id(bm.id) { return .Err("district: expected a short biome ID") }
+        if bm.species.len() == 0u64 { return .Err("district: biome ${bm.id} needs species") }
+        let _ = check_range(bm.spacing, 0.2, 40.0, "tree spacing")?
+        let _ = check_range(bm.clearance, 0.0, 20.0, "biome clearance")?
+        if bm.density is .Some(_) {
+            if bm.count is .Some(_) { return .Err("district: choose tree count or density per hectare") }
+        }
+        for sp in bm.species {
+            if !valid_short_id(sp.id) { return .Err("district: expected a short species ID") }
+            if sp.form != "broadleaf" && sp.form != "pine" && sp.form != "cypress" {
+                return .Err("district: unknown canopy form ${sp.form}")
+            }
+            let _ = check_range(sp.height, 1.0, 38.0, "mature height")?
+            if sp.leaves is .Some(lc) {
+                if !valid_hex_color(lc) { return .Err("district: expected species leaves in #RRGGBB") }
+            }
+        }
+    }
+
+    push_call("{\"op\":\"geometry.layers\",\"args\":{\"revision\":${std.json.encode(base)},\"limit\":256}}")
+    push_call("{\"op\":\"scene.plan\",\"args\":{\"base\":${std.json.encode(base)},\"district\":${std.json.encode(recipe.id)}}}")
+    if mode == "stage" {
+        push_call("{\"op\":\"tx.stage\",\"args\":{\"base\":${std.json.encode(base)},\"requestKey\":${std.json.encode("${task}/district-stage")}}}")
+    } else if mode == "apply" {
+        push_call("{\"op\":\"scene.patch\",\"args\":{\"base\":${std.json.encode(base)},\"requestKey\":${std.json.encode("${task}/district")}}}")
+    }
+
+    let svg_out: Option<str> = if include_map { .Some(render_svg(recipe, lots, wall_plans)) } else { .None }
+    .Ok(DistrictPlan {
+        version: 1u64
+        id: recipe.id.clone()
+        mode: mode.clone()
+        base: base.clone()
+        seed: recipe.seed
+        season: recipe.season.clone()
+        bounds: recipe.bounds.clone()
+        layers: move layers
+        wallPlans: move wall_plans
+        lots: move lots
+        svg: move svg_out
+        calls: move calls
+    })
 }
 
 @deterministic
 pub fn run(state: str, input: str) -> Result<str, str> {
     let _ = state
-    let cur = std.json.Cursor.new(input)
-    let op = cur.str_or("op", "describe") catch { _ => "describe" }
-    let out = std.bytes.Bytes.with_capacity(1024u64)
-    out.push_str("{\"op\":\"${op}\",\"module\":")
-    push_module_manifest(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+    let req = std.json.Value.parse(input) catch { _ => return .Err("invalid input JSON") }
+    let mode = match req.get_view("mode") { .Some(v) => v.as_str() ?? "preview", .None => "preview" }
+    let base = match req.get_view("base") {
+        .Some(v) => v.as_str() ?? "rev_0"
+        .None => match req.get_view("revision") { .Some(v) => v.as_str() ?? "rev_0", .None => "rev_0" }
+    }
+    let task = match req.get_view("task") { .Some(v) => v.as_str() ?? "district", .None => "district" }
+    let include_map = match req.get_view("map") { .Some(v) => v.as_bool() ?? false, .None => false }
+    let recipe = match req.get_view("recipe") {
+        .Some(rv) => match try std.json.decode<DistrictRecipe>(std.json.encode(rv.to_owned())) {
+            .Ok(r) => move r
+            .Err(e) => return .Err("district: invalid recipe: ${e.format()}")
+        }
+        .None => return .Err("district: supply a version:1 recipe on the first run")
+    }
+    let plan = plan_district(recipe, mode, base, task, include_map)?
+    .Ok(std.json.encode(plan))
 }

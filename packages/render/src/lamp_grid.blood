@@ -5,7 +5,8 @@
 /// one before. The standard profiles cut a level into up to 64 by 64 cells, as many as keep its
 /// lists short enough to be filled in every picture. That way a view from far above finds few lamps
 /// for each pixel too. They also have four slices of height in each level, of 4, 16 and 64 metres,
-/// so that the storeys of a house do not fill each other's lists. The compact profiles have 16 by
+/// so that the storeys of a house do not fill each other's lists. Extended compact uses up to
+/// 32 by 32 cells and the same height slices. Default compact and disabled layouts have 16 by
 /// 16 cells and one slice.
 ///
 /// A point reads the finest level that holds it. The widest level goes on without end at its edge
@@ -60,6 +61,20 @@ pub fn ClusterLayout.new(compact: bool, enabled: bool) -> ClusterLayout {
     } else {
         ClusterLayout { levels: CLUSTER_LEVELS, limit: CLUSTER_CELL_LIMIT, lamps: CLUSTER_MAX_LAMPS, side: CLUSTER_FINEST }
     }
+}
+
+/// A large compact map can request the full horizontal and vertical
+/// coverage while limiting per-frame list work and the per-pixel loop.
+pub fn ClusterLayout.for_view(compact: bool, enabled: bool, extended: bool) -> ClusterLayout {
+    if compact && enabled && extended {
+        ClusterLayout { levels: CLUSTER_LEVELS, limit: 64u64, lamps: CLUSTER_MAX_LAMPS, side: 32u64 }
+    } else {
+        ClusterLayout.new(compact, enabled)
+    }
+}
+
+pub fn ClusterLayout.height_slices(l: ClusterLayout) -> u64 {
+    if l.levels == CLUSTER_LEVELS { CLUSTER_Y_SLICES } else { 1u64 }
 }
 
 /// Half the width of a level: 64, 256 and 1024 metres.
@@ -230,6 +245,149 @@ pub struct LightClusters {
     priv pairs: Vec<CellLamp>
     priv counts: Vec<u32>
     priv sorted: Vec<u16>
+}
+
+/// Telemetry JSON matching `origin/main:crates/render/src/lighting/clusters.rs::Clusters::report`.
+pub fn LightClusters.report_json(c: LightClusters, enabled: bool, proxy_lamp_visits: u32) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    c.write_report(mut w, enabled, proxy_lamp_visits)
+    w.end_object()
+    w.finish()
+}
+
+fn LightClusters.write_report(c: LightClusters, mut w: std.json.Writer, enabled: bool, proxy_lamp_visits: u32) {
+    w.field_bool("enabled", enabled)
+    w.field_u64("levels", c.layout.levels)
+    w.key("cellsPerLevel")
+    w.begin_array()
+    for i in 0u64..c.layout.levels {
+        let g = c.grids[i]
+        let s = if g[2u64] > 0.0f32 { cluster_across(g) } else { c.layout.side }
+        w.begin_array(); w.u64(s); w.u64(s); w.end_array()
+    }
+    w.end_array()
+    w.field_u64("heightSlices", c.y_slices)
+    w.key("heightSliceSizesM")
+    w.begin_array()
+    for i in 0u64..c.layout.levels { w.f64(cluster_y_cell(i).to_f64()) }
+    w.end_array()
+    w.key("cellSizesM")
+    w.begin_array()
+    for i in 0u64..c.layout.levels { w.f64(c.grids[i][2u64].to_f64()) }
+    w.end_array()
+    w.field_f64("extentM", c.layout.extent().to_f64())
+    w.field_u64("lightLimit", c.layout.lamps)
+    w.field_u64("cellLimit", c.layout.limit)
+    w.field_u64("poolCapacity", CLUSTER_POOL)
+    w.field_u64("assignments", c.assigned)
+    w.field_u64("largestCell", c.largest)
+    w.field_bool("stochasticManyLightRis", c.y_slices > 1u64)
+    w.field_u64("bytes", CLUSTER_WORDS * 4u64)
+    w.field_u64("overflow", c.overflow.to_u64())
+    w.field_u64("proxyLampVisits", proxy_lamp_visits.to_u64())
+    if c.overflow > 0u32 {
+        w.key("partialLightSlots")
+        w.begin_array()
+        for i in 0u64..c.partial.len() { w.u64(c.partial[i].to_u64()) }
+        w.end_array()
+        w.key("omittedLightSlots")
+        w.begin_array()
+        for i in 0u64..c.omitted.len() { w.u64(c.omitted[i].to_u64()) }
+        w.end_array()
+    }
+}
+
+fn LightClusters.write_shadow_telemetry(
+    c: LightClusters, mut w: std.json.Writer, modes: [u8], active: [bool], maps: bool, fallback: [bool],
+    nodes: u64, mesh_rows: u64, mesh: bool,
+) {
+    let limit = std.num.min(c.layout.lamps, active.len())
+    let traced = Vec.filled<bool>(limit, false)
+    let (unshadowed, proxy, triangles) = (0u64, 0u64, 0u64)
+    let (budgeted, mapped, missing) = (0u64, 0u64, 0u64)
+    for i in 0u64..limit {
+        if !active[i] { continue }
+        let mode = if i < modes.len() { modes[i] } else { 0u8 }
+        match mode {
+            2u8 => { unshadowed += 1u64 }
+            1u8 => {
+                mapped += 1u64
+                if !maps || (i < fallback.len() && fallback[i]) {
+                    missing += 1u64
+                    traced[i] = true
+                }
+            }
+            3u8 => {
+                proxy += 1u64
+                budgeted += 1u64
+                traced[i] = true
+            }
+            _ => {
+                proxy += 1u64
+                if mesh { triangles += 1u64 }
+                traced[i] = true
+            }
+        }
+    }
+    let (largest, total, overlapping) = (0u64, 0u64, 0u64)
+    if proxy + missing != 0u64 {
+        for k in 0u64..c.cells {
+            let (start, stop) = c.cell_list(k)
+            let here = 0u64
+            for at in start..stop {
+                let row = c.words[at].to_u64()
+                if row < limit && traced[row] { here += 1u64 }
+            }
+            largest = std.num.max(largest, here)
+            total += here
+            if here >= 2u64 { overlapping += 1u64 }
+        }
+    }
+    let dense_mesh = mesh && mesh_rows >= 4096u64
+    let warn = largest >= 2u64 && (dense_mesh || nodes >= 1024u64 || largest >= 4u64)
+    let advice = if warn {
+        if dense_mesh {
+            "${proxy} proxy-traced lights (${triangles} mesh-traced, ${budgeted} cell-budgeted to proxy-only; up to ${largest} overlapping in one cluster cell, ${total} traced assignments) walk a ${nodes}-node proxy hierarchy and a ${mesh_rows}-row mesh BVH per pixel; set shadow:'none' on small decorative/fill lights or shadow:'map' on key casters."
+        } else {
+            "${proxy} proxy-traced lights (up to ${largest} overlapping in one cluster cell, ${total} traced assignments) walk a ${nodes}-node proxy hierarchy per pixel; set shadow:'none' on small decorative/fill lights or shadow:'map' on key casters."
+        }
+    } else if proxy == 0u64 && missing == 0u64 {
+        "No active lights trace the proxy or mesh shadow hierarchy."
+    } else {
+        "${proxy} proxy-traced lights (max ${largest} per cluster cell) within normal overlap and hierarchy bounds."
+    }
+    w.key("shadowModes")
+    w.begin_object()
+    w.field_u64("unshadowed", unshadowed)
+    w.field_u64("proxyTraced", proxy)
+    w.field_u64("meshTraced", triangles)
+    w.field_u64("proxyOnlyBudgeted", budgeted)
+    w.field_u64("mapped", mapped)
+    w.field_u64("mappedFallback", missing)
+    w.end_object()
+    w.field_u64("maxTracedLightsPerCell", largest)
+    w.field_u64("tracedAssignments", total)
+    w.field_u64("cellsWithOverlappingTraced", overlapping)
+    w.key("shadowAdvice")
+    w.begin_object()
+    w.field_str("status", if warn { "warn" } else { "ok" })
+    w.field_u64("proxyTracedLights", proxy)
+    w.field_u64("meshTracedLights", triangles)
+    w.field_u64("maxTracedLightsPerCell", largest)
+    w.field_u64("proxyNodes", nodes)
+    w.field_u64("tracedMeshRows", mesh_rows)
+    w.field_bool("tracedMeshActive", mesh)
+    w.key("guidance")
+    w.begin_object()
+    w.field_u64("overlapThreshold", 2u64)
+    w.field_u64("denseProxyNodes", 1024u64)
+    w.field_u64("denseMeshRows", 4096u64)
+    w.field_u64("maxMeshLightsPerCell", CLUSTER_MAX_MESH_LAMPS)
+    w.field_str("details", "docs/local-shadows.md")
+    w.end_object()
+    w.field_str("advice", advice)
+    w.end_object()
 }
 
 pub fn LightClusters.new() -> LightClusters {

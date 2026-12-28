@@ -1,0 +1,344 @@
+/// Project summaries show resolved authoring defaults without expanding
+/// a small game.json on disk or changing its revision.
+namespace engine
+
+priv fn summary_seed<T: std.Json>(mut obj: std.json.Value, key: str, value: T) {
+    if obj.get_view(key) is .None { set_member(mut obj,key,object_value(std.json.encode(value))) }
+}
+
+priv fn summary_omit(mut obj: std.json.Value, fields: [str]) {
+    for key in fields {
+        if obj.get_view(key) is .Some(v) {
+            let empty = v is .Null || (v is .Object {keys,..} && keys.len()==0)
+                || (v is .List {items} && items.len()==0)
+            if empty { let _ = drop_member(mut obj,key) }
+        }
+    }
+}
+
+/// Typed fields are f32 in the world, widened to JSON numbers in a response.
+/// Arbitrary JSON (script state, controls, user-defined plugin data) stays as supplied.
+priv fn summary_numbers(mut value: std.json.Value) {
+    let all = std.mem.replace(mut value,std.json.Value.Null)
+    value = match move all {
+        .Number {value:n} => {
+            let text = n.text.clone()
+            if text.contains(".") || text.contains("e") || text.contains("E") {
+                if (try std.num.parse_f64(text)) is .Ok(x) {
+                    text=pe_codec.fmt_f64_shortest(x.to_f32().to_f64())
+                }
+            }
+            std.json.Value.Number {value:std.json.Number {text}}
+        }
+        .List {items} => {
+            for i in 0..items.len() {summary_numbers(mut items[i])}
+            std.json.Value.List {items:move items}
+        }
+        .Object {keys,values} => {
+            for i in 0..keys.len() {if keys[i]!="cm" {summary_numbers(mut values[i])}}
+            std.json.Value.Object {keys:move keys,values:move values}
+        }
+        other => move other
+    }
+}
+
+priv fn summary_grade(mut value: std.json.Value) {
+    let d = world.Grade.default()
+    summary_seed(mut value,"curve","film")
+    summary_seed(mut value,"stops",d.stops)
+    summary_seed(mut value,"whiteBalance",d.white_balance)
+    summary_seed(mut value,"contrast",d.contrast)
+    summary_seed(mut value,"saturation",d.saturation)
+    summary_seed(mut value,"lift",d.lift)
+    summary_seed(mut value,"gain",d.gain)
+    summary_seed(mut value,"gamma",d.gamma)
+    summary_seed(mut value,"vignette",d.vignette)
+    summary_seed(mut value,"bloom",d.bloom)
+    summary_seed(mut value,"bloomThreshold",d.bloom_threshold)
+    summary_seed(mut value,"sharpen",d.sharpen)
+    summary_seed(mut value,"grain",d.grain)
+    if take_member(mut value,"autoExposure") is .Some(obj) && obj.is_object() {
+        let a=world.AutoExposure.default()
+        summary_seed(mut obj,"key",a.key)
+        summary_seed(mut obj,"minExposure",a.min_exposure)
+        summary_seed(mut obj,"maxExposure",a.max_exposure)
+        summary_seed(mut obj,"speed",a.speed)
+        set_member(mut value,"autoExposure",move obj)
+    }
+    if take_member(mut value,"motionBlur") is .Some(obj) && obj.is_object() {
+        let m=world.MotionBlurConfig.default()
+        summary_seed(mut obj,"shutterAngle",m.shutter_angle)
+        summary_seed(mut obj,"maxRadiusPx",m.max_radius_px)
+        set_member(mut value,"motionBlur",move obj)
+    }
+    summary_omit(mut value,["autoExposure","motionBlur"])
+}
+
+priv fn summary_environment(mut value: std.json.Value) {
+    let e = world.Environment.default()
+    summary_seed(mut value,"sun",e.sun)
+    summary_seed(mut value,"sunStrength",e.sun_strength)
+    summary_seed(mut value,"fog",e.fog)
+    summary_seed(mut value,"exposure",e.exposure)
+    summary_seed(mut value,"wind",e.wind)
+    summary_seed(mut value,"clouds",e.clouds)
+    summary_seed(mut value,"rain",e.rain)
+    summary_seed(mut value,"waterY",e.water_y)
+    summary_seed(mut value,"vegetation",e.vegetation)
+    summary_seed(mut value,"dayCycle",e.day_cycle)
+    summary_seed(mut value,"terrainSeed",e.terrain_seed)
+    if take_member(mut value,"sky") is .Some(sky) && sky.is_object() {
+        let s = world.Sky.default()
+        summary_seed(mut sky,"asset",s.asset)
+        summary_seed(mut sky,"tint",s.tint)
+        summary_seed(mut sky,"brightness",s.brightness)
+        summary_seed(mut sky,"yaw",s.yaw)
+        summary_seed(mut sky,"ambient",s.ambient)
+        summary_omit(mut sky,["filter"])
+        set_member(mut value,"sky",move sky)
+    }
+    if take_member(mut value,"grade") is .Some(grade) && grade.is_object() {
+        summary_grade(mut grade)
+        set_member(mut value,"grade",move grade)
+    }
+    if take_member(mut value,"reflectionProbes") is .Some(.List {items}) {
+        for i in 0..items.len() {
+            summary_seed(mut items[i],"strength",1.0f32)
+            summary_omit(mut items[i],["capture","fade"])
+        }
+        set_member(mut value,"reflectionProbes",std.json.Value.List {items:move items})
+    }
+    if value.get_view("clouds") is .Some(v) && v.is_object() {
+        let clouds=take_member(mut value,"clouds") ?? empty_object()
+        summary_cloud_aliases(mut clouds)
+        let cover=if clouds.get_view("coverage") is .Some(c) {c.to_owned()} else {object_value(std.json.encode(e.clouds))}
+        let air=take_object(mut value,"atmosphere") ?? empty_object()
+        set_member(mut air,"clouds",move clouds)
+        set_member(mut value,"atmosphere",move air)
+        set_member(mut value,"clouds",move cover)
+    }
+    if take_member(mut value,"atmosphere") is .Some(air) && air.is_object() {
+        summary_atmosphere(mut air)
+        set_member(mut value,"atmosphere",move air)
+    }
+    summary_omit(mut value,["sky","grade","reflectionProbes","atmosphere"])
+    summary_numbers(mut value)
+}
+
+priv fn summary_swatch(color: u32) -> str {
+    let rgb=[(color>>16u32).to_u8(),(color>>8u32).to_u8(),color.to_u8()]
+    "#${pe_codec.hex_encode(rgb)}"
+}
+
+priv fn summary_terrain(mut value: std.json.Value) {
+    let d=world.Terrain.default()
+    summary_seed(mut value,"form","flat")
+    summary_seed(mut value,"water","dry")
+    summary_seed(mut value,"seed",d.seed)
+    summary_seed(mut value,"elevation",d.elevation)
+    summary_seed(mut value,"relief",d.relief)
+    summary_seed(mut value,"wavelength",d.wavelength)
+    summary_seed(mut value,"center",d.center)
+    summary_seed(mut value,"radius",d.radius)
+    summary_seed(mut value,"shore",d.shore)
+    summary_seed(mut value,"maxGrade",d.max_grade)
+    summary_seed(mut value,"wadeDepth",d.wade_depth)
+    summary_seed(mut value,"turf",summary_swatch(d.turf))
+    summary_seed(mut value,"beach",summary_swatch(d.beach))
+    summary_seed(mut value,"trail",summary_swatch(d.trail))
+    summary_seed(mut value,"waterColor",summary_swatch(d.water_color))
+    summary_seed(mut value,"paths",Vec.new<str>())
+    summary_seed(mut value,"brushes",Vec.new<str>())
+    summary_seed(mut value,"field",std.json.Value.Null)
+    if take_member(mut value,"brushes") is .Some(.List {items}) {
+        for i in 0..items.len() {
+            summary_seed(mut items[i],"core",0.0f32)
+            summary_seed(mut items[i],"add",0.0f32)
+            summary_seed(mut items[i],"level",std.json.Value.Null)
+        }
+        set_member(mut value,"brushes",std.json.Value.List {items:move items})
+    }
+    summary_numbers(mut value)
+}
+
+priv fn summary_play(mut value: std.json.Value) {
+    for key in ["state","ui","controls","audio"] {summary_seed(mut value,key,std.json.Value.Null)}
+    let raw = take_object(mut value,"physics") ?? empty_object()
+    let issues=Vec.new<world.Issue>()
+    let physics=if world.PhysicsConfig.from_json(raw.clone(),"game.play.physics",mut issues) is .Some(cfg) {
+        object_value(cfg.settings_json())
+    } else {raw.clone()}
+    summary_numbers(mut physics)
+    set_member(mut value,"physics",move physics)
+    if take_member(mut value,"sdk") is .Some(sdk) && sdk.is_object() {
+        summary_seed(mut sdk,"version",1u32)
+        summary_seed(mut sdk,"stateSchema",std.json.Value.Null)
+        for key in ["components","events","behaviors","queries"] {summary_seed(mut sdk,key,empty_object())}
+        for key in ["preserveF32","sceneGraph"] {
+            if !j_opt_bool(sdk,key,false) {let _=drop_member(mut sdk,key)}
+        }
+        summary_behaviors(mut sdk)
+        summary_omit(mut sdk,["libraries","actorView"])
+        set_member(mut value,"sdk",move sdk)
+    }
+    summary_omit(mut value,["sdk","params","triggers","sequences","animation","actorView"])
+}
+
+fn Project.inspection_json(p: Project, revision: str) -> str {
+    let game=object_value(p.record("game.json") ?? "{}")
+    summary_seed(mut game,"description","")
+    summary_seed(mut game,"requirements",p.game.requirements)
+    let _=drop_member(mut game,"armies")
+    let env=take_object(mut game,"environment") ?? empty_object()
+    summary_environment(mut env)
+    set_member(mut game,"environment",move env)
+    if take_member(mut game,"terrain") is .Some(terrain) && terrain.is_object() {
+        summary_terrain(mut terrain)
+        set_member(mut game,"terrain",move terrain)
+    }
+    if take_member(mut game,"play") is .Some(play) && play.is_object() {
+        summary_play(mut play)
+        set_member(mut game,"play",move play)
+    }
+    summary_omit(mut game,["pluginConfigs","release","cacheSeeks","gpu","budgets","terrain","play"])
+    let out=empty_object()
+    set_member(mut out,"id",text_value(p.game.id))
+    set_member(mut out,"name",text_value(p.game.name))
+    set_member(mut out,"game",move game)
+    set_member(mut out,"scene",text_value(p.scene.scene))
+    set_member(mut out,"revision",text_value(revision))
+    set_member(mut out,"tree",text_value(p.fingerprint()))
+    set_member(mut out,"entities",object_value(std.json.encode(p.scene.entities.len())))
+    set_member(mut out,"scripts",texts_value(p.scripts.keys_cloned()))
+    set_member(mut out,"routes",texts_value(p.routes.keys_cloned()))
+    set_member(mut out,"recipes",texts_value(p.scene.recipes.keys_cloned()))
+    set_member(mut out,"assets",texts_value(p.assets.keys_cloned()))
+    set_member(mut out,"materials",texts_value(p.materials.keys_cloned()))
+    set_member(mut out,"materialInstances",texts_value(p.material_instances.keys_cloned()))
+    set_member(mut out,"materialFunctions",texts_value(p.material_functions.keys_cloned()))
+    set_member(mut out,"kits",texts_value(p.kits.keys_cloned()))
+    set_member(mut out,"prefabs",texts_value(p.scene.prefabs.keys_cloned()))
+    out.encode()
+}
+
+priv fn summary_extend<T:std.Json>(mut object:std.json.Value,defaults:T) {
+    let fields=object_value(std.json.encode(defaults))
+    if fields is .Object {keys,values} {
+        for i in 0..keys.len() {
+            if object.get_view(keys[i]) is .None {set_member(mut object,keys[i],values[i].clone())}
+        }
+    }
+}
+
+priv fn summary_cloud_aliases(mut clouds:std.json.Value) {
+    for (alias,name) in [("cover","coverage"),("altitude","baseAltitude")] {
+        if clouds.get_view(name) is .None && take_member(mut clouds,alias) is .Some(value) {
+            let _=drop_member(mut clouds,alias)
+            set_member(mut clouds,name,move value)
+        }
+    }
+}
+
+priv fn summary_atmosphere(mut air:std.json.Value) {
+    let defaults=world.Atmosphere {}
+    summary_seed(mut air,"snow",defaults.snow)
+    summary_seed(mut air,"lightning",defaults.lightning)
+    summary_seed(mut air,"wetness",defaults.wetness)
+    summary_seed(mut air,"snowCover",defaults.snow_cover)
+    summary_seed(mut air,"sight",defaults.sight)
+    if !j_opt_bool(air,"drawnLight",false) {let _=drop_member(mut air,"drawnLight")}
+    if take_member(mut air,"optics") is .Some(optics) && optics.is_object() {
+        summary_extend(mut optics,world.AtmosphereOptics.default())
+        set_member(mut air,"optics",move optics)
+    }
+    if take_member(mut air,"clouds") is .Some(clouds) && clouds.is_object() {
+        summary_extend(mut clouds,world.Clouds.default())
+        summary_omit(mut clouds,["enabled","planetRadius","coverage"])
+        let shadows=take_object(mut clouds,"shadows") ?? empty_object()
+        summary_extend(mut shadows,world.CloudShadows.default())
+        set_member(mut clouds,"shadows",move shadows)
+        set_member(mut air,"clouds",move clouds)
+    }
+    summary_omit(mut air,["optics","clouds"])
+    summary_seed(mut air,"volumes",Vec.new<str>())
+    if take_member(mut air,"volumes") is .Some(.List {items}) {
+        let d=world.AirVolume {}
+        for i in 0..items.len() {
+            summary_seed(mut items[i],"kind","cloud")
+            summary_seed(mut items[i],"center",d.center)
+            summary_seed(mut items[i],"radii",d.radii)
+            summary_seed(mut items[i],"density",d.density)
+            summary_seed(mut items[i],"scale",d.scale)
+            summary_seed(mut items[i],"erosion",d.erosion)
+            summary_seed(mut items[i],"seed",d.seed)
+            summary_seed(mut items[i],"velocity",d.velocity)
+            summary_seed(mut items[i],"albedo",d.albedo)
+        }
+        set_member(mut air,"volumes",std.json.Value.List {items:move items})
+    }
+}
+
+priv fn summary_behaviors(mut sdk:std.json.Value) {
+    let .Some(.Object {keys,values})=take_member(mut sdk,"behaviors") else {return}
+    let rows=empty_object()
+    for i in 0..keys.len() {
+        let row=values[i].clone()
+        summary_seed(mut row,"script","")
+        summary_seed(mut row,"version",1u32)
+        summary_seed(mut row,"interval",1u32)
+        summary_seed(mut row,"priority",0i32)
+        summary_seed(mut row,"batch",false)
+        summary_seed(mut row,"budget",50000u32)
+        for key in ["params","state"] {summary_seed(mut row,key,object_value("{\"type\":\"object\"}"))}
+        for key in ["read","write","subscribe","publish","hooks","spawn"] {
+            let entries=j_opt_str_list(row,key)
+            entries.sort()
+            set_member(mut row,key,texts_value(entries))
+        }
+        summary_omit(mut row,["plugins"])
+        set_member(mut rows,keys[i],move row)
+    }
+    set_member(mut sdk,"behaviors",move rows)
+}
+
+/// A physics edit should have the same defaults after syncing the workspace
+/// as it has in project.inspect. Keep the original spelling of numbers and
+/// leave invalid input intact for validation, including any unknown keys.
+fn authored_physics_defaults(mut game: std.json.Value) {
+    let .Some(source) = game.get_view("play") else { return }
+    let .Some(raw) = source.get_view("physics") else { return }
+    let issues = Vec.new<world.Issue>()
+    let .Some(config) = world.PhysicsConfig.from_json(raw.to_owned(), "game.play.physics", mut issues) else { return }
+    if !issues.is_empty() { return }
+    let play = source.to_owned()
+    let physics = raw.to_owned()
+    let defaults = object_value(config.settings_json())
+    fill_physics_fields(mut physics, defaults)
+    set_member(mut play, "physics", move physics)
+    set_member(mut game, "play", move play)
+}
+
+priv fn fill_physics_fields(mut value: std.json.Value, defaults: std.json.Value) {
+    if defaults is .Object {keys, values} && value.is_object() {
+        for i in 0..keys.len() {
+            let key = keys[i]
+            if take_member(mut value, key) is .Some(present) {
+                fill_physics_fields(mut present, values[i])
+                set_member(mut value, key, move present)
+            } else {
+                set_member(mut value, key, values[i].clone())
+            }
+        }
+    } else if defaults is .List {items:rows} {
+        let original = std.mem.replace(mut value, std.json.Value.Null)
+        value = match move original {
+            .List {items} => {
+                if items.len() == rows.len() {
+                    for i in 0..items.len() { fill_physics_fields(mut items[i], rows[i]) }
+                }
+                std.json.Value.List {items:move items}
+            }
+            other => move other
+        }
+    }
+}

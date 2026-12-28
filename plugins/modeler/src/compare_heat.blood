@@ -1,0 +1,103 @@
+/// The heat column is in metres. For each camera ray compare the surface
+/// visible on each model to the opposite mesh and keep the larger error.
+namespace pe_modeler
+
+priv fn compare_heat_top(report:CompareMetrics,args:std.json.Value)->f64 fails {pe_plugin.PluginError} {
+    if args.get_view("heatTo") is .Some(_) {
+        let x=f64_arg(args,"heatTo",0.0)
+        if x<0.000001 || x>10000.0 {
+            fail pe_plugin.refused("compare_heat","heatTo is the distance in metres at the dark end of the map, such as 0.01.","{}")
+        }
+        return x
+    }
+    let x=kernel.max(1.0e-6,kernel.max(report.visible_p99,report.visible_max*0.1))
+    let scale=pe_math.libm_pow(10.0,std.f64.floor(std.f64.log10(x)))
+    for n in [1.0f64,2.0,5.0,10.0] {if n*scale>=x*0.999 {return n*scale}}
+    10.0*scale
+}
+
+priv fn compare_ramp(value:f64,shade:f64)->[u8;3] {
+    let colors=[[226.0f64,229.0,232.0],[250.0,222.0,92.0],[243.0,146.0,45.0],
+                [209.0,69.0,63.0],[122.0,28.0,104.0],[32.0,12.0,60.0]]
+    let t=kernel.clamp(value,0.0,1.0)*5.0
+    let i=std.num.min(t.to_u64(),4u64)
+    let ink=[0u8;3]
+    for c in 0..3 {
+        let first=colors[i][c]
+        ink[c]=kernel.round((first+(colors[i+1][c]-first)*(t-i.to_f64()))*shade).to_u8()
+    }
+    ink
+}
+
+priv fn compare_heat_key(mut pic:Picture,cam:PreviewCamera,mark:Option<DVec3>,top:f64) {
+    let w=pic.width.to_i64()
+    let h=pic.height.to_i64()
+    let s=label_scale(pic.width,pic.height)
+    let ink=[27u8,33u8,40u8]
+    if mark is .Some(p) {
+        let q=cam.project(p)
+        if q.x>0.0 && q.y>0.0 && q.x<w.to_f64() && q.y<h.to_f64() {
+            let x=kernel.round(q.x).to_i64()
+            let y=kernel.round(q.y).to_i64()
+            let to_x=std.num.clamp(x+(if 2*x<w {23*s} else {-23*s}),8*s,w-8*s)
+            let to_y=std.num.clamp(y+(if 2*y<h {21*s} else {-21*s}),18*s,h-26*s)
+            let at=DVec2.new(q.x,q.y)
+            let to=DVec2.new(to_x.to_f64(),to_y.to_f64())
+            pic.stroke(at,to,1.75,[255,255,255],1.0)
+            pic.stroke(at,to,0.75,ink,1.0)
+            draw_circle(mut pic,x,y,3*s+1,[255,255,255,255])
+            draw_circle(mut pic,x,y,3*s,[27,33,40,255])
+            pic.plate(to_x-5*s,to_y-5*s,s,"1")
+        }
+    }
+    stamp_label(mut pic,"distance")
+    let x=6*s
+    let y=h-9*s
+    let span=w/3
+    pic.fill_rect([x-1,y-1,span+2,5*s+2],ink,1.0)
+    for i in 0i64..span {
+        pic.fill_rect([x+i,y,1,5*s],compare_ramp(i.to_f64()/(span-1).to_f64(),1.0),1.0)
+    }
+    pic.draw_text(x+span+4*s,y-2*s,s,"0 to ${scale_label(top)}+",ink)
+}
+
+priv fn compare_depth_at(scene:StudioScene,id:u32,x:f64,y:f64,to:CompareGround)->(f64,f64) {
+    if id>=CUT_FACE {return (-1.0,0.0)}
+    let face=scene.faces[id.to_u64()]
+    let w=surface_weights(scene.camera,face,x,y)
+    let p=face.p[0]*w.x+face.p[1]*w.y+face.p[2]*w.z
+    let view=if scene.camera.perspective {kernel.unit_or_zero(scene.camera.eye-p)} else {scene.camera.back}
+    let n=kernel.unit_or_zero(DVec3.cross(face.p[1]-face.p[0],face.p[2]-face.p[0]))
+    let d=if to.body.nearest(p,kernel.INFINITY) is .Some(hit) {std.f64.abs(hit.signed)} else {0.0}
+    (d,std.f64.abs(DVec3.dot(n,view)))
+}
+
+priv fn compare_heat(a:CompareGround,b:CompareGround,high:StudioScene,low:StudioScene,top:f64,mark:Option<DVec3>)->(Picture,Vec<bool>) {
+    let x=studio_visibility(high,false)
+    let y=studio_visibility(low,false)
+    let size=high.size
+    let width=size[0].to_u64()
+    let count=width*size[1].to_u64()
+    let colors=kernel.check.each(count,512,|i:u64|->[u8;3] {
+        let ha=x.hits[i].id
+        let hb=y.hits[i].id
+        if ha==NO_FACE && hb==NO_FACE {return [255u8;3]}
+        if ha==CUT_FACE || hb==CUT_FACE {return [150u8;3]}
+        let col=(i%width).to_f64()+0.5
+        let row=(i/width).to_f64()+0.5
+        let (one,n1)=compare_depth_at(high,ha,col,row,b)
+        let (two,n2)=compare_depth_at(low,hb,col,row,a)
+        let facing=if one>=0.0 {n1} else {n2}
+        compare_ramp(kernel.max(one,two)/top,0.78+0.22*facing)
+    })
+    let visible=Vec.with_capacity<bool>(count)
+    let rgba=Vec.with_capacity<u8>(count*4)
+    for i in 0..count {
+        let c=colors[i]
+        rgba.push(c[0]);rgba.push(c[1]);rgba.push(c[2]);rgba.push(255)
+        visible.push(x.hits[i].id!=NO_FACE || y.hits[i].id!=NO_FACE)
+    }
+    let pic=Picture{width:size[0],height:size[1],rgba:move rgba}
+    compare_heat_key(mut pic,high.camera,mark,top)
+    (move pic,move visible)
+}

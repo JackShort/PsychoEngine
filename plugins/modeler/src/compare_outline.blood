@@ -1,0 +1,113 @@
+/// Exact squared Euclidean distance to the nearest covered pixel. In a
+/// comparison only a small fraction of pixels normally disagree. Store the
+/// horizontal passes, then inspect just the rows which can improve a bound.
+namespace pe_modeler
+
+priv const PROOF_FAR:u32=32768u32
+
+priv fn compare_rows(covered:[bool])->Vec<u32> {
+    let rows=Vec.filled<u32>(PROOF_PIXELS,PROOF_FAR)
+    for y in 0..PROOF_EDGE {
+        let left=PROOF_FAR
+        let right=PROOF_FAR
+        let start=y*PROOF_EDGE
+        let last=start+PROOF_EDGE-1
+        for x in 0..PROOF_EDGE {
+            left=if covered[start+x] {0u32} else {std.num.min(PROOF_FAR,left+1)}
+            right=if covered[last-x] {0u32} else {std.num.min(PROOF_FAR,right+1)}
+            rows[start+x]=std.num.min(rows[start+x],left)
+            rows[last-x]=std.num.min(rows[last-x],right)
+        }
+    }
+    rows
+}
+
+priv fn compare_away(rows:[u32],i:u64)->u32 {
+    let best=rows[i]*rows[i]
+    let delta=PROOF_EDGE
+    for d in 1..PROOF_EDGE {
+        let h=(d*d).to_u32()
+        if h>=best {break}
+        if i>=delta {
+            let r=rows[i-delta]
+            best=std.num.min(best,h+r*r)
+        }
+        if i+delta<PROOF_PIXELS {
+            let r=rows[i+delta]
+            best=std.num.min(best,h+r*r)
+        }
+        delta+=PROOF_EDGE
+    }
+    best
+}
+
+priv fn compare_contour(from:CompareCover,to:CompareCover,thinned:bool)->(f64,f64) {
+    let missing=Vec.new<u64>()
+    for i in 0..PROOF_PIXELS {
+        if from.depth.near[i]!=PROOF_EMPTY && to.depth.near[i]==PROOF_EMPTY {missing.push(i)}
+    }
+    if missing.is_empty() {return (0.0,0.0)}
+    let still=compare_rows([to.depth.near[i]!=PROOF_EMPTY || to.touched[i] for i in 0..PROOF_PIXELS])
+    let most=0u32
+    for i in missing {most=std.num.max(most,compare_away(still,i))}
+    let off=kernel.max(0.0,std.f64.sqrt(most.to_f64())-1.0)
+    if !thinned {return (off,0.0)}
+    let covered=compare_rows([d!=PROOF_EMPTY for d in to.depth.near])
+    let outside=compare_rows([d==PROOF_EMPTY for d in from.depth.near])
+    let ridge=0.0
+    for i in missing {
+        let depth=compare_away(outside,i)
+        if depth<=1 || compare_away(covered,i)<depth {continue}
+        let peak=true
+        for step in [1u64,511u64,512u64,513u64] {
+            if i>=step && compare_away(outside,i-step)>depth {peak=false;break}
+            if i+step<PROOF_PIXELS && compare_away(outside,i+step)>depth {peak=false;break}
+        }
+        if peak {ridge=kernel.max(ridge,2.0*std.f64.sqrt(depth.to_f64())-1.0)}
+    }
+    (off,ridge)
+}
+
+/// Width of a hole where the surface has dropped at least 'deep' pixels.
+priv fn compare_width(behind:[f32],deep:f32,limit:f64)->f64 {
+    let mask=Vec.with_capacity<bool>(PROOF_PIXELS)
+    let count=0u64
+    for d in behind {
+        let covered=d<deep
+        mask.push(covered)
+        if !covered {count+=1}
+    }
+    if count==0 {return 0.0}
+    let rows=compare_rows(mask)
+    let far=0u32
+    let full=(limit*0.5+1.0)*(limit*0.5+1.0)
+    for i in 0..PROOF_PIXELS {
+        if !mask[i] {
+            far=std.num.max(far,compare_away(rows,i))
+            if far.to_f64()>=full {return limit}
+        }
+    }
+    2.0*std.f64.sqrt(far.to_f64())-2.0
+}
+
+priv fn compare_gap(a:CompareCover,b:CompareCover,end:u64)->f64 {
+    let behind=Vec.with_capacity<f32>(PROOF_PIXELS)
+    let greatest=0.0f32
+    for i in 0..PROOF_PIXELS {
+        let x=a.outer[end+i]
+        let y=b.outer[end+i]
+        let d=if x==PROOF_EMPTY {0.0f32} else if y==PROOF_EMPTY {std.f32.INFINITY} else {x-y}
+        greatest=kernel.single.max(greatest,d)
+        behind.push(d)
+    }
+    let widest=0.0
+    let deep=4.0f64
+    while deep<=1024.0 && deep.to_f32()<=greatest {
+        let width=compare_width(behind,deep.to_f32(),deep/2.0)
+        widest=kernel.max(widest,width)
+        // A deeper region can only be narrower.
+        if width<deep/2.0 {break}
+        deep*=2.0
+    }
+    widest
+}

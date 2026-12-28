@@ -1,0 +1,194 @@
+/// Thin a coat by dropping complete cards and widening those that remain.
+/// Every coarser selection is a subset of the preceding one.
+namespace pe_modeler
+
+priv struct LevelCard {
+    vertices:Vec<u64>
+    triangles:Vec<u64>
+    root:DVec3
+    out:DVec3
+    side:DVec3
+    way:DVec3
+    reach:f64
+}
+
+priv struct LevelCoat {
+    piece:u64
+    cards:Vec<LevelCard>
+    kept:Vec<u32>
+    triangles:u64
+    area:f64
+    reach:f64
+}
+
+priv fn level_row(p:MeshPiece,indices:[u64],at:f32)->DVec3 {
+    let point=DVec3.ZERO
+    let count=0u64
+    for i in indices {
+        if std.f32.abs(p.uvs[i][1]-at)<1.0e-3f32 {point=point+p.positions[i];count+=1}
+    }
+    point/std.num.max(count,1u64).to_f64()
+}
+
+priv fn level_card(p:MeshPiece,indices:Vec<u64>,faces:Vec<u64>)->LevelCard {
+    let center=DVec3.ZERO
+    let normal=DVec3.ZERO
+    let low=std.f32.INFINITY
+    let high= -std.f32.INFINITY
+    for i in indices {
+        center=center+p.positions[i]
+        normal=normal+(if i<p.normals.len() {p.normals[i]} else {DVec3.Y})
+        if i<p.uvs.len() {
+            low=kernel.single.min(low,p.uvs[i][1])
+            high=kernel.single.max(high,p.uvs[i][1])
+        }
+    }
+    let out=kernel.normalize_or(normal,DVec3.Y)
+    let root=center/std.num.max(1u64,indices.len()).to_f64()
+    let way=DVec3.ZERO
+    if high-low>=1.0e-6f32 {
+        root=level_row(p,indices,low)
+        way=kernel.unit_or_zero(level_row(p,indices,high)-root)
+    }
+    let side=kernel.unit_or_zero(DVec3.cross(way,out))
+    let reach=0.0
+    for i in indices {reach=kernel.max(reach,(p.positions[i]-root).length())}
+    LevelCard{vertices:indices.clone(),triangles:faces.clone(),root,out,side,way,reach}
+}
+
+priv fn level_cards(set:MeshSet,slot:u64)->LevelCoat {
+    let p=set.pieces[slot]
+    let at=mesh_point_ids(p.positions)
+    let parent=[v for v in 0..p.positions.len()]
+    let taken=Vec.filled<bool>(parent.len(),false)
+    for t in p.triangles {
+        for v in t {
+            taken[v.to_u64()]=true
+            for other in [at[v.to_u64()],t[0]] {
+                let a=mesh_root(mut parent,v.to_u64())
+                let b=mesh_root(mut parent,other.to_u64())
+                parent[std.num.max(a,b)]=std.num.min(a,b)
+            }
+        }
+    }
+    let vertices=[Vec.new<u64>() for _ in 0..parent.len()]
+    let faces=[Vec.new<u64>() for _ in 0..parent.len()]
+    for i in 0..taken.len() {if taken[i] {vertices[mesh_root(mut parent,i)].push(i)}}
+    for i in 0..p.triangles.len() {faces[mesh_root(mut parent,p.triangles[i][0].to_u64())].push(i)}
+    let cards=Vec.new<LevelCard>()
+    let length=0.0
+    for i in 0..vertices.len() {
+        if vertices[i].is_empty() {continue}
+        let card=level_card(p,vertices[i],faces[i])
+        length+=card.reach
+        cards.push(move card)
+    }
+    let kept=[i.to_u32() for i in 0..cards.len()]
+    let area=0.0
+    for piece in set.pieces {
+        if piece.node==p.node && !compare_name(piece.material_name).1 {area+=level_area(piece)}
+    }
+    let reach=length/std.num.max(1u64,cards.len()).to_f64()
+    LevelCoat{piece:slot,cards:move cards,kept:move kept,triangles:p.triangles.len(),area,reach}
+}
+
+priv fn level_keep(count:u64,scale:f64)->u64 {
+    let n=(count.to_f64()*scale).to_u64()
+    if n*5<count {0} else {n}
+}
+
+priv fn level_body(loose:[LevelCoat],whole:u64,most:u64)->u64 {
+    let scale=most.to_f64()/std.num.max(whole,1u64).to_f64()
+    let worn=0u64
+    let estimate=0u64
+    for coat in loose {
+        worn+=coat.triangles
+        let n=coat.cards.len()
+        estimate+=level_keep(n,scale)*coat.triangles/std.num.max(n,1u64)
+    }
+    most-std.num.min((scale*worn.to_f64()).to_u64(),estimate)
+}
+
+priv fn level_grow(p:MeshPiece,coat:LevelCoat)->MeshPiece {
+    let piece=level_blank(p)
+    if coat.kept.is_empty() {return piece}
+    let grown=pe_math.libm_pow(coat.cards.len().to_f64()/coat.kept.len().to_f64(),0.72)
+    let along=kernel.min(pe_math.libm_pow(grown,0.25),1.35)
+    let across=grown/along
+    let indices=Vec.filled<u32>(p.positions.len(),0u32)
+    for k in coat.kept {
+        let card=coat.cards[k.to_u64()]
+        for i in card.vertices {
+            indices[i]=piece.positions.len().to_u32()
+            let d=p.positions[i]-card.root
+            let next=if card.way==DVec3.ZERO {d*std.f64.sqrt(across*along)} else {
+                d+card.side*(DVec3.dot(d,card.side)*(across-1.0))+card.way*(DVec3.dot(d,card.way)*(along-1.0))
+            }
+            piece.positions.push(kernel.single.wide(kernel.single.of(card.root+next)))
+            if !p.normals.is_empty() {piece.normals.push(p.normals[i])}
+            if !p.uvs.is_empty() {piece.uvs.push(p.uvs[i])}
+            if !p.colors.is_empty() {piece.colors.push(p.colors[i])}
+            if !p.tint16.is_empty() {piece.tint16.push(p.tint16[i])}
+            if !p.joints.is_empty() {piece.joints.push(p.joints[i]);piece.weights.push(p.weights[i])}
+            for j in 0..p.morphs.len() {
+                piece.morphs[j].positions.push(p.morphs[j].positions[i])
+                piece.morphs[j].normals.push(p.morphs[j].normals[i])
+            }
+        }
+        for t in card.triangles {
+            let tri=p.triangles[t]
+            piece.triangles.push([indices[tri[0].to_u64()],indices[tri[1].to_u64()],indices[tri[2].to_u64()]])
+        }
+    }
+    piece
+}
+
+priv fn level_lay(set:MeshSet,mut low:MeshSet,mut coats:Vec<LevelCoat>,want:LevelWant,total:u64) {
+    let count=(want.triangles ?? total).to_f64()/std.num.max(total,1u64).to_f64()
+    for i in 0..coats.len() {
+        let old=coats[i].kept.clone()
+        if old.is_empty() {continue}
+        let cost=1.0+(want.error ?? 0.0)/kernel.max(1.0e-9,coats[i].reach)
+        let error=1.0/(cost*cost)
+        let scale=if want.triangles is .Some(_) && want.error is .Some(_) {kernel.max(count,error)} else {kernel.min(count,error)}
+        let n=std.num.min(old.len(),level_keep(coats[i].cards.len(),kernel.min(scale,1.0)))
+        let roots=[coats[i].cards[k.to_u64()].root for k in old]
+        let normals=[coats[i].cards[k.to_u64()].out for k in old]
+        let chosen=kernel.coat.thin(roots,normals,coats[i].area,n)
+        coats[i].kept=[old[k.to_u64()] for k in chosen]
+        let piece=coats[i].piece
+        low.pieces[piece]=level_grow(set.pieces[piece],coats[i])
+    }
+}
+
+priv fn level_chains(set:MeshSet,high:MeshSet,wants:[LevelWant])->Vec<Option<LevelCut>> {
+    let coats=Vec.new<LevelCoat>()
+    for i in 0..set.pieces.len() {
+        if compare_name(set.pieces[i].material_name).1 && !set.pieces[i].triangles.is_empty() {
+            coats.push(level_cards(set,i))
+        }
+    }
+    if coats.is_empty() {return level_plain(set,high,wants)}
+    let firm=set.clone()
+    for coat in coats {firm.pieces[coat.piece]=level_blank(set.pieces[coat.piece])}
+    let total=set.triangle_count()
+    let most=firm.triangle_count()
+    if most<4 {return level_plain(set,high,wants)}
+    let budgets=Vec.new<LevelWant>()
+    for want in wants {
+        let body=want
+        if want.triangles is .Some(n) {
+            most=std.num.clamp(level_body(coats,total,n),4u64,most)
+            body.triangles=.Some(most)
+        }
+        budgets.push(body)
+    }
+    let result=level_plain(firm,mesh_rest(firm),budgets)
+    for i in 0..wants.len() {
+        let .Some(level)=result[i].take() else {continue}
+        level_lay(set,mut level.set,mut coats,wants[i],total)
+        level.row=level_measure(high,level.set,i+1,false,false)
+        result[i]=.Some(move level)
+    }
+    result
+}

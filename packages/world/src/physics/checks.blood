@@ -26,7 +26,7 @@ pub fn Shape.validate(s: Shape) -> Result<(), str> {
         .Box { half_extents } => shape_size(half_extents[0u64]) && shape_size(half_extents[1u64]) && shape_size(half_extents[2u64])
         .Capsule { radius, half_height } => shape_size(radius) && physics_within(half_height, 0.0f32, 1000.0f32)
         .Mesh { vertices, triangles } => return check_mesh(vertices.view_of(), triangles.view_of())
-        .Convex { .. } | .Compound { .. } => {
+        .Cylinder { .. } | .Cone { .. } | .Convex { .. } | .Compound { .. } => {
             let _ = s.build()?
             true
         }
@@ -114,6 +114,76 @@ pub fn CharacterMove.validate(m: CharacterMove) -> Result<(), str> {
     .Err("Expected a finite one-tick move, stepHeight and snapDistance 0–2 m, maxSlopeDegrees 0–89 and maxSlides 1–8")
 }
 
+@deterministic
+pub fn valid_uv(uv: [f32; 2]) -> bool {
+    physics_within(uv[0u64], -MAX_UV, MAX_UV) && physics_within(uv[1u64], -MAX_UV, MAX_UV)
+}
+
+fn Body.validate_surfaces(b: Body) -> Result<(), str> {
+    if b.surface is .Some(s) {
+        if !valid_surface(s) { return .Err("Invalid body surface identifier \"${s}\"") }
+    }
+    if !b.part_surfaces.is_empty() {
+        let .Compound { parts } = b.shape else {
+            return .Err("Body partSurfaces requires a compound shape")
+        }
+        if b.part_surfaces.len() != parts.len() {
+            return .Err("Body partSurfaces length (${b.part_surfaces.len()}) must match compound parts (${parts.len()})")
+        }
+        for i in 0u64..b.part_surfaces.len() {
+            if b.part_surfaces[i] is .Some(s) {
+                if !valid_surface(s) { return .Err("Invalid compound partSurfaces[${i}] identifier \"${s}\"") }
+            }
+        }
+    }
+    let has_mesh_meta = !b.surfaces.is_empty()
+        || !b.triangle_surfaces.is_empty()
+        || !b.triangle_sections.is_empty()
+        || b.separate_sections
+        || !b.uvs.is_empty()
+    if has_mesh_meta {
+        let .Mesh { vertices, triangles } = b.shape else {
+            return .Err("Body surfaces, triangleSurfaces, triangleSections and uvs require a mesh shape")
+        }
+        if b.surfaces.len() >= NO_SURFACE.to_u64() {
+            return .Err("Mesh surfaces palette may contain at most ${NO_SURFACE.to_u64() - 1u64} entries")
+        }
+        for i in 0u64..b.surfaces.len() {
+            if !valid_surface(b.surfaces[i]) {
+                return .Err("Invalid mesh surfaces[${i}] identifier \"${b.surfaces[i]}\"")
+            }
+        }
+        if !b.surfaces.is_empty() && b.triangle_surfaces.is_empty() {
+            return .Err("Mesh surfaces palette requires triangleSurfaces matching triangles")
+        }
+        if !b.triangle_surfaces.is_empty() {
+            if b.triangle_surfaces.len() != triangles.len() {
+                return .Err("Mesh triangleSurfaces length (${b.triangle_surfaces.len()}) must match triangles (${triangles.len()})")
+            }
+            for i in 0u64..b.triangle_surfaces.len() {
+                let idx = b.triangle_surfaces[i]
+                if idx != NO_SURFACE && idx.to_u64() >= b.surfaces.len() {
+                    return .Err("Mesh triangleSurfaces[${i}] index ${idx} outside surfaces palette (${b.surfaces.len()})")
+                }
+            }
+        }
+        if !b.triangle_sections.is_empty() && b.triangle_sections.len() != triangles.len() {
+            return .Err("Mesh triangleSections length (${b.triangle_sections.len()}) must match triangles (${triangles.len()})")
+        }
+        if !b.uvs.is_empty() {
+            if b.uvs.len() != vertices.len() {
+                return .Err("Mesh uvs length (${b.uvs.len()}) must match vertices (${vertices.len()})")
+            }
+            for i in 0u64..b.uvs.len() {
+                if !valid_uv(b.uvs[i]) {
+                    return .Err("Mesh uvs must contain finite coordinates within ±${MAX_UV}")
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
 /// All of a body but its shape.
 fn Body.check_around(b: Body) -> Result<(), str> {
     if !(b.inertia is .None) || !(b.inertia_orientation is .None) || !at_rest(b.center_of_mass) {
@@ -123,18 +193,7 @@ fn Body.check_around(b: Body) -> Result<(), str> {
     if b.shape is .Mesh { .. } && b.kind is .Dynamic {
         return .Err("Mesh collision shapes require a static or kinematic body")
     }
-    if b.surface is .Some(s) {
-        if !valid_surface(s) { return .Err("Invalid body surface identifier \"${s}\"") }
-    }
-    if b.separate_sections || !b.triangle_sections.is_empty() {
-        let .Mesh { triangles, .. } = b.shape else {
-            return .Err("Body surfaces, triangleSurfaces, triangleSections and uvs require a mesh shape")
-        }
-        let count = b.triangle_sections.len()
-        if count > 0u64 && count != triangles.len() {
-            return .Err("Mesh triangleSections length (${count}) must match triangles (${triangles.len()})")
-        }
-    }
+    b.validate_surfaces()?
     if b.layer == 0u32
         || !physics_within(b.mass, 0.001f32, 1.0e6f32)
         || !physics_within(b.friction, 0.0f32, 8.0f32)
@@ -171,16 +230,9 @@ fn Body.feels_contacts(b: Body) -> bool {
     b.kind is .Dynamic || b.sensor
 }
 
-/// Refuses a world in which `ccd` would matter.
+/// CCD is fully supported in this version (`ccd.blood`).
 fn Physics.check_ccd(w: Physics) -> Result<(), str> {
-    let swept: Option<str> = .None
-    let felt = false
-    for i in 0u64..w.entries.len() {
-        let b = w.entries[i].body
-        if b.ccd && swept is .None { swept = .Some(w.entries[i].id.clone()) }
-        if b.feels_contacts() { felt = true }
-    }
-    if swept is .Some(id) { if felt { return .Err("Body ${id}: ${CCD_LATER}") } }
+    let _ = w
     .Ok(())
 }
 
@@ -200,6 +252,7 @@ priv fn Physics.check_ends(w: Physics, j: Joint) -> Result<(), str> {
 /// the first is not dynamic. It accepts such a joint without its second body, and the next tick fails.
 fn Physics.check_joint(w: Physics, j: Joint) -> Result<(), str> {
     j.validate()?
+    if w.config.plane is .Some(plane) { plane.check_joint(j)? }
     w.check_ends(j)
 }
 
@@ -348,6 +401,39 @@ pub fn PhysicsConfig.validate(c: PhysicsConfig) -> Result<(), str> {
             if names.contains(id) { return .Err("Duplicate joint id ${id}") }
             let _ = names.insert(id.clone(), true)
         }
+        if c.plane is .Some(plane) { plane.check_joint(c.joints[i])? }
+    }
+    if c.ragdolls.len() > MAX_RAGDOLL_LINKS {
+        return .Err("At most ${MAX_RAGDOLL_LINKS} ragdolls")
+    }
+    let rag_actors = pe_codec.SortedMap.new<bool>()
+    let rag_bodies = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..c.ragdolls.len() {
+        let link = c.ragdolls[i]
+        link.validate()?
+        if rag_actors.contains(link.actor) {
+            return .Err("ragdolls.${link.actor}: an actor or body is linked twice")
+        }
+        let _ = rag_actors.insert(link.actor.clone(), true)
+        for pi in 0u64..link.parts.len() {
+            if rag_bodies.contains(link.parts[pi].body) {
+                return .Err("ragdolls.${link.actor}: an actor or body is linked twice")
+            }
+            let _ = rag_bodies.insert(link.parts[pi].body.clone(), true)
+        }
+    }
+    if c.hit_regions.len() > MAX_HIT_REGION_LINKS {
+        return .Err("At most ${MAX_HIT_REGION_LINKS} hitRegions links")
+    }
+    let hit_actors = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..c.hit_regions.len() {
+        let link = c.hit_regions[i]
+        link.validate()?
+        if hit_actors.contains(link.actor) {
+            return .Err("hitRegions.${link.actor}: actor is linked twice")
+        }
+        let _ = hit_actors.insert(link.actor.clone(), true)
+        if c.plane is .Some(pl) { link.validate_planar(pl)? }
     }
     .Ok(())
 }

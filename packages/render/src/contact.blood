@@ -8,6 +8,7 @@ namespace pe_render
 pub struct Contact {
     /// What the picture is put together with
     pub seen: pe_gpu_abi.ImageView
+    between: pe_gpu_abi.ImageView
     first: pe_gpu_abi.Image
     last: pe_gpu_abi.Image
     trace: pe_gpu_abi.ComputePipeline
@@ -31,10 +32,34 @@ pub fn Contact.new(mut k: Keeper, screen: pe_gpu_abi.ShaderModule, width: u32, h
     for i in 0u64..reads.len() { entries.push(reads[i]) }
     entries.push(view(9u32, between))
     Contact {
-        seen, first, last, trace, smooth
+        seen, between, first, last, trace, smooth
         trace_group: k.dev.create_bind_group(trace.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, entries.view_of())?
         smooth_group: k.dev.create_bind_group(smooth.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [view(7u32, between), view(9u32, seen)])?
     }
+}
+
+/// Recreates the half-resolution contact images and bind groups for a new drawn size, reusing pipelines.
+pub fn Contact.resize(mut c: Contact, mut k: Keeper, width: u32, height: u32, reads: [pe_gpu_abi.BindGroupEntry]) fails { KeepError, pe_gpu_abi.AbiError } {
+    let half = pe_gpu_abi.ImageDesc {
+        width: std.num.max((width + 1u32) / 2u32, 1u32), height: std.num.max((height + 1u32) / 2u32, 1u32)
+        format: pe_gpu_abi.FMT_R32UINT, usage: gpu.TEX_SAMPLED | gpu.TEX_STORAGE
+    }
+    let (first, between) = k.seen(.Rest, "contact trace", half, pe_gpu_abi.VIEW_2D)?
+    let (last, seen) = k.seen(.Rest, "contact", half, pe_gpu_abi.VIEW_2D)?
+    let entries: Vec<pe_gpu_abi.BindGroupEntry> = []
+    for i in 0u64..reads.len() { entries.push(reads[i]) }
+    entries.push(view(9u32, between))
+    let trace_group = k.dev.create_bind_group(c.trace.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, entries.view_of())?
+    let smooth_group = k.dev.create_bind_group(c.smooth.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, [view(7u32, between), view(9u32, seen)])?
+    k.release(.Rest, c.first)
+    k.release(.Rest, c.last)
+    k.let_go([c.between.lease, c.seen.lease, c.trace_group.lease, c.smooth_group.lease])
+    c.seen = seen
+    c.between = between
+    c.first = first
+    c.last = last
+    c.trace_group = trace_group
+    c.smooth_group = smooth_group
 }
 
 /// Once the depth of all that is solid is there, and before the picture is put together.

@@ -55,13 +55,23 @@ pub fn script_field_kind(field: u32) -> u32 {
     VALUE_JSON
 }
 
+pub const FIELD_BILLBOARD: u32 = pe.FIELD_BILLBOARD
+const WORLD_FIELD_COUNT: u32 = pe.FIELD_COUNT
+
+fn world_field_of(name: str) -> Option<u32> { pe.field_of(name) }
+fn world_field_name(field: u32) -> str { pe.field_name(field) }
+
 /// Fields that can go back to what the project says. For the others null means no change.
 priv fn has_null(field: u32) -> bool {
-    field == pe.FIELD_FLIGHT || (field >= pe.FIELD_ROUGHNESS && field <= pe.FIELD_LAYER_BLEND_OFFSET) || field == pe.FIELD_FRAME
+    field == pe.FIELD_CLIP || field == pe.FIELD_FLIGHT || field == FIELD_BILLBOARD
+        || (field >= pe.FIELD_ROUGHNESS && field <= pe.FIELD_LAYER_BLEND_OFFSET)
+        || field == pe.FIELD_FRAME
 }
 
 /// The component that a field belongs to, or 0 for those that no command sets.
 priv fn component_of(field: u32) -> u32 {
+    if field == FIELD_BILLBOARD || field == pe.FIELD_SECTION_MASK { return pe.component_bit("Visual") }
+    if field == pe.FIELD_FRAME { return pe.component_bit("Body") }
     let name = if field <= pe.FIELD_FLIGHT { "Transform" } else if field <= pe.FIELD_ANIMATION { "Animation" } else if field <= pe.FIELD_MATERIALS { "Visual" }
         else if field == pe.FIELD_LIGHT { "Light" } else if field == pe.FIELD_EMITTER { "Emitter" } else if field <= pe.FIELD_MASS_PROPERTIES { "Body" } else { "" }
     pe.component_bit(name)
@@ -230,7 +240,7 @@ priv fn ScriptCommit.set_direct(mut c: ScriptCommit, row: pe.CommandRow) {
 
 priv fn ScriptPlan.carries_field(p: ScriptPlan, row: pe.CommandRow) fails { ScriptFault } {
     if p.lacking_fields & (1u64 << row.field) != 0u64 {
-        fail script_fault("this version of the engine cannot change ${p.actors[row.target.index.to_u64()].id}.${pe.field_name(row.field)} yet")
+        fail script_fault("this version of the engine cannot change ${p.actors[row.target.index.to_u64()].id}.${world_field_name(row.field)} yet")
     }
 }
 priv fn ScriptPlan.carries(p: ScriptPlan, name: str) fails { ScriptFault } {
@@ -240,7 +250,7 @@ priv fn ScriptPlan.carries(p: ScriptPlan, name: str) fails { ScriptFault } {
 priv fn ScriptCommit.set(mut c: ScriptCommit, plan: ScriptPlan, row: pe.CommandRow) fails { ScriptFault } {
     plan.carries_field(row)?
     if c.has_set(row.target.index, row.field) {
-        fail script_fault("conflicting_write ${plan.actors[row.target.index.to_u64()].id}.${pe.field_name(row.field)}")
+        fail script_fault("conflicting_write ${plan.actors[row.target.index.to_u64()].id}.${world_field_name(row.field)}")
     }
     c.push_set(row)
 }
@@ -268,7 +278,7 @@ priv fn vector_row(target: pe.Id, field: u32, v: [f32; 3]) -> pe.CommandRow {
 priv fn ScriptCommit.checked(mut c: ScriptCommit, plan: ScriptPlan, r: pe.CommandRow, data: [u8]) -> pe.CommandRow fails { ScriptFault } {
     if r.flags & pe.ROW_JSON != 0u32 {
         let text = std.text.from_utf8_lossy(data[r.data.from.to_u64()..r.data.to.to_u64()])
-        let .Ok(v) = json_parse(text) else { fail script_fault("${pe.field_name(r.field)} is no JSON") }
+        let .Ok(v) = json_parse(text) else { fail script_fault("${world_field_name(r.field)} is no JSON") }
         return c.from_json(plan, r.target, r.field, v)?
     }
     let out = set_row(r.target, r.field)
@@ -283,24 +293,37 @@ priv fn ScriptCommit.checked(mut c: ScriptCommit, plan: ScriptPlan, r: pe.Comman
     out
 }
 priv fn all_finite(v: [f32; 4]) -> bool { std.f32.is_finite(v[0]) && std.f32.is_finite(v[1]) && std.f32.is_finite(v[2]) && std.f32.is_finite(v[3]) }
-priv fn not_finite(plan: ScriptPlan, actor: u32, field: u32) -> str { "${plan.actors[actor.to_u64()].id}.${pe.field_name(field)} needs finite numbers" }
+priv fn not_finite(plan: ScriptPlan, actor: u32, field: u32) -> str { "${plan.actors[actor.to_u64()].id}.${world_field_name(field)} needs finite numbers" }
 
 /// The value of a field from JSON.
 priv fn ScriptCommit.from_json(mut c: ScriptCommit, plan: ScriptPlan, target: pe.Id, field: u32, v: std.json.Value) -> pe.CommandRow fails { ScriptFault } {
+    let place = "${plan.actors[target.index.to_u64()].id}.${world_field_name(field)}"
+    checked_actor_field(target, field, v, place, mut c.data)?
+}
+
+/// One validated read serves world output, behavior commands and editor changes.
+/// Store text fields as plain text. JSON payloads share the command buffer.
+fn checked_actor_field(target: pe.Id, field: u32, v: std.json.Value, place: str, mut data: std.bytes.Bytes) -> pe.CommandRow fails { ScriptFault } {
     let out = set_row(target, field)
     let kind = script_field_kind(field)
-    let place = "${plan.actors[target.index.to_u64()].id}.${pe.field_name(field)}"
     if v.is_null() {
+        if field == pe.FIELD_SNAP || field == pe.FIELD_ACTIONS { fail script_fault("${place} cannot be null") }
         out.flags = pe.ROW_NULL
         return out
     }
     if kind == VALUE_JSON {
-        if (field == pe.FIELD_CLIP || field == pe.FIELD_FRAME) && !v.is_str() { fail script_fault("${place} expects a text") }
-        if (field == pe.FIELD_LIGHT || field == pe.FIELD_EMITTER || field == pe.FIELD_ANIMATION || field == pe.FIELD_MATERIALS || field == pe.FIELD_MASS_PROPERTIES)
-            && !v.is_object() { fail script_fault("${place} expects an object") }
-        if field == pe.FIELD_ACTIONS && !v.is_array() { fail script_fault("${place} expects a list") }
-        out.flags = pe.ROW_JSON
-        out.data = c.keep(json_text(v))
+        let from = data.len().to_u32()
+        if field == pe.FIELD_CLIP || field == pe.FIELD_FRAME {
+            let .Some(text) = v.as_str_view() else { fail script_fault("${place} expects a text") }
+            data.push_bytes(text)
+        } else {
+            if field == pe.FIELD_ACTIONS {
+                if !v.is_array() { fail script_fault("${place} expects a list") }
+            } else if !v.is_object() { fail script_fault("${place} expects an object") }
+            out.flags = pe.ROW_JSON
+            data.push_bytes(json_text(v))
+        }
+        out.data = pe.Span { from, to: data.len().to_u32() }
         return out
     }
     if kind == VALUE_FLAG {
@@ -471,11 +494,11 @@ priv fn ScriptCommit.answer(mut c: ScriptCommit, plan: ScriptPlan, store: Script
         return
     }
     let i = r.target.index.to_u64()
-    if r.op != pe.OP_SET || r.field >= pe.FIELD_COUNT || i >= store.live.len() || !store.live[i] || store.generations[i] != r.target.generation {
+    if r.op != pe.OP_SET || r.field >= WORLD_FIELD_COUNT || i >= store.live.len() || !store.live[i] || store.generations[i] != r.target.generation {
         fail script_fault("an answer for an actor that is not in the world")
     }
+    plan.carries_field(r)?
     let row = c.checked(plan, r, input.data.view_of())?
-    plan.carries_field(row)?
     c.set_direct(row)
 }
 
@@ -572,8 +595,9 @@ priv fn ScriptCommit.person(mut c: ScriptCommit, plan: ScriptPlan, input: Commit
 priv fn ScriptCommit.change(mut c: ScriptCommit, plan: ScriptPlan, input: CommitInput, owner: u32, r: pe.CommandRow) fails { ScriptFault } {
     if r.field != pe.NONE {
         let bit = component_of(r.field)
-        if bit == 0u32 { fail script_fault("unknown property ${pe.field_name(r.field)}") }
+        if bit == 0u32 { fail script_fault("unknown property ${world_field_name(r.field)}") }
         if owner != OWNER_WORLD { plan.may_write(owner, component_name(bit))? }
+        plan.carries_field(r)?
         let row = c.checked(plan, r, input.data.view_of())?
         return c.set(plan, row)?
     }
@@ -584,12 +608,13 @@ priv fn ScriptCommit.change(mut c: ScriptCommit, plan: ScriptPlan, input: Commit
 priv fn ScriptCommit.change_all(mut c: ScriptCommit, plan: ScriptPlan, owner: u32, target: pe.Id, move v: std.json.Value, required: u32) fails { ScriptFault } {
     let .Some(entries) = json_entries(move v) else { fail script_fault("change expects an object") }
     for e in entries {
-        let field = pe.field_of(e.0) ?? pe.NONE
+        let field = world_field_of(e.0) ?? pe.NONE
         let bit = if field == pe.NONE { 0u32 } else { component_of(field) }
         if bit == 0u32 { fail script_fault("unknown property ${e.0}") }
         let component = component_name(bit)
         if required != 0u32 && required != bit { fail script_fault("${component}.${e.0} cannot be set via ${component_name(required)}") }
         plan.may_write(owner, component)?
+        plan.carries_field(set_row(target, field))?
         let row = c.from_json(plan, target, field, e.1)?
         c.set(plan, row)?
     }
@@ -724,14 +749,14 @@ priv fn ScriptCommit.birth_fields(mut c: ScriptCommit, plan: ScriptPlan, input: 
         for e in entries { c.birth_field(plan, r.target, e.0, e.1)? }
         return
     }
-    if component_of(r.field) == 0u32 { fail script_fault("unknown property ${pe.field_name(r.field)}") }
+    if component_of(r.field) == 0u32 { fail script_fault("unknown property ${world_field_name(r.field)}") }
     if r.field == pe.FIELD_SNAP || (r.field == pe.FIELD_ENABLED && c.has_set(r.target.index, r.field)) { return }
     let row = c.checked(plan, r, input.data.view_of())?
     c.set(plan, row)?
 }
 
 priv fn ScriptCommit.birth_field(mut c: ScriptCommit, plan: ScriptPlan, id: pe.Id, name: str, v: std.json.Value) fails { ScriptFault } {
-    let field = pe.field_of(name) ?? pe.NONE
+    let field = world_field_of(name) ?? pe.NONE
     if field == pe.NONE || component_of(field) == 0u32 { fail script_fault("unknown property ${name}") }
     if field == pe.FIELD_SNAP || (field == pe.FIELD_ENABLED && c.has_set(id.index, field)) { return }
     let row = c.from_json(plan, id, field, v)?
@@ -770,7 +795,7 @@ priv fn ScriptCommit.patch_child(mut c: ScriptCommit, plan: ScriptPlan, mut stor
             for t in inner { c.birth_field(plan, child, t.0, t.1)? }
             continue
         }
-        let field = pe.field_of(k) ?? pe.NONE
+        let field = world_field_of(k) ?? pe.NONE
         if field == pe.NONE || component_of(field) == 0u32 || field == pe.FIELD_SNAP { fail script_fault("${id}: unknown spawn override component ${k}") }
         c.birth_field(plan, child, k, e.1)?
     }

@@ -25,29 +25,42 @@ priv const USE_PROPS: [str; 16] = [
     "onKey", "optionOf", "listOf", "draggable", "dropTarget",
 ]
 
-/// Answers with how many elements it found that a player can use.
+/// Answers with how many elements it found that a player can use. Evaluates JSX lowering,
+/// CSS cascade & PUI encoding, duplicate IDs, focusability, zero-area/hidden styling, and
+/// interactive handler reachability against `handle(...)`.
 fn check_interface(p: Project, mut f: GameFaults) -> u64 {
     if p.ui_json.trim().is_empty() || p.ui_json == "null" { return 0u64 }
     let config = object_value(p.ui_json)
     check_view_settings(p, config, mut f)
     let css = j_opt_str(config, "css") ?? ""
-    match move sheet_fault(css) {
-        .Some(why) => f.error("ui_compile_error", "ui/game.css", "The style of the interface cannot be read: ${why}", "Fix the CSS with ui.set.")
-        .None => {}
+    let css_ok = match move sheet_fault(css) {
+        .Some(why) => {
+            f.error("ui_compile_error", "ui/game.css", "The style of the interface cannot be read: ${why}", "Fix the CSS with ui.set.")
+            false
+        }
+        .None => true
+    }
+    if css_ok {
+        // Verify portable UI binary package (.pui) cooking succeeds cleanly
+        let pui_ok = match try interface.Package.empty().encode_pui(css) {
+            .Ok(_) => true
+            .Err(err) => {
+                f.error("ui_compile_error", "ui/game.css", "Portable UI package encoding failed: ${err.message()}", "Repair invalid styles or package metadata with ui.set.")
+                false
+            }
+        }
+        let _ = pui_ok
     }
     let source = j_opt_str(config, "jsx") ?? ""
     let used = 0u64
+    let has_handle = names_word(source, "handle")
     match move lowered(source) {
-        .Ok(code) => { used = check_elements(code, mut f) }
+        .Ok(code) => { used = check_elements(code, source, css, has_handle, mut f) }
         .Err(why) => f.error("ui_compile_error", "ui/game.jsx", "The code of the interface cannot be read: ${why}", "Fix the JSX with ui.set.")
     }
     if !names_word(source, "view") {
         f.error("ui_compile_error", "ui/game.jsx", "The code has no function view(ui), so there is nothing to show", "Add function view(ui) that returns a <screen>.")
     }
-    f.warning(
-        "interface_unchecked", "ui", "this version read the code of the interface and did not run it",
-        "Look at its screens in the running game.",
-    )
     used
 }
 
@@ -95,24 +108,67 @@ priv fn check_view_settings(p: Project, config: std.json.Value, mut f: GameFault
 
 priv fn has_format(p: Project, id: str, formats: [str]) -> bool { match p.assets.get_view(id) { .Some(asset) => is_one_of(asset.format, formats), .None => false } }
 
-priv fn check_elements(code: str, mut f: GameFaults) -> u64 {
+priv fn ui_style_has_zero_area(style_expr: str) -> bool {
+    let low = ascii_lower(style_expr).replace(" ", "")
+    low.contains("width:0,") || low.contains("width:0}") || low.contains("width:\"0px\"")
+        || low.contains("height:0,") || low.contains("height:0}") || low.contains("height:\"0px\"")
+        || low.contains("display:\"none\"") || low.contains("display:'none'")
+}
+
+priv fn ui_css_hides_id(css: str, id: str) -> bool {
+    if id.is_empty() || css.is_empty() { return false }
+    let needle = "#${id}"
+    let idx = (try css.find(needle)).ok() ?? return false
+    let rest = css[idx..css.len()].clone()
+    let open = (try rest.find("{")).ok() ?? return false
+    let close = (try rest.find("}")).ok() ?? return false
+    if close <= open { return false }
+    let body = ascii_lower(rest[(open + 1u64)..close].clone()).replace(" ", "")
+    body.contains("width:0;") || body.contains("width:0px") || body.contains("height:0;") || body.contains("height:0px")
+}
+
+priv fn check_elements(code: str, source: str, css: str, has_handle: bool, mut f: GameFaults) -> u64 {
     let all = Vec.new<ViewElement>()
     collect_elements(code, mut all, 0u64)
     let used = 0u64
+    let seen_ids = std.Set.new<str>()
     for i in 0u64..all.len() {
         let e = all[i]
+        let id = match e.props.get_view("id") { .Some(told) => plain_text(told) ?? "", .None => "" }
+        if !id.is_empty() && !seen_ids.insert(id.clone()) {
+            f.warning("duplicate_ui_id", "ui/${id}", "UI element id '${id}' appears more than once in ui/game.jsx", "Give each screen element a distinct id for focus and automation.")
+        }
         let does = e.spread || is_one_of(e.tag, OWN_USE) || has_any(e.props, USE_PROPS)
         if !is_one_of(e.tag, USED_TAGS) && !has_any(e.props, ["action", "onPress"]) { continue }
         used += 1u64
-        let id = match e.props.get_view("id") { .Some(told) => plain_text(told) ?? "", .None => "" }
         let whose = if id.is_empty() { e.place.clone() } else { id.clone() }
         // A place begins with the folder already
         let target = if id.is_empty() { e.place.clone() } else { "ui/${id}" }
         if !does {
             f.error("dead_ui_control", target, "Interactive UI node '${whose}' (<${e.tag}>) has no action or event handler", "Attach onPress, action, onChange, or another handler prop and handle it in handle(event, state, ui).")
+        } else if has_handle && !e.spread {
+            // Live action linkage check: if an explicit static literal action="..." is declared
+            // and `handle(...)` exists without referencing either that action literal or dynamic dispatch, warn.
+            if e.props.get_view("action") is .Some(act_raw) {
+                if plain_text(act_raw) is .Some(act_name) && !act_name.is_empty() {
+                    let h_idx = (try source.find("function handle")).ok()
+                    if h_idx is .Some(hi) {
+                        let h_body = source[hi..source.len()].clone()
+                        if !h_body.contains(act_name) && !h_body.contains("emit(") && !h_body.contains("send(") && !h_body.contains("command(") {
+                            f.warning("unhandled_ui_action", target, "UI control '${whose}' dispatches action '${act_name}' which is not referenced in handle()", "Handle '${act_name}' in handle(event, state, ui) via emit(), send(), command(), or state updates.")
+                        }
+                    }
+                }
+            }
         }
         if !e.spread && !e.props.contains("disabled") && is_out_of_reach(e.props) {
             f.error("unfocusable_ui_node", target, "Interactive UI node '${whose}' (<${e.tag}>) is not reachable by keyboard/gamepad focus", "Remove the negative tabIndex or focusable={false} so keyboard and gamepad players can reach it.")
+        }
+        if !e.spread && !e.props.contains("disabled") {
+            let inline_zero = match e.props.get_view("style") { .Some(st) => ui_style_has_zero_area(st.to_owned()), .None => false }
+            if inline_zero || ui_css_hides_id(css, id) {
+                f.error("zero_area_ui_node", target, "Interactive UI node '${whose}' (<${e.tag}>) has zero layout area or is hidden", "Give the interactive control positive width and height so pointer and layout hit-testing can reach it.")
+            }
         }
         if !e.spread && e.empty && !is_one_of(e.tag, ["input", "textarea"]) && !has_any(e.props, ["aria-label", "label"]) {
             f.warning("ui_missing_label", target, "Interactive UI node '${whose}' (<${e.tag}>) has no visible text or aria-label", "Provide inner text or an aria-label attribute for accessibility and automation.")

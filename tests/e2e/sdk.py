@@ -159,12 +159,21 @@ def run(folder, engine, reuse=False, browser=True):
     src=(root/"tests/fixtures/echo.game.venom").read_text()
     rewind=(root/"tests/fixtures/echo.modules/rewind.venom").read_text()
     play=json.loads((Path(report["project"])/"game.json").read_text())["play"]
-    version2=src.replace("s.links>=7","s.links>=16")
+    version2=src.replace("s.links >= 7u64","s.links >= 16u64")
     assert version2!=src
     rev=patch([script("game",version2),script("rewind",rewind),game(play)])
     upgrade=put("run.reload",run=r,revision=rev,expectedTick=88)
     assert upgrade["digest"]==mid["digest"] and upgrade["patches"],upgrade
-    broken=patch([script("game",version2.replace("return {step,","return {migrate(s){s.path=17;return s},step,"))])
+    bad_migrate=(
+        '@deterministic\n'
+        'pub fn migrate(_state: str, _from: u32) -> Result<str, str> {\n'
+        '    .Ok("{\\"path\\":17}")\n'
+        '}\n\n'
+        '@deterministic\npub fn step('
+    )
+    broken_src=version2.replace("@deterministic\npub fn step(",bad_migrate)
+    assert broken_src!=version2
+    broken=patch([script("game",broken_src)])
     previous=recording(r)
     try:
         put("run.reload",run=r,revision=broken,expectedTick=88)
@@ -181,7 +190,19 @@ def run(folder, engine, reuse=False, browser=True):
     print("Reloaded, refused invalid migration, reproduced",late["tick"],flush=True)
     # Trigger a bounded behavior failure while other late tick work is pending.
     play["sdk"]["behaviors"]["rewind"]["budget"]=3000
-    fault=rewind.replace("function onTick(c){","function onTick(c){if(c.tick===85){let total=0;for(let i=0;i<50000;i++)total+=i}")
+    fault_tick=(
+        '    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }\n'
+        '    if tick == 85u64 {\n'
+        '        let total = 0u64\n'
+        '        for i in 0u64..50000u64 {\n'
+        '            total += i\n'
+        '        }\n'
+        '        let _ = total\n'
+        '    }\n'
+        '    let schedule_dissolve = false'
+    )
+    fault=rewind.replace("    let schedule_dissolve = false",fault_tick)
+    assert fault!=rewind
     fail=patch([game(play),script("game",version2),script("rewind",fault)])
     lab=start(revision=fail,seat=0)
     paths(lab)

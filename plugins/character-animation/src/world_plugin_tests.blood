@@ -1,0 +1,299 @@
+/// Live `world.Run.start_with` integration tests for `pe_animation.Sim<O>` (`WorldPlugin`)
+/// and `pe_animation.SimState` (`PluginState` + `PluginServices.joint` -> `PoseProvider`).
+///
+/// Verifies:
+/// 1. Zero-cost dormancy on blank and disabled projects.
+/// 2. Cooker-compiled `"guide"` rig embedded directly into a real `world.Project`, booted on
+///    real non-flat `Hills` `world.Terrain`, exposing tick-0 & post-IK joint world matrices
+///    via `world.PluginServices.joint` (`PoseProvider`) to a sibling observer plugin!
+/// 3. `writePresentation: true` projecting solved `world.LimbTarget` onto real `world.Poses`.
+/// 4. Real `readComponent` & `writeComponent` JSON patch roundtrip through `world.PluginSet`.
+/// 5. Real `world.Physics` dynamic body ragdoll `Puppet` + `Drive` PD forces/impulses moving
+///    live `world.Physics` bodies + floor-clearance `recover`.
+/// 6. Snapshot/restore determinism and floating-origin `shift_frame` invariance on live `world.Run`.
+namespace pe_animation
+
+// ============================================================================
+// Multi-Plugin Sibling `world.PluginSet` Harness (Animation + PoseObserver)
+// ============================================================================
+
+struct AnimWithObserver {
+    pub anim: Option<SimState>
+    pub observed_joint_y: Vec<f32>
+}
+
+fn AnimWithObserver.new() -> AnimWithObserver {
+    AnimWithObserver { anim: .None, observed_joint_y: Vec.new<f32>() }
+}
+
+impl world.PluginServices for AnimWithObserver {
+    fn joint(s: AnimWithObserver, entity: str, joint: u32) -> Option<pe_math.Mat4> {
+        let .Some(a) = s.anim else { return .None }
+        world.PluginServices.joint(a, entity, joint)
+    }
+}
+
+impl world.PluginSet for AnimWithObserver {
+    fn start(_like: AnimWithObserver, project: world.Project, seed: u32, terrain: world.Terrain) -> Result<AnimWithObserver, Vec<world.Issue>> {
+        let issues = Vec.new<world.Issue>()
+        let roll = world.PluginRoll.new()
+        roll.enter<SimState, AnimWithObserver, Sim<AnimWithObserver>>(Sim {}, project, mut issues)
+        let s = AnimWithObserver.new()
+        if !roll.order(project, mut issues).is_empty() {
+            s.anim = world.start_plugin<SimState, AnimWithObserver, Sim<AnimWithObserver>>(Sim {}, project, seed, terrain, mut issues)
+        }
+        if issues.is_empty() { .Ok(move s) } else { .Err(move issues) }
+    }
+
+    fn duplicate(s: AnimWithObserver) -> AnimWithObserver {
+        AnimWithObserver {
+            anim: match s.anim { .Some(st) => .Some(st.duplicate()), .None => .None }
+            observed_joint_y: s.observed_joint_y.clone()
+        }
+    }
+
+    fn run(
+        mut s: AnimWithObserver, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<(), str> {
+        if std.mem.replace(mut s.anim, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<AnimWithObserver> = Sim {}
+            let done = world.run_plugin(plugin, mut own, phase, at, terrain, s, mut physics, mut poses)
+            s.anim = .Some(move own)
+            done?
+        }
+        // Sibling plugin consumes PoseProvider through `world.PluginServices.joint` after animation!
+        if phase is .Animation {
+            if world.PluginServices.joint(s, "hero", 0u32) is .Some(m) {
+                s.observed_joint_y.push(m.w_axis.y)
+            }
+        }
+        .Ok(())
+    }
+
+    fn refresh(mut s: AnimWithObserver, terrain: world.Terrain, physics: world.Physics, poses: world.Poses) -> Result<(), str> {
+        if std.mem.replace(mut s.anim, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<AnimWithObserver> = Sim {}
+            let done = world.refresh_plugin(plugin, mut own, terrain, physics, poses)
+            s.anim = .Some(move own)
+            done?
+        }
+        .Ok(())
+    }
+
+    fn step_physics(_s: AnimWithObserver, mut physics: world.Physics, terrain: world.Terrain, water_y: f32, tick: u32) -> Result<(), str> {
+        physics.step_at(terrain, water_y, tick)
+    }
+
+    fn states(s: AnimWithObserver) -> pe_plugin.PluginStateStore {
+        let out = pe_plugin.PluginStateStore.new()
+        if s.anim is .Some(st) { out.put_state(PLUGIN_ID.clone(), st) }
+        out
+    }
+
+    fn query(
+        s: AnimWithObserver, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        physics: world.Physics, poses: world.Poses,
+    ) -> Result<str, str> {
+        let plugin: Sim<AnimWithObserver> = Sim {}
+        if id == PLUGIN_ID && s.anim is .Some(st) {
+            return world.ask_plugin(plugin, st, method, args_json, at, terrain, s, physics, poses)
+        }
+        .Err("inactive plugin ${id}")
+    }
+
+    fn query_rows(
+        _s: AnimWithObserver, id: str, _method: str, _args_json: str, _at: world.PluginTick, _terrain: world.Terrain,
+        _physics: world.Physics, _poses: world.Poses,
+    ) -> Result<world.PluginRows, str> { .Err("inactive plugin ${id}") }
+
+    fn command(
+        mut s: AnimWithObserver, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<str, str> {
+        if id == PLUGIN_ID && std.mem.replace(mut s.anim, Option<SimState>.None) is .Some(taken) {
+            let own = move taken
+            let plugin: Sim<AnimWithObserver> = Sim {}
+            let answer = world.tell_plugin(plugin, mut own, method, args_json, at, terrain, s, mut physics, mut poses)
+            s.anim = .Some(move own)
+            return answer
+        }
+        .Err("inactive plugin ${id}")
+    }
+}
+
+priv fn make_anim_world_project(terrain_json: str, plugin_cfg: str, extra_entities: str) -> world.Project {
+    let game_json = "{\"schema\":1,\"id\":\"anim-world\",\"name\":\"Anim World\",\"scene\":\"main\",\"seed\":1978,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{\"waterY\":-10},\"terrain\":${terrain_json},\"play\":{\"state\":{},\"controls\":{\"move\":false}},\"pluginConfigs\":${plugin_cfg}}"
+    let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"camera\",\"components\":{\"Transform\":{\"translation\":[0,3,9]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}}${extra_entities}]}"
+    let texts = world.ProjectTexts.new(game_json)
+    let _ = texts.scenes.insert("main", scene_json)
+    let _ = texts.scripts.insert("game", "")
+    let r = world.read_project(texts)
+    assert r.issues.is_empty()
+    r.project.clone_project()
+}
+
+test "anim_world_plugin_dormancy_on_blank_and_disabled_projects" {
+    let flat = "{\"form\":\"flat\",\"elevation\":0.0}"
+    let blank = make_anim_world_project(flat, "{}", "")
+    let .Ok(run0) = world.Run.start_with(blank, "", world.StillModule.new(), AnimWithObserver.new(), 1978u32) else { assert false; return }
+    assert run0.plugins.anim is .None
+    assert run0.step_n(2u32) is .Ok(_)
+    assert run0.plugins.anim is .None
+
+    let disabled = make_anim_world_project(flat, "{\"character-animation\":{\"enabled\":false}}", "")
+    let .Ok(run1) = world.Run.start_with(disabled, "", world.StillModule.new(), AnimWithObserver.new(), 1978u32) else { assert false; return }
+    assert run1.plugins.anim is .None
+}
+
+test "anim_world_plugin_cooked_rig_hills_terrain_pose_provider_write_presentation_and_shift" {
+    // 1. Compile the canonical "guide" rig via the real cooker and embed its Rig JSON into a live world.Project!
+    let empty_f = pe_codec.SortedMap.new<str>()
+    let g_src = cook_preset_json("guide") catch { AnimError { .. } => { assert false; return } }
+    let g_comp = cook_handle("compile", "{\"source\":${g_src}}", empty_f) catch { AnimError { .. } => { assert false; return } }
+    let ent_data = for pi in 0u64..g_comp.products.len() {
+        if g_comp.products[pi].id == "entities" { break g_comp.products[pi].data.clone() }
+    } else { "" }
+    let ent_arr = parse_json_ok(ent_data)
+    let rig_json = match ent_arr {
+        .List { items } => if items.len() > 0u64 {
+            match json_get(items[0u64], "components") {
+                .Some(cs) => match json_get(cs, "Rig") {
+                    .Some(rv) => cook_canonical_json(rv) catch { AnimError { .. } => "{}" }
+                    .None => "{}"
+                }
+                .None => "{}"
+            }
+        } else { "{}" }
+        _ => "{}"
+    }
+    assert rig_json != "{}"
+
+    // 2. Real elevated `Hills` terrain (NOT a flat private ground!)
+    let hills = "{\"form\":\"hills\",\"elevation\":4.0,\"relief\":1.5,\"wavelength\":24.0}"
+    let cfg = "{\"character-animation\":{\"enabled\":true,\"publishPoses\":true,\"writePresentation\":true}}"
+    let ents = ",{\"id\":\"guideRig\",\"name\":\"guideRig\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"PluginData\":{\"character-animation.Rig\":${rig_json}}}},{\"id\":\"hero\",\"name\":\"hero\",\"components\":{\"Transform\":{\"translation\":[3,0,2]},\"Visual\":{\"kind\":\"box\",\"size\":[0.5,1.8,0.5]},\"PluginData\":{\"character-animation.Posture\":{\"rig\":\"guideRig\",\"plantMask\":3}}}}"
+    let proj = make_anim_world_project(hills, cfg, ents)
+    let terrain = proj.game.terrain_or_default()
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), AnimWithObserver.new(), 1978u32) else { assert false; return }
+    assert run.plugins.anim is .Some(_)
+
+    let ground_y = terrain.height(3.0f32, 2.0f32)
+    assert ground_y > 2.0f32
+
+    // 3. Tick-0 PoseProvider immediately available through `world.PluginServices.joint` at true Hills elevation!
+    let .Some(hip0) = world.PluginServices.joint(run.plugins, "hero", 0u32) else { assert false; return }
+    assert std.f32.abs(hip0.w_axis.x - 3.0f32) < 1.0e-3f32
+    assert hip0.w_axis.y > ground_y + 0.5f32
+
+    // 4. Send real IK reach command & step live world.Run
+    let t0 = world.PluginTick.at(0u32, 1978u32, -10.0f32)
+    let .Ok(reach_res) = world.PluginSet.command(
+        mut run.plugins, PLUGIN_ID, "reach",
+        "{\"actor\":\"hero\",\"id\":9,\"slot\":2,\"space\":1,\"point\":[0.35,1.25,0.35],\"orientation\":[0,0,0,1],\"weight\":1.0,\"tolerance\":0.03,\"fadeTicks\":2,\"releaseTicks\":3}",
+        t0, terrain, mut run.state.play.physics, mut run.state.play.poses,
+    ) else { assert false; return }
+    assert json_get(parse_json_ok(reach_res), "accepted") is .Some(.Bool { value: true })
+
+    assert run.step_n(6u32) is .Ok(_)
+    // Sibling PoseObserver recorded live PoseProvider matrices on all 6 animation ticks!
+    assert run.plugins.observed_joint_y.len() == 6u64
+    assert run.plugins.observed_joint_y[5u64] > ground_y + 0.5f32
+
+    // 5. `writePresentation: true` projected solved `world.LimbTarget` onto real `world.Poses`!
+    let .Some(hero_pose) = run.state.play.poses.get_view("hero") else { assert false; return }
+    let .Some(hero_anim) = hero_pose.animation else { assert false; return }
+    assert !hero_anim.ik.is_empty()
+
+    // 6. Real `readComponent` & `writeComponent` JSON patch roundtrip!
+    let t6 = world.PluginTick.at(run.state.tick, 1978u32, -10.0f32)
+    let .Ok(rc_txt) = world.PluginSet.query(
+        run.plugins, PLUGIN_ID, "readComponent",
+        "{\"entity\":\"hero\",\"component\":\"Posture\"}",
+        t6, terrain, run.state.play.physics, run.state.play.poses,
+    ) else { assert false; return }
+    assert json_get(parse_json_ok(rc_txt), "rig") is .Some(.Str { value: "guideRig" })
+    let .Ok(wc_txt) = world.PluginSet.command(
+        mut run.plugins, PLUGIN_ID, "writeComponent",
+        "{\"entity\":\"hero\",\"component\":\"Posture\",\"patch\":{\"plantMask\":1}}",
+        t6, terrain, mut run.state.play.physics, mut run.state.play.poses,
+    ) else { assert false; return }
+    assert json_get(parse_json_ok(wc_txt), "accepted") is .Some(.Bool { value: true })
+    let .Ok(rc2_txt) = world.PluginSet.query(
+        run.plugins, PLUGIN_ID, "readComponent",
+        "{\"entity\":\"hero\",\"component\":\"Posture\"}",
+        t6, terrain, run.state.play.physics, run.state.play.poses,
+    ) else { assert false; return }
+    assert json_num(parse_json_ok(rc2_txt), "plantMask") == 1.0
+
+    // 7. Snapshot/restore/seek determinism on live world.Run
+    let snap = run.save_snapshot()
+    let d6 = run.digest()
+    assert run.step_n(4u32) is .Ok(_)
+    let d10 = run.digest()
+    assert run.restore_snapshot(snap) == .Ok(d6.clone())
+    assert run.step_n(4u32) is .Ok(_)
+    assert run.digest() == d10
+
+    // 8. Floating-origin shift_frame moves PoseProvider joint coordinates by exact delta
+    if run.plugins.anim is .Some(st_before) {
+        let .Some(m0) = world.PluginServices.joint(st_before, "hero", 0u32) else { assert false; return }
+        let copy = st_before.duplicate()
+        let plugin: Sim<AnimWithObserver> = Sim {}
+        assert (try world.WorldPlugin.shift_frame(plugin, mut copy, [200.0f32, -5.0f32, -150.0f32])).is_ok()
+        let .Some(m1) = world.PluginServices.joint(copy, "hero", 0u32) else { assert false; return }
+        assert std.f32.abs((m1.w_axis.x - 200.0f32) - m0.w_axis.x) < 1.0e-3f32
+        assert std.f32.abs((m1.w_axis.y + 5.0f32) - m0.w_axis.y) < 1.0e-3f32
+        assert std.f32.abs((m1.w_axis.z + 150.0f32) - m0.w_axis.z) < 1.0e-3f32
+    }
+}
+
+test "anim_world_plugin_real_physics_puppet_ragdoll_actuation_and_recovery" {
+    let flat = "{\"form\":\"flat\",\"elevation\":0.0}"
+    let cfg = "{\"character-animation\":{\"enabled\":true,\"publishPoses\":true}}"
+    let rig_j = "{\"joints\":2,\"count\":0,\"spine\":0,\"bind\":[[0,0.9,0,0],[0,1.4,0,0]],\"frame\":[[0,0,0,1],[0,0,0,1]],\"limits\":[[0,0,-1,0.6],[0,0,-1,0.6]],\"axis\":[[0,1,0,0.02],[0,1,0,0.02]],\"mirror\":[0,1]}"
+    let ents = ",{\"id\":\"ragRig\",\"name\":\"ragRig\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"PluginData\":{\"character-animation.Rig\":${rig_j}}}},{\"id\":\"ragdoll\",\"name\":\"ragdoll\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.5,1.8,0.5]},\"PluginData\":{\"character-animation.Posture\":{\"rig\":\"ragRig\",\"plantMask\":0},\"character-animation.Puppet\":{\"count\":2,\"root\":0,\"bodies\":[\"b0\",\"b1\"],\"axis\":[0,0,1],\"clearance\":[0.2,0.4,0.9],\"worldMask\":1,\"recoveryClips\":[11,12]}}}},{\"id\":\"b0\",\"name\":\"b0\",\"components\":{\"Transform\":{\"translation\":[0,0.9,0]},\"Body\":{\"kind\":\"dynamic\",\"mass\":4.0,\"layer\":2,\"shape\":{\"type\":\"sphere\",\"radius\":0.15}},\"PluginData\":{\"character-animation.Drive\":{\"puppet\":\"ragdoll\",\"joint\":0}}}},{\"id\":\"b1\",\"name\":\"b1\",\"components\":{\"Transform\":{\"translation\":[0,1.4,0]},\"Body\":{\"kind\":\"dynamic\",\"mass\":4.0,\"layer\":2,\"shape\":{\"type\":\"sphere\",\"radius\":0.15}},\"PluginData\":{\"character-animation.Drive\":{\"puppet\":\"ragdoll\",\"joint\":1}}}}"
+    let proj = make_anim_world_project(flat, cfg, ents)
+    let terrain = proj.game.terrain_or_default()
+    let .Ok(run) = world.Run.start_with(proj, "", world.StillModule.new(), AnimWithObserver.new(), 1978u32) else { assert false; return }
+
+    assert run.step() is .Ok(_)
+    let t_next = world.PluginTick.at(run.state.tick + 1u32, 1978u32, -10.0f32)
+    // Activate physical ragdoll with +X impulse on next tick (matching Arcade.carry_out_plugin_calls)
+    // -> pre_physics flushes BodyAction onto real world.Physics!
+    let .Ok(ent_res) = world.PluginSet.command(
+        mut run.plugins, PLUGIN_ID, "physical",
+        "{\"actor\":\"ragdoll\",\"mask\":3,\"strength\":1.0,\"ticks\":2,\"linear\":[4.0,0,0]}",
+        t_next, terrain, mut run.state.play.physics, mut run.state.play.poses,
+    ) else { assert false; return }
+    assert json_get(parse_json_ok(ent_res), "accepted") is .Some(.Bool { value: true })
+    assert run.step_n(4u32) is .Ok(_)
+
+    // Real world.Physics body `b0` actually moved in +X under Puppet/Drive actuation!
+    let .Some(b0_pose) = run.state.play.physics.pose("b0") else { assert false; return }
+    assert b0_pose.translation[0u64] > 0.05f32
+
+    let t5 = world.PluginTick.at(run.state.tick, 1978u32, -10.0f32)
+    let .Ok(ps_rag) = world.PluginSet.query(
+        run.plugins, PLUGIN_ID, "physicalState", "{\"actor\":\"ragdoll\"}",
+        t5, terrain, run.state.play.physics, run.state.play.poses,
+    ) else { assert false; return }
+    assert json_num(parse_json_ok(ps_rag), "mode") == 2.0
+
+    // Trigger get-up recovery -> checks clearance against real world.Physics & world.Terrain -> completes!
+    let t_rec = world.PluginTick.at(run.state.tick + 1u32, 1978u32, -10.0f32)
+    let .Ok(rec_res) = world.PluginSet.command(
+        mut run.plugins, PLUGIN_ID, "recover", "{\"actor\":\"ragdoll\",\"ticks\":3}",
+        t_rec, terrain, mut run.state.play.physics, mut run.state.play.poses,
+    ) else { assert false; return }
+    assert json_get(parse_json_ok(rec_res), "accepted") is .Some(.Bool { value: true })
+    assert run.step_n(6u32) is .Ok(_)
+    let t11 = world.PluginTick.at(run.state.tick, 1978u32, -10.0f32)
+    let .Ok(ps_done) = world.PluginSet.query(
+        run.plugins, PLUGIN_ID, "physicalState", "{\"actor\":\"ragdoll\"}",
+        t11, terrain, run.state.play.physics, run.state.play.poses,
+    ) else { assert false; return }
+    assert json_num(parse_json_ok(ps_done), "mode") == 0.0
+}

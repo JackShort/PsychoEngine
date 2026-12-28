@@ -60,7 +60,7 @@ test "a frame is measured from its start to its last word" {
     let told = times.report_json()
     assert told.contains("{\"frames\":1,\"ms\":11.500,\"partsMs\":{\"eventWait\":0.500,\"events\":null,\"update\":3.000,")
     // Nobody measured the card, so nothing is said about it
-    assert told.contains("\"present\":8.000,") && told.contains("\"unexplainedMs\":0.000,") && told.contains("\"gpu\":null,\"longCount\":0}")
+    assert told.contains("\"present\":8.000,") && told.contains("\"unexplainedMs\":0.000,") && told.contains("\"gpu\":null,\"longCount\":0,\"long\":[]}")
 }
 
 test "a long play keeps only its last frames" {
@@ -70,9 +70,68 @@ test "a long play keeps only its last frames" {
         // Only the very first one is long
         c.mark(CPU_ENCODE, if i == 0u64 { 90000000u64 } else { 1000000u64 })
         times.record_measured(i.to_u32() + 1u32, 10.0f64, c)
-        if i == 1023u64 { assert times.report_json().contains("\"longCount\":1}") }
+        if i == 1023u64 {
+            let rep = times.report_json()
+            assert rep.contains("\"longCount\":1,\"long\":[{\"frame\":1,\"ms\":90.000,")
+        }
     }
-    assert times.seen == 1025u64 && times.records.len() == 1024u64 && times.report_json().contains("\"longCount\":0}")
+    assert times.seen == 1025u64 && times.records.len() == 1024u64 && times.report_json().contains("\"longCount\":0,\"long\":[]}")
+}
+
+test "longer scripted run keeps the presented ticks and has a bound (ER-117)" {
+    let times = FrameTimesTracker.new()
+    for id in 1u32..=1100u32 {
+        let c = FrameClock.start(0u64)
+        c.mark(CPU_UPDATE, 2000000u64)
+        c.mark(CPU_ENCODE, 6000000u64)
+        c.mark(CPU_SUBMIT, 7000000u64)
+        times.record_measured_tick(.Some(id), id / 2u32, 1000.0f64 / 60.0f64, c)
+    }
+    assert times.records.len() == FRAMES_KEPT
+    let bads: [str; 5] = ["-1", "1023", "8193", "\"4096\"", "4096.5"]
+    for i in 0u64..5u64 {
+        let res = times.trace_frames(bads[i])
+        assert res is .Err(_)
+    }
+    assert times.trace_frames("2048") is .Ok(_)
+    for id in 1101u32..=3200u32 {
+        let c = FrameClock.start(0u64)
+        c.mark(CPU_UPDATE, 2000000u64)
+        c.mark(CPU_ENCODE, 6000000u64)
+        c.mark(CPU_SUBMIT, 7000000u64)
+        times.record_measured_tick(.Some(id), id / 2u32, 1000.0f64 / 60.0f64, c)
+    }
+    let trace = times.trace_json()
+    assert times.records.len() == 2048u64
+    // Oldest kept frame is 1153 (tick 576), newest is 3200 (tick 1600), and 1152 was evicted.
+    assert !trace.contains("\"name\":\"Frame\",\"ts\":0,\"dur\":7000,\"args\":{\"frame\":1152,")
+    assert trace.contains("\"name\":\"Frame\",\"ts\":0,\"dur\":7000,\"args\":{\"frame\":1153,\"tick\":576,\"targetMs\":16.667}")
+    assert trace.contains("\"args\":{\"frame\":2000,\"tick\":1000,\"targetMs\":16.667}")
+    assert trace.contains("\"args\":{\"frame\":3200,\"tick\":1600,\"targetMs\":16.667}")
+    assert times.trace_frames("1024") is .Ok(_)
+    assert times.records.len() == FRAMES_KEPT
+    assert times.last_id() == .Some(3200u32)
+
+    // A frame without presentation records null frame ID and null tick.
+    let c0 = FrameClock.start(0u64)
+    c0.mark(CPU_ACQUIRE, 1000000u64)
+    times.record_measured_tick(.None, 999u32, 16.0f64, c0)
+    assert times.last_id() is .None
+    assert times.trace_json().contains("\"args\":{\"frame\":null,\"tick\":null,\"targetMs\":16.000}")
+
+    // A replaced renderer restarts frame IDs from 1 and resets GPU trace alignment cleanly.
+    let t2 = FrameTimesTracker.new()
+    let g1 = GpuPartsRow { frame: 1u32, span_ms: 4.0f32, unnamed_ms: 4.0f32, has_part: [false; 30], parts_ms: [0.0f32; 30], start_ms: 100.0f64, ahead_ms: 0.0f32, whole: true }
+    let g2 = GpuPartsRow { frame: 2u32, span_ms: 3.0f32, unnamed_ms: 3.0f32, has_part: [false; 30], parts_ms: [0.0f32; 30], start_ms: 110.0f64, ahead_ms: 0.0f32, whole: true }
+    let g3 = GpuPartsRow { frame: 1u32, span_ms: 5.0f32, unnamed_ms: 5.0f32, has_part: [false; 30], parts_ms: [0.0f32; 30], start_ms: 500.0f64, ahead_ms: 0.0f32, whole: true }
+    t2.record_frame_tick(.Some(1u32), 10u32, 16.0f64, 2.0f64, 1.0f64, 4.0f64, 1.0f64, 2.0f64, move g1)
+    t2.record_frame_tick(.Some(2u32), 11u32, 16.0f64, 2.0f64, 1.0f64, 4.0f64, 1.0f64, 2.0f64, move g2)
+    t2.record_frame_tick(.Some(1u32), 12u32, 16.0f64, 2.0f64, 1.0f64, 4.0f64, 1.0f64, 2.0f64, move g3)
+    let tr2 = t2.trace_json()
+    // Renderer 1: ts=0 (start 100-100), ts=10000 (start 110-100); Renderer 2: ts=20000 (before=20ms, start 500-500).
+    assert tr2.contains("\"name\":\"Device frame\",\"ts\":0,\"dur\":4000,\"args\":{\"frame\":1,")
+    assert tr2.contains("\"name\":\"Device frame\",\"ts\":10000,\"dur\":3000,\"args\":{\"frame\":2,")
+    assert tr2.contains("\"name\":\"Device frame\",\"ts\":20000,\"dur\":5000,\"args\":{\"frame\":1,")
 }
 
 /// The first game, started as a player starts it

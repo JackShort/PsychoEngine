@@ -1,0 +1,157 @@
+/// Which desktop graphics backend to try, and the failures to keep through
+/// subsequent device recoveries. Hardware and software have independent lists.
+namespace pe_player_desktop
+
+@derive(Copy, Eq, Show)
+struct BackendAttempt {
+    bit: u32
+    software: bool
+}
+
+struct BackendFailure {
+    tried: BackendAttempt
+    reason: str
+}
+
+struct BackendChoices {
+    preferred: u32 = 0u32
+    available: u32 = 0u32
+    sabotage: u32 = 0u32
+    software_first: bool = false
+    failures: Vec<BackendFailure> = []
+}
+
+fn desktop_backend_mask(names: str) -> u32 {
+    let mask = 0u32
+    for part in names.split(",") {
+        let name = std.text.lower(std.text.trim(part))
+        if name == "vulkan" || name == "vk" { mask |= pe.ffi.wgpu.BACKEND_VULKAN }
+        if name == "metal" || name == "mtl" { mask |= pe.ffi.wgpu.BACKEND_METAL }
+        if name == "dx12" || name == "d3d12" { mask |= pe.ffi.wgpu.BACKEND_DX12 }
+    }
+    mask
+}
+
+fn BackendChoices.read(surface: u32) -> BackendChoices needs { std.sys.Env } {
+    let preferred = desktop_backend_mask(std.sys.Env.var("WGPU_BACKEND") ?? "")
+    let sabotage = desktop_backend_mask(std.sys.Env.var("PSYCHOENGINE_BACKEND_FAIL") ?? "")
+    let software = std.text.lower(std.text.trim(std.sys.Env.var("PSYCHOENGINE_SOFTWARE_GPU") ?? ""))
+    let available = if surface == pe.ffi.sdl3.SURFACE_METAL {
+        pe.ffi.wgpu.BACKEND_METAL
+    } else if surface == pe.ffi.sdl3.SURFACE_WIN32 {
+        pe.ffi.wgpu.BACKEND_VULKAN | pe.ffi.wgpu.BACKEND_DX12
+    } else { pe.ffi.wgpu.BACKEND_VULKAN }
+    BackendChoices { preferred, sabotage, available, software_first: software == "1" || software == "true" || software == "yes" }
+}
+
+fn BackendAttempt.label(a: BackendAttempt) -> str {
+    let api = if a.bit == pe.ffi.wgpu.BACKEND_DX12 { "Direct3D 12" } else if a.bit == pe.ffi.wgpu.BACKEND_METAL { "Metal" } else { "Vulkan" }
+    if a.software { "${api} (software)" } else { move api }
+}
+
+fn BackendChoices.next(c: BackendChoices) -> Option<BackendAttempt> {
+    for software in [c.software_first, !c.software_first] {
+        for group in [c.preferred, c.available] {
+            for bit in [pe.ffi.wgpu.BACKEND_VULKAN, pe.ffi.wgpu.BACKEND_DX12, pe.ffi.wgpu.BACKEND_METAL] {
+                if (bit & group & c.available) == 0u32 { continue }
+                let tried = BackendAttempt { bit, software }
+                let failed = false
+                for f in c.failures {
+                    if f.tried == tried { failed = true; break }
+                }
+                if !failed { return .Some(tried) }
+            }
+        }
+    }
+    .None
+}
+
+/// Collapse a multiline driver message for a dialog. Keep up to 300 Unicode
+/// characters without cutting a UTF-8 sequence. Stderr gets the full message.
+fn brief_driver_error(text: str) -> str {
+    let bytes: [u8] = text
+    let line = Vec.with_capacity<u8>(std.num.min(1204u64, bytes.len()))
+    let space = false
+    let length = 0u32
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b <= 32u8 { space = !line.is_empty(); continue }
+        if (b & 192u8) != 128u8 {
+            if space && length < 300u32 { line.push(32u8); length += 1u32 }
+            if length >= 300u32 { return "${std.text.from_utf8_lossy(line)}…" }
+            space = false
+            length += 1u32
+        }
+        line.push(b)
+    }
+    std.text.from_utf8_lossy(line)
+}
+
+fn BackendChoices.refused(mut c: BackendChoices, tried: BackendAttempt, message: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${tried.label()} could not start: ${message}")
+    c.failures.push(BackendFailure { tried, reason: brief_driver_error(message) })
+    if c.next() is .Some(next) { std.sys.Stdio.eprintln("Trying ${next.label()}") }
+}
+
+fn BackendChoices.verdict(c: BackendChoices) -> str {
+    let text = "The graphics could not start."
+    for software in [false, true] {
+        for f in c.failures {
+            if f.tried.software == software { text.push("\n${f.tried.label()}: ${f.reason}") }
+        }
+    }
+    text.push("\nInstalling the newest driver for the graphics card usually fixes this.")
+    move text
+}
+
+fn BackendChoices.report(c: BackendChoices) -> std.json.Value {
+    let list = Vec.new<std.json.Value>()
+    for software in [false, true] {
+        for f in c.failures {
+            if f.tried.software != software { continue }
+            let entry = std.json.object()
+            entry.push("backend", interface.j_str(f.tried.label()))
+            entry.push("reason", interface.j_str(f.reason))
+            if software { entry.push("software", interface.j_bool(true)) }
+            list.push(entry.finish())
+        }
+    }
+    interface.j_list(list)
+}
+
+fn BackendAttempt.compiler(a: BackendAttempt) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if a.bit != pe.ffi.wgpu.BACKEND_DX12 || std.sys.Env.var("WGPU_DX12_COMPILER") is .Some(_) { return .Ok("") }
+    if (try std.sys.Process.self_path()) is .Ok(exe) {
+        let path = "${parent_dir_of(exe)}/dxcompiler.dll"
+        if std.sys.Fs.exists(path) catch { _ => false } { return .Ok(move path) }
+    }
+    .Err("dxcompiler.dll is not beside the player")
+}
+
+fn NativeGpuBackend.driver_name(b: NativeGpuBackend) -> str {
+    if b.gpu_backend == "wgpu-metal" { return "Metal" }
+    if b.gpu_backend == "wgpu-dx12" { return "Dx12" }
+    if b.gpu_backend == "wgpu-vulkan" { return "Vulkan" }
+    b.gpu_backend.clone()
+}
+
+test "desktop graphics tries preferences, then alternate hardware and software once each" {
+    let vk = pe.ffi.wgpu.BACKEND_VULKAN
+    let dx = pe.ffi.wgpu.BACKEND_DX12
+    let c = BackendChoices { preferred: desktop_backend_mask(" DX12 "), available: vk | dx }
+    for sw in [false, true] {
+        for bit in [dx, vk] {
+            let tried = BackendAttempt { bit, software: sw }
+            assert c.next() == .Some(tried)
+            c.failures.push(BackendFailure { tried, reason: "test".clone() })
+        }
+    }
+    assert c.next() is .None
+    assert c.verdict().contains("Direct3D 12: test\nVulkan: test\nDirect3D 12 (software): test\nVulkan (software): test")
+    c.failures.clear()
+    c.software_first = true
+    c.preferred = desktop_backend_mask("mtl")
+    assert c.next() == .Some(BackendAttempt { bit: vk, software: true })
+    assert desktop_backend_mask("Vulkan, dx12, GL, Metal") == pe.ffi.wgpu.BACKEND_ALL
+    assert brief_driver_error("  first\n\tsecond   ") == "first second"
+}

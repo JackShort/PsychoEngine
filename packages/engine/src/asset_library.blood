@@ -11,17 +11,21 @@ pub struct AssetLibrary {
 
 pub fn AssetLibrary.new() -> AssetLibrary { AssetLibrary { home: "" } }
 
-/// What came from a marketplace has its own terms, and its originals, which this version cannot keep yet.
-priv fn check_sources_wanted(asset: AssetRecord, args: std.json.Value) -> Result<(), EngineFault> {
-    if !j_opt_bool(args, "includeSources", false) || asset_origins(asset).is_empty() { return .Ok(()) }
-    .Err(EngineFault.new("not_ported", "this version cannot keep the originals of a marketplace yet. Leave out includeSources to keep the asset alone"))
-}
+priv const LIB_MAX_SOURCE_BYTES: u64 = 512u64 * 1024u64 * 1024u64
 
-fn is_library_command(op: str) -> bool { op == "library.add" || op == "library.search" || op == "library.inspect" || op == "library.use" }
+fn is_library_command(op: str) -> bool {
+    op == "library.add" || op == "library.search" || op == "library.inspect" || op == "library.use" || op == "library.source"
+}
 
 fn EngineService.use_library(mut svc: EngineService, op: str, args_json: str) -> Result<str, EngineFault> needs { Errands } {
     let args = parse_json_obj(args_json)?
-    let grant = if op == "library.add" { pe_plugin.Grant.Acquire } else if op == "library.use" { pe_plugin.Grant.Stage } else { pe_plugin.Grant.Read }
+    let grant = if op == "library.add" || op == "library.source" {
+        pe_plugin.Grant.Acquire
+    } else if op == "library.use" {
+        pe_plugin.Grant.Stage
+    } else {
+        pe_plugin.Grant.Read
+    }
     let sess = svc.session_with(args, grant)?
     if svc.library.home.is_empty() { return .Err(EngineFault.new("no_library", "This host keeps no library of assets.")) }
     let owner = pe_codec.digest_str(svc.actor)
@@ -30,6 +34,7 @@ fn EngineService.use_library(mut svc: EngineService, op: str, args_json: str) ->
     if op == "library.search" { return svc.search_library(sess, shelf, args) }
     let key = j_req_str(args, "item")?
     if op == "library.use" { return svc.use_from_library(sess, shelf, key, args, args_json) }
+    if op == "library.source" { return svc.stage_library_source(sess, shelf, key, args, args_json) }
     let item = library_item(shelf, key, svc.actor)?
     .Ok(std.json.encode<std.json.Value>(svc.describe_item(sess, key, item)?))
 }
@@ -107,6 +112,12 @@ priv fn EngineService.describe_item(svc: EngineService, sess: Session, key: str,
     set_member(mut out, "bytes", std.json.Value.from_u64(asset.bytes))
     set_member(mut out, "settings", text_value(request_hash(asset.settings_json)))
     let origins = asset_origins(asset)
+    let kept_sources = Vec.new<str>()
+    if item.get_view("sources") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if j_opt_str(items[i], "digest") is .Some(d) { kept_sources.push(d) }
+        }
+    }
     let sources = Vec.new<std.json.Value>()
     for i in 0u64..origins.len() {
         let from = empty_object()
@@ -117,7 +128,7 @@ priv fn EngineService.describe_item(svc: EngineService, sess: Session, key: str,
         set_member(mut from, "digest", text_value(origins[i].digest))
         set_member(mut from, "license", text_value(origins[i].license))
         set_member(mut from, "url", text_value(origins[i].url))
-        set_member(mut from, "retained", std.json.Value.Bool { value: false })
+        set_member(mut from, "retained", std.json.Value.Bool { value: kept_sources.contains(origins[i].digest) })
         sources.push(move from)
     }
     set_member(mut out, "sources", list_value(move sources))
@@ -155,8 +166,63 @@ priv fn EngineService.add_to_library(mut svc: EngineService, sess: Session, shel
     let fits = tags.len() <= 32u64
     for i in 0u64..tags.len() { if tags[i].is_empty() || tags[i].len() > 128u64 { fits = false } }
     if !fits { return .Err(EngineFault.new("invalid_request", "at most 32 tags of 1–128 bytes")) }
-    if !asset_origins(asset).is_empty() { svc.check_marketplace_terms(sess)? }
-    check_sources_wanted(asset, args)?
+    let origins = asset_origins(asset)
+    if !origins.is_empty() { svc.check_marketplace_terms(sess)? }
+    let include_sources = j_opt_bool(args, "includeSources", false)
+    let retained_sources = Vec.new<std.json.Value>()
+    if include_sources {
+        for i in 0u64..origins.len() {
+            let orig = origins[i]
+            if !is_hex_64(orig.digest) {
+                return .Err(EngineFault.new("invalid_request", "marketplace source digest '${orig.digest}' must be a 64-hex BLAKE3 digest"))
+            }
+            // Look up exact marketplace original in `.engine/fab/<digest>/source` or project blob store
+            let src_bytes: Vec<u8> = match Errands.bring(svc.store.root_label, ".engine/fab/${orig.digest}/source", LIB_MAX_SOURCE_BYTES) {
+                .Ok(b) => move b
+                .Err(_) => match svc.project_bytes(orig.digest, "fab")? {
+                    .Some(b) => move b
+                    .None => match svc.project_bytes(orig.digest, asset.format)? {
+                        .Some(b) => move b
+                        .None => return .Err(EngineFault.new("missing_file", "Fab original source '${orig.digest}' is missing from the project vault"))
+                    }
+                }
+            }
+            if pe_codec.digest(src_bytes.view_of()) != orig.digest {
+                return .Err(EngineFault.new("digest_mismatch", "Fab source integrity mismatch for '${orig.digest}'"))
+            }
+            let sha = pe_codec.sha256(src_bytes.view_of())
+            let meta = empty_object()
+            if Errands.bring(svc.store.root_label, ".engine/fab/${orig.digest}/source.json", 1048576u64) is .Ok(mbytes) {
+                let mtext = std.text.from_utf8_slice(mbytes.view_of()) catch { _ => "" }
+                if parse_json_obj(mtext) is .Ok(mv) {
+                    if j_opt_str(mv, "sha256") is .Some(ms) && ms != sha {
+                        return .Err(EngineFault.new("digest_mismatch", "Fab source sha256 mismatch"))
+                    }
+                    if mv.get_view("bytes") is .Some(mb) && (mb.as_u64() ?? src_bytes.len()) != src_bytes.len() {
+                        return .Err(EngineFault.new("digest_mismatch", "Fab source byte length mismatch"))
+                    }
+                    if !j_opt_bool(mv, "free", true) {
+                        return .Err(EngineFault.new("invalid_request", "a Fab receipt is missing or differs from the imported source"))
+                    }
+                    meta = move mv
+                }
+            }
+            if meta.len() == 0u64 {
+                set_member(mut meta, "provider", text_value(orig.provider))
+                set_member(mut meta, "uid", text_value(orig.uid))
+                set_member(mut meta, "digest", text_value(orig.digest))
+                set_member(mut meta, "sha256", text_value(sha))
+                set_member(mut meta, "bytes", std.json.Value.from_u64(src_bytes.len()))
+                set_member(mut meta, "title", text_value(orig.title))
+                set_member(mut meta, "seller", text_value(orig.seller))
+                set_member(mut meta, "url", text_value(orig.url))
+                set_member(mut meta, "license", text_value(orig.license))
+                set_member(mut meta, "free", std.json.Value.Bool { value: true })
+            }
+            Errands.library_keep(shelf, "content/${orig.digest}", src_bytes)?
+            retained_sources.push(move meta)
+        }
+    }
 
     let .Some(bytes) = svc.project_bytes(asset.digest, asset.format)? else { return .Err(EngineFault.new("missing_file", "source ${asset.source} is missing from the project folder")) }
     Errands.library_keep(shelf, "content/${asset.digest}", bytes)?
@@ -175,13 +241,13 @@ priv fn EngineService.add_to_library(mut svc: EngineService, sess: Session, shel
     set_member(mut item, "name", text_value(name))
     set_member(mut item, "tags", texts_value(tags.view_of()))
     set_member(mut item, "asset", object_value(asset.to_json()))
-    set_member(mut item, "sources", list_value(Vec.new<std.json.Value>()))
+    set_member(mut item, "sources", list_value(move retained_sources))
     let key = json_digest(item)
     Errands.library_keep(shelf, "items/${key}.json", std.bytes.of_str(std.json.encode<std.json.Value>(item)))?
 
     let out = std.json.encode<std.json.Value>(svc.describe_item(sess, key, item)?)
     let _ = svc.store.emit_event(op, svc.actor, "{\"item\":\"${key}\",\"revision\":\"${revision}\",\"asset\":\"${name}\",\"scope\":\"${scope}\"}")
-    svc.store.save_receipt(svc.actor, op, request, request_hash(args_json), out)
+    out = svc.store.commit_receipt(svc.actor, op, request, request_hash(args_json), out)?
     .Ok(out)
 }
 
@@ -247,4 +313,58 @@ priv fn EngineService.use_from_library(mut svc: EngineService, sess: Session, sh
     set_member(mut details, "prepared", std.json.Value.Bool { value: false })
     set_member(mut details, "cacheHit", std.json.Value.Bool { value: true })
     svc.save_with_files(sess, op, args, args_json, base, old, next, files, details)
+}
+
+/// `library.source`: stages an eligible cached Fab marketplace original into this project's private vault.
+priv fn EngineService.stage_library_source(
+    mut svc: EngineService,
+    sess: Session,
+    shelf: str,
+    key: str,
+    args: std.json.Value,
+    args_json: str,
+) -> Result<str, EngineFault> needs { Errands } {
+    let op = "library.source"
+    let request = extract_request_key(args)?
+    let rhash = request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, op, request, rhash)? is .Some(prev) { return .Ok(prev) }
+    let item = library_item(shelf, key, svc.actor)?
+    let asset = item_asset(item)
+    svc.may_use(sess, item, asset)?
+    let digest = j_req_str(args, "digest")?
+    if !is_hex_64(digest) { return .Err(EngineFault.new("invalid_request", "expected full BLAKE3 digest")) }
+    let found_meta: Option<std.json.Value> = .None
+    if item.get_view("sources") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if j_opt_str(items[i], "digest") == .Some(digest.clone()) {
+                found_meta = .Some(items[i].clone())
+                break
+            }
+        }
+    }
+    let .Some(meta) = found_meta else {
+        return .Err(EngineFault.new("not_found", "source was not retained in this item"))
+    }
+    let bytes = library_file(shelf, digest)?
+    let sha = pe_codec.sha256(bytes.view_of())
+    if j_opt_str(meta, "sha256") is .Some(ms) && !ms.is_empty() && ms != sha {
+        return .Err(EngineFault.new("digest_mismatch", "source integrity mismatch"))
+    }
+    if meta.get_view("bytes") is .Some(mb) && (mb.as_u64() ?? bytes.len()) != bytes.len() {
+        return .Err(EngineFault.new("digest_mismatch", "source integrity mismatch"))
+    }
+    let reused = svc.project_bytes(digest, "fab") is .Ok(.Some(_))
+    Errands.keep(svc.store.root_label, pe_plugin.KeptFile { digest: digest.clone(), format: "fab", bytes: move bytes })?
+    let out = empty_object()
+    set_member(mut out, "item", text_value(key))
+    set_member(mut out, "digest", text_value(digest))
+    set_member(mut out, "provider", text_value(j_opt_str(meta, "provider") ?? "Fab"))
+    set_member(mut out, "staged", std.json.Value.Bool { value: true })
+    set_member(mut out, "reused", std.json.Value.Bool { value: reused })
+    set_member(mut out, "networkBytes", std.json.Value.from_u64(0u64))
+    set_member(mut out, "revisionChanged", std.json.Value.Bool { value: false })
+    let out_str = std.json.encode<std.json.Value>(out)
+    let _ = svc.store.emit_event(op, svc.actor, out_str)
+    out_str = svc.store.commit_receipt(svc.actor, op, request, rhash, out_str)?
+    .Ok(out_str)
 }

@@ -1,0 +1,132 @@
+/// Ported from meshoptimizer 0.25 by Arseny Kapoulkine (2016–2025).
+/// MIT license and full attribution in licenses/ported/meshoptimizer-0.25-mit.txt.
+namespace art
+
+/// Simulate a 16-entry FIFO post-transform cache. A gap of seventeen
+/// timestamps starts an independent scan without clearing the whole map.
+priv struct OverdrawCache {
+    at: Vec<u64>
+    time: u64 = 0u64
+}
+
+@inline
+priv fn OverdrawCache.visit(mut cache: OverdrawCache, indices: [u32], face: u64) -> u64 {
+    let before = cache.time
+    for i in 0u64..3u64 {
+        let id = indices[face * 3u64 + i].to_u64()
+        if cache.time - cache.at[id] > 16u64 {
+            cache.at[id] = cache.time
+            cache.time += 1u64
+        }
+    }
+    cache.time - before
+}
+
+/// Start a patch when all three corners miss the cache. Subdivide each
+/// patch once the local miss ratio reaches the target, keeping the tail
+/// with the previous cluster so tiny final fragments do not hurt locality.
+priv fn overdraw_clusters(indices: [u32], vertices: u64, threshold: f32) -> Vec<u64> {
+    let cache = OverdrawCache { at: Vec.filled<u64>(vertices, 0u64), time: 17u64 }
+    let faces = indices.len() / 3u64
+    let hard: Vec<u64> = []
+    for i in 0u64..faces {
+        let misses = cache.visit(indices, i)
+        if i == 0u64 || misses == 3u64 { hard.push(i) }
+    }
+    hard.push(faces)
+    let bounds: Vec<u64> = []
+    for i in 0u64..(hard.len() - 1u64) {
+        let begin = hard[i]
+        let end = hard[i + 1u64]
+        cache.time += 17u64
+        let misses = 0u64
+        for j in begin..end { misses += cache.visit(indices, j) }
+        let limit = threshold * (misses.to_f32() / (end - begin).to_f32())
+        bounds.push(begin)
+        cache.time += 17u64
+        misses = 0u64
+        let count = 0u64
+        for j in begin..end {
+            misses += cache.visit(indices, j)
+            count += 1u64
+            if misses.to_f32() / count.to_f32() <= limit {
+                bounds.push(j + 1u64)
+                cache.time += 17u64
+                misses = 0u64
+                count = 0u64
+            }
+        }
+        if bounds[bounds.len() - 1u64] != begin { bounds.truncate(bounds.len() - 1u64) }
+    }
+    bounds.push(faces)
+    move bounds
+}
+
+/// The projected displacement from the mesh centre to the area-weighted
+/// cluster centre ranks outward-facing surfaces ahead of occluded ones.
+priv fn overdraw_direction(
+    vertices: [ModelVertex], indices: [u32], centre: pe_math.Vec3, start: u64, end: u64,
+) -> f32 {
+    let weighted = pe_math.Vec3.zero()
+    let normal = pe_math.Vec3.zero()
+    let area = 0.0f32
+    for face in start..end {
+        let a = pe_math.Vec3.from_array(vertices[indices[face * 3u64].to_u64()].pos)
+        let b = pe_math.Vec3.from_array(vertices[indices[face * 3u64 + 1u64].to_u64()].pos)
+        let c = pe_math.Vec3.from_array(vertices[indices[face * 3u64 + 2u64].to_u64()].pos)
+        let n = q_cross(b.sub(a), c.sub(a))
+        let w = q_length(n)
+        weighted = q_madd(a.add(b).add(c), w / 3.0f32, weighted)
+        normal = normal.add(n)
+        area += w
+    }
+    let length = q_length(normal)
+    let centroid = weighted.scale(if area == 0.0f32 { 0.0f32 } else { 1.0f32 / area })
+    let unit = normal.scale(if length == 0.0f32 { 0.0f32 } else { 1.0f32 / length })
+    q_dot(centroid.sub(centre), unit)
+}
+
+/// Reorder a cache-optimized triangle list without changing vertex indices
+/// or triangle winding. Equal quantized keys retain their input order.
+pub fn mesh_overdraw_order(vertices: [ModelVertex], indices: [u32], threshold: f32) -> Vec<u32> {
+    if vertices.is_empty() || indices.is_empty() || indices.len() % 3u64 != 0u64 { return [] }
+    for id in indices { if id.to_u64() >= vertices.len() { return [] } }
+    let bounds = overdraw_clusters(indices, vertices.len(), threshold)
+    let n = bounds.len() - 1u64
+    let centre = pe_math.Vec3.zero()
+    for v in vertices { centre = centre.add(pe_math.Vec3.from_array(v.pos)) }
+    let count = vertices.len().to_f32()
+    centre = pe_math.Vec3.new(centre.x / count, centre.y / count, centre.z / count)
+    let keys = Vec.with_capacity<f32>(n)
+    let extent = 0.001f32
+    for i in 0u64..n {
+        let key = overdraw_direction(vertices, indices, centre, bounds[i], bounds[i + 1u64])
+        keys.push(key)
+        if extent < std.f32.abs(key) { extent = std.f32.abs(key) }
+    }
+    let offsets = Vec.filled<u64>(2048u64, 0u64)
+    let bins = Vec.with_capacity<u64>(n)
+    for value in keys {
+        let key = 0.5f32 - 0.5f32 * (value / extent)
+        let bin = q_fma(pe_math.f32_clamp(key, 0.0f32, 1.0f32), 2047.0f32, 0.5f32).to_u64() & 2047u64
+        bins.push(bin)
+        offsets[bin] += 1u64
+    }
+    let at = 0u64
+    for i in 0u64..offsets.len() {
+        let amount = offsets[i]
+        offsets[i] = at
+        at += amount
+    }
+    let order = Vec.filled<u64>(n, 0u64)
+    for i in 0u64..n {
+        let bin = bins[i]
+        order[offsets[bin]] = i
+        offsets[bin] += 1u64
+    }
+    let out = Vec.with_capacity<u32>(indices.len())
+    for i in order {
+        for j in (bounds[i] * 3u64)..(bounds[i + 1u64] * 3u64) { out.push(indices[j]) }
+    }
+    move out
+}

@@ -486,8 +486,8 @@ test "water_field_and_atmosphere_field_coupling" {
 }
 
 priv struct FloorEnv {}
-impl VfxEnvironment for FloorEnv {
-    fn terrain(mut _e: FloorEnv, _previous: [f32; 3], position: [f32; 3]) -> Option<Surface> {
+impl VfxEnvironment<()> for FloorEnv {
+    fn terrain(mut _e: FloorEnv, _ctx: (), _previous: [f32; 3], position: [f32; 3]) -> Option<Surface> {
         .Some(Surface {
             tick: 1u32, wet: 1u32,
             point: [position[0u64], 1.0f32, position[2u64]],
@@ -508,7 +508,7 @@ test "terrain_and_sdf_collision_contact_bounce" {
     assert eng.emitters[0u64].contacts > 0u32
 }
 
-test "all_29_psychoscript_runtime_methods" {
+test "all_29_script_runtime_methods" {
     let names = vfx_script_method_names()
     assert names.len() == 29u64
 
@@ -800,6 +800,51 @@ test "render_accumulate_and_order_merge_helpers" {
 // 9. `VfxAuthorPlugin` (24 Commands, 3 `@component` Schemas, `Grant.Stage`)
 // ============================================================================
 
+fn test_drive_author(
+    ap: VfxAuthorPlugin,
+    mut ctx: pe_plugin.AuthorCtx,
+    cmd: str,
+    args_json: str,
+    records: pe_codec.SortedMap<str>,
+    files: pe_codec.SortedMap<Vec<u8>>,
+) -> Result<str, pe_plugin.PluginError> {
+    for _ in 0u64..64u64 {
+        let res = try pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, cmd, args_json)
+        match res {
+            .Ok(out) => return .Ok(out.clone())
+            .Err(.Waiting) => {
+                let .Some(ask) = ctx.take_open() else { return .Err(.ValidationFailed { reason: "Waiting without open ask" }) }
+                match ask {
+                    .Record { path } => {
+                        if records.get_cloned(path) is .Some(txt) {
+                            ctx.answer(move ask, .Text { text: move txt })
+                        } else {
+                            ctx.answer(move ask, .Nothing)
+                        }
+                    }
+                    .File { path } => {
+                        if files.get_cloned(path) is .Some(bytes) {
+                            ctx.answer(move ask, .Bytes { bytes: move bytes })
+                        } else {
+                            ctx.answer(move ask, .Nothing)
+                        }
+                    }
+                    .Stored { digest, .. } => {
+                        if files.get_cloned(digest) is .Some(bytes) {
+                            ctx.answer(move ask, .Bytes { bytes: move bytes })
+                        } else {
+                            ctx.answer(move ask, .Nothing)
+                        }
+                    }
+                    _ => ctx.answer(move ask, .Nothing)
+                }
+            }
+            .Err(e) => return .Err(e.clone())
+        }
+    }
+    .Err(.ValidationFailed { reason: "author ask loop exceeded 64 steps" })
+}
+
 test "author_plugin_24_commands_3_components_and_grants" {
     let ap = VfxAuthorPlugin {}
     let cmds = pe_plugin.CommandRegistry.new()
@@ -819,24 +864,43 @@ test "author_plugin_24_commands_3_components_and_grants" {
     assert schemas.contains("vfx.Source")
     assert schemas.contains("vfx.Decal")
 
+    let records = pe_codec.SortedMap.new<str>()
+    let _ = records.insert("game.json", "{\"schema\":1,\"id\":\"demo\",\"name\":\"Demo\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":600,\"rules\":\"game\",\"pluginConfigs\":{}}")
+    let _ = records.insert("scenes/main.scene.json", "{\"schema\":1,\"scene\":\"main\",\"entities\":[]}")
+    let files = pe_codec.SortedMap.new<Vec<u8>>()
+
     // Unprivileged context rejected on vfx.configure
     let unpriv = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty(), "rev0")
     assert (try pe_plugin.AuthorPlugin.execute_command(ap, mut unpriv, "vfx.configure", "{\"value\":{\"preset\":\"campfire\"}}")).is_err()
 
-    // Stage grant succeeds
+    // Stage grant succeeds and writes updated real game.json via AuthorCtx
     let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev1")
-    let r_cfg = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "vfx.configure", "{\"value\":{\"preset\":\"campfire\"}}")?
+    let r_cfg = test_drive_author(ap, mut ctx, "vfx.configure", "{\"value\":{\"preset\":\"campfire\"}}", records, files)?
     let cfg_obj = parse_json_str(r_cfg)?
-    assert jget_or_null(jget_or_null(cfg_obj, "details"), "configured").as_bool().unwrap_or(false)
-    assert jget_or_null(jget_or_null(cfg_obj, "details"), "planVersion").as_u64().unwrap_or(0u64) == 2u64
+    assert jget_or_null(cfg_obj, "configured").as_bool().unwrap_or(false)
+    assert jget_or_null(cfg_obj, "planVersion").as_u64().unwrap_or(0u64) == 2u64
+    assert ctx.changed.len() == 1u64
+    assert ctx.changed[0u64].path == "game.json"
+    let .Some(g1) = ctx.changed[0u64].text else { assert false; return }
+    let _ = records.insert("game.json", g1.clone())
 
-    let r_list = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "vfx.list", "{}")?
+    let ctx_list = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev1")
+    let r_list = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx_list, "vfx.list", "{}")?
     let list_obj = parse_json_str(r_list)?
     assert jget_or_null(list_obj, "ok").as_bool().unwrap_or(false)
 
-    let r_clr = pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, "vfx.clear", "{}")?
+    // vfx.clear reads game.json and removes pluginConfigs.vfx
+    let ctx_clr = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev2")
+    let r_clr = test_drive_author(ap, mut ctx_clr, "vfx.clear", "{}", records, files)?
     let clr_obj = parse_json_str(r_clr)?
-    assert jget_or_null(jget_or_null(clr_obj, "details"), "cleared").as_bool().unwrap_or(false)
+    assert jget_or_null(clr_obj, "cleared").as_bool().unwrap_or(false)
+    assert ctx_clr.changed.len() == 1u64
+    let .Some(g2) = ctx_clr.changed[0u64].text else { assert false; return }
+    let _ = records.insert("game.json", g2.clone())
+
+    // Clearing again when already unconfigured fails cleanly
+    let ctx_clr2 = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev3")
+    assert test_drive_author(ap, mut ctx_clr2, "vfx.clear", "{}", records, files).is_err()
 }
 
 // ============================================================================

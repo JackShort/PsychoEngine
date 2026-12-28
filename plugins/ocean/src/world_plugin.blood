@@ -34,12 +34,22 @@ priv fn shape_in_water(shape: world.Shape, floats: bool) -> HydroShape {
                 else { ConvexPart { vertices: Vec.new<[f32; 3]>(), triangles: Vec.new<[u32; 3]>() } }
             .Mesh { part: move part }
         }
+        .Cylinder { .. } | .Cone { .. } => {
+            match shape.revolved_proxy_mesh() {
+                .Some((vs, ts)) => .Convex { part: solid_part(vs.view_of(), ts.view_of(), floats) }
+                .None => .Sphere { radius: 0.001f32 }
+            }
+        }
         .Convex { vertices, triangles } => .Convex { part: solid_part(vertices.view_of(), triangles.view_of(), floats) }
         .Compound { parts } => {
             let all = Vec.with_capacity<ConvexPart>(parts.len())
             for i in 0u64..parts.len() {
-                // Its parts are convex solids and nothing else
-                if parts[i] is .Convex { vertices, triangles } { all.push(solid_part(vertices.view_of(), triangles.view_of(), floats)) }
+                // Its parts are convex solids, cylinders or cones
+                if parts[i] is .Convex { vertices, triangles } {
+                    all.push(solid_part(vertices.view_of(), triangles.view_of(), floats))
+                } else if parts[i].revolved_proxy_mesh() is .Some((vs, ts)) {
+                    all.push(solid_part(vs.view_of(), ts.view_of(), floats))
+                }
             }
             .Compound { parts: move all }
         }
@@ -149,6 +159,19 @@ priv fn ocean_wanted(project: world.Project) -> bool {
     match project.game.plugin_configs.get_view("ocean") { .Some(text) => text.trim() != "false", .None => false }
 }
 
+/// A bake has no live physics or game clock. Build just the project water
+/// field with the authored seed, as at the start of a simulation.
+pub fn static_water(project: world.Project) -> Option<SimState> {
+    let ground = project.game.terrain_or_default()
+    if !ocean_wanted(project) && ground.water == .Dry { return .None }
+    let config = match project.game.plugin_configs.get_view("ocean") {
+        .Some(raw) => OceanConfig.from_json_str(raw) catch { _ => return .None }
+        .None => OceanConfig.default()
+    }
+    let ocean = OceanState.from_project(project, config, project.game.seed, ground) catch { _ => return .None }
+    .Some(SimState { ocean: move ocean })
+}
+
 priv fn OceanConfig.check_owners(c: OceanConfig, project: world.Project) fails { OceanError } {
     for i in 0u64..c.dry.len() {
         let .Some(id) = c.dry[i].follow else { continue }
@@ -247,6 +270,26 @@ impl world.PluginServices for SimState {
         s.ocean.water_for(point, seconds, "", [])
     }
 
+    fn water_rest_height(s: SimState, x: f32, z: f32) -> Option<f32> {
+        pe_plugin.WaterField.rest_height(s.ocean, x, z)
+    }
+
+    fn water_bank(s: SimState, x: f32, z: f32) -> f32 {
+        pe_plugin.WaterField.bank(s.ocean, x, z)
+    }
+
+    fn water_sand_fraction(s: SimState, x: f32, z: f32, height: f32, noise: f32) -> f32 {
+        pe_plugin.WaterField.sand_fraction(s.ocean, x, z, height, noise)
+    }
+
+    fn water_records(s: SimState) -> Vec<u8> {
+        if !s.ocean.compiled_hydrology.configured { return Vec.new<u8>() }
+        // Particle flight evaluates the waves at the time of the picture.
+        // Neither that time nor eye depth changes the patch geometry.
+        let rows = s.ocean.compiled_hydrology.pack_gpu(s.ocean.terrain_snapshot, 0.0f32, [0.0f32; 3])
+        pack_vec4_bytes(rows)
+    }
+
     fn water_decks(s: SimState) -> Vec<str> { pe_plugin.WaterField.decks(s.ocean) }
 
     fn water_for_body(
@@ -279,6 +322,8 @@ impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
         let ground = project.game.terrain_or_default()
         !(ground.water is .Dry)
     }
+
+    fn components(_p: Sim<O>) -> Vec<world.PluginComponent> { script_components() }
 
     fn methods(_p: Sim<O>) -> Vec<world.PluginMethod> { ocean_methods() }
 

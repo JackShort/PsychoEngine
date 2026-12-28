@@ -92,10 +92,43 @@ priv fn far_apart(a: [f32; 4], b: [f32; 4]) -> f32 { pe_math.Vec4.from_array(a).
 /// Whether nobody would see bounced light change from one lamp to the other.
 pub fn bounce_alike(a: art.RadianceLight, b: art.RadianceLight) -> bool { same_lamp_light(a, b, 0.03f32) }
 
+priv const NO_STRIP: u32 = 0xffff_ffffu32
+
+/// Half-metre strips for finding a lamp in a long list. Hash collisions only
+/// add candidates. Exact matching still decides whether to wake a probe.
+priv struct LampStrips {
+    last: [u32; 256]
+    prior: Vec<u32>
+}
+
+priv fn LampStrips.new(n: u64) -> LampStrips {
+    LampStrips { last: [NO_STRIP; 256], prior: Vec.with_capacity<u32>(n) }
+}
+
+@inline
+@overflow(wrap)
+priv fn strip_key(x: f32) -> u8 {
+    let q = x * 2.0f32
+    let i: i32 = if !(q == q) { 0i32 }
+        else if q <= -2147483648.0f32 { std.i32.MIN }
+        else if q >= 2147483520.0f32 { std.i32.MAX }
+        else { q.to_i32() }
+    (i & 255i32).to_u8()
+}
+
+priv fn LampStrips.push(mut s: LampStrips, x: f32) {
+    let k = strip_key(x).to_u64()
+    let prev = s.last[k]
+    s.last[k] = s.prior.len().to_u32()
+    s.prior.push(prev)
+}
+
 /// Two lists of lamps beside each other. Kept for the room they have.
 pub struct LampMatch {
     /// Lamps that only one of the two has: those that went, then those that came. Lamps
     /// without light are none.
+    /// Split the changed lamps into those leaving and those arriving.
+    pub leaving: u64 = 0u64
     pub changed: Vec<art.RadianceLight> = Vec.new<art.RadianceLight>()
     /// For each lamp of the new list the one of the old list that it is the same as.
     pub was: Vec<Option<u64>> = Vec.new<Option<u64>>()
@@ -105,11 +138,20 @@ pub struct LampMatch {
 pub fn LampMatch.new() -> LampMatch { LampMatch {} }
 
 /// A list in another order has the same lamps.
+@overflow(wrap)
 pub fn LampMatch.follow(mut m: LampMatch, old: [art.RadianceLight], now: [art.RadianceLight], same: |art.RadianceLight, art.RadianceLight| -> bool) {
     m.changed.clear()
     m.was.clear()
     m.left.clear()
     for _ in 0u64..old.len() { m.left.push(true) }
+    let index = old.len() >= 96u64
+    if index {
+        for o in old {
+            if !std.f32.is_finite(o.pos_radius[0u64]) { index = false; break }
+        }
+    }
+    let strips_ready = false
+    let strips = LampStrips.new(0u64)
     // Lamps that came or went shift all those behind them by as much.
     let offset = 0i64
     for i in 0u64..now.len() {
@@ -117,6 +159,33 @@ pub fn LampMatch.follow(mut m: LampMatch, old: [art.RadianceLight], now: [art.Ra
         let found: Option<u64> = .None
         if near >= 0i64 && near.to_u64() < old.len() && same(old[near.to_u64()], now[i]) {
             found = .Some(near.to_u64())
+        } else if index && std.f32.is_finite(now[i].pos_radius[0u64]) {
+            if !strips_ready {
+                strips = LampStrips.new(old.len())
+                // Keep the actual row numbers for the near-row test. Only the first
+                // identical candidate can win a fallback lookup through this strip.
+                for o in old {
+                    let x = o.pos_radius[0u64]
+                    let previous = strips.last[strip_key(x).to_u64()]
+                    if previous != NO_STRIP && old[previous.to_u64()] == o {
+                        strips.prior.push(NO_STRIP)
+                    } else { strips.push(x) }
+                }
+                strips_ready = true
+            }
+            // Both equality and alike require positions within 5 cm. The
+            // first match in the original list wins even across a boundary.
+            let b = strip_key(now[i].pos_radius[0u64])
+            let best = std.u64.MAX
+            for key in [b - 1u8, b, b + 1u8] {
+                let at = strips.last[key.to_u64()]
+                while at != NO_STRIP {
+                    let k = at.to_u64()
+                    if k < best && same(old[k], now[i]) { best = k }
+                    at = strips.prior[k]
+                }
+            }
+            if best != std.u64.MAX { found = .Some(best) }
         } else {
             for k in 0u64..old.len() {
                 if same(old[k], now[i]) {
@@ -132,6 +201,7 @@ pub fn LampMatch.follow(mut m: LampMatch, old: [art.RadianceLight], now: [art.Ra
         m.was.push(found)
     }
     for k in 0u64..old.len() { if m.left[k] && old[k].color_watts[3] != 0.0f32 { m.changed.push(old[k]) } }
+    m.leaving = m.changed.len()
     for i in 0u64..now.len() { if m.was[i] is .None && now[i].color_watts[3] != 0.0f32 { m.changed.push(now[i]) } }
 }
 
@@ -141,20 +211,86 @@ pub const LAMP_BOUNCE_METRES: [f32; 3] = [9.0f32, 6.0f32, 20.0f32]
 /// So few rays as a restart takes would show more than such a step.
 pub const LAMP_FADE_PART: f32 = 0.25f32
 
-/// Restart the probes that these lamps reach.
-pub fn wake_lamp_probes(mut grids: ProbeGrids, lamps: [art.RadianceLight]) {
-    let done: Vec<(pe_math.Vec4, u8)> = []
+/// Unique bright lamp positions (`max(rgb) * watts > 28`), preserving first-seen order.
+pub fn bright_positions(mut hot: Vec<pe_math.Vec4>, lights: [art.RadianceLight], changed: [art.RadianceLight]) {
+    hot.clear()
+    let strips = LampStrips.new(lights.len() + changed.len())
+    for list in 0u64..2u64 {
+        let some = if list == 0u64 { lights } else { changed }
+        for lamp in some {
+            let p = pe_math.Vec4.from_array(lamp.pos_radius)
+            let c = pe_math.Vec4.from_array(lamp.color_watts)
+            if c.truncate().max_element() * c.w <= 28.0f32 { continue }
+            let key = strip_key(p.x)
+            let seen = false
+            let at = strips.last[key.to_u64()]
+            while at != NO_STRIP {
+                if hot[at.to_u64()] == p { seen = true; break }
+                at = strips.prior[at.to_u64()]
+            }
+            if !seen {
+                strips.push(p.x)
+                hot.push(p)
+            }
+        }
+    }
+}
+
+priv const FLASH_STEP: f32 = 96.0f32
+
+priv fn lamp_strength(lamp: art.RadianceLight) -> pe_math.Vec3 {
+    pe_math.Vec4.from_array(lamp.color_watts).truncate().scale(lamp.color_watts[3])
+}
+
+/// Restart the probes that these lamps reach. Only large changes jump the
+/// queue. Compare old against new so flicker and sway do not starve the grid.
+@overflow(wrap)
+pub fn wake_lamp_probes(mut grids: ProbeGrids, lamps: [art.RadianceLight], leaving: u64) {
+    // The proximity test is half a metre. Metre-wide strips also include pairs
+    // whose rounded squared distance lands exactly on the boundary.
+    let indexed = lamps.len() >= 32u64
+    if indexed {
+        for lamp in lamps { if !std.f32.is_finite(lamp.pos_radius[0u64]) { indexed = false; break } }
+    }
+    let strips = LampStrips.new(if indexed { lamps.len() } else { 0u64 })
+    if indexed { for lamp in lamps { strips.push(0.5f32 * lamp.pos_radius[0u64]) } }
+    let done = Vec.with_capacity<u8>(lamps.len())
     for i in 0u64..lamps.len() {
-        let fades = for k in 0u64..lamps.len() {
-            if k != i && same_lamp_light(lamps[k], lamps[i], LAMP_FADE_PART) { break true }
-        } else { false }
-        let samples = if fades { SAMPLES_DRIFT } else { SAMPLES_CHANGED }
-        let source = pe_math.Vec4.from_array(lamps[i].pos_radius)
-        // A lamp that fades is here as it was and as it is. Its probes wake once.
-        let again = false
-        for v in done { if v.0 == source && v.1 <= samples { again = true } }
-        if again { continue }
-        done.push((source, samples))
+        let lamp = lamps[i]
+        let source = pe_math.Vec4.from_array(lamp.pos_radius)
+        let power = lamp_strength(lamp)
+        let flash = power.max_element() >= FLASH_STEP
+        let samples = SAMPLES_CHANGED
+        let previous = std.u8.MAX
+        let b = if indexed { strip_key(0.5f32 * source.x) } else { 0u8 }
+        let keys = [b, b - 1u8, b + 1u8]
+        let count = if indexed { 3u64 } else { 1u64 }
+        let stop = false
+        for j in 0u64..count {
+            let next = if indexed { strips.last[keys[j].to_u64()].to_u64() } else { 0u64 }
+            while next < lamps.len() {
+                let k = next
+                next = if indexed { strips.prior[k].to_u64() } else { k + 1u64 }
+                if i == k { continue }
+                let other = lamps[k]
+                if k < i && lamp.pos_radius == other.pos_radius { previous = std.num.min(previous, done[k]) }
+                let d = far_apart(lamp.pos_radius, other.pos_radius)
+                if d > 0.25f32 { continue }
+                let fade = d < 0.0025f32 && same_lamp_light(other, lamp, LAMP_FADE_PART)
+                if fade { samples = SAMPLES_DRIFT }
+                if flash && (k < leaving) != (i < leaving)
+                    && (fade || (lamp.pos_radius[3] == other.pos_radius[3] && lamp.direction == other.direction
+                        && lamp.cone == other.cone && pe_math.Vec4.from_array(lamp.color_watts).truncate() == pe_math.Vec4.from_array(other.color_watts).truncate()))
+                    && power.sub(lamp_strength(other)).abs().max_element() < FLASH_STEP {
+                    flash = false
+                }
+                if !flash && samples == SAMPLES_DRIFT && previous <= samples { stop = true; break }
+            }
+            if stop { break }
+        }
+        if flash { grids.flash_at(source.truncate()) }
+        done.push(samples)
+        if previous <= samples { continue }
         let p = source.truncate()
         for k in 0u64..3u64 { grids.wake(k, p, p, source.w + LAMP_BOUNCE_METRES[k], samples) }
     }
@@ -317,6 +453,53 @@ priv fn BoxCounts.slot(c: BoxCounts, boxes: [art.BoxProxy], b: art.BoxProxy) -> 
     at
 }
 
+/// Keep the last position that woke the probes until motion adds up to another wake.
+/// On insertion or removal the common prefix can stay put. Slide the shared tail
+/// before filling the gap so overlapping moves keep the previous positions too.
+pub fn remember_seen(mut seen: Vec<art.BoxProxy>, raw: [art.BoxProxy], head: u64, tail: u64, moved: [u32]) {
+    let (old, now) = (seen.len(), raw.len())
+    if old != now {
+        if old < now { art.push_rows(mut seen, raw[old..]) }
+        if tail > 0u64 {
+            let src = old - tail
+            let dst = now - tail
+            if dst > src {
+                let k = tail
+                while k > 0u64 {
+                    k -= 1u64
+                    seen[dst + k] = seen[src + k]
+                }
+            } else if dst < src {
+                for k in 0u64..tail {
+                    seen[dst + k] = seen[src + k]
+                }
+            }
+        }
+        seen.truncate(now)
+        let end = std.num.min(old, now - tail)
+        for i in head..end { seen[i] = raw[i] }
+    }
+    for i in moved { seen[i.to_u64()] = raw[i.to_u64()] }
+}
+
+@inline
+priv fn owner_bits(b: art.BoxProxy) -> u32 { std.f32.to_bits(b.min[3u64]) }
+
+priv fn sorted_by_owner(boxes: [art.BoxProxy]) -> bool {
+    for i in 1u64..boxes.len() {
+        if owner_bits(boxes[i - 1u64]) > owner_bits(boxes[i]) { return false }
+    }
+    true
+}
+
+priv fn same_owner_run(a: [art.BoxProxy], b: [art.BoxProxy]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if !art.same_row(a[i], b[i]) { return false }
+    }
+    true
+}
+
 /// The boxes that only one of two lists has. Things that come and go at several
 /// places of a list leave everything between them as it was.
 pub fn boxes_came_or_went(mut out: Vec<art.BoxProxy>, old: [art.BoxProxy], now: [art.BoxProxy]) {
@@ -326,20 +509,60 @@ pub fn boxes_came_or_went(mut out: Vec<art.BoxProxy>, old: [art.BoxProxy], now: 
         art.push_rows(mut out, now)
         return
     }
+    // Changes at opposite ends can enclose a whole city. When the owners are
+    // ordered, omit complete identical runs before counting. No other run
+    // can hold the same box, so duplicate counts and result order stay exact.
+    let before = Vec.new<art.BoxProxy>()
+    let after = Vec.new<art.BoxProxy>()
+    let use_filtered = std.num.min(old.len(), now.len()) >= 512u64 && sorted_by_owner(old) && sorted_by_owner(now)
+    if use_filtered {
+        let (a, b) = (0u64, 0u64)
+        while a < old.len() && b < now.len() {
+            let oa = owner_bits(old[a])
+            let ob = owner_bits(now[b])
+            let a_end = a + 1u64
+            while a_end < old.len() && owner_bits(old[a_end]) == oa { a_end += 1u64 }
+            let b_end = b + 1u64
+            while b_end < now.len() && owner_bits(now[b_end]) == ob { b_end += 1u64 }
+            if oa < ob {
+                art.push_rows(mut before, old[a..a_end])
+                a = a_end
+            } else if oa > ob {
+                art.push_rows(mut after, now[b..b_end])
+                b = b_end
+            } else {
+                if !same_owner_run(old[a..a_end], now[b..b_end]) {
+                    art.push_rows(mut before, old[a..a_end])
+                    art.push_rows(mut after, now[b..b_end])
+                }
+                a = a_end
+                b = b_end
+            }
+        }
+        if a < old.len() { art.push_rows(mut before, old[a..]) }
+        if b < now.len() { art.push_rows(mut after, now[b..]) }
+        if before.is_empty() || after.is_empty() {
+            art.push_rows(mut out, before.view_of())
+            art.push_rows(mut out, after.view_of())
+            return
+        }
+    }
+    let old_s = if use_filtered { before.view_of() } else { old }
+    let now_s = if use_filtered { after.view_of() } else { now }
     let room = 16u64
-    while room < 2u64 * old.len() { room *= 2u64 }
+    while room < 2u64 * old_s.len() { room *= 2u64 }
     let left = BoxCounts { slots: Vec.filled<u32>(room, 0u32), counts: Vec.filled<u32>(room, 0u32) }
-    for i in 0u64..old.len() {
-        let at = left.slot(old, old[i])
+    for i in 0u64..old_s.len() {
+        let at = left.slot(old_s, old_s[i])
         if left.slots[at] == 0u32 { left.slots[at] = i.to_u32() + 1u32 }
         left.counts[at] += 1u32
     }
-    for b in now {
-        let at = left.slot(old, b)
+    for b in now_s {
+        let at = left.slot(old_s, b)
         if left.counts[at] > 0u32 { left.counts[at] -= 1u32 } else { out.push(b) }
     }
-    for b in old {
-        let at = left.slot(old, b)
+    for b in old_s {
+        let at = left.slot(old_s, b)
         if left.counts[at] > 0u32 {
             left.counts[at] -= 1u32
             out.push(b)

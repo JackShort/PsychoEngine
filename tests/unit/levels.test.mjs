@@ -641,3 +641,45 @@ console.log('PASS CellFeed inline, paged manifest/bundle verification, tamper ha
   assert.equal(defaultFeed.bundleCacheLimit, 32)
 }
 console.log('PASS LevelStream >32 scenes up to 4096 and CellFeed lifted defaults')
+
+// A successful warm scene replacement keeps paths and coordinates but must
+// discard queued rows, bundle slices, failed retries, and older in-flight reads.
+{
+  const key='stream/cells/c0_0_0.json'
+  const requests=[], delivered=[]
+  const feed=new CellFeed({[key]:{}},()=>new Promise((resolve,reject)=>requests.push({resolve,reject})),{every:1})
+  let asking=true
+  const renderer={
+    cellGeneration:0,
+    cellWants:()=>JSON.stringify({mode:'inline',cells:asking?[key]:[],pages:[]}),
+    cellData:value=>delivered.push(value),
+  }
+  const turn=()=>new Promise(resolve=>setImmediate(resolve))
+  feed.tick(renderer,{})
+  assert.equal(requests.length,1)
+  feed.manifests.set('p0_0_0',{old:true})
+  feed.bundles.set('p0_0_0',{old:true})
+  feed.failed.set('stream/pages/p0_0_0.json',3)
+  feed.enqueue('stream/pages/p0_0_0.json','stale')
+  renderer.cellGeneration++
+  feed.tick(renderer,{})
+  assert.equal(requests.length,2)
+  assert.equal(feed.manifests.size+feed.bundles.size+feed.failed.size,0)
+  requests[0].resolve(enc.encode('old'))
+  await turn()
+  feed.tick(renderer,{})
+  assert.equal(requests.length,2)
+  assert.deepEqual(delivered,[])
+  assert.equal(feed.flight.size,1)
+  renderer.cellGeneration++
+  feed.tick(renderer,{})
+  requests[1].reject(new Error('old read failed'))
+  requests[2].resolve(enc.encode('fresh'))
+  asking=false
+  await turn()
+  feed.tick(renderer,{})
+  assert.deepEqual(delivered,['fresh'])
+  assert.equal(feed.failed.size,0)
+  assert.equal(feed.report().installed,1)
+}
+console.log('PASS CellFeed ignores old queued, cached and in-flight data after replacement')

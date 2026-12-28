@@ -1,0 +1,33 @@
+/// Keep a scene audit separate from the project history. The project and the
+/// session were selected by the host, and baseline names never select folders.
+namespace pe
+
+fn model_lint_answer(svc: engine.EngineService, root: str, args: std.json.Value, action: str, input: str)
+    -> Result<str, engine.EngineFault> needs { std.sys.Fs } {
+    if action == "run" {
+        let controllers = std.json.decode<Vec<str>>(input) catch {
+            _ => return .Err(engine.EngineFault.new("invalid_request", "Invalid scene controller list."))
+        }
+        return svc.run_presentations(args, controllers)
+    }
+    if action != "save" && action != "against" {
+        return .Err(engine.EngineFault.new("invalid_request", "Unknown scene audit action."))
+    }
+    let name = engine.j_req_str(args, action)?
+    let bytes: [u8] = name
+    let valid = bytes.len() > 0 && bytes.len() <= 64
+    for b in bytes {
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { valid = false; break }
+    }
+    if !valid {
+        return .Err(engine.EngineFault.new("invalid_request", "A baseline's name has letters, digits, `-` and `_`, 64 at most: `$name`"))
+    }
+    if !has_disk_project_root(root) { return .Err(engine.EngineFault.new("no_folder", "Saving or comparing scene findings needs a project folder.")) }
+    let path = engine.resolve_project_path(root, ".engine/lint/${name}.json")?
+    if action == "save" {
+        write_file_atomic(path, std.bytes.of_str(input))?
+        return .Ok(name.clone())
+    }
+    if (try std.sys.Fs.read(path)) is .Ok(data) { return .Ok(std.text.from_utf8_lossy(data)) }
+    .Err(engine.EngineFault.new("not_found", "Nothing was saved as `$name`. Save the findings of an earlier revision with save: \"$name\"."))
+}

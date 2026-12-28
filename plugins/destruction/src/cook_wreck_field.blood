@@ -1,0 +1,184 @@
+/// Two smooth noise bands bend the domain before Voronoi classification.
+namespace pe_destruction
+
+fn wr_noise(seed: u32, p: pe_math.Vec3) -> pe_math.Vec3 {
+    let base = pe_math.Vec3.new(std.f32.floor(p.x),std.f32.floor(p.y),std.f32.floor(p.z))
+    let h = p.sub(base)
+    let f = h.mul(h).mul(pe_math.Vec3.splat(3.0f32).sub(h.scale(2.0f32)))
+    let g = pe_math.Vec3.one().sub(f)
+    let out = pe_math.Vec3.zero()
+    for i in 0u64..8u64 {
+        let x = base.x.to_i32().wrapping_add((i&1u64).to_i32())
+        let y = base.y.to_i32().wrapping_add(((i>>1u64)&1u64).to_i32())
+        let z = base.z.to_i32().wrapping_add((i>>2u64).to_i32())
+        let w = wr_box_corner(g,f,i)
+        out = out.add(wr_rand3(seed,x,y,z,7u32).scale(w.x*w.y*w.z))
+    }
+    out.scale(2.0f32).sub(pe_math.Vec3.one())
+}
+
+fn WCells.filled(f: WCells, solids: [WSolid]) -> u64 {
+    if f.buckets.len() != 0u64 { return f.sites.len() }
+    let held = Vec.with_capacity<bool>(f.count.total())
+    for _ in 0u64..f.count.total() { held.push(false) }
+    let count = 0u64
+    for s in solids {
+        let (lo,hi) = wr_bounds(s.lo,s.hi,f.aniso)
+        let inset = hi.sub(lo).scale(0.5f32).min(f.size.scale(0.15f32))
+        let a = f.count.home(lo.add(inset).sub(f.origin).div(f.size))
+        let b = f.count.home(hi.sub(inset).sub(f.origin).div(f.size))
+        for z in a.z..(b.z+1i32) {
+            for y in a.y..(b.y+1i32) {
+                for x in a.x..(b.x+1i32) {
+                    let id = f.count.offset(WGridKey { x, y, z })
+                    if !held[id] { held[id] = true; count += 1u64 }
+                }
+            }
+        }
+    }
+    count
+}
+
+fn WCells.bend(f: WCells, p: pe_math.Vec3) -> pe_math.Vec3 {
+    let warped = p
+    if f.rough != 0.0f32 {
+        let wide = wr_noise(f.seed ^ 0x51u32,p.div(pe_math.Vec3.splat(2.3f32))).scale(0.65f32)
+        let fine = wr_noise(f.seed ^ 0xa7u32,p.div(pe_math.Vec3.splat(0.71f32))).scale(0.35f32)
+        warped = p.add(wide.add(fine).scale(f.rough))
+    }
+    if f.aniso != pe_math.Mat3.identity() { warped = f.aniso.mul_vec3(warped) }
+    warped.sub(f.origin).div(f.size)
+}
+
+fn WCells.unbend(f: WCells, q: pe_math.Vec3) -> pe_math.Vec3 {
+    let linear = q.mul(f.size).add(f.origin)
+    let anisotropic = f.aniso != pe_math.Mat3.identity()
+    let flat = if anisotropic { f.inverse.mul_vec3(linear) } else { linear }
+    let p = flat
+    for _ in 0u64..16u64 {
+        let off = f.bend(p).sub(q).mul(f.size)
+        let step = if anisotropic { f.inverse.mul_vec3(off) } else { off }
+        let updated = p.sub(step.scale(0.7f32))
+        if updated.to_bits() == p.to_bits() { break }
+        p = updated
+    }
+    if f.bend(p).sub(q).length() < 0.05f32 { p } else { flat }
+}
+
+fn WCells.pitch(f: WCells) -> f32 {
+    let pitch = 3.4028234663852886e38f32
+    if f.count.x > 1i32 { pitch = f.size.x }
+    if f.count.y > 1i32 { pitch = std.f32.min(pitch,f.size.y) }
+    if f.count.z > 1i32 { pitch = std.f32.min(pitch,f.size.z) }
+    if pitch == 3.4028234663852886e38f32 { f.size.min_element() } else { pitch }
+}
+
+@derive(Copy)
+struct WNearest { first: u32, second: u32, near: f32, far: f32 }
+
+fn WNearest.empty() -> WNearest {
+    WNearest { first: WR_NONE, second: WR_NONE, near: 3.4028234663852886e38f32, far: 3.4028234663852886e38f32 }
+}
+
+@inline
+fn WNearest.add(mut nearest: WNearest, id: u32, distance: f32) {
+    if distance < nearest.near {
+        nearest.far = nearest.near
+        nearest.second = nearest.first
+        nearest.near = distance
+        nearest.first = id
+    } else if distance < nearest.far && nearest.first != id {
+        nearest.far = distance
+        nearest.second = id
+    }
+}
+
+@inline
+fn wr_low(i: i32, radius: i32) -> i32 { if i > radius { i-radius } else { 0i32 } }
+
+@inline
+fn wr_high(i: i32, radius: i32, count: i32) -> i32 {
+    if i+radius+1i32 < count { i+radius+1i32 } else { count }
+}
+
+fn WCells.nearest(f: WCells, p: pe_math.Vec3) -> WNearest {
+    let q = f.bend(p)
+    let bucket = f.buckets.len() != 0u64
+    if !bucket || f.sites.len() > 256u64 {
+        let c = f.count.home(q)
+        for radius in [2i32,4i32] {
+            let best = WNearest.empty()
+            for z in wr_low(c.z,radius)..wr_high(c.z,radius,f.count.z) {
+                for y in wr_low(c.y,radius)..wr_high(c.y,radius,f.count.y) {
+                    for x in wr_low(c.x,radius)..wr_high(c.x,radius,f.count.x) {
+                        let i = f.count.offset(WGridKey { x, y, z })
+                        if bucket {
+                            for k in f.buckets[i] { best.add(k,f.sites[k.to_u64()].distance_squared(q)) }
+                        } else {
+                            best.add(i.to_u32(),f.sites[i].distance_squared(q))
+                        }
+                    }
+                }
+            }
+            if !bucket || best.second != WR_NONE { return best }
+        }
+    }
+    let best = WNearest.empty()
+    for i in 0u64..f.sites.len() { best.add(i.to_u32(),f.sites[i].distance_squared(q)) }
+    best
+}
+
+fn WCells.at(f: WCells, p: pe_math.Vec3) -> u32 { f.nearest(p).first }
+
+fn WCells.reach(f: WCells, p: pe_math.Vec3, site: u32) -> f32 {
+    f.sites[site.to_u64()].distance_squared(f.bend(p))
+}
+
+fn WCells.gap(f: WCells, p: pe_math.Vec3, a: u32, b: u32) -> f32 {
+    let q = f.bend(p)
+    f.sites[a.to_u64()].distance_squared(q) - f.sites[b.to_u64()].distance_squared(q)
+}
+
+fn WCells.border(f: WCells, p: pe_math.Vec3, radius: f32) -> bool {
+    let pair = f.nearest(p)
+    if pair.second == WR_NONE { return false }
+    let slope = f.sites[pair.second.to_u64()].sub(f.sites[pair.first.to_u64()]).div(f.size)
+    if f.aniso != pe_math.Mat3.identity() { slope = f.aniso.transpose().mul_vec3(slope) }
+    (pair.far - pair.near) * 0.5f32 / std.f32.max(slope.length(),1.0e-6f32) < radius
+}
+
+fn WCells.after(f: WCells, a: u32) -> Vec<u32> {
+    let result = Vec.new<u32>()
+    if f.buckets.len() != 0u64 {
+        let site = f.sites[a.to_u64()]
+        for b in (a.to_u64()+1u64)..f.sites.len() {
+            if f.sites[b].distance_squared(site) < 36.0f32 { result.push(b.to_u32()) }
+        }
+        return result
+    }
+    let n = f.count
+    let cx = a.to_i32()%n.x
+    let cy = a.to_i32()/n.x%n.y
+    let cz = a.to_i32()/n.x/n.y
+    for z in wr_low(cz,2i32)..wr_high(cz,2i32,n.z) {
+        for y in wr_low(cy,2i32)..wr_high(cy,2i32,n.y) {
+            for x in wr_low(cx,2i32)..wr_high(cx,2i32,n.x) {
+                let b = n.offset(WGridKey { x,y,z }).to_u32()
+                if b > a { result.push(b) }
+            }
+        }
+    }
+    result
+}
+
+fn WCells.settle(f: WCells, start: pe_math.Vec3, n: pe_math.Vec3, a: u32, b: u32) -> pe_math.Vec3 {
+    let p = start
+    let h = n.scale(0.02f32)
+    for _ in 0u64..4u64 {
+        let g = f.gap(p,a,b)
+        let slope = (f.gap(p.add(h),a,b) - f.gap(p.sub(h),a,b)) / 0.04f32
+        if std.f32.abs(slope) < 1.0e-4f32 { break }
+        p = p.sub(n.scale(std.f32.clamp(g/slope,-0.2f32,0.2f32)))
+    }
+    if p.distance(start) > 1.5f32*f.rough+0.05f32 { start } else { p }
+}

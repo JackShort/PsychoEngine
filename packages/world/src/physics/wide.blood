@@ -604,13 +604,19 @@ priv fn solve_block_4(mut blk: WideContactBlock, moving: [SolverBody], inv_h: f6
         }
 
         // ---- Pass 3: 4-Wide Twist & Rolling Resistance (single-point 3D contacts) ----
+        let planar_m = std.simd.boolx4.from_array([
+            (moving[ai0].plane is .Some(_)) || (moving[bi0].plane is .Some(_)),
+            (moving[ai1].plane is .Some(_)) || (moving[bi1].plane is .Some(_)),
+            (moving[ai2].plane is .Some(_)) || (moving[bi2].plane is .Some(_)),
+            (moving[ai3].plane is .Some(_)) || (moving[bi3].plane is .Some(_)),
+        ])
         let has_i = std.simd.boolx4.from_array([
             !dmat3_is_zero(moving[ai0].inv_inertia) || !dmat3_is_zero(moving[bi0].inv_inertia),
             !dmat3_is_zero(moving[ai1].inv_inertia) || !dmat3_is_zero(moving[bi1].inv_inertia),
             !dmat3_is_zero(moving[ai2].inv_inertia) || !dmat3_is_zero(moving[bi2].inv_inertia),
             !dmat3_is_zero(moving[ai3].inv_inertia) || !dmat3_is_zero(moving[bi3].inv_inertia),
         ])
-        let tw_cand = pair_active & (blk.friction > zero) & (blk.normal_impulse > zero) & has_i
+        let tw_cand = pair_active & (!planar_m) & (blk.friction > zero) & (blk.normal_impulse > zero) & has_i
         if std.simd.boolx4.any(tw_cand) {
             let ra_len = std.simd.f64x4.sqrt(dot3_4(rax, ray, raz, rax, ray, raz))
             let rb_len = std.simd.f64x4.sqrt(dot3_4(rbx, rby, rbz, rbx, rby, rbz))
@@ -812,6 +818,12 @@ priv fn refresh_jacobians_block_4(mut blk: WideContactBlock, moving: [SolverBody
     let (ibtx, ibty, ibtz) = mat3_mul_vec3_4(ib_xx, ib_xy, ib_xz, ib_yx, ib_yy, ib_yz, ib_zx, ib_zy, ib_zz, rbtx, rbty, rbtz)
     let k_tt = (m_sum * dot3_4(blk.tx, blk.ty, blk.tz, blk.tx, blk.ty, blk.tz) + dot3_4(ratx, raty, ratz, iatx, iaty, iatz)) + dot3_4(rbtx, rbty, rbtz, ibtx, ibty, ibtz)
 
+    let planar_m = std.simd.boolx4.from_array([
+        (moving[ai0].plane is .Some(_)) || (moving[bi0].plane is .Some(_)),
+        (moving[ai1].plane is .Some(_)) || (moving[bi1].plane is .Some(_)),
+        (moving[ai2].plane is .Some(_)) || (moving[bi2].plane is .Some(_)),
+        (moving[ai3].plane is .Some(_)) || (moving[bi3].plane is .Some(_)),
+    ])
     let (raux, rauy, rauz) = cross3_4(rax, ray, raz, blk.ux, blk.uy, blk.uz)
     let (rbux, rbuy, rbuz) = cross3_4(rbx, rby, rbz, blk.ux, blk.uy, blk.uz)
     let (iaux, iauy, iauz) = mat3_mul_vec3_4(ia_xx, ia_xy, ia_xz, ia_yx, ia_yy, ia_yz, ia_zx, ia_zy, ia_zz, raux, rauy, rauz)
@@ -819,13 +831,17 @@ priv fn refresh_jacobians_block_4(mut blk: WideContactBlock, moving: [SolverBody
     let k_uu = (m_sum * dot3_4(blk.ux, blk.uy, blk.uz, blk.ux, blk.uy, blk.uz) + dot3_4(raux, rauy, rauz, iaux, iauy, iauz)) + dot3_4(rbux, rbuy, rbuz, ibux, ibuy, ibuz)
     let k_tu = dot3_4(ratx, raty, ratz, iaux, iauy, iauz) + dot3_4(rbtx, rbty, rbtz, ibux, ibuy, ibuz)
     let det = k_tt * k_uu - k_tu * k_tu
-    let det_ok = det > std.simd.f64x4.splat(1.0e-24)
+    let det_ok = (!planar_m) & (det > std.simd.f64x4.splat(1.0e-24))
     let safe_det = std.simd.f64x4.select(det_ok, det, one)
     let ktt_ok = k_tt > eps14
-    let kuu_ok = k_uu > eps14
+    let kuu_ok = (!planar_m) & (k_uu > eps14)
     let ti0 = std.simd.f64x4.select(det_ok, k_uu / safe_det, std.simd.f64x4.select(ktt_ok, one / std.simd.f64x4.select(ktt_ok, k_tt, one), zero))
     let ti1 = std.simd.f64x4.select(det_ok, (-k_tu) / safe_det, zero)
     let ti2 = std.simd.f64x4.select(det_ok, k_tt / safe_det, std.simd.f64x4.select(kuu_ok, one / std.simd.f64x4.select(kuu_ok, k_uu, one), zero))
+    let raux_f = std.simd.f64x4.select(planar_m, zero, raux); let rauy_f = std.simd.f64x4.select(planar_m, zero, rauy); let rauz_f = std.simd.f64x4.select(planar_m, zero, rauz)
+    let rbux_f = std.simd.f64x4.select(planar_m, zero, rbux); let rbuy_f = std.simd.f64x4.select(planar_m, zero, rbuy); let rbuz_f = std.simd.f64x4.select(planar_m, zero, rbuz)
+    let iaux_f = std.simd.f64x4.select(planar_m, zero, iaux); let iauy_f = std.simd.f64x4.select(planar_m, zero, iauy); let iauz_f = std.simd.f64x4.select(planar_m, zero, iauz)
+    let ibux_f = std.simd.f64x4.select(planar_m, zero, ibux); let ibuy_f = std.simd.f64x4.select(planar_m, zero, ibuy); let ibuz_f = std.simd.f64x4.select(planar_m, zero, ibuz)
 
     blk.ran_x = std.simd.f64x4.select(rot_m, ranx, blk.ran_x); blk.ran_y = std.simd.f64x4.select(rot_m, rany, blk.ran_y); blk.ran_z = std.simd.f64x4.select(rot_m, ranz, blk.ran_z)
     blk.rbn_x = std.simd.f64x4.select(rot_m, rbnx, blk.rbn_x); blk.rbn_y = std.simd.f64x4.select(rot_m, rbny, blk.rbn_y); blk.rbn_z = std.simd.f64x4.select(rot_m, rbnz, blk.rbn_z)
@@ -836,18 +852,21 @@ priv fn refresh_jacobians_block_4(mut blk: WideContactBlock, moving: [SolverBody
     blk.rbt_x = std.simd.f64x4.select(rot_m, rbtx, blk.rbt_x); blk.rbt_y = std.simd.f64x4.select(rot_m, rbty, blk.rbt_y); blk.rbt_z = std.simd.f64x4.select(rot_m, rbtz, blk.rbt_z)
     blk.iat_x = std.simd.f64x4.select(rot_m, iatx, blk.iat_x); blk.iat_y = std.simd.f64x4.select(rot_m, iaty, blk.iat_y); blk.iat_z = std.simd.f64x4.select(rot_m, iatz, blk.iat_z)
     blk.ibt_x = std.simd.f64x4.select(rot_m, ibtx, blk.ibt_x); blk.ibt_y = std.simd.f64x4.select(rot_m, ibty, blk.ibt_y); blk.ibt_z = std.simd.f64x4.select(rot_m, ibtz, blk.ibt_z)
-    blk.rau_x = std.simd.f64x4.select(rot_m, raux, blk.rau_x); blk.rau_y = std.simd.f64x4.select(rot_m, rauy, blk.rau_y); blk.rau_z = std.simd.f64x4.select(rot_m, rauz, blk.rau_z)
-    blk.rbu_x = std.simd.f64x4.select(rot_m, rbux, blk.rbu_x); blk.rbu_y = std.simd.f64x4.select(rot_m, rbuy, blk.rbu_y); blk.rbu_z = std.simd.f64x4.select(rot_m, rbuz, blk.rbu_z)
-    blk.iau_x = std.simd.f64x4.select(rot_m, iaux, blk.iau_x); blk.iau_y = std.simd.f64x4.select(rot_m, iauy, blk.iau_y); blk.iau_z = std.simd.f64x4.select(rot_m, iauz, blk.iau_z)
-    blk.ibu_x = std.simd.f64x4.select(rot_m, ibux, blk.ibu_x); blk.ibu_y = std.simd.f64x4.select(rot_m, ibuy, blk.ibu_y); blk.ibu_z = std.simd.f64x4.select(rot_m, ibuz, blk.ibu_z)
+    blk.rau_x = std.simd.f64x4.select(rot_m, raux_f, blk.rau_x); blk.rau_y = std.simd.f64x4.select(rot_m, rauy_f, blk.rau_y); blk.rau_z = std.simd.f64x4.select(rot_m, rauz_f, blk.rau_z)
+    blk.rbu_x = std.simd.f64x4.select(rot_m, rbux_f, blk.rbu_x); blk.rbu_y = std.simd.f64x4.select(rot_m, rbuy_f, blk.rbu_y); blk.rbu_z = std.simd.f64x4.select(rot_m, rbuz_f, blk.rbu_z)
+    blk.iau_x = std.simd.f64x4.select(rot_m, iaux_f, blk.iau_x); blk.iau_y = std.simd.f64x4.select(rot_m, iauy_f, blk.iau_y); blk.iau_z = std.simd.f64x4.select(rot_m, iauz_f, blk.iau_z)
+    blk.ibu_x = std.simd.f64x4.select(rot_m, ibux_f, blk.ibu_x); blk.ibu_y = std.simd.f64x4.select(rot_m, ibuy_f, blk.ibu_y); blk.ibu_z = std.simd.f64x4.select(rot_m, ibuz_f, blk.ibu_z)
     blk.tinv0 = std.simd.f64x4.select(rot_m, ti0, blk.tinv0)
     blk.tinv1 = std.simd.f64x4.select(rot_m, ti1, blk.tinv1)
     blk.tinv2 = std.simd.f64x4.select(rot_m, ti2, blk.tinv2)
 }
 
-/// 4-wide `simd<f64, 4>` restitution kernel over one `WideContactBlock`.
+/// 4-wide `simd<f64, 4>` restitution kernel over one `WideContactBlock` (parallel-safe readonly variant).
 @deterministic
-priv fn apply_restitution_block_4(mut blk: WideContactBlock, mut moving: [SolverBody]) {
+priv fn apply_restitution_block_4_readonly(mut blk: WideContactBlock, moving: [SolverBody]) {
+    let bf = std.simd.boolx4.splat(false)
+    blk.out_dyn_a = bf
+    blk.out_dyn_b = bf
     let zero = std.simd.f64x4.splat(0.0)
     let cand = blk.lane_mask
         & (blk.restitution > zero)
@@ -893,29 +912,23 @@ priv fn apply_restitution_block_4(mut blk: WideContactBlock, mut moving: [Solver
         apply_axis_impulse_4(mut vax, mut vay, mut vaz, mut wax, mut way, mut waz, mut wka, ma, dyn_a, push_m, blk.nx, blk.ny, blk.nz, blk.ian_x, blk.ian_y, blk.ian_z, delta, 1.0)
         apply_axis_impulse_4(mut vbx, mut vby, mut vbz, mut wbx, mut wby, mut wbz, mut wkb, mb, dyn_b, push_m, blk.nx, blk.ny, blk.nz, blk.ibn_x, blk.ibn_y, blk.ibn_z, delta, -1.0)
         blk.normal_impulse = std.simd.f64x4.select(push_m, blk.normal_impulse + delta, blk.normal_impulse)
-        let lanes = blk.lane_count.to_u64()
-        let vax_a = std.simd.f64x4.to_array(vax); let vay_a = std.simd.f64x4.to_array(vay); let vaz_a = std.simd.f64x4.to_array(vaz)
-        let wax_a = std.simd.f64x4.to_array(wax); let way_a = std.simd.f64x4.to_array(way); let waz_a = std.simd.f64x4.to_array(waz)
-        let vbx_a = std.simd.f64x4.to_array(vbx); let vby_a = std.simd.f64x4.to_array(vby); let vbz_a = std.simd.f64x4.to_array(vbz)
-        let wbx_a = std.simd.f64x4.to_array(wbx); let wby_a = std.simd.f64x4.to_array(wby); let wbz_a = std.simd.f64x4.to_array(wbz)
-        let wka_a = std.simd.boolx4.to_array(wka); let wkb_a = std.simd.boolx4.to_array(wkb)
-        let da_a = std.simd.boolx4.to_array(dyn_a); let db_a = std.simd.boolx4.to_array(dyn_b)
-        for k in 0u64..lanes {
-            if da_a[k] {
-                let ai = blk.pair_a[k].to_u64()
-                moving[ai].v = pe_math.DVec3 { x: vax_a[k], y: vay_a[k], z: vaz_a[k] }
-                moving[ai].w = pe_math.DVec3 { x: wax_a[k], y: way_a[k], z: waz_a[k] }
-                moving[ai].woken = wka_a[k]
-            }
-            if db_a[k] {
-                let bi = blk.pair_b[k].to_u64()
-                moving[bi].v = pe_math.DVec3 { x: vbx_a[k], y: vby_a[k], z: vbz_a[k] }
-                moving[bi].w = pe_math.DVec3 { x: wbx_a[k], y: wby_a[k], z: wbz_a[k] }
-                moving[bi].woken = wkb_a[k]
-            }
-        }
+        blk.out_vax = vax; blk.out_vay = vay; blk.out_vaz = vaz
+        blk.out_wax = wax; blk.out_way = way; blk.out_waz = waz
+        blk.out_vbx = vbx; blk.out_vby = vby; blk.out_vbz = vbz
+        blk.out_wbx = wbx; blk.out_wby = wby; blk.out_wbz = wbz
+        blk.out_woken_a = wka; blk.out_woken_b = wkb
+        blk.out_dyn_a = dyn_a & push_m; blk.out_dyn_b = dyn_b & push_m
     }
     blk.bounced = blk.bounced | act
+}
+
+/// 4-wide `simd<f64, 4>` restitution kernel over one `WideContactBlock`.
+@deterministic
+priv fn apply_restitution_block_4(mut blk: WideContactBlock, mut moving: [SolverBody]) {
+    apply_restitution_block_4_readonly(mut blk, moving)
+    if std.simd.boolx4.any(blk.out_dyn_a | blk.out_dyn_b) {
+        write_block_vels(blk, mut moving)
+    }
 }
 
 /// Write back mutated velocities for one block directly into `moving` (zero scratch-scatter overhead on 1T).
@@ -1084,13 +1097,30 @@ pub fn WideColorBatch.refresh_rotating_jacobians(mut batch: WideColorBatch, mut 
         }
     }
     let nms = batch.multi_slots.len()
+    let threads_m = std.sync.SimPool.configured_threads()
     if nms > 0u64 {
-        for i in 0u64..nms {
-            let p = batch.multi_slots[i].contact.pair
-            let ai = p.a.to_u64()
-            let bi = p.b.to_u64()
-            if force_all || !dvec3_is_zero(moving[ai].w) || !dvec3_is_zero(moving[bi].w) {
-                batch.multi_slots[i].contact.refresh_jacobians_at(moving, ai, bi)
+        if nms >= 32u64 && threads_m > 1u64 {
+            let msl = batch.multi_slots.slice_mut(0u64, nms)
+            let chunk_len = (nms + threads_m * 2u64 - 1u64) / (threads_m * 2u64)
+            let cl = if chunk_len < 16u64 { 16u64 } else { chunk_len }
+            std.sync.SimPool.par_chunks_mut(mut msl, cl, |_ci, mut chunk| {
+                for i in 0u64..chunk.len() {
+                    let p = chunk[i].contact.pair
+                    let ai = p.a.to_u64()
+                    let bi = p.b.to_u64()
+                    if force_all || !dvec3_is_zero(moving[ai].w) || !dvec3_is_zero(moving[bi].w) {
+                        chunk[i].contact.refresh_jacobians_at(moving, ai, bi)
+                    }
+                }
+            })
+        } else {
+            for i in 0u64..nms {
+                let p = batch.multi_slots[i].contact.pair
+                let ai = p.a.to_u64()
+                let bi = p.b.to_u64()
+                if force_all || !dvec3_is_zero(moving[ai].w) || !dvec3_is_zero(moving[bi].w) {
+                    batch.multi_slots[i].contact.refresh_jacobians_at(moving, ai, bi)
+                }
             }
         }
     } else {
@@ -1109,10 +1139,22 @@ pub fn WideColorBatch.refresh_rotating_jacobians(mut batch: WideColorBatch, mut 
 @deterministic
 pub fn WideColorBatch.apply_restitution(mut batch: WideColorBatch, mut contacts: [ContactConstraint], mut moving: [SolverBody]) {
     let nb = batch.blocks.len()
+    let threads = std.sync.SimPool.configured_threads()
     if nb > 0u64 {
         let bsl = batch.blocks.slice_mut(0u64, nb)
-        for b in 0u64..nb {
-            apply_restitution_block_4(mut bsl[b], mut moving)
+        if nb >= 2u64 * WIDE_REFRESH_BLOCKS_PER_WORKER && threads > 1u64 {
+            let chunk_raw = (nb + threads * 2u64 - 1u64) / (threads * 2u64)
+            let cl = if chunk_raw < WIDE_REFRESH_BLOCKS_PER_WORKER { WIDE_REFRESH_BLOCKS_PER_WORKER } else { chunk_raw }
+            std.sync.SimPool.par_chunks_mut(mut bsl, cl, |_ci, mut chunk| {
+                for b in 0u64..chunk.len() {
+                    apply_restitution_block_4_readonly(mut chunk[b], moving)
+                }
+            })
+            scatter_block_vels(batch.blocks.view_of(), mut moving)
+        } else {
+            for b in 0u64..nb {
+                apply_restitution_block_4(mut bsl[b], mut moving)
+            }
         }
     }
     let nms = batch.multi_slots.len()

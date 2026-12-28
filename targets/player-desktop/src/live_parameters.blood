@@ -1,0 +1,338 @@
+/// Scripted desktop edits and editor pipe requests share one staged transaction.
+/// A history entry keeps its own preview layer as well as active parameter values.
+namespace pe_player_desktop
+
+pub struct LiveParamSnapshot {
+    store: world.ParamStore
+    under: pe_codec.SortedMap<world.ParamValue>
+    names: Vec<str>
+    preview: bool
+    mode: world.PoseMode
+    keep: bool
+}
+
+priv fn LiveParamSnapshot.clone_snapshot(p: LiveParamSnapshot) -> LiveParamSnapshot {
+    LiveParamSnapshot {
+        store:p.store.clone_params(), under:p.under.clone_map(), names:p.names.clone(),
+        preview:p.preview, mode:p.mode, keep:p.keep
+    }
+}
+
+priv fn desktop_value(v: world.ParamValue) -> std.json.Value {
+    match v {
+        .Bool { v:b } => interface.j_bool(b)
+        .Number { v:n } => interface.j_f32(n)
+        .Vec2 { v:a } => interface.j_f32_arr2(a)
+        .Vec3 { v:a } => interface.j_f32_arr3(a)
+        .Vec4 { v:a } => interface.j_f32_arr4(a)
+    }
+}
+
+priv fn desktop_mode_name(mode: world.PoseMode) -> str {
+    match mode { .Authored => "authored", .Preserve => "preserve", .BakeSettled => "bakeSettled" }
+}
+
+priv fn live_parameter_state(s: PlaySession, opts: LiveParamSnapshot) -> LiveParamSnapshot {
+    let store = match s.run {
+        .Some(r) => r.state.play.params.clone_params()
+        .None => world.ParamStore.new()
+    }
+    LiveParamSnapshot {
+        store:move store,under:s.live_preview_under.clone_map(),names:opts.names.clone(),
+        preview:opts.preview,mode:opts.mode,keep:opts.keep
+    }
+}
+
+/// Preserve runtime changes to other parameters and fired triggers that have
+/// arrived since the recorded swap. The new build still owns the schema.
+priv fn keep_live_parameters(current: LiveParamSnapshot, mut next: LiveParamSnapshot) {
+    for i in 0u64..current.store.values.len() {
+        let name = current.store.values.keys_view()[i]
+        if next.names.contains(name) { continue }
+        let .Some(spec) = next.store.specs.get_view(name) else { continue }
+        let .Some(was) = current.store.specs.get_view(name) else { continue }
+        if was.kind!=spec.kind { continue }
+        let val = current.store.values.val(i).to_owned()
+        if !current.under.contains(name) && val==was.default_val && spec.default_val!=was.default_val { continue }
+        if world.parse_param_input(name,spec.kind,spec.min,spec.max,desktop_value(val)).is_err() { continue }
+        let _ = next.store.set(name,val)
+        if current.under.get_cloned(name) is .Some(base) {
+            let _ = next.under.insert(name.clone(),base)
+        } else { let _ = next.under.remove(name) }
+    }
+    for i in 0u64..current.store.fired_ticks.len() {
+        let name = current.store.fired_ticks.keys_view()[i]
+        if next.store.triggers.contains(name) {
+            let _ = next.store.fired_ticks.insert(name.clone(),current.store.fired_ticks.val(i).to_owned())
+        }
+    }
+}
+
+priv fn prepare_live_parameters(
+    s: PlaySession, proj: world.Project, step: std.json.Value,
+) -> Result<LiveParamSnapshot,str> {
+    if step.get_view("expectedTick") is .Some(expected) && expected.as_u64() != .Some(s.tick().to_u64()) {
+        return .Err("Live swap tick mismatch. Current tick is ${s.tick()}")
+    }
+    let mode: world.PoseMode = match opt_str_field(step,"poseMode") ?? "preserve" {
+        "preserve" => .Preserve
+        "authored" => .Authored
+        "bakeSettled" => .BakeSettled
+        _ => return .Err("Invalid poseMode: expected preserve, authored or bakeSettled")
+    }
+    let preview = step.get_view("preview") is .Some(.Bool { value:true })
+    let keep = step.get_view("keepCollider") is .Some(.Bool { value:true })
+    let next = LiveParamSnapshot {
+        store:world.ParamStore.new(),under:pe_codec.SortedMap.new<world.ParamValue>(),names:Vec.new<str>(),
+        preview,mode,keep
+    }
+    if proj.game.play is .Some(play) {
+        world.load_play_params(play.params_json,play.triggers_json,mut next.store)
+    }
+    let current = live_parameter_state(s,next)
+    keep_live_parameters(current,mut next)
+    if step.get_view("clearPreview") is .Some(clear) {
+        let .List { items } = clear else { return .Err("clearPreview must be an array of parameter names") }
+        if items.len()>0u64 && !preview { return .Err("clearPreview requires preview: true") }
+        for i in 0u64..items.len() {
+            let .Str { value:name } = items[i] else { return .Err("clearPreview needs a parameter name") }
+            if next.names.contains(name) { continue }
+            next.names.push(name.clone())
+            if next.under.remove(name) is .Some(value) { next.store.set(name,value)? }
+        }
+    }
+    if step.get_view("params") is .Some(params) {
+        let .Object { keys, values } = params else { return .Err("params must be a JSON object") }
+        for i in 0u64..keys.len() {
+            let name = keys[i]
+            // A clear takes precedence over a write to that same preview.
+            if next.names.contains(name) { continue }
+            next.names.push(name.clone())
+            if next.store.specs.contains(name) {
+                let value = next.store.host_value(proj,name,values[i])?
+                if preview {
+                    if !next.under.contains(name) && next.store.get(name) is .Some(base) {
+                        let _ = next.under.insert(name.clone(),base)
+                    }
+                } else { let _ = next.under.remove(name) }
+                next.store.set(name,value)?
+            } else if s.run is .Some(r) && r.template() is .Some(before) {
+                // Validate a write to a parameter removed by the target against
+                // its original declaration. The checkpoint retains its value.
+                let _ = current.store.host_value(before,name,values[i])?
+            } else { return .Err("unknown runtime parameter \"${name}\"") }
+        }
+    }
+    .Ok(move next)
+}
+
+priv fn add_live_step(mut steps: Vec<std.json.Value>, kind: str, result: std.json.Value) {
+    let item = std.json.object()
+    item.push("index",interface.j_u64(steps.len()))
+    item.push("kind",interface.j_str(kind))
+    item.push("result",result)
+    steps.push(item.finish())
+}
+
+priv fn add_parameter_result(
+    mut steps: Vec<std.json.Value>, before: LiveParamSnapshot, after: LiveParamSnapshot,
+    leaving: bool, tick: u64,
+) {
+    let writes = Vec.new<std.json.Value>()
+    let clear = Vec.new<std.json.Value>()
+    let undo = std.json.object()
+    let touched = false
+    for i in 0u64..after.names.len() {
+        let name = after.names[i]
+        let removed = before.store.specs.contains(name) && !after.store.specs.contains(name)
+        if removed!=leaving { continue }
+        touched = true
+        let dropped = after.preview && !after.under.contains(name)
+        if !dropped { writes.push(interface.j_str(name)) }
+        if before.store.get(name) is .Some(old) && (!dropped || before.under.contains(name)) {
+            undo.push(name,desktop_value(old))
+        }
+        if after.preview && !before.under.contains(name) && !dropped { clear.push(interface.j_str(name)) }
+    }
+    if !touched { return }
+    let out = std.json.object()
+    out.push("applied",interface.j_list(writes))
+    out.push("preview",interface.j_bool(after.preview))
+    out.push("tick",interface.j_u64(tick))
+    out.push("rollback",undo.finish())
+    out.push("clearPreview",interface.j_list(clear))
+    add_live_step(mut steps,"paramSwap",out.finish())
+}
+
+@derive(Copy,Eq)
+priv enum LiveDirection { Forward, Undo, Redo }
+
+priv fn live_swap_receipt(
+    s: PlaySession, from: LiveBuildSnapshot, to: LiveBuildSnapshot,
+    before: LiveParamSnapshot, after: LiveParamSnapshot, applied: [str],
+    baked: [world.SettledPoseOp], dir: LiveDirection,
+) -> std.json.Value {
+    let tick = s.tick().to_u64()
+    let steps = Vec.new<std.json.Value>()
+    add_parameter_result(mut steps,before,after,true,tick)
+    for i in 0u64..applied.len() {
+        let result = std.json.object()
+        result.push("tick",interface.j_u64(tick))
+        result.push("previousBuild",interface.j_str(from.build))
+        let kind = match applied[i] {
+            "scene" => {
+                result.push("scene",interface.j_str(to.scene_id))
+                result.push("sceneBuild",interface.j_str(to.build))
+                let ops = Vec.with_capacity<std.json.Value>(baked.len())
+                for op in baked {
+                    if (try std.json.Value.parse(op.to_json())) is .Ok(v) { ops.push(move v) }
+                }
+                result.push("bakedOps",interface.j_list(ops))
+                result.push("poseMode",interface.j_str(desktop_mode_name(if dir == .Undo { .Preserve } else { after.mode })))
+                "sceneSwap"
+            }
+            "models" => {
+                result.push("modelBuild",interface.j_str(to.build))
+                result.push("keepCollider",interface.j_bool(after.keep))
+                "modelSwap"
+            }
+            "materials" => {
+                result.push("materialBuild",interface.j_str(to.build))
+                "materialSwap"
+            }
+            "program" => {
+                result.push("program",interface.j_str(to.script_sha))
+                result.push("build",interface.j_str(to.build))
+                "programSwap"
+            }
+            "interface" => {
+                result.push("interface",interface.j_str(to.ui_sha))
+                result.push("uiDigest",interface.j_str(s.ui.surface.package.digest))
+                "uiSwap"
+            }
+            _ => continue
+        }
+        add_live_step(mut steps,kind,result.finish())
+    }
+    add_parameter_result(mut steps,before,after,false,tick)
+    let unchanged = steps.is_empty()
+    let vt = std.json.object()
+    vt.push("changed",interface.j_bool(from.virtual_sha!=to.virtual_sha))
+    vt.push("pages",interface.j_u64(to.virtual_count))
+    if !unchanged { vt.push("transfer",desktop_transfer_json(s.live_transfer)) }
+    let o = std.json.object()
+    o.push("fromBuild",interface.j_str(from.build))
+    o.push("build",interface.j_str(to.build))
+    o.push("tick",interface.j_u64(tick))
+    o.push("applied",interface.j_list(steps))
+    o.push("unchanged",interface.j_bool(unchanged))
+    o.push("virtualTexture",vt.finish())
+    if dir == .Undo { o.push("rolledBack",interface.j_bool(true)) }
+    if dir == .Redo { o.push("redone",interface.j_bool(true)) }
+    o.push("canRollback",interface.j_bool(!s.live_history.is_empty()))
+    o.push("canRedo",interface.j_bool(!s.live_redo.is_empty()))
+    o.finish()
+}
+
+
+priv fn remember_live_change(
+    mut s: PlaySession, move snap: LiveBuildSnapshot, move params: LiveParamSnapshot, dir: LiveDirection,
+) {
+    if dir == .Undo {
+        let _ = try s.live_history.pop()
+        let _ = try s.live_param_history.pop()
+        s.live_redo.push(move snap)
+        s.live_param_redo.push(move params)
+        return
+    }
+    if dir == .Redo {
+        let _ = try s.live_redo.pop()
+        let _ = try s.live_param_redo.pop()
+    } else {
+        s.live_redo.clear()
+        s.live_param_redo.clear()
+    }
+    if s.live_history.len()>=LIVE_SWAP_HISTORY_LIMIT {
+        let _ = try s.live_history.remove(0u64)
+        let _ = try s.live_param_history.remove(0u64)
+    }
+    s.live_history.push(move snap)
+    s.live_param_history.push(move params)
+}
+
+/// Checkpoint changes are published only after all fallible operations have
+/// finished. Rejected edits leave the active game, previews and both stacks intact.
+priv fn commit_desktop_change(
+    mut s: PlaySession, move target: LoadedLiveTarget, move next: LiveParamSnapshot, dir: LiveDirection,
+) -> Result<(),str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let from = s.live_current.clone_snap()
+    let to = target.snap.clone_snap()
+    let before = live_parameter_state(s,next)
+    if dir != .Forward { keep_live_parameters(before,mut next) }
+    let mode: world.PoseMode = if dir == .Undo { .Preserve } else { next.mode }
+    let previous: Option<(world.Project,Vec<u8>,str,str)> = .None
+    if from.script_sha!=to.script_sha && s.run is .Some(live) && live.template() is .Some(old) {
+        previous = .Some((old.clone_project(),live.script_code.clone(),live.simulation.clone(),live.digest()))
+    }
+    let (applied,unchanged,baked) = apply_loaded_live_target(mut s,move target,mode)?
+    let changed = !unchanged || !next.names.is_empty()
+    if changed {
+        if unchanged {
+            s.root = to.path.clone()
+            s.build = to.build.clone()
+            s.live_current = to.clone_snap()
+        }
+        remember_live_change(mut s,from.clone_snap(),before.clone_snapshot(),dir)
+    }
+    s.last_live_swap = live_swap_receipt(s,from,to,before,next,applied.view_of(),baked.view_of(),dir)
+    if changed && s.run.take() is .Some(run) {
+        run.state.play.params = move next.store
+        s.live_preview_under = move next.under
+        if move previous is .Some((old,code,source,digest)) {
+            let stamp = world.RecordingEpoch {
+                tick: run.state.tick, from: from.build.clone(), to: to.build.clone(),
+                source: move source, target: run.simulation.clone(),
+                before: move digest, after: run.digest(), kind: .Some("program"), pose_mode: .None
+            }
+            run.remember_program(move old,move code,move stamp)
+        }
+        adopt_live_edition(mut s,run.simulation)
+        s.run = .Some(move run)
+    }
+    .Ok(())
+}
+
+pub fn PlaySession.apply_script_swap_with(
+    mut s: PlaySession, path_in: str, step: std.json.Value,
+) -> Result<(),str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let path = resolve_sealed_content_root(path_in)
+    let target = read_live_target(path, std.sys.Env.var("ENGINE_HOME"))?
+    let next = prepare_live_parameters(s,target.reading.project,step)?
+    commit_desktop_change(mut s,move target,move next,.Forward)
+}
+
+pub fn PlaySession.apply_script_swap(
+    mut s: PlaySession, path_in: str, params_opt: Option<std.json.Value>,
+) -> Result<(),str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let step = std.json.object()
+    if params_opt is .Some(params) { step.push("params",params.clone()) }
+    s.apply_script_swap_with(path_in,step.finish())
+}
+
+pub fn PlaySession.apply_script_rollback(mut s: PlaySession) -> Result<(),str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let n = s.live_history.len()
+    if n==0u64 || n!=s.live_param_history.len() { return .Err("No previous live swap to roll back") }
+    let target = read_live_checkpoint(s.live_history[n-1u64], std.sys.Env.var("ENGINE_HOME"))?
+    let next = s.live_param_history[n-1u64].clone_snapshot()
+    commit_desktop_change(mut s,move target,move next,.Undo)
+}
+
+pub fn PlaySession.apply_script_redo(mut s: PlaySession) -> Result<(),str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let n = s.live_redo.len()
+    if n==0u64 || n!=s.live_param_redo.len() { return .Err("No rolled back live swap to apply again") }
+    let target = read_live_checkpoint(s.live_redo[n-1u64], std.sys.Env.var("ENGINE_HOME"))?
+    let next = s.live_param_redo[n-1u64].clone_snapshot()
+    commit_desktop_change(mut s,move target,move next,.Redo)
+}

@@ -79,10 +79,10 @@ def adapters(client, initial):
     assert tool["annotations"]["readOnlyHint"]
     assert len(tool["outputSchema"]["allOf"]) == 7
     assert data[2]["structuredContent"] == expected
-    source = """
-const first = await call("models.mesh", ctx.input)
-const next = await call("models.mesh", {...ctx.input, cursor:first.cursor})
-return [first.meshId, first.rows[1].streamIndex, next.rows[0].index]
+    source = """@deterministic
+pub fn run(_s: str, _i: str) -> Result<str, str> {
+    .Ok(r#"{"calls":[{"op":"models.mesh","args":"$input"},{"op":"models.mesh","args":{"id":"$input.id","table":"$input.table","lod":"$input.lod","piece":"$input.piece","limit":"$input.limit","revision":"$input.revision","pin":"$input.pin","cursor":"$calls.0.cursor"}}],"return":["$calls.0.meshId","$calls.0.rows.1.streamIndex","$last.rows.0.index"]}"#)
+}
 """
     ps = client("script.run", source=source, input=args, requestKey="reader")
     assert ps["result"] == [initial["meshId"], expected["rows"][1]["streamIndex"], 3]

@@ -1,0 +1,309 @@
+/// Capsules around the limbs of whoever wears a cloth, fitted to the skin of the model.
+/// Exact 1:1 `@deterministic` port of `origin/main:plugins/cloth/src/xpbd/limbs.rs`.
+/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_cloth
+
+/// Maximum limbs that push one cloth. Fingers and toes come last.
+pub const XPBD_MAX_LIMBS: u64 = 24u64
+/// Minimum vertices that a bone moves most, below which it is no limb.
+pub const LIMB_FEW: u64 = 12u64
+
+/// Hidden far-away collider for zero-scale bones (`super::NOWHERE` in Rust).
+pub fn collider_nowhere() -> ClothCollider {
+    ClothCollider.Sphere {
+        center: pe_math.Vec3.new(1.0e9f32, 1.0e9f32, 1.0e9f32)
+        radius: 0.0f32
+    }
+}
+
+/// Skinned vertex input for limb fitting (matching `art::visual::ModelVertex`).
+@derive(Copy, Eq, Show)
+pub struct LimbVertex {
+    pub pos: [f32; 3]
+    pub normal: [f32; 3]
+    pub joints: [u16; 4]
+    pub weights: [u8; 4]
+}
+
+pub fn LimbVertex.new(pos: pe_math.Vec3, normal: pe_math.Vec3) -> LimbVertex {
+    LimbVertex {
+        pos: pos.to_array()
+        normal: normal.to_array()
+        joints: [0u16, 0u16, 0u16, 0u16]
+        weights: [255u8, 0u8, 0u8, 0u8]
+    }
+}
+
+/// Skinned mesh piece slice (matching `art::visual::Piece`).
+@derive(Copy, Eq, Show)
+pub struct LimbPiece {
+    pub first: u32
+    pub count: u32
+    pub skin: Option<u64>
+}
+
+/// A limb capsule at bind pose, in model coordinates.
+@derive(Copy, Eq, Show)
+pub struct LimbShape {
+    pub skin: u64
+    pub joint: u64
+    pub capsule: ClothCollider
+}
+
+@deterministic
+pub fn mat4_det3(m: pe_math.Mat4) -> f32 {
+    let x = pe_math.Vec3.new(m.x_axis.x, m.x_axis.y, m.x_axis.z)
+    let y = pe_math.Vec3.new(m.y_axis.x, m.y_axis.y, m.y_axis.z)
+    let z = pe_math.Vec3.new(m.z_axis.x, m.z_axis.y, m.z_axis.z)
+    x.dot(y.cross(z))
+}
+
+/// Transform a bind-pose limb capsule by its live bone matrix.
+/// Zero-determinant bone matrices (hidden limbs) map to `collider_nowhere()`.
+@deterministic
+pub fn LimbShape.at(s: LimbShape, bone: pe_math.Mat4) -> ClothCollider {
+    if mat4_det3(bone) == 0.0f32 { collider_nowhere() } else { s.capsule.transform(bone) }
+}
+
+/// A limb of a placed model.
+@derive(Copy, Eq, Show)
+pub struct Limb {
+    pub root: u64
+    pub part: u64
+    pub shape: LimbShape
+}
+
+/// Who moves the entity `id`: itself or the nearest above it with a driver or a body, else the
+/// nearest above it that shows a model (`limbs.rs::wearer`).
+pub fn limb_wearer(project: world.Project, id: str) -> Option<str> {
+    let chain = Vec.new<u64>()
+    let cur = Option<str>.Some(id.clone())
+    for _ in 0u64..64u64 {
+        let .Some(cid) = cur else { break }
+        let .Some(idx) = project.find_entity(cid) else { break }
+        chain.push(idx)
+        cur = match project.scene.entities[idx].parent {
+            .Some(p) => .Some(p.clone())
+            .None => .None
+        }
+    }
+    for i in 0u64..chain.len() {
+        let e = project.scene.entities[chain[i]]
+        if e.driver.is_some() || e.body.is_some() {
+            return .Some(e.id.clone())
+        }
+    }
+    for i in 1u64..chain.len() {
+        let e = project.scene.entities[chain[i]]
+        if e.visual.is_some() {
+            return .Some(e.id.clone())
+        }
+    }
+    .None
+}
+
+@deterministic
+priv fn try_norm(v: pe_math.Vec3) -> Option<pe_math.Vec3> {
+    let l = vec_len(v)
+    if l > 1.0e-7f32 && std.f32.is_finite(l) { .Some(v.scale(1.0f32 / l)) } else { .None }
+}
+
+@deterministic
+priv fn cmp_f32_total(a: f32, b: f32) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+@deterministic
+priv fn weighted_quantile(pts: [(pe_math.Vec3, f32)], mid: pe_math.Vec3, all: f32, share: f32, metric: |pe_math.Vec3| -> f32) -> f32 {
+    let vals = Vec.with_capacity<(f32, f32)>(pts.len())
+    for i in 0u64..pts.len() {
+        let (p, area) = pts[i]
+        vals.push((metric(p.sub(mid)), area))
+    }
+    vals.sort_by(|x: (f32, f32), y: (f32, f32)| -> Ordering { cmp_f32_total(x.0, y.0) })
+    let below: f32 = 0.0f32
+    let target = all * share
+    for i in 0u64..vals.len() {
+        below = below + vals[i].1
+        if below >= target { return vals[i].0 }
+    }
+    if vals.is_empty() { 0.0f32 } else { vals[vals.len() - 1u64].0 }
+}
+
+/// Fit an area-weighted PCA capsule along the direction in which points reach furthest (`limbs.rs::capsule`).
+@deterministic
+pub fn fit_limb_capsule(points: [(pe_math.Vec3, f32)]) -> Option<ClothCollider> {
+    if points.len() < LIMB_FEW { return .None }
+    let all: f32 = 0.0f32
+    let sum_p = pe_math.Vec3.zero()
+    for i in 0u64..points.len() {
+        let (p, area) = points[i]
+        all = all + area
+        sum_p = sum_p.add(p.scale(area))
+    }
+    if all <= 0.0f32 { return .None }
+    let mid = sum_p.scale(1.0f32 / all)
+
+    let cx = pe_math.Vec3.zero()
+    let cy = pe_math.Vec3.zero()
+    let cz = pe_math.Vec3.zero()
+    for i in 0u64..points.len() {
+        let (p, area) = points[i]
+        let d = p.sub(mid)
+        let w = area / all
+        cx = cx.add(d.scale(d.x * w))
+        cy = cy.add(d.scale(d.y * w))
+        cz = cz.add(d.scale(d.z * w))
+    }
+    let spread = pe_math.Mat3.from_cols(cx, cy, cz)
+    let best_col = cx
+    if cy.length_squared() > best_col.length_squared() { best_col = cy }
+    if cz.length_squared() > best_col.length_squared() { best_col = cz }
+    let .Some(axis) = try_norm(best_col) else { return .None }
+    for _ in 0u64..32u64 {
+        let .Some(next) = try_norm(spread.mul_vec3(axis)) else { return .None }
+        axis = next
+    }
+
+    let from = weighted_quantile(points, mid, all, 0.02f32, |d: pe_math.Vec3| -> f32 { d.dot(axis) })
+    let to = weighted_quantile(points, mid, all, 0.98f32, |d: pe_math.Vec3| -> f32 { d.dot(axis) })
+    let rad_q = weighted_quantile(points, mid, all, 0.5f32, |d: pe_math.Vec3| -> f32 {
+        vec_len(d.sub(axis.scale(d.dot(axis))))
+    })
+    let radius = pe_math.f32_min(rad_q, (to - from) * 0.5f32)
+    if radius <= 1.0e-3f32 { return .None }
+    .Some(ClothCollider.Capsule {
+        a: mid.add(axis.scale(from + radius))
+        b: mid.add(axis.scale(to - radius))
+        radius
+    })
+}
+
+/// Fit limb capsules from the vertices that each bone of `pieces` moves most (`limbs.rs::fit`).
+/// Weighted by incident triangle area so uneven/simplified meshes do not push a limb aside.
+@deterministic
+pub fn fit_limbs(vertices: [LimbVertex], indices: [u32], pieces: [LimbPiece]) -> Vec<LimbShape> {
+    // Key = (skin << 32) | joint, kept in sorted order via SortedMap keyed by formatted u64 or sorted Vec
+    let keys = Vec.new<(u64, u64)>()
+    let buckets = Vec.new<Vec<(pe_math.Vec3, f32)>>()
+
+    for pi in 0u64..pieces.len() {
+        let piece = pieces[pi]
+        let .Some(skin) = piece.skin else { continue }
+        let first = piece.first.to_u64()
+        let end = first + piece.count.to_u64()
+        let used_area = Vec.filled<f32>(vertices.len(), 0.0f32)
+        let used_flag = Vec.filled<bool>(vertices.len(), false)
+        let k = first
+        while k + 3u64 <= end && k + 3u64 <= indices.len() {
+            let ia = indices[k].to_u64()
+            let ib = indices[k + 1u64].to_u64()
+            let ic = indices[k + 2u64].to_u64()
+            if ia < vertices.len() && ib < vertices.len() && ic < vertices.len() {
+                let a = pe_math.Vec3.from_array(vertices[ia].pos)
+                let b = pe_math.Vec3.from_array(vertices[ib].pos)
+                let c = pe_math.Vec3.from_array(vertices[ic].pos)
+                let area = vec_len(b.sub(a).cross(c.sub(a)))
+                used_area[ia] = used_area[ia] + area; used_flag[ia] = true
+                used_area[ib] = used_area[ib] + area; used_flag[ib] = true
+                used_area[ic] = used_area[ic] + area; used_flag[ic] = true
+            }
+            k += 3u64
+        }
+        for vi in 0u64..vertices.len() {
+            if !used_flag[vi] { continue }
+            let v = vertices[vi]
+            let area = used_area[vi]
+            let best_slot: i64 = -1i64
+            for wi in 0u64..4u64 {
+                if v.weights[wi] >= 128u8 { best_slot = wi.to_i64(); break }
+            }
+            if best_slot < 0i64 { continue }
+            let jnt = v.joints[best_slot.to_u64()].to_u64()
+            let slot: i64 = -1i64
+            for bi in 0u64..keys.len() {
+                if keys[bi].0 == skin && keys[bi].1 == jnt { slot = bi.to_i64(); break }
+            }
+            if slot < 0i64 {
+                slot = keys.len().to_i64()
+                keys.push((skin, jnt))
+                buckets.push(Vec.new<(pe_math.Vec3, f32)>())
+            }
+            buckets[slot.to_u64()].push((pe_math.Vec3.from_array(v.pos), area))
+        }
+    }
+
+    // Sort buckets by (skin, joint) ascending to match Rust `BTreeMap<(usize, usize), ...>`.
+    let order = Vec.with_capacity<u64>(keys.len())
+    for i in 0u64..keys.len() { order.push(i) }
+    order.sort_by(|x: u64, y: u64| -> Ordering {
+        let kx = keys[x]; let ky = keys[y]
+        if kx.0 < ky.0 { .Less }
+        else if kx.0 > ky.0 { .Greater }
+        else if kx.1 < ky.1 { .Less }
+        else if kx.1 > ky.1 { .Greater }
+        else { .Equal }
+    })
+
+    let out = Vec.new<LimbShape>()
+    for oi in 0u64..order.len() {
+        let idx = order[oi]
+        let (skin, joint) = keys[idx]
+        if fit_limb_capsule(buckets[idx].view_of()) is .Some(cap) {
+            out.push(LimbShape { skin, joint, capsule: cap })
+        }
+    }
+    out
+}
+
+@deterministic
+priv fn limb_volume(l: Limb) -> f32 {
+    let (a, b, r) = l.shape.capsule.endpoints_radius()
+    r * r * (vec_len(a.sub(b)) + (4.0f32 / 3.0f32) * r)
+}
+
+/// Keep the largest `XPBD_MAX_LIMBS` (24) limbs by capsule volume (`limbs.rs::keep_largest`).
+@deterministic
+pub fn keep_largest_limbs(mut limbs: Vec<Limb>) {
+    limbs.sort_by(|a: Limb, b: Limb| -> Ordering { cmp_f32_total(limb_volume(b), limb_volume(a)) })
+    if limbs.len() > XPBD_MAX_LIMBS {
+        limbs.truncate(XPBD_MAX_LIMBS)
+    }
+}
+
+/// Thin a limb capsule so that every free rest cloth point lies outside it (`limbs.rs::beneath`).
+/// Returns `.None` if the cloth passes through the limb's core (`gap <= full * 0.25`).
+@deterministic
+pub fn limb_beneath(capsule: ClothCollider, free_points: [pe_math.Vec3], thickness: f32) -> Option<ClothCollider> {
+    let (a, b, full) = capsule.endpoints_radius()
+    let min_dist: f32 = 3.4028235e38f32
+    for i in 0u64..free_points.len() {
+        let p = free_points[i]
+        let (spine, _r) = capsule.closest_spine_point(p)
+        let d = vec_len(p.sub(spine))
+        if d < min_dist { min_dist = d }
+    }
+    let gap = min_dist - thickness
+    if gap > full * 0.25f32 {
+        .Some(ClothCollider.Capsule { a, b, radius: pe_math.f32_min(full, gap) })
+    } else {
+        .None
+    }
+}
+
+/// Evaluate live articulated limb capsules for an actor entity using `world.PluginServices.joint`
+/// (consuming `PoseProvider` / skeleton bone matrices from the character-animation plugin).
+pub fn eval_limb_colliders<O: world.PluginServices>(
+    limbs: [Limb],
+    entity: str,
+    others: O,
+) -> Vec<ClothCollider> {
+    let out = Vec.with_capacity<ClothCollider>(limbs.len())
+    for i in 0u64..limbs.len() {
+        let s = limbs[i].shape
+        if world.PluginServices.joint(others, entity, s.joint.to_u32()) is .Some(bone) {
+            out.push(s.at(bone))
+        }
+    }
+    out
+}

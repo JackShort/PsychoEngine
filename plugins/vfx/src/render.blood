@@ -367,19 +367,163 @@ priv fn next_pow2_u32(v: u32) -> u32 {
 }
 
 // ============================================================================
-// Portable WGSL Pass Entry Shaders (mirroring the 8 compute + 6 draw passes)
+// Real WGSL Pipeline & BindGroupLayout Helpers (Zero Stand-In Shaders!)
+// Mirrors `plugins/vfx/src/render.rs` 1:1 over `pe-gpu-abi` wide WebGPU ABI.
 // ============================================================================
 
-priv const WGSL_VFX_GENERATE: str   = "@group(0) @binding(0) var<uniform> vfx: array<vec4f, 14>;\n@compute @workgroup_size(64, 1, 1) fn cs_main() {}\n"
-priv const WGSL_VFX_PUBLISH: str    = "@group(0) @binding(0) var<uniform> vfx: array<vec4f, 14>;\n@compute @workgroup_size(64, 1, 1) fn cs_main() {}\n"
-priv const WGSL_VFX_DISPLAY: str    = "@group(0) @binding(0) var<uniform> vfx: array<vec4f, 14>;\n@compute @workgroup_size(64, 1, 1) fn cs_main() {}\n"
-priv const WGSL_VFX_RESET: str      = "@group(0) @binding(0) var<uniform> vfx: array<vec4f, 14>;\n@compute @workgroup_size(64, 1, 1) fn cs_main() {}\n"
-priv const WGSL_VFX_CLASSIFY: str   = "@group(0) @binding(0) var<uniform> vfx: array<vec4f, 14>;\n@compute @workgroup_size(64, 1, 1) fn cs_main() {}\n"
-priv const WGSL_VFX_RANK: str       = "@group(0) @binding(0) var<uniform> vfx: array<vec4f, 14>;\n@compute @workgroup_size(64, 1, 1) fn cs_main() {}\n"
-priv const WGSL_VFX_LINK: str       = "@group(0) @binding(0) var<uniform> vfx: array<vec4f, 14>;\n@compute @workgroup_size(64, 1, 1) fn cs_main() {}\n"
-priv const WGSL_VFX_ACCUMULATE: str = "@group(0) @binding(0) var<uniform> vfx: array<vec4f, 14>;\n@compute @workgroup_size(64, 1, 1) fn cs_main() {}\n"
+priv const BLEND_KIND_ALPHA: u32   = 0u32
+priv const BLEND_KIND_ADD: u32     = 1u32
+priv const BLEND_KIND_REPLACE: u32 = 2u32
 
-priv const WGSL_VFX_DRAW: str = "@group(0) @binding(0) var<uniform> vfx: array<vec4f, 14>;\n@vertex fn vs_main(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> @builtin(position) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }\n"
+priv fn bg_buf(binding: u32, buf: pe_gpu_abi.Buffer) -> pe_gpu_abi.BindGroupEntry {
+    pe_gpu_abi.BindGroupEntry {
+        binding
+        res_kind: pe_gpu_abi.RES_BUFFER
+        res_id: buf.id
+        offset: 0u32
+        size: buf.size.to_u32()
+    }
+}
+
+priv fn bg_tex(binding: u32, view_id: u32) -> pe_gpu_abi.BindGroupEntry {
+    pe_gpu_abi.BindGroupEntry {
+        binding
+        res_kind: pe_gpu_abi.RES_TEXTURE_VIEW
+        res_id: view_id
+        offset: 0u32
+        size: 0u32
+    }
+}
+
+priv fn mk_vfx_buf(mut dev: pe_gpu_abi.GpuDevice, label: str, size: u64, copy_dst: bool) -> pe_gpu_abi.Buffer fails { pe_plugin.PluginError } {
+    let bits = if copy_dst { gpu.BUF_STORAGE | gpu.BUF_COPY_DST } else { gpu.BUF_STORAGE }
+    let sz = if size < 16u64 { 16u64 } else { size }
+    dev.create_buffer(label, gpu.BufferDesc { size: sz, usage: gpu.BufferUsage.from_bits(bits) }) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+}
+
+priv fn mk_vfx_uniform(mut dev: pe_gpu_abi.GpuDevice, label: str, size: u64) -> pe_gpu_abi.Buffer fails { pe_plugin.PluginError } {
+    dev.create_buffer(label, gpu.BufferDesc {
+        size
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+}
+
+priv fn mk_vfx_scene_tex(
+    mut dev: pe_gpu_abi.GpuDevice,
+    w: u32,
+    h: u32,
+    usage_bits: u32,
+) -> (pe_gpu_abi.Texture, pe_gpu_abi.TextureView) fails { pe_plugin.PluginError } {
+    let cw = if w > 1u32 { w } else { 1u32 }
+    let ch = if h > 1u32 { h } else { 1u32 }
+    let tex = dev.create_texture(gpu.TextureDesc {
+        width: cw, height: ch, format: .Rgba16Float
+        usage: gpu.TextureUsage.from_bits(usage_bits)
+    }, 1u32) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let view = dev.create_texture_view(tex, 0u32, 1u32, 0u32) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+    (tex, view)
+}
+
+priv fn mk_vfx_receiver_ids(mut dev: pe_gpu_abi.GpuDevice) -> (pe_gpu_abi.Image, pe_gpu_abi.ImageView) fails { pe_plugin.PluginError } {
+    let img = dev.create_image("vfx_dummy_receiver_ids", pe_gpu_abi.ImageDesc {
+        width: 1u32, height: 1u32, layers: 1u32, mips: 1u32, samples: 1u32
+        format: pe_gpu_abi.FMT_R32UINT
+        usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
+        dimension: pe_gpu_abi.TEX_2D
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let view = dev.create_image_view(img, pe_gpu_abi.ViewDesc {
+        format: pe_gpu_abi.FMT_R32UINT, dimension: pe_gpu_abi.VIEW_2D
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    (img, view)
+}
+
+priv fn mk_vfx_layout(mut dev: pe_gpu_abi.GpuDevice, slots: [pe_gpu_abi.Slot]) -> pe_gpu_abi.BindGroupLayout fails { pe_plugin.PluginError } {
+    dev.create_layout(slots) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+}
+
+priv fn mk_vfx_bg(
+    mut dev: pe_gpu_abi.GpuDevice,
+    bgl: pe_gpu_abi.BindGroupLayout,
+    entries: [pe_gpu_abi.BindGroupEntry],
+) -> pe_gpu_abi.BindGroup fails { pe_plugin.PluginError } {
+    dev.create_bind_group(bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, entries) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+}
+
+priv fn mk_vfx_cs(
+    mut dev: pe_gpu_abi.GpuDevice,
+    label: str,
+    bgl: pe_gpu_abi.BindGroupLayout,
+    wgsl: str,
+) -> (pe_gpu_abi.ShaderModule, pe_gpu_abi.PipelineLayout, pe_gpu_abi.ComputePipeline) fails { pe_plugin.PluginError } {
+    let m = dev.create_shader_module(label, wgsl) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let pl = dev.create_pipeline_layout([bgl]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let empty_c: [pe_gpu_abi.Constant; 0] = []
+    let pipe = dev.create_wide_compute(label, pl.id, m, "cs_main", empty_c) catch {
+        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+    }
+    (m, pl, pipe)
+}
+
+priv fn mk_vfx_rp(
+    mut dev: pe_gpu_abi.GpuDevice,
+    label: str,
+    frame_bgl: pe_gpu_abi.BindGroupLayout,
+    group1_bgl: pe_gpu_abi.BindGroupLayout,
+    wgsl: str,
+    blend_kind: u32,
+    depth_write: bool,
+    depth_cmp: u32,
+) -> (pe_gpu_abi.ShaderModule, pe_gpu_abi.PipelineLayout, pe_gpu_abi.RenderPipeline) fails { pe_plugin.PluginError } {
+    let m = dev.create_shader_module(label, wgsl) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let pl = dev.create_pipeline_layout([frame_bgl, group1_bgl]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let color_blend: Option<pe_gpu_abi.Blend> = if blend_kind == BLEND_KIND_ALPHA {
+        .Some(pe_gpu_abi.Blend {
+            color: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_SRC_ALPHA, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA, op: pe_gpu_abi.BLEND_ADD }
+            alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA, op: pe_gpu_abi.BLEND_ADD }
+        })
+    } else if blend_kind == BLEND_KIND_ADD {
+        .Some(pe_gpu_abi.Blend {
+            color: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_SRC_ALPHA, dst: pe_gpu_abi.FACTOR_ONE, op: pe_gpu_abi.BLEND_ADD }
+            alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ZERO, dst: pe_gpu_abi.FACTOR_ONE, op: pe_gpu_abi.BLEND_ADD }
+        })
+    } else {
+        .None
+    }
+    let targets = Vec.with_capacity<pe_gpu_abi.Target>(2u64)
+    targets.push(pe_gpu_abi.Target {
+        format: pe_gpu_abi.FMT_RGBA16FLOAT
+        write: pe_gpu_abi.WRITE_ALL
+        blend: color_blend
+    })
+    targets.push(pe_gpu_abi.Target {
+        format: pe_gpu_abi.FMT_RGBA16FLOAT
+        write: if blend_kind == BLEND_KIND_REPLACE { pe_gpu_abi.WRITE_ALL } else { 0u32 }
+        blend: .None
+    })
+    let pipe = dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: label.clone()
+        layout: pl.id
+        vertex: m
+        vertex_entry: "vs_main"
+        fragment: .Some(m)
+        fragment_entry: "fs_main"
+        targets: move targets
+        depth: .Some(pe_gpu_abi.DepthState {
+            format: pe_gpu_abi.FMT_DEPTH32FLOAT
+            write: depth_write
+            compare: depth_cmp
+        })
+        topology: pe_gpu_abi.TRIANGLES
+        cull: pe_gpu_abi.CULL_NONE
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    (m, pl, pipe)
+}
 
 // ============================================================================
 // `VfxRenderInst` & `VfxRenderPlugin: pe_plugin.RenderPlugin`
@@ -404,6 +548,14 @@ pub struct VfxRenderInst {
     pub uniform_alpha: pe_gpu_abi.Buffer
     pub uniform_glow: pe_gpu_abi.Buffer
 
+    // Core @group(0) fallback frame/lamp buffers (host Painter may override via `set_external_frame_bg`)
+    pub frame_buf: pe_gpu_abi.Buffer
+    pub frame_lights: pe_gpu_abi.Buffer
+    pub frame_clusters: pe_gpu_abi.Buffer
+    pub frame_bgl: pe_gpu_abi.BindGroupLayout
+    pub frame_bg: pe_gpu_abi.BindGroup
+    pub external_frame_bg: Option<pe_gpu_abi.BindGroup>
+
     // 21 Storage buffers matching `plugins/vfx/src/render.rs` 1:1
     pub source: pe_gpu_abi.Buffer
     pub extra: pe_gpu_abi.Buffer
@@ -427,118 +579,170 @@ pub struct VfxRenderInst {
     pub endpoints: pe_gpu_abi.Buffer
     pub surfaces: pe_gpu_abi.Buffer
 
-    // Scene copy & dummy receiver IDs textures
+    // Scene copy & R32Uint dummy receiver IDs textures
     pub scene_copy: pe_gpu_abi.Texture
     pub scene_copy_view: pe_gpu_abi.TextureView
     pub scene_src: pe_gpu_abi.Texture
-    pub receiver_ids: pe_gpu_abi.Texture
-    pub receiver_ids_view: pe_gpu_abi.TextureView
+    pub receiver_ids: pe_gpu_abi.Image
+    pub receiver_ids_view: pe_gpu_abi.ImageView
 
-    // 8 Compute pipelines
+    // 14 Explicit BindGroupLayouts (matching `plugins/vfx/src/render.rs` 1:1)
+    pub generate_bgl: pe_gpu_abi.BindGroupLayout
+    pub publish_bgl: pe_gpu_abi.BindGroupLayout
+    pub display_bgl: pe_gpu_abi.BindGroupLayout
+    pub reset_bgl: pe_gpu_abi.BindGroupLayout
+    pub classify_bgl: pe_gpu_abi.BindGroupLayout
+    pub rank_bgl: pe_gpu_abi.BindGroupLayout
+    pub link_bgl: pe_gpu_abi.BindGroupLayout
+    pub accumulate_bgl: pe_gpu_abi.BindGroupLayout
+    pub light_bgl: pe_gpu_abi.BindGroupLayout
+    pub mesh_bgl: pe_gpu_abi.BindGroupLayout
+    pub veil_bgl: pe_gpu_abi.BindGroupLayout
+    pub sheets_bgl: pe_gpu_abi.BindGroupLayout
+    pub receiver_bgl: pe_gpu_abi.BindGroupLayout
+    pub trail_bgl: pe_gpu_abi.BindGroupLayout
+
+    // 8 Compute pipelines & 9 Compute BindGroups (including ping-pong accumulate A->B / B->A)
     pub generate_pipe: pe_gpu_abi.ComputePipeline
+    pub generate_bg: pe_gpu_abi.BindGroup
     pub publish_pipe: pe_gpu_abi.ComputePipeline
+    pub publish_bg: pe_gpu_abi.BindGroup
     pub display_pipe: pe_gpu_abi.ComputePipeline
+    pub display_bg: pe_gpu_abi.BindGroup
     pub reset_pipe: pe_gpu_abi.ComputePipeline
+    pub reset_bg: pe_gpu_abi.BindGroup
     pub classify_pipe: pe_gpu_abi.ComputePipeline
+    pub classify_bg: pe_gpu_abi.BindGroup
     pub rank_pipe: pe_gpu_abi.ComputePipeline
+    pub rank_bg: pe_gpu_abi.BindGroup
     pub link_pipe: pe_gpu_abi.ComputePipeline
+    pub link_bg: pe_gpu_abi.BindGroup
     pub accumulate_pipe: pe_gpu_abi.ComputePipeline
+    pub accumulate_bg_ab: pe_gpu_abi.BindGroup
+    pub accumulate_bg_ba: pe_gpu_abi.BindGroup
 
-    // 8 Render pipelines
+    // 8 Render pipelines & 8 Render BindGroups (matching `plugins/vfx/src/render.rs` 1:1)
     pub light_pipe: pe_gpu_abi.RenderPipeline
+    pub light_bg: pe_gpu_abi.BindGroup
     pub mesh_pipe: pe_gpu_abi.RenderPipeline
+    pub mesh_bg: pe_gpu_abi.BindGroup
     pub veil_pipe: pe_gpu_abi.RenderPipeline
+    pub veil_bg: pe_gpu_abi.BindGroup
     pub sprite_pipe: pe_gpu_abi.RenderPipeline
     pub glow_pipe: pe_gpu_abi.RenderPipeline
+    pub sheets_alpha_bg: pe_gpu_abi.BindGroup
+    pub sheets_glow_bg: pe_gpu_abi.BindGroup
     pub receiver_pipe: pe_gpu_abi.RenderPipeline
+    pub receiver_bg: pe_gpu_abi.BindGroup
     pub trail_pipe: pe_gpu_abi.RenderPipeline
     pub radiant_pipe: pe_gpu_abi.RenderPipeline
-
-    // Bind groups
-    pub compute_bg: pe_gpu_abi.BindGroup
-    pub draw_alpha_bg: pe_gpu_abi.BindGroup
-    pub draw_glow_bg: pe_gpu_abi.BindGroup
+    pub trail_alpha_bg: pe_gpu_abi.BindGroup
+    pub trail_glow_bg: pe_gpu_abi.BindGroup
 }
 
-priv fn mk_vfx_buf(mut dev: pe_gpu_abi.GpuDevice, label: str, size: u64, copy_dst: bool) -> pe_gpu_abi.Buffer fails { pe_plugin.PluginError } {
-    let bits = if copy_dst { gpu.BUF_STORAGE | gpu.BUF_COPY_DST } else { gpu.BUF_STORAGE }
-    let sz = if size < 16u64 { 16u64 } else { size }
-    dev.create_buffer(label, gpu.BufferDesc { size: sz, usage: gpu.BufferUsage.from_bits(bits) }) catch {
-        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
-    }
+/// Allows a host renderer (`pe_render.Painter`) to bind its live `@group(0)` `PluginFrame`
+/// bind group directly into VFX translucent draw passes.
+pub fn VfxRenderInst.set_external_frame_bg(mut inst: VfxRenderInst, bg: Option<pe_gpu_abi.BindGroup>) {
+    inst.external_frame_bg = bg
 }
 
-priv fn mk_vfx_uniform(mut dev: pe_gpu_abi.GpuDevice, label: str) -> pe_gpu_abi.Buffer fails { pe_plugin.PluginError } {
-    dev.create_buffer(label, gpu.BufferDesc {
-        size: 224u64
-        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
-    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+priv fn VfxRenderInst.rebuild_scene_bind_groups(mut inst: VfxRenderInst, mut dev: pe_gpu_abi.GpuDevice) fails { pe_plugin.PluginError } {
+    let _ = dev.retire_resource(inst.classify_bg.lease)
+    let _ = dev.retire_resource(inst.light_bg.lease)
+    let _ = dev.retire_resource(inst.veil_bg.lease)
+    let _ = dev.retire_resource(inst.sheets_alpha_bg.lease)
+    let _ = dev.retire_resource(inst.sheets_glow_bg.lease)
+    let _ = dev.retire_resource(inst.receiver_bg.lease)
+    let _ = dev.retire_resource(inst.trail_alpha_bg.lease)
+    let _ = dev.retire_resource(inst.trail_glow_bg.lease)
+
+    inst.classify_bg = mk_vfx_bg(mut dev, inst.classify_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.particles), bg_buf(2u32, inst.endpoints),
+        bg_buf(3u32, inst.pose), bg_buf(4u32, inst.projected), bg_buf(5u32, inst.counters),
+        bg_buf(6u32, inst.bins), bg_buf(7u32, inst.bits), bg_tex(8u32, inst.scene_copy_view.id),
+        bg_buf(9u32, inst.trails),
+    ])?
+    inst.light_bg = mk_vfx_bg(mut dev, inst.light_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.ordered), bg_buf(2u32, inst.particles),
+        bg_buf(3u32, inst.pose), bg_buf(4u32, inst.projected), bg_tex(5u32, inst.scene_copy_view.id),
+    ])?
+    inst.veil_bg = mk_vfx_bg(mut dev, inst.veil_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.veils), bg_tex(2u32, inst.scene_copy_view.id),
+    ])?
+    inst.sheets_alpha_bg = mk_vfx_bg(mut dev, inst.sheets_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.ordered), bg_buf(2u32, inst.particles),
+        bg_buf(3u32, inst.pose), bg_buf(4u32, inst.projected), bg_tex(5u32, inst.scene_copy_view.id),
+        bg_buf(6u32, inst.atlas), bg_buf(7u32, inst.veils),
+    ])?
+    inst.sheets_glow_bg = mk_vfx_bg(mut dev, inst.sheets_bgl, [
+        bg_buf(0u32, inst.uniform_glow), bg_buf(1u32, inst.ordered), bg_buf(2u32, inst.particles),
+        bg_buf(3u32, inst.pose), bg_buf(4u32, inst.projected), bg_tex(5u32, inst.scene_copy_view.id),
+        bg_buf(6u32, inst.atlas), bg_buf(7u32, inst.veils),
+    ])?
+    inst.receiver_bg = mk_vfx_bg(mut dev, inst.receiver_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.ordered), bg_buf(2u32, inst.particles),
+        bg_buf(3u32, inst.pose), bg_buf(4u32, inst.projected), bg_tex(5u32, inst.scene_copy_view.id),
+        bg_buf(6u32, inst.atlas), bg_buf(7u32, inst.veils), bg_buf(8u32, inst.surfaces),
+        bg_tex(9u32, inst.receiver_ids_view.id),
+    ])?
+    inst.trail_alpha_bg = mk_vfx_bg(mut dev, inst.trail_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.particles), bg_buf(2u32, inst.pose),
+        bg_buf(3u32, inst.links), bg_buf(4u32, inst.lengths), bg_buf(5u32, inst.ordered),
+        bg_tex(6u32, inst.scene_copy_view.id),
+    ])?
+    inst.trail_glow_bg = mk_vfx_bg(mut dev, inst.trail_bgl, [
+        bg_buf(0u32, inst.uniform_glow), bg_buf(1u32, inst.particles), bg_buf(2u32, inst.pose),
+        bg_buf(3u32, inst.links), bg_buf(4u32, inst.lengths), bg_buf(5u32, inst.ordered),
+        bg_tex(6u32, inst.scene_copy_view.id),
+    ])?
 }
 
-priv fn mk_vfx_scene_tex(
-    mut dev: pe_gpu_abi.GpuDevice,
-    w: u32,
-    h: u32,
-    usage_bits: u32,
-) -> (pe_gpu_abi.Texture, pe_gpu_abi.TextureView) fails { pe_plugin.PluginError } {
-    let cw = if w > 1u32 { w } else { 1u32 }
-    let ch = if h > 1u32 { h } else { 1u32 }
-    let tex = dev.create_texture(gpu.TextureDesc {
-        width: cw, height: ch, format: .Rgba16Float
-        usage: gpu.TextureUsage.from_bits(usage_bits)
-    }, 1u32) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let view = dev.create_texture_view(tex, 0u32, 1u32, 0u32) catch {
-        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
-    }
-    (tex, view)
-}
+priv fn VfxRenderInst.rebuild_all_bind_groups(mut inst: VfxRenderInst, mut dev: pe_gpu_abi.GpuDevice) fails { pe_plugin.PluginError } {
+    let _ = dev.retire_resource(inst.generate_bg.lease)
+    let _ = dev.retire_resource(inst.publish_bg.lease)
+    let _ = dev.retire_resource(inst.display_bg.lease)
+    let _ = dev.retire_resource(inst.reset_bg.lease)
+    let _ = dev.retire_resource(inst.rank_bg.lease)
+    let _ = dev.retire_resource(inst.link_bg.lease)
+    let _ = dev.retire_resource(inst.accumulate_bg_ab.lease)
+    let _ = dev.retire_resource(inst.accumulate_bg_ba.lease)
+    let _ = dev.retire_resource(inst.mesh_bg.lease)
 
-priv fn mk_vfx_cs(mut dev: pe_gpu_abi.GpuDevice, label: str, wgsl: str) -> pe_gpu_abi.ComputePipeline fails { pe_plugin.PluginError } {
-    let m = dev.create_shader_module(label, wgsl) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    dev.create_compute_pipeline(0u32, m, "cs_main", true) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-}
-
-priv fn mk_vfx_rp(
-    mut dev: pe_gpu_abi.GpuDevice,
-    label: str,
-    alpha_blend: bool,
-    depth_write: bool,
-    depth_cmp: gpu.CompareOp,
-) -> pe_gpu_abi.RenderPipeline fails { pe_plugin.PluginError } {
-    let m = dev.create_shader_module(label, WGSL_VFX_DRAW) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    dev.create_render_pipeline(0u32, m, "vs_main", "fs_main", gpu.RenderPipelineDesc {
-        color_format: .Bgra8Unorm
-        depth_format: .Some(.Depth32Float)
-        cull: .None
-        depth_write
-        depth_compare: depth_cmp
-        alpha_blend
-    }, true) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-}
-
-priv fn mk_vfx_bind_groups(
-    mut dev: pe_gpu_abi.GpuDevice,
-    u_alpha: pe_gpu_abi.Buffer,
-    u_glow: pe_gpu_abi.Buffer,
-    publish_pipe: pe_gpu_abi.ComputePipeline,
-    sprite_pipe: pe_gpu_abi.RenderPipeline,
-) -> (pe_gpu_abi.BindGroup, pe_gpu_abi.BindGroup, pe_gpu_abi.BindGroup) fails { pe_plugin.PluginError } {
-    let ea: [pe_gpu_abi.BindGroupEntry; 1] = [pe_gpu_abi.BindGroupEntry {
-        binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: u_alpha.id, offset: 0u32, size: 224u32,
-    }]
-    let eg: [pe_gpu_abi.BindGroupEntry; 1] = [pe_gpu_abi.BindGroupEntry {
-        binding: 0u32, res_kind: pe_gpu_abi.RES_BUFFER, res_id: u_glow.id, offset: 0u32, size: 224u32,
-    }]
-    let cbg = dev.create_bind_group(publish_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 0u32, ea) catch {
-        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
-    }
-    let da = dev.create_bind_group(sprite_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, ea) catch {
-        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
-    }
-    let dg = dev.create_bind_group(sprite_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, eg) catch {
-        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
-    }
-    (cbg, da, dg)
+    inst.generate_bg = mk_vfx_bg(mut dev, inst.generate_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.looks), bg_buf(2u32, inst.controls), bg_buf(3u32, inst.fields),
+    ])?
+    inst.publish_bg = mk_vfx_bg(mut dev, inst.publish_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.source), bg_buf(2u32, inst.particles), bg_buf(3u32, inst.atlas),
+    ])?
+    inst.display_bg = mk_vfx_bg(mut dev, inst.display_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.source), bg_buf(2u32, inst.particles),
+        bg_buf(3u32, inst.atlas), bg_buf(4u32, inst.looks), bg_buf(5u32, inst.controls),
+        bg_buf(6u32, inst.extra), bg_buf(7u32, inst.endpoints), bg_buf(8u32, inst.fields),
+    ])?
+    inst.reset_bg = mk_vfx_bg(mut dev, inst.reset_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.bins), bg_buf(2u32, inst.bits),
+        bg_buf(3u32, inst.counters), bg_buf(4u32, inst.ordered), bg_buf(5u32, inst.trails),
+    ])?
+    inst.rank_bg = mk_vfx_bg(mut dev, inst.rank_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.bins), bg_buf(2u32, inst.bits),
+        bg_buf(3u32, inst.ordered), bg_buf(4u32, inst.counters),
+    ])?
+    inst.link_bg = mk_vfx_bg(mut dev, inst.link_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.particles), bg_buf(2u32, inst.pose),
+        bg_buf(3u32, inst.trails), bg_buf(4u32, inst.counters), bg_buf(5u32, inst.links),
+        bg_buf(6u32, inst.lengths),
+    ])?
+    inst.accumulate_bg_ab = mk_vfx_bg(mut dev, inst.accumulate_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.lengths), bg_buf(2u32, inst.scratch),
+    ])?
+    inst.accumulate_bg_ba = mk_vfx_bg(mut dev, inst.accumulate_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.scratch), bg_buf(2u32, inst.lengths),
+    ])?
+    inst.mesh_bg = mk_vfx_bg(mut dev, inst.mesh_bgl, [
+        bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.ordered), bg_buf(2u32, inst.particles),
+        bg_buf(3u32, inst.pose), bg_buf(4u32, inst.projected), bg_buf(5u32, inst.forms),
+    ])?
+    inst.rebuild_scene_bind_groups(mut dev)?
 }
 
 pub fn VfxRenderInst.ensure_capacities(
@@ -603,6 +807,7 @@ pub fn VfxRenderInst.ensure_capacities(
     }
     let _ = dev.retire_resource(inst.trails.lease)
     inst.trails = mk_vfx_buf(mut dev, "vfx_trails", ic * words * 4u64, false)?
+    inst.rebuild_all_bind_groups(mut dev)?
 }
 
 priv fn VfxRenderInst.upload_bank(mut inst: VfxRenderInst, mut dev: pe_gpu_abi.GpuDevice, bank: GraphicsBank) fails { pe_plugin.PluginError } {
@@ -618,6 +823,11 @@ priv fn VfxRenderInst.upload_bank(mut inst: VfxRenderInst, mut dev: pe_gpu_abi.G
         if forms.len() > inst.forms.size {
             let _ = dev.retire_resource(inst.forms.lease)
             inst.forms = mk_vfx_buf(mut dev, "vfx_forms", forms.len(), true)?
+            let _ = dev.retire_resource(inst.mesh_bg.lease)
+            inst.mesh_bg = mk_vfx_bg(mut dev, inst.mesh_bgl, [
+                bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.ordered), bg_buf(2u32, inst.particles),
+                bg_buf(3u32, inst.pose), bg_buf(4u32, inst.projected), bg_buf(5u32, inst.forms),
+            ])?
         }
         dev.queue_write_buffer(inst.forms, 0u32, forms.view_of()) catch {
             e => fail pe_plugin.PluginError.GpuFailed { inner: e }
@@ -643,6 +853,17 @@ priv fn VfxRenderInst.upload_bank(mut inst: VfxRenderInst, mut dev: pe_gpu_abi.G
         if atlas.len() > inst.atlas.size {
             let _ = dev.retire_resource(inst.atlas.lease)
             inst.atlas = mk_vfx_buf(mut dev, "vfx_atlas", atlas.len(), true)?
+            let _ = dev.retire_resource(inst.publish_bg.lease)
+            let _ = dev.retire_resource(inst.display_bg.lease)
+            inst.publish_bg = mk_vfx_bg(mut dev, inst.publish_bgl, [
+                bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.source), bg_buf(2u32, inst.particles), bg_buf(3u32, inst.atlas),
+            ])?
+            inst.display_bg = mk_vfx_bg(mut dev, inst.display_bgl, [
+                bg_buf(0u32, inst.uniform_alpha), bg_buf(1u32, inst.source), bg_buf(2u32, inst.particles),
+                bg_buf(3u32, inst.atlas), bg_buf(4u32, inst.looks), bg_buf(5u32, inst.controls),
+                bg_buf(6u32, inst.extra), bg_buf(7u32, inst.endpoints), bg_buf(8u32, inst.fields),
+            ])?
+            inst.rebuild_scene_bind_groups(mut dev)?
         }
         dev.queue_write_buffer(inst.atlas, 0u32, atlas.view_of()) catch {
             e => fail pe_plugin.PluginError.GpuFailed { inner: e }
@@ -653,11 +874,14 @@ priv fn VfxRenderInst.upload_bank(mut inst: VfxRenderInst, mut dev: pe_gpu_abi.G
 pub fn VfxRenderInst.report_json(inst: VfxRenderInst) -> std.json.Value {
     let o = JObj.new()
     o.put("plugin", jstr("vfx")); o.put("extent", ju32x2(inst.extent))
-    o.put("liveParticles", ju32(inst.live_count)); o.put("activeVeils", ju32(inst.veil_count))
+    o.put("liveParticles", ju32(inst.live_count)); o.put("liveRows", ju32(inst.live_count))
+    o.put("activeVeils", ju32(inst.veil_count))
     o.put("presentationActive", jbool(inst.has_presentation))
     o.put("surfaceFiltersActive", jbool(inst.has_surfaces))
+    o.put("hasSurfaces", jbool(inst.has_surfaces))
     o.put("ownMesh", jbool(inst.own_mesh)); o.put("ownFlipbook", jbool(inst.own_atlas))
     o.put("computePipelines", ju32(8u32)); o.put("renderPipelines", ju32(8u32))
+    o.put("bindGroups", ju32(16u32)); o.put("shaders", ju32(14u32)); o.put("realWgsl", jbool(true))
     o.put("slots", ju32(inst.slot_capacity)); o.put("instances", ju32(inst.instance_capacity))
     o.put("emitters", ju64(PLAN_EMITTERS)); o.put("passesEncoded", ju64(inst.passes_encoded))
     o.build()
@@ -687,8 +911,13 @@ impl pe_plugin.RenderPlugin<VfxState, VfxRenderInst> for VfxRenderPlugin {
         let w = if device.width > 1u32 { device.width } else { 1u32 }
         let h = if device.height > 1u32 { device.height } else { 1u32 }
 
-        let uniform_alpha = mk_vfx_uniform(mut device, "vfx_uniform_alpha")?
-        let uniform_glow = mk_vfx_uniform(mut device, "vfx_uniform_glow")?
+        let uniform_alpha = mk_vfx_uniform(mut device, "vfx_uniform_alpha", 224u64)?
+        let uniform_glow = mk_vfx_uniform(mut device, "vfx_uniform_glow", 224u64)?
+
+        // Core @group(0) fallback buffers (for standalone / player-web invocation; host Painter may override)
+        let frame_buf = mk_vfx_uniform(mut device, "vfx_core_frame", 65536u64)?
+        let frame_lights = mk_vfx_buf(mut device, "vfx_core_lights", 64u64, true)?
+        let frame_clusters = mk_vfx_buf(mut device, "vfx_core_clusters", 64u64, true)?
 
         let source = mk_vfx_buf(mut device, "vfx_source", 64u64 * slots64, true)?
         let extra = mk_vfx_buf(mut device, "vfx_extra", 16u64 * slots64, true)?
@@ -719,27 +948,209 @@ impl pe_plugin.RenderPlugin<VfxState, VfxRenderInst> for VfxRenderPlugin {
 
         let (scene_copy, scene_copy_view) = mk_vfx_scene_tex(mut device, w, h, gpu.TEX_SAMPLED | gpu.TEX_COPY_DST)?
         let (scene_src, _) = mk_vfx_scene_tex(mut device, w, h, gpu.TEX_COPY_SRC | gpu.TEX_RENDER_ATTACHMENT)?
-        let (receiver_ids, receiver_ids_view) = mk_vfx_scene_tex(mut device, 1u32, 1u32, gpu.TEX_SAMPLED | gpu.TEX_COPY_DST)?
+        let (receiver_ids, receiver_ids_view) = mk_vfx_receiver_ids(mut device)?
 
-        let generate_pipe = mk_vfx_cs(mut device, "vfx_generate", WGSL_VFX_GENERATE)?
-        let publish_pipe = mk_vfx_cs(mut device, "vfx_publish", WGSL_VFX_PUBLISH)?
-        let display_pipe = mk_vfx_cs(mut device, "vfx_display", WGSL_VFX_DISPLAY)?
-        let reset_pipe = mk_vfx_cs(mut device, "vfx_reset", WGSL_VFX_RESET)?
-        let classify_pipe = mk_vfx_cs(mut device, "vfx_classify", WGSL_VFX_CLASSIFY)?
-        let rank_pipe = mk_vfx_cs(mut device, "vfx_rank", WGSL_VFX_RANK)?
-        let link_pipe = mk_vfx_cs(mut device, "vfx_link", WGSL_VFX_LINK)?
-        let accumulate_pipe = mk_vfx_cs(mut device, "vfx_accumulate", WGSL_VFX_ACCUMULATE)?
+        let cs = pe_gpu_abi.STAGE_COMPUTE
+        let vf = pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT
+        let v_only = pe_gpu_abi.STAGE_VERTEX
+        let f_only = pe_gpu_abi.STAGE_FRAGMENT
+        let uni = pe_gpu_abi.BIND_UNIFORM
+        let ro = pe_gpu_abi.BIND_READ_STORAGE
+        let rw = pe_gpu_abi.BIND_STORAGE
+        let tf32 = pe_gpu_abi.SAMPLE_UNFILTERABLE
+        let tu32 = pe_gpu_abi.SAMPLE_UINT
+        let d2 = pe_gpu_abi.VIEW_2D
 
-        let light_pipe = mk_vfx_rp(mut device, "vfx_light", true, false, .Always)?
-        let mesh_pipe = mk_vfx_rp(mut device, "vfx_mesh", false, true, .GreaterEqual)?
-        let veil_pipe = mk_vfx_rp(mut device, "vfx_veil", true, false, .GreaterEqual)?
-        let sprite_pipe = mk_vfx_rp(mut device, "vfx_sprite", true, false, .GreaterEqual)?
-        let glow_pipe = mk_vfx_rp(mut device, "vfx_glow", true, false, .GreaterEqual)?
-        let receiver_pipe = mk_vfx_rp(mut device, "vfx_receiver", true, false, .GreaterEqual)?
-        let trail_pipe = mk_vfx_rp(mut device, "vfx_trail", true, false, .GreaterEqual)?
-        let radiant_pipe = mk_vfx_rp(mut device, "vfx_radiant", true, false, .GreaterEqual)?
+        // @group(0) core frame + clustered lamps layout
+        let frame_bgl = mk_vfx_layout(mut device, [
+            pe_gpu_abi.Slot.buffer(0u32, vf, uni),
+            pe_gpu_abi.Slot.buffer(28u32, f_only, ro),
+            pe_gpu_abi.Slot.buffer(29u32, f_only, ro),
+        ])?
+        let frame_bg = mk_vfx_bg(mut device, frame_bgl, [
+            bg_buf(0u32, frame_buf), bg_buf(28u32, frame_lights), bg_buf(29u32, frame_clusters),
+        ])?
 
-        let (compute_bg, draw_alpha_bg, draw_glow_bg) = mk_vfx_bind_groups(mut device, uniform_alpha, uniform_glow, publish_pipe, sprite_pipe)?
+        // 8 Compute BindGroupLayouts (1:1 parity with `plugins/vfx/src/render.rs`)
+        let generate_bgl = mk_vfx_layout(mut device, [
+            pe_gpu_abi.Slot.buffer(0u32, cs, uni), pe_gpu_abi.Slot.buffer(1u32, cs, ro),
+            pe_gpu_abi.Slot.buffer(2u32, cs, ro), pe_gpu_abi.Slot.buffer(3u32, cs, rw),
+        ])?
+        let publish_bgl = mk_vfx_layout(mut device, [
+            pe_gpu_abi.Slot.buffer(0u32, cs, uni), pe_gpu_abi.Slot.buffer(1u32, cs, ro),
+            pe_gpu_abi.Slot.buffer(2u32, cs, rw), pe_gpu_abi.Slot.buffer(3u32, cs, ro),
+        ])?
+        let display_bgl = mk_vfx_layout(mut device, [
+            pe_gpu_abi.Slot.buffer(0u32, cs, uni), pe_gpu_abi.Slot.buffer(1u32, cs, ro),
+            pe_gpu_abi.Slot.buffer(2u32, cs, rw), pe_gpu_abi.Slot.buffer(3u32, cs, ro),
+            pe_gpu_abi.Slot.buffer(4u32, cs, ro), pe_gpu_abi.Slot.buffer(5u32, cs, ro),
+            pe_gpu_abi.Slot.buffer(6u32, cs, ro), pe_gpu_abi.Slot.buffer(7u32, cs, rw),
+            pe_gpu_abi.Slot.buffer(8u32, cs, ro),
+        ])?
+        let reset_bgl = mk_vfx_layout(mut device, [
+            pe_gpu_abi.Slot.buffer(0u32, cs, uni), pe_gpu_abi.Slot.buffer(1u32, cs, rw),
+            pe_gpu_abi.Slot.buffer(2u32, cs, rw), pe_gpu_abi.Slot.buffer(3u32, cs, rw),
+            pe_gpu_abi.Slot.buffer(4u32, cs, rw), pe_gpu_abi.Slot.buffer(5u32, cs, rw),
+        ])?
+        let classify_bgl = mk_vfx_layout(mut device, [
+            pe_gpu_abi.Slot.buffer(0u32, cs, uni), pe_gpu_abi.Slot.buffer(1u32, cs, ro),
+            pe_gpu_abi.Slot.buffer(2u32, cs, ro), pe_gpu_abi.Slot.buffer(3u32, cs, rw),
+            pe_gpu_abi.Slot.buffer(4u32, cs, rw), pe_gpu_abi.Slot.buffer(5u32, cs, rw),
+            pe_gpu_abi.Slot.buffer(6u32, cs, rw), pe_gpu_abi.Slot.buffer(7u32, cs, rw),
+            pe_gpu_abi.Slot.texture(8u32, cs, tf32, d2), pe_gpu_abi.Slot.buffer(9u32, cs, rw),
+        ])?
+        let rank_bgl = mk_vfx_layout(mut device, [
+            pe_gpu_abi.Slot.buffer(0u32, cs, uni), pe_gpu_abi.Slot.buffer(1u32, cs, rw),
+            pe_gpu_abi.Slot.buffer(2u32, cs, rw), pe_gpu_abi.Slot.buffer(3u32, cs, rw),
+            pe_gpu_abi.Slot.buffer(4u32, cs, rw),
+        ])?
+        let link_bgl = mk_vfx_layout(mut device, [
+            pe_gpu_abi.Slot.buffer(0u32, cs, uni), pe_gpu_abi.Slot.buffer(1u32, cs, ro),
+            pe_gpu_abi.Slot.buffer(2u32, cs, ro), pe_gpu_abi.Slot.buffer(3u32, cs, rw),
+            pe_gpu_abi.Slot.buffer(4u32, cs, rw), pe_gpu_abi.Slot.buffer(5u32, cs, rw),
+            pe_gpu_abi.Slot.buffer(6u32, cs, rw),
+        ])?
+        let accumulate_bgl = mk_vfx_layout(mut device, [
+            pe_gpu_abi.Slot.buffer(0u32, cs, uni), pe_gpu_abi.Slot.buffer(1u32, cs, ro),
+            pe_gpu_abi.Slot.buffer(2u32, cs, rw),
+        ])?
+
+        // 6 Draw @group(1) BindGroupLayouts (1:1 parity with `plugins/vfx/src/render.rs`)
+        let light_bgl = mk_vfx_layout(mut device, [
+            pe_gpu_abi.Slot.buffer(0u32, vf, uni), pe_gpu_abi.Slot.buffer(1u32, v_only, ro),
+            pe_gpu_abi.Slot.buffer(2u32, v_only, ro), pe_gpu_abi.Slot.buffer(3u32, v_only, ro),
+            pe_gpu_abi.Slot.buffer(4u32, v_only, ro), pe_gpu_abi.Slot.texture(5u32, f_only, tf32, d2),
+        ])?
+        let mesh_bgl = mk_vfx_layout(mut device, [
+            pe_gpu_abi.Slot.buffer(0u32, vf, uni), pe_gpu_abi.Slot.buffer(1u32, v_only, ro),
+            pe_gpu_abi.Slot.buffer(2u32, v_only, ro), pe_gpu_abi.Slot.buffer(3u32, v_only, ro),
+            pe_gpu_abi.Slot.buffer(4u32, v_only, ro), pe_gpu_abi.Slot.buffer(5u32, v_only, ro),
+        ])?
+        let veil_bgl = mk_vfx_layout(mut device, [
+            pe_gpu_abi.Slot.buffer(0u32, vf, uni), pe_gpu_abi.Slot.buffer(1u32, v_only, ro),
+            pe_gpu_abi.Slot.texture(2u32, f_only, tf32, d2),
+        ])?
+        let sheets_bgl = mk_vfx_layout(mut device, [
+            pe_gpu_abi.Slot.buffer(0u32, vf, uni), pe_gpu_abi.Slot.buffer(1u32, v_only, ro),
+            pe_gpu_abi.Slot.buffer(2u32, v_only, ro), pe_gpu_abi.Slot.buffer(3u32, v_only, ro),
+            pe_gpu_abi.Slot.buffer(4u32, v_only, ro), pe_gpu_abi.Slot.texture(5u32, f_only, tf32, d2),
+            pe_gpu_abi.Slot.buffer(6u32, f_only, ro), pe_gpu_abi.Slot.buffer(7u32, v_only, ro),
+        ])?
+        let receiver_bgl = mk_vfx_layout(mut device, [
+            pe_gpu_abi.Slot.buffer(0u32, vf, uni), pe_gpu_abi.Slot.buffer(1u32, v_only, ro),
+            pe_gpu_abi.Slot.buffer(2u32, v_only, ro), pe_gpu_abi.Slot.buffer(3u32, v_only, ro),
+            pe_gpu_abi.Slot.buffer(4u32, v_only, ro), pe_gpu_abi.Slot.texture(5u32, f_only, tf32, d2),
+            pe_gpu_abi.Slot.buffer(6u32, f_only, ro), pe_gpu_abi.Slot.buffer(7u32, v_only, ro),
+            pe_gpu_abi.Slot.buffer(8u32, vf, ro), pe_gpu_abi.Slot.texture(9u32, f_only, tu32, d2),
+        ])?
+        let trail_bgl = mk_vfx_layout(mut device, [
+            pe_gpu_abi.Slot.buffer(0u32, vf, uni), pe_gpu_abi.Slot.buffer(1u32, v_only, ro),
+            pe_gpu_abi.Slot.buffer(2u32, v_only, ro), pe_gpu_abi.Slot.buffer(3u32, v_only, ro),
+            pe_gpu_abi.Slot.buffer(4u32, v_only, ro), pe_gpu_abi.Slot.buffer(5u32, v_only, ro),
+            pe_gpu_abi.Slot.texture(6u32, f_only, tf32, d2),
+        ])?
+
+        // 8 Compute pipelines compiled from REAL `.wgsl` sources (`shaders_text.blood`)
+        let (_, _, generate_pipe) = mk_vfx_cs(mut device, "vfx_generate", generate_bgl, vfx_compute_wgsl(WGSL_GENERATE))?
+        let (_, _, publish_pipe) = mk_vfx_cs(mut device, "vfx_publish", publish_bgl, vfx_compute_wgsl(WGSL_PUBLISH))?
+        let (_, _, display_pipe) = mk_vfx_cs(mut device, "vfx_display", display_bgl, vfx_compute_wgsl(WGSL_DISPLAY))?
+        let (_, _, reset_pipe) = mk_vfx_cs(mut device, "vfx_reset", reset_bgl, vfx_compute_wgsl(WGSL_RESET))?
+        let (_, _, classify_pipe) = mk_vfx_cs(mut device, "vfx_classify", classify_bgl, vfx_compute_wgsl(WGSL_CLASSIFY))?
+        let (_, _, rank_pipe) = mk_vfx_cs(mut device, "vfx_rank", rank_bgl, vfx_compute_wgsl(WGSL_RANK))?
+        let (_, _, link_pipe) = mk_vfx_cs(mut device, "vfx_link", link_bgl, vfx_compute_wgsl(WGSL_LINK))?
+        let (_, _, accumulate_pipe) = mk_vfx_cs(mut device, "vfx_accumulate", accumulate_bgl, vfx_compute_wgsl(WGSL_ACCUMULATE))?
+
+        // 8 Render pipelines compiled from REAL core-linked `.wgsl` sources (`shaders_text.blood`)
+        let light_wgsl = vfx_draw_wgsl(WGSL_LIGHT)
+        let mesh_wgsl = vfx_draw_wgsl(WGSL_MESH)
+        let veil_wgsl = vfx_draw_wgsl(WGSL_VEIL)
+        let sheets_wgsl = vfx_draw_wgsl(WGSL_SHEETS)
+        let receiver_wgsl = vfx_draw_wgsl(WGSL_RECEIVER)
+        let trail_wgsl = vfx_draw_wgsl(WGSL_TRAIL)
+
+        let (_, _, light_pipe) = mk_vfx_rp(mut device, "vfx_light", frame_bgl, light_bgl, light_wgsl, BLEND_KIND_ADD, false, pe_gpu_abi.CMP_ALWAYS)?
+        let (_, _, mesh_pipe) = mk_vfx_rp(mut device, "vfx_mesh", frame_bgl, mesh_bgl, mesh_wgsl, BLEND_KIND_REPLACE, true, pe_gpu_abi.CMP_GREATER_EQUAL)?
+        let (_, _, veil_pipe) = mk_vfx_rp(mut device, "vfx_veil", frame_bgl, veil_bgl, veil_wgsl, BLEND_KIND_ALPHA, false, pe_gpu_abi.CMP_GREATER_EQUAL)?
+        let (_, _, sprite_pipe) = mk_vfx_rp(mut device, "vfx_sprite", frame_bgl, sheets_bgl, sheets_wgsl.clone(), BLEND_KIND_ALPHA, false, pe_gpu_abi.CMP_GREATER_EQUAL)?
+        let (_, _, glow_pipe) = mk_vfx_rp(mut device, "vfx_glow", frame_bgl, sheets_bgl, sheets_wgsl, BLEND_KIND_ADD, false, pe_gpu_abi.CMP_GREATER_EQUAL)?
+        let (_, _, receiver_pipe) = mk_vfx_rp(mut device, "vfx_receiver", frame_bgl, receiver_bgl, receiver_wgsl, BLEND_KIND_ALPHA, false, pe_gpu_abi.CMP_GREATER_EQUAL)?
+        let (_, _, trail_pipe) = mk_vfx_rp(mut device, "vfx_trail", frame_bgl, trail_bgl, trail_wgsl.clone(), BLEND_KIND_ALPHA, false, pe_gpu_abi.CMP_GREATER_EQUAL)?
+        let (_, _, radiant_pipe) = mk_vfx_rp(mut device, "vfx_radiant", frame_bgl, trail_bgl, trail_wgsl, BLEND_KIND_ADD, false, pe_gpu_abi.CMP_GREATER_EQUAL)?
+
+        // 16 Real BindGroups binding every storage buffer and texture view at its WGSL @binding(N)
+        let generate_bg = mk_vfx_bg(mut device, generate_bgl, [
+            bg_buf(0u32, uniform_alpha), bg_buf(1u32, looks), bg_buf(2u32, controls), bg_buf(3u32, fields),
+        ])?
+        let publish_bg = mk_vfx_bg(mut device, publish_bgl, [
+            bg_buf(0u32, uniform_alpha), bg_buf(1u32, source), bg_buf(2u32, particles), bg_buf(3u32, atlas),
+        ])?
+        let display_bg = mk_vfx_bg(mut device, display_bgl, [
+            bg_buf(0u32, uniform_alpha), bg_buf(1u32, source), bg_buf(2u32, particles),
+            bg_buf(3u32, atlas), bg_buf(4u32, looks), bg_buf(5u32, controls),
+            bg_buf(6u32, extra), bg_buf(7u32, endpoints), bg_buf(8u32, fields),
+        ])?
+        let reset_bg = mk_vfx_bg(mut device, reset_bgl, [
+            bg_buf(0u32, uniform_alpha), bg_buf(1u32, bins), bg_buf(2u32, bits),
+            bg_buf(3u32, counters), bg_buf(4u32, ordered), bg_buf(5u32, trails),
+        ])?
+        let classify_bg = mk_vfx_bg(mut device, classify_bgl, [
+            bg_buf(0u32, uniform_alpha), bg_buf(1u32, particles), bg_buf(2u32, endpoints),
+            bg_buf(3u32, pose), bg_buf(4u32, projected), bg_buf(5u32, counters),
+            bg_buf(6u32, bins), bg_buf(7u32, bits), bg_tex(8u32, scene_copy_view.id),
+            bg_buf(9u32, trails),
+        ])?
+        let rank_bg = mk_vfx_bg(mut device, rank_bgl, [
+            bg_buf(0u32, uniform_alpha), bg_buf(1u32, bins), bg_buf(2u32, bits),
+            bg_buf(3u32, ordered), bg_buf(4u32, counters),
+        ])?
+        let link_bg = mk_vfx_bg(mut device, link_bgl, [
+            bg_buf(0u32, uniform_alpha), bg_buf(1u32, particles), bg_buf(2u32, pose),
+            bg_buf(3u32, trails), bg_buf(4u32, counters), bg_buf(5u32, links),
+            bg_buf(6u32, lengths),
+        ])?
+        let accumulate_bg_ab = mk_vfx_bg(mut device, accumulate_bgl, [
+            bg_buf(0u32, uniform_alpha), bg_buf(1u32, lengths), bg_buf(2u32, scratch),
+        ])?
+        let accumulate_bg_ba = mk_vfx_bg(mut device, accumulate_bgl, [
+            bg_buf(0u32, uniform_alpha), bg_buf(1u32, scratch), bg_buf(2u32, lengths),
+        ])?
+        let light_bg = mk_vfx_bg(mut device, light_bgl, [
+            bg_buf(0u32, uniform_alpha), bg_buf(1u32, ordered), bg_buf(2u32, particles),
+            bg_buf(3u32, pose), bg_buf(4u32, projected), bg_tex(5u32, scene_copy_view.id),
+        ])?
+        let mesh_bg = mk_vfx_bg(mut device, mesh_bgl, [
+            bg_buf(0u32, uniform_alpha), bg_buf(1u32, ordered), bg_buf(2u32, particles),
+            bg_buf(3u32, pose), bg_buf(4u32, projected), bg_buf(5u32, forms),
+        ])?
+        let veil_bg = mk_vfx_bg(mut device, veil_bgl, [
+            bg_buf(0u32, uniform_alpha), bg_buf(1u32, veils), bg_tex(2u32, scene_copy_view.id),
+        ])?
+        let sheets_alpha_bg = mk_vfx_bg(mut device, sheets_bgl, [
+            bg_buf(0u32, uniform_alpha), bg_buf(1u32, ordered), bg_buf(2u32, particles),
+            bg_buf(3u32, pose), bg_buf(4u32, projected), bg_tex(5u32, scene_copy_view.id),
+            bg_buf(6u32, atlas), bg_buf(7u32, veils),
+        ])?
+        let sheets_glow_bg = mk_vfx_bg(mut device, sheets_bgl, [
+            bg_buf(0u32, uniform_glow), bg_buf(1u32, ordered), bg_buf(2u32, particles),
+            bg_buf(3u32, pose), bg_buf(4u32, projected), bg_tex(5u32, scene_copy_view.id),
+            bg_buf(6u32, atlas), bg_buf(7u32, veils),
+        ])?
+        let receiver_bg = mk_vfx_bg(mut device, receiver_bgl, [
+            bg_buf(0u32, uniform_alpha), bg_buf(1u32, ordered), bg_buf(2u32, particles),
+            bg_buf(3u32, pose), bg_buf(4u32, projected), bg_tex(5u32, scene_copy_view.id),
+            bg_buf(6u32, atlas), bg_buf(7u32, veils), bg_buf(8u32, surfaces),
+            bg_tex(9u32, receiver_ids_view.id),
+        ])?
+        let trail_alpha_bg = mk_vfx_bg(mut device, trail_bgl, [
+            bg_buf(0u32, uniform_alpha), bg_buf(1u32, particles), bg_buf(2u32, pose),
+            bg_buf(3u32, links), bg_buf(4u32, lengths), bg_buf(5u32, ordered),
+            bg_tex(6u32, scene_copy_view.id),
+        ])?
+        let trail_glow_bg = mk_vfx_bg(mut device, trail_bgl, [
+            bg_buf(0u32, uniform_glow), bg_buf(1u32, particles), bg_buf(2u32, pose),
+            bg_buf(3u32, links), bg_buf(4u32, lengths), bg_buf(5u32, ordered),
+            bg_tex(6u32, scene_copy_view.id),
+        ])?
 
         VfxRenderInst {
             extent: [w, h]
@@ -756,12 +1167,19 @@ impl pe_plugin.RenderPlugin<VfxState, VfxRenderInst> for VfxRenderPlugin {
             own_atlas: false
             passes_encoded: 0u64
             uniform_alpha, uniform_glow
+            frame_buf, frame_lights, frame_clusters, frame_bgl, frame_bg
+            external_frame_bg: .None
             source, extra, veils, pose, particles, projected, counters, bins, bits, ordered,
             trails, links, lengths, scratch, forms, atlas, looks, fields, controls, endpoints, surfaces
             scene_copy, scene_copy_view, scene_src, receiver_ids, receiver_ids_view
-            generate_pipe, publish_pipe, display_pipe, reset_pipe, classify_pipe, rank_pipe, link_pipe, accumulate_pipe
-            light_pipe, mesh_pipe, veil_pipe, sprite_pipe, glow_pipe, receiver_pipe, trail_pipe, radiant_pipe
-            compute_bg, draw_alpha_bg, draw_glow_bg
+            generate_bgl, publish_bgl, display_bgl, reset_bgl, classify_bgl, rank_bgl, link_bgl, accumulate_bgl
+            light_bgl, mesh_bgl, veil_bgl, sheets_bgl, receiver_bgl, trail_bgl
+            generate_pipe, generate_bg, publish_pipe, publish_bg, display_pipe, display_bg
+            reset_pipe, reset_bg, classify_pipe, classify_bg, rank_pipe, rank_bg
+            link_pipe, link_bg, accumulate_pipe, accumulate_bg_ab, accumulate_bg_ba
+            light_pipe, light_bg, mesh_pipe, mesh_bg, veil_pipe, veil_bg
+            sprite_pipe, glow_pipe, sheets_alpha_bg, sheets_glow_bg
+            receiver_pipe, receiver_bg, trail_pipe, radiant_pipe, trail_alpha_bg, trail_glow_bg
         }
     }
 
@@ -854,6 +1272,31 @@ impl pe_plugin.RenderPlugin<VfxState, VfxRenderInst> for VfxRenderPlugin {
             }
         }
 
+        // Keep fallback @group(0) core Frame header synchronized (clip, previous, inv_clip, eye, sun, weather, screen)
+        if inst.external_frame_bg is .None {
+            let fh = Vec.with_capacity<u8>(432u64)
+            let push_m4 = |mut dst: Vec<u8>, m: pe_math.Mat4| {
+                for a in [m.x_axis.to_array(), m.y_axis.to_array(), m.z_axis.to_array(), m.w_axis.to_array()] {
+                    for c in 0u64..4u64 { push_f32_raw_le(mut dst, a[c]) }
+                }
+            }
+            push_m4(mut fh, frame.clip)
+            push_m4(mut fh, frame.previous_clip)
+            push_m4(mut fh, frame.inverse_clip)
+            push_m4(mut fh, pe_math.Mat4.identity())
+            push_m4(mut fh, pe_math.Mat4.identity())
+            for v in [frame.eye.x, frame.eye.y, frame.eye.z, 1.0f32] { push_f32_raw_le(mut fh, v) }
+            for v in [0.0f32, 0.0f32, -1.0f32, 0.0f32] { push_f32_raw_le(mut fh, v) }
+            for v in [frame.sun_dir.x, frame.sun_dir.y, frame.sun_dir.z, frame.sun_strength] { push_f32_raw_le(mut fh, v) }
+            for v in [frame.weather.x, frame.weather.y, frame.weather.z, frame.weather.w] { push_f32_raw_le(mut fh, v) }
+            for v in [1.0f32, 1.0f32, 1.0f32, 1.0f32] { push_f32_raw_le(mut fh, v) }
+            for v in [sw, sh, 1.0f32 / sw, 1.0f32 / sh] { push_f32_raw_le(mut fh, v) }
+            for v in [0.1f32, 1000.0f32, 1.0f32, 0.0f32] { push_f32_raw_le(mut fh, v) }
+            device.queue_write_buffer(inst.frame_buf, 0u32, fh.view_of()) catch {
+                e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+            }
+        }
+
         let u_alpha = VfxUniformGpu {
             clock: std.simd.f32x4.from_array([frame.time_seconds, frame.dt, frame.tick.to_f32(), frame.alpha])
             ids: std.simd.u32x4.from_array([frame.tick, inst.instance_capacity, frame.gpu_frame, profile_flag])
@@ -899,15 +1342,15 @@ impl pe_plugin.RenderPlugin<VfxState, VfxRenderInst> for VfxRenderPlugin {
             enc.begin_compute_pass("vfx_precompute")
             if inst.has_presentation {
                 enc.set_compute_pipeline(inst.generate_pipe)
-                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.compute_bg, empty_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.generate_bg, empty_dyn)
                 enc.dispatch_workgroups(4u32 * inst.instance_capacity, 1u32, 1u32)
 
                 enc.set_compute_pipeline(inst.display_pipe)
-                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.compute_bg, empty_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.display_bg, empty_dyn)
                 enc.dispatch_workgroups(chunks, 1u32, 1u32)
             } else {
                 enc.set_compute_pipeline(inst.publish_pipe)
-                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.compute_bg, empty_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.publish_bg, empty_dyn)
                 enc.dispatch_workgroups(chunks, 1u32, 1u32)
             }
             enc.end_compute_pass()
@@ -925,7 +1368,7 @@ impl pe_plugin.RenderPlugin<VfxState, VfxRenderInst> for VfxRenderPlugin {
                 if ch > 1u32 { ch } else { 1u32 },
             )
 
-            // 2. Depth binning, light ranking, ribbon topology & even-count prefix-sum passes
+            // 2. Depth binning, light ranking, ribbon topology & even-count ping-pong prefix-sum passes
             enc.begin_compute_pass("vfx_classify_and_link")
             let words = (inst.slot_capacity + 31u32) / 32u32
             let members_len = (VFX_BIN_COUNT.to_u32() * 2u32) * words
@@ -937,30 +1380,32 @@ impl pe_plugin.RenderPlugin<VfxState, VfxRenderInst> for VfxRenderPlugin {
             let reset_groups = (reset_elems + 63u32) / 64u32
 
             enc.set_compute_pipeline(inst.reset_pipe)
-            enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.compute_bg, empty_dyn)
+            enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.reset_bg, empty_dyn)
             enc.dispatch_workgroups(reset_groups, 1u32, 1u32)
 
             enc.set_compute_pipeline(inst.classify_pipe)
-            enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.compute_bg, empty_dyn)
+            enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.classify_bg, empty_dyn)
             enc.dispatch_workgroups(chunks, 1u32, 1u32)
 
             enc.set_compute_pipeline(inst.rank_pipe)
-            enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.compute_bg, empty_dyn)
+            enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.rank_bg, empty_dyn)
             enc.dispatch_workgroups((VFX_BIN_COUNT * 2u64).to_u32(), 1u32, 1u32)
 
             enc.set_compute_pipeline(inst.link_pipe)
-            enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.compute_bg, empty_dyn)
+            enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.link_bg, empty_dyn)
             enc.dispatch_workgroups(chunks, 1u32, 1u32)
 
             enc.set_compute_pipeline(inst.accumulate_pipe)
             let acc_passes = accumulate_passes(inst.slot_capacity)
-            for _step in 0u32..acc_passes {
-                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.compute_bg, empty_dyn)
+            for step in 0u32..acc_passes {
+                let bg = if (step & 1u32) == 0u32 { inst.accumulate_bg_ab } else { inst.accumulate_bg_ba }
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, bg, empty_dyn)
                 enc.dispatch_workgroups(chunks, 1u32, 1u32)
             }
             enc.end_compute_pass()
 
             // 3. Translucent draw pass (light, mesh, veil, 3-layer sprite/receiver, glow, trail, radiant)
+            let g0 = match inst.external_frame_bg { .Some(ext) => ext, .None => inst.frame_bg }
             enc.begin_render_pass("vfx_translucent", pe_gpu_abi.RenderPassDesc {
                 color_view: ctx.color_view_id
                 color_load: .Load
@@ -974,19 +1419,22 @@ impl pe_plugin.RenderPlugin<VfxState, VfxRenderInst> for VfxRenderPlugin {
             if slots > 0u32 {
                 // 3a. Screen-space particle lights
                 enc.set_render_pipeline(inst.light_pipe)
-                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, inst.draw_alpha_bg, empty_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, g0, empty_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.light_bg, empty_dyn)
                 enc.draw(6u32, if slots < 16u32 { slots } else { 16u32 }, 0u32, 0u32)
 
                 // 3b. Instanced two-LOD particle geometry
                 enc.set_render_pipeline(inst.mesh_pipe)
-                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, inst.draw_alpha_bg, empty_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, g0, empty_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.mesh_bg, empty_dyn)
                 enc.draw(inst.mesh_vertices, slots, 0u32, 0u32)
             }
 
             // 3c. Analytic water veil sheets
             if inst.veil_count > 0u32 {
                 enc.set_render_pipeline(inst.veil_pipe)
-                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, inst.draw_alpha_bg, empty_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, g0, empty_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.veil_bg, empty_dyn)
                 enc.draw(12u32 * 16u32 * 6u32, inst.veil_count, 0u32, 0u32)
             }
 
@@ -994,10 +1442,13 @@ impl pe_plugin.RenderPlugin<VfxState, VfxRenderInst> for VfxRenderPlugin {
                 // 3d. Alpha sprites, decals, and distortion (3 layers * slot_capacity)
                 if inst.has_surfaces {
                     enc.set_render_pipeline(inst.receiver_pipe)
+                    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, g0, empty_dyn)
+                    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.receiver_bg, empty_dyn)
                 } else {
                     enc.set_render_pipeline(inst.sprite_pipe)
+                    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, g0, empty_dyn)
+                    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.sheets_alpha_bg, empty_dyn)
                 }
-                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, inst.draw_alpha_bg, empty_dyn)
                 for layer in 0u32..3u32 {
                     let first = layer * inst.slot_capacity
                     enc.draw(6u32, slots, 0u32, first)
@@ -1005,16 +1456,19 @@ impl pe_plugin.RenderPlugin<VfxState, VfxRenderInst> for VfxRenderPlugin {
 
                 // 3e. Additive glow sprites
                 enc.set_render_pipeline(inst.glow_pipe)
-                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, inst.draw_glow_bg, empty_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, g0, empty_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.sheets_glow_bg, empty_dyn)
                 enc.draw(6u32, slots, 0u32, 0u32)
 
                 // 3f. Alpha & additive Hermite ribbon trails
                 enc.set_render_pipeline(inst.trail_pipe)
-                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, inst.draw_alpha_bg, empty_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, g0, empty_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.trail_alpha_bg, empty_dyn)
                 enc.draw(18u32, slots, 0u32, 0u32)
 
                 enc.set_render_pipeline(inst.radiant_pipe)
-                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, inst.draw_glow_bg, empty_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, g0, empty_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.trail_glow_bg, empty_dyn)
                 enc.draw(18u32, slots, 0u32, 0u32)
             }
 
@@ -1041,5 +1495,6 @@ impl pe_plugin.RenderPlugin<VfxState, VfxRenderInst> for VfxRenderPlugin {
         inst.scene_copy = sc
         inst.scene_copy_view = scv
         inst.scene_src = ss
+        inst.rebuild_scene_bind_groups(mut device)?
     }
 }

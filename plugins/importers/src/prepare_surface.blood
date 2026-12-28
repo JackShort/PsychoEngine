@@ -1,0 +1,96 @@
+/// Reuse a project's verified tiled surface inside a prepared model.
+/// Keep its encoded colour and response, replacing only its binding.
+namespace pe_importers
+
+struct PreparedSurface {
+    bytes: Vec<u8>
+    flags: u32
+    average: [f32; 3]
+}
+
+fn prepared_surface(
+    mut ctx: pe_plugin.AuthorCtx, mut inputs: ModelInputs, id: str,
+) -> PreparedSurface fails { pe_plugin.PluginError } {
+    inputs.include(mut ctx, id)?
+    let .Some(record) = inputs.records.get_view(id) else {
+        fail pe_plugin.refused("not_found", "unknown asset ${id}", "{}")
+    }
+    if mo_json_str(record, "format", "") != "surface" {
+        fail pe_plugin.refused("invalid_request", "expected a surface", "{}")
+    }
+    let digest = mo_json_str(record, "digest", "")
+    let .Some(source) = ctx.stored(digest, "surface")? else {
+        fail pe_plugin.refused("not_found", "missing surface ${id}", "{}")
+    }
+    if pe_codec.digest(source.view_of()) != digest {
+        fail pe_plugin.refused("invalid_data", "surface digest mismatch for ${id}", "{}")
+    }
+    let spans = art.parse_material_stream(source.view_of()) catch {
+        _ => fail pe_plugin.refused("invalid_data", "invalid material stream in ${id}", "{}")
+    }
+    let _ = art.check_detail_stack(spans.view_of()) catch {
+        _ => fail pe_plugin.refused("invalid_data", "expected ordered 64, 256, 512 and at most one extra material tile", "{}")
+    }
+    let tile = art.decode_material_tile(source.view_of(), spans[0u64]) catch {
+        _ => fail pe_plugin.refused("invalid_data", "invalid texture in ${id}", "{}")
+    }
+    let average = art.mean_color_weighted(tile.color.view_of(), true)
+    let flags = spans[0u64].flags | art.MAT_FLAG_MODEL
+    let bytes = Vec.with_capacity<u8>(source.len())
+    for span in spans {
+        let base = bytes.len()
+        for i in span.packet_start..span.packet_end { bytes.push(source[i]) }
+        for i in 0u64..4u64 {
+            bytes[base + 4u64 + i] = 0u8
+            bytes[base + 12u64 + i] = ((flags >> (8u32 * i.to_u32())) & 255u32).to_u8()
+        }
+    }
+    PreparedSurface { bytes, flags, average }
+}
+
+priv fn used_map(mut used: Vec<bool>, slot: Option<u32>) fails { pe_plugin.PluginError } {
+    if slot is .Some(n) {
+        if n.to_u64() >= used.len() { fail pe_plugin.refused("invalid_data", "unknown source material", "{}") }
+        used[n.to_u64()] = true
+    }
+}
+
+priv fn prepare_remap(slot: Option<u32>, remap: [u32]) -> Option<u32> {
+    if slot is .Some(n) { .Some(remap[n.to_u64()]) } else { .None }
+}
+
+fn apply_prepared_surface(mut mf: art.ModelFile, move layer: PreparedSurface) fails { pe_plugin.PluginError } {
+    let used = Vec.filled<bool>(mf.maps.len(), false)
+    for p in mf.model.pieces {
+        used_map(mut used, p.material.emissive_map)?
+        used_map(mut used, p.material.relief_map)?
+        used_map(mut used, p.material.layer_map)?
+        used_map(mut used, p.material.stretched_map)?
+        used_map(mut used, p.material.compressed_map)?
+    }
+    let maps = Vec.new<Vec<u8>>()
+    let remap = Vec.filled<u32>(mf.maps.len(), 0u32)
+    for i in 0u64..mf.maps.len() {
+        if used[i] {
+            remap[i] = maps.len().to_u32()
+            maps.push(std.mem.replace(mut mf.maps[i], Vec.new<u8>()))
+        }
+    }
+    let slot = maps.len().to_u32()
+    maps.push(move layer.bytes)
+    mf.maps = move maps
+    for i in 0u64..mf.model.pieces.len() {
+        let finish = mo_clone_finish(mf.model.pieces[i].material)
+        finish.texture = .Some(slot)
+        finish.roughness = 1.0f32
+        finish.metallic = 1.0f32
+        finish.average = layer.average
+        finish.cutoff = if (layer.flags & art.MAT_FLAG_ALPHA) != 0u32 { 0.5f32 } else { 0.0f32 }
+        finish.emissive_map = prepare_remap(finish.emissive_map, remap.view_of())
+        finish.relief_map = prepare_remap(finish.relief_map, remap.view_of())
+        finish.layer_map = prepare_remap(finish.layer_map, remap.view_of())
+        finish.stretched_map = prepare_remap(finish.stretched_map, remap.view_of())
+        finish.compressed_map = prepare_remap(finish.compressed_map, remap.view_of())
+        mf.model.pieces[i].material = move finish
+    }
+}

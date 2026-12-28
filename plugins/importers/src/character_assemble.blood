@@ -1,0 +1,220 @@
+/// A plan holds the real encoded asset. Preview, dry run and publication
+/// use the same transforms, palettes, content digest and input grants.
+namespace pe_importers
+
+struct ChPlan {
+    model: art.ModelFile
+    character: std.json.Value
+    metadata: std.json.Value = .Null
+    report: std.json.Value = .Null
+    bytes: Vec<u8> = []
+    inputs: ModelInputs
+    attempts: Vec<std.json.Value> = []
+    issues: Vec<std.json.Value> = []
+}
+
+fn ChPlan.details(p: ChPlan) -> std.json.Value fails { pe_plugin.PluginError } {
+    let c=p.character
+    let parts=ch_map(c,"parts")?
+    let summary=std.json.object()
+    for i in 0u64..parts.len() {
+        let part=parts.val(i)
+        let choice=ch_get(part,"choice")
+        let row=std.json.object()
+        row.push("asset",ch_get(choice,"asset"))
+        row.push("pieces",ch_get(part,"pieces"))
+        row.push("socket",ch_get(choice,"socket"))
+        row.push("ignoredClips",ch_get(part,"ignoredClips"))
+        row.push("alignment",ch_get(part,"alignment"))
+        summary.push(parts.keys_view()[i].clone(),row.finish())
+    }
+    let result=std.json.object()
+    result.push("compatible",j_bool(p.issues.is_empty()))
+    result.push("issues",j_list(p.issues.clone()))
+    result.push("choices",j_list(p.attempts.clone()))
+    result.push("body",ch_get(c,"body"))
+    result.push("bodyDigest",ch_get(c,"bodyDigest"))
+    result.push("proposedDigest",ch_get(c,"digest"))
+    result.push("measurements",ch_get(c,"measurements"))
+    result.push("skeleton",ch_get(c,"skeleton"))
+    result.push("parts",summary.finish())
+    result.finish()
+}
+
+fn ch_body_levels(
+    mut ctx: pe_plugin.AuthorCtx,mut inputs: ModelInputs,mut profile: std.json.Value,m: art.ModelFile,
+    mut maps: Vec<Vec<u8>>,hidden: [bool],mut remaining: u64,
+) -> (Vec<ChPair>,std.json.Value) fails { pe_plugin.PluginError } {
+    let lookup=ch_lookup(m)
+    let pieces=Vec.new<ChPair>()
+    let slots=Vec.new<std.json.Value>()
+    let indices=Vec.filled<Option<u64>>(hidden.len(),.None)
+    for i in 0u64..hidden.len() {
+        if hidden[i] { slots.push(.Null); continue }
+        indices[i]=.Some(pieces.len())
+        slots.push(j_u64(pieces.len()))
+        pieces.push(ch_pair(m,i,mut lookup))
+    }
+    if pieces.is_empty() { fail ch_error("cannot hide every piece of the reference body") }
+    let styles=ch_map(profile,"materials")?
+    if !styles.is_empty() {
+        let regions=ch_get(profile,"regions")
+        let pinned=std.json.object()
+        for i in 0u64..styles.len() {
+            let key=styles.keys_view()[i]
+            let visible=Vec.new<u64>()
+            let src=ch_indices(ch_get(regions,key),hidden.len(),key)?
+            for j in src { if indices[j] is .Some(k) { visible.push(k) } }
+            let style=styles.val(i).to_owned()
+            if !visible.is_empty() {
+                if style.get_view("surface") is .Some(.Str { value }) { inputs.include(mut ctx,value)? }
+                ch_paint(mut ctx,mut maps,mut pieces,visible.view_of(),mut style,mut remaining)?
+            }
+            pinned.push(key.clone(),style)
+        }
+        profile=imp_json_obj_set(profile,"materials",pinned.finish())
+    }
+    (move pieces,j_list(move slots))
+}
+
+fn ch_report(
+    m: art.ModelFile,digest: str,materials: pe_codec.SortedMap<bool>,motion: pe_codec.SortedMap<MotionClip>,
+) -> std.json.Value fails { pe_plugin.PluginError } {
+    let fine=finest_triangles(m)
+    let coarse=m.stream.indices.len()/3u64
+    let threshold=if m.model.detail is .Some(d) { d.threshold } else { 112.0f32 }
+    let plan=ImportLevels { fine,coarse,threshold,lock_borders: false,max_error: .None,between: [] }
+    let warnings=Vec.new<str>()
+    level_warnings(mut warnings,m,plan)
+    let (lo,hi)=mo_rest_bounds_under(m,mo_correction(m.model))?
+    let report=build_model_report_json(m,fine,digest,warnings.view_of())
+    report=import_clip_report(move report,m.model.rig,motion,lo,hi)
+    report=level_report(move report,m.model,plan,0u64,0.0f32,"character",m.model.rig.nodes.len(),m.model.pieces.len())
+    let obj=std.json.object()
+    obj.push("materials",ch_strings(materials.keys_view()))
+    obj.push("min",ch_vec3(lo.to_array()))
+    obj.push("max",ch_vec3(hi.to_array()))
+    obj.push("size",ch_vec3(hi.sub(lo).to_array()))
+    if report is .Object { keys,values } {
+        for i in 0u64..keys.len() {
+            let k=keys[i]
+            if k=="materials" || k=="digest" || k=="meshId" || k=="rigId" || k=="min" || k=="max" || k=="size" ||
+                k=="pieces" || k=="coarseVertices" || k=="morphTargets" || k=="morphDeltas" || k=="morphBytes" { continue }
+            obj.push(k.clone(),values[i].clone())
+        }
+    }
+    obj.finish()
+}
+
+fn ch_plan(
+    mut ctx: pe_plugin.AuthorCtx,name: str,args: std.json.Value,
+) -> ChPlan fails { pe_plugin.PluginError } {
+    let (body,profile,slots)=ch_recipe(mut ctx,name,args)?
+    let inputs=ModelInputs.new()
+    inputs.include(mut ctx,body)?
+    let .Some(asset)=inputs.records.get_cloned(body) else { fail ch_error("unknown character source") }
+    let settings=ch_get(asset,"settings")
+    let original=ch_model(mut ctx,asset,body)?
+    ch_validate_profile(profile,original.model.pieces.len())?
+    let initial=ch_rest(original)
+    let kit=ch_append_rig(mut original,profile,initial)?
+    let rest=ch_rest(original)
+    let measurements=ch_measure(original,profile,kit.roles,rest)?
+    let selected=ch_select(mut ctx,mut inputs,original,rest,profile,kit,measurements,slots.view_of())?
+    let xf=mo_correction(original.model)
+    let threshold=if original.model.detail is .Some(d) { d.threshold.to_u32().to_f32() } else { 112.0f32 }
+    let body_maps=std.mem.take(mut original.maps)
+    let (pairs,body_pieces)=ch_body_levels(mut ctx,mut inputs,mut profile,original,mut body_maps,
+        selected.hidden.view_of(),mut selected.remaining)?
+    let maps=Vec.new<Vec<u8>>()
+    ch_maps(mut maps,move body_maps,mut pairs)?
+    let rig=move original.model.rig
+    let keys=move original.stream.keys
+    let packed=move original.stream.packed
+    let names=pe_codec.SortedMap.new<bool>()
+    let source_report=ch_get(settings,"report")
+    if source_report.get_view("materials") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i] is .Str { value } { let _=names.insert(value.clone(),true) }
+        }
+    }
+    let parts=std.json.object()
+    for addition in move selected.additions {
+        let socket=mo_json_str(addition.choice,"socket","")
+        ch_install_tracks(move addition.tracks,addition.slot,socket,mut rig,mut keys,mut kit,mut addition.alignment,mut addition.pairs)?
+        ch_maps(mut maps,move addition.maps,mut addition.pairs)?
+        let ids=Vec.new<u64>()
+        for pair in move addition.pairs {
+            ids.push(pairs.len())
+            pairs.push(move pair)
+        }
+        let row=std.json.object()
+        row.push("choice",addition.choice)
+        row.push("digest",j_str(addition.digest))
+        row.push("pieces",ch_uints(ids.view_of()))
+        row.push("ignoredClips",j_u64(addition.ignored))
+        row.push("alignment",addition.alignment)
+        let _=names.insert(addition.slot.clone(),true)
+        parts.push(addition.slot.clone(),row.finish())
+    }
+    ch_expressions(pairs.view_of(),mut rig,mut keys,mut profile,mut kit,args.get_view("profile") is .None)?
+    let model=ch_finish(move pairs,move rig,move keys,move packed,move maps,xf,threshold)?
+    let recipe=std.json.object().finish()
+    let motion=build_motion_tracks(mut model,recipe,xf)?
+    mo_merge_inherited_timing(mut motion,ch_get(settings,"motion"),recipe)
+    let bytes=model.write()
+    let digest=pe_codec.digest(bytes.view_of())
+    let report=ch_report(model,digest,names,motion)?
+    let limit=world.ResolvedBudgets.default().assets.max_file_bytes
+    if ctx.project_backed {
+        if ctx.record("game.json")? is .Some(game) {
+            let budgets=ch_get(imp_json_parse(game),"budgets")
+            limit=mo_json_u64(ch_get(budgets,"assets"),"maxFileBytes",limit)
+        }
+    }
+    if bytes.len()>limit {
+        let issue=std.json.object()
+        issue.push("code",j_str("model_budget"))
+        issue.push("bytes",j_u64(bytes.len()))
+        issue.push("limit",j_u64(limit))
+        selected.issues.push(issue.finish())
+    }
+    let record=std.json.object()
+    record.push("version",j_u64(1u64))
+    record.push("digest",j_str(digest))
+    record.push("body",j_str(body))
+    record.push("bodyDigest",ch_get(asset,"digest"))
+    record.push("profile",profile)
+    record.push("skeleton",kit.json())
+    record.push("measurements",measurements)
+    record.push("parts",parts.finish())
+    record.push("bodyPieces",body_pieces)
+    let character=record.finish()
+    if encode_json_val(character).len()>4194304u64 { fail ch_error("character metadata exceeds 4 MiB") }
+    let metadata=std.json.object()
+    metadata.push("importer",j_u64(2u64))
+    if !motion.is_empty() { metadata.push("motion",loco_motion_map_to_json_val(motion)) }
+    metadata.push("character",character)
+    ChPlan {
+        model: move model,bytes: move bytes,report: move report,character: move character,
+        metadata: metadata.finish(),inputs: move inputs,attempts: move selected.attempts,issues: move selected.issues
+    }
+}
+
+fn ch_assemble(mut ctx: pe_plugin.AuthorCtx,args: std.json.Value) -> str fails { pe_plugin.PluginError } {
+    ctx.require_grant(.Stage,"models.assemble")?
+    let id=mo_json_str(args,"id","")
+    let source=mo_json_str(args,"source","")
+    if ch_asset_record(mut ctx,id)? is .Some(_) {
+        fail ch_error("choose a new character model ID. Replace a compatible stable ID with models.replace")
+    }
+    let p=ch_plan(mut ctx,source,args)?
+    let details=p.details()?
+    if !p.issues.is_empty() {
+        fail pe_plugin.refused("incompatible_character",
+            "Choose a compatible body and outfit or supply ordered fallback options",encode_json_val(details))
+    }
+    let result=p.inputs.publish(mut ctx,id,p.metadata,p.report,move p.bytes)?
+    let (public_result,_)=imp_json_obj_remove(result,"asset")
+    encode_json_val(imp_json_obj_set(public_result,"character",details))
+}

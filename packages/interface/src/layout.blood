@@ -513,6 +513,9 @@ priv fn parse_gradient_stop(v: str, default_place: f32) -> ([f32; 4], f32) fails
     if parts.len() == 1u64 {
         return (css_color(parts[0u64])?, default_place)
     }
+    if parts.len() > 2u64 {
+        fail UiError.Invalid("unexpected trailing token in gradient stop ${v}")
+    }
     let tone = parts[0u64]
     let at_s = parts[1u64]
     let pct_str = match str_strip_suffix(at_s, "%") {
@@ -1360,19 +1363,31 @@ priv fn layout_absolute_children<M: MeasureCallback>(
             true,
             mut measurer,
         )
-        let cx = match il {
-            .Some(l) => cb_x + l + ml
-            .None => match ir {
-                .Some(r) => cb_x + cb_w - r - mr - cw
-                .None => cb_x + padding.left + ml
+        let ml_auto = tree.nodes[cid].style.margin.left == .Auto
+        let mr_auto = tree.nodes[cid].style.margin.right == .Auto
+        let mt_auto = tree.nodes[cid].style.margin.top == .Auto
+        let mb_auto = tree.nodes[cid].style.margin.bottom == .Auto
+        let cx = match (il, ir) {
+            (.Some(l), .Some(r)) => {
+                let free_x = cb_w - l - r - cw - ml - mr
+                if ml_auto && mr_auto && free_x > 0.0f32 { cb_x + l + ml + free_x * 0.5f32 }
+                else if ml_auto && free_x > 0.0f32 { cb_x + l + ml + free_x }
+                else { cb_x + l + ml }
             }
+            (.Some(l), .None) => cb_x + l + ml
+            (.None, .Some(r)) => cb_x + cb_w - r - mr - cw
+            (.None, .None) => cb_x + padding.left + ml
         }
-        let cy = match it {
-            .Some(t) => cb_y + t + mt
-            .None => match ib {
-                .Some(b) => cb_y + cb_h - b - mb - ch
-                .None => cb_y + padding.top + mt
+        let cy = match (it, ib) {
+            (.Some(t), .Some(b)) => {
+                let free_y = cb_h - t - b - ch - mt - mb
+                if mt_auto && mb_auto && free_y > 0.0f32 { cb_y + t + mt + free_y * 0.5f32 }
+                else if mt_auto && free_y > 0.0f32 { cb_y + t + mt + free_y }
+                else { cb_y + t + mt }
             }
+            (.Some(t), .None) => cb_y + t + mt
+            (.None, .Some(b)) => cb_y + cb_h - b - mb - ch
+            (.None, .None) => cb_y + padding.top + mt
         }
         tree.nodes[cid].layout.x = cx
         tree.nodes[cid].layout.y = cy
@@ -1469,7 +1484,12 @@ priv fn layout_flex<M: MeasureCallback>(
             + resolve_edges_len(tree.nodes[cid].style.border, def_inner_w).vert()
         let c_pb_main = if is_row { c_pb_h } else { c_pb_v }
 
-        let c_min_main = match (if is_row { tree.nodes[cid].style.min_width.resolve(def_inner_w) } else { tree.nodes[cid].style.min_height.resolve(def_inner_h) }) {
+        let explicit_min_main = if is_row {
+            tree.nodes[cid].style.min_width.resolve(def_inner_w)
+        } else {
+            tree.nodes[cid].style.min_height.resolve(def_inner_h)
+        }
+        let c_min_main = match explicit_min_main {
             .Some(v) => f32_max(v, c_pb_main)
             .None => c_pb_main
         }
@@ -1491,6 +1511,7 @@ priv fn layout_flex<M: MeasureCallback>(
         }
         let eff_a = effective_align(tree.nodes[cid].style.align_self, align_items)
 
+        let base_measured = false
         let base_main = match basis_opt {
             .Some(b) => b
             .None => match style_main_opt {
@@ -1498,7 +1519,13 @@ priv fn layout_flex<M: MeasureCallback>(
                 .None => {
                     // Measure intrinsic main size
                     let probe_aw = if is_row {
-                        if fw == .NoWrap { AvailableSpace.MaxContent } else { avail_inner_w }
+                        if avail_inner_w == .MinContent {
+                            AvailableSpace.MinContent
+                        } else if fw == .NoWrap {
+                            AvailableSpace.MaxContent
+                        } else {
+                            avail_inner_w
+                        }
                     } else {
                         match style_cross_opt {
                             .Some(cw) => AvailableSpace.Definite(cw)
@@ -1514,7 +1541,7 @@ priv fn layout_flex<M: MeasureCallback>(
                             .None => avail_inner_h
                         }
                     } else {
-                        AvailableSpace.MaxContent
+                        if avail_inner_h == .MinContent { AvailableSpace.MinContent } else { AvailableSpace.MaxContent }
                     }
                     let probe_kw: Option<f32> = if !is_row {
                         match style_cross_opt {
@@ -1540,9 +1567,78 @@ priv fn layout_flex<M: MeasureCallback>(
                     tree.nodes[cid].style.max_width = saved_max_w
                     tree.nodes[cid].style.min_height = saved_min_h
                     tree.nodes[cid].style.max_height = saved_max_h
+                    base_measured = true
                     if is_row { mw } else { mh }
                 }
             }
+        }
+
+        // CSS Flexbox §4.5: Automatic minimum size for non-scroll leaf flex items with min-size: auto.
+        // Scoped to leaf items (`children.is_empty()`) so measurement stays strictly O(1) per item
+        // (zero recursive subtree blowup on deep flex trees) while preserving intrinsic text/icon height.
+        let overflow_main = if is_row { tree.nodes[cid].style.overflow_x } else { tree.nodes[cid].style.overflow_y }
+        let already_min_probe = if is_row { avail_inner_w == .MinContent } else { avail_inner_h == .MinContent }
+        if explicit_min_main is .None && overflow_main == .Visible && tree.nodes[cid].children.is_empty() && !already_min_probe && (def_main is .Some(_) || avail_main_opt is .Some(_)) {
+            let content_min = if !is_row && base_measured && tree.nodes[cid].children.is_empty() {
+                base_main
+            } else {
+                let min_aw = if is_row {
+                    AvailableSpace.MinContent
+                } else {
+                    match style_cross_opt {
+                        .Some(cw) => AvailableSpace.Definite(cw)
+                        .None => match def_inner_w {
+                            .Some(w) => AvailableSpace.Definite(f32_max(w - ml - mr, 0.0f32))
+                            .None => avail_inner_w
+                        }
+                    }
+                }
+                let min_ah = if is_row {
+                    match style_cross_opt {
+                        .Some(ch) => AvailableSpace.Definite(ch)
+                        .None => avail_inner_h
+                    }
+                } else {
+                    AvailableSpace.MinContent
+                }
+                let min_kw: Option<f32> = if !is_row {
+                    match style_cross_opt {
+                        .Some(cw) => .Some(cw)
+                        .None => if eff_a == .Stretch && !ml_auto && !mr_auto {
+                            match def_inner_w { .Some(w) => .Some(f32_max(w - ml - mr, 0.0f32)), .None => .None }
+                        } else { .None }
+                    }
+                } else { .None }
+                let saved_w = tree.nodes[cid].style.width
+                let saved_h = tree.nodes[cid].style.height
+                let saved_min_w = tree.nodes[cid].style.min_width
+                let saved_max_w = tree.nodes[cid].style.max_width
+                let saved_min_h = tree.nodes[cid].style.min_height
+                let saved_max_h = tree.nodes[cid].style.max_height
+                if is_row {
+                    tree.nodes[cid].style.width = .Auto
+                    tree.nodes[cid].style.min_width = .Auto
+                    tree.nodes[cid].style.max_width = .Auto
+                } else {
+                    tree.nodes[cid].style.height = .Auto
+                    tree.nodes[cid].style.min_height = .Auto
+                    tree.nodes[cid].style.max_height = .Auto
+                }
+                let (mmw, mmh) = layout_node<M>(mut tree, cid, min_kw, .None, min_aw, min_ah, def_inner_w, def_inner_h, false, mut measurer)
+                tree.nodes[cid].style.width = saved_w
+                tree.nodes[cid].style.height = saved_h
+                tree.nodes[cid].style.min_width = saved_min_w
+                tree.nodes[cid].style.max_width = saved_max_w
+                tree.nodes[cid].style.min_height = saved_min_h
+                tree.nodes[cid].style.max_height = saved_max_h
+                if is_row { mmw } else { mmh }
+            }
+            let capped_content = f32_min(content_min, c_max_main)
+            let auto_min = match style_main_opt {
+                .Some(sp) => f32_min(f32_min(sp, c_max_main), capped_content)
+                .None => capped_content
+            }
+            c_min_main = f32_max(auto_min, c_pb_main)
         }
         let hyp_main = f32_clamp(base_main, c_min_main, c_max_main)
 
@@ -1821,7 +1917,20 @@ priv fn layout_flex<M: MeasureCallback>(
             }
             (0.0f32, main_gap)
         } else {
-            distribute_axis(justify_content, free_main, count, main_gap)
+            // In CSS Flexbox, `row-reverse` / `column-reverse` flips main-start and main-end:
+            // `justify-content: flex-start`/`normal` packs against the physical right/bottom edge!
+            let eff_jc = if is_rev {
+                match justify_content {
+                    .Start => AlignContent.End
+                    .Normal => AlignContent.End
+                    .Stretch => AlignContent.End
+                    .End => AlignContent.Start
+                    other => other
+                }
+            } else {
+                justify_content
+            }
+            distribute_axis(eff_jc, free_main, count, main_gap)
         }
 
         let cur_main = main_off
@@ -2161,15 +2270,37 @@ priv fn layout_grid<M: MeasureCallback>(
             .Auto => {}
         }
     }
-    // Intrinsic column widths from single-column items on Auto tracks
+    // Intrinsic column widths from single-column & multi-span items on Auto/Fr tracks
     for ii in 0u64..items.len() {
         let it = items[ii]
-        if it.col_end - it.col_start == 1u64 && col_specs[it.col_start] == .Auto {
-            let cid = it.id
-            let ml = tree.nodes[cid].style.margin.left.resolve_or_zero(def_inner_w)
-            let mr = tree.nodes[cid].style.margin.right.resolve_or_zero(def_inner_w)
-            let (cw, _) = layout_node<M>(mut tree, cid, .None, .None, AvailableSpace.MaxContent, avail_h, def_inner_w, def_inner_h, false, mut measurer)
-            col_sizes[it.col_start] = f32_max(col_sizes[it.col_start], cw + ml + mr)
+        let span_c = it.col_end - it.col_start
+        let has_auto_or_fr = false
+        for c in it.col_start..it.col_end {
+            if col_specs[c] == .Auto || (col_specs[c] is .Fr(_)) { has_auto_or_fr = true; break }
+        }
+        if !has_auto_or_fr { continue }
+        let cid = it.id
+        let ml = tree.nodes[cid].style.margin.left.resolve_or_zero(def_inner_w)
+        let mr = tree.nodes[cid].style.margin.right.resolve_or_zero(def_inner_w)
+        let (cw, _) = layout_node<M>(mut tree, cid, .None, .None, AvailableSpace.MaxContent, avail_h, def_inner_w, def_inner_h, false, mut measurer)
+        let need = cw + ml + mr
+        if span_c == 1u64 {
+            if col_specs[it.col_start] == .Auto {
+                col_sizes[it.col_start] = f32_max(col_sizes[it.col_start], need)
+            }
+        } else {
+            let cur_sum = gap_c * (span_c - 1u64).to_f32()
+            let auto_cnt: u64 = 0u64
+            for c in it.col_start..it.col_end {
+                cur_sum += col_sizes[c]
+                if col_specs[c] == .Auto { auto_cnt += 1u64 }
+            }
+            if auto_cnt > 0u64 && need > cur_sum {
+                let extra = (need - cur_sum) / auto_cnt.to_f32()
+                for c in it.col_start..it.col_end {
+                    if col_specs[c] == .Auto { col_sizes[c] += extra }
+                }
+            }
         }
     }
     for c in 0u64..num_cols {
@@ -2180,7 +2311,7 @@ priv fn layout_grid<M: MeasureCallback>(
         let rem = f32_max(avail_col_w - col_fixed_sum, 0.0f32)
         for c in 0u64..num_cols {
             if col_specs[c] is .Fr(f) {
-                col_sizes[c] = rem * (f / col_fr_sum)
+                col_sizes[c] = f32_max(col_sizes[c], rem * (f / col_fr_sum))
             }
         }
     }
@@ -2194,7 +2325,7 @@ priv fn layout_grid<M: MeasureCallback>(
         if c + 1u64 < num_cols { total_col_w += gap_c }
     }
 
-    // 2. Size rows (using resolved column span widths!)
+    // 2. Size rows (using resolved column span widths, including multi-span Auto rows!)
     let row_sizes = Vec.filled<f32>(num_rows, 0.0f32)
     let row_fr_sum = 0.0f32
     let row_fixed_sum = if num_rows > 1u64 { gap_r * (num_rows - 1u64).to_f32() } else { 0.0f32 }
@@ -2212,20 +2343,36 @@ priv fn layout_grid<M: MeasureCallback>(
     }
     for ii in 0u64..items.len() {
         let it = items[ii]
-        if it.row_end - it.row_start == 1u64 && row_specs[it.row_start] == .Auto {
-            let cid = it.id
-            let cell_w = col_pos[it.col_end - 1u64] + col_sizes[it.col_end - 1u64] - col_pos[it.col_start]
-            let ml = tree.nodes[cid].style.margin.left.resolve_or_zero(.Some(cell_w))
-            let mr = tree.nodes[cid].style.margin.right.resolve_or_zero(.Some(cell_w))
-            let mt = tree.nodes[cid].style.margin.top.resolve_or_zero(.Some(cell_w))
-            let mb = tree.nodes[cid].style.margin.bottom.resolve_or_zero(.Some(cell_w))
-            let j_eff = effective_align(tree.nodes[cid].style.justify_self, tree.nodes[id].style.justify_items)
-            let kw: Option<f32> = match tree.nodes[cid].style.width.resolve(.Some(cell_w)) {
-                .Some(w) => .Some(w)
-                .None => if j_eff == .Stretch { .Some(f32_max(cell_w - ml - mr, 0.0f32)) } else { .None }
+        let span_r = it.row_end - it.row_start
+        let auto_cnt: u64 = 0u64
+        for r in it.row_start..it.row_end {
+            if row_specs[r] == .Auto { auto_cnt += 1u64 }
+        }
+        if auto_cnt == 0u64 { continue }
+        let cid = it.id
+        let cell_w = col_pos[it.col_end - 1u64] + col_sizes[it.col_end - 1u64] - col_pos[it.col_start]
+        let ml = tree.nodes[cid].style.margin.left.resolve_or_zero(.Some(cell_w))
+        let mr = tree.nodes[cid].style.margin.right.resolve_or_zero(.Some(cell_w))
+        let mt = tree.nodes[cid].style.margin.top.resolve_or_zero(.Some(cell_w))
+        let mb = tree.nodes[cid].style.margin.bottom.resolve_or_zero(.Some(cell_w))
+        let j_eff = effective_align(tree.nodes[cid].style.justify_self, tree.nodes[id].style.justify_items)
+        let kw: Option<f32> = match tree.nodes[cid].style.width.resolve(.Some(cell_w)) {
+            .Some(w) => .Some(w)
+            .None => if j_eff == .Stretch { .Some(f32_max(cell_w - ml - mr, 0.0f32)) } else { .None }
+        }
+        let (_, ch) = layout_node<M>(mut tree, cid, kw, .None, AvailableSpace.Definite(f32_max(cell_w - ml - mr, 0.0f32)), avail_h, .Some(cell_w), def_inner_h, false, mut measurer)
+        let need = ch + mt + mb
+        if span_r == 1u64 {
+            row_sizes[it.row_start] = f32_max(row_sizes[it.row_start], need)
+        } else {
+            let cur_sum = gap_r * (span_r - 1u64).to_f32()
+            for r in it.row_start..it.row_end { cur_sum += row_sizes[r] }
+            if need > cur_sum {
+                let extra = (need - cur_sum) / auto_cnt.to_f32()
+                for r in it.row_start..it.row_end {
+                    if row_specs[r] == .Auto { row_sizes[r] += extra }
+                }
             }
-            let (_, ch) = layout_node<M>(mut tree, cid, kw, .None, AvailableSpace.Definite(f32_max(cell_w - ml - mr, 0.0f32)), avail_h, .Some(cell_w), def_inner_h, false, mut measurer)
-            row_sizes[it.row_start] = f32_max(row_sizes[it.row_start], ch + mt + mb)
         }
     }
     for r in 0u64..num_rows {
@@ -2236,7 +2383,7 @@ priv fn layout_grid<M: MeasureCallback>(
         let rem = f32_max(avail_row_h - row_fixed_sum, 0.0f32)
         for r in 0u64..num_rows {
             if row_specs[r] is .Fr(f) {
-                row_sizes[r] = rem * (f / row_fr_sum)
+                row_sizes[r] = f32_max(row_sizes[r], rem * (f / row_fr_sum))
             }
         }
     }
@@ -2257,8 +2404,25 @@ priv fn layout_grid<M: MeasureCallback>(
 
     let inner_w = f32_max(final_w - pb_h, 0.0f32)
     let inner_h = f32_max(final_h - pb_v, 0.0f32)
-    let (jc_off, _) = distribute_axis(tree.nodes[id].style.justify_content, inner_w - total_col_w, 1u64, 0.0f32)
-    let (ac_off, _) = distribute_axis(tree.nodes[id].style.align_content, inner_h - total_row_h, 1u64, 0.0f32)
+    // Distribute grid content across tracks (`justify-content` / `align-content` space-between/around/evenly!)
+    let (jc_off, jc_step_gap) = distribute_axis(tree.nodes[id].style.justify_content, inner_w - total_col_w, num_cols, gap_c)
+    let (ac_off, ac_step_gap) = distribute_axis(tree.nodes[id].style.align_content, inner_h - total_row_h, num_rows, gap_r)
+    if jc_step_gap != gap_c {
+        let px_c = 0.0f32
+        for c in 0u64..num_cols {
+            col_pos[c] = px_c
+            px_c += col_sizes[c]
+            if c + 1u64 < num_cols { px_c += jc_step_gap }
+        }
+    }
+    if ac_step_gap != gap_r {
+        let py_r = 0.0f32
+        for r in 0u64..num_rows {
+            row_pos[r] = py_r
+            py_r += row_sizes[r]
+            if r + 1u64 < num_rows { py_r += ac_step_gap }
+        }
+    }
     let content_max_x = border.left + padding.left
     let content_max_y = border.top + padding.top
 
@@ -2270,6 +2434,10 @@ priv fn layout_grid<M: MeasureCallback>(
         let cell_w = col_pos[it.col_end - 1u64] + col_sizes[it.col_end - 1u64] - cell_x
         let cell_h = row_pos[it.row_end - 1u64] + row_sizes[it.row_end - 1u64] - cell_y
 
+        let ml_auto = tree.nodes[cid].style.margin.left == .Auto
+        let mr_auto = tree.nodes[cid].style.margin.right == .Auto
+        let mt_auto = tree.nodes[cid].style.margin.top == .Auto
+        let mb_auto = tree.nodes[cid].style.margin.bottom == .Auto
         let ml = tree.nodes[cid].style.margin.left.resolve_or_zero(.Some(cell_w))
         let mr = tree.nodes[cid].style.margin.right.resolve_or_zero(.Some(cell_w))
         let mt = tree.nodes[cid].style.margin.top.resolve_or_zero(.Some(cell_w))
@@ -2279,11 +2447,11 @@ priv fn layout_grid<M: MeasureCallback>(
         let a_eff = effective_align(tree.nodes[cid].style.align_self, tree.nodes[id].style.align_items)
         let kw: Option<f32> = match tree.nodes[cid].style.width.resolve(.Some(cell_w)) {
             .Some(w) => .Some(w)
-            .None => if j_eff == .Stretch { .Some(f32_max(cell_w - ml - mr, 0.0f32)) } else { .None }
+            .None => if j_eff == .Stretch && !ml_auto && !mr_auto { .Some(f32_max(cell_w - ml - mr, 0.0f32)) } else { .None }
         }
         let kh: Option<f32> = match tree.nodes[cid].style.height.resolve(.Some(cell_h)) {
             .Some(h) => .Some(h)
-            .None => if a_eff == .Stretch { .Some(f32_max(cell_h - mt - mb, 0.0f32)) } else { .None }
+            .None => if a_eff == .Stretch && !mt_auto && !mb_auto { .Some(f32_max(cell_h - mt - mb, 0.0f32)) } else { .None }
         }
         let (cw, ch) = layout_node<M>(
             mut tree,
@@ -2297,16 +2465,28 @@ priv fn layout_grid<M: MeasureCallback>(
             true,
             mut measurer,
         )
-        let dx = match j_eff {
-            .End => f32_max(cell_w - cw - ml - mr, 0.0f32)
-            .Center => f32_max(cell_w - cw - ml - mr, 0.0f32) * 0.5f32
-            _ => 0.0f32
-        }
-        let dy = match a_eff {
-            .End => f32_max(cell_h - ch - mt - mb, 0.0f32)
-            .Center => f32_max(cell_h - ch - mt - mb, 0.0f32) * 0.5f32
-            _ => 0.0f32
-        }
+        let free_x = f32_max(cell_w - cw - ml - mr, 0.0f32)
+        let free_y = f32_max(cell_h - ch - mt - mb, 0.0f32)
+        let dx = if ml_auto && mr_auto { free_x * 0.5f32 }
+            else if ml_auto { free_x }
+            else if mr_auto { 0.0f32 }
+            else {
+                match j_eff {
+                    .End => free_x
+                    .Center => free_x * 0.5f32
+                    _ => 0.0f32
+                }
+            }
+        let dy = if mt_auto && mb_auto { free_y * 0.5f32 }
+            else if mt_auto { free_y }
+            else if mb_auto { 0.0f32 }
+            else {
+                match a_eff {
+                    .End => free_y
+                    .Center => free_y * 0.5f32
+                    _ => 0.0f32
+                }
+            }
         let cx = border.left + padding.left + jc_off + cell_x + ml + dx
         let cy = border.top + padding.top + ac_off + cell_y + mt + dy
         tree.nodes[cid].layout.x = cx

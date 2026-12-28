@@ -14,8 +14,217 @@ const MAX_VERBATIM_TERRAIN_ID_LEN: u64 = 72u64
 
 pub const MAX_PARAMS_PER_MATERIAL: u64 = 16u64
 
-/// Full world-space 4-layer height-blended triplanar PBR terrain master WGSL shader snippet.
-pub const TERRAIN_TRIPLANAR_SURFACE_WGSL: str = "var o = oe_surface(p);\n\nlet gn_len2 = dot(p.geo_normal, p.geo_normal);\nlet gn = select(vec3f(0.0, 1.0, 0.0), normalize(p.geo_normal), gn_len2 > 1e-12);\nlet abs_n = abs(gn);\nlet tri_pow = pow(max(abs_n, vec3f(1e-4)), vec3f(4.0));\nlet tri_w = tri_pow / max(tri_pow.x + tri_pow.y + tri_pow.z, 1e-6);\n\nlet raw_rgb = max(p.vertex_color.rgb, vec3f(0.0));\nlet raw_w3 = max(0.0, 1.0 - (raw_rgb.x + raw_rgb.y + raw_rgb.z));\nlet raw_vc = vec4f(raw_rgb, raw_w3);\nlet raw_sum = raw_vc.x + raw_vc.y + raw_vc.z + raw_vc.w;\nlet raw_w = select(vec4f(1.0, 0.0, 0.0, 0.0), raw_vc / raw_sum, raw_sum > 1e-5);\n\nlet masked_w = vec4f(\n    select(0.0, raw_w.x, raw_w.x > 0.003),\n    select(0.0, raw_w.y, raw_w.y > 0.003),\n    select(0.0, raw_w.z, raw_w.z > 0.003),\n    select(0.0, raw_w.w, raw_w.w > 0.003),\n);\nlet masked_sum = masked_w.x + masked_w.y + masked_w.z + masked_w.w;\nlet w_lin = select(vec4f(1.0, 0.0, 0.0, 0.0), masked_w / masked_sum, masked_sum > 1e-5);\n\nlet macro_h = oe_fbm3(p.position * 0.18, 3u);\nlet base_col = params.color0 * w_lin.x + params.color1 * w_lin.y + params.color2 * w_lin.z + params.color3 * w_lin.w;\no.base = clamp(base_col * (0.85 + 0.30 * macro_h), vec3f(0.0), vec3f(1.0));\no.roughness = clamp(dot(params.roughness, w_lin), 0.04, 1.0);\no.metallic = clamp(dot(params.metallic, w_lin), 0.0, 1.0);\no.ao = clamp(0.82 + 0.18 * macro_h, 0.2, 1.0);\no.opacity = 1.0;\no.normal_world = vec3f(0.0);\nreturn o;"
+/// Full world-space 4-layer height-blended triplanar PBR terrain master WGSL shader snippet
+/// (100% verbatim copy of `origin/main:plugins/terrain/src/material.rs::TERRAIN_TRIPLANAR_SURFACE_WGSL`).
+pub const TERRAIN_TRIPLANAR_SURFACE_WGSL: str = r#"var o = oe_surface(p);
+
+let gn_len2 = dot(p.geo_normal, p.geo_normal);
+let gn = select(vec3f(0.0, 1.0, 0.0), normalize(p.geo_normal), gn_len2 > 1e-12);
+let abs_n = abs(gn);
+let tri_pow = pow(max(abs_n, vec3f(1e-4)), vec3f(4.0));
+let tri_w = tri_pow / max(tri_pow.x + tri_pow.y + tri_pow.z, 1e-6);
+
+let raw_rgb = max(p.vertex_color.rgb, vec3f(0.0));
+let raw_w3 = max(0.0, 1.0 - (raw_rgb.x + raw_rgb.y + raw_rgb.z));
+let raw_vc = vec4f(raw_rgb, raw_w3);
+let raw_sum = raw_vc.x + raw_vc.y + raw_vc.z + raw_vc.w;
+let raw_w = select(vec4f(1.0, 0.0, 0.0, 0.0), raw_vc / raw_sum, raw_sum > 1e-5);
+
+let masked_w = vec4f(
+    select(0.0, raw_w.x, raw_w.x > 0.003),
+    select(0.0, raw_w.y, raw_w.y > 0.003),
+    select(0.0, raw_w.z, raw_w.z > 0.003),
+    select(0.0, raw_w.w, raw_w.w > 0.003),
+);
+let masked_sum = masked_w.x + masked_w.y + masked_w.z + masked_w.w;
+let w_lin = select(vec4f(1.0, 0.0, 0.0, 0.0), masked_w / masked_sum, masked_sum > 1e-5);
+
+let macro_h = oe_fbm3(p.position * 0.18, 3u);
+
+var b0 = vec3f(0.0);
+var b1 = vec3f(0.0);
+var b2 = vec3f(0.0);
+var b3 = vec3f(0.0);
+var roughs = clamp(params.roughness, vec4f(0.04), vec4f(1.0));
+var metals = clamp(params.metallic, vec4f(0.0), vec4f(1.0));
+var aos = vec4f(1.0);
+var heights = vec4f(0.5);
+var norm_mask = vec4f(0.0);
+var n0 = gn;
+var n1 = gn;
+var n2 = gn;
+var n3 = gn;
+
+if w_lin.x > 0.003 {
+    let sc = max(params.scales.x, 1e-4);
+    if params.has_tex.x > 0.5 {
+        let sx = oe_sample(u32(params.slot0), p.position.zy * sc);
+        let sy = oe_sample(u32(params.slot0), p.position.xz * sc);
+        let sz = oe_sample(u32(params.slot0), p.position.xy * sc);
+        let tb = sx.base * tri_w.x + sy.base * tri_w.y + sz.base * tri_w.z;
+        let tr = sx.roughness * tri_w.x + sy.roughness * tri_w.y + sz.roughness * tri_w.z;
+        let tm = sx.metallic * tri_w.x + sy.metallic * tri_w.y + sz.metallic * tri_w.z;
+        let luma = sqrt(clamp(dot(tb, vec3f(0.2126, 0.7152, 0.0722)), 0.0, 1.0));
+        let detail = oe_noise3(p.position * sc * 1.5 + vec3f(3.1, 7.3, 1.9));
+        b0 = clamp(tb * params.color0 * (0.90 + 0.20 * macro_h), vec3f(0.0), vec3f(1.0));
+        roughs.x = clamp(params.roughness.x * tr, 0.04, 1.0);
+        metals.x = clamp(max(params.metallic.x, tm), 0.0, 1.0);
+        aos.x = clamp(0.78 + 0.22 * luma, 0.4, 1.0);
+        heights.x = clamp(0.60 * luma + 0.25 * macro_h + 0.15 * detail, 0.0, 1.0);
+        let nx_w = vec3f(abs(sx.normal_tangent.z) * gn.x, -sx.normal_tangent.y + gn.y, sx.normal_tangent.x + gn.z);
+        let ny_w = vec3f(sy.normal_tangent.x + gn.x, abs(sy.normal_tangent.z) * gn.y, -sy.normal_tangent.y + gn.z);
+        let nz_w = vec3f(sz.normal_tangent.x + gn.x, -sz.normal_tangent.y + gn.y, abs(sz.normal_tangent.z) * gn.z);
+        let ns = nx_w * tri_w.x + ny_w * tri_w.y + nz_w * tri_w.z;
+        n0 = select(gn, normalize(ns), dot(ns, ns) > 1e-8);
+        norm_mask.x = 1.0;
+    } else {
+        let micro = oe_fbm3(p.position * max(sc, 0.05) * 2.2 + vec3f(3.1, 7.3, 1.9), 3u);
+        let grain = 0.58 * micro + 0.42 * macro_h;
+        b0 = clamp(params.color0 * (0.80 + 0.40 * grain), vec3f(0.0), vec3f(1.0));
+        roughs.x = clamp(params.roughness.x + (0.5 - micro) * 0.14, 0.04, 1.0);
+        metals.x = clamp(params.metallic.x, 0.0, 1.0);
+        aos.x = clamp(0.82 + 0.18 * grain, 0.5, 1.0);
+        heights.x = grain;
+    }
+}
+
+if w_lin.y > 0.003 {
+    let sc = max(params.scales.y, 1e-4);
+    if params.has_tex.y > 0.5 {
+        let sx = oe_sample(u32(params.slot1), p.position.zy * sc);
+        let sy = oe_sample(u32(params.slot1), p.position.xz * sc);
+        let sz = oe_sample(u32(params.slot1), p.position.xy * sc);
+        let tb = sx.base * tri_w.x + sy.base * tri_w.y + sz.base * tri_w.z;
+        let tr = sx.roughness * tri_w.x + sy.roughness * tri_w.y + sz.roughness * tri_w.z;
+        let tm = sx.metallic * tri_w.x + sy.metallic * tri_w.y + sz.metallic * tri_w.z;
+        let luma = sqrt(clamp(dot(tb, vec3f(0.2126, 0.7152, 0.0722)), 0.0, 1.0));
+        let detail = oe_noise3(p.position * sc * 1.5 + vec3f(17.7, 5.1, 13.3));
+        b1 = clamp(tb * params.color1 * (0.90 + 0.20 * macro_h), vec3f(0.0), vec3f(1.0));
+        roughs.y = clamp(params.roughness.y * tr, 0.04, 1.0);
+        metals.y = clamp(max(params.metallic.y, tm), 0.0, 1.0);
+        aos.y = clamp(0.78 + 0.22 * luma, 0.4, 1.0);
+        heights.y = clamp(0.60 * luma + 0.25 * macro_h + 0.15 * detail, 0.0, 1.0);
+        let nx_w = vec3f(abs(sx.normal_tangent.z) * gn.x, -sx.normal_tangent.y + gn.y, sx.normal_tangent.x + gn.z);
+        let ny_w = vec3f(sy.normal_tangent.x + gn.x, abs(sy.normal_tangent.z) * gn.y, -sy.normal_tangent.y + gn.z);
+        let nz_w = vec3f(sz.normal_tangent.x + gn.x, -sz.normal_tangent.y + gn.y, abs(sz.normal_tangent.z) * gn.z);
+        let ns = nx_w * tri_w.x + ny_w * tri_w.y + nz_w * tri_w.z;
+        n1 = select(gn, normalize(ns), dot(ns, ns) > 1e-8);
+        norm_mask.y = 1.0;
+    } else {
+        let micro = oe_fbm3(p.position * max(sc, 0.05) * 2.2 + vec3f(17.7, 5.1, 13.3), 3u);
+        let grain = 0.58 * micro + 0.42 * macro_h;
+        b1 = clamp(params.color1 * (0.80 + 0.40 * grain), vec3f(0.0), vec3f(1.0));
+        roughs.y = clamp(params.roughness.y + (0.5 - micro) * 0.14, 0.04, 1.0);
+        metals.y = clamp(params.metallic.y, 0.0, 1.0);
+        aos.y = clamp(0.82 + 0.18 * grain, 0.5, 1.0);
+        heights.y = grain;
+    }
+}
+
+if w_lin.z > 0.003 {
+    let sc = max(params.scales.z, 1e-4);
+    if params.has_tex.z > 0.5 {
+        let sx = oe_sample(u32(params.slot2), p.position.zy * sc);
+        let sy = oe_sample(u32(params.slot2), p.position.xz * sc);
+        let sz = oe_sample(u32(params.slot2), p.position.xy * sc);
+        let tb = sx.base * tri_w.x + sy.base * tri_w.y + sz.base * tri_w.z;
+        let tr = sx.roughness * tri_w.x + sy.roughness * tri_w.y + sz.roughness * tri_w.z;
+        let tm = sx.metallic * tri_w.x + sy.metallic * tri_w.y + sz.metallic * tri_w.z;
+        let luma = sqrt(clamp(dot(tb, vec3f(0.2126, 0.7152, 0.0722)), 0.0, 1.0));
+        let detail = oe_noise3(p.position * sc * 1.5 + vec3f(29.3, 19.7, 41.1));
+        b2 = clamp(tb * params.color2 * (0.90 + 0.20 * macro_h), vec3f(0.0), vec3f(1.0));
+        roughs.z = clamp(params.roughness.z * tr, 0.04, 1.0);
+        metals.z = clamp(max(params.metallic.z, tm), 0.0, 1.0);
+        aos.z = clamp(0.78 + 0.22 * luma, 0.4, 1.0);
+        heights.z = clamp(0.60 * luma + 0.25 * macro_h + 0.15 * detail, 0.0, 1.0);
+        let nx_w = vec3f(abs(sx.normal_tangent.z) * gn.x, -sx.normal_tangent.y + gn.y, sx.normal_tangent.x + gn.z);
+        let ny_w = vec3f(sy.normal_tangent.x + gn.x, abs(sy.normal_tangent.z) * gn.y, -sy.normal_tangent.y + gn.z);
+        let nz_w = vec3f(sz.normal_tangent.x + gn.x, -sz.normal_tangent.y + gn.y, abs(sz.normal_tangent.z) * gn.z);
+        let ns = nx_w * tri_w.x + ny_w * tri_w.y + nz_w * tri_w.z;
+        n2 = select(gn, normalize(ns), dot(ns, ns) > 1e-8);
+        norm_mask.z = 1.0;
+    } else {
+        let micro = oe_fbm3(p.position * max(sc, 0.05) * 2.2 + vec3f(29.3, 19.7, 41.1), 3u);
+        let grain = 0.58 * micro + 0.42 * macro_h;
+        b2 = clamp(params.color2 * (0.80 + 0.40 * grain), vec3f(0.0), vec3f(1.0));
+        roughs.z = clamp(params.roughness.z + (0.5 - micro) * 0.14, 0.04, 1.0);
+        metals.z = clamp(params.metallic.z, 0.0, 1.0);
+        aos.z = clamp(0.82 + 0.18 * grain, 0.5, 1.0);
+        heights.z = grain;
+    }
+}
+
+if w_lin.w > 0.003 {
+    let sc = max(params.scales.w, 1e-4);
+    if params.has_tex.w > 0.5 {
+        let sx = oe_sample(u32(params.slot3), p.position.zy * sc);
+        let sy = oe_sample(u32(params.slot3), p.position.xz * sc);
+        let sz = oe_sample(u32(params.slot3), p.position.xy * sc);
+        let tb = sx.base * tri_w.x + sy.base * tri_w.y + sz.base * tri_w.z;
+        let tr = sx.roughness * tri_w.x + sy.roughness * tri_w.y + sz.roughness * tri_w.z;
+        let tm = sx.metallic * tri_w.x + sy.metallic * tri_w.y + sz.metallic * tri_w.z;
+        let luma = sqrt(clamp(dot(tb, vec3f(0.2126, 0.7152, 0.0722)), 0.0, 1.0));
+        let detail = oe_noise3(p.position * sc * 1.5 + vec3f(53.9, 11.3, 23.7));
+        b3 = clamp(tb * params.color3 * (0.90 + 0.20 * macro_h), vec3f(0.0), vec3f(1.0));
+        roughs.w = clamp(params.roughness.w * tr, 0.04, 1.0);
+        metals.w = clamp(max(params.metallic.w, tm), 0.0, 1.0);
+        aos.w = clamp(0.78 + 0.22 * luma, 0.4, 1.0);
+        heights.w = clamp(0.60 * luma + 0.25 * macro_h + 0.15 * detail, 0.0, 1.0);
+        let nx_w = vec3f(abs(sx.normal_tangent.z) * gn.x, -sx.normal_tangent.y + gn.y, sx.normal_tangent.x + gn.z);
+        let ny_w = vec3f(sy.normal_tangent.x + gn.x, abs(sy.normal_tangent.z) * gn.y, -sy.normal_tangent.y + gn.z);
+        let nz_w = vec3f(sz.normal_tangent.x + gn.x, -sz.normal_tangent.y + gn.y, abs(sz.normal_tangent.z) * gn.z);
+        let ns = nx_w * tri_w.x + ny_w * tri_w.y + nz_w * tri_w.z;
+        n3 = select(gn, normalize(ns), dot(ns, ns) > 1e-8);
+        norm_mask.w = 1.0;
+    } else {
+        let micro = oe_fbm3(p.position * max(sc, 0.05) * 2.2 + vec3f(53.9, 11.3, 23.7), 3u);
+        let grain = 0.58 * micro + 0.42 * macro_h;
+        b3 = clamp(params.color3 * (0.80 + 0.40 * grain), vec3f(0.0), vec3f(1.0));
+        roughs.w = clamp(params.roughness.w + (0.5 - micro) * 0.14, 0.04, 1.0);
+        metals.w = clamp(params.metallic.w, 0.0, 1.0);
+        aos.w = clamp(0.82 + 0.18 * grain, 0.5, 1.0);
+        heights.w = grain;
+    }
+}
+
+let c = clamp(params.contrast, vec4f(0.0), vec4f(1.0));
+let avg_c = clamp(dot(w_lin, c), 0.0, 1.0);
+let depth = mix(0.45, 0.05, avg_c);
+let h_gain = smoothstep(vec4f(0.0), vec4f(0.15), w_lin) * (0.20 + 0.55 * c);
+let scores = w_lin + heights * h_gain;
+let s0 = select(-1.0, scores.x, w_lin.x > 0.003);
+let s1 = select(-1.0, scores.y, w_lin.y > 0.003);
+let s2 = select(-1.0, scores.z, w_lin.z > 0.003);
+let s3 = select(-1.0, scores.w, w_lin.w > 0.003);
+let max_s = max(max(s0, s1), max(s2, s3));
+let cutoff = max_s - depth;
+let hw = vec4f(
+    select(0.0, max(s0 - cutoff, 0.0), w_lin.x > 0.003),
+    select(0.0, max(s1 - cutoff, 0.0), w_lin.y > 0.003),
+    select(0.0, max(s2 - cutoff, 0.0), w_lin.z > 0.003),
+    select(0.0, max(s3 - cutoff, 0.0), w_lin.w > 0.003),
+);
+let hw_sum = hw.x + hw.y + hw.z + hw.w;
+let hw_norm = select(w_lin, hw / hw_sum, hw_sum > 1e-5);
+let blend_sharp = clamp(avg_c * 4.0, 0.0, 1.0);
+let bw = mix(w_lin, hw_norm, blend_sharp);
+
+let base_col = b0 * bw.x + b1 * bw.y + b2 * bw.z + b3 * bw.w;
+o.base = clamp(base_col, vec3f(0.0), vec3f(1.0));
+o.roughness = clamp(dot(roughs, bw), 0.04, 1.0);
+o.metallic = clamp(dot(metals, bw), 0.0, 1.0);
+o.ao = clamp(dot(aos, bw), 0.2, 1.0);
+o.opacity = 1.0;
+
+let tex_norm_w = dot(norm_mask, bw);
+if tex_norm_w > 0.003 {
+    let n_blend = n0 * bw.x + n1 * bw.y + n2 * bw.z + n3 * bw.w;
+    o.normal_world = select(vec3f(0.0), normalize(n_blend), dot(n_blend, n_blend) > 1e-8);
+} else {
+    o.normal_world = vec3f(0.0);
+}
+
+return o;"#
 
 // ---------------------------------------------------------------------------
 // Splat Vertex Color Encoding (Gamma-2 Compensated RGB + Opaque Alpha 255)
@@ -153,6 +362,59 @@ pub fn TerrainMaterialInstance.clone_inst(inst: TerrainMaterialInstance) -> Terr
         params: move params
         description: inst.description.clone()
     }
+}
+
+pub fn TerrainMaterialAsset.to_project_json(m: TerrainMaterialAsset) -> std.json.Value {
+    let ks = Vec.new<str>()
+    let vs = Vec.new<std.json.Value>()
+    jpush_kv(mut ks, mut vs, "blend", jstr(if m.blend_opaque { "opaque" } else { "masked" }))
+    jpush_kv(mut ks, mut vs, "roughness", jf32(m.roughness))
+    jpush_kv(mut ks, mut vs, "metallic", jf32(m.metallic))
+    let pks = Vec.new<str>()
+    let pvs = Vec.new<std.json.Value>()
+    let keys = m.params.keys_cloned()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if m.params.get_view(k) is .Some(ps) {
+            let sks = Vec.new<str>()
+            let svs = Vec.new<std.json.Value>()
+            let kname = match ps.kind {
+                .Surface => "surface"
+                .Color => "color"
+                .Vec4 => "vec4"
+            }
+            jpush_kv(mut sks, mut svs, "kind", jstr(kname))
+            jpush_kv(mut sks, mut svs, "default", ps.default.to_json())
+            if ps.min is .Some(lo) { jpush_kv(mut sks, mut svs, "min", jf32(lo)) }
+            if ps.max is .Some(hi) { jpush_kv(mut sks, mut svs, "max", jf32(hi)) }
+            if ps.description is .Some(d) { jpush_kv(mut sks, mut svs, "description", jstr(d.clone())) }
+            jpush_kv(mut pks, mut pvs, k, jobj(move sks, move svs))
+        }
+    }
+    jpush_kv(mut ks, mut vs, "params", jobj(move pks, move pvs))
+    jpush_kv(mut ks, mut vs, "surface", jstr(m.surface_wgsl))
+    jpush_kv(mut ks, mut vs, "description", jstr(m.description))
+    jobj(move ks, move vs)
+}
+
+/// Serializes `TerrainMaterialInstance` to project `material-instances/<id>.json` format
+/// matching `world.read_material_instance` (without an `"id"` key inside the file).
+pub fn TerrainMaterialInstance.to_project_json(inst: TerrainMaterialInstance) -> std.json.Value {
+    let ks = Vec.new<str>()
+    let vs = Vec.new<std.json.Value>()
+    jpush_kv(mut ks, mut vs, "parent", jstr(inst.parent))
+    let pks = Vec.new<str>()
+    let pvs = Vec.new<std.json.Value>()
+    let keys = inst.params.keys_cloned()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if inst.params.get_view(k) is .Some(v) {
+            jpush_kv(mut pks, mut pvs, k, v.to_json())
+        }
+    }
+    jpush_kv(mut ks, mut vs, "params", jobj(move pks, move pvs))
+    jpush_kv(mut ks, mut vs, "description", jstr(inst.description))
+    jobj(move ks, move vs)
 }
 
 pub fn TerrainMaterialInstance.to_json(inst: TerrainMaterialInstance) -> std.json.Value {

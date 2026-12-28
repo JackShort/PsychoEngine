@@ -1,0 +1,99 @@
+/// Ground support is measured on the union of all pieces of a placement.
+namespace kernel.lint
+
+pub const TOUCH: f64 = 3.0e-3
+pub const NEAR: f64 = 0.1
+priv const LOOKS: u64 = 400
+
+@derive(Copy)
+pub enum Stand {
+    Held
+    Floats { by: Option<f64>, at: DVec3, beside: Option<f64> }
+    Buried { share: f64, at: DVec3 }
+}
+
+pub fn gap(shapes: [Shape], a: Placed, b: Placed, limit: f64) -> Option<(f64, DVec3)> {
+    let place = a.back.mul(b.place)
+    let pairs = couples(shapes[a.shape], shapes[b.shape], place, limit, true)
+    let best = limit
+    let at = DVec3.ZERO
+    while pairs.more() is .Some(pair) {
+        if shapes[a.shape].bodies[pair[0]].gap(shapes[b.shape].bodies[pair[1]], place, best) is .Some(g) {
+            best = g.span.distance
+            at = a.place.point(g.span.from)
+        }
+    }
+    if best < limit { .Some((best, at)) } else { .None }
+}
+
+pub fn touches(shapes: [Shape], a: Placed, b: Placed) -> bool {
+    let place = a.back.mul(b.place)
+    let pairs = couples(shapes[a.shape], shapes[b.shape], place, TOUCH, true)
+    while pairs.more() is .Some(pair) {
+        if shapes[a.shape].bodies[pair[0]].within(shapes[b.shape].bodies[pair[1]], place, TOUCH) { return true }
+    }
+    swallowed(shapes[a.shape], a.place, shapes[b.shape], b.place) || swallowed(shapes[b.shape], b.place, shapes[a.shape], a.place)
+}
+
+pub fn stand(shapes: [Shape], own: [Placed], others: [Placed], ground: |f64, f64| -> Option<f64>) -> Stand {
+    if own.len() == 0 { return .Held }
+    let points = Vec.new<DVec3>()
+    let whole = own[0].bounds
+    let (high, low) = (-kernel.INFINITY, DVec3.new(0.0, kernel.INFINITY, 0.0))
+    for item in own {
+        whole = whole.union(item.bounds)
+        for body in shapes[item.shape].bodies {
+            for point in body.points {
+                let p = item.place.point(point)
+                high = kernel.max(high, p.y)
+                if p.y < low.y { low = p }
+                points.push(p)
+            }
+        }
+    }
+    if points.is_empty() { return .Held }
+    let known = true
+    let (least, top, at) = (kernel.INFINITY, -kernel.INFINITY, low)
+    let i = 0u64
+    while i < points.len() {
+        let p = points[i]
+        if ground(p.x, p.z) is .Some(h) {
+            let d = p.y - h
+            top = kernel.max(top, d)
+            if d < least { least = d; at = p }
+        } else { known = false }
+        i += (points.len() + 19999) / 20000
+    }
+    let share = kernel.min(-least / kernel.max(high - low.y, 1.0e-6), 1.0)
+    if known && share > 0.9 && top < 0.1 * (high - low.y) { return .Buried { share: if top <= 0.0 { 1.0 } else { share }, at } }
+    if least <= TOUCH { return .Held }
+    let near = Vec.new<Placed>()
+    let below = Vec.new<Placed>()
+    let column = kernel.Bounds { min: DVec3.new(whole.min.x, -kernel.INFINITY, whole.min.z), max: whole.max }
+    for b in others {
+        let apart = kernel.check.boxes_apart(b.bounds, whole)
+        if apart <= TOUCH {
+            for a in own { if touches(shapes, a, b) { return .Held } }
+        }
+        if apart <= NEAR { near.push(b) }
+        if kernel.check.boxes_apart(b.bounds, column) <= 0.0 { below.push(b) }
+    }
+    points.sort_by { a, b => unwrap.f64_total_cmp(a.y, b.y) }
+    let count = std.num.min(points.len(), std.num.max(points.len() / 3, LOOKS))
+    i = 0
+    while i < count {
+        let p = points[i]
+        if first(shapes, below, p, -DVec3.Y, if least < kernel.INFINITY { least } else { 1.0e4 }) is .Some(hit) {
+            least = hit.0
+            at = p
+        }
+        i += (count + LOOKS - 1) / LOOKS
+    }
+    let beside = NEAR
+    for a in own {
+        for b in near {
+            if gap(shapes, a, b, beside) is .Some(g) { beside = g.0 }
+        }
+    }
+    .Floats { by: if least < kernel.INFINITY { .Some(least) } else { .None }, at, beside: if beside < NEAR { .Some(beside) } else { .None } }
+}

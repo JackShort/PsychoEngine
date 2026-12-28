@@ -1,0 +1,82 @@
+namespace world
+
+priv fn identity_project() -> Project {
+    let g = Game.default("test", "Test")
+    g.rules = "game"
+    g.terrain = .Some(Terrain.flat(0.0f32))
+    let p = Play.default()
+    p.sdk_json = .Some(r#"{"version":1}"#)
+    p.state_json = r#"{"alive":true,"speed":3}"#
+    g.play = .Some(move p)
+    let scene = SceneData.new("main")
+    let hero = Entity.new("hero", "Hero")
+    hero.driver = .Some(Driver { data: r#"{"speed":1}"# })
+    hero.body = .Some(Body.default())
+    hero.visual = .Some(VisualSpec.default())
+    scene.entities.push(move hero)
+    let project = Project.new(move g, move scene)
+    let _ = project.scripts.insert("game", "pub fn step(mut frame: pe.Frame) {}")
+    project
+}
+
+test "simulation identity separates executable changes from presentation and cache choices" {
+    let p = identity_project()
+    let id = p.program_identity()
+    let own = p.clone_project()
+    assert own.program_identity() == id
+    own.game.name = "another title"
+    own.game.cache_seeks = .Some(false)
+    own.scene.entities[0u64].name = "a localised label"
+    let visual = VisualSpec.default()
+    visual.color = "#123456"
+    own.scene.entities[0u64].visual = .Some(move visual)
+    let .Some(play) = std.mem.replace(mut own.game.play, .None) else { assert false; return }
+    play.state_json = r#"{"speed":3,"alive":true}"#
+    own.game.play = .Some(move play)
+    assert own.program_identity() == id
+    own.scene.entities[0u64].transform.translation[1u64] = 1.0f32
+    assert own.program_identity() != id
+    own.scene.entities[0u64].transform.translation[1u64] = 0.0f32
+    assert own.program_identity() == id
+    let _ = own.scripts.insert("helper", "pub fn value() -> i32 { 1 }")
+    assert own.program_identity() != id
+    let _ = own.scripts.remove("helper")
+    let _ = own.game.plugin_configs.insert("ocean", r#"{"enabled":true}"#)
+    assert own.program_identity() != id
+    let _ = own.game.plugin_configs.remove("ocean")
+    let _ = own.scene.entities[0u64].plugin_data.insert("npc.Policy", r#"{"team":"red"}"#)
+    assert own.program_identity() != id
+    let _ = own.scene.entities[0u64].plugin_data.remove("npc.Policy")
+    let _ = own.scene.entities[0u64].plugin_data.insert("world.Decal", r##"{"color":"#123456"}"##)
+    assert own.program_identity() == id
+    let changed = Body.default()
+    changed.friction = 0.182f32
+    own.scene.entities[0u64].body = .Some(move changed)
+    assert own.program_identity() != id
+    own.scene.entities[0u64].body = .Some(Body.default())
+    own.game.terrain = .Some(Terrain.flat(0.01f32))
+    assert own.program_identity() != id
+    own.game.terrain = .Some(Terrain.flat(0.0f32))
+    assert own.program_identity() == id
+    let .Some(update) = std.mem.replace(mut own.game.play, .None) else { assert false; return }
+    update.physics.gravity = [0.0f32, -1.62f32, 0.0f32]
+    own.game.play = .Some(move update)
+    assert own.program_identity() != id
+}
+
+priv fn cell_identity(cells: str) -> str {
+    let p = identity_project()
+    let play = Play.default()
+    play.levels = .Some(LevelPlan {
+        version: 1i64, initial: "main", scenes: [], shared: [], streamed: true, cell_size: 64u32, cells_json: .Some(cells.clone())
+    })
+    p.game.play = .Some(move play)
+    p.program_identity()
+}
+
+test "simulation identity excludes the optional navigation export cache" {
+    let base = cell_identity(r#"{"size":64,"stream":{"load":144}}"#)
+    assert base == cell_identity(r#"{"size":64,"stream":{"load":144,"budget":{"navigationCacheKib":16384}}}"#)
+    assert base != cell_identity(r#"{"size":64,"stream":{"load":160,"budget":{"navigationCacheKib":16384}}}"#)
+    assert base != cell_identity(r#"{"size":64,"stream":{"load":144,"budget":{"loadsPerTick":5,"navigationCacheKib":16384}}}"#)
+}

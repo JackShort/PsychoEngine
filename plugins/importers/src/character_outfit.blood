@@ -1,0 +1,224 @@
+/// Reuse the reference body's palettes. Every weighted transform must
+/// describe the same mesh at rest and preserve the mapped ancestry.
+namespace pe_importers
+
+fn ch_fixed(n: f32, digits: u64) -> str {
+    let base = if digits==6u64 { 1000000u64 } else { 100000u64 }
+    let scaled = std.f64.round(std.f64.abs(n.to_f64())*base.to_f64()).to_u64()
+    let tail = "000000${scaled%base}"
+    let sign = if n<0.0f32 { "-" } else { "" }
+    "${sign}${scaled/base}.${tail[tail.len()-digits..tail.len()]}"
+}
+
+fn ch_rest(m: art.ModelFile) -> world.RigPose {
+    let tracks = world.RigTracks { exact: m.stream.keys.clone(),packed: m.stream.packed.clone() }
+    m.model.rig.pose(tracks,.None,0.0f32,false)
+}
+
+struct ChOutfit {
+    body_fit: pe_math.Mat4
+    donor_fit: pe_math.Mat4
+    donor_pose: world.RigPose
+    explicit: Vec<Option<u64>>
+    matched: Vec<Option<u64>>
+    reverse: Vec<Option<u64>>
+    palette: Vec<bool>
+    canonical: pe_codec.SortedMap<u64>
+    tolerance: f32
+    worst: f32 = 0.0f32
+    residual: f32 = 0.0f32
+}
+
+fn ChOutfit.new(
+    body: art.ModelFile, donor: art.ModelFile, kit: ChSkeleton, place: pe_math.Mat4,
+    map: pe_codec.SortedMap<str>, tolerance: f32,
+) -> ChOutfit fails { pe_plugin.PluginError } {
+    let rig = body.model.rig
+    let src = donor.model.rig
+    let palette = Vec.filled<bool>(rig.nodes.len(),false)
+    let some = false
+    for skin in rig.skins { for j in skin.joints { palette[j]=true; some=true } }
+    if !some { fail ch_error("an outfit requires a skinned body") }
+    if map.len()>65536u64 { fail ch_error("too many explicit joint matches") }
+    let explicit = Vec.filled<Option<u64>>(src.nodes.len(),.None)
+    for i in 0u64..map.len() {
+        let name = map.keys_view()[i]
+        let dst = map.val(i).to_owned()
+        let .Some(a) = src.node(name) else { fail ch_error("unknown or ambiguous donor node ${name}") }
+        let b = if dst.starts_with("@") { kit.roles.get_cloned(dst[1u64..dst.len()]) } else { rig.node(dst) }
+        if b is .None { fail ch_error("unknown or ambiguous body node ${dst}") }
+        if explicit[a] is .Some(_) { fail ch_error("duplicate donor mapping ${name}") }
+        explicit[a] = b
+    }
+    let canonical = pe_codec.SortedMap.new<u64>()
+    for i in 0u64..palette.len() {
+        if !palette[i] { continue }
+        let key = canonical_bone_name(rig.nodes[i].name)
+        if key.is_empty() { continue }
+        let value = if canonical.contains(key) { rig.nodes.len() } else { i }
+        let _ = canonical.insert(move key,value)
+    }
+    ChOutfit {
+        body_fit: mo_correction(body.model),donor_fit: place.mul_mat4(mo_correction(donor.model))
+        donor_pose: ch_rest(donor), explicit: move explicit, palette: move palette, canonical: move canonical
+        matched: Vec.filled<Option<u64>>(src.nodes.len(),.None)
+        reverse: Vec.filled<Option<u64>>(rig.nodes.len(),.None)
+        tolerance
+    }
+}
+
+fn ChOutfit.resolve(o: ChOutfit, rig: world.Rig, donor: world.Rig, kit: ChSkeleton, src: u64) -> u64 fails { pe_plugin.PluginError } {
+    if o.explicit[src] is .Some(i) { return i }
+    let name = donor.nodes[src].name
+    if !name.is_empty() && donor.node(name)==.Some(src) && rig.node(name) is .Some(i) { return i }
+    if ch_anatomical(name) is .Some(role) && kit.roles.get_cloned(role) is .Some(i) { return i }
+    if o.canonical.get_cloned(canonical_bone_name(name)) is .Some(i) && i<rig.nodes.len() { return i }
+    fail ch_error("ambiguous or missing match for donor node #${src} (${name}). Provide an explicit map entry")
+}
+
+fn ChOutfit.joint(
+    mut o: ChOutfit, rig: world.Rig, rest: world.RigPose, donor: world.Rig, kit: ChSkeleton, src: u64,
+) -> u64 fails { pe_plugin.PluginError } {
+    if o.matched[src] is .Some(n) { return n }
+    let node = o.resolve(rig,donor,kit,src)?
+    if !o.palette[node] { fail ch_error("body node ${rig.nodes[node].name} is not in a skin palette") }
+    if o.reverse[node] is .Some(_) { fail ch_error("two weighted donor joints match body node #${node}") }
+    let a = o.donor_fit.mul_mat4(o.donor_pose.nodes[src]).w_axis.truncate()
+    let b = o.body_fit.mul_mat4(rest.nodes[node]).w_axis.truncate()
+    let error = a.distance(b)
+    if !(error<=o.tolerance) {
+        let distance = ch_fixed(error,6u64)
+        let limit = ch_fixed(o.tolerance,6u64)
+        fail ch_error("bind landmark ${donor.nodes[src].name} is ${distance} m from the body joint, exceeding ${limit} m")
+    }
+    o.worst = std.f32.max(o.worst,error)
+    o.matched[src] = .Some(node)
+    o.reverse[node] = .Some(src)
+    node
+}
+
+fn ch_remap_joints(mut vertices: Vec<art.ModelVertex>, joints: [u16]) {
+    for i in 0u64..vertices.len() {
+        let v = vertices[i]
+        for j in 0u64..4u64 { v.joints[j] = if v.weights[j]>0u8 { joints[v.joints[j].to_u64()] } else { 0u16 } }
+        vertices[i] = v
+    }
+}
+
+fn ChOutfit.bind(
+    mut o: ChOutfit, rig: world.Rig, rest: world.RigPose, donor: world.Rig, kit: ChSkeleton, mut pair: ChPair,
+) fails { pe_plugin.PluginError } {
+    let .Some(skin) = pair.skin else { fail ch_error("rigid material section needs a socket. Limit pieces for mixed donors") }
+    let source = donor.skins[skin]
+    let used = Vec.filled<bool>(source.joints.len(),false)
+    let lo = pe_math.Vec3.splat(std.f32.from_bits(0x7f7fffffu32))
+    let hi = lo.neg()
+    for layer in 0u64..2u64 {
+        let vertices = if layer==0u64 { pair.low.vertices.view_of() } else { pair.high.vertices.view_of() }
+        for v in vertices {
+            let p = pe_math.Vec3.from_array(v.pos)
+            lo=lo.min(p)
+            hi=hi.max(p)
+            for i in 0u64..4u64 {
+                if v.weights[i]==0u8 { continue }
+                let j = v.joints[i].to_u64()
+                if j>=used.len() { fail ch_error("outfit joint is outside its skin palette") }
+                used[j]=true
+            }
+        }
+    }
+    let matched = Vec.new<(u64,u64)>()
+    for i in 0u64..used.len() {
+        if used[i] { matched.push((i,o.joint(rig,rest,donor,kit,source.joints[i])?)) }
+    }
+    if matched.is_empty() { fail ch_error("outfit has no weighted joints") }
+    let palette = Vec.filled<u16>(used.len(),0u16)
+    let destination: Option<u64> = .None
+    let offsets = Vec.filled<Option<u16>>(rig.nodes.len(),.None)
+    for i in 0u64..rig.skins.len() {
+        let ids=rig.skins[i].joints
+        for k in 0u64..ids.len() {
+            if k<=65535u64 && offsets[ids[k]] is .None { offsets[ids[k]] = .Some(k.to_u16()) }
+        }
+        let found = true
+        for item in matched {
+            let .Some(to) = offsets[item.1] else { found=false; break }
+            palette[item.0]=to
+        }
+        if found { destination=.Some(i); break }
+        for node in ids { offsets[node]=.None }
+    }
+    let .Some(dest) = destination else { fail ch_error("all weighted donor joints must share a body skin") }
+    let transform = pe_math.Mat4.identity()
+    for idx in 0u64..matched.len() {
+        let a=matched[idx].0
+        let b=palette[a].to_u64()
+        let from = o.donor_fit.mul_mat4(o.donor_pose.joints[o.donor_pose.starts[skin]+a])
+        let to = o.body_fit.mul_mat4(rest.joints[rest.starts[dest]+b])
+        if !(std.f32.abs(mat4_determinant(from))>1.0e-25f32 && std.f32.abs(mat4_determinant(to))>1.0e-25f32) {
+            fail ch_error("singular outfit bind matrix")
+        }
+        if idx==0u64 { transform = loco_mat4_inverse(to).mul_mat4(from) }
+        let fitted = to.mul_mat4(transform)
+        for k in 0u64..8u64 {
+            let corner = pe_math.Vec3.new(
+                if (k&1u64)==0u64 { lo.x } else { hi.x },
+                if (k&2u64)==0u64 { lo.y } else { hi.y },
+                if (k&4u64)==0u64 { lo.z } else { hi.z },
+            )
+            let e = from.transform_point3(corner).distance(fitted.transform_point3(corner))
+            if !(e<=0.00025f32) {
+                let delta = ch_fixed(e,6u64)
+                fail ch_error("outfit skin inverse binds disagree by ${delta} m on joint ${a}")
+            }
+            o.residual=std.f32.max(o.residual,e)
+        }
+    }
+    let node: Option<u64> = .None
+    if !pair.low.targets.is_empty() {
+        let .Some(src) = pair.node else { fail ch_error("outfit morph group has no node") }
+        let to = o.resolve(rig,donor,kit,src)?
+        let .Some(di) = mo_find_morph_row(rig,to) else { fail ch_error("body lacks matching outfit morph targets") }
+        let .Some(si) = mo_find_morph_row(donor,src) else { fail ch_error("outfit morph group has no node") }
+        let a = rig.morphs[di].targets
+        let b = donor.morphs[si].targets
+        if a.len()!=b.len() { fail ch_error("outfit morph names or order do not match the body") }
+        for i in 0u64..a.len() {
+            if a[i].name!=b[i].name { fail ch_error("outfit morph names or order do not match the body") }
+        }
+        node=.Some(to)
+    }
+    pair.bake(transform)?
+    pair.node=node
+    pair.skin=.Some(dest)
+    ch_remap_joints(mut pair.low.vertices,palette.view_of())
+    ch_remap_joints(mut pair.high.vertices,palette.view_of())
+}
+
+fn ch_ancestor(rig: world.Rig, node: u64, members: [Option<u64>]) -> Option<u64> {
+    let cur = rig.nodes[node].parent
+    while cur is .Some(i) {
+        if members[i] is .Some(_) { return .Some(i) }
+        cur=rig.nodes[i].parent
+    }
+    .None
+}
+
+fn ChOutfit.finish(o: ChOutfit, rig: world.Rig, donor: world.Rig) -> std.json.Value fails { pe_plugin.PluginError } {
+    let n=0u64
+    for i in 0u64..o.matched.len() {
+        let .Some(dst) = o.matched[i] else { continue }
+        n+=1u64
+        let par: Option<u64> = match ch_ancestor(donor,i,o.matched.view_of()) { .Some(p) => o.matched[p], .None => .None }
+        if par != ch_ancestor(rig,dst,o.reverse.view_of()) {
+            fail ch_error("weighted joint ancestry differs at donor node ${donor.nodes[i].name}")
+        }
+    }
+    let alignment=std.json.object()
+    alignment.push("mode",j_str("skin"))
+    alignment.push("weightedJoints",j_u64(n))
+    alignment.push("maxLandmarkError",ch_num(o.worst))
+    alignment.push("maxBindResidual",ch_num(o.residual))
+    alignment.push("tolerance",ch_num(o.tolerance))
+    alignment.finish()
+}

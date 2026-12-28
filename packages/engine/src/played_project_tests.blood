@@ -109,8 +109,9 @@ test "what was not checked is a warning and no pass" {
         let (svc, sid) = service_playing(p)
         let answer = ask_service(mut svc, "qa.check", sid, "")
         assert part_of(answer, "verdict") == "warn"
-        assert answer.contains("\"errors\":0,\"warnings\":2,\"info\":0,\"total\":2,\"byKind\":{\"interface_unchecked\":1,\"script_unchecked\":1}")
-        assert answer.contains("\"target\":\"script/menu\"") && answer.contains("\"target\":\"ui\"")
+        assert answer.contains("\"errors\":0,\"warnings\":1,\"info\":0,\"total\":1,\"byKind\":{\"script_unchecked\":1}")
+        assert !answer.contains("interface_unchecked")
+        assert answer.contains("\"target\":\"script/menu\"")
     }
 }
 
@@ -131,5 +132,545 @@ test "a change is played at once, and the revision before it as well" {
         let before = ask_service(mut svc, "run.start", sid, ",\"revision\":\"${first}\",\"requestKey\":\"d\"")
         assert part_of(before, "digest") == start
         assert part_of(ask_service(mut svc, "qa.check", sid, ",\"revision\":\"${first}\""), "revision") == first
+    }
+}
+
+test "played_project starts and steps bell-yard, witchlight, and all example projects via read_project_playable" {
+    provide { std.sys.SystemFs } {
+        let projects: [str; 6] = [
+            "tests/fixtures/bell-yard",
+            "examples/witchlight",
+            "examples/after-hours",
+            "examples/low-signal",
+            "examples/periastron",
+            "tests/fixtures/first-game",
+        ]
+        for i in 0u64..projects.len() {
+            let dir = projects[i]
+            let .Ok(proj) = read_project_dir(dir) else {
+                std.test.assert_eq("read ${dir}", false, true)
+                continue
+            }
+            let svc = EngineService.local(dir, proj)
+            let head = head_of(svc)
+
+            let .Ok(run) = svc.start_playable_project(head, .None) else {
+                std.test.assert_eq("start_playable ${dir}", false, true)
+                continue
+            }
+            for _ in 0u32..5u32 {
+                assert run.step() is .Ok(_)
+            }
+            assert run.state.tick == 5u32 && !run.digest().is_empty()
+
+            let .Ok(scripted) = svc.start_scripted_project(head, .None) else {
+                std.test.assert_eq("start_scripted ${dir}", false, true)
+                continue
+            }
+            assert scripted.step_n(5u32) is .Ok(5u32)
+            assert !scripted.digest().is_empty()
+        }
+    }
+}
+
+test "compile_project_scripts natively compiles examples/witchlight pure-Venom game scripts" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+        let .Ok(proj) = read_project_dir("examples/witchlight") else { assert false; return }
+        let svc = EngineService.local("examples/witchlight", proj)
+        let head = head_of(svc)
+        let cache = "/tmp/pe-engine-test-played-script-cache"
+        let first = match svc.compile_project_scripts(head, cache) {
+            .Ok(c) => move c
+            .Err(f) => {
+                std.test.assert_eq("compile witchlight", "${f.code}: ${f.message}", "")
+                return
+            }
+        }
+        let (path, key) = match move first {
+            .Game { path, cache_key, .. } => (path, cache_key)
+            .Standalone { .. } => { assert false; return }
+        }
+        assert !key.is_empty() && (std.sys.Fs.exists(path) catch { _ => false })
+
+        let second = match svc.compile_project_scripts(head, cache) {
+            .Ok(c) => move c
+            .Err(f) => {
+                std.test.assert_eq("compile witchlight cached", "${f.code}: ${f.message}", "")
+                return
+            }
+        }
+        match move second {
+            .Game { path: p2, cache_key: k2, cache_hit } => {
+                std.test.assert_eq("cached_path", p2, path)
+                std.test.assert_eq("cached_key", k2, key)
+                assert cache_hit
+            }
+            .Standalone { .. } => assert false
+        }
+    }
+}
+
+test "start_compiled_standalone compiles and steps a real standalone Venom gameplay script live" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw } {
+        let .Ok(proj) = read_project_dir("tests/fixtures/bell-yard") else { assert false; return }
+        let live_script = r#"pub fn step(state: str, input: str) -> Result<str, str> {
+    let cs = std.json.Cursor.new(state)
+    let ticks = cs.u64_or("ticks", 0u64) catch { _ => 0u64 }
+    let next_ticks = ticks + 1u64
+    let boosted = input.contains("\"boost\":true")
+    let y = 2.0f32 + next_ticks.to_f32()
+    let bonus = if boosted { 10u64 } else { 0u64 }
+    let score = next_ticks + bonus
+    .Ok("{\"state\":{\"ticks\":${next_ticks},\"score\":${score}},\"actors\":{\"ball\":{\"translation\":[0.0,${y},5.0],\"velocity\":[0.0,1.5,-2.0]}},\"events\":[{\"kind\":\"rung\",\"detail\":{\"step\":${next_ticks}}}],\"sounds\":[\"throw\"],\"ui\":{\"ticks\":${next_ticks},\"score\":${score}}}")
+}
+"#
+        assert proj.put_record("scripts/game.venom", .Some(live_script)) is .Ok(_)
+        let svc = EngineService.local("tests/fixtures/bell-yard", proj)
+        let head = head_of(svc)
+        let cache = "/tmp/pe-engine-test-played-script-cache"
+
+        let live = match svc.start_compiled_standalone(head, .None, cache) {
+            .Ok(r) => move r
+            .Err(f) => {
+                std.test.assert_eq("start_compiled_standalone", "${f.code}: ${f.message}", "")
+                return
+            }
+        }
+        assert live.step_with_input("{}") is .Ok(1u32)
+        assert live.step_with_input("{\"boost\":true}") is .Ok(2u32)
+        assert live.step_with_input("{}") is .Ok(3u32)
+        std.test.assert_eq("total_calls", live.session.total_calls, 3u64)
+        std.test.assert_eq("tick", live.run.state.tick, 3u32)
+        assert live.run.module.state_json.contains("\"ticks\":3")
+        assert live.run.module.state_json.contains("\"score\":3")
+        assert live.run.state.play.ui_json.contains("\"ticks\":3")
+
+        let has_rung = false
+        let has_audio = false
+        for i in 0u64..live.run.events.len() {
+            if live.run.events[i].kind == "game.rung" { has_rung = true }
+            if live.run.events[i].kind == "audio" && live.run.events[i].detail.contains("throw") { has_audio = true }
+        }
+        assert has_rung && has_audio
+        live.close()
+    }
+}
+
+priv fn planned_film_light_lumens(keys: [(f64, f64, str)], seconds: f64) -> f64 {
+    let after: Option<u64> = .None
+    for i in 0u64..keys.len() {
+        if keys[i].0 > seconds {
+            after = .Some(i)
+            break
+        }
+    }
+    let .Some(ni) = after else { return 0.0 }
+    let ai = if ni > 0u64 { ni - 1u64 } else { 0u64 }
+    let a = keys[ai]
+    let b = keys[ni]
+    let num = if seconds - a.0 > 0.0 { seconds - a.0 } else { 0.0 }
+    a.1 + (b.1 - a.1) * num / (b.0 - a.0)
+}
+
+priv fn pop_light_lumens(mut svc: EngineService, sid: str, run_id: str) -> f64 needs { std.test.Asserts } {
+    let raw = ask_service(mut svc, "play.actors", sid, ",\"run\":\"${run_id}\",\"id\":\"pop-light\",\"fields\":[\"light\"]")
+    let .Ok(obj) = parse_json_obj(raw) else {
+        std.test.assert_eq("play.actors parse", raw, "")
+        return -1.0
+    }
+    let .Some(.List { items }) = obj.get_view("rows") else {
+        std.test.assert_eq("play.actors rows", raw, "")
+        return -1.0
+    }
+    assert items.len() == 1u64
+    let .Some(light) = items[0u64].get_view("light") else {
+        std.test.assert_eq("play.actors light", raw, "")
+        return -1.0
+    }
+    match light.get_view("lumens") {
+        .Some(v) => v.as_f64() ?? -1.0
+        .None => -1.0
+    }
+}
+
+priv fn fluid_pop_project(emitter_rate: f64) -> Project needs { std.test.Asserts, std.sys.Fs } {
+    let p = Project.blank("fluid-pop", "Fluid Pop")
+    let game_json = r#"{
+  "schema": 1,
+  "id": "fluid-pop",
+  "name": "Fluid Pop",
+  "scene": "main",
+  "seed": 1,
+  "tickLimit": 600,
+  "rules": "game",
+  "environment": {
+    "sun": [-0.5, 0.8, -0.3],
+    "sunStrength": 3.0,
+    "fog": 0.0,
+    "exposure": 1.0,
+    "wind": 0.0,
+    "clouds": 0.0,
+    "rain": 0.0,
+    "waterY": -100.0,
+    "vegetation": 0.0,
+    "dayCycle": 0.0,
+    "terrainSeed": 1
+  },
+  "play": {
+    "state": {},
+    "sdk": {
+      "version": 1,
+      "behaviors": {
+        "film-light": {
+          "script": "film-light",
+          "read": ["Emitter"],
+          "write": ["Light"],
+          "params": {
+            "type": "object",
+            "properties": {
+              "effect": { "type": "string", "default": "" },
+              "keys": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "at": { "type": "number" },
+                    "lumens": { "type": "number" },
+                    "color": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "state": {
+            "type": "object",
+            "properties": {
+              "from": { "type": "integer", "default": -1 },
+              "on": { "type": "boolean", "default": false }
+            }
+          }
+        }
+      }
+    }
+  }
+}"#
+    let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Camera\",\"components\":{\"Transform\":{\"translation\":[0,2,6]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}},{\"id\":\"pop\",\"name\":\"pop\",\"components\":{\"Transform\":{\"translation\":[0,1,0]},\"Emitter\":{\"kind\":\"smoke\",\"rate\":${emitter_rate},\"color\":\"#ffffff\"},\"Driver\":{}}},{\"id\":\"pop-light\",\"name\":\"pop-light\",\"components\":{\"Transform\":{\"translation\":[0,1.4,0]},\"Light\":{\"color\":\"#ffaa44\",\"lumens\":0,\"radius\":14},\"Driver\":{\"bindings\":{\"light\":{\"module\":\"film-light\",\"params\":{\"effect\":\"pop\",\"keys\":[{\"at\":0.0,\"lumens\":12.0,\"color\":\"#ff8822\"},{\"at\":0.05,\"lumens\":80.0,\"color\":\"#ffcc55\"},{\"at\":0.15,\"lumens\":120.0,\"color\":\"#ffee99\"},{\"at\":0.4,\"lumens\":45.0,\"color\":\"#ff9933\"},{\"at\":0.8,\"lumens\":0.0,\"color\":\"#ff6611\"}]}}}}}}]}"
+    // Exercise the shipped game program, including its typed state and
+    // interpolation, with the same compiler and plugin dispatch as a player.
+    let film_light_src = std.sys.Fs.read_text("plugins/fluid-studio/src/author/film-light.venom") catch { _ => "" }
+    assert !film_light_src.is_empty()
+    assert p.put_record("game.json", .Some(game_json)) is .Ok(_)
+    assert p.put_record("scenes/main.scene.json", .Some(scene_json)) is .Ok(_)
+    assert p.put_record("scripts/film-light.venom", .Some(film_light_src)) is .Ok(_)
+    p
+}
+
+priv fn ask_compiled_service(mut svc: EngineService, op: str, sid: str, more: str) -> str needs { std.test.Asserts, Errands, std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
+    let args = "{\"session\":\"${sid}\"${more}}"
+    match svc.run_compiled_op_with_host("", op, args) {
+        .Ok(answer) => move answer
+        .Err(f) => {
+            std.test.assert_eq(op, f.message, "")
+            ""
+        }
+    }
+}
+
+test "fluid_studio pop-light film-light.venom animates lumens across ticks via run.start, run.step, play.actors, seek, fork, and snapshot" {
+    provide { Errands.Folderless, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe } {
+        let (svc, sid) = service_playing(fluid_pop_project(1.0))
+        defer { svc.close_all_compiled_runs() }
+        let keys: [(f64, f64, str); 5] = [
+            (0.0, 12.0, "#ff8822"),
+            (0.05, 80.0, "#ffcc55"),
+            (0.15, 120.0, "#ffee99"),
+            (0.4, 45.0, "#ff9933"),
+            (0.8, 0.0, "#ff6611"),
+        ]
+        let peak = 120.0
+        let start_ans = ask_compiled_service(mut svc, "run.start", sid, ",\"seat\":0,\"requestKey\":\"once\"")
+        let run_id = part_of(start_ans, "run")
+        assert !run_id.is_empty()
+
+        let ticks: [u32; 6] = [1u32, 4u32, 8u32, 15u32, 30u32, 70u32]
+        let now = 0u32
+        let max_seen = 0.0
+        let seen_8 = 0.0
+        let seen_15 = 0.0
+        let snap_8 = ""
+        for i in 0u64..ticks.len() {
+            let then = ticks[i]
+            let delta = then - now
+            let stepped = ask_compiled_service(mut svc, "run.step", sid, ",\"run\":\"${run_id}\",\"expectedTick\":${now},\"ticks\":${delta},\"requestKey\":\"once-${then}\"")
+            assert stepped.contains("\"tick\":${then},")
+            let lum = pop_light_lumens(mut svc, sid, run_id)
+            let want = planned_film_light_lumens(keys, (then - 1u32).to_f64() / 60.0)
+            assert std.f64.abs(lum - want) / peak < 0.01
+            if lum > max_seen { max_seen = lum }
+            if then == 8u32 {
+                seen_8 = lum
+                snap_8 = part_of(ask_compiled_service(mut svc, "run.snapshot", sid, ",\"run\":\"${run_id}\",\"name\":\"t8\",\"requestKey\":\"snap-8\""), "snapshot")
+            }
+            if then == 15u32 { seen_15 = lum }
+            if then == 70u32 { assert lum == 0.0 }
+            now = then
+        }
+        assert max_seen > peak * 0.3 && !snap_8.is_empty()
+
+        // Fork at tick 4 and advance 11 ticks -> tick 15 must match seen_15 exactly
+        let fork_ans = ask_compiled_service(mut svc, "run.fork", sid, ",\"run\":\"${run_id}\",\"tick\":4,\"requestKey\":\"fork-4\"")
+        let fork_id = part_of(fork_ans, "run")
+        assert !fork_id.is_empty()
+        let _ = ask_compiled_service(mut svc, "run.step", sid, ",\"run\":\"${fork_id}\",\"expectedTick\":4,\"ticks\":11,\"requestKey\":\"fork-step\"")
+        assert std.f64.abs(pop_light_lumens(mut svc, sid, fork_id) - seen_15) < 0.001
+
+        // Seek back to tick 8 -> must match seen_8 exactly
+        let _ = ask_compiled_service(mut svc, "run.seek", sid, ",\"run\":\"${run_id}\",\"tick\":8,\"requestKey\":\"seek-8\"")
+        assert std.f64.abs(pop_light_lumens(mut svc, sid, run_id) - seen_8) < 0.001
+
+        // Restore snapshot at tick 8 from tick 70 -> must match seen_8 exactly
+        let _ = ask_compiled_service(mut svc, "run.step", sid, ",\"run\":\"${run_id}\",\"ticks\":62,\"requestKey\":\"back-70\"")
+        assert pop_light_lumens(mut svc, sid, run_id) == 0.0
+        let _ = ask_compiled_service(mut svc, "run.restore", sid, ",\"run\":\"${run_id}\",\"snapshot\":\"${snap_8}\",\"requestKey\":\"restore-8\"")
+        assert std.f64.abs(pop_light_lumens(mut svc, sid, run_id) - seen_8) < 0.001
+
+        // When emitter rate is 0, lamp stays dark (0 lumens)
+        let (svc_off, sid_off) = service_playing(fluid_pop_project(0.0))
+        defer { svc_off.close_all_compiled_runs() }
+        let off_run = part_of(ask_compiled_service(mut svc_off, "run.start", sid_off, ",\"seat\":0,\"requestKey\":\"off\""), "run")
+        let _ = ask_compiled_service(mut svc_off, "run.step", sid_off, ",\"run\":\"${off_run}\",\"ticks\":29,\"requestKey\":\"off-29\"")
+        assert pop_light_lumens(mut svc_off, sid_off, off_run) == 0.0
+    }
+}
+
+test "run.start and run.step play bell-yard pure-Venom script matching route.play and player_bg.wasm bit-for-bit" {
+    provide { std.sys.SystemFs } {
+        let .Ok(proj) = read_project_dir("tests/fixtures/bell-yard") else { assert false; return }
+        let (svc, sid) = service_playing(proj)
+        let expected_sim = "16729bcd0f8993f659458b3b82ca975989acc88a407a5a53a19b84f9bde3ffb0"
+        let expected_miss = "375b9e3976a5d94b8759977469463e9da32a424faf7995aa100413970738f67b"
+        let expected_ring = "5b0ebd1d639d486dff33398872bf81d94ec780974ccbdb14ffee713097daa5ff"
+
+        // Miss route via standard run.start + run.input + run.step
+        let miss_start = ask_service(mut svc, "run.start", sid, ",\"seat\":0,\"requestKey\":\"by-m-start\"")
+        std.test.assert_eq("miss simulation", part_of(miss_start, "simulation"), expected_sim)
+        let miss_id = part_of(miss_start, "run")
+        let _ = ask_service(mut svc, "run.input", sid, ",\"run\":\"${miss_id}\",\"id\":\"p0\",\"tick\":1,\"input\":{\"throw\":1},\"requestKey\":\"by-m-i0\"")
+        let _ = ask_service(mut svc, "run.input", sid, ",\"run\":\"${miss_id}\",\"id\":\"p1\",\"tick\":9,\"input\":{},\"requestKey\":\"by-m-i1\"")
+        let miss_end = ask_service(mut svc, "run.step", sid, ",\"run\":\"${miss_id}\",\"ticks\":130,\"requestKey\":\"by-m-step\"")
+        std.test.assert_eq("miss digest", part_of(miss_end, "digest"), expected_miss)
+
+        // Ring route via standard run.start + run.input + run.step + seek replay
+        let ring_start = ask_service(mut svc, "run.start", sid, ",\"seat\":0,\"requestKey\":\"by-r-start\"")
+        let ring_id = part_of(ring_start, "run")
+        let _ = ask_service(mut svc, "run.input", sid, ",\"run\":\"${ring_id}\",\"id\":\"p0\",\"tick\":1,\"input\":{\"throw\":1},\"requestKey\":\"by-r-i0\"")
+        let _ = ask_service(mut svc, "run.input", sid, ",\"run\":\"${ring_id}\",\"id\":\"p1\",\"tick\":41,\"input\":{},\"requestKey\":\"by-r-i1\"")
+        let ring_end = ask_service(mut svc, "run.step", sid, ",\"run\":\"${ring_id}\",\"ticks\":130,\"requestKey\":\"by-r-step\"")
+        std.test.assert_eq("ring digest", part_of(ring_end, "digest"), expected_ring)
+
+        let events = ask_service(mut svc, "run.events", sid, ",\"run\":\"${ring_id}\",\"limit\":200")
+        assert events.contains("\"kind\":\"game.rung\"") && events.contains("\"kind\":\"audio\"") && events.contains("bell")
+
+        let _ = ask_service(mut svc, "run.seek", sid, ",\"run\":\"${ring_id}\",\"tick\":50,\"requestKey\":\"by-r-seek\"")
+        let replayed = ask_service(mut svc, "run.step", sid, ",\"run\":\"${ring_id}\",\"ticks\":80,\"requestKey\":\"by-r-replay\"")
+        std.test.assert_eq("ring seek+step digest", part_of(replayed, "digest"), expected_ring)
+    }
+}
+
+test "run.start accepts play.sdk, play.levels, continuous audio graphs, and all real example projects" {
+    provide { std.sys.SystemFs } {
+        let projects: [str; 6] = [
+            "tests/fixtures/bell-yard",
+            "examples/witchlight",
+            "examples/after-hours",
+            "examples/low-signal",
+            "examples/periastron",
+            "tests/fixtures/first-game",
+        ]
+        for i in 0u64..projects.len() {
+            let dir = projects[i]
+            let .Ok(proj) = read_project_dir(dir) else {
+                std.test.assert_eq("read ${dir}", false, true)
+                continue
+            }
+            let (svc, sid) = service_playing(proj)
+            let start = ask_service(mut svc, "run.start", sid, ",\"seat\":0,\"requestKey\":\"s-${i}\"")
+            let rid = part_of(start, "run")
+            if rid.is_empty() {
+                std.test.assert_eq("run.start ${dir}", start, "")
+                continue
+            }
+            let stepped = ask_service(mut svc, "run.step", sid, ",\"run\":\"${rid}\",\"ticks\":5,\"requestKey\":\"st-${i}\"")
+            assert stepped.contains("\"tick\":5,")
+        }
+
+        // Project with play.sdk + continuous audio graph + play.levels starts cleanly via run.start
+        let p = Project.blank("full-features", "Full Features")
+        let game_json = r#"{
+  "schema": 1,
+  "id": "full-features",
+  "name": "Full Features",
+  "scene": "main",
+  "seed": 1,
+  "tickLimit": 600,
+  "rules": "game",
+  "environment": {
+    "sun": [-0.5, 0.8, -0.3],
+    "sunStrength": 3.0,
+    "fog": 0.0,
+    "exposure": 1.0,
+    "wind": 0.0,
+    "clouds": 0.0,
+    "rain": 0.0,
+    "waterY": -100.0,
+    "vegetation": 0.0,
+    "dayCycle": 0.0,
+    "terrainSeed": 1
+  },
+  "play": {
+    "state": {},
+    "sdk": { "version": 1 },
+    "controls": { "move": false, "look": false },
+    "levels": {
+      "version": 1,
+      "initial": "start",
+      "shared": ["camera"],
+      "scenes": { "start": {} }
+    },
+    "audio": {
+      "graphs": {
+        "motor": {
+          "continuous": true,
+          "bus": "effects",
+          "gain": 0.35,
+          "nodes": [{ "type": "oscillator", "id": "hum", "hz": 450 }]
+        }
+      }
+    }
+  }
+}"#
+        let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Camera\",\"components\":{\"Transform\":{\"translation\":[0,2,6]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}}]}"
+        assert p.put_record("game.json", .Some(game_json)) is .Ok(_)
+        assert p.put_record("scenes/main.scene.json", .Some(scene_json)) is .Ok(_)
+        let (svc, sid) = service_playing(p)
+        let started = ask_service(mut svc, "run.start", sid, ",\"seat\":0,\"requestKey\":\"ff-start\"")
+        let rid = part_of(started, "run")
+        assert !rid.is_empty()
+        let stepped = ask_service(mut svc, "run.step", sid, ",\"run\":\"${rid}\",\"ticks\":10,\"requestKey\":\"ff-step\"")
+        assert stepped.contains("\"tick\":10,")
+    }
+}
+
+test "run.start still refuses always-Err scripts, JS/Psychoscript, and unknown plugins" {
+    provide { std.sys.SystemFs } {
+        // live-desktop.test.mjs / live-player.test.mjs negative case: .Ok( -> .Err(
+        let (svc_err, sid_err) = service_playing(changed_game("scripts/game.venom", ".Ok(", ".Err("))
+        let err_ans = ask_service(mut svc_err, "run.start", sid_err, ",\"requestKey\":\"err\"")
+        assert err_ans.starts_with("project_not_playable\n")
+        assert err_ans.contains("\"path\":\"scripts/game\"")
+        assert err_ans.contains("this version can only play a script that gives its state back as it is")
+
+        // Non-Venom JS/Psychoscript is refused cleanly
+        let p_js = changed_game("", "", "")
+        assert p_js.put_record("scripts/game.venom", .Some("return { step: f => ({ sounds: [] }) }")) is .Ok(_)
+        let (svc_js, sid_js) = service_playing(p_js)
+        let js_ans = ask_service(mut svc_js, "run.start", sid_js, ",\"requestKey\":\"js\"")
+        assert js_ans.starts_with("project_not_playable\n")
+        assert js_ans.contains("\"path\":\"scripts/game\"")
+        assert js_ans.contains("a .venom rules script needs a `pub fn step(...)` or `pub fn run(...)` entrypoint")
+
+        // Unknown plugin is still refused cleanly
+        let p_plug = changed_game("game.json", "\"rules\": \"game\",", "\"rules\": \"game\", \"pluginConfigs\": {\"herd\": {\"enabled\": true}},")
+        let (svc_plug, sid_plug) = service_playing(p_plug)
+        let plug_ans = ask_service(mut svc_plug, "run.start", sid_plug, ",\"requestKey\":\"plug\"")
+        assert plug_ans.starts_with("project_not_playable\n")
+        assert plug_ans.contains("\"path\":\"game.pluginConfigs.herd\"")
+    }
+}
+
+test "agent cadence flow: rhythm + cadence 1.0.0 + kit.generate + route.play + upgrade 2.0.0 + revision.revert" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.ScriptDlRaw } {
+        let p = Project.blank("blank", "Blank")
+        let (svc, sid) = service_playing(p)
+        let head = head_of(svc)
+
+        let rhythm_kit = std.sys.Fs.read_text("kits/cadence/rhythm.json") catch { _ => "" }
+        let cadence_v1 = std.sys.Fs.read_text("kits/cadence/1.0.0.json") catch { _ => "" }
+        let cadence_v2 = std.sys.Fs.read_text("kits/cadence/2.0.0.json") catch { _ => "" }
+        assert !rhythm_kit.is_empty() && !cadence_v1.is_empty() && !cadence_v2.is_empty()
+
+        // 1. Install rhythm@1.0.0 then cadence@1.0.0
+        let dep_raw = ask_service(mut svc, "kit.apply", sid, ",\"manifest\":${rhythm_kit},\"base\":\"${head}\",\"requestKey\":\"cad-rhythm\"")
+        let dep_rev = part_of(dep_raw, "revision")
+        assert !dep_rev.is_empty()
+
+        let v1_raw = ask_service(mut svc, "kit.apply", sid, ",\"manifest\":${cadence_v1},\"base\":\"${dep_rev}\",\"requestKey\":\"cad-v1\"")
+        let v1_rev = part_of(v1_raw, "revision")
+        assert !v1_rev.is_empty()
+        assert ask_service(mut svc, "kit.describe", sid, ",\"id\":\"cadence\"").contains("\"version\":\"1.0.0\"")
+
+        // 2. Generate 3 markers via `kit.generate("cadence", "line", {count:3, space:1.5})` and commit via `scene.patch`
+        let gen_raw = match svc.kit_generate("{\"session\":\"${sid}\",\"id\":\"cadence\",\"generator\":\"line\",\"params\":{\"count\":3,\"space\":1.5}}") {
+            .Ok(s) => s
+            .Err(f) => { std.test.assert_eq("cadence kit.generate", f.message, ""); return }
+        }
+        let .Ok(gen_obj) = parse_json_obj(gen_raw) else { assert false; return }
+        let .Some(ops_json) = j_field_json(gen_obj, "ops") else { assert false; return }
+        let edit_raw = ask_service(mut svc, "scene.patch", sid, ",\"base\":\"${v1_rev}\",\"ops\":${ops_json},\"requestKey\":\"cad-apply\"")
+        let edit_rev = part_of(edit_raw, "revision")
+        assert !edit_rev.is_empty()
+
+        // 3. Prove `cadence.smoke` on v1.0.0 (`ticks` field): must pass with 6 `game.beat` events and retain evidence!
+        let r1_raw = ask_service(mut svc, "route.play", sid, ",\"route\":\"cadence.smoke\",\"runner\":\"native\",\"requestKey\":\"cad1-smoke\"")
+        let .Ok(r1) = parse_json_obj(r1_raw) else { std.test.assert_eq("r1 parse", r1_raw, ""); return }
+        std.test.assert_eq("cadence1 verdict: ${r1_raw}", j_opt_str(r1, "verdict") ?? "", "pass")
+        assert !(j_opt_str(r1, "evidence") ?? "").is_empty()
+        assert r1_raw.contains("\"ticks\":26")
+        assert (match r1.get_view("events") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }) >= 7u64
+
+        // Also verify live `run.start` + `run.step` + `run.events` + `play.bindings` on cadence v1.0.0
+        let run1_raw = ask_service(mut svc, "run.start", sid, ",\"seat\":0,\"requestKey\":\"cad1-run\"")
+        let run1_id = part_of(run1_raw, "run")
+        assert !run1_id.is_empty()
+        let step1_raw = ask_service(mut svc, "run.step", sid, ",\"run\":\"${run1_id}\",\"ticks\":26,\"requestKey\":\"cad1-step\"")
+        assert step1_raw.contains("\"tick\":26,")
+        let ev1_raw = ask_service(mut svc, "run.events", sid, ",\"run\":\"${run1_id}\",\"limit\":64")
+        let .Ok(ev1_obj) = parse_json_obj(ev1_raw) else { assert false; return }
+        let beat_count = 0u64
+        if ev1_obj.get_view("rows") is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                if (j_opt_str(items[i], "kind") ?? "") == "game.beat" { beat_count += 1u64 }
+            }
+        }
+        std.test.assert_eq("cadence1 run.events game.beat", beat_count, 6u64)
+        let bind1_raw = ask_service(mut svc, "play.bindings", sid, ",\"run\":\"${run1_id}\"")
+        assert bind1_raw.contains("\"beats\":2")
+
+        // 4. Upgrade cadence 1.0.0 -> 2.0.0 (`ticks` -> `elapsed`) and prove `cadence.smoke` passes!
+        let up_raw = ask_service(mut svc, "kit.apply", sid, ",\"manifest\":${cadence_v2},\"base\":\"${edit_rev}\",\"requestKey\":\"cad-v2\"")
+        let up_rev = part_of(up_raw, "revision")
+        assert !up_rev.is_empty() && up_raw.contains("\"migrated\":")
+        let q2_raw = ask_service(mut svc, "scene.query", sid, ",\"component\":\"Driver\"")
+        assert q2_raw.contains("\"elapsed\":0") && !q2_raw.contains("\"ticks\":0")
+
+        let r2_raw = ask_service(mut svc, "route.play", sid, ",\"route\":\"cadence.smoke\",\"runner\":\"native\",\"requestKey\":\"cad2-smoke\"")
+        let .Ok(r2) = parse_json_obj(r2_raw) else { std.test.assert_eq("r2 parse", r2_raw, ""); return }
+        std.test.assert_eq("cadence2 verdict", j_opt_str(r2, "verdict") ?? "", "pass")
+        assert !(j_opt_str(r2, "evidence") ?? "").is_empty()
+        assert (match r2.get_view("events") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }) >= 7u64
+
+        // 5. Revert upgrade via `revision.revert` (back to 1.0.0, `elapsed` -> `ticks`) and prove `cadence.smoke` passes!
+        let undo_raw = ask_service(mut svc, "revision.revert", sid, ",\"base\":\"${up_rev}\",\"revision\":\"${up_rev}\",\"requestKey\":\"cad-rollback\"")
+        let undo_rev = part_of(undo_raw, "revision")
+        assert !undo_rev.is_empty()
+        assert ask_service(mut svc, "kit.describe", sid, ",\"id\":\"cadence\"").contains("\"version\":\"1.0.0\"")
+        let q3_raw = ask_service(mut svc, "scene.query", sid, ",\"component\":\"Driver\"")
+        assert q3_raw.contains("\"ticks\":0") && !q3_raw.contains("\"elapsed\":0")
+
+        let r3_raw = ask_service(mut svc, "route.play", sid, ",\"route\":\"cadence.smoke\",\"runner\":\"native\",\"requestKey\":\"cad3-smoke\"")
+        let .Ok(r3) = parse_json_obj(r3_raw) else { std.test.assert_eq("r3 parse", r3_raw, ""); return }
+        std.test.assert_eq("rollback verdict", j_opt_str(r3, "verdict") ?? "", "pass")
+        assert !(j_opt_str(r3, "evidence") ?? "").is_empty()
+        assert (match r3.get_view("events") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }) >= 7u64
     }
 }

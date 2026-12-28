@@ -1,0 +1,432 @@
+/// Real `world.Run.start_with` integration tests for `pe_crowds.Sim<O>` AND unified
+/// 3-plugin co-execution (`pe_navigation.Sim` + `pe_npc.Sim` + `pe_crowds.Sim`) inside
+/// one deterministic `world.Run`, verifying topological ordering, zero-copy `BodyRef`
+/// steering & contact collection, real `world.Terrain` + `NavProvider` coupling,
+/// baked `pe_walk.NavMesh` surface import, real WGSL render passes (zero stand-in shaders),
+/// real `AuthorCtx` project storage, and bit-exact snapshot/restore/seek/fork replay!
+namespace pe_crowds
+
+// ============================================================================
+// Unified 3-Plugin Set (`pe_crowds.Sim` + `pe_npc.Sim` + `pe_navigation.Sim`)
+// Registered in reverse order to prove topological dependency resolution!
+// ============================================================================
+
+priv struct TrioOthers {
+    nav: Option<pe_navigation.SimState>
+}
+
+impl world.PluginServices for TrioOthers {
+    fn walkable(s: TrioOthers, point: pe_math.Vec3) -> Option<bool> {
+        match s.nav { .Some(n) => world.PluginServices.walkable(n, point), .None => .None }
+    }
+    fn floor(s: TrioOthers, from: pe_math.Vec3, to: pe_math.Vec3) -> Option<f32> {
+        match s.nav { .Some(n) => world.PluginServices.floor(n, from, to), .None => .None }
+    }
+    fn has_profile(s: TrioOthers, profile: str) -> bool {
+        match s.nav { .Some(n) => world.PluginServices.has_profile(n, profile), .None => false }
+    }
+}
+
+priv struct TrioSet {
+    order: Vec<u64>
+    crowds: Option<SimState>
+    npc: Option<pe_npc.SimState>
+    nav: Option<pe_navigation.SimState>
+}
+
+priv fn TrioSet.new() -> TrioSet {
+    TrioSet { order: Vec.new<u64>(), crowds: .None, npc: .None, nav: .None }
+}
+
+impl world.PluginSet for TrioSet {
+    fn start(
+        _like: TrioSet, project: world.Project, seed: u32, terrain: world.Terrain,
+    ) -> Result<TrioSet, Vec<world.Issue>> {
+        let issues = Vec.new<world.Issue>()
+        let roll = world.PluginRoll.new()
+        // Register crowds (0) and npc (1) BEFORE navigation (2) — topo sort MUST put 2 first!
+        roll.enter(Sim<TrioOthers> {}, project, mut issues)
+        roll.enter(pe_npc.Sim<TrioOthers> {}, project, mut issues)
+        roll.enter(pe_navigation.Sim<TrioOthers> {}, project, mut issues)
+        let order = roll.order(project, mut issues)
+        let cr_st: Option<SimState> = if roll.active[0u64] { world.start_plugin(Sim<TrioOthers> {}, project, seed, terrain, mut issues) } else { .None }
+        let npc_st: Option<pe_npc.SimState> = if roll.active[1u64] { world.start_plugin(pe_npc.Sim<TrioOthers> {}, project, seed, terrain, mut issues) } else { .None }
+        let nav_st: Option<pe_navigation.SimState> = if roll.active[2u64] { world.start_plugin(pe_navigation.Sim<TrioOthers> {}, project, seed, terrain, mut issues) } else { .None }
+        if !issues.is_empty() { return .Err(move issues) }
+        .Ok(TrioSet { order: move order, crowds: move cr_st, npc: move npc_st, nav: move nav_st })
+    }
+
+    fn duplicate(s: TrioSet) -> TrioSet {
+        let cr_copy: Option<SimState> = match s.crowds {
+            .Some(st) => match world.PluginServices.without_tables(st) {
+                .Some(c) => { c.tables = st.tables.clone_tables(); .Some(move c) }
+                .None => .None
+            }
+            .None => .None
+        }
+        let npc_copy: Option<pe_npc.SimState> = match s.npc {
+            .Some(st) => match world.PluginServices.without_tables(st) {
+                .Some(c) => { c.tables = st.tables.clone_tables(); .Some(move c) }
+                .None => .None
+            }
+            .None => .None
+        }
+        let nav_copy: Option<pe_navigation.SimState> = match s.nav {
+            .Some(st) => match world.PluginServices.without_tables(st) {
+                .Some(c) => {
+                    if st.keeper is .Some(k) { c.keeper = .Some(pe_walk.MeshKeeper.new(k.mesh().clone_mesh())) }
+                    .Some(move c)
+                }
+                .None => .None
+            }
+            .None => .None
+        }
+        TrioSet { order: s.order.clone(), crowds: move cr_copy, npc: move npc_copy, nav: move nav_copy }
+    }
+
+    fn copy_without_tables(s: TrioSet) -> TrioSet {
+        let cr_copy: Option<SimState> = match s.crowds { .Some(st) => world.PluginServices.without_tables(st), .None => .None }
+        let npc_copy: Option<pe_npc.SimState> = match s.npc { .Some(st) => world.PluginServices.without_tables(st), .None => .None }
+        let nav_copy: Option<pe_navigation.SimState> = match s.nav { .Some(st) => world.PluginServices.without_tables(st), .None => .None }
+        TrioSet { order: s.order.clone(), crowds: move cr_copy, npc: move npc_copy, nav: move nav_copy }
+    }
+
+    fn move_tables(mut s: TrioSet, mut from: TrioSet) {
+        if s.crowds.take() is .Some(a) {
+            if from.crowds.take() is .Some(b) {
+                world.PluginServices.take_tables(mut a, mut b)
+                from.crowds = .Some(move b)
+            }
+            s.crowds = .Some(move a)
+        }
+        if s.npc.take() is .Some(a) {
+            if from.npc.take() is .Some(b) {
+                world.PluginServices.take_tables(mut a, mut b)
+                from.npc = .Some(move b)
+            }
+            s.npc = .Some(move a)
+        }
+        if s.nav.take() is .Some(a) {
+            if from.nav.take() is .Some(b) {
+                world.PluginServices.take_tables(mut a, mut b)
+                from.nav = .Some(move b)
+            }
+            s.nav = .Some(move a)
+        }
+    }
+
+    fn run(
+        mut s: TrioSet, phase: pe_plugin.SimPhase, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<(), str> {
+        for i in 0u64..s.order.len() {
+            let slot = s.order[i]
+            if slot == 2u64 {
+                if s.nav.take() is .Some(st) {
+                    let others = TrioOthers { nav: .None }
+                    let r = world.run_plugin(pe_navigation.Sim<TrioOthers> {}, mut st, phase, at, terrain, others, mut physics, mut poses)
+                    s.nav = .Some(move st)
+                    r?
+                }
+            } else if slot == 1u64 {
+                if s.npc.take() is .Some(st) {
+                    let nav_snap: Option<pe_navigation.SimState> = match s.nav { .Some(n) => world.PluginServices.without_tables(n), .None => .None }
+                    let others = TrioOthers { nav: move nav_snap }
+                    let r = world.run_plugin(pe_npc.Sim<TrioOthers> {}, mut st, phase, at, terrain, others, mut physics, mut poses)
+                    s.npc = .Some(move st)
+                    r?
+                }
+            } else if slot == 0u64 {
+                if s.crowds.take() is .Some(st) {
+                    let nav_snap: Option<pe_navigation.SimState> = match s.nav { .Some(n) => world.PluginServices.without_tables(n), .None => .None }
+                    let others = TrioOthers { nav: move nav_snap }
+                    let r = world.run_plugin(Sim<TrioOthers> {}, mut st, phase, at, terrain, others, mut physics, mut poses)
+                    s.crowds = .Some(move st)
+                    r?
+                }
+            }
+        }
+        .Ok(())
+    }
+
+    fn refresh(mut s: TrioSet, terrain: world.Terrain, physics: world.Physics, poses: world.Poses) -> Result<(), str> {
+        for i in 0u64..s.order.len() {
+            let slot = s.order[i]
+            if slot == 2u64 {
+                if s.nav.take() is .Some(st) {
+                    let r = world.refresh_plugin(pe_navigation.Sim<TrioOthers> {}, mut st, terrain, physics, poses)
+                    s.nav = .Some(move st); r?
+                }
+            } else if slot == 1u64 {
+                if s.npc.take() is .Some(st) {
+                    let r = world.refresh_plugin(pe_npc.Sim<TrioOthers> {}, mut st, terrain, physics, poses)
+                    s.npc = .Some(move st); r?
+                }
+            } else if slot == 0u64 {
+                if s.crowds.take() is .Some(st) {
+                    let r = world.refresh_plugin(Sim<TrioOthers> {}, mut st, terrain, physics, poses)
+                    s.crowds = .Some(move st); r?
+                }
+            }
+        }
+        .Ok(())
+    }
+
+    fn step_physics(_s: TrioSet, mut physics: world.Physics, terrain: world.Terrain, water_y: f32, tick: u32) -> Result<(), str> {
+        physics.step_at(terrain, water_y, tick)
+    }
+
+    fn states(s: TrioSet) -> pe_plugin.PluginStateStore {
+        let store = pe_plugin.PluginStateStore.new()
+        if s.crowds is .Some(c) { store.put_bytes("crowds", pe_plugin.PluginState.snapshot(c)) }
+        if s.nav is .Some(n) { store.put_bytes("navigation", pe_plugin.PluginState.snapshot(n)) }
+        if s.npc is .Some(n) { store.put_bytes("npc", pe_plugin.PluginState.snapshot(n)) }
+        store
+    }
+
+    fn query(
+        s: TrioSet, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        physics: world.Physics, poses: world.Poses,
+    ) -> Result<str, str> {
+        let nav_snap: Option<pe_navigation.SimState> = match s.nav { .Some(n) => world.PluginServices.without_tables(n), .None => .None }
+        let others = TrioOthers { nav: move nav_snap }
+        if id == "crowds" {
+            let .Some(st) = s.crowds else { return .Err("inactive plugin crowds") }
+            return world.ask_plugin(Sim<TrioOthers> {}, st, method, args_json, at, terrain, others, physics, poses)
+        }
+        if id == "npc" {
+            let .Some(st) = s.npc else { return .Err("inactive plugin npc") }
+            return world.ask_plugin(pe_npc.Sim<TrioOthers> {}, st, method, args_json, at, terrain, others, physics, poses)
+        }
+        if id == "navigation" {
+            let .Some(st) = s.nav else { return .Err("inactive plugin navigation") }
+            return world.ask_plugin(pe_navigation.Sim<TrioOthers> {}, st, method, args_json, at, terrain, TrioOthers { nav: .None }, physics, poses)
+        }
+        .Err("inactive plugin ${id}")
+    }
+
+    fn query_rows(
+        _s: TrioSet, id: str, _method: str, _args_json: str, _at: world.PluginTick, _terrain: world.Terrain,
+        _physics: world.Physics, _poses: world.Poses,
+    ) -> Result<world.PluginRows, str> { .Err("inactive plugin ${id}") }
+
+    fn command(
+        mut s: TrioSet, id: str, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) -> Result<str, str> {
+        let nav_snap: Option<pe_navigation.SimState> = match s.nav { .Some(n) => world.PluginServices.without_tables(n), .None => .None }
+        let others = TrioOthers { nav: move nav_snap }
+        if id == "crowds" {
+            let .Some(st) = s.crowds.take() else { return .Err("inactive plugin crowds") }
+            let r = world.tell_plugin(Sim<TrioOthers> {}, mut st, method, args_json, at, terrain, others, mut physics, mut poses)
+            s.crowds = .Some(move st); return r
+        }
+        if id == "npc" {
+            let .Some(st) = s.npc.take() else { return .Err("inactive plugin npc") }
+            let r = world.tell_plugin(pe_npc.Sim<TrioOthers> {}, mut st, method, args_json, at, terrain, others, mut physics, mut poses)
+            s.npc = .Some(move st); return r
+        }
+        if id == "navigation" {
+            let .Some(st) = s.nav.take() else { return .Err("inactive plugin navigation") }
+            let r = world.tell_plugin(pe_navigation.Sim<TrioOthers> {}, mut st, method, args_json, at, terrain, TrioOthers { nav: .None }, mut physics, mut poses)
+            s.nav = .Some(move st); return r
+        }
+        .Err("inactive plugin ${id}")
+    }
+}
+
+priv fn build_trio_project(plugin_configs: str, nav_json: str, terrain_json: str, entities_json: str) -> world.Project {
+    let nav_part = if nav_json.is_empty() { "" } else { ",\"navigation\":${nav_json}" }
+    let game_json = "{\"schema\":1,\"id\":\"trio-world\",\"name\":\"TrioWorld\",\"scene\":\"main\",\"seed\":42,\"tickLimit\":600,\"rules\":\"game\",\"environment\":{\"waterY\":-10},\"terrain\":${terrain_json},\"play\":{\"state\":{},\"controls\":{\"move\":false}${nav_part}},\"pluginConfigs\":${plugin_configs}}"
+    let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"camera\",\"components\":{\"Transform\":{\"translation\":[0,10,16]},\"Camera\":{\"target\":[0,0,0],\"fov\":50}}}${entities_json}]}"
+    let texts = world.ProjectTexts.new(game_json)
+    let _ = texts.scenes.insert("main", scene_json)
+    let _ = texts.scripts.insert("game", "")
+    let r = world.read_project(texts)
+    assert r.issues.is_empty()
+    r.project.clone_project()
+}
+
+// ============================================================================
+// 1. Unified 3-Plugin Co-Execution: `navigation` + `npc` + `crowds` in `world.Run`!
+// ============================================================================
+
+test "unified_3_plugin_coexecution_navigation_npc_crowds_with_snapshot_seek_and_real_render" {
+    let nav_cfg = "{\"cell\":0.5,\"bounds\":[-10,-10,10,10],\"profiles\":{\"walk\":{\"radius\":0.35,\"height\":1.8}}}"
+    let crowds_cfg = "{\"active\":true,\"budgets\":{\"maxNodes\":2048,\"maxEdges\":16384},\"groups\":[{\"group\":1,\"style\":2,\"limits\":[2.6,8.0,6.0,0.12]}],\"streams\":[{\"stream\":1,\"count\":16,\"columns\":2,\"origin\":[-6,0,-4],\"direction\":[1,0,0],\"distance\":12,\"spacing\":[1.4,1.5],\"speed\":[1.2,1.6]}],\"audience\":{\"count\":24,\"columns\":6,\"origin\":[-6,0,6],\"step\":[1.2,0,1.2]}}"
+    let plugin_cfgs = "{\"navigation\":true,\"npc\":{\"probeEvery\":1},\"crowds\":${crowds_cfg}}"
+    let e_wall = ",{\"id\":\"wall\",\"name\":\"wall\",\"components\":{\"Transform\":{\"translation\":[0,1,5]},\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[3,1,0.5]}},\"PluginData\":{\"crowds.Obstacle\":{\"margin\":0.3,\"weight\":1.2}}}}"
+    let e_w1 = ",{\"id\":\"walker1\",\"name\":\"walker1\",\"components\":{\"Transform\":{\"translation\":[-1.5,0.9,0]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}},\"PluginData\":{\"crowds.Member\":{\"id\":1,\"group\":1,\"slot\":1}}}}"
+    let e_w2 = ",{\"id\":\"walker2\",\"name\":\"walker2\",\"components\":{\"Transform\":{\"translation\":[1.5,0.9,0]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}},\"PluginData\":{\"crowds.Member\":{\"id\":2,\"group\":1,\"slot\":2}}}}"
+    let e_blk = ",{\"id\":\"blocked_npc\",\"name\":\"blocked_npc\",\"components\":{\"Transform\":{\"translation\":[0,0.9,5]},\"Body\":{\"kind\":\"kinematic\",\"shape\":{\"type\":\"capsule\",\"radius\":0.35,\"halfHeight\":0.55}}}}"
+    let ents = "${e_wall}${e_w1}${e_w2}${e_blk}"
+
+    let p = build_trio_project(plugin_cfgs, nav_cfg, "{\"form\":\"flat\"}", ents)
+    let .Ok(run) = world.Run.start_with(p, "", world.StillModule.new(), TrioSet.new(), 42u32) else {
+        assert false; return
+    }
+
+    // 1. Topological ordering MUST execute navigation (slot 2) BEFORE both crowds (0) and npc (1)!
+    assert run.plugins.order.len() == 3u64
+    assert run.plugins.order[0u64] == 2u64
+
+    // 2. Command crowds group 1 to form a 2-column line and move forward, and import baked nav surface!
+    assert run.state.play.wish_plugin("world", "cmd_form", "crowds", "formation", "{\"group\":1,\"shape\":1,\"columns\":2,\"spacing\":[2.0,2.0]}") is .Ok(_)
+    assert run.state.play.wish_plugin("world", "cmd_move", "crowds", "move", "{\"group\":1,\"destination\":[0,0.9,3.0]}") is .Ok(_)
+    assert run.state.play.wish_plugin("world", "cmd_surf", "crowds", "surface", "{\"index\":0,\"baked\":true}") is .Ok(_)
+
+    // Step 20 ticks
+    assert run.step_n(20u32) is .Ok(_)
+    let snap20 = run.save_snapshot()
+
+    // Verify all 3 plugins ran real physics/nav/AI/crowd logic!
+    let .Some(npc_st) = run.plugins.npc else { assert false; return }
+    assert npc_st.npc.nav_available
+    assert npc_st.npc.ticks_processed == 20u64
+    assert npc_st.npc.hint("walker1") is .Some(wh) && wh.walkable
+    assert npc_st.npc.hint("blocked_npc") is .Some(bh) && !bh.walkable
+
+    let .Some(cr_st) = run.plugins.crowds else { assert false; return }
+    assert cr_st.crowds.planner.n > 0u32 // Real baked pe_walk.NavMesh imported into crowds flow-field planner!
+    assert cr_st.crowds.members[1u64].pos[2u64] > 0.3f32 // walker1 actually walked forward via WalkRow MoveAndSlide!
+    assert cr_st.crowds.members[2u64].pos[2u64] > 0.3f32
+    assert (cr_st.crowds.reports[1u64].flags & MOVEMENT_READY) != 0u32 // Real kinematic ContactReport from world.Physics!
+    assert cr_st.crowds.figure_count() == 2u32
+    assert cr_st.crowds.district.n == 16u32 && cr_st.crowds.district.ambient == 24u32
+
+    // Verify real CrowdsRenderPlugin with the 4 real WGSL shaders encodes PreCompute + Opaque passes!
+    let dev = pe_gpu_abi.GpuDevice.new(320u32, 240u32, 1u64)
+    let rp = CrowdsRenderPlugin {}
+    let inst = pe_plugin.RenderPlugin.create(rp, mut dev) catch { _ => { assert false; return } }
+    let fv = pe_plugin.FrameView.default()
+    assert (try pe_plugin.RenderPlugin.prepare(rp, mut inst, mut dev, cr_st.crowds, fv)).is_ok()
+    assert inst.active && inst.figure_count == 2u32 && inst.logical_count == 16u32 && inst.ambient_count == 24u32
+    let enc = pe_gpu_abi.CommandEncoder.new()
+    let pctx = pe_plugin.RenderPassCtx { color_view_id: 0u32, depth_view_id: 0u32, width: 320u32, height: 240u32, origin: pe_math.Vec3.zero() }
+    assert (try pe_plugin.RenderPlugin.encode(rp, mut inst, .PreCompute, mut enc, pctx)).is_ok()
+    assert (try pe_plugin.RenderPlugin.encode(rp, mut inst, .Opaque, mut enc, pctx)).is_ok()
+    assert inst.passes_encoded == 4u64 // tiers + district + shadows + figures!
+
+    // Step across SNAP_INTERVAL (120) so seek & fork exercise cached keyframes with live commands,
+    // AND verify restore_snapshot(snap20) bit-exact replay!
+    assert run.step_n(105u32) is .Ok(_)
+    let d125 = run.digest()
+    assert run.step_n(15u32) is .Ok(_)
+    let d140 = run.digest()
+    assert run.restore_snapshot(snap20) is .Ok(_)
+    assert run.step_n(105u32) is .Ok(_)
+    assert run.digest() == d125
+    assert run.step_n(15u32) is .Ok(_)
+    assert run.digest() == d140
+    assert run.seek(125u32) == .Ok(d125.clone())
+    assert run.step_n(15u32) is .Ok(_)
+    assert run.digest() == d140
+    let .Ok(branch) = run.fork(125u32) else { assert false; return }
+    assert branch.step_n(15u32) is .Ok(_)
+    assert branch.digest() == d140
+}
+
+// ============================================================================
+// 2. Crowds Interaction Points, Two-Way Junctions & Dynamic Steering in `world.Run`
+// ============================================================================
+
+test "crowds_world_plugin_interaction_points_junction_and_dynamic_bodies" {
+    let crowds_cfg = "{\"active\":true,\"groups\":[{\"group\":1,\"style\":1,\"limits\":[3.0,10.0,8.0,0.1]}]}"
+    let e_k = ",{\"id\":\"kiosk\",\"name\":\"kiosk\",\"components\":{\"Transform\":{\"translation\":[0,0.5,4]},\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[0.5,0.5,0.5]}}}}"
+    let e_d1 = ",{\"id\":\"dyn1\",\"name\":\"dyn1\",\"components\":{\"Transform\":{\"translation\":[-1,0.5,0]},\"Body\":{\"kind\":\"dynamic\",\"shape\":{\"type\":\"sphere\",\"radius\":0.4},\"mass\":1.0,\"linearDamping\":0.5},\"PluginData\":{\"crowds.Member\":{\"id\":1,\"group\":1,\"slot\":1}}}}"
+    let e_d2 = ",{\"id\":\"dyn2\",\"name\":\"dyn2\",\"components\":{\"Transform\":{\"translation\":[1,0.5,0]},\"Body\":{\"kind\":\"dynamic\",\"shape\":{\"type\":\"sphere\",\"radius\":0.4},\"mass\":1.0,\"linearDamping\":0.5},\"PluginData\":{\"crowds.Member\":{\"id\":2,\"group\":1,\"slot\":2}}}}"
+    let ents = "${e_k}${e_d1}${e_d2}"
+
+    let p = build_trio_project("{\"crowds\":${crowds_cfg}}", "", "{\"form\":\"flat\"}", ents)
+    let .Ok(run) = world.Run.start_with(p, "", world.StillModule.new(), TrioSet.new(), 7u32) else {
+        assert false; return
+    }
+
+    // Create owner-bound interaction point + two-way junction streams + reservations via script commands!
+    assert run.state.play.wish_plugin("world", "ip1", "crowds", "interactionPoint", "{\"point\":1,\"capacity\":1,\"owner\":\"kiosk\",\"origin\":[0,0,-1],\"offsets\":[[0,0,0]],\"facing\":[0,1],\"wait\":[0,0,-2],\"step\":[0,0,-1.2]}") is .Ok(_)
+    assert run.state.play.wish_plugin("world", "res1", "crowds", "reserve", "{\"id\":1,\"generation\":1,\"point\":1,\"priority\":2}") is .Ok(_)
+    assert run.state.play.wish_plugin("world", "res2", "crowds", "reserve", "{\"id\":2,\"generation\":1,\"point\":1,\"priority\":1}") is .Ok(_)
+    assert run.state.play.wish_plugin("world", "st1", "crowds", "stream", "{\"stream\":1,\"count\":12,\"columns\":3,\"origin\":[-6,0,0],\"direction\":[1,0,0],\"distance\":18}") is .Ok(_)
+    assert run.state.play.wish_plugin("world", "st2", "crowds", "stream", "{\"stream\":2,\"count\":12,\"columns\":3,\"origin\":[0,0,-6],\"direction\":[0,0,1],\"distance\":18}") is .Ok(_)
+    assert run.state.play.wish_plugin("world", "jn1", "crowds", "junction", "{\"stream\":1,\"other\":2,\"quantum\":30,\"clearance\":0.12}") is .Ok(_)
+
+    assert run.step() is .Ok(_)
+    assert run.state.play.plugin_answer("world", "jn1") is .Some(ja) && ja.contains("\"accepted\":true")
+    assert run.step_n(24u32) is .Ok(_)
+
+    let at25 = world.PluginTick.at(25u32, 7u32, -10.0f32)
+    let flat_t = world.Terrain.flat(0.0f32)
+    let .Ok(q_json) = world.PluginSet.query(run.plugins, "crowds", "queue", "{\"point\":1,\"offset\":0}", at25, flat_t, run.state.play.physics, run.state.play.poses) else {
+        assert false; return
+    }
+    // dyn1 (higher priority) owns seat 0, dyn2 waits in queue!
+    assert q_json.contains("\"owners\":[1,0,0,0,0,0,0,0]") && q_json.contains("\"waiting\":1")
+
+    let .Ok(x_json) = world.PluginSet.query(run.plugins, "crowds", "crossing", "{\"stream\":1}", at25, flat_t, run.state.play.physics, run.state.play.poses) else {
+        assert false; return
+    }
+    assert x_json.contains("\"other\":2") && x_json.contains("\"quantum\":30")
+
+    // Dynamic bodies moved via real `physics.apply_rows_each` impulses!
+    let .Some(cr_st) = run.plugins.crowds else { assert false; return }
+    assert cr_st.crowds.members[1u64].pos[2u64] > 0.5f32
+}
+
+// ============================================================================
+// 3. Real `AuthorCtx` Project Storage (`game.json` & `scenes/main.scene.json`)
+// ============================================================================
+
+priv fn run_crowds_auth_files(
+    ap: CrowdsAuthorPlugin,
+    mut ctx: pe_plugin.AuthorCtx,
+    files: pe_codec.SortedMap<str>,
+    cmd: str,
+    args: str,
+) -> Result<str, pe_plugin.PluginError> {
+    for _ in 0u32..16u32 {
+        let r = try pe_plugin.AuthorPlugin.execute_command(ap, mut ctx, cmd, args)
+        if r is .Err(.Waiting) {
+            if ctx.take_open() is .Some(ask) {
+                let ans = match ask {
+                    .Record { path } => match files.get_cloned(path) {
+                        .Some(t) => pe_plugin.Answer.Text { text: t }
+                        .None => pe_plugin.Answer.Nothing
+                    }
+                    _ => pe_plugin.Answer.Nothing
+                }
+                ctx.answer(move ask, move ans)
+                continue
+            }
+        }
+        return r
+    }
+    .Err(.Waiting)
+}
+
+test "crowds_author_ctx_real_project_storage_configure_inspect_clear" {
+    let ap = CrowdsAuthorPlugin {}
+    let files = pe_codec.SortedMap.new<str>()
+    let _ = files.insert("game.json", "{\"schema\":1,\"id\":\"c-demo\",\"scene\":\"main\",\"pluginConfigs\":{}}")
+    let _ = files.insert("scenes/main.scene.json", "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"a1\",\"components\":{\"PluginData\":{\"crowds.Member\":{\"id\":1,\"group\":1}}}},{\"id\":\"w1\",\"components\":{\"PluginData\":{\"crowds.Obstacle\":{\"margin\":0.3}}}}]}")
+
+    // 1. crowds.configure writes game.json via ctx.write!
+    let ctx1 = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev1")
+    let .Ok(cfg_out) = run_crowds_auth_files(ap, mut ctx1, files, "crowds.configure", "{\"value\":{\"active\":true,\"budgets\":{\"maxMembers\":1024}}}") else {
+        assert false; return
+    }
+    assert cfg_out.contains("\"maxMembers\":1024")
+    assert ctx1.changed.len() == 1u64 && ctx1.changed[0u64].path == "game.json"
+    let .Some(g1) = ctx1.changed[0u64].text else { assert false; return }
+    let _ = files.insert("game.json", g1.clone())
+
+    // 2. crowds.inspect reads game.json + scenes/main.scene.json and counts real Member & Obstacle entities!
+    let ctx2 = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev2")
+    let .Ok(ins_out) = run_crowds_auth_files(ap, mut ctx2, files, "crowds.inspect", "{}") else { assert false; return }
+    assert ins_out.contains("\"configured\":true") && ins_out.contains("\"members\":1") && ins_out.contains("\"obstacles\":1")
+
+    // 3. crowds.clear removes pluginConfigs.crowds from game.json via ctx.write!
+    let ctx3 = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev3")
+    let .Ok(clr_out) = run_crowds_auth_files(ap, mut ctx3, files, "crowds.clear", "{}") else { assert false; return }
+    assert clr_out.contains("\"cleared\":true")
+    assert ctx3.changed.len() == 1u64 && ctx3.changed[0u64].path == "game.json"
+}

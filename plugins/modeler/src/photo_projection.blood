@@ -1,0 +1,233 @@
+/// Analytic projection and its derivatives for the photography solver.
+/// Six rigid degrees of freedom, log focal length, and at most 24 unknown
+/// coordinates or radii. Work in units of the size of the subject.
+namespace pe_modeler
+
+struct PhotoPoint {
+    name: str
+    pixel: DVec2
+    base: DVec3
+    free: [u64;3]
+}
+
+struct PhotoRim {
+    axis: DVec3
+    u: DVec3
+    v: DVec3
+    radius: f64
+    slot: u64
+    on: Vec<DVec2>
+}
+
+@derive(Copy)
+struct PhotoLength {
+    a: u64
+    b: u64
+    metres: f64
+}
+
+struct PhotoTask {
+    size: DVec2
+    fov: Option<f64>
+    spots: u64
+    places: Vec<PhotoPoint>
+    rims: Vec<PhotoRim>
+    lengths: Vec<PhotoLength>
+    middle: DVec3
+    unit: f64
+    front: Option<(DVec3,DVec3)>
+    width: u64
+    open: Vec<u64>
+    count: u64
+}
+
+@derive(Copy)
+struct PhotoState {
+    right: DVec3
+    up: DVec3
+    fore: DVec3
+    eye: DVec3
+    lens: f64
+    free: [f64;31]
+}
+
+@derive(Copy)
+struct PhotoRow {
+    off: f64
+    slope: [f64;31]
+}
+
+fn photo_axis(i:u64)->DVec3 { if i==0 {DVec3.X} else if i==1 {DVec3.Y} else {DVec3.Z} }
+fn photo_coord(v:DVec3,k:u64)->f64 {if k==0 {v.x} else if k==1 {v.y} else {v.z}}
+fn photo_vec(x:[f64;3])->DVec3 {DVec3.new(x[0],x[1],x[2])}
+fn PhotoState.focal(s:PhotoState,p:PhotoTask)->f64 {pe_math.libm_exp(s.lens)*p.size.y}
+fn PhotoPoint.known(a:PhotoPoint)->bool {a.free[0]==0 && a.free[1]==0 && a.free[2]==0}
+fn PhotoPoint.now(a:PhotoPoint,s:PhotoState)->DVec3 {
+    let x=[a.base.x,a.base.y,a.base.z]
+    for k in 0..3u64 {if a.free[k]!=0 {x[k]=s.free[a.free[k]]}}
+    photo_vec(x)
+}
+fn PhotoRim.now(r:PhotoRim,s:PhotoState)->f64 {if r.slot==0 {r.radius} else {s.free[r.slot]}}
+
+priv fn PhotoRow.slope_for(mut x:PhotoRow,mut y:PhotoRow,s:PhotoState,k:u64,v:DVec3,over:f64,a:f64,b:f64) {
+    let dz=v.dot(s.fore)
+    x.slope[k]+=over*(v.dot(s.right)-a*dz)
+    y.slope[k]-=over*(v.dot(s.up)-b*dz)
+}
+
+priv fn photo_projected(p:PhotoTask,s:PhotoState,f:f64,point:DVec3,a:PhotoPoint,slot:u64,outward:DVec3)->Option<(DVec2,PhotoRow,PhotoRow)> {
+    let d=point-s.eye
+    let z=d.dot(s.fore)
+    if !(z>1.0e-3) {return .None}
+    let over=f/z
+    let (u,v)=(d.dot(s.right),d.dot(s.up))
+    let (rx,ry)=(u/z,v/z)
+    let at=p.size*0.5+DVec2.new(u,-v)*over
+    let x=PhotoRow {off:0.0,slope:[0.0;31]}
+    let y=x
+    for k in 0..3u64 {
+        let axis=photo_axis(k)
+        PhotoRow.slope_for(mut x,mut y,s,k,-axis.cross(point),over,rx,ry)
+        if a.free[k]!=0 {PhotoRow.slope_for(mut x,mut y,s,a.free[k],axis,over,rx,ry)}
+    }
+    if slot!=0 {PhotoRow.slope_for(mut x,mut y,s,slot,outward,over,rx,ry)}
+    x.slope[3]=-over; y.slope[4]=over
+    x.slope[5]=over*rx; y.slope[5]=-over*ry
+    x.slope[6]=over*u; y.slope[6]=-over*v
+    .Some((at,x,y))
+}
+
+@derive(Copy)
+struct PhotoCurve {
+    center: DVec3
+    u: DVec3
+    v: DVec3
+    half: DVec2
+    focal: f64
+    middle: DVec2
+}
+
+@derive(Copy)
+struct PhotoSample {
+    t: f64
+    at: DVec2
+    along: DVec2
+    valid: bool
+}
+
+fn PhotoCurve.new(p:PhotoTask,s:PhotoState,c:DVec3,r:PhotoRim)->PhotoCurve {
+    let x=c-s.eye
+    let f=s.focal(p)
+    let radius=r.now(s)
+    let mid=p.size*0.5+DVec2.new(x.dot(s.right),-x.dot(s.up))*f/kernel.max(1.0e-3,x.dot(s.fore))
+    PhotoCurve {center:x,u:r.u*radius,v:r.v*radius,half:p.size*0.5,focal:f,middle:mid}
+}
+
+fn PhotoCurve.sample(c:PhotoCurve,s:PhotoState,t:f64)->PhotoSample {
+    let (sn,cs)=pe_math.libm_sin_cos(t)
+    let x=c.center+c.u*cs+c.v*sn
+    let z=x.dot(s.fore)
+    if !(z>1.0e-3) {return PhotoSample {t,at:DVec2.ZERO,along:DVec2.ZERO,valid:false}}
+    let dx=c.v*cs-c.u*sn
+    let at=DVec2.new(x.dot(s.right),-x.dot(s.up))/z
+    let along=(DVec2.new(dx.dot(s.right),-dx.dot(s.up))-at*dx.dot(s.fore))/z
+    PhotoSample {t,at:c.half+at*c.focal,along:along*c.focal,valid:true}
+}
+
+/// Reuse evenly spaced seeds for every pixel on a rim. A narrow ellipse can
+/// pass close to a pixel twice, so refine each local minimum separately.
+fn PhotoCurve.seeds(c:PhotoCurve,s:PhotoState)->[PhotoSample;24] {
+    let samples=[c.sample(s,0.0);24]
+    for k in 1..24u64 {samples[k]=c.sample(s,k.to_f64()*(kernel.TAU/24.0))}
+    samples
+}
+
+fn PhotoCurve.nearest(c:PhotoCurve,s:PhotoState,samples:[PhotoSample;24],q:DVec2)->Option<PhotoSample> {
+    let step=kernel.TAU/24.0
+    let far=[kernel.INFINITY;24]
+    for k in 0..24u64 {if samples[k].valid {far[k]=(samples[k].at-q).dot((samples[k].at-q))}}
+    let best:Option<PhotoSample> = .None
+    let least=kernel.INFINITY
+    for k in 0..24u64 {
+        if !samples[k].valid || far[k]>far[(k+23)%24] || far[k]>far[(k+1)%24] {continue}
+        let at=samples[k]
+        let (lo,hi)=(at.t-step,at.t+step)
+        for _ in 0..24u64 {
+            let d=at.at-q
+            let long=kernel.max(at.along.dot(at.along),1.0e-12)
+            let climb=d.dot(at.along)
+            if climb>0.0 {hi=at.t} else {lo=at.t}
+            let bent=long-d.dot(at.at-c.middle)
+            let to=at.t-climb/(if bent>0.05*long {bent} else {long})
+            if !(lo<to && to<hi) {to=(lo+hi)*0.5}
+            if std.f64.abs(to-at.t)<1.0e-11 {break}
+            let next=c.sample(s,to)
+            if !next.valid {break}
+            at=next
+        }
+        let cost=(at.at-q).dot((at.at-q))
+        if cost<least {least=cost;best=.Some(at)}
+    }
+    best
+}
+
+/// Missing points behind the eye invalidate a candidate. The omitted index
+/// is used when checking for a single mislabeled point after convergence.
+fn PhotoTask.rows(p:PhotoTask,s:PhotoState,step:u64,omit:u64)->Option<Vec<PhotoRow>> {
+    let out=Vec.with_capacity<PhotoRow>(p.count+1)
+    let f=s.focal(p)
+    for i in 0..p.spots {
+        if i==omit {continue}
+        let a=p.places[i]
+        let .Some((at,x,y))=photo_projected(p,s,f,a.now(s),a,0,DVec3.ZERO) else {return .None}
+        x.off=at.x-a.pixel.x; y.off=at.y-a.pixel.y
+        out.push(x); out.push(y)
+    }
+    for i in 0..p.rims.len() {
+        let rim=p.rims[i]
+        let a=p.places[p.spots+i]
+        let r=rim.now(s)
+        if !(r>1.0e-6) {return .None}
+        let center=a.now(s)
+        let curve=PhotoCurve.new(p,s,center,rim)
+        let seeds=curve.seeds(s)
+        let index=0u64
+        while index<rim.on.len() {
+            let q=rim.on[index]
+            index+=step
+            let .Some(sample)=curve.nearest(s,seeds,q) else {return .None}
+            let (sn,cs)=pe_math.libm_sin_cos(sample.t)
+            let outward=rim.u*cs+rim.v*sn
+            let .Some((_,x,y))=photo_projected(p,s,f,center+outward*r,a,rim.slot,outward) else {return .None}
+            let d=sample.at-q
+            let across=if d.length()>1.0e-6 {d.normalize()} else {kernel.normalize_or2(kernel.perp(sample.along),DVec2.new(1.0,0.0))}
+            x.off=d.dot(across)
+            for k in 0..p.width {x.slope[k]=x.slope[k]*across.x+y.slope[k]*across.y}
+            out.push(x)
+        }
+    }
+    for l in p.lengths {
+        let a=p.places[l.a]
+        let b=p.places[l.b]
+        let d=a.now(s)-b.now(s)
+        let long=kernel.max(d.length(),1.0e-9)
+        let by=3.0*f/kernel.max(s.eye.length(),1.0e-3)
+        let row=PhotoRow {off:by*(long-l.metres/p.unit),slope:[0.0;31]}
+        for k in 0..3u64 {
+            let slope=by*photo_coord(d,k)/long
+            if a.free[k]!=0 {row.slope[a.free[k]]+=slope}
+            if b.free[k]!=0 {row.slope[b.free[k]]-=slope}
+        }
+        out.push(row)
+    }
+    if p.front is .Some((_,side)) {
+        let row=PhotoRow {off:p.size.y*s.eye.dot(side),slope:[0.0;31]}
+        let axes=[s.right,s.up,s.fore]
+        for k in 0..3u64 {
+            row.slope[k]=p.size.y*photo_axis(k).cross(s.eye).dot(side)
+            row.slope[3+k]=p.size.y*axes[k].dot(side)
+        }
+        out.push(row)
+    }
+    .Some(move out)
+}

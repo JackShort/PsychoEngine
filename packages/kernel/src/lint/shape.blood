@@ -1,0 +1,172 @@
+/// Prepare drawn surfaces for geometric scene checks. Each closed shell has its own
+/// signed distance field. Open sheets can penetrate another object but cannot hide it.
+namespace kernel.lint
+
+pub const TRIANGLES: u64 = 3000000
+priv const WELD: f64 = 2.0e-5
+priv const LEVEL: f64 = 0.03
+
+pub struct Shape {
+    pub bounds: Option<kernel.Bounds>
+    pub area: f64
+    pub triangles: u64
+    pub volume: f64
+    /// The closed shells ordered by descending volume, followed by any open sheets.
+    pub bodies: Vec<kernel.check.Body>
+    pub closed: u64
+}
+
+pub fn Shape.inside(s: Shape, p: DVec3) -> Option<f64> {
+    let deepest = 0.0
+    for i in 0..s.closed {
+        let body = s.bodies[i]
+        if body.bounds() is .Some(b) && kernel.min_element(p - b.min) >= 0.0 && kernel.max_element(p - b.max) <= 0.0 {
+            if body.nearest(p, kernel.INFINITY) is .Some(n) { deepest = kernel.max(deepest, -n.signed) }
+        }
+    }
+    if deepest > 0.0 { .Some(deepest) } else { .None }
+}
+
+/// Keep only surfaces referenced by these triangles. Copying the entire surface
+/// table per connected component is quadratic on models such as trees.
+priv fn part(s: kernel.Solid, list: [u32]) -> kernel.Solid {
+    let out = kernel.Solid.empty()
+    let remap = Map.new<u32, u32>()
+    let owners = Map.new<u32, u32>()
+    for t in list {
+        let indices = s.triangles[t.to_u64()]
+        for i in 0..3 {
+            let v = indices[i]
+            if remap.get_cloned(v) is .Some(mapped) {
+                indices[i] = mapped
+            } else {
+                let k = out.point(s.points[v.to_u64()])
+                remap.insert(v, k)
+                indices[i] = k
+            }
+        }
+        let old = s.owner[t.to_u64()]
+        let owner = if owners.get_cloned(old) is .Some(existing) { existing } else {
+            let k = out.surface(s.surfaces[old.to_u64()].clone())
+            owners.insert(old, k)
+            k
+        }
+        out.triangle(indices, owner)
+    }
+    out
+}
+
+priv fn closed(s: kernel.Solid, list: [u32]) -> Option<kernel.Solid> {
+    if list.len() < 4 { return .None }
+    let out = part(s, list)
+    let none = 0xffff_ffffu32
+    let next = Vec.filled<u32>(out.points.len(), none)
+    let edges = kernel.solid_edges(out.triangles)
+    let i = 0u64
+    while i < edges.len() {
+        let edge = edges[i]
+        let count = 0u64
+        while i < edges.len() && edges[i].lo == edge.lo && edges[i].hi == edge.hi {
+            let h = edges[i].half_edge.to_u64()
+            count += if out.triangles[h / 3][h % 3] == edge.lo { 1u64 } else { 65536u64 }
+            i += 1
+        }
+        if count == 65537 { continue }
+        if count != 1 && count != 65536 { return .None }
+        let (from, to) = if count == 1 { (edge.hi, edge.lo) } else { (edge.lo, edge.hi) }
+        if next[from.to_u64()] != none { return .None }
+        next[from.to_u64()] = to
+    }
+
+    // Cover a missing underside only when its downward rim is level at the base.
+    let floor = match out.bounds() { .Some(b) => b.min.y, .None => return .None }
+    for first in 0..next.len() {
+        if next[first] == none { continue }
+        let rim = Vec.new<u32>()
+        let middle = DVec3.ZERO
+        let at = first
+        loop {
+            if next[at] == none { return .None }
+            rim.push(at.to_u32())
+            middle = middle + out.points[at]
+            let prev = at
+            at = next[at].to_u64()
+            next[prev] = none
+            if at == first { break }
+        }
+        middle = middle * (1.0 / rim.len().to_f64())
+        let bounds = kernel.Bounds.of([out.points[k.to_u64()] for k in rim])
+        let b = match bounds { .Some(v) => v, .None => return .None }
+        let normal = DVec3.ZERO
+        let wide = 0.0
+        for k in 0..rim.len() {
+            let p = out.points[rim[k].to_u64()] - middle
+            let q = out.points[rim[(k + 1) % rim.len()].to_u64()] - middle
+            wide = kernel.max(wide, p.length())
+            normal = normal + p.cross(q)
+        }
+        if b.size().y > LEVEL * wide || kernel.unit_or_zero(normal).y > -0.9 || b.min.y - floor > LEVEL * wide { return .None }
+        let center = out.point(middle)
+        let owner = out.owner[0]
+        for k in 0..rim.len() { out.triangle([rim[k], rim[(k + 1) % rim.len()], center], owner) }
+    }
+    let area = out.area()
+    if std.f64.abs(out.volume()) > 1.0e-6 * area * std.f64.sqrt(area) { .Some(move out) } else { .None }
+}
+
+priv struct Shell {
+    solid: kernel.Solid
+    volume: f64
+}
+
+priv fn cavities(mut whole: Vec<Shell>, hollow: [Shell]) {
+    if hollow.len() == 0 { return }
+    let bodies = [kernel.check.Body.new(it.solid) for it in whole]
+    for s in hollow {
+        let p = s.solid.points[0]
+        let nearest = bodies.len()
+        for i in 0..bodies.len() {
+            if whole[i].volume <= s.volume || (nearest < bodies.len() && whole[i].volume >= whole[nearest].volume) { continue }
+            if bodies[i].bounds() is .Some(b) && kernel.min_element(p - b.min) >= 0.0 && kernel.max_element(p - b.max) <= 0.0 {
+                if bodies[i].nearest(p, kernel.INFINITY) is .Some(n) && n.signed < 0.0 { nearest = i }
+            }
+        }
+        if nearest < bodies.len() {
+            whole[nearest].solid.append(s.solid)
+            whole[nearest].volume -= s.volume
+        } else {
+            let back = s.solid.clone()
+            back.turn()
+            whole.push(Shell { solid: move back, volume: s.volume })
+        }
+    }
+}
+
+pub fn Shape.new(solid: kernel.Solid) -> Shape {
+    let s = solid.clone()
+    s.weld(WELD)
+    let lists = s.shells()
+    let taken = kernel.check.each(lists.len(), 256, |i: u64| -> Option<kernel.Solid> { closed(s, lists[i]) })
+    let open = Vec.new<u32>()
+    let whole = Vec.new<Shell>()
+    let hollow = Vec.new<Shell>()
+    for i in 0..taken.len() {
+        if taken[i] is .Some(piece) {
+            let v = piece.volume()
+            let shell = Shell { solid: piece.clone(), volume: std.f64.abs(v) }
+            if v > 0.0 { whole.push(move shell) } else { hollow.push(move shell) }
+        } else {
+            for t in lists[i] { open.push(t) }
+        }
+    }
+    cavities(mut whole, hollow)
+    whole.sort_by { a, b => unwrap.f64_total_cmp(b.volume, a.volume) }
+    let volume = 0.0
+    for it in whole { volume += it.volume }
+    let bodies = kernel.check.each(whole.len(), 64, |i: u64| -> kernel.check.Body { kernel.check.Body.new(whole[i].solid) })
+    if !open.is_empty() {
+        open.sort()
+        bodies.push(kernel.check.Body.new(part(s, open)))
+    }
+    Shape { bounds: s.bounds(), area: s.area(), triangles: s.triangles.len(), volume, bodies: move bodies, closed: whole.len() }
+}

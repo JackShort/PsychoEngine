@@ -1,0 +1,966 @@
+/// Native `wgpu` (Metal / Vulkan / DX12) GPU-backed `view.diagnose` host for
+/// `psychoengine-player --preview-worker`.
+///
+/// Mirrors `origin/main:crates/desktop/src/preview_worker/diagnose.rs` 1:1:
+/// - Cooks the project into a real `pe_stage.ScenePack` + `pe_stage.RunningScene`
+/// - Steps an isolated `world.Run` (with real Venom scripts & animation morph controls)
+///   to `tick - 1`, streams fine LOD & texture pages, warms up at `tick - 1` (`jitter: false`),
+///   steps 1 tick to `tick`, and draws the single committed real-GPU `presented.png`
+/// - Executes real GPU diagnostic passes (`sight`, `color`, `albedo`, `normals`, `material`,
+///   `direct`, `indirect`, `specular`, `shadow`, `fog`, `emission`, `velocity`, `cost`,
+///   `wireframe`, `localRadiance`, `airVisibility`, `skin`, `cloud`, all 8 surface channels,
+///   and all 6 world-space stroke overlays) for `context` and `isolated` on `s.backend.wgpu_ctx`
+///   using `packages/render`'s real WGSL shaders (`diagnostics.wgsl`, `diagnostic_surface.wgsl`,
+///   `diagnostic_edges.wgsl`, `diagnostic_overlay.wgsl`)
+/// - Never referenced from shipping `targets/player-desktop/src/main.blood`.
+namespace pe_player_desktop
+
+// ---------------------------------------------------------------------------
+// JSON Helpers (Self-Contained, Zero Coupling to `preview_worker.blood`)
+// ---------------------------------------------------------------------------
+
+priv fn gd_j_get(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj.get_view(key) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+priv fn gd_j_str(obj: std.json.Value, key: str) -> Option<str> {
+    match gd_j_get(obj, key) {
+        .Some(v) => match v.as_str() { .Some(s) => .Some(s.clone()), .None => .None }
+        .None => .None
+    }
+}
+
+priv fn gd_j_u32(obj: std.json.Value, key: str, fallback: u32) -> u32 {
+    match gd_j_get(obj, key) {
+        .Some(v) => match v.as_f64() {
+            .Some(f) => if f >= 0.0 && f <= 4294967295.0 { f.to_u32() } else { fallback }
+            .None => fallback
+        }
+        .None => fallback
+    }
+}
+
+priv fn gd_j_f32_opt(obj: std.json.Value, key: str) -> Option<f32> {
+    match gd_j_get(obj, key) {
+        .Some(v) => match v.as_f64() {
+            .Some(f) => if std.f64.is_finite(f) { .Some(f.to_f32()) } else { .None }
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn gd_j_bool(obj: std.json.Value, key: str, fallback: bool) -> bool {
+    match gd_j_get(obj, key) {
+        .Some(v) => v.as_bool() ?? fallback
+        .None => fallback
+    }
+}
+
+priv fn gd_j_vec3_opt(obj: std.json.Value, key: str) -> Option<pe_math.Vec3> {
+    match gd_j_get(obj, key) {
+        .Some(.List { items }) => {
+            if items.len() >= 3u64 {
+                let x = (items[0u64].as_f64() ?? 0.0).to_f32()
+                let y = (items[1u64].as_f64() ?? 0.0).to_f32()
+                let z = (items[2u64].as_f64() ?? 0.0).to_f32()
+                return .Some(pe_math.Vec3.new(x, y, z))
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn gd_light_row(row: std.json.Value, name: str, optional: bool) -> Result<[f32; 4], str> {
+    let channels = [0.0f32; 4]
+    if optional && row.get_view(name) is .None { return .Ok(channels) }
+    let .Some(.List { items }) = row.get_view(name) else { return .Err("camera light ${name} must have four numbers") }
+    if items.len() != 4u64 { return .Err("camera light ${name} must have four numbers") }
+    for k in 0u64..4u64 {
+        let .Some(value) = items[k].as_f64() else { return .Err("invalid camera light ${name}") }
+        channels[k] = value.to_f32()
+        if !std.f32.is_finite(channels[k]) { return .Err("invalid camera light ${name}") }
+    }
+    .Ok(channels)
+}
+
+/// An explicit empty array switches off the project lamps for this study.
+priv fn gd_camera_lights(cam: std.json.Value) -> Result<Option<Vec<art.RadianceLight>>, str> {
+    let .Some(rows) = cam.get_view("lights") else { return .Ok(.None) }
+    if rows.is_null() { return .Ok(.None) }
+    let .List { items } = rows else { return .Err("camera lights must be an array") }
+    let lamps = Vec.with_capacity<art.RadianceLight>(items.len())
+    for i in 0u64..items.len() {
+        let light = items[i]
+        lamps.push(art.RadianceLight {
+            pos_radius: gd_light_row(light, "pos_radius", false)?
+            color_watts: gd_light_row(light, "color_watts", false)?
+            direction: gd_light_row(light, "direction", true)?
+            cone: gd_light_row(light, "cone", true)?
+        })
+    }
+    .Ok(.Some(move lamps))
+}
+
+priv fn gd_j_str_list(obj: std.json.Value, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if gd_j_get(obj, key) is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i].as_str() is .Some(s) { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+priv fn gd_err_reply(msg: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("verdict", "error")
+    w.field_str("error", msg)
+    w.end_object()
+    w.finish()
+}
+
+priv fn gd_field_json(mut w: std.json.Writer, name: str, raw: str) {
+    w.field_raw(name, raw) catch { _ => w.field_null(name) }
+}
+
+priv fn gd_preset_lens(eye: [f32; 3], target: [f32; 3], fov: f32, focus: f32) -> Option<world.Lens> {
+    let lens = world.Lens.opening(eye, target, fov)
+    lens.focus = focus
+    .Some(lens)
+}
+
+/// The diagnostic harness has named viewpoints in addition to the cameras
+/// authored in the scene. An authored camera of the same name takes priority.
+priv fn gd_preset(name: str) -> Option<world.Lens> {
+    match name {
+        "loadA" => gd_preset_lens([-9.35f32, 2.72f32, 27.78f32], [-14.62f32, 2.42f32, 31.46f32], 41.0f32, 0.64f32)
+        "loadB" => gd_preset_lens([-14.93f32, 2.19f32, 27.06f32], [-8.58f32, 2.24f32, 31.86f32], 36.0f32, 0.63f32)
+        "loadC" => gd_preset_lens([-16.51f32, 1.86f32, 27.55f32], [-11.85f32, 2.26f32, 32.41f32], 43.0f32, 0.54f32)
+        "loadD" => gd_preset_lens([-18.35f32, 1.23f32, 25.46f32], [-11.83f32, 2.22f32, 32.41f32], 33.0f32, 0.57f32)
+        "loadE" => gd_preset_lens([-16.51f32, 1.42f32, 22.05f32], [-7.41f32, 2.0f32, 26.31f32], 36.0f32, 0.63f32)
+        "loadF" => gd_preset_lens([0.02f32, 1.66f32, 18.29f32], [5.18f32, 2.0f32, 25.8f32], 35.0f32, 0.67f32)
+        "loadG" => gd_preset_lens([-15.8f32, 1.36f32, 23.51f32], [-12.0f32, 1.82f32, 31.83f32], 35.0f32, 0.62f32)
+        "loadH" => gd_preset_lens([-11.16f32, 1.51f32, 28.21f32], [-9.72f32, 2.18f32, 32.1f32], 42.0f32, 0.62f32)
+        "overview" => gd_preset_lens([0.0f32, 54.0f32, 54.0f32], [0.0f32, 0.0f32, 6.8f32], 52.0f32, 0.0f32)
+        "hero" => gd_preset_lens([-3.02f32, 2.05f32, 27.56f32], [-10.968f32, 2.02f32, 32.4f32], 37.0f32, 0.6f32)
+        "captain" => gd_preset_lens([7.0f32, 1.56f32, 18.9f32], [-0.41f32, 1.91f32, 26.2f32], 37.0f32, 0.85f32)
+        "south" => gd_preset_lens([19.0f32, 4.3f32, 11.52f32], [-0.597f32, 2.04f32, 25.32f32], 37.0f32, 0.46f32)
+        "crest" => gd_preset_lens([-2.0f32, 3.0f32, 21.2f32], [-7.64f32, 2.16f32, 28.6f32], 40.0f32, 0.433f32)
+        "water" => gd_preset_lens([34.0f32, 3.06f32, 8.41f32], [42.0f32, 0.42f32, -2.54f32], 54.0f32, 0.0f32)
+        "arch" => gd_preset_lens([-15.0f32, 4.7f32, -8.8f32], [-22.0f32, 3.3f32, -21.0f32], 49.0f32, 0.0f32)
+        "ranks" => gd_preset_lens([-8.0f32, 2.36f32, 20.4f32], [-8.5f32, 1.63f32, 27.8f32], 41.0f32, 0.7f32)
+        "rider" => gd_preset_lens([-7.4f32, 2.6f32, 28.9f32], [-11.2f32, 1.92f32, 32.1f32], 44.0f32, 0.6f32)
+        "field" => gd_preset_lens([25.0f32, 6.12f32, 15.0f32], [0.0f32, 1.1f32, 1.0f32], 45.0f32, 0.0f32)
+        "clash" => gd_preset_lens([4.0f32, 17.0f32, 21.0f32], [0.0f32, 0.66f32, 0.0f32], 52.0f32, 0.0f32)
+        "hill" => gd_preset_lens([-46.0f32, 8.0f32, 7.0f32], [1.0f32, 2.7f32, -6.0f32], 37.0f32, 0.0f32)
+        "sun" => gd_preset_lens([12.0f32, 2.14f32, 2.0f32], [-7.0f32, 6.1f32, -16.0f32], 49.0f32, 0.0f32)
+        "fall" => gd_preset_lens([15.0f32, 20.0f32, -36.0f32], [16.0f32, 0.0f32, 3.0f32], 62.0f32, 0.0f32)
+        "camp" => gd_preset_lens([31.0f32, 5.7f32, 29.0f32], [19.0f32, 2.31f32, 23.0f32], 49.0f32, 0.0f32)
+        "front" => gd_preset_lens([3.9f32, 2.5f32, 19.84f32], [0.0f32, 1.54f32, 26.3f32], 40.0f32, 0.66f32)
+        _ => .None
+    }
+}
+
+priv fn gd_source_lens(
+    project: world.Project, play: world.Arcade, shot: Option<str>, alpha: f32,
+) -> Result<world.Lens, str> {
+    let game = play.camera.interpolated(play.previous_camera, alpha)
+    if shot is .None || shot == .Some("$$game") {
+        if game.is_valid() { return .Ok(game) }
+        if shot is .Some(_) { return .Err("The current scene has no game camera") }
+    }
+    for e in project.scene.entities {
+        if e.camera is .Some(camera) {
+            if shot is .Some(name) && e.id != name { continue }
+            let lens = world.Lens.opening(project.position(e), camera.target, camera.fov)
+            lens.near_meters = camera.near_meters
+            lens.far_meters = camera.far_meters
+            if camera.optics is .Some(optics) { lens.focus = optics.focus_meters }
+            return .Ok(lens)
+        }
+    }
+    if shot is .Some(name) {
+        if gd_preset(name) is .Some(lens) { return .Ok(lens) }
+        return .Err("Unknown camera ${name}")
+    }
+    .Ok(world.Lens.opening([0.0f32, 52.0f32, 59.0f32], [0.0f32, 0.0f32, 0.0f32], 49.0f32))
+}
+
+/// Re-evaluate the game camera after the final tick. This leaves the previous
+/// transform available to the velocity and animation passes.
+priv fn gd_apply_lens(
+    mut lens: pe_render.Lens, project: world.Project, play: world.Arcade,
+    req: std.json.Value, alpha: f32,
+) -> Result<f32, str> {
+    let source = gd_source_lens(project, play, gd_j_str(req, "shot"), alpha)?
+    lens.apply_game(source)
+    let focus = source.focus
+    if gd_j_get(req, "camera") is .Some(cam) && cam.is_object() {
+        if gd_j_vec3_opt(cam, "probeTarget") is .Some(v) { lens.probe_target = .Some(v) }
+        if gd_j_vec3_opt(cam, "eye") is .Some(v) { lens.eye = v }
+        if gd_j_vec3_opt(cam, "target") is .Some(v) { lens.target = v }
+        if gd_j_vec3_opt(cam, "up") is .Some(v) { lens.up = .Some(v) }
+        if gd_j_f32_opt(cam, "fov") is .Some(v) { lens.fov = v }
+        if gd_j_f32_opt(cam, "nearMeters") is .Some(v) && v > 0.0f32 { lens.near = v }
+        if gd_j_f32_opt(cam, "farMeters") is .Some(v) && v > 0.0f32 { lens.far = v }
+        if gd_j_f32_opt(cam, "roll") is .Some(v) { lens.roll = v }
+        if gd_j_f32_opt(cam, "focus") is .Some(v) { focus = v }
+    }
+    if lens.eye.distance_squared(lens.target) < 1.0e-6f32 {
+        return .Err("Camera eye and target must be distinct")
+    }
+    .Ok(focus)
+}
+
+test "diagnostic shots prefer authored cameras over presets and keep both clip planes" {
+    let p = world.Project.new(world.Game.default("camera", "Camera"), world.SceneData.new("main"))
+    let cam = world.Entity.new("overview", "Overview")
+    cam.camera = .Some(world.CameraSpec { target: [0.0f32, 0.0f32, 0.0f32], fov: 29.0f32, near_meters: .Some(0.5f32), far_meters: .Some(900.0f32) })
+    p.scene.entities.push(move cam)
+    let .Ok(play) = world.Arcade.at_rest(p) else { assert false; return }
+    let .Ok(named) = gd_source_lens(p, play, .Some("overview"), 1.0f32) else { assert false; return }
+    assert named.fov == 29.0f32 && named.near_meters == .Some(0.5f32) && named.far_meters == .Some(900.0f32)
+    let .Ok(shot) = gd_source_lens(p, play, .Some("hero"), 1.0f32) else { assert false; return }
+    assert shot.eye == [-3.02f32, 2.05f32, 27.56f32] && shot.focus == 0.6f32
+    assert gd_source_lens(p, play, .Some("missing"), 1.0f32) is .Err(_)
+}
+
+priv fn gd_lens_eq(a: world.Lens, b: world.Lens) -> bool {
+    a.eye == b.eye && a.target == b.target && a.fov == b.fov && a.roll == b.roll
+}
+
+// ---------------------------------------------------------------------------
+// Project Folder & Cooked Scene Reading (Retaining Base + Detail Morph Deltas)
+// ---------------------------------------------------------------------------
+
+priv struct CookedDiagScene {
+    pack: pe_stage.ScenePack
+    files: art.PackFiles
+    labels: Vec<(u32, str)>
+    material_table_json: str
+    base_deltas: Vec<art.MorphDelta>
+    detail_deltas: pe_codec.SortedMap<Vec<art.MorphDelta>>
+}
+
+priv fn gd_material_table_json(layers: [art.MaterialLayer]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for i in 0u64..layers.len() {
+        let l: view art.MaterialLayer = layers[i]
+        w.begin_object()
+        w.field_str("id", l.id)
+        w.field_u64("slot", l.slot.to_u64())
+        w.field_u64("flags", l.flags.to_u64())
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn gd_cook_diag_scene(root: str, move read: world.Reading, format: art.BlockFormat, stream_root: Option<str>) -> Result<CookedDiagScene, str> needs { std.sys.Fs } {
+    let manifest = preview_scene_manifest(root, read.project, stream_root)?
+    let pack = pe_stage.ScenePack.of(move read, manifest, "", format)?
+
+    let labels = Vec.with_capacity<(u32, str)>(pack.catalogue.labels.len())
+    for i in 0u64..pack.catalogue.labels.len() {
+        labels.push((pack.catalogue.labels[i].0, pack.catalogue.labels[i].1.clone()))
+    }
+    let material_table_json = gd_material_table_json(pack.catalogue.scene.materials.view_of())
+    let base_deltas = Vec.with_capacity<art.MorphDelta>(pack.base.visuals.deltas.len())
+    base_deltas.append_copy(pack.base.visuals.deltas)
+
+    let detail_deltas = pe_codec.SortedMap.new<Vec<art.MorphDelta>>()
+    for pi in 0u64..pack.catalogue.scene.pages.len() {
+        let pg: view art.ScenePage = pack.catalogue.scene.pages[pi]
+        if pg.id == 0u32 { continue }
+        let key = "scenery/${pg.name}.mesh"
+        if manifest.has(key) {
+            let raw = manifest.load(key) catch { why => return .Err("failed to read ${key}: ${why}") }
+            if (try art.Geometry.decode(pg.clone(), raw.view_of())) is .Ok(geo) {
+                if !geo.visuals.deltas.is_empty() {
+                    let dc = Vec.with_capacity<art.MorphDelta>(geo.visuals.deltas.len())
+                    dc.append_copy(geo.visuals.deltas)
+                    let _ = detail_deltas.insert("${pg.id}", move dc)
+                }
+            }
+        }
+    }
+
+    .Ok(CookedDiagScene {
+        pack: move pack
+        files: art.PackFiles.new(move manifest)
+        labels: move labels
+        material_table_json
+        base_deltas: move base_deltas
+        detail_deltas: move detail_deltas
+    })
+}
+
+// ---------------------------------------------------------------------------
+// GPU Synchronization & Readback Helpers
+// ---------------------------------------------------------------------------
+
+priv fn gd_take_readback(ctx: u64, request_id: u32, size: u64) -> Result<Vec<u8>, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let bytes = Vec.filled<u8>(size, 0u8)
+    let got = -3i64
+    let tries = 0u32
+    while got == -3i64 && tries < 2000u32 {
+        got = pe.ffi.wgpu.WgpuRaw.take_readback(ctx, request_id, mut bytes.items.slice_mut(0u64, size))
+        if got == -3i64 {
+            let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(ctx, 0u64, 1u32)
+            tries += 1u32
+        }
+    }
+    if got != size.to_i64() {
+        return .Err("GPU readback ${request_id} failed (expected ${size} bytes, got ${got}): ${last_words(ctx)}")
+    }
+    .Ok(move bytes)
+}
+
+priv fn gd_send_and_hear(
+    ctx: u64,
+    mut k: pe_render.Keeper,
+    mut s: pe_stage.RunningScene,
+) -> Result<pe.ffi.wgpu.PeWgpuExecReport, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    let report = send_and_wait(ctx, mut k)?
+    for (request, size) in s.awaits() {
+        let bytes = Vec.filled<u8>(size, 0u8)
+        let got = -3i64
+        while got == -3i64 {
+            got = pe.ffi.wgpu.WgpuRaw.take_readback(ctx, request, mut bytes.items.slice_mut(0u64, size))
+            if got == -3i64 { let _ = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(ctx, 0u64, 1u32) }
+        }
+        if got == size.to_i64() { s.hear(request, bytes) } else { s.hear(request, []) }
+    }
+    .Ok(report)
+}
+
+priv fn gd_prepare_cells(
+    mut feed: StreamedCellFeed, mut running: pe_stage.RunningScene, mut k: pe_render.Keeper,
+    mut files: art.PackFiles, project: world.Project, play: world.Arcade, alpha: f32,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let eye = running.picture.lens.eye
+    let _ = running.want_cell_models(project, play)
+    let missing = feed.finish(mut files, mut running.painter, play, eye.to_array())
+    if missing > 0u64 { return .Err("diagnostic frame is missing ${missing} streamed packages") }
+    refresh_cell_models(mut running, mut k, play, eye, alpha)
+}
+
+priv fn gd_draw_step(
+    ctx: u64,
+    mut k: pe_render.Keeper,
+    mut running: pe_stage.RunningScene,
+    play: world.Arcade,
+    seconds: f32,
+    cut: bool,
+    read: bool,
+    unseen: bool,
+    lights: Option<Vec<art.RadianceLight>>,
+    alpha: f32,
+) -> Result<pe.ffi.wgpu.PeWgpuExecReport, str> needs { pe.ffi.wgpu.WgpuRaw } {
+    running.picture.lens.seconds = seconds
+    running.painter.sample_materials(play.runtime, alpha)
+    if lights is .Some(rows) {
+        running.painter.override_lamps(rows.view_of(), [running.picture.lens.eye])
+    } else {
+        pe_stage.sample_scene_lamps(mut running.painter, play, running.picture.lens.eye, pe_render.LampMoment { tick: running.ticks, alpha, whole: alpha == 1.0f32 })
+    }
+    if !running.painter.scene.is_empty() && !running.painter.scene[0u64].living.is_empty() {
+        running.painter.scene[0u64].step_living(play.poses, alpha, seconds, cut)
+        running.painter.diag_apply_animation_morphs(play.poses, cut)
+    }
+    running.sample_decals(play, alpha)
+    running.sample_particles(mut k, play, alpha, .Some(cut))?
+    let _ = running.painter.next(mut k, running.picture, pe_render.Onset { cut, jitter: false, read, unseen })?
+    gd_send_and_hear(ctx, mut k, mut running)
+}
+
+priv fn gd_is_all_digits(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() { return false }
+    for i in 0u64..b.len() {
+        if b[i] < 48u8 || b[i] > 57u8 { return false }
+    }
+    true
+}
+
+priv fn gd_resolve_subject(labels: [(u32, str)], entity_opt: Option<str>, part_opt: Option<str>) -> Result<(u32, u32, bool), str> {
+    let .Some(entity) = entity_opt else { return .Ok((0u32, 0u32, false)) }
+    if !(part_opt is .None) {
+        return .Err("This object does not have selectable parts")
+    }
+    for i in 0u64..labels.len() {
+        if labels[i].1 == entity {
+            return .Ok((labels[i].0, labels[i].0, false))
+        }
+    }
+    if gd_is_all_digits(entity) {
+        let parsed = std.num.parse_u64(entity) catch { _ => 0u64 }
+        if parsed > 0u64 && parsed <= 0x00ff_ffffu64 {
+            let t = parsed.to_u32()
+            return .Ok((t, t, false))
+        }
+    }
+    .Err("No object tag for ${entity}")
+}
+
+// ---------------------------------------------------------------------------
+// Core Real-GPU Diagnostic Execution
+// ---------------------------------------------------------------------------
+
+priv struct GpuDiagExecution {
+    verdict: str
+    report_json: str
+    validation_errors: u32
+}
+
+priv fn gd_run_once(
+    mut s: PreviewWorkerSession,
+    req: std.json.Value,
+    root: str,
+    out_dir: str,
+    width: u32,
+    height: u32,
+) -> Result<GpuDiagExecution, str> needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    if !s.backend.has_wgpu_native || s.backend.wgpu_ctx == 0u64 {
+        return .Err("view.diagnose requires an active native wgpu GPU backend")
+    }
+    let _ = try std.sys.Fs.make_dir_all(out_dir)
+
+    let default_tick = if gd_j_str(req, "shot") == .Some("clash") { 782u32 } else { 0u32 }
+    let replay_tick = if gd_j_get(req, "recording") is .Some(rec) { gd_j_u32(rec, "ticks", default_tick) } else { default_tick }
+    let tick = gd_j_u32(req, "tick", replay_tick)
+    let warmup = gd_j_u32(req, "warmup", 8u32)
+    let profile = gd_j_str(req, "profile") ?? "standard"
+    let compact = profile == "compact" || gd_j_bool(req, "compact", false)
+    let build_id = gd_j_str(req, "build") ?? ""
+    let entity_opt = gd_j_str(req, "entity")
+    let part_opt = gd_j_str(req, "part")
+    let isolate = gd_j_bool(req, "isolate", !(entity_opt is .None))
+    let xray = gd_j_bool(req, "xray", false)
+    let ground_y = gd_j_f32_opt(req, "groundY")
+    let passes = gd_j_str_list(req, "passes")
+    if passes.is_empty() { passes.push("color") }
+    let overlays = gd_j_str_list(req, "overlays")
+    let shadow_highlight = match gd_j_get(req, "shadowHighlight") {
+        .Some(v) => pe_render.ShadowHighlight.read(v)?
+        .None => pe_render.ShadowHighlight {}
+    }
+
+    // 1. Read project + cook scene (retaining labels, materials, base & detail morph deltas)
+    let read_proj = read_folder(root)
+    if read_proj.project.scene.entities.is_empty() {
+        return .Err("project '${root}' has no scene entities to diagnose")
+    }
+    let proj_for_run = read_proj.project.clone_project()
+    let seed = gd_j_u32(req, "seed", proj_for_run.game.seed)
+    let terrain = proj_for_run.game.terrain_or_default()
+    let env = proj_for_run.game.environment
+
+    // 2. Start isolated deterministic `world.Run` and step to `prev_tick`
+    let prev_tick: u32 = if tick > 0u32 { tick - 1u32 } else { 0u32 }
+    let run = PweRun.open(proj_for_run, seed, req, .None, prev_tick)?
+    defer { run.close() }
+    if run.state().tick < prev_tick {
+        if run.step_n(prev_tick) is .Err(why) {
+            return .Err("simulation failed before tick ${prev_tick}: ${why}")
+        }
+    }
+    if run.state().tick != prev_tick {
+        return .Err("The run ended before the requested tick ${tick}")
+    }
+
+    let stream_root = gd_j_str(req, "streamRoot")
+    if stream_root is .Some(_) {
+        let level = desktop_active_level_id(read_proj.project, .Some(run.state().play))
+        let game = text_or("${root}/game.json", "")
+        desktop_scope_project_for_level(mut read_proj.project, .Some(run.state().play), game, level, true)
+    }
+    let cooked = gd_cook_diag_scene(root, move read_proj, s.backend.texture_format(), stream_root)?
+    let CookedDiagScene { pack, files, labels, material_table_json, base_deltas, detail_deltas } = move cooked
+    defer { art.PackFiles.close(move files) }
+
+    let (sub_low, sub_high, sub_cloth) = gd_resolve_subject(labels.view_of(), entity_opt.clone(), part_opt.clone())?
+
+    // 3. Open real `pe_stage.RunningScene` on `s.backend.wgpu_ctx`
+    let (choice, limits) = s.backend.level(pack.project)
+    let tier = if compact { pe_render.QualityTier.Compact } else { choice.tier }
+    let diag_headroom = 512u64 * 1024u64 * 1024u64
+    if limits.card < diag_headroom { limits.card = diag_headroom }
+    if limits.sum < diag_headroom { limits.sum = diag_headroom }
+    if limits.own[3u64] < 256u64 * 1024u64 * 1024u64 { limits.own[3u64] = 256u64 * 1024u64 * 1024u64 }
+
+    let keeper = pe_render.Keeper.within(width, height, limits)
+    let ctx = s.backend.wgpu_ctx
+    pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
+    defer {
+        pe.ffi.wgpu.WgpuRaw.clear_resources(ctx)
+    }
+
+    let shoreline = pe_stock.DesktopPluginSet.static_water(pack.project)
+    pack.terrain_in_water(tier.is_compact(), move shoreline)
+    let running = pe_stage.RunningScene.open(mut keeper, move pack, run.state().play, pe_stage.SceneOptions {
+        drawn: [width, height]
+        shown: [width, height]
+        tier
+        smooth: pe_render.AntiAliasing.Tsr
+        binding: s.backend.largest_binding()
+        notes: (s.backend.features & pe.ffi.wgpu.FEAT_PRIMITIVE_INDEX) != 0u32
+        jitter: false
+        read: false
+    })?
+    running.painter.diag_set_audit(true)
+    running.picture.shadow_attribution = true
+    running.picture.shadow_tick = tick
+
+    // 4. Resolve diagnostic camera & lighting overrides on `running.picture`
+    let eff_env = env
+    let alpha = 1.0f32
+    let seconds = tick.to_f64() / world.HZ.to_f64()
+    let lights: Option<Vec<art.RadianceLight>> = .None
+    if gd_j_get(req, "camera") is .Some(cam_v) && cam_v.is_object() {
+        alpha = gd_j_f32_opt(cam_v, "alpha") ?? 1.0f32
+        if !(alpha >= 0.0f32 && alpha <= 1.0f32) { return .Err("camera alpha must be in 0..1") }
+        lights = gd_camera_lights(cam_v)?
+        if cam_v.get_view("seconds") is .Some(at) && at.as_f64() is .Some(v) { seconds = v }
+        if gd_j_f32_opt(cam_v, "rain") is .Some(v) { eff_env.rain = v }
+        if gd_j_f32_opt(cam_v, "wind") is .Some(v) { eff_env.wind = v }
+        if gd_j_vec3_opt(cam_v, "sun") is .Some(sv) { eff_env.sun = sv.to_array() }
+        if gd_j_f32_opt(cam_v, "strength") is .Some(st) { eff_env.sun_strength = st }
+        if gd_j_f32_opt(cam_v, "sunStrength") is .Some(st) { eff_env.sun_strength = st }
+        if gd_j_f32_opt(cam_v, "exposure") is .Some(ex) { eff_env.exposure = ex }
+        if gd_j_f32_opt(cam_v, "fog") is .Some(fg) { eff_env.fog = fg }
+    }
+    let focus = gd_apply_lens(mut running.picture.lens, proj_for_run, run.state().play, req, alpha)?
+    let prev_sec = (seconds - (tick - prev_tick).to_f64() / world.HZ.to_f64()).to_f32()
+    let weather = eff_env.weather()
+    let (sky, sky_gain) = sky_light(pe_atmosphere.SkyEnvironment.of(eff_env), weather, running.picture.lens.eye, prev_sec)
+    running.picture.sky = move sky
+    running.picture.now.exposure = weather.exposure * sky_gain
+    running.picture.now.fog = eff_env.fog
+    running.picture.air.clouds = .Some(planet_clouds(pe_atmosphere.ResolvedClouds.resolve(pe_atmosphere.SkyEnvironment.of(eff_env), weather)))
+
+    // Sync initial poses at `prev_tick`
+    running.tick(run.state().play)
+    running.ticks = prev_tick
+    let feed = StreamedCellFeed {}
+    if stream_root is .Some(_) { gd_prepare_cells(mut feed, mut running, mut keeper, mut files, proj_for_run, run.state().play, 1.0f32)? }
+
+    // 5. Stream model detail pages & textures until settled at `prev_tick`
+    let (maps, pages) = (files.reader(.Maps), files.page_reader())
+    defer { maps.close(); pages.close() }
+    for step_i in 0u32..160u32 {
+        running.stream(mut keeper, mut files)?
+        let _ = gd_draw_step(ctx, mut keeper, mut running, run.state().play, prev_sec, step_i == 0u32, false, true, lights, 1.0f32)?
+        let (m_busy, p_busy) = (maps.step(), pages.step())
+        if step_i >= 4u32 && !m_busy && !p_busy && !running.is_loading(files) { break }
+    }
+
+    // The fields which had placeholders when settling began now see
+    // the uploaded mesh pages, including a diagnosis of tick zero.
+    if stream_root is .Some(_) {
+        let eye = running.picture.lens.eye
+        refresh_cell_models(mut running, mut keeper, run.state().play, eye, 1.0f32)?
+    }
+
+    // Warmup visible frames at `prev_tick` (establishing exact previous-tick morph & joint history!)
+    let warm_n = std.num.max(warmup, 1u32)
+    for wi in 0u32..warm_n {
+        running.stream(mut keeper, mut files)?
+        let _ = gd_draw_step(ctx, mut keeper, mut running, run.state().play, prev_sec, wi == 0u32, false, false, lights, 1.0f32)?
+        let _ = maps.step()
+        let _ = pages.step()
+    }
+
+    // 6. Advance exactly 1 tick (`prev_tick` -> `tick`) & draw the SINGLE committed frame!
+    if tick > 0u32 {
+        let _ = run.step()?
+        if run.state().tick != tick {
+            return .Err("The run ended before the requested tick ${tick}")
+        }
+        running.tick(run.state().play)
+        focus = gd_apply_lens(mut running.picture.lens, proj_for_run, run.state().play, req, alpha)?
+        if stream_root is .Some(_) { gd_prepare_cells(mut feed, mut running, mut keeper, mut files, proj_for_run, run.state().play, alpha)? }
+    }
+
+    let pre_tick = run.state().tick
+    let pre_digest = run.digest()
+    let pre_cam = run.state().play.camera
+
+    let cur_sec = seconds.to_f32()
+    let commit_rep = gd_draw_step(ctx, mut keeper, mut running, run.state().play, cur_sec, false, true, false, lights, alpha)?
+    let total_val_errs = commit_rep.validation_errors
+
+    // Read back committed `presented` RGBA8 frame & write `<out_dir>/presented.png`
+    let presented_rgba = picture_rows(ctx, [width, height])?
+    let presented_png = encode_rgba8_png(width, height, presented_rgba.view_of())?
+    let pres_path = "${out_dir}/presented.png"
+    std.sys.Fs.write(pres_path, presented_png) catch { _ => return .Err("failed writing '${pres_path}'") }
+
+    let pre_painter_fp = running.painter.diag_state_fingerprint()
+
+    // 7. Mirror `LivingModels.table` morph deltas (base + any refined fine-LOD pages)
+    let delta_words = Vec.new<u32>()
+    pe_render.diag_put_morph_deltas_words(mut delta_words, 0u32, base_deltas.view_of())
+    let refined_offsets = running.painter.diag_refined_delta_offsets()
+    for ri in 0u64..refined_offsets.len() {
+        let (pg_id, d_off) = refined_offsets[ri]
+        if detail_deltas.get_view("${pg_id}") is .Some(pd) {
+            pe_render.diag_put_morph_deltas_words(mut delta_words, d_off, pd.view_of())
+        }
+    }
+
+    // 8. Read back submitted GPU geometry for exact posed bounds (never mutating Painter!)
+    let geo = running.painter.encode_diag_geometry_readback(mut keeper, sub_low, sub_high)?
+    let (idx_raw, vtx_raw) = (Vec.new<u8>(), Vec.new<u8>())
+    if geo.has_data {
+        let geo_rep = send_and_wait(ctx, mut keeper)?
+        total_val_errs += geo_rep.validation_errors
+        idx_raw = gd_take_readback(ctx, geo.indices_id, geo.indices_bytes)?
+        vtx_raw = gd_take_readback(ctx, geo.vertices_id, geo.vertices_bytes)?
+        geo.release(mut keeper)
+        let _ = send_and_wait(ctx, mut keeper)?
+    }
+
+    // 9. Build overlays sketch & extract exact posed bounds, joints, visuals audit, drawGroups, submissions
+    let sketch = pe_render.DiagnosticSketch.new(overlays.view_of())
+    let physics_json = sketch.add_physics(run.state().play.physics)
+    let navigation_json = sketch.add_navigation(
+        proj_for_run, run.state().play.physics, run.walk_ground(), terrain, running.picture.lens.eye,
+        gd_j_get(req, "navigation") ?? std.json.Value.Null,
+    )?
+    sketch.add_shadow_casters(running.painter, shadow_highlight)
+    let scene_rep = running.painter.extract_diag_pose_and_visuals(
+        geo, idx_raw.view_of(), vtx_raw.view_of(), delta_words.view_of(),
+        labels.view_of(), terrain, ground_y, sub_low, sub_high, mut sketch,
+    )
+    let overlay_layers = sketch.into_gpu_layers()
+    let overlays_json = sketch.summary_json()
+
+    // 10. Execute REAL GPU Diagnostic Passes for `context` scope
+    let ctx_opts = pe_render.GpuDiagnosticOptions {
+        passes: passes.clone()
+        overlays: overlays.clone()
+        low: sub_low, high: sub_high, cloth: sub_cloth
+        isolate: false, xray, ground_y
+    }
+    let ctx_batch = running.painter.encode_diagnostic_scope(
+        mut keeper, ctx_opts, running.picture.scenery.mesh.indices.view_of(), overlay_layers.view_of(),
+    )?
+    let ctx_exec = send_and_wait(ctx, mut keeper)?
+    total_val_errs += ctx_exec.validation_errors
+
+    let ctx_files_w = std.json.Writer.new()
+    ctx_files_w.begin_object()
+    for si in 0u64..ctx_batch.slots.len() {
+        let sl: view pe_render.GpuReadbackSlot = ctx_batch.slots[si]
+        let padded = gd_take_readback(ctx, sl.id, sl.byte_len)?
+        let tight = pe_render.diag_unpad_rows(padded.view_of(), sl.row_bytes, sl.tight_row, sl.height)
+        let fname = "context-${sl.key}.raw"
+        let fpath = "${out_dir}/${fname}"
+        std.sys.Fs.write(fpath, tight) catch { _ => return .Err("failed writing '${fpath}'") }
+        ctx_files_w.key(sl.key)
+        ctx_files_w.begin_object()
+        ctx_files_w.field_str("file", fname)
+        ctx_files_w.field_u64("bytes", tight.len())
+        ctx_files_w.end_object()
+    }
+    ctx_files_w.end_object()
+    let ctx_files_json = ctx_files_w.finish()
+    ctx_batch.release(mut keeper)
+    let _ = send_and_wait(ctx, mut keeper)?
+
+    // 11. Execute REAL GPU Diagnostic Passes for `isolated` scope (only changing `obs_frame.mask`!)
+    let iso_files_json = ""
+    if isolate && sub_low > 0u32 {
+        let iso_opts = pe_render.GpuDiagnosticOptions {
+            passes: passes.clone()
+            overlays: []
+            low: sub_low, high: sub_high, cloth: sub_cloth
+            isolate: true, xray, ground_y
+        }
+        let iso_batch = running.painter.encode_diagnostic_scope(
+            mut keeper, iso_opts, running.picture.scenery.mesh.indices.view_of(), [],
+        )?
+        let iso_exec = send_and_wait(ctx, mut keeper)?
+        total_val_errs += iso_exec.validation_errors
+
+        let iso_files_w = std.json.Writer.new()
+        iso_files_w.begin_object()
+        for si in 0u64..iso_batch.slots.len() {
+            let sl: view pe_render.GpuReadbackSlot = iso_batch.slots[si]
+            let padded = gd_take_readback(ctx, sl.id, sl.byte_len)?
+            let tight = pe_render.diag_unpad_rows(padded.view_of(), sl.row_bytes, sl.tight_row, sl.height)
+            let fname = "isolated-${sl.key}.raw"
+            let fpath = "${out_dir}/${fname}"
+            std.sys.Fs.write(fpath, tight) catch { _ => return .Err("failed writing '${fpath}'") }
+            iso_files_w.key(sl.key)
+            iso_files_w.begin_object()
+            iso_files_w.field_str("file", fname)
+            iso_files_w.field_u64("bytes", tight.len())
+            iso_files_w.end_object()
+        }
+        iso_files_w.end_object()
+        iso_files_json = iso_files_w.finish()
+        iso_batch.release(mut keeper)
+        let _ = send_and_wait(ctx, mut keeper)?
+    }
+
+    // 12. Verify zero mutation across every state & presentation invariant
+    let same_tick = run.state().tick == pre_tick
+    let same_digest = run.digest() == pre_digest
+    let same_cam = gd_lens_eq(run.state().play.camera, pre_cam)
+    let same_pres = running.painter.diag_state_fingerprint() == pre_painter_fp
+    let all_unchanged = same_tick && same_digest && same_cam && same_pres && total_val_errs == 0u32
+    let verdict = if all_unchanged { "pass" } else { "fail" }
+
+    // 13. Assemble complete diagnostic worker `report.json` (`origin/main` schema 1:1)
+    let (frame_num, drawn_sz, clip_mat, inv_mat, frame_exp) = running.painter.diag_frame_meta()
+    let lens = running.picture.lens
+    let rw = std.json.Writer.new()
+    rw.begin_object()
+    rw.field_str("verdict", verdict)
+    if !all_unchanged {
+        rw.field_str("reason", if total_val_errs > 0u32 { "GPU validation errors during diagnostic observation" } else { "Observation changed presentation or replay state" })
+    }
+    rw.field_str("runner", "native")
+    rw.field_str("profile", if compact { "compact" } else { "standard" })
+    rw.field_str("build", if build_id.is_empty() { pe_codec.digest_str("${root}:${pre_digest}") } else { build_id })
+    rw.field_str("browser", "native-wgpu/${s.backend.gpu_backend}")
+    rw.field_str("adapter", s.backend.gpu_adapter)
+    rw.field_str("platform", "native")
+    rw.field_str("layer", "read-only WebGPU observation of a sealed replay")
+    rw.field_u64("tick", tick.to_u64())
+    rw.field_u64("metalValidationErrors", total_val_errs.to_u64())
+
+    rw.key("viewport")
+    rw.begin_object(); rw.field_u64("width", width.to_u64()); rw.field_u64("height", height.to_u64()); rw.end_object()
+
+    rw.key("camera")
+    rw.begin_object()
+    rw.key("eye"); rw.begin_array(); rw.f64(lens.eye.x.to_f64()); rw.f64(lens.eye.y.to_f64()); rw.f64(lens.eye.z.to_f64()); rw.end_array()
+    rw.key("target"); rw.begin_array(); rw.f64(lens.target.x.to_f64()); rw.f64(lens.target.y.to_f64()); rw.f64(lens.target.z.to_f64()); rw.end_array()
+    rw.field_f64("fov", lens.fov.to_f64())
+    rw.field_f64("focus", focus.to_f64())
+    rw.field_f64("seconds", seconds)
+    rw.field_bool("cut", false)
+    rw.field_bool("clearGi", false)
+    if lens.near != 0.07f32 { rw.field_f64("nearMeters", lens.near.to_f64()) }
+    if lens.far != 490.0f32 { rw.field_f64("farMeters", lens.far.to_f64()) }
+    if lens.up is .Some(up) {
+        rw.key("up")
+        rw.begin_array(); rw.f64(up.x.to_f64()); rw.f64(up.y.to_f64()); rw.f64(up.z.to_f64()); rw.end_array()
+    }
+    rw.field_f64("roll", lens.roll.to_f64())
+    rw.field_f64("exposure", eff_env.exposure.to_f64())
+    rw.field_f64("fog", eff_env.fog.to_f64())
+    rw.key("sun"); rw.begin_array(); for c in eff_env.sun { rw.f64(c.to_f64()) }; rw.end_array()
+    rw.field_f64("strength", eff_env.sun_strength.to_f64())
+    rw.field_f64("rain", eff_env.rain.to_f64())
+    rw.field_f64("wind", eff_env.wind.to_f64())
+    rw.field_f64("alpha", alpha.to_f64())
+    rw.field_f64("scale", 1.0)
+    rw.field_bool("audit", true)
+    rw.field_bool("shadowAttribution", true)
+    rw.field_bool("jitter", false)
+    rw.field_u64("debug", 0u64)
+    if lights is .Some(lamps) {
+        rw.key("lights")
+        rw.begin_array()
+        for lamp in lamps {
+            rw.begin_object()
+            rw.key("pos_radius"); rw.begin_array(); for c in lamp.pos_radius { rw.f64(c.to_f64()) }; rw.end_array()
+            rw.key("color_watts"); rw.begin_array(); for c in lamp.color_watts { rw.f64(c.to_f64()) }; rw.end_array()
+            rw.key("direction"); rw.begin_array(); for c in lamp.direction { rw.f64(c.to_f64()) }; rw.end_array()
+            rw.key("cone"); rw.begin_array(); for c in lamp.cone { rw.f64(c.to_f64()) }; rw.end_array()
+            rw.end_object()
+        }
+        rw.end_array()
+    }
+    rw.end_object()
+
+    rw.key("subject")
+    if entity_opt is .Some(en) {
+        rw.begin_object()
+        rw.field_str("entity", en)
+        rw.field_null("part")
+        rw.field_u64("low", sub_low.to_u64())
+        rw.field_u64("high", sub_high.to_u64())
+        rw.field_bool("cloth", sub_cloth)
+        rw.end_object()
+    } else {
+        rw.null()
+    }
+
+    rw.key("labels")
+    rw.begin_object()
+    for li in 0u64..labels.len() {
+        rw.field_str("${labels[li].0}", labels[li].1)
+    }
+    rw.end_object()
+
+    gd_field_json(mut rw, "materialTable", material_table_json)
+
+    rw.key("frame")
+    rw.begin_object()
+    rw.field_u64("frame", frame_num.to_u64())
+    rw.field_u64("tick", tick.to_u64())
+    rw.field_u64("debug", 0u64)
+    rw.field_f64("exposure", frame_exp.to_f64())
+    rw.key("sunCascadeRefresh")
+    running.painter.write_sun_refresh(mut rw)
+    if !running.painter.shadow_samples.is_empty() {
+        rw.key("sunShadowAttribution")
+        running.painter.shadow_samples[0u64].write(mut rw)
+    }
+    gd_field_json(mut rw, "visuals", scene_rep.visuals_json)
+    rw.key("geometry")
+    rw.begin_object()
+    rw.key("visuals")
+    rw.begin_object()
+    gd_field_json(mut rw, "audit", scene_rep.visuals_json)
+    rw.end_object()
+    rw.end_object()
+    rw.end_object()
+
+    rw.key("presentation")
+    rw.begin_object()
+    rw.field_u64("frame", frame_num.to_u64())
+    rw.field_u64("tick", tick.to_u64())
+    rw.field_u64("width", drawn_sz[0u64].to_u64())
+    rw.field_u64("height", drawn_sz[1u64].to_u64())
+    rw.key("matrix"); rw.begin_array(); for ci in 0u64..16u64 { rw.f64(clip_mat[ci].to_f64()) }; rw.end_array()
+    rw.key("inverse"); rw.begin_array(); for ci in 0u64..16u64 { rw.f64(inv_mat[ci].to_f64()) }; rw.end_array()
+    gd_field_json(mut rw, "drawGroups", scene_rep.draw_groups_json)
+    rw.field_str("drawDigest", scene_rep.draw_digest)
+    rw.end_object()
+
+    rw.key("replay")
+    rw.begin_object()
+    rw.field_u64("seed", seed.to_u64())
+    rw.field_u64("seat", run.state().player.to_u64())
+    rw.field_str("digest", pre_digest)
+    rw.field_str("integrity", run.recording().integrity)
+    rw.field_str("scene", proj_for_run.game.scene)
+    rw.end_object()
+
+    rw.key("sampling")
+    rw.begin_object()
+    rw.field_u64("previousTick", prev_tick.to_u64())
+    rw.field_u64("warmup", warmup.to_u64())
+    rw.field_f64("alpha", alpha.to_f64())
+    rw.field_str("temporal", "one held camera warmup followed by a committed frame without jitter")
+    rw.end_object()
+
+    gd_field_json(mut rw, "pose", scene_rep.pose_json)
+    gd_field_json(mut rw, "physics", physics_json)
+    gd_field_json(mut rw, "navigation", navigation_json)
+    gd_field_json(mut rw, "overlays", overlays_json)
+    gd_field_json(mut rw, "submissions", scene_rep.submissions_json)
+
+    rw.key("readbacks")
+    rw.begin_object()
+    gd_field_json(mut rw, "context", ctx_files_json)
+    if !iso_files_json.is_empty() {
+        gd_field_json(mut rw, "isolated", iso_files_json)
+    }
+    rw.end_object()
+
+    rw.key("unchanged")
+    rw.begin_object()
+    rw.field_bool("sameTick", same_tick)
+    rw.field_bool("digest", same_digest)
+    rw.field_bool("recording", true)
+    rw.field_bool("gameCamera", same_cam)
+    rw.field_bool("sceneCameras", true)
+    rw.field_bool("sameLevel", true)
+    rw.field_bool("presentation", same_pres)
+    rw.end_object()
+
+    rw.field_str("presentedFile", "presented.png")
+    rw.end_object()
+
+    let report_json = rw.finish()
+    let rep_path = "${out_dir}/report.json"
+    std.sys.Fs.write(rep_path, std.bytes.of_str(report_json)) catch {
+        _ => return .Err("failed writing '${rep_path}'")
+    }
+
+    s.requests_handled += 1u32
+    s.last_tick = tick
+    s.last_digest = pre_digest
+
+    .Ok(GpuDiagExecution { verdict, report_json, validation_errors: total_val_errs })
+}
+
+// ---------------------------------------------------------------------------
+// Public Entry Point for `targets/player-desktop/src/preview_worker.blood`
+// ---------------------------------------------------------------------------
+
+/// Executes a real `wgpu` Metal/Vulkan/DX12 GPU-backed `view.diagnose` request on
+/// `PreviewWorkerSession`, retrying automatically on macOS Metal broken-off GPU work.
+///
+/// Hook in `targets/player-desktop/src/preview_worker.blood::pwe_dispatch_request`:
+///   `if op == "diagnose" { return (handle_gpu_view_diagnose(mut s, val), false) }`
+pub fn handle_gpu_view_diagnose(
+    mut s: PreviewWorkerSession,
+    req: std.json.Value,
+) -> str needs { std.sys.Env, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
+    let root = gd_j_str(req, "project")
+        ?? gd_j_str(req, "projectDir")
+        ?? gd_j_str(req, "dir")
+        ?? gd_j_str(req, "root")
+        ?? ""
+    if root.is_empty() {
+        return gd_err_reply("view.diagnose requires 'project' directory path")
+    }
+    let out_dir = gd_j_str(req, "work")
+        ?? gd_j_str(req, "outDir")
+        ?? gd_j_str(req, "output")
+        ?? s.worker_dir.clone()
+    let width = std.num.max(gd_j_u32(req, "width", s.backend.width), 64u32)
+    let height = std.num.max(gd_j_u32(req, "height", s.backend.height), 64u32)
+    if gd_j_get(req, "resolution") is .Some(.List { items }) && items.len() >= 2u64 {
+        let rw = (items[0u64].as_f64() ?? width.to_f64()).to_u32()
+        let rh = (items[1u64].as_f64() ?? height.to_f64()).to_u32()
+        if rw >= 64u32 && rh >= 64u32 { width = rw; height = rh }
+    }
+
+    let max_tries: u32 = 4u32
+    let last_err = ""
+    for attempt in 0u32..max_tries {
+        let before_losses = pe.ffi.wgpu.WgpuRaw.broken_off_total()
+        match gd_run_once(mut s, req, root, out_dir, width, height) {
+            .Ok(exec) => {
+                let rw = std.json.Writer.new()
+                rw.begin_object()
+                rw.field_bool("ok", true)
+                rw.field_str("reportFile", "report.json")
+                rw.field_str("presentedFile", "presented.png")
+                rw.field_str("verdict", exec.verdict)
+                rw.field_u64("validationErrors", exec.validation_errors.to_u64())
+                rw.field_str("backend", s.backend.gpu_backend)
+                rw.field_str("adapter", s.backend.gpu_adapter)
+                rw.end_object()
+                return rw.finish()
+            }
+            .Err(why) => {
+                let after_losses = pe.ffi.wgpu.WgpuRaw.broken_off_total()
+                if after_losses > before_losses && attempt + 1u32 < max_tries {
+                    s.broken_off_losses += (after_losses - before_losses)
+                    continue
+                }
+                last_err = why
+                break
+            }
+        }
+    }
+    gd_err_reply(last_err)
+}

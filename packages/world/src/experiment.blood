@@ -1,0 +1,189 @@
+/// Counterfactual edits are a host journal. They may be replayed by a trusted
+/// editor. Recordings supplied by players never install this journal.
+namespace world
+
+pub struct Intervention {
+    pub tick: u32
+    pub changes: str
+    pub before: str
+    pub after: str
+}
+
+pub fn Intervention.clone_edit(e: Intervention) -> Intervention {
+    Intervention { tick: e.tick, changes: e.changes.clone(), before: e.before.clone(), after: e.after.clone() }
+}
+
+pub fn Intervention.text(e: Intervention) -> str {
+    let out = JsonBuf.with_capacity(e.changes.len() + 200u64)
+    out.push_raw("{\"tick\":")
+    out.push_u64(e.tick.to_u64())
+    out.push_raw(",\"changes\":")
+    out.push_raw(e.changes)
+    out.push_raw(",\"before\":")
+    out.push_str(e.before)
+    out.push_raw(",\"after\":")
+    out.push_str(e.after)
+    out.push_byte(125u8)
+    out.into_str()
+}
+
+priv fn edit_schema(project: Option<Project>) -> std.json.Value {
+    if project is .Some(p) && p.game.play is .Some(play) && play.sdk_json is .Some(text) {
+        if json_parse(text) is .Ok(v) { return move v }
+    }
+    .Null
+}
+
+priv fn edit_mapping(v: std.json.Value, path: str) -> Result<pe_codec.SortedMap<std.json.Value>, str> {
+    let .Object { keys, values } = v else { return .Err("${path} needs an object") }
+    let map = pe_codec.SortedMap.with_capacity<std.json.Value>(keys.len())
+    for i in 0u64..keys.len() { let _ = map.insert(keys[i].clone(), values[i].clone()) }
+    .Ok(move map)
+}
+
+priv fn Arcade.edit_components(mut a: Arcade, components: std.json.Value, schema: std.json.Value) -> Result<(), str> {
+    let owners = edit_mapping(components, "components")?
+    for id in owners.keys_cloned() {
+        let i = a.live_actor(id)?
+        if !a.sdk_on { return .Err("components require the SDK") }
+        let .Some(raw) = owners.get_view(id) else { continue }
+        let values = edit_mapping(raw, "components.${id}")?
+        for name in values.keys_cloned() {
+            if !a.sdk.actors[i].components.contains(name) { return .Err("no '${name}' on ${id}") }
+            let .Some(declarations) = schema.get_view("components") else { return .Err("missing SDK plan") }
+            let .Some(def) = declarations.get_view(name) else { return .Err("missing schema") }
+            let .Some(value) = values.get_view(name) else { continue }
+            let checked = migration_value(def.encode(), name, value.encode())?
+            let _ = a.sdk.actors[i].components.insert(name.clone(), move checked)
+        }
+    }
+    .Ok(())
+}
+
+priv fn Arcade.edit_actors(mut a: Arcade, patches: std.json.Value) -> Result<(), str> {
+    let changed = edit_mapping(patches, "actors")?
+    let snapped = std.Set.new<str>()
+    for id in changed.keys_cloned() {
+        let i = a.live_actor(id)?
+        let .Some(patch) = changed.get_view(id) else { continue }
+        let .Object { keys, .. } = patch else { return .Err("actors.${id} needs an object") }
+        for j in 0u64..keys.len() {
+            if world_field_of(keys[j]) is .None { return .Err("invalid actors.${id}.${keys[j]}") }
+        }
+        let change = match vm_actor_change(patch) {
+            .Ok(c) => move c ?? ActorChange.none()
+            .Err(why) => return .Err(why.message())
+        }
+        change.snap = true
+        if a.change_actor(i, change) is .Err(why) { return .Err("actors.${id}: ${why}") }
+        let _ = snapped.insert(id.clone())
+    }
+    if !a.hierarchy.is_empty() { a.propagate_transforms(snapped)? }
+    .Ok(())
+}
+
+priv fn Arcade.experiment(mut game: Arcade, changes: std.json.Value, project: Option<Project>, rules: str) -> Result<str, str> {
+    let .Object { keys, values } = changes else { return .Err("expected non-empty intervention changes without null values") }
+    if keys.len() == 0u64 { return .Err("expected non-empty intervention changes without null values") }
+    for j in 0u64..values.len() {
+        if values[j].is_null() { return .Err("expected non-empty intervention changes without null values") }
+    }
+    let issues = Vec.new<Issue>()
+    let .Some(f) = Fields.of(changes.clone(), "changes", mut issues) else { return .Err("expected intervention object") }
+    let gravity = f.maybe_triple("gravity")
+    let freeze = f.take("freeze")
+    let state = f.take("state")
+    let camera = f.take("camera")
+    let weather = f.take("weather")
+    let actors = f.take("actors")
+    let components = f.take("components")
+    f.end([], mut issues)
+    if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+    if gravity is .Some(g) { game.physics.set_gravity(g)? }
+    if freeze is .Some(raw) {
+        let locks = ExperimentLocks.parse(raw.clone(), game)?
+        game.runtime.locks = .Some(move locks)
+    }
+    let schema = if state is .Some(_) || components is .Some(_) { edit_schema(project) } else { std.json.Value.Null }
+    let edited: Option<str> = .None
+    if state is .Some(value) {
+        let text = value.encode()
+        check_state_size("step state", text, 64u64)?
+        let def = match schema.get_view("stateSchema") { .Some(v) => v.encode(), .None => "" }
+        edited = .Some(migration_value(def, "state", text)?)
+    }
+    if camera is .Some(v) {
+        let lens = Lens.from_json(v.encode())?
+        game.camera = lens
+        game.previous_camera = lens
+    }
+    if weather is .Some(v) { game.runtime.apply_weather_json(mut game.weather, v.encode())? }
+    if actors is .Some(v) { game.edit_actors(v)? }
+    if components is .Some(v) { game.edit_components(v, schema)? }
+    game.physics.validate()?
+    game.experiment_rules(rules, edited, components)
+}
+
+priv fn Run.install_intervention<M: GameplayModule, P: PluginSet>(
+    mut r: Run<M, P>, changes: std.json.Value, before: str, expected: Option<str>,
+) -> Result<str, str> {
+    let trial = r.state.clone_state()
+    let old = r.module.snapshot_state_json()
+    let requested = trial.play.experiment(changes, r.template, old)?
+    let next = requested.clone()
+    if requested != old {
+        let .Ok(_) = r.module.restore_state_json(requested) else {
+            let _ = r.module.restore_state_json(old)
+            return .Err("intervention state rejected")
+        }
+        next = r.module.snapshot_state_json()
+    }
+    let after = trial.digest(next, PluginSet.states(r.plugins))
+    if after == before {
+        if requested != old { let _ = r.module.restore_state_json(old) }
+        return .Err("intervention makes no change")
+    }
+    if expected is .Some(want) && after != want {
+        if requested != old { let _ = r.module.restore_state_json(old) }
+        return .Err("post-intervention digest mismatch")
+    }
+    r.state = move trial
+    .Ok(move after)
+}
+
+priv fn Run.report_intervention<M, P>(mut r: Run<M, P>) {
+    let i = r.applied_interventions
+    let row = r.interventions[i]
+    r.events.push(SimEvent.new(r.state.tick, "experiment.applied", "{\"index\":${i},\"before\":\"${row.before}\",\"after\":\"${row.after}\"}"))
+    r.applied_interventions += 1u64
+    let tick = r.state.tick
+    let n = r.cache.len()
+    while n > 0u64 && r.cache[n - 1u64].state.tick >= tick { n -= 1u64 }
+    r.cache.truncate(n)
+}
+
+pub fn Run.intervene<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, changes: std.json.Value) -> Result<Intervention, str> {
+    let tick = r.state.tick
+    if tick != r.horizon || r.paused_error is .Some(_) || r.state.result is .Some(_) { return .Err("fork at an active tip before intervening") }
+    if !r.is_game { return .Err("experiments require game.play") }
+    let before = r.digest()
+    let after = r.install_intervention(changes, before, .None)?
+    let row = Intervention { tick, changes: changes.encode(), before: move before, after: move after }
+    r.interventions.push(row.clone_edit())
+    r.report_intervention()
+    .Ok(move row)
+}
+
+pub fn Run.cross_interventions<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> Result<(), str> {
+    while r.applied_interventions < r.interventions.len() {
+        let i = r.applied_interventions
+        if r.interventions[i].tick != r.state.tick { break }
+        if r.digest() != r.interventions[i].before { return .Err("pre-intervention digest mismatch") }
+        let .Ok(changes) = json_parse(r.interventions[i].changes) else { return .Err("invalid intervention journal") }
+        let expected = r.interventions[i].after.clone()
+        let before = r.interventions[i].before.clone()
+        let _ = r.install_intervention(changes, before, .Some(move expected))?
+        r.report_intervention()
+    }
+    .Ok(())
+}

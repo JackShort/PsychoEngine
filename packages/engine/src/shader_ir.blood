@@ -1,0 +1,780 @@
+/// Inspect the same unoptimized Naga IR used by the graphics backend.
+/// Every handle refers to an arena in this one, already validated module.
+/// The host never gives the shader access to a GPU for this check.
+namespace engine
+
+@derive(Copy)
+struct ShaderCounts {
+    surface: u64 = 0u64
+    mask: u64 = 0u64
+    vertex: u64 = 0u64
+}
+
+priv fn shader_saturated(cost: u64) -> u64 {
+    if cost > 4294967295u64 { 4294967295u64 } else { cost }
+}
+
+fn ShaderCounts.pixel(c: ShaderCounts) -> u64 { shader_saturated(c.surface + c.mask) }
+
+fn ShaderCounts.warn_cost(c: ShaderCounts, mut rows: Vec<std.json.Value>, id: str) {
+    let total = c.pixel()
+    if total <= 250000u64 { return }
+    let hook = if c.mask > c.surface { "mask" } else { "surface" }
+    let seconds = total.to_f64() * 1.6e-7f64
+    let time = if seconds < 1.0f64 { "${std.text.fmt_f64_fixed(seconds * 1000.0f64, 0u64)} ms" } else { "${std.text.fmt_f64_fixed(seconds, 0u64)} seconds" }
+    let millions = std.text.fmt_f64_fixed(total.to_f64() / 1e6f64, 1u64)
+    let row = empty_object()
+    set_member(mut row, "rule", text_value("shader.cost"))
+    set_member(mut row, "path", text_value("materials.${id}.${hook}"))
+    set_member(mut row, "operationsPerPixel", std.json.Value.from_u64(total))
+    set_member(mut row, "message", text_value("material ${id} counts about ${millions} million operations for each pixel. Where it fills a 2560x1440 picture, a fast laptop card needs roughly ${time} a frame, others many times that, and a driver resets the card when one draw runs for about two seconds. Use fewer turns in its loops, or bake it into textures with material.bake"))
+    rows.push(move row)
+}
+
+priv fn shader_fault(message: str) -> EngineFault {
+    EngineFault.with_detail("material_shader_error", message, "{\"rule\":\"material.shader\"}")
+}
+
+priv fn compile_probe(id: str, probe: world.ShaderProbe, context: ShaderSource, mut warnings: Vec<std.json.Value>) -> Result<Option<pe_codec.SortedMap<u64>>, EngineFault> needs { Errands } {
+    let text = match Errands.compile_shader(probe.source) {
+        .Ok(.None) => return .Ok(.None)
+        .Ok(.Some(ir)) => ir
+        .Err(f) => return .Err(shader_fault("${id}: ${f.message}"))
+    }
+    let data = parse_json_any(text)?
+    let .Some(ir) = data.at_view(0u64) else { return .Err(shader_fault("invalid shader compiler response")) }
+    let .Some(spans) = data.at_view(1u64) else { return .Err(shader_fault("missing shader source ranges")) }
+    match analyze_shader_module(ir, probe, spans, context, mut warnings) {
+        .Ok(costs) => .Ok(.Some(move costs))
+        .Err(f) => .Err(shader_fault("${id}: ${f.message}"))
+    }
+}
+
+fn preflight_master(id: str, material: std.json.Value, functions: pe_codec.SortedMap<str>, mut warnings: Vec<std.json.Value>) -> Result<Option<ShaderCounts>, EngineFault> needs { Errands } {
+    if !is_programmable(material) { return .Ok(.Some(ShaderCounts {})) }
+    let masters = pe_codec.SortedMap.new<str>()
+    let _ = masters.insert(id.clone(), material.encode())
+    let issues = Vec.new<world.Issue>()
+    let lib = world.MaterialLibrary.from_texts(functions, masters, pe_codec.SortedMap.new<str>(), mut issues)
+    if !issues.is_empty() { return .Err(shader_fault("${issues[0u64].path}: ${issues[0u64].message}")) }
+    let probes = lib.shader_probes(id) catch { e => return .Err(shader_fault("material ${id}: ${e.message()}")) }
+    let counts = ShaderCounts {}
+    let context = ShaderSource { id: id.clone(), material: material.clone(), body: .None }
+    for probe in probes {
+        let .Some(costs) = compile_probe("material ${id}", probe, context, mut warnings)? else { return .Ok(.None) }
+        if probe.vertex {
+            counts.vertex = costs.get_cloned("oe_custom_vertex_0") ?? 0u64
+        } else {
+            counts.surface = costs.get_cloned("oe_custom_surface_0") ?? 0u64
+            counts.mask = costs.get_cloned("oe_custom_mask_0") ?? 0u64
+            counts.warn_cost(mut warnings, id)
+        }
+    }
+    .Ok(.Some(counts))
+}
+
+fn preflight_function(id: str, functions: pe_codec.SortedMap<str>, vertex: bool, mut warnings: Vec<std.json.Value>) -> Result<Option<u64>, EngineFault> needs { Errands } {
+    let issues = Vec.new<world.Issue>()
+    let lib = world.MaterialLibrary.from_texts(functions, pe_codec.SortedMap.new<str>(), pe_codec.SortedMap.new<str>(), mut issues)
+    if !issues.is_empty() { return .Err(shader_fault("${issues[0u64].path}: ${issues[0u64].message}")) }
+    let probe = lib.probe_function(id, vertex) catch { e => return .Err(shader_fault("materialFunction ${id}: ${e.message()}")) }
+    let .Some(f) = lib.functions.get_view(id) else { return .Err(shader_fault("missing function ${id}")) }
+    let context = ShaderSource { id: id.clone(), material: empty_object(), body: .Some(f.body.clone()) }
+    let .Some(costs) = compile_probe("materialFunction ${id}", probe, context, mut warnings)? else { return .Ok(.None) }
+    .Ok(costs.get_cloned(id))
+}
+
+priv fn shader_text_differs(old: pe_codec.SortedMap<str>, next: pe_codec.SortedMap<str>, id: str) -> bool {
+    let .Some(a) = old.get_view(id) else { return true }
+    let .Some(b) = next.get_view(id) else { return true }
+    a != b
+}
+
+/// A shared function can invalidate any master reaching it, including through
+/// another shared function. Check the final edit before saving it as a stage.
+fn preflight_changed_shaders(old: Project, next: Project) -> Result<(), EngineFault> needs { Errands } {
+    let warnings = Vec.new<std.json.Value>()
+    let functions = next.material_functions
+    let changed = old.material_functions.len() != functions.len()
+    for id in functions.keys_view() {
+        if shader_text_differs(old.material_functions, functions, id) { changed = true; break }
+    }
+    if changed {
+        for id in functions.keys_view() { let _ = preflight_function(id, functions, false, mut warnings)? }
+    }
+    for id in next.materials.keys_view() {
+        if !changed && !shader_text_differs(old.materials, next.materials, id) { continue }
+        let .Some(text) = next.materials.get_view(id) else { continue }
+        let material = parse_json_obj(text)?
+        if !changed || !texts_of(material,"functions")?.is_empty() ||
+            shader_text_differs(old.materials, next.materials, id) {
+            let _ = preflight_master(id, material, functions, mut warnings)?
+        }
+    }
+    .Ok(())
+}
+
+priv fn shader_ir_tag(v: std.json.Value) -> str {
+    if v is .Object { keys, .. } && keys.len() == 1u64 { return keys[0u64].clone() }
+    v.as_str() ?? ""
+}
+
+priv fn shader_ir_index(v: std.json.Value, name: str) -> u64 {
+    if v.get_view(name) is .Some(x) { return x.as_u64() ?? 0xffff_ffffu64 }
+    0xffff_ffffu64
+}
+
+priv fn shader_scalar_type(types: std.json.Value, index: u64) -> str {
+    if types.at_view(index) is .Some(t) && t.get_view("inner") is .Some(inner) && inner.get_view("Scalar") is .Some(s) {
+        return j_opt_str(s,"kind") ?? ""
+    }
+    ""
+}
+
+priv fn shader_integer(kind: str) -> bool { kind == "Sint" || kind == "Uint" }
+
+priv fn shader_expression_cost(e: std.json.Value, trusted: bool, vertex: bool) -> Result<u64, EngineFault> {
+    match shader_ir_tag(e) {
+        "Literal" | "Constant" | "ZeroValue" | "FunctionArgument" | "LocalVariable" | "CallResult" => .Ok(0u64)
+        "Compose" | "AccessIndex" | "Splat" | "Swizzle" | "Load" | "Unary" | "As" => .Ok(1u64)
+        "Access" | "Binary" | "Select" | "Relational" => .Ok(2u64)
+        "Derivative" => if !trusted && vertex {
+            .Err(shader_fault("derivatives (dpdx/dpdy/fwidth) are not allowed in vertex shaders"))
+        } else { .Ok(4u64) }
+        "Math" => .Ok(8u64)
+        _ => if trusted { .Ok(4u64) } else { .Err(shader_fault("unsupported WGSL expression in material shader")) }
+    }
+}
+
+priv fn shader_standard_function(name: str, vertex: bool) -> bool {
+    match name {
+        "oe_surface" | "oe_vertex" | "oe_hash1" | "oe_hash2" | "oe_hash22" | "oe_hash3" | "oe_hash33" |
+        "oe_noise2" | "oe_noise3" | "oe_noise33" | "oe_fbm2" | "oe_fbm3" | "oe_fbm33" |
+        "oe_ridged_fbm2" | "oe_voronoi2" | "oe_voronoi3" | "oe_checker" | "oe_brick" |
+        "oe_stripes" | "oe_blend_normals" | "oe_bump_from_grad" | "oe_fresnel" | "oe_rotate_uv" | "oe_remap" => true
+        "oe_bend_scene" | "oe_bump_height" | "oe_depth_fade" | "oe_sample" | "oe_sample_grad" | "oe_triplanar" => !vertex
+        _ => false
+    }
+}
+
+priv const NO_IR_INDEX: u64 = 0xffff_ffffu64
+
+/// Track integer initialization separately from assignments. Only a straight
+/// line of known stores can prove a loop's initial value.
+priv struct ShaderLocals {
+    initial: Vec<Option<i64>>
+    written: Vec<bool>
+    counters: Vec<u64> = []
+    dynamic: Vec<u64> = []
+}
+
+priv fn ShaderLocals.fork(s: ShaderLocals) -> ShaderLocals {
+    let values = Vec.with_capacity<Option<i64>>(s.initial.len())
+    for i in 0u64..s.initial.len() { values.push(s.initial[i]) }
+    ShaderLocals { initial: move values, written: Vec.filled<bool>(s.initial.len(), false), counters: [n for n in s.counters] }
+}
+
+priv fn ShaderLocals.merge(mut s: ShaderLocals, other: ShaderLocals) {
+    for pointer in other.dynamic { s.dynamic.push(pointer) }
+    for i in 0u64..other.written.len() {
+        if other.written[i] {
+            s.initial[i] = .None
+            s.written[i] = true
+        }
+    }
+}
+
+priv struct ShaderFunction {
+    expressions: std.json.Value
+    local_kinds: Vec<str>
+    costs: Vec<u64>
+    trusted: bool
+}
+
+priv fn ShaderFunction.local(f: ShaderFunction, expr: u64) -> u64 {
+    let h = expr
+    for _ in 0u64..16u64 {
+        let .Some(v) = f.expressions.at_view(h) else { return NO_IR_INDEX }
+        if v.get_view("LocalVariable") is .Some(lv) { return lv.as_u64() ?? NO_IR_INDEX }
+        if v.get_view("AccessIndex") is .Some(access) { h = shader_ir_index(access,"base") }
+        else if v.get_view("Access") is .Some(access) { h = shader_ir_index(access,"base") }
+        else { return NO_IR_INDEX }
+    }
+    NO_IR_INDEX
+}
+
+priv fn ShaderFunction.loaded(f: ShaderFunction, expr: u64) -> u64 {
+    if f.expressions.at_view(expr) is .Some(v) && v.get_view("Load") is .Some(load) {
+        return f.local(shader_ir_index(load,"pointer"))
+    }
+    NO_IR_INDEX
+}
+
+priv fn ShaderFunction.integer(f: ShaderFunction, h: u64, depth: u64) -> Option<i64> {
+    if depth > 16u64 { return .None }
+    let .Some(e) = f.expressions.at_view(h) else { return .None }
+    if e.get_view("Literal") is .Some(v) {
+        for name in ["I32", "U32", "AbstractInt"] {
+            if v.get_view(name) is .Some(n) { return n.as_i64() }
+        }
+    } else if e.get_view("ZeroValue") is .Some(_) {
+        return .Some(0i64)
+    } else if e.get_view("Unary") is .Some(v) && j_opt_str(v, "op") == .Some("Negate") {
+        if f.integer(shader_ir_index(v,"expr"), depth + 1u64) is .Some(n) && n != -9223372036854775808i64 { return .Some(-n) }
+    } else if e.get_view("As") is .Some(v) && v.get_view("target") is .Some(t) && shader_integer(j_opt_str(t,"kind") ?? "") {
+        return f.integer(shader_ir_index(v, "expr"), depth + 1u64)
+    }
+    .None
+}
+
+/// Return 0 for an empty branch, 1 for a lone break, and 2 otherwise.
+priv fn shader_break(block: std.json.Value) -> u64 {
+    let count = 0u64
+    if block is .List { items } {
+        for i in 0u64..items.len() {
+            if items[i].get_view("Emit") is .Some(_) { continue }
+            if items[i].as_str() != .Some("Break") { return 2u64 }
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn shader_increment(block: std.json.Value, depth: u64) -> Option<(u64, u64)> {
+    if depth > 64u64 { return .None }
+    let .List { items } = block else { return .None }
+    let found: Option<(u64,u64)> = .None
+    for i in 0u64..items.len() {
+        let row = items[i]
+        if row.get_view("Emit") is .Some(_) { continue }
+        if found is .Some(_) { return .None }
+        if row.get_view("Block") is .Some(inner) { found = shader_increment(inner, depth + 1u64) }
+        else if row.get_view("Store") is .Some(write) {
+            found = .Some((shader_ir_index(write,"pointer"), shader_ir_index(write,"value")))
+        } else { return .None }
+    }
+    found
+}
+
+priv fn shader_unbounded() -> EngineFault {
+    shader_fault("unbounded loop is forbidden in material shaders; use a constant-bound for loop (<= 1024 iterations) or // oe:repeat N var ... // oe:end")
+}
+
+@derive(Copy)
+priv struct ShaderLoop {
+    count: u64
+    skip: u64
+    counter: u64
+}
+
+priv fn ShaderFunction.bound(f: ShaderFunction, node: std.json.Value, body: std.json.Value, cont: std.json.Value, locals: ShaderLocals) -> Result<ShaderLoop, EngineFault> {
+    let cond = shader_ir_index(node,"break_if")
+    let first = 0u64
+    let stop_when_true = true
+    if cond == NO_IR_INDEX {
+        while first < body.len() {
+            let .Some(row) = body.at_view(first) else { break }
+            first += 1u64
+            if row.get_view("Emit") is .Some(_) { continue }
+            let .Some(guard) = row.get_view("If") else { return .Err(shader_unbounded()) }
+            let .Some(yes) = guard.get_view("accept") else { return .Err(shader_unbounded()) }
+            let .Some(no) = guard.get_view("reject") else { return .Err(shader_unbounded()) }
+            let a = shader_break(yes)
+            let b = shader_break(no)
+            if a + b != 1u64 { return .Err(shader_unbounded()) }
+            stop_when_true = a == 1u64
+            cond = shader_ir_index(guard,"condition")
+            break
+        }
+    }
+    let .Some(guard) = f.expressions.at_view(cond) else { return .Err(shader_unbounded()) }
+    let .Some(cmp) = guard.get_view("Binary") else { return .Err(shader_unbounded()) }
+    let op = j_opt_str(cmp,"op") ?? ""
+    let less = op == "Less" || op == "LessEqual"
+    if !less && op != "Greater" && op != "GreaterEqual" { return .Err(shader_unbounded()) }
+    let reversed = less == stop_when_true
+    let counter = f.loaded(shader_ir_index(cmp, if reversed { "right" } else { "left" }))
+    let end = shader_ir_index(cmp, if reversed { "left" } else { "right" })
+    if counter >= locals.initial.len() { return .Err(shader_unbounded()) }
+    let .Some(init) = locals.initial[counter] else { return .Err(shader_unbounded()) }
+    let .Some(last) = f.integer(end,0u64) else { return .Err(shader_unbounded()) }
+    if last > 4294967295i64 || last < -2147483648i64 { return .Err(shader_unbounded()) }
+    let inclusive = op == "LessEqual" || op == "GreaterEqual"
+    let upper = last + (if inclusive != stop_when_true { 1i64 } else { 0i64 })
+    let .Some((ptr,index)) = shader_increment(cont, 0u64) else { return .Err(shader_unbounded()) }
+    let .Some(variable) = f.expressions.at_view(ptr) else { return .Err(shader_unbounded()) }
+    if shader_ir_index(variable, "LocalVariable") != counter { return .Err(shader_unbounded()) }
+    let .Some(step_value) = f.expressions.at_view(index) else { return .Err(shader_unbounded()) }
+    let .Some(add) = step_value.get_view("Binary") else { return .Err(shader_unbounded()) }
+    if j_opt_str(add,"op") != .Some("Add") { return .Err(shader_unbounded()) }
+    let left = shader_ir_index(add,"left")
+    let right = shader_ir_index(add,"right")
+    let rhs = if f.loaded(left) == counter { right } else if f.loaded(right) == counter { left } else { NO_IR_INDEX }
+    let .Some(step) = f.integer(rhs,0u64) else { return .Err(shader_unbounded()) }
+    if step < 1i64 || step > 4294967295i64 { return .Err(shader_unbounded()) }
+    let kind = f.local_kinds[counter]
+    if !shader_integer(kind) { return .Err(shader_unbounded()) }
+    if kind == "Uint" && (init < 0i64 || upper + step > 4294967295i64) {
+        return .Err(shader_fault("bounded u32 loop bounds risk overflow"))
+    }
+    if kind == "Sint" && (init < -2147483648i64 || upper + step > 2147483647i64) {
+        return .Err(shader_fault("bounded i32 loop bounds risk overflow"))
+    }
+    let count = if init >= upper { 0u64 } else { ((upper - init + step - 1i64) / step).to_u64() }
+    if count > 1024u64 { return .Err(shader_fault("bounded loop iteration count ${count} exceeds maximum 1024")) }
+    .Ok(ShaderLoop { count, skip: first, counter })
+}
+
+/// Writes to any part of a variable invalidate a previously known constant.
+/// A nested loop must not rely on an initialization from the preceding trip.
+priv fn ShaderFunction.mark_writes(f: ShaderFunction, block: std.json.Value, mut locals: ShaderLocals, depth: u64) -> Result<(), EngineFault> {
+    if depth > 64u64 { return .Err(shader_fault("material shader exceeds maximum control-flow nesting depth")) }
+    if block is .List { items } {
+        for i in 0u64..items.len() {
+            let row = items[i]
+            if row.get_view("Store") is .Some(write) {
+                let index = f.local(shader_ir_index(write, "pointer"))
+                if index < locals.written.len() { locals.initial[index] = .None; locals.written[index] = true }
+            } else if row.get_view("Block") is .Some(inner) {
+                f.mark_writes(inner, mut locals, depth + 1u64)?
+            } else if row.get_view("If") is .Some(branch) {
+                if branch.get_view("accept") is .Some(a) { f.mark_writes(a, mut locals, depth + 1u64)? }
+                if branch.get_view("reject") is .Some(b) { f.mark_writes(b, mut locals, depth + 1u64)? }
+            } else if row.get_view("Loop") is .Some(turn) {
+                if turn.get_view("body") is .Some(b) { f.mark_writes(b, mut locals, depth + 1u64)? }
+                if turn.get_view("continuing") is .Some(c) { f.mark_writes(c, mut locals, depth + 1u64)? }
+            } else if row.get_view("Switch") is .Some(branch) && branch.get_view("cases") is .Some(.List { items: cases }) {
+                for k in 0u64..cases.len() {
+                    if cases[k].get_view("body") is .Some(b) { f.mark_writes(b, mut locals, depth + 1u64)? }
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn ShaderFunction.walk(f: ShaderFunction, block: std.json.Value, skip: u64, mut locals: ShaderLocals,
+    calls: [u64], depth: u64, multiplier: u64) -> Result<u64, EngineFault> {
+    if depth > 64u64 { return .Err(shader_fault("material shader exceeds maximum control-flow nesting depth")) }
+    let .List { items } = block else { return .Err(shader_fault("expected a compiler statement block")) }
+    let total = 0u64
+    for i in skip..items.len() {
+        let stmt = items[i]
+        let cost = 1u64
+        if stmt.get_view("Emit") is .Some(span) {
+            let start = shader_ir_index(span, "start")
+            let end = shader_ir_index(span, "end")
+            if end > f.costs.len() || start > end { return .Err(shader_fault("invalid shader expression range")) }
+            cost = 0u64
+            for k in start..end { cost += f.costs[k] }
+        } else if stmt.get_view("Store") is .Some(write) {
+            let pointer = shader_ir_index(write,"pointer")
+            let lv = f.local(pointer)
+            if lv >= locals.initial.len() { return .Err(shader_fault("material shader may only assign to local variables")) }
+            locals.written[lv] = true
+            if !f.trusted && f.expressions.at_view(pointer) is .Some(target) && target.get_view("Access") is .Some(access) {
+                let index = shader_ir_index(access,"index")
+                if !locals.counters.contains(f.loaded(index)) && f.integer(index,0u64) is .None {
+                    locals.dynamic.push(pointer)
+                }
+            }
+            if f.expressions.at_view(pointer) is .Some(ptr) && ptr.get_view("LocalVariable") is .Some(_) {
+                locals.initial[lv] = f.integer(shader_ir_index(write,"value"),0u64)
+            } else { locals.initial[lv] = .None }
+        } else if stmt.get_view("Block") is .Some(inner) {
+            cost = f.walk(inner, 0u64, mut locals, calls, depth + 1u64, multiplier)?
+        } else if stmt.get_view("If") is .Some(branch) {
+            let yes = locals.fork()
+            let no = locals.fork()
+            if branch.get_view("accept") is .Some(a) { cost += f.walk(a,0u64,mut yes,calls,depth+1u64,multiplier)? }
+            if branch.get_view("reject") is .Some(b) { cost += f.walk(b,0u64,mut no,calls,depth+1u64,multiplier)? }
+            locals.merge(yes)
+            locals.merge(no)
+        } else if stmt.get_view("Switch") is .Some(branch) && branch.get_view("cases") is .Some(.List { items: cases }) {
+            let after = locals.fork()
+            for k in 0u64..cases.len() {
+                if cases[k].get_view("body") is .Some(b) {
+                    let inner = locals.fork()
+                    cost += f.walk(b,0u64,mut inner,calls,depth+1u64,multiplier)?
+                    after.merge(inner)
+                }
+            }
+            locals.merge(after)
+        } else if stmt.get_view("Call") is .Some(call) {
+            let index = shader_ir_index(call,"function")
+            if index >= calls.len() { return .Err(shader_fault("material shader called an undeclared function")) }
+            cost = calls[index] + 2u64
+        } else if stmt.get_view("Loop") is .Some(turn) {
+            let .Some(body) = turn.get_view("body") else { return .Err(shader_unbounded()) }
+            let .Some(cont) = turn.get_view("continuing") else { return .Err(shader_unbounded()) }
+            let inner = locals.fork()
+            f.mark_writes(body,mut inner,depth+1u64)?
+            let bound = match f.bound(turn,body,cont,locals) {
+                .Ok(b) => b
+                .Err(e) => {
+                    if !f.trusted { return .Err(e) }
+                    ShaderLoop { count: 8u64, skip: 0u64, counter: NO_IR_INDEX }
+                }
+            }
+            if !f.trusted && bound.counter < inner.written.len() && inner.written[bound.counter] {
+                return .Err(shader_fault("loop counter must not be mutated inside the loop body"))
+            }
+            f.mark_writes(cont,mut inner,depth+1u64)?
+            let next_mult = multiplier * (if bound.count == 0u64 { 1u64 } else { bound.count })
+            if !f.trusted && next_mult > 65536u64 {
+                return .Err(shader_fault("nested loop iteration product (${next_mult}) exceeds maximum 65536"))
+            }
+            if bound.counter != NO_IR_INDEX { inner.counters.push(bound.counter) }
+            let work = f.walk(body,bound.skip,mut inner,calls,depth+1u64,next_mult)?
+                + f.walk(cont,0u64,mut inner,calls,depth+1u64,next_mult)?
+            locals.merge(inner)
+            cost = 1u64 + bound.count * (if work > 0u64 { work } else { 1u64 })
+        } else {
+            match shader_ir_tag(stmt) {
+                "Return" | "Break" | "Continue" => {}
+                "Kill" => return .Err(shader_fault("discard is forbidden in material shader bodies; return opacity or use a Masked material mask hook"))
+                "ControlBarrier" | "MemoryBarrier" => return .Err(shader_fault("barriers are forbidden in material shaders"))
+                "Atomic" => return .Err(shader_fault("atomics are forbidden in material shaders"))
+                "ImageStore" | "ImageAtomic" => return .Err(shader_fault("storage texture writes are forbidden in material shaders"))
+                _ => return .Err(shader_fault("unsupported statement in material shader"))
+            }
+        }
+        total = shader_saturated(total + cost)
+    }
+    .Ok(total)
+}
+
+priv fn analyze_shader_function(row: std.json.Value, types: std.json.Value, calls: [u64], trusted: bool, vertex: bool) -> Result<(u64,Vec<u64>),EngineFault> {
+    let .Some(.List { items: exprs }) = row.get_view("expressions") else { return .Err(shader_fault("no shader expressions")) }
+    let .Some(.List { items: vars }) = row.get_view("local_variables") else { return .Err(shader_fault("no shader locals")) }
+    if !trusted && vars.len() > 512u64 { return .Err(shader_fault("material shader exceeds 512 mutable local variables")) }
+    let costs = Vec.with_capacity<u64>(exprs.len())
+    for i in 0u64..exprs.len() { costs.push(shader_expression_cost(exprs[i],trusted,vertex)?) }
+    let f = ShaderFunction {
+        expressions: value_below(row, ["expressions"])
+        local_kinds: Vec.with_capacity<str>(vars.len())
+        costs: move costs
+        trusted
+    }
+    let state = ShaderLocals {
+        initial: Vec.with_capacity<Option<i64>>(vars.len())
+        written: Vec.filled<bool>(vars.len(),false)
+    }
+    for i in 0u64..vars.len() {
+        let kind = shader_scalar_type(types,shader_ir_index(vars[i],"ty"))
+        let index = shader_ir_index(vars[i],"init")
+        if index != NO_IR_INDEX { state.initial.push(f.integer(index,0u64)) }
+        else if shader_integer(kind) { state.initial.push(.Some(0i64)) }
+        else { state.initial.push(.None) }
+        f.local_kinds.push(move kind)
+    }
+    let .Some(body) = row.get_view("body") else { return .Err(shader_fault("missing shader function body")) }
+    let count = f.walk(body,0u64,mut state,calls,0u64,1u64)?
+    .Ok((count, state.dynamic))
+}
+
+priv fn analyze_shader_module(ir: std.json.Value, probe: world.ShaderProbe, spans: std.json.Value, context: ShaderSource, mut warnings: Vec<std.json.Value>) -> Result<pe_codec.SortedMap<u64>, EngineFault> {
+    let .Some(.List { items: entries }) = ir.get_view("entry_points") else { return .Err(shader_fault("missing entry point table")) }
+    let .Some(.List { items: overrides }) = ir.get_view("overrides") else { return .Err(shader_fault("missing override table")) }
+    let stage = if probe.vertex { "Vertex" } else { "Fragment" }
+    let valid = if probe.entry.is_empty() { entries.len() == 0u64 && overrides.len() == 0u64 } else {
+        entries.len() == 1u64 && j_opt_str(entries[0u64],"name") == .Some(probe.entry.clone()) &&
+        j_opt_str(entries[0u64],"stage") == .Some(stage.clone()) && overrides.len() == 1u64 &&
+        j_opt_str(overrides[0u64],"name") == .Some("oe_custom_override")
+    }
+    if !valid || value_below(ir,["global_variables"]).len() != 0u64 {
+        return .Err(shader_fault("material shader bodies must not declare global variables, bindings, overrides, or entry points"))
+    }
+    if value_below(ir,["constants"]).len() != 0u64 {
+        return .Err(shader_fault("material shader bodies must not declare module-scope constants"))
+    }
+    let .Some(types) = ir.get_view("types") else { return .Err(shader_fault("missing shader types")) }
+    for i in 0u64..types.len() {
+        let .Some(t) = types.at_view(i) else { continue }
+        let .Some(inner) = t.get_view("inner") else { continue }
+        match shader_ir_tag(inner) {
+            "Scalar" | "Vector" | "Matrix" | "Array" | "Pointer" | "ValuePointer" => {}
+            "Struct" => match j_opt_str(t,"name") ?? "" {
+                "MaterialInput" | "MaterialOutput" | "OETexSample" | "VertexInput" | "VertexOutput" | "OEParams_0" => {}
+                _ => return .Err(shader_fault("unexpected material structure"))
+            }
+            _ => return .Err(shader_fault("material shader locals must use scalar, vector, matrix, fixed array, or declared material struct types"))
+        }
+    }
+    let .Some(.List { items: functions }) = ir.get_view("functions") else { return .Err(shader_fault("missing shader functions")) }
+    let standard = if probe.vertex { 24u64 } else { 30u64 }
+    if functions.len() != standard + probe.functions.len() {
+        return .Err(shader_fault("only the supplied function body is allowed; extra function declarations are forbidden"))
+    }
+    let table = pe_codec.SortedMap.new<u64>()
+    let calls = Vec.with_capacity<u64>(functions.len())
+    // Naga orders the function arena topologically. A callee must already
+    // have been checked and charged before a call contributes to its caller.
+    for i in 0u64..functions.len() {
+        let row = functions[i]
+        let name = j_req_str(row,"name")?
+        let trusted = shader_standard_function(name,probe.vertex)
+        if !trusted && !probe.functions.contains(name) { return .Err(shader_fault("unexpected function declaration ${name} in material shader")) }
+        let (cost, dynamic) = match analyze_shader_function(row,types,calls.view_of(),trusted,probe.vertex) {
+            .Ok(n) => n
+            .Err(f) => return .Err(shader_fault("${name}: ${f.message}"))
+        }
+        if !dynamic.is_empty() && spans.at_view(i) is .Some(writes) {
+            context.warn_stores(mut warnings, probe.source, name, row, types, writes, dynamic)
+        }
+        calls.push(cost)
+        let _ = table.insert(name,cost)
+    }
+    .Ok(move table)
+}
+
+/// Match Naga byte ranges to the lines the author wrote, before oe:repeat
+/// expansion. A repeated line only needs one diagnostic.
+priv struct ShaderSource {
+    id: str
+    material: std.json.Value
+    body: Option<str>
+    path: str = ""
+}
+
+priv fn shader_origins(body: str) -> Vec<u64> {
+    let numbered = std.text.with_capacity(body.len())
+    let lines = std.text.lines(body)
+    for i in 0u64..lines.len() {
+        if lines[i].trim().starts_with("// oe:") {
+            numbered.push(lines[i])
+            numbered.push("\n")
+        } else { numbered.push("${i + 1u64}\n") }
+    }
+    let full = world.expand_repeats(numbered) catch { _ => return [] }
+    let out = Vec.new<u64>()
+    for row in std.text.lines(full) {
+        let n = std.num.parse_u64(row.trim()) catch { _ => 0u64 }
+        out.push(n)
+    }
+    out
+}
+
+/// Find the vector and its subscript, including nested array and matrix indexing.
+priv fn shader_place(statement: str) -> (str,str) {
+    let start = 0u64
+    let level = 0u64
+    let last = ("the vector", "k")
+    for i in 0u64..statement.len() {
+        let c = statement.byte(i)
+        if c == 40u8 || c == 91u8 {
+            if level == 0u64 { start = i }
+            level += 1u64
+        } else if (c == 41u8 || c == 93u8) && level > 0u64 {
+            level -= 1u64
+            if level == 0u64 && c == 93u8 {
+                last = (statement[0u64..start].trim().clone(), statement[(start+1u64)..i].trim().clone())
+            }
+        } else if c == 61u8 && level == 0u64 { break }
+    }
+    last
+}
+
+priv fn shader_type_at(types: std.json.Value, i: u64) -> Option<std.json.Value> {
+    let .Some(t) = types.at_view(i) else { return .None }
+    let .Some(inner) = t.get_view("inner") else { return .None }
+    .Some(inner.to_owned())
+}
+
+priv fn shader_target(row: std.json.Value, types: std.json.Value, expr: u64, depth: u64) -> Option<std.json.Value> {
+    if depth > 32u64 { return .None }
+    let .Some(exprs) = row.get_view("expressions") else { return .None }
+    let .Some(e) = exprs.at_view(expr) else { return .None }
+    if e.get_view("LocalVariable") is .Some(index) && row.get_view("local_variables") is .Some(vars) &&
+        vars.at_view(index.as_u64() ?? NO_IR_INDEX) is .Some(v) {
+        return shader_type_at(types,shader_ir_index(v,"ty"))
+    }
+    if e.get_view("FunctionArgument") is .Some(index) && row.get_view("arguments") is .Some(args) &&
+        args.at_view(index.as_u64() ?? NO_IR_INDEX) is .Some(arg) &&
+        shader_type_at(types,shader_ir_index(arg,"ty")) is .Some(ty) && ty.get_view("Pointer") is .Some(ptr) {
+        return shader_type_at(types,shader_ir_index(ptr,"base"))
+    }
+    let fixed = e.get_view("AccessIndex") is .Some(_)
+    let .Some(access) = e.get_view(if fixed { "AccessIndex" } else { "Access" }) else { return .None }
+    let .Some(ty) = shader_target(row,types,shader_ir_index(access,"base"),depth+1u64) else { return .None }
+    if ty.get_view("Array") is .Some(a) { return shader_type_at(types,shader_ir_index(a,"base")) }
+    if ty.get_view("Matrix") is .Some(m) {
+        let column = empty_object()
+        set_member(mut column,"size",value_below(m,["rows"]))
+        set_member(mut column,"scalar",value_below(m,["scalar"]))
+        let inner = empty_object()
+        set_member(mut inner,"Vector",move column)
+        return .Some(move inner)
+    }
+    if fixed && ty.get_view("Struct") is .Some(s) && s.get_view("members") is .Some(members) &&
+        members.at_view(shader_ir_index(access,"index")) is .Some(field) {
+        return shader_type_at(types,shader_ir_index(field,"ty"))
+    }
+    .None
+}
+
+priv fn ShaderSource.warn_stores(context: ShaderSource, mut warnings: Vec<std.json.Value>, linked: str, name: str,
+    row: std.json.Value, types: std.json.Value, writes: std.json.Value, dynamic: Vec<u64>) {
+    let body = ""
+    let path = ""
+    if context.body is .Some(text) {
+        if name != context.id { return }
+        body = text.clone()
+        path = if context.path.is_empty() { "materialFunctions.${name}.body" } else { context.path.clone() }
+    } else {
+        let hook = match name {
+            "oe_custom_surface_0" => "surface"
+            "oe_custom_mask_0" => "mask"
+            "oe_custom_vertex_0" => "vertex"
+            _ => return
+        }
+        body = j_opt_str(context.material,hook) ?? ""
+        path = "materials.${context.id}.${hook}"
+    }
+    let head = (try linked.find("fn ${name}(")).ok() ?? return
+    let brace = (try linked[head..linked.len()].find("{\n")).ok() ?? return
+    let start = head + brace + 2u64
+    let origins = shader_origins(body)
+    let .Some(exprs) = row.get_view("expressions") else { return }
+    let .List { items } = writes else { return }
+    let seen = std.Set.new<str>()
+    for i in 0u64..items.len() {
+        let .List { items: range } = items[i] else { continue }
+        if range.len() != 3u64 { continue }
+        let pointer = range[0u64].as_u64() ?? NO_IR_INDEX
+        if !dynamic.contains(pointer) { continue }
+        let at = range[1u64].as_u64() ?? NO_IR_INDEX
+        let end = range[2u64].as_u64() ?? NO_IR_INDEX
+        if at < start || end < at || end > linked.len() { continue }
+        let .Some(e) = exprs.at_view(pointer) else { continue }
+        let .Some(access) = e.get_view("Access") else { continue }
+        let .Some(target) = shader_target(row,types,shader_ir_index(access,"base"),0u64) else { continue }
+        let .Some(vec) = target.get_view("Vector") else { continue }
+        let .Some(scalar) = vec.get_view("scalar") else { continue }
+        let suffix = match j_opt_str(scalar,"kind") ?? "" {
+            "Uint" => "u"
+            "Sint" => "i"
+            "Bool" => "<bool>"
+            _ => "f"
+        }
+        let (kind, numbers) = match j_opt_str(vec,"size") ?? "" {
+            "Bi" => ("vec2", "0u, 1u")
+            "Tri" => ("vec3", "0u, 1u, 2u")
+            "Quad" => ("vec4", "0u, 1u, 2u, 3u")
+            _ => continue
+        }
+        let expanded = 0u64
+        let column = 1u64
+        for pos in start..at {
+            if linked.byte(pos) == 10u8 { expanded += 1u64; column = 1u64 }
+            else { column += 1u64 }
+        }
+        if expanded >= origins.len() || origins[expanded] == 0u64 { continue }
+        let line = origins[expanded]
+        let (vector, index) = shader_place(linked[at..end])
+        if !seen.insert("${line}:${column}:${vector}:${index}") { continue }
+        let note = empty_object()
+        set_member(mut note,"rule",text_value("shader.lost_store"))
+        set_member(mut note,"path",text_value(path))
+        set_member(mut note,"line",std.json.Value.from_u64(line))
+        set_member(mut note,"column",std.json.Value.from_u64(column))
+        set_member(mut note,"message",text_value("the value stored in ${vector}[${index}] can get lost with a Vulkan driver, because the component is picked while the shader runs. Write ${vector}.x, ${vector}.y and so on by name, or pick the whole vector: ${vector} = select(${vector}, ${kind}${suffix}(value), ${kind}u(${numbers}) == ${kind}u(${index}));"))
+        warnings.push(move note)
+    }
+}
+
+/// A screen program has no user-defined callees or loops. Its budget counts
+/// every expression exactly once, plus both branches of a conditional.
+priv fn screen_block(b: std.json.Value, depth: u64) -> Result<u64, EngineFault> {
+    if depth > 8u64 { return .Err(shader_fault("GPU body exceeds eight nesting levels")) }
+    let .List { items } = b else { return .Err(shader_fault("invalid GPU statement block")) }
+    let cost = 0u64
+    for i in 0u64..items.len() {
+        let stmt = items[i]
+        match shader_ir_tag(stmt) {
+            "Store" | "Return" => cost += 1u64
+            "Emit" => {}
+            "If" => {
+                cost += 1u64 + screen_block(value_below(stmt, ["If", "accept"]), depth + 1u64)?
+                cost += screen_block(value_below(stmt, ["If", "reject"]), depth + 1u64)?
+            }
+            "Block" => cost += screen_block(value_below(stmt, ["Block"]), depth + 1u64)?
+            _ => return .Err(shader_fault("GPU body permits arithmetic, assignments, conditionals and return. Loops, discard, external calls, barriers and storage writes are unavailable"))
+        }
+    }
+    .Ok(cost)
+}
+
+fn screen_body_cost(source: str, material: bool, path: str, mut warnings: Vec<std.json.Value>) -> Result<u64, EngineFault> needs { Errands } {
+    let (types, signature) = if material {
+        (world.GRAPH_SURFACE, "SurfaceInput)->SurfaceOutput")
+    } else {
+        (world.GRAPH_PIXEL, "PixelInput)->vec3f")
+    }
+    let linked = "${types}\nfn custom(p:${signature}{\n${source}\n}\n"
+    let .Some(compiled) = Errands.compile_shader(linked)? else {
+        return .Err(EngineFault.new("no_compiler", "GPU validation needs a WGSL compiler"))
+    }
+    let data = parse_json_any(compiled)?
+    let .Some(ir) = data.at_view(0u64) else { return .Err(shader_fault("missing GPU module")) }
+    let .Some(.List { items: functions }) = ir.get_view("functions") else { return .Err(shader_fault("missing GPU functions")) }
+    if functions.len() != 1u64 || value_below(ir, ["global_variables"]).len() != 0u64 ||
+        value_below(ir, ["constants"]).len() != 0u64 || value_below(ir, ["overrides"]).len() != 0u64 ||
+        value_below(ir, ["entry_points"]).len() != 0u64 {
+        return .Err(shader_fault("Only the supplied function body is allowed, with no extra resources, constants or entry points"))
+    }
+    let .Some(arena) = ir.get_view("types") else { return .Err(shader_fault("missing GPU types")) }
+    for i in 0u64..arena.len() {
+        let .Some(t) = arena.at_view(i) else { continue }
+        let .Some(inner) = t.get_view("inner") else { continue }
+        match shader_ir_tag(inner) {
+            "Scalar" | "Vector" | "Matrix" | "Pointer" | "ValuePointer" => continue
+            "Struct" => {
+                let name = j_opt_str(t, "name") ?? ""
+                if name == "SurfaceInput" || name == "SurfaceOutput" || name == "PixelInput" { continue }
+            }
+            _ => {}
+        }
+        return .Err(shader_fault("GPU locals require scalar, vector, matrix or declared input/output types"))
+    }
+    let row = functions[0u64]
+    if value_below(row, ["local_variables"]).len() > 32u64 { return .Err(shader_fault("GPU body exceeds 32 mutable locals")) }
+    let cost = screen_block(value_below(row, ["body"]), 0u64)?
+    let .Some(.List { items: expressions }) = row.get_view("expressions") else { return .Err(shader_fault("missing GPU expressions")) }
+    for i in 0u64..expressions.len() {
+        let weight = match shader_ir_tag(expressions[i]) {
+            "Literal" | "ZeroValue" | "FunctionArgument" | "LocalVariable" => 0u64
+            "Compose" | "AccessIndex" | "Splat" | "Swizzle" | "Load" | "Unary" | "As" => 1u64
+            "Access" | "Binary" | "Select" | "Relational" => 2u64
+            "Math" => 8u64
+            _ => return .Err(shader_fault("Use portable GPU arithmetic without external bindings, bitcasts, derivatives or atomics"))
+        }
+        cost += weight
+    }
+    if source.contains("[") && data.at_view(1u64) is .Some(spans) && spans.at_view(0u64) is .Some(writes) {
+        let (_, dynamic) = analyze_shader_function(row, arena, [], false, false)?
+        let context = ShaderSource { id: "custom", material: empty_object(), body: .Some(source.clone()), path: path.clone() }
+        context.warn_stores(mut warnings, linked, "custom", row, arena, writes, dynamic)
+    }
+    .Ok(cost)
+}
+
+fn project_shaders(p: Project, mut warnings: Vec<std.json.Value>) -> Result<(), EngineFault> needs { Errands } {
+    for id in p.material_functions.keys_view() {
+        let _ = preflight_function(id, p.material_functions, false, mut warnings)?
+    }
+    for id in p.materials.keys_view() {
+        let .Some(text) = p.materials.get_view(id) else { continue }
+        let _ = preflight_master(id, parse_json_obj(text)?, p.material_functions, mut warnings)?
+    }
+    let game = file_value(p.files, "game.json")?
+    if game.get_view("gpu") is .Some(gv) && !(gv is .Null) {
+        let g = read_gpu_graph(gv.to_owned())?
+        check_gpu_targets(g, p)?
+        let report = analyze_gpu_graph(g)?
+        if report.get_view("warnings") is .Some(.List { items }) {
+            for i in 0u64..items.len() { warnings.push(items[i].clone()) }
+        }
+    }
+    .Ok(())
+}

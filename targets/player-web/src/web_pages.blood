@@ -1,0 +1,47 @@
+/// Detached mesh decoding uses the same reader and GPU installation path
+/// as a synchronous upload. Only owned CPU packets cross thread boundaries.
+namespace pe_player_web
+
+@export("pe_page_create")
+pub fn pe_page_create(handle: u64, page_id: u32, bytes: [u8]) -> u64 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u64 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of()
+    let .Some(spb) = sl[0u64].scene_painter else { return 0u64 }
+    let spl = spb.view_of()
+    let .Ok(packet) = spl[0u64].prepare_page_packet(page_id, bytes) else { return 0u64 }
+    match std.hot.try_box_new_shared<std.Box<WebPagePacket>>(std.Box.new(move packet)) {
+        .Ok(key) => key
+        .Err(_) => 0u64
+    }
+}
+
+@export("pe_page_decode")
+pub fn pe_page_decode(job: u64) -> bool {
+    let .Some(pb) = std.hot.try_box_take<std.Box<WebPagePacket>>(job) else { return false }
+    defer { std.hot.box_put<std.Box<WebPagePacket>>(job, move pb) }
+    let packets = pb.view_of_mut()
+    packets[0u64].decode()
+}
+
+@export("pe_page_drop")
+pub fn pe_page_drop(job: u64) -> bool { std.hot.try_box_drop<std.Box<WebPagePacket>>(job) }
+
+@export("pe_page_upload")
+pub fn pe_page_upload(handle: u64, job: u64, mut header: [u32]) -> u32 {
+    let .Some(pb) = std.hot.try_box_into_inner<std.Box<WebPagePacket>>(job) else { return 0u32 }
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    let .Some(spb) = std.mem.take(mut sl[0u64].scene_painter) else { return 0u32 }
+    let res = {
+        let spl = spb.view_of_mut()
+        spl[0u64].install_packet(pb.take())
+    }
+    sl[0u64].scene_painter = .Some(move spb)
+    match move res {
+        .Ok(fh) => if fh.write_words(mut header) { 1u32 } else { 0u32 }
+        .Err(why) => { sl[0u64].last_scene_err = move why; 0u32 }
+    }
+}

@@ -447,9 +447,130 @@ pub fn SceneDoc.to_json(s: SceneDoc) -> str {
 /// out, because it follows from the others.
 pub fn Project.to_json(p: Project) -> str { texts_json(p.files, false) }
 
-/// What a build needs of the project to play it: the game, its scenes, scripts and assets, and the
-/// interface. Documents, kits, routes and materials stay at home.
-pub fn Project.played_json(p: Project) -> str { texts_json(p.files, true) }
+/// What a build needs of the project to play it: top-level `game`, `scene`, `assets`,
+/// `scripts`, `ui`, plus optional custom `materials`, `materialInstances`, `materialFunctions`
+/// (exact `origin/main` `world::Project` JSON layout for `web/runtime.mjs`, `web/network.mjs`,
+/// `tools/live/host.mjs`, `tools/preview.mjs`, `player-desktop`, and `custom_player_web`) alongside
+/// `files` for the other played records. The primary scene is written exactly once. Large
+/// terrain collision meshes must fit in the player alongside their decoded simulation data.
+pub fn Project.played_json(p: Project) -> str {
+    let jb = JsonOut.with_capacity(65536u64)
+    jb.push_byte(123u8)
+
+    // 1. Top-level `game`
+    jb.push_raw("\"game\":")
+    let game_raw = match p.record("game.json") {
+        .Some(t) => t.trim()
+        .None => "{}"
+    }
+    jb.push_raw(if game_raw.is_empty() { "{}" } else { game_raw })
+
+    // 2. Top-level primary `scene`
+    let primary_scene_path = scene_path(p.game.scene)
+    jb.push_raw(",\"scene\":")
+    let primary_scene_raw = match p.record(primary_scene_path) {
+        .Some(t) => t.trim()
+        .None => "{\"schema\":1,\"scene\":\"main\",\"entities\":[]}"
+    }
+    jb.push_raw(if primary_scene_raw.is_empty() { "{\"schema\":1,\"scene\":\"main\",\"entities\":[]}" } else { primary_scene_raw })
+
+    // 3. Top-level `assets` map (`assets/<id>.asset.json` -> object)
+    jb.push_raw(",\"assets\":{")
+    let as_count: u64 = 0u64
+    for i in 0u64..p.files.files.len() {
+        let .Some(path) = p.files.files.key_at(i) else { continue }
+        let .Some(file) = p.files.files.val_at_view(i) else { continue }
+        if path.starts_with("assets/") && path.ends_with(".asset.json") {
+            let pb: [u8] = path
+            let id = std.text.from_utf8_lossy(pb[7u64..(pb.len() - 11u64)])
+            if as_count > 0u64 { jb.push_byte(44u8) }
+            jb.push_str(id)
+            jb.push_byte(58u8)
+            let raw = file.text.trim()
+            jb.push_raw(if raw.is_empty() { "{}" } else { raw })
+            as_count += 1u64
+        }
+    }
+    jb.push_byte(125u8)
+
+    // 4. Top-level `scripts` map (`scripts/<id>.venom` -> source text)
+    jb.push_raw(",\"scripts\":{")
+    let sr_count: u64 = 0u64
+    for i in 0u64..p.files.files.len() {
+        let .Some(path) = p.files.files.key_at(i) else { continue }
+        let .Some(file) = p.files.files.val_at_view(i) else { continue }
+        if path.starts_with("scripts/") && path.ends_with(".venom") {
+            let pb: [u8] = path
+            let id = std.text.from_utf8_lossy(pb[8u64..(pb.len() - 6u64)])
+            if sr_count > 0u64 { jb.push_byte(44u8) }
+            jb.push_str(id)
+            jb.push_byte(58u8)
+            jb.push_str(file.text)
+            sr_count += 1u64
+        }
+    }
+    jb.push_byte(125u8)
+
+    // 5. Optional top-level `ui` (`ui/game.jsx`, `ui/game.css`, `ui/presentation.json`)
+    let jsx_opt = p.record("ui/game.jsx")
+    let css_opt = p.record("ui/game.css")
+    let pres_opt = p.record("ui/presentation.json")
+    if jsx_opt is .Some(_) || css_opt is .Some(_) || pres_opt is .Some(_) {
+        jb.push_raw(",\"ui\":{")
+        let ui_count: u64 = 0u64
+        if jsx_opt is .Some(j) {
+            jb.push_raw("\"jsx\":"); jb.push_str(j)
+            ui_count += 1u64
+        }
+        if css_opt is .Some(c) {
+            if ui_count > 0u64 { jb.push_byte(44u8) }
+            jb.push_raw("\"css\":"); jb.push_str(c)
+            ui_count += 1u64
+        }
+        if pres_opt is .Some(pr) {
+            let prt = pr.trim()
+            if !prt.is_empty() {
+                if ui_count > 0u64 { jb.push_byte(44u8) }
+                jb.push_raw("\"presentation\":"); jb.push_raw(prt)
+            }
+        }
+        jb.push_byte(125u8)
+    }
+
+    // 5b. Optional top-level custom material maps (`materialFunctions`, `materials`, `materialInstances`)
+    if !p.material_functions.is_empty() {
+        jb.push_raw(",\"materialFunctions\":")
+        push_str_map_raw(mut jb, p.material_functions)
+    }
+    if !p.materials.is_empty() {
+        jb.push_raw(",\"materials\":")
+        push_str_map_raw(mut jb, p.materials)
+    }
+    if !p.material_instances.is_empty() {
+        jb.push_raw(",\"materialInstances\":")
+        push_str_map_raw(mut jb, p.material_instances)
+    }
+
+    // 6. Remaining played files. A scene is JSON and needs no authoring whitespace.
+    jb.push_raw(",\"files\":{")
+    let count: u64 = 0u64
+    for i in 0u64..p.files.files.len() {
+        let .Some(path) = p.files.files.key_at(i) else { continue }
+        let .Some(file) = p.files.files.val_at_view(i) else { continue }
+        if path == "game.lock" || path == primary_scene_path || !is_played(path) { continue }
+        if count > 0u64 { jb.push_byte(44u8) }
+        jb.push_str(path)
+        jb.push_byte(58u8)
+        if path.ends_with(".scene.json") {
+            jb.push_str(p.record(path) ?? file.text.clone())
+        } else {
+            jb.push_str(file.text)
+        }
+        count += 1u64
+    }
+    jb.push_raw("}}")
+    jb.into_str()
+}
 
 fn texts_json(files: pe_project.ProjectFiles, played: bool) -> str {
     let jb = JsonOut.with_capacity(65536u64)
@@ -472,6 +593,9 @@ fn texts_json(files: pe_project.ProjectFiles, played: bool) -> str {
 priv fn is_played(path: str) -> bool {
     path == "game.json" || path.starts_with("scenes/") || path.starts_with("ui/") || path.starts_with("assets/")
         || (path.starts_with("scripts/") && path.ends_with(".venom"))
+        || path.starts_with("materials/")
+        || path.starts_with("material-instances/")
+        || path.starts_with("material-functions/")
 }
 
 /// Canonical 64-hex BLAKE3 fingerprint of the entire project tree.
@@ -637,6 +761,13 @@ pub fn Project.from_json(raw: str) -> Result<Project, EngineFault> {
     for i in 0u64..keys.len() {
         let .Str { value } = values[i] else { return .Err(EngineFault.new("bad_json", "the saved file ${keys[i]} is no text")) }
         let _ = texts.insert(keys[i].clone(), value.clone())
+    }
+    // The build stores the primary scene at the same location as the Rust player.
+    // A history or an older export already has the original record in `files`.
+    if v.get_view("game") is .Some(g) && g.get_view("scene") is .Some(.Str { value: name })
+        && v.get_view("scene") is .Some(sc) && sc.is_object() {
+        let path = scene_path(name)
+        if !texts.contains(path) { let _ = texts.insert(path, sc.encode()) }
     }
     Project.of_files(files_of(texts))
 }
@@ -920,4 +1051,80 @@ pub fn collect_cooked_scenery_pages(pkg: art.ScenePackage) -> Vec<(str, Vec<u8>)
         }
     }
     out
+}
+
+test "project: played_json includes custom materials, material-instances, and material-functions" {
+    let p = Project.blank("custom-mats", "Custom Mats")
+    let mat_fn = "{\"params\":[{\"name\":\"uv\",\"type\":\"vec2f\"}],\"returns\":\"vec3f\",\"body\":\"return vec3f(1.0, 0.2, 0.1);\"}"
+    let master = "{\"blend\":\"opaque\",\"unlit\":true,\"roughness\":0.05,\"metallic\":0,\"params\":{\"tint\":{\"kind\":\"color\",\"default\":[0.1,0.9,1]}},\"surface\":\"var o = oe_surface(p);\\no.base = params.tint;\\nreturn o;\"}"
+    let inst = "{\"parent\":\"browser_unlit\",\"params\":{\"tint\":[0,0,0]}}"
+    assert p.put_record("material-functions/fn_tint.json", .Some(mat_fn)) is .Ok(_)
+    assert p.put_record("materials/browser_unlit.json", .Some(master)) is .Ok(_)
+    assert p.put_record("material-instances/browser_unlit_black.json", .Some(inst)) is .Ok(_)
+
+    let played = p.played_json()
+    assert played.contains("\"materials/browser_unlit.json\":")
+    assert played.contains("\"material-instances/browser_unlit_black.json\":")
+    assert played.contains("\"material-functions/fn_tint.json\":")
+    assert played.contains("\"materials\":{")
+    assert played.contains("\"materialInstances\":{")
+    assert played.contains("\"materialFunctions\":{")
+
+    // Verify `world.read_world` (via `read_world_files`) loads all three custom material maps cleanly!
+    let reading = world.read_world(played)
+    assert reading.library.masters.contains("browser_unlit")
+    assert reading.library.instances.contains("browser_unlit_black")
+    assert reading.library.functions.contains("fn_tint")
+}
+
+test "project: played_json stores the primary scene once, keeps secondary scenes and accepts old bundles" {
+    let p = Project.blank("fresh", "Fresh")
+    let secondary = "{\"schema\":1,\"scene\":\"secondary\",\"entities\":[]}"
+    assert p.put_record("scenes/secondary.scene.json", .Some(secondary)) is .Ok(_)
+    let text = p.played_json()
+    assert !text.contains("\"scenes/main.scene.json\":")
+    assert text.contains("\"scenes/secondary.scene.json\":")
+    let .Ok(restored) = Project.from_json(text) else { assert false; return }
+    assert restored.record("scenes/main.scene.json") == p.record("scenes/main.scene.json")
+    assert restored.record("scenes/secondary.scene.json") == p.record("scenes/secondary.scene.json")
+    let old = world.read_world(p.to_json())
+    let fresh = world.read_world(text)
+    assert old.issues == fresh.issues
+    assert old.project.scene.entities.len() == 1u64 && fresh.project.scene.entities.len() == 1u64
+    assert old.project.scene.entities[0u64].id == fresh.project.scene.entities[0u64].id
+    assert old.project.scripts.get_cloned("game") == fresh.project.scripts.get_cloned("game")
+}
+
+/// Report the path of each failed check. A shader warning remains actionable
+/// on a valid project and never turns into a failed edit by itself.
+fn project_validation(p: Project, rev: str) -> Result<str, EngineFault> needs { Errands } {
+    let issues = Vec.new<std.json.Value>()
+    let read = pe_project.game_project(p.files)
+    for issue in read.issues {
+        if issue.is_later() { continue }
+        let row = empty_object()
+        set_member(mut row, "path", text_value(issue.path))
+        set_member(mut row, "message", text_value(issue.message))
+        issues.push(move row)
+    }
+    for msg in p.own_issues() {
+        let row = empty_object()
+        set_member(mut row, "rule", text_value("project.compile"))
+        set_member(mut row, "message", text_value(msg))
+        issues.push(move row)
+    }
+    let warnings = Vec.new<std.json.Value>()
+    if project_shaders(p, mut warnings) is .Err(f) {
+        let row = empty_object()
+        set_member(mut row, "rule", text_value(if f.code == "material_shader_error" { "material.shader" } else { "project.compile" }))
+        set_member(mut row, "message", text_value(f.message))
+        issues.push(move row)
+    }
+    let out = empty_object()
+    set_member(mut out, "verdict", text_value(if issues.is_empty() { "pass" } else { "fail" }))
+    set_member(mut out, "issues", list_value(move issues))
+    set_member(mut out, "revision", text_value(rev))
+    set_member(mut out, "entities", std.json.Value.from_u64(p.scene.entities.len()))
+    if !warnings.is_empty() { set_member(mut out, "warnings", list_value(move warnings)) }
+    .Ok(out.encode())
 }

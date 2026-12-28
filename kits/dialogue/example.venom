@@ -1,55 +1,208 @@
-// Pure-Venom `dialogue` example (`kits/dialogue/example.venom`, `caps: []`, `@deterministic`).
-// Lamp keeper who offers a quest, trades herbs, accepts delivery, switches locale, and
-// atomically saves/restores all three kit sections (`inventory`, `quest`, `dialogue`).
+// Pure-Venom `dialogue` kit example (`kits/dialogue/example.venom`, `caps: []`, `@deterministic`).
+// A lamp keeper who gives a quest, sells herbs and takes the delivery, with one save slot section
+// for each of the three kits (inventory, quest, dialogue) restored atomically.
+
+@derive(std.Json)
+pub struct State {
+    pub inventory: inventory_rules.InventoryState = inventory_rules.InventoryState {}
+    pub quests: quest_rules.QuestState = quest_rules.QuestState {}
+    pub talk: dialogue_rules.DialogueState = dialogue_rules.DialogueState {}
+    pub saves: saves_slots.Store = saves_slots.Store {}
+    pub locale: str = "en"
+    pub last: str = ""
+}
+
+@derive(std.Json)
+priv struct UiEvent {
+    pub r#type: str = ""
+    pub kind: str = ""
+    pub dialogue: str = ""
+    pub choice: str = ""
+    pub turn: u64 = 0u64
+    pub locale: str = ""
+    pub slot: str = ""
+    pub label: Option<str> = .None
+    pub document: Option<saves_slots.Document> = .None
+    pub r#as: Option<str> = .None
+    pub overwrite: bool = false
+}
+
+@derive(std.Json)
+priv struct UiOut {
+    pub line: Option<dialogue_rules.LineView> = .None
+    pub pack: Option<inventory_rules.HolderView> = .None
+    pub journal: Vec<quest_rules.QuestView> = []
+    pub saves: saves_slots.StoreView = saves_slots.StoreView {}
+    pub document: Option<saves_slots.Document> = .None
+}
 
 @deterministic
-pub fn step(state: str, input: str) -> Result<str, str> {
-    let cs = std.json.Cursor.new(state)
-    let ci = std.json.Cursor.new(input)
+pub fn items_catalog() -> inventory_rules.Book {
+    let raw = "{\"version\":1,\"items\":{\"coin\":{\"stack\":99},\"herb\":{\"stack\":10,\"weight\":1,\"tags\":[\"reagent\"]},\"sword\":{\"weight\":8,\"tags\":[\"weapon\"]},\"lantern\":{\"weight\":2,\"tags\":[\"light\",\"tool\"]},\"letter\":{\"tags\":[\"paper\"]},\"anvil\":{\"weight\":40}},\"holders\":{\"hero\":{\"slots\":5,\"weight\":30,\"equip\":{\"hand\":[\"weapon\",\"tool\"],\"belt\":[\"light\"]},\"start\":{\"coin\":12,\"lantern\":1}},\"chest\":{\"slots\":4,\"start\":{\"sword\":1,\"herb\":14,\"anvil\":1}},\"merchant\":{\"slots\":8,\"equip\":{\"hand\":[]},\"start\":{\"coin\":40,\"herb\":20,\"letter\":1},\"worn\":{\"hand\":\"sword\"}}}}"
+    (try std.json.decode<inventory_rules.Book>(raw)).ok() ?? inventory_rules.Book {}
+}
 
-    let locale = cs.str_or("locale", "en") catch { _ => "en" }
-    let node = cs.str_or("node", "") catch { _ => "" }
-    let last = cs.str_or("last", "") catch { _ => "" }
-    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
-    let ev_type = ci.str_or("type", "") catch { _ => "" }
-    let ev_kind = ci.str_or("kind", "") catch { _ => "" }
+@deterministic
+pub fn tasks_catalog() -> quest_rules.Book {
+    let raw = "{\"version\":1,\"quests\":{\"lamp\":{\"reward\":{\"coin\":20},\"stages\":[{\"id\":\"gather\",\"objectives\":[{\"id\":\"herbs\",\"on\":\"herb.picked\",\"target\":3},{\"id\":\"oil\",\"on\":\"oil.found\",\"optional\":true}]},{\"id\":\"deliver\",\"objectives\":[{\"id\":\"keeper\",\"on\":\"keeper.met\"}]}]},\"gate\":{\"requires\":[\"lamp\"],\"stages\":[{\"id\":\"cross\",\"objectives\":[{\"id\":\"light\",\"on\":\"gate.lit\"},{\"id\":\"alarm\",\"on\":\"guard.alerted\",\"target\":2,\"fail\":true}]}]},\"rounds\":{\"repeatable\":true,\"limit\":50,\"stages\":[{\"id\":\"walk\",\"objectives\":[{\"id\":\"posts\",\"on\":\"post.checked\",\"target\":2}]}]}}}"
+    (try std.json.decode<quest_rules.Book>(raw)).ok() ?? quest_rules.Book {}
+}
 
-    let has_doc = false
-    if ev_type == "locale" {
-        let next_loc = ci.str_or("locale", locale) catch { _ => locale }
-        if !next_loc.is_empty() {
-            locale = next_loc
-            last = "ok"
+@deterministic
+pub fn dialogue_catalog() -> dialogue_rules.Book {
+    let raw = "{\"version\":1,\"flags\":{\"met\":false,\"gifted\":false},\"counters\":{\"bought\":0},\"locales\":{\"en\":{\"keeper\":\"Lamp keeper\",\"keeper.greet\":\"The lamp is nearly dry. Do you need something?\",\"keeper.offer\":\"Three herbs make enough oil for the night. Will you bring them?\",\"keeper.briefed\":\"I sell herbs if the hedges are bare. Come back with three.\",\"keeper.waiting\":\"Have you got the herbs?\",\"keeper.shop\":\"Two coins a herb.\",\"keeper.thanks\":\"The lamp is lit. You have my thanks.\",\"keeper.warned\":\"Carry a light to the gate and keep clear of the guard.\",\"ask\":\"What is wrong with the lamp?\",\"accept\":\"I will bring them.\",\"refuse\":\"Not today.\",\"trade\":\"Show me what you sell.\",\"buy\":\"Buy a herb.\",\"deliver\":\"Hand over three herbs.\",\"gate\":\"Can I pass the gate now?\",\"gift\":\"Is there anything for me?\",\"back\":\"That is all.\",\"leave\":\"Goodbye.\"},\"es\":{\"keeper\":\"Farolera\",\"keeper.greet\":\"El farol casi no tiene aceite. ¿Necesitas algo?\",\"keeper.offer\":\"Tres hierbas dan aceite para la noche. ¿Me las traes?\",\"keeper.briefed\":\"Vendo hierbas si los setos están vacíos. Vuelve con tres.\",\"keeper.waiting\":\"¿Tienes las hierbas?\",\"keeper.shop\":\"Dos monedas por hierba.\",\"keeper.thanks\":\"El farol está encendido. Te lo agradezco.\",\"keeper.warned\":\"Lleva una luz a la puerta y evita al guardia.\",\"ask\":\"¿Qué le pasa al farol?\",\"accept\":\"Te las traeré.\",\"refuse\":\"Hoy no.\",\"trade\":\"Enséñame lo que vendes.\",\"buy\":\"Comprar una hierba.\",\"deliver\":\"Entregar tres hierbas.\",\"gate\":\"¿Puedo cruzar la puerta ya?\",\"gift\":\"¿Hay algo para mí?\",\"back\":\"Eso es todo.\",\"leave\":\"Adiós.\"}},\"dialogues\":{\"keeper\":{\"entry\":[{\"node\":\"thanks\",\"when\":{\"quest\":{\"id\":\"lamp\",\"is\":\"completed\"}}},{\"node\":\"waiting\",\"when\":{\"quest\":{\"id\":\"lamp\",\"is\":\"active\"}}},{\"node\":\"greet\"}],\"nodes\":{\"greet\":{\"speaker\":\"keeper\",\"text\":\"keeper.greet\",\"choices\":[{\"id\":\"ask\",\"label\":\"ask\",\"next\":\"offer\"},{\"id\":\"trade\",\"label\":\"trade\",\"next\":\"shop\"},{\"id\":\"leave\",\"label\":\"leave\"}]},\"offer\":{\"speaker\":\"keeper\",\"text\":\"keeper.offer\",\"choices\":[{\"id\":\"accept\",\"label\":\"accept\",\"next\":\"briefed\",\"effects\":[{\"start\":{\"quest\":\"lamp\"}},{\"set\":{\"flag\":\"met\",\"value\":true}}]},{\"id\":\"refuse\",\"label\":\"refuse\",\"next\":\"greet\"}]},\"briefed\":{\"speaker\":\"keeper\",\"text\":\"keeper.briefed\",\"label\":\"leave\"},\"waiting\":{\"speaker\":\"keeper\",\"text\":\"keeper.waiting\",\"choices\":[{\"id\":\"deliver\",\"label\":\"deliver\",\"next\":\"thanks\",\"when\":{\"all\":[{\"stage\":{\"quest\":\"lamp\",\"id\":\"deliver\"}},{\"item\":{\"holder\":\"hero\",\"item\":\"herb\",\"count\":3}}]},\"effects\":[{\"move\":{\"from\":\"hero\",\"to\":\"merchant\",\"item\":\"herb\",\"count\":3}},{\"notify\":{\"signal\":\"keeper.met\"}}]},{\"id\":\"trade\",\"label\":\"trade\",\"next\":\"shop\"},{\"id\":\"leave\",\"label\":\"leave\"}]},\"shop\":{\"speaker\":\"keeper\",\"text\":\"keeper.shop\",\"choices\":[{\"id\":\"buy\",\"label\":\"buy\",\"next\":\"shop\",\"effects\":[{\"move\":{\"from\":\"hero\",\"to\":\"merchant\",\"item\":\"coin\",\"count\":2}},{\"move\":{\"from\":\"merchant\",\"to\":\"hero\",\"item\":\"herb\"}},{\"notify\":{\"signal\":\"herb.picked\"}},{\"add\":{\"counter\":\"bought\",\"amount\":1}}]},{\"id\":\"back\",\"label\":\"back\"}]},\"thanks\":{\"speaker\":\"keeper\",\"text\":\"keeper.thanks\",\"choices\":[{\"id\":\"gate\",\"label\":\"gate\",\"next\":\"warned\",\"hide\":true,\"when\":{\"quest\":{\"id\":\"gate\",\"is\":\"available\"}},\"effects\":[{\"start\":{\"quest\":\"gate\"}}]},{\"id\":\"gift\",\"label\":\"gift\",\"next\":\"thanks\",\"hide\":true,\"when\":{\"all\":[{\"flag\":{\"id\":\"gifted\",\"is\":false}},{\"counter\":{\"id\":\"bought\",\"min\":3}}]},\"effects\":[{\"set\":{\"flag\":\"gifted\",\"value\":true}},{\"move\":{\"from\":\"merchant\",\"to\":\"hero\",\"item\":\"letter\"}}]},{\"id\":\"leave\",\"label\":\"leave\"}]},\"warned\":{\"speaker\":\"keeper\",\"text\":\"keeper.warned\"}}}}}"
+    (try std.json.decode<dialogue_rules.Book>(raw)).ok() ?? dialogue_rules.Book {}
+}
+
+@deterministic
+pub fn start() -> State {
+    let items = items_catalog()
+    let tasks = tasks_catalog()
+    let book = dialogue_catalog()
+    let inv = match inventory_rules.initial(items) {
+        .Ok(st) => move st
+        .Err(_) => inventory_rules.InventoryState {}
+    }
+    State {
+        inventory: move inv
+        quests: quest_rules.initial(tasks)
+        talk: dialogue_rules.initial(book)
+        saves: saves_slots.initial_default()
+        locale: "en"
+        last: ""
+    }
+}
+
+priv fn pay_rewards(
+    items: inventory_rules.Book,
+    mut inv: inventory_rules.InventoryState,
+    rewards: Vec<quest_rules.RewardNote>,
+) -> Vec<inventory_rules.Event> {
+    let extra: Vec<inventory_rules.Event> = []
+    for paid in rewards {
+        let rew = paid.reward.clone()
+        match rew {
+            .Object { keys, values } => {
+                let order: Vec<u64> = [i for i in 0u64..keys.len()]
+                order.sort_by({ a: u64, b: u64 => keys[a].cmp(keys[b]) })
+                for idx in order {
+                    let amt = values[idx].as_u64() ?? 0u64
+                    if amt > 0u64 {
+                        let got = inventory_rules.add(items, mut inv, "hero", keys[idx], amt, true)
+                        if got.ok {
+                            for ev in got.events { extra.push(ev.clone()) }
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
-    } else if ev_type == "dialogue" {
-        if ev_kind == "open" {
-            node = ci.str_or("node", "greet") catch { _ => "greet" }
-            last = "ok"
-        } else if ev_kind == "choose" {
-            node = ci.str_or("next", "done") catch { _ => "done" }
-            last = "ok"
-        } else if ev_kind == "close" {
-            node = ""
-            last = "ok"
-        }
-    } else if ev_type == "saves" {
-        if ev_kind == "exportSlot" { has_doc = true }
-        last = "ok"
     }
+    extra
+}
 
-    let out = std.bytes.Bytes.with_capacity(512u64)
-    out.push_str("{\"tick\":${tick},\"sections\":[\"inventory\",\"quest\",\"dialogue\"],\"state\":{\"locale\":\"${locale}\",\"node\":\"${node}\",\"last\":\"${last}\"},\"ui\":{\"locale\":\"${locale}\",\"line\":")
-    if !node.is_empty() {
-        out.push_str("{\"dialogue\":\"keeper\",\"node\":\"${node}\"}")
-    } else {
-        out.push_str("null")
+pub fn step(mut s: State, mut f: pe.Frame) {
+    let items = items_catalog()
+    let tasks = tasks_catalog()
+    let book = dialogue_catalog()
+    let tick = f.tick.to_u64()
+    let doc_out: Option<saves_slots.Document> = .None
+    let events_in = f.ui_events<UiEvent>()
+    for e in events_in {
+        if e.r#type == "dialogue" {
+            let world = dialogue_rules.WorldContext {
+                tick
+                inv_book: .Some(items.clone())
+                inv_state: .Some(s.inventory.clone())
+                quest_book: .Some(tasks.clone())
+                quest_state: .Some(s.quests.clone())
+            }
+            let cmd = dialogue_rules.Command {
+                kind: e.kind.clone()
+                dialogue: e.dialogue.clone()
+                choice: e.choice.clone()
+                turn: e.turn
+            }
+            let reply = dialogue_rules.command(book, mut s.talk, cmd, mut world)
+            if world.inv_state is .Some(inv_next) { s.inventory = inv_next.clone() }
+            if world.quest_state is .Some(q_next) { s.quests = q_next.clone() }
+            let extra_inv_events = pay_rewards(items, mut s.inventory, reply.rewards)
+            dialogue_rules.publish(mut f, reply.events)
+            inventory_rules.publish(mut f, extra_inv_events)
+            s.last = if reply.ok { "ok" } else { reply.reason.clone() }
+        } else if e.r#type == "locale" && book.locales.contains(e.locale) {
+            s.locale = e.locale.clone()
+            s.last = "ok"
+        } else if e.r#type == "saves" {
+            let sections = std.Map.new<str, saves_slots.Section>()
+            let _ = sections.insert("inventory", inventory_rules.save(s.inventory))
+            let _ = sections.insert("quest", quest_rules.save(s.quests))
+            let _ = sections.insert("dialogue", dialogue_rules.save(s.talk))
+            let contracts = std.Map.new<str, saves_slots.SectionContract>()
+            let _ = contracts.insert("inventory", inventory_rules.contract())
+            let _ = contracts.insert("quest", quest_rules.contract())
+            let _ = contracts.insert("dialogue", dialogue_rules.contract())
+            let scmd = saves_slots.Command {
+                kind: e.kind.clone()
+                slot: e.slot.clone()
+                label: e.label.clone()
+                document: e.document.clone()
+                r#as: e.r#as.clone()
+                overwrite: e.overwrite
+            }
+            let ctx = saves_slots.CommandContext {
+                tick
+                sections: move sections
+                contract: .Some(move contracts)
+            }
+            let reply = saves_slots.command(mut s.saves, scmd, ctx)
+            if reply.ok && e.kind == "exportSlot" {
+                doc_out = reply.document.clone()
+            }
+            if reply.ok && e.kind == "load" {
+                let inv_sec = (try reply.sections.get("inventory")).ok() ?? saves_slots.Section {}
+                let q_sec = (try reply.sections.get("quest")).ok() ?? saves_slots.Section {}
+                let d_sec = (try reply.sections.get("dialogue")).ok() ?? saves_slots.Section {}
+                let r_inv = inventory_rules.restore(items, inv_sec)
+                let r_q = quest_rules.restore(tasks, q_sec)
+                let r_d = dialogue_rules.restore(book, d_sec)
+                if !r_inv.ok {
+                    s.last = r_inv.reason
+                } else if !r_q.ok {
+                    s.last = r_q.reason
+                } else if !r_d.ok {
+                    s.last = r_d.reason
+                } else {
+                    if r_inv.state is .Some(st) { s.inventory = st.clone() }
+                    if r_q.state is .Some(st) { s.quests = st.clone() }
+                    if r_d.state is .Some(st) { s.talk = st.clone() }
+                    saves_slots.publish(mut f, reply.events)
+                    inventory_rules.publish(mut f, r_inv.events)
+                    quest_rules.publish(mut f, r_q.events)
+                    dialogue_rules.publish(mut f, r_d.events)
+                    s.last = "ok"
+                }
+            } else {
+                saves_slots.publish(mut f, reply.events)
+                s.last = if reply.ok { "ok" } else { reply.reason }
+            }
+        }
     }
-    out.push_str(",\"document\":")
-    if has_doc {
-        out.push_str("{\"format\":1,\"sections\":[\"inventory\",\"quest\",\"dialogue\"]}")
-    } else {
-        out.push_str("null")
+    let view_world = dialogue_rules.WorldContext {
+        tick
+        inv_book: .Some(items.clone())
+        inv_state: .Some(s.inventory.clone())
+        quest_book: .Some(tasks.clone())
+        quest_state: .Some(s.quests.clone())
     }
-    out.push_str("}}")
-    .Ok(out.into_str_lossy())
+    let line = dialogue_rules.view(book, s.talk, s.locale, view_world)
+    let line_out: Option<dialogue_rules.LineView> = if line.ok { .Some(line.clone()) } else { .None }
+    let ui_out = UiOut {
+        line: line_out.clone()
+        pack: inventory_rules.view(items, s.inventory, "hero")
+        journal: quest_rules.journal(tasks, s.quests, quest_rules.JournalOptions { tick: .Some(tick), status: .None })
+        saves: saves_slots.view(s.saves)
+        document: doc_out.clone()
+    }
+    f.ui(ui_out)
 }

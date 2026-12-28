@@ -229,16 +229,35 @@ pub fn VenomScriptHost.execute_against_store(
     input_json: str,
     budget: AuthorBudget,
 ) -> Result<VenomScriptRunReport, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.ScriptDlRaw } {
+    store.checkpoint()
+    match host.execute_program(module_id, state_schema, script_source, initial_state, input_json, budget) {
+        .Ok(report) => .Ok(move report)
+        .Err(fault) => {
+            let _ = store.rollback()
+            .Err(move fault)
+        }
+    }
+}
+
+/// One confined invocation. A caller driving continuations owns a single
+/// transaction around all invocations and the intervening host operations.
+pub fn VenomScriptHost.execute_program(
+    host: VenomScriptHost,
+    module_id: str,
+    state_schema: str,
+    script_source: str,
+    initial_state: str,
+    input_json: str,
+    budget: AuthorBudget,
+) -> Result<VenomScriptRunReport, EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.ScriptDlRaw } {
     if script_source.len() > MAX_SCRIPT_SOURCE_BYTES {
         return .Err(EngineFault.new("invalid_request", "script exceeds 4 MiB"))
     }
-    store.checkpoint()
 
     let opts = host.compile_options(module_id, state_schema, budget.max_steps)
     let artifact = match pe_script.compile_script(opts, script_source) {
         .Ok(a) => move a
         .Err(.Confined { err }) => {
-            let _ = store.rollback()
             return .Err(EngineFault.with_detail(
                 "confinement_denied",
                 err.reason,
@@ -246,11 +265,9 @@ pub fn VenomScriptHost.execute_against_store(
             ))
         }
         .Err(.Io { msg }) => {
-            let _ = store.rollback()
             return .Err(EngineFault.new("script_io_error", msg))
         }
         .Err(.CompilerFailed { exit_code, stdout: _, stderr }) => {
-            let _ = store.rollback()
             return .Err(EngineFault.with_detail(
                 "script_compile_error",
                 "Venom script failed to compile (exit ${exit_code})",
@@ -267,7 +284,6 @@ pub fn VenomScriptHost.execute_against_store(
     let sess = match pe_script.ScriptSession.load(expected_abi, artifact.path, initial_state) {
         .Ok(s) => move s
         .Err(_) => {
-            let _ = store.rollback()
             return .Err(EngineFault.new("script_load_error", "failed to load or verify script ABI tag"))
         }
     }
@@ -283,7 +299,6 @@ pub fn VenomScriptHost.execute_against_store(
             generation: out.generation
         })
         .Err(.ScriptError { status, message }) => {
-            let _ = store.rollback()
             .Err(EngineFault.with_detail(
                 "script_error",
                 message,
@@ -291,7 +306,6 @@ pub fn VenomScriptHost.execute_against_store(
             ))
         }
         .Err(_) => {
-            let _ = store.rollback()
             .Err(EngineFault.new("script_error", "script invocation failed; store rolled back"))
         }
     }

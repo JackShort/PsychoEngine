@@ -370,21 +370,19 @@ pub fn StandEntityEntry.clone_val(e: StandEntityEntry) -> StandEntityEntry {
     StandEntityEntry { origin: e.origin, comp: e.comp.clone_val() }
 }
 
-/// Deterministically scatter procedural GPU foliage instances across configured groundcover,
-/// stands, canopies, and live plots, respecting terrain slope, road clearance, and `WaterField`
-/// shoreline bank clearance (1:1 bit-exact port of `bend.rs::build_gpu_instances`).
+/// Core deterministic foliage instance scatter parameterized by a surface sampler callback,
+/// shared by `WaterField`-based calls and live `world.PluginServices` calls.
 @deterministic
-pub fn build_gpu_instances_with_water<W: pe_plugin.WaterField>(
+pub fn build_gpu_instances_with_sampler(
     config: VegetationConfig,
     frame: [f32; 3],
     world_seed: u32,
     terrain: VegTerrain,
-    water: Option<W>,
-    water_y: f32,
     day: u32,
     stand_entities: [StandEntityEntry],
     plants: [Plant],
     book: SpeciesBook,
+    sample_surface: |f32, f32| -> SurfaceSample,
 ) -> Vec<GpuFoliageInstance> {
     let cap = config.budgets.max_gpu_instances.to_u64()
     if cap == 0u64 || !config.active {
@@ -401,7 +399,7 @@ pub fn build_gpu_instances_with_water<W: pe_plugin.WaterField>(
         if p.removed != 0u32 || p.species == 0u32 || p.size <= 0.02f32 || p.leaves <= 0.02f32 {
             continue
         }
-        let surf = SurfaceSample.sample_with_water<W>(terrain, water, water_y, p.x, p.z, 0.0f32)
+        let surf = sample_surface(p.x, p.z)
         let y = if surf.ground { surf.height } else { 0.0f32 }
         let normal: [f32; 3] = if surf.ground { surf.normal } else { [0.0f32, 1.0f32, 0.0f32] }
         let height = clamp_f32(p.height(book) * 0.35f32, 0.18f32, 6.0f32)
@@ -422,7 +420,7 @@ pub fn build_gpu_instances_with_water<W: pe_plugin.WaterField>(
         canopy.center[0u64] = canopy.center[0u64] + frame[0u64]
         canopy.center[1u64] = canopy.center[1u64] + frame[1u64]
         canopy.center[2u64] = canopy.center[2u64] + frame[2u64]
-        scatter_canopy<W>(mut out, cap, canopy, master_seed ^ mix_u32(ci.to_u32() + 31u32), terrain, water, water_y, config)
+        scatter_canopy_sampled(mut out, cap, canopy, master_seed ^ mix_u32(ci.to_u32() + 31u32), terrain, config, sample_surface)
     }
 
     // 3. Authored stands (config stands + entity Stand components).
@@ -432,7 +430,7 @@ pub fn build_gpu_instances_with_water<W: pe_plugin.WaterField>(
         stand.bounds[1u64] = stand.bounds[1u64] + frame[2u64]
         stand.bounds[2u64] = stand.bounds[2u64] + frame[0u64]
         stand.bounds[3u64] = stand.bounds[3u64] + frame[2u64]
-        scatter_stand<W>(mut out, cap, stand, master_seed ^ mix_u32(si.to_u32() + 101u32), terrain, water, water_y, config)
+        scatter_stand_sampled(mut out, cap, stand, master_seed ^ mix_u32(si.to_u32() + 101u32), terrain, config, sample_surface)
     }
     for ei in 0u64..stand_entities.len() {
         let origin = stand_entities[ei].origin
@@ -453,14 +451,60 @@ pub fn build_gpu_instances_with_water<W: pe_plugin.WaterField>(
             max_slope_deg: comp.max_slope_deg
             shore_margin_m: config.groundcover.shore_clearance_m
         }
-        scatter_stand<W>(mut out, cap, stand, master_seed ^ mix_u32(ei.to_u32() + 503u32), terrain, water, water_y, config)
+        scatter_stand_sampled(mut out, cap, stand, master_seed ^ mix_u32(ei.to_u32() + 503u32), terrain, config, sample_surface)
     }
 
     // 4. Default groundcover field around the authored origin when enabled and budget remains.
     if config.groundcover.enabled && config.groundcover.density > 0.0f32 && terrain.has_ground() {
-        scatter_groundcover<W>(mut out, cap, config.groundcover, frame, config.wind.stiffness, master_seed, terrain, water, water_y)
+        scatter_groundcover_sampled(mut out, cap, config.groundcover, frame, config.wind.stiffness, master_seed, terrain, sample_surface)
     }
     out
+}
+
+/// Deterministically scatter procedural GPU foliage instances across configured groundcover,
+/// stands, canopies, and live plots, respecting terrain slope, road clearance, and `WaterField`
+/// shoreline bank clearance (1:1 bit-exact port of `bend.rs::build_gpu_instances`).
+@deterministic
+pub fn build_gpu_instances_with_water<W: pe_plugin.WaterField>(
+    config: VegetationConfig,
+    frame: [f32; 3],
+    world_seed: u32,
+    terrain: VegTerrain,
+    water: Option<W>,
+    water_y: f32,
+    day: u32,
+    stand_entities: [StandEntityEntry],
+    plants: [Plant],
+    book: SpeciesBook,
+) -> Vec<GpuFoliageInstance> {
+    build_gpu_instances_with_sampler(
+        config, frame, world_seed, terrain, day, stand_entities, plants, book,
+        |x: f32, z: f32| -> SurfaceSample {
+            SurfaceSample.sample_with_water<W>(terrain, water, water_y, x, z, 0.0f32)
+        },
+    )
+}
+
+/// Deterministically scatter procedural GPU foliage instances using live `world.PluginServices`.
+@deterministic
+pub fn build_gpu_instances_with_services<O: world.PluginServices>(
+    config: VegetationConfig,
+    frame: [f32; 3],
+    world_seed: u32,
+    terrain: VegTerrain,
+    others: O,
+    water_y: f32,
+    day: u32,
+    stand_entities: [StandEntityEntry],
+    plants: [Plant],
+    book: SpeciesBook,
+) -> Vec<GpuFoliageInstance> {
+    build_gpu_instances_with_sampler(
+        config, frame, world_seed, terrain, day, stand_entities, plants, book,
+        |x: f32, z: f32| -> SurfaceSample {
+            SurfaceSample.sample_with_services<O>(terrain, others, water_y, x, z, 0.0f32)
+        },
+    )
 }
 
 @deterministic
@@ -481,15 +525,14 @@ pub fn build_gpu_instances_plain(
 }
 
 @deterministic
-priv fn scatter_canopy<W: pe_plugin.WaterField>(
+priv fn scatter_canopy_sampled(
     mut out: Vec<GpuFoliageInstance>,
     cap: u64,
     canopy: CanopyConfig,
     seed: u32,
     terrain: VegTerrain,
-    water: Option<W>,
-    water_y: f32,
     config: VegetationConfig,
+    sample_surface: |f32, f32| -> SurfaceSample,
 ) {
     let rng = VegRng.new(seed)
     let remaining = if cap > out.len() { cap - out.len() } else { 0u64 }
@@ -503,7 +546,7 @@ priv fn scatter_canopy<W: pe_plugin.WaterField>(
         let x = canopy.center[0u64] + r * std.f32.cos(ang)
         let z = canopy.center[2u64] + r * std.f32.sin(ang)
         if terrain.hole(x, z) { continue }
-        let surf = SurfaceSample.sample_with_water<W>(terrain, water, water_y, x, z, 0.0f32)
+        let surf = sample_surface(x, z)
         let y = if surf.ground { surf.height } else { canopy.center[1u64] }
         let n: [f32; 3] = if surf.ground { surf.normal } else { [0.0f32, 1.0f32, 0.0f32] }
         let var = rng.unit()
@@ -519,15 +562,14 @@ priv fn scatter_canopy<W: pe_plugin.WaterField>(
 }
 
 @deterministic
-priv fn scatter_stand<W: pe_plugin.WaterField>(
+priv fn scatter_stand_sampled(
     mut out: Vec<GpuFoliageInstance>,
     cap: u64,
     stand: StandConfig,
     seed: u32,
     terrain: VegTerrain,
-    water: Option<W>,
-    water_y: f32,
     config: VegetationConfig,
+    sample_surface: |f32, f32| -> SurfaceSample,
 ) {
     let x0 = stand.bounds[0u64]
     let z0 = stand.bounds[1u64]
@@ -557,7 +599,7 @@ priv fn scatter_stand<W: pe_plugin.WaterField>(
         if out.len() >= cap { break }
         let x = rng.range(x0, x1)
         let z = rng.range(z0, z1)
-        let surf = SurfaceSample.sample_with_water<W>(terrain, water, water_y, x, z, 0.0f32)
+        let surf = sample_surface(x, z)
         if !surf.ground || surf.normal[1u64] < max_cos || surf.bank < stand.shore_margin_m {
             continue
         }
@@ -576,7 +618,7 @@ priv fn scatter_stand<W: pe_plugin.WaterField>(
 }
 
 @deterministic
-priv fn scatter_groundcover<W: pe_plugin.WaterField>(
+priv fn scatter_groundcover_sampled(
     mut out: Vec<GpuFoliageInstance>,
     cap: u64,
     gc: GroundcoverConfig,
@@ -584,8 +626,7 @@ priv fn scatter_groundcover<W: pe_plugin.WaterField>(
     stiffness: f32,
     seed: u32,
     terrain: VegTerrain,
-    water: Option<W>,
-    water_y: f32,
+    sample_surface: |f32, f32| -> SurfaceSample,
 ) {
     let remaining = if cap > out.len() { cap - out.len() } else { 0u64 }
     if remaining == 0u64 { return }
@@ -598,7 +639,7 @@ priv fn scatter_groundcover<W: pe_plugin.WaterField>(
     for _ in 0u64..target {
         let x = frame[0u64] + rng.range(-span, span)
         let z = frame[2u64] + rng.range(-span, span)
-        let surf = SurfaceSample.sample_with_water<W>(terrain, water, water_y, x, z, 0.0f32)
+        let surf = sample_surface(x, z)
         if !surf.ground
             || surf.normal[1u64] < max_cos
             || surf.bank < gc.shore_clearance_m

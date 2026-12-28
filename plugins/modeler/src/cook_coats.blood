@@ -1,0 +1,116 @@
+/// A coat has one indexed primitive per pelt and an atlas shared by every
+/// pelt of its kind. Its root takes the body's skin weights. The native
+/// shader squares its vertex colours, while glTF reads linear 16-bit tints.
+namespace pe_modeler
+
+priv struct CoatDress {
+    name:str
+    kind:Option<recipe.CoatKind>
+    finish:art.Finish
+}
+
+priv fn coat_material(model:kernel.Model,pelt:kernel.coat.Pelt,tints:kernel.coat.Tints,mut used:Vec<CoatDress>)->u64 {
+    let kind=pelt.blade.picture
+    for i in 0..used.len() {
+        let f=used[i].finish
+        if used[i].kind==kind && f.roughness==tints.roughness && f.metallic==tints.metal {return i}
+    }
+    let name="${kernel.coat.name_of(pelt.coat)}.coat"
+    loop {
+        let taken=for m in model.materials {if m.name==name {break true}} else {false}
+        if !taken && !(for own in used {if own.name==name {break true}} else {false}) {break}
+        name="${name}_"
+    }
+    let finish=art.Finish{roughness:tints.roughness,metallic:tints.metal}
+    if kind is .Some(k) {
+        let same=for item in used {if item.kind==kind {break item.finish.texture}} else {.None}
+        finish.texture=.Some(same ?? (used.len().to_u32()+1))
+        let picture=kernel.coat.Picture.of(k)
+        if picture.cut {finish.cutoff=kernel.coat.CUTOFF}
+        finish.average=[picture.mean(.Squares);3]
+    }
+    let index=used.len()
+    used.push(CoatDress{name:move name,kind,finish:move finish})
+    index
+}
+
+priv fn coat_mesh(model:kernel.Model,i:u64,skin:Option<u64>,reader:kernel.coat.Reader,mut used:Vec<CoatDress>,mut pieces:Vec<MeshPiece>) {
+    let part=model.parts[i]
+    if part.pelts.is_empty() {return}
+    let shift=if skin is .Some(_) {model.rest()[i].translation} else {DVec3.ZERO}
+    for pelt in part.pelts {
+        let n=pelt.blade.points.len()
+        if n==0 || pelt.triangles()==0 {continue}
+        let tints=kernel.coat.tints(model,i,pelt,reader)
+        let slot=coat_material(model,pelt,tints,mut used)
+        let f=used[slot]
+        let piece=MeshPiece{
+            name:part.name.clone(),node:.Some(i),skin,
+            material_index:(model.materials.len()+slot).to_u32(),material_name:f.name.clone(),
+            finish:.Some(f.finish.clone()),coat:f.kind,color:f.finish.color,
+            roughness:f.finish.roughness,metallic:f.finish.metallic,
+            positions:[],normals:[],uvs:[],colors:[],joints:[],weights:[],triangles:[]
+        }
+        let weights=if skin is .Some(_) && model.skeleton is .Some(sk) && sk.weights.get_cloned(i) is .Some(body) {
+            pelt.weights(part.solid,body)
+        } else {[]}
+        for k in 0..pelt.pieces() {
+            let start=k*n
+            for t in pelt.blade.triangles {
+                let base=start.to_u32()
+                piece.triangles.push([base+t[0],base+t[1],base+t[2]])
+            }
+            for j in 0..n {
+                let v=start+j
+                piece.positions.push(kernel.single.wide(kernel.single.of(pelt.points[v]+shift)))
+                piece.normals.push(kernel.normalize_or(pelt.normals[v],DVec3.Y))
+                if f.kind is .Some(_) {piece.uvs.push(pelt.uv(k,j))}
+                let linear=tints.colors[v].to_array()
+                let compact=[255u8;4]
+                let exact=[65535u16;4]
+                for a in 0..3 {
+                    let x=kernel.single.share(linear[a])
+                    compact[a]=std.f32.round(std.f32.sqrt(x)*255.0f32).to_u8()
+                    exact[a]=std.f32.round(x*65535.0f32).to_u16()
+                }
+                piece.colors.push(compact)
+                if reader==.Exact {piece.tint16.push(exact)}
+                if k<weights.len() {
+                    let (joints,shares)=pack_weights_u8(weights[k])
+                    piece.joints.push(joints)
+                    piece.weights.push(shares)
+                }
+            }
+        }
+        pieces.push(move piece)
+    }
+}
+
+priv fn coat_rgba(picture:kernel.coat.Picture)->Vec<u8> {
+    let pixels=Vec.with_capacity<u8>(4*picture.texels.len())
+    for t in picture.texels {pixels.push(t[0]);pixels.push(t[0]);pixels.push(t[0]);pixels.push(t[1])}
+    pixels
+}
+
+priv fn coat_pages(mut set:MeshSet) fails {pe_plugin.PluginError} {
+    let done=Vec.new<u32>()
+    for i in 0..set.pieces.len() {
+        let p=set.pieces[i]
+        let .Some(kind)=p.coat else {continue}
+        let .Some(f)=p.finish else {continue}
+        let .Some(slot)=f.texture else {continue}
+        if done.contains(slot) {continue}
+        done.push(slot)
+        let picture=kernel.coat.Picture.of(kind)
+        let edge=picture.edge.to_u32()
+        let flags=art.MAT_FLAG_MODEL | (if picture.cut {art.MAT_FLAG_ALPHA | art.mat_cutout_flags(f.cutoff)} else {0u32})
+        let spec=art.SurfaceEncodeSpec{slot,flags,texture_edge:edge,force_virtual:false,relief:false}
+        let pixels=coat_rgba(picture)
+        let response=Vec.with_capacity<u8>(pixels.len())
+        for _ in 0..picture.texels.len() {response.push(128u8);response.push(128u8);response.push(255u8);response.push(255u8)}
+        let page=art.vt_encode_surface_stream(spec,edge,edge,pixels,response) catch {
+            e=>fail pe_plugin.refused("texture_failed","Could not write the coat texture. $e","{}")
+        }
+        set.maps.push(move page)
+    }
+}

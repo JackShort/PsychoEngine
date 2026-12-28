@@ -263,6 +263,108 @@ priv fn next_token(tok: u32) -> u32 {
     if n == 0u32 { 1u32 } else { n }
 }
 
+/// Edits an interaction point resolving any owner entity directly against real `world.Physics` (zero copy).
+@deterministic
+pub fn service_edit_point_world(
+    mut state: CrowdsState,
+    physics: world.Physics,
+    point_id: u64,
+    capacity: u64,
+    owner_entity: Option<str>,
+    origin: [f32; 3],
+    offsets: [[f32; 3]; 8],
+    facing: [f32; 2],
+    wait: [f32; 3],
+    step_vec: [f32; 3],
+    tolerances: [f32; 2],
+    closed: u32,
+    tags: u32,
+    aging: u32,
+) -> Ack {
+    if point_id == 0u64 || point_id > state.max_points {
+        return ack_err(10u32, point_id.to_u32())
+    }
+    if capacity < 1u64 || capacity > 8u64 {
+        return ack_err(4u32, capacity.to_u32())
+    }
+    let direction = v_unit([facing[0u64], 0.0f32, facing[1u64]])
+    if v_length(direction) < 0.99f32 {
+        return ack_err(4u32, point_id.to_u32())
+    }
+    for a in 0u64..capacity {
+        for b in 0u64..a {
+            if v_length(v_sub(offsets[a], offsets[b])) < 0.001f32 {
+                return ack_err(8u32, (a + 1u64).to_u32())
+            }
+        }
+    }
+    let owner_clean: Option<str> = match owner_entity {
+        .Some(s) => if s.is_empty() { .None } else { .Some(s.clone()) }
+        .None => .None
+    }
+    let pos = origin
+    let rotation = QUAT_IDENTITY
+    let owner_key: u32 = 0u32
+    if owner_clean is .Some(owner_id) {
+        let .Some(bref) = physics.body_ref(owner_id) else {
+            return ack_err(1u32, fnv1a_key(owner_id))
+        }
+        let .Some(entry) = physics.body_at(bref) else {
+            return ack_err(1u32, fnv1a_key(owner_id))
+        }
+        pos = v_add(entry.pose.translation, rotate(origin, entry.pose.rotation))
+        rotation = entry.pose.rotation
+        owner_key = fnv1a_key(owner_id)
+    }
+    state.ensure_point(point_id)
+    state.points[point_id].capacity = capacity.to_u32()
+    state.points[point_id].owner_entity = move owner_clean
+    state.points[point_id].owner_key = owner_key
+    state.points[point_id].origin = origin
+    state.points[point_id].offsets = offsets
+    state.points[point_id].direction = direction
+    state.points[point_id].wait = wait
+    state.points[point_id].step = step_vec
+    state.points[point_id].tolerance = tolerances
+    state.points[point_id].closed = closed
+    state.points[point_id].tags = tags
+    state.points[point_id].aging = u32_max(aging, 1u32)
+    state.points[point_id].pos = pos
+    state.points[point_id].rotation = rotation
+    state.points[point_id].active = 1u32
+    ack_ok(point_id.to_u32())
+}
+
+/// Steps interaction point queues & leases reading moving owner transforms directly from `world.Physics` via `BodyRef`.
+@deterministic
+pub fn service_step_world(mut state: CrowdsState, physics: world.Physics, owner_refs: [Option<world.BodyRef>]) {
+    let configured: bool = false
+    for pi in 1u64..state.points.len() {
+        if state.points[pi].capacity == 0u32 { continue }
+        configured = true
+        state.points[pi].blocked = 0u32
+        if state.points[pi].owner_entity is .Some(owner_id) {
+            state.points[pi].active = 0u32
+            let bref_opt = if pi < owner_refs.len() && (owner_refs[pi] is .Some(_)) {
+                owner_refs[pi]
+            } else {
+                physics.body_ref(owner_id)
+            }
+            if bref_opt is .Some(bref) {
+                if physics.body_at(bref) is .Some(entry) {
+                    if entry.pose.enabled {
+                        state.points[pi].pos = v_add(entry.pose.translation, rotate(state.points[pi].origin, entry.pose.rotation))
+                        state.points[pi].rotation = entry.pose.rotation
+                        state.points[pi].active = 1u32
+                    }
+                }
+            }
+        }
+    }
+    if !configured { return }
+    service_step_queues(mut state)
+}
+
 @deterministic
 pub fn service_step(mut state: CrowdsState, physics: CrowdPhysicsWorld) {
     let configured: bool = false
@@ -282,6 +384,11 @@ pub fn service_step(mut state: CrowdsState, physics: CrowdPhysicsWorld) {
         }
     }
     if !configured { return }
+    service_step_queues(mut state)
+}
+
+@deterministic
+priv fn service_step_queues(mut state: CrowdsState) {
 
     let pending = Vec.new<PendingReq>()
     for k in 0u64..state.ids.len() {

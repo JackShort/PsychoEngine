@@ -1,0 +1,53 @@
+namespace pe
+
+test "authoring guides cover stock topics and obey the plugin filter" {
+    let host = engine.EnginePluginHost.new()
+    assert register_stock_plugins(mut host, PluginFilter.all_compiled()) is .Ok(_)
+    for topic in pe_modeler.guide_topics() {
+        let .Ok(response) = engine.guide_for_host(host, topic) else { assert false; return }
+        assert hw_json_str(response, "guide").len() > 80
+    }
+    for topic in pe_fluid_studio.fluid_topics() {
+        let .Ok(response) = engine.guide_for_host(host, topic) else { assert false; return }
+        assert hw_json_str(response, "guide").len() > 80
+    }
+    for topic in ["model.joints", " Model/Linkage ", "model example guinea_pig", "model-reach", "model lint", "fluid.api"] {
+        assert engine.guide_for_host(host, topic) is .Ok(_)
+    }
+    let .Ok(example) = engine.guide_for_host(host, "model example crate") else { assert false; return }
+    assert hw_json_str(example, "guide").contains("pub fn model() needs { Recipe }")
+    let .Ok(command) = engine.guide_for_host(host, "model.build") else { assert false; return }
+    assert hw_json_str(command, "name") == "model.build"
+    let narrow = engine.EnginePluginHost.new()
+    let .Ok(only) = PluginFilter.parse_csv("modeler", .Pe, true) else { assert false; return }
+    assert register_stock_plugins(mut narrow, only) is .Ok(_)
+    assert engine.guide_for_host(narrow, "model examples") is .Ok(_)
+    assert engine.guide_for_host(narrow, "fluid") is .Err(_)
+    assert engine.guide_for_host(narrow, "fluid checks") is .Err(_)
+    assert !engine.search_registry_json(narrow, "smoke", 100).contains("fluid.build")
+}
+
+test "authoring guides rank operations and topics by intent" {
+    let host = engine.EnginePluginHost.new()
+    assert register_stock_plugins(mut host, PluginFilter.all_compiled()) is .Ok(_)
+    for item in [
+        ("trigger a door", "recipe.trigger-door"), ("meshopt", "model export"),
+        ("photo camera match", "model.camera"), ("level of detail", "model levels"),
+        ("smoke", "fluid smoke"), ("network prediction", "network.listen"),
+        ("rollback", "revision.revert"), ("model.parts", "model.parts")
+    ] {
+        let response = engine.search_registry_json(host, item.0, 1)
+        let .Ok(result) = engine.parse_json_obj(response) else { assert false; return }
+        let .Some(.List { items }) = result.get_view("matches") else { assert false; return }
+        assert items.len() == 1
+        assert engine.j_opt_str(items[0], "name") == .Some(item.1.clone())
+        let .Ok(total) = engine.j_opt_u64(result, "total", 0) else { assert false; return }
+        assert total > 1
+    }
+    let fluid = engine.search_core_registry_json(host, "campfire", .Some("operation"), 8)
+    assert fluid.contains("fluid.build") && !fluid.contains("fluid smoke")
+    let any = engine.search_registry_json(host, "*", 1000)
+    let .Ok(page) = engine.parse_json_obj(any) else { assert false; return }
+    let .Some(.List { items }) = page.get_view("matches") else { assert false; return }
+    assert items.len() == 100
+}

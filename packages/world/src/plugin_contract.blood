@@ -17,13 +17,41 @@ namespace world
 /// `PluginServices.air`.
 @derive(Copy, Eq, Show)
 pub struct TickWeather {
-    /// How strong it blows. 1 is the usual wind.
-    pub wind: f32
-    /// From 0 to 1
-    pub rain: f32
+    pub fog: f32 = 0.7f32
+    pub rain: f32 = 0.0f32
+    pub snow: f32 = 0.0f32
+    pub clouds: f32 = 0.45f32
+    pub wind: f32 = 1.0f32
+    pub lightning: f32 = 0.0f32
+    pub sun: [f32; 3] = [-0.64f32, 0.59f32, -0.49f32]
+    pub sun_strength: f32 = 3.6f32
+    pub exposure: f32 = 1.05f32
+    pub wetness: Option<f32> = .None
+    pub snow_cover: Option<f32> = .None
+    pub cloud_type: Option<f32> = .None
+    pub cloud_density: Option<f32> = .None
+    pub cirrus: Option<f32> = .None
 }
 
-pub fn TickWeather.of(e: Environment) -> TickWeather { TickWeather { wind: e.wind, rain: e.rain } }
+pub fn TickWeather.of(e: Environment) -> TickWeather { TickWeather.from_weather(e.weather()) }
+
+pub fn TickWeather.from_weather(w: Weather) -> TickWeather {
+    TickWeather {
+        fog: w.fog, rain: w.rain, snow: w.snow, clouds: w.clouds
+        wind: w.wind, lightning: w.lightning, sun: w.sun, sun_strength: w.sun_strength
+        exposure: w.exposure, wetness: w.wetness, snow_cover: w.snow_cover, cloud_type: w.cloud_type
+        cloud_density: w.cloud_density, cirrus: w.cirrus
+    }
+}
+
+pub fn TickWeather.current(w: TickWeather) -> Weather {
+    Weather {
+        fog: w.fog, rain: w.rain, snow: w.snow, clouds: w.clouds
+        wind: w.wind, lightning: w.lightning, sun: w.sun, sun_strength: w.sun_strength
+        exposure: w.exposure, wetness: w.wetness, snow_cover: w.snow_cover, cloud_type: w.cloud_type
+        cloud_density: w.cloud_density, cirrus: w.cirrus
+    }
+}
 
 /// The numbers of the tick that a hook runs in.
 @derive(Copy, Eq, Show)
@@ -58,6 +86,16 @@ pub fn Project.position_on_ground(p: Project, e: Entity, terrain: Terrain) -> [f
     [v[0u64], v[1u64] + terrain.height(top[0u64], top[2u64]), v[2u64]]
 }
 
+/// Borrow the keeper's current mesh for a single read. In particular the
+/// scoring plugin never bakes a second copy to answer an SDK query.
+pub struct WalkView { pub keeper: view pe_walk.MeshKeeper }
+
+/// A loan into a plugin slot may be returned by a service for the duration
+/// of a query. Destructuring a slot by value only provides a local binding.
+pub fn plugin_view<S>(slot: Option<S>) -> Option<view S> {
+    match slot { .Some(state) => .Some(state), .None => .None }
+}
+
 /// What the plugins of a game tell each other. The state of a plugin answers for itself, and one that
 /// knows nothing says nothing. A set asks the states of its plugins in their order: the first that
 /// knows something answers, and all of them give their lights. Water is the matter of one plugin: the
@@ -67,8 +105,20 @@ pub trait PluginServices {
     fn has_water(_s: Self) -> bool { false }
     fn water(_s: Self, _point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> { .None }
 
-    /// The four that follow are for the physics, for water with dry rooms or falls, see
-    /// `pe_plugin.WaterField`. The bodies that dry rooms go with, by their IDs:
+    /// Still height and shoreline data from the same water provider as the waves.
+    /// The bank can be negative even when the point itself has no dynamic water.
+    fn water_rest_height(s: Self, x: f32, z: f32) -> Option<f32> {
+        match Self.water(s, pe_math.Vec3.new(x, 0.0f32, z), 0.0f32) {
+            .Some(sample) => .Some(sample.height)
+            .None => .None
+        }
+    }
+    fn water_bank(_s: Self, _x: f32, _z: f32) -> f32 { 1000.0f32 }
+    fn water_sand_fraction(_s: Self, _x: f32, _z: f32, _height: f32, _noise: f32) -> f32 { 0.0f32 }
+
+    /// Packed hydrology for the renderer. Uses the same finite patches, waves
+    /// and inverse deck transforms as body queries. Empty selects terrain water.
+    fn water_records(_s: Self) -> Vec<u8> { Vec.new<u8>() }
     fn water_decks(_s: Self) -> Vec<str> { Vec.new<str>() }
     /// The water for the body with this ID, which its own dry room does not keep dry. `places` has one
     /// for each of `water_decks`. If it is empty, the water takes those that it knows.
@@ -87,6 +137,7 @@ pub trait PluginServices {
     fn air(_s: Self, _point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.AtmosphereSample> { .None }
     fn joint(_s: Self, _entity: str, _joint: u32) -> Option<pe_math.Mat4> { .None }
     /// `.None` if nobody knows ways, and otherwise whether one can stand there
+    fn current_walk(_s: Self) -> Option<WalkView> { .None }
     fn walkable(_s: Self, _point: pe_math.Vec3) -> Option<bool> { .None }
     fn floor(_s: Self, _from: pe_math.Vec3, _to: pe_math.Vec3) -> Option<f32> { .None }
     fn collect_lights(_s: Self, mut _out: Vec<pe_plugin.PluginLight>) {}
@@ -129,11 +180,21 @@ pub struct PluginMethod {
     pub result_json: str
 }
 
+/// A simulation component's script-facing name, description and value type.
+/// Authoring metadata and the simulation schema can expose different fields.
+@derive(Eq, Show)
+pub struct PluginComponent {
+    pub name: str
+    pub about: str
+    pub schema_json: str
+}
+
 /// The methods of one plugin of a set
 @derive(Eq, Show)
 pub struct PluginMethods {
     pub plugin: str
     pub methods: Vec<PluginMethod>
+    pub components: Vec<PluginComponent> = []
 }
 
 /// A plugin with the state `S`. `O` is all that it sees of the others, their services.
@@ -170,6 +231,8 @@ pub trait WorldPlugin<S, O> {
     /// from it. A method that is not named here can still be called.
     fn methods(_p: Self) -> Vec<PluginMethod> { Vec.new<PluginMethod>() }
 
+    fn components(_p: Self) -> Vec<PluginComponent> { [] }
+
     /// The state that a game starts with. `config_json` is this plugin's part of `pluginConfigs`,
     /// `null` if it is not named there. The bodies of the scene do not exist yet.
     fn start(p: Self, project: Project, config_json: str, seed: u32, terrain: Terrain) -> S fails { pe_plugin.PluginError }
@@ -197,6 +260,9 @@ pub trait WorldPlugin<S, O> {
     /// anew, or the state was read from bytes. Going back within a run needs none, since that takes
     /// out a copy of the state together with its bodies.
     fn refresh(_p: Self, mut _state: S, _terrain: Terrain, _physics: Physics, _poses: Poses) fails { pe_plugin.PluginError } {}
+
+    /// Tables such as the navigation mesh may also depend on sibling services.
+    fn refresh_services(_p: Self, mut _state: S, _terrain: Terrain, _physics: Physics, _others: O) fails { pe_plugin.PluginError } {}
 
     /// Answers a question of a script and changes nothing.
     fn query(
@@ -236,15 +302,50 @@ pub trait PluginSet {
     /// hooks may run before it has got them from the set that it was made of.
     fn copy_without_tables(s: Self) -> Self { Self.duplicate(s) }
 
+    /// Immutable tables can be lent to a restored checkpoint. A set with
+    /// mutable tables (e.g. navigation repairs) must retain those in its copy.
+    fn copy_for_checkpoint(s: Self) -> Self { Self.copy_without_tables(s) }
+
     /// `take_tables` of every plugin
     fn move_tables(mut _s: Self, mut _from: Self) {}
 
     /// Whether a plugin of the set has water. It takes the place of the ground's.
     fn has_own_water(_s: Self) -> bool { false }
+    fn surface_records(_s: Self) -> Vec<u8> { Vec.new<u8>() }
+    fn surface_at(_s: Self, _point: pe_math.Vec3, _seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> { .None }
+    /// A linked player validates that an AI plan receives every NPC effect.
+    fn require_npc_plan(_s: Self) -> bool { false }
+
+    /// Returns the live observation for this tick. A set without an
+    /// active plan leaves the ordinary script view alone.
+    fn sense_npc(mut _s: Self, _at: PluginTick, _a: Arcade) -> Result<str, str> { .Ok("") }
+
+    /// Spatial scoring can also run in worlds without an NPC plan.
+    fn scene_spots(s: Self, query: std.json.Value, at: PluginTick, a: Arcade, _actors: [ScriptActor]) -> Result<str, str> {
+        Self.query(s, "npc", "spots", std.json.encode(query), at, a.terrain, a.physics, a.poses)
+    }
+
+    /// Route searches may update the navigation plugin's per-tick search budget.
+    fn scene_route(mut s: Self, method: str, query: std.json.Value, at: PluginTick, mut a: Arcade) -> Result<str, str> {
+        Self.query(s, "navigation", method, std.json.encode(query), at, a.terrain, a.physics, a.poses)
+    }
+
+
+    /// A level's mesh includes bounded water fields supplied by linked plugins.
+    fn walk_level(_s: Self, project: Project, terrain: Terrain, water_y: f32, physics: Physics) -> Result<WalkGround, str> {
+        WalkGround.of_level(project, terrain, water_y, physics, NoPlugins {})
+    }
 
     /// Swaps the walking mesh that the set holds. The world lends it to the set for the length of a tick
     /// and takes it back, so no copy of a set has one.
     fn swap_walk(mut _s: Self, mut _walk: WalkGround) {}
+
+    /// Apply one batch to the frozen level before physical intent is committed.
+    fn follow_navigation(mut _s: Self, at: PluginTick, mut a: Arcade) -> Result<(), str> {
+        a.follow_on(WalkGround.none(), at, NoPlugins {})
+    }
+    /// Lend the live set to a compiled program, or return it after the call.
+    fn swap_compiled_set(mut _s: Self, _slot: u64) {}
 
     /// What scripts can call, for each active plugin in their order
     fn methods(_s: Self) -> Vec<PluginMethods> { Vec.new<PluginMethods>() }
@@ -279,6 +380,8 @@ pub trait PluginSet {
         mut s: Self, id: str, method: str, args_json: str, at: PluginTick, terrain: Terrain,
         mut physics: Physics, mut poses: Poses,
     ) -> Result<str, str>
+    /// Shifts floating-origin coordinates across all active runtime plugins on streamed origin rebase.
+    fn shift_frame(mut _s: Self, _delta: [f32; 3]) -> Result<(), str> { .Ok(()) }
 }
 
 // What follows is the part of a set that does not depend on which plugins are in it.
@@ -388,7 +491,9 @@ pub fn hand_tables<S: PluginServices + std.Storable>(mut to: Option<S>, mut from
 
 /// The entry of one plugin in `PluginSet.methods`
 pub fn methods_of<S, O, W: WorldPlugin<S, O>>(plugin: W) -> PluginMethods {
-    PluginMethods { plugin: WorldPlugin.id(plugin), methods: WorldPlugin.methods(plugin) }
+    PluginMethods {
+        plugin: WorldPlugin.id(plugin), methods: WorldPlugin.methods(plugin), components: WorldPlugin.components(plugin)
+    }
 }
 
 /// One hook of one plugin. Its state is taken out of the set while it runs, so `others` does not
@@ -413,6 +518,16 @@ pub fn refresh_plugin<S, O, W: WorldPlugin<S, O>>(
     plugin: W, mut state: S, terrain: Terrain, physics: Physics, poses: Poses,
 ) -> Result<(), str> {
     match try WorldPlugin.refresh(plugin, mut state, terrain, physics, poses) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err("plugin ${WorldPlugin.id(plugin)}.refresh: ${e}")
+    }
+}
+
+pub fn refresh_linked<S, O, W: WorldPlugin<S, O>>(
+    plugin: W, mut state: S, terrain: Terrain, physics: Physics, poses: Poses, others: O,
+) -> Result<(), str> {
+    refresh_plugin(plugin, mut state, terrain, physics, poses)?
+    match try WorldPlugin.refresh_services(plugin, mut state, terrain, physics, others) {
         .Ok(_) => .Ok(())
         .Err(e) => .Err("plugin ${WorldPlugin.id(plugin)}.refresh: ${e}")
     }
@@ -475,26 +590,34 @@ pub fn check_plugins<P: PluginSet>(empty: P, reading: Reading) -> Result<pe_plug
         return .Err(move issues)
     }
     let game = reading.project.game
-    match PluginSet.start(empty, reading.project, game.seed, game.terrain_or_default()) {
+    let ground = match reading.project.ground_for_level("") {
+        .Ok(terrain) => move terrain
+        .Err(why) => return .Err([Issue { path: "game.play.levels", message: why }])
+    }
+    match PluginSet.start(empty, reading.project, game.seed, ground) {
         .Ok(set) => .Ok(PluginSet.states(set))
         .Err(issues) => .Err(move issues)
     }
 }
 
 /// The set of a build without plugins
-@derive(Copy, Eq, Show)
-pub struct NoPlugins {}
+pub struct NoPlugins { walk: WalkGround = WalkGround.none() }
 
 impl PluginServices for NoPlugins {}
 
 impl PluginSet for NoPlugins {
-    fn start(like: NoPlugins, project: Project, _seed: u32, _terrain: Terrain) -> Result<NoPlugins, Vec<Issue>> {
+    fn start(_like: NoPlugins, project: Project, _seed: u32, _terrain: Terrain) -> Result<NoPlugins, Vec<Issue>> {
         let issues = Vec.new<Issue>()
         let _ = PluginRoll.new().order(project, mut issues)
-        if issues.is_empty() { .Ok(like) } else { .Err(move issues) }
+        if issues.is_empty() { .Ok(NoPlugins {}) } else { .Err(move issues) }
     }
 
-    fn duplicate(s: NoPlugins) -> NoPlugins { s }
+    fn duplicate(s: NoPlugins) -> NoPlugins { NoPlugins { walk: s.walk.duplicate() } }
+    fn swap_walk(mut s: NoPlugins, mut walk: WalkGround) { std.mem.swap(mut s.walk, mut walk) }
+    fn follow_navigation(mut s: NoPlugins, at: PluginTick, mut a: Arcade) -> Result<(), str> {
+        if a.needs_walk_tiles() { s.walk.prepare_stream(a)? }
+        a.follow_on(s.walk, at, s)
+    }
 
     fn run(
         mut _s: NoPlugins, _phase: pe_plugin.SimPhase, _at: PluginTick, _terrain: Terrain,

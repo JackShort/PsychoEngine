@@ -119,32 +119,75 @@ pub fn SkyPicture.background(s: SkyPicture) -> pe_gpu_abi.ImageView { if s.detai
 /// Starts with the finer picture of the sky that is shown, from `art.decode_backdrop`. Until its
 /// last row is there the sky stays as it is.
 pub fn SkyPicture.refine(mut s: SkyPicture, mut k: Keeper, move packet: Vec<u8>) fails { SkyPictureError, KeepError, pe_gpu_abi.AbiError } {
-    if !s.ready || s.width.to_u64() != art.SKY_TOP { fail .Stranger { what: "a finer sky needs the whole sky first" } }
-    if packet.len() != art.BACKDROP_DECODED { fail .Stranger { what: "a finer sky has another size" } }
-    let head = packet.view_of()[0u64..art.BACKDROP_HEADER]
-    let ours = head[0u64] == 68u8 && head[1u64] == 77u8 && head[2u64] == 80u8 && head[3u64] == 49u8
-    for i in 0u64..32u64 { if head[4u64 + i] != s.hash[i] { ours = false } }
-    if !ours { fail .Stranger { what: "a finer sky belongs to another sky" } }
-    if s.detail is .Some(_) { return }
-    if s.coming.image is .Some(_) { fail .Stranger { what: "a finer sky is on its way already" } }
-    let desc = pe_gpu_abi.ImageDesc { width: art.BACKDROP_WIDTH.to_u32(), height: art.BACKDROP_HEIGHT.to_u32(), format: pe_gpu_abi.FMT_RGBA8UNORM, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST }
-    let image = k.image(.Textures, "environment background", desc)?
-    s.coming = SkyDetail { image: .Some(image), packet: move packet, next: 0u32 }
+    if s.begin_detail(mut k, packet.view_of(), packet.len(), art.BACKDROP_WIDTH.to_u32())? {
+        s.coming.packet = move packet
+    }
 }
 
-/// Sends some rows of the finer picture. Returns true once all are there: `background` is another
-/// view from then on.
+/// Both the native packet and the browser's first rows carry a DMP1 header and base-image digest.
+/// A duplicate after publication is a no-op. No GPU memory is allocated until the header matches.
+priv fn SkyPicture.begin_detail(mut s: SkyPicture, mut k: Keeper, first: [u8], size: u64, limit: u32) -> bool fails { SkyPictureError, KeepError, pe_gpu_abi.AbiError } {
+    if !s.ready || !s.panorama || s.width.to_u64() != art.SKY_TOP {
+        fail .Stranger { what: "background detail requires a resident Standard panorama" }
+    }
+    if size != art.BACKDROP_DECODED || first.len() < art.BACKDROP_HEADER { fail .Stranger { what: "invalid background transfer length" } }
+    let ours = first[0u64] == 68u8 && first[1u64] == 77u8 && first[2u64] == 80u8 && first[3u64] == 49u8
+    for i in 0u64..32u64 { if first[4u64 + i] != s.hash[i] { ours = false } }
+    if !ours { fail .Stranger { what: "background does not match resident sky" } }
+    if s.detail is .Some(_) { return false }
+    if s.coming.image is .Some(_) { fail .Stranger { what: "a background upload is in progress" } }
+    if limit.to_u64() < art.BACKDROP_WIDTH { fail .Stranger { what: "background detail exceeds device texture limits" } }
+    let desc = pe_gpu_abi.ImageDesc { width: art.BACKDROP_WIDTH.to_u32(), height: art.BACKDROP_HEIGHT.to_u32(), format: pe_gpu_abi.FMT_RGBA8UNORM, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST }
+    let image = k.image(.Textures, "environment background", desc)?
+    s.coming = SkyDetail { image: .Some(image), packet: Vec.new(), next: 0u32 }
+    true
+}
+
+/// Only native scenes retain a decoded packet here. Browser frames cannot advance an upload
+/// between page callbacks, or the page and renderer would disagree about the next row.
 pub fn SkyPicture.add_rows(mut s: SkyPicture, mut k: Keeper) -> bool fails { pe_gpu_abi.AbiError } {
     let .Some(image) = s.coming.image else { return false }
-    let (width, height, next) = (art.BACKDROP_WIDTH.to_u32(), art.BACKDROP_HEIGHT.to_u32(), s.coming.next)
-    let rows = std.num.min(SKY_ROWS, height - next)
+    if s.coming.packet.is_empty() { return false }
+    let next = s.coming.next
+    let rows = std.num.min(SKY_ROWS, art.BACKDROP_HEIGHT.to_u32() - next)
     let start = art.BACKDROP_HEADER + next.to_u64() * art.BACKDROP_ROW
-    k.dev.write_image(image, 0u32, [0u32, next, 0u32], [width, rows, 1u32], width * 4u32, rows, s.coming.packet.view_of()[start..(start + rows.to_u64() * art.BACKDROP_ROW)])?
-    s.coming.next = next + rows
-    if next + rows < height { return false }
+    write_background(mut k, image, next, rows, s.coming.packet.view_of()[start..(start + rows.to_u64() * art.BACKDROP_ROW)])?
+    s.advance(mut k, image, next + rows)?
+}
+
+priv fn write_background(mut k: Keeper, image: pe_gpu_abi.Image, at: u32, rows: u32, pixels: [u8]) fails { pe_gpu_abi.AbiError } {
+    k.dev.write_image(image, 0u32, [0u32, at, 0u32], [art.BACKDROP_WIDTH.to_u32(), rows, 1u32], art.BACKDROP_ROW.to_u32(), rows, pixels)?
+}
+
+priv fn SkyPicture.advance(mut s: SkyPicture, mut k: Keeper, image: pe_gpu_abi.Image, next: u32) -> bool fails { pe_gpu_abi.AbiError } {
+    if next.to_u64() < art.BACKDROP_HEIGHT { s.coming.next = next; return false }
     s.detail = .Some((image, k.dev.create_image_view(image, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D })?))
     s.coming = SkyDetail { image: .None, packet: Vec.new(), next: 0u32 }
     true
+}
+
+/// A 64-row view of the page-owned packet. Only its first view includes the header.
+fn SkyPicture.background_rows(mut s: SkyPicture, mut k: Keeper, chunk: [u8], size: u64, offset: u32, limit: u32) -> Result<u32, str> {
+    if !s.ready || !s.panorama || s.width.to_u64() != art.SKY_TOP { return .Err("background detail requires a resident Standard panorama") }
+    if size != art.BACKDROP_DECODED { return .Err("invalid background transfer length") }
+    if offset.to_u64() >= art.BACKDROP_HEIGHT { return .Err("stale or out-of-order background rows") }
+    let header = if offset == 0u32 { art.BACKDROP_HEADER } else { 0u64 }
+    let rows = std.num.min(SKY_ROWS, art.BACKDROP_HEIGHT.to_u32() - offset)
+    if chunk.len() != header + rows.to_u64() * art.BACKDROP_ROW { return .Err("invalid background transfer length") }
+    if offset == 0u32 {
+        let start = s.begin_detail(mut k, chunk, size, limit) catch {
+            SkyPictureError.Stranger { what } => return .Err(what)
+            _ => return .Err("cannot allocate environment background")
+        }
+        if !start { return .Ok(0u32) }
+    }
+    let .Some(image) = s.coming.image else { return .Err("no pending background upload") }
+    if !s.coming.packet.is_empty() || s.coming.next != offset { return .Err("stale or out-of-order background rows") }
+    write_background(mut k, image, offset, rows, chunk[header..chunk.len()]) catch {
+        e => return .Err("cannot transfer background: ${e}")
+    }
+    let done = s.advance(mut k, image, offset + rows) catch { e => return .Err("cannot publish background: ${e}") }
+    .Ok(if done { 0u32 } else { s.coming.next })
 }
 
 /// The mean light from above, which the air and the moon's brightness go by.

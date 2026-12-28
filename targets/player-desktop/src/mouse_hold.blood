@@ -2,46 +2,175 @@
 ///
 /// A game asks for one of three ways in `play.controls.cursor`. It gets the mouse only while it is
 /// played in a window that has the keyboard, and gives it back at once when that ends.
-///
-/// Not compiled yet.
+/// Also supports temporary unbounded viewport drag capture (`command("cursor", {mode:"captured",
+/// untilRelease: button})`, ER-124) matching `origin/main:crates/desktop/src/platform.rs`.
 namespace pe_player_desktop
 
+@derive(Copy, Eq)
+pub struct DragHold {
+    pub id: i64
+    pub button: i64
+    pub x: f64
+    pub y: f64
+}
+
 pub struct MouseHold {
-    mode: world.CursorMode
+    attempts: u64 = 0u64
+    pub default_mode: world.CursorMode
+    pub mode: world.CursorMode
     /// Whether the game may have the mouse now
     active: bool
     /// The mouse stands still and only says how it moves
     pub locked: bool
     /// Why it cannot be had. Empty if it can
     pub error: str
+    /// Active mouse button press observed outside lock (for `untilRelease` viewport drag)
+    held: Option<DragHold>
+    /// Previous cursor mode to restore once a temporary viewport drag ends or is interrupted
+    restore: Option<world.CursorMode>
 }
 
-pub fn MouseHold.new(mode: world.CursorMode) -> MouseHold { MouseHold { mode, active: false, locked: false, error: "" } }
+pub fn MouseHold.new(mode: world.CursorMode) -> MouseHold {
+    MouseHold {
+        default_mode: mode
+        mode
+        active: false
+        locked: false
+        error: ""
+        held: .None
+        restore: .None
+    }
+}
+
+priv fn cursor_mode_sdl(mode: world.CursorMode) -> u32 {
+    match mode {
+        .Visible => pe.ffi.sdl3.CURSOR_VISIBLE
+        .Hidden => pe.ffi.sdl3.CURSOR_HIDDEN
+        .Captured => pe.ffi.sdl3.CURSOR_CAPTURED
+    }
+}
+
+pub fn parse_cursor_mode_name(s: str, default_mode: world.CursorMode) -> Option<world.CursorMode> {
+    if s == "default" { .Some(default_mode) }
+    else if s == "visible" { .Some(.Visible) }
+    else if s == "hidden" { .Some(.Hidden) }
+    else if s == "captured" { .Some(.Captured) }
+    else { .None }
+}
+
+pub fn MouseHold.actual_name(h: MouseHold) -> str {
+    if h.locked { "captured" }
+    else if h.active && h.mode != .Visible { "hidden" }
+    else { "visible" }
+}
+
+/// Observes raw unlocked mouse pointer events so a late `untilRelease` drag command after a quick
+/// tap is inert and an accepted drag starts from the latest pointer position.
+pub fn MouseHold.observe(mut h: MouseHold, kind: str, button: i64, id: i64, x: f64, y: f64) {
+    if h.locked { return }
+    if kind == "pointerdown" {
+        h.held = .Some(DragHold { id, button, x, y })
+    } else if h.held is .Some(d) {
+        if d.id == id {
+            if kind == "pointermove" {
+                h.held = .Some(DragHold { id: d.id, button: d.button, x, y })
+            } else if kind == "pointerup" || kind == "pointercancel" {
+                h.held = .None
+            }
+        }
+    }
+}
+
+/// Changes persistent cursor mode; clears any pending temporary drag restore.
+pub fn MouseHold.set_mode(mut h: MouseHold, mode: world.CursorMode) -> Option<u32> {
+    h.restore = .None
+    let changed = mode != h.mode
+    h.mode = mode
+    if !h.active {
+        h.locked = false
+        return .None
+    }
+    h.locked = mode == .Captured
+    h.error = ""
+    if changed { .Some(cursor_mode_sdl(mode)) } else { .None }
+}
+
+/// Requests temporary unbounded pointer capture for a currently held mouse button (`0..=4`).
+/// A tap already released before this command arrives is ignored.
+pub fn MouseHold.drag(mut h: MouseHold, button: i64) -> Option<u32> {
+    if !h.active || h.mode == .Captured { return .None }
+    let .Some(held) = h.held else { return .None }
+    if held.button != button { return .None }
+    let prev = h.mode
+    h.mode = .Captured
+    h.locked = true
+    h.error = ""
+    h.restore = .Some(prev)
+    .Some(pe.ffi.sdl3.CURSOR_CAPTURED)
+}
+
+/// Accumulates relative mouse displacement during a temporary viewport drag and returns the
+/// continuous virtual pointer position. Returns `.None` during ordinary persistent capture.
+pub fn MouseHold.drag_by(mut h: MouseHold, dx: f64, dy: f64) -> Option<DragHold> {
+    if !h.locked || (h.restore is .None) { return .None }
+    let .Some(d) = h.held else { return .None }
+    let next = DragHold { id: d.id, button: d.button, x: d.x + dx, y: d.y + dy }
+    h.held = .Some(next)
+    .Some(next)
+}
+
+/// Ends an active temporary viewport drag when its initiating button is released, restoring the
+/// previous cursor mode and returning the continuous virtual release position plus any SDL mode update.
+pub fn MouseHold.end_drag(mut h: MouseHold, button: i64) -> (Option<DragHold>, Option<u32>) {
+    let .Some(d) = h.held else { return (.None, .None) }
+    if d.button != button { return (.None, .None) }
+    let .Some(prev) = h.restore.take() else { return (.None, .None) }
+    h.held = .None
+    let sdl = h.set_mode(prev)
+    (.Some(d), sdl)
+}
 
 /// What the system has to be asked for now, if anything. It is asked once each time the game gets the mouse.
 fn MouseHold.follow(mut h: MouseHold, active: bool) -> Option<u32> {
     if active == h.active { return .None }
     h.active = active
-    h.locked = active && h.mode == .Captured
+    if !active {
+        h.held = .None
+        if h.restore.take() is .Some(prev) {
+            h.mode = prev
+        }
+        h.locked = false
+        h.error = ""
+        return .Some(pe.ffi.sdl3.CURSOR_VISIBLE)
+    }
+    h.locked = h.mode == .Captured
     h.error = ""
-    if !active { return .Some(pe.ffi.sdl3.CURSOR_VISIBLE) }
-    .Some(match h.mode {
-        .Visible => pe.ffi.sdl3.CURSOR_VISIBLE
-        .Hidden => pe.ffi.sdl3.CURSOR_HIDDEN
-        .Captured => pe.ffi.sdl3.CURSOR_CAPTURED
-    })
+    .Some(cursor_mode_sdl(h.mode))
 }
 
 /// The game goes on with the mouse as it is. The view then turns until the pointer is at the edge.
 fn MouseHold.refused(mut h: MouseHold, why: str) {
     h.locked = false
     h.error = why.clone()
+    if h.restore.take() is .Some(prev) {
+        h.mode = prev
+    }
+}
+
+/// Applies an explicit SDL cursor mode transition (from `set_mode`, `drag`, or `end_drag`).
+pub fn MouseHold.apply_mode(mut h: MouseHold, window: u64, sdl_mode: Option<u32>) -> Option<str> needs { pe.ffi.sdl3.Sdl3Raw } {
+    let .Some(mode) = sdl_mode else { return .None }
+    if mode==pe.ffi.sdl3.CURSOR_CAPTURED { h.attempts+=1u64 }
+    if window == 0u64 { return .None }
+    if pe.ffi.sdl3.Sdl3Raw.window_set_cursor_mode(window, mode) == 0i32 { return .None }
+    h.refused("the mouse cannot be held: ${pe.ffi.sdl3.why_sdl_failed()}")
+    if h.active && h.mode != .Captured {
+        let _ = pe.ffi.sdl3.Sdl3Raw.window_set_cursor_mode(window, cursor_mode_sdl(h.mode))
+    }
+    .Some(h.error.clone())
 }
 
 /// Once a frame. Answers why the mouse cannot be had, when that is new.
 pub fn MouseHold.sync(mut h: MouseHold, window: u64, active: bool) -> Option<str> needs { pe.ffi.sdl3.Sdl3Raw } {
-    let .Some(mode) = h.follow(active) else { return .None }
-    if pe.ffi.sdl3.Sdl3Raw.window_set_cursor_mode(window, mode) == 0i32 { return .None }
-    h.refused("the mouse cannot be held: ${pe.ffi.sdl3.why_sdl_failed()}")
-    .Some(h.error.clone())
+    h.apply_mode(window, h.follow(active))
 }

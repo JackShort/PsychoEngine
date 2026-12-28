@@ -827,6 +827,243 @@ pub struct StaticBox {
     pub bounds: Box3
 }
 
+/// Extracts static world-space bounding boxes from a real `CinemaScene` matching `clearance.rs::Scene::new`.
+pub fn static_boxes_from_scene(scene: CinemaScene) -> Vec<StaticBox> {
+    let out = Vec.new<StaticBox>()
+    for i in 0u64..scene.entities.len() {
+        let e = scene.entities[i]
+        if e.body_sensor || e.collider_sensor || e.is_water_prop { continue }
+        if scene.has_play && (e.has_driver || e.has_body) {
+            // Dynamic actor controlled by a Driver or dynamic Body is handled separately unless static
+            if e.has_driver { continue }
+        }
+        if e.local_bounds is .Some(lb) {
+            let mat = scene.entity_world_matrix(i)
+            let pose = Pose.from_dmat4(mat)
+            out.push(StaticBox {
+                id: e.id.clone()
+                bounds: lb.transform_pose(pose)
+            })
+        }
+    }
+    out
+}
+
+/// Static + optional triangle mesh clearance scene matching `plugins/cinema/src/clearance.rs::Scene`.
+pub struct ClearanceScene {
+    pub boxes: Vec<StaticBox>
+    pub survey: Option<MeshSurvey>
+    pub source: str
+}
+
+pub fn ClearanceScene.from_scene(scene: CinemaScene, enabled: bool) -> ClearanceScene {
+    if !enabled {
+        return ClearanceScene { boxes: Vec.new<StaticBox>(), survey: .None, source: "disabled" }
+    }
+    ClearanceScene {
+        boxes: static_boxes_from_scene(scene)
+        survey: .None
+        source: "scene components"
+    }
+}
+
+priv fn clearance_time_json(frame: u32, has_prev: bool, t: f64, fps: [u32; 2]) -> std.json.Value {
+    let f = if has_prev { frame.to_f64() - 1.0 + t } else { frame.to_f64() }
+    let o = JObj.new()
+    o.put("frame", jf64(f))
+    o.put("seconds", jf64(f * fps[1u64].to_f64() / fps[0u64].to_f64()))
+    o.build()
+}
+
+/// Full camera volume + finite near-plane clearance measurement (`clearance.rs::Scene::measure`).
+pub fn ClearanceScene.measure(
+    cs: ClearanceScene,
+    d: Director,
+    frame: u32,
+    prev: Option<CameraSample>,
+    c: CameraSample,
+    radius: f64,
+) -> std.json.Value {
+    let has_prev = prev is .Some(_)
+    let start_eye = match prev { .Some(p) => p.eye, .None => c.eye }
+    let start_target = match prev { .Some(p) => p.target, .None => c.target }
+    let floor = d.scene.terrain
+    let best = art.Sweep.empty()
+    let hit: f64 = 1.1
+    let obstacle: Option<str> = .None
+    let nearest: Option<str> = .None
+    let near = NearPlane.from_view(c.to_view())
+    let near_hits = pe_codec.SortedMap.new<u8>()
+
+    if floor.has_ground() {
+        let s = terrain_sweep(start_eye, c.eye, radius, floor.under_facing(start_eye.as_vec3(), start_target.as_vec3()), floor)
+        if s.clearance < best.clearance {
+            best = s
+            nearest = .Some("@terrain")
+        }
+        if s.contact < hit {
+            hit = s.contact
+            obstacle = .Some("@terrain")
+        }
+        if near.crosses_terrain(floor.under_facing(c.eye.as_vec3(), c.target.as_vec3()), floor) {
+            let _ = near_hits.insert("@terrain", 1u8)
+        }
+    }
+    for i in 0u64..cs.boxes.len() {
+        let sb = cs.boxes[i]
+        let s = sweep_box(start_eye, c.eye, sb.bounds, sb.bounds, radius)
+        if s.clearance < best.clearance {
+            best = s
+            nearest = .Some(sb.id.clone())
+        }
+        if s.contact < hit {
+            hit = s.contact
+            obstacle = .Some(sb.id.clone())
+        }
+        if near.intersects_box(sb.bounds) {
+            let _ = near_hits.insert(sb.id.clone(), 1u8)
+        }
+    }
+    if cs.survey is .Some(survey) {
+        for pi in 0u64..survey.placements.len() {
+            let pl = survey.placements[pi]
+            let (s, pen) = survey.trees[pl.tree].measure(pl.world, start_eye, c.eye, near, radius)
+            if s.clearance < best.clearance {
+                best = s
+                nearest = .Some(pl.id.clone())
+            }
+            if s.contact < hit {
+                hit = s.contact
+                obstacle = .Some(pl.id.clone())
+            }
+            if pen {
+                let _ = near_hits.insert(pl.id.clone(), 1u8)
+            }
+        }
+    }
+    let nh_list = near_hits.keys_cloned()
+    let np = JObj.new()
+    np.put("meters", jf64(c.planes.near))
+    np.put("penetrating", jbool(!nh_list.is_empty()))
+    np.put("blockers", jstr_list(nh_list.view_of()))
+    let o = JObj.new()
+    o.put("volume", jstr("sphere"))
+    o.put("radiusMeters", jf64(radius))
+    o.put("geometry", jstr(cs.source))
+    o.put("staticBounds", ju64(cs.boxes.len()))
+    o.put("movingBounds", ju64(0u64))
+    o.put("fromFrame", ju32(if has_prev { frame - 1u32 } else { frame }))
+    o.put("minimumMeters", jf64(best.clearance))
+    o.put("nearest", match nearest { .Some(n) => jstr(n), .None => jnull() })
+    o.put("minimumAt", if nearest is .Some(_) { clearance_time_json(frame, has_prev, best.t, d.seq.fps) } else { jnull() })
+    o.put("collision", jbool(obstacle is .Some(_)))
+    o.put("blocker", match obstacle { .Some(n) => jstr(n), .None => jnull() })
+    o.put("contact", if obstacle is .Some(_) { clearance_time_json(frame, has_prev, hit, d.seq.fps) } else { jnull() })
+    o.put("nearPlane", np.build())
+    o.build()
+}
+
+priv fn clearance_trace_sight(
+    cs: ClearanceScene,
+    floor: CinemaTerrain,
+    start: pe_math.DVec3,
+    at: pe_math.DVec3,
+    skip: f64,
+    len: f64,
+    ignore: str,
+) -> std.json.Value {
+    let fraction: f64 = 1.0
+    let blocker: Option<str> = .None
+    if floor.has_ground() {
+        let g = terrain_sweep(start, at, 0.0, floor.under_facing(start.as_vec3(), at.as_vec3()), floor)
+        if g.contact < 1.0 - 1e-6 {
+            fraction = g.contact
+            blocker = .Some("@terrain")
+        }
+    }
+    for i in 0u64..cs.boxes.len() {
+        let sb = cs.boxes[i]
+        if sb.id != ignore {
+            if ray_box(start, at, sb.bounds) is .Some(v) {
+                if v < fraction - 1e-6 {
+                    fraction = v
+                    blocker = .Some(sb.id.clone())
+                }
+            }
+        }
+    }
+    if cs.survey is .Some(survey) {
+        let best_t = fraction - 1e-6
+        let hit_id: Option<str> = .None
+        for pi in 0u64..survey.placements.len() {
+            let pl = survey.placements[pi]
+            if pl.id == ignore { continue }
+            if survey.trees[pl.tree].cast(pl.world, start, at, best_t) is .Some(t) {
+                best_t = t
+                hit_id = .Some(pl.id.clone())
+            }
+        }
+        if hit_id is .Some(hid) {
+            let o = JObj.new()
+            o.put("status", jstr("blocked"))
+            o.put("blocker", jstr(hid))
+            o.put("source", jstr("triangles"))
+            o.put("distanceMeters", jf64(len))
+            o.put("firstHitMeters", jf64(skip + (len - skip) * best_t))
+            o.put("firstHit", jvec3_f64(start.lerp(at, best_t).to_array()))
+            return o.build()
+        }
+    }
+    let o = JObj.new()
+    o.put("status", jstr(if blocker is .Some(_) { "blocked" } else { "clear" }))
+    o.put("blocker", match blocker { .Some(b) => jstr(b), .None => jnull() })
+    o.put("distanceMeters", jf64(len))
+    o.put("firstHitMeters", if blocker is .Some(_) { jf64(skip + (len - skip) * fraction) } else { jnull() })
+    o.build()
+}
+
+/// Sight-line obstruction raycast with optional clip-plane `physicalSightLine` (`clearance.rs::Scene::sight`).
+pub fn ClearanceScene.sight(
+    cs: ClearanceScene,
+    d: Director,
+    c: CameraSample,
+    at: pe_math.DVec3,
+    ignore: str,
+) -> (std.json.Value, Option<std.json.Value>) {
+    let len = dvec3_distance(c.eye, at)
+    if len <= 1e-8 {
+        let o = JObj.new()
+        o.put("status", jstr("unavailable"))
+        return (o.build(), .None)
+    }
+    let floor = d.scene.terrain
+    let physical = clearance_trace_sight(cs, floor, c.eye, at, 0.0, len, ignore)
+    if !c.planes.enabled {
+        return (move physical, .None)
+    }
+    let z = c.to_view().local(at).z
+    if z < c.planes.near || z > c.planes.far {
+        let o = JObj.new()
+        o.put("status", jstr(if z < c.planes.near { "beforeNear" } else { "beyondFar" }))
+        o.put("distanceMeters", jf64(len))
+        return (o.build(), .Some(move physical))
+    }
+    let u = c.planes.near / z
+    let skip = len * u
+    let visible = if len - skip <= 1e-8 {
+        let o = JObj.new()
+        o.put("status", jstr("clear"))
+        o.put("blocker", jnull())
+        o.put("distanceMeters", jf64(len))
+        o.put("firstHitMeters", jnull())
+        o.build()
+    } else {
+        clearance_trace_sight(cs, floor, c.eye.lerp(at, u), at, skip, len, ignore)
+    }
+    jset(mut visible, "startMeters", jf64(skip))
+    (move visible, .Some(move physical))
+}
+
 /// Cast a camera-arm probe sphere from `a` to `b` against static boxes, terrain, and mesh survey.
 @deterministic
 pub fn arm_probe_cast(

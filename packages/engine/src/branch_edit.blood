@@ -1,0 +1,150 @@
+/// Branch edits share the normal authoring guarantees. A plugin can reconcile
+/// records that have a source language and derived assets, using the same
+/// record, file and script interface as an ordinary authoring operation.
+namespace engine
+
+@derive(Copy)
+pub struct MergeHook {
+    /// Return the candidate project and a JSON object describing the result.
+    pub join: fn(mut pe_plugin.AuthorCtx, Project, Project, Project, str, str, str) -> Result<(Project,str),pe_plugin.PluginError>
+}
+
+priv fn join_branch_projects(
+    svc: EngineService, mut ctx: pe_plugin.AuthorCtx, common: Project, ours: Project, theirs: Project,
+    ancestor: str, other: str, args_json: str,
+) -> Result<(Project,str),EngineFault> needs { Errands } {
+    let .Some(hook) = svc.plugins.merge_hook else { return .Ok((merge_projects(common,ours,theirs)?,"{}")) }
+    let join = hook.join
+    for _ in 0..MOST_ASKS {
+        let outcome = join(mut ctx, common, ours, theirs, ancestor, other, args_json)
+        match move outcome {
+            .Ok(pair) => return .Ok((pair.0.clone_project(),pair.1.clone()))
+            .Err(.Waiting) => {
+                let .Some(ask) = ctx.take_open() else { return .Err(EngineFault.new("plugin_error","A merge waited for nothing.")) }
+                let answer = if ask is .Record { path } {
+                    match ours.record(path) { .Some(text) => pe_plugin.Answer.Text { text }, .None => pe_plugin.Answer.Nothing }
+                } else { Errands.run(svc.store.root_label,ask) }
+                ctx.answer(move ask,move answer)
+            }
+            .Err(why) => return .Err(plugin_error_to_fault(why))
+        }
+    }
+    .Err(EngineFault.new("plugin_error","A merge asked for more than $MOST_ASKS things."))
+}
+
+/// A revert merges an inverse patch, using the reverted revision itself as
+/// the common version. Its parent is not an additional parent of the result.
+fn EngineService.branch_edit(
+    mut svc: EngineService, sess: Session, op: str, args: std.json.Value, args_json: str, head: str,
+) -> Result<str,EngineFault> needs { Errands } {
+    let dry = j_opt_bool(args,"dryRun",false)
+    let stage = j_opt_bool(args,"stage",false)
+    sess.require_grant(.Stage)?
+    if !dry && !stage { sess.require_grant(.Commit)? }
+    let key = if dry {""} else {extract_request_key(args)?}
+    let hash = request_hash(args_json)
+    if !dry && svc.store.check_receipt(svc.actor,op,key,hash)? is .Some(saved) { return .Ok(move saved) }
+    let base = j_req_str(args,"base")?
+    if base != head { return .Err(branch_advanced(base,head)) }
+    let committing = op == "tx.commit"
+    let reverse = op == "revision.revert"
+    let other = ""
+    let ancestor = ""
+    let merged: Option<str> = .None
+    let request = args_json.clone()
+    let pending: Option<StageRecord> = .None
+    if committing {
+        if stage { return .Err(EngineFault.new("invalid_request","cannot restage a commit")) }
+        ancestor = j_req_str(args,"stageId")?
+        let .Some(rec) = svc.store.stages.get_view(ancestor) else {
+            return .Err(EngineFault.new("unknown_stage","unknown or stale stage for this session"))
+        }
+        if rec.session != sess.id || rec.base != base {
+            return .Err(EngineFault.new("unknown_stage","unknown or stale stage for this session"))
+        }
+        merged = rec.merged.clone()
+        pending = .Some(rec.clone_stage())
+    } else if reverse {
+        ancestor = j_req_str(args,"revision")?
+        if svc.store.find_common_ancestor(base,ancestor)? != ancestor {
+            return .Err(EngineFault.new("invalid_request","revision '$ancestor' is not in this branch"))
+        }
+        let .Some(target) = svc.store.revisions.get_view(ancestor) else {
+            return .Err(EngineFault.new("unknown_revision","unknown revision '$ancestor'"))
+        }
+        let .Some(parent) = target.parent else { return .Err(EngineFault.new("invalid_request","root revision cannot be reverted")) }
+        other = parent.clone()
+        request = "{\"undo\":${std.json.encode(other)},\"dryRun\":${std.json.encode(dry)}}"
+    } else {
+        other = match j_opt_str(args,"revision") {
+            .Some(id) => id.clone()
+            .None => svc.store.branch_head(j_req_str(args,"from")?)?
+        }
+        if other == base { return .Err(EngineFault.new("invalid_request","branch already at the requested revision")) }
+        ancestor = svc.store.find_common_ancestor(base,other)?
+        if ancestor == other { return .Err(EngineFault.new("invalid_request","source is already an ancestor")) }
+        merged = .Some(other.clone())
+    }
+    let ours = svc.store.read_revision(base)?
+    let ctx = pe_plugin.AuthorCtx.new(sess.grants,base.clone())
+    ctx.actor = svc.actor.clone()
+    let (next,notes) = if pending is .Some(rec) {
+        (Project.from_json(svc.store.pieces.get(rec.tree)?)?,"{}")
+    } else {
+        let common = svc.store.read_revision(ancestor)?
+        let theirs = svc.store.read_revision(other)?
+        join_branch_projects(svc,mut ctx,common,ours,theirs,ancestor,other,request)?
+    }
+    if next.validate() is .Err(_) { next.validate_since(ours)? }
+    let rows = diff_projects(ours,next)?
+    let field = if committing {"stageId"} else if reverse {"reverted"} else {"common"}
+    let more = parse_json_obj(notes)?
+    let out = JsonOut.with_capacity(2048)
+    out.push_raw("{\"base\":"); out.push_str(base)
+    out.push_raw(",\"changes\":"); out.push_u64(rows.len())
+    out.push_raw(",\"diff\":[")
+    for i in 0..std.num.min(16u64,rows.len()) {
+        if i > 0 { out.push_byte(44u8) }
+        out.push_raw(rows[i].to_json())
+    }
+    out.push_raw("],\"truncated\":"); out.push_raw(if rows.len()>16 {"true"} else {"false"})
+    out.push_raw(",\"entities\":"); out.push_u64(next.scene.entities.len())
+    out.push_raw(",\"invalidated\":"); out.push_str_list(invalidated_subsystems(ours,next,rows).view_of())
+    out.push_raw(",\"tree\":"); out.push_str(next.fingerprint())
+    // The original direct service exposed this name at the top level as well.
+    out.push_raw(",\"$field\":"); out.push_str(ancestor)
+    out.push_raw(",\"details\":{\"$field\":"); out.push_str(ancestor)
+    if more is .Object {keys,values} {
+        for i in 0..keys.len() {
+            if keys[i] == field { continue }
+            out.push_byte(44u8); out.push_str(keys[i]); out.push_byte(58u8); out.push_raw(values[i].encode())
+        }
+    }
+    out.push_byte(125u8)
+    if dry {
+        out.push_raw(",\"dryRun\":true")
+    } else {
+        for file in ctx.kept { Errands.keep(svc.store.root_label,file)? }
+        if stage {
+            let rec = svc.store.stage_tree(sess,base,next,merged)?
+            out.push_raw(",\"stageId\":"); out.push_str(rec.id)
+        } else if rows.is_empty() && merged is .None {
+            out.push_raw(",\"revision\":"); out.push_str(base); out.push_raw(",\"unchanged\":true")
+        } else {
+            let message = j_opt_str(args,"message") ?? op.clone()
+            let rev = svc.store.commit_tree(sess,base,merged,next,message)?
+            out.push_raw(",\"branch\":"); out.push_str(sess.branch)
+            out.push_raw(",\"revision\":"); out.push_str(rev.id)
+            out.push_raw(",\"sequence\":"); out.push_u64(rev.sequence)
+            out.push_raw(",\"merged\":"); out.push_raw(std.json.encode(rev.merged))
+        }
+        if committing {
+            let _ = svc.store.stages.remove(ancestor)
+            svc.store.touch(.Stage,ancestor)
+        }
+    }
+    out.push_byte(125u8)
+    let ack = out.into_str()
+    if !dry { return svc.store.commit_receipt(svc.actor,op,key,hash,ack) }
+    .Ok(move ack)
+}

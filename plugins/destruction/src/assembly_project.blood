@@ -1,0 +1,64 @@
+/// Inline settings supply the base record. A component on an entity of the
+/// same name replaces only its own section. Resolve node widths after all
+/// collections have been loaded, independent of scene entity order.
+namespace pe_destruction
+
+priv fn read_section(
+    mut rt: CollectionRuntime, name: str, text: str, default_floor: f32,
+) fails { DestructionError } {
+    let value = parse_json_str(text)?
+    match name {
+        "Collection" => rt.collection = CollectionComponent.read_record(value)?
+        "Links" => rt.links = LinksComponent.read_record(value)?
+        "Dispatch" => rt.dispatch = DispatchComponent.read_record(value)?
+        "Scheduled" => rt.scheduled = ScheduledComponent.read_record(value)?
+        "History" => rt.history = HistoryComponent.read_record(value)?
+        "ContactTail" => rt.contact_tail = ContactTailComponent.read_record(value)?
+        "FragmentPolicy" => rt.fragment_policy = .Some(FragmentPolicyComponent.read_record(value)?)
+        "Debris" => {
+            let debris = DebrisComponent.read_record(value)?
+            if debris.floor == 0.0f32 { debris.floor = default_floor }
+            rt.debris = .Some(move debris)
+        }
+        _ => fail destr_err("unknown assembly section ${name}")
+    }
+}
+
+fn validate_section(name: str, text: str) fails { DestructionError } {
+    if name == "Node" {
+        let _ = NodeComponent.read_record(parse_json_str(text)?)?
+    } else {
+        let rt = CollectionRuntime.new("")
+        read_section(mut rt, name, text, 0.0f32)?
+    }
+}
+
+fn DestructionState.read_assembly_entities(mut state: DestructionState, project: world.Project) fails { DestructionError } {
+    for entity in project.scene.entities {
+        if entity.plugin_data.is_empty() { continue }
+        if entity.plugin_data.get_view(COMP_NODE) is .Some(text) {
+            let node = NodeComponent.read_record(parse_json_str(text)?)?
+            let _ = state.nodes.insert(entity.id.clone(), move node)
+        }
+        let sections = Vec.new<str>()
+        for name in COMPONENT_NAMES {
+            if name != "Breakable" && name != "Node" && entity.plugin_data.contains("destruction.${name}") {
+                sections.push(name.clone())
+            }
+        }
+        if sections.is_empty() { continue }
+        let rt = state.collections.remove(entity.id) ?? CollectionRuntime.new(entity.id)
+        for name in sections {
+            let .Some(text) = entity.plugin_data.get_view("destruction.${name}") else { continue }
+            read_section(mut rt, name, text, state.config.default_floor) catch {
+                DestructionError { message } => fail destr_err("entity ${entity.id} destruction.${name}: ${message}")
+            }
+        }
+        rt.normalize()
+        let _ = state.collections.insert(entity.id.clone(), move rt)
+    }
+    for id in state.nodes.keys_cloned() {
+        if state.nodes.remove(id) is .Some(node) { state.add_node(id, move node) }
+    }
+    state.rebuild_derived()
+}

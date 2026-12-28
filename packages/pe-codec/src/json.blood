@@ -16,6 +16,30 @@ pub fn fmt_f64_shortest(x: f64) -> str {
     s
 }
 
+/// The native project format uses fixed decimal notation through 1e-5
+/// inclusive and a signed exponent for magnitudes >= 1e16. Retain the
+/// shortest significand and the sign of zero for byte-addressed products.
+pub fn fmt_f64_json(x: f64) -> str {
+    if x == 0.0f64 && std.f64.to_bits(x) >> 63u64 == 1u64 { return "-0.0" }
+    let value = fmt_f64_shortest(x)
+    if value.ends_with("e-5") {
+        let first = if x < 0.0f64 { 1u64 } else { 0u64 }
+        let prefix = if x < 0.0f64 { "-0.0000" } else { "0.0000" }
+        let digits = value[first..value.len() - 3u64].clone().replace(".", "")
+        return "${prefix}${digits}"
+    }
+    if x.abs() >= 1.0e16f64 && !value.contains("e+") { return value.replace("e", "e+") }
+    value
+}
+
+test "byte-stable project JSON uses signed exponents and the f64 decimal threshold" {
+    assert fmt_f64_json(5.951590408020957e-5f64) == "0.00005951590408020957"
+    assert fmt_f64_json(-0.00001f64) == "-0.00001"
+    assert fmt_f64_json(-0.000001f64) == "-1e-6"
+    assert fmt_f64_json(1e16f64) == "1e+16"
+    assert fmt_f64_json(-0.0f64) == "-0.0"
+}
+
 /// Verifies shortest-exact round-trip parity for `f32`: parsing the formatted text back into
 /// `f32` reproduces the exact IEEE-754 bit pattern (handling `-0.0` sign bit as well).
 pub fn verify_f32_roundtrip(x: f32) -> bool {

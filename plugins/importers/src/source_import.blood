@@ -1,0 +1,81 @@
+/// Preparation requested on an exchange file sees the authored geometry
+/// before reduction. Preserve the original vertex addressing for weight
+/// copies and morphs until the common preparation pass finishes.
+namespace pe_importers
+
+fn import_preparation(settings: std.json.Value) -> bool {
+    if mo_json_bool(settings, "measure", false) { return true }
+    for key in ["rig", "animations", "retarget", "topology", "uv", "locomotion"] {
+        if settings.get_view(key) is .Some(_) { return true }
+    }
+    false
+}
+
+fn SourceGeometry.add_original(
+    mut source: SourceGeometry, mut model: art.Model, mut stream: art.VisualStream,
+    move raw: RawPrimitive, move material: art.Finish, move name: Option<str>,
+    node: Option<u64>, skin: Option<u64>, tress: Option<art.Tress>, move groom: Option<GrownStrandsResult>,
+) fails { ImportError } {
+    let (lo, hi) = mo_piece_bounds(raw.vertices.view_of(), raw.indices.view_of())
+    let first = stream.indices.len().to_u32()
+    let base = stream.vertices.len().to_u32()
+    for vertex in raw.vertices { stream.vertices.push(vertex) }
+    for id in raw.indices {
+        if id.to_u64() >= raw.vertices.len() { fail .InvalidData { reason: "vertex index out of bounds" } }
+        stream.indices.push(id + base)
+    }
+    let morph: Option<art.MorphSpan> = if raw.targets.is_empty() { .None } else {
+        .Some(mo_build_morph_span_and_deltas(base, raw.vertices.len(), raw.targets.view_of(), .None, mut stream.deltas))
+    }
+    model.pieces.push(art.Piece {
+        first, count: raw.indices.len().to_u32(), min: lo, max: hi,
+        node, skin, morph: move morph, material: move material, material_name: move name, tress,
+    })
+    source.rows.push(move raw)
+    source.grown.push(move groom)
+}
+
+fn SourceGeometry.refresh(mut source: SourceGeometry, mf: art.ModelFile) fails { pe_plugin.PluginError } {
+    // Rigging bakes the fitted basis and paints weights on the flat stream.
+    // Copy those vertices back without flattening the source blend shapes.
+    let first = 0u64
+    for i in 0u64..source.rows.len() {
+        let n = source.rows[i].vertices.len()
+        if first + n > mf.stream.vertices.len() {
+            fail pe_plugin.refused("invalid_request", "rigging changed the vertex count", "{}")
+        }
+        for j in 0u64..n { source.rows[i].vertices[j] = mf.stream.vertices[first + j] }
+        first += n
+    }
+    source.recount()?
+    source.original_triangles = source.triangles
+    source.original_vertices = source.vertices
+}
+
+fn finish_prepared_import(
+    move source: SourceGeometry, move mf: art.ModelFile, settings: std.json.Value,
+    scene: ImportedScene, relief: [(str, std.json.Value)], groom: Option<GroomSummary>,
+) -> CookedModelOutput fails { ImportError } {
+    let inherited = std.json.Value.Null
+    let (bytes, digest, summary, motion) = prepare_source_model(mut mf, settings, mut inherited, .None,
+        move source, scene.source_file, scene.warnings.view_of()) catch {
+        pe_plugin.PluginError.Refused { message, .. } => fail .InvalidData { reason: message.clone() }
+        _ => fail .InvalidData { reason: "invalid preparation request" }
+    }
+    let materials: Vec<std.json.Value> = []
+    for m in scene.materials { materials.push(j_str(m.name)) }
+    let report = material_summary(move summary, mf.model, j_list(move materials))
+    if motion is .Some(timing) { report = imp_json_obj_set(report, "motion", timing) }
+    report = mo_attach_report_extras(move report, relief, groom)
+    let (mesh_id, _) = compute_model_mesh_ids(mf)
+    mf.model.source = scene.source_file.clone()
+    mf.model.mesh_id = move mesh_id
+    mf.model.vertex_count = mf.stream.vertices.len().to_u32()
+    mf.model.detail_vertex_count = mf.detail.vertices.len().to_u32()
+    CookedModelOutput {
+        vmd1_bytes: move bytes
+        digest
+        report_json: std.json.encode(ordered_model_report(report))
+        model_file: move mf
+    }
+}

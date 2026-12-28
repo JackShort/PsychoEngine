@@ -1062,6 +1062,18 @@ pub fn SearchLabels.mark_closed(mut ls: SearchLabels, cell: u32) -> Option<u32> 
     .Some(ls.items[idx].cost)
 }
 
+/// Return only the current rank of each live frontier cell. The heap
+/// retains stale ranks until they reach the top after a better path.
+pub fn NavSearch.frontier(s: NavSearch) -> Vec<OpenRank> {
+    let out = Vec.with_capacity<OpenRank>(s.open.len())
+    for i in 0u64..s.open.len() {
+        let rank = s.open[i]
+        if s.labels.get(rank.cell) is .Some(lbl) && !lbl.closed
+            && make_rank(lbl.cost, rank.h, rank.cell).f == rank.f { out.push(rank) }
+    }
+    out
+}
+
 /// Deterministic binary min-heap of `OpenRank` (exact `BTreeSet<Rank>` pop_first semantics).
 @deterministic
 priv fn open_push(mut h: Vec<OpenRank>, r: OpenRank) {
@@ -1845,8 +1857,26 @@ priv fn find_u32_idx(xs: [u32], needle: u32) -> u64 {
     0u64
 }
 
+/// Geometry is optional and bounded, so table queries do not build a duplicate mesh.
+pub struct OverlayLines {
+    pub segments: Vec<(OverlayMark, [f32; 3], [f32; 3])>
+    pub omitted: u64
+    limit: u64
+    ceiling: Option<f32>
+}
+
+@deterministic
+priv fn OverlayLines.add(mut lines: OverlayLines, mark: OverlayMark, a: [f32; 3], b: [f32; 3]) {
+    if lines.limit == 0u64 { return }
+    if lines.ceiling is .Some(cy) && (a[1u64] > cy || b[1u64] > cy) { return }
+    if lines.segments.len() < lines.limit {
+        lines.segments.push((mark, a, b))
+    } else { lines.omitted += 1u64 }
+}
+
 /// Overlay snapshot report used by visual debug & `WalkabilityGrid` extraction (`overlay.rs`).
 pub struct OverlayReport {
+    pub lines: OverlayLines
     pub width: u32
     pub height: u32
     pub bounds: [f32; 4]
@@ -1886,11 +1916,19 @@ pub fn NavMesh.overlay<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
     let v = shared.seen_by(here, q.actor)
     let layer = m.layer_view(q.profile)?
     let grid = layer.grid
+    let lines = OverlayLines { segments: [], omitted: 0u64, limit: q.max_lines, ceiling: q.ceiling }
     let closed: u64 = 0u64
     for i in 0u64..m.config.links.len() {
-        if v.check_link(m, layer, i.to_u16())? is .Some(_) {
+        let link = m.config.links[i]
+        let mark: OverlayMark = if v.check_link(m, layer, i.to_u16())? is .Some(_) {
             closed += 1u64
-        }
+            .Closed
+        } else { .Link }
+        if link.ride is .Some(r) {
+            lines.add(mark, link.from, r.board)
+            lines.add(mark, r.board, r.exit)
+            lines.add(mark, r.exit, link.to)
+        } else { lines.add(mark, link.from, link.to) }
     }
     let free: u64 = 0u64
     let blocked: u64 = 0u64
@@ -1912,6 +1950,7 @@ pub fn NavMesh.overlay<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
                 }
                 if v.blocked(layer, at, at, .None) is .Some(_) {
                     blocked += 1u64
+                    lines.add(.Blocked, at, at)
                     if state == 45u8 { state = 48u8 } // '0'
                 } else {
                     free += 1u64
@@ -1931,22 +1970,33 @@ pub fn NavMesh.overlay<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
     let polygons = if layer.unmerged() { merged.polygons.view_of() } else { layer.polygons.view_of() }
     let portals = if layer.unmerged() { merged.portals.view_of() } else { layer.portals.view_of() }
     for p in polygons {
-        let drawn = for i in 0u64..4u64 {
+        let drawn = false
+        for i in 0u64..4u64 {
             let a = p.corners[i]
             let b = p.corners[(i + 1u64) % 4u64]
             let va = match q.ceiling { .Some(cy) => a[1u64] <= cy, .None => true }
             let vb = match q.ceiling { .Some(cy) => b[1u64] <= cy, .None => true }
-            if va && vb { break true }
-        } else { false }
+            if va && vb {
+                lines.add(.Edge, a, b)
+                drawn = true
+            }
+        }
         if drawn { polys_vis += 1u64 }
     }
     let portals_vis: u64 = 0u64
     for pt in portals {
         let va = match q.ceiling { .Some(cy) => pt.points[0u64][1u64] <= cy, .None => true }
         let vb = match q.ceiling { .Some(cy) => pt.points[1u64][1u64] <= cy, .None => true }
-        if va && vb { portals_vis += 1u64 }
+        if va && vb {
+            lines.add(.Portal, pt.points[0u64], pt.points[1u64])
+            portals_vis += 1u64
+        }
+    }
+    if lines.limit > 0u64 && (q.every_point || free <= OVERLAY_MOST_DOTS) {
+        for at in clear_points { lines.add(.Clear, at, at) }
     }
     OverlayReport {
+        lines: move lines
         width: grid.width.to_u32()
         height: grid.height.to_u32()
         bounds: grid.bounds

@@ -1,0 +1,1162 @@
+/// Crowds as a plugin of a game's world (`impl WorldPlugin for Sim<O>` on
+/// `packages/world/src/plugin_contract.blood`, 1:1 port of `origin/main:plugins/crowds/src/sim.rs`).
+///
+/// - Zero-copy hot-path physics & poses access via cached `world.BodyRef` / `world.ActorId` handles
+///   rebuilt in `refresh` (ZERO full-world body copies per tick!)
+/// - Direct coupling to real `world.Terrain` (`CrowdGround`), sibling `world.PluginServices`
+///   (`walkable`, `floor`, `water`), batched `physics.apply_rows_each` dynamic impulses, and
+///   batched `physics.walk_rows_each` kinematic `MoveAndSlide` character controllers!
+/// - Real contact report collection directly from `physics.body_at(bref).pose.movement`
+/// - Full 40 script methods (26 commands + 14 queries), including live `surface` import from
+///   baked `pe_walk.NavMesh` (`game.play.navigation`), `join`/`replace`, `interactionPoint`,
+///   `reserve`/`release`, formations, gates, flow fields, streams, audience, and two-way junctions
+/// - Canonical `PECR` v1 binary `pe_plugin.PluginState` snapshot/restore + `@world_coord` `shift_frame`.
+/// Pure Venom (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
+namespace pe_crowds
+
+/// Cached zero-copy world handles (rebuilt in `refresh`, never serialized into `PECR` bytes).
+pub struct WorldCrowdsCache {
+    pub member_bodies: Vec<Option<world.BodyRef>>
+    pub member_poses: Vec<Option<world.ActorId>>
+    pub obstacle_bodies: Vec<Option<world.BodyRef>>
+    pub point_owners: Vec<Option<world.BodyRef>>
+}
+
+pub fn WorldCrowdsCache.empty() -> WorldCrowdsCache {
+    WorldCrowdsCache {
+        member_bodies: Vec.new<Option<world.BodyRef>>()
+        member_poses: Vec.new<Option<world.ActorId>>()
+        obstacle_bodies: Vec.new<Option<world.BodyRef>>()
+        point_owners: Vec.new<Option<world.BodyRef>>()
+    }
+}
+
+pub fn WorldCrowdsCache.clone_cache(c: WorldCrowdsCache) -> WorldCrowdsCache {
+    WorldCrowdsCache {
+        member_bodies: c.member_bodies.clone()
+        member_poses: c.member_poses.clone()
+        obstacle_bodies: c.obstacle_bodies.clone()
+        point_owners: c.point_owners.clone()
+    }
+}
+
+/// Immutable baked walk-surface profiles held out of per-tick copies via `without_tables`/`take_tables`.
+pub struct CrowdsWorldTables {
+    pub surfaces: Vec<WalkSurfaceProfileView>
+    pub nav_json: Option<str>
+    pub water_y: f32
+}
+
+pub fn CrowdsWorldTables.empty() -> CrowdsWorldTables {
+    CrowdsWorldTables { surfaces: Vec.new<WalkSurfaceProfileView>(), nav_json: .None, water_y: -1000.0f32 }
+}
+
+pub fn CrowdsWorldTables.clone_tables(t: CrowdsWorldTables) -> CrowdsWorldTables {
+    let ss = Vec.with_capacity<WalkSurfaceProfileView>(t.surfaces.len())
+    for i in 0u64..t.surfaces.len() {
+        let p = t.surfaces[i]
+        let cells = Vec.with_capacity<WalkSurfaceCellView>(p.cells.len())
+        for ci in 0u64..p.cells.len() {
+            let c = p.cells[ci]
+            let edges = Vec.with_capacity<WalkSurfaceEdgeView>(c.edges.len())
+            for ei in 0u64..c.edges.len() {
+                let e = c.edges[ei]
+                edges.push(WalkSurfaceEdgeView {
+                    to: e.to, cost_mm: e.cost_mm, diagonal: e.diagonal, link: e.link,
+                })
+            }
+            cells.push(WalkSurfaceCellView {
+                foot: c.foot
+                support: match c.support { .Some(s) => .Some(s.clone()), .None => .None }
+                removed: c.removed, blocked: c.blocked, edges: move edges,
+            })
+        }
+        let links = Vec.with_capacity<WalkSurfaceLinkView>(p.links.len())
+        for li in 0u64..p.links.len() {
+            let lk = p.links[li]
+            links.push(WalkSurfaceLinkView {
+                id: lk.id.clone(), width: lk.width, kind: lk.kind.clone(), open: lk.open,
+                blocker_body: match lk.blocker_body { .Some(s) => .Some(s.clone()), .None => .None },
+            })
+        }
+        ss.push(WalkSurfaceProfileView {
+            name: p.name.clone(), radius: p.radius, padding: p.padding, height: p.height,
+            terrain: p.terrain, has_wade_depth: p.has_wade_depth, is_walk_medium: p.is_walk_medium,
+            mesh_revision_hex: p.mesh_revision_hex.clone(), nav_revision_hex: p.nav_revision_hex.clone(),
+            cells: move cells, links: move links,
+        })
+    }
+    CrowdsWorldTables {
+        surfaces: move ss
+        nav_json: match t.nav_json { .Some(s) => .Some(s.clone()), .None => .None }
+        water_y: t.water_y
+    }
+}
+
+pub struct SimState {
+    pub crowds: CrowdsState
+    pub cache: WorldCrowdsCache
+    pub tables: CrowdsWorldTables
+}
+
+@derive(Copy)
+pub struct Sim<O> {}
+
+// ============================================================================
+// World Project -> Crowds Adapters (Used Only at `start` / `validate_project`)
+// ============================================================================
+
+priv fn world_shape_to_crowd(s: world.Shape) -> CrowdShape {
+    match s {
+        .Sphere { radius } => .Sphere { radius }
+        .Box { half_extents } => .Box { half_extents }
+        .Capsule { radius, half_height } => .Capsule { radius, half_height }
+        _ => .Other
+    }
+}
+
+priv fn world_body_to_crowd(b: world.Body) -> CrowdBodyDesc {
+    CrowdBodyDesc {
+        kind: match b.kind {
+            .Static => .Static
+            .Kinematic => .Kinematic
+            .Dynamic => .Dynamic
+        }
+        shape: world_shape_to_crowd(b.shape)
+        mass: b.mass
+        enabled: b.enabled
+        sensor: b.sensor
+        terrain: b.terrain
+    }
+}
+
+/// Converts a `world.Project` + real `world.Terrain` into a `CrowdProjectView` (ground heights baked via `position_on_ground`).
+pub fn world_project_to_crowd_view(project: world.Project, terrain: world.Terrain) -> CrowdProjectView {
+    let config_present = project.game.plugin_configs.contains(PLUGIN_ID)
+    let config_json = project.game.plugin_configs.get_cloned(PLUGIN_ID)
+    let config_disabled = match config_json {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed == "false" { true } else {
+                match try parse_json_str(trimmed) {
+                    .Ok(.Bool { value }) => !value
+                    .Ok(.Object { .. }) => match jget(parse_json_str(trimmed) catch { _ => jnull() }, "active") {
+                        .Some(.Bool { value }) => !value
+                        _ => false
+                    }
+                    _ => false
+                }
+            }
+        }
+        .None => false
+    }
+    let entities = Vec.with_capacity<CrowdEntityView>(project.scene.entities.len())
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        // Compute exact world ground-placed translation using real `world.Terrain`!
+        let pos = project.position_on_ground(e, terrain)
+        let member_raw: Option<str> = match e.plugin_data.get_cloned(MEMBER_COMPONENT_NAME) {
+            .Some(s) => .Some(s)
+            .None => e.custom_json.get_cloned(MEMBER_COMPONENT_NAME)
+        }
+        let obstacle_raw: Option<str> = match e.plugin_data.get_cloned(OBSTACLE_COMPONENT_NAME) {
+            .Some(s) => .Some(s)
+            .None => e.custom_json.get_cloned(OBSTACLE_COMPONENT_NAME)
+        }
+        entities.push(CrowdEntityView {
+            id: e.id.clone()
+            translation: pos
+            rotation: e.transform.rotation
+            body: match e.body { .Some(b) => .Some(world_body_to_crowd(b)), .None => .None }
+            member_raw: move member_raw
+            obstacle_raw: move obstacle_raw
+        })
+    }
+    CrowdProjectView {
+        config_present
+        config_disabled
+        config_json: move config_json
+        // Elevation is already applied via `project.position_on_ground(e, terrain)` so view ground offset is 0.
+        terrain: CrowdTerrainView {
+            landform: if terrain.form is .Void { .Void } else { .Flat }
+            elevation: 0.0f32
+            water_y: project.game.environment.water_y
+        }
+        entities: move entities
+    }
+}
+
+/// Converts a baked `pe_walk.NavMesh` into `Vec<WalkSurfaceProfileView>` for `crowds.surface`.
+pub fn walk_surfaces_from_nav_mesh(mesh: pe_walk.NavMesh) -> Vec<WalkSurfaceProfileView> {
+    let out = Vec.with_capacity<WalkSurfaceProfileView>(mesh.layers.len())
+    for li in 0u64..mesh.layers.len() {
+        let .Some(name_v) = mesh.layers.key_at(li) else { continue }
+        let .Some(layer) = mesh.layers.val_at_view(li) else { continue }
+        let name = name_v.to_owned()
+        let cells = Vec.with_capacity<WalkSurfaceCellView>(layer.spans.len())
+        for ci in 0u64..layer.spans.len() {
+            let sp = layer.spans[ci]
+            let edges = Vec.with_capacity<WalkSurfaceEdgeView>(sp.edges.len())
+            for ei in 0u64..sp.edges.len() {
+                let e = sp.edges[ei]
+                edges.push(WalkSurfaceEdgeView {
+                    to: e.to
+                    cost_mm: e.cost
+                    diagonal: e.sides is .Some(_)
+                    link: match e.link { .Some(l) => .Some(l.to_u32()), .None => .None }
+                })
+            }
+            cells.push(WalkSurfaceCellView {
+                foot: sp.at
+                support: if sp.support.is_empty() { .None } else { .Some(sp.support.clone()) }
+                removed: sp.dead()
+                blocked: false
+                edges: move edges
+            })
+        }
+        let links = Vec.with_capacity<WalkSurfaceLinkView>(mesh.config.links.len())
+        for ki in 0u64..mesh.config.links.len() {
+            let lk = mesh.config.links[ki]
+            let kname: str = match lk.kind {
+                .Passage => "passage"
+                .Door => "door"
+                .Platform => "platform"
+                .Jump => "jump"
+                .Drop => "drop"
+                .Climb => "climb"
+                .Ladder => "ladder"
+            }
+            links.push(WalkSurfaceLinkView {
+                id: lk.id.clone()
+                width: lk.width
+                kind: kname
+                open: true
+                blocker_body: match lk.body { .Some(b) => .Some(b.clone()), .None => .None }
+            })
+        }
+        out.push(WalkSurfaceProfileView {
+            name
+            radius: layer.profile.radius
+            padding: layer.profile.padding
+            height: layer.profile.height
+            terrain: layer.profile.terrain
+            has_wade_depth: layer.profile.wade_depth is .Some(_)
+            is_walk_medium: layer.profile.medium.is_walk()
+            mesh_revision_hex: mesh.revision.clone()
+            nav_revision_hex: mesh.revision.clone()
+            cells: move cells
+            links: move links
+        })
+    }
+    out
+}
+
+priv fn bake_crowd_surfaces(nav_json: Option<str>, terrain: world.Terrain, water_y: f32, physics: world.Physics) -> Vec<WalkSurfaceProfileView> {
+    let .Some(text) = nav_json else { return Vec.new<WalkSurfaceProfileView>() }
+    let val = std.json.Value.parse(text) catch { _ => return Vec.new<WalkSurfaceProfileView>() }
+    let wcfg = pe_walk.WalkConfig.from_json_value(val) catch { _ => return Vec.new<WalkSurfaceProfileView>() }
+    let mesh = pe_walk.NavMesh.bake(wcfg, terrain, water_y, physics) catch { _ => return Vec.new<WalkSurfaceProfileView>() }
+    walk_surfaces_from_nav_mesh(mesh)
+}
+
+// ============================================================================
+// Zero-Copy Hot-Path `pre_physics` & `post_physics` Directly on `world.Physics` / `world.Poses`
+// ============================================================================
+
+priv fn wall_shape_of_world(shape: world.Shape) -> (u8, [f32; 3]) {
+    match shape {
+        .Sphere { radius } => (1u8, [radius, 0.0f32, 0.0f32])
+        .Box { half_extents } => (2u8, half_extents)
+        .Capsule { radius, half_height } => (3u8, [radius, half_height, 0.0f32])
+        .Cylinder { .. } | .Cone { .. } => {
+            match shape.revolved_bounds() {
+                .Some((lo, hi)) => (2u8, [
+                    pe_math.f32_max((hi[0u64] - lo[0u64]) * 0.5f32, 0.05f32),
+                    pe_math.f32_max((hi[1u64] - lo[1u64]) * 0.5f32, 0.05f32),
+                    pe_math.f32_max((hi[2u64] - lo[2u64]) * 0.5f32, 0.05f32),
+                ])
+                .None => (0u8, ZERO)
+            }
+        }
+        .Mesh { vertices, .. } | .Convex { vertices, .. } => {
+            if vertices.is_empty() { return (0u8, ZERO) }
+            let lo = vertices[0u64]
+            let hi = vertices[0u64]
+            for i in 1u64..vertices.len() {
+                for a in 0u64..3u64 {
+                    if vertices[i][a] < lo[a] { lo[a] = vertices[i][a] }
+                    if vertices[i][a] > hi[a] { hi[a] = vertices[i][a] }
+                }
+            }
+            (2u8, [
+                pe_math.f32_max((hi[0u64] - lo[0u64]) * 0.5f32, 0.05f32),
+                pe_math.f32_max((hi[1u64] - lo[1u64]) * 0.5f32, 0.05f32),
+                pe_math.f32_max((hi[2u64] - lo[2u64]) * 0.5f32, 0.05f32),
+            ])
+        }
+        .Compound { parts } => {
+            let max_h: [f32; 3] = [0.05f32, 0.05f32, 0.05f32]
+            for i in 0u64..parts.len() {
+                let (sk, d) = wall_shape_of_world(parts[i])
+                if sk == 1u8 {
+                    for a in 0u64..3u64 { if d[0u64] > max_h[a] { max_h[a] = d[0u64] } }
+                } else if sk == 2u8 {
+                    for a in 0u64..3u64 { if d[a] > max_h[a] { max_h[a] = d[a] } }
+                } else if sk == 3u8 {
+                    if d[0u64] > max_h[0u64] { max_h[0u64] = d[0u64] }
+                    if d[0u64] + d[1u64] > max_h[1u64] { max_h[1u64] = d[0u64] + d[1u64] }
+                    if d[0u64] > max_h[2u64] { max_h[2u64] = d[0u64] }
+                }
+            }
+            (2u8, max_h)
+        }
+    }
+}
+
+/// Zero-copy `pre_physics`: reads active members, obstacles, and interaction point owners directly
+/// from `world.Physics` via cached `BodyRef` handles, steers on real `world.Terrain` + sibling
+/// `NavProvider` + `WaterField`, and submits impulses & kinematic `WalkRow`s in batches!
+pub fn world_steer_step<O: world.PluginServices>(
+    mut state: CrowdsState,
+    cache: WorldCrowdsCache,
+    at: world.PluginTick,
+    terrain: world.Terrain,
+    others: O,
+    mut physics: world.Physics,
+) {
+    state.tick = at.tick
+    let seconds = at.tick.to_f32() * at.dt
+
+    state.grid.scale = 1.0f32
+    for gi in 0u64..state.groups.len() {
+        state.groups[gi].checks = 0u32
+        state.groups[gi].updates = 0u32
+        state.groups[gi].overlap = 0.0f32
+        state.groups[gi].soft = 0.0f32
+        if state.groups[gi].count != 0u32 {
+            state.grid.scale = pe_math.f32_max(
+                pe_math.f32_max(state.grid.scale, state.groups[gi].radii[1u64]),
+                2.0f32 * state.groups[gi].largest,
+            )
+        }
+    }
+
+    let obs_only: bool = true
+    for idx in 0u64..state.ids.len() {
+        if state.members[state.ids[idx].to_u64()].owner != 2u32 { obs_only = false; break }
+    }
+    state.grid.observers_only = obs_only
+
+    let retired_any: bool = false
+    if !state.grid.observers_only {
+        let ri = state.ids.len()
+        while ri > 0u64 {
+            ri -= 1u64
+            let i = state.ids[ri].to_u64()
+            if state.members[i].enabled == 0u32 { continue }
+            if state.members[i].owner == 2u32 {
+                let m = state.members[i]
+                state.grid.agents[i] = AgentSnap {
+                    pos: m.pos, vel: m.velocity, radius: m.radius, half: m.half
+                    priority: m.priority, cell: [0i32, 0i32, 0i32], fixed: 1u32
+                }
+                continue
+            }
+            let bref_opt = if i < cache.member_bodies.len() { cache.member_bodies[i] } else { physics.body_ref(state.members[i].entity_id) }
+            let .Some(bref) = bref_opt else { continue }
+            let .Some(entry) = physics.body_at(bref) else { continue }
+            if !entry.pose.enabled {
+                state.members[i].enabled = 0u32
+                state.members[i].request = ZERO
+                state.members[i].accepted = ZERO
+                state.members[i].personal = 0u32
+                service_release(mut state, i, 9u32)
+                state.set_member_status(i, STATUS_RETIRED)
+                retired_any = true
+                continue
+            }
+            let gi = state.members[i].group.to_u64()
+            let g = state.groups[gi]
+            state.members[i].pos = entry.pose.translation
+            state.members[i].old = entry.pose.translation
+            let fixed: u32 = if state.members[i].group == 0u32
+                || g.paused != 0u32
+                || (g.active == 0u32 && state.members[i].personal == 0u32 && state.members[i].booking.point == 0u32)
+                || state.members[i].booking.occupied != 0u32
+            { 1u32 } else { 0u32 }
+            state.grid.agents[i] = AgentSnap {
+                pos: state.members[i].pos
+                vel: if entry.body.kind is .Dynamic { entry.pose.velocity } else { state.members[i].velocity }
+                radius: state.members[i].radius
+                half: state.members[i].half
+                priority: state.members[i].priority
+                cell: [0i32, 0i32, 0i32]
+                fixed
+            }
+        }
+    }
+
+    if retired_any {
+        state.recensus()
+        formation_schedule(mut state)
+    }
+
+    // Zero-copy active obstacle reads via cached `BodyRef`.
+    state.grid.walls.clear()
+    for oi in 0u64..state.obstacles.len() {
+        let obs = state.obstacles[oi]
+        let bref_opt = if oi < cache.obstacle_bodies.len() { cache.obstacle_bodies[oi] } else { physics.body_ref(obs.entity_id) }
+        let .Some(bref) = bref_opt else { continue }
+        let .Some(entry) = physics.body_at(bref) else { continue }
+        if !entry.pose.enabled { continue }
+        let (shape_kind, dims) = wall_shape_of_world(entry.body.shape)
+        if shape_kind == 0u8 { continue }
+        state.grid.walls.push(WallSnap {
+            actor_key: obs.actor_key
+            translation: entry.pose.translation
+            rotation: entry.pose.rotation
+            velocity: entry.pose.velocity
+            shape_kind
+            dimensions: dims
+            margin: obs.margin
+            weight: obs.weight
+        })
+    }
+
+    state.district.advance(state.tick)
+    service_step_world(mut state, physics, cache.point_owners.view_of())
+    state.planner.advance(state.tick, state.members.view_of(), state.ids.view_of())
+
+    if state.grid.observers_only {
+        state.rebuild_gpu_district()
+        return
+    }
+
+    let has_nav = world.PluginServices.walkable(others, pe_math.Vec3.zero()) is .Some(_)
+    let has_water = world.PluginServices.has_water(others)
+
+    let impulse_rows = Vec.new<world.BodyRow>()
+    let walk_rows = Vec.new<world.WalkRow>()
+
+    for j in 0u64..state.ids.len() {
+        let id = state.ids[j].to_u64()
+        if state.members[id].enabled == 0u32
+            || state.members[id].group == 0u32
+            || state.members[id].owner == 2u32
+        { continue }
+        if state.tick == 1u32 {
+            state.set_member_status(id, STATUS_PLANNING)
+            continue
+        }
+        steer_seek_world_services<O>(
+            mut state, id, has_nav, has_water, others, terrain, seconds,
+        )
+
+        let m = state.members[id]
+        if m.owner != 0u32 { continue }
+        let bref_opt = if id < cache.member_bodies.len() { cache.member_bodies[id] } else { physics.body_ref(m.entity_id) }
+        let .Some(bref) = bref_opt else { continue }
+        let .Some(entry) = physics.body_at(bref) else { continue }
+        if !entry.pose.enabled || entry.body.sensor { continue }
+        let g = state.groups[m.group.to_u64()]
+
+        if m.body_kind == 3u32 && (entry.body.kind is .Dynamic) {
+            let delta = physical(v_sub(m.request, entry.pose.velocity), g.volume != 0u32)
+            if v_dot(delta, delta) > 1.0e-12f32 {
+                impulse_rows.push(world.BodyRow.impulse(bref, v_mul(delta, entry.body.mass)))
+            }
+        } else if m.body_kind == 2u32 && (entry.body.kind is .Kinematic) {
+            let displacement = v_mul(m.request, DT)
+            if g.volume == 0u32 { displacement[1u64] = -0.002f32 }
+            let step_h = pe_math.f32_clamp(g.motor[0u64], 0.0f32, 2.0f32)
+            let snap = if g.volume == 0u32 { pe_math.f32_clamp(g.motor[1u64], 0.0f32, 2.0f32) } else { 0.0f32 }
+            let slope = pe_math.f32_clamp(g.motor[2u64], 0.0f32, 89.0f32)
+            let slides_u = pe_math.f32_clamp(g.motor[3u64], 1.0f32, 8.0f32).to_u32()
+            walk_rows.push(world.WalkRow {
+                body: bref
+                displacement
+                step_height: step_h
+                snap_distance: snap
+                max_slope_degrees: slope
+                max_slides: slides_u
+                carry: g.carry != 0u32
+            })
+        }
+    }
+
+    for gi in 1u64..state.groups.len() {
+        if state.groups[gi].overlap > 0.001f32 {
+            state.groups[gi].overlap_ticks = state.groups[gi].overlap_ticks + 1u32
+        }
+    }
+
+    if !impulse_rows.is_empty() {
+        let _ = physics.apply_rows_each(impulse_rows.view_of())
+    }
+    if !walk_rows.is_empty() {
+        let _ = physics.walk_rows_each(walk_rows.view_of())
+    }
+    state.rebuild_gpu_district()
+}
+
+/// Zero-copy `post_physics`: collects real kinematic movement/contact reports from
+/// `physics.body_at(bref).pose.movement`, updates committed poses & gait phases, rebuilds
+/// `SpatialGrid` (with multi-floor band isolation), refreshes neighbors via `SimPool`, and packs GPU rows!
+pub fn world_steer_commit(
+    mut state: CrowdsState,
+    cache: WorldCrowdsCache,
+    physics: world.Physics,
+    poses: world.Poses,
+    tick: u32,
+) {
+    state.tick = tick
+
+    // 1. Collect real kinematic `MovementReport` directly from `world.Physics` (`body_at`).
+    for idx in 0u64..state.ids.len() {
+        let id = state.ids[idx].to_u64()
+        if state.members[id].enabled == 0u32 || state.members[id].body_kind != 2u32 { continue }
+        let bref_opt = if id < cache.member_bodies.len() { cache.member_bodies[id] } else { physics.body_ref(state.members[id].entity_id) }
+        let .Some(bref) = bref_opt else { continue }
+        let .Some(entry) = physics.body_at(bref) else { continue }
+        let report = ContactReport.default()
+        report.tick = state.tick
+        if entry.pose.enabled {
+            if entry.pose.movement is .Some(mov) {
+                let flags: u32 = MOVEMENT_READY
+                if mov.grounded { flags = flags | MOVEMENT_GROUNDED }
+                if mov.blocked { flags = flags | MOVEMENT_BLOCKED }
+                if mov.stepped { flags = flags | MOVEMENT_STEPPED }
+                let support = match mov.support { .Some(s) => fnv1a_key(s), .None => 0u32 }
+                let blocker: u32 = 0u32
+                for hi in 0u64..mov.hits.len() {
+                    let h = mov.hits[hi]
+                    let hk = fnv1a_key(h.id)
+                    if hk != support && h.normal[1u64] < 0.66f32 && !h.sensor {
+                        blocker = hk
+                        break
+                    }
+                }
+                report = ContactReport {
+                    tick: state.tick
+                    flags
+                    normal: mov.normal
+                    support
+                    blocker
+                    accepted: mov.displacement
+                    hits: mov.hits.len().to_u32()
+                    total: mov.hits.len().to_u32()
+                }
+                if blocker != 0u32 { state.members[id].hit = blocker }
+            }
+        }
+        state.reports[id] = report
+    }
+
+    // 2. Rebuild spatial bins, update velocity & gait phase, gather due & visible IDs.
+    state.grid.clear_bins()
+    state.grid.scale = 1.0f32
+    let any_vol: bool = false
+    for gi in 0u64..state.groups.len() {
+        let g = state.groups[gi]
+        if g.count != 0u32 {
+            if g.volume != 0u32 { any_vol = true }
+            state.grid.scale = pe_math.f32_max(
+                pe_math.f32_max(state.grid.scale, g.radii[1u64]),
+                2.0f32 * g.largest,
+            )
+        }
+    }
+    state.grid.planar = !any_vol
+
+    let y_scale = state.grid.scale
+    let any_ground: bool = false
+    for gi in 0u64..state.groups.len() {
+        if state.groups[gi].count != 0u32 && state.groups[gi].volume == 0u32 { any_ground = true; break }
+    }
+    if !state.grid.planar && any_ground {
+        let tallest_g: f32 = 0.0f32
+        for idx in 0u64..state.ids.len() {
+            let m = state.members[state.ids[idx].to_u64()]
+            if m.enabled != 0u32 { tallest_g = pe_math.f32_max(tallest_g, m.half) }
+        }
+        y_scale = pe_math.f32_max(y_scale, 2.0f32 * tallest_g)
+    }
+
+    let low_top: f32 = F32_MAX
+    let high_base: f32 = F32_MIN
+    let tallest: f32 = 0.0f32
+    let due = Vec.with_capacity<u32>(state.ids.len())
+    let vis_ids = Vec.with_capacity<u32>(state.ids.len())
+    let member_count = state.ids.len()
+
+    for idx in 0u64..member_count {
+        let id = state.ids[idx]
+        let i = id.to_u64()
+        if state.members[i].enabled == 0u32 { continue }
+        let gi = state.members[i].group.to_u64()
+        let g = state.groups[gi]
+        let owner = state.members[i].owner
+        if owner == 2u32 {
+            let pref_opt = if i < cache.member_poses.len() { cache.member_poses[i] } else { poses.ref_of(state.members[i].entity_id) }
+            if pref_opt is .Some(aid) {
+                if poses.at(aid) is .Some(ap) {
+                    state.members[i].old = state.members[i].pos
+                    state.members[i].pos = ap.at.translation
+                    state.members[i].facing = forward(ap.at.rotation)
+                }
+            }
+        } else {
+            let bref_opt = if i < cache.member_bodies.len() { cache.member_bodies[i] } else { physics.body_ref(state.members[i].entity_id) }
+            if bref_opt is .Some(bref) {
+                if physics.body_at(bref) is .Some(entry) {
+                    state.members[i].pos = entry.pose.translation
+                }
+            }
+        }
+
+        state.members[i].accepted = canon_v3(v_sub(state.members[i].pos, state.members[i].old))
+        if owner == 2u32 {
+            let now = if v_dot(state.members[i].accepted, state.members[i].accepted) > 1.0e-9f32 {
+                STATUS_MOVING
+            } else { STATUS_IDLE }
+            if state.members[i].status != now {
+                state.members[i].status = now
+                state.members[i].since = state.tick
+            }
+            let mon = u32_max(state.members[i].monitor, 1u32)
+            if state.tick == 1u32 || (state.tick + id) % mon == 0u32 { state.members[i].tick = state.tick }
+            state.members[i].age = u32_sat_sub(state.tick, state.members[i].tick)
+        }
+        state.members[i].velocity = canon_v3(v_mul(state.members[i].accepted, 1.0f32 / DT))
+
+        let cell: [i32; 3] = [
+            floor_i32(state.members[i].pos[0u64] / state.grid.scale),
+            if state.grid.planar { 0i32 } else { floor_i32(state.members[i].pos[1u64] / y_scale) },
+            floor_i32(state.members[i].pos[2u64] / state.grid.scale),
+        ]
+        let k = state.grid.slot(cell)
+        state.grid.agents[i] = AgentSnap {
+            pos: state.members[i].pos, vel: state.members[i].velocity
+            radius: state.members[i].radius, half: state.members[i].half
+            priority: state.members[i].priority, cell, fixed: state.grid.agents[i].fixed
+        }
+        if state.grid.planar && member_count > 30u64 {
+            low_top = pe_math.f32_min(low_top, state.members[i].pos[1u64] + state.members[i].half)
+            high_base = pe_math.f32_max(high_base, state.members[i].pos[1u64] - state.members[i].half)
+            tallest = pe_math.f32_max(tallest, state.members[i].half)
+        }
+        state.grid.next[i] = state.grid.head[k]
+        state.grid.head[k] = id
+
+        let delta = physical(state.members[i].accepted, g.volume != 0u32)
+        let distance2 = v_dot(delta, delta)
+        if distance2 > 1.0e-16f32 {
+            let phase = state.members[i].phase + sqrt_f32(distance2) / (pe_math.f32_max(g.scale, 0.02f32) * 1.48f32)
+            state.members[i].phase = if phase < 1.0f32 { phase } else { phase - std.f32.floor(phase) }
+        }
+        if owner == 2u32 && state.members[i].age > 0u32 { continue }
+        if state.members[i].group != 0u32 { due.push(id) }
+
+        let motion = if owner == 1u32 { state.members[i].request } else { state.members[i].velocity }
+        state.members[i].motion_out = canon_row(row(motion, state.members[i].status.to_f32()))
+        state.members[i].pose_out = canon_row(row(state.members[i].facing, state.members[i].phase))
+        if g.style != 0u32 && owner != 2u32 { vis_ids.push(id) }
+    }
+
+    // Stacked multi-floor band isolation for large planar populations (>30 members).
+    let any_bridge: bool = false
+    if low_top < high_base && !(high_base - low_top > 2.0f32 * tallest) {
+        for idx in 0u64..state.ids.len() {
+            let i = state.ids[idx].to_u64()
+            let a = state.grid.agents[i]
+            if state.members[i].enabled != 0u32 && a.pos[1u64] - a.half <= low_top && a.pos[1u64] + a.half >= high_base {
+                any_bridge = true
+                break
+            }
+        }
+    }
+    let stacked = low_top < high_base && (high_base - low_top > 2.0f32 * tallest || !any_bridge)
+    if stacked {
+        let span = pe_math.f32_max(2.0f32 * tallest, 1.0e-6f32)
+        for hi in 0u64..state.grid.head.len() { state.grid.head[hi] = 0u32 }
+        let bands: u64 = 0u64
+        for idx in 0u64..state.ids.len() {
+            let id = state.ids[idx]
+            let i = id.to_u64()
+            if state.members[i].enabled == 0u32 { continue }
+            let cy = floor_i32(state.grid.agents[i].pos[1u64] / span)
+            state.grid.agents[i].cell[1u64] = cy
+            let bit = cy.to_i64().to_u64() & 63u64
+            bands = bands | (1u64 << bit)
+            let slot = state.grid.slot(state.grid.agents[i].cell)
+            state.grid.next[i] = state.grid.head[slot]
+            state.grid.head[slot] = id
+        }
+        state.grid.planar = (bands & ((bands << 1u64) | (bands >> 63u64))) == 0u64
+    }
+
+    let nres = refresh_neighbours_simpool(state.grid, due.view_of(), state.members.view_of(), state.groups.view_of())
+    for k in 0u64..due.len() {
+        let i = due[k].to_u64()
+        let r = nres[k]
+        state.members[i].near = r.near
+        state.members[i].lost = r.lost
+        let gi = state.members[i].group.to_u64()
+        state.groups[gi].checks = state.groups[gi].checks + r.checks
+        if state.members[i].owner == 2u32 {
+            state.members[i].conflicts = r.conflicts
+            state.members[i].social_out = r.social_out
+        }
+    }
+
+    state.gpu_figures = pack_figures_simpool(vis_ids.view_of(), state.members.view_of(), state.groups.view_of(), state.tick)
+    state.rebuild_gpu_district()
+    state.gpu_generation = state.gpu_generation + 1u64
+}
+
+/// Builds a lightweight single-entity `CrowdPhysicsWorld` ONLY for `replace` / `interactionPoint` commands
+/// (avoids copying the entire `world.Physics` on any command!).
+priv fn focused_crowd_physics(physics: world.Physics, entity_id: Option<str>) -> CrowdPhysicsWorld {
+    let w = CrowdPhysicsWorld.new()
+    let .Some(id) = entity_id else { return w }
+    let .Some(bref) = physics.body_ref(id) else { return w }
+    let .Some(entry) = physics.body_at(bref) else { return w }
+    let desc = world_body_to_crowd(entry.body)
+    desc.enabled = entry.pose.enabled
+    w.insert_body(id, desc, entry.pose.translation, entry.pose.rotation)
+    w
+}
+
+// ============================================================================
+// Script Methods Schema (All 40 Methods: 26 Commands + 14 Queries)
+// ============================================================================
+
+pub fn crowds_world_methods() -> Vec<world.PluginMethod> {
+    [
+        world.PluginMethod {
+            name: "motor", command: true
+            about: r##"Configure kinematic character-controller step height, snap distance, slope, slide count, and platform carry for a crowd group."##
+            args_json: r##"{"type":"object","properties":{"group":{"type":"integer"},"stepHeight":{"type":"number"},"snapDistance":{"type":"number"},"slope":{"type":"number"},"slides":{"type":"integer"},"carry":{"type":"boolean"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "configure", command: true
+            about: r##"Configure a crowd group's complete locomotion, steering, medium, stride, and procedural visual profile."##
+            args_json: r##"{"type":"object","properties":{"group":{"type":"integer"},"volume":{"type":"boolean"},"profile":{"type":"integer"},"limits":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"bounds":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"weights":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"radii":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"current":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"seed":{"type":"integer"},"stride":{"type":"integer"},"style":{"type":"integer"},"tint":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"scale":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "steering", command: true
+            about: r##"Update steering influences (flee, follow, orbit, wander), distances, weights, and avoidance radii for a crowd group."##
+            args_json: r##"{"type":"object","properties":{"group":{"type":"integer"},"seek":{"type":"number"},"follow":{"type":"integer"},"interest":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"influences":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"distances":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"weights":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"radii":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "formation", command: true
+            about: r##"Set formation shape (0..9), columns, spacing, heading, radius, arc, leader, quorum policy, and role-aware assignment cost."##
+            args_json: r##"{"type":"object","properties":{"group":{"type":"integer"},"shape":{"type":"integer"},"columns":{"type":"integer"},"spacing":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"facing":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"radius":{"type":"number"},"arc":{"type":"number"},"leader":{"type":"integer"},"policy":{"type":"integer"},"quorum":{"type":"number"},"adaptive":{"type":"boolean"},"switchCost":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "offsets", command: true
+            about: r##"Upload a page of local XYZ custom formation offsets and optional role IDs for shapes 8 and 9."##
+            args_json: r##"{"type":"object","properties":{"group":{"type":"integer"},"first":{"type":"integer"},"count":{"type":"integer"},"points":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}},"roles":{"type":"array","items":{"type":"integer"}}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "gate", command: true
+            about: r##"Configure or toggle a narrow bottleneck gate with automatic lane scheduling and approach/passage/regroup guidance."##
+            args_json: r##"{"type":"object","properties":{"group":{"type":"integer"},"id":{"type":"integer"},"center":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"width":{"type":"number"},"thickness":{"type":"number"},"approach":{"type":"number"},"clearance":{"type":"number"},"pitch":{"type":"number"},"open":{"type":"boolean"},"enabled":{"type":"boolean"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "move", command: true
+            about: r##"Issue a persistent group destination order with optional flow-field handle and idempotent order stamp."##
+            args_json: r##"{"type":"object","properties":{"group":{"type":"integer"},"destination":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"field":{"type":"integer"},"stamp":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "stop", command: true
+            about: r##"Cancel active group travel while retaining formation slots and membership."##
+            args_json: r##"{"type":"object","properties":{"group":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "pause", command: true
+            about: r##"Temporarily brake a group (1..N) or freeze all logical district streams (group 0) while preserving orders."##
+            args_json: r##"{"type":"object","properties":{"group":{"type":"integer"},"paused":{"type":"boolean"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "goal", command: true
+            about: r##"Set or clear an individual member goal overriding group formation travel."##
+            args_json: r##"{"type":"object","properties":{"id":{"type":"integer"},"generation":{"type":"integer"},"destination":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"enabled":{"type":"boolean"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "join", command: true
+            about: r##"Move an active member to another group/slot or detach it (group 0)."##
+            args_json: r##"{"type":"object","properties":{"id":{"type":"integer"},"generation":{"type":"integer"},"group":{"type":"integer"},"slot":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "replace", command: true
+            about: r##"Respawn/reuse a member ID under a strictly newer generation, resetting travel, gait, and reservations."##
+            args_json: r##"{"type":"object","properties":{"id":{"type":"integer"},"generation":{"type":"integer"},"group":{"type":"integer"},"slot":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "interactionPoint", command: true
+            about: r##"Define or update a multi-seat interaction point with queue geometry, optional moving owner body, tags, and aging."##
+            args_json: r##"{"type":"object","properties":{"point":{"type":"integer"},"capacity":{"type":"integer"},"owner":{"type":["string","null"]},"origin":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"offsets":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}},"facing":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"wait":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"step":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"tolerances":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"closed":{"type":"integer"},"tags":{"type":"integer"},"aging":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "reserve", command: true
+            about: r##"Request a fair priority/aging seat reservation at an interaction point."##
+            args_json: r##"{"type":"object","properties":{"id":{"type":"integer"},"generation":{"type":"integer"},"point":{"type":"integer"},"slot":{"type":"integer"},"priority":{"type":"integer"},"ttl":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "release", command: true
+            about: r##"Release an active seat reservation token or cancel a pending queue request (token 0)."##
+            args_json: r##"{"type":"object","properties":{"id":{"type":"integer"},"generation":{"type":"integer"},"token":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "surface", command: true
+            about: r##"Import a baked or live engine navigation walk surface profile into the flow-field planner."##
+            args_json: r##"{"type":"object","properties":{"index":{"type":"integer"},"ignore":{"type":["string","null"]},"baked":{"type":"boolean"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "nodes", command: true
+            about: r##"Upload a page of corridor navigation nodes with XYZ coordinates and floor IDs."##
+            args_json: r##"{"type":"object","properties":{"first":{"type":"integer"},"count":{"type":"integer"},"points":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}},"floors":{"type":"array","items":{"type":"integer"}}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "links", command: true
+            about: r##"Upload a page of directed corridor edges [from, to, cost, width] with flag masks."##
+            args_json: r##"{"type":"object","properties":{"first":{"type":"integer"},"count":{"type":"integer"},"rows":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4}},"flags":{"type":"array","items":{"type":"integer"}}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "link", command: true
+            about: r##"Open or close an authored corridor edge and immediately invalidate affected flow fields."##
+            args_json: r##"{"type":"object","properties":{"id":{"type":"integer"},"open":{"type":"boolean"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "flowField", command: true
+            about: r##"Configure or alias a shared reverse-Dijkstra flow field with congestion smoothing and hysteresis."##
+            args_json: r##"{"type":"object","properties":{"field":{"type":"integer"},"goal":{"type":"integer"},"profile":{"type":"integer"},"radius":{"type":"number"},"region":{"type":"integer"},"policy":{"type":"integer"},"allow":{"type":"integer"},"budget":{"type":"integer"},"interval":{"type":"integer"},"smoothing":{"type":"number"},"penalty":{"type":"number"},"threshold":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "stream", command: true
+            about: r##"Create a certified one-way logical pedestrian strip with deterministic speed variation and lane staggering."##
+            args_json: r##"{"type":"object","properties":{"filmIds":{"type":"boolean"},"stream":{"type":"integer"},"count":{"type":"integer"},"columns":{"type":"integer"},"origin":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"direction":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"spacing":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"distance":{"type":"number"},"speed":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"acceleration":{"type":"number"},"radius":{"type":"number"},"stride":{"type":"integer"},"seed":{"type":"integer"},"tint":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "audience", command: true
+            about: r##"Configure decorative audience rows rendered without physical bodies or gameplay identities."##
+            args_json: r##"{"type":"object","properties":{"filmIds":{"type":"boolean"},"count":{"type":"integer"},"columns":{"type":"integer"},"origin":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"step":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"tint":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"seated":{"type":"boolean"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "junction", command: true
+            about: r##"Pair two coplanar pedestrian streams in a protected two-way crossing with turn alternation and draining."##
+            args_json: r##"{"type":"object","properties":{"stream":{"type":"integer"},"other":{"type":"integer"},"quantum":{"type":"integer"},"clearance":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "admission", command: true
+            about: r##"Open or close new crossing admissions on a junction arm while draining existing occupants safely."##
+            args_json: r##"{"type":"object","properties":{"stream":{"type":"integer"},"open":{"type":"boolean"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "barrier", command: true
+            about: r##"Close or reopen a cross-section barrier along a logical pedestrian stream."##
+            args_json: r##"{"type":"object","properties":{"stream":{"type":"integer"},"distance":{"type":"number"},"closed":{"type":"boolean"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "redirect", command: true
+            about: r##"Update an individual logical pedestrian's destination distance while preserving lane spacing."##
+            args_json: r##"{"type":"object","properties":{"stream":{"type":"integer"},"id":{"type":"integer"},"distance":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","properties":{"accepted":{"type":"boolean"},"code":{"type":"integer"},"detail":{"type":"integer"},"tick":{"type":"integer"}},"required":["accepted","code","detail","tick"]}"##
+        },
+        world.PluginMethod {
+            name: "controller", command: false
+            about: r##"Inspect the latest kinematic controller report (flags, normal, support, blocker, requested/accepted displacement)."##
+            args_json: r##"{"type":"object","properties":{"id":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","properties":{"id":{"type":"integer"},"tick":{"type":"integer"},"flags":{"type":"integer"},"normal":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"support":{"type":"integer"},"blocker":{"type":"integer"},"hits":{"type":"integer"},"total":{"type":"integer"},"requested":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"accepted":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"owner":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "surfaceInfo", command: false
+            about: r##"Inspect the active imported walk surface profile, counts, revision, and static/live revision digests."##
+            args_json: r##"{"type":"object","properties":{}}"##
+            result_json: r##"{"type":"object","properties":{"tick":{"type":"integer"},"profile":{"type":"integer"},"cells":{"type":"integer"},"edges":{"type":"integer"},"links":{"type":"integer"},"available":{"type":"integer"},"blocked":{"type":"integer"},"accepted":{"type":"integer"},"revision":{"type":"integer"},"radius":{"type":"number"},"height":{"type":"number"},"staticRevision":{"type":"array","items":{"type":"integer"}},"liveRevision":{"type":"array","items":{"type":"integer"}}}}"##
+        },
+        world.PluginMethod {
+            name: "edge", command: false
+            about: r##"Inspect a directed navigation edge's endpoints, passability, cost, width, link, and blocker."##
+            args_json: r##"{"type":"object","properties":{"id":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","properties":{"source":{"type":"integer"},"target":{"type":"integer"},"open":{"type":"boolean"},"cost":{"type":"number"},"width":{"type":"number"},"link":{"type":"integer"},"blocker":{"type":"integer"},"flags":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "flowCell", command: false
+            about: r##"Inspect one node in a flow field (status, distance, successor, direction, floor, density)."##
+            args_json: r##"{"type":"object","properties":{"field":{"type":"integer"},"id":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","properties":{"status":{"type":"integer"},"revision":{"type":"integer"},"distance":{"type":"number"},"next":{"type":"integer"},"link":{"type":"integer"},"direction":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"floor":{"type":"integer"},"settled":{"type":"boolean"},"density":{"type":"number"},"point":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}}}"##
+        },
+        world.PluginMethod {
+            name: "planner", command: false
+            about: r##"Inspect flow-field convergence, cache hits, expansions, invalidations, work, and shared consumers."##
+            args_json: r##"{"type":"object","properties":{"field":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","properties":{"status":{"type":"integer"},"revision":{"type":"integer"},"field":{"type":"integer"},"age":{"type":"integer"},"hits":{"type":"integer"},"expansions":{"type":"integer"},"invalidations":{"type":"integer"},"work":{"type":"integer"},"goal":{"type":"integer"},"waiting":{"type":"integer"},"shared":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "trace", command: false
+            about: r##"Inspect complete per-member pose, steering wish/correction, neighbours, stall/reversal, gate, flow, and reservation state."##
+            args_json: r##"{"type":"object","properties":{"id":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","properties":{"id":{"type":"integer"},"generation":{"type":"integer"},"group":{"type":"integer"},"slot":{"type":"integer"},"status":{"type":"integer"},"since":{"type":"integer"},"position":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"velocity":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"wish":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"requested":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"accepted":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"facing":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"phase":{"type":"number"},"target":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"correction":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"error":{"type":"number"},"remaining":{"type":"number"},"neighbours":{"type":"array","items":{"type":"integer"}},"truncated":{"type":"integer"},"conflicts":{"type":"integer"},"blockedBy":{"type":"integer"},"progress":{"type":"number"},"reversals":{"type":"integer"},"stalled":{"type":"integer"},"crossed":{"type":"integer"},"lane":{"type":"integer"},"columns":{"type":"integer"},"tier":{"type":"integer"},"age":{"type":"integer"},"field":{"type":"integer"},"cell":{"type":"integer"},"next":{"type":"integer"},"order":{"type":"integer"},"point":{"type":"integer"},"rank":{"type":"integer"},"seat":{"type":"integer"},"token":{"type":"integer"},"expiry":{"type":"integer"},"occupied":{"type":"boolean"},"tick":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "inspect", command: false
+            about: r##"Inspect aggregate group status partition, cohesion, ETA, quorum completion, overlap, and steering diagnostics."##
+            args_json: r##"{"type":"object","properties":{"group":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","properties":{"tick":{"type":"integer"},"members":{"type":"integer"},"arrived":{"type":"integer"},"waiting":{"type":"integer"},"unreachable":{"type":"integer"},"states":{"type":"array","items":{"type":"integer"}},"crossings":{"type":"integer"},"columns":{"type":"integer"},"restored":{"type":"integer"},"blocking":{"type":"integer"},"center":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"heading":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"spread":{"type":"number"},"meanError":{"type":"number"},"cohesion":{"type":"number"},"eta":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"done":{"type":"boolean"},"reassigned":{"type":"integer"},"vacant":{"type":"integer"},"leader":{"type":"integer"},"order":{"type":"integer"},"field":{"type":"integer"},"neighbours":{"type":"integer"},"checks":{"type":"integer"},"truncated":{"type":"integer"},"conflicts":{"type":"integer"},"updates":{"type":"integer"},"oldest":{"type":"integer"},"overlap":{"type":"number"},"overlapTicks":{"type":"integer"},"spacing":{"type":"number"},"events":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "queue", command: false
+            about: r##"Inspect an interaction point's seat owners, tokens, occupancy/closed masks, and waiting queue page."##
+            args_json: r##"{"type":"object","properties":{"point":{"type":"integer"},"offset":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","properties":{"owners":{"type":"array","items":{"type":"integer"}},"tokens":{"type":"array","items":{"type":"integer"}},"occupied":{"type":"integer"},"blocked":{"type":"integer"},"capacity":{"type":"integer"},"closed":{"type":"integer"},"oldest":{"type":"integer"},"waiting":{"type":"integer"},"invalidations":{"type":"integer"},"ids":{"type":"array","items":{"type":"integer"}},"ages":{"type":"array","items":{"type":"integer"}}}}"##
+        },
+        world.PluginMethod {
+            name: "events", command: false
+            about: r##"Read the next event after a sequence cursor from the crowd event ring."##
+            args_json: r##"{"type":"object","properties":{"after":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","properties":{"sequence":{"type":"integer"},"tick":{"type":"integer"},"id":{"type":"integer"},"generation":{"type":"integer"},"kind":{"type":"integer"},"source":{"type":"integer"},"value":{"type":"integer"},"latest":{"type":"integer"},"lost":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "page", command: false
+            about: r##"Read a dense 32-member page of positions, velocities/statuses, poses, formation detail, and service states."##
+            args_json: r##"{"type":"object","properties":{"first":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","properties":{"ids":{"type":"array","items":{"type":"integer"}},"positions":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}},"motions":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4}},"poses":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4}},"detail":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4}},"services":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4}},"tick":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "density", command: false
+            about: r##"Sample local crowd count, planar/volumetric density, mean velocity, speed, and waiting counts in an AABB."##
+            args_json: r##"{"type":"object","properties":{"center":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"radii":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"volume":{"type":"boolean"},"group":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","properties":{"count":{"type":"integer"},"density":{"type":"number"},"velocity":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"speed":{"type":"number"},"waiting":{"type":"integer"},"age":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "crossing", command: false
+            about: r##"Inspect a junction arm's protected section, active owner, token, drain status, admissions, exits, and wait metrics."##
+            args_json: r##"{"type":"object","properties":{"stream":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","properties":{"integrated":{"type":"integer"},"other":{"type":"integer"},"owner":{"type":"integer"},"token":{"type":"integer"},"draining":{"type":"boolean"},"quantum":{"type":"integer"},"elapsed":{"type":"integer"},"center":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"section":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"clearance":{"type":"number"},"open":{"type":"boolean"},"grant":{"type":"boolean"},"inside":{"type":"integer"},"admitted":{"type":"integer"},"exited":{"type":"integer"},"grants":{"type":"integer"},"demand":{"type":"integer"},"waiting":{"type":"integer"},"oldest":{"type":"integer"},"peak":{"type":"integer"},"checks":{"type":"integer"},"tick":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "population", command: false
+            about: r##"Inspect a logical pedestrian stream's size, stride tier, replans, checks, arrivals, backlog, and minimum gap."##
+            args_json: r##"{"type":"object","properties":{"stream":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","properties":{"integrated":{"type":"integer"},"count":{"type":"integer"},"first":{"type":"integer"},"columns":{"type":"integer"},"tier":{"type":"integer"},"stride":{"type":"integer"},"logical":{"type":"integer"},"ambient":{"type":"integer"},"revision":{"type":"integer"},"replans":{"type":"integer"},"checks":{"type":"integer"},"updated":{"type":"integer"},"age":{"type":"integer"},"waiting":{"type":"integer"},"arrived":{"type":"integer"},"longest":{"type":"integer"},"minimum":{"type":"number"},"tick":{"type":"integer"}}}"##
+        },
+        world.PluginMethod {
+            name: "pedestrians", command: false
+            about: r##"Page up to 32 logical pedestrians from a stream with world positions, destinations, state vectors, and wait ticks."##
+            args_json: r##"{"type":"object","properties":{"stream":{"type":"integer"},"offset":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","properties":{"integrated":{"type":"integer"},"ids":{"type":"array","items":{"type":"integer"}},"positions":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}},"goals":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}},"state":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4}},"heldTicks":{"type":"array","items":{"type":"integer"}},"tick":{"type":"integer"}}}"##
+        },
+    ]
+}
+
+// ============================================================================
+// Trait Implementations (`PluginState`, `PluginServices`, `WorldPlugin`)
+// ============================================================================
+
+impl pe_plugin.PluginState for SimState {
+    fn snapshot(s: SimState) -> Vec<u8> {
+        pe_plugin.PluginState.snapshot(s.crowds)
+    }
+
+    fn restore(mut s: SimState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        pe_plugin.PluginState.restore(mut s.crowds, bytes)?
+        s.cache = WorldCrowdsCache.empty()
+    }
+}
+
+impl world.PluginServices for SimState {
+    fn without_tables(s: SimState) -> Option<SimState> {
+        .Some(SimState {
+            crowds: s.crowds.clone_state()
+            cache: s.cache.clone_cache()
+            tables: CrowdsWorldTables.empty()
+        })
+    }
+
+    fn take_tables(mut s: SimState, mut from: SimState) {
+        std.mem.swap(mut s.tables, mut from.tables)
+    }
+}
+
+priv fn crowds_refused(e: CrowdsError) -> pe_plugin.PluginError {
+    .ValidationFailed { reason: e.message.clone() }
+}
+
+priv fn crowds_bad_cmd(e: CrowdsError) -> pe_plugin.PluginError {
+    .InvalidCommand { reason: e.message.clone() }
+}
+
+priv fn rebuild_crowds_cache(state: CrowdsState, physics: world.Physics, poses: world.Poses) -> WorldCrowdsCache {
+    let mb = Vec.with_capacity<Option<world.BodyRef>>(state.members.len())
+    let mp = Vec.with_capacity<Option<world.ActorId>>(state.members.len())
+    for i in 0u64..state.members.len() {
+        let eid = state.members[i].entity_id
+        if eid.is_empty() {
+            mb.push(.None)
+            mp.push(.None)
+        } else {
+            mb.push(physics.body_ref(eid))
+            mp.push(poses.ref_of(eid))
+        }
+    }
+    let ob = Vec.with_capacity<Option<world.BodyRef>>(state.obstacles.len())
+    for oi in 0u64..state.obstacles.len() {
+        ob.push(physics.body_ref(state.obstacles[oi].entity_id))
+    }
+    let po = Vec.with_capacity<Option<world.BodyRef>>(state.points.len())
+    for pi in 0u64..state.points.len() {
+        match state.points[pi].owner_entity {
+            .Some(oid) => po.push(physics.body_ref(oid))
+            .None => po.push(.None)
+        }
+    }
+    WorldCrowdsCache { member_bodies: move mb, member_poses: move mp, obstacle_bodies: move ob, point_owners: move po }
+}
+
+impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
+    fn id(_p: Sim<O>) -> str { PLUGIN_ID.clone() }
+
+    fn optional_dependencies(_p: Sim<O>) -> Vec<str> { ["ocean", "atmosphere", "navigation", "character-animation"] }
+
+    fn is_active(_p: Sim<O>, project: world.Project) -> bool {
+        let view = world_project_to_crowd_view(project, world.Terrain.flat(0.0f32))
+        CrowdsConfig.is_project_active(view)
+    }
+
+    fn validate_project(_p: Sim<O>, project: world.Project) -> Vec<world.Issue> {
+        let view = world_project_to_crowd_view(project, world.Terrain.flat(0.0f32))
+        let c_issues = CrowdsConfig.validate_project_issues(view)
+        let out = Vec.with_capacity<world.Issue>(c_issues.len())
+        for i in 0u64..c_issues.len() {
+            out.push(world.Issue { path: c_issues[i].path.clone(), message: c_issues[i].message.clone() })
+        }
+        out
+    }
+
+    fn components(_p: Sim<O>) -> Vec<world.PluginComponent> { script_components() }
+
+    fn methods(_p: Sim<O>) -> Vec<world.PluginMethod> { crowds_world_methods() }
+
+    fn start(
+        _p: Sim<O>, project: world.Project, config_json: str, seed: u32, terrain: world.Terrain,
+    ) -> SimState fails { pe_plugin.PluginError } {
+        let cfg = CrowdsConfig.from_json(config_json) catch { e => fail crowds_refused(e) }
+        let view = world_project_to_crowd_view(project, terrain)
+        let st = CrowdsState.from_project(view, move cfg, seed) catch { e => fail crowds_refused(e) }
+        let nav_json: Option<str> = match project.game.play {
+            .Some(pl) => match pl.navigation_json { .Some(s) => .Some(s.clone()), .None => .None }
+            .None => .None
+        }
+        SimState {
+            crowds: move st
+            cache: WorldCrowdsCache.empty()
+            tables: CrowdsWorldTables {
+                surfaces: Vec.new<WalkSurfaceProfileView>()
+                nav_json: move nav_json
+                water_y: project.game.environment.water_y
+            }
+        }
+    }
+
+    fn refresh(
+        _p: Sim<O>, mut state: SimState, terrain: world.Terrain, physics: world.Physics, poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        state.cache = rebuild_crowds_cache(state.crowds, physics, poses)
+        if state.tables.surfaces.is_empty() && state.tables.nav_json is .Some(_) {
+            state.tables.surfaces = bake_crowd_surfaces(state.tables.nav_json, terrain, state.tables.water_y, physics)
+        }
+        steer_rebuild_derived(mut state.crowds)
+    }
+
+    fn pre_physics(
+        _p: Sim<O>, mut state: SimState, at: world.PluginTick, terrain: world.Terrain, others: O,
+        mut physics: world.Physics, mut _poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        if !state.crowds.config.active { return }
+        world_steer_step(mut state.crowds, state.cache, at, terrain, others, mut physics)
+    }
+
+    fn post_physics(
+        _p: Sim<O>, mut state: SimState, at: world.PluginTick, _terrain: world.Terrain, _others: O,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        if !state.crowds.config.active { return }
+        world_steer_commit(mut state.crowds, state.cache, physics, poses, at.tick)
+    }
+
+    fn shift_frame(_p: Sim<O>, mut state: SimState, delta: [f32; 3]) fails { pe_plugin.PluginError } {
+        state.crowds.shift(delta)
+    }
+
+    fn query(
+        _p: Sim<O>, state: SimState, method: str, args_json: str, _at: world.PluginTick, _terrain: world.Terrain,
+        _others: O, _physics: world.Physics, _poses: world.Poses,
+    ) -> str fails { pe_plugin.PluginError } {
+        let args = parse_json_str(if args_json.trim().is_empty() { "{}" } else { args_json }) catch {
+            e => fail crowds_bad_cmd(e)
+        }
+        let val = state.crowds.execute_query(method, args) catch { e => fail crowds_bad_cmd(e) }
+        jencode_sorted(val)
+    }
+
+    fn command(
+        _p: Sim<O>, mut state: SimState, method: str, args_json: str, at: world.PluginTick, terrain: world.Terrain,
+        _others: O, mut physics: world.Physics, mut poses: world.Poses,
+    ) -> str fails { pe_plugin.PluginError } {
+        let args = parse_json_str(if args_json.trim().is_empty() { "{}" } else { args_json }) catch {
+            e => fail crowds_bad_cmd(e)
+        }
+        if method == "surface" && state.tables.surfaces.is_empty() && state.tables.nav_json is .Some(_) {
+            state.tables.surfaces = bake_crowd_surfaces(state.tables.nav_json, terrain, state.tables.water_y, physics)
+        }
+        // Zero-copy focused physics bridge only for commands that inspect one entity body!
+        let focus_entity: Option<str> = if method == "interactionPoint" {
+            match jget(args, "owner") { .Some(.Str { value }) => .Some(value), _ => .None }
+        } else if method == "replace" {
+            match jget(args, "id") {
+                .Some(v) => match j_as_f64(v) {
+                    .Some(f) => if f >= 1.0 && f.to_u64() < state.crowds.members.len() {
+                        .Some(state.crowds.members[f.to_u64()].entity_id.clone())
+                    } else { .None }
+                    _ => .None
+                }
+                _ => .None
+            }
+        } else { .None }
+        let focused = focused_crowd_physics(physics, focus_entity)
+        let res = state.crowds.execute_command(
+            method, args, at.tick, focused, state.tables.surfaces.view_of(),
+        ) catch { e => fail crowds_bad_cmd(e) }
+        if method == "interactionPoint" || method == "replace" {
+            state.cache = rebuild_crowds_cache(state.crowds, physics, poses)
+        }
+        jencode_sorted(res)
+    }
+}

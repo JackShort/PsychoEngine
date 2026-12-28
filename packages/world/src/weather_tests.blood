@@ -1,0 +1,59 @@
+namespace world
+
+test "weather edit: full climate, exact easing, automatic surfaces and replayed endpoints" {
+    let rt = ArcadeRuntime.empty()
+    let weather = TickWeather {}
+    let init = "{\"rain\":0.5,\"fog\":2,\"snow\":0.5,\"clouds\":0.25,\"lightning\":0.7,\"wind\":-5,\"exposure\":0.5,\"sunStrength\":1.5,\"sun\":[1,0,0],\"wetness\":0.25,\"snowCover\":0.125}"
+    assert rt.apply_weather_json(mut weather, init) is .Ok(_)
+    assert rt.weather_set
+    assert weather.current().validate() is .Ok(_)
+    let before = weather
+    let edit = "{\"rain\":1,\"snow\":1,\"fog\":0,\"clouds\":1,\"lightning\":1,\"wind\":5,\"sun\":[-1,0,0],\"sunStrength\":2,\"cloudType\":1,\"cloudDensity\":3,\"cirrus\":1,\"autoSurface\":true,\"durationTicks\":4}"
+    assert rt.apply_weather_json(mut weather, edit) is .Ok(_)
+    assert before == weather
+    rt.advance_weather(mut weather)
+    assert weather.rain == 0.578125f32
+    assert weather.fog == 1.6875f32
+    assert weather.cloud_type == .Some(0.578125f32)
+    assert weather.wetness == .Some(0.3671875f32)
+    let saved = rt.clone_runtime()
+    let saved_weather = weather
+    rt.advance_weather(mut weather)
+    assert weather.sun[1u64] == 1.0f32
+    assert weather.sun[0u64] == 0.0f32
+    assert weather.cloud_density == .Some(2.0f32)
+    assert weather.cirrus == .Some(0.5f32)
+    assert weather.snow_cover == .Some(0.5625f32)
+    rt.advance_weather(mut weather)
+    rt.advance_weather(mut weather)
+    assert weather.wetness is .None && weather.snow_cover is .None
+    assert weather.sun[0u64] == -1.0f32 && weather.exposure == 0.5f32
+    assert rt.weather_tx is .None
+    for _ in 0u64..3u64 { saved.advance_weather(mut saved_weather) }
+    assert saved_weather == weather
+    assert weather.value_json().contains("\"cloudDensity\":3.0")
+    assert rt.apply_weather_json(mut weather, "{\"sunStrength\":0,\"durationTicks\":4,\"linear\":true}") is .Ok(_)
+    rt.advance_weather(mut weather)
+    assert weather.sun_strength == 1.5f32
+}
+
+test "weather edit: malformed edits preserve a live blend and carry its full checkpoint" {
+    let rt = ArcadeRuntime.empty()
+    let weather = TickWeather {}
+    assert rt.apply_weather_json(mut weather, "{\"wind\":10,\"durationTicks\":216000,\"linear\":true}") is .Ok(_)
+    let pending = rt.weather_tx
+    let before = weather
+    let bad = ["{\"wind\":11}", "{\"fog\":-1}", "{\"sun\":[0,0,0]}", "{\"sun\":[0,1]}", "{\"snow\":2}", "{\"rain\":false}", "{\"linear\":null}", "{\"cloudDensity\":4.1}", "{\"durationTicks\":216001}", "{\"durationTicks\":0.5}", "{\"clodus\":1}"]
+    for x in bad {
+        assert rt.apply_weather_json(mut weather, x) is .Err(_)
+        assert rt.weather_tx == pending
+        assert weather == before
+    }
+    let jb = JsonBuf.with_capacity(512u64)
+    rt.append_weather(weather, mut jb)
+    let json = jb.into_str()
+    assert json.starts_with("\"weatherBlend\":{\"from\":")
+    assert json.contains("\"durationTicks\":216000,\"elapsed\":0,\"linear\":true")
+    assert rt.apply_weather_json(mut weather, "{\"fog\":0,\"wetness\":0.1,\"autoSurface\":true}") is .Ok(_)
+    assert rt.weather_tx is .None && weather.wetness == .Some(0.1f32)
+}

@@ -1,9 +1,11 @@
-/// Who may talk to the web address of `pe serve --http`.
+/// Who may talk to the web address of `pe serve --http`, and which files it may serve.
 ///
 /// Every website that is open in a browser on this computer can send requests to `127.0.0.1`. It
 /// cannot read the answers, but a command does its work without that. A website whose name is made
-/// to point to `127.0.0.1` can even read them. So every request has to name this address, and every
-/// command has to bring the token that only the one who started the service was told.
+/// to point to `127.0.0.1` can even read them. So every request has to name this address, every
+/// command has to bring the token that only the one who started the service was told, and static
+/// file serving strictly blocks `.engine`, `.git`, hidden dot-entries, path traversal (raw or
+/// percent-encoded), backslashes, and symlinks escaping or subverting the served root.
 namespace engine
 
 /// Why a request is turned away. It says what is missing and never what would have been right.
@@ -38,6 +40,14 @@ priv fn forbidden(code: str, message: str) -> Option<WebRefusal> {
     .Some(WebRefusal { status: 403u32, reason: "Forbidden", fault: EngineFault.new(code, message) })
 }
 
+priv fn forbidden_err(code: str, message: str) -> WebRefusal {
+    WebRefusal { status: 403u32, reason: "Forbidden", fault: EngineFault.new(code, message) }
+}
+
+priv fn not_found_err(message: str) -> WebRefusal {
+    WebRefusal { status: 404u32, reason: "Not Found", fault: EngineFault.new("not_found", message) }
+}
+
 /// Whether `authorization` is `Bearer TOKEN`. The time it takes says nothing about how much of the
 /// token was right. A service without a token lets nobody in.
 priv fn bears_token(authorization: str, token: str) -> bool {
@@ -47,6 +57,254 @@ priv fn bears_token(authorization: str, token: str) -> bool {
     let a: [u8] = given
     let b: [u8] = token
     std.crypto.ct_eq(a, b)
+}
+
+priv fn wg_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 97u8 + 10u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 65u8 + 10u8) }
+    .None
+}
+
+/// Strictly percent-decodes an HTTP request path. Rejects malformed `%` escapes, NUL bytes,
+/// control characters, encoded slashes (`%2f`/`%2F`), and raw or encoded backslashes (`\`/`%5c`).
+priv fn decode_http_path_strict(path: str) -> Result<str, WebRefusal> {
+    let b: [u8] = path
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let c = b[i]
+        if c == 37u8 {
+            if i + 2u64 >= n {
+                return .Err(forbidden_err("invalid_path", "malformed percent-encoding in request path"))
+            }
+            let .Some(hi) = wg_hex_nibble(b[i + 1u64]) else {
+                return .Err(forbidden_err("invalid_path", "malformed percent-encoding in request path"))
+            }
+            let .Some(lo) = wg_hex_nibble(b[i + 2u64]) else {
+                return .Err(forbidden_err("invalid_path", "malformed percent-encoding in request path"))
+            }
+            let decoded = (hi << 4u8) | lo
+            if decoded < 32u8 || decoded == 127u8 {
+                return .Err(forbidden_err("forbidden_path", "control characters are not allowed in request path"))
+            }
+            if decoded == 47u8 || decoded == 92u8 {
+                return .Err(forbidden_err("forbidden_path", "encoded path separators are not allowed"))
+            }
+            out.push_byte(decoded)
+            i += 3u64
+            continue
+        }
+        if c < 32u8 || c == 127u8 {
+            return .Err(forbidden_err("forbidden_path", "control characters are not allowed in request path"))
+        }
+        if c == 92u8 {
+            return .Err(forbidden_err("forbidden_path", "backslashes are not allowed in request path"))
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    .Ok(out.into_str_lossy())
+}
+
+/// Validates a single decoded HTTP path segment, blocking traversal, hidden dot-entries
+/// (`.engine`, `.git`, `.env`, ...), Windows trailing dots/spaces, and drive/ADS colons.
+priv fn validate_web_path_segment(seg: str) -> Result<(), WebRefusal> {
+    let sb: [u8] = seg
+    if sb.is_empty() {
+        return .Err(forbidden_err("forbidden_path", "empty path segment is not allowed"))
+    }
+    if seg == "." || seg == ".." {
+        return .Err(forbidden_err("forbidden_path", "path traversal is not allowed"))
+    }
+    if sb[0u64] == 46u8 {
+        return .Err(forbidden_err("forbidden_path", "hidden and internal project files are not served"))
+    }
+    let last = sb[sb.len() - 1u64]
+    if last == 46u8 || last == 32u8 {
+        return .Err(forbidden_err("forbidden_path", "path segment may not end with a dot or space"))
+    }
+    for i in 0u64..sb.len() {
+        if sb[i] == 58u8 {
+            return .Err(forbidden_err("forbidden_path", "colons are not allowed in web file paths"))
+        }
+    }
+    .Ok(())
+}
+
+/// Validates and normalizes an HTTP request target path into a safe relative path beneath the
+/// served directory (`/` -> `"index.html"`, `/sub/` -> `"sub/index.html"`).
+///
+/// Strictly rejects `.engine`, `.git`, any dot-prefixed file or directory segment, `..` traversal
+/// (raw or percent-encoded such as `%2e%2e` or `%2eengine`), encoded slashes (`%2f`), backslashes
+/// (`\` or `%5c`), NUL/control characters, double slashes, colons, and trailing dots/spaces.
+pub fn sanitize_web_static_rel_path(raw_path: str) -> Result<str, WebRefusal> {
+    let stripped = strip_http_query(raw_path)
+    let decoded = decode_http_path_strict(stripped)?
+    if decoded.len() == 0u64 || decoded == "/" {
+        return .Ok("index.html")
+    }
+    let db: [u8] = decoded
+    let rel = if db[0u64] == 47u8 {
+        std.text.from_utf8_lossy(db[1u64..db.len()])
+    } else {
+        decoded.clone()
+    }
+    if rel.len() == 0u64 {
+        return .Ok("index.html")
+    }
+    if rel.starts_with("/") {
+        return .Err(forbidden_err("forbidden_path", "leading double slashes are not allowed"))
+    }
+    let trailing_slash = rel.ends_with("/")
+    let core = if trailing_slash {
+        let rb: [u8] = rel
+        std.text.from_utf8_lossy(rb[0u64..(rb.len() - 1u64)])
+    } else {
+        rel.clone()
+    }
+    if core.len() == 0u64 {
+        return .Err(forbidden_err("forbidden_path", "empty path segment is not allowed"))
+    }
+    let segs = core.split("/")
+    for i in 0u64..segs.len() {
+        validate_web_path_segment(segs[i])?
+    }
+    if trailing_slash {
+        .Ok("${core}/index.html")
+    } else {
+        .Ok(core)
+    }
+}
+
+/// Checks whether an HTTP request path targets a forbidden static path (`.engine`, `.git`,
+/// hidden dot-files, traversal, percent-encoded escapes, backslashes, or control characters).
+/// Returns `.None` when the path is safe.
+pub fn refuse_web_static_path(raw_path: str) -> Option<WebRefusal> {
+    match sanitize_web_static_rel_path(raw_path) {
+        .Ok(_) => .None
+        .Err(refusal) => .Some(refusal)
+    }
+}
+
+/// Whether `resolved_path` lies strictly within `resolved_root` on a directory boundary
+/// (preventing `/tmp/app2/file` from matching `/tmp/app`).
+pub fn is_path_within_root(resolved_path: str, resolved_root: str) -> bool {
+    let p_norm = resolved_path.replace("\\", "/")
+    let r_raw = resolved_root.replace("\\", "/")
+    let rb_all: [u8] = r_raw
+    let r_len = rb_all.len()
+    while r_len > 1u64 && rb_all[r_len - 1u64] == 47u8 {
+        r_len -= 1u64
+    }
+    if r_len == 0u64 { return false }
+    let r_norm = std.text.from_utf8_lossy(rb_all[0u64..r_len])
+    let p: [u8] = p_norm
+    let r: [u8] = r_norm
+    if p.len() <= r.len() { return false }
+    if !std.bytes.starts_with(p, r) { return false }
+    r[r.len() - 1u64] == 47u8 || p[r.len()] == 47u8
+}
+
+/// Resolves an HTTP request path to a regular, non-symlink file strictly inside `serve_root`,
+/// rejecting `.engine`, `.git`, hidden dot-entries, path traversal, symlinks (both escaping and
+/// intra-root), and directories.
+pub fn resolve_web_static_file(serve_root: str, raw_path: str) -> Result<str, WebRefusal> needs { std.sys.Fs } {
+    let rel = sanitize_web_static_rel_path(raw_path)?
+    let canon_root = std.sys.Fs.resolve(serve_root) catch {
+        std.sys.IoError { .. } => return .Err(not_found_err("served root is unavailable"))
+    }
+    // Walk every component via lstat to reject symlinks before following them (`project::local`).
+    let segs = rel.split("/")
+    let cur = canon_root.clone()
+    for i in 0u64..segs.len() {
+        let sep = if cur.ends_with("/") || cur.ends_with("\\") { "" } else { "/" }
+        cur = "${cur}${sep}${segs[i]}"
+        let st = std.sys.Fs.lstat(cur) catch {
+            std.sys.IoError { .. } => return .Err(not_found_err("not found: ${rel}"))
+        }
+        if st.kind is std.sys.FileKind.Symlink {
+            return .Err(forbidden_err("symlink_forbidden", "symbolic links are not served"))
+        }
+    }
+    let canon_full = std.sys.Fs.resolve(cur) catch {
+        std.sys.IoError { .. } => return .Err(not_found_err("not found: ${rel}"))
+    }
+    if !is_path_within_root(canon_full, canon_root) {
+        return .Err(forbidden_err("forbidden_path", "requested file resolves outside served root"))
+    }
+    // Re-check resolved relative segments so directory junctions or mounts cannot reach hidden paths.
+    let full_norm = canon_full.replace("\\", "/")
+    let root_norm = canon_root.replace("\\", "/")
+    let rb: [u8] = root_norm
+    let r_end = rb.len()
+    while r_end > 1u64 && rb[r_end - 1u64] == 47u8 { r_end -= 1u64 }
+    let fb: [u8] = full_norm
+    let start_idx = if r_end < fb.len() && fb[r_end] == 47u8 { r_end + 1u64 } else { r_end }
+    if start_idx < fb.len() {
+        let resolved_rel = std.text.from_utf8_lossy(fb[start_idx..fb.len()])
+        let rsegs = resolved_rel.split("/")
+        for i in 0u64..rsegs.len() {
+            validate_web_path_segment(rsegs[i])?
+        }
+    }
+    let fin = std.sys.Fs.stat(canon_full) catch {
+        std.sys.IoError { .. } => return .Err(not_found_err("not found: ${rel}"))
+    }
+    if !(fin.kind is std.sys.FileKind.File) {
+        return .Err(not_found_err("not found: ${rel}"))
+    }
+    .Ok(canon_full)
+}
+
+/// Resolves a static file strictly against an explicit manifest allowlist (`pack::serve` 1:1).
+/// Forbidden paths return `403`, paths not present in `allowed_rel_paths` return `404`.
+pub fn resolve_web_static_file_allowlisted(
+    serve_root: str,
+    raw_path: str,
+    allowed_rel_paths: [str],
+) -> Result<str, WebRefusal> needs { std.sys.Fs } {
+    let rel = sanitize_web_static_rel_path(raw_path)?
+    let listed = false
+    for i in 0u64..allowed_rel_paths.len() {
+        if allowed_rel_paths[i] == rel {
+            listed = true
+            break
+        }
+    }
+    if !listed {
+        return .Err(not_found_err("not found: ${rel}"))
+    }
+    resolve_web_static_file(serve_root, raw_path)
+}
+
+/// Safe multi-root preview asset resolver for `targets/pe/src/daemon.blood`: checks `serve_dir`,
+/// `serve_dir/target/client`, `repo_root/target/client`, and `repo_root` with full path/dotfile/symlink
+/// confinement. Any `403` refusal short-circuits immediately; `404` continues to the next root.
+pub fn resolve_web_preview_file(
+    serve_dir: str,
+    repo_root: str,
+    raw_path: str,
+) -> Result<str, WebRefusal> needs { std.sys.Fs } {
+    let _ = sanitize_web_static_rel_path(raw_path)?
+    let roots: [str; 4] = [
+        serve_dir.clone(),
+        "${serve_dir}/target/client",
+        "${repo_root}/target/client",
+        repo_root.clone(),
+    ]
+    let last_err = not_found_err("not found")
+    for i in 0u64..4u64 {
+        match resolve_web_static_file(roots[i], raw_path) {
+            .Ok(found) => return .Ok(found)
+            .Err(refusal) => {
+                if refusal.status == 403u32 { return .Err(refusal) }
+                last_err = refusal
+            }
+        }
+    }
+    .Err(last_err)
 }
 
 /// Whether `clean_path`, without its query, is a command and not a file.
@@ -59,8 +317,11 @@ pub fn is_web_command(method: str, clean_path: str) -> bool {
 /// Checks one request to the service at `127.0.0.1:port`. `.None` lets it through.
 ///
 /// - Files and `GET /api/status` need the right `Host`.
+/// - Static files are strictly checked against `.engine`, `.git`, hidden dot-entries, path
+///   traversal (raw or percent-encoded), backslashes, and control characters.
 /// - Everything else under `/api` also needs an `Origin` that is this address or missing,
-///   `Authorization: Bearer TOKEN`, and `Content-Type: application/json` if it has a body.
+///   `Authorization: Bearer TOKEN`, `Content-Type: application/json` if it has a body, and
+///   a clean non-traversal path.
 pub fn refuse_web_request(req: HttpRequest, port: u16, token: str) -> Option<WebRefusal> {
     let host = match header_value(req, "host") {
         .One { value } => ascii_lower(value)
@@ -71,7 +332,11 @@ pub fn refuse_web_request(req: HttpRequest, port: u16, token: str) -> Option<Web
     if !usual && host != "127.0.0.1:${port}" && host != "localhost:${port}" {
         return forbidden("wrong_host", "This service answers only to 127.0.0.1 and localhost with its port")
     }
-    if !is_web_command(req.method, strip_http_query(req.path)) { return .None }
+    let clean_path = strip_http_query(req.path)
+    if !is_web_command(req.method, clean_path) {
+        if clean_path == "/api/status" { return .None }
+        return refuse_web_static_path(req.path)
+    }
 
     match header_value(req, "origin") {
         .Missing => {}
@@ -105,7 +370,8 @@ pub fn refuse_web_request(req: HttpRequest, port: u16, token: str) -> Option<Web
             })
         }
     }
-    .None
+    // Reject path traversal smuggled under `/api/...` (e.g. `/api/../.engine/venom.sqlite`).
+    refuse_web_static_path(req.path)
 }
 
 /// What goes with a page that holds the token: another website may neither show it in a frame nor

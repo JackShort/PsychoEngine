@@ -161,6 +161,16 @@ pub struct BouncePiece {
     pub fills: Vec<BoxFill> = Vec.new<BoxFill>()
     /// For a skin
     pub joints: Vec<SkinBox> = Vec.new<SkinBox>()
+    /// Prominent regions with distinct centers, for large articulated skins on compact.
+    pub compact_joints: Vec<SkinBox> = Vec.new<SkinBox>()
+}
+
+/// The bind dimensions in world units are independent of both pose and camera.
+fn BouncePiece.probe_budget(b: BouncePiece, world: pe_math.Mat4, ordinary: u64, available: u64) -> u64 {
+    if ordinary == available || b.compact_joints.len() < 2u64 { return ordinary }
+    let d = b.rest.hi.sub(b.rest.lo)
+    let span = pe_math.vec3(world.x_axis.truncate().length_squared(), world.y_axis.truncate().length_squared(), world.z_axis.truncate().length_squared()).mul(d).mul(d)
+    if span.min_element() >= 36.0f32 { available } else { ordinary }
 }
 
 /// A piece whose triangles are still to come.
@@ -189,7 +199,7 @@ priv fn BouncePiece.measure_fill(mut b: BouncePiece, p: art.Piece, s: art.Visual
 
 /// Finds out what each joint moves. Probes meet the triangles that follow one joint most, so that a raised
 /// arm does not block the whole space between hand and feet.
-priv fn BouncePiece.measure_skin(mut b: BouncePiece, joints: u64, s: art.VisualStream, range: [u32; 2]) {
+fn BouncePiece.measure_skin(mut b: BouncePiece, joints: u64, s: art.VisualStream, range: [u32; 2]) {
     let bins = Vec.filled<SkinRegion>(joints, SkinRegion {})
     let first = range[0u64].to_u64()
     for t in 0u64..range[1u64].to_u64() / 3u64 {
@@ -235,6 +245,22 @@ priv fn BouncePiece.measure_skin(mut b: BouncePiece, joints: u64, s: art.VisualS
     // Equal ones stay in the order of the joints.
     large.sort_by({ x: u32, y: u32 => art.total_order(bins[y.to_u64()].twice).cmp(art.total_order(bins[x.to_u64()].twice)) })
     large.truncate(SKIN_BOXES)
+    b.compact_joints.clear()
+    for bone in large {
+        let zone = bins[bone.to_u64()]
+        let center = zone.span.lo.add(zone.span.hi).scale(0.5f32)
+        let inside = false
+        for other in b.compact_joints {
+            if center.sub(other.span.lo).min_element() >= 0.0f32 && other.span.hi.sub(center).min_element() >= 0.0f32 {
+                inside = true
+                break
+            }
+        }
+        if inside { continue }
+        b.compact_joints.push(SkinBox { joint: bone, span: zone.span, covers: zone.covers() })
+        if b.compact_joints.len() == 5u64 { break }
+    }
+    b.compact_joints.sort_by({ a: SkinBox, b: SkinBox => a.joint.cmp(b.joint) })
     large.sort_by({ x: u32, y: u32 => x.cmp(y) })
     b.joints = [SkinBox { joint: i, span: bins[i.to_u64()].span, covers: bins[i.to_u64()].covers() } for i in large]
 }

@@ -1,0 +1,125 @@
+/// Native shipping uses the scripts of the selected sealed build. Neither a
+/// stale checkout nor a writable development cache may choose executable bytes.
+namespace engine
+
+priv fn DesktopTarget.game_triple(target: DesktopTarget) -> str {
+    let cpu = if target.arm64 { "aarch64" } else { "x86_64" }
+    match target.os {
+        .Macos => "${cpu}-apple-darwin"
+        .Windows => "${cpu}-pc-windows-msvc"
+        .Linux => "${cpu}-unknown-linux-gnu"
+    }
+}
+
+priv fn DesktopTarget.game_library(target: DesktopTarget, stamp: pe_script.NativeGameStamp) -> str {
+    let ext = match target.os {
+        .Macos => ".dylib"
+        .Windows => ".dll"
+        .Linux => ".so"
+    }
+    "${stamp.cache_key}${ext}"
+}
+
+priv fn DesktopTarget.game_image(target: DesktopTarget, bytes: [u8]) -> bool {
+    let .Some((platform,library)) = identify_binary(bytes) else { return false }
+    // ELF PIE launchers and shared objects both have ET_DYN headers.
+    platform==target && if target.os==.Linux { bytes[16u64]==3u8 && bytes[17u64]==0u8 } else { library }
+}
+
+fn stage_shipping_folder(parent: str, purpose: str) -> Result<str, EngineFault> needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(parent) catch {
+        _ => return .Err(EngineFault.new("io_error","Cannot create the native export parent '${parent}'"))
+    }
+    let (pid,nonce) = std.sys.Fs.temp_seed(purpose)
+    let stage = "${parent}/.pe-${purpose}-${pid}-${nonce}"
+    std.sys.Fs.create_dir_mode(stage, 448u32) catch {
+        _ => return .Err(EngineFault.new("io_error","Cannot create a private export folder in '${parent}'"))
+    }
+    .Ok(move stage)
+}
+
+fn bind_exported_game(
+    mut image: [u8],
+    target: DesktopTarget,
+    directory: str,
+    world_bytes: [u8],
+    needs_game: bool,
+) -> Result<Option<(str,str)>,EngineFault> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match pe_script.native_game_in_image(image) {
+        .Ok(.None) => {}
+        .Ok(.Some(_)) => return .Err(EngineFault.new("verify_failed","This player already belongs to another native export"))
+        .Err(why) => return .Err(EngineFault.new("verify_failed",why))
+    }
+    let reading = world.read_world(std.text.from_utf8_lossy(world_bytes))
+    if !project_uses_compiled_pe_frame(reading.project) {
+        if needs_game { return .Err(EngineFault.new("verify_failed","The sealed game has no matching typed script sources")) }
+        return .Ok(.None)
+    }
+    let scripts = match project_game_scripts(reading.project) {
+        .Ok(s) => move s
+        .Err(why) => return .Err(EngineFault.new("confinement_denied","Invalid native game scripts: ${why}"))
+    }
+    let project = reading.project.game.id
+    let dir = std.sys.Fs.resolve(directory) catch {
+        _ => return .Err(EngineFault.new("io_error","Cannot resolve the native export staging folder"))
+    }
+    let cache = stage_shipping_folder(dir,"game")?
+    defer { let _ = try std.sys.Fs.remove_tree(cache) }
+    let opts = pe_script.CompileOptions.default(cache, project, "")
+    if target != DesktopTarget.host() { opts.target = target.game_triple() }
+    let compiled = match pe_script.compile_game(opts,scripts) {
+        .Ok(built) => move built
+        .Err(why) => return .Err(EngineFault.new("script_compile_failed","Native ${target.label()} game compile failed: ${why}"))
+    }
+    if compiled.cache_hit {
+        return .Err(EngineFault.new("verify_failed","Unexpected cached native library in an empty compiler folder"))
+    }
+    let st = std.sys.Fs.lstat(compiled.path) catch {
+        _ => return .Err(EngineFault.new("io_error","Compiler emitted no native game library"))
+    }
+    if !(st.kind is std.sys.FileKind.File) || st.len==0u64 || st.len>536870912u64 {
+        return .Err(EngineFault.new("verify_failed","The compiler did not produce a regular native library"))
+    }
+    let bytes = std.sys.Fs.read(compiled.path) catch {
+        _ => return .Err(EngineFault.new("io_error","Cannot read the compiled native game"))
+    }
+    if !target.game_image(bytes.view_of()) {
+        return .Err(EngineFault.new("script_compile_failed","Compiler did not emit a ${target.label()} library"))
+    }
+    let stamp = pe_script.NativeGameStamp {
+        source: scripts.ship_identity(project)
+        cache_key: compiled.cache_key
+        sha256: pe_codec.sha256(bytes.view_of())
+    }
+    if stamp.bind(mut image) is .Err(why) { return .Err(EngineFault.new("verify_failed",why)) }
+    let name = target.game_library(stamp)
+    write_export_file_disk(directory,name,bytes.view_of())?
+    .Ok(.Some((move name,stamp.sha256.clone())))
+}
+
+fn verify_zipped_guest(
+    target: DesktopTarget,
+    program: str,
+    files: pe_codec.SortedMap<Vec<u8>>,
+) -> Result<(),EngineFault> {
+    let .Some(bytes) = files.get_view(program) else {
+        return .Err(EngineFault.new("verify_failed","Missing executable '${program}'"))
+    }
+    let stamp = match pe_script.native_game_in_image(bytes.view_of()) {
+        .Ok(.None) => return .Ok(())
+        .Ok(.Some(g)) => move g
+        .Err(why) => return .Err(EngineFault.new("verify_failed",why))
+    }
+    let file = target.game_library(stamp)
+    let path = match rsplit_once_byte(program,47u8) {
+        .Some((dir,_)) => "${dir}/${file}"
+        .None => file.clone()
+    }
+    let .Some(data) = files.get_view(path) else {
+        return .Err(EngineFault.new("verify_failed","Missing native game library '${path}'"))
+    }
+    if pe_codec.sha256(data.view_of())!=stamp.sha256 || !target.game_image(data.view_of()) {
+        return .Err(EngineFault.new("verify_failed","'${path}' does not belong to this native program"))
+    }
+    .Ok(())
+}

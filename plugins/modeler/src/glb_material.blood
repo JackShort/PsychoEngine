@@ -1,0 +1,155 @@
+/// Portable texture pages have glTF channel order and share one image across
+/// all uses of the same atlas. Shrinking affects the export only.
+namespace pe_modeler
+
+priv struct GlbPaint {
+    slot:u32
+    color:u64
+    normal:u64
+    orm:u64
+    glow:Option<u64> = .None
+    colour_only:bool = false
+}
+
+priv fn glb_png(mut out:GlbArchive,name:str,src:[u8],n:u64,rgba:bool,limit:u64)->u64 {
+    let edge=std.num.min(n,limit)
+    let png=Vec.new<u8>()
+    if n==edge {
+        png=if rgba {kernel.finish.rgba(n,src)} else {kernel.finish.rgb(n,src)}
+    } else {
+        let pixels=Vec.with_capacity<u8>(n*n*4)
+        if rgba {glb_add(mut pixels,src)} else {
+            for i in 0..n*n {
+                pixels.push(src[i*3]);pixels.push(src[i*3+1]);pixels.push(src[i*3+2]);pixels.push(255u8)
+            }
+        }
+        let small=art.vt_resize_rgba_triangle(pixels,n.to_u32(),n.to_u32(),edge.to_u32(),edge.to_u32())
+        if rgba {png=kernel.finish.rgba(edge,small)}
+        else {
+            let rgb=Vec.with_capacity<u8>(edge*edge*3)
+            for i in 0..edge*edge {rgb.push(small[i*4]);rgb.push(small[i*4+1]);rgb.push(small[i*4+2])}
+            png=kernel.finish.rgb(edge,rgb)
+        }
+        let entry=Fields.new()
+        entry.put("name",name)
+        entry.put("from",[n,n])
+        entry.put("to",[edge,edge])
+        out.smaller.push(entry.text())
+    }
+    let index=out.images.len()
+    out.images.push(GlbImage{name:name.clone(),size:[edge,edge],png:move png})
+    out.textures.push("{\"source\":$index}")
+    index
+}
+
+priv fn glb_paint(mut out:GlbArchive,set:MeshSet,model:Option<kernel.Model>,limit:u64)->Vec<GlbPaint> fails { pe_plugin.PluginError } {
+    let pages=Vec.new<GlbPaint>()
+    if model is .Some(m) {
+        if m.finish is .Some(f) {
+            let edge=f.image.size()
+            let color=glb_png(mut out,"baseColor",f.image.bytes(.Color),edge,false,limit)
+            let normal=glb_png(mut out,"normal",f.image.bytes(.Normal),edge,false,limit)
+            let orm=glb_png(mut out,"metallicRoughness",f.image.bytes(.Orm),edge,false,limit)
+            let glow:Option<u64> = if f.image.glows() {.Some(glb_png(mut out,"emissive",f.image.bytes(.Glow),edge,false,limit))} else {.None}
+            pages.push(GlbPaint{slot:0u32,color,normal,orm,glow})
+        }
+        for p in set.pieces {
+            let .Some(kind)=p.coat else {continue}
+            let .Some(f)=p.finish else {continue}
+            let .Some(slot)=f.texture else {continue}
+            if for page in pages {if page.slot==slot {break true}} else {false} {continue}
+            let pic=kernel.coat.Picture.of(kind)
+            let rgba=coat_rgba(pic)
+            let color=glb_png(mut out,p.material_name,rgba,pic.edge,true,limit)
+            pages.push(GlbPaint{slot,color,normal:0,orm:0,colour_only:true})
+        }
+        return pages
+    }
+    for raw in set.maps {
+        let spans=art.parse_material_stream(raw) catch {e=>fail pe_plugin.refused("bad_texture","Stored material stream: $e","{}")}
+        for span in spans {
+            let finer=for other in spans {if other.slot==span.slot && other.edge>span.edge {break true}} else {false}
+            if finer {continue}
+            let done=for page in pages {if page.slot==span.slot {break true}} else {false}
+            if done {continue}
+            let tile=art.decode_material_tile(raw,span) catch {e=>fail pe_plugin.refused("bad_texture","Stored image: $e","{}")}
+            let edge=tile.edge.to_u64()
+            let normals=Vec.with_capacity<u8>(edge*edge*3)
+            let masks=Vec.with_capacity<u8>(edge*edge*3)
+            for i in 0..edge*edge {
+                let x=tile.response[i*4]
+                let y=tile.response[i*4+1]
+                let dx=x.to_f32()/127.5f32-1.0f32
+                let dy=y.to_f32()/127.5f32-1.0f32
+                let z=std.f32.sqrt(pe_math.f32_max(0.0f32,1.0f32-dx*dx-dy*dy))
+                normals.push(x);normals.push(y);normals.push(std.f32.round((z+1.0f32)*127.5f32).to_u8())
+                masks.push(255u8);masks.push(tile.response[i*4+2]);masks.push(tile.response[i*4+3])
+            }
+            let color=glb_png(mut out,"baseColor",tile.color,edge,true,limit)
+            let normal=glb_png(mut out,"normal",normals,edge,false,limit)
+            let orm=glb_png(mut out,"metallicRoughness",masks,edge,false,limit)
+            pages.push(GlbPaint{slot:span.slot,color,normal,orm})
+        }
+    }
+    pages
+}
+
+priv fn glb_texture(index:u64)->str {"{\"index\":$index}"}
+
+priv fn glb_material(mut out:GlbArchive,p:MeshPiece,model:Option<kernel.Model>,pages:[GlbPaint])->u64 {
+    let material=Fields.new()
+    material.put("name",p.material_name)
+    let pbr=Fields.new()
+    let finish=p.finish.clone() ?? art.Finish{color:p.color,roughness:p.roughness,metallic:p.metallic}
+    let page=for i in 0..pages.len() {if finish.texture==.Some(pages[i].slot) {break i}} else {pages.len()}
+    let textured=page<pages.len()
+    let atlas=textured && !pages[page].colour_only
+    pbr.put("baseColorFactor",finish.color)
+    pbr.put("metallicFactor",if atlas {1.0f32} else {finish.metallic})
+    pbr.put("roughnessFactor",if atlas {1.0f32} else {finish.roughness})
+    let glow=finish.glow
+    if textured {pbr.raw("baseColorTexture",glb_texture(pages[page].color))}
+    if p.coat is .Some(kind) && kind!=.Scales && kind!=.Shingles {material.put("doubleSided",true)}
+    if atlas {
+        let maps=pages[page]
+        pbr.raw("metallicRoughnessTexture",glb_texture(maps.orm))
+        material.raw("occlusionTexture",glb_texture(maps.orm))
+        material.raw("normalTexture",glb_texture(maps.normal))
+        if maps.glow is .Some(emission) {material.raw("emissiveTexture",glb_texture(emission));glow=[1.0f32;3]}
+    }
+    material.raw("pbrMetallicRoughness",pbr.text())
+    if finish.blend || finish.color[3]<0.999f32 {material.put("alphaMode","BLEND")}
+    else if finish.cutoff>0.0f32 {material.put("alphaMode","MASK");material.put("alphaCutoff",finish.cutoff)}
+    let extensions=Fields.new()
+    let strength=pe_math.f32_max(glow[0],pe_math.f32_max(glow[1],glow[2]))
+    if strength>0.0f32 {
+        if strength>1.0f32 {
+            for k in 0..3 {glow[k]/=strength}
+            extensions.raw("KHR_materials_emissive_strength","{\"emissiveStrength\":$strength}")
+            if !out.used.contains("KHR_materials_emissive_strength") {out.used.push("KHR_materials_emissive_strength")}
+        }
+        material.put("emissiveFactor",glow)
+    }
+    let spec:Option<recipe.DocMaterial> = if model is .Some(m) && p.material_index.to_u64()<m.materials.len() {
+        .Some(m.materials[p.material_index.to_u64()].clone())
+    } else {.None}
+    glb_layers(mut out,mut extensions,finish,spec)
+    let extras=Fields.new()
+    if spec is .Some(own) && (own.preset is .Some(_) || !own.settings.is_empty() || own.shared is .Some(_)) {
+        let details=Fields.new()
+        if own.preset is .Some(name) {details.put("preset",name)}
+        details.put("settings",own.settings)
+        if own.shared is .Some(name) {details.put("shared",name)}
+        extras.raw("modeler",details.text())
+    }
+    if finish.shading is .Some(s) {
+        extras.raw("psychoengine","{\"shading\":${s.to_json()},\"version\":1}")
+    }
+    if !extras.is_empty() {material.raw("extras",extras.text())}
+    if !extensions.is_empty() {material.raw("extensions",extensions.text())}
+    let key=material.text()
+    for i in 0..out.materials.len() {if key==out.materials[i] {return i}}
+    let index=out.materials.len()
+    out.materials.push(move key)
+    index
+}

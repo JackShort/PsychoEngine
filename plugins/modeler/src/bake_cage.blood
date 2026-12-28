@@ -1,0 +1,191 @@
+/// A cage follows the mean angle-weighted normal of each welded point.
+/// Its reach comes from the detailed surface's actual displacement on both
+/// sides. Front faces and matching moving pieces take precedence.
+namespace pe_modeler
+
+@derive(Copy)
+priv struct BakeFace {
+    piece:u64
+    local:u64
+    tri:[u32;3]
+    normal:Vec3
+}
+priv struct BakeSurface {
+    behind:Option<LevelBehind> = .None
+    bends:Vec<[f32;3]> = []
+    faces:Vec<BakeFace>
+    corners:Vec<[Vec3;3]>
+    scene:kernel.finish.Scene
+    size:f32
+}
+priv fn bake_surface(set:MeshSet)->BakeSurface {
+    let faces=Vec.with_capacity<BakeFace>(set.triangle_count())
+    let corners=Vec.with_capacity<[Vec3;3]>(set.triangle_count())
+    for i in 0..set.pieces.len() {
+        let p=set.pieces[i]
+        for j in 0..p.triangles.len() {
+            let tri=p.triangles[j]
+            let a=kernel.single.of(p.positions[tri[0].to_u64()])
+            let b=kernel.single.of(p.positions[tri[1].to_u64()])
+            let c=kernel.single.of(p.positions[tri[2].to_u64()])
+            let normal=kernel.single.normalize_or(Vec3.cross(b-a,c-a),Vec3.ZERO)
+            corners.push([a,b,c])
+            faces.push(BakeFace{piece:i,local:j,tri,normal})
+        }
+    }
+    let scene=kernel.finish.Scene.new(corners)
+    let size=if set.bounds() is .Some(b) {kernel.max(1.0e-6,b.size().length()).to_f32()} else {1.0f32}
+    BakeSurface{faces:move faces,corners:move corners,scene:move scene,size}
+}
+
+priv struct BakeCage {
+    point:Vec<Vec<u32>>
+    ways:Vec<Vec3>
+    above:Vec<f32>
+    inside:Vec<f32>
+    beyond:f32
+    max_out:f32
+    max_in:f32
+}
+
+priv fn bake_cage(low:MeshSet,surface:BakeSurface,high:MeshSet,source:BakeSurface,apart:bool,extrude:Option<f32>,reach:Option<f32>)->BakeCage {
+    let positions=Vec.new<DVec3>()
+    for p in low.pieces {for v in p.positions {positions.push(v)}}
+    let welded=mesh_point_ids(positions)
+    let point=Vec.new<Vec<u32>>()
+    let offset=0u64
+    for p in low.pieces {
+        point.push([welded[offset+i] for i in 0..p.positions.len()])
+        offset+=p.positions.len()
+    }
+    let ways=Vec.filled<Vec3>(positions.len(),Vec3.ZERO)
+    for t in 0..surface.faces.len() {
+        let f=surface.faces[t]
+        let v=surface.corners[t]
+        for k in 0..3 {
+            let at=point[f.piece][f.tri[k].to_u64()].to_u64()
+            let angle=kernel.angle_between(kernel.single.wide(v[(k+1)%3]-v[k]),kernel.single.wide(v[(k+2)%3]-v[k]))
+            if std.f64.is_finite(angle) {ways[at]=ways[at]+f.normal*angle.to_f32()}
+        }
+    }
+    for i in 0..point.len() {
+        for k in 0..point[i].len() {
+            let at=point[i][k].to_u64()
+            if ways[at].length_squared()<1.0e-6f32 {ways[at]=kernel.single.of(low.pieces[i].normals[k])}
+        }
+    }
+    let above=Vec.filled<f32>(positions.len(),0.0f32)
+    let inside=above.clone()
+    let gaps=Vec.new<(u64,f32,f32)>()
+    let most=source.size*0.1f32
+    for t in 0..source.faces.len() {
+        let f=source.faces[t]
+        let q=source.corners[t]
+        let cross=Vec3.cross(q[1]-q[0],q[2]-q[0])
+        for k in 0..4 {
+            let p=if k==3 {kernel.single.over(q[0]+q[1]+q[2],3.0f32)} else {q[k]}
+            let near=surface.scene.closest_where(p,most,|j:u32|->bool {
+                let other=surface.faces[j.to_u64()]
+                Vec3.dot(f.normal,other.normal)>0.2f32 && (!apart || low.pieces[other.piece].name==high.pieces[f.piece].name)
+            })
+            if near is .Some(hit) {
+                let neighbor=surface.faces[hit.triangle.to_u64()]
+                let h=if Vec3.dot(p-hit.point,neighbor.normal)<0.0f32 {-hit.distance} else {hit.distance}
+                for id in neighbor.tri {
+                    let at=point[neighbor.piece][id.to_u64()].to_u64()
+                    above[at]=kernel.single.max(above[at],h)
+                    inside[at]=kernel.single.max(inside[at],-h)
+                }
+                if k==3 {gaps.push((hit.triangle.to_u64(),h,cross.length()))}
+            }
+        }
+    }
+    let least=source.size*0.0005f32
+    let max_out=0.0f32
+    let max_in=0.0f32
+    for i in 0..ways.len() {
+        ways[i]=kernel.single.normalize_or(ways[i],Vec3.Y)
+        above[i]=extrude ?? kernel.single.min(above[i]*1.5f32+least,most)
+        inside[i]=reach ?? (inside[i]*3.0f32+least*4.0f32)
+        max_out=kernel.single.max(max_out,above[i])
+        max_in=kernel.single.max(max_in,inside[i])
+    }
+    let area=0.0
+    let outside=0.0
+    for (i,h,weight) in gaps {
+        let f=surface.faces[i]
+        let lift=0.0f32
+        for v in f.tri {lift=kernel.single.max(lift,above[point[f.piece][v.to_u64()].to_u64()])}
+        area+=weight.to_f64()
+        if h>lift {outside+=weight.to_f64()}
+    }
+    let beyond=(outside/kernel.max(area,1.0e-30)).to_f32()
+    BakeCage{point:move point,ways:move ways,above:move above,inside:move inside,beyond,max_out,max_in}
+}
+
+@derive(Copy)
+priv struct BakeFound {
+    face:u64
+    shares:Vec3
+    place:Vec3
+    height:f32
+    front:bool
+    met:bool
+}
+
+priv fn bake_shares(c:[Vec3;3],p:Vec3)->Vec3 {
+    let n=Vec3.cross(c[1]-c[0],c[2]-c[0])
+    let z=1.0f32/kernel.single.max(n.length_squared(),1.0e-30f32)
+    let u=kernel.single.share(Vec3.dot(Vec3.cross(c[1]-p,c[2]-p),n)*z)
+    let v=kernel.single.share(Vec3.dot(Vec3.cross(c[2]-p,c[0]-p),n)*z)
+    Vec3.new(u,v,kernel.single.max(0.0f32,1.0f32-u-v))
+}
+
+priv fn bake_cast(point:Vec3,up:Vec3,w:Vec3,low:BakeFace,cage:BakeCage,high:MeshSet,target:str,source:BakeSurface,apart:bool)->BakeFound {
+    let direction=Vec3.ZERO
+    let from=source.size*1.0e-5f32
+    let inside=0.0f32
+    let weights=w.to_array()
+    for k in 0..3 {
+        let at=cage.point[low.piece][low.tri[k].to_u64()].to_u64()
+        direction=direction+cage.ways[at]*weights[k]
+        from+=cage.above[at]*weights[k]
+        inside+=cage.inside[at]*weights[k]
+    }
+    let way=kernel.single.normalize_or(direction,up)
+    let limit=from+inside
+    let matches=|t:u32|->bool {!apart || high.pieces[source.faces[t.to_u64()].piece].name==target}
+    let candidate:Option<BakeFound> = .None
+    for back in [false,true] {
+        if source.scene.first(point+way*from,-way,limit,|t:u32,front:bool|->bool {(front || back) && matches(t)}) is .Some(h) {
+            let height=from-h.distance
+            let shares=Vec3.new(1.0f32-h.at[0]-h.at[1],h.at[0],h.at[1])
+            candidate=.Some(BakeFound{face:h.triangle.to_u64(),shares,place:point+way*height,height,front:h.front,met:true})
+            break
+        }
+    }
+    if Vec3.dot(way,up)<0.95f32 {
+        let side=if candidate is .Some(f) {!f.front || Vec3.dot(source.faces[f.face].normal,up)<0.5f32} else {true}
+        let facing=|t:u32|->bool {Vec3.dot(source.faces[t.to_u64()].normal,up)>0.97f32 && matches(t)}
+        let straight=source.scene.first(point+up*from,-up,limit,|t:u32,front:bool|->bool {front && matches(t)})
+        if straight is .Some(h) && facing(h.triangle) {
+            let normal=source.faces[h.triangle.to_u64()].normal
+            if side || (candidate is .Some(f) && Vec3.dot(normal,source.faces[f.face].normal)>0.9999f32) {
+                let place=point+up*(from-h.distance)
+                let shares=Vec3.new(1.0f32-h.at[0]-h.at[1],h.at[0],h.at[1])
+                return BakeFound{face:h.triangle.to_u64(),shares,place,height:Vec3.dot(place-point,way),front:true,met:true}
+            }
+        } else if side && source.scene.closest_where(point,limit,facing) is .Some(hit) {
+            let face=hit.triangle.to_u64()
+            return BakeFound{face,shares:bake_shares(source.corners[face],hit.point),place:hit.point,height:Vec3.dot(hit.point-point,way),front:true,met:true}
+        }
+    }
+    if candidate is .Some(f) {return f}
+    let nearest=source.scene.closest_where(point,source.size,|t:u32|->bool {Vec3.dot(source.faces[t.to_u64()].normal,way)>0.2f32 && matches(t)})
+    if nearest is .None {nearest=source.scene.closest_where(point,std.f32.INFINITY,matches)}
+    if nearest is .Some(hit) {
+        let face=hit.triangle.to_u64()
+        return BakeFound{face,shares:bake_shares(source.corners[face],hit.point),place:hit.point,height:Vec3.dot(hit.point-point,way),front:true,met:false}
+    }
+    BakeFound{face:0,shares:Vec3.X,place:point,height:0.0f32,front:true,met:false}
+}

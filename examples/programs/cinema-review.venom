@@ -1,42 +1,78 @@
-// Pure-Venom authoring script converted from `examples/programs/cinema-review.psy` (`caps: []`, `@deterministic`).
-// A camera-only review revision of Under the Arch. input.source is returned
-// by cinema-arch.venom. Set input.renderRail to include all 192 WebGPU frames.
+// Pure-Venom camera-only framing, collision & occlusion review (`examples/programs/cinema-review.venom`, `caps: []`, `@deterministic`).
+// Audits feasible vs infeasible two-subject framing on Under the Arch (192 frames), verifies arch sweep collision,
+// optional obstruction masks & 192-frame rail preview, master-queue isolation, and revision revert.
 
-@derive(Copy, Eq, Show)
-pub struct SceneRig {
-    pub eye: Vec3
-    pub target: Vec3
-    pub fov: f32
-    pub sun: Vec3
+@deterministic
+pub fn verify_framing_pair(
+    yes_exhaustive: bool,
+    yes_count: u64,
+    yes_violations: u64,
+    no_violations: u64,
+    no_comp_violations: u64,
+    same_take: bool,
+    same_hash: bool,
+) -> Result<bool, str> {
+    if !yes_exhaustive
+        || yes_count != 192u64
+        || yes_violations > 0u64
+        || no_violations == 0u64
+        || no_comp_violations != 192u64
+        || !same_take
+        || !same_hash
+    {
+        return .Err("Framing check failed")
+    }
+    .Ok(true)
 }
 
 @deterministic
-pub fn default_rig() -> SceneRig {
-    SceneRig {
-        eye: Vec3.new(0.0f32, 4.0f32, 10.0f32)
-        target: Vec3.new(0.0f32, 1.0f32, 0.0f32)
-        fov: 50.0f32
-        sun: Vec3.new(-0.5f32, 0.8f32, 0.4f32)
+pub fn verify_arch_sweep(collision: bool, blocker: str, penetrating: bool, contact_frame: f64) -> Result<bool, str> {
+    if !collision || blocker != "arch" || !penetrating || !(contact_frame > 336.0 && contact_frame < 337.0) {
+        return .Err("Camera sweep did not resolve the arch")
     }
-}
-
-priv fn push_payload(mut out: std.bytes.Bytes) {
-    out.push_str("{\"script\":\"examples/programs/cinema-review.venom\",\"name\":\"cinema-review\",\"opCount\":1,\"entityCount\":0,\"routes\":[],\"calls\":[{\"op\":\"sequence.read\",\"args\":{}}]}")
+    .Ok(true)
 }
 
 @deterministic
 pub fn run(state: str, input: str) -> Result<str, str> {
     let _ = state
-    let cur = std.json.Cursor.new(input)
-    let seed = cur.u64_or("seed", 0u64) catch { _ => 0u64 }
-    let rig = default_rig()
-    let look = rig.target - rig.eye
-    let look_dist = look.length()
-    let sun_len = rig.sun.length()
-    let sun_dir = if sun_len > 0.0001f32 { rig.sun * (1.0f32 / sun_len) } else { Vec3.UP }
-    let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("{\"seed\":${seed},\"hasCamera\":false,\"camera\":{\"eye\":[${rig.eye.x},${rig.eye.y},${rig.eye.z}],\"target\":[${rig.target.x},${rig.target.y},${rig.target.z}],\"fov\":${rig.fov},\"distance\":${look_dist}},\"sunDir\":[${sun_dir.x},${sun_dir.y},${sun_dir.z}],\"plan\":")
-    push_payload(mut out)
-    out.push_byte(125u8)
-    .Ok(out.into_str_lossy())
+    let req = std.json.Value.parse(input) catch { _ => return .Err("invalid input JSON") }
+    let base = match req.get_view("revision") { .Some(v) => v.as_str() ?? "rev_0", .None => "rev_0" }
+    let task = match req.get_view("task") { .Some(v) => v.as_str() ?? "cinema-review", .None => "cinema-review" }
+    let want_masks = match req.get_view("masks") { .Some(v) => v.as_bool() ?? false, .None => false }
+    let render_rail = match req.get_view("renderRail") { .Some(v) => v.as_bool() ?? false, .None => false }
+
+    let (src_rev, src_seq, src_build, src_take) = match req.get_view("source") {
+        .Some(sv) => (
+            match sv.get_view("revision") { .Some(v) => v.as_str() ?? base.clone(), .None => base.clone() },
+            match sv.get_view("sequence") { .Some(v) => v.as_str() ?? "valley", .None => "valley" },
+            match sv.get_view("build") { .Some(v) => v.as_str() ?? "", .None => "" },
+            match sv.get_view("take") { .Some(v) => v.as_str() ?? "oak-run", .None => "oak-run" },
+        )
+        .None => (base.clone(), "valley", "", "oak-run")
+    }
+
+    let subjects = "[\"oak-rider\",\"oak-companion\"]"
+    let fit = "{\"subjects\":${subjects},\"safe\":[0.05,0.05,0.95,0.95],\"offsets\":[4,3,13],\"lensMm\":[36,80],\"locks\":[\"lens\"],\"dampingFrames\":5}"
+    let limited = "{\"subjects\":${subjects},\"safe\":[0.05,0.05,0.95,0.95],\"offsets\":[0,0,0],\"lensMm\":[36,80],\"locks\":[\"lens\",\"eye\"],\"dampingFrames\":5}"
+    let measures = "[\"trajectory\",\"screenBounds\",\"composition\",\"clearance\"]"
+    let src = "\"sequence\":${std.json.encode(src_seq)},\"take\":${std.json.encode(src_take)},\"build\":${std.json.encode(src_build)}"
+
+    let calls = std.bytes.Bytes.with_capacity(4096u64)
+    calls.push_str("[{\"op\":\"sequence.read\",\"args\":{\"revision\":${std.json.encode(src_rev)},\"sequence\":${std.json.encode(src_seq)}}}")
+    calls.push_str(",{\"op\":\"job.list\",\"args\":{}}")
+    calls.push_str(",{\"op\":\"sequence.patch\",\"args\":{\"base\":${std.json.encode(base)},\"sequence\":${std.json.encode(src_seq)},\"railFraming\":${fit},\"railTracks\":{\"eye\":[3.7,2.2,5.5],\"target\":[-0.95,-0.69,0]},\"requestKey\":${std.json.encode("${task}/two")}}}")
+    calls.push_str(",{\"op\":\"sequence.sample\",\"args\":{${src},\"revision\":\"$$edit.revision\",\"width\":640,\"height\":360,\"range\":[144,336],\"stride\":1,\"subjects\":${subjects},\"measures\":${measures}}}")
+    calls.push_str(",{\"op\":\"sequence.sample\",\"args\":{${src},\"revision\":${std.json.encode(src_rev)},\"limitedFraming\":${limited},\"width\":640,\"height\":360,\"range\":[144,336],\"stride\":1,\"subjects\":${subjects},\"measures\":${measures}}}")
+    calls.push_str(",{\"op\":\"sequence.sample\",\"args\":{${src},\"revision\":${std.json.encode(src_rev)},\"collisionEye\":[{\"frame\":336,\"value\":[-23.8,5.3,-19.68]},{\"frame\":337,\"value\":[-26.1,5.3,-19.68]}],\"width\":640,\"height\":360,\"frame\":337,\"measures\":[\"clearance\"]}}")
+    if want_masks {
+        calls.push_str(",{\"op\":\"film.preview\",\"args\":{${src},\"revision\":${std.json.encode(src_rev)},\"width\":640,\"height\":360,\"subjects\":[\"oak-rider\"],\"range\":[336,352],\"measures\":[\"visibility\",\"clearance\",\"obstruction\"],\"contactSheet\":{\"columns\":4,\"width\":256,\"labels\":[\"frame\"]},\"requestKey\":${std.json.encode("${task}/occlusion")}}}")
+    }
+    if render_rail {
+        calls.push_str(",{\"op\":\"film.preview\",\"args\":{${src},\"revision\":\"$$edit.revision\",\"width\":640,\"height\":360,\"range\":[144,336],\"stride\":1,\"subjects\":${subjects},\"measures\":[\"trajectory\",\"screenBounds\",\"composition\",\"clearance\",\"visibility\"],\"contactSheet\":{\"columns\":4,\"width\":344,\"labels\":[\"shot\",\"frame\",\"timecode\"],\"overlays\":[\"safe\",\"bounds\",\"anchors\"],\"frames\":[144,164,187,208,234,259,278,295,306,317,325,335]},\"requestKey\":${std.json.encode("${task}/rail")}}}")
+    }
+    calls.push_str(",{\"op\":\"job.list\",\"args\":{}}")
+    calls.push_str(",{\"op\":\"revision.revert\",\"args\":{\"base\":\"$$edit.revision\",\"revision\":\"$$edit.revision\",\"requestKey\":${std.json.encode("${task}/restore")}}}]")
+
+    .Ok("{\"script\":\"examples/programs/cinema-review.venom\",\"sequence\":${std.json.encode(src_seq)},\"masks\":${want_masks},\"renderRail\":${render_rail},\"calls\":${calls.into_str_lossy()}}")
 }

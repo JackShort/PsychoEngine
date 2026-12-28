@@ -1,41 +1,53 @@
 /// Small worlds that `main` played too (`tests/fixtures/physics-scenes`), compared with it number
 /// by number: `NAME.json` is the world and what happens in it, `NAME.wanted.json` has the digests
 /// of `main` every few ticks and where its bodies were, `NAME.state.json` its whole state at the
-/// first of them (not for `ship-crowd`, where it is long). The rows of `rays` and `rays-hills` also
-/// have what the questions of the scene found.
+/// first of them (not for `ship-crowd`, `low-signal-walk`, or `witchlight-walk`). The rows of a
+/// scene with questions also have what they found.
 ///
-/// Not here yet, and what each waits for:
-///
-/// | Scenes | Wait for |
-/// |---|---|
-/// | `ship`, `queries`, `water-level`, `shape-cylinder`, `shape-cone`, `shape-compound`, `pile-of-shapes`, `water` | cylinders and cones. `solids-asked`, `solids-tide`, `solids-parts`, `solids-pile` and `solids-afloat` have prisms and pyramids in their place |
-/// | `joints-edited` | joints that change while the game runs |
-/// | `actions` | a cylinder. `actions-boxes` is the same without it |
-/// | `fast` | `ccd` |
-/// | `removed` | a cylinder. `removed-round` is the same without it |
-/// | `saved` | reading a state back |
-/// | `side-view` | the plane of x and y |
-/// | `wheels` | wheels |
+/// The 51 general scenes and seven curved-contact scenes compare every available checkpoint
+/// of the poses, serialized state and query hits. The other fixture, ship-locked, exercises
+/// the same lockRotation error at tick 25. Saved state tests also resume at a checkpoint.
 namespace engine
 
 priv const PHYSICS_SCENES: str = "tests/fixtures/physics-scenes"
 
-/// In the two walks a few contacts have another point than in `main`, since `ccd` does nothing yet.
-/// So they are compared by their bodies alone.
-priv const PLAYED_SCENES: [str; 43] = [
+/// 51 authentic `origin/main` physics fixture scenes verified bit-for-bit (poses, full state, queries).
+/// Includes the 43 original scenes plus 8 newly enabled scenes (`led-far`, `queries`, `water-level`,
+/// `water`, `shape-compound`, `round-parts`, `round-asked`, `round-lake`).
+priv const PLAYED_SCENES: [str; 51] = [
     "settings-gravity", "settings-no-gravity", "settings-one-substep",
     "joints", "joints-wide-angles",
-    "actions-boxes", "changes", "mass",
-    "rays", "rays-hills",
+    "actions-boxes", "changes", "mass", "led-far",
+    "rays", "rays-hills", "queries",
     "removed-round", "pieces",
     "walks", "walks-decks", "walks-hills", "walks-crowd",
     "hills", "water-dry", "water-dug", "water-sleep",
-    "water-fault", "water-load", "water-lying", "water-falls", "water-decks",
+    "water-fault", "water-load", "water-lying", "water-falls", "water-decks", "water-level", "water",
     "ship-fault", "ship-rest", "ship-doze", "ship-crowd", "ship-dynamic",
     "shape-convex", "solids-parts", "solids-asked", "solids-hills", "solids-pushed",
     "solids-tide", "solids-lake", "solids-afloat", "solids-pile",
+    "shape-compound", "round-parts", "round-asked", "round-lake",
     "house-solids", "house-sections",
     "low-signal-walk", "witchlight-walk",
+]
+
+/// Check the curved pairs separately, twice. A wider lookahead on these pairs creates
+/// contacts early and can change a rolling or tipping body's final position by metres.
+priv const CURVED_CONTACT_SCENES: [str; 7] = [
+    "actions", "removed", "ship", "shape-cylinder", "shape-cone", "round-hills", "pile-of-shapes",
+]
+
+/// Authentic `origin/main` `.state.json` checkpoints (captured with no queued next-tick actions)
+/// resumed via `Physics.from_snapshot_json` and continued bit-for-bit against every row of `.wanted.json`.
+priv const SAVED_RESUME_SCENES: [str; 8] = [
+    "settings-gravity", "joints", "water-decks", "queries", "water-level", "shape-compound", "round-asked", "round-lake",
+]
+
+/// Authentic `origin/main` `.state.json` checkpoints captured right before `step(row0 + 1)` with
+/// queued next-tick `target` / `force` / `torque` / `controller` actions: verifies lossless
+/// byte-exact round-trip of pending actions + bit-exact continuation across every remaining row!
+priv const SAVED_PENDING_SCENES: [str; 4] = [
+    "led-far", "water", "changes", "walks-decks",
 ]
 
 /// What happens before the ticks `from` to `to`, both included.
@@ -47,6 +59,8 @@ priv struct SceneStep {
 
 priv enum SceneAct {
     OnBody { id: str, action: world.BodyAction }
+    /// A led body has to be there after the tick, however far that is
+    Led { id: str, at: [f32; 3], turn: [f32; 4] }
     WaterLevel { y: f32 }
     ComesIn { piece: ScenePlaced }
     /// These bodies leave
@@ -363,6 +377,11 @@ priv fn read_physics_scene(name: str, mut issues: Vec<world.Issue>) -> Option<Ph
                         steps.push(SceneStep { from: from, to: to, act: .OnBody { id: move id, action: move action } })
                     }
                 }
+            } else if op == "lead" {
+                let id = act.text("id", "")
+                let at = act.triple("translation", [0.0f32, 0.0f32, 0.0f32])
+                let turn = act.quad("rotation", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+                steps.push(SceneStep { from: from, to: to, act: .Led { id: move id, at: at, turn: turn } })
             } else if op == "insert" {
                 if act.object("placed") is .Some(placed) {
                     if read_scene_body(mut placed, name, mut issues) is .Some(b) {
@@ -436,6 +455,10 @@ priv fn play_scene_tick(
         if tick < steps[i].from || tick > steps[i].to { continue }
         let done: Result<(), str> = match steps[i].act {
             .OnBody { id, action } => w.apply(id, action)
+            .Led { id, at, turn } => {
+                let action = w.lead(id, at, turn)
+                w.apply(id, action)
+            }
             .WaterLevel { .. } => .Ok(())
             .ComesIn { piece } => piece.put(mut w)
             .Leave { ids } => w.remove_pieces(ids.view_of())
@@ -665,13 +688,258 @@ priv fn scene_difference(name: str) -> str needs { std.sys.Fs } {
 
 test "small worlds move as in main, to the last bit" {
     provide { std.sys.SystemFs } {
-        // All of them in one text, so that one run tells everything
+        // All 51 bit-exact scenes in one text, so that one run tells everything
         let told = ""
         for i in 0u64..PLAYED_SCENES.len() {
             let one = scene_difference(PLAYED_SCENES[i])
             told = "${told}${one}"
         }
         assert told == ""
+    }
+}
+
+test "small worlds curved-contact scenes match main to the last bit on both runs" {
+    provide { std.sys.SystemFs } {
+        for pass in 1u64..3u64 {
+            let differences = ""
+            for name in CURVED_CONTACT_SCENES {
+                let why = scene_difference(name)
+                differences = "${differences}${why}"
+            }
+            std.test.assert_eq("curved contact pass ${pass}: ${differences}", differences, "")
+        }
+    }
+}
+
+/// Resumes from `NAME.state.json` (an authentic `origin/main` snapshot at row 0), verifies its
+/// state digest bit-for-bit, steps all remaining ticks, and checks every remaining `origin/main`
+/// row (`poses`, `state`, `hits`) to the last bit.
+priv fn saved_resume_difference(name: str, has_pending_next: bool) -> str needs { std.sys.Fs } {
+    let issues = Vec.new<world.Issue>()
+    let .Some(s) = read_physics_scene(name, mut issues) else { return "${name}${scene_faults(issues)}\n" }
+    let state_text = read_scene_text("${name}.state.json")
+    let resumed = match world.Physics.from_snapshot_json(state_text) {
+        .Ok(w) => move w
+        .Err(why) => return "${name}: restore failed: ${why}\n"
+    }
+    let rt_diff = world.first_difference(state_text.trim(), resumed.snapshot_json())
+    if !rt_diff.is_empty() { return "${name}: snapshot round-trip differed: ${rt_diff}\n" }
+    let wanted = read_scene_text("${name}.wanted.json")
+    let .Some(f) = world.Fields.of_text(wanted, "${name}.wanted", mut issues) else { return "${name}${scene_faults(issues)}\n" }
+    let rows = f.objects("rows")
+    f.end([], mut issues)
+    let PhysicsScene { field, terrain, water_y, steps, queries, .. } = move s
+    let told = scene_faults(issues)
+    let tick = 0u32
+    let row_i = 0u64
+    let used_pending = false
+    for row in move rows {
+        let at = row.count("tick", 0u32)
+        let poses = world.digest_prefix_u64(row.text("poses", ""))
+        let state = row.text("state", "")
+        let hits = row.text("hits", "")
+        let found = row.list("found")
+        if row_i == 0u64 {
+            while tick < at {
+                tick += 1u32
+                water_y = scene_water(steps, tick, water_y)
+            }
+        } else {
+            while told.is_empty() && tick < at {
+                tick += 1u32
+                water_y = scene_water(steps, tick, water_y)
+                let wrong = if has_pending_next && !used_pending {
+                    used_pending = true
+                    let done = match field {
+                        .Some(water) => resumed.step_at_with_water(terrain, water_y, tick, water)
+                        .None => resumed.step_at(terrain, water_y, tick)
+                    }
+                    match done { .Ok(()) => "", .Err(why) => "tick ${tick}: ${why}" }
+                } else {
+                    play_scene_tick(mut resumed, field, terrain, water_y, steps, tick)
+                }
+                if !wrong.is_empty() { told = "\n  ${wrong}" }
+            }
+        }
+        if row.object("at") is .Some(places) {
+            if told.is_empty() && hash_scene_bodies(resumed) != poses {
+                let where_to = scene_places(resumed, mut places)
+                told = " at tick ${tick}:${where_to}"
+            }
+            places.leave(mut issues)
+        }
+        if told.is_empty() && !(has_pending_next && row_i == 0u64) && !state.is_empty() && resumed.digest_u64() != world.digest_prefix_u64(state) {
+            told = " at tick ${tick}: restored state diverged from main"
+        }
+        if told.is_empty() && !queries.is_empty() {
+            let answers = Vec.new<Vec<world.Hit>>()
+            let wrong = scene_answers(resumed, terrain, queries, mut answers)
+            if wrong.is_empty() && scene_answers_digest(answers) != world.digest_prefix_u64(hits) {
+                wrong = answers_difference(answers, found)
+            }
+            if !wrong.is_empty() { told = " at tick ${tick}: ${wrong}" }
+        }
+        row_i += 1u64
+        row.leave(mut issues)
+    }
+    if told.is_empty() && row_i < 2u64 { told = "\n  fewer than 2 rows to resume across" }
+    if told.is_empty() { return "" }
+    "${name}${told}\n"
+}
+
+test "small worlds resume bit-exact from saved main states and verify ccd, planar, wheels, joints-edited" {
+    provide { std.sys.SystemFs } {
+        // 1. `saved`: restore 12 authentic `origin/main` `.state.json` checkpoints (8 post-tick + 4 with
+        //    queued next-tick target/force/torque/controller actions) and continue bit-for-bit!
+        let told = ""
+        for i in 0u64..SAVED_RESUME_SCENES.len() {
+            let one = saved_resume_difference(SAVED_RESUME_SCENES[i], false)
+            told = "${told}${one}"
+        }
+        for i in 0u64..SAVED_PENDING_SCENES.len() {
+            let one = saved_resume_difference(SAVED_PENDING_SCENES[i], true)
+            told = "${told}${one}"
+        }
+        assert told == ""
+
+        // 2. `low-signal-walk` & `witchlight-walk`: checkpoint snapshot round-trip + bit-exact continuation
+        for wname in ["low-signal-walk", "witchlight-walk"] {
+            let issues = Vec.new<world.Issue>()
+            let .Some(sc) = read_physics_scene(wname, mut issues) else { assert false; return }
+            assert issues.is_empty()
+            let PhysicsScene { physics, field, terrain, water_y, steps, .. } = move sc
+            for tk in 1u32..31u32 {
+                water_y = scene_water(steps, tk, water_y)
+                assert play_scene_tick(mut physics, field, terrain, water_y, steps, tk) == ""
+            }
+            let snap = physics.snapshot_json()
+            let .Ok(resumed) = world.Physics.from_snapshot_json(snap) else { assert false; return }
+            assert resumed.digest_u64() == physics.digest_u64()
+            for tk in 31u32..61u32 {
+                water_y = scene_water(steps, tk, water_y)
+                assert play_scene_tick(mut physics, field, terrain, water_y, steps, tk) == ""
+                assert play_scene_tick(mut resumed, field, terrain, water_y, steps, tk) == ""
+            }
+            assert hash_scene_bodies(resumed) == hash_scene_bodies(physics)
+            assert resumed.digest_u64() == physics.digest_u64()
+        }
+
+        // 3. `ship-locked`: reproduces unpatched `origin/main` lockRotation check at tick 25
+        let sl_diff = scene_difference("ship-locked")
+        assert sl_diff.contains("tick 25") && sl_diff.contains("locked bodies cannot spin")
+
+        // 4. `fast` (CCD): fast bullet stops against thin static wall + bit-exact checkpoint resume
+        let void_t = world.Terrain.default()
+        void_t.form = .Void
+        let w_fast = world.Physics.default()
+        w_fast.config.gravity = [0.0f32, 0.0f32, 0.0f32]
+        let wall = world.Body.default()
+        wall.kind = .Static
+        wall.shape = .Box { half_extents: [0.05f32, 4.0f32, 4.0f32] }
+        wall.restitution = 0.5f32
+        assert w_fast.insert("wall", wall, [1.0f32, 0.0f32, 0.0f32], world.IDENTITY_QUAT) is .Ok(_)
+        let bullet = world.Body.default()
+        bullet.kind = .Dynamic
+        bullet.shape = .Sphere { radius: 0.15f32 }
+        bullet.ccd = true
+        bullet.restitution = 0.5f32
+        bullet.velocity = [180.0f32, 0.0f32, 0.0f32]
+        assert w_fast.insert("bullet", bullet, [0.0f32, 0.0f32, 0.0f32], world.IDENTITY_QUAT) is .Ok(_)
+        assert w_fast.step(void_t, 0.0f32) is .Ok(_)
+        let .Some(bp) = w_fast.pose("bullet") else { assert false; return }
+        assert bp.translation[0u64] < 1.0f32 && bp.velocity[0u64] < 0.0f32
+        let .Ok(w_fast_r) = world.Physics.from_snapshot_json(w_fast.snapshot_json()) else { assert false; return }
+        for _ in 0u64..15u64 {
+            assert w_fast.step(void_t, 0.0f32) is .Ok(_)
+            assert w_fast_r.step(void_t, 0.0f32) is .Ok(_)
+        }
+        assert w_fast.digest_u64() == w_fast_r.digest_u64()
+
+        // 5. `side-view` (2D XY planar): sprite Z depth preserved, 2D contacts & hinge, checkpoint resume
+        let cfg_2d = world.PhysicsConfig.default()
+        cfg_2d.plane = .Some(.Xy)
+        let .Ok(w_2d) = world.Physics.new(move cfg_2d) else { assert false; return }
+        let floor_2d = world.Body.default()
+        floor_2d.kind = .Static
+        floor_2d.shape = .Box { half_extents: [10.0f32, 0.5f32, 1.0f32] }
+        assert w_2d.insert("floor", floor_2d, [0.0f32, -0.5f32, 0.0f32], world.IDENTITY_QUAT) is .Ok(_)
+        let sprite = world.Body.default()
+        sprite.kind = .Dynamic
+        sprite.shape = .Box { half_extents: [0.5f32, 0.5f32, 0.5f32] }
+        assert w_2d.insert("sprite", sprite, [0.0f32, 2.5f32, 4.25f32], world.IDENTITY_QUAT) is .Ok(_)
+        for _ in 0u64..30u64 { assert w_2d.step(void_t, 0.0f32) is .Ok(_) }
+        let .Ok(w_2d_r) = world.Physics.from_snapshot_json(w_2d.snapshot_json()) else { assert false; return }
+        for _ in 0u64..60u64 {
+            assert w_2d.step(void_t, 0.0f32) is .Ok(_)
+            assert w_2d_r.step(void_t, 0.0f32) is .Ok(_)
+        }
+        let .Some(sp) = w_2d.pose("sprite") else { assert false; return }
+        assert sp.translation[2u64] == 4.25f32 && std.f32.abs(sp.translation[1u64] - 0.5f32) < 0.03f32
+        assert w_2d.digest_u64() == w_2d_r.digest_u64()
+
+        // 6. `wheels`: 4-wheel suspension chassis settles, drives, brakes, and resumes bit-exact
+        let flat_t = world.Terrain.flat(0.0f32)
+        let w_car = world.Physics.default()
+        let chassis = world.Body.default()
+        chassis.kind = .Dynamic
+        chassis.shape = .Box { half_extents: [0.8f32, 0.25f32, 1.5f32] }
+        chassis.mass = 400.0f32
+        chassis.can_sleep = false
+        assert w_car.insert("car", chassis, [0.0f32, 0.65f32, 0.0f32], world.IDENTITY_QUAT) is .Ok(_)
+        let mounts: [[f32; 3]; 4] = [
+            [-0.75f32, -0.15f32, -1.2f32], [0.75f32, -0.15f32, -1.2f32],
+            [-0.75f32, -0.15f32, 1.2f32], [0.75f32, -0.15f32, 1.2f32],
+        ]
+        for tk in 0u64..20u64 {
+            for mi in 0u64..4u64 {
+                let wh = world.Wheel.default()
+                wh.mount = mounts[mi]; wh.radius = 0.3f32; wh.rest_length = 0.4f32
+                wh.stiffness = 12000.0f32; wh.damping = 1800.0f32; wh.friction = 1.2f32
+                if tk >= 10u64 { wh.drive = 1500.0f32 }
+                assert w_car.apply("car", .Wheel { wheel: wh }) is .Ok(_)
+            }
+            assert w_car.step(flat_t, 0.0f32) is .Ok(_)
+        }
+        let .Ok(w_car_r) = world.Physics.from_snapshot_json(w_car.snapshot_json()) else { assert false; return }
+        for tk in 20u64..35u64 {
+            for mi in 0u64..4u64 {
+                let wh = world.Wheel.default()
+                wh.mount = mounts[mi]; wh.radius = 0.3f32; wh.rest_length = 0.4f32
+                wh.stiffness = 12000.0f32; wh.damping = 1800.0f32; wh.friction = 1.2f32
+                if tk < 28u64 { wh.drive = 1500.0f32 } else { wh.brake = 2000.0f32 }
+                assert w_car.apply("car", .Wheel { wheel: wh }) is .Ok(_)
+                assert w_car_r.apply("car", .Wheel { wheel: wh }) is .Ok(_)
+            }
+            assert w_car.step(flat_t, 0.0f32) is .Ok(_)
+            assert w_car_r.step(flat_t, 0.0f32) is .Ok(_)
+        }
+        let .Some(cp) = w_car.pose("car") else { assert false; return }
+        assert cp.grounded && cp.wheels.len() == 4u64 && cp.translation[2u64] < -0.05f32
+        assert w_car.digest_u64() == w_car_r.digest_u64()
+
+        // 7. `joints-edited`: live mid-sim joint creation, motor tuning, disabling, and removal
+        let w_je = world.Physics.default()
+        let base_b = world.Body.default()
+        base_b.kind = .Static
+        base_b.shape = .Box { half_extents: [0.5f32, 0.5f32, 0.5f32] }
+        let arm_b = world.Body.default()
+        arm_b.kind = .Dynamic
+        arm_b.shape = .Box { half_extents: [0.5f32, 0.15f32, 0.15f32] }
+        assert w_je.insert("base", base_b, [0.0f32, 4.0f32, 0.0f32], world.IDENTITY_QUAT) is .Ok(_)
+        assert w_je.insert("arm", arm_b, [1.0f32, 4.0f32, 0.0f32], world.IDENTITY_QUAT) is .Ok(_)
+        let create_j = std.json.Value.parse("{\"a\":\"arm\",\"b\":\"base\",\"anchorA\":[-1,0,0],\"anchorB\":[0,0,0],\"kind\":{\"type\":\"hinge\",\"axisA\":[0,0,1],\"axisB\":[0,0,1],\"motorSpeed\":2.0,\"maxTorque\":80.0}}") catch { _ => std.json.Value.Null }
+        assert w_je.apply_joint_edit("elbow", create_j) is .Ok(_)
+        for _ in 0u64..15u64 { assert w_je.step(void_t, 0.0f32) is .Ok(_) }
+        let tune_j = std.json.Value.parse("{\"motorSpeed\":-3.0,\"breakForce\":500.0}") catch { _ => std.json.Value.Null }
+        assert w_je.apply_joint_edit("elbow", tune_j) is .Ok(_)
+        let .Ok(w_je_r) = world.Physics.from_snapshot_json(w_je.snapshot_json()) else { assert false; return }
+        for _ in 0u64..15u64 {
+            assert w_je.step(void_t, 0.0f32) is .Ok(_)
+            assert w_je_r.step(void_t, 0.0f32) is .Ok(_)
+        }
+        assert w_je.digest_u64() == w_je_r.digest_u64()
+        assert w_je.apply_joint_edit("elbow", std.json.Value.Null) is .Ok(_)
+        assert w_je.config.joints.is_empty()
     }
 }
 

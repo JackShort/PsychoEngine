@@ -104,6 +104,10 @@ pub struct ActorView {
     pub visible: bool
     pub generation: u32
     pub active: bool
+    pub clip: Option<str> = .None
+    pub seconds: f32 = 0.0f32
+    pub animation_json: str = ""
+    pub components: pe_codec.SortedMap<str> = pe_codec.SortedMap.new<str>()
 }
 
 pub fn ActorView.clone_view(a: ActorView) -> ActorView {
@@ -115,6 +119,10 @@ pub fn ActorView.clone_view(a: ActorView) -> ActorView {
         visible: a.visible
         generation: a.generation
         active: a.active
+        clip: match a.clip { .Some(c) => .Some(c.clone()), .None => .None }
+        seconds: a.seconds
+        animation_json: a.animation_json.clone()
+        components: a.components.clone_map()
     }
 }
 
@@ -157,6 +165,18 @@ pub struct WorldView {
     pub controls: ControlsState
     pub actors: Vec<ActorView>
     pub free_pools: Vec<FreePoolSlot>
+    pub contacts: Vec<ContactEvent> = Vec.new<ContactEvent>()
+    pub camera: Option<Lens> = .None
+    pub weather: TickWeather = TickWeather {}
+    pub weather_wind: f32 = 0.0f32
+    pub weather_rain: f32 = 0.0f32
+    pub level_json: str = ""
+    pub npc_json: str = ""
+    pub results_json: str = ""
+    pub params_json: str = ""
+    pub sound_cursors_json: str = ""
+    pub sequence_json: str = ""
+    pub actor_nav_json: str = ""
 }
 
 pub fn WorldView.actor(v: WorldView, id: str) -> Option<ActorView> {
@@ -194,6 +214,7 @@ pub enum ScriptIntent {
     Spawn { owner: str, pool: str, target: ActorRef, translation: Option<[f32; 3]> }
     Destroy { owner: str, target: ActorRef }
     ChangeTranslation { owner: str, target: ActorRef, translation: [f32; 3] }
+    WishActor { owner: str, actor_id: str, change: ActorChange }
     WriteComponent { owner: str, target: ActorRef, key: str, value_json: str }
     ScheduleTimer { owner_actor: str, owner_binding: str, key: str, delay: u32, interval: u32, data_json: str }
     CancelTimer { owner_actor: str, owner_binding: str, key: str }
@@ -202,6 +223,17 @@ pub enum ScriptIntent {
     GameEvent { owner: str, kind: str, detail_json: str }
     SetUi { ui_json: str }
     Finish { win: bool, reason: str }
+    WishCamera { lens: Lens }
+    SoundOrder { owner: str, order_json: str }
+    DebugDraw { debug_json: str }
+    Level { level_json: str }
+    Npc { actor_id: Option<str>, npc_json: str }
+    Queries { queries_json: str }
+    PluginCall { owner: str, key: str, plugin: str, method: str, args_json: str }
+    Weather { weather_json: str }
+    Sequence { sequence_json: str }
+    Progress { progress_json: str }
+    PutArea { area: str, data_json: str }
 }
 
 /// Typed per-actor row passed to batched behavior hooks (`on_behavior_batch`).
@@ -301,6 +333,14 @@ pub fn HookCtx.change_actor_translation(mut ctx: HookCtx, actor_id: str, tr: [f3
     ctx.intents.push(.ChangeTranslation { owner: ctx.owner_actor.clone(), target: move t, translation: tr })
 }
 
+pub fn HookCtx.wish_actor(mut ctx: HookCtx, actor_id: str, move change: ActorChange) {
+    ctx.intents.push(.WishActor {
+        owner: ctx.owner_actor.clone()
+        actor_id: actor_id.clone()
+        change: move change
+    })
+}
+
 pub fn HookCtx.write_component(mut ctx: HookCtx, owner: str, target: ActorRef, key: str, value_json: str) {
     ctx.intents.push(.WriteComponent {
         owner: owner.clone()
@@ -365,16 +405,74 @@ pub fn HookCtx.finish(mut ctx: HookCtx, win: bool, reason: str) {
     ctx.intents.push(.Finish { win: win, reason: reason.clone() })
 }
 
+pub fn HookCtx.wish_camera(mut ctx: HookCtx, lens: Lens) {
+    ctx.intents.push(.WishCamera { lens })
+}
+
+pub fn HookCtx.sound_order(mut ctx: HookCtx, owner: str, order_json: str) {
+    ctx.intents.push(.SoundOrder { owner: owner.clone(), order_json: order_json.clone() })
+}
+
+pub fn HookCtx.debug_draw(mut ctx: HookCtx, debug_json: str) {
+    ctx.intents.push(.DebugDraw { debug_json: debug_json.clone() })
+}
+
+pub fn HookCtx.level(mut ctx: HookCtx, level_json: str) {
+    ctx.intents.push(.Level { level_json: level_json.clone() })
+}
+
+pub fn HookCtx.npc(mut ctx: HookCtx, npc_json: str) {
+    ctx.intents.push(.Npc { actor_id: .None, npc_json: npc_json.clone() })
+}
+
+pub fn HookCtx.npc_actor(mut ctx: HookCtx, actor_id: str, npc_json: str) {
+    ctx.intents.push(.Npc { actor_id: .Some(actor_id.clone()), npc_json: npc_json.clone() })
+}
+
+pub fn HookCtx.queries(mut ctx: HookCtx, queries_json: str) {
+    ctx.intents.push(.Queries { queries_json: queries_json.clone() })
+}
+
+pub fn HookCtx.plugin_call(mut ctx: HookCtx, owner: str, key: str, plugin: str, method: str, args_json: str) {
+    ctx.intents.push(.PluginCall {
+        owner: owner.clone()
+        key: key.clone()
+        plugin: plugin.clone()
+        method: method.clone()
+        args_json: args_json.clone()
+    })
+}
+
+pub fn HookCtx.weather(mut ctx: HookCtx, weather_json: str) {
+    ctx.intents.push(.Weather { weather_json: weather_json.clone() })
+}
+
+pub fn HookCtx.sequence(mut ctx: HookCtx, sequence_json: str) {
+    ctx.intents.push(.Sequence { sequence_json: sequence_json.clone() })
+}
+
+pub fn HookCtx.progress(mut ctx: HookCtx, progress_json: str) {
+    ctx.intents.push(.Progress { progress_json: progress_json.clone() })
+}
+
+pub fn HookCtx.put_area(mut ctx: HookCtx, area: str, data_json: str) {
+    ctx.intents.push(.PutArea { area: area.clone(), data_json: data_json.clone() })
+}
+
 /// Core Pure-Venom Gameplay Scripting Trait (`caps: []`, zero FFI, `@deterministic`-ready).
 ///
-/// Implemented directly by statically compiled `*.game.venom` modules AND by hot-reloadable
-/// `cdylib` adapters.
+/// Implemented directly by statically compiled `*.game.venom` modules, compiled typed `pe.Frame`
+/// `CompiledProgramModule<S>` programs, AND standalone hot-reloadable `cdylib` adapters.
 pub trait GameplayModule {
-    fn abi_tag(m: Self) -> ScriptAbiTag;
-    fn module_id(m: Self) -> str;
-    fn clone_module(m: Self) -> Self;
-    fn snapshot_state_json(m: Self) -> str;
+    fn abi_tag(m: Self) -> ScriptAbiTag from {};
+    fn module_id(m: Self) -> str from {};
+    fn clone_module(m: Self) -> Self from {};
+    fn snapshot_state_json(m: Self) -> str from {};
+    /// Direct compiled modules return the full guest checkpoint. Hosted
+    /// modules already store the world and the durable guest state separately.
+    fn snapshot_is_compiled(_m: Self) -> bool { false }
     fn restore_state_json(mut m: Self, json: str) -> Result<(), ScriptError>;
+    fn bind_project(mut _m: Self, _project: Project, _orders: str) {}
     fn step(mut m: Self, mut ctx: HookCtx) -> Result<(), ScriptError>;
     fn on_world_timer(mut m: Self, mut ctx: HookCtx, timer: TimerEvent) -> Result<(), ScriptError>;
     fn on_world_message(mut m: Self, mut ctx: HookCtx, msg: MessageEvent) -> Result<(), ScriptError>;
@@ -385,6 +483,37 @@ pub trait GameplayModule {
     fn on_behavior_message(mut m: Self, module_name: str, mut ctx: HookCtx, mut state_json: str, params_json: str, msg: MessageEvent) -> Result<(), ScriptError>;
     fn on_behavior_timer(mut m: Self, module_name: str, mut ctx: HookCtx, mut state_json: str, params_json: str, timer: TimerEvent) -> Result<(), ScriptError>;
     fn on_behavior_destroy(mut m: Self, module_name: str, mut ctx: HookCtx, mut state_json: str, params_json: str) -> Result<(), ScriptError>;
+
+    /// Returns `true` when this module drives compiled typed `pe.Frame` scripts (`ScriptRun<S>`).
+    fn is_compiled_program(_m: Self) -> bool { false }
+    /// Optional temporary handle for a compiled program that needs the live plugin set.
+    fn compiled_plugin_slot(_m: Self) -> u64 { 0u64 }
+
+    /// Runs one compiled `pe.Frame` script tick (`ScriptSeen` -> `ScriptRun.step` -> `ScriptChanges`)
+    /// directly inside `Arcade.step_tick`. Default returns `.Ok(false)` for legacy modules.
+    fn step_compiled_program(
+        mut _m: Self,
+        mut _a: Arcade,
+        _tick: u32,
+        _seat: u8,
+        _seed: u32,
+        mut _events: Vec<SimEvent>,
+        mut _finish_out: Option<MatchEnd>,
+    ) -> Result<bool, str> { .Ok(false) }
+
+    /// Commits a compiled program tick after all post-script systems succeeded (forgetting any
+    /// rolling pre-tick checkpoint). Default is a no-op.
+    fn commit_compiled_program(mut _m: Self) {}
+
+    /// Rolls back a compiled program tick if a post-script step (actors, physics, or
+    /// plugin hook) fails inside `Arcade.step_tick`. Default is a no-op.
+    fn rollback_compiled_program(mut _m: Self) {}
+
+    /// Releases a forked compiled program state handle before replacing `Run.module`. Default is a no-op.
+    fn drop_compiled_fork(mut _m: Self) {}
+
+    /// Updates deterministic RNG seed after `Run.reset(seed, seat)`. Default is a no-op.
+    fn on_reset_seed(mut _m: Self, _seed: u32) {}
 }
 
 /// Atomic hot-reload transfer between compatible module versions.

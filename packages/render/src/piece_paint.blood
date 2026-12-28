@@ -30,6 +30,8 @@ pub enum PieceBlend { Opaque, Masked, Translucent }
 /// vertices, as the shaders read them. `params` is all of its values as one number.
 @derive(Copy, Eq, Show)
 pub struct ProgramRow {
+    /// Stable table entry. The packed parameter row can change every picture.
+    pub entry: u32 = std.u32.MAX
     pub custom: [u32; 4]
     pub params: u64 = 0u64
 }
@@ -352,6 +354,8 @@ priv fn lay_sheen(mut s: world.Shading, over: SlotWear) {
 /// What bounced light and the traced scene take from a piece beyond its paint.
 @derive(Copy)
 pub struct PieceGives {
+    /// Optional combined vertex and texture average from the cooked material.
+    pub proxy_albedo: Option<pe_math.Vec3> = .None
     /// The mean of its glow map, linear
     pub glow_mean: pe_math.Vec3 = pe_math.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 }
     /// How much of it its texture leaves
@@ -375,9 +379,14 @@ pub struct PieceBounce {
     pub leafy: bool
 }
 
+/// Leave the ordinary vertex/texture pair intact for opacity and shadow tests.
+fn proxy_diffuse(color: pe_math.Vec3, paint: pe_math.Vec3, mean: pe_math.Vec3, proxy: Option<pe_math.Vec3>) -> pe_math.Vec3 {
+    match proxy { .Some(rgb) => color.mul(rgb), .None => color.mul(paint).mul(mean) }
+}
+
 pub fn PieceGives.under(g: PieceGives, paint: PiecePaint, state: ActorState) -> PieceBounce {
     let color = paint.tinted(state.tint)
-    let seen = color.mul(paint.seen).mul(paint.mean)
+    let diffuse = proxy_diffuse(color, paint.seen, paint.mean, g.proxy_albedo)
     let emitted = if paint.screen {
         let own = color.scale(g.emission).scale(state.emission)
         match paint.laid { .Some(laid) => own.scale(laid.strength), .None => own }
@@ -386,7 +395,7 @@ pub fn PieceGives.under(g: PieceGives, paint: PiecePaint, state: ActorState) -> 
     }
     let power = emitted.max_element()
     let metallic = match paint.worn(state.wear).metallic { .Some(m) => a_share(m), .None => paint.metallic }
-    let albedo = if power > 0.02f32 { emitted.div(pe_math.Vec3.splat(power)) } else { seen.scale(1.0f32 - metallic * 0.25f32) }
+    let albedo = if power > 0.02f32 { emitted.div(pe_math.Vec3.splat(power)) } else { diffuse.scale(1.0f32 - metallic * 0.25f32) }
     PieceBounce { coverage: g.covers * paint.blocked(color), power, albedo: albedo.to_array(), sheer: g.sheer && power <= 0.02f32, leafy: g.leafy }
 }
 
@@ -545,7 +554,11 @@ pub fn paint_piece(ask: PaintAsk, own: art.Finish, rest: art.Finish, tables: Pai
         slab: slabs.row(shading), transmission: shading.transmission(), seen: ask.vertex_mean, mean: pe_math.Vec3.from_array(average)
         shadowless: shading.casts_shadow == .Some(false)
     }
+    // A replacement surface brings its own mean. A custom program without
+    // a replacement layer still uses the piece's cooked diffuse mean.
+    let replaces_surface = part.surface is .Some(_) || (ask.material is .Some(m) && m.surface is .Some(_))
     let gives = PieceGives {
+        proxy_albedo: if !replaces_surface && own.proxy_albedo is .Some(rgb) { .Some(pe_math.Vec3.from_array(rgb)) } else { .None }
         glow_mean: pe_math.Vec3.from_array(if imported { own.emissive_average ?? [1.0f32; 3] } else { [1.0f32; 3] })
         covers, emission: part.emission, sheer: match ask.material { .Some(m) => m.sheer(), .None => false }, leafy
     }

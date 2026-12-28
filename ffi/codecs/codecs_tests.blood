@@ -325,3 +325,205 @@ test "live vendored miniaudio 0.11.21 decodes real 48kHz stereo WAV to f32 PCM" 
         CodecsRaw.miniaudio_free_pcm(mres.pcm_ptr)
     }
 }
+
+priv fn ufbx_read_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1u64].to_u32() << 8u32) | (b[at + 2u64].to_u32() << 16u32) | (b[at + 3u64].to_u32() << 24u32)
+}
+
+test "live vendored ufbx v0.16.0 extracts full scene with mesh, material, morph target and animation" {
+    provide { CodecsRaw } {
+        assert std.mem.size_of<PeUfbxExtractResult>() == 24u64
+        assert std.mem.align_of<PeUfbxExtractResult>() == 8u64
+
+        let fbx = b"; FBX 7.4.0 project file\nFBXHeaderExtension:  {\n\tFBXHeaderVersion: 1003\n\tFBXVersion: 7400\n}\nGlobalSettings:  {\n\tVersion: 1000\n\tProperties70:  {\n\t\tP: \"UnitScaleFactor\", \"double\", \"Number\", \"\",1\n\t}\n}\nObjects:  {\n\tGeometry: 100, \"Geometry::Panel\", \"Mesh\" {\n\t\tVertices: *12 {\n\t\t\ta: 0,0,0, 100,0,0, 100,100,0, 0,100,0\n\t\t}\n\t\tPolygonVertexIndex: *4 {\n\t\t\ta: 0,1,2,-4\n\t\t}\n\t}\n\tModel: 200, \"Model::PanelNode\", \"Mesh\" {\n\t\tVersion: 232\n\t}\n\tMaterial: 250, \"Material::Metal\", \"\" {\n\t\tVersion: 102\n\t\tProperties70:  {\n\t\t\tP: \"DiffuseColor\", \"Color\", \"\", \"A\",0.8,0.4,0.2\n\t\t}\n\t}\n\tDeformer: 420, \"Deformer::Expressions\", \"BlendShape\" {\n\t\tVersion: 100\n\t}\n\tDeformer: 421, \"SubDeformer::Lift\", \"BlendShapeChannel\" {\n\t\tVersion: 100\n\t\tProperties70:  {\n\t\t\tP: \"DeformPercent\", \"Number\", \"\", \"A\",25\n\t\t}\n\t\tDeformPercent: 25\n\t\tFullWeights: *1 { a: 100 }\n\t}\n\tGeometry: 422, \"Geometry::Lift\", \"Shape\" {\n\t\tVersion: 100\n\t\tIndexes: *2 { a: 2,3 }\n\t\tVertices: *6 { a: 0,0,100, 0,0,100 }\n\t}\n\tAnimationStack: 300, \"AnimStack::Take1\", \"\" {\n\t\tProperties70:  {\n\t\t\tP: \"LocalStop\", \"KTime\", \"Time\", \"\",46186158000\n\t\t}\n\t}\n\tAnimationLayer: 301, \"AnimLayer::BaseLayer\", \"\" {}\n\tAnimationCurveNode: 430, \"AnimCurveNode::DeformPercent\", \"\" {\n\t\tProperties70:  {\n\t\t\tP: \"d|DeformPercent\", \"Number\", \"\", \"A\",0\n\t\t}\n\t}\n\tAnimationCurve: 431, \"AnimCurve::DeformPercent\", \"\" {\n\t\tDefault: 0\n\t\tKeyVer: 4008\n\t\tKeyTime: *2 { a: 0,46186158000 }\n\t\tKeyValueFloat: *2 { a: 0,100 }\n\t\tKeyAttrFlags: *2 { a: 4,4 }\n\t\tKeyAttrDataFloat: *8 { a: 0,0,0,0,0,0,0,0 }\n\t\tKeyAttrRefCount: *2 { a: 1,1 }\n\t}\n}\nConnections:  {\n\tC: \"OO\",100,200\n\tC: \"OO\",250,200\n\tC: \"OO\",200,0\n\tC: \"OO\",420,100\n\tC: \"OO\",421,420\n\tC: \"OO\",422,421\n\tC: \"OO\",301,300\n\tC: \"OO\",430,301\n\tC: \"OP\",430,421,\"DeformPercent\"\n\tC: \"OP\",431,430,\"d|DeformPercent\"\n}\n"
+
+        let res = PeUfbxExtractResult { buf_ptr: 0u64, byte_len: 0u64, status: -99i32, _pad: 0u32 }
+        CodecsRaw.ufbx_extract_scene(fbx, 20u32, mut res)
+        assert res.status == CODEC_OK
+        assert res.buf_ptr != 0u64
+        assert res.byte_len >= 28u64
+
+        let buf = Vec.filled<u8>(res.byte_len, 0u8)
+        assert CodecsRaw.ufbx_copy_buf(res.buf_ptr, res.byte_len, mut buf.items.slice_mut(0u64, res.byte_len)) == CODEC_OK
+        CodecsRaw.ufbx_free_buf(res.buf_ptr)
+
+        let bv = buf.view_of()
+        // Magic "UFBX", version 1
+        assert bv[0u64] == 85u8 && bv[1u64] == 70u8 && bv[2u64] == 66u8 && bv[3u64] == 88u8
+        assert ufbx_read_u32_le(bv, 4u64) == 1u32
+        let node_cnt = ufbx_read_u32_le(bv, 8u64)
+        let mat_cnt  = ufbx_read_u32_le(bv, 12u64)
+        let mesh_cnt = ufbx_read_u32_le(bv, 16u64)
+        let anim_cnt = ufbx_read_u32_le(bv, 24u64)
+        assert node_cnt >= 2u32
+        assert mat_cnt == 1u32
+        assert mesh_cnt == 1u32
+        assert anim_cnt == 1u32
+    }
+}
+
+test "live vendored meshoptimizer v0.22 overdraw, vertex fetch, and vertex/index buffer codec" {
+    provide { CodecsRaw } {
+        // 4-vertex quad (2 triangles)
+        let pos: [f32; 12] = [
+            0.0f32, 0.0f32, 0.0f32,
+            1.0f32, 0.0f32, 0.0f32,
+            1.0f32, 1.0f32, 0.0f32,
+            0.0f32, 1.0f32, 0.0f32,
+        ]
+        let idx: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+        let over: [u32; 6] = [0u32; 6]
+        assert CodecsRaw.meshopt_optimize_overdraw(mut over, idx, pos, 4u64, 12u64, 1.05f32) == CODEC_OK
+
+        // Vertex buffer encode -> decode exact roundtrip (stride 16 bytes, 8 vertices)
+        let vsrc: [u8; 128] = [0u8; 128]
+        for i in 0u64..128u64 { vsrc[i] = ((i * 29u64 + 7u64) & 255u64).to_u8() }
+        let venc: [u8; 512] = [0u8; 512]
+        let enc_len = CodecsRaw.meshopt_encode_vertex_buffer(mut venc, vsrc, 8u64, 16u64)
+        assert enc_len > 0u64
+        let vdec: [u8; 128] = [0u8; 128]
+        assert CodecsRaw.meshopt_decode_vertex_buffer(mut vdec, 8u64, 16u64, venc[0u64..enc_len]) == CODEC_OK
+        for i in 0u64..128u64 { assert vdec[i] == vsrc[i] }
+
+        // Index sequence encode -> decode exact roundtrip (u16 destination)
+        let isrc: [u32; 6] = [0u32, 1u32, 2u32, 2u32, 3u32, 0u32]
+        let ienc: [u8; 128] = [0u8; 128]
+        let ilen = CodecsRaw.meshopt_encode_index_sequence(mut ienc, isrc)
+        assert ilen > 0u64
+        let idec: [u8; 12] = [0u8; 12]
+        assert CodecsRaw.meshopt_decode_index_sequence(mut idec, 6u64, 2u64, ienc[0u64..ilen]) == CODEC_OK
+        for k in 0u64..6u64 {
+            let v = idec[k * 2u64].to_u32() | (idec[k * 2u64 + 1u64].to_u32() << 8u32)
+            assert v == isrc[k]
+        }
+    }
+}
+
+test "live vendored miniaudio 0.11.21 decodes real FLAC and MP3 streams to f32 PCM" {
+    provide { CodecsRaw } {
+        // Real 482-byte 8kHz mono 400Hz sine FLAC stream
+        let flac: [u8; 482] = [
+            102u8, 76u8, 97u8, 67u8, 128u8, 0u8, 0u8, 34u8, 1u8, 64u8, 1u8, 64u8, 0u8, 1u8, 184u8, 0u8,
+            1u8, 184u8, 1u8, 244u8, 0u8, 240u8, 0u8, 0u8, 1u8, 64u8, 225u8, 113u8, 167u8, 174u8, 19u8, 154u8,
+            91u8, 74u8, 238u8, 233u8, 140u8, 182u8, 4u8, 193u8, 115u8, 10u8, 255u8, 248u8, 116u8, 8u8, 0u8, 1u8,
+            63u8, 61u8, 22u8, 0u8, 0u8, 19u8, 199u8, 37u8, 158u8, 10u8, 91u8, 218u8, 199u8, 241u8, 105u8, 218u8,
+            123u8, 198u8, 89u8, 13u8, 241u8, 240u8, 62u8, 6u8, 248u8, 178u8, 60u8, 106u8, 122u8, 157u8, 241u8, 86u8,
+            59u8, 123u8, 123u8, 239u8, 125u8, 189u8, 172u8, 127u8, 22u8, 157u8, 167u8, 188u8, 101u8, 144u8, 223u8, 31u8,
+            3u8, 224u8, 111u8, 139u8, 35u8, 198u8, 167u8, 169u8, 223u8, 21u8, 99u8, 183u8, 183u8, 190u8, 247u8, 219u8,
+            218u8, 199u8, 241u8, 105u8, 218u8, 123u8, 198u8, 89u8, 13u8, 241u8, 240u8, 62u8, 6u8, 248u8, 178u8, 60u8,
+            106u8, 122u8, 157u8, 241u8, 86u8, 59u8, 123u8, 123u8, 239u8, 125u8, 189u8, 172u8, 127u8, 22u8, 157u8, 167u8,
+            188u8, 101u8, 144u8, 223u8, 31u8, 3u8, 224u8, 111u8, 139u8, 35u8, 198u8, 167u8, 169u8, 223u8, 21u8, 99u8,
+            203u8, 123u8, 123u8, 239u8, 125u8, 189u8, 172u8, 127u8, 22u8, 157u8, 167u8, 188u8, 101u8, 144u8, 223u8, 31u8,
+            3u8, 224u8, 111u8, 139u8, 35u8, 198u8, 167u8, 169u8, 223u8, 21u8, 99u8, 183u8, 183u8, 190u8, 247u8, 219u8,
+            218u8, 199u8, 241u8, 105u8, 218u8, 123u8, 198u8, 89u8, 13u8, 241u8, 240u8, 62u8, 6u8, 248u8, 178u8, 60u8,
+            106u8, 122u8, 157u8, 241u8, 86u8, 59u8, 123u8, 123u8, 239u8, 125u8, 189u8, 172u8, 127u8, 22u8, 157u8, 167u8,
+            188u8, 101u8, 144u8, 223u8, 31u8, 3u8, 224u8, 111u8, 139u8, 35u8, 198u8, 167u8, 169u8, 223u8, 21u8, 99u8,
+            183u8, 183u8, 190u8, 247u8, 219u8, 218u8, 199u8, 241u8, 105u8, 218u8, 123u8, 198u8, 89u8, 13u8, 241u8, 240u8,
+            62u8, 6u8, 248u8, 178u8, 60u8, 106u8, 122u8, 157u8, 241u8, 86u8, 60u8, 183u8, 183u8, 190u8, 247u8, 219u8,
+            218u8, 199u8, 241u8, 105u8, 218u8, 123u8, 198u8, 89u8, 13u8, 241u8, 240u8, 62u8, 6u8, 248u8, 178u8, 60u8,
+            106u8, 122u8, 157u8, 241u8, 86u8, 59u8, 123u8, 123u8, 239u8, 125u8, 189u8, 172u8, 127u8, 22u8, 157u8, 167u8,
+            188u8, 101u8, 144u8, 223u8, 31u8, 3u8, 224u8, 111u8, 139u8, 35u8, 198u8, 167u8, 169u8, 223u8, 21u8, 99u8,
+            183u8, 183u8, 190u8, 247u8, 219u8, 218u8, 199u8, 241u8, 105u8, 218u8, 123u8, 198u8, 89u8, 13u8, 241u8, 240u8,
+            62u8, 6u8, 248u8, 178u8, 60u8, 106u8, 122u8, 157u8, 241u8, 86u8, 59u8, 123u8, 123u8, 239u8, 125u8, 189u8,
+            172u8, 127u8, 22u8, 157u8, 167u8, 188u8, 101u8, 144u8, 223u8, 31u8, 3u8, 224u8, 111u8, 139u8, 35u8, 198u8,
+            167u8, 169u8, 223u8, 21u8, 99u8, 203u8, 123u8, 123u8, 239u8, 125u8, 189u8, 172u8, 127u8, 22u8, 157u8, 167u8,
+            188u8, 101u8, 144u8, 223u8, 31u8, 3u8, 224u8, 111u8, 139u8, 35u8, 198u8, 167u8, 169u8, 223u8, 21u8, 99u8,
+            183u8, 183u8, 190u8, 247u8, 219u8, 218u8, 199u8, 241u8, 105u8, 218u8, 123u8, 198u8, 89u8, 13u8, 241u8, 240u8,
+            62u8, 6u8, 248u8, 178u8, 60u8, 106u8, 122u8, 157u8, 241u8, 86u8, 59u8, 123u8, 123u8, 239u8, 125u8, 189u8,
+            172u8, 127u8, 22u8, 157u8, 167u8, 188u8, 101u8, 144u8, 223u8, 31u8, 3u8, 224u8, 111u8, 139u8, 35u8, 198u8,
+            167u8, 169u8, 223u8, 21u8, 99u8, 183u8, 183u8, 190u8, 247u8, 219u8, 218u8, 199u8, 241u8, 105u8, 218u8, 123u8,
+            198u8, 89u8, 13u8, 241u8, 240u8, 62u8, 6u8, 248u8, 178u8, 60u8, 106u8, 122u8, 157u8, 241u8, 86u8, 56u8,
+            255u8, 99u8,
+        ]
+        let fres = PeMiniaudioDecodeResult {
+            pcm_ptr: 0u64, frame_count: 0u64, sample_rate: 0u32, channels: 0u32, status: -99i32, _pad: 0u32,
+        }
+        CodecsRaw.miniaudio_decode_memory(flac, 1u32, 8000u32, mut fres)
+        assert fres.status == CODEC_OK
+        assert fres.frame_count == 320u64
+        assert fres.sample_rate == 8000u32
+        assert fres.channels == 1u32
+        let fpcm: [f32; 320] = [0.0f32; 320]
+        assert CodecsRaw.miniaudio_copy_pcm(fres.pcm_ptr, 320u64, mut fpcm) == CODEC_OK
+        CodecsRaw.miniaudio_free_pcm(fres.pcm_ptr)
+        // 400Hz sine at 8kHz: period = 20 samples; sample 0 ~= 0, sample 5 ~= +0.5, sample 15 ~= -0.5
+        assert std.f32.abs(fpcm[0u64]) < 0.01f32
+        assert fpcm[5u64] > 0.49f32 && fpcm[5u64] < 0.51f32
+        assert fpcm[15u64] < -0.49f32 && fpcm[15u64] > -0.51f32
+
+        // Real 864-byte 8kHz mono 400Hz sine MP3 stream
+        let mp3: [u8; 864] = [
+            255u8, 227u8, 72u8, 196u8, 0u8, 56u8, 130u8, 214u8, 112u8, 1u8, 91u8, 24u8, 1u8, 46u8, 89u8, 114u8,
+            203u8, 102u8, 90u8, 114u8, 219u8, 151u8, 45u8, 0u8, 233u8, 22u8, 160u8, 233u8, 136u8, 132u8, 130u8, 228u8,
+            22u8, 144u8, 180u8, 133u8, 180u8, 47u8, 2u8, 68u8, 44u8, 68u8, 199u8, 46u8, 248u8, 4u8, 12u8, 193u8,
+            194u8, 204u8, 52u8, 60u8, 195u8, 65u8, 211u8, 136u8, 194u8, 10u8, 13u8, 25u8, 56u8, 224u8, 96u8, 206u8,
+            30u8, 28u8, 224u8, 94u8, 205u8, 205u8, 164u8, 215u8, 83u8, 204u8, 252u8, 188u8, 199u8, 67u8, 194u8, 0u8,
+            215u8, 90u8, 196u8, 93u8, 139u8, 8u8, 152u8, 137u8, 136u8, 177u8, 24u8, 131u8, 185u8, 57u8, 157u8, 120u8,
+            109u8, 255u8, 127u8, 225u8, 249u8, 125u8, 189u8, 57u8, 132u8, 0u8, 0u8, 0u8, 74u8, 224u8, 9u8, 187u8,
+            158u8, 128u8, 0u8, 98u8, 223u8, 247u8, 112u8, 48u8, 0u8, 4u8, 68u8, 68u8, 8u8, 0u8, 6u8, 6u8,
+            238u8, 238u8, 225u8, 192u8, 192u8, 0u8, 4u8, 34u8, 34u8, 0u8, 0u8, 1u8, 129u8, 139u8, 119u8, 119u8,
+            3u8, 3u8, 0u8, 0u8, 16u8, 136u8, 136u8, 16u8, 0u8, 12u8, 12u8, 91u8, 187u8, 184u8, 113u8, 96u8,
+            0u8, 2u8, 17u8, 17u8, 2u8, 8u8, 3u8, 3u8, 119u8, 119u8, 119u8, 22u8, 0u8, 0u8, 136u8, 136u8,
+            136u8, 130u8, 221u8, 221u8, 221u8, 221u8, 196u8, 34u8, 34u8, 34u8, 34u8, 11u8, 15u8, 15u8, 15u8, 15u8,
+            0u8, 0u8, 0u8, 0u8, 3u8, 15u8, 15u8, 15u8, 15u8, 0u8, 0u8, 0u8, 0u8, 3u8, 15u8, 15u8,
+            15u8, 15u8, 0u8, 0u8, 0u8, 0u8, 3u8, 15u8, 15u8, 15u8, 15u8, 0u8, 0u8, 0u8, 0u8, 3u8,
+            15u8, 15u8, 15u8, 15u8, 0u8, 0u8, 0u8, 0u8, 3u8, 15u8, 15u8, 15u8, 15u8, 0u8, 0u8, 43u8,
+            1u8, 64u8, 65u8, 119u8, 51u8, 126u8, 79u8, 39u8, 211u8, 196u8, 159u8, 230u8, 181u8, 12u8, 169u8, 162u8,
+            203u8, 94u8, 234u8, 14u8, 96u8, 209u8, 2u8, 165u8, 26u8, 9u8, 102u8, 25u8, 92u8, 101u8, 217u8, 137u8,
+            59u8, 81u8, 200u8, 163u8, 176u8, 216u8, 67u8, 144u8, 153u8, 54u8, 64u8, 20u8, 128u8, 44u8, 193u8, 113u8,
+            255u8, 227u8, 72u8, 196u8, 49u8, 72u8, 155u8, 194u8, 194u8, 89u8, 154u8, 208u8, 2u8, 65u8, 150u8, 2u8,
+            9u8, 51u8, 161u8, 24u8, 51u8, 62u8, 145u8, 187u8, 182u8, 224u8, 193u8, 40u8, 242u8, 204u8, 23u8, 156u8,
+            166u8, 51u8, 25u8, 173u8, 77u8, 76u8, 152u8, 236u8, 249u8, 106u8, 56u8, 16u8, 11u8, 174u8, 101u8, 38u8,
+            157u8, 198u8, 230u8, 46u8, 176u8, 36u8, 193u8, 167u8, 40u8, 8u8, 90u8, 224u8, 179u8, 150u8, 115u8, 13u8,
+            59u8, 78u8, 84u8, 165u8, 253u8, 77u8, 53u8, 110u8, 67u8, 69u8, 240u8, 214u8, 84u8, 189u8, 177u8, 187u8,
+            203u8, 2u8, 90u8, 209u8, 144u8, 13u8, 201u8, 48u8, 148u8, 86u8, 1u8, 88u8, 175u8, 236u8, 170u8, 53u8,
+            26u8, 171u8, 41u8, 148u8, 214u8, 166u8, 166u8, 126u8, 40u8, 37u8, 176u8, 252u8, 205u8, 169u8, 100u8, 213u8,
+            153u8, 122u8, 31u8, 61u8, 72u8, 172u8, 162u8, 114u8, 85u8, 1u8, 104u8, 149u8, 22u8, 25u8, 227u8, 148u8,
+            198u8, 99u8, 52u8, 209u8, 168u8, 213u8, 90u8, 90u8, 90u8, 212u8, 212u8, 209u8, 25u8, 20u8, 57u8, 42u8,
+            162u8, 135u8, 229u8, 51u8, 241u8, 138u8, 105u8, 201u8, 126u8, 108u8, 165u8, 244u8, 197u8, 194u8, 141u8, 211u8,
+            62u8, 178u8, 202u8, 88u8, 10u8, 79u8, 141u8, 46u8, 57u8, 86u8, 203u8, 28u8, 113u8, 214u8, 93u8, 252u8,
+            105u8, 103u8, 233u8, 41u8, 167u8, 41u8, 236u8, 207u8, 210u8, 90u8, 164u8, 175u8, 102u8, 158u8, 85u8, 17u8,
+            144u8, 202u8, 99u8, 209u8, 105u8, 85u8, 12u8, 59u8, 41u8, 152u8, 135u8, 165u8, 83u8, 120u8, 229u8, 77u8,
+            191u8, 199u8, 45u8, 234u8, 174u8, 190u8, 154u8, 174u8, 50u8, 154u8, 217u8, 97u8, 106u8, 147u8, 59u8, 212u8,
+            250u8, 191u8, 73u8, 187u8, 212u8, 250u8, 191u8, 73u8, 187u8, 213u8, 223u8, 217u8, 77u8, 35u8, 253u8, 18u8,
+            167u8, 127u8, 98u8, 52u8, 143u8, 244u8, 74u8, 219u8, 179u8, 17u8, 156u8, 118u8, 162u8, 83u8, 234u8, 1u8,
+            157u8, 194u8, 208u8, 0u8, 165u8, 145u8, 34u8, 69u8, 43u8, 66u8, 134u8, 86u8, 132u8, 133u8, 11u8, 52u8,
+            68u8, 42u8, 113u8, 16u8, 168u8, 84u8, 139u8, 85u8, 10u8, 134u8, 78u8, 128u8, 80u8, 50u8, 96u8, 6u8,
+            255u8, 227u8, 72u8, 196u8, 33u8, 19u8, 64u8, 154u8, 12u8, 95u8, 201u8, 8u8, 0u8, 0u8, 65u8, 164u8,
+            193u8, 18u8, 105u8, 130u8, 160u8, 169u8, 96u8, 224u8, 136u8, 26u8, 120u8, 43u8, 18u8, 157u8, 158u8, 131u8,
+            82u8, 190u8, 123u8, 253u8, 159u8, 236u8, 168u8, 247u8, 249u8, 233u8, 103u8, 149u8, 116u8, 75u8, 35u8, 83u8,
+            255u8, 255u8, 255u8, 255u8, 251u8, 63u8, 245u8, 187u8, 145u8, 76u8, 65u8, 77u8, 69u8, 52u8, 46u8, 49u8,
+            170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8,
+            170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8,
+            170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8,
+            170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8,
+            170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8,
+            170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8,
+            170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8,
+            170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8,
+            170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8,
+            170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8,
+            170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8,
+            170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8,
+            170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8,
+            170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8, 170u8,
+        ]
+        let mres = PeMiniaudioDecodeResult {
+            pcm_ptr: 0u64, frame_count: 0u64, sample_rate: 0u32, channels: 0u32, status: -99i32, _pad: 0u32,
+        }
+        CodecsRaw.miniaudio_decode_memory(mp3, 1u32, 8000u32, mut mres)
+        assert mres.status == CODEC_OK
+        assert mres.frame_count >= 320u64
+        assert mres.sample_rate == 8000u32
+        assert mres.channels == 1u32
+        let mpcm = Vec.filled<f32>(mres.frame_count, 0.0f32)
+        assert CodecsRaw.miniaudio_copy_pcm(mres.pcm_ptr, mres.frame_count, mut mpcm.items.slice_mut(0u64, mres.frame_count)) == CODEC_OK
+        CodecsRaw.miniaudio_free_pcm(mres.pcm_ptr)
+        let peak: f32 = 0.0f32
+        for i in 0u64..mres.frame_count {
+            let a = std.f32.abs(mpcm[i])
+            if a > peak { peak = a }
+        }
+        assert peak > 0.35f32 && peak < 0.70f32
+    }
+}

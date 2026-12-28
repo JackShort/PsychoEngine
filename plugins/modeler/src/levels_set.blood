@@ -1,0 +1,188 @@
+/// Project a set of primitives into one weld-aware simplification web and
+/// project it back without changing node, material, or animation ownership.
+namespace pe_modeler
+
+@derive(Copy)
+priv struct LevelWant {
+    triangles:Option<u64> = .None
+    error:Option<f64> = .None
+    maps:Option<u64> = .None
+    inherited:bool = false
+    shell:Option<bool> = .None
+}
+
+priv fn level_integer(value:std.json.Value)->Option<u64> {
+    let .Some(n)=value.as_f64() else {return .None}
+    if n<0.0 || n>1.0e8 || n!=std.f64.floor(n) {return .None}
+    .Some(n.to_u64())
+}
+
+priv fn recipe_levels(finish:Map<str,std.json.Value>,own:u64)->Vec<LevelWant> fails {pe_plugin.PluginError} {
+    let .Some(levels)=finish.get_cloned("levels") else {return []}
+    parsed_levels(levels,own)?
+}
+
+priv fn parsed_levels(levels:std.json.Value,own:u64)->Vec<LevelWant> fails {pe_plugin.PluginError} {
+    let items:Vec<std.json.Value> = match levels {
+        .List{items:rows}=>[rows[i].clone() for i in 0..rows.len()]
+        _=>[levels.clone()]
+    }
+    let wants=Vec.new<LevelWant>()
+    let previous=own
+    let tolerance=0.0
+    for i in 0..items.len() {
+        let w=LevelWant{}
+        let item=items[i]
+        if item is .Number{..} {
+            w.triangles=level_integer(item)
+        } else {
+            if item is .Object{keys,..} {
+                for k in 0..keys.len() {
+                    if keys[k]!="triangles" && keys[k]!="error" && keys[k]!="maps" && keys[k]!="shell" {
+                        fail pe_plugin.refused("levels_open","Level ${i+1} has no option ${keys[k]}.","{}")
+                    }
+                }
+            }
+            if item.get_view("triangles") is .Some(count) && !(count is .Null) {
+                w.triangles=level_integer(count)
+                if w.triangles is .None {fail pe_plugin.refused("levels_open","Triangle counts must be whole numbers.","{}")}
+            }
+            if item.get_view("error") is .Some(_) {w.error=.Some(f64_arg(item,"error",-1.0))}
+            if item.get_view("maps") is .Some(map) && map is .Number{..} {
+                let side=level_integer(map) ?? 0u64
+                if side!=512 && side!=1024 && side!=2048 {fail pe_plugin.refused("levels_maps","Maps must have 512, 1024, or 2048 texels.","{}")}
+                w.maps=.Some(side)
+            } else if item.get_view("maps") is .Some(flag) && !(flag is .Null) {
+                let .Bool{value}=flag else {fail pe_plugin.refused("levels_open","maps takes true, false, 512, 1024 or 2048.","{}")}
+                if value {w.maps=.Some(0)} else {w.inherited=true}
+            }
+            if item.get_view("shell") is .Some(flag) && !(flag is .Null) {
+                let .Bool{value}=flag else {fail pe_plugin.refused("levels_open","shell takes true or false.","{}")}
+                w.shell=.Some(value)
+            }
+            if w.shell==.Some(true) && item.get_view("maps") is .Some(.Bool{value:false}) {
+                fail pe_plugin.refused("levels_shell","A shell needs maps of its own.","{}")
+            }
+        }
+        if w.triangles is .None && w.error is .None {fail pe_plugin.refused("levels_open","Level ${i+1} needs triangles or error.","{}")}
+        if w.triangles is .Some(n) {
+            if n<4 {fail pe_plugin.refused("levels_triangles","A closed shape needs at least four triangles.","{}")}
+            if n>=own && wants.is_empty() {continue}
+            if n>previous || n>=own {fail pe_plugin.refused("levels_order","List levels from fine to coarse.","{}")}
+            previous=n
+        }
+        if w.error is .Some(e) {
+            if !(e>0.0) {fail pe_plugin.refused("levels_error","Give a positive error in metres.","{}")}
+            if e<tolerance {fail pe_plugin.refused("levels_order","List levels from fine to coarse.","{}")}
+            tolerance=e
+        }
+        wants.push(w)
+    }
+    if wants.len()>8 {fail pe_plugin.refused("levels_count","Give one to eight cheaper levels.","{}")}
+    wants
+}
+
+priv fn level_whole(set:MeshSet)->(LevelsMesh,Vec<u32>,Vec<u32>,Vec<u64>) {
+    let mesh=LevelsMesh.empty()
+    let piece=Vec.new<u32>()
+    let kinds=Vec.new<u32>()
+    let source=Vec.new<u64>()
+    let textured=for p in set.pieces {if !p.uvs.is_empty() {break true}} else {false}
+    let colored=for p in set.pieces {if !p.colors.is_empty() {break true}} else {false}
+    let bound=for p in set.pieces {if p.skin is .Some(_) {break true}} else {false}
+    if textured {mesh.uvs.push(LevelsUvSet{name:"TEXCOORD_0",at:[]})}
+    for i in 0..set.pieces.len() {
+        let p=set.pieces[i]
+        let start=mesh.positions.len().to_u32()
+        let same=for j in 0..i {if set.pieces[j].material_name==p.material_name {break j}} else {i}
+        kinds.push(same.to_u32())
+        for k in 0..p.positions.len() {
+            piece.push((p.node ?? (set.rig.nodes.len()+i)).to_u32())
+            source.push(k)
+            mesh.positions.push(kernel.single.of(p.positions[k]))
+            mesh.normals.push(kernel.single.of(if k<p.normals.len() {p.normals[k]} else {DVec3.Y}))
+            if textured {mesh.uvs[0].at.push(if k<p.uvs.len() {p.uvs[k]} else {[0.0f32;2]})}
+            if colored {
+                let color=if k<p.colors.len() {p.colors[k]} else {[255u8;4]}
+                let v=[0.0f32;4]
+                for a in 0..4 {v[a]=color[a].to_f32()/255.0f32}
+                mesh.colors.push(v)
+            }
+            if bound {
+                mesh.joints.push(if k<p.joints.len() {p.joints[k]} else {[0u16;4]})
+                let weights=if k<p.weights.len() {p.weights[k]} else {[255u8,0u8,0u8,0u8]}
+                let v=[0.0f32;4]
+                for a in 0..4 {v[a]=weights[a].to_f32()/255.0f32}
+                mesh.weights.push(v)
+            }
+        }
+        for t in p.triangles {
+            mesh.triangles.push([start+t[0],start+t[1],start+t[2]])
+            mesh.materials.push(i.to_u32())
+        }
+    }
+    (move mesh,move piece,move kinds,move source)
+}
+
+priv fn level_blank(p:MeshPiece)->MeshPiece {
+    MeshPiece{
+        name:p.name.clone(),node:p.node,skin:p.skin,finish:p.finish.clone(),tress:p.tress,coat:p.coat,
+        material_index:p.material_index,material_name:p.material_name.clone(),color:p.color,
+        roughness:p.roughness,metallic:p.metallic,
+        positions:[],normals:[],uvs:[],colors:[],joints:[],weights:[],triangles:[],
+        morphs:[MeshBlend{positions:[],normals:[]} for _ in p.morphs]
+    }
+}
+
+priv fn level_cut(set:MeshSet,mesh:LevelsMesh,nearest:[u32],source:[u64])->MeshSet {
+    let pieces=Vec.new<MeshPiece>()
+    for i in 0..set.pieces.len() {
+        let p=set.pieces[i]
+        let coarse=level_blank(p)
+        let remap=Map.new<u32,u32>()
+        for t in 0..mesh.triangles.len() {
+            if mesh.materials[t].to_u64()!=i {continue}
+            let tri=[0u32;3]
+            for k in 0..3 {
+                let v=mesh.triangles[t][k]
+                if remap.get_cloned(v) is .Some(index) {tri[k]=index;continue}
+                let vi=v.to_u64()
+                let original=source[nearest[vi].to_u64()]
+                tri[k]=coarse.positions.len().to_u32()
+                remap.insert(v,tri[k])
+                coarse.positions.push(kernel.single.wide(mesh.positions[vi]))
+                coarse.normals.push(kernel.single.wide(mesh.normals[vi]))
+                if !p.uvs.is_empty() {coarse.uvs.push(mesh.uvs[0].at[vi])}
+                if !p.colors.is_empty() {
+                    let c=[0u8;4]
+                    for j in 0..4 {c[j]=std.f32.round(mesh.colors[vi][j]*255.0f32).to_u8()}
+                    coarse.colors.push(c)
+                }
+                if p.skin is .Some(_) {
+                    let src=[(0u16,0.0f32);4]
+                    for j in 0..4 {src[j]=(mesh.joints[vi][j],mesh.weights[vi][j])}
+                    let (j,w)=pack_weights_u8(src)
+                    coarse.joints.push(j);coarse.weights.push(w)
+                }
+                for s in 0..p.morphs.len() {
+                    coarse.morphs[s].positions.push(p.morphs[s].positions[original])
+                    coarse.morphs[s].normals.push(p.morphs[s].normals[original])
+                }
+            }
+            coarse.triangles.push(tri)
+        }
+        pieces.push(move coarse)
+    }
+    MeshSet{pieces:move pieces,rig:set.rig.clone(),keys:set.keys.clone(),maps:set.maps.clone(),correction:set.correction,strand_pixels:set.strand_pixels}
+}
+
+priv fn cheaper_set(set:MeshSet,want:LevelWant,apart:bool=false)->(MeshSet,f64) {
+    let (whole,piece,kinds,source)=level_whole(set)
+    let extent=if whole.bounds() is .Some(b) {b.size().length()} else {1.0}
+    let web=LevelsWeb.new(move whole,kinds,piece,levels_costs(kernel.max(extent,1.0e-8)))
+    if apart {web.keep_apart()}
+    let off=level_reduce(mut web,want.triangles ?? 0u64,want.error ?? std.f64.INFINITY)
+    let (mesh,nearest,_)=web.to_mesh()
+    let threshold=kernel.min(1.0,extent/kernel.max(1.0e-12,off*1080.0))
+    (level_cut(set,mesh,nearest,source),threshold)
+}

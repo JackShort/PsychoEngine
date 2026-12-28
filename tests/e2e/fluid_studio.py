@@ -32,10 +32,14 @@ source("fire", sphere(0.2).at(0, 0.2, 0), { fuel: p.fuel, heat: 1300, smoke: 0.2
 """
 # A box 60 cm wide with walls of 1 cm, and a window towards -Z.
 HUT = """
-const board = material("board", { color: "#8a6a45" })
-const [w, open] = [0.6, WINDOW]
-const shell = box(w, w, w).at([0, w / 2, 0]).cut(box(w - 0.02, w - 0.02, w - 0.02).at([0, w / 2, 0]))
-part("hut", (open ? shell.cut(box(open, open, 0.2).at([0, w * 0.55, -w / 2])) : shell).paint(board))
+pub fn model() needs { Recipe } {
+    let board = material("board", .Plain, color: "#8a6a45")
+    let w = 0.6
+    let open = WINDOW
+    let shell = box(w, w, w).center_at([0.0, w / 2.0, 0.0]).cut(box(w - 0.02, w - 0.02, w - 0.02).center_at([0.0, w / 2.0, 0.0]))
+    let body = if open > 0.0 { shell.cut(box(open, open, 0.2).center_at([0.0, w * 0.55, -w / 2.0])) } else { shell }
+    part("hut", body.paint(board))
+}
 """
 INSIDE = """
 fluid({ cell: 0.03, seconds: 1 })
@@ -91,7 +95,16 @@ burst("pop", sphere(0.2).at(0, 0.25, 0), { fuel: 3, heat: 1500, smoke: 0.2, spre
 burning({ rate: 5, expand: 2 })
 """
 # A game that sets the effect off at tick 30 and again at tick 120.
-SET_OFF = "return {step(f){const t = f.tick; return {actors: {pop: {emitter: {rate: t >= 30 && t < 100 || t >= 120 ? 0.0001 : 0}}}}}}"
+SET_OFF = """@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let t = ci.i64_or("tick", 0)
+    if (t >= 30 && t < 100) || t >= 120 {
+        return .Ok("{\\"actors\\":{\\"pop\\":{\\"emitter\\":{\\"rate\\":0.0001}}}}")
+    }
+    return .Ok("{\\"actors\\":{\\"pop\\":{\\"emitter\\":{\\"rate\\":0}}}}")
+}
+"""
 # Words that only the simulator, its commands and its recipes have. The first two
 # are in the authoring player, so the search would find it.
 STUDIO = [b"the second simulation came out", b"the memory is full before the first picture", b"fluid.build", b"fluid.bake", b"fluid-studio", b"fluid_studio", b"warm: 1"]
@@ -297,7 +310,8 @@ def main():
 
         # Smoke leaves a hut by its window, and follows the model when it changes.
         def hut(window, key):
-            return c("model.build", base=head(), id="hut", source=HUT.replace("WINDOW", window), views=[], requestKey=key)
+            val = window if "." in window else f"{window}.0"
+            return c("model.build", base=head(), id="hut", source=HUT.replace("WINDOW", val), views=[], requestKey=key)
 
         inside = dict(id="hut-smoke", source=INSIDE, channels=["beauty"], views=["front"], moments=[1], waitMs=250000)
         print(refused(lambda: c("fluid.build", base=head(), requestKey="no-hut", **inside), "unknown_model"))

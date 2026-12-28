@@ -1,0 +1,222 @@
+/// Host video/audio delivery clip encoder tests (`clip.blood` + `clip/audio_match.blood`):
+/// - Audio waveform cross-correlation lag & power verification (`best_waveform_window`)
+/// - Percent-escaped frame paths (`clip_frame_pattern` + live ffmpeg directory containing `%`)
+/// - Missing-encoder error preserving `"Master files are intact"` under `ENGINE_FFMPEG` override
+/// - Live `ffmpeg` + `ffprobe` MP4 (`libx264` + `aac`, BT.709, Lanczos downscale + waveform match)
+/// - Live `ffmpeg` + `ffprobe` WebM (`libvpx-vp9` + `libopus`, BT.709, Lanczos downscale + waveform match)
+/// - Live macOS AVFoundation `clip/mp4.swift` adapter verification (when on macOS with `/usr/bin/swift`)
+namespace engine
+
+@overflow(wrap)
+priv fn clip_mix_u64(x_in: u64) -> u64 {
+    let x = x_in + 0x9E37_79B9_7F4A_7C15u64
+    x = (x ^ (x >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    x = (x ^ (x >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    x ^ (x >> 31u64)
+}
+
+/// Generates a 48 kHz stereo broadband chirp + tone signal ideal for unambiguous cross-correlation.
+priv fn make_clip_test_audio(frames: u64) -> Vec<u8> {
+    let pcm = Vec.with_capacity<[f32; 2]>(frames)
+    for i in 0u64..frames {
+        let t = i.to_f64() / 48000.0
+        let phase_l = 6.283185307179586 * (220.0 * t + 320.0 * t * t)
+        let phase_r = 6.283185307179586 * (330.0 * t + 260.0 * t * t)
+        let env = if i < 480u64 { i.to_f64() / 480.0 } else if i + 480u64 > frames { (frames - i).to_f64() / 480.0 } else { 1.0 }
+        let l = (std.f64.sin(phase_l) * 0.45 * env).to_f32()
+        let r = (std.f64.sin(phase_r) * 0.40 * env).to_f32()
+        pcm.push([l, r])
+    }
+    match encode_wav_48k_stereo(pcm.view_of()) {
+        .Ok(w) => move w
+        .Err(_) => Vec.new<u8>()
+    }
+}
+
+/// Writes `frames` 128x128 distinct colored RGBA PNG frames into `${dir}/png/%06d.png`
+/// and a matching 48 kHz stereo `mix.wav` into `${dir}/mix.wav`.
+priv fn write_clip_fixture(dir: str, width: u32, height: u32, frames: u64, fps: u32) -> u64 needs { std.sys.Fs } {
+    let png_dir = "${dir}/png"
+    let _ = try std.sys.Fs.make_dir_all(png_dir)
+    for f in 1u64..(frames + 1u64) {
+        let r = ((f * 9u64 + 40u64) % 256u64).to_u8()
+        let g = ((220u64 - f * 5u64) % 256u64).to_u8()
+        let b = ((f * 13u64 + 60u64) % 256u64).to_u8()
+        let img = RgbaImage.solid(width, height, r, g, b, 255u8)
+        let png = match encode_rgba_png(img) { .Ok(p) => move p, .Err(_) => Vec.new<u8>() }
+        let _ = try std.sys.Fs.write("${png_dir}/${clip_frame_filename(f.to_u32())}", png)
+    }
+    let samples = frames * 48000u64 / fps.to_u64()
+    let wav = make_clip_test_audio(samples)
+    let _ = try std.sys.Fs.write("${dir}/mix.wav", wav)
+    samples
+}
+
+test "clip audio_match measures signed delay after level changes" {
+    let source = Vec.with_capacity<[i16; 2]>(1024u64)
+    for i in 0u64..1024u64 {
+        let l = (clip_mix_u64(i) & 0xFFFFu64).to_u16().to_i16()
+        let r = (clip_mix_u64(i + 77u64) & 0xFFFFu64).to_u16().to_i16()
+        source.push([l, r])
+    }
+    let lags: [i32; 3] = [-81i32, 0i32, 94i32]
+    for li in 0u64..3u64 {
+        let lag = lags[li]
+        let shifted = Vec.filled<[i16; 2]>(1408u64, [0i16, 0i16])
+        for i in 0u64..1024u64 {
+            let dst = (i.to_i64() + 192i64 + lag.to_i64()).to_u64()
+            shifted[dst] = [source[i][0u64] / 2i16, source[i][1u64] / 2i16]
+        }
+        let (found, score, _zero, power) = best_waveform_window(source.view_of(), shifted.view_of(), 192u64)
+        std.test.assert_eq("lag", found, lag)
+        assert score > 0.9999 && std.f64.abs(power - 0.25) < 0.001
+    }
+}
+
+test "clip_frame_pattern escapes percent signs and missing encoder preserves Master files are intact" {
+    assert clip_frame_pattern("/tmp/clip-100%done", "png") == "/tmp/clip-100%%done/png/%06d.png"
+    assert clip_frame_pattern("/tmp/clip-50%x/", "") == "/tmp/clip-50%%x/%06d.png"
+
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        std.sys.Env.Test.set("ENGINE_FFMPEG", "/nonexistent/pe-missing-ffmpeg")
+        std.sys.Env.Test.set("ENGINE_FFPROBE", "/nonexistent/pe-missing-ffprobe")
+        assert discover_ffmpeg_bin() is .None
+        assert discover_ffprobe_bin() is .None
+
+        let dir = "/tmp/pe-clip-missing-enc-test"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let samples = write_clip_fixture(dir, 64u32, 64u32, 4u64, 24u32)
+
+        let res = encode_clip_delivery(ClipSpec {
+            input_dir: dir.clone()
+            frames_subdir: "png"
+            format: "mp4"
+            adapter: .Some("ffmpeg")
+            width: 64u32
+            height: 64u32
+            source_width: 64u32
+            source_height: 64u32
+            frames: 4u64
+            start: 1u32
+            fps: [24u32, 1u32]
+            audio_samples: .Some(samples)
+        }, "${dir}/out.mp4")
+        match res {
+            .Ok(_) => assert false
+            .Err(f) => {
+                assert f.code == "missing_encoder"
+                assert f.message.contains("Master files are intact")
+                assert f.message.contains("ENGINE_FFMPEG")
+            }
+        }
+    }
+}
+
+test "clip live ffmpeg encodes verified MP4 and WebM with Lanczos downscale, percent path, ffprobe and waveform alignment" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+        let .Some(_) = discover_ffmpeg_bin() else { return }
+        let .Some(_) = discover_ffprobe_bin() else { return }
+
+        // Folder name intentionally includes `%` to verify live percent-escaping in FFmpeg image2 input!
+        let dir = "/tmp/pe-clip-100%live-test"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let samples = write_clip_fixture(dir, 128u32, 128u32, 24u64, 24u32)
+
+        // 1. Live MP4 (H.264 + AAC, BT.709, Lanczos 128x128 -> 64x64)
+        let mp4_path = "${dir}/delivery.mp4"
+        let mp4 = match encode_clip_delivery(ClipSpec {
+            input_dir: dir.clone()
+            frames_subdir: "png"
+            format: "mp4"
+            adapter: .Some("ffmpeg")
+            width: 64u32
+            height: 64u32
+            source_width: 128u32
+            source_height: 128u32
+            frames: 24u64
+            start: 1u32
+            fps: [24u32, 1u32]
+            audio_samples: .Some(samples)
+        }, mp4_path) {
+            .Ok(r) => move r
+            .Err(f) => { std.test.assert_eq("mp4_err", f.message, ""); return }
+        }
+        assert mp4.verified && mp4.adapter == "ffmpeg" && mp4.format == "mp4"
+        assert mp4.video_codec == "libx264" && mp4.audio_codec == .Some("aac")
+        assert mp4.width == 64u32 && mp4.height == 64u32 && mp4.decoded_frames == 24u64
+        assert mp4.bytes > 512u64 && is_hex_64(mp4.blake3) && is_hex_64(mp4.sha256)
+        assert mp4.probe_json is .Some(_)
+        let .Some(mp4_wf) = mp4.waveform else { assert false; return }
+        assert mp4_wf.status == "compared" && !mp4_wf.anchors.is_empty()
+        let .Some(mp4_corr) = mp4_wf.minimum_correlation else { assert false; return }
+        assert mp4_corr > 0.90
+
+        // 2. Live WebM (VP9 + Opus, BT.709, Lanczos 128x128 -> 64x64)
+        let webm_path = "${dir}/delivery.webm"
+        let webm = match encode_clip_delivery(ClipSpec {
+            input_dir: dir.clone()
+            frames_subdir: "png"
+            format: "webm"
+            adapter: .Some("ffmpeg")
+            width: 64u32
+            height: 64u32
+            source_width: 128u32
+            source_height: 128u32
+            frames: 24u64
+            start: 1u32
+            fps: [24u32, 1u32]
+            audio_samples: .Some(samples)
+        }, webm_path) {
+            .Ok(r) => move r
+            .Err(f) => { std.test.assert_eq("webm_err", f.message, ""); return }
+        }
+        assert webm.verified && webm.adapter == "ffmpeg" && webm.format == "webm"
+        assert webm.video_codec == "libvpx-vp9" && webm.audio_codec == .Some("libopus")
+        assert webm.width == 64u32 && webm.height == 64u32 && webm.decoded_frames == 24u64
+        assert webm.bytes > 512u64 && is_hex_64(webm.blake3) && is_hex_64(webm.sha256)
+        let .Some(webm_wf) = webm.waveform else { assert false; return }
+        assert webm_wf.status == "compared" && !webm_wf.anchors.is_empty()
+        let .Some(webm_corr) = webm_wf.minimum_correlation else { assert false; return }
+        assert webm_corr > 0.90
+    }
+}
+
+test "clip macOS AVFoundation mp4.swift adapter encodes verified MP4 with waveform match" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+        if std.os.target_os() != 1u8 { return }
+        if discover_swift_bin() is .None { return }
+        if !(std.sys.Fs.exists("packages/engine/src/clip/mp4.swift") catch { _ => false }) { return }
+
+        let dir = "/tmp/pe-clip-avfoundation-test"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let samples = write_clip_fixture(dir, 64u32, 64u32, 12u64, 24u32)
+
+        let mp4_path = "${dir}/avf.mp4"
+        let res = match encode_clip_delivery(ClipSpec {
+            input_dir: dir.clone()
+            frames_subdir: "png"
+            format: "mp4"
+            adapter: .Some("avfoundation")
+            width: 64u32
+            height: 64u32
+            source_width: 64u32
+            source_height: 64u32
+            frames: 12u64
+            start: 1u32
+            fps: [24u32, 1u32]
+            audio_samples: .Some(samples)
+            swift_adapter_path: .Some("packages/engine/src/clip/mp4.swift")
+        }, mp4_path) {
+            .Ok(r) => move r
+            .Err(f) => { std.test.assert_eq("avf_err", f.message, ""); return }
+        }
+        assert res.verified && res.adapter == "avfoundation" && res.format == "mp4"
+        assert res.decoded_frames == 12u64 && res.width == 64u32 && res.height == 64u32
+        assert res.bytes > 512u64
+        let .Some(wf) = res.waveform else { assert false; return }
+        assert wf.status == "compared" && !wf.anchors.is_empty()
+    }
+}

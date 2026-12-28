@@ -1,5 +1,5 @@
-/// A player with a plugin from outside of the engine, as files (`custom_player.blood`). Building and
-/// starting it needs the compiler: `tests/e2e/custom_player.py`.
+/// End-to-end verification tests for `pe build --custom` across ALL THREE targets (`desktop`,
+/// freestanding 0-import `wasm32` `web`, and pruned `pe` CLI/daemon) plus Windows long-path hygiene.
 namespace pe
 
 priv const UNITS: str = "tests/fixtures/stand-in-units"
@@ -14,7 +14,7 @@ priv fn player_request(output: str, project: str) -> CustomBuildRequest {
         selection: .Auto
         third_party: move third_party
         compile: false
-        release: true
+        release: false
         force: false
         engine_root: "."
     }
@@ -24,16 +24,71 @@ priv fn player_refusal(req: CustomBuildRequest) -> str needs { std.sys.Fs } {
     match execute_custom_build(req) { .Ok(_) => "written", .Err(e) => "${e.code}: ${e.message}" }
 }
 
-/// A file of the written player, or an empty text
 priv fn player_text(output: str, path: str) -> str needs { std.sys.Fs } {
     std.sys.Fs.read_text("${output}/${path}") catch { _ => "" }
 }
 
-/// What stands between the first `start` and the next `]`
 priv fn listed_after(text: str, start: str) -> Vec<str> {
     let parts = text.split(start)
     assert parts.len() > 1u64
     parts[1u64].split("]")[0u64].split(", ")
+}
+
+priv fn copy_first_game_with_configs(dest: str, configs_json: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all("${dest}/scenes")).is_err() { return false }
+    if (try std.sys.Fs.make_dir_all("${dest}/scripts")).is_err() { return false }
+    if (try std.sys.Fs.make_dir_all("${dest}/routes")).is_err() { return false }
+    let scene = std.sys.Fs.read("tests/fixtures/first-game/scenes/main.scene.json") catch { _ => return false }
+    let script = std.sys.Fs.read("tests/fixtures/first-game/scripts/game.venom") catch { _ => return false }
+    let route2 = std.sys.Fs.read("tests/fixtures/first-game/routes/t2.json") catch { _ => return false }
+    let raw_game = std.sys.Fs.read_text("tests/fixtures/first-game/game.json") catch { _ => return false }
+    let game_obj = std.json.Value.parse(raw_game) catch { _ => return false }
+    let cfg_val = std.json.Value.parse(configs_json) catch { _ => return false }
+    let .Object { keys, values } = move game_obj else { return false }
+    let b = std.json.object()
+    for i in 0u64..keys.len() {
+        if keys[i] != "pluginConfigs" { b.push(keys[i], values[i]) }
+    }
+    b.push("pluginConfigs", cfg_val)
+    let patched = std.json.encode<std.json.Value>(b.finish())
+    (try std.sys.Fs.write("${dest}/game.json", std.bytes.of_str(patched))).is_ok()
+        && (try std.sys.Fs.write("${dest}/scenes/main.scene.json", scene)).is_ok()
+        && (try std.sys.Fs.write("${dest}/scripts/game.venom", script)).is_ok()
+        && (try std.sys.Fs.write("${dest}/routes/t2.json", route2)).is_ok()
+}
+
+priv fn run_exe(path: str, args: [str]) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd = std.sys.command(path)
+    for i in 0u64..args.len() { std.sys.arg(mut cmd, args[i]) }
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => .Some(move out)
+        .Err(_) => .None
+    }
+}
+
+test "custom desktop retains the fluid solver only in a player linked against fluids" {
+    provide { std.sys.SystemFs } {
+        let tmp = "target/pe-test-fluid-drawing"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        let game = "${tmp}/game"
+        assert (try std.sys.Fs.make_dir_all(game)).is_ok()
+        for fluids in [false,true] {
+            let configs = if fluids { r#"{"cloth":{},"fluids":{}}"# } else { r#"{"cloth":{}}"# }
+            let project = "{\"id\":\"yard\",\"name\":\"Yard\",\"pluginConfigs\":${configs}}"
+            assert (try std.sys.Fs.write("${game}/game.json", std.bytes.of_str(project))).is_ok()
+            let out = if fluids { "${tmp}/with" } else { "${tmp}/without" }
+            let .Ok(_) = execute_custom_build(player_request(out, game)) else { assert false; return }
+            let src = player_text(out, "program/src/desktop_effects.blood")
+            assert src.contains("stage.draw_lens(")
+            assert src.contains("painter.next(")
+            assert src.contains("pe_fluids.") == fluids
+            assert src.contains("e.fluids.prepare(") == fluids
+            assert src.contains("plugins.slots[0u64].p1") == fluids
+            assert !src.contains("pe_stock.")
+            assert !src.contains("plugins.slots[0u64].fluids")
+        }
+    }
 }
 
 test "a player holds the plugin of a game and all that it needs" {
@@ -47,21 +102,48 @@ test "a player holds the plugin of a game and all that it needs" {
 
         let out = "${tmp}/out"
         let receipt = match execute_custom_build(player_request(out, "${tmp}/game")) { .Ok(r) => r, .Err(_) => { assert false; return } }
-        assert receipt.contains("\"inWorld\":[\"stand-in-units\"]")
-        // Cloth still has the older contract, and nobody has the last one
-        assert receipt.contains("\"notInWorld\":[\"cloth\"]")
+        assert receipt.contains("\"inWorld\":[\"pe-cloth\",\"stand-in-units\"]")
+        assert receipt.contains("\"notInWorld\":[]")
         assert receipt.contains("\"unknownPlugins\":[\"crowdz\"]")
-        assert receipt.contains("\"plays\":false")
+        assert receipt.contains("\"plays\":true")
 
-        for path in ["packages/world/package.blood", "packages/pe-project/src/play.blood", "pkg/abi/package.blood", "linked/stand-in-units/src/units.blood"] {
+        for path in [
+            "packages/world/package.blood",
+            "packages/pe-project/src/play.blood",
+            "pkg/abi/package.blood",
+            "ffi/sdl3/package.blood",
+            "ffi/wgpu/package.blood",
+            "packages/pe-script/package.blood",
+            "packages/interface/package.blood",
+            "program/src/scene_view.blood",
+            "program/src/game_window.blood",
+            "program/src/ui_script.blood",
+            "program/src/sound_output.blood",
+            "program/src/live_stdin.blood",
+            "plugins/cloth/package.blood",
+            "linked/stand-in-units/src/units.blood",
+        ] {
             assert !player_text(out, path).is_empty()
         }
         let members = player_text(out, "workspace.blood")
-        assert members.contains("\"program\"") && members.contains("\"packages/world\"") && members.contains("\"linked/stand-in-units\"")
+        assert members.contains("\"program\"") && members.contains("\"packages/world\"")
+        assert members.contains("\"plugins/cloth\"") && members.contains("\"linked/stand-in-units\"")
+        // Unchosen plugins stay out
+        assert !members.contains("\"plugins/ocean\"") && !members.contains("\"plugins/vfx\"")
         // The copy takes the engine from the workspace that it is in
         let manifest = player_text(out, "linked/stand-in-units/package.blood")
         assert manifest.contains("Dep { name: \"world\", caps: [] }") && !manifest.contains("source")
-        assert player_text(out, "program/src/linked.blood").contains("p0: Option<stand_in_units.SimState>")
+        // Generated Linked set wires both pe_cloth (via SimState.duplicate) and stand_in_units (via StdClone)
+        let linked = player_text(out, "program/src/linked.blood")
+        assert linked.contains("p0: Option<pe_cloth.SimState>")
+        assert linked.contains("p1: Option<stand_in_units.SimState>")
+        assert linked.contains(".duplicate()")
+        assert linked.contains("Linked.active_names(") && linked.contains("fn shift_frame(")
+        let player = player_text(out, "program/src/play_project.blood")
+        assert player.contains("attach_compiled_game(")
+        assert player.contains("pe_script.GameLibrary, Linked")
+        assert !player.contains("DesktopPluginSet") && !player.contains("pe_stock.")
+        assert !members.contains("packages/pe-stock")
         // The program may hand over only what it was granted itself
         let program = player_text(out, "program/package.blood")
         let asked = without_comments(std.sys.Fs.read_text("packages/pe-project/package.blood") catch { _ => "" })
@@ -70,7 +152,7 @@ test "a player holds the plugin of a game and all that it needs" {
             assert listed_after(program, "\"pe-project\", caps: [").contains(grant)
         }
 
-        // Nothing is replaced without a word, and with it nothing old stays
+        // Nothing is replaced without --force, and with --force nothing old stays
         assert player_refusal(player_request(out, "${tmp}/game")).starts_with("output_exists: ")
         assert (try std.sys.Fs.write("${out}/packages/world/src/old.blood", std.bytes.of_str("old"))).is_ok()
         let again = player_request(out, "${tmp}/game")
@@ -99,6 +181,8 @@ test "a player never replaces what is no player" {
 test "a plugin that cannot be linked is an error, never left out" {
     provide { std.sys.SystemFs } {
         let out = "target/pe-test-custom-player-refused"
+        let _ = try std.sys.Fs.remove_tree(out)
+        defer { let _ = try std.sys.Fs.remove_tree(out) }
         let with = |name: str, path: str| -> CustomBuildRequest {
             let req = player_request(out, "tests/fixtures/first-game")
             req.third_party = Vec.new<ThirdPartyPlugin>()
@@ -110,24 +194,498 @@ test "a plugin that cannot be linked is an error, never left out" {
         assert player_refusal(with("stand-in-units", "tests/../${UNITS}")).contains("'..'")
         assert player_refusal(with("units", UNITS)).contains("is called 'stand-in-units'")
         assert player_refusal(with("world", "packages/world")).contains("already")
-        let web = player_request(out, "tests/fixtures/first-game")
-        web.target = .Web
-        assert player_refusal(web).starts_with("not_supported: ")
+        // Runtime-only plugin (`stand-in-units`) has no AuthorPlugin so `--target pe` refuses it cleanly
+        let pe_bad = with("stand-in-units", UNITS)
+        pe_bad.target = .Pe
+        assert player_refusal(pe_bad).contains("holds no authoring plugin")
         assert !(std.sys.Fs.exists(out) catch { _ => true })
     }
 }
 
-test "manifests are read as far as a player needs them" {
-    let manifest = without_comments("/// Dep { name: \"no\" }\r\nPackage {\r\n    name: \"units\"\r\n    deps: [Dep { name: \"world\", source: .Git { url: \"https://example.org/e.git\", tag: \"v1\" }, caps: [] }, Dep { name: \"csv\", source: .Blood }]\r\n}\r\n")
+test "manifests, test_deps pruning, and windows long-path hygiene" {
+    let manifest = without_comments("/// Dep { name: \"no\" }\r\nPackage {\r\n    name: \"units\"\r\n    deps: [Dep { name: \"world\", source: .Git { url: \"https://example.org/e.git\", tag: \"v1\" }, caps: [] }, Dep { name: \"csv\", source: .Blood }]\r\n    test_deps: [Dep { name: \"pe-ocean\", caps: [] }]\r\n}\r\n")
     assert package_name_of(manifest) == "units"
-    let deps = deps_of(manifest)
+    let stripped = strip_test_deps(manifest)
+    assert !stripped.contains("pe-ocean") && stripped.contains("world") && stripped.contains("csv")
+    let deps = deps_of(stripped)
     assert deps.len() == 2u64 && deps[0u64].name == "world" && deps[1u64].name == "csv"
     let known = pe_codec.SortedMap.new<str>()
     let _ = known.insert("world", "packages/world")
-    let own = without_sources(manifest, known)
+    let own = without_sources(stripped, known)
     assert !own.contains(".Git") && own.contains("source: .Blood") && own.contains("name: \"world\"")
     assert deps_of(own).len() == 2u64
 
     assert custom_build_folder(["build", "--custom", "--target", "desktop", "game", "--output", "out"]) == .Some("game")
     assert custom_build_folder(["build", "--custom", "--target=desktop", "--output", "out"]) is .None
+
+    // Windows `\\?\` & UNC prefix hygiene + traversal blocking
+    assert normalize_path("\\\\?\\C:\\Users\\dev\\game\\") == "C:/Users/dev/game"
+    assert normalize_path("\\\\?\\UNC\\srv\\share\\proj\\") == "//srv/share/proj"
+    assert normalize_path("C:\\") == "C:/"
+    assert is_windows_drive_root("C:/") && is_windows_drive_root("d:") && !is_windows_drive_root("C:/foo")
+    assert has_parent_traversal("\\\\?\\C:\\proj\\..\\secret")
+    assert has_parent_traversal("a/b/../c")
+    assert !has_parent_traversal("\\\\?\\C:\\proj\\linked\\units")
+
+    // Windows UTF-16 path budget & short deterministic staging DB
+    assert windows_utf16_len("C:/pe/out") == 9u64
+    let long_seg = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" // 50 chars
+    let deep_out = "C:/${long_seg}/${long_seg}/${long_seg}/${long_seg}/${long_seg}/out" // > 258 chars
+    assert check_windows_path_budget("C:/pe/out", "C:/pe/out/.db", 40u64, "") is .None
+    assert check_windows_path_budget(deep_out, "C:/t/db", 10u64, "") is .Some(_)
+    assert check_windows_path_budget("C:/${long_seg}/${long_seg}/${long_seg}/${long_seg}", "C:/t/db", 60u64, "") is .Some(_)
+    assert check_windows_path_budget("C:/pe/out", "C:/${long_seg}/${long_seg}/${long_seg}/db", 20u64, "LNK1104") is .Some(_)
+
+    assert short_staging_dir("C:/pe/out", .Some("C:/Temp")) == "C:/pe/out/.db"
+    let relocated = short_staging_dir("C:/${long_seg}/${long_seg}/${long_seg}/${long_seg}", .Some("C:/Temp"))
+    assert relocated.starts_with("C:/Temp/pe-") && windows_utf16_len(relocated) < 32u64
+
+    // Pure-Venom WebAssembly 0-import verifier
+    let empty_wasm: [u8; 8] = [0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+    assert inspect_wasm_imports(empty_wasm) is .Ok(0u64)
+    let two_imports: [u8; 12] = [0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x02u8, 0x02u8, 0x00u8]
+    assert inspect_wasm_imports(two_imports) is .Ok(2u64)
+    let bad_wasm: [u8; 8] = [0x7fu8, 0x45u8, 0x4cu8, 0x46u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+    assert inspect_wasm_imports(bad_wasm) is .Err(_)
+}
+
+test "custom desktop player compiles and runs real ticks with chosen external plugin" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = "/tmp/pe-test-e2e-custom-desktop"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+
+        let game_ok = "${tmp}/game"
+        let game_bad = "${tmp}/game-bad"
+        let game_missing = "${tmp}/game-missing"
+        assert copy_first_game_with_configs(game_ok, "{\"stand-in-units\":{\"prefix\":\"crate\",\"speed\":2}}")
+        assert copy_first_game_with_configs(game_bad, "{\"stand-in-units\":{\"prefix\":\"crate\"}}")
+        assert copy_first_game_with_configs(game_missing, "{\"stand-in-units\":{\"prefix\":\"crate\",\"speed\":2},\"crowdz\":{}}")
+
+        let out = "${tmp}/player-out"
+        let req = player_request(out, game_ok)
+        req.compile = true
+        let receipt = match run_custom_build(req) {
+            .Ok(r) => r
+            .Err(e) => {
+                // Fail loudly with diagnostic reason
+                assert e.message == ""
+                return
+            }
+        }
+        assert receipt.contains("\"compiled\":true")
+        assert receipt.contains("\"inWorld\":[\"stand-in-units\"]")
+        assert receipt.contains("\"plays\":true")
+        assert receipt.contains("\"artifact\":")
+
+        let exe = "${out}/player"
+        // 1. --about reports linked plugin and playable status
+        let .Some(about) = run_exe(exe, ["--about"]) else { assert false; return }
+        assert about.status is std.sys.Exit.Code { code: 0u8 }
+        assert about.stdout.contains("\"linked\":[\"stand-in-units\"]") && about.stdout.contains("\"plays\":true")
+
+        // 2. --check starts plugin cleanly at tick 0 (walking == 0 -> "AAAAAA==")
+        let .Some(chk) = run_exe(exe, ["--check", game_ok.clone()]) else { assert false; return }
+        assert chk.status is std.sys.Exit.Code { code: 0u8 }
+        assert chk.stdout.trim() == "{\"nativeStates\":{\"stand-in-units\":\"AAAAAA==\"}}"
+
+        // 3. --headless runs 5 REAL ticks: stand-in-units pre_physics moves "crate" -> walking == 1 ("AQAAAA==")
+        let .Some(hd) = run_exe(exe, ["--headless", game_ok.clone(), "--ticks", "5"]) else { assert false; return }
+        assert hd.status is std.sys.Exit.Code { code: 0u8 }
+        assert hd.stdout.contains("\"verdict\":\"pass\"")
+        assert hd.stdout.contains("\"tick\":5")
+        assert hd.stdout.contains("\"stand-in-units\":\"AQAAAA==\"")
+
+        // 4. --route runs route JSON cleanly through world.Run.start_with + Linked
+        let .Some(rt) = run_exe(exe, ["--route", game_ok.clone(), "${game_ok}/routes/t2.json"]) else { assert false; return }
+        assert rt.status is std.sys.Exit.Code { code: 0u8 }
+        assert rt.stdout.contains("\"verdict\":\"pass\"") && rt.stdout.contains("\"tick\":2")
+        assert rt.stdout.contains("\"stand-in-units\":\"AQAAAA==\"")
+
+        // 5. Invalid config and unlinked plugin are reported with exact config paths
+        let .Some(wrong) = run_exe(exe, ["--check", game_bad.clone()]) else { assert false; return }
+        assert wrong.status is std.sys.Exit.Code { code: 1u8 }
+        assert wrong.stderr.starts_with("game.pluginConfigs.stand-in-units: ")
+
+        let .Some(miss) = run_exe(exe, ["--check", game_missing.clone()]) else { assert false; return }
+        assert miss.status is std.sys.Exit.Code { code: 1u8 }
+        assert miss.stderr.starts_with("game.pluginConfigs.crowdz: ")
+    }
+}
+
+test "custom web player compiles to freestanding 0-import wasm32 with ONLY chosen plugins" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = "/tmp/pe-test-e2e-custom-web"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+
+        let out = "${tmp}/web-out"
+        let ids = Vec.new<str>()
+        ids.push("ocean")
+        let tp = Vec.new<ThirdPartyPlugin>()
+        tp.push(ThirdPartyPlugin { package_name: "stand-in-units", path: UNITS })
+        let req = CustomBuildRequest {
+            target: .Web
+            output_dir: out.clone()
+            project_dir: .None
+            selection: .Explicit { ids: move ids }
+            third_party: move tp
+            compile: true
+            release: false
+            force: false
+            engine_root: "."
+        }
+        let receipt = match run_custom_build(req) {
+            .Ok(r) => r
+            .Err(e) => {
+                assert e.message == ""
+                return
+            }
+        }
+        assert receipt.contains("\"target\":\"web\"")
+        assert receipt.contains("\"compiled\":true")
+        assert receipt.contains("\"hostImports\":0")
+        assert receipt.contains("\"plays\":true")
+        assert receipt.contains("\"inWorld\":[\"pe-ocean\",\"stand-in-units\"]")
+
+        let pkg = player_text(out, "program/package.blood")
+        assert pkg.contains("pe-ocean") && pkg.contains("stand-in-units")
+        assert !pkg.contains("pe-vfx") && !pkg.contains("pe-cloth") && !pkg.contains("engine") && !pkg.contains("allow_ffi")
+        let ws = player_text(out, "workspace.blood")
+        assert !ws.contains("ffi/") && !ws.contains("packages/engine") && !ws.contains("packages/pe-project")
+
+        let wasm_bytes = std.sys.Fs.read("${out}/player.wasm") catch { _ => { assert false; return } }
+        assert wasm_bytes.len() > 1000u64
+        assert inspect_wasm_imports(wasm_bytes.view_of()) is .Ok(0u64)
+        let exports = match inspect_wasm_exports(wasm_bytes.view_of()) {
+            .Ok(es) => move es
+            .Err(_) => { assert false; return }
+        }
+        for sym in [
+            "memory", "pe_custom_about", "pe_game_check", "pe_game_open", "pe_game_advance",
+            "pe_game_status", "pe_game_digest", "pe_game_command", "pe_game_attach_wasm",
+            "pe_game_wasm_prepare_step", "pe_game_wasm_commit_step", "pe_game_wasm_replay",
+            "pe_profile_clock", "pe_game_profile", "pe_gpu_open_scene", "pe_gpu_frame_game",
+            "pe_gpu_ui_load", "pe_gpu_ui_frame", "pe_gpu_ui_route_events", "pe_sound_mix",
+            "pe_sound_probe_open", "pe_sound_probe_measure",
+        ] {
+            assert exports.contains(sym)
+        }
+    }
+}
+
+test "custom desktop player compiles and ticks mixed first-party WorldPlugins (ocean, cloth, crowds)" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = "/tmp/pe-test-e2e-custom-desktop-multi"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+
+        let game = "${tmp}/game"
+        assert copy_first_game_with_configs(game, "{\"ocean\":{},\"cloth\":{},\"crowds\":{}}")
+
+        let out = "${tmp}/player-out"
+        let ids = Vec.new<str>()
+        ids.push("ocean")
+        ids.push("cloth")
+        ids.push("crowds")
+        let req = CustomBuildRequest {
+            target: .Desktop
+            output_dir: out.clone()
+            project_dir: .Some(game.clone())
+            selection: .Explicit { ids: move ids }
+            third_party: Vec.new<ThirdPartyPlugin>()
+            compile: true
+            release: false
+            force: false
+            engine_root: "."
+        }
+        let receipt = match run_custom_build(req) {
+            .Ok(r) => r
+            .Err(e) => {
+                assert e.message == ""
+                return
+            }
+        }
+        assert receipt.contains("\"compiled\":true")
+        assert receipt.contains("\"inWorld\":[\"pe-cloth\",\"pe-crowds\",\"pe-ocean\"]")
+
+        let exe = "${out}/player"
+        let .Some(about) = run_exe(exe, ["--about"]) else { assert false; return }
+        assert about.status is std.sys.Exit.Code { code: 0u8 }
+        assert about.stdout.contains("\"linked\":[\"pe-cloth\",\"pe-crowds\",\"pe-ocean\"]")
+
+        let .Some(hd) = run_exe(exe, ["--headless", game.clone(), "--ticks", "3"]) else { assert false; return }
+        assert hd.status is std.sys.Exit.Code { code: 0u8 }
+        assert hd.stdout.contains("\"verdict\":\"pass\"") && hd.stdout.contains("\"tick\":3")
+        assert hd.stdout.contains("\"ocean\":") && hd.stdout.contains("\"cloth\":") && hd.stdout.contains("\"crowds\":")
+    }
+}
+
+test "custom pe tool compiles and plugins list reports ONLY chosen plugins" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = "/tmp/pe-test-e2e-custom-pe"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+
+        let out = "${tmp}/pe-out"
+        let ids = Vec.new<str>()
+        ids.push("ocean")
+        ids.push("navigation")
+        let req = CustomBuildRequest {
+            target: .Pe
+            output_dir: out.clone()
+            project_dir: .None
+            selection: .Explicit { ids: move ids }
+            third_party: Vec.new<ThirdPartyPlugin>()
+            compile: true
+            release: false
+            force: false
+            engine_root: "."
+        }
+        let receipt = match run_custom_build(req) {
+            .Ok(r) => r
+            .Err(e) => {
+                assert e.message == ""
+                return
+            }
+        }
+        assert receipt.contains("\"target\":\"pe\"")
+        assert receipt.contains("\"compiled\":true")
+        assert receipt.contains("\"selectedCount\":2")
+
+        // Manifest links ONLY pe-ocean and pe-navigation (zero pruned plugins!)
+        let pkg = player_text(out, "program/package.blood")
+        assert pkg.contains("pe-ocean") && pkg.contains("pe-navigation")
+        assert pkg.contains("pe.ffi.wgpu")
+        assert !pkg.contains("pe-vfx") && !pkg.contains("pe-cloth") && !pkg.contains("pe-modeler") && !pkg.contains("pe-terrain")
+
+        let runtime = player_text(out, "program/src/world_plugins.blood")
+        for hook in ["hook_session_script_step", "hook_session_command", "hook_session_query",
+            "hook_session_shift", "hook_clone_session", "hook_snapshot_bytes", "hook_restore_bytes"] {
+            assert runtime.contains("fn ${hook}(")
+        }
+        assert runtime.contains("pe_ocean.SimState") && runtime.contains("pe_navigation.SimState")
+        assert !runtime.contains("pe_npc.") && !runtime.contains("pe_vfx.")
+        assert player_text(out, "program/src/network_game.blood").is_empty()
+        assert player_text(out, "program/src/model_preview.blood").is_empty()
+        assert player_text(out, "program/src/model_lint.blood").is_empty()
+        assert player_text(out, "program/src/model_merge.blood").is_empty()
+        assert !player_text(out, "program/src/plugins.blood").contains("model_merge_join")
+        assert !player_text(out, "program/src/errands.blood").contains("model_lint_answer(")
+
+        let pe_bin = "${out}/pe"
+        // 1. `pe plugins list` lists ONLY ocean and navigation
+        let .Some(plist) = run_exe(pe_bin, ["plugins", "list"]) else { assert false; return }
+        assert plist.status is std.sys.Exit.Code { code: 0u8 }
+        assert plist.stdout.contains("\"totalPlugins\":2")
+        assert plist.stdout.contains("\"compiledPlugins\":2")
+        assert plist.stdout.contains("\"id\":\"ocean\"")
+        assert plist.stdout.contains("\"id\":\"navigation\"")
+        assert !plist.stdout.contains("\"id\":\"vfx\"")
+        assert !plist.stdout.contains("\"id\":\"cloth\"")
+        assert !plist.stdout.contains("\"id\":\"modeler\"")
+        assert !plist.stdout.contains("\"id\":\"terrain\"")
+
+        // 2. Chosen plugin command executes live
+        let .Some(oc) = run_exe(pe_bin, ["ocean.describe"]) else { assert false; return }
+        assert oc.status is std.sys.Exit.Code { code: 0u8 }
+
+        // 3. Pruned plugin command is absent and fails cleanly
+        let .Some(vfx) = run_exe(pe_bin, ["vfx.describe"]) else { assert false; return }
+        assert !(vfx.status is std.sys.Exit.Code { code: 0u8 })
+    }
+}
+
+test "custom pe pruning strips and restores host hooks cleanly across all plugin subsets" {
+    // 1. Brace/function-end scanner handles `needs { ... }`, `fails { ... }`, comments, raw strings, and interpolated strings
+    let sample = r#"priv fn demo(a: (u64, u64)) -> Result<str, str> fails { Err } needs { std.sys.Fs, std.sys.Env } {
+    // comment with unbalanced }
+    let b = b"bytes } {"
+    let s = "\"k\":${if true { "a}" } else { "b{" }}"
+    .Ok(s)
+}
+let tail = 1u64
+"#
+    let .Some(end_pos) = find_fn_body_end(sample, 0u64) else { assert false; return }
+    assert sample[end_pos..sample.len()].trim() == "let tail = 1u64"
+    let raw_sample = "fn with_raw() {\n    let x = r#\"raw { brace\"#\n}\nlet after_raw = 2u64\n"
+    let .Some(raw_end) = find_fn_body_end(raw_sample, 0u64) else { assert false; return }
+    assert raw_sample[raw_end..raw_sample.len()].trim() == "let after_raw = 2u64"
+
+    // 2. Patchers and `compose_pruned_plugins_blood` strip/preserve every plugin host hook across all subsets
+    provide { std.sys.SystemFs } {
+        let cli_raw = std.sys.Fs.read_text("targets/pe/src/cli.blood") catch { _ => { assert false; return } }
+        let err_raw = std.sys.Fs.read_text("targets/pe/src/errands.blood") catch { _ => { assert false; return } }
+        let wrk_raw = std.sys.Fs.read_text("targets/pe/src/job_worker.blood") catch { _ => { assert false; return } }
+        let plg_raw = std.sys.Fs.read_text("targets/pe/src/plugins.blood") catch { _ => { assert false; return } }
+
+        let no_cache = prune_author_cache(err_raw)
+        assert !no_cache.contains("AuthorCache")
+        assert !no_cache.contains("dispatch_in_workspace(")
+        assert no_cache.contains("pe_plugin.dispatch_author_command<StockPluginBundle>(bundle, svc.plugins.commands,")
+        for models in [false, true] {
+            for fluids in [false, true] {
+                let .Ok(text) = prune_recipe_libraries(err_raw, models, fluids) else { assert false; return }
+                assert text.contains("in RECIPE_FILES") == models
+                assert text.contains("FLUID_RECIPE_PRELUDE.clone()") == fluids
+                assert text.contains("move libraries")
+            }
+        }
+        let cases: [(str, bool, bool, bool, bool, bool)] = [
+            ("none", false, false, false, false, false),
+            ("ocean", false, false, false, false, false),
+            ("cinema", true, false, false, false, false),
+            ("network", false, true, false, false, false),
+            ("importers", false, false, true, false, false),
+            ("light-baker", false, false, false, true, false),
+            ("modeler", false, false, true, false, true),
+            ("all", true, true, true, true, true),
+        ]
+        for i in 0u64..cases.len() {
+            let (csv, has_cin, has_net, has_imp, has_lb, has_mod) = cases[i]
+            let filter = match PluginFilter.parse_csv(csv, .Pe, false) {
+                .Ok(f) => f
+                .Err(_) => { assert false; return }
+            }
+            assert filter.has(IDX_CINEMA) == has_cin
+            assert filter.has(IDX_NETWORK) == has_net
+            assert filter.has(IDX_IMPORTERS) == has_imp
+            assert filter.has(IDX_LIGHT_BAKER) == has_lb
+            assert filter.has(IDX_MODELER) == has_mod
+
+            let cli_out = patch_cli_network_for_custom_pe(cli_raw, has_net)
+            let err_out = patch_errands_for_custom_pe(err_raw, has_cin)
+            let wrk_out = patch_job_worker_for_custom_pe(wrk_raw, has_lb)
+            let plg_out = compose_pruned_plugins_blood(
+                pe_pruned_plugins_blood(filter, []),
+                plg_raw,
+                has_imp,
+                has_net,
+            )
+
+            assert plg_out.contains("model_merge_join") == has_mod
+            assert !cli_out.contains("pe_modeler.")
+            assert plg_out.contains("pe_modeler.guide_topic") == has_mod
+            assert plg_out.contains("pe_fluid_studio.lookup_fluid_guide") == filter.has(IDX_FLUID_STUDIO)
+            assert cli_out.contains("pe_network.") == has_net
+            assert cli_out.contains("validate_cli_net_tls_flags(")
+            assert cli_out.contains("run_pe_host_cli(") && cli_out.contains("run_pe_relay_cli(") && cli_out.contains("run_pe_mesh_cli(")
+            assert !cli_out.contains("try_modeler_guide_json(")
+
+            assert err_out.contains("pe_cinema.DeliverySpec") == has_cin
+            assert err_out.contains("pe_cinema.encode_delivery_ffmpeg(") == has_cin
+            assert err_out.contains("pub fn host_encode_cinema_delivery(")
+
+            assert wrk_out.contains("pe_light_baker.") == has_lb
+            assert wrk_out.contains("priv fn work_scene_bake(")
+
+            assert plg_out.contains("pe_importers.") == has_imp
+            assert plg_out.contains("pe_network.") == has_net
+            assert plg_out.contains("fn run_network_worker_process(") == has_net
+            assert plg_out.contains("fn network_legacy_author(") != has_net
+            assert plg_out.contains("pub layer ImportersAssetCooker: engine.AssetCooker")
+            assert plg_out.contains("pub fn import_model_asset_host(")
+            assert plg_out.contains("pub linear struct NetworkListenerHost")
+            assert plg_out.contains("pub fn NetworkListenerHost.after_network_command(")
+            assert plg_out.contains("pub fn NetworkListenerHost.close_all(")
+        }
+    }
+}
+
+/// A valid shared-memory module exporting the worker surface. A single
+/// empty function can be given several export names in a packaging test.
+priv fn threaded_test_module(missing: str) -> Vec<u8> {
+    let wasm = Vec.new<u8>()
+    wasm.push_bytes(b"\x00asm\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00")
+    wasm.push_bytes(b"\x02\x12\x01\x03env\x06memory\x02\x03\x01\x80\x80\x04")
+    wasm.push_bytes(b"\x03\x02\x01\x00\x06\x06\x01\x7f\x01\x41\x00\x0b")
+    let exports = Vec.new<u8>()
+    exports.push(24u8)
+    for name in [
+        "blood_alloc", "__wasm_init_tls", "pe_thread_control", "pe_thread_lane",
+        "pe_prepare_help", "pe_prepare_stopped", "pe_tick_begin", "pe_tick_close",
+        "pe_tick_commands", "pe_tick_queue", "pe_tick_record", "pe_tick_calculate",
+        "pe_tick_publish", "pe_tick_drop",
+        "pe_page_create", "pe_page_decode", "pe_page_upload", "pe_page_drop",
+        "pe_discard_take", "pe_discard_release",
+    ] {
+        let text = std.bytes.of_str(if name == missing { "missing" } else { name })
+        wasm_leb(mut exports,text.len(),false)
+        exports.push_bytes(text.view_of())
+        exports.push_bytes([0u8,0u8])
+    }
+    for name in ["__stack_pointer", "__tls_size", "__tls_align"] {
+        let text = std.bytes.of_str(name)
+        wasm_leb(mut exports,text.len(),false)
+        exports.push_bytes(text.view_of())
+        exports.push_bytes([3u8,0u8])
+    }
+    exports.push_bytes(b"\x06memory\x02\x00")
+    wasm.push(7u8)
+    wasm_leb(mut wasm,exports.len(),false)
+    wasm.push_bytes(exports.view_of())
+    wasm.push_bytes(b"\x0a\x04\x01\x02\x00\x0b")
+    move wasm
+}
+
+test "custom web threaded client staging emits verified client-threaded pair" {
+    provide { std.sys.SystemFs } {
+        let tmp = "/tmp/pe-test-custom-threaded-client"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        assert (try std.sys.Fs.make_dir_all(tmp)).is_ok()
+
+        let empty_wasm: [u8; 8] = [0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+        assert stage_threaded_web_client(tmp, empty_wasm, ".").is_err()
+        let fixture = threaded_test_module("")
+        assert engine.threaded_player_pages(fixture.view_of()) is .Some(1u32)
+        assert engine.threaded_player_pages(fixture.view_range(0u64,fixture.len()-1u64)) is .None
+        let staged = match stage_threaded_web_client(tmp, fixture.view_of(), ".") {
+            .Ok(dir) => dir
+            .Err(_) => { assert false; return }
+        }
+        assert staged == "${tmp}/client-threaded"
+        let js_bytes = std.sys.Fs.read("${staged}/player.js") catch { _ => { assert false; return } }
+        let wasm_bytes = std.sys.Fs.read("${staged}/player_bg.wasm") catch { _ => { assert false; return } }
+        assert inspect_wasm_imports(wasm_bytes.view_of()) is .Ok(1u64)
+        assert std.bytes.eq(wasm_bytes.view_of(),fixture.view_of())
+        for missing in ["pe_page_create", "pe_page_decode", "pe_page_upload", "pe_page_drop", "pe_discard_take", "pe_discard_release"] {
+            let partial = threaded_test_module(missing)
+            assert engine.verify_threaded_web_client(staged, js_bytes.view_of(), partial.view_of()).is_err()
+        }
+        fixture[30u64] = 2u8
+        assert engine.verify_threaded_web_client(staged, js_bytes.view_of(), fixture.view_of()).is_err()
+        fixture[29u64] = 1u8
+        assert engine.threaded_player_pages(fixture.view_of()) is .None
+        assert engine.verify_threaded_web_client(staged, js_bytes.view_of(), wasm_bytes.view_of()).is_ok()
+        assert CUSTOM_BUILD_HELP.contains("PE_WEB_THREADS=1 also emits client-threaded/ for web")
+    }
+}
+
+
+test "custom player clock attaches once and preserves the no-import contract" {
+    // An isolated () -> i64 marker function exporting no initial tables.
+    let module = Vec.new<u8>()
+    module.push_bytes([
+        0u8,97u8,115u8,109u8,1u8,0u8,0u8,0u8,
+        1u8,5u8,1u8,96u8,0u8,1u8,0x7eu8,
+        3u8,2u8,1u8,0u8,
+        7u8,1u8,0u8,
+        10u8,
+    ])
+    let leaf = Vec.new<u8>()
+    leaf.push_bytes([0u8,0x42u8])
+    wasm_leb(mut leaf,CLOCK_TAG,true)
+    leaf.push(11u8)
+    let code = Vec.new<u8>()
+    code.push(1u8)
+    wasm_block(mut code,leaf.view_of())
+    wasm_block(mut module,code.view_of())
+    let .Ok(linked) = link_player_clock(module.view_of()) else { assert false; return }
+    assert inspect_wasm_imports(linked.view_of()) is .Ok(0u64)
+    let .Ok(names) = inspect_wasm_exports(linked.view_of()) else { assert false; return }
+    assert names.len() == 1u64 && names.contains(CLOCK_EXPORT)
+    assert link_player_clock(linked.view_of()).is_err()
+    module.truncate(module.len()-1u64)
+    assert link_player_clock(module.view_of()).is_err()
 }

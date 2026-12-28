@@ -1,0 +1,2812 @@
+/// All 19 real WGSL shaders of `plugins/atmosphere/shaders/*.wgsl`, embedded verbatim
+/// (matching `origin/main:plugins/atmosphere/src/render.rs::shaders` and `clouds.rs::CLOUDS_WGSL`).
+/// Zero stand-in shaders: every storm compute/render pass and volumetric cloud pass links these exact files.
+namespace pe_atmosphere
+
+pub const RAW_WGSL_ATLAS: str = r#"fn voxel(g: vec3u) -> vec3f {
+    return (vec3f(vec3u(g.x % 64u, g.y % 40u, g.x / 64u + 8u * (g.y / 40u))) + 0.5) / vec3f(64.0, 40.0, 64.0);
+}
+
+fn cloudTileOrigin(i: u32) -> vec2u {
+    return vec2u((i / 8u) * 512u, (i % 8u) * 320u);
+}
+
+fn texel(g: vec3u) -> vec2u {
+    return g.xy + cloudTileOrigin(g.z);
+}
+
+fn packedUV(i: u32, slice: u32, xy: vec2f, atlas_dims: vec2f) -> vec2f {
+    let origin = cloudTileOrigin(i);
+    let offset = vec2f(origin + vec2u(64u * (slice % 8u), 40u * (slice / 8u)));
+    return (offset + xy) / atlas_dims;
+}
+
+// Trilinear lookup without a custom texture format or filtering across atlas tiles.
+fn volume(t: texture_2d<f32>, i: u32, uvw: vec3f) -> vec4f {
+    if (any(uvw < vec3f(0.0)) || any(uvw > vec3f(1.0))) {
+        return vec4f(0.0);
+    }
+    let q = clamp(uvw * vec3f(64.0, 40.0, 64.0), vec3f(0.5), vec3f(63.5, 39.5, 63.5));
+    let z = q.z - 0.5;
+    let a = u32(z);
+    let b = min(63u, a + 1u);
+    let dims = vec2f(textureDimensions(t));
+    return mix(
+        textureSampleLevel(t, linearClamp, packedUV(i, a, q.xy, dims), 0.0),
+        textureSampleLevel(t, linearClamp, packedUV(i, b, q.xy, dims), 0.0),
+        fract(z),
+    );
+}
+
+fn broadening(k: u32) -> f32 {
+    return 1.0 + storm[k + 3u].x * select(0.63, 1.3, storm[k].y == 1.0);
+}
+
+fn cloudSize(k: u32) -> vec3f {
+    let r = 2.0 * broadening(k);
+    return storm[k + 2u].xyz * vec3f(r, 1.0, r);
+}
+
+// Footprints span twice the lateral radii. Tower morphology depends on
+// the authored parcel before its crown spreads. Thin layers keep their
+// earlier turbulence exactly. Taller parcels use approximately equal noise
+// periods in metres, clamped to stay within the fixed voxel budget.
+fn riseFactor(k: u32) -> f32 {
+    let radii = storm[k + 2u].xyz;
+    return smoothstep(0.41, 0.9, 0.5 * radii.y * inverseSqrt(max(0.00000001, radii.x * radii.z)));
+}
+
+fn parcelRatio(k: u32) -> vec3f {
+    let size = cloudSize(k);
+    return clamp(size * inverseSqrt(max(0.00000001, size.x * size.z)), vec3f(0.55), vec3f(1.55));
+}
+
+// Rotate the dense core away from the lattice axes in feature space.
+fn rollTower(p: vec3f, w: f32) -> vec3f {
+    let turn = vec4f(-0.28284271, 0.14142136, -0.84852814, 0.42426407);
+    let q = normalize(mix(vec4f(0.0, 0.0, 0.0, 1.0), turn, w));
+    return p + 2.0 * cross(q.xyz, cross(q.xyz, p) + q.w * p);
+}
+
+fn cloudMin(k: u32) -> vec3f {
+    return storm[k + 1u].xyz - cloudSize(k) * vec3f(0.5, 0.0, 0.5);
+}
+"#
+
+pub const RAW_WGSL_CACHE: str = r#"// A shape depends on local coordinates, independent of translation. Reuse
+// density and lighting across motion, zero deformation, camera cuts and views.
+fn shapeKey(i: u32) -> vec4f {
+    let k = cloudOffset() + i * 6u;
+    return vec4f(storm[k].yz, storm[k + 1u].w, storm[k + 5u].x);
+}
+
+fn shapeClock(i: u32) -> vec4f {
+    let k = cloudOffset() + i * 6u;
+    return vec4f(storm[k + 3u].xyz, storm[k + 3u].w * storm[3].z);
+}
+
+fn sameShape(i: u32) -> bool {
+    let b = i * 5u;
+    if (b + 4u >= arrayLength(&stormCache)) {
+        return false;
+    }
+    let k = cloudOffset() + i * 6u;
+    // Shape consumes XYZ extent. The density in W is a lighting-only edit.
+    return all(stormCache[b + 2u].xyz == storm[k + 2u].xyz)
+        && stormCache[b + 4u].x > 0.0
+        && stormCache[b + 4u].y == storm[k + 3u].w
+        && all(stormCache[b] == shapeKey(i))
+        && all(stormCache[b + 1u] == shapeClock(i));
+}
+
+fn sameLight(i: u32) -> bool {
+    let b = i * 5u;
+    if (b + 4u >= arrayLength(&stormCache)) {
+        return false;
+    }
+    let k = cloudOffset() + i * 6u;
+    // The atlas stores optical attenuation along the primary direction.
+    // Camera-local intensity in sun.w belongs to the view integral.
+    return sameShape(i)
+        && all(stormCache[b + 2u] == storm[k + 2u])
+        && all(stormCache[b + 3u].xyz == f.sun.xyz);
+}
+"#
+
+pub const RAW_WGSL_CLOUDS: str = r#"// Planet-scale volumetric clouds:
+// 1. Startup procedural tileable 3D Perlin-Worley shape, 3D Worley detail+curl,
+//    and 2D macro weather LUT generators (zero external assets, deterministic).
+// 2. Sun-aligned 2D volumetric cloud shadow map (transmittance + bottom/top alt).
+// 3. Cloud-composited equirectangular procedural sky dome for water, PBR
+//    reflections and DDGI probe coupling.
+// 4. Depth-aware, temporally reprojected half-resolution volumetric cloud
+//    raymarcher supporting ground, inside-cloud fly-through, high-altitude,
+//    and orbital views (100+ km) with curved-planet shells & upper cirrus deck.
+// 5. Full-resolution diagnostic upsample for view.diagnose / view.buffer.
+
+@group(0) @binding(1) var cloud_shape_tex: texture_3d<f32>;
+@group(0) @binding(2) var cloud_detail_tex: texture_3d<f32>;
+@group(0) @binding(3) var cloud_weather_tex: texture_2d<f32>;
+@group(0) @binding(4) var cloud_clamp_sampler: sampler;
+@group(0) @binding(5) var cloud_scene_depth: texture_depth_2d;
+@group(0) @binding(6) var cloud_raw_in: texture_2d<f32>;
+@group(0) @binding(7) var cloud_raw_meta_in: texture_2d<f32>;
+@group(0) @binding(8) var cloud_hist_prev: texture_2d<f32>;
+@group(0) @binding(9) var cloud_meta_prev: texture_2d<f32>;
+@group(0) @binding(10) var cloud_out_a: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(11) var cloud_out_b: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(12) var cloud_lut_3d_out: texture_storage_3d<rgba8unorm, write>;
+@group(0) @binding(13) var cloud_lut_2d_out: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(14) var<uniform> cloud_gen_params: vec4u;
+
+fn cloud_remap(v: f32, lo: f32, hi: f32, nlo: f32, nhi: f32) -> f32 {
+    return nlo + ((v - lo) / max(hi - lo, 1e-5)) * (nhi - nlo);
+}
+
+fn cloud_remap_sat(v: f32, lo: f32, hi: f32) -> f32 {
+    return sat((v - lo) / max(hi - lo, 1e-5));
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic integer-lattice hashes & tileable 3D/2D noise generators
+// ---------------------------------------------------------------------------
+fn cloud_hash_u32(v_in: u32) -> u32 {
+    var v = v_in * 747796405u + 2891336453u;
+    v = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
+    return (v >> 22u) ^ v;
+}
+
+fn cloud_hash33(p: vec3u, seed: u32) -> vec3f {
+    let h0 = cloud_hash_u32(p.x ^ cloud_hash_u32(p.y ^ cloud_hash_u32(p.z ^ seed)));
+    let h1 = cloud_hash_u32(h0 ^ 0x9e3779b9u);
+    let h2 = cloud_hash_u32(h1 ^ 0x85ebca6bu);
+    let inv = 1.0 / 16777216.0;
+    return vec3f(f32(h0 >> 8u), f32(h1 >> 8u), f32(h2 >> 8u)) * inv;
+}
+
+fn cloud_hash22(p: vec2u, seed: u32) -> vec2f {
+    let h0 = cloud_hash_u32(p.x ^ cloud_hash_u32(p.y ^ seed));
+    let h1 = cloud_hash_u32(h0 ^ 0x9e3779b9u);
+    let inv = 1.0 / 16777216.0;
+    return vec2f(f32(h0 >> 8u), f32(h1 >> 8u)) * inv;
+}
+
+fn cloud_wrap3(c: vec3i, freq: i32) -> vec3u {
+    let f4 = freq * 4;
+    return vec3u(((c % freq) + f4) % freq);
+}
+
+fn cloud_wrap2(c: vec2i, freq: i32) -> vec2u {
+    let f4 = freq * 4;
+    return vec2u(((c % freq) + f4) % freq);
+}
+
+fn cloud_grad3(cell: vec3u, d: vec3f, seed: u32) -> f32 {
+    let g = cloud_hash33(cell, seed) * 2.0 - 1.0;
+    return dot(normalize(g + vec3f(1e-4)), d);
+}
+
+fn cloud_perlin3(uvw: vec3f, freq: u32, seed: u32) -> f32 {
+    let p = uvw * f32(freq);
+    let i0 = vec3i(floor(p));
+    let f0 = fract(p);
+    let u = f0 * f0 * f0 * (f0 * (f0 * 6.0 - 15.0) + 10.0);
+    let fq = i32(freq);
+    let n000 = cloud_grad3(cloud_wrap3(i0 + vec3i(0, 0, 0), fq), f0 - vec3f(0.0, 0.0, 0.0), seed);
+    let n100 = cloud_grad3(cloud_wrap3(i0 + vec3i(1, 0, 0), fq), f0 - vec3f(1.0, 0.0, 0.0), seed);
+    let n010 = cloud_grad3(cloud_wrap3(i0 + vec3i(0, 1, 0), fq), f0 - vec3f(0.0, 1.0, 0.0), seed);
+    let n110 = cloud_grad3(cloud_wrap3(i0 + vec3i(1, 1, 0), fq), f0 - vec3f(1.0, 1.0, 0.0), seed);
+    let n001 = cloud_grad3(cloud_wrap3(i0 + vec3i(0, 0, 1), fq), f0 - vec3f(0.0, 0.0, 1.0), seed);
+    let n101 = cloud_grad3(cloud_wrap3(i0 + vec3i(1, 0, 1), fq), f0 - vec3f(1.0, 0.0, 1.0), seed);
+    let n011 = cloud_grad3(cloud_wrap3(i0 + vec3i(0, 1, 1), fq), f0 - vec3f(0.0, 1.0, 1.0), seed);
+    let n111 = cloud_grad3(cloud_wrap3(i0 + vec3i(1, 1, 1), fq), f0 - vec3f(1.0, 1.0, 1.0), seed);
+    let nx00 = mix(n000, n100, u.x);
+    let nx10 = mix(n010, n110, u.x);
+    let nx01 = mix(n001, n101, u.x);
+    let nx11 = mix(n011, n111, u.x);
+    let nxy0 = mix(nx00, nx10, u.y);
+    let nxy1 = mix(nx01, nx11, u.y);
+    return sat(mix(nxy0, nxy1, u.z) * 0.65 + 0.5);
+}
+
+fn cloud_worley3(uvw: vec3f, freq: u32, seed: u32) -> f32 {
+    let p = uvw * f32(freq);
+    let i0 = vec3i(floor(p));
+    let f0 = fract(p);
+    let fq = i32(freq);
+    var min_d2 = 4.0;
+    for (var dz = -1; dz <= 1; dz++) {
+        for (var dy = -1; dy <= 1; dy++) {
+            for (var dx = -1; dx <= 1; dx++) {
+                let off = vec3i(dx, dy, dz);
+                let cell = cloud_wrap3(i0 + off, fq);
+                let pt = vec3f(off) + cloud_hash33(cell, seed) - f0;
+                min_d2 = min(min_d2, dot(pt, pt));
+            }
+        }
+    }
+    return 1.0 - sat(sqrt(min_d2));
+}
+
+fn cloud_grad2(cell: vec2u, d: vec2f, seed: u32) -> f32 {
+    let a = cloud_hash22(cell, seed).x * TAU;
+    return dot(vec2f(cos(a), sin(a)), d);
+}
+
+fn cloud_perlin2(uv: vec2f, freq: u32, seed: u32) -> f32 {
+    let p = uv * f32(freq);
+    let i0 = vec2i(floor(p));
+    let f0 = fract(p);
+    let u = f0 * f0 * f0 * (f0 * (f0 * 6.0 - 15.0) + 10.0);
+    let fq = i32(freq);
+    let n00 = cloud_grad2(cloud_wrap2(i0 + vec2i(0, 0), fq), f0 - vec2f(0.0, 0.0), seed);
+    let n10 = cloud_grad2(cloud_wrap2(i0 + vec2i(1, 0), fq), f0 - vec2f(1.0, 0.0), seed);
+    let n01 = cloud_grad2(cloud_wrap2(i0 + vec2i(0, 1), fq), f0 - vec2f(0.0, 1.0), seed);
+    let n11 = cloud_grad2(cloud_wrap2(i0 + vec2i(1, 1), fq), f0 - vec2f(1.0, 1.0), seed);
+    return sat(mix(mix(n00, n10, u.x), mix(n01, n11, u.x), u.y) * 0.72 + 0.5);
+}
+
+fn cloud_worley2(uv: vec2f, freq: u32, seed: u32) -> f32 {
+    let p = uv * f32(freq);
+    let i0 = vec2i(floor(p));
+    let f0 = fract(p);
+    let fq = i32(freq);
+    var min_d2 = 4.0;
+    for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+            let off = vec2i(dx, dy);
+            let cell = cloud_wrap2(i0 + off, fq);
+            let pt = vec2f(off) + cloud_hash22(cell, seed) - f0;
+            min_d2 = min(min_d2, dot(pt, pt));
+        }
+    }
+    return 1.0 - sat(sqrt(min_d2));
+}
+
+// The generators below loop over their octaves. `w` is zero, which a compiler
+// cannot know: it would otherwise unroll each loop and inline every noise call
+// in it, and take half a minute over a shader that runs once.
+fn cloud_octaves(n: u32) -> u32 { return n + cloud_gen_params.w; }
+
+// 3D Base Shape LUT (RGBA8Unorm):
+// R = Perlin-Worley macro cloud shape, G/B/A = 3-octave FBM Worley billows.
+@compute @workgroup_size(4, 4, 4)
+fn cloud_bake_shape(@builtin(global_invocation_id) gid: vec3u) {
+    let size = textureDimensions(cloud_lut_3d_out);
+    if any(gid >= size) { return; }
+    let uvw = (vec3f(gid) + 0.5) / vec3f(size);
+    let s = cloud_gen_params.x;
+    var perlin_seed = array<u32, 4>(3u, 7u, 13u, 19u);
+    var worley_seed = array<u32, 4>(29u, 43u, 61u, 79u);
+    var p: array<f32, 4>;
+    var w: array<f32, 4>;
+    for (var k = 0u; k < cloud_octaves(4u); k++) {
+        p[k & 3u] = cloud_perlin3(uvw, 4u << k, s + perlin_seed[k & 3u]);
+        w[k & 3u] = cloud_worley3(uvw, 4u << k, s + worley_seed[k & 3u]);
+    }
+    let p_fbm = p[0] * 0.50 + p[1] * 0.25 + p[2] * 0.15 + p[3] * 0.10;
+    let w_fbm = w[0] * 0.625 + w[1] * 0.25 + w[2] * 0.125;
+    let pw = sat(cloud_remap(p_fbm, (1.0 - w_fbm) * 0.45, 1.0, 0.0, 1.0));
+    textureStore(cloud_lut_3d_out, vec3i(gid), vec4f(pw, w[1], w[2], w[3]));
+}
+
+// Slopes of a three-part potential, as a central difference `e` to each side:
+// part `part[k]` along axis `axis[k]`.
+fn cloud_curl_slopes(uvw: vec3f, e: f32, axis: vec4u, part: vec4u, seed: u32) -> vec4f {
+    var seeds = array<vec2u, 3>(vec2u(101u, 109u), vec2u(131u, 139u), vec2u(163u, 173u));
+    var ends: array<f32, 8>;
+    for (var i = 0u; i < cloud_octaves(16u); i++) {
+        let k = (i >> 2u) & 3u;
+        let side = (i >> 1u) & 1u;
+        let octave = i & 1u;
+        let offset = select(vec3f(0.0), vec3f(select(e, -e, side == 1u)), vec3u(0u, 1u, 2u) == vec3u(axis[k]));
+        let n = cloud_perlin3(fract(uvw + offset), 4u << octave, seed + seeds[part[k]][octave]);
+        ends[4u * side + k] += n * select(0.65, 0.35, octave == 1u);
+    }
+    return vec4f(ends[0], ends[1], ends[2], ends[3]) - vec4f(ends[4], ends[5], ends[6], ends[7]);
+}
+
+// 3D Detail Erosion + Curl LUT (RGBA8Unorm):
+// R/G = high-frequency Worley FBM, B/A = horizontal 3D curl shear distortion.
+@compute @workgroup_size(4, 4, 4)
+fn cloud_bake_detail(@builtin(global_invocation_id) gid: vec3u) {
+    let size = textureDimensions(cloud_lut_3d_out);
+    if any(gid >= size) { return; }
+    let uvw = (vec3f(gid) + 0.5) / vec3f(size);
+    let s = cloud_gen_params.x;
+    var worley_seed = array<u32, 3>(191u, 211u, 229u);
+    var w: array<f32, 3>;
+    for (var k = 0u; k < cloud_octaves(3u); k++) {
+        w[min(k, 2u)] = cloud_worley3(uvw, 4u << k, s + worley_seed[min(k, 2u)]);
+    }
+    let d0 = w[0] * 0.625 + w[1] * 0.25 + w[2] * 0.125;
+    let d1 = w[1] * 0.65 + w[2] * 0.35;
+    let e = 1.0 / f32(max(size.x, 8u));
+    // Each horizontal part of the curl is a difference of two slopes.
+    let slope = cloud_curl_slopes(uvw, e, vec4u(1u, 2u, 0u, 1u), vec4u(2u, 1u, 1u, 0u), s);
+    let inv2e = 0.5 / e;
+    let curl_x = (slope.x - slope.y) * inv2e;
+    let curl_z = (slope.z - slope.w) * inv2e;
+    let cx = sat(0.5 + 0.5 * clamp(curl_x * 0.14, -1.0, 1.0));
+    let cz = sat(0.5 + 0.5 * clamp(curl_z * 0.14, -1.0, 1.0));
+    textureStore(cloud_lut_3d_out, vec3i(gid), vec4f(d0, d1, cx, cz));
+}
+
+// 2D Weather / Macro Coverage LUT (RGBA8Unorm):
+// R = macro coverage field, G = local cloud type/anvil modulation,
+// B = cloud top-height variation, A = anisotropic upper cirrus streaks.
+@compute @workgroup_size(8, 8)
+fn cloud_bake_weather(@builtin(global_invocation_id) gid: vec3u) {
+    let size = textureDimensions(cloud_lut_2d_out);
+    if any(gid.xy >= size) { return; }
+    let uv = (vec2f(gid.xy) + 0.5) / vec2f(size);
+    let s = cloud_gen_params.x;
+    // Macro coverage: tileable Perlin-Worley banks with authentic clear sky gaps.
+    var perlin_at = array<vec2u, 8>(vec2u(4u, 307u), vec2u(8u, 317u), vec2u(16u, 331u), vec2u(2u, 401u),
+        vec2u(5u, 419u), vec2u(4u, 439u), vec2u(3u, 503u), vec2u(3u, 521u));
+    var p: array<f32, 8>;
+    for (var k = 0u; k < cloud_octaves(8u); k++) {
+        p[k & 7u] = cloud_perlin2(uv, perlin_at[k & 7u].x, s + perlin_at[k & 7u].y);
+    }
+    var worley_at = array<vec2u, 3>(vec2u(5u, 349u), vec2u(10u, 367u), vec2u(6u, 457u));
+    var w: array<f32, 3>;
+    for (var k = 0u; k < cloud_octaves(3u); k++) {
+        w[min(k, 2u)] = cloud_worley2(uv, worley_at[min(k, 2u)].x, s + worley_at[min(k, 2u)].y);
+    }
+    let p_cov = p[0] * 0.52 + p[1] * 0.30 + p[2] * 0.18;
+    let w_cov = w[0] * 0.62 + w[1] * 0.38;
+    let raw_cov = p_cov * 0.60 + w_cov * 0.40;
+    let cov = sat((raw_cov - 0.18) / 0.64);
+    // Cloud type / vertical development variation across weather fronts.
+    let ctype = p[3] * 0.60 + p[4] * 0.40;
+    // Top-height variation so cloud skylines rise and fall naturally.
+    let top_h = p[5] * 0.55 + w[2] * 0.45;
+    // Anisotropic domain-warped cirrus filaments.
+    let warp_x = p[6] - 0.5;
+    let warp_y = p[7] - 0.5;
+    let cuv = fract(uv + vec2f(warp_x * 0.18, warp_y * 0.09));
+    let streak0 = cloud_perlin2(vec2f(cuv.x, fract(cuv.y * 3.0)), 4u, s + 547u);
+    let streak1 = cloud_perlin2(vec2f(fract(cuv.x * 2.0), fract(cuv.y * 6.0)), 6u, s + 569u);
+    let cirrus = sat(pow(sat(streak0 * 0.65 + streak1 * 0.35), 1.35) * 1.25);
+    textureStore(cloud_lut_2d_out, vec2i(gid.xy), vec4f(cov, ctype, top_h, cirrus));
+}
+
+// ---------------------------------------------------------------------------
+// Curved-planet geometry, multi-strata density & scattering
+// ---------------------------------------------------------------------------
+fn cloud_intersect_sphere(eye: vec3f, d: vec3f, alt: f32) -> vec2f {
+    let r = max(f.cloud_shell.x, 20000.0);
+    let h_eye = eye.y - f.aerial.z;
+    let o = vec3f(eye.x, r + h_eye, eye.z);
+    let b = dot(o, d);
+    let c = dot(eye.xz, eye.xz) + (h_eye - alt) * (2.0 * r + h_eye + alt);
+    let disc = b * b - c;
+    if disc <= 0.0 {
+        return vec2f(-1.0, -1.0);
+    }
+    let s = sqrt(disc);
+    if b >= 0.0 {
+        return vec2f(-b - s, -c / max(b + s, 1e-5));
+    }
+    return vec2f(c / max(-b + s, 1e-5), -b + s);
+}
+
+// Azimuthal stereographic horizontal coordinates around the planet sphere:
+// exact match to world XZ metres near the origin and distortion-free at orbital limbs.
+fn cloud_planet_xz(p: vec3f) -> vec2f {
+    let r = max(f.cloud_shell.x, 20000.0);
+    let rel = vec3f(p.x, r + (p.y - f.aerial.z), p.z);
+    let u = normalize(rel);
+    let arc = r * 2.0 / (1.0 + max(u.y, -0.35));
+    return u.xz * arc;
+}
+
+// Continuous multi-strata height profile:
+// 0.0 = Stratus, 0.35 = Stratocumulus, 0.65 = Cumulus, 1.0 = Cumulonimbus + Anvil.
+fn cloud_height_profile(h: f32, ctype: f32, top_mod: f32, anvil: f32) -> f32 {
+    let stratus_top = mix(0.24, 0.42, top_mod);
+    let stratocu_top = mix(0.46, 0.68, top_mod);
+    let cumulus_top = mix(0.68, 0.96, top_mod);
+    let t0 = sat(ctype * 2.0);
+    let t1 = sat(ctype * 2.0 - 1.0);
+    let max_h = mix(mix(stratus_top, stratocu_top, t0), cumulus_top, t1);
+    let base_soft = mix(0.05, 0.11, ctype);
+    let top_soft = mix(0.10, 0.22, 1.0 - ctype * 0.5);
+    var prof = smoothstep(0.0, base_soft, h) * (1.0 - smoothstep(max(base_soft + 0.05, max_h - top_soft), max_h, h));
+    // Cumulonimbus anvil cap spreading near the tropopause.
+    if anvil > 0.01 && ctype > 0.5 {
+        let anvil_w = anvil * smoothstep(0.5, 0.92, ctype);
+        let cap = smoothstep(0.66, 0.80, h) * (1.0 - smoothstep(0.88, 0.99, h));
+        prof = max(prof, cap * anvil_w * 0.82);
+    }
+    return prof;
+}
+
+// What the origin of a streamed world adds to a coordinate of the pattern, in tiles of `size` metres
+// and without the whole ones. Taken off last, it changes no bit in a world that never moved.
+fn cloud_moved(size: f32) -> vec2f {
+    return fract(f.origin.xz / size);
+}
+
+fn cloud_wind_offset() -> vec2f {
+    return f.cloud_motion.xy * f.weather.x * f.eye.w;
+}
+
+fn cloud_density_sample(p: vec3f, alt: f32, dist: f32, high_detail: bool) -> f32 {
+    let h0 = f.cloud_shell.y - f.aerial.z;
+    let thick = max(f.cloud_shell.z, 100.0);
+    let h = (alt - h0) / thick;
+    if h <= 0.001 || h >= 0.999 {
+        return 0.0;
+    }
+    let cov_param = f.cloud_shape.x;
+    let density_param = f.cloud_shape.z;
+    if cov_param <= 0.0001 || density_param <= 0.0001 {
+        return 0.0;
+    }
+    let pxz = cloud_planet_xz(p);
+    let drift = cloud_wind_offset();
+    let shear_vec = f.cloud_motion.xy * (clamp(thick * 0.045, 25.0, 220.0) * h);
+    let wxz = pxz - drift + shear_vec;
+    let weather_tile = clamp(thick * 6.5, 8000.0, 32000.0);
+    let w_tex = textureSampleLevel(cloud_weather_tex, sky_sampler, wxz / weather_tile - cloud_moved(weather_tile), 0.0);
+    let local_type = sat(f.cloud_shape.y * (0.62 + 0.72 * w_tex.g));
+    let anvil = f.cloud_shape.w;
+    let h_prof = cloud_height_profile(h, local_type, w_tex.b, anvil);
+    if h_prof <= 0.001 {
+        return 0.0;
+    }
+    // Remap weather map coverage cleanly with authored coverage [0..1]:
+    // 0 -> clear sky, 0.5 -> broken fair-weather cumulus with clear gaps,
+    // 0.75 -> dramatic broken banks & sunlit shafts, 1.0 -> full overcast.
+    let anvil_spread = anvil * smoothstep(0.55, 0.95, local_type) * smoothstep(0.66, 0.85, h) * (1.0 - smoothstep(0.90, 1.0, h)) * 0.30;
+    let weather_cov = sat(w_tex.r * 1.15 - (1.0 - cov_param) * 1.05 + smoothstep(0.82, 1.0, cov_param) * 0.45 + anvil_spread);
+    let eff_cov = weather_cov * smoothstep(0.0, 0.06, cov_param);
+    if eff_cov <= 0.002 {
+        return 0.0;
+    }
+    let shape_scale = clamp(thick * 1.85, 1800.0, 12000.0);
+    let boil = f.eye.w * f.cloud_motion.z * 7.5;
+    let base_uvw = vec3f(wxz.x, alt - boil, wxz.y) / shape_scale;
+    let moved = cloud_moved(shape_scale);
+    let base_n = textureSampleLevel(cloud_shape_tex, sky_sampler, base_uvw - vec3f(moved.x, 0.0, moved.y), 0.0);
+    let low_fbm = base_n.g * 0.625 + base_n.b * 0.25 + base_n.a * 0.125;
+    let base_shape = cloud_remap_sat(base_n.r, (1.0 - low_fbm) * 0.32, 1.0);
+    let shaped = base_shape * h_prof;
+    let threshold = (1.0 - eff_cov) * mix(0.82, 0.55, f.cloud_detail.y);
+    var d = cloud_remap_sat(shaped, threshold, 1.0) * eff_cov;
+    if d <= 0.001 {
+        return 0.0;
+    }
+    // High-frequency 3D Worley erosion + curl shear distortion (LOD-faded with distance).
+    let lod_w = 1.0 - smoothstep(shape_scale * 1.4, shape_scale * 7.5, dist);
+    if high_detail && lod_w > 0.02 && (f.cloud_detail.x > 0.001 || f.cloud_detail.z > 0.001) {
+        let detail_scale = shape_scale * 0.165;
+        let det_uvw = vec3f(wxz.x, alt - boil * 1.35, wxz.y) / detail_scale;
+        let half_moved = cloud_moved(detail_scale * 2.0);
+        let det_moved = vec3f(half_moved.x, 0.0, half_moved.y);
+        let curl_tap = textureSampleLevel(cloud_detail_tex, sky_sampler, det_uvw * 0.5 - det_moved, 0.0);
+        let curl_xy = (curl_tap.ba * 2.0 - 1.0) * (f.cloud_detail.z * mix(0.28, 0.95, h) * 0.16);
+        let det_tap = textureSampleLevel(cloud_detail_tex, sky_sampler, det_uvw + vec3f(curl_xy.x, 0.0, curl_xy.y) - det_moved * 2.0, 0.0);
+        let high_fbm = det_tap.r * 0.65 + det_tap.g * 0.35;
+        // Wispy bases transitioning to billowing cauliflower crowns at higher h.
+        let det_mod = mix(high_fbm, 1.0 - high_fbm, sat(h * 4.5));
+        let erode_amp = f.cloud_detail.x * mix(0.24, 0.52, f.cloud_detail.y) * lod_w;
+        d = cloud_remap_sat(d, (1.0 - det_mod) * erode_amp, 1.0);
+    }
+    // Soften bottom condensation plane slightly for authentic altitude density ramp.
+    let alt_density = mix(0.55, 1.15, smoothstep(0.0, 0.25, h));
+    return d * alt_density * density_param * 0.016;
+}
+
+fn cloud_hg(mu: f32, g: f32) -> f32 {
+    let g2 = g * g;
+    let denom = max(1e-4, 1.0 + g2 - 2.0 * g * mu);
+    return (1.0 - g2) * 0.07957747 * inverseSqrt(denom * denom * denom);
+}
+
+fn cloud_dual_phase(mu: f32, g_fwd: f32, g_back: f32, silver: f32) -> f32 {
+    let fwd = cloud_hg(mu, g_fwd) * (0.65 + 0.55 * silver);
+    let back = cloud_hg(mu, g_back) * 0.72;
+    let iso = 0.07957747;
+    return mix(iso, mix(fwd, back, 0.30), 0.78);
+}
+
+// Curved-planet solar visibility & sunset coloration at an elevated cloud point.
+fn cloud_sun_energy(p: vec3f, alt: f32) -> vec3f {
+    let r = max(f.cloud_shell.x, 20000.0);
+    let up_p = normalize(vec3f(p.x, r + (p.y - f.aerial.z), p.z));
+    let mu_s = dot(up_p, f.sun.xyz);
+    let a = max(0.0, alt);
+    let dip = sqrt(a * (2.0 * r + a)) / (r + a);
+    let vis = smoothstep(-0.015, 0.020, mu_s + dip);
+    if vis <= 0.001 {
+        return vec3f(0.0);
+    }
+    // High clouds catch warm sunset/twilight light even when ground is near dusk.
+    let twilight = smoothstep(-0.02, 0.16, mu_s);
+    let warm = mix(vec3f(1.35, 0.62, 0.30), vec3f(1.0), twilight);
+    return sunlight() * warm * vis;
+}
+
+struct CloudResult {
+    rad: vec3f,
+    trans: f32,
+    depth: f32,
+}
+
+// High-altitude wispy cirrus shell evaluation (works both from below & from orbit).
+fn cloud_eval_cirrus(eye: vec3f, ray: vec3f, alt_eye: f32, near_t: f32, t_limit: f32, mu: f32) -> CloudResult {
+    var out = CloudResult(vec3f(0.0), 1.0, 0.0);
+    let cirrus_cov = f.cloud_detail.w;
+    if cirrus_cov <= 0.0001 {
+        return out;
+    }
+    let h_c = f.cloud_shell.w - f.aerial.z;
+    let sc = cloud_intersect_sphere(eye, ray, h_c);
+    let t_c = select(sc.x, sc.y, alt_eye < h_c);
+    if t_c <= near_t || t_c >= t_limit {
+        return out;
+    }
+    let p = eye + ray * t_c;
+    let pxz = cloud_planet_xz(p);
+    let drift = cloud_wind_offset() * 1.55;
+    let uv0 = (pxz - drift) / 52000.0;
+    let uv1 = (vec2f(pxz.x * 0.82 - pxz.y * 0.57, pxz.x * 0.57 + pxz.y * 0.82) - drift * 1.25) / 23000.0;
+    let turned = vec2f(f.origin.x * 0.82 - f.origin.z * 0.57, f.origin.x * 0.57 + f.origin.z * 0.82);
+    let w0 = textureSampleLevel(cloud_weather_tex, sky_sampler, uv0 - cloud_moved(52000.0), 0.0).a;
+    let w1 = textureSampleLevel(cloud_weather_tex, sky_sampler, uv1 - fract(turned / 23000.0), 0.0).a;
+    let wisp = sat(w0 * 0.64 + w1 * 0.42 - 0.06);
+    let thr = mix(0.84, 0.22, cirrus_cov);
+    let dens = smoothstep(thr, min(0.99, thr + 0.36), wisp) * cirrus_cov;
+    if dens <= 0.001 {
+        return out;
+    }
+    // Account for oblique viewing thickness through thin ice-crystal sheet.
+    let r = max(f.cloud_shell.x, 20000.0);
+    let up_p = normalize(vec3f(p.x, r + (p.y - f.aerial.z), p.z));
+    let cos_v = max(abs(dot(up_p, ray)), 0.14);
+    let od = dens * 0.42 / cos_v;
+    let trans = exp(-od);
+    let alpha = 1.0 - trans;
+    let sun_e = cloud_sun_energy(p, h_c);
+    let ice_phase = cloud_dual_phase(mu, 0.76, -0.18, f.cloud_light.y) * 2.8 + 0.22;
+    let amb = sky_ambient() * 0.85 + vec3f(0.55, 0.72, 1.15) * f.storm.y * 0.35;
+    let lit = sun_e * ice_phase * exp(-od * 0.35) + amb;
+    // Fade gently into extreme horizon limb haze.
+    let horiz_fade = exp(-t_c * 0.0000065);
+    out.rad = lit * alpha * horiz_fade;
+    out.trans = mix(1.0, trans, horiz_fade);
+    out.depth = t_c;
+    return out;
+}
+
+struct CloudIntervals {
+    t0: f32,
+    t1: f32,
+    t2: f32,
+    t3: f32,
+    count: u32,
+}
+
+fn cloud_find_intervals(eye: vec3f, ray: vec3f, alt_eye: f32, near_t: f32, t_limit: f32) -> CloudIntervals {
+    var out = CloudIntervals(0.0, 0.0, 0.0, 0.0, 0u);
+    let h0 = f.cloud_shell.y - f.aerial.z;
+    let h1 = h0 + max(f.cloud_shell.z, 100.0);
+    let s0 = cloud_intersect_sphere(eye, ray, h0);
+    let s1 = cloud_intersect_sphere(eye, ray, h1);
+    if alt_eye < h0 {
+        if s0.y > 0.0 && s1.y > s0.y {
+            let a = max(near_t, s0.y);
+            let b = min(t_limit, s1.y);
+            if b > a + 0.25 {
+                out.t0 = a; out.t1 = b; out.count = 1u;
+            }
+        }
+    } else if alt_eye <= h1 {
+        if s0.x > 0.0 {
+            let a = near_t;
+            let b = min(t_limit, s0.x);
+            if b > a + 0.25 {
+                out.t0 = a; out.t1 = b; out.count = 1u;
+            }
+            if s0.y > s0.x && s0.y < t_limit && s1.y > s0.y {
+                let c = max(near_t, s0.y);
+                let d = min(t_limit, s1.y);
+                if d > c + 0.25 {
+                    if out.count == 0u {
+                        out.t0 = c; out.t1 = d; out.count = 1u;
+                    } else {
+                        out.t2 = c; out.t3 = d; out.count = 2u;
+                    }
+                }
+            }
+        } else if s1.y > near_t {
+            let a = near_t;
+            let b = min(t_limit, s1.y);
+            if b > a + 0.25 {
+                out.t0 = a; out.t1 = b; out.count = 1u;
+            }
+        }
+    } else {
+        if s1.y > 0.0 && s1.x < t_limit {
+            if s0.x > 0.0 && s0.x > s1.x {
+                let a = max(near_t, s1.x);
+                let b = min(t_limit, s0.x);
+                if b > a + 0.25 {
+                    out.t0 = a; out.t1 = b; out.count = 1u;
+                }
+                if s0.y > s0.x && s0.y < t_limit && s1.y > s0.y {
+                    let c = max(near_t, s0.y);
+                    let d = min(t_limit, s1.y);
+                    if d > c + 0.25 {
+                        if out.count == 0u {
+                            out.t0 = c; out.t1 = d; out.count = 1u;
+                        } else {
+                            out.t2 = c; out.t3 = d; out.count = 2u;
+                        }
+                    }
+                }
+            } else {
+                let a = max(near_t, max(0.0, s1.x));
+                let b = min(t_limit, s1.y);
+                if b > a + 0.25 {
+                    out.t0 = a; out.t1 = b; out.count = 1u;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// Core planet-scale volumetric cloud raymarch along `ray` from `eye` up to `t_limit`.
+// `sky_pass` uses fewer steps (for the 128x64 sky reflection dome).
+fn cloud_march(
+    eye: vec3f,
+    ray: vec3f,
+    near_t: f32,
+    t_limit: f32,
+    solid: bool,
+    jitter: f32,
+    max_steps: u32,
+    shadow_steps: u32,
+    high_detail: bool,
+) -> CloudResult {
+    let r = max(f.cloud_shell.x, 20000.0);
+    let alt_eye = planet_altitude(eye);
+    let mu = dot(ray, f.sun.xyz);
+    // Clip open-sky rays against the planet sphere so downward orbital rays
+    // do not trace behind the far horizon of the planet.
+    var eff_limit = t_limit;
+    if !solid {
+        let horizon_dist = max(95000.0, sqrt(max(0.0, alt_eye) * (2.0 * r + max(0.0, alt_eye))) + f.cloud_shell.z * 6.0);
+        eff_limit = min(eff_limit, horizon_dist);
+        let hit_g = cloud_intersect_sphere(eye, ray, -250.0);
+        if alt_eye > -250.0 && hit_g.x > 0.0 {
+            eff_limit = min(eff_limit, hit_g.x);
+        }
+    }
+    let cirrus = cloud_eval_cirrus(eye, ray, alt_eye, near_t, eff_limit, mu);
+    let h_cirrus = f.cloud_shell.w - f.aerial.z;
+    let cirrus_in_front = alt_eye >= h_cirrus && cirrus.trans < 0.9999;
+
+    var rad = vec3f(0.0);
+    var trans = 1.0;
+    var w_dist = 0.0;
+    var w_sum = 0.0;
+
+    if cirrus_in_front {
+        rad += cirrus.rad;
+        w_dist += (1.0 - cirrus.trans) * cirrus.depth;
+        w_sum += (1.0 - cirrus.trans);
+        trans *= cirrus.trans;
+    }
+
+    let has_cumulus = f.cloud_shape.x > 0.0001 && f.cloud_shape.z > 0.0001;
+    let spans = cloud_find_intervals(eye, ray, alt_eye, near_t, eff_limit);
+    if has_cumulus && spans.count > 0u && trans > 0.01 {
+        let h0 = f.cloud_shell.y - f.aerial.z;
+        let thick = max(f.cloud_shell.z, 100.0);
+        let amb_top = select(sky_ambient(), integrated_sky(vec3f(0.0, 1.0, 0.0)) * f.sky.z, f.sky.x < 0.5);
+        // Ground-albedo bounce light illuminating cloud undersides.
+        let ground_alb = select(f.land.rgb, vec3f(0.18, 0.20, 0.16), f.trail.w > 0.5);
+        let ground_bounce = ground_alb * (sunlight() * max(0.0, f.sun.y) * 0.31831 + amb_top * 0.85);
+        let lightning_col = vec3f(0.75, 0.92, 1.48) * f.storm.y;
+        let ms_param = f.cloud_light.x;
+        let silver = f.cloud_light.y;
+        let ms_att = clamp(0.45 + 0.18 * ms_param, 0.20, 0.78);
+        let ms_contrib = clamp(0.42 + 0.22 * ms_param, 0.20, 0.82);
+        let shadow_scale = clamp(thick * 0.30, 110.0, 1100.0);
+        var shadow_offsets = array<f32, 6>(0.04, 0.10, 0.22, 0.45, 0.85, 1.60);
+        var shadow_widths = array<f32, 6>(0.055, 0.095, 0.18, 0.34, 0.62, 1.25);
+
+        let total_len = (spans.t1 - spans.t0) + select(0.0, spans.t3 - spans.t2, spans.count > 1u);
+        for (var seg = 0u; seg < spans.count; seg++) {
+            let ta = select(spans.t2, spans.t0, seg == 0u);
+            let tb = select(spans.t3, spans.t1, seg == 0u);
+            let seg_len = tb - ta;
+            if seg_len <= 0.25 { continue; }
+            let seg_steps = max(4u, u32(round(f32(max_steps) * (seg_len / max(total_len, 1.0)))));
+            // Slightly stretch steps with distance from the eye for fine near fly-through detail
+            // while still reaching the distant horizon cleanly.
+            let base_dt = seg_len / f32(seg_steps);
+            var t = ta + base_dt * jitter;
+            var zero_run = 0u;
+            for (var step_i = 0u; step_i < seg_steps; step_i++) {
+                if t >= tb || trans < 0.012 { break; }
+                let dt = min(base_dt * select(1.0, 1.5, zero_run >= 3u), tb - t);
+                let p = eye + ray * t;
+                let alt = planet_altitude(p);
+                let sigma = cloud_density_sample(p, alt, t, high_detail && zero_run == 0u);
+                if sigma <= 1e-5 {
+                    zero_run += 1u;
+                    t += dt;
+                    continue;
+                }
+                // Back-step half a stride on re-entry after empty-space skipping.
+                if zero_run >= 3u {
+                    let back_t = max(ta, t - base_dt * 0.5);
+                    let bp = eye + ray * back_t;
+                    let balt = planet_altitude(bp);
+                    let bsig = cloud_density_sample(bp, balt, back_t, high_detail);
+                    zero_run = 0u;
+                    if bsig > 1e-5 {
+                        t = back_t;
+                    }
+                } else {
+                    zero_run = 0u;
+                }
+                let h = sat((alt - h0) / thick);
+                // Stepped directional sun self-shadowing along f.sun.xyz.
+                var od = sigma * (dt * 0.5);
+                let sun_e = cloud_sun_energy(p, alt);
+                if any(sun_e > vec3f(1e-4)) {
+                    for (var s_i = 0u; s_i < shadow_steps; s_i++) {
+                        let sp = p + f.sun.xyz * (shadow_offsets[s_i] * shadow_scale);
+                        let salt = planet_altitude(sp);
+                        if salt > h0 + thick { break; }
+                        if salt >= h0 {
+                            od += cloud_density_sample(sp, salt, t, false) * (shadow_widths[s_i] * shadow_scale);
+                        }
+                    }
+                    // Long cone tap for macro cloud-to-cloud casting.
+                    let sp_far = p + f.sun.xyz * (2.8 * shadow_scale);
+                    let salt_far = planet_altitude(sp_far);
+                    if salt_far >= h0 && salt_far <= h0 + thick {
+                        od += cloud_density_sample(sp_far, salt_far, t, false) * (1.2 * shadow_scale);
+                    }
+                }
+                // Multi-octave Beer-Powder energy conservation (Hillaire approximation).
+                var ms_lit = 0.0;
+                var a_oct = 1.0;
+                var b_oct = 1.0;
+                var c_oct = 1.0;
+                for (var oct = 0; oct < 3; oct++) {
+                    let ph = cloud_dual_phase(mu, 0.80 * c_oct, -0.28 * c_oct, silver);
+                    ms_lit += a_oct * exp(-od * b_oct) * ph;
+                    a_oct *= ms_contrib;
+                    b_oct *= ms_att;
+                    c_oct *= 0.5;
+                }
+                let powder = 1.0 - 0.62 * exp(-od * 1.9);
+                let powder_blend = mix(powder, 1.0, sat(mu * 0.5 + 0.5));
+                let direct_lit = sun_e * (ms_lit * 4.2) * powder_blend;
+                // Ambient sky top + ground bounce from below + internal storm lightning.
+                let top_occ = exp(-sigma * (1.0 - h) * thick * 0.14);
+                let amb_lit = amb_top * mix(0.28, 1.15, pow(h, 0.65)) * mix(0.55, 1.0, top_occ)
+                            + ground_bounce * mix(0.46, 0.05, h)
+                            + lightning_col * mix(1.35, 0.45, h);
+                let step_t = exp(-sigma * dt);
+                let contrib = trans * (1.0 - step_t);
+                rad += contrib * (direct_lit + amb_lit);
+                w_dist += contrib * t;
+                w_sum += contrib;
+                trans *= step_t;
+                t += dt;
+            }
+        }
+    }
+
+    if !cirrus_in_front && cirrus.trans < 0.9999 && trans > 0.01 {
+        rad += trans * cirrus.rad;
+        let c_alpha = trans * (1.0 - cirrus.trans);
+        w_dist += c_alpha * cirrus.depth;
+        w_sum += c_alpha;
+        trans *= cirrus.trans;
+    }
+
+    let alpha = 1.0 - trans;
+    if alpha <= 1e-4 {
+        return CloudResult(vec3f(0.0), 1.0, 0.0);
+    }
+    let avg_dist = w_dist / max(w_sum, 1e-4);
+    // Physically matched aerial perspective blending into horizon haze.
+    // Attenuate sea-level fog cleanly at high/orbital altitudes so orbital views stay crisp.
+    let cloud_pos = eye + ray * avg_dist;
+    let high_fade = 1.0 - smoothstep(2200.0, 9000.0, alt_eye);
+    let air_t = mix(1.0, aerial_transmittance(eye, cloud_pos, min(avg_dist, 42000.0)), high_fade);
+    let rayleigh_haze = exp(-avg_dist * mix(0.0000045, 0.000022, high_fade));
+    let ap_t = air_t * rayleigh_haze;
+    let haze_col = select(f.zenith.rgb, integrated_sky(ray), f.sky.x < 0.5);
+    let final_rad = mix(haze_col * alpha, rad, ap_t);
+    return CloudResult(max(vec3f(0.0), final_rad), trans, avg_dist);
+}
+
+// ---------------------------------------------------------------------------
+// Entry Point 4: Sun-aligned 2D Volumetric Cloud Shadow Map
+// Stores (transmittance, bottom_alt_m, top_alt_m, optical_depth) in Rgba16Float.
+// ---------------------------------------------------------------------------
+@compute @workgroup_size(8, 8)
+fn cloud_shadow_bake(@builtin(global_invocation_id) gid: vec3u) {
+    let size = textureDimensions(cloud_out_a);
+    if any(gid.xy >= size) { return; }
+    let uv = (vec2f(gid.xy) + 0.5) / vec2f(size);
+    if f.cloud_ctrl.y == 0u || f.sun.y <= 0.015 {
+        textureStore(cloud_out_a, vec2i(gid.xy), vec4f(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+    // Reconstruct the world point on the horizontal plane y = base_world_y that
+    // projects to `uv` under the sun-aligned orthographic rows (cloud_shadow_u, cloud_shadow_v).
+    let l = normalize(f.sun.xyz);
+    let u_axis = f.cloud_shadow_u.xyz;
+    let v_axis = f.cloud_shadow_v.xyz;
+    let u_len2 = max(dot(u_axis, u_axis), 1e-12);
+    let v_len2 = max(dot(v_axis, v_axis), 1e-12);
+    let rx = u_axis / u_len2;
+    let ry = v_axis / v_len2;
+    // Origin on the plane perpendicular to L passing through center C:
+    let du = uv.x - f.cloud_shadow_u.w;
+    let dv = uv.y - f.cloud_shadow_v.w;
+    let p_perp = rx * du + ry * dv;
+    // Shift along L so the sample starts on the cloud base plane y = base_world_y.
+    let base_y = f.cloud_shell.y;
+    let thick = max(f.cloud_shell.z, 100.0);
+    let t_base = (base_y - p_perp.y) / max(l.y, 0.05);
+    let p_base = p_perp + l * t_base;
+    let path_len = min(thick / max(l.y, 0.12), thick * 6.5);
+    let steps = select(12u, 8u, f.settings.x != 0u);
+    let dt = path_len / f32(steps);
+    let h0 = base_y - f.aerial.z;
+    let h1 = h0 + thick;
+    var tau = 0.0;
+    var bottom_alt = h1;
+    var top_alt = h0;
+    var hit = false;
+    for (var i = 0u; i < steps; i++) {
+        let s = (f32(i) + 0.5) * dt;
+        let p = p_base + l * s;
+        let alt = planet_altitude(p);
+        let sig = cloud_density_sample(p, alt, 0.0, false);
+        if sig > 1e-5 {
+            tau += sig * dt;
+            bottom_alt = min(bottom_alt, alt);
+            top_alt = max(top_alt, alt);
+            hit = true;
+        }
+    }
+    // Multi-scatter softened shadow transmittance controlled by shadows.strength.
+    let raw_t = exp(-tau * 0.65) * 0.72 + exp(-tau * 0.18) * 0.28;
+    let trans = mix(1.0, sat(raw_t), sat(f.cloud_light.z));
+    if !hit {
+        bottom_alt = h0;
+        top_alt = h0;
+    }
+    textureStore(cloud_out_a, vec2i(gid.xy), vec4f(trans, bottom_alt, top_alt, min(tau, 64.0)));
+}
+
+// ---------------------------------------------------------------------------
+// Entry Point 5: Cloud-composited Equirectangular Procedural Sky Dome
+// Couples planet-scale clouds into reflections, water, and DDGI probes.
+// ---------------------------------------------------------------------------
+@compute @workgroup_size(8, 8)
+fn cloud_sky_bake(@builtin(global_invocation_id) gid: vec3u) {
+    let size = textureDimensions(cloud_out_a);
+    if any(gid.xy >= size) { return; }
+    let uv = (vec2f(gid.xy) + 0.5) / vec2f(size);
+    let phi = (uv.x - 0.5) * TAU;
+    let theta = uv.y * PI;
+    let sin_t = sin(theta);
+    let ray = normalize(vec3f(cos(phi) * sin_t, cos(theta), sin(phi) * sin_t));
+    var sky = integrated_sky(ray);
+    // Lower hemisphere uses a soft ground-albedo bounce so water/metal/probes
+    // looking downward get consistent overcast bounce when clouds are active.
+    if ray.y < -0.02 && f.trail.w < 0.5 {
+        let ground_alb = select(f.land.rgb, vec3f(0.18, 0.20, 0.16), f.land.w > 0.5);
+        let avg_t = mix(1.0, 0.38, sat(f.cloud_shape.x));
+        let ground_col = ground_alb * (sunlight() * max(0.0, f.sun.y) * avg_t * 0.31831 + sky_ambient() * 0.9);
+        sky = mix(sky, ground_col, smoothstep(-0.02, -0.22, ray.y));
+    }
+    let steps = select(24u, 14u, f.settings.x != 0u);
+    let s_steps = select(4u, 3u, f.settings.x != 0u);
+    let res = cloud_march(f.eye.xyz, ray, 0.0, 1e7, false, 0.5, steps, s_steps, false);
+    let out_rgb = min(sky * res.trans + res.rad, vec3f(65000.0));
+    textureStore(cloud_out_a, vec2i(gid.xy), vec4f(out_rgb, res.trans));
+}
+
+// ---------------------------------------------------------------------------
+// Depth & Temporal Reprojection Helpers
+// ---------------------------------------------------------------------------
+fn cloud_half_depth(cid: vec2u, full_dim: vec2i) -> vec3f {
+    let base = vec2i(cid * 2u);
+    let p00 = clamp(base, vec2i(0), full_dim - vec2i(1));
+    let p10 = clamp(base + vec2i(1, 0), vec2i(0), full_dim - vec2i(1));
+    let p01 = clamp(base + vec2i(0, 1), vec2i(0), full_dim - vec2i(1));
+    let p11 = clamp(base + vec2i(1, 1), vec2i(0), full_dim - vec2i(1));
+    let z00 = textureLoad(cloud_scene_depth, p00, 0);
+    let z10 = textureLoad(cloud_scene_depth, p10, 0);
+    let z01 = textureLoad(cloud_scene_depth, p01, 0);
+    let z11 = textureLoad(cloud_scene_depth, p11, 0);
+    let z_min = min(min(z00, z10), min(z01, z11));
+    let z_max = max(max(z00, z10), max(z01, z11));
+    // Alternate min/max across adjacent half-res texels so every silhouette edge
+    // carries both foreground and background depth in its 2x2 bilateral stencil.
+    let pick_max = ((cid.x + cid.y) & 1u) == 1u;
+    let z_rep = select(z_min, z_max, pick_max);
+    return vec3f(z_rep, z_min, z_max);
+}
+
+fn cloud_ray_and_dist(uv: vec2f, z: f32) -> vec4f {
+    let solid = z > 0.0;
+    let fr = camera_ray(uv);
+    let len_fr = max(length(fr), 1e-6);
+    let dir = fr / len_fr;
+    let d = select(1e7, camera_axial(z) * len_fr, solid);
+    return vec4f(dir, d);
+}
+
+// ---------------------------------------------------------------------------
+// Entry Point 6: Half-Resolution Depth-Aware Volumetric Cloud Raymarch
+// ---------------------------------------------------------------------------
+@compute @workgroup_size(8, 8)
+fn cloud_trace(@builtin(global_invocation_id) gid: vec3u) {
+    let cdim = textureDimensions(cloud_out_a);
+    if any(gid.xy >= cdim) { return; }
+    let full_dim = vec2i(f.screen.xy);
+    let uv = (vec2f(gid.xy) + 0.5) / vec2f(cdim);
+    let zs = cloud_half_depth(gid.xy, full_dim);
+    let z_rep = zs.x;
+    let solid = z_rep > 0.0;
+    let rd = cloud_ray_and_dist(uv, z_rep);
+    let ray = rd.xyz;
+    let scene_d = rd.w;
+    let log_scene_d = select(20.0, log2(1.0 + scene_d), solid);
+
+    let temporal_on = (f.cloud_ctrl.w & 1u) != 0u && f.aux.x >= 0.0;
+    let is_reset = f.settings.y != 0u || !temporal_on;
+    let bayer_idx = (gid.x & 1u) | ((gid.y & 1u) << 1u);
+    var bayer_order = array<u32, 4>(0u, 2u, 3u, 1u);
+    let frame_phase = u32(f.cloud_motion.w) & 3u;
+    var should_trace = is_reset || (bayer_order[bayer_idx] == frame_phase);
+
+    // Force fresh trace at depth silhouette edges or disoccluded regions so
+    // checkerboard skipping never lags behind fast pans or object silhouettes.
+    if !should_trace {
+        let silhouette = ((zs.y > 0.0) != (zs.z > 0.0)) || (camera_axial(zs.y) > camera_axial(zs.z) * 1.18);
+        if silhouette {
+            should_trace = true;
+        } else {
+            let prev_here = textureLoad(cloud_meta_prev, vec2i(gid.xy), 0);
+            let est_d = select(max(120.0, exp2(clamp(prev_here.y, 1.0, 20.0)) - 1.0), scene_d, solid);
+            let p_clip = f.previous * vec4f(f.eye.xyz + ray * est_d, 1.0);
+            let p_uv = uv_for(p_clip);
+            if p_clip.w <= 0.05 || any(p_uv <= vec2f(0.006)) || any(p_uv >= vec2f(0.994)) || prev_here.z < 0.05 {
+                should_trace = true;
+            } else {
+                let p_meta = textureSampleLevel(cloud_meta_prev, cloud_clamp_sampler, p_uv, 0.0);
+                let prev_sky = p_meta.x > 19.0;
+                if solid == prev_sky || abs(log_scene_d - p_meta.x) > 0.35 {
+                    should_trace = true;
+                }
+            }
+        }
+    }
+
+    if !should_trace {
+        textureStore(cloud_out_a, vec2i(gid.xy), vec4f(0.0, 0.0, 0.0, 1.0));
+        textureStore(cloud_out_b, vec2i(gid.xy), vec4f(log_scene_d, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    let ign = fract(52.9829189 * fract(dot(vec2f(gid.xy), vec2f(0.06711056, 0.00583715))));
+    let jitter = select(ign, fract(ign + f32(u32(f.cloud_motion.w) & 63u) * 0.61803399), temporal_on && !is_reset);
+    let film = f.aux.x < 0.0;
+    let steps = select(select(56u, 32u, f.settings.x != 0u), 84u, film);
+    let s_steps = select(select(6u, 4u, f.settings.x != 0u), 6u, film);
+    let near_t = near_along(ray);
+    let res = cloud_march(f.eye.xyz, ray, near_t, scene_d, solid, jitter, steps, s_steps, true);
+    let log_cloud_d = select(0.0, log2(1.0 + res.depth), res.depth > 0.0);
+    textureStore(cloud_out_a, vec2i(gid.xy), vec4f(min(res.rad, vec3f(65000.0)), sat(res.trans)));
+    textureStore(cloud_out_b, vec2i(gid.xy), vec4f(log_scene_d, log_cloud_d, 1.0, 1.0 - sat(res.trans)));
+}
+
+// ---------------------------------------------------------------------------
+// Entry Point 7: Temporal Reprojection & Neighborhood-Clamped Cloud Resolve
+// ---------------------------------------------------------------------------
+@compute @workgroup_size(8, 8)
+fn cloud_resolve(@builtin(global_invocation_id) gid: vec3u) {
+    let cdim = textureDimensions(cloud_out_a);
+    if any(gid.xy >= cdim) { return; }
+    let ipx = vec2i(gid.xy);
+    let cmax = vec2i(cdim) - vec2i(1);
+    let raw_col = textureLoad(cloud_raw_in, ipx, 0);
+    let raw_meta = textureLoad(cloud_raw_meta_in, ipx, 0);
+    let is_fresh = raw_meta.z > 0.5;
+    let temporal_on = (f.cloud_ctrl.w & 1u) != 0u && f.aux.x >= 0.0;
+    let is_reset = f.settings.y != 0u || !temporal_on;
+
+    if is_reset {
+        let out_c = vec4f(max(vec3f(0.0), raw_col.rgb), sat(raw_col.a));
+        textureStore(cloud_out_a, ipx, out_c);
+        textureStore(cloud_out_b, ipx, vec4f(raw_meta.x, raw_meta.y, 0.20, 1.0 - out_c.a));
+        return;
+    }
+
+    // Gather 3x3 depth-compatible fresh samples for variance/AABB clamping & fallback.
+    let cur_sky = raw_meta.x > 19.0;
+    var m1 = vec4f(0.0);
+    var m2 = vec4f(0.0);
+    var lo = vec4f(65000.0);
+    var hi = vec4f(0.0);
+    var dist_sum = 0.0;
+    var dist_count = 0.0;
+    var count = 0.0;
+    for (var oy = -1; oy <= 1; oy++) {
+        for (var ox = -1; ox <= 1; ox++) {
+            let np = clamp(ipx + vec2i(ox, oy), vec2i(0), cmax);
+            let nm = textureLoad(cloud_raw_meta_in, np, 0);
+            if nm.z <= 0.5 { continue; }
+            let n_sky = nm.x > 19.0;
+            if n_sky != cur_sky { continue; }
+            if !cur_sky && abs(nm.x - raw_meta.x) > 0.65 { continue; }
+            let nc = textureLoad(cloud_raw_in, np, 0);
+            m1 += nc;
+            m2 += nc * nc;
+            lo = min(lo, nc);
+            hi = max(hi, nc);
+            if nm.y > 0.05 {
+                dist_sum += nm.y;
+                dist_count += 1.0;
+            }
+            count += 1.0;
+        }
+    }
+    let fallback_col = select(raw_col, m1 / max(count, 1.0), !is_fresh && count > 0.0);
+    let fallback_dist = select(raw_meta.y, select(0.0, dist_sum / max(dist_count, 1.0), dist_count > 0.5), !is_fresh && count > 0.0);
+
+    // Reproject using weighted 3D cloud hit point (exact for ground, fly-through & orbit).
+    let uv = (vec2f(gid.xy) + 0.5) / vec2f(cdim);
+    let z_approx = select(0.0, textureLoad(cloud_scene_depth, min(vec2i(gid.xy * 2u), vec2i(f.screen.xy) - vec2i(1)), 0), !cur_sky);
+    let rd = cloud_ray_and_dist(uv, z_approx);
+    let prev_local = textureLoad(cloud_meta_prev, ipx, 0);
+    let use_log_d = select(prev_local.y, fallback_dist, fallback_dist > 0.05);
+    let cloud_d = select(max(80.0, exp2(clamp(use_log_d, 1.0, 20.0)) - 1.0), rd.w, !cur_sky && use_log_d <= 0.05);
+    let p_clip = f.previous * vec4f(f.eye.xyz + rd.xyz * cloud_d, 1.0);
+    let p_uv = uv_for(p_clip);
+
+    var out_col = fallback_col;
+    var out_dist = fallback_dist;
+    var out_age = 0.20;
+
+    if p_clip.w > 0.05 && all(p_uv > vec2f(0.002)) && all(p_uv < vec2f(0.998)) {
+        let hist_col = textureSampleLevel(cloud_hist_prev, cloud_clamp_sampler, p_uv, 0.0);
+        let hist_meta = textureSampleLevel(cloud_meta_prev, cloud_clamp_sampler, p_uv, 0.0);
+        let hist_sky = hist_meta.x > 19.0;
+        let depth_ok = (hist_sky == cur_sky) && (cur_sky || abs(hist_meta.x - raw_meta.x) < 0.50);
+        if depth_ok && hist_meta.z > 0.01 {
+            var clamped_h = hist_col;
+            if count > 0.5 {
+                let mean = m1 / count;
+                let sigma = sqrt(max(vec4f(0.0), m2 / count - mean * mean));
+                let gamma = select(1.45, 1.85, !is_fresh);
+                let pad = vec4f(0.008, 0.008, 0.008, 0.02);
+                let box_lo = max(lo - pad, mean - sigma * gamma - pad);
+                let box_hi = min(hi + pad, mean + sigma * gamma + pad);
+                clamped_h = clamp(hist_col, box_lo, box_hi);
+            }
+            let motion_px = length((p_uv - uv) * vec2f(cdim));
+            if is_fresh {
+                let blend = mix(0.28, 0.86, sat(hist_meta.z)) * exp(-motion_px * 0.08);
+                out_col = mix(raw_col, clamped_h, blend);
+                out_dist = select(raw_meta.y, mix(raw_meta.y, hist_meta.y, blend), hist_meta.y > 0.05 && raw_meta.y > 0.05);
+                out_age = min(1.0, hist_meta.z + 0.12);
+            } else {
+                // Reprojected non-Bayer pixel: blend lightly toward clamped spatial mean when moving rapidly.
+                let move_w = smoothstep(1.5, 12.0, motion_px) * 0.30;
+                out_col = mix(clamped_h, fallback_col, select(0.0, move_w, count > 0.5));
+                out_dist = select(fallback_dist, hist_meta.y, hist_meta.y > 0.05);
+                out_age = min(1.0, hist_meta.z + 0.04);
+            }
+        }
+    }
+
+    out_col = vec4f(max(vec3f(0.0), out_col.rgb), sat(out_col.a));
+    textureStore(cloud_out_a, ipx, out_col);
+    textureStore(cloud_out_b, ipx, vec4f(raw_meta.x, out_dist, out_age, 1.0 - out_col.a));
+}
+
+// ---------------------------------------------------------------------------
+// Entry Point 8: Full-Res Depth-Aware Diagnostic Readout (`view.diagnose` / `view.buffer`)
+// Outputs (linear cloud luminance, transmittance, weighted cloud depth km, opacity).
+// ---------------------------------------------------------------------------
+@compute @workgroup_size(8, 8)
+fn cloud_diagnostic(@builtin(global_invocation_id) gid: vec3u) {
+    let fdim = textureDimensions(cloud_out_a);
+    if any(gid.xy >= fdim) { return; }
+    if f.cloud_ctrl.x == 0u {
+        textureStore(cloud_out_a, vec2i(gid.xy), vec4f(0.0, 1.0, 0.0, 0.0));
+        return;
+    }
+    let uv = (vec2f(gid.xy) + 0.5) / vec2f(fdim);
+    let z = textureLoad(cloud_scene_depth, vec2i(gid.xy), 0);
+    let solid = z > 0.0;
+    let rd = cloud_ray_and_dist(uv, z);
+    let full_log_d = select(20.0, log2(1.0 + rd.w), solid);
+    let cdim = textureDimensions(cloud_hist_prev);
+    let cmax = vec2i(cdim) - vec2i(1);
+    let pos = uv * vec2f(cdim) - vec2f(0.5);
+    let base = vec2i(floor(pos));
+    let frac = fract(pos);
+    var ws = array<f32, 4>(
+        (1.0 - frac.x) * (1.0 - frac.y),
+        frac.x * (1.0 - frac.y),
+        (1.0 - frac.x) * frac.y,
+        frac.x * frac.y,
+    );
+    var offs = array<vec2i, 4>(vec2i(0, 0), vec2i(1, 0), vec2i(0, 1), vec2i(1, 1));
+    var sum_c = vec4f(0.0);
+    var sum_d = 0.0;
+    var dw_sum = 0.0;
+    var w_sum = 0.0;
+    var best_c = vec4f(0.0, 0.0, 0.0, 1.0);
+    var best_d = 0.0;
+    var best_gap = 1e9;
+    for (var k = 0; k < 4; k++) {
+        let p = clamp(base + offs[k], vec2i(0), cmax);
+        let c = textureLoad(cloud_hist_prev, p, 0);
+        let m = textureLoad(cloud_meta_prev, p, 0);
+        let tap_sky = m.x > 19.0;
+        let gap = abs(full_log_d - m.x);
+        if gap < best_gap {
+            best_gap = gap;
+            best_c = c;
+            best_d = m.y;
+        }
+        var bw = ws[k];
+        if solid == tap_sky {
+            bw *= 1e-6;
+        } else if solid {
+            bw *= exp(-gap * 12.0);
+        }
+        sum_c += c * bw;
+        if m.y > 0.05 {
+            let dw = bw * max(1e-4, 1.0 - sat(c.a));
+            sum_d += m.y * dw;
+            dw_sum += dw;
+        }
+        w_sum += bw;
+    }
+    var col = best_c;
+    var log_d = best_d;
+    if w_sum > 1e-4 {
+        col = sum_c / w_sum;
+        log_d = select(0.0, sum_d / dw_sum, dw_sum > 1e-6);
+    } else if solid {
+        let alt_eye = planet_altitude(f.eye.xyz);
+        let h0 = f.cloud_shell.y - f.aerial.z;
+        if alt_eye < h0 && rd.w < (h0 - alt_eye) {
+            col = vec4f(0.0, 0.0, 0.0, 1.0);
+            log_d = 0.0;
+        }
+    }
+    let opacity = sat(1.0 - col.a);
+    let depth_km = select(0.0, (exp2(clamp(log_d, 0.0, 20.0)) - 1.0) * 0.001, opacity > 1e-4 && log_d > 0.01);
+    textureStore(cloud_out_a, vec2i(gid.xy), vec4f(luma(col.rgb), sat(col.a), min(depth_km, 65000.0), opacity));
+}
+"#
+
+pub const RAW_WGSL_COMMON: str = r#"// Shared Atmosphere helpers linked against core @group(0) Frame (`f`).
+// Expects `@group(1) @binding(0) var<storage, read> storm: array<vec4f>;` in the pass shader.
+
+struct StormSurface {
+    @location(0) color: vec4f,
+    @location(1) motion: vec4f,
+}
+
+fn compactProfile() -> bool {
+    return f.settings.x != 0u;
+}
+
+fn viewport() -> vec2u {
+    return select(vec2u(384u, 216u), vec2u(192u, 108u), compactProfile());
+}
+
+fn effect(flag: u32) -> bool {
+    return (u32(storm[3].x) & flag) != 0u;
+}
+
+fn layers() -> u32 {
+    return min(u32(storm[3].w), select(2u, 1u, compactProfile()));
+}
+
+fn regionOffset() -> u32 {
+    let off = u32(storm[6].x);
+    return select(12u, off, off >= 12u);
+}
+
+fn cloudOffset() -> u32 {
+    let off = u32(storm[6].y);
+    return select(132u, off, off >= 12u);
+}
+
+fn surfaceOffset() -> u32 {
+    let off = u32(storm[6].z);
+    return select(180u, off, off >= 12u);
+}
+
+fn eventOffset() -> u32 {
+    let off = u32(storm[6].w);
+    return select(212u, off, off >= 12u);
+}
+
+fn cloudAtlasSlots() -> u32 {
+    let slots = u32(storm[8].x);
+    return select(8u, slots, slots > 0u);
+}
+
+fn cloudCount() -> u32 {
+    return min(u32(storm[2].y), cloudAtlasSlots());
+}
+
+fn cloudEnabled(i: u32) -> bool {
+    if (!effect(1u) || i >= cloudCount()) {
+        return false;
+    }
+    return u32(storm[cloudOffset() + i * 6u].w) <= layers();
+}
+
+fn flashes() -> f32 {
+    var peak = 0.0;
+    if (effect(8u)) {
+        let count = u32(storm[2].w);
+        let base = eventOffset();
+        for (var k = 0u; k < count; k++) {
+            peak = max(peak, storm[base + 1u + 5u * k].w);
+        }
+    }
+    return peak;
+}
+
+fn primaryLight() -> vec3f {
+    return f.direct.rgb;
+}
+
+fn ambientLight() -> vec3f {
+    return vec3f(0.065, 0.097, 0.159) * (0.24 + 0.76 * f.direct.w) * (0.44 + 0.56 * max(0.0, f.sun.y))
+        + vec3f(0.28, 0.355, 0.456) * f.direct.w;
+}
+"#
+
+pub const RAW_WGSL_FIELD: str = r#"// The same sort order, field masks, OBB/SDF boundaries and finite-core swirl
+// as field.rs. Sampling is cosmetic. Only CPU simulation state controls gameplay.
+struct WeatherCell {
+    wind: vec3f,
+    precip: vec3f,
+    sizes: vec4f,
+    speed: vec4f,
+    response: vec3f,
+    extinction: f32,
+}
+
+fn inward(k: u32, p: vec3f) -> f32 {
+    let r = storm[k + 2u].xyz;
+    let delta = p - storm[k + 1u].xyz;
+    let d = localPoint(storm[k + 3u], delta);
+    let box_d = r - abs(d);
+    var dist = min(box_d.x, min(box_d.y, box_d.z));
+    let shape = storm[k].y;
+    if (shape == 2.0) {
+        dist = r.x - length(delta);
+    }
+    if (shape == 3.0) {
+        dist = (1.0 - length(d / r)) * min(r.x, min(r.y, r.z));
+    }
+    if (dist < 0.0) {
+        return 0.0;
+    }
+    let fade_dist = storm[k + 1u].w;
+    if (fade_dist <= 0.0) {
+        return 1.0;
+    }
+    return smoothstep(0.0, fade_dist, dist);
+}
+
+fn radialField(k: u32, p: vec3f, params: vec4f) -> vec3f {
+    let axis = storm[k + 7u].xyz;
+    let delta = p - storm[k + 1u].xyz;
+    let v = delta - axis * dot(delta, axis);
+    let r = length(v);
+    if (r < 0.00001 || r >= params.w) {
+        return vec3f(0.0);
+    }
+    let u = r / params.w;
+    let falloff_w = (1.0 - smoothstep(0.0, 1.0, u)) * smoothstep(0.0, 1.0, 20.0 * u)
+        / ((1.0 + storm[k + 7u].w * u) * r);
+    return (v * params.y + cross(axis, v) * params.z) * falloff_w;
+}
+
+fn velocityField(k: u32, p: vec3f) -> vec3f {
+    return radialField(k, p, storm[k + 6u]);
+}
+
+fn wave3(x: vec3f) -> vec3f {
+    return 2.0 * smoothstep(vec3f(0.0), vec3f(1.0), abs(2.0 * fract(x) - 1.0)) - 1.0;
+}
+
+fn fieldAt(p: vec3f) -> WeatherCell {
+    let reg_base = regionOffset();
+    var cell: WeatherCell;
+    cell.precip = storm[reg_base + 8u].xyz;
+    cell.sizes = storm[reg_base + 10u];
+    cell.speed = storm[reg_base + 11u];
+    cell.response = storm[reg_base + 12u].xyz;
+    cell.extinction = storm[reg_base + 9u].y;
+    var mean = storm[reg_base + 4u];
+    var gust = storm[reg_base + 5u];
+    var span = storm[reg_base + 6u].x;
+    var seed = select(storm[1].w, storm[reg_base + 2u].w, (u32(storm[reg_base].z) & 1536u) != 0u);
+    var flow = velocityField(reg_base, p);
+    let count = u32(storm[2].x);
+    for (var i = 0u; i < count; i++) {
+        let k = reg_base + 13u + i * 13u;
+        let a = inward(k, p);
+        if (a > 0.0) {
+            let m = u32(storm[k].z);
+            let bit = vec3f(select(vec3f(0.0), vec3f(a), (vec3u(m) & vec3u(16u, 32u, 256u)) != vec3u(0u)));
+            cell.precip = mix(cell.precip, storm[k + 8u].xyz, bit);
+            if ((m & 2u) != 0u) {
+                cell.extinction = mix(cell.extinction, storm[k + 9u].y, a);
+            }
+            let weights = vec4f(vec3f(select(0.0, a, (m & 4u) != 0u)), select(0.0, a, (m & 4096u) != 0u));
+            mean = mix(mean, storm[k + 4u], weights);
+            let rates = vec4f(vec3f(select(0.0, a, (m & 512u) != 0u)), select(0.0, a, (m & 1024u) != 0u));
+            gust = mix(gust, storm[k + 5u], rates);
+            if ((m & 2048u) != 0u) {
+                span = mix(span, storm[k + 6u].x, a);
+            }
+            if ((m & 1536u) != 0u) {
+                seed = mix(seed, storm[k + 2u].w, a);
+            }
+            flow += a * velocityField(k, p);
+            if (storm[k + 12u].w > 0.5) {
+                cell.sizes = mix(cell.sizes, storm[k + 10u], a);
+                cell.speed = mix(cell.speed, storm[k + 11u], a);
+                cell.response = mix(cell.response, storm[k + 12u].xyz, a);
+            }
+        }
+    }
+    let phase = storm[3].z / max(0.0001, mean.w) + seed / 16777216.0;
+    let q = p / max(0.0001, span);
+    let k = phase * vec3f(1.5, 1.81, 2.12);
+    let wobble = 0.65 * wave3(q + 0.4 * q.yzx + k) + 0.35 * wave3(1.7 * q.zxy - 0.8 * q.yzx - 1.3 * k);
+    cell.wind = mean.xyz + flow + gust.xyz * wave3(vec3f(phase)) + gust.w * wobble;
+    return cell;
+}
+"#
+
+pub const RAW_WGSL_HASH: str = r#"fn hash32(x: u32) -> u32 {
+    var n = (x ^ (x >> 16u)) * 0x7feb352du;
+    n = (n ^ (n >> 15u)) * 0x846ca68bu;
+    return n ^ (n >> 16u);
+}
+
+fn rand1(x: u32) -> f32 {
+    return f32(hash32(x) >> 8u) * (1.0 / 16777216.0);
+}
+
+fn rand3(x: u32) -> vec3f {
+    return vec3f(rand1(x), rand1(x + 3517u), rand1(x + 7231u));
+}
+
+fn unit(angle: f32) -> vec2f {
+    return vec2f(cos(angle), sin(angle));
+}
+"#
+
+pub const RAW_WGSL_NOISE3D: str = r#"fn turbulence(p: vec3f) -> vec4f {
+    let q = fract(p);
+    let z = q.z * 64.0;
+    let i = u32(z);
+    let j = (i + 1u) % 64u;
+    let sub = q.xy * 63.0 + 0.5;
+    let uv0 = (vec2f(vec2u(i % 8u, i / 8u) * 64u) + sub) / 512.0;
+    let uv1 = (vec2f(vec2u(j % 8u, j / 8u) * 64u) + sub) / 512.0;
+    return mix(
+        textureSampleLevel(stormNoise3D, linearClamp, uv0, 0.0),
+        textureSampleLevel(stormNoise3D, linearClamp, uv1, 0.0),
+        fract(z),
+    );
+}
+"#
+
+pub const RAW_WGSL_STORM_CENSUS: str = r#"// Reset presentation stats immediately before particle dispatch and record
+// refreshed cloud cache metadata and surface receiver diagnostics.
+@group(1) @binding(0) var<storage, read> storm: array<vec4f>;
+@group(1) @binding(1) var stormLight3D: texture_2d<f32>;
+@group(1) @binding(2) var linearClamp: sampler;
+@group(1) @binding(3) var<storage, read_write> stormStats: array<atomic<u32>, 32>;
+@group(1) @binding(4) var<storage, read_write> stormReceivers: array<vec4f>;
+@group(1) @binding(5) var<storage, read_write> stormCache: array<vec4f>;
+
+@compute @workgroup_size(32, 1, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
+    let i = gid.x;
+    if (i < 32u) {
+        var count = 0u;
+        if (i == 11u) {
+            let clouds = cloudCount();
+            let c_off = cloudOffset();
+            for (var j = 0u; j < clouds; j++) {
+                if (cloudEnabled(j)) {
+                    count |= 1u << u32(storm[c_off + j * 6u].w);
+                }
+            }
+        }
+        atomicStore(&stormStats[i], countOneBits(count));
+    }
+    let cache_slots = arrayLength(&stormCache) / 5u;
+    if (i < cache_slots) {
+        let c = 5u * i;
+        let valid = cloudEnabled(i);
+        if (valid) {
+            let k = cloudOffset() + 6u * i;
+            let updated = !sameShape(i);
+            let relit = !sameLight(i);
+            stormCache[c] = shapeKey(i);
+            stormCache[c + 1u] = shapeClock(i);
+            stormCache[c + 2u] = storm[k + 2u];
+            stormCache[c + 3u] = f.sun;
+            stormCache[c + 4u] = vec4f(
+                1.0,
+                storm[k + 3u].w,
+                select(0.0, 1.0, updated),
+                select(0.0, 1.0, relit),
+            );
+        } else {
+            stormCache[c] = vec4f(0.0);
+            stormCache[c + 1u] = vec4f(0.0);
+            stormCache[c + 2u] = vec4f(0.0);
+            stormCache[c + 3u] = f.sun;
+            stormCache[c + 4u] = vec4f(0.0);
+        }
+    }
+    let receiver_slots = arrayLength(&stormReceivers) / 4u;
+    if (i < receiver_slots) {
+        let b = 4u * i;
+        var site = vec4f(0.0);
+        var mask = vec4f(0.0);
+        var precip = vec4f(0.0);
+        var air = vec4f(0.0);
+        if (i < u32(storm[2].z)) {
+            site = storm[surfaceOffset() + b];
+            mask = surfaceAt(site.xyz);
+            let cell = fieldAt(site.xyz);
+            precip = vec4f(castShadow(site.xyz), cell.precip * (1.0 - mask.w));
+            air = vec4f(cell.wind, cell.extinction);
+        }
+        stormReceivers[b] = site;
+        stormReceivers[b + 1u] = mask;
+        stormReceivers[b + 2u] = precip;
+        stormReceivers[b + 3u] = air;
+    }
+}
+"#
+
+pub const RAW_WGSL_STORM_DRAW: str = r#"// Depth-tested instanced precipitation, splash crowns, flow tracers and lightning arcs.
+// All attributes come from stormMotion. Core @group(0) shadow & local-light lookups
+// run in the fragment stage so vertex stage reads only @group(0) Frame uniform + @group(1).
+@group(1) @binding(0) var<storage, read> storm: array<vec4f>;
+@group(1) @binding(1) var stormMetrics: texture_2d<f32>;
+@group(1) @binding(2) var stormLayers: texture_2d<f32>;
+@group(1) @binding(3) var<storage, read> stormSprites: array<vec4f>;
+@group(1) @binding(4) var stormNoise3D: texture_2d<f32>;
+@group(1) @binding(5) var tile: sampler;
+
+struct Vertex {
+    @builtin(position) clip: vec4f,
+    @location(0) local: vec2f,
+    @location(1) @interpolate(flat) ambient_alpha: vec4f,
+    @location(2) @interpolate(flat) info: vec4f,
+    @location(3) @interpolate(flat) world_center: vec4f,
+    @location(4) @interpolate(flat) extra: vec2f,
+}
+
+@vertex fn vs_main(@builtin(vertex_index) v: u32, @builtin(instance_index) slot: u32) -> Vertex {
+    var out: Vertex;
+    out.clip = vec4f(3.0, 3.0, 0.0, 1.0);
+    let b = 3u * slot;
+    if (b + 2u >= arrayLength(&stormSprites)) {
+        return out;
+    }
+    let sprite = stormSprites[b + 2u];
+    if (sprite.y <= 0.0001) {
+        return out;
+    }
+    let center = stormSprites[b];
+    let kind = u32(center.w);
+    let tangent = stormSprites[b + 1u];
+    let delta = center.xyz - f.eye.xyz;
+    let dist = length(delta);
+    if (dist < 0.055 || tangent.w <= 0.00001) {
+        return out;
+    }
+    let corners = array<vec2f, 6>(
+        vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0),
+        vec2f(-1.0, -1.0), vec2f(1.0, 1.0), vec2f(-1.0, 1.0),
+    );
+    let local = corners[v];
+    let right = normalize(vec3f(f.clip[0].x, f.clip[1].x, f.clip[2].x));
+    let up = normalize(vec3f(f.clip[0].y, f.clip[1].y, f.clip[2].y));
+    let spin = 6.283 * sprite.z;
+    var axisX = right * cos(spin) + up * sin(spin);
+    var axisY = up * cos(spin) - right * sin(spin);
+    if (dot(tangent.xyz, tangent.xyz) > 0.00001) {
+        let axis = normalize(tangent.xyz);
+        if (kind == 3u) {
+            axisX = normalize(cross(axis, select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 0.0, 1.0), abs(axis.x) > 0.9)));
+            axisY = cross(axisX, axis);
+        } else {
+            let across = cross(axis, delta);
+            axisY = axis;
+            axisX = across * inverseSqrt(max(0.0000001, dot(across, across)));
+        }
+    }
+    let width = clamp(tangent.w, dist * 0.00068, dist * select(0.072, 0.013, kind < 3u));
+    let lengthwise = min(sprite.x, dist * select(0.14, 0.08, kind < 3u));
+    let world_p = center.xyz + axisX * width * local.x + axisY * lengthwise * local.y;
+    let clip = f.clip * vec4f(world_p, 1.0);
+    let xy = vec2i(clamp(uv_for(clip) * vec2f(viewport()), vec2f(0.0), vec2f(viewport()) - 1.0));
+    let cloud = textureLoad(stormMetrics, xy, 0);
+    let ambient = ambientLight() * (1.0 - cloud.z * 0.46);
+    let opacity = sprite.y * min(1.0, tangent.w / width);
+    let transmission = aerial_transmittance(f.eye.xyz, center.xyz, dist);
+    let spans = textureLoad(stormLayers, xy, 0);
+    let lengths = max(spans.yw - spans.xz, vec2f(0.0));
+    let path = clamp(vec2f(dist) - spans.xz, vec2f(0.0), lengths);
+    let fraction = (path.x + path.y) / max(0.001, lengths.x + lengths.y);
+    let fade = exp(-min(16.0, cloud.x) * fraction);
+
+    out.clip = clip;
+    out.local = local;
+    out.ambient_alpha = vec4f(ambient, opacity * fade * transmission);
+    out.info = vec4f(dist, width, center.w, sprite.w);
+    out.world_center = vec4f(center.xyz, cloud.z);
+    out.extra = vec2f(sprite.z, cloud.w);
+    return out;
+}
+
+@fragment fn fs_main(v: Vertex) -> StormSurface {
+    let kind = u32(v.info.z);
+    let q = v.local;
+    let rr = dot(q, q);
+    var light = v.ambient_alpha.rgb;
+    if (kind < 9u) {
+        let n = vec3f(0.0, 1.0, 0.0);
+        let center = v.world_center.xyz;
+        let cloud_shade = v.world_center.w;
+        let beam = umbra(center, n, true, v.clip.xy) * cloud_shadow(center);
+        light += 0.17 * primaryLight() * beam * (1.0 - cloud_shade * 0.46);
+        if (f.counts.z > 0u) {
+            let delta_dir = (center - f.eye.xyz) / max(0.001, v.info.x);
+            let list = lamp_list(center);
+            for (var j = 0u; j < list.count; j++) {
+                let idx = lamp_at(list, j);
+                var lamp = local_light(idx, center, n, n);
+                if (kind < 3u && lamp.cosine <= 0.0) {
+                    lamp = local_light(idx, center, -n, -n);
+                }
+                if (lamp.cosine > 0.0) {
+                    let forward = max(0.0, dot(delta_dir, lamp.wi));
+                    light += lamp.radiance * (0.07957747 + 0.15 * pow(forward, 6.0));
+                }
+            }
+        }
+    }
+    var rgb = vec3f(0.72, 0.84, 1.0) * (0.12 + light);
+    if (kind == 0u) {
+        rgb *= 1.34;
+    } else if (kind == 1u || kind == 5u) {
+        rgb = vec3f(0.86, 0.92, 1.0) * (0.14 + 1.28 * light);
+    } else if (kind == 7u) {
+        rgb = vec3f(0.56, 0.54, 0.5) * light;
+    } else if (kind == 8u) {
+        rgb = vec3f(0.21, 0.126, 0.065) * light;
+    } else if (kind == 9u) {
+        rgb = vec3f(7.2, 10.6, 15.2);
+    }
+    var shape = 1.0 - smoothstep(0.23, 1.0, rr);
+    if (kind == 0u || kind == 4u) {
+        let glint = 1.0 - smoothstep(0.02, 0.43, abs(q.x));
+        shape = (1.0 - smoothstep(0.2, 1.0, rr)) * (0.37 + 0.63 * glint) * (0.73 + 0.27 * q.y);
+    } else if (kind == 3u) {
+        let r = length(q);
+        let rim = abs(r - 0.74);
+        shape = 1.0 - smoothstep(0.04, 0.23, rim);
+    } else if (kind == 5u || kind == 7u) {
+        let coord = (q + v.info.w) * 0.06 + v.extra.x * 0.004;
+        let n = textureSampleLevel(stormNoise3D, tile, coord, 0.0);
+        shape *= clamp(0.53 + 0.97 * (n.x - 0.46) + 0.81 * (n.y - 0.37), 0.03, 1.0);
+        rgb *= 0.68 + 0.57 * n.z;
+    } else if (kind == 8u) {
+        shape = 1.0 - smoothstep(0.6, 1.0, max(abs(q.x), abs(q.y)));
+    } else if (kind == 9u) {
+        shape = exp(-5.6 * abs(q.x)) * (1.0 - smoothstep(0.88, 1.0, abs(q.y)));
+    }
+    let behind = v.extra.y;
+    let fade = select(
+        smoothstep(-0.018, max(0.03, v.info.y * 0.74), behind - v.info.x),
+        1.0,
+        behind <= 0.0 || kind == 3u || kind == 9u,
+    );
+    return StormSurface(vec4f(rgb, v.ambient_alpha.a * shape * fade), vec4f(0.0));
+}
+"#
+
+pub const RAW_WGSL_STORM_INTEGRATE: str = r#"// Parallel Beer-Lambert integration front to back. Adjacent lanes march
+// successive segments of the same ray. No history to drag across cuts.
+@group(1) @binding(0) var<storage, read> storm: array<vec4f>;
+@group(1) @binding(1) var stormPlan: texture_2d<f32>;
+@group(1) @binding(2) var stormLayers: texture_2d<f32>;
+@group(1) @binding(3) var stormNoise3D: texture_2d<f32>;
+@group(1) @binding(4) var stormLight3D: texture_2d<f32>;
+@group(1) @binding(5) var linearClamp: sampler;
+@group(1) @binding(6) var stormMetrics: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(7) var stormRadiance: texture_storage_2d<rgba16float, write>;
+
+fn scatter(world_p: vec3f, ray: vec3f, step_m: f32) -> vec4f {
+    var sigma = 0.0;
+    var irradiance = vec3f(0.0);
+    let mu = dot(ray, f.sun.xyz);
+    let denom = max(0.002, 1.64 - 1.6 * mu);
+    let phase = 0.149 + 0.023 * inverseSqrt(denom) / denom;
+    let beam = primaryLight() * phase;
+    let soft = ambientLight();
+    let clouds = cloudCount();
+    let c_base = cloudOffset();
+    for (var i = 0u; i < clouds; i++) {
+        if (cloudEnabled(i)) {
+            let k = c_base + 6u * i;
+            let uvw = (world_p - cloudMin(k)) / cloudSize(k);
+            if (all(uvw >= vec3f(0.0)) && all(uvw <= vec3f(1.0))) {
+                let drift = storm[k + 3u].w * storm[3].z * vec3f(0.023, -0.013, 0.017);
+                let rise = riseFactor(k);
+                var domain = uvw * vec3f(2.7, 1.13, 2.7);
+                var displacement = vec3f(0.096, 0.255, 0.096);
+                if (rise > 0.0) {
+                    let ratio = parcelRatio(k);
+                    let rate = mix(vec3f(2.7, 1.13, 2.7), ratio * 3.35, rise);
+                    domain = rollTower((uvw - 0.5) * rate, rise) + vec3f(1.35, 0.565, 1.35);
+                    displacement = mix(displacement, 0.087 / ratio, rise);
+                }
+                domain = domain + drift + storm[k].z / 16777216.0;
+                let roughness = storm[k + 3u].y;
+                var noise = turbulence(domain);
+                if (!compactProfile()) {
+                    let thin = turbulence(2.38 * domain + (noise.yzw - 0.5) * 0.31);
+                    noise += 0.46 * (thin - 0.5);
+                }
+                let flow = roughness * (noise.zxy - 0.5) * displacement;
+                let m = volume(stormLight3D, i, uvw + flow);
+                if (m.x > 0.0) {
+                    let crust = clamp(
+                        roughness * (1.0 + rise * 0.46) * (1.84 * (noise.y - 0.5) + 1.74 * (noise.x - 0.5)),
+                        -0.6 - 0.16 * rise,
+                        0.6 + 0.16 * rise,
+                    );
+                    let density = m.x * storm[k + 2u].w * (1.0 + crust);
+                    sigma += density;
+                    let incident = clamp(m.y * (1.0 - 0.25 * crust), 0.0, 1.0);
+                    let ambient = m.z * (1.0 - 0.23 * crust);
+                    irradiance += density * (beam * incident + soft * ambient);
+                }
+            }
+        }
+    }
+    if (sigma > 0.0) {
+        let optical = sigma * step_m;
+        let aerial = aerial_transmittance(f.eye.xyz, world_p, distance(f.eye.xyz, world_p));
+        let light = irradiance / sigma + vec3f(0.31, 0.43, 0.82) * flashes();
+        let rgb = mix(soft * 1.13, light, aerial);
+        return vec4f(rgb * (1.0 - exp(-optical)), optical);
+    }
+    return vec4f(0.0);
+}
+
+var<workgroup> segments: array<vec4f, 128>;
+
+@compute @workgroup_size(64, 2, 1)
+fn cs_main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) local: vec3u) {
+    let pix = vec2u(group.x * 2u + local.y, group.y);
+    let lane = local.x;
+    let ix = 64u * local.y + lane;
+    let size = viewport();
+    if (group.x * 2u >= size.x || group.y >= size.y) {
+        return;
+    }
+    let plan = textureLoad(stormPlan, pix, 0);
+    let ray = normalize(camera_ray((vec2f(pix) + 0.5) / vec2f(size)));
+    var result = vec4f(0.0);
+    let samples = select(64u, 32u, compactProfile());
+    if (lane < samples && plan.y > plan.x) {
+        let jitter = 0.50 + 0.12 * (rand1(pix.x + pix.y * 384u) - 0.5);
+        let spans = textureLoad(stormLayers, pix, 0);
+        let split = spans.w > spans.z;
+        let count = select(samples, samples / 2u, split);
+        let bounds = select(spans.xy, spans.zw, lane >= count);
+        let step_m = (bounds.y - bounds.x) / f32(count);
+        let dist = bounds.x + (f32(lane % count) + jitter) * step_m;
+        let world_p = f.eye.xyz + ray * dist;
+        result = scatter(world_p, ray, step_m);
+    }
+    segments[ix] = result;
+    workgroupBarrier();
+    for (var s = 0u; s < 6u; s++) {
+        let stride = 1u << s;
+        if (lane % (stride * 2u) == 0u) {
+            let nearPart = segments[ix];
+            let farPart = segments[ix + stride];
+            segments[ix] = vec4f(nearPart.rgb + exp(-nearPart.w) * farPart.rgb, nearPart.w + farPart.w);
+        }
+        workgroupBarrier();
+    }
+    if (lane == 0u && all(pix < size)) {
+        let total = segments[ix];
+        let t = exp(-total.w);
+        textureStore(stormRadiance, pix, vec4f(total.xyz, t));
+        textureStore(stormMetrics, pix, vec4f(min(60000.0, total.w), t, plan.w, plan.z));
+    }
+}
+"#
+
+pub const RAW_WGSL_STORM_LIGHT: str = r#"// Short light-space cone quadrature, evaluated only at occupied voxels.
+// The direct and sky paths remain separate until the view integral.
+@group(1) @binding(0) var<storage, read> storm: array<vec4f>;
+@group(1) @binding(1) var<storage, read> stormCache: array<vec4f>;
+@group(1) @binding(2) var stormShape3D: texture_2d<f32>;
+@group(1) @binding(3) var linearClamp: sampler;
+@group(1) @binding(4) var stormLight3D: texture_storage_2d<rgba8unorm, write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
+    if (!cloudEnabled(gid.z) || sameLight(gid.z)) {
+        return;
+    }
+    let k = cloudOffset() + 6u * gid.z;
+    let uvw = voxel(gid);
+    let mat = textureLoad(stormShape3D, texel(gid), 0);
+    var incident = 1.0;
+    var skylight = 1.0;
+    if (mat.x > 0.0) {
+        let size = cloudSize(k);
+        let dir = f.sun.xyz / size;
+        let step_m = 0.052 / max(0.000001, length(dir));
+        let delta = step_m * dir;
+        let rho = mat.x * 0.4
+            + volume(stormShape3D, gid.z, uvw + delta).x * 1.2
+            + volume(stormShape3D, gid.z, uvw + delta * 2.55).x * 1.86
+            + volume(stormShape3D, gid.z, uvw + delta * 5.08).x * 3.1
+            + volume(stormShape3D, gid.z, uvw + delta * 9.15).x * 4.6;
+        // At high optical thickness a cone sees gaps between dense parcels.
+        // Average unresolved path extinction for lighting only. The camera
+        // integral and receiver shadows still use the full authored density.
+        let sigma = storm[k + 2u].w;
+        let path = sigma * inverseSqrt(1.0 + sigma * sigma * 9.0);
+        let tau = rho * step_m * path;
+        // Broad lobe models light returning after multiple scattering events.
+        incident = 0.74 * exp(-tau) + 0.26 * exp(-tau * 0.21);
+        let overhead = mat.x * 0.38 + volume(stormShape3D, gid.z, uvw + vec3f(0.0, 0.15, 0.0)).x;
+        let visibility = exp(-overhead * size.y * 0.44 * path);
+        skylight = 0.085 + 0.36 * uvw.y + 0.48 * visibility + 0.075 * mat.y;
+        let rise = riseFactor(k);
+        if (rise > 0.0) {
+            // Limit the broad return from the deep core. The underside sees
+            // less sky and the sun-facing turrets retain their bright rims.
+            let forward = 0.89 * exp(-tau * 1.32) + 0.11 * exp(-tau * 0.29);
+            incident = mix(incident, forward, rise);
+            skylight *= 1.0 - rise * 0.43 * (1.0 - uvw.y * visibility);
+        }
+    }
+    textureStore(stormLight3D, texel(gid), vec4f(mat.x, incident, skylight, mat.w));
+}
+"#
+
+pub const RAW_WGSL_STORM_MOTION: str = r#"// Fixed slots and committed trajectories keep cuts, seeking and additional
+// offline samples independent of display rate. A sprite is three vec4f:
+// centre/type, tangent/half-width, half-length/opacity/lifetime phase/jitter.
+@group(1) @binding(0) var<storage, read> storm: array<vec4f>;
+@group(1) @binding(1) var<storage, read> stormTravel: array<vec4f>;
+@group(1) @binding(2) var background: texture_2d<f32>;
+@group(1) @binding(3) var zbuffer: texture_depth_2d;
+@group(1) @binding(4) var<storage, read_write> stormStats: array<atomic<u32>, 32>;
+@group(1) @binding(5) var<storage, read_write> stormSprites: array<vec4f>;
+
+fn writeSprite(slot: u32, p: vec3f, kind: u32, axis: vec3f, r: f32, h: f32, a: f32, u: f32, j: f32) {
+    let b = slot * 3u;
+    stormSprites[b] = vec4f(p, f32(kind));
+    stormSprites[b + 1u] = vec4f(axis, r);
+    stormSprites[b + 2u] = vec4f(h, clamp(a, 0.0, 1.0), u, j);
+}
+
+// The lattice of drops stands in the world, whose origin can move.
+fn wrapToCamera(base: vec3f, span: vec3f) -> vec3f {
+    let p = base + (f.origin.xyz - span * round(f.origin.xyz / span));
+    return f.eye.xyz + span * (fract((p - f.eye.xyz) / span + 0.5) - 0.5);
+}
+
+// Advect each cohort using committed integrals. A moving front follows its
+// current shape for intensity, but samples its centre at birth for travel.
+// Sorted table indices may change. Simulation keys elapsed travel by region ID.
+fn integratedFall(anchor: vec3f, offset: u32, kind: u32) -> vec4f {
+    let reg_base = regionOffset();
+    var d = stormTravel[offset + kind];
+    var flow = vec3f(0.0);
+    var response = storm[reg_base + 12u][kind];
+    let travel_regions = arrayLength(&stormTravel) / 16u;
+    let count = min(u32(storm[2].x), select(0u, travel_regions - 1u, travel_regions > 0u));
+    for (var i = 0u; i < count; i++) {
+        let k = reg_base + 13u + i * 13u;
+        let j = 16u * (i + 1u) + offset;
+        let fixed = storm[k + 1u].xyz + (anchor - stormTravel[j + 3u].xyz);
+        let a = inward(k, fixed);
+        if (a > 0.0) {
+            let own = storm[k + 12u].w > 0.5;
+            if ((u32(storm[k].z) & 7684u) != 0u || own) {
+                d = mix(d, stormTravel[j + kind], a);
+            }
+            if (own) {
+                response = mix(response, storm[k + 12u][kind], a);
+            }
+            let travel = stormTravel[j + 4u].xy;
+            if (any(travel != vec2f(0.0))) {
+                flow += a * radialField(k, fixed, vec4f(0.0, travel, storm[k + 6u].w));
+            }
+        }
+    }
+    return d + vec4f(flow * response, 0.0);
+}
+
+fn fall(slot: u32, seed: u32, t: f32) {
+    let kind = slot % 3u;
+    let a = rand3(seed);
+    let noise = rand3(seed + 17u);
+    // Eighteen lanes cover three species, three birth times and two
+    // quality parities. Compact retains one complete set (even slots).
+    let pair = slot / 18u;
+    let pitch = select(42.0, 24.0, pair < 343u);
+    let span = vec3f(pitch, pitch * 0.77, pitch);
+    let cohort = (slot / 3u) % 3u;
+    let offset = 1u + 5u * cohort;
+    let clock = (u32(stormTravel[0].y) + 15u * cohort) % 45u;
+    let life = f32(clock) / 15.0;
+    let envelope = smoothstep(0.0, 1.0, life) * (1.0 - smoothstep(2.0, 3.0, life));
+    if (envelope <= 0.0) {
+        return;
+    }
+    let generation = hash32(u32(stormTravel[offset + 3u].w));
+    let index = pair % 343u;
+    let grid = vec3u(index % 7u, (index / 7u) % 7u, index / 49u);
+    let lane = slot % 18u + 18u * (pair / 343u);
+    let rotation = rand3(hash32(lane + u32(storm[1].w) * 37u) + generation);
+    let jitter = rand3(seed + generation + 932u);
+    let base = fract((vec3f(grid) + jitter) / 7.0 + rotation) * span;
+    let anchor = wrapToCamera(base, span);
+    let motion = integratedFall(anchor, offset, kind);
+    var position = base + motion.xyz - vec3f(0.0, motion.w * (0.88 + 0.24 * a.z), 0.0);
+    if (kind == 1u) {
+        let flutter = unit(3.42 * t + noise.x * 6.28);
+        position += vec3f(flutter.x, 0.47 * flutter.y, flutter.y) * (0.16 + 0.16 * noise.z);
+    }
+    let p = wrapToCamera(position, span);
+    let cell = fieldAt(p);
+    let amount = cell.precip[kind];
+    if (amount <= noise.y || amount <= 0.0) {
+        return;
+    }
+    if (surfaceAt(p).w > 0.5) {
+        atomicAdd(&stormStats[6u + kind], 1u);
+        return;
+    }
+    let dist = length(p - f.eye.xyz);
+    let fade = smoothstep(0.2, 1.9, dist) * (1.0 - smoothstep(pitch * 0.39, pitch * 0.54, dist));
+    let edge = abs((p - f.eye.xyz) / span);
+    let boundary = 1.0 - smoothstep(0.405, 0.499, max(edge.x, max(edge.y, edge.z)));
+    let gain = select(1.0, 1.28, compactProfile()) * fade * boundary * 1.45;
+    if (gain < 0.001) {
+        return;
+    }
+    let speed = cell.speed[kind] * (0.88 + 0.24 * a.z);
+    let flow = cell.wind * cell.response[kind] - vec3f(0.0, speed, 0.0);
+    let radius = 0.5 * cell.sizes[kind] * (0.66 + 0.6 * a.y);
+    let phase = fract(4.0 * noise.z + t * 0.96);
+    var lengthwise = radius;
+    var alpha = 0.86;
+    var tangent = vec3f(0.0);
+    if (kind == 0u) {
+        tangent = flow;
+        lengthwise = max(radius, 0.014 * length(flow));
+        alpha = 0.41;
+    } else if (kind == 1u) {
+        lengthwise *= 0.56 + 0.41 * abs(cos(6.283 * phase));
+    } else {
+        lengthwise = max(radius, 0.002 * length(flow));
+        tangent = flow;
+    }
+    let opacity = envelope * min(1.0, gain * alpha);
+    writeSprite(slot, p, kind, tangent, radius, lengthwise, opacity, phase, noise.z);
+    atomicAdd(&stormStats[kind], 1u);
+}
+
+fn impact(slot: u32, t: f32, impact_start: u32) {
+    let idx = slot - impact_start;
+    let i = idx / 256u;
+    if (i >= u32(storm[2].z)) {
+        return;
+    }
+    let k = surfaceOffset() + 4u * i;
+    let kind = (idx % 256u) % 3u;
+    let seed = hash32((idx % 256u) ^ hash32(u32(storm[k].w)) ^ u32(storm[1].w));
+    let cycle = t * select(2.95, 3.98, kind == 0u) + rand1(seed);
+    let phase = fract(cycle);
+    let rng = seed + hash32(u32(floor(cycle)));
+    let a = rand3(rng);
+    let q = storm[k + 2u];
+    let radii = storm[k + 1u].xyz;
+    var local = (a.xy - 0.5) * 2.0 * radii.xz;
+    if (idx % 256u >= 96u && any(radii.xz > vec2f(12.0))) {
+        let eye = localPoint(q, f.eye.xyz - storm[k].xyz).xz;
+        let halfSpan = min(vec2f(12.0), radii.xz);
+        let anchor = clamp(eye, halfSpan - radii.xz, radii.xz - halfSpan);
+        let extent = 2.0 * halfSpan;
+        local = anchor + extent * (fract(a.xy - anchor / extent) - 0.5);
+    }
+    var p = storm[k].xyz + rotateBy(q, vec3f(local.x, 0.0, local.y));
+    let cell = fieldAt(p);
+    if (cell.precip[kind] * cell.sizes.w <= a.z) {
+        return;
+    }
+    if (surfaceAt(p).w > 0.5) {
+        if (i < 8u) {
+            atomicAdd(&stormStats[20u + i], 1u);
+        }
+        return;
+    }
+    atomicAdd(&stormStats[3u + kind], 1u);
+    if (i < 8u) {
+        atomicAdd(&stormStats[12u + i], 1u);
+    }
+    let n = rotateBy(q, vec3f(0.0, 1.0, 0.0));
+    let clip = f.clip * vec4f(p, 1.0);
+    if (clip.w <= 0.0) {
+        return;
+    }
+    let uv = uv_for(clip);
+    if (any(uv < vec2f(0.0)) || any(uv >= vec2f(1.0))) {
+        return;
+    }
+    let inv_screen = 1.0 / max(f.screen.xy, vec2f(1.0));
+    let px = min(vec2u(uv * f.screen.xy), max(vec2u(1u), vec2u(f.screen.xy)) - vec2u(1u));
+    let depth = textureLoad(zbuffer, px, 0);
+    let range = textureLoad(background, px, 0).w;
+    if (depth <= 0.0 || range <= 0.0) {
+        return;
+    }
+    // Fit only visible terrain to an authored receiver, rejecting occluders
+    // outside its bounds and never projecting through an occupied shelter.
+    let hit = f.eye.xyz + normalize(camera_ray((vec2f(px) + 0.5) * inv_screen)) * range;
+    let coord = localPoint(q, hit - storm[k].xyz);
+    if (any(abs(coord) > radii) || surfaceAt(hit).w > 0.5) {
+        return;
+    }
+    if (radii.y > 0.5) {
+        p = hit;
+    }
+    atomicAdd(&stormStats[28u + kind], 1u);
+    let scatter = rand3(rng + 313u);
+    let splash = cell.speed.w;
+    let size = cell.sizes[kind];
+    let speed = cell.speed[kind];
+    let lateral = rotateBy(q, vec3f(scatter.x - 0.5, 0.0, scatter.y - 0.5)) * phase * size * splash;
+    let gain = sqrt(max(0.001, speed * 0.125));
+    let h = 4.0 * phase * (1.0 - phase) * splash * gain;
+    let alpha = (1.0 - phase) * (0.3 + 0.7 * splash);
+    if (kind == 0u && splash > 0.0 && scatter.z < 0.63) {
+        let r = size * (1.0 + phase * 4.75 * splash) * gain;
+        writeSprite(slot, p + n * 0.018, 3u, n, r, r, alpha * 0.76, phase, scatter.y);
+    } else {
+        let height = select(select(0.064, 0.029, kind == 1u), 0.21, kind == 2u);
+        let pos = p + n * (0.015 + h * height) + lateral * 4.0;
+        let r = size * select(0.43, 1.3, kind == 1u);
+        let tangent = select(vec3f(0.0), n, kind == 0u);
+        let halfHeight = r * select(1.0, 2.8, kind == 0u);
+        writeSprite(slot, pos, 4u + kind, tangent, r, halfHeight, alpha, phase, scatter.y);
+    }
+}
+
+fn advect(slot: u32, t: f32, tracer_start: u32) {
+    let idx = slot - tracer_start;
+    let i = idx / 256u;
+    let travel_regions = arrayLength(&stormTravel) / 16u;
+    if (i >= u32(storm[2].x) || i + 1u >= travel_regions) {
+        return;
+    }
+    let k = regionOffset() + 13u + 13u * i;
+    let flow_field = storm[k + 6u];
+    let speed = length(flow_field.yz);
+    if (speed < 0.02) {
+        return;
+    }
+    let axis = storm[k + 7u].xyz;
+    let side = normalize(cross(axis, select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(axis.y) > 0.9)));
+    let front = cross(axis, side);
+    let seed = hash32((idx % 256u) ^ u32(storm[k + 2u].w));
+    let a = rand3(seed);
+    let b = rand3(seed + 977u);
+    let radius = flow_field.w;
+    let span = dot(abs(localPoint(storm[k + 3u], axis)), storm[k + 2u].xyz);
+    let h = 16u * (i + 1u);
+    let life = fract(stormTravel[h].z + a.x);
+    let u = clamp(0.07 + 0.67 * a.y + 0.22 * stormTravel[h].w * (life - 0.5), 0.03, 0.92);
+    let r = radius * u;
+    let band = min(5u, u32(6.0 * a.y));
+    let phase = stormTravel[h + 5u + 5u * (band / 2u)][2u + (band & 1u)];
+    let theta = 6.2831853 * (a.z + phase);
+    let xz = unit(theta);
+    let pos = storm[k + 1u].xyz + (xz.x * side + xz.y * front) * r + axis * span * (life * 2.0 - 1.0);
+    let fade = inward(k, pos) * smoothstep(0.0, 0.13, life) * (1.0 - smoothstep(0.68, 1.0, life));
+    let alpha = fade * smoothstep(0.0, 15.0, speed);
+    if (alpha < 0.001 || surfaceAt(pos).w > 0.5) {
+        return;
+    }
+    let debris = b.z < 0.26;
+    let scale = radius * (0.032 + 0.095 * b.x);
+    let size = select(vec2f(scale, 0.68 * scale), vec2f(0.031, 0.079), debris);
+    let spin = fract(t * (0.21 + 0.22 * b.z) + a.z);
+    writeSprite(slot, pos, select(7u, 8u, debris), vec3f(0.0), size.x, size.y, alpha * select(0.46, 0.97, debris), spin, b.x);
+    atomicAdd(&stormStats[9], 1u);
+}
+
+fn knot(node: u32, seed: u32) -> vec3f {
+    let fraction = f32(node) / 64.0;
+    let broad = 0.113 * unit(6.28 * rand1(seed) + 4.8 * fraction) + 0.059 * unit(17.0 * fraction);
+    let jitter = (rand3(node + seed).xy - 0.5) * 0.052;
+    let v = (broad + jitter) * smoothstep(0.0, 0.16, fraction);
+    return vec3f(v.x, fraction, v.y);
+}
+
+fn discharge(slot: u32, bolt_start: u32) {
+    let idx = slot - bolt_start;
+    let i = idx / 128u;
+    if (i >= u32(storm[2].w)) {
+        return;
+    }
+    let k = eventOffset() + 5u * i;
+    let charge = storm[k + 1u];
+    if (charge.w <= 0.0001) {
+        return;
+    }
+    let m = idx % 128u;
+    let seed = u32(storm[k + 3u].x);
+    var near_p = knot(m, seed);
+    var far_p = knot(m + 1u, seed);
+    var gain = 1.0;
+    if (m >= 64u) {
+        let branch = (m - 64u) / 8u;
+        let n = m % 8u;
+        let joint = knot(61u - 6u * branch, seed);
+        // Same identifier returned by branch({id, index}) on CPU.
+        let branchId = max(1u, hash32(u32(storm[k + 4u].x) ^ branch) & 16777215u);
+        let direction = unit(2.4 * f32(branch) + rand1(branchId) * 6.283);
+        let stride = vec3f(direction.x, -0.93, direction.y) * 0.023;
+        let a = rand3(branchId + n) - 0.5;
+        let b = rand3(branchId + n + 1u) - 0.5;
+        near_p = joint + stride * f32(n) + select(a * 0.021, vec3f(0.0), n == 0u);
+        far_p = joint + stride * f32(n + 1u) + b * 0.021;
+        gain = 0.76 - 0.064 * f32(n);
+    }
+    let center = storm[k].xyz + charge.z * (near_p + far_p) * 0.5;
+    let axis = (far_p - near_p) * charge.z;
+    let thickness = max(0.023, charge.z * 0.0042) * gain;
+    writeSprite(slot, center, 9u, axis, thickness, 1.1 * 0.5 * length(axis) + 0.22 * thickness, charge.w * gain, 0.0, gain);
+    if (m == 0u) {
+        atomicAdd(&stormStats[10], 1u);
+    }
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
+    let slot = gid.x;
+    let precip_end = select(12288u, u32(storm[7].x), storm[7].x > 0.0);
+    let impact_end = select(14336u, u32(storm[7].y), storm[7].y > 0.0);
+    let tracer_end = select(16384u, u32(storm[7].z), storm[7].z > 0.0);
+    let sprite_limit = min(
+        select(17408u, u32(storm[7].w), storm[7].w > 0.0),
+        arrayLength(&stormSprites) / 3u,
+    );
+    if (slot >= sprite_limit) {
+        return;
+    }
+    stormSprites[3u * slot] = vec4f(0.0);
+    stormSprites[3u * slot + 1u] = vec4f(0.0);
+    stormSprites[3u * slot + 2u] = vec4f(0.0);
+    let t = storm[3].z;
+    if (slot < tracer_end && compactProfile() && (slot & 1u) != 0u) {
+        return;
+    }
+    if (slot < precip_end) {
+        if (effect(2u)) {
+            fall(slot, hash32(slot + u32(storm[1].w) * 17u), t);
+        }
+    } else if (slot < impact_end) {
+        if (effect(32u)) {
+            impact(slot, t, precip_end);
+        }
+    } else if (slot < tracer_end) {
+        if (effect(16u)) {
+            advect(slot, t, impact_end);
+        }
+    } else if (effect(8u)) {
+        discharge(slot, tracer_end);
+    }
+}
+"#
+
+pub const RAW_WGSL_STORM_NOISE: str = r#"// Periodic 3D value noise and cellular distance. Generated once at load.
+// Each z slice has duplicate edge texels so linear XY filtering wraps cleanly.
+@group(0) @binding(0) var stormNoise3D: texture_storage_2d<rgba8unorm, write>;
+
+fn lattice(c: vec3i, n: i32) -> u32 {
+    let q = vec3u(c & vec3i(n - 1));
+    return q.x + 17u * q.y + 587u * q.z;
+}
+
+fn value3(p: vec3f, n: i32) -> f32 {
+    let x = p * f32(n);
+    let c = vec3i(floor(x));
+    let t = fract(x);
+    let a = t * t * (3.0 - 2.0 * t);
+    let z0 = mix(
+        mix(rand1(lattice(c, n)), rand1(lattice(c + vec3i(1, 0, 0), n)), a.x),
+        mix(rand1(lattice(c + vec3i(0, 1, 0), n)), rand1(lattice(c + vec3i(1, 1, 0), n)), a.x),
+        a.y,
+    );
+    let z1 = mix(
+        mix(rand1(lattice(c + vec3i(0, 0, 1), n)), rand1(lattice(c + vec3i(1, 0, 1), n)), a.x),
+        mix(rand1(lattice(c + vec3i(0, 1, 1), n)), rand1(lattice(c + vec3i(1, 1, 1), n)), a.x),
+        a.y,
+    );
+    return mix(z0, z1, a.z);
+}
+
+fn cellular(p: vec3f) -> f32 {
+    let x = 8.0 * p;
+    let c = vec3i(floor(x));
+    var d = 3.0;
+    for (var i = 0u; i < 27u; i++) {
+        let ii = i32(i);
+        let delta = vec3i(ii % 3 - 1, (ii / 3) % 3 - 1, ii / 9 - 1);
+        let offset = 0.11 + 0.78 * rand3(71u + lattice(c + delta, 8));
+        let v = vec3f(delta) + offset - fract(x);
+        d = min(d, dot(v, v));
+    }
+    return clamp(1.0 - sqrt(d), 0.0, 1.0);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
+    let cell = vec3f(vec2f(gid.xy % 64u) / 63.0, f32(gid.x / 64u + 8u * (gid.y / 64u)) / 64.0);
+    let a = value3(cell, 4);
+    let b = value3(cell, 8);
+    let c = value3(cell, 16);
+    let d = value3(cell, 32);
+    textureStore(
+        stormNoise3D,
+        gid.xy,
+        vec4f(0.49 * a + 0.27 * b + 0.16 * c + 0.08 * d, cellular(cell), b, 0.68 * c + 0.32 * d),
+    );
+}
+"#
+
+pub const RAW_WGSL_STORM_RESOLVE: str = r#"// Depth-aware cloud volume resolve, cloud ground shadows, wet/snow receiver
+// coatings and lightning flash wash using core @group(0) lighting & shadows.
+@group(1) @binding(0) var<storage, read> storm: array<vec4f>;
+@group(1) @binding(1) var stormMetrics: texture_2d<f32>;
+@group(1) @binding(2) var stormRadiance: texture_2d<f32>;
+@group(1) @binding(3) var background: texture_2d<f32>;
+@group(1) @binding(4) var zbuffer: texture_depth_2d;
+@group(1) @binding(5) var stormMask: texture_2d<f32>;
+@group(1) @binding(6) var stormNoise3D: texture_2d<f32>;
+@group(1) @binding(7) var linearClamp: sampler;
+@group(1) @binding(8) var stormDome: texture_2d<f32>;
+@group(1) @binding(9) var tile: sampler;
+
+struct StormQuad {
+    @builtin(position) clip: vec4f,
+}
+
+@vertex fn vs_main(@builtin(vertex_index) v: u32) -> StormQuad {
+    let verts = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    return StormQuad(vec4f(verts[v], 0.0, 1.0));
+}
+
+struct Integration {
+    light: vec4f,
+    shade: f32,
+    weight: f32,
+}
+
+fn tap(pixel: vec2i, depth: f32, w: f32) -> Integration {
+    let xy = clamp(pixel, vec2i(0), vec2i(viewport()) - vec2i(1));
+    let m = textureLoad(stormMetrics, xy, 0);
+    let light = textureLoad(stormRadiance, xy, 0);
+    let delta = (m.a - depth) / max(0.18, depth * 0.056);
+    let weight = w / (1.0 + min(delta * delta, 1e8));
+    return Integration(weight * light, weight * m.z, weight);
+}
+
+// Depth-aware upsampling keeps distant cloud radiance off railings and roofs.
+fn integralAt(uv: vec2f, depth: f32) -> Integration {
+    let tex = uv * vec2f(viewport()) - 0.5;
+    let uv2 = clamp(tex + 0.5, vec2f(0.5), vec2f(viewport()) - 0.5) / vec2f(384.0, 216.0);
+    let metrics = textureSampleLevel(stormMetrics, linearClamp, uv2, 0.0);
+    if (abs(metrics.w - depth) < max(0.15, depth * 0.038)) {
+        return Integration(textureSampleLevel(stormRadiance, linearClamp, uv2, 0.0), metrics.z, 1.0);
+    }
+    let xy = vec2i(floor(tex));
+    let a = fract(tex);
+    let b = 1.0 - a;
+    let p = tap(xy, depth, b.x * b.y);
+    let q = tap(xy + vec2i(1, 0), depth, a.x * b.y);
+    let r = tap(xy + vec2i(0, 1), depth, b.x * a.y);
+    let s = tap(xy + vec2i(1, 1), depth, a.x * a.y);
+    let total = p.weight + q.weight + r.weight + s.weight;
+    if (total < 0.0001) {
+        return Integration(vec4f(0.0, 0.0, 0.0, 1.0), 0.0, 0.0);
+    }
+    return Integration((p.light + q.light + r.light + s.light) / total, (p.shade + q.shade + r.shade + s.shade) / total, total);
+}
+
+fn positionAt(xy: vec2i) -> vec3f {
+    let p = clamp(xy, vec2i(0), max(vec2i(1), vec2i(f.screen.xy)) - vec2i(1));
+    let inv_screen = 1.0 / max(f.screen.xy, vec2f(1.0));
+    let uv = (vec2f(p) + 0.5) * inv_screen;
+    return point(uv, textureLoad(zbuffer, p, 0));
+}
+
+fn edgeNormal(xy: vec2i, p: vec3f) -> vec3f {
+    let x0 = p - positionAt(xy - vec2i(1, 0));
+    let x1 = positionAt(xy + vec2i(1, 0)) - p;
+    let y0 = p - positionAt(xy - vec2i(0, 1));
+    let y1 = positionAt(xy + vec2i(0, 1)) - p;
+    let dx = select(x1, x0, dot(x0, x0) < dot(x1, x1));
+    let dy = select(y1, y0, dot(y0, y0) < dot(y1, y1));
+    let raw = cross(dx, dy);
+    let n = raw * inverseSqrt(max(0.000000000001, dot(raw, raw)));
+    return select(-n, n, dot(n, f.eye.xyz - p) > 0.0);
+}
+
+// Keep retained coatings in the controlling receiver's space. The receiver
+// can translate or rotate. Occlusion, normal and light positions remain world-space.
+struct FilmLayer {
+    local: vec3f,
+    mask: vec3f,
+}
+
+fn filmAt(world_p: vec3f) -> FilmLayer {
+    var v = FilmLayer(vec3f(0.0), vec3f(0.0));
+    let count = u32(storm[2].z);
+    let base = surfaceOffset();
+    for (var i = 0u; i < count; i++) {
+        let k = base + 4u * i;
+        let q = localPoint(storm[k + 2u], world_p - storm[k].xyz);
+        if (all(abs(q) <= storm[k + 1u].xyz)) {
+            v = FilmLayer(q, storm[k + 3u].xyz);
+        }
+    }
+    return v;
+}
+
+fn materialResponse(rgb: vec3f, xy: vec2i, p: vec3f, ray: vec3f, film: FilmLayer, shade: f32) -> vec3f {
+    let mask = film.mask;
+    let uvw = film.local;
+    let n = edgeNormal(xy, p);
+    let upward = smoothstep(0.26, 0.87, n.y);
+    let inv_screen_y = 1.0 / max(f.screen.y, 1.0);
+    let span = vec3f(0.832 * uvw.x - 0.555 * uvw.z, uvw.y, 0.555 * uvw.x + 0.832 * uvw.z);
+    let broad = turbulence(span * 0.053 + vec3f(0.173, 0.417, 0.235));
+    let fine = turbulence(uvw * 0.182 + broad.xzw * 0.124);
+    let grit = turbulence(span * 0.62 + fine.zwx * 0.082);
+    let pixel = length(p - f.eye.xyz) * inv_screen_y / max(0.21, abs(dot(ray, n)));
+    let nearDetail = 1.0 - smoothstep(0.014, 0.052, pixel);
+    let relief = 0.50 * broad.x + 0.35 * fine.x + 0.15 * mix(0.5, grit.z, nearDetail);
+    let depression = clamp(0.5 + 1.86 * (relief - 0.5), 0.10, 0.90);
+    let pond = smoothstep(depression - 0.097, depression + 0.097, mask.y) * upward;
+    let wet = clamp(mask.x + pond * 0.92, 0.0, 1.0);
+    let normal = normalize(n + vec3f(0.00001, 0.012, 0.00001));
+    let ripple = turbulence(uvw * 0.32 + vec3f(0.017, 0.0, -0.029) * storm[3].z);
+    let waterNormal = normalize(mix(normal, vec3f(0.0, 1.0, 0.0), pond * 0.9) + vec3f(ripple.x - 0.5, 0.0, ripple.z - 0.5) * 0.045);
+    let incoming = reflect(ray, waterNormal);
+    let skyDir = vec2f(atan2(incoming.z, incoming.x) * 0.159154943, clamp(incoming.y, 0.008, 0.992));
+    let sky = textureSampleLevel(stormDome, tile, skyDir, 0.0).rgb;
+    let fresnel = 0.023 + 0.963 * pow(clamp(1.0 + dot(ray, waterNormal), 0.0, 1.0), 5.0);
+    let lobe = pow(max(0.0, dot(incoming, f.sun.xyz)), mix(34.0, 210.0, pond));
+    let light = primaryLight() * (1.0 - shade) * umbra(p, normal, true, vec2f(xy)) * cloud_shadow(p);
+    var irradiance = vec3f(0.0);
+    var reflection = vec3f(0.0);
+    if (f.counts.z > 0u) {
+        let list = lamp_list(p);
+        for (var j = 0u; j < list.count; j++) {
+            let lamp = local_light(lamp_at(list, j), p, normal, normal);
+            if (lamp.cosine > 0.0) {
+                let incident = lamp.radiance * lamp.cosine;
+                irradiance += incident;
+                let align = max(0.0, dot(incoming, lamp.wi));
+                let highlight = pow(align, mix(20.0, 94.0, pond));
+                reflection += incident * highlight;
+            }
+        }
+    }
+    let glossy = sky * (1.0 - 0.46 * shade) + (light * lobe + reflection) * (0.34 + 2.1 * pond);
+    let base = rgb * (1.0 - wet * (0.43 - 0.14 * fine.x));
+    let liquid = mix(base, glossy, clamp(wet * (fresnel + 0.069 * pond) * (0.37 + 0.63 * pond), 0.0, 1.0));
+    let distribution = 0.46 * broad.z + 0.36 * fine.x + 0.18 * mix(0.5, grit.x, nearDetail);
+    let snowline = clamp(0.5 + 1.85 * (distribution - 0.5), 0.11, 0.89);
+    let width = 0.046 + 0.058 * (1.0 - nearDetail);
+    let ice = upward * smoothstep(snowline - width, snowline + width, mask.z);
+    let bounce = ambientLight() + light * (0.29 * max(0.0, dot(normal, f.sun.xyz))) + irradiance * 0.318309886;
+    let surface = (vec3f(0.78, 0.87, 0.99) * bounce + 0.14 * rgb) * (0.815 + 0.26 * mix(0.5, grit.w, nearDetail) + 0.12 * fine.z);
+    return mix(liquid, surface, ice);
+}
+
+@fragment fn fs_main(q: StormQuad) -> @location(0) vec4f {
+    let xy = vec2i(q.clip.xy);
+    let scene = textureLoad(background, xy, 0);
+    if (!effect(1u | 4u | 8u)) {
+        return scene;
+    }
+    let inv_screen = 1.0 / max(f.screen.xy, vec2f(1.0));
+    let uv = q.clip.xy * inv_screen;
+    let ray = normalize(camera_ray(uv));
+    let solid = textureLoad(zbuffer, xy, 0) > 0.0 && scene.w > 0.0;
+    let meters = min(60000.0, select(60000.0, scene.w, solid));
+    let bank = integralAt(uv, meters);
+    let shade = bank.shade;
+    var rgb = scene.rgb;
+    if (solid) {
+        let strength = length(primaryLight()) / (length(primaryLight()) + length(ambientLight()) + 0.00001);
+        rgb *= 1.0 - vec3f(0.67, 0.61, 0.53) * shade * strength;
+        if (effect(4u)) {
+            let coords = clamp(uv * vec2f(viewport()), vec2f(0.5), vec2f(viewport()) - 0.5) / vec2f(384.0, 216.0);
+            let guess = textureSampleLevel(stormMask, linearClamp, coords, 0.0);
+            if (any(guess.xyz > vec3f(0.0))) {
+                let surface = positionAt(xy);
+                let film = filmAt(surface);
+                if (any(film.mask > vec3f(0.0))) {
+                    rgb = materialResponse(rgb, xy, surface, ray, film, shade);
+                }
+            }
+        }
+    }
+    let flash = flashes();
+    rgb += flash * vec3f(0.39, 0.51, 0.84) * (0.21 + rgb);
+    return vec4f(rgb * bank.light.w + bank.light.rgb, scene.w);
+}
+"#
+
+pub const RAW_WGSL_STORM_SHAPE: str = r#"// Broad footprint mirrors field.rs. Fine cellular erosion and non-rigid
+// deformation live in feature coordinates. Neither depends on the camera.
+@group(1) @binding(0) var<storage, read> storm: array<vec4f>;
+@group(1) @binding(1) var<storage, read> stormCache: array<vec4f>;
+@group(1) @binding(2) var stormNoise3D: texture_2d<f32>;
+@group(1) @binding(3) var linearClamp: sampler;
+@group(1) @binding(4) var stormShape3D: texture_storage_2d<rgba8unorm, write>;
+
+fn wave(x: f32) -> f32 {
+    return 2.0 * smoothstep(0.0, 1.0, abs(2.0 * fract(x) - 1.0)) - 1.0;
+}
+
+// Connected updrafts. A rising core overlaps smaller thermal cells,
+// then spreads laterally beneath the authored cap. Evaluate once per
+// refreshed voxel. Jitter and deformation remain locked to this cloud.
+fn mergeCells(a: f32, b: f32) -> f32 {
+    let r = max(0.32 - abs(a - b), 0.0);
+    return max(a, b) + r * r * 0.78125;
+}
+
+// Parameters are uniform within each 8 x 8 tile. Stage eight ellipsoids
+// cooperatively to avoid repeating seed hashing and trigonometry per voxel.
+var<workgroup> lobe: array<vec4f, 8>;
+var<workgroup> stretch: array<f32, 8>;
+
+fn turret(l: u32, seed: u32, cap: f32) {
+    let a = rand3(seed + 919u + 37u * l);
+    let z = 0.236 + 0.069 * f32(l) + 0.09 * (a.z - 0.5);
+    let fan = 1.0 + 0.84 * cap * smoothstep(0.5, 0.79, z);
+    let centre = unit(f32(l) * 2.399963 + 5.0 * rand1(seed) + 0.39 * (a.x - 0.5)) * (0.344 + 0.21 * a.y) * fan;
+    lobe[l] = vec4f(centre, z, 1.0 / ((0.306 + 0.156 * a.x) * fan));
+    stretch[l] = 1.0 / (0.173 + 0.061 * a.y);
+}
+
+fn towers(xz: vec2f, h: f32, cap: f32, warp: vec3f) -> f32 {
+    let spread = smoothstep(0.49, 0.79, h) * cap;
+    let x = xz + warp.xz * 0.83;
+    let height = h + 0.37 * warp.y;
+    let waist = 0.45 + 0.07 * wave(height + 0.46) + spread * 0.49;
+    let stem = vec3f(x / waist, (height - 0.48) / 0.42);
+    var plume = 1.0 - dot(stem, stem);
+    // A vertically staggered ring of eight turrets joined to the core.
+    for (var l = 0u; l < 8u; l++) {
+        let cell = lobe[l];
+        let p = vec3f((x - cell.xy) * cell.w, (height - cell.z) * stretch[l]);
+        plume = mergeCells(plume, 1.0 - dot(p, p));
+    }
+    return plume;
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let k = cloudOffset() + 6u * gid.z;
+    let refresh = cloudEnabled(gid.z) && !sameShape(gid.z);
+    if (lane < 8u && refresh && storm[k].y == 4.0 && riseFactor(k) > 0.0) {
+        turret(lane, u32(storm[k].z), storm[k + 3u].x);
+    }
+    workgroupBarrier();
+    if (!refresh) {
+        return;
+    }
+    let uvw = voxel(gid);
+    let shape = u32(storm[k].y);
+    let seed = storm[k].z;
+    let s = seed / 16777216.0;
+    let cover = storm[k + 1u].w;
+    let settings = storm[k + 3u];
+    let edge = max(0.006, settings.z);
+    let erosion = settings.y;
+    let h = uvw.y;
+    let xz = (2.0 * uvw.xz - 1.0) * broadening(k);
+    let u = xz.x;
+    let v = xz.y;
+    let drift = settings.w * wave(s + 0.033 * storm[3].z);
+    let wave_f = wave(s + u * 1.5 + 0.23 * v + drift * 0.24);
+    let wave_g = wave(2.0 * s - u * 0.42 + 1.7 * v);
+    var coverage = cover;
+    if (storm[k + 5u].x > 0.5 && cover > 0.0) {
+        coverage = smoothstep(-0.5 * edge, 0.5 * edge, cover - 0.5 + 0.32 * wave_f + 0.24 * wave_g);
+    }
+    let p = 2.0 * h - 1.0;
+    var footprint = 1.0 - dot(xz, xz);
+    var profile = 0.5;
+    if (shape == 1u) {
+        footprint = 1.0 - max(abs(u), abs(v));
+        profile = 0.0;
+    } else if (shape == 3u) {
+        footprint += 0.15 * wave(1.35 * u + 1.8 * v + s);
+        profile = 1.0;
+    } else if (shape == 4u) {
+        footprint = 1.0 - dot(xz, xz) * 1.55;
+        profile = 0.55;
+    }
+    let age = storm[3].z * settings.w;
+    let rise = riseFactor(k);
+    var domain = uvw * vec3f(1.18, 0.65, 1.18);
+    if (rise > 0.0) {
+        let rate = mix(vec3f(1.18, 0.65, 1.18), parcelRatio(k) * 1.35, rise);
+        domain = rollTower((uvw - 0.5) * rate, rise) + vec3f(0.59, 0.325, 0.59);
+    }
+    let q = domain + rand3(u32(seed));
+    let swell = turbulence(q * 0.54 + vec3f(0.005, -0.009, 0.011) * age);
+    let warp = 0.154 * (swell.zyw - 0.5);
+    let billow = turbulence(q + warp + vec3f(0.011, -0.02, 0.014) * age);
+    let curl = turbulence(q * 2.35 - warp * 1.51 + vec3f(-0.016, -0.038, 0.011) * age);
+    let cell_field = 0.45 * billow.y + 0.32 * swell.y + 0.23 * curl.y;
+    let rough = 1.5 * (swell.x - 0.5) + 0.66 * (billow.x - 0.5) + 1.21 * (cell_field - 0.5);
+    let anvil = settings.x * smoothstep(0.58, 0.90, h) * 1.45;
+    var r = footprint + anvil + 0.09 * (wave_f + wave_g) * erosion - p * p * profile;
+    if (shape == 4u && rise > 0.0) {
+        let core = towers(xz, h, settings.x, warp);
+        r = mix(r, core, rise);
+    }
+    let billows = 0.75 * (swell.x - 0.5) + 1.12 * (billow.y - 0.5) + 0.84 * (curl.y - 0.5) + 0.56 * (billow.x - 0.5);
+    let distortion = erosion * mix(rough + 0.24 * (curl.w - 0.5), billows * 1.08, rise);
+    let horizontal = smoothstep(0.0, edge, r + distortion);
+    // Uneven condensation base and undercut billows. Vertical offsets
+    // are inward, preserving the authored lower altitude as a hard bound.
+    let base = erosion * mix(
+        0.48 + 0.24 * (wave_g + wave_f) + 0.51 * (swell.y - 0.5),
+        0.20 + 0.086 * (wave_g + wave_f) + 0.17 * (swell.y - 0.5),
+        rise,
+    );
+    let bottom = smoothstep(0.0, edge, h - max(0.0, base - (0.94 - 0.68 * rise) * distortion));
+    let top = smoothstep(0.0, edge, 1.0 - h - max(0.0, (0.29 - 0.135 * rise) * erosion - distortion * (0.89 - 0.43 * rise)));
+    let envelope = min(min(h, 1.0 - h), 0.5 - max(abs(uvw.x - 0.5), abs(uvw.z - 0.5)));
+    let occupancy = horizontal * bottom * top * smoothstep(0.0, 0.056, envelope);
+    let detail = 0.5 + 0.26 * wave_f + 0.14 * wave_g + 0.10 * wave(4.0 * h - 2.15 * v + u + s + drift);
+    let erosionGain = clamp(1.0 - erosion * detail, 0.0, 1.0);
+    let bands = 2.8 * rough + 2.1 * (curl.y - 0.5);
+    let filaments = clamp(1.0 + erosion * mix(bands, 4.6 * billows + 1.9 * (curl.x - 0.5), rise), 0.03, 1.74);
+    var density = occupancy * coverage * erosionGain * filaments;
+    if (rise > 0.0) {
+        // Moist thermal cells condense around their cores. Drier channels
+        // let shafts of directional light through without adding view samples.
+        let vapour = 0.44 * swell.z + 0.31 * billow.x + 0.25 * curl.x;
+        let wet = smoothstep(0.324, 0.59, vapour);
+        density *= clamp(1.0 + rise * erosion * 2.75 * (wet - 0.414), 0.056, 1.71);
+    }
+    textureStore(stormShape3D, texel(gid), vec4f(density, cell_field, occupancy, curl.w));
+}
+"#
+
+pub const RAW_WGSL_STORM_SKY: str = r#"// Atmospheric sky evaluation is shared across all wet receiver pixels.
+// Samples core @group(0) sky dome directly via global.wgsl `panorama` / `horizon`.
+@group(1) @binding(0) var<storage, read> storm: array<vec4f>;
+@group(1) @binding(1) var stormDome: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
+    if (!effect(4u) || storm[2].z == 0.0) {
+        return;
+    }
+    let uv = (vec2f(gid.xy) + 0.5) / vec2f(128.0, 64.0);
+    let theta = uv.x * 6.2831853;
+    let y = uv.y;
+    let r = sqrt(max(0.0, 1.0 - y * y));
+    let direction = vec3f(r * cos(theta), y, r * sin(theta));
+    var color: vec3f;
+    if (oe_has(oe_sky_image) && f.sky.x > 0.5) {
+        color = panorama(direction, 1.0);
+    } else {
+        color = horizon(direction);
+    }
+    textureStore(stormDome, gid.xy, vec4f(color, 1.0));
+}
+"#
+
+pub const RAW_WGSL_STORM_SURVEY: str = r#"// Bounds for the view integral are clipped to real, already rendered depth.
+@group(1) @binding(0) var<storage, read> storm: array<vec4f>;
+@group(1) @binding(1) var stormLight3D: texture_2d<f32>;
+@group(1) @binding(2) var linearClamp: sampler;
+@group(1) @binding(3) var background: texture_2d<f32>;
+@group(1) @binding(4) var zbuffer: texture_depth_2d;
+@group(1) @binding(5) var stormPlan: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(6) var stormMask: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(7) var stormLayers: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
+    let size = viewport();
+    if (any(gid.xy >= size)) {
+        return;
+    }
+    let uv = (vec2f(gid.xy) + 0.5) / vec2f(size);
+    let px = min(vec2u(uv * f.screen.xy), max(vec2u(1u), vec2u(f.screen.xy)) - vec2u(1u));
+    let depth = textureLoad(zbuffer, px, 0);
+    let dist = textureLoad(background, px, 0).w;
+    let solid = depth > 0.0 && dist > 0.0;
+    let far = min(60000.0, select(60000.0, dist, solid));
+    let direction = normalize(camera_ray(uv));
+    var entry = far;
+    var exit = 0.0;
+    var low = vec2f(far, 0.0);
+    var high = vec2f(far, 0.0);
+    let clouds = cloudCount();
+    let c_base = cloudOffset();
+    for (var i = 0u; i < clouds; i++) {
+        if (cloudEnabled(i)) {
+            let k = c_base + i * 6u;
+            let pair = interval(f.eye.xyz, direction, k);
+            let limit = min(far, pair.y);
+            if (pair.x < limit) {
+                entry = min(entry, pair.x);
+                exit = max(exit, limit);
+                if (storm[k].w == 1.0) {
+                    low = vec2f(min(low.x, pair.x), max(low.y, limit));
+                } else {
+                    high = vec2f(min(high.x, pair.x), max(high.y, limit));
+                }
+            }
+        }
+    }
+    var mask = vec4f(0.0);
+    var shade = 0.0;
+    if (solid) {
+        let world_p = f.eye.xyz + direction * far;
+        mask = surfaceAt(world_p);
+        shade = castShadow(world_p);
+    }
+    // Skip the empty gap between disjoint layers. Otherwise integrate
+    // their union exactly once so overlapping densities remain additive.
+    var spans = vec4f(entry, exit, 0.0, 0.0);
+    if (low.y > low.x && high.y > high.x) {
+        if (low.y < high.x) {
+            spans = vec4f(low, high);
+        }
+        if (high.y < low.x) {
+            spans = vec4f(high, low);
+        }
+    }
+    textureStore(stormLayers, gid.xy, spans);
+    textureStore(stormMask, gid.xy, mask);
+    textureStore(stormPlan, gid.xy, vec4f(entry, exit, far, shade));
+}
+"#
+
+pub const RAW_WGSL_SURFACES: str = r#"fn rotateBy(q: vec4f, p: vec3f) -> vec3f {
+    return p + 2.0 * cross(q.xyz, cross(q.xyz, p) + q.w * p);
+}
+
+fn localPoint(q: vec4f, p: vec3f) -> vec3f {
+    return rotateBy(vec4f(-q.xyz, q.w), p);
+}
+
+// Explicit shelter volumes occlude precipitation independently of the
+// script's retained wetness, standing-water and frozen surface channels.
+fn surfaceAt(world_p: vec3f) -> vec4f {
+    var response = vec4f(0.0);
+    let count = u32(storm[2].z);
+    let base = surfaceOffset();
+    for (var i = 0u; i < count; i++) {
+        let k = base + 4u * i;
+        let q = localPoint(storm[k + 2u], world_p - storm[k].xyz);
+        if (all(abs(q) <= storm[k + 1u].xyz)) {
+            let v = storm[k + 3u].xyz;
+            response = vec4f(v, max(response.w, storm[k + 1u].w));
+        }
+    }
+    return response;
+}
+"#
+
+pub const RAW_WGSL_VOLUMES: str = r#"// Slab intersection in metres with a guard for axis-parallel sightlines.
+fn interval(origin: vec3f, direction: vec3f, k: u32) -> vec2f {
+    let lo = cloudMin(k) - origin;
+    let safe = select(vec3f(0.0000001), direction, abs(direction) > vec3f(0.0000001));
+    let a = lo / safe;
+    let b = (lo + cloudSize(k)) / safe;
+    let mn = min(a, b);
+    let mx = max(a, b);
+    return vec2f(max(0.0, max(mn.x, max(mn.y, mn.z))), min(mx.x, min(mx.y, mx.z)));
+}
+
+fn castShadow(world_p: vec3f) -> f32 {
+    var remaining = 1.0;
+    let clouds = cloudCount();
+    let base = cloudOffset();
+    for (var i = 0u; i < clouds; i++) {
+        if (cloudEnabled(i)) {
+            let k = base + i * 6u;
+            let span = interval(world_p, f.sun.xyz, k);
+            if (span.y > span.x && storm[k + 4u].w > 0.0) {
+                let step_m = (span.y - span.x) * 0.25;
+                let start = (world_p + f.sun.xyz * (span.x + 0.5 * step_m) - cloudMin(k)) / cloudSize(k);
+                let dir = f.sun.xyz * step_m / cloudSize(k);
+                let integral = volume(stormLight3D, i, start).x
+                    + volume(stormLight3D, i, start + dir).x
+                    + volume(stormLight3D, i, start + 2.0 * dir).x
+                    + volume(stormLight3D, i, start + 3.0 * dir).x;
+                let T = exp(-integral * storm[k + 2u].w * step_m);
+                remaining *= mix(1.0, T, storm[k + 4u].w);
+            }
+        }
+    }
+    return 1.0 - remaining;
+}
+"#
+
+/// All 19 verbatim raw WGSL files for byte-for-byte disk verification.
+pub const ALL_RAW_SHADER_FILES: [(str, str); 19] = [
+    ("plugins/atmosphere/shaders/atlas.wgsl", RAW_WGSL_ATLAS),
+    ("plugins/atmosphere/shaders/cache.wgsl", RAW_WGSL_CACHE),
+    ("plugins/atmosphere/shaders/clouds.wgsl", RAW_WGSL_CLOUDS),
+    ("plugins/atmosphere/shaders/common.wgsl", RAW_WGSL_COMMON),
+    ("plugins/atmosphere/shaders/field.wgsl", RAW_WGSL_FIELD),
+    ("plugins/atmosphere/shaders/hash.wgsl", RAW_WGSL_HASH),
+    ("plugins/atmosphere/shaders/noise3d.wgsl", RAW_WGSL_NOISE3D),
+    ("plugins/atmosphere/shaders/stormCensus.wgsl", RAW_WGSL_STORM_CENSUS),
+    ("plugins/atmosphere/shaders/stormDraw.wgsl", RAW_WGSL_STORM_DRAW),
+    ("plugins/atmosphere/shaders/stormIntegrate.wgsl", RAW_WGSL_STORM_INTEGRATE),
+    ("plugins/atmosphere/shaders/stormLight.wgsl", RAW_WGSL_STORM_LIGHT),
+    ("plugins/atmosphere/shaders/stormMotion.wgsl", RAW_WGSL_STORM_MOTION),
+    ("plugins/atmosphere/shaders/stormNoise.wgsl", RAW_WGSL_STORM_NOISE),
+    ("plugins/atmosphere/shaders/stormResolve.wgsl", RAW_WGSL_STORM_RESOLVE),
+    ("plugins/atmosphere/shaders/stormShape.wgsl", RAW_WGSL_STORM_SHAPE),
+    ("plugins/atmosphere/shaders/stormSky.wgsl", RAW_WGSL_STORM_SKY),
+    ("plugins/atmosphere/shaders/stormSurvey.wgsl", RAW_WGSL_STORM_SURVEY),
+    ("plugins/atmosphere/shaders/surfaces.wgsl", RAW_WGSL_SURFACES),
+    ("plugins/atmosphere/shaders/volumes.wgsl", RAW_WGSL_VOLUMES),
+]
+
+priv fn wgsl_join(parts: [str]) -> str {
+    let total: u64 = 0u64
+    for i in 0u64..parts.len() { total += parts[i].len + 1u64 }
+    let out = std.bytes.Bytes.with_capacity(total)
+    for i in 0u64..parts.len() {
+        if i > 0u64 { out.push_byte(10u8) }
+        out.push_str(parts[i])
+    }
+    out.into_str_lossy()
+}
+
+priv fn wgsl_link(parts: [str], lighting: bool) -> str {
+    let body = wgsl_join(parts)
+    pe_render.linked_text(body, pe_render.TextOptions {
+        lighting
+        half_floats: false
+        any_uniformity: false
+    }) catch { _ => body }
+}
+
+// ============================================================================
+// Linked Storm Pass Shaders (1:1 with `origin/main:plugins/atmosphere/src/render.rs::shaders`)
+// ============================================================================
+
+pub fn wgsl_storm_noise() -> str {
+    wgsl_join([RAW_WGSL_HASH, RAW_WGSL_STORM_NOISE])
+}
+
+pub fn wgsl_storm_shape() -> str {
+    wgsl_link([RAW_WGSL_COMMON, RAW_WGSL_HASH, RAW_WGSL_ATLAS, RAW_WGSL_NOISE3D, RAW_WGSL_CACHE, RAW_WGSL_STORM_SHAPE], false)
+}
+
+pub fn wgsl_storm_light() -> str {
+    wgsl_link([RAW_WGSL_COMMON, RAW_WGSL_ATLAS, RAW_WGSL_CACHE, RAW_WGSL_STORM_LIGHT], false)
+}
+
+pub fn wgsl_storm_sky() -> str {
+    wgsl_link([RAW_WGSL_COMMON, RAW_WGSL_STORM_SKY], false)
+}
+
+pub fn wgsl_storm_census() -> str {
+    wgsl_link([
+        RAW_WGSL_COMMON, RAW_WGSL_HASH, RAW_WGSL_ATLAS, RAW_WGSL_VOLUMES,
+        RAW_WGSL_SURFACES, RAW_WGSL_FIELD, RAW_WGSL_CACHE, RAW_WGSL_STORM_CENSUS,
+    ], false)
+}
+
+pub fn wgsl_storm_survey() -> str {
+    wgsl_link([RAW_WGSL_COMMON, RAW_WGSL_ATLAS, RAW_WGSL_VOLUMES, RAW_WGSL_SURFACES, RAW_WGSL_STORM_SURVEY], false)
+}
+
+pub fn wgsl_storm_integrate() -> str {
+    wgsl_link([RAW_WGSL_COMMON, RAW_WGSL_HASH, RAW_WGSL_ATLAS, RAW_WGSL_NOISE3D, RAW_WGSL_STORM_INTEGRATE], false)
+}
+
+pub fn wgsl_storm_motion() -> str {
+    wgsl_link([RAW_WGSL_COMMON, RAW_WGSL_HASH, RAW_WGSL_SURFACES, RAW_WGSL_FIELD, RAW_WGSL_STORM_MOTION], false)
+}
+
+pub fn wgsl_storm_resolve() -> str {
+    wgsl_link([RAW_WGSL_COMMON, RAW_WGSL_SURFACES, RAW_WGSL_NOISE3D, RAW_WGSL_STORM_RESOLVE], true)
+}
+
+pub fn wgsl_storm_draw() -> str {
+    wgsl_link([RAW_WGSL_COMMON, RAW_WGSL_STORM_DRAW], true)
+}
+
+/// All 10 native storm pass shaders in their exact compiled/linked WGSL form.
+pub fn all_linked_storm_shaders() -> Vec<(str, str)> {
+    [
+        ("stormNoise.wgsl", wgsl_storm_noise()),
+        ("stormShape.wgsl", wgsl_storm_shape()),
+        ("stormLight.wgsl", wgsl_storm_light()),
+        ("stormSky.wgsl", wgsl_storm_sky()),
+        ("stormCensus.wgsl", wgsl_storm_census()),
+        ("stormSurvey.wgsl", wgsl_storm_survey()),
+        ("stormIntegrate.wgsl", wgsl_storm_integrate()),
+        ("stormMotion.wgsl", wgsl_storm_motion()),
+        ("stormResolve.wgsl", wgsl_storm_resolve()),
+        ("stormDraw.wgsl", wgsl_storm_draw()),
+    ]
+}
+
+/// Linked planet-scale volumetric cloud shader (`origin/main:plugins/atmosphere/src/clouds.rs`).
+pub fn wgsl_clouds() -> str {
+    wgsl_link([RAW_WGSL_CLOUDS], false)
+}

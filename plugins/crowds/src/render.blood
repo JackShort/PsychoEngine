@@ -159,17 +159,8 @@ pub fn grown_capacity(needed: u32, hw_max: u32) -> u32 {
     u32_max(clamped.to_u32(), capped)
 }
 
-// ============================================================================
-// Portable WGSL Pass Entry Shaders (mirroring the 4 untouched shaders in `plugins/crowds/shaders/*.wgsl`)
-// ============================================================================
-
-priv const WGSL_TIERS_ENTRY: str = "struct CrowdUniform { clock: vec4f, lod: vec4f, flags: vec4u, counts: vec4u };\n@group(0) @binding(0) var<uniform> crowd: CrowdUniform;\n@group(0) @binding(1) var<storage, read> records: array<vec4f>;\n@group(0) @binding(2) var<storage, read_write> levels: array<vec4f>;\n@compute @workgroup_size(64, 1, 1) fn cs_main(@builtin(global_invocation_id) gid: vec3u) { let i = gid.x; if (i < crowd.counts.x) { levels[i] = vec4f(1.0, 0.0, f32(crowd.flags.y), f32(i + 1u)); } }\n"
-
-priv const WGSL_DISTRICT_ENTRY: str = "struct CrowdUniform { clock: vec4f, lod: vec4f, flags: vec4u, counts: vec4u };\n@group(0) @binding(0) var<uniform> crowd: CrowdUniform;\n@group(0) @binding(1) var<storage, read> travel: array<vec4f>;\n@group(0) @binding(2) var<storage, read> laneRows: array<u32>;\n@vertex fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> @builtin(position) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(0.5, 0.2, 0.1, 1.0); }\n"
-
-priv const WGSL_SHADOWS_ENTRY: str = "struct CrowdUniform { clock: vec4f, lod: vec4f, flags: vec4u, counts: vec4u };\n@group(0) @binding(0) var<uniform> crowd: CrowdUniform;\n@group(0) @binding(1) var<storage, read> records: array<vec4f>;\n@vertex fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> @builtin(position) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(0.027, 0.019, 0.024, 0.5); }\n"
-
-priv const WGSL_FIGURES_ENTRY: str = "struct CrowdUniform { clock: vec4f, lod: vec4f, flags: vec4u, counts: vec4u };\n@group(0) @binding(0) var<uniform> crowd: CrowdUniform;\n@group(0) @binding(1) var<storage, read> records: array<vec4f>;\n@group(0) @binding(2) var<storage, read> levels: array<vec4f>;\n@vertex fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> @builtin(position) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(0.18, 0.36, 0.72, 1.0); }\n"
+// Real native WGSL shaders are embedded verbatim from `plugins/crowds/shaders/{tiers,shadows,district,figures}.wgsl`
+// and linked against `@group(0)` (`Frame` + lighting helpers) in `shaders.blood`. Zero stand-in shaders!
 
 // ============================================================================
 // `CrowdsRenderInst` & `CrowdsRenderPlugin: pe_plugin.RenderPlugin`
@@ -258,7 +249,7 @@ priv fn mk_bg_3(
         bg_buf(1u32, b1),
         bg_buf(2u32, b2),
     ]
-    dev.create_bind_group(pipe_id, layout_kind, 0u32, entries) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    dev.create_bind_group(pipe_id, layout_kind, 1u32, entries) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 }
 
 priv fn mk_bg_2(
@@ -272,7 +263,7 @@ priv fn mk_bg_2(
         bg_buf(0u32, b0),
         bg_buf(1u32, b1),
     ]
-    dev.create_bind_group(pipe_id, layout_kind, 0u32, entries) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    dev.create_bind_group(pipe_id, layout_kind, 1u32, entries) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 }
 
 pub fn CrowdsRenderInst.ensure_figure_capacity(
@@ -358,8 +349,8 @@ impl pe_plugin.RenderPlugin<CrowdsState, CrowdsRenderInst> for CrowdsRenderPlugi
         let district_buf = mk_district_buf(mut device, district_row_cap)?
         let draw_rows_buf = mk_draw_rows_buf(mut device, draw_row_stride)?
 
-        // 1. tiers compute pipeline (`PreCompute`)
-        let tiers_mod = device.create_shader_module("pe-crowds.tiers", WGSL_TIERS_ENTRY) catch {
+        // 1. tiers compute pipeline (`PreCompute`) — real `plugins/crowds/shaders/tiers.wgsl`
+        let tiers_mod = device.create_shader_module("pe-crowds.tiers", crowd_shader_tiers()) catch {
             e => fail pe_plugin.PluginError.GpuFailed { inner: e }
         }
         let tiers_pipe = device.create_compute_pipeline(0u32, tiers_mod, "cs_main", true) catch {
@@ -367,8 +358,8 @@ impl pe_plugin.RenderPlugin<CrowdsState, CrowdsRenderInst> for CrowdsRenderPlugi
         }
         let tiers_bg = mk_bg_3(mut device, tiers_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, uniform, figures_buf, levels_buf)?
 
-        // 2. district render pipeline (`Opaque`, reverse-Z depth write)
-        let district_mod = device.create_shader_module("pe-crowds.district", WGSL_DISTRICT_ENTRY) catch {
+        // 2. district render pipeline (`Opaque`, reverse-Z depth write) — real `plugins/crowds/shaders/district.wgsl`
+        let district_mod = device.create_shader_module("pe-crowds.district", crowd_shader_district()) catch {
             e => fail pe_plugin.PluginError.GpuFailed { inner: e }
         }
         let district_pipe = device.create_render_pipeline(0u32, district_mod, "vs_main", "fs_main", gpu.RenderPipelineDesc {
@@ -381,8 +372,8 @@ impl pe_plugin.RenderPlugin<CrowdsState, CrowdsRenderInst> for CrowdsRenderPlugi
         }, true) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
         let district_bg = mk_bg_3(mut device, district_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, uniform, district_buf, draw_rows_buf)?
 
-        // 3. shadows render pipeline (`Opaque`, alpha-blended, depth test without depth write)
-        let shadows_mod = device.create_shader_module("pe-crowds.shadows", WGSL_SHADOWS_ENTRY) catch {
+        // 3. shadows render pipeline (`Opaque`, alpha-blended, depth test without depth write) — real `plugins/crowds/shaders/shadows.wgsl`
+        let shadows_mod = device.create_shader_module("pe-crowds.shadows", crowd_shader_shadows()) catch {
             e => fail pe_plugin.PluginError.GpuFailed { inner: e }
         }
         let shadows_pipe = device.create_render_pipeline(0u32, shadows_mod, "vs_main", "fs_main", gpu.RenderPipelineDesc {
@@ -395,8 +386,8 @@ impl pe_plugin.RenderPlugin<CrowdsState, CrowdsRenderInst> for CrowdsRenderPlugi
         }, true) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
         let shadows_bg = mk_bg_2(mut device, shadows_pipe.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, uniform, figures_buf)?
 
-        // 4. figures render pipeline (`Opaque`, reverse-Z depth write)
-        let figures_mod = device.create_shader_module("pe-crowds.figures", WGSL_FIGURES_ENTRY) catch {
+        // 4. figures render pipeline (`Opaque`, reverse-Z depth write) — real `plugins/crowds/shaders/figures.wgsl`
+        let figures_mod = device.create_shader_module("pe-crowds.figures", crowd_shader_figures()) catch {
             e => fail pe_plugin.PluginError.GpuFailed { inner: e }
         }
         let figures_pipe = device.create_render_pipeline(0u32, figures_mod, "vs_main", "fs_main", gpu.RenderPipelineDesc {
@@ -544,7 +535,7 @@ impl pe_plugin.RenderPlugin<CrowdsState, CrowdsRenderInst> for CrowdsRenderPlugi
                 if inst.figure_count == 0u32 { return }
                 enc.begin_compute_pass("pe-crowds.tiers")
                 enc.set_compute_pipeline(inst.tiers_pipe)
-                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, inst.tiers_bg, no_dyn)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, inst.tiers_bg, no_dyn)
                 let groups = (inst.figure_count + 63u32) / 64u32
                 enc.dispatch_workgroups(groups, 1u32, 1u32)
                 enc.end_compute_pass()
@@ -563,7 +554,7 @@ impl pe_plugin.RenderPlugin<CrowdsState, CrowdsRenderInst> for CrowdsRenderPlugi
 
                 if inst.draw_rows_count > 0u32 && (inst.logical_count + inst.ambient_count) > 0u32 {
                     enc.set_render_pipeline(inst.district_pipe)
-                    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, inst.district_bg, no_dyn)
+                    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.district_bg, no_dyn)
                     let instances = inst.draw_rows_count * DRAW_LAYERS.to_u32()
                     enc.draw(DISTRICT_VERTICES, instances, 0u32, 0u32)
                     inst.passes_encoded = inst.passes_encoded + 1u64
@@ -572,12 +563,12 @@ impl pe_plugin.RenderPlugin<CrowdsState, CrowdsRenderInst> for CrowdsRenderPlugi
                 if inst.figure_count > 0u32 {
                     if inst.contact_shadows {
                         enc.set_render_pipeline(inst.shadows_pipe)
-                        enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, inst.shadows_bg, no_dyn)
+                        enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.shadows_bg, no_dyn)
                         enc.draw(SHADOW_VERTICES, inst.figure_count, 0u32, 0u32)
                         inst.passes_encoded = inst.passes_encoded + 1u64
                     }
                     enc.set_render_pipeline(inst.figures_pipe)
-                    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, inst.figures_bg, no_dyn)
+                    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, inst.figures_bg, no_dyn)
                     enc.draw(FIGURE_VERTICES, inst.figure_count, 0u32, 0u32)
                     inst.passes_encoded = inst.passes_encoded + 1u64
                 }

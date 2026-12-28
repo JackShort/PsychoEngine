@@ -1,0 +1,117 @@
+/// Describe the actual submitted probe grids, rather than estimating their
+/// size from the number of level-local boxed reflections in the project.
+namespace pe_render
+
+priv fn probe_vector(mut w: std.json.Writer, p: [f32; 3]) {
+    w.begin_array()
+    for v in p { w.f64(v.to_f64()) }
+    w.end_array()
+}
+
+priv fn VolumeTurns.write_report(t: VolumeTurns, mut w: std.json.Writer) -> u64 {
+    let side = t.side.to_u64()
+    let layers = t.layers().to_u64()
+    let bytes = side * side * layers * 8u64
+    w.begin_object()
+    w.key("probes"); w.begin_array()
+    for n in t.held {
+        let probe: view world.ReflectionProbe = t.all[n]
+        w.begin_object()
+        w.field_str("id", probe.id)
+        w.key("center"); probe_vector(mut w, probe.center)
+        w.key("halfExtents"); probe_vector(mut w, probe.half_extents)
+        if probe.capture is .Some(p) { w.key("capture"); probe_vector(mut w, p) }
+        if probe.fade is .Some(v) { w.field_f64("fade", v.to_f64()) }
+        w.field_f64("strength", probe.strength.to_f64())
+        w.end_object()
+    }
+    w.end_array()
+    w.field_u64("totalProbes", t.all.len())
+    w.field_u64("culled", t.all.len().saturating_sub(t.held.len()))
+    w.field_u64("capacity", t.room)
+    w.field_u64("maxProbes", world.REFLECTION_MAX_PROBES)
+    w.field_str("viewDimension", "cube-array")
+    w.field_u64("raysScheduled", t.rays.to_u64())
+    w.field_bool("baked", t.baked)
+    w.field_u64("bytes", bytes)
+    w.field_u64("resolution", if t.held.is_empty() { 0u64 } else { side })
+    w.key("storage"); w.begin_array(); w.u64(side); w.u64(side); w.u64(layers); w.end_array()
+    w.field_str("source", "box-projected scene proxies, terrain and live lighting")
+    w.field_str("timing", "included in indirect")
+    w.end_object()
+    bytes
+}
+
+pub fn Painter.write_probe_report(t: Painter, mut w: std.json.Writer, tick: u32, baked: bool) {
+    let f: view FrameBlock = t.last
+    w.field_u64("mode", f.read_word(OFF_FRAME_SETTINGS + 12u64).to_u64())
+    w.field_u64("reset", f.read_word(OFF_FRAME_SETTINGS + 4u64).to_u64())
+    w.field_u64("tick", tick.to_u64())
+    w.key("jitter"); w.begin_array()
+    for axis in 0u64..4u64 { w.f64(f.read_float(OFF_FRAME_LENS + axis * 4u64).to_f64()) }
+    w.end_array()
+    w.key("grid"); w.begin_array()
+    for level in 0u64..3u64 {
+        w.begin_array()
+        for axis in 0u64..4u64 { w.f64(f.read_float(OFF_FRAME_GRIDS + level * 16u64 + axis * 4u64).to_f64()) }
+        w.end_array()
+    }
+    w.end_array()
+    w.key("gridShift"); w.begin_array()
+    for level in 0u64..3u64 {
+        w.begin_array()
+        for axis in 0u64..4u64 { w.u64((f.read_word(OFF_FRAME_GRID_SHIFT + level * 16u64 + axis * 4u64) & 65535u32).to_u64()) }
+        w.end_array()
+    }
+    w.end_array()
+    w.key("spacingY"); w.begin_array()
+    for axis in 0u64..3u64 { w.f64(f.read_float(OFF_FRAME_GRID_PARAMS + axis * 4u64).to_f64()) }
+    w.end_array()
+
+    let l: view BouncedLight = t.light.bounced
+    let lamps: view LampLight = t.light.lamps
+    let c: view LightClusters = lamps.lists
+    let q = t.extras.last_quality
+    w.key("lighting")
+    w.begin_object()
+    w.key("reflections")
+    let bytes = l.volumes.write_report(mut w) + l.card.probes.size + l.card.next.size + l.card.rows.size +
+        l.card.list.size + lamps.rows.size + lamps.cells.size
+    w.field_u64("bytes", bytes)
+    w.field_bool("bakedLight", baked)
+    w.key("grids"); w.begin_array()
+    for level in l.grids.levels {
+        w.begin_array()
+        for dim in level.dims { w.u64(dim.to_u64()) }
+        w.end_array()
+    }
+    w.end_array()
+    w.field_u64("probesUpdated", l.grids.list.len())
+    w.field_u64("probesAwake", l.grids.awake())
+    w.field_u64("probeStride", PROBE_BYTES)
+    w.field_u64("probes", l.card.count.to_u64())
+    w.field_u64("raysScheduled", l.grids.scheduled.to_u64())
+    w.field_u64("dynamicBounds", l.last.len())
+    w.field_u64("orientedLeaves", l.planes.rows.len())
+    w.field_u64("orientedFallbacks", l.planes.fallbacks)
+    w.field_u64("nodes", l.nodes.len())
+    let masked = 0u64
+    for node in l.nodes { if node.max[3u64] > 0.0f32 && node.max[3u64] < 1.0f32 { masked += 1u64 } }
+    w.field_u64("maskedBounds", masked)
+    w.field_u64("invalidated", l.grids.woken.to_u64())
+    w.field_u64("lightOverflow", c.overflow.to_u64())
+    w.field_u64("lights", t.active_lamp_count())
+    w.key("lightClusters")
+    w.begin_object()
+    c.write_report(mut w, q.has(SHADE_LIGHT_CLUSTERS), q.proxy_lamp_visits)
+    w.end_object()
+    if c.overflow > 0u32 {
+        w.key("partialLightSlots"); w.begin_array()
+        for i in c.partial { w.u64(i.to_u64()) }
+        w.end_array()
+        w.key("omittedLightSlots"); w.begin_array()
+        for i in c.omitted { w.u64(i.to_u64()) }
+        w.end_array()
+    }
+    w.end_object()
+}

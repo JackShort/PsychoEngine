@@ -1,0 +1,213 @@
+/// Inspection of a submitted picture uses its actual targets and the passes
+/// emitted by draw_with_stages. Format and allocate JSON only on request.
+namespace pe_render
+
+const GRAPH_STORM: u32 = 0u32
+const GRAPH_OCEAN: u32 = 1u32
+
+fn FrameJournal.shadows(mut j: FrameJournal, light: Light) {
+    let distant = false
+    for i in 0u64..SUN_CASCADES {
+        if light.sun.actions[i] == .Skip { continue }
+        if i < 2u64 { j.add(.Shadow(i.to_u32())) }
+        else if i < 4u64 { distant = true }
+    }
+    if distant { j.add(.DistantShadows) }
+    if light.lamps.shadows.busy() { j.add(.LocalShadows) }
+}
+
+priv fn image_desc(img: pe_gpu_abi.Image) -> pe_gpu_abi.ImageDesc {
+    pe_gpu_abi.ImageDesc { width: img.width, height: img.height, layers: img.layers, mips: img.mips, format: img.format, usage: 0u32 }
+}
+
+priv fn FrameReport.track(mut r: FrameReport, name: str, img: pe_gpu_abi.Image, persistent: bool) {
+    // More than one logical output can have the same underlying allocation.
+    r.image(name, "texture/${img.id}", image_desc(img), persistent)
+}
+
+priv fn FrameReport.add_canvas(mut r: FrameReport, t: Painter, f: FrameFacts, turn: u64, surface: str) {
+    r.track("opaque", t.canvas.painted, false)
+    r.track("motion", t.canvas.images[0u64], false)
+    r.track("depth", t.canvas.images[1u64], false)
+    r.track("contactTrace", t.contact.first, false)
+    r.track("contact", t.contact.last, false)
+    let scene = t.canvas.images[2u64]
+    if t.extras.storm.composed_img is .Some(pair) && t.canvas.composed.id == pair.1.id { scene = pair.0 }
+    r.track("scene", scene, false)
+    r.track("bloom", t.finish.bloom.images[0u64], false)
+    if t.journal.has(.Refraction) && t.extras.clear.copy is .Some(c) { r.track("refractionScene", c.image, false) }
+    if t.journal.draws_transparent() && t.extras.clear.veil is .Some(pair) { r.track("veil", pair.0, false) }
+    if t.journal.has(.VisRaster) && !t.visibility.is_empty() {
+        r.track("visGbuf0", t.visibility[0u64].gbuf0.0, false)
+        r.track("visGbuf1", t.visibility[0u64].gbuf1.0, false)
+    }
+    if t.journal.has(.CustomGbuf) && !t.scene.is_empty() && !t.scene[0u64].wear.is_empty() && !t.scene[0u64].wear[0u64].thin.is_empty() {
+        let thin: view ThinSurfaces = t.scene[0u64].wear[0u64].thin[0u64]
+        r.track("customGbuf0", thin.images[0u64], false)
+        r.track("customGbuf1", thin.images[1u64], false)
+    }
+    r.track("pyramid", t.air.pyramid.fine_image, true)
+    r.track("wide", t.air.pyramid.coarse_image, true)
+    // Canvas appends the signals to its owned images in Signals.formats order.
+    let names: Vec<str> = []
+    if f.signals.normals { names.push("scene.normals") }
+    for name in f.signals.tag_names() { names.push(name.clone()) }
+    if f.signals.scatter { names.push("skin.scatter") }
+    if f.signals.notes_apart() { names.push("glossy.notes") }
+    if f.signals.indirect { names.push("indirect.gbuf") }
+    let first = t.canvas.images.len() - names.len()
+    for i in 0u64..names.len() { r.track(names[i], t.canvas.images[first + i], false) }
+    if f.particle_layer {
+        let layer: view ParticleLayer = t.particles[0u64].layer[0u64]
+        r.track("particleLayer", layer.images[0u64], true)
+        r.track("particleHidden", layer.images[1u64], false)
+        r.track("particleOutlinesPrevious", layer.images[3u64 - turn], true)
+        r.track("particleOutlines", layer.images[2u64 + turn], true)
+    }
+    r.track("previous", t.canvas.history_images[1u64 - turn], true)
+    r.track("current", t.canvas.history_images[turn], true)
+    if t.journal.has(.Present) || t.journal.has(.PresentAloft) { r.display(t.shown, if surface.is_empty() { format_name(t.finish.present_format) } else { surface }) }
+    if t.extras.screen.programs is .Some(sp) && sp.plan is .Some(plan) {
+        for res in plan.resources { r.track("output/${res.logical}", sp.images[res.physical.to_u64()], false) }
+    }
+}
+
+priv fn FrameReport.add_light(mut r: FrameReport, t: Painter, f: FrameFacts, turn: u64) {
+    if f.distant_shadows { r.track("shadowDistant", t.light.sun.images[1u64], true) }
+    if f.local_shadows { r.track("localShadows", t.light.lamps.shadows.live.image, true) }
+    if f.cloud_shadow && t.air.store.images is .Some(own) { r.track("cloudShadow", own.shadow.0, true) }
+    if f.haze_shadow && t.air.haze.atlas is .Some(atlas) { r.track("softShadow", atlas.image, true) }
+    if f.clouds {
+        let data = t.air.clouds[0u64].view.images
+        r.track("cloudHistory", data[2u64 + turn], true)
+        r.track("cloudMeta", data[4u64 + turn], true)
+    }
+    if f.local_radiance { r.track("localRadiance", t.light.bounced.card.volume_image, true) }
+    if t.atlas is .Some(atlas) { r.track("rttTargets", atlas.image, true) }
+    // The near and far layers share one physical array in this backend.
+    let pair = t.light.sun.images[0u64]
+    let layer = image_desc(pair)
+    layer.layers = 1u32
+    r.image("shadowNear", "texture/${pair.id}/0", layer, true)
+    r.image("shadowFar", "texture/${pair.id}/1", layer, true)
+}
+
+priv fn FrameJournal.describe_plugins(j: FrameJournal, f: FrameFacts) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for i in 0u64..f.plugins.len() {
+        let stages = j.plugin_stages(i.to_u32())
+        if stages.is_empty() { continue }
+        w.begin_object()
+        w.field_str("id", f.plugins[i])
+        w.key("stages")
+        w.begin_array()
+        if i == GRAPH_STORM.to_u64() {
+            for stage in [pe_plugin.RenderStage.PreCompute, pe_plugin.RenderStage.SkyAndAtmosphere, pe_plugin.RenderStage.Translucent] { w.str(stage.name()) }
+        } else { w.str(pe_plugin.RenderStage.Water.name()) }
+        w.end_array()
+        w.key("executedStages")
+        w.begin_array()
+        for name in stages { w.str(name) }
+        w.end_array()
+        w.key("report")
+        w.begin_object()
+        w.field_bool("combinedWithAtmosphere", i == GRAPH_OCEAN.to_u64())
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn Painter.frame_air_json(t: Painter, p: Picture, f: FrameFacts) -> str {
+    let w = std.json.Writer.new()
+    let sun = t.last.row_at(OFF_FRAME_SUN)
+    let grade = t.last.row_at(OFF_FRAME_GRADE)
+    let shared = 0u64
+    for img in t.canvas.history_images { shared += image_bytes(image_desc(img)) ?? 0u64 }
+    let dedicated = 0u64
+    if !t.air.clouds.is_empty() {
+        for img in t.air.clouds[0u64].view.images { dedicated += image_bytes(image_desc(img)) ?? 0u64 }
+    }
+    w.begin_object()
+    w.field_bool("active", t.last.has_air() || f.clouds)
+    t.write_sky_report(p, mut w)
+    w.key("medium")
+    w.begin_object()
+    w.field_bool("active", t.last.has_air())
+    w.key("size")
+    w.begin_array()
+    for n in t.air.grid.size { w.u64(n.to_u64()) }
+    w.end_array()
+    w.end_object()
+    w.key("clouds")
+    w.begin_object()
+    w.field_bool("active", f.clouds)
+    w.field_u64("bytes", dedicated)
+    w.end_object()
+    w.field_f64("exposure", grade.y.to_f64())
+    w.key("shadows")
+    w.begin_object()
+    w.key("direction"); w.begin_array()
+    for v in [sun.x, sun.y, sun.z] { w.f64(v.to_f64()) }
+    w.end_array()
+    w.field_f64("clouds", t.last.row_at(OFF_FRAME_WEATHER).y.to_f64())
+    w.field_bool("cloudShadowActive", f.cloud_shadow)
+    w.field_f64("nearPitchM", grade.z.to_f64())
+    w.field_f64("farPitchM", grade.w.to_f64())
+    w.end_object()
+    w.key("history")
+    w.begin_object()
+    w.field_u64("sharedBytes", shared)
+    w.field_bool("reset", frame_word_at(t.last, OFF_FRAME_SETTINGS + 4u64) != 0u32)
+    w.field_u64("dedicatedBytes", dedicated)
+    w.end_object()
+    w.field_null("timing")
+    w.field_str("timingScope", "Completed GPU batches are reported separately from this submission.")
+    w.end_object()
+    w.finish()
+}
+
+pub fn Painter.frame_graph_json(t: Painter, p: Picture, frame: u32, tick: u32, ocean: bool, ui: bool, surface: str = "") -> str {
+    if frame == 0u32 || t.journal.order.is_empty() || !t.journal.has(.Compose) { return no_frame_report() }
+    let turn = (t.count % 2u32).to_u64()
+    let mapped = false
+    for entry in t.light.lamps.shadows.plan.entries { if entry.valid { mapped = true; break } }
+    let clouds = !t.air.clouds.is_empty() && frame_word_at(t.last, OFF_FRAME_CLOUD_SHELL + 80u64) != 0u32
+    let facts = FrameFacts {
+        ids: p.debug == 4u32 || p.debug == 12u32
+        signals: t.signals
+        cuts: !t.scene.is_empty() && !t.scene[0u64].cuts.is_empty()
+        distant_shadows: frame_word_at(t.last, OFF_FRAME_CASCADE) > 2u32
+        local_shadows: mapped
+        clouds
+        cloud_shadow: clouds && frame_word_at(t.last, OFF_FRAME_CLOUD_SHELL + 84u64) != 0u32
+        haze_shadow: t.last.row_at(OFF_FRAME_HAZE + 48u64).x > 0.0f32
+        local_radiance: frame_word_at(t.last, OFF_FRAME_REFLECTION_COUNTS) > 0u32 && frame_word_at(t.last, OFF_FRAME_SETTINGS + 12u64) != 3u32
+        new_radiance: t.light.bounced.texels > 0u32
+        pictures: t.atlas is .Some(_)
+        particle_layer: !t.particles.is_empty() && !t.particles[0u64].layer.is_empty()
+        plugins: ["storm", "ocean"]
+    }
+    if t.extras.screen.programs is .Some(sp) && !sp.over_budget() { facts.graph = .Some(sp.graph.clone_graph()) }
+    let j = FrameJournal {}
+    if t.atlas is .Some(a) {
+        for slot in 0u64..a.slots.len() {
+            if (a.changed & (1u32 << slot.to_u32())) != 0u32 { j.add(.Rtt(slot.to_u32())) }
+        }
+    }
+    for pass in t.journal.order {
+        j.add(pass)
+        // Water is shaded in the composition pass. Report its logical dependency,
+        // never a separate physical target, and only for a wet world.
+        if pass == .Compose && ocean { j.add(.Plugin(GRAPH_OCEAN, .Water)) }
+    }
+    if ui { j.add(.Overlay) }
+    let r = FrameReport {}
+    r.add_light(t, facts, turn)
+    r.add_canvas(t, facts, turn, surface)
+    r.passes(j, facts)
+    let (painted, _, _, _, _) = t.diag_frame_meta()
+    r.finish(std.num.max(painted, frame), tick, t.frame_air_json(p, facts), j.describe_plugins(facts)) catch { _ => no_frame_report() }
+}

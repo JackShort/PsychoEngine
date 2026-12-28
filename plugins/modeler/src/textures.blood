@@ -1,0 +1,688 @@
+/// Real procedural PBR texture atlas & material synthesis (`kernel.finish.Finish` + `MAT1` packets).
+///
+/// Unwraps textured parts into a shared square atlas (using `unwrap.charts` + `unwrap.pack` ), synthesizes seamless 3D procedural PBR material presets,
+/// material layers (`on_edges`, `on_corners`, `on_slope`, `on_below`, `on_above`, `except`),
+/// decals (signs, text, images), and encodes real `MAT1` texture packets for `art.ModelFile`.
+namespace pe_modeler
+
+/// Simple deterministic hash-based 3D value noise in `[0, 1]`.
+@deterministic
+priv fn hash3(ix: i32, iy: i32, iz: i32) -> f32 {
+    let h = ix.wrapping_mul(374761393i32) ^ iy.wrapping_mul(668265263i32) ^ iz.wrapping_mul(2147483647i32)
+    let h2 = (h ^ (h >> 13i32)).wrapping_mul(1274126177i32)
+    let u = (h2 ^ (h2 >> 16i32)).to_u32()
+    (u & 0x00ff_ffffu32).to_f32() / 16777215.0f32
+}
+
+@deterministic
+priv fn noise3(x: f32, y: f32, z: f32) -> f32 {
+    let fx = std.f32.floor(x); let fy = std.f32.floor(y); let fz = std.f32.floor(z)
+    let ix = fx.to_i32(); let iy = fy.to_i32(); let iz = fz.to_i32()
+    let tx = x - fx; let ty = y - fy; let tz = z - fz
+    let ux = tx * tx * (3.0f32 - 2.0f32 * tx)
+    let uy = ty * ty * (3.0f32 - 2.0f32 * ty)
+    let uz = tz * tz * (3.0f32 - 2.0f32 * tz)
+    let c000 = hash3(ix, iy, iz);         let c100 = hash3(ix + 1i32, iy, iz)
+    let c010 = hash3(ix, iy + 1i32, iz);  let c110 = hash3(ix + 1i32, iy + 1i32, iz)
+    let c001 = hash3(ix, iy, iz + 1i32);  let c101 = hash3(ix + 1i32, iy, iz + 1i32)
+    let c011 = hash3(ix, iy + 1i32, iz + 1i32); let c111 = hash3(ix + 1i32, iy + 1i32, iz + 1i32)
+    let x00 = c000 + (c100 - c000) * ux
+    let x10 = c010 + (c110 - c010) * ux
+    let x01 = c001 + (c101 - c001) * ux
+    let x11 = c011 + (c111 - c011) * ux
+    let y0 = x00 + (x10 - x00) * uy
+    let y1 = x01 + (x11 - x01) * uy
+    y0 + (y1 - y0) * uz
+}
+
+@deterministic
+priv fn fbm3(x: f32, y: f32, z: f32) -> f32 {
+    0.55f32 * noise3(x, y, z) + 0.30f32 * noise3(x * 2.03f32 + 11.7f32, y * 2.03f32 + 5.3f32, z * 2.03f32 + 19.1f32)
+        + 0.15f32 * noise3(x * 4.07f32 + 31.2f32, y * 4.07f32 + 17.4f32, z * 4.07f32 + 43.9f32)
+}
+
+/// Box-project a single triangle into local 2D coordinates `[u, v]` based on dominant normal axis.
+@deterministic
+pub fn box_project_tri(c: [DVec3; 3], n: DVec3) -> [DVec2; 3] {
+    let ax = std.f64.abs(n.x)
+    let ay = std.f64.abs(n.y)
+    let az = std.f64.abs(n.z)
+    if ax >= ay && ax >= az {
+        [DVec2.new(c[0u64].z, c[0u64].y), DVec2.new(c[1u64].z, c[1u64].y), DVec2.new(c[2u64].z, c[2u64].y)]
+    } else if ay >= az {
+        [DVec2.new(c[0u64].x, c[0u64].z), DVec2.new(c[1u64].x, c[1u64].z), DVec2.new(c[2u64].x, c[2u64].z)]
+    } else {
+        [DVec2.new(c[0u64].x, c[0u64].y), DVec2.new(c[1u64].x, c[1u64].y), DVec2.new(c[2u64].x, c[2u64].y)]
+    }
+}
+
+/// Equal parts can share a chart when the geometry, surface assignments
+/// and sharpness match. Decals and skinned meshes need independent UVs.
+priv fn same_atlas_part(a:kernel.Part,b:kernel.Part)->bool {
+    if !a.decals.is_empty() || !b.decals.is_empty() || a.material!=b.material {return false}
+    let x=a.solid
+    let y=b.solid
+    if x.points.len()!=y.points.len() || x.surfaces.len()!=y.surfaces.len() || x.triangles!=y.triangles || x.owner!=y.owner {return false}
+    for i in 0..x.points.len() {
+        if kernel.max_element(kernel.abs3(x.points[i]-y.points[i]))>=1.0e-7 {return false}
+    }
+    for i in 0..x.surfaces.len() {
+        let left=x.surfaces[i]
+        let right=y.surfaces[i]
+        if left.kind!=right.kind || left.name!=right.name || left.material!=right.material {return false}
+        if left.grain is .Some(g) && right.grain is .Some(h) {
+            if kernel.max_element(kernel.abs3(g-h))>=1.0e-7 {return false}
+        } else if left.grain!=right.grain {return false}
+    }
+    true
+}
+
+priv fn textured_face(part:kernel.Part,owner:u64,textured:[bool])->bool {
+    if part.paint(owner) is .Some(m) && m.to_u64()<textured.len() {textured[m.to_u64()]} else {false}
+}
+
+priv fn model_atlas(
+    model:kernel.Model,settings:Map<str,std.json.Value>,textured:[bool],atlas:Option<u32>,
+)->(Vec<Vec<[[f32;2];3]>>,f64,f64) fails {kernel.Fault} {
+    let n=model.parts.len()
+    let uvs:Vec<Vec<[[f32;2];3]>>=[Vec.new<[[f32;2];3]>() for _ in 0..n]
+    let weight=Vec.filled<f64>(n,1.0)
+    if settings.get_cloned("detail") is .Some(detail) {
+        for i in 0..n {weight[i]=kernel.clamp(f64_arg(detail,model.parts[i].name,1.0),0.01,16.0)}
+    }
+    let twin=[i for i in 0..n]
+    let skinned=Vec.filled<bool>(n,false)
+    if model.skeleton is .Some(s) {for i in 0..n {skinned[i]=s.weights.contains(i)}}
+    let area=0.0
+    for i in 0..n {
+        let part=model.parts[i]
+        if !skinned[i] {
+            for j in 0..i {
+                if !skinned[j] && weight[i]==weight[j] && same_atlas_part(part,model.parts[j]) {twin[i]=j;break}
+            }
+        }
+        if twin[i]!=i {continue}
+        let used=0.0
+        for t in 0..part.solid.triangles.len() {
+            if textured_face(part,part.solid.owner[t].to_u64(),textured) {used+=part.solid.cross(t).length()*0.5}
+        }
+        area+=used*weight[i]*weight[i]
+    }
+    if area<=0.0 {return (move uvs,1.0,0.0)}
+    let limit=pe_math.libm_exp2(kernel.round(pe_math.libm_log2(kernel.max(std.f64.sqrt(area*1.3)*1.5,1.0e-9))*2.0)*0.5)
+    let charts=kernel.check.each(n,1,|i:u64|->Vec<unwrap.Chart> {
+        let part=model.parts[i]
+        let solid=part.solid
+        if twin[i]!=i || solid.triangles.is_empty() {return []}
+        let shape=unwrap.Shape.new(solid.points.clone(),solid.triangles.clone(),solid.owner.clone(),[s.kind for s in solid.surfaces])
+        let list=unwrap.charts(shape,|o:u32|->bool {textured_face(part,o.to_u64(),textured)},limit/weight[i])
+        for j in 0..list.len() {list[j].settle(weight[i])}
+        move list
+    })
+    let pieces:Vec<unwrap.Piece>=[]
+    let mapped_area=0.0
+    for i in 0..n {
+        for chart in charts[i] {
+            let piece=unwrap.Piece.of(chart)
+            mapped_area+=piece.area
+            pieces.push(move piece)
+        }
+    }
+    let crowd=kernel.Fault.new("too_many_charts","The surface falls into ${pieces.len()} pieces, too many for one texture.").with_fix("Use smooth shapes with fewer loose triangles or disable baking.")
+    if pieces.len()>60000 {fail crowd}
+    let edge:Option<u64> = if atlas is .Some(a) {.Some(a.to_u64())} else {.None}
+    let .Some((density,places))=unwrap.pack(pieces,edge) else {fail crowd}
+    let grid=unwrap.GRID.to_f64()
+    let j=0u64
+    for i in 0..n {
+        if twin[i]!=i {uvs[i]=uvs[twin[i]].clone();continue}
+        if charts[i].is_empty() {continue}
+        uvs[i]=Vec.filled<[[f32;2];3]>(model.parts[i].solid.triangles.len(),[[0.0f32;2];3])
+        for chart in charts[i] {
+            let placement=places[j]
+            j+=1
+            for t in 0..chart.triangles.len() {
+                let index=chart.triangles[t].to_u64()
+                for k in 0..3u64 {
+                    let q=placement.apply(chart.uv[t][k])/grid
+                    uvs[i][index][k]=[q.x.to_f32(),(1.0-q.y).to_f32()]
+                }
+            }
+        }
+    }
+    (move uvs,grid/kernel.max(density,1.0e-9),mapped_area)
+}
+
+priv fn atlas_resolution(model:kernel.Model,area:f64,grade:u32)->u32 {
+    let across=if model.bounds() is .Some(b) {b.size().length()} else {1.0}
+    let close=grade>2048
+    let pixel=kernel.clamp(across/700.0,0.0002,0.004)*(if close {0.5} else {1.0})
+    let need=std.f64.sqrt(area/0.53)/pixel
+    for size in [512u32,1024,2048] {if size.to_f64()>=0.8*need {return size}}
+    if close {4096} else {2048}
+}
+
+/// Extract a numeric setting from a `recipe.DocMaterial` settings map.
+priv fn mat_num(m: recipe.DocMaterial, key: str, fallback: f32) -> f32 {
+    match m.settings.get_cloned(key) {
+        .Some(.Number { value }) => ((try std.num.parse_f64(value.text)).ok() ?? fallback.to_f64()).to_f32()
+        _ => fallback
+    }
+}
+
+/// Extract a color Vec3 (linear) from a JSON value (`#hex` or `[r, g, b]`).
+priv fn json_color_linear(v: Option<std.json.Value>, fallback: Vec3) -> Vec3 {
+    let .Some(val) = v else { return fallback }
+    match val {
+        .Str { value } => {
+            let s = value.clone()
+            while s.starts_with("#") { s = s[1u64..].clone() }
+            if s.len() == 6u64 {
+                if kernel.preview.radix16(s) is .Some(n) { return kernel.preview.hex(n) }
+            }
+            fallback
+        }
+        .List { items } => {
+            if items.len() >= 3u64 {
+                let c: [f32; 3] = [fallback.x, fallback.y, fallback.z]
+                for i in 0u64..3u64 {
+                    if items[i] is .Number { value } {
+                        c[i] = ((try std.num.parse_f64(value.text)).ok() ?? 0.5).to_f32()
+                    }
+                }
+                Vec3.new(c[0u64], c[1u64], c[2u64])
+            } else { fallback }
+        }
+        _ => fallback
+    }
+}
+
+/// Validate `only` layer or mask selector against the model's materials, returning an error if unknown.
+pub fn validate_only_selector(model: kernel.Model, only: Option<kernel.finish.Only>) fails { kernel.Fault } {
+    let .Some(sel) = only else { return }
+    let mask_builtins: [str; 5] = ["edges", "corners", "cavities", "height", "slope"]
+    let target = match sel {
+        .Layer(n) => n
+        .Mask(n) => {
+            for b in mask_builtins { if n == b { return } }
+            n
+        }
+    }
+    let known: Vec<str> = []
+    for m in model.materials {
+        known.push("${m.name}.base")
+        if m.settings.get_cloned("layers") is .Some(.List { items }) {
+            for ii in 0u64..items.len() {
+                if items[ii].get_view("name") is .Some(.Str { value }) {
+                    known.push(value.clone())
+                    known.push("${m.name}.${value}")
+                }
+            }
+        }
+    }
+    for k in known { if k == target { return } }
+    let fix = match kernel.nearest(target, known) {
+        .Some(n) => "`$n`"
+        .None => "Check the layer names in material()."
+    }
+    fail kernel.Fault.new("unknown_layer", "There is no layer `$target`. Known: ${std.text.join(known, ", ")}.").with_fix(fix)
+}
+
+/// Evaluate procedural material preset + layers at a 3D world point `p` with unit normal `n`.
+@deterministic
+priv fn sample_material_3d(
+    model: kernel.Model,
+    mat_idx: Option<u32>,
+    p: DVec3,
+    n: DVec3,
+    edge_mask: f32,
+    corner_mask: f32,
+    height_frac: f32,
+    only: Option<kernel.finish.Only>,
+) -> (kernel.finish.Raw, f32) {
+    let look = model.look(mat_idx)
+    let raw = kernel.finish.Raw {
+        color: look.color
+        rough: look.roughness
+        metal: look.metal
+        height: 0.5f32
+        sky: 1.0f32 - corner_mask * 0.35f32
+        glow: look.glow
+    }
+    let px = p.x.to_f32(); let py = p.y.to_f32(); let pz = p.z.to_f32()
+    let up_mask = pe_math.f32_clamp(n.y.to_f32(), 0.0f32, 1.0f32)
+
+    // Handle built-in shape masks immediately if requested.
+    if only is .Some(.Mask(mname)) {
+        let v_opt: Option<f32> = if mname == "edges" { .Some(edge_mask) }
+            else if mname == "corners" || mname == "cavities" { .Some(corner_mask) }
+            else if mname == "height" { .Some(height_frac) }
+            else if mname == "slope" { .Some(up_mask) }
+            else { .None }
+        if v_opt is .Some(v) {
+            return (kernel.finish.Raw { color: Vec3.splat(v), rough: 0.9f32, metal: 0.0f32, height: 0.5f32, sky: 1.0f32, glow: Vec3.ZERO }, 0.5f32)
+        }
+    }
+
+    let mat_opt: Option<recipe.DocMaterial> = match mat_idx {
+        .Some(k) => if k.to_u64() < model.materials.len() { .Some(model.materials[k.to_u64()].clone()) } else { .None }
+        .None => .None
+    }
+    let .Some(mat) = mat_opt else { return (raw, 0.5f32) }
+
+    // Procedural preset modulation (seamless in 3D space).
+    let preset = std.text.lower(mat.preset ?? mat.name)
+    let wear = mat_num(mat, "wear", 0.0f32)
+    let dirt = mat_num(mat, "dirt", 0.0f32)
+    let h = 0.5f32
+    if preset.contains("wood") || preset.contains("oak") || preset.contains("walnut") || preset.contains("plank") {
+        let ring = std.f32.sin((px * 22.0f32 + fbm3(px * 4.0f32, py * 18.0f32, pz * 4.0f32) * 5.0f32) * 3.14159f32) * 0.5f32 + 0.5f32
+        let fine = noise3(px * 60.0f32, py * 10.0f32, pz * 60.0f32)
+        let grain = ring * 0.7f32 + fine * 0.3f32
+        let mul = 0.82f32 + grain * 0.32f32
+        raw.color = Vec3.new(raw.color.x * mul, raw.color.y * mul, raw.color.z * mul)
+        raw.rough = pe_math.f32_clamp(raw.rough + (grain - 0.5f32) * 0.14f32, 0.15f32, 0.98f32)
+        h = 0.4f32 + grain * 0.25f32
+    } else if preset.contains("brick") {
+        let row = std.f32.floor(py / 0.075f32)
+        let shift = if (row.to_i32() & 1i32) != 0i32 { 0.11f32 } else { 0.0f32 }
+        let u = ((px + pz + shift) % 0.22f32 + 0.22f32) % 0.22f32
+        let v = ((py % 0.075f32) + 0.075f32) % 0.075f32
+        let mortar = u < 0.012f32 || v < 0.010f32
+        if mortar {
+            let mc = json_color_linear(mat.settings.get_cloned("mortar"), kernel.preview.hex(0x7c756c))
+            raw.color = mc
+            raw.rough = 0.95f32
+            h = 0.2f32
+        } else {
+            let vary = 0.85f32 + fbm3(px * 12.0f32, py * 12.0f32, pz * 12.0f32) * 0.30f32
+            raw.color = Vec3.new(raw.color.x * vary, raw.color.y * vary, raw.color.z * vary)
+            h = 0.65f32 + (vary - 1.0f32) * 0.2f32
+        }
+    } else if raw.metal > 0.5f32 || preset.contains("steel") || preset.contains("iron") || preset.contains("brass") || preset.contains("metal") {
+        let brush = noise3(px * 90.0f32, py * 12.0f32, pz * 90.0f32)
+        let mul = 0.90f32 + brush * 0.18f32
+        raw.color = Vec3.new(raw.color.x * mul, raw.color.y * mul, raw.color.z * mul)
+        raw.rough = pe_math.f32_clamp(raw.rough + (brush - 0.5f32) * 0.12f32, 0.05f32, 0.95f32)
+        h = 0.45f32 + brush * 0.10f32
+    } else if preset.contains("stone") || preset.contains("rock") || preset.contains("concrete") || preset.contains("plaster") {
+        let f = fbm3(px * 10.0f32, py * 10.0f32, pz * 10.0f32)
+        let mul = 0.80f32 + f * 0.38f32
+        raw.color = Vec3.new(raw.color.x * mul, raw.color.y * mul, raw.color.z * mul)
+        raw.rough = pe_math.f32_clamp(raw.rough + (f - 0.5f32) * 0.18f32, 0.2f32, 1.0f32)
+        h = 0.3f32 + f * 0.4f32
+    } else if preset.contains("fabric") || preset.contains("cloth") || preset.contains("leather") {
+        let weave = (std.f32.sin(px * 180.0f32) * std.f32.sin(pz * 180.0f32)) * 0.5f32 + 0.5f32
+        let mul = 0.90f32 + weave * 0.18f32
+        raw.color = Vec3.new(raw.color.x * mul, raw.color.y * mul, raw.color.z * mul)
+        h = 0.45f32 + weave * 0.12f32
+    } else {
+        let f = noise3(px * 16.0f32, py * 16.0f32, pz * 16.0f32)
+        let mul = 0.94f32 + f * 0.12f32
+        raw.color = Vec3.new(raw.color.x * mul, raw.color.y * mul, raw.color.z * mul)
+        h = 0.48f32 + f * 0.04f32
+    }
+
+    if wear > 0.0f32 {
+        let w = pe_math.f32_clamp(edge_mask * wear, 0.0f32, 1.0f32)
+        raw.color = kernel.single.lerp(raw.color, raw.color * 1.25f32 + Vec3.splat(0.06f32), w * 0.5f32)
+        raw.rough = pe_math.f32_clamp(raw.rough - w * 0.15f32, 0.05f32, 1.0f32)
+    }
+    if dirt > 0.0f32 {
+        let d = pe_math.f32_clamp((corner_mask * 0.7f32 + (1.0f32 - height_frac) * 0.3f32) * dirt, 0.0f32, 1.0f32)
+        raw.color = kernel.single.lerp(raw.color, kernel.preview.hex(0x282118), d * 0.65f32)
+        raw.rough = pe_math.f32_clamp(raw.rough + d * 0.35f32, 0.05f32, 1.0f32)
+    }
+
+    // If inspecting base layer alone, stop before applying material layers.
+    if only is .Some(.Layer(lname)) {
+        if lname == "${mat.name}.base" || lname == "base" {
+            return (raw, h)
+        }
+    }
+
+    // Apply material layers in order.
+    if mat.settings.get_cloned("layers") is .Some(.List { items }) {
+        let n_noise = fbm3(px * 9.0f32 + 7.1f32, py * 9.0f32 + 3.7f32, pz * 9.0f32 + 13.3f32)
+        for li in 0u64..items.len() {
+            let layer = items[li]
+            let lname = match layer.get_view("name") { .Some(.Str { value }) => value.clone(), _ => "" }
+            let amount = match layer.get_view("amount") {
+                .Some(.Number { value }) => ((try std.num.parse_f64(value.text)).ok() ?? 1.0).to_f32()
+                _ => 1.0f32
+            }
+            let uneven = match layer.get_view("uneven") {
+                .Some(.Number { value }) => ((try std.num.parse_f64(value.text)).ok() ?? 0.0).to_f32()
+                _ => 0.0f32
+            }
+            // Compute coverage weight from `on` and `except`.
+            let cover = 1.0f32
+            if layer.get_view("on") is .Some(on_v) {
+                cover = eval_layer_rule(on_v, edge_mask, corner_mask, height_frac, up_mask, p.y.to_f32())
+            }
+            if layer.get_view("except") is .Some(ex_v) {
+                let ex = eval_layer_rule(ex_v, edge_mask, corner_mask, height_frac, up_mask, p.y.to_f32())
+                cover = cover * (1.0f32 - ex)
+            }
+            if uneven > 0.0f32 {
+                cover = pe_math.f32_clamp(cover * (1.0f32 - uneven * 0.6f32 + n_noise * uneven * 0.9f32), 0.0f32, 1.0f32)
+            }
+            let w = pe_math.f32_clamp(cover * amount, 0.0f32, 1.0f32)
+
+            let matches_target = |t: str| -> bool { t == lname || t == "${mat.name}.${lname}" }
+            if only is .Some(.Mask(t)) {
+                if matches_target(t) {
+                    return (kernel.finish.Raw { color: Vec3.splat(w), rough: 0.9f32, metal: 0.0f32, height: 0.5f32, sky: 1.0f32, glow: Vec3.ZERO }, 0.5f32)
+                }
+            }
+            let col_opt: Option<std.json.Value> = match layer.get_view("color") { .Some(cv) => .Some(cv.to_owned()), .None => .None }
+            let lc = json_color_linear(col_opt, raw.color)
+            let lr = match layer.get_view("roughness") {
+                .Some(.Number { value }) => ((try std.num.parse_f64(value.text)).ok() ?? raw.rough.to_f64()).to_f32()
+                _ => raw.rough
+            }
+            let lm = match layer.get_view("metallic") {
+                .Some(.Number { value }) => ((try std.num.parse_f64(value.text)).ok() ?? raw.metal.to_f64()).to_f32()
+                _ => match layer.get_view("metal") {
+                    .Some(.Number { value }) => ((try std.num.parse_f64(value.text)).ok() ?? raw.metal.to_f64()).to_f32()
+                    _ => if layer.get_view("preset") is .Some(.Str { value }) { if value == "paint" { 0.0f32 } else { raw.metal } } else { raw.metal }
+                }
+            }
+            if only is .Some(.Layer(t)) {
+                if matches_target(t) {
+                    let bg = Vec3.splat(0.18f32)
+                    return (kernel.finish.Raw { color: kernel.single.lerp(bg, lc, w), rough: lr, metal: lm, height: 0.5f32, sky: 1.0f32, glow: Vec3.ZERO }, 0.5f32)
+                }
+            }
+            raw.color = kernel.single.lerp(raw.color, lc, w)
+            raw.rough = raw.rough + (lr - raw.rough) * w
+            raw.metal = raw.metal + (lm - raw.metal) * w
+        }
+    }
+    raw.height = h
+    (raw, h)
+}
+
+@deterministic
+priv fn eval_layer_rule(v: std.json.Value, edge_m: f32, corner_m: f32, height_f: f32, up_m: f32, world_y: f32) -> f32 {
+    match v {
+        .List { items } => {
+            let best = 0.0f32
+            for ii in 0u64..items.len() {
+                let c = eval_layer_rule(items[ii], edge_m, corner_m, height_f, up_m, world_y)
+                if c > best { best = c }
+            }
+            best
+        }
+        .Object { .. } => {
+            let strength = match v.get_view("strength") {
+                .Some(.Number { value }) => ((try std.num.parse_f64(value.text)).ok() ?? 1.0).to_f32()
+                _ => 1.0f32
+            }
+            let mask = 0.0f32
+            if v.get_view("edges") is .Some(_) { mask = pe_math.f32_max(mask, edge_m) }
+            if v.get_view("corners") is .Some(_) || v.get_view("cavities") is .Some(_) { mask = pe_math.f32_max(mask, corner_m) }
+            if v.get_view("slope") is .Some(sv) {
+                let s = match sv {
+                    .Str { value } => if value == "top" { up_m } else if value == "bottom" { 1.0f32 - up_m } else { 1.0f32 - std.f32.abs(up_m - 0.5f32) * 2.0f32 }
+                    _ => up_m
+                }
+                mask = pe_math.f32_max(mask, pe_math.f32_clamp((s - 0.35f32) * 2.0f32, 0.0f32, 1.0f32))
+            }
+            if v.get_view("below") is .Some(.Number { value }) {
+                let y0 = ((try std.num.parse_f64(value.text)).ok() ?? 0.05).to_f32()
+                let w = match v.get_view("width") { .Some(.Number { value: wv }) => ((try std.num.parse_f64(wv.text)).ok() ?? 0.1).to_f32(), _ => 0.1f32 }
+                mask = pe_math.f32_max(mask, pe_math.f32_clamp(1.0f32 - (world_y - y0) / pe_math.f32_max(w, 0.01f32), 0.0f32, 1.0f32))
+            }
+            if v.get_view("above") is .Some(.Number { value }) {
+                let y0 = ((try std.num.parse_f64(value.text)).ok() ?? 0.5).to_f32()
+                let w = match v.get_view("width") { .Some(.Number { value: wv }) => ((try std.num.parse_f64(wv.text)).ok() ?? 0.1).to_f32(), _ => 0.1f32 }
+                mask = pe_math.f32_max(mask, pe_math.f32_clamp((world_y - y0) / pe_math.f32_max(w, 0.01f32), 0.0f32, 1.0f32))
+            }
+            if v.get_view("height") is .Some(_) { mask = pe_math.f32_max(mask, height_f) }
+            if v.get_view("near") is .Some(_) { mask = pe_math.f32_max(mask, 0.45f32) }
+            pe_math.f32_clamp(mask * strength, 0.0f32, 1.0f32)
+        }
+        _ => 0.5f32
+    }
+}
+
+/// Evaluate decals on a part at local point `p`, returning optional `(color, rough, metal, glow, alpha)`.
+@deterministic
+priv fn sample_decals_local(
+    decals: [kernel.Decal],
+    p: DVec3,
+    n: DVec3,
+    images: std.BTreeMap<str, art.RgbaImage>,
+) -> Option<(Vec3, f32, f32, Vec3, f32)> {
+    for d in decals {
+        if DVec3.dot(n, d.frame.normal) < 0.25 { continue }
+        let rel = p - d.frame.point
+        let depth = std.f64.abs(DVec3.dot(rel, d.frame.normal))
+        let img_dim: Option<[u64; 2]> = match d.look.image {
+            .Some(name) => match images.get_view(name) { .Some(im) => .Some([im.width.to_u64(), im.height.to_u64()]), .None => .None }
+            .None => .None
+        }
+        let h = kernel.finish.half(d.look, img_dim)
+        if depth > kernel.finish.depth_under(h) { continue }
+        let u = DVec3.dot(rel, d.frame.u) / kernel.max(h.x, 1.0e-6)
+        let v = DVec3.dot(rel, d.frame.v) / kernel.max(h.y, 1.0e-6)
+        if std.f64.abs(u) > 1.0 || std.f64.abs(v) > 1.0 { continue }
+        let dc = json_color_linear(if d.look.color is .Some(c) { .Some(std.json.Value.Str { value: c.clone() }) } else { .None }, kernel.preview.hex(0xe8c43a))
+        // Image decal
+        if d.look.image is .Some(name) {
+            if images.get_view(name) is .Some(im) {
+                let px = std.num.clamp(((u * 0.5 + 0.5) * im.width.to_f64()).to_u64(), 0u64, im.width.to_u64() - 1u64)
+                let py = std.num.clamp(((0.5 - v * 0.5) * im.height.to_f64()).to_u64(), 0u64, im.height.to_u64() - 1u64)
+                let off = (py * im.width.to_u64() + px) * 4u64
+                let a = im.rgba[off + 3u64].to_f32() / 255.0f32
+                if a > 0.05f32 {
+                    let c = Vec3.new(
+                        kernel.preview.linear(im.rgba[off].to_f32() / 255.0f32),
+                        kernel.preview.linear(im.rgba[off + 1u64].to_f32() / 255.0f32),
+                        kernel.preview.linear(im.rgba[off + 2u64].to_f32() / 255.0f32),
+                    )
+                    return .Some((c, 0.45f32, 0.0f32, Vec3.ZERO, a))
+                }
+            }
+            continue
+        }
+        // Sign decal
+        if d.look.sign is .Some(s) {
+            let hit = match s {
+                .Stripe => std.f64.abs(v) < 0.7
+                .Hazard => (std.f64.floor((u + v) * 3.0).to_i32() & 1i32) == 0i32
+                .Warning => v > -0.75 && std.f64.abs(u) < (0.85 - (v + 0.75) * 0.52)
+                .Circle | .Screw => u * u + v * v < 0.85
+                .Arrow => (std.f64.abs(u) < 0.25 && v < 0.2) || (v >= 0.2 && std.f64.abs(u) < (1.0 - v) * 1.1)
+                .Panel | .Vent => std.f64.abs(u) < 0.88 && std.f64.abs(v) < 0.88
+            }
+            if hit { return .Some((dc, 0.4f32, 0.0f32, Vec3.ZERO, 0.95f32)) }
+            continue
+        }
+        // Text decal (simple crisp band)
+        if d.look.text is .Some(_) {
+            if std.f64.abs(v) < 0.75 && std.f64.abs(u) < 0.92 {
+                return .Some((dc, 0.4f32, 0.0f32, Vec3.ZERO, 0.9f32))
+            }
+        }
+    }
+    .None
+}
+
+/// Synthesize procedural PBR textures and UV atlas for `model`, attaching `model.finish`.
+/// Respects `quality_edge` cap, recipe `finish.atlas`, and optional `only` (`Layer` / `Mask`).
+pub fn finish_model(
+    mut model: kernel.Model,
+    doc_finish: Map<str, std.json.Value>,
+    quality_edge: u32,
+    decal_pngs: std.BTreeMap<str, Vec<u8>>,
+    only: Option<kernel.finish.Only>,
+) fails { kernel.Fault } {
+    model.finish=.None
+    if doc_finish.get_cloned("bake") is .Some(.Bool {value}) && !value {return}
+    let plain=model.materials.len().to_u32()
+    for i in 0..model.parts.len() {
+        if model.parts[i].material is .None && !model.parts[i].decals.is_empty() {
+            if plain.to_u64()==model.materials.len() {model.materials.push(recipe.DocMaterial {name:"plain"})}
+            model.parts[i].material=.Some(plain)
+        }
+    }
+    let textured:Vec<bool>=[]
+    for i in 0..model.materials.len() {
+        let m=model.materials[i]
+        textured.push(m.shared is .None && m.family()!=.Eye && m.family()!=.Glass && !model.look(.Some(i.to_u32())).clear())
+    }
+    // Recipe settings use JSON numbers, including the integral spelling 256.0.
+    let asked_atlas: Option<u32> = if doc_finish.get_cloned("atlas") is .Some(value) && value.as_f64() is .Some(n) {
+        .Some(kernel.clamp(n,256.0,4096.0).to_u32())
+    } else {.None}
+    let (uvs,span,area)=model_atlas(model,doc_finish,textured.view_of(),asked_atlas)?
+    if area<=0.0 {return}
+    validate_only_selector(model,only.clone())?
+    let wanted=asked_atlas ?? atlas_resolution(model,area,quality_edge)
+    let render_edge = std.num.min(wanted, quality_edge)
+    let edge = 64u64
+    while edge * 2u64 <= render_edge.to_u64() { edge *= 2u64 }
+
+    // Decode any decal PNG images once.
+    let decoded_decals = std.BTreeMap.new<str, art.RgbaImage>()
+    decal_pngs.for_each { k, raw =>
+        if (try art.png_decode_rgba(raw.view_of())) is .Ok(im) {
+            decoded_decals.insert(k.clone(), move im)
+        }
+    }
+
+    let n_texels = edge * edge
+    let raw_buf: Vec<kernel.finish.Raw> = [kernel.finish.Raw.NONE for _ in 0u64..n_texels]
+    let heights: Vec<f32> = Vec.filled<f32>(n_texels, 0.5f32)
+    let seen: Vec<bool> = Vec.filled<bool>(n_texels, false)
+
+    let bounds = model.bounds() ?? kernel.Bounds { min: DVec3.ZERO, max: DVec3.ONE }
+    let world = model.rest()
+    let bmin_y = bounds.min.y
+    let bsize_y = kernel.max(bounds.size().y, 1.0e-6)
+
+    // Rasterize every triangle into UV atlas space.
+    for pi in 0u64..model.parts.len() {
+        let part = model.parts[pi]
+        let solid = part.solid
+        let w = world[pi]
+        let p_uvs = uvs[pi]
+        if p_uvs.is_empty() {continue}
+        let p_bounds = solid.bounds() ?? kernel.Bounds { min: DVec3.ZERO, max: DVec3.ONE }
+        let p_half = p_bounds.size() * 0.5
+        let p_mid = p_bounds.center()
+        for t in 0u64..solid.triangles.len() {
+            if !textured_face(part,solid.owner[t].to_u64(),textured.view_of()) {continue}
+            let tri_uv = p_uvs[t]
+            let c = solid.corners(t)
+            let n_local = solid.normal(t)
+            let n_world = kernel.normalize_or(w.vector(n_local), DVec3.Y)
+            let mat_idx = part.paint(solid.owner[t].to_u64())
+            let x0 = tri_uv[0u64][0u64] * edge.to_f32()
+            let y0 = tri_uv[0u64][1u64] * edge.to_f32()
+            let x1 = tri_uv[1u64][0u64] * edge.to_f32()
+            let y1 = tri_uv[1u64][1u64] * edge.to_f32()
+            let x2 = tri_uv[2u64][0u64] * edge.to_f32()
+            let y2 = tri_uv[2u64][1u64] * edge.to_f32()
+            let min_x = std.num.clamp(std.f32.floor(pe_math.f32_min(x0, pe_math.f32_min(x1, x2))).to_i64(), 0i64, edge.to_i64() - 1i64).to_u64()
+            let max_x = std.num.clamp(std.f32.ceil(pe_math.f32_max(x0, pe_math.f32_max(x1, x2))).to_i64(), 0i64, edge.to_i64() - 1i64).to_u64()
+            let min_y = std.num.clamp(std.f32.floor(pe_math.f32_min(y0, pe_math.f32_min(y1, y2))).to_i64(), 0i64, edge.to_i64() - 1i64).to_u64()
+            let max_y = std.num.clamp(std.f32.ceil(pe_math.f32_max(y0, pe_math.f32_max(y1, y2))).to_i64(), 0i64, edge.to_i64() - 1i64).to_u64()
+            let denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+            if std.f32.abs(denom) < 1.0e-7f32 {continue}
+            for py in min_y..=max_y {
+                for px in min_x..=max_x {
+                    let sx = px.to_f32() + 0.5f32
+                    let sy = py.to_f32() + 0.5f32
+                    let w0 = ((y1 - y2) * (sx - x2) + (x2 - x1) * (sy - y2)) / denom
+                    let w1 = ((y2 - y0) * (sx - x2) + (x0 - x2) * (sy - y2)) / denom
+                    let w2 = 1.0f32 - w0 - w1
+                    if w0 < -0.05f32 || w1 < -0.05f32 || w2 < -0.05f32 { continue }
+                    let p_loc = c[0u64] * w0.to_f64() + c[1u64] * w1.to_f64() + c[2u64] * w2.to_f64()
+                    let p_w = w.point(p_loc)
+                    // Geometric edge & corner proximity heuristic in part space.
+                    let dx = if p_half.x > 1.0e-5 { std.f64.abs(p_loc.x - p_mid.x) / p_half.x } else { 0.0 }
+                    let dy = if p_half.y > 1.0e-5 { std.f64.abs(p_loc.y - p_mid.y) / p_half.y } else { 0.0 }
+                    let dz = if p_half.z > 1.0e-5 { std.f64.abs(p_loc.z - p_mid.z) / p_half.z } else { 0.0 }
+                    let near_axes = (if dx > 0.85 { 1.0f32 } else { 0.0f32 }) + (if dy > 0.85 { 1.0f32 } else { 0.0f32 }) + (if dz > 0.85 { 1.0f32 } else { 0.0f32 })
+                    let edge_m = pe_math.f32_clamp((near_axes - 1.0f32) * 0.7f32, 0.0f32, 1.0f32)
+                    let corner_m = pe_math.f32_clamp((1.0f32 - edge_m) * (1.0f32 - ((p_w.y - bmin_y) / bsize_y).to_f32()) * 0.5f32, 0.0f32, 1.0f32)
+                    let h_frac = kernel.clamp((p_w.y - bmin_y) / bsize_y, 0.0, 1.0).to_f32()
+                    let (sample, sh) = sample_material_3d(model, mat_idx, p_w, n_world, edge_m, corner_m, h_frac, only.clone())
+                    if only is .None && !part.decals.is_empty() {
+                        if sample_decals_local(part.decals.view_of(), p_loc, n_local, decoded_decals) is .Some((dc, dr, dm, dg, da)) {
+                            sample.color = kernel.single.lerp(sample.color, dc, da)
+                            sample.rough = sample.rough + (dr - sample.rough) * da
+                            sample.metal = sample.metal + (dm - sample.metal) * da
+                            sample.glow = sample.glow + dg * da
+                        }
+                    }
+                    let idx = py * edge + px
+                    raw_buf[idx] = sample
+                    heights[idx] = sh
+                    seen[idx] = true
+                }
+            }
+        }
+    }
+
+    // Derive tangent-space normals from height field via Sobel/central difference.
+    let normals: Vec<Vec3> = Vec.with_capacity<Vec3>(n_texels)
+    for y in 0u64..edge {
+        for x in 0u64..edge {
+            let xm = if x > 0u64 { x - 1u64 } else { 0u64 }
+            let xp = if x + 1u64 < edge { x + 1u64 } else { edge - 1u64 }
+            let ym = if y > 0u64 { y - 1u64 } else { 0u64 }
+            let yp = if y + 1u64 < edge { y + 1u64 } else { edge - 1u64 }
+            let gx = (heights[y * edge + xp] - heights[y * edge + xm]) * 1.6f32
+            let gy = (heights[yp * edge + x] - heights[ym * edge + x]) * 1.6f32
+            normals.push(kernel.single.normalize_or(Vec3.new(-gx, -gy, 1.0f32), Vec3.Z))
+        }
+    }
+
+    let img = kernel.finish.Image.new(edge, raw_buf.view_of(), normals.view_of(), |i: u64| -> bool { seen[i] })
+    let n_mats = model.materials.len()
+    let lights = [img.glows() for _ in 0u64..n_mats]
+    let coats = [kernel.finish.Coat.NONE.clone() for _ in 0u64..model.parts.len()]
+    let texel_m = span / kernel.max(edge.to_f64(), 1.0)
+
+    model.finish = .Some(kernel.finish.Finish {
+        uvs: move uvs
+        textured: move textured
+        lights: move lights
+        bright: if img.glows() { 1.0f32 } else { 0.0f32 }
+        image: move img
+        tiles: []
+        repeating: []
+        coats: move coats
+        texel: texel_m
+        wanted
+        masks: .None
+        brush: .None
+        idle: []
+        fine: []
+        held: .None
+    })
+}
+
+/// Encode the complete portable material stream expected by scene cooking.
+/// Both authoring and player consume the same 64/256/512 stack with an
+/// optional finer tile or virtual pages for large atlases.
+pub fn encode_finish_mat1(img: kernel.finish.Image, slot: u32) -> Vec<u8> fails {pe_plugin.PluginError} {
+    let source=img.levels[0]
+    let edge=source.size.to_u32()
+    let color=Vec.with_capacity<u8>(source.size*source.size*4)
+    let response=Vec.with_capacity<u8>(source.size*source.size*4)
+    for tex in source.list {
+        color.push(tex[0][0]); color.push(tex[0][1]); color.push(tex[0][2]); color.push(255u8)
+        response.push(tex[1][0]); response.push(tex[1][1]); response.push(tex[2][1]); response.push(tex[2][2])
+    }
+    let spec=art.SurfaceEncodeSpec {
+        slot, flags:art.MAT_FLAG_MODEL, texture_edge:std.num.max(edge,512u32), force_virtual:false, relief:false
+    }
+    art.vt_encode_surface_stream(spec,edge,edge,color,response) catch {
+        why=>fail pe_plugin.refused("texture_failed","Could not encode the model texture. ${why}","{}")
+    }
+}

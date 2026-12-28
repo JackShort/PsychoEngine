@@ -60,6 +60,18 @@ pub const OFF_FRAME_PREV_EYE: u64    = 27584u64
 pub struct Lens {
     pub eye: pe_math.Vec3
     pub target: pe_math.Vec3
+    pub up: Option<pe_math.Vec3> = .None
+    pub probe_target: Option<pe_math.Vec3> = .None
+    /// Focus distance for live inspection, or an explicit offline camera.
+    pub focus: f32 = 0.0f32
+    pub film: Option<FilmCamera> = .None
+    /// Rays per probe when a frame integrates lighting on its own.
+    pub rays: u32 = 0u32
+    /// Include only tags in [first,last], optionally restricted to cloth.
+    pub mask: [u32; 4] = [0u32; 4]
+    pub directed_clip: bool = false
+    /// Shared centre and minimum near cascade width for a multi-camera frame.
+    light_anchor: Option<(pe_math.Vec3, f32)> = .None
     /// Vertical angle of view in degrees
     pub fov: f32 = 49.0f32
     /// Turn around the line of sight in radians
@@ -70,6 +82,14 @@ pub struct Lens {
     pub width: u32
     pub height: u32
     pub seconds: f32 = 0.0f32
+    /// A tracked display supplies its own orientation and asymmetric frustum.
+    pub orientation: Option<pe_math.Quat> = .None
+    pub tangents: Option<[f32; 4]> = .None
+    pub viewmodel_fov: Option<f32> = .None
+    pub viewmodel_near: Option<f32> = .None
+    pub viewmodel: Option<bool> = .None
+    /// A mono display correction applied after resolving the rig and before drawing.
+    pub look_preview: Option<LookPreview> = .None
 }
 
 /// The light of the sky at a time and height, solved on the processor.
@@ -125,8 +145,12 @@ pub struct Sight {
 priv fn clamped(x: f32, lo: f32, hi: f32) -> f32 { pe_math.f32_clamp(x, lo, hi) }
 
 /// The sideways and upward axis of a camera that looks along `dir`.
-priv fn axes(dir: pe_math.Vec3, roll: f32) -> (pe_math.Vec3, pe_math.Vec3) {
-    let world_up = if std.f32.abs(dir.y) > 0.9999f32 { pe_math.Vec3.new(0.0f32, 0.0f32, if dir.y > 0.0f32 { 1.0f32 } else { -1.0f32 }) } else { pe_math.Vec3.unit_y() }
+pub fn lens_axes(dir: pe_math.Vec3, roll: f32, axis: Option<pe_math.Vec3>) -> (pe_math.Vec3, pe_math.Vec3) {
+    let world_up = if std.f32.abs(dir.y) > 0.99995f32 { pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32) } else { pe_math.Vec3.unit_y() }
+    if axis is .Some(v) {
+        let unit = v.normalize_or_zero()
+        if dir.cross(unit).length_squared() > 1e-8f32 { world_up = unit }
+    }
     let side = dir.cross(world_up).normalize()
     let up = side.cross(dir)
     let (s, c) = (std.f32.sin(roll), std.f32.cos(roll))
@@ -138,34 +162,41 @@ priv fn axes(dir: pe_math.Vec3, roll: f32) -> (pe_math.Vec3, pe_math.Vec3) {
 pub fn Lens.sight(l: Lens) -> Sight { l.sight_beside(pe_math.Vec2.new(0.0f32, 0.0f32)) }
 
 /// The same with the picture moved by `aside`, of which two are its width or height.
-pub fn Lens.sight_beside(l: Lens, aside: pe_math.Vec2) -> Sight {
+pub fn Lens.camera_view(l: Lens) -> pe_math.Mat4 {
     let dir = l.target.sub(l.eye).normalize()
-    let (side, up) = axes(dir, l.roll)
-    let view = pe_math.Mat4.from_cols(
+    let (side, up) = lens_axes(dir, l.roll, l.up)
+    if l.orientation is .Some(q) {
+        let turn = q.normalize()
+        side = turn.mul_vec3(pe_math.Vec3.new(1.0f32, 0.0f32, 0.0f32))
+        up = turn.mul_vec3(pe_math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+        dir = turn.mul_vec3(pe_math.Vec3.new(0.0f32, 0.0f32, -1.0f32))
+    }
+    pe_math.Mat4.from_cols(
         pe_math.Vec4.new(side.x, up.x, -dir.x, 0.0f32),
         pe_math.Vec4.new(side.y, up.y, -dir.y, 0.0f32),
         pe_math.Vec4.new(side.z, up.z, -dir.z, 0.0f32),
         pe_math.Vec4.new(-side.dot(l.eye), -up.dot(l.eye), dir.dot(l.eye), 1.0f32),
     )
+}
+
+pub fn Lens.sight_beside(l: Lens, aside: pe_math.Vec2) -> Sight {
+    let view = l.camera_view()
     let angle = clamped(l.fov, 5.0f32, 155.0f32) * (std.f32.PI / 180.0f32)
-    let proj = perspective_reverse_rh(angle, l.width.to_f32() / l.height.to_f32(), l.near, l.far)
-    let right = side.scale(1.0f32 / proj.x_axis.x)
-    let above = up.scale(1.0f32 / proj.y_axis.y)
-    let origin = l.eye.extend(1.0f32)
-    let far_share = 1.0f32 / l.far
-    let middle = dir.sub(right.scale(aside.x)).sub(above.scale(aside.y))
-    let inverse = pe_math.Mat4.from_cols(
-        right.extend(0.0f32),
-        above.extend(0.0f32),
-        origin.scale(1.0f32 / l.near - far_share),
-        middle.extend(0.0f32).add(origin.scale(far_share)),
-    )
+    let proj = match l.tangents {
+        .Some(sides) => off_axis_reverse_z(sides, l.near, l.far)
+        .None => perspective_reverse_rh(angle, l.width.to_f32() / l.height.to_f32(), l.near, l.far)
+    }
+    let (inverse, middle) = inverse_clip_reverse_z(view, proj, aside, l.eye, l.near, l.far)
+    let pixels = match l.tangents {
+        .Some(sides) => l.height.to_f32() / (sides[3u64] - sides[2u64])
+        .None => l.height.to_f32() / (2.0f32 * std.f32.tan(angle * 0.5f32))
+    }
     let moved = pe_math.Mat4.from_cols(
         pe_math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 0.0f32), pe_math.Vec4.new(0.0f32, 1.0f32, 0.0f32, 0.0f32),
         pe_math.Vec4.new(0.0f32, 0.0f32, 1.0f32, 0.0f32), pe_math.Vec4.new(aside.x, aside.y, 0.0f32, 1.0f32),
     )
     let clip = proj.mul_mat4(view)
-    Sight { clip: if aside.x == 0.0f32 && aside.y == 0.0f32 { clip } else { moved.mul_mat4(clip) }, inverse, direction: middle, pixels: l.height.to_f32() / (2.0f32 * std.f32.tan(angle * 0.5f32)) }
+    Sight { clip: if aside.x == 0.0f32 && aside.y == 0.0f32 { clip } else { moved.mul_mat4(clip) }, inverse, direction: middle, pixels }
 }
 
 /// The block for a picture that stands alone: nothing is carried over from a picture before it.
@@ -186,6 +217,7 @@ fn frame_of(lens: Lens, s: Sight, sky: SkyLight, now: Conditions) -> FrameBlock 
     f.row(OFF_FRAME_LENS, pe_math.Vec4.new(s.pixels, 0.0f32, 0.0f32, 1.0f32))
     // The compact path is off, everything starts afresh, and no light bounces.
     f.words(OFF_FRAME_SETTINGS, [0u32, 1u32, 0u32, 3u32])
+    f.words(OFF_FRAME_MASK, lens.mask)
     f.row(OFF_FRAME_AUX, pe_math.Vec4.new(0.0f32, 1.0f32, 0.0f32, 0.0f32))
     // The mean colours of ground without layers, for the light that it sends back.
     let valley = now.land.w > 0.5f32
@@ -208,7 +240,7 @@ fn frame_of(lens: Lens, s: Sight, sky: SkyLight, now: Conditions) -> FrameBlock 
     f.words(OFF_FRAME_SHADING, [2u32, 0u32, 0u32, 0u32])
     f.words(OFF_FRAME_CASCADE, [2u32, 0u32, 0u32, 0u32])
     f.row(OFF_FRAME_CLIP_PLANES, pe_math.Vec4.new(lens.near, lens.far, 1.0f32 / lens.near, 1.0f32 / lens.far))
-    f.row(OFF_FRAME_CAMERA_DIR, s.direction.extend(0.0f32))
+    f.row(OFF_FRAME_CAMERA_DIR, s.direction.extend(if lens.directed_clip { 1.0f32 } else { 0.0f32 }))
     f
 }
 
@@ -228,6 +260,10 @@ pub struct Onward {
     pub shown: [u32; 2]
     /// 0 for bounced light, 1 without what it sends on, 2 to hold it, 3 without any
     pub bounce: u32 = 3u32
+    /// Whether this picture renders on a compact profile (`f.settings.x`)
+    pub compact: bool = false
+    /// Diagnostic debug view (`0` = lit picture, `1`..`24` = linear debug views in `main.wgsl`, `f.settings.z`)
+    pub debug: u32 = 0u32
 }
 
 /// Least share of a new picture, `pictures` after a cut. The first ones get a plain average, which
@@ -267,10 +303,11 @@ fn next_frame(lens: Lens, sky: SkyLight, now: Conditions, of: Onward, last: Fram
     f.row(OFF_FRAME_EXPOSURE_CTRL, now.adapts)
     f.row(OFF_FRAME_MOTION_CTRL, now.streaks.truncate().extend(settling(of.settled, tsr_jitter_phases(of.scale))))
     f.word(OFF_FRAME_COUNTS + 12u64, of.lit)
-    f.words(OFF_FRAME_SETTINGS, [0u32, if of.fresh { 1u32 } else { 0u32 }, 0u32, of.bounce])
+    f.words(OFF_FRAME_SETTINGS, [if of.compact { 1u32 } else { 0u32 }, if of.fresh { 1u32 } else { 0u32 }, of.debug, of.bounce])
     let (before, aim, planes) = (last.row_at(OFF_FRAME_LENS), last.row_at(OFF_FRAME_VIEW).truncate(), last.row_at(OFF_FRAME_CLIP_PLANES))
     let depth_moved = std.f32.abs(planes.x - lens.near) > 1e-6f32 || std.f32.abs(planes.y - lens.far) > 1e-4f32 || eye.distance(old.truncate()) > 0.25f32 || lens.target.distance(aim) > 0.35f32
-    f.row(OFF_FRAME_AUX, pe_math.Vec4.new(0.0f32, if depth_moved { 1.0f32 } else { 0.0f32 }, before.y, before.z))
+    let offline = lens.film is .Some(_)
+    f.row(OFF_FRAME_AUX, pe_math.Vec4.new(if offline { -1.0f32 } else { lens.focus }, if offline || depth_moved { 1.0f32 } else { 0.0f32 }, before.y, before.z))
     let air = last.row_at(OFF_FRAME_AIR_REACH)
     f.row(OFF_FRAME_AIR_REACH, pe_math.Vec4.new(0.0f32, air.x, 0.0f32, 0.0f32))
     if of.fresh { return f }

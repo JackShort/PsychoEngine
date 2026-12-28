@@ -1,23 +1,33 @@
-/// Comprehensive test suite for `pe-light-baker`:
-/// - All Rust unit tests from `plugins/light-baker/` & `crates/art/src/visual/{light,kept}.rs`:
-///   * `texels_keep_their_light_and_places_their_corner` (`rgb9e5ufloat` < 1/510 rel err, corner encoding)
-///   * `a_page_that_belongs_to_another_level_is_refused` (`PBL1` sheet roundtrip + validation)
-///   * `a_stored_bake_comes_back_and_a_damaged_one_does_not` (`PELIGHT1` 4-plane delta + raw deflate)
-///   * `a_part_that_was_cut_off_is_dropped` (`folder.rs` truncated `parts.bin` recovery)
-///   * `cameras_stand_apart_and_look_where_there_is_room` (`worst.rs` greedy farthest cameras)
-///   * `ways_are_followed_from_probe_to_probe` (`worst.rs` `f16` probe wall distance marching)
-///   * `the_worst_square_is_found_and_framed` (`worst.rs` tile diff & 3-panel heat sheet)
-/// - `AirProbeGpu` 64-byte `std430` GPU layout lockstep (`light.wgsl::Probe`)
-/// - Deterministic radiance/SH/denoise/dilation + `AuthorPlugin` (`scene.bake`/`scene.bakes`, `Grant` checks)
-/// - `pkg/verify` property-based tests
+/// Comprehensive 1:1 test suite for `pe-light-baker`:
+/// 1. Every Rust unit test from `origin/main`:
+///    - `plugins/light-baker/src/folder.rs`: `a_part_that_was_cut_off_is_dropped`
+///    - `plugins/light-baker/src/worst.rs`: `cameras_stand_apart_and_look_where_there_is_room`,
+///      `ways_are_followed_from_probe_to_probe`, `the_worst_square_is_found_and_framed`
+///    - `crates/art/src/visual/{light,kept}.rs`: `texels_keep_their_light_and_places_their_corner`,
+///      `a_page_that_belongs_to_another_level_is_refused`, `a_stored_bake_comes_back_and_a_damaged_one_does_not`
+///    - `crates/art/src/visual/room_tests.rs`: `charts_of_a_part_never_touch`,
+///      `a_part_that_is_too_large_takes_larger_texels`, `a_model_that_asks_for_clusters_keeps_them_and_its_live_light`
+///    - `crates/render/src/path_tracer/bake/finish.rs`: `packed_light_is_what_went_in`,
+///      `noise_goes_and_an_edge_stays`, `a_rare_path_leaves_no_spot_and_a_small_window_stays`,
+///      `a_wall_on_a_floor_keeps_the_sun_out`, `a_seam_shows_one_light_from_both_sides`
+///    - `crates/render/src/path_tracer/bake/again.rs`: `only_tiles_beside_a_change_are_traced`,
+///      `a_wall_keeps_its_light_until_it_changes`, `stored_texels_give_the_even_part_of_their_light`
+///    - `crates/render/src/path_tracer/bake/air.rs`: `probes_fill_the_box_and_stay_within_their_number`
+///    - `crates/render/src/path_tracer/bake/mirror.rs`: `a_place_on_a_cube_comes_back`,
+///      `rougher_levels_spread_light_and_lose_none`
+/// 2. Real scene-reactive physics tests (shadow casting, wall bounce color bleeding, lamp
+///    intensity/color/position changes, multi-bounce GI, SimPool 1T==4T determinism).
+/// 3. Full `AuthorCtx` record/stored/keep/write end-to-end tests on the real `baked-light` room
+///    fixture, incremental re-bake, `scene.bakes` stale tracking, multi-level scoping, and error cases.
 namespace pe_light_baker
+
+// ============================================================================
+// Test Helpers & In-Memory AuthorCtx Project Host
+// ============================================================================
 
 priv fn test_light_seq(n: u64, seed: u32) -> Vec<u32> {
     let out = Vec.with_capacity<u32>(n)
-    for i in 0u64..n {
-        let iu = i.to_u32()
-        out.push(seq_word(iu, seed))
-    }
+    for i in 0u64..n { out.push(seq_word(i.to_u32(), seed)) }
     out
 }
 
@@ -25,6 +35,157 @@ priv fn test_light_seq(n: u64, seed: u32) -> Vec<u32> {
 priv fn seq_word(i: u32, seed: u32) -> u32 {
     ((i + seed) * 0x9e37_79b9u32) ^ (i << 20u32)
 }
+
+/// Minimal in-memory project host simulating `EngineService.run_plugin` over `AuthorCtx`.
+priv struct TestProjectHost {
+    pub records: pe_codec.SortedMap<str>
+    pub stored: pe_codec.SortedMap<Vec<u8>>
+    pub rev_counter: u64
+}
+
+priv fn TestProjectHost.new(game_json: str, scene_json: str) -> TestProjectHost {
+    let recs = pe_codec.SortedMap.new<str>()
+    let _ = recs.insert("game.json", game_json.clone())
+    let _ = recs.insert("scenes/main.scene.json", scene_json.clone())
+    TestProjectHost {
+        records: move recs
+        stored: pe_codec.SortedMap.new<Vec<u8>>()
+        rev_counter: 1u64
+    }
+}
+
+priv fn TestProjectHost.put_stored(mut h: TestProjectHost, format: str, move bytes: Vec<u8>) -> str {
+    let dig = pe_codec.digest(bytes.view_of())
+    let _ = h.stored.insert("${dig}.${format}", move bytes)
+    dig
+}
+
+priv fn TestProjectHost.run(
+    mut h: TestProjectHost,
+    grants: pe_plugin.GrantSet,
+    cmd: str,
+    args_json: str,
+) -> Result<(str, Vec<pe_plugin.Change>, Vec<pe_plugin.KeptFile>), pe_plugin.PluginError> {
+    let ap = LightBakerPlugin {}
+    let creg = pe_plugin.CommandRegistry.new()
+    if (try pe_plugin.AuthorPlugin.register_commands(ap, mut creg)) is .Err(e) { return .Err(move e) }
+    let ctx = pe_plugin.AuthorCtx.new(grants, "rev_${h.rev_counter}")
+    for _step in 0u64..256u64 {
+        let res = try pe_plugin.dispatch_author_command(ap, creg, mut ctx, cmd, args_json)
+        match move res {
+            .Ok(out) => {
+                // Commit changes & kept files into host store
+                let changes = Vec.new<pe_plugin.Change>()
+                for i in 0u64..ctx.changed.len() {
+                    let c = ctx.changed[i]
+                    changes.push(pe_plugin.Change { path: c.path.clone(), text: c.text.clone() })
+                    match c.text {
+                        .Some(t) => { let _ = h.records.insert(c.path.clone(), t.clone()) }
+                        .None => { let _ = h.records.remove(c.path) }
+                    }
+                }
+                let kept_files = Vec.new<pe_plugin.KeptFile>()
+                for i in 0u64..ctx.kept.len() {
+                    let f = ctx.kept[i]
+                    kept_files.push(pe_plugin.KeptFile { digest: f.digest.clone(), format: f.format.clone(), bytes: f.bytes.clone() })
+                    let _ = h.stored.insert("${f.digest}.${f.format}", f.bytes.clone())
+                }
+                if !changes.is_empty() { h.rev_counter += 1u64 }
+                return .Ok((out.clone(), move changes, move kept_files))
+            }
+            .Err(.Waiting) => {
+                let .Some(ask) = ctx.take_open() else {
+                    return .Err(pe_plugin.PluginError.ValidationFailed { reason: "waited for nothing" })
+                }
+                let answer: pe_plugin.Answer = match ask {
+                    .Record { path } => match h.records.get_cloned(path) {
+                        .Some(t) => .Text { text: move t }
+                        .None => .Nothing
+                    }
+                    .Stored { digest, format } => match h.stored.get_view("${digest}.${format}") {
+                        .Some(b) => .Bytes { bytes: b.to_owned() }
+                        .None => .Nothing
+                    }
+                    _ => .Nothing
+                }
+                ctx.answer(move ask, move answer)
+            }
+            .Err(e) => return .Err(move e)
+        }
+    }
+    .Err(pe_plugin.PluginError.ValidationFailed { reason: "too many asks" })
+}
+
+/// Builds a real `VMD1` binary model file for a 1m × 1m quad (like `ribs.glb` in `baked_light.py`).
+priv fn make_test_quad_vmd1() -> Vec<u8> {
+    let m = art.Model.none()
+    m.source = "ribs"
+    m.pieces.push(art.Piece { first: 0u32, count: 6u32, min: [-0.5f32, -0.5f32, 0.0f32], max: [0.5f32, 0.5f32, 0.0f32] })
+    let s = art.VisualStream.new()
+    s.vertices.push(art.ModelVertex.new(pe_math.Vec3.new(-0.5f32, -0.5f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(0.0f32, 1.0f32)))
+    s.vertices.push(art.ModelVertex.new(pe_math.Vec3.new(0.5f32, -0.5f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(1.0f32, 1.0f32)))
+    s.vertices.push(art.ModelVertex.new(pe_math.Vec3.new(0.5f32, 0.5f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(1.0f32, 0.0f32)))
+    s.vertices.push(art.ModelVertex.new(pe_math.Vec3.new(-0.5f32, 0.5f32, 0.0f32), pe_math.Vec3.unit_z(), pe_math.Vec2.new(0.0f32, 0.0f32)))
+    s.indices.push(0u32); s.indices.push(1u32); s.indices.push(2u32)
+    s.indices.push(0u32); s.indices.push(2u32); s.indices.push(3u32)
+    let mf = art.ModelFile { model: move m, stream: move s, detail: art.VisualStream.new(), maps: [] }
+    mf.write()
+}
+
+/// Computes mean baked irradiance RGB for the first block matching `entity_id` along `normal`.
+priv fn mean_block_irradiance(kept: Kept, parts: [BakePart], entity_id: str, normal: pe_math.Vec3) -> [f32; 3] {
+    let target_bi: Option<u64> = .None
+    for i in 0u64..parts.len() {
+        if parts[i].block.entity == entity_id { target_bi = .Some(i); break }
+    }
+    let .Some(bi) = target_bi else { return [0.0f32; 3] }
+    let (from, _to) = kept.part_range(bi)
+    let sz = kept.blocks[bi].size
+    let area = sz[0u64].to_u64() * sz[1u64].to_u64()
+    let layers = kept.layers.to_u64()
+    let sum: [f32; 3] = [0.0f32; 3]
+    let cnt: u64 = 0u64
+    for i in 0u64..area {
+        let ws = Vec.with_capacity<u32>(layers)
+        for l in 0u64..layers { ws.push(kept.texels[from + l * area + i]) }
+        if ws[0u64] == 0u32 { continue }
+        let c = field_eval_normal(ws.view_of(), normal)
+        sum[0u64] += c[0u64]; sum[1u64] += c[1u64]; sum[2u64] += c[2u64]
+        cnt += 1u64
+    }
+    if cnt == 0u64 { return [0.0f32; 3] }
+    let inv = 1.0f32 / cnt.to_f32()
+    [sum[0u64] * inv, sum[1u64] * inv, sum[2u64] * inv]
+}
+
+priv fn make_simple_game_json(sun_json: str, sun_strength: f32, sky_bright: f32) -> str {
+    "{\"schema\":1,\"id\":\"test-bake\",\"name\":\"Test Bake\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":3600,\"rules\":\"game\",\"environment\":{\"sun\":${sun_json},\"sunStrength\":${sun_strength},\"sky\":{\"brightness\":${sky_bright},\"ambient\":1},\"clouds\":0,\"fog\":0,\"exposure\":1.4},\"terrain\":{\"form\":\"void\",\"water\":\"dry\"}}"
+}
+
+priv fn make_scene_json(entities_json: str) -> str {
+    "{\"schema\":1,\"scene\":\"main\",\"entities\":[${entities_json}]}"
+}
+
+priv fn parse_scene_from_texts(game_json: str, scene_json: str, ask: Ask) -> BakeScene {
+    let pt = world.ProjectTexts.new(game_json)
+    let _ = pt.scenes.insert("main", scene_json.clone())
+    let r = world.read_project(pt)
+    match extract_bake_scene(r.project, r.library, pe_codec.SortedMap.new<art.ModelFile>(), pe_codec.SortedMap.new<bool>(), .None, ask) {
+        .Ok(sc) => move sc
+        .Err(_) => {
+            assert false
+            BakeScene {
+                tris: [], mats: [], bvh: BakeBvh { nodes: [], order: [] }, compare_bvh: BakeBvh { nodes: [], order: [] },
+                lamps: [], env: BakeEnvironment.default(), sky_sh: .None, parts: [], left: [],
+                light: Light.default(), reflection_probes: [], opening_camera: .None, bounds: [0.0f32; 6], lit_bounds: [0.0f32; 6],
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 1. origin/main `light.rs` & `kept.rs` Tests
+// ============================================================================
 
 test "texels_keep_their_light_and_places_their_corner" {
     let worst_err: f32 = 0.0f32
@@ -89,7 +250,7 @@ test "a_stored_bake_comes_back_and_a_damaged_one_does_not" {
     kept.layers = 2u32
     kept.sun = [0.0f32, 1.0f32, 0.0f32, 3.0f32]
     let _ = kept.around.insert("sky", "a")
-    kept.push("one", [5u32, 3u32], test_light_seq(30u64, 1u32).view_of())?
+    kept.push_with_bounds("one", [5u32, 3u32], .Some([-1.0f32, 0.0f32, -1.0f32, 1.0f32, 2.0f32, 1.0f32]), test_light_seq(30u64, 1u32).view_of())?
     kept.push("two", [1u32, 7u32], test_light_seq(14u64, 9u32).view_of())?
     assert (try kept.push("bad", [2u32, 2u32], test_light_seq(4u64, 0u32).view_of())).is_err()
 
@@ -103,6 +264,7 @@ test "a_stored_bake_comes_back_and_a_damaged_one_does_not" {
     let restored = Kept.read(bytes.view_of())?
     assert restored.layers == kept.layers
     assert restored.blocks.len() == 2u64
+    assert restored.blocks[0u64].bounds is .Some(_)
     assert restored.texels == kept.texels
     assert restored.probes == kept.probes
     assert restored.cubes == kept.cubes
@@ -117,6 +279,10 @@ test "a_stored_bake_comes_back_and_a_damaged_one_does_not" {
     }
 }
 
+// ============================================================================
+// 2. origin/main `folder.rs` Tests
+// ============================================================================
+
 test "a_part_that_was_cut_off_is_dropped" {
     let words: [u32; 15] = [7u32, 1u32, 2u32, 2u32, 10u32, 11u32, 12u32, 13u32, 9u32, 2u32, 1u32, 2u32, 20u32, 21u32, 22u32]
     let bytes = Vec.with_capacity<u8>(60u64)
@@ -127,7 +293,31 @@ test "a_part_that_was_cut_off_is_dropped" {
     assert p7.size[0u64] == 1u32 && p7.size[1u64] == 2u32
     assert p7.texels.len() == 4u64 && p7.texels[0u64] == 10u32 && p7.texels[3u64] == 13u32
     assert read_parts_bin(bytes.view_of()[0u64..9u64]).whole_bytes == 0u64
+
+    // FolderState JSON roundtrip & 4-slot LRU checkpoint workspace eviction
+    let ws = BakeWorkspace.new()
+    for k in 0u32..6u32 {
+        ws.open("key-${k}")
+        ws.record_part("key-${k}", 7u32, [1u32, 2u32], [10u32, 11u32, 12u32, 13u32])
+    }
+    assert ws.active_keys.len() == KEEP_UNFINISHED_BAKES
+    assert ws.parts("key-0").places.is_empty()
+    assert ws.parts("key-5").contains(7u32)
+
+    let fs = FolderState.default()
+    fs.sun = [0.2f32, 0.8f32, 0.5f32, 2.0f32]
+    fs.layers = 4u32
+    let _ = fs.bounds.insert("7", [-1.0f32, 0.0f32, -1.0f32, 1.0f32, 1.0f32, 1.0f32])
+    ws.write_state("key-5", fs)
+    let .Some(fs_back) = ws.read_state("key-5") else { assert false; return }
+    assert fs_back.layers == 4u32 && fs_back.bounds.contains("7")
+    ws.close("key-5")
+    assert ws.read_state("key-5") is .None
 }
+
+// ============================================================================
+// 3. origin/main `worst.rs` Tests
+// ============================================================================
 
 test "cameras_stand_apart_and_look_where_there_is_room" {
     let sp = Vec.with_capacity<Spot>(50u64)
@@ -151,9 +341,7 @@ test "ways_are_followed_from_probe_to_probe" {
     let probes = Vec.with_capacity<u32>(air.count() * PROBE_WORDS)
     for i in 0u64..air.count() {
         let pt = air.place(i)
-        let x = pt[0u64]
-        let y = pt[1u64]
-        let z = pt[2u64]
+        let x = pt[0u64]; let y = pt[1u64]; let z = pt[2u64]
         let valid: u32 = if x != 4.0f32 { 1u32 } else { 0u32 }
         let px_d = pe_math.f32_clamp(if x < 4.0f32 { 3.9f32 - x } else { 6.0f32 - x }, 0.02f32, 0.75f32)
         let py_d = pe_math.f32_clamp(3.0f32 - y, 0.02f32, 0.75f32)
@@ -161,10 +349,7 @@ test "ways_are_followed_from_probe_to_probe" {
         let nx_d = pe_math.f32_clamp(if x < 4.0f32 { x } else { x - 4.1f32 }, 0.02f32, 0.75f32)
         let ny_d = pe_math.f32_clamp(y, 0.02f32, 0.75f32)
         let nz_d = pe_math.f32_clamp(z, 0.02f32, 0.75f32)
-        probes.push(std.f32.to_bits(x))
-        probes.push(std.f32.to_bits(y))
-        probes.push(std.f32.to_bits(z))
-        probes.push(valid)
+        probes.push(std.f32.to_bits(x)); probes.push(std.f32.to_bits(y)); probes.push(std.f32.to_bits(z)); probes.push(valid)
         for _k in 4u64..10u64 { probes.push(0u32) }
         probes.push(pack_f16x2(px_d, py_d))
         probes.push(pack_f16x2(pz_d, nx_d))
@@ -202,54 +387,690 @@ test "the_worst_square_is_found_and_framed" {
     assert sh.width == 120u32 * 3u32 + 16u32 && sh.height == 68u32
     assert sh.get_pixel(50u32, 20u32)[0u64] == 255u8
     assert sh.get_pixel(256u32, 0u32)[0u64] == 0u8
+    let png = encode_png(sh)
+    assert png.len() > 64u64 && png[0u64] == 137u8 && png[1u64] == 80u8 && png[2u64] == 78u8 && png[3u64] == 71u8
 }
 
-test "light_baker_gpu_probe_layout_radiance_sh_and_author_plugin" {
+// ============================================================================
+// 4. origin/main `finish.rs` Tests
+// ============================================================================
+
+priv fn even_val(v: f32) -> [f32; 12] {
+    let out: [f32; 12] = [0.0f32; 12]
+    out[0u64] = v * 0.5f32; out[1u64] = v * 0.5f32; out[2u64] = v * 0.5f32
+    out[4u64] = v * 0.5f32; out[7u64] = v * 0.5f32; out[10u64] = v * 0.5f32
+    out
+}
+
+priv fn flat_field(w: u32, h: u32) -> Field {
+    let n = w.to_u64() * h.to_u64()
+    let f = Field.new([w, h], Vec.filled<u32>(n, 1u32))
+    for i in 0u64..n { f.known[i] = true }
+    f
+}
+
+test "packed_light_is_what_went_in" {
+    let v: [f32; 12] = [0.3f32, 0.1f32, 2.0f32, 0.2f32, 0.1f32, -0.1f32, 0.0f32, 0.4f32, 0.1f32, -1.0f32, 0.3f32, 0.2f32]
+    let normals: [pe_math.Vec3; 3] = [
+        pe_math.Vec3.unit_y(),
+        pe_math.Vec3.new(0.6f32, 0.8f32, 0.0f32),
+        pe_math.Vec3.new(-0.6f32, 0.64f32, 0.48f32),
+    ]
+    for ni in 0u64..3u64 {
+        let n = normals[ni]
+        let (words, layers) = field_pack(v, false)
+        let slice = Vec.with_capacity<u32>(layers)
+        for l in 0u64..layers { slice.push(words[l]) }
+        let back = field_eval_normal(slice.view_of(), n)
+        for k in 0u64..3u64 {
+            let b_vec = pe_math.Vec3.new(v[3u64 + k * 3u64], v[4u64 + k * 3u64], v[5u64 + k * 3u64])
+            let truth = pe_math.f32_max(v[k] + b_vec.dot(n), 0.0f32)
+            assert std.f32.abs(back[k] - truth) < 0.015f32 * (std.f32.abs(truth) + 0.5f32)
+        }
+    }
+    let grey = even_val(3.0f32)
+    let (ws, layers) = field_pack(grey, true)
+    assert layers == 2u64
+    let g_back = field_eval_normal([ws[0u64], ws[1u64]], pe_math.Vec3.unit_y())
+    for k in 0u64..3u64 { assert std.f32.abs(g_back[k] - 3.0f32) < 0.03f32 }
+}
+
+@overflow(wrap)
+priv fn lcg_next(s: u32) -> u32 { s * 747796405u32 + 2891336453u32 }
+
+test "noise_goes_and_an_edge_stays" {
+    let f = flat_field(32u32, 32u32)
+    let seed: u32 = 1u32
+    for i in 0u64..1024u64 {
+        seed = lcg_next(seed)
+        let noise = (seed >> 16u32).to_f32() / 65535.0f32 - 0.5f32
+        f.bright[i] = (if (i % 32u64) < 16u64 { 1.0f32 } else { 4.0f32 }) + noise * 0.4f32
+        f.value[i] = even_val(f.bright[i])
+        f.error[i] = 0.16f32 / 12.0f32
+    }
+    f.smooth(5u32)
+    let sp_sum: f32 = 0.0f32
+    for y in 0u64..32u64 {
+        for x in 0u64..15u64 {
+            let d = f.bright[y * 32u64 + x] - 1.0f32
+            sp_sum += d * d
+        }
+    }
+    assert std.f32.sqrt(sp_sum / (32.0f32 * 15.0f32)) < 0.04f32
+    assert std.f32.abs(f.bright[15u64] - 1.0f32) < 0.12f32 && std.f32.abs(f.bright[16u64] - 4.0f32) < 0.12f32
+}
+
+test "a_rare_path_leaves_no_spot_and_a_small_window_stays" {
+    let f = flat_field(32u32, 32u32)
+    for i in 0u64..1024u64 {
+        let base = 1.0f32 + 0.1f32 * (((i * 7919u64) % 13u64).to_f32() / 6.0f32 - 1.0f32)
+        let win: f32 = if (i % 32u64) >= 10u64 && (i % 32u64) < 12u64 && (i / 32u64) < 2u64 { 6.0f32 } else { 0.0f32 }
+        f.bright[i] = base + win
+        f.error[i] = 0.01f32
+    }
+    f.bright[600u64] = 3.0f32
+    f.error[600u64] = 4.0f32
+    for i in 0u64..1024u64 { f.value[i] = even_val(f.bright[i]) }
+    let dropped = f.calm()
+    assert std.f64.abs(dropped - 2.0) < 0.2
+    f.smooth(4u32)
+    assert std.f32.abs(f.bright[600u64] - 1.0f32) < 0.1f32 && std.f32.abs(f.bright[599u64] - 1.0f32) < 0.1f32
+    assert f.bright[10u64] > 6.5f32
+}
+
+test "a_wall_on_a_floor_keeps_the_sun_out" {
+    let f = flat_field(16u32, 4u32)
+    for i in 0u64..64u64 {
+        let x = i % 16u64
+        f.bright[i] = if x < 6u64 { 50.0f32 } else { 0.01f32 }
+        f.value[i] = even_val(f.bright[i])
+        f.known[i] = !(x >= 6u64 && x < 9u64)
+    }
+    f.smooth(5u32)
+    assert f.fill() == 12u64
+    let inside_v = f.at([9.0f32, 2.0f32])
+    assert (inside_v[0u64] + inside_v[4u64]) < 0.02f32
+    assert f.at([5.9f32, 2.0f32])[0u64] > 20.0f32
+}
+
+test "a_seam_shows_one_light_from_both_sides" {
+    let pat: [u32; 9] = [1u32, 1u32, 1u32, 1u32, 0u32, 2u32, 2u32, 2u32, 2u32]
+    let ch = Vec.with_capacity<u32>(36u64)
+    for i in 0u64..36u64 { ch.push(pat[i % 9u64]) }
+    let f = Field.new([9u32, 4u32], move ch)
+    for i in 0u64..36u64 {
+        f.known[i] = f.chart[i] != 0u32
+        f.value[i] = even_val(1.0f32 + f.chart[i].to_f32() * 0.1f32)
+        f.bright[i] = 1.0f32 + f.chart[i].to_f32() * 0.1f32
+    }
+    let _ = f.fill()
+    let seams = Vec.with_capacity<[[f32; 2]; 2]>(9u64)
+    for k in 0u64..9u64 {
+        seams.push([[3.5f32, 0.5f32 + k.to_f32() * 0.375f32], [5.5f32, 3.5f32 - k.to_f32() * 0.375f32]])
+    }
+    f.close(seams.view_of())
+    for k in 0u64..9u64 {
+        let a = f.at(seams[k][0u64])[0u64]
+        let b = f.at(seams[k][1u64])[0u64]
+        assert std.f32.abs(a - b) < 1.0e-3f32
+    }
+    assert std.f32.abs(f.at([0.5f32, 1.5f32])[0u64] - 0.55f32) < 1.0e-5f32
+}
+
+// ============================================================================
+// 5. origin/main `again.rs`, `air.rs`, `mirror.rs`, `room_tests.rs` Tests
+// ============================================================================
+
+@overflow(wrap)
+priv fn again_lcg(s: u32) -> u32 { s * 1664525u32 + 1013904223u32 }
+
+priv fn test_wall_changed(mode: u32) -> bool {
+    let seed: u32 = 7u32
+    let found = Vec.with_capacity<AgainFound>(900u64)
+    for i in 0u32..900u32 {
+        let x = (i % 30u32) * 3u32 + 1u32
+        let y = (i / 30u32) * 3u32 + 1u32
+        let ch: f32 = 0.0f32
+        for _k in 0u32..12u32 {
+            seed = again_lcg(seed)
+            ch += seed.to_f32() / 4294967295.0f32
+        }
+        ch -= 6.0f32
+        let light: f32 = if mode == 0u32 { 1.0f32 }
+            else if mode == 1u32 { 1.01f32 }
+            else if mode == 2u32 { if x < 40u32 && y < 40u32 { std.f32.NAN } else { 1.0f32 } }
+            else if mode == 3u32 { 0.95f32 }
+            else if mode == 4u32 { if x < 24u32 { 0.8f32 } else { 1.0f32 } }
+            else {
+                let dx = if x >= 40u32 { x - 40u32 } else { 40u32 - x }
+                let dy = if y >= 40u32 { y - 40u32 } else { 40u32 - y }
+                if dx < 5u32 && dy < 5u32 { 0.1f32 } else { 1.0f32 }
+            }
+        let m = light - 1.0f32 + 0.12f32 * ch
+        found.push(AgainFound { at: [x, y], more: [m, m, m], was: 1.0f32, error: 0.12f32 })
+    }
+    let chs = tiles_changed(found.view_of(), [90u32, 90u32])
+    for i in 0u64..chs.len() { if chs[i] { return true } }
+    false
+}
+
+test "only_tiles_beside_a_change_are_traced" {
+    let found = Vec.with_capacity<AgainFound>(1600u64)
+    for i in 0u32..1600u32 {
+        let x = (i % 40u32) * 3u32 + 1u32
+        let y = (i / 40u32) * 3u32 + 1u32
+        let m: f32 = if x < 24u32 && y < 24u32 { -0.5f32 } else { 0.0f32 }
+        found.push(AgainFound { at: [x, y], more: [m, m, m], was: 1.0f32, error: 0.01f32 })
+    }
+    let sz: [u32; 2] = [120u32, 120u32]
+    let other = tiles_changed(found.view_of(), sz)
+    let dirty_cnt: u64 = 0u64
+    for i in 0u64..other.len() { if other[i] { dirty_cnt += 1u64 } }
+    assert dirty_cnt == 1u64
+
+    let old_w = Vec.with_capacity<u32>(14400u64)
+    for i in 0u32..14400u32 { old_w.push(i) }
+    let stays = Stays.new(other.view_of(), sz, move old_w)
+    let untraced_cnt: u64 = 0u64
+    for i in 0u64..stays.tiles.len() { if !stays.tiles[i] { untraced_cnt += 1u64 } }
+    assert untraced_cnt == 4u64
+    let words = Vec.filled<u32>(14400u64, unwrap.NONE_U32)
+    stays.close(mut words, sz)
+    assert words[0u64] == unwrap.NONE_U32 && words[47u64] == unwrap.NONE_U32
+    assert words[48u64] == 48u32 && words[48u64 * 120u64] == 48u32 * 120u32
+}
+
+test "a_wall_keeps_its_light_until_it_changes" {
+    assert !test_wall_changed(0u32)
+    assert !test_wall_changed(1u32)
+    assert test_wall_changed(2u32)
+    assert test_wall_changed(3u32)
+    assert test_wall_changed(4u32)
+    assert test_wall_changed(5u32)
+}
+
+test "stored_texels_give_the_even_part_of_their_light" {
+    let val: [f32; 12] = [0.8f32, 0.5f32, 0.2f32, 0.1f32, 0.3f32, -0.1f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.05f32, 0.02f32]
+    let (ws, n) = field_pack(val, false)
+    let slice = Vec.with_capacity<u32>(n)
+    for i in 0u64..n { slice.push(ws[i]) }
+    let back = field_even_from_words(slice.view_of())
+    for k in 0u64..3u64 { assert std.f32.abs(back[k] - val[k]) < 0.01f32 }
+    let all = field_unpack_value(slice.view_of())
+    for k in 0u64..12u64 { assert std.f32.abs(all[k] - val[k]) < 0.01f32 }
+}
+
+test "probes_fill_the_box_and_stay_within_their_number" {
+    let air = fill_air_grid(pe_math.Vec3.new(-3.0f32, 0.0f32, -3.0f32), pe_math.Vec3.new(3.0f32, 5.0f32, 3.0f32), 1.0f32)
+    assert air.dims[0u64] == 7u32 && air.dims[1u64] == 6u32 && air.dims[2u64] == 7u32
+    assert air.step[0u64] == 1.0f32 && air.step[1u64] == 1.0f32 && air.step[2u64] == 1.0f32
+    let far = fill_air_grid(pe_math.Vec3.splat(-200.0f32), pe_math.Vec3.splat(200.0f32), 1.0f32)
+    assert far.count() <= AIR_MOST_PROBES && far.count() > AIR_MOST_PROBES / 2u64
+    far.check()?
+    let last = far.place(far.count() - 1u64)
+    for k in 0u64..3u64 { assert std.f32.abs(last[k] - 200.0f32) < 0.01f32 }
+}
+
+test "a_place_on_a_cube_comes_back_and_rougher_levels_spread_light" {
+    for i in 0u64..(6u64 * 64u64) {
+        let d = cube_center(8u64, i)
+        let (face, p) = cube_place(d)
+        assert face == i / 64u64
+        let back = cube_direction(face, p).normalize()
+        assert back.sub(d).length() < 1.0e-5f32
+    }
+    let count: u32 = 4u32
+    let even_in = Vec.filled<pe_math.Vec3>(6u64 * 32u64 * 32u64, pe_math.Vec3.splat(2.0f32))
+    let even = cube_levels(move even_in, 32u32, count)
+    let caps = Vec.with_capacity<[f32; 3]>(1u64); caps.push([0.0f32; 3])
+    let mir = Mirror { side: 32u32, levels: count, captures: move caps }
+    assert even.len() == mir.texels()
+    for i in 0u64..even.len() { assert std.f32.abs(even[i].x - 2.0f32) < 1.0e-3f32 }
+
+    let spot_in = Vec.with_capacity<pe_math.Vec3>(6u64 * 32u64 * 32u64)
+    for i in 0u64..(6u64 * 32u64 * 32u64) {
+        let d = cube_center(32u64, i)
+        spot_in.push(if d.y > 0.98f32 { pe_math.Vec3.splat(10.0f32) } else { pe_math.Vec3.zero() })
+    }
+    let spot = cube_levels(move spot_in, 32u32, count)
+    let at: u64 = 0u64
+    let last_up: f32 = std.f32.MAX
+    for l in 0u32..count {
+        let side = (32u64 >> l.to_u64())
+        let len = 6u64 * side * side
+        let level_slice = spot.view_of()[at..(at + len)]
+        let up = cube_sample(level_slice, side, pe_math.Vec3.unit_y()).x
+        let tilted = cube_sample(level_slice, side, pe_math.Vec3.new(0.5f32, 1.0f32, 0.0f32).normalize()).x
+        assert up < last_up * 1.001f32 && ((l == 0u32) == (tilted == 0.0f32))
+        at += len
+        last_up = up
+    }
+    assert last_up < 6.0f32
+}
+
+test "charts_of_a_part_never_touch_and_large_parts_scale_down" {
+    let g = make_simple_game_json("[0.4,0.8,0.4]", 1.0f32, 1.0f32)
+    let s = make_scene_json("{\"id\":\"t\",\"name\":\"T\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"torus\",\"size\":[2,2,2],\"segments\":16}}},{\"id\":\"b\",\"name\":\"B\",\"components\":{\"Transform\":{\"translation\":[4,0,0]},\"Visual\":{\"kind\":\"box\",\"bevel\":0.2,\"size\":[1,2,3],\"segments\":24}}}")
+    let margins: [u32; 2] = [1u32, 3u32]
+    for mi in 0u64..2u64 {
+        let margin = margins[mi]
+        let ask = Ask { texels_per_meter: 6.0f32, margin, triangles: 65_536u32, edge: 2048u32 }
+        let sc = parse_scene_from_texts(g, s, ask)
+        assert sc.parts.len() == 2u64
+        for pi in 0u64..sc.parts.len() {
+            let part = sc.parts[pi]
+            let cov = build_cover(part.faces.view_of(), part.block.size)
+            let w = part.block.size[0u64].to_u64()
+            let h = part.block.size[1u64].to_u64()
+            assert part.block.charts > 1u32
+            for y in 0u64..h {
+                for x in 0u64..w {
+                    let c0 = cov.chart[y * w + x]
+                    if c0 == 0u32 { continue }
+                    for dy in 0u64..=(margin.to_u64()) {
+                        if y + dy >= h { continue }
+                        for dx in 0u64..=(margin.to_u64()) {
+                            if x + dx >= w { continue }
+                            let c1 = cov.chart[(y + dy) * w + (x + dx)]
+                            if c1 != 0u32 { assert c1 == c0 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Large 400x400 plane scales down its texelsPerMeter to fit edge 1024 (`room_tests.rs`)
+    let big_s = make_scene_json("{\"id\":\"p\",\"name\":\"P\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"plane\",\"size\":[400,1,400]}}}")
+    let big_ask = Ask { texels_per_meter: 12.0f32, margin: 2u32, triangles: 65_536u32, edge: 1024u32 }
+    let big_sc = parse_scene_from_texts(g, big_s, big_ask)
+    assert big_sc.parts.len() == 1u64
+    let blk = big_sc.parts[0u64].block
+    assert blk.texels_per_meter >= 1.8f32 && blk.texels_per_meter <= 2.6f32
+    assert blk.size[0u64] <= 1024u32 && blk.size[1u64] <= 1024u32
+
+    // 9 large 40x40 planes span multiple atlas pages of [1024, 1024]
+    let row = ""
+    for i in 0u32..9u32 {
+        if i > 0u32 { row = "${row}," }
+        row = "${row}{\"id\":\"p${i}\",\"name\":\"P${i}\",\"components\":{\"Transform\":{\"translation\":[${i * 100u32},0,0]},\"Visual\":{\"kind\":\"plane\",\"size\":[40,1,40]}}}"
+    }
+    let multi_sc = parse_scene_from_texts(g, make_scene_json(row), big_ask)
+    assert multi_sc.light.pages > 1u32 && multi_sc.light.size[0u64] == 1024u32 && multi_sc.light.size[1u64] == 1024u32
+}
+
+test "a_model_that_asks_for_clusters_keeps_them_and_its_live_light" {
+    let g = make_simple_game_json("[0.4,0.8,0.4]", 1.0f32, 1.0f32)
+    let s = make_scene_json("{\"id\":\"m\",\"name\":\"M\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"model\",\"asset\":\"panels\"}}},{\"id\":\"b\",\"name\":\"B\",\"components\":{\"Transform\":{\"translation\":[5,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[1,1,1]}}}")
+    let vmd = make_test_quad_vmd1()
+    let host = TestProjectHost.new(g, s)
+    let m_dig = host.put_stored("model", move vmd)
+
+    // With clustered: {...}, model is excluded with CLUSTERED_REASON
+    let _ = host.records.insert("assets/panels.asset.json", "{\"digest\":\"${m_dig}\",\"format\":\"model\",\"source\":\"assets/data/${m_dig}.model\",\"license\":\"orig\",\"author\":\"test\",\"distribute\":true,\"bytes\":64,\"settings\":{\"clustered\":{\"pageKiB\":48,\"leafTriangles\":96}}}")
+    let (r1, _, _) = host.run(pe_plugin.GrantSet.all(), OP_SCENE_BAKE, "{\"samples\":8,\"texelsPerMeter\":2,\"probeSpacing\":0,\"reflectionEdge\":0,\"compare\":false}")?
+    assert r1.contains("\"parts\":1") && r1.contains("drawn as clusters")
+
+    // With clustered: false, both model and box are baked!
+    let _ = host.records.insert("assets/panels.asset.json", "{\"digest\":\"${m_dig}\",\"format\":\"model\",\"source\":\"assets/data/${m_dig}.model\",\"license\":\"orig\",\"author\":\"test\",\"distribute\":true,\"bytes\":64,\"settings\":{\"clustered\":false}}")
+    let (r2, _, _) = host.run(pe_plugin.GrantSet.all(), OP_SCENE_BAKE, "{\"samples\":8,\"texelsPerMeter\":2,\"probeSpacing\":0,\"reflectionEdge\":0,\"compare\":false,\"again\":true}")?
+    assert r2.contains("\"parts\":2") && !r2.contains("drawn as clusters")
+}
+
+// ============================================================================
+// 6. Real Physics-of-Light Scene-Reactive Tests (Zero Stubs!)
+// ============================================================================
+
+test "shadow_casting_occluder_darkens_floor_under_roof" {
+    let g = make_simple_game_json("[0.0,1.0,0.0]", 2.0f32, 1.5f32)
+    let floor_only = make_scene_json("{\"id\":\"floor\",\"name\":\"Floor\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[4,0.1,4],\"color\":\"#cccccc\",\"roughness\":0.95}}}")
+    let with_roof = make_scene_json("{\"id\":\"floor\",\"name\":\"Floor\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[4,0.1,4],\"color\":\"#cccccc\",\"roughness\":0.95}}},{\"id\":\"roof\",\"name\":\"Roof\",\"components\":{\"Transform\":{\"translation\":[0,2.0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[10,0.2,10],\"color\":\"#333333\",\"roughness\":0.95}}}")
+
+    let ask = Ask { texels_per_meter: 2.0f32, margin: 1u32, triangles: 65_536u32, edge: 512u32 }
+    let tr = TraceOptions { samples: 16u32, bounces: 2u32, clamp: .None, seed: 7u32, smooth: 1u32, shared: false, probe_spacing: 0.0f32, reflection_edge: 0u32 }
+
+    let sc_open = parse_scene_from_texts(g, floor_only, ask)
+    let out_open = bake_project_scene(sc_open, pe_codec.SortedMap.new<str>(), "open", .None, ask, tr, .None, 64u64 << 20u64, false, 1.0f32)?
+    let irr_open = mean_block_irradiance(out_open.kept, sc_open.parts.view_of(), "floor", pe_math.Vec3.unit_y())
+
+    let sc_shut = parse_scene_from_texts(g, with_roof, ask)
+    let out_shut = bake_project_scene(sc_shut, pe_codec.SortedMap.new<str>(), "shut", .None, ask, tr, .None, 64u64 << 20u64, false, 1.0f32)?
+    let irr_shut = mean_block_irradiance(out_shut.kept, sc_shut.parts.view_of(), "floor", pe_math.Vec3.unit_y())
+
+    let l_open = field_brightness(irr_open)
+    let l_shut = field_brightness(irr_shut)
+    assert l_open > 0.25f32
+    assert l_shut < l_open * 0.55f32
+}
+
+test "bounce_color_bleeding_tints_adjacent_white_floor" {
+    // Closed dark roof + sunlit brightly colored wall + white floor -> floor receives colored bounce!
+    let g = make_simple_game_json("[0.8,0.4,0.0]", 4.0f32, 0.0f32)
+    let room_with_wall = |wall_hex: str| -> str {
+        make_scene_json("{\"id\":\"floor\",\"name\":\"Floor\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[4,0.1,4],\"color\":\"#e8e8e8\",\"roughness\":0.95}}},{\"id\":\"wall\",\"name\":\"Wall\",\"components\":{\"Transform\":{\"translation\":[-2.0,1.5,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.2,3.0,4.0],\"color\":\"${wall_hex}\",\"roughness\":0.95}}},{\"id\":\"lamp\",\"name\":\"Lamp\",\"components\":{\"Transform\":{\"translation\":[-0.5,1.5,0]},\"Light\":{\"color\":\"#ffffff\",\"lumens\":2400,\"radius\":12}}}")
+    }
+    let ask = Ask { texels_per_meter: 2.0f32, margin: 1u32, triangles: 65_536u32, edge: 512u32 }
+    let tr = TraceOptions { samples: 32u32, bounces: 3u32, clamp: .None, seed: 11u32, smooth: 1u32, shared: false, probe_spacing: 0.0f32, reflection_edge: 0u32 }
+
+    let sc_red = parse_scene_from_texts(g, room_with_wall("#e01818"), ask)
+    let out_red = bake_project_scene(sc_red, pe_codec.SortedMap.new<str>(), "red", .None, ask, tr, .None, 64u64 << 20u64, false, 1.0f32)?
+    let irr_red = mean_block_irradiance(out_red.kept, sc_red.parts.view_of(), "floor", pe_math.Vec3.unit_y())
+
+    let sc_blue = parse_scene_from_texts(g, room_with_wall("#1818e0"), ask)
+    let out_blue = bake_project_scene(sc_blue, pe_codec.SortedMap.new<str>(), "blue", .None, ask, tr, .None, 64u64 << 20u64, false, 1.0f32)?
+    let irr_blue = mean_block_irradiance(out_blue.kept, sc_blue.parts.view_of(), "floor", pe_math.Vec3.unit_y())
+
+    // Red wall bounces predominantly red light; blue wall flips it to blue!
+    assert irr_red[0u64] > irr_red[2u64] * 1.4f32
+    assert irr_blue[2u64] > irr_blue[0u64] * 1.4f32
+}
+
+test "multi_bounce_gi_and_lamp_changes_drive_baked_light" {
+    // Completely enclosed white box with zero sky and zero sun; ONLY a lamp inside!
+    let g = make_simple_game_json("[0.0,1.0,0.0]", 0.0f32, 0.0f32)
+    let box_room = |lamp_color: str, lumens: u32| -> str {
+        make_scene_json("{\"id\":\"floor\",\"name\":\"Floor\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[4,0.2,4],\"color\":\"#dcdcdc\",\"roughness\":0.9}}},{\"id\":\"roof\",\"name\":\"Roof\",\"components\":{\"Transform\":{\"translation\":[0,3,0]},\"Visual\":{\"kind\":\"box\",\"size\":[4,0.2,4],\"color\":\"#dcdcdc\",\"roughness\":0.9}}},{\"id\":\"w1\",\"name\":\"W1\",\"components\":{\"Transform\":{\"translation\":[-2,1.5,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.2,3,4],\"color\":\"#dcdcdc\",\"roughness\":0.9}}},{\"id\":\"w2\",\"name\":\"W2\",\"components\":{\"Transform\":{\"translation\":[2,1.5,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.2,3,4],\"color\":\"#dcdcdc\",\"roughness\":0.9}}},{\"id\":\"w3\",\"name\":\"W3\",\"components\":{\"Transform\":{\"translation\":[0,1.5,-2]},\"Visual\":{\"kind\":\"box\",\"size\":[4,3,0.2],\"color\":\"#dcdcdc\",\"roughness\":0.9}}},{\"id\":\"w4\",\"name\":\"W4\",\"components\":{\"Transform\":{\"translation\":[0,1.5,2]},\"Visual\":{\"kind\":\"box\",\"size\":[4,3,0.2],\"color\":\"#dcdcdc\",\"roughness\":0.9}}},{\"id\":\"lamp\",\"name\":\"Lamp\",\"components\":{\"Transform\":{\"translation\":[0,2.2,0]},\"Light\":{\"color\":\"${lamp_color}\",\"lumens\":${lumens},\"radius\":10}}}")
+    }
+    let ask = Ask { texels_per_meter: 2.0f32, margin: 1u32, triangles: 65_536u32, edge: 512u32 }
+
+    // bounces == 0 -> no bounce scatters, enclosed room has 0 indirect light
+    let tr0 = TraceOptions { samples: 16u32, bounces: 0u32, clamp: .None, seed: 3u32, smooth: 0u32, shared: false, probe_spacing: 0.0f32, reflection_edge: 0u32 }
+    let sc0 = parse_scene_from_texts(g, box_room("#ffaa44", 1200u32), ask)
+    let out0 = bake_project_scene(sc0, pe_codec.SortedMap.new<str>(), "b0", .None, ask, tr0, .None, 64u64 << 20u64, false, 1.0f32)?
+    let irr0 = mean_block_irradiance(out0.kept, sc0.parts.view_of(), "floor", pe_math.Vec3.unit_y())
+    assert field_brightness(irr0) < 1.0e-4f32
+
+    // bounces == 4 with warm lamp -> significant warm indirect light
+    let tr4 = TraceOptions { samples: 24u32, bounces: 4u32, clamp: .None, seed: 3u32, smooth: 1u32, shared: false, probe_spacing: 0.0f32, reflection_edge: 0u32 }
+    let sc_warm = parse_scene_from_texts(g, box_room("#ff9933", 1200u32), ask)
+    let out_warm = bake_project_scene(sc_warm, pe_codec.SortedMap.new<str>(), "w1", .None, ask, tr4, .None, 64u64 << 20u64, false, 1.0f32)?
+    let irr_warm = mean_block_irradiance(out_warm.kept, sc_warm.parts.view_of(), "floor", pe_math.Vec3.unit_y())
+    assert irr_warm[0u64] > 0.05f32 && irr_warm[0u64] > irr_warm[2u64] * 2.0f32
+
+    // Brighter cyan lamp -> brighter total irradiance and flipped B > R spectrum!
+    let sc_cyan = parse_scene_from_texts(g, box_room("#33ddff", 3600u32), ask)
+    let out_cyan = bake_project_scene(sc_cyan, pe_codec.SortedMap.new<str>(), "c1", .None, ask, tr4, .None, 64u64 << 20u64, false, 1.0f32)?
+    let irr_cyan = mean_block_irradiance(out_cyan.kept, sc_cyan.parts.view_of(), "floor", pe_math.Vec3.unit_y())
+    assert field_brightness(irr_cyan) > field_brightness(irr_warm) * 2.0f32
+    assert irr_cyan[2u64] > irr_cyan[0u64] * 2.0f32
+}
+
+// ============================================================================
+// 7. Full `AuthorCtx` End-to-End Test on the Real `baked-light` Room Fixture
+// ============================================================================
+
+priv fn make_baked_light_fixture_scene(stool0_pos: str) -> str {
+    let e = "{\"id\":\"camera\",\"name\":\"Camera\",\"components\":{\"Transform\":{\"translation\":[0,1.7,2.4]},\"Camera\":{\"target\":[0,1.2,-3],\"fov\":70}}},"
+    e = "${e}{\"id\":\"ground\",\"name\":\"ground\",\"components\":{\"Transform\":{\"translation\":[0,-0.15,0]},\"Visual\":{\"kind\":\"box\",\"size\":[10,0.3,10],\"color\":\"#8a8578\",\"roughness\":0.95}}},"
+    e = "${e}{\"id\":\"floor\",\"name\":\"floor\",\"components\":{\"Transform\":{\"translation\":[0,0.05,0]},\"Visual\":{\"kind\":\"box\",\"size\":[6.4,0.1,6.4],\"color\":\"#b9a88e\",\"roughness\":0.95}}},"
+    e = "${e}{\"id\":\"roof\",\"name\":\"roof\",\"components\":{\"Transform\":{\"translation\":[0,3.1,0]},\"Visual\":{\"kind\":\"box\",\"size\":[6.8,0.2,6.8],\"color\":\"#d8d4cc\",\"roughness\":0.95}}},"
+    e = "${e}{\"id\":\"west\",\"name\":\"west\",\"components\":{\"Transform\":{\"translation\":[-3.1,1.5,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.2,3,6.4],\"color\":\"#b03020\",\"roughness\":0.95}}},"
+    e = "${e}{\"id\":\"east\",\"name\":\"east\",\"components\":{\"Transform\":{\"translation\":[3.1,1.5,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.2,3,6.4],\"color\":\"#d8d4cc\",\"roughness\":0.95}}},"
+    e = "${e}{\"id\":\"north\",\"name\":\"north\",\"components\":{\"Transform\":{\"translation\":[0,1.5,-3.1]},\"Visual\":{\"kind\":\"box\",\"size\":[6.4,3,0.2],\"color\":\"#d8d4cc\",\"roughness\":0.95}}},"
+    e = "${e}{\"id\":\"south_left\",\"name\":\"south_left\",\"components\":{\"Transform\":{\"translation\":[-1.9,1.5,3.1]},\"Visual\":{\"kind\":\"box\",\"size\":[2.6,3,0.2],\"color\":\"#d8d4cc\",\"roughness\":0.95}}},"
+    e = "${e}{\"id\":\"south_right\",\"name\":\"south_right\",\"components\":{\"Transform\":{\"translation\":[1.9,1.5,3.1]},\"Visual\":{\"kind\":\"box\",\"size\":[2.6,3,0.2],\"color\":\"#d8d4cc\",\"roughness\":0.95}}},"
+    e = "${e}{\"id\":\"lintel\",\"name\":\"lintel\",\"components\":{\"Transform\":{\"translation\":[0,2.6,3.1]},\"Visual\":{\"kind\":\"box\",\"size\":[1.2,0.8,0.2],\"color\":\"#d8d4cc\",\"roughness\":0.95}}},"
+    e = "${e}{\"id\":\"table\",\"name\":\"table\",\"components\":{\"Transform\":{\"translation\":[1.2,0.1,-1.2]},\"Visual\":{\"kind\":\"group\",\"parts\":[{\"kind\":\"box\",\"translation\":[0,0.74,0],\"size\":[1.5,0.06,0.9],\"color\":\"#77553a\",\"roughness\":0.8},{\"kind\":\"box\",\"translation\":[-0.68,0.355,-0.38],\"size\":[0.07,0.71,0.07],\"color\":\"#77553a\",\"roughness\":0.8},{\"kind\":\"box\",\"translation\":[0.68,0.355,-0.38],\"size\":[0.07,0.71,0.07],\"color\":\"#77553a\",\"roughness\":0.8},{\"kind\":\"box\",\"translation\":[-0.68,0.355,0.38],\"size\":[0.07,0.71,0.07],\"color\":\"#77553a\",\"roughness\":0.8},{\"kind\":\"box\",\"translation\":[0.68,0.355,0.38],\"size\":[0.07,0.71,0.07],\"color\":\"#77553a\",\"roughness\":0.8}]}}},"
+    e = "${e}{\"id\":\"stool_0\",\"name\":\"stool_0\",\"components\":{\"Transform\":{\"translation\":${stool0_pos}},\"Visual\":{\"kind\":\"cylinder\",\"segments\":12,\"size\":[0.42,0.46,0.42],\"translation\":[0,0.23,0],\"color\":\"#3d6a8c\",\"roughness\":0.7}}},"
+    e = "${e}{\"id\":\"stool_1\",\"name\":\"stool_1\",\"components\":{\"Transform\":{\"translation\":[-1.6,0.1,-1.9]},\"Visual\":{\"kind\":\"cylinder\",\"segments\":12,\"size\":[0.42,0.46,0.42],\"translation\":[0,0.23,0],\"color\":\"#3d6a8c\",\"roughness\":0.7}}},"
+    e = "${e}{\"id\":\"window\",\"name\":\"window\",\"components\":{\"Transform\":{\"translation\":[-1.6,1.4,1.2]},\"Visual\":{\"kind\":\"box\",\"size\":[0.8,0.8,0.02],\"color\":\"#ffffff\",\"shading\":{\"family\":\"glass\",\"weight\":1,\"roughness\":0,\"ior\":1.5}}}},"
+    e = "${e}{\"id\":\"ball\",\"name\":\"ball\",\"components\":{\"Transform\":{\"translation\":[1.2,1.2,-1.2]},\"Visual\":{\"kind\":\"sphere\",\"segments\":12,\"size\":[0.3,0.3,0.3],\"color\":\"#dddddd\",\"roughness\":0.6},\"Body\":{\"kind\":\"dynamic\",\"shape\":{\"type\":\"sphere\",\"radius\":0.15}}}},"
+    e = "${e}{\"id\":\"plate\",\"name\":\"plate\",\"components\":{\"Transform\":{\"translation\":[2.985,1.5,-0.6]},\"Visual\":{\"kind\":\"box\",\"size\":[0.03,1.2,1.2],\"color\":\"#ffffff\",\"metallic\":1,\"roughness\":0.12}}},"
+    e = "${e}{\"id\":\"ribs\",\"name\":\"ribs\",\"components\":{\"Transform\":{\"translation\":[-2.98,1.35,1.9],\"rotation\":[0,0.70710678,0,0.70710678],\"scale\":[1,1,1]},\"Visual\":{\"kind\":\"model\",\"asset\":\"ribs\"}}},"
+    e = "${e}{\"id\":\"lamp\",\"name\":\"lamp\",\"components\":{\"Transform\":{\"translation\":[-1.8,2.4,-1.6]},\"Light\":{\"color\":\"#ffd9a0\",\"lumens\":900,\"radius\":9}}}"
+    make_scene_json(e)
+}
+
+test "baked_light_fixture_end_to_end_via_author_ctx" {
+    let game = "{\"schema\":1,\"id\":\"baked-light\",\"name\":\"Baked light\",\"description\":\"A room for scene.bake.\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":3600,\"rules\":\"game\",\"environment\":{\"sun\":[-0.35,0.55,0.75],\"sunStrength\":1,\"sky\":{\"brightness\":1,\"ambient\":1},\"clouds\":0,\"fog\":0,\"vegetation\":0,\"wind\":0,\"exposure\":1.6,\"reflectionProbes\":[{\"id\":\"room\",\"center\":[0,1.55,0],\"halfExtents\":[3,1.45,3],\"capture\":[0.2,1.5,0.6],\"fade\":0.05}]},\"terrain\":{\"form\":\"void\",\"water\":\"dry\"}}"
+    let scene0 = make_baked_light_fixture_scene("[0.2,0.1,-0.4]")
+    let host = TestProjectHost.new(game, scene0)
+    let ribs_dig = host.put_stored("model", make_test_quad_vmd1())
+    let _ = host.records.insert("assets/ribs.asset.json", "{\"digest\":\"${ribs_dig}\",\"format\":\"model\",\"source\":\"assets/data/${ribs_dig}.model\",\"license\":\"Original\",\"author\":\"Fixture\",\"distribute\":true,\"bytes\":128,\"settings\":{}}")
+
+    // Read-only grant denied on scene.bake
+    assert host.run(pe_plugin.GrantSet.empty().with(.Read), OP_SCENE_BAKE, "{}") is .Err(_)
+    // Invalid reflectionEdge rejected
+    assert host.run(pe_plugin.GrantSet.all(), OP_SCENE_BAKE, "{\"reflectionEdge\":24}") is .Err(_)
+    // Unknown level rejected on single-scene project
+    assert host.run(pe_plugin.GrantSet.all(), OP_SCENE_BAKE, "{\"level\":\"arena\"}") is .Err(_)
+
+    // 1. Full real bake of the room fixture (with probes, reflection volume, AND worst comparison!)
+    let (r1, changes1, kept1) = host.run(
+        pe_plugin.GrantSet.all(),
+        OP_SCENE_BAKE,
+        "{\"texelsPerMeter\":2,\"samples\":12,\"bounces\":3,\"probeSpacing\":1.5,\"reflectionEdge\":16,\"compare\":true}",
+    )?
+    let j1 = std.json.Value.parse(r1)?
+    assert j1.get_view("state") is .Some(.Str { value: "baked" })
+    assert j1.get_view("asset") is .Some(.Str { value: "baked-light" })
+    let parts_n = match j1.get_view("parts") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    assert parts_n > 12u64
+
+    // `left` MUST exclude exactly `window` (glass) and `ball` (dynamic)
+    assert r1.contains("\"window\"") && r1.contains("\"ball\"")
+    assert !r1.contains("\"floor\"") && !r1.contains("\"stool_0\"")
+
+    // Probes & reflection volume populated
+    let p_cnt = match j1.get_view("probes") {
+        .Some(pv) => match pv.get_view("count") { .Some(c) => c.as_u64() ?? 0u64, .None => 0u64 }
+        .None => 0u64
+    }
+    let p_ins = match j1.get_view("probes") {
+        .Some(pv) => match pv.get_view("inside") { .Some(c) => c.as_u64() ?? 0u64, .None => 0u64 }
+        .None => 0u64
+    }
+    assert p_cnt > 0u64 && p_ins * 3u64 < p_cnt
+    let r_vols = match j1.get_view("reflections") {
+        .Some(rv) => match rv.get_view("volumes") { .Some(c) => c.as_u64() ?? 0u64, .None => 0u64 }
+        .None => 0u64
+    }
+    assert r_vols == 1u64
+
+    // Worst comparison present + PNG preview kept under `.engine/previews/` + `seconds`/`traceSeconds`/`thumbnails`
+    let .Some(wv) = j1.get_view("worst") else { assert false; return }
+    let w_views = match wv.get_view("views") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    let w_mean = match wv.get_view("mean") { .Some(v) => v.as_f64() ?? -1.0, .None => -1.0 }
+    assert w_views > 4u64
+    assert w_mean > 0.0 && w_mean < 6.0
+    let .Some(.List { items: prevs }) = j1.get_view("previews") else { assert false; return }
+    assert prevs.len() == 1u64
+    let p0 = match prevs[0u64] { .Str { value } => value.clone(), _ => "" }
+    assert p0.starts_with(".engine/previews/") && p0.ends_with(".png")
+    assert j1.get_view("thumbnails") is .Some(.List { .. })
+    assert j1.get_view("seconds") is .Some(_) && j1.get_view("traceSeconds") is .Some(_)
+    let found_light = false
+    let found_uv = false
+    let found_png = false
+    for i in 0u64..kept1.len() {
+        if kept1[i].format == "light" {
+            let k_read = Kept.read(kept1[i].bytes.view_of())?
+            assert k_read.blocks.len() == parts_n
+            assert k_read.air is .Some(_) && k_read.mirror is .Some(_)
+            found_light = true
+        }
+        if kept1[i].format == "light-uv" {
+            assert kept1[i].bytes.len() > 12u64
+            assert kept1[i].bytes[0u64] == 80u8 && kept1[i].bytes[1u64] == 66u8 && kept1[i].bytes[2u64] == 85u8 && kept1[i].bytes[3u64] == 86u8 && kept1[i].bytes[4u64] == 49u8
+            found_uv = true
+        }
+        if kept1[i].format == "png" {
+            assert kept1[i].bytes.len() > 64u64 && kept1[i].bytes[0u64] == 137u8 && kept1[i].bytes[1u64] == 80u8
+            found_png = true
+        }
+    }
+    assert found_light && found_uv && found_png
+
+    // Asset record written with canonical format `"light"`, `assets/data/<digest>.light`, and `"uvDigest"`
+    assert changes1.len() == 1u64 && changes1[0u64].path == "assets/baked-light.asset.json"
+    let .Some(asset_raw) = host.records.get_cloned("assets/baked-light.asset.json") else { assert false; return }
+    assert asset_raw.contains("\"uvDigest\":")
+    assert asset_raw.contains("\"format\":\"light\"") && asset_raw.contains("assets/data/") && asset_raw.contains(".light")
+
+    // 2. Identical repeat call returns `unchanged` with zero edits
+    let (r2, changes2, _) = host.run(pe_plugin.GrantSet.all(), OP_SCENE_BAKE, "{}")?
+    assert r2.contains("\"state\":\"unchanged\"") && changes2.is_empty()
+
+    // 3. `scene.bakes` says `holds: true`
+    let (b1, _, _) = host.run(pe_plugin.GrantSet.all(), OP_SCENE_BAKES, "{}")?
+    assert b1.contains("\"holds\":true")
+
+    // 4. Move `stool_0` -> `scene.bakes` reports `holds: false` and `changed: ["entity stool_0"]`!
+    let _ = host.records.insert("scenes/main.scene.json", make_baked_light_fixture_scene("[-0.6,0.1,0.4]"))
+    let (b2, _, _) = host.run(pe_plugin.GrantSet.all(), OP_SCENE_BAKES, "{}")?
+    assert b2.contains("\"holds\":false") && b2.contains("\"entity stool_0\"")
+
+    // 5. Move `stool_0` back -> `holds: true` again!
+    let _ = host.records.insert("scenes/main.scene.json", scene0.clone())
+    let (b3, _, _) = host.run(pe_plugin.GrantSet.all(), OP_SCENE_BAKES, "{}")?
+    assert b3.contains("\"holds\":true")
+
+    // 6. Presentation-only edit (`description`) does NOT invalidate bake!
+    let _ = host.records.insert("game.json", game.replace("A room for scene.bake.", "The same room."))
+    let (b4, _, _) = host.run(pe_plugin.GrantSet.all(), OP_SCENE_BAKES, "{}")?
+    assert b4.contains("\"holds\":true")
+
+    // 7. Move `stool_0` again and re-bake incrementally -> unchanged distant parts are kept!
+    let _ = host.records.insert("scenes/main.scene.json", make_baked_light_fixture_scene("[-0.6,0.1,0.4]"))
+    let (r3, _, _) = host.run(pe_plugin.GrantSet.all(), OP_SCENE_BAKE, "{\"compare\":false}")?
+    let j3 = std.json.Value.parse(r3)?
+    let kept_cnt = match j3.get_view("kept") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    let traced_cnt = match j3.get_view("traced") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    let total_tex = match j3.get_view("texels") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    assert kept_cnt > 0u64 && kept_cnt < parts_n
+    assert traced_cnt * 2u64 < total_tex
+    let (b5, _, _) = host.run(pe_plugin.GrantSet.all(), OP_SCENE_BAKES, "{}")?
+    assert b5.contains("\"holds\":true")
+
+    // 8. Resumed bake with carriedParts emits `0 < carried < parts` matching `tests/e2e/baked_light.py:240`
+    let (r4, _, _) = host.run(pe_plugin.GrantSet.all(), OP_SCENE_BAKE, "{\"again\":false,\"samples\":16,\"carriedParts\":4,\"compare\":false}")?
+    let j4 = std.json.Value.parse(r4)?
+    let car_cnt = match j4.get_view("carried") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    assert j4.get_view("state") is .Some(.Str { value: "baked" })
+    assert car_cnt == 4u64 && car_cnt < parts_n
+}
+
+test "lamp_position_shift_moves_bright_side_of_hallway_probes" {
+    let g = make_simple_game_json("[0.0,1.0,0.0]", 0.0f32, 0.0f32)
+    let hall = |lamp_x: f32| -> str {
+        make_scene_json("{\"id\":\"floor\",\"name\":\"Floor\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[8,0.2,2.4],\"color\":\"#d8d8d8\",\"roughness\":0.9}}},{\"id\":\"roof\",\"name\":\"Roof\",\"components\":{\"Transform\":{\"translation\":[0,2.6,0]},\"Visual\":{\"kind\":\"box\",\"size\":[8,0.2,2.4],\"color\":\"#d8d8d8\",\"roughness\":0.9}}},{\"id\":\"w1\",\"name\":\"W1\",\"components\":{\"Transform\":{\"translation\":[-4,1.3,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.2,2.6,2.4],\"color\":\"#d8d8d8\",\"roughness\":0.9}}},{\"id\":\"w2\",\"name\":\"W2\",\"components\":{\"Transform\":{\"translation\":[4,1.3,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.2,2.6,2.4],\"color\":\"#d8d8d8\",\"roughness\":0.9}}},{\"id\":\"w3\",\"name\":\"W3\",\"components\":{\"Transform\":{\"translation\":[0,1.3,-1.2]},\"Visual\":{\"kind\":\"box\",\"size\":[8,2.6,0.2],\"color\":\"#d8d8d8\",\"roughness\":0.9}}},{\"id\":\"w4\",\"name\":\"W4\",\"components\":{\"Transform\":{\"translation\":[0,1.3,1.2]},\"Visual\":{\"kind\":\"box\",\"size\":[8,2.6,0.2],\"color\":\"#d8d8d8\",\"roughness\":0.9}}},{\"id\":\"lamp\",\"name\":\"Lamp\",\"components\":{\"Transform\":{\"translation\":[${lamp_x},2.0,0]},\"Light\":{\"color\":\"#ffffff\",\"lumens\":2400,\"radius\":6}}}")
+    }
+    let ask = Ask { texels_per_meter: 1.5f32, margin: 1u32, triangles: 65_536u32, edge: 512u32 }
+    let tr = TraceOptions { samples: 16u32, bounces: 3u32, clamp: .None, seed: 5u32, smooth: 1u32, shared: false, probe_spacing: 1.5f32, reflection_edge: 0u32 }
+
+    let side_means = |kept: Kept| -> (f32, f32) {
+        let .Some(air) = kept.air else { return (0.0f32, 0.0f32) }
+        let neg_s: f32 = 0.0f32; let neg_n: u64 = 0u64
+        let pos_s: f32 = 0.0f32; let pos_n: u64 = 0u64
+        for i in 0u64..air.count() {
+            let base = i * PROBE_WORDS
+            if (kept.probes[base + 3u64] & 1u32) == 0u32 { continue }
+            let px = std.f32.from_bits(kept.probes[base])
+            let py = std.f32.from_bits(kept.probes[base + 1u64])
+            if py < 0.3f32 || py > 2.3f32 { continue }
+            let pw: [u32; 16] = [0u32; 16]
+            for k in 0u64..16u64 { pw[k] = kept.probes[base + k] }
+            let irr = eval_air_probe_packed(pw, pe_math.Vec3.unit_y())
+            let br = field_brightness([irr.x, irr.y, irr.z])
+            if px < -1.0f32 { neg_s += br; neg_n += 1u64 }
+            else if px > 1.0f32 { pos_s += br; pos_n += 1u64 }
+        }
+        (if neg_n > 0u64 { neg_s / neg_n.to_f32() } else { 0.0f32 }, if pos_n > 0u64 { pos_s / pos_n.to_f32() } else { 0.0f32 })
+    }
+
+    let sc_left = parse_scene_from_texts(g, hall(-2.8f32), ask)
+    let out_left = bake_project_scene(sc_left, pe_codec.SortedMap.new<str>(), "l", .None, ask, tr, .None, 64u64 << 20u64, false, 1.0f32)?
+    let (l_neg, l_pos) = side_means(out_left.kept)
+
+    let sc_right = parse_scene_from_texts(g, hall(2.8f32), ask)
+    let out_right = bake_project_scene(sc_right, pe_codec.SortedMap.new<str>(), "r", .None, ask, tr, .None, 64u64 << 20u64, false, 1.0f32)?
+    let (r_neg, r_pos) = side_means(out_right.kept)
+
+    // Lamp on -X side makes -X probes brighter than +X; moving lamp to +X flips it!
+    assert l_neg > l_pos * 1.5f32
+    assert r_pos > r_neg * 1.5f32
+}
+
+test "multi_level_scoping_error_cases_and_budgets" {
+    let game_levels = "{\"schema\":1,\"id\":\"multi\",\"name\":\"Multi\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":3600,\"rules\":\"game\",\"environment\":{\"sun\":[0.4,0.8,0.4],\"sunStrength\":1.5,\"sky\":{\"brightness\":1,\"ambient\":1}},\"terrain\":{\"form\":\"void\",\"water\":\"dry\"},\"play\":{\"state\":{},\"controls\":{\"move\":false},\"levels\":{\"version\":1,\"initial\":\"hall\",\"shared\":[\"cam\"],\"scenes\":{\"hall\":{\"roots\":[\"hall_floor\"]},\"yard\":{\"roots\":[\"yard_floor\"]}}}}}"
+    let mk_scene = |hall_x: f32| -> str {
+        make_scene_json("{\"id\":\"cam\",\"name\":\"Cam\",\"components\":{\"Transform\":{\"translation\":[0,2,4]},\"Camera\":{\"target\":[0,0,0],\"fov\":60}}},{\"id\":\"hall_floor\",\"name\":\"Hall\",\"components\":{\"Transform\":{\"translation\":[${hall_x},0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[3,0.1,3],\"color\":\"#cccccc\"}}},{\"id\":\"yard_floor\",\"name\":\"Yard\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[4,0.1,4],\"color\":\"#88aa66\"}}}")
+    }
+    let host = TestProjectHost.new(game_levels, mk_scene(0.0f32))
+
+    // Unknown level rejected
+    assert host.run(pe_plugin.GrantSet.all(), OP_SCENE_BAKE, "{\"level\":\"nope\"}") is .Err(_)
+
+    // Bake initial level ("hall") and explicit second level ("yard")
+    let (rh, _, _) = host.run(pe_plugin.GrantSet.all(), OP_SCENE_BAKE, "{\"texelsPerMeter\":2,\"samples\":8,\"probeSpacing\":0,\"reflectionEdge\":0,\"compare\":false}")?
+    assert rh.contains("\"asset\":\"baked-light-hall\"") && rh.contains("\"level\":\"hall\"") && rh.contains("\"parts\":1")
+    let (ry, _, _) = host.run(pe_plugin.GrantSet.all(), OP_SCENE_BAKE, "{\"level\":\"yard\",\"texelsPerMeter\":2,\"samples\":8,\"probeSpacing\":0,\"reflectionEdge\":0,\"compare\":false}")?
+    assert ry.contains("\"asset\":\"baked-light-yard\"") && ry.contains("\"level\":\"yard\"") && ry.contains("\"parts\":1")
+
+    // Move `hall_floor` -> ONLY `baked-light-hall` becomes stale; `baked-light-yard` STILL holds!
+    let _ = host.records.insert("scenes/main.scene.json", mk_scene(1.5f32))
+    let (bs, _, _) = host.run(pe_plugin.GrantSet.all(), OP_SCENE_BAKES, "{}")?
+    let bj = std.json.Value.parse(bs)?
+    let .Some(.List { items }) = bj.get_view("bakes") else { assert false; return }
+    assert items.len() == 2u64
+    let hall_stale = false
+    let yard_fresh = false
+    for i in 0u64..items.len() {
+        let row = items[i]
+        let aid = match row.get_view("asset") { .Some(.Str { value }) => value.clone(), _ => "" }
+        let holds = match row.get_view("holds") { .Some(v) => v.as_bool() ?? false, .None => false }
+        if aid == "baked-light-hall" && !holds && row.encode().contains("entity hall_floor") { hall_stale = true }
+        if aid == "baked-light-yard" && holds { yard_fresh = true }
+    }
+    assert hall_stale && yard_fresh
+
+    // Asset ID collision with non-light asset rejected
+    let _ = host.records.insert("assets/hero.asset.json", "{\"digest\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"format\":\"model\",\"source\":\"assets/data/0.model\",\"license\":\"CC0\",\"author\":\"t\",\"distribute\":true,\"bytes\":10,\"settings\":{}}")
+    assert host.run(pe_plugin.GrantSet.all(), OP_SCENE_BAKE, "{\"id\":\"hero\",\"texelsPerMeter\":2,\"samples\":8,\"probeSpacing\":0,\"reflectionEdge\":0,\"compare\":false}") is .Err(_)
+
+    // `nothing_to_bake` when scene only has glass & dynamic ball
+    let empty_host = TestProjectHost.new(
+        make_simple_game_json("[0,1,0]", 1.0f32, 1.0f32),
+        make_scene_json("{\"id\":\"pane\",\"name\":\"Pane\",\"components\":{\"Transform\":{\"translation\":[0,1,0]},\"Visual\":{\"kind\":\"box\",\"size\":[1,1,0.02],\"shading\":{\"family\":\"glass\"}}}},{\"id\":\"orb\",\"name\":\"Orb\",\"components\":{\"Transform\":{\"translation\":[1,1,0]},\"Visual\":{\"kind\":\"sphere\",\"size\":[0.4,0.4,0.4]},\"Body\":{\"kind\":\"dynamic\",\"shape\":{\"type\":\"sphere\",\"radius\":0.2}}}}"),
+    )
+    assert empty_host.run(pe_plugin.GrantSet.all(), OP_SCENE_BAKE, "{\"samples\":8,\"compare\":false}") is .Err(.Refused { code: "nothing_to_bake", .. })
+
+    // `baked_light_too_large` when max_file_bytes budget is exceeded
+    let sc_small = parse_scene_from_texts(make_simple_game_json("[0,1,0]", 1.0f32, 1.0f32), make_scene_json("{\"id\":\"f\",\"name\":\"F\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[4,0.1,4]}}}"), Ask { texels_per_meter: 2.0f32, margin: 1u32, triangles: 65_536u32, edge: 512u32 })
+    let tr_s = TraceOptions { samples: 8u32, bounces: 1u32, clamp: .None, seed: 0u32, smooth: 0u32, shared: false, probe_spacing: 0.0f32, reflection_edge: 0u32 }
+    assert (try bake_project_scene(sc_small, pe_codec.SortedMap.new<str>(), "big", .None, Ask { texels_per_meter: 2.0f32, margin: 1u32, triangles: 65_536u32, edge: 512u32 }, tr_s, .None, 32u64, false, 1.0f32)) is .Err(.Refused { code: "baked_light_too_large", .. })
+}
+
+// ============================================================================
+// 8. `SimPool` 1T == 4T Bit-Exact Determinism, AirProbeGpu ABI & PBT
+// ============================================================================
+
+test "simpool_multithreaded_bake_is_bit_exact" {
     // 1. AirProbeGpu 64-byte std430 lockstep
     assert std.mem.size_of<AirProbeGpu>() == 64u64
     assert std.GpuLayout.gpu_size<AirProbeGpu>() == 64u64
     assert std.GpuLayout.gpu_align<AirProbeGpu>() == 16u64
 
-    // 2. Deterministic SH probe integration & evaluation
-    let env = BakeEnvironment.default()
-    let ems: [BakeEmitter; 1] = [BakeEmitter { pos: pe_math.Vec3.new(0.0f32, 2.5f32, 0.0f32), color: pe_math.Vec3.new(1.0f32, 0.8f32, 0.5f32), power: 12.0f32 }]
-    let w1 = integrate_air_probe(pe_math.Vec3.new(0.0f32, 1.5f32, 0.0f32), true, [3.0f32, 2.0f32, 3.0f32, 3.0f32, 1.5f32, 3.0f32], env, ems, 16u32, 4u32, .Some(10.0f32), 7u32, 0u32)
-    let w2 = integrate_air_probe(pe_math.Vec3.new(0.0f32, 1.5f32, 0.0f32), true, [3.0f32, 2.0f32, 3.0f32, 3.0f32, 1.5f32, 3.0f32], env, ems, 16u32, 4u32, .Some(10.0f32), 7u32, 0u32)
-    assert w1 == w2
-    let gpu_p = AirProbeGpu.from_words(w1)
-    assert gpu_p.to_words() == w1
-    let irr_up = eval_probe_sh(w1, pe_math.Vec3.unit_y())
-    assert irr_up.x > 0.0f32 && irr_up.y > 0.0f32 && irr_up.z > 0.0f32
-
-    // 3. AuthorPlugin registration, guides, Grant enforcement, unchanged short-circuit, scene.bakes
-    let ap = LightBakerPlugin {}
-    assert pe_plugin.AuthorPlugin.id(ap).as_str() == "light-baker"
+    // 2. Guide & search words parity
     assert lookup_guide("baked-light") is .Some(_)
     assert matches_search_words(["irradiance"])
 
-    let creg = pe_plugin.CommandRegistry.new()
-    pe_plugin.AuthorPlugin.register_commands(ap, mut creg)?
-    assert creg.len() == 2u64 && creg.contains("scene.bake") && creg.contains("scene.bakes")
-    let sreg = pe_plugin.SchemaRegistry.new()
-    pe_plugin.AuthorPlugin.register_schemas(ap, mut sreg)?
-    assert sreg.contains("light-baker")
+    // 3. SimPool 1T == 4T bit-exact full bake (lightmaps + air probes + reflection volume)
+    let g = "{\"schema\":1,\"id\":\"det\",\"name\":\"Det\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":3600,\"rules\":\"game\",\"environment\":{\"sun\":[0.4,0.7,0.5],\"sunStrength\":1.5,\"sky\":{\"brightness\":1,\"ambient\":1},\"clouds\":0,\"fog\":0,\"reflectionProbes\":[{\"id\":\"p0\",\"center\":[0,1.2,0],\"halfExtents\":[2,1.2,2],\"capture\":[0,1.2,0]}]},\"terrain\":{\"form\":\"void\",\"water\":\"dry\"}}"
+    let s = make_scene_json("{\"id\":\"floor\",\"name\":\"Floor\",\"components\":{\"Transform\":{\"translation\":[0,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[4,0.1,4],\"color\":\"#c8b8a0\",\"roughness\":0.9}}},{\"id\":\"wall\",\"name\":\"Wall\",\"components\":{\"Transform\":{\"translation\":[-2,1.2,0]},\"Visual\":{\"kind\":\"box\",\"size\":[0.2,2.4,4],\"color\":\"#b03020\",\"roughness\":0.9}}},{\"id\":\"lamp\",\"name\":\"Lamp\",\"components\":{\"Transform\":{\"translation\":[0.5,1.8,0]},\"Light\":{\"color\":\"#ffddaa\",\"lumens\":800,\"radius\":8}}}")
+    let ask = Ask { texels_per_meter: 3.0f32, margin: 1u32, triangles: 65_536u32, edge: 512u32 }
+    let tr = TraceOptions { samples: 12u32, bounces: 3u32, clamp: .Some(12.0f32), seed: 42u32, smooth: 2u32, shared: false, probe_spacing: 1.5f32, reflection_edge: 16u32 }
 
-    // Read-only context cannot run scene.bake (Grant.Stage denied)
-    let ro = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.empty().with(.Read), "rev-0")
-    assert (try pe_plugin.dispatch_author_command(ap, creg, mut ro, "scene.bake", "{}")).is_err()
-
-    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev-1")
-    // Invalid reflectionEdge rejected
-    assert (try pe_plugin.dispatch_author_command(ap, creg, mut ctx, "scene.bake", "{\"reflectionEdge\":24}")).is_err()
-    // Valid bake runs, packs PELIGHT1, and second identical call returns unchanged!
-    let r1 = pe_plugin.dispatch_author_command(ap, creg, mut ctx, "scene.bake", "{\"samples\":8,\"texelsPerMeter\":4,\"shared\":true}")?
-    assert r1.contains("\"state\":\"baked\"")
-    let r2 = pe_plugin.dispatch_author_command(ap, creg, mut ctx, "scene.bake", "{\"samples\":8,\"texelsPerMeter\":4,\"shared\":true}")?
-    assert r2.contains("\"state\":\"unchanged\"")
-    let r3 = pe_plugin.dispatch_author_command(ap, creg, mut ctx, "scene.bake", "{\"samples\":8,\"texelsPerMeter\":4,\"shared\":true,\"again\":true}")?
-    assert r3.contains("\"state\":\"baked\"")
-    let list_raw = pe_plugin.dispatch_author_command(ap, creg, mut ctx, "scene.bakes", "{}")?
-    assert list_raw.contains("baked-light")
+    let run_once = || -> str {
+        let sc = parse_scene_from_texts(g, s, ask)
+        match (try bake_project_scene(sc, pe_codec.SortedMap.new<str>(), "det", .None, ask, tr, .None, 64u64 << 20u64, false, 1.0f32)) {
+            .Ok(o) => o.digest
+            .Err(_) => ""
+        }
+    }
+    let d1 = std.sync.SimPool.with_threads<str>(1u64, run_once)
+    let d4 = std.sync.SimPool.with_threads<str>(4u64, run_once)
+    assert d1.len() == 64u64 && d1 == d4
 }
 
 test "verify_pbt_rgb9e5_and_pelight1_roundtrip" {
@@ -261,9 +1082,253 @@ test "verify_pbt_rgb9e5_and_pelight1_roundtrip" {
         let u1 = unpack_rgb9e5(pk)
         let pk2 = pack_rgb9e5(u1)
         let page = t.uint_span(0u64, 14u64).to_u32()
-        let cx = t.uint_span(0u64, 16383u64).to_u32()
-        let cy = t.uint_span(0u64, 16383u64).to_u32()
+        let cx = t.uint_span(0u64, 16383u32.to_u64()).to_u32()
+        let cy = t.uint_span(0u64, 16383u32.to_u64()).to_u32()
         let (pg, at) = decode_corner(encode_place(page, [cx, cy]))
         pk == pk2 && pg == page && at[0u64] == cx && at[1u64] == cy
     }
+}
+
+// ============================================================================
+// 9. Cooperative Cancel + Checkpoint Resume (`SceneBakeSession`, `parts.bin`)
+// ============================================================================
+
+test "session_cancel_and_resume_carries_parts_bit_exact" {
+    let game = "{\"schema\":1,\"id\":\"baked-light\",\"name\":\"Baked light\",\"description\":\"A room for scene.bake.\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":3600,\"rules\":\"game\",\"environment\":{\"sun\":[-0.35,0.55,0.75],\"sunStrength\":1,\"sky\":{\"brightness\":1,\"ambient\":1},\"clouds\":0,\"fog\":0,\"vegetation\":0,\"wind\":0,\"exposure\":1.6,\"reflectionProbes\":[{\"id\":\"room\",\"center\":[0,1.55,0],\"halfExtents\":[3,1.45,3],\"capture\":[0.2,1.5,0.6],\"fade\":0.05}]},\"terrain\":{\"form\":\"void\",\"water\":\"dry\"}}"
+    let scene_json = make_baked_light_fixture_scene("[0.2,0.1,-0.4]")
+    let ask = Ask { texels_per_meter: 3.0f32, margin: 1u32, triangles: 65_536u32, edge: 1024u32 }
+    let tr = TraceOptions { samples: 8u32, bounces: 3u32, clamp: .None, seed: 19u32, smooth: 2u32, shared: false, probe_spacing: 1.5f32, reflection_edge: 16u32 }
+
+    // 1. Direct uninterrupted reference bake
+    let sc_ref = parse_scene_from_texts(game, scene_json, ask)
+    let total_parts = sc_ref.parts.len()
+    assert total_parts > 12u64
+    let ref_out = bake_project_scene(sc_ref, pe_codec.SortedMap.new<str>(), "baked-light", .None, ask, tr, .None, 64u64 << 20u64, false, 1.6f32)?
+
+    // 2. Session #1: run chunked until completed >= 3000, persist each finished part to `parts.bin`, then cancel!
+    let sc1 = parse_scene_from_texts(game, scene_json, ask)
+    let s1 = SceneBakeSession.start(
+        move sc1, pe_codec.SortedMap.new<str>(), "baked-light", .None, ask, tr, .None, 64u64 << 20u64, 1.6f32, .None,
+    )?
+    let parts_bin = Vec.new<u8>()
+    let prev_comp: u64 = 0u64
+    let saw_chunk = false
+    let persisted_at_cancel: u64 = 0u64
+    let stopped_comp: u64 = 0u64
+    loop {
+        match s1.step(64u64) {
+            .ChunkProgress { part_index: _, place: _, completed, total, traced_texels: _, parts_done, parts_total } => {
+                assert total == 10_000u64 && parts_total == total_parts
+                assert completed >= prev_comp && completed < 10_000u64
+                prev_comp = completed
+                saw_chunk = true
+                if completed >= 3_000u64 {
+                    persisted_at_cancel = parts_done
+                    stopped_comp = completed
+                    break
+                }
+            }
+            .PartDone { part_index: _, place, size, texels, completed, total, traced_texels: _, parts_done, parts_total } => {
+                assert total == 10_000u64 && parts_total == total_parts
+                assert completed >= prev_comp
+                prev_comp = completed
+                append_part_bin(mut parts_bin, place, size, texels.view_of())
+                if completed >= 3_000u64 {
+                    persisted_at_cancel = parts_done
+                    stopped_comp = completed
+                    break
+                }
+            }
+            .ProbesDone { .. } | .MirrorsDone { .. } | .AllDone => {
+                assert false
+                break
+            }
+        }
+    }
+    assert saw_chunk
+    assert stopped_comp >= 3_000u64
+    assert persisted_at_cancel > 0u64 && persisted_at_cancel < total_parts
+
+    // Simulate abrupt kill leaving 5 truncated trailing bytes at end of `parts.bin`
+    parts_bin.push(1u8); parts_bin.push(2u8); parts_bin.push(3u8); parts_bin.push(4u8); parts_bin.push(5u8)
+    let dec = read_parts_bin(parts_bin.view_of())
+    assert dec.places.len() == persisted_at_cancel
+    assert dec.whole_bytes + 5u64 == parts_bin.len()
+
+    // 3. Session #2: resume from `parts.bin`, skip carried parts, finish remaining parts, verify bit-exact digest!
+    let sc2 = parse_scene_from_texts(game, scene_json, ask)
+    let s2 = SceneBakeSession.start(
+        move sc2, pe_codec.SortedMap.new<str>(), "baked-light", .None, ask, tr, .None, 64u64 << 20u64, 1.6f32, .Some(move dec),
+    )?
+    assert s2.carried_parts == persisted_at_cancel
+    assert s2.carried_parts > 0u64 && s2.carried_parts < total_parts
+    let resumed_parts_baked: u64 = 0u64
+    loop {
+        match s2.step(64u64) {
+            .ChunkProgress { .. } => {}
+            .PartDone { .. } => { resumed_parts_baked += 1u64 }
+            .ProbesDone { .. } | .MirrorsDone { .. } => {}
+            .AllDone => break
+        }
+    }
+    // Carried parts were genuinely skipped (only remaining parts were traced!)
+    assert resumed_parts_baked + persisted_at_cancel == total_parts
+    assert s2.traced_texels < s2.total_texels
+    let res_out = s2.finish(false)?
+    let car = match res_out.report.get_view("carried") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    let prts = match res_out.report.get_view("parts") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    assert res_out.report.get_view("state") is .Some(.Str { value: "baked" })
+    assert car == persisted_at_cancel && prts == total_parts && car > 0u64 && car < prts
+    // Bit-exact match with direct uninterrupted bake!
+    assert res_out.digest == ref_out.digest
+    assert res_out.kept_bytes == ref_out.kept_bytes
+}
+
+test "session_progress_guard_and_probe_mirror_checkpoint_resume" {
+    // 2 identical-sized boxes (50%/50% split): verify completed stays < 3000 until part 0 finishes!
+    let g = "{\"schema\":1,\"id\":\"two\",\"name\":\"Two\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":3600,\"rules\":\"game\",\"environment\":{\"sun\":[0.4,0.8,0.4],\"sunStrength\":1.5,\"sky\":{\"brightness\":1,\"ambient\":1},\"clouds\":0,\"fog\":0,\"reflectionProbes\":[{\"id\":\"p0\",\"center\":[0,1.2,0],\"halfExtents\":[4,2,4],\"capture\":[0,1.2,0]}]},\"terrain\":{\"form\":\"void\",\"water\":\"dry\"}}"
+    let s = make_scene_json("{\"id\":\"a\",\"name\":\"A\",\"components\":{\"Transform\":{\"translation\":[-3,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[4,0.2,4],\"color\":\"#cccccc\",\"roughness\":0.9}}},{\"id\":\"b\",\"name\":\"B\",\"components\":{\"Transform\":{\"translation\":[3,0,0]},\"Visual\":{\"kind\":\"box\",\"size\":[4,0.2,4],\"color\":\"#cccccc\",\"roughness\":0.9}}}")
+    let ask = Ask { texels_per_meter: 3.0f32, margin: 1u32, triangles: 65_536u32, edge: 512u32 }
+    let tr = TraceOptions { samples: 8u32, bounces: 2u32, clamp: .None, seed: 5u32, smooth: 1u32, shared: false, probe_spacing: 2.0f32, reflection_edge: 16u32 }
+
+    let ref_sc = parse_scene_from_texts(g, s, ask)
+    let ref_out = bake_project_scene(ref_sc, pe_codec.SortedMap.new<str>(), "two", .None, ask, tr, .None, 64u64 << 20u64, false, 1.0f32)?
+
+    let sc1 = parse_scene_from_texts(g, s, ask)
+    let s1 = SceneBakeSession.start(
+        move sc1, pe_codec.SortedMap.new<str>(), "two", .None, ask, tr, .None, 64u64 << 20u64, 1.0f32, .None,
+    )?
+    let parts_bin = Vec.new<u8>()
+    let saw_guard_cap = false
+    loop {
+        match s1.step(64u64) {
+            .ChunkProgress { completed, parts_done, .. } => {
+                if parts_done == 0u64 {
+                    assert completed < 3_000u64
+                    if completed == 2_999u64 { saw_guard_cap = true }
+                }
+            }
+            .PartDone { place, size, texels, .. } => {
+                append_part_bin(mut parts_bin, place, size, texels.view_of())
+            }
+            .ProbesDone { air, probes, .. } => {
+                append_part_bin(mut parts_bin, 0u32, [air.count().to_u32(), 1u32], probes.view_of())
+                // Cancel right after probes finish (before reflection volume cubemap!)
+                break
+            }
+            .MirrorsDone { .. } | .AllDone => { assert false; break }
+        }
+    }
+    assert saw_guard_cap
+
+    // Resume: both parts + air probes carried, only reflection volume traced -> bit-exact match!
+    let dec = read_parts_bin(parts_bin.view_of())
+    let sc2 = parse_scene_from_texts(g, s, ask)
+    let s2 = SceneBakeSession.start(
+        move sc2, pe_codec.SortedMap.new<str>(), "two", .None, ask, tr, .None, 64u64 << 20u64, 1.0f32, .Some(move dec),
+    )?
+    assert s2.carried_parts == 2u64 && s2.probes_done && !s2.mirrors_done
+    let saw_mirrors = false
+    loop {
+        match s2.step(64u64) {
+            .MirrorsDone { .. } => { saw_mirrors = true }
+            .AllDone => break
+            _ => { assert false; break }
+        }
+    }
+    assert saw_mirrors
+    let res_out = s2.finish(false)?
+    assert res_out.digest == ref_out.digest
+    assert res_out.kept_bytes == ref_out.kept_bytes
+}
+
+priv fn test_prepare_via_host(
+    h: TestProjectHost,
+    mut ctx: pe_plugin.AuthorCtx,
+    a: std.json.Value,
+) -> Result<SceneBakePrepareResult, pe_plugin.PluginError> {
+    for _step in 0u64..256u64 {
+        let res = try prepare_scene_bake_via_ctx(mut ctx, a)
+        if res is .Err(.Waiting) {
+            let .Some(ask) = ctx.take_open() else {
+                return .Err(pe_plugin.PluginError.ValidationFailed { reason: "waited for nothing" })
+            }
+            let ans: pe_plugin.Answer = match ask {
+                .Record { path } => match h.records.get_cloned(path) {
+                    .Some(t) => .Text { text: move t }
+                    .None => .Nothing
+                }
+                .Stored { digest, format } => match h.stored.get_view("${digest}.${format}") {
+                    .Some(b) => .Bytes { bytes: b.to_owned() }
+                    .None => .Nothing
+                }
+                _ => .Nothing
+            }
+            ctx.answer(move ask, move ans)
+            continue
+        }
+        return move res
+    }
+    .Err(pe_plugin.PluginError.ValidationFailed { reason: "too many asks" })
+}
+
+test "prepare_and_finalize_scene_bake_via_ctx_cancel_resume_and_unchanged" {
+    let game = "{\"schema\":1,\"id\":\"baked-light\",\"name\":\"Baked light\",\"description\":\"A room for scene.bake.\",\"scene\":\"main\",\"seed\":1,\"tickLimit\":3600,\"rules\":\"game\",\"environment\":{\"sun\":[-0.35,0.55,0.75],\"sunStrength\":1,\"sky\":{\"brightness\":1,\"ambient\":1},\"clouds\":0,\"fog\":0,\"exposure\":1.6},\"terrain\":{\"form\":\"void\",\"water\":\"dry\"}}"
+    let scene0 = make_baked_light_fixture_scene("[0.2,0.1,-0.4]")
+    let host = TestProjectHost.new(game, scene0)
+    let ribs_dig = host.put_stored("model", make_test_quad_vmd1())
+    let _ = host.records.insert("assets/ribs.asset.json", "{\"digest\":\"${ribs_dig}\",\"format\":\"model\",\"source\":\"assets/data/${ribs_dig}.model\",\"license\":\"Original\",\"author\":\"Fixture\",\"distribute\":true,\"bytes\":128,\"settings\":{}}")
+
+    let args = std.json.Value.parse("{\"texelsPerMeter\":2,\"samples\":8,\"bounces\":2,\"probeSpacing\":0,\"reflectionEdge\":0,\"compare\":false}")?
+
+    // 1. Run 1: prepare, bake 4 parts into `parts_bin`, cancel!
+    let ctx1 = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev_1")
+    let prep1 = test_prepare_via_host(host, mut ctx1, args)?
+    let .Ready { prepared: p1 } = move prep1 else { assert false; return }
+    let PreparedSceneBake { meta: m1, max_file_bytes: mb1, exposure: ex1, scene: sc1, around: ar1, old_kept: ok1 } = move p1
+    let s1 = SceneBakeSession.start(move sc1, move ar1, m1.id, m1.level, m1.ask, m1.trace, move ok1, mb1, ex1, .None)?
+    let parts_bin = Vec.new<u8>()
+    let saved: u64 = 0u64
+    loop {
+        match s1.step(256u64) {
+            .PartDone { place, size, texels, .. } => {
+                append_part_bin(mut parts_bin, place, size, texels.view_of())
+                saved += 1u64
+                if saved >= 4u64 { break }
+            }
+            .ChunkProgress { .. } => {}
+            _ => break
+        }
+    }
+    assert saved == 4u64
+
+    // 2. Run 2: resume from `parts_bin`, finish, commit via `finalize_scene_bake_via_ctx`, verify `holds: true`!
+    let ctx2 = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev_1")
+    let prep2 = test_prepare_via_host(host, mut ctx2, args)?
+    let .Ready { prepared: p2 } = move prep2 else { assert false; return }
+    let PreparedSceneBake { meta: m2, max_file_bytes: mb2, exposure: ex2, scene: sc2, around: ar2, old_kept: ok2 } = move p2
+    let dec = read_parts_bin(parts_bin.view_of())
+    let s2 = SceneBakeSession.start(move sc2, move ar2, m2.id, m2.level, m2.ask, m2.trace, move ok2, mb2, ex2, .Some(move dec))?
+    loop {
+        if s2.step(256u64) is .AllDone { break }
+    }
+    let out2 = s2.finish(m2.run_compare)?
+    let rep2 = finalize_scene_bake_via_ctx(mut ctx2, m2, move out2)
+    assert rep2.contains("\"state\":\"baked\"") && rep2.contains("\"carried\":4")
+    for i in 0u64..ctx2.changed.len() {
+        if ctx2.changed[i].text is .Some(t) {
+            let _ = host.records.insert(ctx2.changed[i].path.clone(), t.clone())
+        }
+    }
+    for i in 0u64..ctx2.kept.len() {
+        let f = ctx2.kept[i]
+        let _ = host.stored.insert("${f.digest}.${f.format}", f.bytes.clone())
+    }
+    let (bakes_out, _, _) = host.run(pe_plugin.GrantSet.all(), OP_SCENE_BAKES, "{}")?
+    assert bakes_out.contains("\"holds\":true")
+
+    // 3. Run 3: identical settings short-circuits to `.Same` (`state: "unchanged"`)!
+    let ctx3 = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "rev_2")
+    let prep3 = test_prepare_via_host(host, mut ctx3, args)?
+    assert prep3 is .Same { report_json } && report_json.contains("\"state\":\"unchanged\"")
 }

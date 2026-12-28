@@ -1,0 +1,75 @@
+/// A comparison uses the imported normals, vertex colours and the selected
+/// material level of each triangle. Both subjects share the high camera.
+namespace pe_modeler
+
+priv fn compare_stage(set:MeshSet,cam:PreviewCamera,shot:PreviewShot,size:[u32;2],tiles:Vec<art.MaterialTile>,name:str)->StudioScene {
+    let faces=Vec.with_capacity<StudioFace>(set.triangle_count())
+    let camera=cam.clone()
+    camera.label="${shot.label}: $name"
+    for i in 0..set.pieces.len() {
+        let p=set.pieces[i]
+        let solid=p.finish.clone() ?? art.Finish{}
+        let mut_color=Vec3.new(p.color[0],p.color[1],p.color[2])
+        let glow=Vec3.new(solid.glow[0],solid.glow[1],solid.glow[2])
+        if solid.emissive_average is .Some(m) {glow=glow*Vec3.new(m[0],m[1],m[2])}
+        let look=kernel.preview.Look{
+            color:mut_color,metal:p.metallic,roughness:p.roughness,glow,
+            opacity:if solid.blend {kernel.single.clamp(p.color[3],0.1f32,1.0f32)} else {1.0f32}
+        }
+        let tile=for k in 0..tiles.len() {if solid.texture==.Some(tiles[k].slot) {break (k+1).to_u32()}} else {0u32}
+        let ghost=!shot.focus_named.is_empty() && !shot.focus_named.contains(p.name)
+        for t in 0..p.triangles.len() {
+            let tri=p.triangles[t]
+            let positions=[DVec3.ZERO;3]
+            let normals=[DVec3.ZERO;3]
+            let uv=[[0.0f32;2];3]
+            let tint=[Vec3.ONE;3]
+            for k in 0..3 {
+                let v=tri[k].to_u64()
+                positions[k]=p.positions[v]
+                if v<p.normals.len() {normals[k]=p.normals[v]}
+                if v<p.uvs.len() {uv[k]=[p.uvs[v][0]*solid.repeat,p.uvs[v][1]*solid.repeat]}
+                if v<p.colors.len() {
+                    let c=p.colors[v]
+                    tint[k]=Vec3.new(c[0].to_f32(),c[1].to_f32(),c[2].to_f32())*(1.0f32/255.0f32)
+                }
+            }
+            faces.push(StudioFace{
+                p:positions,n:normals,uv,tint,part:i.to_u32(),surface:0,material:.Some(i.to_u32()),look,tile,ghost,
+                tuft:false,picture:0,wire:if shot.wireframe {[2u8;3]} else {[0u8;3]}
+            })
+        }
+    }
+    StudioScene{camera:move camera,faces:move faces,fur:[],section:shot.section,size,swatches:tiles.clone()}
+}
+
+priv fn compare_worst_shot(g:CompareGround,owner:MeshSet,at:DVec3,distance:f64)->PreviewShot {
+    let size=g.bounds.size().length()
+    let (spot,_,_)=compare_sample(g,at)
+    let face=compare_normal(owner,g,spot)
+    let wish=kernel.normalize_or(kernel.unit_or_zero(at-g.bounds.center())+face+DVec3.Y*0.3,-DVec3.Z)
+    let best=wish
+    let free= -1.0f64
+    for i in 0..401 {
+        let way=wish
+        if i>0 {
+            let y=1.0-(2.0*i.to_f64()-1.0)/400.0
+            let (s,c)=pe_math.libm_sin_cos((i-1).to_f64()*2.399963229728653)
+            let r=std.f64.sqrt(1.0-y*y)
+            way=DVec3.new(r*c,y,r*s)
+        }
+        let clear=if g.body.ray(at,way,size*1.0e-4,kernel.INFINITY) is .Some(hit) {hit.distance} else {kernel.INFINITY}
+        if clear>free || (clear==free && DVec3.dot(way,wish)>DVec3.dot(best,wish)) {
+            free=clear
+            best=way
+        }
+        if i==0 && clear==kernel.INFINITY {break}
+    }
+    let shot=PreviewShot.named("hero")
+    shot.label="worst place"
+    shot.azimuth_deg=kernel.degrees(pe_math.libm_atan2(best.x,-best.z))
+    shot.elevation_deg=90.0-kernel.degrees(pe_math.libm_acos(kernel.clamp(best.y,-1.0,1.0)))
+    shot.focus_point=.Some(at)
+    shot.focus_size=.Some(kernel.clamp(distance*8.0,size*0.08,size*0.35))
+    shot
+}

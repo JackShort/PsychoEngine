@@ -25,18 +25,330 @@ fn read_world(p: Project, revision: str, op: str, args: std.json.Value) -> Resul
 }
 
 // ---------------------------------------------------------------------------
-// `terrain.sample`
+// `terrain.sample` — Real Hydrology (`pluginConfigs.ocean`) + Walkability
 // ---------------------------------------------------------------------------
 
 priv fn metres(x: f32) -> std.json.Value { std.json.Value.Number { value: std.json.Number { text: pe_codec.fmt_f32_shortest(x) } } }
 
-/// Height, slope and water at places seen from above. Where somebody can walk needs a map of ways,
-/// which this version does not make yet, so `missing` names what is not told.
+priv struct WrOceanBody {
+    kind: u8 // 0 = ocean, 1 = lake, 2 = river segment
+    a: [f32; 2]
+    d: [f32; 2]
+    aux: [f32; 2]
+    h: f32
+    rise: f32
+    half_w: f32
+}
+
+priv struct WrDryBox {
+    center: [f32; 3]
+    half: [f32; 3]
+    cos_y: f32
+    sin_y: f32
+}
+
+priv struct WrWaterField {
+    has_ocean: bool
+    disabled: bool
+    default_level: f32
+    wave_amp: f32
+    bodies: Vec<WrOceanBody>
+    dry: Vec<WrDryBox>
+}
+
+priv fn wr_vec2(v: std.json.Value) -> Option<[f32; 2]> {
+    let .List { items } = v else { return .None }
+    if items.len() != 2u64 { return .None }
+    let x = items[0u64].as_f64()?
+    let z = items[1u64].as_f64()?
+    .Some([x.to_f32(), z.to_f32()])
+}
+
+priv fn wr_vec3(v: std.json.Value) -> Option<[f32; 3]> {
+    let .List { items } = v else { return .None }
+    if items.len() != 3u64 { return .None }
+    let x = items[0u64].as_f64()?
+    let y = items[1u64].as_f64()?
+    let z = items[2u64].as_f64()?
+    .Some([x.to_f32(), y.to_f32(), z.to_f32()])
+}
+
+priv fn wr_build_water_field(game: std.json.Value, fallback_y: f32) -> WrWaterField {
+    let out = WrWaterField {
+        has_ocean: false
+        disabled: false
+        default_level: fallback_y
+        wave_amp: 0.0f32
+        bodies: Vec.new<WrOceanBody>()
+        dry: Vec.new<WrDryBox>()
+    }
+    let .Some(pc) = game.get_view("pluginConfigs") else { return out }
+    let .Some(cfg) = pc.get_view("ocean") else { return out }
+    if cfg.is_null() { return out }
+    if cfg is .Bool { value } {
+        if !value { out.disabled = true; return out }
+        out.has_ocean = true
+        out.bodies.push(WrOceanBody { kind: 0u8, a: [0.0f32, 0.0f32], d: [1.0f32, 1.0f32], aux: [1.0f32, 0.0f32], h: fallback_y, rise: 0.0f32, half_w: 0.0f32 })
+        return out
+    }
+    if !cfg.is_object() { return out }
+    if !j_opt_bool(cfg, "enabled", true) {
+        out.disabled = true
+        return out
+    }
+    out.has_ocean = true
+    let level = j_opt_f64(cfg, "level", fallback_y.to_f64()).to_f32()
+    if cfg.get_view("waterLevel") is .Some(wl) && !wl.is_null() {
+        level = j_opt_f64(cfg, "waterLevel", level.to_f64()).to_f32()
+    }
+    if cfg.get_view("spectral") is .Some(sp) && sp.is_object() {
+        level = j_opt_f64(sp, "level", level.to_f64()).to_f32()
+        out.wave_amp = j_opt_f64(sp, "amplitude", j_opt_f64(sp, "waveHeight", 0.0)).to_f32()
+        out.bodies.push(WrOceanBody { kind: 0u8, a: [0.0f32, 0.0f32], d: [1.0f32, 1.0f32], aux: [1.0f32, 0.0f32], h: level, rise: 0.0f32, half_w: 0.0f32 })
+    }
+    out.default_level = level
+
+    if cfg.get_view("bodies") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            let b = items[i]
+            let kind_s = j_opt_str(b, "kind") ?? j_opt_str(b, "type") ?? ""
+            if kind_s == "ocean" {
+                let h = j_opt_f64(b, "height", j_opt_f64(b, "level", level.to_f64())).to_f32()
+                out.bodies.push(WrOceanBody { kind: 0u8, a: [0.0f32, 0.0f32], d: [1.0f32, 1.0f32], aux: [1.0f32, 0.0f32], h, rise: 0.0f32, half_w: 0.0f32 })
+            } else if kind_s == "lake" {
+                let h = j_opt_f64(b, "height", j_opt_f64(b, "level", level.to_f64())).to_f32()
+                let center = match b.get_view("center") { .Some(cv) => wr_vec2(cv) ?? [0.0f32, 0.0f32], .None => [0.0f32, 0.0f32] }
+                let rad = match b.get_view("radius") {
+                    .Some(rv) => match wr_vec2(rv) {
+                        .Some(r2) => r2
+                        .None => { let r1 = (rv.as_f64() ?? 1.0).to_f32(); [r1, r1] }
+                    }
+                    .None => [1.0f32, 1.0f32]
+                }
+                let yaw = j_opt_f64(b, "yaw", 0.0).to_f32()
+                let (sy, cy) = pe_math.libm_sin_cos_f32(yaw)
+                out.bodies.push(WrOceanBody {
+                    kind: 1u8
+                    a: center
+                    d: [pe_math.f32_max(rad[0u64], 0.01f32), pe_math.f32_max(rad[1u64], 0.01f32)]
+                    aux: [cy, sy]
+                    h
+                    rise: 0.0f32
+                    half_w: 0.0f32
+                })
+            } else if kind_s == "river" {
+                let half_w = pe_math.f32_max(j_opt_f64(b, "width", 4.0).to_f32(), 0.05f32) * 0.5f32
+                if b.get_view("points") is .Some(.List { items: pitems }) {
+                    let pts = Vec.with_capacity<[f32; 3]>(pitems.len())
+                    for pi in 0u64..pitems.len() {
+                        if wr_vec3(pitems[pi]) is .Some(p3) {
+                            pts.push(p3)
+                        } else if wr_vec2(pitems[pi]) is .Some(p2) {
+                            pts.push([p2[0u64], level, p2[1u64]])
+                        }
+                    }
+                    if pts.len() >= 2u64 {
+                        for si in 0u64..(pts.len() - 1u64) {
+                            let p0 = pts[si]
+                            let p1 = pts[si + 1u64]
+                            let dx = p1[0u64] - p0[0u64]
+                            let dz = p1[2u64] - p0[2u64]
+                            let len_sq = dx * dx + dz * dz
+                            if len_sq < 1.0e-8f32 { continue }
+                            out.bodies.push(WrOceanBody {
+                                kind: 2u8
+                                a: [p0[0u64], p0[2u64]]
+                                d: [dx, dz]
+                                aux: [1.0f32 / len_sq, 0.0f32]
+                                h: p0[1u64]
+                                rise: p1[1u64] - p0[1u64]
+                                half_w
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // If pluginConfigs.ocean is an enabled object without explicit bodies, it provides an open sea at `level`
+    if out.bodies.is_empty() {
+        out.bodies.push(WrOceanBody { kind: 0u8, a: [0.0f32, 0.0f32], d: [1.0f32, 1.0f32], aux: [1.0f32, 0.0f32], h: level, rise: 0.0f32, half_w: 0.0f32 })
+    }
+
+    for dry_key in ["dryBoxes", "dryDecks", "dryVolumes"] {
+        if cfg.get_view(dry_key) is .Some(.List { items }) {
+            for i in 0u64..items.len() {
+                let db = items[i]
+                let center = match db.get_view("center") { .Some(cv) => wr_vec3(cv) ?? [0.0f32, 0.0f32, 0.0f32], .None => [0.0f32, 0.0f32, 0.0f32] }
+                let half = match db.get_view("halfExtents") { .Some(hv) => wr_vec3(hv) ?? [1.0f32, 1.0f32, 1.0f32], .None => [1.0f32, 1.0f32, 1.0f32] }
+                let yaw = j_opt_f64(db, "yaw", 0.0).to_f32()
+                let (sy, cy) = pe_math.libm_sin_cos_f32(yaw)
+                out.dry.push(WrDryBox { center, half, cos_y: cy, sin_y: sy })
+            }
+        }
+    }
+    out
+}
+
+fn wr_water_height(wf: WrWaterField, ground: world.Terrain, fallback_y: f32, x: f32, y: f32, z: f32, seconds: f32) -> Option<f32> {
+    wf.sample_height(ground, fallback_y, x, y, z, seconds)
+}
+
+fn WrWaterField.sample_height(wf: WrWaterField, ground: world.Terrain, fallback_y: f32, x: f32, y: f32, z: f32, seconds: f32) -> Option<f32> {
+    if wf.disabled { return .None }
+    if !wf.has_ocean {
+        return if ground.water_at(x, z) { .Some(fallback_y) } else { .None }
+    }
+    for i in 0u64..wf.dry.len() {
+        let d = wf.dry[i]
+        let lx = x - d.center[0u64]
+        let ly = y - d.center[1u64]
+        let lz = z - d.center[2u64]
+        let rx = lx * d.cos_y + lz * d.sin_y
+        let rz = -lx * d.sin_y + lz * d.cos_y
+        if std.f32.abs(rx) <= d.half[0u64] && std.f32.abs(ly) <= d.half[1u64] && std.f32.abs(rz) <= d.half[2u64] {
+            return .None
+        }
+    }
+    let best: Option<f32> = .None
+    for i in 0u64..wf.bodies.len() {
+        let b = wf.bodies[i]
+        let hit: Option<f32> = if b.kind == 0u8 {
+            let wave = if wf.wave_amp > 0.0f32 && seconds > 0.0f32 {
+                wf.wave_amp * 0.5f32 * pe_math.libm_sin_f32(x * 0.25f32 + seconds * 1.4f32) * pe_math.libm_cos_f32(z * 0.21f32 - seconds * 0.9f32)
+            } else {
+                0.0f32
+            }
+            .Some(b.h + wave)
+        } else if b.kind == 1u8 {
+            let dx = x - b.a[0u64]
+            let dz = z - b.a[1u64]
+            let lx = dx * b.aux[0u64] + dz * b.aux[1u64]
+            let lz = -dx * b.aux[1u64] + dz * b.aux[0u64]
+            let nx = lx / b.d[0u64]
+            let nz = lz / b.d[1u64]
+            if nx * nx + nz * nz <= 1.0f32 { .Some(b.h) } else { .None }
+        } else {
+            let vx = x - b.a[0u64]
+            let vz = z - b.a[1u64]
+            let t = pe_math.f32_clamp((vx * b.d[0u64] + vz * b.d[1u64]) * b.aux[0u64], 0.0f32, 1.0f32)
+            let cx = b.a[0u64] + b.d[0u64] * t
+            let cz = b.a[1u64] + b.d[1u64] * t
+            let ddx = x - cx
+            let ddz = z - cz
+            if ddx * ddx + ddz * ddz <= b.half_w * b.half_w { .Some(b.h + b.rise * t) } else { .None }
+        }
+        if hit is .Some(wh) {
+            best = match best { .Some(cur) => .Some(pe_math.f32_max(cur, wh)), .None => .Some(wh) }
+        }
+    }
+    best
+}
+
+priv struct WrObstacle {
+    min_x: f32
+    max_x: f32
+    min_y: f32
+    max_y: f32
+    min_z: f32
+    max_z: f32
+}
+
+priv fn wr_collect_obstacles(p: Project) -> Vec<WrObstacle> {
+    let out = Vec.new<WrObstacle>()
+    for i in 0u64..p.scene.entities.len() {
+        let e = p.scene.entities[i]
+        let .Some(btxt) = e.components.get_view("Body") else { continue }
+        let .Ok(bv) = parse_json_obj(btxt) else { continue }
+        let kind = j_opt_str(bv, "kind") ?? "dynamic"
+        if kind != "static" || j_opt_bool(bv, "sensor", false) || !j_opt_bool(bv, "enabled", true) { continue }
+        let at = e.transform.translation
+        let sc = e.transform.scale
+        let hx = 0.5f32
+        let hy = 0.5f32
+        let hz = 0.5f32
+        if bv.get_view("shape") is .Some(sv) && sv.is_object() {
+            let stype = j_opt_str(sv, "type") ?? "box"
+            if stype == "box" {
+                if sv.get_view("halfExtents") is .Some(hv) {
+                    if wr_vec3(hv) is .Some(he) { hx = he[0u64]; hy = he[1u64]; hz = he[2u64] }
+                }
+            } else if stype == "sphere" {
+                let r = j_opt_f64(sv, "radius", 0.5).to_f32()
+                hx = r; hy = r; hz = r
+            } else if stype == "capsule" || stype == "cylinder" || stype == "cone" {
+                let r = j_opt_f64(sv, "radius", 0.5).to_f32()
+                let hh = j_opt_f64(sv, "halfHeight", 0.5).to_f32()
+                hx = r; hy = hh + (if stype == "capsule" { r } else { 0.0f32 }); hz = r
+            }
+        }
+        hx = pe_math.f32_max(std.f32.abs(hx * sc[0u64]), 0.01f32)
+        hy = pe_math.f32_max(std.f32.abs(hy * sc[1u64]), 0.01f32)
+        hz = pe_math.f32_max(std.f32.abs(hz * sc[2u64]), 0.01f32)
+        out.push(WrObstacle {
+            min_x: at[0u64] - hx, max_x: at[0u64] + hx
+            min_y: at[1u64] - hy, max_y: at[1u64] + hy
+            min_z: at[2u64] - hz, max_z: at[2u64] + hz
+        })
+    }
+    out
+}
+
+priv fn wr_point_walkable(ground: world.Terrain, wf: WrWaterField, fallback_y: f32, obstacles: [WrObstacle], x: f32, z: f32, radius: f32, seconds: f32) -> (bool, Option<f32>) {
+    if ground.form is .Void { return (false, .None) }
+    let y = ground.height(x, z)
+    let n = ground.normal(x, z)
+    let grade = if n.y > 1.0e-5f32 { std.f32.sqrt(n.x * n.x + n.z * n.z) / n.y } else { 1.0e6f32 }
+    let water_level = wf.sample_height(ground, fallback_y, x, y, z, seconds)
+    let depth = match water_level { .Some(wh) => pe_math.f32_max(wh - y, 0.0f32), .None => 0.0f32 }
+    let self_ok = grade <= ground.max_grade && depth <= ground.wade_depth
+    if !self_ok { return (false, .Some(0.0f32)) }
+
+    // Check clearance against static solid obstacles at standing height [y + 0.15, y + 1.8]
+    let min_clearance = 16.0f32
+    let feet_lo = y + 0.15f32
+    let head_hi = y + 1.8f32
+    for i in 0u64..obstacles.len() {
+        let ob = obstacles[i]
+        if ob.max_y <= feet_lo || ob.min_y >= head_hi { continue }
+        let dx = if x < ob.min_x { ob.min_x - x } else if x > ob.max_x { x - ob.max_x } else { 0.0f32 }
+        let dz = if z < ob.min_z { ob.min_z - z } else if z > ob.max_z { z - ob.max_z } else { 0.0f32 }
+        let dist = std.f32.sqrt(dx * dx + dz * dz)
+        if dist < min_clearance { min_clearance = dist }
+    }
+
+    // Probe 8 compass directions at stepped radii up to min_clearance to measure terrain/water edge clearance
+    let dirs: [[f32; 2]; 8] = [
+        [1.0f32, 0.0f32], [-1.0f32, 0.0f32], [0.0f32, 1.0f32], [0.0f32, -1.0f32],
+        [0.70710678f32, 0.70710678f32], [-0.70710678f32, 0.70710678f32],
+        [0.70710678f32, -0.70710678f32], [-0.70710678f32, -0.70710678f32],
+    ]
+    let probe_steps: [f32; 7] = [0.25f32, 0.5f32, 1.0f32, 2.0f32, 4.0f32, 8.0f32, 16.0f32]
+    for si in 0u64..probe_steps.len() {
+        let dist = probe_steps[si]
+        if dist >= min_clearance { break }
+        for di in 0u64..dirs.len() {
+            let px = x + dirs[di][0u64] * dist
+            let pz = z + dirs[di][1u64] * dist
+            let py = ground.height(px, pz)
+            let pn = ground.normal(px, pz)
+            let pg = if pn.y > 1.0e-5f32 { std.f32.sqrt(pn.x * pn.x + pn.z * pn.z) / pn.y } else { 1.0e6f32 }
+            let pw = wf.sample_height(ground, fallback_y, px, py, pz, seconds)
+            let pd = match pw { .Some(wh) => pe_math.f32_max(wh - py, 0.0f32), .None => 0.0f32 }
+            if pg > ground.max_grade || pd > ground.wade_depth {
+                if dist < min_clearance { min_clearance = dist }
+                break
+            }
+        }
+    }
+    let walkable = min_clearance >= radius
+    (walkable, .Some(min_clearance))
+}
+
+/// Height, slope, water (including `pluginConfigs.ocean`), paths, terrain clearance and walkability.
 priv fn sample_ground(p: Project, args: std.json.Value, mut out: std.json.Value) -> Result<(), EngineFault> {
     let game = file_value(p.files, "game.json")?
-    if game.get_view("pluginConfigs") is .Some(all) && all.get_view("ocean") is .Some(own) && !own.is_null() {
-        return .Err(EngineFault.new("not_ported", "This version cannot tell the height of the water of pluginConfigs.ocean yet"))
-    }
+    let scoped = scope_project_for_level(p, j_opt_str(args, "level"))?
     let level = empty_object()
     if asked_level(p, args)? is .Some((map, name)) { level = map.definition(name)? }
     let ground = ground_of(p, level)?
@@ -46,8 +358,11 @@ priv fn sample_ground(p: Project, args: std.json.Value, mut out: std.json.Value)
         _ => match game.get_view("environment") { .Some(own) => own.to_owned(), .None => empty_object() }
     }
     let water_y = j_opt_f64(around, "waterY", usual).to_f32()
+    let wf = wr_build_water_field(game, water_y)
+    let obstacles = wr_collect_obstacles(scoped)
     let radius = j_opt_f64(args, "radius", 0.38)
     let tick = j_opt_u64(args, "tick", 0u64)?
+    let seconds = tick.to_f32() / 60.0f32
     let .Some(.List { items }) = args.get_view("points") else { return .Err(EngineFault.new("invalid_request", "points needs a list of [x, z]")) }
     if items.len() == 0u64 || items.len() > 4096u64 || !(radius >= 0.0 && radius <= 500.0) {
         return .Err(EngineFault.new("invalid_request", "terrain.sample needs 1 to 4096 points and a radius from 0 to 500 m"))
@@ -59,23 +374,26 @@ priv fn sample_ground(p: Project, args: std.json.Value, mut out: std.json.Value)
         if !std.f32.is_finite(x) || !std.f32.is_finite(z) { return .Err(EngineFault.new("invalid_request", "points[${i}] needs two numbers, [x, z]")) }
         let y = ground.height(x, z)
         let n = ground.normal(x, z)
-        let wet = ground.water_at(x, z)
+        let water_level = wf.sample_height(ground, water_y, x, y, z, seconds)
+        let depth = match water_level { .Some(wh) => pe_math.f32_max(wh - y, 0.0f32), .None => 0.0f32 }
+        let (walkable, clearance) = wr_point_walkable(ground, wf, water_y, obstacles.view_of(), x, z, radius.to_f32(), seconds)
         let row = empty_object()
         set_member(mut row, "at", numbers_value([x, z]))
         set_member(mut row, "height", metres(y))
         set_member(mut row, "normal", numbers_value([n.x, n.y, n.z]))
         set_member(mut row, "grade", metres(std.f32.sqrt(n.x * n.x + n.z * n.z) / n.y))
-        set_member(mut row, "waterDepth", metres(if wet && water_y > y { water_y - y } else { 0.0f32 }))
-        set_member(mut row, "waterLevel", if wet { metres(water_y) } else { std.json.Value.Null })
+        set_member(mut row, "waterDepth", metres(depth))
+        set_member(mut row, "waterLevel", match water_level { .Some(wh) => metres(wh), .None => std.json.Value.Null })
         set_member(mut row, "onPath", std.json.Value.Bool { value: ground.road(x, z) < 1.0f32 })
+        set_member(mut row, "terrainClearance", match clearance { .Some(c) => metres(c), .None => std.json.Value.Null })
+        set_member(mut row, "walkable", std.json.Value.Bool { value: walkable })
         rows.push(move row)
     }
     set_member(mut out, "form", text_value(form_name(ground)))
     set_member(mut out, "water", text_value(match ground.water { .Dry => "dry", .Sea => "sea", .River => "river" }))
-    set_member(mut out, "hydrology", std.json.Value.Bool { value: false })
+    set_member(mut out, "hydrology", std.json.Value.Bool { value: wf.has_ocean && !wf.disabled })
     set_member(mut out, "tick", std.json.Value.from_u64(tick))
     set_member(mut out, "samples", list_value(move rows))
-    set_member(mut out, "missing", texts_value(["terrainClearance", "walkable"]))
     set_member(mut out, "radius", std.json.Value.from_f64(radius))
     set_member(mut out, "units", text_value("m"))
     .Ok(())
@@ -157,4 +475,639 @@ priv fn list_poses(p: Project, revision: str, args: std.json.Value) -> Result<st
         set_member(mut out, "binding", pose_of(name, model)?)
     }
     .Ok(std.json.encode<std.json.Value>(out))
+}
+
+// ---------------------------------------------------------------------------
+// `grade.inspect` — 1:1 Parity with `origin/main:crates/engine/src/grading.rs`
+// ---------------------------------------------------------------------------
+
+priv fn gi_f32_val(x: f32) -> std.json.Value {
+    let clean = if x == 0.0f32 { 0.0f32 } else { x }
+    std.json.Value.Number { value: std.json.Number { text: pe_codec.fmt_f32_shortest(clean) } }
+}
+
+priv fn gi_f32_vec2(v: [f32; 2]) -> std.json.Value {
+    let out = Vec.with_capacity<std.json.Value>(2u64)
+    out.push(gi_f32_val(v[0u64]))
+    out.push(gi_f32_val(v[1u64]))
+    list_value(move out)
+}
+
+priv fn gi_f32_vec3(v: [f32; 3]) -> std.json.Value {
+    let out = Vec.with_capacity<std.json.Value>(3u64)
+    out.push(gi_f32_val(v[0u64]))
+    out.push(gi_f32_val(v[1u64]))
+    out.push(gi_f32_val(v[2u64]))
+    list_value(move out)
+}
+
+priv fn gi_u64_vec3(v: [u64; 3]) -> std.json.Value {
+    let out = Vec.with_capacity<std.json.Value>(3u64)
+    out.push(std.json.Value.from_u64(v[0u64]))
+    out.push(std.json.Value.from_u64(v[1u64]))
+    out.push(std.json.Value.from_u64(v[2u64]))
+    list_value(move out)
+}
+
+priv fn gi_bool_vec3(v: [bool; 3]) -> std.json.Value {
+    let out = Vec.with_capacity<std.json.Value>(3u64)
+    out.push(std.json.Value.Bool { value: v[0u64] })
+    out.push(std.json.Value.Bool { value: v[1u64] })
+    out.push(std.json.Value.Bool { value: v[2u64] })
+    list_value(move out)
+}
+
+priv fn gi_req_f32(v: std.json.Value, field: str) -> Result<f32, EngineFault> {
+    let .Some(n) = v.as_f64() else {
+        return .Err(EngineFault.new("invalid_request", "${field} must be numeric"))
+    }
+    let f = n.to_f32()
+    if !std.f32.is_finite(f) {
+        return .Err(EngineFault.new("invalid_request", "${field} must be finite"))
+    }
+    .Ok(f)
+}
+
+priv fn gi_opt_num(args: std.json.Value, field: str, default: f32) -> Result<f32, EngineFault> {
+    match args.get_view(field) {
+        .Some(v) => gi_req_f32(v.to_owned(), field)
+        .None => .Ok(default)
+    }
+}
+
+priv fn gi_check_range(field: str, v: f32, lo: f32, hi: f32) -> Result<(), EngineFault> {
+    if !std.f32.is_finite(v) || !(v >= lo && v <= hi) {
+        return .Err(EngineFault.new("invalid_request", "${field} must be finite in [${pe_codec.fmt_f32_shortest(lo)}, ${pe_codec.fmt_f32_shortest(hi)}]"))
+    }
+    .Ok(())
+}
+
+priv fn gi_parse_vec3(v: std.json.Value, field: str) -> Result<[f32; 3], EngineFault> {
+    let .List { items } = v else {
+        return .Err(EngineFault.new("invalid_request", "${field} must be a 3-number array"))
+    }
+    if items.len() != 3u64 {
+        return .Err(EngineFault.new("invalid_request", "${field} must have 3 elements"))
+    }
+    let x = gi_req_f32(items[0u64], field)?
+    let y = gi_req_f32(items[1u64], field)?
+    let z = gi_req_f32(items[2u64], field)?
+    .Ok([x, y, z])
+}
+
+priv fn gi_parse_vec2(v: std.json.Value, field: str) -> Result<[f32; 2], EngineFault> {
+    let .List { items } = v else {
+        return .Err(EngineFault.new("invalid_request", "${field} must be a 2-number array"))
+    }
+    if items.len() != 2u64 {
+        return .Err(EngineFault.new("invalid_request", "${field} must have 2 elements"))
+    }
+    let x = gi_req_f32(items[0u64], field)?
+    let y = gi_req_f32(items[1u64], field)?
+    .Ok([x, y])
+}
+
+priv fn gi_parse_auto_exposure(v: std.json.Value) -> Result<world.AutoExposure, EngineFault> {
+    let .Object { keys, values } = v else {
+        return .Err(EngineFault.new("invalid_request", "autoExposure must be an object"))
+    }
+    let ae = world.AutoExposure.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "key" {
+            ae.key = gi_req_f32(val, "autoExposure.key")?
+        } else if k == "minExposure" {
+            ae.min_exposure = gi_req_f32(val, "autoExposure.minExposure")?
+        } else if k == "maxExposure" {
+            ae.max_exposure = gi_req_f32(val, "autoExposure.maxExposure")?
+        } else if k == "speed" {
+            ae.speed = gi_req_f32(val, "autoExposure.speed")?
+        } else {
+            return .Err(EngineFault.new("invalid_request", "unknown autoExposure field '${k}'"))
+        }
+    }
+    gi_check_range("autoExposure.key", ae.key, 0.02f32, 1.0f32)?
+    gi_check_range("autoExposure.minExposure", ae.min_exposure, 0.01f32, 16.0f32)?
+    gi_check_range("autoExposure.maxExposure", ae.max_exposure, 0.01f32, 64.0f32)?
+    if ae.min_exposure > ae.max_exposure {
+        return .Err(EngineFault.new("invalid_request", "autoExposure.minExposure must not exceed maxExposure"))
+    }
+    gi_check_range("autoExposure.speed", ae.speed, 0.05f32, 30.0f32)?
+    .Ok(ae)
+}
+
+priv fn gi_parse_motion_blur(v: std.json.Value) -> Result<world.MotionBlurConfig, EngineFault> {
+    let .Object { keys, values } = v else {
+        return .Err(EngineFault.new("invalid_request", "motionBlur must be an object"))
+    }
+    let mb = world.MotionBlurConfig.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "shutterAngle" {
+            mb.shutter_angle = gi_req_f32(val, "motionBlur.shutterAngle")?
+        } else if k == "maxRadiusPx" {
+            mb.max_radius_px = gi_req_f32(val, "motionBlur.maxRadiusPx")?
+        } else {
+            return .Err(EngineFault.new("invalid_request", "unknown motionBlur field '${k}'"))
+        }
+    }
+    gi_check_range("motionBlur.shutterAngle", mb.shutter_angle, 0.0f32, 360.0f32)?
+    gi_check_range("motionBlur.maxRadiusPx", mb.max_radius_px, 0.0f32, 64.0f32)?
+    .Ok(mb)
+}
+
+priv fn gi_validate_grade(g: world.Grade) -> Result<(), EngineFault> {
+    for i in 0u64..3u64 {
+        gi_check_range("whiteBalance", g.white_balance[i], 0.05f32, 8.0f32)?
+        gi_check_range("gain", g.gain[i], 0.0f32, 8.0f32)?
+        gi_check_range("lift", g.lift[i], -1.0f32, 1.0f32)?
+    }
+    gi_check_range("stops", g.stops, -10.0f32, 10.0f32)?
+    gi_check_range("contrast", g.contrast, 0.0f32, 3.0f32)?
+    gi_check_range("saturation", g.saturation, 0.0f32, 3.0f32)?
+    gi_check_range("gamma", g.gamma, 0.2f32, 5.0f32)?
+    gi_check_range("vignette", g.vignette, 0.0f32, 4.0f32)?
+    gi_check_range("bloom", g.bloom, 0.0f32, 4.0f32)?
+    gi_check_range("bloomThreshold", g.bloom_threshold, 0.0f32, 256.0f32)?
+    gi_check_range("sharpen", g.sharpen, 0.0f32, 1.0f32)?
+    gi_check_range("grain", g.grain, 0.0f32, 16.0f32)?
+    if g.auto_exposure is .Some(ae) {
+        if ae.validate() is .Err(why) { return .Err(EngineFault.new("invalid_request", why)) }
+    }
+    if g.motion_blur is .Some(mb) {
+        gi_check_range("motionBlur.shutterAngle", mb.shutter_angle, 0.0f32, 360.0f32)?
+        gi_check_range("motionBlur.maxRadiusPx", mb.max_radius_px, 0.0f32, 64.0f32)?
+    }
+    .Ok(())
+}
+
+priv fn gi_parse_grade(v: std.json.Value) -> Result<world.Grade, EngineFault> {
+    let .Object { keys, values } = v else {
+        return .Err(EngineFault.new("invalid_request", "grade must be an object"))
+    }
+    let g = world.Grade.default()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "curve" {
+            let .Str { value: cname } = val else {
+                return .Err(EngineFault.new("invalid_request", "grade.curve must be one of film, neutral, linear"))
+            }
+            if cname == "film" { g.curve = .Film }
+            else if cname == "neutral" { g.curve = .Neutral }
+            else if cname == "linear" { g.curve = .Linear }
+            else { return .Err(EngineFault.new("invalid_request", "unknown grade.curve '${cname}'; expected film, neutral, or linear")) }
+        } else if k == "stops" {
+            g.stops = gi_req_f32(val, "grade.stops")?
+        } else if k == "whiteBalance" {
+            g.white_balance = gi_parse_vec3(val, "grade.whiteBalance")?
+        } else if k == "contrast" {
+            g.contrast = gi_req_f32(val, "grade.contrast")?
+        } else if k == "saturation" {
+            g.saturation = gi_req_f32(val, "grade.saturation")?
+        } else if k == "lift" {
+            g.lift = gi_parse_vec3(val, "grade.lift")?
+        } else if k == "gain" {
+            g.gain = gi_parse_vec3(val, "grade.gain")?
+        } else if k == "gamma" {
+            g.gamma = gi_req_f32(val, "grade.gamma")?
+        } else if k == "vignette" {
+            g.vignette = gi_req_f32(val, "grade.vignette")?
+        } else if k == "bloom" {
+            g.bloom = gi_req_f32(val, "grade.bloom")?
+        } else if k == "bloomThreshold" {
+            g.bloom_threshold = gi_req_f32(val, "grade.bloomThreshold")?
+        } else if k == "sharpen" {
+            g.sharpen = gi_req_f32(val, "grade.sharpen")?
+        } else if k == "grain" {
+            g.grain = gi_req_f32(val, "grade.grain")?
+        } else if k == "autoExposure" {
+            if val is .Null { g.auto_exposure = .None }
+            else { g.auto_exposure = .Some(gi_parse_auto_exposure(val)?) }
+        } else if k == "motionBlur" {
+            if val is .Null { g.motion_blur = .None }
+            else { g.motion_blur = .Some(gi_parse_motion_blur(val)?) }
+        } else {
+            return .Err(EngineFault.new("invalid_request", "unknown field '${k}' in grade"))
+        }
+    }
+    gi_validate_grade(g)?
+    .Ok(g)
+}
+
+priv fn gi_parse_optics(v: std.json.Value) -> Result<world.CameraOptics, EngineFault> {
+    let .Object { keys, values } = v else {
+        return .Err(EngineFault.new("invalid_request", "optics must be an object"))
+    }
+    let has_focus = false
+    let has_aperture = false
+    let o = world.CameraOptics {
+        focus_meters: 10.0f32
+        aperture: 5.6f32
+        sensor_height_mm: 24.0f32
+        max_radius_px: 10.0f32
+        blades: 0u32
+        shutter_angle: 0.0f32
+    }
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "focusMeters" {
+            o.focus_meters = gi_req_f32(val, "optics.focusMeters")?
+            has_focus = true
+        } else if k == "aperture" {
+            o.aperture = gi_req_f32(val, "optics.aperture")?
+            has_aperture = true
+        } else if k == "sensorHeightMm" {
+            o.sensor_height_mm = gi_req_f32(val, "optics.sensorHeightMm")?
+        } else if k == "maxRadiusPx" {
+            o.max_radius_px = gi_req_f32(val, "optics.maxRadiusPx")?
+        } else if k == "blades" {
+            let .Some(b) = val.as_u64() else {
+                return .Err(EngineFault.new("invalid_request", "optics.blades must be a non-negative integer"))
+            }
+            if b > 4_294_967_295u64 {
+                return .Err(EngineFault.new("invalid_request", "optics.blades out of range"))
+            }
+            o.blades = b.to_u32()
+        } else if k == "shutterAngle" {
+            o.shutter_angle = gi_req_f32(val, "optics.shutterAngle")?
+        } else {
+            return .Err(EngineFault.new("invalid_request", "unknown field '${k}' in optics"))
+        }
+    }
+    if !has_focus || !has_aperture {
+        return .Err(EngineFault.new("invalid_request", "optics requires focusMeters and aperture"))
+    }
+    .Ok(o)
+}
+
+priv fn gi_grade_to_value(g: world.Grade) -> std.json.Value {
+    let out = empty_object()
+    let curve_str = match g.curve { .Film => "film", .Neutral => "neutral", .Linear => "linear" }
+    set_member(mut out, "curve", text_value(curve_str))
+    set_member(mut out, "stops", gi_f32_val(g.stops))
+    set_member(mut out, "whiteBalance", gi_f32_vec3(g.white_balance))
+    set_member(mut out, "contrast", gi_f32_val(g.contrast))
+    set_member(mut out, "saturation", gi_f32_val(g.saturation))
+    set_member(mut out, "lift", gi_f32_vec3(g.lift))
+    set_member(mut out, "gain", gi_f32_vec3(g.gain))
+    set_member(mut out, "gamma", gi_f32_val(g.gamma))
+    set_member(mut out, "vignette", gi_f32_val(g.vignette))
+    set_member(mut out, "bloom", gi_f32_val(g.bloom))
+    set_member(mut out, "bloomThreshold", gi_f32_val(g.bloom_threshold))
+    set_member(mut out, "sharpen", gi_f32_val(g.sharpen))
+    set_member(mut out, "grain", gi_f32_val(g.grain))
+    if g.auto_exposure is .Some(ae) {
+        let a = empty_object()
+        set_member(mut a, "key", gi_f32_val(ae.key))
+        set_member(mut a, "minExposure", gi_f32_val(ae.min_exposure))
+        set_member(mut a, "maxExposure", gi_f32_val(ae.max_exposure))
+        set_member(mut a, "speed", gi_f32_val(ae.speed))
+        set_member(mut out, "autoExposure", move a)
+    }
+    if g.motion_blur is .Some(mb) {
+        let m = empty_object()
+        set_member(mut m, "shutterAngle", gi_f32_val(mb.shutter_angle))
+        set_member(mut m, "maxRadiusPx", gi_f32_val(mb.max_radius_px))
+        set_member(mut out, "motionBlur", move m)
+    }
+    move out
+}
+
+priv fn gi_optics_to_value(o: world.CameraOptics) -> std.json.Value {
+    let out = empty_object()
+    set_member(mut out, "focusMeters", gi_f32_val(o.focus_meters))
+    set_member(mut out, "aperture", gi_f32_val(o.aperture))
+    set_member(mut out, "sensorHeightMm", gi_f32_val(o.sensor_height_mm))
+    set_member(mut out, "maxRadiusPx", gi_f32_val(o.max_radius_px))
+    set_member(mut out, "blades", std.json.Value.from_u64(o.blades.to_u64()))
+    set_member(mut out, "shutterAngle", gi_f32_val(o.shutter_angle))
+    move out
+}
+
+priv struct GiSample {
+    rgb: [f32; 3]
+    uv: [f32; 2]
+    depth_meters: Option<f32>
+}
+
+priv fn gi_parse_sample(v: std.json.Value, idx: u64) -> Result<GiSample, EngineFault> {
+    let .Object { keys, values } = v else {
+        return .Err(EngineFault.new("invalid_request", "invalid sample ${idx}"))
+    }
+    let has_rgb = false
+    let rgb: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let uv: [f32; 2] = [0.5f32, 0.5f32]
+    let depth_meters: Option<f32> = .None
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "rgb" {
+            rgb = gi_parse_vec3(val, "sample ${idx} rgb")?
+            has_rgb = true
+        } else if k == "uv" {
+            if !(val is .Null) {
+                uv = gi_parse_vec2(val, "sample ${idx} uv")?
+            }
+        } else if k == "depthMeters" {
+            if !(val is .Null) {
+                depth_meters = .Some(gi_req_f32(val, "sample ${idx} depthMeters")?)
+            }
+        } else {
+            return .Err(EngineFault.new("invalid_request", "invalid sample ${idx}: unknown field '${k}'"))
+        }
+    }
+    if !has_rgb {
+        return .Err(EngineFault.new("invalid_request", "invalid sample ${idx}: missing rgb"))
+    }
+    for k in 0u64..2u64 {
+        if !(uv[k] >= 0.0f32 && uv[k] <= 1.0f32) {
+            return .Err(EngineFault.new("invalid_request", "sample ${idx} needs normalized image coordinates"))
+        }
+    }
+    for k in 0u64..3u64 {
+        if !(std.f32.abs(rgb[k]) <= 65504.0f32) {
+            return .Err(EngineFault.new("invalid_request", "sample ${idx} outside half-float range"))
+        }
+    }
+    if depth_meters is .Some(d) {
+        if !(d >= 0.001f32 && d <= 100000.0f32) {
+            return .Err(EngineFault.new("invalid_request", "invalid axial depth for sample ${idx}"))
+        }
+    }
+    .Ok(GiSample { rgb, uv, depth_meters })
+}
+
+priv fn gi_rgb8(v: f32) -> u64 {
+    let r = std.f32.round(pe_math.f32_clamp(v, 0.0f32, 1.0f32) * 255.0f32)
+    if r <= 0.0f32 { 0u64 } else if r >= 255.0f32 { 255u64 } else { r.to_u64() }
+}
+
+/// Predict display color, clipping and blur radius for up to 256 scene-linear samples
+/// (`origin/main:crates/engine/src/grading.rs::inspect` 1:1).
+pub fn inspect_grade(p: Project, rev: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let project = scope_project_for_level(p, j_opt_str(args, "level"))?
+    let game = file_value(project.files, "game.json")?
+    let env_obj = match game.get_view("environment") {
+        .Some(ev) if ev.is_object() => ev.to_owned()
+        _ => empty_object()
+    }
+    let env_exposure = j_opt_f64(env_obj, "exposure", world.Environment.default().exposure.to_f64()).to_f32()
+    let env_grade: Option<world.Grade> = match env_obj.get_view("grade") {
+        .Some(gv) if !gv.is_null() => .Some(gi_parse_grade(gv.to_owned())?)
+        _ => .None
+    }
+
+    let cam_grade: Option<world.Grade> = .None
+    let cam_optics: Option<world.CameraOptics> = .None
+    let cam_fov: Option<f32> = .None
+    if args.get_view("camera") is .Some(cv) {
+        let .Some(cam_id) = cv.as_str() else {
+            return .Err(EngineFault.new("invalid_request", "expected a camera ID"))
+        }
+        let found_cam: Option<str> = .None
+        for i in 0u64..project.scene.entities.len() {
+            if project.scene.entities[i].id == cam_id {
+                if project.scene.entities[i].components.get_view("Camera") is .Some(ct) {
+                    found_cam = .Some(ct.to_owned())
+                }
+                break
+            }
+        }
+        let .Some(cam_txt) = found_cam else {
+            return .Err(EngineFault.new("invalid_request", "unknown camera"))
+        }
+        let cam_v = parse_json_obj(cam_txt)?
+        cam_fov = .Some(j_opt_f64(cam_v, "fov", 50.0).to_f32())
+        if cam_v.get_view("grade") is .Some(gv) && !gv.is_null() {
+            cam_grade = .Some(gi_parse_grade(gv.to_owned())?)
+        }
+        if cam_v.get_view("optics") is .Some(ov) && !ov.is_null() {
+            cam_optics = .Some(gi_parse_optics(ov.to_owned())?)
+        }
+    }
+
+    let grade = match args.get_view("grade") {
+        .Some(gv) => gi_parse_grade(gv.to_owned())?
+        .None => match cam_grade {
+            .Some(cg) => cg
+            .None => match env_grade {
+                .Some(eg) => eg
+                .None => world.Grade.default()
+            }
+        }
+    }
+    gi_validate_grade(grade)?
+
+    let optics: Option<world.CameraOptics> = match args.get_view("optics") {
+        .Some(ov) => .Some(gi_parse_optics(ov.to_owned())?)
+        .None => cam_optics
+    }
+
+    let exposure = gi_opt_num(args, "exposure", env_exposure)?
+    let fov = gi_opt_num(args, "fov", cam_fov ?? 50.0f32)?
+    let height = gi_opt_num(args, "height", 1080.0f32)?
+    let headroom = gi_opt_num(args, "headroom", 1.0f32)?
+
+    if !(headroom >= 1.0f32 && headroom <= world.GRADE_MAX_HEADROOM) {
+        return .Err(EngineFault.new("invalid_request", "headroom must be in [1,64]"))
+    }
+    if !(exposure >= 0.0f32 && exposure <= 64.0f32) {
+        return .Err(EngineFault.new("invalid_request", "exposure must be in [0,64]"))
+    }
+    if !(fov >= 5.0f32 && fov <= 155.0f32) {
+        return .Err(EngineFault.new("invalid_request", "fov must be in [5,155]"))
+    }
+    if std.f32.floor(height) != height || !(height >= 1.0f32 && height <= 32768.0f32) {
+        return .Err(EngineFault.new("invalid_request", "height must be in [1,32768] pixels"))
+    }
+
+    let lens: Option<pe_math.Vec4> = match optics {
+        .Some(o) => match o.compile(fov, height) {
+            .Ok(l) => .Some(l)
+            .Err(why) => return .Err(EngineFault.new("invalid_request", why))
+        }
+        .None => .None
+    }
+    let transform = grade.compile().with_headroom(headroom)
+
+    let samples = Vec.new<GiSample>()
+    match args.get_view("samples") {
+        .Some(sv) => {
+            let .List { items } = sv else {
+                return .Err(EngineFault.new("invalid_request", "samples must be an array"))
+            }
+            if items.len() == 0u64 || items.len() > 256u64 {
+                return .Err(EngineFault.new("invalid_request", "supply 1-256 {rgb,uv?,depthMeters?} samples"))
+            }
+            for i in 0u64..items.len() {
+                samples.push(gi_parse_sample(items[i].clone(), i)?)
+            }
+        }
+        .None => {
+            let defs: [f32; 4] = [0.0f32, 0.18f32, 1.0f32, 4.0f32]
+            for i in 0u64..4u64 {
+                let d = defs[i]
+                samples.push(GiSample { rgb: [d, d, d], uv: [0.5f32, 0.5f32], depth_meters: .None })
+            }
+        }
+    }
+
+    let rows = Vec.with_capacity<std.json.Value>(samples.len())
+    for i in 0u64..samples.len() {
+        let s = samples[i]
+        let radius: Option<f32> = match (lens, s.depth_meters) {
+            (.Some(l), .Some(z)) => .Some(pe_math.f32_min(std.f32.abs(1.0f32 - l.x / z) * l.y, l.z))
+            _ => .None
+        }
+        let du = s.uv[0u64] - 0.5f32
+        let dv = s.uv[1u64] - 0.5f32
+        let r2 = du * du + dv * dv
+        let linear = transform.apply(pe_math.Vec3.new(s.rgb[0u64], s.rgb[1u64], s.rgb[2u64]), exposure, r2)
+        let lin_arr: [f32; 3] = [linear.x, linear.y, linear.z]
+        let display: [f32; 3] = [world.grade_srgb(linear.x), world.grade_srgb(linear.y), world.grade_srgb(linear.z)]
+        let rgb8: [u64; 3] = [gi_rgb8(display[0u64]), gi_rgb8(display[1u64]), gi_rgb8(display[2u64])]
+        let at_white: [bool; 3] = [linear.x >= 1.0f32, linear.y >= 1.0f32, linear.z >= 1.0f32]
+
+        let row = empty_object()
+        set_member(mut row, "index", std.json.Value.from_u64(i))
+        set_member(mut row, "rgb", gi_f32_vec3(s.rgb))
+        set_member(mut row, "uv", gi_f32_vec2(s.uv))
+        set_member(mut row, "depthMeters", match s.depth_meters { .Some(z) => gi_f32_val(z), .None => std.json.Value.Null })
+        set_member(mut row, "blurRadiusPx", match radius { .Some(r) => gi_f32_val(r), .None => std.json.Value.Null })
+        set_member(mut row, "linearDisplay", gi_f32_vec3(lin_arr))
+        set_member(mut row, "sRGB", gi_f32_vec3(display))
+        set_member(mut row, "rgb8", gi_u64_vec3(rgb8))
+        set_member(mut row, "atWhite", gi_bool_vec3(at_white))
+        if headroom > 1.0f32 {
+            let encoded: [f32; 3] = [
+                world.grade_srgb_extended(linear.x),
+                world.grade_srgb_extended(linear.y),
+                world.grade_srgb_extended(linear.z),
+            ]
+            let peak_thresh = headroom * 0.999f32
+            let at_peak: [bool; 3] = [linear.x >= peak_thresh, linear.y >= peak_thresh, linear.z >= peak_thresh]
+            set_member(mut row, "encoded", gi_f32_vec3(encoded))
+            set_member(mut row, "atPeak", gi_bool_vec3(at_peak))
+        }
+        rows.push(move row)
+    }
+
+    let out = empty_object()
+    set_member(mut out, "revision", text_value(rev))
+    set_member(mut out, "grade", gi_grade_to_value(grade))
+    set_member(mut out, "optics", match optics { .Some(o) => gi_optics_to_value(o), .None => std.json.Value.Null })
+    set_member(mut out, "fov", gi_f32_val(fov))
+    set_member(mut out, "height", gi_f32_val(height))
+    set_member(mut out, "exposure", gi_f32_val(exposure))
+    set_member(mut out, "exposureMultiplier", gi_f32_val(exposure * std.f32.pow(2.0f32, grade.stops)))
+    set_member(mut out, "rows", list_value(move rows))
+    set_member(mut out, "headroom", gi_f32_val(headroom))
+    set_member(mut out, "input", text_value("scene-linear sRGB D65 after spatial filters"))
+    set_member(mut out, "output", text_value(if headroom > 1.0f32 {
+        "extended sRGB D65, 1 at SDR white, before grain and UI"
+    } else {
+        "sRGB D65 before grain and UI"
+    }))
+    let excl: [str; 5] = ["sharpen", "bloom", "lens gather", "grain", "UI"]
+    set_member(mut out, "excluded", texts_value(excl))
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+test "grade_inspect_sdr_hdr_camera_validation_and_script_run" {
+    let p = Project.blank("grade-test", "Grade Test")
+    let svc = EngineService.local("grade-test", p)
+    let (sess, _) = match svc.store.open_session("local", .Some("main"), "main", pe_plugin.GrantSet.all(), pe_plugin.GrantSet.all()) {
+        .Ok(pair) => move pair
+        .Err(_) => { assert false; return }
+    }
+    let sid = sess.id.clone()
+    let rev0 = match svc.store.branch_head("main") { .Ok(r) => r, .Err(_) => "" }
+    let patch_args = r##"{"session":"SID","base":"REV","requestKey":"setup","ops":[{"op":"game.set","field":"environment","value":{"exposure":1,"grade":{"curve":"neutral","bloom":0,"sharpen":0,"grain":0,"vignette":1.4}}},{"op":"create","id":"portrait","at":[0,1.5,4],"components":{"Camera":{"target":[0,1.5,0],"fov":32,"grade":{"curve":"film","bloom":0,"sharpen":0,"grain":0,"vignette":1.4,"saturation":0.35,"whiteBalance":[1,0.9,0.68]},"optics":{"focusMeters":4,"aperture":1.4}}}}]}"##
+        .replace("SID", sid).replace("REV", rev0)
+    let patched = match svc.call("scene.patch", patch_args) {
+        .Ok(r) => r
+        .Err(f) => { std.test.assert_eq(f.message, "", ""); "" }
+    }
+    let rev = match parse_json_obj(patched) { .Ok(v) => j_opt_str(v, "revision") ?? "", .Err(_) => "" }
+    assert !rev.is_empty()
+
+    // 1. Camera lookup + blurRadiusPx at focus (0) and near (> 3)
+    let cam_raw = match svc.call("grade.inspect", "{\"session\":\"${sid}\",\"revision\":\"${rev}\",\"camera\":\"portrait\",\"samples\":[{\"rgb\":[0.25,0.12,0.96],\"depthMeters\":4},{\"rgb\":[0.25,0.12,0.96],\"depthMeters\":0.25}]}") {
+        .Ok(r) => r
+        .Err(f) => { std.test.assert_eq(f.message, "", ""); "" }
+    }
+    let .Ok(cam_v) = parse_json_obj(cam_raw) else { assert false; return }
+    assert j_opt_str(value_below(cam_v, ["grade"]), "curve") == .Some("film")
+    let .Some(.List { items: cam_rows }) = cam_v.get_view("rows") else { assert false; return }
+    assert cam_rows.len() == 2u64
+    assert j_opt_f64(cam_rows[0u64], "blurRadiusPx", -1.0) == 0.0
+    assert j_opt_f64(cam_rows[1u64], "blurRadiusPx", 0.0) > 3.0
+    assert cam_rows[0u64].get_view("encoded") is .None
+
+    // 2. HDR headroom > 1 adds encoded (> 1 for bright samples) and atPeak; headroom = 1 omits encoded
+    let hdr_raw = match svc.call("grade.inspect", "{\"session\":\"${sid}\",\"revision\":\"${rev}\",\"grade\":{\"curve\":\"linear\",\"vignette\":0},\"exposure\":1,\"headroom\":4,\"samples\":[{\"rgb\":[0.18,0.18,0.18]},{\"rgb\":[4,4,4]}]}") {
+        .Ok(r) => r
+        .Err(f) => { std.test.assert_eq(f.message, "", ""); "" }
+    }
+    let .Ok(hdr_v) = parse_json_obj(hdr_raw) else { assert false; return }
+    assert j_opt_f64(hdr_v, "headroom", 0.0) == 4.0
+    let .Some(.List { items: hdr_rows }) = hdr_v.get_view("rows") else { assert false; return }
+    assert hdr_rows.len() == 2u64
+    let .Some(.List { items: enc1 }) = hdr_rows[1u64].get_view("encoded") else { assert false; return }
+    assert (enc1[0u64].as_f64() ?? 0.0) > 1.8
+    assert hdr_rows[1u64].get_view("atPeak") is .Some(.List { .. })
+
+    let sdr_raw = match svc.call("grade.inspect", "{\"session\":\"${sid}\",\"revision\":\"${rev}\",\"headroom\":1}") {
+        .Ok(r) => r
+        .Err(_) => ""
+    }
+    let .Ok(sdr_v) = parse_json_obj(sdr_raw) else { assert false; return }
+    assert j_opt_f64(sdr_v, "headroom", 0.0) == 1.0
+    let .Some(.List { items: sdr_rows }) = sdr_v.get_view("rows") else { assert false; return }
+    assert sdr_rows.len() == 4u64 && sdr_rows[0u64].get_view("encoded") is .None
+
+    // 3. script.run forwarding `$input` and returning `$last` matches direct grade.inspect
+    let sr_script = "@deterministic\npub fn run(_s: str, _i: str) -> Result<str, str> {\n    .Ok(r#\"{\"calls\":[{\"op\":\"grade.inspect\",\"args\":\"$$input\"}],\"return\":\"$$last\"}\"#)\n}\n"
+    let sr_raw = match svc.call("script.run", "{\"session\":\"${sid}\",\"source\":${json_str_literal(sr_script)},\"input\":{\"revision\":\"${rev}\",\"camera\":\"portrait\",\"samples\":[{\"rgb\":[0.25,0.12,0.96],\"depthMeters\":4},{\"rgb\":[0.25,0.12,0.96],\"depthMeters\":0.25}]},\"requestKey\":\"sr-grade\"}") {
+        .Ok(r) => r
+        .Err(f) => { std.test.assert_eq(f.message, "", ""); "" }
+    }
+    let .Ok(sr_v) = parse_json_obj(sr_raw) else { assert false; return }
+    let sr_out = value_below(sr_v, ["result"])
+    let .Some(.List { items: sr_rows }) = sr_out.get_view("rows") else { assert false; return }
+    assert sr_rows.len() == 2u64
+    assert j_opt_f64(sr_rows[0u64], "blurRadiusPx", -1.0) == 0.0
+    assert j_opt_f64(sr_rows[1u64], "blurRadiusPx", 0.0) == j_opt_f64(cam_rows[1u64], "blurRadiusPx", -1.0)
+
+    // 4. Every invalid payload tested by grading.py & hdr_output.py is rejected
+    let invalids: [str; 9] = [
+        "{\"camera\":\"bad\"}",
+        "{\"grade\":{\"unrecognized\":1}}",
+        "{\"grade\":{\"whiteBalance\":[1,0,0]}}",
+        "{\"grade\":{\"gamma\":0}}",
+        "{\"grade\":{\"curve\":\"none\"}}",
+        "{\"samples\":[{\"rgb\":[1,1,1],\"uv\":[2,0]}]}",
+        "{\"optics\":{\"focusMeters\":0.05,\"aperture\":2},\"fov\":5}",
+        "{\"headroom\":0.5}",
+        "{\"headroom\":65}",
+    ]
+    for i in 0u64..invalids.len() {
+        let req = parse_json_obj(invalids[i]) catch { _ => empty_object() }
+        set_member(mut req, "session", text_value(sid))
+        set_member(mut req, "revision", text_value(rev))
+        assert svc.call("grade.inspect", std.json.encode<std.json.Value>(req)) is .Err(_)
+    }
+    // 257 samples rejected
+    let many = std.bytes.Bytes.with_capacity(4096u64)
+    many.push_str("{\"session\":\"${sid}\",\"revision\":\"${rev}\",\"samples\":[")
+    for i in 0u64..257u64 {
+        if i > 0u64 { many.push_byte(44u8) }
+        many.push_str("{\"rgb\":[1,1,1]}")
+    }
+    many.push_str("]}")
+    assert svc.call("grade.inspect", many.into_str_lossy()) is .Err(_)
 }

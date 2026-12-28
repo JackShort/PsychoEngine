@@ -76,7 +76,14 @@ pub fn Physics.center_of_mass(w: Physics, id: str) -> Option<[f32; 3]> {
 /// The moments about the principal axes in kg m².
 pub fn Physics.principal_inertia(w: Physics, id: str) -> Option<[f32; 3]> {
     let (found, i) = w.find_body(id)
-    if found { .Some(arr_f32(w.entries[i].moments)) } else { .None }
+    if !found { return .None }
+    let values = arr_f32(w.entries[i].moments)
+    if w.config.plane is .Some(pl) {
+        if w.entries[i].body.inertia is .None {
+            values[pl.depth()] = pl.moment(w.entries[i].body).to_f32()
+        }
+    }
+    .Some(values)
 }
 
 /// The axes that the moments belong to, in the axes of the body.
@@ -87,7 +94,7 @@ pub fn Physics.principal_orientation(w: Physics, id: str) -> Option<[f32; 4]> {
 
 /// Gives a body other mass properties. Whether anything changed is the answer, and `Physics.touch`
 /// has to follow then.
-fn BodyEntry.change_mass(mut e: BodyEntry, edit: MassProperties) -> Result<bool, str> {
+fn BodyEntry.change_mass(mut e: BodyEntry, edit: MassProperties, plane: Option<Plane>) -> Result<bool, str> {
     if !(e.body.kind is .Dynamic) { return .Err("Changing mass properties requires a dynamic body") }
     if edit.is_empty() || (!(edit.inertia is .None) && edit.auto_inertia) {
         return .Err("Expected mass, centerOfMass, inertia or autoInertia. Cannot specify both inertia and autoInertia")
@@ -101,6 +108,7 @@ fn BodyEntry.change_mass(mut e: BodyEntry, edit: MassProperties) -> Result<bool,
         next.inertia = edit.inertia
         next.inertia_orientation = edit.inertia_orientation
     }
+    if plane is .Some(axis) { axis.check_body(next, e.pose.rotation)? }
     next.check_mass()?
     next.check_around()?
     next.check_solids(e.built)?
@@ -118,8 +126,12 @@ fn BodyEntry.change_mass(mut e: BodyEntry, edit: MassProperties) -> Result<bool,
         .Velocity => { v = v.add(spin.cross(shift)) }
         .Momentum => {
             let p = v.scale(e.body.mass.to_f64())
-            let around = turn_tensor(turned_axes(e.principal, q), e.moments, spin).sub(shift.cross(p))
-            spin = turn_tensor(turned_axes(principal, q), dvec3_recip(moments), around)
+            spin = if plane is .Some(ax) {
+                dvec3_over(spin.scale(ax.moment(e.body)).sub(shift.cross(p)), ax.moment(next))
+            } else {
+                let around = turn_tensor(turned_axes(e.principal, q), e.moments, spin).sub(shift.cross(p))
+                turn_tensor(turned_axes(principal, q), dvec3_recip(moments), around)
+            }
             if next.lock_rotation && !dvec3_is_zero(spin) {
                 return .Err("Cannot conserve angular momentum about the new center while rotation is locked")
             }
@@ -134,6 +146,11 @@ fn BodyEntry.change_mass(mut e: BodyEntry, edit: MassProperties) -> Result<bool,
     let torque = zero3(arr_f32(twist))
     next.check_motion(velocity, angular_velocity)?
     if !bounded3(torque, MAX_FORCE) { return .Err("Torque about new center exceeds limit") }
+    if plane is .Some(ax) {
+        ax.linear(velocity)?
+        ax.angular(angular_velocity)?
+        ax.angular(torque)?
+    }
 
     e.body = move next
     e.moments = moments

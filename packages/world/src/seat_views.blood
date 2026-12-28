@@ -1,0 +1,476 @@
+/// Local-player lenses and render-to-texture cameras belong to the simulation.
+/// Their two committed poses support both display interpolation and replay.
+/// The last-cut ticks are presentation bookkeeping and stay out of the digest.
+namespace world
+
+@derive(Copy)
+pub struct SeatView {
+    pub lens: Lens
+    pub rect: [f32; 4] = [0.0f32, 0.0f32, 1.0f32, 1.0f32]
+    pub near: Option<f32> = .None
+    pub far: Option<f32> = .None
+    pub viewmodel_fov: Option<f32> = .None
+    pub viewmodel_near: Option<f32> = .None
+    pub viewmodel: Option<bool> = .None
+}
+
+@derive(Copy)
+pub struct RenderTargetState {
+    pub view: SeatView
+    pub active: bool = true
+    pub exposure: f32 = 1.0f32
+    pub every: u32 = 1u32
+    pub refresh_serial: u32 = 0u32
+}
+
+@derive(Copy)
+struct CameraPair {
+    now: RenderTargetState
+    before: RenderTargetState
+    last_cut: u32 = 0u32
+}
+
+struct SeatCameras {
+    now: Vec<SeatView> = []
+    before: Vec<SeatView> = []
+    last_cut: [u32; 4] = [0u32; 4]
+    main_cut: u32 = 0u32
+    rebased: bool = false
+    targets: pe_codec.SortedMap<CameraPair> = pe_codec.SortedMap.new<CameraPair>()
+}
+
+fn SeatCameras.copied(s: SeatCameras) -> SeatCameras {
+    let out = SeatCameras {
+        now: [v for v in s.now], before: [v for v in s.before]
+        main_cut: s.main_cut, last_cut: s.last_cut, rebased: s.rebased
+    }
+    for i in 0u64..s.targets.len() {
+        let _ = out.targets.insert(s.targets.keys_view()[i].clone(), s.targets.val(i).to_owned())
+    }
+    move out
+}
+
+fn SeatView.validate_clips(v: SeatView) -> Result<(), str> {
+    let n = v.near ?? 0.07f32
+    let f = v.far ?? 490.0f32
+    if !(n >= 0.01f32 && n <= 10000000.0f32 && f >= n * 1.0001f32 && f <= 10000000.0f32 && f <= n * 1000000000.0f32) {
+        return .Err("nearMeters and farMeters require 0.01 <= near < far <= 10000000, far >= near * 1.0001 and far / near <= 1000000000")
+    }
+    .Ok(())
+}
+
+pub fn SeatView.validate(v: SeatView) -> Result<(), str> {
+    if !v.lens.is_valid() { return .Err("a view requires distinct eye and target, FOV 5–155 degrees and finite roll") }
+    v.validate_clips()?
+    if v.viewmodel_fov is .Some(x) && !(x >= 10.0f32 && x <= 120.0f32) {
+        return .Err("viewmodelFov requires a finite field of view in 10–120 degrees")
+    }
+    if v.viewmodel_near is .Some(x) && !(x >= 0.002f32 && x <= 1.0f32) {
+        return .Err("viewmodelNearMeters requires a finite distance in 0.002–1.0 metres")
+    }
+    .Ok(())
+}
+
+fn read_view(mut f: Fields, mut seat: SeatView) {
+    seat.lens.eye = f.triple("eye", seat.lens.eye)
+    seat.lens.target = f.triple("target", seat.lens.target)
+    seat.lens.fov = f.number("fov", seat.lens.fov)
+    seat.lens.roll = f.number("roll", seat.lens.roll)
+    seat.lens.cut = f.flag("cut", false)
+    if f.has("nearMeters") { seat.near = f.maybe_number("nearMeters") }
+    if f.has("farMeters") { seat.far = f.maybe_number("farMeters") }
+}
+
+fn ArcadeRuntime.edit_views(mut rt: ArcadeRuntime, text: str) -> Result<(), str> {
+    let .Ok(.List { items }) = json_parse(text) else { return .Err("views requires a list of cameras") }
+    if items.len() > 4u64 { return .Err("at most 4 views") }
+    let next = Vec.new<SeatView>()
+    let issues = Vec.new<Issue>()
+    for i in 0u64..items.len() {
+        let v = SeatView { lens: Lens.default() }
+        if Fields.of_text(items[i].encode(), "views[${i}]", mut issues) is .Some(open) {
+            let f = move open
+            f.needs(["eye", "target", "fov"])
+            read_view(mut f, mut v)
+            v.viewmodel_fov = f.maybe_number("viewmodelFov")
+            v.viewmodel_near = f.maybe_number("viewmodelNearMeters")
+            v.viewmodel = f.maybe_flag("viewmodel")
+            f.end([], mut issues)
+        }
+        if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+        v.validate()?
+        next.push(v)
+    }
+    if !rt.frozen("camera") { rt.cameras.now = move next }
+    .Ok(())
+}
+
+fn RenderTargetState.check(t: RenderTargetState) -> Result<(), str> {
+    t.view.validate_clips()?
+    if !t.view.lens.is_valid() || !(t.exposure >= 0.05f32 && t.exposure <= 16.0f32) || t.every > 60u32 {
+        return .Err("renderTarget requires distinct eye and target, FOV 5-155, finite roll, exposure 0.05-16 and every 0-60")
+    }
+    .Ok(())
+}
+
+fn ArcadeRuntime.open_targets(mut rt: ArcadeRuntime, p: Project) -> Result<(), str> {
+    let specs = p.render_target_specs()?
+    for spec in specs {
+        let t = spec.state
+        let _ = rt.cameras.targets.insert(spec.id.clone(), CameraPair { now: t, before: t })
+    }
+    .Ok(())
+}
+
+fn ArcadeRuntime.edit_targets(mut rt: ArcadeRuntime, text: str) -> Result<(), str> {
+    let .Ok(.Object { keys, values }) = json_parse(text) else { return .Err("renderTargets requires an object") }
+    let pending = Vec.new<(u64, RenderTargetState)>()
+    let issues = Vec.new<Issue>()
+    for i in 0u64..keys.len() {
+        let id = keys[i]
+        let .Some(idx) = rt.cameras.targets.index_of(id) else { return .Err("renderTargets.${id}: unknown RenderTarget entity") }
+        let t = rt.cameras.targets.val(idx).now
+        if Fields.of_text(values[i].encode(), "renderTargets.${id}", mut issues) is .Some(open) {
+            let f = move open
+            read_view(mut f, mut t.view)
+            t.active = f.flag("active", t.active)
+            t.exposure = f.number("exposure", t.exposure)
+            t.every = f.count("every", t.every)
+            if f.flag("refresh", false) { t.refresh_serial = t.refresh_serial.wrapping_add(1u32) }
+            f.end([], mut issues)
+        }
+        if !issues.is_empty() { return .Err("${issues[0u64].path}: ${issues[0u64].message}") }
+        if t.check() is .Err(why) { return .Err("renderTargets.${id}: ${why}") }
+        pending.push((idx, t))
+    }
+    if rt.frozen("camera") { return .Ok(()) }
+    for (idx, t) in pending { rt.cameras.targets.with_val_mut(idx, |mut pair: CameraPair| { pair.now = t }) }
+    .Ok(())
+}
+
+fn ArcadeRuntime.begin_camera_tick(mut rt: ArcadeRuntime) {
+    rt.cameras.before.clear()
+    for i in 0u64..rt.cameras.now.len() {
+        let prev = rt.cameras.now[i]
+        if rt.cameras.rebased { prev.lens.cut = true }
+        rt.cameras.before.push(prev)
+        rt.cameras.now[i].lens.cut = false
+    }
+    let rebased = rt.cameras.rebased
+    rt.cameras.rebased = false
+    for i in 0u64..rt.cameras.targets.len() {
+        rt.cameras.targets.with_val_mut(i, |mut pair: CameraPair| {
+            pair.before = pair.now
+            if rebased { pair.before.view.lens.cut = true }
+            pair.now.view.lens.cut = false
+        })
+    }
+}
+
+fn ArcadeRuntime.note_cuts(mut rt: ArcadeRuntime, tick: u32, main_cut: bool) {
+    if main_cut { rt.cameras.main_cut = tick }
+    for i in 0u64..rt.cameras.now.len() {
+        if rt.cameras.now.len() != rt.cameras.before.len() || rt.cameras.now[i].lens.cut { rt.cameras.last_cut[i] = tick }
+    }
+    for i in 0u64..rt.cameras.targets.len() {
+        if rt.cameras.targets.val(i).now.view.lens.cut { rt.cameras.targets.with_val_mut(i, |mut pair: CameraPair| { pair.last_cut = tick }) }
+    }
+}
+
+pub fn ArcadeRuntime.view_count(rt: ArcadeRuntime) -> u32 { rt.cameras.now.len().to_u32() }
+
+pub fn ArcadeRuntime.missed_view_cut(rt: ArcadeRuntime, index: u64, shown: u32, tick: u32) -> bool {
+    if index >= rt.cameras.now.len() { return false }
+    let last = rt.cameras.last_cut[index]
+    last > shown && last < tick
+}
+
+pub fn ArcadeRuntime.missed_camera_cut(rt: ArcadeRuntime, shown: u32, tick: u32) -> bool {
+    rt.cameras.main_cut > shown && rt.cameras.main_cut < tick
+}
+
+priv fn clip_mix(old: Option<f32>, now: Option<f32>, a: f32, b: f32, t: f32) -> Option<f32> {
+    if old is .None && now is .None { return .None }
+    let x = old ?? a
+    .Some(x + ((now ?? b) - x) * t)
+}
+
+priv fn SeatView.sample(cur: SeatView, old: SeatView, t: f32) -> SeatView {
+    if cur.lens.cut || t >= 1.0f32 { return cur }
+    let v = cur
+    for i in 0u64..3u64 {
+        v.lens.eye[i] = old.lens.eye[i] + (cur.lens.eye[i] - old.lens.eye[i]) * t
+        v.lens.target[i] = old.lens.target[i] + (cur.lens.target[i] - old.lens.target[i]) * t
+    }
+    v.lens.fov = old.lens.fov + (cur.lens.fov - old.lens.fov) * t
+    v.lens.roll = old.lens.roll + (cur.lens.roll - old.lens.roll) * t
+    v.near = clip_mix(old.near, cur.near, 0.07f32, 0.07f32, t)
+    v.far = clip_mix(old.far, cur.far, 490.0f32, 490.0f32, t)
+    v.viewmodel_fov = clip_mix(old.viewmodel_fov, cur.viewmodel_fov, old.lens.fov.clamp(10.0f32, 120.0f32), cur.lens.fov.clamp(10.0f32, 120.0f32), t)
+    v.viewmodel_near = clip_mix(old.viewmodel_near, cur.viewmodel_near, 0.01f32, 0.01f32, t)
+    if v.validate() is .Err(_) { return cur }
+    v
+}
+
+pub fn ArcadeRuntime.seat_views(rt: ArcadeRuntime, alpha: f32, width: u32, height: u32) -> Vec<SeatView> {
+    let n = rt.cameras.now.len()
+    let views = Vec.new<SeatView>()
+    let t = alpha.clamp(0.0f32, 1.0f32)
+    for i in 0u64..n {
+        let v = rt.cameras.now[i]
+        if n != rt.cameras.before.len() { v.lens.cut = true }
+        else { v = v.sample(rt.cameras.before[i], t) }
+        if n == 2u64 && width >= height { v.rect = [i.to_f32() * 0.5f32, 0.0f32, 0.5f32, 1.0f32] }
+        else if n == 2u64 { v.rect = [0.0f32, i.to_f32() * 0.5f32, 1.0f32, 0.5f32] }
+        else if n > 2u64 { v.rect = [(i % 2u64).to_f32() * 0.5f32, (i / 2u64).to_f32() * 0.5f32, 0.5f32, 0.5f32] }
+        views.push(v)
+    }
+    move views
+}
+
+pub fn ArcadeRuntime.target_views(rt: ArcadeRuntime, alpha: f32) -> pe_codec.SortedMap<RenderTargetState> {
+    let out = pe_codec.SortedMap.new<RenderTargetState>()
+    let t = alpha.clamp(0.0f32, 1.0f32)
+    for i in 0u64..rt.cameras.targets.len() {
+        let pair = rt.cameras.targets.val(i)
+        let next = pair.now
+        if next.active && pair.before.active && !next.view.lens.cut && t < 1.0f32 {
+            let mix = next.view.sample(pair.before.view, t)
+            next.view = mix
+            next.exposure = pair.before.exposure + (next.exposure - pair.before.exposure) * t
+        }
+        let _ = out.insert(rt.cameras.targets.keys_view()[i].clone(), next)
+    }
+    move out
+}
+
+priv fn write_seat(mut jb: JsonBuf, v: SeatView, rect: bool, target: Option<RenderTargetState>) {
+    jb.push_raw("{\"eye\":")
+    jb.push_f32_3(v.lens.eye)
+    jb.push_raw(",\"target\":")
+    jb.push_f32_3(v.lens.target)
+    jb.push_raw(",\"fov\":")
+    jb.push_f32(v.lens.fov)
+    jb.push_raw(",\"roll\":")
+    jb.push_f32(v.lens.roll)
+    if target is .None { jb.push_raw(",\"cut\":"); jb.push_bool(v.lens.cut) }
+    if v.near is .Some(n) { jb.push_raw(",\"nearMeters\":"); jb.push_f32(n) }
+    if v.far is .Some(f) { jb.push_raw(",\"farMeters\":"); jb.push_f32(f) }
+    if v.viewmodel_fov is .Some(f) { jb.push_raw(",\"viewmodelFov\":"); jb.push_f32(f) }
+    if v.viewmodel_near is .Some(n) { jb.push_raw(",\"viewmodelNearMeters\":"); jb.push_f32(n) }
+    if v.viewmodel is .Some(visible) { jb.push_raw(",\"viewmodel\":"); jb.push_bool(visible) }
+    if rect { jb.push_raw(",\"rect\":"); jb.push_f32_4(v.rect) }
+    if target is .Some(t) {
+        jb.push_raw(",\"active\":")
+        jb.push_bool(t.active)
+        jb.push_raw(",\"cut\":")
+        jb.push_bool(v.lens.cut)
+        jb.push_raw(",\"exposure\":")
+        jb.push_f32(t.exposure)
+        jb.push_raw(",\"every\":")
+        jb.push_u32(t.every)
+        jb.push_raw(",\"refreshSerial\":")
+        jb.push_u32(t.refresh_serial)
+    }
+    jb.push_byte(125u8)
+}
+
+priv fn write_seats(mut jb: JsonBuf, views: [SeatView], rect: bool, rebased: bool) {
+    jb.push_byte(91u8)
+    for i in 0u64..views.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let v = views[i]
+        if rebased { v.lens.cut = true }
+        write_seat(mut jb, v, rect, .None)
+    }
+    jb.push_byte(93u8)
+}
+
+fn ArcadeRuntime.write_cameras(rt: ArcadeRuntime, mut jb: JsonBuf) {
+    if !rt.cameras.now.is_empty() {
+        jb.push_raw(",\"views\":")
+        write_seats(mut jb, rt.cameras.now.view_of(), false, rt.cameras.rebased)
+    }
+    if !rt.cameras.before.is_empty() {
+        jb.push_raw(",\"previousViews\":")
+        write_seats(mut jb, rt.cameras.before.view_of(), false, false)
+    }
+    if rt.cameras.targets.is_empty() { return }
+    for before in [false, true] {
+        jb.push_raw(if before { ",\"previousRenderTargets\":{" } else { ",\"renderTargets\":{" })
+        for i in 0u64..rt.cameras.targets.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_key(rt.cameras.targets.keys_view()[i])
+            let pair = rt.cameras.targets.val(i)
+            let t = if before { pair.before } else { pair.now }
+            if rt.cameras.rebased { t.view.lens.cut = true }
+            write_seat(mut jb, t.view, false, .Some(t))
+        }
+        jb.push_byte(125u8)
+    }
+}
+
+pub fn ArcadeRuntime.game_views(rt: ArcadeRuntime, alpha: f32, width: u32, height: u32) -> str {
+    if rt.cameras.now.is_empty() { return "[]" }
+    let jb = JsonBuf.with_capacity(rt.cameras.now.len() * 220u64)
+    let views = rt.seat_views(alpha, width, height)
+    write_seats(mut jb, views.view_of(), true, false)
+    jb.into_str()
+}
+
+pub fn ArcadeRuntime.game_render_targets(rt: ArcadeRuntime, alpha: f32) -> str {
+    if rt.cameras.targets.is_empty() { return "{}" }
+    let targets = rt.target_views(alpha)
+    let jb = JsonBuf.with_capacity(targets.len() * 250u64)
+    jb.push_byte(123u8)
+    for i in 0u64..targets.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_key(targets.keys_view()[i])
+        let t = targets.val(i).to_owned()
+        write_seat(mut jb, t.view, false, .Some(t))
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+pub fn ArcadeRuntime.missed_cuts(rt: ArcadeRuntime, shown: u32, tick: u32) -> str {
+    if tick <= shown || tick - shown <= 1u32 { return "" }
+    let jb = JsonBuf.with_capacity(80u64)
+    let any = false
+    if rt.cameras.main_cut > shown && rt.cameras.main_cut < tick {
+        jb.push_raw("{\"camera\":true")
+        any = true
+    }
+    let first = true
+    for i in 0u64..rt.cameras.now.len() {
+        let last = rt.cameras.last_cut[i]
+        if last <= shown || last >= tick { continue }
+        if first {
+            jb.push_raw(if any { ",\"views\":[" } else { "{\"views\":[" })
+            any = true
+            first = false
+        } else { jb.push_byte(44u8) }
+        jb.push_u64(i)
+    }
+    if !first { jb.push_byte(93u8) }
+    first = true
+    for i in 0u64..rt.cameras.targets.len() {
+        let last = rt.cameras.targets.val(i).last_cut
+        if last <= shown || last >= tick { continue }
+        if first {
+            jb.push_raw(if any { ",\"targets\":[" } else { "{\"targets\":[" })
+            any = true
+            first = false
+        } else { jb.push_byte(44u8) }
+        jb.push_str(rt.cameras.targets.keys_view()[i])
+    }
+    if !first { jb.push_byte(93u8) }
+    if !any { return "" }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn Lens.shifted_view(l: Lens, shift: [f32; 3]) -> Lens {
+    let moved = l
+    for i in 0u64..3u64 {
+        moved.eye[i] -= shift[i]
+        moved.target[i] -= shift[i]
+    }
+    moved
+}
+
+priv fn Lens.leaped(now: Lens, old: Lens) -> bool {
+    let delta = 0.0f32
+    let aa = 0.0f32
+    let bb = 0.0f32
+    let ab = 0.0f32
+    for i in 0u64..3u64 {
+        let d = now.eye[i] - old.eye[i]
+        let a = now.target[i] - now.eye[i]
+        let b = old.target[i] - old.eye[i]
+        delta += d * d
+        aa += a * a
+        bb += b * b
+        ab += a * b
+    }
+    delta > 64.0f32 || ab < 0.866f32 * std.f32.sqrt(aa * bb)
+}
+
+/// A floating-origin move shifts both poses identically. Keep a cut in
+/// snapshots, but do not restart display history for coordinate motion alone.
+fn ArcadeRuntime.shift_cameras(mut rt: ArcadeRuntime, shift: [f32; 3], tick: u32) {
+    rt.cameras.rebased = true
+    for i in 0u64..rt.cameras.before.len() {
+        rt.cameras.before[i].lens = rt.cameras.before[i].lens.shifted_view(shift)
+        rt.cameras.before[i].lens.cut = true
+    }
+    for i in 0u64..rt.cameras.now.len() {
+        let v = rt.cameras.now[i].lens.shifted_view(shift)
+        if rt.cameras.now.len() != rt.cameras.before.len() || v.leaped(rt.cameras.before[i].lens) { v.cut = true }
+        rt.cameras.now[i].lens = v
+        if v.cut { rt.cameras.last_cut[i] = tick }
+    }
+    for i in 0u64..rt.cameras.targets.len() {
+        rt.cameras.targets.with_val_mut(i, |mut pair: CameraPair| {
+            pair.before.view.lens = pair.before.view.lens.shifted_view(shift)
+            pair.before.view.lens.cut = true
+            let v = pair.now.view.lens.shifted_view(shift)
+            if v.leaped(pair.before.view.lens) { v.cut = true }
+            pair.now.view.lens = v
+            if v.cut { pair.last_cut = tick }
+        })
+    }
+}
+
+test "seat views: tick interpolation, lens defaults, grids, cuts and empty replacement" {
+    let rt = ArcadeRuntime.empty()
+    rt.begin_camera_tick()
+    let a = "{\"eye\":[0,0,6],\"target\":[0,0,0],\"fov\":56}"
+    let b = "{\"eye\":[4,0,6],\"target\":[4,0,0],\"fov\":60,\"nearMeters\":0.13,\"viewmodelFov\":80,\"viewmodel\":false}"
+    assert rt.edit_views("[${a},${a}]") is .Ok(_)
+    rt.note_cuts(1u32, false)
+    let opened = rt.seat_views(0.0f32, 800u32, 600u32)
+    assert opened[0u64].lens.cut && opened[1u64].rect == [0.5f32, 0.0f32, 0.5f32, 1.0f32]
+    assert rt.missed_cuts(0u32, 1u32) == ""
+    rt.begin_camera_tick()
+    assert rt.edit_views("[${b},${a}]") is .Ok(_)
+    rt.note_cuts(2u32, false)
+    let mid = rt.seat_views(0.5f32, 600u32, 800u32)
+    assert !mid[0u64].lens.cut && mid[0u64].lens.eye[0u64] == 2.0f32
+    assert mid[0u64].lens.fov == 58.0f32 && mid[0u64].viewmodel_fov == .Some(68.0f32)
+    assert mid[1u64].rect == [0.0f32, 0.5f32, 1.0f32, 0.5f32]
+    assert rt.missed_cuts(0u32, 2u32) == "{\"views\":[0,1]}"
+    rt.shift_cameras([3.0f32, 1.0f32, 0.0f32], 2u32)
+    let moved = rt.seat_views(0.5f32, 600u32, 800u32)
+    assert !moved[0u64].lens.cut && moved[0u64].lens.eye == [-1.0f32, -1.0f32, 6.0f32]
+    rt.begin_camera_tick()
+    assert rt.edit_views("[${a},${b},${a},${b},${a}]") is .Err(_)
+    assert rt.edit_views("[${a},{\"eye\":[0,1,1]}]") is .Err(_)
+    assert rt.view_count() == 2u32
+    assert rt.edit_views("[${a},${b},${a}]") is .Ok(_)
+    let grid = rt.seat_views(0.4f32, 800u32, 600u32)
+    assert grid[0u64].lens.cut && grid[2u64].rect == [0.0f32, 0.5f32, 0.5f32, 0.5f32]
+    assert rt.edit_views("[]") is .Ok(_)
+    assert rt.game_views(0.5f32, 800u32, 600u32) == "[]"
+}
+
+test "seat views: render target edits stage before commit and refresh survives replay" {
+    let rt = ArcadeRuntime.empty()
+    let t = RenderTargetState { view: SeatView { lens: Lens.opening([0.0f32, 2.0f32, 6.0f32], [0.0f32; 3], 40.0f32) } }
+    let _ = rt.cameras.targets.insert("feed", CameraPair { now: t, before: t })
+    rt.begin_camera_tick()
+    assert rt.edit_targets("{\"feed\":{\"every\":2,\"refresh\":true},\"unknown\":{}}") is .Err(_)
+    assert rt.edit_targets("{\"feed\":{\"every\":61}}") is .Err(_)
+    assert rt.cameras.targets.val(0u64).now.every == 1u32
+    assert rt.edit_targets("{\"feed\":{\"fov\":60,\"refresh\":true,\"exposure\":2,\"every\":3}}") is .Ok(_)
+    let halfway = rt.target_views(0.5f32)
+    let v = halfway.val(0u64)
+    assert v.view.lens.fov == 50.0f32 && v.exposure == 1.5f32
+    assert v.refresh_serial == 1u32 && v.every == 3u32
+    rt.begin_camera_tick()
+    assert rt.edit_targets("{\"feed\":{\"fov\":35,\"cut\":true}}") is .Ok(_)
+    rt.note_cuts(2u32, true)
+    let replay = rt.clone_runtime()
+    assert replay.game_render_targets(0.0f32) == rt.game_render_targets(1.0f32)
+    assert replay.missed_cuts(1u32, 3u32) == "{\"camera\":true,\"targets\":[\"feed\"]}"
+}

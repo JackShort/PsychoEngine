@@ -358,6 +358,8 @@ priv fn collect_collection_debris_mut(
 
 /// Summary of one breakable event ready for cosmetic GPU debris packet emission.
 pub struct WreckDebrisSource {
+    pub clock: WreckClock = WreckClock {}
+    pub born: Option<u32> = .None
     pub target: str
     pub sequence: u32
     pub tick: u32
@@ -387,14 +389,30 @@ pub fn append_wreck_debris_packets(
     couple_atmosphere: bool,
     mut out: Vec<DebrisPacket>,
 ) {
+    let sample = |_position: [f32; 3], _tick: u32| -> WindSampleOverride { atmo }
+    append_wreck_samples(sources, tick, cap, max_fragments, default_wind, sample, couple_atmosphere, mut out)
+}
+
+fn append_wreck_samples(
+    sources: [WreckDebrisSource],
+    tick: u32,
+    cap: u64,
+    max_fragments: u32,
+    default_wind: f32,
+    sample: |[f32; 3], u32| -> WindSampleOverride,
+    couple_atmosphere: bool,
+    mut out: Vec<DebrisPacket>,
+) {
     if out.len() >= cap || max_fragments == 0u32 { return }
     let remaining_chips = max_fragments
     for si in 0u64..sources.len() {
         if out.len() >= cap || remaining_chips == 0u32 { break }
         let row = sources[si]
-        if row.tick > tick || row.kind_code == 4u8 { continue }
+        let born = row.born ?? row.tick
+        let now = if row.born is .Some(_) { tick } else { row.clock.effective(tick) }
+        if born > now || row.kind_code == 4u8 { continue }
         let lifetime = if row.water { 0.55f32 } else { 3.4f32 }
-        if (tick - row.tick).to_f32() > lifetime * 60.0f32 + 1.0f32 { continue }
+        if (now - born).to_f32() > lifetime * 60.0f32 + 1.0f32 { continue }
         let base_count = if row.matter_count < 1u16 { 1u32 } else { row.matter_count.to_u32() }
         let scale = match row.kind_code {
             2u8 => 1.5f32
@@ -431,15 +449,20 @@ pub fn append_wreck_debris_packets(
             pe_math.f32_clamp(row.matter_restitution, 0.05f32, 0.65f32),
         ]
         let cleanup: [f32; 4] = [4.6f32, 0.4f32, lifetime, 1.0f32]
+        let atmo = if couple_atmosphere { sample(row.point, row.tick) } else { WindSampleOverride.none() }
         let drift: [f32; 3] = if couple_atmosphere && atmo.active {
             [atmo.wind[0u64] * default_wind, 1.0f32, atmo.wind[2u64] * default_wind]
         } else {
             [default_wind, 0.0f32, 0.0f32]
         }
-        out.push(make_debris_packet(
-            row.target, row.sequence, row.tick, row.point, appearance, row.matter_finish,
+        let age = now - born
+        let stamp = if tick > age { tick - age } else { 0u32 }
+        let packet = make_debris_packet(
+            row.target, row.sequence, stamp, row.point, appearance, row.matter_finish,
             launch, physics, cleanup, row.floor, req_raw, admitted, 2u32, drift, row.water, lifetime,
-        ))
+        )
+        if row.born is .None && row.clock.paused() { packet.rows[0u64][3u64] += 65536.0f32 }
+        out.push(move packet)
     }
 }
 
@@ -451,6 +474,20 @@ pub fn publish_debris(
     max_fragments: u32,
     default_wind: f32,
     atmo: WindSampleOverride,
+    couple_atmosphere: bool,
+) -> Result<Vec<DebrisPacket>, u32> {
+    let sample = |_position: [f32; 3], _tick: u32| -> WindSampleOverride { atmo }
+    publish_debris_with_wind(mut collections, wreck_sources, tick, max_packets, max_fragments, default_wind, sample, couple_atmosphere)
+}
+
+fn publish_debris_with_wind(
+    mut collections: pe_codec.SortedMap<CollectionRuntime>,
+    wreck_sources: [WreckDebrisSource],
+    tick: u32,
+    max_packets: u64,
+    max_fragments: u32,
+    default_wind: f32,
+    sample: |[f32; 3], u32| -> WindSampleOverride,
     couple_atmosphere: bool,
 ) -> Result<Vec<DebrisPacket>, u32> {
     let cap = if max_packets < MAX_DEBRIS_PACKETS { max_packets } else { MAX_DEBRIS_PACKETS }
@@ -473,12 +510,13 @@ pub fn publish_debris(
         let allowed = if allowed0 < remaining { allowed0 } else { remaining }
         let id = active_ids[k].clone()
         if collections.remove(id) is .Some(rt) {
+            let atmo = if couple_atmosphere { sample(rt.collection.rest, tick) } else { WindSampleOverride.none() }
             let res = collect_collection_debris_mut(mut rt, tick, allowed, mut packets, atmo, couple_atmosphere)
             let _ = collections.insert(id, move rt)
             if res is .Err(code) { return .Err(code) }
         }
     }
-    append_wreck_debris_packets(wreck_sources, tick, cap, max_fragments, default_wind, atmo, couple_atmosphere, mut packets)
+    append_wreck_samples(wreck_sources, tick, cap, max_fragments, default_wind, sample, couple_atmosphere, mut packets)
     .Ok(move packets)
 }
 

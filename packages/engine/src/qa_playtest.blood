@@ -1,0 +1,756 @@
+/// Deterministic multi-seed autonomous headless playtester (`qa.playtest`).
+///
+/// Ported from `crates/engine/src/runner/qa_playtest.rs`:
+/// - Uses deterministic SplitMix64 PRNG (never reads wall clock for decisions).
+/// - Autonomously exercises declared controls, script inputs, UI controls, and navigation waypoints.
+/// - Detects script faults, soft-locks (stagnation windows), audio trigger/voice issues, and dead UI controls.
+/// - Minimizes and verifies a deterministic reproducer for every finding.
+/// - Optionally persists failing runs in `RunnerHost` (`persist: true`).
+namespace engine
+
+pub const QA_PLAYTEST_OP: str = "qa.playtest"
+priv const PT_MAX_TICKS: u32 = 100_000u32
+priv const PT_MAX_SEEDS: u64 = 128u64
+priv const PT_MAX_MINIMIZE_REPLAYS: u64 = 24u64
+
+priv struct PtRng {
+    state: u64
+}
+
+@overflow(wrap)
+priv fn PtRng.new(seed: u32, salt: u64) -> PtRng {
+    let s = (seed.to_u64() << 32u64) ^ salt ^ 0x9e37_79b9_7f4a_7c15u64
+    PtRng { state: if s == 0u64 { 0x517c_c1b7_2722_0a95u64 } else { s } }
+}
+
+@overflow(wrap)
+priv fn PtRng.next_u64(mut rng: PtRng) -> u64 {
+    rng.state = rng.state + 0x9e37_79b9_7f4a_7c15u64
+    let z = rng.state
+    z = (z ^ (z >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    z ^ (z >> 31u64)
+}
+
+priv fn PtRng.range(mut rng: PtRng, bound: u64) -> u64 {
+    if bound <= 1u64 { 0u64 } else { rng.next_u64() % bound }
+}
+
+priv struct PtControls {
+    axes: Vec<str>
+    actions: Vec<str>
+}
+
+priv struct PtAudio {
+    configured: bool
+    declared: std.Set<str>
+    voice_limit: u64
+}
+
+priv struct PtPlan {
+    seeds: Vec<u32>
+    ticks: u32
+    stagnation_window: u32
+    action_every: u32
+    explore_ui: bool
+    explore_navigation: bool
+    check_audio: bool
+    minimize: bool
+    persist: bool
+    workers: u64
+    seat: u8
+    work: u64
+}
+
+priv fn pt_parse_plan(args: std.json.Value, p: Project) -> Result<PtPlan, EngineFault> {
+    let seeds = Vec.new<u32>()
+    match args.get_view("seeds") {
+        .None | .Some(.Null) => {
+            let base = p.game.seed
+            seeds.push(base)
+            seeds.push(pt_wrap_add_u32(base, 1u32))
+            seeds.push(pt_wrap_add_u32(base, 2u32))
+        }
+        .Some(.List { items }) => {
+            if items.len() == 0u64 || items.len() > PT_MAX_SEEDS {
+                return .Err(EngineFault.new("invalid_request", "supply 1 to ${PT_MAX_SEEDS} seeds"))
+            }
+            let seen = std.Set.new<u64>()
+            for i in 0u64..items.len() {
+                let .Some(n) = items[i].as_u64() else {
+                    return .Err(EngineFault.new("invalid_request", "each seed must be a non-negative 32-bit integer"))
+                }
+                if n > std.u32.MAX.to_u64() {
+                    return .Err(EngineFault.new("invalid_request", "each seed must be a non-negative 32-bit integer"))
+                }
+                if !seen.insert(n) {
+                    return .Err(EngineFault.new("invalid_request", "duplicate seed ${n}"))
+                }
+                seeds.push(n.to_u32())
+            }
+        }
+        .Some(v) => {
+            let .Some(count) = v.as_u64() else {
+                return .Err(EngineFault.new("invalid_request", "seeds must be a positive count or a non-empty array of seed integers"))
+            }
+            if count == 0u64 || count > PT_MAX_SEEDS {
+                return .Err(EngineFault.new("invalid_request", "seeds count must be 1 to ${PT_MAX_SEEDS}"))
+            }
+            let base = p.game.seed
+            for i in 0u64..count {
+                seeds.push(pt_wrap_add_u32(base, i.to_u32()))
+            }
+        }
+    }
+    let ticks_u64 = j_opt_u64(args, "ticks", 300u64)?
+    if ticks_u64 == 0u64 || ticks_u64 > PT_MAX_TICKS.to_u64() {
+        return .Err(EngineFault.new("invalid_request", "ticks outside 1..${PT_MAX_TICKS}"))
+    }
+    let ticks = ticks_u64.to_u32()
+    let stag_u64 = j_opt_u64(args, "stagnationWindow", 90u64)?
+    if stag_u64 != 0u64 && (stag_u64 < 5u64 || stag_u64 > PT_MAX_TICKS.to_u64()) {
+        return .Err(EngineFault.new("invalid_request", "stagnationWindow must be 0 or 5..${PT_MAX_TICKS}"))
+    }
+    let action_every_u64 = j_opt_u64(args, "actionEvery", std.num.min(15u64, ticks_u64))?
+    if action_every_u64 == 0u64 || action_every_u64 > ticks_u64 {
+        return .Err(EngineFault.new("invalid_request", "actionEvery must be 1..${ticks}"))
+    }
+    let seat_u64 = j_opt_u64(args, "seat", 0u64)?
+    if seat_u64 > 255u64 {
+        return .Err(EngineFault.new("invalid_request", "seat must be 0..255"))
+    }
+    let workers = j_opt_u64(args, "workers", 1u64)?
+    if workers == 0u64 || workers > 32u64 {
+        return .Err(EngineFault.new("invalid_request", "workers must be 1..32"))
+    }
+    let work = seeds.len() * ticks_u64
+    .Ok(PtPlan {
+        seeds: move seeds
+        ticks
+        stagnation_window: stag_u64.to_u32()
+        action_every: action_every_u64.to_u32()
+        explore_ui: j_opt_bool(args, "exploreUi", true)
+        explore_navigation: j_opt_bool(args, "exploreNavigation", true)
+        check_audio: j_opt_bool(args, "checkAudio", true)
+        minimize: j_opt_bool(args, "minimize", true)
+        persist: j_opt_bool(args, "persist", false)
+        workers
+        seat: seat_u64.to_u8()
+        work
+    })
+}
+
+@overflow(wrap)
+priv fn pt_wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+priv fn pt_extract_controls(p: Project, game: std.json.Value) -> PtControls {
+    let axes_set = std.Set.new<str>()
+    let actions_set = std.Set.new<str>()
+    let controls = value_below(game, ["play", "controls"])
+    if controls.get_view("axes") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if j_opt_str(items[i], "id") is .Some(id) && !id.is_empty() { let _ = axes_set.insert(id) }
+        }
+    }
+    if controls.get_view("actions") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if j_opt_str(items[i], "id") is .Some(id) && !id.is_empty() { let _ = actions_set.insert(id) }
+        }
+    }
+    for i in 0u64..p.scripts.len() {
+        let .Some(src) = p.scripts.val_at_view(i) else { continue }
+        let words = script_words(src)
+        for k in 0u64..words.len() {
+            let w = words[k]
+            if w.text.is_empty() || has_gap(w.text) { continue }
+            if w.given_to == "input" || w.given_to == "pressed" || w.given_to == "released" {
+                if !axes_set.contains(w.text) && !actions_set.contains(w.text) {
+                    if w.text.starts_with("move") || w.text.starts_with("look") || w.text == "steer" || w.text == "throttle" {
+                        let _ = axes_set.insert(w.text.clone())
+                    } else {
+                        let _ = actions_set.insert(w.text.clone())
+                    }
+                }
+            }
+        }
+    }
+    let axes = Vec.new<str>()
+    let actions = Vec.new<str>()
+    let axes_map = pe_codec.SortedMap.new<bool>()
+    let actions_map = pe_codec.SortedMap.new<bool>()
+    // Re-collect in sorted deterministic order
+    if controls.get_view("axes") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if j_opt_str(items[i], "id") is .Some(id) && !id.is_empty() { let _ = axes_map.insert(id, true) }
+        }
+    }
+    if controls.get_view("actions") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if j_opt_str(items[i], "id") is .Some(id) && !id.is_empty() { let _ = actions_map.insert(id, true) }
+        }
+    }
+    for i in 0u64..p.scripts.len() {
+        let .Some(src) = p.scripts.val_at_view(i) else { continue }
+        let words = script_words(src)
+        for k in 0u64..words.len() {
+            let w = words[k]
+            if w.text.is_empty() || has_gap(w.text) { continue }
+            if w.given_to == "input" || w.given_to == "pressed" || w.given_to == "released" {
+                if !axes_map.contains(w.text) && !actions_map.contains(w.text) {
+                    if w.text.starts_with("move") || w.text.starts_with("look") || w.text == "steer" || w.text == "throttle" {
+                        let _ = axes_map.insert(w.text.clone(), true)
+                    } else {
+                        let _ = actions_map.insert(w.text.clone(), true)
+                    }
+                }
+            }
+        }
+    }
+    for i in 0u64..axes_map.len() { if axes_map.key_at(i) is .Some(k) { axes.push(k.to_owned()) } }
+    for i in 0u64..actions_map.len() { if actions_map.key_at(i) is .Some(k) { actions.push(k.to_owned()) } }
+    PtControls { axes: move axes, actions: move actions }
+}
+
+priv fn pt_extract_audio(game: std.json.Value) -> PtAudio {
+    let audio = value_below(game, ["play", "audio"])
+    let configured = audio.is_object() && audio.len() > 0u64
+    let declared = std.Set.new<str>()
+    for section in ["graphs", "cues", "soundEvents"] {
+        let names = member_names(value_below(audio, [section.clone()]))
+        for i in 0u64..names.len() { let _ = declared.insert(names[i].clone()) }
+    }
+    let voice_limit = match value_below(audio, ["voiceLimits"]).get_view("active") {
+        .Some(v) => v.as_u64() ?? world.AUDIO_MAX_VOICES
+        .None => match value_below(audio, ["graphMix"]).get_view("voices") {
+            .Some(v) => v.as_u64() ?? world.AUDIO_MAX_VOICES
+            .None => world.AUDIO_MAX_VOICES
+        }
+    }
+    PtAudio { configured, declared: move declared, voice_limit: std.num.max(voice_limit, 1u64) }
+}
+
+priv fn pt_extract_waypoints(p: Project, game: std.json.Value) -> Vec<[f32; 3]> {
+    let pts = Vec.new<[f32; 3]>()
+    let play = value_below(game, ["play"])
+    if play.get_view("navigation") is .Some(nav) && nav.is_object() {
+        if nav.get_view("bounds") is .Some(.List { items }) && items.len() == 4u64 {
+            let x0 = (items[0u64].as_f64() ?? -8.0).to_f32()
+            let z0 = (items[1u64].as_f64() ?? -8.0).to_f32()
+            let x1 = (items[2u64].as_f64() ?? 8.0).to_f32()
+            let z1 = (items[3u64].as_f64() ?? 8.0).to_f32()
+            let mx = (x0 + x1) * 0.5f32
+            let mz = (z0 + z1) * 0.5f32
+            pts.push([mx, 0.0f32, mz])
+            pts.push([x0 + (x1 - x0) * 0.25f32, 0.0f32, z0 + (z1 - z0) * 0.25f32])
+            pts.push([x0 + (x1 - x0) * 0.75f32, 0.0f32, z0 + (z1 - z0) * 0.75f32])
+        }
+    }
+    for i in 0u64..p.scene.entities.len() {
+        if pts.len() >= 32u64 { break }
+        let e = p.scene.entities[i]
+        if e.components.contains("Driver") || e.components.contains("Body") {
+            pts.push(e.transform.translation)
+        }
+    }
+    pts
+}
+
+priv fn pt_progress_digest<M: world.GameplayModule>(run: world.Run<M, world.NoPlugins>) -> str {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str(run.module.snapshot_state_json())
+    h.update_str("|")
+    h.update_str(run.state.play.ui_json)
+    h.update_str("|")
+    h.update_str(run.state.outcome_json())
+    h.update_str("|")
+    for i in 0u64..run.state.play.poses.len() {
+        if run.state.play.poses.key_at(i) is .Some(k) && run.state.play.poses.val_at_view(i) is .Some(pose) {
+            h.update_str(k)
+            let t = pose.at.translation
+            h.update_u64_le((t[0u64] * 100.0f32).to_i64().to_u64())
+            h.update_u64_le((t[1u64] * 100.0f32).to_i64().to_u64())
+            h.update_u64_le((t[2u64] * 100.0f32).to_i64().to_u64())
+        }
+    }
+    h.finish_hex()
+}
+
+priv fn pt_classify_audio_abort(err: str) -> Option<str> {
+    let low = ascii_lower(err)
+    if low.contains("over 32 scheduled sounds") || low.contains("exceeds voice limit") || low.contains("sound schedule exceeds 256") {
+        return .Some("audio_voice_overflow")
+    }
+    if low.contains("unknown sound event") || low.contains("invalid sound cue") || low.contains("invalid sound event")
+        || low.contains("unknown continuous sound") || low.contains("unknown audio parameter")
+    {
+        return .Some("audio_invalid_trigger")
+    }
+    .None
+}
+
+priv enum PtFailureKind {
+    ScriptFault { message: str }
+    SoftLock { stagnation_window: u32 }
+    AudioVoiceOverflow { voice_limit: u64 }
+    AudioInvalidTrigger { message: str }
+    DeadUiControl { target: str }
+}
+
+priv struct PtFinding {
+    severity: str
+    kind: str
+    seed: u32
+    tick: u32
+    last_valid_tick: u32
+    target: str
+    message: str
+    hint: str
+    predicate: PtFailureKind
+    inputs: Vec<world.Command>
+    original_inputs: u64
+    verified: bool
+    digest: str
+}
+
+priv fn pt_verify_reproducer(
+    played: PlayedProject,
+    seed: u32,
+    inputs: [world.Command],
+    target_tick: u32,
+    predicate: PtFailureKind,
+) -> Option<(u32, str)> {
+    let .Ok(run) = played.start(.Some(seed)) else { return .None }
+    for i in 0u64..inputs.len() {
+        if inputs[i].tick <= target_tick {
+            let _ = run.input(inputs[i].clone_cmd())
+        }
+    }
+    match predicate {
+        .ScriptFault { message } => {
+            while run.state.tick < target_tick {
+                let next = run.state.tick + 1u32
+                match run.step() {
+                    .Ok(()) => { if !(run.state.result is .None) { return .None } }
+                    .Err(err) => {
+                        if next == target_tick && err == message { return .Some((run.state.tick, run.digest())) }
+                        return .None
+                    }
+                }
+            }
+            .None
+        }
+        .AudioVoiceOverflow { .. } | .AudioInvalidTrigger { .. } => {
+            while run.state.tick < target_tick {
+                let next = run.state.tick + 1u32
+                match run.step() {
+                    .Ok(()) => { if !(run.state.result is .None) { return .None } }
+                    .Err(err) => {
+                        if next == target_tick && pt_classify_audio_abort(err) is .Some(_) {
+                            return .Some((run.state.tick, run.digest()))
+                        }
+                        return .None
+                    }
+                }
+            }
+            .None
+        }
+        .SoftLock { stagnation_window } => {
+            let prev = pt_progress_digest(run)
+            let stagnant = 0u32
+            while run.state.tick < target_tick && run.state.result is .None {
+                if run.step() is .Err(_) { return .None }
+                let now = pt_progress_digest(run)
+                if now == prev {
+                    stagnant += 1u32
+                    if stagnant >= stagnation_window {
+                        return .Some((run.state.tick, run.digest()))
+                    }
+                } else {
+                    prev = now
+                    stagnant = 0u32
+                }
+            }
+            .None
+        }
+        .DeadUiControl { .. } => .Some((0u32, run.digest()))
+    }
+}
+
+/// Binary-splitting delta debugger to minimize a reproducing input trace (up to 24 trials).
+priv fn pt_minimize_inputs(
+    played: PlayedProject,
+    seed: u32,
+    original: Vec<world.Command>,
+    target_tick: u32,
+    predicate: PtFailureKind,
+) -> (Vec<world.Command>, bool, u32, str) {
+    let trials = 0u64
+    let current = Vec.with_capacity<world.Command>(original.len())
+    for i in 0u64..original.len() { current.push(original[i].clone_cmd()) }
+
+    let .Some((base_tick, base_digest)) = pt_verify_reproducer(played, seed, current.view_of(), target_tick, predicate) else {
+        return (move current, false, target_tick, "")
+    }
+    let best_tick = base_tick
+    let best_digest = base_digest
+
+    // First try empty input list
+    if !current.is_empty() && trials < PT_MAX_MINIMIZE_REPLAYS {
+        trials += 1u64
+        let empty = Vec.new<world.Command>()
+        if pt_verify_reproducer(played, seed, empty.view_of(), target_tick, predicate) is .Some((t, d)) {
+            return (move empty, true, t, d)
+        }
+    }
+
+    let granularity = 2u64
+    while current.len() > 1u64 && trials < PT_MAX_MINIMIZE_REPLAYS {
+        let chunk = std.num.max(current.len() / granularity, 1u64)
+        let reduced = false
+        let start = 0u64
+        while start < current.len() && trials < PT_MAX_MINIMIZE_REPLAYS {
+            let end = std.num.min(start + chunk, current.len())
+            let cand = Vec.with_capacity<world.Command>(current.len() - (end - start))
+            for i in 0u64..current.len() {
+                if i < start || i >= end { cand.push(current[i].clone_cmd()) }
+            }
+            trials += 1u64
+            if pt_verify_reproducer(played, seed, cand.view_of(), target_tick, predicate) is .Some((t, d)) {
+                current = move cand
+                best_tick = t
+                best_digest = d
+                reduced = true
+                break
+            }
+            start = end
+        }
+        if !reduced {
+            if granularity >= current.len() { break }
+            granularity = std.num.min(granularity * 2u64, current.len())
+        }
+    }
+    (move current, true, best_tick, best_digest)
+}
+
+priv fn pt_command_json(c: world.Command) -> std.json.Value {
+    let out = empty_object()
+    set_member(mut out, "id", text_value(c.id))
+    set_member(mut out, "tick", std.json.Value.from_u64(c.tick.to_u64()))
+    set_member(mut out, "seat", std.json.Value.from_u64(c.seat.to_u64()))
+    set_member(mut out, "input", std.json.Value.parse(c.input_json) catch { _ => empty_object() })
+    move out
+}
+
+/// Runs deterministic multi-seed autonomous headless playtesting (`qa.playtest`).
+fn EngineService.run_qa_playtest(
+    mut svc: EngineService,
+    sid: str,
+    revision: str,
+    args: std.json.Value,
+    args_json: str,
+) -> Result<str, EngineFault> {
+    let key = extract_request_key(args)?
+    let rhash = request_hash(args_json)
+    if svc.store.check_receipt(svc.actor, QA_PLAYTEST_OP, key, rhash)? is .Some(prev) { return .Ok(prev) }
+
+    let p = svc.store.read_revision(revision)?
+    let plan = pt_parse_plan(args, p)?
+    let game = value_or_empty(p.files, "game.json")
+    let controls = pt_extract_controls(p, game)
+    let audio = pt_extract_audio(game)
+    let waypoints = if plan.explore_navigation { pt_extract_waypoints(p, game) } else { Vec.new<[f32; 3]>() }
+    let played = PlayedProject { reading: pe_project.game_project(p.files) }
+
+    // Probe run once to confirm the project can start and grab simulation ID
+    let probe_run = match played.start(.Some(plan.seeds[0u64])) {
+        .Ok(r) => move r
+        .Err(stops) => return .Err(not_playable(stops))
+    }
+    let simulation = probe_run.simulation.clone()
+
+    let findings = Vec.new<PtFinding>()
+    let seed_reports = Vec.new<std.json.Value>()
+    let exercised_controls = pe_codec.SortedMap.new<bool>()
+    let triggered_cues = pe_codec.SortedMap.new<bool>()
+    let persisted_runs = Vec.new<str>()
+    let ui_tested = 0u64
+    let ui_responsive = 0u64
+
+    // Evaluate portable UI interactive controls once if requested
+    if plan.explore_ui && !p.ui_json.trim().is_empty() && p.ui_json != "null" {
+        let ui_faults = GameFaults.new()
+        ui_tested = check_interface(p, mut ui_faults)
+        let dead_count = 0u64
+        for fi in 0u64..ui_faults.rows.len() {
+            let .Some(json_str) = ui_faults.rows.val_at_view(fi) else { continue }
+            let fv = object_value(json_str.to_owned())
+            if j_opt_str(fv, "kind") == .Some("dead_ui_control") {
+                dead_count += 1u64
+                let target = j_opt_str(fv, "target") ?? "ui"
+                findings.push(PtFinding {
+                    severity: "error"
+                    kind: "dead_ui_control"
+                    seed: plan.seeds[0u64]
+                    tick: 0u32
+                    last_valid_tick: 0u32
+                    target: target.clone()
+                    message: j_opt_str(fv, "message") ?? "Dead UI control"
+                    hint: j_opt_str(fv, "hint") ?? "Attach a handler to this UI control."
+                    predicate: .DeadUiControl { target }
+                    inputs: Vec.new<world.Command>()
+                    original_inputs: 0u64
+                    verified: true
+                    digest: probe_run.digest()
+                })
+            }
+        }
+        ui_responsive = if ui_tested >= dead_count { ui_tested - dead_count } else { 0u64 }
+    }
+
+    let has_inputs_to_try = !controls.axes.is_empty() || !controls.actions.is_empty() || !waypoints.is_empty()
+
+    for si in 0u64..plan.seeds.len() {
+        let seed = plan.seeds[si]
+        let rng = PtRng.new(seed, 0x706c_6179_7465_7374u64)
+        let run = match played.start(.Some(seed)) {
+            .Ok(r) => move r
+            .Err(stops) => return .Err(not_playable(stops))
+        }
+        let sent_inputs = Vec.new<world.Command>()
+        let prev_prog = pt_progress_digest(run)
+        let stagnant_ticks = 0u32
+        let soft_lock_reported = false
+        let failed_seed = false
+        let input_seq = 0u64
+
+        for step_idx in 0u32..plan.ticks {
+            if !(run.state.result is .None) { break }
+            let next_tick = run.state.tick + 1u32
+            if has_inputs_to_try && (step_idx % plan.action_every == 0u32) {
+                let payload = empty_object()
+                let chose_any = false
+                if !controls.axes.is_empty() {
+                    let ax = controls.axes[rng.range(controls.axes.len())].clone()
+                    let val = if (rng.next_u64() & 1u64) == 0u64 { 1.0 } else { -1.0 }
+                    set_member(mut payload, ax, std.json.Value.from_f64(val))
+                    let _ = exercised_controls.insert(ax, true)
+                    chose_any = true
+                }
+                if !controls.actions.is_empty() {
+                    let act = controls.actions[rng.range(controls.actions.len())].clone()
+                    set_member(mut payload, act, std.json.Value.Bool { value: true })
+                    let _ = exercised_controls.insert(act, true)
+                    chose_any = true
+                }
+                if chose_any {
+                    input_seq += 1u64
+                    let cmd = world.Command.input(
+                        "pt_${seed}_${input_seq}",
+                        next_tick,
+                        plan.seat,
+                        std.json.encode<std.json.Value>(payload),
+                    )
+                    let _ = run.input(cmd.clone_cmd())
+                    sent_inputs.push(move cmd)
+                }
+            }
+            match run.step() {
+                .Ok(()) => {
+                    // Track audio cue events if any
+                    if plan.check_audio {
+                        let ev_len = run.events.len()
+                        let ei = ev_len
+                        while ei > 0u64 {
+                            ei -= 1u64
+                            if run.events[ei].tick != run.state.tick { break }
+                            if run.events[ei].kind == "sound" || run.events[ei].kind == "audio.cue" {
+                                let cname = run.events[ei].detail.clone()
+                                if !cname.is_empty() { let _ = triggered_cues.insert(cname, true) }
+                            }
+                        }
+                    }
+                    // Check stagnation / soft-lock when inputs exist
+                    if plan.stagnation_window > 0u32 && !soft_lock_reported && has_inputs_to_try {
+                        let cur_prog = pt_progress_digest(run)
+                        if cur_prog == prev_prog {
+                            stagnant_ticks += 1u32
+                            if stagnant_ticks >= plan.stagnation_window && run.state.result is .None {
+                                soft_lock_reported = true
+                                let orig_len = sent_inputs.len()
+                                let pred = PtFailureKind.SoftLock { stagnation_window: plan.stagnation_window }
+                                let (min_in, ver, lvt, dig) = if plan.minimize {
+                                    pt_minimize_inputs(played, seed, sent_inputs, run.state.tick, pred)
+                                } else {
+                                    let copy = Vec.with_capacity<world.Command>(sent_inputs.len())
+                                    for ci in 0u64..sent_inputs.len() { copy.push(sent_inputs[ci].clone_cmd()) }
+                                    (move copy, true, run.state.tick, run.digest())
+                                }
+                                findings.push(PtFinding {
+                                    severity: "warning"
+                                    kind: "soft_lock"
+                                    seed
+                                    tick: run.state.tick
+                                    last_valid_tick: lvt
+                                    target: "run/seed_${seed}"
+                                    message: "Game state and poses did not change for ${plan.stagnation_window} ticks under autonomous input"
+                                    hint: "Inspect controls, win/loss conditions, or blocking collisions at tick ${run.state.tick}."
+                                    predicate: pred
+                                    inputs: move min_in
+                                    original_inputs: orig_len
+                                    verified: ver
+                                    digest: if dig.is_empty() { run.digest() } else { dig }
+                                })
+                                if plan.persist {
+                                    if run.twin() is .Ok(kept) {
+                                        let (rid, _) = svc.runner.add_run(sid, revision, move kept)
+                                        persisted_runs.push(rid)
+                                    }
+                                }
+                            }
+                        } else {
+                            prev_prog = cur_prog
+                            stagnant_ticks = 0u32
+                        }
+                    }
+                }
+                .Err(err) => {
+                    failed_seed = true
+                    let fail_tick = run.state.tick + 1u32
+                    let (fkind, pred) = match pt_classify_audio_abort(err) {
+                        .Some("audio_voice_overflow") => ("audio_voice_overflow", PtFailureKind.AudioVoiceOverflow { voice_limit: audio.voice_limit })
+                        .Some(_) => ("audio_invalid_trigger", PtFailureKind.AudioInvalidTrigger { message: err.clone() })
+                        .None => ("script_fault", PtFailureKind.ScriptFault { message: err.clone() })
+                    }
+                    let orig_len = sent_inputs.len()
+                    let (min_in, ver, lvt, dig) = if plan.minimize {
+                        pt_minimize_inputs(played, seed, sent_inputs, fail_tick, pred)
+                    } else {
+                        let copy = Vec.with_capacity<world.Command>(sent_inputs.len())
+                        for ci in 0u64..sent_inputs.len() { copy.push(sent_inputs[ci].clone_cmd()) }
+                        (move copy, true, run.state.tick, run.digest())
+                    }
+                    findings.push(PtFinding {
+                        severity: "error"
+                        kind: fkind
+                        seed
+                        tick: fail_tick
+                        last_valid_tick: lvt
+                        target: "tick/${fail_tick}"
+                        message: "Simulation aborted on seed ${seed} at tick ${fail_tick}: ${err}"
+                        hint: "Replay the minimized inputs to inspect and fix the failing tick."
+                        predicate: pred
+                        inputs: move min_in
+                        original_inputs: orig_len
+                        verified: ver
+                        digest: if dig.is_empty() { run.digest() } else { dig }
+                    })
+                    if plan.persist {
+                        if run.twin() is .Ok(kept) {
+                            let (rid, _) = svc.runner.add_run(sid, revision, move kept)
+                            persisted_runs.push(rid)
+                        }
+                    }
+                    break
+                }
+            }
+        }
+
+        let srow = empty_object()
+        set_member(mut srow, "seed", std.json.Value.from_u64(seed.to_u64()))
+        set_member(mut srow, "ticks", std.json.Value.from_u64(run.state.tick.to_u64()))
+        set_member(mut srow, "ended", std.json.Value.Bool { value: !(run.state.result is .None) })
+        set_member(mut srow, "aborted", std.json.Value.Bool { value: failed_seed })
+        set_member(mut srow, "inputsSent", std.json.Value.from_u64(sent_inputs.len()))
+        set_member(mut srow, "events", std.json.Value.from_u64(run.events.len()))
+        set_member(mut srow, "digest", text_value(run.digest()))
+        seed_reports.push(move srow)
+    }
+
+    // Assemble deterministic report matching origin/main qa_playtest.rs
+    let errors = 0u64
+    let warnings = 0u64
+    let by_kind = pe_codec.SortedMap.new<u64>()
+    let findings_json = Vec.with_capacity<std.json.Value>(findings.len())
+    for i in 0u64..findings.len() {
+        let f = findings[i]
+        if f.severity == "error" { errors += 1u64 } else if f.severity == "warning" { warnings += 1u64 }
+        let cur = by_kind.get_cloned(f.kind) ?? 0u64
+        let _ = by_kind.insert(f.kind.clone(), cur + 1u64)
+
+        let in_list = Vec.with_capacity<std.json.Value>(f.inputs.len())
+        for ci in 0u64..f.inputs.len() { in_list.push(pt_command_json(f.inputs[ci])) }
+        let repro = empty_object()
+        set_member(mut repro, "seed", std.json.Value.from_u64(f.seed.to_u64()))
+        set_member(mut repro, "seat", std.json.Value.from_u64(plan.seat.to_u64()))
+        set_member(mut repro, "revision", text_value(revision))
+        set_member(mut repro, "failureTick", std.json.Value.from_u64(f.tick.to_u64()))
+        set_member(mut repro, "lastValidTick", std.json.Value.from_u64(f.last_valid_tick.to_u64()))
+        set_member(mut repro, "originalInputs", std.json.Value.from_u64(f.original_inputs))
+        set_member(mut repro, "trimmedInputs", std.json.Value.from_u64(f.inputs.len()))
+        set_member(mut repro, "inputs", list_value(move in_list))
+        set_member(mut repro, "verified", std.json.Value.Bool { value: f.verified })
+        set_member(mut repro, "digest", text_value(f.digest))
+
+        let row = empty_object()
+        set_member(mut row, "index", std.json.Value.from_u64(i))
+        set_member(mut row, "severity", text_value(f.severity))
+        set_member(mut row, "kind", text_value(f.kind))
+        set_member(mut row, "seed", std.json.Value.from_u64(f.seed.to_u64()))
+        set_member(mut row, "tick", std.json.Value.from_u64(f.tick.to_u64()))
+        set_member(mut row, "target", text_value(f.target))
+        set_member(mut row, "message", text_value(f.message))
+        set_member(mut row, "hint", text_value(f.hint))
+        set_member(mut row, "reproducer", move repro)
+        findings_json.push(move row)
+    }
+
+    let by_kind_obj = empty_object()
+    for i in 0u64..by_kind.len() {
+        if by_kind.key_at(i) is .Some(k) && by_kind.val_at_view(i) is .Some(c) {
+            set_member(mut by_kind_obj, k.to_owned(), std.json.Value.from_u64(c.to_owned()))
+        }
+    }
+
+    let verdict = if errors > 0u64 { "fail" } else if warnings > 0u64 { "warn" } else { "pass" }
+    let summary = empty_object()
+    set_member(mut summary, "seeds", std.json.Value.from_u64(plan.seeds.len()))
+    set_member(mut summary, "ticksPerSeed", std.json.Value.from_u64(plan.ticks.to_u64()))
+    set_member(mut summary, "work", std.json.Value.from_u64(plan.work))
+    set_member(mut summary, "errors", std.json.Value.from_u64(errors))
+    set_member(mut summary, "warnings", std.json.Value.from_u64(warnings))
+    set_member(mut summary, "totalFindings", std.json.Value.from_u64(findings_json.len()))
+    set_member(mut summary, "byKind", move by_kind_obj)
+
+    let coverage = empty_object()
+    set_member(mut coverage, "controlsDeclared", std.json.Value.from_u64(controls.axes.len() + controls.actions.len()))
+    set_member(mut coverage, "controlsExercised", texts_value(exercised_controls.keys_cloned().view_of()))
+    set_member(mut coverage, "audioCuesDeclared", std.json.Value.from_u64(audio.declared.len()))
+    set_member(mut coverage, "audioCuesTriggered", texts_value(triggered_cues.keys_cloned().view_of()))
+    set_member(mut coverage, "uiNodesTested", std.json.Value.from_u64(ui_tested))
+    set_member(mut coverage, "uiNodesResponsive", std.json.Value.from_u64(ui_responsive))
+    set_member(mut coverage, "navigationWaypoints", std.json.Value.from_u64(waypoints.len()))
+
+    let exec_obj = empty_object()
+    set_member(mut exec_obj, "workers", std.json.Value.from_u64(plan.workers))
+    set_member(mut exec_obj, "wallMs", std.json.Value.from_u64(0u64))
+
+    let report = empty_object()
+    set_member(mut report, "operation", text_value(QA_PLAYTEST_OP))
+    set_member(mut report, "mode", text_value(if j_opt_bool(args, "background", false) { "job" } else { "inline" }))
+    set_member(mut report, "revision", text_value(revision))
+    set_member(mut report, "build", std.json.Value.Null)
+    set_member(mut report, "simulation", text_value(simulation))
+    set_member(mut report, "verdict", text_value(verdict))
+    set_member(mut report, "summary", move summary)
+    set_member(mut report, "coverage", move coverage)
+    set_member(mut report, "seeds", list_value(move seed_reports))
+    set_member(mut report, "findings", list_value(move findings_json))
+    if plan.persist {
+        set_member(mut report, "persisted", texts_value(persisted_runs.view_of()))
+    }
+    set_member(mut report, "execution", move exec_obj)
+
+    let out = std.json.encode<std.json.Value>(report)
+    out = svc.store.commit_receipt(svc.actor, QA_PLAYTEST_OP, key, rhash, out)?
+    .Ok(out)
+}

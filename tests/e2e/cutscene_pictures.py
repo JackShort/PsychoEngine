@@ -22,13 +22,15 @@ from debug_draw import decode
 # Told in tick 10, so frame 0 shows in tick 11 and the cut in tick 71. The next cut only turns, which
 # would smear over the whole picture if it counted as motion.
 CUT, TURN, ALONG, LIT, OVER, BOTH, END = 71, 131, 161, 221, 251, 281, 311
-SCRIPT = """
-function step(f){
-  const out={state:f.state,camera:{eye:[0,5,14],target:[0,1,0],fov:45}}
-  if(f.tick===10)out.sequence={play:"intro",blendIn:20,blendOut:30,skip:"skip"}
-  return out
+SCRIPT = """@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    if tick == 10u64 {
+        return .Ok("{\\"state\\":${state},\\"camera\\":{\\"eye\\":[0,5,14],\\"target\\":[0,1,0],\\"fov\\":45},\\"sequence\\":{\\"play\\":\\"intro\\",\\"blendIn\\":20,\\"blendOut\\":30,\\"skip\\":\\"skip\\"}}")
+    }
+    .Ok("{\\"state\\":${state},\\"camera\\":{\\"eye\\":[0,5,14],\\"target\\":[0,1,0],\\"fov\\":45}}")
 }
-return {step}
 """
 # The far shot looks at the red side, the near one past a green box at a blue wall.
 INTRO = dict(version=1, fps=[60, 1], shots=[

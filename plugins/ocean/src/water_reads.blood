@@ -1,0 +1,147 @@
+/// Water authoring and run queries use the same surface selection and sample format.
+namespace pe_ocean
+
+fn authored_water_project(mut ctx: pe_plugin.AuthorCtx) -> world.Project fails { pe_plugin.PluginError } {
+    let .Some(game) = ctx.record("game.json")? else {
+        fail pe_plugin.PluginError.InvalidCommand { reason: "missing game.json" }
+    }
+    let doc = std.json.Value.parse(game) catch {
+        _ => fail pe_plugin.PluginError.InvalidCommand { reason: "malformed game.json" }
+    }
+    let scene = match doc.get_view("scene") { .Some(.Str { value }) => value.clone(), _ => "main" }
+    let .Some(data) = ctx.record("scenes/${scene}.scene.json")? else {
+        fail pe_plugin.PluginError.InvalidCommand { reason: "missing scene '${scene}'" }
+    }
+    let texts = world.ProjectTexts.new(game)
+    let _ = texts.scenes.insert(scene, data)
+    let read = world.read_project_playable(texts)
+    read.project
+}
+
+fn water_inspection(rev: str, project: Option<world.Project>, cfg: OceanConfig, configured: bool) -> str {
+    let limits = "{\"dry\":${MAX_SAFE_COUNT},\"hulls\":${MAX_SAFE_COUNT},\"patches\":${MAX_SAFE_COUNT},\"perBody\":${MAX_SAFE_COUNT},\"pieces\":${MAX_SAFE_COUNT},\"ripplesPer20Ticks\":${MAX_SAFE_COUNT},\"rocks\":${MAX_SAFE_COUNT},\"storageBytes\":${HYDRO_GPU_BYTES},\"wakes\":${MAX_SAFE_COUNT},\"waves\":${MAX_SAFE_COUNT}}"
+    let fallback = match project {
+        .Some(p) => match p.game.terrain_or_default().water {
+            .Dry => "dry"
+            .Sea => "sea"
+            .River => "river"
+        }
+        .None => "dry"
+    }
+    let level = match project { .Some(p) => p.game.environment.water_y, .None => 0.0f32 }
+    let value = if configured { cfg.to_canonical_json() } else { "null" }
+    let spectral = cfg.spectral is .Some(_)
+    "{\"clockHz\":60,\"config\":${value},\"configured\":${configured},\"cosmetic\":[\"foam\",\"wake\",\"microRipples\"],\"fallback\":\"${fallback}\",\"hydrology\":${value},\"limits\":${limits},\"revision\":${json_str_literal(rev)},\"spectral\":${spectral},\"waterY\":${pe_codec.fmt_f32_shortest(level)}}"
+}
+
+fn authored_water_state(project: Option<world.Project>, cfg: OceanConfig, tick: u32) -> OceanState fails { pe_plugin.PluginError } {
+    if project is .Some(p) {
+        let state = OceanState.from_project(p, cfg, 0u32, p.game.terrain_or_default()) catch {
+            e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message }
+        }
+        let arcade = match move world.Arcade.from_project(p) {
+            .Ok(a) => move a
+            .Err(reason) => fail pe_plugin.PluginError.InvalidCommand { reason }
+        }
+        state.tick = tick
+        let bodies = Option<HydroWorld>.Some(state.bodies_of(arcade.physics))
+        state.rebuild_derived(bodies)
+        state.compiled_hydrology.update_wakes(state.terrain_snapshot, bodies, tick.to_f32() / SIM_HZ)
+        return state
+    }
+    let state = OceanState.new(TerrainSurface.void_dry(), cfg, 0u32, 0.0f32, .None) catch {
+        e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message }
+    }
+    state.tick = tick
+    state.rebuild_derived(.None)
+    state
+}
+
+priv fn water_vec(v: [f32; 3]) -> str {
+    "[${pe_codec.fmt_f32_shortest(v[0u64])},${pe_codec.fmt_f32_shortest(v[1u64])},${pe_codec.fmt_f32_shortest(v[2u64])}]"
+}
+
+priv fn HydroSample.water_json(h: HydroSample) -> str {
+    let depth = match h.water_depth { .Some(d) => pe_codec.fmt_f32_shortest(d), .None => "null" }
+    "{\"id\":${json_str_literal(h.id)},\"kind\":\"${h.kind.name()}\",\"height\":${pe_codec.fmt_f32_shortest(h.height)},\"normal\":${water_vec(h.normal)},\"velocity\":${water_vec(h.velocity)},\"edge\":${pe_codec.fmt_f32_shortest(h.edge)},\"depth\":${pe_codec.fmt_f32_shortest(h.depth)},\"waterDepth\":${depth},\"submerged\":${h.submerged},\"foam\":${pe_codec.fmt_f32_shortest(h.foam)},\"wake\":${pe_codec.fmt_f32_shortest(h.wake)}}"
+}
+
+priv fn OceanState.water_point(s: OceanState, point: [f32; 3], seconds: f32) -> Option<HydroSample> {
+    let p = pe_math.Vec3.from_array(point)
+    if s.compiled_hydrology.clipped(p) { return .None }
+    let bounded: Option<HydroSample> = if s.compiled_hydrology.configured || !s.spectral_active {
+        s.compiled_hydrology.sample(s.terrain_snapshot, point, seconds)
+    } else { .None }
+    if !s.spectral_active { return bounded }
+    let .Some(surf) = pe_plugin.WaterField.sample(s, p, seconds) else { return bounded }
+    if bounded is .Some(b) && (b.kind == .Waterfall || b.height >= surf.height) { return bounded }
+    let depth = if surf.is_waterfall { 0.0f32 } else { std.f32.max(surf.height - p.y, 0.0f32) }
+    let column: Option<f32> = if !surf.is_waterfall && s.terrain_snapshot.ground(p.x, p.z) is .Some(y) {
+        .Some(std.f32.max(surf.height - y, 0.0f32))
+    } else { Option<f32>.None }
+    .Some(HydroSample {
+        id: "ocean"
+        kind: match surf.kind { 2u8 => .Lake, 3u8 => .River, 4u8 => .Waterfall, _ => .Ocean }
+        height: surf.height, normal: surf.normal.to_array(), velocity: surf.velocity.to_array()
+        edge: surf.edge, depth, water_depth: column, submerged: depth > 0.0f32, foam: surf.foam, wake: surf.wake
+    })
+}
+
+fn water_points(
+    state: OceanState, args: std.json.Value, tick: u32, revision: Option<str>, configured: bool, active: bool,
+) -> str fails { pe_plugin.PluginError } {
+    let .Some(.List { items }) = args.get_view("points") else {
+        fail pe_plugin.PluginError.InvalidCommand { reason: "points must be a list of [x,y,z]" }
+    }
+    if items.len() == 0u64 || items.len() > MAX_SAFE_COUNT {
+        fail pe_plugin.PluginError.InvalidCommand { reason: "expected at least 1 XYZ point" }
+    }
+    let seconds = tick.to_f32() / SIM_HZ
+    let out = "{\"tick\":${tick},\"seconds\":${pe_codec.fmt_f32_shortest(seconds)},\"units\":\"m\",\"configured\":${configured},"
+    if revision is .Some(r) {
+        out.push("\"poses\":\"authored\",\"revision\":${json_str_literal(r)},")
+    } else {
+        let providers = if active { "{\"water\":\"ocean\"}" } else { "{}" }
+        out.push("\"poses\":\"committed\",\"providers\":${providers},\"providerCost\":{},")
+    }
+    out.push("\"samples\":[")
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push(",") }
+        let .Some(point) = json_as_f32_3(items[i]) else {
+            fail pe_plugin.PluginError.InvalidCommand { reason: "points[${i}] must be [x,y,z]" }
+        }
+        validate_point(point) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } }
+        match state.water_point(point, seconds) {
+            .Some(h) => out.push(h.water_json())
+            .None => out.push("null")
+        }
+    }
+    out.push("]}")
+    out
+}
+
+/// Query the actual committed ocean state. Dry, unconfigured runs do not
+/// allocate a plugin slot. They still accept the same point query.
+pub fn query_water(
+    sim: Option<SimState>, args_json: str, at: world.PluginTick, terrain: world.Terrain, physics: world.Physics,
+) -> Result<str, str> {
+    let args = std.json.Value.parse(args_json) catch { _ => return .Err("malformed water query JSON") }
+    if sim is .Some(s) {
+        let configured = s.ocean.spectral_active || s.ocean.compiled_hydrology.configured
+        return .Ok(water_points(s.ocean, args, at.tick, .None, configured, true) catch {
+            pe_plugin.PluginError.InvalidCommand { reason } => return .Err(reason)
+            _ => return .Err("invalid water query")
+        })
+    }
+    let state = OceanState.new(TerrainSurface.of_land(terrain), OceanConfig.default(), at.seed, at.water_y, .None) catch {
+        e => return .Err(e.message)
+    }
+    state.tick = at.tick
+    let bodies = Option<HydroWorld>.Some(state.bodies_of(physics))
+    state.rebuild_derived(bodies)
+    state.compiled_hydrology.update_wakes(state.terrain_snapshot, bodies, at.tick.to_f32() / SIM_HZ)
+    .Ok(water_points(state, args, at.tick, .None, false, false) catch {
+        pe_plugin.PluginError.InvalidCommand { reason } => return .Err(reason)
+        _ => return .Err("invalid water query")
+    })
+}

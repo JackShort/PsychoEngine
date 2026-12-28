@@ -1,0 +1,653 @@
+/// Coarse cell-seam navigation routing and static-obstacle avoidance for streamed worlds.
+///
+/// Pure-Venom 1:1 parity port of `origin/main:plugins/navigation/src/walk/drive/coarse.rs`
+/// (`f51dca77f`). Zero capabilities (`caps: []`), zero `std.Unsafe`, zero FFI, `@deterministic`.
+/// Shared bit-for-bit across `world.Run`, `EngineService`, `pe __trace`, `player-desktop`,
+/// and `player_bg.wasm`.
+namespace world
+
+pub const STREAM_COARSE_MAX_STEPS: u64 = 262144u64
+
+/// Canonical unordered seam between two adjacent cells (`coarse.rs::pair`).
+@derive(Copy, Eq, Show)
+pub struct CellSeam {
+    pub a: CellCoord
+    pub b: CellCoord
+}
+
+@deterministic
+pub fn CellSeam.canonical(a: CellCoord, b: CellCoord) -> CellSeam {
+    if cell_cmp(a, b) is .Greater {
+        CellSeam { a: b, b: a }
+    } else {
+        CellSeam { a, b }
+    }
+}
+
+@derive(Copy, Eq)
+priv struct CoarseHeapNode {
+    f: u64
+    g: u64
+    cell: CellCoord
+}
+
+@inline
+@deterministic
+priv fn coarse_manhattan(a: CellCoord, b: CellCoord) -> u64 {
+    i32_abs_diff(a.x, b.x).to_u64()
+        + i32_abs_diff(a.y, b.y).to_u64()
+        + i32_abs_diff(a.z, b.z).to_u64()
+}
+
+@inline
+@deterministic
+priv fn coarse_node_less(a: CoarseHeapNode, b: CoarseHeapNode) -> bool {
+    if a.f != b.f { return a.f < b.f }
+    if a.g != b.g { return a.g < b.g }
+    cell_cmp(a.cell, b.cell) is .Less
+}
+
+@deterministic
+priv fn heap_push_coarse(mut heap: Vec<CoarseHeapNode>, node: CoarseHeapNode) {
+    let i = heap.len()
+    heap.push(node)
+    while i > 0u64 {
+        let p = (i - 1u64) / 2u64
+        if coarse_node_less(heap[i], heap[p]) {
+            heap.swap(i, p)
+            i = p
+        } else {
+            break
+        }
+    }
+}
+
+@deterministic
+priv fn heap_pop_coarse(mut heap: Vec<CoarseHeapNode>) -> Option<CoarseHeapNode> {
+    if heap.is_empty() { return .None }
+    let top = heap[0u64]
+    let last = heap.len() - 1u64
+    if last == 0u64 {
+        heap.truncate(0u64)
+        return .Some(top)
+    }
+    heap[0u64] = heap[last]
+    heap.truncate(last)
+    let i: u64 = 0u64
+    let n = heap.len()
+    loop {
+        let l = i * 2u64 + 1u64
+        if l >= n { break }
+        let r = l + 1u64
+        let best = if r < n && coarse_node_less(heap[r], heap[l]) { r } else { l }
+        if coarse_node_less(heap[best], heap[i]) {
+            heap.swap(i, best)
+            i = best
+        } else {
+            break
+        }
+    }
+    .Some(top)
+}
+
+@deterministic
+priv fn cell_key_str(c: CellCoord) -> str {
+    "${c.x},${c.y},${c.z}"
+}
+
+@deterministic
+priv fn seam_is_blocked(blocked: [CellSeam], seam: CellSeam) -> bool {
+    for i in 0u64..blocked.len() {
+        if blocked[i] == seam { return true }
+    }
+    false
+}
+
+/// Checks if `grid` has a convex `StreamExtent` containing both `from` and `to` with no blocked
+/// seams, in which case every cell in the bounding box exists and the exact `origin/main` `(f, g, c)`
+/// A* path is uniquely determined in O(1) per step.
+@deterministic
+priv fn convex_box_fast_eligible(grid: CellGrid, from: CellCoord, to: CellCoord, blocked: [CellSeam]) -> bool {
+    if !blocked.is_empty() { return false }
+    let .Some(sc) = grid.stream else { return false }
+    let .Some(ext) = sc.extent else { return false }
+    ext.contains(from) && ext.contains(to)
+}
+
+/// Exact next cardinal cell matching `origin/main:plugins/navigation/src/walk/drive/coarse.rs::route`
+/// tie-breaking `(f, g, c)` inside a convex obstacle-free extent.
+@inline
+@deterministic
+priv fn convex_fast_next_cell(from: CellCoord, to: CellCoord) -> CellCoord {
+    if to.x < from.x { return CellCoord.new(from.x - 1i32, from.y, from.z) }
+    if to.y < from.y { return CellCoord.new(from.x, from.y - 1i32, from.z) }
+    if to.z < from.z { return CellCoord.new(from.x, from.y, from.z - 1i32) }
+    if to.z > from.z { return CellCoord.new(from.x, from.y, from.z + 1i32) }
+    if to.y > from.y { return CellCoord.new(from.x, from.y + 1i32, from.z) }
+    if to.x > from.x { return CellCoord.new(from.x + 1i32, from.y, from.z) }
+    from
+}
+
+/// 6-connected A* macro cell route matching `origin/main:plugins/navigation/src/walk/drive/coarse.rs::route`.
+@deterministic
+pub fn stream_coarse_route(
+    grid: CellGrid,
+    from: CellCoord,
+    to: CellCoord,
+    blocked: [CellSeam],
+) -> Option<Vec<CellCoord>> {
+    if !grid.exists(to) { return .None }
+    if from == to {
+        let one = Vec.with_capacity<CellCoord>(1u64)
+        one.push(from)
+        return .Some(move one)
+    }
+    if convex_box_fast_eligible(grid, from, to, blocked) {
+        let dist = coarse_manhattan(from, to)
+        if dist <= STREAM_COARSE_MAX_STEPS {
+            let path = Vec.with_capacity<CellCoord>(dist + 1u64)
+            let cur = from
+            path.push(cur)
+            while cur != to {
+                cur = convex_fast_next_cell(cur, to)
+                path.push(cur)
+            }
+            return .Some(move path)
+        }
+    }
+
+    let open = Vec.new<CoarseHeapNode>()
+    heap_push_coarse(mut open, CoarseHeapNode { f: coarse_manhattan(from, to), g: 0u64, cell: from })
+    let seen_idx = std.Map.new<str, u64>()
+    let seen_cells = Vec.new<CellCoord>()
+    let seen_g = Vec.new<u64>()
+    let seen_parent = Vec.new<u64>()
+    let no_parent: u64 = 18446744073709551615u64
+    let _ = seen_idx.insert(cell_key_str(from), 0u64)
+    seen_cells.push(from)
+    seen_g.push(0u64)
+    seen_parent.push(no_parent)
+
+    let dirs: [[i32; 3]; 6] = [
+        [1i32, 0i32, 0i32],
+        [-1i32, 0i32, 0i32],
+        [0i32, 0i32, 1i32],
+        [0i32, 0i32, -1i32],
+        [0i32, 1i32, 0i32],
+        [0i32, -1i32, 0i32],
+    ]
+    let spent: u64 = 0u64
+    while heap_pop_coarse(mut open) is .Some(cur) {
+        let cur_key = cell_key_str(cur.cell)
+        let .Some(cur_i) = seen_idx.lookup(cur_key) else { continue }
+        if cur.cell == to {
+            let path = Vec.new<CellCoord>()
+            let idx = cur_i
+            while idx != no_parent {
+                path.push(seen_cells[idx])
+                idx = seen_parent[idx]
+            }
+            let lo: u64 = 0u64
+            let hi: u64 = path.len() - 1u64
+            while lo < hi {
+                path.swap(lo, hi)
+                lo += 1u64
+                hi -= 1u64
+            }
+            return .Some(move path)
+        }
+        if seen_g[cur_i] < cur.g { continue }
+        spent += 1u64
+        if spent > STREAM_COARSE_MAX_STEPS { return .None }
+        for di in 0u64..6u64 {
+            let nx64: i64 = cur.cell.x.to_i64() + dirs[di][0u64].to_i64()
+            let ny64: i64 = cur.cell.y.to_i64() + dirs[di][1u64].to_i64()
+            let nz64: i64 = cur.cell.z.to_i64() + dirs[di][2u64].to_i64()
+            if nx64 < -2147483648i64 || nx64 > 2147483647i64
+                || ny64 < -2147483648i64 || ny64 > 2147483647i64
+                || nz64 < -2147483648i64 || nz64 > 2147483647i64
+            {
+                continue
+            }
+            let next_c = CellCoord.new(nx64.to_i32(), ny64.to_i32(), nz64.to_i32())
+            if !grid.exists(next_c) { continue }
+            if seam_is_blocked(blocked, CellSeam.canonical(cur.cell, next_c)) { continue }
+            let ng = cur.g + 1u64
+            let nkey = cell_key_str(next_c)
+            match seen_idx.lookup(nkey) {
+                .None => {
+                    let ni = seen_cells.len()
+                    let _ = seen_idx.insert(move nkey, ni)
+                    seen_cells.push(next_c)
+                    seen_g.push(ng)
+                    seen_parent.push(cur_i)
+                    heap_push_coarse(mut open, CoarseHeapNode {
+                        f: ng + coarse_manhattan(next_c, to)
+                        g: ng
+                        cell: next_c
+                    })
+                }
+                .Some(ni) => {
+                    if ng < seen_g[ni] {
+                        seen_g[ni] = ng
+                        seen_parent[ni] = cur_i
+                        heap_push_coarse(mut open, CoarseHeapNode {
+                            f: ng + coarse_manhattan(next_c, to)
+                            g: ng
+                            cell: next_c
+                        })
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Returns the immediate next cell along the coarse cell route from `from` to `to`
+/// (O(1) inside a convex extent with no blocked seams, falling back to full A* otherwise).
+@deterministic
+pub fn stream_coarse_next_cell(
+    grid: CellGrid,
+    from: CellCoord,
+    to: CellCoord,
+    blocked: [CellSeam],
+) -> Option<CellCoord> {
+    if from == to || !grid.exists(to) { return .None }
+    if convex_box_fast_eligible(grid, from, to, blocked) {
+        return .Some(convex_fast_next_cell(from, to))
+    }
+    match stream_coarse_route(grid, from, to, blocked) {
+        .Some(path) if path.len() >= 2u64 => .Some(path[1u64])
+        _ => .None
+    }
+}
+
+/// Computes the horizontal steering target `(x, z)` in `st.origin`'s frame for a streamed-world
+/// navigation goal, routing cell-by-cell along the 6-connected coarse cell path (`coarse.rs`).
+/// - Inside `goal_cell`: aims directly at `goal_local` in `goal_cell`.
+/// - Outside `goal_cell`: advances to the next cell along `stream_coarse_next_cell`; when that
+///   neighbor cell is already resident, aims through the shared seam toward its center, and when
+///   still loading, holds aim on the shared cell boundary seam midpoint (`centre + (n - l) * half`).
+@deterministic
+pub fn stream_coarse_steer_target(
+    grid: CellGrid,
+    st: StreamLive,
+    cur_pos: [f32; 3],
+    goal_cell: CellCoord,
+    goal_local: [f64; 3],
+) -> (f64, f64) {
+    let goal_off = stream_offset(goal_cell, st.origin, grid.size)
+    let direct_x = goal_off[0u64] + goal_local[0u64]
+    let direct_z = goal_off[2u64] + goal_local[2u64]
+
+    let start_cell = match CellAddress.new(st.origin, cur_pos, grid.size) {
+        .Ok(addr) => addr.cell
+        .Err(_) => st.origin
+    }
+    if start_cell == goal_cell {
+        return (direct_x, direct_z)
+    }
+
+    let empty_blocked: [CellSeam; 0] = []
+    match stream_coarse_next_cell(grid, start_cell, goal_cell, empty_blocked) {
+        .Some(next_cell) => {
+            if st.is_resident(next_cell) {
+                let next_off = stream_offset(next_cell, st.origin, grid.size)
+                (next_off[0u64], next_off[2u64])
+            } else {
+                let cur_off = stream_offset(start_cell, st.origin, grid.size)
+                let half = grid.size.to_f64() * 0.5f64
+                let mx = cur_off[0u64] + (next_cell.x - start_cell.x).to_f64() * half
+                let mz = cur_off[2u64] + (next_cell.z - start_cell.z).to_f64() * half
+                (mx, mz)
+            }
+        }
+        .None => (direct_x, direct_z)
+    }
+}
+
+/// 2D segment-vs-AABB intersection check on the XZ plane for obstacle avoidance.
+@deterministic
+priv fn seg_hits_xz_aabb(
+    ax: f64, az: f64,
+    bx: f64, bz: f64,
+    min_x: f64, max_x: f64,
+    min_z: f64, max_z: f64,
+) -> bool {
+    let tmin = 0.0f64
+    let tmax = 1.0f64
+    let dx = bx - ax
+    if std.f64.abs(dx) < 1.0e-9f64 {
+        if ax < min_x || ax > max_x { return false }
+    } else {
+        let inv = 1.0f64 / dx
+        let t0 = (min_x - ax) * inv
+        let t1 = (max_x - ax) * inv
+        let ta = if t0 < t1 { t0 } else { t1 }
+        let tb = if t0 < t1 { t1 } else { t0 }
+        if ta > tmin { tmin = ta }
+        if tb < tmax { tmax = tb }
+        if tmin > tmax { return false }
+    }
+    let dz = bz - az
+    if std.f64.abs(dz) < 1.0e-9f64 {
+        if az < min_z || az > max_z { return false }
+    } else {
+        let inv = 1.0f64 / dz
+        let t0 = (min_z - az) * inv
+        let t1 = (max_z - az) * inv
+        let ta = if t0 < t1 { t0 } else { t1 }
+        let tb = if t0 < t1 { t1 } else { t0 }
+        if ta > tmin { tmin = ta }
+        if tb < tmax { tmax = tb }
+        if tmin > tmax { return false }
+    }
+    true
+}
+
+@deterministic
+priv fn stream_step_hits_static(
+    physics: Physics,
+    actor_id: str,
+    actor_y_lo: f64,
+    actor_y_hi: f64,
+    radius: f64,
+    ax: f64, az: f64,
+    bx: f64, bz: f64,
+) -> bool {
+    for i in 0u64..physics.entries.len() {
+        let e = physics.entries[i]
+        if e.id == actor_id || !e.pose.enabled || e.body.sensor || !(e.body.kind is .Static) {
+            continue
+        }
+        let b = e.bounds()
+        if b.max.y < actor_y_lo || b.min.y > actor_y_hi {
+            continue
+        }
+        // A capsule resting against a wall already lies inside the clearance margin.
+        // The segment then intersects at t=0 in *every* direction. Allow sliding or
+        // retreating past the nearest face, while keeping steps into the wall blocked.
+        let min_x = b.min.x - radius
+        let max_x = b.max.x + radius
+        let min_z = b.min.z - radius
+        let max_z = b.max.z + radius
+        if ax >= min_x && ax <= max_x && az >= min_z && az <= max_z {
+            let near_x = if ax - min_x < max_x - ax { ax - min_x } else { max_x - ax }
+            let near_z = if az - min_z < max_z - az { az - min_z } else { max_z - az }
+            if near_x <= near_z && ((ax - min_x <= max_x - ax && bx <= ax) || (ax - min_x >= max_x - ax && bx >= ax)) { continue }
+            if near_z <= near_x && ((az - min_z <= max_z - az && bz <= az) || (az - min_z >= max_z - az && bz >= az)) { continue }
+        }
+        if seg_hits_xz_aabb(
+            ax, az, bx, bz,
+            min_x, max_x, min_z, max_z,
+        ) {
+            return true
+        }
+    }
+    false
+}
+
+/// Steps an actor horizontally from `cur_pos` toward `target_xz` by up to `step_len`,
+/// steering deterministically around any live enabled static `Physics` colliders in its path.
+@deterministic
+pub fn stream_step_avoiding_obstacles(
+    physics: Physics,
+    actor_id: str,
+    cur_pos: [f32; 3],
+    target_xz: (f64, f64),
+    step_len: f64,
+) -> (f64, f64) {
+    let ax = cur_pos[0u64].to_f64()
+    let ay = cur_pos[1u64].to_f64()
+    let az = cur_pos[2u64].to_f64()
+    let dx = target_xz.0 - ax
+    let dz = target_xz.1 - az
+    let dist = std.f64.sqrt(dx * dx + dz * dz)
+    if !(dist > 1.0e-9f64) { return (ax, az) }
+
+    let move_len = if dist <= step_len { dist } else { step_len }
+    let dir_x = dx / dist
+    let dir_z = dz / dist
+    let cand_x = if dist <= step_len { target_xz.0 } else { ax + dir_x * step_len }
+    let cand_z = if dist <= step_len { target_xz.1 } else { az + dir_z * step_len }
+
+    let radius = 0.35f64
+    let half_h = 0.9f64
+    let (has_b, bi) = physics.find_body(actor_id)
+    if has_b {
+        match physics.entries[bi].body.shape {
+            .Capsule { radius: r, half_height: hh } => {
+                radius = r.to_f64() + 0.05f64
+                half_h = (r + hh).to_f64()
+            }
+            .Sphere { radius: r } => {
+                radius = r.to_f64() + 0.05f64
+                half_h = r.to_f64()
+            }
+            _ => {}
+        }
+    }
+    let y_lo = ay - half_h + 0.1f64
+    let y_hi = ay + half_h
+
+    if !stream_step_hits_static(physics, actor_id, y_lo, y_hi, radius, ax, az, cand_x, cand_z) {
+        return (cand_x, cand_z)
+    }
+
+    // Deterministic steering fan around blocking static obstacles: +/-30, +/-60, +/-90, +/-120 deg
+    let fan_cos: [f64; 8] = [
+        0.8660254037844387f64, 0.8660254037844387f64,
+        0.5f64, 0.5f64,
+        0.0f64, 0.0f64,
+        -0.5f64, -0.5f64,
+    ]
+    let fan_sin: [f64; 8] = [
+        0.5f64, -0.5f64,
+        0.8660254037844387f64, -0.8660254037844387f64,
+        1.0f64, -1.0f64,
+        0.8660254037844387f64, -0.8660254037844387f64,
+    ]
+    for fi in 0u64..8u64 {
+        let c = fan_cos[fi]
+        let s = fan_sin[fi]
+        let rx = dir_x * c - dir_z * s
+        let rz = dir_x * s + dir_z * c
+        let nx = ax + rx * move_len
+        let nz = az + rz * move_len
+        if !stream_step_hits_static(physics, actor_id, y_lo, y_hi, radius, ax, az, nx, nz) {
+            return (nx, nz)
+        }
+    }
+    // Trapped on all sides. Do not tunnel through a collider.
+    (ax, az)
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests
+// ---------------------------------------------------------------------------
+
+test "stream_coarse: route matches origin/main A* tie-breaking and detours around blocked seams" {
+    let grid = CellGrid.new(32u32)
+    let cfg = StreamConfig.default()
+    cfg.extent = .Some(StreamExtent {
+        min: CellCoord.new(-32i32, 0i32, -32i32)
+        max: CellCoord.new(31i32, 0i32, 31i32)
+    })
+    grid.stream = .Some(move cfg)
+
+    let empty: [CellSeam; 0] = []
+    let .Some(path) = stream_coarse_route(grid, CellCoord.new(0i32, 0i32, 0i32), CellCoord.new(24i32, 0i32, 9i32), empty) else {
+        assert false
+        return
+    }
+    std.test.assert_eq("manhattan length + 1", path.len(), 34u64)
+    // Exact origin/main (f, g, c) ordering: +Z first, then +X
+    assert path[0u64] == CellCoord.new(0i32, 0i32, 0i32)
+    assert path[1u64] == CellCoord.new(0i32, 0i32, 1i32)
+    assert path[9u64] == CellCoord.new(0i32, 0i32, 9i32)
+    assert path[10u64] == CellCoord.new(1i32, 0i32, 9i32)
+    assert path[33u64] == CellCoord.new(24i32, 0i32, 9i32)
+
+    // Blocking (0,0,0)-(0,0,1) forces detour via (1,0,0)
+    let blocked: [CellSeam; 1] = [CellSeam.canonical(CellCoord.new(0i32, 0i32, 0i32), CellCoord.new(0i32, 0i32, 1i32))]
+    let .Some(detour) = stream_coarse_route(grid, CellCoord.new(0i32, 0i32, 0i32), CellCoord.new(0i32, 0i32, 2i32), blocked) else {
+        assert false
+        return
+    }
+    assert detour.len() == 5u64
+    assert detour[1u64] != CellCoord.new(0i32, 0i32, 1i32)
+    assert detour[detour.len() - 1u64] == CellCoord.new(0i32, 0i32, 2i32)
+}
+
+test "stream_coarse: static obstacle steering deflects around blocking collider" {
+    let phys = Physics.default()
+    let hero_b = Body.default()
+    hero_b.kind = .Kinematic
+    hero_b.shape = .Capsule { radius: 0.3f32, half_height: 0.6f32 }
+    assert phys.insert("hero", hero_b, [0.0f32, 0.9f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32]) is .Ok(_)
+
+    let wall_b = Body.default()
+    wall_b.kind = .Static
+    wall_b.shape = .Box { half_extents: [1.0f32, 1.0f32, 0.5f32] }
+    assert phys.insert("wall", wall_b, [0.0f32, 1.0f32, 0.8f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32]) is .Ok(_)
+
+    let (nx, nz) = stream_step_avoiding_obstacles(phys, "hero", [0.0f32, 0.9f32, 0.0f32], (0.0f64, 10.0f64), 0.25f64)
+    // Deflected laterally off X=0 rather than stepping straight into the wall
+    assert std.f64.abs(nx) > 0.05f64
+    assert nz <= 0.0f64
+    let (rx, rz) = stream_step_avoiding_obstacles(phys, "hero", [0.0f32, 0.9f32, 0.0f32], (0.0f64, -1.0f64), 0.25f64)
+    assert rx == 0.0f64 && rz == -0.25f64
+}
+
+priv fn follow_stream_route(stamped: bool, expected: u32, positions: str, reports: str) needs { std.test.Asserts } {
+    let game = r##"{
+        "schema":1,"id":"stream-coarse-e2e","name":"Stream Coarse","scene":"main","seed":1,"tickLimit":20000,"rules":"game",
+        "environment":{},"terrain":{"form":"flat","water":"dry"},
+        "play":{
+            "state":{},
+            "physics":{"gravity":[0,-9.81,0]},
+            "navigation":{"bounds":[-16,-16,16,16],"cell":1,"expansionsPerTick":4096},
+            "levels":{
+                "version":1,"initial":"start","shared":["camera","hero"],"references":["hero"],
+                "scenes":{"start":{}},
+                "cells":{
+                    "size":32,"origins":{"start":[0,0,0]},"focus":"hero",
+                    "stream":{
+                        "extent":{"min":[-32,0,-32],"max":[31,0,31]},"assign":true,
+                        "budget":{"maxLive":25,"loadsPerTick":4,"maxEntities":4096,"maxParked":64}
+                    }
+                }
+            }
+        }
+    }"##
+    let scene = r##"{
+        "schema":1,"scene":"main","entities":[
+            {"id":"camera","name":"Cam","components":{"Transform":{"translation":[-9,7,11]},"Camera":{"target":[0,1,0],"fov":55}}},
+            {"id":"hero","name":"Hero","components":{"Transform":{"translation":[0,0.9,0]},"Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.3,"halfHeight":0.6}},"Driver":{}}},
+            {"id":"well","name":"Well","components":{"Transform":{"translation":[6,0.5,-5]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[1,0.5,1]}}}}
+        ]
+    }"##
+    let script = r#"@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let actors_c = ci.field("actors") catch { _ => std.json.Cursor.new("{}") }
+    let hero_c = actors_c.field("hero") catch { _ => std.json.Cursor.new("{}") }
+    let nav_c = hero_c.field("navigation") catch { _ => std.json.Cursor.new("{}") }
+    let nav_status = nav_c.str_or("status", "none") catch { _ => "none" }
+    let lvl_c = ci.field("level") catch { _ => std.json.Cursor.new("{}") }
+    let stream_c = lvl_c.field("stream") catch { _ => std.json.Cursor.new("{}") }
+    let cell = stream_c.str_or("focus", "") catch { _ => "" }
+    let rebases = stream_c.i64_or("rebases", 0i64) catch { _ => 0i64 }
+    let long_c = nav_c.field("longRange") catch { _ => std.json.Cursor.new("{}") }
+    let long_status = long_c.str_or("status", "none") catch { _ => "none" }
+    let live_n = 0i64
+    let live_it = stream_c.field("live") catch { _ => std.json.Cursor.new("[]") }
+    while (live_it.next_elem() catch { _ => .None }) is .Some(_el) { live_n += 1i64 }
+    let st = "{\"cell\":\"${cell}\",\"rebases\":${rebases},\"status\":\"${nav_status}\",\"long\":\"${long_status}\",\"live\":${live_n}}"
+    .Ok("{\"actors\":{\"hero\":{\"navigate\":{\"to\":[4,0,-3],\"cell\":[24,0,9],\"speed\":14,\"acceptance\":0.4}}},\"state\":${st}}")
+}
+"#
+    if stamped {
+        game = game.replace(r#""assign":true"#, r#""assign":true,"stamps":[{"id":"crate","prefab":"crate","count":3,"seed":4,"margin":2,"spacing":3,"yaw":true,"skipInitial":true},{"id":"pillar","prefab":"pillar","count":1,"chance":0.35,"seed":7,"margin":4,"skipInitial":true},{"id":"cart","prefab":"cart","count":1,"chance":0.12,"seed":8,"margin":3}]"#)
+        scene = scene.replace(r#""entities":"#, r#""prefabs":{"crate":{"Transform":{"translation":[0,0.6,0]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.6,0.6,0.6]}}},"pillar":{"Transform":{"translation":[0,4,0]},"Body":{"kind":"static","shape":{"type":"box","halfExtents":[0.8,4,0.8]}}},"cart":{"Transform":{"translation":[0,0.5,0]},"Driver":{}}},"entities":"#)
+    }
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", scene)
+    let _ = texts.scripts.insert("game", script.clone())
+    let Reading { project: proj, .. } = read_project_playable(texts)
+    let .Ok(run) = Run.start(proj, script, VenomScriptModule.for_script(script, "game"), 1u32) else {
+        assert false
+        return
+    }
+    let ticks = 0u32
+    let arrived = false
+    let final_cell = ""
+    let final_rebases = 0i64
+    let pos_at_f0: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let pos_at_f1: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    // The reference emits one compact JSON translation and newline after
+    // every tick including the first script read of the arrival report.
+    let trace = pe_codec.Blake3Hasher.new()
+    let view_rows = pe_codec.Blake3Hasher.new()
+    while ticks < 6000u32 {
+        assert run.step() is .Ok(_)
+        ticks += 1u32
+        let .Some(hero) = run.state.play.poses.get_view("hero") else { assert false; return }
+        let b = JsonBuf.with_capacity(48u64)
+        b.push_f32_3(hero.at.translation)
+        b.push_byte(10u8)
+        trace.update_str(b.into_str())
+        let st = std.json.Value.parse(run.module.snapshot_state_json()) catch { _ => { assert false; return } }
+        final_cell = match st.get_view("cell") { .Some(.Str { value }) => value.clone(), _ => "" }
+        let row = JsonBuf.with_capacity(112u64)
+        row.push_u32(ticks)
+        row.push_byte(9u8)
+        row.push_f32_3(hero.at.translation)
+        row.push_byte(9u8)
+        row.push_str(match st.get_view("status") { .Some(.Str { value }) => value.clone(), _ => "" })
+        row.push_byte(9u8)
+        row.push_str(final_cell)
+        row.push_byte(9u8)
+        row.push_str(match st.get_view("long") { .Some(.Str { value }) => value.clone(), _ => "" })
+        row.push_byte(9u8)
+        row.push_i64(match st.get_view("live") { .Some(v) => v.as_i64() ?? 0i64, _ => 0i64 })
+        row.push_byte(10u8)
+        view_rows.update_str(row.into_str())
+        final_rebases = match st.get_view("rebases") { .Some(v) => v.as_i64() ?? 0i64, _ => 0i64 }
+        if st.get_view("status") is .Some(.Str { value: "arrived" }) {
+            arrived = true
+            break
+        }
+    }
+    assert arrived
+    std.test.assert_eq("first arrival ${ticks}", ticks, expected)
+    let pos = trace.finish_hex()
+    let seen = view_rows.finish_hex()
+    std.test.assert_eq("position history ${pos}", pos, positions)
+    std.test.assert_eq("guest reports ${seen}", seen, reports)
+    std.test.assert_eq("goal cell", final_cell, "c24_0_9")
+    assert final_rebases >= 10i64
+    // Verify hero is still moving across the exact `levels_stream.py::film()` frames `[end-2, end-1]`!
+    let end_frame = ((ticks - 60u32) * 24u32) / 60u32
+    let tick_f0 = ((end_frame - 2u32) * 60u32) / 24u32
+    let tick_f1 = ((end_frame - 1u32) * 60u32) / 24u32
+    assert run.seek(tick_f0) is .Ok(_)
+    if run.state.play.poses.get_view("hero") is .Some(p0) { pos_at_f0 = p0.at.translation }
+    assert run.seek(tick_f1) is .Ok(_)
+    if run.state.play.poses.get_view("hero") is .Some(p1) { pos_at_f1 = p1.at.translation }
+    let moved = std.f32.abs(pos_at_f1[0u64] - pos_at_f0[0u64]) + std.f32.abs(pos_at_f1[2u64] - pos_at_f0[2u64])
+    assert moved > 0.2f32
+}
+
+test "stream_coarse: levels_stream.py follows the Rust trajectory through first arrival" {
+    follow_stream_route(false, 5141u32,
+        "501e7bee1eee862148a2898373743036315a3ce5477e00609bb77e95db00480d",
+        "6876bd5b4a8584c13e17b16300ff3ed9652628aa8aaa5ff4596d1eba5f036c4a")
+}
+
+test "stream_coarse: levels_stream.py follows the Rust trajectory through stamped obstacles" {
+    follow_stream_route(true, 5146u32,
+        "3d02bd40052bd79f32e4ef6d0a384473bae7b0ecfef4cc5886784939324a5a2c",
+        "1be9e224f137b8d5efa9b69efc79a047c952d962333b39ffff8dca31b18e6cab")
+}

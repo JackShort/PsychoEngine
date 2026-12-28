@@ -1,6 +1,6 @@
 /// Unified native `pe-fluids` simulation runtime (`FluidsState` + `FluidsSimPlugin: pe_plugin.SimPlugin`
 /// + `pe_plugin.PluginState` + `pe_plugin.LightFeed` + canonical `b"PEFL"` v2 binary `snapshot`/`restore`
-/// + `@world_coord` floating-origin `shift_frame` + full 29-method Psychoscript API).
+/// + `@world_coord` floating-origin `shift_frame` + full 29-method script API).
 ///
 /// 1:1 deterministic port of `plugins/fluids/src/sim.rs` (`f51dca77f`).
 /// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
@@ -52,6 +52,36 @@ pub fn FluidsState.default() -> FluidsState {
         world_anchor: FluidsWorldAnchor.zero()
         work: Work.default()
     }
+}
+
+pub fn FluidsState.clone_state(s: FluidsState) -> FluidsState {
+    let regions = Vec.with_capacity<FluidRegion>(s.regions.len())
+    for i in 0u64..s.regions.len() { regions.push(s.regions[i].clone_val()) }
+    let transfers = Vec.with_capacity<TransferRecord>(s.transfers.len())
+    for i in 0u64..s.transfers.len() { transfers.push(s.transfers[i]) }
+    let gpu_flow = Vec.with_capacity<GpuDisplaySlot>(s.gpu_flow.len())
+    for i in 0u64..s.gpu_flow.len() { gpu_flow.push(s.gpu_flow[i].clone_val()) }
+    let slot_ids = Vec.with_capacity<u32>(s.gpu_slot_region_ids.len())
+    for i in 0u64..s.gpu_slot_region_ids.len() { slot_ids.push(s.gpu_slot_region_ids[i]) }
+    let out = FluidsState {
+        tick: s.tick
+        seq: s.seq
+        world_seed: s.world_seed
+        detailed: s.detailed
+        config: s.config.clone_val()
+        regions: move regions
+        transfers: move transfers
+        active: s.active
+        gpu_flow: move gpu_flow
+        gpu_detail: match s.gpu_detail { .Some(p) => .Some(p.clone_val()), .None => .None }
+        has_coarse_visible: s.has_coarse_visible
+        has_detail_active: s.has_detail_active
+        gpu_slot_region_ids: move slot_ids
+        world_anchor: FluidsWorldAnchor.zero()
+        work: Work.default()
+    }
+    out.sync_world_anchor()
+    out
 }
 
 pub fn FluidsState.slot(s: FluidsState, id: u32) -> Option<u64> {
@@ -598,11 +628,21 @@ pub fn FluidsState.step_pre_physics(mut s: FluidsState, world: Option<WorldAcces
     }
 }
 
-/// Advance all fluid regions during `post_physics` (1:1 match to `plugins/fluids/src/sim.rs`).
+@deterministic @inline
+priv fn shallow_boundary_world_point(r: FluidRegion) -> [f32; 3] {
+    let face = r.boundary.face
+    let sz = r.domain.size
+    let local: [f32; 3] = [0.5f32 * sz[0u64], 0.5f32 * sz[1u64], 0.5f32 * sz[2u64]]
+    if face == 0u32 { local[0u64] = 0.0f32 }
+    else if face == 1u32 { local[0u64] = sz[0u64] }
+    else if face == 4u32 { local[2u64] = 0.0f32 }
+    else if face == 5u32 { local[2u64] = sz[2u64] }
+    r.domain.world(local)
+}
+
 @deterministic
 @overflow(wrap)
-pub fn FluidsState.step_post_physics(mut s: FluidsState, tick: u32, world: Option<WorldAccess>) {
-    if !s.active { return }
+priv fn FluidsState.step_post_physics_core(mut s: FluidsState, tick: u32, world: Option<WorldAccess>) {
     s.tick = tick
     let work = std.mem.replace(mut s.work, Work.default())
     for ri in 0u64..s.regions.len() {
@@ -611,28 +651,6 @@ pub fn FluidsState.step_post_physics(mut s: FluidsState, tick: u32, world: Optio
         }
         if s.regions[ri].domain.moved != tick {
             s.regions[ri].domain.frame = ZERO
-        }
-
-        // Optional Atmosphere wind coupling
-        if world is .Some(w) {
-            if w.wind_override is .Some(wind) {
-                let bp = s.regions[ri].boundary.provider
-                let bs = s.regions[ri].boundary.stamp
-                if (bp == 0u32 || (bp == 2u32 && bs == 0u32)) && v_dot(wind, wind) > 1.0e-8f32 {
-                    s.regions[ri].boundary.provider = 2u32
-                    s.regions[ri].boundary.wind = wind
-                    s.regions[ri].boundary.stamp = 0u32
-                }
-            }
-            if w.water_override is .Some(ws) {
-                if s.regions[ri].domain.solver == SOLVER_SHALLOW
-                    && s.regions[ri].boundary.provider == 4u32
-                    && s.regions[ri].boundary.stamp == 0u32
-                {
-                    s.regions[ri].boundary.height = ws.height
-                    s.regions[ri].boundary.velocity = ws.velocity.to_array()
-                }
-            }
         }
 
         // Keep detailed emitter nozzles synced with live poses.
@@ -677,6 +695,89 @@ pub fn FluidsState.step_post_physics(mut s: FluidsState, tick: u32, world: Optio
 
     s.refresh_gpu_caches(world)
     s.sync_world_anchor()
+}
+
+/// Advance all fluid regions during `post_physics` with live per-point Atmosphere & Ocean
+/// sibling service callbacks (1:1 match to `plugins/fluids/src/sim.rs::step_post_physics`).
+@overflow(wrap)
+pub fn FluidsState.step_post_physics_with(
+    mut s: FluidsState,
+    tick: u32,
+    world: Option<WorldAccess>,
+    air: |pe_math.Vec3, f32| -> Option<pe_plugin.AtmosphereSample>,
+    water: |pe_math.Vec3, f32| -> Option<pe_plugin.WaterSurfaceSample>,
+) {
+    if !s.active { return }
+    let seconds = sat_sub_u32(tick, 1u32).to_f32() / SIM_HZ
+    for ri in 0u64..s.regions.len() {
+        if s.regions[ri].domain.id == 0u32 || s.regions[ri].domain.cache_tick != 0u32 {
+            continue
+        }
+        // Optional Atmosphere wind coupling when boundary is unset (provider == 0)
+        // or explicitly bound to Atmosphere (provider == 2 && stamp == 0).
+        let bp = s.regions[ri].boundary.provider
+        let bs = s.regions[ri].boundary.stamp
+        if bp == 0u32 || (bp == 2u32 && bs == 0u32) {
+            let sampled_wind: Option<[f32; 3]> = match air(pe_math.Vec3.from_array(s.regions[ri].domain.center), seconds) {
+                .Some(sample) => .Some(sample.wind.to_array())
+                .None => match world { .Some(w) => w.wind_override, .None => .None }
+            }
+            if sampled_wind is .Some(wind) && v_dot(wind, wind) > 1.0e-8f32 {
+                s.regions[ri].boundary.provider = 2u32
+                s.regions[ri].boundary.wind = wind
+                s.regions[ri].boundary.stamp = 0u32
+            }
+        }
+        // Optional Ocean water coupling when boundary provider == 4 && stamp == 0.
+        if s.regions[ri].domain.solver == SOLVER_SHALLOW
+            && s.regions[ri].boundary.provider == 4u32
+            && s.regions[ri].boundary.stamp == 0u32
+        {
+            let wp = shallow_boundary_world_point(s.regions[ri])
+            let sampled_water: Option<pe_plugin.WaterSurfaceSample> = match water(pe_math.Vec3.from_array(wp), seconds) {
+                .Some(ws) => .Some(ws)
+                .None => match world { .Some(w) => w.water_override, .None => .None }
+            }
+            if sampled_water is .Some(ws) {
+                s.regions[ri].boundary.height = ws.height
+                s.regions[ri].boundary.velocity = ws.velocity.to_array()
+            }
+        }
+    }
+    s.step_post_physics_core(tick, world)
+}
+
+/// Advance all fluid regions during `post_physics` using `world`'s static wind/water overrides.
+@deterministic
+@overflow(wrap)
+pub fn FluidsState.step_post_physics(mut s: FluidsState, tick: u32, world: Option<WorldAccess>) {
+    if !s.active { return }
+    if world is .Some(w) {
+        for ri in 0u64..s.regions.len() {
+            if s.regions[ri].domain.id == 0u32 || s.regions[ri].domain.cache_tick != 0u32 {
+                continue
+            }
+            let bp = s.regions[ri].boundary.provider
+            let bs = s.regions[ri].boundary.stamp
+            if bp == 0u32 || (bp == 2u32 && bs == 0u32) {
+                if w.wind_override is .Some(wind) && v_dot(wind, wind) > 1.0e-8f32 {
+                    s.regions[ri].boundary.provider = 2u32
+                    s.regions[ri].boundary.wind = wind
+                    s.regions[ri].boundary.stamp = 0u32
+                }
+            }
+            if s.regions[ri].domain.solver == SOLVER_SHALLOW
+                && s.regions[ri].boundary.provider == 4u32
+                && s.regions[ri].boundary.stamp == 0u32
+            {
+                if w.water_override is .Some(ws) {
+                    s.regions[ri].boundary.height = ws.height
+                    s.regions[ri].boundary.velocity = ws.velocity.to_array()
+                }
+            }
+        }
+    }
+    s.step_post_physics_core(tick, world)
 }
 
 /// Rebuild the GPU coarse (`gpu_flow`) and optional detailed (`gpu_detail`) packets.
@@ -756,7 +857,7 @@ pub fn FluidsState.refresh_gpu_caches(mut s: FluidsState, world: Option<WorldAcc
             if p_taken is .Some(p) {
                 p.region_ids[slot] = s.regions[reg_idx].domain.id
                 if s.regions[reg_idx].detail.ground == 1u32 && s.regions[reg_idx].domain.solver == SOLVER_SHALLOW {
-                    let tv_opt: Option<TerrainView> = match world { .Some(w) => Option<TerrainView>.Some(w.terrain), .None => Option<TerrainView>.None }
+                    let tv_opt: Option<TerrainView> = match world { .Some(w) => Option<TerrainView>.Some(w.terrain.clone_val()), .None => Option<TerrainView>.None }
                     p.ground[slot] = sample_ground(s.regions[reg_idx].domain, tv_opt)
                     s.regions[reg_idx].detail.ground = 2u32
                     p.ground_generation = p.ground_generation + 1u32
@@ -1617,7 +1718,7 @@ impl pe_plugin.PluginState for FluidsState {
 @derive(Copy, Eq, Show)
 pub struct FluidsSimPlugin {}
 
-/// All 29 Psychoscript method names exposed by `pe-fluids` (15 commands + 14 queries).
+/// All 29 script method names exposed by `pe-fluids` (15 commands + 14 queries).
 pub const SCRIPT_METHOD_NAMES: [str; 29] = [
     "create", "move", "cacheFrame", "material", "radiator", "detail", "nozzle",
     "emitter", "drain", "setFlow", "collider", "field", "watch", "boundary", "release",

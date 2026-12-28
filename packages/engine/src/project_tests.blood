@@ -286,8 +286,24 @@ test "a build gets what is played and nothing else" {
     assert p.files.set_text("scripts/old.psy", "return 1") is .Ok(_)
     let world = p.played_json()
     assert !world.contains("secret plan") && !world.contains("routes/") && !world.contains("old.psy")
-    for path in ["game.json", "scenes/main.scene.json", "scripts/game.venom", "ui/game.jsx"] { assert world.contains("\"${path}\":") }
-    // A player takes it up like any other project
+    // The primary scene is stored once, at the top level. The player must
+    // recover the same project record without duplicating a large mesh.
+    let .Ok(packed) = parse_json_obj(world) else { assert false; return }
+    let .Some(scene) = packed.get_view("scene") else { assert false; return }
+    assert same_json(scene, object_value(p.record("scenes/main.scene.json") ?? ""))
+    let .Some(files) = packed.get_view("files") else { assert false; return }
+    assert files.get_view("scenes/main.scene.json") is .None
+    for path in ["game.json", "scripts/game.venom", "ui/game.jsx"] {
+        let .Some(file) = p.files.files.get_view(path) else { assert false; return }
+        let .Some(text) = j_opt_str(files, path) else { assert false; return }
+        std.test.assert_eq(path, text, file.text)
+        if path.ends_with(".json") {
+            assert same_json(object_value(text), object_value(p.record(path) ?? ""))
+        } else {
+            assert p.record(path) == .Some(text)
+        }
+    }
     let .Ok(back) = Project.from_json(world) else { assert false; return }
+    assert same_json(scene, object_value(back.record("scenes/main.scene.json") ?? ""))
     assert back.validate() is .Ok(_)
 }

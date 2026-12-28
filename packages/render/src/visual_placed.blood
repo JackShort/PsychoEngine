@@ -450,6 +450,8 @@ pub struct VisualRoot {
     pub id: str
     pub tag: u32
     pub controller: Option<str>
+    /// Last presentation row index hint, revalidated by identity on lookup (`Root.pose_hint`, 497b59631).
+    pub pose_hint: u64 = std.u64.MAX
     pub movable: bool
     pub relative: pe_math.Mat4
     pub fallback: pe_math.Mat4
@@ -486,18 +488,9 @@ pub fn VisualRoot.direct(r: VisualRoot) -> bool {
     }
 }
 
-/// Computes `RootStand` for this frame, letting an editor hand override `parent`
-/// (`visual_ready.rs::Root::stand`, `599cf247c`).
-pub fn VisualRoot.stand(
-    r: VisualRoot,
-    seconds: f32,
-    lookup: str -> Option<world.Presentation>,
-) -> RootStand {
-    let driven_pose: Option<world.Presentation> = match r.controller {
-        .Some(cid) => lookup(cid)
-        .None => .None
-    }
-    let stand = match driven_pose {
+/// Computes `RootStand` for this frame from an already-fetched optional pose (`visual_ready.rs::Root::placed_stand`, 497b59631).
+pub fn VisualRoot.placed_stand(r: VisualRoot, seconds: f32, pose: Option<world.Presentation>) -> RootStand {
+    let stand = match pose {
         .Some(st) => RootStand {
             parent: presentation_matrix(st).mul_mat4(r.relative)
             visible: true
@@ -519,6 +512,60 @@ pub fn VisualRoot.stand(
         stand.parent = held
     }
     stand
+}
+
+/// Computes `RootStand` for this frame, letting an editor hand override `parent`
+/// (`visual_ready.rs::Root::stand`, `599cf247c`).
+pub fn VisualRoot.stand(
+    r: VisualRoot,
+    seconds: f32,
+    lookup: str -> Option<world.Presentation>,
+) -> RootStand {
+    let driven_pose: Option<world.Presentation> = match r.controller {
+        .Some(cid) => lookup(cid)
+        .None => .None
+    }
+    r.placed_stand(seconds, driven_pose)
+}
+
+/// Locates `id` in `world.Shown`, first revalidating the cached slot `hint` by identity so a new
+/// actor, removed actor, or swapped world can never bind a stale pose (`497b59631`).
+pub fn shown_locate_at(s: world.Shown, a: world.Arcade, id: str, mut hint: u64) -> Option<u64> {
+    if hint < s.rows.len() {
+        if a.poses.key_at(s.rows[hint].place) == .Some(id) {
+            return .Some(hint)
+        }
+    }
+    let .Some(found) = s.find(a, id, s.next) else { return .None }
+    hint = found
+    .Some(found)
+}
+
+/// Hinted dormant-actor lookup matching `Shown::hidden_at` (`497b59631`).
+pub fn shown_hidden_at(mut s: world.Shown, a: world.Arcade, id: str, mut hint: u64) -> Option<view world.ActorPose> {
+    let .Some(at) = shown_locate_at(s, a, id, mut hint) else { return .None }
+    let row = s.rows[at]
+    let .Some(p) = a.poses.val_at_view(row.place) else { return .None }
+    if p.visible { return .None }
+    s.next = at + 1u64
+    .Some(p)
+}
+
+/// Hinted presentation lookup updating `hint` on hit (`Shown::get_at`, `497b59631`).
+pub fn shown_get_at(mut s: world.Shown, a: world.Arcade, id: str, mut hint: u64) -> Option<world.ActorPose> {
+    let .Some(at) = shown_locate_at(s, a, id, mut hint) else { return .None }
+    s.next = at + 1u64
+    let row = s.rows[at]
+    let .Some(current) = a.poses.val_at_view(row.place) else { return .None }
+    if !current.visible {
+        let hidden = world.ActorPose.new(current.at)
+        hidden.visible = false
+        return .Some(move hidden)
+    }
+    let .Some(before) = a.poses.before_at(row.place) else { return .None }
+    let out = current.sample(before, a.poses.seconds_before(row.place), s.alpha)
+    out.visible = out.visible && row.enabled
+    .Some(move out)
 }
 
 /// Whether nothing of this root shows in this frame (`visual_ready.rs::Root::absent`).
@@ -800,6 +847,22 @@ pub fn VisualPlanner.add_cell_root(
     let idx = plan.roots.len()
     plan.roots.push(move root)
     .Ok(idx)
+}
+
+/// Marks all roots moved by a presentation simulation in one sparse pass
+/// (`crates/render/src/gpu_sim.rs::PresentationSim::moving_roots`, `ad4d2e515`).
+pub fn moving_roots_from_marks(count: u64, mark_roots: |mut [bool]| -> ()) -> Vec<bool> {
+    let moving = Vec.filled<bool>(count, false)
+    mark_roots(mut moving.slice_mut(0u64, count))
+    moving
+}
+
+/// Replaces `plan.pres_sim_roots` from a dense `moving` mask produced by `mark_roots` (`ad4d2e515`).
+pub fn VisualPlanner.set_pres_sim_moving_roots(mut plan: VisualPlanner, moving: [bool]) {
+    plan.pres_sim_roots.clear()
+    for i in 0u64..moving.len() {
+        if moving[i] { plan.pres_sim_roots.push(i) }
+    }
 }
 
 /// How many roots at the end of the list are only in a hand (`visual_placed.rs::Planner::guests`).

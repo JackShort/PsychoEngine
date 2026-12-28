@@ -1,0 +1,85 @@
+/// Play the same release as the stock lintel example. The holders and the debris
+/// live in the actual physics world. A snapshot between request and commit must
+/// retain the pending transfer along with its owner map.
+namespace pe_destruction
+
+priv fn release_project(compiled: std.json.Value) -> world.Project fails { DestructionError } {
+    let .Some(binding) = jget(compiled, "binding") else { fail destr_err("missing binding") }
+    let .Some(actors) = jget(binding, "actors") else { fail destr_err("missing actors") }
+    let .Some(records) = jget(binding, "records") else { fail destr_err("missing records") }
+    let .Object { keys, values } = records else { fail destr_err("records shape") }
+    let scene = world.SceneData.new("main")
+    for i in 0u64..keys.len() {
+        let id = keys[i]
+        let e = world.Entity.new(id, id)
+        let .Object { keys: fields, values: entries } = values[i] else { fail destr_err("record shape") }
+        for j in 0u64..fields.len() {
+            let _ = e.plugin_data.insert("destruction.${fields[j]}", std.json.Value.encode(entries[j]))
+        }
+        if jget(actors, id) is .Some(actor) {
+            let .Some(body) = jget(actor, "body") else { fail destr_err("missing body") }
+            let issues = Vec.new<world.Issue>()
+            e.body = world.Body.from_json(move body, "Body", mut issues)
+            if e.body is .None || !issues.is_empty() { fail destr_err("invalid body ${id}") }
+            let .Some(at) = jget_vec3(actor, "at") else { fail destr_err("missing origin") }
+            e.transform.translation = at
+        }
+        scene.entities.push(move e)
+    }
+    let game = world.Game.default("release", "Release")
+    let _ = game.plugin_configs.insert("destruction", "{}")
+    world.Project.new(move game, move scene)
+}
+
+test "a compiled assembly transfers its bodies and falls in the game solver" {
+    let compiled = cook_handle("compile", parse_json_str(r#"{"preset":"lintel"}"#)?)?
+    let project = release_project(compiled)?
+    let r = Ruin.of(project, Flood { level: .None })?
+    let target = r#"{"target":"lintel"}"#
+    let motion = r#"{"target":"lintel","source":"lintel.piece6"}"#
+    let before = parse_json_str(r.ask("ownerMotion", motion)?)?
+    assert jget_bool(before, "available") == .Some(true)
+    assert jget_bool(before, "enabled") == .Some(false)
+    assert jget_vec3(before, "translation") == .Some([0.5f32,1.9f32,0.0f32])
+    let swapped = 0u32
+    for tick in 1u32..=60u32 {
+        if tick == 10u32 {
+            let args = r#"{"target":"lintel","request":1,"revision":3877871226,"group":6}"#
+            let reply = parse_json_str(r.tell(tick, "detach", args)?)?
+            assert jget_bool(reply, "accepted") == .Some(true)
+            let saved = pe_plugin.PluginState.snapshot(r.state)
+            let next = Ruin.of(project, Flood { level: .None })?
+            pe_plugin.PluginState.restore(mut next.state, saved.view_of())?
+            assert pe_plugin.PluginState.snapshot(next.state) == saved
+            r.state = move next.state
+        }
+        let owners = parse_json_str(r.ask("handoff", target)?)?
+        assert jget_bool(owners, "available") == .Some(true)
+        if jget_u32(owners, "effective") == .Some(tick) {
+            assert swapped == 0u32
+            let .Some(.List { items: now }) = jget(owners, "now") else { assert false; return }
+            let .Some(.List { items: next }) = jget(owners, "next") else { assert false; return }
+            assert now[1u64].as_str() == .Some("lintel.pin1")
+            assert now[2u64].as_str() == .Some("lintel.pin2")
+            assert next[1u64].as_str() == .Some("lintel.piece6")
+            assert next[2u64].as_str() == .Some("lintel.piece6")
+            assert r.physics.apply("lintel.pin1", .Enabled { enabled: false }) is .Ok(_)
+            assert r.physics.apply("lintel.pin2", .Enabled { enabled: false }) is .Ok(_)
+            assert r.physics.apply("lintel.piece6", .Enabled { enabled: true }) is .Ok(_)
+            let args = r#"{"target":"lintel","revision":3877871226,"effective":@WHEN}"#.replace("@WHEN","${tick}")
+            let reply = parse_json_str(r.tell(tick, "commit", args)?)?
+            assert jget_bool(reply, "accepted") == .Some(true)
+            swapped = tick
+        }
+        r.begin(tick)?
+        assert r.physics.step(r.ground, -1000.0f32) is .Ok(_)
+        r.finish(tick)?
+    }
+    assert swapped == 11u32
+    let after = parse_json_str(r.ask("ownerMotion", motion)?)?
+    assert jget_bool(after, "available") == .Some(true)
+    assert jget_bool(after, "enabled") == .Some(true)
+    let .Some(at) = jget_vec3(after, "translation") else { assert false; return }
+    assert at[1u64] < 1.0f32
+    assert r.physics.pose("lintel.piece6") is .Some(body) && body.translation == at
+}

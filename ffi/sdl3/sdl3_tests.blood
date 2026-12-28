@@ -11,6 +11,9 @@ test "C struct layout lockstep via @derive(abi.C) and live C sizeof/alignof repo
             pad_size: 0u32, pad_align: 0u32,
             rumble_size: 0u32, rumble_align: 0u32,
             audio_size: 0u32, audio_align: 0u32,
+            monitor_size: 0u32, monitor_align: 0u32,
+            outer_size: 0u32, outer_align: 0u32,
+            a11y_size: 0u32, a11y_align: 0u32,
         }
         Sdl3Raw.layout_report(mut rep)
         assert rep.surface_size.to_u64()   == std.mem.size_of<PeSdlSurfaceHandles>()
@@ -27,6 +30,12 @@ test "C struct layout lockstep via @derive(abi.C) and live C sizeof/alignof repo
         assert rep.rumble_align.to_u64()   == std.mem.align_of<PeSdlRumbleCap>()
         assert rep.audio_size.to_u64()     == std.mem.size_of<PeSdlAudioStats>()
         assert rep.audio_align.to_u64()    == std.mem.align_of<PeSdlAudioStats>()
+        assert rep.monitor_size.to_u64()   == std.mem.size_of<PeSdlMonitorInfo>()
+        assert rep.monitor_align.to_u64()  == std.mem.align_of<PeSdlMonitorInfo>()
+        assert rep.outer_size.to_u64()     == std.mem.size_of<PeSdlOuterFrame>()
+        assert rep.outer_align.to_u64()    == std.mem.align_of<PeSdlOuterFrame>()
+        assert rep.a11y_size.to_u64()      == std.mem.size_of<PeSdlA11yNode>()
+        assert rep.a11y_align.to_u64()     == std.mem.align_of<PeSdlA11yNode>()
 
         // Verify @derive(abi.C) header emission contains C11 struct definitions & _Static_asserts
         let hdr = sdl3_abi_header()
@@ -80,7 +89,7 @@ test "physical SDL_Scancode maps to exact W3C KeyboardEvent.code names" {
 }
 
 test "live SDL3 3.4 version, gamepad/rumble capability, and lock-free SPSC audio ring" {
-    provide { Sdl3Raw } {
+    provide { Sdl3Raw, std.sys.Env.Snapshot } {
         let ver = linked_version()
         assert ver.major == 3i32 && ver.minor >= 4i32
 
@@ -129,15 +138,26 @@ test "live SDL3 3.4 version, gamepad/rumble capability, and lock-free SPSC audio
         let pad_n = Sdl3Raw.read_pads(mut pads)
         assert pad_n <= 4u32
 
-        // Live audio stream open/pause/close smoke (succeeds when host has an audio output device)
+        // A successful open alone cannot prove a device is consuming the ring.
+        // The callback must drain real frames, without making the test audible.
         match AudioRing.open_device(48000u32, 2u32, 1024u32) {
             .Some(live_ring) => {
-                let _ = live_ring.push_f32(samples)
+                defer { live_ring.close() }
                 assert live_ring.set_paused(true)
+                let silence = Vec.filled<f32>(2048u64, 0.0f32)
+                assert live_ring.push_f32(silence.view_of()) == 1024u64
                 assert live_ring.set_paused(false)
-                live_ring.close()
+                for _ in 0u64..100u64 {
+                    if live_ring.stats() is .Some(st) && st.consumed_frames >= 1024u64 { break }
+                    live_ring.wait(25u32)
+                }
+                let .Some(st) = live_ring.stats() else { assert false; return }
+                assert st.null_mode == 0u32 && st.active == 1u32
+                assert st.calls > 0u64 && st.asked_frames > 0u32
+                assert st.pushed_frames == 1024u64 && st.consumed_frames == 1024u64
+                assert st.queued_frames == 0u32
             }
-            .None => {}
+            .None => { assert std.sys.Env.var("PE_REQUIRE_AUDIO_DEVICE") != .Some("1") }
         }
 
         sess.close()
@@ -210,5 +230,18 @@ test "macOS App Nap AwakeGuard begins and ends cleanly via pkg/objc" {
         assert !g.is_held()
         g.set(true)
         g.release()
+    }
+}
+
+test "macOS host awake_touch and a11y press queue smoke" {
+    provide { Sdl3Raw } {
+        if std.os.target_os() == 1u8 {
+            assert Sdl3Raw.awake_touch() == 0i32
+            assert Sdl3Raw.awake_touch() == 0i32
+        }
+        let buf: [u8; 64] = [0u8; 64]
+        assert Sdl3Raw.a11y_take_press(mut buf) == 0u64
+        assert Sdl3Raw.poll_mac_quit() == 0u32
+        assert Sdl3Raw.poll_sleep() == 0u32
     }
 }

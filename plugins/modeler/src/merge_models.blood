@@ -1,0 +1,149 @@
+/// The host supplies the three small, editable views of a project, and still
+/// owns ordinary file merging, revision checks, persistence and undo history.
+namespace pe_modeler
+
+pub struct MergePoint {
+    pub revision: str
+    pub game: str
+    pub scene: str
+    pub assets: pe_codec.SortedMap<str> = pe_codec.SortedMap.new<str>()
+    pub scripts: Map<str,str> = Map.new<str,str>()
+    pub writes: Map<str,str> = Map.new<str,str>()
+}
+
+priv fn bad_merge_choice() -> pe_plugin.PluginError {
+    pe_plugin.refused("bad_choice","choose names a model, then a side for each item.",
+        r#"{"fix":"choose: {\"cupboard\": {\"knob\": \"theirs\"}}"}"#)
+}
+
+priv fn merge_side(v:std.json.Value) -> u64 fails {pe_plugin.PluginError} {
+    if v is .Str {value} {
+        if value=="ours" {return 0}
+        if value=="theirs" {return 1}
+    }
+    fail bad_merge_choice()
+}
+
+priv fn merge_choices(args:std.json.Value) -> Map<str,MergeChoice> fails {pe_plugin.PluginError} {
+    let out=Map.new<str,MergeChoice>()
+    let .Some(raw)=args.get_view("choose") else {return out}
+    let .Object {keys,values}=raw else {fail bad_merge_choice()}
+    for i in 0..keys.len() {
+        let choice=MergeChoice{}
+        if values[i] is .Object {keys:items,values:ways} {
+            for j in 0..items.len() { let _=choice.items.insert(items[j].clone(),merge_side(ways[j])?) }
+        } else {choice.all=.Some(merge_side(values[i])?)}
+        let _=out.insert(keys[i].clone(),move choice)
+    }
+    out
+}
+
+priv fn merge_record(p:MergePoint,id:str) -> Option<Record> fails {pe_plugin.PluginError} {
+    let .Some(text)=p.assets.get_view(id) else {return .None}
+    let asset=place_value(text)?
+    let .Some(settings)=asset.get_view("settings") else {return .None}
+    let .Some(record)=settings.get_view(RECORD_FIELD) else {return .None}
+    .Some(Record.read(id,record.encode())?)
+}
+
+priv fn merge_permissions(p:MergePoint,id:str) -> AssetRights fails {pe_plugin.PluginError} {
+    let .Some(text)=p.assets.get_view(id) else {fail pe_plugin.refused("bad_asset","Missing model `$id`.","{}")}
+    let asset=place_value(text)?
+    AssetRights {
+        author:text_arg(asset,"author") ?? ""
+        license:text_arg(asset,"license") ?? ""
+        distribute:bool_arg(asset,"distribute",true)
+    }
+}
+
+priv fn merge_disputes(args:std.json.Value,groups:Fields,id:str,item:str) -> pe_plugin.PluginError {
+    let details=Fields.new()
+    details.raw("conflicts",groups.text())
+    if text_arg(args,"undo") is .Some(before) {
+        details.put("fix","Bring back single parts: model.build {\"id\": \"$id\", \"restore\": {\"part\": \"$item\", \"revision\": \"$before\"}}.")
+        return pe_plugin.refused("model_conflict",
+            "Later edits changed the same parts of a model, so this one cannot be undone by itself. `ours` is the model now, `theirs` before the edit.",
+            details.text())
+    }
+    details.put("fix","choose: {\"$id\": {\"$item\": \"theirs\"}}, or {\"$id\": \"ours\"} for all of them. A side chosen for a param: also settles the parts that differ only by it.")
+    pe_plugin.refused("model_conflict",
+        "Both sides changed the same parts of a model. Choose a side for each item listed. Everything else merges by itself.",
+        details.text())
+}
+
+priv fn merge_plans(mut ctx:pe_plugin.AuthorCtx,points:[MergePoint],args:std.json.Value)
+    -> Vec<(MergePlan,MergedRights)> fails {pe_plugin.PluginError} {
+    let choices=merge_choices(args)?
+    let plans=Vec.new<(MergePlan,MergedRights)>()
+    let known=Vec.new<str>()
+    let conflicts=Fields.new()
+    let first=""
+    let item=""
+    for i in 0..points[0].assets.len() {
+        let .Some(key)=points[0].assets.key_at(i) else {continue}
+        let id=key.to_owned()
+        if !points[1].assets.contains(id) {continue}
+        let .Some(a)=merge_record(points[0],id)? else {continue}
+        let .Some(b)=merge_record(points[1],id)? else {continue}
+        let old=merge_record(points[2],id)? ?? Record{}
+        if same_json(a,b) || same_json(a,old) || same_json(b,old) {continue}
+        known.push(id.clone())
+        let choice=choices.get_cloned(id) ?? MergeChoice{}
+        let views=Vec.new<MergeView>()
+        views.push(merge_view(mut ctx,points[0].revision,a.clone())?)
+        views.push(merge_view(mut ctx,points[1].revision,b.clone())?)
+        views.push(merge_view(mut ctx,points[2].revision,old.clone())?)
+        let c=merge_case(mut ctx,move views,choice)?
+        for k in choice.items.keys_view() {
+            if !c.by.contains(k) && k!="asset:license" && k!="asset:author" && k!="asset:distribute" {
+                let names=c.keys.clone()
+                names.push("asset:license");names.push("asset:author");names.push("asset:distribute")
+                fail explained(unknown("item",k,names))
+            }
+        }
+        let prior:Option<AssetRights> = if points[2].assets.contains(id) { .Some(merge_permissions(points[2],id)?) } else { .None }
+        let rights=merge_rights(prior,merge_permissions(points[0],id)?,merge_permissions(points[1],id)?,choice.items,choice.all)
+        let solution=merge_solve(mut ctx,id,c,choice)?
+        let disputes=Vec.new<MergeConflict>()
+        if solution is .Err(problems) {for x in problems {disputes.push(x.clone())}}
+        if rights is .Err(problems) {for x in problems {disputes.push(x.clone())}}
+        if !disputes.is_empty() {
+            if first.is_empty() {first=id.clone();item=disputes[0].item.clone()}
+            conflicts.put(id,disputes)
+        } else if move solution is .Ok(plan) && move rights is .Ok(permission) {
+            plans.push((move plan,move permission))
+        }
+    }
+    for id in choices.keys_view() {if !known.contains(id) {fail explained(unknown("merged model",id,known))}}
+    if !conflicts.is_empty() {fail merge_disputes(args,conflicts,first,item)}
+    plans
+}
+
+pub fn merge_points(mut ctx:pe_plugin.AuthorCtx,mut points:Vec<MergePoint>,args_json:str)
+    -> str fails {pe_plugin.PluginError} {
+    let args=place_value(args_json)?
+    let plans=merge_plans(mut ctx,points,args)?
+    let report=Fields.new()
+    for (plan,rights) in move plans {
+        let id=plan.id
+        let request=Fields.new()
+        request.put("id",id)
+        request.put("author",rights.rights.author)
+        request.put("license",rights.rights.license)
+        request.put("distribute",rights.rights.distribute)
+        request.raw("views","[]")
+        let answer=place_value(build_model_seeded(mut ctx,request.text(),.Some(plan.seed.clone()))?)?
+        let note=plan.report(rights)
+        note.put("digest",text_arg(answer,"digest") ?? "")
+        if answer.get_view("report") is .Some(check) {note.raw("report",check.encode())}
+        let path="assets/${id}.asset.json"
+        let .Some(cooked)=ctx.record(path)? else { fail pe_plugin.refused("merge_failed","Could not build $id.","{}") }
+        let asset=merge_placements(mut ctx,mut points,id,cooked,mut note)?
+        for side in 0..2 {let _=points[side].writes.insert(path.clone(),asset.clone())}
+        report.raw(id,note.text())
+    }
+    merge_tie(mut points)?
+    let out=Fields.new()
+    if !report.is_empty() {out.raw("models",report.text())}
+    out.text()
+}

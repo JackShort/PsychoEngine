@@ -1,0 +1,1371 @@
+/// Comprehensive end-to-end tests for real Web Export, Desktop Export (`macos-arm64`,
+/// `linux-x64`, `windows-x64`), real Scenery/Model/Material/Sky/Audio/UI cooking,
+/// incremental reuse + browser Cache Storage continuity (commit `498759fe2`), Windows PE32+
+/// `.rsrc` branding, macOS `.app` bundle + 10-member `.icns`, and deterministic ZIP/TAR archives.
+namespace engine
+
+// ---------------------------------------------------------------------------
+// Test Helpers: Synthetic WAV, PNG, VMD1 Model, ELF64, PE32+ GUI, Receipts
+// ---------------------------------------------------------------------------
+
+priv fn test_push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+priv fn test_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn test_set_u16_le(mut out: Vec<u8>, at: u64, v: u16) {
+    out[at] = (v & 0xffu16).to_u8()
+    out[at + 1u64] = ((v >> 8u16) & 0xffu16).to_u8()
+}
+
+priv fn test_set_u32_le(mut out: Vec<u8>, at: u64, v: u32) {
+    out[at] = (v & 0xffu32).to_u8()
+    out[at + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    out[at + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    out[at + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+/// Builds a valid 16-bit PCM mono 48 kHz WAV recording (`frames` samples of a 440 Hz sine wave).
+priv fn test_make_pcm_wav(frames: u64) -> Vec<u8> {
+    let data_bytes = (frames * 2u64).to_u32()
+    let out = Vec.with_capacity<u8>(44u64 + data_bytes.to_u64())
+    let riff: [u8] = "RIFF"
+    let wave: [u8] = "WAVE"
+    let fmt: [u8] = "fmt "
+    let data: [u8] = "data"
+    out.push_bytes(riff)
+    test_push_u32_le(mut out, 36u32 + data_bytes)
+    out.push_bytes(wave)
+    out.push_bytes(fmt)
+    test_push_u32_le(mut out, 16u32)
+    test_push_u16_le(mut out, 1u16)      // PCM
+    test_push_u16_le(mut out, 1u16)      // mono
+    test_push_u32_le(mut out, 48000u32)  // 48 kHz
+    test_push_u32_le(mut out, 96000u32)  // byte rate
+    test_push_u16_le(mut out, 2u16)      // block align
+    test_push_u16_le(mut out, 16u16)     // bits per sample
+    out.push_bytes(data)
+    test_push_u32_le(mut out, data_bytes)
+    for i in 0u64..frames {
+        let phase = (i.to_f32() * 6.2831853f32 * 440.0f32) / 48000.0f32
+        let s = (std.f32.sin(phase) * 8000.0f32).to_i32().to_i16()
+        test_push_u16_le(mut out, s.to_u16())
+    }
+    out
+}
+
+/// Builds a real RGBA PNG image of width `w` x height `h` filled with `rgba`.
+priv fn test_make_png(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let pixels = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4u64)
+    for _ in 0u64..(w.to_u64() * h.to_u64()) {
+        pixels.push(r); pixels.push(g); pixels.push(b); pixels.push(a)
+    }
+    art.png_encode_rgba(pixels.view_of(), w, h) catch { _ => Vec.new<u8>() }
+}
+
+/// Builds a real `VMD1` model with base + detail LOD + embedded `MAT1` texture packets.
+priv fn test_make_vmd1_model() -> Result<Vec<u8>, EngineFault> {
+    let make_sq = |ys: [f32]| -> art.VisualStream {
+        let s = art.VisualStream.new()
+        for y in ys {
+            let first = s.vertices.len().to_u32()
+            let corners: [(f32, f32); 4] = [(0.0f32, 0.0f32), (1.0f32, 0.0f32), (1.0f32, 1.0f32), (0.0f32, 1.0f32)]
+            for ci in 0u64..4u64 {
+                let (x, z) = corners[ci]
+                s.vertices.push(art.ModelVertex.new(pe_math.vec3(x, y, z), pe_math.Vec3.unit_y(), pe_math.vec2(x, z)))
+            }
+            let idxs: [u32; 6] = [0u32, 2u32, 1u32, 0u32, 3u32, 2u32]
+            for ki in 0u64..6u64 { s.indices.push(first + idxs[ki]) }
+        }
+        s
+    }
+    let m = art.Model.none()
+    m.source = "watchtower"
+    m.pieces.push(art.Piece {
+        first: 0u32
+        count: 6u32
+        min: [0.0f32, 0.0f32, 0.0f32]
+        max: [1.0f32, 1.0f32, 1.0f32]
+        material: art.Finish { texture: .Some(0u32) }
+    })
+    m.detail = .Some(art.ModelDetail { page: 32u32, threshold: 50.0f32, ranges: [[0u32, 12u32]] })
+
+    let map = Vec.new<u8>()
+    let edges: [u32; 3] = [64u32, 256u32, 512u32]
+    for ei in 0u64..3u64 {
+        let edge = edges[ei]
+        let px = edge.to_u64() * edge.to_u64()
+        let color = Vec.with_capacity<u8>(px * 3u64)
+        let response = Vec.with_capacity<u8>(px * 3u64)
+        let rest = Vec.with_capacity<u8>(px * 2u64)
+        for _ in 0u64..px {
+            color.push(210u8); color.push(95u8); color.push(45u8)
+            response.push(128u8); response.push(128u8); response.push(180u8)
+            rest.push(255u8); rest.push(24u8)
+        }
+        let cj = art.jpeg_encode_baseline(color.view_of(), edge, edge, 3u8, 92u32) catch {
+            _ => return .Err(EngineFault.new("cook_failed", "jpeg color encode failed"))
+        }
+        let rj = art.jpeg_encode_baseline(response.view_of(), edge, edge, 3u8, 92u32) catch {
+            _ => return .Err(EngineFault.new("cook_failed", "jpeg response encode failed"))
+        }
+        let pkt = art.write_mat1_packet(7u32, edge, art.MAT_FLAG_MODEL, cj.view_of(), rj.view_of(), std.compress.deflate.deflate_level(rest.view_of(), 1u8).view_of())
+        map.push_bytes(pkt.view_of())
+    }
+    let maps = Vec.new<Vec<u8>>()
+    maps.push(move map)
+    let base_ys: [f32; 1] = [0.0f32]
+    let fine_ys: [f32; 2] = [0.0f32, 1.0f32]
+    let mf = art.ModelFile {
+        model: move m
+        stream: make_sq(base_ys)
+        detail: make_sq(fine_ys)
+        maps: move maps
+    }
+    .Ok(mf.write())
+}
+
+/// Builds a minimal valid ELF64 x86_64 executable binary.
+priv fn test_make_elf64_x64() -> Vec<u8> {
+    let out = Vec.filled<u8>(256u64, 0u8)
+    out[0u64] = 0x7fu8; out[1u64] = 69u8; out[2u64] = 76u8; out[3u64] = 70u8
+    out[4u64] = 2u8; out[5u64] = 1u8; out[6u64] = 1u8
+    test_set_u16_le(mut out, 16u64, 3u16)   // ET_DYN (PIE executable)
+    test_set_u16_le(mut out, 18u64, 62u16)  // EM_X86_64
+    let tag: [u8] = "psychoengine-linux-x64-player"
+    for i in 0u64..tag.len() { out[128u64 + i] = tag[i] }
+    out
+}
+
+/// Builds a valid minimal PE32+ x64 GUI (`subsystem == 2`) executable with `.text` and `.rsrc`
+/// sections and space in the header for `brand_windows_pe` to append a branded `.rsrc` section.
+priv fn test_make_pe32plus_x64_gui() -> Vec<u8> {
+    // DOS header (0..0x80), PE sig + COFF (0x80..0x98), Optional PE32+ header (0x98..0x188 = 240 B),
+    // Section table starts at 0x188 with 2 sections (80 B -> ends at 0x1D8), room for 3rd section before 0x200!
+    // Section 1 (.text): RVA 0x1000, VSize 0x100, RawPtr 0x200, RawSize 0x200
+    // Section 2 (.rsrc): RVA 0x2000, VSize 0x100, RawPtr 0x400, RawSize 0x200 (empty/placeholder)
+    let out = Vec.filled<u8>(0x600u64, 0u8)
+    // DOS header
+    out[0u64] = 77u8; out[1u64] = 90u8 // "MZ"
+    test_set_u32_le(mut out, 60u64, 0x80u32) // e_lfanew = 0x80
+
+    // PE signature + COFF header at 0x80
+    out[0x80u64] = 80u8; out[0x81u64] = 69u8; out[0x82u64] = 0u8; out[0x83u64] = 0u8 // "PE\0\0"
+    test_set_u16_le(mut out, 0x84u64, 0x8664u16) // Machine: AMD64
+    test_set_u16_le(mut out, 0x86u64, 2u16)      // NumberOfSections: 2 (.text, .rsrc)
+    test_set_u16_le(mut out, 0x94u64, 240u16)    // SizeOfOptionalHeader: 240 (PE32+)
+    test_set_u16_le(mut out, 0x96u64, 0x0022u16) // Characteristics: EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+
+    // Optional header at 0x98
+    let opt: u64 = 0x98u64
+    test_set_u16_le(mut out, opt, 0x020bu16)           // Magic: PE32+
+    test_set_u32_le(mut out, opt + 4u64, 0x200u32)     // SizeOfCode
+    test_set_u32_le(mut out, opt + 8u64, 0x200u32)     // SizeOfInitializedData
+    test_set_u32_le(mut out, opt + 16u64, 0x1000u32)   // AddressOfEntryPoint
+    test_set_u32_le(mut out, opt + 32u64, 0x1000u32)   // SectionAlignment = 4096
+    test_set_u32_le(mut out, opt + 36u64, 0x200u32)    // FileAlignment = 512
+    test_set_u32_le(mut out, opt + 56u64, 0x3000u32)   // SizeOfImage
+    test_set_u32_le(mut out, opt + 60u64, 0x200u32)    // SizeOfHeaders = 512
+    test_set_u16_le(mut out, opt + 68u64, 2u16)        // Subsystem: IMAGE_SUBSYSTEM_WINDOWS_GUI
+    test_set_u32_le(mut out, opt + 108u64, 16u32)      // NumberOfRvaAndSizes = 16
+
+    // Section table at 0x98 + 240 = 0x188
+    let tbl: u64 = opt + 240u64
+    let s1: [u8] = ".text"
+    for i in 0u64..s1.len() { out[tbl + i] = s1[i] }
+    test_set_u32_le(mut out, tbl + 8u64, 0x100u32)     // VirtualSize
+    test_set_u32_le(mut out, tbl + 12u64, 0x1000u32)   // VirtualAddress
+    test_set_u32_le(mut out, tbl + 16u64, 0x200u32)    // SizeOfRawData
+    test_set_u32_le(mut out, tbl + 20u64, 0x200u32)    // PointerToRawData
+    test_set_u32_le(mut out, tbl + 36u64, 0x60000020u32)
+
+    let s2: [u8] = ".rsrc"
+    let r2 = tbl + 40u64
+    for i in 0u64..s2.len() { out[r2 + i] = s2[i] }
+    test_set_u32_le(mut out, r2 + 8u64, 0x100u32)      // VirtualSize
+    test_set_u32_le(mut out, r2 + 12u64, 0x2000u32)    // VirtualAddress
+    test_set_u32_le(mut out, r2 + 16u64, 0x200u32)     // SizeOfRawData
+    test_set_u32_le(mut out, r2 + 20u64, 0x400u32)     // PointerToRawData
+    test_set_u32_le(mut out, r2 + 36u64, 0x40000040u32)
+
+    // Non-zero code/resource bytes so we can verify neither was modified
+    out[0x200u64] = 0xc3u8 // ret
+    out[0x400u64] = 0x55u8
+    out
+}
+
+priv fn test_write_player_dir(dir: str, target: DesktopTarget, bin: [u8], notices_text: str) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(dir) catch { _ => return .Err(EngineFault.new("io_error", "mkdir failed")) }
+    let bin_vec = Vec.with_capacity<u8>(bin.len())
+    bin_vec.push_bytes(bin)
+    let notices_vec = std.bytes.of_str(notices_text)
+    let bin_sha = pe_codec.sha256(bin)
+    let not_sha = pe_codec.sha256(notices_vec.view_of())
+    std.sys.Fs.write("${dir}/${target.player_filename()}", bin_vec) catch {
+        _ => return .Err(EngineFault.new("io_error", "write player failed"))
+    }
+    std.sys.Fs.write("${dir}/${NATIVE_NOTICES_FILENAME}", notices_vec) catch {
+        _ => return .Err(EngineFault.new("io_error", "write notices failed"))
+    }
+    let receipt = "{\"schema\":1,\"target\":\"${target.label()}\",\"version\":\"${ENGINE_VERSION}\",\"sha256\":\"${bin_sha}\",\"noticesSha256\":\"${not_sha}\"}\n"
+    std.sys.Fs.write("${dir}/psychoengine-player.json", std.bytes.of_str(receipt)) catch {
+        _ => return .Err(EngineFault.new("io_error", "write receipt failed"))
+    }
+    .Ok(())
+}
+
+priv fn test_contains_bytes(haystack: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() { return false }
+    let limit = haystack.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        if haystack[i] == needle[0u64] {
+            let ok = true
+            for j in 1u64..needle.len() {
+                if haystack[i + j] != needle[j] { ok = false; break }
+            }
+            if ok { return true }
+        }
+    }
+    false
+}
+
+priv fn test_utf16le_bytes(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out = Vec.with_capacity<u8>(b.len() * 2u64)
+    for i in 0u64..b.len() {
+        out.push(b[i]); out.push(0u8)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 1. Real Material Baking (`materials.blood`): MAT1 + MVP1 + MLB1 (No Fixed Colors!)
+// ---------------------------------------------------------------------------
+
+test "export_real_material_baking_distinct_mat1_mvp1_and_mlb1" {
+    provide { std.sys.SystemFs } {
+        let root = "/tmp/pe-export-test-materials"
+        let _ = try std.sys.Fs.remove_tree(root)
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        assert (try std.sys.Fs.make_dir_all(root)).is_ok()
+
+        let p = Project.blank("mat-bake-demo", "Material Bake Demo")
+        let crimson = "{\"color\":\"#d83020\",\"roughness\":0.15,\"metallic\":0.95,\"wetness\":0.9,\"opacity\":1.0,\"emission\":0.0}"
+        let moss = "{\"color\":\"#2c8c3e\",\"roughness\":0.88,\"metallic\":0.0,\"wetness\":0.3,\"opacity\":1.0,\"emission\":0.0}"
+        assert p.put_record("materials/crimson-metal.json", .Some(crimson)) is .Ok(_)
+        assert p.put_record("materials/moss-stone.json", .Some(moss)) is .Ok(_)
+
+        // 1. Bake crimson-metal to real MAT1 + MVP1 virtual texture stream (edge 1024 + virtual_texture -> virtual pages!)
+        let opts1 = BakeMaterialOptions {
+            edge: 1024u32
+            time: 0.0f32
+            wetness: 0.9f32
+            tile_scale: 1.0f32
+            virtual_texture: true
+            slot: .Some(2u32)
+        }
+        let b1 = match bake_project_material(.Some(root.clone()), mut p, "crimson-surface", "crimson-metal", opts1, false, pe_codec.SortedMap.new<Vec<u8>>()) {
+            .Ok(r) => move r
+            .Err(f) => { std.test.assert_eq(f.message, "", "bake crimson-metal failed"); return }
+        }
+        assert b1.slot == 2u32 && b1.edge == 1024u32 && b1.is_virtual && b1.virtual_pages > 0u64
+        assert b1.mat1_bytes.len() > 512u64 && b1.bc7_bytes > 0u64 && b1.astc_bytes > 0u64 && b1.etc2_bytes > 0u64
+        assert p.assets.contains("crimson-surface")
+
+        // Verify the persisted MAT1 + MVP1 file parses cleanly and decodes red-dominant albedo!
+        let surf_path = "${root}/${canonical_asset_source(b1.digest, "surface")}"
+        let surf_bytes = std.sys.Fs.read(surf_path) catch { _ => { assert false; return } }
+        let stream = art.parse_material_stream(surf_bytes.view_of()) catch { _ => { assert false; return } }
+        assert stream.len() >= 3u64
+        let tile = art.decode_material_tile(surf_bytes.view_of(), stream[0u64]) catch { _ => { assert false; return } }
+        assert tile.edge == 64u32 && tile.color.len() == 64u64 * 64u64 * 4u64
+        let r0 = tile.color[0u64]
+        let g0 = tile.color[1u64]
+        let b0 = tile.color[2u64]
+        assert r0 > g0 + 60u8 && r0 > b0 + 60u8
+        let vpages = art.stream_virtual_pages(surf_bytes.view_of()) catch { _ => { assert false; return } }
+        assert vpages.len() > 0u64
+        assert (try art.check_virtual_pages(vpages.view_of(), stream[0u64].flags)).is_ok()
+
+        // 2. Bake moss-stone -> must produce completely DIFFERENT MAT1 & MLB1 digests!
+        let opts2 = BakeMaterialOptions {
+            edge: 512u32
+            time: 0.0f32
+            wetness: 0.3f32
+            tile_scale: 1.0f32
+            virtual_texture: false
+            slot: .Some(3u32)
+        }
+        let b2 = match bake_project_material(.Some(root.clone()), mut p, "moss-surface", "moss-stone", opts2, false, pe_codec.SortedMap.new<Vec<u8>>()) {
+            .Ok(r) => move r
+            .Err(f) => { std.test.assert_eq(f.message, "", "bake moss-stone failed"); return }
+        }
+        assert b2.digest != b1.digest
+        assert b2.bc7_digest != b1.bc7_digest
+
+        // 3. Create a MaterialInstance referencing `crimson-surface` as `baseSurface` and tinting it!
+        let inst = "{\"parent\":\"crimson-metal\",\"color\":\"#30d0b0\",\"roughness\":0.45,\"wetness\":0.6,\"baseSurface\":\"crimson-surface\"}"
+        assert p.put_record("material-instances/tinted-metal.json", .Some(inst)) is .Ok(_)
+        let opts3 = BakeMaterialOptions.default_with(512u32)
+        let b3 = match bake_project_material(.Some(root.clone()), mut p, "tinted-surface", "tinted-metal", opts3, true, pe_codec.SortedMap.new<Vec<u8>>()) {
+            .Ok(r) => move r
+            .Err(f) => { std.test.assert_eq(f.message, "", "bake tinted-metal failed"); return }
+        }
+        assert b3.bc7_digest != b1.bc7_digest && b3.bc7_digest != b2.bc7_digest
+        assert b3.digest != b1.digest && b3.digest != b2.digest
+
+        // 4. Verify `handle_material_bake_op` JSON entrypoint works both for real materials and direct MLB1 bake!
+        let op_args = object_value("{\"material\":\"crimson-metal\",\"id\":\"op-baked\",\"edge\":512,\"dryRun\":true}")
+        let op_json = match handle_material_bake_op(.Some(root.clone()), mut p, op_args) {
+            .Ok(j) => j
+            .Err(f) => { std.test.assert_eq(f.message, "", "handle_material_bake_op failed"); return }
+        }
+        assert op_json.contains("\"bc7Digest\":") && op_json.contains("\"digest\":") && op_json.contains("\"astcBytes\":")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Real Fixtures (`tests/fixtures/first-game` & `tests/fixtures/bell-yard`) through `export_web_project`
+// ---------------------------------------------------------------------------
+
+test "export_web_real_fixtures_first_game_and_bell_yard_with_player_ui_and_zip" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe.ffi.codecs.CodecsRaw } {
+        let tmp = "/tmp/pe-export-test-fixtures"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        assert (try std.sys.Fs.make_dir_all(tmp)).is_ok()
+
+        let fixtures: [(str, str, bool); 2] = [
+            ("first-game", "tests/fixtures/first-game", false),
+            ("bell-yard", "tests/fixtures/bell-yard", true),
+        ]
+        for fi in 0u64..2u64 {
+            let (name, fdir, expect_ui) = fixtures[fi]
+            let p = match read_project_dir(fdir) {
+                .Ok(proj) => move proj
+                .Err(f) => { std.test.assert_eq(f.message, "", "read_project_dir failed"); return }
+            }
+            let out_dir = "${tmp}/${name}-web"
+            let zip_path = "${tmp}/${name}-web.zip"
+            let req = WebExportRequest.defaults(fdir, out_dir)
+            req.engine_home = .Some(".")
+            req.zip_output = .Some(zip_path.clone())
+
+            let rep = match export_web_project(p, req) {
+                .Ok(r) => move r
+                .Err(f) => { std.test.assert_eq(f.message, "", "export_web_project ${name} failed"); return }
+            }
+            assert is_valid_build_id(rep.build_id)
+            assert rep.has_interface == expect_ui && rep.has_player_wasm
+            assert rep.cooked_scripts >= 1u64
+            assert rep.zip_bytes > 100000u64
+
+            // Verify real browser player wasm + js + keep.mjs + notices exist
+            let app_dir = "${out_dir}/app-${rep.build_id}"
+            let wasm = std.sys.Fs.read("${app_dir}/player_bg.wasm") catch { _ => { assert false; return } }
+            assert wasm.len() > 1000000u64 && wasm[0u64] == 0u8 && wasm[1u64] == 97u8 && wasm[2u64] == 115u8 && wasm[3u64] == 109u8
+            assert (std.sys.Fs.exists("${app_dir}/player.js") catch { _ => false })
+            assert (std.sys.Fs.exists("${app_dir}/main.mjs") catch { _ => false })
+            assert (std.sys.Fs.exists("${app_dir}/runtime.mjs") catch { _ => false })
+            assert (std.sys.Fs.exists("${app_dir}/keep.mjs") catch { _ => false })
+
+            // Verify real cooked scenery parses via `art.Catalogue.read`
+            let sc_bytes = std.sys.Fs.read("${app_dir}/scenery.json") catch { _ => { assert false; return } }
+            let cat = art.Catalogue.read(sc_bytes.view_of()) catch { _ => { assert false; return } }
+            assert cat.scene.pages.len() >= 1u64
+            if expect_ui { assert cat.models.len() >= 1u64 }
+            let fmesh = std.sys.Fs.read("${app_dir}/scenery/foundation.mesh") catch { _ => { assert false; return } }
+            assert fmesh.len() >= 16u64
+            if expect_ui { assert fmesh.len() > 32u64 }
+
+            // Verify arcade shell (`style.css`) vs portable UI (`interface.pui` roundtrip via `interface.Package.open_pui`)!
+            if expect_ui {
+                let pui_bytes = std.sys.Fs.read("${app_dir}/interface.pui") catch { _ => { assert false; return } }
+                let ui_pkg = interface.Package.open_pui(pui_bytes.view_of()) catch { _ => { assert false; return } }
+                assert ui_pkg.code.len() > 10u64 && ui_pkg.fonts.faces.len() >= 1u64
+            } else {
+                assert (std.sys.Fs.exists("${app_dir}/style.css") catch { _ => false })
+            }
+
+            // Verify real pure-Venom scripts (zero Psychoscript!)
+            let orders = std.sys.Fs.read_text("${app_dir}/orders.venom") catch { _ => "" }
+            assert orders.contains("PsychoEngine Pure-Venom Orders Bundle")
+            assert !(std.sys.Fs.exists("${app_dir}/orders.psbc") catch { _ => true })
+
+            // Verify PKZIP archive extraction & manifest SHA-256 parity
+            let zraw = std.sys.Fs.read(zip_path) catch { _ => { assert false; return } }
+            let zfiles = match read_zip_archive(zraw.view_of()) {
+                .Ok(m) => move m
+                .Err(_) => { assert false; return }
+            }
+            let zman = match zfiles.get_view("manifest.json") { .Some(v) => v.view_of(), .None => { assert false; return } }
+            assert pe_codec.sha256(zman) == rep.manifest_sha256
+
+            // Verify strict & hosted verification + tamper rejection
+            assert verify_web_export_dir(out_dir, .None, true, .None) is .Ok(_)
+            let _ = try std.sys.Fs.remove("${out_dir}/index.html.gz")
+            assert verify_web_export_dir(out_dir, .None, true, .None) is .Err(_)
+            let hosted = match verify_web_export_dir(out_dir, .Some(ExportOptions.default()), true, .None) {
+                .Ok(v) => move v
+                .Err(_) => { assert false; return }
+            }
+            assert hosted.hosted && hosted.omitted_gzip == 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Multi-Asset Project (VMD1 + MAT1 Surface + WAV + Real TTF/PNG UI) + Incremental Reuse + Cache Continuity + Compressed-Only
+// ---------------------------------------------------------------------------
+
+test "export_web_multi_asset_vmd1_surface_audio_ui_incremental_reuse_and_compressed_only" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe.ffi.codecs.CodecsRaw } {
+        let tmp = "/tmp/pe-export-test-multi"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        let proj_dir = "${tmp}/project"
+        assert (try std.sys.Fs.make_dir_all("${proj_dir}/assets/data")).is_ok()
+
+        let p = Project.blank("multi-asset", "Multi Asset Arena")
+
+        // 1. Real VMD1 model with base + detail LOD + embedded MAT1 texture
+        let vmd = match test_make_vmd1_model() { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let vmd_d = pe_codec.digest(vmd.view_of())
+        let vmd_src = canonical_asset_source(vmd_d, "model")
+        assert (try std.sys.Fs.write("${proj_dir}/${vmd_src}", vmd)).is_ok()
+        let _ = import_asset_bytes(mut p, "watchtower", "model", vmd.view_of(), "tester", "MIT", true, "{}")
+
+        // 2. Real baked MAT1 surface on slot 2
+        let surf_mat = "{\"color\":\"#9a8b7a\",\"roughness\":0.78,\"metallic\":0.05,\"wetness\":0.4,\"opacity\":1.0,\"emission\":0.0}"
+        assert p.put_record("materials/cobble.json", .Some(surf_mat)) is .Ok(_)
+        let bake_opts = BakeMaterialOptions {
+            edge: 512u32
+            time: 0.0f32
+            wetness: 0.4f32
+            tile_scale: 1.0f32
+            virtual_texture: false
+            slot: .Some(2u32)
+        }
+        match bake_project_material(.Some(proj_dir.clone()), mut p, "cobble-surface", "cobble", bake_opts, false, pe_codec.SortedMap.new<Vec<u8>>()) {
+            .Ok(_) => {}
+            .Err(f) => { std.test.assert_eq(f.message, "", "bake cobble failed"); return }
+        }
+
+        // 3. Real 16-bit PCM WAV audio asset referenced in play.audio.cues
+        let wav = test_make_pcm_wav(2400u64)
+        let wav_d = pe_codec.digest(wav.view_of())
+        let wav_src = canonical_asset_source(wav_d, "wav")
+        assert (try std.sys.Fs.write("${proj_dir}/${wav_src}", wav)).is_ok()
+        let _ = import_asset_bytes(mut p, "chime-snd", "wav", wav.view_of(), "tester", "MIT", true, "{\"cue\":\"chime\"}")
+
+        // 4. Real TTF font (`tests/fixtures/folio.ui/Hack-Regular.ttf`) + Real PNG (`tests/fixtures/folio.ui/frame.png`)
+        let ttf = std.sys.Fs.read("tests/fixtures/folio.ui/Hack-Regular.ttf") catch { _ => { assert false; return } }
+        let ttf_d = pe_codec.digest(ttf.view_of())
+        let ttf_src = canonical_asset_source(ttf_d, "ttf")
+        assert (try std.sys.Fs.write("${proj_dir}/${ttf_src}", ttf)).is_ok()
+        let _ = import_asset_bytes(mut p, "hud-font", "ttf", ttf.view_of(), "tester", "MIT", true, "{}")
+
+        let png = std.sys.Fs.read("tests/fixtures/folio.ui/frame.png") catch { _ => { assert false; return } }
+        let png_d = pe_codec.digest(png.view_of())
+        let png_src = canonical_asset_source(png_d, "png")
+        assert (try std.sys.Fs.write("${proj_dir}/${png_src}", png)).is_ok()
+        let _ = import_asset_bytes(mut p, "hud-frame", "png", png.view_of(), "tester", "MIT", true, "{\"interface\":true}")
+
+        // Attach entities + audio cues + UI referencing real font & image
+        let game_v = value_or_empty(p.files, "game.json")
+        set_member(mut game_v, "play", object_value("{\"state\":{},\"controls\":{\"move\":false},\"audio\":{\"cues\":{\"chime\":{\"file\":\"chime-snd\",\"bus\":\"sfx\"}}}}"))
+        assert p.put_record("game.json", .Some(std.json.encode<std.json.Value>(game_v))) is .Ok(_)
+
+        let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Cam\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,4,10],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Camera\":{\"target\":[0,1,0],\"fov\":52}}},{\"id\":\"tower\",\"name\":\"Tower\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,0,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Visual\":{\"kind\":\"model\",\"asset\":\"watchtower\",\"size\":[1,1,1]}}},{\"id\":\"crate\",\"name\":\"Crate\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[3,0.5,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Visual\":{\"kind\":\"box\",\"size\":[1,1,1],\"color\":\"#cc4422\"}}}]}"
+        assert p.put_record("scenes/main.scene.json", .Some(scene_json.clone())) is .Ok(_)
+        assert p.put_record("ui/config.json", .Some("{\"version\":1,\"fonts\":{\"system\":\"hud-font\",\"mono\":\"builtin:mono\"},\"images\":{\"frame\":\"hud-frame\"},\"initial\":{\"score\":0}}")) is .Ok(_)
+        assert p.put_record("ui/game.css", .Some(".hud { padding: 8px; color: #ffffff; }")) is .Ok(_)
+        assert p.put_record("ui/game.jsx", .Some("function handle(e,s,u){}\nfunction view(ui){ return <screen id=\"hud\"><box class=\"hud\"><text>Score</text></box></screen> }\n")) is .Ok(_)
+        assert write_project_dir(proj_dir, p) is .Ok(_)
+
+        // Build 1: Full real export with frontend
+        let dist1 = "${tmp}/dist1"
+        let req1 = WebExportRequest.defaults(proj_dir, dist1)
+        req1.engine_home = .Some(".")
+        let rep1 = match export_web_project(p, req1) {
+            .Ok(r) => move r
+            .Err(f) => { std.test.assert_eq(f.message, "", "multi-asset export 1 failed"); return }
+        }
+        assert rep1.cooked_models >= 2u64      // watchtower VMD1 + box primitive
+        assert rep1.cooked_materials >= 1u64   // embedded model texture + cobble surface
+        assert rep1.cooked_audio == 1u64       // audio/chime-snd.wav
+        assert rep1.cooked_scripts >= 1u64
+        assert rep1.has_interface && rep1.has_player_wasm
+
+        let app1 = "${dist1}/app-${rep1.build_id}"
+        assert (std.sys.Fs.exists("${app1}/materials/coarse.mat") catch { _ => false })
+        assert (std.sys.Fs.exists("${app1}/audio/chime-snd.wav") catch { _ => false })
+        let m1_txt = std.sys.Fs.read_text("${dist1}/manifest.json") catch { _ => "" }
+        assert m1_txt.contains("\"audioLimits\":")
+        let pui1 = std.sys.Fs.read("${app1}/interface.pui") catch { _ => { assert false; return } }
+        let pkg1 = interface.Package.open_pui(pui1.view_of()) catch { _ => { assert false; return } }
+        assert pkg1.images.len() == 1u64 && pkg1.fonts.faces.len() == 2u64
+
+        // Build 2: Change ONLY crate color -> incremental reuse + browser Cache Storage continuity (commit 498759fe2)!
+        let p2 = p.clone_project()
+        let scene2 = scene_json.replace("#cc4422", "#2288ee")
+        assert p2.put_record("scenes/main.scene.json", .Some(scene2)) is .Ok(_)
+        let dist2 = "${tmp}/dist2"
+        let req2 = WebExportRequest.defaults(proj_dir, dist2)
+        req2.engine_home = .Some(".")
+        req2.previous_dir = .Some(dist1.clone())
+        let rep2 = match export_web_project(p2, req2) {
+            .Ok(r) => move r
+            .Err(_) => { assert false; return }
+        }
+        assert rep2.build_id != rep1.build_id
+        // Reuse hit on player_bg.wasm, player.js, interface.pui, scenery, audio, etc.!
+        let rsum = match parse_json_obj(rep2.reuse_summary_json) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let hits = match j_opt_u64(rsum, "files", 0u64) { .Ok(n) => n, .Err(_) => 0u64 }
+        let linked = match j_opt_u64(rsum, "linkedFiles", 0u64) { .Ok(n) => n, .Err(_) => 0u64 }
+        let misses = match j_opt_u64(rsum, "failedCopies", 99u64) { .Ok(n) => n, .Err(_) => 99u64 }
+        assert hits >= 3u64 && linked == hits && misses == 0u64
+
+        // Browser Cache Storage continuity report (commit 498759fe2): unchanged files stay cached, world.json evicted!
+        let .Some(cc_json) = rep2.cache_continuity_json else { assert false; return }
+        let ccv = match parse_json_obj(cc_json) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let kept_files = match j_opt_u64(ccv, "keptFiles", 0u64) { .Ok(n) => n, .Err(_) => 0u64 }
+        let evicted_files = match j_opt_u64(ccv, "evictedFiles", 0u64) { .Ok(n) => n, .Err(_) => 0u64 }
+        assert kept_files >= 5u64 && evicted_files >= 1u64
+
+        // Build 3: Corrupt one cached file in dist1 -> reuse safely detects corruption (`failedCopies >= 1`) and still outputs valid verified build!
+        let corrupt_target = "${app1}/player.js"
+        assert (try std.sys.Fs.write(corrupt_target, std.bytes.of_str("corrupted!"))).is_ok()
+        let dist3 = "${tmp}/dist3"
+        let req3 = WebExportRequest.defaults(proj_dir, dist3)
+        req3.engine_home = .Some(".")
+        req3.previous_dir = .Some(dist1.clone())
+        let rep3 = match export_web_project(p2, req3) {
+            .Ok(r) => move r
+            .Err(_) => { assert false; return }
+        }
+        assert rep3.build_id == rep2.build_id
+        let rsum3 = match parse_json_obj(rep3.reuse_summary_json) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let misses3 = match j_opt_u64(rsum3, "failedCopies", 0u64) { .Ok(n) => n, .Err(_) => 0u64 }
+        assert misses3 >= 1u64
+
+        // Build 4: `copy_web_export_dir` with `compressed_only: true` + `mark_debug_draw_dir`!
+        let dist_br = "${tmp}/dist-br-only"
+        let br_opts = ExportOptions { compressed_only: true, max_file_bytes: .None, originals_only: false, enable_brotli: true }
+        let (br_proof, converted) = match copy_web_export_dir(dist2, dist_br, br_opts) {
+            .Ok(x) => move x
+            .Err(_) => { assert false; return }
+        }
+        assert converted >= 1u64 && br_proof.build_id == rep2.build_id
+        assert !(std.sys.Fs.exists("${dist_br}/app-${rep2.build_id}/player_bg.wasm") catch { _ => true })
+        assert (std.sys.Fs.exists("${dist_br}/app-${rep2.build_id}/player_bg.wasm.br") catch { _ => false })
+
+        let dd_proof = match mark_debug_draw_dir(dist_br, .None) {
+            .Ok(v) => move v
+            .Err(_) => { assert false; return }
+        }
+        assert dd_proof.build_id == rep2.build_id && dd_proof.manifest_sha256 != br_proof.manifest_sha256
+        let dd_manifest = std.sys.Fs.read_text("${dist_br}/manifest.json") catch { _ => "" }
+        assert dd_manifest.contains("\"debugDraw\":true")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Desktop Export Matrix (`macos-arm64`, `linux-x64`, `windows-x64`) + PE Branding + `.app` + Native ZIP
+// ---------------------------------------------------------------------------
+
+test "export_desktop_shipping_matrix_macos_linux_windows_pe_branding_and_native_zip" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe.ffi.codecs.CodecsRaw } {
+        let tmp = "/tmp/pe-export-test-desktop"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        let proj_dir = "${tmp}/bell-yard-copy"
+        assert (try std.sys.Fs.make_dir_all("${proj_dir}/assets")).is_ok()
+
+        // Load real `tests/fixtures/bell-yard` and add `game.release` + non-square 96x64 PNG icon!
+        let p = match read_project_dir("tests/fixtures/bell-yard") {
+            .Ok(proj) => move proj
+            .Err(_) => { assert false; return }
+        }
+        let game_v = value_or_empty(p.files, "game.json")
+        set_member(mut game_v, "release", object_value("{\"version\":\"2.7.1-beta.3\",\"company\":\"Two Lamps\",\"copyright\":\"© 2026 Two Lamps\",\"icon\":\"assets/game-icon.png\"}"))
+        assert p.put_record("game.json", .Some(std.json.encode<std.json.Value>(game_v))) is .Ok(_)
+        assert write_project_dir(proj_dir, p) is .Ok(_)
+        let icon_bytes = test_make_png(96u32, 64u32, 240u8, 60u8, 30u8, 255u8)
+        assert icon_bytes.len() > 64u64
+        assert (try std.sys.Fs.write("${proj_dir}/assets/game-icon.png", icon_bytes)).is_ok()
+
+        // --- A. macOS arm64 using REAL Mach-O arm64 `psychoengine-player` + `.app` bundle + 10-member `.icns` + `codesign` + `export_native_zip`! ---
+        // Stage a clean Mach-O arm64 player in fake_home by sanitizing any `fn path_trace(` stub string in a temp copy of `target/native/psychoengine-player`
+        // (and verify `find_verified_desktop_player` rejects an authoring-tainted player!).
+        let fake_home = "${tmp}/fake-home"
+        let mac_target = DesktopTarget { os: .Macos, arm64: true }
+        let real_mac_bin = std.sys.Fs.read("target/native/psychoengine-player") catch { _ => { assert false; return } }
+        let real_mac_notices = std.sys.Fs.read_text("target/native/NATIVE-THIRD-PARTY-NOTICES.txt") catch { _ => "PsychoEngine desktop player\n" }
+        // Confirm authoring-leak security gate rejects players containing `fn path_trace(`!
+        if !scan_authoring_markers(real_mac_bin.view_of()).is_clean() {
+            assert find_verified_desktop_player(".", .Some(mac_target), .None) is .Err(EngineFault { code: "authoring_leak", .. })
+        }
+        let clean_mac_bin = Vec.with_capacity<u8>(real_mac_bin.len())
+        clean_mac_bin.push_bytes(real_mac_bin.view_of())
+        let pat: [u8] = "fn path_trace("
+        let rep_pat: [u8] = "fn path_clean("
+        let ci: u64 = 0u64
+        while ci + pat.len() <= clean_mac_bin.len() {
+            if clean_mac_bin[ci] == pat[0u64] {
+                let hit = true
+                for k in 1u64..pat.len() { if clean_mac_bin[ci + k] != pat[k] { hit = false; break } }
+                if hit {
+                    for k in 0u64..pat.len() { clean_mac_bin[ci + k] = rep_pat[k] }
+                    ci += pat.len()
+                    continue
+                }
+            }
+            ci += 1u64
+        }
+        assert scan_authoring_markers(clean_mac_bin.view_of()).is_clean()
+        assert test_write_player_dir(mac_target.player_folder(fake_home), mac_target, clean_mac_bin.view_of(), real_mac_notices) is .Ok(_)
+
+        let mac_app_dir = "${tmp}/out-macos-app"
+        let mac_opts = NativeExportOptions.defaults(proj_dir, mac_app_dir)
+        mac_opts.target = .Some(mac_target)
+        mac_opts.engine_home = .Some(fake_home.clone())
+        mac_opts.app_bundle = true
+        let mac_rep = match export_native_project(p, mac_opts) {
+            .Ok(r) => move r
+            .Err(f) => { std.test.assert_eq(f.message, "", "macos export_native_project failed"); return }
+        }
+        assert mac_rep.target == "macos-arm64" && mac_rep.icon == "game" && mac_rep.version == .Some("2.7.1-beta.3")
+        let .Some(app_path) = mac_rep.app else { assert false; return }
+        assert app_path.ends_with("bell-yard.app")
+
+        // Verify Info.plist, 10-member icon.icns, squared 96x96 desktop/icon.png, and local-native manifest!
+        let plist = std.sys.Fs.read_text("${app_path}/Contents/Info.plist") catch { _ => "" }
+        assert plist.contains("<key>CFBundleShortVersionString</key><string>2.7.1</string>")
+        assert plist.contains("<key>CFBundleIconFile</key><string>icon.icns</string>")
+        assert plist.contains("<key>NSHumanReadableCopyright</key><string>© 2026 Two Lamps</string>")
+
+        let icns = std.sys.Fs.read("${app_path}/Contents/Resources/icon.icns") catch { _ => { assert false; return } }
+        assert icns.len() > 1000u64 && icns[0u64] == 105u8 && icns[1u64] == 99u8 && icns[2u64] == 110u8 && icns[3u64] == 115u8
+        let icns_tags = pe_codec.SortedMap.new<bool>()
+        let ipos: u64 = 8u64
+        while ipos + 8u64 <= icns.len() {
+            let tag = std.text.from_utf8_lossy(icns[ipos..(ipos + 4u64)])
+            let mlen = (icns[ipos + 4u64].to_u64() << 24u64) | (icns[ipos + 5u64].to_u64() << 16u64) | (icns[ipos + 6u64].to_u64() << 8u64) | icns[ipos + 7u64].to_u64()
+            let _ = icns_tags.insert(tag, true)
+            ipos += mlen
+        }
+        assert icns_tags.len() == 10u64 && icns_tags.contains("icp4") && icns_tags.contains("ic10")
+
+        let content_dir = "${app_path}/Contents/Resources/content"
+        let sq_png = std.sys.Fs.read("${content_dir}/desktop/icon.png") catch { _ => { assert false; return } }
+        let sq_img = art.png_decode_rgba(sq_png.view_of()) catch { _ => { assert false; return } }
+        assert sq_img.width == 96u32 && sq_img.height == 96u32
+
+        let nman = match parse_json_obj(std.sys.Fs.read_text("${content_dir}/manifest.json") catch { _ => "{}" }) {
+            .Ok(v) => move v
+            .Err(_) => { assert false; return }
+        }
+        assert j_opt_str(nman, "kind") == .Some("local-native")
+        match nman.get_view("files") {
+            .Some(.Object { keys, .. }) => {
+                let has_world = false
+                let has_pui = false
+                let has_orders = false
+                for i in 0u64..keys.len() {
+                    assert !is_browser_only_file(keys[i])
+                    if keys[i] == "world.json" { has_world = true }
+                    if keys[i] == "interface.pui" { has_pui = true }
+                    if keys[i] == "orders.venom" { has_orders = true }
+                }
+                assert has_world && has_pui && has_orders
+            }
+            _ => { assert false; return }
+        }
+
+        // Plant OS litter `.DS_Store` and verify `export_native_zip` strips it, preserves 0o755, and is deterministic!
+        assert (try std.sys.Fs.write("${mac_app_dir}/.DS_Store", std.bytes.of_str("litter"))).is_ok()
+        let mac_zip1 = match export_native_zip(mac_app_dir, .None) {
+            .Ok(z) => move z
+            .Err(_) => { assert false; return }
+        }
+        assert mac_zip1.path.ends_with("bell-yard-2.7.1-beta.3-macos-arm64.zip")
+        assert mac_zip1.skipped.len() == 1u64
+        let mac_zip2 = match export_native_zip(mac_app_dir, .Some("${tmp}/mac-again.zip")) {
+            .Ok(z) => move z
+            .Err(_) => { assert false; return }
+        }
+        assert mac_zip2.sha256 == mac_zip1.sha256
+
+        // --- B. linux-x64 full export + USTAR TAR bundle with 0o755 executable mode! ---
+        let lin_target = DesktopTarget { os: .Linux, arm64: false }
+        let elf_bin = test_make_elf64_x64()
+        assert test_write_player_dir("${fake_home}/target/native/linux-x64", lin_target, elf_bin.view_of(), "PsychoEngine desktop player for x86_64-unknown-linux-gnu\n") is .Ok(_)
+
+        let lin_out = "${tmp}/out-linux-x64"
+        let lin_opts = NativeExportOptions.defaults(proj_dir, lin_out)
+        lin_opts.target = .Some(lin_target)
+        lin_opts.engine_home = .Some(fake_home.clone())
+        let lin_rep = match export_native_project(p, lin_opts) {
+            .Ok(r) => move r
+            .Err(_) => { assert false; return }
+        }
+        assert lin_rep.target == "linux-x64" && lin_rep.executable == "${lin_out}/bell-yard"
+        assert (std.sys.Fs.exists("${lin_out}/content/scenery.json") catch { _ => false })
+        assert (std.sys.Fs.exists("${lin_out}/content/interface.pui") catch { _ => false })
+
+        // Verify in-memory `assemble_desktop_bundle` emits valid USTAR TAR with 0o755 mode for Linux!
+        let lin_pkg = match assemble_desktop_bundle(p, lin_target, elf_bin.view_of()) {
+            .Ok(pkg) => move pkg
+            .Err(_) => { assert false; return }
+        }
+        assert lin_pkg.archive_format == "tar" && lin_pkg.executable == "bell-yard"
+        let (tar_files, tar_modes) = match read_tar_archive_with_modes(lin_pkg.archive_bytes.view_of()) {
+            .Ok(x) => move x
+            .Err(_) => { assert false; return }
+        }
+        assert tar_files.contains("bell-yard") && tar_files.contains("content/manifest.json") && tar_files.contains("content/scenery.json") && tar_files.contains("content/interface.pui")
+        assert (tar_modes.get_cloned("bell-yard") ?? 0u64) == 0o755u64
+        assert (tar_modes.get_cloned("content/manifest.json") ?? 0u64) == 0o644u64
+
+        // --- C. windows-x64 full export + real PE32+ `.rsrc` branding + `SegmentHeap` + UTF-16LE Version Info + 256px PNG icon + `export_native_zip`! ---
+        let win_target = DesktopTarget { os: .Windows, arm64: false }
+        let pe_bin = test_make_pe32plus_x64_gui()
+        assert test_write_player_dir("${fake_home}/target/native/windows-x64", win_target, pe_bin.view_of(), "PsychoEngine desktop player for x86_64-pc-windows-gnu\n") is .Ok(_)
+
+        // Reject macOS .app flag for Windows
+        let bad_app = NativeExportOptions.defaults(proj_dir, "${tmp}/bad-win-app")
+        bad_app.target = .Some(win_target)
+        bad_app.engine_home = .Some(fake_home.clone())
+        bad_app.app_bundle = true
+        assert export_native_project(p, bad_app) is .Err(_)
+
+        let win_out = "${tmp}/out-windows-x64"
+        let win_opts = NativeExportOptions.defaults(proj_dir, win_out)
+        win_opts.target = .Some(win_target)
+        win_opts.engine_home = .Some(fake_home.clone())
+        let win_rep = match export_native_project(p, win_opts) {
+            .Ok(r) => move r
+            .Err(_) => { assert false; return }
+        }
+        assert win_rep.target == "windows-x64" && win_rep.executable == "${win_out}/bell-yard.exe"
+        let branded = std.sys.Fs.read(win_rep.executable) catch { _ => { assert false; return } }
+        assert branded.len() > pe_bin.len()
+        assert identify_binary(branded.view_of()) is .Some((DesktopTarget { os: .Windows, arm64: false }, false))
+        assert pe_subsystem(branded.view_of()) == .Some(WINDOWS_SUBSYSTEM_GUI)
+        assert !pe_is_signed(branded.view_of())
+
+        // Verify old `.rsrc` renamed to `.oldrsrc`, SegmentHeap manifest embedded, UTF-16LE version strings present, and 256px PNG icon embedded!
+        let oldrsrc_tag: [u8] = ".oldrsrc"
+        let segheap_tag: [u8] = ">SegmentHeap<"
+        let png_sig: [u8; 8] = [0x89u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+        assert test_contains_bytes(branded.view_of(), oldrsrc_tag)
+        assert test_contains_bytes(branded.view_of(), segheap_tag)
+        assert test_contains_bytes(branded.view_of(), png_sig)
+        assert test_contains_bytes(branded.view_of(), test_utf16le_bytes("Two Lamps").view_of())
+        assert test_contains_bytes(branded.view_of(), test_utf16le_bytes("2.7.1-beta.3").view_of())
+        assert test_contains_bytes(branded.view_of(), test_utf16le_bytes("bell-yard.exe").view_of())
+        assert test_contains_bytes(branded.view_of(), test_utf16le_bytes("FileDescription").view_of())
+
+        // Verify Windows filename safety checks
+        let bad_names1: [str; 1] = ["assets/CON.png"]
+        let bad_names2: [str; 2] = ["content/Map.png", "content/map.png"]
+        let bad_names3: [str; 1] = ["content/bad<name>.txt"]
+        assert check_windows_export_names(bad_names1) is .Err(_)
+        assert check_windows_export_names(bad_names2) is .Err(_)
+        assert check_windows_export_names(bad_names3) is .Err(_)
+
+        // Verify `export_native_zip` on Windows export & tamper detection!
+        let win_zip = match export_native_zip(win_out, .None) {
+            .Ok(z) => move z
+            .Err(_) => { assert false; return }
+        }
+        assert win_zip.path.ends_with("bell-yard-2.7.1-beta.3-windows-x64.zip") && win_zip.signed == .Some(false)
+        // Tampering with content/orders.venom must cause export_native_zip to reject!
+        assert (try std.sys.Fs.write("${win_out}/content/orders.venom", std.bytes.of_str("tampered"))).is_ok()
+        assert export_native_zip(win_out, .Some("${tmp}/tampered.zip")) is .Err(_)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Blob Store Asset Resolution (`.engine/blobs/<digest>` + `assets/data/` fallback) & Streamed Audio
+// ---------------------------------------------------------------------------
+
+test "export_web_resolves_engine_blobs_without_assets_data_and_cooks_streamed_audio" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe.ffi.codecs.CodecsRaw } {
+        let tmp = "/tmp/pe-export-test-blobs"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        let proj_dir = "${tmp}/project"
+        assert (try std.sys.Fs.make_dir_all("${proj_dir}/.engine/blobs")).is_ok()
+
+        let p = Project.blank("blob-only", "Blob Only Arena")
+
+        // 1. VMD1 model stored ONLY in `.engine/blobs/<digest>` (no `assets/data/` folder!)
+        let vmd = match test_make_vmd1_model() { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let vmd_d = pe_codec.digest(vmd.view_of())
+        assert (try std.sys.Fs.write("${proj_dir}/.engine/blobs/${vmd_d}", vmd)).is_ok()
+        let .Ok(vmd_rec) = import_asset_bytes(mut p, "crown", "model", vmd.view_of(), "tester", "MIT", true, "{}") else { assert false; return }
+
+        // 2. PCM WAV stored ONLY in `.engine/blobs/<digest>`
+        let wav = test_make_pcm_wav(2400u64)
+        let wav_d = pe_codec.digest(wav.view_of())
+        assert (try std.sys.Fs.write("${proj_dir}/.engine/blobs/${wav_d}", wav)).is_ok()
+        let .Ok(wav_rec) = import_asset_bytes(mut p, "source", "wav", wav.view_of(), "tester", "MIT", true, "{\"cue\":\"bed\"}") else { assert false; return }
+
+        // 3. Streamed IMA-ADPCM WAV stored ONLY in `.engine/blobs/<digest>` (`desktop_player.py::streamed`)
+        let raw_song = test_make_pcm_wav(4800u64)
+        let adpcm_file = match read_asset_file("song.wav", "wav", raw_song.view_of(), object_value("{\"stream\":true,\"cue\":\"song\"}")) {
+            .Ok(f) => move f
+            .Err(f) => { std.test.assert_eq(f.message, "", "stream cook failed"); return }
+        }
+        let .Some(adpcm_bytes) = adpcm_file.cooked else { assert false; return }
+        let adpcm_d = pe_codec.digest(adpcm_bytes.view_of())
+        assert (try std.sys.Fs.write("${proj_dir}/.engine/blobs/${adpcm_d}", adpcm_bytes)).is_ok()
+        let .Ok(_) = import_asset_bytes(mut p, "song", "wav", adpcm_bytes.view_of(), "tester", "MIT", true, std.json.encode<std.json.Value>(adpcm_file.settings)) else { assert false; return }
+
+        // 4. UI font + PNG stored ONLY in `.engine/blobs/<digest>`
+        let ttf = std.sys.Fs.read("tests/fixtures/folio.ui/Hack-Regular.ttf") catch { _ => { assert false; return } }
+        let ttf_d = pe_codec.digest(ttf.view_of())
+        assert (try std.sys.Fs.write("${proj_dir}/.engine/blobs/${ttf_d}", ttf)).is_ok()
+        let .Ok(_) = import_asset_bytes(mut p, "ui-font", "ttf", ttf.view_of(), "tester", "MIT", true, "{}") else { assert false; return }
+
+        let png = test_make_png(8u32, 8u32, 40u8, 120u8, 220u8, 255u8)
+        let png_d = pe_codec.digest(png.view_of())
+        assert (try std.sys.Fs.write("${proj_dir}/.engine/blobs/${png_d}", png)).is_ok()
+        let .Ok(_) = import_asset_bytes(mut p, "ui-pic", "png", png.view_of(), "tester", "MIT", true, "{\"interface\":true}") else { assert false; return }
+
+        // Wire scene + audio + UI
+        let game_v = value_or_empty(p.files, "game.json")
+        set_member(mut game_v, "play", object_value("{\"state\":{},\"audio\":{\"music\":{\"file\":\"song\"},\"cues\":{\"bed\":{\"file\":\"source\",\"bus\":\"music\"}}}}"))
+        assert p.put_record("game.json", .Some(std.json.encode<std.json.Value>(game_v))) is .Ok(_)
+        let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Cam\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,4,10],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Camera\":{\"target\":[0,1,0],\"fov\":52}}},{\"id\":\"crown\",\"name\":\"Crown\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,0,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Visual\":{\"kind\":\"model\",\"asset\":\"crown\",\"size\":[1,1,1]}}}]}"
+        assert p.put_record("scenes/main.scene.json", .Some(scene_json)) is .Ok(_)
+        assert p.put_record("ui/config.json", .Some("{\"version\":1,\"fonts\":{\"system\":\"ui-font\"},\"images\":{\"pic\":\"ui-pic\"},\"initial\":{}}")) is .Ok(_)
+        assert p.put_record("ui/game.css", .Some(".hud { color: #fff; }")) is .Ok(_)
+        assert p.put_record("ui/game.jsx", .Some("function handle(e,s,u){}\nfunction view(ui){ return <screen id=\"hud\"><box class=\"hud\"><text>OK</text></box></screen> }\n")) is .Ok(_)
+
+        // Verify assets/data/ does not exist at all, yet export_web_project succeeds via `.engine/blobs/`!
+        assert !(std.sys.Fs.exists("${proj_dir}/assets/data") catch { _ => true })
+        assert check_project_asset_sources(proj_dir, p) is .Ok(_)
+
+        let out_dir = "${tmp}/dist-blobs"
+        let req = WebExportRequest.defaults(proj_dir, out_dir)
+        req.include_frontend = false
+        let rep = match export_web_project(p, req) {
+            .Ok(r) => move r
+            .Err(f) => { std.test.assert_eq(f.message, "", "blob-only export_web_project failed"); return }
+        }
+        assert rep.cooked_models >= 1u64 && rep.cooked_audio == 2u64 && rep.has_interface
+        let app_dir = "${out_dir}/app-${rep.build_id}"
+        assert (std.sys.Fs.exists("${app_dir}/audio/source.wav") catch { _ => false })
+        assert (std.sys.Fs.exists("${app_dir}/audio/song.wav") catch { _ => false })
+        let m_txt = std.sys.Fs.read_text("${out_dir}/manifest.json") catch { _ => "" }
+        assert m_txt.contains("\"streamWindowSeconds\":3")
+
+        // Precedence & fallback tests:
+        // (a) Corrupt `assets/data/` copy is ignored while `.engine/blobs/<digest>` is valid (matching origin/main)
+        assert (try std.sys.Fs.make_dir_all("${proj_dir}/assets/data")).is_ok()
+        assert (try std.sys.Fs.write("${proj_dir}/${wav_rec.source}", std.bytes.of_str("corrupted"))).is_ok()
+        assert read_verified_project_asset(proj_dir, "source", wav_rec) is .Ok(_)
+
+        // (b) Removing `.engine/blobs/<digest>` falls back to `assets/data/<digest>.<ext>` (rejects corrupt, accepts valid)
+        assert (try std.sys.Fs.remove("${proj_dir}/.engine/blobs/${wav_d}")).is_ok()
+        assert read_verified_project_asset(proj_dir, "source", wav_rec) is .Err(EngineFault { code: "corrupt_asset", .. })
+        assert (try std.sys.Fs.write("${proj_dir}/${wav_rec.source}", wav)).is_ok()
+        assert read_verified_project_asset(proj_dir, "source", wav_rec) is .Ok(_)
+
+        // (c) Corrupt `.engine/blobs/<digest>` fails with `corrupt_asset`
+        assert (try std.sys.Fs.write("${proj_dir}/.engine/blobs/${vmd_d}", std.bytes.of_str("bad-blob"))).is_ok()
+        assert read_verified_project_asset(proj_dir, "crown", vmd_rec) is .Err(EngineFault { code: "corrupt_asset", .. })
+
+        // (d) Missing from BOTH `.engine/blobs/` and `assets/data/` fails with `missing_asset`
+        assert (try std.sys.Fs.remove("${proj_dir}/.engine/blobs/${vmd_d}")).is_ok()
+        assert read_verified_project_asset(proj_dir, "crown", vmd_rec) is .Err(EngineFault { code: "missing_asset", .. })
+        assert check_project_asset_sources(proj_dir, p) is .Err(EngineFault { code: "missing_asset", .. })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Multi-Level Scenery Cooking, `levels.json`, `levels/<20-hex>/scenery.json`,
+//    `detailEdge` (2048) & `virtualEdge` (4096) Isolation (`tests/e2e/first_use.py`)
+// ---------------------------------------------------------------------------
+
+priv fn test_make_quad_vmd1_with_map(name: str, move map: Vec<u8>) -> Vec<u8> {
+    let s = art.VisualStream.new()
+    let corners: [(f32, f32); 4] = [(0.0f32, 0.0f32), (1.0f32, 0.0f32), (1.0f32, 1.0f32), (0.0f32, 1.0f32)]
+    for ci in 0u64..4u64 {
+        let (x, z) = corners[ci]
+        s.vertices.push(art.ModelVertex.new(pe_math.vec3(x, 0.0f32, z), pe_math.Vec3.unit_y(), pe_math.vec2(x, z)))
+    }
+    let idxs: [u32; 6] = [0u32, 2u32, 1u32, 0u32, 3u32, 2u32]
+    for ki in 0u64..6u64 { s.indices.push(idxs[ki]) }
+
+    let m = art.Model.none()
+    m.source = name.clone()
+    m.pieces.push(art.Piece {
+        first: 0u32
+        count: 6u32
+        min: [0.0f32, 0.0f32, 0.0f32]
+        max: [1.0f32, 0.1f32, 1.0f32]
+        material: art.Finish { texture: .Some(0u32) }
+    })
+    let maps = Vec.new<Vec<u8>>()
+    maps.push(move map)
+    let mf = art.ModelFile {
+        model: move m
+        stream: move s
+        detail: art.VisualStream.new()
+        maps: move maps
+    }
+    mf.write()
+}
+
+priv fn test_make_mat1_tier_pkt(edge: u32, r: u8, g: u8, b: u8) -> Result<Vec<u8>, EngineFault> {
+    let px = edge.to_u64() * edge.to_u64()
+    let color = Vec.with_capacity<u8>(px * 3u64)
+    let response = Vec.with_capacity<u8>(px * 3u64)
+    let rest = Vec.with_capacity<u8>(px * 2u64)
+    for _ in 0u64..px {
+        color.push(r); color.push(g); color.push(b)
+        response.push(128u8); response.push(128u8); response.push(190u8)
+        rest.push(255u8); rest.push(0u8)
+    }
+    let cj = art.jpeg_encode_baseline(color.view_of(), edge, edge, 3u8, 88u32) catch {
+        _ => return .Err(EngineFault.new("cook_failed", "jpeg color encode failed"))
+    }
+    let rj = art.jpeg_encode_baseline(response.view_of(), edge, edge, 3u8, 88u32) catch {
+        _ => return .Err(EngineFault.new("cook_failed", "jpeg response encode failed"))
+    }
+    .Ok(art.write_mat1_packet(0u32, edge, art.MAT_FLAG_MODEL, cj.view_of(), rj.view_of(), std.compress.deflate.deflate_level(rest.view_of(), 1u8).view_of()))
+}
+
+priv fn test_make_detail_2048_model() -> Result<Vec<u8>, EngineFault> {
+    let map = Vec.new<u8>()
+    let edges: [u32; 4] = [64u32, 256u32, 512u32, 2048u32]
+    for ei in 0u64..4u64 {
+        let pkt = test_make_mat1_tier_pkt(edges[ei], 185u8, 120u8, 70u8)?
+        map.push_bytes(pkt.view_of())
+    }
+    .Ok(test_make_quad_vmd1_with_map("walls", move map))
+}
+
+priv fn test_make_virtual_4096_model() -> Result<Vec<u8>, EngineFault> {
+    let map = Vec.new<u8>()
+    let base_edges: [u32; 3] = [64u32, 256u32, 512u32]
+    for ei in 0u64..3u64 {
+        let pkt = test_make_mat1_tier_pkt(base_edges[ei], 70u8, 130u8, 195u8)?
+        map.push_bytes(pkt.view_of())
+    }
+    let src_edge: u32 = 16u32
+    let px = src_edge.to_u64() * src_edge.to_u64()
+    let col_rgba = Vec.with_capacity<u8>(px * 4u64)
+    let resp_rgba = Vec.with_capacity<u8>(px * 4u64)
+    for _ in 0u64..px {
+        col_rgba.push(70u8); col_rgba.push(130u8); col_rgba.push(195u8); col_rgba.push(255u8)
+        resp_rgba.push(128u8); resp_rgba.push(128u8); resp_rgba.push(190u8); resp_rgba.push(0u8)
+    }
+    let vpages = art.vt_encode_virtual_pages(4096u32, art.MAT_FLAG_MODEL, false, src_edge, src_edge, col_rgba.view_of(), resp_rgba.view_of()) catch {
+        e => return .Err(EngineFault.new("cook_failed", "virtual pages encode failed: ${e}"))
+    }
+    map.push_bytes(vpages.view_of())
+    .Ok(test_make_quad_vmd1_with_map("tiles", move map))
+}
+
+test "export_multi_level_first_use_isolation_levels_json_detail_and_virtual_edges" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe.ffi.codecs.CodecsRaw } {
+        let tmp = "/tmp/pe-export-test-first-use-levels"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        let proj_dir = "${tmp}/game"
+        assert (try std.sys.Fs.make_dir_all("${proj_dir}/.engine/blobs")).is_ok()
+
+        let p = Project.blank("first-use", "First Use Levels")
+
+        // Real VMD1 models mirroring `tests/e2e/first_use.py`:
+        // - `walls` with `textureEdge: 2048` -> `detailEdge: 2048`
+        // - `tiles` with `textureEdge: 4096` -> `virtualEdge: 4096`
+        let walls_vmd = match test_make_detail_2048_model() {
+            .Ok(v) => move v
+            .Err(f) => { std.test.assert_eq("walls model build failed", f.message, ""); return }
+        }
+        let walls_d = pe_codec.digest(walls_vmd.view_of())
+        assert (try std.sys.Fs.write("${proj_dir}/.engine/blobs/${walls_d}", walls_vmd)).is_ok()
+        let .Ok(_) = import_asset_bytes(mut p, "walls", "model", walls_vmd.view_of(), "Engine test", "MIT", true, "{\"visual\":true,\"textureEdge\":2048}") else { assert false; return }
+
+        let tiles_vmd = match test_make_virtual_4096_model() {
+            .Ok(v) => move v
+            .Err(f) => { std.test.assert_eq("tiles model build failed", f.message, ""); return }
+        }
+        let tiles_d = pe_codec.digest(tiles_vmd.view_of())
+        assert (try std.sys.Fs.write("${proj_dir}/.engine/blobs/${tiles_d}", tiles_vmd)).is_ok()
+        let .Ok(_) = import_asset_bytes(mut p, "tiles", "model", tiles_vmd.view_of(), "Engine test", "MIT", true, "{\"visual\":true,\"textureEdge\":4096}") else { assert false; return }
+
+        // Pure Venom `STEP` matching `tests/e2e/first_use.py`
+        let step_src = r#"@deterministic
+pub fn step(state: str, input: str) -> Result<str, str> {
+    let _ = state
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    if tick == 60u64 {
+        return .Ok("{\"state\":{\"n\":${tick}},\"level\":{\"to\":\"vault\"}}")
+    }
+    .Ok("{\"state\":{\"n\":${tick}}}")
+}
+"#
+        assert p.put_record("scripts/game.venom", .Some(step_src.clone())) is .Ok(_)
+
+        // Configure `hall` (initial, only camera + marker) and `vault` (tagged vault: walls + tiles)
+        let game_v = value_or_empty(p.files, "game.json")
+        set_member(mut game_v, "terrain", object_value("{\"form\":\"flat\",\"water\":\"dry\",\"turf\":\"#465566\"}"))
+        set_member(mut game_v, "play", object_value("{\"state\":{\"n\":0},\"levels\":{\"version\":1,\"initial\":\"hall\",\"shared\":[\"camera\",\"marker\"],\"scenes\":{\"hall\":{},\"vault\":{\"tags\":[\"vault\"],\"terrain\":{\"form\":\"flat\",\"water\":\"dry\",\"turf\":\"#465566\"}}}}}"))
+        assert p.put_record("game.json", .Some(std.json.encode<std.json.Value>(game_v))) is .Ok(_)
+
+        let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Camera\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,2,7],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Camera\":{\"target\":[0,2,0],\"fov\":50}}},{\"id\":\"marker\",\"name\":\"Marker\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[-3,1,-1],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Visual\":{\"kind\":\"box\",\"size\":[1,1,1],\"color\":\"#b0563a\",\"shading\":{\"family\":\"skin\"}}}},{\"id\":\"walls\",\"name\":\"Walls\",\"tags\":[\"vault\"],\"components\":{\"Transform\":{\"translation\":[0,0,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Visual\":{\"kind\":\"model\",\"asset\":\"walls\"}}},{\"id\":\"tiles\",\"name\":\"Tiles\",\"tags\":[\"vault\"],\"components\":{\"Transform\":{\"translation\":[0,0,-1],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Visual\":{\"kind\":\"model\",\"asset\":\"tiles\"}}}]}"
+        assert p.put_record("scenes/main.scene.json", .Some(scene_json)) is .Ok(_)
+
+        // 1. Disk-backed export (`build.create` / `export.web` path with real web frontend including `levels.mjs`)
+        let out_dir = "${tmp}/build"
+        let req = WebExportRequest.defaults(proj_dir, out_dir)
+        req.engine_home = .Some(".")
+        let rep = match export_web_project(p, req) {
+            .Ok(r) => move r
+            .Err(f) => { std.test.assert_eq("multi-level export_web_project failed", f.message, ""); return }
+        }
+        let app_dir = "${out_dir}/app-${rep.build_id}"
+        assert (std.sys.Fs.exists("${app_dir}/levels.mjs") catch { _ => false })
+        let vault_prefix = level_export_prefix("hall", false, "vault")
+        assert is_valid_level_folder_prefix(vault_prefix)
+
+        // Verify `levels.json` schema matches `web/runtime.mjs` + `web/levels.mjs`
+        let levels_txt = std.sys.Fs.read_text("${app_dir}/levels.json") catch { _ => "" }
+        let levels_v = match parse_json_obj(levels_txt) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        assert j_opt_u64(levels_v, "version", 0u64) == .Ok(1u64)
+        assert j_opt_str(levels_v, "initial") == .Some("hall")
+        assert levels_v.get_view("cancelInput") is .Some(.Null)
+        let .Some(sc_map) = levels_v.get_view("scenes") else { assert false; return }
+        assert j_opt_str(sc_map, "hall") == .Some("")
+        assert j_opt_str(sc_map, "vault") == .Some(vault_prefix.clone())
+
+        // Verify manifest startup flags: `levels.json` startup=true, `levels/<hex>/*` startup=false!
+        let m_txt = std.sys.Fs.read_text("${out_dir}/manifest.json") catch { _ => "" }
+        let mv = match parse_json_obj(m_txt) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let .Some(mfiles) = mv.get_view("files") else { assert false; return }
+        let .Some(lv_entry) = mfiles.get_view("levels.json") else { assert false; return }
+        assert j_opt_bool(lv_entry, "startup", false)
+        let vault_sc_key = "${vault_prefix}scenery.json"
+        let .Some(vsc_entry) = mfiles.get_view(vault_sc_key) else { assert false; return }
+        assert !j_opt_bool(vsc_entry, "startup", true)
+
+        // Verify root `scenery.json` (hall) has ZERO `detailEdge` / `virtualEdge` materials in both parsed Catalogue and raw JSON!
+        let hall_sc_bytes = std.sys.Fs.read("${app_dir}/scenery.json") catch { _ => { assert false; return } }
+        let hall_cat = art.Catalogue.read(hall_sc_bytes.view_of()) catch { _ => { assert false; return } }
+        assert hall_cat.scene.materials.is_empty()
+        let hall_sc_v = match parse_json_obj(std.text.from_utf8_lossy(hall_sc_bytes.view_of())) {
+            .Ok(v) => move v
+            .Err(_) => { assert false; return }
+        }
+        let .Some(.List { items: hall_mats_j }) = hall_sc_v.get_view("materials") else { assert false; return }
+        assert hall_mats_j.len() == 0u64
+        let hall_has_walls = false
+        for li in 0u64..hall_cat.labels.len() {
+            let (_, lbl) = hall_cat.labels[li]
+            if lbl == "walls" || lbl == "tiles" { hall_has_walls = true }
+        }
+        assert !hall_has_walls
+
+        // Verify `levels/<20-hex>/scenery.json` (vault) has BOTH `detailEdge == 2048` and `virtualEdge == 4096`
+        // in both `art.Catalogue` AND raw camelCase JSON (mirroring `first_use.py:130-131` and `virtual_texturing.py:355-358`)!
+        let vault_sc_bytes = std.sys.Fs.read("${app_dir}/${vault_sc_key}") catch { _ => { assert false; return } }
+        let vault_cat = art.Catalogue.read(vault_sc_bytes.view_of()) catch { _ => { assert false; return } }
+        let found_detail = false
+        let found_virtual = false
+        let detail_slot: u32 = 0u32
+        let virtual_slot: u32 = 0u32
+        for mi in 0u64..vault_cat.scene.materials.len() {
+            let mat = vault_cat.scene.materials[mi]
+            if mat.detail_edge == .Some(2048u32) { found_detail = true; detail_slot = mat.slot }
+            if mat.virtual_edge == .Some(4096u32) { found_virtual = true; virtual_slot = mat.slot }
+        }
+        assert found_detail && found_virtual
+        let vault_sc_v = match parse_json_obj(std.text.from_utf8_lossy(vault_sc_bytes.view_of())) {
+            .Ok(v) => move v
+            .Err(_) => { assert false; return }
+        }
+        let .Some(.List { items: vault_mats_j }) = vault_sc_v.get_view("materials") else { assert false; return }
+        assert vault_mats_j.len() == 2u64
+        let json_detail_ok = false
+        let json_virtual_ok = false
+        for mi in 0u64..vault_mats_j.len() {
+            let mv_item = vault_mats_j[mi]
+            if mv_item.get_view("detailEdge") is .Some(dv) && dv.as_u64() == .Some(2048u64) {
+                assert j_opt_str(mv_item, "id") == .Some("walls/0")
+                json_detail_ok = true
+            }
+            if mv_item.get_view("virtualEdge") is .Some(vv) && vv.as_u64() == .Some(4096u64) {
+                assert j_opt_str(mv_item, "id") == .Some("tiles/0")
+                json_virtual_ok = true
+            }
+        }
+        assert json_detail_ok && json_virtual_ok
+        assert (std.sys.Fs.exists("${app_dir}/${vault_prefix}scenery/foundation.mesh") catch { _ => false })
+        assert (std.sys.Fs.exists("${app_dir}/${vault_prefix}materials/coarse.mat") catch { _ => false })
+        assert (std.sys.Fs.exists("${app_dir}/${vault_prefix}materials/${detail_slot}-2048.mat") catch { _ => false })
+        let expected_vpages = art.vt_pages(4096u32)
+        assert expected_vpages.len() == 84u64
+        for pi in 0u64..expected_vpages.len() {
+            let c = expected_vpages[pi]
+            let vp_path = "${app_dir}/${vault_prefix}${art.vt_page_file(virtual_slot, c.level, c.x, c.y)}"
+            assert (std.sys.Fs.exists(vp_path) catch { _ => false })
+        }
+
+        // Verify `copy_web_export_dir` (`export.web`) preserves & verifies multi-level export!
+        let copied_dir = "${tmp}/dist-web"
+        assert copy_web_export_dir(out_dir, copied_dir, ExportOptions.default()) is .Ok(_)
+        assert (std.sys.Fs.exists("${copied_dir}/app-${rep.build_id}/levels.json") catch { _ => false })
+        assert (std.sys.Fs.exists("${copied_dir}/app-${rep.build_id}/levels.mjs") catch { _ => false })
+        assert (std.sys.Fs.exists("${copied_dir}/app-${rep.build_id}/${vault_sc_key}") catch { _ => false })
+
+        // Verify tamper detection: deleting `levels/<hex>/scenery.json` causes `verify_web_export_dir` to fail!
+        assert (try std.sys.Fs.remove("${copied_dir}/app-${rep.build_id}/${vault_sc_key}")).is_ok()
+        assert verify_web_export_dir(copied_dir, .None, true, .None) is .Err(_)
+
+        // Verify in-memory `pack_project_bundle` + `verify_packed_bundle` produces the same multi-level structure!
+        let mem_blobs = pe_codec.SortedMap.new<Vec<u8>>()
+        let _ = mem_blobs.insert("walls", move walls_vmd)
+        let _ = mem_blobs.insert("tiles", move tiles_vmd)
+        let bundle = match pack_project_bundle(p, mem_blobs, ExportOptions.default()) {
+            .Ok(b) => move b
+            .Err(f) => { std.test.assert_eq("pack_project_bundle multi-level failed", f.message, ""); return }
+        }
+        assert verify_packed_bundle(bundle) is .Ok(_)
+        assert bundle.files.contains("app-${bundle.build_id}/levels.json")
+        assert bundle.files.contains("app-${bundle.build_id}/${vault_sc_key}")
+
+        // Verify Pure Venom `STEP` executes cleanly in `world.VenomScriptModule` and triggers vault at tick 60!
+        let reading = pe_project.game_project(p.files)
+        let .Ok(run) = world.Run.start(reading.project, step_src, world.VenomScriptModule.for_script(step_src, "game"), 1u32) else { assert false; return }
+        assert run.step_n(59u32) is .Ok(59u32)
+        std.test.assert_eq("tick 59 state", run.module.snapshot_state_json(), "{\"n\":59}")
+        let .Some(lv59) = run.state.play.runtime.levels else { assert false; return }
+        assert lv59.loader.pending is .None
+        assert run.step() is .Ok(_)
+        std.test.assert_eq("tick 60 state", run.module.snapshot_state_json(), "{\"n\":60}")
+        let .Some(lv60) = run.state.play.runtime.levels else { assert false; return }
+        let .Some(req60) = lv60.loader.pending else { assert false; return }
+        std.test.assert_eq("tick 60 vault transition", req60.target_level, "vault")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Streamed Level World Catalog (`levels.json`, `stream/pages/*`, `stream/manifests/*`,
+//    inline `stream/cells/*` & paged `stream/bundles/*`) — `tests/e2e/film_audio.py::crossing()`
+//    & `origin/main:crates/engine/src/levels/stream.rs` 1:1 Parity
+// ---------------------------------------------------------------------------
+
+test "export_streamed_levels_crossing_inline_catalog_and_paged_bundle_parity" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, pe.ffi.codecs.CodecsRaw } {
+        let tmp = "/tmp/pe-export-test-streamed-levels"
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        let proj_dir = "${tmp}/crossing"
+        assert (try std.sys.Fs.make_dir_all(proj_dir)).is_ok()
+
+        // 1. Exact `tests/e2e/film_audio.py::crossing()` streamed project (`[-2,0,-2]..[6,0,2]` = 45 cells, 4 pages)
+        let p = Project.blank("crossing", "Crossing")
+        let crossing_src = r#"@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.i64_or("tick", 0i64) catch { _ => 0i64 }
+    if tick == 4i64 || tick == 34i64 {
+        return .Ok("{\"camera\":{\"eye\":[0,2,6],\"target\":[0,1,0],\"fov\":50},\"sounds\":[{\"cue\":\"clap\"}]}")
+    }
+    if tick == 20i64 {
+        return .Ok("{\"camera\":{\"eye\":[0,2,6],\"target\":[0,1,0],\"fov\":50},\"level\":{\"to\":\"c4_0_0\",\"carry\":{\"entities\":[\"hero\"]}}}")
+    }
+    .Ok("{\"camera\":{\"eye\":[0,2,6],\"target\":[0,1,0],\"fov\":50}}")
+}
+"#
+        assert p.put_record("scripts/game.venom", .Some(crossing_src)) is .Ok(_)
+        let game_v = value_or_empty(p.files, "game.json")
+        set_member(mut game_v, "terrain", object_value("{\"form\":\"flat\",\"water\":\"dry\"}"))
+        set_member(mut game_v, "play", object_value("{\"state\":{},\"controls\":{\"move\":false,\"look\":false},\"physics\":{\"gravity\":[0,0,0]},\"levels\":{\"version\":1,\"initial\":\"start\",\"shared\":[\"camera\",\"hero\"],\"leadTicks\":2,\"references\":[\"hero\"],\"scenes\":{\"start\":{}},\"cells\":{\"size\":32,\"origins\":{\"start\":[0,0,0]},\"focus\":\"hero\",\"terrain\":{\"segments\":16,\"seed\":9,\"relief\":0.2,\"ridges\":2},\"stream\":{\"extent\":{\"min\":[-2,0,-2],\"max\":[6,0,2]},\"assign\":true,\"budget\":{\"maxLive\":25,\"loadsPerTick\":4,\"maxEntities\":4096,\"maxParked\":32}}}},\"audio\":{\"reverb\":0,\"graphs\":{\"clap\":{\"duration\":0.05,\"gain\":0.9,\"nodes\":[{\"id\":\"n\",\"type\":\"noise\",\"seed\":8}]}}}}"))
+        assert p.put_record("game.json", .Some(std.json.encode<std.json.Value>(game_v))) is .Ok(_)
+        let scene_json = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Camera\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,2,6],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}},{\"id\":\"hero\",\"name\":\"Hero\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,2,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Driver\":{}}}]}"
+        assert p.put_record("scenes/main.scene.json", .Some(scene_json)) is .Ok(_)
+        assert write_project_dir(proj_dir, p) is .Ok(_)
+
+        // Disk-backed `export_web_project` (same path as `build.create`) with real frontend (`levels.mjs`)
+        let out_dir = "${tmp}/build-crossing"
+        let req = WebExportRequest.defaults(proj_dir, out_dir)
+        req.engine_home = .Some(".")
+        let rep = match export_web_project(p, req) {
+            .Ok(r) => move r
+            .Err(f) => { std.test.assert_eq("streamed crossing export failed", f.message, ""); return }
+        }
+        let app_dir = "${out_dir}/app-${rep.build_id}"
+        assert (std.sys.Fs.exists("${app_dir}/levels.json") catch { _ => false })
+        assert (std.sys.Fs.exists("${app_dir}/levels.mjs") catch { _ => false })
+
+        // Verify exact `origin/main:crates/engine/src/levels/stream.rs` `levels.json` schema!
+        let lv_txt = std.sys.Fs.read_text("${app_dir}/levels.json") catch { _ => "" }
+        let lv = match parse_json_obj(lv_txt) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        assert j_opt_u64(lv, "version", 0u64) == .Ok(1u64)
+        assert j_opt_str(lv, "initial") == .Some("start")
+        assert lv.get_view("cancelInput") is .Some(.Null)
+        let .Some(sc_obj) = lv.get_view("scenes") else { assert false; return }
+        assert j_opt_str(sc_obj, "start") == .Some("")
+        match sc_obj { .Object { keys, .. } => assert keys.len() == 1u64, _ => { assert false; return } }
+
+        // `stream` is the rich truthy catalog object expected by `tools/preview.mjs`, `web/levels.mjs`, and `cinema-runtime.mjs`!
+        let .Some(st) = lv.get_view("stream") else { assert false; return }
+        assert st.is_object()
+        assert j_opt_u64(st, "size", 0u64) == .Ok(32u64)
+        assert j_opt_u64(st, "segments", 0u64) == .Ok(16u64)
+        assert j_opt_u64(st, "cells", 0u64) == .Ok(45u64)
+        assert j_opt_u64(st, "named", 0u64) == .Ok(1u64)
+        assert j_opt_u64(st, "page", 0u64) == .Ok(16u64)
+        assert j_opt_u64(st, "farSamples", 0u64) == .Ok(4u64)
+        assert j_opt_str(st, "folder") == .Some("stream/")
+        let pages = match texts_of(st, "pages") { .Ok(ps) => move ps, .Err(_) => { assert false; return } }
+        assert pages.len() == 4u64
+        std.test.assert_eq("page 0", pages[0u64], "p-1_0_-1")
+        std.test.assert_eq("page 1", pages[1u64], "p-1_0_0")
+        std.test.assert_eq("page 2", pages[2u64], "p0_0_-1")
+        std.test.assert_eq("page 3", pages[3u64], "p0_0_0")
+        let .Some(sman) = st.get_view("manifest") else { assert false; return }
+        assert j_opt_u64(sman, "version", 0u64) == .Ok(1u64)
+        assert j_opt_str(sman, "mode") == .Some("inline")
+        assert j_opt_u64(sman, "threshold", 0u64) == .Ok(4096u64)
+        assert j_opt_str(sman, "folder") == .Some("stream/manifests/")
+        assert j_opt_str(sman, "bundleFolder") == .Some("stream/bundles/")
+
+        // Verify `manifest.json` startup flags: `levels.json` startup=true, all `stream/*` startup=false!
+        let m_txt = std.sys.Fs.read_text("${out_dir}/manifest.json") catch { _ => "" }
+        let mv = match parse_json_obj(m_txt) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        let .Some(mfiles) = mv.get_view("files") else { assert false; return }
+        let .Some(lv_ent) = mfiles.get_view("levels.json") else { assert false; return }
+        assert j_opt_bool(lv_ent, "startup", false)
+        let .Some(c4_ent) = mfiles.get_view("stream/cells/c4_0_0.json") else { assert false; return }
+        assert !j_opt_bool(c4_ent, "startup", true)
+        let .Some(p0_ent) = mfiles.get_view("stream/pages/p0_0_0.json") else { assert false; return }
+        assert !j_opt_bool(p0_ent, "startup", true)
+        let .Some(m0_ent) = mfiles.get_view("stream/manifests/p0_0_0.json") else { assert false; return }
+        assert !j_opt_bool(m0_ent, "startup", true)
+
+        // Verify `stream/cells/c4_0_0.json` and `stream/pages/p0_0_0.json` payloads!
+        let c4_v = match parse_json_obj(std.sys.Fs.read_text("${app_dir}/stream/cells/c4_0_0.json") catch { _ => "" }) {
+            .Ok(v) => move v
+            .Err(_) => { assert false; return }
+        }
+        assert j_opt_str(c4_v, "name") == .Some("c4_0_0")
+        assert j_opt_u64(c4_v, "size", 0u64) == .Ok(32u64)
+        assert j_opt_u64(c4_v, "segments", 0u64) == .Ok(16u64)
+        match c4_v.get_view("heights") { .Some(.List { items }) => assert items.len() == 289u64, _ => { assert false; return } }
+
+        let p0_v = match parse_json_obj(std.sys.Fs.read_text("${app_dir}/stream/pages/p0_0_0.json") catch { _ => "" }) {
+            .Ok(v) => move v
+            .Err(_) => { assert false; return }
+        }
+        assert j_opt_u64(p0_v, "stride", 0u64) == .Ok(4u64)
+        assert j_opt_u64(p0_v, "side", 0u64) == .Ok(65u64)
+        match p0_v.get_view("heights") { .Some(.List { items }) => assert items.len() == 4225u64, _ => { assert false; return } }
+        match p0_v.get_view("colors") { .Some(.List { items }) => assert items.len() == 4225u64, _ => { assert false; return } }
+
+        // Tampering with an inline cell package causes `verify_web_export_dir` to reject!
+        let c0_path = "${app_dir}/stream/cells/c0_0_0.json"
+        let orig_c0 = std.sys.Fs.read(c0_path) catch { _ => { assert false; return } }
+        let bad_c0 = Vec.with_capacity<u8>(orig_c0.len() + 1u64)
+        bad_c0.push_bytes(orig_c0.view_of())
+        bad_c0.push(32u8)
+        assert (try std.sys.Fs.write(c0_path, bad_c0)).is_ok()
+        assert verify_web_export_dir(out_dir, .None, true, .None) is .Err(_)
+        assert (try std.sys.Fs.write(c0_path, orig_c0)).is_ok()
+        assert verify_web_export_dir(out_dir, .None, true, .None) is .Ok(_)
+
+        // Shared `Prop` entity is rejected during streamed world export (matching `origin/main:stream.rs:155-157`).
+        let p_prop = p.clone_project()
+        let bad_scene = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Camera\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,2,6],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Camera\":{\"target\":[0,1,0],\"fov\":50}}},{\"id\":\"hero\",\"name\":\"Hero\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,2,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Driver\":{},\"Prop\":{\"kind\":\"crate\"}}}]}"
+        assert p_prop.put_record("scenes/main.scene.json", .Some(bad_scene)) is .Ok(_)
+        match cook_project_scenery_mem(p_prop, pe_codec.SortedMap.new<Vec<u8>>(), true) {
+            .Err(f) => assert f.message.contains("every cell shares this Prop")
+            .Ok(_) => { assert false; return }
+        }
+
+        // 2. Paged mode (`cells > threshold`): 20x20 (400-cell, 4-page) world with stamped prefab & `threshold = 64`
+        //    emits per-page bundles (`stream/bundles/*.json`) + zero `stream/cells/*`, passes `verify_packed_bundle`,
+        //    and catches tampered bundled cell slices via `extract_bundle_cell_slices`!
+        let p2 = Project.blank("atlas-paged", "Atlas Paged")
+        let g2 = value_or_empty(p2.files, "game.json")
+        set_member(mut g2, "terrain", object_value("{\"form\":\"flat\",\"water\":\"dry\"}"))
+        set_member(mut g2, "play", object_value("{\"state\":{},\"physics\":{\"gravity\":[0,0,0]},\"levels\":{\"version\":1,\"initial\":\"start\",\"shared\":[\"camera\",\"hero\"],\"references\":[\"hero\"],\"scenes\":{\"start\":{}},\"cells\":{\"size\":32,\"origins\":{\"start\":[0,0,0]},\"focus\":\"hero\",\"terrain\":{\"segments\":8,\"seed\":9,\"relief\":0.4,\"ridges\":3},\"stream\":{\"extent\":{\"min\":[-10,0,-10],\"max\":[9,0,9]},\"assign\":true,\"stamps\":[{\"id\":\"crate\",\"prefab\":\"crate\",\"count\":1,\"seed\":4,\"margin\":2,\"skipInitial\":false}],\"budget\":{\"maxLive\":25,\"loadsPerTick\":4,\"maxEntities\":4096,\"maxParked\":16}}}}}"))
+        assert p2.put_record("game.json", .Some(std.json.encode<std.json.Value>(g2))) is .Ok(_)
+        let s2 = "{\"schema\":1,\"scene\":\"main\",\"prefabs\":{\"crate\":{\"Body\":{\"kind\":\"static\",\"shape\":{\"type\":\"box\",\"halfExtents\":[0.5,0.5,0.5]}},\"Visual\":{\"kind\":\"box\",\"size\":[1,1,1],\"color\":\"#A07040\"},\"Transform\":{\"translation\":[0,0.5,0]}}},\"entities\":[{\"id\":\"camera\",\"name\":\"Eye\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,6,9],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Camera\":{\"target\":[0,0,0],\"fov\":55}}},{\"id\":\"hero\",\"name\":\"Hero\",\"tags\":[],\"components\":{\"Transform\":{\"translation\":[0,1,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"Driver\":{}}}]}"
+        assert p2.put_record("scenes/main.scene.json", .Some(s2)) is .Ok(_)
+
+        let cooked_paged = match cook_project_streamed_scenery_mem_with_threshold(p2, pe_codec.SortedMap.new<Vec<u8>>(), 64u64, true) {
+            .Ok(c) => move c
+            .Err(f) => { std.test.assert_eq("paged cook failed", f.message, ""); return }
+        }
+        assert cooked_paged.files.contains("levels.json")
+        let n_pages: u64 = 0u64
+        let n_manifests: u64 = 0u64
+        let n_bundles: u64 = 0u64
+        let n_inline_cells: u64 = 0u64
+        for fi in 0u64..cooked_paged.files.len() {
+            if cooked_paged.files.key_at(fi) is .Some(k) {
+                if k.starts_with("stream/pages/") { n_pages += 1u64 }
+                if k.starts_with("stream/manifests/") { n_manifests += 1u64 }
+                if k.starts_with("stream/bundles/") { n_bundles += 1u64 }
+                if k.starts_with("stream/cells/") { n_inline_cells += 1u64 }
+            }
+        }
+        assert n_pages == 4u64 && n_manifests == 4u64 && n_bundles == 4u64 && n_inline_cells == 0u64
+
+        // Verify bundle slice extraction reproduces exact SHA-256 of stamped cell `c0_0_0`!
+        let .Some(b0_raw) = cooked_paged.files.get_view("stream/bundles/p0_0_0.json") else { assert false; return }
+        let .Some(b0_slices) = extract_bundle_cell_slices(b0_raw.view_of()) else { assert false; return }
+        assert b0_slices.len() == 100u64
+        let .Some((c0_s, c0_e)) = b0_slices.get_cloned("c0_0_0") else { assert false; return }
+        let c0_slice = b0_raw.view_of()[c0_s..c0_e]
+        let c0_obj = match parse_json_obj(std.text.from_utf8_lossy(c0_slice)) { .Ok(v) => move v, .Err(_) => { assert false; return } }
+        assert j_opt_u64(c0_obj, "entities", 0u64) == .Ok(1u64) // 1 stamped crate!
+
+        // Pack & verify the entire paged bundle via `pack_project_bundle` + `verify_packed_bundle`!
+        let paged_bundle = match pack_project_bundle(p2, cooked_paged.files, ExportOptions.default()) {
+            .Ok(b) => move b
+            .Err(f) => { std.test.assert_eq("pack paged bundle failed", f.message, ""); return }
+        }
+        assert verify_packed_bundle(paged_bundle) is .Ok(_)
+
+        // Injecting an inline `stream/cells/*` entry into a paged bundle must fail verification!
+        let with_inline = cooked_paged.files.clone_map()
+        let _ = with_inline.insert("stream/cells/c0_0_0.json", std.bytes.of_str("{}"))
+        let bad_inline_bundle = match pack_project_bundle(p2, with_inline, ExportOptions.default()) {
+            .Ok(b) => move b
+            .Err(f) => { std.test.assert_eq("pack bad inline paged bundle failed", f.message, ""); return }
+        }
+        match verify_packed_bundle(bad_inline_bundle) {
+            .Err(f) => assert f.message.contains("must not inline")
+            .Ok(_) => { assert false; return }
+        }
+
+        // In-memory `pack_project_bundle` on `crossing` (`p`) also emits & verifies `levels.json` + inline `stream/*`!
+        let crossing_mem = match pack_project_bundle(p, pe_codec.SortedMap.new<Vec<u8>>(), ExportOptions.default()) {
+            .Ok(b) => move b
+            .Err(f) => { std.test.assert_eq("pack crossing mem failed", f.message, ""); return }
+        }
+        assert verify_packed_bundle(crossing_mem) is .Ok(_)
+        assert crossing_mem.files.contains("app-${crossing_mem.build_id}/levels.json")
+        assert crossing_mem.files.contains("app-${crossing_mem.build_id}/stream/cells/c4_0_0.json")
+        assert crossing_mem.files.contains("app-${crossing_mem.build_id}/stream/pages/p0_0_0.json")
+        assert crossing_mem.files.contains("app-${crossing_mem.build_id}/stream/manifests/p0_0_0.json")
+    }
+}

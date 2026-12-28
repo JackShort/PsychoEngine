@@ -1,0 +1,322 @@
+/// Controlled pose sampling and world-space contact correction. Physics records anchors
+/// at fixed ticks. Rendering solves the sampled bones against the interpolated support
+/// and never writes those corrections back to the actor.
+namespace world
+
+@derive(Copy, Eq, Show)
+pub struct RigToeContact {
+    pub node: u64
+    pub weight: f32
+    pub raw_angle: f32
+    pub angle: f32
+}
+
+pub struct RigFootprint {
+    pub node: str
+    pub support: str
+    pub since: u32
+    pub contact: bool
+    pub weight: f32
+    pub solved: bool = false
+    pub normal: [f32; 3]
+    pub anchor: [f32; 3]
+    pub raw_sole: [f32; 3]
+    pub raw_local: [f32; 3]
+    pub world_sole: [f32; 3]
+    pub local: [f32; 3]
+    pub error: f32 = 0.0f32
+    pub angle: f32 = 0.0f32
+    pub toe: Option<RigToeContact> = .None
+}
+
+pub struct RigMotion {
+    pub plants: u64 = 0u64
+    pub pelvis_drop: f32 = 0.0f32
+    pub morphs: u64 = 0u64
+    pub expressions: u64 = 0u64
+    pub fades: u64 = 0u64
+    pub inertialized: u64 = 0u64
+    pub layers: u64 = 0u64
+    pub look: u64 = 0u64
+    pub ik: u64 = 0u64
+    pub fbik: u64 = 0u64
+    pub constraints: u64 = 0u64
+    pub unresolved: u64 = 0u64
+    pub missing_clips: u64 = 0u64
+    pub footprints: Vec<RigFootprint> = []
+}
+
+/// Presentation at a fraction of a tick including the animation and its staged joints.
+pub fn Poses.shown_actor(poses: Poses, place: u64, alpha: f32) -> Option<ActorPose> {
+    let .Some(pose) = poses.val_at_view(place) else { return .None }
+    let .Some(before) = poses.before_at(place) else { return .Some(pose.sample(pose, pose.seconds, 1.0f32)) }
+    .Some(pose.sample(before, poses.seconds_before(place), alpha))
+}
+
+priv fn rig_contains_ascii(label: str, lower: str) -> bool {
+    let bytes: [u8] = label
+    let key: [u8] = lower
+    if key.len() > bytes.len() { return false }
+    for i in 0u64..(bytes.len() - key.len() + 1u64) {
+        let hit = for j in 0u64..key.len() {
+            let b = bytes[i + j]
+            if b != key[j] && !(b >= 65u8 && b <= 90u8 && b + 32u8 == key[j]) { break false }
+        } else { true }
+        if hit { return true }
+    }
+    false
+}
+
+priv fn rig_toe(r: Rig, ankle: u64, name: Option<str>) -> Option<u64> {
+    if name is .Some(explicit) {
+        let .Some(i) = r.node(explicit) else { return .None }
+        return if r.nodes[i].parent == .Some(ankle) && r.nodes[i].matrix is .None { .Some(i) } else { .None }
+    }
+    let selected: Option<u64> = .None
+    for i in (ankle + 1u64)..r.nodes.len() {
+        if r.nodes[i].parent != .Some(ankle) || !(r.nodes[i].matrix is .None) { continue }
+        let label: view str = r.nodes[i].name
+        if !(rig_contains_ascii(label, "toe") || rig_contains_ascii(label, "ball")) || rig_contains_ascii(label, "end") || rig_contains_ascii(label, "tip") { continue }
+        if !(selected is .None) { return .None }
+        selected = .Some(i)
+    }
+    selected
+}
+
+priv fn rig_plant_toe(r: Rig, mut out: RigPose, ankle: u64, plant: Plant, strength: f32, model: pe_math.Mat4) -> Option<RigToeContact> {
+    let i = rig_toe(r, ankle, plant.foot.toe)?
+    let local = anim_mat4_inverse(r.nodes[i].rest.to_mat4())
+    let up = pe_math.Vec3.from_array(plant.foot.up)
+    let axis = anim_try_normalize(local.transform_vector3(up))?
+    let world_up = anim_try_normalize(model.mul_mat4(out.nodes[i]).transform_vector3(axis))?
+    let angle = anim_angle_from_dot(world_up.dot(pe_math.Vec3.from_array(plant.normal)))
+    let weight = plant.weight * strength
+    if weight > 0.0f32 {
+        let target = out.nodes[i].w_axis.truncate().add(out.nodes[ankle].transform_vector3(up))
+        if !rig_aim_node(r, mut out.locals, mut out.nodes, i, axis, target, weight, 0.65f32) { return .None }
+    }
+    .Some(RigToeContact { node: i, weight, raw_angle: angle, angle })
+}
+
+priv fn rig_limb_points(r: Rig, out: RigPose, foot: GaitFoot) -> Option<(pe_math.Vec3, pe_math.Vec3, pe_math.Vec3)> {
+    let i = r.node(foot.root)?
+    let j = r.node(foot.joint)?
+    let k = r.node(foot.node)?
+    .Some((out.nodes[i].w_axis.truncate(), out.nodes[j].w_axis.truncate(), out.nodes[k].w_axis.truncate()))
+}
+
+/// Minimum vertical displacement needed to bring both soles within reach of their ankles.
+priv fn rig_pelvis_drop(r: Rig, out: RigPose, gait: Locomotion, inverse: pe_math.Mat4) -> f32 {
+    let vertical = inverse.transform_vector3(pe_math.Vec3.unit_y())
+    let units = vertical.length()
+    if !(units > 1e-12f32 && std.f32.is_finite(units)) { return 0.0f32 }
+    let axis = vertical.scale(1.0f32 / units)
+    let drop = 0.0f32
+    for plant in gait.feet {
+        let .Some((a, b, c)) = rig_limb_points(r, out, plant.foot) else { continue }
+        let radius = 0.998f32 * (a.distance(b) + b.distance(c))
+        let v = a.sub(inverse.transform_point3(pe_math.Vec3.from_array(plant.target)))
+        let h = axis.dot(v)
+        let lateral = v.sub(axis.scale(h)).length_squared()
+        let required = (h - std.f32.sqrt(pe_math.f32_max(radius * radius - lateral, 0.0f32))) / units
+        drop = pe_math.f32_max(drop, pe_math.f32_min(required, gait.request.max_drop) * plant.weight)
+    }
+    drop
+}
+
+priv fn rig_bend_ramp(lo: f32, hi: f32, v: f32) -> f32 {
+    let t = pe_math.f32_clamp((v - lo) / (hi - lo), 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+/// Let the knee follow the authored bend, tapering where the bend is ambiguous.
+priv fn rig_follow(r: Rig, out: RigPose, p: Plant, model: pe_math.Mat4, inverse: pe_math.Mat4) -> Option<pe_math.Vec3> {
+    let (a, b, c) = rig_limb_points(r, out, p.foot)?
+    let from = anim_try_normalize(c.sub(a))?
+    let to = anim_try_normalize(inverse.transform_point3(pe_math.Vec3.from_array(p.target)).sub(a))?
+    let bend = inverse.transform_vector3(pe_math.Vec3.from_array(p.bend))
+    let rig = anim_try_normalize(bend.sub(to.scale(bend.dot(to))))?
+    let ab = b.sub(a)
+    let bent = ab.sub(from.scale(ab.dot(from)))
+    let clip = anim_quat_from_rotation_arc(from, to).mul_vec3(bent)
+    let angle = std.f32.atan2(clip.dot(to.cross(rig)), clip.dot(rig))
+    let upper = a.distance(b)
+    let clear = rig_bend_ramp(0.05f32, 0.2f32, bent.length() / pe_math.f32_max(pe_math.f32_min(upper, b.distance(c)), 1e-7f32))
+    let near = 1.0f32 - rig_bend_ramp(1.57079633f32, 3.14159265f32, std.f32.abs(angle))
+    let side = pe_math.Quat.from_axis_angle(to, angle * p.follow_joint * clear * near).mul_vec3(rig)
+    .Some(model.transform_point3(a.add(side.scale(upper))))
+}
+
+fn rig_apply_plants(r: Rig, mut out: RigPose, gait: Locomotion, model: pe_math.Mat4, mut stats: RigMotion) {
+    if gait.feet.is_empty() { return }
+    let .Some(pelvis) = r.node(gait.pelvis) else { stats.unresolved += gait.feet.len(); return }
+    let inverse = anim_mat4_inverse(model)
+    if !(r.nodes[pelvis].matrix is .None) || !anim_mat4_is_finite(inverse) { stats.unresolved += gait.feet.len(); return }
+    for p in gait.feet {
+        let .Some(node) = r.node(p.foot.node) else { stats.unresolved += 1u64; continue }
+        let raw = model.mul_mat4(out.nodes[node]).transform_point3(pe_math.Vec3.from_array(p.foot.sole))
+        let local = p.to_local(raw).to_array()
+        stats.footprints.push(RigFootprint {
+            node: p.foot.node.clone(), support: p.support.clone(), since: p.since, contact: p.contact, weight: p.weight
+            normal: p.normal, anchor: p.anchor, raw_sole: raw.to_array(), raw_local: local, world_sole: raw.to_array(), local
+        })
+    }
+    let drop = rig_pelvis_drop(r, out, gait, inverse)
+    if drop > 0.0f32 {
+        let parent = match r.nodes[pelvis].parent { .Some(i) => model.mul_mat4(out.nodes[i]), .None => model }
+        let offset = anim_mat4_inverse(parent).transform_vector3(pe_math.Vec3.new(0.0f32, -drop, 0.0f32))
+        if offset.is_finite() {
+            out.locals[pelvis].translation = pe_math.Vec3.from_array(out.locals[pelvis].translation).add(offset).to_array()
+            compose_rig_world(r, out.locals.view_of(), pelvis, mut out.nodes)
+            stats.pelvis_drop = drop
+        }
+    }
+    for p in gait.feet {
+        if p.weight <= 0.0f32 { continue }
+        let .Some(i) = r.node(p.foot.root) else { stats.unresolved += 1u64; continue }
+        let .Some(k) = r.node(p.foot.node) else { continue }
+        let .Some(j) = r.node(p.foot.joint) else { stats.unresolved += 1u64; continue }
+        let hip = model.transform_point3(out.nodes[i].w_axis.truncate())
+        let pole = hip.add(pe_math.Vec3.from_array(p.bend).scale(gait.scale))
+        if p.follow_joint > 0.0f32 { pole = rig_follow(r, out, p, model, inverse) ?? pole }
+        let chain = LimbTarget { root: p.foot.root.clone(), joint: p.foot.joint.clone(), end: p.foot.node.clone(), pole: .Some(pole.to_array()), target: p.target, weight: p.weight }
+        if !rig_solve_nodes(r, mut out.locals, mut out.nodes, chain, inverse, i, j, k) { stats.unresolved += 1u64; continue }
+        let point = out.nodes[k].w_axis.truncate()
+        let aim = point.add(inverse.transform_vector3(pe_math.Vec3.from_array(p.normal).scale(gait.scale)))
+        if !rig_aim_node(r, mut out.locals, mut out.nodes, k, pe_math.Vec3.from_array(p.foot.up), aim, p.weight, 3.14159265f32) {
+            stats.unresolved += 1u64
+            continue
+        }
+        stats.plants += 1u64
+        let toe = rig_plant_toe(r, mut out, k, p, gait.request.toe_plant, model)
+        if stats.footprints.find_index(|f| f.node == p.foot.node) is .Some(at) {
+            stats.footprints[at].solved = true
+            stats.footprints[at].toe = toe
+        }
+    }
+}
+
+/// Measure after all controllers have run, including conflicting hand chains.
+fn rig_measure_plants(r: Rig, out: RigPose, gait: Locomotion, model: pe_math.Mat4, mut stats: RigMotion) {
+    for i in 0u64..stats.footprints.len() {
+        let node = stats.footprints[i].node.clone()
+        let .Some(at) = gait.feet.find_index(|p| p.foot.node == node) else { continue }
+        let p: view Plant = gait.feet[at]
+        let .Some(k) = r.node(node) else { continue }
+        let m = model.mul_mat4(out.nodes[k])
+        let point = m.transform_point3(pe_math.Vec3.from_array(p.foot.sole))
+        let axis = pe_math.Vec3.from_array(p.foot.up)
+        let normal = anim_try_normalize(m.transform_vector3(axis)) ?? pe_math.Vec3.unit_y()
+        let wanted = pe_math.Vec3.from_array(p.normal)
+        stats.footprints[i].world_sole = point.to_array()
+        stats.footprints[i].local = p.to_local(point).to_array()
+        stats.footprints[i].error = point.distance(pe_math.Vec3.from_array(p.anchor))
+        stats.footprints[i].angle = anim_angle_from_dot(normal.dot(wanted))
+        if stats.footprints[i].toe is .Some(contact) {
+            let toe = contact
+            let up = anim_mat4_inverse(r.nodes[toe.node].rest.to_mat4()).transform_vector3(axis)
+            let current = anim_try_normalize(model.mul_mat4(out.nodes[toe.node]).transform_vector3(up)) ?? pe_math.Vec3.unit_y()
+            toe.angle = anim_angle_from_dot(current.dot(wanted))
+            stats.footprints[i].toe = .Some(toe)
+        }
+    }
+}
+
+priv fn support_joint(name: str, parent: Option<u64>) -> RigNode {
+    RigNode { name: name.clone(), parent, rest: BoneTrs.identity(), matrix: .None }
+}
+
+priv fn support_contact() -> Plant {
+    Plant {
+        foot: GaitFoot {
+            node: "ankle", root: "thigh", joint: "knee", height: 0.0f32
+            up: [0.0f32, 1.0f32, 0.0f32], sole: [0.0f32; 3], forward: [0.0f32, 0.0f32, 1.0f32]
+        }
+        support: "plane", contact: true, weight: 1.0f32, since: 11u32, origin: [0.0f32; 3]
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32], normal: [0.0f32, 1.0f32, 0.0f32]
+        anchor: [0.0f32; 3], target: [0.0f32; 3], raw: [0.0f32; 3], local: [0.0f32; 3]
+        raw_drift: 0.0f32, bend: [0.0f32, 0.0f32, 1.0f32]
+    }
+}
+
+test "rig supports: toe pitch correction preserves twist and rejects ambiguous names" {
+    let r = Rig.none()
+    r.nodes.push(support_joint("ankle", .None))
+    r.nodes.push(support_joint("mixamorig:LeftToeBase", .Some(0u64)))
+    r.nodes.push(support_joint("ToeEnd", .Some(0u64)))
+    assert rig_toe(r, 0u64, .None) == .Some(1u64)
+    r.nodes.push(support_joint("ball_l", .Some(0u64)))
+    assert rig_toe(r, 0u64, .None) is .None
+    assert rig_toe(r, 0u64, .Some("ball_l")) == .Some(3u64)
+    assert rig_toe(r, 0u64, .Some("ankle")) is .None
+    let p = support_contact()
+    p.foot.toe = .Some("ball_l")
+    let yaw = pe_math.Quat.from_rotation_y(0.3f32)
+    let q = yaw.mul_quat(pe_math.Quat.from_rotation_x(0.35f32))
+    for w in [0.0f32, 0.5f32, 1.0f32] {
+        let pose = r.pose(RigTracks {}, .None, 0.0f32, false)
+        pose.locals[3u64].rotation = q.to_array()
+        compose_rig_world(r, pose.locals.view_of(), 3u64, mut pose.nodes)
+        let .Some(row) = rig_plant_toe(r, mut pose, 0u64, p, w, pe_math.Mat4.identity()) else { assert false; return }
+        let toe = pose.nodes[3u64]
+        assert toe.transform_vector3(pe_math.Vec3.unit_x()).distance(yaw.mul_vec3(pe_math.Vec3.unit_x())) < 0.00001f32
+        assert std.f32.abs(row.raw_angle - 0.35f32) < 0.00001f32
+        let v = toe.transform_vector3(pe_math.Vec3.unit_y())
+        let pitch = std.f32.sqrt(v.z * v.z + v.x * v.x)
+        assert std.f32.abs(pitch - std.f32.sin(0.35f32 * (1.0f32 - w))) < 0.00001f32
+    }
+}
+
+priv fn support_limb(turn: f32, out: f32) -> (pe_math.Vec3, pe_math.Vec3) {
+    let down = std.f32.sqrt(0.25f32 - out * out)
+    let side = pe_math.Quat.from_rotation_y(turn).mul_vec3(pe_math.Vec3.unit_z()).scale(out)
+    (side.sub(pe_math.Vec3.unit_y().scale(down)), pe_math.Vec3.unit_y().scale(-2.0f32 * down))
+}
+
+priv fn supported_knee(knee: pe_math.Vec3, ankle: pe_math.Vec3, target: pe_math.Vec3, follow: f32) -> pe_math.Vec3 needs { std.test.Asserts } {
+    let rig = Rig.none()
+    rig.nodes.push(support_joint("hips", .None))
+    rig.nodes.push(support_joint("thigh", .Some(0u64)))
+    rig.nodes.push(support_joint("knee", .Some(1u64)))
+    rig.nodes.push(support_joint("ankle", .Some(2u64)))
+    let pose = rig.pose(RigTracks {}, .None, 0.0f32, false)
+    pose.locals[1u64].translation = [0.0f32, 1.0f32, 0.0f32]
+    pose.locals[2u64].translation = knee.to_array()
+    pose.locals[3u64].translation = ankle.sub(knee).to_array()
+    compose_rig_world(rig, pose.locals.view_of(), 0u64, mut pose.nodes)
+    let p = support_contact()
+    p.target = target.add(pe_math.Vec3.unit_y()).to_array()
+    p.follow_joint = follow
+    let gait = Locomotion { pelvis: "hips", scale: 1.0f32, feet: [move p] }
+    let stats = RigMotion {}
+    rig_apply_plants(rig, mut pose, gait, pe_math.Mat4.identity(), mut stats)
+    assert stats.plants == 1u64 && stats.unresolved == 0u64
+    pose.nodes[2u64].w_axis.truncate().sub(pe_math.Vec3.unit_y())
+}
+
+test "rig supports: followed knees keep their clip bend and do not flip at a straight limb" {
+    let (knee, ankle) = support_limb(0.8f32, 0.2f32)
+    let rigid = supported_knee(knee, ankle, ankle, 0.0f32)
+    assert rigid.distance(pe_math.Vec3.new(0.0f32, knee.y, 0.2f32)) < 0.0001f32
+    assert supported_knee(knee, ankle, ankle, 1.0f32).distance(knee) < 0.0001f32
+    assert supported_knee(knee, ankle, ankle.add(pe_math.Vec3.unit_x().scale(0.004f32)), 1.0f32).distance(knee) < 0.008f32
+    let (half, _) = support_limb(0.4f32, 0.2f32)
+    assert supported_knee(knee, ankle, ankle, 0.5f32).distance(half) < 0.0001f32
+    let worst = 0.0f32
+    for shift in [pe_math.Vec3.zero(), pe_math.Vec3.new(0.05f32, 0.03f32, -0.04f32)] {
+        for share in [0.3f32, 0.5f32, 1.0f32] {
+            let cases = [0.02f32, 0.05f32, 0.1f32, 0.25f32, 0.0f32, 0.7f32, 1.5f32, 1.6f32, 2.4f32, 3.1f32]
+            for j in 0u64..10u64 {
+                let last: Option<(pe_math.Vec3, pe_math.Vec3)> = .None
+                for i in 0u64..801u64 {
+                    let t = i.to_f32() / 800.0f32 - 0.5f32
+                    let (raw, foot) = if j < 4u64 { support_limb(2.0f32 * std.f32.PI * t, cases[j]) } else { support_limb(cases[j], 0.3f32 * t) }
+                    let next = supported_knee(raw, foot, foot.add(shift), share)
+                    if last is .Some((k, n)) { worst = std.f32.max(worst, next.distance(n) / raw.distance(k)) }
+                    last = .Some((raw, next))
+                }
+            }
+        }
+    }
+    assert worst < 6.0f32
+}

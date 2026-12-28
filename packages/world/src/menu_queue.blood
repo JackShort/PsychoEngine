@@ -1,0 +1,127 @@
+/// Interface actions are a pulse for the next committed tick. Device resets
+/// drop actions but keep ordered records. A run boundary drops both.
+namespace world
+
+pub struct MenuQueue {
+    actions: pe_codec.SortedMap<str>
+    events: Vec<str>
+    records: bool = false
+    offered: bool = false
+}
+
+pub fn MenuQueue.new() -> MenuQueue {
+    MenuQueue { actions: pe_codec.SortedMap.new<str>(), events: Vec.new<str>() }
+}
+
+pub fn MenuQueue.input(mut q: MenuQueue, name: str, value_json: str) -> bool {
+    let text = value_json.trim()
+    let raw = if text.is_empty() { "null" } else { text }
+    let .Ok(value) = try std.json.Value.parse(raw) else { return false }
+    q.offered = true
+    if name=="uiEvents" {
+        q.records = false
+        q.events.clear()
+        let _ = q.actions.remove(name)
+        if value is .List { items } {
+            q.records = true
+            for i in 0u64..items.len() { q.events.push(items[i].encode()) }
+            return true
+        }
+    }
+    let _ = q.actions.insert(name.clone(),raw.clone())
+    true
+}
+
+pub fn MenuQueue.event(mut q: MenuQueue, event_json: str) -> bool {
+    let text = event_json.trim()
+    let raw = if text.is_empty() { "null" } else { text }
+    if (try std.json.Value.parse(raw)) is .Err(_) { return false }
+    q.offered = true
+    if !q.actions.contains("uiEvents") {
+        q.records = true
+        q.events.push(raw.clone())
+    }
+    true
+}
+
+pub fn MenuQueue.pending(q: MenuQueue) -> bool { q.offered }
+pub fn MenuQueue.reset(mut q: MenuQueue) {
+    let records = q.actions.get_cloned("uiEvents")
+    q.actions = pe_codec.SortedMap.new<str>()
+    if records is .Some(value) { let _ = q.actions.insert("uiEvents",value) }
+    q.offered = !q.events.is_empty()
+}
+pub fn MenuQueue.clear(mut q: MenuQueue) {
+    q.actions = pe_codec.SortedMap.new<str>()
+    q.offered = false
+    q.records = false
+    q.events.clear()
+}
+
+/// Physical pulses and sub-tick stamps override interface actions with the
+/// same name. Offering twice before a committed tick yields the same input.
+pub fn MenuQueue.append(
+    q: MenuQueue, mut jb: JsonBuf, once: pe_codec.SortedMap<f64>, subtick: bool,
+) -> bool {
+    let comma = false
+    for i in 0u64..q.actions.len() {
+        let .Some(key) = q.actions.key_at(i) else { continue }
+        let .Some(value) = q.actions.val_at_view(i) else { continue }
+        if once.contains(key) || (key=="subtick" && subtick) { continue }
+        if comma { jb.push_byte(44u8) }
+        comma = true
+        jb.push_key(key)
+        jb.push_raw(value)
+    }
+    if q.records && !once.contains("uiEvents") {
+        if comma { jb.push_byte(44u8) }
+        jb.push_raw("\"uiEvents\":[")
+        for i in 0u64..q.events.len() {
+            if i>0u64 { jb.push_byte(44u8) }
+            jb.push_raw(q.events[i])
+        }
+        jb.push_byte(93u8)
+        comma = true
+    }
+    comma
+}
+
+/// The desktop sends held levels and a pulse as one recorded input command.
+pub fn MenuQueue.with_levels(q: MenuQueue, levels_json: str, once: pe_codec.SortedMap<f64>) -> str {
+    let jb = JsonBuf.with_capacity(levels_json.len()+128u64)
+    jb.push_byte(123u8)
+    let comma = q.append(mut jb,once,false)
+    if (try std.json.Value.parse(levels_json)) is .Ok(.Object {keys,values}) {
+        for i in 0u64..std.num.min<u64>(keys.len(),values.len()) {
+            let key = keys[i]
+            if !once.contains(key) && (q.actions.contains(key) || (key=="uiEvents" && q.records)) { continue }
+            if comma { jb.push_byte(44u8) }
+            comma = true
+            jb.push_key(key)
+            jb.push_raw(values[i].encode())
+        }
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+test "menu pulse records persist through resets, expire at commit and yield to device actions" {
+    let queue = MenuQueue.new()
+    let once = pe_codec.SortedMap.new<f64>()
+    assert !queue.pending()
+    assert queue.input("fire","1")
+    assert queue.event("{\"kind\":\"apply\"}")
+    assert queue.event("{\"kind\":\"settings\"}")
+    let expected = "{\"fire\":1,\"uiEvents\":[{\"kind\":\"apply\"},{\"kind\":\"settings\"}],\"move\":0.25}"
+    assert queue.with_levels("{\"fire\":0,\"move\":0.25}",once)==expected
+    assert queue.with_levels("{\"move\":0.25}",once)==expected
+    queue.reset()
+    queue.reset()
+    assert queue.with_levels("{}",once)=="{\"uiEvents\":[{\"kind\":\"apply\"},{\"kind\":\"settings\"}]}"
+    queue.clear()
+    assert !queue.pending()
+    assert queue.input("fire","0") && queue.input("fire","1")
+    let _ = once.insert("fire",0.5)
+    assert queue.with_levels("{\"fire\":0.5}",once)=="{\"fire\":0.5}"
+    assert !queue.event("{") && !queue.input("bad","[")
+}

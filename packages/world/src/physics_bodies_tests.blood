@@ -115,13 +115,14 @@ b.mass: needs a number
 b.velocity: needs 3 numbers
 b.triangleSections[1]: needs a whole number from 0 to 65535
 b.weight: unknown field
-b.surfaces: this version cannot read it yet
 "
+    assert body_faults("{\"surfaces\":[\"wood\"]}") == "b: Body surfaces, triangleSurfaces, triangleSections and uvs require a mesh shape\n"
     assert body_faults("7") == "b: needs an object\n"
     assert body_faults("{\"shape\":null}") == "b.shape: needs an object\n"
     assert body_faults("{\"shape\":{\"radius\":1}}") == "b.shape.type: is missing\n"
     assert body_faults("{\"shape\":{\"type\":\"box\"}}") == "b.shape.halfExtents: is missing\n"
-    assert body_faults("{\"shape\":{\"type\":\"cylinder\",\"radius\":1,\"halfHeight\":1}}") == "b.shape.type: this version cannot read it yet\n"
+    assert body_faults("{\"shape\":{\"type\":\"cylinder\",\"radius\":1,\"halfHeight\":1}}") == ""
+    assert body_faults("{\"shape\":{\"type\":\"cone\",\"radius\":1,\"halfHeight\":1}}") == ""
     assert body_faults("{\"shape\":{\"type\":\"sphere\",\"radius\":1,\"center\":[0,1,0]}}") == "b.shape.center: A box, sphere or capsule has its middle at its entity. To hold one elsewhere, put the Body on a child entity with a translation\n"
     // Of a list only the first wrong entry
     assert body_faults("{\"kind\":\"static\",\"shape\":{\"type\":\"mesh\",\"vertices\":[[0,0,0],[1,0],[2,0,0]],\"triangles\":[[0,1,2],[0,1,65536],[-1,0,1]]}}") == "b.shape.vertices[1]: needs 3 numbers
@@ -158,7 +159,7 @@ priv fn scene_faults(entities: str) -> str {
     out
 }
 
-test "ccd is an issue only where it would matter" {
+test "ccd is accepted for dynamic, kinematic and sensor worlds" {
     let player = "{\"id\":\"player\",\"name\":\"P\",\"components\":{\"Body\":{\"kind\":\"kinematic\",\"ccd\":true}}}"
     let wall = "{\"id\":\"wall\",\"name\":\"W\",\"components\":{\"Body\":{\"kind\":\"static\"}}}"
     let falls = "{\"id\":\"crate\",\"name\":\"C\",\"components\":{\"Body\":{}}}"
@@ -166,14 +167,13 @@ test "ccd is an issue only where it would matter" {
     let shot = "{\"id\":\"shot\",\"name\":\"S\",\"components\":{\"Body\":{\"ccd\":true}}}"
     assert scene_faults("${player},${wall}") == ""
     assert scene_faults("${wall},${falls},${gate}") == ""
-    let refused = "scenes/main: entities.player.components.Body.ccd: ${CCD_LATER}\n"
     for others in ["${player},${falls}", "${falls},${player}", "${player},${gate}", "${gate},${player}"] {
-        assert scene_faults(others) == refused
+        assert scene_faults(others) == ""
     }
-    assert scene_faults(shot) == "scenes/main: entities.shot.components.Body.ccd: ${CCD_LATER}\n"
+    assert scene_faults(shot) == ""
 }
 
-test "a world refuses ccd in every order" {
+test "a world accepts ccd in every order" {
     let still: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
     let led = Body.default()
     led.kind = .Kinematic
@@ -188,21 +188,20 @@ test "a world refuses ccd in every order" {
         let first = Physics.default()
         assert first.insert("led", led, still, IDENTITY_QUAT) is .Ok(_)
         assert first.insert("wall", wall, still, IDENTITY_QUAT) is .Ok(_)
-        assert first.insert("other", other, still, IDENTITY_QUAT) is .Err(why) && why == "Body other: ${CCD_LATER}"
-        assert first.len() == 2u64 && first.check_links() is .Ok(_)
-        // A copy knows it too
+        assert first.insert("other", other, still, IDENTITY_QUAT) is .Ok(_)
+        assert first.len() == 3u64 && first.check_links() is .Ok(_)
         let copy = first.clone_physics()
-        assert copy.insert("other", other, still, IDENTITY_QUAT) is .Err(_)
+        assert copy.len() == 3u64 && copy.check_links() is .Ok(_)
 
         let last = Physics.default()
         assert last.insert("other", other, still, IDENTITY_QUAT) is .Ok(_)
-        assert last.insert("led", led, still, IDENTITY_QUAT) is .Err(why) && why == "Body led: ${CCD_LATER}"
-        assert last.len() == 1u64
+        assert last.insert("led", led, still, IDENTITY_QUAT) is .Ok(_)
+        assert last.len() == 2u64
     }
     let shot = Body.default()
     shot.ccd = true
     let empty = Physics.default()
-    assert empty.insert("shot", shot, still, IDENTITY_QUAT) is .Err(_)
+    assert empty.insert("shot", shot, still, IDENTITY_QUAT) is .Ok(_)
 }
 
 /// What `Arcade.from_project` says to a crate and a floor with these settings.

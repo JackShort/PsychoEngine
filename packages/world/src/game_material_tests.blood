@@ -315,6 +315,38 @@ test "parameters fill their rows in the order of their names and never span two"
     rows.clear()
     layout.pack(r.params.view_of(), |_| 5u32, mut rows)
     assert std.f32.to_bits(rows[6u64]) == NO_SURFACE_LAYER
+
+    // Packing overrides in place preserves the static lanes, including the surface reference.
+    // A later empty lookup clears every reused lane without calling layer_of or reallocating.
+    let .Some(r2) = l.resolve("m") else { assert false; return }
+    let packed: Vec<f32> = []
+    layout.pack(r2.params.view_of(), |id| if id == "brick_tex" { 17u32 } else { 2016u32 }, mut packed)
+    let values = pe_codec.SortedMap.new<MaterialValue>()
+    for i in 0u64..layout.entries.len() {
+        let _ = values.insert(layout.entries[i].name.clone(), r2.params[i].clone())
+    }
+    let overrides = pe_codec.SortedMap.new<MaterialValue>()
+    let _ = overrides.insert("a_scalar", .Scalar(9.0f32))
+    let scratch = Vec.filled<f32>(32u64, 42.0f32)
+    let cap_before = scratch.cap()
+    layout.pack_into(
+        |name| {
+            if overrides.get_cloned(name) is .Some(v) { return .Some(v) }
+            values.get_cloned(name)
+        },
+        |_| 17u32,
+        mut scratch,
+    )
+    let expected = packed.clone()
+    expected[0u64] = 9.0f32
+    assert scratch == expected
+    let layer_called = false
+    layout.pack_into(|_| Option<MaterialValue>.None, |_| { layer_called = true; 0u32 }, mut scratch)
+    assert !layer_called
+    let empty_packed: Vec<f32> = []
+    layout.pack([], |_| 0u32, mut empty_packed)
+    assert scratch == empty_packed
+    assert scratch.cap() == cap_before
 }
 
 test "a repeat is written out in blocks" {

@@ -1,0 +1,176 @@
+namespace pe_modeler
+
+@derive(std.Json)
+priv struct LintSamples {
+    ticks: Vec<u32>
+    rows: Vec<f32>
+}
+
+priv fn lint_mat_near(a:kernel.Mat3,b:kernel.Mat3,limit:f64) -> bool {
+    kernel.max_element(kernel.abs3(a.x_axis-b.x_axis)) <= limit &&
+    kernel.max_element(kernel.abs3(a.y_axis-b.y_axis)) <= limit &&
+    kernel.max_element(kernel.abs3(a.z_axis-b.z_axis)) <= limit
+}
+
+/// A controller may be the root of a whole tree. Request one world pose for
+/// each distinct controller and apply the local transforms of its descendants.
+fn lint_moments(mut ctx:pe_plugin.AuthorCtx,mut s:LintScene) fails { pe_plugin.PluginError } {
+    let by_id = Map.new<str,u64>()
+    let controllers = Vec.new<str>()
+    for t in s.things {
+        if t.controller is .Some(id) && !by_id.contains(id) {
+            by_id.insert(id.clone(),controllers.len())
+            controllers.push(id.clone())
+        }
+    }
+    let raw = ctx.script("model.lint","run",std.json.encode(controllers))?
+    let samples = std.json.decode<LintSamples>(raw) catch { _ => fail lint_invalid("The run's presented poses are unreadable.") }
+    if samples.rows.len() != controllers.len()*samples.ticks.len()*11 || samples.ticks.is_empty() {
+        fail lint_invalid("Incomplete set of presented actor poses.")
+    }
+    for i in 0..s.things.len() {
+        let .Some(id) = s.things[i].controller else { continue }
+        let .Some(slot) = by_id.get_cloned(id) else { continue }
+        let stretched = false
+        let seen = false
+        let places = Vec.new<Option<kernel.Affine>>()
+        for k in 0..samples.ticks.len() {
+            let j = (k*controllers.len()+slot)*11
+            let visible = samples.rows[j+10]
+            if visible >= 0.0f32 { seen = true }
+            if visible <= 0.0f32 { places.push(.None); continue }
+            let p = body_vec([samples.rows[j],samples.rows[j+1],samples.rows[j+2]])
+            let q = lint_quat([samples.rows[j+3],samples.rows[j+4],samples.rows[j+5],samples.rows[j+6]])
+            let scale = body_vec([samples.rows[j+7],samples.rows[j+8],samples.rows[j+9]])
+            let driven = kernel.Affine.from_scale_rotation_translation(scale,q,p).mul(s.things[i].relative)
+            let (place,size) = lint_split(driven)
+            if !lint_mat_near(size,s.things[i].size,0.002) { stretched = true }
+            places.push(.Some(place))
+        }
+        if !seen { continue }
+        if stretched {
+            places = Vec.filled<Option<kernel.Affine>>(samples.ticks.len(),.None)
+            s.left.push((s.things[i].id.clone(),"its size changes while the game runs"))
+        }
+        if places[0] is .Some(place) {
+            s.things[i].placed = kernel.lint.Placed.new(i,s.things[i].placed.shape,s.shapes,place)
+        }
+        s.things[i].places = move places
+    }
+    s.ticks = move samples.ticks
+}
+
+fn lint_at(s:LintScene,i:u64,k:u64)->Option<kernel.lint.Placed> {
+    let t = s.things[i]
+    if t.places.is_empty() { return .Some(t.placed) }
+    if k < t.places.len() && t.places[k] is .Some(p) {
+        return .Some(kernel.lint.Placed.new(i,t.placed.shape,s.shapes,p))
+    }
+    .None
+}
+
+priv struct LintMoving {
+    a:u64
+    b:u64
+    when:Vec<u64>
+}
+
+priv fn lint_steady(s:LintScene,pair:LintMoving)->bool {
+    let first:Option<kernel.Affine> = .None
+    for k in 0..s.ticks.len() {
+        let .Some(a) = lint_at(s,pair.a,k) else { continue }
+        let .Some(b) = lint_at(s,pair.b,k) else { continue }
+        let between = a.back.mul(b.place)
+        if first is .Some(base) {
+            if !lint_mat_near(base.matrix,between.matrix,1.0e-5) ||
+                kernel.max_element(kernel.abs3(base.translation-between.translation)) > 1.0e-5 { return false }
+        } else { first = .Some(between) }
+    }
+    true
+}
+
+priv fn lint_moving_pair(s:LintScene,pair:LintMoving,reach:f64)->Option<LintFinding> {
+    let steady = lint_steady(s,pair)
+    let slack = lint_give(s,s.things[pair.a],s.things[pair.b])
+    let least = reach
+    let nearest = 0u32
+    let near_at = DVec3.ZERO
+    let (start,end,worst) = (0u32,0u32,0u32)
+    let deep = 0.0f64
+    let at = DVec3.ZERO
+    for k in pair.when {
+        let .Some(p) = lint_at(s,pair.a,k) else { continue }
+        let .Some(q) = lint_at(s,pair.b,k) else { continue }
+        if lint_cross(s,p,q,kernel.INFINITY) is .Some(c) {
+            if c.depth > slack {
+                if deep == 0.0 { start = s.ticks[k] }
+                end = s.ticks[k]
+                if c.depth >= deep { worst = end; deep = c.depth; at = c.at }
+            }
+        } else if reach > 0.0 && kernel.lint.gap(s.shapes,p,q,least) is .Some(g) {
+            least = g.0
+            nearest = s.ticks[k]
+            near_at = g.1
+        }
+        if steady { break }
+    }
+    let flip = !s.things[pair.a].moves || (!s.things[pair.a].loose && s.things[pair.b].loose)
+    let a = s.things[if flip {pair.b} else {pair.a}]
+    let b = s.things[if flip {pair.a} else {pair.b}]
+    if deep > 0.0 {
+        let hint = "Change its path or its size, or name the pair in allow if it is meant."
+        let kind = if steady { if a.loose {"inside"} else {"built"} } else {"moving"}
+        let text = if steady {
+            "`${a.id}` stands ${lint_length(deep)} in `${b.id}` and moves along with it."
+        } else { "`${a.id}` goes ${lint_length(deep)} into `${b.id}`, deepest at tick $worst." }
+        let f = lint_finding(kind,[lint_who(a),lint_who(b)],deep,at,text,hint)
+        f.ticks = .Some(if steady {[s.ticks[0],s.ticks[s.ticks.len()-1]]} else {[start,end]})
+        f.worst = .Some(worst)
+        return .Some(move f)
+    }
+    if steady || least >= reach { return .None }
+    let text = "`${a.id}` passes `${b.id}` with ${lint_length(least)} between them at tick $nearest."
+    let f = lint_finding("near",[lint_who(a),lint_who(b)],reach-least,near_at,text,"Leave more room, or ask for a smaller `near`.")
+    f.ticks = .Some([nearest,nearest])
+    f.worst = .Some(nearest)
+    .Some(move f)
+}
+
+fn lint_motion(s:LintScene,ask:LintAsk,mut out:Vec<LintFinding>,mut skipped:std.BTreeMap<(u64,u64),bool>) {
+    let by_pair = Map.new<(u64,u64),u64>()
+    let pairs = Vec.new<LintMoving>()
+    for k in 0..s.ticks.len() {
+        let boxes = Vec.new<Option<kernel.Bounds>>()
+        for i in 0..s.things.len() {
+            boxes.push(if lint_at(s,i,k) is .Some(t) { .Some(t.bounds) } else { .None })
+        }
+        for pair in kernel.lint.close(boxes,ask.near) {
+            let (a,b) = (pair[0],pair[1])
+            if s.things[a].places.is_empty() && s.things[b].places.is_empty() { continue }
+            if !lint_apart(s.things[a],s.things[b],ask) { continue }
+            if by_pair.get_cloned((a,b)) is .Some(i) { pairs[i].when.push(k) }
+            else {
+                by_pair.insert((a,b),pairs.len())
+                pairs.push(LintMoving { a,b,when:[k] })
+            }
+        }
+    }
+    let weights = kernel.check.each(pairs.len(),4,|i:u64| -> u64 {
+        let highest = 0u64
+        for k in pairs[i].when {
+            let .Some(a) = lint_at(s,pairs[i].a,k) else { continue }
+            let .Some(b) = lint_at(s,pairs[i].b,k) else { continue }
+            highest = std.num.max(highest,lint_weight(s,a,b,ask.near))
+            if highest > kernel.lint.PAIRS { break }
+        }
+        highest
+    })
+    let light = [i for i in 0..pairs.len() if weights[i] <= kernel.lint.HEAVY]
+    let rows = kernel.check.each(light.len(),1,|i:u64| -> Option<LintFinding> { lint_moving_pair(s,pairs[light[i]],ask.near) })
+    for row in move rows { if move row is .Some(f) { out.push(move f) } }
+    for i in 0..pairs.len() {
+        if weights[i] <= kernel.lint.HEAVY { continue }
+        if weights[i] > kernel.lint.PAIRS { skipped.insert((pairs[i].a,pairs[i].b),true); continue }
+        if lint_moving_pair(s,pairs[i],ask.near) is .Some(item) { out.push(move item) }
+    }
+}

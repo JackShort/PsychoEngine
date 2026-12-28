@@ -2,9 +2,183 @@
 /// so a project is refused for the same reasons and in the same words wherever it is started.
 namespace pe_project
 
-/// Starts a project, or says everything that this version cannot play of it. Without a seed it is the
-/// project's own. Compiled scripts do not reach the world yet, so its rules run in a
-/// `world.StillModule`, and any script that does more is a reason to refuse.
+/// Known built-in PsychoEngine plugin IDs accepted in headless project runs when plugin crates are
+/// not statically linked into the authoring host.
+priv const STOCK_PLUGIN_IDS: [str; 22] = [
+    "atmosphere", "audio", "character-animation", "cinema", "cloth", "crowds", "destruction",
+    "fluid-studio", "fluids", "importers", "light-baker", "modeler", "navigation", "network",
+    "npc", "ocean", "pcg", "terrain", "ui", "vegetation", "vehicles", "vfx",
+]
+
+priv fn is_stock_plugin_id(id: str) -> bool {
+    for i in 0u64..STOCK_PLUGIN_IDS.len() {
+        if STOCK_PLUGIN_IDS[i] == id { return true }
+    }
+    false
+}
+
+priv fn plugin_is_disabled(config: str) -> bool {
+    let parsed = std.json.Value.parse(config) catch { _ => return false }
+    match parsed {
+        .Bool { value } => !value
+        .Object { .. } => parsed.get_view("enabled") is .Some(.Bool { value: false })
+        _ => false
+    }
+}
+
+/// Deterministic headless `world.PluginSet` that recognizes all built-in PsychoEngine plugin IDs
+/// (such as `"ocean"` in `examples/witchlight`) while still rejecting unknown plugin names.
+@derive(Copy, Eq, Show)
+pub struct HeadlessPlugins {}
+
+impl world.PluginServices for HeadlessPlugins {}
+
+impl world.PluginSet for HeadlessPlugins {
+    fn start(like: HeadlessPlugins, project: world.Project, _seed: u32, _terrain: world.Terrain) -> Result<HeadlessPlugins, Vec<world.Issue>> {
+        let issues = Vec.new<world.Issue>()
+        let named = project.game.plugin_configs.keys_view()
+        for i in 0u64..named.len() {
+            let config = project.game.plugin_configs.get_view(named[i]) ?? "null"
+            if !is_stock_plugin_id(named[i]) && !plugin_is_disabled(config) {
+                issues.push(world.Issue {
+                    path: "game.pluginConfigs.${named[i]}"
+                    message: "this build has no plugin of that name"
+                })
+            }
+        }
+        if issues.is_empty() { .Ok(like) } else { .Err(move issues) }
+    }
+
+    fn duplicate(s: HeadlessPlugins) -> HeadlessPlugins { s }
+
+    fn run(
+        mut _s: HeadlessPlugins, _phase: pe_plugin.SimPhase, _at: world.PluginTick, _terrain: world.Terrain,
+        mut _physics: world.Physics, mut _poses: world.Poses,
+    ) -> Result<(), str> { .Ok(()) }
+
+    fn refresh(mut _s: HeadlessPlugins, _terrain: world.Terrain, _physics: world.Physics, _poses: world.Poses) -> Result<(), str> { .Ok(()) }
+
+    fn step_physics(_s: HeadlessPlugins, mut physics: world.Physics, terrain: world.Terrain, water_y: f32, tick: u32) -> Result<(), str> {
+        physics.step_at(terrain, water_y, tick)
+    }
+
+    fn states(_s: HeadlessPlugins) -> pe_plugin.PluginStateStore { pe_plugin.PluginStateStore.new() }
+
+    fn query(
+        _s: HeadlessPlugins, id: str, _method: str, _args_json: str, _at: world.PluginTick, _terrain: world.Terrain,
+        _physics: world.Physics, _poses: world.Poses,
+    ) -> Result<str, str> { .Err("inactive plugin ${id}") }
+
+    fn query_rows(
+        _s: HeadlessPlugins, id: str, _method: str, _args_json: str, _at: world.PluginTick, _terrain: world.Terrain,
+        _physics: world.Physics, _poses: world.Poses,
+    ) -> Result<world.PluginRows, str> { .Err("inactive plugin ${id}") }
+
+    fn command(
+        mut _s: HeadlessPlugins, id: str, _method: str, _args_json: str, _at: world.PluginTick, _terrain: world.Terrain,
+        mut _physics: world.Physics, mut _poses: world.Poses,
+    ) -> Result<str, str> { .Err("inactive plugin ${id}") }
+}
+
+/// Pure-Venom `pe.Program` keeping the world's JSON state across ticks and checkpoints without
+/// emitting script commands, so `world.ScriptedRun` can run any valid project headlessly even when
+/// no dynamic library is loaded.
+pub struct StillProgram {
+    pub state_json: str
+    pub about_json: str
+    priv kept: Vec<Option<str>>
+}
+
+pub fn StillProgram.for_project(project: world.Project) -> StillProgram {
+    let state_json = match project.game.play {
+        .Some(play) => if play.state_json.is_empty() { "{}" } else { play.state_json.clone() }
+        .None => "{}"
+    }
+    let about_jb = world.JsonBuf.with_capacity(64u64)
+    about_jb.push_raw("[")
+    let first = true
+    if project.game.play is .Some(play) && play.sdk_json is .Some(sdk_text) {
+        if world.ScriptConfig.parse(sdk_text) is .Ok(cfg) {
+            for i in 0u64..cfg.modules.len() {
+                if !first { about_jb.push_byte(44u8) }
+                first = false
+                about_jb.push_raw("{\"name\":")
+                about_jb.push_str(cfg.modules[i].name)
+                about_jb.push_raw(",\"hooks\":[]}")
+            }
+        }
+    }
+    about_jb.push_raw("]")
+    StillProgram { state_json, about_json: about_jb.into_str(), kept: Vec.new<Option<str>>() }
+}
+
+impl pe.Program for StillProgram {
+    fn enter(mut p: StillProgram, move l: pe.Lent) -> i64 {
+        let mode = l.call.mode
+        if mode == pe.MODE_ABOUT {
+            let data = std.bytes.Bytes.new()
+            data.push_str(p.about_json)
+            let take = l.take
+            return if take(l.desk, [], data.view_of()) { 1i64 } else { -1i64 }
+        }
+        if mode == pe.MODE_MAKE || mode == pe.MODE_MOVE {
+            if l.call.module == 0u32 {
+                let text = l.data_text(l.call.state)
+                if !text.is_empty() { p.state_json = move text }
+            }
+            return 1i64
+        }
+        if mode == pe.MODE_DROP || mode == pe.MODE_RELOAD || mode == pe.MODE_STEP {
+            return 1i64
+        }
+        if mode == pe.MODE_GIVE {
+            let state = if l.call.module == 0u32 { p.state_json.clone() } else { "{}" }
+            let data = std.bytes.Bytes.new()
+            data.push_str(state)
+            let k_end = data.len().to_u32()
+            data.push_str("{}")
+            let row = pe.CommandRow {
+                op: pe.OP_PUT, field: 0u32, owner: 0u32, call: 1u32, target: pe.Id.none()
+                number: 0u32, flags: 0u32, at: [0.0f32; 4]
+                key: pe.Span { from: 0u32, to: k_end }
+                data: pe.Span { from: k_end, to: data.len().to_u32() }
+            }
+            let take = l.take
+            return if take(l.desk, [row], data.view_of()) { 1i64 } else { -1i64 }
+        }
+        1i64
+    }
+
+    fn stopped(_p: StillProgram) -> str { "" }
+
+    fn keep(mut p: StillProgram) -> u64 {
+        let n = p.kept.len()
+        for i in 0u64..n {
+            if p.kept[i] is .None {
+                p.kept[i] = .Some(p.state_json.clone())
+                return i
+            }
+        }
+        p.kept.push(.Some(p.state_json.clone()))
+        n
+    }
+
+    fn back(mut p: StillProgram, kept: u64) -> bool {
+        if kept >= p.kept.len() { return false }
+        let .Some(saved) = p.kept[kept] else { return false }
+        p.state_json = saved.clone()
+        true
+    }
+
+    fn forget(mut p: StillProgram, kept: u64) {
+        if kept < p.kept.len() { p.kept[kept] = .None }
+    }
+
+    fn close(mut p: StillProgram) { p.kept.clear() }
+}
+
+/// Starts a project in legacy `StillModule` mode, or says everything that this version cannot play
+/// of it. Without a seed it is the project's own.
 pub fn start_game(r: world.Reading, seed: Option<u32>) -> Result<world.Run<world.StillModule, world.NoPlugins>, Vec<world.Issue>> {
     let stops = unplayable(r)
     if !stops.is_empty() { return .Err(move stops) }
@@ -13,7 +187,129 @@ pub fn start_game(r: world.Reading, seed: Option<u32>) -> Result<world.Run<world
     world.Run.start_with(r.project, script, world.StillModule.new(), world.NoPlugins {}, from)
 }
 
-/// What this version cannot read or play of a project, as far as that shows without starting it.
+/// Starts a playable project (read via `game_project_playable` / `world.read_project_playable`)
+/// with any `world.PluginSet`, accepting real `.venom` gameplay scripts (`pe-play` `step(mut s, mut f)`
+/// or lone `step(state, input) -> Result<str, str>` / `run(...)`).
+pub fn start_game_with<P: world.PluginSet>(
+    r: world.Reading,
+    like: P,
+    seed: Option<u32>,
+) -> Result<world.Run<world.StillModule, P>, Vec<world.Issue>> {
+    let stops = playable_issues(r)
+    if !stops.is_empty() { return .Err(move stops) }
+    let script = match r.project.scripts.get_view(r.project.game.rules) { .Some(text) => text.to_owned(), .None => "" }
+    let from = match seed { .Some(s) => s, .None => r.project.game.seed }
+    world.Run.start_with(r.project, script, world.StillModule.new(), like, from)
+}
+
+/// Starts a playable project headlessly with `HeadlessPlugins` (accepts stock plugin configs such
+/// as `ocean`, `npc`, `sdk`, `levels`, and real `.venom` scripts without legacy refusals).
+pub fn start_game_playable(
+    r: world.Reading,
+    seed: Option<u32>,
+) -> Result<world.Run<world.StillModule, HeadlessPlugins>, Vec<world.Issue>> {
+    start_game_with(r, HeadlessPlugins {}, seed)
+}
+
+/// Reads `files` via `game_project_playable` (`world.read_project_playable`) and starts it.
+pub fn start_project_playable(
+    files: ProjectFiles,
+    seed: Option<u32>,
+) -> Result<world.Run<world.StillModule, HeadlessPlugins>, Vec<world.Issue>> {
+    start_game_playable(game_project_playable(files), seed)
+}
+
+/// Starts a playable project with real deterministic Pure-Venom script execution
+/// (`world.VenomScriptModule`) and any `world.PluginSet`.
+pub fn start_game_venom_with<P: world.PluginSet>(
+    r: world.Reading,
+    like: P,
+    seed: Option<u32>,
+) -> Result<world.Run<world.VenomScriptModule, P>, Vec<world.Issue>> {
+    let stops = playable_issues(r)
+    if !stops.is_empty() { return .Err(move stops) }
+    let rules_id = r.project.game.rules.clone()
+    let script = match r.project.scripts.get_view(rules_id) { .Some(text) => text.to_owned(), .None => "" }
+    let from = match seed { .Some(s) => s, .None => r.project.game.seed }
+    let module = world.VenomScriptModule.for_script(script, rules_id)
+    world.Run.start_with(r.project, script, move module, like, from)
+}
+
+/// Starts a playable project headlessly with real Pure-Venom script execution
+/// (`world.VenomScriptModule`) and `HeadlessPlugins`.
+pub fn start_game_venom(
+    r: world.Reading,
+    seed: Option<u32>,
+) -> Result<world.Run<world.VenomScriptModule, HeadlessPlugins>, Vec<world.Issue>> {
+    start_game_venom_with(r, HeadlessPlugins {}, seed)
+}
+
+/// Reads `files` via `game_project_playable` and starts with real Pure-Venom script execution.
+pub fn start_project_venom(
+    files: ProjectFiles,
+    seed: Option<u32>,
+) -> Result<world.Run<world.VenomScriptModule, HeadlessPlugins>, Vec<world.Issue>> {
+    start_game_venom(game_project_playable(files), seed)
+}
+
+/// Starts a real `world.ScriptedRun<S, P>` from a playable `world.Reading`, a compiled or built-in
+/// `pe.Program`, and a `world.PluginSet`.
+pub fn start_scripted_game<S: pe.Program, P: world.PluginSet + std.Storable>(
+    r: world.Reading,
+    move program: S,
+    like: P,
+    seed: Option<u32>,
+) -> Result<world.ScriptedRun<S, P>, Vec<world.Issue>> {
+    let stops = playable_issues(r)
+    if !stops.is_empty() { return .Err(move stops) }
+    let from = match seed { .Some(s) => s, .None => r.project.game.seed }
+    match world.ScriptedRun.start<S, P>(r.project, move program, like, from) {
+        .Ok(run) => .Ok(move run)
+        .Err(why) => .Err([world.Issue { path: "game", message: why }])
+    }
+}
+
+/// Starts a playable `world.ScriptedRun` backed by `StillProgram` and `HeadlessPlugins`.
+pub fn start_playable_scripted(
+    r: world.Reading,
+    seed: Option<u32>,
+) -> Result<world.ScriptedRun<StillProgram, HeadlessPlugins>, Vec<world.Issue>> {
+    let program = StillProgram.for_project(r.project)
+    start_scripted_game<StillProgram, HeadlessPlugins>(r, move program, HeadlessPlugins {}, seed)
+}
+
+/// What keeps a playable project from starting: reading issues plus an empty or entryless rules script.
+pub fn playable_issues(r: world.Reading) -> Vec<world.Issue> {
+    let stops = Vec.new<world.Issue>()
+    for i in 0u64..r.issues.len() {
+        let told = r.issues[i]
+        stops.push(world.Issue { path: told.path.clone(), message: told.message.clone() })
+    }
+    let rules = r.project.game.rules
+    if r.project.scripts.get_view(rules) is .Some(script) {
+        if !is_venom_script(script) {
+            stops.push(world.Issue {
+                path: "scripts/${rules}"
+                message: "a .venom rules script needs a `pub fn step(...)` or `pub fn run(...)` entrypoint"
+            })
+        }
+    }
+    stops
+}
+
+/// Whether a `.venom` script defines a valid `pub fn step(...)` or `pub fn run(...)` entrypoint
+/// (either `pe-play` `pub fn step(mut s: State, mut f: pe.Frame)` or lone `Result<str, str>`).
+pub fn is_venom_script(script: str) -> bool {
+    let lines = script.split("\n")
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("//") { continue }
+        if line.starts_with("pub fn step(") || line.starts_with("pub fn run(") { return true }
+    }
+    false
+}
+
+/// What this version cannot read or play of a project in legacy `StillModule` mode.
 fn unplayable(r: world.Reading) -> Vec<world.Issue> {
     let stops = Vec.new<world.Issue>()
     for i in 0u64..r.issues.len() {

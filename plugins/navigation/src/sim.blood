@@ -39,66 +39,42 @@ pub fn WalkabilityGrid.clone_grid(g: WalkabilityGrid) -> WalkabilityGrid {
 }
 
 @deterministic
-pub fn WalkabilityGrid.from_mesh(mesh: pe_walk.NavMesh, terrain: pe_walk.NavTerrain, physics: pe_walk.NavPhysics, profile: str) -> WalkabilityGrid fails { pe_walk.NavError } {
-    let preview = pe_walk.Preview {
-        profile: profile.clone()
-        actor: .None
-        from: .None
-        to: .None
-        budget: .None
-        ceiling: .None
-        every_point: true
-    }
-    let report = mesh.overlay(terrain, physics, preview)?
-    let w = report.width.to_u64()
-    let h = report.height.to_u64()
+pub fn WalkabilityGrid.from_mesh<G: pe_walk.Ground, X, B: pe_walk.WalkBodies + pe_walk.WalkQuestions<G, X>>(mesh: pe_walk.NavMesh, _terrain: G, _physics: B, profile: str) -> WalkabilityGrid fails { pe_walk.NavError } {
+    let layer = mesh.layer_view(profile)?
+    let g = layer.grid
+    let w = g.width
+    let h = g.height
     let count = w * h
     let cells = Vec.filled<u8>(count, 0u8)
-    for r in 0u64..h {
-        if r < report.walkable_rows.len() {
-            let rb: [u8] = report.walkable_rows[r]
-            let cols = if rb.len() < w { rb.len() } else { w }
-            for c in 0u64..cols {
-                if rb[c] == 49u8 { cells[r * w + c] = 1u8 } // '1'
+    let height_offsets = Vec.with_capacity<u32>(count + 1u64)
+    let heights_mm = Vec.with_capacity<i32>(layer.spans.len())
+    height_offsets.push(0u32)
+    let col_mm = Vec.new<i32>()
+    for idx in 0u64..count {
+        col_mm.clear()
+        if idx < layer.columns.len() {
+            let cvec = layer.columns[idx]
+            for ci in 0u64..cvec.len() {
+                let sp = layer.spans[cvec[ci].to_u64()]
+                if sp.dead() { continue }
+                col_mm.push(pe_walk.round_f32_ties_away(sp.at[1u64] * 1000.0f32).to_i32())
             }
         }
-    }
-    let has_heights = report.walkable == report.clear_points.len()
-    let height_offsets = Vec.new<u32>()
-    let heights_mm = Vec.new<i32>()
-    if has_heights {
-        let per_col = Vec.with_capacity<Vec<i32>>(count)
-        for _ in 0u64..count { per_col.push(Vec.new<i32>()) }
-        let min_x = report.bounds[0u64]
-        let min_z = report.bounds[1u64]
-        let max_x = report.bounds[2u64]
-        let max_z = report.bounds[3u64]
-        for i in 0u64..report.clear_points.len() {
-            let at = report.clear_points[i]
-            if at[0u64] < min_x || at[0u64] > max_x || at[2u64] < min_z || at[2u64] > max_z { continue }
-            let c_raw = ((at[0u64] - min_x) / report.spacing[0u64]).to_u64()
-            let r_raw = ((at[2u64] - min_z) / report.spacing[1u64]).to_u64()
-            let col = if c_raw >= w { w - 1u64 } else { c_raw }
-            let row = if r_raw >= h { h - 1u64 } else { r_raw }
-            per_col[row * w + col].push(pe_walk.round_f32_ties_away(at[1u64] * 1000.0f32).to_i32())
-        }
-        height_offsets.push(0u32)
-        for i in 0u64..count {
-            let sp = per_col[i]
-            // Sort & dedup
-            for a in 1u64..sp.len() {
+        if !col_mm.is_empty() {
+            cells[idx] = 1u8
+            for a in 1u64..col_mm.len() {
                 let j = a
-                while j > 0u64 && sp[j] < sp[j - 1u64] { sp.swap(j, j - 1u64); j -= 1u64 }
+                while j > 0u64 && col_mm[j] < col_mm[j - 1u64] { col_mm.swap(j, j - 1u64); j -= 1u64 }
             }
-            for a in 0u64..sp.len() {
-                if a == 0u64 || sp[a] != sp[a - 1u64] { heights_mm.push(sp[a]) }
+            for a in 0u64..col_mm.len() {
+                if a == 0u64 || col_mm[a] != col_mm[a - 1u64] { heights_mm.push(col_mm[a]) }
             }
-            height_offsets.push(heights_mm.len().to_u32())
         }
+        height_offsets.push(heights_mm.len().to_u32())
     }
     WalkabilityGrid {
-        width: report.width, height: report.height, bounds: report.bounds, spacing: report.spacing,
-        cells: move cells, has_heights, height_offsets: move height_offsets, heights_mm: move heights_mm,
+        width: w.to_u32(), height: h.to_u32(), bounds: g.bounds, spacing: g.spacing,
+        cells: move cells, has_heights: true, height_offsets: move height_offsets, heights_mm: move heights_mm,
     }
 }
 
@@ -229,6 +205,93 @@ pub fn NavSolid.from_shape(id: str, shape: pe_walk.NavShape, translation: [f32; 
             let c: [f32; 3] = [(lo[0u64] + hi[0u64]) * 0.5f32, (lo[1u64] + hi[1u64]) * 0.5f32, (lo[2u64] + hi[2u64]) * 0.5f32]
             let e: [f32; 3] = [(hi[0u64] - lo[0u64]) * 0.5f32, (hi[1u64] - lo[1u64]) * 0.5f32, (hi[2u64] - lo[2u64]) * 0.5f32]
             NavSolid { id: id.clone(), kind: 1u8, center: c, half_extents: e, radius: 0.0f32, enabled }
+        }
+    }
+}
+
+/// Converts a `world.Shape` to a conservative world-space `NavSolid` matching `origin/main:sim.rs`.
+@deterministic
+pub fn NavSolid.from_world_shape(id: str, shape: world.Shape, translation: [f32; 3], rotation: [f32; 4], enabled: bool) -> NavSolid {
+    let q = pe_walk.safe_quat(rotation)
+    match shape {
+        .Sphere { radius } => NavSolid { id: id.clone(), kind: 2u8, center: translation, half_extents: [radius, radius, radius], radius, enabled }
+        .Box { half_extents } => {
+            let ax = q.mul_vec3(pe_math.Vec3.unit_x()).scale(half_extents[0u64])
+            let ay = q.mul_vec3(pe_math.Vec3.unit_y()).scale(half_extents[1u64])
+            let az = q.mul_vec3(pe_math.Vec3.unit_z()).scale(half_extents[2u64])
+            let ext: [f32; 3] = [
+                std.f32.abs(ax.x) + std.f32.abs(ay.x) + std.f32.abs(az.x),
+                std.f32.abs(ax.y) + std.f32.abs(ay.y) + std.f32.abs(az.y),
+                std.f32.abs(ax.z) + std.f32.abs(ay.z) + std.f32.abs(az.z),
+            ]
+            NavSolid { id: id.clone(), kind: 1u8, center: translation, half_extents: ext, radius: 0.0f32, enabled }
+        }
+        .Capsule { radius, half_height } => {
+            let axis = q.mul_vec3(pe_math.Vec3.unit_y()).scale(half_height)
+            if std.f32.abs(axis.x) + std.f32.abs(axis.z) <= 1.0e-3f32 {
+                NavSolid { id: id.clone(), kind: 0u8, center: translation, half_extents: [radius, std.f32.abs(axis.y) + radius, radius], radius, enabled }
+            } else {
+                NavSolid { id: id.clone(), kind: 1u8, center: translation, half_extents: [std.f32.abs(axis.x) + radius, std.f32.abs(axis.y) + radius, std.f32.abs(axis.z) + radius], radius, enabled }
+            }
+        }
+        .Cylinder { .. } | .Cone { .. } => {
+            match shape.revolved_bounds() {
+                .Some((lo_a, hi_a)) => {
+                    let lo = pe_math.Vec3.from_array(lo_a)
+                    let hi = pe_math.Vec3.from_array(hi_a)
+                    let local_c = lo.add(hi).scale(0.5f32)
+                    let he = hi.sub(lo).scale(0.5f32)
+                    let wc = pe_math.Vec3.from_array(translation).add(q.mul_vec3(local_c))
+                    let ax = q.mul_vec3(pe_math.Vec3.unit_x()).scale(he.x)
+                    let ay = q.mul_vec3(pe_math.Vec3.unit_y()).scale(he.y)
+                    let az = q.mul_vec3(pe_math.Vec3.unit_z()).scale(he.z)
+                    let ext: [f32; 3] = [
+                        std.f32.abs(ax.x) + std.f32.abs(ay.x) + std.f32.abs(az.x),
+                        std.f32.abs(ax.y) + std.f32.abs(ay.y) + std.f32.abs(az.y),
+                        std.f32.abs(ax.z) + std.f32.abs(ay.z) + std.f32.abs(az.z),
+                    ]
+                    NavSolid { id: id.clone(), kind: 1u8, center: wc.to_array(), half_extents: ext, radius: 0.0f32, enabled }
+                }
+                .None => NavSolid { id: id.clone(), kind: 1u8, center: translation, half_extents: [0.0f32, 0.0f32, 0.0f32], radius: 0.0f32, enabled }
+            }
+        }
+        .Convex { vertices, .. } | .Mesh { vertices, .. } => {
+            if vertices.is_empty() {
+                return NavSolid { id: id.clone(), kind: 1u8, center: translation, half_extents: [0.0f32, 0.0f32, 0.0f32], radius: 0.0f32, enabled }
+            }
+            let t = pe_math.Vec3.from_array(translation)
+            let lo = pe_math.Vec3.new(1.0e30f32, 1.0e30f32, 1.0e30f32)
+            let hi = pe_math.Vec3.new(-1.0e30f32, -1.0e30f32, -1.0e30f32)
+            for i in 0u64..vertices.len() {
+                let p = t.add(q.mul_vec3(pe_math.Vec3.from_array(vertices[i])))
+                lo = pe_math.Vec3.new(pe_math.f32_min(lo.x, p.x), pe_math.f32_min(lo.y, p.y), pe_math.f32_min(lo.z, p.z))
+                hi = pe_math.Vec3.new(pe_math.f32_max(hi.x, p.x), pe_math.f32_max(hi.y, p.y), pe_math.f32_max(hi.z, p.z))
+            }
+            let c: [f32; 3] = [(lo.x + hi.x) * 0.5f32, (lo.y + hi.y) * 0.5f32, (lo.z + hi.z) * 0.5f32]
+            let e: [f32; 3] = [(hi.x - lo.x) * 0.5f32, (hi.y - lo.y) * 0.5f32, (hi.z - lo.z) * 0.5f32]
+            NavSolid { id: id.clone(), kind: 1u8, center: c, half_extents: e, radius: 0.0f32, enabled }
+        }
+        .Compound { parts } => {
+            let lo = pe_math.Vec3.new(1.0e30f32, 1.0e30f32, 1.0e30f32)
+            let hi = pe_math.Vec3.new(-1.0e30f32, -1.0e30f32, -1.0e30f32)
+            let any = false
+            for i in 0u64..parts.len() {
+                let sub = NavSolid.from_world_shape("", parts[i], translation, rotation, true)
+                let sc = pe_math.Vec3.from_array(sub.center)
+                let se = pe_math.Vec3.from_array(sub.half_extents)
+                let slo = sc.sub(se)
+                let shi = sc.add(se)
+                lo = pe_math.Vec3.new(pe_math.f32_min(lo.x, slo.x), pe_math.f32_min(lo.y, slo.y), pe_math.f32_min(lo.z, slo.z))
+                hi = pe_math.Vec3.new(pe_math.f32_max(hi.x, shi.x), pe_math.f32_max(hi.y, shi.y), pe_math.f32_max(hi.z, shi.z))
+                any = true
+            }
+            if any {
+                let c: [f32; 3] = [(lo.x + hi.x) * 0.5f32, (lo.y + hi.y) * 0.5f32, (lo.z + hi.z) * 0.5f32]
+                let e: [f32; 3] = [(hi.x - lo.x) * 0.5f32, (hi.y - lo.y) * 0.5f32, (hi.z - lo.z) * 0.5f32]
+                NavSolid { id: id.clone(), kind: 1u8, center: c, half_extents: e, radius: 0.0f32, enabled }
+            } else {
+                NavSolid { id: id.clone(), kind: 1u8, center: translation, half_extents: [0.0f32, 0.0f32, 0.0f32], radius: 0.0f32, enabled }
+            }
         }
     }
 }
@@ -451,6 +514,193 @@ pub fn NavPluginState.sync_live_blockers(mut s: NavPluginState, physics: pe_walk
         }
     }
     s.sync_anchor()
+}
+
+/// Synchronizes live blocker solids directly from `world.Physics` using cached `BodyRef` handles
+/// (zero full body copying per tick).
+@deterministic
+pub fn NavPluginState.sync_world_blockers(mut s: NavPluginState, physics: world.Physics, refs: [Option<world.BodyRef>]) {
+    if s.blocker_ids.is_empty() { return }
+    s.live_blockers.clear()
+    for i in 0u64..s.blocker_ids.len() {
+        let bid = s.blocker_ids[i]
+        let found: Option<world.BodyRef> = if i < refs.len() && refs[i] is .Some(r) {
+            .Some(r)
+        } else {
+            physics.body_ref(bid)
+        }
+        if found is .Some(bref) && physics.body_at(bref) is .Some(e) {
+            s.live_blockers.push(NavSolid.from_world_shape(bid.clone(), e.body.shape, e.pose.translation, e.pose.rotation, e.pose.enabled))
+        }
+    }
+    s.sync_anchor()
+}
+
+/// Converts a `world.Terrain` into a `pe_walk.NavTerrain` for canonical `PENV` serialization.
+pub fn world_terrain_to_nav(t: world.Terrain) -> pe_walk.NavTerrain {
+    let nt = pe_walk.NavTerrain.default()
+    nt.form = match t.form {
+        .Void => .Void
+        .Flat => .Flat
+        _ => .Flat
+    }
+    nt.water = match t.water {
+        .Dry => .Dry
+        .Sea => .Sea
+        .River => .River
+    }
+    nt.elevation = pe_walk.canon_f32(t.elevation)
+    nt.wade_depth = pe_walk.canon_f32(t.wade_depth)
+    nt.max_grade = pe_walk.canon_f32(t.max_grade)
+    nt
+}
+
+/// Evaluates walkability against the real `world.Terrain` when no baked `WalkabilityGrid` is present,
+/// supporting flat, hills, island, valley, brushes, heightfields, and sea/river water natively.
+@deterministic
+pub fn NavPluginState.is_walkable_world(n: NavPluginState, point: pe_math.Vec3, wt: Option<world.Terrain>) -> bool {
+    if !n.config.enabled || !point.is_finite() { return false }
+    for i in 0u64..n.live_blockers.len() {
+        if n.live_blockers[i].contains_foot(point, n.agent_radius, n.agent_height) { return false }
+    }
+    let local = point.sub(pe_math.Vec3.from_array(n.frame))
+    if local.x < n.bounds[0u64] || local.x > n.bounds[2u64] || local.z < n.bounds[1u64] || local.z > n.bounds[3u64] {
+        return false
+    }
+    if n.grid is .Some(g) {
+        return g.is_walkable(local, n.height_tolerance)
+    }
+    for i in 0u64..n.solids.len() {
+        if n.solids[i].contains_foot(local, n.agent_radius, n.agent_height) { return false }
+    }
+    if wt is .Some(terrain) {
+        if terrain.form is .Void { return false }
+        if terrain.hole(local.x, local.z) { return false }
+        let floor_y = terrain.height(local.x, local.z)
+        if std.f32.abs(local.y - floor_y) > n.height_tolerance { return false }
+        if terrain.normal(local.x, local.z).y + 1.0e-4f32 < n.max_slope_cos { return false }
+        if terrain.water_at(local.x, local.z) && n.water_y - floor_y > n.wade_depth + 1.0e-4f32 {
+            return false
+        }
+        return true
+    }
+    pe_plugin.NavProvider.is_walkable(n, point)
+}
+
+/// Follows floor height across stacked decks/stairs against real `world.Terrain` + baked `WalkabilityGrid`.
+@deterministic
+pub fn NavPluginState.floor_world(n: NavPluginState, from: pe_math.Vec3, to: pe_math.Vec3, wt: Option<world.Terrain>) -> Option<f32> {
+    let frame = pe_math.Vec3.from_array(n.frame)
+    let y = match n.grid {
+        .Some(g) => match g.follow(from.sub(frame), to.sub(frame), n.height_tolerance) {
+            .Some(fy) => {
+                let wy = fy + frame.y
+                if std.f32.abs(wy - to.y) > n.height_tolerance { wy } else { to.y }
+            }
+            .None => to.y
+        }
+        .None => match wt {
+            .Some(terrain) => {
+                let local_to = to.sub(frame)
+                if terrain.form is .Void { to.y } else { terrain.height(local_to.x, local_to.z) + frame.y }
+            }
+            .None => to.y
+        }
+    }
+    if n.is_walkable_world(pe_math.Vec3.new(to.x, y, to.z), wt) { .Some(y) } else { .None }
+}
+
+/// Initializes deterministic `NavPluginState` directly from real `world.Terrain`, `world.Physics`,
+/// and optional `WalkConfig` + `NavWaterSource`, returning `(state, baked_mesh_opt, profile_name)`.
+@deterministic
+pub fn NavPluginState.from_world_scene(
+    terrain: world.Terrain,
+    water_y: f32,
+    walk_cfg: Option<pe_walk.WalkConfig>,
+    physics: world.Physics,
+    config: pe_walk.NavConfig,
+    seed: u32,
+    water_override: Option<pe_walk.NavWaterSource>,
+) -> (NavPluginState, Option<pe_walk.NavMesh>, str) fails { pe_walk.NavError } {
+    config.validate()?
+    let bounds = match config.bounds {
+        .Some(b) => b
+        .None => match walk_cfg { .Some(wc) => wc.bounds, .None => pe_walk.DEFAULT_BOUNDS }
+    }
+    for i in 0u64..4u64 { bounds[i] = pe_walk.canon_f32(bounds[i]) }
+    let max_slope_deg = config.max_slope_degrees
+    let wade_depth = match config.wade_depth { .Some(w) => w, .None => terrain.wade_depth }
+    let agent_radius = pe_walk.DEFAULT_AGENT_RADIUS
+    let agent_height = pe_walk.DEFAULT_AGENT_HEIGHT
+    let mesh_revision: Option<str> = .None
+    let grid: Option<WalkabilityGrid> = .None
+    let solids = Vec.new<NavSolid>()
+    let blocker_ids = Vec.new<str>()
+    let live_blockers = Vec.new<NavSolid>()
+    let out_mesh: Option<pe_walk.NavMesh> = .None
+    let prof_name = config.profile.clone()
+
+    if walk_cfg is .Some(cfg) {
+        prof_name = if cfg.profiles.contains(config.profile) {
+            config.profile.clone()
+        } else {
+            let .Some(first_k) = cfg.profiles.key_at(0u64) else { fail pe_walk.nav_err("play.navigation requires at least one profile") }
+            first_k.to_owned()
+        }
+        let .Some(profile) = cfg.profiles.get_view(prof_name) else { fail pe_walk.nav_err("missing profile") }
+        max_slope_deg = profile.max_slope_degrees
+        wade_depth = match config.wade_depth {
+            .Some(w) => w
+            .None => match profile.wade_depth { .Some(pw) => pw, .None => terrain.wade_depth }
+        }
+        agent_radius = profile.radius
+        agent_height = profile.height
+        let bset = pe_codec.SortedMap.new<bool>()
+        for i in 0u64..cfg.blockers.len() { let _ = bset.insert(cfg.blockers[i].clone(), true) }
+        for i in 0u64..cfg.links.len() {
+            if cfg.links[i].kind is .Door {
+                if cfg.links[i].body is .Some(bid) { let _ = bset.insert(bid.clone(), true) }
+            }
+        }
+        blocker_ids = bset.keys_cloned()
+        let ws = match water_override {
+            .Some(w) => w
+            .None => pe_walk.NavWaterSource.from_terrain(terrain, water_y)
+        }
+        let mesh = pe_walk.NavMesh.bake_with_water(cfg, terrain, water_y, physics, ws)?
+        mesh_revision = .Some(mesh.revision.clone())
+        grid = .Some(WalkabilityGrid.from_mesh(mesh, terrain, physics, prof_name)?)
+        for i in 0u64..blocker_ids.len() {
+            let bid = blocker_ids[i]
+            if physics.body_ref(bid) is .Some(bref) && physics.body_at(bref) is .Some(e) {
+                live_blockers.push(NavSolid.from_world_shape(bid.clone(), e.body.shape, e.pose.translation, e.pose.rotation, e.pose.enabled))
+            }
+        }
+        out_mesh = .Some(move mesh)
+    } else {
+        for i in 0u64..physics.ref_count() {
+            let .Some(bref) = physics.ref_at(i) else { continue }
+            let .Some(e) = physics.body_at(bref) else { continue }
+            if (e.body.kind is .Static) && !e.body.sensor && e.pose.enabled {
+                solids.push(NavSolid.from_world_shape("body:${e.id}", e.body.shape, e.pose.translation, e.pose.rotation, true))
+            }
+        }
+    }
+    let st = NavPluginState {
+        tick: 0u32, seed, config: config.clone_cfg(), bounds,
+        water_y: pe_walk.canon_f32(water_y),
+        max_slope_cos: pe_walk.canon_f32(pe_walk.slope_cos(max_slope_deg)),
+        wade_depth: pe_walk.canon_f32(wade_depth),
+        height_tolerance: pe_walk.canon_f32(config.height_tolerance),
+        agent_radius: pe_walk.canon_f32(agent_radius),
+        agent_height: pe_walk.canon_f32(agent_height),
+        mesh_revision: move mesh_revision, grid: move grid,
+        solids: move solids, blocker_ids: move blocker_ids, live_blockers: move live_blockers,
+        terrain: world_terrain_to_nav(terrain), frame: [0.0f32, 0.0f32, 0.0f32],
+        anchor: pe_walk.NavWorldAnchor.zero(),
+    }
+    st.sync_anchor()
+    (move st, move out_mesh, prof_name)
 }
 
 /// Cross-domain `pe_plugin.NavProvider` implementation (`sim.rs`).

@@ -399,6 +399,7 @@ test "a breaking model shows its whole or its pieces and never both" {
     let boxes = s.light.boxes.boxes.clone()
     assert boxes != whole && !boxes.is_empty()
     // They lie still, and all of the picture but their motion stays as it was.
+    // By frame 5 (`f == 5`), the broken part is settled and retained in draw lists (`73fec69e4`).
     list.changed.clear()
     for f in 3u32..7u32 {
         s.states.scatter(0u64, list)
@@ -406,11 +407,18 @@ test "a breaking model shows its whole or its pieces and never both" {
         assert s.lists.instances.len() == 1u64 && s.lists.stats.skinned == 1u32
         assert motion(s, 0u64, none, none) && motion(s, 1u64, further, further)
         assert s.light.boxes.boxes == boxes && s.light.updates.is_empty()
+        if f >= 4u32 {
+            assert s.lists.groups[0u64].actors[0u64].parts[1u64].kept
+        }
+        if f >= 5u32 {
+            assert s.lists.groups[0u64].actors[0u64].parts[1u64].pieces[0u64].ready
+        }
     }
-    // One of them goes on after all.
+    // One of them goes on after all: drops out of retained lists immediately.
     move_pieces(mut list, [(1u32, last)])
     s.states.scatter(0u64, list)
     s.stay(7u32)
+    assert !s.lists.groups[0u64].actors[0u64].parts[1u64].kept
     assert motion(s, 0u64, none, none) && motion(s, 1u64, further, last)
     assert s.light.boxes.boxes != boxes
     // Put together again.
@@ -418,6 +426,53 @@ test "a breaking model shows its whole or its pieces and never both" {
     s.states.scatter(0u64, list)
     s.stay(8u32)
     assert s.lists.instances.len() == 3u64 && s.lists.stats.skinned == 0u32
+}
+
+test "settled broken scenery matches audit frame by frame" {
+    let fast = lone_wall(2u64, 1u32)
+    let audit = lone_wall(2u64, 1u32)
+    audit.lists.frame.audit = true
+    let at = |x: f32, y: f32| -> pe_math.Mat4 { pe_math.Mat4.from_translation(pe_math.vec3(x, y, 0.0f32)) }
+    let (none, moved, further, last) = (pe_math.Mat4.zero(), at(0.0f32, 2.0f32), at(0.0f32, 5.0f32), at(4.0f32, 5.0f32))
+    let list_f = pieces_at_home(2u64)
+    let list_a = pieces_at_home(2u64)
+    list_f.joints[1u64] = moved
+    list_a.joints[1u64] = moved
+    for f in 0u32..9u32 {
+        if f == 1u32 {
+            fast.states.scatter(0u64, list_f)
+            audit.states.scatter(0u64, list_a)
+        } else if f == 2u32 {
+            move_pieces(mut list_f, [(0u32, none), (1u32, further)])
+            move_pieces(mut list_a, [(0u32, none), (1u32, further)])
+            fast.states.scatter(0u64, list_f)
+            audit.states.scatter(0u64, list_a)
+        } else if f >= 3u32 && f < 7u32 {
+            list_f.changed.clear()
+            list_a.changed.clear()
+            fast.states.scatter(0u64, list_f)
+            audit.states.scatter(0u64, list_a)
+        } else if f == 7u32 {
+            move_pieces(mut list_f, [(1u32, last)])
+            move_pieces(mut list_a, [(1u32, last)])
+            fast.states.scatter(0u64, list_f)
+            audit.states.scatter(0u64, list_a)
+        } else if f == 8u32 {
+            list_f.clear()
+            list_a.clear()
+            fast.states.scatter(0u64, list_f)
+            audit.states.scatter(0u64, list_a)
+        }
+        fast.stay(f)
+        audit.stay(f)
+        assert fast.lists.instances.len() == audit.lists.instances.len()
+        assert fast.lists.stats == audit.lists.stats
+        assert std.slice.eq<u8>(std.pod.vec_as_bytes<ObjectRow>(fast.lists.instances), std.pod.vec_as_bytes<ObjectRow>(audit.lists.instances))
+        assert fast.light.boxes.boxes == audit.light.boxes.boxes
+        if f == 5u32 {
+            assert fast.lists.groups[0u64].actors[0u64].parts[1u64].kept && !audit.lists.groups[0u64].actors[0u64].parts[1u64].kept
+        }
+    }
 }
 
 test "a building of a hundred pieces costs those that move" {

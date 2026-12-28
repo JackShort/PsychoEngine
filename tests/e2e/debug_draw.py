@@ -13,19 +13,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from author import Client, await_build, root, workplace
 
 # Every primitive kind, in saturated colours no part of the fixture scene uses.
-SCRIPT = """
-function step(f){
-  return {state:{n:f.tick},debug:{
-    lines:[{from:[-2,1,0],to:[2,1,0],color:"#ff00ff",width:6,xray:true}],
-    boxes:[{center:[0,1,0],size:[1.5,1.5,1.5],rotation:[0,0.3827,0,0.9239],color:"#00ffff",width:4,xray:true}],
-    spheres:[{center:[0,1,0],radius:1.4,color:[1,1,0],width:3,xray:true}],
-    points:[{at:[0,2.9,0],size:24,color:"#ff00ff",xray:true},{at:[0,0.6,-9],size:32,color:"#00ff00"},
-      {at:[3,0.6,-9],size:32,color:"#0000ff",xray:true},{at:[-3,0.6,2],size:32,color:"#0000ff"}],
-    labels:[{at:[0,3.2,0],text:"debug 42",size:4,color:"#ffffff",xray:true}],
-    notes:[{ignored:true}]
-  }}
+SCRIPT = r"""@deterministic
+pub fn step(_state: str, input: str) -> Result<str, str> {
+    let ci = std.json.Cursor.new(input)
+    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }
+    .Ok("{\"state\":{\"n\":${tick}},\"debug\":{\"lines\":[{\"from\":[-2,1,0],\"to\":[2,1,0],\"color\":\"#ff00ff\",\"width\":6,\"xray\":true}],\"boxes\":[{\"center\":[0,1,0],\"size\":[1.5,1.5,1.5],\"rotation\":[0,0.3827,0,0.9239],\"color\":\"#00ffff\",\"width\":4,\"xray\":true}],\"spheres\":[{\"center\":[0,1,0],\"radius\":1.4,\"color\":[1,1,0],\"width\":3,\"xray\":true}],\"points\":[{\"at\":[0,2.9,0],\"size\":24,\"color\":\"#ff00ff\",\"xray\":true},{\"at\":[0,0.6,-9],\"size\":32,\"color\":\"#00ff00\"},{\"at\":[3,0.6,-9],\"size\":32,\"color\":\"#0000ff\",\"xray\":true},{\"at\":[-3,0.6,2],\"size\":32,\"color\":\"#0000ff\"}],\"labels\":[{\"at\":[0,3.2,0],\"text\":\"debug 42\",\"size\":4,\"color\":\"#ffffff\",\"xray\":true}],\"notes\":[{\"ignored\":true}]}}")
 }
-return {step}
 """
 # The bar fades in from the first tick on, so tick 12 shows it part of the way.
 INTERFACE = dict(

@@ -1,0 +1,516 @@
+/// Cloth, XPBD textiles, cosmetic garments, and presentation XPBD surroundings/limbs as a real
+/// plugin of a game's world (`impl SimPlugin for ClothPlugin` in Rust, implementing
+/// `world.WorldPlugin<SimState, O>` from `packages/world/src/plugin_contract.blood`).
+///
+/// Interacts directly with real `world.Physics` (every body shape for obstacles, scene sweeps,
+/// surroundings, and two-way dynamic `Impulse`/`AngularImpulse` transfer), real `world.Terrain`,
+/// real `world.Poses`, real `world.Project`, and `world.PluginServices` (`air` + `joint`).
+/// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_cloth
+
+pub struct SimState {
+    pub state: ClothState
+}
+
+pub fn SimState.duplicate(s: SimState) -> SimState {
+    let raw = pe_plugin.PluginState.snapshot(s.state)
+    let fresh = ClothState.default()
+    for i in 0u64..s.state.entity_poses.len() {
+        if s.state.entity_poses.key_at(i) is .Some(k) && s.state.entity_poses.val_at_view(i) is .Some(v) {
+            let _ = fresh.entity_poses.insert(k.to_owned(), EntityPose { translation: v.translation, rotation: v.rotation })
+        }
+    }
+    for i in 0u64..s.state.entity_records.len() {
+        if s.state.entity_records.key_at(i) is .Some(k) && s.state.entity_records.val_at_view(i) is .Some(v) {
+            let _ = fresh.entity_records.insert(k.to_owned(), v.clone_rec())
+        }
+    }
+    let _ = try pe_plugin.PluginState.restore(mut fresh, raw.view_of())
+    SimState { state: move fresh }
+}
+
+@derive(Copy)
+pub struct Sim<O> {}
+
+// ============================================================================
+// Direct `world.Project` / `world.Physics` / `world.Poses` / `PluginServices` Bridges
+// ============================================================================
+
+priv fn cloth_try_parse_json(raw: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.parse(raw)?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cloth_project_to_view(project: world.Project, terrain: world.Terrain) -> ClothProjectView {
+    let pv = ClothProjectView.default()
+    if project.game.plugin_configs.get_view(PLUGIN_ID) is .Some(raw) {
+        if cloth_try_parse_json(raw.to_owned()) is .Some(v) {
+            pv.plugin_config_raw = .Some(move v)
+        }
+    }
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        let pos = project.position_on_ground(e, terrain)
+        let ev = ClothEntityView.new(e.id, pos)
+        ev.rotation = e.transform.rotation
+        for k in 0u64..e.plugin_data.len() {
+            if e.plugin_data.key_at(k) is .Some(key) && e.plugin_data.val_at_view(k) is .Some(raw) {
+                if key.starts_with("cloth.") {
+                    if cloth_try_parse_json(raw.to_owned()) is .Some(v) {
+                        let _ = ev.plugin_data.insert(key.to_owned(), move v)
+                    }
+                }
+            }
+        }
+        pv.entities.push(move ev)
+    }
+    pv
+}
+
+priv fn cloth_is_world_active(project: world.Project) -> bool {
+    if project.game.plugin_configs.get_view(PLUGIN_ID) is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed == "false" { return false }
+        if cloth_try_parse_json(trimmed) is .Some(v) {
+            if v is .Bool { value: false } { return false }
+            if v is .Object { .. } {
+                if jget(v, "enabled") is .Some(.Bool { value: false }) { return false }
+            }
+        }
+        return true
+    }
+    for i in 0u64..project.scene.entities.len() {
+        let pd = project.scene.entities[i].plugin_data
+        for k in 0u64..pd.len() {
+            if pd.key_at(k) is .Some(key) {
+                if key.starts_with("cloth.") { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn cloth_validate_world_project(project: world.Project) -> Vec<world.Issue> {
+    let pv = cloth_project_to_view(project, project.game.terrain_or_default())
+    let found = validate_project_issues(pv)
+    let out = Vec.with_capacity<world.Issue>(found.len())
+    for i in 0u64..found.len() {
+        out.push(world.Issue { path: found[i].path.clone(), message: found[i].message.clone() })
+    }
+    out
+}
+
+priv fn world_shape_to_rigid(shape: world.Shape) -> RigidShape {
+    match shape {
+        .Sphere { radius } => .Sphere { radius }
+        .Capsule { radius, half_height } => .Capsule { radius, half_height }
+        .Box { half_extents } => .Box { half_extents }
+        // Complex shapes (Convex, Compound, Mesh) are queried directly via `world_physics.query`!
+        _ => .None
+    }
+}
+
+priv fn world_kind_to_cloth(k: world.BodyKind) -> BodyKind {
+    match k {
+        .Static => .Static
+        .Kinematic => .Kinematic
+        .Dynamic => .Dynamic
+    }
+}
+
+priv fn sync_world_physics_into_cloth(mut dst: ClothPhysicsWorld, src: world.Physics) {
+    dst.gravity = src.gravity()
+    dst.bodies = pe_codec.SortedMap.with_capacity<RigidBody>(src.entries.len())
+    dst.poses = pe_codec.SortedMap.with_capacity<RigidPose>(src.entries.len())
+    dst.applied_impulses.clear()
+    for i in 0u64..src.entries.len() {
+        let e = src.entries[i]
+        let rb = RigidBody {
+            kind: world_kind_to_cloth(e.body.kind)
+            enabled: e.body.enabled
+            sensor: e.body.sensor
+            mass: e.body.mass
+            layer: e.body.layer
+            mask: e.body.mask
+            shape: world_shape_to_rigid(e.body.shape)
+        }
+        let rp = RigidPose {
+            enabled: e.pose.enabled
+            translation: e.pose.translation
+            rotation: e.pose.rotation
+            velocity: e.pose.velocity
+            angular_velocity: e.pose.angular_velocity
+        }
+        let _ = dst.bodies.insert(e.id.clone(), rb)
+        let _ = dst.poses.insert(e.id.clone(), rp)
+    }
+    dst.world_physics = .Some(src.clone_physics())
+}
+
+priv fn sync_world_poses_into_cloth(mut dst: PoseMap, poses: world.Poses) {
+    dst.entries = pe_codec.SortedMap.with_capacity<EntityPose>(poses.len())
+    for i in 0u64..poses.len() {
+        if poses.key_at(i) is .Some(id) && poses.val_at_view(i) is .Some(ap) {
+            dst.insert(id.to_owned(), EntityPose {
+                translation: pe_math.Vec3.from_array(ap.at.translation)
+                rotation: ap.at.rotation
+            })
+        }
+    }
+}
+
+/// Populate `JointPoseTable` from real `world.PluginServices.joint` for every skeletal joint
+/// referenced by active cloth anchors or cosmetic garments.
+priv fn sync_world_joints<O: world.PluginServices>(
+    mut dst: JointPoseTable,
+    records: pe_codec.SortedMap<EntityClothRecords>,
+    others: O,
+) {
+    dst.entries.clear()
+    dst.active = false
+    for i in 0u64..records.len() {
+        let .Some(id) = records.key_at(i) else { continue }
+        let .Some(rec) = records.val_at_view(i) else { continue }
+        if rec.anchors is .Some(anc) {
+            for k in 0u64..anc.count.to_u64() {
+                if k < anc.spaces.len() && anc.spaces[k] >= 2u32 {
+                    let target = if k < anc.targets.len() {
+                        match anc.targets[k] { .Some(t) => t.clone(), .None => id.to_owned() }
+                    } else {
+                        id.to_owned()
+                    }
+                    let node = if k < anc.nodes.len() { anc.nodes[k] } else { 0u32 }
+                    if world.PluginServices.joint(others, target, node) is .Some(m) {
+                        dst.set(target, node, m)
+                    }
+                }
+            }
+        }
+        if rec.garment is .Some(g) {
+            if g.joint[0u64] != 0u32 || g.joint[1u64] != 0u32 || g.joint[2u64] != 0u32 {
+                if world.PluginServices.joint(others, id.to_owned(), g.joint[2u64]) is .Some(m) {
+                    dst.set(id.to_owned(), g.joint[2u64], m)
+                }
+            }
+        }
+    }
+}
+
+/// Sample real `world.PluginServices.air` at the cloth domain centroid (falling back cleanly to
+/// `at.weather` when no atmosphere plugin is active).
+priv fn sync_world_atmosphere<O: world.PluginServices>(
+    mut state: ClothState,
+    at: world.PluginTick,
+    others: O,
+) {
+    let seconds = at.tick.to_f32() / WORLD_HZ.to_f32()
+    state.stage.weather.wind = at.weather.wind
+    state.stage.weather.rain = at.weather.rain
+    // Sample centroid of active cloth anchor/panel frame
+    let sample_pt = state.frame
+    if world.PluginServices.air(others, sample_pt, seconds) is .Some(sample) {
+        state.atmo = UniformAtmoField.constant(sample.wind)
+    } else {
+        state.atmo = UniformAtmoField.none()
+    }
+}
+
+fn cloth_world_methods() -> Vec<world.PluginMethod> {
+    [
+        world.PluginMethod {
+            name: "inspect", command: false
+            about: r##"Inspect physical telemetry (wind, air force, reaction, torque, strain, tension, opening, energy, contacts, torn) for a cloth panel or indexed sheet."##
+            args_json: r##"{"type":"object","properties":{"target":{"type":["string","null"]}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "flow", command: false
+            about: r##"Inspect script-mediated airflow filter state for a cloth target."##
+            args_json: r##"{"type":"object","properties":{"target":{"type":["string","null"]}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "vertex", command: false
+            about: r##"Read world position, velocity, pin flag, and seam-split flag for one cloth vertex."##
+            args_json: r##"{"type":"object","properties":{"target":{"type":["string","null"]},"row":{"type":"integer"},"column":{"type":"integer"},"right":{"type":"boolean"},"index":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "mesh", command: false
+            about: r##"Read all 56 split-leaf node positions, velocities, and pin flags."##
+            args_json: r##"{"type":"object","properties":{"target":{"type":["string","null"]}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "nodes", command: false
+            about: r##"Read all indexed cloth vertex positions, velocities, pin flags, strain, and nodal masses."##
+            args_json: r##"{"type":"object","properties":{"target":{"type":["string","null"]}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "contacts", command: false
+            about: r##"Read collision contact counts, residual penetration, self-hits, swept counts, and per-node contact depths."##
+            args_json: r##"{"type":"object","properties":{"target":{"type":["string","null"]}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "attachment", command: false
+            about: r##"Inspect one named attachment group (reaction force, torque, pin error, compliance, target entity)."##
+            args_json: r##"{"type":"object","properties":{"target":{"type":["string","null"]},"attachment":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "stitch", command: false
+            about: r##"Inspect tension, damage fraction, opening gap, and tear cause for one seam stitch segment."##
+            args_json: r##"{"type":"object","properties":{"target":{"type":["string","null"]},"seam":{"type":"integer"},"segment":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "events", command: false
+            about: r##"Read chronological seam-tear event log for an indexed cloth sheet."##
+            args_json: r##"{"type":"object","properties":{"target":{"type":["string","null"]},"offset":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "budget", command: false
+            about: r##"Read topology/binding IDs, vertex/triangle/constraint counts, solver work, and active budget diagnostics."##
+            args_json: r##"{"type":"object","properties":{"target":{"type":["string","null"]}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "representation", command: false
+            about: r##"Read cosmetic LOD quality representation mode, distance thresholds, and clip refusal status."##
+            args_json: r##"{"type":"object","properties":{"target":{"type":["string","null"]}}}"##
+            result_json: r##"{"type":"object"}"##
+        },
+        world.PluginMethod {
+            name: "airflow", command: true
+            about: r##"Supply a script-mediated mean and gust wind velocity override for a cloth entity."##
+            args_json: r##"{"type":"object","properties":{"target":{"type":["string","null"]},"enabled":{"type":"boolean"},"mean":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"gust":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"sourceTick":{"type":"integer"},"responseTicks":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","required":["accepted"],"properties":{"accepted":{"type":"boolean"}}}"##
+        },
+        world.PluginMethod {
+            name: "cut", command: true
+            about: r##"Cut a contiguous range of seam segments on a split-leaf panel or indexed sheet."##
+            args_json: r##"{"type":"object","properties":{"target":{"type":["string","null"]},"seam":{"type":"integer"},"first":{"type":"integer"},"last":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","required":["accepted"],"properties":{"accepted":{"type":"boolean"}}}"##
+        },
+        world.PluginMethod {
+            name: "reset", command: true
+            about: r##"Reset cloth particles to rest shape (optionally preserving torn seams)."##
+            args_json: r##"{"type":"object","properties":{"target":{"type":["string","null"]},"preserve":{"type":"boolean"}}}"##
+            result_json: r##"{"type":"object","required":["accepted"],"properties":{"accepted":{"type":"boolean"}}}"##
+        },
+        world.PluginMethod {
+            name: "pluck", command: true
+            about: r##"Inject a smooth radial velocity impulse into unpinned cloth vertices."##
+            args_json: r##"{"type":"object","properties":{"target":{"type":["string","null"]},"point":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"delta":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"radius":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","required":["accepted"],"properties":{"accepted":{"type":"boolean"}}}"##
+        },
+        world.PluginMethod {
+            name: "activate", command: true
+            about: r##"Enable or pause simulation of an indexed cloth sheet."##
+            args_json: r##"{"type":"object","properties":{"target":{"type":["string","null"]},"active":{"type":"boolean"}}}"##
+            result_json: r##"{"type":"object","required":["accepted","changed","recook"],"properties":{"accepted":{"type":"boolean"},"changed":{"type":"integer"},"recook":{"type":"boolean"}}}"##
+        },
+        world.PluginMethod {
+            name: "attach", command: true
+            about: r##"Re-attach or relocate a named attachment group to a body, world point, socket, or bone."##
+            args_json: r##"{"type":"object","properties":{"target":{"type":["string","null"]},"attachment":{"type":"integer"},"entity":{"type":["string","null"]},"mode":{"type":"integer"},"space":{"type":"integer"},"point":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}}}"##
+            result_json: r##"{"type":"object","required":["accepted","changed","recook"],"properties":{"accepted":{"type":"boolean"},"changed":{"type":"integer"},"recook":{"type":"boolean"}}}"##
+        },
+        world.PluginMethod {
+            name: "release", command: true
+            about: r##"Release a named attachment group."##
+            args_json: r##"{"type":"object","properties":{"target":{"type":["string","null"]},"attachment":{"type":"integer"}}}"##
+            result_json: r##"{"type":"object","required":["accepted","changed","recook"],"properties":{"accepted":{"type":"boolean"},"changed":{"type":"integer"},"recook":{"type":"boolean"}}}"##
+        },
+        world.PluginMethod {
+            name: "setConstraint", command: true
+            about: r##"Update strength, max distance, and compliance on a named attachment group."##
+            args_json: r##"{"type":"object","properties":{"target":{"type":["string","null"]},"attachment":{"type":"integer"},"strength":{"type":"number"},"distance":{"type":"number"},"compliance":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","required":["accepted","changed","recook"],"properties":{"accepted":{"type":"boolean"},"changed":{"type":"integer"},"recook":{"type":"boolean"}}}"##
+        },
+        world.PluginMethod {
+            name: "setMaterial", command: true
+            about: r##"Override a bounded material property (density, thickness, friction, damping, compliance, bend, grain) on a region or edge group."##
+            args_json: r##"{"type":"object","properties":{"target":{"type":["string","null"]},"region":{"type":"integer"},"property":{"type":"integer"},"value":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","required":["accepted","changed","recook"],"properties":{"accepted":{"type":"boolean"},"changed":{"type":"integer"},"recook":{"type":"boolean"}}}"##
+        },
+        world.PluginMethod {
+            name: "submit", command: true
+            about: r##"Submit an attachment group's measured reaction force and torque to an authorized dynamic body."##
+            args_json: r##"{"type":"object","properties":{"target":{"type":["string","null"]},"attachment":{"type":"integer"},"tick":{"type":"integer"},"scale":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","required":["accepted","changed","recook"],"properties":{"accepted":{"type":"boolean"},"changed":{"type":"integer"},"recook":{"type":"boolean"}}}"##
+        },
+        world.PluginMethod {
+            name: "setDistance", command: true
+            about: r##"Update the camera distance for cosmetic QualityRange LOD selection."##
+            args_json: r##"{"type":"object","properties":{"target":{"type":["string","null"]},"distance":{"type":"number"}}}"##
+            result_json: r##"{"type":"object","required":["accepted"],"properties":{"accepted":{"type":"boolean"}}}"##
+        },
+    ]
+}
+
+priv fn cloth_refused(e: ClothError) -> pe_plugin.PluginError {
+    .ValidationFailed { reason: e.message.clone() }
+}
+
+// ============================================================================
+// `pe_plugin.PluginState`, `world.PluginServices`, and `world.WorldPlugin`
+// ============================================================================
+
+impl pe_plugin.PluginState for SimState {
+    fn snapshot(s: SimState) -> Vec<u8> { pe_plugin.PluginState.snapshot(s.state) }
+
+    fn restore(mut s: SimState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        pe_plugin.PluginState.restore(mut s.state, bytes)?
+    }
+}
+
+impl world.PluginServices for SimState {}
+
+impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
+    fn id(_p: Sim<O>) -> str { PLUGIN_ID.clone() }
+
+    fn dependencies(_p: Sim<O>) -> Vec<str> { Vec.new<str>() }
+
+    fn optional_dependencies(_p: Sim<O>) -> Vec<str> { ["atmosphere", "character-animation"] }
+
+    fn is_active(_p: Sim<O>, project: world.Project) -> bool {
+        cloth_is_world_active(project)
+    }
+
+    fn validate_project(_p: Sim<O>, project: world.Project) -> Vec<world.Issue> {
+        cloth_validate_world_project(project)
+    }
+
+    fn components(_p: Sim<O>) -> Vec<world.PluginComponent> { script_components() }
+
+    fn methods(_p: Sim<O>) -> Vec<world.PluginMethod> { cloth_world_methods() }
+
+    fn start(
+        _p: Sim<O>, project: world.Project, config_json: str, seed: u32, terrain: world.Terrain,
+    ) -> SimState fails { pe_plugin.PluginError } {
+        let trimmed = config_json.trim()
+        let cfg = if trimmed.is_empty() || trimmed == "null" {
+            ClothConfig.default()
+        } else {
+            let v = std.json.Value.parse(trimmed) catch {
+                std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid cloth config JSON" }
+            }
+            ClothConfig.from_json(v) catch { e => fail cloth_refused(e) }
+        }
+        let pv = cloth_project_to_view(project, terrain)
+        let st = ClothState.from_project(pv, move cfg, seed) catch { e => fail cloth_refused(e) }
+        st.stage.world_terrain = .Some(terrain.clone_terrain())
+        st.stage.terrain = if terrain.form is .Void { ClothTerrain.void_land() } else { ClothTerrain.flat(terrain.elevation) }
+        SimState { state: move st }
+    }
+
+    fn pre_physics(
+        _p: Sim<O>, mut state: SimState, at: world.PluginTick, _terrain: world.Terrain, _others: O,
+        mut _physics: world.Physics, mut _poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        state.state.tick = at.tick
+    }
+
+    fn animation(
+        _p: Sim<O>, mut state: SimState, at: world.PluginTick, _terrain: world.Terrain, others: O,
+        mut _physics: world.Physics, mut _poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        sync_world_joints(mut state.state.pose_provider, state.state.entity_records, others)
+        state.state.step_animation(at.tick)
+    }
+
+    fn post_physics(
+        _p: Sim<O>, mut state: SimState, at: world.PluginTick, terrain: world.Terrain, others: O,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        state.state.stage.world_terrain = .Some(terrain.clone_terrain())
+        state.state.stage.terrain = if terrain.form is .Void { ClothTerrain.void_land() } else { ClothTerrain.flat(terrain.elevation) }
+        sync_world_physics_into_cloth(mut state.state.physics, physics)
+        sync_world_poses_into_cloth(mut state.state.live_poses, poses)
+        sync_world_joints(mut state.state.pose_provider, state.state.entity_records, others)
+        sync_world_atmosphere(mut state.state, at, others)
+
+        let res = try state.state.step_post_physics(at.tick, at.dt)
+
+        // Transfer every dynamic cloth reaction impulse & angular impulse back onto real `world.Physics`!
+        let impulses = std.mem.replace(mut state.state.physics.applied_impulses, Vec.new<(str, BodyAction)>())
+        state.state.physics.world_physics = .None
+        for i in 0u64..impulses.len() {
+            let (target_id, act) = impulses[i]
+            match act {
+                .Impulse { v } => { let _ = physics.apply(target_id, .Impulse { v }) }
+                .AngularImpulse { v } => { let _ = physics.apply(target_id, .AngularImpulse { w: v }) }
+            }
+        }
+        if res is .Err(e) { fail cloth_refused(e) }
+    }
+
+    fn shift_frame(_p: Sim<O>, mut state: SimState, delta: [f32; 3]) fails { pe_plugin.PluginError } {
+        state.state.shift(pe_math.Vec3.from_array(delta))
+    }
+
+    fn refresh(
+        _p: Sim<O>, mut state: SimState, terrain: world.Terrain, physics: world.Physics, poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        state.state.stage.world_terrain = .Some(terrain.clone_terrain())
+        state.state.stage.terrain = if terrain.form is .Void { ClothTerrain.void_land() } else { ClothTerrain.flat(terrain.elevation) }
+        sync_world_physics_into_cloth(mut state.state.physics, physics)
+        state.state.physics.world_physics = .None
+        sync_world_poses_into_cloth(mut state.state.live_poses, poses)
+        state.state.rebuild_derived()
+    }
+
+    fn query(
+        _p: Sim<O>, state: SimState, method: str, args_json: str, _at: world.PluginTick, _terrain: world.Terrain, _others: O,
+        _physics: world.Physics, _poses: world.Poses,
+    ) -> str fails { pe_plugin.PluginError } {
+        let args = if args_json.trim().is_empty() { jobj_empty() } else {
+            std.json.Value.parse(args_json) catch {
+                std.json.Bad { .. } => fail pe_plugin.PluginError.InvalidCommand { reason: "invalid JSON args" }
+            }
+        }
+        let val = handle_cloth_query(state.state, method, args) catch {
+            ClothError { message } => {
+                if message.contains("unknown cloth query") {
+                    fail pe_plugin.PluginError.UnknownMethod { plugin: PLUGIN_ID.clone(), method: method.clone() }
+                }
+                fail pe_plugin.PluginError.InvalidCommand { reason: message }
+            }
+        }
+        jencode_canonical(val)
+    }
+
+    fn command(
+        _p: Sim<O>, mut state: SimState, method: str, args_json: str, at: world.PluginTick, _terrain: world.Terrain, _others: O,
+        mut physics: world.Physics, mut _poses: world.Poses,
+    ) -> str fails { pe_plugin.PluginError } {
+        let args = if args_json.trim().is_empty() { jobj_empty() } else {
+            std.json.Value.parse(args_json) catch {
+                std.json.Bad { .. } => fail pe_plugin.PluginError.InvalidCommand { reason: "invalid JSON args" }
+            }
+        }
+        sync_world_physics_into_cloth(mut state.state.physics, physics)
+        let res = try handle_cloth_command(mut state.state, method, args, at.tick)
+        let impulses = std.mem.replace(mut state.state.physics.applied_impulses, Vec.new<(str, BodyAction)>())
+        state.state.physics.world_physics = .None
+        for i in 0u64..impulses.len() {
+            let (target_id, act) = impulses[i]
+            match act {
+                .Impulse { v } => { let _ = physics.apply(target_id, .Impulse { v }) }
+                .AngularImpulse { v } => { let _ = physics.apply(target_id, .AngularImpulse { w: v }) }
+            }
+        }
+        match res {
+            .Ok(val) => jencode_canonical(val)
+            .Err(ClothError { message }) => {
+                if message.contains("unknown cloth command") {
+                    fail pe_plugin.PluginError.UnknownMethod { plugin: PLUGIN_ID.clone(), method: method.clone() }
+                }
+                fail pe_plugin.PluginError.InvalidCommand { reason: message }
+            }
+        }
+    }
+}

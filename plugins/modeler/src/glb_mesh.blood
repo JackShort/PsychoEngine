@@ -1,0 +1,180 @@
+/// One mesh per node and one primitive per distinct finish on that node.
+namespace pe_modeler
+
+priv fn glb_v3(mut out:Vec<u8>,v:DVec3) {
+    art.push_f32_le(mut out,v.x.to_f32())
+    art.push_f32_le(mut out,v.y.to_f32())
+    art.push_f32_le(mut out,v.z.to_f32())
+}
+
+/// Accumulate the two UV derivatives per corner, weighting by corner angle.
+/// Preserve each imported tangent's sign, and project the final tangent onto
+/// the normal plane. This also covers mirrored UV islands.
+priv fn glb_tangents(p:MeshPiece)->Vec<u8> {
+    let n=p.positions.len()
+    let tangents=[DVec3.ZERO for _ in 0..n]
+    let sides=[DVec3.ZERO for _ in 0..n]
+    for tri in p.triangles {
+        let i=tri[0].to_u64()
+        let j=tri[1].to_u64()
+        let k=tri[2].to_u64()
+        let a=p.positions[j]-p.positions[i]
+        let b=p.positions[k]-p.positions[i]
+        let u=(p.uvs[j][0]-p.uvs[i][0]).to_f64()
+        let v=(p.uvs[j][1]-p.uvs[i][1]).to_f64()
+        let s=(p.uvs[k][0]-p.uvs[i][0]).to_f64()
+        let t=(p.uvs[k][1]-p.uvs[i][1]).to_f64()
+        let d=u*t-v*s
+        if std.f64.abs(d)<1.0e-22 {continue}
+        let right=kernel.normalize_or((a*t-b*v)*(1.0/d),DVec3.ZERO)
+        let up=kernel.normalize_or((b*u-a*s)*(1.0/d),DVec3.ZERO)
+        for corner in 0..3 {
+            let vi=tri[corner].to_u64()
+            let e=p.positions[tri[(corner+1)%3].to_u64()]-p.positions[vi]
+            let f=p.positions[tri[(corner+2)%3].to_u64()]-p.positions[vi]
+            let angle=if e.length_squared()*f.length_squared()>1.0e-30 {kernel.angle_between(e,f)} else {1.0}
+            tangents[vi]+=right*angle
+            sides[vi]+=up*angle
+        }
+    }
+    let bytes=Vec.with_capacity<u8>(16*n)
+    for i in 0..n {
+        let normal=if i<p.normals.len() {kernel.normalize_or(p.normals[i],DVec3.Y)} else {DVec3.Y}
+        let v=tangents[i]
+        let w:Option<f32> = .None
+        if i<p.tangents.len() && art.tangent_decode(p.tangents[i]) is .Some(pair) {
+            v=DVec3.new(pair.0.x.to_f64(),pair.0.y.to_f64(),pair.0.z.to_f64())
+            w=.Some(pair.1)
+        }
+        let t=kernel.normalize_or(v-normal*v.dot(normal),kernel.basis(normal).x_axis)
+        let sign=w ?? (if normal.cross(t).dot(sides[i])<0.0 {-1.0f32} else {1.0f32})
+        glb_v3(mut bytes,t)
+        art.push_f32_le(mut bytes,sign)
+    }
+    bytes
+}
+
+priv fn glb_vertex_skin(mut out:GlbArchive,mut attrs:Fields,p:MeshPiece,lower:bool) {
+    let joints=Vec.with_capacity<u8>(p.positions.len()*8)
+    let weights=Vec.with_capacity<u8>(p.positions.len()*4)
+    for i in 0..p.positions.len() {
+        let j=if i<p.joints.len() {p.joints[i]} else {[0u16;4]}
+        let w=if i<p.weights.len() {p.weights[i]} else {[255u8,0u8,0u8,0u8]}
+        for k in 0..4 {
+            for a in 0..k {
+                if j[k]==j[a] && w[a]>0u8 {
+                    w[a]=std.num.min(255u32,w[a].to_u32()+w[k].to_u32()).to_u8()
+                    w[k]=0u8
+                    break
+                }
+            }
+            if w[k]==0u8 {j[k]=0u16}
+        }
+        for v in j {art.push_u16_le(mut joints,v)}
+        for v in w {weights.push(v)}
+    }
+    attrs.put("JOINTS_0",glb_put(mut out,"JOINTS_0",move joints,8,5123u32,"VEC4",34962u32,false,false,lower))
+    attrs.put("WEIGHTS_0",glb_put(mut out,"WEIGHTS_0",move weights,4,5121u32,"VEC4",34962u32,true,false,lower))
+}
+
+priv fn glb_primitive(mut out:GlbArchive,p:MeshPiece,model:Option<kernel.Model>,pages:[GlbPaint],tangents:Option<bool>,lower:bool)->str {
+    let material=glb_material(mut out,p,model,pages)
+    let n=p.positions.len()
+    let attrs=Fields.new()
+    let positions=Vec.with_capacity<u8>(12*n)
+    let normals=Vec.with_capacity<u8>(12*n)
+    for i in 0..n {
+        glb_v3(mut positions,p.positions[i])
+        glb_v3(mut normals,if i<p.normals.len() {kernel.normalize_or(p.normals[i],DVec3.Y)} else {DVec3.Y})
+    }
+    attrs.put("POSITION",glb_put(mut out,"POSITION",move positions,12,5126u32,"VEC3",34962u32,false,true,lower))
+    attrs.put("NORMAL",glb_put(mut out,"NORMAL",move normals,12,5126u32,"VEC3",34962u32,false,false,lower))
+    let finish=p.finish.clone() ?? art.Finish{}
+    let any_uv=for uv in p.uvs {if uv!=[0.0f32;2] {break true}} else {false}
+    if p.uvs.len()==n && (any_uv || finish.texture is .Some(_)) {
+        let uvs=Vec.with_capacity<u8>(8*n)
+        for uv in p.uvs {
+            art.push_f32_le(mut uvs,uv[0]*finish.repeat)
+            art.push_f32_le(mut uvs,uv[1]*finish.repeat)
+        }
+        attrs.put("TEXCOORD_0",glb_put(mut out,"TEXCOORD_0",move uvs,8,5126u32,"VEC2",34962u32,false,false,lower))
+        if tangents ?? (!pages.is_empty() && finish.texture is .Some(_)) {
+            let bytes=glb_tangents(p)
+            attrs.put("TANGENT",glb_put(mut out,"TANGENT",move bytes,16,5126u32,"VEC4",34962u32,false,false,lower))
+        }
+    }
+    let tinted=for c in p.colors {if c!=[255u8;4] {break true}} else {false}
+    if tinted && p.colors.len()==n && finish.vertex_layers is .None {
+        let colors=Vec.with_capacity<u8>(8*n)
+        for i in 0..p.colors.len() {
+            let c=p.colors[i]
+            for k in 0..4 {
+                if i<p.tint16.len() {art.push_u16_le(mut colors,p.tint16[i][k]);continue}
+                let v=c[k].to_f32()
+                let linear=if k==3 {v} else {v*v/255.0f32}
+                art.push_u16_le(mut colors,std.f32.round(linear*257.0f32).to_u16())
+            }
+        }
+        attrs.put("COLOR_0",glb_put(mut out,"COLOR_0",move colors,8,5123u32,"VEC4",34962u32,true,false,lower))
+    }
+    if p.skin is .Some(_) {glb_vertex_skin(mut out,mut attrs,p,lower)}
+    let small=n<=255
+    let short=n<=65535
+    let stride=if small {1u64} else if short {2u64} else {4u64}
+    let indices=Vec.with_capacity<u8>(stride*p.triangles.len()*3)
+    for tri in p.triangles {
+        for index in tri {
+            if small {indices.push(index.to_u8())}
+            else if short {art.push_u16_le(mut indices,index.to_u16())}
+            else {art.push_u32_le(mut indices,index)}
+        }
+    }
+    let prim=Fields.new()
+    prim.raw("attributes",attrs.text())
+    prim.put("indices",glb_put(mut out,"indices",move indices,stride,if small {5121u32} else if short {5123u32} else {5125u32},"SCALAR",34963u32,false,false,lower))
+    prim.put("material",material)
+    let targets=Vec.new<str>()
+    for shape in p.morphs {
+        let changes=Fields.new()
+        let pos=Vec.with_capacity<u8>(n*12)
+        let norm=Vec.with_capacity<u8>(n*12)
+        for v in shape.positions {for x in v {art.push_f32_le(mut pos,x)}}
+        for v in shape.normals {for x in v {art.push_f32_le(mut norm,x)}}
+        changes.put("POSITION",glb_put(mut out,"shape POSITION",move pos,12,5126u32,"VEC3",34962u32,false,true,lower))
+        if norm.len()==n*12 {changes.put("NORMAL",glb_put(mut out,"shape NORMAL",move norm,12,5126u32,"VEC3",34962u32,false,false,lower))}
+        targets.push(changes.text())
+    }
+    if !targets.is_empty() {prim.raw("targets",glb_list(targets))}
+    prim.text()
+}
+
+priv fn glb_mesh(mut out:GlbArchive,name:str,set:MeshSet,group:Vec<u64>,model:Option<kernel.Model>,pages:[GlbPaint],tangents:Option<bool>,level:u64)->Option<u64> {
+    let prims=Vec.new<str>()
+    for index in group {
+        if index>=set.pieces.len() {continue}
+        let p=set.pieces[index]
+        if p.positions.is_empty() || p.triangles.is_empty() {continue}
+        let start=out.streams.len()
+        prims.push(glb_primitive(mut out,p,model,pages,tangents,level>0))
+        let stop=out.streams.len()
+        out.ranges.push((level,index,start,stop))
+    }
+    if prims.is_empty() {return .None}
+    let mesh=Fields.new()
+    mesh.put("name",name)
+    mesh.raw("primitives",glb_list(prims))
+    let first=group[0]
+    if first<set.pieces.len() && !set.pieces[first].morphs.is_empty() {
+        for row in set.rig.morphs {
+            if set.pieces[first].node==.Some(row.node) {
+                mesh.put("weights",[t.weight for t in row.targets])
+                let info=Fields.new()
+                info.put("targetNames",[t.name.clone() for t in row.targets])
+                mesh.raw("extras",info.text())
+            }
+        }
+    }
+    let index=out.meshes.len()
+    out.meshes.push(mesh.text())
+    .Some(index)
+}

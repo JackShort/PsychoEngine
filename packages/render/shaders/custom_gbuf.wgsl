@@ -373,6 +373,9 @@ fn metal_and_glow(y:f32)->u32{
 fn visual_alike(o:ptr<function,Varying>,inst:u32){
     let instance=model_instances[inst];
     (*o).slab=slab_for(instance.refs.w);
+    model_fields(o,instance);
+}
+fn model_fields(o:ptr<function,Varying>,instance:ModelInstance){
     (*o).custom_mat=instance.custom_mat;
     (*o).dye=instance.glow;
     let rough_u8=u32(round((1.-sat(instance.response.x))*255.));
@@ -383,6 +386,9 @@ fn visual_alike(o:ptr<function,Varying>,inst:u32){
     (*o).data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,0.);
 }
 @vertex fn visual(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->Varying{
+    return visual_point(inst,corner);
+}
+fn visual_point(inst:u32,corner:u32)->Varying{
     let v=model_vertex(corner);
     let index=model_vertex_number(corner);
     let instance=model_instances[inst];
@@ -468,6 +474,11 @@ fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
     // The planner has put the share of light that glass blocks into its
     // opacity. The sign tells visual_cutout that it is glass.
     let tint_alpha=instance.tint.a*select(1.,-1.,coating(instance.refs.z).family==2u);
+    // On an opaque draw, vertex alpha can carry material data. Camera
+    // coverage rejects only values below .005. Interpolate the vertex
+    // channel separately so the same test happens per shadow texel.
+    let solid=tint_alpha>=.9999&&instance.response.w<.5&&instance.glow.w==0.;
+    let separate=mask||solid;
     let slab=slab_for(instance.refs.w);
     let disp_n=transform_normal(m,v.norm.xyz);
     let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
@@ -476,7 +487,7 @@ fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
     var projected=light*vec4f(swayed,1.);
     /*OE_STREAM_CASTER*/
     return ModelShadow(projected,v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw,64u+instance_primary_slot(instance),
-        vec4f(tint_alpha*select(v.color.a,1.,mask),instance.glow.w,instance.response.w,select(1.,v.color.a,mask)),
+        vec4f(tint_alpha*select(v.color.a,1.,separate),instance.glow.w,instance.response.w,select(1.,v.color.a,separate)),
         instance.custom_mat,swayed);
 }
 @vertex fn visual_near(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelShadow{return model_shadow(corner,model_instances[inst],f.sun_near);}
@@ -527,7 +538,7 @@ fn even_dots(at:vec2f)->f32{
 }
 @fragment fn visual_cutout(v:ModelShadow){
     let coverage=model_alpha(v.kind,v.uv,dpdx(v.uv),dpdy(v.uv))*v.opacity.w;
-    if coverage<v.opacity.y{discard;}
+    if coverage<v.opacity.y||(v.opacity.y==0.&&v.opacity.w<.005){discard;}
     let opacity=abs(v.opacity.x)*select(1.,coverage,v.opacity.z>.5);
     if opacity<1.&&opacity<select(hash2(floor(v.pos.xy)),even_dots(v.pos.xy),v.opacity.x<0.){discard;}
     /*OE_CUSTOM_SHADOW_MASK*/
@@ -792,7 +803,37 @@ fn told_surface(v:Varying,by:Slopes)->Told{
 
 // Thin 256-bit G-buffer fragment entry point for opaque/masked programmable
 // custom Master Materials. Resolved in `main.wgsl::custom_resolve`.
+// The G-buffer needs fewer fields than masks and surface layers. Keep every
+// varying it interpolates at the original precision. The identical parameters
+// of a model come from the same instance row once a pixel survives depth.
+struct SurfacePoint{
+    @invariant @builtin(position) pos:vec4f,
+    @location(0) p:vec3f,
+    @location(1) n:vec3f,
+    @location(2) albedo:vec4f,
+    @location(3) uv:vec2f,
+    @location(4) @interpolate(flat) model:vec3u,
+    @location(5) old:vec4f,
+    @location(6) tangent:vec4f,
+    @location(7) local_p:vec3f,
+    @location(8) local_n:vec3f,
+}
+@vertex fn visual_surface(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->SurfacePoint{
+    let v=visual_point(inst,corner);
+    return SurfacePoint(v.pos,v.p,v.n,v.albedo,v.uv,vec3u(inst,v.slab.xy),v.old,v.tangent,v.local_p,v.local_n);
+}
+@fragment fn custom_gbuf_surface(at:SurfacePoint)->CustomGbufOut{
+    var v:Varying;
+    model_fields(&v,model_instances[at.model.x]);
+    v.slab=vec4u(at.model.yz,0u,0u);
+    v.pos=at.pos;v.p=at.p;v.n=at.n;v.albedo=at.albedo;v.uv=at.uv;
+    v.old=at.old;v.tangent=at.tangent;v.local_p=at.local_p;v.local_n=at.local_n;
+    return material_words(v);
+}
 @fragment fn custom_gbuf_model(v:Varying)->CustomGbufOut{
+    return material_words(v);
+}
+fn material_words(v:Varying)->CustomGbufOut{
     let t=told_surface(v,slopes(v));
     return gbuf_words(v,t,dpdx(t.n),dpdy(t.n));
 }

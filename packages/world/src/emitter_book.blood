@@ -280,6 +280,8 @@ priv struct BirthLine {
 /// it follows from the ticks and belongs into no digest.
 pub struct EmitterBook {
     pub places: Vec<EmitterPlace>
+    /// Actor order stays intact. Only the index follows bytewise emitter IDs.
+    priv by_name: Vec<u64>
     priv lines: Vec<BirthLine>
     /// The last tick recorded, `.None` for a state that was just decoded
     priv seen: Option<u32>
@@ -288,16 +290,19 @@ pub struct EmitterBook {
 pub fn EmitterBook.new(move places: Vec<EmitterPlace>) -> EmitterBook {
     let lines = Vec.with_capacity<BirthLine>(places.len())
     for _ in 0u64..places.len() { lines.push(BirthLine { trail: EmitterTrail {}, logged: false, rates: RateLog {}, parted: false, shown: EmitterTrail {}, life: 0u32, gone: false }) }
-    EmitterBook { places: move places, lines: move lines, seen: .None }
+    let by_name = [i for i in 0u64..places.len()]
+    by_name.sort_unstable_by(|a: u64, b: u64| {
+        let order = pe_codec.cmp_str_bytes(places[a].id, places[b].id)
+        if order == .Equal { a.cmp(b) } else { order }
+    })
+    EmitterBook { places: move places, by_name: move by_name, lines: move lines, seen: .None }
 }
 
 /// Goes on with the emitters of another scene. Those with the same ID keep their births.
 pub fn EmitterBook.change(mut b: EmitterBook, move places: Vec<EmitterPlace>) {
     let fresh = EmitterBook.new(move places)
-    let known = pe_codec.SortedMap.new<u64>()
-    for i in 0u64..b.places.len() { known.insert(b.places[i].id.clone(), i) }
     for i in 0u64..fresh.places.len() {
-        if known.get_view(fresh.places[i].id) is .Some(at) { std.mem.swap(mut fresh.lines[i], mut b.lines[at]) }
+        if b.find(fresh.places[i].id) is .Some(at) { std.mem.swap(mut fresh.lines[i], mut b.lines[at]) }
     }
     fresh.seen = b.seen
     b = move fresh
@@ -321,8 +326,28 @@ pub fn EmitterBook.life(b: EmitterBook, at: u64) -> u32 { b.lines[at].life }
 
 /// Where an emitter is among `places`.
 pub fn EmitterBook.find(b: EmitterBook, id: str) -> Option<u64> {
-    for i in 0u64..b.places.len() { if b.places[i].id == id { return .Some(i) } }
-    .None
+    let cursor = 0u64
+    b.find_next(id, mut cursor)
+}
+
+/// Adjacent sites in a sorted render pass cost one equality test. Unmounted
+/// emitters and actors reordered by restore can jump to any other ID.
+pub fn EmitterBook.find_next(b: EmitterBook, id: str, mut cursor: u64) -> Option<u64> {
+    let n = b.by_name.len()
+    if cursor < n && b.places[b.by_name[cursor]].id == id {
+        cursor += 1u64
+        return .Some(b.by_name[cursor - 1u64])
+    }
+    let (lo, hi) = (0u64, n)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if pe_codec.cmp_str_bytes(b.places[b.by_name[mid]].id, id) is .Less { lo = mid + 1u64 }
+        else { hi = mid }
+    }
+    cursor = lo
+    if lo == n || b.places[b.by_name[lo]].id != id { return .None }
+    cursor += 1u64
+    .Some(b.by_name[lo])
 }
 
 /// The origin of a streamed world has moved, and all places in it by `by`.
@@ -339,9 +364,10 @@ pub fn EmitterBook.record(mut b: EmitterBook, tick: u32, mounts: [EmitterMount])
     let n = b.places.len()
     if n > 0u64 {
         let (places, seen): (view Vec<EmitterPlace>, Option<u32>) = (b.places, b.seen)
-        std.sync.SimPool.par_chunks_mut<BirthLine>(mut b.lines.slice_mut(0u64, n), 64u64, |part: u64, mut lines: [BirthLine]| {
+        let width = if std.os.target() is .Wasm && (n < 512u64 || !pe_codec.PreparePool.tick_workers()) { n } else { 64u64 }
+        pe_codec.PreparePool.par_chunks_mut<BirthLine>(mut b.lines.slice_mut(0u64, n), width, |part: u64, mut lines: [BirthLine]| {
             for i in 0u64..lines.len() {
-                let at = part * 64u64 + i
+                let at = part * width + i
                 if places[at].config.space == .Local {
                     lines[i].follow_rate(places[at], seen, tick, mounts[at])
                 } else {
@@ -358,11 +384,16 @@ priv fn BirthLine.follow_trail(mut l: BirthLine, p: EmitterPlace, tick: u32, mou
     // The game's trail stops while its actor is hidden. A hidden emitter keeps emitting, and a
     // destroyed one takes its particles along, so the picture follows a copy from the first tick
     // that differs.
-    let emitting = !l.trail.samples.is_empty() && l.trail.samples[0u64].births < l.trail.total_births
-    let differs = if mount.member { !now.visible && now.rate > 0.0f32 } else { emitting }
+    let differs = if mount.member {
+        !now.visible && now.rate > 0.0f32
+    } else {
+        !l.trail.samples.is_empty() && l.trail.samples[0u64].births < l.trail.total_births
+    }
     if !l.parted && differs {
         l.parted = true
-        l.shown = l.trail.clone_trail()
+        // Ordinary ticks already update the same per-emitter allocation.
+        // A hidden actor forks its history only on the first divergent tick.
+        l.shown.refill_for_record(l.trail, tick, p.config)
         l.gone = false
     }
     l.trail.record(tick, now, p.config)
@@ -408,5 +439,318 @@ priv fn BirthLine.follow_rate(mut l: BirthLine, p: EmitterPlace, seen: Option<u3
         l.rates.retire(tick)
         l.gone = true
         l.life += 1u32
+    }
+}
+
+/// Pairs world-space `places` (in mount order, which can differ from ID order) against a sorted
+/// `trails` table in one ordered pass with binary-search fallback on out-of-order runs, rejecting
+/// duplicate emitter IDs and recording once without double-recording any matched prefix
+/// (`crates/world/src/arcade.rs::Arcade::record_emitter_trails`).
+pub fn record_world_trails_ordered(
+    places: [EmitterPlace],
+    mounts: [EmitterMount],
+    tick: u32,
+    mut trails: pe_codec.SortedMap<EmitterTrail>,
+) -> Result<(), str> {
+    assert mounts.len() == places.len()
+    let (keys, vals) = std.mem.replace(mut trails, pe_codec.SortedMap.new<EmitterTrail>()).into_parts()
+    let paired_places = Vec.new<u64>()
+    let paired_slots = Vec.new<u64>()
+    let attempts = 0u32
+    while attempts < 2u32 {
+        attempts += 1u32
+        paired_places.clear()
+        paired_slots.clear()
+        let taken = Vec.filled<bool>(keys.len(), false)
+        let missing = Vec.new<str>()
+        let ordered = 0u64
+        let rest_from = keys.len()
+        let next = 0u64
+        for pi in 0u64..places.len() {
+            if places[pi].config.space == .Local { continue }
+            let id = places[pi].id
+            if rest_from == keys.len() {
+                if ordered < keys.len() && keys[ordered] == id {
+                    if taken[ordered] {
+                        trails = pe_codec.SortedMap.from_sorted(move keys, move vals)
+                        return .Err("duplicate emitter ID: ${id}")
+                    }
+                    taken[ordered] = true
+                    paired_places.push(pi)
+                    paired_slots.push(ordered)
+                    ordered += 1u64
+                    continue
+                }
+                // Children and unmounted emitters can interrupt ID order.
+                // Index remaining entries and seek once per ordered run.
+                rest_from = ordered
+                next = rest_from
+            }
+            if next >= keys.len() || keys[next] != id {
+                let lo = rest_from
+                let hi = keys.len()
+                let found = keys.len()
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2u64
+                    match pe_codec.cmp_str_bytes(keys[mid], id) {
+                        .Equal => { found = mid; break }
+                        .Less => lo = mid + 1u64
+                        .Greater => hi = mid
+                    }
+                }
+                if found == keys.len() {
+                    // Check if already matched in prefix (duplicate ID!)
+                    let p_lo = 0u64
+                    let p_hi = rest_from
+                    while p_lo < p_hi {
+                        let mid = p_lo + (p_hi - p_lo) / 2u64
+                        match pe_codec.cmp_str_bytes(keys[mid], id) {
+                            .Equal => {
+                                trails = pe_codec.SortedMap.from_sorted(move keys, move vals)
+                                return .Err("duplicate emitter ID: ${id}")
+                            }
+                            .Less => p_lo = mid + 1u64
+                            .Greater => p_hi = mid
+                        }
+                    }
+                    missing.push(id.clone())
+                    continue
+                }
+                next = found
+            }
+            if taken[next] {
+                trails = pe_codec.SortedMap.from_sorted(move keys, move vals)
+                return .Err("duplicate emitter ID: ${id}")
+            }
+            taken[next] = true
+            paired_places.push(pi)
+            paired_slots.push(next)
+            next += 1u64
+        }
+        if missing.is_empty() { break }
+        // Only a new or restored stage needs another pass. No writes yet.
+        let rebuilt = pe_codec.SortedMap.from_sorted(move keys, move vals)
+        let expected = rebuilt.len() + missing.len()
+        for mi in 0u64..missing.len() {
+            let _ = rebuilt.insert(missing[mi].clone(), EmitterTrail {})
+        }
+        if rebuilt.len() != expected {
+            trails = move rebuilt
+            return .Err("duplicate emitter ID")
+        }
+        let (rk, rv) = rebuilt.into_parts()
+        keys = move rk
+        vals = move rv
+    }
+    for k in 0u64..paired_places.len() {
+        let pi = paired_places[k]
+        let slot = paired_slots[k]
+        let now = places[pi].tick(mounts[pi], vals[slot])
+        vals[slot].record(tick, now, places[pi].config)
+    }
+    trails = pe_codec.SortedMap.from_sorted(move keys, move vals)
+    .Ok(())
+}
+
+pub fn emitter_pose(p: ActorPose, off: bool) -> EmitterPose {
+    let setting: Option<EmitterSetting> = .None
+    if p.emitter is .Some(e) {
+        setting = .Some(EmitterSetting {
+            rate: e.rate, color: emitter_color(e.color)
+            scale: BirthScale { size: e.size, speed: e.speed }
+        })
+    }
+    EmitterPose {
+        translation: p.at.translation, rotation: p.at.rotation, scale: p.at.scale, visible: p.visible && !off
+        tint: p.tint, emission: p.emission, opacity: p.opacity, setting
+    }
+}
+
+/// Static sites have no driver. Several child emitters can share a driver.
+/// Verify the name before reusing a row after scene changes and actor reordering.
+pub fn follow_emitters(p: Poses, places: [EmitterPlace], mut slots: Vec<Option<u64>>, mut mounts: Vec<EmitterMount>) {
+    while slots.len() < places.len() { slots.push(.None) }
+    slots.truncate(places.len())
+    mounts.clear()
+    for i in 0u64..places.len() {
+        let .Some(id) = places[i].actor else {
+            slots[i] = .None
+            mounts.push(EmitterMount {})
+            continue
+        }
+        if i > 0u64 && places[i - 1u64].actor == places[i].actor {
+            slots[i] = slots[i - 1u64]
+            let previous = mounts[i - 1u64]
+            mounts.push(previous)
+            continue
+        }
+        let at: Option<u64> = .None
+        if slots[i] is .Some(slot) && p.key_at(slot) is .Some(name) && name == id {
+            at = .Some(slot)
+        } else if p.ref_of(id) is .Some(who) {
+            at = p.place_of(who)
+        }
+        slots[i] = at
+        if at is .Some(place) && p.val_at_view(place) is .Some(now) && p.before_at(place) is .Some(old) {
+            mounts.push(EmitterMount {
+                pose: .Some(emitter_pose(now, false)), before: .Some(emitter_pose(old, false))
+                enabled: !p.is_off(place)
+            })
+        } else {
+            mounts.push(EmitterMount { member: false })
+        }
+    }
+}
+
+
+/// Per-tick particle history belongs to simulation, including ticks between
+/// pictures and ticks computed by the detached worker. The renderer can keep
+/// a second, hidden branch, but only committed world trails enter the digest.
+pub struct EmitterHistory {
+    pub book: EmitterBook
+    slots: Vec<Option<u64>> = []
+    mounts: Vec<EmitterMount> = []
+}
+
+pub fn EmitterHistory.clone_history(h: EmitterHistory) -> EmitterHistory {
+    let lines = Vec.with_capacity<BirthLine>(h.book.lines.len())
+    for line in h.book.lines {
+        lines.push(BirthLine {
+            trail: line.trail.clone_trail(), shown: line.shown.clone_trail()
+            rates: line.rates.clone(), logged: line.logged, parted: line.parted
+            life: line.life, gone: line.gone
+        })
+    }
+    EmitterHistory {
+        book: EmitterBook {
+            places: h.book.places.clone(), by_name: h.book.by_name.clone()
+            lines: move lines, seen: h.book.seen
+        }
+        slots: h.slots.clone()
+    }
+}
+
+pub fn EmitterBook.same_sources(b: EmitterBook, other: EmitterBook) -> bool {
+    if b.places.len() != other.places.len() { return false }
+    for i in 0u64..b.places.len() {
+        if b.places[i].id != other.places[i].id { return false }
+    }
+    true
+}
+
+fn Arcade.open_emitters(mut a: Arcade, project: Project, indices: [u64], tick: u32) {
+    let list: Vec<SceneEmitter> = []
+    for i in indices {
+        if project.scene.entities[i].emitter is .Some(raw) {
+            list.push(SceneEmitter { entity: i, emitter: raw.clone() })
+        }
+    }
+    if list.is_empty() { a.history = .None; return }
+    let places = emitter_places(project, list, |name: str| a.poses.contains(name))
+    if places.is_empty() { a.history = .None; return }
+    a.history = .Some(EmitterHistory { book: EmitterBook.new(move places) })
+    a.record_emitters(tick)
+}
+
+fn Arcade.record_emitters(mut a: Arcade, tick: u32) {
+    let .Some(h) = std.mem.take(mut a.history) else { return }
+    follow_emitters(a.poses, h.book.places, mut h.slots, mut h.mounts)
+    h.book.record(tick, h.mounts)
+    a.history = .Some(move h)
+}
+
+fn Arcade.shift_emitters(mut a: Arcade, delta: [f32; 3]) {
+    let .Some(h) = std.mem.take(mut a.history) else { return }
+    h.book.move_by(delta)
+    for place in mut h.book.places {
+        if place.actor is .None {
+            for i in 0u64..3u64 { place.position[i] += delta[i] }
+        }
+    }
+    a.history = .Some(move h)
+}
+
+priv fn JsonBuf.birth_scale(mut jb: JsonBuf, scale: BirthScale) {
+    jb.push_raw("{\"size\":")
+    jb.push_f32(scale.size)
+    jb.push_raw(",\"speed\":")
+    jb.push_f32(scale.speed)
+    jb.push_byte(125u8)
+}
+
+priv fn EmitterTrail.write_trail(t: EmitterTrail, mut jb: JsonBuf) {
+    jb.push_raw("{\"samples\":[")
+    for i in 0u64..t.samples.len() {
+        let s = t.samples[i]
+        if i != 0u64 { jb.push_byte(44u8) }
+        jb.push_raw("{\"tick\":")
+        jb.push_u32(s.tick)
+        jb.push_raw(",\"position\":")
+        jb.push_f32_3(s.position)
+        jb.push_raw(",\"rotation\":")
+        jb.push_f32_4(s.rotation)
+        jb.push_raw(",\"births\":")
+        jb.push_u32(s.births)
+        jb.push_raw(",\"color\":")
+        jb.push_f32_3(s.color)
+        jb.push_raw(",\"opacity\":")
+        jb.push_f32(s.opacity)
+        if !s.scale.is_authored() { jb.push_raw(",\"scale\":"); jb.birth_scale(s.scale) }
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("],\"totalBirths\":")
+    jb.push_u32(t.total_births)
+    jb.push_raw(",\"carry\":")
+    jb.push_f32(t.carry)
+    jb.push_raw(",\"lastTick\":")
+    jb.push_u32(t.last_tick)
+    jb.push_raw(",\"lastRate\":")
+    jb.push_f32(t.last_rate)
+    jb.push_raw(",\"lastVisible\":")
+    jb.push_bool(t.last_visible)
+    if !t.last_scale.is_authored() { jb.push_raw(",\"lastScale\":"); jb.birth_scale(t.last_scale) }
+    if t.admit_period > 0u32 { jb.push_raw(",\"admitPeriod\":"); jb.push_u32(t.admit_period) }
+    if t.peak_tick > 0u32 { jb.push_raw(",\"peakTick\":"); jb.push_u32(t.peak_tick) }
+    if t.held { jb.push_raw(",\"held\":true") }
+    jb.push_byte(125u8)
+}
+
+fn EmitterHistory.write_trails(h: EmitterHistory, mut jb: JsonBuf) {
+    let started = false
+    for at in h.book.by_name {
+        if h.book.places[at].config.space == .Local { continue }
+        if started { jb.push_byte(44u8) } else { jb.push_raw(",\"emitterTrails\":{"); started = true }
+        jb.push_key(h.book.places[at].id)
+        h.book.game_trail(at).write_trail(mut jb)
+    }
+    if started { jb.push_byte(125u8) }
+}
+
+/// Apply committed membership and frame edits only after the staged pose
+/// transaction succeeds, preserving birth histories for retained emitters.
+fn Arcade.complete_stream(mut a: Arcade, project: Project, delta: Option<StreamStepDelta>) {
+    let .Some(changes) = delta else { return }
+    if changes.rebased_shift is .Some(d) {
+        a.shift_emitters([-d.x.to_f32(), -d.y.to_f32(), -d.z.to_f32()])
+        a.poses.jumped()
+    }
+    if changes.added.is_empty() && changes.removed.is_empty() { return }
+    let list: Vec<SceneEmitter> = []
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        if e.emitter is .Some(raw) && a.sdk.find_actor(e.id) is .Some(_) {
+            list.push(SceneEmitter { entity: i, emitter: raw.clone() })
+        }
+    }
+    if list.is_empty() { a.history = .None; return }
+    let places = emitter_places(project, list, |name: str| a.poses.contains(name))
+    if places.is_empty() { a.history = .None; return }
+    if a.history.take() is .Some(h) {
+        h.book.change(move places)
+        h.slots.clear()
+        h.mounts.clear()
+        a.history = .Some(move h)
+    } else {
+        a.history = .Some(EmitterHistory { book: EmitterBook.new(move places) })
     }
 }

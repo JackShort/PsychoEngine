@@ -1,0 +1,275 @@
+/// Plugin participating media (smoke, fire) and liquid meshes for the path tracer:
+/// WGSL symbol namespacing, `@group(2) @binding(...)` renumbering, storage-buffer budget
+/// enforcement, `path_volumes.wgsl` dispatch codegen, bind-group 2 creation, and plugin stage
+/// suppression while the traced picture is displayed.
+///
+/// 1:1 port of `origin/main:crates/render/src/path_tracer/volumes.rs`.
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_render
+
+priv const PT_VOLUME_GROUP: str = "@group(2) @binding("
+/// Storage buffers that the path tracer itself uses at most (see `docs/binding-budget.md`).
+pub const PT_VOLUME_OWN_BUFFERS: u64 = 8u64
+
+/// One binding resource a plugin gives to `@group(2)` of the path tracer.
+@derive(Copy, Eq, Show)
+pub enum PathTracedInput {
+    View(pe_gpu_abi.ImageView)
+    Sampler(pe_gpu_abi.Sampler)
+    /// Buffer handle and whether its usage includes `BUF_STORAGE`.
+    Buffer { buffer: pe_gpu_abi.Buffer, is_storage: bool }
+}
+
+/// Closed liquid/volume mesh buffer supplied by a plugin (`capture_given`).
+@derive(Copy, Eq, Show)
+pub struct PathTracedMesh {
+    pub corners: pe_gpu_abi.Buffer
+    pub count: pe_gpu_abi.Buffer
+    pub most: u32
+}
+
+/// Plugin volumetric WGSL and bind-group 2 resources.
+pub struct PathTracedVolumes {
+    pub code: str
+    pub inputs: Vec<PathTracedInput>
+}
+
+/// Everything one plugin provides to the path tracer for a frame.
+pub struct PathTracedPlugin {
+    pub volumes: Option<PathTracedVolumes> = .None
+    pub meshes: Vec<PathTracedMesh> = []
+    pub left_out: Vec<[str; 2]> = []
+}
+
+/// Aggregated plugin volumes and meshes gathered for one traced picture (`volumes.rs::Volumes`).
+pub struct PathVolumes {
+    /// `(wgsl_prefix, namespaced_and_renumbered_wgsl)` for every plugin with volumes.
+    pub code: Vec<(str, str)>
+    pub inputs: Vec<PathTracedInput>
+    /// `(plugin_id, mesh)` for closed surfaces given by plugins.
+    pub meshes: Vec<(str, PathTracedMesh)>
+    /// Plugin IDs traced in this picture (suppressed in live overlay stages).
+    pub shown: Vec<str>
+    /// `[feature, instead]` gap entries for features left out.
+    pub left_out: Vec<[str; 2]>
+}
+
+pub fn PathVolumes.new() -> PathVolumes {
+    PathVolumes { code: [], inputs: [], meshes: [], shown: [], left_out: [] }
+}
+
+priv fn pt_count_storage_inputs(inputs: [PathTracedInput]) -> u64 {
+    let n = 0u64
+    for i in 0u64..inputs.len() {
+        if inputs[i] is .Buffer { is_storage: true, .. } { n += 1u64 }
+    }
+    n
+}
+
+/// Registers one plugin's traced volumes/meshes within the device's per-stage storage-buffer `limit`.
+pub fn PathVolumes.add(mut v: PathVolumes, id: str, move traced: PathTracedPlugin, limit: u64) -> Result<(), str> {
+    if traced.volumes is .Some(vol) {
+        if PT_VOLUME_OWN_BUFFERS + pt_count_storage_inputs(v.inputs.view_of()) + pt_count_storage_inputs(vol.inputs.view_of()) > limit {
+            v.left_out.push([
+                "the smoke and fire of the plugin ${id}",
+                "laid over the picture by the real-time renderer: this device cannot give the path tracer that many buffers",
+            ])
+            return .Ok(())
+        }
+        let numbered = match path_volume_number(vol.code, v.inputs.len(), vol.inputs.len()) {
+            .Ok(s) => move s
+            .Err(e) => return .Err("the plugin ${id} gives the path tracer ${e}")
+        }
+        let prefix = path_volume_name(id)
+        let scoped = path_volume_own_names(numbered, prefix)
+        v.code.push((move prefix, move scoped))
+        for i in 0u64..vol.inputs.len() { v.inputs.push(vol.inputs[i]) }
+    }
+    for i in 0u64..traced.meshes.len() {
+        v.meshes.push((id.clone(), traced.meshes[i]))
+    }
+    v.shown.push(id.clone())
+    for i in 0u64..traced.left_out.len() {
+        v.left_out.push([traced.left_out[i][0u64].clone(), traced.left_out[i][1u64].clone()])
+    }
+    .Ok(())
+}
+
+/// Creates `@group(2)` bind group for plugin volumes if any inputs are present (`volumes.rs::Volumes::group`).
+pub fn PathVolumes.bind_group(
+    v: PathVolumes,
+    mut d: pe_gpu_abi.GpuDevice,
+    trace_pipe: pe_gpu_abi.ComputePipeline,
+) -> Option<pe_gpu_abi.BindGroup> fails { pe_gpu_abi.AbiError } {
+    if v.inputs.is_empty() { return .None }
+    let entries = Vec.with_capacity<pe_gpu_abi.BindGroupEntry>(v.inputs.len())
+    for i in 0u64..v.inputs.len() {
+        let slot = i.to_u32()
+        match v.inputs[i] {
+            .View(iv) => entries.push(view(slot, iv))
+            .Sampler(sp) => entries.push(sampler(slot, sp))
+            .Buffer { buffer, .. } => entries.push(whole(slot, buffer))
+        }
+    }
+    .Some(d.create_bind_group(trace_pipe.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 2u32, entries.view_of())?)
+}
+
+/// Sanitizes a plugin ID into a valid WGSL identifier prefix (`volumes.rs::name`).
+pub fn path_volume_name(id: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(id.len)
+    for i in 0u64..id.len {
+        let c = id.byte(i)
+        let alnum = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8)
+        out.push_byte(if alnum { c } else { 95u8 })
+    }
+    out.into_str_lossy()
+}
+
+@inline
+priv fn pt_vol_word_byte(c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+}
+
+/// Prefixes every top-level declaration in a plugin's WGSL with `${name}__`, keeping member
+/// accesses (`.field`) and the three path-tracer hooks (`${name}_count`, `${name}_next`,
+/// `${name}_at`) intact (`volumes.rs::own_names`).
+pub fn path_volume_own_names(code: str, name: str) -> str {
+    let parts: Vec<str> = []
+    let i = 0u64
+    while i < code.len {
+        let c = code.byte(i)
+        if i + 1u64 < code.len && c == 47u8 && code.byte(i + 1u64) == 47u8 { // "//"
+            let end = i + 2u64
+            while end < code.len && code.byte(end) != 10u8 { end += 1u64 }
+            parts.push(code[i..end].clone())
+            i = end
+        } else if pt_vol_word_byte(c) {
+            let end = i + 1u64
+            while end < code.len && pt_vol_word_byte(code.byte(end)) { end += 1u64 }
+            parts.push(code[i..end].clone())
+            i = end
+        } else {
+            parts.push(code[i..i + 1u64].clone())
+            i += 1u64
+        }
+    }
+
+    let declared = pe_codec.SortedMap.new<bool>()
+    let depth = 0i32
+    let keyword = ""
+    let angle = false
+    for pi in 0u64..parts.len() {
+        let part = parts[pi]
+        if part == "{" {
+            depth += 1i32
+        } else if part == "}" {
+            depth -= 1i32
+        } else if part == "<" && keyword == "var" {
+            angle = true
+        } else if part == ">" {
+            angle = false
+        } else if depth == 0i32 && (part == "fn" || part == "struct" || part == "const" || part == "var" || part == "alias" || part == "override") {
+            keyword = part.clone()
+        } else if keyword.len > 0u64 && !angle && part.len > 0u64 && pt_vol_word_byte(part.byte(0u64)) {
+            let _ = declared.insert(part.clone(), true)
+            keyword = ""
+        }
+    }
+
+    let kept0 = "${name}_count"
+    let kept1 = "${name}_next"
+    let kept2 = "${name}_at"
+    let out = std.text.with_capacity(code.len + code.len / 8u64 + 32u64)
+    let before = ""
+    for pi in 0u64..parts.len() {
+        let part = parts[pi]
+        let is_kept = part == kept0 || part == kept1 || part == kept2
+        if declared.get_view(part) is .Some(_) && before != "." && !is_kept {
+            out.push(name)
+            out.push("__")
+        }
+        out.push(part)
+        before = part.clone()
+    }
+    out
+}
+
+priv fn pt_parse_uint(s: str) -> Option<u64> {
+    let t = std.text.trim(s)
+    if t.len == 0u64 { return .None }
+    let acc = 0u64
+    for i in 0u64..t.len {
+        let c = t.byte(i)
+        if c < 48u8 || c > 57u8 { return .None }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+    }
+    .Some(acc)
+}
+
+/// Shifts `@group(2) @binding(k)` indices by `first` and verifies every input `0..count` is bound
+/// (`volumes.rs::number`).
+pub fn path_volume_number(code: str, first: u64, count: u64) -> Result<str, str> {
+    let seen = Vec.filled<bool>(count, false)
+    let out = std.text.with_capacity(code.len + 32u64)
+    let cursor = 0u64
+    while place(code[cursor..code.len], PT_VOLUME_GROUP) is .Some(off) {
+        let hit = cursor + off
+        out.push(code[cursor..hit])
+        let after_grp = hit + PT_VOLUME_GROUP.len
+        let .Some(close_off) = place(code[after_grp..code.len], ")") else {
+            return .Err("a binding without an end")
+        }
+        let num_str = code[after_grp..after_grp + close_off]
+        let .Some(at) = pt_parse_uint(num_str) else {
+            return .Err("a binding that is no number")
+        }
+        if at >= count {
+            return .Err("binding ${at} and only ${count} inputs")
+        }
+        seen[at] = true
+        out.push("${PT_VOLUME_GROUP}${first + at})")
+        cursor = after_grp + close_off + 1u64
+    }
+    out.push(code[cursor..code.len])
+    if std.text.contains(out, "@group(2)@") || std.text.contains(out, "@group(0)") || std.text.contains(out, "@group(1)") {
+        return .Err("bindings that are not written as `@group(2) @binding(0)`")
+    }
+    for i in 0u64..count {
+        if !seen[i] {
+            return .Err("input ${i} without a binding")
+        }
+    }
+    .Ok(move out)
+}
+
+/// Links real `WGSL_PATH_VOLUMES` with all plugin volume WGSL modules and generates the dispatch
+/// functions `pt_plume_count`, `pt_plume_next`, and `pt_plume_at` (`volumes.rs::source`).
+pub fn path_volume_source(code: [(str, str)]) -> str {
+    let sum = std.text.with_capacity(64u64)
+    let next = std.text.with_capacity(128u64)
+    let at = std.text.with_capacity(128u64)
+    let own = std.text.with_capacity(256u64)
+    for i in 0u64..code.len() {
+        let n = code[i].0
+        let c = code[i].1
+        sum.push("+${n}_count()")
+        next.push("{let n=${n}_count();if i<n{return ${n}_next(i,o,d,start,range);}i-=n;}")
+        at.push("{let n=${n}_count();if i<n{return ${n}_at(i,p,straight);}i-=n;}")
+        own.push("${c}\n")
+    }
+    join_text([
+        WGSL_PATH_VOLUMES,
+        own,
+        "fn pt_plume_count()->u32{return 0u${sum};}",
+        "fn pt_plume_next(k:u32,o:vec3f,d:vec3f,start:f32,range:f32)->TracedSpan{var i=k;${next}return TracedSpan(0.,0.,0.,0.);}",
+        "fn pt_plume_at(k:u32,p:vec3f,straight:bool)->TracedPoint{var i=k;${at}return TracedPoint(0.,vec3f(0.),vec3f(0.),vec3f(0.));}",
+    ])
+}
+
+/// Checks whether a plugin ID is already traced by the path tracer (and thus suppressed in live overlay passes).
+pub fn path_volume_is_shown(shown: [str], plugin_id: str) -> bool {
+    for i in 0u64..shown.len() {
+        if shown[i] == plugin_id { return true }
+    }
+    false
+}

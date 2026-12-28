@@ -113,6 +113,9 @@ pub struct GpuPartsRow {
     pub unnamed_ms: f32
     pub has_part: [bool; 30]
     pub parts_ms: [f32; 30]
+    pub start_ms: f64 = 0.0f64
+    pub ahead_ms: f32 = 0.0f32
+    pub whole: bool = true
 }
 
 priv fn sat_sub_u64(a: u64, b: u64) -> u64 {
@@ -197,6 +200,12 @@ pub fn GpuPartsRow.parts_sum_ms(r: GpuPartsRow) -> f32 {
 
 pub struct FrameRecord {
     pub frame_id: u32
+    /// `.None` when the draw put nothing on a surface.
+    pub id: Option<u32>
+    /// Presented game tick at draw time; `.None` when nothing was presented.
+    pub tick: Option<u32>
+    /// Which renderer drew this frame. A replaced renderer counts from 1 again.
+    pub renderer: u32
     pub total_ms: f64
     pub target_ms: f64
     pub has_cpu: [bool; 10]
@@ -205,11 +214,21 @@ pub struct FrameRecord {
     pub gpu_row: GpuPartsRow
 }
 
-/// Frames that a record keeps, as in `main`. The oldest make room for new ones.
-priv const FRAMES_KEPT: u64 = 1024u64
+/// Frames kept by default, as in `main`. GPU times arrive up to about a hundred frames late.
+pub const FRAMES_KEPT: u64 = 1024u64
+/// Maximum frames a scripted run can opt into retaining via `traceFrames`.
+pub const FRAMES_MAX_KEPT: u64 = 8192u64
 
 pub struct FrameTimesTracker {
     pub records: Vec<FrameRecord>
+    /// Index of the oldest retained frame in `records` (`0` unless full and wrapped).
+    ring_start: u64
+    /// Optional scripted trace history bound (`FRAMES_KEPT..=FRAMES_MAX_KEPT`).
+    history: Option<u64>
+    /// Last presented frame ID seen, used to detect a new renderer starting from 1 again.
+    last_id: u32
+    /// Renderer generation counter.
+    renderer: u32
     /// How many frames there were in all
     pub seen: u64
 }
@@ -236,7 +255,147 @@ pub fn FrameClock.mark(mut c: FrameClock, part: u64, now: u64) {
 }
 
 pub fn FrameTimesTracker.new() -> FrameTimesTracker {
-    FrameTimesTracker { records: Vec.with_capacity<FrameRecord>(64u64), seen: 0u64 }
+    FrameTimesTracker {
+        records: Vec.with_capacity<FrameRecord>(64u64)
+        ring_start: 0u64
+        history: .None
+        last_id: 0u32
+        renderer: 0u32
+        seen: 0u64
+    }
+}
+
+priv fn copy_frame_record(r: FrameRecord) -> FrameRecord {
+    FrameRecord {
+        frame_id: r.frame_id
+        id: r.id
+        tick: r.tick
+        renderer: r.renderer
+        total_ms: r.total_ms
+        target_ms: r.target_ms
+        has_cpu: r.has_cpu
+        cpu_ms: r.cpu_ms
+        has_gpu: r.has_gpu
+        gpu_row: GpuPartsRow {
+            frame: r.gpu_row.frame
+            span_ms: r.gpu_row.span_ms
+            unnamed_ms: r.gpu_row.unnamed_ms
+            has_part: r.gpu_row.has_part
+            parts_ms: r.gpu_row.parts_ms
+            start_ms: r.gpu_row.start_ms
+            ahead_ms: r.gpu_row.ahead_ms
+            whole: r.gpu_row.whole
+        }
+    }
+}
+
+priv fn parse_trace_frames_json(raw_json: str) -> Option<u64> {
+    let b: [u8] = raw_json
+    let n = b.len()
+    let lo = 0u64
+    while lo < n && (b[lo] == 32u8 || b[lo] == 9u8 || b[lo] == 10u8 || b[lo] == 13u8) { lo += 1u64 }
+    let hi = n
+    while hi > lo && (b[hi - 1u64] == 32u8 || b[hi - 1u64] == 9u8 || b[hi - 1u64] == 10u8 || b[hi - 1u64] == 13u8) { hi -= 1u64 }
+    if lo >= hi { return .None }
+    let acc: u64 = 0u64
+    for i in lo..hi {
+        let ch = b[i]
+        if ch < 48u8 || ch > 57u8 { return .None }
+        if acc > FRAMES_MAX_KEPT { return .None }
+        acc = acc * 10u64 + (ch - 48u8).to_u64()
+    }
+    if acc >= FRAMES_KEPT && acc <= FRAMES_MAX_KEPT { .Some(acc) } else { .None }
+}
+
+pub fn FrameTimesTracker.limit(ft: FrameTimesTracker) -> u64 {
+    ft.history ?? FRAMES_KEPT
+}
+
+/// Returns the presented frame ID of the most recently recorded frame, if any.
+pub fn FrameTimesTracker.last_id(ft: FrameTimesTracker) -> Option<u32> {
+    let n = ft.records.len()
+    if n == 0u64 { return .None }
+    let idx = (ft.ring_start + n - 1u64) % n
+    ft.records[idx].id
+}
+
+/// A script can opt into a longer trace before measuring a run. Writing
+/// partial traces during the run adds their cost to the next frame.
+/// Exact parity with `crates/desktop/src/frame_time.rs::FrameTimes::trace_frames` (ER-117).
+pub fn FrameTimesTracker.trace_frames(mut ft: FrameTimesTracker, raw_json: str) -> Result<(), str> {
+    let .Some(n) = parse_trace_frames_json(raw_json) else {
+        return .Err("traceFrames must be an integer between ${FRAMES_KEPT} and ${FRAMES_MAX_KEPT}")
+    }
+    ft.set_trace_history(n)
+    .Ok(())
+}
+
+pub fn FrameTimesTracker.trace_frames_u64(mut ft: FrameTimesTracker, n: u64) -> Result<(), str> {
+    if n < FRAMES_KEPT || n > FRAMES_MAX_KEPT {
+        return .Err("traceFrames must be an integer between ${FRAMES_KEPT} and ${FRAMES_MAX_KEPT}")
+    }
+    ft.set_trace_history(n)
+    .Ok(())
+}
+
+priv fn FrameTimesTracker.set_trace_history(mut ft: FrameTimesTracker, n: u64) {
+    let cur = ft.records.len()
+    let drop = if cur > n { cur - n } else { 0u64 }
+    let kept = cur - drop
+    let next = Vec.with_capacity<FrameRecord>(n)
+    for i in 0u64..kept {
+        let idx = (ft.ring_start + drop + i) % cur
+        next.push(copy_frame_record(ft.records[idx]))
+    }
+    ft.records = move next
+    ft.ring_start = 0u64
+    ft.history = .Some(n)
+}
+
+priv fn FrameTimesTracker.note_presented(mut ft: FrameTimesTracker, id: Option<u32>) -> u32 {
+    if id is .Some(fid) {
+        if fid <= ft.last_id {
+            ft.renderer += 1u32
+        }
+        ft.last_id = fid
+    }
+    ft.renderer
+}
+
+pub fn FrameTimesTracker.record_frame_tick(
+    mut ft: FrameTimesTracker,
+    id: Option<u32>,
+    tick: u32,
+    target_ms: f64,
+    update_ms: f64,
+    acquire_ms: f64,
+    encode_ms: f64,
+    submit_ms: f64,
+    present_ms: f64,
+    move gpu_row: GpuPartsRow,
+) {
+    let renderer = ft.note_presented(id)
+    let presented_tick: Option<u32> = match id { .Some(_) => .Some(tick), .None => .None }
+    let has_cpu: [bool; 10] = [false; 10]
+    let cpu_ms: [f64; 10] = [0.0f64; 10]
+    has_cpu[CPU_UPDATE] = true;  cpu_ms[CPU_UPDATE] = update_ms
+    has_cpu[CPU_ACQUIRE] = true; cpu_ms[CPU_ACQUIRE] = acquire_ms
+    has_cpu[CPU_ENCODE] = true;  cpu_ms[CPU_ENCODE] = encode_ms
+    has_cpu[CPU_SUBMIT] = true;  cpu_ms[CPU_SUBMIT] = submit_ms
+    has_cpu[CPU_PRESENT] = true; cpu_ms[CPU_PRESENT] = present_ms
+    let total_ms = update_ms + acquire_ms + encode_ms + submit_ms + present_ms
+    ft.keep(FrameRecord {
+        frame_id: id ?? 0u32
+        id
+        tick: presented_tick
+        renderer
+        total_ms
+        target_ms
+        has_cpu
+        cpu_ms
+        has_gpu: true
+        gpu_row: move gpu_row
+    })
 }
 
 pub fn FrameTimesTracker.record_frame(
@@ -250,46 +409,75 @@ pub fn FrameTimesTracker.record_frame(
     present_ms: f64,
     move gpu_row: GpuPartsRow,
 ) {
-    let has_cpu: [bool; 10] = [false; 10]
-    let cpu_ms: [f64; 10] = [0.0f64; 10]
-    has_cpu[CPU_UPDATE] = true;  cpu_ms[CPU_UPDATE] = update_ms
-    has_cpu[CPU_ACQUIRE] = true; cpu_ms[CPU_ACQUIRE] = acquire_ms
-    has_cpu[CPU_ENCODE] = true;  cpu_ms[CPU_ENCODE] = encode_ms
-    has_cpu[CPU_SUBMIT] = true;  cpu_ms[CPU_SUBMIT] = submit_ms
-    has_cpu[CPU_PRESENT] = true; cpu_ms[CPU_PRESENT] = present_ms
-    let total_ms = update_ms + acquire_ms + encode_ms + submit_ms + present_ms
+    ft.record_frame_tick(.Some(frame_id), 0u32, target_ms, update_ms, acquire_ms, encode_ms, submit_ms, present_ms, move gpu_row)
+}
+
+/// Records a measured frame with optional presentation ID and game tick at draw time (ER-117).
+/// When `id` is `.None` (no presentation), both `id` and `tick` are stored as `.None`.
+pub fn FrameTimesTracker.record_measured_tick(
+    mut ft: FrameTimesTracker,
+    id: Option<u32>,
+    tick: u32,
+    target_ms: f64,
+    c: FrameClock,
+) {
+    let renderer = ft.note_presented(id)
+    let presented_tick: Option<u32> = match id { .Some(_) => .Some(tick), .None => .None }
+    let fid = id ?? 0u32
     ft.keep(FrameRecord {
-        frame_id
-        total_ms
+        frame_id: fid
+        id
+        tick: presented_tick
+        renderer
+        total_ms: sat_sub_u64(c.last, c.began).to_f64() / 1000000.0f64
         target_ms
-        has_cpu
-        cpu_ms
-        has_gpu: true
-        gpu_row: move gpu_row
+        has_cpu: c.has
+        cpu_ms: c.ms
+        has_gpu: false
+        gpu_row: GpuPartsRow { frame: fid, span_ms: 0.0f32, unnamed_ms: 0.0f32, has_part: [false; 30], parts_ms: [0.0f32; 30] }
     })
 }
 
 /// A frame as it was measured, from the start of `c` until its last word. What the card needed for it
 /// is not known, and the report says so.
 pub fn FrameTimesTracker.record_measured(mut ft: FrameTimesTracker, frame_id: u32, target_ms: f64, c: FrameClock) {
-    ft.keep(FrameRecord {
-        frame_id
-        total_ms: sat_sub_u64(c.last, c.began).to_f64() / 1000000.0f64
-        target_ms
-        has_cpu: c.has
-        cpu_ms: c.ms
-        has_gpu: false
-        gpu_row: GpuPartsRow { frame: frame_id, span_ms: 0.0f32, unnamed_ms: 0.0f32, has_part: [false; 30], parts_ms: [0.0f32; 30] }
-    })
+    ft.record_measured_tick(.Some(frame_id), 0u32, target_ms, c)
 }
 
-/// The report adds them up, so their order does not matter.
+/// Attaches a completed hardware GPU pass-timing row to the matching recorded frame.
+pub fn FrameTimesTracker.attach_gpu_row(mut ft: FrameTimesTracker, move row: GpuPartsRow) {
+    let n = ft.records.len()
+    let target = row.frame
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let idx = (ft.ring_start + i) % n
+        if ft.records[idx].renderer == ft.renderer && ft.records[idx].id == .Some(target) {
+            ft.records[idx].has_gpu = true
+            ft.records[idx].gpu_row = move row
+            return
+        }
+    }
+    let j = n
+    while j > 0u64 {
+        j -= 1u64
+        let idx = (ft.ring_start + j) % n
+        if ft.records[idx].id == .Some(target) && !ft.records[idx].has_gpu {
+            ft.records[idx].has_gpu = true
+            ft.records[idx].gpu_row = move row
+            return
+        }
+    }
+}
+
+/// Retains frames in chronological order up to `ft.limit()` (`1024` default, up to `8192` via `traceFrames`).
 priv fn FrameTimesTracker.keep(mut ft: FrameTimesTracker, move r: FrameRecord) {
-    let at = ft.seen % FRAMES_KEPT
-    if ft.records.len() < FRAMES_KEPT {
+    let cap = ft.limit()
+    if ft.records.len() < cap {
         ft.records.push(move r)
     } else {
-        ft.records[at] = move r
+        ft.records[ft.ring_start] = move r
+        ft.ring_start = (ft.ring_start + 1u64) % cap
     }
     ft.seen += 1u64
 }
@@ -325,10 +513,16 @@ pub fn FrameTimesTracker.report_json(ft: FrameTimesTracker) -> str {
     let gpu_sum: [f64; 30] = [0.0f64; 30]
     let long_count: u64 = 0u64
 
+    let long_entries = Vec.new<(u64, u64, f64)>()
+
     for i in 0u64..n {
-        let r = ft.records[i]
+        let idx = (ft.ring_start + i) % n
+        let r = ft.records[idx]
         total_ms += r.total_ms
-        if r.total_ms > r.target_ms * 1.5f64 { long_count += 1u64 }
+        if r.total_ms > r.target_ms * 1.5f64 {
+            long_count += 1u64
+            long_entries.push((i, idx, r.total_ms))
+        }
         let part_sum: f64 = 0.0f64
         for p in 0u64..CPU_PART_COUNT {
             if r.has_cpu[p] {
@@ -351,7 +545,32 @@ pub fn FrameTimesTracker.report_json(ft: FrameTimesTracker) -> str {
         }
     }
 
-    let jb = std.bytes.Bytes.with_capacity(1024u64)
+    // Sort long frames descending by duration (oldest first on ties), keep top 32, then restore chronological order.
+    let ln = long_entries.len()
+    for i in 1u64..ln {
+        let key = long_entries[i]
+        let j = i
+        while j > 0u64 {
+            let prev = long_entries[j - 1u64]
+            let before = if key.2 != prev.2 { key.2 > prev.2 } else { key.0 < prev.0 }
+            if !before { break }
+            long_entries[j] = prev
+            j -= 1u64
+        }
+        long_entries[j] = key
+    }
+    let kept_long = if ln > 32u64 { 32u64 } else { ln }
+    for i in 1u64..kept_long {
+        let key = long_entries[i]
+        let j = i
+        while j > 0u64 && long_entries[j - 1u64].0 > key.0 {
+            long_entries[j] = long_entries[j - 1u64]
+            j -= 1u64
+        }
+        long_entries[j] = key
+    }
+
+    let jb = std.bytes.Bytes.with_capacity(1024u64 + kept_long * 256u64)
     jb.push_str("{\"frames\":${n},\"ms\":${round3_str(total_ms)},\"partsMs\":{")
     for p in 0u64..CPU_PART_COUNT {
         if p > 0u64 { jb.push_str(",") }
@@ -373,6 +592,142 @@ pub fn FrameTimesTracker.report_json(ft: FrameTimesTracker) -> str {
         }
         jb.push_str("},\"unnamedMs\":${round3_str(gpu_unnamed)}}")
     }
-    jb.push_str(",\"longCount\":${long_count}}")
+    jb.push_str(",\"longCount\":${long_count},\"long\":[")
+    for li in 0u64..kept_long {
+        if li > 0u64 { jb.push_str(",") }
+        let r = ft.records[long_entries[li].1]
+        let part_sum: f64 = 0.0f64
+        for p in 0u64..CPU_PART_COUNT {
+            if r.has_cpu[p] { part_sum += r.cpu_ms[p] }
+        }
+        let unexp = r.total_ms - part_sum
+        jb.push_str("{\"frame\":${opt_u32_json(r.id)},\"ms\":${round3_str(r.total_ms)},\"targetMs\":${round3_str(r.target_ms)},\"partsMs\":{")
+        for p in 0u64..CPU_PART_COUNT {
+            if p > 0u64 { jb.push_str(",") }
+            jb.push_str("\"${CPU_PART_NAMES[p]}\":")
+            if r.has_cpu[p] { jb.push_str(round3_str(r.cpu_ms[p])) } else { jb.push_str("null") }
+        }
+        jb.push_str("},\"unexplainedMs\":${round3_str(unexp)},\"eventWaits\":0,\"longestEventWaitMs\":null,\"offscreen\":false,\"gpu\":")
+        if r.id is .None {
+            jb.push_str("null")
+        } else if r.has_gpu {
+            let pass_sum = r.gpu_row.parts_sum_ms().to_f64()
+            let outside = r.gpu_row.span_ms.to_f64() - pass_sum
+            let outside_clamped = if outside > 0.0f64 { outside } else { 0.0f64 }
+            jb.push_str("{\"status\":\"measured\",\"spanMs\":${round3_str(r.gpu_row.span_ms.to_f64())},\"passSumMs\":${round3_str(pass_sum)},\"outsidePassesMs\":${round3_str(outside_clamped)},\"partsMs\":{")
+            let gfirst = true
+            for g in 0u64..GPU_PART_COUNT {
+                if r.gpu_row.has_part[g] {
+                    if !gfirst { jb.push_str(",") }
+                    gfirst = false
+                    jb.push_str("\"${GPU_PART_NAMES[g]}\":${round3_str(r.gpu_row.parts_ms[g].to_f64())}")
+                }
+            }
+            jb.push_str("},\"unnamedMs\":${round3_str(r.gpu_row.unnamed_ms.to_f64())}}")
+        } else {
+            jb.push_str("{\"status\":\"unavailable\",\"spanMs\":null,\"passSumMs\":null,\"outsidePassesMs\":null}")
+        }
+        jb.push_str("}")
+    }
+    jb.push_str("]}")
+    jb.into_str_lossy()
+}
+
+/// Emits `{"p50":...,"p95":...,"count":...}` summary over recorded frame durations for `--live-stdin` `status`.
+pub fn FrameTimesTracker.frame_ms_summary_json(ft: FrameTimesTracker) -> str {
+    let n = ft.records.len()
+    if n == 0u64 {
+        return "{\"p50\":0.000,\"p95\":0.000,\"count\":0}"
+    }
+    let vals = Vec.with_capacity<f64>(n)
+    for i in 0u64..n { vals.push(ft.records[i].total_ms) }
+    // Deterministic insertion sort
+    for i in 1u64..n {
+        let key = vals[i]
+        let j = i
+        while j > 0u64 && vals[j - 1u64] > key {
+            vals[j] = vals[j - 1u64]
+            j -= 1u64
+        }
+        vals[j] = key
+    }
+    let p50 = vals[(n - 1u64) * 50u64 / 100u64]
+    let p95 = vals[(n - 1u64) * 95u64 / 100u64]
+    "{\"p50\":${round3_str(p50)},\"p95\":${round3_str(p95)},\"count\":${n}}"
+}
+
+priv fn floor_us(ms: f64) -> i64 {
+    let x = ms * 1000.0f64 + 0.001f64
+    let i = x.to_i64()
+    if x < i.to_f64() { i - 1i64 } else { i }
+}
+
+priv fn opt_u32_json(v: Option<u32>) -> str {
+    match v {
+        .Some(n) => "${n}"
+        .None => "null"
+    }
+}
+
+priv fn push_trace_span(mut jb: std.bytes.Bytes, pid: u32, kind: str, name: str, at: f64, ms: f64, args_json: str) {
+    let from_us = floor_us(at)
+    let to_us = floor_us(at + ms)
+    let dur_us = to_us - from_us
+    jb.push_str(",{\"ph\":\"X\",\"pid\":${pid},\"tid\":1,\"cat\":\"${kind}\",\"name\":\"${name}\",\"ts\":${from_us},\"dur\":${dur_us},\"args\":${args_json}}")
+}
+
+/// Emits the retained frames in Chrome/Perfetto trace format (`crates/desktop/src/frame_time.rs::trace`, ER-117).
+/// Each CPU `Frame` event carries `args.frame`, `args.tick`, and `args.targetMs`; GPU timestamps reset per
+/// continuous renderer run in a single O(n) pass.
+pub fn FrameTimesTracker.trace_json(ft: FrameTimesTracker) -> str {
+    let n = ft.records.len()
+    let jb = std.bytes.Bytes.with_capacity(2048u64 + n * 256u64)
+    jb.push_str("{\"traceEvents\":[{\"ph\":\"M\",\"pid\":1,\"tid\":1,\"name\":\"process_name\",\"args\":{\"name\":\"Main thread\"}},{\"ph\":\"M\",\"pid\":2,\"tid\":1,\"name\":\"process_name\",\"args\":{\"name\":\"Graphics card\"}}")
+    let at: f64 = 0.0f64
+    let renderer: Option<u32> = .None
+    let before: f64 = 0.0f64
+    let first_gpu_start: Option<f64> = .None
+    for i in 0u64..n {
+        let idx = (ft.ring_start + i) % n
+        let frame = ft.records[idx]
+        // A renderer owns one continuous run of frames, including the
+        // ones where GPU results were unavailable or arrived too late.
+        if renderer != .Some(frame.renderer) {
+            renderer = .Some(frame.renderer)
+            before = at
+            first_gpu_start = .None
+        }
+        let args = "{\"frame\":${opt_u32_json(frame.id)},\"tick\":${opt_u32_json(frame.tick)},\"targetMs\":${round3_str(frame.target_ms)}}"
+        push_trace_span(mut jb, 1u32, "cpu", "Frame", at, frame.total_ms, args)
+        let part_at = at
+        for p in 0u64..CPU_PART_COUNT {
+            if frame.has_cpu[p] {
+                push_trace_span(mut jb, 1u32, "cpu", CPU_PART_NAMES[p], part_at, frame.cpu_ms[p], args)
+                part_at += frame.cpu_ms[p]
+            }
+        }
+        at += frame.total_ms
+        if !frame.has_gpu { continue }
+        let zero = match first_gpu_start {
+            .Some(z) => z
+            .None => {
+                first_gpu_start = .Some(frame.gpu_row.start_ms)
+                frame.gpu_row.start_ms
+            }
+        }
+        let start = before + frame.gpu_row.start_ms - zero
+        let timed = if frame.gpu_row.whole { "whole" } else { "passes" }
+        let gpu_args = "{\"frame\":${opt_u32_json(frame.id)},\"timed\":\"${timed}\",\"aheadMs\":${round3_str(frame.gpu_row.ahead_ms.to_f64())},\"unnamedMs\":${round3_str(frame.gpu_row.unnamed_ms.to_f64())}}"
+        push_trace_span(mut jb, 2u32, "gpu", "Device frame", start, frame.gpu_row.span_ms.to_f64(), gpu_args)
+        let gpu_at = start
+        for g in 0u64..GPU_PART_COUNT {
+            if frame.gpu_row.has_part[g] {
+                let d = frame.gpu_row.parts_ms[g].to_f64()
+                push_trace_span(mut jb, 2u32, "gpu", GPU_PART_NAMES[g], gpu_at, d, args)
+                gpu_at += d
+            }
+        }
+    }
+    jb.push_str("],\"displayTimeUnit\":\"ms\",\"metadata\":{\"timeUnit\":\"us\",\"clocks\":\"not aligned between the lanes\"}}")
     jb.into_str_lossy()
 }

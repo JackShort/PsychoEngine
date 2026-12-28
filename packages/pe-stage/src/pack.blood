@@ -13,7 +13,7 @@ pub struct ScenePack {
     /// The materials that the project writes itself
     pub library: world.MaterialLibrary
     pub catalogue: art.Catalogue
-    /// The geometry that is always there
+    /// The geometry that is always there (foundation scenery + visuals)
     pub base: art.Geometry
     pub textures: pe_render.Textures
     /// Its sky as a picture, empty without one
@@ -22,6 +22,15 @@ pub struct ScenePack {
     pub prefix: str
     /// Whether it may be larger than what a browser holds
     pub native: bool
+    /// Decoded `LBP1` baked light sheet when the scene carries baked light
+    pub baked_light: Option<art.BakedLightSheet> = .None
+    /// Loaded and validated scenery detail pages (`1..31`, props and clustered prototypes)
+    pub scenery_pages: Vec<(u32, art.Geometry)> = []
+    /// Live streamed cell terrain patch when `game.play.levels.cells.terrain` is configured
+    pub cell_patch: Option<art.CellTerrainPatch> = .None
+    /// A deferred landscape must stay separate until authored ray geometry
+    /// is assembled. A single heap entry keeps the Wasm opening frame small.
+    pub landscape: Vec<art.Geometry> = []
 }
 
 /// Reads the scene of a list of files. `prefix` names the level, and is empty for the first one. `format` is
@@ -51,7 +60,50 @@ priv fn read_pack(move reading: world.Reading, m: art.PackManifest, prefix: str,
     if catalogue.scene.pages.is_empty() { return .Err("the scene has no page of its own") }
     let base = art.Geometry.decode_for_owned(catalogue.scene.pages[0u64], m.load_foundation(catalogue.scene, prefix)?, native)?
     catalogue.check_models(base.visuals, native)?
-    catalogue.check_trees(base.visuals)?
+    // Validate model cluster trees, excluding any `baked-light` page when both clusters and baked light coexist.
+    match catalogue.light {
+        .Some(bl) => {
+            if !catalogue.groups.is_empty() {
+                let non_light = Vec.with_capacity<art.ScenePage>(catalogue.scene.pages.len())
+                for i in 0u64..catalogue.scene.pages.len() {
+                    if catalogue.scene.pages[i].id != bl.page { non_light.push(catalogue.scene.pages[i].clone_page()) }
+                }
+                art.check_model_clusters(catalogue.groups, catalogue.cluster_models(), non_light.view_of(), base.visuals)?
+            }
+        }
+        .None => catalogue.check_trees(base.visuals)?
+    }
+    // Validate scenery prototype cluster trees against foundation geometry.
+    art.check_scenery_clusters(catalogue.scenery_groups, catalogue.scene, base)?
+    // Load and validate scenery detail pages (`1 <= id < CLUSTER_FIRST_PAGE`: props + prototypes).
+    let scenery_pages = Vec.new<(u32, art.Geometry)>()
+    for i in 1u64..catalogue.scene.pages.len() {
+        let p = catalogue.scene.pages[i]
+        if p.id > 0u32 && p.id < art.CLUSTER_FIRST_PAGE {
+            let file_name = "${prefix}scenery/${p.name}.mesh"
+            let pg = art.Geometry.decode_for_owned(p, m.load(file_name)?, native)?
+            art.check_scenery_page(catalogue.scenery_groups, p.id, pg)?
+            scenery_pages.push((p.id, move pg))
+        }
+    }
+    // Load and validate `LBP1` baked light page when present.
+    let baked_light: Option<art.BakedLightSheet> = .None
+    if catalogue.light is .Some(bl) {
+        bl.check(catalogue.slots.len())?
+        let .Some(at) = catalogue.scene.page_at(bl.page) else {
+            return .Err("missing baked-light page ${bl.page} in scenery manifest")
+        }
+        let light_page = catalogue.scene.pages[at]
+        let light_bytes = m.load("${prefix}scenery/${light_page.name}.mesh")?
+        if pe_codec.digest(light_bytes.view_of()) != light_page.digest {
+            return .Err("baked-light page digest mismatch")
+        }
+        let sheet = match bl.read(light_bytes.view_of()) {
+            .Ok(s) => move s
+            .Err(err) => fail err
+        }
+        baked_light = .Some(move sheet)
+    }
     let textures = first_textures(m, prefix, catalogue.scene.materials, format)?
     issues.append_move(pe_render.undrawn_places(project.game.terrain_or_default(), project.game.environment))
     let sky = art.SkyPackage {}
@@ -59,7 +111,12 @@ priv fn read_pack(move reading: world.Reading, m: art.PackManifest, prefix: str,
         sky.base = m.load("${prefix}world.sky")?
         if m.has("${prefix}background.sky") { sky.finer = m.load("${prefix}background.sky")? }
     }
-    .Ok(ScenePack { project: move project, issues: move issues, library: move library, catalogue: move catalogue, base: move base, textures: move textures, sky: move sky, prefix: prefix.clone(), native })
+    let cell_patch = art.scene_cell_patch(project)
+    .Ok(ScenePack {
+        project: move project, issues: move issues, library: move library, catalogue: move catalogue
+        base: move base, textures: move textures, sky: move sky, prefix: prefix.clone(), native
+        baked_light: move baked_light, scenery_pages: move scenery_pages, cell_patch: move cell_patch
+    })
 }
 
 priv struct FirstMap { file: Vec<u8>, made: Result<Vec<u8>, str> }

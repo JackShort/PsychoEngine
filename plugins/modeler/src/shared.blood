@@ -1,0 +1,204 @@
+/// A project material can change independently of the model. The VMD keeps
+/// the material ID, the studio uses the current project values for previews
+/// and a portable export includes a plain version of those values.
+namespace pe_modeler
+
+fn shared_open() -> kernel.preview.Look {
+    kernel.preview.Look {
+        color: kernel.preview.hex(0xffffffu32), metal: 0.0f32, roughness: 0.55f32,
+        glow: kernel.preview.hex(0u32), opacity: 1.0f32,
+    }
+}
+
+priv fn shared_look(lib: world.MaterialLibrary, m: world.ResolvedMaterial) -> kernel.preview.Look {
+    let color = m.color.clone()
+    if color is .None && lib.masters.val_at_view(m.master) is .Some(master) {
+        for i in 0u64..m.params.len() {
+            if master.params.val_at_view(i) is .Some(spec) && spec.kind == .Color && m.params[i] is .Text(value) {
+                color = .Some(value.clone())
+                break
+            }
+        }
+    }
+    let look = shared_open()
+    if color is .Some(text) && text.starts_with("#") && text.len() == 7u64 {
+        if kernel.preview.radix16(text[1..]) is .Some(rgb) { look.color = kernel.preview.hex(rgb) }
+    }
+    look.roughness = pe_math.f32_clamp(m.roughness ?? look.roughness, 0.0f32, 1.0f32)
+    look.metal = pe_math.f32_clamp(m.metallic ?? look.metal, 0.0f32, 1.0f32)
+    if m.blend == .Translucent { look.opacity = pe_math.f32_clamp(m.opacity ?? 1.0f32, 0.0f32, 1.0f32) }
+    look.glow = look.color * pe_math.f32_clamp(m.emission ?? 0.0f32, 0.0f32, 4.0f32)
+    look
+}
+
+/// Resolve all slots at once, including instances with inherited fields.
+/// A previously valid slot that disappeared is a finding on an existing
+/// model. Refuse a reference that was never valid, even for a dry run.
+fn settle_shared(
+    mut ctx: pe_plugin.AuthorCtx, mut model: kernel.Model, before: Option<Record>,
+) -> Vec<kernel.check.Finding> fails { pe_plugin.PluginError } {
+    let slots = by_name(worn_of(model))
+    let notes = Vec.new<kernel.check.Finding>()
+    if slots.is_empty() { return notes }
+    let issues = Vec.new<world.Issue>()
+    let lib = world.MaterialLibrary.from_texts(pe_codec.SortedMap.new<str>(), ctx.material_masters, ctx.material_instances, mut issues)
+    let known = lib.masters.keys_cloned()
+    for id in lib.instances.keys_view() { known.push(id.clone()) }
+    model.stand_ins = Vec.filled<Option<kernel.preview.Look>>(model.materials.len(), .None)
+    for i in 0u64..model.materials.len() {
+        if model.materials[i].shared is .Some(id) {
+            model.stand_ins[i] = .Some(if lib.resolve(id) is .Some(value) { shared_look(lib, value) } else { shared_open() })
+        }
+    }
+    require_shared(mut ctx, slots, lib, known, before)?
+}
+
+priv fn require_shared(
+    mut ctx: pe_plugin.AuthorCtx, slots: Map<str, str>, lib: world.MaterialLibrary, known: Vec<str>, before: Option<Record>,
+) -> Vec<kernel.check.Finding> fails { pe_plugin.PluginError } {
+    let notes = Vec.new<kernel.check.Finding>()
+    for i in 0u64..slots.len() {
+        let name = slots.keys_view()[i]
+        let id = slots.values_view()[i]
+        if lib.resolve(id) is .Some(_) { continue }
+        let near = kernel.nearest(id, known.view_of())
+        let had = false
+        if before is .Some(old) {
+            for k in old.shared.values_view() { if k == id { had = true; break } }
+        }
+        if had {
+            let nearest = match near { .Some(n) => " `$n` comes nearest.", .None => "" }
+            notes.push(kernel.check.Finding.new(.Problem, "shared_material_missing",
+                "The project no longer has the material `$id` that `$name` names. The game draws those faces plain white.")
+                .with_fix("Make `$id` again with material.set, or name another one in the recipe.$nearest"))
+            continue
+        }
+        let shown = Vec.new<str>()
+        for j in 0u64..std.num.min(known.len(), 24u64) { shown.push(known[j].clone()) }
+        let list = std.text.join(shown, ", ")
+        if known.len() > 24u64 { list.push(" and ${known.len() - 24u64} more") }
+        let message = "`$name` names the project's material `$id`, which does not exist. The project has $list."
+        let fix = match near {
+            .Some(n) => "shared_material(\"$name\", \"$n\")"
+            .None => "Name one of these, or make it with material.set."
+        }
+        if known.is_empty() {
+            message = "`$name` names the project's material `$id`, but the project has no materials yet."
+            fix = "Make it with material.set, or use material() to describe the surface in the recipe."
+        }
+        if world.valid_id(id) && ctx.record("assets/${id}.asset.json")? is .Some(raw) {
+            if text_arg(mod_json_parse(raw), "format") == .Some("surface") {
+                message = "`$name` names `$id`, which is a surface and not a material."
+                fix = "Make a material with baseSurface: \"$id\" in material.set, and name that one."
+            }
+        }
+        let details = Fields.new()
+        details.put("known", shown)
+        details.put("fix", fix)
+        fail pe_plugin.refused("unknown_shared_material", message, details.text())
+    }
+    notes
+}
+
+fn bind_shared(slots: Map<str, str>) -> str {
+    let materials = Fields.new()
+    for i in 0u64..slots.len() {
+        let entry = Fields.new()
+        entry.put("material", slots.values_view()[i])
+        materials.raw(slots.keys_view()[i], entry.text())
+    }
+    materials.text()
+}
+
+fn shared_notice(slots: Map<str, str>, portable: bool) -> str {
+    let names = Vec.new<str>()
+    for i in 0u64..slots.len() {
+        names.push("`${slots.keys_view()[i]}` is the project's material `${slots.values_view()[i]}`")
+    }
+    let named = std.text.join(names, ", ")
+    if portable {
+        "$named. The file holds a plain version with its colour, roughness and metallic. Use material.bake to export the surface."
+    } else {
+        "$named. These pictures use a stand-in to show the material's colour, roughness and metallic. Use `look: \"game\"` in model.inspect for game shading."
+    }
+}
+
+/// A mesh may have been imported as a VMD, or with a binding on the
+/// project's asset slot. A local material name is not a global ID.
+priv fn bound_slots(set: MeshSet) -> Map<str, str> {
+    let slots = Map.new<str, str>()
+    for p in set.pieces {
+        if p.finish is .Some(f) && f.material_ref is .Some(id) {
+            slots.insert(p.material_name.clone(), id.clone())
+        }
+    }
+    move slots
+}
+
+priv fn material_texts(source: std.json.Value, key: str) -> pe_codec.SortedMap<str> {
+    let texts = pe_codec.SortedMap.new<str>()
+    if source.get_view(key) is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() { let _ = texts.insert(keys[i].clone(), values[i].encode()) }
+    }
+    move texts
+}
+
+priv fn shared_library(mut ctx: pe_plugin.AuthorCtx, revision: str) -> world.MaterialLibrary fails { pe_plugin.PluginError } {
+    let issues = Vec.new<world.Issue>()
+    let functions = pe_codec.SortedMap.new<str>()
+    if revision == "" || revision == ctx.revision {
+        return world.MaterialLibrary.from_texts(functions, ctx.material_masters, ctx.material_instances, mut issues)
+    }
+    let text = ctx.script("model.materials", revision, "")?
+    let answer = mod_json_parse(text)
+    world.MaterialLibrary.from_texts(functions, material_texts(answer, "masters"), material_texts(answer, "instances"), mut issues)
+}
+
+priv fn mesh_bindings(mut ctx: pe_plugin.AuthorCtx, set: MeshSet) -> Map<str, str> fails { pe_plugin.PluginError } {
+    let slots = bound_slots(set)
+    if slots.is_empty() { return move slots }
+    let library = shared_library(mut ctx, "")?
+    let known = library.masters.keys_cloned()
+    for id in library.instances.keys_view() { known.push(id.clone()) }
+    let _ = require_shared(mut ctx, slots, library, known, .None)?
+    move slots
+}
+
+priv fn plain_piece(mut piece: MeshPiece, look: kernel.preview.Look, id: str) {
+    piece.color = [look.color.x, look.color.y, look.color.z, look.opacity]
+    piece.roughness = look.roughness
+    piece.metallic = look.metal
+    piece.finish = .Some(art.Finish {
+        color: piece.color, average: [look.color.x, look.color.y, look.color.z],
+        roughness: look.roughness, metallic: look.metal, blend: look.opacity < 1.0f32,
+        glow: [look.glow.x, look.glow.y, look.glow.z], material_ref: .Some(id.clone()),
+    })
+}
+
+/// Use the revision's plain stand-in on quick comparisons, the source of
+/// a texture bake, and portable exported meshes. Keep the ID with each piece
+/// so a native comparison can bind the complete project shader instead.
+priv fn shared_mesh(
+    mut ctx: pe_plugin.AuthorCtx, mut set: MeshSet, asset: std.json.Value, revision: str,
+) -> Map<str, str> fails { pe_plugin.PluginError } {
+    if asset.get_view("settings") is .Some(settings) && settings.get_view("materials") is .Some(worn) {
+        for i in 0u64..set.pieces.len() {
+            let name = set.pieces[i].material_name.clone()
+            if worn.get_view(name) is .Some(entry) && text_arg(entry, "material") is .Some(id) {
+                plain_piece(mut set.pieces[i], shared_open(), id)
+            }
+        }
+    }
+    let slots = bound_slots(set)
+    if slots.is_empty() { return move slots }
+    let library = shared_library(mut ctx, revision)?
+    if !revision.is_empty() && revision != ctx.revision { set.materials_at = .Some(revision.clone()) }
+    for i in 0u64..set.pieces.len() {
+        if set.pieces[i].finish is .Some(f) && f.material_ref is .Some(id) {
+            let shade = if library.resolve(id) is .Some(value) { shared_look(library, value) } else { shared_open() }
+            let key = id.clone()
+            plain_piece(mut set.pieces[i], shade, key)
+        }
+    }
+    move slots
+}

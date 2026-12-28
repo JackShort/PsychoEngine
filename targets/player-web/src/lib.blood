@@ -1,13 +1,8 @@
-/// 100% Pure-Venom freestanding `wasm32-unknown-unknown` cdylib target uniting the FULL
-/// Wave 3A/3B Stock Player (`caps: []`, ZERO `allow_ffi`, ZERO Rust staticlibs, ZERO host imports!):
-/// - `art`: procedural shapes + GPU BC7/ASTC 4x4/ETC2 `MLB1`/`MVP1`/`MBG1` codecs
-/// - `world`: deterministic 60 Hz rigid-body physics + `WaterField` buoyancy + pure-Venom G12 `EchoGame`
-/// - `interface`: `fontdue`-exact TTF rasterizer + `taffy`-exact Flexbox/Grid + CSS + `UiDraw` quads
-/// - `render`: full Wave 3A `FullRenderer` (`global.wgsl::Frame`, VisBuffer, 5 cascades,
-///   3D froxels, GI probes, TSR, glossy, medium, particles, debug draw, UI pass, path tracer)
-/// - ALL 15 runtime/visual/network Tier 1 plugins (`pe-ocean`, `pe-atmosphere`, `pe-vfx`, `pe-cloth`,
-///   `pe-fluids`, `pe-vegetation`, `pe-audio`, `pe-animation`, `pe-vehicles`, `pe-destruction`,
-///   `pe-crowds`, `pe-navigation`, `pe-npc`, `pe-ui`, `pe-network`)!
+/// 100% Pure-Venom freestanding `wasm32-unknown-unknown` cdylib target uniting real project
+/// playback (`world.Run` + `WebPluginSet` + `packages/sound` 48 kHz stereo mixer + `packages/interface`
+/// portable UI + `pe_render` camera arm & WebGPU command-stream renderer + `art` codecs) AND
+/// the stock 15-plugin Wave 3A/3B demonstration/parity fallback (`caps: []`, ZERO `allow_ffi`,
+/// ZERO `ffi/*`, ZERO `engine`, ZERO Rust staticlibs, ZERO host imports!).
 namespace pe_player_web
 
 priv fn hex64(v: u64) -> str {
@@ -26,6 +21,22 @@ priv fn write_str_out(s: str, mut out: [u8]) -> u32 {
     let n = b.len()
     if out.len() >= n && n > 0u64 {
         let _ = std.slice.copy_bytes(mut out[0u64..n], b)
+    }
+    n.to_u32()
+}
+
+priv fn write_f32_out(src: [f32], mut out: [f32]) -> u32 {
+    let n = src.len()
+    if out.len() >= n && n > 0u64 {
+        for i in 0u64..n { out[i] = src[i] }
+    }
+    n.to_u32()
+}
+
+priv fn write_u32_out(src: [u32], mut out: [u32]) -> u32 {
+    let n = src.len()
+    if out.len() >= n && n > 0u64 {
+        for i in 0u64..n { out[i] = src[i] }
     }
     n.to_u32()
 }
@@ -105,19 +116,49 @@ pub struct WebPlayerSession {
     pub graph: pe_render.FrameGraph
     pub camera: pe_render.CameraState
     pub input: pe_render.InputQueue
-    pub sim: StockSimWorld
-    pub rhost: StockRenderHost
+    pub sim: Option<std.Box<StockSimWorld>>
+    pub rhost: Option<std.Box<StockRenderHost>>
+    pub scene_painter: Option<std.Box<WebScenePainter>>
+    pub ui: std.Box<WebUiSession>
+    pub attached_game: u64
     pub tick: u32
     pub time_seconds: f32
+    pub last_scene_out: str
+    pub last_scene_err: str
 }
 
-priv fn open_session_impl(width: u32, height: u32) -> u64 {
-    let .Ok(sim) = StockSimWorld.new(73u32) else { return 0u64 }
-    let dt: f32 = 1.0f32 / 60.0f32
+/// Boxes a `WebGameSession` onto the heap and registers it in `std.hot` (24-byte slot payload).
+@inline(never)
+pub fn hot_box_game_session(move g: WebGameSession) -> u64 {
+    std.hot.box_new<std.Box<WebGameSession>>(std.Box.new(move g))
+}
+
+@inline(never)
+priv fn open_stock_demo_sim(dt: f32) -> Option<std.Box<StockSimWorld>> {
+    let .Ok(sim_box) = StockSimWorld.new_boxed(73u32) else { return .None }
+    let slots = sim_box.view_of_mut()
     // Advance 5 ticks so Frame 1 matches player-desktop's tick 6 multi-plugin frame bit-for-bit!
     for tk in 1u32..6u32 {
-        if sim.step_tick(tk, dt, 73u32) is .Err(_) { return 0u64 }
+        if slots[0u64].step_tick(tk, dt, 73u32) is .Err(_) { return .None }
     }
+    .Some(move sim_box)
+}
+
+@inline(never)
+priv fn open_session_impl(width: u32, height: u32, with_stock_demo: bool) -> u64 {
+    let dt: f32 = 1.0f32 / 60.0f32
+    let sim_opt: Option<std.Box<StockSimWorld>> = if with_stock_demo {
+        let .Some(sb) = open_stock_demo_sim(dt) else { return 0u64 }
+        .Some(move sb)
+    } else {
+        .None
+    }
+    let rhost_opt: Option<std.Box<StockRenderHost>> = if with_stock_demo {
+        .Some(StockRenderHost.new_boxed())
+    } else {
+        .None
+    }
+
     let fg_cfg = pe_render.FrameGraphConfig {
         width
         height
@@ -127,51 +168,161 @@ priv fn open_session_impl(width: u32, height: u32) -> u64 {
         enable_ui_pass: true
     }
     let fg = pe_render.FrameGraph.new(fg_cfg)
-    if register_9_gpu_render_plugins(mut fg) is .Err(_) { return 0u64 }
+    if with_stock_demo {
+        if register_9_gpu_render_plugins(mut fg) is .Err(_) { return 0u64 }
+    }
 
-    std.hot.box_new<WebPlayerSession>(WebPlayerSession {
+    let sess = std.Box.new(WebPlayerSession {
         device: pe_gpu_abi.GpuDevice.new(width, height, 1u64)
         graph: move fg
         camera: pe_render.CameraState.default(width, height)
         input: pe_render.InputQueue.new()
-        sim: move sim
-        rhost: StockRenderHost.new()
-        tick: 5u32
-        time_seconds: 5.0f32 * dt
+        sim: move sim_opt
+        rhost: move rhost_opt
+        scene_painter: .None
+        ui: WebUiSession.new_boxed(width, height)
+        attached_game: 0u64
+        tick: if with_stock_demo { 5u32 } else { 0u32 }
+        time_seconds: if with_stock_demo { 5.0f32 * dt } else { 0.0f32 }
+        last_scene_out: ""
+        last_scene_err: ""
     })
+    std.hot.box_new<std.Box<WebPlayerSession>>(move sess)
 }
 
+@inline(never)
+priv fn step_project_frame_impl(
+    gpu_handle: u64,
+    game_handle: u64,
+    alpha: f32,
+    opts_json: str,
+    mut header: [u32],
+) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(gpu_handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(gpu_handle, move sb) }
+
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(game_handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(game_handle, move gb) }
+
+    let s_slots = sb.view_of_mut()
+    let g_slots = gb.view_of()
+
+    s_slots[0u64].attached_game = game_handle
+    s_slots[0u64].tick = g_slots[0u64].run.state.tick
+    s_slots[0u64].time_seconds = s_slots[0u64].tick.to_f32() * (1.0f32 / 60.0f32)
+    s_slots[0u64].input.commit()
+
+    // Lazily open real `WebScenePainter` (`pe_stage.RunningScene` + `pe_render.Painter`) if not yet opened!
+    if s_slots[0u64].scene_painter is .None {
+        let w = std.num.max<u32>(s_slots[0u64].device.width, 1u32)
+        let h = std.num.max<u32>(s_slots[0u64].device.height, 1u32)
+        match move WebScenePainter.open_boxed(g_slots[0u64], "", [], [], [], w, h, w, h, false, 0u32, 134_217_728u64, false, "{}") {
+            .Ok((spb, _setup_hdr)) => {
+                // Keep setup commands intact so the lazy first draw delivers setup + frame 1 together!
+                {
+                    let sp_slots = spb.view_of_mut()
+                    sp_slots[0u64].pending_setup = true
+                    sp_slots[0u64].keeper.dev.frame_num = 0u32
+                }
+                s_slots[0u64].scene_painter = .Some(move spb)
+            }
+            .Err(why) => {
+                s_slots[0u64].last_scene_err = why
+                return 0u32
+            }
+        }
+    }
+
+    let taken_sp = std.mem.take(mut s_slots[0u64].scene_painter)
+    let .Some(spb) = move taken_sp else { return 0u32 }
+    let res = {
+        let sp_slots = spb.view_of_mut()
+        let ui_slots = s_slots[0u64].ui.view_of_mut()
+        sp_slots[0u64].draw_frame(g_slots[0u64], mut ui_slots[0u64], alpha, opts_json)
+    }
+    s_slots[0u64].scene_painter = .Some(move spb)
+    match res {
+        .Ok(fh) => if fh.write_words(mut header) { 1u32 } else { 0u32 }
+        .Err(why) => {
+            s_slots[0u64].last_scene_err = why
+            0u32
+        }
+    }
+}
+
+@inline(never)
+priv fn run_stock_render_frame(
+    mut rh: StockRenderHost,
+    mut s: WebPlayerSession,
+    sim: StockSimWorld,
+    dt_sec: f32,
+) -> Option<pe_gpu_abi.FrameHeader> {
+    try rh.execute_frame(
+        mut s.graph, mut s.device, mut s.camera,
+        sim, s.time_seconds, dt_sec, s.tick, s.tick == 6u32,
+    )
+}
+
+@inline(never)
 priv fn step_frame_impl(handle: u64, dt_sec: f32, mut header: [u32]) -> u32 {
     if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
-    let .Some(s) = std.hot.try_box_take<WebPlayerSession>(handle) else { return 0u32 }
-    defer { std.hot.box_put<WebPlayerSession>(handle, move s) }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
 
-    s.tick += 1u32
-    s.time_seconds = s.tick.to_f32() * dt_sec
+    // If a live `WebGameSession` is attached, render the REAL project via `pe_render.Painter`!
+    let gh = sb.view_of()[0u64].attached_game
+    if gh != 0u64 {
+        std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb)
+        return step_project_frame_impl(handle, gh, 1.0f32, "", mut header)
+    }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
 
-    // 1. Sample and commit player input
-    let inp = s.input.sample()
+    let s_slots = sb.view_of_mut()
+
+    // Lazy-init stock demo fallback ONLY when booted explicitly without a real project
+    if s_slots[0u64].sim is .None {
+        let dt: f32 = 1.0f32 / 60.0f32
+        let .Some(sim_box) = open_stock_demo_sim(dt) else { return 0u32 }
+        let _ = register_9_gpu_render_plugins(mut s_slots[0u64].graph)
+        s_slots[0u64].sim = .Some(move sim_box)
+        s_slots[0u64].tick = 5u32
+    }
+    if s_slots[0u64].rhost is .None {
+        s_slots[0u64].rhost = .Some(StockRenderHost.new_boxed())
+    }
+
+    s_slots[0u64].tick += 1u32
+    s_slots[0u64].time_seconds = s_slots[0u64].tick.to_f32() * dt_sec
+
+    let inp = s_slots[0u64].input.sample()
     if inp.move_x != 0.0f32 || inp.move_y != 0.0f32 {
-        s.camera.eye = std.WorldPos.new(
-            s.camera.eye.x + (inp.move_x * dt_sec).to_f64(),
-            s.camera.eye.y,
-            s.camera.eye.z - (inp.move_y * dt_sec).to_f64(),
+        s_slots[0u64].camera.eye = std.WorldPos.new(
+            s_slots[0u64].camera.eye.x + (inp.move_x * dt_sec).to_f64(),
+            s_slots[0u64].camera.eye.y,
+            s_slots[0u64].camera.eye.z - (inp.move_y * dt_sec).to_f64(),
         )
     }
-    s.input.commit()
+    s_slots[0u64].input.commit()
 
-    // 2. Step ALL 15 runtime/visual/network plugins in topological SimRegistry order!
-    if s.sim.step_tick(s.tick, dt_sec, 73u32) is .Err(_) {
+    let .Some(sim_box) = std.mem.take(mut s_slots[0u64].sim) else { return 0u32 }
+    let .Some(rhost_box) = std.mem.take(mut s_slots[0u64].rhost) else {
+        s_slots[0u64].sim = .Some(move sim_box)
+        return 0u32
+    }
+    let sim_slots = sim_box.view_of_mut()
+    if sim_slots[0u64].step_tick(s_slots[0u64].tick, dt_sec, 73u32) is .Err(_) {
+        s_slots[0u64].sim = .Some(move sim_box)
+        s_slots[0u64].rhost = .Some(move rhost_box)
         return 0u32
     }
 
-    // 3. Execute unified 9-stage FrameGraph with ALL 9 GPU-bearing runtime RenderPlugins!
-    let res = try s.rhost.execute_frame(
-        mut s.graph, mut s.device, mut s.camera, s.sim, s.time_seconds, dt_sec, s.tick, s.tick == 6u32,
-    )
+    let rh_slots = rhost_box.view_of_mut()
+    let res = run_stock_render_frame(mut rh_slots[0u64], mut s_slots[0u64], sim_slots[0u64], dt_sec)
+    s_slots[0u64].sim = .Some(move sim_box)
+    s_slots[0u64].rhost = .Some(move rhost_box)
     match res {
-        .Ok(fh) => if fh.write_words(mut header) { 1u32 } else { 0u32 }
-        .Err(_) => 0u32
+        .Some(fh) => if fh.write_words(mut header) { 1u32 } else { 0u32 }
+        .None => 0u32
     }
 }
 
@@ -285,18 +436,16 @@ pub fn pe_integ_ocean_buoyancy(mut out: [u8]) -> u32 {
     write_str_out(json, mut out)
 }
 
-@export("pe_integ_echo_switches")
-pub fn pe_integ_echo_switches(mut out: [u8]) -> u32 {
-    let routes_ok: u32 = 0u32
-
-    let arc1 = match world.echo_build_arcade() { .Ok(a) => move a, .Err(_) => return 0u32 }
+@inline(never)
+priv fn echo_route_main() -> Option<(str, bool, u32, u64, u64, bool, bool, bool, bool)> {
+    let arc1 = match world.echo_build_arcade() { .Ok(a) => move a, .Err(_) => return .None }
     let run1 = match world.Run.new(world.SimState.new(move arc1, 1u32, 3600u32, 0u8), world.EchoGame.new(), "echo-switches") {
         .Ok(r) => move r
-        .Err(_) => return 0u32
+        .Err(_) => return .None
     }
-    if run1.input(world.Command.input("m1", 1u32, 0u8, "{\"moveX\":1,\"record\":1}")) is .Err(_) { return 0u32 }
-    if run1.input(world.Command.input("m61", 61u32, 0u8, "{}")) is .Err(_) { return 0u32 }
-    if run1.step_n(88u32) is .Err(_) { return 0u32 }
+    if run1.input(world.Command.input("m1", 1u32, 0u8, "{\"moveX\":1,\"record\":1}")) is .Err(_) { return .None }
+    if run1.input(world.Command.input("m61", 61u32, 0u8, "{}")) is .Err(_) { return .None }
+    if run1.step_n(88u32) is .Err(_) { return .None }
     let mid_digest = run1.digest()
     let snap = run1.save_snapshot()
 
@@ -311,69 +460,88 @@ pub fn pe_integ_echo_switches(mut out: [u8]) -> u32 {
     let bad_rejected = run1.hot_reload(move bad_rev3) is .Err(_) && run1.module.revision == 2u32 && run1.digest() == mid_digest
     let hot_reload_ok = reload_ok && bad_rejected
 
-    let forked = match run1.fork(88u32) { .Ok(f) => move f, .Err(_) => return 0u32 }
-    if forked.input(world.Command.input("esc", 89u32, 0u8, "{\"moveX\":-1}")) is .Err(_) { return 0u32 }
-    if forked.step_n(72u32) is .Err(_) { return 0u32 }
-    let fork_diverged = forked.state.result is .None
+    let fork_diverged = echo_route_fork_check(mut run1)
 
-    if run1.step_n(72u32) is .Err(_) { return 0u32 }
+    if run1.step_n(72u32) is .Err(_) { return .None }
     let won = match run1.state.result { .Some(me) => me.winner == .Some(0u8), .None => false }
     let end_tick = run1.state.tick
     let dhex = hex64(run1.digest_u64())
     let spawns = run1.count_events("entity.spawn")
     let cancels = run1.count_events("timer.cancelled")
-    if won && end_tick < 160u32 && run1.module.state.open && spawns == 1u64 && cancels == 1u64 {
-        routes_ok += 1u32
-    }
+    let route1_ok = won && end_tick < 160u32 && run1.module.state.open && spawns == 1u64 && cancels == 1u64
 
-    let restore_d = match run1.restore_snapshot(snap) { .Ok(d) => d, .Err(_) => return 0u32 }
-    if run1.seek(34u32) is .Err(_) { return 0u32 }
-    if run1.step_n(54u32) is .Err(_) { return 0u32 }
+    let restore_d = match run1.restore_snapshot(snap) { .Ok(d) => d, .Err(_) => return .None }
+    if run1.seek(34u32) is .Err(_) { return .None }
+    if run1.step_n(54u32) is .Err(_) { return .None }
     let snap_seek_fork_ok = fork_diverged && restore_d == mid_digest && run1.digest() == mid_digest
+    .Some((dhex, won, end_tick, spawns, cancels, route1_ok, snap_seek_fork_ok, budget_rolled_back, hot_reload_ok))
+}
 
-    let arc2 = match world.echo_build_arcade() { .Ok(a) => move a, .Err(_) => return 0u32 }
+@inline(never)
+priv fn echo_route_fork_check(mut run1: world.Run<world.EchoGame, world.NoPlugins>) -> bool {
+    let forked = match run1.fork(88u32) { .Ok(f) => move f, .Err(_) => return false }
+    if forked.input(world.Command.input("esc", 89u32, 0u8, "{\"moveX\":-1}")) is .Err(_) { return false }
+    if forked.step_n(72u32) is .Err(_) { return false }
+    forked.state.result is .None
+}
+
+@inline(never)
+priv fn echo_route_release_early() -> Option<bool> {
+    let arc2 = match world.echo_build_arcade() { .Ok(a) => move a, .Err(_) => return .None }
     let run2 = match world.Run.new(world.SimState.new(move arc2, 1u32, 3600u32, 0u8), world.EchoGame.new(), "echo-release-early") {
         .Ok(r) => move r
-        .Err(_) => return 0u32
+        .Err(_) => return .None
     }
-    if run2.input(world.Command.input("m1", 1u32, 0u8, "{\"moveX\":1,\"record\":1}")) is .Err(_) { return 0u32 }
-    if run2.input(world.Command.input("m22", 22u32, 0u8, "{}")) is .Err(_) { return 0u32 }
-    if run2.step_n(145u32) is .Err(_) { return 0u32 }
-    if (run2.state.result is .None) && !run2.module.state.open && run2.count_events("entity.destroy") == 1u64 {
-        routes_ok += 1u32
-    }
+    if run2.input(world.Command.input("m1", 1u32, 0u8, "{\"moveX\":1,\"record\":1}")) is .Err(_) { return .None }
+    if run2.input(world.Command.input("m22", 22u32, 0u8, "{}")) is .Err(_) { return .None }
+    if run2.step_n(145u32) is .Err(_) { return .None }
+    .Some((run2.state.result is .None) && !run2.module.state.open && run2.count_events("entity.destroy") == 1u64)
+}
 
-    let arc3 = match world.echo_build_arcade() { .Ok(a) => move a, .Err(_) => return 0u32 }
+@inline(never)
+priv fn echo_route_same_switch() -> Option<bool> {
+    let arc3 = match world.echo_build_arcade() { .Ok(a) => move a, .Err(_) => return .None }
     let run3 = match world.Run.new(world.SimState.new(move arc3, 1u32, 3600u32, 0u8), world.EchoGame.new(), "echo-same-switch") {
         .Ok(r) => move r
-        .Err(_) => return 0u32
+        .Err(_) => return .None
     }
-    if run3.input(world.Command.input("m1", 1u32, 0u8, "{\"record\":1}")) is .Err(_) { return 0u32 }
-    if run3.input(world.Command.input("m28", 28u32, 0u8, "{}")) is .Err(_) { return 0u32 }
-    if run3.step_n(106u32) is .Err(_) { return 0u32 }
-    if (run3.state.result is .None) && run3.count_events("game.dissolve") == 1u64 {
-        routes_ok += 1u32
-    }
+    if run3.input(world.Command.input("m1", 1u32, 0u8, "{\"record\":1}")) is .Err(_) { return .None }
+    if run3.input(world.Command.input("m28", 28u32, 0u8, "{}")) is .Err(_) { return .None }
+    if run3.step_n(106u32) is .Err(_) { return .None }
+    .Some((run3.state.result is .None) && run3.count_events("game.dissolve") == 1u64)
+}
 
-    let arc4 = match world.echo_build_arcade() { .Ok(a) => move a, .Err(_) => return 0u32 }
+@inline(never)
+priv fn echo_route_reuse() -> Option<bool> {
+    let arc4 = match world.echo_build_arcade() { .Ok(a) => move a, .Err(_) => return .None }
     let run4 = match world.Run.new(world.SimState.new(move arc4, 1u32, 3600u32, 0u8), world.EchoGame.new(), "echo-reuse") {
         .Ok(r) => move r
-        .Err(_) => return 0u32
+        .Err(_) => return .None
     }
-    if run4.input(world.Command.input("m1", 1u32, 0u8, "{\"record\":1}")) is .Err(_) { return 0u32 }
-    if run4.input(world.Command.input("m28", 28u32, 0u8, "{}")) is .Err(_) { return 0u32 }
-    if run4.input(world.Command.input("m115", 115u32, 0u8, "{\"moveX\":1,\"record\":1}")) is .Err(_) { return 0u32 }
-    if run4.input(world.Command.input("m175", 175u32, 0u8, "{}")) is .Err(_) { return 0u32 }
-    if run4.step_n(220u32) is .Err(_) { return 0u32 }
-    if run4.count_events("entity.spawn") == 2u64 && run4.module.state.stale {
-        routes_ok += 1u32
-    }
+    if run4.input(world.Command.input("m1", 1u32, 0u8, "{\"record\":1}")) is .Err(_) { return .None }
+    if run4.input(world.Command.input("m28", 28u32, 0u8, "{}")) is .Err(_) { return .None }
+    if run4.input(world.Command.input("m115", 115u32, 0u8, "{\"moveX\":1,\"record\":1}")) is .Err(_) { return .None }
+    if run4.input(world.Command.input("m175", 175u32, 0u8, "{}")) is .Err(_) { return .None }
+    if run4.step_n(220u32) is .Err(_) { return .None }
+    .Some(run4.count_events("entity.spawn") == 2u64 && run4.module.state.stale)
+}
+
+@export("pe_integ_echo_switches")
+pub fn pe_integ_echo_switches(mut out: [u8]) -> u32 {
+    let routes_ok: u32 = 0u32
+    let .Some((dhex, won, end_tick, spawns, cancels, r1_ok, snap_seek_fork_ok, budget_rolled_back, hot_reload_ok)) = echo_route_main() else { return 0u32 }
+    if r1_ok { routes_ok += 1u32 }
+    let .Some(r2_ok) = echo_route_release_early() else { return 0u32 }
+    if r2_ok { routes_ok += 1u32 }
+    let .Some(r3_ok) = echo_route_same_switch() else { return 0u32 }
+    if r3_ok { routes_ok += 1u32 }
+    let .Some(r4_ok) = echo_route_reuse() else { return 0u32 }
+    if r4_ok { routes_ok += 1u32 }
 
     let json = "{\"digestHex\":\"${dhex}\",\"won\":${won},\"endTick\":${end_tick},\"spawns\":${spawns},\"cancels\":${cancels},\"routesPassed\":${routes_ok},\"snapshotSeekForkOk\":${snap_seek_fork_ok},\"budgetRollbackOk\":${budget_rolled_back},\"hotReloadOk\":${hot_reload_ok}}"
     write_str_out(json, mut out)
 }
 
-/// Wave 3B Parity Export: ALL 15 runtime plugins in topological `SimRegistry` + 5 services + `pe-audio` PCM!
 @export("pe_integ_sim_15_plugins")
 pub fn pe_integ_sim_15_plugins(mut out: [u8]) -> u32 {
     let .Ok((rep, _sim)) = run_sim_15_plugins_slice() else { return 0u32 }
@@ -381,8 +549,6 @@ pub fn pe_integ_sim_15_plugins(mut out: [u8]) -> u32 {
     write_str_out(json, mut out)
 }
 
-/// Wave 3A Parity Export: Full `pe_render.FullRenderer` (`Frame`, VisBuffer, 5 cascades,
-/// 3D froxels, GI probes, TSR, debug draw, real `interface` UI quads, and 256B readback)!
 @export("pe_integ_full_pipeline")
 pub fn pe_integ_full_pipeline(width: u32, height: u32, mut out: [u8]) -> u32 {
     let .Ok((_irep, ui_quads)) = run_interface_vertical_slice() else { return 0u32 }
@@ -391,12 +557,15 @@ pub fn pe_integ_full_pipeline(width: u32, height: u32, mut out: [u8]) -> u32 {
     write_str_out(json, mut out)
 }
 
-/// Wave 3A/3B Parity Export: Reads the BLAKE3 digest of the active session's last encoded GPU command stream!
 @export("pe_gpu_cmd_stream_blake3")
 pub fn pe_gpu_cmd_stream_blake3(handle: u64, mut out_hex: [u8]) -> u32 {
-    let .Some(s) = std.hot.try_box_take<WebPlayerSession>(handle) else { return 0u32 }
-    defer { std.hot.box_put<WebPlayerSession>(handle, move s) }
-    write_str_out(digest_cmd_stream_words(s.device.stream.cmds.view_of()), mut out_hex)
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sv = sb.view_of()
+    if sv[0u64].scene_painter is .Some(spb) {
+        return write_str_out(digest_cmd_stream_words(spb.view_of()[0u64].keeper.dev.stream.cmds.view_of()), mut out_hex)
+    }
+    write_str_out(digest_cmd_stream_words(sv[0u64].device.stream.cmds.view_of()), mut out_hex)
 }
 
 @export("pe_integ_readback_digest")
@@ -418,7 +587,7 @@ pub fn pe_integ_readback_digest(width: u32, height: u32, tick: u32, mut out_hex:
 }
 
 // ---------------------------------------------------------------------------
-// Core `web/player.mjs` Exports (0 Host Imports, 100% Pure Venom)
+// Core GPU / Renderer / UI Exports (`web/player.mjs` + `web/delivery.mjs`)
 // ---------------------------------------------------------------------------
 
 @export("pe_verify_golden_math")
@@ -433,23 +602,196 @@ pub fn pe_codec_blake3_hex(src: [u8], mut out_hex: [u8]) -> u32 {
 
 @export("pe_gpu_open")
 pub fn pe_gpu_open(width: u32, height: u32) -> u64 {
-    open_session_impl(width, height)
+    open_session_impl(width, height, true)
+}
+
+@export("pe_gpu_open_scene")
+pub fn pe_gpu_open_scene(
+    game_handle: u64,
+    scenery_json: [u8],
+    base_bytes: [u8],
+    coarse_bytes: [u8],
+    sky_bytes: [u8],
+    width: u32,
+    height: u32,
+    resolve_width: u32,
+    resolve_height: u32,
+    compact: u32,
+    block_format: u32,
+    binding_limit: u64,
+    has_surface: u32,
+    options_json: [u8],
+    mut header: [u32],
+) -> u64 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u64 }
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(game_handle) else { return 0u64 }
+    let opened = {
+        let gv = gb.view_of()
+        WebScenePainter.open_boxed(
+            gv[0u64],
+            std.text.from_utf8_lossy(scenery_json),
+            base_bytes,
+            coarse_bytes,
+            sky_bytes,
+            width,
+            height,
+            resolve_width,
+            resolve_height,
+            compact != 0u32,
+            block_format,
+            binding_limit,
+            has_surface != 0u32,
+            std.text.from_utf8_lossy(options_json),
+        )
+    }
+    match move opened {
+        .Ok((spb, fh)) => {
+            std.hot.box_put<std.Box<WebGameSession>>(game_handle, move gb)
+            if !fh.write_words(mut header) { return 0u64 }
+            let h = open_session_impl(width, height, false)
+            if h == 0u64 { return 0u64 }
+            let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(h) else { return 0u64 }
+            {
+                let sl = sb.view_of_mut()
+                sl[0u64].attached_game = game_handle
+                sl[0u64].scene_painter = .Some(move spb)
+            }
+            std.hot.box_put<std.Box<WebPlayerSession>>(h, move sb)
+            h
+        }
+        .Err(why) => {
+            {
+                let gl = gb.view_of_mut()
+                gl[0u64].last_err = why
+            }
+            std.hot.box_put<std.Box<WebGameSession>>(game_handle, move gb)
+            0u64
+        }
+    }
+}
+
+@export("pe_gpu_open_for_game")
+pub fn pe_gpu_open_for_game(width: u32, height: u32, game_handle: u64) -> u64 {
+    let h = open_session_impl(width, height, false)
+    if h == 0u64 { return 0u64 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(h) else { return 0u64 }
+    {
+        let sl = sb.view_of_mut()
+        sl[0u64].attached_game = game_handle
+    }
+    std.hot.box_put<std.Box<WebPlayerSession>>(h, move sb)
+    h
+}
+
+@export("pe_gpu_attach_game")
+pub fn pe_gpu_attach_game(gpu_handle: u64, game_handle: u64) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(gpu_handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(gpu_handle, move sb) }
+    let sl = sb.view_of_mut()
+    sl[0u64].attached_game = game_handle
+    1u32
 }
 
 @export("pe_gpu_close")
 pub fn pe_gpu_close(handle: u64) -> bool {
-    std.hot.try_box_drop<WebPlayerSession>(handle)
+    std.hot.try_box_drop<std.Box<WebPlayerSession>>(handle)
 }
 
 @export("pe_gpu_resize")
 pub fn pe_gpu_resize(handle: u64, width: u32, height: u32) -> u32 {
-    let .Some(s) = std.hot.try_box_take<WebPlayerSession>(handle) else { return 0u32 }
-    defer { std.hot.box_put<WebPlayerSession>(handle, move s) }
-    s.graph.config.width = width
-    s.graph.config.height = height
-    s.device.width = width
-    s.device.height = height
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    sl[0u64].graph.config.width = width
+    sl[0u64].graph.config.height = height
+    sl[0u64].device.width = width
+    sl[0u64].device.height = height
+    let ul = sl[0u64].ui.view_of_mut()
+    ul[0u64].viewport.size = [
+        if width > 0u32 { width.to_f32() } else { 1.0f32 },
+        if height > 0u32 { height.to_f32() } else { 1.0f32 },
+    ]
     1u32
+}
+
+@export("pe_gpu_later_pipeline")
+pub fn pe_gpu_later_pipeline(handle: u64) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0xffffffffu32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of()
+    let .Some(spb) = sl[0u64].scene_painter else { return 0xffffffffu32 }
+    spb.view_of()[0u64].later_surface()
+}
+
+@export("pe_gpu_prepare_pipeline")
+pub fn pe_gpu_prepare_pipeline(handle: u64, kind: u32, mut header: [u32]) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    let .Some(spb) = std.mem.take(mut sl[0u64].scene_painter) else { return 0u32 }
+    let res = {
+        let spl = spb.view_of_mut()
+        spl[0u64].prepare_later(kind)
+    }
+    sl[0u64].scene_painter = .Some(move spb)
+    match res {
+        .Ok(fh) => if fh.write_words(mut header) { 1u32 } else { 0u32 }
+        .Err(why) => { sl[0u64].last_scene_err = why; 0u32 }
+    }
+}
+
+@export("pe_gpu_admit_pipeline")
+pub fn pe_gpu_admit_pipeline(handle: u64, kind: u32) {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        {
+            let spl = spb.view_of_mut()
+            spl[0u64].accept_later(kind)
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+    }
+}
+
+@export("pe_gpu_resize_scene")
+pub fn pe_gpu_resize_scene(
+    handle: u64,
+    width: u32,
+    height: u32,
+    resolve_width: u32,
+    resolve_height: u32,
+    scale: f32,
+    mut header: [u32],
+) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    sl[0u64].graph.config.width = width
+    sl[0u64].graph.config.height = height
+    sl[0u64].device.width = width
+    sl[0u64].device.height = height
+    {
+        let ul = sl[0u64].ui.view_of_mut()
+        ul[0u64].viewport.size = [
+            if width > 0u32 { width.to_f32() } else { 1.0f32 },
+            if height > 0u32 { height.to_f32() } else { 1.0f32 },
+        ]
+    }
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let res = {
+            let spl = spb.view_of_mut()
+            spl[0u64].resize(width, height, resolve_width, resolve_height, scale)
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return match res {
+            .Ok(fh) => if fh.write_words(mut header) { 1u32 } else { 0u32 }
+            .Err(why) => { sl[0u64].last_scene_err = why; 0u32 }
+        }
+    }
+    0u32
 }
 
 @export("pe_gpu_frame")
@@ -457,67 +799,2942 @@ pub fn pe_gpu_frame(handle: u64, dt_sec: f32, mut header: [u32]) -> u32 {
     step_frame_impl(handle, dt_sec, mut header)
 }
 
+@export("pe_gpu_frame_game")
+pub fn pe_gpu_frame_game(gpu_handle: u64, game_handle: u64, alpha: f32, dt_sec: f32, mut header: [u32]) -> u32 {
+    if game_handle == 0u64 {
+        return step_frame_impl(gpu_handle, dt_sec, mut header)
+    }
+    step_project_frame_impl(gpu_handle, game_handle, alpha, "", mut header)
+}
+
+@export("pe_gpu_draw_scene")
+pub fn pe_gpu_draw_scene(
+    gpu_handle: u64,
+    game_handle: u64,
+    alpha: f32,
+    opts_json: [u8],
+    mut header: [u32],
+) -> u32 {
+    if game_handle == 0u64 {
+        return step_frame_impl(gpu_handle, 1.0f32 / 60.0f32, mut header)
+    }
+    step_project_frame_impl(gpu_handle, game_handle, alpha, std.text.from_utf8_lossy(opts_json), mut header)
+}
+
 @export("pe_gpu_frame_all36")
 pub fn pe_gpu_frame_all36(handle: u64, mut header: [u32]) -> u32 {
     if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
-    let .Some(s) = std.hot.try_box_take<WebPlayerSession>(handle) else { return 0u32 }
-    defer { std.hot.box_put<WebPlayerSession>(handle, move s) }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
 
-    let res = try pe_gpu_abi.encode_all_36_opcodes_demo(mut s.device)
+    let sl = sb.view_of_mut()
+    let res = try pe_gpu_abi.encode_all_36_opcodes_demo(mut sl[0u64].device)
     match res {
         .Ok(fh) => if fh.write_words(mut header) { 1u32 } else { 0u32 }
         .Err(_) => 0u32
     }
 }
 
+@export("pe_gpu_matrix")
+pub fn pe_gpu_matrix(handle: u64, mut out: [f32]) -> u32 {
+    if out.len() < 16u64 { return 16u32 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sv = sb.view_of()
+    if sv[0u64].scene_painter is .Some(spb) {
+        let (_fnum, _dsz, clip, _inv, _exp) = spb.view_of()[0u64].running.view_of()[0u64].painter.diag_frame_meta()
+        for i in 0u64..16u64 { out[i] = clip[i] }
+        return 16u32
+    }
+    let cols = sv[0u64].camera.clip_matrix().to_cols_array()
+    for i in 0u64..16u64 { out[i] = cols[i] }
+    16u32
+}
+
 @export("pe_gpu_read_cmds")
 pub fn pe_gpu_read_cmds(handle: u64, mut out: [u32]) -> u32 {
-    let .Some(s) = std.hot.try_box_take<WebPlayerSession>(handle) else { return 0u32 }
-    defer { std.hot.box_put<WebPlayerSession>(handle, move s) }
-    let n = s.device.stream.cmds.len()
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sv = sb.view_of()
+    if sv[0u64].scene_painter is .Some(spb) {
+        let spv = spb.view_of()
+        let n = spv[0u64].keeper.dev.stream.cmds.len()
+        if out.len() >= n && n > 0u64 {
+            let _ = std.slice.copy_from<u32>(mut out[0u64..n], spv[0u64].keeper.dev.stream.cmds.view_of())
+        }
+        return n.to_u32()
+    }
+    let n = sv[0u64].device.stream.cmds.len()
     if out.len() >= n && n > 0u64 {
-        let _ = std.slice.copy_from<u32>(mut out[0u64..n], s.device.stream.cmds.view_of())
+        let _ = std.slice.copy_from<u32>(mut out[0u64..n], sv[0u64].device.stream.cmds.view_of())
     }
     n.to_u32()
 }
 
 @export("pe_gpu_read_payload")
 pub fn pe_gpu_read_payload(handle: u64, mut out: [u8]) -> u32 {
-    let .Some(s) = std.hot.try_box_take<WebPlayerSession>(handle) else { return 0u32 }
-    defer { std.hot.box_put<WebPlayerSession>(handle, move s) }
-    let n = s.device.stream.payload.len()
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sv = sb.view_of()
+    if sv[0u64].scene_painter is .Some(spb) {
+        let spv = spb.view_of()
+        let n = spv[0u64].keeper.dev.stream.payload.len()
+        if out.len() >= n && n > 0u64 {
+            let _ = std.slice.copy_bytes(mut out[0u64..n], spv[0u64].keeper.dev.stream.payload.view_of())
+        }
+        return n.to_u32()
+    }
+    let n = sv[0u64].device.stream.payload.len()
     if out.len() >= n && n > 0u64 {
-        let _ = std.slice.copy_bytes(mut out[0u64..n], s.device.stream.payload.view_of())
+        let _ = std.slice.copy_bytes(mut out[0u64..n], sv[0u64].device.stream.payload.view_of())
     }
     n.to_u32()
 }
 
+@export("pe_gpu_read_out")
+pub fn pe_gpu_read_out(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sv = sb.view_of()
+    // All variable-length GPU exports store their result here. A renderer
+    // report can precede a larger layout or cell query in the same frame.
+    // The retry must return the exact result whose byte count was reported.
+    write_str_out(sv[0u64].last_scene_out, mut out)
+}
+
+@export("pe_gpu_last_error")
+pub fn pe_gpu_last_error(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sv = sb.view_of()
+    if !sv[0u64].last_scene_err.is_empty() {
+        return write_str_out(sv[0u64].last_scene_err, mut out)
+    }
+    if sv[0u64].scene_painter is .Some(spb) {
+        return write_str_out(spb.view_of()[0u64].last_err, mut out)
+    }
+    0u32
+}
+
+@export("pe_gpu_awaits")
+pub fn pe_gpu_awaits(handle: u64, mut out: [u32]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let .Some(spb) = sb.view_of()[0u64].scene_painter else { return 0u32 }
+    let list = spb.view_of()[0u64].running.view_of()[0u64].awaits()
+    let words = Vec.with_capacity<u32>(list.len() * 2u64)
+    for i in 0u64..list.len() {
+        words.push(list[i].0)
+        words.push(list[i].1.to_u32())
+    }
+    write_u32_out(words.view_of(), mut out)
+}
+
+@export("pe_gpu_hear")
+pub fn pe_gpu_hear(handle: u64, req_id: u32, bytes: [u8]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        {
+            let spl = spb.view_of_mut()
+            let rsl = spl[0u64].running.view_of_mut()
+            rsl[0u64].hear(req_id, bytes)
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return 1u32
+    }
+    0u32
+}
+
+/// Real preparation costs for the most recent primary camera, in milliseconds.
+@export("pe_gpu_cpu")
+pub fn pe_gpu_cpu(handle: u64, mut out: [f32]) -> u32 {
+    if out.len() < 3u64 { return 3u32 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of()
+    let .Some(spb) = sl[0u64].scene_painter else { return 0u32 }
+    let times = spb.view_of()[0u64].running.view_of()[0u64].painter.cpu_ms
+    for i in 0u64..3u64 { out[i] = times[i] }
+    3u32
+}
+
+@export("pe_gpu_report")
+pub fn pe_gpu_report(handle: u64, bounded: u32, mut out: [u8]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let txt = {
+            let spl = spb.view_of_mut()
+            spl[0u64].report_json(sl[0u64].ui.view_of()[0u64], bounded != 0u32)
+        }
+        sl[0u64].last_scene_out = txt.clone()
+        sl[0u64].scene_painter = .Some(move spb)
+        return write_str_out(txt, mut out)
+    }
+    0u32
+}
+
+@export("pe_gpu_output_report")
+pub fn pe_gpu_output_report(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let txt = {
+            let spl = spb.view_of_mut()
+            spl[0u64].output_report_json()
+        }
+        sl[0u64].last_scene_out = txt.clone()
+        sl[0u64].scene_painter = .Some(move spb)
+        return write_str_out(txt, mut out)
+    }
+    0u32
+}
+
+@export("pe_gpu_view_layout")
+pub fn pe_gpu_view_layout(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let txt = {
+            let spl = spb.view_of_mut()
+            spl[0u64].view_layout()
+        }
+        sl[0u64].last_scene_out = txt.clone()
+        sl[0u64].scene_painter = .Some(move spb)
+        return write_str_out(txt, mut out)
+    }
+    0u32
+}
+
+@export("pe_gpu_read_hdr_region")
+pub fn pe_gpu_read_hdr_region(
+    handle: u64,
+    resolved: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    mut header: [u32],
+) -> u32 {
+    pe_gpu_read_view_region(handle, 0u32, resolved, x, y, width, height, mut header)
+}
+
+@export("pe_gpu_read_view_region")
+pub fn pe_gpu_read_view_region(
+    handle: u64, index: u32, resolved: u32, x: u32, y: u32, width: u32, height: u32, mut header: [u32],
+) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let res = {
+            let spl = spb.view_of_mut()
+            spl[0u64].prepare_view_readback(index, resolved != 0u32, x, y, width, height)
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return match res {
+            .Ok((byte_len, fh)) => if fh.write_words(mut header) { byte_len } else { 0u32 }
+            .Err(why) => {
+                sl[0u64].last_scene_err = why
+                0u32
+            }
+        }
+    }
+    0u32
+}
+
+@export("pe_gpu_read_hdr_release")
+pub fn pe_gpu_read_hdr_release(handle: u64, mut header: [u32]) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let fh = {
+            let spl = spb.view_of_mut()
+            spl[0u64].release_hdr_region_readback()
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return if fh.write_words(mut header) { 1u32 } else { 0u32 }
+    }
+    0u32
+}
+
+@export("pe_gpu_set_aa")
+pub fn pe_gpu_set_aa(handle: u64, aa_code: u32) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        {
+            let spl = spb.view_of_mut()
+            spl[0u64].set_anti_aliasing(aa_from_code(aa_code))
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return 1u32
+    }
+    0u32
+}
+
+@export("pe_gpu_set_debug_draw")
+pub fn pe_gpu_set_debug_draw(handle: u64, on: u32) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        {
+            let spl = spb.view_of_mut()
+            spl[0u64].debug_draw = on != 0u32
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return 1u32
+    }
+    0u32
+}
+
+@export("pe_gpu_sky")
+pub fn pe_gpu_sky(handle: u64, sky_bytes: [u8], mut header: [u32]) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let res = {
+            let spl = spb.view_of_mut()
+            spl[0u64].install_sky(sky_bytes)
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return match res {
+            .Ok(fh) => if fh.write_words(mut header) { 1u32 } else { 0u32 }
+            .Err(why) => { sl[0u64].last_scene_err = why; 0u32 }
+        }
+    }
+    0u32
+}
+
+@export("pe_gpu_materials")
+pub fn pe_gpu_materials(handle: u64, mat_bytes: [u8], mut header: [u32]) -> u32 {
+    upload_web_materials(handle, mat_bytes, false, mut header)
+}
+
+@export("pe_gpu_film_material")
+pub fn pe_gpu_film_material(handle: u64, mat_bytes: [u8], mut header: [u32]) -> u32 {
+    upload_web_materials(handle, mat_bytes, true, mut header)
+}
+
+priv fn upload_web_materials(handle: u64, mat_bytes: [u8], film: bool, mut header: [u32]) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let res = {
+            let spl = spb.view_of_mut()
+            spl[0u64].install_materials(mat_bytes, film)
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return match res {
+            .Ok(fh) => if fh.write_words(mut header) { 1u32 } else { 0u32 }
+            .Err(why) => { sl[0u64].last_scene_err = why; 0u32 }
+        }
+    }
+    0u32
+}
+
+@export("pe_gpu_background_slice")
+pub fn pe_gpu_background_slice(
+    handle: u64,
+    bytes: [u8],
+    size: u32,
+    offset: u32,
+    limit: u32,
+    mut header: [u32],
+) -> i64 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return -1i64 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let res = {
+            let spl = spb.view_of_mut()
+            spl[0u64].install_background_rows(bytes, size, offset, limit)
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return match res {
+            .Ok((next_off, fh)) => if fh.write_words(mut header) { next_off.to_i64() } else { -1i64 }
+            .Err(why) => { sl[0u64].last_scene_err = why; -1i64 }
+        }
+    }
+    -1i64
+}
+
+@export("pe_gpu_material_slice")
+pub fn pe_gpu_material_slice(
+    handle: u64,
+    slot: u32,
+    edge: u32,
+    bytes: [u8],
+    total: u32,
+    offset: u32,
+    mut header: [u32],
+) -> i64 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return -1i64 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let res = {
+            let spl = spb.view_of_mut()
+            spl[0u64].install_material_slice(slot, edge, bytes, total, offset)
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return match res {
+            .Ok((next_off, fh)) => if fh.write_words(mut header) { next_off.to_i64() } else { -1i64 }
+            .Err(why) => { sl[0u64].last_scene_err = why; -1i64 }
+        }
+    }
+    -1i64
+}
+
+@export("pe_gpu_page")
+pub fn pe_gpu_page(handle: u64, page_id: u32, bytes: [u8], mut header: [u32]) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let res = {
+            let spl = spb.view_of_mut()
+            spl[0u64].install_page(page_id, bytes)
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return match res {
+            .Ok(fh) => if fh.write_words(mut header) { 1u32 } else { 0u32 }
+            .Err(why) => { sl[0u64].last_scene_err = why; 0u32 }
+        }
+    }
+    0u32
+}
+
+@export("pe_gpu_requests")
+pub fn pe_gpu_requests(handle: u64, mut out: [u32]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let reqs = {
+            let spl = spb.view_of_mut()
+            spl[0u64].requests()
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return write_u32_out(reqs.view_of(), mut out)
+    }
+    0u32
+}
+
+@export("pe_gpu_released")
+pub fn pe_gpu_released(handle: u64, mut out: [u32]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let rel = {
+            let spl = spb.view_of_mut()
+            spl[0u64].take_released()
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return write_u32_out(rel.view_of(), mut out)
+    }
+    0u32
+}
+
+@export("pe_gpu_cell_pages")
+pub fn pe_gpu_cell_pages(handle: u64, game_handle: u64, mut out: [u32]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(game_handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(game_handle, move gb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let pgs = {
+            let spl = spb.view_of_mut()
+            spl[0u64].cell_pages(gb.view_of()[0u64])
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return write_u32_out(pgs.view_of(), mut out)
+    }
+    0u32
+}
+
+@export("pe_gpu_cell_wants")
+pub fn pe_gpu_cell_wants(handle: u64, game_handle: u64, mut out: [u8]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return write_str_out("null", mut out) }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(game_handle) else { return write_str_out("null", mut out) }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(game_handle, move gb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let json = {
+            let spl = spb.view_of_mut()
+            spl[0u64].cell_wants(gb.view_of()[0u64])
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        sl[0u64].last_scene_out = json.clone()
+        return write_str_out(json, mut out)
+    }
+    sl[0u64].last_scene_out = "null"
+    write_str_out("null", mut out)
+}
+
+@export("pe_gpu_cell_wants_at")
+pub fn pe_gpu_cell_wants_at(handle: u64, game_handle: u64, x: f32, y: f32, z: f32, mut out: [u8]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return write_str_out("null", mut out) }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(game_handle) else { return write_str_out("null", mut out) }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(game_handle, move gb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let json = {
+            let spl = spb.view_of_mut()
+            spl[0u64].cell_wants_at(gb.view_of()[0u64], x, y, z)
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        sl[0u64].last_scene_out = json.clone()
+        return write_str_out(json, mut out)
+    }
+    sl[0u64].last_scene_out = "null"
+    write_str_out("null", mut out)
+}
+
+@export("pe_gpu_cell_data")
+pub fn pe_gpu_cell_data(handle: u64, payload: [u8]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let txt = std.text.from_utf8_lossy(payload)
+        let res = {
+            let spl = spb.view_of_mut()
+            spl[0u64].cell_data(txt)
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return match res {
+            .Ok(_) => 1u32
+            .Err(why) => { sl[0u64].last_scene_err = why; 0u32 }
+        }
+    }
+    0u32
+}
+
+@export("pe_gpu_settling")
+pub fn pe_gpu_settling(handle: u64) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    if sb.view_of()[0u64].scene_painter is .Some(spb) {
+        return if spb.view_of()[0u64].settling() { 1u32 } else { 0u32 }
+    }
+    0u32
+}
+
+@export("pe_gpu_light_settling")
+pub fn pe_gpu_light_settling(handle: u64) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    if sb.view_of()[0u64].scene_painter is .Some(spb) {
+        return if spb.view_of()[0u64].light_settling() { 1u32 } else { 0u32 }
+    }
+    0u32
+}
+
+@export("pe_gpu_geometry_budget")
+pub fn pe_gpu_geometry_budget(handle: u64, has_val: u32, bytes: u64) -> u64 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u64 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let res = {
+            let spl = spb.view_of_mut()
+            spl[0u64].geometry_budget(has_val != 0u32, bytes)
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return res
+    }
+    0u64
+}
+
+@export("pe_gpu_cut_budget")
+pub fn pe_gpu_cut_budget(handle: u64, has_val: u32, indices: u64, mut out: [u32]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let lims = {
+            let spl = spb.view_of_mut()
+            spl[0u64].cut_budget(has_val != 0u32, indices)
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return write_u32_out(lims.view_of(), mut out)
+    }
+    0u32
+}
+
+@export("pe_gpu_cluster_snapshot_prepare")
+pub fn pe_gpu_cluster_snapshot_prepare(handle: u64, mut header: [u32]) -> u64 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u64 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u64 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let res = {
+            let spl = spb.view_of_mut()
+            spl[0u64].prepare_cluster_snapshot()
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return match res {
+            .Ok((total, fh)) => {
+                if fh.write_words(mut header) { total } else { 0u64 }
+            }
+            .Err(why) => {
+                sl[0u64].last_scene_err = why
+                0u64
+            }
+        }
+    }
+    0u64
+}
+
+@export("pe_gpu_cluster_snapshot_decode")
+pub fn pe_gpu_cluster_snapshot_decode(handle: u64, start: u32, limit: u32, raw_bytes: [u8], mut out: [u8]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let txt = {
+            let spl = spb.view_of_mut()
+            spl[0u64].cluster_snapshot_decode_json(start.to_u64(), limit.to_u64(), raw_bytes)
+        }
+        sl[0u64].last_scene_out = txt.clone()
+        sl[0u64].scene_painter = .Some(move spb)
+        return write_str_out(txt, mut out)
+    }
+    0u32
+}
+
+@export("pe_gpu_cluster_snapshot_release")
+pub fn pe_gpu_cluster_snapshot_release(handle: u64, mut header: [u32]) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let fh = {
+            let spl = spb.view_of_mut()
+            spl[0u64].release_cluster_snapshot()
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return if fh.write_words(mut header) { 1u32 } else { 0u32 }
+    }
+    0u32
+}
+
+@export("pe_gpu_cluster_snapshot")
+pub fn pe_gpu_cluster_snapshot(handle: u64, start: u32, limit: u32, mut out: [u8]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let txt = {
+            let spl = spb.view_of_mut()
+            spl[0u64].cluster_snapshot_json(start.to_u64(), limit.to_u64())
+        }
+        sl[0u64].last_scene_out = txt.clone()
+        sl[0u64].scene_painter = .Some(move spb)
+        return write_str_out(txt, mut out)
+    }
+    0u32
+}
+
+@export("pe_gpu_resident_materials")
+pub fn pe_gpu_resident_materials(handle: u64, mut out: [u32]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let .Some(spb) = sb.view_of()[0u64].scene_painter else { return 0u32 }
+    let res = spb.view_of()[0u64].resident_materials()
+    write_u32_out(res.view_of(), mut out)
+}
+
+@export("pe_gpu_material_demand")
+pub fn pe_gpu_material_demand(handle: u64, mut out: [f32]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let .Some(spb) = sb.view_of()[0u64].scene_painter else { return 0u32 }
+    let dem = spb.view_of()[0u64].material_demand()
+    write_f32_out(dem.view_of(), mut out)
+}
+
+@export("pe_gpu_material_goals")
+pub fn pe_gpu_material_goals(handle: u64, mut out: [u32]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let .Some(spb) = sb.view_of()[0u64].scene_painter else { return 0u32 }
+    let goals = spb.view_of()[0u64].material_goals()
+    write_u32_out(goals.view_of(), mut out)
+}
+
+@export("pe_gpu_virtual_format")
+pub fn pe_gpu_virtual_format(handle: u64) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let .Some(spb) = sb.view_of()[0u64].scene_painter else { return 0u32 }
+    spb.view_of()[0u64].virtual_format()
+}
+
+@export("pe_gpu_virtual_requests")
+pub fn pe_gpu_virtual_requests(handle: u64, mut out: [u32]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let .Some(spb) = sb.view_of()[0u64].scene_painter else { return 0u32 }
+    let reqs = spb.view_of()[0u64].virtual_requests()
+    write_u32_out(reqs.view_of(), mut out)
+}
+
+@export("pe_gpu_virtual_room")
+pub fn pe_gpu_virtual_room(handle: u64) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let .Some(spb) = sb.view_of()[0u64].scene_painter else { return 0u32 }
+    if spb.view_of()[0u64].virtual_room() { 1u32 } else { 0u32 }
+}
+
+@export("pe_gpu_virtual_tiles")
+pub fn pe_gpu_virtual_tiles(handle: u64, slot: u32, packet: [u8]) -> i32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return -1i32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let res = {
+            let spl = spb.view_of_mut()
+            spl[0u64].virtual_tiles(slot, packet)
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return match res {
+            .Ok(n) => n.to_i32()
+            .Err(why) => { sl[0u64].last_scene_err = why; -1i32 }
+        }
+    }
+    -1i32
+}
+
+@export("pe_gpu_fresh_capture")
+pub fn pe_gpu_fresh_capture(handle: u64, clip: u32) -> i32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return -1i32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let res = {
+            let spl = spb.view_of_mut()
+            spl[0u64].fresh_capture(clip != 0u32)
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return match res {
+            .Ok(()) => 1i32
+            .Err(why) => { sl[0u64].last_scene_err = why; -1i32 }
+        }
+    }
+    0i32
+}
+
+@export("pe_gpu_seek_tiles")
+pub fn pe_gpu_seek_tiles(handle: u64) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        {
+            let spl = spb.view_of_mut()
+            spl[0u64].seek_tiles()
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return 1u32
+    }
+    0u32
+}
+
+@export("pe_gpu_tiles_found")
+pub fn pe_gpu_tiles_found(handle: u64) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 1u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let .Some(spb) = sb.view_of()[0u64].scene_painter else { return 1u32 }
+    if spb.view_of()[0u64].tiles_found() { 1u32 } else { 0u32 }
+}
+
+@inline(never)
+priv fn encode_live_pick_on(mut sp: WebScenePainter, u: f32, v: f32) -> (Result<(u32, u32), str>, pe_gpu_abi.FrameHeader) {
+    sp.begin_stream()
+    let rsv = sp.running.view_of()
+    let r = encode_web_live_pick(
+        mut sp.live, mut sp.keeper, rsv[0u64].painter,
+        rsv[0u64].picture.scenery.mesh.indices.view_of(), u, v,
+    )
+    (r, sp.keeper.dev.finish_frame())
+}
+
+@export("pe_gpu_live_pick_encode")
+pub fn pe_gpu_live_pick_encode(
+    gpu_handle: u64,
+    _game_handle: u64,
+    u: f32,
+    v: f32,
+    mut header: [u32],
+) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(gpu_handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(gpu_handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let (res, fh) = {
+            let spl = spb.view_of_mut()
+            encode_live_pick_on(mut spl[0u64], u, v)
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return match res {
+            .Ok(_) => if fh.write_words(mut header) { 1u32 } else { 0u32 }
+            .Err(why) => { sl[0u64].last_scene_err = why; 0u32 }
+        }
+    }
+    0u32
+}
+
+@export("pe_gpu_live_pick_decode")
+pub fn pe_gpu_live_pick_decode(
+    gpu_handle: u64,
+    _game_handle: u64,
+    u: f32,
+    v: f32,
+    sight_bytes: [u8],
+    val_bytes: [u8],
+    mut out: [u8],
+) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(gpu_handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(gpu_handle, move sb) }
+    let sl = sb.view_of_mut()
+    let txt = {
+        let .Some(spb) = sl[0u64].scene_painter else { return 0u32 }
+        let spv = spb.view_of()
+        decode_web_live_pick(
+            spv[0u64].live, spv[0u64].running.view_of()[0u64].painter,
+            spv[0u64].labels.view_of(), spv[0u64].material_layers.view_of(),
+            u, v, sight_bytes, val_bytes,
+        )
+    }
+    sl[0u64].last_scene_out = txt.clone()
+    write_str_out(txt, mut out)
+}
+
+@inline(never)
+priv fn run_diag_prepare_on(
+    mut sp: WebScenePainter,
+    physics: world.Physics,
+    opts_json: str,
+) -> (Result<str, str>, pe_gpu_abi.FrameHeader) {
+    sp.begin_stream()
+    let rsv = sp.running.view_of()
+    let res = encode_web_diagnostic_frame(
+        mut sp.live, mut sp.keeper, rsv[0u64].painter,
+        rsv[0u64].picture.scenery.mesh.indices.view_of(),
+        physics,
+        sp.labels.view_of(),
+        sp.material_layers.view_of(),
+        opts_json,
+    )
+    let fh = sp.keeper.dev.finish_frame()
+    (res, fh)
+}
+
+@export("pe_gpu_diag_prepare")
+pub fn pe_gpu_diag_prepare(
+    gpu_handle: u64,
+    game_handle: u64,
+    opts_json: [u8],
+    mut header: [u32],
+) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(gpu_handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(gpu_handle, move sb) }
+    let sl = sb.view_of_mut()
+    let gh = if game_handle != 0u64 { game_handle } else { sl[0u64].attached_game }
+    if gh != 0u64 {
+        if std.hot.try_box_take<std.Box<WebGameSession>>(gh) is .Some(gb) {
+            if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+                let (res, fh) = {
+                    let spl = spb.view_of_mut()
+                    run_diag_prepare_on(
+                        mut spl[0u64],
+                        gb.view_of()[0u64].run.state.play.physics,
+                        std.text.from_utf8_lossy(opts_json),
+                    )
+                }
+                sl[0u64].scene_painter = .Some(move spb)
+                std.hot.box_put<std.Box<WebGameSession>>(gh, move gb)
+                return match res {
+                    .Ok(meta) => {
+                        sl[0u64].last_scene_out = meta
+                        if fh.write_words(mut header) { 1u32 } else { 0u32 }
+                    }
+                    .Err(why) => { sl[0u64].last_scene_err = why; 0u32 }
+                }
+            }
+            std.hot.box_put<std.Box<WebGameSession>>(gh, move gb)
+            return 0u32
+        }
+    }
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let phys = world.Physics.default()
+        let (res, fh) = {
+            let spl = spb.view_of_mut()
+            run_diag_prepare_on(
+                mut spl[0u64],
+                phys,
+                std.text.from_utf8_lossy(opts_json),
+            )
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return match res {
+            .Ok(meta) => {
+                sl[0u64].last_scene_out = meta
+                if fh.write_words(mut header) { 1u32 } else { 0u32 }
+            }
+            .Err(why) => { sl[0u64].last_scene_err = why; 0u32 }
+        }
+    }
+    0u32
+}
+
+@export("pe_gpu_diag_meta")
+pub fn pe_gpu_diag_meta(gpu_handle: u64, mut out: [u8]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(gpu_handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(gpu_handle, move sb) }
+    if sb.view_of()[0u64].scene_painter is .Some(spb) {
+        return write_str_out(spb.view_of()[0u64].live.last_diag_meta_json, mut out)
+    }
+    0u32
+}
+
+@inline(never)
+priv fn release_diag_on(mut sp: WebScenePainter) -> pe_gpu_abi.FrameHeader {
+    sp.begin_stream()
+    release_web_diagnostic_frame(mut sp.live, mut sp.keeper)
+    let e = pe_gpu_abi.CommandEncoder.new()
+    let _ = try sp.keeper.submit(e)
+    sp.keeper.dev.finish_frame()
+}
+
+@export("pe_gpu_diag_release")
+pub fn pe_gpu_diag_release(gpu_handle: u64, mut header: [u32]) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(gpu_handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(gpu_handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let fh = {
+            let spl = spb.view_of_mut()
+            release_diag_on(mut spl[0u64])
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return if fh.write_words(mut header) { 1u32 } else { 0u32 }
+    }
+    0u32
+}
+
+@export("pe_gpu_replace_scene")
+pub fn pe_gpu_replace_scene(
+    gpu_handle: u64,
+    game_handle: u64,
+    expected_tick: i64,
+    manifest_json: [u8],
+    base_bytes: [u8],
+    coarse_bytes: [u8],
+    sky_bytes: [u8],
+    mut header: [u32],
+) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(gpu_handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(gpu_handle, move sb) }
+    let sl = sb.view_of_mut()
+    let gh = if game_handle != 0u64 { game_handle } else { sl[0u64].attached_game }
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(gh) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(gh, move gb) }
+    sl[0u64].attached_game = gh
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let res = {
+            let spl = spb.view_of_mut()
+            spl[0u64].replace_scene(
+                gb.view_of()[0u64], expected_tick, std.text.from_utf8_lossy(manifest_json), base_bytes, coarse_bytes, sky_bytes,
+            )
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return match res {
+            .Ok((receipt, fh)) => {
+                sl[0u64].last_scene_out = receipt
+                if fh.write_words(mut header) { 1u32 } else { 0u32 }
+            }
+            .Err(why) => { sl[0u64].last_scene_err = why; 0u32 }
+        }
+    }
+    0u32
+}
+
+/// Travel within one streamed world. The retained scene owns the only
+/// resident copy of each asynchronously loaded cell pack.
+@export("pe_gpu_relocate")
+pub fn pe_gpu_relocate(handle: u64, game_handle: u64) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(game_handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(game_handle, move gb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        {
+            let spl = spb.view_of_mut()
+            spl[0u64].relocate(gb.view_of()[0u64])
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        sl[0u64].attached_game = game_handle
+        return 1u32
+    }
+    0u32
+}
+
+@export("pe_gpu_rearrange_scene")
+pub fn pe_gpu_rearrange_scene(
+    gpu_handle: u64,
+    game_handle: u64,
+    expected_tick: i64,
+    mut out: [u8],
+) -> i64 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(gpu_handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(gpu_handle, move sb) }
+    let sl = sb.view_of_mut()
+    let gh = if game_handle != 0u64 { game_handle } else { sl[0u64].attached_game }
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(gh) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(gh, move gb) }
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let res = {
+            let spl = spb.view_of_mut()
+            spl[0u64].rearrange_scene(gb.view_of()[0u64], expected_tick)
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return match res {
+            .Ok(receipt) => {
+                sl[0u64].last_scene_out = receipt.clone()
+                write_str_out(receipt, mut out).to_i64()
+            }
+            .Err(why) => { sl[0u64].last_scene_err = why; -1i64 }
+        }
+    }
+    -1i64
+}
+
+@export("pe_gpu_replace_models")
+pub fn pe_gpu_replace_models(
+    gpu_handle: u64,
+    game_handle: u64,
+    expected_tick: i64,
+    manifest_json: [u8],
+    base_bytes: [u8],
+    coarse_bytes: [u8],
+    mut header: [u32],
+) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(gpu_handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(gpu_handle, move sb) }
+    let sl = sb.view_of_mut()
+    let gh = if game_handle != 0u64 { game_handle } else { sl[0u64].attached_game }
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(gh) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(gh, move gb) }
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let res = {
+            let spl = spb.view_of_mut()
+            spl[0u64].replace_models(
+                gb.view_of()[0u64], expected_tick, std.text.from_utf8_lossy(manifest_json), base_bytes, coarse_bytes,
+            )
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return match res {
+            .Ok((receipt, fh)) => {
+                sl[0u64].last_scene_out = receipt
+                if fh.write_words(mut header) { 1u32 } else { 0u32 }
+            }
+            .Err(why) => { sl[0u64].last_scene_err = why; 0u32 }
+        }
+    }
+    0u32
+}
+
+@export("pe_gpu_replace_materials")
+pub fn pe_gpu_replace_materials(
+    gpu_handle: u64,
+    game_handle: u64,
+    expected_tick: i64,
+    manifest_json: [u8],
+    coarse_bytes: [u8],
+    mut header: [u32],
+) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(gpu_handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(gpu_handle, move sb) }
+    let sl = sb.view_of_mut()
+    let gh = if game_handle != 0u64 { game_handle } else { sl[0u64].attached_game }
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(gh) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(gh, move gb) }
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let res = {
+            let spl = spb.view_of_mut()
+            spl[0u64].replace_materials(
+                gb.view_of()[0u64], expected_tick, std.text.from_utf8_lossy(manifest_json), coarse_bytes,
+            )
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return match res {
+            .Ok((receipt, fh)) => {
+                sl[0u64].last_scene_out = receipt
+                if fh.write_words(mut header) { 1u32 } else { 0u32 }
+            }
+            .Err(why) => { sl[0u64].last_scene_err = why; 0u32 }
+        }
+    }
+    0u32
+}
+
+@export("pe_gpu_replace_plugin_input")
+pub fn pe_gpu_replace_plugin_input(
+    gpu_handle: u64,
+    game_handle: u64,
+    expected_tick: i64,
+    payload_json: [u8],
+    mut out: [u8],
+) -> i64 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(gpu_handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(gpu_handle, move sb) }
+    let sl = sb.view_of_mut()
+    let gh = if game_handle != 0u64 { game_handle } else { sl[0u64].attached_game }
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(gh) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(gh, move gb) }
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let res = {
+            let spl = spb.view_of_mut()
+            spl[0u64].replace_plugin_input(
+                gb.view_of()[0u64], expected_tick, std.text.from_utf8_lossy(payload_json),
+            )
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return match res {
+            .Ok(receipt) => {
+                sl[0u64].last_scene_out = receipt.clone()
+                write_str_out(receipt, mut out).to_i64()
+            }
+            .Err(why) => { sl[0u64].last_scene_err = why; -1i64 }
+        }
+    }
+    -1i64
+}
+
 @export("pe_gpu_read_graph_json")
 pub fn pe_gpu_read_graph_json(handle: u64, mut out: [u8]) -> u32 {
-    let .Some(s) = std.hot.try_box_take<WebPlayerSession>(handle) else { return 0u32 }
-    defer { std.hot.box_put<WebPlayerSession>(handle, move s) }
-    write_str_out(s.graph.describe_json(), mut out)
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sv = sb.view_of()
+    if sv[0u64].scene_painter is .Some(spb) {
+        let spv = spb.view_of()
+        let sp: view WebScenePainter = spv[0u64]
+        let rs = sp.running.view_of()
+        let report = rs[0u64].painter.frame_graph_json(rs[0u64].picture, sp.frames_drawn, sp.last_tick_seen, sp.ocean_active, sp.ui_composited || (sp.ui_apart && sp.ui_layer_drawn), sp.surface_format_pascal)
+        return write_str_out(report, mut out)
+    }
+    write_str_out(sv[0u64].graph.describe_json(), mut out)
 }
 
 @export("pe_input_key")
 pub fn pe_input_key(handle: u64, code: [u8], down: u32, mods: u32) -> u32 {
-    let .Some(s) = std.hot.try_box_take<WebPlayerSession>(handle) else { return 0u32 }
-    defer { std.hot.box_put<WebPlayerSession>(handle, move s) }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
     let key = std.text.from_utf8_lossy(code)
+    let sl = sb.view_of_mut()
     if down != 0u32 {
-        s.input.on_key_down(key, mods)
+        sl[0u64].input.on_key_down(key, mods)
     } else {
-        s.input.on_key_up(key, mods)
+        sl[0u64].input.on_key_up(key, mods)
     }
     1u32
 }
 
 @export("pe_input_pointer")
 pub fn pe_input_pointer(handle: u64, dx: f32, dy: f32) -> u32 {
-    let .Some(s) = std.hot.try_box_take<WebPlayerSession>(handle) else { return 0u32 }
-    defer { std.hot.box_put<WebPlayerSession>(handle, move s) }
-    s.input.on_pointer_delta(dx, dy)
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    sl[0u64].input.on_pointer_delta(dx, dy)
     1u32
+}
+
+// ---------------------------------------------------------------------------
+// Portable UI Exports (`packages/interface` wired into `WebPlayerSession`)
+// ---------------------------------------------------------------------------
+
+@export("pe_gpu_ui_load")
+pub fn pe_gpu_ui_load(handle: u64, packed: [u8]) -> i64 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    let ul = sl[0u64].ui.view_of_mut()
+    match ul[0u64].load_pui(packed) {
+        .Ok(()) => 1i64
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_gpu_ui_finish_mount")
+pub fn pe_gpu_ui_finish_mount(handle: u64, accept: u32) -> i64 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle,move sb) }
+    let sl = sb.view_of_mut()
+    let ul = sl[0u64].ui.view_of_mut()
+    match ul[0u64].finish_ui_mount(accept!=0u32) {
+        .Ok(_) => 0i64
+        .Err(why) => { ul[0u64].last_err = why; -1i64 }
+    }
+}
+
+@export("pe_gpu_ui_rollback")
+pub fn pe_gpu_ui_rollback(handle: u64, reason: [u8], mut out: [u8]) -> i64 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle,move sb) }
+    let sl = sb.view_of_mut()
+    let ul = sl[0u64].ui.view_of_mut()
+    match ul[0u64].rollback_ui(std.text.from_utf8_lossy(reason),false) {
+        .Ok(report) => write_str_out(report,mut out).to_i64()
+        .Err(why) => { ul[0u64].last_err = why; -1i64 }
+    }
+}
+
+@export("pe_gpu_ui_info")
+pub fn pe_gpu_ui_info(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    write_str_out(sb.view_of()[0u64].ui.view_of()[0u64].last_info, mut out)
+}
+
+@export("pe_gpu_ui_route_events")
+pub fn pe_gpu_ui_route_events(handle: u64, data: [u8], mut out: [u8]) -> i64 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    let ul = sl[0u64].ui.view_of_mut()
+    match ul[0u64].route_events(std.text.from_utf8_lossy(data)) {
+        .Ok(res) => write_str_out(res, mut out).to_i64()
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_gpu_ui_frame")
+pub fn pe_gpu_ui_frame(handle: u64, data: [u8], mut out: [u8]) -> i64 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    let ul = sl[0u64].ui.view_of_mut()
+    match ul[0u64].frame(std.text.from_utf8_lossy(data)) {
+        .Ok(fb) => write_str_out(fb, mut out).to_i64()
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_gpu_ui_tick")
+pub fn pe_gpu_ui_tick(handle: u64, time_ms: f32) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    let ul = sl[0u64].ui.view_of_mut()
+    ul[0u64].tick(time_ms)
+    1u32
+}
+
+@export("pe_gpu_ui_feedback")
+pub fn pe_gpu_ui_feedback(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    let ul = sl[0u64].ui.view_of_mut()
+    write_str_out(ul[0u64].take_feedback(), mut out)
+}
+
+@export("pe_gpu_ui_snapshot")
+pub fn pe_gpu_ui_snapshot(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    let ul = sl[0u64].ui.view_of_mut()
+    write_str_out(ul[0u64].snapshot_json(), mut out)
+}
+
+@export("pe_gpu_ui_restore")
+pub fn pe_gpu_ui_restore(handle: u64, data: [u8]) -> i64 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    let ul = sl[0u64].ui.view_of_mut()
+    match ul[0u64].restore_json(std.text.from_utf8_lossy(data)) {
+        .Ok(()) => 1i64
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_gpu_ui_close")
+pub fn pe_gpu_ui_close(handle: u64) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    {
+        let ul = sl[0u64].ui.view_of_mut()
+        ul[0u64].close()
+    }
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        {
+            let spl = spb.view_of_mut()
+            spl[0u64].ui_apart = false
+            spl[0u64].ui_layer_drawn = false
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+    }
+    1u32
+}
+
+@export("pe_gpu_ui_set_apart")
+pub fn pe_gpu_ui_set_apart(handle: u64, apart: u32) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        {
+            let spl = spb.view_of_mut()
+            spl[0u64].ui_apart = apart != 0u32
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+    }
+    1u32
+}
+
+@export("pe_gpu_ui_layer")
+pub fn pe_gpu_ui_layer(handle: u64, show: u32, readback: u32, mut header: [u32]) -> u32 {
+    if header.len() < pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
+        let res = {
+            let spl = spb.view_of_mut()
+            let uil = sl[0u64].ui.view_of_mut()
+            spl[0u64].execute_ui_layer(mut uil[0u64], show != 0u32, readback != 0u32)
+        }
+        sl[0u64].scene_painter = .Some(move spb)
+        return match res {
+            .Ok(fh) => if fh.write_words(mut header) { 1u32 } else { 0u32 }
+            .Err(e) => {
+                let ul = sl[0u64].ui.view_of_mut()
+                ul[0u64].last_err = e
+                0u32
+            }
+        }
+    }
+    let ul = sl[0u64].ui.view_of_mut()
+    ul[0u64].last_err = "no active scene painter"
+    0u32
+}
+
+@export("pe_gpu_ui_layer_tex_id")
+pub fn pe_gpu_ui_layer_tex_id(handle: u64) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    if sb.view_of()[0u64].scene_painter is .Some(spb) {
+        return match spb.view_of()[0u64].ui_layer_tex {
+            .Some(t) => t.id
+            .None => 0u32
+        }
+    }
+    0u32
+}
+
+@export("pe_gpu_ui_layer_info")
+pub fn pe_gpu_ui_layer_info(handle: u64, mut out: [u32]) -> u32 {
+    if out.len() < 4u64 { return 0u32 }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    if sb.view_of()[0u64].scene_painter is .Some(spb) {
+        let spv = spb.view_of()
+        let pitch = match spv[0u64].ui_layer_plan { .Some(p) => p.aligned_bpr, .None => 0u32 }
+        out[0u64] = spv[0u64].ui_layer_w
+        out[1u64] = spv[0u64].ui_layer_h
+        out[2u64] = pitch
+        out[3u64] = if spv[0u64].ui_layer_drawn { 1u32 } else { 0u32 }
+        return 4u32
+    }
+    0u32
+}
+
+@export("pe_gpu_ui_tree")
+pub fn pe_gpu_ui_tree(handle: u64, start: u32, limit: u32, hidden: u32, mut out: [u8]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    let ul = sl[0u64].ui.view_of_mut()
+    write_str_out(ul[0u64].inspect_tree_json(start.to_u64(), limit.to_u64(), hidden != 0u32), mut out)
+}
+
+@export("pe_gpu_ui_item")
+pub fn pe_gpu_ui_item(handle: u64, query: [u8], mut out: [u8]) -> i64 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    let sl = sb.view_of_mut()
+    let ul = sl[0u64].ui.view_of_mut()
+    match ul[0u64].item_json(std.text.from_utf8_lossy(query)) {
+        .Ok(res) => write_str_out(res, mut out).to_i64()
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_gpu_ui_read_out")
+pub fn pe_gpu_ui_read_out(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    write_str_out(sb.view_of()[0u64].ui.view_of()[0u64].last_out, mut out)
+}
+
+@export("pe_gpu_ui_last_error")
+pub fn pe_gpu_ui_last_error(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
+    write_str_out(sb.view_of()[0u64].ui.view_of()[0u64].last_err, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Real Project Simulation Exports (`WebGameSession` -> `web/player.mjs::Game`)
+// ---------------------------------------------------------------------------
+
+@export("pe_game_open")
+pub fn pe_game_open(world_json: [u8], code_bytes: [u8]) -> u64 {
+    let text = std.text.from_utf8_lossy(world_json)
+    match move WebGameSession.open_boxed(text, code_bytes) {
+        .Ok(gb) => std.hot.box_new<std.Box<WebGameSession>>(move gb)
+        .Err(_) => 0u64
+    }
+}
+
+@export("pe_game_close")
+pub fn pe_game_close(handle: u64) -> bool {
+    std.hot.try_box_drop<std.Box<WebGameSession>>(handle)
+}
+
+@export("pe_game_read_out")
+pub fn pe_game_read_out(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    write_str_out(gb.view_of()[0u64].last_out, mut out)
+}
+
+@export("pe_game_last_error")
+pub fn pe_game_last_error(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    write_str_out(gb.view_of()[0u64].last_err, mut out)
+}
+
+@export("pe_game_tick")
+pub fn pe_game_tick(handle: u64) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    gb.view_of()[0u64].run.state.tick
+}
+
+@export("pe_game_ended")
+pub fn pe_game_ended(handle: u64) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    if gb.view_of()[0u64].run.state.result is .None { 0u32 } else { 1u32 }
+}
+
+@export("pe_game_seat")
+pub fn pe_game_seat(handle: u64) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    gb.view_of()[0u64].run.state.player.to_u32()
+}
+
+@export("pe_game_horizon")
+pub fn pe_game_horizon(handle: u64) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    gb.view_of()[0u64].run.horizon
+}
+
+@export("pe_game_nearest")
+pub fn pe_game_nearest(handle: u64, tick: u32) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    gb.view_of()[0u64].nearest(tick)
+}
+
+@export("pe_game_edition")
+pub fn pe_game_edition(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    write_str_out(gb.view_of()[0u64].edition, mut out)
+}
+
+@export("pe_game_advance")
+pub fn pe_game_advance(handle: u64, ticks: u32) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    match gl[0u64].advance(ticks) {
+        .Ok(t) => t.to_i64()
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_game_controls")
+pub fn pe_game_controls(handle: u64, json: [u8]) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    match gl[0u64].controls(std.text.from_utf8_lossy(json)) {
+        .Ok(t) => t.to_i64()
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_game_command")
+pub fn pe_game_command(handle: u64, json: [u8]) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    match gl[0u64].command(std.text.from_utf8_lossy(json)) {
+        .Ok(t) => t.to_i64()
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_game_digest")
+pub fn pe_game_digest(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    write_str_out(gl[0u64].digest(), mut out)
+}
+
+@export("pe_game_status")
+pub fn pe_game_status(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    write_str_out(gl[0u64].status_json(), mut out)
+}
+
+@export("pe_game_hud")
+pub fn pe_game_hud(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    write_str_out(gl[0u64].hud_json(), mut out)
+}
+
+@export("pe_game_events")
+pub fn pe_game_events(handle: u64, from: u32, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    write_str_out(gl[0u64].events_json(from.to_u64()), mut out)
+}
+
+@export("pe_game_receipts")
+pub fn pe_game_receipts(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    write_str_out(gl[0u64].receipts_json(), mut out)
+}
+
+@export("pe_game_ledger")
+pub fn pe_game_ledger(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    write_str_out(gl[0u64].ledger_json(), mut out)
+}
+
+@export("pe_game_play_state")
+pub fn pe_game_play_state(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    write_str_out(gl[0u64].play_state_json(), mut out)
+}
+
+/// Read-only performance data. The clock is enabled only for an observed run.
+/// The native runner and browser use the same committed phase boundaries.
+@export("pe_game_profile")
+pub fn pe_game_profile(handle: u64, flags: u32) -> bool {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return false }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let game = gb.view_of_mut()
+    game[0u64].run.profile.timing = (flags & 2u32) != 0u32
+    game[0u64].run.profile.streaming = true
+    game[0u64].run.instrument((flags & 1u32) != 0u32)
+    true
+}
+
+@export("pe_game_take_tick_spans")
+pub fn pe_game_take_tick_spans(handle: u64, mut out: [f64]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let game = gb.view_of_mut()
+    let rows = game[0u64].run.profile.ticks.view_of()
+    let len = rows.len()*8u64
+    if len > out.len() { return len.to_u32() }
+    for i in 0u64..rows.len() {
+        out[i*8u64] = rows[i].tick.to_f64()
+        let times = rows[i].times()
+        for j in 0u64..7u64 { out[i*8u64+j+1u64] = times[j] }
+    }
+    game[0u64].run.profile.ticks.clear()
+    len.to_u32()
+}
+
+@export("pe_game_metric_samples")
+pub fn pe_game_metric_samples(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let game = gb.view_of_mut()
+    let json = game[0u64].run.profile.drain()
+    let n = write_str_out(json,mut out)
+    if n.to_u64() > out.len() { game[0u64].last_out = move json }
+    n
+}
+
+@export("pe_game_budget_telemetry")
+pub fn pe_game_budget_telemetry(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    write_str_out(gl[0u64].budget_telemetry_json(), mut out)
+}
+
+priv fn web_mix_f32(a: f32, b: f32, t: f32) -> f32 {
+    a * (1.0f32 - t) + b * t
+}
+
+priv fn web_blend_grade(a: world.Grade, b: world.Grade, t: f32) -> world.Grade {
+    if a == b || t <= 0.0f32 { return a }
+    if a.curve != b.curve || t >= 1.0f32 { return b }
+    let ae: Option<world.AutoExposure> = match (a.auto_exposure, b.auto_exposure) {
+        (.Some(x), .Some(y)) => .Some(world.AutoExposure {
+            key: web_mix_f32(x.key, y.key, t)
+            min_exposure: web_mix_f32(x.min_exposure, y.min_exposure, t)
+            max_exposure: web_mix_f32(x.max_exposure, y.max_exposure, t)
+            speed: web_mix_f32(x.speed, y.speed, t)
+        })
+        (x, y) => if t < 0.5f32 { x } else { y }
+    }
+    let mb: Option<world.MotionBlurConfig> = match (a.motion_blur, b.motion_blur) {
+        (.Some(x), .Some(y)) => .Some(world.MotionBlurConfig {
+            shutter_angle: web_mix_f32(x.shutter_angle, y.shutter_angle, t)
+            max_radius_px: web_mix_f32(x.max_radius_px, y.max_radius_px, t)
+        })
+        (x, y) => if t < 0.5f32 { x } else { y }
+    }
+    world.Grade {
+        curve: a.curve
+        stops: web_mix_f32(a.stops, b.stops, t)
+        white_balance: [
+            web_mix_f32(a.white_balance[0u64], b.white_balance[0u64], t),
+            web_mix_f32(a.white_balance[1u64], b.white_balance[1u64], t),
+            web_mix_f32(a.white_balance[2u64], b.white_balance[2u64], t),
+        ]
+        contrast: web_mix_f32(a.contrast, b.contrast, t)
+        saturation: web_mix_f32(a.saturation, b.saturation, t)
+        lift: [
+            web_mix_f32(a.lift[0u64], b.lift[0u64], t),
+            web_mix_f32(a.lift[1u64], b.lift[1u64], t),
+            web_mix_f32(a.lift[2u64], b.lift[2u64], t),
+        ]
+        gain: [
+            web_mix_f32(a.gain[0u64], b.gain[0u64], t),
+            web_mix_f32(a.gain[1u64], b.gain[1u64], t),
+            web_mix_f32(a.gain[2u64], b.gain[2u64], t),
+        ]
+        gamma: web_mix_f32(a.gamma, b.gamma, t)
+        vignette: web_mix_f32(a.vignette, b.vignette, t)
+        bloom: web_mix_f32(a.bloom, b.bloom, t)
+        bloom_threshold: web_mix_f32(a.bloom_threshold, b.bloom_threshold, t)
+        sharpen: web_mix_f32(a.sharpen, b.sharpen, t)
+        grain: web_mix_f32(a.grain, b.grain, t)
+        auto_exposure: ae
+        motion_blur: mb
+    }
+}
+
+priv fn web_blend_optics(a: world.CameraOptics, b: world.CameraOptics, t: f32) -> world.CameraOptics {
+    world.CameraOptics {
+        focus_meters: a.focus_meters + (b.focus_meters - a.focus_meters) * t
+        aperture: a.aperture + (b.aperture - a.aperture) * t
+        sensor_height_mm: a.sensor_height_mm + (b.sensor_height_mm - a.sensor_height_mm) * t
+        max_radius_px: a.max_radius_px + (b.max_radius_px - a.max_radius_px) * t
+        blades: if t < 0.5f32 { a.blades } else { b.blades }
+        shutter_angle: a.shutter_angle + (b.shutter_angle - a.shutter_angle) * t
+    }
+}
+
+priv fn web_find_bytes(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
+    if needle.is_empty() || start + needle.len() > hay.len() { return .None }
+    let limit = hay.len() - needle.len() + 1u64
+    let i = start
+    while i < limit {
+        let ok = true
+        for j in 0u64..needle.len() {
+            if hay[i + j] != needle[j] { ok = false; break }
+        }
+        if ok { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn web_replace_all(src: str, needle: str, repl: str) -> (str, bool) {
+    let hb: [u8] = src
+    let nb: [u8] = needle
+    let rb: [u8] = repl
+    if nb.is_empty() || hb.len() < nb.len() { return (src.clone(), false) }
+    let out = std.bytes.Bytes.with_capacity(hb.len() + 32u64)
+    let pos: u64 = 0u64
+    let changed = false
+    while pos < hb.len() {
+        match web_find_bytes(hb, nb, pos) {
+            .Some(at) => {
+                if at > pos { out.push_bytes(hb[pos..at]) }
+                out.push_bytes(rb)
+                pos = at + nb.len()
+                changed = true
+            }
+            .None => {
+                out.push_bytes(hb[pos..hb.len()])
+                break
+            }
+        }
+    }
+    if !changed { return (src.clone(), false) }
+    (out.into_str_lossy(), true)
+}
+
+priv fn web_step_input_param_name(script: str) -> str {
+    let hb: [u8] = script
+    let sig: [u8] = "pub fn step("
+    let .Some(at) = web_find_bytes(hb, sig, 0u64) else { return "input" }
+    let i = at + sig.len()
+    let comma: Option<u64> = .None
+    let close: Option<u64> = .None
+    while i < hb.len() {
+        if hb[i] == 44u8 && comma is .None { comma = .Some(i) }
+        if hb[i] == 41u8 { close = .Some(i); break }
+        i += 1u64
+    }
+    let (.Some(c), .Some(end)) = (comma, close) else { return "input" }
+    let p_start = c + 1u64
+    while p_start < end && (hb[p_start] == 32u8 || hb[p_start] == 9u8 || hb[p_start] == 10u8 || hb[p_start] == 13u8) {
+        p_start += 1u64
+    }
+    let p_end = p_start
+    while p_end < end && hb[p_end] != 58u8 && hb[p_end] != 32u8 && hb[p_end] != 9u8 {
+        p_end += 1u64
+    }
+    if p_end <= p_start { return "input" }
+    let out = std.bytes.Bytes.with_capacity(p_end - p_start)
+    out.push_bytes(hb[p_start..p_end])
+    out.into_str_lossy()
+}
+
+priv fn web_rewrite_step_as_migrate(script: str) -> Option<str> {
+    let (s1, found) = web_replace_all(script, "pub fn step(", "pub fn migrate(")
+    if !found { return .None }
+    let pname = web_step_input_param_name(script)
+    let needle = "std.json.Cursor.new(${pname})"
+    let repl_b = std.bytes.Bytes.with_capacity(64u64)
+    repl_b.push_str("std.json.Cursor.new(\"{\\\"tick\\\":")
+    repl_b.push_byte(36u8) // '$' for runtime interpolation inside venom_script_module
+    repl_b.push_byte(123u8) // '{'
+    repl_b.push_str(pname)
+    repl_b.push_str("}}\")")
+    let (s2, _) = web_replace_all(s1, needle, repl_b.into_str_lossy())
+    .Some(s2)
+}
+
+priv fn web_eval_script_camera_at(
+    migrated_src: str,
+    state_json: str,
+    tick: u32,
+) -> (Option<world.Grade>, Option<world.CameraOptics>) {
+    let .Some(.Ok(res_json)) = world.eval_migrate_fn(migrated_src, state_json, tick) else { return (.None, .None) }
+    let root = std.json.Value.parse(res_json) catch { _ => return (.None, .None) }
+    let .Some(cam) = root.get_view("camera") else { return (.None, .None) }
+    let g_opt: Option<world.Grade> = match cam.get_view("grade") {
+        .Some(gv) if !gv.is_null() => match parse_web_grade_value(gv.to_owned()) { .Ok(g) => .Some(g), .Err(_) => .None }
+        _ => .None
+    }
+    let o_opt: Option<world.CameraOptics> = match cam.get_view("optics") {
+        .Some(ov) if !ov.is_null() => match parse_web_optics_value(ov.to_owned()) { .Ok(o) => .Some(o), .Err(_) => .None }
+        _ => .None
+    }
+    (g_opt, o_opt)
+}
+
+priv fn web_opening_camera_look(project: world.Project) -> (Option<world.Grade>, Option<world.CameraOptics>) {
+    for i in 0u64..project.scene.entities.len() {
+        if project.scene.entities[i].camera is .Some(c) {
+            return (c.grade, c.optics)
+        }
+    }
+    (.None, .None)
+}
+
+priv fn web_merge_camera_look(
+    base_json: str,
+    grade_opt: Option<world.Grade>,
+    optics_opt: Option<world.CameraOptics>,
+) -> str {
+    if grade_opt is .None && optics_opt is .None { return base_json.clone() }
+    let trimmed = base_json.trim()
+    let tb: [u8] = trimmed
+    if tb.is_empty() || tb[tb.len() - 1u64] != 125u8 { return base_json.clone() }
+    let out = std.bytes.Bytes.with_capacity(tb.len() + 256u64)
+    out.push_bytes(tb[0u64..(tb.len() - 1u64)])
+    if grade_opt is .Some(g) {
+        let jw = std.json.Writer.new()
+        write_web_grade_json(mut jw, g)
+        out.push_str(",\"grade\":")
+        out.push_str(jw.finish())
+    }
+    if optics_opt is .Some(o) {
+        let jw = std.json.Writer.new()
+        write_web_optics_json(mut jw, .Some(o))
+        out.push_str(",\"optics\":")
+        out.push_str(jw.finish())
+    }
+    out.push_byte(125u8)
+    out.into_str_lossy()
+}
+
+@export("pe_game_camera")
+pub fn pe_game_camera(handle: u64, alpha: f32, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    let base_json = gl[0u64].camera_json(alpha)
+    let script = gl[0u64].run.module.inner.script_source
+    let tick = gl[0u64].run.state.tick
+    let is_cut = gl[0u64].run.state.play.camera.cut
+    let t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+    let (grade_opt, optics_opt): (Option<world.Grade>, Option<world.CameraOptics>) = if tick > 0u32 && (script.contains("grade") || script.contains("optics")) {
+        match web_rewrite_step_as_migrate(script) {
+            .Some(msrc) => {
+                let (cur_g, cur_o) = web_eval_script_camera_at(msrc, gl[0u64].run.module.inner.state_json, tick)
+                if is_cut || t >= 1.0f32 {
+                    (cur_g, cur_o)
+                } else {
+                    let (prev_g, prev_o) = if tick > 1u32 {
+                        web_eval_script_camera_at(msrc, gl[0u64].run.module.prev_state_json, tick - 1u32)
+                    } else {
+                        web_opening_camera_look(gl[0u64].project)
+                    }
+                    let bg: Option<world.Grade> = match (prev_g, cur_g) {
+                        (.Some(a), .Some(b)) => .Some(web_blend_grade(a, b, t))
+                        (a, b) => if t < 0.5f32 { a } else { b }
+                    }
+                    let bo: Option<world.CameraOptics> = match (prev_o, cur_o) {
+                        (.Some(a), .Some(b)) => .Some(web_blend_optics(a, b, t))
+                        (a, b) => if t < 0.5f32 { a } else { b }
+                    }
+                    (bg, bo)
+                }
+            }
+            .None => web_opening_camera_look(gl[0u64].project)
+        }
+    } else {
+        web_opening_camera_look(gl[0u64].project)
+    }
+    let merged = web_merge_camera_look(base_json, grade_opt, optics_opt)
+    gl[0u64].last_out = merged.clone()
+    write_str_out(merged, mut out)
+}
+
+@export("pe_game_views")
+pub fn pe_game_views(handle: u64, alpha: f32, width: u32, height: u32, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    gl[0u64].last_out = gl[0u64].run.state.play.runtime.game_views(alpha, width, height)
+    write_str_out(gl[0u64].last_out, mut out)
+}
+
+@export("pe_game_render_targets")
+pub fn pe_game_render_targets(handle: u64, alpha: f32, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    gl[0u64].last_out = gl[0u64].run.state.play.runtime.game_render_targets(alpha)
+    write_str_out(gl[0u64].last_out, mut out)
+}
+
+@export("pe_game_missed_cuts")
+pub fn pe_game_missed_cuts(handle: u64, shown: u32, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    let tick = gl[0u64].run.state.tick
+    gl[0u64].last_out = gl[0u64].run.state.play.runtime.missed_cuts(shown, tick)
+    write_str_out(gl[0u64].last_out, mut out)
+}
+
+@export("pe_game_terrain")
+pub fn pe_game_terrain(handle: u64, mut out: [f32]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    let _ = gl[0u64].build_terrain_grid()
+    write_f32_out(gl[0u64].last_terrain.view_of(), mut out)
+}
+
+@export("pe_game_terrain_read")
+pub fn pe_game_terrain_read(handle: u64, mut out: [f32]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    write_f32_out(gb.view_of()[0u64].last_terrain.view_of(), mut out)
+}
+
+@export("pe_game_motion_sample")
+pub fn pe_game_motion_sample(handle: u64, ids_json: [u8], alpha: f32, mut out: [u8]) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    match gl[0u64].motion_sample_json(std.text.from_utf8_lossy(ids_json), alpha) {
+        .Ok(s) => write_str_out(s, mut out).to_i64()
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_game_bindings")
+pub fn pe_game_bindings(handle: u64, layout_json: [u8], remap_json: [u8], mut out: [u8]) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    match gl[0u64].bindings_json(std.text.from_utf8_lossy(layout_json), std.text.from_utf8_lossy(remap_json)) {
+        .Ok(s) => write_str_out(s, mut out).to_i64()
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_game_reset")
+pub fn pe_game_reset(handle: u64, has_seed: u32, seed: u32, has_seat: u32, seat: u32) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let s_opt: Option<u32> = if has_seed != 0u32 { .Some(seed) } else { .None }
+    let p_opt: Option<u8> = if has_seat != 0u32 { .Some((seat & 255u32).to_u8()) } else { .None }
+    let gl = gb.view_of_mut()
+    match gl[0u64].reset(s_opt, p_opt) {
+        .Ok(()) => 1i64
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_game_seek")
+pub fn pe_game_seek(handle: u64, tick: u32) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    match gl[0u64].seek(tick) {
+        .Ok(t) => t.to_i64()
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_game_save")
+pub fn pe_game_save(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    write_str_out(gl[0u64].save_json(), mut out)
+}
+
+@export("pe_game_restore")
+pub fn pe_game_restore(handle: u64, text: [u8]) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    match gl[0u64].restore_json(std.text.from_utf8_lossy(text)) {
+        .Ok(()) => 1i64
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_game_restore_parts")
+pub fn pe_game_restore_parts(handle: u64, parts_json: [u8]) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    match gl[0u64].restore_parts_json(std.text.from_utf8_lossy(parts_json)) {
+        .Ok(()) => 1i64
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_game_replay_open")
+pub fn pe_game_replay_open(handle: u64, rec_text: [u8]) -> u64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u64 }
+    let res = {
+        let gl = gb.view_of_mut()
+        gl[0u64].replay_text_boxed(std.text.from_utf8_lossy(rec_text))
+    }
+    std.hot.box_put<std.Box<WebGameSession>>(handle, move gb)
+    match move res {
+        .Ok(rsb) => std.hot.box_new<std.Box<WebReplaySession>>(move rsb)
+        .Err(_) => 0u64
+    }
+}
+
+@export("pe_game_replay_open_parts")
+pub fn pe_game_replay_open_parts(handle: u64, parts_json: [u8]) -> u64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u64 }
+    let res = {
+        let gl = gb.view_of_mut()
+        gl[0u64].replay_parts_boxed(std.text.from_utf8_lossy(parts_json))
+    }
+    std.hot.box_put<std.Box<WebGameSession>>(handle, move gb)
+    match move res {
+        .Ok(rsb) => std.hot.box_new<std.Box<WebReplaySession>>(move rsb)
+        .Err(_) => 0u64
+    }
+}
+
+@export("pe_game_replay_advance")
+pub fn pe_game_replay_advance(replay_handle: u64, max_ticks: u32) -> i64 {
+    let .Some(rsb) = std.hot.try_box_take<std.Box<WebReplaySession>>(replay_handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebReplaySession>>(replay_handle, move rsb) }
+    let rl = rsb.view_of_mut()
+    match rl[0u64].replay.advance_n(max_ticks) {
+        .Ok(done) => if done { 1i64 } else { 0i64 }
+        .Err(why) => { rl[0u64].last_err = why; -1i64 }
+    }
+}
+
+@export("pe_game_replay_progress")
+pub fn pe_game_replay_progress(replay_handle: u64, mut out: [u32]) -> u32 {
+    if out.len() < 2u64 { return 2u32 }
+    let .Some(rsb) = std.hot.try_box_take<std.Box<WebReplaySession>>(replay_handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebReplaySession>>(replay_handle, move rsb) }
+    let prog = rsb.view_of()[0u64].replay.progress()
+    out[0u64] = prog[0u64]
+    out[1u64] = prog[1u64]
+    2u32
+}
+
+@export("pe_game_replay_finish")
+pub fn pe_game_replay_finish(game_handle: u64, replay_handle: u64) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(game_handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(game_handle, move gb) }
+    let gl = gb.view_of_mut()
+    let .Some(rsb) = std.hot.try_box_into_inner<std.Box<WebReplaySession>>(replay_handle) else {
+        gl[0u64].last_err = "invalid replay handle"
+        return -1i64
+    }
+    match gl[0u64].finish_replay_boxed(move rsb) {
+        .Ok(()) => 1i64
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_game_replay_close")
+pub fn pe_game_replay_close(replay_handle: u64) -> bool {
+    std.hot.try_box_drop<std.Box<WebReplaySession>>(replay_handle)
+}
+
+@export("pe_game_clone")
+pub fn pe_game_clone(handle: u64) -> u64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u64 }
+    let res = gb.view_of()[0u64].clone_boxed()
+    std.hot.box_put<std.Box<WebGameSession>>(handle, move gb)
+    match move res {
+        .Ok(cb) => std.hot.box_new<std.Box<WebGameSession>>(move cb)
+        .Err(_) => 0u64
+    }
+}
+
+@export("pe_game_offer_progress")
+pub fn pe_game_offer_progress(handle: u64, doc: [u8]) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    match gl[0u64].offer_progress(std.text.from_utf8_lossy(doc)) {
+        .Ok(()) => 1i64
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_game_take_progress")
+pub fn pe_game_take_progress(handle: u64, mut out: [u8]) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    match gl[0u64].take_progress_json() {
+        .Some(txt) => write_str_out(txt, mut out).to_i64()
+        .None => -1i64
+    }
+}
+
+@export("pe_game_level_header")
+pub fn pe_game_level_header(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    write_str_out(gl[0u64].level_header_json(), mut out)
+}
+
+@export("pe_game_level_status")
+pub fn pe_game_level_status(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    write_str_out(gl[0u64].level_status_json(), mut out)
+}
+
+@export("pe_game_level_flags")
+pub fn pe_game_level_flags(handle: u64) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    gb.view_of()[0u64].level_flags()
+}
+
+@export("pe_game_advance_levels_profiled")
+pub fn pe_game_advance_levels_profiled(handle: u64, n: u32) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    match gl[0u64].advance_levels_profiled(n) {
+        .Ok(advanced) => advanced.to_i64()
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_game_prepare_level")
+pub fn pe_game_prepare_level(handle: u64) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    gl[0u64].prepare_level()
+    1u32
+}
+
+@export("pe_game_settled_pose_ops")
+pub fn pe_game_settled_pose_ops(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    write_str_out(gl[0u64].settled_pose_ops_json(), mut out)
+}
+
+@export("pe_game_swap_scene")
+pub fn pe_game_swap_scene(
+    handle: u64,
+    project_json: [u8],
+    to_rev: [u8],
+    pose_mode: [u8],
+    mut out: [u8],
+) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    match gl[0u64].swap_scene_json(
+        std.text.from_utf8_lossy(project_json),
+        std.text.from_utf8_lossy(to_rev),
+        std.text.from_utf8_lossy(pose_mode),
+    ) {
+        .Ok(res) => write_str_out(res, mut out).to_i64()
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_game_reload_program")
+pub fn pe_game_reload_program(
+    handle: u64,
+    project_json: [u8],
+    code_bytes: [u8],
+    to_rev: [u8],
+    mut out: [u8],
+) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    match gl[0u64].reload_program_json(
+        std.text.from_utf8_lossy(project_json),
+        code_bytes,
+        std.text.from_utf8_lossy(to_rev),
+    ) {
+        .Ok(res) => write_str_out(res, mut out).to_i64()
+        .Err(why) => { gl[0u64].last_err = why; -1i64 }
+    }
+}
+
+@export("pe_game_reload_program_from")
+pub fn pe_game_reload_program_from(
+    handle: u64, project: [u8], code: [u8], to: [u8], from: [u8], mut out: [u8],
+) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let g = gb.view_of_mut()
+    let result = g[0u64].reload_program_from(
+        std.text.from_utf8_lossy(project), code, std.text.from_utf8_lossy(to), std.text.from_utf8_lossy(from),
+    )
+    reload_answer(mut g[0u64], move result, mut out)
+}
+
+@export("pe_game_params")
+pub fn pe_game_params(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    write_str_out(gl[0u64].params_json_str(), mut out)
+}
+
+@export("pe_game_describe_params")
+pub fn pe_game_describe_params(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    write_str_out(gl[0u64].describe_params_json(), mut out)
+}
+
+@export("pe_game_set_param")
+pub fn pe_game_set_param(handle: u64, name: [u8], val: [u8]) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    match gl[0u64].set_param(std.text.from_utf8_lossy(name), std.text.from_utf8_lossy(val)) {
+        .Ok(t) => t.to_i64()
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_game_set_param_preview")
+pub fn pe_game_set_param_preview(handle: u64, name: [u8], val: [u8]) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    match gl[0u64].set_param_preview(std.text.from_utf8_lossy(name), std.text.from_utf8_lossy(val)) {
+        .Ok(()) => 1i64
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_game_clear_param_preview")
+pub fn pe_game_clear_param_preview(handle: u64, name: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    gl[0u64].clear_param_preview(std.text.from_utf8_lossy(name))
+    1u32
+}
+
+@export("pe_game_trigger")
+pub fn pe_game_trigger(handle: u64, name: [u8], detail: [u8]) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    gl[0u64].trigger(std.text.from_utf8_lossy(name), std.text.from_utf8_lossy(detail)).to_i64()
+}
+
+@export("pe_game_audio_render")
+pub fn pe_game_audio_render(handle: u64, frames: u32, mut out: [f32]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    let _ = gl[0u64].render_audio(frames.to_u64())
+    write_f32_out(gl[0u64].last_pcm.view_of(), mut out)
+}
+
+@export("pe_game_audio_read")
+pub fn pe_game_audio_read(handle: u64, mut out: [f32]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    write_f32_out(gb.view_of()[0u64].last_pcm.view_of(), mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Compiled `scripts/game.wasm` (`pe.Frame`) Bridge Exports (Zero Host Imports!)
+// ---------------------------------------------------------------------------
+
+@export("pe_game_expected_shape")
+pub fn pe_game_expected_shape() -> u64 {
+    pe.shape()
+}
+
+@export("pe_game_attach_wasm")
+pub fn pe_game_attach_wasm(
+    handle: u64,
+    shape: u64,
+    abi_version: u32,
+    behavior_count: u32,
+    about_json: [u8],
+    initial_state_json: [u8],
+    mut out: [u8],
+) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    match gl[0u64].attach_game_wasm(
+        shape,
+        abi_version,
+        behavior_count,
+        std.text.from_utf8_lossy(about_json),
+        std.text.from_utf8_lossy(initial_state_json),
+    ) {
+        .Ok(res) => write_str_out(res, mut out).to_i64()
+        .Err(_) => -1i64
+    }
+}
+
+priv fn reload_answer(mut g: WebGameSession, move result: Result<str, str>, mut out: [u8]) -> i64 {
+    match move result {
+        .Ok(packet) => {
+            g.last_err = ""
+            g.last_out = packet.clone()
+            write_str_out(packet, mut out).to_i64()
+        }
+        .Err(why) => { g.last_err = why; -1i64 }
+    }
+}
+
+@export("pe_game_wasm_reload")
+pub fn pe_game_wasm_reload(
+    handle: u64, project: [u8], code: [u8], shape: u64, behavior_count: u32, about: [u8], initial: [u8],
+    from: [u8], to: [u8], mut out: [u8],
+) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let g = gb.view_of_mut()
+    let result = g[0u64].begin_typed_reload(
+        std.text.from_utf8_lossy(project), code, shape, behavior_count,
+        std.text.from_utf8_lossy(about), std.text.from_utf8_lossy(initial),
+        std.text.from_utf8_lossy(from), std.text.from_utf8_lossy(to),
+    )
+    reload_answer(mut g[0u64], move result, mut out)
+}
+
+@export("pe_game_wasm_reload_continue")
+pub fn pe_game_wasm_reload_continue(handle: u64, reply: [u8], mut out: [u8]) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let g = gb.view_of_mut()
+    let result = g[0u64].resume_typed_reload(std.text.from_utf8_lossy(reply))
+    reload_answer(mut g[0u64], move result, mut out)
+}
+
+@export("pe_game_wasm_reload_abort")
+pub fn pe_game_wasm_reload_abort(handle: u64) {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let g = gb.view_of_mut()
+    g[0u64].pending_reload.clear()
+}
+
+
+@export("pe_game_wasm_replay")
+pub fn pe_game_wasm_replay(handle: u64, replay_handle: u64, reply: [u8], mut out: [u8]) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let .Some(rb) = std.hot.try_box_take<std.Box<WebReplaySession>>(replay_handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebReplaySession>>(replay_handle, move rb) }
+    let g = gb.view_of_mut()
+    let r = rb.view_of_mut()
+    match g[0u64].replay_typed_step(mut r[0u64], std.text.from_utf8_lossy(reply)) {
+        .Ok(packet) => {
+            g[0u64].last_out = packet.clone()
+            write_str_out(packet, mut out).to_i64()
+        }
+        .Err(why) => { g[0u64].last_err = why; -1i64 }
+    }
+}
+
+@export("pe_game_wasm_prepare_step")
+pub fn pe_game_wasm_prepare_step(handle: u64, ticks: u32, mut out: [u8]) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    match gl[0u64].wasm_prepare_step_json(ticks) {
+        .Ok(res) => write_str_out(res, mut out).to_i64()
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_game_wasm_commit_step")
+pub fn pe_game_wasm_commit_step(handle: u64, reply_json: [u8]) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    match gl[0u64].wasm_commit_step_json(std.text.from_utf8_lossy(reply_json)) {
+        .Ok(t) => t.to_i64()
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_game_wasm_sync_state")
+pub fn pe_game_wasm_sync_state(handle: u64, state_json: [u8]) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    match gl[0u64].wasm_sync_state(std.text.from_utf8_lossy(state_json)) {
+        .Ok(()) => 1i64
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_game_wasm_info")
+pub fn pe_game_wasm_info(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    write_str_out(gl[0u64].wasm_info_json(), mut out)
+}
+
+// ---------------------------------------------------------------------------
+// SoundBank & SoundProbe Exports (`packages/sound` -> `web/player.mjs`)
+// ---------------------------------------------------------------------------
+
+@export("pe_sound_open")
+pub fn pe_sound_open(config_json: [u8]) -> u64 {
+    match move WebSoundBank.open_boxed(std.text.from_utf8_lossy(config_json)) {
+        .Ok(bb) => std.hot.box_new<std.Box<WebSoundBank>>(move bb)
+        .Err(_) => 0u64
+    }
+}
+
+@export("pe_sound_open_checked")
+pub fn pe_sound_open_checked(config_json: [u8], mut err_out: [u8]) -> u64 {
+    match move WebSoundBank.open_boxed(std.text.from_utf8_lossy(config_json)) {
+        .Ok(bb) => std.hot.box_new<std.Box<WebSoundBank>>(move bb)
+        .Err(e) => {
+            let _ = write_str_out(e, mut err_out)
+            0u64
+        }
+    }
+}
+
+@export("pe_sound_close")
+pub fn pe_sound_close(handle: u64) -> bool {
+    std.hot.try_box_drop<std.Box<WebSoundBank>>(handle)
+}
+
+@export("pe_sound_limit_samples")
+pub fn pe_sound_limit_samples(handle: u64, budgets_json: [u8]) -> i64 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    let bl = bb.view_of_mut()
+    match bl[0u64].limit_samples(std.text.from_utf8_lossy(budgets_json)) {
+        .Ok(()) => 1i64
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_sound_bind_sample")
+pub fn pe_sound_bind_sample(handle: u64, id: [u8], wav: [u8]) -> i64 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    let bl = bb.view_of_mut()
+    match bl[0u64].bind_sample(std.text.from_utf8_lossy(id), wav) {
+        .Ok(()) => 1i64
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_sound_bind_clip")
+pub fn pe_sound_bind_clip(handle: u64, id: [u8], pcm: [f32]) -> i64 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    let bl = bb.view_of_mut()
+    match bl[0u64].bind_clip(std.text.from_utf8_lossy(id), pcm) {
+        .Ok(()) => 1i64
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_sound_inspect")
+pub fn pe_sound_inspect(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    let bl = bb.view_of_mut()
+    let s = bl[0u64].inspect_json()
+    bl[0u64].last_out = s.clone()
+    write_str_out(s, mut out)
+}
+
+@export("pe_sound_clip")
+pub fn pe_sound_clip(handle: u64, id: [u8], mut out: [f32]) -> i64 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    let bl = bb.view_of_mut()
+    match move bl[0u64].clip_pcm(std.text.from_utf8_lossy(id)) {
+        .Ok(pcm) => {
+            let n = write_f32_out(pcm.view_of(), mut out)
+            bl[0u64].last_pcm = move pcm
+            n.to_i64()
+        }
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_sound_clip_info")
+pub fn pe_sound_clip_info(handle: u64, id: [u8], mut out: [u8]) -> i64 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    let bl = bb.view_of_mut()
+    match move bl[0u64].clip_info_json(std.text.from_utf8_lossy(id)) {
+        .Ok(s) => write_str_out(s, mut out).to_i64()
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_sound_reset_stream")
+pub fn pe_sound_reset_stream(handle: u64) -> u32 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    let bl = bb.view_of_mut()
+    bl[0u64].reset_stream()
+    1u32
+}
+
+@export("pe_sound_stream_buses")
+pub fn pe_sound_stream_buses(handle: u64, events_json: [u8], frames: u32, mut out: [f32]) -> i64 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    let bl = bb.view_of_mut()
+    match move bl[0u64].stream_buses(std.text.from_utf8_lossy(events_json), frames.to_u64()) {
+        .Ok(pcm) => {
+            let n = write_f32_out(pcm.view_of(), mut out)
+            bl[0u64].last_pcm = move pcm
+            n.to_i64()
+        }
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_sound_stream")
+pub fn pe_sound_stream(handle: u64, events_json: [u8], frames: u32, mut out: [f32]) -> i64 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    let bl = bb.view_of_mut()
+    match move bl[0u64].stream_stereo(std.text.from_utf8_lossy(events_json), frames.to_u64()) {
+        .Ok(pcm) => {
+            let n = write_f32_out(pcm.view_of(), mut out)
+            bl[0u64].last_pcm = move pcm
+            n.to_i64()
+        }
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_sound_read_pcm")
+pub fn pe_sound_read_pcm(handle: u64, mut out: [f32]) -> u32 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    write_f32_out(bb.view_of()[0u64].last_pcm.view_of(), mut out)
+}
+
+@export("pe_sound_stream_inspect")
+pub fn pe_sound_stream_inspect(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    let bl = bb.view_of_mut()
+    let s = bl[0u64].stream_inspect_json()
+    bl[0u64].last_out = s.clone()
+    write_str_out(s, mut out)
+}
+
+@export("pe_sound_mix")
+pub fn pe_sound_mix(handle: u64, request_json: [u8], mut out: [f32]) -> i64 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    let bl = bb.view_of_mut()
+    match move bl[0u64].mix(std.text.from_utf8_lossy(request_json)) {
+        .Ok(res) => {
+            let n = write_f32_out(res.pcm.view_of(), mut out)
+            bl[0u64].last_pcm = move res.pcm
+            n.to_i64()
+        }
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_sound_report")
+pub fn pe_sound_report(handle: u64, mut out: [u8]) -> i64 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    let bl = bb.view_of_mut()
+    match move bl[0u64].report_json() {
+        .Ok(s) => write_str_out(s, mut out).to_i64()
+        .Err(_) => -1i64
+    }
+}
+
+@export("pe_sound_impulse")
+pub fn pe_sound_impulse(handle: u64, mut out: [f32]) -> u32 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    let bl = bb.view_of_mut()
+    let pcm = bl[0u64].impulse_pcm()
+    let n = write_f32_out(pcm.view_of(), mut out)
+    bl[0u64].last_pcm = move pcm
+    n
+}
+
+@export("pe_sound_read_out")
+pub fn pe_sound_read_out(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    write_str_out(bb.view_of()[0u64].last_out, mut out)
+}
+
+@export("pe_sound_last_error")
+pub fn pe_sound_last_error(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(bb) = std.hot.try_box_take<std.Box<WebSoundBank>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebSoundBank>>(handle, move bb) }
+    write_str_out(bb.view_of()[0u64].last_err, mut out)
+}
+
+@export("pe_sound_probe_open")
+pub fn pe_sound_probe_open(config_json: [u8]) -> u64 {
+    let empty = Vec.new<u8>()
+    pe_sound_probe_open_checked(config_json, mut empty.view_of_mut())
+}
+
+@export("pe_sound_probe_open_checked")
+pub fn pe_sound_probe_open_checked(config_json: [u8], mut err: [u8]) -> u64 {
+    match move WebSoundProbe.open(std.text.from_utf8_lossy(config_json)) {
+        .Ok(.Some(p)) => std.hot.box_new<std.Box<WebSoundProbe>>(move p)
+        .Ok(.None) => 0u64
+        .Err(e) => {
+            let _ = write_str_out(e, mut err)
+            0u64
+        }
+    }
+}
+
+@export("pe_sound_probe_close")
+pub fn pe_sound_probe_close(handle: u64) -> bool {
+    std.hot.try_box_drop<std.Box<WebSoundProbe>>(handle)
+}
+
+@export("pe_sound_probe_jump")
+pub fn pe_sound_probe_jump(handle: u64) -> bool {
+    let .Some(pb) = std.hot.try_box_take<std.Box<WebSoundProbe>>(handle) else { return false }
+    defer { std.hot.box_put<std.Box<WebSoundProbe>>(handle, move pb) }
+    let ps = pb.view_of_mut()
+    ps[0u64].jump()
+    true
+}
+
+@export("pe_sound_probe_measure")
+pub fn pe_sound_probe_measure(probe_handle: u64, game_handle: u64, lx: f32, ly: f32, lz: f32,
+    sounds_json: [u8], mut out: [u8]) -> u32 {
+    let n = pe_sound_probe_clocked(probe_handle, game_handle, lx, ly, lz, sounds_json, 0x100000000u64, mut out)
+    if n < 0i64 { 0u32 } else { n.to_u32() }
+}
+
+@export("pe_sound_probe_clocked")
+pub fn pe_sound_probe_clocked(probe_handle: u64, game_handle: u64, lx: f32, ly: f32, lz: f32,
+    sounds_json: [u8], clock: u64, mut out: [u8]) -> i64 {
+    let .Some(pb) = std.hot.try_box_take<std.Box<WebSoundProbe>>(probe_handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebSoundProbe>>(probe_handle, move pb) }
+    let ps = pb.view_of_mut()
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(game_handle) else {
+        ps[0u64].last_err = "SoundProbe requires a live game"
+        return -1i64
+    }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(game_handle, move gb) }
+    let games = gb.view_of()
+    let tick = if clock > 0xffffffffu64 { games[0u64].run.state.tick } else { clock.to_u32() }
+    match move ps[0u64].measure(games[0u64].run.state.play, tick,
+        [lx, ly, lz], std.text.from_utf8_lossy(sounds_json)) {
+        .Ok(rows) => {
+            ps[0u64].last_out = move rows
+            ps[0u64].last_err = ""
+            write_str_out(ps[0u64].last_out, mut out).to_i64()
+        }
+        .Err(e) => {
+            ps[0u64].last_err = move e
+            -1i64
+        }
+    }
+}
+
+@export("pe_sound_probe_read_out")
+pub fn pe_sound_probe_read_out(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(pb) = std.hot.try_box_take<std.Box<WebSoundProbe>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebSoundProbe>>(handle, move pb) }
+    write_str_out(pb.view_of()[0u64].last_out, mut out)
+}
+
+@export("pe_sound_probe_last_error")
+pub fn pe_sound_probe_last_error(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(pb) = std.hot.try_box_take<std.Box<WebSoundProbe>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebSoundProbe>>(handle, move pb) }
+    write_str_out(pb.view_of()[0u64].last_err, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Input Rules & Camera Arm Exports (`world.PlayerInput` + `pe_render.resolve_camera_arm`)
+// ---------------------------------------------------------------------------
+
+@export("pe_binding_code")
+pub fn pe_binding_code(code: [u8], mut out: [u8]) -> i64 {
+    match web_binding_code(std.text.from_utf8_lossy(code)) {
+        .Some(valid) => write_str_out(valid, mut out).to_i64()
+        .None => -1i64
+    }
+}
+
+@export("pe_binding_slots")
+pub fn pe_binding_slots(code: [u8], mut out: [u8]) -> u32 {
+    write_str_out(web_binding_slots_json(std.text.from_utf8_lossy(code)), mut out)
+}
+
+@export("pe_radial")
+pub fn pe_radial(x: f64, y: f64, deadzone: f64, mut out: [f64]) -> u32 {
+    if out.len() < 2u64 { return 2u32 }
+    let (rx, ry) = world.stick_beyond(x, y, deadzone)
+    out[0u64] = rx
+    out[1u64] = ry
+    2u32
+}
+
+@export("pe_input_rules_open")
+pub fn pe_input_rules_open() -> u64 {
+    std.hot.box_new<WebInputRules>(WebInputRules.new())
+}
+
+@export("pe_input_rules_close")
+pub fn pe_input_rules_close(handle: u64) -> bool {
+    std.hot.try_box_drop<WebInputRules>(handle)
+}
+
+@export("pe_input_rules_bind")
+pub fn pe_input_rules_bind(handle: u64, json: [u8]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<WebInputRules>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WebInputRules>(handle, move r) }
+    if r.bind_json(std.text.from_utf8_lossy(json)) { 1u32 } else { 0u32 }
+}
+
+@export("pe_input_rules_controls")
+pub fn pe_input_rules_controls(handle: u64, json: [u8]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<WebInputRules>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WebInputRules>(handle, move r) }
+    if r.controls_json(std.text.from_utf8_lossy(json)) { 1u32 } else { 0u32 }
+}
+
+@export("pe_input_rules_modifiers")
+pub fn pe_input_rules_modifiers(handle: u64, shift: u32, control: u32, alt: u32, meta: u32) -> u32 {
+    let .Some(r) = std.hot.try_box_take<WebInputRules>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WebInputRules>(handle, move r) }
+    r.modifiers_bits(shift != 0u32, control != 0u32, alt != 0u32, meta != 0u32)
+}
+
+@export("pe_input_rules_bound")
+pub fn pe_input_rules_bound(handle: u64, code: [u8], mods: u32) -> u32 {
+    let .Some(r) = std.hot.try_box_take<WebInputRules>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WebInputRules>(handle, move r) }
+    if r.is_bound(std.text.from_utf8_lossy(code), mods) { 1u32 } else { 0u32 }
+}
+
+@export("pe_input_rules_key")
+pub fn pe_input_rules_key(handle: u64, code: [u8], down: u32, mods: u32) -> u32 {
+    let .Some(r) = std.hot.try_box_take<WebInputRules>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WebInputRules>(handle, move r) }
+    if r.key(std.text.from_utf8_lossy(code), down != 0u32, mods) { 1u32 } else { 0u32 }
+}
+
+@export("pe_input_rules_button")
+pub fn pe_input_rules_button(handle: u64, btn: u32, down: u32, mods: u32) -> u32 {
+    let .Some(r) = std.hot.try_box_take<WebInputRules>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WebInputRules>(handle, move r) }
+    r.button(btn, down != 0u32, mods)
+    1u32
+}
+
+@export("pe_input_rules_capture_key")
+pub fn pe_input_rules_capture_key(handle: u64, code: [u8], down: u32, mods: u32, mut out: [u8]) -> i64 {
+    let .Some(r) = std.hot.try_box_take<WebInputRules>(handle) else { return -1i64 }
+    defer { std.hot.box_put<WebInputRules>(handle, move r) }
+    match r.capture_key(std.text.from_utf8_lossy(code), down != 0u32, mods) {
+        .Some(cap) => write_str_out(cap, mut out).to_i64()
+        .None => -1i64
+    }
+}
+
+@export("pe_input_rules_clear_capture")
+pub fn pe_input_rules_clear_capture(handle: u64) -> u32 {
+    let .Some(r) = std.hot.try_box_take<WebInputRules>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WebInputRules>(handle, move r) }
+    r.clear_capture()
+    1u32
+}
+
+@export("pe_input_rules_look")
+pub fn pe_input_rules_look(handle: u64, dx: f64, dy: f64, locked: u32) -> u32 {
+    let .Some(r) = std.hot.try_box_take<WebInputRules>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WebInputRules>(handle, move r) }
+    r.look(dx, dy, locked != 0u32)
+    1u32
+}
+
+@export("pe_input_rules_menu_input")
+pub fn pe_input_rules_menu_input(handle: u64, name: [u8], val: [u8]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<WebInputRules>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WebInputRules>(handle, move r) }
+    if r.menu_input(std.text.from_utf8_lossy(name), std.text.from_utf8_lossy(val)) { 1u32 } else { 0u32 }
+}
+
+@export("pe_input_rules_menu_event")
+pub fn pe_input_rules_menu_event(handle: u64, ev: [u8]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<WebInputRules>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WebInputRules>(handle, move r) }
+    if r.menu_event(std.text.from_utf8_lossy(ev)) { 1u32 } else { 0u32 }
+}
+
+@export("pe_input_rules_clear_menu")
+pub fn pe_input_rules_clear_menu(handle: u64) -> u32 {
+    let .Some(r) = std.hot.try_box_take<WebInputRules>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WebInputRules>(handle, move r) }
+    r.clear_menu()
+    1u32
+}
+
+@export("pe_input_rules_levels")
+pub fn pe_input_rules_levels(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<WebInputRules>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WebInputRules>(handle, move r) }
+    write_str_out(r.levels_json(), mut out)
+}
+
+@export("pe_input_rules_sample")
+pub fn pe_input_rules_sample(
+    handle: u64,
+    playing: u32,
+    menu: u32,
+    focused: u32,
+    locked: u32,
+    captured: u32,
+    mut out: [u8],
+) -> u32 {
+    let .Some(r) = std.hot.try_box_take<WebInputRules>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WebInputRules>(handle, move r) }
+    write_str_out(r.sample_json(playing != 0u32, menu != 0u32, focused != 0u32, locked != 0u32, captured != 0u32), mut out)
+}
+
+@export("pe_input_rules_commit")
+pub fn pe_input_rules_commit(handle: u64) -> u32 {
+    let .Some(r) = std.hot.try_box_take<WebInputRules>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WebInputRules>(handle, move r) }
+    r.commit()
+    1u32
+}
+
+@export("pe_input_rules_reset")
+pub fn pe_input_rules_reset(handle: u64) -> u32 {
+    let .Some(r) = std.hot.try_box_take<WebInputRules>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WebInputRules>(handle, move r) }
+    r.reset()
+    1u32
+}
+
+@export("pe_input_rules_read_out")
+pub fn pe_input_rules_read_out(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<WebInputRules>(handle) else { return 0u32 }
+    defer { std.hot.box_put<WebInputRules>(handle, move r) }
+    write_str_out(r.last_out, mut out)
+}
+
+@export("pe_arm_open")
+pub fn pe_arm_open() -> u64 {
+    std.hot.box_new<WebCameraArm>(WebCameraArm.new())
+}
+
+@export("pe_arm_close")
+pub fn pe_arm_close(handle: u64) -> bool {
+    std.hot.try_box_drop<WebCameraArm>(handle)
+}
+
+@export("pe_arm_bind")
+pub fn pe_arm_bind(arm_handle: u64, game_handle: u64, renderer_handle: u64, bytes: [u8]) -> u32 {
+    let .Some(a) = std.hot.try_box_take<WebCameraArm>(arm_handle) else { return 0u32 }
+    defer { std.hot.box_put<WebCameraArm>(arm_handle, move a) }
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(game_handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(game_handle, move gb) }
+    let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(renderer_handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(renderer_handle, move sb) }
+    let .Some(sp) = sb.view_of()[0u64].scene_painter else { return 0u32 }
+    a.bind(gb.view_of()[0u64], sp.view_of()[0u64], renderer_handle, bytes)
+    1u32
+}
+
+@export("pe_arm_solve")
+pub fn pe_arm_solve(
+    arm_handle: u64, game_handle: u64, req_json: [u8],
+    seconds: f64, cut: u32, mut out: [u8],
+) -> i64 {
+    let .Some(a) = std.hot.try_box_take<WebCameraArm>(arm_handle) else { return -1i64 }
+    defer { std.hot.box_put<WebCameraArm>(arm_handle, move a) }
+    if req_json.len() > 16384u64 {
+        a.last_err = "invalid camera arm time or request exceeds 16 KiB"
+        return -1i64
+    }
+    let req = std.text.from_utf8_lossy(req_json)
+    let result = if game_handle == 0u64 {
+        a.solve(.None, req, seconds, cut != 0u32)
+    } else {
+        let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(game_handle) else {
+            a.last_err = "camera game was closed"
+            return -1i64
+        }
+        defer { std.hot.box_put<std.Box<WebGameSession>>(game_handle, move gb) }
+        a.for_game(gb.view_of()[0u64], req, seconds, cut != 0u32)
+    }
+    match move result {
+        .Ok(text) => write_str_out(text, mut out).to_i64()
+        .Err(why) => { a.last_err = move why; -1i64 }
+    }
+}
+
+@export("pe_arm_read_out")
+pub fn pe_arm_read_out(arm_handle: u64, mut out: [u8]) -> u32 {
+    let .Some(a) = std.hot.try_box_take<WebCameraArm>(arm_handle) else { return 0u32 }
+    defer { std.hot.box_put<WebCameraArm>(arm_handle, move a) }
+    write_str_out(a.last_out, mut out)
+}
+
+@export("pe_arm_last_error")
+pub fn pe_arm_last_error(arm_handle: u64, mut out: [u8]) -> u32 {
+    let .Some(a) = std.hot.try_box_take<WebCameraArm>(arm_handle) else { return 0u32 }
+    defer { std.hot.box_put<WebCameraArm>(arm_handle, move a) }
+    write_str_out(a.last_err, mut out)
 }
 
 /// Real `art` GPU block-encoded worker codecs (`MLB1`, `MVP1`, `MBG1`, BC7/ASTC/ETC2)

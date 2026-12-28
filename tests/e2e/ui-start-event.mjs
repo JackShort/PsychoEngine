@@ -24,14 +24,46 @@ function call(op,data={}){
 }
 const play={sdk:{version:1},state:{seen:[],moves:0},
   controls:{move:true,actions:[{id:'fire',label:'Fire',key:'Space'}]}}
-const script=`
-function step(f){
-  const s=f.state
-  for(const e of f.uiEvents||[])s.seen.push([e.kind,f.tick])
-  if(f.input.moveX||f.input.fire)s.moves++
-  return {ui:{seen:s.seen,moves:s.moves,seed:f.seed}}
-}
-return {step}`
+const script=[
+  '@deterministic',
+  'pub fn step(state: str, input: str) -> Result<str, str> {',
+  '    let cs = std.json.Cursor.new(state)',
+  '    let ci = std.json.Cursor.new(input)',
+  '    let tick = ci.u64_or("tick", 0u64) catch { _ => 0u64 }',
+  '    let seed = ci.u64_or("seed", 0u64) catch { _ => 0u64 }',
+  '    let moves = cs.u64_or("moves", 0u64) catch { _ => 0u64 }',
+  '    let mx = ci.f64_or("move_x", 0.0f64) catch { _ => 0.0f64 }',
+  '    let fire = ci.bool_or("fire", false) catch { _ => false }',
+  '    if mx != 0.0f64 || fire {',
+  '        moves += 1u64',
+  '    }',
+  '    let seen_buf = std.bytes.Bytes.with_capacity(256u64)',
+  '    seen_buf.push_str("[")',
+  '    let first_s = true',
+  '    let prev_it = cs.field("seen") catch { _ => std.json.Cursor.new("[]") }',
+  '    while (prev_it.next_elem() catch { _ => .None }) is .Some(item) {',
+  '        if !first_s {',
+  '            seen_buf.push_str(",")',
+  '        }',
+  '        let raw_item = std.text.from_utf8_lossy(item.raw() catch { _ => "[]" })',
+  '        seen_buf.push_str(raw_item)',
+  '        first_s = false',
+  '    }',
+  '    let ev_it = ci.field("uiEvents") catch { _ => std.json.Cursor.new("[]") }',
+  '    while (ev_it.next_elem() catch { _ => .None }) is .Some(ev) {',
+  '        let kind = ev.str_or("kind", "") catch { _ => "" }',
+  '        if !first_s {',
+  '            seen_buf.push_str(",")',
+  '        }',
+  '        seen_buf.push_str("[\\"${kind}\\",${tick}]")',
+  '        first_s = false',
+  '    }',
+  '    seen_buf.push_str("]")',
+  '    let seen_json = seen_buf.into_str_lossy()',
+  '    .Ok("{\\"state\\":{\\"seen\\":${seen_json},\\"moves\\":${moves}},\\"ui\\":{\\"seen\\":${seen_json},\\"moves\\":${moves},\\"seed\\":${seed}}}")',
+  '}',
+  '',
+].join('\n')
 const ui={
   presentation:{audio:{ambient:'wind'}},
   css:'screen{padding:16px;gap:12px}button{width:170px;height:46px;background:#283644;color:white}',

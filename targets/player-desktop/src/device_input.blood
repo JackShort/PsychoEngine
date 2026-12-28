@@ -1,24 +1,202 @@
 /// The keyboard, the mouse, touch screens and controllers of this computer, for the rules that both
-/// players share (`packages/world/src/player_input.blood`).
-///
-/// Not compiled yet.
+/// players share (`packages/world/src/player_input.blood`), plus controller family button glyphs,
+/// rumble / haptic output (`ffi/sdl3::rumble_gamepad`), and custom keybindings (`origin/main:crates/render/src/input/{family,keys,haptics}.rs`).
 namespace pe_player_desktop
 
 /// As many controllers as SDL's shim knows at once
 priv const MOST_PADS: u64 = 16u64
 
+/// Human-readable glyph label for a browser `KeyboardEvent.code`, mouse button, or chord (`"Shift+KeyE"` -> `"Shift+E"`).
+pub fn key_glyph(code: str) -> str {
+    if code.contains("+") {
+        let parts = code.split("+")
+        let out = ""
+        for i in 0u64..parts.len() {
+            let part = single_key_glyph(parts[i])
+            if i == 0u64 { out = part } else { out = "${out}+${part}" }
+        }
+        return out
+    }
+    single_key_glyph(code)
+}
+
+priv fn single_key_glyph(code: str) -> str {
+    let b: [u8] = code
+    if code.starts_with("Key") && b.len() == 4u64 {
+        return std.text.from_utf8_lossy(b[3u64..4u64])
+    }
+    if code.starts_with("Digit") && b.len() == 6u64 {
+        return std.text.from_utf8_lossy(b[5u64..6u64])
+    }
+    if code.starts_with("Numpad") && b.len() > 6u64 {
+        return "Num ${std.text.from_utf8_lossy(b[6u64..b.len()])}"
+    }
+    match code {
+        "Space" => "Space"
+        "Enter" => "Enter"
+        "Escape" => "Esc"
+        "Backspace" => "Backspace"
+        "Delete" => "Del"
+        "Tab" => "Tab"
+        "ArrowUp" => "Up"
+        "ArrowDown" => "Down"
+        "ArrowLeft" => "Left"
+        "ArrowRight" => "Right"
+        "ShiftLeft" => "Left Shift"
+        "ShiftRight" => "Right Shift"
+        "Shift" => "Shift"
+        "ControlLeft" => "Left Ctrl"
+        "ControlRight" => "Right Ctrl"
+        "Control" | "Ctrl" => "Ctrl"
+        "AltLeft" => "Left Alt"
+        "AltRight" => "Right Alt"
+        "Alt" | "Option" => "Alt"
+        "MetaLeft" => "Left Meta"
+        "MetaRight" => "Right Meta"
+        "Meta" | "Command" | "Cmd" => "Meta"
+        "Mouse0" => "Left Click"
+        "Mouse1" => "Middle Click"
+        "Mouse2" => "Right Click"
+        "Mouse3" => "Mouse Back"
+        "Mouse4" => "Mouse Forward"
+        _ => code.clone()
+    }
+}
+
+/// Active or dispatched controller rumble pulse.
+@derive(Copy, Eq, Show)
+pub struct RumblePulse {
+    pub instance_id: u32
+    pub low: f32
+    pub high: f32
+    pub duration_ms: u32
+    pub elapsed_ms: f64 = 0.0f64
+}
+
+/// One controller lifecycle transition reported in `inspect()["input"]["pads"]["changes"]`.
+pub struct PadChange {
+    pub kind: str
+    pub index: u32
+    pub id: str
+    pub seat: Option<u32>
+}
+
+/// Per-controller status reported in `inspect()["input"]["pads"]["pads"]`.
+pub struct PadSlotMeta {
+    pub index: u32
+    pub id: str
+    pub seat: Option<u32>
+    pub used: bool
+    pub rumble: bool
+    pub family: world.PadFamily
+}
+
+/// Most recent accepted haptic cue reported in `inspect()["input"]["haptics"]["last"]`.
+pub struct HapticLast {
+    pub tick: u32
+    pub seat: Option<u32>
+    pub strong: f64
+    pub weak: f64
+    pub ticks: u32
+    pub reached: u32
+    pub hand: str = ""
+}
+
+/// Live haptic delivery statistics (`origin/main:crates/render/src/input/haptics.rs`).
+pub struct HapticTracker {
+    pub enabled: bool = true
+    pub delivered: u32 = 0u32
+    pub late: u32 = 0u32
+    pub muted: u32 = 0u32
+    pub invalid: u32 = 0u32
+    pub last: Option<HapticLast> = .None
+    seen: Vec<str> = []
+    oldest: u64 = 0u64
+}
+
+/// Platform rumble capability snapshot (`ffi/sdl3::rumble_capability`).
+@derive(Copy, Eq, Show)
+pub struct RumbleCapInfo {
+    pub driver_supported: bool
+    pub game_controller_present: bool
+    pub core_haptics_present: bool
+    pub platform_id: u32
+}
+
 pub struct DeviceInput {
+    layout: str = ""
+    remap: std.json.Value = .Null
+    binding_mode: str = "default"
+    binding_error: str = ""
+    binding_dirty: bool = false
     pub input: world.PlayerInput
+    pub menu: world.MenuQueue
     /// Those that are plugged in, by their numbers
     connected: Vec<u32>
     /// Where the mouse was, in pixels of a page
     pointer: Option<[f64; 2]>
     pub focused: bool
+    /// Authored default control plan before player custom keybinding overrides
+    base_plan: world.ControlPlan
+    /// Custom keybinding overrides keyed by `binding.reference()` (e.g. `"fire+"`, `"moveY+"`)
+    pub overrides: pe_codec.SortedMap<str>
+    /// Connected controller families keyed by `"<instance_id>"`
+    pad_families: pe_codec.SortedMap<world.PadFamily>
+    /// Connected controller rumble support flags keyed by `"<instance_id>"`
+    pad_rumble_ok: pe_codec.SortedMap<bool>
+    /// Last active controller family for on-screen button glyphs
+    last_family: world.PadFamily
+    /// True when the last player input came from a controller rather than keyboard/mouse
+    pub using_pad: bool
+    /// Player rumble settings
+    pub rumble_enabled: bool
+    pub rumble_scale: f32
+    /// Last dispatched pulses (used to stop motors cleanly when rumble ends)
+    pub active_rumble: Vec<RumblePulse>
+    rumble_stops: u32 = 0u32
+    rumble_cancelled: u32 = 0u32
+    /// Modifiers held during interactive keybinding capture (`keys.rs::capture_key`)
+    capture: world.Modifiers
+    /// Connected pad metadata mirrored for `inspect()["input"]["pads"]` (`origin/main:pads.rs`).
+    pub pad_slots: Vec<PadSlotMeta> = Vec.new<PadSlotMeta>()
+    /// Seat reservations kept across unplug (`seat -> controller id`), longest wait first.
+    pub pad_reserved: Vec<(u32, str)> = Vec.new<(u32, str)>()
+    /// Ring buffer (max 32) of `connect` / `join` / `rejoin` / `disconnect` transitions.
+    pub pad_changes: Vec<PadChange> = Vec.new<PadChange>()
+    /// Count of haptic pulses delivered to rumble-capable controllers.
+    pub pad_played: u32 = 0u32
+    /// Count of haptic pulses skipped because a target controller lacked rumble support.
+    pub pad_unsupported: u32 = 0u32
+    /// Live haptics statistics (`origin/main:haptics.rs`).
+    pub haptics: HapticTracker = HapticTracker {}
+    /// Last offered non-zero control levels (`inspect()["input"]["levels"]`).
+    pub last_levels: pe_codec.SortedMap<f64> = pe_codec.SortedMap.new<f64>()
+    /// Rumble capability flags supplied by scripted `--script` `{"pads": [...]}` steps.
+    pub scripted_rumble: pe_codec.SortedMap<bool> = pe_codec.SortedMap.new<bool>()
+    /// True when pads are currently supplied by `--script` rather than physical SDL3 devices.
+    pub pads_scripted: bool = false
 }
 
 /// `focused` is whether the window has the keyboard already.
 pub fn DeviceInput.new(move plan: world.ControlPlan, focused: bool) -> DeviceInput {
-    DeviceInput { input: world.PlayerInput.new(move plan), connected: Vec.new<u32>(), pointer: .None, focused }
+    let base = plan.clone_plan()
+    DeviceInput {
+        input: world.PlayerInput.new(move plan)
+        menu: world.MenuQueue.new()
+        connected: Vec.new<u32>()
+        pointer: .None
+        focused
+        base_plan: move base
+        overrides: pe_codec.SortedMap.new<str>()
+        pad_families: pe_codec.SortedMap.new<world.PadFamily>()
+        pad_rumble_ok: pe_codec.SortedMap.new<bool>()
+        last_family: .Other
+        using_pad: false
+        rumble_enabled: true
+        rumble_scale: 1.0f32
+        active_rumble: Vec.new<RumblePulse>()
+        capture: world.Modifiers.none()
+    }
 }
 
 /// How many pixels of a page one unit of the mouse is
@@ -54,10 +232,12 @@ pub fn DeviceInput.hear(mut d: DeviceInput, ev: pe.ffi.sdl3.PeSdlEvent, seen: pe
     } else if ev.kind == pe.ffi.sdl3.EV_KEY_UP {
         if pe.ffi.sdl3.scancode_to_browser_code(ev.id_a.to_u32()) is .Some(code) { d.input.key_up(code) }
     } else if ev.kind == pe.ffi.sdl3.EV_KEY_DOWN {
+        d.using_pad = false
         // A key that is held repeats itself, which says nothing new.
         if !playing || ev.id_b != 0i64 { return }
         if pe.ffi.sdl3.scancode_to_browser_code(ev.id_a.to_u32()) is .Some(code) { d.input.key_down(code, held) }
     } else if ev.kind == pe.ffi.sdl3.EV_MOUSE_DOWN {
+        d.using_pad = false
         if playing { d.input.button_down(ev.id_b.to_u32(), held) }
     } else if ev.kind == pe.ffi.sdl3.EV_MOUSE_UP {
         d.input.button_up(ev.id_b.to_u32())
@@ -98,7 +278,37 @@ priv fn DeviceInput.hear_finger(mut d: DeviceInput, ev: pe.ffi.sdl3.PeSdlEvent, 
 /// Whatever is held is let go, and the next place of the mouse says nothing about the way there.
 fn DeviceInput.let_go(mut d: DeviceInput) {
     d.input.reset()
+    d.menu.reset()
     d.pointer = .None
+    d.capture = world.Modifiers.none()
+    d.last_levels = pe_codec.SortedMap.new<f64>()
+}
+
+priv fn DeviceInput.note_pad_change(mut d: DeviceInput, kind: str, index: u32, id: str, seat: Option<u32>) {
+    if d.pad_changes.len() >= 32u64 {
+        let _ = try d.pad_changes.remove(0u64)
+    }
+    d.pad_changes.push(PadChange { kind: kind.clone(), index, id: id.clone(), seat })
+}
+
+priv fn DeviceInput.find_slot_meta(d: DeviceInput, index: u32) -> Option<u64> {
+    for i in 0u64..d.pad_slots.len() {
+        if d.pad_slots[i].index == index { return .Some(i) }
+    }
+    .None
+}
+
+priv fn DeviceInput.seat_taken_meta(d: DeviceInput, seat: u32) -> bool {
+    for i in 0u64..d.pad_slots.len() {
+        if d.pad_slots[i].seat == .Some(seat) { return true }
+    }
+    false
+}
+
+/// Records the rumble capability flag for a scripted controller index (`--script` `{"pads": [...]}`).
+pub fn DeviceInput.set_scripted_rumble(mut d: DeviceInput, index: u32, rumble: bool) {
+    let _ = d.scripted_rumble.insert("${index}", rumble)
+    d.pads_scripted = true
 }
 
 /// What the controllers said, for the player
@@ -111,33 +321,539 @@ pub struct PadNews {
 
 /// Reads the controllers, once a frame. `menu` is whether something else than the game has them.
 pub fn DeviceInput.read_pads(mut d: DeviceInput, menu: bool) -> PadNews needs { pe.ffi.sdl3.Sdl3Raw } {
+    d.pads_scripted = false
     let raw: [pe.ffi.sdl3.PeSdlPad; 16] = [still_pad(); 16]
     let n = std.num.min<u64>(pe.ffi.sdl3.Sdl3Raw.read_pads(mut raw).to_u64(), MOST_PADS)
     let pads = Vec.with_capacity<world.Pad>(n)
-    for i in 0u64..n { if raw[i].connected != 0u32 { pads.push(pad_of(raw[i])) } }
+    d.pad_rumble_ok.clear()
+    for i in 0u64..n {
+        if raw[i].connected != 0u32 {
+            let p = pad_of(raw[i])
+            let _ = d.pad_rumble_ok.insert("${p.index}", raw[i].rumble_supported != 0u32)
+            pads.push(move p)
+        }
+    }
     d.take_pads(pads.view_of(), menu)
 }
 
-/// The same from a list
-fn DeviceInput.take_pads(mut d: DeviceInput, pads: [world.Pad], menu: bool) -> PadNews {
+/// The same from a list (physical or `--script` controllers), mirroring `origin/main:pads.rs`
+/// `connect` / `join` / `rejoin` / `disconnect` transitions and per-seat reservations.
+pub fn DeviceInput.take_pads(mut d: DeviceInput, pads: [world.Pad], menu: bool) -> PadNews {
+    let seats_n = std.num.clamp(d.input.plan.players, 1u32, world.LOCAL_SEATS)
     let lost = false
     for i in 0u64..d.connected.len() {
         let index = d.connected[i]
         let there = false
-        for p in 0u64..pads.len() { if pads[p].index == index { there = true } }
+        for p in 0u64..pads.len() {
+            if pads[p].index == index {
+                if d.find_slot_meta(index) is .Some(si) && d.pad_slots[si].id != pads[p].name {
+                    there = false
+                } else {
+                    there = true
+                }
+            }
+        }
         if there { continue }
+        d.cancel_active(index)
+        if d.find_slot_meta(index) is .Some(si) {
+            let gone_id = d.pad_slots[si].id.clone()
+            let gone_seat = d.pad_slots[si].seat
+            d.note_pad_change("disconnect", index, gone_id.clone(), gone_seat)
+            let _ = try d.pad_slots.remove(si)
+            if gone_seat is .Some(gs) && seats_n > 1u32 {
+                let updated = false
+                for ri in 0u64..d.pad_reserved.len() {
+                    if d.pad_reserved[ri].0 == gs {
+                        d.pad_reserved[ri].1 = gone_id.clone()
+                        updated = true
+                        break
+                    }
+                }
+                if !updated {
+                    d.pad_reserved.push((gs, gone_id))
+                }
+            }
+        }
+        let _ = d.pad_families.remove("${index}")
+        let _ = d.pad_rumble_ok.remove("${index}")
         if d.input.hub.drop_pad(index, mut d.input.queue) { lost = true }
     }
+
+    let newly_connected = Vec.new<u32>()
+    let rejoin_candidates = Vec.new<(u32, u32)>()
+    let prev_seats = pe_codec.SortedMap.new<i64>()
+    for i in 0u64..d.pad_slots.len() {
+        let s = match d.pad_slots[i].seat { .Some(v) => v.to_i64(), .None => -1i64 }
+        let _ = prev_seats.insert("${d.pad_slots[i].index}", s)
+    }
+
     d.connected.clear()
-    for p in 0u64..pads.len() { d.connected.push(pads[p].index) }
+    let active_indices = Vec.new<u32>()
+    for p in 0u64..pads.len() {
+        let idx = pads[p].index
+        let fam = world.PadFamily.of(pads[p].name)
+        let rumble_ok = if d.pads_scripted {
+            d.scripted_rumble.get_cloned("${idx}") ?? false
+        } else {
+            d.pad_rumble_ok.get_cloned("${idx}") ?? false
+        }
+        d.connected.push(idx)
+        let _ = d.pad_families.insert("${idx}", fam)
+        let _ = d.pad_rumble_ok.insert("${idx}", rumble_ok)
+
+        if d.find_slot_meta(idx) is .None {
+            newly_connected.push(idx)
+            d.note_pad_change("connect", idx, pads[p].name.clone(), .None)
+            // Check if a reserved seat matches this returning controller.
+            if seats_n > 1u32 {
+                for ri in 0u64..d.pad_reserved.len() {
+                    if d.pad_reserved[ri].1 == pads[p].name && !d.seat_taken_meta(d.pad_reserved[ri].0) {
+                        rejoin_candidates.push((idx, d.pad_reserved[ri].0))
+                        break
+                    }
+                }
+            }
+            let init_seat: Option<u32> = if seats_n == 1u32 { .Some(0u32) } else { .None }
+            let at = d.pad_slots.len()
+            d.pad_slots.push(PadSlotMeta {
+                index: idx, id: pads[p].name.clone(), seat: init_seat, used: false, rumble: rumble_ok, family: fam
+            })
+            while at > 0u64 && d.pad_slots[at - 1u64].index > idx {
+                d.pad_slots.swap(at - 1u64, at)
+                at -= 1u64
+            }
+        } else if d.find_slot_meta(idx) is .Some(si) {
+            d.pad_slots[si].rumble = rumble_ok
+            d.pad_slots[si].family = fam
+        }
+
+        let active = false
+        for b in 0u64..16u64 { if pads[p].buttons[b] >= d.input.plan.trigger { active = true } }
+        for a in 0u64..4u64 { if std.f64.abs(pads[p].axes[a]) > d.input.plan.move_deadzone { active = true } }
+        if active {
+            active_indices.push(idx)
+            d.last_family = fam
+            d.using_pad = true
+        } else if d.connected.len() == 1u64 && d.last_family == .Other {
+            d.last_family = fam
+        }
+    }
+
     // Without the keyboard this window has no controllers either: they play in another one.
     let keys = if d.focused { d.input.read_pads(pads, menu) } else { d.input.read_pads([], menu) }
+
+    // Synchronize seat assignments and emit `join` / `rejoin` transitions matching `origin/main`.
+    for si in 0u64..d.pad_slots.len() {
+        let idx = d.pad_slots[si].index
+        let now_seat = d.input.hub.seat_of(idx)
+        let was_new = false
+        for ni in 0u64..newly_connected.len() { if newly_connected[ni] == idx { was_new = true; break } }
+        let rejoined_seat: Option<u32> = .None
+        for ri in 0u64..rejoin_candidates.len() {
+            if rejoin_candidates[ri].0 == idx { rejoined_seat = .Some(rejoin_candidates[ri].1); break }
+        }
+        let had_seat = (prev_seats.get_cloned("${idx}") ?? -1i64) >= 0i64
+        let just_joined = false
+        if was_new && rejoined_seat is .Some(rs) && now_seat == .Some(rs) {
+            d.pad_slots[si].seat = .Some(rs)
+            let kept_res = Vec.new<(u32, str)>()
+            for rj in 0u64..d.pad_reserved.len() {
+                if d.pad_reserved[rj].0 != rs { kept_res.push((d.pad_reserved[rj].0, d.pad_reserved[rj].1.clone())) }
+            }
+            d.pad_reserved = move kept_res
+            d.note_pad_change("rejoin", idx, d.pad_slots[si].id.clone(), .Some(rs))
+            just_joined = true
+        } else if !had_seat && seats_n > 1u32 && now_seat is .Some(ns) {
+            d.pad_slots[si].seat = .Some(ns)
+            let kept_res = Vec.new<(u32, str)>()
+            for rj in 0u64..d.pad_reserved.len() {
+                if d.pad_reserved[rj].0 != ns { kept_res.push((d.pad_reserved[rj].0, d.pad_reserved[rj].1.clone())) }
+            }
+            d.pad_reserved = move kept_res
+            d.note_pad_change("join", idx, d.pad_slots[si].id.clone(), .Some(ns))
+            just_joined = true
+        } else {
+            d.pad_slots[si].seat = now_seat
+        }
+        if !just_joined && (now_seat is .Some(_)) {
+            for ai in 0u64..active_indices.len() {
+                if active_indices[ai] == idx { d.pad_slots[si].used = true; break }
+            }
+        }
+    }
     PadNews { keys: move keys, lost }
 }
 
 /// The controls for the ticks of this frame, see `PlayerInput.offer`.
 pub fn DeviceInput.offer(mut d: DeviceInput, playing: bool, menu: bool, locked: bool) -> world.InputOffer {
-    d.input.offer(world.InputMoment { playing, menu, focused: d.focused, locked })
+    let offer = d.input.offer(world.InputMoment { playing, menu, focused: d.focused, locked })
+    if playing && !menu && d.focused {
+        let snap = pe_codec.SortedMap.new<f64>()
+        for i in 0u64..offer.held.len() {
+            if offer.held.key_at(i) is .Some(k) {
+                let v = offer.held.get_cloned(k) ?? 0.0
+                if std.f64.abs(v) >= 0.0005f64 {
+                    let _ = snap.insert(k.to_owned(), v)
+                }
+            }
+        }
+        d.last_levels = move snap
+    }
+    offer
+}
+
+/// Delivers one freshly emitted game rumble cue to matching local seat controllers, updating
+/// `d.haptics` (`delivered`, `muted`, `last.{seat,strong,weak,ticks,reached}`) and `d.pad_played`
+/// 1:1 with `origin/main:crates/render/src/input/{haptics,pads}.rs`.
+pub fn DeviceInput.deliver_haptic_cue(
+    mut d: DeviceInput,
+    tick: u32,
+    seat: Option<u32>,
+    strong: f64,
+    weak: f64,
+    ticks: u32,
+    live: bool,
+    hand: str = "",
+) -> u32 needs { pe.ffi.sdl3.Sdl3Raw } {
+    if !live || !d.haptics.enabled || !d.rumble_enabled || d.rumble_scale <= 0.0f32 {
+        d.haptics.muted += 1u32
+        return 0u32
+    }
+    if seat is .Some(s) && s >= world.LOCAL_SEATS {
+        d.haptics.invalid += 1u32
+        return 0u32
+    }
+    let seats_n = std.num.clamp(d.input.plan.players, 1u32, world.LOCAL_SEATS)
+    let single = seats_n == 1u32
+    let low_f = pe_math.f32_clamp(strong.to_f32() * d.rumble_scale, 0.0f32, 1.0f32)
+    let high_f = pe_math.f32_clamp(weak.to_f32() * d.rumble_scale, 0.0f32, 1.0f32)
+    let duration_ms=rumble_time(ticks)
+
+    let reached: u32 = 0u32
+    for i in 0u64..d.pad_slots.len() {
+        let slot = d.pad_slots[i]
+        let .Some(slot_seat) = slot.seat else { continue }
+        if seat is .Some(want) && slot_seat != want { continue }
+        if single && !slot.used { continue }
+        if !slot.rumble {
+            d.pad_unsupported += 1u32
+            continue
+        }
+        if !d.pads_scripted && pe.ffi.sdl3.Sdl3Raw.rumble_gamepad(slot.index, rumble_u16(low_f), rumble_u16(high_f), duration_ms) != 0i32 {
+            d.pad_unsupported += 1u32
+            continue
+        }
+        d.keep_pulse(RumblePulse { instance_id:slot.index, low:low_f, high:high_f, duration_ms })
+        reached += 1u32
+        d.pad_played += 1u32
+    }
+    d.haptics.delivered += 1u32
+    d.haptics.last = .Some(HapticLast { tick, seat, strong, weak, ticks, reached, hand:hand.clone() })
+    reached
+}
+
+/// Builds `inspect()["input"]["pads"]` matching `origin/main:crates/render/src/input/pads.rs::inspect`.
+pub fn DeviceInput.pads_inspect_value(d: DeviceInput) -> std.json.Value {
+    let seats_n = std.num.clamp(d.input.plan.players, 1u32, world.LOCAL_SEATS)
+    let changes_list = Vec.with_capacity<std.json.Value>(d.pad_changes.len())
+    for i in 0u64..d.pad_changes.len() {
+        let c = d.pad_changes[i]
+        let co = std.json.object()
+        co.push("kind", interface.j_str(c.kind))
+        co.push("index", interface.j_u64(c.index.to_u64()))
+        co.push("id", interface.j_str(c.id))
+        co.push("seat", match c.seat { .Some(s) => interface.j_u64(s.to_u64()), .None => std.json.Value.Null })
+        changes_list.push(co.finish())
+    }
+    let res_obj = std.json.object()
+    for i in 0u64..d.pad_reserved.len() {
+        res_obj.push("${d.pad_reserved[i].0}", interface.j_str(d.pad_reserved[i].1))
+    }
+    let pads_list = Vec.with_capacity<std.json.Value>(d.pad_slots.len())
+    for i in 0u64..d.pad_slots.len() {
+        let s = d.pad_slots[i]
+        let po = std.json.object()
+        po.push("index", interface.j_u64(s.index.to_u64()))
+        po.push("id", interface.j_str(s.id))
+        po.push("seat", match s.seat { .Some(sv) => interface.j_u64(sv.to_u64()), .None => std.json.Value.Null })
+        po.push("used", interface.j_bool(s.used))
+        po.push("rumble", interface.j_bool(s.rumble))
+        po.push("family", interface.j_str(s.family.name()))
+        pads_list.push(po.finish())
+    }
+    let out = std.json.object()
+    out.push("seats", interface.j_u64(seats_n.to_u64()))
+    out.push("played", interface.j_u64(d.pad_played.to_u64()))
+    out.push("unsupported", interface.j_u64(d.pad_unsupported.to_u64()))
+    out.push("changes", interface.j_list(changes_list))
+    out.push("reserved", res_obj.finish())
+    out.push("pads", interface.j_list(pads_list))
+    out.finish()
+}
+
+/// Builds `inspect()["input"]["haptics"]` matching `origin/main:crates/render/src/input/haptics.rs::inspect`.
+pub fn DeviceInput.haptics_inspect_value(d: DeviceInput) -> std.json.Value {
+    let last_val: std.json.Value = match d.haptics.last {
+        .Some(l) => {
+            let lo = std.json.object()
+            lo.push("tick", interface.j_u64(l.tick.to_u64()))
+            if l.seat is .Some(s) { lo.push("seat", interface.j_u64(s.to_u64())) }
+            if !l.hand.is_empty() { lo.push("hand",interface.j_str(l.hand)) }
+            lo.push("strong", interface.j_f64(l.strong))
+            lo.push("weak", interface.j_f64(l.weak))
+            lo.push("ticks", interface.j_u64(l.ticks.to_u64()))
+            lo.push("reached", interface.j_u64(l.reached.to_u64()))
+            lo.finish()
+        }
+        .None => std.json.Value.Null
+    }
+    let out = std.json.object()
+    out.push("enabled", interface.j_bool(d.haptics.enabled))
+    out.push("delivered", interface.j_u64(d.haptics.delivered.to_u64()))
+    out.push("late", interface.j_u64(d.haptics.late.to_u64()))
+    out.push("muted", interface.j_u64(d.haptics.muted.to_u64()))
+    out.push("invalid", interface.j_u64(d.haptics.invalid.to_u64()))
+    out.push("last", last_val)
+    out.finish()
+}
+
+/// Builds `inspect()["input"]["levels"]` with portable numbers (`1.0` -> `1`).
+pub fn DeviceInput.levels_inspect_value(d: DeviceInput) -> std.json.Value {
+    let out = std.json.object()
+    for i in 0u64..d.last_levels.len() {
+        let .Some(k) = d.last_levels.key_at(i) else { continue }
+        let v = d.last_levels.get_cloned(k) ?? 0.0
+        if std.f64.abs(v) < 0.0005f64 { continue }
+        let rounded = std.f64.round(v * 1000.0) / 1000.0
+        if std.f64.floor(rounded) == rounded && std.f64.abs(rounded) <= 1_000_000.0 {
+            out.push(k.to_owned(), interface.j_i64(rounded.to_i64()))
+        } else {
+            out.push(k.to_owned(), interface.j_f64(rounded))
+        }
+    }
+    out.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Controller Glyphs, Rumble / Haptics & Custom Keybindings
+// ---------------------------------------------------------------------------
+
+/// The controller family whose button glyphs should be shown on screen.
+pub fn DeviceInput.active_family(d: DeviceInput) -> world.PadFamily { d.last_family }
+
+/// The glyph label for standard gamepad button `button` (`0..15`) on the active controller make.
+pub fn DeviceInput.button_glyph(d: DeviceInput, button: u32) -> str {
+    let idx = button.to_u64()
+    if idx >= 16u64 { return "Button ${button}" }
+    let btns = d.last_family.buttons()
+    btns[idx].clone()
+}
+
+/// The primary on-screen prompt glyph for an action/axis reference (e.g. `"fire"`, `"fire+"`, `"moveY+"`),
+/// reflecting the active input device (controller make glyph vs custom/default keyboard/mouse glyph).
+pub fn DeviceInput.binding_glyph(d: DeviceInput, action_or_ref: str) -> str {
+    for i in 0u64..d.input.plan.bindings.len() {
+        let b = d.input.plan.bindings[i]
+        if b.reference() != action_or_ref && b.id != action_or_ref { continue }
+        if d.using_pad {
+            if b.button is .Some(btn) { return d.button_glyph(btn) }
+            if b.stick is .Some(st) {
+                return if st <= 1u32 { "Left Stick" } else { "Right Stick" }
+            }
+        }
+        if !b.keys.is_empty() { return key_glyph(b.keys[0u64].name()) }
+        if b.mouse is .Some(btn) { return key_glyph("Mouse${btn}") }
+        if b.button is .Some(btn) { return d.button_glyph(btn) }
+    }
+    ""
+}
+
+/// Queries platform controller rumble / haptics capability from SDL3.
+pub fn DeviceInput.rumble_capability() -> RumbleCapInfo needs { pe.ffi.sdl3.Sdl3Raw } {
+    let raw = pe.ffi.sdl3.PeSdlRumbleCap {
+        driver_supported: 0u32, game_controller_present: 0u32, core_haptics_present: 0u32, platform_id: 0u32
+    }
+    pe.ffi.sdl3.Sdl3Raw.rumble_capability(mut raw)
+    RumbleCapInfo {
+        driver_supported: raw.driver_supported != 0u32
+        game_controller_present: raw.game_controller_present != 0u32
+        core_haptics_present: raw.core_haptics_present != 0u32
+        platform_id: raw.platform_id
+    }
+}
+
+priv fn rumble_u16(level: f32) -> u16 {
+    let clamped = pe_math.f32_clamp(level, 0.0f32, 1.0f32)
+    std.f32.round(clamped * 65535.0f32).to_u16()
+}
+
+/// Dispatches active `world.RumbleState` haptic pulses to connected SDL3 controllers by seat.
+/// Returns the number of pulses dispatched. Stops motors cleanly when `states` empties or rumble is disabled.
+pub fn DeviceInput.apply_rumble(mut d: DeviceInput, states: [world.RumbleState]) -> u32 needs { pe.ffi.sdl3.Sdl3Raw } {
+    if !d.rumble_enabled || d.rumble_scale <= 0.0f32 || states.is_empty() {
+        if !d.active_rumble.is_empty() { d.stop_rumble() }
+        return 0u32
+    }
+    let prior=std.mem.replace(mut d.active_rumble,Vec.new<RumblePulse>())
+    let dispatched=0u32
+    for state in states {
+        let seat:Option<u32> = if state.all_seats {.None} else {.Some(state.seat.to_u32())}
+        dispatched+=d.deliver_haptic_cue(0u32,seat,state.low.to_f64(),state.high.to_f64(),state.remaining_ticks,true)
+    }
+    for old in prior {
+        let active=false
+        for pulse in d.active_rumble { if pulse.instance_id==old.instance_id {active=true;break} }
+        if !active && !d.pads_scripted { let _=pe.ffi.sdl3.Sdl3Raw.rumble_gamepad(old.instance_id,0u16,0u16,0u32) }
+    }
+    dispatched
+}
+
+/// Immediately silences all controller rumble motors (used on pause, focus loss, GPU recovery, and exit).
+pub fn DeviceInput.stop_rumble(mut d: DeviceInput) needs { pe.ffi.sdl3.Sdl3Raw } {
+    if !d.pads_scripted {
+        for i in 0u64..d.active_rumble.len() {
+            let _ = pe.ffi.sdl3.Sdl3Raw.rumble_gamepad(d.active_rumble[i].instance_id, 0u16, 0u16, 0u32)
+        }
+    }
+    d.rumble_stops += 1u32
+    d.active_rumble.clear()
+}
+
+/// Rebinds a control by its `reference` (`"fire+"`, `"moveY-"`) or action `id` (`"fire"`) to `chord_text`
+/// (e.g. `"KeyF"`, `"Shift+KeyE"`, `"Mouse1"`). Rejects kept system keys (`Escape`, `Tab`, `F1`..`F12`)
+/// and clears conflicting bindings on the same chord before re-indexing `PlayerInput`.
+pub fn DeviceInput.rebind(mut d: DeviceInput, reference: str, chord_text: str) -> Result<(), str> {
+    if !d.layout.is_empty() {
+        let value=std.json.object()
+        value.push("ref",interface.j_str(reference))
+        value.push("key",interface.j_str(chord_text))
+        return d.change_controls(value.finish())
+    }
+    let .Some(chord) = world.Chord.parse(chord_text) else {
+        return .Err("cannot bind control to '${chord_text}'")
+    }
+    let target_ref = ""
+    for i in 0u64..d.base_plan.bindings.len() {
+        let b = d.base_plan.bindings[i]
+        if b.reference() == reference || (b.is_action && b.id == reference) {
+            target_ref = b.reference()
+            break
+        }
+    }
+    if target_ref.is_empty() { return .Err("unknown control '${reference}'") }
+    let canonical = chord.name()
+    let _ = d.overrides.insert(target_ref, move canonical)
+    d.rebuild_bindings()
+    .Ok(())
+}
+
+/// Restores all custom keybindings to the project's authored defaults.
+pub fn DeviceInput.reset_bindings(mut d: DeviceInput) {
+    if !d.layout.is_empty() {
+        let _=d.change_controls(interface.j_set(interface.j_empty_obj(),"reset",interface.j_bool(true)))
+        return
+    }
+    d.overrides.clear()
+    d.rebuild_bindings()
+}
+
+priv fn DeviceInput.rebuild_bindings(mut d: DeviceInput) {
+    let plan = d.base_plan.clone_plan()
+    // Apply custom overrides, evicting conflicting chords from other bindings.
+    for i in 0u64..d.overrides.len() {
+        let .Some(ref_key) = d.overrides.key_at(i) else { continue }
+        let .Some(code_str) = d.overrides.val_at_view(i) else { continue }
+        let .Some(chord) = world.Chord.parse(code_str.to_owned()) else { continue }
+        let canonical = chord.name()
+        for bi in 0u64..plan.bindings.len() {
+            if plan.bindings[bi].reference() == ref_key {
+                plan.bindings[bi].keys.clear()
+                plan.bindings[bi].keys.push(chord.clone_chord())
+                plan.bindings[bi].mouse = chord.mouse
+            } else {
+                // Evict exact duplicate chord from other controls so no two actions collide.
+                let kept = Vec.with_capacity<world.Chord>(plan.bindings[bi].keys.len())
+                for ki in 0u64..plan.bindings[bi].keys.len() {
+                    if plan.bindings[bi].keys[ki].name() != canonical {
+                        kept.push(plan.bindings[bi].keys[ki].clone_chord())
+                    }
+                }
+                plan.bindings[bi].keys = move kept
+                if chord.mouse is .Some(m) && plan.bindings[bi].mouse == .Some(m) {
+                    plan.bindings[bi].mouse = .None
+                }
+            }
+        }
+    }
+    d.input.bind(move plan)
+}
+
+/// Captures a physical key or chord during interactive rebinding (`origin/main:crates/render/src/input/keys.rs::capture_key`).
+/// Tapping a modifier alone binds that modifier on key-up; holding a modifier + pressing a key binds the chord.
+pub fn DeviceInput.capture_key(mut d: DeviceInput, ev: pe.ffi.sdl3.PeSdlEvent) -> Option<str> {
+    let down = ev.kind == pe.ffi.sdl3.EV_KEY_DOWN
+    let up = ev.kind == pe.ffi.sdl3.EV_KEY_UP
+    if !down && !up { return .None }
+    let .Some(code) = pe.ffi.sdl3.scancode_to_browser_code(ev.id_a.to_u32()) else { return .None }
+    if world.Modifiers.code(code) is .Some(m) {
+        if down {
+            d.capture = d.capture.union(m)
+            return .None
+        }
+        if !d.capture.overlaps(m) { return .None }
+        d.capture = d.capture.without(m)
+        return if d.capture.count() == 0u32 { .Some(m.with_key("")) } else { .None }
+    }
+    if !down || ev.id_b != 0i64 { return .None }
+    let held = d.capture.union(event_flags(ev))
+    d.capture = world.Modifiers.none()
+    let candidate = held.with_key(code)
+    match world.Chord.parse(candidate) {
+        .Some(c) => .Some(c.name())
+        .None => .None
+    }
+}
+
+/// Persists custom keybinding overrides to `SaveFolder` (`game.<game>.bindings-v1`).
+pub fn DeviceInput.save_bindings(d: DeviceInput, folder: SaveFolder, game: str) -> bool needs { std.sys.Fs } {
+    if !d.layout.is_empty() {
+        if !d.remap.is_object() { return true }
+        return folder.set("game.${game}.bindings-v1",d.remap.encode())
+    }
+    let jb = world.JsonBuf.with_capacity(256u64)
+    jb.push_raw("{\"format\":1,\"bindings\":{")
+    for i in 0u64..d.overrides.len() {
+        let .Some(k) = d.overrides.key_at(i) else { continue }
+        let .Some(v) = d.overrides.val_at_view(i) else { continue }
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_key(k)
+        jb.push_str(v)
+    }
+    jb.push_raw("}}")
+    folder.set("game.${game}.bindings-v1", jb.into_str())
+}
+
+/// Loads custom keybinding overrides from `SaveFolder` (`game.<game>.bindings-v1`). Returns count applied.
+pub fn DeviceInput.load_bindings(mut d: DeviceInput, folder: SaveFolder, game: str) -> u64 needs { std.sys.Fs } {
+    let .Some(text) = folder.get("game.${game}.bindings-v1") else { return 0u64 }
+    let parsed = std.json.Value.parse(text) catch { _ => return 0u64 }
+    if !d.layout.is_empty() {
+        let choices=if interface.j_get_u64(parsed,"format")==.Some(1u64) { interface.j_get(parsed,"bindings") } else {parsed.clone()}
+        let .Object {keys,values:_}=choices else {d.binding_error="Saved controls could not be read";return 0u64}
+        let request=interface.j_set(interface.j_empty_obj(),"remap",choices)
+        if d.change_controls(request) is .Err(_) {d.binding_error="Saved controls could not be read";return 0u64}
+        d.binding_dirty=false
+        d.binding_mode="persistent"
+        return keys.len()
+    }
+    let .Some(.Object { keys, values }) = parsed.get_view("bindings") else { return 0u64 }
+    let applied: u64 = 0u64
+    for i in 0u64..keys.len() {
+        if values[i] is .Str { value } {
+            if d.rebind(keys[i], value) is .Ok(_) { applied += 1u64 }
+        }
+    }
+    applied
 }
 
 fn still_pad() -> pe.ffi.sdl3.PeSdlPad {
@@ -154,4 +870,18 @@ fn pad_of(raw: pe.ffi.sdl3.PeSdlPad) -> world.Pad {
     for i in 0u64..4u64 { axes[i] = raw.axes[i].to_f64() }
     let name = std.text.from_utf8_lossy(raw.name[0u64..std.num.min<u64>(raw.name_len.to_u64(), 64u64)])
     world.Pad { index: raw.instance_id, name: move name, buttons, axes }
+}
+
+/// Consume a portable UI command in order. A start discards records from the
+/// previous run, while records sent afterwards survive device resets.
+fn DeviceInput.menu_command(mut d: DeviceInput, cmd: std.json.Value) {
+    let kind = interface.j_get_str(cmd, "kind") ?? ""
+    let name = interface.j_get_str(cmd, "name") ?? ""
+    if kind == "input" {
+        let _ = d.menu.input(name, interface.j_get(cmd, "value").encode())
+    } else if kind == "event" {
+        let _ = d.menu.event(interface.j_get(cmd, "event").encode())
+    } else if kind == "platform" && (name == "start" || name == "restart" || name == "menu") {
+        d.menu.clear()
+    }
 }
